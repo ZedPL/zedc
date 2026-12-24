@@ -1,263 +1,289 @@
-//! Iterative worklist step handlers for `if`/`else`, `@cryptosafe` `IR_SELECT`, and block statements in
-//! `zed/selfhost/stage1_driver/`.
-//!
-//! Pure module (`PortCaps = []`). Enforces `break`-inside-loop, Form 2 vs Form 3 non-mixing, typed `return`
-//! lowering, and boolean condition typing with zero recursion.
+//! Worklist step handlers for `if`/`else`, `@cryptosafe` `IR_SELECT`, and block statements (`PortCaps = []`).
 
 import bytes_util.{gi};
-import intern.interner.{interner_resolve_or_empty};
-import ir.{IR_SELECT, TY_I64};
+import intern.interner.{SymId, interner_resolve_or_empty};
+import ir.{IR_ADD, IR_SELECT, IR_SUB, TY_I64};
 import syntax.ast.{arena_decl, arena_expr, arena_pat, arena_stmt};
-import syntax.ast.dot_assign_arena.{arena_stmt_dot_meta};
+import syntax.ast.dot_assign_arena.{arena_decl_dot_meta, arena_stmt_dot_meta};
 import syntax.ast.expr.{ExprElse, ExprIf, ExprLoop};
-import stage1_driver.lower_box.{emit_rt_call};
-import stage1_driver.record_canon.{canon_record_slots};
-import stage1_driver.ir_build.{
-    irb_const_i64,
-    irb_emit,
-    irb_emit_br_placeholder,
-    irb_emit_jmp_placeholder,
-    irb_open_block,
-    irb_patch_br_else,
-};
+import syntax.ast.gen_keys.{IndexKey};
+import stage1_driver.ir_build.{irb_const_i64, irb_emit, irb_emit_br_placeholder};
+import stage1_driver.ir_build.{irb_emit_jmp_placeholder, irb_open_block, irb_patch_br_else};
+import stage1_driver.ir_build_ext.{irb_close_counted_loop, irb_open_counted_loop};
+import stage1_driver.lower_box.{emit_rt_call, emit_rt_call_word};
 import stage1_driver.lower_call.{emit_fn_return, finish_field_access_full};
-import stage1_driver.lower_closure.{lower_local_fn_decl};
-import stage1_driver.lower_ctrl.{finish_branch_arm, join_if_branches, record_exposed_bind};
-import stage1_driver.lower_frames.{
-    AfterBindFrame,
-    AggVal,
-    BlockStepFrame,
-    Emit,
-    IfElseFrame,
-    IfThenFrame,
-    LoopInitFrame,
-    LowerFrame,
-    LowerRo,
-    LowerSt,
-    LowerVal,
-    Machine,
-};
-import stage1_driver.lower_match_util.{narrow_env_for_if_branch};
-import stage1_driver.lower_loop_util.{partition_loop_stmts};
-import stage1_driver.lower_rt.{lower_port_push};
-import stage1_driver.lower_util.{
-    bind_stmt_targets,
-    expect_bool_vreg,
-    expect_scalar_vreg,
-    is_pure_ct_expr,
-    lower_val_type,
-    pop_val,
-};
-import stage1_driver.s1_types.{s1_union_merge};
+import stage1_driver.lower_closure.{ix_mut, ix_set, lower_local_fn_decl, order_local_fn_run};
 import stage1_driver.lower_compat.{has_loop_frame_self_cycle, topo_order_loop_body_stmts};
+import stage1_driver.lower_ctrl.{finish_branch_arm, join_if_branches, record_exposed_bind};
+import stage1_driver.lower_frames.{AfterBindFrame, AggVal, BlockStepFrame, Emit, IfElseFrame, IfThenFrame};
+import stage1_driver.lower_frames.{LoopInitFrame, LowerFrame, LowerRo, LowerSt, LowerVal, Machine};
+import stage1_driver.lower_loop_util.{partition_loop_stmts};
+import stage1_driver.lower_match_util.{narrow_env_for_if_branch};
+import stage1_driver.lower_rt.{lower_port_push};
+import stage1_driver.lower_util.{bind_stmt_targets, expect_bool_vreg, expect_int_vreg};
+import stage1_driver.lower_util.{expect_scalar_vreg, is_pure_ct_expr, lower_val_type, pop_val};
+import stage1_driver.record_canon.{canon_record_slots};
+import stage1_driver.s1_types.{atom_tag_id, s1_union_merge};
 import stage1_driver.types.{CompileErr, err_check, err_lower, err_parse};
 
-/// Schedules `#if` lowering as either branchless `@cryptosafe` `IR_SELECT` or multi-block CFG.
-step_eval_if(ro: LowerRo, m: Machine, ife: ExprIf, in_tail: bool) -> Machine = match arena_expr(
-    ro.arena,
-    ife.cond,
-) {
-    #bool(true) -> m with { frames = m.frames.push(#eval(ife.then_branch, in_tail)) },
-    #bool(false) -> match ife.else_branch {
-        #none -> m with { vals = m.vals.push(#void) },
-        eb -> m with { frames = m.frames.push(#eval(eb, in_tail)) },
-    },
-    _ -> {
-        can_ct = ro.is_cryptosafe
-            && match ife.else_branch {
-                #none -> false,
-                eb -> is_pure_ct_expr(ro.arena, ro.it, ife.then_branch)
-                    && is_pure_ct_expr(ro.arena, ro.it, eb),
-            };
-        if can_ct {
-            eb_id = ife.else_branch else #none -> @sentinel -1;
-            m with { frames = m.frames.push(#ctSelThen(ife.then_branch, eb_id)).push(#eval(ife.cond, false)) }
-        } else { m with { frames = m.frames.push(#ifCond(ife, in_tail)).push(#eval(ife.cond, false)) } }
-    },
-};
-
-/// Schedules `#loop` lowering by partitioning loop statements and starting `initial` evaluation.
-step_eval_loop(ro: LowerRo, m: Machine, lp: ExprLoop, in_tail: bool) -> Machine
-    | CompileErr = match arena_expr(ro.arena, lp.body) {
-    #block(blk) -> {
-        parts0 = partition_loop_stmts(ro, blk.stmts);
-        parts = parts0 with { body_stmts = topo_order_loop_body_stmts(ro.arena, ro.it, parts0.body_stmts) };
-        (b1, names0, init_vs0, eflags0, has_step, sname) = match lp.step_var {
-            #none -> (m.st.b, [], [], [], false, ""),
-            sym -> {
-                snm = interner_resolve_or_empty(ro.it, sym);
-                (bx, z) = irb_const_i64(m.st.b, 0);
-                (bx, [snm], [#val(z, #int)], [false], true, snm)
-            },
-        };
-        if has_loop_frame_self_cycle(ro.arena, ro.it, sname, parts.body_stmts) {
-            err_check("E_GEN_SELF_CYCLE: cannot read current frame inside loop step")
-        } else {
-            lif = LoopInitFrame(
-                parts:,
-                idx: 0,
-                names: names0,
-                init_vals: init_vs0,
-                exposed_flags: eflags0,
-                has_step:,
-                step_name: sname,
-                tail: blk.tail,
-                in_tail:,
-            );
-            m with { st = m.st with { b = b1 }, frames = m.frames.push(#loopInit(lif)) }
-        }
-    },
-    _ -> err_lower("loop body must be a block"),
-};
-
-/// Schedules `#else` lowering, intercepting `a div b` / `a mod b` `else #divByZero -> fb` before trapping.
-step_eval_else(ro: LowerRo, m: Machine, ee: ExprElse, in_tail: bool) -> Machine {
-    is_div_zero = ee.arms.len == 1
-        && match ee.arms[0] {
-            a0 -> match a0.pat {
-                #none -> false,
-                pid -> match arena_pat(ro.arena, pid) {
-                    #atom(pa) -> interner_resolve_or_empty(ro.it, pa.name) == "divByZero",
-                    #wild -> true,
-                    _ -> false,
-                },
-            },
-        };
-    if is_div_zero {
-        fb_e = match ee.arms[0] { #outOfBounds -> -1, a0 -> a0.body };
-        match arena_expr(ro.arena, ee.expr) {
-            #binary(bin) -> match bin.op {
-                #intDiv -> m with {
-                    frames = m.frames
-                        .push(#elseDivRhs(bin.rhs, fb_e, false, in_tail))
-                        .push(#eval(bin.lhs, false)),
-                },
-                #mod -> m with {
-                    frames = m.frames
-                        .push(#elseDivRhs(bin.rhs, fb_e, true, in_tail))
-                        .push(#eval(bin.lhs, false)),
-                },
-                _ -> m with {
-                    frames = m.frames.push(#elseEval(ee.arms, in_tail)).push(#eval(ee.expr, false)),
-                },
-            },
-            _ -> m with { frames = m.frames.push(#elseEval(ee.arms, in_tail)).push(#eval(ee.expr, false)) },
-        }
-    } else { m with { frames = m.frames.push(#elseEval(ee.arms, in_tail)).push(#eval(ee.expr, false)) } }
+local ix_f(sid: int, slots: [int]) -> LowerFrame {
+    bf = BlockStepFrame(
+        stmts: [],
+        idx: 0,
+        exposed: Map(),
+        exp_types: Map(),
+        exp_names: [],
+        exp_slots: slots,
+        exp_slot_types: [],
+        tail: #none,
+        in_tail: false,
+    );
+    #afterBind(AfterBindFrame(sid:, targets: [], ty: #none, rest: bf))
 }
 
-/// Steps branchless `@cryptosafe` `IR_SELECT` frames (`#ctSelThen`, `#ctSelElse`, `#ctSelDone`).
-local step_ct_select(m: Machine, frame: LowerFrame) -> Machine | CompileErr = match frame {
-    #ctSelThen(tid, eid) -> match pop_val(m) {
-        #err(e) -> #err(e),
-        (vs, cv) -> match expect_bool_vreg(cv, "cryptosafe if condition") {
-            #err(e) -> #err(e),
-            vc -> m with { vals = vs, frames = m.frames.push(#ctSelElse(vc, eid)).push(#eval(tid, false)) },
+local unwrap_decl(ro: LowerRo, did: int) -> int = loop {
+    initial .cur = did;
+    while match arena_decl(ro.arena, cur) { #annotated(_) -> true, _ -> false };
+    cur' = match arena_decl(ro.arena, cur) { #annotated(an) -> an.decl, _ -> cur };
+}.cur;
+
+local push_key(ro: LowerRo, m: Machine, key: IndexKey, base: [int]) -> Machine | CompileErr = match key {
+    #expr(ek) -> m with { frames = m.frames.push(ix_f(-103, base)).push(#eval(ek.expr, false)) },
+    #bound(bk) -> match arena_expr(ro.arena, bk.iter) {
+        #range(rg) -> match rg.end {
+            #none -> err_lower("open range in indexed family"),
+            he -> {
+                fl = ix_f(-104, base.push(if rg.kind is #through then 1 else 0));
+                m with { frames = m.frames.push(fl).push(#eval(he, false)).push(#eval(rg.start, false)) }
+            },
         },
+        _ -> err_lower("indexed family key must be a range"),
     },
-    #ctSelElse(vc, eid) -> match pop_val(m) {
-        #err(e) -> #err(e),
-        (vs, tv) -> match expect_scalar_vreg(tv, "cryptosafe if then") {
+};
+
+local ix_r(ro: LowerRo, m: Machine, nm: Utf8String, c: [int], ck: IndexKey) -> (Machine, int) | CompileErr {
+    (id, d, inc) = (gi(c, 0, -1), gi(c, 1, 1), gi(c, 2, 0));
+    (n, bv) = (m.vals.len, match ck { #bound(bk) -> interner_resolve_or_empty(ro.it, bk.name), _ -> "" });
+    if n < 2 { err_lower("internal value stack underflow") } else {
+        (hi_lv, lo_lv, vs2) = (m.vals[n - 1], m.vals[n - 2], m.vals.slice(0, n - 2));
+        match expect_int_vreg(lo_lv, "indexed range start") {
             #err(e) -> #err(e),
-            _vt -> m with { vals = vs, frames = m.frames.push(#ctSelDone(vc, tv)).push(#eval(eid, false)) },
-        },
-    },
-    #ctSelDone(vc, tv) -> match pop_val(m) {
-        #err(e) -> #err(e),
-        (vs, ev) -> match expect_scalar_vreg(tv, "cryptosafe if then") {
-            #err(e) -> #err(e),
-            vt -> match expect_scalar_vreg(ev, "cryptosafe if else") {
+            lo -> match expect_int_vreg(hi_lv, "indexed range end") {
                 #err(e) -> #err(e),
-                ve -> {
-                    (b1, sv) = irb_emit(m.st.b, IR_SELECT, TY_I64, vc, vt, ve, 0, 0);
-                    ty = s1_union_merge(lower_val_type(tv), lower_val_type(ev));
-                    m with { st = m.st with { b = b1 }, vals = vs.push(#val(sv, ty)) }
+                hi0 -> {
+                    (ba, o1) = irb_const_i64(m.st.b, inc);
+                    (b0, hi) = irb_emit(ba, IR_ADD, TY_I64, hi0, o1, 0, 0, 0);
+                    (b1, cnt) = irb_emit(b0, IR_SUB, TY_I64, hi, lo, 0, 0, 0);
+                    mp = match m.st.env.get(nm) { #val(v, _) -> v, _ -> 0 };
+                    (b2, hdr, idx, ov, br) = irb_open_counted_loop(b1, mp, cnt);
+                    (b3, iv) = irb_emit(b2, IR_ADD, TY_I64, lo, idx, 0, 0, 0);
+                    ty = if d == 2 then #map(#int, #map(#int, #any)) else #map(#int, #any);
+                    env1 = m.st.env.set(nm, #val(ov, ty)).set(bv, #val(iv, #int));
+                    fs = m.frames.push(ix_f(-108, [id, hdr, idx, ov, br]));
+                    (m with { st = m.st with { b = b3, env = env1 }, vals = vs2, frames = fs }, iv)
                 },
+            },
+        }
+    }
+}
+
+local ix_after(ro: LowerRo, m: Machine, sl: [int], ks: [IndexKey], cv: int, kv: int) -> Machine | CompileErr {
+    (osid, ci, ki, d) = (gi(sl, 0, -1), gi(sl, 1, 0), gi(sl, 2, 0), ks.len);
+    if ki == 0 && d == 2 { push_key(ro, m, ks[1], [osid, ci, 1, kv]) } else {
+        nsl = [osid, d, if ki == 0 then kv else gi(sl, 3, 0), if ki == 0 then 0 else kv];
+        m with { frames = m.frames.push(ix_f(-107, nsl)).push(#eval(cv, false)) }
+    }
+}
+
+local apply_exposed(ro: LowerRo, m: Machine, sid: int, r: BlockStepFrame) -> Machine | CompileErr {
+    (st, e, t, n, s, y) = (m.st, r.exposed, r.exp_types, r.exp_names, r.exp_slots, r.exp_slot_types);
+    match record_exposed_bind(ro, st, sid, e, t, n, s, y) {
+        #err(e1) -> #err(e1),
+        (em3, em2, et2, en2, sl2, stys2) -> {
+            r2 = r with { exposed = em2, exp_types = et2, exp_names = en2 };
+            r3 = r2 with { exp_slots = sl2, exp_slot_types = stys2 };
+            m with { st = st with { b = em3.b, exts = em3.exts }, frames = m.frames.push(#blockStep(r3)) }
+        },
+    }
+}
+
+local step_ix_frame(ro: LowerRo, m: Machine, ab: AfterBindFrame) -> Machine | CompileErr = match ab.sid {
+    -10 -> if m.vals.len < 2 { err_lower("internal value stack underflow") } else {
+        (iv_lv, rv, vs2) = (m.vals[m.vals.len - 1], m.vals[m.vals.len - 2], m.vals.slice(0, m.vals.len - 2));
+        match rv {
+            #val(ptr, #any) -> match expect_int_vreg(iv_lv, "map index") {
+                #err(e) -> #err(e),
+                iv -> {
+                    (b1, z0) = irb_const_i64(m.st.b, 0);
+                    (b2, tnf) = irb_const_i64(b1, atom_tag_id("notFound"));
+                    (em0, fc) = (Emit(b: b2, exts: m.st.exts), ro.mod_env.fns.len);
+                    (em1, tv, pv) = emit_rt_call_word(fc, em0, "s1_map_get", [ptr, iv, z0, tnf]);
+                    lv = #tagged(tv, pv, #union([#any, #atom("notFound")]));
+                    m with { st = m.st with { b = em1.b, exts = em1.exts }, vals = vs2.push(lv) }
+                },
+            },
+            _ -> {
+                f = #indexDone(rv, gi(ab.rest.exp_slots, 0, -1));
+                m with { vals = vs2.push(iv_lv), frames = m.frames.push(f) }
+            },
+        }
+    },
+    -11 -> ix_mut(ro, m, gi(ab.rest.exp_slots, 0, -1)),
+    -101 -> apply_exposed(ro, m, gi(ab.rest.stmts, ab.rest.idx - 1, -1), ab.rest),
+    _ -> {
+        (sl, osid) = (ab.rest.exp_slots, gi(ab.rest.exp_slots, 0, -1));
+        ix_o = match arena_stmt(ro.arena, osid) {
+            #indexedDef(id) -> (id.name, id.keys, id.value, id.boundaries),
+            #decl(did) -> match arena_decl(ro.arena, unwrap_decl(ro, did)) {
+                #indexedDef(id) -> (id.name, id.keys, id.value, id.boundaries),
+                _ -> #none,
+            },
+            _ -> #none,
+        };
+        match ix_o {
+            #none -> err_lower("invalid indexed definition handle"),
+            (nsym, mkeys, mval, bnds) -> {
+                (nm, dim, ci) = (interner_resolve_or_empty(ro.it, nsym), mkeys.len, gi(sl, 1, 0));
+                (ckeys, cval) = if ci < bnds.len then (bnds[ci].keys, bnds[ci].value) else (mkeys, mval);
+                match ab.sid {
+                    -102 -> if ci > bnds.len { m } else {
+                        m0 = m with { frames = m.frames.push(ix_f(-102, [osid, ci + 1])) };
+                        push_key(ro, m0, ckeys[0], [osid, ci, 0, 0])
+                    },
+                    -103 -> match pop_val(m) {
+                        #err(e) -> #err(e),
+                        (vs, lv) -> match expect_int_vreg(lv, "indexed key") {
+                            #err(e) -> #err(e),
+                            kv -> ix_after(ro, m with { vals = vs }, sl, ckeys, cval, kv),
+                        },
+                    },
+                    -104 -> match ix_r(ro, m, nm, [osid, dim, gi(sl, 4, 0)], ckeys[gi(sl, 2, 0)]) {
+                        #err(e) -> #err(e),
+                        (m1, iv) -> ix_after(ro, m1, sl, ckeys, cval, iv),
+                    },
+                    -107 -> ix_set(ro, m, nm, gi(sl, 1, 1), gi(sl, 2, 0), gi(sl, 3, 0)),
+                    _ -> {
+                        (h, iv, ov, br) = (gi(sl, 1, 0), gi(sl, 2, 0), gi(sl, 3, 0), gi(sl, 4, 0));
+                        mp = match m.st.env.get(nm) { #val(v, _) -> v, _ -> 0 };
+                        b2 = irb_close_counted_loop(m.st.b, h, iv, ov, mp, br);
+                        t = if dim == 2 then #map(#int, #map(#int, #any)) else #map(#int, #any);
+                        m with { st = m.st with { b = b2, env = m.st.env.set(nm, #val(ov, t)) } }
+                    },
+                }
+            },
+        }
+    },
+};
+
+step_eval_if(ro: LowerRo, m: Machine, ife: ExprIf, in_tail: bool) -> Machine {
+    match arena_expr(ro.arena, ife.cond) {
+        #bool(true) -> m with { frames = m.frames.push(#eval(ife.then_branch, in_tail)) },
+        #bool(false) -> match ife.else_branch {
+            #none -> m with { vals = m.vals.push(#void) },
+            eb -> m with { frames = m.frames.push(#eval(eb, in_tail)) },
+        },
+        _ -> {
+            (a, it, eb) = (ro.arena, ro.it, ife.else_branch else #none -> @sentinel -1);
+            c0 = ro.is_cryptosafe && eb >= 0 && is_pure_ct_expr(a, it, ife.then_branch);
+            ct = c0 && is_pure_ct_expr(a, it, eb);
+            nf = if ct then #ctSelThen(ife.then_branch, eb) else #ifCond(ife, in_tail);
+            m with { frames = m.frames.push(nf).push(#eval(ife.cond, false)) }
+        },
+    }
+}
+
+step_eval_loop(ro: LowerRo, m: Machine, lp: ExprLoop, in_tail: bool) -> Machine | CompileErr {
+    match arena_expr(ro.arena, lp.body) {
+        #block(blk) -> {
+            p0 = partition_loop_stmts(ro, blk.stmts);
+            parts = p0 with { body_stmts = topo_order_loop_body_stmts(ro.arena, ro.it, p0.body_stmts) };
+            (b1, ns0, iv0, ef0, hs, sn) = match lp.step_var {
+                #none -> (m.st.b, [], [], [], false, ""),
+                sym -> {
+                    (bx, z) = irb_const_i64(m.st.b, 0);
+                    snm = interner_resolve_or_empty(ro.it, sym);
+                    (bx, [snm], [#val(z, #int)], [false], true, snm)
+                },
+            };
+            if has_loop_frame_self_cycle(ro.arena, ro.it, sn, parts.body_stmts) {
+                err_check("E_GEN_SELF_CYCLE: cannot read current frame inside loop step")
+            } else {
+                lf = LoopInitFrame(
+                    parts:,
+                    idx: 0,
+                    names: ns0,
+                    init_vals: iv0,
+                    exposed_flags: ef0,
+                    has_step: hs,
+                    step_name: sn,
+                    tail: blk.tail,
+                    in_tail:,
+                );
+                m with { st = m.st with { b = b1 }, frames = m.frames.push(#loopInit(lf)) }
+            }
+        },
+        _ -> err_lower("loop body must be a block"),
+    }
+}
+
+step_eval_else(ro: LowerRo, m: Machine, ee: ExprElse, in_tail: bool) -> Machine {
+    def_m = m with { frames = m.frames.push(#elseEval(ee.arms, in_tail)).push(#eval(ee.expr, false)) };
+    if ee.arms.len != 1 { def_m } else {
+        arm = match ee.arms[0].pat {
+            #none -> "",
+            pid -> match arena_pat(ro.arena, pid) {
+                #atom(pa) -> interner_resolve_or_empty(ro.it, pa.name),
+                #wild -> "*",
+                _ -> "",
+            },
+        };
+        match arena_expr(ro.arena, ee.expr) {
+            #binary(b) -> if (arm == "divByZero" || arm == "*") && (b.op is #intDiv || b.op is #mod) {
+                f = #elseDivRhs(b.rhs, ee.arms[0].body, b.op is #mod, in_tail);
+                m with { frames = m.frames.push(f).push(#eval(b.lhs, false)) }
+            } else { def_m },
+            #index(ix) -> if arm == "notFound" || arm == "*" {
+                fs = m.frames.push(#elseEval(ee.arms, in_tail)).push(ix_f(-10, [ix.index]));
+                m with { frames = fs.push(#eval(ix.index, false)).push(#eval(ix.receiver, false)) }
+            } else { def_m },
+            _ -> def_m,
+        }
+    }
+}
+
+local step_ct_select(m: Machine, lv: LowerVal, frame: LowerFrame) -> Machine | CompileErr = match frame {
+    #ctSelThen(tid, eid) -> match expect_bool_vreg(lv, "cryptosafe if condition") {
+        #err(e) -> #err(e),
+        vc -> m with { frames = m.frames.push(#ctSelElse(vc, eid)).push(#eval(tid, false)) },
+    },
+    #ctSelElse(vc, eid) -> match expect_scalar_vreg(lv, "cryptosafe if then") {
+        #err(e) -> #err(e),
+        _ -> m with { frames = m.frames.push(#ctSelDone(vc, lv)).push(#eval(eid, false)) },
+    },
+    #ctSelDone(vc, tv) -> match expect_scalar_vreg(tv, "cryptosafe if then") {
+        #err(e) -> #err(e),
+        vt -> match expect_scalar_vreg(lv, "cryptosafe if else") {
+            #err(e) -> #err(e),
+            ve -> {
+                (b1, sv) = irb_emit(m.st.b, IR_SELECT, TY_I64, vc, vt, ve, 0, 0);
+                ty = s1_union_merge(lower_val_type(tv), lower_val_type(lv));
+                m with { st = m.st with { b = b1 }, vals = m.vals.push(#val(sv, ty)) }
             },
         },
     },
     _ -> err_lower("internal ct_select dispatch error"),
 };
 
-/// Completes the `then` branch of a CFG `if`/`else` and opens the `else` block.
-local step_if_then(ro: LowerRo, m: Machine, tf: IfThenFrame) -> Machine | CompileErr = match pop_val(m) {
+step_if_frames(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | CompileErr = match pop_val(m) {
     #err(e) -> #err(e),
-    (vs, tv) -> match finish_branch_arm(ro, m.st, tv, tf.in_tail) {
-        #err(e) -> #err(e),
-        br -> {
-            t_st = br.st;
-            t_jmp = br.jmp;
-            t_val = br.val;
-            else_blk = t_st.b.block_start.len;
-            b3 = irb_patch_br_else(t_st.b, tf.br_idx, else_blk);
-            (b4, _eb) = irb_open_block(b3);
-            (em_e, else_env) = narrow_env_for_if_branch(
-                ro,
-                Emit(b: b4, exts: t_st.exts),
-                tf.base_env,
-                tf.cond_eid,
-                true,
-            );
-            has_else = match tf.else_branch { #none -> false, _ -> true };
-            ef = IfElseFrame(
-                base_env: tf.base_env,
-                base_primed: tf.base_primed,
-                base_written: tf.base_written,
-                t_primed: t_st.primed,
-                t_written: t_st.primed_written,
-                t_jmp:,
-                t_val:,
-                has_else:,
-                in_tail: tf.in_tail,
-            );
-            e_st = t_st with {
-                b = em_e.b,
-                exts = em_e.exts,
-                env = else_env,
-                primed = tf.base_primed,
-                primed_written = tf.base_written,
-                terminated = false,
-            };
-            match tf.else_branch {
-                #none -> m with { st = e_st, vals = vs.push(#void), frames = m.frames.push(#ifElse(ef)) },
-                eb -> m with {
-                    st = e_st,
-                    vals = vs,
-                    frames = m.frames.push(#ifElse(ef)).push(#eval(eb, tf.in_tail)),
-                },
-            }
-        },
-    },
-};
-
-/// Steps `if`/`else` and `@cryptosafe` `IR_SELECT` worklist frames.
-///
-/// ## Params
-/// - [ro]: Read-only [LowerRo].
-/// - [m]: Active [Machine].
-/// - [frame]: Popped conditional [LowerFrame].
-///
-/// ## Returns
-/// Updated [Machine] or fail-closed [CompileErr].
-step_if_frames(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | CompileErr = match frame {
-    #ctSelThen(_, _) -> step_ct_select(m, frame),
-    #ctSelElse(_, _) -> step_ct_select(m, frame),
-    #ctSelDone(_, _) -> step_ct_select(m, frame),
-    #ifCond(ife, in_tail) -> match pop_val(m) {
-        #err(e) -> #err(e),
-        (vs, cv) -> match expect_bool_vreg(cv, "if condition") {
+    (vs, lv) -> match frame {
+        #ifCond(ife, in_tail) -> match expect_bool_vreg(lv, "if condition") {
             #err(e) -> #err(e),
             vc -> {
-                then_blk = m.st.b.block_start.len;
-                (b1, br_idx) = irb_emit_br_placeholder(m.st.b, vc, then_blk);
+                (b1, br_idx) = irb_emit_br_placeholder(m.st.b, vc, m.st.b.block_start.len);
                 (b2, _tb) = irb_open_block(b1);
-                (em_t, then_env) = narrow_env_for_if_branch(
-                    ro,
-                    Emit(b: b2, exts: m.st.exts),
-                    m.st.env,
-                    ife.cond,
-                    false,
-                );
+                em0 = Emit(b: b2, exts: m.st.exts);
+                (em_t, t_env) = narrow_env_for_if_branch(ro, em0, m.st.env, ife.cond, false);
                 tf = IfThenFrame(
                     br_idx:,
                     cond_eid: ife.cond,
@@ -267,18 +293,38 @@ step_if_frames(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | CompileE
                     else_branch: ife.else_branch,
                     in_tail:,
                 );
-                m with {
-                    st = m.st with { b = em_t.b, exts = em_t.exts, env = then_env, terminated = false },
-                    vals = vs,
-                    frames = m.frames.push(#ifThen(tf)).push(#eval(ife.then_branch, in_tail)),
+                st2 = m.st with { b = em_t.b, exts = em_t.exts, env = t_env, terminated = false };
+                fs = m.frames.push(#ifThen(tf)).push(#eval(ife.then_branch, in_tail));
+                m with { st = st2, vals = vs, frames = fs }
+            },
+        },
+        #ifThen(tf) -> match finish_branch_arm(ro, m.st, lv, tf.in_tail) {
+            #err(e) -> #err(e),
+            br -> {
+                (b4, _eb) = irb_open_block(irb_patch_br_else(br.st.b, tf.br_idx, br.st.b.block_start.len));
+                em_i = Emit(b: b4, exts: br.st.exts);
+                (em_e, e_env) = narrow_env_for_if_branch(ro, em_i, tf.base_env, tf.cond_eid, true);
+                ef = IfElseFrame(
+                    base_env: tf.base_env,
+                    base_primed: tf.base_primed,
+                    base_written: tf.base_written,
+                    t_primed: br.st.primed,
+                    t_written: br.st.primed_written,
+                    t_jmp: br.jmp,
+                    t_val: br.val,
+                    has_else: !(tf.else_branch is #none),
+                    in_tail: tf.in_tail,
+                );
+                e1 = br.st with { b = em_e.b, exts = em_e.exts, env = e_env, terminated = false };
+                e_st = e1 with { primed = tf.base_primed, primed_written = tf.base_written };
+                fs0 = m.frames.push(#ifElse(ef));
+                match tf.else_branch {
+                    #none -> m with { st = e_st, vals = vs.push(#void), frames = fs0 },
+                    eb -> m with { st = e_st, vals = vs, frames = fs0.push(#eval(eb, tf.in_tail)) },
                 }
             },
         },
-    },
-    #ifThen(tf) -> step_if_then(ro, m, tf),
-    #ifElse(ef) -> match pop_val(m) {
-        #err(e) -> #err(e),
-        (vs, ev) -> match finish_branch_arm(ro, m.st, ev, ef.in_tail) {
+        #ifElse(ef) -> match finish_branch_arm(ro, m.st, lv, ef.in_tail) {
             #err(e) -> #err(e),
             br -> if ef.t_jmp < 0 && br.jmp < 0 {
                 m with { st = br.st with { terminated = true }, vals = vs.push(#term) }
@@ -289,199 +335,166 @@ step_if_frames(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | CompileE
                 }
             },
         },
+        _ -> step_ct_select(m with { vals = vs }, lv, frame),
     },
-    _ -> err_lower("internal if dispatch error"),
 };
 
-/// Advances one statement step inside a block `{ stmts... tail? }`.
-local step_block_advance(ro: LowerRo, m: Machine, bf: BlockStepFrame) -> Machine
-    | CompileErr = if m.st.terminated { m with { vals = m.vals.push(#term) } } else if bf.idx
-    >= bf.stmts.len {
-    match bf.tail {
-        #none -> if bf.exp_slots.len > 0 {
-            (c_sn, c_sl, c_st) = canon_record_slots(bf.exp_names, bf.exp_slots, bf.exp_slot_types);
-            ag = AggVal(
-                fields: bf.exposed,
-                field_types: bf.exp_types,
-                slot_names: c_sn,
-                slots: c_sl,
-                slot_types: c_st,
-                ty: #record(c_sn, c_st),
-            );
-            m with { vals = m.vals.push(#agg(ag)) }
-        } else { m with { vals = m.vals.push(#void) } },
-        tid -> if bf.exp_slots.len > 0 {
-            err_check("cannot mix dot-exposed bindings with bare return expression in block")
-        } else { m with { frames = m.frames.push(#eval(tid, bf.in_tail)) } },
+local try_ix_mut(ro: LowerRo, m: Machine, eid: int, aft: LowerFrame) -> Machine {
+    d = m with { frames = m.frames.push(aft).push(#eval(eid, false)) };
+    match arena_expr(ro.arena, eid) {
+        #mutMethodCall(mm) -> match arena_expr(ro.arena, mm.receiver) {
+            #index(ix) -> match arena_expr(ro.arena, ix.receiver) {
+                #name(sy) -> {
+                    f1 = m.frames.push(aft).push(ix_f(-11, [sy.raw]));
+                    mn = interner_resolve_or_empty(ro.it, mm.method);
+                    f2 = f1.push(#mcallRecv(mm.receiver, mn, mm.args));
+                    m with { frames = f2.push(#eval(mm.receiver, false)).push(#eval(ix.index, false)) }
+                },
+                _ -> d,
+            },
+            _ -> d,
+        },
+        _ -> d,
     }
-} else {
-    sid = gi(bf.stmts, bf.idx, -1);
-    nxt = bf with { idx = bf.idx + 1 };
-    match arena_stmt(ro.arena, sid) {
-        #none -> err_lower("invalid statement handle"),
-        #error -> err_parse("malformed statement in block"),
-        #bind(sb) -> {
-            ab = AfterBindFrame(sid:, targets: sb.targets, ty: sb.ty, rest: nxt);
-            is_lp = match arena_expr(ro.arena, sb.value) { #loop(_) -> true, _ -> false };
-            m0 = if is_lp && sb.targets.len == 1 {
-                match sb.targets[0] {
-                    #name(sym) -> {
-                        (b1, z) = irb_const_i64(m.st.b, 0);
-                        m with {
-                            st = m.st with {
-                                b = b1,
-                                env = m.st.env.set(interner_resolve_or_empty(ro.it, sym), #val(z, #any)),
-                            },
-                        }
-                    },
-                    _ -> m,
-                }
-            } else { m };
-            m0 with { frames = m0.frames.push(#afterBind(ab)).push(#eval(sb.value, false)) }
-        },
-        #return(exprs) -> if exprs.len != 1 {
-            err_lower("stage1 supports single-value return statements")
-        } else { m with { frames = m.frames.push(#afterRet).push(#eval(gi(exprs, 0, -1), true)) } },
-        #break -> if !m.st.in_loop { err_check("`break` statement outside loop") } else {
-            (b2, jidx) = irb_emit_jmp_placeholder(m.st.b);
-            st2 = m.st with { b = b2, break_jmps = m.st.break_jmps.push(jidx), terminated = true };
-            m with { st = st2, vals = m.vals.push(#term) }
-        },
-        #expr(eid) -> m with { frames = m.frames.push(#afterExprStmt(nxt)).push(#eval(eid, false)) },
-        #push(sp) -> m with {
-            frames = m.frames.push(#afterPushStmt(sp.target, nxt)).push(#eval(sp.value, false)),
-        },
-        #initial(_) -> m with { frames = m.frames.push(#blockStep(nxt)) },
-        #while(_) -> m with { frames = m.frames.push(#blockStep(nxt)) },
-        #until(_) -> m with { frames = m.frames.push(#blockStep(nxt)) },
-        #emit(_) -> m with { frames = m.frames.push(#blockStep(nxt)) },
-        #indexedDef(id) -> {
-            nm = interner_resolve_or_empty(ro.it, id.name);
-            (b1, z) = irb_const_i64(m.st.b, 0);
-            (em1, ap) = emit_rt_call(ro.mod_env.fns.len, Emit(b: b1, exts: m.st.exts), "s1_arr_domain", [z]);
-            st2 = m.st with { b = em1.b, exts = em1.exts, env = m.st.env.set(nm, #val(ap, #any)) };
-            m with { st = st2, frames = m.frames.push(#blockStep(nxt)) }
-        },
-        #decl(did) -> match arena_decl(ro.arena, did) {
-            #function(f) -> match lower_local_fn_decl(ro, m, did, f) {
-                #err(e) -> #err(e),
-                m2 -> m2 with { frames = m2.frames.push(#blockStep(nxt)) },
+}
+
+local start_ix(ro: LowerRo, m: Machine, sid: int, nxt: BlockStepFrame, nsym: SymId, dim: int) -> Machine {
+    (em1, mp0) = emit_rt_call(ro.mod_env.fns.len, Emit(b: m.st.b, exts: m.st.exts), "s1_map_new", []);
+    nm = interner_resolve_or_empty(ro.it, nsym);
+    ty = if dim == 2 then #map(#int, #map(#int, #any)) else #map(#int, #any);
+    st2 = m.st with { b = em1.b, exts = em1.exts, env = m.st.env.set(nm, #val(mp0, ty)) };
+    f_exp = #afterBind(AfterBindFrame(sid: -101, targets: [], ty: #none, rest: nxt));
+    m with { st = st2, frames = m.frames.push(f_exp).push(ix_f(-102, [sid, 0])) }
+}
+
+local mk_rec_agg(bf: BlockStepFrame) -> LowerVal {
+    (n, s, y) = canon_record_slots(bf.exp_names, bf.exp_slots, bf.exp_slot_types);
+    (e, t) = (bf.exposed, bf.exp_types);
+    #agg(AggVal(fields: e, field_types: t, slot_names: n, slots: s, slot_types: y, ty: #record(n, y)))
+}
+
+local step_block_advance(ro: LowerRo, m: Machine, bf: BlockStepFrame) -> Machine | CompileErr {
+    if m.st.terminated { m with { vals = m.vals.push(#term) } } else if bf.idx >= bf.stmts.len {
+        match bf.tail {
+            #none -> m with { vals = m.vals.push(if bf.exp_slots.len > 0 then mk_rec_agg(bf) else #void) },
+            tid -> if bf.exp_slots.len > 0 {
+                err_check("cannot mix dot-exposed bindings with bare return expression in block")
+            } else { m with { frames = m.frames.push(#eval(tid, bf.in_tail)) } },
+        }
+    } else {
+        stmts = order_local_fn_run(ro, bf.stmts, bf.idx);
+        (sid, nxt) = (gi(stmts, bf.idx, -1), bf with { stmts = stmts, idx = bf.idx + 1 });
+        match arena_stmt(ro.arena, sid) {
+            #none -> err_lower("invalid statement handle"),
+            #error -> err_parse("malformed statement in block"),
+            #bind(sb) -> {
+                ab = AfterBindFrame(sid:, targets: sb.targets, ty: sb.ty, rest: nxt);
+                m0 = if sb.targets.len == 1 && arena_expr(ro.arena, sb.value) is #loop(_) {
+                    match sb.targets[0] {
+                        #name(sym) -> {
+                            (b1, z) = irb_const_i64(m.st.b, 0);
+                            nm = interner_resolve_or_empty(ro.it, sym);
+                            m with { st = m.st with { b = b1, env = m.st.env.set(nm, #val(z, #any)) } }
+                        },
+                        _ -> m,
+                    }
+                } else { m };
+                try_ix_mut(ro, m0, sb.value, #afterBind(ab))
+            },
+            #return(es) -> if es.len != 1 {
+                err_lower("stage1 supports single-value return statements")
+            } else { m with { frames = m.frames.push(#afterRet).push(#eval(gi(es, 0, -1), true)) } },
+            #break -> if !m.st.in_loop { err_check("`break` statement outside loop") } else {
+                (b2, j) = irb_emit_jmp_placeholder(m.st.b);
+                s2 = m.st with { b = b2, break_jmps = m.st.break_jmps.push(j), terminated = true };
+                m with { st = s2, vals = m.vals.push(#term) }
+            },
+            #expr(eid) -> try_ix_mut(ro, m, eid, #afterExprStmt(nxt)),
+            #push(sp) -> {
+                fs = m.frames.push(#afterPushStmt(sp.target, nxt)).push(#eval(sp.value, false));
+                m with { frames = fs }
+            },
+            #indexedDef(id) -> start_ix(ro, m, sid, nxt, id.name, id.keys.len),
+            #decl(did) -> match arena_decl(ro.arena, unwrap_decl(ro, did)) {
+                #function(f) -> match lower_local_fn_decl(ro, m, unwrap_decl(ro, did), f) {
+                    #err(e) -> #err(e),
+                    m2 -> m2 with { frames = m2.frames.push(#blockStep(nxt)) },
+                },
+                #bind(db) -> {
+                    ab = AfterBindFrame(sid:, targets: db.targets, ty: db.ty, rest: nxt);
+                    m with { frames = m.frames.push(#afterBind(ab)).push(#eval(db.value, false)) }
+                },
+                #indexedDef(id) -> start_ix(ro, m, sid, nxt, id.name, id.keys.len),
+                _ -> m with { frames = m.frames.push(#blockStep(nxt)) },
             },
             _ -> m with { frames = m.frames.push(#blockStep(nxt)) },
-        },
+        }
     }
-};
+}
 
-/// Binds a `#bind` statement using either record destructuring (`{ a, b } = expr;`) from `DotBindMeta` or
-/// plain/tuple target binding via `bind_stmt_targets`.
-local bind_after_stmt(ro: LowerRo, st: LowerSt, ab: AfterBindFrame, lv: LowerVal) -> LowerSt
-    | CompileErr = match arena_stmt_dot_meta(ro.arena, ab.sid) {
-    #none -> bind_stmt_targets(ro, st, ab.targets, ab.ty, lv),
-    meta -> match meta.destruct {
-        #record(rec) -> {
+local bind_after_stmt(ro: LowerRo, st: LowerSt, ab: AfterBindFrame, lv: LowerVal) -> LowerSt | CompileErr {
+    dm = match arena_stmt_dot_meta(ro.arena, ab.sid) {
+        #none -> match arena_stmt(ro.arena, ab.sid) {
+            #decl(did) -> arena_decl_dot_meta(ro.arena, unwrap_decl(ro, did)),
+            _ -> #none,
+        },
+        meta -> meta,
+    };
+    rec_o = match dm { #none -> #none, meta -> match meta.destruct { #record(r) -> r, _ -> #none } };
+    match rec_o {
+        #none -> bind_stmt_targets(ro, st, ab.targets, ab.ty, lv),
+        rec -> {
             run = loop k {
                 initial .cur = st;
                 initial .err: CompileErr | #none = #none;
                 while k < rec.fields.len && err is #none;
-                rf = rec.fields[k];
-                match finish_field_access_full(ro, Emit(b: cur.b, exts: cur.exts), lv, rf.field) {
-                    #err(e) -> {
-                        err' = #err(e);
-                    },
-                    er -> match bind_stmt_targets(
-                        ro,
-                        cur with { b = er.em.b, exts = er.em.exts },
-                        [rf.target],
-                        #none,
-                        er.val,
-                    ) {
-                        #err(e) -> {
-                            err' = #err(e);
-                        },
-                        st2 -> {
-                            cur' = st2;
-                        },
+                (rf, em0) = (rec.fields[k], Emit(b: cur.b, exts: cur.exts));
+                (cur', err') = match finish_field_access_full(ro, em0, lv, rf.field) {
+                    #err(e) -> (cur, #err(e)),
+                    er -> {
+                        st1 = cur with { b = er.em.b, exts = er.em.exts };
+                        match bind_stmt_targets(ro, st1, [rf.target], #none, er.val) {
+                            #err(e) -> (cur, #err(e)),
+                            st2 -> (st2, err),
+                        }
                     },
                 };
             };
             match run.err { #none -> run.cur, e -> e }
         },
-        _ -> bind_stmt_targets(ro, st, ab.targets, ab.ty, lv),
-    },
-};
+    }
+}
 
-/// Steps block statement frames (`#blockStep`, `#afterBind`, `#afterRet`, `#afterExprStmt`).
-///
-/// ## Params
-/// - [ro]: Read-only [LowerRo].
-/// - [m]: Active [Machine].
-/// - [frame]: Popped block [LowerFrame].
-///
-/// ## Returns
-/// Updated [Machine] or fail-closed [CompileErr].
-step_block_frames(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | CompileErr = match frame {
-    #blockStep(bf) -> step_block_advance(ro, m, bf),
-    #afterBind(ab) -> match pop_val(m) {
-        #err(e) -> #err(e),
-        (vs, lv) -> match bind_after_stmt(ro, m.st, ab, lv) {
+local step_block_pop(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | CompileErr = match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, lv) -> match frame {
+        #afterBind(ab) -> match bind_after_stmt(ro, m.st, ab, lv) {
             #err(e) -> #err(e),
-            st2 -> match record_exposed_bind(
-                ro,
-                st2,
-                ab.sid,
-                ab.rest.exposed,
-                ab.rest.exp_types,
-                ab.rest.exp_names,
-                ab.rest.exp_slots,
-                ab.rest.exp_slot_types,
-            ) {
-                #err(e) -> #err(e),
-                (em3, em2, et2, en2, sl2, stys2) -> {
-                    bf2 = ab.rest with {
-                        exposed = em2,
-                        exp_types = et2,
-                        exp_names = en2,
-                        exp_slots = sl2,
-                        exp_slot_types = stys2,
-                    };
-                    m with {
-                        st = st2 with { b = em3.b, exts = em3.exts },
-                        vals = vs,
-                        frames = m.frames.push(#blockStep(bf2)),
-                    }
-                },
-            },
+            st2 -> apply_exposed(ro, m with { st = st2, vals = vs }, ab.sid, ab.rest),
         },
-    },
-    #afterRet -> match pop_val(m) {
-        #err(e) -> #err(e),
-        (vs, lv) -> if m.st.terminated { m with { vals = vs.push(#term) } } else {
+        #afterRet -> if m.st.terminated { m with { vals = vs.push(#term) } } else {
             match emit_fn_return(ro, m.st, lv) {
                 #err(e) -> #err(e),
                 st2 -> m with { st = st2, vals = vs.push(#term) },
             }
         },
-    },
-    #afterExprStmt(nxt) -> match pop_val(m) {
-        #err(e) -> #err(e),
-        (vs, _v) -> m with { vals = vs, frames = m.frames.push(#blockStep(nxt)) },
-    },
-    #afterPushStmt(tgt, nxt) -> match pop_val(m) {
-        #err(e) -> #err(e),
-        (vs, pv) -> match lower_port_push(
-            ro.it,
-            ro.mod_env.fns.len,
-            Emit(b: m.st.b, exts: m.st.exts),
-            tgt,
-            pv,
-        ) {
-            #err(e) -> #err(e),
-            em2 -> m with {
-                st = m.st with { b = em2.b, exts = em2.exts },
-                vals = vs,
-                frames = m.frames.push(#blockStep(nxt)),
-            },
+        #afterExprStmt(nxt) -> m with { vals = vs, frames = m.frames.push(#blockStep(nxt)) },
+        #afterPushStmt(tgt, nxt) -> {
+            em0 = Emit(b: m.st.b, exts: m.st.exts);
+            match lower_port_push(ro.it, ro.mod_env.fns.len, em0, tgt, lv) {
+                #err(e) -> #err(e),
+                em2 -> {
+                    st2 = m.st with { b = em2.b, exts = em2.exts };
+                    m with { st = st2, vals = vs, frames = m.frames.push(#blockStep(nxt)) }
+                },
+            }
         },
+        _ -> err_lower("internal block dispatch error"),
     },
-    _ -> err_lower("internal block dispatch error"),
+};
+
+step_block_frames(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | CompileErr = match frame {
+    #blockStep(bf) -> step_block_advance(ro, m, bf),
+    #afterBind(ab) -> if ab.sid < 0 then step_ix_frame(ro, m, ab) else step_block_pop(ro, m, frame),
+    _ -> step_block_pop(ro, m, frame),
 };
