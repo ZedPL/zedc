@@ -34,6 +34,7 @@ PROOF_FILES=(
   "verify/lean/CalmBarrierSignerSound.lean"
   "verify/lean/SccpGvnSound.lean"
   "verify/lean/WithStrOptSound.lean"
+  "verify/lean/X64SchedTailcallSound.lean"
 )
 
 cd "${REPO_ROOT}"
