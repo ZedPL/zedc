@@ -1,0 +1,495 @@
+//! Pure-Zed (`PortCaps = []`) linear-time `O(m * n)` Thompson NFA + PikeVM regular expression engine
+//! (`zed/lib/text/regex_engine.zed`) with submatch capture spans, zero catastrophic backtracking, and
+//! fail-closed `#badPattern` validation.
+
+/// Fail-closed syntax or resource-budget error returned by regex compilation and convenience APIs.
+type RegexErr = #badPattern;
+
+/// Single bytecode instruction kind in the compiled Thompson NFA / PikeVM program.
+type InstOp = #char(int)
+    | #any
+    | #class(int)
+    | #jmp
+    | #split
+    | #save(int)
+    | #assertStart
+    | #assertEnd
+    | #match;
+
+/// Byte-range character class (`[a-z]`, `[^a-z]`) referenced by `#class(id)` instructions.
+struct CharClass { negated: bool, lo: [int], hi: [int] }
+
+/// Single Thompson NFA / PikeVM instruction with up to two outgoing program counters (`-1` = absent).
+struct Inst { op: InstOp, out1: int, out2: int }
+
+/// Compiled linear-time Thompson NFA + PikeVM regular expression.
+struct CompiledRegex { insts: [Inst], classes: [CharClass], start: int, num_groups: int }
+
+/// Half-open byte span `[start, end)` for a match or submatch capture (`-1` when not participated).
+struct CaptureSpan { start: int, end: int }
+
+/// Match result containing overall `[start, end)` span and all capture group spans (`captures[0]` is full).
+struct RegexMatch { start: int, end: int, captures: [CaptureSpan] }
+
+local struct Frag { start: int, end: int }
+
+local struct Builder { pat: Bytes, pos: int, insts: [Inst], classes: [CharClass], groups: int, ok: bool }
+
+local struct Thread { pc: int, caps: [int] }
+
+local struct Closure { list: [Thread], seen: [int] }
+
+local C = {
+    #none -> -1,
+    #maxStates -> 4096,
+    #maxDepth -> 64,
+    #maxGroups -> 16,
+    #bTab -> 9,
+    #bNl -> 10,
+    #bCr -> 13,
+    #bDollar -> 36,
+    #bLParen -> 40,
+    #bRParen -> 41,
+    #bStar -> 42,
+    #bPlus -> 43,
+    #bDash -> 45,
+    #bDot -> 46,
+    #bColon -> 58,
+    #bQuest -> 63,
+    #bLBrack -> 91,
+    #bBackslash -> 92,
+    #bRBrack -> 93,
+    #bCaret -> 94,
+    #bLowN -> 110,
+    #bLowR -> 114,
+    #bLowT -> 116,
+    #bPipe -> 124,
+    #pair -> 2,
+};
+
+local get_i(a: [int], i: int, d: int) -> int = if i >= 0 && i < a.len { a[i] } else { d };
+
+local set_i(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local mk_filled(n: int, v: int) -> [int] = loop i {
+    initial .a: [int] = [];
+    while i < n;
+    a*.push(v);
+}.a;
+
+local push_t(stk: [Thread], pc: int, caps: [int]) -> [Thread] = if pc >= 0 {
+    stk.push(Thread(pc:, caps:))
+} else { stk };
+
+local decode_esc(b: int) -> int = if b == C[#bLowN] { C[#bNl] } else if b == C[#bLowR] { C[#bCr] } else if b
+    == C[#bLowT] { C[#bTab] } else { b };
+
+local is_quant(ch: int) -> bool = ch == C[#bStar] || ch == C[#bPlus] || ch == C[#bQuest];
+
+local fail_b(b: Builder) -> (Builder, Frag) = (b with { ok = false }, Frag(start: 0, end: 0));
+
+local add_inst(b: Builder, op: InstOp, o1: int, o2: int) -> (Builder, int) = if !b.ok
+    || b.insts.len >= C[#maxStates] { (b with { ok = false }, 0) } else {
+    (b with { insts = b.insts.push(Inst(op:, out1: o1, out2: o2)) }, b.insts.len)
+};
+
+local patch_inst(b: Builder, idx: int, op: InstOp, o1: int, o2: int) -> Builder = if !b.ok
+    || idx < 0
+    || idx >= b.insts.len { b } else { b with { insts = b.insts.set(idx, Inst(op:, out1: o1, out2: o2)) } };
+
+local patch1(b: Builder, idx: int, tgt: int) -> Builder = if !b.ok || idx < 0 || idx >= b.insts.len {
+    b
+} else { patch_inst(b, idx, b.insts[idx].op, tgt, b.insts[idx].out2) };
+
+local emit_one(b: Builder, op: InstOp) -> (Builder, Frag) {
+    (b1, se) = add_inst(b, #jmp, C[#none], C[#none]);
+    (b2, s0) = add_inst(b1, op, se, C[#none]);
+    (b2, Frag(start: s0, end: se))
+}
+
+local wrap_save(b: Builder, f: Frag, group: int) -> (Builder, Frag) {
+    slot = group * C[#pair];
+    (b1, s_open) = add_inst(b, #save(slot), f.start, C[#none]);
+    (b2, s_out) = add_inst(b1, #jmp, C[#none], C[#none]);
+    (b3, s_close) = add_inst(b2, #save(slot + 1), s_out, C[#none]);
+    (patch1(b3, f.end, s_close), Frag(start: s_open, end: s_out))
+}
+
+local wrap_quant(b: Builder, f: Frag, q: int, lazy: bool) -> (Builder, Frag) {
+    (b1, se) = add_inst(b, #jmp, C[#none], C[#none]);
+    o1 = if lazy { se } else { f.start };
+    o2 = if lazy { f.start } else { se };
+    if q == C[#bPlus] { (patch_inst(b1, f.end, #split, o1, o2), Frag(start: f.start, end: se)) } else {
+        (b2, s0) = add_inst(b1, #split, o1, o2);
+        (patch1(b2, f.end, if q == C[#bStar] { s0 } else { se }), Frag(start: s0, end: se))
+    }
+}
+
+local chain_f(b: Builder, has: bool, acc: Frag, nxt: Frag) -> (Builder, Frag) = if has {
+    (patch1(b, acc.end, nxt.start), Frag(start: acc.start, end: nxt.end))
+} else { (b, nxt) };
+
+local cls_item(pat: Bytes, pos: int) -> (int, int, bool) = if pos >= pat.len {
+    (0, pos, false)
+} else if pat[pos] == C[#bBackslash] {
+    if pos + 1 >= pat.len { (0, pos, false) } else { (decode_esc(pat[pos + 1]), pos + 2, true) }
+} else { (pat[pos], pos + 1, true) };
+
+local parse_bracket(pat: Bytes, start: int) -> (CharClass, int, bool) {
+    p0 = start + 1;
+    neg = p0 < pat.len && pat[p0] == C[#bCaret];
+    st = loop _k {
+        initial .p = if neg { p0 + 1 } else { p0 };
+        initial .los: [int] = [];
+        initial .his: [int] = [];
+        initial .ok = true;
+        initial .closed = false;
+        while ok && !closed && p < pat.len;
+        if pat[p] == C[#bRBrack] {
+            closed' = true;
+            p' = p + 1;
+        } else {
+            (lb, pa, ok1) = cls_item(pat, p);
+            is_rng = ok1 && pa + 1 < pat.len && pat[pa] == C[#bDash] && pat[pa + 1] != C[#bRBrack];
+            (hb, pn, ok2) = if is_rng { cls_item(pat, pa + 1) } else { (lb, pa, ok1) };
+            ok' = ok2 && lb <= hb;
+            if ok2 && lb <= hb {
+                los*.push(lb);
+                his*.push(hb);
+                p' = pn;
+            };
+        };
+    };
+    (CharClass(negated: neg, lo: st.los, hi: st.his), st.p, st.ok && st.closed && st.los.len > 0)
+}
+
+local parse_group(b: Builder, depth: int) -> (Builder, Frag) {
+    p1 = b.pos + 1;
+    is_nc = p1 < b.pat.len && b.pat[p1] == C[#bQuest];
+    if is_nc && (p1 + 1 >= b.pat.len || b.pat[p1 + 1] != C[#bColon]) { fail_b(b) } else if !is_nc
+        && b.groups >= C[#maxGroups] { fail_b(b) } else {
+        gid = if is_nc { 0 } else { b.groups + 1 };
+        b0 = b with { pos = if is_nc { p1 + 2 } else { p1 }, groups = if is_nc { b.groups } else { gid } };
+        (b1, f) = parse_expr(b0, depth + 1);
+        if b1.ok && b1.pos < b1.pat.len && b1.pat[b1.pos] == C[#bRParen] {
+            b2 = b1 with { pos = b1.pos + 1 };
+            if is_nc { (b2, f) } else { wrap_save(b2, f, gid) }
+        } else { fail_b(b1) }
+    }
+}
+
+local parse_atom(b: Builder, depth: int) -> (Builder, Frag) {
+    if !b.ok || b.pos >= b.pat.len || depth > C[#maxDepth] { fail_b(b) } else {
+        ch = b.pat[b.pos];
+        if ch == C[#bLParen] { parse_group(b, depth) } else if ch == C[#bLBrack] {
+            (cc, np, ok) = parse_bracket(b.pat, b.pos);
+            if !ok { fail_b(b) } else {
+                emit_one(b with { pos = np, classes = b.classes.push(cc) }, #class(b.classes.len))
+            }
+        } else if ch == C[#bBackslash] {
+            if b.pos + 1 >= b.pat.len { fail_b(b) } else {
+                emit_one(b with { pos = b.pos + 2 }, #char(decode_esc(b.pat[b.pos + 1])))
+            }
+        } else if ch == C[#bRParen] || ch == C[#bPipe] || is_quant(ch) { fail_b(b) } else {
+            op: InstOp = if ch == C[#bDot] { #any } else if ch == C[#bCaret] { #assertStart } else if ch
+                == C[#bDollar] { #assertEnd } else { #char(ch) };
+            emit_one(b with { pos = b.pos + 1 }, op)
+        }
+    }
+}
+
+local parse_piece(b: Builder, depth: int) -> (Builder, Frag) {
+    (b1, f1) = parse_atom(b, depth);
+    if !b1.ok || b1.pos >= b1.pat.len { (b1, f1) } else {
+        q = b1.pat[b1.pos];
+        if !is_quant(q) { (b1, f1) } else {
+            p1 = b1.pos + 1;
+            lazy = p1 < b1.pat.len && b1.pat[p1] == C[#bQuest];
+            p2 = if lazy { p1 + 1 } else { p1 };
+            if p2 < b1.pat.len && is_quant(b1.pat[p2]) { fail_b(b1) } else {
+                wrap_quant(b1 with { pos = p2 }, f1, q, lazy)
+            }
+        }
+    }
+}
+
+local parse_branch(b: Builder, depth: int) -> (Builder, Frag) {
+    st = loop _k {
+        initial .cb = b;
+        initial .acc = Frag(start: 0, end: 0);
+        initial .has = false;
+        initial .done = false;
+        while cb.ok && !done;
+        if cb.pos >= cb.pat.len || cb.pat[cb.pos] == C[#bPipe] || cb.pat[cb.pos] == C[#bRParen] {
+            done' = true;
+        } else {
+            (nb, pf) = parse_piece(cb, depth);
+            (cb2, a2) = chain_f(nb, has, acc, pf);
+            cb' = cb2;
+            acc' = a2;
+            has' = true;
+        };
+    };
+    if !st.cb.ok || st.has { (st.cb, st.acc) } else {
+        (b1, s0) = add_inst(st.cb, #jmp, C[#none], C[#none]);
+        (b1, Frag(start: s0, end: s0))
+    }
+}
+
+local parse_expr(b: Builder, depth: int) -> (Builder, Frag) {
+    (b1, left0) = parse_branch(b, depth);
+    st = loop _k {
+        initial .cb = b1;
+        initial .acc = left0;
+        initial .done = false;
+        while cb.ok && !done;
+        if cb.pos >= cb.pat.len || cb.pat[cb.pos] != C[#bPipe] {
+            done' = true;
+        } else {
+            (nb, rhs) = parse_branch(cb with { pos = cb.pos + 1 }, depth);
+            (nb2, se) = add_inst(nb, #jmp, C[#none], C[#none]);
+            (nb3, s0) = add_inst(nb2, #split, acc.start, rhs.start);
+            cb' = patch1(patch1(nb3, acc.end, se), rhs.end, se);
+            acc' = Frag(start: s0, end: se);
+        };
+    };
+    (st.cb, st.acc)
+}
+
+/// Compiles [pattern] into a linear-time Thompson NFA + PikeVM program.
+/// ## Params
+/// - `pattern`: Regex pattern (`.`, `^`, `$`, `[a-z]`, `[^...]`, `*`, `+`, `?`, `|`, `(...)`).
+/// ## Returns
+/// [CompiledRegex] on success, or `#badPattern` on syntax error or budget overflow.
+regex_compile(pattern: Utf8String) -> CompiledRegex | RegexErr {
+    b0 = Builder(pat: pattern.bytes(), pos: 0, insts: [], classes: [], groups: 0, ok: true);
+    (b1, frag) = parse_expr(b0, 0);
+    if !b1.ok || b1.pos != b1.pat.len { #badPattern } else {
+        (b2, wrapped) = wrap_save(b1, frag, 0);
+        if !b2.ok { #badPattern } else {
+            b3 = patch_inst(b2, wrapped.end, #match, C[#none], C[#none]);
+            CompiledRegex(insts: b3.insts, classes: b3.classes, start: wrapped.start, num_groups: b3.groups)
+        }
+    }
+}
+
+/// Returns the compiled instruction count in [re].
+/// ## Params
+/// - `re`: Compiled regular expression.
+/// ## Returns
+/// Total instruction count.
+regex_state_count(re: CompiledRegex) -> int = re.insts.len;
+
+/// Returns the number of capturing groups `(...)` in [re] (excluding group 0).
+/// ## Params
+/// - `re`: Compiled regular expression.
+/// ## Returns
+/// Capturing group count (`0..16`).
+regex_group_count(re: CompiledRegex) -> int = re.num_groups;
+
+local class_matches(cc: CharClass, byte: int) -> bool = loop i {
+    initial .found = false;
+    while i < cc.lo.len && !found;
+    found' = byte >= cc.lo[i] && byte <= cc.hi[i];
+}.found
+    != cc.negated;
+
+local inst_matches(re: CompiledRegex, op: InstOp, byte: int) -> bool = match op {
+    #char(b) -> b == byte,
+    #any -> byte != C[#bNl],
+    #class(cid) -> cid >= 0 && cid < re.classes.len && class_matches(re.classes[cid], byte),
+    _ -> false,
+};
+
+local add_thread(re: CompiledRegex, cl: Closure, gen: int, t0: Thread, pos: int, tlen: int) -> Closure {
+    st = loop _k {
+        initial .stk: [Thread] = push_t([], t0.pc, t0.caps);
+        initial .out = cl.list;
+        initial .seen = cl.seen;
+        while stk.len > 0;
+        (stk1, cur) = match stk.pop() { #empty -> ([], Thread(pc: C[#none], caps: [])), pair -> pair };
+        if cur.pc >= 0 && cur.pc < re.insts.len && get_i(seen, cur.pc, 0) != gen {
+            seen' = set_i(seen, cur.pc, gen);
+            ins = re.insts[cur.pc];
+            stk' = match ins.op {
+                #jmp -> push_t(stk1, ins.out1, cur.caps),
+                #split -> push_t(push_t(stk1, ins.out2, cur.caps), ins.out1, cur.caps),
+                #save(slot) -> push_t(stk1, ins.out1, set_i(cur.caps, slot, pos)),
+                #assertStart -> if pos == 0 { push_t(stk1, ins.out1, cur.caps) } else { stk1 },
+                #assertEnd -> if pos == tlen { push_t(stk1, ins.out1, cur.caps) } else { stk1 },
+                _ -> stk1,
+            };
+            if match ins.op {
+                #char(_) -> true,
+                #any -> true,
+                #class(_) -> true,
+                #match -> true,
+                _ -> false,
+            } {
+                out*.push(cur);
+            };
+        } else {
+            stk' = stk1;
+        };
+    };
+    Closure(list: st.out, seen: st.seen)
+}
+
+local build_match(slots: [int], num_groups: int) -> RegexMatch {
+    cnt = num_groups + 1;
+    caps = loop g {
+        initial .arr: [CaptureSpan] = [];
+        while g < cnt;
+        s = get_i(slots, g * C[#pair], C[#none]);
+        e = get_i(slots, g * C[#pair] + 1, C[#none]);
+        arr*.push(CaptureSpan(start: s, end: e));
+    }.arr;
+    RegexMatch(start: get_i(slots, 0, C[#none]), end: get_i(slots, 1, C[#none]), captures: caps)
+}
+
+local pike_run(re: CompiledRegex, tb: Bytes, start_pos: int, full: bool) -> RegexMatch | #noMatch {
+    init_caps = mk_filled((re.num_groups + 1) * C[#pair], C[#none]);
+    cl0 = Closure(list: [], seen: mk_filled(re.insts.len, 0));
+    t0 = Thread(pc: re.start, caps: init_caps);
+    c0 = add_thread(re, cl0, 1, t0, start_pos, tb.len);
+    st = loop _step {
+        initial .pos = start_pos;
+        initial .clist = c0.list;
+        initial .seen = c0.seen;
+        initial .gen = 1;
+        initial .has_match = false;
+        initial .best = init_caps;
+        while pos <= tb.len && (clist.len > 0 || !full && !has_match);
+        gn = gen + 1;
+        step = loop i {
+            initial .cl = Closure(list: [], seen:);
+            initial .hit = false;
+            initial .bm = best;
+            initial .hm = has_match;
+            while i < clist.len && !hit;
+            t = clist[i];
+            ins = re.insts[t.pc];
+            if ins.op is #match {
+                if !full || pos == tb.len {
+                    bm' = t.caps;
+                    hm' = true;
+                    hit' = true;
+                };
+            } else if pos < tb.len && inst_matches(re, ins.op, tb[pos]) {
+                cl' = add_thread(re, cl, gn, Thread(pc: ins.out1, caps: t.caps), pos + 1, tb.len);
+            };
+        };
+        nxt = if !full && !step.hm && pos < tb.len { add_thread(re, step.cl, gn, t0, pos + 1, tb.len) } else {
+            step.cl
+        };
+        clist' = nxt.list;
+        seen' = nxt.seen;
+        gen' = gn;
+        best' = step.bm;
+        has_match' = step.hm;
+        pos' = pos + 1;
+    };
+    if !st.has_match { #noMatch } else { build_match(st.best, re.num_groups) }
+}
+
+local run_str(re: CompiledRegex, text: Utf8String, full: bool) -> RegexMatch | #noMatch = pike_run(
+    re,
+    text.bytes(),
+    0,
+    full,
+);
+
+/// Finds the leftmost-first match and submatch captures of [re] in [text] in `O(m * n)` time.
+/// ## Params
+/// - `re`, `text`: Compiled regular expression and input UTF-8 string.
+/// ## Returns
+/// [RegexMatch] with full and submatch spans, or `#noMatch`.
+regex_find(re: CompiledRegex, text: Utf8String) -> RegexMatch | #noMatch = run_str(re, text, false);
+
+/// Matches [re] against all of [text] and extracts submatch captures in `O(m * n)` time.
+/// ## Params
+/// - `re`, `text`: Compiled regular expression and full input UTF-8 string.
+/// ## Returns
+/// [RegexMatch] with full and submatch spans, or `#noMatch`.
+regex_full_captures(re: CompiledRegex, text: Utf8String) -> RegexMatch | #noMatch = run_str(re, text, true);
+
+/// Returns `true` iff [re] matches any substring of [text] in `O(m * n)` time.
+/// ## Params
+/// - `re`, `text`: Compiled regular expression and input UTF-8 string.
+/// ## Returns
+/// `true` if a match exists, `false` otherwise.
+regex_is_match(re: CompiledRegex, text: Utf8String) -> bool = !(run_str(re, text, false) is #noMatch);
+
+/// Returns `true` iff [re] matches the entire [text] string in `O(m * n)` time.
+/// ## Params
+/// - `re`, `text`: Compiled regular expression and input UTF-8 string.
+/// ## Returns
+/// `true` if the full string matches, `false` otherwise.
+regex_full_match(re: CompiledRegex, text: Utf8String) -> bool = !(run_str(re, text, true) is #noMatch);
+
+/// Finds all non-overlapping leftmost-first matches of [re] in [text].
+/// ## Params
+/// - `re`, `text`: Compiled regular expression and input UTF-8 string.
+/// ## Returns
+/// Ordered list of non-overlapping [RegexMatch] values.
+regex_find_all(re: CompiledRegex, text: Utf8String) -> [RegexMatch] {
+    tb = text.bytes();
+    loop _k {
+        initial .off = 0;
+        initial .out: [RegexMatch] = [];
+        initial .done = false;
+        while !done && off <= tb.len;
+        match pike_run(re, tb, off, false) {
+            #noMatch -> {
+                done' = true;
+            },
+            m -> {
+                out*.push(m);
+                off' = if m.end > m.start { m.end } else { m.end + 1 };
+            },
+        };
+    }.out
+}
+
+/// Returns the half-open byte span `[start, end)` for capture [group] in [m], or `#noMatch`.
+/// ## Params
+/// - `m`, `group`: Match result and capture group index (`0` = full match, `1..N` = groups).
+/// ## Returns
+/// [CaptureSpan] when the group participated, or `#noMatch`.
+regex_capture_span(m: RegexMatch, group: int) -> CaptureSpan | #noMatch = if group < 0
+    || group >= m.captures.len { #noMatch } else {
+    sp = m.captures[group];
+    if sp.start < 0 || sp.end < sp.start { #noMatch } else { sp }
+};
+
+/// Slices the matched substring for capture [group] from [text], or returns `#noMatch`.
+/// ## Params
+/// - `m`, `text`, `group`: Match result, original input string, and capture group index (`0..N`).
+/// ## Returns
+/// Matched substring for [group], or `#noMatch`.
+regex_capture_text(m: RegexMatch, text: Utf8String, group: int) -> Utf8String | #noMatch {
+    match regex_capture_span(m, group) {
+        #noMatch -> #noMatch,
+        sp -> if sp.end <= text.bytes().len { text.slice(sp.start, sp.end) } else { #noMatch },
+    }
+}
+
+/// Compiles [pat] and returns `true` iff it matches any substring of [text].
+/// ## Params
+/// - `pat`, `text`: Regular expression pattern and input UTF-8 string.
+/// ## Returns
+/// `bool` match result, or `#badPattern` if [pat] is invalid.
+regex_match_str(pat: Utf8String, text: Utf8String) -> bool | RegexErr = match regex_compile(pat) {
+    #badPattern -> #badPattern,
+    re -> regex_is_match(re, text),
+};
+
+/// Compiles [pat] and returns `true` iff it matches the entire [text] string.
+/// ## Params
+/// - `pat`, `text`: Regular expression pattern and input UTF-8 string.
+/// ## Returns
+/// `bool` full-match result, or `#badPattern` if [pat] is invalid.
+regex_full_match_str(pat: Utf8String, text: Utf8String) -> bool | RegexErr = match regex_compile(pat) {
+    #badPattern -> #badPattern,
+    re -> regex_full_match(re, text),
+};
