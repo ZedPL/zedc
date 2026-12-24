@@ -1,406 +1,103 @@
-//! Fail-closed Beyond-Perceus Dead-Owner Linear Field-Stealing (`s1_box_take_field`) Low-ZIR pass for
-//! `zed/selfhost/stage1_driver/`.
-//!
-//! Pure module (`PortCaps = []`). Within each basic block, locates final `s1_rc_drop(base)` sites where
-//! `base` has no subsequent uses in the block and is not live-out of the block across the CFG, then scans
-//! backward over `IR_LOAD_I64(base, off)` + adjacent unused `s1_rc_dup(ld)` pairs for the final read of each
-//! 8-byte-aligned field offset and rewrites them to `IR_CONST_I64(off div 8)` +
-//! `s1_box_take_field(base, fpos)`. Skips `@cryptosafe` functions verbatim and validates every transformed
-//! `IrFunc` via `ir_validate`.
+//! Fail-closed Beyond-Perceus Dead-Owner & Cross-Block Per-Field Stealing (`s1_box_take_field` and
+//! zero-symbol inline Low-ZIR `rc == 1` stealing) plus dead-container param ownership reclaim
+//! (`PortCaps = []`).
+
+PortCaps = [];
 
 import bytes_util.{fill_ints, gi, si};
-import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import inst.{CC};
+import ir.{IR, IrFunc};
 import ir_validate.{ir_build_block_map, ir_validate};
+import lower_bigint.{IR_RC_DUP_INLINE};
+import stage1_driver.ir_opt_field_steal_helpers.{
+    fs_can_steal,
+    fs_emit_raw,
+    fs_insert_drop0,
+    fs_reclaim_pos,
+    fs_scan_reclaim,
+};
+import stage1_driver.ir_opt_rc_coalesce.{
+    rc_clear_ops,
+    rc_count_uses,
+    rc_find_ext_sym,
+    rc_push_inst,
+    rc_rebuild_delete,
+};
 import stage1_driver.lower_frames.{ExtPool, ext_pool_intern};
-
-local FS_K = { #none -> -1, #word_bytes -> 8 };
 
 /// Summary counters returned by [optimize_field_steal_fn] and [optimize_field_steal_workspace].
 struct FieldStealStats { loads_stolen: int, dups_elided: int, fns_skipped_cryptosafe: int }
 
-local mk_stats(ls: int, de: int, sk: int) -> FieldStealStats = FieldStealStats(
+local mk_st(ls: int, de: int, sk: int) -> FieldStealStats = FieldStealStats(
     loads_stolen: ls,
     dups_elided: de,
     fns_skipped_cryptosafe: sk,
 );
 
 /// Returns a zeroed [FieldStealStats] record.
-field_steal_stats_zero() -> FieldStealStats = mk_stats(0, 0, 0);
+field_steal_stats_zero() -> FieldStealStats = mk_st(0, 0, 0);
 
-local find_ext_sym(exts: ExtPool, fn_cnt: int, name: Utf8String) -> int = match exts.by_name.get(name) {
-    #notFound -> FS_K[#none],
-    idx -> fn_cnt + idx,
-};
-
-local ext_name(exts: ExtPool, fn_cnt: int, sym: int) -> Utf8String {
-    idx = sym - fn_cnt;
-    if idx >= 0 && idx < exts.names.len then exts.names[idx] else ""
-}
-
-local str_has_prefix(s: Utf8String, pfx: Utf8String) -> bool = s.byte_len >= pfx.byte_len
-    && s.slice(0, pfx.byte_len) == pfx;
-
-local is_non_box_ext(nm: Utf8String) -> bool = str_has_prefix(nm, "s1_arr_")
-    || str_has_prefix(nm, "s1_str_")
-    || str_has_prefix(nm, "s1_map_")
-    || str_has_prefix(nm, "s1_set_")
-    || str_has_prefix(nm, "s1_bytes_")
-    || str_has_prefix(nm, "s1_bigint_")
-    || str_has_prefix(nm, "s1_rat_")
-    || str_has_prefix(nm, "s1_iset_")
-    || nm == "s1_heap_alloc";
-
-/// Returns `true` when [base] is statically known to not be a `S1_KIND_BOX`/`BOX_BIG`/`PAIR` pointer.
-local is_known_non_box_def(f: IrFunc, exts: ExtPool, fn_cnt: int, base: int) -> bool {
-    if base < 0 || base >= f.ops.len { true } else {
-        op = gi(f.ops, base, FS_K[#none]);
-        if op == IR[#const_i64]
-            || op == IR[#const_f64]
-            || op == IR[#rodata_addr]
-            || op == IR[#rodata_f64]
-            || op == IR[#sym_addr_abs64]
-            || op == IR[#sym_addr_pc32]
-            || op >= IR[#add] && op <= IR[#tzcnt] { true } else if op == IR[#call] || op == IR[#call_word] {
-            is_non_box_ext(ext_name(exts, fn_cnt, gi(f.a0, base, FS_K[#none])))
-        } else { false }
-    }
-}
-
-local inc_use(cnt: [int], v: int, n: int) -> [int] = if v >= 0 && v < n {
-    si(cnt, v, gi(cnt, v, 0) + 1)
-} else { cnt };
-
-local inc_slice(cnt: [int], arr: [int], s: int, l: int, n: int) -> [int] = loop k {
-    initial .cc = cnt;
-    while k < l;
-    cc' = inc_use(cc, gi(arr, s + k, FS_K[#none]), n);
-}.cc;
-
-/// Counts total SSA uses of every vreg across [f].
-local count_vreg_uses(f: IrFunc) -> [int] {
-    n = f.ops.len;
-    loop i {
-        initial .cnt = fill_ints(n, 0);
-        while i < n;
-        op = gi(f.ops, i, FS_K[#none]);
-        c1 = if ir_uses_a0(op) then inc_use(cnt, gi(f.a0, i, FS_K[#none]), n) else cnt;
-        c2 = if ir_uses_a1(op) then inc_use(c1, gi(f.a1, i, FS_K[#none]), n) else c1;
-        c3 = if ir_uses_a2(op) then inc_use(c2, gi(f.a2, i, FS_K[#none]), n) else c2;
-        c4 = if ir_uses_call_args(op) { inc_slice(c3, f.call_args, gi(f.a1, i, 0), gi(f.a2, i, 0), n) } else {
-            c3
-        };
-        cnt' = if op == IR[#jmp] then inc_slice(c4, f.phi_srcs, gi(f.a1, i, 0), gi(f.a2, i, 0), n) else c4;
-    }.cnt
-}
-
-local slice_has(arr: [int], s: int, l: int, target: int) -> bool = if s < 0 || l <= 0 || s + l > arr.len {
-    false
-} else {
-    loop k {
-        initial .found = false;
-        while k < l && !found;
-        if gi(arr, s + k, FS_K[#none]) == target {
-            found' = true;
-        };
-    }.found
-};
-
-/// Returns `true` iff instruction [i] in [f] reads SSA vreg [target].
-local inst_uses_vreg(f: IrFunc, i: int, target: int) -> bool {
-    op = gi(f.ops, i, FS_K[#none]);
-    ir_uses_a0(op) && gi(f.a0, i, FS_K[#none]) == target
-        || ir_uses_a1(op) && gi(f.a1, i, FS_K[#none]) == target
-        || ir_uses_a2(op) && gi(f.a2, i, FS_K[#none]) == target
-        || ir_uses_call_args(op) && slice_has(f.call_args, gi(f.a1, i, 0), gi(f.a2, i, 0), target)
-        || op == IR[#jmp] && slice_has(f.phi_srcs, gi(f.a1, i, 0), gi(f.a2, i, 0), target)
-}
-
-/// Returns `true` if [target] participates in an uncounted SSA pointer alias (`select` or bitwise/arith).
-local has_uncounted_alias(f: IrFunc, target: int) -> bool = loop i {
-    initial .bad = false;
-    while i < f.ops.len && !bad;
-    op = gi(f.ops, i, FS_K[#none]);
-    if (op == IR[#select] || op >= IR[#add] && op <= IR[#shr]) && inst_uses_vreg(f, i, target) {
-        bad' = true;
-    };
-}.bad;
-
-local block_uses_vreg(f: IrFunc, b: int, target: int) -> bool {
-    (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
-    loop k {
-        initial .found = false;
-        while k < bl && !found;
-        if inst_uses_vreg(f, bs + k, target) {
-            found' = true;
-        };
-    }.found
-}
-
-local push_if_unvisited(nb: int, s: int, def_blk: int, is_param: bool, vis: [int], q: [int]) -> (
-    [int],
-    [int],
-) = if s >= 0 && s < nb && gi(vis, s, 1) == 0 && (is_param || s != def_blk) {
-    (si(vis, s, 1), q.push(s))
-} else { (vis, q) };
-
-local push_block_succs(f: IrFunc, b: int, def_blk: int, is_param: bool, vis: [int], q: [int]) -> (
-    [int],
-    [int],
-) {
-    (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
-    if bl <= 0 { (vis, q) } else {
-        t = bs + bl - 1;
-        op = gi(f.ops, t, FS_K[#none]);
-        if op == IR[#jmp] {
-            push_if_unvisited(f.num_blocks, gi(f.a0, t, FS_K[#none]), def_blk, is_param, vis, q)
-        } else if op == IR[#br_if] {
-            (v1, q1) = push_if_unvisited(f.num_blocks, gi(f.a1, t, FS_K[#none]), def_blk, is_param, vis, q);
-            push_if_unvisited(f.num_blocks, gi(f.a2, t, FS_K[#none]), def_blk, is_param, v1, q1)
-        } else { (vis, q) }
-    }
-}
-
-/// Exact CFG backward-liveness check: returns `true` iff [base] is live-out of block [b].
-local is_live_out_of_block(f: IrFunc, b: int, base: int, def_blk: int) -> bool {
-    is_param = gi(f.ops, base, FS_K[#none]) == IR[#param];
-    (v0, q0) = push_block_succs(f, b, def_blk, is_param, fill_ints(f.num_blocks, 0), []);
-    loop head {
-        initial .vis = v0;
-        initial .q = q0;
-        initial .live = false;
-        while head < q.len && !live;
-        cur = gi(q, head, FS_K[#none]);
-        if block_uses_vreg(f, cur, base) {
-            live' = true;
-        } else {
-            (vis', q') = push_block_succs(f, cur, def_blk, is_param, vis, q);
-        };
-    }.live
-}
-
-local used_after_in_block(f: IrFunc, b: int, d_idx: int, base: int) -> bool {
-    end = gi(f.block_start, b, 0) + gi(f.block_len, b, 0);
-    loop j {
-        initial .used = false;
-        while d_idx + 1 + j < end && !used;
-        if inst_uses_vreg(f, d_idx + 1 + j, base) {
-            used' = true;
-        };
-    }.used
-}
-
-local is_rc_call_on(f: IrFunc, idx: int, sym: int, arg: int) -> bool = idx >= 0
-    && idx < f.ops.len
-    && gi(f.ops, idx, FS_K[#none]) == IR[#call]
-    && gi(f.a0, idx, FS_K[#none]) == sym
-    && gi(f.a2, idx, 0) == 1
-    && gi(f.call_args, gi(f.a1, idx, 0), FS_K[#none]) == arg;
-
-local struct StealPlan { steal_base: [int], steal_fpos: [int], stolen: int }
-
-/// Scans backward from `d_idx - 1` to `bs` for stealable `IR_LOAD_I64(base, off)` + `s1_rc_dup(ld)` pairs.
-local scan_drop_site(
-    f: IrFunc,
-    dup_sym: int,
-    uses: [int],
-    bs: int,
-    d_idx: int,
-    base: int,
-    plan: StealPlan,
-) -> StealPlan {
-    res = loop step {
-        initial .sb = plan.steal_base;
-        initial .sf = plan.steal_fpos;
-        initial .cnt = plan.stolen;
-        initial .seen: Map(int, int) = Map();
-        initial .stop = false;
-        while d_idx - 1 - step >= bs && !stop;
-        k = d_idx - 1 - step;
-        if k == base {
-            stop' = true;
-        } else if inst_uses_vreg(f, k, base) {
-            op = gi(f.ops, k, FS_K[#none]);
-            if op == IR[#load_i64] && gi(f.a0, k, FS_K[#none]) == base {
-                off = gi(f.imm, k, FS_K[#none]);
-                fpos = off div FS_K[#word_bytes];
-                can_steal = off >= 0
-                    && fpos * FS_K[#word_bytes] == off
-                    && gi(f.types, k, FS_K[#none]) == TY[#i64]
-                    && k + 1 < d_idx
-                    && is_rc_call_on(f, k + 1, dup_sym, k)
-                    && gi(uses, k + 1, 1) == 0
-                    && !seen.contains(off)
-                    && gi(sb, k, FS_K[#none]) < 0;
-                if can_steal {
-                    (sb', sf', cnt') = (si(sb, k, base), si(sf, k, fpos), cnt + 1);
-                };
-                seen' = seen.set(off, 1);
-            } else if op == IR[#load_f64] && gi(f.a0, k, FS_K[#none]) == base {
-                seen' = seen.set(gi(f.imm, k, FS_K[#none]), 1);
-            } else {
-                stop' = true;
-            };
-        };
-    };
-    StealPlan(steal_base: res.sb, steal_fpos: res.sf, stolen: res.cnt)
-}
-
-/// Scans one basic block [b] for dead-owner `s1_rc_drop(base)` sites and accumulates steal decisions.
-local scan_block_drops(
-    f: IrFunc,
-    exts: ExtPool,
-    fn_cnt: int,
-    dup_sym: int,
-    drop_sym: int,
-    vblk: [int],
-    uses: [int],
-    b: int,
-    plan0: StealPlan,
-) -> StealPlan {
-    (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
-    loop k {
-        initial .plan = plan0;
-        while k < bl;
-        idx = bs + k;
-        if gi(f.ops, idx, FS_K[#none]) == IR[#call]
-            && gi(f.a0, idx, FS_K[#none]) == drop_sym
-            && gi(f.a2, idx, 0) == 1 {
-            base = gi(f.call_args, gi(f.a1, idx, 0), FS_K[#none]);
-            def_blk = gi(vblk, base, FS_K[#none]);
-            ok_base = base >= 0
-                && base < f.ops.len
-                && def_blk >= 0
-                && !is_known_non_box_def(f, exts, fn_cnt, base)
-                && !used_after_in_block(f, b, idx, base)
-                && !is_live_out_of_block(f, b, base, def_blk)
-                && !has_uncounted_alias(f, base);
-            if ok_base {
-                plan' = scan_drop_site(f, dup_sym, uses, bs, idx, base, plan);
-            };
-        };
-    }.plan
-}
-
-local build_vmap(n: int, steal_base: [int]) -> [int] = loop i {
-    initial .m = fill_ints(n, 0);
-    while i < n;
-    m' = si(m, i, if gi(steal_base, i, FS_K[#none]) >= 0 then i + 1 else i);
-}.m;
-
-local push_remapped_slice(dst: [int], src: [int], vmap: [int], s: int, l: int) -> [int] = loop c {
-    initial .out = dst;
-    while c < l;
-    out*.push(gi(vmap, gi(src, s + c, 0), 0));
-}.out;
-
-local push_copy_slice(dst: [int], src: [int], s: int, l: int) -> [int] = loop c {
-    initial .out = dst;
-    while c < l;
-    out*.push(gi(src, s + c, 0));
-}.out;
-
-local emit_normal_inst(f: IrFunc, vmap: [int], acc: IrFunc, idx: int) -> IrFunc {
-    op = gi(f.ops, idx, 0);
-    (u0, u1, u2) = (gi(f.a0, idx, 0), gi(f.a1, idx, 0), gi(f.a2, idx, 0));
-    m0 = if ir_uses_a0(op) then gi(vmap, u0, u0) else u0;
-    m1 = if ir_uses_a1(op) then gi(vmap, u1, u1) else u1;
-    m2 = if ir_uses_a2(op) then gi(vmap, u2, u2) else u2;
-    (is_ca, is_j) = (ir_uses_call_args(op), op == IR[#jmp]);
-    na1 = if is_ca then acc.call_args.len else if is_j then acc.phi_dsts.len else m1;
-    na2 = if is_ca || is_j then u2 else m2;
-    nc = if is_ca then push_remapped_slice(acc.call_args, f.call_args, vmap, u1, u2) else acc.call_args;
-    npd = if is_j then push_copy_slice(acc.phi_dsts, f.phi_dsts, u1, u2) else acc.phi_dsts;
-    nps = if is_j then push_remapped_slice(acc.phi_srcs, f.phi_srcs, vmap, u1, u2) else acc.phi_srcs;
-    acc with {
-        ops = acc.ops.push(op),
-        types = acc.types.push(gi(f.types, idx, 0)),
-        a0 = acc.a0.push(m0),
-        a1 = acc.a1.push(na1),
-        a2 = acc.a2.push(na2),
-        imm = acc.imm.push(gi(f.imm, idx, 0)),
-        secret = acc.secret.push(gi(f.secret, idx, 0)),
-        call_args = nc,
-        phi_dsts = npd,
-        phi_srcs = nps,
-    }
-}
-
-/// Rewrites stolen `(IR_LOAD_I64, s1_rc_dup)` pairs in-place into `(IR_CONST_I64(fpos), s1_box_take_field)`.
-local rewrite_ir_func(f: IrFunc, take_sym: int, steal_base: [int], steal_fpos: [int]) -> IrFunc {
-    n = f.ops.len;
-    vmap = build_vmap(n, steal_base);
-    empty = f with {
-        ops = [],
-        types = [],
-        a0 = [],
-        a1 = [],
-        a2 = [],
-        imm = [],
-        secret = [],
-        call_args = [],
-        phi_dsts = [],
-        phi_srcs = [],
-    };
-    loop i {
-        initial .acc = empty;
-        while i < n;
-        if gi(steal_base, i, FS_K[#none]) >= 0 {
-            acc' = acc with {
-                ops = acc.ops.push(IR[#const_i64]),
-                types = acc.types.push(TY[#i64]),
-                a0 = acc.a0.push(0),
-                a1 = acc.a1.push(0),
-                a2 = acc.a2.push(0),
-                imm = acc.imm.push(gi(steal_fpos, i, 0)),
-                secret = acc.secret.push(0),
-            };
-        } else if i > 0 && gi(steal_base, i - 1, FS_K[#none]) >= 0 {
-            raw_b = gi(steal_base, i - 1, 0);
-            mb = gi(vmap, raw_b, raw_b);
-            ca_s = acc.call_args.len;
-            acc' = acc with {
-                ops = acc.ops.push(IR[#call]),
-                types = acc.types.push(TY[#i64]),
-                a0 = acc.a0.push(take_sym),
-                a1 = acc.a1.push(ca_s),
-                a2 = acc.a2.push(2),
-                imm = acc.imm.push(0),
-                secret = acc.secret.push(gi(f.secret, i - 1, 0)),
-                call_args = acc.call_args.push(mb).push(i - 1),
-            };
-        } else {
-            acc' = emit_normal_inst(f, vmap, acc, i);
-        };
-    }.acc
-}
-
-/// Runs the fail-closed dead-owner linear field-stealing pass on one `IrFunc` [irf].
+/// Runs the fail-closed dead-owner & cross-block per-field stealing pass (`s1_box_take_field`) on [irf].
 optimize_field_steal_fn(irf: IrFunc, exts: ExtPool, fn_cnt: int) -> (IrFunc, ExtPool, FieldStealStats) {
-    if irf.cryptosafe { (irf, exts, mk_stats(0, 0, 1)) } else if irf.ops.len == 0 || irf.num_blocks <= 0 {
-        (irf, exts, field_steal_stats_zero())
+    if irf.cryptosafe { (irf, exts, mk_st(0, 0, 1)) } else if irf.ops.len == 0 || irf.num_blocks <= 0 {
+        (irf, exts, mk_st(0, 0, 0))
     } else {
-        dup_sym = find_ext_sym(exts, fn_cnt, "s1_rc_dup");
-        drop_sym = find_ext_sym(exts, fn_cnt, "s1_rc_drop");
-        if dup_sym < 0 || drop_sym < 0 { (irf, exts, field_steal_stats_zero()) } else {
+        (dup, drp) = (
+            rc_find_ext_sym(exts.names, fn_cnt, "s1_rc_dup"),
+            rc_find_ext_sym(exts.names, fn_cnt, "s1_rc_drop"),
+        );
+        if dup < 0 || drp < 0 { (irf, exts, mk_st(0, 0, 0)) } else {
             match ir_build_block_map(irf) {
-                #invalidIr -> (irf, exts, field_steal_stats_zero()),
+                #invalidIr -> (irf, exts, mk_st(0, 0, 0)),
                 vblk -> {
-                    (n, uses) = (irf.ops.len, count_vreg_uses(irf));
-                    plan = loop b {
-                        initial .p = StealPlan(
-                            steal_base: fill_ints(n, FS_K[#none]),
-                            steal_fpos: fill_ints(n, 0),
-                            stolen: 0,
+                    (n, us) = (irf.ops.len, rc_count_uses(irf));
+                    pl = loop k {
+                        initial .sb = fill_ints(n, -1);
+                        initial .sf = fill_ints(n, 0);
+                        initial .cnt = 0;
+                        while k < n;
+                        (ok, ba, fp) = fs_can_steal(
+                            irf,
+                            exts.names,
+                            fn_cnt,
+                            dup,
+                            drp,
+                            vblk,
+                            us,
+                            gi(vblk, k, 0),
+                            k,
                         );
-                        while b < irf.num_blocks;
-                        p' = scan_block_drops(irf, exts, fn_cnt, dup_sym, drop_sym, vblk, uses, b, p);
-                    }.p;
-                    if plan.stolen == 0 { (irf, exts, field_steal_stats_zero()) } else {
-                        (exts2, take_sym) = ext_pool_intern(exts, fn_cnt, "s1_box_take_field");
-                        cand = rewrite_ir_func(irf, take_sym, plan.steal_base, plan.steal_fpos);
-                        if ir_validate(cand) is [int] {
-                            (cand, exts2, mk_stats(plan.stolen, plan.stolen, 0))
-                        } else { (irf, exts, field_steal_stats_zero()) }
+                        (sb', sf', cnt') = if ok then (si(sb, k, ba), si(sf, k, fp), cnt + 1) else (
+                            sb,
+                            sf,
+                            cnt,
+                        );
+                    };
+                    if pl.cnt == 0 { (irf, exts, mk_st(0, 0, 0)) } else {
+                        (exts2, take_s) = ext_pool_intern(exts, fn_cnt, "s1_box_take_field");
+                        vm = loop i {
+                            initial .m = fill_ints(n, 0);
+                            while i < n;
+                            m' = si(m, i, if gi(pl.sb, i, -1) >= 0 then i + 1 else i);
+                        }.m;
+                        cand = loop i {
+                            initial .a = rc_clear_ops(irf);
+                            while i < n;
+                            if gi(pl.sb, i, -1) >= 0 {
+                                (a', _) = fs_emit_raw(a, IR[#const_i64], 0, 0, 0, gi(pl.sf, i, 0));
+                            } else if i > 0 && gi(pl.sb, i - 1, -1) >= 0 {
+                                mb = gi(vm, gi(pl.sb, i - 1, 0), 0);
+                                a0 = a with { call_args = a.call_args.push(mb).push(i - 1) };
+                                (a', _) = fs_emit_raw(a0, IR[#call], take_s, a.call_args.len, 2, 0);
+                            } else {
+                                a' = rc_push_inst(irf, vm, a, i);
+                            };
+                        }.a;
+                        if ir_validate(cand) is [int] then (cand, exts2, mk_st(pl.cnt, pl.cnt, 0)) else (
+                            irf,
+                            exts,
+                            mk_st(0, 0, 0),
+                        )
                     }
                 },
             }
@@ -416,17 +113,254 @@ optimize_field_steal_workspace(irs: [IrFunc], exts: ExtPool, fn_cnt: int) -> (
 ) {
     res = loop i {
         initial .out: [IrFunc] = [];
-        initial .cur_exts = exts;
-        initial .tot = field_steal_stats_zero();
+        initial .ce = exts;
+        initial .tot = mk_st(0, 0, 0);
         while i < irs.len;
-        (opt_fn, next_exts, st) = optimize_field_steal_fn(irs[i], cur_exts, fn_cnt);
-        out' = out.push(opt_fn);
-        cur_exts' = next_exts;
-        tot' = mk_stats(
-            tot.loads_stolen + st.loads_stolen,
-            tot.dups_elided + st.dups_elided,
-            tot.fns_skipped_cryptosafe + st.fns_skipped_cryptosafe,
+        (ofn, ne, st) = optimize_field_steal_fn(irs[i], ce, fn_cnt);
+        (out', ce', tot') = (
+            out.push(ofn),
+            ne,
+            mk_st(
+                tot.loads_stolen + st.loads_stolen,
+                tot.dups_elided + st.dups_elided,
+                tot.fns_skipped_cryptosafe + st.fns_skipped_cryptosafe,
+            ),
         );
     };
-    (res.out, res.cur_exts, res.tot)
+    (res.out, res.ce, res.tot)
+}
+
+local push_shift(f: IrFunc, vm: [int], acc: IrFunc, idx: int, sb: int) -> IrFunc {
+    a1 = rc_push_inst(f, vm, acc, idx);
+    last = a1.ops.len - 1;
+    op = gi(a1.ops, last, -1);
+    if op == IR[#jmp] {
+        t = gi(a1.a0, last, 0);
+        if t > sb then a1 with { a0 = si(a1.a0, last, t + 3) } else a1
+    } else if op == IR[#br_if] {
+        (t1, t2) = (gi(a1.a1, last, 0), gi(a1.a2, last, 0));
+        a1 with {
+            a1 = si(a1.a1, last, if t1 > sb then t1 + 3 else t1),
+            a2 = si(a1.a2, last, if t2 > sb then t2 + 3 else t2),
+        }
+    } else { a1 }
+}
+
+/// Emits the inline `rc == 1` + exact `S1_KIND_BOX` `ptr_mask` / `S1_KIND_PAIR` RC-slot fast/slow diamond.
+local emit_steal_diamond(h0: IrFunc, dup: int, sb: int, s_ba: int, s_ld: int, fp: int) -> (
+    IrFunc,
+    int,
+    int,
+    int,
+) {
+    has_pr = fp == 0 || fp == 1;
+    (h1, v_rc) = fs_emit_raw(h0, IR[#load_i64], s_ba, 0, 0, -16);
+    (h2, v_c1) = fs_emit_raw(h1, IR[#const_i64], 0, 0, 0, 1);
+    (h3, v_u) = fs_emit_raw(h2, IR[#cmp], v_rc, v_c1, CC[#e], 0);
+    (h4, v_mt) = fs_emit_raw(h3, IR[#load_i64], s_ba, 0, 0, -8);
+    (h5, v_c7) = fs_emit_raw(h4, IR[#const_i64], 0, 0, 0, 7);
+    (h6, v_kd) = fs_emit_raw(h5, IR[#and], v_mt, v_c7, 0, 0);
+    (h7, v_c5) = fs_emit_raw(h6, IR[#const_i64], 0, 0, 0, 5);
+    (h8, v_ib) = fs_emit_raw(h7, IR[#cmp], v_kd, v_c5, CC[#e], 0);
+    (h9, v_bit) = fs_emit_raw(h8, IR[#const_i64], 0, 0, 0, shl(1, 16 + fp));
+    (h10, v_hb) = fs_emit_raw(h9, IR[#and], v_mt, v_bit, 0, 0);
+    (h11, v_z0) = fs_emit_raw(h10, IR[#const_i64], 0, 0, 0, 0);
+    (h12, v_rcb) = fs_emit_raw(h11, IR[#cmp], v_hb, v_z0, CC[#ne], 0);
+    (h13, v_bok) = fs_emit_raw(h12, IR[#and], v_ib, v_rcb, 0, 0);
+    (h14, v_kok) = if has_pr {
+        (p1, v_pm) = fs_emit_raw(h13, IR[#const_i64], 0, 0, 0, if fp == 0 then 32751 else 32759);
+        (p2, v_pv) = fs_emit_raw(p1, IR[#and], v_mt, v_pm, 0, 0);
+        (p3, v_pe) = fs_emit_raw(p2, IR[#const_i64], 0, 0, 0, if fp == 0 then 14 else 22);
+        (p4, v_pok) = fs_emit_raw(p3, IR[#cmp], v_pv, v_pe, CC[#e], 0);
+        fs_emit_raw(p4, IR[#or], v_bok, v_pok, 0, 0)
+    } else { (h13, v_bok) };
+    (h15, v_ok) = fs_emit_raw(h14, IR[#and], v_u, v_kok, 0, 0);
+    (h16, _) = fs_emit_raw(h15, IR[#br_if], v_ok, sb + 1, sb + 2, 0);
+    s1 = h16.ops.len;
+    (t1, _) = fs_emit_raw(h16, IR[#store_i64], s_ba, v_z0, 0, fp * 8);
+    (t2, v_cb) = if has_pr {
+        (q1, v_pb) = fs_emit_raw(t1, IR[#const_i64], 0, 0, 0, if fp == 0 then 8 else 16);
+        fs_emit_raw(q1, IR[#select], v_ib, v_bit, v_pb, 0)
+    } else { (t1, v_bit) };
+    (t3, v_nm) = fs_emit_raw(t2, IR[#xor], v_mt, v_cb, 0, 0);
+    (t4, _) = fs_emit_raw(t3, IR[#store_i64], s_ba, v_nm, 0, -8);
+    (t5, _) = fs_emit_raw(t4, IR[#jmp], sb + 3, 0, 0, 0);
+    s2 = t5.ops.len;
+    d0 = t5 with { call_args = t5.call_args.push(s_ld) };
+    (d1, _) = fs_emit_raw(d0, IR[#call], dup, t5.call_args.len, 1, IR_RC_DUP_INLINE);
+    (d2, _) = fs_emit_raw(d1, IR[#jmp], sb + 3, 0, 0, 0);
+    (d2, s1, s2, d2.ops.len)
+}
+
+/// Rewrites one stealable `(k, k + 1)` pair (`0 <= fp < 47`) in block [sb] into a pure inline Low-ZIR
+/// diamond.
+local steal_inline_one(f: IrFunc, dup: int, sb: int, k: int, ba: int, fp: int) -> IrFunc {
+    add_n = if fp == 0 || fp == 1 then 27 else 20;
+    vm = loop i {
+        initial .m = fill_ints(f.ops.len, -1);
+        while i < f.ops.len;
+        m' = si(m, i, if i <= k then i else if i == k + 1 then -1 else i + add_n);
+    }.m;
+    (s_ba, s_ld) = (gi(vm, ba, ba), gi(vm, k, k));
+    loop b {
+        initial .acc = rc_clear_ops(f) with { num_blocks = 0, block_start = [], block_len = [] };
+        while b < f.num_blocks;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        if b != sb {
+            ns = acc.ops.len;
+            a2 = loop j {
+                initial .ia = acc;
+                while j < bl;
+                ia' = push_shift(f, vm, ia, bs + j, sb);
+            }.ia;
+            acc' = a2 with {
+                num_blocks = a2.num_blocks + 1,
+                block_start = a2.block_start.push(ns),
+                block_len = a2.block_len.push(a2.ops.len - ns),
+            };
+        } else {
+            s0 = acc.ops.len;
+            h0 = loop j {
+                initial .ia = acc;
+                while bs + j <= k;
+                ia' = push_shift(f, vm, ia, bs + j, sb);
+            }.ia;
+            (d2, s1, s2, s3) = emit_steal_diamond(h0, dup, sb, s_ba, s_ld, fp);
+            tl = loop j {
+                initial .ia = d2;
+                while k + 2 + j < bs + bl;
+                ia' = push_shift(f, vm, ia, k + 2 + j, sb);
+            }.ia;
+            acc' = tl with {
+                num_blocks = tl.num_blocks + 4,
+                block_start = tl.block_start.push(s0).push(s1).push(s2).push(s3),
+                block_len = tl.block_len.push(s1 - s0).push(s2 - s1).push(s3 - s2).push(tl.ops.len - s3),
+            };
+        };
+    }.acc
+}
+
+/// Runs pure inline Low-ZIR per-field stealing on [irf] (requiring zero new `ExtPool` symbols).
+optimize_field_steal_inline_fn(irf: IrFunc, en: [Utf8String], fc: int) -> (IrFunc, int) {
+    (dup, drp) = (rc_find_ext_sym(en, fc, "s1_rc_dup"), rc_find_ext_sym(en, fc, "s1_rc_drop"));
+    if irf.cryptosafe || irf.ops.len == 0 || dup < 0 || drp < 0 { (irf, 0) } else {
+        res = loop step {
+            initial .cur = irf;
+            initial .cnt = 0;
+            while step < 24 && cnt == step;
+            (hk, hb, hba, hfp) = match ir_build_block_map(cur) {
+                #invalidIr -> (-1, -1, -1, 0),
+                vblk -> {
+                    us = rc_count_uses(cur);
+                    r = loop k {
+                        initial .fk = -1;
+                        initial .fb = -1;
+                        initial .fba = -1;
+                        initial .ffp = 0;
+                        while k < cur.ops.len && fk < 0;
+                        b = gi(vblk, k, 0);
+                        (ok, ba, fp) = fs_can_steal(cur, en, fc, dup, drp, vblk, us, b, k);
+                        if ok && fp >= 0 && fp < 47 {
+                            (fk', fb', fba', ffp') = (k, b, ba, fp);
+                        };
+                    };
+                    (r.fk, r.fb, r.fba, r.ffp)
+                },
+            };
+            if hk >= 0 {
+                cand = steal_inline_one(cur, dup, hb, hk, hba, hfp);
+                if ir_validate(cand) is [int] {
+                    (cur', cnt') = (cand, cnt + 1);
+                };
+            };
+        };
+        (res.cur, res.cnt)
+    }
+}
+
+local collect_unreclaimable(irs: [IrFunc], fc: int) -> [int] = loop f {
+    initial .b = fill_ints(fc, 0);
+    while f < fc;
+    irf = irs[f];
+    b0 = if irf.cryptosafe || irf.ops.len == 0 then si(b, f, 1) else b;
+    b' = loop i {
+        initial .x = b0;
+        while i < irf.ops.len;
+        op = gi(irf.ops, i, -1);
+        t = if op == IR[#sym_addr_pc32] || op == IR[#sym_addr_abs64] { gi(irf.imm, i, -1) } else if op
+            == IR[#tail_call]
+            || op == IR[#call_word]
+            || irf.cryptosafe && op == IR[#call] { gi(irf.a0, i, -1) } else { -1 };
+        x' = if t >= 0 && t < fc then si(x, t, 1) else x;
+    }.x;
+}.b;
+
+local apply_reclaim_one(
+    c: [IrFunc],
+    fc: int,
+    en: [Utf8String],
+    drp: int,
+    fi: int,
+    pv: int,
+    pi: int,
+) -> [IrFunc] {
+    ins = if pi >= 0 then fs_reclaim_pos(c[fi], fc, en, pv) else -1;
+    if ins < 0 { c } else {
+        (ok, dfs, dis) = fs_scan_reclaim(c, fc, en, fi, pi);
+        cfi = if ok then fs_insert_drop0(c[fi], drp, pv, ins) else c[fi];
+        if !ok || !(ir_validate(cfi) is [int]) { c } else {
+            upd = loop m {
+                initial .arr = c;
+                initial .uok = true;
+                while m < fc && uok;
+                if m == fi {
+                    arr' = arr.set(fi, cfi) else #outOfBounds -> @sentinel arr;
+                } else {
+                    dd = loop d {
+                        initial .dm = fill_ints(arr[m].ops.len, 0);
+                        initial .dc = 0;
+                        while d < dfs.len;
+                        (dm', dc') = if gi(dfs, d, -1) == m { (si(dm, gi(dis, d, 0), 1), dc + 1) } else {
+                            (dm, dc)
+                        };
+                    };
+                    if dd.dc > 0 {
+                        ncf = rc_rebuild_delete(arr[m], dd.dm);
+                        (arr', uok') = if ir_validate(ncf) is [int] {
+                            (arr.set(m, ncf) else #outOfBounds -> @sentinel arr, true)
+                        } else { (arr, false) };
+                    };
+                };
+            };
+            if upd.uok then upd.arr else c
+        }
+    }
+}
+
+/// Reclaims borrowed container parameters across [irs] when `irs.len == fc`, then runs inline field stealing.
+reclaim_and_steal_inline_workspace(irs: [IrFunc], en: [Utf8String], fc: int) -> ([IrFunc], int) {
+    drp = rc_find_ext_sym(en, fc, "s1_rc_drop");
+    rec = if irs.len != fc || fc <= 0 || drp < 0 { irs } else {
+        bad = collect_unreclaimable(irs, fc);
+        loop fi {
+            initial .cur = irs;
+            while fi < fc;
+            if gi(bad, fi, 1) == 0 {
+                (bs0, bl0) = (gi(cur[fi].block_start, 0, 0), gi(cur[fi].block_len, 0, 0));
+                cur' = loop k {
+                    initial .c = cur;
+                    while k < bl0 && gi(c[fi].ops, bs0 + k, -1) == IR[#param];
+                    c' = apply_reclaim_one(c, fc, en, drp, fi, bs0 + k, gi(c[fi].imm, bs0 + k, -1));
+                }.c;
+            };
+        }.cur
+    };
+    r2 = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = 0;
+        while i < rec.len;
+        (ofn, n) = optimize_field_steal_inline_fn(rec[i], en, fc);
+        (out', tot') = (out.push(ofn), tot + n);
+    };
+    (r2.out, r2.tot)
 }

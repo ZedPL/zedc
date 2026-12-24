@@ -1,39 +1,23 @@
-//! Beyond-Perceus Low-ZIR RC dup/drop cancellation and borrow-window elision pass (`PortCaps = []`).
-//!
-//! Pure, fail-closed transformation over SSA Low-ZIR (`IrFunc`):
-//! - Skips `@cryptosafe` functions verbatim and never perturbs `#secret`-tainted instructions or values.
-//! - Eliminates `s1_rc_dup(c)` / `s1_rc_drop(c)` on statically-known `IR_CONST_I64(0)` (null) and
-//!   `s1_int_dup(c)` / `s1_int_drop(c)` on small `IR_CONST_I64` constants (`|c| < 2^60`).
-//! - Within each basic block, cancels paired `s1_rc_dup(x)` + `s1_rc_drop(x)` and `s1_int_dup(x)` +
-//!   `s1_int_drop(x)` when every intervening instruction in `(dup_i ..< drop_i)` is proven not to drop,
-//!   consume, store into heap, or escape `x` (pure ALU, loads, read-only borrow helpers, and unrelated dups).
-//!   Never reorders or cancels a `drop` preceding a `dup`.
-//! - Validates every rewritten `IrFunc` via `ir_validate` before committing.
+//! Beyond-Perceus Low-ZIR RC dup/drop cancellation, borrow-window elision, and earliest last-use `s1_rc_drop`
+//! hoisting (`PortCaps = []`).
 
 PortCaps = [];
 
 import bytes_util.{fill_ints, gi, si};
 import ir.{IR, IrFunc, ir_is_call, ir_is_term, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
-import ir_validate.{ir_validate};
+import ir_validate.{ir_build_block_map, ir_validate};
 import lower_bigint.{IR_RC_DROP_INLINE, IR_RC_DUP_INLINE};
 
-/// Maximum intra-block fixed-point rounds for nested RC dup/drop pair cancellation.
-local MAX_ROUNDS = 4;
-
-/// Strict upper bound `2^60` for small immediate `IR_CONST_I64` integers needing no BigInt RC ops.
 local SMALL_INT_LIMIT = 1152921504606846976;
 
-/// Internal classification tags for Low-ZIR RC helper calls.
-local RC_K = { #none -> 0, #rc_dup -> 1, #rc_drop -> 2, #int_dup -> 3, #int_drop -> 4 };
+local RO_SYMS = "|s1_arr_len|s1_str_len|s1_str_char_len|s1_bytes_len|s1_map_len|s1_set_len|"
+    ++ "s1_any_len|s1_str_byte_at|s1_str_byte_at_unchecked|s1_str_char_at_unchecked|s1_str_eq|"
+    ++ "s1_str_cmp|s1_str_contains|s1_arr_get|s1_arr_get_unchecked|s1_arr_get_checked|s1_arr_at|"
+    ++ "s1_arr_eq|s1_arr_contains|s1_box_get|s1_box_get_rc_word|s1_map_contains|s1_coll_contains|"
+    ++ "s1_val_eq|s1_int_cmp_slow|s1_f64_to_bits|s1_f64_from_bits|s1_f64_bits_round_i64|"
+    ++ "s1_math_is_even|s1_math_is_odd|";
 
 /// Summary counters returned by [optimize_rc_coalesce_fn] and [optimize_rc_coalesce_workspace].
-///
-/// ## Fields
-/// - [rc_pairs_cancelled]: Paired `s1_rc_dup(x)` / `s1_rc_drop(x)` borrow windows cancelled.
-/// - [int_pairs_cancelled]: Paired `s1_int_dup(x)` / `s1_int_drop(x)` borrow windows cancelled.
-/// - [const_rc_elided]: Null `IR_CONST_I64(0)` `s1_rc_dup` / `s1_rc_drop` calls eliminated.
-/// - [const_int_elided]: Small `IR_CONST_I64` (`|c| < 2^60`) `s1_int_dup` / `s1_int_drop` calls eliminated.
-/// - [fns_skipped_cryptosafe]: Number of `@cryptosafe` functions skipped verbatim.
 struct RcCoalesceStats {
     rc_pairs_cancelled: int,
     int_pairs_cancelled: int,
@@ -42,405 +26,475 @@ struct RcCoalesceStats {
     fns_skipped_cryptosafe: int,
 }
 
+local mk_st(rp: int, ip: int, cr: int, ci: int, sk: int) -> RcCoalesceStats = RcCoalesceStats(
+    rc_pairs_cancelled: rp,
+    int_pairs_cancelled: ip,
+    const_rc_elided: cr,
+    const_int_elided: ci,
+    fns_skipped_cryptosafe: sk,
+);
+
 /// Returns a zeroed [RcCoalesceStats] record.
-rc_coalesce_stats_zero() -> RcCoalesceStats = RcCoalesceStats(
-    rc_pairs_cancelled: 0,
-    int_pairs_cancelled: 0,
-    const_rc_elided: 0,
-    const_int_elided: 0,
-    fns_skipped_cryptosafe: 0,
-);
+rc_coalesce_stats_zero() -> RcCoalesceStats = mk_st(0, 0, 0, 0, 0);
 
-local add_stats(a: RcCoalesceStats, b: RcCoalesceStats) -> RcCoalesceStats = RcCoalesceStats(
-    rc_pairs_cancelled: a.rc_pairs_cancelled + b.rc_pairs_cancelled,
-    int_pairs_cancelled: a.int_pairs_cancelled + b.int_pairs_cancelled,
-    const_rc_elided: a.const_rc_elided + b.const_rc_elided,
-    const_int_elided: a.const_int_elided + b.const_int_elided,
-    fns_skipped_cryptosafe: a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
-);
+/// Resolves external symbol name for [sym] (`sym >= fc`), or `""`.
+rc_ext_name(en: [Utf8String], fc: int, sym: int) -> Utf8String = if sym >= fc && sym - fc < en.len {
+    en[sym - fc]
+} else { "" };
 
-local ext_name(ext_names: [Utf8String], fn_cnt: int, sym: int) -> Utf8String {
-    idx = sym - fn_cnt;
-    if idx >= 0 && idx < ext_names.len then ext_names[idx] else ""
-}
+/// Finds external symbol ID for [target] in [en], or `-1`.
+rc_find_ext_sym(en: [Utf8String], fc: int, target: Utf8String) -> int = loop i {
+    initial .hit = -1;
+    while i < en.len && hit < 0;
+    hit' = if en[i] == target then fc + i else hit;
+}.hit;
 
-local is_ro_borrow_sym(nm: Utf8String) -> bool = nm == "s1_arr_len"
-    || nm == "s1_str_len"
-    || nm == "s1_str_char_len"
-    || nm == "s1_bytes_len"
-    || nm == "s1_map_len"
-    || nm == "s1_set_len"
-    || nm == "s1_any_len"
-    || nm == "s1_str_byte_at"
-    || nm == "s1_str_byte_at_unchecked"
-    || nm == "s1_str_char_at_unchecked"
-    || nm == "s1_str_eq"
-    || nm == "s1_str_cmp"
-    || nm == "s1_str_contains"
-    || nm == "s1_arr_get"
-    || nm == "s1_arr_get_unchecked"
-    || nm == "s1_arr_get_checked"
-    || nm == "s1_arr_at"
-    || nm == "s1_arr_eq"
-    || nm == "s1_arr_contains"
-    || nm == "s1_box_get"
-    || nm == "s1_box_get_rc_word"
-    || nm == "s1_map_contains"
-    || nm == "s1_coll_contains"
-    || nm == "s1_val_eq"
-    || nm == "s1_int_cmp_slow"
-    || nm == "s1_f64_to_bits"
-    || nm == "s1_f64_from_bits"
-    || nm == "s1_f64_bits_round_i64"
-    || nm == "s1_math_is_even"
-    || nm == "s1_math_is_odd";
+/// Returns `true` iff `arr[s ..< s + l]` contains [t].
+rc_slice_has(arr: [int], s: int, l: int, t: int) -> bool = s >= 0
+    && l > 0
+    && s + l <= arr.len
+    && loop k {
+        initial .h = false;
+        while k < l && !h;
+        h' = gi(arr, s + k, -1) == t;
+    }.h;
 
-local rc_op_kind(f: IrFunc, fn_cnt: int, ext_names: [Utf8String], i: int) -> int {
-    op = gi(f.ops, i, -1);
-    a1 = gi(f.a1, i, -1);
-    a2 = gi(f.a2, i, 0);
-    if op != IR[#call] || a2 != 1 || a1 < 0 || a1 >= f.call_args.len || gi(f.secret, i, 0) != 0 {
-        RC_K[#none]
-    } else {
-        sym = gi(f.a0, i, -1);
-        nm = ext_name(ext_names, fn_cnt, sym);
-        im = gi(f.imm, i, 0);
-        if nm == "s1_rc_dup" || nm == "" && sym >= fn_cnt && im == IR_RC_DUP_INLINE {
-            RC_K[#rc_dup]
-        } else if nm == "s1_rc_drop" || nm == "" && sym >= fn_cnt && im == IR_RC_DROP_INLINE {
-            RC_K[#rc_drop]
-        } else if nm == "s1_int_dup" { RC_K[#int_dup] } else if nm == "s1_int_drop" { RC_K[#int_drop] } else {
-            RC_K[#none]
-        }
-    }
-}
-
-local rc_arg0(f: IrFunc, i: int) -> int = gi(f.call_args, gi(f.a1, i, -1), -1);
-
-local is_dup_kind(k: int) -> bool = k == RC_K[#rc_dup] || k == RC_K[#int_dup];
-
-local matching_drop_kind(k: int) -> int = if k == RC_K[#rc_dup] then RC_K[#rc_drop] else if k
-    == RC_K[#int_dup] then RC_K[#int_drop] else RC_K[#none];
-
-local bump_u(u: [int], v: int, n: int) -> [int] = if v >= 0 && v < n then si(u, v, gi(u, v, 0) + 1) else u;
-
-local bump_slice(u: [int], arr: [int], s: int, l: int, n: int) -> [int] = loop k {
-    initial .cc = u;
+local bump_sl(u: [int], a: [int], s: int, l: int, n: int) -> [int] = loop k {
+    initial .c = u;
     while k < l;
-    cc' = bump_u(cc, gi(arr, s + k, -1), n);
-}.cc;
+    v = gi(a, s + k, -1);
+    c' = if v >= 0 && v < n then si(c, v, gi(c, v, 0) + 1) else c;
+}.c;
 
-local count_uses(f: IrFunc) -> [int] {
+/// Counts total SSA uses of every vreg across [f].
+rc_count_uses(f: IrFunc) -> [int] {
     n = f.ops.len;
     loop i {
         initial .u = fill_ints(n, 0);
         while i < n;
         (op, a0, a1, a2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
-        u1 = bump_u(u, if ir_uses_a0(op) then a0 else -1, n);
-        u2 = bump_u(u1, if ir_uses_a1(op) then a1 else -1, n);
-        u3 = bump_u(u2, if ir_uses_a2(op) then a2 else -1, n);
-        u4 = if ir_uses_call_args(op) then bump_slice(u3, f.call_args, a1, a2, n) else u3;
-        u' = if op == IR[#jmp] then bump_slice(u4, f.phi_srcs, a1, a2, n) else u4;
+        u1 = if ir_uses_a0(op) && a0 >= 0 && a0 < n then si(u, a0, gi(u, a0, 0) + 1) else u;
+        u2 = if ir_uses_a1(op) && a1 >= 0 && a1 < n then si(u1, a1, gi(u1, a1, 0) + 1) else u1;
+        u3 = if ir_uses_a2(op) && a2 >= 0 && a2 < n then si(u2, a2, gi(u2, a2, 0) + 1) else u2;
+        u4 = if ir_uses_call_args(op) then bump_sl(u3, f.call_args, a1, a2, n) else u3;
+        u' = if op == IR[#jmp] then bump_sl(u4, f.phi_srcs, a1, a2, n) else u4;
     }.u
 }
 
-local is_sec(f: IrFunc, taint: [int], i: int) -> bool = gi(f.secret, i, 0) != 0 || gi(taint, i, 0) != 0;
-
-local elide_const_rc_ops(
-    f: IrFunc,
-    taint: [int],
-    fn_cnt: int,
-    ext_names: [Utf8String],
-    uses: [int],
-    dead0: [int],
-) -> ([int], int, int) {
-    n = f.ops.len;
-    st = loop i {
-        initial .dd = dead0;
-        initial .n_rc = 0;
-        initial .n_int = 0;
-        while i < n;
-        if gi(dd, i, 0) == 0 && gi(uses, i, 1) == 0 {
-            k = rc_op_kind(f, fn_cnt, ext_names, i);
-            if k != RC_K[#none] {
-                x = rc_arg0(f, i);
-                if x >= 0
-                    && x < n
-                    && !is_sec(f, taint, i)
-                    && !is_sec(f, taint, x)
-                    && gi(f.ops, x, -1) == IR[#const_i64] {
-                    c = gi(f.imm, x, 0);
-                    if (k == RC_K[#rc_dup] || k == RC_K[#rc_drop]) && c == 0 {
-                        (dd', n_rc') = (si(dd, i, 1), n_rc + 1);
-                    } else if (k == RC_K[#int_dup] || k == RC_K[#int_drop])
-                        && c > 0 - SMALL_INT_LIMIT
-                        && c < SMALL_INT_LIMIT {
-                        (dd', n_int') = (si(dd, i, 1), n_int + 1);
-                    };
-                };
-            };
-        };
-    };
-    (st.dd, st.n_rc, st.n_int)
+/// Returns `true` iff instruction [i] in [f] reads SSA vreg [t].
+rc_inst_uses_vreg(f: IrFunc, i: int, t: int) -> bool {
+    (op, a0, a1, a2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+    ir_uses_a0(op) && a0 == t
+        || ir_uses_a1(op) && a1 == t
+        || ir_uses_a2(op) && a2 == t
+        || ir_uses_call_args(op) && rc_slice_has(f.call_args, a1, a2, t)
+        || op == IR[#jmp] && rc_slice_has(f.phi_srcs, a1, a2, t)
 }
 
-local safe_to_cross_borrow(
-    f: IrFunc,
-    taint: [int],
-    fn_cnt: int,
-    ext_names: [Utf8String],
-    j: int,
-    x: int,
-) -> bool {
-    if is_sec(f, taint, j) { false } else {
-        op = gi(f.ops, j, -1);
-        if op == IR[#store_i64] || op == IR[#store_f64] || op == IR[#wipe] || ir_is_term(op) {
-            false
-        } else if !ir_is_call(op) { true } else if op == IR[#call] || op == IR[#call_word] {
-            jk = rc_op_kind(f, fn_cnt, ext_names, j);
-            if is_dup_kind(jk) { rc_arg0(f, j) != x } else if jk != RC_K[#none] { false } else {
-                sym = gi(f.a0, j, -1);
-                sym >= fn_cnt && is_ro_borrow_sym(ext_name(ext_names, fn_cnt, sym))
-            }
-        } else { false }
+/// Returns `true` iff [t] participates in an uncounted SSA pointer alias (`select` or arith/shift).
+rc_has_uncounted_alias(f: IrFunc, t: int) -> bool = loop i {
+    initial .bad = false;
+    while i < f.ops.len && !bad;
+    op = gi(f.ops, i, -1);
+    bad' = (op == IR[#select] || op >= IR[#add] && op <= IR[#shr]) && rc_inst_uses_vreg(f, i, t);
+}.bad;
+
+/// BFS over CFG blocks reachable from [src_b] via `>= 1` edges without entering [fb].
+rc_bfs_succs_avoiding(f: IrFunc, src_b: int, fb: int) -> [int] {
+    nb = f.num_blocks;
+    loop h {
+        initial .vis = fill_ints(nb, 0);
+        initial .q = [src_b];
+        while h < q.len;
+        b = gi(q, h, -1);
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        t = bs + bl - 1;
+        op = if bl > 0 then gi(f.ops, t, -1) else -1;
+        s0 = if op == IR[#jmp] then gi(f.a0, t, -1) else if op == IR[#br_if] then gi(f.a1, t, -1) else -1;
+        s1 = if op == IR[#br_if] then gi(f.a2, t, -1) else -1;
+        (v1, q1) = if s0 >= 0 && s0 < nb && s0 != fb && gi(vis, s0, 1) == 0 {
+            (si(vis, s0, 1), q.push(s0))
+        } else { (vis, q) };
+        (vis', q') = if s1 >= 0 && s1 < nb && s1 != fb && gi(v1, s1, 1) == 0 {
+            (si(v1, s1, 1), q1.push(s1))
+        } else { (v1, q1) };
+    }.vis
+}
+
+/// Exact CFG backward-liveness check: returns `true` iff [t] is live-out of block [b].
+rc_is_live_out(f: IrFunc, b: int, t: int, db: int) -> bool {
+    vis = rc_bfs_succs_avoiding(f, b, if gi(f.ops, t, -1) == IR[#param] then -1 else db);
+    loop cur {
+        initial .live = false;
+        while cur < f.num_blocks && !live;
+        (bs, bl) = (gi(f.block_start, cur, 0), gi(f.block_len, cur, 0));
+        live' = gi(vis, cur, 0) == 1
+            && loop k {
+                initial .hit = false;
+                while k < bl && !hit;
+                hit' = rc_inst_uses_vreg(f, bs + k, t);
+            }.hit;
+    }.live
+}
+
+/// Classifies instruction [i] as `0=none, 1=rc_dup, 2=rc_drop, 3=int_dup, 4=int_drop`.
+rc_op_kind(f: IrFunc, fc: int, en: [Utf8String], i: int) -> int {
+    (op, a1, a2) = (gi(f.ops, i, -1), gi(f.a1, i, -1), gi(f.a2, i, 0));
+    if op != IR[#call] || a2 != 1 || a1 < 0 || a1 >= f.call_args.len || gi(f.secret, i, 0) != 0 { 0 } else {
+        (sym, im) = (gi(f.a0, i, -1), gi(f.imm, i, 0));
+        nm = rc_ext_name(en, fc, sym);
+        if nm == "s1_rc_dup" || nm == "" && sym >= fc && im == IR_RC_DUP_INLINE { 1 } else if nm
+            == "s1_rc_drop"
+            || nm == "" && sym >= fc && im == IR_RC_DROP_INLINE { 2 } else if nm == "s1_int_dup" {
+            3
+        } else if nm == "s1_int_drop" { 4 } else { 0 }
     }
 }
 
-local find_matching_drop(
-    f: IrFunc,
-    taint: [int],
-    fn_cnt: int,
-    ext_names: [Utf8String],
-    uses: [int],
-    dd: [int],
-    dup_i: int,
-    blk_end: int,
-    x: int,
-    want: int,
-) -> int = loop j {
-    initial .found = -1;
-    initial .stop = false;
-    while dup_i + 1 + j < blk_end && !stop;
-    cur = dup_i + 1 + j;
-    if gi(dd, cur, 0) == 0 {
-        ck = rc_op_kind(f, fn_cnt, ext_names, cur);
-        if !is_sec(f, taint, cur) && ck == want && rc_arg0(f, cur) == x {
-            if gi(uses, cur, 1) == 0 {
-                (found', stop') = (cur, true);
-            } else {
-                stop' = true;
-            };
-        } else if !safe_to_cross_borrow(f, taint, fn_cnt, ext_names, cur, x) {
-            stop' = true;
-        };
-    };
-}.found;
+/// Returns the sole call argument vreg of unary call [i] in [f].
+rc_arg0(f: IrFunc, i: int) -> int = gi(f.call_args, gi(f.a1, i, -1), -1);
 
-local scan_block_pairs(
-    f: IrFunc,
-    taint: [int],
-    fn_cnt: int,
-    ext_names: [Utf8String],
-    uses: [int],
-    dead0: [int],
-    bs: int,
-    bl: int,
-) -> ([int], int, int) {
-    n = f.ops.len;
-    blk_end = bs + bl;
-    res = loop k {
-        initial .dd = dead0;
-        initial .n_rc = 0;
-        initial .n_int = 0;
-        while k < bl;
-        i = bs + k;
-        if gi(dd, i, 0) == 0 && gi(uses, i, 1) == 0 {
-            dk = rc_op_kind(f, fn_cnt, ext_names, i);
-            if is_dup_kind(dk) {
-                x = rc_arg0(f, i);
-                if !is_sec(f, taint, i) && x >= 0 && x < n && !is_sec(f, taint, x) {
-                    want = matching_drop_kind(dk);
-                    hit = find_matching_drop(f, taint, fn_cnt, ext_names, uses, dd, i, blk_end, x, want);
-                    if hit >= 0 {
-                        dd' = si(si(dd, i, 1), hit, 1);
-                        if dk == RC_K[#rc_dup] {
-                            n_rc' = n_rc + 1;
-                        } else {
-                            n_int' = n_int + 1;
-                        };
-                    };
-                };
-            };
-        };
-    };
-    (res.dd, res.n_rc, res.n_int)
-}
+local is_sec(f: IrFunc, tn: [int], i: int) -> bool = gi(f.secret, i, 0) != 0 || gi(tn, i, 0) != 0;
 
-local build_vmap(n: int, dead: [int]) -> [int] = loop i {
-    initial .vm = fill_ints(n, -1);
-    initial .nv = 0;
-    while i < n;
-    if gi(dead, i, 0) == 0 {
-        (vm', nv') = (si(vm, i, nv), nv + 1);
-    };
-}.vm;
+local map_sl(dst: [int], src: [int], vm: [int], s: int, l: int) -> [int] = loop k {
+    initial .o = dst;
+    while k < l;
+    o' = o.push(gi(vm, gi(src, s + k, -1), -1));
+}.o;
 
-local push_inst(f: IrFunc, vm: [int], acc: IrFunc, idx: int) -> IrFunc {
+/// Copies instruction [idx] from [f] into [acc], remapping SSA operands via [vm].
+rc_push_inst(f: IrFunc, vm: [int], acc: IrFunc, idx: int) -> IrFunc {
     (op, u0, u1, u2) = (gi(f.ops, idx, 0), gi(f.a0, idx, 0), gi(f.a1, idx, 0), gi(f.a2, idx, 0));
-    a0m = if ir_uses_a0(op) then gi(vm, u0, -1) else u0;
-    (ca, pd, ps, n0, n1, n2) = if op == IR[#jmp] {
-        base = acc.phi_dsts.len;
-        pr = loop k {
-            initial .ds = acc.phi_dsts;
-            initial .ss = acc.phi_srcs;
-            while k < u2;
-            (d, s) = (gi(f.phi_dsts, u1 + k, -1), gi(f.phi_srcs, u1 + k, -1));
-            (ds', ss') = (ds.push(gi(vm, d, -1)), ss.push(gi(vm, s, -1)));
-        };
-        (acc.call_args, pr.ds, pr.ss, u0, if u2 > 0 then base else 0, u2)
-    } else if op == IR[#br_if] {
-        (acc.call_args, acc.phi_dsts, acc.phi_srcs, a0m, u1, u2)
-    } else if ir_uses_call_args(op) {
-        base = acc.call_args.len;
-        ca2 = loop k {
-            initial .c = acc.call_args;
-            while k < u2;
-            c' = c.push(gi(vm, gi(f.call_args, u1 + k, -1), -1));
-        }.c;
-        (ca2, acc.phi_dsts, acc.phi_srcs, a0m, if u2 > 0 then base else 0, u2)
-    } else {
-        (
-            acc.call_args,
-            acc.phi_dsts,
-            acc.phi_srcs,
-            a0m,
-            if ir_uses_a1(op) then gi(vm, u1, -1) else u1,
-            if ir_uses_a2(op) then gi(vm, u2, -1) else u2,
-        )
-    };
+    (is_ca, is_j) = (ir_uses_call_args(op), op == IR[#jmp]);
     acc with {
         ops = acc.ops.push(op),
         types = acc.types.push(gi(f.types, idx, 0)),
-        a0 = acc.a0.push(n0),
-        a1 = acc.a1.push(n1),
-        a2 = acc.a2.push(n2),
+        a0 = acc.a0.push(if ir_uses_a0(op) then gi(vm, u0, -1) else u0),
+        a1 = acc.a1.push(
+            if is_ca { if u2 > 0 then acc.call_args.len else 0 } else if is_j {
+                if u2 > 0 then acc.phi_dsts.len else 0
+            } else if ir_uses_a1(op) { gi(vm, u1, -1) } else { u1 },
+        ),
+        a2 = acc.a2.push(if is_ca || is_j then u2 else if ir_uses_a2(op) then gi(vm, u2, -1) else u2),
         imm = acc.imm.push(gi(f.imm, idx, 0)),
         secret = acc.secret.push(gi(f.secret, idx, 0)),
-        call_args = ca,
-        phi_dsts = pd,
-        phi_srcs = ps,
+        call_args = if is_ca then map_sl(acc.call_args, f.call_args, vm, u1, u2) else acc.call_args,
+        phi_dsts = if is_j then map_sl(acc.phi_dsts, f.phi_dsts, vm, u1, u2) else acc.phi_dsts,
+        phi_srcs = if is_j then map_sl(acc.phi_srcs, f.phi_srcs, vm, u1, u2) else acc.phi_srcs,
     }
 }
 
-local rebuild_ir(f: IrFunc, dead: [int]) -> IrFunc {
-    (n, nb) = (f.ops.len, f.num_blocks);
-    vm = build_vmap(n, dead);
-    empty = f with {
-        num_blocks = 0,
-        block_start = [],
-        block_len = [],
-        ops = [],
-        types = [],
-        a0 = [],
-        a1 = [],
-        a2 = [],
-        imm = [],
-        secret = [],
-        call_args = [],
-        phi_dsts = [],
-        phi_srcs = [],
-    };
+/// Clears instruction arenas of [f] while preserving block metadata and flags.
+rc_clear_ops(f: IrFunc) -> IrFunc = f with {
+    ops = [],
+    types = [],
+    a0 = [],
+    a1 = [],
+    a2 = [],
+    imm = [],
+    secret = [],
+    call_args = [],
+    phi_dsts = [],
+    phi_srcs = [],
+};
+
+/// Rebuilds [f] deleting instructions with `dead[i] != 0` and remapping all SSA vregs.
+rc_rebuild_delete(f: IrFunc, dead: [int]) -> IrFunc {
+    vm = loop i {
+        initial .m = fill_ints(f.ops.len, -1);
+        initial .nv = 0;
+        while i < f.ops.len;
+        (m', nv') = if gi(dead, i, 0) == 0 then (si(m, i, nv), nv + 1) else (m, nv);
+    }.m;
     loop b {
-        initial .acc = empty;
-        while b < nb;
+        initial .acc = rc_clear_ops(f) with { block_start = [], block_len = [] };
+        while b < f.num_blocks;
         (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
-        acc2 = loop k {
+        a2 = loop k {
             initial .ia = acc;
             while k < bl;
-            if gi(dead, bs + k, 0) == 0 {
-                ia' = push_inst(f, vm, ia, bs + k);
-            };
+            ia' = if gi(dead, bs + k, 0) == 0 then rc_push_inst(f, vm, ia, bs + k) else ia;
         }.ia;
-        acc' = acc2 with {
-            num_blocks = acc2.num_blocks + 1,
-            block_start = acc2.block_start.push(ns),
-            block_len = acc2.block_len.push(acc2.ops.len - ns),
+        acc' = a2 with {
+            block_start = a2.block_start.push(ns),
+            block_len = a2.block_len.push(a2.ops.len - ns),
         };
     }.acc
 }
 
-/// Runs Beyond-Perceus RC dup/drop cancellation and borrow-window elision on one Low-ZIR [irf].
-///
-/// ## Params
-/// - [irf]: Input Low-ZIR `IrFunc`.
-/// - [fn_cnt]: Number of module-local functions (external symbol IDs start at `fn_cnt`).
-/// - [ext_names]: External runtime symbol name table indexed by `sym - fn_cnt`.
-///
-/// ## Returns
-/// Pair `(optimized_ir, stats)`; returns `(irf, zero_stats)` fail-closed if `ir_validate` rejects.
-optimize_rc_coalesce_fn(irf: IrFunc, fn_cnt: int, ext_names: [Utf8String]) -> (IrFunc, RcCoalesceStats) {
-    if irf.cryptosafe {
-        (irf, rc_coalesce_stats_zero() with { fns_skipped_cryptosafe = 1 })
-    } else if irf.ops.len == 0 || irf.num_blocks <= 0 { (irf, rc_coalesce_stats_zero()) } else {
-        match ir_validate(irf) {
-            (taint is [int]) -> {
-                (n, nb) = (irf.ops.len, irf.num_blocks);
-                uses = count_uses(irf);
-                (dd0, c_rc, c_int) = elide_const_rc_ops(irf, taint, fn_cnt, ext_names, uses, fill_ints(n, 0));
+local safe_cross(f: IrFunc, tn: [int], fc: int, en: [Utf8String], j: int, x: int) -> bool = !is_sec(f, tn, j)
+    && {
+        op = gi(f.ops, j, -1);
+        if op == IR[#store_i64] || op == IR[#store_f64] || op == IR[#wipe] || ir_is_term(op) {
+            false
+        } else if !ir_is_call(op) { true } else if op == IR[#call] || op == IR[#call_word] {
+            jk = rc_op_kind(f, fc, en, j);
+            if jk == 1 || jk == 3 { rc_arg0(f, j) != x } else if jk != 0 { false } else {
+                nm = rc_ext_name(en, fc, gi(f.a0, j, -1));
+                gi(f.a0, j, -1) >= fc && nm.byte_len > 0 && RO_SYMS.contains("|" ++ nm ++ "|")
+            }
+        } else { false }
+    };
+
+local scan_pairs(f: IrFunc, tn: [int], fc: int, en: [Utf8String], us: [int], dd0: [int], b: int) -> (
+    [int],
+    int,
+    int,
+) {
+    (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+    (n, be) = (f.ops.len, bs + bl);
+    r = loop k {
+        initial .dd = dd0;
+        initial .nrc = 0;
+        initial .nin = 0;
+        while k < bl;
+        i = bs + k;
+        dk = if gi(dd, i, 0) == 0 && gi(us, i, 1) == 0 then rc_op_kind(f, fc, en, i) else 0;
+        x = if dk == 1 || dk == 3 then rc_arg0(f, i) else -1;
+        if x >= 0 && x < n && !is_sec(f, tn, i) && !is_sec(f, tn, x) {
+            want = if dk == 1 then 2 else 4;
+            hit = loop j {
+                initial .fd = -1;
+                initial .st = false;
+                while i + 1 + j < be && !st;
+                cur = i + 1 + j;
+                if gi(dd, cur, 0) == 0 {
+                    ck = rc_op_kind(f, fc, en, cur);
+                    if !is_sec(f, tn, cur) && ck == want && rc_arg0(f, cur) == x {
+                        (fd', st') = (if gi(us, cur, 1) == 0 then cur else -1, true);
+                    } else if !safe_cross(f, tn, fc, en, cur, x) {
+                        st' = true;
+                    };
+                };
+            }.fd;
+            if hit >= 0 {
+                dd' = si(si(dd, i, 1), hit, 1);
+                (nrc', nin') = (nrc + (if dk == 1 then 1 else 0), nin + (if dk == 3 then 1 else 0));
+            };
+        };
+    };
+    (r.dd, r.nrc, r.nin)
+}
+
+local slice_dep(arr: [int], s: int, l: int, dep: [int]) -> bool = s >= 0
+    && s + l <= arr.len
+    && loop k {
+        initial .h = false;
+        while k < l && !h;
+        h' = gi(dep, gi(arr, s + k, -1), 0) != 0;
+    }.h;
+
+/// Computes transitive undupped borrowed-pointer dependencies of vreg [s] in [f].
+rc_build_dep(f: IrFunc, fc: int, en: [Utf8String], s: int) -> [int] {
+    n = f.ops.len;
+    loop rd {
+        initial .dep = si(fill_ints(n, 0), s, 1);
+        initial .ch = true;
+        while rd < 16 && ch;
+        st = loop i {
+            initial .d = dep;
+            initial .c = false;
+            while i < n;
+            (op, a0, a1, a2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+            if op == IR[#jmp] {
+                ph = loop k {
+                    initial .dp = d;
+                    initial .pc = c;
+                    while k < a2;
+                    dst = gi(f.phi_dsts, a1 + k, -1);
+                    hit = dst >= 0 && gi(dp, dst, 0) == 0 && gi(dp, gi(f.phi_srcs, a1 + k, -1), 0) != 0;
+                    (dp', pc') = if hit then (si(dp, dst, 1), true) else (dp, pc);
+                };
+                (d', c') = (ph.dp, ph.pc);
+            } else if gi(d, i, 0) == 0 {
+                nk = if i + 1 < n && rc_arg0(f, i + 1) == i then rc_op_kind(f, fc, en, i + 1) else 0;
+                is_ld = op == IR[#load_i64] && gi(d, a0, 0) != 0
+                    || ir_uses_call_args(op)
+                        && !(op == IR[#call] && rc_ext_name(en, fc, a0) == "s1_box_take_field")
+                        && (op == IR[#call_indirect] && gi(d, a0, 0) != 0
+                            || slice_dep(f.call_args, a1, a2, d));
+                if is_ld && nk != 1 && nk != 3
+                    || op == IR[#select] && (gi(d, a1, 0) != 0 || gi(d, a2, 0) != 0)
+                    || op >= IR[#add] && op <= IR[#shr] && (gi(d, a0, 0) != 0 || gi(d, a1, 0) != 0) {
+                    (d', c') = (si(d, i, 1), true);
+                };
+            };
+        };
+        (dep', ch') = (st.d, st.c);
+    }.dep
+}
+
+/// Returns `true` iff instruction [i] reads any vreg marked in [dep].
+rc_uses_dep(f: IrFunc, i: int, dep: [int]) -> bool {
+    (op, u0, u1, u2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+    ir_uses_a0(op) && gi(dep, u0, 0) != 0
+        || ir_uses_a1(op) && gi(dep, u1, 0) != 0
+        || ir_uses_a2(op) && gi(dep, u2, 0) != 0
+        || (ir_uses_call_args(op) || op == IR[#jmp])
+            && slice_dep(if op == IR[#jmp] then f.phi_srcs else f.call_args, u1, u2, dep)
+}
+
+local find_hoist(f: IrFunc, tn: [int], fc: int, en: [Utf8String], vblk: [int], us: [int]) -> (int, int) {
+    r = loop b {
+        initial .hs = -1;
+        initial .hd = -1;
+        while b < f.num_blocks && hs < 0;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        bk = loop k {
+            initial .ms = -1;
+            initial .md = -1;
+            while k < bl && ms < 0;
+            di = bs + k;
+            s = if gi(us, di, 1) == 0 && rc_op_kind(f, fc, en, di) == 2 && !is_sec(f, tn, di) {
+                rc_arg0(f, di)
+            } else { -1 };
+            post = s < 0
+                || s >= f.ops.len
+                || is_sec(f, tn, s)
+                || rc_has_uncounted_alias(f, s)
+                || rc_is_live_out(f, b, s, gi(vblk, s, -1))
+                || loop r2 {
+                    initial .u = false;
+                    while di + 1 + r2 < bs + bl && !u;
+                    u' = rc_inst_uses_vreg(f, di + 1 + r2, s);
+                }.u;
+            if !post {
+                dep = rc_build_dep(f, fc, en, s);
+                pos = loop j {
+                    initial .p = di;
+                    while di - 1 - j >= bs && p == di - j;
+                    ci = di - 1 - j;
+                    op = gi(f.ops, ci, -1);
+                    nm = if op == IR[#call] then rc_ext_name(en, fc, gi(f.a0, ci, -1)) else "";
+                    bar = rc_op_kind(f, fc, en, ci) != 0
+                        || nm.starts_with("s1_rc_")
+                        || nm.starts_with("s1_int_");
+                    ok_op = ci != s
+                        && op != IR[#param]
+                        && op != IR[#block_param]
+                        && op != IR[#call_word]
+                        && op != IR[#word_hi];
+                    p' = if ok_op && !is_sec(f, tn, ci) && !bar && !rc_uses_dep(f, ci, dep) { ci } else { p };
+                }.p;
+                (ms', md') = if pos < di then (di, pos) else (ms, md);
+            };
+        };
+        (hs', hd') = (bk.ms, bk.md);
+    };
+    (r.hs, r.hd)
+}
+
+/// Hoists dead-owner `s1_rc_drop(s)` calls immediately after the last real use of `s` within each block.
+hoist_early_drops_fn(irf: IrFunc, fc: int, en: [Utf8String]) -> (IrFunc, int) = if irf.cryptosafe
+    || irf.ops.len == 0
+    || irf.num_blocks <= 0 { (irf, 0) } else {
+    match ir_validate(irf) {
+        (tn0 is [int]) -> {
+            res = loop step {
+                initial .cur = irf;
+                initial .tn = tn0;
+                initial .mv = 0;
+                while step < 32 && mv == step;
+                (src, dst) = match ir_build_block_map(cur) {
+                    #invalidIr -> (-1, -1),
+                    vblk -> find_hoist(cur, tn, fc, en, vblk, rc_count_uses(cur)),
+                };
+                if src >= 0 {
+                    n = cur.ops.len;
+                    vm = loop i {
+                        initial .m = fill_ints(n, 0);
+                        while i < n;
+                        m' = si(m, i, if i == src then dst else if i >= dst && i < src then i + 1 else i);
+                    }.m;
+                    cand = loop i {
+                        initial .a = rc_clear_ops(cur);
+                        while i < n;
+                        o = if i == dst then src else if i > dst && i <= src then i - 1 else i;
+                        a' = rc_push_inst(cur, vm, a, o);
+                    }.a;
+                    (cur', tn', mv') = match ir_validate(cand) {
+                        (nt is [int]) -> (cand, nt, mv + 1),
+                        _ -> (cur, tn, mv),
+                    };
+                };
+            };
+            (res.cur, res.mv)
+        },
+        _ -> (irf, 0),
+    }
+};
+
+/// Runs Beyond-Perceus earliest-drop hoisting, RC dup/drop cancellation, and borrow-window elision on [irf].
+optimize_rc_coalesce_fn(irf: IrFunc, fc: int, en: [Utf8String]) -> (IrFunc, RcCoalesceStats) {
+    if irf.cryptosafe { (irf, mk_st(0, 0, 0, 0, 1)) } else if irf.ops.len == 0 || irf.num_blocks <= 0 {
+        (irf, mk_st(0, 0, 0, 0, 0))
+    } else {
+        (f0, _) = hoist_early_drops_fn(irf, fc, en);
+        match ir_validate(f0) {
+            (tn is [int]) -> {
+                (n, uses) = (f0.ops.len, rc_count_uses(f0));
+                ce = loop i {
+                    initial .dd = fill_ints(n, 0);
+                    initial .nrc = 0;
+                    initial .nin = 0;
+                    while i < n;
+                    k = if gi(uses, i, 1) == 0 then rc_op_kind(f0, fc, en, i) else 0;
+                    x = if k != 0 then rc_arg0(f0, i) else -1;
+                    if x >= 0
+                        && x < n
+                        && !is_sec(f0, tn, i)
+                        && !is_sec(f0, tn, x)
+                        && gi(f0.ops, x, -1) == IR[#const_i64] {
+                        c = gi(f0.imm, x, 0);
+                        if (k == 1 || k == 2) && c == 0 {
+                            (dd', nrc') = (si(dd, i, 1), nrc + 1);
+                        } else if (k == 3 || k == 4) && c > 0 - SMALL_INT_LIMIT && c < SMALL_INT_LIMIT {
+                            (dd', nin') = (si(dd, i, 1), nin + 1);
+                        };
+                    };
+                };
                 res = loop r {
-                    initial .dd = dd0;
-                    initial .p_rc = 0;
-                    initial .p_int = 0;
+                    initial .dd = ce.dd;
+                    initial .prc = 0;
+                    initial .pin = 0;
                     initial .go = true;
-                    while r < MAX_ROUNDS && go;
+                    while r < 4 && go;
                     br = loop b {
                         initial .d = dd;
                         initial .rc = 0;
                         initial .ic = 0;
-                        while b < nb;
-                        (bs, bl) = (gi(irf.block_start, b, 0), gi(irf.block_len, b, 0));
-                        (d2, rc2, ic2) = scan_block_pairs(irf, taint, fn_cnt, ext_names, uses, d, bs, bl);
+                        while b < f0.num_blocks;
+                        (d2, rc2, ic2) = scan_pairs(f0, tn, fc, en, uses, d, b);
                         (d', rc', ic') = (d2, rc + rc2, ic + ic2);
                     };
-                    (dd', p_rc', p_int', go') = (br.d, p_rc + br.rc, p_int + br.ic, br.rc + br.ic > 0);
+                    (dd', prc', pin', go') = (br.d, prc + br.rc, pin + br.ic, br.rc + br.ic > 0);
                 };
-                tot_chg = c_rc + c_int + res.p_rc + res.p_int;
-                if tot_chg == 0 { (irf, rc_coalesce_stats_zero()) } else {
-                    cand = rebuild_ir(irf, res.dd);
-                    st = RcCoalesceStats(
-                        rc_pairs_cancelled: res.p_rc,
-                        int_pairs_cancelled: res.p_int,
-                        const_rc_elided: c_rc,
-                        const_int_elided: c_int,
-                        fns_skipped_cryptosafe: 0,
-                    );
-                    if ir_validate(cand) is [int] then (cand, st) else (irf, rc_coalesce_stats_zero())
+                if ce.nrc + ce.nin + res.prc + res.pin == 0 { (f0, mk_st(0, 0, 0, 0, 0)) } else {
+                    cand = rc_rebuild_delete(f0, res.dd);
+                    st = mk_st(res.prc, res.pin, ce.nrc, ce.nin, 0);
+                    if ir_validate(cand) is [int] then (cand, st) else (f0, mk_st(0, 0, 0, 0, 0))
                 }
             },
-            _ -> (irf, rc_coalesce_stats_zero()),
+            _ -> (irf, mk_st(0, 0, 0, 0, 0)),
         }
     }
 }
 
 /// Runs [optimize_rc_coalesce_fn] across every `IrFunc` in [irs], aggregating [RcCoalesceStats].
-///
-/// ## Params
-/// - [irs]: Array of Low-ZIR functions to optimize.
-/// - [fn_cnt]: Number of module-local functions (external symbol IDs start at `fn_cnt`).
-/// - [ext_names]: External runtime symbol name table indexed by `sym - fn_cnt`.
-///
-/// ## Returns
-/// Pair `(optimized_irs, aggregate_stats)`.
-optimize_rc_coalesce_workspace(irs: [IrFunc], fn_cnt: int, ext_names: [Utf8String]) -> (
-    [IrFunc],
-    RcCoalesceStats,
-) {
+optimize_rc_coalesce_workspace(irs: [IrFunc], fc: int, en: [Utf8String]) -> ([IrFunc], RcCoalesceStats) {
     res = loop i {
         initial .out: [IrFunc] = [];
-        initial .tot = rc_coalesce_stats_zero();
+        initial .t = mk_st(0, 0, 0, 0, 0);
         while i < irs.len;
-        (opt_fn, st) = optimize_rc_coalesce_fn(irs[i], fn_cnt, ext_names);
-        (out', tot') = (out.push(opt_fn), add_stats(tot, st));
+        (ofn, s) = optimize_rc_coalesce_fn(irs[i], fc, en);
+        out' = out.push(ofn);
+        t' = mk_st(
+            t.rc_pairs_cancelled + s.rc_pairs_cancelled,
+            t.int_pairs_cancelled + s.int_pairs_cancelled,
+            t.const_rc_elided + s.const_rc_elided,
+            t.const_int_elided + s.const_int_elided,
+            t.fns_skipped_cryptosafe + s.fns_skipped_cryptosafe,
+        );
     };
-    (res.out, res.tot)
+    (res.out, res.t)
 }

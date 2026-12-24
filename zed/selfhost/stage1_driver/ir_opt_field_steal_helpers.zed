@@ -1,0 +1,296 @@
+//! Analysis and parameter-reclaim helpers for Beyond-Perceus field stealing (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY};
+import lower_bigint.{IR_RC_DROP_INLINE};
+import stage1_driver.ir_opt_rc_coalesce.{
+    rc_arg0,
+    rc_bfs_succs_avoiding,
+    rc_build_dep,
+    rc_clear_ops,
+    rc_count_uses,
+    rc_ext_name,
+    rc_has_uncounted_alias,
+    rc_inst_uses_vreg,
+    rc_is_live_out,
+    rc_op_kind,
+    rc_push_inst,
+    rc_uses_dep,
+};
+
+/// Appends a raw `TY[#i64]` non-secret instruction to [acc] and returns `(updated, new_vreg)`.
+fs_emit_raw(acc: IrFunc, op: int, a0: int, a1: int, a2: int, im: int) -> (IrFunc, int) = (
+    acc with {
+        ops = acc.ops.push(op),
+        types = acc.types.push(TY[#i64]),
+        a0 = acc.a0.push(a0),
+        a1 = acc.a1.push(a1),
+        a2 = acc.a2.push(a2),
+        imm = acc.imm.push(im),
+        secret = acc.secret.push(0),
+    },
+    acc.ops.len,
+);
+
+/// Returns `true` when vreg [b] is statically known not to be a box/pair container pointer.
+fs_is_non_box_def(f: IrFunc, en: [Utf8String], fc: int, b: int) -> bool = if b < 0 || b >= f.ops.len {
+    true
+} else {
+    op = gi(f.ops, b, -1);
+    if op == IR[#const_i64]
+        || op == IR[#const_f64]
+        || op == IR[#rodata_addr]
+        || op == IR[#rodata_f64]
+        || op == IR[#sym_addr_abs64]
+        || op == IR[#sym_addr_pc32]
+        || op >= IR[#add] && op <= IR[#tzcnt] { true } else if op == IR[#call] || op == IR[#call_word] {
+        nm = rc_ext_name(en, fc, gi(f.a0, b, -1));
+        nm.starts_with("s1_arr_")
+            || nm.starts_with("s1_str_")
+            || nm.starts_with("s1_map_")
+            || nm.starts_with("s1_set_")
+            || nm.starts_with("s1_bytes_")
+            || nm.starts_with("s1_bigint_")
+            || nm.starts_with("s1_rat_")
+            || nm.starts_with("s1_iset_")
+            || nm == "s1_heap_alloc"
+    } else { false }
+};
+
+/// Returns `true` iff instruction [i] is a unary call to [sym] with sole argument [arg].
+fs_is_rc_on(f: IrFunc, i: int, sym: int, arg: int) -> bool = i >= 0
+    && i < f.ops.len
+    && gi(f.ops, i, -1) == IR[#call]
+    && gi(f.a0, i, -1) == sym
+    && gi(f.a2, i, 0) == 1
+    && gi(f.call_args, gi(f.a1, i, 0), -1) == arg;
+
+local scan_range_steal(
+    f: IrFunc,
+    drp: int,
+    us: [int],
+    b: int,
+    lo: int,
+    hi: int,
+    ba: int,
+    db: int,
+    off: int,
+) -> (bool, bool) {
+    r = loop j {
+        initial .ok = true;
+        initial .dr = false;
+        while lo + j < hi && ok;
+        ci = lo + j;
+        if rc_inst_uses_vreg(f, ci, ba) {
+            op = gi(f.ops, ci, -1);
+            if fs_is_rc_on(f, ci, drp, ba) && gi(us, ci, 1) == 0 {
+                post = loop t {
+                    initial .u = false;
+                    while ci + 1 + t < hi && !u;
+                    u' = rc_inst_uses_vreg(f, ci + 1 + t, ba);
+                }.u;
+                good = !post && !rc_is_live_out(f, b, ba, db);
+                (ok', dr') = (good, dr || good);
+            } else if (op == IR[#load_i64] || op == IR[#load_f64])
+                && gi(f.a0, ci, -1) == ba
+                && gi(f.imm, ci, -1) != off {
+                ok' = true;
+            } else {
+                ok' = false;
+            };
+        };
+    };
+    (r.ok, r.dr)
+}
+
+local has_live_undup_earlier(f: IrFunc, dup: int, bs: int, k: int, ba: int, off: int) -> bool = loop i {
+    initial .bad = false;
+    while bs + i < k && !bad;
+    ci = bs + i;
+    if gi(f.ops, ci, -1) == IR[#load_i64]
+        && gi(f.a0, ci, -1) == ba
+        && gi(f.imm, ci, -1) == off
+        && !fs_is_rc_on(f, ci + 1, dup, ci) {
+        bad' = loop t {
+            initial .u = false;
+            while k + 1 + t < f.ops.len && !u;
+            u' = rc_inst_uses_vreg(f, k + 1 + t, ci);
+        }.u;
+    };
+}.bad;
+
+/// Checks whether `(k, k + 1)` in block [b] is a fail-closed dead-owner stealable field load.
+fs_can_steal(
+    f: IrFunc,
+    en: [Utf8String],
+    fc: int,
+    dup: int,
+    drp: int,
+    vblk: [int],
+    us: [int],
+    b: int,
+    k: int,
+) -> (bool, int, int) {
+    (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+    ba = if gi(f.ops, k, -1) == IR[#load_i64] && gi(f.types, k, -1) == TY[#i64] then gi(f.a0, k, -1) else -1;
+    (off, db) = (gi(f.imm, k, -1), gi(vblk, ba, -1));
+    fp = off div 8;
+    pre = ba >= 0
+        && db >= 0
+        && off >= 0
+        && fp * 8 == off
+        && k + 1 < bs + bl
+        && fs_is_rc_on(f, k + 1, dup, k)
+        && gi(us, k + 1, 1) == 0
+        && gi(f.secret, k, 0) == 0
+        && gi(f.secret, k + 1, 0) == 0
+        && !fs_is_non_box_def(f, en, fc, ba)
+        && !rc_has_uncounted_alias(f, ba)
+        && !has_live_undup_earlier(f, dup, bs, k, ba, off);
+    if !pre { (false, -1, 0) } else {
+        (ok1, dr1) = scan_range_steal(f, drp, us, b, k + 2, bs + bl, ba, db, off);
+        if !ok1 { (false, -1, 0) } else {
+            vis = rc_bfs_succs_avoiding(f, b, if gi(f.ops, ba, -1) == IR[#param] then -1 else db);
+            r2 = loop cb {
+                initial .ok = true;
+                initial .dr = dr1;
+                while cb < f.num_blocks && ok;
+                if gi(vis, cb, 0) == 1 {
+                    (cs, cl) = (gi(f.block_start, cb, 0), gi(f.block_len, cb, 0));
+                    (uok, udr) = scan_range_steal(f, drp, us, cb, cs, cs + cl, ba, db, off);
+                    (ok', dr') = (uok, dr || udr);
+                };
+            };
+            (r2.ok && r2.dr, ba, fp)
+        }
+    }
+}
+
+/// Finds the last safe drop-insertion anchor in block 0 for borrowed container parameter [pv], or `-1`.
+fs_reclaim_pos(f: IrFunc, fc: int, en: [Utf8String], pv: int) -> int {
+    (bs0, bl0) = (gi(f.block_start, 0, 0), gi(f.block_len, 0, 0));
+    if bl0 <= 1 || gi(f.secret, pv, 0) != 0 { -1 } else {
+        st = loop i {
+            initial .ok = true;
+            initial .rc_ld = false;
+            initial .last = -1;
+            while i < f.ops.len && ok;
+            if rc_inst_uses_vreg(f, i, pv) {
+                op = gi(f.ops, i, -1);
+                if i < bs0 || i >= bs0 + bl0 - 1 {
+                    ok' = false;
+                } else if op == IR[#load_i64] && gi(f.a0, i, -1) == pv {
+                    nk = if i + 1 < bs0 + bl0 - 1 && rc_arg0(f, i + 1) == i then rc_op_kind(
+                        f,
+                        fc,
+                        en,
+                        i + 1,
+                    ) else 0;
+                    (rc_ld', last') = if nk == 1 { (true, i + 1) } else if nk == 3 { (rc_ld, i + 1) } else {
+                        (rc_ld, i)
+                    };
+                } else if op == IR[#load_f64] && gi(f.a0, i, -1) == pv {
+                    last' = i;
+                } else {
+                    ok' = false;
+                };
+            };
+        };
+        if !st.ok || !st.rc_ld || st.last < 0 || st.last >= bs0 + bl0 - 1 { -1 } else {
+            dep = rc_build_dep(f, fc, en, pv);
+            post = loop j {
+                initial .u = false;
+                while st.last + 1 + j < f.ops.len && !u;
+                u' = rc_uses_dep(f, st.last + 1 + j, dep);
+            }.u;
+            if !post then st.last else -1
+        }
+    }
+}
+
+/// Inserts `s1_rc_drop(pv)` immediately after instruction [after_i] in block 0 of [f].
+fs_insert_drop0(f: IrFunc, drp: int, pv: int, after_i: int) -> IrFunc {
+    (n, ins) = (f.ops.len, after_i + 1);
+    vm = loop i {
+        initial .m = fill_ints(n, 0);
+        while i < n;
+        m' = si(m, i, if i >= ins then i + 1 else i);
+    }.m;
+    f1 = loop i {
+        initial .a = rc_clear_ops(f);
+        while i < n;
+        a2 = if i == ins {
+            (a1, _) = fs_emit_raw(
+                a with { call_args = a.call_args.push(gi(vm, pv, pv)) },
+                IR[#call],
+                drp,
+                a.call_args.len,
+                1,
+                IR_RC_DROP_INLINE,
+            );
+            a1
+        } else { a };
+        a' = rc_push_inst(f, vm, a2, i);
+    }.a;
+    p = loop b {
+        initial .bs: [int] = [];
+        initial .bl: [int] = [];
+        while b < f.num_blocks;
+        (s0, l0) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        (bs', bl') = (bs.push(if b == 0 then 0 else s0 + 1), bl.push(if b == 0 then l0 + 1 else l0));
+    };
+    f1 with { block_start = p.bs, block_len = p.bl }
+}
+
+/// Verifies every call site to [fi] across [c] immediately drops argument [pi], returning drop locations.
+fs_scan_reclaim(c: [IrFunc], fc: int, en: [Utf8String], fi: int, pi: int) -> (bool, [int], [int]) {
+    r = loop f {
+        initial .ok = true;
+        initial .dfs: [int] = [];
+        initial .dis: [int] = [];
+        while f < fc && ok;
+        (cf, us) = (c[f], rc_count_uses(c[f]));
+        cs = loop b {
+            initial .bok = ok;
+            initial .bd = dfs;
+            initial .bi = dis;
+            while b < cf.num_blocks && bok;
+            (bs, bl) = (gi(cf.block_start, b, 0), gi(cf.block_len, b, 0));
+            st = loop j {
+                initial .jok = bok;
+                initial .jd = bd;
+                initial .ji = bi;
+                while j < bl && jok;
+                ci = bs + j;
+                if gi(cf.ops, ci, -1) == IR[#call] && gi(cf.a0, ci, -1) == fi {
+                    (as0, al) = (gi(cf.a1, ci, 0), gi(cf.a2, ci, 0));
+                    u = if pi < al then gi(cf.call_args, as0 + pi, -1) else -1;
+                    ac = loop m {
+                        initial .k = 0;
+                        while m < al;
+                        k' = k + (if gi(cf.call_args, as0 + m, -1) == u then 1 else 0);
+                    }.k;
+                    di = if cf.cryptosafe || f == fi || u < 0 || ac != 1 { -1 } else {
+                        loop t {
+                            initial .h = -1;
+                            initial .sp = false;
+                            while ci + 1 + t < bs + bl - 1 && !sp;
+                            jj = ci + 1 + t;
+                            if rc_op_kind(cf, fc, en, jj) == 2 && gi(us, jj, 1) == 0 {
+                                (h', sp') = if rc_arg0(cf, jj) == u then (jj, true) else (h, sp);
+                            } else {
+                                sp' = true;
+                            };
+                        }.h
+                    };
+                    (jok', jd', ji') = if di < 0 then (false, jd, ji) else (jok, jd.push(f), ji.push(di));
+                };
+            };
+            (bok', bd', bi') = (st.jok, st.jd, st.ji);
+        };
+        (ok', dfs', dis') = (cs.bok, cs.bd, cs.bi);
+    };
+    (r.ok && r.dfs.len > 0, r.dfs, r.dis)
+}
