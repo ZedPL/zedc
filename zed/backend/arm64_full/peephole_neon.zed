@@ -1,0 +1,499 @@
+//! Pure-Zed ARM64 (`arm64_full`) machine-code peephole optimizer and exact-SSA 2-wide NEON `f64x2` vector
+//! emitter (`PortCaps = []`).
+//!
+//! - Peephole (`arm64_peephole_words`): `$O(N)` pass over 32-bit streams (`mov xD, xD`, `add/sub xD, xD, #0`
+//!   with `rd != 31` preserving `sp`, contiguous `+8` `ldr`/`str` -> `ldp`/`stp`, `cmp #0; b.eq/b.ne` ->
+//!   `cbz`/`cbnz`).
+//! - NEON `f64x2`: `ld1`/`ldr q`, `fmul.2d`, `fadd.2d`, `fmla.2d` (`!strict_ieee`), `faddp d, v.2d`,
+//!   `st1`/`str q` for contiguous stride-8 `#dotF64`, `#axpyF64`, `#mapAddF64`, `#mapMulF64`; fails closed on
+//!   `@cryptosafe`.
+
+import consts.{A64_COND, A64_ENC, A64_OP, A64_REG, a64_op_is_direct_branch};
+import decode.{decode_word, invalid_inst};
+import decode_mem_ctrl.{ub};
+import encode.{ArmInst, encode_inst, mk_inst, words_to_bytes};
+import encode_clever.{a64_op_is_ccmp};
+import encode_ext.{bf, ok_r, ok_r30};
+import ir.{IrFunc};
+import ir_consts.{IR_OP, VTY};
+import isa_tiers.{append_i, cond_le, fill_i, gi, read_u32_le, set_i, tier_has_features};
+import neon_fma.{NEON_FMA_MASK};
+
+// --- 1. Computed ARMv8-A AdvSIMD Opcode Bases & Public Types ---
+
+local NB = {
+    #fadd -> bitOr(bf(0x4E60, 16, 16), bf(0x35, 10, 6)),
+    #fmul -> bitOr(bf(0x6E60, 16, 16), bf(0x37, 10, 6)),
+    #fmla -> bitOr(bf(0x4E60, 16, 16), bf(0x33, 10, 6)),
+    #faddp -> bitOr(bf(0x7E70, 16, 16), bf(0x36, 10, 6)),
+    #dup0 -> bitOr(bf(0x4E08, 16, 16), bf(0x01, 10, 6)),
+    #dup1 -> bitOr(bf(0x5E18, 16, 16), bf(0x01, 10, 6)),
+    #eor -> bitOr(bf(0x6E20, 16, 16), bf(0x07, 10, 6)),
+    #ld1 -> bitOr(bf(0x4C40, 16, 16), bf(0x1F, 10, 6)),
+    #ld1p -> bitOr(bf(0x4CDF, 16, 16), bf(0x1F, 10, 6)),
+    #st1 -> bitOr(bf(0x4C00, 16, 16), bf(0x1F, 10, 6)),
+    #st1p -> bitOr(bf(0x4C9F, 16, 16), bf(0x1F, 10, 6)),
+    #ldrq -> bf(0xF7, 22, 10),
+    #strq -> bf(0xF6, 22, 10),
+};
+
+type MemPairKind = #ldp | #stp;
+
+type MemPairReject = #notMemPair
+    | #differentOp
+    | #differentBase
+    | #nonContiguousOffset
+    | #offsetOutOfRange
+    | #baseClobber
+    | #duplicateLoadTarget;
+
+struct MemPairCandidate { idx: int, kind: MemPairKind, rt1: int, rt2: int, rn: int, imm: int, word: int }
+
+type CbzFuseReject = #notCmpZero | #spOperand | #notEqOrNe | #dispOutOfRange;
+
+struct Arm64PeepStats { mov: int, add_sub_zero: int, ldp: int, stp: int, cbz: int, skipped_cs: bool }
+
+struct Arm64PeepResult { words: [int], stats: Arm64PeepStats }
+
+type NeonKernelKind = #dotF64 | #axpyF64 | #mapAddF64 | #mapMulF64;
+
+type NeonEmitErr = #invalidReg
+    | #unalignedOffset
+    | #unsupportedFeature
+    | #cryptosafeViolation
+    | #strictIeeeFmaForbidden
+    | #noVectorizableLoop;
+
+struct NeonKernelMatch { kind: NeonKernelKind, strict_ieee: bool, stride_bytes: int }
+
+struct NeonKernelImage {
+    kind: NeonKernelKind,
+    words: [int],
+    bytes: [int],
+    uses_fma: bool,
+    strict_ieee: bool,
+    uses_faddp: bool,
+}
+
+// --- 2. ARM64 Peephole Predicates, Fusion Eligibility, & Linear-Time Pass ---
+
+local gi_inst(xs: [ArmInst], i: int) -> ArmInst = xs[i] else #outOfBounds -> @sentinel invalid_inst();
+
+local e0(op: int, d: int, n: int, m: int, a: int) -> int = encode_inst(mk_inst(op, d, n, m, a, 0, 0, 0));
+
+local ei(op: int, d: int, n: int, im: int, c: int, sh: int) -> int = encode_inst(
+    mk_inst(op, d, n, 0, 0, im, c, sh),
+);
+
+/// Rule 1: `true` iff [i] is redundant `mov xD, xD` (`orr xD, xzr, xD`).
+is_redundant_mov_self(i: ArmInst) -> bool = i.op == A64_OP[#orr_reg]
+    && i.rn == 31
+    && i.shift == 0
+    && i.rd == i.rm;
+
+/// Rule 2: `true` iff [i] is no-op `add/sub xD, xD, #0` with `rd != 31` (`sp`).
+is_noop_add_sub_zero(i: ArmInst) -> bool = (i.op == A64_OP[#add_imm] || i.op == A64_OP[#sub_imm])
+    && i.imm == 0
+    && i.rd == i.rn
+    && i.rd != A64_REG[#sp];
+
+/// Rule 3 eligibility + `LDP`/`STP` encoding for adjacent decoded instructions `(i0, i1)` at [idx].
+local mem_pair(i0: ArmInst, i1: ArmInst, idx: int) -> MemPairCandidate | MemPairReject {
+    ld = i0.op == A64_OP[#ldr_uoff];
+    st = i0.op == A64_OP[#str_uoff];
+    m1 = i1.op == A64_OP[#ldr_uoff] || i1.op == A64_OP[#str_uoff];
+    if !(ld || st) || !m1 { #notMemPair } else if i0.op != i1.op { #differentOp } else if i0.rn != i1.rn {
+        #differentBase
+    } else if i1.imm != i0.imm + 8 { #nonContiguousOffset } else if i0.imm < 0
+        || i0.imm > A64_ENC[#stp_off_max_imm]
+        || i0.imm mod 8 != 0 { #offsetOutOfRange } else if ld && (i0.rd == i0.rn || i1.rd == i0.rn) {
+        #baseClobber
+    } else if ld && i0.rd == i1.rd { #duplicateLoadTarget } else {
+        pop = if ld then A64_OP[#ldp_off] else A64_OP[#stp_off];
+        w = encode_inst(mk_inst(pop, i0.rd, i0.rn, 0, i1.rd, i0.imm, 0, 0));
+        k: MemPairKind = if ld then #ldp else #stp;
+        if w < 0 { #offsetOutOfRange } else {
+            MemPairCandidate(idx:, kind: k, rt1: i0.rd, rt2: i1.rd, rn: i0.rn, imm: i0.imm, word: w)
+        }
+    }
+}
+
+/// Rule 3 eligibility + encoding on raw 32-bit words `(a, b)`.
+check_mem_pair_words(a: int, b: int) -> MemPairCandidate | MemPairReject {
+    mem_pair(decode_word(a), decode_word(b), 0)
+}
+
+/// Rule 4 eligibility + `CBZ`/`CBNZ` encoding for `(cmp xN, #0, b.eq/b.ne)`.
+local cbz_fuse(i0: ArmInst, i1: ArmInst) -> int | CbzFuseReject {
+    if i0.op != A64_OP[#cmp_imm] || i0.rd != 31 || i0.imm != 0 { #notCmpZero } else if !ok_r30(i0.rn) {
+        #spOperand
+    } else if i1.op != A64_OP[#b_cond] || i1.cond != A64_COND[#eq] && i1.cond != A64_COND[#ne] {
+        #notEqOrNe
+    } else {
+        fw = ei(if i1.cond == A64_COND[#eq] then A64_OP[#cbz] else A64_OP[#cbnz], i0.rn, 0, i1.imm, 0, 0);
+        if fw < 0 then #dispOutOfRange else fw
+    }
+}
+
+/// Rule 4 eligibility + encoding on raw 32-bit words `(a, b)`.
+check_cmp_zero_cbz_words(a: int, b: int) -> int | CbzFuseReject = cbz_fuse(decode_word(a), decode_word(b));
+
+local flags_dead(insts: [ArmInst], start: int) -> bool {
+    r = loop k {
+        initial .dead = true;
+        initial .done = false;
+        while !done && k < 16 && start + k < insts.len;
+        op = gi_inst(insts, start + k).op;
+        rd = op == A64_OP[#b_cond]
+            || op >= A64_OP[#csel] && op <= A64_OP[#cset]
+            || op >= A64_OP[#csneg] && op <= A64_OP[#csinc]
+            || a64_op_is_ccmp(op);
+        kl = op >= A64_OP[#adds_imm] && op <= A64_OP[#cmp_imm]
+            || op >= A64_OP[#adds_reg] && op <= A64_OP[#cmp_reg]
+            || op == A64_OP[#fcmp_d]
+            || op == A64_OP[#bl]
+            || op >= A64_OP[#blr] && op <= A64_OP[#brk];
+        dead' = dead && !rd;
+        done' = rd || kl;
+    };
+    r.done && r.dead
+}
+
+local decode_and_mark(words: [int]) -> ([ArmInst], [int]) {
+    n = words.len;
+    st = loop i {
+        initial .ds: [ArmInst] = [];
+        initial .t = fill_i(n, 0);
+        while i < n;
+        d = decode_word(gi(words, i, -1));
+        ti = i + d.imm div 4;
+        ds*.push(d);
+        t' = if a64_op_is_direct_branch(d.op) && ti >= 0 && ti < n then set_i(t, ti, 1) else t;
+    };
+    (st.ds, st.t)
+}
+
+/// Scans [words] for Rule 3 `LDP`/`STP` candidates respecting branch barriers and `@cryptosafe`.
+analyze_mem_pair_candidates(words: [int], cryptosafe: bool) -> [MemPairCandidate] = if cryptosafe {
+    []
+} else {
+    (insts, tgts) = decode_and_mark(words);
+    loop {
+        initial i = 0;
+        initial .out: [MemPairCandidate] = [];
+        while i + 1 < insts.len;
+        ok = gi(tgts, i + 1, 0) == 0;
+        h = if ok then mem_pair(gi_inst(insts, i), gi_inst(insts, i + 1), i) else #notMemPair;
+        i' = match h { (c is MemPairCandidate) -> i + 2, _ -> i + 1 };
+        out' = match h { (c is MemPairCandidate) -> out.push(c), _ -> out };
+    }.out
+};
+
+local remap_branches(out: [int], src: [int], o2n: [int], old_n: int) -> [int] = if out.len == old_n {
+    out
+} else {
+    m = out.len;
+    loop k {
+        initial .res: [int] = [];
+        while k < m;
+        w = gi(out, k, -1);
+        d = decode_word(w);
+        ot = gi(src, k, k) + d.imm div 4;
+        nt = if ot < 0 then ot else if ot <= old_n then gi(o2n, ot, m) else ot + (m - old_n);
+        nd = (nt - k) * 4;
+        rw = if a64_op_is_direct_branch(d.op) then ei(d.op, d.rd, d.rn, nd, d.cond, d.shift) else -1;
+        res*.push(if rw >= 0 then rw else w);
+    }.res
+};
+
+local try_fuse_at(insts: [ArmInst], tgts: [int], i: int) -> (int, int) = if i + 1 >= insts.len
+    || gi(tgts, i + 1, 0) != 0 { (0, -1) } else {
+    d0 = gi_inst(insts, i);
+    d1 = gi_inst(insts, i + 1);
+    match mem_pair(d0, d1, i) {
+        (c is MemPairCandidate) -> (if c.kind == #ldp then 1 else 2, c.word),
+        _ -> {
+            bt = i + 1 + d1.imm div 4;
+            ok = flags_dead(insts, i + 2) && (bt < 0 || bt >= insts.len || flags_dead(insts, bt));
+            match cbz_fuse(d0, d1) { (fw is int) -> if ok then (3, fw) else (0, -1), _ -> (0, -1) }
+        },
+    }
+};
+
+/// Runs the `$O(N)` ARM64 peephole pass (Rules 1-4) over 32-bit word stream [words]. Never modifies
+/// `@cryptosafe` streams (returns [words] verbatim with `skipped_cs = true`).
+arm64_peephole_words(words: [int], cryptosafe: bool) -> Arm64PeepResult = if cryptosafe {
+    s0 = Arm64PeepStats(mov: 0, add_sub_zero: 0, ldp: 0, stp: 0, cbz: 0, skipped_cs: true);
+    Arm64PeepResult(words:, stats: s0)
+} else {
+    n = words.len;
+    (insts, tgts) = decode_and_mark(words);
+    st = loop {
+        initial i = 0;
+        initial .out: [int] = [];
+        initial .src: [int] = [];
+        initial .o2n = fill_i(n + 1, 0);
+        initial .mc = 0;
+        initial .ac = 0;
+        initial .lc = 0;
+        initial .sc = 0;
+        initial .cc = 0;
+        while i < n;
+        d0 = gi_inst(insts, i);
+        cur = out.len;
+        im = is_redundant_mov_self(d0);
+        ia = is_noop_add_sub_zero(d0);
+        (tag, fw) = if im || ia then (0, -1) else try_fuse_at(insts, tgts, i);
+        o2n' = if tag > 0 then set_i(set_i(o2n, i, cur), i + 1, cur) else set_i(o2n, i, cur);
+        mc' = mc + (if im then 1 else 0);
+        ac' = ac + (if ia then 1 else 0);
+        lc' = lc + (if tag == 1 then 1 else 0);
+        sc' = sc + (if tag == 2 then 1 else 0);
+        cc' = cc + (if tag == 3 then 1 else 0);
+        if !(im || ia) {
+            out*.push(if tag > 0 then fw else gi(words, i, -1));
+            src*.push(if tag == 3 then i + 1 else i);
+        };
+        i' = i + (if tag > 0 then 2 else 1);
+    };
+    sf = Arm64PeepStats(
+        mov: st.mc,
+        add_sub_zero: st.ac,
+        ldp: st.lc,
+        stp: st.sc,
+        cbz: st.cc,
+        skipped_cs: false,
+    );
+    Arm64PeepResult(words: remap_branches(st.out, st.src, set_i(st.o2n, n, st.out.len), n), stats: sf)
+};
+
+// --- 3. Exact ARMv8-A AdvSIMD `f64x2` Instruction Encoders ---
+
+local p2(b: int, d: int, n: int) -> int = bitOr(b, bitOr(bf(n, 5, 5), d));
+
+local p3(b: int, d: int, n: int, m: int) -> int = p2(bitOr(b, bf(m, 16, 5)), d, n);
+
+local pq(b: int, t: int, n: int, u: int) -> int = p2(bitOr(b, bf(u div 16, 10, 12)), t, n);
+
+local pv3(b: int, d: int, n: int, m: int) -> int | NeonEmitErr = if ok_r(d) && ok_r(n) && ok_r(m) {
+    p3(b, d, n, m)
+} else { #invalidReg };
+
+local pv2(b: int, d: int, n: int) -> int | NeonEmitErr = if ok_r(d) && ok_r(n) { p2(b, d, n) } else {
+    #invalidReg
+};
+
+local pvq(b: int, t: int, n: int, u: int) -> int | NeonEmitErr = if !ok_r(t) || !ok_r(n) {
+    #invalidReg
+} else if u < 0 || u > 65520 || u mod 16 != 0 { #unalignedOffset } else { pq(b, t, n, u) };
+
+enc_f64x2_ld1(vt: int, xn: int, p: bool) -> int | NeonEmitErr = pv2(NB[if p then #ld1p else #ld1], vt, xn);
+
+enc_f64x2_ldr_q(vt: int, xn: int, u: int) -> int | NeonEmitErr = pvq(NB[#ldrq], vt, xn, u);
+
+enc_f64x2_st1(vt: int, xn: int, p: bool) -> int | NeonEmitErr = pv2(NB[if p then #st1p else #st1], vt, xn);
+
+enc_f64x2_str_q(vt: int, xn: int, u: int) -> int | NeonEmitErr = pvq(NB[#strq], vt, xn, u);
+
+enc_f64x2_fmul(vd: int, vn: int, vm: int) -> int | NeonEmitErr = pv3(NB[#fmul], vd, vn, vm);
+
+enc_f64x2_fadd(vd: int, vn: int, vm: int) -> int | NeonEmitErr = pv3(NB[#fadd], vd, vn, vm);
+
+/// Encodes `FMLA Vd.2D, Vn.2D, Vm.2D`; fails closed with `#strictIeeeFmaForbidden` under [strict].
+enc_f64x2_fmla(vd: int, vn: int, vm: int, strict: bool) -> int | NeonEmitErr = if strict {
+    #strictIeeeFmaForbidden
+} else { pv3(NB[#fmla], vd, vn, vm) };
+
+/// Encodes horizontal reduction `FADDP Dd, Vn.2D`.
+enc_f64x2_faddp_d(dd: int, vn: int) -> int | NeonEmitErr = pv2(NB[#faddp], dd, vn);
+
+enc_f64x2_dup_lane1_d(dd: int, vn: int) -> int | NeonEmitErr = pv2(NB[#dup1], dd, vn);
+
+/// Returns `true` iff any word in [words] is `FMLA.2D` or scalar `FMADD D`.
+neon_stream_contains_fma(words: [int]) -> bool = loop i {
+    initial .f = false;
+    while i < words.len && !f;
+    w = gi(words, i, -1);
+    f' = w >= 0 && (ub(w, 21, 11) == 0x273 && ub(w, 10, 6) == 0x33 || decode_word(w).op == A64_OP[#fmadd_d]);
+}.f;
+
+/// Returns `true` iff any word in [words] is `FADDP Dd, Vn.2D`.
+neon_stream_contains_faddp(words: [int]) -> bool = loop i {
+    initial .f = false;
+    while i < words.len && !f;
+    f' = gi(words, i, -1) >= 0 && ub(gi(words, i, 0), 10, 22) == 0x1F9C36;
+}.f;
+
+// --- 4. Exact-SSA Contiguous Stride-8 Loop Matcher & 2-Wide Kernel Emitters ---
+
+local c64(fn: IrFunc, v: int, c: int) -> bool = v >= 0
+    && gi(fn.ops, v, -1) == IR_OP[#const_i64]
+    && gi(fn.imm, v, 0) == c;
+
+local sc8(fn: IrFunc, s: int, iv: int) -> bool {
+    op = if s >= 0 then gi(fn.ops, s, -1) else -1;
+    x = if s >= 0 then gi(fn.a0, s, -1) else -1;
+    y = if s >= 0 then gi(fn.a1, s, -1) else -1;
+    op == IR_OP[#shl] && x == iv && c64(fn, y, 3)
+        || op == IR_OP[#mul] && (x == iv && c64(fn, y, 8) || y == iv && c64(fn, x, 8))
+}
+
+/// Structurally verifies exact-SSA 4-block contiguous stride-8 `f64` loops in [fn] for `#dotF64`, `#axpyF64`,
+/// `#mapAddF64`, or `#mapMulF64`. Skips `@cryptosafe` and `#secret` fail-closed.
+match_exact_neon_f64x2(fn: IrFunc, strict_ieee: bool) -> NeonKernelMatch | NeonEmitErr = if fn.cryptosafe {
+    #cryptosafeViolation
+} else if !tier_has_features(fn.host_feats, NEON_FMA_MASK) { #unsupportedFeature } else if fn.num_blocks
+    != 4 { #noVectorizableLoop } else {
+    s = loop i {
+        initial .sec = false;
+        initial .iv = -1;
+        initial .fp = 0;
+        initial .hb = 0;
+        initial .lds = 0;
+        initial .sts = 0;
+        initial .fa = 0;
+        initial .fm = 0;
+        initial .fma = 0;
+        initial .s1 = false;
+        initial .bad = false;
+        while i < fn.ops.len && !sec;
+        op = gi(fn.ops, i, -1);
+        b = gi(fn.blk, i, -1);
+        a0 = gi(fn.a0, i, -1);
+        a1 = gi(fn.a1, i, -1);
+        sec' = gi(fn.is_secret, i, 0) != 0;
+        fp' = fp + (if op == IR_OP[#fparam] then 1 else 0);
+        iv' = if b == 1
+            && op == IR_OP[#block_param]
+            && gi(fn.vty, i, -1) == VTY[#i64]
+            && iv < 0 then i else iv;
+        hb_bit = if b == 1 && op == IR_OP[#br_if] && a1 == 2 && gi(fn.a2, i, -1) == 3 then 1 else if b == 2
+            && op == IR_OP[#jmp]
+            && a0 == 1 then 2 else 0;
+        hb' = bitOr(hb, hb_bit);
+        if b == 2 && !bad {
+            dq = op == IR_OP[#sdiv]
+                || op == IR_OP[#fsub]
+                || op >= IR_OP[#fdiv] && op <= IR_OP[#fsqrt]
+                || op == IR_OP[#intrin]
+                || op >= IR_OP[#call_direct] && op <= IR_OP[#wipe]
+                || op == IR_OP[#switch];
+            s8 = a0 >= 0
+                && gi(fn.ops, a0, -1) == IR_OP[#add]
+                && (sc8(fn, gi(fn.a1, a0, -1), iv) || sc8(fn, gi(fn.a0, a0, -1), iv));
+            if dq || iv < 0 {
+                bad' = true;
+            } else if op == IR_OP[#load_off] || op == IR_OP[#store_off] {
+                ok = gi(fn.imm, i, -1) == 0 && s8;
+                lds' = lds + (if ok && op == IR_OP[#load_off] then 1 else 0);
+                sts' = sts + (if ok && op == IR_OP[#store_off] then 1 else 0);
+                bad' = !ok;
+            } else if op == IR_OP[#load_idx] {
+                lds' = lds + (if a1 == iv then 1 else 0);
+                bad' = a1 != iv;
+            } else {
+                fa' = fa + (if op == IR_OP[#fadd] then 1 else 0);
+                fm' = fm + (if op == IR_OP[#fmul] then 1 else 0);
+                fma' = fma + (if op == IR_OP[#fmadd] then 1 else 0);
+                s1' = s1 || op == IR_OP[#add] && (a0 == iv && c64(fn, a1, 1) || a1 == iv && c64(fn, a0, 1));
+            };
+        };
+    };
+    ma = s.fma == 1 && s.fm == 0 && s.fa == 0 || s.fma == 0 && s.fm == 1 && s.fa == 1;
+    if s.sec { #cryptosafeViolation } else if s.bad || s.hb != 3 || !s.s1 || s.lds != 2 {
+        #noVectorizableLoop
+    } else if s.sts == 0 && ma { NeonKernelMatch(kind: #dotF64, strict_ieee:, stride_bytes: 8) } else if s.sts
+        != 1 { #noVectorizableLoop } else if s.fp == 1 && ma {
+        NeonKernelMatch(kind: #axpyF64, strict_ieee:, stride_bytes: 8)
+    } else if s.fa == 1 && s.fm == 0 && s.fma == 0 {
+        NeonKernelMatch(kind: #mapAddF64, strict_ieee: true, stride_bytes: 8)
+    } else if s.fm == 1 && s.fa == 0 && s.fma == 0 {
+        NeonKernelMatch(kind: #mapMulF64, strict_ieee: true, stride_bytes: 8)
+    } else { #noVectorizableLoop }
+};
+
+local build_vec2(nr: int, init: [int], pre: [int], vb: [int], post: [int], tb: [int]) -> [int] {
+    u = A64_OP[#ubfx];
+    cz = A64_OP[#cbz];
+    c0 = ei(A64_OP[#cmp_imm], 31, nr, 0, 0, 0);
+    b0 = ei(A64_OP[#b_cond], 0, 0, (pre.len + vb.len + post.len + tb.len + 7) * 4, cond_le(), 0);
+    s0 = ei(A64_OP[#sub_imm], 4, 4, 1, 0, 0);
+    bn = ei(A64_OP[#cbnz], 4, 0, (0 - vb.len - 1) * 4, 0, 0);
+    w0 = append_i(init.push(c0).push(b0), pre);
+    w1 = append_i(w0.push(ei(u, 4, nr, 1, 0, 63)).push(ei(cz, 4, 0, (vb.len + post.len + 3) * 4, 0, 0)), vb);
+    w2 = append_i(w1.push(s0).push(bn), post);
+    w3 = append_i(w2.push(ei(u, 5, nr, 0, 0, 1)).push(ei(cz, 5, 0, (tb.len + 1) * 4, 0, 0)), tb);
+    w3.push(e0(A64_OP[#ret], 0, 30, 0, 0))
+}
+
+local emit_kernel_words(kind: NeonKernelKind, strict: bool) -> [int] {
+    ld = A64_OP[#ldr_d_uoff];
+    st = A64_OP[#str_d_uoff];
+    fa = A64_OP[#fadd_d];
+    fm = A64_OP[#fmul_d];
+    fma = A64_OP[#fmadd_d];
+    l1 = NB[#ld1p];
+    match kind {
+        #dotF64 -> {
+            v0 = p3(NB[#fmul], 1, 1, 2);
+            vc = if !strict then [p3(NB[#fmla], 0, 1, 2)] else [
+                v0,
+                e0(fa, 0, 0, 1, 0),
+                p2(NB[#dup1], 2, 1),
+                e0(fa, 0, 0, 2, 0),
+            ];
+            tc = if !strict then [e0(fma, 0, 1, 2, 0)] else [e0(fm, 1, 1, 2, 0), e0(fa, 0, 0, 1, 0)];
+            vb = append_i([p2(l1, 1, 0), p2(l1, 2, 1)], vc);
+            tb = append_i([e0(ld, 1, 0, 0, 0), e0(ld, 2, 1, 0, 0)], tc);
+            build_vec2(2, [p3(NB[#eor], 0, 0, 0)], [], vb, if !strict then [p2(NB[#faddp], 0, 0)] else [], tb)
+        },
+        #axpyF64 -> {
+            vc = if !strict then [p3(NB[#fmla], 2, 0, 1)] else [
+                p3(NB[#fmul], 1, 0, 1),
+                p3(NB[#fadd], 2, 2, 1),
+            ];
+            tc = if !strict then [e0(fma, 2, 0, 1, 2)] else [e0(fm, 1, 0, 1, 0), e0(fa, 2, 2, 1, 0)];
+            vb = append_i([p2(l1, 1, 1), pq(NB[#ldrq], 2, 0, 0)], vc)
+                .push(pq(NB[#strq], 2, 0, 0))
+                .push(ei(A64_OP[#add_imm], 0, 0, 16, 0, 0));
+            tb = append_i([e0(ld, 1, 1, 0, 0), e0(ld, 2, 0, 0, 0)], tc).push(e0(st, 2, 0, 0, 0));
+            build_vec2(2, [], [p2(NB[#dup0], 0, 0)], vb, [], tb)
+        },
+        (#mapAddF64 | #mapMulF64) -> {
+            m = kind == #mapMulF64;
+            ov = NB[if m then #fmul else #fadd];
+            os = if m then fm else fa;
+            vb = [p2(l1, 0, 1), p2(l1, 1, 2), p3(ov, 0, 0, 1), p2(NB[#st1p], 0, 0)];
+            tb = [e0(ld, 0, 1, 0, 0), e0(ld, 1, 2, 0, 0), e0(os, 0, 0, 1, 0), e0(st, 0, 0, 0, 0)];
+            build_vec2(3, [], [], vb, [], tb)
+        },
+    }
+}
+
+/// Emits a standalone 2-wide NEON `f64x2` ARM64 kernel for [kind]. Fails closed on `@cryptosafe` or missing
+/// FP+NEON. Never emits `fmla.2d`/`fmadd` when [strict_ieee].
+emit_neon_f64x2_kernel(kind: NeonKernelKind, strict_ieee: bool, feats: int, cs: bool) -> NeonKernelImage
+    | NeonEmitErr = if cs { #cryptosafeViolation } else if !tier_has_features(feats, NEON_FMA_MASK) {
+    #unsupportedFeature
+} else {
+    ws = emit_kernel_words(kind, strict_ieee);
+    uf = neon_stream_contains_fma(ws);
+    up = neon_stream_contains_faddp(ws);
+    NeonKernelImage(kind:, words: ws, bytes: words_to_bytes(ws), uses_fma: uf, strict_ieee:, uses_faddp: up)
+};
+
+/// End-to-end exact-SSA matcher + 2-wide NEON `f64x2` kernel emitter for Low-ZIR [fn].
+try_neon_f64x2_vectorize(fn: IrFunc, strict_ieee: bool) -> NeonKernelImage
+    | NeonEmitErr = match match_exact_neon_f64x2(fn, strict_ieee) {
+    (e is NeonEmitErr) -> e,
+    m -> emit_neon_f64x2_kernel(m.kind, strict_ieee, fn.host_feats, fn.cryptosafe),
+};
+
+/// Verifies exact little-endian 32-bit byte round-trip of [img].
+verify_neon_kernel_le32(img: NeonKernelImage) -> bool = img.bytes.len == img.words.len * 4
+    && loop i {
+        initial .ok = true;
+        while i < img.words.len && ok;
+        w = gi(img.words, i, -1);
+        ok' = w >= 0 && w <= A64_ENC[#u32_max] && read_u32_le(img.bytes, i * 4) == w;
+    }.ok;
