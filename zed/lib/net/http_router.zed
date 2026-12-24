@@ -1,0 +1,500 @@
+//! Pure-Zed (`PortCaps = []`) CleverNet-Style Zero-Allocation Compressed Radix-Tree HTTP Router.
+//! Method-indexed radix trie with LCP compression, `:param`/`*wildcard`, RFC 9110 normalization, conflict
+//! detection (`#routeConflict`/`#notFound`/`#methodNotAllowed`), and `rc == 1` [MatchScratch] reuse.
+
+local MS: [Utf8String] = ["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS", "CONNECT", "TRACE"];
+
+/// Status atom returned by hot-path zero-allocation route matching.
+type MatchStatus = #ok | #notFound | #methodNotAllowed | #invalidMethod | #invalidPath | #capacityExceeded;
+
+/// Error atoms returned by RFC 9110 path normalization and method probing.
+type PathError = #invalidPath | #capacityExceeded;
+
+/// Error atoms returned by [router_add].
+type RouteAddError = #routeConflict | #invalidRoute | #invalidMethod;
+
+/// Zero-copy half-open byte range `[off ..< off + len]` into a buffer or [HttpRouter.pool].
+struct ByteRange { off: int = 0, len: int = 0 }
+
+/// Compressed radix-tree node stored in [HttpRouter.nodes] (`kind`: `0=static, 1=param, 2=wild`).
+struct RadixNode {
+    kind: int = 0,
+    off: int = 0,
+    len: int = 0,
+    handler: int = -1,
+    first_child: int = -1,
+    next_sibling: int = -1,
+    param_child: int = -1,
+    wild_child: int = -1,
+}
+
+/// Method-indexed compressed radix-tree HTTP router (`nodes[0..8]` are per-method roots).
+struct HttpRouter { nodes: [RadixNode], pool: [int], route_count: int }
+
+/// Pre-allocated Perceus `rc == 1` reusable scratchpad (`wild_name.len > 0` iff wildcard matched).
+struct MatchScratch {
+    params: [int],
+    param_count: int = 0,
+    wild_name: ByteRange = ByteRange(),
+    wild_val: ByteRange = ByteRange(),
+    stk: [int],
+    norm_buf: [int],
+    norm_len: int = 0,
+}
+
+/// Hot-path match outcome always returning [scratch] to preserve Perceus `rc == 1` uniqueness.
+struct MatchOutcome {
+    status: MatchStatus,
+    handler_id: int = -1,
+    allowed_mask: int = 0,
+    scratch: MatchScratch,
+}
+
+/// Result of zero-allocation RFC 9110 header name and value normalization in [scratch.norm_buf].
+struct HeaderNorm { name: ByteRange, value: ByteRange, scratch: MatchScratch }
+
+local at_i(a: [int], i: int) -> int = if i >= 0 && i < a.len then a[i] else 0;
+
+local set4(a: [int], b: int, x: int, y: int, z: int, w: int) -> [int] = a
+    .set(b, x)
+    .set(b + 1, y)
+    .set(b + 2, z)
+    .set(b + 3, w);
+
+local at_nd(ns: [RadixNode], i: int) -> RadixNode = if i >= 0 && i < ns.len then ns[i] else RadixNode();
+
+local br(o: int, l: int) -> ByteRange = ByteRange(off: o, len: l);
+
+local br_at(a: [int], b: int) -> ByteRange = br(at_i(a, b), at_i(a, b + 1));
+
+local hex_v(b: int) -> int = if b >= 48 && b <= 57 then b - 48 else if b >= 65 && b <= 70 then b
+    - 55 else if b >= 97 && b <= 102 then b - 87 else -1;
+
+local is_pn(b: int) -> bool = b > 64 && b < 91 || b > 96 && b < 123 || b > 47 && b < 58 || b == 45 || b == 95;
+
+local rng_ok(r: ByteRange, n: int, ml: int) -> bool = r.off >= 0 && r.len >= ml && r.off + r.len <= n;
+
+local pool_eq(a: [int], ao: int, al: int, b: [int], bo: int, bl: int) -> bool = al == bl
+    && loop _i {
+        initial .k = 0;
+        while k < al && at_i(a, ao + k) == at_i(b, bo + k);
+        k' = k + 1;
+    }.k
+        == al;
+
+local psl(a: [int], b: [int], o: int, l: int) -> ([int], int) = (
+    a ++ for i in o..<o + l { at_i(b, i) },
+    a.len,
+);
+
+/// Converts [s] into a byte array (`[int]` of octets `0..255`).
+router_str_bytes(s: Utf8String) -> [int] = for i in 0..<s.byte_len { s.byte_at(i) };
+
+/// Compares byte range [rng] in [buf] against [target] with zero heap allocation.
+router_span_eq(buf: [int], rng: ByteRange, target: Utf8String) -> bool = rng.len == target.byte_len
+    && loop _i {
+        initial .k = 0;
+        while k < rng.len && at_i(buf, rng.off + k) == target.byte_at(k);
+        k' = k + 1;
+    }.k
+        == rng.len;
+
+/// Maps an RFC 9110 method span `buf[off ..< off + len]` to `0..8` (`GET..TRACE`), or `-1`.
+router_method_id(buf: [int], off: int, len: int) -> int {
+    k = loop _i {
+        initial .i = 0;
+        while i < 9 && !router_span_eq(buf, br(off, len), MS[i] else #outOfBounds -> @sentinel "");
+        i' = i + 1;
+    }.i;
+    if k < 9 then k else -1
+}
+
+/// Maps a case-sensitive RFC 9110 method string [m] to `0..8` (`GET..TRACE`), or `-1`.
+router_method_id_str(m: Utf8String) -> int = router_method_id(router_str_bytes(m), 0, m.byte_len);
+
+/// Creates an empty method-indexed compressed radix-tree [HttpRouter] with 9 method roots.
+router_new() -> HttpRouter = HttpRouter(nodes: for _i in 0..<9 { RadixNode() }, pool: [], route_count: 0);
+
+/// Pre-allocates a reusable [MatchScratch] for zero-allocation hot-path matching & normalization.
+match_scratch_new(max_params: int, max_depth: int, norm_cap: int) -> MatchScratch = MatchScratch(
+    params: for _i in 0..<(if max_params < 1 then 1 else max_params) * 4 { 0 },
+    stk: for _i in 0..<(if max_depth < 4 then 4 else max_depth) * 4 { 0 },
+    norm_buf: for _i in 0..<(if norm_cap < 16 then 16 else norm_cap) { 0 },
+);
+
+/// Returns captured `:param` name range in [HttpRouter.pool] at index [idx].
+router_param_name(sc: MatchScratch, i: int) -> ByteRange = if i >= 0 && i < sc.param_count then br_at(
+    sc.params,
+    i * 4,
+) else ByteRange();
+
+/// Returns captured `:param` value range in [MatchScratch.norm_buf] at index [idx].
+router_param_val(sc: MatchScratch, i: int) -> ByteRange = if i >= 0 && i < sc.param_count then br_at(
+    sc.params,
+    i * 4 + 2,
+) else ByteRange();
+
+local norm_path_hot(buf: [int], off: int, len: int, sc: MatchScratch) -> (int, MatchScratch) {
+    if off < 0 || len <= 0 || off + len > buf.len || at_i(buf, off) != 47 { (1, sc) } else {
+        qc = loop i {
+            initial .qp = len;
+            initial .bad = false;
+            while !bad && i < len;
+            b = at_i(buf, off + i);
+            bad' = b <= 32 || b == 127 || b == 35 || qp == len && b == 92;
+            qp' = if qp == len && b == 63 then i else qp;
+        };
+        if qc.bad { (1, sc) } else {
+            st = loop _step {
+                initial .pos = 0;
+                initial .out = sc.norm_buf;
+                initial .olen = 0;
+                initial .err = 0;
+                while err == 0 && pos < qc.qp;
+                if at_i(buf, off + pos) == 47 {
+                    nd = olen == 0 || at_i(out, olen - 1) != 47;
+                    err' = if nd && olen >= out.len then 2 else 0;
+                    out' = if nd && olen < out.len then out.set(olen, 47) else out;
+                    olen' = if nd && olen < out.len then olen + 1 else olen;
+                    pos' = pos + 1;
+                } else {
+                    seg = loop _s {
+                        initial .p = pos;
+                        initial .ob = out;
+                        initial .ol = olen;
+                        initial .se = 0;
+                        while se == 0 && p < qc.qp && at_i(buf, off + p) != 47;
+                        cb = at_i(buf, off + p);
+                        pct = cb == 37;
+                        h1 = if pct && p + 2 < qc.qp then hex_v(at_i(buf, off + p + 1)) else -1;
+                        h2 = if pct && p + 2 < qc.qp then hex_v(at_i(buf, off + p + 2)) else -1;
+                        dv = h1 * 16 + h2;
+                        bad = pct && (h1 < 0 || h2 < 0 || dv <= 31 || dv == 127 || dv == 92);
+                        unr = pct && !bad && (is_pn(dv) || dv == 46 || dv == 126);
+                        wl = if !pct || unr then 1 else 3;
+                        ok = !bad && ol + wl <= ob.len;
+                        se' = if bad then 1 else if !ok then 2 else 0;
+                        ob' = if !ok then ob else if wl == 1 then ob.set(ol, if unr then dv else cb) else ob
+                            .set(ol, 37)
+                            .set(ol + 1, if h1 < 10 then 48 + h1 else 55 + h1)
+                            .set(ol + 2, if h2 < 10 then 48 + h2 else 55 + h2);
+                        ol' = if ok then ol + wl else ol;
+                        p' = p + (if pct then 3 else 1);
+                    };
+                    out' = seg.ob;
+                    is_d = seg.se == 0 && seg.ol - olen == 1 && at_i(seg.ob, olen) == 46;
+                    is_dd = seg.se == 0
+                        && seg.ol - olen == 2
+                        && at_i(seg.ob, olen) == 46
+                        && at_i(seg.ob, olen + 1) == 46;
+                    err' = if seg.se != 0 then seg.se else if is_dd && olen <= 1 then 1 else 0;
+                    prev = if is_dd then loop _b {
+                        initial .k = olen - 2;
+                        while k > 0 && at_i(seg.ob, k) != 47;
+                        k' = k - 1;
+                    }.k
+                        + 1 else seg.ol;
+                    olen' = if seg.se != 0 || is_d then olen else prev;
+                    pos' = seg.p;
+                };
+            };
+            n = st.olen;
+            fl = if st.err == 0 && n > 1 && at_i(st.out, n - 1) == 47 then n - 1 else n;
+            (st.err, sc with { norm_buf = st.out, norm_len = fl })
+        }
+    }
+}
+
+/// Normalizes an HTTP request-target path per RFC 9110 / RFC 3986 into `sc.norm_buf` (zero alloc).
+router_normalize_path(b: [int], o: int, n: int, sc: MatchScratch) -> MatchScratch | PathError {
+    (err, sc1) = norm_path_hot(b, o, n, sc);
+    if err == 1 then #invalidPath else if err == 2 then #capacityExceeded else sc1
+}
+
+/// Normalizes an RFC 9110 header name (`tchar` lowercase) and value (trimmed OWS, no CTL/CRLF).
+router_normalize_header(nb: [int], nr: ByteRange, vb: [int], vr: ByteRange, sc: MatchScratch) -> HeaderNorm
+    | #invalidHeader
+    | #capacityExceeded {
+    if nr.off < 0
+        || nr.len <= 0
+        || nr.off + nr.len > nb.len
+        || vr.off < 0
+        || vr.len < 0
+        || vr.off + vr.len > vb.len { #invalidHeader } else if nr.len > sc.norm_buf.len {
+        #capacityExceeded
+    } else {
+        ns = loop i {
+            initial .ob = sc.norm_buf;
+            initial .bad = false;
+            while !bad && i < nr.len;
+            b = at_i(nb, nr.off + i);
+            t1 = b > 32 && b < 127 && b != 34 && b != 40 && b != 41 && b != 44 && b != 47;
+            tc = t1 && (b < 58 || b > 64) && (b < 91 || b > 93) && b != 123 && b != 125;
+            bad' = !tc;
+            ob' = if tc then ob.set(i, if b >= 65 && b <= 90 then b + 32 else b) else ob;
+        };
+        if ns.bad { #invalidHeader } else {
+            vs = loop i {
+                initial .ob = ns.ob;
+                initial .ol = nr.len;
+                initial .pws = false;
+                initial .err = 0;
+                while err == 0 && i < vr.len;
+                b = at_i(vb, vr.off + i);
+                w = b == 32 || b == 9;
+                bc = !w && (b < 32 || b == 127);
+                nd = if w then 0 else if pws then 2 else 1;
+                ok = !w && !bc && ol + nd <= ob.len;
+                err' = if bc then 1 else if !w && ol + nd > ob.len then 2 else 0;
+                ob' = if ok then (if pws then ob.set(ol, 32) else ob).set(ol + nd - 1, b) else ob;
+                ol' = if ok then ol + nd else ol;
+                pws' = if w then ol > nr.len else false;
+            };
+            if vs.err == 1 then #invalidHeader else if vs.err == 2 then #capacityExceeded else HeaderNorm(
+                name: br(0, nr.len),
+                value: br(nr.len, vs.ol - nr.len),
+                scratch: sc with { norm_buf = vs.ob, norm_len = vs.ol },
+            )
+        }
+    }
+}
+
+local find_sc(ns: [RadixNode], pl: [int], nid: int, fb: int) -> int = loop _s {
+    initial .cur = at_nd(ns, nid).first_child;
+    while cur >= 0 && !(at_nd(ns, cur).len > 0 && at_i(pl, at_nd(ns, cur).off) == fb);
+    cur' = at_nd(ns, cur).next_sibling;
+}.cur;
+
+local ins_st(ns0: [RadixNode], pl0: [int], c0: int, p: [int], o0: int, l0: int) -> ([RadixNode], [int], int) {
+    st = loop _step {
+        initial .ns = ns0;
+        initial .pl = pl0;
+        initial .cur = c0;
+        initial .ro = o0;
+        initial .rl = l0;
+        while rl > 0;
+        cid = find_sc(ns, pl, cur, at_i(p, ro));
+        if cid == -1 {
+            (pl1, poff) = psl(pl, p, ro, rl);
+            par = at_nd(ns, cur);
+            ch = RadixNode(off: poff, len: rl, next_sibling: par.first_child);
+            ns' = ns.set(cur, par with { first_child = ns.len }).push(ch);
+            pl' = pl1;
+            cur' = ns.len;
+            rl' = 0;
+        } else {
+            ch = at_nd(ns, cid);
+            lcp = loop _i {
+                initial .k = 0;
+                while k < ch.len && k < rl && at_i(pl, ch.off + k) == at_i(p, ro + k);
+                k' = k + 1;
+            }.k;
+            if lcp < ch.len {
+                tl = ch with { off = ch.off + lcp, len = ch.len - lcp, next_sibling = -1 };
+                sp = RadixNode(off: ch.off, len: lcp, first_child: ns.len, next_sibling: ch.next_sibling);
+                ns' = ns.set(cid, sp).push(tl);
+            };
+            cur' = cid;
+            ro' = ro + lcp;
+            rl' = rl - lcp;
+        };
+    };
+    (st.ns, st.pl, st.cur)
+}
+
+local scan_seg(pat: [int], p0: int, plen: int, dyn: bool) -> (bool, int) = if dyn {
+    p = loop _n {
+        initial .k = p0 + 1;
+        while k < plen && is_pn(at_i(pat, k));
+        k' = k + 1;
+    }.k;
+    (p == p0 + 1 || p < plen && at_i(pat, p) != 47 || at_i(pat, p0) == 42 && p != plen, p)
+} else {
+    ss = loop _s {
+        initial .p = p0;
+        initial .bad = false;
+        while !bad
+            && p < plen
+            && !((at_i(pat, p) == 58 || at_i(pat, p) == 42) && p > 0 && at_i(pat, p - 1) == 47);
+        cb = at_i(pat, p);
+        n1 = if p + 1 < plen then at_i(pat, p + 1) else 0;
+        n2 = if p + 2 < plen then at_i(pat, p + 2) else 47;
+        n3 = if p + 3 < plen then at_i(pat, p + 3) else 47;
+        c1 = cb <= 32 || cb == 127 || cb == 63 || cb == 35 || cb == 92 || cb == 58 || cb == 42;
+        bad' = c1 || cb == 47 && (n1 == 47 || n1 == 46 && (n2 == 47 || n2 == 46 && n3 == 47));
+        p' = p + 1;
+    };
+    (ss.bad, ss.p)
+};
+
+/// Registers [pattern] for [method_id] -> [handler_id], splitting compressed prefixes at LCP and rejecting
+/// conflicts (`#routeConflict`), bad patterns (`#invalidRoute`), or bad methods (`#invalidMethod`).
+router_add(r: HttpRouter, mid: int, pattern: Utf8String, hid: int) -> HttpRouter | RouteAddError {
+    pat = router_str_bytes(pattern);
+    if mid < 0 || mid >= 9 { #invalidMethod } else if hid < 0 || pat.len == 0 || at_i(pat, 0) != 47 {
+        #invalidRoute
+    } else {
+        plen = if pat.len > 1 && at_i(pat, pat.len - 1) == 47 then pat.len - 1 else pat.len;
+        ins = loop _step {
+            initial .pos = 0;
+            initial .ns = r.nodes;
+            initial .pl = r.pool;
+            initial .cur = mid;
+            initial .seen: [int] = [];
+            initial .err = 0;
+            while err == 0 && pos < plen;
+            b = at_i(pat, pos);
+            dyn = b == 58 || b == 42;
+            (bad, np) = scan_seg(pat, pos, plen, dyn);
+            pos' = np;
+            if bad {
+                err' = 1;
+            } else if !dyn {
+                (ns1, pl1, cur1) = ins_st(ns, pl, cur, pat, pos, np - pos);
+                ns' = ns1;
+                pl' = pl1;
+                cur' = cur1;
+            } else {
+                nl = np - pos - 1;
+                k = if b == 58 then 1 else 2;
+                nd = at_nd(ns, cur);
+                dk = loop _i {
+                    initial .i = 0;
+                    while i * 2 < seen.len
+                        && !pool_eq(pat, at_i(seen, i * 2), at_i(seen, i * 2 + 1), pat, pos + 1, nl);
+                    i' = i + 1;
+                }.i;
+                ex = if k == 1 then nd.param_child else nd.wild_child;
+                if dk * 2 < seen.len {
+                    err' = 2;
+                } else if ex == -1 {
+                    (pl1, poff) = psl(pl, pat, pos + 1, nl);
+                    u = if k == 1 then nd with { param_child = ns.len } else nd with { wild_child = ns.len };
+                    ns' = ns.set(cur, u).push(RadixNode(kind: k, off: poff, len: nl));
+                    pl' = pl1;
+                    cur' = ns.len;
+                } else {
+                    pc = at_nd(ns, ex);
+                    err' = if k == 2 || !pool_eq(pl, pc.off, pc.len, pat, pos + 1, nl) then 2 else 0;
+                    cur' = ex;
+                };
+                seen' = seen.push(pos + 1).push(nl);
+            };
+        };
+        fin = at_nd(ins.ns, ins.cur);
+        if ins.err == 1 then #invalidRoute else if ins.err == 2
+            || fin.handler >= 0 then #routeConflict else HttpRouter(
+            nodes: ins.ns.set(ins.cur, fin with { handler = hid }),
+            pool: ins.pl,
+            route_count: r.route_count + 1,
+        )
+    }
+}
+
+local match_m(r: HttpRouter, mid: int, sc: MatchScratch) -> (int, MatchScratch) {
+    plen = sc.norm_len;
+    md = sc.stk.len div 4;
+    nb = sc.norm_buf;
+    st = loop _dfs {
+        initial .stk = set4(sc.stk, 0, mid, 0, 0, 0);
+        initial .sp = 1;
+        initial .ps = sc.params;
+        initial .pcnt = 0;
+        initial .wid = -1;
+        initial .wpos = 0;
+        initial .hit = -1;
+        initial .cap_err = false;
+        while !cap_err && hit == -1 && sp > 0;
+        tb = (sp - 1) * 4;
+        nid = at_i(stk, tb);
+        pos = at_i(stk, tb + 1);
+        ph = at_i(stk, tb + 2);
+        bpc = at_i(stk, tb + 3);
+        nd = at_nd(r.nodes, nid);
+        if ph == 0 {
+            if pos == plen && nd.handler >= 0 {
+                hit' = nd.handler;
+            } else {
+                stk1 = stk.set(tb + 2, 1);
+                cid = if pos < plen then find_sc(r.nodes, r.pool, nid, at_i(nb, pos)) else -1;
+                ch = at_nd(r.nodes, cid);
+                ok = cid >= 0 && pos + ch.len <= plen && pool_eq(r.pool, ch.off, ch.len, nb, pos, ch.len);
+                cap_err' = ok && sp >= md;
+                stk' = if ok && sp < md then set4(stk1, sp * 4, cid, pos + ch.len, 0, bpc) else stk1;
+                sp' = if ok && sp < md then sp + 1 else sp;
+            };
+        } else if ph == 1 {
+            stk1 = stk.set(tb + 2, 2);
+            se = if nd.param_child >= 0 && pos < plen then loop _e {
+                initial .p = pos;
+                while p < plen && at_i(nb, p) != 47;
+                p' = p + 1;
+            }.p else pos;
+            can = se > pos && bpc < sc.params.len div 4 && sp < md;
+            cap_err' = se > pos && !can;
+            pc = at_nd(r.nodes, nd.param_child);
+            ps' = if can then set4(ps, bpc * 4, pc.off, pc.len, pos, se - pos) else ps;
+            pcnt' = if can then bpc + 1 else bpc;
+            stk' = if can then set4(stk1, sp * 4, nd.param_child, se, 0, bpc + 1) else stk1;
+            sp' = if can then sp + 1 else sp;
+        } else {
+            pcnt' = bpc;
+            wc = at_nd(r.nodes, nd.wild_child);
+            ok = nd.wild_child >= 0 && wc.handler >= 0;
+            wid' = if ok then nd.wild_child else -1;
+            wpos' = pos;
+            hit' = if ok then wc.handler else -1;
+            sp' = if ok then sp else sp - 1;
+        };
+    };
+    wn = at_nd(r.nodes, st.wid);
+    sc1 = sc with {
+        params = st.ps,
+        param_count = if st.hit >= 0 then st.pcnt else 0,
+        wild_name = if st.wid >= 0 then br(wn.off, wn.len) else ByteRange(),
+        wild_val = if st.wid >= 0 then br(st.wpos, plen - st.wpos) else ByteRange(),
+        stk = st.stk,
+    };
+    (if st.cap_err then -2 else st.hit, sc1)
+}
+
+local probe_allowed(r: HttpRouter, skip_m: int, sc: MatchScratch) -> (int, MatchScratch) {
+    st = loop m {
+        initial .mask = 0;
+        initial .cur_sc = sc;
+        while m < 9;
+        (h, sc1) = if m != skip_m then match_m(r, m, cur_sc) else (-1, cur_sc);
+        cur_sc' = sc1;
+        mask' = if h >= 0 then bitOr(mask, shl(1, m)) else mask;
+    };
+    (st.mask, st.cur_sc)
+}
+
+/// Computes the 9-bit mask of RFC 9110 methods matching `b[o ..< o + n]` (zero alloc).
+router_allowed_methods(r: HttpRouter, b: [int], o: int, n: int, sc: MatchScratch) -> (int, MatchScratch)
+    | PathError {
+    (err, sc1) = norm_path_hot(b, o, n, sc);
+    if err == 1 then #invalidPath else if err == 2 then #capacityExceeded else probe_allowed(r, -1, sc1)
+}
+
+/// Zero-alloc hot-path match for `(mid, b[o ..< o + n])` with RFC 9110 normalization & 405/404 detection.
+router_match_hot(r: HttpRouter, mid: int, b: [int], o: int, n: int, sc: MatchScratch) -> MatchOutcome {
+    if mid < 0 || mid >= 9 { MatchOutcome(status: #invalidMethod, scratch: sc) } else {
+        (err, sc1) = norm_path_hot(b, o, n, sc);
+        if err != 0 {
+            MatchOutcome(status: if err == 1 then #invalidPath else #capacityExceeded, scratch: sc1)
+        } else {
+            (h, sc2) = match_m(r, mid, sc1);
+            if h >= 0 { MatchOutcome(status: #ok, handler_id: h, scratch: sc2) } else if h == -2 {
+                MatchOutcome(status: #capacityExceeded, scratch: sc2)
+            } else {
+                (mask, sc3) = probe_allowed(r, mid, sc2);
+                MatchOutcome(
+                    status: if mask != 0 then #methodNotAllowed else #notFound,
+                    allowed_mask: mask,
+                    scratch: sc3,
+                )
+            }
+        }
+    }
+}
