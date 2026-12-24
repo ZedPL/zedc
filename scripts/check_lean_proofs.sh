@@ -50,6 +50,8 @@ PROOF_FILES=(
   "verify/lean/OptPipelineComposeSound.lean"
   "verify/lean/IfConvertImmRematSound.lean"
   "verify/lean/ParseNumDomainSound.lean"
+  "verify/lean/PerceusZeroAliasMemorySound.lean"
+  "verify/lean/NetWireCodecSound.lean"
 )
 
 cd "${REPO_ROOT}"
