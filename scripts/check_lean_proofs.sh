@@ -25,6 +25,7 @@ PROOF_FILES=(
   "verify/lean/OptBlitzSound.lean"
   "verify/lean/BeyondPerceusSound.lean"
   "verify/lean/WaveO1OptSound.lean"
+  "verify/lean/WaveO2OptSound.lean"
 )
 
 cd "${REPO_ROOT}"
