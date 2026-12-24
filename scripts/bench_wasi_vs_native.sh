@@ -11,7 +11,7 @@
 #   scripts/bench_wasi_vs_native.sh [OPTIONS]
 #
 # Options:
-#   --native <path>        Path to native zedc binary (default: ./build/cargo/release/zedc)
+#   --native <path>        Path to native zedc binary (default: zedc on PATH or ./dist/zedc)
 #   --wasi <path>          Path to zedc-wasm32-wasi.wasm (optional; skips WASI if absent unless --build-wasi)
 #   --cwasm <path>         Path to precompiled zedc-wasm32-wasi.cwasm (optional; compiled via wasmtime compile if absent)
 #   --build-wasi           Build zedc-wasm32-wasi.wasm from zed/selfhost/stage1_driver/wasi_main.zed
@@ -27,7 +27,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-NATIVE_BIN="$ROOT_DIR/build/cargo/release/zedc"
+NATIVE_BIN="$(command -v zedc 2>/dev/null || echo "$ROOT_DIR/dist/zedc")"
 WASI_WASM=""
 WASI_CWASM=""
 BUILD_WASI=0

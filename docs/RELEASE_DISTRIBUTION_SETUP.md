@@ -1,6 +1,23 @@
 # ZedPL Multi-Channel Release, Code Signing & Distribution Setup Guide
 
-This document enumerates every external account, repository, signing certificate, and GitHub Actions secret required to run the single-action unified release pipeline ([`.github/workflows/release.yml`](../.github/workflows/release.yml)), which ships **`zedc`** (compiler/LSP/MCP), **`zedi`** (interpreter/JIT/REPL), and **`zedsh`** (shell) under package **`zedpl`** across all 16 channels (including rebuilding and redeploying the live `zedpl.org` browser playground WASM compiler via [`scripts/update_playground_wasm.sh`](../scripts/update_playground_wasm.sh)) strictly after all Cross-OS × Cross-ISA (native + QEMU + WASI) tests pass.
+This document enumerates every external account, repository, signing certificate, and GitHub Actions secret required to run the single-action unified pure-Zed release pipeline ([`.github/workflows/release.yml`](../.github/workflows/release.yml)), which ships the single-binary multicall **`zedc`** (compiler/LSP/MCP) with **`zedi`** (interpreter/JIT/REPL) and **`zedsh`** (shell) `argv[0]` links under package **`zedpl`** across all 16 channels strictly after all Cross-OS × Cross-ISA (native + `riscv64` QEMU + WASI) pure-Zed tests and hermetic Stage 2 → Stage 3 → Stage 4 fixpoint checks pass.
+
+---
+
+## 0. Pure-Zed Zero-Rust Bootstrap & Multicall Architecture (`v0.9.1+`)
+
+Starting with `v0.9.1`, `.github/workflows/release.yml` requires **zero Rust toolchain** (`dtolnay/rust-toolchain` and `cargo` are retired):
+
+1. **Zero-Rust Bootstrap ([`scripts/build_pure_zed_release.sh`](../scripts/build_pure_zed_release.sh)):**
+   - Downloads the prior GitHub Release `zedc` binary for the host OS/arch (`latest`, falling back to `v0.9.0`, or an explicit `bootstrap_tag` workflow dispatch input).
+   - Compiles `zed/selfhost/stage1_driver/rt_shim.c` with strict `-O2 -Wall -Wextra -Werror` and **zero `-lm`**.
+   - Compiles `zed/selfhost/zedc_full/boot_main.zed` → `s2.o` → `s2_zedc` (Stage 2), then runs hermetic Stage 3 (`s2_zedc` → `s3.o` → `s3_zedc`) and Stage 4 (`s3_zedc` → `s4.o`) with `ZED_S1_VERIFY_LIVE_ZERO=1` and asserts `sha256(s3.o) == sha256(s4.o)`.
+2. **Single-Binary Multicall Shrink:**
+   - Ships ONE compiled `zedc` multicall binary and creates relative symlinks on Linux/macOS (`zedi -> zedc`, `zedsh -> zedc`) and NTFS hardlinks on Windows (`zedi.exe`, `zedsh.exe`), dispatching on `argv[0]` basename and shrinking release archives and packages by ~3x.
+3. **Full Pure-Zed Test Suite Across All Targets:**
+   - Every native target (`x86_64-linux`, `aarch64-linux`, `x86_64-macos`, `aarch64-macos`, `x86_64-windows`, `aarch64-windows`), emulated `riscv64-linux` under `qemu-riscv64`, and `wasm32-wasi` under `wasmtime` executes the full pure-Zed `zedc test` suite + cross-OS/ISA syscall tests with `ZED_S1_VERIFY_LIVE_ZERO=1`.
+4. **Channel 16 — Automated Docs Site & API Docs ([`scripts/update_docs_site_release.sh`](../scripts/update_docs_site_release.sh)):**
+   - Stages the freshly built pure-Zed WASM compiler, updates `docs/site/wasm/zed_playground.wasm`, compiles HTML API documentation into `docs/site/api/` via `zedc doc --out docs/site/api/` for `libzed` and the Zed prelude/stdlib, verifies `docs/site/install.{sh,ps1}` remain byte-identical to `packaging/`, runs `docs/site` `npm test`, and deploys to Firebase Hosting (`zed-live-docs`).
 
 ---
 
@@ -9,7 +26,7 @@ This document enumerates every external account, repository, signing certificate
 Dry-run dispatches (`workflow_dispatch` with `dry_run: true`) run without signing secrets. Real `v*` tag releases **require** macOS and Windows signing secrets so users never hit Gatekeeper or SmartScreen blocks.
 
 ### A. macOS Developer ID Signing & Apple Notarization (`org.zedpl.*`)
-*(Requires an Apple Developer Program membership, $99/year, and your Mac for the one-time `.p12` export.)*
+*(Requires an Apple Developer Program membership, $99/year, and your Mac for the one-time `.p12` export. Notarization runs with an automatic 3-attempt retry loop to absorb transient Apple Notary outages.)*
 
 1. **Create a "Developer ID Application" certificate:**
    - Sign in at <https://developer.apple.com/account/resources/certificates/add> → choose **Developer ID Application** → upload a CSR generated in **Keychain Access → Certificate Assistant → Request a Certificate from a Certificate Authority** on your Mac.
@@ -44,7 +61,7 @@ Windows binaries are signed with **Azure Artifact Signing** (already set up). Gi
 Create these empty public GitHub repos under `https://github.com/ZedPL/`:
 1. `ZedPL/homebrew-tap` (receives `Formula/zedpl.rb` → `brew install zedpl/tap/zedpl`)
 2. `ZedPL/scoop-bucket` (receives `bucket/zedpl.json` → `scoop bucket add zedpl https://github.com/ZedPL/scoop-bucket && scoop install zedpl`)
-3. `ZedPL/setup-zed` (receives `action.yml` → `uses: ZedPL/setup-zed@v0.0.1`)
+3. `ZedPL/setup-zed` (receives `action.yml` → `uses: ZedPL/setup-zed@v0.9.1`)
 4. *(Optional)* `ZedPL/asdf-zedpl` (copy `packaging/mise-asdf/` → `mise use asdf:ZedPL/asdf-zedpl`)
 
 Create a **Fine-Grained GitHub PAT** with `Contents: Read and write` scoped to `ZedPL/homebrew-tap`, `ZedPL/scoop-bucket`, `ZedPL/setup-zed`, and `ZedPL/zedpl.github.io`, and save it as secret:
@@ -61,7 +78,7 @@ Every external publisher below skips cleanly if its secret is unset, so you can 
 | Channel | Account / Setup Steps | GitHub Secret(s) in `ZedPL/zedc` |
 | --- | --- | --- |
 | **WinGet (`ZedPL.Zed`)** | Fork `microsoft/winget-pkgs` (the workflow uses the `lukehutch` fork) and create a **classic** PAT with `public_repo` scope. Submit the first version to `microsoft/winget-pkgs` by hand; the action can only update a package that already exists there. | `WINGET_TOKEN` |
-| **Omarchy & Arch Linux (`zedpl-bin` packages + `omarchy-pkgs` recipe)** | **Zero external account required!** CI automatically builds `.pkg.tar.zst` packages (`x86_64` & `aarch64`) and publishes them to GitHub Releases. It also commits a `pacman` repo to `ZedPL/zedpl.github.io` (using `CHANNEL_BOT_PAT`), but `zedpl.org` is served by Firebase, so that repo has no public `zedpl.org` URL yet. CI also generates the `omacom/omarchy-pkgs`-compatible `PKGBUILD` + `.omarchy/package.json` recipe (`omarchy pkg add zedpl-bin` once upstreamed to `omacom/omarchy-pkgs`). | Uses `CHANNEL_BOT_PAT` (no extra secret) |
+| **Omarchy & Arch Linux (`zedpl-bin` packages + `omarchy-pkgs` recipe)** | **Zero external account required!** CI automatically builds `.pkg.tar.zst` packages (`x86_64` & `aarch64`, using multicall symlinks `zedi`/`zedsh -> zedc`) and publishes them to GitHub Releases. It also commits a `pacman` repo to `ZedPL/zedpl.github.io` (using `CHANNEL_BOT_PAT`), and generates the `omacom/omarchy-pkgs`-compatible `PKGBUILD` + `.omarchy/package.json` recipe. | Uses `CHANNEL_BOT_PAT` (no extra secret) |
 | **Arch AUR (`zedpl-bin`) *(Deferred — AUR sign-ups closed)*** | **Currently skipped automatically** because AUR is not accepting new account sign-ups. Omarchy and Arch Linux users are served directly via the Channel 9 `zedpl` pacman repo and `PKGBUILD`. When AUR reopens sign-ups, create an account at <https://aur.archlinux.org/>, upload an Ed25519 SSH key, and add `AUR_SSH_PRIVATE_KEY` to activate automatically. | `AUR_SSH_PRIVATE_KEY` *(optional / deferred)* |
 | **Fedora COPR (`zedpl/zedpl`)** | Create a Fedora Account at <https://accounts.fedoraproject.org/>, sign in at <https://copr.fedorainfracloud.org/>, create project `zedpl` (enable Fedora + EPEL x86_64/aarch64 chroots), and copy your API token block from <https://copr.fedorainfracloud.org/api/>. | `COPR_CONFIG` (full `~/.config/copr` block), optional `COPR_PROJECT` (defaults to `zedpl/zedpl`) |
 | **npm (`@zedpl/cli`)** | The npm user `zedpl` owns the `@zedpl` scope, so no organization is needed. Shortly before the release, create a granular access token limited to staged publishing for `@zedpl/*`. The workflow stages all 7 packages; approve the 6 platform packages and then `@zedpl/cli` on npmjs.com. After that, switch to Trusted Publishing (a new configuration expires if unused for 2 days). | `NPM_TOKEN` |
@@ -69,14 +86,14 @@ Every external publisher below skips cleanly if its secret is unset, so you can 
 | **Chocolatey (`zedpl`)** | Create account at <https://community.chocolatey.org/> and copy your API key. | `CHOCO_API_KEY` |
 | **VS Code Marketplace** | Sign in to Azure DevOps / Visual Studio Marketplace under publisher `zedpl`. Do not run `vsce unpublish`: it deletes the whole extension, not one version (see section 4). Enable OIDC Trusted Publishing or create a Marketplace PAT. | `VSCE_PAT` (optional if OIDC configured) |
 | **Open VSX Registry** | Sign in at <https://open-vsx.org/>, claim namespace `zedpl`, and generate an access token. | `OVSX_PAT` |
-| **Live Doc Playground (`zedpl.org`)** | Automatically runs [`scripts/update_playground_wasm.sh`](../scripts/update_playground_wasm.sh) on every real `v*` release (`publish_docs_playground` job), rebuilds `docs/site/wasm/zed_playground.wasm` for the released `zedc` version, runs `docs/site` `npm test`, and commits the updated WASM binary back to `main` so Firebase/Pages hosting immediately serves the newly released `zedc` version. | Uses `GITHUB_TOKEN` (no extra secret) |
+| **Live Doc Playground & API Docs (`zedpl.org`, Channel 16)** | Automatically runs [`scripts/update_docs_site_release.sh`](../scripts/update_docs_site_release.sh) on every real `v*` release (`publish_docs_playground` job) with zero Rust: updates playground WASM, generates HTML API docs (`docs/site/api/`) via `zedc doc --out docs/site/api/` for `libzed` and Zed prelude/stdlib, verifies `docs/site/install.{sh,ps1}` byte-identity, runs `docs/site` `npm test`, and deploys to Firebase Hosting (`zed-live-docs`). | `FIREBASE_SERVICE_ACCOUNT_ZED_LIVE_DOCS` |
 
 ---
 
 ## 4. Dry-Run Testing & Cutting a Release
 
 1. **Test everything safely with zero external publishing:**
-   Go to **GitHub Actions → Release & Publish All Channels → Run workflow** with `dry_run = true`, `release_tag = v0.9.1`. This verifies all 6 native OS×ISA runners, QEMU `riscv64`, WASI, `.deb`/`.rpm`, npm, PyPI wheels, and channel manifests end-to-end.
+   Go to **GitHub Actions → Release & Publish All Channels → Run workflow** with `dry_run = true`, `release_tag = v0.9.1` (and optional `bootstrap_tag = v0.9.0`). This verifies all 6 native OS×ISA runners, hermetic Stage 2 → Stage 3 → Stage 4 fixpoint (`sha256(s3.o) == sha256(s4.o)`), QEMU `riscv64`, WASI, `.deb`/`.rpm`, npm, PyPI wheels, and channel manifests end-to-end with zero Rust.
 2. **Never run `vsce unpublish`:** `vsce unpublish` cannot remove a single version; it deletes the entire VS Code extension permanently. Always release forward with a higher SemVer version (`0.9.0`, `0.9.1`, …) in lockstep with `zedc`.
 3. **Cut the real release (single action pushes ALL 16 channels after every test passes):**
    ```bash
