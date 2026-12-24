@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # check_lean_proofs.sh — Zero-trust Lean 4 proof verification gate for ZedPL/zedc.
-# Verifies ZedVerify.lean, TypedIrSoundness.lean, and PerceusVerifierSound.lean
-# with `--trust=0 -DwarningAsError=true` (zero sorry, zero custom axioms, zero warnings).
+# Auto-discovers and verifies every `.lean` proof under `verify/lean/` with
+# `--trust=0 -DwarningAsError=true` and rejects forbidden trust-escape tokens.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -18,67 +18,76 @@ fi
 
 echo "==> Lean toolchain: $(lean --version)"
 
-PROOF_FILES=(
-  "verify/lean/ZedVerify.lean"
-  "verify/lean/TypedIrSoundness.lean"
-  "verify/lean/PerceusVerifierSound.lean"
-  "verify/lean/OptBlitzSound.lean"
-  "verify/lean/BeyondPerceusSound.lean"
-  "verify/lean/WaveO1OptSound.lean"
-  "verify/lean/WaveO2OptSound.lean"
-  "verify/lean/WaveO2DOptSound.lean"
-  "verify/lean/WaveO4OptSound.lean"
-  "verify/lean/X64AbiColdSound.lean"
-  "verify/lean/SsaLoopUnrollSound.lean"
-  "verify/lean/PerceusFipReuseSound.lean"
-  "verify/lean/CalmBarrierSignerSound.lean"
-  "verify/lean/SccpGvnSound.lean"
-  "verify/lean/WithStrOptSound.lean"
-  "verify/lean/X64SchedTailcallSound.lean"
-  "verify/lean/IeeeSimdVectorSound.lean"
-  "verify/lean/SlpArrUniqSound.lean"
-  "verify/lean/PgoInlineArm64Sound.lean"
-  "verify/lean/WaveO45OptSound.lean"
-  "verify/lean/StoreSinkFipRegCoalSound.lean"
-  "verify/lean/WaveO6OptSound.lean"
-  "verify/lean/ArrElseHoistBceSound.lean"
-  "verify/lean/ConstRematFuseCmpSound.lean"
-  "verify/lean/DbspZsetIncrementalSound.lean"
-  "verify/lean/RiscvPeepholeSound.lean"
-  "verify/lean/AdHessianAtomBubbleSound.lean"
-  "verify/lean/AffineWavefrontDpSound.lean"
-  "verify/lean/OptPipelineComposeSound.lean"
-  "verify/lean/IfConvertImmRematSound.lean"
-  "verify/lean/ParseNumDomainSound.lean"
-  "verify/lean/PerceusZeroAliasMemorySound.lean"
-  "verify/lean/NetWireCodecSound.lean"
-  "verify/lean/TaggedGuardBubbleSound.lean"
-  "verify/lean/ClosureEnvCaptureSound.lean"
-  "verify/lean/Arm64PeepholeMaddSound.lean"
-  "verify/lean/MonotoneFixCalmBarrierSound.lean"
-  "verify/lean/SparseCsrSpMvSound.lean"
-  "verify/lean/SlpAvx2FmaSound.lean"
-  "verify/lean/FieldStealCowElideSound.lean"
-  "verify/lean/BitsetRoaringAlgebraSound.lean"
-  "verify/lean/FlatArrCowUniqSound.lean"
-  "verify/lean/InPlaceContractFipSound.lean"
-  "verify/lean/DominatedBorrowSliceSound.lean"
-  "verify/lean/MlKemNttRingSound.lean"
-  "verify/lean/SelfTcoInlineSound.lean"
-  "verify/lean/PgoColdLayoutSound.lean"
-  "verify/lean/BumpArenaMarkResetSound.lean"
-)
-
 cd "${REPO_ROOT}"
 
-for proof in "${PROOF_FILES[@]}"; do
-  if [ ! -f "${proof}" ]; then
-    echo "ERROR: missing Lean proof file: ${proof}" >&2
-    exit 1
-  fi
-  echo "==> Checking ${proof} (lean --trust=0 -DwarningAsError=true)..."
-  lean --trust=0 -DwarningAsError=true "${proof}"
-  echo "    PASS: ${proof}"
-done
+mapfile -d '' -t PROOF_FILES < <(find verify/lean -type f -name '*.lean' -print0 | LC_ALL=C sort -z)
 
-echo "==> All ${#PROOF_FILES[@]} Lean 4 soundness proof files verified cleanly."
+if [ "${#PROOF_FILES[@]}" -eq 0 ]; then
+  echo "ERROR: no Lean proof files found under verify/lean/" >&2
+  exit 1
+fi
+
+echo "==> Discovered ${#PROOF_FILES[@]} Lean 4 proof files under verify/lean/."
+
+# Fail-closed zero-trust token scan (strips `--` line comments and `/- ... -/` block comments).
+python3 - "${PROOF_FILES[@]}" <<'PY'
+import re, sys
+
+FORBID = re.compile(
+    r'\b(sorry|admit|axiom|unsafe|implemented_by|opaque|partial|native_decide|ofReduceBool|trustCompiler)\b'
+)
+
+def strip_comments(src: str) -> str:
+    out = []
+    i, n, depth = 0, len(src), 0
+    while i < n:
+        if depth == 0 and src[i:i+2] == '--':
+            while i < n and src[i] != '\n':
+                i += 1
+        elif src[i:i+2] == '/-':
+            depth += 1
+            i += 2
+        elif depth > 0 and src[i:i+2] == '-/':
+            depth -= 1
+            i += 2
+        elif depth == 0:
+            out.append(src[i])
+            i += 1
+        else:
+            if src[i] == '\n':
+                out.append('\n')
+            i += 1
+    return ''.join(out)
+
+bad = []
+for p in sys.argv[1:]:
+    clean = strip_comments(open(p, encoding='utf-8').read())
+    m = FORBID.search(clean)
+    if m:
+        bad.append((p, m.group(1)))
+if bad:
+    for p, tok in bad:
+        print(f"ERROR: forbidden zero-trust token `{tok}` in {p}", file=sys.stderr)
+    sys.exit(1)
+print(f"==> Zero-trust token audit PASS across all {len(sys.argv) - 1} files (0 sorry/axiom/unsafe/native_decide).")
+PY
+
+JOBS="${LEAN_JOBS:-$(nproc 2>/dev/null || echo 4)}"
+if [ "${JOBS}" -gt 16 ]; then
+  JOBS=16
+fi
+
+echo "==> Verifying all ${#PROOF_FILES[@]} proofs in parallel (jobs=${JOBS}, lean --trust=0 -DwarningAsError=true)..."
+
+check_one() {
+  local proof="$1"
+  if ! lean --trust=0 -DwarningAsError=true "${proof}"; then
+    echo "FAIL: ${proof}" >&2
+    return 1
+  fi
+}
+export -f check_one
+
+printf '%s\0' "${PROOF_FILES[@]}" | xargs -0 -n 1 -P "${JOBS}" bash -c 'check_one "$1"' _
+
+echo "==> All ${#PROOF_FILES[@]} Lean 4 soundness proof files verified cleanly (--trust=0, 0 warnings)."
