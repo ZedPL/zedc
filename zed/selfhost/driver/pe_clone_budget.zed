@@ -1,0 +1,452 @@
+//! Partial-Evaluation (PE) specialization `node_count * clone_count` cost budget gate
+//! (`zed/selfhost/driver/pe_clone_budget.zed`, `REPORT.md` P2, `PortCaps = []`).
+//!
+//! Prevents exponential binary bloat (`4x-10x` cloning of large functions on trivial integer constants) by:
+//! - Scoring every specialization candidate via `node_count * next_clone_count` vs expected dead-branch and
+//!   constant-folding savings using exact integer arithmetic.
+//! - Enforcing deterministic per-function and per-module clone counts, per-function `node * clone` cost caps,
+//!   and cumulative module cloned-node caps with fail-closed validation on malformed inputs.
+//! - Emitting structured [OptFallback] notes (`#outgrown` / `pe_clone_budget_cap: ...`) into a bounded
+//!   [FallbackLedger] whenever specialization is declined.
+
+import opt.fallback_ledger.collector.{ledger_empty, ledger_record};
+import opt.fallback_ledger.reasons.{fallback_reason_loss, fallback_reason_tag};
+import opt.fallback_ledger.types.{FallbackCause, FallbackLedger, OptFallback};
+import resolve.deps.text.{int_to_str};
+
+/// Canonical optimizer pass name recorded in emitted [OptFallback] notes.
+PE_CLONE_BUDGET_PASS = "pe_clone_budget";
+
+/// Default maximum specialized clones permitted per base function.
+PE_DEFAULT_MAX_CLONES_PER_FN = 4;
+
+/// Default maximum specialized clones permitted across an entire module.
+PE_DEFAULT_MAX_CLONES_PER_MODULE = 64;
+
+/// Default maximum `node_count * clone_count` product permitted for any single function.
+PE_DEFAULT_MAX_FN_NODE_CLONE_COST = 1024;
+
+/// Default maximum cumulative cloned IR/ZIR nodes permitted across an entire module.
+PE_DEFAULT_MAX_MODULE_CLONED_NODES = 8192;
+
+/// Default node-equivalent savings weight credited per statically eliminated dead branch.
+PE_DEFAULT_DEAD_BRANCH_WEIGHT = 4;
+
+/// Default node-equivalent savings weight credited per constant-folded operation.
+PE_DEFAULT_CONST_FOLD_WEIGHT = 2;
+
+/// Default base node threshold above which trivial integer-constant cloning without branch pruning is denied.
+PE_DEFAULT_TRIVIAL_CONST_MIN_NODES = 64;
+
+/// Default minimum savings ratio (`expected_savings * 100 >= node_clone_cost * min_savings_pct`).
+PE_DEFAULT_MIN_SAVINGS_PCT = 25;
+
+/// Default capacity of the [FallbackLedger] retaining declined specialization notes.
+PE_DEFAULT_LEDGER_CAP = 256;
+
+/// Deterministic budget limits and scoring weights governing PE specialization cloning.
+struct PeCloneBudgetConfig {
+    enabled: bool,
+    max_clones_per_fn: int,
+    max_clones_per_module: int,
+    max_fn_node_clone_cost: int,
+    max_module_cloned_nodes: int,
+    dead_branch_weight: int,
+    const_fold_weight: int,
+    trivial_const_min_nodes: int,
+    min_savings_pct: int,
+    ledger_cap: int,
+}
+
+/// Specialization candidate submitted to the PE clone budget gate.
+struct PeSpecCandidate {
+    func_id: int,
+    func_name: Utf8String,
+    spec_key: Utf8String,
+    span_start: int,
+    span_end: int,
+    node_count: int,
+    dead_branches: int,
+    dead_branch_nodes: int,
+    const_fold_ops: int,
+    trivial_int_const: bool,
+}
+
+/// Computed `node_count * clone_count` cost vs expected savings score for one candidate.
+struct PeCostScore {
+    next_clone_count: int,
+    node_clone_cost: int,
+    expected_savings: int,
+    net_score: int,
+    savings_pct: int,
+}
+
+/// Deterministic reason why a PE specialization candidate was declined.
+type PeDeclineReason = #budgetDisabled
+    | #invalidCandidate
+    | #perFnCloneCapExceeded
+    | #perModuleCloneCapExceeded
+    | #fnNodeCloneCostExceeded
+    | #moduleClonedNodesExceeded
+    | #trivialIntConstBloat
+    | #insufficientSavings;
+
+/// Decision returned by [pe_gate_evaluate] for one [PeSpecCandidate].
+type PeGateDecision = #admitClone(int, PeCostScore)
+    | #reuseClone(int)
+    | #declineClone(PeDeclineReason, PeCostScore, OptFallback);
+
+/// Cumulative telemetry counters tracked by [PeCloneBudgetGate].
+struct PeBudgetStats {
+    candidates_seen: int,
+    admitted_clones: int,
+    reused_clones: int,
+    declined_clones: int,
+    declined_disabled: int,
+    declined_invalid: int,
+    declined_per_fn_cap: int,
+    declined_per_module_cap: int,
+    declined_fn_node_cost: int,
+    declined_module_nodes: int,
+    declined_trivial_const: int,
+    declined_low_savings: int,
+    total_cloned_nodes: int,
+    total_expected_savings: int,
+    peak_fn_clones: int,
+    peak_fn_node_clone_cost: int,
+}
+
+/// Stateful pure-Zed PE specialization `node_count * clone_count` cost budget gate.
+struct PeCloneBudgetGate {
+    config: PeCloneBudgetConfig,
+    stats: PeBudgetStats,
+    memo: Map(Utf8String, int),
+    fn_clones: Map(int, int),
+    fn_node_costs: Map(int, int),
+    ledger: FallbackLedger,
+}
+
+/// Result of evaluating a batch of specialization candidates through [pe_gate_evaluate_batch].
+struct PeBatchResult { gate: PeCloneBudgetGate, decisions: [PeGateDecision] }
+
+/// Returns the default production [PeCloneBudgetConfig] guarding against exponential PE cloning bloat.
+///
+/// ## Returns
+/// Default hard-bounded [PeCloneBudgetConfig].
+pe_budget_config_default() -> PeCloneBudgetConfig = PeCloneBudgetConfig(
+    enabled: true,
+    max_clones_per_fn: PE_DEFAULT_MAX_CLONES_PER_FN,
+    max_clones_per_module: PE_DEFAULT_MAX_CLONES_PER_MODULE,
+    max_fn_node_clone_cost: PE_DEFAULT_MAX_FN_NODE_CLONE_COST,
+    max_module_cloned_nodes: PE_DEFAULT_MAX_MODULE_CLONED_NODES,
+    dead_branch_weight: PE_DEFAULT_DEAD_BRANCH_WEIGHT,
+    const_fold_weight: PE_DEFAULT_CONST_FOLD_WEIGHT,
+    trivial_const_min_nodes: PE_DEFAULT_TRIVIAL_CONST_MIN_NODES,
+    min_savings_pct: PE_DEFAULT_MIN_SAVINGS_PCT,
+    ledger_cap: PE_DEFAULT_LEDGER_CAP,
+);
+
+/// Returns a disabled [PeCloneBudgetConfig] that declines all new specialization clones.
+///
+/// ## Returns
+/// Disabled [PeCloneBudgetConfig] with default limits preserved for inspection.
+pe_budget_config_disabled() -> PeCloneBudgetConfig = pe_budget_config_default() with { enabled = false };
+
+/// Returns a zero-initialized [PeBudgetStats] record.
+///
+/// ## Returns
+/// Empty [PeBudgetStats].
+pe_budget_stats_empty() -> PeBudgetStats = PeBudgetStats(
+    candidates_seen: 0,
+    admitted_clones: 0,
+    reused_clones: 0,
+    declined_clones: 0,
+    declined_disabled: 0,
+    declined_invalid: 0,
+    declined_per_fn_cap: 0,
+    declined_per_module_cap: 0,
+    declined_fn_node_cost: 0,
+    declined_module_nodes: 0,
+    declined_trivial_const: 0,
+    declined_low_savings: 0,
+    total_cloned_nodes: 0,
+    total_expected_savings: 0,
+    peak_fn_clones: 0,
+    peak_fn_node_clone_cost: 0,
+);
+
+/// Creates a fresh [PeCloneBudgetGate] governed by [config].
+///
+/// ## Params
+/// - [config]: Budget caps and scoring weights.
+///
+/// ## Returns
+/// Freshly initialized [PeCloneBudgetGate] with empty memo tables and [FallbackLedger].
+pe_clone_budget_new(config: PeCloneBudgetConfig) -> PeCloneBudgetGate = PeCloneBudgetGate(
+    config:,
+    stats: pe_budget_stats_empty(),
+    memo: Map(),
+    fn_clones: Map(),
+    fn_node_costs: Map(),
+    ledger: ledger_empty(config.ledger_cap),
+);
+
+/// Maps a [PeDeclineReason] to its stable machine-readable snake_case tag.
+///
+/// ## Params
+/// - [reason]: Decline classification.
+///
+/// ## Returns
+/// Stable machine-readable tag string.
+pe_decline_reason_tag(reason: PeDeclineReason) -> Utf8String = match reason {
+    #budgetDisabled -> "budget_disabled",
+    #invalidCandidate -> "invalid_candidate",
+    #perFnCloneCapExceeded -> "per_fn_clone_cap_exceeded",
+    #perModuleCloneCapExceeded -> "per_module_clone_cap_exceeded",
+    #fnNodeCloneCostExceeded -> "fn_node_clone_cost_exceeded",
+    #moduleClonedNodesExceeded -> "module_cloned_nodes_exceeded",
+    #trivialIntConstBloat -> "trivial_int_const_bloat",
+    #insufficientSavings -> "insufficient_savings",
+};
+
+/// Returns the number of admitted clones currently recorded for [func_id] in [gate].
+///
+/// ## Params
+/// - [gate]: Active budget gate.
+/// - [func_id]: Base function identifier.
+///
+/// ## Returns
+/// Admitted clone count (`0` if unseen).
+pe_gate_fn_clone_count(gate: PeCloneBudgetGate, func_id: int) -> int = gate.fn_clones[func_id]
+    else #notFound -> @sentinel 0;
+
+/// Returns `true` iff [cand] satisfies all structural non-negative and non-empty invariants.
+local candidate_is_valid(cand: PeSpecCandidate) -> bool = cand.func_id >= 0
+    && cand.func_name.byte_len > 0
+    && cand.spec_key.byte_len > 0
+    && cand.span_start >= 0
+    && cand.span_end >= cand.span_start
+    && cand.node_count > 0
+    && cand.dead_branches >= 0
+    && cand.dead_branch_nodes >= 0
+    && cand.const_fold_ops >= 0;
+
+/// Computes the exact integer [PeCostScore] (`node_count * next_clone_count` vs expected savings) for [cand].
+///
+/// ## Params
+/// - [cand]: Specialization candidate under evaluation.
+/// - [existing_clones]: Already-admitted clone count for `cand.func_id` (`>= 0`).
+/// - [cfg]: Scoring weight configuration.
+///
+/// ## Returns
+/// Computed [PeCostScore] with exact integer `node_clone_cost`, `expected_savings`, and `savings_pct`.
+pe_score_candidate(cand: PeSpecCandidate, existing_clones: int, cfg: PeCloneBudgetConfig) -> PeCostScore {
+    base_clones = if existing_clones < 0 { 0 } else { existing_clones };
+    next_clones = base_clones + 1;
+    safe_nodes = if cand.node_count < 0 { 0 } else { cand.node_count };
+    cost = safe_nodes * next_clones;
+    db_w = if cfg.dead_branch_weight < 0 { 0 } else { cfg.dead_branch_weight };
+    cf_w = if cfg.const_fold_weight < 0 { 0 } else { cfg.const_fold_weight };
+    db_n = if cand.dead_branch_nodes < 0 { 0 } else { cand.dead_branch_nodes };
+    db_c = if cand.dead_branches < 0 { 0 } else { cand.dead_branches };
+    cf_c = if cand.const_fold_ops < 0 { 0 } else { cand.const_fold_ops };
+    savings = db_n + db_c * db_w + cf_c * cf_w;
+    pct = if cost > 0 { savings * 100 / cost } else { 0 };
+    PeCostScore(
+        next_clone_count: next_clones,
+        node_clone_cost: cost,
+        expected_savings: savings,
+        net_score: savings - cost,
+        savings_pct: pct,
+    )
+}
+
+/// Builds a structured [OptFallback] telemetry note (`#outgrown` / `pe_clone_budget_cap: ...`) for a declined
+/// specialization candidate.
+///
+/// ## Params
+/// - [cand]: Declined specialization candidate.
+/// - [reason]: Specific [PeDeclineReason].
+/// - [score]: Computed [PeCostScore] attached as structured detail.
+///
+/// ## Returns
+/// Structured [OptFallback] compatible with `--opt-notes` and [FallbackLedger].
+pe_build_opt_fallback(cand: PeSpecCandidate, reason: PeDeclineReason, score: PeCostScore) -> OptFallback {
+    detail = pe_decline_reason_tag(reason)
+        ++ " key="
+        ++ cand.spec_key
+        ++ " nodes="
+        ++ int_to_str(cand.node_count)
+        ++ " clone="
+        ++ int_to_str(score.next_clone_count)
+        ++ " cost="
+        ++ int_to_str(score.node_clone_cost)
+        ++ " savings="
+        ++ int_to_str(score.expected_savings)
+        ++ " pct="
+        ++ int_to_str(score.savings_pct);
+    tag = fallback_reason_tag(#peCloneBudgetCap);
+    OptFallback(
+        func: if cand.func_name.byte_len > 0 { cand.func_name } else { "<invalid>" },
+        span_start: if cand.span_start < 0 { 0 } else { cand.span_start },
+        span_end: if cand.span_end < cand.span_start { 0 } else { cand.span_end },
+        loss: fallback_reason_loss(#peCloneBudgetCap),
+        cause: FallbackCause(pass: PE_CLONE_BUDGET_PASS, reason: tag ++ ": " ++ detail),
+    )
+}
+
+/// Checks fail-closed admission rules for one non-memoized specialization candidate.
+local check_pe_admission(
+    cfg: PeCloneBudgetConfig,
+    cur_fn_clones: int,
+    stats: PeBudgetStats,
+    cand: PeSpecCandidate,
+    score: PeCostScore,
+) -> #ok | PeDeclineReason {
+    min_pct = if cfg.min_savings_pct < 0 { 0 } else { cfg.min_savings_pct };
+    if !cfg.enabled { #budgetDisabled } else if !candidate_is_valid(cand) {
+        #invalidCandidate
+    } else if cur_fn_clones >= cfg.max_clones_per_fn { #perFnCloneCapExceeded } else if stats.admitted_clones
+        >= cfg.max_clones_per_module { #perModuleCloneCapExceeded } else if score.node_clone_cost
+        > cfg.max_fn_node_clone_cost { #fnNodeCloneCostExceeded } else if stats.total_cloned_nodes
+        + cand.node_count
+        > cfg.max_module_cloned_nodes { #moduleClonedNodesExceeded } else if cand.trivial_int_const
+        && cand.node_count >= cfg.trivial_const_min_nodes
+        && cand.dead_branches == 0
+        && cand.dead_branch_nodes == 0 { #trivialIntConstBloat } else if score.expected_savings * 100
+        < score.node_clone_cost * min_pct { #insufficientSavings } else { #ok }
+}
+
+/// Increments the decline counter matching [reason] in [stats].
+local record_decline_stat(stats: PeBudgetStats, reason: PeDeclineReason) -> PeBudgetStats {
+    base = stats with {
+        candidates_seen = stats.candidates_seen + 1,
+        declined_clones = stats.declined_clones + 1,
+    };
+    match reason {
+        #budgetDisabled -> base with { declined_disabled = base.declined_disabled + 1 },
+        #invalidCandidate -> base with { declined_invalid = base.declined_invalid + 1 },
+        #perFnCloneCapExceeded -> base with { declined_per_fn_cap = base.declined_per_fn_cap + 1 },
+        #perModuleCloneCapExceeded -> base with {
+            declined_per_module_cap = base.declined_per_module_cap + 1,
+        },
+        #fnNodeCloneCostExceeded -> base with { declined_fn_node_cost = base.declined_fn_node_cost + 1 },
+        #moduleClonedNodesExceeded -> base with { declined_module_nodes = base.declined_module_nodes + 1 },
+        #trivialIntConstBloat -> base with { declined_trivial_const = base.declined_trivial_const + 1 },
+        #insufficientSavings -> base with { declined_low_savings = base.declined_low_savings + 1 },
+    }
+}
+
+/// Canonical memoization key combining `func_id` and `spec_key`.
+local make_memo_key(cand: PeSpecCandidate) -> Utf8String = int_to_str(cand.func_id) ++ ":" ++ cand.spec_key;
+
+/// Evaluates [cand] against [gate], returning `(next_gate, decision)`.
+///
+/// Reuses identical prior specializations in `O(1)`, admits profitable within-budget clones, and declines
+/// over-budget or low-savings candidates with a structured [OptFallback] recorded in `next_gate.ledger`.
+///
+/// ## Params
+/// - [gate]: Current budget gate state.
+/// - [cand]: Specialization candidate to evaluate.
+///
+/// ## Returns
+/// Tuple `(next_gate, decision)` with updated counters, memo tables, and [FallbackLedger].
+pe_gate_evaluate(gate: PeCloneBudgetGate, cand: PeSpecCandidate) -> (PeCloneBudgetGate, PeGateDecision) {
+    mkey = make_memo_key(cand);
+    match gate.memo[mkey] {
+        #notFound -> {
+            cur_fn = pe_gate_fn_clone_count(gate, cand.func_id);
+            score = pe_score_candidate(cand, cur_fn, gate.config);
+            match check_pe_admission(gate.config, cur_fn, gate.stats, cand, score) {
+                #ok -> {
+                    clone_id = gate.stats.admitted_clones;
+                    next_fn = score.next_clone_count;
+                    peak_cl = if next_fn > gate.stats.peak_fn_clones { next_fn } else {
+                        gate.stats.peak_fn_clones
+                    };
+                    peak_nc = if score.node_clone_cost > gate.stats.peak_fn_node_clone_cost {
+                        score.node_clone_cost
+                    } else { gate.stats.peak_fn_node_clone_cost };
+                    next_stats = gate.stats with {
+                        candidates_seen = gate.stats.candidates_seen + 1,
+                        admitted_clones = clone_id + 1,
+                        total_cloned_nodes = gate.stats.total_cloned_nodes + cand.node_count,
+                        total_expected_savings = gate.stats.total_expected_savings + score.expected_savings,
+                        peak_fn_clones = peak_cl,
+                        peak_fn_node_clone_cost = peak_nc,
+                    };
+                    next_gate = gate with {
+                        stats = next_stats,
+                        memo = gate.memo.set(mkey, clone_id),
+                        fn_clones = gate.fn_clones.set(cand.func_id, next_fn),
+                        fn_node_costs = gate.fn_node_costs.set(cand.func_id, score.node_clone_cost),
+                    };
+                    (next_gate, #admitClone(clone_id, score))
+                },
+                reason -> {
+                    note = pe_build_opt_fallback(cand, reason, score);
+                    next_stats = record_decline_stat(gate.stats, reason);
+                    next_ledger = ledger_record(gate.ledger, note);
+                    (
+                        gate with { stats = next_stats, ledger = next_ledger },
+                        #declineClone(reason, score, note),
+                    )
+                },
+            }
+        },
+        existing_id -> {
+            next_stats = gate.stats with {
+                candidates_seen = gate.stats.candidates_seen + 1,
+                reused_clones = gate.stats.reused_clones + 1,
+            };
+            (gate with { stats = next_stats }, #reuseClone(existing_id))
+        },
+    }
+}
+
+/// Evaluates an ordered list of specialization [candidates] through [gate].
+///
+/// ## Params
+/// - [gate]: Initial budget gate state.
+/// - [candidates]: Ordered list of specialization candidates.
+///
+/// ## Returns
+/// [PeBatchResult] containing the final [PeCloneBudgetGate] and per-candidate decisions.
+pe_gate_evaluate_batch(gate: PeCloneBudgetGate, candidates: [PeSpecCandidate]) -> PeBatchResult {
+    st = loop i {
+        initial .g = gate;
+        initial .decs: [PeGateDecision] = [];
+        while i < candidates.len;
+        (g1, dec) = pe_gate_evaluate(g, candidates[i]);
+        g' = g1;
+        decs*.push(dec);
+    };
+    PeBatchResult(gate: st.g, decisions: st.decs)
+}
+
+/// Verifies that every cumulative counter on [gate] strictly respects `gate.config` hard limits.
+///
+/// ## Params
+/// - [gate]: Budget gate state to audit.
+///
+/// ## Returns
+/// `true` iff all per-function, per-module, node-cost, and accounting invariants hold.
+pe_gate_within_limits(gate: PeCloneBudgetGate) -> bool {
+    s = gate.stats;
+    c = gate.config;
+    sum_declines = s.declined_disabled
+        + s.declined_invalid
+        + s.declined_per_fn_cap
+        + s.declined_per_module_cap
+        + s.declined_fn_node_cost
+        + s.declined_module_nodes
+        + s.declined_trivial_const
+        + s.declined_low_savings;
+    s.peak_fn_clones <= c.max_clones_per_fn
+        && s.admitted_clones <= c.max_clones_per_module
+        && s.peak_fn_node_clone_cost <= c.max_fn_node_clone_cost
+        && s.total_cloned_nodes <= c.max_module_cloned_nodes
+        && s.declined_clones == sum_declines
+        && s.candidates_seen == s.admitted_clones + s.reused_clones + s.declined_clones
+        && gate.ledger.total_recorded == s.declined_clones
+}
