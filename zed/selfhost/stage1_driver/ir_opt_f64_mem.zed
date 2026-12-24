@@ -1,0 +1,498 @@
+//! Fail-closed Low-ZIR `f64` bitcast and memory load/store fusion pass for `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Rewrites sound `s1_f64_from_bits` / `s1_f64_to_bits` runtime calls into
+//! 1-instruction `IR_F64_FROM_BITS` / `IR_F64_TO_BITS` (`movq`), cancels redundant bitcast round-trips, fuses
+//! same-block single-use `IR_LOAD_I64 + IR_F64_FROM_BITS` -> `IR_LOAD_F64` (`movsd`) and
+//! `IR_F64_TO_BITS + IR_STORE_I64` -> `IR_STORE_F64` (`movsd`), skips `@cryptosafe` functions verbatim, and
+//! validates every transformed `IrFunc` via `ir_validate`.
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_validate.{ir_validate};
+import stage1_driver.lower_frames.{ExtPool};
+
+/// Summary counters returned by [optimize_f64_mem_fn] and [optimize_f64_mem_workspace].
+struct F64MemOptStats {
+    from_bits_rewritten: int,
+    to_bits_rewritten: int,
+    loads_fused: int,
+    stores_fused: int,
+    roundtrips_cancelled: int,
+    fns_skipped_cryptosafe: int,
+}
+
+local mk_stats(fr: int, to: int, ld: int, st: int, rt: int, sk: int) -> F64MemOptStats = F64MemOptStats(
+    from_bits_rewritten: fr,
+    to_bits_rewritten: to,
+    loads_fused: ld,
+    stores_fused: st,
+    roundtrips_cancelled: rt,
+    fns_skipped_cryptosafe: sk,
+);
+
+/// Returns a zeroed [F64MemOptStats] record.
+f64_mem_opt_stats_zero() -> F64MemOptStats = mk_stats(0, 0, 0, 0, 0, 0);
+
+local ext_name(exts: ExtPool, fn_cnt: int, sym: int) -> Utf8String {
+    idx = sym - fn_cnt;
+    if idx >= 0 && idx < exts.names.len then exts.names[idx] else ""
+}
+
+local is_raw_bits_ext(nm: Utf8String) -> bool = nm == "s1_box_get"
+    || nm == "s1_arr_get"
+    || nm == "s1_arr_get_unchecked"
+    || nm == "s1_f64_to_bits";
+
+local is_internal_bits_call_arg(nm: Utf8String, arg_idx: int) -> bool = nm == "s1_f64_from_bits"
+    && arg_idx == 0
+    || nm == "s1_arr_push_rc" && arg_idx == 1
+    || nm == "s1_arr_set_checked_rc" && arg_idx == 2
+    || (nm == "s1_box_set" || nm == "s1_box_set_rc") && arg_idx == 3;
+
+/// Computes `raw[v] == 1` iff vreg `v` is guaranteed to hold raw 64-bit IEEE-754 bits (never a BigInt).
+local compute_raw_bits_producers(irf: IrFunc, exts: ExtPool, fn_cnt: int) -> [int] {
+    n = irf.ops.len;
+    init_raw = loop i {
+        initial .r = fill_ints(n, 0);
+        while i < n;
+        op = gi(irf.ops, i, -1);
+        is_base = op == IR[#load_i64]
+            || op == IR[#word_hi]
+            || op == IR[#f64_to_bits]
+            || op == IR[#call] && is_raw_bits_ext(ext_name(exts, fn_cnt, gi(irf.a0, i, -1)));
+        is_prop = (op == IR[#block_param] || op == IR[#select]) && gi(irf.types, i, -1) != TY[#f64];
+        if is_base || is_prop {
+            r' = si(r, i, 1);
+        };
+    }.r;
+    loop pass {
+        initial .raw = init_raw;
+        initial .go = true;
+        while pass < n + 1 && go;
+        step = loop i {
+            initial .cur = raw;
+            initial .chg = false;
+            while i < n;
+            if gi(cur, i, 0) == 1 {
+                op = gi(irf.ops, i, -1);
+                if op == IR[#select] {
+                    if gi(cur, gi(irf.a1, i, -1), 0) == 0 || gi(cur, gi(irf.a2, i, -1), 0) == 0 {
+                        (cur', chg') = (si(cur, i, 0), true);
+                    };
+                } else if op == IR[#block_param] {
+                    pr = loop k {
+                        initial .cnt = 0;
+                        initial .ok = true;
+                        while k < irf.phi_dsts.len && ok;
+                        if gi(irf.phi_dsts, k, -1) == i {
+                            cnt' = cnt + 1;
+                            if gi(cur, gi(irf.phi_srcs, k, -1), 0) == 0 {
+                                ok' = false;
+                            };
+                        };
+                    };
+                    if pr.cnt == 0 || !pr.ok {
+                        (cur', chg') = (si(cur, i, 0), true);
+                    };
+                };
+            };
+        };
+        (raw', go') = (step.cur, step.chg);
+    }.raw
+}
+
+local clear_safe(safe: [int], v: int, n: int) -> ([int], bool) = if v >= 0 && v < n && gi(safe, v, 0) == 1 {
+    (si(safe, v, 0), true)
+} else { (safe, false) };
+
+/// Propagates unsafe consumer taint backwards across one instruction [i].
+local step_consumer_inst(irf: IrFunc, exts: ExtPool, fn_cnt: int, safe0: [int], i: int) -> ([int], bool) {
+    n = irf.ops.len;
+    op = gi(irf.ops, i, -1);
+    (u0, u1, u2) = (gi(irf.a0, i, -1), gi(irf.a1, i, -1), gi(irf.a2, i, -1));
+    (s1, c1) = if ir_uses_a0(op) && op != IR[#f64_from_bits] { clear_safe(safe0, u0, n) } else {
+        (safe0, false)
+    };
+    a1_ok = op == IR[#store_i64] || op == IR[#select] && gi(s1, i, 0) == 1;
+    (s2, c2) = if ir_uses_a1(op) && !a1_ok { clear_safe(s1, u1, n) } else { (s1, false) };
+    a2_ok = op == IR[#select] && gi(s2, i, 0) == 1;
+    (s3, c3) = if ir_uses_a2(op) && !a2_ok { clear_safe(s2, u2, n) } else { (s2, false) };
+    (s4, c4) = if ir_uses_call_args(op) {
+        nm = if op == IR[#call] || op == IR[#call_word] then ext_name(exts, fn_cnt, u0) else "";
+        cr = loop k {
+            initial .cs = s3;
+            initial .cc = false;
+            while k < u2;
+            if !is_internal_bits_call_arg(nm, k) {
+                (ns, ch) = clear_safe(cs, gi(irf.call_args, u1 + k, -1), n);
+                (cs', cc') = (ns, cc || ch);
+            };
+        };
+        (cr.cs, cr.cc)
+    } else { (s3, false) };
+    (s5, c5) = if op == IR[#jmp] {
+        jr = loop k {
+            initial .js = s4;
+            initial .jc = false;
+            while k < u2;
+            if gi(js, gi(irf.phi_dsts, u1 + k, -1), 0) == 0 {
+                (ns, ch) = clear_safe(js, gi(irf.phi_srcs, u1 + k, -1), n);
+                (js', jc') = (ns, jc || ch);
+            };
+        };
+        (jr.js, jr.jc)
+    } else { (s4, false) };
+    (s5, c1 || c2 || c3 || c4 || c5)
+}
+
+/// Computes `safe[v] == 1` iff every transitive use of vreg `v` is an internal `f64` bits consumer.
+local compute_internal_only_consumers(irf: IrFunc, exts: ExtPool, fn_cnt: int) -> [int] {
+    n = irf.ops.len;
+    loop pass {
+        initial .safe = fill_ints(n, 1);
+        initial .go = true;
+        while pass < n + 1 && go;
+        step = loop i {
+            initial .cur = safe;
+            initial .chg = false;
+            while i < n;
+            (ns, ch) = step_consumer_inst(irf, exts, fn_cnt, cur, i);
+            (cur', chg') = (ns, chg || ch);
+        };
+        (safe', go') = (step.cur, step.chg);
+    }.safe
+}
+
+/// Rewrites proven-safe `s1_f64_from_bits` and `s1_f64_to_bits` calls to `IR_F64_FROM_BITS`/`TO_BITS`.
+local rewrite_bitcast_calls(irf: IrFunc, exts: ExtPool, fn_cnt: int) -> (IrFunc, int, int) {
+    n = irf.ops.len;
+    raw = compute_raw_bits_producers(irf, exts, fn_cnt);
+    safe_use = compute_internal_only_consumers(irf, exts, fn_cnt);
+    res = loop i {
+        initial .ops = irf.ops;
+        initial .a0 = irf.a0;
+        initial .a1 = irf.a1;
+        initial .a2 = irf.a2;
+        initial .imm = irf.imm;
+        initial .n_from = 0;
+        initial .n_to = 0;
+        while i < n;
+        if gi(ops, i, -1) == IR[#call] && gi(a2, i, 0) == 1 {
+            nm = ext_name(exts, fn_cnt, gi(a0, i, -1));
+            arg = gi(irf.call_args, gi(a1, i, 0), -1);
+            if nm == "s1_f64_from_bits"
+                && gi(irf.types, i, -1) == TY[#f64]
+                && arg >= 0
+                && arg < n
+                && gi(irf.types, arg, -1) != TY[#f64]
+                && gi(raw, arg, 0) == 1 {
+                (ops', a0', a1', a2', imm') = (
+                    si(ops, i, IR[#f64_from_bits]),
+                    si(a0, i, arg),
+                    si(a1, i, 0),
+                    si(a2, i, 0),
+                    si(imm, i, 0),
+                );
+                n_from' = n_from + 1;
+            } else if nm == "s1_f64_to_bits"
+                && gi(irf.types, i, -1) == TY[#i64]
+                && arg >= 0
+                && arg < n
+                && gi(irf.types, arg, -1) == TY[#f64]
+                && gi(safe_use, i, 0) == 1 {
+                (ops', a0', a1', a2', imm') = (
+                    si(ops, i, IR[#f64_to_bits]),
+                    si(a0, i, arg),
+                    si(a1, i, 0),
+                    si(a2, i, 0),
+                    si(imm, i, 0),
+                );
+                n_to' = n_to + 1;
+            };
+        };
+    };
+    (irf with { ops = res.ops, a0 = res.a0, a1 = res.a1, a2 = res.a2, imm = res.imm }, res.n_from, res.n_to)
+}
+
+local resolve_alias(alias: [int], v: int, limit: int) -> int = loop step {
+    initial .cur = v;
+    while step < limit && cur >= 0 && gi(alias, cur, -1) >= 0;
+    cur' = gi(alias, cur, -1);
+}.cur;
+
+local inc_use(cnt: [int], v: int, n: int) -> [int] = if v >= 0 && v < n {
+    si(cnt, v, gi(cnt, v, 0) + 1)
+} else { cnt };
+
+local inc_slice(cnt: [int], arr: [int], s: int, l: int, n: int) -> [int] = loop k {
+    initial .cc = cnt;
+    while k < l;
+    cc' = inc_use(cc, gi(arr, s + k, -1), n);
+}.cc;
+
+/// Counts total SSA uses of every vreg across [f].
+local count_vreg_uses(f: IrFunc) -> [int] {
+    n = f.ops.len;
+    loop i {
+        initial .cnt = fill_ints(n, 0);
+        while i < n;
+        op = gi(f.ops, i, -1);
+        c1 = if ir_uses_a0(op) then inc_use(cnt, gi(f.a0, i, -1), n) else cnt;
+        c2 = if ir_uses_a1(op) then inc_use(c1, gi(f.a1, i, -1), n) else c1;
+        c3 = if ir_uses_a2(op) then inc_use(c2, gi(f.a2, i, -1), n) else c2;
+        c4 = if ir_uses_call_args(op) { inc_slice(c3, f.call_args, gi(f.a1, i, 0), gi(f.a2, i, 0), n) } else {
+            c3
+        };
+        cnt' = if op == IR[#jmp] then inc_slice(c4, f.phi_srcs, gi(f.a1, i, 0), gi(f.a2, i, 0), n) else c4;
+    }.cnt
+}
+
+local push_remapped_slice(dst: [int], src: [int], vmap: [int], s: int, l: int) -> [int] = loop c {
+    initial .out = dst;
+    while c < l;
+    out*.push(gi(vmap, gi(src, s + c, 0), 0));
+}.out;
+
+/// Appends one remapped instruction [idx] from [f] into [acc] using [vmap].
+local push_remapped_inst(f: IrFunc, vmap: [int], acc: IrFunc, idx: int) -> IrFunc {
+    op = gi(f.ops, idx, 0);
+    (u0, u1, u2) = (gi(f.a0, idx, 0), gi(f.a1, idx, 0), gi(f.a2, idx, 0));
+    m0 = if ir_uses_a0(op) then gi(vmap, u0, u0) else u0;
+    m1 = if ir_uses_a1(op) then gi(vmap, u1, u1) else u1;
+    m2 = if ir_uses_a2(op) then gi(vmap, u2, u2) else u2;
+    (is_ca, is_j) = (ir_uses_call_args(op), op == IR[#jmp]);
+    na1 = if is_ca then acc.call_args.len else if is_j then acc.phi_dsts.len else m1;
+    na2 = if is_ca || is_j then u2 else m2;
+    nc = if is_ca then push_remapped_slice(acc.call_args, f.call_args, vmap, u1, u2) else acc.call_args;
+    npd = if is_j then push_remapped_slice(acc.phi_dsts, f.phi_dsts, vmap, u1, u2) else acc.phi_dsts;
+    nps = if is_j then push_remapped_slice(acc.phi_srcs, f.phi_srcs, vmap, u1, u2) else acc.phi_srcs;
+    acc with {
+        ops = acc.ops.push(op),
+        types = acc.types.push(gi(f.types, idx, 0)),
+        a0 = acc.a0.push(m0),
+        a1 = acc.a1.push(na1),
+        a2 = acc.a2.push(na2),
+        imm = acc.imm.push(gi(f.imm, idx, 0)),
+        secret = acc.secret.push(gi(f.secret, idx, 0)),
+        call_args = nc,
+        phi_dsts = npd,
+        phi_srcs = nps,
+    }
+}
+
+/// Compacts [f] deleting instructions with `dead[i] == 1` and forwarding aliased vregs via [alias].
+local compact_ir_func(f: IrFunc, dead: [int], alias: [int]) -> IrFunc {
+    n = f.ops.len;
+    live_map = loop i {
+        initial .m = fill_ints(n, -1);
+        initial cur = 0;
+        while i < n;
+        if gi(dead, i, 0) == 0 {
+            (m', cur') = (si(m, i, cur), cur + 1);
+        };
+    }.m;
+    vmap = loop i {
+        initial .m = live_map;
+        while i < n;
+        if gi(dead, i, 0) != 0 && gi(alias, i, -1) >= 0 {
+            root = resolve_alias(alias, i, n + 1);
+            if root >= 0 && root < n {
+                m' = si(m, i, gi(live_map, root, -1));
+            };
+        };
+    }.m;
+    empty = f with {
+        num_blocks = 0,
+        block_start = [],
+        block_len = [],
+        ops = [],
+        types = [],
+        a0 = [],
+        a1 = [],
+        a2 = [],
+        imm = [],
+        secret = [],
+        call_args = [],
+        phi_dsts = [],
+        phi_srcs = [],
+    };
+    loop b {
+        initial .acc = empty;
+        while b < f.num_blocks;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        ns = acc.ops.len;
+        acc2 = loop k {
+            initial .a = acc;
+            while k < bl;
+            if gi(dead, bs + k, 0) == 0 {
+                a' = push_remapped_inst(f, vmap, a, bs + k);
+            };
+        }.a;
+        nl = acc2.ops.len - ns;
+        acc' = if nl > 0 {
+            acc2 with {
+                num_blocks = acc2.num_blocks + 1,
+                block_start = acc2.block_start.push(ns),
+                block_len = acc2.block_len.push(nl),
+            }
+        } else { acc2 };
+    }.acc
+}
+
+/// Cancels `IR_F64_FROM_BITS(IR_F64_TO_BITS(fv)) -> fv` and `IR_F64_TO_BITS(IR_F64_FROM_BITS(w)) -> w`.
+local cancel_bitcast_roundtrips(f0: IrFunc) -> (IrFunc, int) {
+    n = f0.ops.len;
+    st = loop i {
+        initial .dead = fill_ints(n, 0);
+        initial .alias = fill_ints(n, -1);
+        initial .cancelled = 0;
+        while i < n;
+        op = gi(f0.ops, i, -1);
+        if op == IR[#f64_from_bits] || op == IR[#f64_to_bits] {
+            want_src = if op == IR[#f64_from_bits] then IR[#f64_to_bits] else IR[#f64_from_bits];
+            src = resolve_alias(alias, gi(f0.a0, i, -1), n + 1);
+            if src >= 0 && gi(f0.ops, src, -1) == want_src {
+                orig = resolve_alias(alias, gi(f0.a0, src, -1), n + 1);
+                ty_ok = orig >= 0
+                    && if op == IR[#f64_from_bits] { gi(f0.types, orig, -1) == TY[#f64] } else {
+                        gi(f0.types, orig, -1) != TY[#f64]
+                    };
+                if ty_ok {
+                    (dead', alias', cancelled') = (si(dead, i, 1), si(alias, i, orig), cancelled + 1);
+                };
+            };
+        };
+    };
+    if st.cancelled == 0 { (f0, 0) } else {
+        f1 = compact_ir_func(f0, st.dead, st.alias);
+        (uses, n1) = (count_vreg_uses(f1), f1.ops.len);
+        dce = loop i {
+            initial .dd = fill_ints(n1, 0);
+            initial .any = false;
+            while i < n1;
+            op = gi(f1.ops, i, -1);
+            if gi(uses, i, 1) == 0 && (op == IR[#f64_to_bits] || op == IR[#f64_from_bits]) {
+                (dd', any') = (si(dd, i, 1), true);
+            };
+        };
+        (if dce.any then compact_ir_func(f1, dce.dd, fill_ints(n1, -1)) else f1, st.cancelled)
+    }
+}
+
+/// Returns `true` iff no instruction in `(ld_idx, use_idx)` writes memory or performs a call/wipe.
+local no_mem_write_between(f: IrFunc, ld_idx: int, use_idx: int) -> bool = loop j {
+    initial .ok = true;
+    while j < use_idx && ok;
+    if j > ld_idx {
+        op = gi(f.ops, j, -1);
+        if op == IR[#store_i64] || op == IR[#store_f64] || op == IR[#wipe] || ir_is_call(op) {
+            ok' = false;
+        };
+    };
+}.ok;
+
+/// Fuses same-block single-use `IR_LOAD_I64 + IR_F64_FROM_BITS` -> `IR_LOAD_F64` and
+/// `IR_F64_TO_BITS + IR_STORE_I64` -> `IR_STORE_F64`.
+local fuse_f64_mem_ops(f0: IrFunc) -> (IrFunc, int, int) {
+    (n, uses) = (f0.ops.len, count_vreg_uses(f0));
+    blk_of = loop b {
+        initial .m = fill_ints(n, -1);
+        while b < f0.num_blocks;
+        (bs, bl) = (gi(f0.block_start, b, 0), gi(f0.block_len, b, 0));
+        m' = loop k {
+            initial .bm = m;
+            while k < bl;
+            bm' = si(bm, bs + k, b);
+        }.bm;
+    }.m;
+    st = loop i {
+        initial .ops = f0.ops;
+        initial .a0 = f0.a0;
+        initial .a1 = f0.a1;
+        initial .imm = f0.imm;
+        initial .sec = f0.secret;
+        initial .dead = fill_ints(n, 0);
+        initial .n_ld = 0;
+        initial .n_st = 0;
+        while i < n;
+        (op, bi) = (gi(ops, i, -1), gi(blk_of, i, -1));
+        if op == IR[#f64_from_bits] {
+            w = gi(a0, i, -1);
+            if w >= 0
+                && w < i
+                && gi(blk_of, w, -2) == bi
+                && gi(dead, w, 0) == 0
+                && gi(ops, w, -1) == IR[#load_i64]
+                && gi(uses, w, 0) == 1
+                && no_mem_write_between(f0, w, i) {
+                (ops', a0', imm', sec', dead', n_ld') = (
+                    si(ops, i, IR[#load_f64]),
+                    si(a0, i, gi(a0, w, 0)),
+                    si(imm, i, gi(imm, w, 0)),
+                    si(sec, i, max(gi(sec, i, 0), gi(sec, w, 0))),
+                    si(dead, w, 1),
+                    n_ld + 1,
+                );
+            };
+        } else if op == IR[#store_i64] {
+            bits = gi(a1, i, -1);
+            if bits >= 0
+                && bits < i
+                && gi(blk_of, bits, -2) == bi
+                && gi(a0, i, -1) != bits
+                && gi(dead, bits, 0) == 0
+                && gi(ops, bits, -1) == IR[#f64_to_bits]
+                && gi(uses, bits, 0) == 1 {
+                (ops', a1', sec', dead', n_st') = (
+                    si(ops, i, IR[#store_f64]),
+                    si(a1, i, gi(a0, bits, 0)),
+                    si(sec, i, max(gi(sec, i, 0), gi(sec, bits, 0))),
+                    si(dead, bits, 1),
+                    n_st + 1,
+                );
+            };
+        };
+    };
+    if st.n_ld == 0 && st.n_st == 0 { (f0, 0, 0) } else {
+        f1 = f0 with { ops = st.ops, a0 = st.a0, a1 = st.a1, imm = st.imm, secret = st.sec };
+        (compact_ir_func(f1, st.dead, fill_ints(n, -1)), st.n_ld, st.n_st)
+    }
+}
+
+/// Runs the fail-closed `f64` bitcast and memory load/store fusion pass on one `IrFunc` [irf].
+optimize_f64_mem_fn(irf: IrFunc, exts: ExtPool, fn_cnt: int) -> (IrFunc, F64MemOptStats) {
+    if irf.cryptosafe { (irf, mk_stats(0, 0, 0, 0, 0, 1)) } else if irf.ops.len == 0 || irf.num_blocks <= 0 {
+        (irf, f64_mem_opt_stats_zero())
+    } else {
+        (f1, n_from, n_to) = rewrite_bitcast_calls(irf, exts, fn_cnt);
+        f1c = if n_from > 0 || n_to > 0 {
+            compact_ir_func(f1, fill_ints(f1.ops.len, 0), fill_ints(f1.ops.len, -1))
+        } else { f1 };
+        (f2, n_rt) = cancel_bitcast_roundtrips(f1c);
+        (f3, n_ld, n_st) = fuse_f64_mem_ops(f2);
+        stats = mk_stats(n_from, n_to, n_ld, n_st, n_rt, 0);
+        if n_from == 0 && n_to == 0 && n_rt == 0 && n_ld == 0 && n_st == 0 { (irf, stats) } else {
+            if ir_validate(f3) is [int] then (f3, stats) else (irf, f64_mem_opt_stats_zero())
+        }
+    }
+}
+
+/// Runs [optimize_f64_mem_fn] across every `IrFunc` in [irs], aggregating [F64MemOptStats].
+optimize_f64_mem_workspace(irs: [IrFunc], exts: ExtPool, fn_cnt: int) -> ([IrFunc], F64MemOptStats) {
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = f64_mem_opt_stats_zero();
+        while i < irs.len;
+        (opt_fn, st) = optimize_f64_mem_fn(irs[i], exts, fn_cnt);
+        out' = out.push(opt_fn);
+        tot' = mk_stats(
+            tot.from_bits_rewritten + st.from_bits_rewritten,
+            tot.to_bits_rewritten + st.to_bits_rewritten,
+            tot.loads_fused + st.loads_fused,
+            tot.stores_fused + st.stores_fused,
+            tot.roundtrips_cancelled + st.roundtrips_cancelled,
+            tot.fns_skipped_cryptosafe + st.fns_skipped_cryptosafe,
+        );
+    };
+    (res.out, res.tot)
+}
