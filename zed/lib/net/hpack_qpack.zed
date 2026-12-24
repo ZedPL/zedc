@@ -1,0 +1,495 @@
+//! Pure-Zed (`PortCaps = []`) RFC 7541 HPACK & RFC 9204 QPACK header compression codec (`hpack_qpack.zed`):
+//! prefixed ints, static/ring-eviction dynamic tables, Huffman/raw strings, and block codecs. Zero I/O/float.
+
+import net.hpack.{hpack_static_name, hpack_static_value};
+import net.hpack_huffman.{hpack_huff_decode_with, hpack_huff_encode_with, hpack_huff_table};
+import net.qpack_static.{qpack_static_name, qpack_static_value};
+
+/// Fail-closed error atoms returned by HPACK (RFC 7541) and QPACK (RFC 9204) codecs.
+type HqErr = #badInt | #badIndex | #tableOverflow | #truncated;
+
+/// HTTP header field name/value pair represented as validated UTF-8 strings.
+struct HeaderField { name: Utf8String = "", value: Utf8String = "" }
+
+/// Decoded prefixed integer [value] paired with next unread byte offset [next_off].
+struct IntDecodeOut { value: int = 0, next_off: int = 0 }
+
+/// Decoded string literal [value] paired with next unread byte offset [next_off].
+struct StrDecodeOut { value: Utf8String = "", next_off: int = 0 }
+
+/// RFC 7541 §4 / RFC 9204 §3.2 FIFO ring-eviction dynamic header table with strict size caps.
+struct DynTable {
+    slots: [HeaderField] = [],
+    head: int = 0,
+    count: int = 0,
+    size: int = 0,
+    max_size: int = 4096,
+    protocol_max_size: int = 4096,
+    insert_count: int = 0,
+}
+
+/// Encoded HPACK/QPACK header [block] paired with the updated [table] state.
+struct BlockEncodeOut { block: Bytes = Bytes(), table: DynTable = DynTable() }
+
+/// Decoded HPACK header list paired with the updated [table] state.
+struct HpackOut { headers: [HeaderField] = [], table: DynTable = DynTable() }
+
+/// Decoded QPACK header list with validated [required_insert_count] and [base] index.
+struct QpackOut { headers: [HeaderField] = [], required_insert_count: int = 0, base: int = 0 }
+
+local E = { #ok -> 0, #int -> 1, #idx -> 2, #ovf -> 3, #trunc -> 4 };
+
+local Q = { #oh -> 32, #hp -> 61, #qp -> 99, #ring -> 16, #sh -> 56, #max -> 0x00FFFFFFFFFFFFFF };
+
+local code_err(c: int) -> HqErr = if c == E[#int] { #badInt } else if c == E[#idx] { #badIndex } else if c
+    == E[#ovf] { #tableOverflow } else { #truncated };
+
+local b_at(b: Bytes, i: int) -> int = if i >= 0 && i < b.len { b[i] } else { 0 };
+
+local bytes_of(xs: [int]) -> Bytes {
+    fin = loop _s {
+        initial .cur = for i in 0..<xs.len { Bytes(bitAnd(xs[i], 0xFF)) };
+        while cur.len > 1;
+        cur' = loop i {
+            initial .nxt: [Bytes] = [];
+            while i * 2 < cur.len;
+            nxt*.push(if i * 2 + 1 < cur.len { cur[i * 2] ++ cur[i * 2 + 1] } else { cur[i * 2] });
+        }.nxt;
+    }.cur;
+    if fin.len > 0 { fin[0] } else { Bytes() }
+}
+
+local ok_b(p: ([int], int)) -> Bytes | HqErr = if p[1] != E[#ok] { code_err(p[1]) } else { bytes_of(p[0]) };
+
+local ok_h(p: (HeaderField, int)) -> HeaderField | HqErr = if p[1] != E[#ok] { code_err(p[1]) } else { p[0] };
+
+local set_t(t: DynTable, s: [HeaderField], h: int, c: int, sz: int, mx: int, ic: int) -> DynTable = DynTable(
+    slots: s,
+    head: h,
+    count: c,
+    size: sz,
+    max_size: mx,
+    protocol_max_size: t.protocol_max_size,
+    insert_count: ic,
+);
+
+local enc_int_raw(dst: [int], pb: int, pm: int, val: int) -> ([int], int) {
+    if pb < 1 || pb > 8 || val < 0 || val > Q[#max] { (dst, E[#int]) } else {
+        mp = shl(1, pb) - 1;
+        keep = bitAnd(pm, bitNot(mp));
+        if val < mp { (dst.push(bitOr(keep, val)), E[#ok]) } else {
+            lp = loop _k {
+                initial .out = dst.push(bitOr(keep, mp));
+                initial .rem = val - mp;
+                while rem >= 0x80;
+                out*.push(bitOr(bitAnd(rem, 0x7F), 0x80));
+                rem' = shr(rem, 7);
+            };
+            (lp.out.push(lp.rem), E[#ok])
+        }
+    }
+}
+
+local dec_int_raw(buf: Bytes, off: int, pb: int) -> (int, int, int) {
+    if pb < 1 || pb > 8 { (0, off, E[#int]) } else if off < 0 || off >= buf.len { (0, off, E[#trunc]) } else {
+        mp = shl(1, pb) - 1;
+        v0 = bitAnd(b_at(buf, off), mp);
+        if v0 < mp { (v0, off + 1, E[#ok]) } else {
+            lp = loop _k {
+                initial .pos = off + 1;
+                initial .val = v0;
+                initial .sh = 0;
+                initial .done = false;
+                initial .err = E[#ok];
+                while !done && err == E[#ok];
+                b = b_at(buf, pos);
+                nv = val + shl(bitAnd(b, 0x7F), sh);
+                err' = if pos >= buf.len { E[#trunc] } else if sh >= Q[#sh] || nv > Q[#max] { E[#int] } else {
+                    E[#ok]
+                };
+                val' = if err' == E[#ok] { nv } else { val };
+                sh' = sh + 7;
+                pos' = if err' == E[#ok] { pos + 1 } else { pos };
+                done' = err' == E[#ok] && bitAnd(b, 0x80) == 0;
+            };
+            (lp.val, lp.pos, lp.err)
+        }
+    }
+}
+
+local enc_str_raw(dst: [int], s: Utf8String, pb: int, pm: int, huff: bool) -> ([int], int) {
+    if pb < 1 || pb > 7 { (dst, E[#int]) } else {
+        bs = s.bytes();
+        raw = for i in 0..<bs.len { b_at(bs, i) };
+        pay = if huff { hpack_huff_encode_with(hpack_huff_table(), raw) } else { raw };
+        hm = if huff { bitOr(pm, shl(1, pb)) } else { bitAnd(pm, bitNot(shl(1, pb))) };
+        (pre, err) = enc_int_raw(dst, pb, hm, pay.len);
+        if err != E[#ok] { (dst, err) } else { (pre ++ pay, E[#ok]) }
+    }
+}
+
+local dec_str_raw(buf: Bytes, off: int, pb: int) -> (Utf8String, int, int) {
+    if pb < 1 || pb > 7 { ("", off, E[#int]) } else if off < 0 || off >= buf.len {
+        ("", off, E[#trunc])
+    } else {
+        (slen, no, ie) = dec_int_raw(buf, off, pb);
+        if ie != E[#ok] { ("", off, ie) } else if no + slen > buf.len { ("", off, E[#trunc]) } else {
+            (bs, he) = if bitAnd(b_at(buf, off), shl(1, pb)) != 0 {
+                match hpack_huff_decode_with(hpack_huff_table(), for i in 0..<slen { b_at(buf, no + i) }) {
+                    #hpackError -> (Bytes(), E[#idx]),
+                    dec -> (bytes_of(dec), E[#ok]),
+                }
+            } else { (buf.slice(no, no + slen), E[#ok]) };
+            if he != E[#ok] { ("", off, he) } else {
+                match str_from_bytes(bs) { #badEncoding -> ("", off, E[#idx]), s -> (s, no + slen, E[#ok]) }
+            }
+        }
+    }
+}
+
+/// Encodes non-negative [val] with RFC 7541 §5.1 [pb] (`1..=8`) prefix bits and [pm] high mask.
+/// ## Params: [pb], [pm], [val]. ## Returns: Encoded bytes | `#badInt`.
+hq_encode_int(pb: int, pm: int, val: int) -> Bytes | HqErr = ok_b(enc_int_raw([], pb, pm, val));
+
+/// Decodes a prefixed integer at [off] in [buf] with [pb] (`1..=8`) prefix bits per RFC 7541 §5.1.
+/// ## Params: [buf], [off], [pb]. ## Returns: [IntDecodeOut] | `#badInt` | `#truncated`.
+hq_decode_int(buf: Bytes, off: int, pb: int) -> IntDecodeOut | HqErr {
+    (val, nxt, err) = dec_int_raw(buf, off, pb);
+    if err != E[#ok] { code_err(err) } else { IntDecodeOut(value: val, next_off: nxt) }
+}
+
+/// Encodes UTF-8 [s] with length prefix [pb] (`1..=7`), [pm] mask, and optional Huffman [huff].
+/// ## Params: [s], [pb], [pm], [h]. ## Returns: Encoded bytes | `#badInt`.
+hq_encode_str(s: Utf8String, pb: int, pm: int, h: bool) -> Bytes | HqErr = ok_b(
+    enc_str_raw([], s, pb, pm, h),
+);
+
+/// Decodes a raw or RFC 7541 Appendix B Huffman string literal at [off] in [buf] with [pb] prefix bits.
+/// ## Params: [buf], [off], [pb]. ## Returns: [StrDecodeOut] | [HqErr].
+hq_decode_str(buf: Bytes, off: int, pb: int) -> StrDecodeOut | HqErr {
+    (s, nxt, err) = dec_str_raw(buf, off, pb);
+    if err != E[#ok] { code_err(err) } else { StrDecodeOut(value: s, next_off: nxt) }
+}
+
+/// Computes RFC 7541 §4.1 / RFC 9204 §3.2.1 dynamic entry size (`name + value + 32` octets).
+/// ## Params: [h] (header field). ## Returns: Entry size in octets.
+hq_entry_size(h: HeaderField) -> int = h.name.byte_len + h.value.byte_len + Q[#oh];
+
+/// Looks up an RFC 7541 Appendix A HPACK static entry by 1-based [idx] (`1..=61`).
+/// ## Params: [idx] (`1..=61`). ## Returns: Static [HeaderField] | `#badIndex`.
+hpack_static_get(idx: int) -> HeaderField | HqErr = if idx < 1 || idx > Q[#hp] { #badIndex } else {
+    HeaderField(name: hpack_static_name(idx), value: hpack_static_value(idx))
+};
+
+/// Looks up an RFC 9204 Appendix A QPACK static entry by 0-based [idx] (`0..=98`).
+/// ## Params: [idx] (`0..=98`). ## Returns: Static [HeaderField] | `#badIndex`.
+qpack_static_get(idx: int) -> HeaderField | HqErr = if idx < 0 || idx >= Q[#qp] { #badIndex } else {
+    HeaderField(name: qpack_static_name(idx), value: qpack_static_value(idx))
+};
+
+local st_find(qp: bool, name: Utf8String, value: Utf8String) -> (int, int) {
+    none = if qp { -1 } else { 0 };
+    lp = loop i {
+        initial .ex = none;
+        initial .nm = none;
+        while i < if qp { Q[#qp] } else { Q[#hp] } && ex == none;
+        idx = if qp { i } else { i + 1 };
+        sn = if qp { qpack_static_name(idx) } else { hpack_static_name(idx) };
+        sv = if qp { qpack_static_value(idx) } else { hpack_static_value(idx) };
+        nm' = if sn == name && nm == none { idx } else { nm };
+        ex' = if sn == name && sv == value { idx } else { ex };
+    };
+    (lp.ex, lp.nm)
+}
+
+/// Constructs an empty ring-eviction [DynTable] enforcing `0 <= max_sz <= proto_max`.
+/// ## Params: [mx], [pmx]. ## Returns: [DynTable] | `#tableOverflow`.
+dyn_table_new(mx: int, pmx: int) -> DynTable | HqErr = if mx < 0 || pmx < mx { #tableOverflow } else {
+    DynTable(max_size: mx, protocol_max_size: pmx)
+};
+
+local dyn_evict_to(t: DynTable, target: int) -> DynTable {
+    lp = loop _k {
+        initial .hd = t.head;
+        initial .cnt = t.count;
+        initial .sz = t.size;
+        while t.slots.len > 0 && cnt > 0 && sz > target;
+        hd' = (hd + 1) mod t.slots.len;
+        cnt' = cnt - 1;
+        sz' = sz - hq_entry_size(t.slots[hd]);
+    };
+    set_t(t, t.slots, if lp.cnt == 0 { 0 } else { lp.hd }, lp.cnt, lp.sz, t.max_size, t.insert_count)
+}
+
+local dyn_push(t: DynTable, h: HeaderField, es: int) -> DynTable {
+    cap = t.slots.len;
+    grow = t.count >= cap;
+    ns = if !grow { t.slots.set((t.head + t.count) mod cap, h) } else {
+        for i in 0..<if cap < Q[#ring] { Q[#ring] } else { cap * 2 } {
+            if i < t.count { t.slots[(t.head + i) mod cap] } else if i == t.count { h } else { HeaderField() }
+        }
+    };
+    set_t(t, ns, if grow { 0 } else { t.head }, t.count + 1, t.size + es, t.max_size, t.insert_count + 1)
+}
+
+/// Resizes [tbl] to [new_max] octets, evicting oldest ring entries to satisfy `size <= new_max`.
+/// ## Params: [tbl], [new_max]. ## Returns: [DynTable] | `#tableOverflow`.
+dyn_table_resize(tbl: DynTable, new_max: int) -> DynTable | HqErr = if new_max < 0
+    || new_max > tbl.protocol_max_size { #tableOverflow } else {
+    ev = dyn_evict_to(tbl, new_max);
+    set_t(ev, ev.slots, ev.head, ev.count, ev.size, new_max, ev.insert_count)
+};
+
+local dyn_ins_h(t: DynTable, h: HeaderField) -> DynTable {
+    es = hq_entry_size(h);
+    if es > t.max_size { set_t(t, t.slots, 0, 0, 0, t.max_size, t.insert_count) } else {
+        dyn_push(dyn_evict_to(t, t.max_size - es), h, es)
+    }
+}
+
+/// Inserts [h] into [tbl] with ring eviction (HPACK §4.4 clear if `!strict`, `#tableOverflow` if `strict`).
+/// ## Params: [tbl], [h], [strict]. ## Returns: [DynTable] | `#tableOverflow`.
+dyn_table_insert(tbl: DynTable, h: HeaderField, strict: bool) -> DynTable | HqErr = if strict
+    && hq_entry_size(h) > tbl.max_size { #tableOverflow } else { dyn_ins_h(tbl, h) };
+
+local dyn_at(t: DynTable, rel: int) -> (HeaderField, int) = if rel < 0 || rel >= t.count || t.slots.len == 0 {
+    (HeaderField(), E[#idx])
+} else { (t.slots[(t.head + t.count - 1 - rel) mod t.slots.len], E[#ok]) };
+
+/// Retrieves the [rel]-th newest entry from [tbl] (`0` = newest).
+/// ## Params: [t], [rel] (`0..<t.count`). ## Returns: [HeaderField] | `#badIndex`.
+dyn_table_get_newest(t: DynTable, rel: int) -> HeaderField | HqErr = if rel < 0
+    || rel >= t.count
+    || t.slots.len == 0 { #badIndex } else { t.slots[(t.head + t.count - 1 - rel) mod t.slots.len] };
+
+/// Retrieves the QPACK absolute-indexed entry [ai] from [tbl].
+/// ## Params: [t], [ai] (monotonic index). ## Returns: [HeaderField] | `#badIndex`.
+dyn_table_get_abs(t: DynTable, ai: int) -> HeaderField | HqErr = if ai < t.insert_count - t.count
+    || ai >= t.insert_count { #badIndex } else { dyn_table_get_newest(t, t.insert_count - 1 - ai) };
+
+/// Searches [tbl] newest-first for exact `(name, value)` and first `name` match.
+/// ## Params: [tbl], [name], [value]. ## Returns: `(exact_rel, name_rel)` (`-1` where unmatched).
+dyn_table_find(tbl: DynTable, name: Utf8String, value: Utf8String) -> (int, int) {
+    lp = loop i {
+        initial .ex = -1;
+        initial .nm = -1;
+        while i < tbl.count && tbl.slots.len > 0 && ex < 0;
+        h = tbl.slots[(tbl.head + tbl.count - 1 - i) mod tbl.slots.len];
+        nm' = if h.name == name && nm < 0 { i } else { nm };
+        ex' = if h.name == name && h.value == value { i } else { ex };
+    };
+    (lp.ex, lp.nm)
+}
+
+local hp_lookup(t: DynTable, idx: int) -> (HeaderField, int) = if idx <= 0 {
+    (HeaderField(), E[#idx])
+} else if idx <= Q[#hp] {
+    (HeaderField(name: hpack_static_name(idx), value: hpack_static_value(idx)), E[#ok])
+} else { dyn_at(t, idx - Q[#hp] - 1) };
+
+/// Encodes an RFC 7541 §6.3 HPACK dynamic table size update (`001xxxxx`, 5-bit prefix).
+/// ## Params: [new_size] (`>= 0`). ## Returns: Bytes | `#badInt`.
+hpack_encode_size_update(new_size: int) -> Bytes | HqErr = hq_encode_int(5, 0x20, new_size);
+
+local hp_enc_lit(dst: [int], h: HeaderField, m: int, ni: int, hf: bool) -> ([int], int) {
+    if m < 0 || m > 2 || ni < 0 { (dst, E[#int]) } else {
+        pm = if m == 0 { 0x40 } else if m == 2 { 0x10 } else { 0 };
+        (v0, e0) = enc_int_raw(dst, if m == 0 { 6 } else { 4 }, pm, ni);
+        (v1, e1) = if e0 != E[#ok] { (dst, e0) } else if ni == 0 { enc_str_raw(v0, h.name, 7, 0, hf) } else {
+            (v0, E[#ok])
+        };
+        if e1 != E[#ok] { (dst, e1) } else { enc_str_raw(v1, h.value, 7, 0, hf) }
+    }
+}
+
+/// Encodes a single RFC 7541 §6.2 HPACK literal field (`mode`: `0`=indexed, `1`=no-index, `2`=never).
+/// ## Params: [h], [m] (`0..=2`), [ni] (`0`=literal), [hf]. ## Returns: Bytes | `#badInt`.
+hpack_encode_literal(h: HeaderField, m: int, ni: int, hf: bool) -> Bytes | HqErr = ok_b(
+    hp_enc_lit([], h, m, ni, hf),
+);
+
+/// Encodes [headers] into an RFC 7541 HPACK header block, updating [table] via incremental indexing.
+/// ## Params: [headers], [table], [use_huff]. ## Returns: [BlockEncodeOut] | [HqErr].
+hpack_encode_block(headers: [HeaderField], table: DynTable, use_huff: bool) -> BlockEncodeOut | HqErr {
+    lp = loop i {
+        initial .out: [int] = [];
+        initial .tbl = table;
+        initial .err = E[#ok];
+        while i < headers.len && err == E[#ok];
+        h = headers[i];
+        (sex, snm) = st_find(false, h.name, h.value);
+        (dex, dnm) = dyn_table_find(tbl, h.name, h.value);
+        ex = if sex > 0 { sex } else if dex >= 0 { Q[#hp] + 1 + dex } else { 0 };
+        nidx = if snm > 0 { snm } else if dnm >= 0 { Q[#hp] + 1 + dnm } else { 0 };
+        (nxt, e) = if ex > 0 { enc_int_raw(out, 7, 0x80, ex) } else { hp_enc_lit(out, h, 0, nidx, use_huff) };
+        out' = nxt;
+        err' = e;
+        tbl' = if ex == 0 && e == E[#ok] { dyn_ins_h(tbl, h) } else { tbl };
+    };
+    if lp.err != E[#ok] { code_err(lp.err) } else { BlockEncodeOut(block: bytes_of(lp.out), table: lp.tbl) }
+}
+
+local hp_dec_lit(block: Bytes, off: int, tbl: DynTable, pb: int) -> (HeaderField, int, int) {
+    (nidx, o1, e1) = dec_int_raw(block, off, pb);
+    (nm, o2, e2) = if e1 != E[#ok] { ("", off, e1) } else if nidx == 0 { dec_str_raw(block, o1, 7) } else {
+        p = hp_lookup(tbl, nidx);
+        (p[0].name, o1, p[1])
+    };
+    if e2 != E[#ok] { (HeaderField(), off, e2) } else {
+        (val, o3, e3) = dec_str_raw(block, o2, 7);
+        (HeaderField(name: nm, value: val), o3, e3)
+    }
+}
+
+/// Decodes an RFC 7541 HPACK header [block] against [table], enforcing dynamic table size limits.
+/// ## Params: [block], [table]. ## Returns: [HpackOut] | [HqErr].
+hpack_decode_block(block: Bytes, table: DynTable) -> HpackOut | HqErr {
+    lp = loop _k {
+        initial .off = 0;
+        initial .tbl = table;
+        initial .hdrs: [HeaderField] = [];
+        initial .seen = false;
+        initial .err = E[#ok];
+        while off < block.len && err == E[#ok];
+        b = b_at(block, off);
+        if bitAnd(b, 0xE0) == 0x20 {
+            (nsz, o1, e1) = if seen { (0, off, E[#ovf]) } else { dec_int_raw(block, off, 5) };
+            err' = if e1 == E[#ok] && (nsz < 0 || nsz > tbl.protocol_max_size) { E[#ovf] } else { e1 };
+            ev = if err' == E[#ok] { dyn_evict_to(tbl, nsz) } else { tbl };
+            tbl' = if err' == E[#ok] {
+                set_t(ev, ev.slots, ev.head, ev.count, ev.size, nsz, ev.insert_count)
+            } else { tbl };
+            off' = if err' == E[#ok] { o1 } else { off };
+        } else {
+            seen' = true;
+            is_idx = bitAnd(b, 0x80) != 0;
+            is_inc = bitAnd(b, 0xC0) == 0x40;
+            (h, o1, e1) = if is_idx {
+                (idx, nx, ie) = dec_int_raw(block, off, 7);
+                (hf, le) = if ie == E[#ok] { hp_lookup(tbl, idx) } else { (HeaderField(), ie) };
+                (hf, nx, le)
+            } else { hp_dec_lit(block, off, tbl, if is_inc { 6 } else { 4 }) };
+            err' = e1;
+            if e1 == E[#ok] {
+                hdrs*.push(h);
+                tbl' = if is_inc { dyn_ins_h(tbl, h) } else { tbl };
+                off' = o1;
+            };
+        };
+    };
+    if lp.err != E[#ok] { code_err(lp.err) } else { HpackOut(headers: lp.hdrs, table: lp.tbl) }
+}
+
+local qp_decode_ric(er: int, cap: int, ins: int) -> (int, int) {
+    me = cap div Q[#oh];
+    if er == 0 { (0, E[#ok]) } else if me <= 0 || er > 2 * me { (0, E[#int]) } else {
+        mv = ins + me;
+        c = mv - mv mod (2 * me) + er - 1;
+        r = if c > mv { if c <= 2 * me { -1 } else { c - 2 * me } } else { c };
+        if r <= 0 { (0, E[#int]) } else if r > ins { (0, E[#idx]) } else { (r, E[#ok]) }
+    }
+}
+
+/// Encodes [headers] into an RFC 9204 §4.5 QPACK field section using static and dynamic [table] entries.
+/// ## Params: [headers], [table], [use_huff]. ## Returns: [BlockEncodeOut] | [HqErr].
+qpack_encode_block(headers: [HeaderField], table: DynTable, use_huff: bool) -> BlockEncodeOut | HqErr {
+    base = table.insert_count;
+    lp = loop i {
+        initial .body: [int] = [];
+        initial .max_ric = 0;
+        initial .err = E[#ok];
+        while i < headers.len && err == E[#ok];
+        h = headers[i];
+        (sex, snm) = st_find(true, h.name, h.value);
+        (dex, dnm) = dyn_table_find(table, h.name, h.value);
+        (v1, e1) = if sex >= 0 { enc_int_raw(body, 6, 0xC0, sex) } else if dex >= 0 {
+            enc_int_raw(body, 6, 0x80, dex)
+        } else if snm >= 0 { enc_int_raw(body, 4, 0x50, snm) } else if dnm >= 0 {
+            enc_int_raw(body, 4, 0x40, dnm)
+        } else { enc_str_raw(body, h.name, 3, 0x20, use_huff) };
+        r = if sex < 0 && dex >= 0 { base - dex } else if sex < 0 && snm < 0 && dnm >= 0 { base - dnm } else {
+            0
+        };
+        (v2, e2) = if sex < 0 && dex < 0 && e1 == E[#ok] { enc_str_raw(v1, h.value, 7, 0, use_huff) } else {
+            (v1, e1)
+        };
+        body' = v2;
+        err' = e2;
+        max_ric' = if r > max_ric { r } else { max_ric };
+    };
+    if lp.err != E[#ok] { code_err(lp.err) } else {
+        me = table.protocol_max_size div Q[#oh];
+        er = if lp.max_ric == 0 || me <= 0 { 0 } else { lp.max_ric mod (2 * me) + 1 };
+        (p0, e0) = enc_int_raw([], 8, 0, er);
+        d = if lp.max_ric == 0 { 0 } else { base - lp.max_ric };
+        (p1, e1) = if e0 == E[#ok] { enc_int_raw(p0, 7, 0, d) } else { (p0, e0) };
+        if e1 != E[#ok] { code_err(e1) } else { BlockEncodeOut(block: bytes_of(p1 ++ lp.body), table:) }
+    }
+}
+
+local qp_lookup(t: DynTable, st: bool, post: bool, idx: int, base: int, ric: int) -> (
+    HeaderField,
+    int,
+) = if st {
+    if idx < 0 || idx >= Q[#qp] { (HeaderField(), E[#idx]) } else {
+        (HeaderField(name: qpack_static_name(idx), value: qpack_static_value(idx)), E[#ok])
+    }
+} else {
+    ai = if post { base + idx } else { base - 1 - idx };
+    if ai < 0 || ai >= ric || ai < t.insert_count - t.count || ai >= t.insert_count {
+        (HeaderField(), E[#idx])
+    } else { dyn_at(t, t.insert_count - 1 - ai) }
+};
+
+local qp_dec_line(block: Bytes, off: int, t: DynTable, base: int, ric: int) -> (HeaderField, int, int) {
+    b = b_at(block, off);
+    if bitAnd(b, 0x80) != 0 || bitAnd(b, 0xF0) == 0x10 {
+        post = bitAnd(b, 0x80) == 0;
+        (idx, o1, e1) = dec_int_raw(block, off, if post { 4 } else { 6 });
+        (h, e2) = if e1 == E[#ok] { qp_lookup(t, !post && bitAnd(b, 0x40) != 0, post, idx, base, ric) } else {
+            (HeaderField(), e1)
+        };
+        (h, o1, e2)
+    } else {
+        (nm, o1, e1) = if bitAnd(b, 0xE0) == 0x20 { dec_str_raw(block, off, 3) } else {
+            post = bitAnd(b, 0xC0) != 0x40;
+            (idx, nx, ie) = dec_int_raw(block, off, if post { 3 } else { 4 });
+            (nh, le) = if ie == E[#ok] {
+                qp_lookup(t, !post && bitAnd(b, 0x10) != 0, post, idx, base, ric)
+            } else { (HeaderField(), ie) };
+            (nh.name, nx, le)
+        };
+        if e1 != E[#ok] { (HeaderField(), off, e1) } else {
+            (val, o2, e2) = dec_str_raw(block, o1, 7);
+            (HeaderField(name: nm, value: val), o2, e2)
+        }
+    }
+}
+
+/// Decodes an RFC 9204 §4.5 QPACK encoded field section [block] against [table].
+/// ## Params: [block] (wire bytes), [table] (decoder table). ## Returns: [QpackOut] | [HqErr].
+qpack_decode_block(block: Bytes, table: DynTable) -> QpackOut | HqErr {
+    (enc_r, o1, e1) = dec_int_raw(block, 0, 8);
+    (ric, e2) = if e1 == E[#ok] { qp_decode_ric(enc_r, table.protocol_max_size, table.insert_count) } else {
+        (0, e1)
+    };
+    (db, o2, e3) = if e2 != E[#ok] { (0, o1, e2) } else { dec_int_raw(block, o1, 7) };
+    base = if bitAnd(b_at(block, o1), 0x80) != 0 { ric - db - 1 } else { ric + db };
+    if e3 != E[#ok] { code_err(e3) } else if base < 0 { #badIndex } else {
+        lp = loop _k {
+            initial .off = o2;
+            initial .hdrs: [HeaderField] = [];
+            initial .err = E[#ok];
+            while off < block.len && err == E[#ok];
+            (h, noff, le) = qp_dec_line(block, off, table, base, ric);
+            err' = le;
+            if le == E[#ok] {
+                hdrs*.push(h);
+                off' = noff;
+            };
+        };
+        if lp.err != E[#ok] { code_err(lp.err) } else {
+            QpackOut(headers: lp.hdrs, required_insert_count: ric, base:)
+        }
+    }
+}
