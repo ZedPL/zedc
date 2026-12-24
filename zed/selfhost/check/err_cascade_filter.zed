@@ -1,0 +1,375 @@
+//! Standalone root-cause diagnostic cascade suppression for `zed/selfhost/check/`.
+//!
+//! Pure module (`PortCaps = []`). Eliminates redundant downstream diagnostics triggered by unresolved
+//! symbols, failed imports, parse recovery, poisoned function-local bindings, and unused-local warnings
+//! inside functions that already carry hard errors, while strictly preserving every independent error on
+//! unrelated symbols or spans.
+
+PortCaps = [];
+
+/// Single typechecker or resolver diagnostic considered by cascade suppression.
+///
+/// ## Fields
+/// - [code]: Stable diagnostic code (e.g. `"E_RES_UNRESOLVED"`, `"E_UNKNOWN_TYPE"`).
+/// - [span_start]: Inclusive start byte offset of the primary diagnostic span.
+/// - [span_end]: Exclusive end byte offset of the primary diagnostic span (`>= span_start`).
+/// - [symbol]: Primary symbol or binding name associated with the diagnostic, or `""`.
+/// - [message]: Human-readable diagnostic message text.
+/// - [fn_id]: Enclosing function identifier (`>= 0` for function scope, `< 0` for module scope).
+struct CheckDiag {
+    code: Utf8String,
+    span_start: int,
+    span_end: int,
+    symbol: Utf8String,
+    message: Utf8String,
+    fn_id: int,
+}
+
+/// Deterministic output of [filter_error_cascades].
+///
+/// ## Fields
+/// - [kept]: Retained root-cause diagnostics, sorted deterministically by span and deduplicated.
+/// - [suppressed_count]: Total number of input diagnostics removed by cascade rules or deduplication.
+struct CascadeFilterOut { kept: [CheckDiag], suppressed_count: int }
+
+/// ASCII byte constants used for identifier-boundary scanning.
+local BYTE_K = {
+    #zero -> 48,
+    #nine -> 57,
+    #upperA -> 65,
+    #upperZ -> 90,
+    #lowerA -> 97,
+    #lowerZ -> 122,
+    #underscore -> 95,
+};
+
+/// Lexicographic unsigned byte comparison on two UTF-8 strings.
+local str_cmp(a: Utf8String, b: Utf8String) -> int {
+    ab = a.bytes();
+    bb = b.bytes();
+    st = loop i {
+        initial .ord = 0;
+        while i < ab.len && i < bb.len && ord == 0;
+        ca = ab[i];
+        cb = bb[i];
+        if ca < cb {
+            ord' = -1;
+        } else if ca > cb {
+            ord' = 1;
+        };
+    };
+    if st.ord != 0 then st.ord else if ab.len < bb.len then -1 else if ab.len > bb.len then 1 else 0
+}
+
+/// Returns `true` iff [s] starts with byte prefix [prefix].
+local str_starts_with(s: Utf8String, prefix: Utf8String) -> bool {
+    sb = s.bytes();
+    pb = prefix.bytes();
+    if pb.len == 0 { true } else if sb.len < pb.len { false } else {
+        loop i {
+            initial .ok = true;
+            while i < pb.len && ok;
+            if sb[i] != pb[i] {
+                ok' = false;
+            };
+        }.ok
+    }
+}
+
+/// Returns `true` iff [hay] contains [needle] as a contiguous byte sequence.
+local str_contains(hay: Utf8String, needle: Utf8String) -> bool {
+    hb = hay.bytes();
+    nb = needle.bytes();
+    if nb.len == 0 { true } else if hb.len < nb.len { false } else {
+        lim = hb.len - nb.len + 1;
+        loop i {
+            initial .hit = false;
+            while i < lim && !hit;
+            matched = loop j {
+                initial .ok = true;
+                while j < nb.len && ok;
+                if hb[i + j] != nb[j] {
+                    ok' = false;
+                };
+            }.ok;
+            if matched {
+                hit' = true;
+            };
+        }.hit
+    }
+}
+
+/// Returns `true` iff ASCII byte [b] is an identifier character (`[A-Za-z0-9_]`).
+local is_ident_byte(b: int) -> bool = b >= BYTE_K[#zero] && b <= BYTE_K[#nine]
+    || b >= BYTE_K[#upperA] && b <= BYTE_K[#upperZ]
+    || b >= BYTE_K[#lowerA] && b <= BYTE_K[#lowerZ]
+    || b == BYTE_K[#underscore];
+
+/// Returns `true` iff [hay] mentions identifier [sym] at non-identifier boundaries.
+local msg_mentions_symbol(hay: Utf8String, sym: Utf8String) -> bool {
+    hb = hay.bytes();
+    nb = sym.bytes();
+    if nb.len == 0 || hb.len < nb.len { false } else {
+        lim = hb.len - nb.len + 1;
+        loop i {
+            initial .hit = false;
+            while i < lim && !hit;
+            left_ok = i == 0 || !is_ident_byte(hb[i - 1]);
+            right_ok = i + nb.len == hb.len || !is_ident_byte(hb[i + nb.len]);
+            if left_ok && right_ok {
+                matched = loop j {
+                    initial .ok = true;
+                    while j < nb.len && ok;
+                    if hb[i + j] != nb[j] {
+                        ok' = false;
+                    };
+                }.ok;
+                if matched {
+                    hit' = true;
+                };
+            };
+        }.hit
+    }
+}
+
+/// Returns `true` iff [cand] equals [root] or is dot-qualified under [root] (e.g. `x.field`).
+local sym_matches(cand: Utf8String, root: Utf8String) -> bool = cand.byte_len > 0
+    && root.byte_len > 0
+    && (cand == root || str_starts_with(cand, root ++ "."));
+
+/// Returns `true` iff [a] and [b] have overlapping byte spans.
+local spans_overlap(a: CheckDiag, b: CheckDiag) -> bool = if a.span_start < a.span_end
+    && b.span_start < b.span_end then a.span_start < b.span_end && b.span_start < a.span_end else a.span_start
+    <= b.span_end
+    && b.span_start <= a.span_end;
+
+/// Returns `true` iff diagnostic [code] is a Rule 1 root (`E_RES_UNRESOLVED`, `E_IMPORT_NOT_FOUND`, or
+/// `E_PARSE_*`).
+is_rule1_root_code(code: Utf8String) -> bool = code == "E_RES_UNRESOLVED"
+    || code == "E_IMPORT_NOT_FOUND"
+    || str_starts_with(code, "E_PARSE_");
+
+/// Returns `true` iff diagnostic [code] is a hard error (`E_*`).
+is_hard_error_code(code: Utf8String) -> bool = str_starts_with(code, "E_");
+
+/// Returns `true` iff [code] is a Rule 1 type-mismatch code.
+local is_mismatch_code(code: Utf8String) -> bool = code == "E_TYPE_MISMATCH"
+    || code == "E_RETURN_TYPE_MISMATCH";
+
+/// Returns `true` iff [code] is a Rule 1 downstream non-mismatch secondary code.
+local is_rule1_sym_secondary(code: Utf8String) -> bool = code == "E_UNKNOWN_TYPE"
+    || code == "E_UNKNOWN_FIELD"
+    || code == "E_NOT_CALLABLE";
+
+/// Returns `true` iff [code] is a Rule 2 poisoned-binding secondary code.
+local is_rule2_secondary(code: Utf8String) -> bool = code == "E_TYPE_MISMATCH"
+    || code == "E_RETURN_TYPE_MISMATCH"
+    || code == "E_UNKNOWN_FIELD"
+    || code == "E_NOT_CALLABLE";
+
+/// Returns `true` iff [d] references an error/unknown sentinel type (`#error` or `<unknown>`).
+local mentions_error_sentinel(d: CheckDiag) -> bool = d.symbol == "#error"
+    || d.symbol == "<unknown>"
+    || str_contains(d.message, "#error")
+    || str_contains(d.message, "<unknown>");
+
+/// Returns `true` iff Rule 1 root [r] is in scope to suppress [d].
+local rule1_scope_matches(r: CheckDiag, d: CheckDiag) -> bool = r.code == "E_IMPORT_NOT_FOUND"
+    || r.fn_id < 0
+    || d.fn_id < 0
+    || r.fn_id == d.fn_id;
+
+/// Returns `true` iff Rule 1 root [r] suppresses secondary diagnostic [d].
+local rule1_root_suppresses(r: CheckDiag, d: CheckDiag) -> bool {
+    if !rule1_scope_matches(r, d) { false } else if is_mismatch_code(d.code) {
+        spans_overlap(r, d)
+            || mentions_error_sentinel(d)
+            || r.symbol.byte_len > 0
+                && (sym_matches(d.symbol, r.symbol) || msg_mentions_symbol(d.message, r.symbol))
+    } else if is_rule1_sym_secondary(d.code) {
+        spans_overlap(r, d)
+            || mentions_error_sentinel(d)
+            || r.symbol.byte_len > 0
+                && (sym_matches(d.symbol, r.symbol) || msg_mentions_symbol(d.message, r.symbol))
+    } else { false }
+}
+
+/// Returns `true` iff [d] is suppressed by any Rule 1 root in [diags].
+local suppressed_by_rule1(diags: [CheckDiag], idx: int, d: CheckDiag) -> bool {
+    if !is_mismatch_code(d.code) && !is_rule1_sym_secondary(d.code) { false } else {
+        loop i {
+            initial .hit = false;
+            while i < diags.len && !hit;
+            if i != idx {
+                r = diags[i];
+                if is_rule1_root_code(r.code) && rule1_root_suppresses(r, d) {
+                    hit' = true;
+                };
+            };
+        }.hit
+    }
+}
+
+/// Returns `true` iff [r] poisons a binding inside the same function for Rule 2.
+local is_poison_binding_root(r: CheckDiag) -> bool = r.fn_id >= 0
+    && r.symbol.byte_len > 0
+    && (r.code == "E_RES_UNRESOLVED" || r.code == "E_UNKNOWN_TYPE");
+
+/// Returns `true` iff [d] is suppressed by Rule 2 (poisoned binding propagation in same `fn_id`).
+local suppressed_by_rule2(diags: [CheckDiag], idx: int, d: CheckDiag) -> bool {
+    if d.fn_id < 0 || !is_rule2_secondary(d.code) { false } else {
+        loop i {
+            initial .hit = false;
+            while i < diags.len && !hit;
+            if i != idx {
+                r = diags[i];
+                if is_poison_binding_root(r) && r.fn_id == d.fn_id {
+                    sym_hit = sym_matches(d.symbol, r.symbol);
+                    msg_hit = d.symbol.byte_len == 0 && msg_mentions_symbol(d.message, r.symbol);
+                    sentinel_hit = mentions_error_sentinel(d) && (d.symbol.byte_len == 0 || sym_hit);
+                    if sym_hit || msg_hit || sentinel_hit {
+                        hit' = true;
+                    };
+                };
+            };
+        }.hit
+    }
+}
+
+/// Returns `true` iff [d] is a `W_UNUSED_LOCAL` warning in a function with at least one hard error.
+local suppressed_by_rule3(diags: [CheckDiag], idx: int, d: CheckDiag) -> bool {
+    if d.code != "W_UNUSED_LOCAL" || d.fn_id < 0 { false } else {
+        loop i {
+            initial .hit = false;
+            while i < diags.len && !hit;
+            if i != idx {
+                r = diags[i];
+                if r.fn_id == d.fn_id && is_hard_error_code(r.code) {
+                    hit' = true;
+                };
+            };
+        }.hit
+    }
+}
+
+/// Total deterministic comparator on [CheckDiag]: span start, span end, fn_id, code, symbol, message.
+diag_cmp(a: CheckDiag, b: CheckDiag) -> int {
+    if a.span_start != b.span_start { if a.span_start < b.span_start then -1 else 1 } else if a.span_end
+        != b.span_end { if a.span_end < b.span_end then -1 else 1 } else if a.fn_id != b.fn_id {
+        if a.fn_id < b.fn_id then -1 else 1
+    } else {
+        c1 = str_cmp(a.code, b.code);
+        if c1 != 0 { c1 } else {
+            c2 = str_cmp(a.symbol, b.symbol);
+            if c2 != 0 then c2 else str_cmp(a.message, b.message)
+        }
+    }
+}
+
+/// Returns `true` iff two diagnostics are field-for-field identical.
+local diag_eq(a: CheckDiag, b: CheckDiag) -> bool = a.span_start == b.span_start
+    && a.span_end == b.span_end
+    && a.fn_id == b.fn_id
+    && a.code == b.code
+    && a.symbol == b.symbol
+    && a.message == b.message;
+
+/// Merges sorted runs `cur[lo..mid]` and `cur[mid..hi]` into [dst].
+local merge_diags_into(dst: [CheckDiag], cur: [CheckDiag], lo: int, mid: int, hi: int) -> [CheckDiag] {
+    left = cur.slice(lo, mid);
+    right = cur.slice(mid, hi);
+    st = loop {
+        initial .i = 0;
+        initial .j = 0;
+        initial .out = dst;
+        while i < left.len && j < right.len;
+        av = left[i];
+        bv = right[j];
+        if diag_cmp(av, bv) <= 0 {
+            out*.push(av);
+            i' = i + 1;
+        } else {
+            out*.push(bv);
+            j' = j + 1;
+        };
+    };
+    rem_l = left.slice(st.i, left.len);
+    o1 = loop k {
+        initial .out = st.out;
+        while k < rem_l.len;
+        out*.push(rem_l[k]);
+    }.out;
+    rem_r = right.slice(st.j, right.len);
+    loop k {
+        initial .out = o1;
+        while k < rem_r.len;
+        out*.push(rem_r[k]);
+    }.out
+}
+
+/// Iterative bottom-up `O(n log n)` merge sort for `[CheckDiag]`.
+local sort_diags(xs: [CheckDiag]) -> [CheckDiag] {
+    n = xs.len;
+    if n <= 1 { xs } else {
+        loop {
+            initial cur = xs;
+            initial width = 1;
+            while width < n;
+            next = loop {
+                initial lo = 0;
+                initial .acc: [CheckDiag] = [];
+                while lo < n;
+                mid = if lo + width < n then lo + width else n;
+                hi = if lo + width * 2 < n then lo + width * 2 else n;
+                acc' = merge_diags_into(acc, cur, lo, mid, hi);
+                lo' = hi;
+            }.acc;
+            cur' = next;
+            width' = width * 2;
+            cur'
+        }
+    }
+}
+
+/// Removes adjacent duplicate diagnostics from a sorted list.
+local dedup_sorted_diags(xs: [CheckDiag]) -> [CheckDiag] {
+    loop i {
+        initial .out: [CheckDiag] = [];
+        while i < xs.len;
+        d = xs[i];
+        if out.len == 0 || !diag_eq(out[out.len - 1], d) {
+            out*.push(d);
+        };
+    }.out
+}
+
+/// Filters redundant diagnostic cascades, sorts retained diagnostics deterministically by span, and
+/// deduplicates identical entries.
+///
+/// Applies three order-independent rules:
+/// 1. Same-span or same-symbol secondary suppression beneath `E_RES_UNRESOLVED`, `E_IMPORT_NOT_FOUND`, and
+///    `E_PARSE_*`.
+/// 2. Function-local poisoned binding propagation beneath `E_RES_UNRESOLVED` / `E_UNKNOWN_TYPE`.
+/// 3. `W_UNUSED_LOCAL` suppression inside functions that already carry any hard error (`E_*`).
+///
+/// ## Params
+/// - [diags]: Unfiltered batch of resolver/typechecker diagnostics.
+///
+/// ## Returns
+/// [CascadeFilterOut] containing sorted, deduplicated `kept` diagnostics and exact `suppressed_count`
+/// satisfying `kept.len + suppressed_count == diags.len`.
+filter_error_cascades(diags: [CheckDiag]) -> CascadeFilterOut {
+    raw_kept = loop i {
+        initial .acc: [CheckDiag] = [];
+        while i < diags.len;
+        d = diags[i];
+        drop = suppressed_by_rule1(diags, i, d)
+            || suppressed_by_rule2(diags, i, d)
+            || suppressed_by_rule3(diags, i, d);
+        if !drop {
+            acc*.push(d);
+        };
+    }.acc;
+    kept = dedup_sorted_diags(sort_diags(raw_kept));
+    CascadeFilterOut(kept:, suppressed_count: diags.len - kept.len)
+}
