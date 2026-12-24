@@ -1,0 +1,376 @@
+//! Deterministic PE specialization node-count x clone-count cost gate and structured skip-reason formatter
+//! (`zed/selfhost/stage/mix/spec_cost_gate.zed`).
+//!
+//! Enforces per-callee `(body_node_count, clone_count)` and module-wide total PE-cloned node budgets before
+//! spawning a specialized callee clone, preventing `.text` explosion on large functions called with distinct
+//! trivial non-control scalar constants while keeping small hot helpers, explicit `S0` static seeds,
+//! closure/refined/const-map specializations, and static branch/closure/type-dispatch eliminations intact.
+
+import num.error.{int_dec_str};
+import span.types.{Span};
+import stage.bta.types.{BtaSeeds};
+import stage.core_arr.{get_int_or, sat_mul_u64};
+import stage.core_types.{SpecArg, spec_arg_is_dynamic};
+import stage.mix_spec_call_fanout_gate.{
+    PeSpecDecision,
+    PeSpecSkipReason,
+    PeSpecSkipRecord,
+    SpecFanoutGate,
+    fanout_gate_should_skip_prespawn,
+    fanout_gate_source_metrics,
+    is_always_allowed_spec,
+    max_low_yield_clones,
+    max_module_pe_cloned_nodes,
+    max_pe_clone_cost,
+    max_trivial_scalar_spec_nodes,
+    static_param_mask,
+};
+import zir.ir.{ZirModule, zir_else_arms, zir_node_inputs, zir_node_outputs, zir_region_pool_slice};
+import zir.ir_ids.{FuncId, RegionId, ValueId};
+import zir.ir_ops.{ElseArm, PrimOp};
+
+/// Returns the canonical snake_case skip-reason tag for [reason].
+pe_skip_reason_tag(reason: PeSpecSkipReason) -> Utf8String = match reason {
+    #largeBodyTrivialScalar(_, _) -> "large_body_trivial_scalar",
+    #calleeCloneCostExceeded(_, _, _, _) -> "callee_clone_cost_exceeded",
+    #moduleCloneBudgetExceeded(_, _, _) -> "module_clone_budget_exceeded",
+    #lowYieldFanoutExhausted(_, _) -> "low_yield_fanout_exhausted",
+    #maxSpecClonesReached(_, _) -> "max_spec_clones_reached",
+};
+
+/// Returns the `OptFallback` `FallbackLoss` tag (`"outgrown"` or `"unspecialized"`) for [reason].
+pe_skip_reason_loss_tag(reason: PeSpecSkipReason) -> Utf8String = match reason {
+    #largeBodyTrivialScalar(_, _) -> "outgrown",
+    #calleeCloneCostExceeded(_, _, _, _) -> "outgrown",
+    #moduleCloneBudgetExceeded(_, _, _) -> "outgrown",
+    #lowYieldFanoutExhausted(_, _) -> "outgrown",
+    #maxSpecClonesReached(_, _) -> "unspecialized",
+};
+
+/// Formats a deterministic human-readable diagnostic reason string for `OptFallback` ledger reporting.
+pe_skip_reason_detail(reason: PeSpecSkipReason) -> Utf8String = match reason {
+    #largeBodyTrivialScalar(nodes, cap) -> "pe_clone_budget: body_nodes="
+        ++ int_dec_str(nodes)
+        ++ " exceeds trivial_scalar_cap="
+        ++ int_dec_str(cap),
+    #calleeCloneCostExceeded(nodes, clones, cost, cap) -> "pe_clone_budget: body_nodes="
+        ++ int_dec_str(nodes)
+        ++ " * (clones="
+        ++ int_dec_str(clones)
+        ++ " + 1) = "
+        ++ int_dec_str(cost)
+        ++ " > max_pe_clone_cost="
+        ++ int_dec_str(cap),
+    #moduleCloneBudgetExceeded(mod_nodes, body_nodes, cap) -> "pe_clone_budget: module_cloned_nodes="
+        ++ int_dec_str(mod_nodes)
+        ++ " + body_nodes="
+        ++ int_dec_str(body_nodes)
+        ++ " > max_module_cloned_nodes="
+        ++ int_dec_str(cap),
+    #lowYieldFanoutExhausted(low, cap) -> "pe_clone_budget: low_yield_clones="
+        ++ int_dec_str(low)
+        ++ " reached cap="
+        ++ int_dec_str(cap),
+    #maxSpecClonesReached(clones, cap) -> "pe_clone_budget: clone_count="
+        ++ int_dec_str(clones)
+        ++ " reached max_spec_clones="
+        ++ int_dec_str(cap),
+};
+
+/// Constructs a structured [PeSpecSkipRecord] ready for `OptFallback` ledger ingestion.
+make_pe_skip_record(
+    callee: FuncId,
+    span: Span,
+    body_node_count: int,
+    clone_count: int,
+    module_cloned_nodes: int,
+    reason: PeSpecSkipReason,
+) -> PeSpecSkipRecord = PeSpecSkipRecord(
+    callee:,
+    caller_span_start: span.start.raw,
+    caller_span_end: span.end.raw,
+    body_node_count:,
+    clone_count:,
+    module_cloned_nodes:,
+    reason:,
+    loss_tag: pe_skip_reason_loss_tag(reason),
+    pass_name: "stage_mix_pe",
+    detail: pe_skip_reason_detail(reason),
+);
+
+/// Returns `true` when [args] or [seeds] explicitly request structural `S0` specialization (closure, refined
+/// value, compile-time const map, or explicit `S0` static parameter seed).
+args_have_structural_spec_seed(
+    callee: FuncId,
+    args: [SpecArg],
+    seeds: BtaSeeds,
+    has_const_map_arg: bool,
+) -> bool {
+    if has_const_map_arg { true } else {
+        loop idx {
+            initial .hit = false;
+            while idx < args.len && !hit;
+            hit' = match args[idx] {
+                #closureArg(_) -> true,
+                #refinedArg(_) -> true,
+                #constArg(_) -> seeds.static_params.contains((callee, idx)),
+                #dynamicArg -> false,
+            };
+        }.hit
+    }
+}
+
+/// Returns `true` when [args] contains at least one `#constArg(_)` and zero closure/refined arguments.
+args_only_trivial_scalars(args: [SpecArg]) -> bool {
+    res = loop idx {
+        initial .has_const = false;
+        initial .has_non_scalar = false;
+        while idx < args.len && !has_non_scalar;
+        (has_const', has_non_scalar') = match args[idx] {
+            #constArg(_) -> (true, has_non_scalar),
+            #dynamicArg -> (has_const, has_non_scalar),
+            #closureArg(_) -> (has_const, true),
+            #refinedArg(_) -> (has_const, true),
+        };
+    };
+    res.has_const && !res.has_non_scalar
+}
+
+/// Returns `true` when [op] performs a runtime tag or type-dispatch inspection.
+local is_type_dispatch_prim(op: PrimOp) -> bool = match op {
+    #atomTag -> true,
+    #isAnyAtom -> true,
+    _ -> false,
+};
+
+/// Marks every value in [vals] as present in [table].
+local mark_vals(table: Map(int, bool), vals: [ValueId]) -> Map(int, bool) {
+    loop i {
+        initial .m = table;
+        while i < vals.len;
+        m*.set(vals[i], true);
+    }.m
+}
+
+/// Appends region IDs from [items] onto [work0].
+local push_regions_work(work0: [RegionId], items: [RegionId]) -> [RegionId] {
+    loop i {
+        initial .w = work0;
+        while i < items.len;
+        w*.push(items[i]);
+    }.w
+}
+
+/// Propagates `param_static` / `const_vals` across forwarded `#gamma` branch parameters (`inputs[1 + j]`).
+local propagate_gamma_branch_params(
+    src: ZirModule,
+    branches: [RegionId],
+    ins: [ValueId],
+    ps0: Map(int, bool),
+    cv0: Map(int, bool),
+) -> (Map(int, bool), Map(int, bool)) {
+    res = loop bi {
+        initial .ps = ps0;
+        initial .cv = cv0;
+        while bi < branches.len;
+        rid = branches[bi];
+        if rid >= 0 && rid < src.regions.len {
+            bparams = src.regions[rid].params;
+            st = loop j {
+                initial .p = ps;
+                initial .c = cv;
+                while j < bparams.len && j + 1 < ins.len;
+                src_v = ins[j + 1];
+                dst_p = bparams[j];
+                if p.contains(src_v) {
+                    p*.set(dst_p, true);
+                } else if c.contains(src_v) {
+                    c*.set(dst_p, true);
+                };
+            };
+            ps' = st.p;
+            cv' = st.c;
+        };
+    };
+    (res.ps, res.cv)
+}
+
+/// Analyzes one node during `spec_eliminates_control_or_dispatch`, returning
+/// `(eliminated, next_ps, next_cv, next_work)`.
+local step_dispatch_node(
+    src: ZirModule,
+    nid: int,
+    ps: Map(int, bool),
+    cv: Map(int, bool),
+    work: [RegionId],
+) -> (bool, Map(int, bool), Map(int, bool), [RegionId]) = match src.nodes[nid] {
+    #outOfBounds -> (false, ps, cv, work),
+    nd -> {
+        ins: [ValueId] = match zir_node_inputs(src, nid) { #none -> [], #some(xs) -> xs };
+        outs: [ValueId] = match zir_node_outputs(src, nid) { #none -> [], #some(xs) -> xs };
+        match nd.kind {
+            #constVal(_) -> (false, ps, mark_vals(cv, outs), work),
+            #prim(op) -> {
+                chk = loop i {
+                    initial .all_known = ins.len > 0;
+                    initial .any_param = false;
+                    while i < ins.len;
+                    v = ins[i];
+                    in_p = ps.contains(v);
+                    in_c = cv.contains(v);
+                    if in_p {
+                        any_param' = true;
+                    };
+                    if !in_p && !in_c {
+                        all_known' = false;
+                    };
+                };
+                if chk.any_param && is_type_dispatch_prim(op) { (true, ps, cv, work) } else if chk.all_known
+                    && chk.any_param { (false, mark_vals(ps, outs), cv, work) } else if chk.all_known {
+                    (false, ps, mark_vals(cv, outs), work)
+                } else { (false, ps, cv, work) }
+            },
+            #gamma(branches) -> {
+                pred_hit = ins.len > 0 && ps.contains(ins[0]);
+                bs: [RegionId] = match zir_region_pool_slice(src, branches) { #none -> [], #some(xs) -> xs };
+                (ps1, cv1) = propagate_gamma_branch_params(src, bs, ins, ps, cv);
+                (pred_hit, ps1, cv1, push_regions_work(work, bs))
+            },
+            #parBool(_, _, branches) -> {
+                pred_hit = ins.len > 0 && ps.contains(ins[0]);
+                bs: [RegionId] = match zir_region_pool_slice(src, branches) { #none -> [], #some(xs) -> xs };
+                (pred_hit, ps, cv, push_regions_work(work, bs))
+            },
+            #parFork(_, _, _, branches) -> {
+                pred_hit = ins.len > 0 && ps.contains(ins[0]);
+                bs: [RegionId] = match zir_region_pool_slice(src, branches) { #none -> [], #some(xs) -> xs };
+                (pred_hit, ps, cv, push_regions_work(work, bs))
+            },
+            #apply(#indirect) -> (ins.len > 0 && ps.contains(ins[0]), ps, cv, work),
+            #theta(body) -> (false, ps, cv, work.push(body)),
+            #elseHandle(body, arms, default_arm) -> {
+                arm_list: [ElseArm] = match zir_else_arms(src, arms) { #none -> [], #some(xs) -> xs };
+                w1 = loop ai {
+                    initial .wa = work.push(body);
+                    while ai < arm_list.len;
+                    wa*.push(arm_list[ai].handler);
+                }.wa;
+                w2 = match default_arm { #none -> w1, #some(dr) -> w1.push(dr) };
+                (false, ps, cv, w2)
+            },
+            #lambda(body, _, _) -> (false, ps, cv, work.push(body)),
+            _ -> (false, ps, cv, work),
+        }
+    },
+};
+
+/// Returns `true` when specializing [callee] with [args] eliminates a static branch (`#gamma`/`#parBool`/
+/// `#parFork`), indirect closure call (`#apply(#indirect)`), or tag/type dispatch (`#atomTag`/`#isAnyAtom`).
+///
+/// Runs iteratively in `O(V + E)` time and distinguishes static-argument-derived values from hardcoded
+/// function constants so unrelated constant conditions do not trigger false positives.
+spec_eliminates_control_or_dispatch(src: ZirModule, callee: FuncId, args: [SpecArg]) -> bool {
+    match src.funcs[callee] {
+        #outOfBounds -> false,
+        fdef -> if fdef.body < 0 || fdef.body >= src.regions.len { false } else {
+            root_params = src.regions[fdef.body].params;
+            ps0 = loop idx {
+                initial .m: Map(int, bool) = Map();
+                while idx < root_params.len && idx < args.len;
+                if !spec_arg_is_dynamic(args[idx]) {
+                    m*.set(root_params[idx], true);
+                };
+            }.m;
+            if ps0.len == 0 { false } else {
+                loop {
+                    initial .work: [RegionId] = [fdef.body];
+                    initial .ps = ps0;
+                    initial .cv: Map(int, bool) = Map();
+                    initial .hit = false;
+                    while work.len > 0 && !hit;
+                    (w_rest, rid) = work.pop();
+                    if rid < 0 || rid >= src.regions.len {
+                        work' = w_rest;
+                    } else {
+                        reg = src.regions[rid];
+                        st = loop ni {
+                            initial .h = false;
+                            initial .p = ps;
+                            initial .c = cv;
+                            initial .w = w_rest;
+                            while ni < reg.nodes.len && !h;
+                            nid = get_int_or(reg.nodes, ni, -1);
+                            (h', p', c', w') = step_dispatch_node(src, nid, p, c, w);
+                        };
+                        hit' = st.h;
+                        ps' = st.p;
+                        cv' = st.c;
+                        work' = st.w;
+                    };
+                }.hit
+            }
+        },
+    }
+}
+
+/// Evaluates the deterministic PE specialization cost gate before spawning a callee clone.
+///
+/// Returns `(updated_gate, decision, body_node_count)`.
+evaluate_pe_spec_cost_gate(
+    gate: SpecFanoutGate,
+    src: ZirModule,
+    callee: FuncId,
+    args: [SpecArg],
+    seeds: BtaSeeds,
+    has_const_map_arg: bool,
+    clone_count: int,
+    max_spec_clones: int,
+) -> (SpecFanoutGate, PeSpecDecision, int) {
+    (g1, src_m) = fanout_gate_source_metrics(gate, src, callee);
+    body_nodes = src_m.nodes;
+    if clone_count >= max_spec_clones {
+        (g1, #skip(#maxSpecClonesReached(clone_count, max_spec_clones)), body_nodes)
+    } else {
+        is_exempt = args_have_structural_spec_seed(callee, args, seeds, has_const_map_arg)
+            || spec_eliminates_control_or_dispatch(src, callee, args);
+        if is_exempt { (g1, #allow, body_nodes) } else if body_nodes > max_trivial_scalar_spec_nodes()
+            && args_only_trivial_scalars(args) {
+            (g1, #skip(#largeBodyTrivialScalar(body_nodes, max_trivial_scalar_spec_nodes())), body_nodes)
+        } else {
+            projected_cost = sat_mul_u64(body_nodes, clone_count + 1);
+            if projected_cost > max_pe_clone_cost() {
+                (
+                    g1,
+                    #skip(
+                        #calleeCloneCostExceeded(
+                            body_nodes,
+                            clone_count,
+                            projected_cost,
+                            max_pe_clone_cost(),
+                        ),
+                    ),
+                    body_nodes,
+                )
+            } else if g1.module_cloned_nodes + body_nodes > max_module_pe_cloned_nodes() {
+                (
+                    g1,
+                    #skip(
+                        #moduleCloneBudgetExceeded(
+                            g1.module_cloned_nodes,
+                            body_nodes,
+                            max_module_pe_cloned_nodes(),
+                        ),
+                    ),
+                    body_nodes,
+                )
+            } else {
+                always_allowed = is_always_allowed_spec(callee, src_m, args, seeds, has_const_map_arg);
+                smask = static_param_mask(args);
+                if fanout_gate_should_skip_prespawn(g1, callee, smask, always_allowed) {
+                    low = get_int_or(g1.low_yield_clones, callee, 0);
+                    (g1, #skip(#lowYieldFanoutExhausted(low, max_low_yield_clones())), body_nodes)
+                } else { (g1, #allow, body_nodes) }
+            }
+        }
+    }
+}

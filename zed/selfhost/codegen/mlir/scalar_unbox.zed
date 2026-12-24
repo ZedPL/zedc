@@ -1,0 +1,283 @@
+//! Static scalar type inference and unboxed MLIR (`i64`, `f64`, `i1`) emission pass.
+//!
+//! Replaces uniform `vector<2xi64>` boxing with native `arith.*` and `cf.cond_br` instructions whenever
+//! operands are statically proven unboxed `i64`, `f64`, or `i1` (`bool`), while failing closed to boxed
+//! `vector<2xi64>` and `@z_*` runtime calls on mixed, dynamic, or aggregate values.
+
+import codegen.mlir.primitive.{MlirArg, MlirFunction, MlirInst};
+import codegen.s2_core.bits.{int_str};
+import ds.id.{fill_ints, set_int};
+
+/// Static scalar lattice tags (`#unknown < {#i64, #f64, #bool} < #boxed`).
+local SCALAR_TY = { #unknown <-> 0, #i64 <-> 1, #f64 <-> 2, #bool <-> 3, #boxed <-> 4 };
+
+/// Tagged-word discriminants matching `emit_mlir.zed` (`0=int`, `1=bool`, `2=f64`).
+local WORD_TAG = { #int <-> 0, #bool <-> 1, #f64 <-> 2 };
+
+/// Maximum fixpoint refinement passes over a function's instruction stream.
+local UNBOX_CFG = { #maxExtraPasses -> 2 };
+
+/// Returns the static scalar lattice tag for `#unknown` (`0`), `#i64` (`1`), `#f64` (`2`), `#bool` (`3`), or
+/// `#boxed` (`4`).
+scalar_ty_tag(k: #unknown | #i64 | #f64 | #bool | #boxed) -> int = SCALAR_TY[k];
+
+/// Joins two static scalar lattice elements; distinct concrete types fail closed to `#boxed`.
+local join_scalar_ty(a: int, b: int) -> int {
+    if a == SCALAR_TY[#unknown] { b } else if b == SCALAR_TY[#unknown] { a } else if a == b { a } else {
+        SCALAR_TY[#boxed]
+    }
+}
+
+/// Maps a tagged `#word(tag, _)` literal to its static scalar lattice tag.
+local word_tag_to_scalar(tag: int) -> int {
+    if tag == WORD_TAG[#int] { SCALAR_TY[#i64] } else if tag == WORD_TAG[#bool] {
+        SCALAR_TY[#bool]
+    } else if tag == WORD_TAG[#f64] { SCALAR_TY[#f64] } else { SCALAR_TY[#boxed] }
+}
+
+/// Reads the current inferred scalar lattice tag for [arg] under [tys].
+scalar_arg_ty(tys: [int], arg: MlirArg) -> int = match arg {
+    #word(tag, _) -> word_tag_to_scalar(tag),
+    #reg(r) -> tys[r] else #outOfBounds -> @sentinel SCALAR_TY[#boxed],
+};
+
+/// Returns the native MLIR type spelling for scalar lattice tag [ty].
+scalar_mlir_ty(ty: int) -> Utf8String {
+    if ty == SCALAR_TY[#i64] { "i64" } else if ty == SCALAR_TY[#f64] { "f64" } else if ty
+        == SCALAR_TY[#bool] { "i1" } else { "vector<2xi64>" }
+}
+
+/// Returns the unboxed result scalar type for `#eval(d, name, args)` when all operands are statically proven
+/// unboxed and supported natively, or `#boxed` otherwise.
+scalar_eval_result_ty(tys: [int], name: Utf8String, args: [MlirArg]) -> int {
+    if args.len == 2 {
+        t0 = scalar_arg_ty(tys, args[0]);
+        t1 = scalar_arg_ty(tys, args[1]);
+        if t0 == SCALAR_TY[#f64] && t1 == SCALAR_TY[#f64] {
+            if name == "add" || name == "sub" || name == "mul" || name == "div" {
+                SCALAR_TY[#f64]
+            } else if name == "lt"
+                || name == "le"
+                || name == "gt"
+                || name == "ge"
+                || name == "eq"
+                || name == "ne" { SCALAR_TY[#bool] } else { SCALAR_TY[#boxed] }
+        } else if t0 == SCALAR_TY[#i64] && t1 == SCALAR_TY[#i64] {
+            if name == "add" || name == "sub" || name == "mul" { SCALAR_TY[#i64] } else if name == "lt"
+                || name == "le"
+                || name == "gt"
+                || name == "ge"
+                || name == "eq"
+                || name == "ne" { SCALAR_TY[#bool] } else { SCALAR_TY[#boxed] }
+        } else if t0 == SCALAR_TY[#bool] && t1 == SCALAR_TY[#bool] {
+            if name == "and" || name == "or" || name == "xor" || name == "eq" || name == "ne" {
+                SCALAR_TY[#bool]
+            } else { SCALAR_TY[#boxed] }
+        } else { SCALAR_TY[#boxed] }
+    } else if args.len == 1 {
+        t0 = scalar_arg_ty(tys, args[0]);
+        if name == "neg" && (t0 == SCALAR_TY[#f64] || t0 == SCALAR_TY[#i64]) { t0 } else if name == "not"
+            && t0 == SCALAR_TY[#bool] { SCALAR_TY[#bool] } else if name == "as64" && t0 == SCALAR_TY[#i64] {
+            SCALAR_TY[#f64]
+        } else { SCALAR_TY[#boxed] }
+    } else { SCALAR_TY[#boxed] }
+}
+
+/// Runs one monotone fixpoint pass over `f.ops` updating slot scalar types.
+local infer_one_pass(ops: [MlirInst], tys: [int]) -> ([int], bool) {
+    st = loop i {
+        initial .cur = tys;
+        initial .changed = false;
+        while i < ops.len;
+        (dst, next_ty) = match ops[i] {
+            #copy(r, a) -> (r, scalar_arg_ty(cur, a)),
+            #eval(r, name, args) -> (r, scalar_eval_result_ty(cur, name, args)),
+            #call(r, _, _) -> (r, SCALAR_TY[#boxed]),
+            #fork(r, _, _, _) -> (r, SCALAR_TY[#boxed]),
+            #trace(r, _) -> (r, SCALAR_TY[#boxed]),
+            _ -> (-1, SCALAR_TY[#unknown]),
+        };
+        if dst >= 0 && dst < cur.len {
+            old_ty = cur[dst];
+            joined = join_scalar_ty(old_ty, next_ty);
+            if joined != old_ty {
+                cur' = set_int(cur, dst, joined);
+                changed' = true;
+            };
+        };
+    };
+    (st.cur, st.changed)
+}
+
+/// Infers static scalar types for every slot `0..f.slots` in [f]. Function parameters and any unresolved or
+/// mixed-type slots fail closed to `#boxed`.
+infer_slot_types(f: MlirFunction) -> [int] {
+    init0 = fill_ints(f.slots, SCALAR_TY[#unknown]);
+    init1 = loop i {
+        initial .cur = init0;
+        while i < f.params.len;
+        p = f.params[i];
+        cur' = if p >= 0 && p < cur.len then set_int(cur, p, SCALAR_TY[#boxed]) else cur;
+    }.cur;
+    max_iters = f.slots + UNBOX_CFG[#maxExtraPasses];
+    solved = loop iter {
+        initial .cur = init1;
+        initial .active = true;
+        while iter < max_iters && active;
+        (next_tys, chg) = infer_one_pass(f.ops, cur);
+        cur' = next_tys;
+        active' = chg;
+    }.cur;
+    loop i {
+        initial .cur = solved;
+        while i < cur.len;
+        cur' = if cur[i] == SCALAR_TY[#unknown] then set_int(cur, i, SCALAR_TY[#boxed]) else cur;
+    }.cur
+}
+
+/// Emits an unboxed operand load/constant matching [want_ty] (`#i64`, `#f64`, or `#bool`).
+emit_unboxed_arg(out: Utf8String, n: int, a: MlirArg, want_ty: int) -> (Utf8String, int, Utf8String) {
+    v = "%t" ++ int_str(n);
+    ty_s = scalar_mlir_ty(want_ty);
+    match a {
+        #reg(i) -> (
+            out ++ v ++ " = memref.load %s" ++ int_str(i) ++ "[] : memref<" ++ ty_s ++ ">\n",
+            n + 1,
+            v,
+        ),
+        #word(_, bits) -> if want_ty == SCALAR_TY[#f64] {
+            vb = "%t" ++ int_str(n) ++ "_bits";
+            l1 = vb ++ " = arith.constant " ++ int_str(bits) ++ " : i64\n";
+            l2 = v ++ " = arith.bitcast " ++ vb ++ " : i64 to f64\n";
+            (out ++ l1 ++ l2, n + 1, v)
+        } else if want_ty == SCALAR_TY[#bool] {
+            b_lit = if bits != 0 then "true" else "false";
+            (out ++ v ++ " = arith.constant " ++ b_lit ++ " : i1\n", n + 1, v)
+        } else { (out ++ v ++ " = arith.constant " ++ int_str(bits) ++ " : i64\n", n + 1, v) },
+    }
+}
+
+/// Boxes an unboxed SSA value [val] of scalar type [src_ty] into a `vector<2xi64>` carrier.
+emit_box_value(out: Utf8String, n: int, val: Utf8String, src_ty: int) -> (Utf8String, int, Utf8String) {
+    if src_ty == SCALAR_TY[#boxed] { (out, n, val) } else {
+        (o1, n1, bits_v, tag) = if src_ty == SCALAR_TY[#f64] {
+            vb = "%t" ++ int_str(n);
+            (out ++ vb ++ " = arith.bitcast " ++ val ++ " : f64 to i64\n", n + 1, vb, WORD_TAG[#f64])
+        } else if src_ty == SCALAR_TY[#bool] {
+            vb = "%t" ++ int_str(n);
+            (out ++ vb ++ " = arith.extui " ++ val ++ " : i1 to i64\n", n + 1, vb, WORD_TAG[#bool])
+        } else { (out, n, val, WORD_TAG[#int]) };
+        v_base = "%t" ++ int_str(n1);
+        v_box = "%t" ++ int_str(n1 + 1);
+        l_base = v_base ++ " = arith.constant dense<[" ++ int_str(tag) ++ ", 0]> : vector<2xi64>\n";
+        l_ins = v_box ++ " = vector.insert " ++ bits_v ++ ", " ++ v_base ++ "[1] : i64 into vector<2xi64>\n";
+        (o1 ++ l_base ++ l_ins, n1 + 2, v_box)
+    }
+}
+
+/// Emits a `memref.store` saving [v] into slot `%s<i>` with its inferred scalar/boxed type [ty].
+emit_typed_save(out: Utf8String, i: int, v: Utf8String, ty: int) -> Utf8String {
+    out ++ "memref.store " ++ v ++ ", %s" ++ int_str(i) ++ "[] : memref<" ++ scalar_mlir_ty(ty) ++ ">\n"
+}
+
+/// Maps binary arithmetic/comparison/bitwise name to its native MLIR `arith.*` instruction string.
+local native_bin_op(name: Utf8String, op_ty: int, v0: Utf8String, v1: Utf8String) -> Utf8String {
+    if op_ty == SCALAR_TY[#f64] {
+        if name == "add" { "arith.addf " ++ v0 ++ ", " ++ v1 ++ " : f64" } else if name == "sub" {
+            "arith.subf " ++ v0 ++ ", " ++ v1 ++ " : f64"
+        } else if name == "mul" { "arith.mulf " ++ v0 ++ ", " ++ v1 ++ " : f64" } else if name == "div" {
+            "arith.divf " ++ v0 ++ ", " ++ v1 ++ " : f64"
+        } else {
+            pred = if name == "lt" { "olt" } else if name == "le" { "ole" } else if name == "gt" {
+                "ogt"
+            } else if name == "ge" { "oge" } else if name == "eq" { "oeq" } else { "one" };
+            "arith.cmpf " ++ pred ++ ", " ++ v0 ++ ", " ++ v1 ++ " : f64"
+        }
+    } else if op_ty == SCALAR_TY[#i64] {
+        if name == "add" { "arith.addi " ++ v0 ++ ", " ++ v1 ++ " : i64" } else if name == "sub" {
+            "arith.subi " ++ v0 ++ ", " ++ v1 ++ " : i64"
+        } else if name == "mul" { "arith.muli " ++ v0 ++ ", " ++ v1 ++ " : i64" } else {
+            pred = if name == "lt" { "slt" } else if name == "le" { "sle" } else if name == "gt" {
+                "sgt"
+            } else if name == "ge" { "sge" } else if name == "eq" { "eq" } else { "ne" };
+            "arith.cmpi " ++ pred ++ ", " ++ v0 ++ ", " ++ v1 ++ " : i64"
+        }
+    } else {
+        if name == "and" { "arith.andi " ++ v0 ++ ", " ++ v1 ++ " : i1" } else if name == "or" {
+            "arith.ori " ++ v0 ++ ", " ++ v1 ++ " : i1"
+        } else if name == "xor" { "arith.xori " ++ v0 ++ ", " ++ v1 ++ " : i1" } else if name == "eq" {
+            "arith.cmpi eq, " ++ v0 ++ ", " ++ v1 ++ " : i1"
+        } else { "arith.cmpi ne, " ++ v0 ++ ", " ++ v1 ++ " : i1" }
+    }
+}
+
+/// Attempts to emit `#eval(dst, name, args)` using native unboxed `arith.*` instructions. Returns `#none`
+/// when the op or any operand must fall back to boxed `@z_<name>`.
+try_emit_unboxed_eval(
+    out: Utf8String,
+    n: int,
+    tys: [int],
+    dst: int,
+    name: Utf8String,
+    args: [MlirArg],
+) -> #none | #some((Utf8String, int)) {
+    res_ty = scalar_eval_result_ty(tys, name, args);
+    dst_ty = tys[dst] else #outOfBounds -> @sentinel SCALAR_TY[#boxed];
+    if res_ty == SCALAR_TY[#boxed] { #none } else if args.len == 2 {
+        op_ty = scalar_arg_ty(tys, args[0]);
+        (o1, n1, v0) = emit_unboxed_arg(out, n, args[0], op_ty);
+        (o2, n2, v1) = emit_unboxed_arg(o1, n1, args[1], op_ty);
+        vr = "%t" ++ int_str(n2);
+        o3 = o2 ++ vr ++ " = " ++ native_bin_op(name, op_ty, v0, v1) ++ "\n";
+        (o4, n4, sv) = if dst_ty == SCALAR_TY[#boxed] { emit_box_value(o3, n2 + 1, vr, res_ty) } else {
+            (o3, n2 + 1, vr)
+        };
+        #some((emit_typed_save(o4, dst, sv, dst_ty), n4))
+    } else if args.len == 1 {
+        op_ty = scalar_arg_ty(tys, args[0]);
+        (o1, n1, v0) = emit_unboxed_arg(out, n, args[0], op_ty);
+        (o2, n2, vr) = if name == "neg" && op_ty == SCALAR_TY[#f64] {
+            v = "%t" ++ int_str(n1);
+            (o1 ++ v ++ " = arith.negf " ++ v0 ++ " : f64\n", n1 + 1, v)
+        } else if name == "neg" && op_ty == SCALAR_TY[#i64] {
+            vz = "%t" ++ int_str(n1);
+            v = "%t" ++ int_str(n1 + 1);
+            (
+                o1
+                    ++ vz
+                    ++ " = arith.constant 0 : i64\n"
+                    ++ v
+                    ++ " = arith.subi "
+                    ++ vz
+                    ++ ", "
+                    ++ v0
+                    ++ " : i64\n",
+                n1 + 2,
+                v,
+            )
+        } else if name == "not" && op_ty == SCALAR_TY[#bool] {
+            vt = "%t" ++ int_str(n1);
+            v = "%t" ++ int_str(n1 + 1);
+            (
+                o1
+                    ++ vt
+                    ++ " = arith.constant true : i1\n"
+                    ++ v
+                    ++ " = arith.xori "
+                    ++ v0
+                    ++ ", "
+                    ++ vt
+                    ++ " : i1\n",
+                n1 + 2,
+                v,
+            )
+        } else {
+            v = "%t" ++ int_str(n1);
+            (o1 ++ v ++ " = arith.sitofp " ++ v0 ++ " : i64 to f64\n", n1 + 1, v)
+        };
+        (o3, n3, sv) = if dst_ty == SCALAR_TY[#boxed] { emit_box_value(o2, n2, vr, res_ty) } else {
+            (o2, n2, vr)
+        };
+        #some((emit_typed_save(o3, dst, sv, dst_ty), n3))
+    } else { #none }
+}

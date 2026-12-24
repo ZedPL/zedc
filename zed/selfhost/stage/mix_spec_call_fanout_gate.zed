@@ -1,10 +1,11 @@
-//! Per-callee specialization fan-out budget and post-fold profitability gate for direct memoized partial
-//! evaluation (`zed/selfhost/stage/mix_spec_call_fanout_gate.zed`).
+//! Per-callee specialization fan-out budget, node-count x clone-count cost gate state, and post-fold
+//! profitability gate for direct memoized partial evaluation
+//! (`zed/selfhost/stage/mix_spec_call_fanout_gate.zed`).
 //!
 //! Prevents code-size bloat and I-cache thrashing when a large callee is called across many distinct constant
 //! arguments that fold few IR nodes, while preserving high-value specializations (small callees, explicit
-//! `S0` static seeds, closure/refined/const-map arguments, constant-folded bodies, `>= 25%` IR shrinkage, or
-//! eliminated branches/loops/calls/allocations).
+//! `S0` static seeds, closure/refined/const-map arguments, static branch/closure/type-dispatch elimination,
+//! constant-folded bodies, `>= 25%` IR shrinkage, or eliminated branches/loops/calls/allocations).
 //!
 //! Mirrors: crates/zed-stage/src/mix/spec_call/fanout_gate.rs 1-to-1 in pure `SyntaxMode::DotAssign`.
 
@@ -16,10 +17,14 @@ import zir.ir.{ZirModule, zir_else_arms, zir_region_pool_slice};
 import zir.ir_ids.{FuncId, RegionId};
 import zir.ir_ops.{ElseArm, PrimOp};
 
-/// Auto-total configuration map for fan-out thresholds, profitability ratios, and 64-bit FNV-1a constants.
+/// Auto-total configuration map for fan-out thresholds, PE clone cost budgets, profitability ratios, and
+/// 64-bit FNV-1a constants.
 local FG_CONST = {
     #largeCalleeMinNodes -> 12,
     #maxLowYieldClones -> 2,
+    #maxTrivialScalarSpecNodes -> 200,
+    #maxPeCloneCost -> 600,
+    #maxModulePeClonedNodes -> 4096,
     #fnvOffsetBasis -> 0xcbf2_9ce4_8422_2325,
     #fnvPrime -> 0x0100_0000_01b3,
     #u64Mask -> 0xffff_ffff_ffff_ffff,
@@ -39,6 +44,44 @@ large_callee_min_nodes() -> int = FG_CONST[#largeCalleeMinNodes];
 ///
 /// Mirrors `MAX_LOW_YIELD_CLONES`.
 max_low_yield_clones() -> int = FG_CONST[#maxLowYieldClones];
+
+/// Maximum callee body node count allowed for specializing trivial non-control scalar constants (`200`).
+max_trivial_scalar_spec_nodes() -> int = FG_CONST[#maxTrivialScalarSpecNodes];
+
+/// Maximum per-callee `body_node_count * (clone_count + 1)` PE specialization clone cost (`600`).
+max_pe_clone_cost() -> int = FG_CONST[#maxPeCloneCost];
+
+/// Maximum module-wide cumulative PE-cloned ZIR nodes permitted for non-exempt specializations (`4096`).
+max_module_pe_cloned_nodes() -> int = FG_CONST[#maxModulePeClonedNodes];
+
+/// Structured reason explaining why direct-call PE specialization was declined by the cost/fan-out gate.
+///
+/// Designed for clean lossless translation into `OptFallback` ledger entries.
+type PeSpecSkipReason = #largeBodyTrivialScalar(int, int)
+    | #calleeCloneCostExceeded(int, int, int, int)
+    | #moduleCloneBudgetExceeded(int, int, int)
+    | #lowYieldFanoutExhausted(int, int)
+    | #maxSpecClonesReached(int, int);
+
+/// Result of evaluating the prespawn PE specialization cost gate.
+type PeSpecDecision = #allow | #skip(PeSpecSkipReason);
+
+/// Structured skip telemetry record emitted when PE declines specializing a call site.
+///
+/// Mirrors the fields needed to emit an `OptFallback` ledger record (`loss_tag` is `"outgrown"` or
+/// `"unspecialized"`, `pass_name` is `"stage_mix_pe"`).
+struct PeSpecSkipRecord {
+    callee: FuncId,
+    caller_span_start: int,
+    caller_span_end: int,
+    body_node_count: int,
+    clone_count: int,
+    module_cloned_nodes: int,
+    reason: PeSpecSkipReason,
+    loss_tag: Utf8String,
+    pass_name: Utf8String,
+    detail: Utf8String,
+}
 
 /// Structural size and control/allocation counts of a function body region tree.
 ///
@@ -253,11 +296,13 @@ is_always_allowed_spec(
 /// Optional cached [BodyMetrics] slot inside [SpecFanoutGate].
 type OptBodyMetrics = #none | #some(BodyMetrics);
 
-/// Per-module specialization fan-out tracker mirroring `SpecFanoutGate`.
+/// Per-module specialization fan-out and PE clone-cost tracker mirroring `SpecFanoutGate`.
 struct SpecFanoutGate {
     src_metrics: [OptBodyMetrics],
     low_yield_clones: [int],
     low_yield_masks: Map((int, int), bool),
+    pe_clone_counts: [int],
+    module_cloned_nodes: int,
 }
 
 /// Creates an empty [SpecFanoutGate] sized for [func_count] source functions.
@@ -269,7 +314,13 @@ spec_fanout_gate_new(func_count: int) -> SpecFanoutGate {
         while i < func_count;
         out*.push(#none);
     }.out;
-    SpecFanoutGate(src_metrics: slots, low_yield_clones: fill_ints(func_count, 0), low_yield_masks: Map())
+    SpecFanoutGate(
+        src_metrics: slots,
+        low_yield_clones: fill_ints(func_count, 0),
+        low_yield_masks: Map(),
+        pe_clone_counts: fill_ints(func_count, 0),
+        module_cloned_nodes: 0,
+    )
 }
 
 /// Replaces `slots[idx]` with `#some(m)` when `idx` is in bounds with `RC=1` in-place reuse.
@@ -300,6 +351,32 @@ fanout_gate_source_metrics(gate: SpecFanoutGate, src: ZirModule, callee: FuncId)
         },
     }
 }
+
+/// Records one spawned PE specialization clone for [callee] of size [body_nodes], updating both per-callee
+/// `pe_clone_counts` and module-wide `module_cloned_nodes`.
+fanout_gate_record_clone(gate: SpecFanoutGate, callee: FuncId, body_nodes: int) -> SpecFanoutGate {
+    cc0 = gate.pe_clone_counts;
+    prev = get_int_or(cc0, callee, 0);
+    add_nodes = if body_nodes > 0 { body_nodes } else { 0 };
+    g_e = gate with { pe_clone_counts = [] };
+    g_e with {
+        pe_clone_counts = set_int(cc0, callee, prev + 1),
+        module_cloned_nodes = gate.module_cloned_nodes + add_nodes,
+    }
+}
+
+/// Returns `(updated_gate, body_node_count, clone_count)` tracked for [callee].
+fanout_gate_callee_cost_pair(gate: SpecFanoutGate, src: ZirModule, callee: FuncId) -> (
+    SpecFanoutGate,
+    int,
+    int,
+) {
+    (g1, src_m) = fanout_gate_source_metrics(gate, src, callee);
+    (g1, src_m.nodes, get_int_or(g1.pe_clone_counts, callee, 0))
+}
+
+/// Returns cumulative module-wide PE-cloned ZIR nodes recorded on [gate].
+fanout_gate_module_cloned_nodes(gate: SpecFanoutGate) -> int = gate.module_cloned_nodes;
 
 /// Returns `true` when [callee] has already exhausted its low-yield clone budget for [static_mask] and should
 /// fall back in `O(1)`.

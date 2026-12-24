@@ -1,0 +1,290 @@
+//! Direct-register scalar `f64` lowering, zero-materialization `xorpd`, direct `.rodata` `movsd`, and
+//! intra-block AVX2+FMA `fmul + fadd -> vfmadd213sd` contraction for `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Every emitted instruction is canonical and independently certified by
+//! `mop_verify.verify_machine_code`, and FMA contraction is fail-closed under `@cryptosafe` or non-AVX2+FMA.
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC, OP, REG, inst_rr, mk_inst};
+import ir.{IR, IrFunc, RegAllocPlan, TY, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2};
+import isa_tiers.{FEAT, isa_has_features};
+import lower_bigint.{BI_RELOC, is_checked_int_op};
+import lower_ops.{emit_const_gpr};
+import par_copy.{emit1, load_gpr, load_xmm, store_gpr, store_xmm};
+import x64_abi_consts.{ABI};
+
+/// Sentinel constants for direct FP lowering and FMA fusion plans.
+local FP_K = { #none -> -1, #one -> 1 };
+
+/// Intra-block `fmul + fadd -> vfmadd213sd` fusion plan for one `IrFunc`.
+///
+/// ## Fields
+/// - [skip_mul]: Per-instruction flag (`1` iff `IR_FMUL` at `i` is absorbed by a following `IR_FADD`).
+/// - [fused_mul]: Per-instruction partner `IR_FMUL` index for each fused `IR_FADD` (`-1` otherwise).
+/// - [fused_addend]: Per-instruction addend vreg `c` for each fused `IR_FADD` (`-1` otherwise).
+/// - [fused_count]: Total number of `fmul + fadd` pairs fused into `vfmadd213sd`.
+struct FmaFusionPlan { skip_mul: [int], fused_mul: [int], fused_addend: [int], fused_count: int }
+
+/// Returns `(buf, xmm_reg)` using vreg [v]'s resident XMM directly, else loading from spill into [tmp].
+local xmm_or_load(buf: [int], ra: RegAllocPlan, v: int, tmp: int) -> ([int], int) {
+    r = gi(ra.vreg_reg, v, FP_K[#none]);
+    if r >= 0 then (buf, r) else (load_xmm(buf, ra, v, tmp), tmp)
+}
+
+/// Returns `(buf, gpr_reg)` using vreg [v]'s resident GPR directly, else loading from spill into [tmp].
+local gpr_or_load(buf: [int], ra: RegAllocPlan, v: int, tmp: int) -> ([int], int) {
+    r = gi(ra.vreg_reg, v, FP_K[#none]);
+    if r >= 0 then (buf, r) else (load_gpr(buf, ra, v, tmp), tmp)
+}
+
+/// Increments `uses[v]` if [v] is a valid vreg index.
+local fp_bump_use(uses: [int], v: int) -> [int] = if v >= 0 && v < uses.len then si(
+    uses,
+    v,
+    gi(uses, v, 0) + 1,
+) else uses;
+
+/// Computes exact per-vreg SSA use counts across all operands, call arguments, and phi edges.
+local compute_use_counts(fn: IrFunc) -> [int] {
+    n = fn.ops.len;
+    none = FP_K[#none];
+    u1 = loop i {
+        initial .u = fill_ints(n, 0);
+        while i < n;
+        op = gi(fn.ops, i, none);
+        ua = if ir_uses_a0(op) then fp_bump_use(u, gi(fn.a0, i, none)) else u;
+        ub = if ir_uses_a1(op) then fp_bump_use(ua, gi(fn.a1, i, none)) else ua;
+        u' = if ir_uses_a2(op) then fp_bump_use(ub, gi(fn.a2, i, none)) else ub;
+    }.u;
+    u2 = loop k {
+        initial .u = u1;
+        while k < fn.call_args.len;
+        u' = fp_bump_use(u, gi(fn.call_args, k, none));
+    }.u;
+    loop k {
+        initial .u = u2;
+        while k < fn.phi_srcs.len;
+        u' = fp_bump_use(u, gi(fn.phi_srcs, k, none));
+    }.u
+}
+
+/// Returns `true` iff instruction [k] clobbers caller-saved XMM registers.
+local inst_clobbers_xmm(fn: IrFunc, k: int) -> bool {
+    op = gi(fn.ops, k, FP_K[#none]);
+    im = gi(fn.imm, k, 0);
+    inl_dup = op == IR[#call] && im == BI_RELOC[#ir_rc_dup_inline];
+    fma_c = op == IR[#fma] && !isa_has_features(fn.host_features, bitOr(FEAT[#avx], FEAT[#fma]));
+    bi_c = !fn.cryptosafe && im == BI_RELOC[#ir_int_checked] && is_checked_int_op(op);
+    ir_is_call(op) && !inl_dup || fma_c || bi_c
+}
+
+/// Returns `true` iff `loc(v)` is neither overwritten nor call-clobbered across instructions `(p, i)`.
+local operand_live_across(fn: IrFunc, ra: RegAllocPlan, p: int, i: int, v: int) -> bool {
+    rv = gi(ra.vreg_reg, v, FP_K[#none]);
+    sv = gi(ra.vreg_spill, v, FP_K[#none]);
+    loop k {
+        initial .ok = rv >= 0 || sv >= 0;
+        while ok && p + 1 + k < i;
+        idx = p + 1 + k;
+        rk = gi(ra.vreg_reg, idx, FP_K[#none]);
+        sk = gi(ra.vreg_spill, idx, FP_K[#none]);
+        is_f64 = gi(fn.types, idx, 0) == TY[#f64];
+        clob_reg = rv >= 0 && (is_f64 && rk == rv || inst_clobbers_xmm(fn, idx));
+        clob_sp = sv >= 0 && sk == sv;
+        if clob_reg || clob_sp {
+            ok' = false;
+        };
+    }.ok
+}
+
+/// Computes an intra-block `fmul + fadd -> vfmadd213sd` fusion plan when AVX2+FMA is enabled.
+///
+/// Fails closed (returns an empty plan) when `!enable_opt`, `fn.cryptosafe`, or `host_features` lacks
+/// `AVX + AVX2 + FMA`.
+analyze_fma_fusion(fn: IrFunc, vblk: [int], ra: RegAllocPlan, enable_opt: bool) -> FmaFusionPlan {
+    n = fn.ops.len;
+    none = FP_K[#none];
+    req_fma = bitOr(FEAT[#avx2], bitOr(FEAT[#avx], FEAT[#fma]));
+    if !enable_opt || fn.cryptosafe || !isa_has_features(fn.host_features, req_fma) {
+        FmaFusionPlan(
+            skip_mul: fill_ints(n, 0),
+            fused_mul: fill_ints(n, none),
+            fused_addend: fill_ints(n, none),
+            fused_count: 0,
+        )
+    } else {
+        uses = compute_use_counts(fn);
+        st = loop i {
+            initial .sm = fill_ints(n, 0);
+            initial .fm = fill_ints(n, none);
+            initial .fa = fill_ints(n, none);
+            initial .cnt = 0;
+            while i < n;
+            if gi(fn.ops, i, none) == IR[#fadd] {
+                u0 = gi(fn.a0, i, none);
+                u1 = gi(fn.a1, i, none);
+                bi = gi(vblk, i, none);
+                c0 = u0 >= 0
+                    && u0 < i
+                    && u0 != u1
+                    && gi(fn.ops, u0, none) == IR[#fmul]
+                    && gi(vblk, u0, none) == bi
+                    && gi(uses, u0, 0) == FP_K[#one]
+                    && gi(sm, u0, 0) == 0;
+                c1 = !c0
+                    && u1 >= 0
+                    && u1 < i
+                    && u0 != u1
+                    && gi(fn.ops, u1, none) == IR[#fmul]
+                    && gi(vblk, u1, none) == bi
+                    && gi(uses, u1, 0) == FP_K[#one]
+                    && gi(sm, u1, 0) == 0;
+                p = if c0 then u0 else if c1 then u1 else none;
+                addend = if c0 then u1 else u0;
+                if p >= 0 {
+                    ma = gi(fn.a0, p, none);
+                    mb = gi(fn.a1, p, none);
+                    if operand_live_across(fn, ra, p, i, ma) && operand_live_across(fn, ra, p, i, mb) {
+                        sm' = si(sm, p, FP_K[#one]);
+                        fm' = si(fm, i, p);
+                        fa' = si(fa, i, addend);
+                        cnt' = cnt + FP_K[#one];
+                    };
+                };
+            };
+        };
+        FmaFusionPlan(skip_mul: st.sm, fused_mul: st.fm, fused_addend: st.fa, fused_count: st.cnt)
+    }
+}
+
+/// Emits `IR_CONST_F64` directly into vreg [i]'s XMM register (`xorpd rd, rd` for `+0.0`).
+fast_emit_const_f64(buf: [int], ra: RegAllocPlan, i: int, bits: int) -> [int] {
+    rd = gi(ra.vreg_reg, i, FP_K[#none]);
+    if rd >= 0 {
+        if bits == 0 { emit1(buf, inst_rr(OP[#xorpd], rd, rd)) } else {
+            emit1(emit_const_gpr(buf, REG[#r10], bits), inst_rr(OP[#movq_xmm_gpr], rd, REG[#r10]))
+        }
+    } else if bits == 0 {
+        b1 = emit1(buf, inst_rr(OP[#xorpd], ABI[#xmm_scratch0], ABI[#xmm_scratch0]));
+        store_xmm(b1, ra, i, ABI[#xmm_scratch0])
+    } else {
+        b1 = emit1(
+            emit_const_gpr(buf, REG[#r10], bits),
+            inst_rr(OP[#movq_xmm_gpr], ABI[#xmm_scratch0], REG[#r10]),
+        );
+        store_xmm(b1, ra, i, ABI[#xmm_scratch0])
+    }
+}
+
+/// Emits direct-register hardware `vfmadd213sd` for `u0 * u1 + u2` into vreg [i].
+fast_lower_vfmadd213sd(buf: [int], ra: RegAllocPlan, i: int, u0: int, u1: int, u2: int) -> [int] {
+    rd = gi(ra.vreg_reg, i, FP_K[#none]);
+    r0 = gi(ra.vreg_reg, u0, FP_K[#none]);
+    r1 = gi(ra.vreg_reg, u1, FP_K[#none]);
+    r2 = gi(ra.vreg_reg, u2, FP_K[#none]);
+    if rd >= 0 && rd != r1 && rd != r2 {
+        b0 = if rd == r0 then buf else load_xmm(buf, ra, u0, rd);
+        (b1, s1) = xmm_or_load(b0, ra, u1, ABI[#xmm_scratch0]);
+        (b2, s2) = xmm_or_load(b1, ra, u2, ABI[#xmm_scratch1]);
+        emit1(b2, mk_inst(OP[#vfmadd213sd], rd, s1, s2, 0, 0, 0, 0))
+    } else if rd >= 0 && rd == r1 && rd != r2 {
+        (b0, s0) = xmm_or_load(buf, ra, u0, ABI[#xmm_scratch0]);
+        (b1, s2) = xmm_or_load(b0, ra, u2, ABI[#xmm_scratch1]);
+        emit1(b1, mk_inst(OP[#vfmadd213sd], rd, s0, s2, 0, 0, 0, 0))
+    } else {
+        b0 = load_xmm(buf, ra, u0, ABI[#xmm_scratch_fma]);
+        (b1, s1) = xmm_or_load(b0, ra, u1, ABI[#xmm_scratch0]);
+        (b2, s2) = xmm_or_load(b1, ra, u2, ABI[#xmm_scratch1]);
+        b3 = emit1(b2, mk_inst(OP[#vfmadd213sd], ABI[#xmm_scratch_fma], s1, s2, 0, 0, 0, 0));
+        store_xmm(b3, ra, i, ABI[#xmm_scratch_fma])
+    }
+}
+
+/// Emits direct-register NaN-safe scalar `f64` comparison (`ucomisd` + `setcc`/`movzx`).
+local fast_lower_fcmp(buf: [int], ra: RegAllocPlan, i: int, u0: int, u1: int, cc: int) -> [int] {
+    (b0, s0) = xmm_or_load(buf, ra, u0, ABI[#xmm_scratch0]);
+    (b1, s1) = xmm_or_load(b0, ra, u1, ABI[#xmm_scratch1]);
+    rd = gi(ra.vreg_reg, i, FP_K[#none]);
+    dst = if rd >= 0 then rd else REG[#rax];
+    if cc == CC[#l] || cc == CC[#b] || cc == CC[#le] || cc == CC[#be] {
+        fc = if cc == CC[#l] || cc == CC[#b] then CC[#a] else CC[#ae];
+        b2 = emit1(b1, inst_rr(OP[#ucomisd], s1, s0));
+        b2a = emit1(b2, mk_inst(OP[#setcc], dst, 0, 0, 0, fc, 0, 0));
+        b3 = emit1(b2a, inst_rr(OP[#movzx_r64_r8], dst, dst));
+        if rd >= 0 then b3 else store_gpr(b3, ra, i, REG[#rax])
+    } else if cc == CC[#g] || cc == CC[#a] || cc == CC[#ge] || cc == CC[#ae] {
+        fc = if cc == CC[#g] || cc == CC[#a] then CC[#a] else CC[#ae];
+        b2 = emit1(b1, inst_rr(OP[#ucomisd], s0, s1));
+        b2a = emit1(b2, mk_inst(OP[#setcc], dst, 0, 0, 0, fc, 0, 0));
+        b3 = emit1(b2a, inst_rr(OP[#movzx_r64_r8], dst, dst));
+        if rd >= 0 then b3 else store_gpr(b3, ra, i, REG[#rax])
+    } else if cc == CC[#p] || cc == CC[#np] {
+        b2 = emit1(b1, inst_rr(OP[#ucomisd], s0, s1));
+        b2a = emit1(b2, mk_inst(OP[#setcc], dst, 0, 0, 0, cc, 0, 0));
+        b3 = emit1(b2a, inst_rr(OP[#movzx_r64_r8], dst, dst));
+        if rd >= 0 then b3 else store_gpr(b3, ra, i, REG[#rax])
+    } else {
+        c_p = if cc == CC[#e] then CC[#np] else CC[#p];
+        c_z = if cc == CC[#e] then CC[#e] else CC[#ne];
+        comb = if cc == CC[#e] then OP[#and_rr] else OP[#or_rr];
+        b2 = emit1(b1, inst_rr(OP[#ucomisd], s0, s1));
+        b3 = emit1(
+            emit1(b2, mk_inst(OP[#setcc], REG[#rax], 0, 0, 0, c_p, 0, 0)),
+            mk_inst(OP[#setcc], REG[#rcx], 0, 0, 0, c_z, 0, 0),
+        );
+        b4 = emit1(
+            emit1(b3, inst_rr(OP[#movzx_r64_r8], REG[#rax], REG[#rax])),
+            inst_rr(OP[#movzx_r64_r8], REG[#rcx], REG[#rcx]),
+        );
+        store_gpr(emit1(b4, inst_rr(comb, REG[#rax], REG[#rcx])), ra, i, REG[#rax])
+    }
+}
+
+/// Direct-register lowering for scalar `f64` ALU, `fsqrt`, `i2f`, `f2i`, `fcmp`, and hardware `fma`.
+fast_lower_f64_direct(
+    buf: [int],
+    ra: RegAllocPlan,
+    i: int,
+    op: int,
+    u0: int,
+    u1: int,
+    u2: int,
+) -> [int] {
+    rd = gi(ra.vreg_reg, i, FP_K[#none]);
+    if op == IR[#fsqrt] {
+        (b0, s0) = xmm_or_load(buf, ra, u0, ABI[#xmm_scratch0]);
+        if rd >= 0 { emit1(b0, inst_rr(OP[#sqrtsd], rd, s0)) } else {
+            store_xmm(emit1(b0, inst_rr(OP[#sqrtsd], ABI[#xmm_scratch0], s0)), ra, i, ABI[#xmm_scratch0])
+        }
+    } else if op == IR[#i2f] {
+        (b0, s0) = gpr_or_load(buf, ra, u0, REG[#r10]);
+        if rd >= 0 { emit1(b0, inst_rr(OP[#cvtsi2sd], rd, s0)) } else {
+            store_xmm(emit1(b0, inst_rr(OP[#cvtsi2sd], ABI[#xmm_scratch0], s0)), ra, i, ABI[#xmm_scratch0])
+        }
+    } else if op == IR[#f2i] {
+        (b0, s0) = xmm_or_load(buf, ra, u0, ABI[#xmm_scratch0]);
+        if rd >= 0 { emit1(b0, inst_rr(OP[#cvttsd2si], rd, s0)) } else {
+            store_gpr(emit1(b0, inst_rr(OP[#cvttsd2si], REG[#rax], s0)), ra, i, REG[#rax])
+        }
+    } else if op == IR[#fcmp] { fast_lower_fcmp(buf, ra, i, u0, u1, u2) } else if op == IR[#fma] {
+        fast_lower_vfmadd213sd(buf, ra, i, u0, u1, u2)
+    } else {
+        mop = if op == IR[#fadd] { OP[#addsd] } else if op == IR[#fsub] { OP[#subsd] } else if op
+            == IR[#fmul] { OP[#mulsd] } else { OP[#divsd] };
+        r0 = gi(ra.vreg_reg, u0, FP_K[#none]);
+        r1 = gi(ra.vreg_reg, u1, FP_K[#none]);
+        comm = op == IR[#fadd] || op == IR[#fmul];
+        if rd >= 0 && rd != r1 {
+            b0 = if rd == r0 then buf else load_xmm(buf, ra, u0, rd);
+            (b1, s1) = xmm_or_load(b0, ra, u1, ABI[#xmm_scratch1]);
+            emit1(b1, inst_rr(mop, rd, s1))
+        } else if rd >= 0 && rd == r1 && comm {
+            (b0, s0) = xmm_or_load(buf, ra, u0, ABI[#xmm_scratch0]);
+            emit1(b0, inst_rr(mop, rd, s0))
+        } else {
+            b0 = load_xmm(buf, ra, u0, ABI[#xmm_scratch0]);
+            (b1, s1) = xmm_or_load(b0, ra, u1, ABI[#xmm_scratch1]);
+            store_xmm(emit1(b1, inst_rr(mop, ABI[#xmm_scratch0], s1)), ra, i, ABI[#xmm_scratch0])
+        }
+    }
+}

@@ -1,0 +1,324 @@
+//! Pure-Zed unit tests for post-retirement optimizer blitz improvements across `opt.theta_licm`,
+//! `opt.bounds_elim`, `opt.loop_rc_hoist`, and `opt.loop_record_sroa`.
+//!
+//! Verifies shift LICM hoisting, dynamic-array `Theta`-guard bounds-check elimination, Perceus loop-invariant
+//! RC hoisting & `dup`/`drop` cancellation, zero-allocation `Vec3`/`Ray` `Theta` scalarization, and
+//! `@cryptosafe` fail-closed preservation.
+
+import intern.interner.{sym_id};
+import opt.ad_opt.builder.{
+    ad_builder_begin_function,
+    ad_builder_create_region,
+    ad_builder_emit_const,
+    ad_builder_emit_else_handle,
+    ad_builder_emit_prim,
+    ad_builder_emit_return,
+    ad_builder_emit_theta,
+    ad_builder_finish,
+    ad_builder_new,
+    ad_builder_set_entry,
+    ad_builder_set_region_results,
+};
+import opt.bounds_elim.{eliminate_bounds_checks};
+import opt.loop_rc_hoist.{cancel_node_dup_drop, hoist_theta_invariant_rc, rc_hoist_changed};
+import opt.loop_record_sroa.{RecordField, plan_theta_scalar_struct_sroa};
+import opt.theta_licm.{LicmCandidate, select_hoistable_ids, shift_is_proved_safe};
+import span.types.{span_synthetic};
+import zir.arr.{get_int};
+import zir.builder.{ParamSpec};
+import zir.facts.{
+    DomainSummary,
+    EdgeFact,
+    IntInterval,
+    domain_summary_from_interval,
+    edge_fact_typed,
+    edge_fact_with_domain,
+    int_interval_at_least,
+    int_interval_closed,
+};
+import num.float.{CanonF64};
+import zir.error.{ZirError};
+import zir.ir.{ZirModule};
+import zir.ir_ops.{ElseArm};
+import zir.rc_model.{
+    ModuleRcPlan,
+    NodeRcOps,
+    RegionRcPlan,
+    module_rc_plan_empty,
+    node_rc_ops_empty,
+    rc_plan_op_counts,
+};
+
+/// Builds a `ParamSpec` with explicit [fact].
+local pspec(fact: EdgeFact) -> ParamSpec = ParamSpec(name: #none, fact:);
+
+/// Verifies `theta_licm` shift hoisting (`[0, 63]` proved safe) and fail-closed bounds / `@cryptosafe`.
+test_theta_licm_shift_hoist_and_guards() -> bool {
+    dom_ok = domain_summary_from_interval(int_interval_closed(0, 63));
+    dom_hi = domain_summary_from_interval(int_interval_closed(0, 64));
+    dom_neg = domain_summary_from_interval(int_interval_closed(-1, 8));
+    c_shl = LicmCandidate(
+        node_id: 10,
+        op: #shl,
+        purity: #pure,
+        is_state: false,
+        all_inputs_invariant: true,
+        lhs_dom: #none,
+        rhs_dom: dom_ok,
+        first_input_ty: #int,
+    );
+    c_shr = LicmCandidate(
+        node_id: 11,
+        op: #shr,
+        purity: #pure,
+        is_state: false,
+        all_inputs_invariant: true,
+        lhs_dom: #none,
+        rhs_dom: dom_ok,
+        first_input_ty: #int,
+    );
+    c_oob = LicmCandidate(
+        node_id: 12,
+        op: #shl,
+        purity: #pure,
+        is_state: false,
+        all_inputs_invariant: true,
+        lhs_dom: #none,
+        rhs_dom: dom_hi,
+        first_input_ty: #int,
+    );
+    c_neg = LicmCandidate(
+        node_id: 13,
+        op: #shr,
+        purity: #pure,
+        is_state: false,
+        all_inputs_invariant: true,
+        lhs_dom: #none,
+        rhs_dom: dom_neg,
+        first_input_ty: #int,
+    );
+    ok_safe = shift_is_proved_safe(dom_ok)
+        && !shift_is_proved_safe(dom_hi)
+        && !shift_is_proved_safe(dom_neg)
+        && !shift_is_proved_safe(#none);
+    hoisted = select_hoistable_ids(false, [c_shl, c_shr, c_oob, c_neg]);
+    crypto_hoisted = select_hoistable_ids(true, [c_shl, c_shr]);
+    ok_safe && hoisted == [10, 11] && crypto_hoisted.len == 0
+}
+
+/// Builds a validated `ZirModule` with a `Theta` loop guarding `i < arrayLen(arr)` over a dynamic array.
+local build_dynamic_array_theta_guard_module(crypto: bool) -> ZirModule | #err(ZirError) {
+    sp = span_synthetic();
+    ef_i = edge_fact_typed(#int);
+    ef_b = edge_fact_typed(#bool);
+    ef_f = edge_fact_typed(#f64);
+    ef_a = edge_fact_typed(#array(#int));
+    ef_idx = edge_fact_with_domain(ef_i, domain_summary_from_interval(int_interval_at_least(0)));
+    fn0 = ad_builder_begin_function(ad_builder_new(), sym_id(1), [pspec(ef_a), pspec(ef_idx)], true, sp);
+    arr_v = get_int(fn0.params, 0, 0);
+    idx_v = get_int(fn0.params, 1, 0);
+
+    // Theta body region with params (arr, idx) and guard `lt(idx, arrayLen(arr))`.
+    tb = ad_builder_create_region(fn0.builder, #thetaBody, [pspec(ef_a), pspec(ef_idx)]);
+    t_arr = get_int(tb.params, 0, 0);
+    t_idx = get_int(tb.params, 1, 0);
+    alen = ad_builder_emit_prim(tb.builder, tb.region_id, #arrayLen, [t_arr], ef_i, sp);
+    cond = ad_builder_emit_prim(alen.builder, tb.region_id, #lt, [t_idx, alen.val], ef_b, sp);
+
+    // ElseHandle wrapping arrayGet(t_arr, t_idx) + castToF64.
+    eb = ad_builder_create_region(cond.builder, #elseBody, [pspec(ef_a), pspec(ef_idx)]);
+    bp_a = get_int(eb.params, 0, 0);
+    bp_i = get_int(eb.params, 1, 0);
+    ag = ad_builder_emit_prim(eb.builder, eb.region_id, #arrayGet, [bp_a, bp_i], ef_i, sp);
+    cf = ad_builder_emit_prim(ag.builder, eb.region_id, #castToF64, [ag.val], ef_f, sp);
+    b1 = ad_builder_set_region_results(cf.builder, eb.region_id, [cf.val]);
+
+    // Handler region returning 0.0.
+    eh_ps = [pspec(edge_fact_typed(#unknown)), pspec(ef_a), pspec(ef_idx)];
+    eh_arm = ad_builder_create_region(b1, #elseHandler, eh_ps);
+    z0 = ad_builder_emit_const(eh_arm.builder, eh_arm.region_id, #f64(CanonF64(bits: 0)), ef_f, sp);
+    b2 = ad_builder_set_region_results(z0.builder, eh_arm.region_id, [z0.val]);
+
+    eh = ad_builder_emit_else_handle(
+        b2,
+        tb.region_id,
+        eb.region_id,
+        [ElseArm(atom: sym_id(2), handler: eh_arm.region_id)],
+        #none,
+        [t_arr, t_idx],
+        [ef_f],
+        sp,
+    );
+    b3 = ad_builder_set_region_results(eh.builder, tb.region_id, [cond.val, t_arr, t_idx]);
+    th = ad_builder_emit_theta(b3, fn0.body_region, tb.region_id, [arr_v, idx_v], [ef_a, ef_idx], sp);
+    ret_v = get_int(th.outs, 1, 0);
+    b4 = ad_builder_emit_return(th.builder, fn0.body_region, [ret_v], sp);
+    b5 = ad_builder_set_region_results(ad_builder_set_entry(b4, fn0.func_id), fn0.body_region, [ret_v]);
+    match ad_builder_finish(b5) {
+        #err(e) -> #err(e),
+        m0 -> if crypto { m0 with { cryptosafe_funcs = [0] } } else { m0 },
+    }
+}
+
+/// Verifies `bounds_elim` eliminates `#outOfBounds` `ElseHandle` on dynamic arrays via `i < arrayLen(arr)`.
+test_bounds_elim_theta_guard_dynamic_array() -> bool {
+    ok_pos = match build_dynamic_array_theta_guard_module(false) {
+        #err(_) -> false,
+        m_pos -> match eliminate_bounds_checks(m_pos) {
+            #err(_) -> false,
+            #ok(out) -> out.report.elided_else_handles == 1 && out.report.proved_array_ops == 1,
+        },
+    };
+    ok_cs = match build_dynamic_array_theta_guard_module(true) {
+        #err(_) -> false,
+        m_cs -> match eliminate_bounds_checks(m_cs) {
+            #err(_) -> false,
+            #ok(out) -> out.report.elided_else_handles == 0 && out.report.cryptosafe_skipped == 1,
+        },
+    };
+    ok_pos && ok_cs
+}
+
+/// Builds a dense `ModuleRcPlan` with `n_regs` regions and `n_nodes` node slots populated.
+local mk_rc_plan(regs: [RegionRcPlan], nodes: [NodeRcOps]) -> ModuleRcPlan {
+    r_pres = loop i {
+        initial .ps: [bool] = [];
+        while i < regs.len;
+        ps*.push(true);
+    }.ps;
+    n_pres = loop i {
+        initial .ps: [bool] = [];
+        while i < nodes.len;
+        ps*.push(true);
+    }.ps;
+    module_rc_plan_empty() with {
+        regions = regs,
+        regions_present = r_pres,
+        node_ops = nodes,
+        node_ops_present = n_pres,
+    }
+}
+
+/// Verifies `loop_rc_hoist` eliminates per-iteration `#dup`/`#drop` on read-only borrows & respects guards.
+test_loop_rc_hoist_and_dup_drop_cancel() -> bool {
+    sp = span_synthetic();
+    ef_i = edge_fact_typed(#int);
+    ef_a = edge_fact_typed(#array(#int));
+    fn0 = ad_builder_begin_function(ad_builder_new(), sym_id(1), [pspec(ef_a), pspec(ef_i)], true, sp);
+    idx_v = get_int(fn0.params, 1, 0);
+    // Body region 1: forwarded invariant param `arr_v` read by `#arrayGet`.
+    tb = ad_builder_create_region(fn0.builder, #thetaBody, [pspec(ef_a), pspec(ef_i)]);
+    p_arr = get_int(tb.params, 0, 0);
+    p_idx = get_int(tb.params, 1, 0);
+    ag = ad_builder_emit_prim(tb.builder, tb.region_id, #arrayGet, [p_arr, p_idx], ef_i, sp);
+    c1 = ad_builder_emit_const(ag.builder, tb.region_id, #bool(false), edge_fact_typed(#bool), sp);
+    b1 = ad_builder_set_region_results(c1.builder, tb.region_id, [c1.val, p_arr, ag.val]);
+    b2 = ad_builder_set_region_results(b1, fn0.body_region, [idx_v]);
+    match ad_builder_finish(ad_builder_set_entry(b2, fn0.func_id)) {
+        #err(_) -> false,
+        m -> {
+            tb_nodes = match m.regions[tb.region_id] { #outOfBounds -> [], r -> r.nodes };
+            ag_nid = get_int(tb_nodes, 0, 0);
+            c1_nid = get_int(tb_nodes, 1, 0);
+            n_nodes = m.nodes.len;
+            nodes0 = loop i {
+                initial .ns: [NodeRcOps] = [];
+                while i < n_nodes;
+                ns*.push(node_rc_ops_empty());
+            }.ns;
+            ag_ops = NodeRcOps(pre: [#dup(p_arr)], post: [#drop(p_arr)], input_modes: [#borrowed, #borrowed]);
+            nodes1 = nodes0.set(ag_nid, ag_ops) else #outOfBounds -> @sentinel nodes0;
+            r0 = RegionRcPlan(region: 0, node_order: [], param_modes: [], entry_ops: [], exit_ops: []);
+            r1 = RegionRcPlan(
+                region: tb.region_id,
+                node_order: [ag_nid, c1_nid],
+                param_modes: [#borrowed, #owned],
+                entry_ops: [],
+                exit_ops: [],
+            );
+            rc0 = mk_rc_plan([r0, r1], nodes1);
+
+            ho = hoist_theta_invariant_rc(m, rc0, tb.region_id, false);
+            (d_after, r_after, _) = rc_plan_op_counts(ho.plan);
+            ok_hoist = rc_hoist_changed(ho.report)
+                && ho.report.dups_removed == 1
+                && ho.report.drops_removed == 1
+                && ho.report.values_hoisted == 1
+                && d_after == 0
+                && r_after == 0;
+
+            cn = cancel_node_dup_drop(m, rc0, ag_nid, false);
+            ok_cancel = cn.report.dups_removed == 1 && cn.report.drops_removed == 1;
+
+            ho_cs = hoist_theta_invariant_rc(m, rc0, tb.region_id, true);
+            cn_cs = cancel_node_dup_drop(m, rc0, ag_nid, true);
+            ok_cs = !rc_hoist_changed(ho_cs.report)
+                && ho_cs.report.cryptosafe_skipped == 1
+                && !rc_hoist_changed(cn_cs.report)
+                && cn_cs.report.cryptosafe_skipped == 1;
+
+            ag_owned = ag_ops with { input_modes = [#owned, #borrowed] };
+            nodes_owned = nodes0.set(ag_nid, ag_owned) else #outOfBounds -> @sentinel nodes0;
+            rc_owned = mk_rc_plan([r0, r1], nodes_owned);
+            ho_owned = hoist_theta_invariant_rc(m, rc_owned, tb.region_id, false);
+            ok_owned = !rc_hoist_changed(ho_owned.report);
+
+            ok_hoist && ok_cancel && ok_cs && ok_owned
+        },
+    }
+}
+
+/// Verifies `plan_theta_scalar_struct_sroa` keeps `Vec3`/`Ray` unboxed in XMM with 0 loop allocations.
+test_theta_scalar_struct_sroa_vec3_ray() -> bool {
+    vec3_init = [
+        RecordField(key: 1, val_id: 10, repr: #unboxedScalar),
+        RecordField(key: 2, val_id: 11, repr: #unboxedScalar),
+        RecordField(key: 3, val_id: 12, repr: #unboxedScalar),
+    ];
+    vec3_step = [
+        RecordField(key: 1, val_id: 20, repr: #unboxedScalar),
+        RecordField(key: 2, val_id: 21, repr: #unboxedScalar),
+        RecordField(key: 3, val_id: 22, repr: #unboxedScalar),
+    ];
+    body_gets = [
+        #recordGet(1, 30, #unboxedScalar, false),
+        #recordGet(2, 31, #unboxedScalar, false),
+        #recordGet(3, 32, #unboxedScalar, false),
+    ];
+
+    // 1. Non-escaping Vec3 inside hot loop: 0 allocs per iter, stays in XMM, no exit rematerialization.
+    p_vec3 = plan_theta_scalar_struct_sroa(false, vec3_init, vec3_step, body_gets, body_gets);
+    ok_vec3 = p_vec3.eligible
+        && p_vec3.scalar_slots == 3
+        && p_vec3.allocs_eliminated_per_iter == 1
+        && p_vec3.stays_in_xmm
+        && !p_vec3.rematerialize_on_exit;
+
+    // 2. Escaping exit Ray (6 f64 fields): 0 allocs inside loop, single rematerialization after loop.
+    ray_init = [
+        RecordField(key: 1, val_id: 1, repr: #unboxedScalar),
+        RecordField(key: 2, val_id: 2, repr: #unboxedScalar),
+        RecordField(key: 3, val_id: 3, repr: #unboxedScalar),
+        RecordField(key: 4, val_id: 4, repr: #unboxedScalar),
+        RecordField(key: 5, val_id: 5, repr: #unboxedScalar),
+        RecordField(key: 6, val_id: 6, repr: #unboxedScalar),
+    ];
+    p_ray = plan_theta_scalar_struct_sroa(false, ray_init, ray_init, body_gets, [#otherUse]);
+    ok_ray = p_ray.eligible
+        && p_ray.scalar_slots == 6
+        && p_ray.allocs_eliminated_per_iter == 1
+        && p_ray.stays_in_xmm
+        && p_ray.rematerialize_on_exit;
+
+    // 3. Rejects @cryptosafe, in-loop escape, and heapRc field.
+    p_cs = plan_theta_scalar_struct_sroa(true, vec3_init, vec3_step, body_gets, body_gets);
+    p_esc = plan_theta_scalar_struct_sroa(false, vec3_init, vec3_step, [#otherUse], body_gets);
+    heap_init = [
+        RecordField(key: 1, val_id: 10, repr: #unboxedScalar),
+        RecordField(key: 2, val_id: 11, repr: #heapRc),
+    ];
+    p_heap = plan_theta_scalar_struct_sroa(false, heap_init, heap_init, body_gets, body_gets);
+    ok_reject = !p_cs.eligible && !p_esc.eligible && !p_heap.eligible;
+
+    ok_vec3 && ok_ray && ok_reject
+}

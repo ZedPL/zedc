@@ -1,0 +1,357 @@
+//! Perceus loop-invariant RC hoisting and borrow-aware `dup`/`drop` cancellation for `zed/selfhost/opt/`.
+//!
+//! Eliminates balanced per-iteration `#dup(v)` / `#drop(v)` pairs on read-only borrowed arrays, records, and
+//! structs inside `Theta` loops and straight-line regions, failing closed under `@cryptosafe`, `#tryReuse` /
+//! `#restitute` / `#dismantleTake` / `#dropResidual`, or any `#owned` / mutating use of `v`.
+
+import zir.arr.{get_int};
+import zir.ir.{ZirModule, zir_node_inputs};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{NodeKind, PrimOp};
+import zir.rc_model.{ModuleRcPlan, NodeRcOps, RcOp, RegionRcPlan, rc_plan_node, rc_plan_region};
+
+/// Bounds-guarded in-place `NodeRcOps` update in [rc].
+local set_node_rc(rc: ModuleRcPlan, nid: NodeId, nops: NodeRcOps) -> ModuleRcPlan = if nid >= 0
+    && nid < rc.node_ops.len { rc with { node_ops = rc.node_ops.set(nid, nops) } } else { rc };
+
+/// Bounds-guarded in-place `RegionRcPlan` update in [rc].
+local set_region_rc(rc: ModuleRcPlan, rid: RegionId, rp: RegionRcPlan) -> ModuleRcPlan = if rid >= 0
+    && rid < rc.regions.len { rc with { regions = rc.regions.set(rid, rp) } } else { rc };
+
+/// Summary counters returned by [hoist_theta_invariant_rc] and [cancel_node_dup_drop].
+///
+/// ## Fields
+/// - [dups_removed]: Total redundant `#dup` operations eliminated.
+/// - [drops_removed]: Total redundant `#drop` operations eliminated.
+/// - [values_hoisted]: Number of loop-invariant borrowed values freed from per-iteration RC traffic.
+/// - [cryptosafe_skipped]: Number of regions skipped due to `@cryptosafe` preservation.
+struct RcHoistReport { dups_removed: int, drops_removed: int, values_hoisted: int, cryptosafe_skipped: int }
+
+/// Output of [hoist_theta_invariant_rc].
+struct RcHoistOut { plan: ModuleRcPlan, report: RcHoistReport }
+
+/// Creates a zero-initialized [RcHoistReport].
+rc_hoist_report_empty() -> RcHoistReport = RcHoistReport(
+    dups_removed: 0,
+    drops_removed: 0,
+    values_hoisted: 0,
+    cryptosafe_skipped: 0,
+);
+
+/// Returns `true` iff any RC operation was eliminated in [rep].
+rc_hoist_changed(rep: RcHoistReport) -> bool = rep.dups_removed > 0 || rep.drops_removed > 0;
+
+/// Returns `true` iff [op] is a pure read-only borrowing primitive that never consumes or mutates inputs.
+local is_readonly_borrow_prim(op: PrimOp) -> bool = match op {
+    #add -> true,
+    #sub -> true,
+    #mul -> true,
+    #div -> true,
+    #mod -> true,
+    #neg -> true,
+    #abs -> true,
+    #eq -> true,
+    #ne -> true,
+    #lt -> true,
+    #le -> true,
+    #gt -> true,
+    #ge -> true,
+    #and -> true,
+    #or -> true,
+    #not -> true,
+    #xor -> true,
+    #bitAnd -> true,
+    #bitOr -> true,
+    #bitXor -> true,
+    #bitNot -> true,
+    #shl -> true,
+    #shr -> true,
+    #arrayGet -> true,
+    #arrayLen -> true,
+    #recordGet(_) -> true,
+    #tupleGet(_) -> true,
+    #bytesGet -> true,
+    #bytesLen -> true,
+    #mapGet -> true,
+    #mapLen -> true,
+    #mapContains -> true,
+    #setContains -> true,
+    #setLen -> true,
+    #strLen -> true,
+    #strByteLen -> true,
+    #rangeLen -> true,
+    #atomIs(_) -> true,
+    #isAnyAtom -> true,
+    #castToF64 -> true,
+    #castToF32 -> true,
+    _ -> false,
+};
+
+/// Returns `true` iff [kind] is a read-only node safe to borrow [vid] without mutating or escaping it.
+local node_is_readonly_for(m: ZirModule, rc: ModuleRcPlan, nid: NodeId, vid: ValueId) -> bool {
+    ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+    used = loop i {
+        initial .hit = false;
+        while i < ins.len && !hit;
+        hit' = get_int(ins, i, -1) == vid;
+    }.hit;
+    if !used { true } else if nid < 0 || nid >= m.nodes.len { false } else {
+        k_ok = match m.nodes[nid].kind { #prim(op) -> is_readonly_borrow_prim(op), _ -> false };
+        m_ok = match rc_plan_node(rc, nid) {
+            #none -> true,
+            #some(nops) -> loop i {
+                initial .ok = true;
+                while i < ins.len && ok;
+                if get_int(ins, i, -1) == vid && i < nops.input_modes.len {
+                    ok' = match nops.input_modes[i] { #borrowed -> true, _ -> false };
+                };
+            }.ok,
+        };
+        k_ok && m_ok
+    }
+}
+
+/// Counts `(#dup, #drop, has_unsafe_op)` for [vid] inside a single `[RcOp]` slice.
+local scan_rc_ops_for(ops: [RcOp], vid: ValueId) -> (int, int, bool) {
+    res = loop i {
+        initial .dups = 0;
+        initial .drops = 0;
+        initial .unsafe = false;
+        while i < ops.len;
+        match ops[i] {
+            #dup(v) -> if v == vid {
+                dups' = dups + 1;
+            },
+            #drop(v) -> if v == vid {
+                drops' = drops + 1;
+            },
+            #tryReuse(v, _) -> if v == vid {
+                unsafe' = true;
+            },
+            #restitute(v, _, _) -> if v == vid {
+                unsafe' = true;
+            },
+            #dismantleTake(v, _, _, _) -> if v == vid {
+                unsafe' = true;
+            },
+            #dropResidual(v, _) -> if v == vid {
+                unsafe' = true;
+            },
+        };
+    };
+    (res.dups, res.drops, res.unsafe)
+}
+
+/// Removes all `#dup(vid)` and `#drop(vid)` entries from [ops], returning `(filtered, dups_rm, drops_rm)`.
+local strip_rc_ops_for(ops: [RcOp], vid: ValueId) -> ([RcOp], int, int) {
+    res = loop i {
+        initial .out: [RcOp] = [];
+        initial .dups = 0;
+        initial .drops = 0;
+        while i < ops.len;
+        op = ops[i];
+        match op {
+            #dup(v) -> if v == vid {
+                dups' = dups + 1;
+            } else {
+                out*.push(op);
+            },
+            #drop(v) -> if v == vid {
+                drops' = drops + 1;
+            } else {
+                out*.push(op);
+            },
+            _ -> {
+                out*.push(op);
+            },
+        };
+    };
+    (res.out, res.dups, res.drops)
+}
+
+/// Cancels adjacent `#dup(v)` in `pre` paired with `#drop(v)` in `post` on a single read-only node.
+cancel_node_dup_drop(m: ZirModule, rc: ModuleRcPlan, nid: NodeId, in_crypto: bool) -> RcHoistOut {
+    if in_crypto {
+        RcHoistOut(plan: rc, report: rc_hoist_report_empty() with { cryptosafe_skipped = 1 })
+    } else {
+        match rc_plan_node(rc, nid) {
+            #none -> RcHoistOut(plan: rc, report: rc_hoist_report_empty()),
+            #some(nops) -> {
+                cands = loop i {
+                    initial .vs: [ValueId] = [];
+                    while i < nops.pre.len;
+                    vs' = match nops.pre[i] { #dup(v) -> vs.push(v), _ -> vs };
+                }.vs;
+                st = loop i {
+                    initial .cur = nops;
+                    initial .dups = 0;
+                    initial .drops = 0;
+                    initial .hoisted = 0;
+                    while i < cands.len;
+                    v = cands[i];
+                    (d1, r1, u1) = scan_rc_ops_for(cur.pre, v);
+                    (d2, r2, u2) = scan_rc_ops_for(cur.post, v);
+                    if !u1
+                        && !u2
+                        && d1 > 0
+                        && d1 == r2
+                        && r1 == 0
+                        && d2 == 0
+                        && node_is_readonly_for(m, rc, nid, v) {
+                        (p1, dm, _) = strip_rc_ops_for(cur.pre, v);
+                        (p2, _, rm) = strip_rc_ops_for(cur.post, v);
+                        cur' = cur with { pre = p1, post = p2 };
+                        dups' = dups + dm;
+                        drops' = drops + rm;
+                        hoisted' = hoisted + 1;
+                    };
+                };
+                if st.dups > 0 {
+                    RcHoistOut(
+                        plan: set_node_rc(rc, nid, st.cur),
+                        report: RcHoistReport(
+                            dups_removed: st.dups,
+                            drops_removed: st.drops,
+                            values_hoisted: st.hoisted,
+                            cryptosafe_skipped: 0,
+                        ),
+                    )
+                } else { RcHoistOut(plan: rc, report: rc_hoist_report_empty()) }
+            },
+        }
+    }
+}
+
+/// Checks whether loop-invariant [vid] is strictly read-only borrowed with balanced `dup == drop > 0` across
+/// the entire `Theta` body region [rplan].
+local theta_val_eligible_for_rc_hoist(
+    m: ZirModule,
+    rc: ModuleRcPlan,
+    rplan: RegionRcPlan,
+    vid: ValueId,
+) -> bool {
+    is_outer = vid >= 0 && vid < m.values.len && m.values[vid].region != rplan.region;
+    is_fwd_param = if rplan.region >= 0 && rplan.region < m.regions.len {
+        reg = m.regions[rplan.region];
+        loop k {
+            initial .ok = false;
+            while k < reg.params.len && !ok;
+            ok' = get_int(reg.params, k, -1) == vid && get_int(reg.results, k + 1, -2) == vid;
+        }.ok
+    } else { false };
+    if !is_outer && !is_fwd_param { false } else {
+        (e_dups, e_drops, e_bad) = scan_rc_ops_for(rplan.entry_ops, vid);
+        (x_dups, x_drops, x_bad) = scan_rc_ops_for(rplan.exit_ops, vid);
+        st = loop i {
+            initial .dups = e_dups + x_dups;
+            initial .drops = e_drops + x_drops;
+            initial .ok = !e_bad && !x_bad;
+            while i < rplan.node_order.len && ok;
+            nid = rplan.node_order[i];
+            (ok', dups', drops') = if !node_is_readonly_for(m, rc, nid, vid) { (false, dups, drops) } else {
+                match rc_plan_node(rc, nid) {
+                    #none -> (ok, dups, drops),
+                    #some(nops) -> {
+                        (d1, r1, u1) = scan_rc_ops_for(nops.pre, vid);
+                        (d2, r2, u2) = scan_rc_ops_for(nops.post, vid);
+                        if u1 || u2 then (false, dups, drops) else (ok, dups + d1 + d2, drops + r1 + r2)
+                    },
+                }
+            };
+        };
+        st.ok && st.dups > 0 && st.dups == st.drops
+    }
+}
+
+/// Collects distinct candidate `ValueId`s that appear in `#dup` ops inside [rplan].
+local collect_region_dup_vals(rc: ModuleRcPlan, rplan: RegionRcPlan) -> [ValueId] {
+    add_from = loop i {
+        initial .vs: [ValueId] = [];
+        while i < rplan.entry_ops.len;
+        vs' = match rplan.entry_ops[i] { #dup(v) -> vs.push(v), _ -> vs };
+    }.vs;
+    loop i {
+        initial .vs = add_from;
+        while i < rplan.node_order.len;
+        nid = rplan.node_order[i];
+        vs' = match rc_plan_node(rc, nid) {
+            #none -> vs,
+            #some(nops) -> {
+                v1 = loop k {
+                    initial .acc = vs;
+                    while k < nops.pre.len;
+                    acc' = match nops.pre[k] { #dup(v) -> acc.push(v), _ -> acc };
+                }.acc;
+                loop k {
+                    initial .acc = v1;
+                    while k < nops.post.len;
+                    acc' = match nops.post[k] { #dup(v) -> acc.push(v), _ -> acc };
+                }.acc
+            },
+        };
+    }.vs
+}
+
+/// Strips balanced per-iteration `#dup(vid)`/`#drop(vid)` ops for read-only borrowed loop-invariant values
+/// inside `Theta` body region [body_rid], failing closed when [in_crypto] is `true`.
+hoist_theta_invariant_rc(m: ZirModule, rc: ModuleRcPlan, body_rid: RegionId, in_crypto: bool) -> RcHoistOut {
+    if in_crypto {
+        RcHoistOut(plan: rc, report: rc_hoist_report_empty() with { cryptosafe_skipped = 1 })
+    } else {
+        match rc_plan_region(rc, body_rid) {
+            #none -> RcHoistOut(plan: rc, report: rc_hoist_report_empty()),
+            #some(rplan) -> {
+                cands = collect_region_dup_vals(rc, rplan);
+                st = loop i {
+                    initial .cur_rc = rc;
+                    initial .cur_rp = rplan;
+                    initial .dups = 0;
+                    initial .drops = 0;
+                    initial .vals = 0;
+                    while i < cands.len;
+                    vid = cands[i];
+                    if theta_val_eligible_for_rc_hoist(m, cur_rc, cur_rp, vid) {
+                        (e1, ed, er) = strip_rc_ops_for(cur_rp.entry_ops, vid);
+                        (x1, xd, xr) = strip_rc_ops_for(cur_rp.exit_ops, vid);
+                        n_st = loop k {
+                            initial .nrc = cur_rc;
+                            initial .nd = ed + xd;
+                            initial .nr = er + xr;
+                            while k < cur_rp.node_order.len;
+                            nid = cur_rp.node_order[k];
+                            (nrc', nd', nr') = match rc_plan_node(nrc, nid) {
+                                #none -> (nrc, nd, nr),
+                                #some(nops) -> {
+                                    (p1, pd, pr) = strip_rc_ops_for(nops.pre, vid);
+                                    (q1, qd, qr) = strip_rc_ops_for(nops.post, vid);
+                                    if pd + pr + qd + qr > 0 {
+                                        (
+                                            set_node_rc(nrc, nid, nops with { pre = p1, post = q1 }),
+                                            nd + pd + qd,
+                                            nr + pr + qr,
+                                        )
+                                    } else { (nrc, nd, nr) }
+                                },
+                            };
+                        };
+                        rp1 = cur_rp with { entry_ops = e1, exit_ops = x1 };
+                        cur_rc' = set_region_rc(n_st.nrc, body_rid, rp1);
+                        cur_rp' = rp1;
+                        dups' = dups + n_st.nd;
+                        drops' = drops + n_st.nr;
+                        vals' = vals + 1;
+                    };
+                };
+                RcHoistOut(
+                    plan: st.cur_rc,
+                    report: RcHoistReport(
+                        dups_removed: st.dups,
+                        drops_removed: st.drops,
+                        values_hoisted: st.vals,
+                        cryptosafe_skipped: 0,
+                    ),
+                )
+            },
+        }
+    }
+}
