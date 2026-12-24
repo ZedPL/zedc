@@ -1,0 +1,499 @@
+//! Extended `O(N)` post-emit x86-64 peephole optimizer (`zed/backend/x64_full/`).
+//!
+//! Standalone, fail-closed intra-block pass: Rule A (`test r, r` elision after `and`/`or`/`xor`), Rule B
+//! (`lea_sib + load_mem` and `[mov +] shl $k + lea_sib + load_mem` -> `load_sib`), and Rule C (adjacent
+//! copy-forwarding `mov tmp, src; op ... tmp ...`). Skips `@cryptosafe` verbatim. Pure module
+//! (`PortCaps = []`).
+
+import bytes_util.{EXT_OP, fill_ints, gi, patch_i32, si};
+import decode.{decode_inst};
+import encode.{encode_inst_into};
+import inst.{OP, REG, X64Inst, inst_mem, inst_rr, inst_zero, mk_inst};
+import x64_enc_consts.{WIDTH};
+import x64_peephole.{X64PeepOut};
+
+/// Opcode bitsets (`0..=80`) and GPR/ALU masks for `O(1)` liveness and rule classification.
+local MASK = {
+    #fk_lo -> 31529595438137087,
+    #fk_hi -> 262576,
+    #sd_lo -> 53712257280,
+    #sd_hi -> 393216,
+    #rn_lo -> 1213895255523328,
+    #rn_hi -> 131984,
+    #rs_lo -> 31850672831856896,
+    #rs_hi -> 524384,
+    #ret_dead_gpr -> 4034,
+    #bw_ops -> 12344,
+    #c_alu_ops -> 59,
+};
+
+/// Statistics reported by `x64_peephole_ext_stream`.
+struct X64PeepExtStats { tests_elided: int, sib_loads_fused: int, moves_forwarded: int, insts_saved: int }
+
+/// Returns zero-initialized extended peephole statistics.
+x64_peep_ext_stats_zero() -> X64PeepExtStats = X64PeepExtStats(
+    tests_elided: 0,
+    sib_loads_fused: 0,
+    moves_forwarded: 0,
+    insts_saved: 0,
+);
+
+local struct DecStream { ok: bool, insts: [X64Inst], starts: [int], pc_to_idx: [int] }
+
+local struct PinInfo { ok: bool, is_lbl: [int], pinned: [int], fi: [int], ri: [int], rd: [int], itgt: [int] }
+
+local has_bit(lo: int, hi: int, op: int) -> bool = if op >= 0 && op < 60 {
+    bitAnd(shr(lo, op), 1) != 0
+} else {
+    sh = op - 60;
+    sh >= 0 && sh < 21 && bitAnd(shr(hi, sh), 1) != 0
+};
+
+local pc_idx(ds: DecStream, pc: int) -> int = gi(ds.pc_to_idx, pc, -1);
+
+local get_inst(xs: [X64Inst], i: int) -> X64Inst = if i >= 0 && i < xs.len then xs[i] else inst_zero(
+    OP[#nop],
+);
+
+local set_inst(xs: [X64Inst], i: int, v: X64Inst) -> [X64Inst] = if i >= 0 && i < xs.len then xs.set(
+    i,
+    v,
+) else xs;
+
+local cont_ok(m: int, pi: PinInfo, i: int) -> bool = i < m
+    && gi(pi.is_lbl, i, 0) == 0
+    && gi(pi.pinned, i, 0) == 0;
+
+/// Decodes [code] into canonical `X64Inst`s with `starts[k]` and `pc_to_idx[pc] = k`.
+local decode_with_pcs(code: [int]) -> DecStream {
+    n = code.len;
+    st = loop {
+        initial off = 0;
+        initial .insts: [X64Inst] = [];
+        initial .starts: [int] = [];
+        initial .p2i = fill_ints(n + 1, -1);
+        initial .ok = true;
+        while off < n && ok;
+        match decode_inst(code, off) {
+            #decodeError -> {
+                ok' = false;
+            },
+            res -> {
+                p2i' = si(p2i, off, insts.len);
+                insts*.push(res.inst);
+                starts*.push(off);
+                off' = res.next_off;
+            },
+        };
+    };
+    DecStream(ok: st.ok, insts: st.insts, starts: st.starts.push(n), pc_to_idx: si(st.p2i, n, st.insts.len))
+}
+
+/// Marks label barriers and maps Pass-1 branch fixups to owning instruction indices.
+local pin_lbls_fixups(ds: DecStream, u: X64PeepOut) -> (bool, [int], [int], [int]) {
+    m = ds.insts.len;
+    l_st = loop l {
+        initial .lbl = si(si(fill_ints(m + 1, 0), 0, 1), m, 1);
+        initial .ok = true;
+        while l < u.lbl_offs.len && ok;
+        off = gi(u.lbl_offs, l, -1);
+        if off >= 0 {
+            idx = pc_idx(ds, off);
+            ok' = idx >= 0;
+            lbl' = if idx >= 0 then si(lbl, idx, 1) else lbl;
+        };
+    };
+    f_st = loop k {
+        initial .fi = fill_ints(m, -1);
+        initial .pin = fill_ints(m, 0);
+        initial .ok = l_st.ok;
+        while k < u.fix_offs.len && ok;
+        fo = gi(u.fix_offs, k, -1);
+        e = fo + WIDTH[#imm32_bytes];
+        i1 = pc_idx(ds, fo - 1);
+        i2 = pc_idx(ds, fo - 2);
+        idx = if i1 >= 0 && gi(ds.starts, i1 + 1, -1) == e then i1 else if i2 >= 0
+            && gi(ds.starts, i2 + 1, -1) == e then i2 else -1;
+        good = idx >= 0 && gi(fi, idx, -1) < 0;
+        ok' = good;
+        fi' = if good then si(fi, idx, k) else fi;
+        pin' = if good then si(pin, idx, 1) else pin;
+    };
+    (f_st.ok, l_st.lbl, f_st.fi, f_st.pin)
+}
+
+/// Builds label barriers, fixup/relocation ownership maps, and inline-branch targets.
+local build_pin_info(ds: DecStream, u: X64PeepOut) -> PinInfo {
+    m = ds.insts.len;
+    (ok0, lbl0, fi, pin0) = pin_lbls_fixups(ds, u);
+    r_st = loop {
+        initial r = 0;
+        initial idx = 0;
+        initial .ri = fill_ints(m, -1);
+        initial .rd = fill_ints(u.rel_offs.len, 0);
+        initial .pin = pin0;
+        initial .ok = ok0;
+        while r < u.rel_offs.len && ok;
+        ro = gi(u.rel_offs, r, -1);
+        if ro >= gi(ds.starts, idx + 1, 0) && idx < m {
+            idx' = idx + 1;
+        } else if idx >= m || ro < gi(ds.starts, idx, 0) || gi(ri, idx, -1) >= 0 {
+            ok' = false;
+        } else {
+            ri' = si(ri, idx, r);
+            rd' = si(rd, r, ro - gi(ds.starts, idx, 0));
+            pin' = si(pin, idx, 1);
+            r' = r + 1;
+        };
+    };
+    ib_st = loop k {
+        initial .lbl = lbl0;
+        initial .pin = r_st.pin;
+        initial .itgt = fill_ints(m, -1);
+        initial .ok = r_st.ok;
+        while k < m && ok;
+        ins = get_inst(ds.insts, k);
+        if (ins.op == OP[#jmp_rel32] || ins.op == OP[#jcc_rel32])
+            && gi(fi, k, -1) < 0
+            && gi(r_st.ri, k, -1) < 0 {
+            tidx = pc_idx(ds, gi(ds.starts, k + 1, 0) + ins.disp);
+            ok' = tidx >= 0;
+            lbl' = if tidx >= 0 then si(lbl, tidx, 1) else lbl;
+            pin' = if tidx >= 0 then si(pin, k, 1) else pin;
+            itgt' = if tidx >= 0 then si(itgt, k, tidx) else itgt;
+        };
+    };
+    PinInfo(
+        ok: ib_st.ok,
+        is_lbl: ib_st.lbl,
+        pinned: ib_st.pin,
+        fi:,
+        ri: r_st.ri,
+        rd: r_st.rd,
+        itgt: ib_st.itgt,
+    )
+}
+
+/// Returns `true` iff `RFLAGS` is provably dead immediately after instruction [k].
+local flags_dead_after(insts: [X64Inst], is_lbl: [int], k: int) -> bool = loop step {
+    initial .done = false;
+    initial .dead = false;
+    while step < 6 && !done;
+    j = k + 1 + step;
+    if j >= insts.len || gi(is_lbl, j, 0) != 0 {
+        done' = true;
+    } else {
+        op = get_inst(insts, j).op;
+        if op == OP[#jcc_rel32]
+            || op == OP[#setcc]
+            || op == OP[#cmovcc]
+            || op == OP[#jmp_rel32]
+            || op == OP[#jmp_reg] {
+            done' = true;
+        } else if has_bit(MASK[#fk_lo], MASK[#fk_hi], op) {
+            dead' = true;
+            done' = true;
+        };
+    };
+}.dead;
+
+/// Returns `true` iff [ins] may read GPR [r] (including implicit `rax`/`rdx`/`rcx` uses).
+local inst_reads_gpr(ins: X64Inst, r: int) -> bool {
+    op = ins.op;
+    if op == EXT_OP[#xor32_rr] then ins.dst != ins.src && (ins.dst == r || ins.src == r) else if has_bit(
+        MASK[#rn_lo],
+        MASK[#rn_hi],
+        op,
+    ) then false else if op == OP[#cqo] then r == REG[#rax] else if op == OP[#idiv_r] then r == REG[#rax]
+        || r == REG[#rdx]
+        || ins.src == r else if op >= OP[#shl_cl] && op <= OP[#shr_cl] then r == REG[#rcx]
+        || ins.dst == r else if has_bit(MASK[#rs_lo], MASK[#rs_hi], op) then ins.src == r else if op
+        == OP[#store_zero_mem]
+        || op == OP[#movsd_store]
+        || op == EXT_OP[#movaps_store] then ins.dst == r else if op == OP[#load_sib]
+        || op == EXT_OP[#lea_sib] then ins.src == r || ins.src2 == r else ins.dst == r
+        || ins.src == r
+        || ins.src2 == r
+}
+
+/// Returns `true` iff GPR [r] is provably overwritten or dead immediately after instruction [k].
+local gpr_dead_after(insts: [X64Inst], is_lbl: [int], k: int, r: int) -> bool = r != REG[#rsp]
+    && loop step {
+        initial .done = false;
+        initial .dead = false;
+        while step < 6 && !done;
+        j = k + 1 + step;
+        if j >= insts.len || gi(is_lbl, j, 0) != 0 {
+            done' = true;
+        } else {
+            ins = get_inst(insts, j);
+            op = ins.op;
+            if op == OP[#ud2] {
+                (dead', done') = (true, true);
+            } else if op == OP[#ret] {
+                (dead', done') = (r >= 0 && r < 16 && bitAnd(shr(MASK[#ret_dead_gpr], r), 1) != 0, true);
+            } else if op == OP[#call_rel32] || op == OP[#call_reg] {
+                (dead', done') = (
+                    (r == REG[#r10] || r == REG[#r11]) && (op == OP[#call_rel32] || ins.src != r),
+                    true,
+                );
+            } else if inst_reads_gpr(ins, r)
+                || op == OP[#jmp_rel32]
+                || op == OP[#jmp_reg]
+                || op == OP[#jcc_rel32] {
+                done' = true;
+            } else if has_bit(MASK[#sd_lo], MASK[#sd_hi], op) && ins.dst == r {
+                (dead', done') = (true, true);
+            };
+        };
+    }.dead;
+
+/// Extracts base register from unit-scale `lea_sib` (`disp == 0`) using index [idx_reg], else `-1`.
+local lea_unit_base(lea: X64Inst, idx_reg: int) -> int = if lea.op == EXT_OP[#lea_sib]
+    && lea.scale == 0
+    && lea.disp == 0 {
+    if lea.src2 == idx_reg && lea.src != idx_reg then lea.src else if lea.src == idx_reg
+        && lea.src2 != idx_reg then lea.src2 else -1
+} else { -1 };
+
+/// Attempts Rule B2 (`[mov +] shl $k + lea_sib + load_mem` -> `load_sib`), returning `(len, keep, out)`.
+local try_rule_b2(ds: DecStream, pi: PinInfo, kp: [int], out: [X64Inst], k: int) -> (int, [int], [X64Inst]) {
+    m = ds.insts.len;
+    i0 = get_inst(ds.insts, k);
+    has_mov = i0.op == OP[#mov_rr] && i0.dst != i0.src;
+    sh_i = if has_mov then k + 1 else k;
+    need = if has_mov then 4 else 3;
+    if !cont_ok(m, pi, k + 1) || !cont_ok(m, pi, k + 2) || has_mov && !cont_ok(m, pi, k + 3) {
+        (0, kp, out)
+    } else {
+        sh = get_inst(ds.insts, sh_i);
+        lea = get_inst(ds.insts, sh_i + 1);
+        ld = get_inst(ds.insts, sh_i + 2);
+        tmp = sh.dst;
+        idx = if has_mov then i0.src else tmp;
+        base = lea_unit_base(lea, tmp);
+        end_k = k + need - 1;
+        if sh.op == OP[#shl_ri]
+            && (!has_mov || tmp == i0.dst)
+            && idx != REG[#rsp]
+            && sh.imm >= 1
+            && sh.imm <= 3
+            && base >= 0
+            && ld.op == OP[#load_mem]
+            && ld.src == lea.dst
+            && ld.disp == 0
+            && (ld.dst == tmp || gpr_dead_after(ds.insts, pi.is_lbl, end_k, tmp))
+            && (ld.dst == lea.dst || gpr_dead_after(ds.insts, pi.is_lbl, end_k, lea.dst))
+            && flags_dead_after(ds.insts, pi.is_lbl, end_k) {
+            fused = mk_inst(OP[#load_sib], ld.dst, base, idx, sh.imm, 0, 0, 0);
+            kp0 = si(si(kp, k + 1, 0), k + 2, 0);
+            (need, if has_mov then si(kp0, k + 3, 0) else kp0, set_inst(out, k, fused))
+        } else { (0, kp, out) }
+    }
+}
+
+/// Attempts Rule C copy forwarding (`mov tmp, src; op ... tmp ...`) at `(k, k + 1)`.
+local try_rule_c(ds: DecStream, pi: PinInfo, kp: [int], out: [X64Inst], k: int) -> (bool, [int], [X64Inst]) {
+    cur = get_inst(ds.insts, k);
+    nxt = get_inst(ds.insts, k + 1);
+    tmp = cur.dst;
+    src = cur.src;
+    op = nxt.op;
+    if cur.op != OP[#mov_rr] || tmp == src || tmp == REG[#rsp] || tmp == REG[#rbp] {
+        (false, kp, out)
+    } else if op == OP[#load_mem]
+        && nxt.src == tmp
+        && (nxt.dst == tmp || gpr_dead_after(ds.insts, pi.is_lbl, k + 1, tmp)) {
+        (true, si(kp, k, 0), set_inst(out, k + 1, inst_mem(OP[#load_mem], nxt.dst, src, nxt.disp)))
+    } else if !gpr_dead_after(ds.insts, pi.is_lbl, k + 1, tmp) { (false, kp, out) } else if (op == OP[#cmp_rr]
+        || op == OP[#test_rr])
+        && (nxt.dst == tmp || nxt.src == tmp) {
+        nd = if nxt.dst == tmp then src else nxt.dst;
+        ns = if nxt.src == tmp then src else nxt.src;
+        (true, si(kp, k, 0), set_inst(out, k + 1, inst_rr(op, nd, ns)))
+    } else if has_bit(MASK[#c_alu_ops], 0, op) && nxt.src == tmp && nxt.dst != tmp {
+        (true, si(kp, k, 0), set_inst(out, k + 1, inst_rr(op, nxt.dst, src)))
+    } else if op == OP[#store_mem] && (nxt.dst == tmp || nxt.src == tmp) {
+        nd = if nxt.dst == tmp then src else nxt.dst;
+        ns = if nxt.src == tmp then src else nxt.src;
+        (true, si(kp, k, 0), set_inst(out, k + 1, inst_mem(OP[#store_mem], nd, ns, nxt.disp)))
+    } else { (false, kp, out) }
+}
+
+/// Applies Rules A, B1, B2, and C in one linear pass, returning `(keep, out_insts, stats)`.
+local rewrite_ext(ds: DecStream, pi: PinInfo) -> ([int], [X64Inst], X64PeepExtStats) {
+    m = ds.insts.len;
+    st = loop {
+        initial k = 0;
+        initial .keep = fill_ints(m, 1);
+        initial .out = ds.insts;
+        initial .t_el = 0;
+        initial .sib = 0;
+        initial .mvf = 0;
+        initial .sav = 0;
+        while k >= 0 && k < m;
+        if gi(pi.pinned, k, 0) != 0 {
+            k' = k + 1;
+        } else {
+            (blen, kpb, outb) = try_rule_b2(ds, pi, keep, out, k);
+            if blen > 0 {
+                keep' = kpb;
+                out' = outb;
+                sib' = sib + 1;
+                sav' = sav + blen - 1;
+                k' = k + blen;
+            } else if cont_ok(m, pi, k + 1) {
+                cur = get_inst(ds.insts, k);
+                nxt = get_inst(ds.insts, k + 1);
+                bw = has_bit(MASK[#bw_ops], 0, cur.op) || cur.op == EXT_OP[#xor32_rr] && cur.dst == cur.src;
+                if bw && nxt.op == OP[#test_rr] && nxt.dst == cur.dst && nxt.src == cur.dst {
+                    keep' = si(keep, k + 1, 0);
+                    t_el' = t_el + 1;
+                    sav' = sav + 1;
+                    k' = k + 2;
+                } else if cur.op == EXT_OP[#lea_sib]
+                    && cur.disp == 0
+                    && cur.scale >= 0
+                    && cur.scale <= 3
+                    && cur.src2 != REG[#rsp]
+                    && nxt.op == OP[#load_mem]
+                    && nxt.src == cur.dst
+                    && nxt.disp == 0
+                    && (nxt.dst == cur.dst || gpr_dead_after(ds.insts, pi.is_lbl, k + 1, cur.dst)) {
+                    fused = mk_inst(OP[#load_sib], nxt.dst, cur.src, cur.src2, cur.scale, 0, 0, 0);
+                    keep' = si(keep, k + 1, 0);
+                    out' = set_inst(out, k, fused);
+                    sib' = sib + 1;
+                    sav' = sav + 1;
+                    k' = k + 2;
+                } else {
+                    (okc, kpc, outc) = try_rule_c(ds, pi, keep, out, k);
+                    if okc {
+                        keep' = kpc;
+                        out' = outc;
+                        mvf' = mvf + 1;
+                        sav' = sav + 1;
+                        k' = k + 2;
+                    } else {
+                        k' = k + 1;
+                    };
+                };
+            } else {
+                k' = k + 1;
+            };
+        };
+    };
+    (
+        st.keep,
+        st.out,
+        X64PeepExtStats(
+            tests_elided: st.t_el,
+            sib_loads_fused: st.sib,
+            moves_forwarded: st.mvf,
+            insts_saved: st.sav,
+        ),
+    )
+}
+
+/// Re-encodes kept instructions in `O(N)`, re-patches inline branches, and remaps labels/fixups/relocs.
+local reencode_and_remap(
+    ds: DecStream,
+    pi: PinInfo,
+    kp: [int],
+    ins_v: [X64Inst],
+    u: X64PeepOut,
+    sv: int,
+) -> X64PeepOut | #peepFail {
+    m = ins_v.len;
+    enc = loop k {
+        initial .buf: [int] = [];
+        initial .npc = fill_ints(m + 1, 0);
+        initial .nfo: [int] = [];
+        initial .nfb: [int] = [];
+        initial .nro = u.rel_offs;
+        initial .ib: [(int, int, int)] = [];
+        initial .ok = true;
+        while k < m && ok;
+        npc' = si(npc, k, buf.len);
+        if gi(kp, k, 1) != 0 {
+            ins = get_inst(ins_v, k);
+            off0 = buf.len;
+            match encode_inst_into(buf, ins) {
+                #invalidInst -> {
+                    ok' = false;
+                },
+                b1 -> {
+                    buf' = b1;
+                    d_off = if ins.op == OP[#jcc_rel32] then 2 else 1;
+                    fi = gi(pi.fi, k, -1);
+                    if fi >= 0 {
+                        nfo*.push(off0 + d_off);
+                        nfb*.push(gi(u.fix_blks, fi, -1));
+                    };
+                    ri = gi(pi.ri, k, -1);
+                    if ri >= 0 {
+                        nro' = si(nro, ri, off0 + gi(pi.rd, ri, 0));
+                    };
+                    it = gi(pi.itgt, k, -1);
+                    if it >= 0 {
+                        ib*.push((off0 + d_off, it, k + 1));
+                    };
+                },
+            };
+        };
+    };
+    if !enc.ok { #peepFail } else {
+        npc = si(enc.npc, m, enc.buf.len);
+        code = loop j {
+            initial .b = enc.buf;
+            while j < enc.ib.len;
+            (bo, bt, bn) = enc.ib[j];
+            b' = patch_i32(b, bo, gi(npc, bt, 0) - gi(npc, bn, 0));
+        }.b;
+        nlbl = loop l {
+            initial .out = u.lbl_offs;
+            while l < u.lbl_offs.len;
+            old_o = gi(u.lbl_offs, l, -1);
+            if old_o >= 0 {
+                out' = si(out, l, gi(npc, gi(ds.pc_to_idx, old_o, 0), 0));
+            };
+        }.out;
+        X64PeepOut(
+            code:,
+            lbl_offs: nlbl,
+            fix_offs: enc.nfo,
+            fix_blks: enc.nfb,
+            rel_offs: enc.nro,
+            insts_saved: sv,
+        )
+    }
+}
+
+/// Runs the extended post-emit x86-64 peephole pass (Rules A, B1/B2, C) on pre-relaxation bytes [code]. Skips
+/// `@cryptosafe` functions verbatim and fails closed on any decode, pinning, or re-encode error.
+x64_peephole_ext_stream(
+    code: [int],
+    lbl_offs: [int],
+    fix_offs: [int],
+    fix_blks: [int],
+    rel_offs: [int],
+    is_cryptosafe: bool,
+) -> (X64PeepOut, X64PeepExtStats) {
+    unch = X64PeepOut(code:, lbl_offs:, fix_offs:, fix_blks:, rel_offs:, insts_saved: 0);
+    zst = x64_peep_ext_stats_zero();
+    if is_cryptosafe || code.len == 0 { (unch, zst) } else {
+        ds = decode_with_pcs(code);
+        if !ds.ok { (unch, zst) } else {
+            pi = build_pin_info(ds, unch);
+            if !pi.ok { (unch, zst) } else {
+                (keep, out_ins, stats) = rewrite_ext(ds, pi);
+                if stats.insts_saved == 0 { (unch, zst) } else {
+                    match reencode_and_remap(ds, pi, keep, out_ins, unch, stats.insts_saved) {
+                        #peepFail -> (unch, zst),
+                        po -> (po, stats),
+                    }
+                }
+            }
+        }
+    }
+}
