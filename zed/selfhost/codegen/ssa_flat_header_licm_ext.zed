@@ -3,8 +3,21 @@
 //! vectors.
 //!
 //! Mirrors: crates/zed-codegen/src/ssa_flat_header_licm_ext.rs
+//!
+//! ## Safety Invariant (REPORT.md P0 #1)
+//! Preheader hoisting encodes `!is_heap || ptr == 0 || obj_tag != want_tag` (including `ObjTag::PVecRoot`
+//! after an `RC > 1` `.set()` promotion on `len >= 8`) as `eff_len = 0`. Therefore, `elide_bounds == true`
+//! MUST STILL emit an `eff_len != 0` guard unless `proven_flat_tag == true`.
 
-import codegen.s3_core.clif_ir.{IrFunc, ir_emit1};
+import codegen.s3_core.clif_ir.{
+    IrFunc,
+    ir_create_block,
+    ir_emit0,
+    ir_emit1,
+    ir_iconst,
+    ir_seal_block,
+    ir_switch_to_block,
+};
 import rt.word_atoms.{tag_heap_ptr};
 
 /// Header offsets for preheader flat-vector LICM loads.
@@ -12,6 +25,21 @@ local LICM_EXT_CFG = { #tagOff -> 8, #lenOff -> 12, #zero -> 0 };
 
 /// Preheader-loaded flat-vector header registers `(ptr_reg, tag_reg, len_reg, valid_reg)`.
 struct PreheaderFlatHeader { ptr_reg: int, tag_reg: int, len_reg: int, valid_reg: int }
+
+/// Preheader-loaded flat-vector header extended with `eff_len_reg` (`0` on `PVecRoot`/tag mismatch) and
+/// static `proven_flat_tag` certificate.
+struct GuardedPreheaderFlatHeader {
+    ptr_reg: int,
+    tag_reg: int,
+    len_reg: int,
+    valid_reg: int,
+    eff_len_reg: int,
+    want_tag: int,
+    proven_flat_tag: bool,
+}
+
+/// Mandatory runtime guard mode for a hoisted-header fast-path load.
+type FlatHeaderGuardMode = #directUnchecked | #guardEffLenNonZero | #guardIdxLtEffLen;
 
 /// Emits a preheader `HEAP_PTR && ptr != 0` guard plus `uload8` `obj_tag` and `uload32` `len` loads for
 /// `(at, ap)`, returning [PreheaderFlatHeader].
@@ -24,7 +52,93 @@ emit_preheader_flat_header(f: IrFunc, at: int, ap: int) -> (IrFunc, PreheaderFla
     (f5, PreheaderFlatHeader(ptr_reg: ap, tag_reg:, len_reg:, valid_reg:))
 }
 
+/// Models preheader `select(is_heap && ptr_nonzero && actual_tag == want_tag, raw_len, 0)` encoding
+/// `ObjTag::PVecRoot` or any non-matching tag as `eff_len = 0`.
+flat_header_eff_len_of(
+    is_heap: bool,
+    ptr_nonzero: bool,
+    actual_tag: int,
+    want_tag: int,
+    raw_len: int,
+) -> int = if is_heap && ptr_nonzero && actual_tag == want_tag && raw_len > 0 then raw_len else 0;
+
+/// Selects the mandatory [FlatHeaderGuardMode] for a hoisted flat-header load; `elide_bounds == true` NEVER
+/// bypasses `eff_len != 0` unless [proven_flat_tag] is `true`.
+flat_header_load_guard_mode(elide_bounds: bool, proven_flat_tag: bool) -> FlatHeaderGuardMode {
+    if !elide_bounds { #guardIdxLtEffLen } else if proven_flat_tag { #directUnchecked } else {
+        #guardEffLenNonZero
+    }
+}
+
+/// Evaluates whether [flat_header_load_guard_mode] admits a fast-path load at [idx] given [eff_len].
+flat_header_guard_admits(eff_len: int, idx: int, elide_bounds: bool, proven_flat_tag: bool) -> bool {
+    match flat_header_load_guard_mode(elide_bounds, proven_flat_tag) {
+        #directUnchecked -> true,
+        #guardEffLenNonZero -> eff_len != 0,
+        #guardIdxLtEffLen -> idx >= 0 && idx < eff_len,
+    }
+}
+
+/// Emits preheader header loads plus `eff_len = select(valid && tag == want_tag, len, 0)` guarding against
+/// `ObjTag::PVecRoot`, returning [GuardedPreheaderFlatHeader].
+emit_preheader_flat_eff_len(f: IrFunc, at: int, ap: int, want_tag: int, proven_flat_tag: bool) -> (
+    IrFunc,
+    GuardedPreheaderFlatHeader,
+) {
+    (f1, hdr) = emit_preheader_flat_header(f, at, ap);
+    (f2, tag_ok) = ir_emit1(f1, "icmp_imm", #i8, [hdr.tag_reg], want_tag, "eq");
+    (f3, flat_ok) = ir_emit1(f2, "band", #i8, [hdr.valid_reg, tag_ok], LICM_EXT_CFG[#zero], "");
+    (f4, zero_reg) = ir_iconst(f3, #i64, LICM_EXT_CFG[#zero]);
+    (f5, eff_len_reg) = ir_emit1(f4, "select", #i64, [flat_ok, hdr.len_reg, zero_reg], 0, "");
+    (
+        f5,
+        GuardedPreheaderFlatHeader(
+            ptr_reg: hdr.ptr_reg,
+            tag_reg: hdr.tag_reg,
+            len_reg: hdr.len_reg,
+            valid_reg: hdr.valid_reg,
+            eff_len_reg:,
+            want_tag:,
+            proven_flat_tag:,
+        ),
+    )
+}
+
+/// Emits the mandatory hoisted-header load guard (`#directUnchecked` ONLY when
+/// `elide_bounds && hdr.proven_flat_tag`, `#guardEffLenNonZero` when `elide_bounds && !hdr.proven_flat_tag`,
+/// or `#guardIdxLtEffLen` otherwise).
+emit_hoisted_header_load_guard(
+    f: IrFunc,
+    hdr: GuardedPreheaderFlatHeader,
+    idx_reg: int,
+    elide_bounds: bool,
+) -> IrFunc {
+    match flat_header_load_guard_mode(elide_bounds, hdr.proven_flat_tag) {
+        #directUnchecked -> f,
+        #guardEffLenNonZero -> {
+            (f1, nz) = ir_emit1(f, "icmp_imm", #i8, [hdr.eff_len_reg], LICM_EXT_CFG[#zero], "ne");
+            (f2, fast_blk) = ir_create_block(f1);
+            f3 = ir_emit0(f2, "brif", #i8, [nz], fast_blk, "slow");
+            ir_seal_block(ir_switch_to_block(f3, fast_blk), fast_blk)
+        },
+        #guardIdxLtEffLen -> {
+            (f1, inb) = ir_emit1(f, "icmp", #i8, [idx_reg, hdr.eff_len_reg], 0, "ult");
+            (f2, fast_blk) = ir_create_block(f1);
+            f3 = ir_emit0(f2, "brif", #i8, [inb], fast_blk, "slow");
+            ir_seal_block(ir_switch_to_block(f3, fast_blk), fast_blk)
+        },
+    }
+}
+
 /// Returns `true` iff a verified mutable flat-vector header with length-invariant mutations can share its
 /// hoisted `len` register with read-only `ArrayLen` queries in the same loop.
 can_share_mut_invariant_len(is_length_preserving: bool, has_hoisted_len: bool) -> bool = is_length_preserving
     && has_hoisted_len;
+
+/// Returns `true` iff a mutable flat-vector header can share its hoisted `len` AND elide flat-tag checks
+/// without risk of `RC > 1` `.set()` promotion to `ObjTag::PVecRoot`.
+can_share_mut_invariant_len_guarded(
+    is_length_preserving: bool,
+    has_hoisted_len: bool,
+    proven_flat_tag: bool,
+) -> bool = can_share_mut_invariant_len(is_length_preserving, has_hoisted_len) && proven_flat_tag;
