@@ -54,6 +54,7 @@ PROOF_FILES=(
   "verify/lean/NetWireCodecSound.lean
   verify/lean/TaggedGuardBubbleSound.lean
   verify/lean/ClosureEnvCaptureSound.lean
+  verify/lean/Arm64PeepholeMaddSound.lean
   verify/lean/MlKemNttRingSound.lean
   verify/lean/SelfTcoInlineSound.lean
   verify/lean/PgoColdLayoutSound.lean"

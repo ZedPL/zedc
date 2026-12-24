@@ -1,0 +1,461 @@
+//! 2D Incompressible Navier-Stokes Chorin Projection Fluid Solver (`PortCaps = []`).
+//!
+//! Simulates an algebraic 3-vortex system on a periodic 32x32 MAC staggered velocity/pressure grid using
+//! semi-Lagrangian advection with explicit viscous diffusion, a 12-iteration Jacobi pressure Poisson solver,
+//! divergence-free velocity projection, and vorticity/enstrophy diagnostics over `N * 12` timesteps
+//! (`1x: N=1 -> 12 steps`, `8x: N=8 -> 96 steps`). Uses strict IEEE-754 `f64`, zero libm trig, Perceus
+//! `rc == 1` `.set(...)` in-place buffer reuse, and 64-bit FNV-1a verification.
+
+local GRID_N: int = 32;
+
+local GRID_MASK: int = 31;
+
+local GRID_CELLS: int = 1024;
+
+local BASE_STEPS: int = 12;
+
+local JACOBI_ITERS: int = 12;
+
+local MAX_SCALE: int = 1000000;
+
+local DX: f64 = 1.0 / 32.0;
+
+local INV_DX: f64 = 32.0;
+
+local DT_INV_DX: f64 = 0.01 * 32.0;
+
+local DX_INV_DT: f64 = 1.0 / 32.0 / 0.01;
+
+local VISC_COEFF: f64 = 0.0005 * 0.01 * 32.0 * 32.0;
+
+local HALF_DX2: f64 = 0.5 * (1.0 / 32.0) * (1.0 / 32.0);
+
+local SCALE_E6: f64 = 1.0e6;
+
+local U32_MASK: int = 4294967295;
+
+local FNV64_OFF_HI: int = 3421674724;
+
+local FNV64_OFF_LO: int = 2216829733;
+
+local FNV64_PRIME_LO: int = 435;
+
+local FNV64_PRIME_HI_SHIFT: int = 256;
+
+/// Exact 64-bit FNV-1a accumulator split into unsigned 32-bit `(hi, lo)` halves.
+struct Hash64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// Pressure Poisson double-buffer pair returned from the Jacobi solver.
+struct PressurePair { p: [f64] = [], p_tmp: [f64] = [] }
+
+/// Final staggered velocity and pressure state returned after time stepping.
+struct FlowState { u: [f64] = [], v: [f64] = [], p: [f64] = [] }
+
+/// Deterministic flow diagnostics and 64-bit FNV-1a verification digest.
+struct CfdSummary {
+    ke: f64 = 0.0,
+    enstrophy: f64 = 0.0,
+    max_vort: f64 = 0.0,
+    max_div: f64 = 0.0,
+    digest: Hash64 = Hash64(),
+}
+
+/// Bounds-checked `f64` array read with zero fallback.
+local gf(a: [f64], i: int) -> f64 = if i >= 0 && i < a.len { a[i] } else { 0.0 };
+
+/// Bounds-checked in-place `f64` array update (`rc == 1` Perceus reuse).
+local sf(a: [f64], i: int, v: f64) -> [f64] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+/// Computes exact mathematical floor of a finite `f64` without libm.
+local floor_int(x: f64) -> int {
+    k = int(x) else #notFinite -> @sentinel 0;
+    if f64(k) > x { k - 1 } else { k }
+}
+
+/// Rounds a finite `f64` half-away-from-zero to signed 64-bit integer.
+local round_i64(x: f64) -> int {
+    adj = if x >= 0.0 { x + 0.5 } else { x - 0.5 };
+    int(adj) else #notFinite -> @sentinel 0
+}
+
+/// Returns the absolute value of an `f64`.
+local abs_f64(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
+
+/// Wraps a periodic coordinate difference into `[-0.5, 0.5]`.
+local wrap_delta(d: f64) -> f64 = if d > 0.5 { d - 1.0 } else if d < -0.5 { d + 1.0 } else { d };
+
+/// Folds a 64-bit integer into a split-32 64-bit FNV-1a hash state.
+local fnv64_step(h: Hash64, v: int) -> Hash64 {
+    v_lo = bitAnd(v, U32_MASK);
+    v_hi = bitAnd(shr(v, 32), U32_MASK);
+    xlo = bitXor(h.lo, v_lo);
+    xhi = bitXor(h.hi, v_hi);
+    plo = xlo * FNV64_PRIME_LO;
+    nlo = bitAnd(plo, U32_MASK);
+    nhi = bitAnd(xhi * FNV64_PRIME_LO + xlo * FNV64_PRIME_HI_SHIFT + shr(plo, 32), U32_MASK);
+    Hash64(hi: nhi, lo: nlo)
+}
+
+/// Evaluates periodic bilinear interpolation on a 32x32 field at fractional index `(xb, yb)`.
+local sample_bilinear(field: [f64], xb: f64, yb: f64) -> f64 {
+    ix = floor_int(xb);
+    iy = floor_int(yb);
+    fx = xb - f64(ix);
+    fy = yb - f64(iy);
+    x0 = bitAnd(ix, GRID_MASK);
+    x1 = bitAnd(x0 + 1, GRID_MASK);
+    y0 = bitAnd(iy, GRID_MASK);
+    y1 = bitAnd(y0 + 1, GRID_MASK);
+    r0 = y0 * GRID_N;
+    r1 = y1 * GRID_N;
+    c00 = gf(field, r0 + x0);
+    c10 = gf(field, r0 + x1);
+    c01 = gf(field, r1 + x0);
+    c11 = gf(field, r1 + x1);
+    top = c00 + fx * (c10 - c00);
+    bot = c01 + fx * (c11 - c01);
+    top + fy * (bot - top)
+}
+
+/// Evaluates initial horizontal velocity for the algebraic 3-vortex system.
+local vortex_u_at(x: f64, y: f64) -> f64 {
+    rc2 = 0.015;
+    dx1 = wrap_delta(x - 0.35);
+    dy1 = wrap_delta(y - 0.50);
+    u1 = (0.0 - 0.25 * dy1) / (dx1 * dx1 + dy1 * dy1 + rc2);
+    dx2 = wrap_delta(x - 0.65);
+    dy2 = wrap_delta(y - 0.50);
+    u2 = (0.0 - 0.22 * dy2) / (dx2 * dx2 + dy2 * dy2 + rc2);
+    dx3 = wrap_delta(x - 0.50);
+    dy3 = wrap_delta(y - 0.25);
+    u3 = 0.18 * dy3 / (dx3 * dx3 + dy3 * dy3 + rc2);
+    u1 + u2 + u3
+}
+
+/// Evaluates initial vertical velocity for the algebraic 3-vortex system.
+local vortex_v_at(x: f64, y: f64) -> f64 {
+    rc2 = 0.015;
+    dx1 = wrap_delta(x - 0.35);
+    dy1 = wrap_delta(y - 0.50);
+    v1 = 0.25 * dx1 / (dx1 * dx1 + dy1 * dy1 + rc2);
+    dx2 = wrap_delta(x - 0.65);
+    dy2 = wrap_delta(y - 0.50);
+    v2 = 0.22 * dx2 / (dx2 * dx2 + dy2 * dy2 + rc2);
+    dx3 = wrap_delta(x - 0.50);
+    dy3 = wrap_delta(y - 0.25);
+    v3 = (0.0 - 0.18 * dx3) / (dx3 * dx3 + dy3 * dy3 + rc2);
+    v1 + v2 + v3
+}
+
+/// Allocates a zero-initialized `f64` array of length `n`.
+local init_zeros(n: int) -> [f64] {
+    loop i {
+        initial .a: [f64] = [];
+        while i < n;
+        a' = a.push(0.0);
+    }.a
+}
+
+/// Initializes staggered horizontal velocity `u` on vertical cell faces.
+local init_u_field() -> [f64] {
+    loop idx {
+        initial .a: [f64] = [];
+        while idx < GRID_CELLS;
+        i = bitAnd(idx, GRID_MASK);
+        j = shr(idx, 5);
+        x_u = f64(i) * DX;
+        y_u = (f64(j) + 0.5) * DX;
+        a' = a.push(vortex_u_at(x_u, y_u));
+    }.a
+}
+
+/// Initializes staggered vertical velocity `v` on horizontal cell faces.
+local init_v_field() -> [f64] {
+    loop idx {
+        initial .a: [f64] = [];
+        while idx < GRID_CELLS;
+        i = bitAnd(idx, GRID_MASK);
+        j = shr(idx, 5);
+        x_v = (f64(i) + 0.5) * DX;
+        y_v = f64(j) * DX;
+        a' = a.push(vortex_v_at(x_v, y_v));
+    }.a
+}
+
+/// Performs semi-Lagrangian advection + explicit viscous diffusion for `u`.
+local advect_u(u: [f64], v: [f64], u_out0: [f64]) -> [f64] {
+    loop j {
+        initial .out = u_out0;
+        while j < GRID_N;
+        jp = bitAnd(j + 1, GRID_MASK);
+        jm = bitAnd(j - 1, GRID_MASK);
+        row = j * GRID_N;
+        row_p = jp * GRID_N;
+        row_m = jm * GRID_N;
+        out' = loop i {
+            initial .buf = out;
+            while i < GRID_N;
+            ip = bitAnd(i + 1, GRID_MASK);
+            im = bitAnd(i - 1, GRID_MASK);
+            uc = gf(u, row + i);
+            vc = 0.25 * (gf(v, row + i) + gf(v, row + im) + gf(v, row_p + i) + gf(v, row_p + im));
+            xb = f64(i) - DT_INV_DX * uc;
+            yb = f64(j) - DT_INV_DX * vc;
+            adv = sample_bilinear(u, xb, yb);
+            lap = gf(u, row + ip) + gf(u, row + im) + gf(u, row_p + i) + gf(u, row_m + i) - 4.0 * uc;
+            buf' = sf(buf, row + i, adv + VISC_COEFF * lap);
+        }.buf;
+    }.out
+}
+
+/// Performs semi-Lagrangian advection + explicit viscous diffusion for `v`.
+local advect_v(u: [f64], v: [f64], v_out0: [f64]) -> [f64] {
+    loop j {
+        initial .out = v_out0;
+        while j < GRID_N;
+        jp = bitAnd(j + 1, GRID_MASK);
+        jm = bitAnd(j - 1, GRID_MASK);
+        row = j * GRID_N;
+        row_p = jp * GRID_N;
+        row_m = jm * GRID_N;
+        out' = loop i {
+            initial .buf = out;
+            while i < GRID_N;
+            ip = bitAnd(i + 1, GRID_MASK);
+            im = bitAnd(i - 1, GRID_MASK);
+            vc = gf(v, row + i);
+            uc = 0.25 * (gf(u, row + i) + gf(u, row + ip) + gf(u, row_m + i) + gf(u, row_m + ip));
+            xb = f64(i) - DT_INV_DX * uc;
+            yb = f64(j) - DT_INV_DX * vc;
+            adv = sample_bilinear(v, xb, yb);
+            lap = gf(v, row + ip) + gf(v, row + im) + gf(v, row_p + i) + gf(v, row_m + i) - 4.0 * vc;
+            buf' = sf(buf, row + i, adv + VISC_COEFF * lap);
+        }.buf;
+    }.out
+}
+
+/// Computes the scaled staggered-grid velocity divergence RHS for the pressure Poisson solver.
+local compute_rhs(u: [f64], v: [f64], rhs0: [f64]) -> [f64] {
+    loop j {
+        initial .out = rhs0;
+        while j < GRID_N;
+        jp = bitAnd(j + 1, GRID_MASK);
+        row = j * GRID_N;
+        row_p = jp * GRID_N;
+        out' = loop i {
+            initial .buf = out;
+            while i < GRID_N;
+            ip = bitAnd(i + 1, GRID_MASK);
+            du = gf(u, row + ip) - gf(u, row + i);
+            dv = gf(v, row_p + i) - gf(v, row + i);
+            buf' = sf(buf, row + i, DX_INV_DT * (du + dv));
+        }.buf;
+    }.out
+}
+
+/// Performs one 5-point periodic Jacobi relaxation sweep for the pressure Poisson equation.
+local jacobi_step(p: [f64], rhs: [f64], p_out0: [f64]) -> [f64] {
+    loop j {
+        initial .out = p_out0;
+        while j < GRID_N;
+        jp = bitAnd(j + 1, GRID_MASK);
+        jm = bitAnd(j - 1, GRID_MASK);
+        row = j * GRID_N;
+        row_p = jp * GRID_N;
+        row_m = jm * GRID_N;
+        out' = loop i {
+            initial .buf = out;
+            while i < GRID_N;
+            ip = bitAnd(i + 1, GRID_MASK);
+            im = bitAnd(i - 1, GRID_MASK);
+            sum = gf(p, row + ip) + gf(p, row + im) + gf(p, row_p + i) + gf(p, row_m + i) - gf(rhs, row + i);
+            buf' = sf(buf, row + i, 0.25 * sum);
+        }.buf;
+    }.out
+}
+
+/// Runs `JACOBI_ITERS` double-buffered Jacobi sweeps for the pressure field.
+local solve_pressure(p0: [f64], rhs: [f64], p_tmp0: [f64]) -> PressurePair {
+    r = loop it {
+        initial .p = p0;
+        initial .p_tmp = p_tmp0;
+        while it < JACOBI_ITERS;
+        next_p = jacobi_step(p, rhs, p_tmp);
+        p' = next_p;
+        p_tmp' = p;
+    };
+    PressurePair(p: r.p, p_tmp: r.p_tmp)
+}
+
+/// Projects horizontal velocity `u` onto the divergence-free subspace.
+local project_u(u_in: [f64], p: [f64], u_out0: [f64]) -> [f64] {
+    loop j {
+        initial .out = u_out0;
+        while j < GRID_N;
+        row = j * GRID_N;
+        out' = loop i {
+            initial .buf = out;
+            while i < GRID_N;
+            im = bitAnd(i - 1, GRID_MASK);
+            val = gf(u_in, row + i) - DT_INV_DX * (gf(p, row + i) - gf(p, row + im));
+            buf' = sf(buf, row + i, val);
+        }.buf;
+    }.out
+}
+
+/// Projects vertical velocity `v` onto the divergence-free subspace.
+local project_v(v_in: [f64], p: [f64], v_out0: [f64]) -> [f64] {
+    loop j {
+        initial .out = v_out0;
+        while j < GRID_N;
+        jm = bitAnd(j - 1, GRID_MASK);
+        row = j * GRID_N;
+        row_m = jm * GRID_N;
+        out' = loop i {
+            initial .buf = out;
+            while i < GRID_N;
+            val = gf(v_in, row + i) - DT_INV_DX * (gf(p, row + i) - gf(p, row_m + i));
+            buf' = sf(buf, row + i, val);
+        }.buf;
+    }.out
+}
+
+/// Advances the Chorin projection Navier-Stokes solver for `steps` timesteps.
+local run_solver(steps: int) -> FlowState {
+    r = loop step {
+        initial .u = init_u_field();
+        initial .v = init_v_field();
+        initial .u_tmp = init_zeros(GRID_CELLS);
+        initial .v_tmp = init_zeros(GRID_CELLS);
+        initial .p = init_zeros(GRID_CELLS);
+        initial .p_tmp = init_zeros(GRID_CELLS);
+        initial .rhs = init_zeros(GRID_CELLS);
+        while step < steps;
+        u_adv = advect_u(u, v, u_tmp);
+        v_adv = advect_v(u, v, v_tmp);
+        rhs_next = compute_rhs(u_adv, v_adv, rhs);
+        pp = solve_pressure(p, rhs_next, p_tmp);
+        u' = project_u(u_adv, pp.p, u);
+        v' = project_v(v_adv, pp.p, v);
+        u_tmp' = u_adv;
+        v_tmp' = v_adv;
+        p' = pp.p;
+        p_tmp' = pp.p_tmp;
+        rhs' = rhs_next;
+    };
+    FlowState(u: r.u, v: r.v, p: r.p)
+}
+
+/// Computes kinetic energy, enstrophy, peak vorticity, max divergence, and FNV-1a digest.
+local summarize_flow(u: [f64], v: [f64], p: [f64]) -> CfdSummary {
+    r = loop j {
+        initial .ke = 0.0;
+        initial .ens = 0.0;
+        initial .mv = 0.0;
+        initial .md = 0.0;
+        initial .h = Hash64(hi: FNV64_OFF_HI, lo: FNV64_OFF_LO);
+        while j < GRID_N;
+        jp = bitAnd(j + 1, GRID_MASK);
+        jm = bitAnd(j - 1, GRID_MASK);
+        row = j * GRID_N;
+        row_p = jp * GRID_N;
+        row_m = jm * GRID_N;
+        rr = loop i {
+            initial .rke = ke;
+            initial .rens = ens;
+            initial .rmv = mv;
+            initial .rmd = md;
+            initial .rh = h;
+            while i < GRID_N;
+            ip = bitAnd(i + 1, GRID_MASK);
+            im = bitAnd(i - 1, GRID_MASK);
+            idx = row + i;
+            uc = gf(u, idx);
+            vc = gf(v, idx);
+            pc = gf(p, idx);
+            vort = (vc - gf(v, row + im) - (uc - gf(u, row_m + i))) * INV_DX;
+            av = abs_f64(vort);
+            dvg = (gf(u, row + ip) - uc + (gf(v, row_p + i) - vc)) * INV_DX;
+            ad = abs_f64(dvg);
+            h1 = fnv64_step(rh, round_i64(uc * SCALE_E6));
+            h2 = fnv64_step(h1, round_i64(vc * SCALE_E6));
+            h3 = fnv64_step(h2, round_i64(pc * SCALE_E6));
+            rke' = rke + (uc * uc + vc * vc);
+            rens' = rens + vort * vort;
+            rmv' = if av > rmv { av } else { rmv };
+            rmd' = if ad > rmd { ad } else { rmd };
+            rh' = fnv64_step(h3, round_i64(vort * SCALE_E6));
+        };
+        ke' = rr.rke;
+        ens' = rr.rens;
+        mv' = rr.rmv;
+        md' = rr.rmd;
+        h' = rr.rh;
+    };
+    CfdSummary(ke: HALF_DX2 * r.ke, enstrophy: HALF_DX2 * r.ens, max_vort: r.mv, max_div: r.md, digest: r.h)
+}
+
+/// Formats a 4-bit nibble as a lowercase hexadecimal character.
+local hex_digit(n: int) -> Utf8String = match n {
+    0 -> "0",
+    1 -> "1",
+    2 -> "2",
+    3 -> "3",
+    4 -> "4",
+    5 -> "5",
+    6 -> "6",
+    7 -> "7",
+    8 -> "8",
+    9 -> "9",
+    10 -> "a",
+    11 -> "b",
+    12 -> "c",
+    13 -> "d",
+    14 -> "e",
+    _ -> "f",
+};
+
+/// Formats an unsigned 32-bit integer as 8 lowercase hexadecimal characters.
+local u32_hex(v: int) -> Utf8String {
+    parts = for k in 0..<8 { hex_digit(bitAnd(shr(v, (7 - k) * 4), 15)) };
+    parts.concat("")
+}
+
+/// Parses a positive decimal integer CLI argument with fallback default.
+local parse_pos_int(s: Utf8String, def_val: int) -> int {
+    bs = s.bytes();
+    r = loop i {
+        initial .acc = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bs[i];
+        if b >= 48 && b <= 57 {
+            next = acc * 10 + (b - 48);
+            if next > MAX_SCALE {
+                ok' = false;
+            } else {
+                acc' = next;
+            };
+        } else {
+            ok' = false;
+        };
+    };
+    if r.ok && r.acc > 0 { r.acc } else { def_val }
+}
+
+/// CLI entrypoint for the 2D Navier-Stokes Chorin projection fluid solver benchmark.
+main(m: MainArgs) -> int {
+    scale = if m.args.len > 1 { parse_pos_int(m.args[1], 1) } else { 1 };
+    steps = BASE_STEPS * scale;
+    st = run_solver(steps);
+    sm = summarize_flow(st.u, st.v, st.p);
+    ke_e6 = round_i64(sm.ke * SCALE_E6);
+    ens_e6 = round_i64(sm.enstrophy * SCALE_E6);
+    mv_e6 = round_i64(sm.max_vort * SCALE_E6);
+    md_e6 = round_i64(sm.max_div * SCALE_E6);
+    hex = u32_hex(sm.digest.hi) ++ u32_hex(sm.digest.lo);
+    m.stdout <- "vortex_cfd scale=${scale} nx=${GRID_N} ny=${GRID_N} steps=${steps} jacobi=${JACOBI_ITERS}\n"
+        ++ "result ke_e6=${ke_e6} enstrophy_e6=${ens_e6} max_vort_e6=${mv_e6}"
+        ++ " max_div_e6=${md_e6} fnv64=${hex}\n";
+    0
+}
