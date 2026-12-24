@@ -1,0 +1,494 @@
+//! Real-Time Audio DSP Pipeline Benchmark (Pure Zed, `PortCaps = []`).
+//!
+//! 8-Band Parametric Biquad IIR EQ (hardcoded 48 kHz IEEE-754 f64 coefficients, TDF-II) + 4-Comb / 2-Allpass
+//! Stereo Schroeder Reverb + Stereo-Linked Feed-Forward Dynamic Limiter, processing `N * 16384` stereo frames
+//! (`1x: N=1`, `8x: N=8`, 256-frame DSP blocks) with zero libm transcendentals, Perceus `rc == 1` in-place
+//! `.set(...)` buffers, RMS/peak metering, and 64-bit FNV-1a PCM16 checksum.
+
+local BLOCK_N: int = 256;
+
+local BLOCKS_PER_UNIT: int = 64;
+
+local U32_MASK: int = 4294967295;
+
+local FNV64_OFF_HI: int = 3421674724;
+
+local FNV64_OFF_LO: int = 2216829733;
+
+/// Scalar oscillator and noise state carried across 256-frame synthesis blocks.
+struct SynthSt {
+    p0: f64 = 0.0,
+    p1: f64 = 0.0,
+    p2: f64 = 0.0,
+    p3: f64 = 0.0,
+    burst: f64 = 1.0,
+    lcg: int = 1337421,
+}
+
+/// Scalar limiter envelope, RMS/peak meters, and split-32 64-bit FNV-1a state.
+struct MeterSt {
+    lim_env: f64 = 0.0,
+    sum_sq: f64 = 0.0,
+    peak: f64 = 0.0,
+    h_hi: int = FNV64_OFF_HI,
+    h_lo: int = FNV64_OFF_LO,
+}
+
+/// Bounds-safe `int` array read returning `0` on out-of-range index.
+local gi(v: [int], idx: int) -> int = if idx >= 0 && idx < v.len { v[idx] } else { 0 };
+
+/// Bounds-safe Perceus `rc == 1` in-place `int` array update.
+local si(v: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < v.len { v.set(idx, val) } else { v };
+
+/// Bounds-safe `f64` array read returning `0.0` on out-of-range index.
+local gf(v: [f64], idx: int) -> f64 = if idx >= 0 && idx < v.len { v[idx] } else { 0.0 };
+
+/// Bounds-safe Perceus `rc == 1` in-place `f64` array update.
+local sf(v: [f64], idx: int, val: f64) -> [f64] = if idx >= 0 && idx < v.len { v.set(idx, val) } else { v };
+
+/// Absolute value of `f64` [x].
+local abs_f64(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
+
+/// Wraps phase accumulator [p] into `[0.0, 1.0)`.
+local wrap1(p: f64) -> f64 = if p >= 1.0 { p - 1.0 } else { p };
+
+/// Deterministic 5th-order polynomial sine on turns `t in [0.0, 1.0)` matching C99 `sin_turns`.
+local sin_turns(t: f64) -> f64 {
+    u = if t < 0.25 { 4.0 * t } else if t < 0.75 { 2.0 - 4.0 * t } else { 4.0 * t - 4.0 };
+    u2 = u * u;
+    u * (1.5707963267948966 + u2 * (-0.6459640975062463 + u2 * 0.07969262624616704))
+}
+
+/// Rounds `f64` [x] away-from-zero half to nearest `int` matching C99 `round_i64`.
+local round_i64(x: f64) -> int {
+    adj = if x >= 0.0 { x + 0.5 } else { x - 0.5 };
+    int(adj) else #notFinite -> @sentinel 0
+}
+
+/// Pure-arithmetic range-reduced Newton-Raphson `sqrt` matching C99 `sqrt_pure` bit-for-bit.
+local sqrt_pure(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0;
+    };
+    r1 = loop {
+        initial .m = x;
+        initial .sc = 1.0;
+        while m < 0.25;
+        m' = m * 4.0;
+        sc' = sc * 0.5;
+    };
+    r2 = loop {
+        initial .m = r1.m;
+        initial .sc = r1.sc;
+        while m >= 1.0;
+        m' = m * 0.25;
+        sc' = sc * 2.0;
+    };
+    y = loop i {
+        initial .cur = 0.5 + 0.5 * r2.m;
+        while i < 8;
+        cur' = 0.5 * (cur + r2.m / cur);
+    }.cur;
+    y * r2.sc
+}
+
+/// Computes the next low 32-bit word of a split-32 64-bit FNV-1a byte fold.
+local fnv_next_lo(lo: int, b: int) -> int = bitAnd(bitXor(lo, bitAnd(b, 255)) * 435, U32_MASK);
+
+/// Computes the next high 32-bit word of a split-32 64-bit FNV-1a byte fold.
+local fnv_next_hi(hi: int, lo: int, b: int) -> int {
+    xlo = bitXor(lo, bitAnd(b, 255));
+    bitAnd(hi * 435 + shr(xlo * 435, 32) + bitAnd(xlo, 16777215) * 256, U32_MASK)
+}
+
+/// Quantizes `f64` [sample] to signed 16-bit PCM encoded as unsigned `[0, 65535]`.
+local pcm16_u16(sample: f64) -> int {
+    cs = if sample < -1.0 { -1.0 } else if sample > 1.0 { 1.0 } else { sample };
+    q0 = round_i64(cs * 32767.0);
+    q = if q0 < -32768 { -32768 } else if q0 > 32767 { 32767 } else { q0 };
+    if q < 0 { q + 65536 } else { q }
+}
+
+/// Formats a 4-bit nibble as a lowercase hexadecimal character.
+local hex_digit(n: int) -> Utf8String = match n {
+    0 -> "0",
+    1 -> "1",
+    2 -> "2",
+    3 -> "3",
+    4 -> "4",
+    5 -> "5",
+    6 -> "6",
+    7 -> "7",
+    8 -> "8",
+    9 -> "9",
+    10 -> "a",
+    11 -> "b",
+    12 -> "c",
+    13 -> "d",
+    14 -> "e",
+    _ -> "f",
+};
+
+/// Formats an unsigned 32-bit integer as 8 lowercase hexadecimal characters.
+local u32_hex(v: int) -> Utf8String {
+    parts = for k in 0..<8 { hex_digit(bitAnd(shr(v, (7 - k) * 4), 15)) };
+    parts.concat("")
+}
+
+/// Formats a non-negative integer [v] as base-10 decimal digits.
+local u_to_dec(v: int) -> Utf8String {
+    if v == 0 {
+        return "0";
+    };
+    r = loop {
+        initial .x = v;
+        initial .out = "";
+        while x > 0;
+        out' = hex_digit(x mod 10) ++ out;
+        x' = x div 10;
+    };
+    r.out
+}
+
+/// Parses a positive decimal integer CLI argument with fallback default.
+local parse_pos_int(s: Utf8String, def_val: int) -> int {
+    bs = s.bytes();
+    if bs.len == 0 {
+        return def_val;
+    };
+    r = loop i {
+        initial .acc = 0;
+        initial .ok = true;
+        while i < bs.len;
+        b = bs[i];
+        if b >= 48 && b <= 57 {
+            next = acc * 10 + (b - 48);
+            if next > 1000000 {
+                ok' = false;
+            } else {
+                acc' = next;
+            };
+        } else {
+            ok' = false;
+        };
+    };
+    if r.ok && r.acc > 0 { r.acc } else { def_val }
+}
+
+/// Returns hardcoded 48 kHz 8-band biquad IEEE-754 `f64` coefficients `{b0, b1, b2, a1, a2} * 8`.
+local make_eq_coeffs() -> [f64] = [
+    0.99630444296934917,
+    -1.9926088859386983,
+    0.99630444296934917,
+    -1.9925952287503019,
+    0.99262254312709497,
+    1.0016016782329504,
+    -1.9829902537073576,
+    0.98159050617891908,
+    -1.983019741064115,
+    0.98316269705511194,
+    0.99612358958849667,
+    -1.9679476057337106,
+    0.97287824438618287,
+    -1.9679476057337106,
+    0.96900183397467965,
+    1.0065475165795406,
+    -1.9245799657070433,
+    0.92398363237753844,
+    -1.9245799657070433,
+    0.930531148957079,
+    0.98880308021161267,
+    -1.8230908921731186,
+    0.87000427405821346,
+    -1.8230908921731186,
+    0.85880735426982635,
+    1.0494543078673635,
+    -1.5277702478913815,
+    0.65398719184923659,
+    -1.5277702478913815,
+    0.70344149971660019,
+    1.1627848976530646,
+    -0.79050060475909312,
+    0.29591698181181869,
+    -0.55920188206265509,
+    0.2274031567684448,
+    0.4651530771650465,
+    0.930306154330093,
+    0.4651530771650465,
+    0.62020410288672856,
+    0.24040820577345756,
+];
+
+/// Returns base offsets into the flat Schroeder delay buffer for 8 comb + 4 allpass lines.
+local make_delay_off() -> [int] = [0, 1116, 2304, 3581, 4937, 6076, 7287, 8587, 9966, 10191, 10747, 10995];
+
+/// Returns circular buffer lengths for the 8 comb + 4 allpass Schroeder reverb lines.
+local make_delay_len() -> [int] = [1116, 1188, 1277, 1356, 1139, 1211, 1300, 1379, 225, 556, 248, 579];
+
+/// Synthesizes one 256-frame stereo input block into [bl0] and [br0] in-place (`rc == 1`).
+local synth_block(base_n: int, bl0: [f64], br0: [f64], st: SynthSt) -> ([f64], [f64], SynthSt) {
+    step0 = 110.0 / 48000.0;
+    step1 = 440.0 / 48000.0;
+    step2 = 1320.0 / 48000.0;
+    step3 = 3520.0 / 48000.0;
+    r = loop i {
+        initial .bl = bl0;
+        initial .br = br0;
+        initial .p0 = st.p0;
+        initial .p1 = st.p1;
+        initial .p2 = st.p2;
+        initial .p3 = st.p3;
+        initial .burst = st.burst;
+        initial .lcg = st.lcg;
+        while i < BLOCK_N;
+        nburst = if bitAnd(base_n + i, 2047) == 0 { 1.0 } else { burst * 0.996 };
+        nlcg = bitAnd(lcg * 1103515245 + 12345, 2147483647);
+        noise = (f64(nlcg) / 1073741824.0 - 1.0) * 0.06;
+        s0 = sin_turns(p0);
+        tone_l = 0.35 * s0 + 0.28 * sin_turns(p1) + 0.18 * sin_turns(p2) + 0.12 * sin_turns(p3);
+        tone_r = 0.35 * s0
+            + 0.28 * sin_turns(wrap1(p1 + 0.125))
+            + 0.18 * sin_turns(wrap1(p2 + 0.25))
+            + 0.12 * sin_turns(wrap1(p3 + 0.375));
+        amp = 0.45 + 0.85 * nburst;
+        bl' = sf(bl, i, tone_l * amp + noise);
+        br' = sf(br, i, tone_r * amp - noise);
+        p0' = wrap1(p0 + step0);
+        p1' = wrap1(p1 + step1);
+        p2' = wrap1(p2 + step2);
+        p3' = wrap1(p3 + step3);
+        burst' = nburst;
+        lcg' = nlcg;
+    };
+    (r.bl, r.br, SynthSt(p0: r.p0, p1: r.p1, p2: r.p2, p3: r.p3, burst: r.burst, lcg: r.lcg))
+}
+
+/// Runs one biquad band over a 256-sample mono block with `z1`/`z2` held in registers.
+local eq_band_mono(buf0: [f64], eq_c: [f64], cb: int, z1_0: f64, z2_0: f64) -> ([f64], f64, f64) {
+    b0 = gf(eq_c, cb);
+    b1 = gf(eq_c, cb + 1);
+    b2 = gf(eq_c, cb + 2);
+    a1 = gf(eq_c, cb + 3);
+    a2 = gf(eq_c, cb + 4);
+    r = loop i {
+        initial .buf = buf0;
+        initial .z1 = z1_0;
+        initial .z2 = z2_0;
+        while i < BLOCK_N;
+        x = gf(buf, i);
+        y = b0 * x + z1;
+        z1' = b1 * x - a1 * y + z2;
+        z2' = b2 * x - a2 * y;
+        buf' = sf(buf, i, y);
+    };
+    (r.buf, r.z1, r.z2)
+}
+
+/// Applies the 8-band cascaded stereo biquad IIR EQ over a 256-frame block in-place.
+local eq_block(bl0: [f64], br0: [f64], eq_c: [f64], eq_z0: [f64]) -> ([f64], [f64], [f64]) {
+    r = loop b {
+        initial .bl = bl0;
+        initial .br = br0;
+        initial .ez = eq_z0;
+        while b < 8;
+        cb = b * 5;
+        sb = b * 4;
+        (bl1, z1l, z2l) = eq_band_mono(bl, eq_c, cb, gf(ez, sb), gf(ez, sb + 1));
+        (br1, z1r, z2r) = eq_band_mono(br, eq_c, cb, gf(ez, sb + 2), gf(ez, sb + 3));
+        ez1 = sf(ez, sb, z1l);
+        ez2 = sf(ez1, sb + 1, z2l);
+        ez3 = sf(ez2, sb + 2, z1r);
+        ez' = sf(ez3, sb + 3, z2r);
+        bl' = bl1;
+        br' = br1;
+    };
+    (r.bl, r.br, r.ez)
+}
+
+/// Runs one damped comb line over a 256-sample block, accumulating into [w0].
+local comb_line(inp: [f64], w0: [f64], db0: [f64], off: int, dl: int, p0: int, f0: f64, fst: bool) -> (
+    [f64],
+    [f64],
+    int,
+    f64,
+) {
+    r = loop i {
+        initial .w = w0;
+        initial .db = db0;
+        initial .pos = p0;
+        initial .flt = f0;
+        while i < BLOCK_N;
+        idx = off + pos;
+        out = gf(db, idx);
+        nf = out * 0.75 + flt * 0.25;
+        db' = sf(db, idx, gf(inp, i) + nf * 0.805);
+        npos = pos + 1;
+        pos' = if npos == dl { 0 } else { npos };
+        flt' = nf;
+        w' = sf(w, i, if fst { out } else { gf(w, i) + out });
+    };
+    (r.w, r.db, r.pos, r.flt)
+}
+
+/// Runs one Schroeder allpass line over a 256-sample block in-place on [w0].
+local allpass_line(w0: [f64], db0: [f64], off: int, dl: int, p0: int, sc: f64) -> ([f64], [f64], int) {
+    r = loop i {
+        initial .w = w0;
+        initial .db = db0;
+        initial .pos = p0;
+        while i < BLOCK_N;
+        idx = off + pos;
+        x = gf(w, i) * sc;
+        b = gf(db, idx);
+        db' = sf(db, idx, x + b * 0.5);
+        w' = sf(w, i, b - x);
+        npos = pos + 1;
+        pos' = if npos == dl { 0 } else { npos };
+    };
+    (r.w, r.db, r.pos)
+}
+
+/// Applies 4 parallel damped combs and 2 series allpasses for one reverb channel.
+local reverb_ch(
+    inp: [f64],
+    w0: [f64],
+    db0: [f64],
+    dp0: [int],
+    cf0: [f64],
+    d_off: [int],
+    d_len: [int],
+    c_base: int,
+    a_base: int,
+) -> ([f64], [f64], [int], [f64]) {
+    rc = loop c {
+        initial .w = w0;
+        initial .db = db0;
+        initial .dp = dp0;
+        initial .cf = cf0;
+        while c < 4;
+        k = c_base + c;
+        (w1, db1, p1, f1) = comb_line(inp, w, db, gi(d_off, k), gi(d_len, k), gi(dp, k), gf(cf, k), c == 0);
+        w' = w1;
+        db' = db1;
+        dp' = si(dp, k, p1);
+        cf' = sf(cf, k, f1);
+    };
+    ra = loop a {
+        initial .w = rc.w;
+        initial .db = rc.db;
+        initial .dp = rc.dp;
+        while a < 2;
+        k = a_base + a;
+        sc = if a == 0 { 0.25 } else { 1.0 };
+        (w1, db1, p1) = allpass_line(w, db, gi(d_off, k), gi(d_len, k), gi(dp, k), sc);
+        w' = w1;
+        db' = db1;
+        dp' = si(dp, k, p1);
+    };
+    (ra.w, ra.db, ra.dp, rc.cf)
+}
+
+/// Applies stereo dry/wet mix, feed-forward dynamic limiter, RMS/peak metering, and FNV-1a PCM16.
+local limit_meter_block(bl: [f64], br: [f64], wl: [f64], wr: [f64], ms: MeterSt) -> MeterSt {
+    att = 0.95918945710913817;
+    rel = 0.99958342012683377;
+    att_1m = 1.0 - att;
+    rel_1m = 1.0 - rel;
+    r = loop i {
+        initial .lim_env = ms.lim_env;
+        initial .sum_sq = ms.sum_sq;
+        initial .peak = ms.peak;
+        initial .h_hi = ms.h_hi;
+        initial .h_lo = ms.h_lo;
+        while i < BLOCK_N;
+        mix_l = 0.68 * gf(bl, i) + 0.32 * gf(wl, i);
+        mix_r = 0.68 * gf(br, i) + 0.32 * gf(wr, i);
+        al = abs_f64(mix_l);
+        ar = abs_f64(mix_r);
+        peak_in = if al > ar { al } else { ar };
+        nenv = if peak_in > lim_env { att * lim_env + att_1m * peak_in } else {
+            rel * lim_env + rel_1m * peak_in
+        };
+        gain = if nenv > 0.85 { 0.85 / nenv } else { 1.0 };
+        out_l = mix_l * gain;
+        out_r = mix_r * gain;
+        aol = abs_f64(out_l);
+        aor = abs_f64(out_r);
+        mp = if aol > aor { aol } else { aor };
+        ul = pcm16_u16(out_l);
+        ur = pcm16_u16(out_r);
+        h1 = fnv_next_hi(h_hi, h_lo, bitAnd(ul, 255));
+        l1 = fnv_next_lo(h_lo, bitAnd(ul, 255));
+        h2 = fnv_next_hi(h1, l1, bitAnd(shr(ul, 8), 255));
+        l2 = fnv_next_lo(l1, bitAnd(shr(ul, 8), 255));
+        h3 = fnv_next_hi(h2, l2, bitAnd(ur, 255));
+        l3 = fnv_next_lo(l2, bitAnd(ur, 255));
+        h_hi' = fnv_next_hi(h3, l3, bitAnd(shr(ur, 8), 255));
+        h_lo' = fnv_next_lo(l3, bitAnd(shr(ur, 8), 255));
+        lim_env' = nenv;
+        sum_sq' = sum_sq + out_l * out_l + out_r * out_r;
+        peak' = if mp > peak { mp } else { peak };
+    };
+    MeterSt(lim_env: r.lim_env, sum_sq: r.sum_sq, peak: r.peak, h_hi: r.h_hi, h_lo: r.h_lo)
+}
+
+/// Executes the full real-time stereo DSP pipeline across [total_blocks] 256-frame blocks.
+local run_pipeline(total_blocks: int) -> MeterSt {
+    eq_c = make_eq_coeffs();
+    d_off = make_delay_off();
+    d_len = make_delay_len();
+    loop blk {
+        initial .bl = for _i in 0..<BLOCK_N { 0.0 };
+        initial .br = for _i in 0..<BLOCK_N { 0.0 };
+        initial .wl = for _i in 0..<BLOCK_N { 0.0 };
+        initial .wr = for _i in 0..<BLOCK_N { 0.0 };
+        initial .eq_z = for _i in 0..<32 { 0.0 };
+        initial .cfilt = for _i in 0..<8 { 0.0 };
+        initial .dpos = for _i in 0..<12 { 0 };
+        initial .dbuf = for _i in 0..<11574 { 0.0 };
+        initial .syn = SynthSt();
+        initial .met = MeterSt();
+        while blk < total_blocks;
+        (bl1, br1, syn1) = synth_block(blk * BLOCK_N, bl, br, syn);
+        (bl2, br2, eq_z1) = eq_block(bl1, br1, eq_c, eq_z);
+        (wl1, db1, dp1, cf1) = reverb_ch(bl2, wl, dbuf, dpos, cfilt, d_off, d_len, 0, 8);
+        (wr1, db2, dp2, cf2) = reverb_ch(br2, wr, db1, dp1, cf1, d_off, d_len, 4, 10);
+        met' = limit_meter_block(bl2, br2, wl1, wr1, met);
+        bl' = bl2;
+        br' = br2;
+        wl' = wl1;
+        wr' = wr1;
+        eq_z' = eq_z1;
+        cfilt' = cf2;
+        dpos' = dp2;
+        dbuf' = db2;
+        syn' = syn1;
+    }.met
+}
+
+/// CLI entrypoint for the Real-Time Audio DSP Pipeline benchmark.
+main(m: MainArgs) -> int {
+    scale = if m.args.len > 1 { parse_pos_int(m.args[1], 1) } else { 1 };
+    total_blocks = scale * BLOCKS_PER_UNIT;
+    total_frames = total_blocks * BLOCK_N;
+    total_samples = total_frames * 2;
+    met = run_pipeline(total_blocks);
+    rms = sqrt_pure(met.sum_sq / f64(total_samples));
+    rms_e6 = round_i64(rms * 1000000.0);
+    peak_e6 = round_i64(met.peak * 1000000.0);
+    fnv_hex = u32_hex(met.h_hi) ++ u32_hex(met.h_lo);
+    m.stdout <- "audio_reverb scale="
+        ++ u_to_dec(scale)
+        ++ " frames="
+        ++ u_to_dec(total_frames)
+        ++ " samples="
+        ++ u_to_dec(total_samples)
+        ++ "\nrms_e6="
+        ++ u_to_dec(rms_e6)
+        ++ " peak_e6="
+        ++ u_to_dec(peak_e6)
+        ++ " fnv64="
+        ++ fnv_hex
+        ++ "\n";
+    0
+}

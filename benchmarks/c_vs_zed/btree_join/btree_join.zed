@@ -1,0 +1,498 @@
+//! In-Memory Arena B+Tree Index + Range-Scan + Hash-Aggregation Mini-Database (`PortCaps = []`).
+//!
+//! Runs N independent rounds (`1x: N=1`, `8x: N=8`, `O(N)`). Each round builds an arena-allocated order-16
+//! B+Tree (`MAX_KEYS = 15`) over 4,096 rows in flat parallel `[int]` arrays (`nkeys`/`next_leaf`/`keys`/
+//! `vals`/`child`) with leaf/internal splits, 512 point lookups, 128 leaf-linked range scans, and a
+//! linear-probing hash-join + 32-bucket sum/min/max aggregation against a 512-row dimension table.
+
+local MAX_KEYS: int = 15;
+
+local N_INSERT: int = 4096;
+
+local U32_MASK: int = 4294967295;
+
+/// Frozen order-16 B+Tree arena (`next_leaf[u] == -2` marks internal nodes, `>= -1` marks leaves).
+struct BTree {
+    nkeys: [int] = [],
+    next_leaf: [int] = [],
+    keys: [int] = [],
+    vals: [int] = [],
+    child: [int] = [],
+    ins_keys: [int] = [],
+    root: int = 0,
+    num_nodes: int = 0,
+    height: int = 0,
+    leaf_count: int = 0,
+    seed_out: int = 0,
+}
+
+/// Open-addressed 1024-slot linear-probing hash table for the 512-row dimension table.
+struct DimHT { ht_key: [int] = [], ht_bkt: [int] = [], ht_wt: [int] = [] }
+
+/// Cumulative deterministic metrics and split-32 FNV-1a state across all executed rounds.
+struct BenchStats {
+    height: int = 0,
+    leaves: int = 0,
+    nodes: int = 0,
+    point_hits: int = 0,
+    point_sum: int = 0,
+    range_rows: int = 0,
+    range_sum: int = 0,
+    join_matches: int = 0,
+    agg_sum: int = 0,
+    agg_min: int = 1000000000000,
+    agg_max: int = 0,
+    h_hi: int = 3421674724,
+    h_lo: int = 2216829733,
+}
+
+local gi(a: [int], i: int) -> int = if i >= 0 && i < a.len { a[i] } else { 0 };
+
+local si(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local lcg_next(s: int) -> int = bitAnd(s * 1103515245 + 12345, 2147483647);
+
+local dim_hash(k: int) -> int = bitAnd(shr((k + 1) * 2654435761, 15), 1023);
+
+local fnv_u32(hi0: int, lo0: int, v: int) -> (int, int) {
+    x0 = bitXor(lo0, bitAnd(v, 255));
+    p0 = x0 * 435;
+    h1 = bitAnd(hi0 * 435 + shr(p0, 32) + bitAnd(x0, 16777215) * 256, U32_MASK);
+    x1 = bitXor(bitAnd(p0, U32_MASK), bitAnd(shr(v, 8), 255));
+    p1 = x1 * 435;
+    h2 = bitAnd(h1 * 435 + shr(p1, 32) + bitAnd(x1, 16777215) * 256, U32_MASK);
+    x2 = bitXor(bitAnd(p1, U32_MASK), bitAnd(shr(v, 16), 255));
+    p2 = x2 * 435;
+    h3 = bitAnd(h2 * 435 + shr(p2, 32) + bitAnd(x2, 16777215) * 256, U32_MASK);
+    x3 = bitXor(bitAnd(p2, U32_MASK), bitAnd(shr(v, 24), 255));
+    p3 = x3 * 435;
+    (bitAnd(h3 * 435 + shr(p3, 32) + bitAnd(x3, 16777215) * 256, U32_MASK), bitAnd(p3, U32_MASK))
+}
+
+local fnv_u64(hi: int, lo: int, v: int) -> (int, int) {
+    (h1, l1) = fnv_u32(hi, lo, bitAnd(v, U32_MASK));
+    fnv_u32(h1, l1, bitAnd(shr(v, 32), U32_MASK))
+}
+
+local hex_digit(n: int) -> Utf8String = if n < 10 { "${n}" } else if n == 10 { "a" } else if n == 11 {
+    "b"
+} else if n == 12 { "c" } else if n == 13 { "d" } else if n == 14 { "e" } else { "f" };
+
+local u32_hex(v: int) -> Utf8String = for k in 0..<8 { hex_digit(bitAnd(shr(v, (7 - k) * 4), 15)) }.concat(
+    "",
+);
+
+local parse_pos_int(s: Utf8String, def_val: int) -> int {
+    bs = s.bytes();
+    r = loop i {
+        initial .acc = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bs[i];
+        valid = b >= 48 && b <= 57 && acc <= 100000;
+        acc' = if valid { acc * 10 + (b - 48) } else { acc };
+        ok' = valid;
+    };
+    if r.ok && r.acc > 0 && r.acc <= 1000000 { r.acc } else { def_val }
+}
+
+local lower_bound(keys: [int], base: int, n: int, key: int) -> int = loop {
+    initial .lo = 0;
+    initial .hi = n;
+    while lo < hi;
+    mid = shr(lo + hi, 1);
+    lt = gi(keys, base + mid) < key;
+    lo' = if lt { mid + 1 } else { lo };
+    hi' = if lt { hi } else { mid };
+}.lo;
+
+local shift_right(arr: [int], base: int, from: int, count: int) -> [int] = loop {
+    initial .a = arr;
+    initial .j = count - 1;
+    while j >= from;
+    v = gi(a, base + j);
+    a' = si(a, base + j + 1, v);
+    j' = j - 1;
+}.a;
+
+local copy_slice(arr: [int], src: int, dst: int, count: int) -> [int] = loop k {
+    initial .a = arr;
+    while k < count;
+    v = gi(a, src + k);
+    a' = si(a, dst + k, v);
+}.a;
+
+/// Splits full child `ci` of non-full internal node `p` (handles both leaf and internal splits).
+local split_child(
+    p: int,
+    ci: int,
+    nk: [int],
+    nl: [int],
+    ks: [int],
+    vs: [int],
+    ch: [int],
+    nn: int,
+    lc: int,
+) -> ([int], [int], [int], [int], [int], int, int) {
+    pb = shl(p, 4);
+    y = gi(ch, pb + ci);
+    yb = shl(y, 4);
+    zb = shl(nn, 4);
+    old_nl = gi(nl, y);
+    yl = if old_nl >= -1 { 1 } else { 0 };
+    pn = gi(nk, p);
+    sep = gi(ks, yb + if yl == 1 { 8 } else { 7 });
+    ks1 = copy_slice(ks, yb + 8, zb, 7);
+    vs1 = if yl == 1 { copy_slice(vs, yb + 8, zb, 7) } else { vs };
+    ch1 = if yl == 1 { ch } else { copy_slice(ch, yb + 8, zb, 8) };
+    nl1 = if yl == 1 { si(si(nl, nn, old_nl), y, nn) } else { si(nl, nn, -2) };
+    nk1 = si(si(nk, y, if yl == 1 { 8 } else { 7 }), nn, 7);
+    ks2 = si(shift_right(ks1, pb, ci, pn), pb + ci, sep);
+    ch2 = si(shift_right(ch1, pb, ci + 1, pn + 1), pb + ci + 1, nn);
+    (si(nk1, p, pn + 1), nl1, ks2, vs1, ch2, nn + 1, lc + yl)
+}
+
+/// Inserts `(key, val)` using top-down preemptive splitting across root, internal, and leaf nodes.
+local btree_insert(
+    key: int,
+    val: int,
+    nk0: [int],
+    nl0: [int],
+    ks0: [int],
+    vs0: [int],
+    ch0: [int],
+    rt0: int,
+    nn0: int,
+    ht0: int,
+    lc0: int,
+) -> ([int], [int], [int], [int], [int], int, int, int, int) {
+    (nk1, nl1, ks1, vs1, ch1, rt1, nn1, ht1, lc1) = if gi(nk0, rt0) == MAX_KEYS {
+        nkr = si(nk0, nn0, 0);
+        chr = si(ch0, shl(nn0, 4), rt0);
+        (na, la, ka, va, ca, ma, fa) = split_child(nn0, 0, nkr, nl0, ks0, vs0, chr, nn0 + 1, lc0);
+        (na, la, ka, va, ca, nn0, ma, ht0 + 1, fa)
+    } else { (nk0, nl0, ks0, vs0, ch0, rt0, nn0, ht0, lc0) };
+    dr = loop {
+        initial .u = rt1;
+        initial .nk = nk1;
+        initial .nl = nl1;
+        initial .ks = ks1;
+        initial .vs = vs1;
+        initial .ch = ch1;
+        initial .nn = nn1;
+        initial .lc = lc1;
+        initial .done = false;
+        while !done;
+        ub = shl(u, 4);
+        un = gi(nk, u);
+        if gi(nl, u) != -2 {
+            pos = lower_bound(ks, ub, un, key);
+            if pos < un && gi(ks, ub + pos) == key {
+                vs' = si(vs, ub + pos, val);
+            } else {
+                ks' = si(shift_right(ks, ub, pos, un), ub + pos, key);
+                vs' = si(shift_right(vs, ub, pos, un), ub + pos, val);
+                nk' = si(nk, u, un + 1);
+            };
+            done' = true;
+        } else {
+            ci0 = lower_bound(ks, ub, un, key + 1);
+            c0 = gi(ch, ub + ci0);
+            if gi(nk, c0) == MAX_KEYS {
+                (n2, l2, k2, v2, c2, m2, f2) = split_child(u, ci0, nk, nl, ks, vs, ch, nn, lc);
+                ci1 = if key >= gi(k2, ub + ci0) { ci0 + 1 } else { ci0 };
+                u' = gi(c2, ub + ci1);
+                nk' = n2;
+                nl' = l2;
+                ks' = k2;
+                vs' = v2;
+                ch' = c2;
+                nn' = m2;
+                lc' = f2;
+            } else {
+                u' = c0;
+            };
+        };
+    };
+    (dr.nk, dr.nl, dr.ks, dr.vs, dr.ch, rt1, dr.nn, ht1, dr.lc)
+}
+
+/// Allocates the flat node arena and inserts 4,096 pseudo-random `(key, payload)` rows.
+local build_btree(seed0: int) -> BTree {
+    st = loop i {
+        initial .s = seed0;
+        initial .nk = for _i in 0..<1024 { 0 };
+        initial .nl = si(for _i in 0..<1024 { -2 }, 0, -1);
+        initial .ks = for _i in 0..<16384 { 0 };
+        initial .vs = for _i in 0..<16384 { 0 };
+        initial .ch = for _i in 0..<16384 { -1 };
+        initial .ik: [int] = [];
+        initial .rt = 0;
+        initial .nn = 1;
+        initial .ht = 1;
+        initial .lc = 1;
+        while i < N_INSERT;
+        s1 = lcg_next(s);
+        s2 = lcg_next(s1);
+        key = bitAnd(shr(s1, 4), 65535);
+        val = shr(s2, 4) mod 50000 + 100;
+        (n1, l1, k1, v1, c1, r1, m1, h1, f1) = btree_insert(key, val, nk, nl, ks, vs, ch, rt, nn, ht, lc);
+        nk' = n1;
+        nl' = l1;
+        ks' = k1;
+        vs' = v1;
+        ch' = c1;
+        ik' = ik.push(key);
+        rt' = r1;
+        nn' = m1;
+        ht' = h1;
+        lc' = f1;
+        s' = s2;
+    };
+    BTree(
+        nkeys: st.nk,
+        next_leaf: st.nl,
+        keys: st.ks,
+        vals: st.vs,
+        child: st.ch,
+        ins_keys: st.ik,
+        root: st.rt,
+        num_nodes: st.nn,
+        height: st.ht,
+        leaf_count: st.lc,
+        seed_out: st.s,
+    )
+}
+
+local find_leaf(bt: BTree, key: int) -> int = loop {
+    initial .u = bt.root;
+    while gi(bt.next_leaf, u) == -2;
+    ub = shl(u, 4);
+    u' = gi(bt.child, ub + lower_bound(bt.keys, ub, gi(bt.nkeys, u), key + 1));
+}.u;
+
+local btree_lookup(bt: BTree, key: int) -> int {
+    leaf = find_leaf(bt, key);
+    lb = shl(leaf, 4);
+    ln = gi(bt.nkeys, leaf);
+    pos = lower_bound(bt.keys, lb, ln, key);
+    if pos < ln && gi(bt.keys, lb + pos) == key { gi(bt.vals, lb + pos) } else { -1 }
+}
+
+/// Runs 512 point lookups (75% targeted hits, 25% random probes) and folds into FNV-1a.
+local run_point_lookups(bt: BTree, seed0: int, hi0: int, lo0: int) -> (int, int, int, int, int) {
+    r = loop q {
+        initial .s = seed0;
+        initial .hits = 0;
+        initial .psum = 0;
+        initial .hi = hi0;
+        initial .lo = lo0;
+        while q < 512;
+        s1 = lcg_next(s);
+        r1 = shr(s1, 4);
+        qk = if bitAnd(q, 3) != 3 { gi(bt.ins_keys, bitAnd(r1, 4095)) } else { bitAnd(r1, 65535) };
+        val = btree_lookup(bt, qk);
+        hits' = hits + if val >= 0 { 1 } else { 0 };
+        psum' = psum + if val >= 0 { val } else { 0 };
+        (h1, l1) = fnv_u32(hi, lo, if val >= 0 { bitOr(shl(qk, 16), val) } else { shl(qk, 16) });
+        hi' = h1;
+        lo' = l1;
+        s' = s1;
+    };
+    (r.hits, r.psum, r.hi, r.lo, r.s)
+}
+
+/// Runs 128 sorted leaf-linked range scans `[lo_k, hi_k]` across `next_leaf` pointers.
+local run_range_scans(bt: BTree, seed0: int, hi0: int, lo0: int) -> (int, int, int, int, int) {
+    r = loop q {
+        initial .s = seed0;
+        initial .rows = 0;
+        initial .rsum = 0;
+        initial .hi = hi0;
+        initial .lo = lo0;
+        while q < 128;
+        s1 = lcg_next(s);
+        s2 = lcg_next(s1);
+        lo_k = shr(s1, 4) mod 58000;
+        hi_k = lo_k + 1500 + shr(s2, 4) mod 4500;
+        sl = find_leaf(bt, lo_k);
+        sc = loop {
+            initial .leaf = sl;
+            initial .pos = lower_bound(bt.keys, shl(sl, 4), gi(bt.nkeys, sl), lo_k);
+            initial .cnt = rows;
+            initial .tot = rsum;
+            initial .h = hi;
+            initial .l = lo;
+            while leaf >= 0;
+            lb = shl(leaf, 4);
+            if pos >= gi(bt.nkeys, leaf) {
+                leaf' = gi(bt.next_leaf, leaf);
+                pos' = 0;
+            } else {
+                k = gi(bt.keys, lb + pos);
+                if k > hi_k {
+                    leaf' = -1;
+                } else {
+                    v = gi(bt.vals, lb + pos);
+                    (h1, l1) = fnv_u32(h, l, bitOr(shl(k, 16), v));
+                    cnt' = cnt + 1;
+                    tot' = tot + v;
+                    h' = h1;
+                    l' = l1;
+                    pos' = pos + 1;
+                };
+            };
+        };
+        rows' = sc.cnt;
+        rsum' = sc.tot;
+        hi' = sc.h;
+        lo' = sc.l;
+        s' = s2;
+    };
+    (r.rows, r.rsum, r.hi, r.lo, r.s)
+}
+
+/// Builds the 512-row dimension table into a 1024-slot open-addressed linear-probing hash table.
+local build_dim_ht(seed0: int) -> DimHT {
+    st = loop d {
+        initial .s = seed0;
+        initial .hk = for _i in 0..<1024 { -1 };
+        initial .hb = for _i in 0..<1024 { 0 };
+        initial .hw = for _i in 0..<1024 { 0 };
+        while d < 512;
+        s1 = lcg_next(s);
+        s2 = lcg_next(s1);
+        s3 = lcg_next(s2);
+        dk = d * 2 + bitAnd(shr(s1, 4), 1);
+        sl = loop {
+            initial .p = dim_hash(dk);
+            while gi(hk, p) != -1;
+            p' = bitAnd(p + 1, 1023);
+        }.p;
+        hk' = si(hk, sl, dk);
+        hb' = si(hb, sl, bitAnd(shr(s2, 4), 31));
+        hw' = si(hw, sl, shr(s3, 4) mod 17 + 1);
+        s' = s3;
+    };
+    DimHT(ht_key: st.hk, ht_bkt: st.hb, ht_wt: st.hw)
+}
+
+local probe_dim(dim: DimHT, fk: int) -> int = loop {
+    initial .sl = dim_hash(fk);
+    initial .found = -1;
+    initial .done = false;
+    while !done;
+    hk = gi(dim.ht_key, sl);
+    if hk == fk || hk == -1 {
+        found' = if hk == fk { sl } else { -1 };
+        done' = true;
+    } else {
+        sl' = bitAnd(sl + 1, 1023);
+    };
+}.found;
+
+/// Streams B+Tree leaves through the dimension hash-join and folds 32 group-by sum/min/max buckets.
+local run_hash_join_agg(bt: BTree, dim: DimHT, h0: int, l0: int) -> (int, int, int, int, int, int) {
+    ag = loop {
+        initial .leaf = 0;
+        initial .pos = 0;
+        initial .bc = for _i in 0..<32 { 0 };
+        initial .bs = for _i in 0..<32 { 0 };
+        initial .bmn = for _i in 0..<32 { 1000000000000 };
+        initial .bmx = for _i in 0..<32 { -1 };
+        initial .mt = 0;
+        while leaf >= 0;
+        lb = shl(leaf, 4);
+        if pos >= gi(bt.nkeys, leaf) {
+            leaf' = gi(bt.next_leaf, leaf);
+            pos' = 0;
+        } else {
+            k = gi(bt.keys, lb + pos);
+            v = gi(bt.vals, lb + pos);
+            sl = probe_dim(dim, bitAnd(k, 1023));
+            if sl >= 0 {
+                b = gi(dim.ht_bkt, sl);
+                metric = v * gi(dim.ht_wt, sl) + bitAnd(k, 255);
+                oc = gi(bc, b);
+                os = gi(bs, b);
+                omn = gi(bmn, b);
+                omx = gi(bmx, b);
+                bc' = si(bc, b, oc + 1);
+                bs' = si(bs, b, os + metric);
+                bmn' = if metric < omn { si(bmn, b, metric) } else { bmn };
+                bmx' = if metric > omx { si(bmx, b, metric) } else { bmx };
+                mt' = mt + 1;
+            };
+            pos' = pos + 1;
+        };
+    };
+    fin = loop b {
+        initial .asum = 0;
+        initial .amin = 1000000000000;
+        initial .amax = 0;
+        initial .hi = h0;
+        initial .lo = l0;
+        while b < 32;
+        cnt = gi(ag.bc, b);
+        bsum = gi(ag.bs, b);
+        bmin = if cnt > 0 { gi(ag.bmn, b) } else { 0 };
+        bmax = if cnt > 0 { gi(ag.bmx, b) } else { 0 };
+        asum' = asum + if cnt > 0 { bsum } else { 0 };
+        amin' = if cnt > 0 && bmin < amin { bmin } else { amin };
+        amax' = if cnt > 0 && bmax > amax { bmax } else { amax };
+        (h1, l1) = fnv_u32(hi, lo, b);
+        (h2, l2) = fnv_u32(h1, l1, cnt);
+        (h3, l3) = fnv_u64(h2, l2, bsum);
+        (h4, l4) = fnv_u64(h3, l3, bmin);
+        (h5, l5) = fnv_u64(h4, l4, bmax);
+        hi' = h5;
+        lo' = l5;
+    };
+    (ag.mt, fin.asum, fin.amin, fin.amax, fin.hi, fin.lo)
+}
+
+/// Executes one independent round and accumulates deterministic metrics into [st].
+local run_round(r: int, st: BenchStats) -> BenchStats {
+    bt = build_btree(bitAnd(135792468 + r * 26544357, 2147483647));
+    (h1, l1) = fnv_u32(st.h_hi, st.h_lo, bt.height);
+    (h2, l2) = fnv_u32(h1, l1, bt.leaf_count);
+    (h3, l3) = fnv_u32(h2, l2, bt.num_nodes);
+    (ph, ps, h4, l4, s1) = run_point_lookups(bt, bt.seed_out, h3, l3);
+    (rr, rs, h5, l5, s2) = run_range_scans(bt, s1, h4, l4);
+    dim = build_dim_ht(s2);
+    (jm, asum, amin, amax, h6, l6) = run_hash_join_agg(bt, dim, h5, l5);
+    BenchStats(
+        height: if bt.height > st.height { bt.height } else { st.height },
+        leaves: st.leaves + bt.leaf_count,
+        nodes: st.nodes + bt.num_nodes,
+        point_hits: st.point_hits + ph,
+        point_sum: st.point_sum + ps,
+        range_rows: st.range_rows + rr,
+        range_sum: st.range_sum + rs,
+        join_matches: st.join_matches + jm,
+        agg_sum: st.agg_sum + asum,
+        agg_min: if jm > 0 && amin < st.agg_min { amin } else { st.agg_min },
+        agg_max: if jm > 0 && amax > st.agg_max { amax } else { st.agg_max },
+        h_hi: h6,
+        h_lo: l6,
+    )
+}
+
+/// CLI entrypoint for the in-memory arena B+Tree index, range-scan, and hash-aggregation benchmark.
+main(m: MainArgs) -> int {
+    scale = if m.args.len > 1 { parse_pos_int(m.args[1], 1) } else { 1 };
+    st = loop r {
+        initial .acc = BenchStats();
+        while r < scale;
+        acc' = run_round(r, acc);
+    }.acc;
+    out_min = if st.join_matches > 0 { st.agg_min } else { 0 };
+    hex = u32_hex(st.h_hi) ++ u32_hex(st.h_lo);
+    m.stdout <- "btree_join scale=${scale} rounds=${scale} inserts=${N_INSERT} lookups=512 scans=128 "
+        ++ "dim=512\ntree height=${st.height} leaves=${st.leaves} nodes=${st.nodes} "
+        ++ "point_hits=${st.point_hits} point_sum=${st.point_sum}\n"
+        ++ "result range_rows=${st.range_rows} range_sum=${st.range_sum} "
+        ++ "join_matches=${st.join_matches} agg_sum=${st.agg_sum} "
+        ++ "agg_min=${out_min} agg_max=${st.agg_max} fnv64=${hex}\n";
+    0
+}
