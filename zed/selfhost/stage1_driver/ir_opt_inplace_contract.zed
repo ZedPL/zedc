@@ -1,0 +1,488 @@
+//! Beyond-Perceus #7 / Risav Karna #1 Opt-In `@inPlace` (`fip`-style) Static Uniqueness Contract Verifier for
+//! `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Never affects unannotated functions (`is_inplace == false` returns `#ok`
+//! immediately). For functions annotated `@inPlace`, verifies every update site operates on a statically
+//! unique (`Card == 1`) value and every heap allocation site is matched with a verified `TryReuse` token (via
+//! `match_perceus_reuse_pairs` or explicit `s1_try_reuse` / `s1_box_reuse` / `s1_box_alloc_reuse`), returning
+//! `#ok` or a precise [InPlaceViolation] naming the instruction, variable, and uniqueness breaker.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_validate};
+import stage1_driver.ir_opt_fip_reuse.{ReusePair, match_perceus_reuse_pairs};
+import stage1_driver.lower_frames.{ExtPool};
+
+local IC = { #none -> -1, #uniq -> 1, #many -> 2 };
+
+local RC = {
+    #none -> 0,
+    #rcDup -> 1,
+    #liveAfter -> 2,
+    #escCall -> 3,
+    #heapStore -> 4,
+    #alias -> 5,
+    #phiAlias -> 6,
+    #badParam -> 7,
+    #unmatched -> 8,
+    #invalid -> 9,
+};
+
+local UPD_EXTS = "|s1_box_set|s1_box_set_rc|s1_arr_set|s1_arr_set_rc|s1_arr_set_checked|"
+    ++ "s1_arr_set_checked_rc|s1_arr_swap|s1_bytes_set|s1_map_set|s1_map_set_rc|"
+    ++ "s1_map_remove|s1_set_insert|s1_set_remove|";
+
+local REUSE_EXTS = "|s1_try_reuse|s1_box_reuse|s1_box_alloc_reuse|";
+
+local RO_EXTS = "|s1_arr_len|s1_arr_get|s1_arr_get_checked|s1_arr_get_unchecked|s1_box_get|"
+    ++ "s1_box_take_field|s1_map_len|s1_map_contains|s1_set_len|s1_bytes_len|s1_rc_drop|";
+
+local ALLOC_EXTS = "|zed_s1_alloc|s1_box_clone|s1_heap_alloc|s1_arr_new|s1_arr_push_rc|"
+    ++ "s1_arr_clone|s1_str_concat|s1_map_new|s1_set_new|s1_bytes_new|s1_bigint_from_i64|";
+
+/// Precise root cause for an `@inPlace` static uniqueness or reuse-token contract violation.
+type InPlaceReason = #rcDup
+    | #liveAfterUpdate
+    | #escapingCall
+    | #heapStoreEscape
+    | #aliasInstr
+    | #phiAlias
+    | #nonUniqueParam
+    | #unmatchedAlloc
+    | #invalidIr;
+
+/// Precise witness naming the exact offending instruction, variable, and uniqueness-breaking site.
+struct InPlaceViolation {
+    instr_idx: int,
+    var_vreg: int,
+    breaker_idx: int,
+    breaker_name: Utf8String,
+    reason: InPlaceReason,
+}
+
+/// Verdict returned by [verify_inplace_contract].
+type InPlaceVerdict = #ok | #violation(InPlaceViolation);
+
+/// Full verification report returned by [verify_inplace_contract_all] and [verify_inplace_workspace].
+struct InPlaceReport {
+    verdict: InPlaceVerdict,
+    skipped_unannotated: bool,
+    updates_checked: int,
+    allocs_checked: int,
+    reuse_tokens_verified: int,
+    violations: [InPlaceViolation],
+}
+
+local struct CardInfo { card: [int], breaker: [int], rcode: [int] }
+
+local struct BreakerHit { ok: bool, breaker: int, rcode: int }
+
+local struct Ctx {
+    fn: IrFunc,
+    exts: ExtPool,
+    fn_cnt: int,
+    vblk: [int],
+    dom: DomTree,
+    reach: [int],
+    cinfo: CardInfo,
+}
+
+local gop(f: IrFunc, i: int) -> int = gi(f.ops, i, IC[#none]);
+
+local g0(f: IrFunc, i: int) -> int = gi(f.a0, i, IC[#none]);
+
+local g1(f: IrFunc, i: int) -> int = gi(f.a1, i, 0);
+
+local g2(f: IrFunc, i: int) -> int = gi(f.a2, i, 0);
+
+local in_list(tbl: Utf8String, nm: Utf8String) -> bool = nm.byte_len > 0 && tbl.contains("|" ++ nm ++ "|");
+
+local has_pfx(s: Utf8String, pfx: Utf8String) -> bool = s.byte_len >= pfx.byte_len
+    && s.slice(0, pfx.byte_len) == pfx;
+
+local ext_name(exts: ExtPool, fn_cnt: int, sym: int) -> Utf8String = if sym - fn_cnt >= 0
+    && sym - fn_cnt < exts.names.len { exts.names[sym - fn_cnt] } else { "" };
+
+local call_ext_name(f: IrFunc, exts: ExtPool, fn_cnt: int, idx: int) -> Utf8String {
+    op = gop(f, idx);
+    if op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call] {
+        ext_name(exts, fn_cnt, g0(f, idx))
+    } else { "" }
+}
+
+local decode_reason(c: int) -> InPlaceReason = if c == RC[#rcDup] { #rcDup } else if c == RC[#liveAfter] {
+    #liveAfterUpdate
+} else if c == RC[#escCall] { #escapingCall } else if c == RC[#heapStore] { #heapStoreEscape } else if c
+    == RC[#alias] { #aliasInstr } else if c == RC[#phiAlias] { #phiAlias } else if c == RC[#badParam] {
+    #nonUniqueParam
+} else if c == RC[#unmatched] { #unmatchedAlloc } else { #invalidIr };
+
+local is_update_call(f: IrFunc, exts: ExtPool, fn_cnt: int, i: int) -> bool = (gop(f, i) == IR[#call]
+    || gop(f, i) == IR[#call_word])
+    && g2(f, i) >= 1
+    && in_list(UPD_EXTS, ext_name(exts, fn_cnt, g0(f, i)));
+
+local is_try_reuse_call(f: IrFunc, exts: ExtPool, fn_cnt: int, i: int) -> bool = gop(f, i) == IR[#call]
+    && g2(f, i) >= 1
+    && in_list(REUSE_EXTS, ext_name(exts, fn_cnt, g0(f, i)));
+
+local is_heap_alloc_call(f: IrFunc, exts: ExtPool, fn_cnt: int, i: int) -> bool = if gop(f, i) != IR[#call] {
+    false
+} else {
+    nm = ext_name(exts, fn_cnt, g0(f, i));
+    !in_list(REUSE_EXTS, nm)
+        && (has_pfx(nm, "s1_box_alloc") || has_pfx(nm, "s1_box_pair") || in_list(ALLOC_EXTS, nm))
+};
+
+local is_unary_ext(f: IrFunc, exts: ExtPool, fn_cnt: int, i: int, target: Utf8String) -> bool = gop(f, i)
+    == IR[#call]
+    && g2(f, i) == 1
+    && ext_name(exts, fn_cnt, g0(f, i)) == target;
+
+local slice_has(arr: [int], s: int, l: int, target: int) -> bool = if s < 0 || l <= 0 || s + l > arr.len {
+    false
+} else {
+    loop k {
+        initial .hit = false;
+        while k < l && !hit;
+        if gi(arr, s + k, IC[#none]) == target {
+            hit' = true;
+        };
+    }.hit
+};
+
+local inst_uses_vreg(f: IrFunc, i: int, target: int) -> bool {
+    op = gop(f, i);
+    ir_uses_a0(op) && g0(f, i) == target
+        || ir_uses_a1(op) && gi(f.a1, i, IC[#none]) == target
+        || ir_uses_a2(op) && gi(f.a2, i, IC[#none]) == target
+        || ir_uses_call_args(op) && slice_has(f.call_args, g1(f, i), g2(f, i), target)
+        || op == IR[#jmp] && slice_has(f.phi_srcs, g1(f, i), g2(f, i), target)
+}
+
+local push_if_new(nb: int, s: int, forbid: int, vis: [int], q: [int]) -> ([int], [int]) = if s >= 0
+    && s < nb
+    && s != forbid
+    && gi(vis, s, 1) == 0 { (si(vis, s, 1), q.push(s)) } else { (vis, q) };
+
+local block_has_edge(f: IrFunc, src: int, dst: int) -> bool {
+    (bs, bl) = (gi(f.block_start, src, 0), gi(f.block_len, src, 0));
+    if bl <= 0 { false } else {
+        (t, op) = (bs + bl - 1, gop(f, bs + bl - 1));
+        op == IR[#jmp] && g0(f, t) == dst
+            || op == IR[#br_if] && (gi(f.a1, t, IC[#none]) == dst || gi(f.a2, t, IC[#none]) == dst)
+    }
+}
+
+local push_adj(f: IrFunc, b: int, forbid: int, fwd: bool, vis: [int], q: [int]) -> ([int], [int]) {
+    if fwd {
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        if bl <= 0 { (vis, q) } else {
+            (t, op) = (bs + bl - 1, gop(f, bs + bl - 1));
+            if op == IR[#jmp] { push_if_new(f.num_blocks, g0(f, t), forbid, vis, q) } else if op
+                == IR[#br_if] {
+                (v1, q1) = push_if_new(f.num_blocks, gi(f.a1, t, IC[#none]), forbid, vis, q);
+                push_if_new(f.num_blocks, gi(f.a2, t, IC[#none]), forbid, v1, q1)
+            } else { (vis, q) }
+        }
+    } else {
+        st = loop p {
+            initial .vv = vis;
+            initial .qq = q;
+            while p < f.num_blocks;
+            if block_has_edge(f, p, b) {
+                (vv', qq') = push_if_new(f.num_blocks, p, forbid, vv, qq);
+            };
+        };
+        (st.vv, st.qq)
+    }
+}
+
+local bfs_avoiding(f: IrFunc, start_b: int, forbid: int, fwd: bool) -> [int] {
+    (v0, q0) = push_adj(f, start_b, forbid, fwd, fill_ints(f.num_blocks, 0), []);
+    loop head {
+        initial .vis = v0;
+        initial .q = q0;
+        while head < q.len;
+        (vis', q') = push_adj(f, gi(q, head, IC[#none]), forbid, fwd, vis, q);
+    }.vis
+}
+
+local phi_dup_src(f: IrFunc, ps: int, pl: int, src: int) -> bool = loop k {
+    initial .cnt = 0;
+    while k < pl && cnt < 2;
+    if gi(f.phi_srcs, ps + k, IC[#none]) == src {
+        cnt' = cnt + 1;
+    };
+}.cnt
+    >= 2;
+
+local prop_jmp_phis(f: IrFunc, i: int, c0: [int], b0: [int], r0: [int]) -> ([int], [int], [int], bool) {
+    (n, ps, pl) = (f.ops.len, g1(f, i), g2(f, i));
+    st = loop k {
+        initial .c = c0;
+        initial .b = b0;
+        initial .r = r0;
+        initial .d = false;
+        while k < pl;
+        (dst, src) = (gi(f.phi_dsts, ps + k, IC[#none]), gi(f.phi_srcs, ps + k, IC[#none]));
+        if dst >= 0 && dst < n && src >= 0 && src < n && gi(c, dst, 1) == 1 {
+            if phi_dup_src(f, ps, pl, src) {
+                (c', b', r', d') = (si(c, dst, IC[#many]), si(b, dst, i), si(r, dst, RC[#phiAlias]), true);
+            } else if src != dst && gi(c, src, 1) != 1 {
+                (c', b', r', d') = (
+                    si(c, dst, IC[#many]),
+                    si(b, dst, gi(b, src, src)),
+                    si(r, dst, gi(r, src, RC[#badParam])),
+                    true,
+                );
+            };
+        };
+    };
+    (st.c, st.b, st.r, st.d)
+}
+
+local init_card_info(f: IrFunc, param_cards: [int]) -> CardInfo {
+    n = f.ops.len;
+    p0 = loop i {
+        initial .cd = fill_ints(n, IC[#uniq]);
+        initial .br = fill_ints(n, IC[#none]);
+        initial .rc = fill_ints(n, RC[#none]);
+        while i < n;
+        if gop(f, i) == IR[#param] && gi(param_cards, gi(f.imm, i, IC[#none]), IC[#uniq]) != IC[#uniq] {
+            (cd', br', rc') = (si(cd, i, IC[#many]), si(br, i, i), si(rc, i, RC[#badParam]));
+        };
+    };
+    fin = loop pass {
+        initial .cd = p0.cd;
+        initial .br = p0.br;
+        initial .rc = p0.rc;
+        initial .ch = true;
+        while pass < f.num_blocks && ch;
+        st = loop i {
+            initial .c = cd;
+            initial .b = br;
+            initial .r = rc;
+            initial .did = false;
+            while i < n;
+            if gop(f, i) == IR[#jmp] {
+                (c1, b1, r1, d1) = prop_jmp_phis(f, i, c, b, r);
+                (c', b', r', did') = (c1, b1, r1, did || d1);
+            };
+        };
+        (cd', br', rc', ch') = (st.c, st.b, st.r, st.did);
+    };
+    CardInfo(card: fin.cd, breaker: fin.br, rcode: fin.rc)
+}
+
+local check_before_instr(f: IrFunc, exts: ExtPool, fn_cnt: int, j: int, target: int) -> int {
+    op = gop(f, j);
+    if is_unary_ext(f, exts, fn_cnt, j, "s1_rc_dup") && gi(f.call_args, g1(f, j), IC[#none]) == target {
+        RC[#rcDup]
+    } else if (op == IR[#store_i64] || op == IR[#store_f64]) && gi(f.a1, j, IC[#none]) == target {
+        RC[#heapStore]
+    } else if (op == IR[#select] || op >= IR[#add] && op <= IR[#shr]) && inst_uses_vreg(f, j, target) {
+        RC[#alias]
+    } else if ir_uses_call_args(op) && slice_has(f.call_args, g1(f, j), g2(f, j), target) {
+        nm = if op == IR[#call] then ext_name(exts, fn_cnt, g0(f, j)) else "";
+        if in_list(RO_EXTS, nm) then RC[#none] else RC[#escCall]
+    } else { RC[#none] }
+}
+
+local find_uniqueness_breaker(ctx: Ctx, site_idx: int, target: int) -> BreakerHit {
+    f = ctx.fn;
+    if target < 0 || target >= f.ops.len {
+        BreakerHit(ok: false, breaker: site_idx, rcode: RC[#invalid])
+    } else if gi(ctx.cinfo.card, target, IC[#uniq]) != IC[#uniq] {
+        BreakerHit(
+            ok: false,
+            breaker: gi(ctx.cinfo.breaker, target, target),
+            rcode: gi(ctx.cinfo.rcode, target, RC[#badParam]),
+        )
+    } else {
+        (sblk, dblk) = (gi(ctx.vblk, site_idx, IC[#none]), gi(ctx.vblk, target, IC[#none]));
+        forbid = if gop(f, target) == IR[#param] then IC[#none] else dblk;
+        (after_b, before_b) = (bfs_avoiding(f, sblk, forbid, true), bfs_avoiding(f, sblk, forbid, false));
+        loop j {
+            initial .hit = BreakerHit(ok: true, breaker: IC[#none], rcode: RC[#none]);
+            while j < f.ops.len && hit.ok;
+            jb = gi(ctx.vblk, j, IC[#none]);
+            if jb >= 0 && gi(ctx.reach, jb, 0) == 1 {
+                is_bef = jb == sblk && j < site_idx || jb != sblk && gi(before_b, jb, 0) == 1;
+                is_aft = jb == sblk && j > site_idx || gi(after_b, jb, 0) == 1;
+                rc_b = if is_bef then check_before_instr(f, ctx.exts, ctx.fn_cnt, j, target) else RC[#none];
+                if rc_b != RC[#none] {
+                    hit' = BreakerHit(ok: false, breaker: j, rcode: rc_b);
+                } else if is_aft && inst_uses_vreg(f, j, target) {
+                    is_dup = is_unary_ext(f, ctx.exts, ctx.fn_cnt, j, "s1_rc_dup")
+                        && gi(f.call_args, g1(f, j), IC[#none]) == target;
+                    hit' = BreakerHit(
+                        ok: false,
+                        breaker: j,
+                        rcode: if is_dup then RC[#rcDup] else RC[#liveAfter],
+                    );
+                };
+            };
+        }.hit
+    }
+}
+
+local mk_viol(ctx: Ctx, site: int, vreg: int, br: int, rc: int) -> InPlaceViolation = InPlaceViolation(
+    instr_idx: site,
+    var_vreg: vreg,
+    breaker_idx: br,
+    breaker_name: call_ext_name(ctx.fn, ctx.exts, ctx.fn_cnt, br),
+    reason: decode_reason(rc),
+);
+
+local diagnose_unmatched_alloc(ctx: Ctx, alloc_idx: int) -> InPlaceViolation {
+    f = ctx.fn;
+    ablk = gi(ctx.vblk, alloc_idx, IC[#none]);
+    cand = loop j {
+        initial .found = false;
+        initial .vreg = IC[#none];
+        initial .br = IC[#none];
+        initial .rc = RC[#none];
+        while j < f.ops.len && !found;
+        jb = gi(ctx.vblk, j, IC[#none]);
+        dom_ok = jb == ablk && j < alloc_idx || jb != ablk && jb >= 0 && ir_dom_dominates(ctx.dom, jb, ablk);
+        if dom_ok && gi(ctx.reach, jb, 0) == 1 && is_unary_ext(f, ctx.exts, ctx.fn_cnt, j, "s1_rc_drop") {
+            base = gi(f.call_args, g1(f, j), IC[#none]);
+            bh = find_uniqueness_breaker(ctx, j, base);
+            if !bh.ok {
+                (found', vreg', br', rc') = (true, base, bh.breaker, bh.rcode);
+            };
+        };
+    };
+    if cand.found { mk_viol(ctx, alloc_idx, cand.vreg, cand.br, cand.rc) } else {
+        mk_viol(ctx, alloc_idx, alloc_idx, alloc_idx, RC[#unmatched])
+    }
+}
+
+local verified_alloc_map(fn_len: int, pairs: [ReusePair], cinfo: CardInfo) -> [int] = loop k {
+    initial .vm = fill_ints(fn_len, 0);
+    while k < pairs.len;
+    vm' = if gi(cinfo.card, pairs[k].base_vreg, 1) == 1 then si(vm, pairs[k].alloc_idx, 1) else vm;
+}.vm;
+
+local verify_annotated(ctx: Ctx, param_sizes: [int]) -> InPlaceReport {
+    f = ctx.fn;
+    ver_alloc = verified_alloc_map(
+        f.ops.len,
+        match_perceus_reuse_pairs(f, ctx.exts, ctx.fn_cnt, param_sizes),
+        ctx.cinfo,
+    );
+    st = loop i {
+        initial .upds = 0;
+        initial .alcs = 0;
+        initial .reus = 0;
+        initial .viols: [InPlaceViolation] = [];
+        while i < f.ops.len;
+        b = gi(ctx.vblk, i, IC[#none]);
+        if b >= 0 && gi(ctx.reach, b, 0) == 1 {
+            if is_update_call(f, ctx.exts, ctx.fn_cnt, i) {
+                t = gi(f.call_args, g1(f, i), IC[#none]);
+                bh = find_uniqueness_breaker(ctx, i, t);
+                upds' = upds + 1;
+                viols' = if bh.ok then viols else viols.push(mk_viol(ctx, i, t, bh.breaker, bh.rcode));
+            } else if is_try_reuse_call(f, ctx.exts, ctx.fn_cnt, i) {
+                tok = gi(f.call_args, g1(f, i), IC[#none]);
+                bh = find_uniqueness_breaker(ctx, i, tok);
+                (alcs', reus') = (alcs + 1, reus + (if bh.ok then 1 else 0));
+                viols' = if bh.ok then viols else viols.push(mk_viol(ctx, i, tok, bh.breaker, bh.rcode));
+            } else if is_heap_alloc_call(f, ctx.exts, ctx.fn_cnt, i) {
+                alcs' = alcs + 1;
+                if gi(ver_alloc, i, 0) == 1 {
+                    reus' = reus + 1;
+                } else {
+                    viols' = viols.push(diagnose_unmatched_alloc(ctx, i));
+                };
+            };
+        };
+    };
+    InPlaceReport(
+        verdict: if st.viols.len == 0 then #ok else #violation(st.viols[0]),
+        skipped_unannotated: false,
+        updates_checked: st.upds,
+        allocs_checked: st.alcs,
+        reuse_tokens_verified: st.reus,
+        violations: st.viols,
+    )
+}
+
+local empty_report(vd: InPlaceVerdict, skip: bool, vs: [InPlaceViolation]) -> InPlaceReport = InPlaceReport(
+    verdict: vd,
+    skipped_unannotated: skip,
+    updates_checked: 0,
+    allocs_checked: 0,
+    reuse_tokens_verified: 0,
+    violations: vs,
+);
+
+local invalid_report() -> InPlaceReport {
+    v = InPlaceViolation(instr_idx: -1, var_vreg: -1, breaker_idx: -1, breaker_name: "", reason: #invalidIr);
+    empty_report(#violation(v), false, [v])
+}
+
+/// Verifies the opt-in `@inPlace` static uniqueness & `TryReuse` contract on [fn], returning a full
+/// [InPlaceReport]. Unannotated functions (`is_inplace == false`) are skipped immediately with `#ok`.
+verify_inplace_contract_all(
+    fn: IrFunc,
+    is_inplace: bool,
+    exts: ExtPool,
+    fn_cnt: int,
+    param_sizes: [int],
+    param_cards: [int],
+) -> InPlaceReport = if !is_inplace { empty_report(#ok, true, []) } else if fn.ops.len == 0
+    || fn.num_blocks <= 0
+    || !(ir_validate(fn) is [int]) { invalid_report() } else {
+    match ir_build_block_map(fn) {
+        #invalidIr -> invalid_report(),
+        vblk -> match ir_build_dom_tree(fn) {
+            #invalidIr -> invalid_report(),
+            dom -> {
+                reach = si(bfs_avoiding(fn, 0, IC[#none], true), 0, 1);
+                cinfo = init_card_info(fn, param_cards);
+                verify_annotated(Ctx(fn:, exts:, fn_cnt:, vblk:, dom:, reach:, cinfo:), param_sizes)
+            },
+        },
+    }
+};
+
+/// Verifies the opt-in `@inPlace` contract on [fn], returning `#ok` or `#violation(InPlaceViolation)`. Never
+/// affects unannotated functions (`is_inplace == false` returns `#ok`).
+verify_inplace_contract(
+    fn: IrFunc,
+    is_inplace: bool,
+    exts: ExtPool,
+    fn_cnt: int,
+    param_sizes: [int],
+    param_cards: [int],
+) -> InPlaceVerdict = verify_inplace_contract_all(
+    fn,
+    is_inplace,
+    exts,
+    fn_cnt,
+    param_sizes,
+    param_cards,
+).verdict;
+
+/// Runs [verify_inplace_contract_all] across a workspace of functions, skipping every unannotated function.
+verify_inplace_workspace(
+    fns: [IrFunc],
+    inplace_flags: [bool],
+    exts: ExtPool,
+    fn_cnt: int,
+    param_sizes_all: [[int]],
+    param_cards_all: [[int]],
+) -> [InPlaceReport] = loop k {
+    initial .out: [InPlaceReport] = [];
+    while k < fns.len;
+    flag = if k < inplace_flags.len then inplace_flags[k] else false;
+    ps = if k < param_sizes_all.len then param_sizes_all[k] else [];
+    pc = if k < param_cards_all.len then param_cards_all[k] else [];
+    out' = out.push(verify_inplace_contract_all(fns[k], flag, exts, fn_cnt, ps, pc));
+}.out;
