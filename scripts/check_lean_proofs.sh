@@ -45,6 +45,11 @@ PROOF_FILES=(
   "verify/lean/ConstRematFuseCmpSound.lean"
   "verify/lean/DbspZsetIncrementalSound.lean"
   "verify/lean/RiscvPeepholeSound.lean"
+  "verify/lean/AdHessianAtomBubbleSound.lean"
+  "verify/lean/AffineWavefrontDpSound.lean"
+  "verify/lean/OptPipelineComposeSound.lean"
+  "verify/lean/IfConvertImmRematSound.lean"
+  "verify/lean/ParseNumDomainSound.lean"
 )
 
 cd "${REPO_ROOT}"
