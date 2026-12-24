@@ -31,6 +31,9 @@ PROOF_FILES=(
   "verify/lean/X64AbiColdSound.lean"
   "verify/lean/SsaLoopUnrollSound.lean"
   "verify/lean/PerceusFipReuseSound.lean"
+  "verify/lean/CalmBarrierSignerSound.lean"
+  "verify/lean/SccpGvnSound.lean"
+  "verify/lean/WithStrOptSound.lean"
 )
 
 cd "${REPO_ROOT}"
