@@ -302,6 +302,25 @@ When a developer or operator deploys an edited version of a running reactive pro
   - **Tier 3 (State schema changed):** Execute an explicit atomic frame migration function supplied via **`--migrate`** at the next wave boundary (refusing silent schema truncation).
 - **Exactly-once fault tolerance:** Wave lineage tracks `(wave_id, fact_addr)` and external side-effecting port writes tagged with **`#idempotent(key)`** deduplicate automatically across crash recovery and retries.
 
+### 5.4 Distributed `#cluster` Barriers: Commitment Signers, Threshold LVars, and Lease Reclamation (Planned / Fail-Closed)
+
+**Status:** Distributed `#cluster` execution is **planned and fail-closed today**; single-process targets reject unconfigured `#cluster` barriers at compile time rather than silently degrading consistency. The rules below are normative for the `#cluster` runtime and preserve Zed's deterministic CALM and zero-leak contracts across unreliable networks:
+
+1. **Distributed Commitment Signers at Non-Monotone Barriers:** By the CALM theorem, monotone dataflow stages (`map`, `filter`, lattice join, union) compose across nodes without coordination. Every **non-monotone `#cluster` barrier** (`count`, global aggregation, negation, set difference, or `else #notFound`) **must** statically declare an explicit commitment signer policy (omission is a compile-time error):
+
+   | Signer Policy | Authority & Quorum Rule | Trade-Off & Partition Behavior |
+   |---|---|---|
+   | **`#singleOwner`** | Single designated keypath/partition leader signs the wave frontier. | Minimal latency; stalls or fails closed with `#timeout` / `#lost` if the owner is partitioned. |
+   | **`#quorum(k, n)`** | Requires `k` distinct replica signatures out of `n` (`2k > n` for linearizable intersection). | Tolerates up to `n - k` failed/partitioned nodes without split-brain. |
+   | **`#witness`** | Dedicated coordinator witness seals `(wave_id, frontier_hash)` before non-monotone reads proceed. | Decouples seal verification from data replicas; verifiable offline from replay logs. |
+   | **`#escrow`** | Pre-allocated local numeric/quota bounds permit local monotone commits within headroom. | Zero-RTT local commits while escrow holds; escalates to `#quorum(k, n)` only on exhaustion. |
+
+2. **Threshold LVar Early Reads (`#notYetFinal`):** Rather than blocking on a full non-monotone barrier, consumers of growing monotone lattices (LVars / join-semilattices) may issue **threshold reads** specifying an upward-closed threshold set `T`. If the local monotone state has reached or exceeded a threshold in `T`, the read returns that converged monotone witness quasi-deterministically; otherwise it returns the unignorable failure atom **`#notYetFinal`**—never exposing a non-monotone partial count or racing against concurrent updates.
+3. **Cross-Node Shared-Value Reclamation (Wave-Epoch Leases & Monotonic Lineage GC):** Single-process Perceus reference counting guarantees `live_objects() == 0` because the ownership graph inside one process is **closed**: every `Dup` is guaranteed to execute a matching `Drop` (including through cancellation and stop-release). Across a `#cluster` network boundary, silent node death or network partitions (`#lost`) can drop remote `Drop` messages permanently—turning naive distributed refcounting into unbounded leaks (or, if refcounts are decremented speculatively on timeout, use-after-free when a partitioned peer reconnects). Accordingly, cross-node handles never carry raw Perceus refcounts across the wire:
+   - **Wave-epoch leases:** Every exported cross-node handle is stored in the origin node's local export table under a bounded monotonic lease `(origin_node, handle_id, lease_epoch)`. Local Perceus RC manages the underlying heap value via that single local table root.
+   - **Deterministic lease expiry & `#lost` fencing:** Remote holders renew leases monotonically with wave progress. Once the global committed watermark passes `lease_epoch` without renewal (or the remote peer is fenced), the origin node deterministically removes the export-table entry—triggering ordinary local Perceus teardown (`rc == 0`)—and any late remote access referencing the expired `(handle_id, lease_epoch)` fails closed with **`#lost`**.
+   - **Monotonic lineage GC:** Intermediate cross-node values covered by `recovery(#recompute)` are reclaimed immediately once their consuming wave frontier commits, bounding retained cross-node state strictly to active wave-epoch leases.
+
 ---
 
 ## 6. Robustness, Failure Combinators, and Elastic Scaling
