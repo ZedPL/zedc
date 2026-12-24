@@ -2,7 +2,7 @@
 //! self-check entrypoint (`zed/backend/x64_full/`).
 //!
 //! Pure module (`PortCaps = []`). Composes `isa_tiers`, `samples`, `ir`, `regalloc`, `lower`, `loop_align`,
-//! `ir_rep_types`, `rc_verify`, `elf64`, and `mop_verify` into one self-certifying native codegen pipeline.
+//! `simd_avx2_lower`, `pgo_layout`, `ir_rep_types`, `rc_verify`, `elf64`, and `mop_verify`.
 
 import bytes_util.{gi};
 import elf64.{Elf64Input, compose_units, elf64_emit_object};
@@ -14,12 +14,16 @@ import isa_tiers.{TIER_BASELINE_MASK, TIER_V3_PLUS_MASK, TIER_V4_PLUS_MASK, isa_
 import loop_align.{align_unit_loop_headers};
 import lower.{UnitImage, lower_plan};
 import mop_verify.{VerifyReport, verify_machine_code};
+import pgo_func_layout.{pgo_reorder_ir_blocks};
+import pgo_layout.{PgoBlockProfile, pgo_layout_ir_func};
 import rc_verify.{verify_perceus_ownership};
 import regalloc.{regalloc_fn};
 import samples.{verify_all_opcodes_roundtrip};
+import simd_avx2.{AVX2_FMA_MASK};
+import simd_avx2_lower.{try_avx2_auto_dispatch};
 import x64_abi_consts.{ABI};
 
-/// Pipeline benchmark, alignment, error-code, and selftest constants.
+/// Pipeline benchmark, alignment, and error-code constants.
 local PIPE_K = {
     #bench_min_blocks -> 4,
     #bench_block_len -> 4,
@@ -32,16 +36,6 @@ local PIPE_K = {
     #err_meets -> -5,
     #err_ct -> -6,
     #err_elf -> -7,
-    #selftest_w_rt -> 100000,
-    #selftest_w_ct -> 10000,
-    #selftest_w_rej -> 1000,
-    #selftest_w_elf -> 100,
-    #selftest_min_elf_bytes -> 256,
-    #selftest_bench_blocks -> 8,
-    #selftest_tier_probe -> 4,
-    #selftest_ct_len -> 6,
-    #selftest_bad_len -> 2,
-    #selftest_const -> 42,
 };
 
 /// Bijective flat integer representation tags for `compile_ir_func_certified`.
@@ -85,30 +79,60 @@ local PIPE_ERR = {
     #elfError -> PIPE_K[#err_elf],
 };
 
-// --- 1. Certified Compile-and-Verify Wrapper ---
+// --- 1. Certified Compile-and-Verify Wrapper, AVX2 Auto-Dispatch & PGO Block Layout ---
 
-/// Compiles one Low-ZIR CFG [fn] into a Patchable `UnitImage`, optionally aligning backward-branch loop
-/// headers to 32-byte boundaries while preserving branch displacements and relocations.
+/// Reorders basic blocks of [fn] according to bijection [order] (pinning entry `0`), remapping all SSA value
+/// indices, phi/call operand lists, and CFG branch targets, and validates the result via `ir_validate`.
+reorder_ir_func_blocks(fn: IrFunc, order: [int]) -> IrFunc | #invalidIr = pgo_reorder_ir_blocks(fn, order);
+
+local compile_scalar_unit(
+    fn: IrFunc,
+    max_callee: int,
+    max_caller: int,
+    max_xmm: int,
+    enable_align: bool,
+) -> UnitImage | #invalidIr = match ir_build_block_map(fn) {
+    #invalidIr -> #invalidIr,
+    vblk -> match lower_plan(fn, vblk, regalloc_fn(fn, vblk, max_callee, max_caller, max_xmm)) {
+        #invalidIr -> #invalidIr,
+        unit -> if enable_align { align_unit_loop_headers(unit, PIPE_K[#loop_align_bytes], 0) } else { unit },
+    },
+};
+
+/// Compiles one Low-ZIR CFG [fn] into a Patchable `UnitImage`, dispatching verified 4-wide AVX2+FMA kernels
+/// when `AVX2_FMA_MASK` is enabled and `!fn.cryptosafe`, and optionally aligning loop headers.
 compile_ir_func_opt(
     fn: IrFunc,
     max_callee: int,
     max_caller: int,
     max_xmm: int,
     enable_align: bool,
+) -> UnitImage | #invalidIr | #cryptoViolation = match ir_validate(fn) {
+    #invalidIr -> #invalidIr,
+    #cryptoViolation -> #cryptoViolation,
+    _taint -> if bitAnd(fn.host_features, AVX2_FMA_MASK) == AVX2_FMA_MASK && !fn.cryptosafe {
+        match try_avx2_auto_dispatch(fn) {
+            (u is UnitImage) -> u,
+            #none -> @sentinel compile_scalar_unit(fn, max_callee, max_caller, max_xmm, enable_align),
+        }
+    } else { compile_scalar_unit(fn, max_callee, max_caller, max_xmm, enable_align) },
+};
+
+/// Applies untrusted Pettis–Hansen PGO basic-block layout [prof] to [fn] (failing soft to identity on
+/// empty/stale/malformed profiles or invalid SSA orderings) and compiles to a `UnitImage`.
+compile_ir_func_pgo(
+    fn: IrFunc,
+    prof: PgoBlockProfile,
+    max_callee: int,
+    max_caller: int,
+    max_xmm: int,
+    enable_align: bool,
 ) -> UnitImage | #invalidIr | #cryptoViolation {
-    match ir_validate(fn) {
-        #invalidIr -> #invalidIr,
-        #cryptoViolation -> #cryptoViolation,
-        _taint -> match ir_build_block_map(fn) {
-            #invalidIr -> #invalidIr,
-            vblk -> match lower_plan(fn, vblk, regalloc_fn(fn, vblk, max_callee, max_caller, max_xmm)) {
-                #invalidIr -> #invalidIr,
-                unit -> if enable_align { align_unit_loop_headers(unit, PIPE_K[#loop_align_bytes], 0) } else {
-                    unit
-                },
-            },
-        },
-    }
+    lay = pgo_layout_ir_func(fn, prof, 0);
+    fn2 = if lay.status == #applied {
+        match reorder_ir_func_blocks(fn, lay.order) { #invalidIr -> @sentinel fn, r -> r }
+    } else { fn };
+    compile_ir_func_opt(fn2, max_callee, max_caller, max_xmm, enable_align)
 }
 
 /// Compiles one complete Low-ZIR CFG [fn] into a Patchable `UnitImage` with 32-byte loop-header alignment.
@@ -226,11 +250,11 @@ pipe_wrap_verify(
     unit: UnitImage,
     vres: VerifyReport | #decodeError | #isaViolation | #meetsViolation | #ctViolation,
 ) -> CertifiedUnit | #decodeError | #isaViolation | #meetsViolation | #ctViolation = match vres {
+    (r is VerifyReport) -> CertifiedUnit(unit:, report: r),
     #decodeError -> #decodeError,
     #isaViolation -> #isaViolation,
     #meetsViolation -> #meetsViolation,
     #ctViolation -> #ctViolation,
-    report -> CertifiedUnit(unit:, report:),
 };
 
 /// Compiles [fn] and immediately re-verifies the emitted `.text` bytes via `mop_verify`.
@@ -298,7 +322,6 @@ build_scaling_cfg(n_blocks: int) -> IrFunc {
             pd*.push(PIPE_K[#bench_block_len]);
             ps*.push(2);
         } else if b + 1 < nb {
-            nxt_bp = base + PIPE_K[#bench_block_len];
             bs*.push(base);
             bl*.push(PIPE_K[#bench_block_len]);
             alu = if bitAnd(b, 1) == 0 then IR[#add] else IR[#sub];
@@ -309,7 +332,7 @@ build_scaling_cfg(n_blocks: int) -> IrFunc {
             a2' = a2.push(0).push(0).push(CC[#g]).push(1);
             imm' = imm.push(0).push(0).push(0).push(0);
             sec' = sec.push(0).push(0).push(0).push(0);
-            pd*.push(nxt_bp);
+            pd*.push(base + PIPE_K[#bench_block_len]);
             ps*.push(base + 1);
         } else {
             bs*.push(base);
@@ -360,22 +383,25 @@ pipe_cert_to_elf_len(
     #ctViolation -> PIPE_ERR[#ctViolation],
     cert -> {
         comp = compose_units([cert.unit]);
-        inp = Elf64Input(
-            code: comp.code,
-            rodata: [],
-            fn_offs: comp.fn_offs,
-            fn_lens: comp.fn_lens,
-            fn_names: ["zed_scale_fn"],
-            ext_names: [],
-            ro_sym_names: [],
-            ro_sym_offs: [],
-            ro_sym_lens: [],
-            reloc_offs: comp.reloc_offs,
-            reloc_kinds: comp.reloc_kinds,
-            reloc_syms: comp.reloc_syms,
-            reloc_addends: comp.reloc_addends,
-        );
-        pipe_elf_len(elf64_emit_object(inp))
+        pipe_elf_len(
+            elf64_emit_object(
+                Elf64Input(
+                    code: comp.code,
+                    rodata: [],
+                    fn_offs: comp.fn_offs,
+                    fn_lens: comp.fn_lens,
+                    fn_names: ["zed_scale_fn"],
+                    ext_names: [],
+                    ro_sym_names: [],
+                    ro_sym_offs: [],
+                    ro_sym_lens: [],
+                    reloc_offs: comp.reloc_offs,
+                    reloc_kinds: comp.reloc_kinds,
+                    reloc_syms: comp.reloc_syms,
+                    reloc_addends: comp.reloc_addends,
+                ),
+            ),
+        )
     },
 };
 
@@ -416,13 +442,13 @@ pipe_ct_selftest_ok(
 /// `@cryptosafe` branchless `cmovne`, ELF64 emission, and ISA tier selection.
 x64_full_self_check() -> int {
     rt_ok = verify_all_opcodes_roundtrip();
-    elf_len = bench_cfg_compile_elf(PIPE_K[#selftest_bench_blocks]);
+    elf_len = bench_cfg_compile_elf(8);
     ct_fn = IrFunc(
         cryptosafe: true,
         host_features: TIER_V3_PLUS_MASK,
         num_blocks: 1,
         block_start: [0],
-        block_len: [PIPE_K[#selftest_ct_len]],
+        block_len: [6],
         ops: [IR[#param], IR[#param], IR[#param], IR[#select], IR[#wipe], IR[#ret]],
         types: [TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64]],
         a0: [0, 0, 0, 0, 0, 3],
@@ -447,15 +473,15 @@ x64_full_self_check() -> int {
     bad_ct = IrFunc(
         cryptosafe: true,
         host_features: TIER_V4_PLUS_MASK,
-        num_blocks: PIPE_K[#selftest_bad_len],
-        block_start: [0, PIPE_K[#selftest_bad_len]],
-        block_len: [PIPE_K[#selftest_bad_len], PIPE_K[#selftest_bad_len]],
+        num_blocks: 2,
+        block_start: [0, 2],
+        block_len: [2, 2],
         ops: [IR[#param], IR[#br_if], IR[#const_i64], IR[#ret]],
         types: [TY[#i64], TY[#i64], TY[#i64], TY[#i64]],
         a0: [0, 0, 0, 2],
         a1: [0, 1, 0, 0],
         a2: [0, 1, 0, 0],
-        imm: [0, 0, PIPE_K[#selftest_const], 0],
+        imm: [0, 0, 42, 0],
         secret: [1, 0, 0, 0],
         call_args: [],
         phi_dsts: [],
@@ -467,12 +493,7 @@ x64_full_self_check() -> int {
         ABI[#ra_max_caller_gprs],
         ABI[#ra_max_xmms],
     ) is #cryptoViolation];
-    tier_p = isa_o1_tier_doit_probe(PIPE_K[#selftest_tier_probe]);
-    rt_ok * PIPE_K[#selftest_w_rt]
-        + ct_ok * PIPE_K[#selftest_w_ct]
-        + rej_ok * PIPE_K[#selftest_w_rej]
-        + BOOL_BIT[elf_len > PIPE_K[#selftest_min_elf_bytes]] * PIPE_K[#selftest_w_elf]
-        + tier_p
+    rt_ok * 100000 + ct_ok * 10000 + rej_ok * 1000 + BOOL_BIT[elf_len > 256] * 100 + isa_o1_tier_doit_probe(4)
 }
 
 /// Standalone self-check entry point for 4-way differential parity (`zed-kernel == JIT == AOT`).
