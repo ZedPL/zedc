@@ -51,21 +51,21 @@ PROOF_FILES=(
   "verify/lean/IfConvertImmRematSound.lean"
   "verify/lean/ParseNumDomainSound.lean"
   "verify/lean/PerceusZeroAliasMemorySound.lean"
-  "verify/lean/NetWireCodecSound.lean
-  verify/lean/TaggedGuardBubbleSound.lean
-  verify/lean/ClosureEnvCaptureSound.lean
-  verify/lean/Arm64PeepholeMaddSound.lean
-  verify/lean/MonotoneFixCalmBarrierSound.lean
-  verify/lean/SparseCsrSpMvSound.lean
-  verify/lean/SlpAvx2FmaSound.lean
-  verify/lean/FieldStealCowElideSound.lean
-  verify/lean/BitsetRoaringAlgebraSound.lean
-  verify/lean/FlatArrCowUniqSound.lean
-  verify/lean/InPlaceContractFipSound.lean
-  verify/lean/DominatedBorrowSliceSound.lean
-  verify/lean/MlKemNttRingSound.lean
-  verify/lean/SelfTcoInlineSound.lean
-  verify/lean/PgoColdLayoutSound.lean"
+  "verify/lean/NetWireCodecSound.lean"
+  "verify/lean/TaggedGuardBubbleSound.lean"
+  "verify/lean/ClosureEnvCaptureSound.lean"
+  "verify/lean/Arm64PeepholeMaddSound.lean"
+  "verify/lean/MonotoneFixCalmBarrierSound.lean"
+  "verify/lean/SparseCsrSpMvSound.lean"
+  "verify/lean/SlpAvx2FmaSound.lean"
+  "verify/lean/FieldStealCowElideSound.lean"
+  "verify/lean/BitsetRoaringAlgebraSound.lean"
+  "verify/lean/FlatArrCowUniqSound.lean"
+  "verify/lean/InPlaceContractFipSound.lean"
+  "verify/lean/DominatedBorrowSliceSound.lean"
+  "verify/lean/MlKemNttRingSound.lean"
+  "verify/lean/SelfTcoInlineSound.lean"
+  "verify/lean/PgoColdLayoutSound.lean"
 )
 
 cd "${REPO_ROOT}"
