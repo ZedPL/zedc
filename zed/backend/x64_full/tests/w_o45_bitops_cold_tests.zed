@@ -1,0 +1,472 @@
+//! Unit, `mop_verify`, and native runtime tests for Wave O4.5 cold-stub checked bitwise/shift ops (`IR_AND`,
+//! `IR_OR`, `IR_XOR`, `IR_SHL`, `IR_SAR` with `IR_INT_CHECKED`) and register-preserving `IR_COLD_CALL`
+//! (`IR_CALL` and `IR_CALL_WORD` + `IR_WORD_HI`) in `zed/backend/x64_full/`.
+//!
+//! Pure test module (`PortCaps = []`).
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC, OP, REG};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_build_block_map};
+import isa_tiers.{TIER_BASELINE_MASK};
+import liveness.{call_out_stack_slots, compute_liveness, fn_has_cold_stubs, is_cold_preserving_call};
+import lower.{lower_plan, lower_plan_unopt};
+import lower_bigint.{
+    BI_RELOC,
+    IR_COLD_CALL,
+    IR_INT_CHECKED,
+    RELOC_SYM_BI_MIN,
+    is_checked_int_op,
+    reloc_helper_sym_name,
+};
+import mop_checks.{decode_with_pcs};
+import mop_verify.{verify_machine_code};
+import pipeline.{compile_and_verify_fn};
+import regalloc.{regalloc_fn};
+
+/// Constructs a 1-block `IrFunc` helper for compact test definitions.
+local mk_single_blk(
+    ops: [int],
+    types: [int],
+    a0: [int],
+    a1: [int],
+    a2: [int],
+    imm: [int],
+    call_args: [int],
+    cryptosafe: bool,
+) -> IrFunc = IrFunc(
+    cryptosafe:,
+    host_features: TIER_BASELINE_MASK,
+    num_blocks: 1,
+    block_start: [0],
+    block_len: [ops.len],
+    ops:,
+    types:,
+    a0:,
+    a1:,
+    a2:,
+    imm:,
+    secret: fill_ints(ops.len, 0),
+    call_args:,
+    phi_dsts: [],
+    phi_srcs: [],
+);
+
+/// Counts occurrences of machine opcode [target_op] in decoded [code] bytes.
+local count_x64_op(code: [int], target_op: int) -> int = match decode_with_pcs(code) {
+    #decodeError -> -1,
+    ds -> loop k {
+        initial .c = 0;
+        while k < ds.insts.len;
+        if ds.insts[k].op == target_op {
+            c' = c + 1;
+        };
+    }.c,
+};
+
+/// Returns `true` iff [syms] contains relocation sentinel [target].
+local has_reloc_sym(syms: [int], target: int) -> bool = loop k {
+    initial .hit = false;
+    while k < syms.len && !hit;
+    if gi(syms, k, 0) == target {
+        hit' = true;
+    };
+}.hit;
+
+/// Checks save-before-call, restore-after-call, and that [skip1]/[skip2] are NOT clobbered on restore.
+local cold_call_preserves_regs(
+    code: [int],
+    want_xmm: bool,
+    skip1: int,
+    skip2: int,
+) -> bool = match decode_with_pcs(code) {
+    #decodeError -> false,
+    ds -> {
+        call_idx = loop k {
+            initial .ci = -1;
+            while k < ds.insts.len && ci < 0;
+            if ds.insts[k].op == OP[#call_rel32] {
+                ci' = k;
+            };
+        }.ci;
+        if call_idx < 0 { false } else {
+            pre = loop k {
+                initial .st_g = 0;
+                initial .st_x = 0;
+                while k < call_idx;
+                ins = ds.insts[k];
+                if ins.op == OP[#store_mem] && ins.dst == REG[#rbp] {
+                    st_g' = st_g + 1;
+                } else if ins.op == OP[#movsd_store] && ins.dst == REG[#rbp] {
+                    st_x' = st_x + 1;
+                };
+            };
+            post = loop k {
+                initial .ld_g = 0;
+                initial .ld_x = 0;
+                initial .bad = false;
+                while k < ds.insts.len;
+                if k > call_idx {
+                    ins = ds.insts[k];
+                    if ins.op == OP[#load_mem] && ins.src == REG[#rbp] {
+                        ld_g' = ld_g + 1;
+                        if skip1 >= 0 && ins.dst == skip1 || skip2 >= 0 && ins.dst == skip2 {
+                            bad' = true;
+                        };
+                    } else if ins.op == OP[#movsd_load] && ins.src == REG[#rbp] {
+                        ld_x' = ld_x + 1;
+                    };
+                };
+            };
+            pre.st_g > 0 && post.ld_g > 0 && !post.bad && (!want_xmm || pre.st_x > 0 && post.ld_x > 0)
+        }
+    },
+};
+
+/// Verifies `BI_RELOC`, `RELOC_SYM_BI_MIN`, `is_checked_int_op`, and `reloc_helper_sym_name` metadata.
+test_bitops_reloc_metadata() -> bool = RELOC_SYM_BI_MIN == -15
+    && IR_COLD_CALL == 5
+    && is_checked_int_op(IR[#and])
+    && is_checked_int_op(IR[#or])
+    && is_checked_int_op(IR[#xor])
+    && is_checked_int_op(IR[#shl])
+    && is_checked_int_op(IR[#sar])
+    && reloc_helper_sym_name(-11) == "s1_int_bitand"
+    && reloc_helper_sym_name(-12) == "s1_int_bitor"
+    && reloc_helper_sym_name(-13) == "s1_int_bitxor"
+    && reloc_helper_sym_name(-14) == "s1_int_shl"
+    && reloc_helper_sym_name(-15) == "s1_int_shr";
+
+/// Compiles one checked binary bitop/shift `(a, b, x: f64) -> f64` and verifies `mop_verify`, zero spills,
+/// cold-stub reloc, and `lower_plan_unopt` fallback.
+local verify_checked_bit_op(op: int, want_sym: int, const_rhs: int, want_op: int) -> bool {
+    use_c = const_rhs >= 0;
+    ops = [
+        IR[#param],
+        IR[#param],
+        IR[#param],
+        if use_c then IR[#const_i64] else IR[#param],
+        op,
+        IR[#fadd],
+        IR[#i2f],
+        IR[#fadd],
+        IR[#ret],
+    ];
+    tys = [TY[#i64], TY[#i64], TY[#f64], TY[#i64], TY[#i64], TY[#f64], TY[#f64], TY[#f64], TY[#f64]];
+    a0 = [0, 0, 0, 0, 0, 2, 4, 5, 7];
+    a1 = [0, 0, 0, 0, if use_c then 3 else 1, 2, 0, 6, 0];
+    imm = [0, 1, 0, if use_c then const_rhs else 2, IR_INT_CHECKED, 0, 0, 0, 0];
+    fn = mk_single_blk(ops, tys, a0, a1, fill_ints(9, 0), imm, [], false);
+    vblk = fill_ints(9, 0);
+    live = compute_liveness(fn, vblk);
+    ra = regalloc_fn(fn, vblk, 5, 4, 13);
+    opt_ok = match compile_and_verify_fn(fn, 5, 4, 13, 0, 0) {
+        (#invalidIr
+        | #cryptoViolation
+        | #decodeError
+        | #isaViolation
+        | #meetsViolation
+        | #ctViolation) -> false,
+        cu -> cu.unit.spill_slots == 0
+            && has_reloc_sym(cu.unit.reloc_syms, BI_RELOC[#sym_active])
+            && has_reloc_sym(cu.unit.reloc_syms, want_sym)
+            && count_x64_op(cu.unit.code, want_op) >= 1,
+    };
+    unopt_ok = match lower_plan_unopt(fn, vblk, ra) {
+        #invalidIr -> false,
+        u -> verify_machine_code(
+            u.code,
+            u.reloc_offs,
+            u.host_features,
+            u.cryptosafe,
+            0,
+            0,
+        ) is not #decodeError | #isaViolation | #meetsViolation | #ctViolation,
+    };
+    fn_has_cold_stubs(fn) && gi(live.crosses_call, 2, 1) == 0 && opt_ok && unopt_ok
+}
+
+/// Verifies checked `IR_AND`/`IR_OR`/`IR_XOR`/`IR_SAR`/`IR_SHL` (both const-imm and dynamic paths) pass
+/// `mop_verify` with zero spills and emit out-of-line cold stubs.
+test_checked_bitops_and_shifts_compile_and_verify() -> bool = verify_checked_bit_op(
+    IR[#and],
+    BI_RELOC[#sym_bitand],
+    255,
+    OP[#and_ri],
+)
+    && verify_checked_bit_op(IR[#and], BI_RELOC[#sym_bitand], -1, OP[#and_rr])
+    && verify_checked_bit_op(IR[#or], BI_RELOC[#sym_bitor], -1, OP[#or_rr])
+    && verify_checked_bit_op(IR[#xor], BI_RELOC[#sym_bitxor], 15, OP[#xor_ri])
+    && verify_checked_bit_op(IR[#xor], BI_RELOC[#sym_bitxor], -1, OP[#xor_rr])
+    && verify_checked_bit_op(IR[#sar], BI_RELOC[#sym_shr], 7, OP[#sar_ri])
+    && verify_checked_bit_op(IR[#sar], BI_RELOC[#sym_shr], -1, OP[#sar_cl])
+    && verify_checked_bit_op(IR[#shl], BI_RELOC[#sym_shl], 5, OP[#shl_ri])
+    && verify_checked_bit_op(IR[#shl], BI_RELOC[#sym_shl], -1, OP[#shl_cl]);
+
+/// Verifies a loop with live `f64` XMM accumulators and caller-saved GPRs across `IR_COLD_CALL`
+/// (`IR_CALL_WORD` + `IR_WORD_HI`) achieves ZERO spills, passes `mop_verify`, and skips both result GPRs on
+/// register restore.
+test_cold_call_word_zero_spill_loop() -> bool {
+    // Blk0 (0..6): param n, param arr, param acc0(f64), param step(f64), const 0, jmp Blk1 Blk1 (6..15): bp
+    // i, bp acc(f64), fadd(acc, step), call_word(arr, i) [IR_COLD_CALL], word_hi, add(9, 10), const 1, add(i,
+    // 1), cmp(13, n, CC_L), br_if(14, Blk2, Blk3) Blk2 (16..17): jmp Blk1 (phi: i<-13, acc<-8) Blk3 (17..18):
+    // ret(8)
+    ops = [
+        IR[#param],
+        IR[#param],
+        IR[#param],
+        IR[#param],
+        IR[#const_i64],
+        IR[#jmp],
+        IR[#block_param],
+        IR[#block_param],
+        IR[#fadd],
+        IR[#call_word],
+        IR[#word_hi],
+        IR[#add],
+        IR[#const_i64],
+        IR[#add],
+        IR[#cmp],
+        IR[#br_if],
+        IR[#jmp],
+        IR[#ret],
+    ];
+    tys = [
+        TY[#i64],
+        TY[#i64],
+        TY[#f64],
+        TY[#f64],
+        TY[#i64],
+        TY[#i64],
+        TY[#i64],
+        TY[#f64],
+        TY[#f64],
+        TY[#i64],
+        TY[#i64],
+        TY[#i64],
+        TY[#i64],
+        TY[#i64],
+        TY[#i64],
+        TY[#i64],
+        TY[#i64],
+        TY[#f64],
+    ];
+    a0 = [0, 0, 0, 0, 0, 1, 0, 0, 7, 1, 9, 9, 0, 6, 13, 14, 1, 8];
+    a1 = [0, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 10, 0, 12, 0, 2, 2, 0];
+    a2 = [0, 0, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 0, CC[#l], 3, 2, 0];
+    imm = [0, 1, 0, 1, 0, 0, 0, 0, 0, IR_COLD_CALL, 0, 0, 1, 0, 0, 0, 0, 0];
+    fn = IrFunc(
+        cryptosafe: false,
+        host_features: TIER_BASELINE_MASK,
+        num_blocks: 4,
+        block_start: [0, 6, 16, 17],
+        block_len: [6, 10, 1, 1],
+        ops:,
+        types: tys,
+        a0:,
+        a1:,
+        a2:,
+        imm:,
+        secret: fill_ints(ops.len, 0),
+        call_args: [1, 6],
+        phi_dsts: [6, 7, 6, 7],
+        phi_srcs: [4, 2, 13, 8],
+    );
+    vblk = match ir_build_block_map(fn) { #invalidIr -> @sentinel [], vb -> vb };
+    live = compute_liveness(fn, vblk);
+    ra = regalloc_fn(fn, vblk, 2, 4, 13);
+    r_lo = gi(ra.vreg_reg, 9, -1);
+    r_hi = gi(ra.vreg_reg, 10, -1);
+    live_ok = fn_has_cold_stubs(fn)
+        && gi(live.crosses_call, 3, 1) == 0
+        && gi(live.crosses_call, 7, 1) == 0
+        && gi(live.crosses_call, 8, 1) == 0;
+    ra_ok = ra.spill_slots == 0 && gi(ra.vreg_reg, 7, -1) >= 0 && gi(ra.vreg_reg, 8, -1) >= 0;
+    cert_ok = match compile_and_verify_fn(fn, 2, 4, 13, 0, 0) {
+        (#invalidIr
+        | #cryptoViolation
+        | #decodeError
+        | #isaViolation
+        | #meetsViolation
+        | #ctViolation) -> false,
+        cu -> cu.unit.spill_slots == 0 && cold_call_preserves_regs(cu.unit.code, true, r_lo, r_hi),
+    };
+    // Edge case: dst_r(call_word) == REG[#rdx] must move rdx -> r11 BEFORE storing rax -> rdx.
+    ra_rdx = ra with { vreg_reg = si(ra.vreg_reg, 9, REG[#rdx]), sub_rsp = ra.sub_rsp + 16 };
+    rdx_ok = match lower_plan(fn, vblk, ra_rdx) {
+        #invalidIr -> false,
+        u -> verify_machine_code(
+            u.code,
+            u.reloc_offs,
+            u.host_features,
+            u.cryptosafe,
+            0,
+            0,
+        ) is not #decodeError | #isaViolation | #meetsViolation | #ctViolation,
+    };
+    live_ok && ra_ok && cert_ok && rdx_ok
+}
+
+/// Verifies `IR_COLD_CALL` on single-return `IR_CALL` preserves live XMMs and caller-saved GPRs with zero
+/// spills.
+test_cold_call_single_return() -> bool {
+    ops = [IR[#param], IR[#param], IR[#param], IR[#call], IR[#add], IR[#fadd], IR[#i2f], IR[#fadd], IR[#ret]];
+    tys = [TY[#i64], TY[#i64], TY[#f64], TY[#i64], TY[#i64], TY[#f64], TY[#f64], TY[#f64], TY[#f64]];
+    fn = mk_single_blk(
+        ops,
+        tys,
+        [0, 0, 0, 1, 3, 2, 4, 5, 7],
+        [0, 0, 0, 0, 1, 2, 0, 6, 0],
+        [0, 0, 0, 1, 0, 0, 0, 0, 0],
+        [0, 1, 0, IR_COLD_CALL, 0, 0, 0, 0, 0],
+        [0],
+        false,
+    );
+    vblk = fill_ints(9, 0);
+    ra = regalloc_fn(fn, vblk, 0, 4, 13);
+    r_dst = gi(ra.vreg_reg, 3, -1);
+    fn_has_cold_stubs(fn)
+        && ra.spill_slots == 0
+        && match compile_and_verify_fn(fn, 0, 4, 13, 0, 0) {
+            (#invalidIr
+            | #cryptoViolation
+            | #decodeError
+            | #isaViolation
+            | #meetsViolation
+            | #ctViolation) -> false,
+            cu -> cu.unit.spill_slots == 0 && cold_call_preserves_regs(cu.unit.code, true, r_dst, -1),
+        }
+}
+
+/// Verifies negative controls: `@cryptosafe` skips cold stubs, `> 6` args (`stk > 0`) and `TY_F64` return
+/// fail closed to normal calls.
+test_negative_controls() -> bool {
+    // 1. @cryptosafe checked bitop emits raw op with zero helper relocs and fn_has_cold_stubs == false.
+    fn_cs_bit = mk_single_blk(
+        [IR[#param], IR[#param], IR[#xor], IR[#ret]],
+        fill_ints(4, TY[#i64]),
+        [0, 0, 0, 2],
+        [0, 0, 1, 0],
+        fill_ints(4, 0),
+        [0, 1, IR_INT_CHECKED, 0],
+        [],
+        true,
+    );
+    cs_bit_ok = !fn_has_cold_stubs(fn_cs_bit)
+        && match compile_and_verify_fn(fn_cs_bit, 5, 4, 13, 0, 0) {
+            (#invalidIr
+            | #cryptoViolation
+            | #decodeError
+            | #isaViolation
+            | #meetsViolation
+            | #ctViolation) -> false,
+            cu -> cu.unit.reloc_syms.len == 0,
+        };
+    // 2. @cryptosafe IR_COLD_CALL fails closed to normal call (crosses_call == 1).
+    fn_cs_call = mk_single_blk(
+        [IR[#param], IR[#param], IR[#call], IR[#add], IR[#ret]],
+        fill_ints(5, TY[#i64]),
+        [0, 0, 1, 2, 3],
+        [0, 0, 0, 1, 0],
+        [0, 0, 1, 0, 0],
+        [0, 1, IR_COLD_CALL, 0, 0],
+        [0],
+        true,
+    );
+    lv_cs = compute_liveness(fn_cs_call, fill_ints(5, 0));
+    cs_call_ok = !fn_has_cold_stubs(fn_cs_call) && gi(lv_cs.crosses_call, 1, 0) == 1;
+    // 3. IR_COLD_CALL with 7 integer args (stk == 1 > 0) fails closed to normal call.
+    fn_stk = mk_single_blk(
+        [
+            IR[#param],
+            IR[#param],
+            IR[#param],
+            IR[#param],
+            IR[#param],
+            IR[#param],
+            IR[#param],
+            IR[#call],
+            IR[#add],
+            IR[#ret],
+        ],
+        fill_ints(10, TY[#i64]),
+        [0, 0, 0, 0, 0, 0, 0, 1, 7, 8],
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 7, 0, 0],
+        [0, 1, 2, 3, 4, 5, 6, IR_COLD_CALL, 0, 0],
+        [0, 1, 2, 3, 4, 5, 6],
+        false,
+    );
+    lv_stk = compute_liveness(fn_stk, fill_ints(10, 0));
+    stk_ok = call_out_stack_slots(fn_stk, 7) == 1
+        && !is_cold_preserving_call(fn_stk, 7, IR[#call], IR_COLD_CALL, 1)
+        && !fn_has_cold_stubs(fn_stk)
+        && gi(lv_stk.crosses_call, 0, 0) == 1;
+    // 4. IR_COLD_CALL with TY_F64 return fails closed to normal call.
+    fn_f64 = mk_single_blk(
+        [IR[#param], IR[#param], IR[#call], IR[#fadd], IR[#ret]],
+        [TY[#i64], TY[#f64], TY[#f64], TY[#f64], TY[#f64]],
+        [0, 0, 1, 2, 3],
+        [0, 0, 0, 1, 0],
+        [0, 0, 1, 0, 0],
+        [0, 0, IR_COLD_CALL, 0, 0],
+        [0],
+        false,
+    );
+    lv_f64 = compute_liveness(fn_f64, fill_ints(5, 0));
+    f64_ok = !is_cold_preserving_call(fn_f64, 2, IR[#call], IR_COLD_CALL, 0)
+        && !fn_has_cold_stubs(fn_f64)
+        && gi(lv_f64.crosses_call, 1, 0) == 1;
+    cs_bit_ok && cs_call_ok && stk_ok && f64_ok
+}
+
+/// Native runtime end-to-end test exercising fast-path AND cold-stub BigInt/overflow/negative-shift paths
+/// with live `f64` accumulators across every op.
+test_runtime_checked_bitops_and_shifts() -> bool {
+    acc0 = 1.5;
+    // Signed-overflow shl -> BigInt promotion + live f64 preservation.
+    big63 = shl(1, 63);
+    big63_b = shl(2, 62);
+    acc1 = acc0 + 2.25;
+    big80 = shl(1, 80);
+    // BigInt bitAnd / bitOr / bitXor + right shift back to i64.
+    or_v = bitOr(big80, 255);
+    and_v = bitAnd(or_v, 15);
+    xor_v = bitXor(bitOr(big80, 170), big80);
+    shr_big = shr(big80, 76);
+    // Negative shift counts: shr(16, -2) == 64, shl(16, -2) == 4.
+    neg2 = 0 - 2;
+    shr_neg = shr(16, neg2);
+    shl_neg = shl(16, neg2);
+    // Dynamic shifts in 0..=62 and >= 63.
+    s5 = 5;
+    s65 = 65;
+    dyn_shl = shl(3, s5);
+    dyn_shr = shr(1024, s5);
+    hi_shr_pos = shr(1024, s65);
+    hi_shr_neg = shr(-5, s65);
+    acc2 = acc1 + 3.25;
+    big63 == 9223372036854775808
+        && big63_b == big63
+        && and_v == 15
+        && xor_v == 170
+        && shr_big == 16
+        && shr_neg == 64
+        && shl_neg == 4
+        && dyn_shl == 96
+        && dyn_shr == 32
+        && hi_shr_pos == 0
+        && hi_shr_neg == -1
+        && acc2 == 7.0
+}
+
+/// Test entrypoint for standalone native verification.
+main() -> int {
+    r0 = if test_bitops_reloc_metadata() then 0 else 1;
+    r1 = if test_checked_bitops_and_shifts_compile_and_verify() then 0 else 2;
+    r2 = if test_cold_call_word_zero_spill_loop() then 0 else 4;
+    r3 = if test_cold_call_single_return() then 0 else 8;
+    r4 = if test_negative_controls() then 0 else 16;
+    r5 = if test_runtime_checked_bitops_and_shifts() then 0 else 32;
+    r0 + r1 + r2 + r3 + r4 + r5
+}
