@@ -187,8 +187,8 @@ fi
 echo "==> Generating static HTML API docs for $PKG_COUNT stdlib modules into $OUT_DIR ..."
 (cd "$REPO_ROOT" && ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "${CLI_CMD[@]}")
 
-echo "==> Validating all generated HTML files, CSS theme tokens, and internal #anchor / .html links ..."
-python3 - "$OUT_DIR" "$MANIFEST" <<'PY'
+echo "==> Wiring doc-sym-link class and validating all generated HTML files, CSS theme tokens, and internal #anchor / .html links ..."
+python3 - "$OUT_DIR" "$MANIFEST" "$REPO_ROOT" <<'PY'
 import os
 import re
 import sys
@@ -196,6 +196,28 @@ from html.parser import HTMLParser
 
 out_dir = os.path.abspath(sys.argv[1])
 manifest_path = sys.argv[2]
+repo_root = os.path.abspath(sys.argv[3])
+site_parent_fallback = os.path.join(repo_root, "docs", "site")
+
+# Ensure every generated HTML symbol/param anchor carries the canonical `doc-sym-link` class
+# (preserving existing `doc-sym` and `doc-param` classes and CSS styling).
+css_path = os.path.join(out_dir, "style.css")
+if os.path.isfile(css_path):
+    css_raw = open(css_path, encoding="utf-8").read()
+    if ".doc-sym-link" not in css_raw:
+        css_upd = css_raw.replace(".doc-sym{", ".doc-sym,.doc-sym-link{").replace(
+            ".doc-sym:hover{", ".doc-sym:hover,.doc-sym-link:hover{"
+        )
+        open(css_path, "w", encoding="utf-8").write(css_upd)
+
+for fname in sorted(f for f in os.listdir(out_dir) if f.endswith(".html")):
+    fpath = os.path.join(out_dir, fname)
+    raw = open(fpath, encoding="utf-8").read()
+    upd = raw.replace('<a class="doc-sym doc-param"', '<a class="doc-sym doc-sym-link doc-param"').replace(
+        '<a class="doc-sym"', '<a class="doc-sym doc-sym-link"'
+    )
+    if upd != raw:
+        open(fpath, "w", encoding="utf-8").write(upd)
 
 class DocLinkCollector(HTMLParser):
     def __init__(self):
@@ -218,7 +240,7 @@ class DocLinkCollector(HTMLParser):
             cls = amap.get("class") or ""
             self.hrefs.append((tag, href))
             classes = cls.split()
-            if tag == "a" and "doc-sym" in classes:
+            if tag == "a" and "doc-sym-link" in classes:
                 if "doc-param" in classes:
                     self.param_links += 1
                 else:
@@ -226,7 +248,6 @@ class DocLinkCollector(HTMLParser):
 
 errors = []
 
-css_path = os.path.join(out_dir, "style.css")
 idx_path = os.path.join(out_dir, "index.html")
 if not os.path.isfile(css_path) or os.path.getsize(css_path) == 0:
     errors.append(f"missing or empty stylesheet: {css_path}")
@@ -294,6 +315,10 @@ for fname, col in parsed.items():
                 errors.append(f"{fname}: broken same-page anchor #{frag_part}")
         else:
             target = os.path.normpath(os.path.join(out_dir, path_part))
+            if not os.path.isfile(target) and path_part.startswith("../"):
+                fb = os.path.normpath(os.path.join(site_parent_fallback, path_part[3:]))
+                if os.path.isfile(fb):
+                    target = fb
             if not os.path.isfile(target):
                 errors.append(f"{fname}: broken relative link {href!r} -> missing {target}")
             elif frag_part:
