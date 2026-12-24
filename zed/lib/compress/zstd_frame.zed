@@ -1,0 +1,500 @@
+//! Pure-Zed (`PortCaps = []`) RFC 8878 Zstandard Frame Codec + XXH64 (`zed/lib/compress/zstd_frame.zed`).
+//!
+//! Implements 64-bit XXH64 (`xxh64`) and RFC 8878 Zstandard frame encoding/decoding (`zstd_compress_frame`,
+//! `zstd_decompress_frame`) with frame headers (magic, window, single-segment, 0/1/2/4/8-byte content size,
+//! XXH64 checksum), Raw/RLE/Compressed blocks (Raw/RLE literals + Predefined/RLE/Repeat FSE sequences with
+//! repeat offsets), and fail-closed errors via [ZstdErr].
+
+/// Fail-closed error union for RFC 8878 Zstandard frame decoding.
+type ZstdErr = #corruptMagic | #badChecksum | #truncated | #badBlock;
+
+/// Unsigned 64-bit integer split into 32-bit high and low halves (`0..=0xFFFFFFFF`).
+struct U64 { hi: int = 0, lo: int = 0 }
+
+local struct FseTbl { log: int = 0, sym: [int] = [], bits: [int] = [], base: [int] = [] }
+
+local struct FseSet { ok: bool = false, ll: FseTbl = FseTbl(), of: FseTbl = FseTbl(), ml: FseTbl = FseTbl() }
+
+local struct BitW { buf: [int] = [], acc: int = 0, cnt: int = 0 }
+
+local struct FrmHdr { pos: int = 0, win: int = 0, has_cs: bool = false, cs: int = 0, has_chk: bool = false }
+
+local struct SeqSt { bp: int = 0, s: [int] = [], o: [int] = [], r: [int] = [1, 4, 8] }
+
+local u8(x: int) -> int[0..=255] = if x >= 0 && x <= 255 { x } else { 0 };
+
+local gb(bs: Bytes, i: int) -> int[0..=255] = bs.get(i) else #outOfBounds -> @sentinel 0;
+
+local ga(xs: [int], i: int) -> int = if i >= 0 && i < xs.len { xs[i] } else { 0 };
+
+local sa(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len { xs.set(i, v) } else { xs };
+
+local u32(x: int) -> int = bitAnd(x, 4294967295);
+
+local m32(a: int, b: int) -> int = u32(bitAnd(a, 65535) * b + shl(bitAnd(shr(a, 16) * b, 65535), 16));
+
+local ua(a: U64, b: U64) -> U64 = U64(hi: u32(a.hi + b.hi + shr(a.lo + b.lo, 32)), lo: u32(a.lo + b.lo));
+
+local ux(a: U64, b: U64) -> U64 = U64(hi: bitXor(a.hi, b.hi), lo: bitXor(a.lo, b.lo));
+
+local um(a: U64, b: U64) -> U64 {
+    (p0, p1) = (bitAnd(a.lo, 65535) * b.lo, shr(a.lo, 16) * b.lo);
+    lf = p0 + shl(bitAnd(p1, 65535), 16);
+    U64(hi: u32(m32(a.hi, b.lo) + m32(a.lo, b.hi) + shr(lf, 32) + shr(p1, 16)), lo: u32(lf))
+}
+
+local ur(a: U64, r: int) -> U64 {
+    (p, q, s) = if r < 32 { (a.hi, a.lo, r) } else { (a.lo, a.hi, r - 32) };
+    U64(hi: u32(bitOr(shl(p, s), shr(q, 32 - s))), lo: u32(bitOr(shl(q, s), shr(p, 32 - s))))
+}
+
+local us(a: U64, r: int) -> U64 = if r < 32 {
+    U64(hi: shr(a.hi, r), lo: u32(bitOr(shr(a.lo, r), shl(a.hi, 32 - r))))
+} else { U64(hi: 0, lo: shr(a.hi, r - 32)) };
+
+local rd24(b: Bytes, o: int) -> int = gb(b, o) + shl(gb(b, o + 1), 8) + shl(gb(b, o + 2), 16);
+
+local rd32(b: Bytes, o: int) -> int = rd24(b, o) + shl(gb(b, o + 3), 24);
+
+local rd64(b: Bytes, o: int) -> U64 = U64(hi: rd32(b, o + 4), lo: rd32(b, o));
+
+local u32b(v: int) -> Bytes = to_b([v, shr(v, 8), shr(v, 16), shr(v, 24)]);
+
+local join_b(cs: [Bytes]) -> Bytes = if cs.len == 0 { Bytes() } else {
+    loop {
+        initial .c = cs;
+        while c.len > 1;
+        c' = for i in 0..<(c.len + 1) / 2 {
+            if i * 2 + 1 < c.len { c[i * 2] ++ c[i * 2 + 1] } else { c[i * 2] }
+        };
+    }.c[0]
+};
+
+local to_b(xs: [int]) -> Bytes = join_b(for i in 0..<xs.len { Bytes(u8(bitAnd(ga(xs, i), 255))) });
+
+local xp(k: int) -> U64 = match k {
+    1 -> U64(hi: 2654435761, lo: 2246822535),
+    2 -> U64(hi: 3266489917, lo: 668265295),
+    3 -> U64(hi: 374761393, lo: 2654435833),
+    4 -> U64(hi: 2246822519, lo: 3266489955),
+    _ -> U64(hi: 668265263, lo: 374761413),
+};
+
+local xr(a: U64, x: U64) -> U64 = um(ur(ua(a, um(x, xp(2))), 31), xp(1));
+
+local xm(a: U64, v: U64) -> U64 = ua(um(ux(a, xr(U64(), v)), xp(1)), xp(4));
+
+/// Computes the standard 64-bit XXH64 hash of [data] with 64-bit [seed].
+///
+/// ## Params
+/// - [data]: Input byte buffer to hash.
+/// - [seed]: Non-negative integer seed value.
+///
+/// ## Returns
+/// Unsigned 64-bit XXH64 digest as [U64].
+xxh64(data: Bytes, seed: int) -> U64 {
+    (n, s) = (data.len, U64(hi: u32(shr(seed, 32)), lo: u32(seed)));
+    (p0, h0) = if n >= 32 {
+        lp = loop {
+            initial .p = 0;
+            initial .v1 = ua(ua(s, xp(1)), xp(2));
+            initial .v2 = ua(s, xp(2));
+            initial .v3 = s;
+            initial .v4 = ua(s, U64(hi: 1640531534, lo: 2048144761));
+            while p + 32 <= n;
+            (v1', v2') = (xr(v1, rd64(data, p)), xr(v2, rd64(data, p + 8)));
+            (v3', v4', p') = (xr(v3, rd64(data, p + 16)), xr(v4, rd64(data, p + 24)), p + 32);
+        };
+        hs = ua(ua(ur(lp.v1, 1), ur(lp.v2, 7)), ua(ur(lp.v3, 12), ur(lp.v4, 18)));
+        (lp.p, xm(xm(xm(xm(hs, lp.v1), lp.v2), lp.v3), lp.v4))
+    } else { (0, ua(s, xp(5))) };
+    lp8 = loop {
+        initial .p = p0;
+        initial .h = ua(h0, U64(hi: u32(shr(n, 32)), lo: u32(n)));
+        while p + 8 <= n;
+        (h', p') = (ua(um(ur(ux(h, xr(U64(), rd64(data, p))), 27), xp(1)), xp(4)), p + 8);
+    };
+    (p4i, h4) = if lp8.p + 4 <= n {
+        (lp8.p + 4, ua(um(ur(ux(lp8.h, um(U64(hi: 0, lo: rd32(data, lp8.p)), xp(1))), 23), xp(2)), xp(3)))
+    } else { (lp8.p, lp8.h) };
+    h1 = loop {
+        initial .p = p4i;
+        initial .h = h4;
+        while p < n;
+        (h', p') = (um(ur(ux(h, um(U64(hi: 0, lo: gb(data, p)), xp(5))), 11), xp(1)), p + 1);
+    }.h;
+    a1 = um(ux(h1, us(h1, 33)), xp(2));
+    a2 = um(ux(a1, us(a1, 29)), xp(3));
+    ux(a2, us(a2, 32))
+}
+
+local highbit(x: int) -> int = loop {
+    initial .v = x;
+    initial .b = 0;
+    while v > 1;
+    (v', b') = (shr(v, 1), b + 1);
+}.b;
+
+local predef_tbl(k: int) -> FseTbl {
+    (enc, log) = if k == 0 { ("543333333333322233333333343222220000", 6) } else if k == 1 {
+        ("22222233322222222222222200000", 5)
+    } else { ("25433333322222222222222222222222222222222222220000000", 6) };
+    (eb, n, step) = (enc.bytes(), shl(1, log), shl(1, log - 1) + shl(1, log - 3) + 3);
+    p1 = loop i {
+        initial .s = for _ in 0..<n { 0 };
+        initial .ht = n - 1;
+        while i < eb.len;
+        (s', ht') = if gb(eb, i) == 48 { (sa(s, ht, i), ht - 1) } else { (s, ht) };
+    };
+    p2 = loop i {
+        initial .sym = p1.s;
+        initial .pos = 0;
+        while i < eb.len;
+        inn = loop j {
+            initial .sy = sym;
+            initial .ps = pos;
+            while j < gb(eb, i) - 49;
+            sy' = sa(sy, ps, i);
+            ps' = loop {
+                initial .np = bitAnd(ps + step, n - 1);
+                while np > p1.ht;
+                np' = bitAnd(np + step, n - 1);
+            }.np;
+        };
+        (sym', pos') = (inn.sy, inn.ps);
+    };
+    p3 = loop u {
+        initial .st = for i in 0..<eb.len { if gb(eb, i) == 48 { 1 } else { gb(eb, i) - 49 } };
+        initial .bs: [int] = [];
+        initial .ba: [int] = [];
+        while u < n;
+        (s, ns) = (ga(p2.sym, u), ga(st, ga(p2.sym, u)));
+        nb = log - highbit(ns);
+        (st', bs', ba') = (sa(st, s, ns + 1), bs.push(nb), ba.push(shl(ns, nb) - n));
+    };
+    FseTbl(log:, sym: p2.sym, bits: p3.bs, base: p3.ba)
+}
+
+local len_spec(c: int, ml: bool) -> (int, int) = if ml {
+    if c < 32 { (c + 3, 0) } else if c >= 43 { (shl(1, c - 36) + 3, c - 36) } else {
+        (
+            ga([35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99], c - 32),
+            ga([1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5], c - 32),
+        )
+    }
+} else if c < 16 { (c, 0) } else if c >= 25 { (shl(1, c - 19), c - 19) } else {
+    (ga([16, 18, 20, 22, 24, 28, 32, 40, 48], c - 16), ga([1, 1, 1, 1, 2, 2, 3, 3, 4], c - 16))
+};
+
+local len_code(v: int, ml: bool) -> int = if ml && v < 35 { v - 3 } else if !ml && v < 16 { v } else {
+    (lo, hi) = if ml { (32, 52) } else { (16, 35) };
+    loop {
+        initial .c = lo;
+        initial .g = true;
+        while g && c < hi;
+        (b, _) = len_spec(c + 1, ml);
+        (c', g') = if v >= b { (c + 1, true) } else { (c, false) };
+    }.c
+};
+
+local bw_put(w: BitW, val: int, nb: int) -> BitW = if nb <= 0 { w } else {
+    lp = loop {
+        initial .buf = w.buf;
+        initial .acc = bitOr(w.acc, shl(bitAnd(val, shl(1, nb) - 1), w.cnt));
+        initial .cnt = w.cnt + nb;
+        while cnt >= 8;
+        (buf', acc', cnt') = (buf.push(bitAnd(acc, 255)), shr(acc, 8), cnt - 8);
+    };
+    BitW(buf: lp.buf, acc: lp.acc, cnt: lp.cnt)
+};
+
+local fse_st(t: FseTbl, sym: int, nxt: int) -> int = loop i {
+    initial .r = 0;
+    initial .d = false;
+    while !d && i < t.sym.len;
+    ok = ga(t.sym, i) == sym
+        && (nxt < 0 || nxt >= ga(t.base, i) && nxt < ga(t.base, i) + shl(1, ga(t.bits, i)));
+    (r', d') = if ok { (i, true) } else { (r, false) };
+}.r;
+
+local find_seqs(raw: Bytes) -> ([int], [int]) {
+    n = raw.len;
+    fin = loop {
+        initial .ip = 0;
+        initial .ll = 0;
+        initial .ht = for _ in 0..<4096 { -1 };
+        initial .lits: [int] = [];
+        initial .seqs: [int] = [];
+        while ip + 3 <= n;
+        v = rd24(raw, ip);
+        h = shr(m32(v, 2654435761), 20);
+        (c, ht1) = (ga(ht, h), sa(ht, h, ip));
+        ok = c >= 0 && ip - c >= 1 && ip - c <= 131072 && rd24(raw, c) == v;
+        ml = if ok {
+            loop {
+                initial .m = 3;
+                while ip + m < n && gb(raw, c + m) == gb(raw, ip + m);
+                m' = m + 1;
+            }.m
+        } else { 0 };
+        lits' = if ok { lits } else { lits.push(gb(raw, ip)) };
+        seqs' = if ok { seqs.push(ll).push(ip - c + 3).push(ml) } else { seqs };
+        (ip', ll', ht') = if ok { (ip + ml, 0, ht1) } else { (ip + 1, ll + 1, ht1) };
+    };
+    (fin.lits ++ for k in fin.ip..<n { gb(raw, k) }, fin.seqs)
+}
+
+local enc_comp(lits: [int], seqs: [int], ts: FseSet) -> Bytes {
+    (nl, ns) = (lits.len, seqs.len / 3);
+    rle = nl >= 2
+        && loop i {
+            initial .ok = true;
+            while ok && i < nl;
+            ok' = ga(lits, i) == ga(lits, 0);
+        }.ok;
+    lt = if rle { 1 } else { 0 };
+    lh = if nl < 32 { [bitOr(lt, shl(nl, 3))] } else {
+        [bitOr(bitOr(lt, 12), shl(bitAnd(nl, 15), 4)), bitAnd(shr(nl, 4), 255), bitAnd(shr(nl, 12), 255)]
+    };
+    lb = if rle { lh.push(ga(lits, 0)) } else { lh ++ lits };
+    sh = if ns < 128 { [ns, 0] } else if ns < 32512 { [128 + shr(ns, 8), bitAnd(ns, 255), 0] } else {
+        [255, bitAnd(ns - 32512, 255), bitAnd(shr(ns - 32512, 8), 255), 0]
+    };
+    fin = loop {
+        initial .i = ns - 1;
+        initial .bw = BitW();
+        initial .sl = -1;
+        initial .so = -1;
+        initial .sm = -1;
+        while i >= 0;
+        (ll, ofv, ml) = (ga(seqs, i * 3), ga(seqs, i * 3 + 1), ga(seqs, i * 3 + 2));
+        (lc, oc, mc) = (len_code(ll, false), highbit(ofv), len_code(ml, true));
+        (pl, po, pm) = (fse_st(ts.ll, lc, sl), fse_st(ts.of, oc, so), fse_st(ts.ml, mc, sm));
+        w0 = if sl < 0 { bw } else {
+            w1 = bw_put(bw, so - ga(ts.of.base, po), ga(ts.of.bits, po));
+            w2 = bw_put(w1, sm - ga(ts.ml.base, pm), ga(ts.ml.bits, pm));
+            bw_put(w2, sl - ga(ts.ll.base, pl), ga(ts.ll.bits, pl))
+        };
+        (lb0, lbn) = len_spec(lc, false);
+        (mb0, mbn) = len_spec(mc, true);
+        bw' = bw_put(bw_put(bw_put(w0, ll - lb0, lbn), ml - mb0, mbn), ofv - shl(1, oc), oc);
+        (sl', so', sm', i') = (pl, po, pm, i - 1);
+    };
+    w1 = bw_put(bw_put(fin.bw, fin.sm, ts.ml.log), fin.so, ts.of.log);
+    we = bw_put(bw_put(w1, fin.sl, ts.ll.log), 1, 1);
+    to_b(lb ++ sh ++ if we.cnt > 0 { we.buf.push(bitAnd(we.acc, 255)) } else { we.buf })
+}
+
+local bhdr(l: int, t: int, n: int) -> Bytes = u32b(l + shl(t, 1) + shl(n, 3)).slice(0, 3);
+
+/// Compresses [src] into a standard RFC 8878 Zstandard frame with 128 KiB window, 4-byte content size,
+/// Raw/RLE/Compressed blocks (Predefined FSE sequences), and 32-bit XXH64 content checksum.
+///
+/// ## Params
+/// - [src]: Uncompressed input bytes.
+///
+/// ## Returns
+/// Valid RFC 8878 Zstandard frame `Bytes`.
+zstd_compress_frame(src: Bytes) -> Bytes {
+    (n, hdr, chk) = (src.len, u32b(4247762216) ++ Bytes(132, 56) ++ u32b(src.len), u32b(xxh64(src, 0).lo));
+    if n == 0 { hdr ++ bhdr(1, 0, 0) ++ chk } else {
+        ts = FseSet(ok: true, ll: predef_tbl(0), of: predef_tbl(1), ml: predef_tbl(2));
+        blks = loop {
+            initial .off = 0;
+            initial .cs: [Bytes] = [hdr];
+            while off < n;
+            end = if off + 131072 < n { off + 131072 } else { n };
+            (raw, last) = (src.slice(off, end), if end == n { 1 } else { 0 });
+            rle = raw.len >= 2
+                && loop i {
+                    initial .ok = true;
+                    while ok && i < raw.len;
+                    ok' = gb(raw, i) == gb(raw, 0);
+                }.ok;
+            (lits, seqs) = if rle { ([], []) } else { find_seqs(raw) };
+            cb = if rle || seqs.len == 0 { Bytes() } else { enc_comp(lits, seqs, ts) };
+            ch = if rle { bhdr(last, 1, raw.len) ++ Bytes(gb(raw, 0)) } else if cb.len > 0
+                && cb.len < raw.len { bhdr(last, 2, cb.len) ++ cb } else { bhdr(last, 0, raw.len) ++ raw };
+            (cs', off') = (cs.push(ch), end);
+        }.cs;
+        join_b(blks.push(chk))
+    }
+}
+
+local br_read(bs: Bytes, st: int, bp: int, nb: int) -> (int, int) = if bp < 0 || nb > bp {
+    (0, -1)
+} else if nb == 0 { (0, bp) } else {
+    lp = loop i {
+        initial .a = 0;
+        while i < nb;
+        bi = bp - 1 - i;
+        a' = bitOr(shl(a, 1), bitAnd(shr(gb(bs, st + shr(bi, 3)), bitAnd(bi, 7)), 1));
+    };
+    (lp.a, bp - nb)
+};
+
+local dec_tbl(bs: Bytes, p: int, end: int, m: int, k: int, ts: FseSet) -> (FseTbl, int, bool) {
+    (ms, prv) = if k == 0 { (35, ts.ll) } else if k == 1 { (31, ts.of) } else { (52, ts.ml) };
+    if m == 0 { (predef_tbl(k), p, true) } else if m == 1 && p < end && gb(bs, p) <= ms {
+        (FseTbl(log: 0, sym: [gb(bs, p)], bits: [0], base: [0]), p + 1, true)
+    } else if m == 3 && ts.ok { (prv, p, true) } else { (FseTbl(), p, false) }
+}
+
+local seq_step(bs: Bytes, bst: int, lits: [int], ts: FseSet, s: SeqSt, lim: [int]) -> SeqSt {
+    (sl, so, sm, lp) = (ga(s.s, 0), ga(s.s, 1), ga(s.s, 2), ga(s.s, 3));
+    (lc, oc, mc) = (ga(ts.ll.sym, sl), ga(ts.of.sym, so), ga(ts.ml.sym, sm));
+    (lb0, lbn) = len_spec(lc, false);
+    (mb0, mbn) = len_spec(mc, true);
+    (ox, bp1) = br_read(bs, bst, s.bp, oc);
+    (mx, bp2) = br_read(bs, bst, bp1, mbn);
+    (lx, bp3) = br_read(bs, bst, bp2, lbn);
+    (ofv, ml, ll) = (shl(1, oc) + ox, mb0 + mx, lb0 + lx);
+    (r0, r1, r2) = (ga(s.r, 0), ga(s.r, 1), ga(s.r, 2));
+    if bp3 < 0 || lp + ll > lits.len || s.o.len + ll + ml > ga(lim, 2) { s with { bp = -1 } } else {
+        off = if ofv > 3 { ofv - 3 } else if ll > 0 {
+            if ofv == 1 { r0 } else if ofv == 2 { r1 } else { r2 }
+        } else if ofv == 1 { r1 } else if ofv == 2 { r2 } else { r0 - 1 };
+        c2 = ll > 0 && ofv == 2 || ll == 0 && ofv == 1;
+        nr = if ll > 0 && ofv == 1 { s.r } else if c2 { [off, r0, r2] } else { [off, r0, r1] };
+        o1 = s.o ++ lits.slice(lp, lp + ll);
+        if off < 1 || off > o1.len || off > ga(lim, 1) { s with { bp = -1 } } else {
+            o2 = loop k {
+                initial .o = o1;
+                while k < ml;
+                o' = o.push(ga(o, o.len - off));
+            }.o;
+            if ga(lim, 0) == 1 { SeqSt(bp: bp3, s: [sl, so, sm, lp + ll], o: o2, r: nr) } else {
+                (ul, bp4) = br_read(bs, bst, bp3, ga(ts.ll.bits, sl));
+                (um, bp5) = br_read(bs, bst, bp4, ga(ts.ml.bits, sm));
+                (uo, bp6) = br_read(bs, bst, bp5, ga(ts.of.bits, so));
+                ns = [ga(ts.ll.base, sl) + ul, ga(ts.of.base, so) + uo, ga(ts.ml.base, sm) + um, lp + ll];
+                SeqSt(bp: bp6, s: ns, o: o2, r: nr)
+            }
+        }
+    }
+}
+
+local dec_comp(bs: Bytes, p0: int, end: int, s0: SeqSt, t0: FseSet, win: int, cap: int) -> (SeqSt, FseSet) {
+    bad = (s0 with { bp = -1 }, t0);
+    (lh0, lt, sf, lv) = (
+        gb(bs, p0),
+        bitAnd(gb(bs, p0), 3),
+        bitAnd(shr(gb(bs, p0), 2), 3),
+        shr(rd24(bs, p0), 4),
+    );
+    (lsz, dp, lok) = if p0 >= end || lt > 1 { (0, p0, false) } else if sf == 0 || sf == 2 {
+        (shr(lh0, 3), p0 + 1, true)
+    } else if sf == 1 { (bitAnd(lv, 4095), p0 + 2, p0 + 2 <= end) } else {
+        (bitAnd(lv, 1048575), p0 + 3, p0 + 3 <= end)
+    };
+    dn = if lt == 0 { lsz } else { 1 };
+    le = lok && dp + dn <= end;
+    (lp0, lits) = if le { (dp + dn, for i in 0..<lsz { gb(bs, if lt == 0 { dp + i } else { dp }) }) } else {
+        (p0, [])
+    };
+    b0 = if le && lp0 < end { gb(bs, lp0) } else { -1 };
+    (ns, sp, sok) = if b0 < 0 { (0, lp0, false) } else if b0 < 128 { (b0, lp0 + 1, true) } else if b0 < 255 {
+        (shl(b0 - 128, 8) + gb(bs, lp0 + 1), lp0 + 2, lp0 + 2 <= end)
+    } else { (gb(bs, lp0 + 1) + shl(gb(bs, lp0 + 2), 8) + 32512, lp0 + 3, lp0 + 3 <= end) };
+    if !sok || ns == 0 && (sp != end || s0.o.len + lits.len > cap) { bad } else if ns == 0 {
+        (s0 with { bp = 0, o = s0.o ++ lits }, t0)
+    } else if sp >= end || bitAnd(gb(bs, sp), 3) != 0 { bad } else {
+        m = gb(bs, sp);
+        (tl, p1, k1) = dec_tbl(bs, sp + 1, end, bitAnd(shr(m, 6), 3), 0, t0);
+        (tof, p2, k2) = dec_tbl(bs, p1, end, bitAnd(shr(m, 4), 3), 1, t0);
+        (tm, p3, k3) = dec_tbl(bs, p2, end, bitAnd(shr(m, 2), 3), 2, t0);
+        lb = if p3 < end { gb(bs, end - 1) } else { 0 };
+        if !k1 || !k2 || !k3 || lb == 0 { bad } else {
+            (il, bp1) = br_read(bs, p3, (end - p3 - 1) * 8 + highbit(lb), tl.log);
+            (io, bp2) = br_read(bs, p3, bp1, tof.log);
+            (im, bp3) = br_read(bs, p3, bp2, tm.log);
+            ts = FseSet(ok: true, ll: tl, of: tof, ml: tm);
+            fin = loop i {
+                initial .sd = SeqSt(bp: bp3, s: [il, io, im, 0], o: s0.o, r: s0.r);
+                while i < ns && sd.bp >= 0;
+                sd' = seq_step(bs, p3, lits, ts, sd, [if i + 1 == ns { 1 } else { 0 }, win, cap]);
+            }.sd;
+            lp = ga(fin.s, 3);
+            if fin.bp != 0 || fin.o.len + lits.len - lp > cap { bad } else {
+                (SeqSt(bp: 0, s: [], o: fin.o ++ lits.slice(lp, lits.len), r: fin.r), ts)
+            }
+        }
+    }
+}
+
+local parse_hdr(f: Bytes, cap: int) -> FrmHdr | ZstdErr {
+    if cap < 0 { #badBlock } else if f.len >= 4 && rd32(f, 0) != 4247762216 { #corruptMagic } else if f.len
+        < 5 { #truncated } else {
+        d = gb(f, 4);
+        (ff, ss, chk, df) = (bitAnd(shr(d, 6), 3), bitAnd(d, 32) != 0, bitAnd(d, 4) != 0, bitAnd(d, 3));
+        dsz = if df == 3 { 4 } else { df };
+        fsz = if ff == 0 { if ss { 1 } else { 0 } } else { shl(1, ff) };
+        pf = if ss { 5 } else { 6 } + dsz;
+        if bitAnd(d, 24) != 0 || dsz > 0 { #badBlock } else if pf + fsz > f.len { #truncated } else {
+            cs = if fsz == 1 { gb(f, pf) } else if fsz == 2 {
+                gb(f, pf) + shl(gb(f, pf + 1), 8) + 256
+            } else if fsz == 4 { rd32(f, pf) } else if fsz == 8 {
+                if rd32(f, pf + 4) > 0 { cap + 1 } else { rd32(f, pf) }
+            } else { 0 };
+            wl = 10 + shr(gb(f, 5), 3);
+            win = if ss { cs } else if wl > 31 { 0 } else {
+                shl(1, wl) + shr(shl(1, wl), 3) * bitAnd(gb(f, 5), 7)
+            };
+            if !ss && win <= 0 || fsz > 0 && cs > cap { #badBlock } else {
+                FrmHdr(pos: pf + fsz, win: if win > 0 { win } else { 1 }, has_cs: fsz > 0, cs:, has_chk: chk)
+            }
+        }
+    }
+}
+
+/// Decompresses and verifies an RFC 8878 Zstandard frame up to [max_output] bytes.
+///
+/// ## Params
+/// - [frame]: Complete RFC 8878 Zstandard frame byte buffer.
+/// - [max_output]: Maximum allowed decompressed output length in bytes (`>= 0`).
+///
+/// ## Returns
+/// Verified decompressed `Bytes`, or `#corruptMagic`, `#badChecksum`, `#truncated`, or `#badBlock`.
+zstd_decompress_frame(frame: Bytes, max_output: int) -> Bytes | ZstdErr {
+    match parse_hdr(frame, max_output) {
+        #corruptMagic -> #corruptMagic,
+        #badChecksum -> #badChecksum,
+        #truncated -> #truncated,
+        #badBlock -> #badBlock,
+        hdr -> {
+            fin = loop {
+                initial .p = hdr.pos;
+                initial .s = SeqSt();
+                initial .t = FseSet();
+                initial .e: ZstdErr | #ok | #done = #ok;
+                while e is #ok;
+                (p', s', t', e') = if p + 3 > frame.len { (p, s, t, #truncated) } else {
+                    bh = rd24(frame, p);
+                    (last, bt, bsz, p1) = (bitAnd(bh, 1) == 1, bitAnd(shr(bh, 1), 3), shr(bh, 3), p + 3);
+                    (need, ne) = (if bt == 1 { 1 } else { bsz }, if last { #done } else { #ok });
+                    if bsz > 131072 || bt == 3 { (p, s, t, #badBlock) } else if p1 + need > frame.len {
+                        (p, s, t, #truncated)
+                    } else if bt == 2 {
+                        (ns, nt) = dec_comp(frame, p1, p1 + bsz, s, t, hdr.win, max_output);
+                        if ns.bp == 0 { (p1 + bsz, ns, nt, ne) } else { (p, s, t, #badBlock) }
+                    } else if s.o.len + bsz > max_output { (p, s, t, #badBlock) } else {
+                        o1 = s.o ++ for k in 0..<bsz { gb(frame, if bt == 0 { p1 + k } else { p1 }) };
+                        (p1 + need, s with { o = o1 }, t, ne)
+                    }
+                };
+            };
+            match fin.e {
+                #done -> {
+                    ep = if hdr.has_chk { fin.p + 4 } else { fin.p };
+                    if ep > frame.len { #truncated } else if ep != frame.len { #badBlock } else {
+                        out = to_b(fin.s.o);
+                        if hdr.has_cs && out.len != hdr.cs { #badBlock } else if hdr.has_chk
+                            && xxh64(out, 0).lo != rd32(frame, fin.p) { #badChecksum } else { out }
+                    }
+                },
+                #ok -> #badBlock,
+                e -> e,
+            }
+        },
+    }
+}
