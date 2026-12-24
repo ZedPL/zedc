@@ -1,16 +1,35 @@
-//! Direct fast `#f64` numeric & FMA pattern emission for `zed/selfhost/stage1_driver/`.
+//! Direct fast `#f64` numeric, strict IEEE-754 non-contracting addition, exact constant-cast folding, and
+//! explicit `@approx` FMA emission for `zed/selfhost/stage1_driver/`.
 //!
-//! Pure module (`PortCaps = []`). Detects `a * b + c` and `c + a * b` on `#f64` operands outside
-//! `@cryptosafe` and emits fused `IR_FMADD` (which `x64_full` AVX2+FMA lowers to a single 6-byte
-//! `vfmadd213sd`), plus inline hardware SSE2 `f64` `abs`/`min`/`max`/`sqrt` emission with zero C calls.
+//! Pure module (`PortCaps = []`). Folds exact constant `int <-> f64` casts, exact power-of-2 `sqrt`, and
+//! constant `abs`; emits inline SSE2 `f64` `abs`/`min`/`max`/`sqrt` with zero C calls; and strictly gates
+//! `a * b + c` -> `IR_FMADD` contraction behind explicit `allow_approx` (NEVER contracting non-`@approx`
+//! floating-point arithmetic, preserving strict IEEE-754 bit-exactness).
 
 import bytes_util.{gi};
-import inst.{CC_G, CC_L, CC_LE, CC_P};
-import ir.{IR_FADD, IR_FCMP, IR_FMA, IR_FMUL, IR_FSQRT, IR_FSUB, IR_I2F, IR_OR, TY_F64, TY_I64};
+import inst.{CC_E, CC_G, CC_GE, CC_L, CC_LE, CC_P};
+import ir.{
+    IR_AND,
+    IR_CONST_F64,
+    IR_CONST_I64,
+    IR_F2I,
+    IR_FADD,
+    IR_FCMP,
+    IR_FMA,
+    IR_FMUL,
+    IR_FSQRT,
+    IR_FSUB,
+    IR_I2F,
+    IR_OR,
+    IR_SELECT,
+    TY_F64,
+    TY_I64,
+};
 import syntax.ast.{AstArena, arena_expr};
 import syntax.ast.ids.{ExprId};
 import stage1_driver.ir_build.{
     IrBuilder,
+    irb_const_i64,
     irb_emit,
     irb_emit_br_placeholder,
     irb_emit_jmp_placeholder,
@@ -20,22 +39,29 @@ import stage1_driver.ir_build.{
 };
 import stage1_driver.ir_build_ext.{irb_block_param_ty, irb_const_f64};
 import stage1_driver.lower_frames.{Emit, LowerVal};
+import stage1_driver.s1_types.{atom_tag_id};
 import stage1_driver.types.{CompileErr, err_check, err_crypto};
 
 /// Low-ZIR opcode ID for fused `#f64` multiply-add `a * b + c` (`vfmadd213sd` under AVX2+FMA).
 IR_FMADD = IR_FMA;
 
+/// IEEE-754 binary64 bit-encoding and `int(f64)` range constants.
+local F64_BITS_K = {
+    #absMask -> 9223372036854775807,
+    #mantMask -> 4503599627370495,
+    #implicitBit -> 4503599627370496,
+    #maxExactInt -> 9007199254740992,
+    #expBias -> 1023,
+    #expMax -> 2047,
+    #mantBits -> 52,
+    #minBits -> -4332462841530417152,
+    #maxExclBits -> 4890909195324358656,
+};
+
 /// Sentinel returned by [match_fma_ast] when an expression is not a fusible FMA pattern.
 local NO_EXPR: ExprId = -1;
 
 /// Result of matching a surface AST `#binary(#add, ...)` expression for `a * b + c` or `c + a * b`.
-///
-/// ## Fields
-/// - [matched]: `true` iff the expression matches a fusible FMA pattern outside `@cryptosafe`.
-/// - [a]: First multiplicand expression ID (meaningful when [matched] is `true`).
-/// - [b]: Second multiplicand expression ID (meaningful when [matched] is `true`).
-/// - [c]: Addend expression ID (meaningful when [matched] is `true`).
-/// - [lhs_mul]: `true` for `a * b + c`; `false` for `c + a * b`.
 struct FmaAstMatch { matched: bool, a: ExprId, b: ExprId, c: ExprId, lhs_mul: bool }
 
 /// Constructs a negative [FmaAstMatch] sentinel.
@@ -60,18 +86,124 @@ local is_valid_i64_vreg(b: IrBuilder, v: int) -> bool = v >= 0
 /// Returns `true` iff [v] is marked `#secret` inside [b].
 local is_secret_vreg(b: IrBuilder, v: int) -> bool = v >= 0 && v < b.secret.len && gi(b.secret, v, 0) != 0;
 
-/// Coerces a lowered `#f64` or `#int` value into a verified `TY_F64` SSA vreg with zero C calls.
+/// Exactly encodes any signed integer [n] with `|n| <= 2^53` to IEEE-754 binary64 bits, or `#inexact`.
+fold_const_int_to_f64_bits(n: int) -> int | #inexact = if n == 0 { 0 } else if n
+    < 0 - F64_BITS_K[#maxExactInt]
+    || n > F64_BITS_K[#maxExactInt] { #inexact } else {
+    neg = n < 0;
+    mag = if neg then 0 - n else n;
+    msb = loop {
+        initial .x = mag;
+        initial .k = 0;
+        while x > 1;
+        (x', k') = (shr(x, 1), k + 1);
+    }.k;
+    rem = mag - shl(1, msb);
+    frac = if msb <= F64_BITS_K[#mantBits] { shl(rem, F64_BITS_K[#mantBits] - msb) } else {
+        shr(rem, msb - F64_BITS_K[#mantBits])
+    };
+    ubits = bitOr(shl(F64_BITS_K[#expBias] + msb, F64_BITS_K[#mantBits]), frac);
+    if neg then bitOr(ubits, bitNot(F64_BITS_K[#absMask])) else ubits
+};
+
+/// Exactly truncates IEEE-754 binary64 [bits] toward zero into `[i64::MIN, 2^63)`, or `#notFinite`.
+fold_const_f64_to_int(bits: int) -> int | #notFinite {
+    neg = bits < 0;
+    abits = bitAnd(bits, F64_BITS_K[#absMask]);
+    exp = shr(abits, F64_BITS_K[#mantBits]);
+    frac = bitAnd(abits, F64_BITS_K[#mantMask]);
+    unb = exp - F64_BITS_K[#expBias];
+    if exp == F64_BITS_K[#expMax] || unb > 63 { #notFinite } else if unb < 0 { 0 } else if unb == 63 {
+        if neg && frac == 0 then bitNot(F64_BITS_K[#absMask]) else #notFinite
+    } else {
+        mant = bitOr(F64_BITS_K[#implicitBit], frac);
+        mag = if unb >= F64_BITS_K[#mantBits] { shl(mant, unb - F64_BITS_K[#mantBits]) } else {
+            shr(mant, F64_BITS_K[#mantBits] - unb)
+        };
+        if neg then 0 - mag else mag
+    }
+}
+
+/// Folds `sqrt(x)` bit-exactly for `+0.0`, `-0.0`, and positive even powers of 2 (`2^(2k)`), else
+/// `#notExact`.
+fold_const_f64_exact_sqrt_bits(bits: int) -> int | #notExact {
+    sign_bit = bitNot(F64_BITS_K[#absMask]);
+    if bits == 0 || bits == sign_bit { bits } else if bits < 0 { #notExact } else {
+        exp = shr(bits, F64_BITS_K[#mantBits]);
+        if bitAnd(bits, F64_BITS_K[#mantMask]) == 0
+            && exp >= 1
+            && exp < F64_BITS_K[#expMax]
+            && bitAnd(exp, 1) == 1 { shl(shr(exp + F64_BITS_K[#expBias], 1), F64_BITS_K[#mantBits]) } else {
+            #notExact
+        }
+    }
+}
+
+/// Folds `abs(x)` bit-exactly for constant IEEE-754 binary64 [bits] (preserving NaN via `#keepSelf`).
+fold_const_f64_abs_bits(bits: int) -> int | #keepSelf {
+    abits = bitAnd(bits, F64_BITS_K[#absMask]);
+    if shr(abits, F64_BITS_K[#mantBits]) == F64_BITS_K[#expMax] && bitAnd(abits, F64_BITS_K[#mantMask]) != 0 {
+        #keepSelf
+    } else { abits }
+}
+
+/// Converts `TY_I64` vreg [v] to `TY_F64`, folding exact constant integers (`|n| <= 2^53`) directly into
+/// `IR_CONST_F64` with zero `IR_I2F` conversion instruction.
+emit_const_folded_i2f(b: IrBuilder, v: int) -> (IrBuilder, int) | CompileErr = if !is_valid_i64_vreg(b, v) {
+    err_check("`f64(int)` requires a valid `#int` operand")
+} else if b.cryptosafe && is_secret_vreg(b, v) {
+    err_crypto("`#int`-to-`#f64` conversion on `#secret` operand is forbidden")
+} else if gi(b.ops, v, -1) == IR_CONST_I64 && !is_secret_vreg(b, v) {
+    match fold_const_int_to_f64_bits(gi(b.imm, v, 0)) {
+        #inexact -> irb_emit(b, IR_I2F, TY_F64, v, 0, 0, 0, 0),
+        bits -> irb_const_f64(b, bits),
+    }
+} else { irb_emit(b, IR_I2F, TY_F64, v, 0, 0, 0, 0) };
+
+/// Converts `TY_F64` vreg [fv] to `int | #notFinite` `(tag_vreg, pay_vreg)`, folding constant `IR_CONST_F64`
+/// inputs bit-exactly at compile time (truncation toward zero) and emitting branchless SSE2 `IR_F2I` else.
+emit_const_folded_f2i(b: IrBuilder, fv: int) -> (IrBuilder, int, int) | CompileErr = if !is_valid_f64_vreg(
+    b,
+    fv,
+) { err_check("`int(f64)` requires a valid `#f64` operand") } else if b.cryptosafe && is_secret_vreg(b, fv) {
+    err_crypto("`#f64`-to-`#int` conversion on `#secret` operand is forbidden")
+} else if gi(b.ops, fv, -1) == IR_CONST_F64 && !is_secret_vreg(b, fv) {
+    match fold_const_f64_to_int(gi(b.imm, fv, 0)) {
+        #notFinite -> {
+            (b1, nf) = irb_const_i64(b, atom_tag_id("notFinite"));
+            (b2, z) = irb_const_i64(b1, 0);
+            (b2, nf, z)
+        },
+        iv -> {
+            (b1, z) = irb_const_i64(b, 0);
+            (b2, pv) = irb_const_i64(b1, iv);
+            (b2, z, pv)
+        },
+    }
+} else {
+    (b1, is_ord) = irb_emit(b, IR_FCMP, TY_I64, fv, fv, CC_E, 0, 0);
+    (b2, lo_f) = irb_const_f64(b1, F64_BITS_K[#minBits]);
+    (b3, hi_f) = irb_const_f64(b2, F64_BITS_K[#maxExclBits]);
+    (b4, ge_lo) = irb_emit(b3, IR_FCMP, TY_I64, fv, lo_f, CC_GE, 0, 0);
+    (b5, lt_hi) = irb_emit(b4, IR_FCMP, TY_I64, fv, hi_f, CC_L, 0, 0);
+    (b6, ok0) = irb_emit(b5, IR_AND, TY_I64, is_ord, ge_lo, 0, 0, 0);
+    (b7, ok) = irb_emit(b6, IR_AND, TY_I64, ok0, lt_hi, 0, 0, 0);
+    (b8, raw_i) = irb_emit(b7, IR_F2I, TY_I64, fv, 0, 0, 0, 0);
+    (b9, z) = irb_const_i64(b8, 0);
+    (b10, nf_tag) = irb_const_i64(b9, atom_tag_id("notFinite"));
+    (b11, tv) = irb_emit(b10, IR_SELECT, TY_I64, ok, z, nf_tag, 0, 0);
+    (b12, pv) = irb_emit(b11, IR_SELECT, TY_I64, ok, raw_i, z, 0, 0);
+    (b12, tv, pv)
+};
+
+/// Coerces a lowered `#f64` or `#int` value into a verified `TY_F64` SSA vreg, folding constant `#int` casts.
 local coerce_f64_fast(em: Emit, lv: LowerVal, ctx_msg: Utf8String) -> (Emit, int) | CompileErr = match lv {
     #val(v, #f64) -> if is_valid_f64_vreg(em.b, v) { (em, v) } else {
         err_check(ctx_msg ++ ": invalid `#f64` vreg")
     },
-    #val(v, #int) -> if !is_valid_i64_vreg(em.b, v) {
-        err_check(ctx_msg ++ ": invalid `#int` vreg for `#f64` conversion")
-    } else if em.b.cryptosafe && is_secret_vreg(em.b, v) {
-        err_crypto(ctx_msg ++ ": `#int`-to-`#f64` conversion on `#secret` operand is forbidden")
-    } else {
-        (b1, vf) = irb_emit(em.b, IR_I2F, TY_F64, v, 0, 0, 0, 0);
-        (Emit(b: b1, exts: em.exts), vf)
+    #val(v, #int) -> match emit_const_folded_i2f(em.b, v) {
+        #err(e) -> #err(e),
+        (b1, vf) -> (Emit(b: b1, exts: em.exts), vf),
     },
     _ -> err_check(ctx_msg ++ ": expected `#f64` or `#int` numeric operand"),
 };
@@ -79,9 +211,7 @@ local coerce_f64_fast(em: Emit, lv: LowerVal, ctx_msg: Utf8String) -> (Emit, int
 /// Returns `true` iff [v] is an `IR_FMUL` in the currently open basic block with non-secret `TY_F64` inputs.
 local is_fusible_block_fmul(b: IrBuilder, v: int, other: int) -> bool {
     blk_lo = gi(b.block_start, b.cur_block, 0);
-    if v < blk_lo || v >= b.ops.len || v == other { false } else if gi(b.ops, v, -1) != IR_FMUL {
-        false
-    } else {
+    if v < blk_lo || v >= b.ops.len || v == other || gi(b.ops, v, -1) != IR_FMUL { false } else {
         ma = gi(b.a0, v, -1);
         mb = gi(b.a1, v, -1);
         is_valid_f64_vreg(b, ma)
@@ -94,31 +224,30 @@ local is_fusible_block_fmul(b: IrBuilder, v: int, other: int) -> bool {
 
 /// Emits a 2-arm `TY_F64` diamond merge selecting [true_v] when [cond_v != 0] else [false_v].
 local emit_f64_cond_select(b: IrBuilder, cond_v: int, true_v: int, false_v: int) -> (IrBuilder, int) {
-    then_blk = b.block_start.len;
-    (b1, br_idx) = irb_emit_br_placeholder(b, cond_v, then_blk);
+    (b1, br_idx) = irb_emit_br_placeholder(b, cond_v, b.block_start.len);
     (b2, _tb) = irb_open_block(b1);
     (b3, j_then) = irb_emit_jmp_placeholder(b2);
     (b4, else_blk) = irb_open_block(b3);
-    b5 = irb_patch_br_else(b4, br_idx, else_blk);
-    (b6, j_else) = irb_emit_jmp_placeholder(b5);
+    (b6, j_else) = irb_emit_jmp_placeholder(irb_patch_br_else(b4, br_idx, else_blk));
     (b7, join_blk) = irb_open_block(b6);
     (b8, res_v) = irb_block_param_ty(b7, TY_F64);
     b9 = irb_patch_jmp_phi(b8, j_then, join_blk, [res_v], [true_v]);
-    b10 = irb_patch_jmp_phi(b9, j_else, join_blk, [res_v], [false_v]);
-    (b10, res_v)
+    (irb_patch_jmp_phi(b9, j_else, join_blk, [res_v], [false_v]), res_v)
 }
 
-/// Matches surface AST patterns `a * b + c` and `c + a * b` for direct `IR_FMADD` emission.
-///
-/// Fails closed (returns `matched: false`) whenever [is_cryptosafe] is `true`.
-///
-/// ## Params
-/// - [arena]: Parsed AST arena.
-/// - [eid]: Candidate root expression ID.
-/// - [is_cryptosafe]: `true` when lowering a `@cryptosafe` function.
-///
-/// ## Returns
-/// [FmaAstMatch] describing the matched `(a, b, c)` subexpressions or `matched: false`.
+/// Matches surface AST `a * b + c` / `c + a * b` ONLY when [allow_approx] is `true` and `!is_cryptosafe`.
+/// Strict IEEE-754 non-`@approx` expressions always return `matched: false`.
+match_fma_ast_approx(
+    arena: AstArena,
+    eid: ExprId,
+    is_cryptosafe: bool,
+    allow_approx: bool,
+) -> FmaAstMatch = if !allow_approx || is_cryptosafe { no_fma_match() } else {
+    match_fma_ast(arena, eid, false)
+};
+
+/// Matches surface AST `a * b + c` / `c + a * b` for explicit `@approx` `IR_FMADD` emission; fails closed
+/// whenever [is_cryptosafe] is `true`.
 match_fma_ast(arena: AstArena, eid: ExprId, is_cryptosafe: bool) -> FmaAstMatch = if is_cryptosafe {
     no_fma_match()
 } else {
@@ -161,20 +290,7 @@ match_fma_ast(arena: AstArena, eid: ExprId, is_cryptosafe: bool) -> FmaAstMatch 
     }
 };
 
-/// Emits a fused `IR_FMADD` (`a * b + c`) instruction on three `TY_F64` SSA vregs.
-///
-/// Fails closed with `#crypto` under `@cryptosafe` or on `#secret`-tainted operands, and with `#check` when
-/// any operand is not a valid `TY_F64` vreg.
-///
-/// ## Params
-/// - [b]: Active [IrBuilder].
-/// - [is_cryptosafe]: `true` when lowering a `@cryptosafe` function.
-/// - [a]: First multiplicand `TY_F64` vreg.
-/// - [bv]: Second multiplicand `TY_F64` vreg.
-/// - [c]: Addend `TY_F64` vreg.
-///
-/// ## Returns
-/// Pair `(updated_builder, fma_vreg_id)` or [CompileErr].
+/// Emits fused `IR_FMADD` (`a * b + c`) on three `TY_F64` vregs; fails closed on `@cryptosafe`/`#secret`.
 emit_f64_fmadd(b: IrBuilder, is_cryptosafe: bool, a: int, bv: int, c: int) -> (IrBuilder, int)
     | CompileErr = if is_cryptosafe || b.cryptosafe {
     err_crypto("fused `IR_FMADD` contraction is forbidden in `@cryptosafe` functions")
@@ -184,21 +300,20 @@ emit_f64_fmadd(b: IrBuilder, is_cryptosafe: bool, a: int, bv: int, c: int) -> (I
     err_crypto("`IR_FMADD` operand carries `#secret` taint")
 } else { irb_emit(b, IR_FMADD, TY_F64, a, bv, c, 0, 0) };
 
-/// Emits fused `IR_FMADD` when either operand of `lhs_v + rhs_v` is an intra-block `IR_FMUL` outside
-/// `@cryptosafe`, otherwise falls back to plain `IR_FADD(lhs_v, rhs_v)`.
-///
-/// ## Params
-/// - [b]: Active [IrBuilder].
-/// - [is_cryptosafe]: `true` when lowering a `@cryptosafe` function.
-/// - [lhs_v]: Left `TY_F64` operand vreg.
-/// - [rhs_v]: Right `TY_F64` operand vreg.
-///
-/// ## Returns
-/// Triple `(updated_builder, result_vreg, was_fused)` or [CompileErr].
-try_emit_f64_add_or_fma(b: IrBuilder, is_cryptosafe: bool, lhs_v: int, rhs_v: int) -> (IrBuilder, int, bool)
+/// Strict IEEE-754 `#f64` addition emitter: NEVER contracts `a * b + c` into `IR_FMADD` when [allow_approx]
+/// is `false` (or inside `@cryptosafe` / on `#secret` operands).
+try_emit_f64_add_ieee(b: IrBuilder, is_cryptosafe: bool, allow_approx: bool, lhs_v: int, rhs_v: int) -> (
+    IrBuilder,
+    int,
+    bool,
+)
     | CompileErr = if !is_valid_f64_vreg(b, lhs_v) || !is_valid_f64_vreg(b, rhs_v) {
     err_check("`f64` addition requires valid `#f64` operands")
-} else if is_cryptosafe || b.cryptosafe || is_secret_vreg(b, lhs_v) || is_secret_vreg(b, rhs_v) {
+} else if !allow_approx
+    || is_cryptosafe
+    || b.cryptosafe
+    || is_secret_vreg(b, lhs_v)
+    || is_secret_vreg(b, rhs_v) {
     (b1, out) = irb_emit(b, IR_FADD, TY_F64, lhs_v, rhs_v, 0, 0, 0);
     (b1, out, false)
 } else if is_fusible_block_fmul(b, lhs_v, rhs_v) {
@@ -212,18 +327,13 @@ try_emit_f64_add_or_fma(b: IrBuilder, is_cryptosafe: bool, lhs_v: int, rhs_v: in
     (b1, out, false)
 };
 
-/// Lowers `lhs_lv + rhs_lv` on `#f64` values, fusing `a * b + c` / `c + a * b` into `IR_FMADD` outside
-/// `@cryptosafe`.
-///
-/// ## Params
-/// - [em]: Active [Emit] state.
-/// - [is_cryptosafe]: `true` when lowering a `@cryptosafe` function.
-/// - [lhs_lv]: Lowered left operand.
-/// - [rhs_lv]: Lowered right operand.
-///
-/// ## Returns
-/// Triple `(updated_emit, lowered_f64_val, was_fused)` or [CompileErr].
-lower_f64_add_fast(em: Emit, is_cryptosafe: bool, lhs_lv: LowerVal, rhs_lv: LowerVal) -> (
+/// Explicit `@approx` wrapper around [try_emit_f64_add_ieee] with `allow_approx: true`.
+try_emit_f64_add_or_fma(b: IrBuilder, is_cryptosafe: bool, lhs_v: int, rhs_v: int) -> (IrBuilder, int, bool)
+    | CompileErr = try_emit_f64_add_ieee(b, is_cryptosafe, true, lhs_v, rhs_v);
+
+/// Strict IEEE-754 `#f64` addition lowering: contracts `a * b + c` to `IR_FMADD` ONLY when [allow_approx] is
+/// `true` and outside `@cryptosafe`; non-`@approx` callers always emit exact `IR_FADD`.
+lower_f64_add_ieee(em: Emit, is_cryptosafe: bool, allow_approx: bool, lhs_lv: LowerVal, rhs_lv: LowerVal) -> (
     Emit,
     LowerVal,
     bool,
@@ -232,50 +342,55 @@ lower_f64_add_fast(em: Emit, is_cryptosafe: bool, lhs_lv: LowerVal, rhs_lv: Lowe
     #err(e) -> #err(e),
     (em1, vl) -> match coerce_f64_fast(em1, rhs_lv, "f64 fast add rhs") {
         #err(e) -> #err(e),
-        (em2, vr) -> match try_emit_f64_add_or_fma(em2.b, is_cryptosafe, vl, vr) {
+        (em2, vr) -> match try_emit_f64_add_ieee(em2.b, is_cryptosafe, allow_approx, vl, vr) {
             #err(e) -> #err(e),
             (b1, out, fused) -> (Emit(b: b1, exts: em2.exts), #val(out, #f64), fused),
         },
     },
 };
 
-/// Emits inline hardware `IR_FSQRT` (`sqrtsd`) on `#f64` operand [x] with zero C runtime calls.
-///
-/// ## Params
-/// - [b]: Active [IrBuilder].
-/// - [x]: Input `TY_F64` vreg.
-///
-/// ## Returns
-/// Pair `(updated_builder, sqrt_vreg_id)` or [CompileErr].
+/// Explicit `@approx` wrapper around [lower_f64_add_ieee] with `allow_approx: true`.
+lower_f64_add_fast(em: Emit, is_cryptosafe: bool, lhs_lv: LowerVal, rhs_lv: LowerVal) -> (
+    Emit,
+    LowerVal,
+    bool,
+)
+    | CompileErr = lower_f64_add_ieee(em, is_cryptosafe, true, lhs_lv, rhs_lv);
+
+/// Emits inline hardware `IR_FSQRT` (`sqrtsd`) on `#f64` operand [x], folding bit-exact constant `+0.0`,
+/// `-0.0`, and positive even powers of 2 (`2^(2k)`) into `IR_CONST_F64`.
 emit_f64_sqrt_fast(b: IrBuilder, x: int) -> (IrBuilder, int) | CompileErr = if !is_valid_f64_vreg(b, x) {
     err_check("fast `sqrt` requires a valid `#f64` operand")
 } else if b.cryptosafe && is_secret_vreg(b, x) {
     err_crypto("`sqrt` on `#secret` `#f64` operand is forbidden in `@cryptosafe`")
+} else if gi(b.ops, x, -1) == IR_CONST_F64 && !is_secret_vreg(b, x) {
+    match fold_const_f64_exact_sqrt_bits(gi(b.imm, x, 0)) {
+        #notExact -> irb_emit(b, IR_FSQRT, TY_F64, x, 0, 0, 0, 0),
+        bits -> irb_const_f64(b, bits),
+    }
 } else { irb_emit(b, IR_FSQRT, TY_F64, x, 0, 0, 0, 0) };
 
-/// Emits inline IEEE-754 exact `abs(x)` on `#f64` via `xorpd` + `ucomisd` + `subsd` (zero C calls).
-///
-/// Computes `if x <= +0.0 then +0.0 - x else x`, clearing the sign bit of `-0.0`, negating negative finite
-/// values and `-Inf`, and preserving `NaN` without calling `s1_f64_to_bits`/`s1_f64_from_bits`.
-///
-/// ## Params
-/// - [b]: Active [IrBuilder].
-/// - [x]: Input `TY_F64` vreg.
-///
-/// ## Returns
-/// Pair `(updated_builder, abs_vreg_id)` or [CompileErr].
+/// Emits inline IEEE-754 exact `abs(x)` on `#f64` (folding constant `IR_CONST_F64` inputs directly, else
+/// `xorpd` + `ucomisd` + `subsd` with zero C calls).
 emit_f64_abs_fast(b: IrBuilder, x: int) -> (IrBuilder, int) | CompileErr = if b.cryptosafe {
     err_crypto("branching inline `f64` `abs` is forbidden in `@cryptosafe` functions")
 } else if !is_valid_f64_vreg(b, x) {
     err_check("fast `abs` requires a valid `#f64` operand")
-} else if is_secret_vreg(b, x) { err_crypto("fast `abs` operand carries `#secret` taint") } else {
+} else if is_secret_vreg(b, x) { err_crypto("fast `abs` operand carries `#secret` taint") } else if gi(
+    b.ops,
+    x,
+    -1,
+)
+    == IR_CONST_F64 {
+    match fold_const_f64_abs_bits(gi(b.imm, x, 0)) { #keepSelf -> (b, x), bits -> irb_const_f64(b, bits) }
+} else {
     (b1, zero) = irb_const_f64(b, 0);
     (b2, is_le) = irb_emit(b1, IR_FCMP, TY_I64, x, zero, CC_LE, 0, 0);
     (b3, neg_x) = irb_emit(b2, IR_FSUB, TY_F64, zero, x, 0, 0, 0);
     emit_f64_cond_select(b3, is_le, neg_x, x)
 };
 
-/// Shared inline SSE2 `min`/`max` emitter with NaN propagation (`(a <|> b) || isNaN(a)`) and zero C calls.
+/// Shared inline SSE2 `min`/`max` emitter with identical-operand folding, NaN propagation, and zero C calls.
 local emit_f64_minmax_fast(b: IrBuilder, a: int, bv: int, is_min: bool) -> (IrBuilder, int)
     | CompileErr = if b.cryptosafe {
     err_crypto("branching inline `f64` `min`/`max` is forbidden in `@cryptosafe` functions")
@@ -283,7 +398,7 @@ local emit_f64_minmax_fast(b: IrBuilder, a: int, bv: int, is_min: bool) -> (IrBu
     err_check("fast `min`/`max` requires two valid `#f64` operands")
 } else if is_secret_vreg(b, a) || is_secret_vreg(b, bv) {
     err_crypto("fast `min`/`max` operand carries `#secret` taint")
-} else {
+} else if a == bv { (b, a) } else {
     cc = if is_min then CC_L else CC_G;
     (b1, ord_pick) = irb_emit(b, IR_FCMP, TY_I64, a, bv, cc, 0, 0);
     (b2, a_nan) = irb_emit(b1, IR_FCMP, TY_I64, a, a, CC_P, 0, 0);
@@ -292,14 +407,6 @@ local emit_f64_minmax_fast(b: IrBuilder, a: int, bv: int, is_min: bool) -> (IrBu
 };
 
 /// Emits inline NaN-propagating `min(a, b)` on `#f64` operands with zero C runtime calls.
-///
-/// ## Params
-/// - [b]: Active [IrBuilder].
-/// - [a]: First `TY_F64` operand vreg.
-/// - [bv]: Second `TY_F64` operand vreg.
-///
-/// ## Returns
-/// Pair `(updated_builder, min_vreg_id)` or [CompileErr].
 emit_f64_min_fast(b: IrBuilder, a: int, bv: int) -> (IrBuilder, int) | CompileErr = emit_f64_minmax_fast(
     b,
     a,
@@ -308,14 +415,6 @@ emit_f64_min_fast(b: IrBuilder, a: int, bv: int) -> (IrBuilder, int) | CompileEr
 );
 
 /// Emits inline NaN-propagating `max(a, b)` on `#f64` operands with zero C runtime calls.
-///
-/// ## Params
-/// - [b]: Active [IrBuilder].
-/// - [a]: First `TY_F64` operand vreg.
-/// - [bv]: Second `TY_F64` operand vreg.
-///
-/// ## Returns
-/// Pair `(updated_builder, max_vreg_id)` or [CompileErr].
 emit_f64_max_fast(b: IrBuilder, a: int, bv: int) -> (IrBuilder, int) | CompileErr = emit_f64_minmax_fast(
     b,
     a,
@@ -324,12 +423,6 @@ emit_f64_max_fast(b: IrBuilder, a: int, bv: int) -> (IrBuilder, int) | CompileEr
 );
 
 /// Returns `true` iff [cname] is handled by [lower_num_fast_builtin].
-///
-/// ## Params
-/// - [cname]: Surface builtin name.
-///
-/// ## Returns
-/// `true` for `"abs"`, `"fabs"`, `"sqrt"`, `"min"`, `"max"`, `"fma"`, and `"fmadd"`.
 is_fast_f64_builtin(cname: Utf8String) -> bool = cname == "abs"
     || cname == "fabs"
     || cname == "sqrt"
@@ -340,15 +433,6 @@ is_fast_f64_builtin(cname: Utf8String) -> bool = cname == "abs"
 
 /// Lowers fast inline `#f64` numeric builtins (`abs`/`fabs`, `sqrt`, `min`, `max`, `fma`/`fmadd`) with zero C
 /// runtime calls and strict `@cryptosafe` fail-closed guards.
-///
-/// ## Params
-/// - [em]: Active [Emit] state.
-/// - [is_cryptosafe]: `true` when lowering a `@cryptosafe` function.
-/// - [cname]: Builtin name (`"abs"`, `"fabs"`, `"sqrt"`, `"min"`, `"max"`, `"fma"`, `"fmadd"`).
-/// - [avs]: Lowered argument values.
-///
-/// ## Returns
-/// Pair `(updated_emit, lowered_f64_val)` or [CompileErr].
 lower_num_fast_builtin(em: Emit, is_cryptosafe: bool, cname: Utf8String, avs: [LowerVal]) -> (Emit, LowerVal)
     | CompileErr = if cname == "abs" || cname == "fabs" || cname == "sqrt" {
     if avs.len != 1 { err_check("`" ++ cname ++ "` expects 1 argument") } else if is_cryptosafe

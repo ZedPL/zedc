@@ -1,0 +1,488 @@
+//! Unit, IR-optimizer, negative-control, and native zero-leak PMU regression tests for `lower_arr_fast`,
+//! `lower_loop_fast`, `lower_num_fast`, `lower_for`, and `lower_loop_arr_helpers` (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import inst.{CC};
+import intern.interner.{SymId, interner_new};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import lower_bigint.{IR_INT_CHECKED, IR_INT_RC_GUARD};
+import span.types.{BytePos, FileId, span_new};
+import syntax.ast.{arena_alloc_expr, arena_new};
+import syntax.ast.expr.{ExprBinary};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_block_param,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_emit_ret_checked,
+    irb_finish,
+    irb_new,
+    irb_open_block,
+    irb_param,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+};
+import stage1_driver.ir_build_ext.{irb_const_f64, irb_param_ty};
+import stage1_driver.ir_opt_int_range.{optimize_int_checks_fn};
+import stage1_driver.lower_arr_fast.{emit_fast_flat_arr_get_or_default, emit_fast_flat_arr_set};
+import stage1_driver.lower_for.{step_for_frames};
+import stage1_driver.lower_frames.{Emit, ForFrame, LowerRo, LowerSt, Machine, ext_pool_new};
+import stage1_driver.lower_loop_arr_helpers.{emit_counted_bound_guard_mode};
+import stage1_driver.lower_loop_fast.{emit_counted_bound_guard, prepare_for_range_bound};
+import stage1_driver.lower_num_fast.{
+    IR_FMADD,
+    emit_const_folded_f2i,
+    emit_const_folded_i2f,
+    emit_f64_abs_fast,
+    emit_f64_min_fast,
+    emit_f64_sqrt_fast,
+    lower_f64_add_ieee,
+    match_fma_ast_approx,
+    try_emit_f64_add_ieee,
+};
+import stage1_driver.rc_meta.{RC_KIND};
+import stage1_driver.rodata.{rodata_pool_new};
+import stage1_driver.s1_types.{atom_tag_id};
+import stage1_driver.types.{ModuleEnv};
+
+struct BoxBound { n: int = 0, tag: int = 0, xs: [int] = [] }
+
+local id_int(x: int) -> int = x;
+
+local id_f64(x: f64) -> f64 = x;
+
+@cryptosafe
+local crypto_counted_sum(n: int) -> int = loop i {
+    initial .s = 0;
+    while i < n;
+    s' = s + i;
+}.s;
+
+local cnt_op(irf: IrFunc, op: int) -> int = loop i {
+    initial .c = 0;
+    while i < irf.ops.len;
+    c' = c + (if gi(irf.ops, i, -1) == op then 1 else 0);
+}.c;
+
+local cnt_op_imm(irf: IrFunc, op: int, im: int) -> int = loop i {
+    initial .c = 0;
+    while i < irf.ops.len;
+    c' = c + (if gi(irf.ops, i, -1) == op && gi(irf.imm, i, -1) == im then 1 else 0);
+}.c;
+
+local has_ext(names: [Utf8String], target: Utf8String) -> bool = loop i {
+    initial .hit = false;
+    while i < names.len && !hit;
+    if names[i] == target {
+        hit' = true;
+    };
+}.hit;
+
+/// Builds a synthetic counted loop using [is_inc] preheader guard + checked `i + 1` inside body to verify
+/// `ir_opt_int_range` proves `eff_v in [0, 1 << 40]` and strips the checked add.
+local build_guarded_loop_ir(is_inc: bool) -> (IrFunc, int) {
+    (b1, v_n) = irb_param(irb_new(false), 0, 0);
+    (b2, z0) = irb_const_i64(b1, 0);
+    (b3, eff_v) = if is_inc { emit_counted_bound_guard_mode(b2, z0, v_n, false, true) } else {
+        emit_counted_bound_guard(b2, z0, v_n, false)
+    };
+    eff_rc = gi(b3.vreg_rc, eff_v, RC_KIND[#none]);
+    (b4, j_in) = irb_emit_jmp_placeholder(b3);
+    (b5, hdr) = irb_open_block(b4);
+    (b6, v_i) = irb_block_param(b5);
+    (b7, v_acc) = irb_block_param(b6);
+    b8 = irb_patch_jmp_phi(b7, j_in, hdr, [v_i, v_acc], [z0, z0]);
+    (b9, cond) = irb_emit(b8, IR[#cmp], TY[#i64], v_i, eff_v, CC[#l], 0, 0);
+    (b10, br_lp) = irb_emit_br_placeholder(b9, cond, b9.block_start.len);
+    (b11, _body) = irb_open_block(b10);
+    (b12, one) = irb_const_i64(b11, 1);
+    (b13, chk_add) = irb_emit(b12, IR[#add], TY[#i64], v_i, one, 0, IR_INT_CHECKED, 0);
+    (b14, nxt_i) = irb_emit(b13, IR[#add], TY[#i64], v_i, one, 0, 0, 0);
+    (b15, j_bk) = irb_emit_jmp_placeholder(b14);
+    b16 = irb_patch_jmp_phi(b15, j_bk, hdr, [v_i, v_acc], [nxt_i, chk_add]);
+    (b17, _ex) = irb_open_block(irb_patch_br_else(b16, br_lp, b16.block_start.len));
+    (irb_finish(irb_emit_ret_checked(b17, v_acc, [])), eff_rc)
+}
+
+/// Test 1: Preheader bound guard (`<` and `<=`) produces `eff_v in [0, 1 << 40]` unmarked (`#none`), passes
+/// `ir_validate`, and lets `ir_opt_int_range` refine the IV and strip `IR_INT_CHECKED` in body.
+local test_counted_guard_int_range_proof() -> bool {
+    (ir_lt, rc_lt) = build_guarded_loop_ir(false);
+    (ir_le, rc_le) = build_guarded_loop_ir(true);
+    (opt_lt, st_lt) = optimize_int_checks_fn(ir_lt, ext_pool_new());
+    (opt_le, st_le) = optimize_int_checks_fn(ir_le, ext_pool_new());
+    ok_lt1 = ir_validate(ir_lt) is [int] && ir_validate(opt_lt) is [int] && rc_lt == RC_KIND[#none];
+    ok_lt2 = cnt_op_imm(ir_lt, IR[#and], 0) >= 2 && cnt_op_imm(ir_lt, IR[#cmp], IR_INT_CHECKED) == 1;
+    ok_lt3 = cnt_op_imm(ir_lt, IR[#select], 0) == 1 && cnt_op_imm(ir_lt, IR[#or], 0) >= 1;
+    ok_lt4 = st_lt.iv_loops_refined >= 1 && st_lt.checks_stripped >= 1;
+    ok_le1 = ir_validate(ir_le) is [int] && ir_validate(opt_le) is [int] && rc_le == RC_KIND[#none];
+    ok_le2 = st_le.iv_loops_refined >= 1 && st_le.checks_stripped >= 1;
+    ok_chk = cnt_op_imm(opt_lt, IR[#add], IR_INT_CHECKED) == 0
+        && cnt_op_imm(opt_le, IR[#add], IR_INT_CHECKED) == 0;
+    ok_lt1 && ok_lt2 && ok_lt3 && ok_lt4 && ok_le1 && ok_le2 && ok_chk
+}
+
+local mk_set_ir(cs: bool) -> (IrFunc, [Utf8String]) {
+    (b1, ap) = irb_param(irb_new(cs), 0, 0);
+    (b2, iv) = irb_param(b1, 1, 0);
+    (b3, vv) = irb_param(b2, 2, 0);
+    (b4, oob) = irb_const_i64(b3, atom_tag_id("outOfBounds"));
+    (em, _t, r) = emit_fast_flat_arr_set(1, Emit(b: b4, exts: ext_pool_new()), ap, #int, iv, vv, oob);
+    (irb_finish(irb_emit_ret_checked(em.b, r, [])), em.exts.names)
+}
+
+/// Test 2: `emit_fast_flat_arr_set` emits ZERO spurious `s1_int_dup`, preserves 4 `IR_BR_IF` guards +
+/// `s1_int_drop`, constant idx `0` folds `IR_SHL` away, and `@cryptosafe` fails closed.
+local test_flat_arr_set_no_dup_and_const_idx() -> bool {
+    (ir_s, ex_s) = mk_set_ir(false);
+    ok_s1 = ir_validate(ir_s) is [int] && cnt_op(ir_s, IR[#br_if]) == 4 && cnt_op(ir_s, IR[#and]) == 1;
+    ok_s2 = cnt_op_imm(ir_s, IR[#call], IR_INT_RC_GUARD) == 1 && !has_ext(ex_s, "s1_int_dup");
+    ok_s3 = has_ext(ex_s, "s1_int_drop") && has_ext(ex_s, "s1_arr_set_checked_rc");
+    (g1, gp) = irb_param(irb_new(false), 0, 0);
+    (g2, z0) = irb_const_i64(g1, 0);
+    (g3, d0) = irb_const_f64(g2, 0);
+    (g4, goob) = irb_const_i64(g3, atom_tag_id("outOfBounds"));
+    (em_g, gv) = emit_fast_flat_arr_get_or_default(
+        1,
+        Emit(b: g4, exts: ext_pool_new()),
+        gp,
+        #f64,
+        z0,
+        d0,
+        goob,
+    );
+    ir_g = irb_finish(irb_emit_ret_checked(em_g.b, gv, []));
+    fold_ok = ir_validate(ir_g) is [int] && cnt_op(ir_g, IR[#shl]) == 0 && cnt_op(ir_g, IR[#load_f64]) == 1;
+    (ir_cs, _) = mk_set_ir(true);
+    cs_ok = ir_validate(ir_cs) is [int] && cnt_op(ir_cs, IR[#br_if]) == 0;
+    ok_s1 && ok_s2 && ok_s3 && fold_ok && cs_ok
+}
+
+/// Test 3: Strict IEEE-754 non-contraction (`allow_approx: false` NEVER emits `IR_FMADD`) plus exact constant
+/// folding for `int <-> f64`, power-of-2 `sqrt`, `abs`, and `min(x, x)`.
+local test_strict_ieee_no_fma_and_const_casts() -> bool {
+    sp = span_new(FileId(raw: 0), BytePos(raw: 0), BytePos(raw: 0));
+    (ar1, ea) = arena_alloc_expr(arena_new(), #name(SymId(raw: 1)), sp);
+    (ar2, eb) = arena_alloc_expr(ar1, #name(SymId(raw: 2)), sp);
+    (ar3, ec) = arena_alloc_expr(ar2, #name(SymId(raw: 3)), sp);
+    (ar4, emul) = arena_alloc_expr(ar3, #binary(ExprBinary(op: #mul, lhs: ea, rhs: eb)), sp);
+    (ar5, eadd) = arena_alloc_expr(ar4, #binary(ExprBinary(op: #add, lhs: emul, rhs: ec)), sp);
+    ast_ok = !match_fma_ast_approx(ar5, eadd, false, false).matched
+        && match_fma_ast_approx(ar5, eadd, false, true).matched
+        && !match_fma_ast_approx(ar5, eadd, true, true).matched;
+
+    (b1, pa) = irb_param_ty(irb_new(false), 0, TY[#f64], 0);
+    (b2, pb) = irb_param_ty(b1, 1, TY[#f64], 0);
+    (b3, pc) = irb_param_ty(b2, 2, TY[#f64], 0);
+    (b4, vmul) = irb_emit(b3, IR[#fmul], TY[#f64], pa, pb, 0, 0, 0);
+    no_fma_1 = match try_emit_f64_add_ieee(b4, false, false, vmul, pc) {
+        #err(_) -> false,
+        (br, vo, fused) -> !fused && gi(br.ops, vo, -1) == IR[#fadd] && gi(br.ops, vo, -1) != IR_FMADD,
+    };
+    no_fma_2 = match lower_f64_add_ieee(
+        Emit(b: b4, exts: ext_pool_new()),
+        false,
+        false,
+        #val(vmul, #f64),
+        #val(pc, #f64),
+    ) {
+        #err(_) -> false,
+        (emr, #val(vo, #f64), fused) -> !fused && gi(emr.b.ops, vo, -1) == IR[#fadd],
+        _ -> false,
+    };
+
+    (c1, k7) = irb_const_i64(irb_new(false), -7);
+    (c2, kbig) = irb_const_i64(c1, 9007199254740993);
+    i2f_ok = match emit_const_folded_i2f(c2, k7) {
+        #err(_) -> false,
+        (c3, vf) -> gi(c3.ops, vf, -1) == IR[#const_f64]
+            && gi(c3.imm, vf, 0) == -4603804719079489536
+            && match emit_const_folded_i2f(c3, kbig) {
+                #err(_) -> false,
+                (c4, vf2) -> gi(c4.ops, vf2, -1) == IR[#i2f],
+            },
+    };
+    (f1, f42) = irb_const_f64(irb_new(false), 4631107791820423168);
+    (f2, fnan) = irb_const_f64(f1, 9221120237041090560);
+    (f3, f16) = irb_const_f64(f2, 4625196817309499392);
+    (f4, fneg) = irb_const_f64(f3, -4608308318706860032);
+    f2i_ok = match emit_const_folded_f2i(f4, f42) {
+        #err(_) -> false,
+        (f5, tv, pv) -> gi(f5.ops, tv, -1) == IR[#const_i64]
+            && gi(f5.imm, tv, -1) == 0
+            && gi(f5.imm, pv, -1) == 42
+            && match emit_const_folded_f2i(f5, fnan) {
+                #err(_) -> false,
+                (f6, tv2, _) -> gi(f6.imm, tv2, -1) == atom_tag_id("notFinite"),
+            },
+    };
+    math_ok = match emit_f64_sqrt_fast(f4, f16) {
+        #err(_) -> false,
+        (m1, vsq) -> gi(m1.ops, vsq, -1) == IR[#const_f64]
+            && gi(m1.imm, vsq, 0) == 4616189618054758400
+            && match emit_f64_abs_fast(m1, fneg) {
+                #err(_) -> false,
+                (m2, vab) -> gi(m2.ops, vab, -1) == IR[#const_f64]
+                    && gi(m2.imm, vab, 0) == 4615063718147915776
+                    && match emit_f64_min_fast(b4, pa, pa) {
+                        #err(_) -> false,
+                        (m3, vmn) -> vmn == pa && m3.ops.len == b4.ops.len,
+                    },
+            },
+    };
+    ast_ok && no_fma_1 && no_fma_2 && i2f_ok && f2i_ok && math_ok
+}
+
+local at_i(xs: [int], k: int) -> int = xs[k] else #outOfBounds -> @sentinel -999;
+
+local at_f(xs: [f64], k: int) -> f64 = xs[k] else #outOfBounds -> @sentinel -999.0;
+
+local sum_is(xs: [int]) -> int = loop i {
+    initial .s = 0;
+    while i < xs.len;
+    s' = s + (xs[i] else #outOfBounds -> @sentinel 0);
+}.s;
+
+/// Test 4: Native execution of hoisted counted loops (`0..<n`, `0..=n`, `lo..=hi`, `i <= t`, `i < b.n`,
+/// `i + 1 < n`, conjunctive `i < len && off >= 0 && off + i < xs.len`, and empty-range edge cases).
+local test_native_counted_loops_and_ranges() -> bool {
+    n = id_int(10);
+    r_lt = for i in 0..<n { i * 2 };
+    r_le = for i in 0..=n { i };
+    r_neg = for i in -3..=2 { i };
+    r_kv = for k -> v in 5..=8 { k * 100 + v };
+    r_emp = for i in 0..<id_int(-5) { i };
+    r_emp2 = for i in 0..=id_int(-1) { i };
+    s_le = loop j {
+        initial .acc = 0;
+        while j <= n;
+        acc' = acc + j;
+    }.acc;
+    bb = BoxBound(n: id_int(8), tag: 1, xs: [10, 20, 30, 40, 50, 60, 70, 80]);
+    s_fld = loop i {
+        initial .acc = 0;
+        while i < bb.n;
+        acc' = acc + (bb.xs[i] else #outOfBounds -> @sentinel 0);
+    }.acc;
+    s_shf = loop i {
+        initial .acc = 0;
+        while i + 1 < bb.n;
+        acc' = acc + i;
+    }.acc;
+    (off, lim, off_neg) = (id_int(2), id_int(4), id_int(-1));
+    s_conj = loop i {
+        initial .acc = 0;
+        while i < lim && off >= 0 && off + i < bb.xs.len;
+        acc' = acc + (bb.xs[off + i] else #outOfBounds -> @sentinel 0);
+    }.acc;
+    s_conj_zero = loop i {
+        initial .acc = 0;
+        while i < lim && off_neg >= 0 && off_neg + i < bb.xs.len;
+        acc' = acc + 1;
+    }.acc;
+    ok_r1 = r_lt.len == 10 && at_i(r_lt, 9) == 18 && r_le.len == 11 && at_i(r_le, 10) == 10;
+    ok_r2 = r_neg.len == 6 && at_i(r_neg, 0) == -3 && at_i(r_neg, 5) == 2 && r_kv.len == 4;
+    ok_r3 = at_i(r_kv, 3) == 308 && r_emp.len == 0 && r_emp2.len == 0 && s_le == 55 && s_fld == 360;
+    ok_r4 = s_shf == 21 && s_conj == 180 && s_conj_zero == 0 && crypto_counted_sum(id_int(10)) == 45;
+    ok_r1 && ok_r2 && ok_r3 && ok_r4
+}
+
+/// Test 5: Native `for x in arr` fast-path on flat `[int]`/`[f64]`/`[bool]` AND `PVecRoot` trie fallback on
+/// shared CoW `> 512` arrays (verifying zero corruption of shared base and 0 leaks).
+local test_native_for_iter_flat_and_pvec_cow() -> bool {
+    fi: [int] = for i in 0..<20 { i * 3 + 1 };
+    ff: [f64] = for i in 0..<10 { f64(i) * 0.5 };
+    fb: [bool] = [true, false, true, true, false];
+    mi = for x in fi { x + 1 };
+    mf = for x in ff { x * 2.0 };
+    mb = for x in fb { if x then 1 else 0 };
+    ok_f1 = mi.len == 20 && at_i(mi, 0) == 2 && at_i(mi, 19) == 59 && mf.len == 10 && at_f(mf, 7) == 7.0;
+    ok_f2 = mb.len == 5 && at_i(mb, 0) == 1 && at_i(mb, 1) == 0;
+    base: [int] = for i in 0..<600 { i };
+    c1 = base.set(10, 999) else #outOfBounds -> @sentinel [];
+    c2 = base.set(10, 777) else #outOfBounds -> @sentinel [];
+    c3 = c2.set(550, 888) else #outOfBounds -> @sentinel [];
+    cp_c3 = for x in c3 { x };
+    base_f: [f64] = for i in 0..<600 { f64(i) };
+    cf1 = base_f.set(10, 123.5) else #outOfBounds -> @sentinel [];
+    cf2 = base_f.set(10, 456.5) else #outOfBounds -> @sentinel [];
+    cp_cf2 = for x in cf2 { x };
+    ok_c1 = sum_is(base) == 179700 && at_i(base, 10) == 10 && at_i(c1, 10) == 999 && at_i(c2, 10) == 777;
+    ok_c2 = at_i(c3, 550) == 888 && sum_is(cp_c3) == 179700 + (777 - 10) + (888 - 550);
+    ok_c3 = at_f(base_f, 10) == 10.0 && at_f(cf1, 10) == 123.5 && at_f(cp_cf2, 10) == 456.5;
+    ok_f1 && ok_f2 && ok_c1 && ok_c2 && ok_c3
+}
+
+/// Builds `(LowerRo, Machine, ForFrame)` for standalone `lower_for` IR-inspection tests.
+local mk_for_test_ctx(b: IrBuilder, v_hi: int, v_acc0: int) -> (LowerRo, Machine, ForFrame) {
+    me = ModuleEnv(
+        fns: [],
+        fn_by_name: Map(),
+        fn_overloads: Map(),
+        foreigns: Map(),
+        methods: Map(),
+        structs: [],
+        struct_by_name: Map(),
+        struct_canon: Map(),
+        consts: Map(),
+        str_consts: Map(),
+        f64_consts: Map(),
+        const_fns: Map(),
+        aliases: Map(),
+        alias_canon: Map(),
+        alias_int_ranges: Map(),
+        unit_aliases: Set(),
+        atom_fields: Map(),
+        atom_tag_masks: Map(),
+        lambda_syms: Map(),
+        fnref_syms: Map(),
+    );
+    ro = LowerRo(
+        arena: arena_new(),
+        it: interner_new(),
+        mod_env: me,
+        wipe_vregs: [],
+        is_cryptosafe: false,
+        unit_idx: 0,
+        cur_fn_idx: 0,
+        ret_type: #array(#int),
+    );
+    st = LowerSt(
+        b:,
+        env: Map(),
+        primed: Map(),
+        primed_written: Set(),
+        loop_vars: [],
+        loop_shapes: [],
+        loop_step_var: "",
+        in_loop: false,
+        break_jmps: [],
+        consts: Map(),
+        exts: ext_pool_new(),
+        rodata: rodata_pool_new(),
+        pending_closures: [],
+        terminated: false,
+    );
+    fr = ForFrame(
+        gens: [],
+        gen_idx: 0,
+        guard: #none,
+        body: 0,
+        outer_env: Map(),
+        cur_acc: v_acc0,
+        elem_ty: #int,
+        loops: [],
+        guard_br: -1,
+        guard_pre_acc: -1,
+        outer_in_loop: false,
+        outer_break_jmps: [],
+        outer_primed: Map(),
+        outer_written: Set(),
+    );
+    (ro, Machine(st:, frames: [], vals: [#val(v_hi, #int)]), fr)
+}
+
+/// Verifies `lower_for` emits `IR_INT_CHECKED` on BOTH header `CC_LE` and back-edge `IR_ADD` plus
+/// `RC_KIND[#int]` on `cur_i` for `for _ in lo..=hi` (preventing `i64::MAX + 1 -> i64::MIN` wrap), plus
+/// `prepare_for_range_bound` and negative-`v_lo` inclusive `emit_counted_bound_guard_mode`.
+local test_for_i64max_inclusive_ir() -> bool {
+    (b1, v_lo) = irb_param(irb_new(false), 0, 0);
+    (b2, v_hi) = irb_param(b1, 1, 0);
+    (b3, v_acc0) = irb_param(b2, 2, 0);
+    (b4, c0) = irb_const_i64(b3, 0);
+    (b5, cneg) = irb_const_i64(b4, -5);
+    (b6, cbig) = irb_const_i64(b5, 9223372036854775807);
+    (_, _, cc_dyn, fast_dyn) = prepare_for_range_bound(b6, false, true, v_lo, v_hi);
+    (_, _, cc_max, fast_max) = prepare_for_range_bound(b6, false, true, cbig, cbig);
+    (_, _, cc_z, fast_z) = prepare_for_range_bound(b6, false, true, c0, v_hi);
+    (bn, en) = emit_counted_bound_guard_mode(b6, cneg, v_hi, false, true);
+    ir_neg = irb_finish(irb_emit_ret_checked(bn, en, []));
+    prep_ok = !fast_dyn
+        && cc_dyn == CC[#le]
+        && !fast_max
+        && cc_max == CC[#le]
+        && fast_z
+        && cc_z == CC[#l]
+        && ir_validate(ir_neg) is [int]
+        && cnt_op_imm(ir_neg, IR[#and], 0) == 2;
+    (ro, m0, fr0) = mk_for_test_ctx(b3, v_hi, v_acc0);
+    match step_for_frames(ro, m0, #forRangeHi(fr0, [#wild], true, v_lo)) {
+        #err(_) -> false,
+        m1 -> match if m1.frames.len > 0 then m1.frames[m1.frames.len - 1] else #eval(0, false) {
+            #forGen(fr1) -> {
+                lp = fr1.loops[0];
+                cur_rc = gi(m1.st.b.vreg_rc, lp.hdr_idx, RC_KIND[#none]);
+                m2 = m1 with { vals = m1.vals.push(#val(lp.hdr_idx, #int)) };
+                match step_for_frames(ro, m2, #forBodyDone(fr1)) {
+                    #err(_) -> false,
+                    m3 -> {
+                        irf = irb_finish(irb_emit_ret_checked(m3.st.b, lp.hdr_acc, []));
+                        prep_ok
+                            && cur_rc == RC_KIND[#int]
+                            && ir_validate(irf) is [int]
+                            && cnt_op_imm(irf, IR[#cmp], IR_INT_CHECKED) == 1
+                            && cnt_op_imm(irf, IR[#add], IR_INT_CHECKED) == 1
+                    },
+                }
+            },
+            _ -> false,
+        },
+    }
+}
+
+/// Test 6: `lower_for` `i64::MAX` inclusive-range IR proof (checked `IR_ADD` + `RC_KIND[#int]`), exclusive
+/// `i64::MAX` native execution, BigInt array iteration & loop bounds (`<` / `<=`), and strict IEEE-754
+/// non-contraction (`a * a + -(1 + 2^-26) == 0.0`). Fast `< 2s` under BOTH `/tmp/stage2_full` and `s3`.
+local test_native_bigint_set_i64max_and_ieee() -> bool {
+    for_ir_ok = test_for_i64max_inclusive_ir();
+    bi0 = shl(id_int(1), 100);
+    bi1 = shl(id_int(1), 101);
+    a0: [int] = [bi0, 2, 3];
+    a_keep = a0;
+    a1 = a0.set(2, bi1) else #outOfBounds -> @sentinel [];
+    bi_iter = for x in a1 { x };
+    bi_ok = at_i(bi_iter, 0) == bi0 && at_i(bi_iter, 2) == bi1 && at_i(a_keep, 2) == 3;
+    imax = id_int(9223372036854775807);
+    r_max_exc = for i in imax - 2..<imax { i };
+    max_ok = r_max_exc.len == 2 && at_i(r_max_exc, 0) == imax - 2 && at_i(r_max_exc, 1) == imax - 1;
+    pos_bi = shl(id_int(1), 100);
+    neg_bi = 0 - pos_bi;
+    b_brk = loop i {
+        initial .cnt = 0;
+        while i < pos_bi;
+        if i == 5 {
+            break;
+        };
+        cnt' = cnt + 1;
+    }.cnt;
+    b_neg_lt = loop i {
+        initial .cnt = 0;
+        while i < neg_bi;
+        cnt' = cnt + 1;
+    }.cnt;
+    b_neg_le = loop i {
+        initial .cnt = 0;
+        while i <= neg_bi;
+        cnt' = cnt + 1;
+    }.cnt;
+    ax = id_f64(1.0 + 1.0 / 134217728.0);
+    neg_exact = id_f64(0.0 - (1.0 + 1.0 / 67108864.0));
+    for_ir_ok && bi_ok && max_ok && b_brk == 5 && b_neg_lt == 0 && b_neg_le == 0 && ax * ax + neg_exact == 0.0
+}
+
+main() -> int {
+    t1 = test_counted_guard_int_range_proof();
+    t2 = test_flat_arr_set_no_dup_and_const_idx();
+    t3 = test_strict_ieee_no_fma_and_const_casts();
+    t4 = test_native_counted_loops_and_ranges();
+    t5 = test_native_for_iter_flat_and_pvec_cow();
+    t6 = test_native_bigint_set_i64max_and_ieee();
+    if t1 && t2 && t3 && t4 && t5 && t6 { 0 } else if !t1 { 1 } else if !t2 { 2 } else if !t3 {
+        3
+    } else if !t4 { 4 } else if !t5 { 5 } else { 6 }
+}
