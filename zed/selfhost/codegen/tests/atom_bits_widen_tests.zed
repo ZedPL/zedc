@@ -1,0 +1,300 @@
+//! Regression tests for P0 `AtomBits` widening, builtin failure pre-interning (`#intOverflow`), `#recordMake`
+//! field-key filtering (`#constVal(#atom)` and `#prim(#atomWrap)`), and 256-bit `WideRecordFieldTaint`
+//! propagation above the legacy 63-slot limit.
+
+import codegen.atom_table.{AtomTable, atom_table_default};
+import codegen.proof_fold_cfg.{region_preorder};
+import codegen.proof_taint.{TaintAnalysis, analyze_taint_and_calls_with_atoms};
+import codegen.proof_taint_graph.{build_consumer_graph};
+import codegen.proof_taint_mask.{
+    TaintMask,
+    fill_taint_masks,
+    taint_mask_eq,
+    taint_mask_has_untracked,
+    taint_mask_is_empty,
+    taint_mask_is_subset,
+    wide_atom_bits_intern,
+    wide_atom_bits_lookup,
+    wide_atom_bits_new,
+    wide_atom_bits_preintern_module,
+};
+import codegen.proof_taint_record.{
+    propagate_value_to_record_prim_wide,
+    wide_field_taint_table_get,
+    wide_field_taint_table_new,
+    wide_record_field_taint_union_all,
+};
+import codegen.proof_taint_record_prop.{propagate_wide_field_taint_value};
+import intern.interner.{SymId};
+import span.types.{Span, span_synthetic};
+import zir.builder.{
+    ModuleBuilder,
+    builder_begin_function,
+    builder_create_region,
+    builder_finish,
+    builder_new,
+    builder_set_region_results,
+    param_spec_new,
+};
+import zir.builder_emit.{builder_emit_const, builder_emit_else_handle, builder_emit_prim};
+import zir.facts.{EdgeFact, edge_fact_typed};
+import zir.ir.{ZirModule};
+import zir.ir_ids.{RegionId, ValueId};
+import zir.ir_ops.{ElseArm};
+import zir.rc_model.{ModuleRcPlan, RegionRcPlan, module_rc_plan_empty};
+
+/// Builds a minimal [ModuleRcPlan] covering every region of [zm].
+local mk_rc(zm: ZirModule) -> ModuleRcPlan {
+    rplans: [RegionRcPlan] = for rid in 0..<zm.regions.len {
+        RegionRcPlan(
+            region: rid,
+            node_order: zm.regions[rid].nodes,
+            param_modes: [],
+            entry_ops: [],
+            exit_ops: [],
+        )
+    };
+    module_rc_plan_empty() with { regions = rplans, regions_present = for _ in 0..<zm.regions.len { true } }
+}
+
+/// Returns `ta.forced_boxed[vid]` (defaulting to `true` out of bounds).
+local is_boxed(ta: TaintAnalysis, vid: ValueId) -> bool = ta.forced_boxed[vid]
+    else #outOfBounds -> @sentinel true;
+
+/// Emits an `#elseHandle` whose body raises [body_atom] with [body_fact] and catches only [catch_atom].
+local emit_single_atom_else(
+    mb0: ModuleBuilder,
+    parent: RegionId,
+    body_atom: SymId,
+    body_fact: EdgeFact,
+    catch_atom: SymId,
+    fallback_v: ValueId,
+    out_fact: EdgeFact,
+    sp: Span,
+) -> (ModuleBuilder, ValueId) {
+    empty_vs: [int] = [];
+    (mb1, r_eb, _) = builder_create_region(mb0, #elseBody, []) else #err(_) -> @sentinel ((mb0, 0, empty_vs));
+    (mb2, _, c_at) = builder_emit_const(mb1, r_eb, #atom(body_atom), body_fact, sp)
+        else #err(_) -> @sentinel ((mb1, 0, 0));
+    mb3 = builder_set_region_results(mb2, r_eb, [c_at]) else #err(_) -> @sentinel mb2;
+    (mb4, r_eh, _) = builder_create_region(mb3, #elseHandler, [param_spec_new(out_fact)])
+        else #err(_) -> @sentinel ((mb3, 0, empty_vs));
+    mb5 = builder_set_region_results(mb4, r_eh, [fallback_v]) else #err(_) -> @sentinel mb4;
+    (mb6, _, outs) = builder_emit_else_handle(
+        mb5,
+        parent,
+        r_eb,
+        [ElseArm(atom: catch_atom, handler: r_eh)],
+        #none,
+        [],
+        [out_fact],
+        sp,
+    )
+        else #err(_) -> @sentinel ((mb5, 0, empty_vs));
+    (mb6, outs[0] else #outOfBounds -> @sentinel 0)
+}
+
+/// Verifies all core builtin failure atoms — including `#intOverflow` — are pre-interned before 300 user
+/// atoms.
+@test
+test_preintern_includes_int_overflow_and_all_builtins() -> bool {
+    tbl = atom_table_default();
+    ab_pre = wide_atom_bits_preintern_module(builder_finish(builder_new()), tbl);
+    ab_after = loop i {
+        initial .ab = ab_pre;
+        while i < 300;
+        (ab2, _) = wide_atom_bits_intern(ab, SymId(raw: 5000 + i));
+        ab' = ab2;
+    }.ab;
+    core_ids = [
+        tbl.out_of_bounds,
+        tbl.not_finite,
+        tbl.div_by_zero,
+        tbl.stack_overflow,
+        tbl.int_overflow,
+        tbl.not_found,
+        tbl.empty,
+        tbl.type_mismatch,
+        tbl.invalid,
+    ];
+    loop i {
+        initial .ok = true;
+        while i < core_ids.len && ok;
+        m_i = wide_atom_bits_lookup(ab_after, SymId(raw: core_ids[i]));
+        if taint_mask_is_empty(m_i) || taint_mask_has_untracked(m_i) {
+            ok' = false;
+        };
+    }.ok
+}
+
+/// Emits a `#recordMake` with [count] distinct `#constVal(#atom)` or `#prim(#atomWrap)` field keys.
+local emit_keyed_record(
+    mb0: ModuleBuilder,
+    rm: RegionId,
+    base_id: int,
+    count: int,
+    use_wrap: bool,
+    vx: ValueId,
+    sp: Span,
+) -> (ModuleBuilder, ValueId, ValueId) {
+    st = loop i {
+        initial .mb = mb0;
+        initial .ins: [ValueId] = [];
+        initial .first_k = -1;
+        while i < count;
+        ksym = SymId(raw: base_id + i);
+        kf = edge_fact_typed(#atomSym(ksym));
+        (mb2, _, kv) = if use_wrap {
+            builder_emit_prim(mb, rm, #atomWrap(ksym), [], kf, sp) else #err(_) -> @sentinel ((mb, 0, 0))
+        } else { builder_emit_const(mb, rm, #atom(ksym), kf, sp) else #err(_) -> @sentinel ((mb, 0, 0)) };
+        mb' = mb2;
+        ins' = ins.push(kv).push(vx);
+        if i == 0 {
+            first_k' = kv;
+        };
+    };
+    (mb_out, _, rec_v) = builder_emit_prim(st.mb, rm, #recordMake, st.ins, edge_fact_typed(#record([])), sp)
+        else #err(_) -> @sentinel ((st.mb, 0, 0));
+    (mb_out, st.first_k, rec_v)
+}
+
+/// Builds a ZIR module with 120 `#constVal(#atom)` keys and 150 `#prim(#atomWrap)` keys in `#recordMake`,
+/// plus caught `#outOfBounds` / `#intOverflow` and uncaught `#divByZero` / odd-slot atom negative controls.
+local build_270_keys_mod() -> (
+    ZirModule,
+    AtomTable,
+    ValueId,
+    ValueId,
+    ValueId,
+    ValueId,
+    ValueId,
+    ValueId,
+    ValueId,
+    ValueId,
+) {
+    sp = span_synthetic();
+    f_int = edge_fact_typed(#int);
+    tbl = atom_table_default();
+    s_main = SymId(raw: 900);
+    s_val_err = SymId(raw: 901);
+    s_oob = SymId(raw: tbl.out_of_bounds);
+    s_ovf = SymId(raw: tbl.int_overflow);
+    s_div0 = SymId(raw: tbl.div_by_zero);
+    s_k0 = SymId(raw: 1000);
+    empty_vs: [int] = [];
+    mb0 = builder_new();
+    (mb1, _, rm, ps) = builder_begin_function(mb0, s_main, [param_spec_new(f_int)], true, sp)
+        else #err(_) -> @sentinel ((mb0, 0, 0, empty_vs));
+    vx = ps[0] else #outOfBounds -> @sentinel 0;
+    (mb2, first_k, rec_c) = emit_keyed_record(mb1, rm, 1000, 120, false, vx, sp);
+    (mb3, first_wk, rec_w) = emit_keyed_record(mb2, rm, 2000, 150, true, vx, sp);
+    (mb4, _, k0_v) = builder_emit_const(mb3, rm, #atom(s_k0), edge_fact_typed(#atomSym(s_k0)), sp)
+        else #err(_) -> @sentinel ((mb3, 0, 0));
+    (mb5, _, val_err_v) = builder_emit_const(
+        mb4,
+        rm,
+        #atom(s_val_err),
+        edge_fact_typed(#atomSym(s_val_err)),
+        sp,
+    )
+        else #err(_) -> @sentinel ((mb4, 0, 0));
+    (mb6, _, _) = builder_emit_prim(mb5, rm, #recordMake, [k0_v, val_err_v], edge_fact_typed(#record([])), sp)
+        else #err(_) -> @sentinel ((mb5, 0, 0));
+    f_oob = edge_fact_typed(#union([#int, #atomSym(s_oob)]));
+    f_ovf = edge_fact_typed(#union([#int, #atomSym(s_ovf)]));
+    f_mix = edge_fact_typed(#union([#int, #atomSym(s_oob), #atomSym(s_div0)]));
+    (mb7, eh_oob) = emit_single_atom_else(mb6, rm, s_oob, f_oob, s_oob, vx, f_int, sp);
+    (mb8, eh_ovf) = emit_single_atom_else(mb7, rm, s_ovf, f_ovf, s_ovf, vx, f_int, sp);
+    (mb9, eh_unc) = emit_single_atom_else(mb8, rm, s_div0, f_mix, s_oob, vx, f_int, sp);
+    mb10 = builder_set_region_results(mb9, rm, [eh_oob, eh_ovf, eh_unc, rec_c, rec_w])
+        else #err(_) -> @sentinel mb9;
+    (builder_finish(mb10), tbl, first_k, first_wk, rec_c, rec_w, eh_oob, eh_ovf, eh_unc, val_err_v)
+}
+
+/// Proves 270 distinct `#recordMake` field keys (`#constVal` + `#atomWrap`) stay unboxed and preserve 100%
+/// `#outOfBounds` and `#intOverflow` tracking / bounds-check elision.
+@test
+test_270_field_keys_preserve_oob_and_overflow_elision() -> bool {
+    (zm, tbl, k0, wk0, rec_c, rec_w, eh_oob, eh_ovf, eh_unc, ve) = build_270_keys_mod();
+    ta = analyze_taint_and_calls_with_atoms(zm, mk_rc(zm), region_preorder(zm), tbl);
+    !is_boxed(ta, k0)
+        && !is_boxed(ta, wk0)
+        && !is_boxed(ta, rec_c)
+        && !is_boxed(ta, rec_w)
+        && !is_boxed(ta, eh_oob)
+        && !is_boxed(ta, eh_ovf)
+        && is_boxed(ta, eh_unc)
+        && is_boxed(ta, ve)
+}
+
+/// Proves 256-bit `WideRecordFieldTaint` propagates atom bit #200 (`w3`, far above 63) across `#recordMake`
+/// and `#recordGet` while keeping sibling clean fields completely unboxed.
+@test
+test_wide_record_field_taint_above_64_atoms() -> bool {
+    sp = span_synthetic();
+    f_int = edge_fact_typed(#int);
+    st = loop i {
+        initial .ab = wide_atom_bits_new();
+        initial .last: TaintMask = wide_atom_bits_lookup(wide_atom_bits_new(), SymId(raw: 0));
+        while i < 200;
+        (ab2, m2) = wide_atom_bits_intern(ab, SymId(raw: 3000 + i));
+        ab' = ab2;
+        last' = m2;
+    };
+    m200 = st.last;
+    s_fn = SymId(raw: 910);
+    s_ft = SymId(raw: 911);
+    s_fc = SymId(raw: 912);
+    empty_vs: [int] = [];
+    mb0 = builder_new();
+    (mb1, _, rm, ps) = builder_begin_function(mb0, s_fn, [param_spec_new(f_int)], true, sp)
+        else #err(_) -> @sentinel ((mb0, 0, 0, empty_vs));
+    vx = ps[0] else #outOfBounds -> @sentinel 0;
+    (mb2, _, kt) = builder_emit_const(mb1, rm, #atom(s_ft), edge_fact_typed(#atomSym(s_ft)), sp)
+        else #err(_) -> @sentinel ((mb1, 0, 0));
+    (mb3, _, kc) = builder_emit_const(mb2, rm, #atom(s_fc), edge_fact_typed(#atomSym(s_fc)), sp)
+        else #err(_) -> @sentinel ((mb2, 0, 0));
+    (mb4, n_rm, rec_v) = builder_emit_prim(
+        mb3,
+        rm,
+        #recordMake,
+        [kt, vx, kc, vx],
+        edge_fact_typed(#record([])),
+        sp,
+    )
+        else #err(_) -> @sentinel ((mb3, 0, 0));
+    (mb5, _, got_t) = builder_emit_prim(mb4, rm, #recordGet(s_ft), [rec_v], f_int, sp)
+        else #err(_) -> @sentinel ((mb4, 0, 0));
+    (mb6, _, got_c) = builder_emit_prim(mb5, rm, #recordGet(s_fc), [rec_v], f_int, sp)
+        else #err(_) -> @sentinel ((mb5, 0, 0));
+    mb7 = builder_set_region_results(mb6, rm, [got_t, got_c]) else #err(_) -> @sentinel mb6;
+    zm = builder_finish(mb7);
+    g = build_consumer_graph(zm);
+    masks0 = fill_taint_masks(zm.values.len);
+    (hit, masks1, tbl1, w1) = propagate_value_to_record_prim_wide(
+        zm,
+        n_rm,
+        #recordMake,
+        1,
+        m200,
+        masks0,
+        wide_field_taint_table_new(),
+        [],
+    );
+    (masks2, tbl2, _) = propagate_wide_field_taint_value(zm, g, rec_v, masks1, tbl1, w1);
+    u_ok = match wide_field_taint_table_get(tbl2, rec_v) {
+        #none -> false,
+        #some(ft) -> taint_mask_is_subset(m200, wide_record_field_taint_union_all(ft)),
+    };
+    mt = masks2[got_t] else #outOfBounds -> @sentinel masks0[0];
+    mc = masks2[got_c] else #outOfBounds -> @sentinel m200;
+    hit && u_ok && !taint_mask_has_untracked(m200) && taint_mask_eq(mt, m200) && taint_mask_is_empty(mc)
+}
+
+/// Native test runner entrypoint returning `0` on full pass or a non-zero failure bitmask.
+main() -> int {
+    r1 = if test_preintern_includes_int_overflow_and_all_builtins() then 0 else 1;
+    r2 = if test_270_field_keys_preserve_oob_and_overflow_elision() then 0 else 2;
+    r3 = if test_wide_record_field_taint_above_64_atoms() then 0 else 4;
+    r1 + r2 + r3
+}

@@ -58,6 +58,7 @@ PROOF_FILES=(
   verify/lean/MonotoneFixCalmBarrierSound.lean
   verify/lean/SparseCsrSpMvSound.lean
   verify/lean/SlpAvx2FmaSound.lean
+  verify/lean/FieldStealCowElideSound.lean
   verify/lean/DominatedBorrowSliceSound.lean
   verify/lean/MlKemNttRingSound.lean
   verify/lean/SelfTcoInlineSound.lean
