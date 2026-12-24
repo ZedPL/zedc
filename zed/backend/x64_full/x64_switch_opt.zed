@@ -1,0 +1,487 @@
+//! Wave O5 fail-closed Low-ZIR dense/sparse integer switch binary-search dispatch planner for
+//! `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Detects linear `O(K)` equality dispatch chains (`K >= 4` consecutive
+//! single-predecessor unchecked `IR_CMP(v, const_i64, CC_E) + IR_BR_IF` blocks on the same `TY_I64` scrutinee
+//! `v` with distinct constants and `imm == 0`) and rewrites each chain into a balanced `O(log K)`
+//! binary-search decision tree (`CC_L` splits + `CC_E` leaves) in RPO-preserving pre-order. Skips
+//! `@cryptosafe` verbatim, rejects duplicate keys and `IR_INT_CHECKED` fail-closed, and validates every
+//! transformed `IrFunc` via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2};
+import ir_validate.{ir_validate};
+
+local SW_K = { #none -> -1, #min_cases -> 4, #node_insts -> 3 };
+
+/// Summary counters returned by [optimize_switch_tree_fn] and [optimize_switch_tree_workspace].
+///
+/// ## Fields
+/// - [chains_rewritten]: Number of linear `K >= 4` switch chains rewritten into binary-search trees.
+/// - [cases_dispatched]: Total number of switch cases across all rewritten chains.
+/// - [tree_blocks_emitted]: Total number of binary-search decision-tree blocks emitted.
+/// - [fns_skipped_cryptosafe]: Number of `@cryptosafe` functions skipped verbatim.
+struct SwitchOptStats {
+    chains_rewritten: int,
+    cases_dispatched: int,
+    tree_blocks_emitted: int,
+    fns_skipped_cryptosafe: int,
+}
+
+local mk_stats(cr: int, cd: int, tb: int, sk: int) -> SwitchOptStats = SwitchOptStats(
+    chains_rewritten: cr,
+    cases_dispatched: cd,
+    tree_blocks_emitted: tb,
+    fns_skipped_cryptosafe: sk,
+);
+
+/// Returns a zeroed [SwitchOptStats] record.
+switch_opt_stats_zero() -> SwitchOptStats = mk_stats(0, 0, 0, 0);
+
+local struct EqBranch { ok: bool, scrut: int, key: int, tb: int, fb: int, drop: int }
+
+local struct TreeNode { key: int, cc: int, tn: bool, tt: int, fn_: bool, ft: int }
+
+local struct SwitchChain { head: int, scrut: int, drop: int, ncases: int, nodes: [TreeNode] }
+
+local struct IrAcc {
+    bs: [int],
+    bl: [int],
+    ops: [int],
+    tys: [int],
+    a0: [int],
+    a1: [int],
+    a2: [int],
+    imm: [int],
+    sec: [int],
+}
+
+local inc_valid(arr: [int], idx: int, lim: int) -> [int] = if idx >= 0 && idx < lim then si(
+    arr,
+    idx,
+    gi(arr, idx, 0) + 1,
+) else arr;
+
+/// Computes exact per-SSA-instruction use counts across operands, call args, and phi sources.
+local compute_use_counts(irf: IrFunc) -> [int] {
+    n = irf.ops.len;
+    u1 = loop i {
+        initial .u = fill_ints(n, 0);
+        while i < n;
+        op = gi(irf.ops, i, SW_K[#none]);
+        ua = if ir_uses_a0(op) then inc_valid(u, gi(irf.a0, i, SW_K[#none]), n) else u;
+        ub = if ir_uses_a1(op) then inc_valid(ua, gi(irf.a1, i, SW_K[#none]), n) else ua;
+        u' = if ir_uses_a2(op) then inc_valid(ub, gi(irf.a2, i, SW_K[#none]), n) else ub;
+    }.u;
+    u2 = loop i {
+        initial .u = u1;
+        while i < irf.call_args.len;
+        u' = inc_valid(u, gi(irf.call_args, i, SW_K[#none]), n);
+    }.u;
+    loop i {
+        initial .u = u2;
+        while i < irf.phi_srcs.len;
+        u' = inc_valid(u, gi(irf.phi_srcs, i, SW_K[#none]), n);
+    }.u
+}
+
+/// Computes incoming predecessor counts per basic block (entry block `0` has implicit entry pred `+1`).
+local compute_pred_counts(irf: IrFunc) -> [int] {
+    nb = irf.num_blocks;
+    n = irf.ops.len;
+    init_p = if nb > 0 then si(fill_ints(nb, 0), 0, 1) else [];
+    loop b {
+        initial .p = init_p;
+        while b < nb;
+        bs = gi(irf.block_start, b, 0);
+        bl = gi(irf.block_len, b, 0);
+        if bl > 0 && bs >= 0 && bs + bl <= n {
+            ti = bs + bl - 1;
+            op = gi(irf.ops, ti, SW_K[#none]);
+            p' = if op == IR[#jmp] then inc_valid(p, gi(irf.a0, ti, SW_K[#none]), nb) else if op
+                == IR[#br_if] then inc_valid(
+                inc_valid(p, gi(irf.a1, ti, SW_K[#none]), nb),
+                gi(irf.a2, ti, SW_K[#none]),
+                nb,
+            ) else p;
+        };
+    }.p
+}
+
+local no_eq() -> EqBranch = EqBranch(ok: false, scrut: -1, key: 0, tb: -1, fb: -1, drop: 0);
+
+/// Matches a block ending in unchecked `IR_CMP(v, const_i64, CC_E) + IR_BR_IF(cmp, t, f)`.
+local match_eq_branch(irf: IrFunc, uses: [int], b: int, pure: bool) -> EqBranch {
+    nb = irf.num_blocks;
+    n = irf.ops.len;
+    bs = gi(irf.block_start, b, 0);
+    bl = gi(irf.block_len, b, 0);
+    if bl < 2 || bs < 0 || bs + bl > n { no_eq() } else {
+        ti = bs + bl - 1;
+        ci = ti - 1;
+        tb = gi(irf.a1, ti, -1);
+        fb = gi(irf.a2, ti, -1);
+        hdr_ok = gi(irf.ops, ti, -1) == IR[#br_if]
+            && gi(irf.a0, ti, -1) == ci
+            && tb >= 0
+            && tb < nb
+            && fb >= 0
+            && fb < nb
+            && tb != fb
+            && gi(irf.ops, ci, -1) == IR[#cmp]
+            && gi(irf.imm, ci, 1) == 0
+            && gi(irf.a2, ci, -1) == CC[#e]
+            && gi(uses, ci, 0) == 1;
+        if !hdr_ok { no_eq() } else {
+            u0 = gi(irf.a0, ci, -1);
+            u1 = gi(irf.a1, ci, -1);
+            c0 = u0 >= 0 && gi(irf.ops, u0, -1) == IR[#const_i64];
+            c1 = u1 >= 0 && gi(irf.ops, u1, -1) == IR[#const_i64];
+            i0 = u0 >= 0 && gi(irf.types, u0, -1) == TY[#i64];
+            i1 = u1 >= 0 && gi(irf.types, u1, -1) == TY[#i64];
+            if !i0 || !i1 || c0 == c1 { no_eq() } else {
+                scrut = if c1 then u0 else u1;
+                ki = if c1 then u1 else u0;
+                drop = if ki == ci - 1 && ki >= bs && gi(uses, ki, 0) == 1 then 3 else 2;
+                if pure && bl != drop then no_eq() else EqBranch(
+                    ok: true,
+                    scrut:,
+                    key: gi(irf.imm, ki, 0),
+                    tb:,
+                    fb:,
+                    drop:,
+                )
+            }
+        }
+    }
+}
+
+/// Deterministic `O(K log K)` bottom-up merge sort of `(keys, tgts)` by ascending signed 64-bit `key`.
+local sort_cases(keys: [int], tgts: [int]) -> ([int], [int]) {
+    n = keys.len;
+    if n <= 1 { (keys, tgts) } else {
+        st = loop {
+            initial .ak = keys;
+            initial .at = tgts;
+            initial .w = 1;
+            while w < n;
+            pass = loop {
+                initial .bk = fill_ints(n, 0);
+                initial .bt = fill_ints(n, 0);
+                initial .lo = 0;
+                while lo < n;
+                mid = if lo + w < n then lo + w else n;
+                hi = if lo + w * 2 < n then lo + w * 2 else n;
+                mg = loop {
+                    initial .i = lo;
+                    initial .j = mid;
+                    initial .k = lo;
+                    initial .ok = bk;
+                    initial .ot = bt;
+                    while k < hi;
+                    tl = i < mid && (j >= hi || gi(ak, i, 0) <= gi(ak, j, 0));
+                    src = if tl then i else j;
+                    ok' = si(ok, k, gi(ak, src, 0));
+                    ot' = si(ot, k, gi(at, src, 0));
+                    i' = i + (if tl then 1 else 0);
+                    j' = j + (if tl then 0 else 1);
+                    k' = k + 1;
+                };
+                bk' = mg.ok;
+                bt' = mg.ot;
+                lo' = lo + w * 2;
+            };
+            ak' = pass.bk;
+            at' = pass.bt;
+            w' = w * 2;
+        };
+        (st.ak, st.at)
+    }
+}
+
+local mk_node(key: int, cc: int, tn: bool, tt: int, fn_: bool, ft: int) -> TreeNode = TreeNode(
+    key:,
+    cc:,
+    tn:,
+    tt:,
+    fn_:,
+    ft:,
+);
+
+local put_node(ns: [TreeNode], i: int, nd: TreeNode) -> ([TreeNode], int) = (
+    ns.set(i, nd) else #outOfBounds -> @sentinel ns,
+    i,
+);
+
+/// Builds a balanced pre-order binary-search decision tree over sorted `keys[lo..hi)`.
+local build_tree(ns: [TreeNode], keys: [int], tgts: [int], def_b: int, lo: int, hi: int) -> (
+    [TreeNode],
+    int,
+) {
+    n = hi - lo;
+    idx = ns.len;
+    n0 = ns.push(mk_node(0, CC[#e], false, def_b, false, def_b));
+    if n <= 1 {
+        put_node(n0, idx, mk_node(gi(keys, lo, 0), CC[#e], false, gi(tgts, lo, def_b), false, def_b))
+    } else if n == 2 {
+        (n1, ri) = build_tree(n0, keys, tgts, def_b, lo + 1, hi);
+        put_node(n1, idx, mk_node(gi(keys, lo, 0), CC[#e], false, gi(tgts, lo, def_b), true, ri))
+    } else {
+        mid = lo + n div 2;
+        (n1, li) = build_tree(n0, keys, tgts, def_b, lo, mid);
+        (n2, ri) = build_tree(n1, keys, tgts, def_b, mid, hi);
+        put_node(n2, idx, mk_node(gi(keys, mid, 0), CC[#l], true, li, true, ri))
+    }
+}
+
+/// Scans all non-overlapping `K >= 4` linear switch chains, failing closed on duplicate keys.
+local detect_chains(irf: IrFunc, uses: [int], preds: [int]) -> ([SwitchChain], [int], [int]) {
+    nb = irf.num_blocks;
+    res = loop b {
+        initial .chains: [SwitchChain] = [];
+        initial .hmap = fill_ints(nb, SW_K[#none]);
+        initial .rem = fill_ints(nb, 0);
+        initial .clm = fill_ints(nb, 0);
+        while b < nb;
+        if gi(clm, b, 0) == 0 {
+            m0 = match_eq_branch(irf, uses, b, false);
+            if m0.ok {
+                wk = loop {
+                    initial .cblks = [b];
+                    initial .keys = [m0.key];
+                    initial .tgts = [m0.tb];
+                    initial .cur = m0.fb;
+                    initial .sb = Map().set(b, 1);
+                    initial .sk = Map().set(m0.key, 1);
+                    initial .dup = false;
+                    initial .go = true;
+                    while go
+                        && cur >= 0
+                        && cur < nb
+                        && gi(clm, cur, 0) == 0
+                        && !sb.contains(cur)
+                        && gi(preds, cur, 0) == 1;
+                    mi = match_eq_branch(irf, uses, cur, true);
+                    if !mi.ok || mi.scrut != m0.scrut {
+                        go' = false;
+                    } else if sk.contains(mi.key) {
+                        dup' = true;
+                        go' = false;
+                    } else {
+                        cblks*.push(cur);
+                        keys*.push(mi.key);
+                        tgts*.push(mi.tb);
+                        sb*.set(cur, 1);
+                        sk*.set(mi.key, 1);
+                        cur' = mi.fb;
+                    };
+                };
+                if !wk.dup && wk.keys.len >= SW_K[#min_cases] {
+                    (sks, sts) = sort_cases(wk.keys, wk.tgts);
+                    (tns, _r) = build_tree([], sks, sts, wk.cur, 0, sks.len);
+                    ci = chains.len;
+                    chains*.push(
+                        SwitchChain(head: b, scrut: m0.scrut, drop: m0.drop, ncases: sks.len, nodes: tns),
+                    );
+                    hmap' = si(hmap, b, ci);
+                    mk = loop k {
+                        initial .c = clm;
+                        initial .r = rem;
+                        while k < wk.cblks.len;
+                        cb = gi(wk.cblks, k, 0);
+                        c' = si(c, cb, 1);
+                        r' = if k > 0 then si(r, cb, 1) else r;
+                    };
+                    clm' = mk.c;
+                    rem' = mk.r;
+                };
+            };
+        };
+    };
+    (res.chains, res.hmap, res.rem)
+}
+
+local push_op(a: IrAcc, op: int, ty: int, u0: int, u1: int, u2: int, im: int, sc: int) -> IrAcc = IrAcc(
+    bs: a.bs,
+    bl: a.bl,
+    ops: a.ops.push(op),
+    tys: a.tys.push(ty),
+    a0: a.a0.push(u0),
+    a1: a.a1.push(u1),
+    a2: a.a2.push(u2),
+    imm: a.imm.push(im),
+    sec: a.sec.push(sc),
+);
+
+/// Computes `(old_to_new_blk, old_to_new_inst)` index maps for the rewritten CFG.
+local build_remap(irf: IrFunc, chains: [SwitchChain], hmap: [int], rem: [int]) -> ([int], [int]) {
+    nb = irf.num_blocks;
+    st = loop b {
+        initial .bm = fill_ints(nb, SW_K[#none]);
+        initial .im = fill_ints(irf.ops.len, SW_K[#none]);
+        initial .nb_i = 0;
+        initial .ni = 0;
+        while b < nb;
+        if gi(rem, b, 0) == 0 {
+            bs = gi(irf.block_start, b, 0);
+            bl = gi(irf.block_len, b, 0);
+            ci = gi(hmap, b, SW_K[#none]);
+            bm' = si(bm, b, nb_i);
+            keep = if ci >= 0 then bl - chains[ci].drop else bl;
+            im' = loop k {
+                initial .m = im;
+                while k < keep;
+                m' = si(m, bs + k, ni + k);
+            }.m;
+            nn = if ci >= 0 then chains[ci].nodes.len else 0;
+            nb_i' = nb_i + (if ci >= 0 then nn else 1);
+            ni' = ni + keep + nn * SW_K[#node_insts];
+        };
+    };
+    (st.bm, st.im)
+}
+
+local emit_inst(a: IrAcc, irf: IrFunc, bm: [int], im: [int], idx: int) -> IrAcc {
+    op = gi(irf.ops, idx, 0);
+    r0 = gi(irf.a0, idx, 0);
+    r1 = gi(irf.a1, idx, 0);
+    r2 = gi(irf.a2, idx, 0);
+    u0 = if op == IR[#jmp] then gi(bm, r0, r0) else if ir_uses_a0(op) then gi(im, r0, r0) else r0;
+    u1 = if op == IR[#br_if] then gi(bm, r1, r1) else if ir_uses_a1(op) then gi(im, r1, r1) else r1;
+    u2 = if op == IR[#br_if] then gi(bm, r2, r2) else if ir_uses_a2(op) then gi(im, r2, r2) else r2;
+    push_op(a, op, gi(irf.types, idx, TY[#i64]), u0, u1, u2, gi(irf.imm, idx, 0), gi(irf.secret, idx, 0))
+}
+
+local emit_node(a: IrAcc, bm: [int], base_b: int, scrut: int, nd: TreeNode) -> IrAcc {
+    ki = a.ops.len;
+    tb = if nd.tn then base_b + nd.tt else gi(bm, nd.tt, nd.tt);
+    fb = if nd.fn_ then base_b + nd.ft else gi(bm, nd.ft, nd.ft);
+    a1 = push_op(a, IR[#const_i64], TY[#i64], 0, 0, 0, nd.key, 0);
+    a2 = push_op(a1, IR[#cmp], TY[#i64], scrut, ki, nd.cc, 0, 0);
+    push_op(a2, IR[#br_if], TY[#i64], ki + 1, tb, fb, 0, 0)
+}
+
+local remap_slice(arr: [int], im: [int]) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < arr.len;
+    out*.push(gi(im, gi(arr, i, 0), 0));
+}.out;
+
+/// Rebuilds [irf] with every detected switch chain replaced by its RPO-ordered binary-search tree.
+local rebuild_ir(irf: IrFunc, chains: [SwitchChain], hmap: [int], rem: [int]) -> IrFunc {
+    (bm, im) = build_remap(irf, chains, hmap, rem);
+    nb = irf.num_blocks;
+    z = IrAcc(bs: [], bl: [], ops: [], tys: [], a0: [], a1: [], a2: [], imm: [], sec: []);
+    fin = loop b {
+        initial .acc = z;
+        while b < nb;
+        if gi(rem, b, 0) == 0 {
+            bs = gi(irf.block_start, b, 0);
+            bl = gi(irf.block_len, b, 0);
+            ci = gi(hmap, b, SW_K[#none]);
+            st0 = acc.ops.len;
+            if ci >= 0 {
+                ch = chains[ci];
+                keep = bl - ch.drop;
+                base_b = gi(bm, b, 0);
+                sv = gi(im, ch.scrut, ch.scrut);
+                p0 = loop k {
+                    initial .a = acc;
+                    while k < keep;
+                    a' = emit_inst(a, irf, bm, im, bs + k);
+                }.a;
+                h0 = emit_node(p0, bm, base_b, sv, ch.nodes[0]);
+                ah = h0 with { bs = h0.bs.push(st0), bl = h0.bl.push(keep + SW_K[#node_insts]) };
+                acc' = loop k {
+                    initial .a = ah;
+                    while k < ch.nodes.len;
+                    if k > 0 {
+                        sk = a.ops.len;
+                        ak = emit_node(a, bm, base_b, sv, ch.nodes[k]);
+                        a' = ak with { bs = ak.bs.push(sk), bl = ak.bl.push(SW_K[#node_insts]) };
+                    };
+                }.a;
+            } else {
+                ba = loop k {
+                    initial .a = acc;
+                    while k < bl;
+                    a' = emit_inst(a, irf, bm, im, bs + k);
+                }.a;
+                acc' = ba with { bs = ba.bs.push(st0), bl = ba.bl.push(bl) };
+            };
+        };
+    }.acc;
+    IrFunc(
+        cryptosafe: irf.cryptosafe,
+        host_features: irf.host_features,
+        num_blocks: fin.bs.len,
+        block_start: fin.bs,
+        block_len: fin.bl,
+        ops: fin.ops,
+        types: fin.tys,
+        a0: fin.a0,
+        a1: fin.a1,
+        a2: fin.a2,
+        imm: fin.imm,
+        secret: fin.sec,
+        call_args: remap_slice(irf.call_args, im),
+        phi_dsts: remap_slice(irf.phi_dsts, im),
+        phi_srcs: remap_slice(irf.phi_srcs, im),
+    )
+}
+
+/// Rewrites eligible `K >= 4` linear `TY_I64` equality dispatch chains in [irf] into balanced `O(log K)`
+/// binary-search decision trees, skipping `@cryptosafe` verbatim and validating via `ir_validate`.
+///
+/// ## Params
+/// - [irf]: Candidate Low-ZIR `IrFunc`.
+///
+/// ## Returns
+/// `(optimized_irf, stats)` — returns `(irf, zero)` unchanged if no chain qualifies or validation fails.
+optimize_switch_tree_fn(irf: IrFunc) -> (IrFunc, SwitchOptStats) {
+    if irf.cryptosafe { (irf, mk_stats(0, 0, 0, 1)) } else if irf.ops.len == 0 || irf.num_blocks <= 0 {
+        (irf, switch_opt_stats_zero())
+    } else {
+        (chains, hmap, rem) = detect_chains(irf, compute_use_counts(irf), compute_pred_counts(irf));
+        if chains.len == 0 { (irf, switch_opt_stats_zero()) } else {
+            opt = rebuild_ir(irf, chains, hmap, rem);
+            if ir_validate(opt) is [int] {
+                tot = loop i {
+                    initial .cases = 0;
+                    initial .tblks = 0;
+                    while i < chains.len;
+                    cases' = cases + chains[i].ncases;
+                    tblks' = tblks + chains[i].nodes.len;
+                };
+                (opt, mk_stats(chains.len, tot.cases, tot.tblks, 0))
+            } else { (irf, switch_opt_stats_zero()) }
+        }
+    }
+}
+
+/// Runs [optimize_switch_tree_fn] across every `IrFunc` in [irs], aggregating [SwitchOptStats].
+///
+/// ## Params
+/// - [irs]: Array of Low-ZIR `IrFunc`s.
+///
+/// ## Returns
+/// `(optimized_irs, aggregated_stats)`.
+optimize_switch_tree_workspace(irs: [IrFunc]) -> ([IrFunc], SwitchOptStats) {
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = switch_opt_stats_zero();
+        while i < irs.len;
+        (opt_fn, st) = optimize_switch_tree_fn(irs[i]);
+        out*.push(opt_fn);
+        tot' = mk_stats(
+            tot.chains_rewritten + st.chains_rewritten,
+            tot.cases_dispatched + st.cases_dispatched,
+            tot.tree_blocks_emitted + st.tree_blocks_emitted,
+            tot.fns_skipped_cryptosafe + st.fns_skipped_cryptosafe,
+        );
+    };
+    (res.out, res.tot)
+}
