@@ -1,12 +1,8 @@
-//! `O(n log n)` priority-weighted Wimmer–Franz linear-scan register allocator with `O(log S)` spill-slot
-//! recycling and SysV incoming-parameter coalescing hints for `zed/backend/x64_full/`.
-//!
-//! Allocates both GPRs (`rbx, r12..r15` callee-saved + `rdi, rsi, r8, r9` caller-saved when not live across
-//! calls) and XMM registers (`xmm0..xmm12` caller-saved, spilling across calls), pinning hot loop variables
-//! and parameters in GPRs over constants/temps, recycling expired stack spill slots, and preserving exact
-//! 16-byte-aligned SysV AMD64 stack frames. Pure module (`PortCaps = []`).
+//! `O(n log n)` priority-weighted Wimmer-Franz linear-scan register allocator with `O(log S)` spill-slot
+//! recycling, loop-depth priorities, immediate-only `IR_CONST_I64` elision, and SysV coalescing hints. Pure
+//! module (`PortCaps = []`).
 
-import bytes_util.{align_pad, fill_ints, gi, si};
+import bytes_util.{align_pad, fill_ints, fits_i32, gi, si};
 import ir.{
     IR,
     IrFunc,
@@ -18,121 +14,72 @@ import ir.{
     ir_uses_a2,
     ra_sysv_gpr_arg,
 };
+import isa_tiers.{FEAT};
 import liveness.{LiveInfo, compute_liveness, count_cold_save_slots};
+import lower_bigint.{BI_RELOC, is_checked_int_op};
 import x64_abi_consts.{ABI};
+import x64_enc_consts.{WIDTH};
 
-// --- 1. Physical Register Pool Mappings (O(1) zero-alloc) ---
+local RA_K = { #p_hot -> 10, #p_lw1 -> 8, #p_lw2 -> 32, #p_ldef -> 16, #p_inf -> 1000000000 };
 
-/// Sentinel, occupancy, and priority-scoring constants for linear-scan register allocation.
-local RA_K = {
-    #none -> -1,
-    #unused -> 0,
-    #used -> 1,
-    #prio_dead -> 0,
-    #prio_const -> 1,
-    #prio_base -> 2,
-    #prio_use_w -> 2,
-    #prio_hot_boost -> 10,
-    #prio_inf -> 1000000000,
-    #heap_step -> 2,
-};
-
-/// Highest allocatable GPR pool slot index (`0..=8`).
 local GPR_POOL_MAX = 8;
 
-/// Bijective map: GPR pool slot (`0..=4` callee-saved `rbx, r12..r15`, `5..=8` caller-saved
-/// `rdi, rsi, r8, r9`) <-> architectural x86-64 GPR index (`inst.REG`).
 local GPR_POOL_REG = { 0 <-> 3, 1 <-> 12, 2 <-> 13, 3 <-> 14, 4 <-> 15, 5 <-> 7, 6 <-> 6, 7 <-> 8, 8 <-> 9 };
 
 /// Maps GPR pool slot `0..=8` to physical x86-64 GPR (`0..=4` callee-saved, `5..=8` caller-saved).
-///
-/// ## Params
-/// - [slot]: Pool slot index in `0..=8`.
-///
-/// ## Returns
-/// Physical GPR index (`0..=15`), or `-1` if out of range.
-ra_gpr_pool_reg(slot: int) -> int = if slot >= 0
-    && slot <= GPR_POOL_MAX then GPR_POOL_REG[slot] else RA_K[#none];
+ra_gpr_pool_reg(slot: int) -> int = if slot >= 0 && slot <= GPR_POOL_MAX then GPR_POOL_REG[slot] else -1;
 
-// --- 2. Internal Data Structures ---
-
-/// Binary min-heap keyed by interval `end_pos` for `O(log k)` expiration and spill-slot recycling.
 local struct MinHeap { vregs: [int], ends: [int], slots: [int], len: int }
 
-/// Small `O(1)` register-pool state (`len <= 13`); large `vreg_reg`/`vreg_spill` stay loop-carried `RC=1`.
-local struct PoolState {
-    slot_active_vreg: [int],
-    slot_active_end: [int],
-    slot_active_prio: [int],
-    slot_used: [int],
-    heap: MinHeap,
-}
+local struct PoolState { av: [int], ae: [int], ap: [int], su: [int], heap: MinHeap }
 
-/// Output of one register-class (`GPR` or `XMM`) linear scan with recycled spill-slot state.
-local struct ScanOut {
-    vreg_reg: [int],
-    vreg_spill: [int],
-    slot_used: [int],
-    spill_count: int,
-    spill_heap: MinHeap,
-}
+local struct ScanOut { vr: [int], vs: [int], su: [int], sc: int, sh: MinHeap }
 
-// --- 3. O(log k) Binary Min-Heap & Spill-Slot Recycling Primitives ---
+local empty_pool(sz: int) -> PoolState = PoolState(
+    av: fill_ints(sz, -1),
+    ae: fill_ints(sz, -1),
+    ap: fill_ints(sz, 0),
+    su: fill_ints(sz, 0),
+    heap: MinHeap(vregs: [], ends: [], slots: [], len: 0),
+);
 
-/// Creates an empty [MinHeap].
-local empty_heap() -> MinHeap = MinHeap(vregs: [], ends: [], slots: [], len: 0);
-
-/// Pushes `(vreg, end_pos, slot)` onto [h] in `O(log k)`.
 local heap_push(h: MinHeap, vreg: int, end_pos: int, slot: int) -> MinHeap {
     idx0 = h.len;
-    vs0 = if idx0 < h.vregs.len then si(h.vregs, idx0, vreg) else h.vregs.push(vreg);
-    es0 = if idx0 < h.ends.len then si(h.ends, idx0, end_pos) else h.ends.push(end_pos);
-    ss0 = if idx0 < h.slots.len then si(h.slots, idx0, slot) else h.slots.push(slot);
     sift = loop {
-        initial .vs = vs0;
-        initial .es = es0;
-        initial .ss = ss0;
+        initial .vs = if idx0 < h.vregs.len then si(h.vregs, idx0, vreg) else h.vregs.push(vreg);
+        initial .es = if idx0 < h.ends.len then si(h.ends, idx0, end_pos) else h.ends.push(end_pos);
+        initial .ss = if idx0 < h.slots.len then si(h.slots, idx0, slot) else h.slots.push(slot);
         initial cur = idx0;
-        while cur > 0 && gi(es, cur, 0) < gi(es, (cur - 1) div RA_K[#heap_step], 0);
-        par = (cur - 1) div RA_K[#heap_step];
-        pv = gi(vs, par, 0);
-        pe = gi(es, par, 0);
-        ps = gi(ss, par, 0);
-        vs' = si(si(vs, par, gi(vs, cur, 0)), cur, pv);
-        es' = si(si(es, par, gi(es, cur, 0)), cur, pe);
-        ss' = si(si(ss, par, gi(ss, cur, 0)), cur, ps);
+        while cur > 0 && gi(es, cur, 0) < gi(es, (cur - 1) div 2, 0);
+        par = (cur - 1) div 2;
+        vs' = si(si(vs, par, gi(vs, cur, 0)), cur, gi(vs, par, 0));
+        es' = si(si(es, par, gi(es, cur, 0)), cur, gi(es, par, 0));
+        ss' = si(si(ss, par, gi(ss, cur, 0)), cur, gi(ss, par, 0));
         cur' = par;
     };
     MinHeap(vregs: sift.vs, ends: sift.es, slots: sift.ss, len: idx0 + 1)
 }
 
-/// Pops the minimum-`end_pos` entry from non-empty [h] in `O(log k)`.
 local heap_pop(h: MinHeap) -> MinHeap {
     nlen = h.len - 1;
     if nlen <= 0 { MinHeap(vregs: h.vregs, ends: h.ends, slots: h.slots, len: 0) } else {
-        vs0 = si(h.vregs, 0, gi(h.vregs, nlen, 0));
-        es0 = si(h.ends, 0, gi(h.ends, nlen, 0));
-        ss0 = si(h.slots, 0, gi(h.slots, nlen, 0));
         sift = loop {
-            initial .vs = vs0;
-            initial .es = es0;
-            initial .ss = ss0;
+            initial .vs = si(h.vregs, 0, gi(h.vregs, nlen, 0));
+            initial .es = si(h.ends, 0, gi(h.ends, nlen, 0));
+            initial .ss = si(h.slots, 0, gi(h.slots, nlen, 0));
             initial cur = 0;
             initial done = false;
             while !done;
-            lc = cur * RA_K[#heap_step] + 1;
+            lc = cur * 2 + 1;
             rc = lc + 1;
             s1 = if lc < nlen && gi(es, lc, 0) < gi(es, cur, 0) then lc else cur;
             sm = if rc < nlen && gi(es, rc, 0) < gi(es, s1, 0) then rc else s1;
             if sm == cur {
                 done' = true;
             } else {
-                cv = gi(vs, cur, 0);
-                ce = gi(es, cur, 0);
-                cs = gi(ss, cur, 0);
-                vs' = si(si(vs, cur, gi(vs, sm, 0)), sm, cv);
-                es' = si(si(es, cur, gi(es, sm, 0)), sm, ce);
-                ss' = si(si(ss, cur, gi(ss, sm, 0)), sm, cs);
+                vs' = si(si(vs, cur, gi(vs, sm, 0)), sm, gi(vs, cur, 0));
+                es' = si(si(es, cur, gi(es, sm, 0)), sm, gi(es, cur, 0));
+                ss' = si(si(ss, cur, gi(ss, sm, 0)), sm, gi(ss, cur, 0));
                 cur' = sm;
             };
         };
@@ -140,133 +87,218 @@ local heap_pop(h: MinHeap) -> MinHeap {
     }
 }
 
-/// Allocates a disjoint stack spill slot for `[start_pos, end_pos]`, recycling the earliest expired slot
-/// whose prior `end_pos < start_pos` in `O(log S)` to keep stack frames compact (`disp8`).
-local alloc_spill_slot(sh: MinHeap, next_sp: int, start_pos: int, end_pos: int) -> (MinHeap, int, int) {
-    if sh.len > 0 && gi(sh.ends, 0, 0) < start_pos {
-        sl = gi(sh.slots, 0, 0);
-        (heap_push(heap_pop(sh), 0, end_pos, sl), next_sp, sl)
-    } else { (heap_push(sh, 0, end_pos, next_sp), next_sp + 1, next_sp) }
-}
+local alloc_spill_slot(sh: MinHeap, next_sp: int, start_pos: int, end_pos: int) -> (
+    MinHeap,
+    int,
+    int,
+) = if sh.len > 0 && gi(sh.ends, 0, 0) < start_pos {
+    sl = gi(sh.slots, 0, 0);
+    (heap_push(heap_pop(sh), 0, end_pos, sl), next_sp, sl)
+} else { (heap_push(sh, 0, end_pos, next_sp), next_sp + 1, next_sp) };
 
-// --- 4. Priority Scoring & Coalescing Hints (O(N)) ---
-
-/// Increments `uses[v]` if [v] is in range.
-local bump_use(uses: [int], v: int) -> [int] = if v >= 0 && v < uses.len then si(
+local bump_use_w(uses: [int], v: int, w: int) -> [int] = if v >= 0 && v < uses.len then si(
     uses,
     v,
-    gi(uses, v, 0) + 1,
+    gi(uses, v, 0) + w,
 ) else uses;
 
-/// Computes `O(N)` per-vreg register retention priority: dead (`0`) < constant (`1`) < temps < loop/params.
-local compute_vreg_prios(fn: IrFunc) -> [int] {
+local clear_flag(arr: [int], v: int) -> [int] = if v >= 0 && v < arr.len then si(arr, v, 0) else arr;
+
+local clear_all(arr: [int], xs: [int]) -> [int] = loop k {
+    initial .a = arr;
+    while k < xs.len;
+    a' = clear_flag(a, gi(xs, k, -1));
+}.a;
+
+local bump_all(uses: [int], xs: [int], w: int) -> [int] = loop k {
+    initial .u = uses;
+    while k < xs.len;
+    u' = bump_use_w(u, gi(xs, k, -1), w);
+}.u;
+
+local add_back_edge(d: [int], tgt: int, b: int) -> [int] = if tgt >= 0 && tgt <= b then si(
+    si(d, tgt, gi(d, tgt, 0) + 1),
+    b + 1,
+    gi(d, b + 1, 0) - 1,
+) else d;
+
+/// Computes `O(B)` per-block loop nesting depth from backward edges `tgt <= b`.
+local compute_loop_depths(fn: IrFunc) -> [int] {
+    nb = fn.num_blocks;
+    diff = loop b {
+        initial .d = fill_ints(nb + 1, 0);
+        while b < nb;
+        ln = gi(fn.block_len, b, 0);
+        if ln > 0 {
+            ti = gi(fn.block_start, b, 0) + ln - 1;
+            op = gi(fn.ops, ti, -1);
+            if op == IR[#jmp] {
+                d' = add_back_edge(d, gi(fn.a0, ti, -1), b);
+            } else if op == IR[#br_if] {
+                d' = add_back_edge(add_back_edge(d, gi(fn.a1, ti, -1), b), gi(fn.a2, ti, -1), b);
+            };
+        };
+    }.d;
+    loop b {
+        initial .cur = 0;
+        initial .out: [int] = [];
+        while b < nb;
+        c1 = cur + gi(diff, b, 0);
+        cur' = c1;
+        out*.push(if c1 > 0 then c1 else 0);
+    }.out
+}
+
+/// Clears `cand[u]` for any operand of [i] that cannot fold inline as an x86-64 immediate.
+local filter_inst_imm_uses(fn: IrFunc, cand: [int], i: int, no_bmi: bool) -> [int] {
+    op = gi(fn.ops, i, -1);
+    (u0, u1, u2) = (gi(fn.a0, i, -1), gi(fn.a1, i, -1), gi(fn.a2, i, -1));
+    c0 = u0 >= 0 && gi(fn.ops, u0, -1) == IR[#const_i64];
+    c1 = u1 >= 0 && gi(fn.ops, u1, -1) == IR[#const_i64];
+    (v0, v1) = (if c0 then gi(fn.imm, u0, 0) else 0, if c1 then gi(fn.imm, u1, 0) else 0);
+    is_chk = gi(fn.imm, i, 0) == BI_RELOC[#ir_int_checked] && is_checked_int_op(op);
+    if !is_chk && op == IR[#cmp] {
+        sw = u2 >= 2 && u2 <= 7 || u2 >= 12 && u2 <= 15;
+        f1 = c1 && v1 == 0 || !(c0 && v0 == 0 && sw) && c1 && fits_i32(v1);
+        f0 = !(c1 && v1 == 0) && (c0 && v0 == 0 && sw || !(c1 && fits_i32(v1)) && c0 && fits_i32(v0) && sw);
+        c_a = if f0 then cand else clear_flag(cand, u0);
+        if f1 then c_a else clear_flag(c_a, u1)
+    } else if !is_chk && (op == IR[#add] || no_bmi && (op == IR[#and] || op == IR[#xor])) {
+        c_a = if !c1 && c0 && fits_i32(v0) then cand else clear_flag(cand, u0);
+        if c1 && fits_i32(v1) then c_a else clear_flag(c_a, u1)
+    } else if !is_chk && op == IR[#sub] {
+        if c0 && v0 == 0 { clear_flag(cand, u1) } else {
+            c_a = clear_flag(cand, u0);
+            if c1 && fits_i32(v1) then c_a else clear_flag(c_a, u1)
+        }
+    } else if !is_chk && no_bmi && (op == IR[#shl] || op == IR[#sar] || op == IR[#shr]) {
+        c_a = clear_flag(cand, u0);
+        if c1 && v1 >= 0 && v1 <= WIDTH[#shift_mask_64] then c_a else clear_flag(c_a, u1)
+    } else {
+        c_a = if ir_uses_a0(op) then clear_flag(cand, u0) else cand;
+        c_b = if ir_uses_a1(op) then clear_flag(c_a, u1) else c_a;
+        if ir_uses_a2(op) then clear_flag(c_b, u2) else c_b
+    }
+}
+
+/// Identifies `IR_CONST_I64` vregs (`!cryptosafe`, `fits_i32`) whose every use folds inline as an immediate.
+local compute_imm_only(fn: IrFunc) -> [int] = if fn.cryptosafe { fill_ints(fn.ops.len, 0) } else {
+    no_bmi = bitAnd(fn.host_features, bitOr(FEAT[#bmi1], FEAT[#bmi2])) == 0;
+    c0 = loop i {
+        initial .arr: [int] = [];
+        while i < fn.ops.len;
+        ok = gi(fn.ops, i, -1) == IR[#const_i64] && fits_i32(gi(fn.imm, i, 0));
+        arr*.push(if ok then 1 else 0);
+    }.arr;
+    loop i {
+        initial .arr = clear_all(clear_all(c0, fn.call_args), fn.phi_srcs);
+        while i < fn.ops.len;
+        arr' = filter_inst_imm_uses(fn, arr, i, no_bmi);
+    }.arr
+};
+
+/// Extends `live.end_pos` for `IR_CMP` operands to same-block `IR_BR_IF` so non-adjacent fusion is live-safe.
+local extend_fused_cmp_live(fn: IrFunc, live: LiveInfo) -> LiveInfo {
     n = fn.ops.len;
-    none = RA_K[#none];
+    ep = loop b {
+        initial .e = live.end_pos;
+        while b < fn.num_blocks;
+        (st, ln) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+        ti = st + ln - 1;
+        if ln >= 2 && gi(fn.ops, ti, -1) == IR[#br_if] {
+            cv = gi(fn.a0, ti, -1);
+            if cv >= st && cv < ti && gi(fn.ops, cv, -1) == IR[#cmp] {
+                (u0, u1) = (gi(fn.a0, cv, -1), gi(fn.a1, cv, -1));
+                e1 = if u0 >= 0 && u0 < n && gi(e, u0, 0) < ti then si(e, u0, ti) else e;
+                e' = if u1 >= 0 && u1 < n && gi(e1, u1, 0) < ti then si(e1, u1, ti) else e1;
+            };
+        };
+    }.e;
+    live with { end_pos = ep }
+}
+
+/// Computes `O(B + N)` loop-depth-weighted register retention priorities.
+local compute_vreg_prios(fn: IrFunc, vblk: [int], imm_only: [int]) -> [int] {
+    n = fn.ops.len;
+    depths = compute_loop_depths(fn);
     u1 = loop i {
         initial .u = fill_ints(n, 0);
         while i < n;
-        op = gi(fn.ops, i, none);
-        ua = if ir_uses_a0(op) then bump_use(u, gi(fn.a0, i, none)) else u;
-        ub = if ir_uses_a1(op) then bump_use(ua, gi(fn.a1, i, none)) else ua;
-        u' = if ir_uses_a2(op) then bump_use(ub, gi(fn.a2, i, none)) else ub;
+        op = gi(fn.ops, i, -1);
+        d = gi(depths, gi(vblk, i, 0), 0);
+        w = if d == 0 then 1 else if d == 1 then RA_K[#p_lw1] else RA_K[#p_lw2];
+        ua = if ir_uses_a0(op) then bump_use_w(u, gi(fn.a0, i, -1), w) else u;
+        ub = if ir_uses_a1(op) then bump_use_w(ua, gi(fn.a1, i, -1), w) else ua;
+        u' = if ir_uses_a2(op) then bump_use_w(ub, gi(fn.a2, i, -1), w) else ub;
     }.u;
-    u2 = loop k {
-        initial .u = u1;
-        while k < fn.call_args.len;
-        u' = bump_use(u, gi(fn.call_args, k, none));
-    }.u;
-    uses = loop k {
-        initial .u = u2;
-        while k < fn.phi_srcs.len;
-        u' = bump_use(u, gi(fn.phi_srcs, k, none));
-    }.u;
+    uses = bump_all(bump_all(u1, fn.call_args, 1), fn.phi_srcs, RA_K[#p_lw1]);
     loop i {
         initial .ps: [int] = [];
         while i < n;
-        op = gi(fn.ops, i, none);
+        op = gi(fn.ops, i, -1);
         uc = gi(uses, i, 0);
-        p = if uc == 0 { RA_K[#prio_dead] } else if op == IR[#const_i64] || op == IR[#const_f64] {
-            RA_K[#prio_const]
+        p = if uc == 0 || gi(imm_only, i, 0) != 0 { 0 } else if op == IR[#const_i64] || op == IR[#const_f64] {
+            1
         } else {
-            boost = if op == IR[#block_param] || op == IR[#param] then RA_K[#prio_hot_boost] else 0;
-            RA_K[#prio_base] + uc * RA_K[#prio_use_w] + boost
+            boost = if op == IR[#block_param] || op == IR[#param] then RA_K[#p_hot] else 0;
+            2 + uc * 2 + boost + gi(depths, gi(vblk, i, 0), 0) * RA_K[#p_ldef]
         };
         ps*.push(p);
     }.ps
 }
 
-/// Returns the preferred caller-saved GPR pool slot (`5..=8`) matching an incoming SysV `IR_PARAM` register,
-/// or `-1` when none applies.
-local param_gpr_hint_slot(fn: IrFunc, i: int, k_clr: int) -> int {
-    none = RA_K[#none];
-    if gi(fn.ops, i, none) != IR[#param] { none } else {
-        phys = ra_sysv_gpr_arg(gi(fn.imm, i, none));
-        slot = GPR_POOL_REG.inv[phys] else #notFound -> @sentinel none;
-        if slot >= ABI[#ra_max_callee_gprs] && slot < ABI[#ra_max_callee_gprs] + k_clr then slot else none
-    }
-}
+local param_gpr_hint_slot(fn: IrFunc, i: int, k_clr: int) -> int = if gi(fn.ops, i, -1) != IR[#param] {
+    -1
+} else {
+    slot = GPR_POOL_REG.inv[ra_sysv_gpr_arg(gi(fn.imm, i, -1))] else #notFound -> @sentinel -1;
+    if slot >= ABI[#ra_max_callee_gprs] && slot < ABI[#ra_max_callee_gprs] + k_clr then slot else -1
+};
 
-// --- 5. Active-Interval Expiration & Priority-Weighted Victim Selection ---
-
-/// Expires all active intervals in [st] whose `end_pos < pos` via the min-heap.
 local expire_before(st: PoolState, pos: int) -> PoolState {
-    none = RA_K[#none];
     res = loop {
         initial .h = st.heap;
-        initial .av = st.slot_active_vreg;
-        initial .ae = st.slot_active_end;
-        initial .ap = st.slot_active_prio;
+        initial .av = st.av;
+        initial .ae = st.ae;
+        initial .ap = st.ap;
         while h.len > 0 && gi(h.ends, 0, 0) < pos;
-        v = gi(h.vregs, 0, none);
-        sl = gi(h.slots, 0, none);
-        if sl >= 0 && gi(av, sl, none) == v {
-            av' = si(av, sl, none);
-            ae' = si(ae, sl, none);
-            ap' = si(ap, sl, RA_K[#prio_dead]);
+        (v, sl) = (gi(h.vregs, 0, -1), gi(h.slots, 0, -1));
+        if sl >= 0 && gi(av, sl, -1) == v {
+            av' = si(av, sl, -1);
+            ae' = si(ae, sl, -1);
+            ap' = si(ap, sl, 0);
         };
         h' = heap_pop(h);
     };
-    st with { heap = res.h, slot_active_vreg = res.av, slot_active_end = res.ae, slot_active_prio = res.ap }
+    st with { heap = res.h, av = res.av, ae = res.ae, ap = res.ap }
 }
 
-/// Finds a free pool slot in `[lo, hi)`, returning `-1` if all slots are active.
-local find_free_slot(active: [int], lo: int, hi: int) -> int {
-    none = RA_K[#none];
+local find_free_slot(active: [int], lo: int, hi: int) -> int = loop s {
+    initial .found = -1;
+    while s < hi && found < 0;
+    if s >= lo && gi(active, s, -1) < 0 {
+        found' = s;
+    };
+}.found;
+
+local find_spill_victim(st: PoolState, lo: int, hi: int, new_end: int, new_prio: int) -> int = if new_prio
+    <= 0 { -1 } else {
     loop s {
-        initial .found = none;
-        while s < hi && found < 0;
-        if s >= lo && gi(active, s, none) < 0 {
-            found' = s;
+        initial .best_sl = -1;
+        initial .best_p = RA_K[#p_inf];
+        initial .best_e = -1;
+        while s < hi;
+        (e, p) = (gi(st.ae, s, -1), gi(st.ap, s, 0));
+        if s >= lo
+            && gi(st.av, s, -1) >= 0
+            && (p < new_prio || p == new_prio && e > new_end)
+            && (p < best_p || p == best_p && e > best_e) {
+            best_sl' = s;
+            best_p' = p;
+            best_e' = e;
         };
-    }.found
-}
+    }.best_sl
+};
 
-/// Finds the lowest-priority (tie-breaking by largest `end_pos`) active victim in `[lo, hi)` strictly worse
-/// than `(new_prio, new_end)`, returning `-1` if none should be evicted.
-local find_spill_victim(st: PoolState, lo: int, hi: int, new_end: int, new_prio: int) -> int {
-    none = RA_K[#none];
-    if new_prio <= RA_K[#prio_dead] { none } else {
-        loop s {
-            initial .best_sl = none;
-            initial .best_p = RA_K[#prio_inf];
-            initial .best_e = none;
-            while s < hi;
-            e = gi(st.slot_active_end, s, none);
-            p = gi(st.slot_active_prio, s, RA_K[#prio_dead]);
-            if s >= lo
-                && gi(st.slot_active_vreg, s, none) >= 0
-                && (p < new_prio || p == new_prio && e > new_end) {
-                if p < best_p || p == best_p && e > best_e {
-                    best_sl' = s;
-                    best_p' = p;
-                    best_e' = e;
-                };
-            };
-        }.best_sl
-    }
-}
-
-/// Picks a free (respecting incoming-param ABI hint) or lowest-priority victim GPR pool slot (`-1` to spill).
 local pick_gpr_slot(
     st: PoolState,
     end_i: int,
@@ -276,219 +308,169 @@ local pick_gpr_slot(
     k_cal: int,
     k_clr: int,
 ) -> int {
-    none = RA_K[#none];
     cal_max = ABI[#ra_max_callee_gprs];
-    h_free = if cc == 0 && hint_sl >= cal_max && gi(st.slot_active_vreg, hint_sl, none) < 0 { hint_sl } else {
-        none
-    };
-    f_clr = if h_free >= 0 { h_free } else if cc == 0 {
-        find_free_slot(st.slot_active_vreg, cal_max, cal_max + k_clr)
-    } else { none };
-    free_sl = if f_clr >= 0 then f_clr else find_free_slot(st.slot_active_vreg, 0, k_cal);
+    f_clr = if cc == 0 && hint_sl >= cal_max && gi(st.av, hint_sl, -1) < 0 { hint_sl } else if cc == 0 {
+        find_free_slot(st.av, cal_max, cal_max + k_clr)
+    } else { -1 };
+    free_sl = if f_clr >= 0 then f_clr else find_free_slot(st.av, 0, k_cal);
     if free_sl >= 0 { free_sl } else {
         v_cal = find_spill_victim(st, 0, k_cal, end_i, prio_i);
-        v_clr = if cc == 0 then find_spill_victim(st, cal_max, cal_max + k_clr, end_i, prio_i) else none;
+        v_clr = if cc == 0 then find_spill_victim(st, cal_max, cal_max + k_clr, end_i, prio_i) else -1;
         if v_cal < 0 { v_clr } else if v_clr < 0 { v_cal } else {
-            p_cal = gi(st.slot_active_prio, v_cal, RA_K[#prio_inf]);
-            p_clr = gi(st.slot_active_prio, v_clr, RA_K[#prio_inf]);
-            e_cal = gi(st.slot_active_end, v_cal, none);
-            e_clr = gi(st.slot_active_end, v_clr, none);
-            if p_clr < p_cal || p_clr == p_cal && e_clr > e_cal then v_clr else v_cal
+            (pc, pr) = (gi(st.ap, v_cal, RA_K[#p_inf]), gi(st.ap, v_clr, RA_K[#p_inf]));
+            (ec, er) = (gi(st.ae, v_cal, -1), gi(st.ae, v_clr, -1));
+            if pr < pc || pr == pc && er > ec then v_clr else v_cal
         }
     }
 }
 
-/// Updates `O(1)` register-pool metadata when assigning [slot] to `(i, end_i, prio_i)`.
 local pool_assign(st: PoolState, i: int, end_i: int, prio_i: int, slot: int) -> PoolState = PoolState(
-    slot_active_vreg: si(st.slot_active_vreg, slot, i),
-    slot_active_end: si(st.slot_active_end, slot, end_i),
-    slot_active_prio: si(st.slot_active_prio, slot, prio_i),
-    slot_used: si(st.slot_used, slot, RA_K[#used]),
+    av: si(st.av, slot, i),
+    ae: si(st.ae, slot, end_i),
+    ap: si(st.ap, slot, prio_i),
+    su: si(st.su, slot, 1),
     heap: heap_push(st.heap, i, end_i, slot),
 );
 
-// --- 6. GPR & XMM Linear-Scan Drivers ---
-
-/// Runs priority-weighted linear-scan register allocation across all GPR intervals (`TY_I64`/`TY_WORD_PTR`).
-local run_gpr_scan(fn: IrFunc, live: LiveInfo, prios: [int], k_cal: int, k_clr: int) -> ScanOut {
+local run_gpr_scan(
+    fn: IrFunc,
+    live: LiveInfo,
+    prios: [int],
+    imm_only: [int],
+    k_cal: int,
+    k_clr: int,
+) -> ScanOut {
     n = fn.ops.len;
-    none = RA_K[#none];
-    p0 = PoolState(
-        slot_active_vreg: fill_ints(ABI[#ra_gpr_pool_size], none),
-        slot_active_end: fill_ints(ABI[#ra_gpr_pool_size], none),
-        slot_active_prio: fill_ints(ABI[#ra_gpr_pool_size], RA_K[#prio_dead]),
-        slot_used: fill_ints(ABI[#ra_gpr_pool_size], RA_K[#unused]),
-        heap: empty_heap(),
-    );
+    cal_max = ABI[#ra_max_callee_gprs];
+    elide_on = k_cal > 0 && k_clr > 1;
     res = loop i {
-        initial .vreg_reg = fill_ints(n, none);
-        initial .vreg_spill = fill_ints(n, none);
-        initial .pool = p0;
+        initial .vr = fill_ints(n, -1);
+        initial .vs = fill_ints(n, -1);
+        initial .pool = empty_pool(ABI[#ra_gpr_pool_size]);
         initial .spills = 0;
-        initial .sh = empty_heap();
+        initial .sh = MinHeap(vregs: [], ends: [], slots: [], len: 0);
         while i < n;
-        op = gi(fn.ops, i, 0);
-        ty = gi(fn.types, i, 0);
-        if ir_produces_val(op) && ty != TY[#f64] {
+        if ir_produces_val(gi(fn.ops, i, 0)) && gi(fn.types, i, 0) != TY[#f64] {
             st1 = expire_before(pool, i);
-            end_i = gi(live.end_pos, i, i);
-            prio_i = gi(prios, i, RA_K[#prio_base]);
-            hint_sl = param_gpr_hint_slot(fn, i, k_clr);
-            slot = pick_gpr_slot(st1, end_i, prio_i, gi(live.crosses_call, i, 0), hint_sl, k_cal, k_clr);
+            (end_i, prio_i, cc) = (gi(live.end_pos, i, i), gi(prios, i, 2), gi(live.crosses_call, i, 0));
+            is_io = elide_on && gi(imm_only, i, 0) != 0;
+            slot = if is_io {
+                if cc == 0 then find_free_slot(st1.av, cal_max, cal_max + k_clr) else -1
+            } else { pick_gpr_slot(st1, end_i, prio_i, cc, param_gpr_hint_slot(fn, i, k_clr), k_cal, k_clr) };
             if slot >= 0 {
-                old_v = gi(st1.slot_active_vreg, slot, none);
+                old_v = gi(st1.av, slot, -1);
                 phys = ra_gpr_pool_reg(slot);
                 pool' = pool_assign(st1, i, end_i, prio_i, slot);
                 if old_v < 0 || old_v >= n {
-                    vreg_reg' = si(vreg_reg, i, phys);
+                    vr' = si(vr, i, phys);
+                } else if elide_on && gi(imm_only, old_v, 0) != 0 {
+                    vr' = si(si(vr, old_v, -1), i, phys);
                 } else {
                     (sh1, nsp1, sp_id) = alloc_spill_slot(sh, spills, old_v, gi(live.end_pos, old_v, old_v));
-                    vreg_reg' = si(si(vreg_reg, old_v, none), i, phys);
-                    vreg_spill' = si(vreg_spill, old_v, sp_id);
+                    vr' = si(si(vr, old_v, -1), i, phys);
+                    vs' = si(vs, old_v, sp_id);
                     spills' = nsp1;
                     sh' = sh1;
                 };
+            } else if is_io {
+                pool' = st1;
             } else {
                 (sh1, nsp1, sp_id) = alloc_spill_slot(sh, spills, i, end_i);
                 pool' = st1;
-                vreg_spill' = si(vreg_spill, i, sp_id);
+                vs' = si(vs, i, sp_id);
                 spills' = nsp1;
                 sh' = sh1;
             };
         };
     };
-    ScanOut(
-        vreg_reg: res.vreg_reg,
-        vreg_spill: res.vreg_spill,
-        slot_used: res.pool.slot_used,
-        spill_count: res.spills,
-        spill_heap: res.sh,
-    )
+    ScanOut(vr: res.vr, vs: res.vs, su: res.pool.su, sc: res.spills, sh: res.sh)
 }
 
-/// Returns the preferred XMM slot for a SysV `f64` param or a dying first operand at [i], else `-1`.
-local xmm_hint_slot(fn: IrFunc, live: LiveInfo, st: PoolState, vreg_reg: [int], i: int, k_xmm: int) -> int {
-    none = RA_K[#none];
-    op = gi(fn.ops, i, none);
+local xmm_hint_slot(fn: IrFunc, live: LiveInfo, st: PoolState, vr: [int], i: int, k_xmm: int) -> int {
+    op = gi(fn.ops, i, -1);
     if op == IR[#param] {
-        idx = gi(fn.imm, i, none);
-        if idx >= 0 && idx < ABI[#sysv_xmm_arg_max] && idx < k_xmm && gi(st.slot_active_vreg, idx, none) < 0 {
-            idx
-        } else { none }
+        idx = gi(fn.imm, i, -1);
+        if idx >= 0 && idx < ABI[#sysv_xmm_arg_max] && idx < k_xmm && gi(st.av, idx, -1) < 0 then idx else -1
     } else if op >= IR[#fadd] && op <= IR[#fma] && op != IR[#fcmp] && op != IR[#i2f] && op != IR[#f2i] {
-        u0 = gi(fn.a0, i, none);
-        r0 = if u0 >= 0 && u0 != i then gi(vreg_reg, u0, none) else none;
-        if r0 >= 0
-            && r0 < k_xmm
-            && gi(live.end_pos, u0, none) == i
-            && gi(st.slot_active_vreg, r0, none) == u0 { r0 } else { none }
-    } else { none }
+        u0 = gi(fn.a0, i, -1);
+        r0 = if u0 >= 0 && u0 != i then gi(vr, u0, -1) else -1;
+        if r0 >= 0 && r0 < k_xmm && gi(live.end_pos, u0, -1) == i && gi(st.av, r0, -1) == u0 then r0 else -1
+    } else { -1 }
 }
 
-/// Runs priority-weighted linear-scan register allocation across all XMM (`TY_F64`) intervals.
 local run_xmm_scan(fn: IrFunc, live: LiveInfo, prios: [int], g_done: ScanOut, k_xmm: int) -> ScanOut {
     n = fn.ops.len;
-    none = RA_K[#none];
-    p0 = PoolState(
-        slot_active_vreg: fill_ints(ABI[#ra_max_xmms], none),
-        slot_active_end: fill_ints(ABI[#ra_max_xmms], none),
-        slot_active_prio: fill_ints(ABI[#ra_max_xmms], RA_K[#prio_dead]),
-        slot_used: fill_ints(ABI[#ra_max_xmms], RA_K[#unused]),
-        heap: empty_heap(),
-    );
     res = loop i {
-        initial .vreg_reg = g_done.vreg_reg;
-        initial .vreg_spill = g_done.vreg_spill;
-        initial .pool = p0;
-        initial .spills = g_done.spill_count;
-        initial .sh = g_done.spill_heap;
+        initial .vr = g_done.vr;
+        initial .vs = g_done.vs;
+        initial .pool = empty_pool(ABI[#ra_max_xmms]);
+        initial .spills = g_done.sc;
+        initial .sh = g_done.sh;
         while i < n;
-        op = gi(fn.ops, i, 0);
-        ty = gi(fn.types, i, 0);
-        if ir_produces_val(op) && ty == TY[#f64] {
+        if ir_produces_val(gi(fn.ops, i, 0)) && gi(fn.types, i, 0) == TY[#f64] {
             st1 = expire_before(pool, i);
-            end_i = gi(live.end_pos, i, i);
-            prio_i = gi(prios, i, RA_K[#prio_base]);
-            cc = gi(live.crosses_call, i, 0);
-            h_sl = if cc == 0 then xmm_hint_slot(fn, live, st1, vreg_reg, i, k_xmm) else none;
-            f_sl = if h_sl >= 0 { h_sl } else if cc == 0 {
-                find_free_slot(st1.slot_active_vreg, 0, k_xmm)
-            } else { none };
-            vic = if cc == 0 && f_sl < 0 then find_spill_victim(st1, 0, k_xmm, end_i, prio_i) else none;
-            slot = if f_sl >= 0 then f_sl else vic;
+            (end_i, prio_i, cc) = (gi(live.end_pos, i, i), gi(prios, i, 2), gi(live.crosses_call, i, 0));
+            h_sl = if cc == 0 then xmm_hint_slot(fn, live, st1, vr, i, k_xmm) else -1;
+            f_sl = if h_sl >= 0 { h_sl } else if cc == 0 { find_free_slot(st1.av, 0, k_xmm) } else { -1 };
+            slot = if f_sl >= 0 { f_sl } else if cc == 0 {
+                find_spill_victim(st1, 0, k_xmm, end_i, prio_i)
+            } else { -1 };
             if slot >= 0 {
-                old_v = gi(st1.slot_active_vreg, slot, none);
+                old_v = gi(st1.av, slot, -1);
                 pool' = pool_assign(st1, i, end_i, prio_i, slot);
-                if old_v < 0 || old_v >= n || gi(live.end_pos, old_v, none) == i {
-                    vreg_reg' = si(vreg_reg, i, slot);
+                if old_v < 0 || old_v >= n || gi(live.end_pos, old_v, -1) == i {
+                    vr' = si(vr, i, slot);
                 } else {
                     (sh1, nsp1, sp_id) = alloc_spill_slot(sh, spills, old_v, gi(live.end_pos, old_v, old_v));
-                    vreg_reg' = si(si(vreg_reg, old_v, none), i, slot);
-                    vreg_spill' = si(vreg_spill, old_v, sp_id);
+                    vr' = si(si(vr, old_v, -1), i, slot);
+                    vs' = si(vs, old_v, sp_id);
                     spills' = nsp1;
                     sh' = sh1;
                 };
             } else {
                 (sh1, nsp1, sp_id) = alloc_spill_slot(sh, spills, i, end_i);
                 pool' = st1;
-                vreg_spill' = si(vreg_spill, i, sp_id);
+                vs' = si(vs, i, sp_id);
                 spills' = nsp1;
                 sh' = sh1;
             };
         };
     };
-    ScanOut(
-        vreg_reg: res.vreg_reg,
-        vreg_spill: res.vreg_spill,
-        slot_used: res.pool.slot_used,
-        spill_count: res.spills,
-        spill_heap: res.sh,
-    )
+    ScanOut(vr: res.vr, vs: res.vs, su: res.pool.su, sc: res.spills, sh: res.sh)
 }
 
-/// Clamps register-pool budget [v] into `[0, hi]`.
-local clamp_pool(v: int, hi: int) -> int = if v < 0 then 0 else if v > hi then hi else v;
+local clamp_p(v: int, hi: int) -> int = if v < 0 then 0 else if v > hi then hi else v;
 
-/// Runs `O(n log n)` priority-weighted linear-scan allocation for GPRs (`max_callee <= 5`, `max_caller <= 4`)
-/// and XMMs (`max_xmm <= 13`), with `O(log S)` spill-slot recycling, producing a 16-byte-aligned SysV AMD64
-/// `RegAllocPlan`.
-///
-/// ## Params
-/// - [fn]: Validated `IrFunc`.
-/// - [vblk]: Block ownership map from `ir_build_block_map`.
-/// - [max_callee]: Maximum callee-saved GPRs to use (`0..=5`, default `5`).
-/// - [max_caller]: Maximum caller-saved GPRs to use (`0..=4`, default `4`).
-/// - [max_xmm]: Maximum caller-saved XMMs to use (`0..=13`, default `13`).
-///
-/// ## Returns
-/// Populated `RegAllocPlan`.
+/// Runs `O(n log n)` priority-weighted linear-scan allocation for GPRs and XMMs with loop-depth priorities
+/// and immediate-only constant elision, producing a 16-byte-aligned SysV AMD64 `RegAllocPlan`.
 regalloc_fn(fn: IrFunc, vblk: [int], max_callee: int, max_caller: int, max_xmm: int) -> RegAllocPlan {
-    k_cal = clamp_pool(max_callee, ABI[#ra_max_callee_gprs]);
-    k_clr = clamp_pool(max_caller, ABI[#ra_max_caller_gprs]);
-    k_xmm = clamp_pool(max_xmm, ABI[#ra_max_xmms]);
-    live = compute_liveness(fn, vblk);
-    prios = compute_vreg_prios(fn);
-    g_done = run_gpr_scan(fn, live, prios, k_cal, k_clr);
+    (k_cal, k_clr, k_xmm) = (
+        clamp_p(max_callee, ABI[#ra_max_callee_gprs]),
+        clamp_p(max_caller, ABI[#ra_max_caller_gprs]),
+        clamp_p(max_xmm, ABI[#ra_max_xmms]),
+    );
+    live = extend_fused_cmp_live(fn, compute_liveness(fn, vblk));
+    imm_only = compute_imm_only(fn);
+    prios = compute_vreg_prios(fn, vblk, imm_only);
+    g_done = run_gpr_scan(fn, live, prios, imm_only, k_cal, k_clr);
     x_done = run_xmm_scan(fn, live, prios, g_done, k_xmm);
     cal_regs = loop s {
         initial .out: [int] = [];
         while s < k_cal;
-        if gi(g_done.slot_used, s, RA_K[#unused]) != RA_K[#unused] {
+        if gi(g_done.su, s, 0) != 0 {
             out*.push(ra_gpr_pool_reg(s));
         };
     }.out;
-    cold_slots = count_cold_save_slots(fn, g_done.slot_used, x_done.slot_used, k_clr, k_xmm);
-    raw_bytes = (cal_regs.len + x_done.spill_count + cold_slots + live.max_out_stack)
-        * ABI[#stack_slot_bytes];
+    cold_slots = count_cold_save_slots(fn, g_done.su, x_done.su, k_clr, k_xmm);
+    raw_bytes = (cal_regs.len + x_done.sc + cold_slots + live.max_out_stack) * ABI[#stack_slot_bytes];
     aligned_total = raw_bytes + align_pad(raw_bytes, ABI[#stack_align_bytes]);
-    sub_rsp = aligned_total - cal_regs.len * ABI[#stack_slot_bytes];
     RegAllocPlan(
-        vreg_reg: x_done.vreg_reg,
-        vreg_spill: x_done.vreg_spill,
+        vreg_reg: x_done.vr,
+        vreg_spill: x_done.vs,
         callee_regs: cal_regs,
         callee_count: cal_regs.len,
-        spill_slots: x_done.spill_count,
+        spill_slots: x_done.sc,
         max_out_stack: live.max_out_stack,
-        sub_rsp:,
+        sub_rsp: aligned_total - cal_regs.len * ABI[#stack_slot_bytes],
     )
 }
