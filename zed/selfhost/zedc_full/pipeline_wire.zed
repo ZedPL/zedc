@@ -1,0 +1,335 @@
+//! Verified pure-Zed workspace compilation bridge (`resolve` -> `check` -> `zir/lower` -> `opt` -> `verify`
+//! [`validate_module` + Perceus RC plan] -> `codegen/x64_full`) with structured `opt.fallback_ledger`
+//! telemetry and strict `--verified-only` fail-closed mode (`PortCaps = []`).
+
+import check.check_lib as check_post;
+import check.elab.{ElaboratedUnit};
+import check.elab.verify.{elaborate_unit_checked};
+import check.infer_decl.{check_unit_with_config};
+import check.s5a_core.types_ops.{check_config_dot_assign};
+import codegen.s1_core.str_util.{fmt_int};
+import intern.interner.{StringInterner, interner_new};
+import opt.fallback_ledger.types.{FallbackLedger, FallbackLoss};
+import span.types.{file_id_new};
+import syntax.error.{syntax_error_display};
+import syntax.lexer.{lex_recovering};
+import syntax.parser.{parse_module_with_mode};
+import zir.ir.{ZirModule};
+import zedc_full.native_elf_x64.{build_native_unit_from_val, emit_x64_reloc_elf64};
+import zedc_full.path_manifest.{mod_name_to_rel_path};
+import zedc_full.pipeline_bridge.{
+    checked_to_elab_typed,
+    collect_loop_field_spans,
+    count_checked_errors,
+    syntax_resolve_unit,
+};
+import zedc_full.pipeline_wire_emit as pwe;
+import zedc_full.workspace_link.{WorkspaceLinkErr, link_workspace_for_check};
+import zedc_full.workspace_loader.{
+    LoadedFullWorkspace,
+    WorkspaceLoadError,
+    format_workspace_load_error,
+    fs_bridge_from_map,
+    full_package_config_default,
+    load_full_workspace,
+};
+import zedc_full.ws_eval.{eval_workspace_main};
+
+/// Re-exported verified pipeline option record.
+type VerifiedPipelineOpts = pwe.VerifiedPipelineOpts;
+
+/// Re-exported exact verified-vs-fallback status code (`#verifiedOk` vs `#fallbackReason`).
+type PipelineWireStatus = pwe.PipelineWireStatus;
+
+/// Re-exported fail-closed error taxonomy.
+type VerifiedWireError = pwe.VerifiedWireError;
+
+/// Re-exported verified compilation result carrying ELF64 bytes and `FallbackLedger`.
+type VerifiedWireResult = pwe.VerifiedWireResult;
+
+/// Injectable fallback compiler callback (e.g. `stage1_driver.compiler.compile_workspace_to_elf64_obj` from
+/// `boot_main.zed`, or pure S0 ELF64 fallback inside `zedc_full`).
+type FallbackCompiler = (Map(Utf8String, Utf8String), Utf8String) -> #ok([int[0..=255]]) | #err(Utf8String);
+
+/// Internal frontend elaboration outcome distinguishing hard errors from unlowered valid constructs.
+local type WireElabOutcome = #elabOk(ElaboratedUnit, StringInterner)
+    | #elabFallback(Utf8String)
+    | #elabHardErr(Utf8String);
+
+/// Re-exported default verified pipeline options constructor.
+verified_pipeline_opts_default() -> VerifiedPipelineOpts = pwe.verified_pipeline_opts_default();
+
+/// Re-exported strict `--verified-only` pipeline options constructor.
+verified_pipeline_opts_strict() -> VerifiedPipelineOpts = pwe.verified_pipeline_opts_strict();
+
+/// Re-exported diagnostic formatter for [VerifiedWireError].
+format_verified_wire_error(err: VerifiedWireError) -> Utf8String = pwe.format_verified_wire_error(err);
+
+/// Re-exported `--pipeline-report` renderer (plain text or RFC-8259 JSON).
+render_pipeline_report(res: VerifiedWireResult, json_mode: bool) -> Utf8String = pwe.render_pipeline_report(
+    res,
+    json_mode,
+);
+
+/// Re-exported byte-width widening helper for generic `FsBridge` binary writers.
+u8_bytes_to_ints(bs: [int[0..=255]]) -> [int] = pwe.u8_bytes_to_ints(bs);
+
+/// Re-exported direct ZIR verification and `x64_full` ELF64 emission entry point.
+compile_verified_zir_to_elf64(zir_mod: ZirModule, it: StringInterner, opts: VerifiedPipelineOpts) -> #ok(
+    VerifiedWireResult,
+)
+    | #err(VerifiedWireError) = pwe.compile_verified_zir_to_elf64(zir_mod, it, opts);
+
+/// Extracts `--verified-only` and `--pipeline-report` (plus `--json` on `emit-obj`) from expanded CLI [args],
+/// returning `(wire_opts, filtered_args)` while preserving all tokens after `--`.
+extract_pipeline_wire_flags(args: [Utf8String]) -> (VerifiedPipelineOpts, [Utf8String]) {
+    is_emit_obj = args.len > 1 && args[1] == "emit-obj";
+    st = loop i {
+        initial .vo = false;
+        initial .pr = false;
+        initial .js = false;
+        initial .in_tail = false;
+        initial .out: [Utf8String] = [];
+        while i < args.len;
+        tok = args[i];
+        if i == 0 || in_tail {
+            out*.push(tok);
+        } else if tok == "--" {
+            in_tail' = true;
+            out*.push(tok);
+        } else if tok == "--verified-only" {
+            vo' = true;
+        } else if tok == "--pipeline-report" {
+            pr' = true;
+        } else if tok == "--json" {
+            js' = true;
+            if !is_emit_obj {
+                out*.push(tok);
+            };
+        } else {
+            out*.push(tok);
+        };
+    };
+    opts = verified_pipeline_opts_default() with {
+        verified_only = st.vo,
+        pipeline_report = st.pr,
+        json_report = st.js,
+    };
+    (opts, st.out)
+}
+
+/// Formats a [WorkspaceLinkErr] into a concise frontend error message.
+local format_link_err(err: WorkspaceLinkErr) -> Utf8String = match err {
+    #wlWorkspace(msg) -> "workspace error: " ++ msg,
+    #wlLex(msg) -> "lex error: " ++ msg,
+    #wlParse(msg) -> "parse error: " ++ msg,
+    #wlResolve(n, msg) -> "resolve error (" ++ fmt_int(n) ++ "): " ++ msg,
+};
+
+/// Runs `lex` -> `parse` -> `resolve` -> `check` -> `elab` on linked source [src] for [file_name].
+local frontend_check_and_lower(file_name: Utf8String, src: Utf8String) -> WireElabOutcome {
+    fid = file_id_new(0);
+    (it1, lexed) = lex_recovering(fid, src, interner_new());
+    if lexed.errors.len > 0 { #elabHardErr("lex error: " ++ syntax_error_display(lexed.errors[0])) } else {
+        (it2, parsed) = parse_module_with_mode(fid, src, it1, #dotAssign);
+        if parsed.errors.len > 0 {
+            #elabHardErr("parse error: " ++ syntax_error_display(parsed.errors[0]))
+        } else {
+            (resolved, view, res_errs) = syntax_resolve_unit(parsed.arena, parsed.top_decls, it2, src);
+            if res_errs > 0 {
+                #elabHardErr("resolve error (" ++ fmt_int(res_errs) ++ ") in `" ++ file_name ++ "`")
+            } else {
+                (checked, it3) = check_unit_with_config(
+                    parsed.arena,
+                    parsed.top_decls,
+                    view,
+                    it2,
+                    src,
+                    check_config_dot_assign(),
+                );
+                (_, it4) = check_post.check_unit(parsed.arena, parsed.top_decls, resolved, it3);
+                (has_gen, lf_spans) = collect_loop_field_spans(parsed.arena);
+                chk_errs = count_checked_errors(checked.diags.items, lf_spans);
+                if chk_errs > 0 {
+                    #elabHardErr("type check error (" ++ fmt_int(chk_errs) ++ ") in `" ++ file_name ++ "`")
+                } else {
+                    s4_typed = checked_to_elab_typed(checked) with { error_count = 0 };
+                    match elaborate_unit_checked(parsed.arena, parsed.top_decls, resolved, s4_typed, it4) {
+                        #ok(eu) -> #elabOk(eu, it4),
+                        #err(e) -> match (has_gen, e) {
+                            (true, #unsupportedExpr(_, _)) -> #elabFallback(
+                                "elab_unsupported_generation_loop",
+                            ),
+                            _ -> #elabFallback("elab_unsupported_construct"),
+                        },
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Builds an in-memory [LoadedFullWorkspace] from a dotted-module [sources] map and [entry_name].
+local build_virtual_workspace(sources: Map(Utf8String, Utf8String), entry_name: Utf8String) -> #ok(
+    LoadedFullWorkspace,
+)
+    | #err(WorkspaceLoadError) {
+    ks = sources.keys();
+    files0 = Map().set("/ws/zed.manifest", "version = \"0.1.0\";\n");
+    files = loop i {
+        initial .m = files0;
+        while i < ks.len;
+        mod_k = ks[i];
+        src = sources.get(mod_k) else #notFound -> @sentinel "";
+        m' = m.set("/ws/" ++ mod_name_to_rel_path(mod_k), src);
+    }.m;
+    entry_path = "/ws/" ++ mod_name_to_rel_path(entry_name);
+    load_full_workspace(entry_path, fs_bridge_from_map(files), full_package_config_default())
+}
+
+/// Pure-Zed S0 fallback ELF64 emitter used when no external `stage1_driver` callback is injected.
+local fallback_via_s0_elf64(sources: Map(Utf8String, Utf8String), entry_name: Utf8String) -> #ok(
+    [int[0..=255]],
+)
+    | #err(Utf8String) = match build_virtual_workspace(sources, entry_name) {
+    #err(we) -> #err(format_workspace_load_error(we)),
+    #ok(ws) -> match eval_workspace_main(ws) {
+        #err(msg) -> #err(msg),
+        #ok(val) -> match build_native_unit_from_val(val) {
+            #err(msg) -> #err(msg),
+            #ok(unit) -> match pwe.checked_elf64_u8_bytes(emit_x64_reloc_elf64(unit)) {
+                #err(e) -> #err(format_verified_wire_error(e)),
+                #ok(bs) -> #ok(bs),
+            },
+        },
+    },
+};
+
+/// Executes fail-closed `--verified-only` rejection or recorded fallback with structured
+/// `opt.fallback_ledger` telemetry.
+local handle_verified_fallback(
+    sources: Map(Utf8String, Utf8String),
+    entry_name: Utf8String,
+    opts: VerifiedPipelineOpts,
+    reason: Utf8String,
+    ledger: FallbackLedger,
+    fallback_fn: FallbackCompiler,
+    fallback_label: Utf8String,
+) -> #ok(VerifiedWireResult) | #err(VerifiedWireError) = if opts.verified_only {
+    #err(#errVerifiedOnlyRejected(reason, ledger))
+} else {
+    match fallback_fn(sources, entry_name) {
+        #err(msg) -> #err(#errBackend(msg)),
+        #ok(elf_bytes) -> #ok(
+            pwe.VerifiedWireResult(
+                elf_bytes:,
+                status: #fallbackReason(reason),
+                ledger:,
+                tcb_certs_verified: 0,
+                elab_funcs: 0,
+                inst_count: 0,
+                cryptosafe_verified: false,
+                pipeline_path: fallback_label,
+            ),
+        ),
+    }
+};
+
+/// Records a fallback reason into a fresh [FallbackLedger] and routes to [handle_verified_fallback].
+local fallback_with_reason(
+    sources: Map(Utf8String, Utf8String),
+    entry_name: Utf8String,
+    opts: VerifiedPipelineOpts,
+    loss: FallbackLoss,
+    reason: Utf8String,
+    fallback_fn: FallbackCompiler,
+    fallback_label: Utf8String,
+) -> #ok(VerifiedWireResult) | #err(VerifiedWireError) {
+    leg = pwe.record_wire_fallback(opts.ledger_cap, entry_name, loss, reason);
+    handle_verified_fallback(sources, entry_name, opts, reason, leg, fallback_fn, fallback_label)
+}
+
+/// Compiles a checked [ws] through the verified `resolve` -> `check` -> `zir/lower` -> `opt` -> `verify` ->
+/// `x64_full` pipeline, falling back with explicit `FallbackLedger` telemetry only for unlowered valid
+/// constructs when `opts.verified_only == false`.
+local compile_loaded_workspace(
+    ws: LoadedFullWorkspace,
+    sources: Map(Utf8String, Utf8String),
+    entry_name: Utf8String,
+    opts: VerifiedPipelineOpts,
+    fallback_fn: FallbackCompiler,
+    fallback_label: Utf8String,
+) -> #ok(VerifiedWireResult) | #err(VerifiedWireError) = match link_workspace_for_check(ws) {
+    #err(le) -> #err(#errFrontend(format_link_err(le))),
+    #ok(linked_src) -> match frontend_check_and_lower(ws.entry_path, linked_src) {
+        #elabHardErr(msg) -> #err(#errFrontend(msg)),
+        #elabFallback(reason) -> fallback_with_reason(
+            sources,
+            entry_name,
+            opts,
+            #unsimplified,
+            reason,
+            fallback_fn,
+            fallback_label,
+        ),
+        #elabOk(eu, it) -> match pwe.compile_verified_zir_to_elf64(eu.module, it, opts) {
+            #ok(res) -> #ok(res),
+            #err(#errVerifiedOnlyRejected(reason, leg)) -> handle_verified_fallback(
+                sources,
+                entry_name,
+                opts,
+                reason,
+                leg,
+                fallback_fn,
+                fallback_label,
+            ),
+            #err(e) -> #err(e),
+        },
+    },
+};
+
+/// Compiles a multi-module workspace [sources] starting at [entry_name] through the full verified pure-Zed
+/// pipeline (`resolve` -> `check` -> `zir/lower` -> `opt` -> `verify` [`validate_module` + RC plan] ->
+/// `codegen/x64_full`), invoking [fallback_fn] with structured `opt.fallback_ledger` telemetry only when
+/// `opts.verified_only == false`.
+compile_verified_workspace_to_elf64_with_fallback(
+    sources: Map(Utf8String, Utf8String),
+    entry_name: Utf8String,
+    opts: VerifiedPipelineOpts,
+    fallback_fn: FallbackCompiler,
+    fallback_label: Utf8String,
+) -> #ok(VerifiedWireResult) | #err(VerifiedWireError) = if !sources.contains(entry_name) {
+    #err(#errFrontend("entry module `" ++ entry_name ++ "` missing from workspace"))
+} else {
+    match build_virtual_workspace(sources, entry_name) {
+        #err(we) -> match we {
+            (#parseErr(_, _) | #importCycle(_)) -> #err(#errFrontend(format_workspace_load_error(we))),
+            _ -> fallback_with_reason(
+                sources,
+                entry_name,
+                opts,
+                #calledExternal,
+                "workspace_loader: " ++ format_workspace_load_error(we),
+                fallback_fn,
+                fallback_label,
+            ),
+        },
+        #ok(ws) -> compile_loaded_workspace(ws, sources, entry_name, opts, fallback_fn, fallback_label),
+    }
+};
+
+/// Compiles a multi-module workspace [sources] starting at [entry_name] through the full verified pure-Zed
+/// pipeline (`resolve` -> `check` -> `zir/lower` -> `opt` -> `verify` [`validate_module` + RC plan] ->
+/// `codegen/x64_full`), emitting structured `opt.fallback_ledger` telemetry on fallback or failing closed
+/// under `opts.verified_only`.
+compile_verified_workspace_to_elf64(
+    sources: Map(Utf8String, Utf8String),
+    entry_name: Utf8String,
+    opts: VerifiedPipelineOpts,
+) -> #ok(VerifiedWireResult) | #err(VerifiedWireError) = compile_verified_workspace_to_elf64_with_fallback(
+    sources,
+    entry_name,
+    opts,
+    fallback_via_s0_elf64,
+    "s0_eval_fallback",
+);

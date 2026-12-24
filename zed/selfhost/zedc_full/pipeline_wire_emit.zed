@@ -1,0 +1,273 @@
+//! Verified ZIR validation, `@cryptosafe` policy enforcement, `stage` -> `opt` -> `verify` (tiny-TCB + RC
+//! plan), and `x64_full` ELF64 `.o` emission core for `zedc_full.pipeline_wire` (`PortCaps = []`).
+
+import codegen.pure_zed_bridge.{lower_zir_func_to_x64_bridge};
+import codegen.pure_zed_dispatch.{pure_zed_default_x64_mask};
+import codegen.s1_core.str_util.{fmt_int};
+import diag.text_util.{json_quote_str};
+import driver.middle_end.guard.{MiddleEndLevel, plan_and_verify_opt_rc};
+import driver.pure_zed_be.link.{validate_x64_elf64_header};
+import intern.interner.{StringInterner};
+import opt.fallback_ledger.collector.{ledger_empty, ledger_record};
+import opt.fallback_ledger.format.{format_opt_notes_text, format_opt_notes_v1_json};
+import opt.fallback_ledger.types.{FallbackCause, FallbackLedger, FallbackLoss, OptFallback};
+import zir.error_show.{zir_error_show};
+import zir.ir.{ZirModule};
+import zir.validate.{validate_module};
+import zedc_full.native_elf_x64.{NativeX64Unit, emit_x64_reloc_elf64, lower_x64_bridge_to_code};
+import zedc_full.native_zir_x64.{lower_zir_module_to_x64};
+import zedc_full.pipeline_opt_verify.{run_stage_opt_verify};
+
+/// Byte bounds and default fallback-ledger capacity for verified ELF64 emission.
+local WIRE_EMIT_K = { #u8Max -> 255, #defaultLedgerCap -> 64 };
+
+/// Options controlling the verified pipeline bridge and fallback telemetry reporting.
+struct VerifiedPipelineOpts {
+    verified_only: bool = false,
+    pipeline_report: bool = false,
+    json_report: bool = false,
+    opt_level: MiddleEndLevel = #meRelease,
+    ledger_cap: int = 64,
+}
+
+/// Exact compilation status distinguishing zero-fallback verified lowering from recorded fallback.
+type PipelineWireStatus = #verifiedOk | #fallbackReason(Utf8String);
+
+/// Fail-closed error taxonomy for `compile_verified_workspace_to_elf64` and `compile_verified_zir_to_elf64`.
+type VerifiedWireError = #errFrontend(Utf8String)
+    | #errZirVerify(Utf8String)
+    | #errCryptosafe(Utf8String)
+    | #errVerifiedOnlyRejected(Utf8String, FallbackLedger)
+    | #errBackend(Utf8String);
+
+/// Structured output of verified ELF64 compilation carrying object bytes, status, and fallback ledger.
+struct VerifiedWireResult {
+    elf_bytes: [int[0..=255]],
+    status: PipelineWireStatus,
+    ledger: FallbackLedger,
+    tcb_certs_verified: int,
+    elab_funcs: int,
+    inst_count: int,
+    cryptosafe_verified: bool,
+    pipeline_path: Utf8String,
+}
+
+/// Returns default [VerifiedPipelineOpts] (verified-first with structured fallback telemetry).
+verified_pipeline_opts_default() -> VerifiedPipelineOpts = VerifiedPipelineOpts(
+    verified_only: false,
+    pipeline_report: false,
+    json_report: false,
+    opt_level: #meRelease,
+    ledger_cap: WIRE_EMIT_K[#defaultLedgerCap],
+);
+
+/// Returns strict `--verified-only` [VerifiedPipelineOpts] (fail-closed, zero fallback).
+verified_pipeline_opts_strict() -> VerifiedPipelineOpts = VerifiedPipelineOpts(
+    verified_only: true,
+    pipeline_report: false,
+    json_report: false,
+    opt_level: #meRelease,
+    ledger_cap: WIRE_EMIT_K[#defaultLedgerCap],
+);
+
+/// Records one structured [OptFallback] entry into a fresh [FallbackLedger] of capacity [cap].
+record_wire_fallback(cap: int, func: Utf8String, loss: FallbackLoss, reason: Utf8String) -> FallbackLedger {
+    entry = OptFallback(
+        func:,
+        span_start: 0,
+        span_end: 0,
+        loss:,
+        cause: FallbackCause(pass: "pipeline_wire", reason:),
+    );
+    ledger_record(ledger_empty(cap), entry)
+}
+
+/// Converts a verified `[int[0..=255]]` payload into `[int]` for generic binary writers.
+u8_bytes_to_ints(bs: [int[0..=255]]) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < bs.len;
+    out*.push(bs[i]);
+}.out;
+
+/// Validates ELF64 header invariants and narrows `[int]` bytes to `[int[0..=255]]` fail-closed.
+checked_elf64_u8_bytes(raw: [int]) -> #ok([int[0..=255]]) | #err(VerifiedWireError) {
+    match validate_x64_elf64_header(raw) {
+        #err(msg) -> #err(#errBackend("ELF64 header verification failed: " ++ msg)),
+        #ok -> {
+            st = loop i {
+                initial .out: [int[0..=255]] = [];
+                initial .bad = false;
+                while i < raw.len && !bad;
+                b = raw[i];
+                if b >= 0 && b <= WIRE_EMIT_K[#u8Max] {
+                    out*.push(b);
+                } else {
+                    bad' = true;
+                };
+            };
+            if st.bad { #err(#errBackend("ELF64 emitter produced out-of-range byte")) } else { #ok(st.out) }
+        },
+    }
+}
+
+/// Formats a [VerifiedWireError] into a concise stage-tagged diagnostic message.
+format_verified_wire_error(err: VerifiedWireError) -> Utf8String = match err {
+    #errFrontend(msg) -> "frontend error: " ++ msg,
+    #errZirVerify(msg) -> "zir verify error: " ++ msg,
+    #errCryptosafe(msg) -> "cryptosafe error: " ++ msg,
+    #errVerifiedOnlyRejected(reason, ledger) -> "verified-only rejected fallback ("
+        ++ reason
+        ++ ")\n"
+        ++ format_opt_notes_text(ledger),
+    #errBackend(msg) -> "backend error: " ++ msg,
+};
+
+/// Renders a [VerifiedWireResult] as human-readable text or deterministic RFC-8259 JSON
+/// (`--pipeline-report`).
+render_pipeline_report(res: VerifiedWireResult, json_mode: bool) -> Utf8String {
+    (status_tag, reason_s) = match res.status {
+        #verifiedOk -> ("verified_ok", ""),
+        #fallbackReason(r) -> ("fallback_reason", r),
+    };
+    cs_str = if res.cryptosafe_verified then "true" else "false";
+    if json_mode {
+        "{\"schema\":\"zedc_full.pipeline_report.v1\",\"status\":"
+            ++ json_quote_str(status_tag)
+            ++ ",\"reason\":"
+            ++ json_quote_str(reason_s)
+            ++ ",\"pipeline_path\":"
+            ++ json_quote_str(res.pipeline_path)
+            ++ ",\"elf_bytes\":"
+            ++ fmt_int(res.elf_bytes.len)
+            ++ ",\"elab_funcs\":"
+            ++ fmt_int(res.elab_funcs)
+            ++ ",\"inst_count\":"
+            ++ fmt_int(res.inst_count)
+            ++ ",\"tcb_certs_verified\":"
+            ++ fmt_int(res.tcb_certs_verified)
+            ++ ",\"cryptosafe_verified\":"
+            ++ cs_str
+            ++ ",\"fallback_ledger\":"
+            ++ format_opt_notes_v1_json(res.ledger)
+            ++ "}\n"
+    } else {
+        reason_part = if reason_s.byte_len > 0 then " reason=" ++ reason_s else "";
+        "pipeline-report: status="
+            ++ status_tag
+            ++ reason_part
+            ++ " path="
+            ++ res.pipeline_path
+            ++ " bytes="
+            ++ fmt_int(res.elf_bytes.len)
+            ++ " funcs="
+            ++ fmt_int(res.elab_funcs)
+            ++ " certs="
+            ++ fmt_int(res.tcb_certs_verified)
+            ++ " cryptosafe="
+            ++ cs_str
+            ++ "\n"
+            ++ format_opt_notes_text(res.ledger)
+            ++ "\n"
+    }
+}
+
+/// Verifies every `@cryptosafe` function in [m] lowers cleanly under constant-time `x64_full` rules.
+verify_cryptosafe_funcs(m: ZirModule) -> #ok(bool) | #err(VerifiedWireError) {
+    if m.cryptosafe_funcs.len == 0 { #ok(false) } else {
+        mask = pure_zed_default_x64_mask();
+        st = loop i {
+            initial .err = "";
+            while i < m.cryptosafe_funcs.len && err == "";
+            cfid = m.cryptosafe_funcs[i];
+            err' = match lower_zir_func_to_x64_bridge(m, cfid, mask, true) {
+                #ok(_) -> err,
+                #err(msg) -> "cryptosafe function FuncId("
+                    ++ fmt_int(cfid)
+                    ++ ") failed constant-time x64 lowering: "
+                    ++ msg,
+            };
+        };
+        if st.err != "" { #err(#errCryptosafe(st.err)) } else { #ok(true) }
+    }
+}
+
+/// Lowers verified [opt_mod] with entry [fid] to a `NativeX64Unit` via `x64_full` bridge or multi-fn lowerer.
+emit_verified_x64_unit(opt_mod: ZirModule, fid: int, optimize: bool) -> #ok(NativeX64Unit)
+    | #err(Utf8String) {
+    is_cs = opt_mod.cryptosafe_funcs.len > 0;
+    if opt_mod.funcs.len == 1 {
+        match lower_zir_func_to_x64_bridge(opt_mod, fid, pure_zed_default_x64_mask(), is_cs) {
+            #ok(irf) -> {
+                (code, cnt) = lower_x64_bridge_to_code(irf, optimize);
+                #ok(NativeX64Unit(code:, rodata: [], ret_kind: #retInt, inst_count: cnt))
+            },
+            #err(msg) -> if is_cs { #err(msg) } else { lower_zir_module_to_x64(opt_mod, fid) },
+        }
+    } else if is_cs {
+        // Multi-function `@cryptosafe` modules must pass constant-time verification without branching
+        // fallbacks.
+        match lower_zir_func_to_x64_bridge(opt_mod, fid, pure_zed_default_x64_mask(), true) {
+            #ok(irf) -> {
+                (code, cnt) = lower_x64_bridge_to_code(irf, optimize);
+                #ok(NativeX64Unit(code:, rodata: [], ret_kind: #retInt, inst_count: cnt))
+            },
+            #err(msg) -> #err(msg),
+        }
+    } else { lower_zir_module_to_x64(opt_mod, fid) }
+}
+
+/// Emits ELF64 `.o` bytes from post-opt verified [opt_mod] and packages a [VerifiedWireResult].
+local finalize_verified_zir(
+    opt_mod: ZirModule,
+    certs_ok: int,
+    cs_ok: bool,
+    opts: VerifiedPipelineOpts,
+) -> #ok(VerifiedWireResult) | #err(VerifiedWireError) = match opt_mod.entry {
+    #none -> #err(#errZirVerify("verified ZIR module has no `main` entry function")),
+    #some(fid) -> match emit_verified_x64_unit(opt_mod, fid, opts.opt_level is #meRelease) {
+        #err(msg) -> if cs_ok {
+            #err(#errCryptosafe("x64_full cannot lower @cryptosafe entry: " ++ msg))
+        } else {
+            reason = "x64_full_lowering_unsupported: " ++ msg;
+            leg = record_wire_fallback(opts.ledger_cap, "main", #plainFrame, reason);
+            #err(#errVerifiedOnlyRejected(reason, leg))
+        },
+        #ok(unit) -> match checked_elf64_u8_bytes(emit_x64_reloc_elf64(unit)) {
+            #err(e) -> #err(e),
+            #ok(elf_bytes) -> #ok(
+                VerifiedWireResult(
+                    elf_bytes:,
+                    status: #verifiedOk,
+                    ledger: ledger_empty(opts.ledger_cap),
+                    tcb_certs_verified: certs_ok,
+                    elab_funcs: opt_mod.funcs.len,
+                    inst_count: unit.inst_count,
+                    cryptosafe_verified: cs_ok,
+                    pipeline_path: "verified_x64_full",
+                ),
+            ),
+        },
+    },
+};
+
+/// Runs pre-opt `validate_module` -> `stage`/`opt`/`verify` -> post-opt `validate_module` + RC plan ->
+/// `@cryptosafe` check -> `x64_full` ELF64 `.o` emission on [zir_mod], failing closed on any ZIR defect.
+compile_verified_zir_to_elf64(zir_mod: ZirModule, it: StringInterner, opts: VerifiedPipelineOpts) -> #ok(
+    VerifiedWireResult,
+)
+    | #err(VerifiedWireError) = match validate_module(zir_mod) {
+    #err(ze) -> #err(#errZirVerify("pre-opt ZIR validation failed: " ++ zir_error_show(ze))),
+    #ok -> match run_stage_opt_verify(zir_mod, it, opts.opt_level) {
+        #err(msg) -> #err(#errZirVerify("stage/opt/verify failed: " ++ msg)),
+        #ok((opt_mod, _rc, _it2, ov_tel)) -> match validate_module(opt_mod) {
+            #err(ze) -> #err(#errZirVerify("post-opt ZIR validation failed: " ++ zir_error_show(ze))),
+            #ok -> match plan_and_verify_opt_rc(opt_mod) {
+                #err(_) -> #err(#errZirVerify("post-opt Perceus RC plan verification failed")),
+                #ok(_) -> match verify_cryptosafe_funcs(opt_mod) {
+                    #err(e) -> #err(e),
+                    #ok(cs_ok) -> finalize_verified_zir(opt_mod, ov_tel.tcb_certs_verified, cs_ok, opts),
+                },
+            },
+        },
+    },
+};
