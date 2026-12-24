@@ -1,0 +1,490 @@
+//! Pure-Zed (`PortCaps = []`) scan-resistant S3-FIFO bounded cache (`zed/lib/collections/s3_fifo_cache.zed`).
+//!
+//! Implements the S3-FIFO eviction algorithm (Small ~10% FIFO queue `S`, Main ~90% FIFO queue `M` with a
+//! saturating 2-bit frequency counter `0..3`, and Ghost FIFO queue `G` for one-hit-wonder filtering and
+//! rescued promotion directly to `M`). All queues use flat arena integer indices with intrusive freelists and
+//! `Map(int, int)` lookups: zero reference cycles, `O(1)` amortized lookup/insert/evict/remove, and Perceus
+//! `rc == 1` in-place array updates with zero leaks.
+
+/// Sentinel arena index for absent queue links and empty freelist endpoints.
+S3_NONE = -1;
+
+/// Maximum 2-bit saturating frequency counter value (`0..3`) tracked per live entry.
+S3_MAX_FREQ = 3;
+
+/// Queue membership tag for a detached or recycled slot.
+S3_Q_FREE = 0;
+
+/// Queue membership tag for a live entry currently residing in the Small FIFO queue (`S`).
+S3_Q_SMALL = 1;
+
+/// Queue membership tag for a live entry currently residing in the Main FIFO queue (`M`).
+S3_Q_MAIN = 2;
+
+/// Fail-closed lookup error returned when a key is absent from an [S3FifoCache].
+type S3FifoErr = #notFound;
+
+/// Snapshot of queue capacities, live lengths, and hit/eviction/promotion counters for an [S3FifoCache].
+struct S3FifoStats {
+    cap: int,
+    s_cap: int,
+    m_cap: int,
+    g_cap: int,
+    s_len: int,
+    m_len: int,
+    g_len: int,
+    hits: int,
+    misses: int,
+    evictions: int,
+    promotions: int,
+    ghost_hits: int,
+}
+
+/// Fixed-capacity `O(1)` scan-resistant S3-FIFO cache mapping `int -> int` over flat zero-cycle arenas.
+struct S3FifoCache {
+    cap: int,
+    s_cap: int,
+    m_cap: int,
+    s_head: int,
+    s_tail: int,
+    s_len: int,
+    m_head: int,
+    m_tail: int,
+    m_len: int,
+    free_head: int,
+    hits: int,
+    misses: int,
+    evictions: int,
+    promotions: int,
+    ghost_hits: int,
+    index: Map(int, int),
+    keys: [int],
+    vals: [int],
+    freq: [int],
+    queue_id: [int],
+    prev: [int],
+    next: [int],
+    g_head: int,
+    g_tail: int,
+    g_len: int,
+    g_free: int,
+    g_index: Map(int, int),
+    g_keys: [int],
+    g_prev: [int],
+    g_next: [int],
+}
+
+local get_int(arr: [int], i: int, fb: int) -> int = if i >= 0 && i < arr.len { arr[i] } else { fb };
+
+local set_int(arr: [int], i: int, v: int) -> [int] = if i >= 0 && i < arr.len { arr.set(i, v) } else { arr };
+
+local unlink_live(c: S3FifoCache, sl: int, is_small: bool) -> S3FifoCache {
+    p = get_int(c.prev, sl, S3_NONE);
+    nx = get_int(c.next, sl, S3_NONE);
+    next1 = if p != S3_NONE { set_int(c.next, p, nx) } else { c.next };
+    prev1 = if nx != S3_NONE { set_int(c.prev, nx, p) } else { c.prev };
+    c1 = c with { prev = set_int(prev1, sl, S3_NONE), next = set_int(next1, sl, S3_NONE) };
+    if is_small {
+        c1 with {
+            s_head = if p == S3_NONE { nx } else { c1.s_head },
+            s_tail = if nx == S3_NONE { p } else { c1.s_tail },
+            s_len = c1.s_len - 1,
+        }
+    } else {
+        c1 with {
+            m_head = if p == S3_NONE { nx } else { c1.m_head },
+            m_tail = if nx == S3_NONE { p } else { c1.m_tail },
+            m_len = c1.m_len - 1,
+        }
+    }
+}
+
+local push_live_head(c: S3FifoCache, sl: int, is_small: bool) -> S3FifoCache {
+    oh = if is_small { c.s_head } else { c.m_head };
+    prev1 = if oh != S3_NONE { set_int(c.prev, oh, sl) } else { c.prev };
+    qid = if is_small { S3_Q_SMALL } else { S3_Q_MAIN };
+    c1 = c with {
+        prev = set_int(prev1, sl, S3_NONE),
+        next = set_int(c.next, sl, oh),
+        queue_id = set_int(c.queue_id, sl, qid),
+    };
+    if is_small {
+        c1 with {
+            s_head = sl,
+            s_tail = if c1.s_tail == S3_NONE { sl } else { c1.s_tail },
+            s_len = c1.s_len + 1,
+        }
+    } else {
+        c1 with {
+            m_head = sl,
+            m_tail = if c1.m_tail == S3_NONE { sl } else { c1.m_tail },
+            m_len = c1.m_len + 1,
+        }
+    }
+}
+
+local free_slot(c: S3FifoCache, sl: int) -> S3FifoCache {
+    k = get_int(c.keys, sl, 0);
+    c with {
+        index = c.index.remove(k),
+        freq = set_int(c.freq, sl, 0),
+        queue_id = set_int(c.queue_id, sl, S3_Q_FREE),
+        prev = set_int(c.prev, sl, S3_NONE),
+        next = set_int(c.next, sl, c.free_head),
+        free_head = sl,
+    }
+}
+
+local alloc_slot(c: S3FifoCache, k: int, v: int, qid: int) -> (S3FifoCache, int) {
+    if c.free_head != S3_NONE {
+        sl = c.free_head;
+        next_free = get_int(c.next, sl, S3_NONE);
+        c1 = c with {
+            free_head = next_free,
+            index = c.index.set(k, sl),
+            keys = set_int(c.keys, sl, k),
+            vals = set_int(c.vals, sl, v),
+            freq = set_int(c.freq, sl, 0),
+            queue_id = set_int(c.queue_id, sl, qid),
+        };
+        (c1, sl)
+    } else {
+        sl = c.keys.len;
+        c1 = c with {
+            index = c.index.set(k, sl),
+            keys = c.keys.push(k),
+            vals = c.vals.push(v),
+            freq = c.freq.push(0),
+            queue_id = c.queue_id.push(qid),
+            prev = c.prev.push(S3_NONE),
+            next = c.next.push(S3_NONE),
+        };
+        (c1, sl)
+    }
+}
+
+local ghost_unlink(c: S3FifoCache, gs: int) -> S3FifoCache {
+    p = get_int(c.g_prev, gs, S3_NONE);
+    nx = get_int(c.g_next, gs, S3_NONE);
+    next1 = if p != S3_NONE { set_int(c.g_next, p, nx) } else { c.g_next };
+    prev1 = if nx != S3_NONE { set_int(c.g_prev, nx, p) } else { c.g_prev };
+    c with {
+        g_prev = set_int(prev1, gs, S3_NONE),
+        g_next = set_int(next1, gs, S3_NONE),
+        g_head = if p == S3_NONE { nx } else { c.g_head },
+        g_tail = if nx == S3_NONE { p } else { c.g_tail },
+        g_len = c.g_len - 1,
+    }
+}
+
+local ghost_push_head(c: S3FifoCache, gs: int) -> S3FifoCache {
+    oh = c.g_head;
+    prev1 = if oh != S3_NONE { set_int(c.g_prev, oh, gs) } else { c.g_prev };
+    c with {
+        g_prev = set_int(prev1, gs, S3_NONE),
+        g_next = set_int(c.g_next, gs, oh),
+        g_head = gs,
+        g_tail = if c.g_tail == S3_NONE { gs } else { c.g_tail },
+        g_len = c.g_len + 1,
+    }
+}
+
+local ghost_remove(c: S3FifoCache, k: int) -> S3FifoCache {
+    match c.g_index.get(k) {
+        #notFound -> c,
+        gs -> {
+            c1 = ghost_unlink(c, gs);
+            c1 with {
+                g_index = c1.g_index.remove(k),
+                g_next = set_int(c1.g_next, gs, c1.g_free),
+                g_free = gs,
+            }
+        },
+    }
+}
+
+local ghost_push(c: S3FifoCache, k: int) -> S3FifoCache {
+    if c.m_cap <= 0 || c.g_index.contains(k) { c } else if c.g_len >= c.m_cap {
+        gs = c.g_tail;
+        old_k = get_int(c.g_keys, gs, 0);
+        c1 = ghost_unlink(c, gs);
+        c2 = c1 with { g_index = c1.g_index.remove(old_k).set(k, gs), g_keys = set_int(c1.g_keys, gs, k) };
+        ghost_push_head(c2, gs)
+    } else if c.g_free != S3_NONE {
+        gs = c.g_free;
+        nf = get_int(c.g_next, gs, S3_NONE);
+        c1 = c with { g_free = nf, g_index = c.g_index.set(k, gs), g_keys = set_int(c.g_keys, gs, k) };
+        ghost_push_head(c1, gs)
+    } else {
+        gs = c.g_keys.len;
+        c1 = c with {
+            g_index = c.g_index.set(k, gs),
+            g_keys = c.g_keys.push(k),
+            g_prev = c.g_prev.push(S3_NONE),
+            g_next = c.g_next.push(S3_NONE),
+        };
+        ghost_push_head(c1, gs)
+    }
+}
+
+local evict_m(c0: S3FifoCache) -> S3FifoCache = loop _step {
+    initial .c = c0;
+    initial .done = false;
+    while !done && c.m_len > 0;
+    sl = c.m_tail;
+    f = get_int(c.freq, sl, 0);
+    c1 = unlink_live(c, sl, false);
+    if f > 0 {
+        c' = push_live_head(c1 with { freq = set_int(c1.freq, sl, f - 1) }, sl, false);
+        done' = false;
+    } else {
+        c2 = free_slot(c1, sl);
+        c' = c2 with { evictions = c2.evictions + 1 };
+        done' = true;
+    };
+}.c;
+
+local evict_s(c0: S3FifoCache) -> S3FifoCache = loop _step {
+    initial .c = c0;
+    initial .done = false;
+    while !done && c.s_len > 0;
+    sl = c.s_tail;
+    f = get_int(c.freq, sl, 0);
+    c1 = unlink_live(c, sl, true);
+    if f > 0 && c1.m_cap > 0 {
+        need_m = c1.m_len >= c1.m_cap;
+        c2 = if need_m { evict_m(c1) } else { c1 };
+        c3 = push_live_head(
+            c2 with { freq = set_int(c2.freq, sl, 0), promotions = c2.promotions + 1 },
+            sl,
+            false,
+        );
+        c' = c3;
+        done' = need_m;
+    } else {
+        k = get_int(c1.keys, sl, 0);
+        c2 = free_slot(c1, sl);
+        c' = ghost_push(c2 with { evictions = c2.evictions + 1 }, k);
+        done' = true;
+    };
+}.c;
+
+/// Creates an empty [S3FifoCache] with fixed capacity [cap] (Small ~10%, Main ~90%, Ghost = Main).
+///
+/// ## Params
+/// - [cap]: Maximum number of live entries (`< 0` clamps to `0`).
+///
+/// ## Returns
+/// An empty [S3FifoCache] with zero pre-allocated heap cycles.
+s3_new(cap: int) -> S3FifoCache {
+    clamped = if cap < 0 { 0 } else { cap };
+    s_cap = if clamped <= 1 { 0 } else {
+        tenth = clamped / 10;
+        if tenth < 1 { 1 } else { tenth }
+    };
+    m_cap = clamped - s_cap;
+    S3FifoCache(
+        cap: clamped,
+        s_cap:,
+        m_cap:,
+        s_head: S3_NONE,
+        s_tail: S3_NONE,
+        s_len: 0,
+        m_head: S3_NONE,
+        m_tail: S3_NONE,
+        m_len: 0,
+        free_head: S3_NONE,
+        hits: 0,
+        misses: 0,
+        evictions: 0,
+        promotions: 0,
+        ghost_hits: 0,
+        index: Map(),
+        keys: [],
+        vals: [],
+        freq: [],
+        queue_id: [],
+        prev: [],
+        next: [],
+        g_head: S3_NONE,
+        g_tail: S3_NONE,
+        g_len: 0,
+        g_free: S3_NONE,
+        g_index: Map(),
+        g_keys: [],
+        g_prev: [],
+        g_next: [],
+    )
+}
+
+/// Returns the fixed maximum live capacity of [c].
+///
+/// ## Params
+/// - [c]: Cache to inspect.
+///
+/// ## Returns
+/// Non-negative total live entry capacity.
+s3_cap(c: S3FifoCache) -> int = c.cap;
+
+/// Returns the total number of live entries (`S + M`) currently stored in [c].
+///
+/// ## Params
+/// - [c]: Cache to inspect.
+///
+/// ## Returns
+/// Live entry count `0 <= len <= cap`.
+s3_len(c: S3FifoCache) -> int = c.s_len + c.m_len;
+
+/// Returns a full telemetry snapshot ([S3FifoStats]) of queue sizes and counters in [c].
+///
+/// ## Params
+/// - [c]: Cache to inspect.
+///
+/// ## Returns
+/// [S3FifoStats] containing capacities, queue lengths, hits, misses, evictions, promotions, and ghost hits.
+s3_stats(c: S3FifoCache) -> S3FifoStats = S3FifoStats(
+    cap: c.cap,
+    s_cap: c.s_cap,
+    m_cap: c.m_cap,
+    g_cap: c.m_cap,
+    s_len: c.s_len,
+    m_len: c.m_len,
+    g_len: c.g_len,
+    hits: c.hits,
+    misses: c.misses,
+    evictions: c.evictions,
+    promotions: c.promotions,
+    ghost_hits: c.ghost_hits,
+);
+
+/// Returns `true` iff [k] is currently live in [c] without altering frequency counters or stats.
+///
+/// ## Params
+/// - [c]: Cache to inspect.
+/// - [k]: Integer key to test.
+///
+/// ## Returns
+/// `true` when [k] is present in `S` or `M`, otherwise `false`.
+s3_contains(c: S3FifoCache, k: int) -> bool = c.index.contains(k);
+
+/// Returns `true` iff [k] is currently tracked in the Ghost FIFO queue (`G`) of [c].
+///
+/// ## Params
+/// - [c]: Cache to inspect.
+/// - [k]: Integer key to test.
+///
+/// ## Returns
+/// `true` when [k] is present in `G`, otherwise `false`.
+s3_ghost_contains(c: S3FifoCache, k: int) -> bool = c.g_index.contains(k);
+
+/// Peeks the value for [k] in [c] without altering frequency counters or hit/miss stats.
+///
+/// ## Params
+/// - [c]: Cache to inspect.
+/// - [k]: Integer key to look up.
+///
+/// ## Returns
+/// Stored value for [k], or `#notFound` when absent.
+s3_peek(c: S3FifoCache, k: int) -> int | S3FifoErr = match c.index.get(k) {
+    #notFound -> #notFound,
+    sl -> get_int(c.vals, sl, 0),
+};
+
+/// Inspects the 2-bit frequency counter (`0..3`) for live key [k] in [c].
+///
+/// ## Params
+/// - [c]: Cache to inspect.
+/// - [k]: Integer key to query.
+///
+/// ## Returns
+/// Frequency value in `[0, 3]`, or `#notFound` when absent.
+s3_freq(c: S3FifoCache, k: int) -> int | S3FifoErr = match c.index.get(k) {
+    #notFound -> #notFound,
+    sl -> get_int(c.freq, sl, 0),
+};
+
+/// Returns which queue (`S3_Q_SMALL` or `S3_Q_MAIN`) holds live key [k] in [c].
+///
+/// ## Params
+/// - [c]: Cache to inspect.
+/// - [k]: Integer key to query.
+///
+/// ## Returns
+/// `S3_Q_SMALL` (`1`) or `S3_Q_MAIN` (`2`), or `#notFound` when absent.
+s3_queue_of(c: S3FifoCache, k: int) -> int | S3FifoErr = match c.index.get(k) {
+    #notFound -> #notFound,
+    sl -> get_int(c.queue_id, sl, S3_Q_FREE),
+};
+
+/// Looks up [k] in [c] in `O(1)`, saturating its 2-bit frequency counter at `3` on hit.
+///
+/// ## Params
+/// - [c]: Cache to query.
+/// - [k]: Integer key to look up.
+///
+/// ## Returns
+/// `(updated_cache, value | #notFound)` with hit/miss counters updated.
+s3_get(c: S3FifoCache, k: int) -> (S3FifoCache, int | S3FifoErr) {
+    match c.index.get(k) {
+        #notFound -> (c with { misses = c.misses + 1 }, #notFound),
+        sl -> {
+            v = get_int(c.vals, sl, 0);
+            f = get_int(c.freq, sl, 0);
+            f1 = if f < S3_MAX_FREQ { f + 1 } else { S3_MAX_FREQ };
+            (c with { freq = set_int(c.freq, sl, f1), hits = c.hits + 1 }, v)
+        },
+    }
+}
+
+/// Inserts or updates `(k -> v)` in [c] in `O(1)` amortized time using S3-FIFO eviction.
+///
+/// ## Params
+/// - [c]: Cache to update.
+/// - [k]: Integer key to insert or overwrite.
+/// - [v]: Integer value to associate with [k].
+///
+/// ## Returns
+/// Updated [S3FifoCache] (`cap == 0` is a no-op).
+s3_put(c: S3FifoCache, k: int, v: int) -> S3FifoCache {
+    if c.cap <= 0 { c } else {
+        match c.index.get(k) {
+            #notFound -> {
+                in_ghost = c.g_index.contains(k);
+                c0 = if in_ghost { ghost_remove(c, k) with { ghost_hits = c.ghost_hits + 1 } } else { c };
+                to_main = in_ghost || c0.s_cap == 0;
+                c1 = if c0.s_len + c0.m_len >= c0.cap {
+                    if to_main && c0.m_len >= c0.m_cap && c0.m_len > 0 { evict_m(c0) } else if c0.s_len
+                        >= c0.s_cap
+                        && c0.s_len > 0 { evict_s(c0) } else if c0.m_len > 0 { evict_m(c0) } else { c0 }
+                } else { c0 };
+                qid = if to_main { S3_Q_MAIN } else { S3_Q_SMALL };
+                (c2, sl) = alloc_slot(c1, k, v, qid);
+                push_live_head(c2, sl, !to_main)
+            },
+            sl -> {
+                f = get_int(c.freq, sl, 0);
+                f1 = if f < S3_MAX_FREQ { f + 1 } else { S3_MAX_FREQ };
+                c with { vals = set_int(c.vals, sl, v), freq = set_int(c.freq, sl, f1) }
+            },
+        }
+    }
+}
+
+/// Removes [k] from [c] if present in `O(1)`, recycling its arena slot onto the freelist.
+///
+/// ## Params
+/// - [c]: Cache to update.
+/// - [k]: Integer key to remove.
+///
+/// ## Returns
+/// `(updated_cache, removed)` where `removed` is `true` iff [k] was live.
+s3_remove(c: S3FifoCache, k: int) -> (S3FifoCache, bool) {
+    match c.index.get(k) {
+        #notFound -> (c, false),
+        sl -> {
+            qid = get_int(c.queue_id, sl, S3_Q_FREE);
+            c1 = unlink_live(c, sl, qid == S3_Q_SMALL);
+            (free_slot(c1, sl), true)
+        },
+    }
+}
