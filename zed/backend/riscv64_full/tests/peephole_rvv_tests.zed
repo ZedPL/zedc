@@ -1,0 +1,418 @@
+//! Native pure-Zed verification suite for `riscv64_full/peephole_rvv.zed` (`PortCaps = []`).
+//!
+//! Covers RV64GC+Zba encode/decode round-trips, `addi xD, xS, 0` nop/copy folding, `slli+add` ->
+//! `sh{1,2,3}add` Zba fusion, `lui+addi` materialization cleanup, branch-target barriers and displacement
+//! remapping, RVV 1.0 exact encodings & kernel emission, exact-SSA matching, and fail-closed negative
+//! controls (`@cryptosafe`, `#secret`, `strict_ieee`, missing RVV/Zba features, non-contiguous strides).
+
+import riscv64_full.peephole_rvv.{
+    RV_FEAT,
+    RV_IR_OP,
+    RV_VTYPE,
+    Rv64Inst,
+    Rv64Op,
+    Rv64PeepResult,
+    RvIrFunc,
+    RvvEmitErr,
+    RvvKernelImage,
+    RvvKernelKind,
+    RvvKernelMatch,
+    RvvRes,
+    ZbaFuseReject,
+    check_zba_fuse,
+    decode_rv64_word,
+    emit_rvv_f64_kernel,
+    enc_rv64,
+    enc_rvv_vfadd_vv,
+    enc_rvv_vfmacc,
+    enc_rvv_vfmul,
+    enc_rvv_vfred_vs,
+    enc_rvv_vle64,
+    enc_rvv_vse64,
+    enc_rvv_vsetvli,
+    gi,
+    is_rv64_nop,
+    match_exact_rvv_f64,
+    mk_rv64,
+    rv64_peephole_words,
+    rvv_stream_contains_fma,
+    rvv_stream_contains_ordered_red,
+    try_rvv_f64_vectorize,
+    verify_rvv_kernel_le32,
+};
+
+local inst_eq(a: Rv64Inst, b: Rv64Inst) -> bool = a.op == b.op
+    && a.rd == b.rd
+    && a.rs1 == b.rs1
+    && a.rs2 == b.rs2
+    && a.imm == b.imm;
+
+local ws_eq(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        ok' = gi(a, i, -1) == gi(b, i, -2);
+    }.ok;
+
+local res_is(r: RvvRes, exp: int) -> bool = match r { (w is int) -> w == exp, _ -> false };
+
+local res_err(r: RvvRes, exp: RvvEmitErr) -> bool = match r { (e is RvvEmitErr) -> e == exp, _ -> false };
+
+local zba_err(r: int | ZbaFuseReject, exp: ZbaFuseReject) -> bool = match r {
+    (e is ZbaFuseReject) -> e == exp,
+    _ -> false,
+};
+
+local test_rv64_codec() -> int {
+    cases = [
+        mk_rv64(#addi, 10, 11, 0, 42),
+        mk_rv64(#addi, 5, 6, 0, -2048),
+        mk_rv64(#addi, 7, 8, 0, 2047),
+        mk_rv64(#slli, 5, 10, 0, 3),
+        mk_rv64(#add, 12, 10, 11, 0),
+        mk_rv64(#sub, 12, 10, 11, 0),
+        mk_rv64(#sh1add, 10, 5, 11, 0),
+        mk_rv64(#sh2add, 10, 5, 11, 0),
+        mk_rv64(#sh3add, 10, 5, 11, 0),
+        mk_rv64(#lui, 9, 0, 0, 0x12345),
+        mk_rv64(#beq, 0, 10, 11, 16),
+        mk_rv64(#bne, 0, 12, 0, -24),
+        mk_rv64(#bge, 0, 0, 12, 32),
+    ];
+    rt_ok = loop i {
+        initial .ok = true;
+        while i < cases.len && ok;
+        ins = cases[i] else #outOfBounds -> mk_rv64(#other, 0, 0, 0, 0);
+        w = enc_rv64(ins);
+        ok' = w >= 0 && inst_eq(decode_rv64_word(w), ins);
+    }.ok;
+    sh_ok = enc_rv64(mk_rv64(#sh1add, 10, 5, 11, 0)) == 0x20B2A533
+        && enc_rv64(mk_rv64(#sh2add, 10, 5, 11, 0)) == 0x20B2C533
+        && enc_rv64(mk_rv64(#sh3add, 10, 5, 11, 0)) == 0x20B2E533;
+    bad_ok = enc_rv64(mk_rv64(#addi, 32, 0, 0, 0)) == -1
+        && enc_rv64(mk_rv64(#addi, 1, 0, 0, 2048)) == -1
+        && enc_rv64(mk_rv64(#addi, 1, 0, 0, -2049)) == -1
+        && enc_rv64(mk_rv64(#slli, 1, 2, 0, 64)) == -1
+        && enc_rv64(mk_rv64(#lui, 1, 0, 0, 1048576)) == -1
+        && enc_rv64(mk_rv64(#beq, 0, 1, 2, 3)) == -1
+        && decode_rv64_word(0x02057087).op == #other;
+    if rt_ok && sh_ok && bad_ok then 0 else 10
+}
+
+local test_peephole_nop_copy() -> int {
+    // Rule 1a: NOP elimination (addi xD, xD, 0; addi x0, xS, 0; lui x0, imm).
+    w_nop = [
+        enc_rv64(mk_rv64(#addi, 5, 5, 0, 0)),
+        enc_rv64(mk_rv64(#addi, 0, 10, 0, 0)),
+        enc_rv64(mk_rv64(#lui, 0, 0, 0, 0x77)),
+        enc_rv64(mk_rv64(#add, 10, 11, 12, 0)),
+    ];
+    r_nop = rv64_peephole_words(w_nop, true, false);
+    c1 = r_nop.stats.nop_elim == 3
+        && r_nop.words.len == 1
+        && is_rv64_nop(mk_rv64(#addi, 5, 5, 0, 0))
+        && !is_rv64_nop(mk_rv64(#addi, 5, 6, 0, 0));
+    // Rule 1b: copy folding (in-place addi, dead-temp ALU, and round-trip copy cancellation).
+    w_cp = [
+        enc_rv64(mk_rv64(#addi, 5, 10, 0, 0)),
+        enc_rv64(mk_rv64(#addi, 5, 5, 0, 16)),
+        enc_rv64(mk_rv64(#addi, 6, 11, 0, 0)),
+        enc_rv64(mk_rv64(#add, 12, 5, 6, 0)),
+        enc_rv64(mk_rv64(#addi, 6, 10, 0, 0)),
+        enc_rv64(mk_rv64(#addi, 10, 6, 0, 0)),
+        enc_rv64(mk_rv64(#addi, 6, 0, 0, 1)),
+    ];
+    r_cp = rv64_peephole_words(w_cp, true, false);
+    exp_cp = [
+        enc_rv64(mk_rv64(#addi, 5, 10, 0, 16)),
+        enc_rv64(mk_rv64(#add, 12, 5, 11, 0)),
+        enc_rv64(mk_rv64(#addi, 6, 0, 0, 1)),
+    ];
+    c2 = r_cp.stats.copy_fold == 3 && ws_eq(r_cp.words, exp_cp);
+    // Negative control: live temp copy must NOT fold.
+    w_live = [
+        enc_rv64(mk_rv64(#addi, 5, 10, 0, 0)),
+        enc_rv64(mk_rv64(#add, 12, 11, 5, 0)),
+        enc_rv64(mk_rv64(#add, 13, 5, 12, 0)),
+    ];
+    r_live = rv64_peephole_words(w_live, true, false);
+    c3 = r_live.stats.copy_fold == 0 && ws_eq(r_live.words, w_live);
+    if c1 && c2 && c3 then 0 else 20
+}
+
+local test_peephole_zba() -> int {
+    // Positive Zba fusion: sh1add, sh2add, sh3add (both operand orders, in-place and dead temp).
+    w = [
+        enc_rv64(mk_rv64(#slli, 5, 10, 0, 1)),
+        enc_rv64(mk_rv64(#add, 5, 11, 5, 0)),
+        enc_rv64(mk_rv64(#slli, 6, 10, 0, 2)),
+        enc_rv64(mk_rv64(#add, 6, 6, 11, 0)),
+        enc_rv64(mk_rv64(#slli, 7, 10, 0, 3)),
+        enc_rv64(mk_rv64(#add, 12, 11, 7, 0)),
+        enc_rv64(mk_rv64(#addi, 7, 0, 0, 0)),
+    ];
+    r = rv64_peephole_words(w, true, false);
+    exp = [
+        enc_rv64(mk_rv64(#sh1add, 5, 10, 11, 0)),
+        enc_rv64(mk_rv64(#sh2add, 6, 10, 11, 0)),
+        enc_rv64(mk_rv64(#sh3add, 12, 10, 11, 0)),
+        enc_rv64(mk_rv64(#addi, 7, 0, 0, 0)),
+    ];
+    c1 = r.stats.zba_fuse == 3 && ws_eq(r.words, exp);
+    // Negative controls on check_zba_fuse.
+    s3 = mk_rv64(#slli, 5, 10, 0, 3);
+    ad = mk_rv64(#add, 12, 11, 5, 0);
+    c2 = zba_err(check_zba_fuse(s3, ad, false, true), #zbaDisabled)
+        && zba_err(check_zba_fuse(mk_rv64(#addi, 5, 10, 0, 3), ad, true, true), #notShiftAdd)
+        && zba_err(check_zba_fuse(mk_rv64(#slli, 5, 10, 0, 4), ad, true, true), #invalidShift)
+        && zba_err(
+            check_zba_fuse(mk_rv64(#slli, 5, 10, 0, 3), mk_rv64(#add, 0, 11, 5, 0), true, true),
+            #zeroReg,
+        )
+        && zba_err(check_zba_fuse(s3, mk_rv64(#add, 5, 5, 5, 0), true, true), #duplicateTemp)
+        && zba_err(check_zba_fuse(s3, ad, true, false), #tempLive);
+    // Zba disabled in full pass leaves stream untouched.
+    r_off = rv64_peephole_words(w, false, false);
+    c3 = r_off.stats.zba_fuse == 0 && ws_eq(r_off.words, w);
+    if c1 && c2 && c3 then 0 else 30
+}
+
+local test_peephole_lui_branch() -> int {
+    // Rule 3: lui+addi materialization cleanup (zero upper, zero lower, dead x0 dest).
+    w_lui = [
+        enc_rv64(mk_rv64(#lui, 5, 0, 0, 0)),
+        enc_rv64(mk_rv64(#addi, 5, 5, 0, 42)),
+        enc_rv64(mk_rv64(#lui, 6, 0, 0, 0x123)),
+        enc_rv64(mk_rv64(#addi, 6, 6, 0, 0)),
+        enc_rv64(mk_rv64(#lui, 7, 0, 0, 0)),
+        enc_rv64(mk_rv64(#addi, 0, 7, 0, 9)),
+        enc_rv64(mk_rv64(#addi, 7, 0, 0, 1)),
+    ];
+    r_lui = rv64_peephole_words(w_lui, true, false);
+    exp_lui = [
+        enc_rv64(mk_rv64(#addi, 5, 0, 0, 42)),
+        enc_rv64(mk_rv64(#lui, 6, 0, 0, 0x123)),
+        enc_rv64(mk_rv64(#addi, 7, 0, 0, 1)),
+    ];
+    c1 = r_lui.stats.lui_cleanup == 3 && ws_eq(r_lui.words, exp_lui);
+    // Branch-target barrier: add at idx 2 is targeted by beq at idx 0 (+8), must NOT fuse.
+    w_bar = [
+        enc_rv64(mk_rv64(#beq, 0, 10, 0, 8)),
+        enc_rv64(mk_rv64(#slli, 5, 6, 0, 3)),
+        enc_rv64(mk_rv64(#add, 5, 11, 5, 0)),
+    ];
+    r_bar = rv64_peephole_words(w_bar, true, false);
+    c2 = r_bar.stats.zba_fuse == 0 && ws_eq(r_bar.words, w_bar);
+    // Branch displacement remapping (forward +16 -> +8, backward -16 -> -8).
+    w_br = [
+        enc_rv64(mk_rv64(#beq, 0, 10, 0, 16)),
+        enc_rv64(mk_rv64(#addi, 5, 5, 0, 0)),
+        enc_rv64(mk_rv64(#slli, 6, 7, 0, 3)),
+        enc_rv64(mk_rv64(#add, 6, 11, 6, 0)),
+        enc_rv64(mk_rv64(#addi, 10, 10, 0, 1)),
+        enc_rv64(mk_rv64(#bne, 0, 10, 12, -16)),
+    ];
+    r_br = rv64_peephole_words(w_br, true, false);
+    exp_br = [
+        enc_rv64(mk_rv64(#beq, 0, 10, 0, 8)),
+        enc_rv64(mk_rv64(#sh3add, 6, 7, 11, 0)),
+        enc_rv64(mk_rv64(#addi, 10, 10, 0, 1)),
+        enc_rv64(mk_rv64(#bne, 0, 10, 12, -8)),
+    ];
+    c3 = r_br.stats.nop_elim == 1 && r_br.stats.zba_fuse == 1 && ws_eq(r_br.words, exp_br);
+    if c1 && c2 && c3 then 0 else 40
+}
+
+local test_peephole_cryptosafe() -> int {
+    vle = 0x02057087;
+    w = [
+        enc_rv64(mk_rv64(#addi, 5, 5, 0, 0)),
+        vle,
+        enc_rv64(mk_rv64(#slli, 6, 7, 0, 3)),
+        enc_rv64(mk_rv64(#add, 6, 11, 6, 0)),
+    ];
+    r_cs = rv64_peephole_words(w, true, true);
+    c1 = r_cs.stats.skipped_cs
+        && r_cs.stats.nop_elim == 0
+        && r_cs.stats.zba_fuse == 0
+        && ws_eq(r_cs.words, w);
+    r_ok = rv64_peephole_words(w, true, false);
+    c2 = !r_ok.stats.skipped_cs
+        && r_ok.stats.nop_elim == 1
+        && r_ok.stats.zba_fuse == 1
+        && gi(r_ok.words, 0, 0) == vle;
+    if c1 && c2 then 0 else 50
+}
+
+local test_rvv_encoders() -> int {
+    c1 = res_is(enc_rvv_vsetvli(5, 12, RV_VTYPE[#e64m1TaMa]), 0x0D8672D7)
+        && res_is(enc_rvv_vle64(1, 10), 0x02057087)
+        && res_is(enc_rvv_vse64(2, 10), 0x02057127)
+        && res_is(enc_rvv_vfadd_vv(3, 2, 1), 0x022091D7)
+        && res_is(enc_rvv_vfmul(3, 2, 1, false), 0x922091D7)
+        && res_is(enc_rvv_vfmul(3, 1, 10, true), 0x921551D7)
+        && res_is(enc_rvv_vfmacc(0, 1, 2, false, false), 0xB2209057)
+        && res_is(enc_rvv_vfmacc(2, 10, 1, true, false), 0xB2155157)
+        && res_is(enc_rvv_vfred_vs(0, 0, 3, false), 0x06019057)
+        && res_is(enc_rvv_vfred_vs(0, 4, 0, true), 0x0E401057);
+    // Negative controls: strict_ieee forbids vfmacc.{vv,vf}, invalid reg/vtype rejected.
+    c2 = res_err(enc_rvv_vfmacc(0, 1, 2, false, true), #strictIeeeFmaForbidden)
+        && res_err(enc_rvv_vfmacc(2, 10, 1, true, true), #strictIeeeFmaForbidden)
+        && res_err(enc_rvv_vsetvli(32, 10, RV_VTYPE[#e64m1TaMa]), #invalidReg)
+        && res_err(enc_rvv_vsetvli(5, 10, 2048), #invalidVtype)
+        && res_err(enc_rvv_vle64(-1, 10), #invalidReg);
+    // Stream predicates.
+    c3 = rvv_stream_contains_fma([0x02057087, 0xB2209057])
+        && rvv_stream_contains_fma([0xB2155157])
+        && !rvv_stream_contains_fma([0x922091D7, 0x022091D7])
+        && rvv_stream_contains_ordered_red([0x0E401057])
+        && !rvv_stream_contains_ordered_red([0x06019057]);
+    if c1 && c2 && c3 then 0 else 60
+}
+
+local img_ok(
+    r: RvvKernelImage | RvvEmitErr,
+    k: RvvKernelKind,
+    fma: bool,
+    strict: bool,
+    ord: bool,
+) -> bool = match r {
+    (img is RvvKernelImage) -> img.kind == k
+        && img.uses_fma == fma
+        && img.strict == strict
+        && img.ord_red == ord
+        && img.words.len > 6
+        && verify_rvv_kernel_le32(img),
+    _ -> false,
+};
+
+local emit_err(r: RvvKernelImage | RvvEmitErr, exp: RvvEmitErr) -> bool = match r {
+    (e is RvvEmitErr) -> e == exp,
+    _ -> false,
+};
+
+local test_rvv_kernels() -> int {
+    f = RV_FEAT[#full];
+    c1 = img_ok(emit_rvv_f64_kernel(#dotF64, false, f, false), #dotF64, true, false, false)
+        && img_ok(emit_rvv_f64_kernel(#dotF64, true, f, false), #dotF64, false, true, true)
+        && img_ok(emit_rvv_f64_kernel(#axpyF64, false, f, false), #axpyF64, true, false, false)
+        && img_ok(emit_rvv_f64_kernel(#axpyF64, true, f, false), #axpyF64, false, true, false)
+        && img_ok(emit_rvv_f64_kernel(#mapAddF64, true, f, false), #mapAddF64, false, true, false)
+        && img_ok(emit_rvv_f64_kernel(#mapMulF64, false, f, false), #mapMulF64, false, false, false);
+    // Negative controls on kernel emitter: @cryptosafe and missing RVV 1.0 feature.
+    c2 = emit_err(emit_rvv_f64_kernel(#dotF64, false, f, true), #cryptosafeViolation)
+        && emit_err(emit_rvv_f64_kernel(#axpyF64, false, RV_FEAT[#rv64gc], false), #unsupportedFeature);
+    // Peephole composition on emitted RVV kernel preserves RVV words and length when Zba already used.
+    c3 = match emit_rvv_f64_kernel(#mapAddF64, true, f, false) {
+        (img is RvvKernelImage) -> ws_eq(rv64_peephole_words(img.words, true, false).words, img.words),
+        _ -> false,
+    };
+    if c1 && c2 && c3 then 0 else 70
+}
+
+// Helper to build a valid 4-block contiguous stride-8 SSA loop for the requested kernel kind.
+local mk_ssa_loop(kind: RvvKernelKind, sh: int, extra_op: int, sec: int, feats: int, cs: bool) -> RvIrFunc {
+    // 0: const 3 (or sh), 1: const 1, 2: iv (blk 1), 3: br_if (blk 1 -> 2, 3), 4: shl iv, sh (blk 2), 5: add
+    // baseA, off, 6: load A, 7: add baseB, off, 8: load B, 9: fp op1, 10: fp op2 or store, 11: add iv, 1, 12:
+    // jmp blk 1. For axpy, slot 13 is fparam (scalar alpha).
+    is_ax = kind == #axpyF64;
+    is_dot = kind == #dotF64;
+    op9 = if is_dot || is_ax then RV_IR_OP[#fmadd] else if kind
+        == #mapAddF64 then RV_IR_OP[#fadd] else RV_IR_OP[#fmul];
+    op10 = if is_dot then extra_op else RV_IR_OP[#store_off];
+    ops = [
+        RV_IR_OP[#const_i64],
+        RV_IR_OP[#const_i64],
+        RV_IR_OP[#block_param],
+        RV_IR_OP[#br_if],
+        RV_IR_OP[#shl],
+        RV_IR_OP[#add],
+        RV_IR_OP[#load_off],
+        RV_IR_OP[#add],
+        RV_IR_OP[#load_off],
+        op9,
+        op10,
+        RV_IR_OP[#add],
+        RV_IR_OP[#jmp],
+        if is_ax then RV_IR_OP[#fparam] else RV_IR_OP[#const_i64],
+    ];
+    blk = [0, 0, 1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 2, 0];
+    a0 = [0, 0, 0, 2, 2, 0, 5, 1, 7, 6, 7, 2, 1, 0];
+    a1 = [0, 0, 0, 2, 0, 4, 0, 4, 0, 8, 9, 1, 0, 0];
+    a2 = [0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    imm = [sh, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    is_secret = [0, 0, 0, 0, 0, 0, sec, 0, 0, 0, 0, 0, 0, 0];
+    RvIrFunc(num_blocks: 4, host_feats: feats, cryptosafe: cs, ops:, blk:, a0:, a1:, a2:, imm:, is_secret:)
+}
+
+local match_is(r: RvvKernelMatch | RvvEmitErr, k: RvvKernelKind) -> bool = match r {
+    (m is RvvKernelMatch) -> m.kind == k && m.stride_bytes == 8,
+    _ -> false,
+};
+
+local match_err(r: RvvKernelMatch | RvvEmitErr, e: RvvEmitErr) -> bool = match r {
+    (x is RvvEmitErr) -> x == e,
+    _ -> false,
+};
+
+local test_rvv_ssa_and_negatives() -> int {
+    f = RV_FEAT[#full];
+    fn_dot = mk_ssa_loop(#dotF64, 3, RV_IR_OP[#const_i64], 0, f, false);
+    fn_ax = mk_ssa_loop(#axpyF64, 3, RV_IR_OP[#const_i64], 0, f, false);
+    fn_add = mk_ssa_loop(#mapAddF64, 3, RV_IR_OP[#const_i64], 0, f, false);
+    fn_mul = mk_ssa_loop(#mapMulF64, 3, RV_IR_OP[#const_i64], 0, f, false);
+    c_pos = match_is(match_exact_rvv_f64(fn_dot, false), #dotF64)
+        && match_is(match_exact_rvv_f64(fn_ax, true), #axpyF64)
+        && match_is(match_exact_rvv_f64(fn_add, true), #mapAddF64)
+        && match_is(match_exact_rvv_f64(fn_mul, false), #mapMulF64)
+        && img_ok(try_rvv_f64_vectorize(fn_dot, false), #dotF64, true, false, false)
+        && img_ok(try_rvv_f64_vectorize(fn_dot, true), #dotF64, false, true, true)
+        && img_ok(try_rvv_f64_vectorize(fn_ax, false), #axpyF64, true, false, false)
+        && img_ok(try_rvv_f64_vectorize(fn_ax, true), #axpyF64, false, true, false);
+    // Negative controls (6 distinct fail-closed checks):
+    // 1. @cryptosafe function rejected.
+    fn_cs = mk_ssa_loop(#dotF64, 3, RV_IR_OP[#const_i64], 0, f, true);
+    // 2. #secret-tagged SSA value rejected.
+    fn_sec = mk_ssa_loop(#dotF64, 3, RV_IR_OP[#const_i64], 1, f, false);
+    // 3. Missing RVV 1.0 feature rejected.
+    fn_norvv = mk_ssa_loop(#dotF64, 3, RV_IR_OP[#const_i64], 0, RV_FEAT[#rv64gc], false);
+    // 4. Non-contiguous stride-16 (shl 4) rejected.
+    fn_str16 = mk_ssa_loop(#dotF64, 4, RV_IR_OP[#const_i64], 0, f, false);
+    // 5. Disqualifying sdiv op inside loop body rejected.
+    fn_sdiv = mk_ssa_loop(#dotF64, 3, RV_IR_OP[#sdiv], 0, f, false);
+    // 6. Wrong block count (3 instead of 4) rejected.
+    fn_b3 = RvIrFunc(
+        num_blocks: 3,
+        host_feats: f,
+        cryptosafe: false,
+        ops: fn_dot.ops,
+        blk: fn_dot.blk,
+        a0: fn_dot.a0,
+        a1: fn_dot.a1,
+        a2: fn_dot.a2,
+        imm: fn_dot.imm,
+        is_secret: fn_dot.is_secret,
+    );
+    c_neg = match_err(match_exact_rvv_f64(fn_cs, false), #cryptosafeViolation)
+        && emit_err(try_rvv_f64_vectorize(fn_sec, false), #cryptosafeViolation)
+        && match_err(match_exact_rvv_f64(fn_norvv, false), #unsupportedFeature)
+        && match_err(match_exact_rvv_f64(fn_str16, false), #noVectorizableLoop)
+        && match_err(match_exact_rvv_f64(fn_sdiv, false), #noVectorizableLoop)
+        && match_err(match_exact_rvv_f64(fn_b3, false), #noVectorizableLoop);
+    if c_pos && c_neg then 0 else 80
+}
+
+/// Entrypoint running all RV64GC+Zba peephole and RVV 1.0 tests (`0` = all pass).
+main() -> int {
+    r1 = test_rv64_codec();
+    r2 = test_peephole_nop_copy();
+    r3 = test_peephole_zba();
+    r4 = test_peephole_lui_branch();
+    r5 = test_peephole_cryptosafe();
+    r6 = test_rvv_encoders();
+    r7 = test_rvv_kernels();
+    r8 = test_rvv_ssa_and_negatives();
+    if r1 != 0 { r1 } else if r2 != 0 { r2 } else if r3 != 0 { r3 } else if r4 != 0 { r4 } else if r5 != 0 {
+        r5
+    } else if r6 != 0 { r6 } else if r7 != 0 { r7 } else { r8 }
+}
