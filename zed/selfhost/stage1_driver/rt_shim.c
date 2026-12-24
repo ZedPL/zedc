@@ -1864,7 +1864,8 @@ static int s1_val_cmp_depth(int64_t a, int64_t b, int depth) {
     if (ka == S1_KIND_BOX) {
         uint32_t na = s1_hdr_aux(ha), nb = s1_hdr_aux(hb);
         if (na != nb) return na < nb ? -1 : 1;
-        uint64_t mask = s1_hdr_hi48(ha);
+        uint64_t mask = s1_hdr_hi48(ha), mask_b = s1_hdr_hi48(hb);
+        if (mask != mask_b) return mask < mask_b ? -1 : 1;
         const int64_t *pa = (const int64_t *)(uintptr_t)a, *pb = (const int64_t *)(uintptr_t)b;
         for (uint32_t i = 0u; i < na; ++i) {
             int rc = i < 48u && (((mask >> i) & 1u) != 0u);
