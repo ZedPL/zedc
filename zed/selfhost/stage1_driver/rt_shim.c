@@ -2838,24 +2838,35 @@ int64_t s1_stdin_lines(void) {
 
 /* --- 6b. Exact Arbitrary-Precision Perceus-RC BigInt (Zero GC) --- */
 static inline S1BigInt *s1_bi_lookup(int64_t v) {
-    if (g_s1_bigint_active == 0) return NULL;
     uint64_t u = (uint64_t)v;
+    if (__builtin_expect(g_s1_bigint_active == 0, 1)) {
+        if (__builtin_expect(s1_rt_strict_on(), 0)
+            && (u & S1_BI_TAG_MASK) == S1_BI_TAG_VAL) {
+            uint32_t sl = (uint32_t)(u & S1_BI_SLOT_MAX);
+            if (sl != 0u && sl < g_bi_next_slot) {
+                s1_strict_trap("s1_bi_lookup", "dangling BigInt handle (use-after-free)", (uintptr_t)v, (uint64_t)sl);
+            }
+        }
+        return NULL;
+    }
     if ((u & S1_BI_TAG_MASK) != S1_BI_TAG_VAL) return NULL;
     uint32_t sl = (uint32_t)(u & S1_BI_SLOT_MAX);
     if (sl == 0u || (size_t)sl >= g_bi_slots_cap) return NULL;
-    return g_bi_slots[sl];
+    S1BigInt *bi = g_bi_slots[sl];
+    if (bi == NULL && __builtin_expect(s1_rt_strict_on(), 0) && sl < g_bi_next_slot) {
+        s1_strict_trap("s1_bi_lookup", "dangling BigInt handle (use-after-free)", (uintptr_t)v, (uint64_t)sl);
+    }
+    return bi;
 }
 
 static inline int s1_is_bi(int64_t w) { return s1_bi_lookup(w) != NULL; }
 
 void s1_int_dup(int64_t v) {
-    if (g_s1_bigint_active == 0) return;
     S1BigInt *bi = s1_bi_lookup(v);
     if (bi != NULL) s1_rc_dup((int64_t)(uintptr_t)bi);
 }
 
 void s1_int_drop(int64_t v) {
-    if (g_s1_bigint_active == 0) return;
     S1BigInt *bi = s1_bi_lookup(v);
     if (bi != NULL) s1_rc_drop((int64_t)(uintptr_t)bi);
 }
