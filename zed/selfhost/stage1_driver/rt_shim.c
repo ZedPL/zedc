@@ -7355,3 +7355,105 @@ int64_t s1_ad_grad_rat2(int64_t fn_ptr, int64_t x_rat, int64_t y_rat) {
     ws[1] = gy;
     return tup;
 }
+
+typedef int64_t (*S1CloFn6)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+
+static int64_t s1_compile_thunk1(int64_t env_ptr, int64_t d0, int64_t d1, int64_t d2, int64_t d3) {
+    const int64_t *env = (const int64_t *)(uintptr_t)env_ptr;
+    const int64_t *inner = (const int64_t *)(uintptr_t)env[0];
+    const int64_t *sbox = (const int64_t *)(uintptr_t)env[1];
+    S1CloFn6 fn = (S1CloFn6)(uintptr_t)inner[0];
+    int64_t inner_env = inner[1];
+    int64_t s0 = sbox[0];
+    int64_t smask = env[2];
+    if (inner_env != 0) s1_rc_dup(inner_env);
+    if ((smask & 1) != 0) s1_rc_dup(s0);
+    s1_rc_drop(env_ptr);
+    return fn(inner_env, s0, d0, d1, d2, d3);
+}
+
+static int64_t s1_compile_thunk2(int64_t env_ptr, int64_t d0, int64_t d1, int64_t d2) {
+    const int64_t *env = (const int64_t *)(uintptr_t)env_ptr;
+    const int64_t *inner = (const int64_t *)(uintptr_t)env[0];
+    const int64_t *sbox = (const int64_t *)(uintptr_t)env[1];
+    S1CloFn6 fn = (S1CloFn6)(uintptr_t)inner[0];
+    int64_t inner_env = inner[1];
+    int64_t s0 = sbox[0], s1 = sbox[1];
+    int64_t smask = env[2];
+    if (inner_env != 0) s1_rc_dup(inner_env);
+    if ((smask & 1) != 0) s1_rc_dup(s0);
+    if ((smask & 2) != 0) s1_rc_dup(s1);
+    s1_rc_drop(env_ptr);
+    return fn(inner_env, s0, s1, d0, d1, d2);
+}
+
+static int64_t s1_compile_thunk3(int64_t env_ptr, int64_t d0, int64_t d1) {
+    const int64_t *env = (const int64_t *)(uintptr_t)env_ptr;
+    const int64_t *inner = (const int64_t *)(uintptr_t)env[0];
+    const int64_t *sbox = (const int64_t *)(uintptr_t)env[1];
+    S1CloFn6 fn = (S1CloFn6)(uintptr_t)inner[0];
+    int64_t inner_env = inner[1];
+    int64_t s0 = sbox[0], s1 = sbox[1], s2 = sbox[2];
+    int64_t smask = env[2];
+    if (inner_env != 0) s1_rc_dup(inner_env);
+    if ((smask & 1) != 0) s1_rc_dup(s0);
+    if ((smask & 2) != 0) s1_rc_dup(s1);
+    if ((smask & 4) != 0) s1_rc_dup(s2);
+    s1_rc_drop(env_ptr);
+    return fn(inner_env, s0, s1, s2, d0, d1);
+}
+
+static int64_t s1_compile_thunk4(int64_t env_ptr, int64_t d0) {
+    const int64_t *env = (const int64_t *)(uintptr_t)env_ptr;
+    const int64_t *inner = (const int64_t *)(uintptr_t)env[0];
+    const int64_t *sbox = (const int64_t *)(uintptr_t)env[1];
+    S1CloFn6 fn = (S1CloFn6)(uintptr_t)inner[0];
+    int64_t inner_env = inner[1];
+    int64_t s0 = sbox[0], s1 = sbox[1], s2 = sbox[2], s3 = sbox[3];
+    int64_t smask = env[2];
+    if (inner_env != 0) s1_rc_dup(inner_env);
+    if ((smask & 1) != 0) s1_rc_dup(s0);
+    if ((smask & 2) != 0) s1_rc_dup(s1);
+    if ((smask & 4) != 0) s1_rc_dup(s2);
+    if ((smask & 8) != 0) s1_rc_dup(s3);
+    s1_rc_drop(env_ptr);
+    return fn(inner_env, s0, s1, s2, s3, d0);
+}
+
+static int64_t s1_compile_thunk5(int64_t env_ptr) {
+    const int64_t *env = (const int64_t *)(uintptr_t)env_ptr;
+    const int64_t *inner = (const int64_t *)(uintptr_t)env[0];
+    const int64_t *sbox = (const int64_t *)(uintptr_t)env[1];
+    S1CloFn6 fn = (S1CloFn6)(uintptr_t)inner[0];
+    int64_t inner_env = inner[1];
+    int64_t s0 = sbox[0], s1 = sbox[1], s2 = sbox[2], s3 = sbox[3], s4 = sbox[4];
+    int64_t smask = env[2];
+    if (inner_env != 0) s1_rc_dup(inner_env);
+    if ((smask & 1) != 0) s1_rc_dup(s0);
+    if ((smask & 2) != 0) s1_rc_dup(s1);
+    if ((smask & 4) != 0) s1_rc_dup(s2);
+    if ((smask & 8) != 0) s1_rc_dup(s3);
+    if ((smask & 16) != 0) s1_rc_dup(s4);
+    s1_rc_drop(env_ptr);
+    return fn(inner_env, s0, s1, s2, s3, s4);
+}
+
+int64_t s1_compile_partial(int64_t clo_ptr, int64_t static_box, int64_t n_static, int64_t static_rc_mask) {
+    if (n_static <= 0) {
+        s1_rc_dup(clo_ptr);
+        return clo_ptr;
+    }
+    s1_rc_dup(clo_ptr);
+    if (static_box != 0) s1_rc_dup(static_box);
+    int64_t env = s1_box_alloc(3, 3);
+    int64_t *ew = (int64_t *)(uintptr_t)env;
+    ew[0] = clo_ptr;
+    ew[1] = static_box;
+    ew[2] = static_rc_mask & 31;
+    void *tfn = (void *)s1_compile_thunk1;
+    if (n_static == 2) tfn = (void *)s1_compile_thunk2;
+    else if (n_static == 3) tfn = (void *)s1_compile_thunk3;
+    else if (n_static == 4) tfn = (void *)s1_compile_thunk4;
+    else if (n_static >= 5) tfn = (void *)s1_compile_thunk5;
+    return s1_box_pair_rc((int64_t)(uintptr_t)tfn, env, S1_PAIR_W1_RC);
+}
