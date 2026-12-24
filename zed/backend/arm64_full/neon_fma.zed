@@ -1,0 +1,487 @@
+//! Pure-Zed ARM64 (`arm64_full`) 128-bit NEON 2x`f64`/2x`i64` (`v0.2d..v31.2d`) and scalar `FMADD` encoders,
+//! direct `f64` FMA lowering, and intra-block FMA fusion / 2-wide loop vectorization planner
+//! (`fuse_arm64_fma_pairs`, `plan_neon_vector_loop`) (`PortCaps = []`).
+
+import consts.{A64_ENC, A64_OP, A64_REG};
+import encode.{encode_inst, mk_inst};
+import encode_ext.{bf, ok_r};
+import ir.{IrFunc, ir_op_is_call};
+import ir_consts.{IR_OP, VTY};
+import isa_tiers.{feat_fp, feat_neon, fill_i, gi, push_u32, read_u32_le, set_i, tier_has_features};
+import regalloc.{RegAllocResult};
+
+// --- 1. Opcodes, Encoding Tables, & Data Structures ---
+
+/// Bijective ARM64 NEON 2x`f64`/2x`i64` & scalar `FMADD` opcode IDs (`300..=316`).
+NEON_FMA_OP = {
+    #fadd_2d <-> 300,
+    #fsub_2d <-> 301,
+    #fmul_2d <-> 302,
+    #fdiv_2d <-> 303,
+    #fsqrt_2d <-> 304,
+    #fmla_2d <-> 305,
+    #fmadd_d <-> 306,
+    #ld1_2d <-> 307,
+    #ld1_2d_post <-> 308,
+    #st1_2d <-> 309,
+    #st1_2d_post <-> 310,
+    #ldr_q <-> 311,
+    #str_q <-> 312,
+    #dup_2d_d0 <-> 313,
+    #add_2d <-> 314,
+    #sub_2d <-> 315,
+    #eor_16b <-> 316,
+};
+
+/// Composite ARM64 ISA feature bitmask required for 128-bit NEON 2x`f64`/2x`i64` vectorization.
+NEON_FMA_MASK = bitOr(feat_fp(), feat_neon());
+
+/// Fixed ARMv8-A opcode base words and architectural limits.
+local NF = {
+    #fadd_2d -> 1314968576,
+    #fsub_2d -> 1323357184,
+    #fmul_2d -> 1851841536,
+    #fdiv_2d -> 1851849728,
+    #fsqrt_2d -> 1860302848,
+    #fmla_2d -> 1314966528,
+    #fmadd_d -> 524288000,
+    #ld1_2d -> 1279294464,
+    #ld1p -> 1289714688,
+    #st1_2d -> 1275100160,
+    #st1p -> 1285520384,
+    #ldr_q -> 1035993088,
+    #str_q -> 1031798784,
+    #dup_2d -> 1309148160,
+    #add_2d -> 1323336704,
+    #sub_2d -> 1860207616,
+    #eor_16b -> 1847598080,
+};
+
+struct NeonFmaInst { op: int, vd: int, vn: int, vm: int, va: int, uimm: int }
+
+type NeonFmaEncErr = #invalidReg | #unalignedOffset | #invalidOp | #unsupportedFeature | #cryptosafeViolation;
+
+type NeonLoopKind = #mapF64 | #reduceF64 | #fmaReduceF64 | #mapI64 | #reduceI64;
+
+type NeonPlanStatus = #vectorized
+    | #rejectedFeatures
+    | #rejectedCryptosafe
+    | #rejectedTripCount
+    | #rejectedStride
+    | #rejectedDependency
+    | #rejectedUnsupportedOp;
+
+struct NeonLoopDesc {
+    kind: NeonLoopKind,
+    elem_ty: int,
+    ir_ops: [int],
+    trip_count: int,
+    stride_elems: int,
+    has_loop_dep: bool,
+    host_features: int,
+    cryptosafe: bool,
+}
+
+struct NeonVectorPlan {
+    status: NeonPlanStatus,
+    vec_width: int,
+    vec_iters: int,
+    scalar_tail: int,
+    uses_fma: bool,
+    insts: [NeonFmaInst],
+}
+
+struct Arm64FmaFusionPlan {
+    skip_mul: [int],
+    fused_mul: [int],
+    fused_addend: [int],
+    fused_count: int,
+    rejected_cryptosafe: bool,
+}
+
+mk_neon_rrr(op: int, d: int, n: int, m: int) -> NeonFmaInst {
+    NeonFmaInst(op:, vd: d, vn: n, vm: m, va: 0, uimm: 0)
+}
+
+mk_neon_rr(op: int, d: int, n: int) -> NeonFmaInst = NeonFmaInst(op:, vd: d, vn: n, vm: 0, va: 0, uimm: 0);
+
+mk_neon_fmadd(d: int, n: int, m: int, a: int) -> NeonFmaInst {
+    NeonFmaInst(op: NEON_FMA_OP[#fmadd_d], vd: d, vn: n, vm: m, va: a, uimm: 0)
+}
+
+mk_neon_mem(op: int, t: int, n: int, u: int) -> NeonFmaInst {
+    NeonFmaInst(op:, vd: t, vn: n, vm: 0, va: 0, uimm: u)
+}
+
+// --- 2. ISA Feature Mask & `@cryptosafe` ARMv8.4-DIT Predicates ---
+
+neon_fma_req_features(op: int) -> int = if op == NEON_FMA_OP[#fmadd_d] { feat_fp() } else if op
+    >= NEON_FMA_OP[#fadd_2d]
+    && op <= NEON_FMA_OP[#eor_16b] { NEON_FMA_MASK } else { -1 };
+
+neon_fma_is_dit_safe(op: int) -> bool = op >= NEON_FMA_OP[#ld1_2d] && op <= NEON_FMA_OP[#eor_16b];
+
+// --- 3. Exact 32-Bit ARMv8-A Instruction Word Encoders ---
+
+local p3(b: int, d: int, n: int, m: int) -> int | #invalidReg = if !ok_r(d) || !ok_r(n) || !ok_r(m) {
+    #invalidReg
+} else { bitOr(b, bitOr(bf(m, 16, 5), bitOr(bf(n, 5, 5), d))) };
+
+local p2(b: int, d: int, n: int) -> int | #invalidReg = if !ok_r(d) || !ok_r(n) { #invalidReg } else {
+    bitOr(b, bitOr(bf(n, 5, 5), d))
+};
+
+local pq(b: int, t: int, n: int, u: int) -> int | #invalidReg | #unalignedOffset = if !ok_r(t) || !ok_r(n) {
+    #invalidReg
+} else if u < 0 || u > 65520 || u mod 16 != 0 { #unalignedOffset } else {
+    bitOr(b, bitOr(bf(u div 16, 10, 12), bitOr(bf(n, 5, 5), t)))
+};
+
+enc_fadd_2d(vd: int, vn: int, vm: int) -> int | #invalidReg = p3(NF[#fadd_2d], vd, vn, vm);
+
+enc_fsub_2d(vd: int, vn: int, vm: int) -> int | #invalidReg = p3(NF[#fsub_2d], vd, vn, vm);
+
+enc_fmul_2d(vd: int, vn: int, vm: int) -> int | #invalidReg = p3(NF[#fmul_2d], vd, vn, vm);
+
+enc_fdiv_2d(vd: int, vn: int, vm: int) -> int | #invalidReg = p3(NF[#fdiv_2d], vd, vn, vm);
+
+enc_fsqrt_2d(vd: int, vn: int) -> int | #invalidReg = p2(NF[#fsqrt_2d], vd, vn);
+
+enc_fmla_2d(vd: int, vn: int, vm: int) -> int | #invalidReg = p3(NF[#fmla_2d], vd, vn, vm);
+
+enc_dup_2d_d0(vd: int, vn: int) -> int | #invalidReg = p2(NF[#dup_2d], vd, vn);
+
+enc_add_2d(vd: int, vn: int, vm: int) -> int | #invalidReg = p3(NF[#add_2d], vd, vn, vm);
+
+enc_sub_2d(vd: int, vn: int, vm: int) -> int | #invalidReg = p3(NF[#sub_2d], vd, vn, vm);
+
+enc_eor_16b(vd: int, vn: int, vm: int) -> int | #invalidReg = p3(NF[#eor_16b], vd, vn, vm);
+
+enc_ld1_2d(vt: int, xn: int, p: bool) -> int | #invalidReg = p2(if p then NF[#ld1p] else NF[#ld1_2d], vt, xn);
+
+enc_st1_2d(vt: int, xn: int, p: bool) -> int | #invalidReg = p2(if p then NF[#st1p] else NF[#st1_2d], vt, xn);
+
+enc_ldr_q(vt: int, xn: int, uimm: int) -> int | #invalidReg | #unalignedOffset = pq(NF[#ldr_q], vt, xn, uimm);
+
+enc_str_q(vt: int, xn: int, uimm: int) -> int | #invalidReg | #unalignedOffset = pq(NF[#str_q], vt, xn, uimm);
+
+enc_fmadd_d(dd: int, dn: int, dm: int, da: int) -> int | #invalidReg {
+    if !ok_r(dd) || !ok_r(dn) || !ok_r(dm) || !ok_r(da) { #invalidReg } else {
+        bitOr(NF[#fmadd_d], bitOr(bf(dm, 16, 5), bitOr(bf(da, 10, 5), bitOr(bf(dn, 5, 5), dd))))
+    }
+}
+
+/// Encodes one [NeonFmaInst] into its exact 32-bit AArch64 instruction word.
+encode_neon_fma_word(inst: NeonFmaInst) -> int | NeonFmaEncErr {
+    op = inst.op;
+    if op == NEON_FMA_OP[#fadd_2d] { enc_fadd_2d(inst.vd, inst.vn, inst.vm) } else if op
+        == NEON_FMA_OP[#fsub_2d] { enc_fsub_2d(inst.vd, inst.vn, inst.vm) } else if op
+        == NEON_FMA_OP[#fmul_2d] { enc_fmul_2d(inst.vd, inst.vn, inst.vm) } else if op
+        == NEON_FMA_OP[#fdiv_2d] { enc_fdiv_2d(inst.vd, inst.vn, inst.vm) } else if op
+        == NEON_FMA_OP[#fsqrt_2d] { enc_fsqrt_2d(inst.vd, inst.vn) } else if op == NEON_FMA_OP[#fmla_2d] {
+        enc_fmla_2d(inst.vd, inst.vn, inst.vm)
+    } else if op == NEON_FMA_OP[#fmadd_d] { enc_fmadd_d(inst.vd, inst.vn, inst.vm, inst.va) } else if op
+        == NEON_FMA_OP[#ld1_2d] { enc_ld1_2d(inst.vd, inst.vn, false) } else if op
+        == NEON_FMA_OP[#ld1_2d_post] { enc_ld1_2d(inst.vd, inst.vn, true) } else if op
+        == NEON_FMA_OP[#st1_2d] { enc_st1_2d(inst.vd, inst.vn, false) } else if op
+        == NEON_FMA_OP[#st1_2d_post] { enc_st1_2d(inst.vd, inst.vn, true) } else if op
+        == NEON_FMA_OP[#ldr_q] { enc_ldr_q(inst.vd, inst.vn, inst.uimm) } else if op == NEON_FMA_OP[#str_q] {
+        enc_str_q(inst.vd, inst.vn, inst.uimm)
+    } else if op == NEON_FMA_OP[#dup_2d_d0] { enc_dup_2d_d0(inst.vd, inst.vn) } else if op
+        == NEON_FMA_OP[#add_2d] { enc_add_2d(inst.vd, inst.vn, inst.vm) } else if op == NEON_FMA_OP[#sub_2d] {
+        enc_sub_2d(inst.vd, inst.vn, inst.vm)
+    } else if op == NEON_FMA_OP[#eor_16b] { enc_eor_16b(inst.vd, inst.vn, inst.vm) } else { #invalidOp }
+}
+
+/// Fail-closed checked encoder enforcing ARM64 feature bits and `@cryptosafe` ARMv8.4-DIT policy.
+encode_neon_fma_checked(inst: NeonFmaInst, host_features: int, cryptosafe: bool) -> int | NeonFmaEncErr {
+    req = neon_fma_req_features(inst.op);
+    if req < 0 { #invalidOp } else if !tier_has_features(host_features, req) {
+        #unsupportedFeature
+    } else if cryptosafe && !neon_fma_is_dit_safe(inst.op) { #cryptosafeViolation } else {
+        encode_neon_fma_word(inst)
+    }
+}
+
+/// Serializes 32-bit instruction words into a little-endian byte stream.
+neon_words_to_le32(words: [int]) -> [int] = loop i {
+    initial .bs: [int] = [];
+    while i < words.len;
+    bs' = push_u32(bs, gi(words, i, 0));
+}.bs;
+
+/// Verifies that [bytes] matches the exact little-endian 32-bit encoding of [words].
+neon_verify_le32(words: [int], bytes: [int]) -> bool = bytes.len == words.len * 4
+    && loop i {
+        initial .ok = true;
+        while i < words.len && ok;
+        w = gi(words, i, -1);
+        ok' = w >= 0 && w <= 4294967295 && read_u32_le(bytes, i * 4) == w;
+    }.ok;
+
+// --- 4. Direct FP Lowering & Intra-Block FMA Fusion Planner ---
+
+local bump_use(uses: [int], v: int) -> [int] = if v >= 0 && v < uses.len then set_i(
+    uses,
+    v,
+    gi(uses, v, 0) + 1,
+) else uses;
+
+local compute_arm64_use_counts(fn: IrFunc) -> [int] {
+    n = fn.ops.len;
+    u1 = loop i {
+        initial .u = fill_i(n, 0);
+        while i < n;
+        u' = bump_use(bump_use(bump_use(u, gi(fn.a0, i, -1)), gi(fn.a1, i, -1)), gi(fn.a2, i, -1));
+    }.u;
+    u2 = loop k {
+        initial .u = u1;
+        while k < fn.call_args.len;
+        u' = bump_use(u, gi(fn.call_args, k, -1));
+    }.u;
+    loop k {
+        initial .u = u2;
+        while k < fn.edge_srcs.len;
+        u' = bump_use(u, gi(fn.edge_srcs, k, -1));
+    }.u
+}
+
+local fp_operand_live_across(fn: IrFunc, ra: RegAllocResult, p: int, i: int, v: int) -> bool {
+    rv = gi(ra.vreg_phys, v, -1);
+    sv = gi(ra.vreg_spill, v, -1);
+    loop k {
+        initial .ok = rv >= 0 || sv >= 0;
+        while ok && p + 1 + k < i;
+        idx = p + 1 + k;
+        rk = gi(ra.vreg_phys, idx, -1);
+        sk = gi(ra.vreg_spill, idx, -1);
+        is_fp = gi(ra.vreg_is_fp, idx, 0) != 0;
+        is_call = ir_op_is_call(gi(fn.ops, idx, -1));
+        if rv >= 0 && (is_fp && rk == rv || is_call && (rv < 8 || rv >= 16)) || sv >= 0 && sk == sv {
+            ok' = false;
+        };
+    }.ok
+}
+
+local is_sec(fn: IrFunc, v: int) -> bool = v >= 0 && gi(fn.is_secret, v, 0) != 0;
+
+local has_secret_varlat_fp(fn: IrFunc) -> bool = loop i {
+    initial .bad = false;
+    while i < fn.ops.len && !bad;
+    op = gi(fn.ops, i, -1);
+    if (op == IR_OP[#fdiv] || op == IR_OP[#fsqrt])
+        && (is_sec(fn, i) || is_sec(fn, gi(fn.a0, i, -1)) || is_sec(fn, gi(fn.a1, i, -1))) {
+        bad' = true;
+    };
+}.bad;
+
+local is_fusible_mul(fn: IrFunc, uses: [int], sm: [int], u: int, other: int, i: int, bi: int) -> bool {
+    u >= 0
+        && u < i
+        && u != other
+        && gi(fn.ops, u, -1) == IR_OP[#fmul]
+        && gi(fn.blk, u, -1) == bi
+        && gi(uses, u, 0) == 1
+        && gi(sm, u, 0) == 0
+}
+
+/// Plans intra-block scalar `fmul + fadd -> fmadd` fusion for [fn], respecting `@cryptosafe`.
+fuse_arm64_fma_pairs(fn: IrFunc, ra: RegAllocResult, enable_opt: bool) -> Arm64FmaFusionPlan {
+    n = fn.ops.len;
+    cs_block = fn.cryptosafe || has_secret_varlat_fp(fn);
+    if !enable_opt || cs_block || !tier_has_features(fn.host_feats, feat_fp()) {
+        Arm64FmaFusionPlan(
+            skip_mul: fill_i(n, 0),
+            fused_mul: fill_i(n, -1),
+            fused_addend: fill_i(n, -1),
+            fused_count: 0,
+            rejected_cryptosafe: cs_block,
+        )
+    } else {
+        uses = compute_arm64_use_counts(fn);
+        st = loop i {
+            initial .sm = fill_i(n, 0);
+            initial .fm = fill_i(n, -1);
+            initial .fa = fill_i(n, -1);
+            initial .cnt = 0;
+            while i < n;
+            if gi(fn.ops, i, -1) == IR_OP[#fadd] && !is_sec(fn, i) {
+                u0 = gi(fn.a0, i, -1);
+                u1 = gi(fn.a1, i, -1);
+                bi = gi(fn.blk, i, -1);
+                c0 = is_fusible_mul(fn, uses, sm, u0, u1, i, bi);
+                c1 = !c0 && is_fusible_mul(fn, uses, sm, u1, u0, i, bi);
+                p = if c0 then u0 else if c1 then u1 else -1;
+                addend = if c0 then u1 else u0;
+                if p >= 0 && !is_sec(fn, p) && !is_sec(fn, addend) {
+                    ma = gi(fn.a0, p, -1);
+                    mb = gi(fn.a1, p, -1);
+                    if !is_sec(fn, ma)
+                        && !is_sec(fn, mb)
+                        && fp_operand_live_across(fn, ra, p, i, ma)
+                        && fp_operand_live_across(fn, ra, p, i, mb) {
+                        sm' = set_i(sm, p, 1);
+                        fm' = set_i(fm, i, p);
+                        fa' = set_i(fa, i, addend);
+                        cnt' = cnt + 1;
+                    };
+                };
+            };
+        };
+        Arm64FmaFusionPlan(
+            skip_mul: st.sm,
+            fused_mul: st.fm,
+            fused_addend: st.fa,
+            fused_count: st.cnt,
+            rejected_cryptosafe: false,
+        )
+    }
+}
+
+local dreg_or_load(words: [int], ra: RegAllocResult, v: int, tmp: int) -> ([int], int) {
+    r = gi(ra.vreg_phys, v, -1);
+    if r >= 0 { (words, r) } else {
+        off = ra.spill_base_off + gi(ra.vreg_spill, v, 0) * A64_ENC[#word_bytes];
+        (words.push(encode_inst(mk_inst(A64_OP[#ldr_d_uoff], tmp, A64_REG[#sp], 0, 0, off, 0, 0))), tmp)
+    }
+}
+
+/// Lowers scalar `FMADD Dd, Dn, Dm, Da` directly using resident `D`-regs with spill-slot fallback.
+lower_arm64_fmadd_direct(ws: [int], ra: RegAllocResult, dst: int, a: int, b: int, c: int, cs: bool) -> [int]
+    | NeonFmaEncErr {
+    if cs { #cryptosafeViolation } else {
+        (w0, rn) = dreg_or_load(ws, ra, a, 29);
+        (w1, rm) = dreg_or_load(w0, ra, b, 30);
+        (w2, ra_r) = dreg_or_load(w1, ra, c, 31);
+        rdp = gi(ra.vreg_phys, dst, -1);
+        rd = if rdp >= 0 then rdp else 29;
+        match enc_fmadd_d(rd, rn, rm, ra_r) {
+            #invalidReg -> #invalidReg,
+            fw -> {
+                w3 = w2.push(fw);
+                if rdp >= 0 { w3 } else {
+                    off = ra.spill_base_off + gi(ra.vreg_spill, dst, 0) * A64_ENC[#word_bytes];
+                    w3.push(encode_inst(mk_inst(A64_OP[#str_d_uoff], rd, A64_REG[#sp], 0, 0, off, 0, 0)))
+                }
+            },
+        }
+    }
+}
+
+// --- 5. 2-Wide NEON Loop-Vectorization Planner ---
+
+local mk_rejected_neon_plan(status: NeonPlanStatus) -> NeonVectorPlan {
+    NeonVectorPlan(status:, vec_width: 1, vec_iters: 0, scalar_tail: 0, uses_fma: false, insts: [])
+}
+
+local map_ir_op_to_neon(ir_op: int, elem_ty: int) -> int = if elem_ty == VTY[#f64] {
+    if ir_op == IR_OP[#fadd] { NEON_FMA_OP[#fadd_2d] } else if ir_op == IR_OP[#fsub] {
+        NEON_FMA_OP[#fsub_2d]
+    } else if ir_op == IR_OP[#fmul] { NEON_FMA_OP[#fmul_2d] } else if ir_op == IR_OP[#fdiv] {
+        NEON_FMA_OP[#fdiv_2d]
+    } else if ir_op == IR_OP[#fsqrt] { NEON_FMA_OP[#fsqrt_2d] } else if ir_op == IR_OP[#fmadd] {
+        NEON_FMA_OP[#fmla_2d]
+    } else { -1 }
+} else if elem_ty == VTY[#i64] {
+    if ir_op == IR_OP[#add] { NEON_FMA_OP[#add_2d] } else if ir_op == IR_OP[#sub] {
+        NEON_FMA_OP[#sub_2d]
+    } else if ir_op == IR_OP[#xor] { NEON_FMA_OP[#eor_16b] } else { -1 }
+} else { -1 };
+
+local build_neon_body(spec: NeonLoopDesc) -> ([NeonFmaInst], bool, NeonPlanStatus) {
+    is_f64 = spec.elem_ty == VTY[#f64];
+    is_map = spec.kind == #mapF64 || spec.kind == #mapI64;
+    init_insts = if spec.kind == #fmaReduceF64 || !is_f64 {
+        [mk_neon_mem(NEON_FMA_OP[#ld1_2d], 1, 0, 0), mk_neon_mem(NEON_FMA_OP[#ld1_2d], 2, 1, 0)]
+    } else { [mk_neon_mem(NEON_FMA_OP[#ld1_2d], 1, 0, 0), mk_neon_rr(NEON_FMA_OP[#dup_2d_d0], 2, 3)] };
+    st = loop i {
+        initial .out = init_insts;
+        initial .uses_fma = false;
+        initial .status: NeonPlanStatus = #vectorized;
+        while i < spec.ir_ops.len && status == #vectorized;
+        ir_op = gi(spec.ir_ops, i, -1);
+        if ir_op != IR_OP[#load_off] && ir_op != IR_OP[#store_off] {
+            vop = map_ir_op_to_neon(ir_op, spec.elem_ty);
+            if vop < 0 {
+                status' = #rejectedUnsupportedOp;
+            } else if spec.cryptosafe && !neon_fma_is_dit_safe(vop) {
+                status' = #rejectedCryptosafe;
+            } else if vop == NEON_FMA_OP[#fsqrt_2d] {
+                out*.push(mk_neon_rr(vop, 0, 1));
+            } else {
+                out*.push(mk_neon_rrr(vop, 0, 1, 2));
+                if vop == NEON_FMA_OP[#fmla_2d] {
+                    uses_fma' = true;
+                };
+            };
+        };
+    };
+    if st.status != #vectorized { ([], false, st.status) } else {
+        (
+            if is_map then st.out.push(mk_neon_mem(NEON_FMA_OP[#st1_2d], 0, 2, 0)) else st.out,
+            st.uses_fma,
+            #vectorized,
+        )
+    }
+}
+
+/// Plans 2-wide NEON vectorization for tight `f64`/`i64` loops, gated fail-closed on `FP+NEON` and
+/// `@cryptosafe`.
+plan_neon_vector_loop(spec: NeonLoopDesc) -> NeonVectorPlan {
+    if !tier_has_features(spec.host_features, NEON_FMA_MASK) {
+        mk_rejected_neon_plan(#rejectedFeatures)
+    } else if spec.has_loop_dep { mk_rejected_neon_plan(#rejectedDependency) } else if spec.stride_elems
+        != 1 { mk_rejected_neon_plan(#rejectedStride) } else if spec.trip_count >= 0 && spec.trip_count < 2 {
+        mk_rejected_neon_plan(#rejectedTripCount)
+    } else if spec.ir_ops.len == 0 || spec.elem_ty != VTY[#f64] && spec.elem_ty != VTY[#i64] {
+        mk_rejected_neon_plan(#rejectedUnsupportedOp)
+    } else {
+        vec_iters = if spec.trip_count < 0 then -1 else spec.trip_count div 2;
+        scalar_tail = if spec.trip_count < 0 then -1 else spec.trip_count mod 2;
+        (insts, uses_fma, status) = build_neon_body(spec);
+        if status != #vectorized { mk_rejected_neon_plan(status) } else {
+            NeonVectorPlan(status: #vectorized, vec_width: 2, vec_iters:, scalar_tail:, uses_fma:, insts:)
+        }
+    }
+}
+
+/// Encodes every instruction in a verified [NeonVectorPlan] into 32-bit AArch64 words.
+emit_neon_vector_plan(plan: NeonVectorPlan, host_features: int, cryptosafe: bool) -> [int]
+    | #invalidPlan
+    | NeonFmaEncErr {
+    if plan.status != #vectorized || plan.insts.len == 0 { #invalidPlan } else {
+        st = loop i {
+            initial .ws: [int] = [];
+            initial .err: #ok | NeonFmaEncErr = #ok;
+            while i < plan.insts.len && err == #ok;
+            match encode_neon_fma_checked(plan.insts[i], host_features, cryptosafe) {
+                #invalidReg -> {
+                    err' = #invalidReg;
+                },
+                #unalignedOffset -> {
+                    err' = #unalignedOffset;
+                },
+                #invalidOp -> {
+                    err' = #invalidOp;
+                },
+                #unsupportedFeature -> {
+                    err' = #unsupportedFeature;
+                },
+                #cryptosafeViolation -> {
+                    err' = #cryptosafeViolation;
+                },
+                w -> {
+                    ws*.push(w);
+                },
+            };
+        };
+        match st.err {
+            #ok -> st.ws,
+            #invalidReg -> #invalidReg,
+            #unalignedOffset -> #unalignedOffset,
+            #invalidOp -> #invalidOp,
+            #unsupportedFeature -> #unsupportedFeature,
+            #cryptosafeViolation -> #cryptosafeViolation,
+        }
+    }
+}

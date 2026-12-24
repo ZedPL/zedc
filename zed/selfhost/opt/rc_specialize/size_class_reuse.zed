@@ -1,0 +1,492 @@
+//! Beyond-Perceus #4: Cross-Type Universal Size-Class & Split/Coalesce Reuse Planner
+//! (`zed/selfhost/opt/rc_specialize/size_class_reuse.zed`).
+//!
+//! Pairs any dying unique (`Card == 1` or `rc == 1` checked) allocation with any subsequent allocation of
+//! matching size class across unrelated types (e.g. `AstExpr(32B) -> IrNode(32B)`), plus deterministic 2-way
+//! split (`64B -> 32B + 32B`) and adjacent-slot coalesce (`32B + 32B -> 64B`) without hitting
+//! `malloc`/`free`. Enforces alignment (`align_new <= align_old`), pointer-field drop before overwrite,
+//! `@cryptosafe` zero-scrubbing, and an independent fail-closed verifier [verify_size_class_reuse].
+
+import zir.memory_plan.{StaticCard, static_card_is_unique};
+
+/// Maximum supported slab size class in bytes (`4096`).
+local MAX_SIZE_CLASS = 4096;
+
+/// Minimum supported slab size class in bytes (`16`).
+local MIN_SIZE_CLASS = 16;
+
+/// Dying allocation slot eligible for cross-type size-class reuse, split, or coalesce.
+struct AllocSlot {
+    slot_id: int,
+    type_id: int,
+    size_bytes: int,
+    align_bytes: int,
+    card: StaticCard,
+    rc1_checked: bool,
+    has_pointer_fields: bool,
+    is_secret: bool,
+    slab_id: int,
+    slab_offset: int,
+    death_site: int,
+}
+
+/// Subsequent allocation request to be satisfied via reuse or fallback `malloc`.
+struct AllocRequest {
+    req_id: int,
+    type_id: int,
+    size_bytes: int,
+    align_bytes: int,
+    is_secret: bool,
+    alloc_site: int,
+}
+
+/// Concrete reuse transformation pairing dying slot(s) with subsequent allocation request(s).
+type ReuseActionKind = #directCrossType(int, int)
+    | #splitTwoWay(int, int, int)
+    | #coalesceAdjacent(int, int, int);
+
+/// Verified or planned reuse action with mandatory safety obligations.
+struct ReuseAction {
+    kind: ReuseActionKind,
+    drop_pointer_fields: bool,
+    zero_scrub: bool,
+    cross_type: bool,
+    size_class_bytes: int,
+}
+
+/// Complete size-class reuse plan for a region or function.
+struct ReusePlan {
+    actions: [ReuseAction],
+    fallback_mallocs: [int],
+    in_cryptosafe: bool,
+    reused_count: int,
+    split_count: int,
+    coalesce_count: int,
+}
+
+/// Fail-closed verification result returned by [verify_size_class_reuse].
+type ReuseVerifyError = #ok
+    | #slotNotUnique(int)
+    | #slotNotFound(int)
+    | #reqNotFound(int)
+    | #doubleUseSlot(int)
+    | #doubleSatisfyReq(int)
+    | #useBeforeDeath(int, int)
+    | #sizeClassMismatch(int, int)
+    | #alignmentViolation(int, int)
+    | #missingPointerDrop(int)
+    | #missingCryptoScrub(int)
+    | #nonAdjacentCoalesce(int, int)
+    | #invalidAlignment(int);
+
+/// Returns `true` iff [n] is a strictly positive power of two.
+is_pow2_pos(n: int) -> bool = n > 0 && bitAnd(n, n - 1) == 0;
+
+/// Maps [bytes] to its canonical slab size class (`16..=4096`), or `-1` if out of range.
+size_class_of(bytes: int) -> int = if bytes <= 0 || bytes > MAX_SIZE_CLASS { -1 } else {
+    loop sc {
+        initial .cur = MIN_SIZE_CLASS;
+        while cur < bytes && cur < MAX_SIZE_CLASS;
+        cur' = cur * 2;
+    }.cur
+};
+
+/// Returns `true` iff [slot] is provably unique (`Card == #unique`) or safely `rc == 1` checked.
+slot_is_reusable(slot: AllocSlot, in_cryptosafe: bool) -> bool = static_card_is_unique(slot.card)
+    || slot.rc1_checked && !in_cryptosafe && !slot.is_secret;
+
+/// Returns `true` iff [arr] contains [target].
+local contains_id(arr: [int], target: int) -> bool = loop i {
+    initial .found = false;
+    while !found && i < arr.len;
+    found' = arr[i] == target;
+}.found;
+
+/// Finds index of [slot_id] in [slots], or `-1` when absent.
+local find_slot_idx(slots: [AllocSlot], slot_id: int) -> int = loop i {
+    initial .idx = -1;
+    while idx < 0 && i < slots.len;
+    if slots[i].slot_id == slot_id {
+        idx' = i;
+    };
+}.idx;
+
+/// Finds index of [req_id] in [reqs], or `-1` when absent.
+local find_req_idx(reqs: [AllocRequest], req_id: int) -> int = loop i {
+    initial .idx = -1;
+    while idx < 0 && i < reqs.len;
+    if reqs[i].req_id == req_id {
+        idx' = i;
+    };
+}.idx;
+
+/// Sets boolean [val] at [idx] in [flags] via a linear copy.
+local set_flag(flags: [bool], idx: int, val: bool) -> [bool] = loop i {
+    initial .out: [bool] = [];
+    while i < flags.len;
+    out*.push(if i == idx then val else flags[i]);
+}.out;
+
+/// Creates a length-[n] boolean array filled with `false`.
+local false_flags(n: int) -> [bool] = loop i {
+    initial .out: [bool] = [];
+    while i < n;
+    out*.push(false);
+}.out;
+
+/// Checks power-of-two alignment compatibility `new_a <= old_a`.
+local align_ok(old_a: int, new_a: int) -> bool = is_pow2_pos(old_a) && is_pow2_pos(new_a) && new_a <= old_a;
+
+/// Checks whether a direct cross-type or same-type reuse of [s] for [r] is legal.
+local can_direct_reuse(s: AllocSlot, r: AllocRequest, cs: bool) -> bool {
+    sc_s = size_class_of(s.size_bytes);
+    slot_is_reusable(s, cs)
+        && sc_s > 0
+        && sc_s == size_class_of(r.size_bytes)
+        && align_ok(s.align_bytes, r.align_bytes)
+        && s.death_site < r.alloc_site
+}
+
+/// Checks whether [s] can be split 2-way into [ra] (offset 0) and [rb] (offset `sc_a`).
+local can_split_reuse(s: AllocSlot, ra: AllocRequest, rb: AllocRequest, cs: bool) -> bool {
+    sc_a = size_class_of(ra.size_bytes);
+    slot_is_reusable(s, cs)
+        && sc_a > 0
+        && sc_a == size_class_of(rb.size_bytes)
+        && size_class_of(s.size_bytes) == sc_a * 2
+        && align_ok(s.align_bytes, ra.align_bytes)
+        && align_ok(s.align_bytes, rb.align_bytes)
+        && bitAnd(sc_a, rb.align_bytes - 1) == 0
+        && s.death_site < ra.alloc_site
+        && s.death_site < rb.alloc_site
+}
+
+/// Checks whether adjacent slots [sa] and [sb] can coalesce to satisfy [r].
+local can_coalesce_reuse(sa: AllocSlot, sb: AllocSlot, r: AllocRequest, cs: bool) -> bool {
+    sc_a = size_class_of(sa.size_bytes);
+    slot_is_reusable(sa, cs)
+        && slot_is_reusable(sb, cs)
+        && sc_a > 0
+        && sc_a == size_class_of(sb.size_bytes)
+        && sc_a * 2 == size_class_of(r.size_bytes)
+        && sa.slab_id == sb.slab_id
+        && sa.slab_offset >= 0
+        && sa.slab_offset + sc_a == sb.slab_offset
+        && align_ok(sa.align_bytes, r.align_bytes)
+        && is_pow2_pos(sb.align_bytes)
+        && bitAnd(sa.slab_offset, r.align_bytes - 1) == 0
+        && sa.death_site < r.alloc_site
+        && sb.death_site < r.alloc_site
+}
+
+/// Finds first unused slot index matching [req] directly, or `-1`.
+local find_direct_slot(slots: [AllocSlot], used_s: [bool], req: AllocRequest, cs: bool) -> int = loop si {
+    initial .hit = -1;
+    while hit < 0 && si < slots.len;
+    if !used_s[si] && can_direct_reuse(slots[si], req, cs) {
+        hit' = si;
+    };
+}.hit;
+
+/// Finds first pair `(si, rj)` for a 2-way split satisfying `reqs[ri]` and `reqs[rj]`, or `(-1, -1)`.
+local find_split_match(
+    slots: [AllocSlot],
+    used_s: [bool],
+    reqs: [AllocRequest],
+    used_r: [bool],
+    ri: int,
+    cs: bool,
+) -> (int, int) = if ri < 0 || ri >= reqs.len { (-1, -1) } else {
+    ra = reqs[ri];
+    res = loop si {
+        initial .hs = -1;
+        initial .hr = -1;
+        while hs < 0 && si < slots.len;
+        if !used_s[si] {
+            r2 = loop rj {
+                initial .idx = -1;
+                while idx < 0 && rj < reqs.len;
+                if rj > ri && !used_r[rj] && can_split_reuse(slots[si], ra, reqs[rj], cs) {
+                    idx' = rj;
+                };
+            }.idx;
+            if r2 >= 0 {
+                hs' = si;
+                hr' = r2;
+            };
+        };
+    };
+    (res.hs, res.hr)
+};
+
+/// Finds first unused adjacent slot pair `(sa_idx, sb_idx)` coalescing to satisfy [req], or `(-1, -1)`.
+local find_coalesce_pair(slots: [AllocSlot], used_s: [bool], req: AllocRequest, cs: bool) -> (int, int) {
+    res = loop si {
+        initial .ha = -1;
+        initial .hb = -1;
+        while ha < 0 && si < slots.len;
+        if !used_s[si] {
+            sb = loop sj {
+                initial .idx = -1;
+                while idx < 0 && sj < slots.len;
+                if sj != si && !used_s[sj] && can_coalesce_reuse(slots[si], slots[sj], req, cs) {
+                    idx' = sj;
+                };
+            }.idx;
+            if sb >= 0 {
+                ha' = si;
+                hb' = sb;
+            };
+        };
+    };
+    (res.ha, res.hb)
+}
+
+/// Plans deterministic cross-type size-class reuse, 2-way split, and adjacent-slot coalesce for [reqs]
+/// against dying [slots], enforcing pointer-field drops and `@cryptosafe` zero-scrubbing.
+plan_size_class_reuse(slots: [AllocSlot], reqs: [AllocRequest], in_cryptosafe: bool) -> ReusePlan {
+    st = loop ri {
+        initial .used_s = false_flags(slots.len);
+        initial .used_r = false_flags(reqs.len);
+        initial .acts: [ReuseAction] = [];
+        initial .malls: [int] = [];
+        initial .n_dir = 0;
+        initial .n_spl = 0;
+        initial .n_coa = 0;
+        while ri < reqs.len;
+        if !used_r[ri] {
+            req = reqs[ri];
+            dsi = find_direct_slot(slots, used_s, req, in_cryptosafe);
+            if dsi >= 0 && dsi < slots.len {
+                s = slots[dsi];
+                used_s' = set_flag(used_s, dsi, true);
+                used_r' = set_flag(used_r, ri, true);
+                acts*.push(
+                    ReuseAction(
+                        kind: #directCrossType(s.slot_id, req.req_id),
+                        drop_pointer_fields: s.has_pointer_fields,
+                        zero_scrub: in_cryptosafe || s.is_secret || req.is_secret,
+                        cross_type: s.type_id != req.type_id,
+                        size_class_bytes: size_class_of(req.size_bytes),
+                    ),
+                );
+                n_dir' = n_dir + 1;
+            } else {
+                (ssi, sr2) = find_split_match(slots, used_s, reqs, used_r, ri, in_cryptosafe);
+                if ssi >= 0 && ssi < slots.len && sr2 >= 0 && sr2 < reqs.len {
+                    s = slots[ssi];
+                    rb = reqs[sr2];
+                    used_s' = set_flag(used_s, ssi, true);
+                    used_r' = set_flag(set_flag(used_r, ri, true), sr2, true);
+                    acts*.push(
+                        ReuseAction(
+                            kind: #splitTwoWay(s.slot_id, req.req_id, rb.req_id),
+                            drop_pointer_fields: s.has_pointer_fields,
+                            zero_scrub: in_cryptosafe || s.is_secret || req.is_secret || rb.is_secret,
+                            cross_type: s.type_id != req.type_id || s.type_id != rb.type_id,
+                            size_class_bytes: size_class_of(s.size_bytes),
+                        ),
+                    );
+                    n_spl' = n_spl + 1;
+                } else {
+                    (cai, cbi) = find_coalesce_pair(slots, used_s, req, in_cryptosafe);
+                    if cai >= 0 && cai < slots.len && cbi >= 0 && cbi < slots.len {
+                        sa = slots[cai];
+                        sb = slots[cbi];
+                        used_s' = set_flag(set_flag(used_s, cai, true), cbi, true);
+                        used_r' = set_flag(used_r, ri, true);
+                        acts*.push(
+                            ReuseAction(
+                                kind: #coalesceAdjacent(sa.slot_id, sb.slot_id, req.req_id),
+                                drop_pointer_fields: sa.has_pointer_fields || sb.has_pointer_fields,
+                                zero_scrub: in_cryptosafe || sa.is_secret || sb.is_secret || req.is_secret,
+                                cross_type: sa.type_id != req.type_id || sb.type_id != req.type_id,
+                                size_class_bytes: size_class_of(req.size_bytes),
+                            ),
+                        );
+                        n_coa' = n_coa + 1;
+                    } else {
+                        used_r' = set_flag(used_r, ri, true);
+                        malls*.push(req.req_id);
+                    };
+                };
+            };
+        };
+    };
+    ReusePlan(
+        actions: st.acts,
+        fallback_mallocs: st.malls,
+        in_cryptosafe:,
+        reused_count: st.n_dir,
+        split_count: st.n_spl,
+        coalesce_count: st.n_coa,
+    )
+}
+
+/// Verifies mandatory pointer-drop and `@cryptosafe` zero-scrubbing obligations.
+local verify_obligations(
+    sid: int,
+    has_ptrs: bool,
+    needs_scrub: bool,
+    act: ReuseAction,
+) -> ReuseVerifyError = if has_ptrs && !act.drop_pointer_fields {
+    #missingPointerDrop(sid)
+} else if needs_scrub && !act.zero_scrub { #missingCryptoScrub(sid) } else { #ok };
+
+/// Verifies one direct cross-type reuse action fail-closed.
+local verify_direct_action(s: AllocSlot, r: AllocRequest, act: ReuseAction, cs: bool) -> ReuseVerifyError {
+    sc_s = size_class_of(s.size_bytes);
+    sc_r = size_class_of(r.size_bytes);
+    if !slot_is_reusable(s, cs) { #slotNotUnique(s.slot_id) } else if s.death_site >= r.alloc_site {
+        #useBeforeDeath(s.slot_id, r.req_id)
+    } else if !is_pow2_pos(s.align_bytes) || !is_pow2_pos(r.align_bytes) {
+        #invalidAlignment(r.req_id)
+    } else if r.align_bytes > s.align_bytes { #alignmentViolation(s.slot_id, r.req_id) } else if sc_s <= 0
+        || sc_s != sc_r
+        || act.size_class_bytes != sc_r { #sizeClassMismatch(s.slot_id, r.req_id) } else {
+        verify_obligations(s.slot_id, s.has_pointer_fields, cs || s.is_secret || r.is_secret, act)
+    }
+}
+
+/// Verifies one 2-way split reuse action fail-closed.
+local verify_split_action(
+    s: AllocSlot,
+    ra: AllocRequest,
+    rb: AllocRequest,
+    act: ReuseAction,
+    cs: bool,
+) -> ReuseVerifyError {
+    sc_s = size_class_of(s.size_bytes);
+    sc_a = size_class_of(ra.size_bytes);
+    if !slot_is_reusable(s, cs) { #slotNotUnique(s.slot_id) } else if s.death_site >= ra.alloc_site {
+        #useBeforeDeath(s.slot_id, ra.req_id)
+    } else if s.death_site >= rb.alloc_site { #useBeforeDeath(s.slot_id, rb.req_id) } else if !is_pow2_pos(
+        s.align_bytes,
+    )
+        || !is_pow2_pos(ra.align_bytes)
+        || !is_pow2_pos(rb.align_bytes) { #invalidAlignment(ra.req_id) } else if ra.align_bytes
+        > s.align_bytes { #alignmentViolation(s.slot_id, ra.req_id) } else if rb.align_bytes > s.align_bytes
+        || sc_a > 0 && bitAnd(sc_a, rb.align_bytes - 1) != 0 {
+        #alignmentViolation(s.slot_id, rb.req_id)
+    } else if sc_a <= 0
+        || sc_a != size_class_of(rb.size_bytes)
+        || sc_s != sc_a * 2
+        || act.size_class_bytes != sc_s { #sizeClassMismatch(s.slot_id, ra.req_id) } else {
+        verify_obligations(
+            s.slot_id,
+            s.has_pointer_fields,
+            cs || s.is_secret || ra.is_secret || rb.is_secret,
+            act,
+        )
+    }
+}
+
+/// Verifies one adjacent-slot coalesce reuse action fail-closed.
+local verify_coalesce_action(
+    sa: AllocSlot,
+    sb: AllocSlot,
+    r: AllocRequest,
+    act: ReuseAction,
+    cs: bool,
+) -> ReuseVerifyError {
+    sc_a = size_class_of(sa.size_bytes);
+    sc_r = size_class_of(r.size_bytes);
+    if !slot_is_reusable(sa, cs) { #slotNotUnique(sa.slot_id) } else if !slot_is_reusable(sb, cs) {
+        #slotNotUnique(sb.slot_id)
+    } else if sa.death_site >= r.alloc_site { #useBeforeDeath(sa.slot_id, r.req_id) } else if sb.death_site
+        >= r.alloc_site { #useBeforeDeath(sb.slot_id, r.req_id) } else if !is_pow2_pos(sa.align_bytes)
+        || !is_pow2_pos(sb.align_bytes)
+        || !is_pow2_pos(r.align_bytes) { #invalidAlignment(r.req_id) } else if r.align_bytes > sa.align_bytes
+        || bitAnd(sa.slab_offset, r.align_bytes - 1) != 0 {
+        #alignmentViolation(sa.slot_id, r.req_id)
+    } else if sc_a <= 0
+        || sc_a != size_class_of(sb.size_bytes)
+        || sc_a * 2 != sc_r
+        || act.size_class_bytes != sc_r { #sizeClassMismatch(sa.slot_id, r.req_id) } else if sa.slab_id
+        != sb.slab_id
+        || sa.slab_offset < 0
+        || sa.slab_offset + sc_a != sb.slab_offset { #nonAdjacentCoalesce(sa.slot_id, sb.slot_id) } else {
+        verify_obligations(
+            sa.slot_id,
+            sa.has_pointer_fields || sb.has_pointer_fields,
+            cs || sa.is_secret || sb.is_secret || r.is_secret,
+            act,
+        )
+    }
+}
+
+/// Independent fail-closed verifier for [ReusePlan] against [slots] and [reqs].
+verify_size_class_reuse(
+    slots: [AllocSlot],
+    reqs: [AllocRequest],
+    plan: ReusePlan,
+) -> ReuseVerifyError = loop i {
+    initial .err: ReuseVerifyError = #ok;
+    initial .seen_s: [int] = [];
+    initial .seen_r: [int] = [];
+    while i < plan.actions.len && match err { #ok -> true, _ -> false };
+    act = plan.actions[i];
+    match act.kind {
+        #directCrossType(sid, rid) -> {
+            si = find_slot_idx(slots, sid);
+            ri = find_req_idx(reqs, rid);
+            if si < 0 || si >= slots.len {
+                err' = #slotNotFound(sid);
+            } else if ri < 0 || ri >= reqs.len {
+                err' = #reqNotFound(rid);
+            } else if contains_id(seen_s, sid) {
+                err' = #doubleUseSlot(sid);
+            } else if contains_id(seen_r, rid) {
+                err' = #doubleSatisfyReq(rid);
+            } else {
+                seen_s*.push(sid);
+                seen_r*.push(rid);
+                err' = verify_direct_action(slots[si], reqs[ri], act, plan.in_cryptosafe);
+            };
+        },
+        #splitTwoWay(sid, ra_id, rb_id) -> {
+            si = find_slot_idx(slots, sid);
+            rai = find_req_idx(reqs, ra_id);
+            rbi = find_req_idx(reqs, rb_id);
+            if si < 0 || si >= slots.len {
+                err' = #slotNotFound(sid);
+            } else if rai < 0 || rai >= reqs.len {
+                err' = #reqNotFound(ra_id);
+            } else if rbi < 0 || rbi >= reqs.len {
+                err' = #reqNotFound(rb_id);
+            } else if contains_id(seen_s, sid) {
+                err' = #doubleUseSlot(sid);
+            } else if contains_id(seen_r, ra_id) {
+                err' = #doubleSatisfyReq(ra_id);
+            } else if ra_id == rb_id || contains_id(seen_r, rb_id) {
+                err' = #doubleSatisfyReq(rb_id);
+            } else {
+                seen_s*.push(sid);
+                seen_r' = seen_r.push(ra_id).push(rb_id);
+                err' = verify_split_action(slots[si], reqs[rai], reqs[rbi], act, plan.in_cryptosafe);
+            };
+        },
+        #coalesceAdjacent(sa_id, sb_id, rid) -> {
+            sai = find_slot_idx(slots, sa_id);
+            sbi = find_slot_idx(slots, sb_id);
+            ri = find_req_idx(reqs, rid);
+            if sai < 0 || sai >= slots.len {
+                err' = #slotNotFound(sa_id);
+            } else if sbi < 0 || sbi >= slots.len {
+                err' = #slotNotFound(sb_id);
+            } else if ri < 0 || ri >= reqs.len {
+                err' = #reqNotFound(rid);
+            } else if contains_id(seen_s, sa_id) {
+                err' = #doubleUseSlot(sa_id);
+            } else if sa_id == sb_id || contains_id(seen_s, sb_id) {
+                err' = #doubleUseSlot(sb_id);
+            } else if contains_id(seen_r, rid) {
+                err' = #doubleSatisfyReq(rid);
+            } else {
+                seen_s' = seen_s.push(sa_id).push(sb_id);
+                seen_r*.push(rid);
+                err' = verify_coalesce_action(slots[sai], slots[sbi], reqs[ri], act, plan.in_cryptosafe);
+            };
+        },
+    };
+}.err;

@@ -1,0 +1,337 @@
+//! Representation-typed Low-ZIR value descriptors (`IrRep`), linear Perceus ownership lattice
+//! (`RcOwnership`), tag-guard descriptors (`TagGuard`), RC operation descriptors (`RcOp`), and fail-closed
+//! verifier error codes (`VerifyErr`) for `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Zero recursion; all representation equality and RC-requirement queries
+//! execute iteratively in bounded time.
+
+import bytes_util.{gi};
+import ir.{IR, IrFunc};
+import ir_dom.{DomTree, ir_dom_dominates};
+
+/// Concrete Perceus heap-object kind carried by `#rcPtr(RcKind)`.
+type RcKind = #rcArr | #rcStr | #rcMap | #rcSet | #rcBox | #rcClosure | #rcBigInt | #rcAnyPtr;
+
+/// Discriminator tag-domain discipline for 2-word `#tagged(TagDomain, IrRep)` union values.
+///
+/// - `#singleNonAtom`: Single non-atom member uses `tag == 0`; bare atoms use positive FNV-1a hashes.
+/// - `#multiNonAtom(int)`: Multiple non-atom members use deterministic hash tags with domain fingerprint.
+/// - `#atomOnly`: Pure atom union carrying no non-atom payload.
+type TagDomain = #singleNonAtom | #multiNonAtom(int) | #atomOnly;
+
+/// Explicit Low-ZIR value representation separating scalars, RC heap pointers, tagged unions, and boxes.
+type IrRep = #scalarI64
+    | #scalarF64
+    | #rcPtr(RcKind)
+    | #tagged(TagDomain, IrRep)
+    | #structBox(int)
+    | #voidRep;
+
+/// Linear Perceus ownership state tracked per SSA vreg across CFG edges.
+type RcOwnership = #untracked | #owned | #borrowed | #moved | #dead;
+
+/// Fail-closed error codes returned by `ir_validate_typed` and `verify_perceus_ownership`.
+type VerifyErr = #phiArityMismatch
+    | #phiRepMismatch
+    | #scalarPassedAsRc
+    | #rcDroppedTwice
+    | #useAfterDrop
+    | #liveOwnedAtReturn
+    | #uncheckedUnionUnwrap
+    | #pairRcPolicyMismatch
+    | #branchOwnershipMismatch
+    | #outOfBoundsVreg
+    | #invalidIr
+    | #cryptoViolation;
+
+/// Kind of tag-guard annotation attached to an instruction in `IrFunc`.
+type TagGuardKind = #guard | #unwrap;
+
+/// Declares either a dominating `tag == expected_tag` guard (`#guard`) or a union payload unwrap (`#unwrap`)
+/// at `(block, inst_idx)` for tagged union [vreg].
+///
+/// ## Fields
+/// - [kind]: `#guard` establishes `tag(vreg) == expected_tag` starting at `(block, inst_idx)`; `#unwrap`
+///   requires strict dominance by a matching `#guard`.
+/// - [block]: Basic block index where the guard holds or the unwrap occurs.
+/// - [inst_idx]: Instruction index within `IrFunc`.
+/// - [vreg]: Tagged union SSA vreg index.
+/// - [expected_tag]: Expected discriminator tag ID (`0` for single non-atom, positive hash otherwise).
+struct TagGuard { kind: TagGuardKind, block: int, inst_idx: int, vreg: int, expected_tag: int }
+
+/// `s1_box_pair_rc` child-word RC ownership policy matching `rt_shim.c` / `rc_meta.zed`.
+type PairRcPolicy = #pairNone
+    | #pairW0Rc
+    | #pairW1Rc
+    | #pairBothRc
+    | #pairTagZero
+    | #pairTagNz
+    | #pairTagEq(int);
+
+/// Call-argument or parameter ownership transfer mode.
+type ArgOwnMode = #argBorrowed | #argOwned;
+
+/// Explicit Perceus RC and pointer-dereference operation attached to an `IrFunc` instruction.
+type RcOpKind = #rcAlloc
+    | #rcDup
+    | #rcDrop
+    | #rcBorrow
+    | #rcCallArg(ArgOwnMode)
+    | #rcPairBox(PairRcPolicy)
+    | #rcDeref
+    | #rcParam(ArgOwnMode);
+
+/// Associates an RC ownership event with [inst_idx] and target vreg(s) in `IrFunc`.
+///
+/// ## Fields
+/// - [inst_idx]: Instruction index in `IrFunc` where the RC event occurs.
+/// - [kind]: Specific [RcOpKind] event.
+/// - [vreg]: Primary target SSA vreg index.
+/// - [aux_vreg]: Secondary vreg (`w1` for `#rcPairBox`, dst for `#rcDup`, source for `#rcBorrow`, else `-1`).
+struct RcOp { inst_idx: int, kind: RcOpKind, vreg: int, aux_vreg: int }
+
+/// Bijective integer encoding of [RcOwnership] for `RC=1` flat-array abstract interpretation.
+OWN_CODE = { #untracked <-> 0, #owned <-> 1, #borrowed <-> 2, #moved <-> 3, #dead <-> 4 };
+
+/// Maximum nesting depth permitted for iterative `#tagged` representation traversal.
+local MAX_TAG_DEPTH = 64;
+
+/// Returns `true` iff [r] is a non-RC scalar representation (`#scalarI64` or `#scalarF64`).
+rep_is_scalar(r: IrRep) -> bool = match r { #scalarI64 -> true, #scalarF64 -> true, _ -> false };
+
+/// Returns `true` iff [r] is a direct heap-allocated RC pointer (`#rcPtr` or `#structBox`).
+rep_is_rc_ptr(r: IrRep) -> bool = match r { #rcPtr(_) -> true, #structBox(_) -> true, _ -> false };
+
+/// Returns `true` iff [r] is a 2-word `#tagged(TagDomain, IrRep)` union value.
+rep_is_tagged(r: IrRep) -> bool = match r { #tagged(_, _) -> true, _ -> false };
+
+/// Returns the ABI word count (`0`, `1`, or `2`) occupied by representation [r].
+rep_word_count(r: IrRep) -> int = match r { #voidRep -> 0, #tagged(_, _) -> 2, _ -> 1 };
+
+/// Returns `true` iff [r] requires Perceus RC tracking (direct RC pointer or tagged union with RC payload).
+rep_needs_rc(r: IrRep) -> bool = loop {
+    initial .cur = r;
+    initial .steps = 0;
+    initial .done = false;
+    initial .res = false;
+    while !done && steps < MAX_TAG_DEPTH;
+    match cur {
+        #rcPtr(_) -> {
+            res' = true;
+            done' = true;
+        },
+        #structBox(_) -> {
+            res' = true;
+            done' = true;
+        },
+        #tagged(_, inner) -> {
+            cur' = inner;
+            steps' = steps + 1;
+        },
+        _ -> {
+            res' = false;
+            done' = true;
+        },
+    };
+}.res;
+
+/// Returns `true` iff two [RcKind] values are identical.
+rc_kind_eq(a: RcKind, b: RcKind) -> bool = match a {
+    #rcArr -> b is #rcArr,
+    #rcStr -> b is #rcStr,
+    #rcMap -> b is #rcMap,
+    #rcSet -> b is #rcSet,
+    #rcBox -> b is #rcBox,
+    #rcClosure -> b is #rcClosure,
+    #rcBigInt -> b is #rcBigInt,
+    #rcAnyPtr -> b is #rcAnyPtr,
+};
+
+/// Returns `true` iff two [TagDomain] values are identical (rejecting single-non-atom vs multi-non-atom).
+tag_domain_eq(a: TagDomain, b: TagDomain) -> bool = match a {
+    #singleNonAtom -> b is #singleNonAtom,
+    #atomOnly -> b is #atomOnly,
+    #multiNonAtom(ha) -> match b { #multiNonAtom(hb) -> ha == hb, _ -> false },
+};
+
+/// Returns `true` iff [a] and [b] are structurally identical [IrRep] values (strictly iterative).
+ir_rep_eq(a: IrRep, b: IrRep) -> bool = loop {
+    initial .ca = a;
+    initial .cb = b;
+    initial .steps = 0;
+    initial .done = false;
+    initial .eq = false;
+    while !done && steps < MAX_TAG_DEPTH;
+    match ca {
+        #scalarI64 -> {
+            eq' = cb is #scalarI64;
+            done' = true;
+        },
+        #scalarF64 -> {
+            eq' = cb is #scalarF64;
+            done' = true;
+        },
+        #voidRep -> {
+            eq' = cb is #voidRep;
+            done' = true;
+        },
+        #rcPtr(ka) -> {
+            eq' = match cb { #rcPtr(kb) -> rc_kind_eq(ka, kb), _ -> false };
+            done' = true;
+        },
+        #structBox(sa) -> {
+            eq' = match cb { #structBox(sb) -> sa == sb, _ -> false };
+            done' = true;
+        },
+        #tagged(da, ia) -> match cb {
+            #tagged(db, ib) -> if tag_domain_eq(da, db) {
+                ca' = ia;
+                cb' = ib;
+                steps' = steps + 1;
+            } else {
+                eq' = false;
+                done' = true;
+            },
+            _ -> {
+                eq' = false;
+                done' = true;
+            },
+        },
+    };
+}.eq;
+
+/// Encodes [own] as an integer code in `0..=4`.
+own_to_int(own: RcOwnership) -> int = match own {
+    #untracked -> OWN_CODE[#untracked],
+    #owned -> OWN_CODE[#owned],
+    #borrowed -> OWN_CODE[#borrowed],
+    #moved -> OWN_CODE[#moved],
+    #dead -> OWN_CODE[#dead],
+};
+
+/// Decodes integer ownership code `0..=4` back to [RcOwnership] (fail-closed to `#dead` if out of range).
+int_to_own(code: int) -> RcOwnership = if code == OWN_CODE[#untracked] { #untracked } else if code
+    == OWN_CODE[#owned] { #owned } else if code == OWN_CODE[#borrowed] { #borrowed } else if code
+    == OWN_CODE[#moved] { #moved } else { #dead };
+
+/// Validates that `s1_box_pair_rc` policy [pol] exactly matches child word representations `(w0, w1)`.
+pair_policy_matches_reps(pol: PairRcPolicy, w0: IrRep, w1: IrRep) -> bool {
+    r0 = rep_needs_rc(w0);
+    r1 = rep_needs_rc(w1);
+    match pol {
+        #pairNone -> !r0 && !r1,
+        #pairW0Rc -> r0 && !r1,
+        #pairW1Rc -> !r0 && r1,
+        #pairBothRc -> r0 && r1,
+        #pairTagZero -> w0 is #scalarI64
+            && match w1 { #tagged(dom, inner) -> dom is #singleNonAtom && rep_needs_rc(inner), _ -> r1 },
+        #pairTagNz -> w0 is #scalarI64 && (rep_is_tagged(w1) || r1),
+        #pairTagEq(tag) -> w0 is #scalarI64
+            && tag > 0
+            && match w1 { #tagged(dom, inner) -> dom is #multiNonAtom(_) && rep_needs_rc(inner), _ -> r1 },
+    }
+}
+
+/// Safe indexed read from [reps], failing closed to `#voidRep` if out of bounds.
+rep_at(reps: [IrRep], idx: int) -> IrRep = reps[idx] else #outOfBounds -> @sentinel #voidRep;
+
+/// Safe indexed read from [gs], failing closed to an invalid sentinel [TagGuard] if out of bounds.
+guard_at(gs: [TagGuard], idx: int) -> TagGuard = gs[idx]
+    else #outOfBounds -> @sentinel TagGuard(
+        kind: #guard,
+        block: -1,
+        inst_idx: -1,
+        vreg: -1,
+        expected_tag: -1,
+    );
+
+/// Checks exact word-count arity and structural [IrRep] agreement between PHI destination [dst] and [src].
+phi_rep_check(dst: IrRep, src: IrRep) -> #ok | VerifyErr = if rep_word_count(dst) != rep_word_count(src) {
+    #phiArityMismatch
+} else if !ir_rep_eq(dst, src) { #phiRepMismatch } else { #ok };
+
+/// Checks PHI predecessor arity, word-count/representation match, and scalar pointer derefs for [fn].
+ir_check_typed_ops(fn: IrFunc, bp_cnt: [int], reps: [IrRep]) -> #ok | VerifyErr {
+    n = fn.ops.len;
+    nb = fn.num_blocks;
+    loop i {
+        initial .res: #ok | VerifyErr = #ok;
+        while i < n && res is #ok;
+        op = gi(fn.ops, i, -1);
+        u0 = gi(fn.a0, i, -1);
+        u1 = gi(fn.a1, i, -1);
+        u2 = gi(fn.a2, i, -1);
+        if op == IR[#load_i64] || op == IR[#store_i64] {
+            if u0 < 0 || u0 >= n {
+                res' = #outOfBoundsVreg;
+            } else if rep_is_scalar(rep_at(reps, u0)) || rep_at(reps, u0) is #voidRep {
+                res' = #scalarPassedAsRc;
+            };
+        } else if op == IR[#br_if] {
+            b0 = u1 >= 0 && u1 < nb && gi(bp_cnt, u1, 0) != 0;
+            b1 = u2 >= 0 && u2 < nb && gi(bp_cnt, u2, 0) != 0;
+            if b0 || b1 {
+                res' = #phiArityMismatch;
+            };
+        } else if op == IR[#jmp] {
+            if u0 < 0 || u0 >= nb {
+                res' = #invalidIr;
+            } else if u1 < 0
+                || u2 < 0
+                || u2 != gi(bp_cnt, u0, -1)
+                || u1 + u2 > fn.phi_dsts.len
+                || u1 + u2 > fn.phi_srcs.len {
+                res' = #phiArityMismatch;
+            } else {
+                res' = loop k {
+                    initial .pr: #ok | VerifyErr = #ok;
+                    while k < u2 && pr is #ok;
+                    dv = gi(fn.phi_dsts, u1 + k, -1);
+                    sv = gi(fn.phi_srcs, u1 + k, -1);
+                    pr' = if dv < 0 || dv >= n || sv < 0 || sv >= n { #outOfBoundsVreg } else {
+                        phi_rep_check(rep_at(reps, dv), rep_at(reps, sv))
+                    };
+                }.pr;
+            };
+        };
+    }.res
+}
+
+/// Checks every `#unwrap` in [guards] is strictly dominated by a matching `#guard` on `(vreg, expected_tag)`.
+ir_check_tag_guards(fn: IrFunc, vblk: [int], dom: DomTree, reps: [IrRep], guards: [TagGuard]) -> #ok
+    | VerifyErr {
+    n = fn.ops.len;
+    nb = fn.num_blocks;
+    loop i {
+        initial .res: #ok | VerifyErr = #ok;
+        while i < guards.len && res is #ok;
+        g = guard_at(guards, i);
+        if g.vreg < 0 || g.vreg >= n || g.inst_idx < 0 || g.inst_idx >= n || g.block < 0 || g.block >= nb {
+            res' = #outOfBoundsVreg;
+        } else if g.kind is #unwrap {
+            r = rep_at(reps, g.vreg);
+            if rep_is_scalar(r) {
+                res' = #scalarPassedAsRc;
+            } else if !rep_is_tagged(r) {
+                res' = #uncheckedUnionUnwrap;
+            } else {
+                ub = gi(vblk, g.inst_idx, -1);
+                ok_g = loop j {
+                    initial .found = false;
+                    while j < guards.len && !found;
+                    h = guard_at(guards, j);
+                    is_entry_g = h.inst_idx == gi(fn.block_start, h.block, -1);
+                    dom_ok = h.block == ub
+                        && (h.inst_idx < g.inst_idx || is_entry_g && h.inst_idx == g.inst_idx)
+                        || h.block != ub && ir_dom_dominates(dom, h.block, ub);
+                    if h.kind is #guard && h.vreg == g.vreg && h.expected_tag == g.expected_tag && dom_ok {
+                        found' = true;
+                    };
+                }.found;
+                if !ok_g {
+                    res' = #uncheckedUnionUnwrap;
+                };
+            };
+        };
+    }.res
+}

@@ -1,0 +1,343 @@
+//! Beyond-Perceus #8: Theorem-Guaranteed `NoAlias` Everywhere for Codegen & Vectorization
+//! (`zed/selfhost/opt/rc_specialize/noalias_vec.zed`).
+//!
+//! Because Zed forbids mutable places and consumed unique (`Card == 1` / `rc == 1`) buffers have zero live
+//! aliases by theorem, computes [NoAliasFacts] for every pair of memory accesses in a loop or function,
+//! proving: (a) unconditional `NoAlias` between distinct read-only immutable buffers and any uniquely-owned
+//! output buffer, (b) zero runtime pointer-overlap version checks needed for AVX2/NEON vectorization, and (c)
+//! exact store-to-load forwarding and redundant load elimination legality. Includes independent fail-closed
+//! verifier [verify_noalias_facts].
+
+import zir.memory_plan.{StaticCard, static_card_is_unique};
+
+/// Ownership role of a memory buffer participating in loop or function accesses.
+type BufferRole = #readOnlyImmutable | #uniqueOwned | #dynamicUnproven;
+
+/// Buffer declaration with static ownership cardinality and element width.
+struct BufferDecl { buf_id: int, role: BufferRole, card: StaticCard, rc1_proven: bool, elem_bytes: int }
+
+/// Memory operation direction.
+type AccessKind = #read | #write;
+
+/// Loop-normalized index expression for exact alias and dependence reasoning.
+type IndexExpr = #constIdx(int) | #affine(int, int) | #unknownIdx;
+
+/// Single memory access inside a loop body or function region.
+struct MemAccess { access_id: int, buf_id: int, kind: AccessKind, idx: IndexExpr, order: int }
+
+/// Pairwise memory aliasing relation across all loop iterations and SIMD lanes.
+type AliasRelation = #noAlias | #mustAlias | #mayAlias;
+
+/// Pairwise aliasing, store-to-load forwarding, and redundant load elimination fact.
+struct PairAliasFact {
+    access_a: int,
+    access_b: int,
+    relation: AliasRelation,
+    store_to_load_forward: bool,
+    redundant_load_elim: bool,
+}
+
+/// Complete theorem-guaranteed `NoAlias` and vectorization legality summary for a loop/function.
+struct NoAliasFacts {
+    pairs: [PairAliasFact],
+    zero_runtime_overlap_checks: bool,
+    avx2_neon_vec_legal: bool,
+    forwarding_count: int,
+    redundant_load_count: int,
+    in_cryptosafe: bool,
+}
+
+/// Fail-closed verification result returned by [verify_noalias_facts].
+type NoAliasVerifyError = #ok
+    | #missingBuffer(int)
+    | #missingAccess(int)
+    | #writeToReadOnlyBuffer(int)
+    | #unprovenUniqueBuffer(int)
+    | #unsoundNoAliasSameBufOverlap(int, int)
+    | #unsoundNoAliasUnprovenUnique(int, int)
+    | #unsoundZeroOverlapClaim(int, int)
+    | #unsoundForwarding(int, int)
+    | #unsoundRedundantLoad(int, int);
+
+/// Non-negative Euclidean residue `a mod m` for strictly positive [m].
+local mod_pos(a: int, m: int) -> int {
+    if m <= 0 { 0 } else {
+        r = a mod m;
+        if r < 0 then r + m else r
+    }
+}
+
+/// Returns `true` iff [b] is a proven uniquely-owned writable buffer (`Card == 1` or proven `rc == 1`). Under
+/// `@cryptosafe`, only static `#unique` qualifies so no secret-dependent runtime RC branch is needed.
+buffer_is_proven_unique(b: BufferDecl, in_cryptosafe: bool) -> bool = match b.role {
+    #uniqueOwned -> static_card_is_unique(b.card) || b.rc1_proven && !in_cryptosafe,
+    _ -> false,
+};
+
+/// Returns `true` iff [b] is a read-only immutable buffer.
+local buffer_is_readonly(b: BufferDecl) -> bool = match b.role { #readOnlyImmutable -> true, _ -> false };
+
+/// Returns `true` iff [k] is `#write`.
+local is_write(k: AccessKind) -> bool = match k { #write -> true, #read -> false };
+
+/// Returns `true` iff [a] and [b] refer to the exact same element index on every iteration.
+idx_must_equal(a: IndexExpr, b: IndexExpr) -> bool = match a {
+    #constIdx(c1) -> match b { #constIdx(c2) -> c1 == c2, _ -> false },
+    #affine(s1, o1) -> match b { #affine(s2, o2) -> s1 == s2 && o1 == o2, _ -> false },
+    #unknownIdx -> false,
+};
+
+/// Returns `true` iff [a] and [b] are provably disjoint across ALL loop iterations and SIMD lanes. Distinct
+/// constant indices or identical strides `s > 1` in distinct residue classes `o1 != o2 (mod s)` can never
+/// collide for any `(i, j)`.
+idx_provably_disjoint(a: IndexExpr, b: IndexExpr) -> bool = match a {
+    #constIdx(c1) -> match b { #constIdx(c2) -> c1 != c2, _ -> false },
+    #affine(s1, o1) -> match b {
+        #affine(s2, o2) -> s1 == s2 && s1 > 1 && mod_pos(o1, s1) != mod_pos(o2, s1),
+        _ -> false,
+    },
+    #unknownIdx -> false,
+};
+
+/// Finds index of [buf_id] in [bufs], or `-1` when absent.
+local find_buf_idx(bufs: [BufferDecl], buf_id: int) -> int = loop i {
+    initial .idx = -1;
+    while idx < 0 && i < bufs.len;
+    if bufs[i].buf_id == buf_id {
+        idx' = i;
+    };
+}.idx;
+
+/// Finds index of [access_id] in [accesses], or `-1` when absent.
+local find_access_idx(accesses: [MemAccess], access_id: int) -> int = loop i {
+    initial .idx = -1;
+    while idx < 0 && i < accesses.len;
+    if accesses[i].access_id == access_id {
+        idx' = i;
+    };
+}.idx;
+
+/// Computes the sound theorem-guaranteed [AliasRelation] between [a] and [b].
+compute_pair_relation(bufs: [BufferDecl], a: MemAccess, b: MemAccess, in_cryptosafe: bool) -> AliasRelation {
+    bi_a = find_buf_idx(bufs, a.buf_id);
+    bi_b = find_buf_idx(bufs, b.buf_id);
+    if bi_a < 0 || bi_a >= bufs.len || bi_b < 0 || bi_b >= bufs.len { #mayAlias } else if a.buf_id
+        == b.buf_id {
+        if idx_must_equal(a.idx, b.idx) { #mustAlias } else if idx_provably_disjoint(a.idx, b.idx) {
+            #noAlias
+        } else { #mayAlias }
+    } else {
+        ba = bufs[bi_a];
+        bb = bufs[bi_b];
+        if !is_write(a.kind) && !is_write(b.kind) { #noAlias } else {
+            a_ok = if is_write(a.kind) { buffer_is_proven_unique(ba, in_cryptosafe) } else {
+                buffer_is_readonly(ba) || buffer_is_proven_unique(ba, in_cryptosafe)
+            };
+            b_ok = if is_write(b.kind) { buffer_is_proven_unique(bb, in_cryptosafe) } else {
+                buffer_is_readonly(bb) || buffer_is_proven_unique(bb, in_cryptosafe)
+            };
+            if a_ok && b_ok then #noAlias else #mayAlias
+        }
+    }
+}
+
+/// Returns `true` iff any intervening write in [accesses] strictly between [a] and [b] may alias [b].
+local has_intervening_aliasing_write(
+    bufs: [BufferDecl],
+    accesses: [MemAccess],
+    a: MemAccess,
+    b: MemAccess,
+    in_cryptosafe: bool,
+) -> bool = loop k {
+    initial .clobbered = false;
+    while !clobbered && k < accesses.len;
+    m = accesses[k];
+    if is_write(m.kind) && m.order > a.order && m.order < b.order {
+        rel = compute_pair_relation(bufs, m, b, in_cryptosafe);
+        clobbered' = match rel { #noAlias -> false, _ -> true };
+    };
+}.clobbered;
+
+/// Returns `true` iff [a] -> [b] admits exact store-to-load forwarding.
+local is_legal_stl_forward(
+    bufs: [BufferDecl],
+    accesses: [MemAccess],
+    a: MemAccess,
+    b: MemAccess,
+    rel: AliasRelation,
+    in_cryptosafe: bool,
+) -> bool = is_write(a.kind)
+    && !is_write(b.kind)
+    && a.order < b.order
+    && match rel { #mustAlias -> true, _ -> false }
+    && !has_intervening_aliasing_write(bufs, accesses, a, b, in_cryptosafe);
+
+/// Returns `true` iff [a] -> [b] admits exact redundant load elimination.
+local is_legal_rle(
+    bufs: [BufferDecl],
+    accesses: [MemAccess],
+    a: MemAccess,
+    b: MemAccess,
+    rel: AliasRelation,
+    in_cryptosafe: bool,
+) -> bool = !is_write(a.kind)
+    && !is_write(b.kind)
+    && a.order < b.order
+    && match rel { #mustAlias -> true, _ -> false }
+    && !has_intervening_aliasing_write(bufs, accesses, a, b, in_cryptosafe);
+
+/// Checks whether every write in [accesses] targets a proven uniquely-owned buffer with positive width.
+local all_writes_proven_unique(
+    bufs: [BufferDecl],
+    accesses: [MemAccess],
+    in_cryptosafe: bool,
+) -> bool = loop i {
+    initial .ok = true;
+    while ok && i < accesses.len;
+    acc = accesses[i];
+    bi = find_buf_idx(bufs, acc.buf_id);
+    if bi < 0 || bi >= bufs.len {
+        ok' = false;
+    } else if is_write(acc.kind) {
+        ok' = buffer_is_proven_unique(bufs[bi], in_cryptosafe);
+    };
+}.ok;
+
+/// Checks whether an access index is contiguous/affine suitable for AVX2/NEON vectorization.
+local access_vec_index_ok(idx: IndexExpr) -> bool = match idx {
+    #constIdx(_) -> true,
+    #affine(s, _) -> s > 0,
+    #unknownIdx -> false,
+};
+
+/// Computes theorem-guaranteed [NoAliasFacts] for every ordered pair `(i < j)` of [accesses].
+compute_noalias_facts(bufs: [BufferDecl], accesses: [MemAccess], in_cryptosafe: bool) -> NoAliasFacts {
+    writes_ok = all_writes_proven_unique(bufs, accesses, in_cryptosafe);
+    all_idx_ok = loop i {
+        initial .ok = accesses.len > 0;
+        while ok && i < accesses.len;
+        ok' = access_vec_index_ok(accesses[i].idx);
+    }.ok;
+    st = loop i {
+        initial .pairs: [PairAliasFact] = [];
+        initial .zero_chk = writes_ok;
+        initial .stl_cnt = 0;
+        initial .rle_cnt = 0;
+        while i < accesses.len;
+        a = accesses[i];
+        inner = loop j {
+            initial .ps = pairs;
+            initial .zc = zero_chk;
+            initial .sc = stl_cnt;
+            initial .rc = rle_cnt;
+            while j < accesses.len;
+            if j > i {
+                b = accesses[j];
+                rel = compute_pair_relation(bufs, a, b, in_cryptosafe);
+                stl = is_legal_stl_forward(bufs, accesses, a, b, rel, in_cryptosafe);
+                rle = is_legal_rle(bufs, accesses, a, b, rel, in_cryptosafe);
+                ps*.push(
+                    PairAliasFact(
+                        access_a: a.access_id,
+                        access_b: b.access_id,
+                        relation: rel,
+                        store_to_load_forward: stl,
+                        redundant_load_elim: rle,
+                    ),
+                );
+                if (is_write(a.kind) || is_write(b.kind)) && match rel { #mayAlias -> true, _ -> false } {
+                    zc' = false;
+                };
+                if stl {
+                    sc' = sc + 1;
+                };
+                if rle {
+                    rc' = rc + 1;
+                };
+            };
+        };
+        pairs' = inner.ps;
+        zero_chk' = inner.zc;
+        stl_cnt' = inner.sc;
+        rle_cnt' = inner.rc;
+    };
+    NoAliasFacts(
+        pairs: st.pairs,
+        zero_runtime_overlap_checks: st.zero_chk,
+        avx2_neon_vec_legal: st.zero_chk && all_idx_ok,
+        forwarding_count: st.stl_cnt,
+        redundant_load_count: st.rle_cnt,
+        in_cryptosafe:,
+    )
+}
+
+/// Verifies one [PairAliasFact] fail-closed against [bufs] and [accesses].
+local verify_pair_fact(
+    bufs: [BufferDecl],
+    accesses: [MemAccess],
+    p: PairAliasFact,
+    zero_chk: bool,
+    in_cryptosafe: bool,
+) -> NoAliasVerifyError {
+    ai = find_access_idx(accesses, p.access_a);
+    bi = find_access_idx(accesses, p.access_b);
+    if ai < 0 || ai >= accesses.len { #missingAccess(p.access_a) } else if bi < 0 || bi >= accesses.len {
+        #missingAccess(p.access_b)
+    } else {
+        a = accesses[ai];
+        b = accesses[bi];
+        expected = compute_pair_relation(bufs, a, b, in_cryptosafe);
+        claimed_no = match p.relation { #noAlias -> true, _ -> false };
+        exp_may = match expected { #mayAlias -> true, _ -> false };
+        exp_must = match expected { #mustAlias -> true, _ -> false };
+        if claimed_no && (exp_may || exp_must) {
+            if a.buf_id == b.buf_id { #unsoundNoAliasSameBufOverlap(a.access_id, b.access_id) } else {
+                #unsoundNoAliasUnprovenUnique(a.access_id, b.access_id)
+            }
+        } else if zero_chk && (is_write(a.kind) || is_write(b.kind)) && exp_may {
+            #unsoundZeroOverlapClaim(a.access_id, b.access_id)
+        } else if p.store_to_load_forward
+            && !is_legal_stl_forward(bufs, accesses, a, b, expected, in_cryptosafe) {
+            #unsoundForwarding(a.access_id, b.access_id)
+        } else if p.redundant_load_elim && !is_legal_rle(bufs, accesses, a, b, expected, in_cryptosafe) {
+            #unsoundRedundantLoad(a.access_id, b.access_id)
+        } else { #ok }
+    }
+}
+
+/// Independent fail-closed verifier for [NoAliasFacts]. Rejects writes to read-only or unproven buffers,
+/// rejects claimed `#noAlias` on same-buffer potentially equal indices or unproven unique buffers, rejects
+/// unsound `zero_runtime_overlap_checks`, and rejects illegal store-to-load forwarding or redundant load
+/// elimination.
+verify_noalias_facts(bufs: [BufferDecl], accesses: [MemAccess], facts: NoAliasFacts) -> NoAliasVerifyError {
+    buf_err = loop i {
+        initial .err: NoAliasVerifyError = #ok;
+        while i < accesses.len && match err { #ok -> true, _ -> false };
+        acc = accesses[i];
+        bi = find_buf_idx(bufs, acc.buf_id);
+        if bi < 0 || bi >= bufs.len {
+            err' = #missingBuffer(acc.buf_id);
+        } else if is_write(acc.kind) {
+            bd = bufs[bi];
+            if buffer_is_readonly(bd) {
+                err' = #writeToReadOnlyBuffer(bd.buf_id);
+            } else if facts.zero_runtime_overlap_checks && !buffer_is_proven_unique(bd, facts.in_cryptosafe) {
+                err' = #unprovenUniqueBuffer(bd.buf_id);
+            };
+        };
+    }.err;
+    match buf_err {
+        #ok -> loop pi {
+            initial .err: NoAliasVerifyError = #ok;
+            while pi < facts.pairs.len && match err { #ok -> true, _ -> false };
+            err' = verify_pair_fact(
+                bufs,
+                accesses,
+                facts.pairs[pi],
+                facts.zero_runtime_overlap_checks,
+                facts.in_cryptosafe,
+            );
+        }.err,
+        _ -> buf_err,
+    }
+}

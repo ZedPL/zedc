@@ -1,0 +1,384 @@
+//! Pure-Zed unit and fail-closed negative-control tests for `stage1_driver.lower_num_fast`.
+//!
+//! Pure module (`PortCaps = []`). Verifies `a * b + c` / `c + a * b` AST matching, direct `IR_FMADD` emission
+//! lowering to a single 5-byte AVX2+FMA `vfmadd213sd` instruction, zero-C-call inline SSE2 `f64`
+//! `abs`/`min`/`max`/`sqrt` emission, and fail-closed `@cryptosafe` / `#secret` / type / arity guards.
+
+import bytes_util.{gi};
+import check_alloc.{AllocCheckReport, check_alloc};
+import decode.{decode_inst};
+import inst.{OP};
+import intern.interner.{SymId};
+import ir.{IR_CALL, IR_FADD, IR_FMUL, IR_RET, IrFunc, TY_F64, TY_I64};
+import ir_validate.{ir_build_block_map, ir_validate};
+import isa_tiers.{TIER_BASELINE_MASK, TIER_V3_PLUS_MASK};
+import lower.{lower_plan};
+import mop_verify.{VerifyReport, verify_machine_code};
+import regalloc.{regalloc_fn};
+import span.types.{BytePos, FileId, span_new};
+import syntax.ast.{arena_alloc_expr, arena_new};
+import syntax.ast.expr.{ExprBinary};
+import stage1_driver.ir_build.{IrBuilder, irb_close_block, irb_const_i64, irb_emit, irb_finish, irb_new};
+import stage1_driver.ir_build_ext.{irb_param_ty};
+import stage1_driver.lower_frames.{Emit, ext_pool_new};
+import stage1_driver.lower_num_fast.{
+    IR_FMADD,
+    emit_f64_abs_fast,
+    emit_f64_fmadd,
+    emit_f64_max_fast,
+    emit_f64_min_fast,
+    emit_f64_sqrt_fast,
+    is_fast_f64_builtin,
+    lower_f64_add_fast,
+    lower_num_fast_builtin,
+    match_fma_ast,
+    try_emit_f64_add_or_fma,
+};
+import stage1_driver.types.{CompileErr};
+import x64_abi_consts.{ABI};
+
+/// Finalizes [b] returning `TY_F64` vreg [ret_v] under [host_features].
+local finish_f64_fn(b: IrBuilder, ret_v: int, host_features: int) -> IrFunc {
+    (b1, _r) = irb_emit(b, IR_RET, TY_F64, ret_v, 0, 0, 0, 0);
+    b2 = irb_close_block(b1);
+    irb_finish(b2 with { host_features = host_features })
+}
+
+/// Counts occurrences of Low-ZIR opcode [target] inside [fn.ops].
+local count_ir_op(fn: IrFunc, target: int) -> int = loop i {
+    initial .cnt = 0;
+    while i < fn.ops.len;
+    if gi(fn.ops, i, -1) == target {
+        cnt' = cnt + 1;
+    };
+}.cnt;
+
+/// Decodes x86-64 machine code [code] and returns `(total_insts, target_op_count, target_op_bytes)`.
+local count_x64_op(code: [int], target_op: int) -> (int, int, int) {
+    st = loop {
+        initial off = 0;
+        initial .tot = 0;
+        initial .cnt = 0;
+        initial .bytes = 0;
+        initial .ok = true;
+        while off < code.len && ok;
+        match decode_inst(code, off) {
+            #decodeError -> {
+                ok' = false;
+            },
+            res -> {
+                tot' = tot + 1;
+                if res.inst.op == target_op {
+                    cnt' = cnt + 1;
+                    bytes' = bytes + (res.next_off - off);
+                };
+                off' = res.next_off;
+            },
+        };
+    };
+    if st.ok then (st.tot, st.cnt, st.bytes) else (-1, -1, -1)
+}
+
+/// Runs full `ir_validate` + `regalloc_fn` + `check_alloc` + `lower_plan` + `verify_machine_code` on [fn].
+local compile_verify_x64(fn: IrFunc) -> [int] | #failed = match ir_validate(fn) {
+    #invalidIr -> #failed,
+    #cryptoViolation -> #failed,
+    _taint -> match ir_build_block_map(fn) {
+        #invalidIr -> #failed,
+        vblk -> {
+            ra = regalloc_fn(fn, vblk, ABI[#ra_max_callee_gprs], ABI[#ra_max_caller_gprs], ABI[#ra_max_xmms]);
+            if !(check_alloc(fn, vblk, ra) is AllocCheckReport) { #failed } else {
+                match lower_plan(fn, vblk, ra) {
+                    #invalidIr -> #failed,
+                    unit -> {
+                        rep = verify_machine_code(
+                            unit.code,
+                            unit.reloc_offs,
+                            unit.host_features,
+                            unit.cryptosafe,
+                            0,
+                            0,
+                        );
+                        if rep is VerifyReport then unit.code else #failed
+                    },
+                }
+            }
+        },
+    },
+};
+
+/// Returns `true` iff [res] is a `#crypto` [CompileErr].
+local is_crypto_err(res: (IrBuilder, int) | CompileErr) -> bool = match res {
+    #err(e) -> e.kind == #crypto,
+    _ -> false,
+};
+
+/// Returns `true` iff [res] is a `#check` [CompileErr].
+local is_check_err(res: (IrBuilder, int) | CompileErr) -> bool = match res {
+    #err(e) -> e.kind == #check,
+    _ -> false,
+};
+
+/// Returns `true` iff builtin lowering [res] is a `#crypto` [CompileErr].
+local is_builtin_crypto_err(res: (Emit, _) | CompileErr) -> bool = match res {
+    #err(e) -> e.kind == #crypto,
+    _ -> false,
+};
+
+/// Returns `true` iff builtin lowering [res] is a `#check` [CompileErr].
+local is_builtin_check_err(res: (Emit, _) | CompileErr) -> bool = match res {
+    #err(e) -> e.kind == #check,
+    _ -> false,
+};
+
+/// Verifies AST pattern matching for `a * b + c`, `c + a * b`, non-FMA ops, and `@cryptosafe` fail-closed.
+test_match_fma_ast_patterns_and_cryptosafe() -> bool {
+    sp = span_new(FileId(raw: 0), BytePos(raw: 0), BytePos(raw: 0));
+    (ar1, ea) = arena_alloc_expr(arena_new(), #name(SymId(raw: 1)), sp);
+    (ar2, eb) = arena_alloc_expr(ar1, #name(SymId(raw: 2)), sp);
+    (ar3, ec) = arena_alloc_expr(ar2, #name(SymId(raw: 3)), sp);
+    (ar4, mul_ab) = arena_alloc_expr(ar3, #binary(ExprBinary(op: #mul, lhs: ea, rhs: eb)), sp);
+    (ar5, fma_lhs) = arena_alloc_expr(ar4, #binary(ExprBinary(op: #add, lhs: mul_ab, rhs: ec)), sp);
+    (ar6, fma_rhs) = arena_alloc_expr(ar5, #binary(ExprBinary(op: #add, lhs: ec, rhs: mul_ab)), sp);
+    (ar7, plain_add) = arena_alloc_expr(ar6, #binary(ExprBinary(op: #add, lhs: ea, rhs: eb)), sp);
+    (ar8, fms_sub) = arena_alloc_expr(ar7, #binary(ExprBinary(op: #sub, lhs: mul_ab, rhs: ec)), sp);
+
+    m_lhs = match_fma_ast(ar8, fma_lhs, false);
+    m_rhs = match_fma_ast(ar8, fma_rhs, false);
+    m_add = match_fma_ast(ar8, plain_add, false);
+    m_sub = match_fma_ast(ar8, fms_sub, false);
+    m_cs_lhs = match_fma_ast(ar8, fma_lhs, true);
+    m_cs_rhs = match_fma_ast(ar8, fma_rhs, true);
+
+    lhs_ok = m_lhs.matched && m_lhs.lhs_mul && m_lhs.a == ea && m_lhs.b == eb && m_lhs.c == ec;
+    rhs_ok = m_rhs.matched && !m_rhs.lhs_mul && m_rhs.a == ea && m_rhs.b == eb && m_rhs.c == ec;
+    neg_ok = !m_add.matched && !m_sub.matched && !m_cs_lhs.matched && !m_cs_rhs.matched;
+    lhs_ok && rhs_ok && neg_ok
+}
+
+/// Verifies direct `IR_FMADD` emission (`a * b + c` and `c + a * b`) lowers to one 5-byte `vfmadd213sd`.
+test_emit_f64_fmadd_and_vfmadd213sd_x64() -> bool {
+    (b1, pa) = irb_param_ty(irb_new(false), 0, TY_F64, 0);
+    (b2, pb) = irb_param_ty(b1, 1, TY_F64, 0);
+    (b3, pc) = irb_param_ty(b2, 2, TY_F64, 0);
+
+    direct_ok = match emit_f64_fmadd(b3, false, pa, pb, pc) {
+        #err(_) -> false,
+        (b4, vf) -> {
+            fn = finish_f64_fn(b4, vf, TIER_V3_PLUS_MASK);
+            has_fma_ir = count_ir_op(fn, IR_FMADD) == 1 && count_ir_op(fn, IR_CALL) == 0;
+            match compile_verify_x64(fn) {
+                #failed -> false,
+                code -> {
+                    (_, fma_cnt, fma_bytes) = count_x64_op(code, OP[#vfmadd213sd]);
+                    (_, mul_cnt, _) = count_x64_op(code, OP[#mulsd]);
+                    (_, add_cnt, _) = count_x64_op(code, OP[#addsd]);
+                    has_fma_ir && fma_cnt == 1 && fma_bytes == 5 && mul_cnt == 0 && add_cnt == 0
+                },
+            }
+        },
+    };
+
+    // Intra-block `a * b + c` and `c + a * b` fusion via `try_emit_f64_add_or_fma`.
+    (bm, vmul) = irb_emit(b3, IR_FMUL, TY_F64, pa, pb, 0, 0, 0);
+    lhs_fused = match try_emit_f64_add_or_fma(bm, false, vmul, pc) {
+        #err(_) -> false,
+        (b5, vout, fused) -> fused
+            && gi(b5.ops, vout, -1) == IR_FMADD
+            && gi(b5.a0, vout, -1) == pa
+            && gi(b5.a1, vout, -1) == pb
+            && gi(b5.a2, vout, -1) == pc,
+    };
+    rhs_fused = match try_emit_f64_add_or_fma(bm, false, pc, vmul) {
+        #err(_) -> false,
+        (b6, vout, fused) -> fused
+            && gi(b6.ops, vout, -1) == IR_FMADD
+            && gi(b6.a0, vout, -1) == pa
+            && gi(b6.a1, vout, -1) == pb
+            && gi(b6.a2, vout, -1) == pc,
+    };
+    plain_ok = match try_emit_f64_add_or_fma(b3, false, pa, pb) {
+        #err(_) -> false,
+        (b7, vout, fused) -> !fused && gi(b7.ops, vout, -1) == IR_FADD,
+    };
+    direct_ok && lhs_fused && rhs_fused && plain_ok
+}
+
+/// Verifies inline SSE2 `f64` `sqrt`, `abs`, `min`, `max` emit zero C calls and pass full x64 verification.
+test_fast_inline_f64_sqrt_abs_min_max_x64() -> bool {
+    (b1, pa) = irb_param_ty(irb_new(false), 0, TY_F64, 0);
+    (b2, pb) = irb_param_ty(b1, 1, TY_F64, 0);
+
+    sqrt_ok = match emit_f64_sqrt_fast(b2, pa) {
+        #err(_) -> false,
+        (bs, vs) -> {
+            fn = finish_f64_fn(bs, vs, TIER_BASELINE_MASK);
+            match compile_verify_x64(fn) {
+                #failed -> false,
+                code -> {
+                    (_, sq_cnt, _) = count_x64_op(code, OP[#sqrtsd]);
+                    count_ir_op(fn, IR_CALL) == 0 && sq_cnt == 1
+                },
+            }
+        },
+    };
+    abs_ok = match emit_f64_abs_fast(b2, pa) {
+        #err(_) -> false,
+        (ba, va) -> {
+            fn = finish_f64_fn(ba, va, TIER_BASELINE_MASK);
+            match compile_verify_x64(fn) {
+                #failed -> false,
+                code -> {
+                    (_, xor_cnt, _) = count_x64_op(code, OP[#xorpd]);
+                    (_, cmp_cnt, _) = count_x64_op(code, OP[#ucomisd]);
+                    (_, sub_cnt, _) = count_x64_op(code, OP[#subsd]);
+                    count_ir_op(fn, IR_CALL) == 0 && xor_cnt >= 1 && cmp_cnt == 1 && sub_cnt == 1
+                },
+            }
+        },
+    };
+    min_ok = match emit_f64_min_fast(b2, pa, pb) {
+        #err(_) -> false,
+        (bmn, vmn) -> {
+            fn = finish_f64_fn(bmn, vmn, TIER_BASELINE_MASK);
+            match compile_verify_x64(fn) {
+                #failed -> false,
+                code -> {
+                    (_, cmp_cnt, _) = count_x64_op(code, OP[#ucomisd]);
+                    count_ir_op(fn, IR_CALL) == 0 && cmp_cnt == 2
+                },
+            }
+        },
+    };
+    max_ok = match emit_f64_max_fast(b2, pa, pb) {
+        #err(_) -> false,
+        (bmx, vmx) -> {
+            fn = finish_f64_fn(bmx, vmx, TIER_BASELINE_MASK);
+            match compile_verify_x64(fn) {
+                #failed -> false,
+                code -> {
+                    (_, cmp_cnt, _) = count_x64_op(code, OP[#ucomisd]);
+                    count_ir_op(fn, IR_CALL) == 0 && cmp_cnt == 2
+                },
+            }
+        },
+    };
+    sqrt_ok && abs_ok && min_ok && max_ok
+}
+
+/// Verifies `is_fast_f64_builtin`, `lower_f64_add_fast`, and `lower_num_fast_builtin` with zero `ExtPool`
+/// entries.
+test_lower_num_fast_builtin_and_add_dispatch() -> bool {
+    names_ok = is_fast_f64_builtin("abs")
+        && is_fast_f64_builtin("fabs")
+        && is_fast_f64_builtin("sqrt")
+        && is_fast_f64_builtin("min")
+        && is_fast_f64_builtin("max")
+        && is_fast_f64_builtin("fma")
+        && is_fast_f64_builtin("fmadd")
+        && !is_fast_f64_builtin("sin")
+        && !is_fast_f64_builtin("pow");
+
+    (b1, pa) = irb_param_ty(irb_new(false), 0, TY_F64, 0);
+    (b2, pb) = irb_param_ty(b1, 1, TY_F64, 0);
+    (b3, pc) = irb_param_ty(b2, 2, TY_F64, 0);
+    (b4, vmul) = irb_emit(b3, IR_FMUL, TY_F64, pa, pb, 0, 0, 0);
+    (b5, ki) = irb_const_i64(b4, 7);
+    em = Emit(b: b5, exts: ext_pool_new());
+
+    add_fused_ok = match lower_f64_add_fast(em, false, #val(vmul, #f64), #val(pc, #f64)) {
+        #err(_) -> false,
+        (em1, #val(vout, #f64), fused) -> fused
+            && em1.exts.names.len == 0
+            && gi(em1.b.ops, vout, -1) == IR_FMADD,
+        _ -> false,
+    };
+    int_coerce_ok = match lower_f64_add_fast(em, false, #val(pa, #f64), #val(ki, #int)) {
+        #err(_) -> false,
+        (em1, #val(_, #f64), fused) -> !fused && em1.exts.names.len == 0,
+        _ -> false,
+    };
+    abs_ok = match lower_num_fast_builtin(em, false, "abs", [#val(pa, #f64)]) {
+        #err(_) -> false,
+        (em1, #val(_, #f64)) -> em1.exts.names.len == 0,
+        _ -> false,
+    };
+    sqrt_ok = match lower_num_fast_builtin(em, false, "sqrt", [#val(ki, #int)]) {
+        #err(_) -> false,
+        (em1, #val(_, #f64)) -> em1.exts.names.len == 0,
+        _ -> false,
+    };
+    min_ok = match lower_num_fast_builtin(em, false, "min", [#val(pa, #f64), #val(pb, #f64)]) {
+        #err(_) -> false,
+        (em1, #val(_, #f64)) -> em1.exts.names.len == 0,
+        _ -> false,
+    };
+    fma_ok = match lower_num_fast_builtin(
+        em,
+        false,
+        "fma",
+        [#val(pa, #f64), #val(pb, #f64), #val(pc, #f64)],
+    ) {
+        #err(_) -> false,
+        (em1, #val(vout, #f64)) -> em1.exts.names.len == 0 && gi(em1.b.ops, vout, -1) == IR_FMADD,
+        _ -> false,
+    };
+    names_ok && add_fused_ok && int_coerce_ok && abs_ok && sqrt_ok && min_ok && fma_ok
+}
+
+/// Verifies fail-closed negative controls for `@cryptosafe`, `#secret` taint, bad vregs, and wrong arity.
+test_fail_closed_cryptosafe_and_invalid_inputs() -> bool {
+    (b1, pa) = irb_param_ty(irb_new(false), 0, TY_F64, 0);
+    (b2, pb) = irb_param_ty(b1, 1, TY_F64, 0);
+    (b3, pc) = irb_param_ty(b2, 2, TY_F64, 0);
+    (b4, psec) = irb_param_ty(b3, 3, TY_F64, 1);
+    (b5, pi64) = irb_param_ty(b4, 4, TY_I64, 0);
+    (b6, vmul) = irb_emit(b5, IR_FMUL, TY_F64, pa, pb, 0, 0, 0);
+    em = Emit(b: b6, exts: ext_pool_new());
+
+    (cs1, ca) = irb_param_ty(irb_new(true), 0, TY_F64, 0);
+    (cs2, cb) = irb_param_ty(cs1, 1, TY_F64, 0);
+    (cs3, cc) = irb_param_ty(cs2, 2, TY_F64, 0);
+    (cs4, csec) = irb_param_ty(cs3, 3, TY_F64, 1);
+    (cs5, cmul) = irb_emit(cs4, IR_FMUL, TY_F64, ca, cb, 0, 0, 0);
+
+    // @cryptosafe guards: reject FMA & branching abs/min/max; refuse fusion in try_emit_f64_add_or_fma.
+    cs_add_unfused = match try_emit_f64_add_or_fma(b6, true, vmul, pc) {
+        #err(_) -> false,
+        (br, vout, fused) -> !fused && gi(br.ops, vout, -1) == IR_FADD,
+    };
+    cs_builder_unfused = match try_emit_f64_add_or_fma(cs5, false, cmul, cc) {
+        #err(_) -> false,
+        (br, vout, fused) -> !fused && gi(br.ops, vout, -1) == IR_FADD,
+    };
+    cs_reject_ok = is_crypto_err(emit_f64_fmadd(b6, true, pa, pb, pc))
+        && is_crypto_err(emit_f64_fmadd(cs5, false, ca, cb, cc))
+        && is_crypto_err(emit_f64_abs_fast(cs5, ca))
+        && is_crypto_err(emit_f64_min_fast(cs5, ca, cb))
+        && is_crypto_err(emit_f64_max_fast(cs5, ca, cb))
+        && is_builtin_crypto_err(lower_num_fast_builtin(em, true, "abs", [#val(pa, #f64)]))
+        && is_builtin_crypto_err(lower_num_fast_builtin(em, true, "min", [#val(pa, #f64), #val(pb, #f64)]))
+        && is_builtin_crypto_err(
+            lower_num_fast_builtin(em, true, "fma", [#val(pa, #f64), #val(pb, #f64), #val(pc, #f64)]),
+        );
+
+    // #secret operand guards.
+    sec_reject_ok = is_crypto_err(emit_f64_fmadd(b6, false, psec, pb, pc))
+        && is_crypto_err(emit_f64_abs_fast(b6, psec))
+        && is_crypto_err(emit_f64_min_fast(b6, psec, pb))
+        && is_crypto_err(emit_f64_sqrt_fast(cs5, csec));
+
+    // Malformed / wrong-type / wrong-arity / unsupported-builtin guards.
+    chk_reject_ok = is_check_err(emit_f64_fmadd(b6, false, pi64, pb, pc))
+        && is_check_err(emit_f64_fmadd(b6, false, -1, pb, pc))
+        && is_check_err(emit_f64_sqrt_fast(b6, pi64))
+        && is_check_err(emit_f64_abs_fast(b6, 999))
+        && is_check_err(emit_f64_min_fast(b6, pa, pi64))
+        && is_builtin_check_err(lower_num_fast_builtin(em, false, "abs", [#val(pa, #f64), #val(pb, #f64)]))
+        && is_builtin_check_err(lower_num_fast_builtin(em, false, "min", [#val(pa, #f64)]))
+        && is_builtin_check_err(lower_num_fast_builtin(em, false, "fma", [#val(pa, #f64), #val(pb, #f64)]))
+        && is_builtin_check_err(lower_num_fast_builtin(em, false, "sqrt", [#void]))
+        && is_builtin_check_err(lower_num_fast_builtin(em, false, "sin", [#val(pa, #f64)]));
+
+    cs_add_unfused && cs_builder_unfused && cs_reject_ok && sec_reject_ok && chk_reject_ok
+}
