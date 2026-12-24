@@ -1,0 +1,389 @@
+//! Tight-loop scalar and homogeneous-array unboxing planner & redundant-cast eliminator
+//! (`opt.unbox_scalars`).
+//!
+//! Identifies `Theta` loop-carried `int`/`f64` scalars and homogeneous `[f64]`/`[int]` array accesses where
+//! boxing/unboxing occurs per iteration, planning register-resident unboxed `i64`/`f64` representations
+//! (`#unboxedScalar`) and eliminating redundant identity casts (`#castToF64` on `#f64`, `#castToInt` on
+//! machine-word `#int`). Strictly fail-closed on polymorphic/unbounded/escaping values and `@cryptosafe`.
+
+import zir.facts.{EdgeFact, ValueRepr};
+import zir.facts_repr.{int_domain_fits_machine_word};
+import zir.ir.{
+    ZirModule,
+    zir_edge_fact,
+    zir_is_cryptosafe_func,
+    zir_node_inputs,
+    zir_node_outputs,
+    zir_region_pool_slice,
+};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.ir_ops.{PrimOp};
+
+/// Specialized unboxed register or contiguous element representation planned for a `Theta` value.
+type UnboxKind = #unboxedI64 | #unboxedF64 | #unboxedArrayF64 | #unboxedArrayI64;
+
+/// Single unboxing decision produced by [unbox_theta_scalars].
+struct UnboxPlanEntry {
+    region_id: RegionId,
+    value_id: ValueId,
+    kind: UnboxKind,
+    repr: ValueRepr,
+    is_loop_carried: bool,
+}
+
+/// Summary counters returned by [unbox_theta_scalars].
+struct UnboxReport {
+    scalars_unboxed: int,
+    arrays_unboxed: int,
+    box_ops_eliminated: int,
+    skipped_cryptosafe: int,
+    skipped_polymorphic: int,
+    skipped_escaping: int,
+}
+
+/// Output of [unbox_theta_scalars].
+struct UnboxOut { module: ZirModule, entries: [UnboxPlanEntry], report: UnboxReport }
+
+/// Returns a zero-initialized [UnboxReport].
+unbox_report_empty() -> UnboxReport = UnboxReport(
+    scalars_unboxed: 0,
+    arrays_unboxed: 0,
+    box_ops_eliminated: 0,
+    skipped_cryptosafe: 0,
+    skipped_polymorphic: 0,
+    skipped_escaping: 0,
+);
+
+/// Returns `true` iff [op] is a closed scalar arithmetic, bitwise, or comparison primitive that keeps
+/// register-resident `i64`/`f64` values unboxed without escaping.
+local is_closed_scalar_prim(op: PrimOp) -> bool = match op {
+    #add -> true,
+    #sub -> true,
+    #mul -> true,
+    #div -> true,
+    #mod -> true,
+    #neg -> true,
+    #abs -> true,
+    #eq -> true,
+    #ne -> true,
+    #lt -> true,
+    #le -> true,
+    #gt -> true,
+    #ge -> true,
+    #bitAnd -> true,
+    #bitOr -> true,
+    #bitXor -> true,
+    #bitNot -> true,
+    #shl -> true,
+    #shr -> true,
+    #castToF64 -> true,
+    #castToInt -> true,
+    #arrayGet -> true,
+    #arraySet -> true,
+    #arrayPush -> true,
+    #arrayLen -> true,
+    _ -> false,
+};
+
+/// Returns `true` iff [op] is an array primitive safe for homogeneous unboxed `[f64]` / `[int]` buffers.
+local is_closed_array_prim(op: PrimOp) -> bool = match op {
+    #arrayGet -> true,
+    #arraySet -> true,
+    #arrayPush -> true,
+    #arrayLen -> true,
+    _ -> false,
+};
+
+/// Checks whether [vid] is used inside [nid] (appearing in `zir_node_inputs(m, nid)`).
+local node_uses_val(m: ZirModule, nid: NodeId, vid: ValueId) -> bool {
+    ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+    loop i {
+        initial .hit = false;
+        while i < ins.len && !hit;
+        hit' = ins[i] == vid;
+    }.hit
+}
+
+/// Returns `true` iff [vid] escapes [rid] via a call, closure, port, aggregate constructor, or unknown op.
+local value_escapes_theta(m: ZirModule, rid: RegionId, vid: ValueId, is_array: bool) -> bool {
+    if rid < 0 || rid >= m.regions.len { true } else {
+        reg = m.regions[rid];
+        loop i {
+            initial .esc = false;
+            while i < reg.nodes.len && !esc;
+            nid = reg.nodes[i];
+            if nid >= 0 && nid < m.nodes.len && node_uses_val(m, nid, vid) {
+                ok = match m.nodes[nid].kind {
+                    #prim(op) -> if is_array then is_closed_array_prim(op) else is_closed_scalar_prim(op),
+                    #returnNode -> true,
+                    _ -> false,
+                };
+                if !ok {
+                    esc' = true;
+                };
+            };
+        }.esc
+    }
+}
+
+/// Returns `true` iff homogeneous array [vid] has at least one `#arrayGet`/`#arraySet`/`#arrayPush` access
+/// inside [rid].
+local array_accessed_in_theta(m: ZirModule, rid: RegionId, vid: ValueId) -> bool {
+    if rid < 0 || rid >= m.regions.len { false } else {
+        reg = m.regions[rid];
+        loop i {
+            initial .hit = false;
+            while i < reg.nodes.len && !hit;
+            nid = reg.nodes[i];
+            if nid >= 0 && nid < m.nodes.len && node_uses_val(m, nid, vid) {
+                hit' = match m.nodes[nid].kind {
+                    #prim(#arrayGet) -> true,
+                    #prim(#arraySet) -> true,
+                    #prim(#arrayPush) -> true,
+                    _ -> false,
+                };
+            };
+        }.hit
+    }
+}
+
+/// Classifies an `EdgeFact` into an unboxing candidate, `#polymorphic`, or `#notCandidate`.
+local classify_edge_unbox(ef: EdgeFact) -> #candidate(UnboxKind, ValueRepr, bool)
+    | #polymorphic
+    | #notCandidate {
+    match ef.ty {
+        #f64 -> #candidate(#unboxedF64, #unboxedScalar, false),
+        #int -> match ef.domain {
+            #none -> #polymorphic,
+            dom -> if int_domain_fits_machine_word(dom) {
+                #candidate(#unboxedI64, #unboxedScalar, false)
+            } else { #polymorphic },
+        },
+        #array(#f64) -> #candidate(#unboxedArrayF64, #unboxedScalar, true),
+        #array(#int) -> #candidate(#unboxedArrayI64, #unboxedScalar, true),
+        #unknown -> #polymorphic,
+        #union(_) -> #polymorphic,
+        #atomAny -> #polymorphic,
+        _ -> #notCandidate,
+    }
+}
+
+/// Collects all `Theta` body `RegionId`s reachable from [root_rid] in a single function.
+local collect_theta_bodies(m: ZirModule, root_rid: RegionId) -> [RegionId] {
+    loop {
+        initial .stk: [RegionId] = [root_rid];
+        initial .thetas: [RegionId] = [];
+        while stk.len > 0;
+        (rest, rid) = stk.pop();
+        if rid < 0 || rid >= m.regions.len {
+            stk' = rest;
+        } else {
+            reg = m.regions[rid];
+            st = loop i {
+                initial .s = rest;
+                initial .ts = thetas;
+                while i < reg.nodes.len;
+                nid = reg.nodes[i];
+                if nid >= 0 && nid < m.nodes.len {
+                    (s1, ts1) = match m.nodes[nid].kind {
+                        #theta(b_rid) -> (s.push(b_rid), ts.push(b_rid)),
+                        #gamma(brs) -> (
+                            match zir_region_pool_slice(m, brs) {
+                                #some(rs) -> loop j {
+                                    initial .acc = s;
+                                    while j < rs.len;
+                                    acc*.push(rs[j]);
+                                }.acc,
+                                #none -> s,
+                            },
+                            ts,
+                        ),
+                        #elseHandle(eb, _, def_arm) -> {
+                            sa = s.push(eb);
+                            sb = match def_arm { #some(dr) -> sa.push(dr), #none -> sa };
+                            (sb, ts)
+                        },
+                        _ -> (s, ts),
+                    };
+                    s' = s1;
+                    ts' = ts1;
+                };
+            };
+            stk' = st.s;
+            thetas' = st.ts;
+        };
+    }.thetas
+}
+
+/// Rewrites uses of [old_v] to [new_v] across `rid`'s remaining nodes and `results`, dropping [drop_nid].
+local elide_identity_cast(
+    m: ZirModule,
+    rid: RegionId,
+    drop_nid: NodeId,
+    old_v: ValueId,
+    new_v: ValueId,
+) -> ZirModule {
+    if rid < 0 || rid >= m.regions.len { m } else {
+        reg = m.regions[rid];
+        kept = loop i {
+            initial .ns: [NodeId] = [];
+            while i < reg.nodes.len;
+            nid = reg.nodes[i];
+            if nid != drop_nid {
+                ns*.push(nid);
+            };
+        }.ns;
+        vp1 = loop i {
+            initial .vp = m.value_pool;
+            while i < kept.len;
+            nid = kept[i];
+            if nid >= 0 && nid < m.nodes.len {
+                isp = m.nodes[nid].inputs;
+                vp' = loop k {
+                    initial .p = vp;
+                    while k < isp.len;
+                    idx = isp.start + k;
+                    if idx >= 0 && idx < p.len && p[idx] == old_v {
+                        p' = p.set(idx, new_v);
+                    };
+                }.p;
+            };
+        }.vp;
+        res1 = loop j {
+            initial .rs: [ValueId] = [];
+            while j < reg.results.len;
+            rv = reg.results[j];
+            rs*.push(if rv == old_v then new_v else rv);
+        }.rs;
+        regs1 = m.regions.set(rid, reg with { nodes = kept, results = res1 });
+        m with { value_pool = vp1, regions = regs1 }
+    }
+}
+
+/// Returns `true` iff [nid] is a redundant identity cast (`#castToF64` on `#f64`, `#castToInt` on i64
+/// `#int`).
+local is_redundant_identity_cast(cur: ZirModule, nid: NodeId, in_v: ValueId) -> bool {
+    match cur.nodes[nid].kind {
+        #prim(#castToF64) -> match zir_edge_fact(cur, in_v) {
+            #some(ef) -> match ef.ty { #f64 -> true, _ -> false },
+            #none -> false,
+        },
+        #prim(#castToInt) -> match zir_edge_fact(cur, in_v) {
+            #some(ef) -> match ef.ty {
+                #int -> match ef.domain { #none -> false, dom -> int_domain_fits_machine_word(dom) },
+                _ -> false,
+            },
+            #none -> false,
+        },
+        _ -> false,
+    }
+}
+
+/// Eliminates redundant identity casts (`#castToF64` on `#f64`, `#castToInt` on machine-word `#int`) in
+/// `Theta` body [rid], returning `(updated_module, eliminated_count)`.
+local eliminate_redundant_box_casts(m: ZirModule, rid: RegionId) -> (ZirModule, int) {
+    if rid < 0 || rid >= m.regions.len { (m, 0) } else {
+        orig = m.regions[rid].nodes;
+        st = loop i {
+            initial .cur = m;
+            initial .elided = 0;
+            while i < orig.len;
+            nid = orig[i];
+            if nid >= 0 && nid < cur.nodes.len {
+                ins: [ValueId] = match zir_node_inputs(cur, nid) { #some(xs) -> xs, #none -> [] };
+                outs: [ValueId] = match zir_node_outputs(cur, nid) { #some(xs) -> xs, #none -> [] };
+                if ins.len == 1 && outs.len == 1 {
+                    in_v = ins[0];
+                    out_v = outs[0];
+                    if is_redundant_identity_cast(cur, nid, in_v) {
+                        cur' = elide_identity_cast(cur, rid, nid, out_v, in_v);
+                        elided' = elided + 1;
+                    };
+                };
+            };
+        };
+        (st.cur, st.elided)
+    }
+}
+
+/// Analyzes one `Theta` body region [rid], appending [UnboxPlanEntry] items and eliminating redundant casts.
+local process_theta_region(
+    m: ZirModule,
+    rid: RegionId,
+    entries: [UnboxPlanEntry],
+    rep: UnboxReport,
+) -> UnboxOut {
+    if rid < 0 || rid >= m.regions.len { UnboxOut(module: m, entries:, report: rep) } else {
+        reg = m.regions[rid];
+        pst = loop i {
+            initial .ents: [UnboxPlanEntry] = entries;
+            initial .r = rep;
+            while i < reg.params.len;
+            vid = reg.params[i];
+            (ents1, r1) = match zir_edge_fact(m, vid) {
+                #none -> (ents, r with { skipped_polymorphic = r.skipped_polymorphic + 1 }),
+                #some(ef) -> match classify_edge_unbox(ef) {
+                    #notCandidate -> (ents, r),
+                    #polymorphic -> (ents, r with { skipped_polymorphic = r.skipped_polymorphic + 1 }),
+                    #candidate(kind, repr, is_arr) -> if value_escapes_theta(m, rid, vid, is_arr) {
+                        (ents, r with { skipped_escaping = r.skipped_escaping + 1 })
+                    } else if is_arr {
+                        if array_accessed_in_theta(m, rid, vid) {
+                            e = UnboxPlanEntry(
+                                region_id: rid,
+                                value_id: vid,
+                                kind:,
+                                repr:,
+                                is_loop_carried: true,
+                            );
+                            (ents.push(e), r with { arrays_unboxed = r.arrays_unboxed + 1 })
+                        } else { (ents, r) }
+                    } else {
+                        e = UnboxPlanEntry(
+                            region_id: rid,
+                            value_id: vid,
+                            kind:,
+                            repr:,
+                            is_loop_carried: true,
+                        );
+                        (ents.push(e), r with { scalars_unboxed = r.scalars_unboxed + 1 })
+                    },
+                },
+            };
+            ents' = ents1;
+            r' = r1;
+        };
+        (m2, elided) = eliminate_redundant_box_casts(m, rid);
+        r2 = pst.r with { box_ops_eliminated = pst.r.box_ops_eliminated + elided };
+        UnboxOut(module: m2, entries: pst.ents, report: r2)
+    }
+}
+
+/// Runs tight-loop scalar & homogeneous-array unboxing planning and redundant-cast elimination over [m].
+unbox_theta_scalars(m: ZirModule) -> UnboxOut {
+    st = loop fid {
+        initial .cur = m;
+        initial .ents: [UnboxPlanEntry] = [];
+        initial .rep = unbox_report_empty();
+        while fid < cur.funcs.len;
+        if zir_is_cryptosafe_func(cur, fid) {
+            rep' = rep with { skipped_cryptosafe = rep.skipped_cryptosafe + 1 };
+        } else {
+            thetas = collect_theta_bodies(cur, cur.funcs[fid].body);
+            tst = loop j {
+                initial .cm = cur;
+                initial .ce = ents;
+                initial .cr = rep;
+                while j < thetas.len;
+                out = process_theta_region(cm, thetas[j], ce, cr);
+                cm' = out.module;
+                ce' = out.entries;
+                cr' = out.report;
+            };
+            cur' = tst.cm;
+            ents' = tst.ce;
+            rep' = tst.cr;
+        };
+    };
+    UnboxOut(module: st.cur, entries: st.ents, report: st.rep)
+}

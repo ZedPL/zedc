@@ -1,0 +1,370 @@
+//! Perceus uniqueness-guided in-place Copy-On-Write specialization (`opt.cow_inplace`).
+//!
+//! When `#arraySet` or `#arrayPush` operates on a statically `#unique` (`rc == 1`, `#owned`, dead after
+//! update) array inside a `Theta` loop (e.g. `nbody`, `gemm`, `mlp_backprop`, `chess`, `lz77`, `fft_lu`),
+//! specializes the site to `#arraySetInPlace` / `#arrayPushInPlace` and attaches `#tryReuse` in the
+//! `ModuleRcPlan` for zero-allocation, zero-copy in-place mutation. Strictly fail-closed (keeping standard
+//! COW) on `@cryptosafe`, `#shared`, `#borrowed`, aliased/live-after-update, or escaping arrays.
+
+import zir.ir.{
+    ZirModule,
+    zir_edge_fact,
+    zir_is_cryptosafe_func,
+    zir_node_inputs,
+    zir_node_outputs,
+    zir_region_pool_slice,
+};
+import zir.ir_ids.{NodeId, RegionId, ValueId};
+import zir.rc_model.{ModuleRcPlan, NodeRcOps, RcOp, rc_plan_node};
+
+/// Specialized or fallback Copy-On-Write operation for an array mutation site.
+type CowOp = #arraySetInPlace | #arrayPushInPlace | #arraySetCow | #arrayPushCow;
+
+/// Specialization decision recorded for a single `#arraySet` or `#arrayPush` node.
+struct CowInPlaceSite {
+    region_id: RegionId,
+    node_id: NodeId,
+    array_val: ValueId,
+    out_val: ValueId,
+    specialized_op: CowOp,
+    in_theta: bool,
+}
+
+/// Summary counters returned by [specialize_cow_inplace].
+struct CowInPlaceReport {
+    sets_specialized: int,
+    pushes_specialized: int,
+    skipped_cryptosafe: int,
+    skipped_shared_or_borrowed: int,
+    skipped_aliased_or_live: int,
+    skipped_escaping: int,
+}
+
+/// Output of [specialize_cow_inplace].
+struct CowInPlacePlan { sites: [CowInPlaceSite], rc_plan: ModuleRcPlan, report: CowInPlaceReport }
+
+/// Returns a zero-initialized [CowInPlaceReport].
+cow_inplace_report_empty() -> CowInPlaceReport = CowInPlaceReport(
+    sets_specialized: 0,
+    pushes_specialized: 0,
+    skipped_cryptosafe: 0,
+    skipped_shared_or_borrowed: 0,
+    skipped_aliased_or_live: 0,
+    skipped_escaping: 0,
+);
+
+/// Returns `true` iff any `#arraySet` or `#arrayPush` was specialized to in-place mutation.
+cow_inplace_changed(rep: CowInPlaceReport) -> bool = rep.sets_specialized > 0 || rep.pushes_specialized > 0;
+
+/// Checks whether [vid] appears in `zir_node_inputs(m, nid)`.
+local node_uses_val(m: ZirModule, nid: NodeId, vid: ValueId) -> bool {
+    ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+    loop i {
+        initial .hit = false;
+        while i < ins.len && !hit;
+        hit' = ins[i] == vid;
+    }.hit
+}
+
+/// Returns `true` iff [ops] contains a `#dup(vid)` operation.
+local rc_ops_has_dup(ops: [RcOp], vid: ValueId) -> bool {
+    loop i {
+        initial .hit = false;
+        while i < ops.len && !hit;
+        hit' = match ops[i] { #dup(v) -> v == vid, _ -> false };
+    }.hit
+}
+
+/// Returns `true` iff [ops] already contains `#tryReuse(vid, nid)`.
+local rc_ops_has_reuse(ops: [RcOp], vid: ValueId, nid: NodeId) -> bool {
+    loop i {
+        initial .hit = false;
+        while i < ops.len && !hit;
+        hit' = match ops[i] { #tryReuse(v, n) -> v == vid && n == nid, _ -> false };
+    }.hit
+}
+
+/// Removes any `#drop(vid)` entries from [ops] once ownership is consumed by `#tryReuse`.
+local strip_drops_for(ops: [RcOp], vid: ValueId) -> [RcOp] {
+    loop i {
+        initial .out: [RcOp] = [];
+        while i < ops.len;
+        op = ops[i];
+        keep = match op { #drop(v) -> v != vid, _ -> true };
+        if keep {
+            out*.push(op);
+        };
+    }.out
+}
+
+/// Attaches `#tryReuse(arr_v, nid)` to `rc.node_ops[nid].pre` and strips redundant `#drop(arr_v)` from
+/// `post`.
+local attach_try_reuse(rc: ModuleRcPlan, nid: NodeId, arr_v: ValueId) -> ModuleRcPlan {
+    match rc_plan_node(rc, nid) {
+        #none -> rc,
+        #some(nops) -> {
+            pre1 = if rc_ops_has_reuse(nops.pre, arr_v, nid) { nops.pre } else {
+                nops.pre.push(#tryReuse(arr_v, nid))
+            };
+            post1 = strip_drops_for(nops.post, arr_v);
+            nops1 = NodeRcOps(pre: pre1, post: post1, input_modes: nops.input_modes);
+            if nid >= 0 && nid < rc.node_ops.len { rc with { node_ops = rc.node_ops.set(nid, nops1) } } else {
+                rc
+            }
+        },
+    }
+}
+
+/// Returns `true` iff [arr_v] is statically `#unique` with `#array(_)` type in `m.edge_facts` AND its
+/// `rc_plan` input mode at slot 0 of [nid] is `#owned` (when a node RC plan is present).
+local array_is_unique_owned(m: ZirModule, rc: ModuleRcPlan, nid: NodeId, arr_v: ValueId) -> bool {
+    fact_ok = match zir_edge_fact(m, arr_v) {
+        #none -> false,
+        #some(ef) -> match ef.ty { #array(_) -> ef.alias == #unique, _ -> false },
+    };
+    if !fact_ok { false } else {
+        match rc_plan_node(rc, nid) {
+            #none -> true,
+            #some(nops) -> if nops.input_modes.len == 0 { true } else {
+                match nops.input_modes[0] { #owned -> true, _ -> false }
+            },
+        }
+    }
+}
+
+/// Returns `true` iff [arr_v] escapes [rid] via any call, closure, port, aggregate, or control-flow node.
+local array_escapes_region(m: ZirModule, rid: RegionId, arr_v: ValueId) -> bool {
+    if rid < 0 || rid >= m.regions.len { true } else {
+        reg = m.regions[rid];
+        loop i {
+            initial .esc = false;
+            while i < reg.nodes.len && !esc;
+            nid = reg.nodes[i];
+            if nid >= 0 && nid < m.nodes.len && node_uses_val(m, nid, arr_v) {
+                safe = match m.nodes[nid].kind {
+                    #prim(#arrayGet) -> true,
+                    #prim(#arraySet) -> true,
+                    #prim(#arrayPush) -> true,
+                    #prim(#arrayLen) -> true,
+                    #returnNode -> true,
+                    _ -> false,
+                };
+                if !safe {
+                    esc' = true;
+                };
+            };
+        }.esc
+    }
+}
+
+/// Returns `true` iff [arr_v] is still live or duplicated at or after position [pos] in [rid].
+local array_live_or_duped_after(
+    m: ZirModule,
+    rc: ModuleRcPlan,
+    rid: RegionId,
+    pos: int,
+    arr_v: ValueId,
+) -> bool {
+    if rid < 0 || rid >= m.regions.len { true } else {
+        reg = m.regions[rid];
+        live_res = loop j {
+            initial .hit = false;
+            while j < reg.results.len && !hit;
+            hit' = reg.results[j] == arr_v;
+        }.hit;
+        if live_res { true } else {
+            loop i {
+                initial .bad = false;
+                while i < reg.nodes.len && !bad;
+                if i >= pos {
+                    nid = reg.nodes[i];
+                    dup_here = match rc_plan_node(rc, nid) {
+                        #none -> false,
+                        #some(nops) -> rc_ops_has_dup(nops.pre, arr_v) || rc_ops_has_dup(nops.post, arr_v),
+                    };
+                    used_later = i > pos && node_uses_val(m, nid, arr_v);
+                    if dup_here || used_later {
+                        bad' = true;
+                    };
+                };
+            }.bad
+        }
+    }
+}
+
+/// Collects all `Theta` body `RegionId`s reachable from [root_rid] inside a single function.
+local collect_theta_bodies(m: ZirModule, root_rid: RegionId) -> [RegionId] {
+    loop {
+        initial .stk: [RegionId] = [root_rid];
+        initial .thetas: [RegionId] = [];
+        while stk.len > 0;
+        (rest, rid) = stk.pop();
+        if rid < 0 || rid >= m.regions.len {
+            stk' = rest;
+        } else {
+            reg = m.regions[rid];
+            st = loop i {
+                initial .s = rest;
+                initial .ts = thetas;
+                while i < reg.nodes.len;
+                nid = reg.nodes[i];
+                if nid >= 0 && nid < m.nodes.len {
+                    (s1, ts1) = match m.nodes[nid].kind {
+                        #theta(b_rid) -> (s.push(b_rid), ts.push(b_rid)),
+                        #gamma(brs) -> (
+                            match zir_region_pool_slice(m, brs) {
+                                #some(rs) -> loop j {
+                                    initial .acc = s;
+                                    while j < rs.len;
+                                    acc*.push(rs[j]);
+                                }.acc,
+                                #none -> s,
+                            },
+                            ts,
+                        ),
+                        #elseHandle(eb, _, def_arm) -> {
+                            sa = s.push(eb);
+                            sb = match def_arm { #some(dr) -> sa.push(dr), #none -> sa };
+                            (sb, ts)
+                        },
+                        _ -> (s, ts),
+                    };
+                    s' = s1;
+                    ts' = ts1;
+                };
+            };
+            stk' = st.s;
+            thetas' = st.ts;
+        };
+    }.thetas
+}
+
+/// Classifies a single `#arraySet`/`#arrayPush` site inside `Theta` body [rid].
+local eval_cow_site(
+    m: ZirModule,
+    rid: RegionId,
+    pos: int,
+    nid: NodeId,
+    op_kind: #set | #push,
+    arr_v: ValueId,
+    out_v: ValueId,
+    cur_rc: ModuleRcPlan,
+    r: CowInPlaceReport,
+) -> (CowInPlaceSite, ModuleRcPlan, CowInPlaceReport) {
+    cow_fallback: CowOp = if op_kind == #set then #arraySetCow else #arrayPushCow;
+    if !array_is_unique_owned(m, cur_rc, nid, arr_v) {
+        site = CowInPlaceSite(
+            region_id: rid,
+            node_id: nid,
+            array_val: arr_v,
+            out_val: out_v,
+            specialized_op: cow_fallback,
+            in_theta: true,
+        );
+        (site, cur_rc, r with { skipped_shared_or_borrowed = r.skipped_shared_or_borrowed + 1 })
+    } else if array_escapes_region(m, rid, arr_v) {
+        site = CowInPlaceSite(
+            region_id: rid,
+            node_id: nid,
+            array_val: arr_v,
+            out_val: out_v,
+            specialized_op: cow_fallback,
+            in_theta: true,
+        );
+        (site, cur_rc, r with { skipped_escaping = r.skipped_escaping + 1 })
+    } else if array_live_or_duped_after(m, cur_rc, rid, pos, arr_v) {
+        site = CowInPlaceSite(
+            region_id: rid,
+            node_id: nid,
+            array_val: arr_v,
+            out_val: out_v,
+            specialized_op: cow_fallback,
+            in_theta: true,
+        );
+        (site, cur_rc, r with { skipped_aliased_or_live = r.skipped_aliased_or_live + 1 })
+    } else {
+        spec_op: CowOp = if op_kind == #set then #arraySetInPlace else #arrayPushInPlace;
+        site = CowInPlaceSite(
+            region_id: rid,
+            node_id: nid,
+            array_val: arr_v,
+            out_val: out_v,
+            specialized_op: spec_op,
+            in_theta: true,
+        );
+        rc2 = attach_try_reuse(cur_rc, nid, arr_v);
+        r2 = r with {
+            sets_specialized = r.sets_specialized + (if op_kind == #set then 1 else 0),
+            pushes_specialized = r.pushes_specialized + (if op_kind == #push then 1 else 0),
+        };
+        (site, rc2, r2)
+    }
+}
+
+/// Evaluates all `#arraySet` and `#arrayPush` nodes inside `Theta` body [rid].
+local specialize_theta_cow(
+    m: ZirModule,
+    rid: RegionId,
+    rc: ModuleRcPlan,
+    sites: [CowInPlaceSite],
+    rep: CowInPlaceReport,
+) -> CowInPlacePlan {
+    if rid < 0 || rid >= m.regions.len { CowInPlacePlan(sites:, rc_plan: rc, report: rep) } else {
+        reg = m.regions[rid];
+        st = loop pos {
+            initial .cur_rc = rc;
+            initial .out_sites: [CowInPlaceSite] = sites;
+            initial .r = rep;
+            while pos < reg.nodes.len;
+            nid = reg.nodes[pos];
+            if nid >= 0 && nid < m.nodes.len {
+                op_kind: #none | #set | #push = match m.nodes[nid].kind {
+                    #prim(#arraySet) -> #set,
+                    #prim(#arrayPush) -> #push,
+                    _ -> #none,
+                };
+                if op_kind == #set || op_kind == #push {
+                    op: #set | #push = if op_kind == #set then #set else #push;
+                    ins: [ValueId] = match zir_node_inputs(m, nid) { #some(xs) -> xs, #none -> [] };
+                    outs: [ValueId] = match zir_node_outputs(m, nid) { #some(xs) -> xs, #none -> [] };
+                    if ins.len >= 2 && outs.len >= 1 {
+                        (site, rc2, r2) = eval_cow_site(m, rid, pos, nid, op, ins[0], outs[0], cur_rc, r);
+                        out_sites*.push(site);
+                        cur_rc' = rc2;
+                        r' = r2;
+                    };
+                };
+            };
+        };
+        CowInPlacePlan(sites: st.out_sites, rc_plan: st.cur_rc, report: st.r)
+    }
+}
+
+/// Runs Perceus uniqueness-guided in-place COW specialization across all `Theta` loops in [m].
+specialize_cow_inplace(m: ZirModule, rc: ModuleRcPlan) -> CowInPlacePlan {
+    st = loop fid {
+        initial .cur_rc = rc;
+        initial .sites: [CowInPlaceSite] = [];
+        initial .rep = cow_inplace_report_empty();
+        while fid < m.funcs.len;
+        if zir_is_cryptosafe_func(m, fid) {
+            rep' = rep with { skipped_cryptosafe = rep.skipped_cryptosafe + 1 };
+        } else {
+            thetas = collect_theta_bodies(m, m.funcs[fid].body);
+            tst = loop j {
+                initial .crc = cur_rc;
+                initial .cs = sites;
+                initial .cr = rep;
+                while j < thetas.len;
+                out = specialize_theta_cow(m, thetas[j], crc, cs, cr);
+                crc' = out.rc_plan;
+                cs' = out.sites;
+                cr' = out.report;
+            };
+            cur_rc' = tst.crc;
+            sites' = tst.cs;
+            rep' = tst.cr;
+        };
+    };
+    CowInPlacePlan(sites: st.sites, rc_plan: st.cur_rc, report: st.rep)
+}

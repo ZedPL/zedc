@@ -1,0 +1,434 @@
+//! Cost-budgeted hot-loop & small-leaf function inliner over `ZirModule` (`opt.inline_hot`).
+//!
+//! Inlines pure leaf callees (`node_count <= inline_budget`) directly inside `Theta` loop bodies and hot
+//! callers (e.g., `vec3_add`, `vec3_dot`, `board_sq`, `relu`, `bit_get`), eliminating call/return overhead
+//! and exposing downstream SROA, FMA, and bounds-check elimination. Strictly respects `@cryptosafe`
+//! boundaries, rejects impure/recursive/special callees, and enforces a hard `max_module_nodes` cap.
+
+import opt.pgo_profile.{PgoHints, pgo_inline_budget_for};
+import span.types.{Span, span_synthetic};
+import zir.facts.{edge_fact_unknown};
+import zir.ir.{
+    Node,
+    ValueDef,
+    ZirModule,
+    zir_edge_fact,
+    zir_intrinsic_of,
+    zir_is_cryptosafe_func,
+    zir_is_memoized_func,
+    zir_node_inputs,
+    zir_node_outputs,
+    zir_node_span,
+    zir_region_pool_slice,
+};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+import zir.ir_ops.{IdSpan, PrimOp, id_span_new};
+
+/// Configuration knobs and hard size budgets for [inline_hot_module].
+struct InlineHotConfig { inline_budget: int, hot_theta_bonus: int, max_module_nodes: int }
+
+/// Summary counters returned by [inline_hot_module].
+struct InlineHotReport {
+    calls_inlined: int,
+    theta_calls_inlined: int,
+    nodes_cloned: int,
+    skipped_cryptosafe: int,
+    skipped_too_large: int,
+    skipped_budget: int,
+    skipped_impure: int,
+    skipped_recursive: int,
+}
+
+/// Output of [inline_hot_module].
+struct InlineHotOut { module: ZirModule, report: InlineHotReport }
+
+/// Returns the default [InlineHotConfig] (`inline_budget = 24`, `hot_theta_bonus = 16`,
+/// `max_module_nodes = 8192`).
+inline_hot_default_config() -> InlineHotConfig = InlineHotConfig(
+    inline_budget: 24,
+    hot_theta_bonus: 16,
+    max_module_nodes: 8192,
+);
+
+/// Returns a zero-initialized [InlineHotReport].
+inline_hot_report_empty() -> InlineHotReport = InlineHotReport(
+    calls_inlined: 0,
+    theta_calls_inlined: 0,
+    nodes_cloned: 0,
+    skipped_cryptosafe: 0,
+    skipped_too_large: 0,
+    skipped_budget: 0,
+    skipped_impure: 0,
+    skipped_recursive: 0,
+);
+
+/// Returns `true` iff [op] is a pure/leaf primitive safe to inline into hot loops.
+local is_hot_inlineable_prim(op: PrimOp) -> bool = match op {
+    #rtCompile -> false,
+    #grammarParse -> false,
+    #grammarSerialize -> false,
+    #grammarParseRecover -> false,
+    #storeOp -> false,
+    #parFold -> false,
+    #dbspApply -> false,
+    _ -> true,
+};
+
+/// Returns `true` iff [fid] is tagged special (`@cryptosafe`, `@memoized`, intrinsic, or C export).
+local is_special_func(m: ZirModule, fid: FuncId) -> bool {
+    is_intr = match zir_intrinsic_of(m, fid) { #some(_) -> true, #none -> false };
+    is_cexp = loop i {
+        initial .hit = false;
+        while i < m.c_exports.len && !hit;
+        hit' = m.c_exports[i].func == fid;
+    }.hit;
+    zir_is_cryptosafe_func(m, fid) || zir_is_memoized_func(m, fid) || is_intr || is_cexp
+}
+
+/// Inspects callee [fid], returning `#ok(leaf_node_count)` if pure/leaf-inlineable, else `#err(reason)`.
+local classify_leaf_callee(m: ZirModule, fid: FuncId) -> #ok(int) | #err(#cryptosafe | #impure) {
+    if fid < 0 || fid >= m.funcs.len { #err(#impure) } else if zir_is_cryptosafe_func(m, fid) {
+        #err(#cryptosafe)
+    } else if is_special_func(m, fid) { #err(#impure) } else {
+        body_rid = m.funcs[fid].body;
+        if body_rid < 0 || body_rid >= m.regions.len { #err(#impure) } else {
+            reg = m.regions[body_rid];
+            if reg.results.len == 0 { #err(#impure) } else {
+                st = loop i {
+                    initial .cnt = 0;
+                    initial .ok = true;
+                    while i < reg.nodes.len && ok;
+                    nid = reg.nodes[i];
+                    if nid < 0 || nid >= m.nodes.len {
+                        ok' = false;
+                    } else {
+                        delta = match m.nodes[nid].kind {
+                            #returnNode -> 0,
+                            #constVal(_) -> 1,
+                            #loadParam(_) -> 1,
+                            #prim(op) -> if is_hot_inlineable_prim(op) then 1 else -1,
+                            _ -> -1,
+                        };
+                        if delta < 0 {
+                            ok' = false;
+                        } else {
+                            cnt' = cnt + delta;
+                        };
+                    };
+                };
+                if st.ok && st.cnt >= 1 { #ok(st.cnt) } else { #err(#impure) }
+            }
+        }
+    }
+}
+
+/// Collects all `(region_id, in_theta)` pairs reachable from [root_rid] inside a single function.
+local collect_func_regions(m: ZirModule, root_rid: RegionId) -> [(RegionId, bool)] {
+    loop {
+        initial .stk: [(RegionId, bool)] = [(root_rid, false)];
+        initial .out: [(RegionId, bool)] = [];
+        while stk.len > 0;
+        (rest, item) = stk.pop();
+        (rid, in_th) = item;
+        if rid < 0 || rid >= m.regions.len {
+            stk' = rest;
+        } else {
+            out*.push((rid, in_th));
+            reg = m.regions[rid];
+            stk' = loop i {
+                initial .s = rest;
+                while i < reg.nodes.len;
+                nid = reg.nodes[i];
+                if nid >= 0 && nid < m.nodes.len {
+                    s' = match m.nodes[nid].kind {
+                        #theta(b_rid) -> s.push((b_rid, true)),
+                        #gamma(brs) -> match zir_region_pool_slice(m, brs) {
+                            #some(rs) -> loop j {
+                                initial .acc = s;
+                                while j < rs.len;
+                                acc*.push((rs[j], in_th));
+                            }.acc,
+                            #none -> s,
+                        },
+                        #elseHandle(eb, _, def_arm) -> {
+                            s1 = s.push((eb, in_th));
+                            match def_arm { #some(dr) -> s1.push((dr, in_th)), #none -> s1 }
+                        },
+                        _ -> s,
+                    };
+                };
+            }.s;
+        };
+    }.out
+}
+
+/// Looks up [v] in value substitution map [vmap], returning [v] unchanged if unmapped.
+local remap_val(vmap: int ->? ValueId, v: ValueId) -> ValueId = match vmap.get(v) {
+    #notFound -> @sentinel v,
+    nv -> nv,
+};
+
+/// Appends [vals] to `m.value_pool`, returning `(updated_module, span)`.
+local push_value_span(m: ZirModule, vals: [ValueId]) -> (ZirModule, IdSpan) {
+    start = m.value_pool.len;
+    vp = loop i {
+        initial .p = m.value_pool;
+        while i < vals.len;
+        p*.push(vals[i]);
+    }.p;
+    (m with { value_pool = vp }, id_span_new(start, vals.len))
+}
+
+/// Rewrites downstream uses of [out_map] in `caller_rid` nodes after [after_idx] and in `reg.results`.
+local rewrite_caller_uses(
+    m: ZirModule,
+    caller_rid: RegionId,
+    new_nodes: [NodeId],
+    after_idx: int,
+    out_map: int ->? ValueId,
+) -> ZirModule {
+    if caller_rid < 0 || caller_rid >= m.regions.len { m } else {
+        vp1 = loop i {
+            initial .vp = m.value_pool;
+            while i < new_nodes.len;
+            if i >= after_idx {
+                nid = new_nodes[i];
+                if nid >= 0 && nid < m.nodes.len {
+                    isp = m.nodes[nid].inputs;
+                    vp' = loop k {
+                        initial .p = vp;
+                        while k < isp.len;
+                        idx = isp.start + k;
+                        if idx >= 0 && idx < p.len {
+                            ov = p[idx];
+                            nv = remap_val(out_map, ov);
+                            if nv != ov {
+                                p' = p.set(idx, nv);
+                            };
+                        };
+                    }.p;
+                };
+            };
+        }.vp;
+        reg = m.regions[caller_rid];
+        new_res = loop j {
+            initial .rs: [ValueId] = [];
+            while j < reg.results.len;
+            rs*.push(remap_val(out_map, reg.results[j]));
+        }.rs;
+        reg1 = reg with { nodes = new_nodes, results = new_res };
+        regs1 = m.regions.set(caller_rid, reg1);
+        m with { value_pool = vp1, regions = regs1 }
+    }
+}
+
+/// Clones one non-return callee node [src_nid] into [caller_rid], updating [vmap].
+local clone_leaf_node(cur: ZirModule, caller_rid: RegionId, src_nid: NodeId, vmap: int ->? ValueId) -> (
+    ZirModule,
+    int ->? ValueId,
+    NodeId,
+) {
+    if src_nid < 0 || src_nid >= cur.nodes.len { (cur, vmap, -1) } else {
+        src_nd = cur.nodes[src_nid];
+        s_ins: [ValueId] = match zir_node_inputs(cur, src_nid) { #some(xs) -> xs, #none -> [] };
+        r_ins = loop k {
+            initial .acc: [ValueId] = [];
+            while k < s_ins.len;
+            acc*.push(remap_val(vmap, s_ins[k]));
+        }.acc;
+        (cur1, in_span) = push_value_span(cur, r_ins);
+        s_outs: [ValueId] = match zir_node_outputs(cur1, src_nid) { #some(xs) -> xs, #none -> [] };
+        new_nid = cur1.nodes.len;
+        ost = loop k {
+            initial .vs = cur1.values;
+            initial .efs = cur1.edge_facts;
+            initial .vm = vmap;
+            initial .n_outs: [ValueId] = [];
+            while k < s_outs.len;
+            old_v = s_outs[k];
+            new_v = vs.len;
+            ef = match zir_edge_fact(cur1, old_v) { #some(f) -> f, #none -> edge_fact_unknown() };
+            vs*.push(ValueDef(region: caller_rid, origin: #nodeOutput(new_nid, k), name: #none));
+            efs*.push(ef);
+            vm' = vm.set(old_v, new_v);
+            n_outs*.push(new_v);
+        };
+        cur2 = cur1 with { values = ost.vs, edge_facts = ost.efs };
+        (cur3, out_span) = push_value_span(cur2, ost.n_outs);
+        sp: Span = match zir_node_span(cur3, src_nid) { #some(s) -> s, #none -> span_synthetic() };
+        new_nd = Node(region: caller_rid, kind: src_nd.kind, inputs: in_span, outputs: out_span);
+        cur4 = cur3 with { nodes = cur3.nodes.push(new_nd), node_spans = cur3.node_spans.push(sp) };
+        (cur4, ost.vm, new_nid)
+    }
+}
+
+/// Splices pure leaf callee [callee_fid] in place of direct call [call_nid] at position [node_pos] inside
+/// [caller_rid], returning `(updated_module, cloned_count)`.
+local splice_direct_call(
+    m: ZirModule,
+    caller_rid: RegionId,
+    node_pos: int,
+    call_nid: NodeId,
+    callee_fid: FuncId,
+) -> (ZirModule, int) {
+    if caller_rid < 0 || caller_rid >= m.regions.len || callee_fid < 0 || callee_fid >= m.funcs.len {
+        (m, 0)
+    } else {
+        body_rid = m.funcs[callee_fid].body;
+        if body_rid < 0 || body_rid >= m.regions.len { (m, 0) } else {
+            call_ins: [ValueId] = match zir_node_inputs(m, call_nid) { #some(xs) -> xs, #none -> [] };
+            call_outs: [ValueId] = match zir_node_outputs(m, call_nid) { #some(xs) -> xs, #none -> [] };
+            callee_reg = m.regions[body_rid];
+            if call_ins.len != callee_reg.params.len || call_outs.len != callee_reg.results.len {
+                (m, 0)
+            } else {
+                vmap0 = loop i {
+                    initial .mp: int ->? ValueId = Map();
+                    while i < callee_reg.params.len;
+                    mp' = mp.set(callee_reg.params[i], call_ins[i]);
+                }.mp;
+                st = loop i {
+                    initial .cur = m;
+                    initial .vmap = vmap0;
+                    initial .cloned: [NodeId] = [];
+                    while i < callee_reg.nodes.len;
+                    src_nid = callee_reg.nodes[i];
+                    if src_nid >= 0 && src_nid < cur.nodes.len {
+                        is_ret = match cur.nodes[src_nid].kind { #returnNode -> true, _ -> false };
+                        if !is_ret {
+                            (cur2, vm2, new_nid) = clone_leaf_node(cur, caller_rid, src_nid, vmap);
+                            cur' = cur2;
+                            vmap' = vm2;
+                            cloned*.push(new_nid);
+                        };
+                    };
+                };
+                out_map = loop k {
+                    initial .om: int ->? ValueId = Map();
+                    while k < call_outs.len;
+                    om' = om.set(call_outs[k], remap_val(st.vmap, callee_reg.results[k]));
+                }.om;
+                orig_nodes: [NodeId] = if caller_rid >= 0
+                    && caller_rid < st.cur.regions.len then st.cur.regions[caller_rid].nodes else [];
+                rebuilt = loop j {
+                    initial .ns: [NodeId] = [];
+                    while j < orig_nodes.len;
+                    if j == node_pos {
+                        ns' = loop c {
+                            initial .acc = ns;
+                            while c < st.cloned.len;
+                            acc*.push(st.cloned[c]);
+                        }.acc;
+                    } else {
+                        ns*.push(orig_nodes[j]);
+                    };
+                }.ns;
+                m_done = rewrite_caller_uses(st.cur, caller_rid, rebuilt, node_pos + st.cloned.len, out_map);
+                (m_done, st.cloned.len)
+            }
+        }
+    }
+}
+
+/// Processes a single caller region [caller_rid] (with loop-context flag [in_theta]), inlining eligible
+/// direct calls within [cfg] and [hints].
+local inline_region_calls(
+    m: ZirModule,
+    caller_fid: FuncId,
+    caller_rid: RegionId,
+    in_theta: bool,
+    cfg: InlineHotConfig,
+    hints: PgoHints,
+    rep: InlineHotReport,
+) -> InlineHotOut {
+    st = loop {
+        initial .cur = m;
+        initial .pos = 0;
+        initial .r = rep;
+        while caller_rid >= 0
+            && caller_rid < cur.regions.len
+            && pos >= 0
+            && pos < cur.regions[caller_rid].nodes.len;
+        rnodes = cur.regions[caller_rid].nodes;
+        if pos >= 0 && pos < rnodes.len {
+            nid = rnodes[pos];
+            callee_opt: #none | #some(FuncId) = if nid >= 0 && nid < cur.nodes.len {
+                match cur.nodes[nid].kind { #apply(#direct(cfid)) -> #some(cfid), _ -> #none }
+            } else { #none };
+            match callee_opt {
+                #none -> {
+                    pos' = pos + 1;
+                },
+                #some(cfid) -> if cfid == caller_fid {
+                    r' = r with { skipped_recursive = r.skipped_recursive + 1 };
+                    pos' = pos + 1;
+                } else {
+                    match classify_leaf_callee(cur, cfid) {
+                        #err(#cryptosafe) -> {
+                            r' = r with { skipped_cryptosafe = r.skipped_cryptosafe + 1 };
+                            pos' = pos + 1;
+                        },
+                        #err(#impure) -> {
+                            r' = r with { skipped_impure = r.skipped_impure + 1 };
+                            pos' = pos + 1;
+                        },
+                        #ok(cost) -> {
+                            base_b = pgo_inline_budget_for(hints, cfid, cfg.inline_budget);
+                            eff_b = base_b + (if in_theta then cfg.hot_theta_bonus else 0);
+                            if cost > eff_b {
+                                r' = r with { skipped_too_large = r.skipped_too_large + 1 };
+                                pos' = pos + 1;
+                            } else if cur.nodes.len + cost > cfg.max_module_nodes {
+                                r' = r with { skipped_budget = r.skipped_budget + 1 };
+                                pos' = pos + 1;
+                            } else {
+                                (cur2, cloned_n) = splice_direct_call(cur, caller_rid, pos, nid, cfid);
+                                if cloned_n > 0 {
+                                    cur' = cur2;
+                                    r' = r with {
+                                        calls_inlined = r.calls_inlined + 1,
+                                        theta_calls_inlined = r.theta_calls_inlined
+                                            + (if in_theta then 1 else 0),
+                                        nodes_cloned = r.nodes_cloned + cloned_n,
+                                    };
+                                    pos' = pos + cloned_n;
+                                } else {
+                                    pos' = pos + 1;
+                                };
+                            };
+                        },
+                    };
+                },
+            };
+        } else {
+            pos' = pos + 1;
+        };
+    };
+    InlineHotOut(module: st.cur, report: st.r)
+}
+
+/// Runs cost-budgeted hot-loop & small-leaf inlining over [m] guided by [cfg] and PGO [hints].
+inline_hot_module(m: ZirModule, cfg: InlineHotConfig, hints: PgoHints) -> InlineHotOut {
+    st = loop fid {
+        initial .cur = m;
+        initial .rep = inline_hot_report_empty();
+        while fid < cur.funcs.len;
+        if zir_is_cryptosafe_func(cur, fid) {
+            rep' = rep with { skipped_cryptosafe = rep.skipped_cryptosafe + 1 };
+        } else {
+            regs = collect_func_regions(cur, cur.funcs[fid].body);
+            fst = loop j {
+                initial .cm = cur;
+                initial .cr = rep;
+                while j < regs.len;
+                (rid, in_th) = regs[j];
+                out = inline_region_calls(cm, fid, rid, in_th, cfg, hints, cr);
+                cm' = out.module;
+                cr' = out.report;
+            };
+            cur' = fst.cm;
+            rep' = fst.cr;
+        };
+    };
+    InlineHotOut(module: st.cur, report: st.rep)
+}

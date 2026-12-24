@@ -1,0 +1,396 @@
+//! Pure-Zed unit tests for Core-0 PMU+PGO Optimization Blitz Wave 1: `opt.pgo_profile`, `opt.inline_hot`,
+//! `opt.unbox_scalars`, and `opt.cow_inplace`.
+//!
+//! Covers positive optimization cases and fail-closed negative controls (`@cryptosafe`, oversized callees,
+//! growth budget, impure callees, polymorphic/escaping scalars, `#shared`/`#borrowed`/live/escaping arrays,
+//! and malformed PGO profiles).
+
+import intern.interner.{sym_id};
+import opt.ad_opt.builder.{
+    ad_builder_begin_function,
+    ad_builder_create_region,
+    ad_builder_emit_apply,
+    ad_builder_emit_const,
+    ad_builder_emit_port_call,
+    ad_builder_emit_prim,
+    ad_builder_emit_return,
+    ad_builder_emit_theta,
+    ad_builder_finish,
+    ad_builder_new,
+    ad_builder_set_entry,
+    ad_builder_set_region_results,
+};
+import opt.cow_inplace.{specialize_cow_inplace};
+import opt.inline_hot.{InlineHotConfig, inline_hot_default_config, inline_hot_module};
+import opt.pgo_profile.{
+    build_pgo_hints,
+    parse_pgo_profile,
+    pgo_hints_empty,
+    pgo_hot_arm_for,
+    pgo_inline_budget_for,
+    pgo_unroll_factor_for,
+};
+import opt.unbox_scalars.{unbox_theta_scalars};
+import span.types.{span_synthetic};
+import zir.arr.{get_int};
+import zir.builder.{ParamSpec};
+import zir.error.{ZirError};
+import zir.facts.{
+    EdgeFact,
+    domain_summary_from_interval,
+    edge_fact_typed,
+    edge_fact_with_domain,
+    int_interval_closed,
+};
+import zir.ir.{ZirModule};
+import zir.rc_model.{ModuleRcPlan, NodeRcOps, module_rc_plan_empty, node_rc_ops_empty, rc_plan_node};
+
+/// Builds a `ParamSpec` carrying [fact].
+local pspec(fact: EdgeFact) -> ParamSpec = ParamSpec(name: #none, fact:);
+
+/// Verifies PGO profile parsing, hotness/budget/unroll/branch hints, and malformed-input rejection.
+test_pgo_profile_parse_and_hints() -> bool {
+    good = "zed-pgo v1\n# raytracer profile\nfunc 0 8000\nfn 1 200\n"
+        ++ "loop 2 100 3200\nloop 3 50 100\nedge 9 0 950\nedge 9 1 50\n";
+    ok_good = match parse_pgo_profile(good) {
+        #err(_) -> false,
+        #ok(prof) -> {
+            hints = build_pgo_hints(prof);
+            b_hot = pgo_inline_budget_for(hints, 0, 12);
+            b_cold = pgo_inline_budget_for(hints, 1, 12);
+            u_hot = pgo_unroll_factor_for(hints, 2);
+            u_cold = pgo_unroll_factor_for(hints, 3);
+            arm_ok = match pgo_hot_arm_for(hints, 9) { #some(0) -> true, _ -> false };
+            b_hot > 12 && b_cold == 12 && u_hot == 8 && u_cold == 1 && arm_ok
+        },
+    };
+    bad_empty = match parse_pgo_profile("# comment only\n   \n") { #err(#emptyProfile) -> true, _ -> false };
+    bad_neg = match parse_pgo_profile("func 0 -5\n") { #err(#negativeCount(1)) -> true, _ -> false };
+    bad_loop = match parse_pgo_profile("loop 2 0 10\n") { #err(#invalidLoopCounts(1)) -> true, _ -> false };
+    bad_tag = match parse_pgo_profile("bogus 1 2\n") { #err(#invalidSyntax(1, _)) -> true, _ -> false };
+    bad_ver = match parse_pgo_profile("zed-pgo v9\nfunc 0 1\n") {
+        #err(#invalidSyntax(1, _)) -> true,
+        _ -> false,
+    };
+    ok_good && bad_empty && bad_neg && bad_loop && bad_tag && bad_ver
+}
+
+/// Builds a `ZirModule` with leaf callee `fid=0` (optionally impure) called inside `fid=1`'s `Theta` loop.
+local build_inline_theta_module(impure_callee: bool, crypto_caller: bool, crypto_callee: bool) -> ZirModule
+    | #err(ZirError) {
+    sp = span_synthetic();
+    ef_f = edge_fact_typed(#f64);
+    ef_b = edge_fact_typed(#bool);
+    c0 = ad_builder_begin_function(ad_builder_new(), sym_id(1), [pspec(ef_f), pspec(ef_f)], false, sp);
+    ca = get_int(c0.params, 0, 0);
+    cb = get_int(c0.params, 1, 0);
+    c_body = if impure_callee {
+        pc = ad_builder_emit_port_call(c0.builder, c0.body_region, sym_id(9), #read, [ca], [ef_f], sp);
+        ad_builder_set_region_results(
+            ad_builder_emit_return(pc.builder, c0.body_region, [get_int(pc.outs, 0, ca)], sp),
+            c0.body_region,
+            [get_int(pc.outs, 0, ca)],
+        )
+    } else {
+        add_n = ad_builder_emit_prim(c0.builder, c0.body_region, #add, [ca, cb], ef_f, sp);
+        ad_builder_set_region_results(
+            ad_builder_emit_return(add_n.builder, c0.body_region, [add_n.val], sp),
+            c0.body_region,
+            [add_n.val],
+        )
+    };
+    f1 = ad_builder_begin_function(c_body, sym_id(2), [pspec(ef_f), pspec(ef_f)], true, sp);
+    p0 = get_int(f1.params, 0, 0);
+    p1 = get_int(f1.params, 1, 0);
+    th = ad_builder_create_region(f1.builder, #thetaBody, [pspec(ef_f), pspec(ef_f)]);
+    ta = get_int(th.params, 0, 0);
+    tb = get_int(th.params, 1, 0);
+    ap = ad_builder_emit_apply(th.builder, th.region_id, #direct(c0.func_id), [ta, tb], [ef_f], sp);
+    sum_v = get_int(ap.outs, 0, ta);
+    cond = ad_builder_emit_const(ap.builder, th.region_id, #bool(false), ef_b, sp);
+    b1 = ad_builder_set_region_results(cond.builder, th.region_id, [cond.val, sum_v, tb]);
+    tn = ad_builder_emit_theta(b1, f1.body_region, th.region_id, [p0, p1], [ef_f, ef_f], sp);
+    out0 = get_int(tn.outs, 0, p0);
+    b2 = ad_builder_set_region_results(
+        ad_builder_emit_return(tn.builder, f1.body_region, [out0], sp),
+        f1.body_region,
+        [out0],
+    );
+    b3 = ad_builder_set_entry(b2, f1.func_id);
+    match ad_builder_finish(b3) {
+        #err(e) -> #err(e),
+        m -> {
+            cs: [int] = [];
+            cs1 = if crypto_callee then cs.push(c0.func_id) else cs;
+            cs2 = if crypto_caller then cs1.push(f1.func_id) else cs1;
+            m with { cryptosafe_funcs = cs2 }
+        },
+    }
+}
+
+/// Verifies `inline_hot_module` inlines hot `Theta` leaf calls and fails closed on `@cryptosafe`, oversized
+/// callees, growth cap, and impure callees.
+test_inline_hot_theta_and_negative_controls() -> bool {
+    ok_pos = match build_inline_theta_module(false, false, false) {
+        #err(_) -> false,
+        m -> {
+            out = inline_hot_module(m, inline_hot_default_config(), pgo_hints_empty());
+            out.report.calls_inlined == 1
+                && out.report.theta_calls_inlined == 1
+                && out.report.nodes_cloned == 1
+        },
+    };
+    ok_crypto_caller = match build_inline_theta_module(false, true, false) {
+        #err(_) -> false,
+        m -> {
+            out = inline_hot_module(m, inline_hot_default_config(), pgo_hints_empty());
+            out.report.calls_inlined == 0 && out.report.skipped_cryptosafe == 1
+        },
+    };
+    ok_crypto_callee = match build_inline_theta_module(false, false, true) {
+        #err(_) -> false,
+        m -> {
+            out = inline_hot_module(m, inline_hot_default_config(), pgo_hints_empty());
+            out.report.calls_inlined == 0 && out.report.skipped_cryptosafe == 2
+        },
+    };
+    ok_oversize = match build_inline_theta_module(false, false, false) {
+        #err(_) -> false,
+        m -> {
+            cfg = InlineHotConfig(inline_budget: 0, hot_theta_bonus: 0, max_module_nodes: 1000);
+            out = inline_hot_module(m, cfg, pgo_hints_empty());
+            out.report.calls_inlined == 0 && out.report.skipped_too_large == 1
+        },
+    };
+    ok_budget = match build_inline_theta_module(false, false, false) {
+        #err(_) -> false,
+        m -> {
+            cfg = InlineHotConfig(inline_budget: 16, hot_theta_bonus: 8, max_module_nodes: m.nodes.len);
+            out = inline_hot_module(m, cfg, pgo_hints_empty());
+            out.report.calls_inlined == 0 && out.report.skipped_budget == 1
+        },
+    };
+    ok_impure = match build_inline_theta_module(true, false, false) {
+        #err(_) -> false,
+        m -> {
+            out = inline_hot_module(m, inline_hot_default_config(), pgo_hints_empty());
+            out.report.calls_inlined == 0 && out.report.skipped_impure == 1
+        },
+    };
+    ok_pos && ok_crypto_caller && ok_crypto_callee && ok_oversize && ok_budget && ok_impure
+}
+
+/// Builds a `ZirModule` with a `Theta` loop carrying scalars and an `[f64]` array for unboxing tests.
+local build_unbox_theta_module(polymorphic: bool, escaping: bool, crypto: bool) -> ZirModule
+    | #err(ZirError) {
+    sp = span_synthetic();
+    ef_f = edge_fact_typed(#f64);
+    ef_b = edge_fact_typed(#bool);
+    ef_i_bnd = edge_fact_with_domain(
+        edge_fact_typed(#int),
+        domain_summary_from_interval(int_interval_closed(0, 1000)),
+    );
+    ef_s0 = if polymorphic then edge_fact_typed(#unknown) else ef_f;
+    ef_s1 = if polymorphic then edge_fact_typed(#int) else ef_i_bnd;
+    ef_arr = edge_fact_typed(#array(#f64));
+    f0 = ad_builder_begin_function(
+        ad_builder_new(),
+        sym_id(10),
+        [pspec(ef_s0), pspec(ef_s1), pspec(ef_arr)],
+        true,
+        sp,
+    );
+    th = ad_builder_create_region(f0.builder, #thetaBody, [pspec(ef_s0), pspec(ef_s1), pspec(ef_arr)]);
+    ts0 = get_int(th.params, 0, 0);
+    ts1 = get_int(th.params, 1, 0);
+    tarr = get_int(th.params, 2, 0);
+    elem = ad_builder_emit_prim(th.builder, th.region_id, #arrayGet, [tarr, ts1], ef_f, sp);
+    cast_n = ad_builder_emit_prim(elem.builder, th.region_id, #castToF64, [elem.val], ef_f, sp);
+    acc_b = if escaping {
+        ap = ad_builder_emit_apply(cast_n.builder, th.region_id, #indirect, [ts0], [ef_f], sp);
+        (ap.builder, get_int(ap.outs, 0, ts0))
+    } else {
+        ad = ad_builder_emit_prim(cast_n.builder, th.region_id, #add, [ts0, cast_n.val], ef_f, sp);
+        (ad.builder, ad.val)
+    };
+    (b_mid, next_s0) = acc_b;
+    cond = ad_builder_emit_const(b_mid, th.region_id, #bool(false), ef_b, sp);
+    b1 = ad_builder_set_region_results(cond.builder, th.region_id, [cond.val, next_s0, ts1, tarr]);
+    tn = ad_builder_emit_theta(b1, f0.body_region, th.region_id, f0.params, [ef_s0, ef_s1, ef_arr], sp);
+    r0 = get_int(tn.outs, 0, get_int(f0.params, 0, 0));
+    b2 = ad_builder_set_region_results(
+        ad_builder_emit_return(tn.builder, f0.body_region, [r0], sp),
+        f0.body_region,
+        [r0],
+    );
+    match ad_builder_finish(ad_builder_set_entry(b2, f0.func_id)) {
+        #err(e) -> #err(e),
+        m -> if crypto then m with { cryptosafe_funcs = [f0.func_id] } else m,
+    }
+}
+
+/// Verifies `unbox_theta_scalars` plans `#unboxedScalar` representations, eliminates redundant casts, and
+/// fails closed on `@cryptosafe`, polymorphic/unbounded values, and escaping scalars.
+test_unbox_scalars_theta_and_negative_controls() -> bool {
+    ok_pos = match build_unbox_theta_module(false, false, false) {
+        #err(_) -> false,
+        m -> {
+            out = unbox_theta_scalars(m);
+            out.report.scalars_unboxed == 2
+                && out.report.arrays_unboxed == 1
+                && out.report.box_ops_eliminated == 1
+                && out.entries.len == 3
+        },
+    };
+    ok_crypto = match build_unbox_theta_module(false, false, true) {
+        #err(_) -> false,
+        m -> {
+            out = unbox_theta_scalars(m);
+            out.report.scalars_unboxed == 0
+                && out.report.arrays_unboxed == 0
+                && out.report.box_ops_eliminated == 0
+                && out.report.skipped_cryptosafe == 1
+        },
+    };
+    ok_poly = match build_unbox_theta_module(true, false, false) {
+        #err(_) -> false,
+        m -> {
+            out = unbox_theta_scalars(m);
+            out.report.scalars_unboxed == 0 && out.report.skipped_polymorphic == 2
+        },
+    };
+    ok_esc = match build_unbox_theta_module(false, true, false) {
+        #err(_) -> false,
+        m -> {
+            out = unbox_theta_scalars(m);
+            out.report.skipped_escaping == 1 && out.report.scalars_unboxed == 1
+        },
+    };
+    ok_pos && ok_crypto && ok_poly && ok_esc
+}
+
+/// Builds a `ZirModule` + `ModuleRcPlan` with `#arraySet` and `#arrayPush` inside a `Theta` loop.
+local build_cow_theta_module(
+    alias_mode: #unique | #shared | #borrowed,
+    live_after: bool,
+    escaping: bool,
+    crypto: bool,
+) -> (ZirModule, ModuleRcPlan) | #err(ZirError) {
+    sp = span_synthetic();
+    ef_f = edge_fact_typed(#f64);
+    ef_i = edge_fact_typed(#int);
+    ef_b = edge_fact_typed(#bool);
+    ef_a = edge_fact_typed(#array(#f64)) with { alias = alias_mode };
+    f0 = ad_builder_begin_function(
+        ad_builder_new(),
+        sym_id(20),
+        [pspec(ef_a), pspec(ef_a), pspec(ef_i), pspec(ef_f)],
+        true,
+        sp,
+    );
+    th = ad_builder_create_region(
+        f0.builder,
+        #thetaBody,
+        [pspec(ef_a), pspec(ef_a), pspec(ef_i), pspec(ef_f)],
+    );
+    ta0 = get_int(th.params, 0, 0);
+    ta1 = get_int(th.params, 1, 0);
+    ti = get_int(th.params, 2, 0);
+    tv = get_int(th.params, 3, 0);
+    s_n = ad_builder_emit_prim(th.builder, th.region_id, #arraySet, [ta0, ti, tv], ef_a, sp);
+    p_n = ad_builder_emit_prim(s_n.builder, th.region_id, #arrayPush, [ta1, tv], ef_a, sp);
+    b_mid = if live_after {
+        ad_builder_emit_prim(p_n.builder, th.region_id, #arrayLen, [ta0], ef_i, sp).builder
+    } else if escaping {
+        ad_builder_emit_apply(p_n.builder, th.region_id, #indirect, [ta0], [ef_i], sp).builder
+    } else { p_n.builder };
+    cond = ad_builder_emit_const(b_mid, th.region_id, #bool(false), ef_b, sp);
+    b1 = ad_builder_set_region_results(cond.builder, th.region_id, [cond.val, s_n.val, p_n.val, ti, tv]);
+    tn = ad_builder_emit_theta(b1, f0.body_region, th.region_id, f0.params, [ef_a, ef_a, ef_i, ef_f], sp);
+    r0 = get_int(tn.outs, 0, get_int(f0.params, 0, 0));
+    b2 = ad_builder_set_region_results(
+        ad_builder_emit_return(tn.builder, f0.body_region, [r0], sp),
+        f0.body_region,
+        [r0],
+    );
+    match ad_builder_finish(ad_builder_set_entry(b2, f0.func_id)) {
+        #err(e) -> #err(e),
+        m -> {
+            m1 = if crypto then m with { cryptosafe_funcs = [f0.func_id] } else m;
+            mode: #owned | #borrowed = if alias_mode == #borrowed then #borrowed else #owned;
+            st = loop nid {
+                initial .ns: [NodeRcOps] = [];
+                initial .ps: [bool] = [];
+                while nid < m1.nodes.len;
+                op = match m1.nodes[nid].kind {
+                    #prim(#arraySet) -> node_rc_ops_empty() with { input_modes = [mode, #owned, #owned] },
+                    #prim(#arrayPush) -> node_rc_ops_empty() with { input_modes = [mode, #owned] },
+                    _ -> node_rc_ops_empty(),
+                };
+                ns*.push(op);
+                ps*.push(true);
+            };
+            rc = module_rc_plan_empty() with { node_ops = st.ns, node_ops_present = st.ps };
+            (m1, rc)
+        },
+    }
+}
+
+/// Verifies `specialize_cow_inplace` rewrites unique dead-after-update arrays in `Theta` loops to
+/// `#arraySetInPlace`/`#arrayPushInPlace` + `#tryReuse`, and fails closed on `@cryptosafe`, `#shared`,
+/// `#borrowed`, live-after-update, and escaping arrays.
+test_cow_inplace_theta_and_negative_controls() -> bool {
+    ok_pos = match build_cow_theta_module(#unique, false, false, false) {
+        #err(_) -> false,
+        (m, rc) -> {
+            plan = specialize_cow_inplace(m, rc);
+            has_reuse = if plan.sites.len >= 1 {
+                nid0 = plan.sites[0].node_id;
+                match rc_plan_node(plan.rc_plan, nid0) { #some(nops) -> nops.pre.len == 1, #none -> false }
+            } else { false };
+            plan.report.sets_specialized == 1 && plan.report.pushes_specialized == 1 && has_reuse
+        },
+    };
+    ok_crypto = match build_cow_theta_module(#unique, false, false, true) {
+        #err(_) -> false,
+        (m, rc) -> {
+            plan = specialize_cow_inplace(m, rc);
+            plan.report.sets_specialized == 0
+                && plan.report.pushes_specialized == 0
+                && plan.report.skipped_cryptosafe == 1
+        },
+    };
+    ok_shared = match build_cow_theta_module(#shared, false, false, false) {
+        #err(_) -> false,
+        (m, rc) -> {
+            plan = specialize_cow_inplace(m, rc);
+            plan.report.sets_specialized == 0 && plan.report.skipped_shared_or_borrowed == 2
+        },
+    };
+    ok_borrowed = match build_cow_theta_module(#borrowed, false, false, false) {
+        #err(_) -> false,
+        (m, rc) -> {
+            plan = specialize_cow_inplace(m, rc);
+            plan.report.sets_specialized == 0 && plan.report.skipped_shared_or_borrowed == 2
+        },
+    };
+    ok_live = match build_cow_theta_module(#unique, true, false, false) {
+        #err(_) -> false,
+        (m, rc) -> {
+            plan = specialize_cow_inplace(m, rc);
+            plan.report.sets_specialized == 0
+                && plan.report.pushes_specialized == 1
+                && plan.report.skipped_aliased_or_live == 1
+        },
+    };
+    ok_esc = match build_cow_theta_module(#unique, false, true, false) {
+        #err(_) -> false,
+        (m, rc) -> {
+            plan = specialize_cow_inplace(m, rc);
+            plan.report.sets_specialized == 0
+                && plan.report.pushes_specialized == 1
+                && plan.report.skipped_escaping == 1
+        },
+    };
+    ok_pos && ok_crypto && ok_shared && ok_borrowed && ok_live && ok_esc
+}

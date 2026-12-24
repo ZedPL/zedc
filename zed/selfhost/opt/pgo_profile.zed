@@ -1,0 +1,418 @@
+//! Deterministic PGO hotness profile parser and optimization hint generator (`opt.pgo_profile`).
+//!
+//! Parses deterministic `zed-pgo` / `perf` text profiles containing function sample counts, `Theta` loop
+//! entry/backedge counts, and `Gamma` branch edge counts, computing normalized `hotness_score` values
+//! (`0..=10000` basis points) and emitting `PgoHints` that drive `inline_hot` budgets, loop unroll factors,
+//! and hot-first branch layout order. Fail-closed on malformed or inconsistent profiles.
+
+/// Per-function execution sample count parsed from a PGO profile.
+struct PgoFuncProfile { func_id: int, exec_count: int }
+
+/// Per-loop (`Theta` region) entry and backedge counts parsed from a PGO profile.
+struct PgoLoopProfile { region_id: int, entries: int, backedge_count: int, avg_trip_count: int }
+
+/// Per-branch-arm execution count parsed from a PGO profile.
+struct PgoEdgeProfile { node_id: int, arm_idx: int, taken_count: int }
+
+/// Validated PGO profile parsed from a deterministic `zed-pgo` dump.
+struct PgoProfile {
+    funcs: [PgoFuncProfile],
+    loops: [PgoLoopProfile],
+    edges: [PgoEdgeProfile],
+    total_samples: int,
+}
+
+/// Fail-closed error returned by [parse_pgo_profile].
+type PgoParseError = #emptyProfile
+    | #invalidSyntax(int, Utf8String)
+    | #negativeCount(int)
+    | #invalidLoopCounts(int);
+
+/// Computed hotness and inline-budget bonus for a single function.
+struct FuncHotness { func_id: int, exec_count: int, hotness_score: int, inline_budget_bonus: int }
+
+/// Computed hotness and unroll factor for a single `Theta` loop region.
+struct LoopHotness { region_id: int, avg_trip_count: int, hotness_score: int, unroll_factor: int }
+
+/// Preferred hot-first branch layout hint for a `Gamma` node.
+struct BranchOrderHint { node_id: int, hot_arm: int, cold_arm: int, hot_ratio_pct: int }
+
+/// Aggregated PGO hints consumed by middle-end optimization passes (`inline_hot`, unrolling, layout).
+struct PgoHints {
+    func_hints: [FuncHotness],
+    loop_hints: [LoopHotness],
+    branch_hints: [BranchOrderHint],
+    total_samples: int,
+}
+
+/// Returns an empty [PgoHints] table with zero samples.
+pgo_hints_empty() -> PgoHints = PgoHints(func_hints: [], loop_hints: [], branch_hints: [], total_samples: 0);
+
+/// Returns an empty [PgoProfile] with zero samples.
+pgo_profile_empty() -> PgoProfile = PgoProfile(funcs: [], loops: [], edges: [], total_samples: 0);
+
+/// Returns `true` iff ASCII byte [b] is horizontal whitespace (space or tab).
+local is_hspace(b: int) -> bool = b == 32 || b == 9;
+
+/// Bounds-guarded byte read from [bs] at index [idx], returning `-1` when out of bounds.
+local byte_at(bs: Bytes, idx: int) -> int = if idx >= 0 && idx < bs.len { bs[idx] } else { -1 };
+
+/// Splits a UTF-8 byte sequence [bs] into line ranges `(start, end)` stripped of `\r`.
+local split_lines(bs: Bytes) -> [(int, int)] {
+    n = bs.len;
+    st = loop i {
+        initial .lines: [(int, int)] = [];
+        initial .start = 0;
+        while i <= n;
+        at_end = i == n;
+        is_nl = !at_end && byte_at(bs, i) == 10;
+        if at_end || is_nl {
+            raw_end = if i > start && byte_at(bs, i - 1) == 13 then i - 1 else i;
+            lines' = lines.push((start, raw_end));
+            start' = i + 1;
+        };
+    };
+    st.lines
+}
+
+/// Splits line slice `[lo..hi)` of [bs] into whitespace-separated token ranges `(t_lo, t_hi)`.
+local split_tokens(bs: Bytes, lo: int, hi: int) -> [(int, int)] {
+    st = loop off {
+        initial .toks: [(int, int)] = [];
+        initial .in_tok = false;
+        initial .t_start = lo;
+        while lo + off <= hi;
+        idx = lo + off;
+        at_end = idx == hi;
+        ws = at_end || is_hspace(byte_at(bs, idx));
+        if !in_tok && !ws {
+            in_tok' = true;
+            t_start' = idx;
+        } else if in_tok && ws {
+            toks' = toks.push((t_start, idx));
+            in_tok' = false;
+        };
+    };
+    st.toks
+}
+
+/// Returns `true` iff byte slice `bs[lo..hi)` equals ASCII string [lit].
+local slice_eq(bs: Bytes, lo: int, hi: int, lit: Utf8String) -> bool {
+    lb = lit.bytes();
+    if hi - lo != lb.len { false } else {
+        loop i {
+            initial .ok = true;
+            while i < lb.len && ok;
+            if byte_at(bs, lo + i) != byte_at(lb, i) {
+                ok' = false;
+            };
+        }.ok
+    }
+}
+
+/// Parses an ASCII base-10 integer (supporting leading `-`) from `bs[lo..hi)`, or `#none` if invalid.
+local parse_int_slice(bs: Bytes, lo: int, hi: int) -> #none | #some(int) {
+    if lo < 0 || hi > bs.len || lo >= hi { #none } else {
+        neg = byte_at(bs, lo) == 45;
+        start = if neg then lo + 1 else lo;
+        if start >= hi { #none } else {
+            st = loop off {
+                initial .acc = 0;
+                initial .ok = true;
+                while start + off < hi && ok;
+                ch = byte_at(bs, start + off);
+                if ch >= 48 && ch <= 57 {
+                    acc' = acc * 10 + (ch - 48);
+                } else {
+                    ok' = false;
+                };
+            };
+            if !st.ok { #none } else if neg { #some(0 - st.acc) } else { #some(st.acc) }
+        }
+    }
+}
+
+/// Parses a `func <id> <count>` record from [toks] on 1-based [line_no].
+local parse_func_rec(bs: Bytes, toks: [(int, int)], line_no: int) -> #ok(PgoFuncProfile)
+    | #err(PgoParseError) {
+    if toks.len != 3 { #err(#invalidSyntax(line_no, "expected: func <id> <count>")) } else {
+        (id_lo, id_hi) = toks[1];
+        (cnt_lo, cnt_hi) = toks[2];
+        match (parse_int_slice(bs, id_lo, id_hi), parse_int_slice(bs, cnt_lo, cnt_hi)) {
+            (#some(fid), #some(cnt)) -> if fid < 0 || cnt < 0 { #err(#negativeCount(line_no)) } else {
+                #ok(PgoFuncProfile(func_id: fid, exec_count: cnt))
+            },
+            _ -> #err(#invalidSyntax(line_no, "non-integer func record")),
+        }
+    }
+}
+
+/// Parses a `loop <region_id> <entries> <backedges>` record from [toks] on 1-based [line_no].
+local parse_loop_rec(bs: Bytes, toks: [(int, int)], line_no: int) -> #ok(PgoLoopProfile)
+    | #err(PgoParseError) {
+    if toks.len != 4 { #err(#invalidSyntax(line_no, "expected: loop <rid> <entries> <backedges>")) } else {
+        (r_lo, r_hi) = toks[1];
+        (e_lo, e_hi) = toks[2];
+        (b_lo, b_hi) = toks[3];
+        r_opt = parse_int_slice(bs, r_lo, r_hi);
+        e_opt = parse_int_slice(bs, e_lo, e_hi);
+        b_opt = parse_int_slice(bs, b_lo, b_hi);
+        match (r_opt, e_opt, b_opt) {
+            (#some(rid), #some(ent), #some(be)) -> if rid < 0 || ent < 0 || be < 0 {
+                #err(#negativeCount(line_no))
+            } else if ent == 0 && be > 0 { #err(#invalidLoopCounts(line_no)) } else {
+                trip = if ent > 0 then be div ent else 0;
+                #ok(PgoLoopProfile(region_id: rid, entries: ent, backedge_count: be, avg_trip_count: trip))
+            },
+            _ -> #err(#invalidSyntax(line_no, "non-integer loop record")),
+        }
+    }
+}
+
+/// Parses an `edge <node_id> <arm_idx> <taken>` record from [toks] on 1-based [line_no].
+local parse_edge_rec(bs: Bytes, toks: [(int, int)], line_no: int) -> #ok(PgoEdgeProfile)
+    | #err(PgoParseError) {
+    if toks.len != 4 { #err(#invalidSyntax(line_no, "expected: edge <nid> <arm> <taken>")) } else {
+        (n_lo, n_hi) = toks[1];
+        (a_lo, a_hi) = toks[2];
+        (t_lo, t_hi) = toks[3];
+        n_opt = parse_int_slice(bs, n_lo, n_hi);
+        a_opt = parse_int_slice(bs, a_lo, a_hi);
+        t_opt = parse_int_slice(bs, t_lo, t_hi);
+        match (n_opt, a_opt, t_opt) {
+            (#some(nid), #some(arm), #some(cnt)) -> if nid < 0 || arm < 0 || cnt < 0 {
+                #err(#negativeCount(line_no))
+            } else { #ok(PgoEdgeProfile(node_id: nid, arm_idx: arm, taken_count: cnt)) },
+            _ -> #err(#invalidSyntax(line_no, "non-integer edge record")),
+        }
+    }
+}
+
+/// Parses a single tokenized line of a PGO dump, updating [prof] or returning a [PgoParseError].
+local parse_pgo_line(bs: Bytes, toks: [(int, int)], line_no: int, prof: PgoProfile) -> #ok(PgoProfile)
+    | #err(PgoParseError) {
+    if toks.len <= 0 { #ok(prof) } else {
+        (t0_lo, t0_hi) = toks[0];
+        if byte_at(bs, t0_lo) == 35 { #ok(prof) } else if slice_eq(bs, t0_lo, t0_hi, "zed-pgo") {
+            if toks.len == 2 {
+                (v_lo, v_hi) = toks[1];
+                if slice_eq(bs, v_lo, v_hi, "v1") { #ok(prof) } else {
+                    #err(#invalidSyntax(line_no, "unsupported zed-pgo version"))
+                }
+            } else { #err(#invalidSyntax(line_no, "invalid zed-pgo header")) }
+        } else if slice_eq(bs, t0_lo, t0_hi, "func") || slice_eq(bs, t0_lo, t0_hi, "fn") {
+            match parse_func_rec(bs, toks, line_no) {
+                #err(e) -> #err(e),
+                #ok(rec) -> #ok(
+                    prof with {
+                        funcs = prof.funcs.push(rec),
+                        total_samples = prof.total_samples + rec.exec_count,
+                    },
+                ),
+            }
+        } else if slice_eq(bs, t0_lo, t0_hi, "loop") {
+            match parse_loop_rec(bs, toks, line_no) {
+                #err(e) -> #err(e),
+                #ok(rec) -> #ok(
+                    prof with {
+                        loops = prof.loops.push(rec),
+                        total_samples = prof.total_samples + rec.backedge_count,
+                    },
+                ),
+            }
+        } else if slice_eq(bs, t0_lo, t0_hi, "edge") {
+            match parse_edge_rec(bs, toks, line_no) {
+                #err(e) -> #err(e),
+                #ok(rec) -> #ok(prof with { edges = prof.edges.push(rec) }),
+            }
+        } else { #err(#invalidSyntax(line_no, "unknown PGO record tag")) }
+    }
+}
+
+/// Parses a deterministic `zed-pgo` profile string into a validated [PgoProfile].
+parse_pgo_profile(text: Utf8String) -> #ok(PgoProfile) | #err(PgoParseError) {
+    bs = text.bytes();
+    lines = split_lines(bs);
+    st = loop i {
+        initial .prof = pgo_profile_empty();
+        initial .err: #none | #some(PgoParseError) = #none;
+        while i < lines.len && match err { #none -> true, #some(_) -> false };
+        (lo, hi) = lines[i];
+        toks = split_tokens(bs, lo, hi);
+        if toks.len > 0 {
+            match parse_pgo_line(bs, toks, i + 1, prof) {
+                #ok(p2) -> {
+                    prof' = p2;
+                },
+                #err(e) -> {
+                    err' = #some(e);
+                },
+            };
+        };
+    };
+    match st.err {
+        #some(e) -> #err(e),
+        #none -> if st.prof.funcs.len == 0 && st.prof.loops.len == 0 && st.prof.edges.len == 0 {
+            #err(#emptyProfile)
+        } else { #ok(st.prof) },
+    }
+}
+
+/// Computes a normalized deterministic hotness score in `0..=10000` basis points.
+compute_hotness_score(count: int, total_samples: int) -> int {
+    if count <= 0 || total_samples <= 0 { 0 } else {
+        raw = count * 10000 div total_samples;
+        if raw > 10000 then 10000 else raw
+    }
+}
+
+/// Maps function [hotness_score] (`0..=10000`) to an additive node budget bonus for `inline_hot`.
+pgo_func_budget_bonus(hotness_score: int) -> int {
+    if hotness_score >= 2500 { 32 } else if hotness_score >= 1000 { 16 } else if hotness_score >= 250 {
+        8
+    } else { 0 }
+}
+
+/// Maps loop [avg_trip_count] and [hotness_score] to a conservative unroll factor in `{1, 2, 4, 8}`.
+pgo_loop_unroll_factor(avg_trip_count: int, hotness_score: int) -> int {
+    if hotness_score < 200 || avg_trip_count < 4 { 1 } else if hotness_score >= 2500 && avg_trip_count >= 16 {
+        8
+    } else if hotness_score >= 1000 && avg_trip_count >= 8 { 4 } else { 2 }
+}
+
+/// Computes hot-first [BranchOrderHint] entries by grouping `edge` records per `node_id`.
+local build_branch_hints(edges: [PgoEdgeProfile]) -> [BranchOrderHint] {
+    seen_nodes = loop i {
+        initial .nids: [int] = [];
+        while i < edges.len;
+        nid = edges[i].node_id;
+        has = loop j {
+            initial .hit = false;
+            while j < nids.len && !hit;
+            hit' = nids[j] == nid;
+        }.hit;
+        if !has {
+            nids*.push(nid);
+        };
+    }.nids;
+    loop k {
+        initial .hints: [BranchOrderHint] = [];
+        while k < seen_nodes.len;
+        nid = seen_nodes[k];
+        st = loop i {
+            initial .best_arm = -1;
+            initial .best_cnt = -1;
+            initial .cold_arm = -1;
+            initial .cold_cnt = 1000000000000;
+            initial .sum = 0;
+            initial .arms = 0;
+            while i < edges.len;
+            e = edges[i];
+            if e.node_id == nid {
+                sum' = sum + e.taken_count;
+                arms' = arms + 1;
+                if e.taken_count > best_cnt {
+                    best_cnt' = e.taken_count;
+                    best_arm' = e.arm_idx;
+                };
+                if e.taken_count < cold_cnt {
+                    cold_cnt' = e.taken_count;
+                    cold_arm' = e.arm_idx;
+                };
+            };
+        };
+        if st.arms >= 2 && st.sum > 0 && st.best_arm != st.cold_arm {
+            pct = st.best_cnt * 100 div st.sum;
+            hints*.push(
+                BranchOrderHint(
+                    node_id: nid,
+                    hot_arm: st.best_arm,
+                    cold_arm: st.cold_arm,
+                    hot_ratio_pct: pct,
+                ),
+            );
+        };
+    }.hints
+}
+
+/// Builds [PgoHints] from a validated [PgoProfile].
+build_pgo_hints(profile: PgoProfile) -> PgoHints {
+    f_hints = loop i {
+        initial .acc: [FuncHotness] = [];
+        while i < profile.funcs.len;
+        fp = profile.funcs[i];
+        score = compute_hotness_score(fp.exec_count, profile.total_samples);
+        acc*.push(
+            FuncHotness(
+                func_id: fp.func_id,
+                exec_count: fp.exec_count,
+                hotness_score: score,
+                inline_budget_bonus: pgo_func_budget_bonus(score),
+            ),
+        );
+    }.acc;
+    l_hints = loop i {
+        initial .acc: [LoopHotness] = [];
+        while i < profile.loops.len;
+        lp = profile.loops[i];
+        score = compute_hotness_score(lp.backedge_count, profile.total_samples);
+        acc*.push(
+            LoopHotness(
+                region_id: lp.region_id,
+                avg_trip_count: lp.avg_trip_count,
+                hotness_score: score,
+                unroll_factor: pgo_loop_unroll_factor(lp.avg_trip_count, score),
+            ),
+        );
+    }.acc;
+    b_hints = build_branch_hints(profile.edges);
+    PgoHints(
+        func_hints: f_hints,
+        loop_hints: l_hints,
+        branch_hints: b_hints,
+        total_samples: profile.total_samples,
+    )
+}
+
+/// Parses [text] and builds [PgoHints] in a single fail-closed call.
+pgo_hints_from_text(text: Utf8String) -> #ok(PgoHints) | #err(PgoParseError) = match parse_pgo_profile(text) {
+    #err(e) -> #err(e),
+    #ok(prof) -> #ok(build_pgo_hints(prof)),
+};
+
+/// Returns the effective inline node budget for [func_id] by adding any PGO bonus to [base_budget].
+pgo_inline_budget_for(hints: PgoHints, func_id: int, base_budget: int) -> int {
+    bonus = loop i {
+        initial .b = 0;
+        while i < hints.func_hints.len;
+        fh = hints.func_hints[i];
+        if fh.func_id == func_id && fh.inline_budget_bonus > b {
+            b' = fh.inline_budget_bonus;
+        };
+    }.b;
+    base_budget + bonus
+}
+
+/// Returns the PGO-recommended unroll factor for `Theta` [region_id] (`1` if not profiled).
+pgo_unroll_factor_for(hints: PgoHints, region_id: int) -> int {
+    loop i {
+        initial .uf = 1;
+        while i < hints.loop_hints.len;
+        lh = hints.loop_hints[i];
+        if lh.region_id == region_id && lh.unroll_factor > uf {
+            uf' = lh.unroll_factor;
+        };
+    }.uf
+}
+
+/// Returns `#some(hot_arm)` when [hints] specifies a hot-first branch arm for `Gamma` [node_id].
+pgo_hot_arm_for(hints: PgoHints, node_id: int) -> #none | #some(int) {
+    loop i {
+        initial .out: #none | #some(int) = #none;
+        while i < hints.branch_hints.len && match out { #none -> true, #some(_) -> false };
+        bh = hints.branch_hints[i];
+        if bh.node_id == node_id {
+            out' = #some(bh.hot_arm);
+        };
+    }.out
+}
