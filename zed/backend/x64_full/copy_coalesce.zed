@@ -1,0 +1,496 @@
+//! Fail-closed Low-ZIR copy/phi forwarding, cheap-constant rematerialization across calls, and
+//! interference-free loop-backedge PHI coalescing hints for `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Never modifies `@cryptosafe` functions or `#secret`-tainted ops, checks SSA
+//! dominance on every rewrite, and gates all IR edits via `ir_validate`.
+
+import bytes_util.{fill_ints, gi, si};
+import if_convert.{x64_count_val_uses};
+import ir.{IR, IrFunc, TY, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_propagate_secret, ir_validate};
+import isa_tiers.{FEAT, isa_has_features};
+import liveness.{LiveInfo, call_out_stack_slots, compute_liveness, is_cold_preserving_call};
+import lower_bigint.{BI_RELOC};
+
+local CK = { #multi -> -2, #max_iter -> 8 };
+
+/// Summary counters produced by `optimize_copy_coalesce_and_remat_full`.
+struct CoalesceStats {
+    copies_forwarded: int,
+    phis_forwarded: int,
+    consts_rematerialized: int,
+    phi_hints_found: int,
+    skipped_cryptosafe: int,
+}
+
+/// Interference-free PHI coalescing hint table (`dst_vreg -> preferred_src_vreg`, `-1` when absent).
+struct PhiCoalesceHints { pref_src: [int], pref_dst: [int], hint_count: int }
+
+/// Full output bundle combining optimized `IrFunc`, statistics, and post-pass PHI coalescing hints.
+struct CopyCoalesceResult { fn: IrFunc, stats: CoalesceStats, hints: PhiCoalesceHints }
+
+local mk_st(cf: int, pf: int, rm: int, ph: int, sk: int) -> CoalesceStats = CoalesceStats(
+    copies_forwarded: cf,
+    phis_forwarded: pf,
+    consts_rematerialized: rm,
+    phi_hints_found: ph,
+    skipped_cryptosafe: sk,
+);
+
+/// Returns a zero-initialized [CoalesceStats] record.
+coalesce_stats_zero() -> CoalesceStats = mk_st(0, 0, 0, 0, 0);
+
+/// Returns an empty [PhiCoalesceHints] table sized for [n] instructions.
+empty_phi_hints(n: int) -> PhiCoalesceHints = PhiCoalesceHints(
+    pref_src: fill_ints(n, -1),
+    pref_dst: fill_ints(n, -1),
+    hint_count: 0,
+);
+
+/// Returns the preferred coalescing source vreg for `block_param` [dst_vreg], or `-1` if none.
+phi_hint_src(hints: PhiCoalesceHints, dst_vreg: int) -> int = gi(hints.pref_src, dst_vreg, -1);
+
+/// Returns the preferred coalescing destination `block_param` for source [src_vreg], or `-1` if none.
+phi_hint_dst(hints: PhiCoalesceHints, src_vreg: int) -> int = gi(hints.pref_dst, src_vreg, -1);
+
+local resolve_fwd(fwd: [int], start: int, lim: int) -> int = loop step {
+    initial .cur = start;
+    while step < lim && cur >= 0 && gi(fwd, cur, -1) >= 0;
+    nxt = gi(fwd, cur, -1);
+    cur' = if nxt == cur || nxt == start then cur else nxt;
+}.cur;
+
+local is_c64(fn: IrFunc, taint: [int], v: int, want: int) -> bool = v >= 0
+    && v < fn.ops.len
+    && gi(fn.ops, v, -1) == IR[#const_i64]
+    && gi(fn.imm, v, 0) == want
+    && gi(taint, v, 1) == 0;
+
+local call_barrier_psum(fn: IrFunc) -> [int] {
+    uses = x64_count_val_uses(fn);
+    no_fma = !isa_has_features(fn.host_features, bitOr(FEAT[#avx], FEAT[#fma]));
+    loop i {
+        initial .ps = [0];
+        initial cur = 0;
+        while i < fn.ops.len;
+        (op, im) = (gi(fn.ops, i, -1), gi(fn.imm, i, 0));
+        bi_d = !fn.cryptosafe && im == BI_RELOC[#ir_int_checked] && (op == IR[#div] || op == IR[#mod]);
+        rc_c = op == IR[#call]
+            && gi(fn.a2, i, 0) == 1
+            && gi(uses, i, 1) == 0
+            && (im == BI_RELOC[#ir_rc_drop_inline] || im == BI_RELOC[#ir_int_rc_guard]);
+        cold = im == BI_RELOC[#ir_cold_call]
+            && is_cold_preserving_call(fn, i, op, im, call_out_stack_slots(fn, i));
+        skip = !fn.cryptosafe && (op == IR[#call] && im == BI_RELOC[#ir_rc_dup_inline] || rc_c || cold);
+        cur' = cur + (if ir_is_call(op) && !skip || op == IR[#fma] && no_fma || bi_d then 1 else 0);
+        ps*.push(cur');
+    }.ps
+}
+
+local struct OrdPlan { ord: [int], bs: [int], bl: [int], vm: [int] }
+
+local plan_ord_vmap(fn: IrFunc, dead: [int], fwd: [int], hd: [int], nx: [int]) -> OrdPlan {
+    n = fn.ops.len;
+    blk = loop b {
+        initial .ord: [int] = [];
+        initial .bs: [int] = [];
+        initial .bl: [int] = [];
+        while b < fn.num_blocks;
+        (s, l, ns) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0), ord.len);
+        o2 = loop k {
+            initial .o = ord;
+            while k < l;
+            oi = s + k;
+            o1 = loop {
+                initial .oo = o;
+                initial c = gi(hd, oi, -1);
+                while c >= 0;
+                (oo', c') = (oo.push(c), gi(nx, c, -1));
+            }.oo;
+            o' = if gi(dead, oi, 0) == 0 then o1.push(oi) else o1;
+        }.o;
+        (ord', bs', bl') = (o2, bs.push(ns), bl.push(o2.len - ns));
+    };
+    vm0 = loop i {
+        initial .m = fill_ints(n, -1);
+        while i < blk.ord.len;
+        m' = si(m, gi(blk.ord, i, -1), i);
+    }.m;
+    vm = for i in 0..<n {
+        if gi(fwd, i, -1) >= 0 then gi(vm0, resolve_fwd(fwd, i, n), -1) else gi(vm0, i, -1)
+    };
+    OrdPlan(ord: blk.ord, bs: blk.bs, bl: blk.bl, vm:)
+}
+
+local rebuild_ir(fn: IrFunc, dead: [int], fwd: [int], hd: [int], nx: [int]) -> IrFunc {
+    p = plan_ord_vmap(fn, dead, fwd, hd, nx);
+    (ord, vm) = (p.ord, p.vm);
+    st = loop i {
+        initial .a1: [int] = [];
+        initial .a2: [int] = [];
+        initial .ca: [int] = [];
+        initial .pd: [int] = [];
+        initial .ps: [int] = [];
+        while i < ord.len;
+        oi = gi(ord, i, 0);
+        (op, u1, u2) = (gi(fn.ops, oi, 0), gi(fn.a1, oi, 0), gi(fn.a2, oi, 0));
+        if op == IR[#jmp] {
+            base = pd.len;
+            pr = loop k {
+                initial .ds = pd;
+                initial .ss = ps;
+                while k < u2;
+                (d, sv) = (gi(fn.phi_dsts, u1 + k, -1), gi(fn.phi_srcs, u1 + k, -1));
+                if d >= 0 && gi(dead, d, 0) == 0 {
+                    (ds', ss') = (ds.push(gi(vm, d, -1)), ss.push(gi(vm, sv, -1)));
+                };
+            };
+            pl = pr.ds.len - base;
+            (pd', ps', a1', a2') = (pr.ds, pr.ss, a1.push(if pl > 0 then base else 0), a2.push(pl));
+        } else if ir_uses_call_args(op) {
+            base = ca.len;
+            ca' = loop k {
+                initial .c = ca;
+                while k < u2;
+                c' = c.push(gi(vm, gi(fn.call_args, u1 + k, -1), -1));
+            }.c;
+            (a1', a2') = (a1.push(if u2 > 0 then base else 0), a2.push(u2));
+        } else {
+            a1*.push(if ir_uses_a1(op) then gi(vm, u1, -1) else u1);
+            a2*.push(if ir_uses_a2(op) then gi(vm, u2, -1) else u2);
+        };
+    };
+    fn with {
+        block_start = p.bs,
+        block_len = p.bl,
+        ops = for oi in ord { gi(fn.ops, oi, 0) },
+        types = for oi in ord { gi(fn.types, oi, 0) },
+        a0 = for oi in ord {
+            if ir_uses_a0(gi(fn.ops, oi, 0)) then gi(vm, gi(fn.a0, oi, 0), -1) else gi(fn.a0, oi, 0)
+        },
+        a1 = st.a1,
+        a2 = st.a2,
+        imm = for oi in ord { gi(fn.imm, oi, 0) },
+        secret = for oi in ord { gi(fn.secret, oi, 0) },
+        call_args = st.ca,
+        phi_dsts = st.pd,
+        phi_srcs = st.ps,
+    }
+}
+
+// --- Sub-Pass 1: Copy / Identity & Trivial Single-Source Phi Forwarding ---
+
+local match_identity(fn: IrFunc, fwd: [int], taint: [int], wiped: [int], i: int) -> int {
+    (n, op, ty) = (fn.ops.len, gi(fn.ops, i, -1), gi(fn.types, i, -1));
+    if gi(taint, i, 1) != 0 || gi(wiped, i, 0) != 0 || gi(fn.imm, i, 0) != 0 || ty == TY[#f64] { -1 } else {
+        (r0, r1) = (resolve_fwd(fwd, gi(fn.a0, i, -1), n), resolve_fwd(fwd, gi(fn.a1, i, -1), n));
+        r2 = resolve_fwd(fwd, gi(fn.a2, i, -1), n);
+        c = if op == IR[#add] || op == IR[#or] || op == IR[#xor] {
+            if is_c64(fn, taint, r1, 0) then r0 else if is_c64(fn, taint, r0, 0) then r1 else if op == IR[#or]
+                && r0 == r1 then r0 else -1
+        } else if op == IR[#sub] || op == IR[#shl] || op == IR[#sar] || op == IR[#shr] {
+            if is_c64(fn, taint, r1, 0) then r0 else -1
+        } else if op == IR[#and] {
+            if r0 == r1 || is_c64(fn, taint, r1, -1) then r0 else if is_c64(fn, taint, r0, -1) then r1 else -1
+        } else if op == IR[#mul] {
+            if is_c64(fn, taint, r1, 1) then r0 else if is_c64(fn, taint, r0, 1) then r1 else -1
+        } else if op == IR[#select] && r1 == r2 { r1 } else { -1 };
+        if c >= 0
+            && c < i
+            && gi(taint, c, 1) == 0
+            && gi(wiped, c, 0) == 0
+            && gi(fn.types, c, -1) == ty then c else -1
+    }
+}
+
+local collect_phi_srcs(fn: IrFunc, fwd: [int]) -> [int] = loop i {
+    initial .pc = fill_ints(fn.ops.len, -1);
+    while i < fn.ops.len;
+    if gi(fn.ops, i, -1) == IR[#jmp] {
+        (ps, pl) = (gi(fn.a1, i, 0), gi(fn.a2, i, 0));
+        pc' = loop k {
+            initial .m = pc;
+            while k < pl;
+            (d, s) = (gi(fn.phi_dsts, ps + k, -1), resolve_fwd(fwd, gi(fn.phi_srcs, ps + k, -1), fn.ops.len));
+            if d >= 0 && d < fn.ops.len && s >= 0 && s != d {
+                cur = gi(m, d, -1);
+                m' = if cur == -1 then si(m, d, s) else if cur != s then si(m, d, CK[#multi]) else m;
+            };
+        }.m;
+    };
+}.pc;
+
+local struct FwdRes { fn: IrFunc, taint: [int], cf: int, pf: int }
+
+local run_copy_phi_fwd(fn: IrFunc, vblk: [int], dom: DomTree, taint: [int], wiped: [int]) -> FwdRes {
+    n = fn.ops.len;
+    fwd = loop iter {
+        initial .f = fill_ints(n, -1);
+        initial chg = true;
+        while chg && iter < CK[#max_iter];
+        pc = collect_phi_srcs(fn, f);
+        st = loop i {
+            initial .ff = f;
+            initial .ch = false;
+            while i < n;
+            if gi(ff, i, -1) < 0 {
+                bp = gi(fn.ops, i, -1) == IR[#block_param];
+                s = if bp then gi(pc, i, -1) else match_identity(fn, ff, taint, wiped, i);
+                t_ok = gi(taint, i, 1) == 0
+                    && gi(taint, s, 1) == 0
+                    && gi(wiped, i, 0) == 0
+                    && gi(wiped, s, 0) == 0;
+                ok = s >= 0
+                    && ir_dom_dominates(dom, gi(vblk, s, -1), gi(vblk, i, -1))
+                    && (!bp || s < i && t_ok && gi(fn.types, i, -1) == gi(fn.types, s, -1));
+                if ok {
+                    (ff', ch') = (si(ff, i, s), true);
+                };
+            };
+        };
+        (f', chg') = (st.ff, st.ch);
+    }.f;
+    cnts = loop i {
+        initial .c = 0;
+        initial .p = 0;
+        while i < n;
+        if gi(fwd, i, -1) >= 0 {
+            bp = gi(fn.ops, i, -1) == IR[#block_param];
+            (c', p') = (c + (if bp then 0 else 1), p + (if bp then 1 else 0));
+        };
+    };
+    if cnts.c + cnts.p == 0 { FwdRes(fn:, taint:, cf: 0, pf: 0) } else {
+        dead = for i in 0..<n { if gi(fwd, i, -1) >= 0 then 1 else 0 };
+        no = fill_ints(n, -1);
+        cand = rebuild_ir(fn, dead, fwd, no, no);
+        match ir_validate(cand) {
+            (t2 is [int]) -> FwdRes(fn: cand, taint: t2, cf: cnts.c, pf: cnts.p),
+            _ -> FwdRes(fn:, taint:, cf: 0, pf: 0),
+        }
+    }
+}
+
+// --- Sub-Pass 2: Cheap-Constant Rematerialization across Calls ---
+
+local struct UseSpan { ublk: [int], first_u: [int], last_u: [int], wiped: [int] }
+
+local rec_use(sp: UseSpan, v: int, pos: int, blk: int) -> UseSpan = if v < 0 || v >= sp.ublk.len { sp } else {
+    cb = gi(sp.ublk, v, -1);
+    nb = if cb == -1 then blk else if cb == blk then blk else CK[#multi];
+    sp with {
+        ublk = si(sp.ublk, v, nb),
+        first_u = if pos < gi(sp.first_u, v, pos) then si(sp.first_u, v, pos) else sp.first_u,
+        last_u = if pos > gi(sp.last_u, v, -1) then si(sp.last_u, v, pos) else sp.last_u,
+    }
+};
+
+local scan_use_spans(fn: IrFunc, vblk: [int]) -> UseSpan {
+    n = fn.ops.len;
+    loop i {
+        initial .sp = UseSpan(
+            ublk: fill_ints(n, -1),
+            first_u: fill_ints(n, n),
+            last_u: fill_ints(n, -1),
+            wiped: fill_ints(n, 0),
+        );
+        while i < n;
+        (op, b) = (gi(fn.ops, i, -1), gi(vblk, i, 0));
+        (u0, u1, u2) = (gi(fn.a0, i, -1), gi(fn.a1, i, -1), gi(fn.a2, i, -1));
+        s0 = if op == IR[#wipe] && u0 >= 0 && u0 < n then sp with { wiped = si(sp.wiped, u0, 1) } else sp;
+        s1 = if ir_uses_a0(op) then rec_use(s0, u0, i, b) else s0;
+        s2 = if ir_uses_a1(op) then rec_use(s1, u1, i, b) else s1;
+        s3 = if ir_uses_a2(op) then rec_use(s2, u2, i, b) else s2;
+        arr = if op == IR[#jmp] then fn.phi_srcs else fn.call_args;
+        sp' = loop k {
+            initial .x = s3;
+            while (op == IR[#jmp] || ir_uses_call_args(op)) && k < u2;
+            x' = rec_use(x, gi(arr, u1 + k, -1), i, b);
+        }.x;
+    }.sp
+}
+
+local run_const_remat(fn: IrFunc, taint: [int]) -> (IrFunc, int) = match ir_build_block_map(fn) {
+    #invalidIr -> (fn, 0),
+    vblk -> {
+        (n, b0) = (fn.ops.len, gi(fn.block_len, 0, 0));
+        (live, sp, csum) = (compute_liveness(fn, vblk), scan_use_spans(fn, vblk), call_barrier_psum(fn));
+        pl = loop c {
+            initial .sink = fill_ints(n, -1);
+            initial .cnt = 0;
+            while c < b0;
+            op = gi(fn.ops, c, -1);
+            cheap = op == IR[#const_i64] || op == IR[#const_f64] && gi(fn.imm, c, 1) == 0;
+            (ub, fu, lu) = (gi(sp.ublk, c, -1), gi(sp.first_u, c, n), gi(sp.last_u, c, -1));
+            c_ok = cheap && gi(taint, c, 1) == 0 && gi(sp.wiped, c, 0) == 0;
+            if c_ok && gi(live.crosses_call, c, 0) != 0 && ub > 0 {
+                (ubs, fop) = (gi(fn.block_start, ub, 0), gi(fn.ops, fu, -1));
+                in_b = fu >= ubs && fu <= lu && lu < ubs + gi(fn.block_len, ub, 0);
+                ok_op = fop != IR[#block_param] && fop != IR[#param] && fop != IR[#word_hi];
+                if in_b && ok_op && gi(csum, lu, 0) == gi(csum, fu, 0) {
+                    (sink', cnt') = (si(sink, c, fu), cnt + 1);
+                };
+            };
+        };
+        if pl.cnt == 0 { (fn, 0) } else {
+            lst = loop k {
+                initial .hd = fill_ints(n, -1);
+                initial .nx = fill_ints(n, -1);
+                while k < b0;
+                c = b0 - 1 - k;
+                fu = gi(pl.sink, c, -1);
+                if fu >= 0 && fu < n {
+                    (nx', hd') = (si(nx, c, gi(hd, fu, -1)), si(hd, fu, c));
+                };
+            };
+            dead = for i in 0..<n { if gi(pl.sink, i, -1) >= 0 then 1 else 0 };
+            cand = rebuild_ir(fn, dead, fill_ints(n, -1), lst.hd, lst.nx);
+            if ir_validate(cand) is [int] then (cand, pl.cnt) else (fn, 0)
+        }
+    },
+};
+
+// --- Sub-Pass 3: Interference-Free PHI Coalescing Hints ---
+
+local range_reads(fn: IrFunc, lo_e: int, hi_e: int, v: int) -> bool = loop k {
+    initial .hit = false;
+    while lo_e + 1 + k < hi_e && !hit;
+    idx = lo_e + 1 + k;
+    op = gi(fn.ops, idx, -1);
+    r_op = ir_uses_a0(op) && gi(fn.a0, idx, -1) == v
+        || ir_uses_a1(op) && gi(fn.a1, idx, -1) == v
+        || ir_uses_a2(op) && gi(fn.a2, idx, -1) == v;
+    has_sl = ir_uses_call_args(op) || op == IR[#jmp];
+    arr = if op == IR[#jmp] then fn.phi_srcs else fn.call_args;
+    hit' = r_op
+        || has_sl
+            && loop m {
+                initial .h = false;
+                while m < gi(fn.a2, idx, 0) && !h;
+                h' = gi(arr, gi(fn.a1, idx, 0) + m, -1) == v;
+            }.h;
+}.hit;
+
+local has_inner_back(fn: IrFunc, hd: int, sb: int, lb: int) -> bool = loop b {
+    initial .hit = false;
+    while sb + b <= lb && !hit;
+    ti = gi(fn.block_start, sb + b, 0) + gi(fn.block_len, sb + b, 0) - 1;
+    (op, t0, t1, t2) = (gi(fn.ops, ti, -1), gi(fn.a0, ti, -1), gi(fn.a1, ti, -1), gi(fn.a2, ti, -1));
+    hit' = op == IR[#jmp] && t0 > hd && t0 <= sb
+        || op == IR[#br_if] && (t1 > hd && t1 <= sb || t2 > hd && t2 <= sb);
+}.hit;
+
+local struct CoalCtx { fn: IrFunc, vblk: [int], live: LiveInfo, last_u: [int], taint: [int] }
+
+local coal_pair_ok(ctx: CoalCtx, j: int, d: int, s: int, back: bool) -> bool {
+    fn = ctx.fn;
+    ord = if back then d >= 0 && d < s && s < j else s >= 0 && s < d;
+    if !ord || gi(ctx.taint, d, 1) != 0 || gi(ctx.taint, s, 1) != 0 || gi(fn.ops, d, -1) != IR[#block_param] {
+        false
+    } else {
+        is_f = gi(fn.types, d, 0) == TY[#f64];
+        (ccd, ccs) = (gi(ctx.live.crosses_call, d, 0), gi(ctx.live.crosses_call, s, 0));
+        reg_ok = is_f == (gi(fn.types, s, 0) == TY[#f64])
+            && (if is_f then ccd == 0 && ccs == 0 else if back then ccs == 0 || ccd != 0 else ccd == 0
+                || ccs != 0);
+        if !reg_ok { false } else if !back { gi(ctx.live.end_pos, s, d) < d } else if gi(fn.ops, s, -1)
+            == IR[#block_param]
+            || gi(ctx.live.end_pos, s, -1) != j { false } else {
+            (ps, pl) = (gi(fn.a1, j, 0), gi(fn.a2, j, 0));
+            jc = loop k {
+                initial .ds = false;
+                initial .sc = 0;
+                while k < pl;
+                sv = gi(fn.phi_srcs, ps + k, -1);
+                (ds', sc') = (ds || sv == d, sc + (if sv == s then 1 else 0));
+            };
+            (hd, sb, lb) = (gi(ctx.vblk, d, -1), gi(ctx.vblk, s, -1), gi(ctx.vblk, j, -1));
+            path_ok = sb == lb || sb < lb && gi(ctx.last_u, d, j) <= s && !has_inner_back(fn, hd, sb, lb);
+            !jc.ds && jc.sc == 1 && path_ok && !range_reads(fn, s, j, d)
+        }
+    }
+}
+
+/// Computes an interference-free `PhiCoalesceHints` table (`dst_vreg -> preferred_src_vreg`) using
+/// `liveness.zed` intervals, prioritizing loop-carried PHI backedges before forward edges.
+compute_phi_coalesce_hints(fn: IrFunc, vblk: [int], live: LiveInfo) -> PhiCoalesceHints {
+    n = fn.ops.len;
+    if fn.cryptosafe || n == 0 || vblk.len != n { empty_phi_hints(n) } else {
+        (lu, ta) = (scan_use_spans(fn, vblk).last_u, ir_propagate_secret(fn));
+        ctx = CoalCtx(fn:, vblk:, live:, last_u: lu, taint: ta);
+        res = loop pass {
+            initial .pa = fill_ints(n, -1);
+            initial .pb = fill_ints(n, -1);
+            while pass < 2;
+            back = pass == 0;
+            st = loop j {
+                initial .a = pa;
+                initial .b = pb;
+                while j < n;
+                is_b = gi(fn.a0, j, -1) <= gi(vblk, j, -1);
+                if gi(fn.ops, j, -1) == IR[#jmp] && is_b == back {
+                    (ps, pl) = (gi(fn.a1, j, 0), gi(fn.a2, j, 0));
+                    ed = loop k {
+                        initial .xa = a;
+                        initial .xb = b;
+                        while k < pl;
+                        (d, s) = (gi(fn.phi_dsts, ps + k, -1), gi(fn.phi_srcs, ps + k, -1));
+                        if gi(xa, d, 0) < 0 && gi(xb, s, 0) < 0 && coal_pair_ok(ctx, j, d, s, back) {
+                            (xa', xb') = (si(xa, d, s), si(xb, s, d));
+                        };
+                    };
+                    (a', b') = (ed.xa, ed.xb);
+                };
+            };
+            (pa', pb') = (st.a, st.b);
+        };
+        cnt = loop i {
+            initial .c = 0;
+            while i < n;
+            c' = c + (if gi(res.pa, i, -1) >= 0 then 1 else 0);
+        }.c;
+        PhiCoalesceHints(pref_src: res.pa, pref_dst: res.pb, hint_count: cnt)
+    }
+}
+
+/// Standalone convenience wrapper computing `PhiCoalesceHints` directly from [fn] (fail-closed).
+compute_phi_coalesce_hints_fn(fn: IrFunc) -> PhiCoalesceHints = if fn.cryptosafe
+    || !(ir_validate(fn) is [int]) { empty_phi_hints(fn.ops.len) } else {
+    match ir_build_block_map(fn) {
+        #invalidIr -> empty_phi_hints(fn.ops.len),
+        vblk -> compute_phi_coalesce_hints(fn, vblk, compute_liveness(fn, vblk)),
+    }
+};
+
+// --- Top-Level Pass Entrypoints ---
+
+/// Runs copy/phi forwarding, cheap-constant rematerialization across calls, and PHI coalescing hint analysis
+/// on [fn], returning the full [CopyCoalesceResult]. Fail-closed on `@cryptosafe` and invalid IR.
+optimize_copy_coalesce_and_remat_full(fn: IrFunc) -> CopyCoalesceResult {
+    noop = CopyCoalesceResult(fn:, stats: coalesce_stats_zero(), hints: empty_phi_hints(fn.ops.len));
+    if fn.cryptosafe { noop with { stats = mk_st(0, 0, 0, 0, 1) } } else {
+        match ir_validate(fn) {
+            (taint is [int]) -> {
+                vblk = ir_build_block_map(fn) else #invalidIr -> @sentinel [];
+                dom = ir_build_dom_tree(fn) else #invalidIr -> @sentinel DomTree(tin: [], tout: []);
+                if vblk.len != fn.ops.len || dom.tin.len != fn.num_blocks { noop } else {
+                    fr = run_copy_phi_fwd(fn, vblk, dom, taint, scan_use_spans(fn, vblk).wiped);
+                    (fn2, remat) = run_const_remat(fr.fn, fr.taint);
+                    hints = compute_phi_coalesce_hints_fn(fn2);
+                    st = mk_st(fr.cf, fr.pf, remat, hints.hint_count, 0);
+                    CopyCoalesceResult(fn: fn2, stats: st, hints:)
+                }
+            },
+            _ -> noop,
+        }
+    }
+}
+
+/// Runs copy coalescing and cheap-constant rematerialization, returning `(optimized_fn, stats)`.
+optimize_copy_coalesce_and_remat_stats(fn: IrFunc) -> (IrFunc, CoalesceStats) {
+    r = optimize_copy_coalesce_and_remat_full(fn);
+    (r.fn, r.stats)
+}
+
+/// Pure Low-ZIR copy-coalescing & cheap-constant rematerialization optimization pass.
+optimize_copy_coalesce_and_remat(fn: IrFunc) -> IrFunc = optimize_copy_coalesce_and_remat_full(fn).fn;
