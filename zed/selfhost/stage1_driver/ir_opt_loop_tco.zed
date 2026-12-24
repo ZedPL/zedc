@@ -1,0 +1,499 @@
+//! Fail-closed Low-ZIR self-tail-recursion-to-loop (TCO) and exact-order counted inner-loop 4x unrolling pass
+//! for `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Converts self-tail-recursive functions (`IR_TAIL_CALL` and
+//! immediately-returned single-use `IR_CALL + IR_RET`) into structured loops, unrolls clean 2-block
+//! single-exit counted inner loops 4x while preserving exact IEEE-754 `f64` operation order and signed 64-bit
+//! overflow safety, skips `@cryptosafe` functions verbatim, and validates every transformed `IrFunc` via
+//! `ir_validate`.
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_validate.{ir_validate};
+import stage1_driver.ir_build.{irb_finish, irb_new};
+
+/// Summary counters returned by [optimize_loop_tco_fn] and [optimize_loop_tco_workspace].
+struct LoopTcoStats {
+    tco_fns_converted: int,
+    tco_calls_eliminated: int,
+    loops_unrolled: int,
+    fns_skipped_cryptosafe: int,
+}
+
+local K = { #tail -> 1, #cret -> 2, #sret -> 3, #max_bp -> 5, #max_body -> 18, #unroll -> 4, #shift -> 3 };
+
+local mk_s(tf: int, tc: int, lu: int, sk: int) -> LoopTcoStats = LoopTcoStats(
+    tco_fns_converted: tf,
+    tco_calls_eliminated: tc,
+    loops_unrolled: lu,
+    fns_skipped_cryptosafe: sk,
+);
+
+/// Returns a zeroed [LoopTcoStats] record.
+loop_tco_stats_zero() -> LoopTcoStats = mk_s(0, 0, 0, 0);
+
+local ir_push(f: IrFunc, op: int, ty: int, v0: int, v1: int, v2: int, im: int, sc: int) -> IrFunc = f with {
+    ops = f.ops.push(op),
+    types = f.types.push(ty),
+    a0 = f.a0.push(v0),
+    a1 = f.a1.push(v1),
+    a2 = f.a2.push(v2),
+    imm = f.imm.push(im),
+    secret = f.secret.push(sc),
+};
+
+local ir_close(f: IrFunc, st: int) -> IrFunc = f with {
+    num_blocks = f.num_blocks + 1,
+    block_start = f.block_start.push(st),
+    block_len = f.block_len.push(f.ops.len - st),
+};
+
+local ir_jmp(f: IrFunc, tgt: int, dsts: [int], srcs: [int]) -> IrFunc {
+    pr = loop k {
+        initial .pd = f.phi_dsts;
+        initial .pv = f.phi_srcs;
+        while k < dsts.len;
+        (pd', pv') = (pd.push(gi(dsts, k, 0)), pv.push(gi(srcs, k, 0)));
+    };
+    f2 = f with { phi_dsts = pr.pd, phi_srcs = pr.pv };
+    ir_push(f2, IR[#jmp], TY[#i64], tgt, f.phi_dsts.len, dsts.len, 0, 0)
+}
+
+local push_bps(f0: IrFunc, irf: IrFunc, off: int, n: int) -> IrFunc = loop j {
+    initial .f = f0;
+    while j < n;
+    f' = ir_push(f, IR[#block_param], gi(irf.types, off + j, 0), 0, 0, 0, 0, gi(irf.secret, off + j, 0));
+}.f;
+
+local shift_map(n: int, thr: int, d: int) -> [int] = loop i {
+    initial .m: [int] = [];
+    while i < n;
+    m' = m.push(if i >= thr then i + d else i);
+}.m;
+
+local add_u(u: [int], v: int, n: int, d: int) -> [int] = if v >= 0 && v < n {
+    si(u, v, gi(u, v, 0) + d)
+} else { u };
+
+local apply_uses(irf: IrFunc, u: [int], i: int, d: int) -> [int] {
+    (n, op) = (irf.ops.len, gi(irf.ops, i, -1));
+    (v0, v1, v2) = (gi(irf.a0, i, -1), gi(irf.a1, i, -1), gi(irf.a2, i, -1));
+    u1 = if ir_uses_a0(op) then add_u(u, v0, n, d) else u;
+    u2 = if ir_uses_a1(op) then add_u(u1, v1, n, d) else u1;
+    u3 = if ir_uses_a2(op) then add_u(u2, v2, n, d) else u2;
+    if ir_uses_call_args(op) {
+        loop k {
+            initial .c = u3;
+            while k < v2;
+            c' = add_u(c, gi(irf.call_args, v1 + k, -1), n, d);
+        }.c
+    } else if op == IR[#jmp] {
+        loop k {
+            initial .c = u3;
+            while k < v2;
+            c' = add_u(c, gi(irf.phi_srcs, v1 + k, -1), n, d);
+        }.c
+    } else { u3 }
+}
+
+local compute_uses(irf: IrFunc) -> [int] = loop i {
+    initial .u = fill_ints(irf.ops.len, 0);
+    while i < irf.ops.len;
+    u' = apply_uses(irf, u, i, 1);
+}.u;
+
+local add_pred(c: [int], p0: [int], p1: [int], s: int, t: int) -> ([int], [int], [int]) = if t < 0
+    || t >= c.len { (c, p0, p1) } else {
+    k = gi(c, t, 0);
+    (si(c, t, k + 1), if k == 0 then si(p0, t, s) else p0, if k == 1 then si(p1, t, s) else p1)
+};
+
+local compute_preds(irf: IrFunc) -> ([int], [int], [int]) {
+    nb = irf.num_blocks;
+    r = loop b {
+        initial .cnt = fill_ints(nb, 0);
+        initial .p0 = fill_ints(nb, -1);
+        initial .p1 = fill_ints(nb, -1);
+        while b < nb;
+        t = gi(irf.block_start, b, 0) + gi(irf.block_len, b, 0) - 1;
+        op = gi(irf.ops, t, -1);
+        if op == IR[#jmp] {
+            (cnt', p0', p1') = add_pred(cnt, p0, p1, b, gi(irf.a0, t, -1));
+        } else if op == IR[#br_if] {
+            (c1, q0, q1) = add_pred(cnt, p0, p1, b, gi(irf.a1, t, -1));
+            (cnt', p0', p1') = add_pred(c1, q0, q1, b, gi(irf.a2, t, -1));
+        };
+    };
+    (r.cnt, r.p0, r.p1)
+}
+
+local classify_tco(irf: IrFunc, self_sym: int, np: int, uses: [int]) -> ([int], int) {
+    n = irf.ops.len;
+    st = loop idx {
+        initial .k = fill_ints(n, 0);
+        initial .tc = 0;
+        initial .fl = false;
+        while idx < n && !fl;
+        op = gi(irf.ops, idx, -1);
+        if op == IR[#call_word] || op == IR[#ret_word] {
+            fl' = true;
+        } else if (op == IR[#tail_call] || op == IR[#call]) && gi(irf.a0, idx, -1) == self_sym {
+            (cs, cl) = (gi(irf.a1, idx, 0), gi(irf.a2, idx, 0));
+            ok = cl == np
+                && loop p {
+                    initial .m = true;
+                    while p < np && m;
+                    av = gi(irf.call_args, cs + p, -1);
+                    if av < 0 || av >= n || gi(irf.types, av, -1) != gi(irf.types, p, -2) {
+                        m' = false;
+                    };
+                }.m;
+            if !ok {
+                fl' = true;
+            } else if op == IR[#tail_call] {
+                (k', tc') = (si(k, idx, K[#tail]), tc + 1);
+            } else if idx + 1 < n
+                && gi(irf.ops, idx + 1, -1) == IR[#ret]
+                && gi(irf.a0, idx + 1, -1) == idx
+                && gi(uses, idx, 0) == 1 {
+                (k', tc') = (si(si(k, idx, K[#cret]), idx + 1, K[#sret]), tc + 1);
+            };
+        };
+    };
+    if st.fl then ([], -1) else (st.k, st.tc)
+}
+
+local emit_remapped(f: IrFunc, irf: IrFunc, idx: int, vmap: [int], bmap: [int], kh: int) -> IrFunc {
+    op = gi(irf.ops, idx, -1);
+    (v0, v1, v2) = (gi(irf.a0, idx, 0), gi(irf.a1, idx, 0), gi(irf.a2, idx, 0));
+    m0 = if ir_uses_a0(op) then gi(vmap, v0, v0) else if op == IR[#jmp] then gi(bmap, v0, v0) else v0;
+    m1 = if ir_uses_a1(op) then gi(vmap, v1, v1) else if op == IR[#br_if] then gi(bmap, v1, v1) else v1;
+    m2 = if ir_uses_a2(op) then gi(vmap, v2, v2) else if op == IR[#br_if] then gi(bmap, v2, v2) else v2;
+    (f2, r1) = if ir_uses_call_args(op) {
+        nc = loop k {
+            initial .ca = f.call_args;
+            while k < v2;
+            ca' = ca.push(gi(vmap, gi(irf.call_args, v1 + k, 0), 0));
+        }.ca;
+        (f with { call_args = nc }, f.call_args.len)
+    } else if op == IR[#jmp] {
+        keep = kh >= 0 && v0 == kh;
+        pr = loop k {
+            initial .pd = f.phi_dsts;
+            initial .pv = f.phi_srcs;
+            while k < v2;
+            d = gi(irf.phi_dsts, v1 + k, 0);
+            (pd', pv') = (
+                pd.push(if keep then d else gi(vmap, d, d)),
+                pv.push(gi(vmap, gi(irf.phi_srcs, v1 + k, 0), 0)),
+            );
+        };
+        (f with { phi_dsts = pr.pd, phi_srcs = pr.pv }, f.phi_dsts.len)
+    } else { (f, m1) };
+    ir_push(f2, op, gi(irf.types, idx, 0), m0, r1, m2, gi(irf.imm, idx, 0), gi(irf.secret, idx, 0))
+}
+
+local build_tco_ir(irf: IrFunc, np: int, kinds: [int]) -> IrFunc {
+    (n, bp0) = (irf.ops.len, np + 1);
+    vmap = loop i {
+        initial .m = fill_ints(n, -1);
+        initial .cur = bp0 + np;
+        while i < n;
+        if i < np {
+            m' = si(m, i, bp0 + i);
+        } else if gi(kinds, i, 0) != K[#sret] {
+            (m', cur') = (si(m, i, cur), cur + 1);
+        };
+    }.m;
+    (bmap, bp_dsts) = (shift_map(irf.num_blocks, 0, 1), shift_map(np, 0, bp0));
+    f0 = loop j {
+        initial .f = irb_finish(irb_new(irf.cryptosafe)) with {
+            host_features = irf.host_features,
+            num_blocks = 0,
+            block_start = [],
+            block_len = [],
+        };
+        while j < np;
+        f' = emit_remapped(f, irf, j, [], [], -1);
+    }.f;
+    f1 = ir_close(ir_jmp(f0, 1, bp_dsts, shift_map(np, 0, 0)), 0);
+    loop b {
+        initial .f = f1;
+        while b < irf.num_blocks;
+        (b_st, bs, bl) = (f.ops.len, gi(irf.block_start, b, 0), gi(irf.block_len, b, 0));
+        (fb, i0) = if b == 0 then (push_bps(f, irf, 0, np), np) else (f, bs);
+        fe = loop k {
+            initial .g = fb;
+            while k < bs + bl - i0;
+            idx = i0 + k;
+            kd = gi(kinds, idx, 0);
+            if kd == K[#tail] || kd == K[#cret] {
+                cs = gi(irf.a1, idx, 0);
+                ts = loop p {
+                    initial .s: [int] = [];
+                    while p < np;
+                    s' = s.push(gi(vmap, gi(irf.call_args, cs + p, 0), 0));
+                }.s;
+                g' = ir_jmp(g, 1, bp_dsts, ts);
+            } else if kd != K[#sret] {
+                g' = emit_remapped(g, irf, idx, vmap, bmap, -1);
+            };
+        }.g;
+        f' = ir_close(fe, b_st);
+    }.f
+}
+
+local convert_self_tco_fn(irf: IrFunc, self_sym: int) -> (IrFunc, int) {
+    b0 = if self_sym < 0 || irf.num_blocks <= 0 then 0 else gi(irf.block_len, 0, 0);
+    np = loop i {
+        initial .c = 0;
+        while i < b0 && gi(irf.ops, i, -1) == IR[#param];
+        c' = c + 1;
+    }.c;
+    (ks, cnt) = if np <= 0 || np >= b0 then ([], 0) else classify_tco(irf, self_sym, np, compute_uses(irf));
+    cand = if cnt > 0 then build_tco_ir(irf, np, ks) else irf;
+    if cnt > 0 && ir_validate(cand) is [int] then (cand, cnt) else (irf, 0)
+}
+
+local in_sc(u: int, hi: int, bs: int, cur: int) -> bool = u >= 0 && u < hi || u >= bs && u < cur;
+
+local is_one(f: IrFunc, v: int) -> bool = v >= 0
+    && gi(f.ops, v, -1) == IR[#const_i64]
+    && gi(f.imm, v, 0) == 1;
+
+local check_body_safe(irf: IrFunc, hdr: int, body: int, n_bp: int, iv_idx: int, uses: [int]) -> (
+    bool,
+    [int],
+) {
+    (hs, bs, bl) = (gi(irf.block_start, hdr, 0), gi(irf.block_start, body, 0), gi(irf.block_len, body, 0));
+    (jv, hi) = (bs + bl - 1, hs + n_bp);
+    if bl < 2
+        || bl > K[#max_body]
+        || gi(irf.ops, jv, -1) != IR[#jmp]
+        || gi(irf.a0, jv, -1) != hdr
+        || gi(irf.a2, jv, -1) != n_bp { (false, []) } else {
+        st = loop k {
+            initial .ok = true;
+            initial .u = apply_uses(irf, uses, jv, -1);
+            while k < bl - 1 && ok;
+            i = bs + k;
+            (op, im) = (gi(irf.ops, i, -1), gi(irf.imm, i, 0));
+            bad_m = ir_is_call(op) || op == IR[#store_i64] || op == IR[#store_f64] || op == IR[#wipe];
+            bad = bad_m
+                || op == IR[#param]
+                || op == IR[#block_param]
+                || op >= IR[#add] && op <= IR[#shr] && im != 0;
+            if bad
+                || ir_uses_a0(op) && !in_sc(gi(irf.a0, i, -1), hi, bs, i)
+                || ir_uses_a1(op) && !in_sc(gi(irf.a1, i, -1), hi, bs, i)
+                || ir_uses_a2(op) && !in_sc(gi(irf.a2, i, -1), hi, bs, i) {
+                ok' = false;
+            } else {
+                u' = apply_uses(irf, u, i, -1);
+            };
+        };
+        ps = gi(irf.a1, jv, 0);
+        br = loop k {
+            initial .srcs = fill_ints(n_bp, -1);
+            initial .ok = st.ok;
+            while k < n_bp && ok;
+            (slot, s) = (gi(irf.phi_dsts, ps + k, -1) - hs, gi(irf.phi_srcs, ps + k, -1));
+            if slot < 0 || slot >= n_bp || !in_sc(s, hi, bs, jv) {
+                ok' = false;
+            } else {
+                srcs' = si(srcs, slot, s);
+            };
+        };
+        (iv_v, iv_n) = (hs + iv_idx, gi(br.srcs, iv_idx, -1));
+        (a0_iv, a1_iv) = (gi(irf.a0, iv_n, -1), gi(irf.a1, iv_n, -1));
+        iv_add = br.ok
+            && iv_n >= bs
+            && iv_n < jv
+            && gi(irf.ops, iv_n, -1) == IR[#add]
+            && gi(irf.imm, iv_n, 0) == 0;
+        iv_ok = iv_add && (a0_iv == iv_v && is_one(irf, a1_iv) || a1_iv == iv_v && is_one(irf, a0_iv));
+        no_ext = loop k {
+            initial .ok = iv_ok;
+            while k < bl - 1 && ok;
+            if gi(st.u, bs + k, 0) != 0 {
+                ok' = false;
+            };
+        }.ok;
+        if no_ext then (true, br.srcs) else (false, [])
+    }
+}
+
+local find_unroll_cand(irf: IrFunc, min_hdr: int, uses: [int]) -> (bool, int, int, int, int, int, [int]) {
+    (pcnt, p0, p1) = compute_preds(irf);
+    loop h {
+        initial .ok = false;
+        initial .res = (false, -1, -1, 0, -1, -1, []);
+        while h < irf.num_blocks && !ok;
+        if h >= min_hdr && gi(pcnt, h, 0) == 2 {
+            (q0, q1) = (gi(p0, h, -1), gi(p1, h, -1));
+            body = if q0 > h && q1 < h then q0 else if q1 > h && q0 < h then q1 else -1;
+            if body > h && gi(pcnt, body, 0) == 1 && gi(p0, body, -1) == h {
+                (hs, hl) = (gi(irf.block_start, h, 0), gi(irf.block_len, h, 0));
+                n_bp = loop k {
+                    initial .c = 0;
+                    while k < hl && gi(irf.ops, hs + k, -1) == IR[#block_param];
+                    c' = c + 1;
+                }.c;
+                (cmp_v, br_v) = (hs + n_bp, hs + n_bp + 1);
+                (iv, lim) = (gi(irf.a0, cmp_v, -1), gi(irf.a1, cmp_v, -1));
+                c_ok = n_bp >= 1
+                    && n_bp <= K[#max_bp]
+                    && hl == n_bp + 2
+                    && gi(irf.ops, cmp_v, -1) == IR[#cmp];
+                v_ok = gi(irf.a2, cmp_v, -1) == CC[#l]
+                    && gi(uses, cmp_v, 0) == 1
+                    && iv >= hs
+                    && iv < hs + n_bp;
+                s_ok = gi(irf.types, iv, -1) == TY[#i64]
+                    && lim >= 0
+                    && lim < hs
+                    && gi(irf.secret, cmp_v, 0) == 0;
+                b_ok = gi(irf.secret, iv, 0) + gi(irf.secret, lim, 0) == 0
+                    && gi(irf.ops, br_v, -1) == IR[#br_if];
+                hdr_ok = c_ok
+                    && v_ok
+                    && s_ok
+                    && b_ok
+                    && gi(irf.a0, br_v, -1) == cmp_v
+                    && gi(irf.a1, br_v, -1) == body
+                    && gi(irf.a2, br_v, -1) != h
+                    && gi(irf.a2, br_v, -1) != body;
+                if hdr_ok {
+                    (bok, bsrcs) = check_body_safe(irf, h, body, n_bp, iv - hs, uses);
+                    if bok {
+                        (ok', res') = (true, (true, h, body, n_bp, iv - hs, lim, bsrcs));
+                    };
+                };
+            };
+        };
+    }.res
+}
+
+local copy_blks(f0: IrFunc, s: IrFunc, lo: int, hi: int, vm: [int], bm: [int], kh: int) -> IrFunc = loop k {
+    initial .f = f0;
+    while k < hi - lo;
+    (st, bs, bl) = (f.ops.len, gi(s.block_start, lo + k, 0), gi(s.block_len, lo + k, 0));
+    fe = loop j {
+        initial .g = f;
+        while j < bl;
+        g' = emit_remapped(g, s, bs + j, vm, bm, kh);
+    }.g;
+    f' = ir_close(fe, st);
+}.f;
+
+local build_unrolled_ir(
+    irf: IrFunc,
+    hdr: int,
+    body: int,
+    n_bp: int,
+    iv_idx: int,
+    lim: int,
+    bs_v: [int],
+) -> IrFunc {
+    (hs, bs, bl) = (gi(irf.block_start, hdr, 0), gi(irf.block_start, body, 0), gi(irf.block_len, body, 0));
+    delta = n_bp + K[#unroll] * bl + K[#unroll];
+    (vm, bm0, bm1) = (
+        shift_map(irf.ops.len, hs, delta),
+        shift_map(irf.num_blocks, hdr + 1, K[#shift]),
+        shift_map(irf.num_blocks, hdr, K[#shift]),
+    );
+    f0 = irb_finish(irb_new(irf.cryptosafe)) with {
+        host_features = irf.host_features,
+        num_blocks = 0,
+        block_start = [],
+        block_len = [],
+    };
+    f_pre = copy_blks(f0, irf, 0, hdr, vm, bm0, hdr);
+    h4_st = f_pre.ops.len;
+    f_bp = push_bps(f_pre, irf, hs, n_bp);
+    (iv4, c3) = (h4_st + iv_idx, f_bp.ops.len);
+    f1 = ir_push(f_bp, IR[#const_i64], TY[#i64], 0, 0, 0, K[#shift], 0);
+    f2 = ir_push(f1, IR[#add], TY[#i64], iv4, c3, 0, 0, 0);
+    f3 = ir_push(f2, IR[#cmp], TY[#i64], c3 + 1, iv4, CC[#g], 0, 0);
+    f4 = ir_push(f3, IR[#cmp], TY[#i64], c3 + 1, lim, CC[#l], 0, 0);
+    f5 = ir_push(f4, IR[#and], TY[#i64], c3 + 2, c3 + 3, 0, 0, 0);
+    f_h4 = ir_close(ir_push(f5, IR[#br_if], TY[#i64], c3 + 4, hdr + 1, hdr + 2, 0, 0), h4_st);
+    (bp4, b4_st, id_vm) = (shift_map(n_bp, 0, h4_st), f_h4.ops.len, shift_map(irf.ops.len, 0, 0));
+    unr = loop u {
+        initial .f = f_h4;
+        initial .vals = bp4;
+        while u < K[#unroll];
+        vm0 = loop j {
+            initial .m = id_vm;
+            while j < n_bp;
+            m' = si(m, hs + j, gi(vals, j, 0));
+        }.m;
+        st = loop k {
+            initial .g = f;
+            initial .m = vm0;
+            while k < bl - 1;
+            (g', m') = (emit_remapped(g, irf, bs + k, m, [], -1), si(m, bs + k, g.ops.len));
+        };
+        (f', vals') = (
+            st.g,
+            loop j {
+                initial .o: [int] = [];
+                while j < n_bp;
+                o' = o.push(gi(st.m, gi(bs_v, j, 0), 0));
+            }.o,
+        );
+    };
+    f_b4 = ir_close(ir_jmp(unr.f, hdr, bp4, unr.vals), b4_st);
+    f_tr = ir_close(ir_jmp(f_b4, hdr + K[#shift], shift_map(n_bp, 0, hs + delta), bp4), f_b4.ops.len);
+    copy_blks(f_tr, irf, hdr, irf.num_blocks, vm, bm1, -1)
+}
+
+local unroll_counted_loop_fn(irf: IrFunc) -> (IrFunc, int) {
+    res = loop step {
+        initial .cur = irf;
+        initial .min_h = 1;
+        initial .cnt = 0;
+        initial .go = true;
+        while step < K[#unroll] && go;
+        (ok, hdr, body, n_bp, iv_idx, lim, bsrcs) = find_unroll_cand(cur, min_h, compute_uses(cur));
+        next_ir = if ok then build_unrolled_ir(cur, hdr, body, n_bp, iv_idx, lim, bsrcs) else cur;
+        if ok && ir_validate(next_ir) is [int] {
+            (cur', min_h', cnt') = (next_ir, body + K[#shift] + 1, cnt + 1);
+        } else {
+            go' = false;
+        };
+    };
+    (res.cur, res.cnt)
+}
+
+/// Runs self-tail-recursion-to-loop (TCO) and exact-order 4x counted inner-loop unrolling on one `IrFunc`
+/// [irf] whose workspace symbol index is [self_sym_idx].
+optimize_loop_tco_fn(irf: IrFunc, self_sym_idx: int) -> (IrFunc, LoopTcoStats) {
+    if irf.cryptosafe { (irf, mk_s(0, 0, 0, 1)) } else if irf.ops.len == 0 || irf.num_blocks <= 0 {
+        (irf, loop_tco_stats_zero())
+    } else {
+        (f1, tc) = convert_self_tco_fn(irf, self_sym_idx);
+        (f2, lu) = unroll_counted_loop_fn(f1);
+        (f2, mk_s(if tc > 0 then 1 else 0, tc, lu, 0))
+    }
+}
+
+/// Runs [optimize_loop_tco_fn] across every `IrFunc` in [irs] (passing `self_sym_idx = i`), aggregating
+/// [LoopTcoStats].
+optimize_loop_tco_workspace(irs: [IrFunc]) -> ([IrFunc], LoopTcoStats) {
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = loop_tco_stats_zero();
+        while i < irs.len;
+        (opt_fn, st) = optimize_loop_tco_fn(irs[i], i);
+        out' = out.push(opt_fn);
+        tot' = mk_s(
+            tot.tco_fns_converted + st.tco_fns_converted,
+            tot.tco_calls_eliminated + st.tco_calls_eliminated,
+            tot.loops_unrolled + st.loops_unrolled,
+            tot.fns_skipped_cryptosafe + st.fns_skipped_cryptosafe,
+        );
+    };
+    (res.out, res.tot)
+}
