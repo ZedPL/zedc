@@ -1,0 +1,457 @@
+//! Deterministic 5-Node Raft Replicated State Machine Simulator (`PortCaps = []`).
+//!
+//! Simulates a 5-node Raft cluster over `N * 64` deterministic ticks (`1x: 64`, `8x: 512`): leader election
+//! terms, RequestVote RPCs with log up-to-date checks, AppendEntries RPC log replication with conflict
+//! backtracking, majority commit-index advancement, periodic partition/healing and crash/recovery fault
+//! injection, InstallSnapshot catch-up, and 64-key KV state-machine compaction with 64-bit FNV-1a digests.
+
+local N_NODES: int = 5;
+
+local QUORUM: int = 3;
+
+local BASE64: int = 64;
+
+local LOG_CAP: int = 256;
+
+local CMDS_PER_TICK: int = 16;
+
+local APPEND_BATCH: int = 32;
+
+local NODE_STRIDE: int = 24;
+
+local FNV_HI: int = 3421674724;
+
+local FNV_LO: int = 2216829733;
+
+/// Flat integer arenas for O(1) per-tick Raft simulation.
+/// - `nodes` (stride 24): 0=term, 1=role(0=F,1=C,2=L), 2=voted, 3=ldr, 4=timer, 5=last_idx, 6=commit,
+///   7=applied, 8=snap_idx, 9=snap_term, 10=part, 11=crash, 14..18=next_idx[0..4], 19..23=match_idx[0..4].
+/// - `logs` (5 * 256 * 4): 0=term, 1=op, 2=key, 3=val.
+/// - `kv` (5 * 64): 64-key deterministic KV state machine per node.
+/// - `meta` (12): 0=rng, 1=elections, 2=rv, 3=ae, 4=snap, 5=commits, 6=applies, 7=compacts, 8=faults, 9=h_hi,
+///   10=h_lo, 11=cmd_seq.
+struct Sim { nodes: [int] = [], logs: [int] = [], kv: [int] = [], meta: [int] = [] }
+
+local gi(a: [int], i: int) -> int = a[i] else #outOfBounds -> @sentinel 0;
+
+local si(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local max_i(a: int, b: int) -> int = if a > b { a } else { b };
+
+local min_i(a: int, b: int) -> int = if a < b { a } else { b };
+
+local lcg_next(s: int) -> int = (s * 1103515245 + 12345) mod 2147483647;
+
+local mk(n: [int], l: [int], k: [int], m: [int]) -> Sim = Sim(nodes: n, logs: l, kv: k, meta: m);
+
+local is_ldr(nd: [int], l: int) -> bool = gi(nd, l * NODE_STRIDE + 11) == 0
+    && gi(nd, l * NODE_STRIDE + 1) == 2;
+
+/// Folds a 32-bit value into the split-32 64-bit FNV-1a digest stored in `meta[9..10]`.
+local fnv_fold(meta: [int], v: int) -> [int] {
+    lo_x = bitXor(gi(meta, 10), bitAnd(v, 4294967295));
+    nhi = bitAnd(gi(meta, 9) * 435 + shr(lo_x * 435, 32) + bitAnd(lo_x, 16777215) * 256, 4294967295);
+    si(si(meta, 9, nhi), 10, bitAnd(lo_x * 435, 4294967295))
+}
+
+/// Formats a 32-bit unsigned integer as 8 lowercase hex characters.
+local u32_hex(v: int) -> Utf8String {
+    for k in 0..<8 {
+        n = bitAnd(shr(v, (7 - k) * 4), 15);
+        if n < 10 { "${n}" } else if n == 10 { "a" } else if n == 11 { "b" } else if n == 12 { "c" } else if n
+            == 13 { "d" } else if n == 14 { "e" } else { "f" }
+    }.concat("")
+}
+
+/// Parses a positive decimal CLI integer argument with fallback default.
+local parse_pos_int(s: Utf8String, def_val: int) -> int {
+    bs = s.bytes();
+    r = loop i {
+        initial .acc = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len;
+        b = bs[i];
+        if b >= 48 && b <= 57 && acc * 10 + b - 48 <= 1000000 {
+            acc' = acc * 10 + b - 48;
+        } else {
+            ok' = false;
+        };
+    };
+    if r.ok && r.acc > 0 { r.acc } else { def_val }
+}
+
+/// Returns the term of log entry `idx` on node `n`, or `-1` if compacted/missing.
+local log_term_at(nodes: [int], logs: [int], n: int, idx: int) -> int {
+    nb = n * NODE_STRIDE;
+    snap = gi(nodes, nb + 8);
+    if idx == 0 { 0 } else if idx == snap { gi(nodes, nb + 9) } else if idx < snap
+        || idx > gi(nodes, nb + 5) { -1 } else { gi(logs, (n * LOG_CAP + bitAnd(idx, 255)) * 4) }
+}
+
+/// Returns true when both nodes are alive and in the same network partition.
+local reachable(nd: [int], a: int, b: int) -> bool = gi(nd, a * NODE_STRIDE + 11) == 0
+    && gi(nd, b * NODE_STRIDE + 11) == 0
+    && gi(nd, a * NODE_STRIDE + 10) == gi(nd, b * NODE_STRIDE + 10);
+
+/// Resets node `n`'s election timeout using the deterministic cluster LCG.
+local reset_timer(nodes: [int], meta: [int], n: int) -> ([int], [int]) {
+    r = lcg_next(gi(meta, 0));
+    (si(nodes, n * NODE_STRIDE + 4, 5 + r mod 5), si(meta, 0, r))
+}
+
+/// Transitions node `n` to Follower in `nt` with optional known leader `ldr`.
+local step_down(nd: [int], n: int, nt: int, ldr: int) -> [int] {
+    nb = n * NODE_STRIDE;
+    si(si(si(si(nd, nb, nt), nb + 1, 0), nb + 2, -1), nb + 3, ldr)
+}
+
+/// Finds an active leader node id, or returns `fb` if none is currently alive.
+local find_leader(nd: [int], fb: int) -> int {
+    loop n {
+        initial .res = fb;
+        while n < N_NODES;
+        if res == fb && is_ldr(nd, n) {
+            res' = n;
+        };
+    }.res
+}
+
+/// Applies the deterministic 32-tick partition, heal, crash, and recovery schedule.
+local inject_faults(s: Sim, tick: int) -> Sim {
+    ph = tick mod 32;
+    cyc = tick / 32;
+    if ph != 10 && ph != 18 && ph != 22 && ph != 27 {
+        return s;
+    };
+    (nd_f, mt_f) = if ph == 10 || ph == 18 {
+        v = if ph == 10 { find_leader(s.nodes, cyc mod N_NODES) } else { -1 };
+        v2 = if ph == 10 { (v + 1) mod N_NODES } else { -1 };
+        n1 = loop n {
+            initial .nd = s.nodes;
+            while n < N_NODES;
+            nd' = si(nd, n * NODE_STRIDE + 10, if n == v || n == v2 { 1 } else { 0 });
+        }.nd;
+        (n1, s.meta)
+    } else if ph == 22 {
+        (si(s.nodes, find_leader(s.nodes, (cyc + 2) mod N_NODES) * NODE_STRIDE + 11, 1), s.meta)
+    } else {
+        r = loop n {
+            initial .nd = s.nodes;
+            initial .mt = s.meta;
+            while n < N_NODES;
+            nb = n * NODE_STRIDE;
+            if gi(nd, nb + 11) != 0 {
+                n0 = si(si(si(nd, nb + 11, 0), nb + 1, 0), nb + 3, -1);
+                (nd2, mt2) = reset_timer(n0, mt, n);
+                nd' = nd2;
+                mt' = mt2;
+            };
+        };
+        (r.nd, r.mt)
+    };
+    mk(nd_f, s.logs, s.kv, si(mt_f, 8, gi(mt_f, 8) + 1))
+}
+
+/// Runs one RequestVote election campaign for candidate node `c`.
+local run_election(s: Sim, c: int) -> Sim {
+    cb = c * NODE_STRIDE;
+    ct = gi(s.nodes, cb) + 1;
+    n0 = si(si(si(si(s.nodes, cb, ct), cb + 1, 1), cb + 2, c), cb + 3, -1);
+    (n1, m1) = reset_timer(n0, si(s.meta, 1, gi(s.meta, 1) + 1), c);
+    c_li = gi(n1, cb + 5);
+    c_lt = log_term_at(n1, s.logs, c, c_li);
+    res = loop p {
+        initial .nd = n1;
+        initial .mt = m1;
+        initial .votes = 1;
+        while p < N_NODES;
+        if p != c && gi(nd, cb + 1) == 1 && reachable(nd, c, p) {
+            mt1 = si(mt, 2, gi(mt, 2) + 1);
+            pb = p * NODE_STRIDE;
+            pt0 = gi(nd, pb);
+            (nd1, pt) = if ct > pt0 { (step_down(nd, p, ct, -1), ct) } else { (nd, pt0) };
+            if pt > ct {
+                nd' = step_down(nd1, c, pt, -1);
+                mt' = mt1;
+            } else {
+                p_li = gi(nd1, pb + 5);
+                p_lt = log_term_at(nd1, s.logs, p, p_li);
+                pv = gi(nd1, pb + 2);
+                if (pv == -1 || pv == c) && (c_lt > p_lt || c_lt == p_lt && c_li >= p_li) {
+                    (nd2, mt2) = reset_timer(si(nd1, pb + 2, c), mt1, p);
+                    nd' = nd2;
+                    mt' = mt2;
+                    votes' = votes + 1;
+                } else {
+                    nd' = nd1;
+                    mt' = mt1;
+                };
+            };
+        };
+    };
+    nf = if gi(res.nd, cb + 1) == 1 && res.votes >= QUORUM {
+        loop p {
+            initial .nd = si(si(res.nd, cb + 1, 2), cb + 3, c);
+            while p < N_NODES;
+            nd' = si(si(nd, cb + 14 + p, c_li + 1), cb + 19 + p, if p == c { c_li } else { 0 });
+        }.nd
+    } else { res.nd };
+    mk(nf, s.logs, s.kv, res.mt)
+}
+
+/// Appends up to `CMDS_PER_TICK` deterministic KV commands to each active leader's log.
+local propose_cmds(s: Sim) -> Sim {
+    loop l {
+        initial .st = s;
+        while l < N_NODES;
+        lb = l * NODE_STRIDE;
+        if is_ldr(st.nodes, l) {
+            lt = gi(st.nodes, lb);
+            r = loop k {
+                initial .nd = st.nodes;
+                initial .lg = st.logs;
+                initial .mt = st.meta;
+                while k < CMDS_PER_TICK;
+                li = gi(nd, lb + 5);
+                if li - gi(nd, lb + 8) < LOG_CAP - 16 {
+                    rv = lcg_next(gi(mt, 0));
+                    seq = gi(mt, 11);
+                    mt' = si(si(mt, 0, rv), 11, seq + 1);
+                    idx = li + 1;
+                    off = (l * LOG_CAP + bitAnd(idx, 255)) * 4;
+                    lg' = si(
+                        si(si(si(lg, off, lt), off + 1, bitAnd(rv, 3)), off + 2, bitAnd(shr(rv, 2), 63)),
+                        off + 3,
+                        bitAnd(shr(rv, 8), 65535) + seq mod 997,
+                    );
+                    nd' = si(si(nd, lb + 5, idx), lb + 19 + l, idx);
+                };
+            };
+            st' = mk(r.nd, r.lg, st.kv, r.mt);
+        };
+    }.st
+}
+
+/// Validates leader/peer terms for AppendEntries or InstallSnapshot and resets peer timer.
+local rpc_preamble(s: Sim, l: int, p: int, m_idx: int) -> (Sim, bool) {
+    lb = l * NODE_STRIDE;
+    pb = p * NODE_STRIDE;
+    mt1 = si(s.meta, m_idx, gi(s.meta, m_idx) + 1);
+    lt = gi(s.nodes, lb);
+    pt = gi(s.nodes, pb);
+    if lt < pt {
+        return (mk(step_down(s.nodes, l, pt, -1), s.logs, s.kv, mt1), false);
+    };
+    nd1 = if lt > pt || gi(s.nodes, pb + 1) != 0 { step_down(s.nodes, p, lt, l) } else {
+        si(s.nodes, pb + 3, l)
+    };
+    (nd2, mt2) = reset_timer(nd1, mt1, p);
+    (mk(nd2, s.logs, s.kv, mt2), true)
+}
+
+/// Transfers leader `l`'s compacted KV snapshot to lagging follower `p`.
+local send_install_snapshot(s: Sim, l: int, p: int) -> Sim {
+    (s1, ok) = rpc_preamble(s, l, p, 4);
+    if !ok {
+        return s1;
+    };
+    lb = l * NODE_STRIDE;
+    pb = p * NODE_STRIDE;
+    ls = gi(s1.nodes, lb + 8);
+    (nd3, kv3) = if ls > gi(s1.nodes, pb + 8) {
+        kv_cp = loop k {
+            initial .kv0 = s1.kv;
+            while k < BASE64;
+            kv0' = si(kv0, p * BASE64 + k, gi(kv0, l * BASE64 + k));
+        }.kv0;
+        na = si(si(s1.nodes, pb + 8, ls), pb + 9, gi(s1.nodes, lb + 9));
+        nb = si(si(na, pb + 5, max_i(gi(na, pb + 5), ls)), pb + 6, max_i(gi(na, pb + 6), ls));
+        (si(nb, pb + 7, max_i(gi(nb, pb + 7), ls)), kv_cp)
+    } else { (s1.nodes, s1.kv) };
+    mk(si(si(nd3, lb + 19 + p, ls), lb + 14 + p, ls + 1), s1.logs, kv3, s1.meta)
+}
+
+/// Sends an AppendEntries RPC from leader `l` to peer `p` with conflict backtracking.
+local send_append_entries(s: Sim, l: int, p: int) -> Sim {
+    (s1, ok) = rpc_preamble(s, l, p, 3);
+    if !ok {
+        return s1;
+    };
+    lb = l * NODE_STRIDE;
+    pb = p * NODE_STRIDE;
+    nxt = gi(s1.nodes, lb + 14 + p);
+    pi = nxt - 1;
+    pl = gi(s1.nodes, pb + 5);
+    if pi > pl || log_term_at(s1.nodes, s1.logs, p, pi) != log_term_at(s1.nodes, s1.logs, l, pi) {
+        nn = if pi > pl { pl + 1 } else { max_i(nxt - 1, 1) };
+        return mk(si(s1.nodes, lb + 14 + p, nn), s1.logs, s1.kv, s1.meta);
+    };
+    ei = min_i(nxt + APPEND_BATCH - 1, gi(s1.nodes, lb + 5));
+    cp = loop {
+        initial .idx = nxt;
+        initial .nd = s1.nodes;
+        initial .lg = s1.logs;
+        while idx <= ei;
+        lo = (l * LOG_CAP + bitAnd(idx, 255)) * 4;
+        po = (p * LOG_CAP + bitAnd(idx, 255)) * 4;
+        et = gi(lg, lo);
+        nt = if idx <= gi(nd, pb + 5) && log_term_at(nd, lg, p, idx) != et { si(nd, pb + 5, idx - 1) } else {
+            nd
+        };
+        lg' = si(
+            si(si(si(lg, po, et), po + 1, gi(lg, lo + 1)), po + 2, gi(lg, lo + 2)),
+            po + 3,
+            gi(lg, lo + 3),
+        );
+        nd' = si(nt, pb + 5, max_i(gi(nt, pb + 5), idx));
+        idx' = idx + 1;
+    };
+    ls = if ei >= nxt { ei } else { pi };
+    nc = max_i(gi(cp.nd, pb + 6), min_i(gi(cp.nd, lb + 6), ls));
+    nd3 = si(si(si(cp.nd, pb + 6, nc), lb + 19 + p, ls), lb + 14 + p, ls + 1);
+    mk(nd3, cp.lg, s1.kv, s1.meta)
+}
+
+/// Replicates logs/snapshots from active leaders to reachable peers and advances commits.
+local replicate_and_commit(s: Sim) -> Sim {
+    loop l {
+        initial .st = s;
+        while l < N_NODES;
+        lb = l * NODE_STRIDE;
+        if is_ldr(st.nodes, l) {
+            st1 = loop p {
+                initial .cur = st;
+                while p < N_NODES;
+                if p != l && is_ldr(cur.nodes, l) && reachable(cur.nodes, l, p) {
+                    cur' = if gi(cur.nodes, lb + 14 + p) <= gi(cur.nodes, lb + 8) {
+                        send_install_snapshot(cur, l, p)
+                    } else { send_append_entries(cur, l, p) };
+                };
+            }.cur;
+            if is_ldr(st1.nodes, l) {
+                old_c = gi(st1.nodes, lb + 6);
+                lt = gi(st1.nodes, lb);
+                found = loop {
+                    initial .idx = gi(st1.nodes, lb + 5);
+                    initial .best = old_c;
+                    while idx > old_c && best == old_c;
+                    if log_term_at(st1.nodes, st1.logs, l, idx) == lt {
+                        cnt = loop p {
+                            initial .c = 0;
+                            while p < N_NODES;
+                            c' = c + if gi(st1.nodes, lb + 19 + p) >= idx { 1 } else { 0 };
+                        }.c;
+                        if cnt >= QUORUM {
+                            best' = idx;
+                        };
+                    };
+                    idx' = idx - 1;
+                }.best;
+                st' = if found > old_c {
+                    m1 = si(st1.meta, 5, gi(st1.meta, 5) + found - old_c);
+                    m2 = fnv_fold(fnv_fold(fnv_fold(m1, l), lt), found);
+                    mk(si(st1.nodes, lb + 6, found), st1.logs, st1.kv, m2)
+                } else { st1 };
+            } else {
+                st' = st1;
+            };
+        };
+    }.st
+}
+
+/// Applies committed entries to each node's 64-key KV store and compacts logs into snapshots.
+local apply_and_compact(s: Sim) -> Sim {
+    r = loop n {
+        initial .nd = s.nodes;
+        initial .kv0 = s.kv;
+        initial .mt = s.meta;
+        while n < N_NODES;
+        nb = n * NODE_STRIDE;
+        if gi(nd, nb + 11) == 0 {
+            commit = gi(nd, nb + 6);
+            ap = loop {
+                initial .applied = gi(nd, nb + 7);
+                initial .kv1 = kv0;
+                initial .mt1 = mt;
+                while applied < commit;
+                na = applied + 1;
+                off = (n * LOG_CAP + bitAnd(na, 255)) * 4;
+                op = gi(s.logs, off + 1);
+                kidx = n * BASE64 + gi(s.logs, off + 2);
+                val = gi(s.logs, off + 3);
+                nv = if op == 0 { val } else if op == 1 { bitAnd(gi(kv1, kidx) + val, 2147483647) } else if op
+                    == 2 { bitXor(gi(kv1, kidx), val) } else { 0 };
+                kv1' = si(kv1, kidx, nv);
+                mt1' = fnv_fold(si(mt1, 6, gi(mt1, 6) + 1), nv);
+                applied' = na;
+            };
+            nd2 = si(nd, nb + 7, ap.applied);
+            kv0' = ap.kv1;
+            if ap.applied - gi(nd2, nb + 8) >= BASE64 {
+                nd' = si(si(nd2, nb + 8, ap.applied), nb + 9, log_term_at(nd2, s.logs, n, ap.applied));
+                mt' = loop k {
+                    initial .m = si(ap.mt1, 7, gi(ap.mt1, 7) + 1);
+                    while k < BASE64;
+                    m' = fnv_fold(m, gi(ap.kv1, n * BASE64 + k));
+                }.m;
+            } else {
+                nd' = nd2;
+                mt' = ap.mt1;
+            };
+        };
+    };
+    mk(r.nd, s.logs, r.kv0, r.mt)
+}
+
+/// Initializes the 5-node Raft cluster state and runs `ticks` deterministic simulation steps.
+local run_sim(ticks: int) -> Sim {
+    nd0 = for idx in 0..<N_NODES * NODE_STRIDE {
+        n = idx / NODE_STRIDE;
+        f = idx mod NODE_STRIDE;
+        if f == 2 || f == 3 { -1 } else if f == 4 { 2 + n * 2 } else if f >= 14 && f < 14 + N_NODES {
+            1
+        } else { 0 }
+    };
+    mt0 = si(si(si(for i in 0..<12 { 0 }, 0, 123456789), 9, FNV_HI), 10, FNV_LO);
+    init = mk(nd0, for i in 0..<N_NODES * LOG_CAP * 4 { 0 }, for i in 0..<N_NODES * BASE64 { 0 }, mt0);
+    loop t {
+        initial .st = init;
+        while t < ticks;
+        s1 = loop n {
+            initial .cur = inject_faults(st, t);
+            while n < N_NODES;
+            nb = n * NODE_STRIDE;
+            if gi(cur.nodes, nb + 11) == 0 && gi(cur.nodes, nb + 1) != 2 {
+                tm = gi(cur.nodes, nb + 4) - 1;
+                c1 = mk(si(cur.nodes, nb + 4, tm), cur.logs, cur.kv, cur.meta);
+                cur' = if tm <= 0 { run_election(c1, n) } else { c1 };
+            };
+        }.cur;
+        st' = apply_and_compact(replicate_and_commit(propose_cmds(s1)));
+    }.st
+}
+
+/// CLI entrypoint for the deterministic 5-node Raft consensus simulator benchmark.
+main(m: MainArgs) -> int {
+    scale = if m.args.len > 1 { parse_pos_int(m.args[1], 1) } else { 1 };
+    ticks = scale * BASE64;
+    fin = run_sim(ticks);
+    max_term = loop n {
+        initial .mx = 0;
+        while n < N_NODES;
+        mx' = max_i(mx, gi(fin.nodes, n * NODE_STRIDE));
+    }.mx;
+    kv_mt = loop i {
+        initial .km = si(si(for j in 0..<12 { 0 }, 9, FNV_HI), 10, FNV_LO);
+        while i < N_NODES * BASE64;
+        km' = fnv_fold(km, gi(fin.kv, i));
+    }.km;
+    fm = fin.meta;
+    m.stdout <- "raft_consensus scale=${scale} nodes=5 ticks=${ticks} cmds_per_tick=${CMDS_PER_TICK}\n"
+        ++ "result max_term=${max_term} elections=${gi(fm, 1)} rv_rpcs=${gi(fm, 2)}"
+        ++ " ae_rpcs=${gi(fm, 3)} snap_rpcs=${gi(fm, 4)} commits=${gi(fm, 5)}"
+        ++ " applies=${gi(fm, 6)} compactions=${gi(fm, 7)} faults=${gi(fm, 8)}"
+        ++ " kv_fnv64=${u32_hex(gi(kv_mt, 9))}${u32_hex(gi(kv_mt, 10))}"
+        ++ " fnv64=${u32_hex(gi(fm, 9))}${u32_hex(gi(fm, 10))}\n";
+    0
+}

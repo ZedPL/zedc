@@ -60,6 +60,7 @@ PROOF_FILES=(
   verify/lean/SlpAvx2FmaSound.lean
   verify/lean/FieldStealCowElideSound.lean
   verify/lean/BitsetRoaringAlgebraSound.lean
+  verify/lean/FlatArrCowUniqSound.lean
   verify/lean/InPlaceContractFipSound.lean
   verify/lean/DominatedBorrowSliceSound.lean
   verify/lean/MlKemNttRingSound.lean
