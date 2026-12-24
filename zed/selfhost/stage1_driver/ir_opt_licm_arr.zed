@@ -1,0 +1,499 @@
+//! Standalone Low-ZIR Loop-Invariant Array Hoisting + Bounds-Check Elimination pass (`PortCaps = []`).
+//!
+//! Detects single-preheader natural loops, hoists loop-invariant flat-array header loads (`meta` at `-8`,
+//! `len` at `0`, `data` at `16`) into the preheader when the array handle is non-null and never mutated in
+//! the loop, eliminates redundant unsigned bounds checks (`iv <u len`) for non-negative unit-step IVs bounded
+//! by `bound <= len`, skips `@cryptosafe`, and validates every rewrite fail-closed via `ir_validate`.
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_validate};
+import stage1_driver.lower_frames.{ExtPool};
+import stage1_driver.types.{FnSig};
+
+local FLAT_OFF_META = -8;
+
+local FLAT_OFF_LEN = 0;
+
+local FLAT_OFF_DATA = 16;
+
+local struct NatLoop { header: int, preheader: int, latch: int, in_loop: [int] }
+
+local struct LoopIv { iv: int, bound: int }
+
+local struct LicmBld {
+    bstart: [int],
+    blen: [int],
+    ops: [int],
+    tys: [int],
+    a0: [int],
+    a1: [int],
+    a2: [int],
+    imm: [int],
+    sec: [int],
+    vmap: [int],
+}
+
+local is_const_i64(fn: IrFunc, v: int, want: int) -> bool = v >= 0
+    && gi(fn.ops, v, -1) == IR[#const_i64]
+    && gi(fn.imm, v, -1) == want;
+
+local find_phi_src(fn: IrFunc, ti: int, dst: int) -> int = loop k {
+    initial .v = -1;
+    while k < gi(fn.a2, ti, 0) && v < 0;
+    pi = gi(fn.a1, ti, 0) + k;
+    v' = if gi(fn.phi_dsts, pi, -1) == dst then gi(fn.phi_srcs, pi, -1) else v;
+}.v;
+
+local build_def_blk(fn: IrFunc) -> [int] = loop b {
+    initial .db = fill_ints(fn.ops.len, -1);
+    while b < fn.num_blocks;
+    st = gi(fn.block_start, b, 0);
+    ln = gi(fn.block_len, b, 0);
+    db' = loop k {
+        initial .d = db;
+        while k < ln;
+        d' = si(d, st + k, b);
+    }.d;
+}.db;
+
+local blk_targets(fn: IrFunc, b: int, target: int) -> bool {
+    ln = gi(fn.block_len, b, 0);
+    if ln <= 0 { false } else {
+        ti = gi(fn.block_start, b, 0) + ln - 1;
+        op = gi(fn.ops, ti, -1);
+        if op == IR[#jmp] { gi(fn.a0, ti, -1) == target } else if op == IR[#br_if] {
+            gi(fn.a1, ti, -1) == target || gi(fn.a2, ti, -1) == target
+        } else { false }
+    }
+}
+
+local collect_loop_body(fn: IrFunc, header: int, latch: int) -> [int] {
+    in0 = si(fill_ints(fn.num_blocks, 0), header, 1);
+    if latch == header { in0 } else {
+        loop step {
+            initial .inl = si(in0, latch, 1);
+            initial .wl: [int] = [latch];
+            while wl.len > 0;
+            cur = wl[wl.len - 1];
+            sc = loop p {
+                initial .m = inl;
+                initial .w = wl.slice(0, wl.len - 1);
+                while p < fn.num_blocks;
+                if gi(m, p, 0) == 0 && blk_targets(fn, p, cur) {
+                    m' = si(m, p, 1);
+                    w' = w.push(p);
+                };
+            };
+            inl' = sc.m;
+            wl' = sc.w;
+        }.inl
+    }
+}
+
+local find_natural_loops(fn: IrFunc, dom: DomTree) -> [NatLoop] = loop h {
+    initial .out: [NatLoop] = [];
+    while h < fn.num_blocks;
+    ps = loop p {
+        initial .pre = -1;
+        initial .pc = 0;
+        initial .lat = -1;
+        initial .lc = 0;
+        while p < fn.num_blocks;
+        if blk_targets(fn, p, h) {
+            if ir_dom_dominates(dom, h, p) {
+                lat' = p;
+                lc' = lc + 1;
+            } else {
+                pre' = p;
+                pc' = pc + 1;
+            };
+        };
+    };
+    if ps.pc == 1 && ps.lc == 1 && ps.pre >= 0 && ps.lat >= 0 {
+        pln = gi(fn.block_len, ps.pre, 0);
+        pti = gi(fn.block_start, ps.pre, 0) + pln - 1;
+        if pln > 0 && gi(fn.ops, pti, -1) == IR[#jmp] {
+            out' = out.push(
+                NatLoop(
+                    header: h,
+                    preheader: ps.pre,
+                    latch: ps.lat,
+                    in_loop: collect_loop_body(fn, h, ps.lat),
+                ),
+            );
+        };
+    };
+}.out;
+
+local ext_sym_name(exts: ExtPool, fn_cnt: int, sym: int) -> Utf8String {
+    ei = sym - fn_cnt;
+    if ei >= 0 && ei < exts.names.len then exts.names[ei] else ""
+}
+
+local is_readonly_arr_sym(nm: Utf8String) -> bool = nm == "s1_arr_get_checked"
+    || nm == "s1_arr_get_unchecked"
+    || nm == "s1_arr_len";
+
+local is_known_nonnull(
+    fn: IrFunc,
+    dom: DomTree,
+    exts: ExtPool,
+    fn_cnt: int,
+    preheader: int,
+    arr: int,
+) -> bool {
+    if arr < 0 || arr >= fn.ops.len {
+        return false;
+    };
+    op = gi(fn.ops, arr, -1);
+    nm = if op == IR[#call] || op == IR[#call_word] then ext_sym_name(
+        exts,
+        fn_cnt,
+        gi(fn.a0, arr, -1),
+    ) else "";
+    if nm == "s1_arr_from_words_rc" || nm == "s1_arr_empty" || nm == "s1_arr_repeat_rc" {
+        return true;
+    };
+    loop b {
+        initial .ok = false;
+        while b < fn.num_blocks && !ok;
+        ln = gi(fn.block_len, b, 0);
+        if ln > 0 {
+            ti = gi(fn.block_start, b, 0) + ln - 1;
+            if gi(fn.ops, ti, -1) == IR[#br_if] && ir_dom_dominates(dom, gi(fn.a1, ti, -1), preheader) {
+                cv = gi(fn.a0, ti, -1);
+                if cv >= 0 && gi(fn.ops, cv, -1) == IR[#cmp] && gi(fn.a2, cv, -1) == CC[#ne] {
+                    (c0, c1) = (gi(fn.a0, cv, -1), gi(fn.a1, cv, -1));
+                    ok' = c0 == arr && is_const_i64(fn, c1, 0) || c1 == arr && is_const_i64(fn, c0, 0);
+                };
+            };
+        };
+    }.ok
+}
+
+local arr_invariant_and_unmutated(
+    fn: IrFunc,
+    dom: DomTree,
+    db: [int],
+    exts: ExtPool,
+    fn_cnt: int,
+    lp: NatLoop,
+    arr: int,
+) -> bool {
+    ab = gi(db, arr, -1);
+    if ab < 0 || gi(lp.in_loop, ab, 0) != 0 || !ir_dom_dominates(dom, ab, lp.preheader) {
+        return false;
+    };
+    taint = loop b {
+        initial .t = si(fill_ints(fn.ops.len, 0), arr, 1);
+        while b < fn.num_blocks;
+        if gi(lp.in_loop, b, 0) != 0 {
+            (st, ln) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+            t' = loop k {
+                initial .m = t;
+                while k < ln;
+                i = st + k;
+                op = gi(fn.ops, i, -1);
+                is_dp = op == IR[#load_i64] && gi(fn.a0, i, -1) == arr && gi(fn.imm, i, -1) == FLAT_OFF_DATA;
+                is_ad = op == IR[#add]
+                    && (gi(m, gi(fn.a0, i, -1), 0) != 0 || gi(m, gi(fn.a1, i, -1), 0) != 0);
+                m' = if is_dp || is_ad then si(m, i, 1) else m;
+            }.m;
+        };
+    }.t;
+    loop b {
+        initial .safe = true;
+        while b < fn.num_blocks && safe;
+        if gi(lp.in_loop, b, 0) != 0 {
+            (st, ln) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+            safe' = loop k {
+                initial .ok = true;
+                while k < ln && ok;
+                i = st + k;
+                op = gi(fn.ops, i, -1);
+                if op == IR[#store_i64] {
+                    ok' = gi(taint, gi(fn.a0, i, -1), 0) == 0;
+                } else if ir_uses_call_args(op) {
+                    nm = if op == IR[#call] || op == IR[#call_word] {
+                        ext_sym_name(exts, fn_cnt, gi(fn.a0, i, -1))
+                    } else { "" };
+                    if !is_readonly_arr_sym(nm) {
+                        (cs, cn) = (gi(fn.a1, i, 0), gi(fn.a2, i, 0));
+                        ok' = loop a {
+                            initial .ca = true;
+                            while a < cn && ca;
+                            ca' = gi(taint, gi(fn.call_args, cs + a, -1), 0) == 0;
+                        }.ca;
+                    };
+                };
+            }.ok;
+        };
+    }.safe
+}
+
+local detect_loop_iv(fn: IrFunc, lp: NatLoop) -> LoopIv | #none {
+    (hst, hln) = (gi(fn.block_start, lp.header, 0), gi(fn.block_len, lp.header, 0));
+    hti = hst + hln - 1;
+    if hln <= 0 || gi(fn.ops, hti, -1) != IR[#br_if] {
+        return #none;
+    };
+    cv = gi(fn.a0, hti, -1);
+    cc = if cv >= 0 && gi(fn.ops, cv, -1) == IR[#cmp] then gi(fn.a2, cv, -1) else -1;
+    if cc != CC[#l] && cc != CC[#b] {
+        return #none;
+    };
+    (iv, bnd) = (gi(fn.a0, cv, -1), gi(fn.a1, cv, -1));
+    if iv < hst || iv >= hst + hln || gi(fn.ops, iv, -1) != IR[#block_param] {
+        return #none;
+    };
+    pti = gi(fn.block_start, lp.preheader, 0) + gi(fn.block_len, lp.preheader, 0) - 1;
+    lti = gi(fn.block_start, lp.latch, 0) + gi(fn.block_len, lp.latch, 0) - 1;
+    init_v = find_phi_src(fn, pti, iv);
+    step_v = find_phi_src(fn, lti, iv);
+    init_ok = init_v >= 0 && gi(fn.ops, init_v, -1) == IR[#const_i64] && gi(fn.imm, init_v, -1) >= 0;
+    step_ok = step_v >= 0
+        && gi(fn.ops, step_v, -1) == IR[#add]
+        && {
+            (s0, s1) = (gi(fn.a0, step_v, -1), gi(fn.a1, step_v, -1));
+            s0 == iv && is_const_i64(fn, s1, 1) || s1 == iv && is_const_i64(fn, s0, 1)
+        };
+    if init_ok && step_ok then LoopIv(iv:, bound: bnd) else #none
+}
+
+local bound_le_len(fn: IrFunc, dom: DomTree, preheader: int, bound: int, len_v: int) -> bool = if bound
+    == len_v { true } else if bound < 0 || len_v < 0 { false } else {
+    loop b {
+        initial .ok = false;
+        while b < fn.num_blocks && !ok;
+        ln = gi(fn.block_len, b, 0);
+        if ln > 0 {
+            ti = gi(fn.block_start, b, 0) + ln - 1;
+            if gi(fn.ops, ti, -1) == IR[#br_if] && ir_dom_dominates(dom, gi(fn.a1, ti, -1), preheader) {
+                cv = gi(fn.a0, ti, -1);
+                if cv >= 0 && gi(fn.ops, cv, -1) == IR[#cmp] {
+                    cc = gi(fn.a2, cv, -1);
+                    ok' = (cc == CC[#le] || cc == CC[#be] || cc == CC[#l] || cc == CC[#b])
+                        && gi(fn.a0, cv, -1) == bound
+                        && gi(fn.a1, cv, -1) == len_v;
+                };
+            };
+        };
+    }.ok
+};
+
+local push_inst(
+    b: LicmBld,
+    op: int,
+    ty: int,
+    x0: int,
+    x1: int,
+    x2: int,
+    im: int,
+    sc: int,
+) -> LicmBld = b with {
+    ops = b.ops.push(op),
+    tys = b.tys.push(ty),
+    a0 = b.a0.push(x0),
+    a1 = b.a1.push(x1),
+    a2 = b.a2.push(x2),
+    imm = b.imm.push(im),
+    sec = b.sec.push(sc),
+};
+
+local emit_hoisted_loads(b0: LicmBld, h_arr: [int], h_off: [int]) -> (LicmBld, [int]) {
+    r = loop h {
+        initial .cur = b0;
+        initial .hn = fill_ints(h_arr.len, -1);
+        while h < h_arr.len;
+        hn' = si(hn, h, cur.ops.len);
+        cur' = push_inst(cur, IR[#load_i64], TY[#i64], gi(h_arr, h, 0), 0, 0, gi(h_off, h, 0), 0);
+    };
+    (r.cur, r.hn)
+}
+
+local emit_licm_blocks(
+    fn: IrFunc,
+    preheader: int,
+    h_arr: [int],
+    h_off: [int],
+    drop_map: [int],
+    bce_map: [int],
+) -> LicmBld {
+    z: [int] = [];
+    init_b = LicmBld(
+        bstart: z,
+        blen: z,
+        ops: z,
+        tys: z,
+        a0: z,
+        a1: z,
+        a2: z,
+        imm: z,
+        sec: z,
+        vmap: fill_ints(fn.ops.len, -1),
+    );
+    loop b {
+        initial .cur = init_b;
+        initial .hnew = fill_ints(h_arr.len, -1);
+        while b < fn.num_blocks;
+        (st, ln, ns) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0), cur.ops.len);
+        step = loop k {
+            initial .c = cur;
+            initial .hn = hnew;
+            while k < ln;
+            i = st + k;
+            (c1, hn1) = if b == preheader && k == ln - 1 then emit_hoisted_loads(c, h_arr, h_off) else (
+                c,
+                hn,
+            );
+            hi = gi(drop_map, i, -1);
+            hn' = hn1;
+            c' = if hi >= 0 { c1 with { vmap = si(c1.vmap, i, gi(hn1, hi, -1)) } } else {
+                is_bce = gi(bce_map, i, 0) != 0;
+                nv = c1.ops.len;
+                c2 = if is_bce {
+                    push_inst(c1, IR[#const_i64], gi(fn.types, i, 0), 0, 0, 0, 1, gi(fn.secret, i, 0))
+                } else {
+                    push_inst(
+                        c1,
+                        gi(fn.ops, i, 0),
+                        gi(fn.types, i, 0),
+                        gi(fn.a0, i, 0),
+                        gi(fn.a1, i, 0),
+                        gi(fn.a2, i, 0),
+                        gi(fn.imm, i, 0),
+                        gi(fn.secret, i, 0),
+                    )
+                };
+                c2 with { vmap = si(c2.vmap, i, nv) }
+            };
+        };
+        hnew' = step.hn;
+        cur' = step.c with { bstart = step.c.bstart.push(ns), blen = step.c.blen.push(step.c.ops.len - ns) };
+    }.cur
+}
+
+local map_vregs(xs: [int], vm: [int]) -> [int] = loop k {
+    initial .o: [int] = [];
+    while k < xs.len;
+    v = gi(xs, k, 0);
+    o' = o.push(gi(vm, v, v));
+}.o;
+
+local remap_licm_ir(fn: IrFunc, bld: LicmBld) -> IrFunc {
+    rem = loop i {
+        initial .x0 = bld.a0;
+        initial .x1 = bld.a1;
+        initial .x2 = bld.a2;
+        while i < bld.ops.len;
+        op = gi(bld.ops, i, -1);
+        if ir_uses_a0(op) {
+            x0' = si(x0, i, gi(bld.vmap, gi(x0, i, 0), gi(x0, i, 0)));
+        };
+        if ir_uses_a1(op) {
+            x1' = si(x1, i, gi(bld.vmap, gi(x1, i, 0), gi(x1, i, 0)));
+        };
+        if ir_uses_a2(op) {
+            x2' = si(x2, i, gi(bld.vmap, gi(x2, i, 0), gi(x2, i, 0)));
+        };
+    };
+    fn with {
+        block_start = bld.bstart,
+        block_len = bld.blen,
+        ops = bld.ops,
+        types = bld.tys,
+        a0 = rem.x0,
+        a1 = rem.x1,
+        a2 = rem.x2,
+        imm = bld.imm,
+        secret = bld.sec,
+        call_args = map_vregs(fn.call_args, bld.vmap),
+        phi_dsts = map_vregs(fn.phi_dsts, bld.vmap),
+        phi_srcs = map_vregs(fn.phi_srcs, bld.vmap),
+    }
+}
+
+local optimize_one_loop(fn: IrFunc, dom: DomTree, exts: ExtPool, fn_cnt: int, lp: NatLoop) -> IrFunc {
+    db = build_def_blk(fn);
+    iv_opt = detect_loop_iv(fn, lp);
+    scan = loop b {
+        initial .ha: [int] = [];
+        initial .ho: [int] = [];
+        initial .dm = fill_ints(fn.ops.len, -1);
+        initial .bm = fill_ints(fn.ops.len, 0);
+        initial .changed = false;
+        while b < fn.num_blocks;
+        if gi(lp.in_loop, b, 0) != 0 {
+            (st, ln) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+            step = loop k {
+                initial .a = ha;
+                initial .o = ho;
+                initial .d = dm;
+                initial .m = bm;
+                initial .ch = changed;
+                while k < ln;
+                i = st + k;
+                op = gi(fn.ops, i, -1);
+                if op == IR[#load_i64] {
+                    (arr, off) = (gi(fn.a0, i, -1), gi(fn.imm, i, -1));
+                    if (off == FLAT_OFF_META || off == FLAT_OFF_LEN || off == FLAT_OFF_DATA)
+                        && is_known_nonnull(fn, dom, exts, fn_cnt, lp.preheader, arr)
+                        && arr_invariant_and_unmutated(fn, dom, db, exts, fn_cnt, lp, arr) {
+                        d' = si(d, i, a.len);
+                        a' = a.push(arr);
+                        o' = o.push(off);
+                        ch' = true;
+                    };
+                } else if op == IR[#cmp] && gi(fn.a2, i, -1) == CC[#b] {
+                    match iv_opt {
+                        #none -> {},
+                        liv -> if gi(fn.a0, i, -1) == liv.iv
+                            && bound_le_len(fn, dom, lp.preheader, liv.bound, gi(fn.a1, i, -1)) {
+                            m' = si(m, i, 1);
+                            ch' = true;
+                        },
+                    };
+                };
+            };
+            (ha', ho', dm', bm', changed') = (step.a, step.o, step.d, step.m, step.ch);
+        };
+    };
+    if !scan.changed { fn } else {
+        cand = remap_licm_ir(fn, emit_licm_blocks(fn, lp.preheader, scan.ha, scan.ho, scan.dm, scan.bm));
+        if ir_validate(cand) then cand else fn
+    }
+}
+
+/// Runs Loop-Invariant Array Hoisting + Bounds-Check Elimination on one [IrFunc], skipping `@cryptosafe`.
+optimize_arr_licm_func(fn: IrFunc, exts: ExtPool, fn_cnt: int) -> IrFunc {
+    if fn.cryptosafe || fn.num_blocks < 3 || fn.ops.len == 0 { fn } else {
+        match ir_build_dom_tree(fn) {
+            #invalidIr -> fn,
+            dom -> {
+                loops = find_natural_loops(fn, dom);
+                loop k {
+                    initial .cur = fn;
+                    while k < loops.len;
+                    cur' = match ir_build_dom_tree(cur) {
+                        #invalidIr -> cur,
+                        d2 -> optimize_one_loop(cur, d2, exts, fn_cnt, loops[k]),
+                    };
+                }.cur
+            },
+        }
+    }
+}
+
+/// Workspace-level entry point for Wave O3 hook: runs Loop-Invariant Array Hoisting + Bounds-Check
+/// Elimination across every non-`@cryptosafe` `IrFunc` in [irs], validating fail-closed via `ir_validate`.
+optimize_arr_licm_workspace(fns: [FnSig], irs: [IrFunc], exts: ExtPool) -> [IrFunc] {
+    fn_cnt = fns.len;
+    loop k {
+        initial .out: [IrFunc] = [];
+        while k < irs.len;
+        out' = out.push(optimize_arr_licm_func(irs[k], exts, fn_cnt));
+    }.out
+}
