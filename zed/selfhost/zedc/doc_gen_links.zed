@@ -1,0 +1,390 @@
+//! Hardened HTML API documentation cross-link resolver, anchor verifier, and `--strict-links` fail-closed
+//! auditor for `zedc doc --out`.
+//!
+//! Ensures every `[param]`, `[type_param]`, `[field]`, same-module `[symbol]`, cross-module imported
+//! `[symbol]`, and `[module]` reference resolves to a safe, verified HTML `href` whose target page and
+//! `id="..."` anchor exist in the generated site.
+
+import driver.doc_site.extract.{DocItem, DocModule, doc_site_config_default, extract_doc_module_source};
+import driver.doc_site.links.{
+    LinkContext,
+    LinkIndex,
+    link_index_build,
+    link_index_resolve,
+    safe_path_segment,
+};
+import driver.doc_site.render.{DocBuildReport, build_doc_site_in_memory};
+import driver.doc_site.render_html.{sanitize_link_url};
+import driver.doc_site.verify.{DocIssue, validate_workspace_links_and_sections};
+import driver.s1_core.text.{
+    str_contains,
+    str_ends_with,
+    str_split_once,
+    str_starts_with,
+    str_strip_prefix,
+    str_trim,
+};
+import syntax.ast.dot_assign.{SyntaxMode};
+
+/// Classification of a documentation link hardening diagnostic.
+type DocLinkErrorKind = #brokenRef
+    | #missingAnchor
+    | #missingTargetPage
+    | #unsafeHref
+    | #emptyTarget
+    | #unknownSectionEntry
+    | #parseError;
+
+/// One structured diagnostic emitted by the HTML API doc link auditor.
+struct DocLinkDiagnostic {
+    module_path: Utf8String,
+    owner: Utf8String,
+    target: Utf8String,
+    kind: DocLinkErrorKind,
+    message: Utf8String,
+    suggestion: Utf8String | #none,
+}
+
+/// Verified HTML `href` resolved from a single `[symbol]` or `[param]` doc reference.
+struct ResolvedDocHref {
+    target: Utf8String,
+    href: Utf8String,
+    is_local_anchor: bool,
+    is_param_or_field: bool,
+}
+
+/// Complete audit outcome for a compiled HTML API documentation site.
+struct DocLinkAuditReport {
+    modules_checked: int,
+    items_checked: int,
+    links_checked: int,
+    anchors_verified: int,
+    strict_links: bool,
+    resolved: [ResolvedDocHref],
+    diagnostics: [DocLinkDiagnostic],
+}
+
+/// Internal read-only site audit context.
+local struct SiteAuditCtx {
+    index: LinkIndex,
+    out_dir: Utf8String,
+    file_contents: Map(Utf8String, Utf8String),
+}
+
+/// Mutable accumulator carried through module and item link audits.
+local struct AuditAcc {
+    items: int,
+    links: int,
+    anchors: int,
+    resolved: [ResolvedDocHref],
+    diagnostics: [DocLinkDiagnostic],
+}
+
+/// Constructs a [DocLinkDiagnostic] compactly.
+local mk_diag(
+    module_path: Utf8String,
+    owner: Utf8String,
+    target: Utf8String,
+    kind: DocLinkErrorKind,
+    message: Utf8String,
+    suggestion: Utf8String | #none,
+) -> DocLinkDiagnostic = DocLinkDiagnostic(module_path:, owner:, target:, kind:, message:, suggestion:);
+
+/// Formats a [DocLinkDiagnostic] into a single-line diagnostic string with optional suggestion.
+format_doc_link_diagnostic(d: DocLinkDiagnostic) -> Utf8String {
+    base = "[" ++ d.module_path ++ "::" ++ d.owner ++ "] " ++ d.message;
+    sug = d.suggestion else #none -> @sentinel "";
+    if sug.byte_len > 0 then base ++ " (did you mean `" ++ sug ++ "`?)" else base
+}
+
+/// Returns `true` iff [href] is a safe, non-empty HTML doc-site href (`#anchor`, `../pkg/mod.html`,
+/// `../pkg/mod.html#anchor`, or `modules/pkg/mod.html`) with no XSS scheme or path traversal.
+is_valid_doc_href(href: Utf8String) -> bool {
+    t = str_trim(href);
+    if t.byte_len == 0 || sanitize_link_url(t) != t || has_unsafe_href_chars(t) {
+        false
+    } else if str_starts_with(t, "#") { t.byte_len > 1 && !str_contains(t, "..") } else if str_starts_with(
+        t,
+        "../",
+    ) {
+        rest = str_strip_prefix(t, "../") else #none -> @sentinel "";
+        !str_contains(rest, "..") && has_valid_page_and_opt_anchor(rest)
+    } else if str_starts_with(t, "modules/") {
+        rest = str_strip_prefix(t, "modules/") else #none -> @sentinel "";
+        !str_contains(rest, "..") && has_valid_page_and_opt_anchor(rest)
+    } else { false }
+}
+
+/// Checks for whitespace, quotes, angle brackets, or backslashes disallowed in doc hrefs.
+local has_unsafe_href_chars(s: Utf8String) -> bool = str_contains(s, " ")
+    || str_contains(s, "\t")
+    || str_contains(s, "\n")
+    || str_contains(s, "\r")
+    || str_contains(s, "\"")
+    || str_contains(s, "'")
+    || str_contains(s, "<")
+    || str_contains(s, ">")
+    || str_contains(s, "\\");
+
+/// Verifies `<pkg>/<mod>.html` with an optional non-empty `#<anchor>` suffix.
+local has_valid_page_and_opt_anchor(rel: Utf8String) -> bool = match str_split_once(rel, "#") {
+    #none -> str_contains(rel, "/") && str_ends_with(rel, ".html"),
+    (page, anchor) -> str_contains(page, "/") && str_ends_with(page, ".html") && anchor.byte_len > 0,
+};
+
+/// Returns `true` iff rendered HTML [html] defines an element with `id="<anchor>"`.
+html_contains_anchor_id(html: Utf8String, anchor: Utf8String) -> bool {
+    bare = str_strip_prefix(str_trim(anchor), "#") else #none -> @sentinel str_trim(anchor);
+    bare.byte_len > 0 && str_contains(html, "id=\"" ++ bare ++ "\"")
+}
+
+/// Resolves a single `[target]` doc reference under [ctx] into a verified [ResolvedDocHref] or fails closed
+/// with a [DocLinkDiagnostic].
+resolve_doc_ref_href(index: LinkIndex, ctx: LinkContext, owner: Utf8String, target: Utf8String) -> #ok(
+    ResolvedDocHref,
+)
+    | #err(DocLinkDiagnostic) {
+    t = str_trim(target);
+    mp = ctx.module.mod_path;
+    if t.byte_len == 0 {
+        #err(mk_diag(mp, owner, target, #emptyTarget, "empty doc cross-link target `[]`", #none))
+    } else {
+        match link_index_resolve(index, ctx, t) {
+            #linkParam(_, href) -> check_resolved_href(mp, owner, t, href, true, true),
+            #linkTypeParam(_, href) -> check_resolved_href(mp, owner, t, href, true, true),
+            #linkField(_, href) -> check_resolved_href(mp, owner, t, href, true, true),
+            #linkAtom(atom) -> #ok(
+                ResolvedDocHref(target: atom, href: "", is_local_anchor: false, is_param_or_field: false),
+            ),
+            #linkItem(href, _) -> check_resolved_href(mp, owner, t, href, str_starts_with(href, "#"), false),
+            #linkModule(href) -> check_resolved_href(mp, owner, t, href, false, false),
+            #linkUnresolved(sug) -> {
+                sopt: Utf8String | #none = if sug.byte_len > 0 then sug else #none;
+                msg = "unresolved doc cross-link `[" ++ t ++ "]`";
+                #err(mk_diag(mp, owner, t, #brokenRef, msg, sopt))
+            },
+        }
+    }
+}
+
+/// Validates a resolved [href] before accepting it.
+local check_resolved_href(
+    mp: Utf8String,
+    owner: Utf8String,
+    target: Utf8String,
+    href: Utf8String,
+    is_local_anchor: bool,
+    is_param_or_field: bool,
+) -> #ok(ResolvedDocHref) | #err(DocLinkDiagnostic) = if is_valid_doc_href(href) {
+    #ok(ResolvedDocHref(target:, href:, is_local_anchor:, is_param_or_field:))
+} else {
+    msg = "unsafe or malformed doc href `" ++ href ++ "` for `[" ++ target ++ "]`";
+    #err(mk_diag(mp, owner, target, #unsafeHref, msg, #none))
+};
+
+/// Audits a list of cross-links for one doc owner against the generated site files.
+local audit_owner_links(
+    sctx: SiteAuditCtx,
+    ctx: LinkContext,
+    owner: Utf8String,
+    links: [Utf8String],
+    page_html: Utf8String,
+    acc0: AuditAcc,
+) -> AuditAcc = loop i {
+    initial .acc = acc0 with { links = acc0.links + links.len };
+    while i < links.len;
+    match resolve_doc_ref_href(sctx.index, ctx, owner, links[i]) {
+        #err(d) -> {
+            acc' = acc with { diagnostics = acc.diagnostics.push(d) };
+        },
+        #ok(rh) -> {
+            acc' = verify_href_in_site(
+                sctx,
+                ctx.module.mod_path,
+                owner,
+                rh,
+                page_html,
+                acc with { resolved = acc.resolved.push(rh) },
+            );
+        },
+    };
+}.acc;
+
+/// Checks that a resolved [rh] points to an existing anchor in [page_html] or target page.
+local verify_href_in_site(
+    sctx: SiteAuditCtx,
+    mp: Utf8String,
+    owner: Utf8String,
+    rh: ResolvedDocHref,
+    page_html: Utf8String,
+    acc: AuditAcc,
+) -> AuditAcc = if rh.href.byte_len == 0 { acc } else if rh.is_local_anchor {
+    if html_contains_anchor_id(page_html, rh.href) { acc with { anchors = acc.anchors + 1 } } else {
+        msg = "missing HTML anchor `" ++ rh.href ++ "` for `[" ++ rh.target ++ "]`";
+        acc with {
+            diagnostics = acc.diagnostics.push(mk_diag(mp, owner, rh.target, #missingAnchor, msg, #none)),
+        }
+    }
+} else {
+    rel = str_strip_prefix(rh.href, "../") else #none -> @sentinel rh.href;
+    (page_rel, opt_anchor) = match str_split_once(rel, "#") { #none -> (rel, ""), (p, a) -> (p, a) };
+    full_path = sctx.out_dir ++ "/modules/" ++ page_rel;
+    match sctx.file_contents.get(full_path) {
+        #notFound -> {
+            msg = "missing target HTML page `" ++ full_path ++ "` for `[" ++ rh.target ++ "]`";
+            d = mk_diag(mp, owner, rh.target, #missingTargetPage, msg, #none);
+            acc with { diagnostics = acc.diagnostics.push(d) }
+        },
+        target_html -> if opt_anchor.byte_len == 0 || html_contains_anchor_id(target_html, opt_anchor) {
+            acc with { anchors = acc.anchors + 1 }
+        } else {
+            msg = "missing cross-page HTML anchor `#"
+                ++ opt_anchor
+                ++ "` in `"
+                ++ full_path
+                ++ "` for `["
+                ++ rh.target
+                ++ "]`";
+            d = mk_diag(mp, owner, rh.target, #missingAnchor, msg, #none);
+            acc with { diagnostics = acc.diagnostics.push(d) }
+        },
+    }
+};
+
+/// Audits every module-level and item-level cross-link inside a single [DocModule].
+local audit_one_module(sctx: SiteAuditCtx, m: DocModule, acc0: AuditAcc) -> AuditAcc {
+    page_path = sctx.out_dir
+        ++ "/modules/"
+        ++ safe_path_segment(m.pkg)
+        ++ "/"
+        ++ safe_path_segment(m.mod_path)
+        ++ ".html";
+    page_html = sctx.file_contents.get(page_path) else #notFound -> @sentinel "";
+    a1 = audit_owner_links(
+        sctx,
+        LinkContext(module: m, item: #none),
+        "<module>",
+        m.module_doc.cross_links,
+        page_html,
+        acc0,
+    );
+    loop ii {
+        initial .acc = a1;
+        while ii < m.items.len;
+        acc' = audit_one_item(sctx, m, m.items[ii], page_html, acc with { items = acc.items + 1 });
+    }.acc
+}
+
+/// Audits cross-links on [item] and its laws against [page_html].
+local audit_one_item(
+    sctx: SiteAuditCtx,
+    m: DocModule,
+    item: DocItem,
+    page_html: Utf8String,
+    acc0: AuditAcc,
+) -> AuditAcc {
+    ctx = LinkContext(module: m, item:);
+    a1 = audit_owner_links(sctx, ctx, item.qualified_name, item.doc.cross_links, page_html, acc0);
+    loop li {
+        initial .acc = a1;
+        while li < item.laws.len;
+        lw = item.laws[li];
+        acc' = audit_owner_links(
+            sctx,
+            ctx,
+            item.qualified_name ++ "." ++ lw.name,
+            lw.doc.cross_links,
+            page_html,
+            acc,
+        );
+    }.acc
+}
+
+/// Appends any non-link section errors (`## Params` / `## Type Params` / `## Fields`) from [issues].
+local append_section_issues(issues: [DocIssue], diags0: [DocLinkDiagnostic]) -> [DocLinkDiagnostic] = loop i {
+    initial .ds = diags0;
+    while i < issues.len;
+    iss = issues[i];
+    is_sec = match iss.kind {
+        #unknownParam -> true,
+        #unknownTypeParam -> true,
+        #unknownField -> true,
+        _ -> false,
+    };
+    if is_sec {
+        ds*.push(mk_diag(iss.module, iss.item, iss.item, #unknownSectionEntry, iss.message, iss.suggestion));
+    };
+}.ds;
+
+/// Builds the HTML documentation site in memory and audits every `[param]` and `[symbol]` link and target
+/// HTML anchor. Fails closed with `#err(report)` when [strict_links] is `true` and any link, anchor, or
+/// section diagnostic is present.
+audit_doc_site_links(modules: [DocModule], out_dir: Utf8String, strict_links: bool, mode: SyntaxMode) -> #ok(
+    DocLinkAuditReport,
+)
+    | #err(DocLinkAuditReport) {
+    index = link_index_build(modules);
+    (_, sec_issues) = validate_workspace_links_and_sections(modules, index);
+    cfg = doc_site_config_default() with { strict_links = false, syntax_mode = mode };
+    built: DocBuildReport | #none = match build_doc_site_in_memory(modules, index, out_dir, cfg) {
+        #ok(rep) -> rep,
+        #err(_) -> #none,
+    };
+    file_contents: Map(Utf8String, Utf8String) = match built { #none -> Map(), rep -> rep.file_contents };
+    sctx = SiteAuditCtx(index:, out_dir:, file_contents:);
+    fin = loop mi {
+        initial .acc = AuditAcc(items: 0, links: 0, anchors: 0, resolved: [], diagnostics: []);
+        while mi < modules.len;
+        acc' = audit_one_module(sctx, modules[mi], acc);
+    }.acc;
+    all_diags = append_section_issues(sec_issues, fin.diagnostics);
+    rep = DocLinkAuditReport(
+        modules_checked: modules.len,
+        items_checked: fin.items,
+        links_checked: fin.links,
+        anchors_verified: fin.anchors,
+        strict_links:,
+        resolved: fin.resolved,
+        diagnostics: all_diags,
+    );
+    if strict_links && all_diags.len > 0 then #err(rep) else #ok(rep)
+}
+
+/// Parses and audits an in-memory workspace of `(pkg, mod_path, source)` tuples end-to-end. Fails closed on
+/// any parse error or (when [strict_links] is `true`) any broken link or anchor.
+audit_doc_sources(
+    sources: [(Utf8String, Utf8String, Utf8String)],
+    out_dir: Utf8String,
+    strict_links: bool,
+    mode: SyntaxMode,
+) -> #ok(DocLinkAuditReport) | #err(DocLinkAuditReport) {
+    cfg = doc_site_config_default() with { syntax_mode = mode };
+    st = loop i {
+        initial .mods: [DocModule] = [];
+        initial .errs: [DocLinkDiagnostic] = [];
+        while i < sources.len;
+        (pkg, mod_path, src) = sources[i];
+        match extract_doc_module_source(pkg, mod_path, mod_path ++ ".zed", src, cfg) {
+            #ok(m) -> {
+                mods*.push(m);
+            },
+            #err(_) -> {
+                msg = "failed to parse module `" ++ pkg ++ "." ++ mod_path ++ "`";
+                errs*.push(mk_diag(mod_path, "<module>", mod_path, #parseError, msg, #none));
+            },
+        };
+    };
+    if st.errs.len > 0 {
+        #err(
+            DocLinkAuditReport(
+                modules_checked: st.mods.len,
+                items_checked: 0,
+                links_checked: 0,
+                anchors_verified: 0,
+                strict_links:,
+                resolved: [],
+                diagnostics: st.errs,
+            ),
+        )
+    } else { audit_doc_site_links(st.mods, out_dir, strict_links, mode) }
+}

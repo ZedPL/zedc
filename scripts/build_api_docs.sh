@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Builds the static HTML API documentation (`docs/site/api/`) for the Zed prelude
-# (`zed/prelude/`) and pure-Zed standard library (`zed/lib/`, `libzed`) using `zedc doc`.
+# Builds the static HTML API documentation (`docs/site/api/`) for the ZedPL prelude
+# (`zed/prelude/`) and pure-Zed standard library packages (`zed/lib/`, `libzed`) using `zedc doc`.
 #
 # Usage:
-#   ./scripts/build_api_docs.sh [--strict-links] [--out <dir>] [--zedc <bin>]
+#   ./scripts/build_api_docs.sh [--strict-links] [--out <dir>] [--zedc-bin <bin>] [--zedc <bin>]
 #
 # Environment overrides:
 #   ZEDC      Path to the `zedc` binary (default: `zedc` on PATH)
@@ -33,13 +33,38 @@ while [ "$#" -gt 0 ]; do
       OUT_DIR="$1"
       shift
       ;;
-    --zedc)
+    --out=*)
+      OUT_DIR="${1#--out=}"
+      if [ -z "$OUT_DIR" ]; then
+        echo "error: --out requires a directory path" >&2
+        exit 2
+      fi
+      shift
+      ;;
+    --zedc-bin|--zedc)
+      flag="$1"
       shift
       if [ "$#" -eq 0 ]; then
-        echo "error: --zedc requires a binary path" >&2
+        echo "error: $flag requires a binary path" >&2
         exit 2
       fi
       ZEDC="$1"
+      shift
+      ;;
+    --zedc-bin=*)
+      ZEDC="${1#--zedc-bin=}"
+      if [ -z "$ZEDC" ]; then
+        echo "error: --zedc-bin requires a binary path" >&2
+        exit 2
+      fi
+      shift
+      ;;
+    --zedc=*)
+      ZEDC="${1#--zedc=}"
+      if [ -z "$ZEDC" ]; then
+        echo "error: --zedc requires a binary path" >&2
+        exit 2
+      fi
       shift
       ;;
     -h|--help)
@@ -63,20 +88,29 @@ if [ ! -d "$LIBZED_DIR" ]; then
 fi
 
 if ! command -v "$ZEDC" >/dev/null 2>&1; then
-  echo "error: \`$ZEDC\` not found on PATH (pass --zedc /path/to/zedc or set ZEDC=...)" >&2
+  echo "error: \`$ZEDC\` not found on PATH (pass --zedc-bin /path/to/zedc or set ZEDC=...)" >&2
   exit 1
 fi
 
 STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/zed_api_docs_stage.XXXXXX")"
 cleanup() {
-  rm -rf "$STAGE_DIR"
+  if [ -n "${STAGE_DIR:-}" ] && [ -d "$STAGE_DIR" ]; then
+    rm -rf "$STAGE_DIR"
+  fi
 }
 trap cleanup EXIT
 
-# Stage both packages (`prelude` and `libzed`) under one deterministic workspace root so
-# `zedc doc --out` emits a unified cross-linked HTML API site with a single search index.
-ln -s "$PRELUDE_DIR" "$STAGE_DIR/prelude"
-ln -s "$LIBZED_DIR" "$STAGE_DIR/libzed"
+# Copy both packages (`prelude` and `libzed`) into one deterministic staging root so
+# `zedc doc --out` traverses real directories (not symlinks) and emits a unified
+# cross-linked HTML API site with a single search index.
+cp -R "$PRELUDE_DIR" "$STAGE_DIR/prelude"
+cp -R "$LIBZED_DIR" "$STAGE_DIR/libzed"
+
+# Ensure prelude top-level modules land deterministically under package `prelude`
+# rather than inheriting the temporary staging directory name.
+if [ ! -f "$STAGE_DIR/prelude/zed.manifest" ]; then
+  printf 'package = "prelude";\n' > "$STAGE_DIR/prelude/zed.manifest"
+fi
 
 mkdir -p "$OUT_DIR"
 
@@ -88,12 +122,28 @@ if [ "${#EXTRA_ARGS[@]}" -gt 0 ]; then
   CMD+=("${EXTRA_ARGS[@]}")
 fi
 
-echo "==> Building Zed API docs (prelude + libzed) into $OUT_DIR ..."
+echo "==> Building ZedPL API docs (prelude + libzed) into $OUT_DIR ..."
 "${CMD[@]}"
 
-if [ ! -f "$OUT_DIR/index.html" ]; then
-  echo "error: expected generated landing page at $OUT_DIR/index.html" >&2
+if [ ! -s "$OUT_DIR/index.html" ]; then
+  echo "error: expected non-empty landing page at $OUT_DIR/index.html" >&2
   exit 1
 fi
 
-echo "==> API docs ready: $OUT_DIR/index.html"
+if ! grep -q 'href="modules/' "$OUT_DIR/index.html"; then
+  echo "error: $OUT_DIR/index.html contains no clickable module links" >&2
+  exit 1
+fi
+
+MOD_COUNT="$(find "$OUT_DIR/modules" -type f -name '*.html' 2>/dev/null | wc -l | tr -d ' ')"
+if [ "$MOD_COUNT" -eq 0 ]; then
+  echo "error: no module HTML pages generated under $OUT_DIR/modules" >&2
+  exit 1
+fi
+
+if ! grep -rq 'href="#' "$OUT_DIR/modules"; then
+  echo "error: generated module pages under $OUT_DIR/modules contain no clickable symbol/param anchors" >&2
+  exit 1
+fi
+
+echo "==> API docs ready: $OUT_DIR/index.html ($MOD_COUNT module pages)"

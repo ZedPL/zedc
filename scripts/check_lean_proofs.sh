@@ -22,6 +22,8 @@ PROOF_FILES=(
   "verify/lean/ZedVerify.lean"
   "verify/lean/TypedIrSoundness.lean"
   "verify/lean/PerceusVerifierSound.lean"
+  "verify/lean/OptBlitzSound.lean"
+  "verify/lean/BeyondPerceusSound.lean"
 )
 
 cd "${REPO_ROOT}"
