@@ -1,0 +1,416 @@
+//! Counted induction loop detection and unboxed scalar loop Low-ZIR emission for
+//! `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Detects simple counted induction loops (`loop i { while i < n; ... }` or
+//! `loop i { while i < xs.len; ... }`) with unboxed `#int` / `#f64` accumulators, avoiding heap boxing and
+//! redundant `s1_rc_dup` / `s1_rc_drop` on loop-invariant read-only arrays across iterations. Strictly gated
+//! off inside `@cryptosafe` functions.
+
+import bytes_util.{gi};
+import inst.{CC_L};
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+import ir.{IR_ADD, IR_CMP, IR_FADD, TY_F64, TY_I64};
+import syntax.ast.{AstArena, arena_expr, arena_stmt};
+import syntax.ast.expr.{ExprLoop};
+import syntax.ast.ids.{ExprId, StmtId};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_block_param,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_open_block,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+};
+import stage1_driver.ir_build_ext.{irb_block_param_ty};
+import stage1_driver.lower_arr_fast.{
+    ArrIdxProof,
+    arr_elem_is_fast_scalar,
+    arr_idx_proof_dynamic,
+    arr_idx_proof_proved,
+    arr_ty_is_fast_scalar,
+    emit_fast_arr_get_scalar,
+};
+import stage1_driver.lower_frames.{Emit, LowerVal};
+import stage1_driver.s1_types.{S1Type};
+
+/// Unset sentinels for optional loop limit array vregs and initial step values.
+local FAST_LOOP_K = { #noVreg -> -1, #stepInit -> 0, #stepInc -> 1 };
+
+/// Scalar accumulator descriptor (`#int` or `#f64`) carried unboxed across loop iterations.
+struct FastAccSpec { name: Utf8String, ty: S1Type, init_vreg: int }
+
+/// Verified plan for lowering a counted induction loop without boxing or invariant-array RC churn.
+///
+/// ## Fields
+/// - [eligible]: `true` iff all safety, scalar-accumulator, and non-`@cryptosafe` checks passed.
+/// - [step_var]: Induction variable name (`step == 1`, starting at `0`).
+/// - [limit_vreg]: Loop upper bound `TY_I64` vreg (`i < limit_vreg`).
+/// - [limit_arr_vreg]: Array handle vreg when `limit_vreg` equals `arr.len`, else `-1`.
+/// - [acc_names]: Ordered scalar accumulator names.
+/// - [acc_tys]: Parallel scalar accumulator types (`#int` or `#f64`).
+/// - [acc_init_vregs]: Parallel initial SSA vregs for each accumulator.
+/// - [ro_inv_arr_names]: Loop-invariant read-only array names exempt from per-iteration RC dup/drop.
+/// - [ro_inv_arr_vregs]: Parallel SSA vregs for [ro_inv_arr_names].
+struct FastLoopPlan {
+    eligible: bool,
+    step_var: Utf8String,
+    limit_vreg: int,
+    limit_arr_vreg: int,
+    acc_names: [Utf8String],
+    acc_tys: [S1Type],
+    acc_init_vregs: [int],
+    ro_inv_arr_names: [Utf8String],
+    ro_inv_arr_vregs: [int],
+}
+
+/// SSA handles returned by [emit_fast_counted_loop_open] for lowering the loop body and closing back-edges.
+struct FastLoopHandles {
+    hdr_blk: int,
+    body_blk: int,
+    idx_vreg: int,
+    acc_vregs: [int],
+    br_idx: int,
+    arr_proof: ArrIdxProof,
+}
+
+/// Intermediate result of scanning a loop body block for counted-loop eligibility.
+local struct LoopScanRes {
+    ok: bool,
+    wh_cnt: int,
+    lim_v: int,
+    lim_arr: int,
+    accs: [FastAccSpec],
+    muts: Set(Utf8String),
+}
+
+/// Returns an ineligible empty [FastLoopPlan] (fail-closed default).
+fast_loop_plan_ineligible() -> FastLoopPlan = FastLoopPlan(
+    eligible: false,
+    step_var: "",
+    limit_vreg: FAST_LOOP_K[#noVreg],
+    limit_arr_vreg: FAST_LOOP_K[#noVreg],
+    acc_names: [],
+    acc_tys: [],
+    acc_init_vregs: [],
+    ro_inv_arr_names: [],
+    ro_inv_arr_vregs: [],
+);
+
+/// Returns `true` iff [arr_vreg] is tracked as a read-only loop-invariant array in [plan] (skipping
+/// per-iteration `s1_rc_dup` / `s1_rc_drop`).
+fast_loop_is_ro_invariant_arr(plan: FastLoopPlan, arr_vreg: int) -> bool = plan.eligible
+    && arr_vreg >= 0
+    && loop k {
+        initial .hit = false;
+        while k < plan.ro_inv_arr_vregs.len && !hit;
+        if gi(plan.ro_inv_arr_vregs, k, FAST_LOOP_K[#noVreg]) == arr_vreg {
+            hit' = true;
+        };
+    }.hit;
+
+/// Validates and builds a [FastLoopPlan] from explicit loop metadata, failing closed on `@cryptosafe`,
+/// non-scalar accumulators, or invalid bounds.
+plan_fast_counted_loop(
+    is_cryptosafe: bool,
+    step_var: Utf8String,
+    limit_vreg: int,
+    limit_arr_vreg: int,
+    accs: [FastAccSpec],
+    env_arr_names: [Utf8String],
+    env_arr_vregs: [int],
+    mutated_names: Set(Utf8String),
+) -> FastLoopPlan = if is_cryptosafe || step_var == "" || limit_vreg < 0 || mutated_names.contains(step_var) {
+    fast_loop_plan_ineligible()
+} else {
+    acc_chk = loop k {
+        initial .ok = true;
+        initial .nms: [Utf8String] = [];
+        initial .tys: [S1Type] = [];
+        initial .ivs: [int] = [];
+        while k < accs.len && ok;
+        a = accs[k];
+        if a.name == "" || a.init_vreg < 0 || !arr_elem_is_fast_scalar(a.ty) {
+            ok' = false;
+        } else {
+            nms' = nms.push(a.name);
+            tys' = tys.push(a.ty);
+            ivs' = ivs.push(a.init_vreg);
+        };
+    };
+    if !acc_chk.ok { fast_loop_plan_ineligible() } else {
+        ro_arrs = loop k {
+            initial .rnms: [Utf8String] = [];
+            initial .rvs: [int] = [];
+            while k < env_arr_names.len && k < env_arr_vregs.len;
+            anm = env_arr_names[k];
+            av = gi(env_arr_vregs, k, FAST_LOOP_K[#noVreg]);
+            if av >= 0 && !mutated_names.contains(anm) {
+                rnms' = rnms.push(anm);
+                rvs' = rvs.push(av);
+            };
+        };
+        FastLoopPlan(
+            eligible: true,
+            step_var:,
+            limit_vreg:,
+            limit_arr_vreg:,
+            acc_names: acc_chk.nms,
+            acc_tys: acc_chk.tys,
+            acc_init_vregs: acc_chk.ivs,
+            ro_inv_arr_names: ro_arrs.rnms,
+            ro_inv_arr_vregs: ro_arrs.rvs,
+        )
+    }
+};
+
+/// Infers whether an AST initializer expression [eid] yields a known unboxed `#int` or `#f64` scalar.
+local infer_scalar_init_ty(
+    arena: AstArena,
+    it: StringInterner,
+    env: Map(Utf8String, LowerVal),
+    eid: ExprId,
+) -> S1Type | #nonScalar = match arena_expr(arena, eid) {
+    #int(_) -> #int,
+    #float(_) -> #f64,
+    #name(sym) -> match env.get(interner_resolve_or_empty(it, sym)) {
+        #val(_, #int) -> #int,
+        #val(_, #f64) -> #f64,
+        _ -> #nonScalar,
+    },
+    _ -> #nonScalar,
+};
+
+/// Extracts `(limit_vreg, limit_arr_vreg)` when [cond_eid] is `step_var < n` or `step_var < xs.len`.
+local match_while_lt_bound(
+    arena: AstArena,
+    it: StringInterner,
+    env: Map(Utf8String, LowerVal),
+    step_var: Utf8String,
+    cond_eid: ExprId,
+) -> (int, int) | #none = match arena_expr(arena, cond_eid) {
+    #binary(bin) -> match bin.op {
+        #lt -> match arena_expr(arena, bin.lhs) {
+            #name(lsym) -> if interner_resolve_or_empty(it, lsym) != step_var { #none } else {
+                match arena_expr(arena, bin.rhs) {
+                    #name(rsym) -> match env.get(interner_resolve_or_empty(it, rsym)) {
+                        #val(nv, #int) -> (nv, FAST_LOOP_K[#noVreg]),
+                        _ -> #none,
+                    },
+                    #field(fld) -> if interner_resolve_or_empty(it, fld.field) != "len" { #none } else {
+                        match arena_expr(arena, fld.receiver) {
+                            #name(asym) -> {
+                                anm = interner_resolve_or_empty(it, asym);
+                                match env.get(anm) {
+                                    #arr(aptr, _, slen) -> (if slen >= 0 then slen else aptr, aptr),
+                                    _ -> #none,
+                                }
+                            },
+                            _ -> #none,
+                        }
+                    },
+                    _ -> #none,
+                }
+            },
+            _ -> #none,
+        },
+        _ -> #none,
+    },
+    _ -> #none,
+};
+
+/// Scans loop body statements [stmts] for scalar `initial` accumulators, a single `while i < bound`,
+/// forbidden control-flow exits, and mutated names.
+local scan_loop_block_stmts(
+    arena: AstArena,
+    it: StringInterner,
+    env: Map(Utf8String, LowerVal),
+    step_nm: Utf8String,
+    stmts: [StmtId],
+) -> LoopScanRes {
+    init_res = LoopScanRes(
+        ok: true,
+        wh_cnt: 0,
+        lim_v: FAST_LOOP_K[#noVreg],
+        lim_arr: FAST_LOOP_K[#noVreg],
+        accs: [],
+        muts: Set(),
+    );
+    loop k {
+        initial .st: LoopScanRes = init_res;
+        while k < stmts.len && st.ok;
+        st' = match arena_stmt(arena, stmts[k]) {
+            #initial(ini) -> match infer_scalar_init_ty(arena, it, env, ini.value) {
+                #nonScalar -> st with { ok = false },
+                sty -> match ini.target {
+                    #names(syms) -> if syms.len == 1 {
+                        anm = interner_resolve_or_empty(it, syms[0]);
+                        st with { accs = st.accs.push(FastAccSpec(name: anm, ty: sty, init_vreg: 0)) }
+                    } else { st with { ok = false } },
+                    _ -> st with { ok = false },
+                },
+            },
+            #while(ce) -> match match_while_lt_bound(arena, it, env, step_nm, ce) {
+                #none -> st with { ok = false },
+                (lv, lav) -> st with { wh_cnt = st.wh_cnt + 1, lim_v = lv, lim_arr = lav },
+            },
+            #until(_) -> st with { ok = false },
+            #break -> st with { ok = false },
+            #return(_) -> st with { ok = false },
+            #bind(bd) -> {
+                nm = loop j {
+                    initial .m = st.muts;
+                    while j < bd.targets.len;
+                    m' = match bd.targets[j] {
+                        #name(ts) -> m.insert(interner_resolve_or_empty(it, ts)),
+                        #wild -> m,
+                    };
+                }.m;
+                st with { muts = nm }
+            },
+            _ -> st,
+        };
+    }.st
+}
+
+/// Detects whether AST loop [lp] is a simple counted induction loop (`loop i { while i < n; ... }`) with
+/// scalar `#int`/`#f64` accumulators and no `@cryptosafe` restriction.
+detect_fast_counted_loop(
+    arena: AstArena,
+    it: StringInterner,
+    lp: ExprLoop,
+    env: Map(Utf8String, LowerVal),
+    is_cryptosafe: bool,
+) -> FastLoopPlan = if is_cryptosafe { fast_loop_plan_ineligible() } else {
+    match lp.step_var {
+        #none -> fast_loop_plan_ineligible(),
+        ssym -> {
+            step_nm = interner_resolve_or_empty(it, ssym);
+            match arena_expr(arena, lp.body) {
+                #block(blk) -> {
+                    scan = scan_loop_block_stmts(arena, it, env, step_nm, blk.stmts);
+                    if !scan.ok || scan.wh_cnt != 1 { fast_loop_plan_ineligible() } else {
+                        plan_fast_counted_loop(
+                            false,
+                            step_nm,
+                            scan.lim_v,
+                            scan.lim_arr,
+                            scan.accs,
+                            [],
+                            [],
+                            scan.muts,
+                        )
+                    }
+                },
+                _ -> fast_loop_plan_ineligible(),
+            }
+        },
+    }
+};
+
+/// Opens an unboxed counted induction loop in [b] for [plan], allocating scalar `TY_I64`/`TY_F64` header
+/// block parameters (zero heap boxing, zero invariant-array RC churn). Fails closed with `#ineligible` when
+/// `!plan.eligible || b.cryptosafe`.
+emit_fast_counted_loop_open(b: IrBuilder, plan: FastLoopPlan) -> (IrBuilder, FastLoopHandles)
+    | #ineligible = if !plan.eligible || b.cryptosafe { #ineligible } else {
+    (b1, i0) = irb_const_i64(b, FAST_LOOP_K[#stepInit]);
+    (b2, j_entry) = irb_emit_jmp_placeholder(b1);
+    (b3, hdr_blk) = irb_open_block(b2);
+    (b4, idx_vreg) = irb_block_param(b3);
+    alloc = loop k {
+        initial .cb = b4;
+        initial .avs: [int] = [];
+        while k < plan.acc_tys.len;
+        ir_ty = match plan.acc_tys[k] { #f64 -> TY_F64, _ -> TY_I64 };
+        (bn, av) = irb_block_param_ty(cb, ir_ty);
+        cb' = bn;
+        avs' = avs.push(av);
+    };
+    dsts = loop k {
+        initial .ds = [idx_vreg];
+        while k < alloc.avs.len;
+        ds' = ds.push(gi(alloc.avs, k, 0));
+    }.ds;
+    srcs = loop k {
+        initial .ss = [i0];
+        while k < plan.acc_init_vregs.len;
+        ss' = ss.push(gi(plan.acc_init_vregs, k, 0));
+    }.ss;
+    b5 = irb_patch_jmp_phi(alloc.cb, j_entry, hdr_blk, dsts, srcs);
+    (b6, cond) = irb_emit(b5, IR_CMP, TY_I64, idx_vreg, plan.limit_vreg, CC_L, 0, 0);
+    body_blk = b6.block_start.len;
+    (b7, br_idx) = irb_emit_br_placeholder(b6, cond, body_blk);
+    (b8, _bb) = irb_open_block(b7);
+    pf = if plan.limit_arr_vreg >= 0 { arr_idx_proof_proved(plan.limit_arr_vreg, idx_vreg) } else {
+        arr_idx_proof_dynamic(FAST_LOOP_K[#noVreg], idx_vreg)
+    };
+    (b8, FastLoopHandles(hdr_blk:, body_blk:, idx_vreg:, acc_vregs: alloc.avs, br_idx:, arr_proof: pf))
+};
+
+/// Closes an unboxed counted induction loop opened by [emit_fast_counted_loop_open], stepping `idx + 1`,
+/// wiring the back-edge phis to `h.hdr_blk`, and opening the post-loop exit block.
+emit_fast_counted_loop_close(b: IrBuilder, h: FastLoopHandles, next_acc_vregs: [int]) -> IrBuilder {
+    (b1, one_v) = irb_const_i64(b, FAST_LOOP_K[#stepInc]);
+    (b2, i_next) = irb_emit(b1, IR_ADD, TY_I64, h.idx_vreg, one_v, 0, 0, 0);
+    (b3, j_back) = irb_emit_jmp_placeholder(b2);
+    dsts = loop k {
+        initial .ds = [h.idx_vreg];
+        while k < h.acc_vregs.len;
+        ds' = ds.push(gi(h.acc_vregs, k, 0));
+    }.ds;
+    srcs = loop k {
+        initial .ss = [i_next];
+        while k < next_acc_vregs.len;
+        ss' = ss.push(gi(next_acc_vregs, k, 0));
+    }.ss;
+    b4 = irb_patch_jmp_phi(b3, j_back, h.hdr_blk, dsts, srcs);
+    b5 = irb_patch_br_else(b4, h.br_idx, b4.block_start.len);
+    (b6, _exit_blk) = irb_open_block(b5);
+    b6
+}
+
+/// Emits a complete unboxed scalar sum loop over `#array(#int)` or `#array(#f64)` using direct
+/// `[arr_ptr + 24 + idx * 8]` loads, zero `s1_arr_get` calls, and zero `s1_rc_dup` / `s1_rc_drop` calls.
+emit_fast_arr_sum_loop(
+    fn_cnt: int,
+    em0: Emit,
+    arr_ptr: int,
+    len_vreg: int,
+    arr_ty: S1Type,
+    init_acc: int,
+) -> (Emit, int) | #ineligible = if em0.b.cryptosafe || !arr_ty_is_fast_scalar(arr_ty) { #ineligible } else {
+    ety = match arr_ty { #array(e) -> e, _ -> #int };
+    plan = plan_fast_counted_loop(
+        em0.b.cryptosafe,
+        "i",
+        len_vreg,
+        arr_ptr,
+        [FastAccSpec(name: "acc", ty: ety, init_vreg: init_acc)],
+        ["xs"],
+        [arr_ptr],
+        Set(),
+    );
+    match emit_fast_counted_loop_open(em0.b, plan) {
+        #ineligible -> #ineligible,
+        (b_body, h) -> {
+            (em1, elem_val) = emit_fast_arr_get_scalar(
+                fn_cnt,
+                Emit(b: b_body, exts: em0.exts),
+                arr_ptr,
+                arr_ty,
+                h.idx_vreg,
+                h.arr_proof,
+            );
+            elem_v = match elem_val { #val(v, _) -> v, _ -> 0 };
+            acc_v = gi(h.acc_vregs, 0, 0);
+            (b2, next_acc) = match ety {
+                #f64 -> irb_emit(em1.b, IR_FADD, TY_F64, acc_v, elem_v, 0, 0, 0),
+                _ -> irb_emit(em1.b, IR_ADD, TY_I64, acc_v, elem_v, 0, 0, 0),
+            };
+            b3 = emit_fast_counted_loop_close(b2, h, [next_acc]);
+            (Emit(b: b3, exts: em1.exts), acc_v)
+        },
+    }
+};

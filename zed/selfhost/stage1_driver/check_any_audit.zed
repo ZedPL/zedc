@@ -1,0 +1,437 @@
+//! Pillar 4B static `#any` eradication audit and bidirectional lambda/record type-inference helpers
+//! (`PortCaps = []`) for `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Detects expression sites where unannotated lambdas (Root Cause `#7`),
+//! Form-2 records, or `#atomVal` record payloads (Root Cause `#11`) fall back to `#any` or un-scalarized
+//! `#record` despite an enclosing expected type (`#fn`, `#struct`, `#array`, `#map`, `#union`), and provides
+//! fail-closed `--forbid-any-erasure` and `@cryptosafe` enforcement.
+
+import span.types.{span_int_to_dec};
+import stage1_driver.lower_union.{s1_record_matches_struct};
+import stage1_driver.rc_meta.{s1_type_word_is_rc};
+import stage1_driver.s1_types.{S1Type, s1_expand_alias, s1_type_describe, s1_union_members_env};
+import stage1_driver.types.{ModuleEnv};
+
+/// Category of expression site audited for `#any` type erasure or RC-tracked `#record` fallback.
+type AnySiteKind = #siteLambda | #siteRecord | #siteAtomVal;
+
+/// Root cause classifying why an audited expression site failed the static `#any` audit.
+type AnyLeakReason = #lambdaAnyDespiteExpected
+    | #lambdaUntypedAny
+    | #recordAnyDespiteExpected
+    | #recordUntypedAny
+    | #atomPayloadAnyDespiteExpected
+    | #atomPayloadUntypedAny
+    | #atomPayloadUnscalarizedRecord
+    | #cryptosafeAnyForbidden;
+
+/// One expression site supplied to `audit_no_untracked_any` for static `#any` / RC-layout verification.
+///
+/// ## Fields
+/// - [site_id]: Stable expression or statement identifier for deterministic diagnostics.
+/// - [fn_name]: Enclosing function name (for diagnostic reporting).
+/// - [kind]: Expression category (`#siteLambda`, `#siteRecord`, or `#siteAtomVal`).
+/// - [expected_ty]: Enclosing expected [S1Type] (`#any` when no enclosing type context exists).
+/// - [actual_ty]: Currently inferred [S1Type] before or after lowering.
+/// - [lam_params]: Parameter names for `#siteLambda` (empty for non-lambdas).
+/// - [atom_name]: Atom tag name for `#siteAtomVal` (`""` for non-atom sites).
+/// - [rec_fields]: Field names for `#siteRecord` or a Form-2 record inside `#siteAtomVal`.
+/// - [in_cryptosafe]: `true` when the enclosing function carries `@cryptosafe`.
+struct AuditExprSite {
+    site_id: int,
+    fn_name: Utf8String,
+    kind: AnySiteKind,
+    expected_ty: S1Type,
+    actual_ty: S1Type,
+    lam_params: [Utf8String],
+    atom_name: Utf8String,
+    rec_fields: [Utf8String],
+    in_cryptosafe: bool,
+}
+
+/// One fail-closed `#any` erasure or RC-layout leak finding emitted by `audit_no_untracked_any`.
+///
+/// ## Fields
+/// - [site_id]: Expression identifier from [AuditExprSite].
+/// - [fn_name]: Enclosing function name.
+/// - [kind]: Expression category where `#any` or un-scalarized `#record` occurred.
+/// - [reason]: Machine-checkable [AnyLeakReason] root cause.
+/// - [expected_ty]: Enclosing expected [S1Type].
+/// - [actual_ty]: Offending inferred [S1Type].
+/// - [suggested_ty]: Concrete non-`#any` [S1Type] recovered via bidirectional propagation, or `#any`.
+/// - [in_cryptosafe]: `true` when the violation occurred inside `@cryptosafe`.
+struct AnyLeakSite {
+    site_id: int,
+    fn_name: Utf8String,
+    kind: AnySiteKind,
+    reason: AnyLeakReason,
+    expected_ty: S1Type,
+    actual_ty: S1Type,
+    suggested_ty: S1Type,
+    in_cryptosafe: bool,
+}
+
+/// Fail-closed `--forbid-any-erasure` audit verdict.
+type AnyAuditVerdict = #anyAuditClean | #anyAuditFindings([AnyLeakSite]);
+
+/// Returns `true` iff [ty] is `#any` or transitively contains `#any` inside any container, function, record,
+/// tuple, atom payload, union, or type alias. Uses an iterative worklist with alias cycle guard.
+s1_type_contains_any(aliases: Map(Utf8String, S1Type), ty: S1Type) -> bool {
+    st = loop {
+        initial .work = [ty];
+        initial .seen = Set();
+        initial .found = false;
+        while work.len > 0 && !found;
+        idx = work.len - 1;
+        cur = work[idx];
+        rest = work.slice(0, idx);
+        match cur {
+            #any -> {
+                found' = true;
+                work' = [];
+            },
+            #alias(nm) -> if seen.contains(nm) {
+                work' = rest;
+            } else {
+                seen' = seen.insert(nm);
+                exp = s1_expand_alias(aliases, cur);
+                work' = match exp { #alias(_) -> rest, _ -> rest ++ [exp] };
+            },
+            #array(et) -> {
+                work' = rest ++ [et];
+            },
+            #set(et) -> {
+                work' = rest ++ [et];
+            },
+            #map(kt, vt) -> {
+                work' = rest ++ [kt, vt];
+            },
+            #atomVal(_, pt) -> {
+                work' = rest ++ [pt];
+            },
+            #tuple(ts) -> {
+                work' = rest ++ ts;
+            },
+            #record(_, fts) -> {
+                work' = rest ++ fts;
+            },
+            #fn(pts, rt) -> {
+                work' = rest ++ pts ++ [rt];
+            },
+            #union(ms) -> {
+                work' = rest ++ ms;
+            },
+            _ -> {
+                work' = rest;
+            },
+        };
+    };
+    st.found
+}
+
+/// Checks whether a candidate `#fn(pts, rt)` matches [arity] and is completely free of `#any`.
+local fn_ty_matches_arity_clean(aliases: Map(Utf8String, S1Type), ty: S1Type, arity: int) -> bool = match ty {
+    #fn(pts, rt) -> pts.len == arity && !s1_type_contains_any(aliases, #fn(pts, rt)),
+    _ -> false,
+};
+
+/// Unwraps enclosing container layers (`#array`, `#map` value, `#atomVal`, `#alias`) and selects a unique
+/// arity-matching, `#any`-free `#fn(pts, rt)` for an unannotated lambda. Fails closed to `#any`.
+local propagate_lambda_from_ty(aliases: Map(Utf8String, S1Type), expected_ty: S1Type, arity: int) -> S1Type {
+    unwrapped = loop {
+        initial .cur = expected_ty;
+        initial .steps = 0;
+        initial .done = false;
+        while !done && steps < 16;
+        exp = s1_expand_alias(aliases, cur);
+        match exp {
+            #array(et) -> {
+                cur' = et;
+                steps' = steps + 1;
+            },
+            #map(_, vt) -> {
+                cur' = vt;
+                steps' = steps + 1;
+            },
+            #atomVal(_, pt) -> {
+                cur' = pt;
+                steps' = steps + 1;
+            },
+            _ -> {
+                cur' = exp;
+                done' = true;
+            },
+        };
+    };
+    cands = s1_union_members_env(aliases, unwrapped.cur);
+    pick = loop {
+        initial i = 0;
+        initial .matched = #any;
+        initial .count = 0;
+        while i < cands.len;
+        m = s1_expand_alias(aliases, cands[i]);
+        if fn_ty_matches_arity_clean(aliases, m, arity) {
+            matched' = m;
+            count' = count + 1;
+        };
+        i' = i + 1;
+    };
+    if pick.count == 1 then pick.matched else #any
+}
+
+/// Propagates an enclosing expected type (`#fn`, `#array(#fn)`, `#map(_, #fn)`, `#atomVal(_, #fn)`, or
+/// `#union` containing a unique arity-matching `#fn`) to an unannotated lambda's [lam_params].
+propagate_expected_lambda_ty(
+    expected_ty: S1Type,
+    lam_params: [Utf8String],
+) -> S1Type = propagate_lambda_from_ty(Map(), expected_ty, lam_params.len);
+
+/// Alias-aware variant of `propagate_expected_lambda_ty` using `mod_env.aliases`.
+propagate_expected_lambda_ty_env(
+    mod_env: ModuleEnv,
+    expected_ty: S1Type,
+    lam_params: [Utf8String],
+) -> S1Type = propagate_lambda_from_ty(mod_env.aliases, expected_ty, lam_params.len);
+
+/// Accumulates distinct struct names inside [members] whose layout matches [rec_fields].
+local scan_matching_structs(
+    mod_env: ModuleEnv,
+    rec_fields: [Utf8String],
+    members: [S1Type],
+    init_name: Utf8String,
+    init_count: int,
+) -> (Utf8String, int) {
+    res = loop {
+        initial i = 0;
+        initial .sname = init_name;
+        initial .scount = init_count;
+        while i < members.len;
+        m = s1_expand_alias(mod_env.aliases, members[i]);
+        (next_name, next_count) = match m {
+            #struct(sn) -> if s1_record_matches_struct(mod_env, rec_fields, sn) && sn != sname {
+                (sn, scount + 1)
+            } else { (sname, scount) },
+            _ -> (sname, scount),
+        };
+        sname' = next_name;
+        scount' = next_count;
+        i' = i + 1;
+    };
+    (res.sname, res.scount)
+}
+
+/// Resolves a Form-2 record `{ f1: v1, ... }` inside `#atom_nm({ ... })` against an expected union or
+/// `#atomVal` type [want_union] so scalarized structs (`#struct("Point")`) replace RC-boxed `#record`.
+resolve_atom_payload_record_to_struct(
+    mod_env: ModuleEnv,
+    atom_nm: Utf8String,
+    rec_fields: [Utf8String],
+    want_union: S1Type,
+) -> S1Type {
+    if atom_nm == "" || rec_fields.len == 0 { #any } else {
+        outer = s1_union_members_env(mod_env.aliases, want_union);
+        res = loop {
+            initial i = 0;
+            initial .found_name = "";
+            initial .found_count = 0;
+            while i < outer.len;
+            m = s1_expand_alias(mod_env.aliases, outer[i]);
+            (next_name, next_count) = match m {
+                #atomVal(an, pt) -> if an == atom_nm {
+                    inners = s1_union_members_env(mod_env.aliases, pt);
+                    scan_matching_structs(mod_env, rec_fields, inners, found_name, found_count)
+                } else { (found_name, found_count) },
+                _ -> (found_name, found_count),
+            };
+            found_name' = next_name;
+            found_count' = next_count;
+            i' = i + 1;
+        };
+        if res.found_count == 1 && res.found_name != "" { #atomVal(atom_nm, #struct(res.found_name)) } else {
+            #any
+        }
+    }
+}
+
+/// Resolves a standalone Form-2 record `{ f1: v1, ... }` against an enclosing expected type (`#struct`,
+/// `#array(#struct)`, `#map(_, #struct)`, `#union`, or `#alias`). Fails closed to `#any` if ambiguous.
+resolve_record_to_struct(mod_env: ModuleEnv, rec_fields: [Utf8String], expected_ty: S1Type) -> S1Type {
+    if rec_fields.len == 0 { #any } else {
+        exp0 = s1_expand_alias(mod_env.aliases, expected_ty);
+        inner = match exp0 { #array(et) -> et, #map(_, vt) -> vt, _ -> exp0 };
+        members = s1_union_members_env(mod_env.aliases, inner);
+        (sname, scount) = scan_matching_structs(mod_env, rec_fields, members, "", 0);
+        if scount == 1 && sname != "" then #struct(sname) else #any
+    }
+}
+
+/// Returns `true` iff [ty] is a `#atomVal(an, #record(_, _))` whose payload stayed an RC-boxed `#record`.
+local is_atom_record_payload(aliases: Map(Utf8String, S1Type), ty: S1Type) -> bool = match s1_expand_alias(
+    aliases,
+    ty,
+) {
+    #atomVal(_, pt) -> match s1_expand_alias(aliases, pt) { #record(_, _) -> true, _ -> false },
+    _ -> false,
+};
+
+/// Returns `true` iff [ty] is a resolved `#atomVal(_, #struct(sn))` whose struct is scalarized (non-RC).
+local atom_target_is_scalar_struct(mod_env: ModuleEnv, ty: S1Type) -> bool = match ty {
+    #atomVal(_, pt) -> match pt { #struct(_) -> !s1_type_word_is_rc(mod_env, pt), _ -> false },
+    _ -> false,
+};
+
+/// Constructs an [AnyLeakSite] finding from [site], [reason], and [suggested_ty].
+local mk_leak_site(
+    site: AuditExprSite,
+    reason: AnyLeakReason,
+    suggested_ty: S1Type,
+) -> AnyLeakSite = AnyLeakSite(
+    site_id: site.site_id,
+    fn_name: site.fn_name,
+    kind: site.kind,
+    reason:,
+    expected_ty: site.expected_ty,
+    actual_ty: site.actual_ty,
+    suggested_ty:,
+    in_cryptosafe: site.in_cryptosafe,
+);
+
+/// Audits a `#siteLambda` expression site for `#any` erasure.
+local audit_lambda_site(
+    mod_env: ModuleEnv,
+    site: AuditExprSite,
+    has_any: bool,
+    exp_concrete: bool,
+) -> AnyLeakSite | #none = if !has_any { #none } else {
+    sugg = propagate_expected_lambda_ty_env(mod_env, site.expected_ty, site.lam_params);
+    reason = if site.in_cryptosafe { #cryptosafeAnyForbidden } else if exp_concrete
+        || !s1_type_contains_any(mod_env.aliases, sugg) { #lambdaAnyDespiteExpected } else {
+        #lambdaUntypedAny
+    };
+    mk_leak_site(site, reason, sugg)
+};
+
+/// Audits a `#siteRecord` expression site for `#any` erasure.
+local audit_record_site(
+    mod_env: ModuleEnv,
+    site: AuditExprSite,
+    has_any: bool,
+    exp_concrete: bool,
+) -> AnyLeakSite | #none = if !has_any { #none } else {
+    sugg = resolve_record_to_struct(mod_env, site.rec_fields, site.expected_ty);
+    reason = if site.in_cryptosafe { #cryptosafeAnyForbidden } else if exp_concrete
+        || !s1_type_contains_any(mod_env.aliases, sugg) { #recordAnyDespiteExpected } else {
+        #recordUntypedAny
+    };
+    mk_leak_site(site, reason, sugg)
+};
+
+/// Audits a `#siteAtomVal` expression site for `#any` erasure or un-scalarized `#record` payload.
+local audit_atom_site(
+    mod_env: ModuleEnv,
+    site: AuditExprSite,
+    has_any: bool,
+    exp_concrete: bool,
+) -> AnyLeakSite | #none {
+    sugg = resolve_atom_payload_record_to_struct(mod_env, site.atom_name, site.rec_fields, site.expected_ty);
+    sugg_concrete = !s1_type_contains_any(mod_env.aliases, sugg);
+    unscalar_rec = is_atom_record_payload(mod_env.aliases, site.actual_ty) && sugg_concrete;
+    if !has_any && !unscalar_rec { #none } else {
+        reason = if site.in_cryptosafe && has_any { #cryptosafeAnyForbidden } else if unscalar_rec
+            && atom_target_is_scalar_struct(mod_env, sugg) {
+            #atomPayloadUnscalarizedRecord
+        } else if unscalar_rec { #atomPayloadUnscalarizedRecord } else if exp_concrete || sugg_concrete {
+            #atomPayloadAnyDespiteExpected
+        } else { #atomPayloadUntypedAny };
+        mk_leak_site(site, reason, sugg)
+    }
+}
+
+/// Audits one [AuditExprSite] and returns either `#none` (clean) or an [AnyLeakSite] finding.
+local audit_single_site(mod_env: ModuleEnv, site: AuditExprSite) -> AnyLeakSite | #none {
+    has_any = s1_type_contains_any(mod_env.aliases, site.actual_ty);
+    exp_concrete = !s1_type_contains_any(mod_env.aliases, site.expected_ty);
+    match site.kind {
+        #siteLambda -> audit_lambda_site(mod_env, site, has_any, exp_concrete),
+        #siteRecord -> audit_record_site(mod_env, site, has_any, exp_concrete),
+        #siteAtomVal -> audit_atom_site(mod_env, site, has_any, exp_concrete),
+    }
+}
+
+/// Runs the fail-closed static `#any` eradication audit across [exprs].
+audit_no_untracked_any(mod_env: ModuleEnv, exprs: [AuditExprSite]) -> AnyAuditVerdict {
+    res = loop {
+        initial i = 0;
+        initial .findings = [];
+        while i < exprs.len;
+        site = exprs[i];
+        findings' = match audit_single_site(mod_env, site) {
+            #none -> findings,
+            finding -> findings ++ [finding],
+        };
+        i' = i + 1;
+    };
+    if res.findings.len == 0 then #anyAuditClean else #anyAuditFindings(res.findings)
+}
+
+/// Enforces `--forbid-any-erasure` fail-closed. When [forbid_any_erasure] is `false`, `@cryptosafe` sites are
+/// still audited fail-closed so constant-time code can never silently erase to `#any`.
+audit_forbid_any_erasure(
+    mod_env: ModuleEnv,
+    exprs: [AuditExprSite],
+    forbid_any_erasure: bool,
+) -> AnyAuditVerdict {
+    if forbid_any_erasure { audit_no_untracked_any(mod_env, exprs) } else {
+        cs_only = loop {
+            initial i = 0;
+            initial .kept = [];
+            while i < exprs.len;
+            site = exprs[i];
+            if site.in_cryptosafe {
+                kept' = kept ++ [site];
+            };
+            i' = i + 1;
+        };
+        audit_no_untracked_any(mod_env, cs_only.kept)
+    }
+}
+
+/// Renders a stable diagnostic tag for [reason].
+local format_leak_reason(reason: AnyLeakReason) -> Utf8String = match reason {
+    #lambdaAnyDespiteExpected -> "lambda-any-despite-expected",
+    #lambdaUntypedAny -> "lambda-untyped-any",
+    #recordAnyDespiteExpected -> "record-any-despite-expected",
+    #recordUntypedAny -> "record-untyped-any",
+    #atomPayloadAnyDespiteExpected -> "atom-payload-any-despite-expected",
+    #atomPayloadUntypedAny -> "atom-payload-untyped-any",
+    #atomPayloadUnscalarizedRecord -> "atom-payload-unscalarized-record",
+    #cryptosafeAnyForbidden -> "cryptosafe-any-forbidden",
+};
+
+/// Formats an [AnyAuditVerdict] as a human-readable diagnostic summary.
+format_any_audit_verdict(verdict: AnyAuditVerdict) -> Utf8String = match verdict {
+    #anyAuditClean -> "any-audit: clean",
+    #anyAuditFindings(fs) -> {
+        out = loop {
+            initial i = 0;
+            initial .acc = "any-audit: " ++ span_int_to_dec(fs.len) ++ " finding(s)";
+            while i < fs.len;
+            f = fs[i];
+            line = "\n- site#"
+                ++ span_int_to_dec(f.site_id)
+                ++ " ["
+                ++ f.fn_name
+                ++ "] "
+                ++ format_leak_reason(f.reason)
+                ++ " actual="
+                ++ s1_type_describe(f.actual_ty)
+                ++ " expected="
+                ++ s1_type_describe(f.expected_ty)
+                ++ " suggested="
+                ++ s1_type_describe(f.suggested_ty);
+            acc' = acc ++ line;
+            i' = i + 1;
+        };
+        out.acc
+    },
+};
