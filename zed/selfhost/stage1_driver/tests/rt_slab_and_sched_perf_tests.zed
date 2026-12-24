@@ -1,0 +1,380 @@
+//! Unit, slab-reuse stress, strict zero-leak, and O(n) scheduler correctness tests (`PortCaps = []`).
+//!
+//! Verifies:
+//! 1. Bounded per-size-class slab reuse & frameless RC fast paths for scalar/RC boxes (single-chain deep
+//!    drop + 2-child binary-tree handoff), pairs/tagged unions, small strings across all bucket boundaries
+//!    (`1..247` + `>247` heap fallback), maps overflowing `S1_NODE_SLAB_CAP`, and flat-array buffer slabs.
+//! 2. `with` (`s1_box_set`) unique-owner in-place updates vs shared COW snapshots & `len > 512` promotion.
+//! 3. O(n) `x64_inst_sched.schedule_unit_blocks` on large multi-block units (1,000+ insts, 150+ relocs,
+//!    forward/backward branches, macro-fusion), unsorted/duplicate relocs, `rel8` short branches, and
+//!    fail-closed negative controls with full `mop_verify` validation.
+
+import bytes_util.{gi};
+import encode.{encode_inst_into};
+import inst.{CC, OP, REG, X64Inst, inst_mem, inst_ri, inst_rr, inst_zero, mk_inst};
+import isa_tiers.{TIER_BASELINE_MASK};
+import lower.{UnitImage};
+import mop_verify.{verify_machine_code};
+import x64_inst_sched.{sched_stats_zero, schedule_unit_blocks};
+
+/// Small scalar box (2 words) exercising slab class 2.
+struct Pair2 { a: int, b: int }
+
+/// Medium scalar box (6 words) exercising slab class 6.
+struct Wide6 { a: int, b: int, c: int, d: int, e: int, f: int }
+
+/// RC-bearing box (1 RC array field + 2 scalar fields) exercising frameless RC-box drop & `s1_box_set`.
+struct RcBox3 { xs: [int], tag: int, val: int }
+
+/// Recursive singly-linked list node exercising O(1)-stack tail-loop chain drops in `s1_rc_drop_slow`.
+type ChainNode = #nil | #cons(int, ChainNode);
+
+/// Recursive binary tree node exercising 2-dying-child handoff from `s1_rc_drop_slow` to `s1_rc_drop_iter`.
+type BinTree = #leaf(int) | #node(BinTree, BinTree, Utf8String);
+
+/// Repeats string [ch] [n] times to build exact-length strings across every slab bucket boundary.
+local repeat_ch(ch: Utf8String, n: int) -> Utf8String = loop i {
+    initial .out = "";
+    while i < n;
+    out' = out ++ ch;
+}.out;
+
+/// Builds a singly-linked [ChainNode] of length [n] and sums its elements iteratively.
+local build_and_sum_chain(n: int) -> int {
+    head = loop i {
+        initial .c: ChainNode = #nil;
+        while i < n;
+        c' = #cons(i + 1, c);
+    }.c;
+    loop {
+        initial .cur = head;
+        initial .acc = 0;
+        while !(cur is #nil);
+        (v, nxt) = match cur { #nil -> (0, #nil), #cons(x, rest) -> (x, rest) };
+        acc' = acc + v;
+        cur' = nxt;
+    }.acc
+}
+
+/// Builds a complete binary [BinTree] of depth [d] with heap-allocated string labels at every internal node.
+local build_tree(d: int, seed: int) -> BinTree = if d <= 0 { #leaf(seed) } else {
+    #node(build_tree(d - 1, seed * 2), build_tree(d - 1, seed * 2 + 1), "n_${d}_${seed}")
+};
+
+/// Sums all leaves and label byte lengths in [t].
+local sum_tree(t: BinTree) -> int = match t {
+    #leaf(v) -> v,
+    #node(l, r, lbl) -> sum_tree(l) + sum_tree(r) + lbl.byte_len,
+};
+
+/// Helper returning `true` iff two integer arrays are element-wise equal.
+local ints_eq(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
+    loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        ok' = gi(a, i, 0) == gi(b, i, 0);
+    }.ok
+};
+
+/// Returns `true` iff `verify_machine_code` accepts [code] with [relocs] and [ct].
+local mop_ok(code: [int], relocs: [int], ct: bool) -> bool = match verify_machine_code(
+    code,
+    relocs,
+    TIER_BASELINE_MASK,
+    ct,
+    0,
+    0,
+) {
+    #decodeError -> false,
+    #isaViolation -> false,
+    #meetsViolation -> false,
+    #ctViolation -> false,
+    _ -> true,
+};
+
+/// Encodes canonical [insts] into flat machine-code bytes plus per-instruction start PCs.
+local enc_seq(insts: [X64Inst]) -> ([int], [int]) {
+    st = loop k {
+        initial .buf: [int] = [];
+        initial .pcs: [int] = [];
+        while k < insts.len;
+        pcs*.push(buf.len);
+        buf' = encode_inst_into(buf, insts[k]) else #invalidInst -> @sentinel buf;
+    };
+    (st.buf, st.pcs.push(st.buf.len))
+}
+
+/// Test 1: Scalar & RC-bearing box slab recycling, deep single-chain drop, and 2-child tree handoff.
+test_box_slab_chain_and_tree_drop() -> bool {
+    arena = [10, 20, 30, 40];
+    churn = loop i {
+        initial .acc = 0;
+        while i < 4000;
+        p2 = Pair2(a: i, b: i + 1);
+        w6 = Wide6(a: i, b: 1, c: 2, d: 3, e: 4, f: 5);
+        rb = RcBox3(xs: arena, tag: i mod 7, val: p2.a + w6.f);
+        acc' = acc + (rb.val - i) + rb.xs[0];
+    }.acc;
+    chain_sum = build_and_sum_chain(2500);
+    tree_sum = loop k {
+        initial .s = 0;
+        while k < 12;
+        t = build_tree(7, k + 1);
+        s' = s + sum_tree(t);
+    }.s;
+    churn == 4000 * 15 && chain_sum == 2500 * 2501 div 2 && tree_sum > 0 && arena[3] == 40
+}
+
+/// Test 2: Small-string slab reuse across all bucket boundaries (`1..247`) plus heap fallback (`>247`).
+test_small_string_slab_boundaries() -> bool {
+    lens = [1, 2, 7, 8, 15, 16, 23, 24, 55, 56, 119, 120, 247, 248, 320];
+    loop r {
+        initial .ok = true;
+        while r < 40 && ok;
+        ok' = loop j {
+            initial .sub_ok = true;
+            while j < lens.len && sub_ok;
+            ln = gi(lens, j, 1);
+            s1 = repeat_ch("a", ln);
+            s2 = s1.slice(0, ln);
+            s3 = "p${r}_" ++ s2;
+            sub_ok' = s1.byte_len == ln && s2 == s1 && s3.byte_len > ln;
+        }.sub_ok;
+    }.ok
+}
+
+/// Test 3: Map slab overflow (`>1024` nodes), flat-array buffer slab (`4..512`), and `len > 512` COW.
+test_map_cap_overflow_and_arr_buf_slab() -> bool {
+    m0 = loop i {
+        initial .m: Map(int, Utf8String) = Map();
+        while i < 1400;
+        m' = m.set(i, "v_${i}");
+    }.m;
+    m1 = loop i {
+        initial .m = m0;
+        while i < 1200;
+        m' = m.remove(i);
+    }.m;
+    ok_map = m0.len == 1400
+        && m1.len == 200
+        && (m1.get(1399) else #notFound -> @sentinel "") == "v_1399"
+        && m1.get(0) is #notFound;
+    ok_bufs = loop r {
+        initial .ok = true;
+        while r < 30 && ok;
+        a = loop i {
+            initial .xs: [int] = [];
+            while i < 512;
+            xs' = xs.push(i + r);
+        }.xs;
+        ok' = a.len == 512 && gi(a, 0, -1) == r && gi(a, 511, -1) == 511 + r;
+    }.ok;
+    big = loop i {
+        initial .xs: [int] = [];
+        while i < 600;
+        xs' = xs.push(i);
+    }.xs;
+    cow1 = big.set(10, 9010) else #outOfBounds -> @sentinel [];
+    cow2 = big.set(590, 9590) else #outOfBounds -> @sentinel [];
+    cow3 = cow1.set(300, 9300) else #outOfBounds -> @sentinel [];
+    ok_cow = gi(big, 10, -1) == 10
+        && gi(big, 590, -1) == 590
+        && gi(cow1, 10, -1) == 9010
+        && gi(cow2, 590, -1) == 9590
+        && gi(cow3, 300, -1) == 9300
+        && gi(cow3, 10, -1) == 9010;
+    ok_map && ok_bufs && ok_cow
+}
+
+/// Test 4: `s1_box_set` (`with`) unique in-place updates vs shared COW snapshots & flat `.set` fast path.
+test_box_with_and_arr_set_unique_vs_shared() -> bool {
+    b0 = RcBox3(xs: [1, 2, 3], tag: 7, val: 100);
+    b1 = loop i {
+        initial .b = b0;
+        while i < 500;
+        b' = b with { val = b.val + 1, tag = i mod 5 };
+    }.b;
+    snap = b1;
+    b2 = b1 with { xs = [9, 8, 7], val = 999 };
+    arr0 = [0, 0, 0, 0, 0, 0, 0, 0];
+    arr1 = loop i {
+        initial .a = arr0;
+        while i < 400;
+        idx = i mod 8;
+        a' = a.set(idx, gi(a, idx, 0) + 1) else #outOfBounds -> @sentinel a;
+    }.a;
+    arr_snap = arr1;
+    arr2 = arr1.set(0, 777) else #outOfBounds -> @sentinel [];
+    b0.val == 100
+        && snap.val == 600
+        && snap.xs[0] == 1
+        && b2.val == 999
+        && b2.xs[0] == 9
+        && gi(arr_snap, 0, -1) == 50
+        && gi(arr_snap, 7, -1) == 50
+        && gi(arr2, 0, -1) == 777
+        && gi(arr2, 1, -1) == 50
+}
+
+/// Builds a large valid multi-block `UnitImage` with [n_blocks] blocks, each having a relocated `lea_rip`,
+/// hoistable loads, macro-fused `cmp + jcc` forward branch, and a backward `jmp_rel32` edge.
+local build_large_sched_unit(n_blocks: int) -> (UnitImage, [int], [int]) {
+    pro = [
+        mk_inst(OP[#push_r], 0, REG[#rbp], 0, 0, 0, 0, 0),
+        inst_rr(OP[#mov_rr], REG[#rbp], REG[#rsp]),
+        inst_ri(OP[#sub_ri], REG[#rsp], 32),
+    ];
+    st = loop b {
+        initial .insts = pro;
+        initial .rel_idx: [int] = [];
+        initial .br_idx: [int] = [];
+        while b < n_blocks;
+        r_i = insts.len;
+        b_i = r_i + 6;
+        insts' = insts
+            .push(inst_mem(OP[#lea_rip], REG[#r11], 0, 0))
+            .push(inst_rr(OP[#add_rr], REG[#r8], REG[#r9]))
+            .push(inst_rr(OP[#sub_rr], REG[#r10], REG[#rsi]))
+            .push(inst_mem(OP[#load_mem], REG[#rax], REG[#rbp], -8))
+            .push(inst_mem(OP[#movsd_load], 0, REG[#rbp], -16))
+            .push(inst_rr(OP[#cmp_rr], REG[#rax], REG[#rcx]))
+            .push(mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#e], 0, 0))
+            .push(inst_rr(OP[#add_rr], REG[#r8], REG[#rdx]))
+            .push(inst_mem(OP[#load_mem], REG[#rdi], REG[#rbp], -24));
+        rel_idx' = rel_idx.push(r_i);
+        br_idx' = br_idx.push(b_i);
+    };
+    epi_idx = st.insts.len;
+    all0 = st.insts
+        .push(inst_ri(OP[#add_ri], REG[#rsp], 32))
+        .push(mk_inst(OP[#pop_r], REG[#rbp], 0, 0, 0, 0, 0, 0))
+        .push(inst_zero(OP[#ret]));
+    (_c0, pcs0) = enc_seq(all0);
+    epi_pc = gi(pcs0, epi_idx, 0);
+    all1 = loop k {
+        initial .xs = all0;
+        while k < st.br_idx.len;
+        bi = gi(st.br_idx, k, 0);
+        tgt_pc = if k + 1 < st.rel_idx.len && k mod 3 == 0 then gi(
+            pcs0,
+            gi(st.rel_idx, k + 1, 0),
+            epi_pc,
+        ) else if k > 0 && k mod 5 == 0 then gi(pcs0, gi(st.rel_idx, k - 1, 0), epi_pc) else epi_pc;
+        disp = tgt_pc - gi(pcs0, bi + 1, 0);
+        xs' = xs.set(bi, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#e], disp, 0))
+            else #outOfBounds -> @sentinel xs;
+    }.xs;
+    (code, pcs1) = enc_seq(all1);
+    rels = for k in 0..<st.rel_idx.len { gi(pcs1, gi(st.rel_idx, k, 0), 0) + 3 };
+    rkinds = for _ in 0..<rels.len { 2 };
+    rsyms = for _ in 0..<rels.len { -1 };
+    radds = for _ in 0..<rels.len { -4 };
+    u = UnitImage(
+        code:,
+        reloc_offs: rels,
+        reloc_kinds: rkinds,
+        reloc_syms: rsyms,
+        reloc_addends: radds,
+        callee_count: 0,
+        spill_slots: 4,
+        sub_rsp: 32,
+        cryptosafe: false,
+        host_features: TIER_BASELINE_MASK,
+    );
+    (u, rels, pcs1)
+}
+
+/// Test 5: O(n) `schedule_unit_blocks` on a 160-block (1,446-inst, 160-reloc) unit with full `mop_verify`.
+test_sched_large_unit_linear_and_mop_ok() -> bool {
+    (u0, rels, _pcs) = build_large_sched_unit(160);
+    (u1, st) = schedule_unit_blocks(u0);
+    rel_bytes_ok = loop k {
+        initial .ok = true;
+        while k < rels.len && ok;
+        ro = gi(rels, k, 0);
+        ok' = gi(u1.code, ro - 3, -1) == gi(u0.code, ro - 3, -2)
+            && gi(u1.code, ro, -1) == gi(u0.code, ro, -2);
+    }.ok;
+    u1.code.len == u0.code.len
+        && st.loads_hoisted >= 160
+        && st.fusion_pairs_preserved == 160
+        && st.insts_reordered >= 160
+        && rel_bytes_ok
+        && mop_ok(u1.code, u1.reloc_offs, false)
+}
+
+/// Test 6: Unsorted/duplicate relocs match sorted order, `rel8` short branches work, and bad inputs fail
+/// closed.
+test_sched_unsorted_relocs_rel8_and_fail_closed() -> bool {
+    (u0, rels, _pcs) = build_large_sched_unit(12);
+    (u_sorted, st_s) = schedule_unit_blocks(u0);
+    rev_rels = loop k {
+        initial .out: [int] = [];
+        while k < rels.len;
+        out' = out.push(gi(rels, rels.len - 1 - k, 0));
+    }.out;
+    dup_rels = rev_rels.push(gi(rels, 0, 0)).push(gi(rels, 5, 0));
+    (u_rev, st_r) = schedule_unit_blocks(u0 with { reloc_offs = rev_rels });
+    (u_dup, st_d) = schedule_unit_blocks(u0 with { reloc_offs = dup_rels });
+    ok_order = ints_eq(u_sorted.code, u_rev.code)
+        && ints_eq(u_sorted.code, u_dup.code)
+        && st_s.loads_hoisted == st_r.loads_hoisted
+        && st_s.loads_hoisted == st_d.loads_hoisted
+        && st_s.fusion_pairs_preserved == st_r.fusion_pairs_preserved;
+    pre_insts = [
+        mk_inst(OP[#push_r], 0, REG[#rbp], 0, 0, 0, 0, 0),
+        inst_rr(OP[#mov_rr], REG[#rbp], REG[#rsp]),
+        inst_ri(OP[#sub_ri], REG[#rsp], 32),
+        inst_rr(OP[#add_rr], REG[#r8], REG[#r9]),
+        inst_mem(OP[#load_mem], REG[#rax], REG[#rbp], -8),
+        inst_rr(OP[#cmp_rr], REG[#rax], REG[#rcx]),
+    ];
+    (c_pre, _) = enc_seq(pre_insts);
+    (c_mid, _) = enc_seq([inst_rr(OP[#sub_rr], REG[#r8], REG[#r9])]);
+    (c_epi, _) = enc_seq(
+        [
+            inst_ri(OP[#add_ri], REG[#rsp], 32),
+            mk_inst(OP[#pop_r], REG[#rbp], 0, 0, 0, 0, 0, 0),
+            inst_zero(OP[#ret]),
+        ],
+    );
+    rel8_code = c_pre ++ [117, c_mid.len] ++ c_mid ++ c_epi;
+    u_r8 = u0 with {
+        code = rel8_code,
+        reloc_offs = [],
+        reloc_kinds = [],
+        reloc_syms = [],
+        reloc_addends = [],
+    };
+    (u_r8_s, st_r8) = schedule_unit_blocks(u_r8);
+    ok_rel8 = u_r8_s.code.len == rel8_code.len
+        && st_r8.loads_hoisted == 1
+        && st_r8.fusion_pairs_preserved == 1
+        && mop_ok(u_r8_s.code, [], false);
+    (u_oob, st_oob) = schedule_unit_blocks(u0 with { reloc_offs = [u0.code.len + 4] });
+    (u_neg, st_neg) = schedule_unit_blocks(u0 with { reloc_offs = [-1] });
+    bad_br_code = c_pre ++ [117, 1] ++ c_mid ++ c_epi;
+    (u_badbr, st_badbr) = schedule_unit_blocks(u_r8 with { code = bad_br_code });
+    (u_ct, st_ct) = schedule_unit_blocks(u0 with { cryptosafe = true });
+    z = sched_stats_zero();
+    ok_fail = ints_eq(u_oob.code, u0.code)
+        && st_oob.insts_reordered == z.insts_reordered
+        && ints_eq(u_neg.code, u0.code)
+        && st_neg.insts_reordered == 0
+        && ints_eq(u_badbr.code, bad_br_code)
+        && st_badbr.insts_reordered == 0
+        && ints_eq(u_ct.code, u0.code)
+        && st_ct.skipped_cryptosafe == 1;
+    ok_order && ok_rel8 && ok_fail
+}
+
+/// Standalone native test runner returning `0` iff all 6 slab & scheduler tests pass.
+main() -> int {
+    r1 = if test_box_slab_chain_and_tree_drop() then 0 else 1;
+    r2 = if test_small_string_slab_boundaries() then 0 else 2;
+    r3 = if test_map_cap_overflow_and_arr_buf_slab() then 0 else 4;
+    r4 = if test_box_with_and_arr_set_unique_vs_shared() then 0 else 8;
+    r5 = if test_sched_large_unit_linear_and_mop_ok() then 0 else 16;
+    r6 = if test_sched_unsorted_relocs_rel8_and_fail_closed() then 0 else 32;
+    r1 + r2 + r3 + r4 + r5 + r6
+}
