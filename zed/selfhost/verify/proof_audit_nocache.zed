@@ -1,0 +1,498 @@
+//! Phase F Cache-Bypassing Transitive Trust Auditor (`zedc proof --audit <SYMBOL> --no-cache`).
+//!
+//! Walks the complete transitive dependency DAG from any root symbol bypassing all `.zedi` and `zed.proof`
+//! caches, computing canonical `PreSpecZir` claim digests and complete transitive `@assume`, `@foreign`,
+//! `PortCaps`, and waiver closure. Rejects tampered `.zedi` hashes, tampered `zed.proof` certificates, stale
+//! dependency pins, forged signatures, ungranted `PortCaps`, duplicate symbol shadowing, and poisoned cache
+//! verdicts fail-closed.
+
+import hash.digest.{Digest, digest_eq, digest_zero};
+import hash.hasher.{Hasher, hasher_new};
+import verify.proof_audit.trust_closure.{
+    AssumeAxiom,
+    ForeignBoundary,
+    PreSpecProp,
+    UnverifiedWaiver,
+    render_pre_spec_prop,
+};
+import verify.proof_replay.text_util.{encode_lower_hex, uint_to_str};
+
+local NO_CACHE_TAGS = {
+    #preSpecClaim -> "zed.verify.nocache.claim.v1",
+    #zediArtifact -> "zed.verify.nocache.zedi.v1",
+    #proofCert -> "zed.verify.nocache.proof.v1",
+    #proofSig -> "zed.verify.nocache.sig.v1",
+    #transClaim -> "zed.verify.nocache.tclaim.v1",
+    #closureDigest -> "zed.verify.nocache.closure.v1",
+};
+
+local AUDIT_CONSTS = { #kernelVersion -> 1, #bpsScale -> 10000, #minKillRateBps -> 9800 };
+
+/// Declared `PortCaps` capability requirement on a reachable symbol.
+struct PortCapEntry { symbol: Utf8String, cap_name: Utf8String, scope: Utf8String }
+
+/// Dependency hash pin recorded in a caller's `.zedi` / `zed.proof` artifact.
+struct DepPin { callee: Utf8String, expected_zedi_hash: Digest }
+
+/// Bundled trust obligations (`@assume`, `@foreign`, `PortCaps`, waivers) for a node or closure.
+struct NodeObligations {
+    assumes: [AssumeAxiom],
+    foreigns: [ForeignBoundary],
+    port_caps: [PortCapEntry],
+    waivers: [UnverifiedWaiver],
+}
+
+/// Complete `.zedi` + `zed.proof` symbol node audited without honoring any cache.
+struct ZediProofNode {
+    symbol: Utf8String,
+    pre_spec_prop: PreSpecProp,
+    pre_spec_claim_digest: Digest,
+    deps: [DepPin],
+    ob: NodeObligations,
+    kernel_version: int,
+    zedi_hash: Digest,
+    proof_cert_hash: Digest,
+    signature_digest: Digest,
+    signer_key_id: Utf8String,
+    zedi_cache_hit: bool,
+    proof_cache_hit: bool,
+}
+
+/// Whole dependency DAG, `zed.manifest` `PortCaps` grants, and trusted signer key table.
+struct NoCacheAuditGraph {
+    nodes: [ZediProofNode],
+    manifest_port_caps: [Utf8String],
+    trusted_key_secrets: Map(Utf8String, Utf8String),
+}
+
+/// Deterministic worst-case trust tier for a `--no-cache` audit closure.
+type NoCacheTrustTier = #pureProved | #portCapGranted | #assumedAxiom | #foreignFfi | #unverifiedWaiver;
+
+local TIER_LABELS = {
+    #pureProved -> "pure_proved",
+    #portCapGranted -> "port_cap_granted",
+    #assumedAxiom -> "assumed_axiom",
+    #foreignFfi -> "foreign_ffi",
+    #unverifiedWaiver -> "unverified_waiver",
+};
+
+/// Cached `.zedi` / `zed.proof` audit snapshot cross-checked against a fresh `--no-cache` walk.
+struct CachedAuditSnapshot {
+    symbol: Utf8String,
+    cached_tier: NoCacheTrustTier,
+    cached_claim_digest: Digest,
+    cached_closure_digest: Digest,
+    cached_counts: [int],
+}
+
+/// Fail-closed error union covering every cache-poisoning and tamper detection class.
+type NoCacheAuditError = #duplicateSymbol(Utf8String)
+    | #missingRootSymbol(Utf8String)
+    | #missingCalleeSymbol(Utf8String, Utf8String)
+    | #unsupportedKernelVersion(Utf8String, int)
+    | #tamperedPreSpecClaim(Utf8String)
+    | #tamperedZediHash(Utf8String)
+    | #tamperedProofCertHash(Utf8String)
+    | #untrustedSignerKey(Utf8String, Utf8String)
+    | #forgedSignature(Utf8String)
+    | #staleDependencyHash(Utf8String, Utf8String)
+    | #ungrantedPortCap(Utf8String, Utf8String)
+    | #poisonedCacheVerdict(Utf8String, Utf8String);
+
+/// Verified transitive trust audit report produced by [audit_dag_no_cache].
+struct NoCacheAuditReport {
+    root_symbol: Utf8String,
+    root_pre_spec_zir: Utf8String,
+    root_claim_digest: Digest,
+    transitive_claim_digest: Digest,
+    trust_tier: NoCacheTrustTier,
+    visited_symbols: [Utf8String],
+    ob: NodeObligations,
+    cycles_detected: int,
+    zedi_caches_bypassed: int,
+    proof_caches_bypassed: int,
+    closure_digest: Digest,
+}
+
+/// Returns empty [NodeObligations].
+empty_obligations() -> NodeObligations = NodeObligations(
+    assumes: [],
+    foreigns: [],
+    port_caps: [],
+    waivers: [],
+);
+
+/// Returns the canonical snake-case string label for [tier].
+nocache_tier_label(tier: NoCacheTrustTier) -> Utf8String = TIER_LABELS[tier];
+
+/// Classifies worst-case [NoCacheTrustTier] from transitive trust obligations.
+classify_nocache_tier(ob: NodeObligations) -> NoCacheTrustTier = if ob.waivers.len > 0 {
+    #unverifiedWaiver
+} else if ob.foreigns.len > 0 { #foreignFfi } else if ob.assumes.len > 0 {
+    #assumedAxiom
+} else if ob.port_caps.len > 0 { #portCapGranted } else { #pureProved };
+
+/// Computes the canonical framed BLAKE3-256 `PreSpecZir` claim digest for [symbol] and [prop].
+compute_pre_spec_claim_digest(sym: Utf8String, prop: PreSpecProp) -> Digest = hasher_new(#cert)
+    .write_str(NO_CACHE_TAGS[#preSpecClaim])
+    .write_str(sym)
+    .write_str(render_pre_spec_prop(prop)).finish;
+
+local hash_dep_pins(h: Hasher, deps: [DepPin]) -> Hasher = loop i {
+    initial cur = h.write_u64(deps.len);
+    while i < deps.len;
+    cur' = cur.write_str(deps[i].callee).write_digest(deps[i].expected_zedi_hash);
+    cur'
+};
+
+local hash_obligations(h: Hasher, ob: NodeObligations) -> Hasher {
+    h1 = loop i {
+        initial cur = h.write_u64(ob.assumes.len);
+        while i < ob.assumes.len;
+        a = ob.assumes[i];
+        cur' = cur.write_str(a.symbol).write_str(a.axiom_id).write_str(render_pre_spec_prop(a.prop));
+        cur'
+    };
+    h2 = loop i {
+        initial cur = h1.write_u64(ob.foreigns.len);
+        while i < ob.foreigns.len;
+        f = ob.foreigns[i];
+        cur' = cur.write_str(f.symbol).write_str(f.lib_name).write_str(f.c_symbol).write_bool(f.commutes_all);
+        cur'
+    };
+    h3 = loop i {
+        initial cur = h2.write_u64(ob.port_caps.len);
+        while i < ob.port_caps.len;
+        p = ob.port_caps[i];
+        cur' = cur.write_str(p.symbol).write_str(p.cap_name).write_str(p.scope);
+        cur'
+    };
+    loop i {
+        initial cur = h3.write_u64(ob.waivers.len);
+        while i < ob.waivers.len;
+        w = ob.waivers[i];
+        cur' = cur.write_str(w.symbol).write_str(w.waiver_id).write_str(w.reason);
+        cur'
+    }
+}
+
+/// Computes the canonical framed BLAKE3-256 `.zedi` interface artifact digest for [node].
+compute_zedi_artifact_hash(n: ZediProofNode) -> Digest {
+    cd = compute_pre_spec_claim_digest(n.symbol, n.pre_spec_prop);
+    h0 = hasher_new(#cert).write_str(NO_CACHE_TAGS[#zediArtifact]).write_str(n.symbol).write_digest(cd);
+    hash_obligations(hash_dep_pins(h0.write_u64(n.kernel_version), n.deps), n.ob).finish
+}
+
+/// Computes the canonical framed BLAKE3-256 `zed.proof` certificate digest binding [node] to [zedi_hash].
+compute_proof_cert_hash(n: ZediProofNode, zh: Digest, cd: Digest) -> Digest {
+    h0 = hasher_new(#cert).write_str(NO_CACHE_TAGS[#proofCert]).write_str(n.symbol).write_digest(zh);
+    hash_dep_pins(h0.write_digest(cd).write_u64(n.kernel_version), n.deps).finish
+}
+
+/// Computes the keyed BLAKE3-256 signature digest binding signer key, symbol, hashes, and kernel version.
+compute_node_signature(n: ZediProofNode, sec: Utf8String, zh: Digest, ch: Digest, cd: Digest) -> Digest {
+    h0 = hasher_new(#cert).write_str(NO_CACHE_TAGS[#proofSig]).write_str(n.signer_key_id).write_str(sec);
+    h0
+        .write_str(n.symbol)
+        .write_digest(zh)
+        .write_digest(ch)
+        .write_digest(cd)
+        .write_u64(n.kernel_version).finish
+}
+
+/// Constructs a self-consistent, freshly hashed and signed [ZediProofNode].
+make_signed_node(
+    symbol: Utf8String,
+    pre_spec_prop: PreSpecProp,
+    deps: [DepPin],
+    ob: NodeObligations,
+    signer_key_id: Utf8String,
+    secret: Utf8String,
+    cached: bool,
+) -> ZediProofNode {
+    claim_d = compute_pre_spec_claim_digest(symbol, pre_spec_prop);
+    seed = ZediProofNode(
+        symbol:,
+        pre_spec_prop:,
+        pre_spec_claim_digest: claim_d,
+        deps:,
+        ob:,
+        kernel_version: AUDIT_CONSTS[#kernelVersion],
+        zedi_hash: digest_zero(),
+        proof_cert_hash: digest_zero(),
+        signature_digest: digest_zero(),
+        signer_key_id:,
+        zedi_cache_hit: cached,
+        proof_cache_hit: cached,
+    );
+    zh = compute_zedi_artifact_hash(seed);
+    ch = compute_proof_cert_hash(seed, zh, claim_d);
+    sig = compute_node_signature(seed, secret, zh, ch, claim_d);
+    seed with { zedi_hash = zh, proof_cert_hash = ch, signature_digest = sig }
+}
+
+local verify_node_full(
+    node: ZediProofNode,
+    grant_set: Map(Utf8String, bool),
+    key_secrets: Map(Utf8String, Utf8String),
+) -> #none | #some(NoCacheAuditError) {
+    if node.kernel_version != AUDIT_CONSTS[#kernelVersion] {
+        #some(#unsupportedKernelVersion(node.symbol, node.kernel_version))
+    } else {
+        exp_claim = compute_pre_spec_claim_digest(node.symbol, node.pre_spec_prop);
+        exp_zedi = compute_zedi_artifact_hash(node);
+        exp_cert = compute_proof_cert_hash(node, exp_zedi, exp_claim);
+        if !digest_eq(node.pre_spec_claim_digest, exp_claim) {
+            #some(#tamperedPreSpecClaim(node.symbol))
+        } else if !digest_eq(node.zedi_hash, exp_zedi) {
+            #some(#tamperedZediHash(node.symbol))
+        } else if !digest_eq(node.proof_cert_hash, exp_cert) {
+            #some(#tamperedProofCertHash(node.symbol))
+        } else {
+            match key_secrets.get(node.signer_key_id) {
+                #notFound -> #some(#untrustedSignerKey(node.symbol, node.signer_key_id)),
+                secret -> {
+                    exp_sig = compute_node_signature(node, secret, exp_zedi, exp_cert, exp_claim);
+                    if !digest_eq(node.signature_digest, exp_sig) {
+                        #some(#forgedSignature(node.symbol))
+                    } else {
+                        loop i {
+                            initial err: #none | #some(NoCacheAuditError) = #none;
+                            while i < node.ob.port_caps.len && err is #none;
+                            cap = node.ob.port_caps[i].cap_name;
+                            if !grant_set.contains(cap) {
+                                err' = #some(#ungrantedPortCap(node.symbol, cap));
+                            };
+                            err'
+                        }
+                    }
+                },
+            }
+        }
+    }
+}
+
+local expand_dep_pins(
+    node: ZediProofNode,
+    sym_map: Map(Utf8String, ZediProofNode),
+    queue: [ZediProofNode],
+    vmap: Map(Utf8String, bool),
+    cycles: int,
+) = loop j {
+    initial .q = queue;
+    initial .vmap = vmap;
+    initial .cyc = cycles;
+    initial .dep_err: #none | #some(NoCacheAuditError) = #none;
+    while j < node.deps.len && dep_err is #none;
+    pin = node.deps[j];
+    match sym_map.get(pin.callee) {
+        #notFound -> {
+            dep_err' = #some(#missingCalleeSymbol(node.symbol, pin.callee));
+        },
+        callee_node -> {
+            fresh_zedi = compute_zedi_artifact_hash(callee_node);
+            if !digest_eq(pin.expected_zedi_hash, fresh_zedi) {
+                dep_err' = #some(#staleDependencyHash(node.symbol, pin.callee));
+            } else if vmap.contains(pin.callee) {
+                cyc' = cyc + 1;
+            } else {
+                vmap' = vmap.set(pin.callee, true);
+                q' = q.push(callee_node);
+            };
+        },
+    };
+};
+
+local seal_audit_report(
+    root: ZediProofNode,
+    visited: [Utf8String],
+    claims: [Digest],
+    ob: NodeObligations,
+    stats: [int],
+) -> NoCacheAuditReport {
+    root_claim = compute_pre_spec_claim_digest(root.symbol, root.pre_spec_prop);
+    trans_d = loop i {
+        initial cur = hasher_new(#cert).write_str(NO_CACHE_TAGS[#transClaim]).write_u64(visited.len);
+        while i < visited.len;
+        cur' = cur.write_str(visited[i]).write_digest(claims[i]);
+        cur'
+    }.finish;
+    tier = classify_nocache_tier(ob);
+    h1 = loop i {
+        initial cur = hasher_new(#cert)
+            .write_str(NO_CACHE_TAGS[#closureDigest])
+            .write_str(root.symbol)
+            .write_digest(root_claim)
+            .write_digest(trans_d)
+            .write_str(nocache_tier_label(tier))
+            .write_u64(stats[0])
+            .write_u64(visited.len);
+        while i < visited.len;
+        cur' = cur.write_str(visited[i]);
+        cur'
+    };
+    NoCacheAuditReport(
+        root_symbol: root.symbol,
+        root_pre_spec_zir: render_pre_spec_prop(root.pre_spec_prop),
+        root_claim_digest: root_claim,
+        transitive_claim_digest: trans_d,
+        trust_tier: tier,
+        visited_symbols: visited,
+        ob:,
+        cycles_detected: stats[0],
+        zedi_caches_bypassed: stats[1],
+        proof_caches_bypassed: stats[2],
+        closure_digest: hash_obligations(h1, ob).finish,
+    )
+}
+
+local traverse_nocache_bfs(
+    root_node: ZediProofNode,
+    sym_map: Map(Utf8String, ZediProofNode),
+    grant_set: Map(Utf8String, bool),
+    key_secrets: Map(Utf8String, Utf8String),
+) -> #ok(NoCacheAuditReport) | #err(NoCacheAuditError) {
+    st = loop {
+        initial queue: [ZediProofNode] = [root_node];
+        initial head = 0;
+        initial vmap: Map(Utf8String, bool) = Map().set(root_node.symbol, true);
+        initial .visited: [Utf8String] = [];
+        initial .claims: [Digest] = [];
+        initial .ob = empty_obligations();
+        initial .cycles = 0;
+        initial .z_byp = 0;
+        initial .p_byp = 0;
+        initial .err: #none | #some(NoCacheAuditError) = #none;
+        while head < queue.len && err is #none;
+        node = queue[head];
+        head' = head + 1;
+        match verify_node_full(node, grant_set, key_secrets) {
+            #some(e) -> {
+                err' = #some(e);
+            },
+            #none -> {
+                visited' = visited.push(node.symbol);
+                claims' = claims.push(node.pre_spec_claim_digest);
+                ob' = NodeObligations(
+                    assumes: ob.assumes.concat(node.ob.assumes),
+                    foreigns: ob.foreigns.concat(node.ob.foreigns),
+                    port_caps: ob.port_caps.concat(node.ob.port_caps),
+                    waivers: ob.waivers.concat(node.ob.waivers),
+                );
+                z_byp' = z_byp + (if node.zedi_cache_hit then 1 else 0);
+                p_byp' = p_byp + (if node.proof_cache_hit then 1 else 0);
+                exp = expand_dep_pins(node, sym_map, queue, vmap, cycles);
+                queue' = exp.q;
+                vmap' = exp.vmap;
+                cycles' = exp.cyc;
+                err' = exp.dep_err;
+            },
+        };
+    };
+    match st.err {
+        #some(e) -> #err(e),
+        #none -> #ok(
+            seal_audit_report(root_node, st.visited, st.claims, st.ob, [st.cycles, st.z_byp, st.p_byp]),
+        ),
+    }
+}
+
+/// Walks the complete transitive dependency DAG from [root_symbol] bypassing all `.zedi` and `zed.proof`
+/// caches.
+audit_dag_no_cache(graph: NoCacheAuditGraph, root_symbol: Utf8String) -> #ok(NoCacheAuditReport)
+    | #err(NoCacheAuditError) {
+    idx_res = loop i {
+        initial .sym_map: Map(Utf8String, ZediProofNode) = Map();
+        initial .dup: #none | #some(Utf8String) = #none;
+        while i < graph.nodes.len && dup is #none;
+        n = graph.nodes[i];
+        if sym_map.contains(n.symbol) {
+            dup' = #some(n.symbol);
+        } else {
+            sym_map' = sym_map.set(n.symbol, n);
+        };
+    };
+    match idx_res.dup {
+        #some(sym) -> #err(#duplicateSymbol(sym)),
+        #none -> {
+            grant_set = loop i {
+                initial m: Map(Utf8String, bool) = Map();
+                while i < graph.manifest_port_caps.len;
+                m' = m.set(graph.manifest_port_caps[i], true);
+                m'
+            };
+            match idx_res.sym_map.get(root_symbol) {
+                #notFound -> #err(#missingRootSymbol(root_symbol)),
+                root_node -> traverse_nocache_bfs(
+                    root_node,
+                    idx_res.sym_map,
+                    grant_set,
+                    graph.trusted_key_secrets,
+                ),
+            }
+        },
+    }
+}
+
+/// Builds an honest [CachedAuditSnapshot] from a freshly verified [NoCacheAuditReport].
+make_cached_snapshot(r: NoCacheAuditReport) -> CachedAuditSnapshot = CachedAuditSnapshot(
+    symbol: r.root_symbol,
+    cached_tier: r.trust_tier,
+    cached_claim_digest: r.root_claim_digest,
+    cached_closure_digest: r.closure_digest,
+    cached_counts: [r.ob.assumes.len, r.ob.foreigns.len, r.ob.port_caps.len, r.ob.waivers.len],
+);
+
+/// Runs [audit_dag_no_cache] and fails closed if [c] disagrees with the fresh audit report.
+audit_with_cache_check(g: NoCacheAuditGraph, root: Utf8String, c: CachedAuditSnapshot) -> #ok(
+    NoCacheAuditReport,
+)
+    | #err(NoCacheAuditError) = match audit_dag_no_cache(g, root) {
+    #err(e) -> #err(e),
+    #ok(rep) -> {
+        w = [rep.ob.assumes.len, rep.ob.foreigns.len, rep.ob.port_caps.len, rep.ob.waivers.len];
+        cnt_ok = c.cached_counts.len == 4
+            && c.cached_counts[0] == w[0]
+            && c.cached_counts[1] == w[1]
+            && c.cached_counts[2] == w[2]
+            && c.cached_counts[3] == w[3];
+        if c.symbol != rep.root_symbol {
+            #err(#poisonedCacheVerdict(rep.root_symbol, "symbol_mismatch"))
+        } else if nocache_tier_label(c.cached_tier) != nocache_tier_label(rep.trust_tier) {
+            #err(#poisonedCacheVerdict(rep.root_symbol, "tier_mismatch"))
+        } else if !digest_eq(c.cached_claim_digest, rep.root_claim_digest) {
+            #err(#poisonedCacheVerdict(rep.root_symbol, "claim_digest_mismatch"))
+        } else if !digest_eq(c.cached_closure_digest, rep.closure_digest) {
+            #err(#poisonedCacheVerdict(rep.root_symbol, "closure_digest_mismatch"))
+        } else if !cnt_ok { #err(#poisonedCacheVerdict(rep.root_symbol, "obligation_count_mismatch")) } else {
+            #ok(rep)
+        }
+    },
+};
+
+/// Formats a canonical `zedc proof --audit <SYMBOL> --no-cache` summary report.
+format_nocache_report(r: NoCacheAuditReport) -> Utf8String {
+    a = "zedc proof --audit " ++ r.root_symbol ++ " --no-cache\ntier: " ++ nocache_tier_label(r.trust_tier);
+    b = "\nroot_pre_spec_zir: "
+        ++ r.root_pre_spec_zir
+        ++ "\nroot_claim_digest: "
+        ++ encode_lower_hex(r.root_claim_digest.bytes);
+    c = "\ntransitive_claim_digest: "
+        ++ encode_lower_hex(r.transitive_claim_digest.bytes)
+        ++ "\nclosure_digest: "
+        ++ encode_lower_hex(r.closure_digest.bytes);
+    d = "\nvisited: "
+        ++ uint_to_str(r.visited_symbols.len)
+        ++ " cycles: "
+        ++ uint_to_str(r.cycles_detected)
+        ++ " bypassed: "
+        ++ uint_to_str(r.zedi_caches_bypassed + r.proof_caches_bypassed)
+        ++ "\n";
+    a ++ b ++ c ++ d
+}
+
+/// Evaluates planted-fault mutation kill rate in basis points, failing closed if `< 9800` bps (`98.0%`).
+evaluate_kill_rate_bps(killed: int, total: int) -> #ok(int) | #err(int) = if total <= 0 { #err(0) } else {
+    bps = killed * AUDIT_CONSTS[#bpsScale] div total;
+    if bps >= AUDIT_CONSTS[#minKillRateBps] { #ok(bps) } else { #err(bps) }
+};
