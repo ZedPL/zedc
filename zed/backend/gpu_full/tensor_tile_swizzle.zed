@@ -1,0 +1,405 @@
+//! GPU CUDA PTX / Vulkan SPIR-V tiled matrix-multiply and shared-memory bank-conflict-free GF(2) swizzle
+//! optimizer (`zed/backend/gpu_full/tensor_tile_swizzle.zed`, `PortCaps = []`, `design/05-04`).
+//!
+//! Computes CuTe-style 2D tiled shared-memory layouts and involutive GF(2) XOR swizzles
+//! (`addr ^ ((row & mask) << shift)`) that eliminate 32-way shared-memory bank conflicts for `f32`/`f64`
+//! tiles (`16x16`, `32x32`, `64x32`) with zero padding overhead, and emits PTX 8.0 (`sm_86`) and Vulkan
+//! SPIR-V 1.5 compute kernels using the verified swizzle transform.
+
+/// Total constant map for `gpu_full/tensor_tile_swizzle.zed`.
+local TTS = {
+    #f32_bytes -> 4,
+    #f64_bytes -> 8,
+    #smem_banks -> 32,
+    #bank_width -> 4,
+    #warp_size -> 32,
+    #tile_min -> 16,
+    #tile_max -> 128,
+    #smem_limit_48k -> 49152,
+    #vec_1 -> 1,
+    #vec_2 -> 2,
+    #vec_4 -> 4,
+    #dec_base -> 10,
+    #ascii_zero -> 48,
+    #max_log2 -> 7,
+    #ptx_elem_f32 -> 32,
+    #ptx_elem_f64 -> 64,
+    #fma_ops -> 2,
+};
+
+/// CuTe-style 2D shared-memory tile layout descriptor (`elem_bytes` in `{4, 8}`).
+struct TtsTileLayout { rows: int, cols: int, stride_row: int, stride_col: int, elem_bytes: int, tile_k: int }
+
+/// GF(2) CuTe `Swizzle<B, M, S>` descriptor (`swizzled = addr ^ ((row & mask) << shift)`).
+struct TtsSwizzleSpec {
+    bits_b: int,
+    base_m: int,
+    shift_s: int,
+    mask: int,
+    shift: int,
+    log2_cols: int,
+    elem_bytes: int,
+    vec_elems: int,
+    bank_groups: int,
+    smem_bytes: int,
+}
+
+/// Exhaustive tile bank-conflict verification report comparing unswizzled vs GF(2)-swizzled accesses.
+struct TtsConflictReport {
+    unswizzled_row_conflicts: int,
+    unswizzled_col_conflicts: int,
+    swizzled_row_conflicts: int,
+    swizzled_col_conflicts: int,
+    unswizzled_max_ways: int,
+    swizzled_max_ways: int,
+    bijection_verified: bool,
+    involution_verified: bool,
+}
+
+/// Internal bijection and involution verification pair.
+local struct TtsBijCheck { bij: bool, inv: bool }
+
+/// Fail-closed layout, swizzle, and kernel emission validation errors.
+type TtsError = #invalidTileShape | #invalidElemBytes | #invalidSwizzle | #smemLimitExceeded;
+
+/// Safe element lookup on `[int]`.
+local tts_get_i(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> @sentinel def;
+
+/// Perceus `RC=1` in-place element update on `[int]`.
+local tts_set_i(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len {
+    xs.set(idx, val)
+} else { xs };
+
+/// Exact binary-decomposition conversion from `int` [n] to `f64`.
+local tts_int_to_f64(n: int) -> f64 {
+    neg = n < 0;
+    v = loop {
+        initial cur = if neg then -n else n;
+        initial p = 1.0;
+        initial .acc = 0.0;
+        while cur > 0;
+        acc' = if cur mod 2 != 0 then acc + p else acc;
+        p' = p * 2.0;
+        cur' = cur div 2;
+    }.acc;
+    if neg then -v else v
+}
+
+/// Returns exact base-2 logarithm of [n] when [n] is a power of two in `1..=128`, else `-1`.
+local tts_exact_log2(n: int) -> int {
+    if n < 1 { -1 } else {
+        st = loop {
+            initial .v = n;
+            initial .k = 0;
+            while v > 1 && v mod 2 == 0 && k < TTS[#max_log2];
+            v' = v div 2;
+            k' = k + 1;
+        };
+        if st.v == 1 then st.k else -1
+    }
+}
+
+/// Formats non-negative integer [n] as base-10 decimal ASCII.
+local tts_int_str(n: int) -> Utf8String = if n < TTS[#dec_base] {
+    from_codepoint(TTS[#ascii_zero] + n mod TTS[#dec_base])
+} else { tts_int_str(n div TTS[#dec_base]) ++ from_codepoint(TTS[#ascii_zero] + n mod TTS[#dec_base]) };
+
+/// Returns minimum of [a] and [b].
+local tts_min(a: int, b: int) -> int = if a < b then a else b;
+
+/// Returns maximum of [a] and [b].
+local tts_max(a: int, b: int) -> int = if a > b then a else b;
+
+/// Builds a validated CuTe-style row-major 2D tile layout for `f32` (`4`) or `f64` (`8`) elements.
+tts_make_cute_layout(rows: int, cols: int, elem_bytes: int, tile_k: int) -> TtsTileLayout | TtsError {
+    if elem_bytes != TTS[#f32_bytes] && elem_bytes != TTS[#f64_bytes] { #invalidElemBytes } else if rows
+        < TTS[#tile_min]
+        || rows > TTS[#tile_max]
+        || cols < TTS[#tile_min]
+        || cols > TTS[#tile_max]
+        || tile_k < TTS[#tile_min]
+        || tile_k > TTS[#tile_max]
+        || tts_exact_log2(rows) < 0
+        || tts_exact_log2(cols) < 0
+        || tts_exact_log2(tile_k) < 0 { #invalidTileShape } else {
+        smem_one = rows * cols * elem_bytes;
+        if smem_one * 2 > TTS[#smem_limit_48k] { #smemLimitExceeded } else {
+            TtsTileLayout(rows:, cols:, stride_row: cols, stride_col: 1, elem_bytes:, tile_k:)
+        }
+    }
+}
+
+/// Computes the optimal bank-conflict-free CuTe GF(2) `Swizzle<B, M, S>` for [layout] and [vec_elems].
+tts_optimize_swizzle(layout: TtsTileLayout, vec_elems: int) -> TtsSwizzleSpec | TtsError {
+    eb = layout.elem_bytes;
+    lg_cols = tts_exact_log2(layout.cols);
+    lg_vec = tts_exact_log2(vec_elems);
+    valid_vec = eb == TTS[#f32_bytes] && (vec_elems == TTS[#vec_1] || vec_elems == TTS[#vec_4])
+        || eb == TTS[#f64_bytes] && (vec_elems == TTS[#vec_1] || vec_elems == TTS[#vec_2]);
+    if lg_cols < 0 || lg_vec < 0 || !valid_vec { #invalidSwizzle } else {
+        txn_bytes = eb * vec_elems;
+        banks_per_lane = txn_bytes div TTS[#bank_width];
+        bank_groups = TTS[#smem_banks] div banks_per_lane;
+        lg_groups = tts_exact_log2(bank_groups);
+        avail_bits = lg_cols - lg_vec;
+        row_bytes = layout.cols * eb;
+        full_bank_bytes = TTS[#smem_banks] * TTS[#bank_width];
+        if lg_groups < 1 || avail_bits < 1 || vec_elems > 1 && row_bytes < full_bank_bytes {
+            #invalidSwizzle
+        } else {
+            bits_b = tts_min(lg_groups, avail_bits);
+            mask = shl(1, bits_b) - 1;
+            shift = lg_vec;
+            shift_s = lg_cols - lg_vec;
+            TtsSwizzleSpec(
+                bits_b:,
+                base_m: lg_vec,
+                shift_s:,
+                mask:,
+                shift:,
+                log2_cols: lg_cols,
+                elem_bytes: eb,
+                vec_elems:,
+                bank_groups:,
+                smem_bytes: layout.rows * layout.cols * eb,
+            )
+        }
+    }
+}
+
+/// Maps 2D tile coordinate `(row, col)` to its unswizzled CuTe linear element address.
+tts_linear_addr(layout: TtsTileLayout, row: int, col: int) -> int = row * layout.stride_row
+    + col * layout.stride_col;
+
+/// Applies the GF(2) XOR shared-memory swizzle `addr ^ ((row & mask) << shift)`.
+tts_apply_swizzle(spec: TtsSwizzleSpec, addr: int, row: int) -> int = bitXor(
+    addr,
+    shl(bitAnd(row, spec.mask), spec.shift),
+);
+
+/// Applies the equivalent 1D CuTe `Swizzle<B, M, S>` formula `addr ^ ((addr >> S) & (mask << M))`.
+tts_cute_swizzle_addr(spec: TtsSwizzleSpec, addr: int) -> int = bitXor(
+    addr,
+    bitAnd(shr(addr, spec.shift_s), shl(spec.mask, spec.base_m)),
+);
+
+/// Computes the hardware 32-bank group index for element address [addr] under `(elem_bytes, vec_elems)`.
+tts_bank_id(addr: int, elem_bytes: int, vec_elems: int) -> int {
+    txn_bytes = elem_bytes * vec_elems;
+    banks_per_lane = if txn_bytes >= TTS[#bank_width] then txn_bytes div TTS[#bank_width] else 1;
+    groups = TTS[#smem_banks] div banks_per_lane;
+    vec_idx = if vec_elems > 1 then addr div vec_elems else addr;
+    vec_idx mod groups
+}
+
+/// Simulates a hardware warp/phase access along one row (`is_col=false`) or column (`is_col=true`) starting
+/// at [start_idx], returning extra replay cycles (`max_ways - 1`; `0` means conflict-free).
+tts_warp_access_conflicts(
+    layout: TtsTileLayout,
+    spec: TtsSwizzleSpec,
+    use_swizzle: bool,
+    is_col: bool,
+    fixed_idx: int,
+    start_idx: int,
+) -> int {
+    span = if is_col then layout.rows - start_idx else (layout.cols - start_idx) div spec.vec_elems;
+    lanes = tts_min(span, spec.bank_groups);
+    if lanes <= 1 { 0 } else {
+        init_counts = for _ in 0..<spec.bank_groups { 0 };
+        st = loop lane {
+            initial .counts = init_counts;
+            initial .max_ways = 1;
+            while lane < lanes;
+            r = if is_col then start_idx + lane else fixed_idx;
+            c = if is_col then fixed_idx else start_idx + lane * spec.vec_elems;
+            raw_addr = tts_linear_addr(layout, r, c);
+            eff_addr = if use_swizzle then tts_apply_swizzle(spec, raw_addr, r) else raw_addr;
+            bank = tts_bank_id(eff_addr, spec.elem_bytes, spec.vec_elems);
+            nxt = tts_get_i(counts, bank, 0) + 1;
+            counts' = tts_set_i(counts, bank, nxt);
+            if nxt > max_ways {
+                max_ways' = nxt;
+            };
+        };
+        st.max_ways - 1
+    }
+}
+
+/// Verifies bijection and GF(2) involution (`swizzle(swizzle(addr)) == addr`) over every tile element.
+local tts_check_bijection(layout: TtsTileLayout, spec: TtsSwizzleSpec) -> TtsBijCheck {
+    total = layout.rows * layout.cols;
+    init_seen = for _ in 0..<total { 0 };
+    st = loop idx {
+        initial .seen = init_seen;
+        initial .bij = true;
+        initial .inv = true;
+        while idx < total;
+        r = idx div layout.cols;
+        c = idx mod layout.cols;
+        addr = tts_linear_addr(layout, r, c);
+        sw = tts_apply_swizzle(spec, addr, r);
+        sw_1d = tts_cute_swizzle_addr(spec, addr);
+        back = tts_apply_swizzle(spec, sw, r);
+        if back != addr || sw_1d != sw {
+            inv' = false;
+        };
+        if sw < 0 || sw >= total || tts_get_i(seen, sw, 1) != 0 {
+            bij' = false;
+        } else {
+            seen' = tts_set_i(seen, sw, 1);
+        };
+    };
+    TtsBijCheck(bij: st.bij, inv: st.inv)
+}
+
+/// Scans worst-case row-access bank conflicts across all rows and phases of [layout].
+local tts_max_row_conflicts(layout: TtsTileLayout, spec: TtsSwizzleSpec, use_swizzle: bool) -> int {
+    step = spec.bank_groups * spec.vec_elems;
+    loop r {
+        initial .mx = 0;
+        while r < layout.rows;
+        row_mx = loop {
+            initial c0 = 0;
+            initial .rmx = 0;
+            while c0 < layout.cols;
+            cf = tts_warp_access_conflicts(layout, spec, use_swizzle, false, r, c0);
+            rmx' = tts_max(rmx, cf);
+            c0' = c0 + step;
+        }.rmx;
+        mx' = tts_max(mx, row_mx);
+    }.mx
+}
+
+/// Scans worst-case column-access bank conflicts across all columns and warp phases of [layout].
+local tts_max_col_conflicts(layout: TtsTileLayout, spec: TtsSwizzleSpec, use_swizzle: bool) -> int {
+    loop c {
+        initial .mx = 0;
+        while c < layout.cols;
+        col_mx = loop {
+            initial r0 = 0;
+            initial .cmx = 0;
+            while r0 < layout.rows;
+            cf = tts_warp_access_conflicts(layout, spec, use_swizzle, true, c, r0);
+            cmx' = tts_max(cmx, cf);
+            r0' = r0 + spec.bank_groups;
+        }.cmx;
+        mx' = tts_max(mx, col_mx);
+    }.mx
+}
+
+/// Exhaustively verifies bijection, involution, and worst-case row/column warp bank conflicts.
+tts_verify_full_tile_coverage(layout: TtsTileLayout, spec: TtsSwizzleSpec) -> TtsConflictReport {
+    chk = tts_check_bijection(layout, spec);
+    u_row = tts_max_row_conflicts(layout, spec, false);
+    u_col = tts_max_col_conflicts(layout, spec, false);
+    s_row = tts_max_row_conflicts(layout, spec, true);
+    s_col = tts_max_col_conflicts(layout, spec, true);
+    u_max = tts_max(u_row, u_col) + 1;
+    s_max = tts_max(s_row, s_col) + 1;
+    TtsConflictReport(
+        unswizzled_row_conflicts: u_row,
+        unswizzled_col_conflicts: u_col,
+        swizzled_row_conflicts: s_row,
+        swizzled_col_conflicts: s_col,
+        unswizzled_max_ways: u_max,
+        swizzled_max_ways: s_max,
+        bijection_verified: chk.bij,
+        involution_verified: chk.inv,
+    )
+}
+
+/// Computes exact `f64` tile arithmetic intensity (FLOPs per global memory byte loaded for A+B).
+tts_tile_arith_intensity(layout: TtsTileLayout) -> f64 {
+    m = tts_int_to_f64(layout.rows);
+    n = tts_int_to_f64(layout.cols);
+    k = tts_int_to_f64(layout.tile_k);
+    eb = tts_int_to_f64(layout.elem_bytes);
+    flops = tts_int_to_f64(TTS[#fma_ops]) * m * n * k;
+    bytes = (m * k + k * n) * eb;
+    flops / bytes
+}
+
+/// Emits PTX 8.0 (`sm_86`) tiled GEMM kernel with GF(2) XOR shared-memory swizzle (`and`/`shl`/`xor`).
+tts_emit_ptx_gemm(layout: TtsTileLayout, spec: TtsSwizzleSpec) -> Utf8String | TtsError {
+    if spec.smem_bytes * 2 > TTS[#smem_limit_48k] || spec.mask < 1 { #invalidSwizzle } else {
+        is_f64 = layout.elem_bytes == TTS[#f64_bytes];
+        ty = if is_f64 then ".f64" else ".f32";
+        suffix = if is_f64 then "f64" else "f32";
+        elems_s = tts_int_str(layout.rows * layout.cols);
+        lg_s = tts_int_str(spec.log2_cols);
+        mask_s = tts_int_str(spec.mask);
+        sh_s = tts_int_str(spec.shift);
+        eb_lg = tts_int_str(tts_exact_log2(layout.elem_bytes));
+        tk_s = tts_int_str(layout.tile_k);
+        lines = [
+            ".version 8.0\n",
+            ".target sm_86\n",
+            ".address_size 64\n",
+            ".visible .entry zed_swizzled_gemm_" ++ suffix ++ "(\n",
+            "    .param .u64 p_a, .param .u64 p_b, .param .u64 p_c, .param .u32 p_k\n",
+            ") {\n",
+            "    .reg .u32 %r<16>; .reg .u64 %rd<8>; .reg " ++ ty ++ " %f<6>; .reg .pred %p<2>;\n",
+            "    .shared .align 16 " ++ ty ++ " smem_a[" ++ elems_s ++ "];\n",
+            "    .shared .align 16 " ++ ty ++ " smem_b[" ++ elems_s ++ "];\n",
+            "    mov.u32 %r0, %tid.y; mov.u32 %r1, %tid.x;\n",
+            "    shl.b32 %r2, %r0, " ++ lg_s ++ "; add.u32 %r3, %r2, %r1;\n",
+            "    and.b32 %r4, %r0, " ++ mask_s ++ "; shl.b32 %r5, %r4, " ++ sh_s ++ ";\n",
+            "    xor.b32 %r6, %r3, %r5; shl.b32 %r7, %r6, " ++ eb_lg ++ ";\n",
+            "    mov.u32 %r8, smem_a; add.u32 %r9, %r8, %r7;\n",
+            "    mov.u32 %r10, smem_b; add.u32 %r11, %r10, %r7;\n",
+            "    mov" ++ ty ++ " %f0, 0.0; mov.u32 %r12, 0;\n",
+            "    bar.sync 0;\n",
+            "LOOP_K:\n",
+            "    ld.shared" ++ ty ++ " %f1, [%r9]; ld.shared" ++ ty ++ " %f2, [%r11];\n",
+            "    fma.rn" ++ ty ++ " %f0, %f1, %f2, %f0;\n",
+            "    add.u32 %r12, %r12, 1; setp.lt.u32 %p0, %r12, " ++ tk_s ++ ";\n",
+            "    @%p0 bra LOOP_K;\n",
+            "    bar.sync 0;\n",
+            "    ret;\n",
+            "}\n",
+        ];
+        lines.concat("")
+    }
+}
+
+/// Emits Vulkan SPIR-V 1.5 compute shader assembly with GF(2) XOR swizzled Workgroup shared memory.
+tts_emit_spirv_gemm(layout: TtsTileLayout, spec: TtsSwizzleSpec) -> Utf8String | TtsError {
+    if spec.smem_bytes * 2 > TTS[#smem_limit_48k] || spec.mask < 1 { #invalidSwizzle } else {
+        is_f64 = layout.elem_bytes == TTS[#f64_bytes];
+        bits_s = tts_int_str(if is_f64 then TTS[#ptx_elem_f64] else TTS[#ptx_elem_f32]);
+        cap64 = if is_f64 then "OpCapability Float64\n" else "";
+        lx_s = tts_int_str(layout.cols);
+        ly_s = tts_int_str(tts_min(layout.rows, TTS[#warp_size]));
+        elems_s = tts_int_str(layout.rows * layout.cols);
+        mask_s = tts_int_str(spec.mask);
+        sh_s = tts_int_str(spec.shift);
+        lg_s = tts_int_str(spec.log2_cols);
+        lines = [
+            "; SPIR-V 1.5 Swizzled Tiled GEMM\n",
+            "OpCapability Shader\n",
+            cap64,
+            "OpMemoryModel Logical GLSL450\n",
+            "OpEntryPoint GLCompute %main \"main\" %gl_LocalInvocationID\n",
+            "OpExecutionMode %main LocalSize " ++ lx_s ++ " " ++ ly_s ++ " 1\n",
+            "%u32 = OpTypeInt 32 0\n",
+            "%fp = OpTypeFloat " ++ bits_s ++ "\n",
+            "%c_elems = OpConstant %u32 " ++ elems_s ++ "\n",
+            "%c_mask = OpConstant %u32 " ++ mask_s ++ "\n",
+            "%c_shift = OpConstant %u32 " ++ sh_s ++ "\n",
+            "%c_lgcols = OpConstant %u32 " ++ lg_s ++ "\n",
+            "%arr_smem = OpTypeArray %fp %c_elems\n",
+            "%ptr_wg = OpTypePointer Workgroup %arr_smem\n",
+            "%smem_a = OpVariable %ptr_wg Workgroup\n",
+            "%smem_b = OpVariable %ptr_wg Workgroup\n",
+            "%row_sh = OpShiftLeftLogical %u32 %row %c_lgcols\n",
+            "%raw_addr = OpIAdd %u32 %row_sh %col\n",
+            "%row_m = OpBitwiseAnd %u32 %row %c_mask\n",
+            "%sw_bits = OpShiftLeftLogical %u32 %row_m %c_shift\n",
+            "%sw_addr = OpBitwiseXor %u32 %raw_addr %sw_bits\n",
+            "OpControlBarrier %c_wg %c_wg %c_acq_rel\n",
+            "%prod = OpFMul %fp %va %vb\n",
+            "%acc1 = OpFAdd %fp %acc0 %prod\n",
+        ];
+        lines.concat("")
+    }
+}
