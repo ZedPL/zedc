@@ -55,6 +55,8 @@ PROOF_FILES=(
   verify/lean/TaggedGuardBubbleSound.lean
   verify/lean/ClosureEnvCaptureSound.lean
   verify/lean/Arm64PeepholeMaddSound.lean
+  verify/lean/MonotoneFixCalmBarrierSound.lean
+  verify/lean/DominatedBorrowSliceSound.lean
   verify/lean/MlKemNttRingSound.lean
   verify/lean/SelfTcoInlineSound.lean
   verify/lean/PgoColdLayoutSound.lean"

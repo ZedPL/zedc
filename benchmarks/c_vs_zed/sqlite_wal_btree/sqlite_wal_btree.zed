@@ -1,0 +1,494 @@
+//! Page-Oriented B+Tree Database Engine with Slotted Pages & CRC32C WAL (`PortCaps = []`).
+//!
+//! Runs N independent database rounds (`1x: N=1 -> 128 ops`, `8x: N=8 -> 1024 ops`, `O(N)`). Operates on 4KB
+//! logical slotted pages (`512` 64-bit words) with header, sorted slot directory, downward-growing cells,
+//! fragmentation tracking, in-page compaction, preemptive-splitting B+Tree (`MAX_LEAF=11`, `MAX_INT=7`),
+//! Castagnoli CRC32C (`0x82F63B78`) WAL, and crash + replay recovery.
+
+local PAGE_W: int = 512;
+
+local LEAF_CW: int = 42;
+
+local WAL_FW: int = 516;
+
+local U32_MASK: int = 4294967295;
+
+/// Database state (`m = [root, num_pages, lsn, wal_frames, splits, compactions, scan_rows, scan_sum]`).
+struct DbState { pages: [int] = [], wal: [int] = [], m: [int] = [] }
+
+local gi(a: [int], i: int) -> int = if i >= 0 && i < a.len { a[i] } else { 0 };
+
+local si(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local lcg_next(s: int) -> int = bitAnd(s * 1103515245 + 12345, 2147483647);
+
+local fnv_u32(hi0: int, lo0: int, v: int) -> (int, int) {
+    r = loop k {
+        initial .hi = hi0;
+        initial .lo = lo0;
+        while k < 4;
+        x = bitXor(lo, bitAnd(shr(v, k * 8), 255));
+        p = x * 435;
+        hi' = bitAnd(hi * 435 + shr(p, 32) + bitAnd(x, 16777215) * 256, U32_MASK);
+        lo' = bitAnd(p, U32_MASK);
+    };
+    (r.hi, r.lo)
+}
+
+local fnv_u64(hi: int, lo: int, v: int) -> (int, int) {
+    (h1, l1) = fnv_u32(hi, lo, bitAnd(v, U32_MASK));
+    fnv_u32(h1, l1, bitAnd(shr(v, 32), U32_MASK))
+}
+
+local hex_d(n: int) -> Utf8String = if n < 10 { "${n}" } else if n == 10 { "a" } else if n == 11 {
+    "b"
+} else if n == 12 { "c" } else if n == 13 { "d" } else if n == 14 { "e" } else { "f" };
+
+local u32_hex(v: int) -> Utf8String = for k in 0..<8 { hex_d(bitAnd(shr(v, (7 - k) * 4), 15)) }.concat("");
+
+local parse_pos_int(s: Utf8String, def_val: int) -> int {
+    bs = s.bytes();
+    r = loop i {
+        initial .acc = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bs[i];
+        valid = b >= 48 && b <= 57 && acc <= 100000;
+        acc' = if valid { acc * 10 + (b - 48) } else { acc };
+        ok' = valid;
+    };
+    if r.ok && r.acc > 0 && r.acc <= 1000000 { r.acc } else { def_val }
+}
+
+local build_crc_tab() -> [int] = for i in 0..<256 {
+    loop b {
+        initial .c = i;
+        while b < 8;
+        c' = if bitAnd(c, 1) == 1 { bitXor(shr(c, 1), 2197175160) } else { shr(c, 1) };
+    }.c
+};
+
+local crc_word(tab: [int], crc0: int, w: int) -> int = loop b {
+    initial .c = crc0;
+    while b < 8;
+    c' = bitXor(gi(tab, bitAnd(bitXor(c, bitAnd(shr(w, b * 8), 255)), 255)), shr(c, 8));
+}.c;
+
+local crc_slice(tab: [int], a: [int], s0: int, n: int, c0: int, skip: int) -> int = bitXor(
+    loop i {
+        initial .c = c0;
+        while i < n;
+        c' = if i == skip { c } else { crc_word(tab, c, gi(a, s0 + i)) };
+    }.c,
+    U32_MASK,
+);
+
+local frame_crc(tab: [int], wal: [int], fb: int) -> int {
+    c0 = crc_word(tab, crc_word(tab, crc_word(tab, U32_MASK, gi(wal, fb)), gi(wal, fb + 1)), gi(wal, fb + 2));
+    crc_slice(tab, wal, fb + 4, PAGE_W, c0, -1)
+}
+
+local copy_words(src: [int], s0: int, dst: [int], d0: int, count: int) -> [int] = loop k {
+    initial .a = dst;
+    while k < count;
+    a' = si(a, d0 + k, gi(src, s0 + k));
+}.a;
+
+local init_page(pages: [int], pid: int, ptype: int, next_leaf: int) -> [int] {
+    pb = pid * PAGE_W;
+    p0 = loop i {
+        initial .a = pages;
+        while i < PAGE_W;
+        a' = si(a, pb + i, 0);
+    }.a;
+    si(si(si(si(p0, pb, ptype), pb + 2, PAGE_W), pb + 3, next_leaf), pb + 5, -1)
+}
+
+local wal_append(tab: [int], db: DbState, pid: int) -> DbState {
+    lsn1 = gi(db.m, 2) + 1;
+    wf = gi(db.m, 3);
+    pb = pid * PAGE_W;
+    p1 = si(db.pages, pb + 4, lsn1);
+    p2 = si(p1, pb + 7, crc_slice(tab, p1, pb, PAGE_W, U32_MASK, 7));
+    if wf >= 256 {
+        return DbState(pages: p2, wal: db.wal, m: si(db.m, 2, lsn1));
+    };
+    fb = wf * WAL_FW;
+    w1 = si(si(si(db.wal, fb, pid), fb + 1, lsn1), fb + 2, gi(db.m, 0));
+    w2 = copy_words(p2, pb, w1, fb + 4, PAGE_W);
+    DbState(pages: p2, wal: si(w2, fb + 3, frame_crc(tab, w2, fb)), m: si(si(db.m, 2, lsn1), 3, wf + 1))
+}
+
+local write_leaf_cell(pages: [int], pb: int, off: int, key: int, val: int, ver: int) -> [int] {
+    tag = bitAnd(bitXor(bitXor(key * 2654435761, val * 2246822519), ver * 3266489917), U32_MASK);
+    p0 = si(si(si(si(pages, pb + off, key), pb + off + 1, val), pb + off + 2, ver), pb + off + 3, tag);
+    loop {
+        initial .w = 4;
+        initial .a = p0;
+        while w < LEAF_CW;
+        a' = si(a, pb + off + w, bitAnd(key * 131 + val * 17 + ver * 97 + w * 40503, U32_MASK));
+        w' = w + 1;
+    }.a
+}
+
+local compact_leaf(pages: [int], pid: int) -> [int] {
+    pb = pid * PAGE_W;
+    n = gi(pages, pb + 1);
+    snap = for i in 0..<PAGE_W { gi(pages, pb + i) };
+    p0 = loop {
+        initial .i = 8;
+        initial .a = pages;
+        while i < PAGE_W;
+        a' = si(a, pb + i, 0);
+        i' = i + 1;
+    }.a;
+    r = loop s {
+        initial .a = p0;
+        initial .fp = PAGE_W;
+        while s < n;
+        nfp = fp - LEAF_CW;
+        a' = si(copy_words(snap, gi(snap, 8 + s), a, pb + nfp, LEAF_CW), pb + 8 + s, nfp);
+        fp' = nfp;
+    };
+    si(si(r.a, pb + 2, r.fp), pb + 6, 0)
+}
+
+local maybe_compact(pages: [int], pid: int, used_end: int) -> ([int], int) = if gi(pages, pid * PAGE_W + 2)
+    - used_end
+    < LEAF_CW { (compact_leaf(pages, pid), 1) } else { (pages, 0) };
+
+local slot_bsearch(pages: [int], pb: int, n: int, key: int, upper: bool) -> int = loop {
+    initial .lo = 0;
+    initial .hi = n;
+    while lo < hi;
+    mid = shr(lo + hi, 1);
+    k = gi(pages, pb + gi(pages, pb + 8 + mid));
+    adv = if upper { k <= key } else { k < key };
+    lo' = if adv { mid + 1 } else { lo };
+    hi' = if adv { hi } else { mid };
+}.lo;
+
+local int_child(pages: [int], pb: int, n: int, ci: int) -> int = if ci < n {
+    gi(pages, pb + gi(pages, pb + 8 + ci) + 1)
+} else { gi(pages, pb + 5) };
+
+local int_insert_sep(pages: [int], pid: int, ci: int, sep: int, lp: int, rp: int) -> [int] {
+    pb = pid * PAGE_W;
+    n = gi(pages, pb + 1);
+    fp = gi(pages, pb + 2) - 2;
+    p0 = si(si(pages, pb + fp, sep), pb + fp + 1, lp);
+    p1 = loop {
+        initial .s = n - 1;
+        initial .a = p0;
+        while s >= ci;
+        a' = si(a, pb + 8 + s + 1, gi(a, pb + 8 + s));
+        s' = s - 1;
+    }.a;
+    p2 = si(p1, pb + 8 + ci, fp);
+    p3 = if ci < n { si(p2, pb + gi(p2, pb + 8 + ci + 1) + 1, rp) } else { si(p2, pb + 5, rp) };
+    si(si(p3, pb + 1, n + 1), pb + 2, fp)
+}
+
+local split_child(tab: [int], db: DbState, parent_id: int, ci: int) -> DbState {
+    pb = parent_id * PAGE_W;
+    y = int_child(db.pages, pb, gi(db.pages, pb + 1), ci);
+    yb = y * PAGE_W;
+    z = gi(db.m, 1);
+    zb = z * PAGE_W;
+    yn = gi(db.pages, yb + 1);
+    mid = shr(yn, 1);
+    (p_done, sep, cadd) = if gi(db.pages, yb) == 1 {
+        p0 = init_page(db.pages, z, 1, gi(db.pages, yb + 3));
+        zc = yn - mid;
+        zr = loop i {
+            initial .a = p0;
+            initial .zfp = PAGE_W;
+            while i < zc;
+            nfp = zfp - LEAF_CW;
+            a' = si(copy_words(a, yb + gi(a, yb + 8 + mid + i), a, zb + nfp, LEAF_CW), zb + 8 + i, nfp);
+            zfp' = nfp;
+        };
+        p1 = si(si(zr.a, zb + 1, zc), zb + 2, zr.zfp);
+        p2 = si(si(si(p1, yb + 1, mid), yb + 3, z), yb + 6, gi(p1, yb + 6) + zc * LEAF_CW);
+        (compact_leaf(p2, y), gi(p1, zb + gi(p1, zb + 8)), 1)
+    } else {
+        p0 = init_page(db.pages, z, 2, -2);
+        moff = gi(p0, yb + 8 + mid);
+        zc = yn - mid - 1;
+        zr = loop i {
+            initial .a = p0;
+            initial .zfp = PAGE_W;
+            while i < zc;
+            off = gi(a, yb + 8 + mid + 1 + i);
+            nfp = zfp - 2;
+            a' = si(si(si(a, zb + nfp, gi(a, yb + off)), zb + nfp + 1, gi(a, yb + off + 1)), zb + 8 + i, nfp);
+            zfp' = nfp;
+        };
+        p1 = si(si(si(zr.a, zb + 1, zc), zb + 2, zr.zfp), zb + 5, gi(p0, yb + 5));
+        (si(si(p1, yb + 1, mid), yb + 5, gi(p0, yb + moff + 1)), gi(p0, yb + moff), 0)
+    };
+    p_fin = int_insert_sep(p_done, parent_id, ci, sep, y, z);
+    m1 = si(si(si(db.m, 1, z + 1), 4, gi(db.m, 4) + 1), 5, gi(db.m, 5) + cadd);
+    wal_append(
+        tab,
+        wal_append(tab, wal_append(tab, DbState(pages: p_fin, wal: db.wal, m: m1), y), z),
+        parent_id,
+    )
+}
+
+local leaf_put(tab: [int], db: DbState, pid: int, key: int, val: int) -> DbState {
+    pb = pid * PAGE_W;
+    n = gi(db.pages, pb + 1);
+    pos = slot_bsearch(db.pages, pb, n, key, false);
+    if pos < n && gi(db.pages, pb + gi(db.pages, pb + 8 + pos)) == key {
+        ver = gi(db.pages, pb + gi(db.pages, pb + 8 + pos) + 2) + 1;
+        (p1, ca) = maybe_compact(db.pages, pid, 8 + n);
+        fp = gi(p1, pb + 2);
+        p2 = if fp - (8 + n) >= LEAF_CW {
+            nf = fp - LEAF_CW;
+            pw = write_leaf_cell(p1, pb, nf, key, val, ver);
+            si(si(si(pw, pb + 8 + pos, nf), pb + 2, nf), pb + 6, gi(pw, pb + 6) + LEAF_CW)
+        } else { write_leaf_cell(p1, pb, gi(p1, pb + 8 + pos), key, val, ver) };
+        return wal_append(tab, DbState(pages: p2, wal: db.wal, m: si(db.m, 5, gi(db.m, 5) + ca)), pid);
+    };
+    (p1, ca) = maybe_compact(db.pages, pid, 9 + n);
+    nf = gi(p1, pb + 2) - LEAF_CW;
+    p3 = loop {
+        initial .s = n - 1;
+        initial .a = write_leaf_cell(p1, pb, nf, key, val, 1);
+        while s >= pos;
+        a' = si(a, pb + 8 + s + 1, gi(a, pb + 8 + s));
+        s' = s - 1;
+    }.a;
+    p4 = si(si(si(p3, pb + 8 + pos, nf), pb + 1, n + 1), pb + 2, nf);
+    wal_append(tab, DbState(pages: p4, wal: db.wal, m: si(db.m, 5, gi(db.m, 5) + ca)), pid)
+}
+
+local btree_insert(tab: [int], db0: DbState, key: int, val: int) -> DbState {
+    rt = gi(db0.m, 0);
+    rb = rt * PAGE_W;
+    db1 = if gi(db0.pages, rb + 1) >= if gi(db0.pages, rb) == 1 { 11 } else { 7 } {
+        nrt = gi(db0.m, 1);
+        p0 = si(init_page(db0.pages, nrt, 2, -2), nrt * PAGE_W + 5, rt);
+        split_child(tab, DbState(pages: p0, wal: db0.wal, m: si(si(db0.m, 0, nrt), 1, nrt + 1)), nrt, 0)
+    } else { db0 };
+    loop {
+        initial .u = gi(db1.m, 0);
+        initial .d = db1;
+        initial .done = false;
+        while !done;
+        ub = u * PAGE_W;
+        if gi(d.pages, ub) == 1 {
+            d' = leaf_put(tab, d, u, key, val);
+            done' = true;
+        } else {
+            un = gi(d.pages, ub + 1);
+            ci = slot_bsearch(d.pages, ub, un, key, true);
+            c = int_child(d.pages, ub, un, ci);
+            cb = c * PAGE_W;
+            if gi(d.pages, cb + 1) >= if gi(d.pages, cb) == 1 { 11 } else { 7 } {
+                d2 = split_child(tab, d, u, ci);
+                un2 = gi(d2.pages, ub + 1);
+                u' = int_child(d2.pages, ub, un2, slot_bsearch(d2.pages, ub, un2, key, true));
+                d' = d2;
+            } else {
+                u' = c;
+            };
+        };
+    }.d
+}
+
+local descend_leaf(pages: [int], root: int, key: int) -> int = loop {
+    initial .u = root;
+    while gi(pages, u * PAGE_W) == 2;
+    ub = u * PAGE_W;
+    un = gi(pages, ub + 1);
+    u' = int_child(pages, ub, un, slot_bsearch(pages, ub, un, key, true));
+}.u;
+
+local btree_delete(tab: [int], db: DbState, key: int) -> DbState {
+    leaf = descend_leaf(db.pages, gi(db.m, 0), key);
+    lb = leaf * PAGE_W;
+    ln = gi(db.pages, lb + 1);
+    pos = slot_bsearch(db.pages, lb, ln, key, false);
+    if pos < ln && gi(db.pages, lb + gi(db.pages, lb + 8 + pos)) == key {
+        p1 = loop {
+            initial .s = pos;
+            initial .a = db.pages;
+            while s < ln - 1;
+            a' = si(a, lb + 8 + s, gi(a, lb + 8 + s + 1));
+            s' = s + 1;
+        }.a;
+        p2 = si(si(si(p1, lb + 8 + ln - 1, 0), lb + 1, ln - 1), lb + 6, gi(p1, lb + 6) + LEAF_CW);
+        return wal_append(tab, DbState(pages: p2, wal: db.wal, m: db.m), leaf);
+    };
+    db
+}
+
+local btree_scan(pages: [int], root: int, lo_key: int, hi_key: int) -> (int, int) {
+    r = loop {
+        initial .cur = descend_leaf(pages, root, lo_key);
+        initial .rows = 0;
+        initial .sum = 0;
+        initial .done = false;
+        while cur >= 0 && !done;
+        cb = cur * PAGE_W;
+        cn = gi(pages, cb + 1);
+        lr = loop s {
+            initial .rw = rows;
+            initial .sm = sum;
+            initial .dn = false;
+            while s < cn && !dn;
+            off = gi(pages, cb + 8 + s);
+            k = gi(pages, cb + off);
+            if k > hi_key {
+                dn' = true;
+            } else if k >= lo_key {
+                rw' = rw + 1;
+                sm' = sm + gi(pages, cb + off + 1) + gi(pages, cb + off + 2);
+            };
+        };
+        rows' = lr.rw;
+        sum' = lr.sm;
+        done' = lr.dn;
+        cur' = gi(pages, cb + 3);
+    };
+    (r.rows, r.sum)
+}
+
+local tree_digest(pages: [int], root: int) -> (int, int, int, int) {
+    r = loop {
+        initial .cur = descend_leaf(pages, root, 0);
+        initial .lk = 0;
+        initial .vs = 0;
+        initial .prev = -1;
+        initial .hi = 3421674724;
+        initial .lo = 2216829733;
+        while cur >= 0;
+        cb = cur * PAGE_W;
+        cn = gi(pages, cb + 1);
+        (h1, l1) = fnv_u32(hi, lo, cur);
+        (h2, l2) = fnv_u32(h1, l1, cn);
+        (h3, l3) = fnv_u32(h2, l2, gi(pages, cb + 7));
+        lr = loop s {
+            initial .kc = lk;
+            initial .vsm = vs;
+            initial .pk = prev;
+            initial .dh = h3;
+            initial .dl = l3;
+            while s < cn;
+            off = gi(pages, cb + 8 + s);
+            k = gi(pages, cb + off);
+            v = gi(pages, cb + off + 1);
+            (ha, la) = if k <= pk { fnv_u32(dh, dl, 2989) } else { (dh, dl) };
+            (hb, lb) = fnv_u64(ha, la, k);
+            (hc, lc) = fnv_u64(hb, lb, v);
+            (hd, ld) = fnv_u64(hc, lc, gi(pages, cb + off + 2));
+            (he, le) = fnv_u64(hd, ld, gi(pages, cb + off + 3));
+            (hf, lf) = fnv_u64(he, le, gi(pages, cb + off + LEAF_CW - 1));
+            kc' = kc + 1;
+            vsm' = vsm + v;
+            pk' = k;
+            dh' = hf;
+            dl' = lf;
+        };
+        lk' = lr.kc;
+        vs' = lr.vsm;
+        prev' = lr.pk;
+        hi' = lr.dh;
+        lo' = lr.dl;
+        cur' = gi(pages, cb + 3);
+    };
+    (r.lk, r.vs, r.hi, r.lo)
+}
+
+local wal_replay(tab: [int], wal: [int], nframes: int) -> ([int], int, int, int) {
+    r = loop f {
+        initial .rp = for _i in 0..<64 * PAGE_W { 0 };
+        initial .rt = 0;
+        initial .rep = 0;
+        initial .rej = 0;
+        initial .stop = false;
+        while f < nframes && !stop;
+        fb = f * WAL_FW;
+        if frame_crc(tab, wal, fb) != gi(wal, fb + 3) {
+            rej' = rej + 1;
+            stop' = true;
+        } else {
+            rp' = copy_words(wal, fb + 4, rp, gi(wal, fb) * PAGE_W, PAGE_W);
+            rt' = gi(wal, fb + 2);
+            rep' = rep + 1;
+        };
+    };
+    (r.rp, r.rt, r.rep, r.rej)
+}
+
+local exec_ops(tab: [int], db0: DbState, seed0: int) -> DbState = loop op {
+    initial .db = db0;
+    initial .seed = seed0;
+    initial .ik: [int] = [];
+    while op < 128;
+    s2 = lcg_next(lcg_next(seed));
+    if op < 80 {
+        key = shr(s2, 4) mod 99991 + 1;
+        db' = btree_insert(tab, db, key, shr(s2, 3) mod 50000 + 100);
+        ik' = ik.push(key);
+    } else if op < 104 {
+        db' = btree_insert(tab, db, gi(ik, shr(s2, 5) mod ik.len), shr(s2, 3) mod 50000 + 200);
+    } else if op < 112 {
+        db' = btree_delete(tab, db, gi(ik, shr(s2, 5) mod ik.len));
+    } else if op < 116 {
+        key = shr(s2, 4) mod 99991 + 1;
+        db' = btree_insert(tab, db, key, shr(s2, 3) mod 50000 + 300);
+        ik' = ik.push(key);
+    } else {
+        lo = gi(ik, shr(s2, 5) mod ik.len);
+        (sr, ss) = btree_scan(db.pages, gi(db.m, 0), lo, lo + 18000);
+        m1 = si(si(db.m, 6, gi(db.m, 6) + sr), 7, gi(db.m, 7) + ss);
+        db' = DbState(pages: db.pages, wal: db.wal, m: m1);
+    };
+    seed' = s2;
+}.db;
+
+local run_round(tab: [int], r: int, st: [int]) -> [int] {
+    p0 = init_page(for _i in 0..<64 * PAGE_W { 0 }, 0, 1, -1);
+    w0 = for _i in 0..<256 * WAL_FW { 0 };
+    db0 = wal_append(tab, DbState(pages: p0, wal: w0, m: [0, 1, 0, 0, 0, 0, 0, 0]), 0);
+    dbf = exec_ops(tab, db0, bitAnd(13579111 + r * 2654435761, 2147483647));
+    (lk0, vs0, lh0, ll0) = tree_digest(dbf.pages, gi(dbf.m, 0));
+    wf0 = gi(dbf.m, 3);
+    (wal_fin, wf_cnt) = if wf0 < 256 {
+        fb = wf0 * WAL_FW;
+        wc = si(copy_words(dbf.wal, (wf0 - 1) * WAL_FW, dbf.wal, fb, WAL_FW), fb + 1, gi(dbf.m, 2) + 1);
+        (si(wc, fb + 21, bitXor(gi(wc, fb + 21), 1)), wf0 + 1)
+    } else { (dbf.wal, wf0) };
+    (rec_p, rec_rt, rep, rej) = wal_replay(tab, wal_fin, wf_cnt);
+    (lk1, vs1, lh1, ll1) = tree_digest(rec_p, rec_rt);
+    ok = if lh1 == lh0 && ll1 == ll0 && lk1 == lk0 && vs1 == vs0 { 1 } else { 0 };
+    (h1, l1) = fnv_u32(gi(st, 10), gi(st, 11), ll1);
+    (h2, l2) = fnv_u32(h1, l1, lh1);
+    (h3, l3) = fnv_u64(h2, l2, lk1);
+    (h4, l4) = fnv_u64(h3, l3, vs1);
+    (h5, l5) = fnv_u64(h4, l4, gi(dbf.m, 7));
+    (h6, l6) = fnv_u32(h5, l5, gi(dbf.m, 4));
+    (h7, l7) = fnv_u32(h6, l6, rep);
+    m = dbf.m;
+    d = [128, wf_cnt, rep, rej, gi(m, 4), gi(m, 5), lk1, gi(m, 6), gi(m, 7), ok];
+    for i in 0..<12 { if i < 10 { gi(st, i) + gi(d, i) } else if i == 10 { h7 } else { l7 } }
+}
+
+main(m: MainArgs) -> int {
+    scale = if m.args.len > 1 { parse_pos_int(m.args[1], 1) } else { 1 };
+    tab = build_crc_tab();
+    st = loop r {
+        initial .acc = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3421674724, 2216829733];
+        while r < scale;
+        acc' = run_round(tab, r, acc);
+    }.acc;
+    hex = u32_hex(gi(st, 10)) ++ u32_hex(gi(st, 11));
+    m.stdout <- "sqlite_wal_btree scale=${scale} rounds=${scale} ops=${gi(st, 0)} page_bytes=4096\n"
+        ++ "wal frames=${gi(st, 1)} replayed=${gi(st, 2)} corrupt_rej=${gi(st, 3)}"
+        ++ " splits=${gi(st, 4)} compactions=${gi(st, 5)} recovery_ok=${gi(st, 9)}/${scale}\n"
+        ++ "result live_keys=${gi(st, 6)} scan_rows=${gi(st, 7)} scan_sum=${gi(st, 8)} fnv64=${hex}\n";
+    0
+}
