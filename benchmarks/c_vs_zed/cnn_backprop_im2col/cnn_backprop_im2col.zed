@@ -1,0 +1,485 @@
+//! Multi-Channel 2D CNN (`im2col` + GEMM + ReLU + GAP + Softmax) Train/Infer Benchmark (`PortCaps = []`).
+//!
+//! Architecture: `Input(3x8x8) -> im2col(27x36) + GEMM Conv2D(3->6, 3x3) + ReLU`
+//! `-> im2col(54x16) + GEMM Conv2D(6->8, 3x3) + ReLU -> GlobalAvgPool(8) -> Linear(8->4) -> Softmax CE`.
+//! Exact analytical backward pass via GEMM (`dW`, `dcol`) + `col2im` + SGD momentum (`lr=0.08`, `m=0.85`).
+
+local BATCH_SIZE: int = 16;
+
+local N_PARAMS: int = 644;
+
+local WS_SZ: int = 3624;
+
+local LN2: f64 = 0.693147180559945309417232121458176568;
+
+local INV_LN2: f64 = 1.442695040888963407359924681001892137;
+
+/// Split-32 unsigned 64-bit FNV-1a state (overflow-free in signed 64-bit `int`).
+struct U64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// Synthetic 3-channel 8x8 pattern dataset (`16 * 192` floats and `16` class labels).
+struct Dataset { imgs: [f64] = [], labels: [int] = [] }
+
+local gf(a: [f64], i: int) -> f64 = a[i] else #outOfBounds -> @sentinel 0.0;
+
+local sf(a: [f64], i: int, v: f64) -> [f64] = a.set(i, v) else #outOfBounds -> [];
+
+local gi(a: [int], i: int) -> int = a[i] else #outOfBounds -> @sentinel 0;
+
+local f64_to_int(x: f64) -> int = int(x) else #notFinite -> @sentinel 0;
+
+local quant_round(x: f64, sc: f64) -> int = f64_to_int(
+    if x * sc >= 0.0 { x * sc + 0.5 } else { x * sc - 0.5 },
+);
+
+local lcg_next(s: int) -> int = bitAnd(bitAnd(s, 2147483647) * 1103515245 + 12345, 2147483647);
+
+local fnv_u32(h0: U64, v: int) -> U64 = loop k {
+    initial .h = h0;
+    while k < 4;
+    xlo = bitXor(h.lo, bitAnd(shr(v, k * 8), 255));
+    plo = xlo * 435;
+    nhi = bitAnd(h.hi * 435 + bitAnd(xlo, 16777215) * 256 + shr(plo, 32), 4294967295);
+    h' = U64(hi: nhi, lo: bitAnd(plo, 4294967295));
+}.h;
+
+local fnv_f64(h: U64, x: f64) -> U64 {
+    (whi, wlo) = if x == 0.0 { (0, 0) } else {
+        rg = loop {
+            initial .m = if x < 0.0 { 0.0 - x } else { x };
+            initial .e = 1023;
+            while m >= 2.0 && e < 2046 || m > 0.0 && m < 1.0 && e > 0;
+            up = m >= 2.0;
+            m' = if up { m * 0.5 } else { m * 2.0 };
+            e' = if up { e + 1 } else { e - 1 };
+        };
+        t = if rg.e > 0 { rg.m - 1.0 } else { rg.m * 0.5 } * 1048576.0;
+        (mhi, sb) = (bitAnd(f64_to_int(t), 1048575), if x < 0.0 { 2147483648 } else { 0 });
+        (sb + rg.e * 1048576 + mhi, bitAnd(f64_to_int((t - f64(mhi)) * 4294967296.0), 4294967295))
+    };
+    fnv_u32(fnv_u32(h, wlo), whi)
+}
+
+local fnv_arr(a: [f64], len: int) -> U64 = loop i {
+    initial .h = U64();
+    while i < len;
+    h' = fnv_f64(h, gf(a, i));
+}.h;
+
+local fnv_hex(h: U64) -> Utf8String = for k in 0..<16 {
+    d = bitAnd(shr(if k < 8 { h.hi } else { h.lo }, (7 - k mod 8) * 4), 15);
+    "0123456789abcdef".slice(d, d + 1)
+}.concat("");
+
+local poly_exp(x: f64) -> f64 = if x < -40.0 { 0.0 } else {
+    sc = x * INV_LN2;
+    k = f64_to_int(if sc >= 0.0 { sc + 0.5 } else { sc - 0.5 });
+    r = x - f64(k) * LN2;
+    p3 = 1.0 + r * (1.0 / 6.0) * (1.0 + r * (1.0 / 7.0) * (1.0 + r * (1.0 / 8.0) * (1.0 + r * (1.0 / 9.0))));
+    p6 = 1.0 + r * (1.0 / 3.0) * (1.0 + r * (1.0 / 4.0) * (1.0 + r * (1.0 / 5.0) * p3));
+    p8 = 1.0 + r * (1.0 + r * 0.5 * p6);
+    n = if k < 0 { 0 - k } else { k };
+    f = if k < 0 { 0.5 } else { 2.0 };
+    loop i {
+        initial .p = p8;
+        while i < n;
+        p' = p * f;
+    }.p
+};
+
+local poly_log(x: f64) -> f64 {
+    rg = loop {
+        initial .m = if x < 1.0e-15 { 1.0e-15 } else { x };
+        initial .e = 0;
+        while m < 0.707106781186547524400844362104849039 || m > 1.414213562373095048801688724209698079;
+        lo = m < 0.707106781186547524400844362104849039;
+        m' = if lo { m * 2.0 } else { m * 0.5 };
+        e' = if lo { e - 1 } else { e + 1 };
+    };
+    t = (rg.m - 1.0) / (rg.m + 1.0);
+    u = t * t;
+    s2 = 1.0 / 7.0 + u * (1.0 / 9.0 + u * (1.0 / 11.0));
+    s5 = 1.0 + u * (1.0 / 3.0 + u * (1.0 / 5.0 + u * s2));
+    f64(rg.e) * LN2 + 2.0 * t * s5
+}
+
+local synth_pixel(cls: int, var: int, c: int, y: int, x: int) -> f64 {
+    base = if cls == 0 {
+        if c == 0 { if bitAnd(y + var, 1) == 0 { 0.90 } else { 0.10 } } else if c == 1 {
+            0.15 + f64(y) * 0.08
+        } else { 0.10 }
+    } else if cls == 1 {
+        if c == 1 { if bitAnd(x + var, 1) == 0 { 0.90 } else { 0.10 } } else if c == 2 {
+            0.15 + f64(x) * 0.08
+        } else { 0.10 }
+    } else if cls == 2 {
+        (d1, d2) = (x - y, x + y - 7);
+        on_diag = d1 >= -1 && d1 <= 1 || d2 >= -1 && d2 <= 1;
+        if c == 2 { if on_diag { 0.92 } else { 0.08 } } else if c == 0 {
+            if x >= 2 && x <= 5 && y >= 2 && y <= 5 { 0.65 } else { 0.10 }
+        } else { 0.12 }
+    } else {
+        (dy, dx) = (2 * y - 7, 2 * x - 7);
+        r2 = dy * dy + dx * dx;
+        if c == 0 || c == 1 { if r2 >= 10 && r2 <= 34 { 0.85 } else { 0.10 } } else if bitAnd(x + y + var, 1)
+            == 0 { 0.70 } else { 0.15 }
+    };
+    base + f64(bitAnd(y * 11 + x * 17 + c * 23 + cls * 7 + var * 5, 15)) * 0.008
+}
+
+local build_dataset() -> Dataset {
+    imgs = for idx in 0..<BATCH_SIZE * 192 {
+        (s, rem) = (idx / 192, idx mod 192);
+        (c, pix) = (rem / 64, rem mod 64);
+        synth_pixel(s mod 4, s / 4, c, pix / 8, pix mod 8)
+    };
+    Dataset(imgs:, labels: for s in 0..<BATCH_SIZE { s mod 4 })
+}
+
+local fill_rand(p0: [f64], off: int, count: int, scale: f64, seed0: int) -> ([f64], int) {
+    r = loop i {
+        initial .p = p0;
+        initial .seed = seed0;
+        while i < count;
+        ns = lcg_next(seed);
+        p' = sf(p, off + i, (f64(bitAnd(ns, 65535)) / 32768.0 - 1.0) * scale);
+        seed' = ns;
+    };
+    (r.p, r.seed)
+}
+
+local init_params() -> [f64] {
+    p0 = for k in 0..<N_PARAMS { if k >= 162 && k < 168 || k >= 600 && k < 608 { 0.05 } else { 0.0 } };
+    (p1, s1) = fill_rand(p0, 0, 162, 0.24, 246813);
+    (p2, s2) = fill_rand(p1, 168, 432, 0.18, s1);
+    (p3, _s3) = fill_rand(p2, 608, 32, 0.25, s2);
+    p3
+}
+
+local im2col_ext(src: [f64], src_off: int, in_c: int, ih: int, iw: int, ws0: [f64], dst: int) -> [f64] {
+    (ow, p_sz, hw) = (iw - 2, (ih - 2) * (iw - 2), ih * iw);
+    loop idx {
+        initial .ws = ws0;
+        while idx < in_c * 9 * p_sz;
+        (k_idx, p_idx) = (idx / p_sz, idx mod p_sz);
+        (c, kr) = (k_idx / 9, k_idx mod 9);
+        ws' = sf(
+            ws,
+            dst + idx,
+            gf(src, src_off + c * hw + (p_idx / ow + kr / 3) * iw + p_idx mod ow + kr mod 3),
+        );
+    }.ws
+}
+
+local im2col_ws(ws0: [f64], src_off: int, in_c: int, ih: int, iw: int, dst: int) -> [f64] {
+    (ow, p_sz, hw) = (iw - 2, (ih - 2) * (iw - 2), ih * iw);
+    loop idx {
+        initial .ws = ws0;
+        while idx < in_c * 9 * p_sz;
+        (k_idx, p_idx) = (idx / p_sz, idx mod p_sz);
+        (c, kr) = (k_idx / 9, k_idx mod 9);
+        ws' = sf(
+            ws,
+            dst + idx,
+            gf(ws, src_off + c * hw + (p_idx / ow + kr / 3) * iw + p_idx mod ow + kr mod 3),
+        );
+    }.ws
+}
+
+local col2im_ws(ws0: [f64], dcol_off: int, in_c: int, ih: int, iw: int, dst_off: int) -> [f64] {
+    (ow, p_sz, hw) = (iw - 2, (ih - 2) * (iw - 2), ih * iw);
+    z = loop i {
+        initial .ws = ws0;
+        while i < in_c * hw;
+        ws' = sf(ws, dst_off + i, 0.0);
+    }.ws;
+    loop idx {
+        initial .ws = z;
+        while idx < in_c * 9 * p_sz;
+        (k_idx, p_idx) = (idx / p_sz, idx mod p_sz);
+        (c, kr) = (k_idx / 9, k_idx mod 9);
+        dst = dst_off + c * hw + (p_idx / ow + kr / 3) * iw + p_idx mod ow + kr mod 3;
+        ws' = sf(ws, dst, gf(ws, dst) + gf(ws, dcol_off + idx));
+    }.ws
+}
+
+local gemm_bias_relu(
+    p: [f64],
+    w_off: int,
+    b_off: int,
+    ws0: [f64],
+    col_off: int,
+    out_off: int,
+    m: int,
+    kd: int,
+    n: int,
+) -> [f64] = loop idx {
+    initial .ws = ws0;
+    while idx < m * n;
+    (i, j) = (idx / n, idx mod n);
+    w_row = w_off + i * kd;
+    sum = loop k {
+        initial .acc = gf(p, b_off + i);
+        while k < kd;
+        acc' = acc + gf(p, w_row + k) * gf(ws, col_off + k * n + j);
+    }.acc;
+    ws' = sf(ws, out_off + idx, if sum > 0.0 { sum } else { 0.0 });
+}.ws;
+
+local gap_fwd(ws0: [f64]) -> [f64] = loop c {
+    initial .ws = ws0;
+    while c < 8;
+    off = 2052 + c * 16;
+    s = loop p {
+        initial .acc = 0.0;
+        while p < 16;
+        acc' = acc + gf(ws, off + p);
+    }.acc;
+    ws' = sf(ws, 2180 + c, s * 0.0625);
+}.ws;
+
+local linear_softmax_fwd(ws0: [f64], p: [f64], label: int) -> ([f64], f64, int) {
+    lg = loop c {
+        initial .logits = for _k in 0..<4 { 0.0 };
+        initial .max_l = -1.0e30;
+        initial .pred = 0;
+        while c < 4;
+        wrow = 608 + c * 8;
+        sum = loop j {
+            initial .acc = gf(p, 640 + c);
+            while j < 8;
+            acc' = acc + gf(p, wrow + j) * gf(ws0, 2180 + j);
+        }.acc;
+        logits' = sf(logits, c, sum);
+        pred' = if sum > max_l { c } else { pred };
+        max_l' = if sum > max_l { sum } else { max_l };
+    };
+    ex = loop c {
+        initial .exps = for _k in 0..<4 { 0.0 };
+        initial .sum_e = 0.0;
+        while c < 4;
+        e = poly_exp(gf(lg.logits, c) - lg.max_l);
+        exps' = sf(exps, c, e);
+        sum_e' = sum_e + e;
+    };
+    loss = 0.0 - poly_log(gf(ex.exps, label) / ex.sum_e);
+    ws1 = loop c {
+        initial .ws = ws0;
+        while c < 4;
+        prob = gf(ex.exps, c) / ex.sum_e;
+        ws' = sf(ws, 2188 + c, (prob - if c == label { 1.0 } else { 0.0 }) * 0.0625);
+    }.ws;
+    (ws1, loss, if lg.pred == label { 1 } else { 0 })
+}
+
+local linear_bwd(ws0: [f64], p: [f64], grads0: [f64]) -> ([f64], [f64]) {
+    wsz = loop j {
+        initial .ws = ws0;
+        while j < 8;
+        ws' = sf(ws, 2192 + j, 0.0);
+    }.ws;
+    r = loop c {
+        initial .g = grads0;
+        initial .ws = wsz;
+        while c < 4;
+        gz = gf(ws, 2188 + c);
+        g0 = sf(g, 640 + c, gf(g, 640 + c) + gz);
+        wrow = 608 + c * 8;
+        r1 = loop j {
+            initial .g1 = g0;
+            initial .w1 = ws;
+            while j < 8;
+            g1' = sf(g1, wrow + j, gf(g1, wrow + j) + gz * gf(w1, 2180 + j));
+            w1' = sf(w1, 2192 + j, gf(w1, 2192 + j) + gz * gf(p, wrow + j));
+        };
+        g' = r1.g1;
+        ws' = r1.w1;
+    };
+    (r.g, r.ws)
+}
+
+local gap_relu_bwd(ws0: [f64]) -> [f64] = loop idx {
+    initial .ws = ws0;
+    while idx < 128;
+    v = gf(ws, 2192 + idx / 16) * 0.0625;
+    ws' = sf(ws, 2200 + idx, if gf(ws, 2052 + idx) > 0.0 { v } else { 0.0 });
+}.ws;
+
+local gemm_bwd_wb(
+    ws: [f64],
+    dz_off: int,
+    col_off: int,
+    m: int,
+    kd: int,
+    n: int,
+    w_off: int,
+    b_off: int,
+    grads0: [f64],
+) -> [f64] {
+    gb = loop i {
+        initial .g = grads0;
+        while i < m;
+        b_acc = loop j {
+            initial .acc = gf(g, b_off + i);
+            while j < n;
+            acc' = acc + gf(ws, dz_off + i * n + j);
+        }.acc;
+        g' = sf(g, b_off + i, b_acc);
+    }.g;
+    loop idx {
+        initial .g = gb;
+        while idx < m * kd;
+        (i, k) = (idx / kd, idx mod kd);
+        (dz_row, c_row) = (dz_off + i * n, col_off + k * n);
+        acc = loop j {
+            initial .a = gf(g, w_off + idx);
+            while j < n;
+            a' = a + gf(ws, dz_row + j) * gf(ws, c_row + j);
+        }.a;
+        g' = sf(g, w_off + idx, acc);
+    }.g
+}
+
+local gemm_bwd_col(
+    p: [f64],
+    w_off: int,
+    ws0: [f64],
+    dz_off: int,
+    out_off: int,
+    m: int,
+    kd: int,
+    n: int,
+) -> [f64] = loop idx {
+    initial .ws = ws0;
+    while idx < kd * n;
+    (k, j) = (idx / n, idx mod n);
+    sum = loop i {
+        initial .acc = 0.0;
+        while i < m;
+        acc' = acc + gf(p, w_off + i * kd + k) * gf(ws, dz_off + i * n + j);
+    }.acc;
+    ws' = sf(ws, out_off + idx, sum);
+}.ws;
+
+local relu_mask_bwd(ws0: [f64], da_off: int, a_off: int, dz_off: int, len: int) -> [f64] = loop i {
+    initial .ws = ws0;
+    while i < len;
+    ws' = sf(ws, dz_off + i, if gf(ws, a_off + i) > 0.0 { gf(ws, da_off + i) } else { 0.0 });
+}.ws;
+
+local sgd_momentum_step(p0: [f64], v0: [f64], g: [f64]) -> ([f64], [f64]) {
+    r = loop i {
+        initial .p = p0;
+        initial .v = v0;
+        while i < N_PARAMS;
+        vn = 0.85 * gf(v, i) + gf(g, i);
+        v' = sf(v, i, vn);
+        p' = sf(p, i, gf(p, i) - 0.08 * vn);
+    };
+    (r.p, r.v)
+}
+
+local fwd_sample(ds: Dataset, s: int, p: [f64], ws0: [f64]) -> ([f64], f64, int) {
+    w1 = im2col_ext(ds.imgs, s * 192, 3, 8, 8, ws0, 0);
+    w2 = gemm_bias_relu(p, 0, 162, w1, 0, 972, 6, 27, 36);
+    w3 = im2col_ws(w2, 972, 6, 6, 6, 1188);
+    w4 = gemm_bias_relu(p, 168, 600, w3, 1188, 2052, 8, 54, 16);
+    linear_softmax_fwd(gap_fwd(w4), p, gi(ds.labels, s))
+}
+
+local run_batch(ds: Dataset, p: [f64], g0: [f64], ws0: [f64]) -> ([f64], [f64], f64) {
+    gz = loop i {
+        initial .g = g0;
+        while i < N_PARAMS;
+        g' = sf(g, i, 0.0);
+    }.g;
+    r = loop s {
+        initial .g = gz;
+        initial .ws = ws0;
+        initial .loss_sum = 0.0;
+        while s < BATCH_SIZE;
+        (w1, sloss, _corr) = fwd_sample(ds, s, p, ws);
+        (g1, w2) = linear_bwd(w1, p, g);
+        w3 = gap_relu_bwd(w2);
+        g2 = gemm_bwd_wb(w3, 2200, 1188, 8, 54, 16, 168, 600, g1);
+        w4 = gemm_bwd_col(p, 168, w3, 2200, 2328, 8, 54, 16);
+        w5 = col2im_ws(w4, 2328, 6, 6, 6, 3192);
+        w6 = relu_mask_bwd(w5, 3192, 972, 3408, 216);
+        g' = gemm_bwd_wb(w6, 3408, 0, 6, 27, 36, 0, 162, g2);
+        ws' = w6;
+        loss_sum' = loss_sum + sloss;
+    };
+    (r.g, r.ws, r.loss_sum / f64(BATCH_SIZE))
+}
+
+local run_infer(ds: Dataset, p: [f64], ws0: [f64]) -> (f64, int) {
+    r = loop s {
+        initial .ws = ws0;
+        initial .loss_sum = 0.0;
+        initial .correct = 0;
+        while s < BATCH_SIZE;
+        (w1, sloss, corr) = fwd_sample(ds, s, p, ws);
+        ws' = w1;
+        loss_sum' = loss_sum + sloss;
+        correct' = correct + corr;
+    };
+    (r.loss_sum / f64(BATCH_SIZE), r.correct * 100 / BATCH_SIZE)
+}
+
+local parse_pos_int(s: Utf8String, def_val: int) -> int {
+    bs = s.bytes();
+    r = loop i {
+        initial .acc = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bs[i];
+        d = b >= 48 && b <= 57 && acc <= 1000000;
+        acc' = if d { acc * 10 + (b - 48) } else { acc };
+        ok' = d;
+    };
+    if r.ok && r.acc > 0 { r.acc } else { def_val }
+}
+
+local run_bench(scale: int) -> Utf8String {
+    (steps, mid_step, ds) = (scale * 16, scale * 8, build_dataset());
+    st = loop step {
+        initial .p = init_params();
+        initial .v = for _i in 0..<N_PARAMS { 0.0 };
+        initial .g = for _i in 0..<N_PARAMS { 0.0 };
+        initial .ws = for _i in 0..<WS_SZ { 0.0 };
+        initial .init_loss = 0.0;
+        initial .mid_loss = 0.0;
+        initial .final_loss = 0.0;
+        initial .lhash = U64();
+        while step < steps;
+        (g1, ws1, bloss) = run_batch(ds, p, g, ws);
+        (p1, v1) = sgd_momentum_step(p, v, g1);
+        p' = p1;
+        v' = v1;
+        g' = g1;
+        ws' = ws1;
+        init_loss' = if step == 0 { bloss } else { init_loss };
+        mid_loss' = if step == mid_step { bloss } else { mid_loss };
+        final_loss' = bloss;
+        lhash' = fnv_f64(lhash, bloss);
+    };
+    (infer_loss, infer_acc_pct) = run_infer(ds, st.p, st.ws);
+    wh = fnv_f64(fnv_arr(st.p, N_PARAMS), infer_loss);
+    gh = fnv_arr(st.g, N_PARAMS);
+    "cnn_backprop_im2col scale=${scale} steps=${steps} batch=${BATCH_SIZE} in=3x8x8"
+        ++ " c1=6 c2=8 classes=4 params=${N_PARAMS}\n"
+        ++ "trajectory init_loss_e6=${quant_round(st.init_loss, 1.0e6)}"
+        ++ " mid_loss_e6=${quant_round(st.mid_loss, 1.0e6)}"
+        ++ " final_loss_e6=${quant_round(st.final_loss, 1.0e6)}"
+        ++ " infer_loss_e6=${quant_round(infer_loss, 1.0e6)}"
+        ++ " infer_acc_pct=${infer_acc_pct}\n"
+        ++ "checksum loss_fnv64=${fnv_hex(st.lhash)}"
+        ++ " w_fnv64=${fnv_hex(wh)} g_fnv64=${fnv_hex(gh)}\n"
+}
+
+/// CLI entrypoint for the 2-layer 2D CNN (`im2col` + GEMM + ReLU + GAP + Softmax) benchmark.
+main(m: MainArgs) -> int {
+    scale = if m.args.len > 1 { parse_pos_int(m.args[1], 1) } else { 1 };
+    m.stdout <- run_bench(scale);
+    0
+}
