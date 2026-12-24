@@ -613,12 +613,13 @@ matches_only_filters() {
     return 1
 }
 
-# Layout A: subdirectories under BENCH_DIR
+# Layout A: subdirectories under BENCH_DIR (either single `<dir>/<dir>.{c,zed}`
+# or category subdirs like `algorithms/`, `nn_train/`, `systems/` containing
+# multiple paired `<name>.c` + `<name>.zed` + `<name>.conf` files).
 while IFS= read -r entry; do
     [[ -d "$entry" ]] || continue
     bname="$(basename "$entry")"
     [[ "$bname" == .* ]] && continue
-    matches_only_filters "$bname" || continue
 
     c_src=""
     for cand in "$entry/${bname}.c" "$entry/c/main.c" "$entry/main.c"; do
@@ -629,6 +630,7 @@ while IFS= read -r entry; do
         if [[ -f "$cand" ]]; then zed_src="$cand"; break; fi
     done
     if [[ -n "$c_src" && -n "$zed_src" ]]; then
+        matches_only_filters "$bname" || continue
         conf=""
         for cand in "$entry/scale.conf" "$entry/bench.conf" "$entry/${bname}.conf"; do
             if [[ -f "$cand" ]]; then conf="$cand"; break; fi
@@ -637,6 +639,23 @@ while IFS= read -r entry; do
         BENCH_C_SRCS+=("$c_src")
         BENCH_ZED_SRCS+=("$zed_src")
         BENCH_CONFS+=("$conf")
+    else
+        while IFS= read -r c_file; do
+            [[ -f "$c_file" ]] || continue
+            stem="$(basename "$c_file" .c)"
+            [[ "$stem" == .* || "$stem" == "zed_entry" ]] && continue
+            z_file="$entry/${stem}.zed"
+            [[ -f "$z_file" ]] || continue
+            matches_only_filters "$stem" || matches_only_filters "${bname}/${stem}" || continue
+            conf=""
+            for cand in "$entry/${stem}.conf" "$entry/scale.conf" "$entry/bench.conf"; do
+                if [[ -f "$cand" ]]; then conf="$cand"; break; fi
+            done
+            BENCH_NAMES+=("$stem")
+            BENCH_C_SRCS+=("$c_file")
+            BENCH_ZED_SRCS+=("$z_file")
+            BENCH_CONFS+=("$conf")
+        done < <(find "$entry" -mindepth 1 -maxdepth 1 -type f -name '*.c' | sort)
     fi
 done < <(find "$BENCH_DIR" -mindepth 1 -maxdepth 1 -type d | sort)
 
