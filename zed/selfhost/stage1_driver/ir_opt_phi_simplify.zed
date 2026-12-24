@@ -1,0 +1,445 @@
+//! Wave O5 fail-closed Low-ZIR phi-web simplification pass (`PortCaps = []`).
+//!
+//! Pure, fail-closed transformation over SSA Low-ZIR (`IrFunc`):
+//! - Skips `@cryptosafe` functions verbatim (preserving constant-time code).
+//! - Collapses loop-invariant / self-referential `IR_BLOCK_PARAM`s receiving only `{p, v}` where `v` strictly
+//!   dominates the defining block `H` and matches `p`'s value type.
+//! - Deduplicates same-block `IR_BLOCK_PARAM`s with identical value type (`TY_I64`/`TY_F64`) and identical
+//!   incoming source vregs across every predecessor `IR_JMP` edge targeting `B`.
+//! - Prunes unused `IR_BLOCK_PARAM`s with zero live uses (ignoring self-referential back-edge copies) to a
+//!   fixed point, and validates every rewritten function via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_validate};
+
+/// Maximum outer fixed-point rounds for cascading phi collapse, dedup, and pruning.
+local MAX_ROUNDS = 4;
+
+/// Summary counters returned by [optimize_phi_simplify_fn] and [optimize_phi_simplify_workspace].
+///
+/// ## Fields
+/// - [invariant_phis_collapsed]: Loop-invariant / self-referential `IR_BLOCK_PARAM`s collapsed to `v`.
+/// - [dup_phis_deduped]: Duplicate same-block `IR_BLOCK_PARAM`s merged into an earlier equivalent param.
+/// - [unused_phis_pruned]: Unused `IR_BLOCK_PARAM`s (ignoring self-edges) removed cleanly.
+/// - [fns_skipped_cryptosafe]: Number of `@cryptosafe` functions left untouched verbatim.
+struct PhiSimpStats {
+    invariant_phis_collapsed: int,
+    dup_phis_deduped: int,
+    unused_phis_pruned: int,
+    fns_skipped_cryptosafe: int,
+}
+
+/// Returns a zeroed [PhiSimpStats] record.
+phi_simp_stats_zero() -> PhiSimpStats = PhiSimpStats(
+    invariant_phis_collapsed: 0,
+    dup_phis_deduped: 0,
+    unused_phis_pruned: 0,
+    fns_skipped_cryptosafe: 0,
+);
+
+local add_stats(a: PhiSimpStats, b: PhiSimpStats) -> PhiSimpStats = PhiSimpStats(
+    invariant_phis_collapsed: a.invariant_phis_collapsed + b.invariant_phis_collapsed,
+    dup_phis_deduped: a.dup_phis_deduped + b.dup_phis_deduped,
+    unused_phis_pruned: a.unused_phis_pruned + b.unused_phis_pruned,
+    fns_skipped_cryptosafe: a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+);
+
+local bump_u(u: [int], v: int, n: int) -> [int] = if v >= 0 && v < n then si(u, v, gi(u, v, 0) + 1) else u;
+
+local resolve_chain(tab: [int], start: int, lim: int) -> int = loop step {
+    initial .cur = start;
+    while step < lim && cur >= 0 && gi(tab, cur, -1) >= 0;
+    nxt = gi(tab, cur, -1);
+    cur' = if nxt == start || nxt == cur then cur else nxt;
+}.cur;
+
+local collect_phi_jmps(f: IrFunc) -> [int] {
+    nb = f.num_blocks;
+    loop b {
+        initial .out: [int] = [];
+        while b < nb;
+        bl = gi(f.block_len, b, 0);
+        t = gi(f.block_start, b, 0) + bl - 1;
+        if bl > 0 && gi(f.ops, t, -1) == IR[#jmp] && gi(f.a2, t, 0) > 0 {
+            out' = out.push(t);
+        };
+    }.out
+}
+
+local push_inst(f: IrFunc, dead: [int], vm: [int], acc: IrFunc, idx: int) -> IrFunc {
+    (op, u0, u1, u2) = (gi(f.ops, idx, 0), gi(f.a0, idx, 0), gi(f.a1, idx, 0), gi(f.a2, idx, 0));
+    a0m = if ir_uses_a0(op) then gi(vm, u0, -1) else u0;
+    (ca, pd, ps, n0, n1, n2) = if op == IR[#jmp] {
+        base = acc.phi_dsts.len;
+        pr = loop k {
+            initial .ds = acc.phi_dsts;
+            initial .ss = acc.phi_srcs;
+            while k < u2;
+            (d, s) = (gi(f.phi_dsts, u1 + k, -1), gi(f.phi_srcs, u1 + k, -1));
+            if d >= 0 && gi(dead, d, 0) == 0 {
+                (ds', ss') = (ds.push(gi(vm, d, -1)), ss.push(gi(vm, s, -1)));
+            };
+        };
+        pl = pr.ds.len - base;
+        (acc.call_args, pr.ds, pr.ss, u0, if pl > 0 then base else 0, pl)
+    } else if op == IR[#br_if] {
+        (acc.call_args, acc.phi_dsts, acc.phi_srcs, a0m, u1, u2)
+    } else if ir_uses_call_args(op) {
+        base = acc.call_args.len;
+        ca2 = loop k {
+            initial .c = acc.call_args;
+            while k < u2;
+            c' = c.push(gi(vm, gi(f.call_args, u1 + k, -1), -1));
+        }.c;
+        (ca2, acc.phi_dsts, acc.phi_srcs, a0m, if u2 > 0 then base else 0, u2)
+    } else {
+        (
+            acc.call_args,
+            acc.phi_dsts,
+            acc.phi_srcs,
+            a0m,
+            if ir_uses_a1(op) then gi(vm, u1, -1) else u1,
+            if ir_uses_a2(op) then gi(vm, u2, -1) else u2,
+        )
+    };
+    acc with {
+        ops = acc.ops.push(op),
+        types = acc.types.push(gi(f.types, idx, 0)),
+        a0 = acc.a0.push(n0),
+        a1 = acc.a1.push(n1),
+        a2 = acc.a2.push(n2),
+        imm = acc.imm.push(gi(f.imm, idx, 0)),
+        secret = acc.secret.push(gi(f.secret, idx, 0)),
+        call_args = ca,
+        phi_dsts = pd,
+        phi_srcs = ps,
+    }
+}
+
+local build_vmap(n: int, dead: [int], alias: [int]) -> [int] {
+    p = loop i {
+        initial .vm = fill_ints(n, -1);
+        initial .nv = 0;
+        while i < n;
+        if gi(dead, i, 0) == 0 {
+            (vm', nv') = (si(vm, i, nv), nv + 1);
+        };
+    };
+    loop i {
+        initial .v = p.vm;
+        while i < n;
+        if gi(alias, i, -1) >= 0 {
+            root = resolve_chain(alias, i, n + 1);
+            v' = si(v, i, if root >= 0 then gi(p.vm, root, -1) else -1);
+        };
+    }.v
+}
+
+local rebuild_ir(f: IrFunc, dead: [int], alias: [int]) -> IrFunc {
+    (n, nb) = (f.ops.len, f.num_blocks);
+    vmap = build_vmap(n, dead, alias);
+    empty = f with {
+        num_blocks = 0,
+        block_start = [],
+        block_len = [],
+        ops = [],
+        types = [],
+        a0 = [],
+        a1 = [],
+        a2 = [],
+        imm = [],
+        secret = [],
+        call_args = [],
+        phi_dsts = [],
+        phi_srcs = [],
+    };
+    loop b {
+        initial .acc = empty;
+        while b < nb;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        acc2 = loop k {
+            initial .ia = acc;
+            while k < bl;
+            if gi(dead, bs + k, 0) == 0 {
+                ia' = push_inst(f, dead, vmap, ia, bs + k);
+            };
+        }.ia;
+        nl = acc2.ops.len - ns;
+        acc' = acc2 with {
+            num_blocks = acc2.num_blocks + 1,
+            block_start = acc2.block_start.push(ns),
+            block_len = acc2.block_len.push(nl),
+        };
+    }.acc
+}
+
+local collapse_invariant_phis(f: IrFunc) -> (IrFunc, int) {
+    (n, jmps) = (f.ops.len, collect_phi_jmps(f));
+    if jmps.len == 0 { (f, 0) } else {
+        match ir_build_block_map(f) {
+            #invalidIr -> (f, 0),
+            vblk -> match ir_build_dom_tree(f) {
+                #invalidIr -> (f, 0),
+                dom -> {
+                    scan = loop e {
+                        initial .uniq = fill_ints(n, -1);
+                        initial .seen = fill_ints(n, 0);
+                        initial .bad = fill_ints(n, 0);
+                        while e < jmps.len;
+                        t = gi(jmps, e, -1);
+                        (ps, pl) = (gi(f.a1, t, 0), gi(f.a2, t, 0));
+                        inner = loop k {
+                            initial .u = uniq;
+                            initial .sn = seen;
+                            initial .bd = bad;
+                            while k < pl;
+                            (d, s) = (gi(f.phi_dsts, ps + k, -1), gi(f.phi_srcs, ps + k, -1));
+                            if d >= 0 && d < n {
+                                sn' = si(sn, d, 1);
+                                if s != d {
+                                    cur = gi(u, d, -1);
+                                    if cur == -1 {
+                                        u' = si(u, d, s);
+                                    } else if cur != s {
+                                        bd' = si(bd, d, 1);
+                                    };
+                                };
+                            };
+                        };
+                        (uniq', seen', bad') = (inner.u, inner.sn, inner.bd);
+                    };
+                    st = loop i {
+                        initial .dd = fill_ints(n, 0);
+                        initial .al = fill_ints(n, -1);
+                        initial .cnt = 0;
+                        while i < n;
+                        if gi(f.ops, i, -1) == IR[#block_param]
+                            && gi(scan.seen, i, 0) == 1
+                            && gi(scan.bad, i, 0) == 0 {
+                            (v, hb) = (gi(scan.uniq, i, -1), gi(vblk, i, -1));
+                            vb = if v >= 0 && v < n then gi(vblk, v, -1) else -1;
+                            if v >= 0
+                                && v < i
+                                && hb > 0
+                                && vb >= 0
+                                && vb != hb
+                                && ir_dom_dominates(dom, vb, hb)
+                                && gi(f.types, v, -1) == gi(f.types, i, -1) {
+                                (dd', al', cnt') = (si(dd, i, 1), si(al, i, v), cnt + 1);
+                            };
+                        };
+                    };
+                    if st.cnt == 0 then (f, 0) else (rebuild_ir(f, st.dd, st.al), st.cnt)
+                },
+            },
+        }
+    }
+}
+
+local block_param_count(f: IrFunc, bs: int, bl: int) -> int = loop k {
+    initial .c = 0;
+    while k < bl && gi(f.ops, bs + k, -1) == IR[#block_param];
+    c' = c + 1;
+}.c;
+
+local same_edge_srcs(srcs: [int], ne: int, m: int, lp1: int, lp2: int) -> bool = loop e {
+    initial .eq = true;
+    while e < ne && eq;
+    if gi(srcs, e * m + lp1, -1) != gi(srcs, e * m + lp2, -2) {
+        eq' = false;
+    };
+}.eq;
+
+local dedup_block_pair_scan(f: IrFunc, bs: int, m: int, ne: int, srcs: [int], dd0: [int], al0: [int]) -> (
+    [int],
+    [int],
+    int,
+) {
+    st = loop lp2 {
+        initial .dd = dd0;
+        initial .al = al0;
+        initial .cnt = 0;
+        while lp2 < m;
+        (p2, ty2) = (bs + lp2, gi(f.types, bs + lp2, -1));
+        hit = loop lp1 {
+            initial .found = -1;
+            while lp1 < lp2 && found < 0;
+            p1 = bs + lp1;
+            if gi(dd, p1, 0) == 0 && gi(f.types, p1, -2) == ty2 && same_edge_srcs(srcs, ne, m, lp1, lp2) {
+                found' = p1;
+            };
+        }.found;
+        if hit >= 0 {
+            (dd', al', cnt') = (si(dd, p2, 1), si(al, p2, hit), cnt + 1);
+        };
+    };
+    (st.dd, st.al, st.cnt)
+}
+
+local collect_block_srcs(f: IrFunc, edges: [int], bs: int, m: int) -> ([int], bool) {
+    ne = edges.len;
+    tab = loop e {
+        initial .srcs = fill_ints(ne * m, -1);
+        while e < ne;
+        t = gi(edges, e, -1);
+        (ps, pl) = (gi(f.a1, t, 0), gi(f.a2, t, 0));
+        srcs' = loop k {
+            initial .s = srcs;
+            while k < pl;
+            (d, sv) = (gi(f.phi_dsts, ps + k, -1), gi(f.phi_srcs, ps + k, -1));
+            lp = d - bs;
+            if lp >= 0 && lp < m {
+                s' = si(s, e * m + lp, sv);
+            };
+        }.s;
+    }.srcs;
+    all_ok = loop i {
+        initial .ok = true;
+        while i < tab.len && ok;
+        if gi(tab, i, -1) < 0 {
+            ok' = false;
+        };
+    }.ok;
+    (tab, all_ok)
+}
+
+local dedup_block_params(f: IrFunc) -> (IrFunc, int) {
+    (n, nb, jmps) = (f.ops.len, f.num_blocks, collect_phi_jmps(f));
+    if jmps.len == 0 { (f, 0) } else {
+        st = loop b {
+            initial .dd = fill_ints(n, 0);
+            initial .al = fill_ints(n, -1);
+            initial .cnt = 0;
+            while b < nb;
+            (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+            m = block_param_count(f, bs, bl);
+            if b > 0 && m >= 2 {
+                edges = loop e {
+                    initial .es: [int] = [];
+                    while e < jmps.len;
+                    t = gi(jmps, e, -1);
+                    if gi(f.a0, t, -1) == b {
+                        es' = es.push(t);
+                    };
+                }.es;
+                if edges.len > 0 {
+                    (srcs, ok) = collect_block_srcs(f, edges, bs, m);
+                    if ok {
+                        (dd2, al2, c2) = dedup_block_pair_scan(f, bs, m, edges.len, srcs, dd, al);
+                        (dd', al', cnt') = (dd2, al2, cnt + c2);
+                    };
+                };
+            };
+        };
+        if st.cnt == 0 then (f, 0) else (rebuild_ir(f, st.dd, st.al), st.cnt)
+    }
+}
+
+local count_non_self_uses(f: IrFunc, dead: [int]) -> [int] {
+    n = f.ops.len;
+    loop i {
+        initial .u = fill_ints(n, 0);
+        while i < n;
+        if gi(dead, i, 0) == 0 {
+            (op, a0, a1, a2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+            u1 = bump_u(
+                bump_u(u, if ir_uses_a0(op) then a0 else -1, n),
+                if ir_uses_a1(op) then a1 else -1,
+                n,
+            );
+            u3 = bump_u(u1, if ir_uses_a2(op) then a2 else -1, n);
+            u' = if ir_uses_call_args(op) {
+                loop k {
+                    initial .cu = u3;
+                    while k < a2;
+                    cu' = bump_u(cu, gi(f.call_args, a1 + k, -1), n);
+                }.cu
+            } else if op == IR[#jmp] {
+                loop k {
+                    initial .pu = u3;
+                    while k < a2;
+                    (d, s) = (gi(f.phi_dsts, a1 + k, -1), gi(f.phi_srcs, a1 + k, -1));
+                    if d >= 0 && gi(dead, d, 0) == 0 && s != d {
+                        pu' = bump_u(pu, s, n);
+                    };
+                }.pu
+            } else { u3 };
+        };
+    }.u
+}
+
+local prune_unused_block_params(f: IrFunc) -> (IrFunc, int) {
+    n = f.ops.len;
+    res = loop pass {
+        initial .dd = fill_ints(n, 0);
+        initial .tot = 0;
+        initial .go = true;
+        while pass < n + 1 && go;
+        uses = count_non_self_uses(f, dd);
+        st = loop i {
+            initial .d = dd;
+            initial .c = 0;
+            while i < n;
+            if gi(d, i, 0) == 0 && gi(f.ops, i, -1) == IR[#block_param] && gi(uses, i, 1) == 0 {
+                (d', c') = (si(d, i, 1), c + 1);
+            };
+        };
+        (dd', tot', go') = (st.d, tot + st.c, st.c > 0);
+    };
+    if res.tot == 0 then (f, 0) else (rebuild_ir(f, res.dd, []), res.tot)
+}
+
+/// Runs the fail-closed phi-web simplification pass (up to 4 fixed-point rounds) on one `IrFunc` [irf].
+///
+/// ## Params
+/// - [irf]: Input Low-ZIR `IrFunc`.
+///
+/// ## Returns
+/// Pair `(simplified_ir, stats)`; returns `(irf, zero_stats)` fail-closed if `ir_validate` rejects.
+optimize_phi_simplify_fn(irf: IrFunc) -> (IrFunc, PhiSimpStats) {
+    if irf.cryptosafe || irf.ops.len == 0 || irf.num_blocks <= 1 {
+        (irf, phi_simp_stats_zero() with { fns_skipped_cryptosafe = if irf.cryptosafe then 1 else 0 })
+    } else {
+        res = loop r {
+            initial .cur = irf;
+            initial .tot = phi_simp_stats_zero();
+            initial .go = true;
+            initial .any = false;
+            while r < MAX_ROUNDS && go;
+            (f1, inv) = collapse_invariant_phis(cur);
+            (f2, dup) = dedup_block_params(f1);
+            (f3, pru) = prune_unused_block_params(f2);
+            tot' = PhiSimpStats(
+                invariant_phis_collapsed: tot.invariant_phis_collapsed + inv,
+                dup_phis_deduped: tot.dup_phis_deduped + dup,
+                unused_phis_pruned: tot.unused_phis_pruned + pru,
+                fns_skipped_cryptosafe: 0,
+            );
+            delta = inv + dup + pru;
+            (cur', go', any') = (f3, delta > 0, any || delta > 0);
+        };
+        if res.any && ir_validate(res.cur) is [int] then (res.cur, res.tot) else (irf, phi_simp_stats_zero())
+    }
+}
+
+/// Runs [optimize_phi_simplify_fn] across every `IrFunc` in [irs], aggregating [PhiSimpStats].
+///
+/// ## Params
+/// - [irs]: Array of Low-ZIR functions to simplify.
+///
+/// ## Returns
+/// Pair `(simplified_irs, aggregate_stats)`.
+optimize_phi_simplify_workspace(irs: [IrFunc]) -> ([IrFunc], PhiSimpStats) {
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = phi_simp_stats_zero();
+        while i < irs.len;
+        (opt_fn, st) = optimize_phi_simplify_fn(irs[i]);
+        (out', tot') = (out.push(opt_fn), add_stats(tot, st));
+    };
+    (res.out, res.tot)
+}
