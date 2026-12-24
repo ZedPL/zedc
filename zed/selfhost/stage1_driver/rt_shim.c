@@ -92,6 +92,16 @@ static void **g_drop_stk = NULL;
 static size_t g_drop_stk_cap = 0u;
 static int64_t *g_const_cache = NULL;
 static size_t g_const_cache_cap = 0u;
+
+/* Beyond-Perceus size-class slab freelists (bypassed under ZED_RT_STRICT=1; drained in s1_rc_atexit). */
+#define S1_NODE_SLAB_CLASSES 33u /* payload word counts 1..32 (8..256 bytes) */
+#define S1_NODE_SLAB_CAP     256u
+#define S1_BUF_SLAB_CLASSES  6u  /* flat int64_t* buffer caps: 4, 8, 16, 32, 64, 128 */
+#define S1_BUF_SLAB_CAP      256u
+static void *g_s1_node_slab[S1_NODE_SLAB_CLASSES];
+static uint32_t g_s1_node_slab_cnt[S1_NODE_SLAB_CLASSES];
+static void *g_s1_buf_slab[S1_BUF_SLAB_CLASSES];
+static uint32_t g_s1_buf_slab_cnt[S1_BUF_SLAB_CLASSES];
 static int g_atexit_reg = 0;
 void s1_rc_dup(int64_t p_i64);
 void s1_rc_drop(int64_t p_i64);
@@ -250,6 +260,66 @@ typedef struct S1MapNode {
     int64_t key, val;
     struct S1MapNode *left, *right;
 } S1MapNode;
+typedef char s1_map_abi_size_check[(sizeof(S1MapNode) % 8u == 0u && sizeof(S1MapNode) <= 256u) ? 1 : -1];
+typedef char s1_arrnode_abi_size_check[(sizeof(S1ArrNode) % 8u == 0u && sizeof(S1ArrNode) <= 256u) ? 1 : -1];
+
+static inline __attribute__((always_inline)) uint32_t s1_node_slab_cls(uint64_t meta) {
+    uint32_t kind = (uint32_t)(meta & 7u);
+    if (kind == S1_KIND_BOX) {
+        uint32_t nw = (uint32_t)((meta >> 3) & 0xFFFu);
+        return (nw >= 1u && nw < S1_NODE_SLAB_CLASSES) ? nw : 0u;
+    }
+    if (kind == S1_KIND_PAIR) return 2u;
+    if (kind == S1_KIND_ARR) return (uint32_t)(sizeof(S1Arr) / 8u);
+    if (kind == S1_KIND_MAP_NODE) return (uint32_t)(sizeof(S1MapNode) / 8u);
+    if (kind == S1_KIND_ARR_LEAF || kind == S1_KIND_ARR_INNER) return (uint32_t)(sizeof(S1ArrNode) / 8u);
+    return 0u;
+}
+
+static inline __attribute__((always_inline)) int s1_buf_slab_idx(int64_t cap) {
+    switch (cap) {
+        case 4:   return 0;
+        case 8:   return 1;
+        case 16:  return 2;
+        case 32:  return 3;
+        case 64:  return 4;
+        case 128: return 5;
+        default:  return -1;
+    }
+}
+
+static inline __attribute__((always_inline)) int64_t *s1_flat_buf_alloc(int64_t cap) {
+    if (__builtin_expect(!s1_rt_strict_on(), 1)) {
+        int bi = s1_buf_slab_idx(cap);
+        if (bi >= 0 && g_s1_buf_slab[bi] != NULL) {
+            void *p = g_s1_buf_slab[bi];
+            g_s1_buf_slab[bi] = *(void **)p;
+            g_s1_buf_slab_cnt[bi] -= 1u;
+            return (int64_t *)p;
+        }
+    }
+    if ((uint64_t)cap > SIZE_MAX / sizeof(int64_t)) abort();
+    int64_t *data = (int64_t *)malloc((size_t)cap * sizeof(int64_t));
+    if (data == NULL) abort();
+    g_s1_alloc_bytes += (int64_t)((size_t)cap * sizeof(int64_t));
+    return data;
+}
+
+static inline __attribute__((always_inline)) void s1_flat_buf_free(int64_t *data, int64_t cap) {
+    if (data == NULL) return;
+    if (__builtin_expect(!s1_rt_strict_on(), 1)) {
+        int bi = s1_buf_slab_idx(cap);
+        if (bi >= 0 && g_s1_buf_slab_cnt[bi] < S1_BUF_SLAB_CAP) {
+            *(void **)data = g_s1_buf_slab[bi];
+            g_s1_buf_slab[bi] = (void *)data;
+            g_s1_buf_slab_cnt[bi] += 1u;
+            return;
+        }
+    } else if (cap > 0) {
+        memset(data, 0xDD, (size_t)cap * sizeof(int64_t));
+    }
+    free(data);
+}
 
 static inline S1ArrNode *s1_arr_root(const S1Arr *a) { return (S1ArrNode *)(a->u.t.rs); }
 
@@ -396,6 +466,26 @@ static void s1_rc_atexit(void) {
         }
     }
     g_strict_q_idx = 0u;
+    for (uint32_t c = 1u; c < S1_NODE_SLAB_CLASSES; ++c) {
+        void *cur = g_s1_node_slab[c];
+        while (cur != NULL) {
+            void *nxt = *(void **)cur;
+            free(cur);
+            cur = nxt;
+        }
+        g_s1_node_slab[c] = NULL;
+        g_s1_node_slab_cnt[c] = 0u;
+    }
+    for (uint32_t b = 0u; b < S1_BUF_SLAB_CLASSES; ++b) {
+        void *cur = g_s1_buf_slab[b];
+        while (cur != NULL) {
+            void *nxt = *(void **)cur;
+            free(cur);
+            cur = nxt;
+        }
+        g_s1_buf_slab[b] = NULL;
+        g_s1_buf_slab_cnt[b] = 0u;
+    }
     const char *v = getenv("ZED_S1_VERIFY_LIVE_ZERO");
     if (v != NULL && v[0] == '1' && g_s1_live_objects != 0) {
         fprintf(stderr, "zed-s1-rc: leak detected: g_s1_live_objects=%lld\n", (long long)g_s1_live_objects);
@@ -404,8 +494,8 @@ static void s1_rc_atexit(void) {
 }
 
 static void *s1_rc_alloc_raw(size_t payload_bytes, uint64_t meta) {
-    if (!g_atexit_reg) { g_atexit_reg = 1; atexit(s1_rc_atexit); }
-    if (s1_rt_strict_on()) {
+    if (__builtin_expect(!g_atexit_reg, 0)) { g_atexit_reg = 1; atexit(s1_rc_atexit); }
+    if (__builtin_expect(s1_rt_strict_on(), 0)) {
         if (payload_bytes > SIZE_MAX - sizeof(S1StrictHdr)) abort();
         S1StrictHdr *sh = (S1StrictHdr *)malloc(sizeof(S1StrictHdr) + payload_bytes);
         if (sh == NULL) abort();
@@ -416,6 +506,16 @@ static void *s1_rc_alloc_raw(size_t payload_bytes, uint64_t meta) {
         g_s1_live_objects += 1;
         g_s1_alloc_bytes += (int64_t)(sizeof(S1StrictHdr) + payload_bytes);
         return (void *)(&sh->hdr + 1);
+    }
+    uint32_t cls = s1_node_slab_cls(meta);
+    if (__builtin_expect(cls != 0u && payload_bytes == (size_t)cls * 8u && g_s1_node_slab[cls] != NULL, 1)) {
+        S1RcHdr *h = (S1RcHdr *)g_s1_node_slab[cls];
+        g_s1_node_slab[cls] = *(void **)h;
+        g_s1_node_slab_cnt[cls] -= 1u;
+        h->rc = 1u;
+        h->meta = meta;
+        g_s1_live_objects += 1;
+        return (void *)(h + 1);
     }
     if (payload_bytes > SIZE_MAX - sizeof(S1RcHdr)) abort();
     S1RcHdr *h = (S1RcHdr *)malloc(sizeof(S1RcHdr) + payload_bytes);
@@ -429,7 +529,7 @@ static void *s1_rc_alloc_raw(size_t payload_bytes, uint64_t meta) {
 
 static inline void s1_rc_free_node(void *p) {
     g_s1_live_objects -= 1;
-    if (s1_rt_strict_on()) {
+    if (__builtin_expect(s1_rt_strict_on(), 0)) {
         S1StrictHdr *sh = ((S1StrictHdr *)p) - 1;
         if (sh->magic != S1_STRICT_MAGIC) {
             s1_strict_trap("s1_rc_free_node", "corrupt header magic on free", (uintptr_t)p, sh->magic);
@@ -446,7 +546,15 @@ static inline void s1_rc_free_node(void *p) {
         g_strict_q_idx = (g_strict_q_idx + 1u) & (S1_QUARANTINE_CAP - 1u);
         return;
     }
-    free(s1_hdr(p));
+    S1RcHdr *h = s1_hdr(p);
+    uint32_t cls = s1_node_slab_cls(h->meta);
+    if (__builtin_expect(cls != 0u && g_s1_node_slab_cnt[cls] < S1_NODE_SLAB_CAP, 1)) {
+        *(void **)h = g_s1_node_slab[cls];
+        g_s1_node_slab[cls] = (void *)h;
+        g_s1_node_slab_cnt[cls] += 1u;
+        return;
+    }
+    free(h);
 }
 
 int64_t s1_rc_live_objects(void) { return g_s1_live_objects; }
@@ -559,6 +667,30 @@ static inline void s1_drop_push_bi(
 
 /* Iterative O(1)-C-stack Perceus drop; never overflows C stack on deep tries/maps/ASTs. */
 static void s1_rc_drop_slow(void *root_p) {
+    /* Leaf fast paths: skip local_stk[64] frame and iterative loop for scalar boxes, scalar flat arrays, and non-RC pairs. */
+    if (__builtin_expect(g_s1_bigint_active == 0, 1)) {
+        S1RcHdr *h0 = s1_hdr(root_p);
+        uint32_t k0 = s1_hdr_kind(h0);
+        if (k0 == S1_KIND_BOX && s1_hdr_hi48(h0) == 0u) {
+            s1_rc_free_node(root_p);
+            return;
+        }
+        if (k0 == S1_KIND_ARR && g_nf_streams_len == 0u) {
+            uint32_t a0 = s1_hdr_aux(h0);
+            if ((a0 & (S1_ARR_AUX_FLAT | 1u)) == S1_ARR_AUX_FLAT) {
+                S1Arr *ar = (S1Arr *)root_p;
+                s1_flat_buf_free(ar->u.f.data, ar->u.f.cap);
+                ar->u.f.data = NULL;
+                ar->u.f.cap = 0;
+                s1_rc_free_node(root_p);
+                return;
+            }
+        }
+        if (k0 == S1_KIND_PAIR && s1_hdr_aux(h0) == S1_PAIR_NONE) {
+            s1_rc_free_node(root_p);
+            return;
+        }
+    }
     void *local_stk[64];
     size_t sp = 1u;
     int use_heap = 0;
@@ -592,10 +724,7 @@ static void s1_rc_drop_slow(void *root_p) {
                             s1_drop_push_bi(data[i], local_stk, &sp, &use_heap);
                         }
                     }
-                    if (s1_rt_strict_on() && a->u.f.cap > 0) {
-                        memset(data, 0xDD, (size_t)a->u.f.cap * sizeof(int64_t));
-                    }
-                    free(data);
+                    s1_flat_buf_free(data, a->u.f.cap);
                     a->u.f.data = NULL;
                     a->u.f.cap = 0;
                 }
@@ -724,8 +853,11 @@ void s1_rc_drop_taglist(int64_t tag, int64_t pay, int64_t list_ptr, int64_t is_n
 }
 
 /* --- Box & Pair Allocation + `rc == 1` In-Place Reuse --- */
+int64_t s1_box_alloc_big(int64_t nwords, int64_t rodata_bm_ptr);
+
 int64_t s1_box_alloc(int64_t nwords, int64_t ptr_mask48) {
     if (nwords <= 0) nwords = 1;
+    if (nwords > 4095) return s1_box_alloc_big(nwords, 0);
     if ((uint64_t)nwords > SIZE_MAX / 8u) abort();
     size_t nb = (size_t)nwords * 8u;
     uint64_t meta = s1_meta_pack(S1_KIND_BOX, (uint32_t)nwords, (uint64_t)ptr_mask48);
@@ -1210,13 +1342,7 @@ static inline int64_t s1_arr_next_cap(int64_t min_cap) {
 }
 static S1Arr *s1_arr_alloc_flat(int64_t len, int64_t cap, uint32_t elem_rc, uint32_t extra_aux) {
     if (cap < len) cap = len;
-    int64_t *data = NULL;
-    if (cap > 0) {
-        if ((uint64_t)cap > SIZE_MAX / sizeof(int64_t)) abort();
-        data = (int64_t *)malloc((size_t)cap * sizeof(int64_t));
-        if (data == NULL) abort();
-        g_s1_alloc_bytes += (int64_t)((size_t)cap * sizeof(int64_t));
-    }
+    int64_t *data = cap > 0 ? s1_flat_buf_alloc(cap) : NULL;
     uint32_t aux = S1_ARR_AUX_FLAT | (elem_rc & 1u) | (extra_aux & S1_ARR_AUX_SHARED_COW);
     S1Arr *a = (S1Arr *)s1_rc_alloc_raw(sizeof(S1Arr), s1_meta_pack(S1_KIND_ARR, aux, 0u));
     a->len = len;
@@ -1481,6 +1607,20 @@ int64_t s1_arr_empty(void) { return (int64_t)(uintptr_t)g_empty_arr_ptr; }
 /* Perceus `rc == 1` in-place array push.
  * Ownership: `a_ptr` OWNED, `val` OWNED; returns OWNED updated array. */
 int64_t s1_arr_push_rc(int64_t a_ptr, int64_t val, int64_t elem_rc_i) {
+    /* Ultra-hot path: non-empty unique flat array with spare capacity. */
+    if (__builtin_expect(a_ptr != 0 && !s1_rt_strict_on(), 1)) {
+        S1Arr *fa = (S1Arr *)(uintptr_t)a_ptr;
+        S1RcHdr *fh = s1_hdr(fa);
+        int64_t flen = fa->len;
+        if (__builtin_expect(
+                flen > 0 && fh->rc == 1u && (fh->meta & S1_ARR_META_FLAT) != 0u && flen < fa->u.f.cap,
+                1)) {
+            if (elem_rc_i != 0) fh->meta |= 8u;
+            fa->u.f.data[flen] = val;
+            fa->len = flen + 1;
+            return a_ptr;
+        }
+    }
     uint32_t elem_rc = (uint32_t)(elem_rc_i != 0 ? 1u : 0u);
     if (a_ptr == 0) a_ptr = s1_arr_empty();
     S1Arr *a = (S1Arr *)(uintptr_t)a_ptr;
@@ -1512,9 +1652,16 @@ int64_t s1_arr_push_rc(int64_t a_ptr, int64_t val, int64_t elem_rc_i) {
             int64_t new_cap = old_cap > 0 ? old_cap * 2 : 4;
             if (new_cap <= len) new_cap = len + 1;
             if ((uint64_t)new_cap > SIZE_MAX / sizeof(int64_t)) abort();
-            int64_t *nd = (int64_t *)realloc(a->u.f.data, (size_t)new_cap * sizeof(int64_t));
-            if (nd == NULL) abort();
-            g_s1_alloc_bytes += (int64_t)((size_t)(new_cap - old_cap) * sizeof(int64_t));
+            int64_t *nd = NULL;
+            if (!s1_rt_strict_on() && s1_buf_slab_idx(new_cap) >= 0 && g_s1_buf_slab[s1_buf_slab_idx(new_cap)] != NULL) {
+                nd = s1_flat_buf_alloc(new_cap);
+                if (len > 0 && a->u.f.data != NULL) memcpy(nd, a->u.f.data, (size_t)len * sizeof(int64_t));
+                s1_flat_buf_free(a->u.f.data, old_cap);
+            } else {
+                nd = (int64_t *)realloc(a->u.f.data, (size_t)new_cap * sizeof(int64_t));
+                if (nd == NULL) abort();
+                g_s1_alloc_bytes += (int64_t)((size_t)(new_cap - old_cap) * sizeof(int64_t));
+            }
             a->u.f.data = nd;
             a->u.f.cap = new_cap;
             nd[len] = val;
