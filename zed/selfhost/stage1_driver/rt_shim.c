@@ -611,11 +611,22 @@ static inline void s1_drop_push_child(
     int *use_heap
 ) {
     if (child_i64 == 0) return;
-    if (s1_rt_strict_on()) s1_strict_audit_ptr(child_i64, "s1_drop_push_child");
+    if (__builtin_expect(s1_rt_strict_on(), 0)) s1_strict_audit_ptr(child_i64, "s1_drop_push_child");
     void *cp = (void *)(uintptr_t)child_i64;
     S1RcHdr *ch = s1_hdr(cp);
-    if (ch->rc == S1_RC_IMMORTAL) return;
+    if (__builtin_expect(ch->rc == S1_RC_IMMORTAL, 0)) return;
     if (--ch->rc > 0u) return;
+    /* Leaf child fast free: bypass iterative worklist push/pop for strings, scalar boxes, non-RC pairs/leaves. */
+    uint32_t ck = s1_hdr_kind(ch);
+    uint32_t ca = s1_hdr_aux(ch);
+    if ((ck == S1_KIND_STR && (ca == 0u || ca == S1_AUX_ISET))
+        || (__builtin_expect(g_s1_bigint_active == 0, 1)
+            && ((ck == S1_KIND_BOX && s1_hdr_hi48(ch) == 0u)
+                || (ck == S1_KIND_PAIR && ca == S1_PAIR_NONE)
+                || (ck == S1_KIND_ARR_LEAF && (ca & 1u) == 0u)))) {
+        s1_rc_free_node(cp);
+        return;
+    }
     if (!*use_heap) {
         if (*sp < 64u) {
             local_stk[(*sp)++] = cp;
@@ -665,32 +676,8 @@ static inline void s1_drop_push_bi(
     if (bi != NULL) s1_drop_push_child((int64_t)(uintptr_t)bi, local_stk, sp, use_heap);
 }
 
-/* Iterative O(1)-C-stack Perceus drop; never overflows C stack on deep tries/maps/ASTs. */
-static void s1_rc_drop_slow(void *root_p) {
-    /* Leaf fast paths: skip local_stk[64] frame and iterative loop for scalar boxes, scalar flat arrays, and non-RC pairs. */
-    if (__builtin_expect(g_s1_bigint_active == 0, 1)) {
-        S1RcHdr *h0 = s1_hdr(root_p);
-        uint32_t k0 = s1_hdr_kind(h0);
-        if (k0 == S1_KIND_BOX && s1_hdr_hi48(h0) == 0u) {
-            s1_rc_free_node(root_p);
-            return;
-        }
-        if (k0 == S1_KIND_ARR && g_nf_streams_len == 0u) {
-            uint32_t a0 = s1_hdr_aux(h0);
-            if ((a0 & (S1_ARR_AUX_FLAT | 1u)) == S1_ARR_AUX_FLAT) {
-                S1Arr *ar = (S1Arr *)root_p;
-                s1_flat_buf_free(ar->u.f.data, ar->u.f.cap);
-                ar->u.f.data = NULL;
-                ar->u.f.cap = 0;
-                s1_rc_free_node(root_p);
-                return;
-            }
-        }
-        if (k0 == S1_KIND_PAIR && s1_hdr_aux(h0) == S1_PAIR_NONE) {
-            s1_rc_free_node(root_p);
-            return;
-        }
-    }
+/* Iterative O(1)-C-stack Perceus drop for non-leaf objects; kept noinline so leaf fast-path stays frameless. */
+static void __attribute__((noinline)) s1_rc_drop_iter(void *root_p) {
     void *local_stk[64];
     size_t sp = 1u;
     int use_heap = 0;
@@ -774,11 +761,10 @@ static void s1_rc_drop_slow(void *root_p) {
             uint64_t mask = s1_hdr_hi48(h);
             const int64_t *ws = (const int64_t *)p;
             if (g_s1_bigint_active == 0) {
-                uint32_t k = 0u;
                 while (mask != 0u) {
-                    if ((mask & 1u) != 0u) s1_drop_push_child(ws[k], local_stk, &sp, &use_heap);
-                    mask >>= 1u;
-                    k += 1u;
+                    uint32_t k = (uint32_t)__builtin_ctzll(mask);
+                    mask &= mask - 1u;
+                    s1_drop_push_child(ws[k], local_stk, &sp, &use_heap);
                 }
             } else {
                 uint32_t nw = aux;
@@ -809,6 +795,49 @@ static void s1_rc_drop_slow(void *root_p) {
         }
         s1_rc_free_node(p);
     }
+}
+
+/* Leaf-first Perceus drop dispatcher: frees strings, bytes, scalar boxes, flat/inline non-RC arrays,
+ * non-RC pairs, and non-RC trie leaves without allocating the 512-byte iterative worklist frame. */
+static void s1_rc_drop_slow(void *root_p) {
+    S1RcHdr *h0 = s1_hdr(root_p);
+    uint32_t k0 = s1_hdr_kind(h0);
+    uint32_t a0 = s1_hdr_aux(h0);
+    if (k0 == S1_KIND_STR && (a0 == 0u || a0 == S1_AUX_ISET)) {
+        s1_rc_free_node(root_p);
+        return;
+    }
+    if (__builtin_expect(g_s1_bigint_active == 0, 1)) {
+        if (k0 == S1_KIND_BOX && s1_hdr_hi48(h0) == 0u) {
+            s1_rc_free_node(root_p);
+            return;
+        }
+        if (k0 == S1_KIND_ARR && g_nf_streams_len == 0u) {
+            S1Arr *ar = (S1Arr *)root_p;
+            if ((a0 & (S1_ARR_AUX_FLAT | 1u)) == S1_ARR_AUX_FLAT) {
+                if (ar->u.f.data != NULL) {
+                    s1_flat_buf_free(ar->u.f.data, ar->u.f.cap);
+                    ar->u.f.data = NULL;
+                    ar->u.f.cap = 0;
+                }
+                s1_rc_free_node(root_p);
+                return;
+            }
+            if ((a0 & (S1_ARR_AUX_FLAT | 1u)) == 0u && ar->len <= 2) {
+                s1_rc_free_node(root_p);
+                return;
+            }
+        }
+        if (k0 == S1_KIND_PAIR && a0 == S1_PAIR_NONE) {
+            s1_rc_free_node(root_p);
+            return;
+        }
+        if (k0 == S1_KIND_ARR_LEAF && (a0 & 1u) == 0u) {
+            s1_rc_free_node(root_p);
+            return;
+        }
+    }
+    s1_rc_drop_iter(root_p);
 }
 
 void s1_rc_drop(int64_t p_i64) {
@@ -1446,6 +1475,7 @@ static S1Arr *s1_arr_flat_to_trie(const S1Arr *a, uint32_t elem_rc) {
         return s1_arr_alloc_tree(len, 0, NULL, tail, elem_rc);
     }
     size_t count = (size_t)(toff >> 3);
+    if (count == 0u) abort();
     S1ArrNode **cur = (S1ArrNode **)malloc(count * sizeof(S1ArrNode *));
     if (cur == NULL) abort();
     for (size_t k = 0u; k < count; ++k) {
@@ -1604,23 +1634,7 @@ static S1ArrNode *s1_pop_tail_owned(int64_t level, S1ArrNode *node, int64_t idx,
 
 int64_t s1_arr_empty(void) { return (int64_t)(uintptr_t)g_empty_arr_ptr; }
 
-/* Perceus `rc == 1` in-place array push.
- * Ownership: `a_ptr` OWNED, `val` OWNED; returns OWNED updated array. */
-int64_t s1_arr_push_rc(int64_t a_ptr, int64_t val, int64_t elem_rc_i) {
-    /* Ultra-hot path: non-empty unique flat array with spare capacity. */
-    if (__builtin_expect(a_ptr != 0 && !s1_rt_strict_on(), 1)) {
-        S1Arr *fa = (S1Arr *)(uintptr_t)a_ptr;
-        S1RcHdr *fh = s1_hdr(fa);
-        int64_t flen = fa->len;
-        if (__builtin_expect(
-                flen > 0 && fh->rc == 1u && (fh->meta & S1_ARR_META_FLAT) != 0u && flen < fa->u.f.cap,
-                1)) {
-            if (elem_rc_i != 0) fh->meta |= 8u;
-            fa->u.f.data[flen] = val;
-            fa->len = flen + 1;
-            return a_ptr;
-        }
-    }
+static int64_t __attribute__((noinline)) s1_arr_push_rc_slow(int64_t a_ptr, int64_t val, int64_t elem_rc_i) {
     uint32_t elem_rc = (uint32_t)(elem_rc_i != 0 ? 1u : 0u);
     if (a_ptr == 0) a_ptr = s1_arr_empty();
     S1Arr *a = (S1Arr *)(uintptr_t)a_ptr;
@@ -1776,6 +1790,26 @@ int64_t s1_arr_push_rc(int64_t a_ptr, int64_t val, int64_t elem_rc_i) {
     return (int64_t)(uintptr_t)s1_arr_alloc_tree(len + 1, nshift, nroot, nt, elem_rc);
 }
 
+/* Perceus `rc == 1` in-place array push (frameless fast path + noinline cold fallback).
+ * Ownership: `a_ptr` OWNED, `val` OWNED; returns OWNED updated array. */
+int64_t s1_arr_push_rc(int64_t a_ptr, int64_t val, int64_t elem_rc_i) {
+    if (__builtin_expect(a_ptr != 0 && !s1_rt_strict_on(), 1)) {
+        S1Arr *fa = (S1Arr *)(uintptr_t)a_ptr;
+        S1RcHdr *fh = s1_hdr(fa);
+        uint64_t meta = fh->meta;
+        int64_t flen = fa->len;
+        if (__builtin_expect(
+                flen > 0 && fh->rc == 1u && (meta & S1_ARR_META_FLAT) != 0u && flen < fa->u.f.cap,
+                1)) {
+            if (__builtin_expect(elem_rc_i != 0 && (meta & 8u) == 0u, 0)) fh->meta = meta | 8u;
+            fa->u.f.data[flen] = val;
+            fa->len = flen + 1;
+            return a_ptr;
+        }
+    }
+    return s1_arr_push_rc_slow(a_ptr, val, elem_rc_i);
+}
+
 int64_t zed_s1_arr_push(int64_t a_ptr, int64_t val) {
     uint32_t erc = (a_ptr != 0) ? s1_arr_elem_rc((const S1Arr *)(uintptr_t)a_ptr) : 0u;
     return s1_arr_push_rc(a_ptr, val, (int64_t)erc);
@@ -1811,7 +1845,7 @@ int64_t s1_arr_get_unchecked(int64_t a_ptr, int64_t idx) {
     return v;
 }
 
-S1Word s1_arr_get_checked(int64_t a_ptr, int64_t idx, int64_t oob_tag) {
+static S1Word __attribute__((noinline)) s1_arr_get_checked_slow(int64_t a_ptr, int64_t idx, int64_t oob_tag) {
     const S1Arr *a = a_ptr != 0 ? (const S1Arr *)(uintptr_t)a_ptr : g_empty_arr_ptr;
     s1_strict_check_kind((int64_t)(uintptr_t)a, S1_KIND_ARR, "s1_arr_get_checked");
     if (__builtin_expect((uint64_t)idx >= (uint64_t)a->len, 0)) {
@@ -1819,13 +1853,32 @@ S1Word s1_arr_get_checked(int64_t a_ptr, int64_t idx, int64_t oob_tag) {
         return w;
     }
     uint64_t meta = s1_chdr(a)->meta;
-    int64_t v = __builtin_expect((meta & S1_ARR_META_FLAT) != 0u, 1)
+    int64_t v = (meta & S1_ARR_META_FLAT) != 0u
         ? a->u.f.data[idx]
         : (a->len <= 2 ? a->u.inl[idx] : s1_leaf_for(a, idx)->slots[idx & 7]);
-    if (__builtin_expect((meta & 8u) != 0u, 0)) s1_rc_dup(v);
-    else if (__builtin_expect(g_s1_bigint_active != 0, 0)) s1_int_dup(v);
+    if ((meta & 8u) != 0u) s1_rc_dup(v);
+    else if (g_s1_bigint_active != 0) s1_int_dup(v);
     S1Word w = {0, v};
     return w;
+}
+
+S1Word s1_arr_get_checked(int64_t a_ptr, int64_t idx, int64_t oob_tag) {
+    if (__builtin_expect(a_ptr != 0 && !s1_rt_strict_on(), 1)) {
+        const S1Arr *a = (const S1Arr *)(uintptr_t)a_ptr;
+        uint64_t meta = s1_chdr(a)->meta;
+        if (__builtin_expect((uint64_t)idx < (uint64_t)a->len && (meta & S1_ARR_META_FLAT) != 0u, 1)) {
+            int64_t v = a->u.f.data[idx];
+            if (__builtin_expect((meta & 8u) == 0u && g_s1_bigint_active == 0, 1)) {
+                S1Word w = {0, v};
+                return w;
+            }
+            if ((meta & 8u) != 0u) s1_rc_dup(v);
+            else s1_int_dup(v);
+            S1Word w = {0, v};
+            return w;
+        }
+    }
+    return s1_arr_get_checked_slow(a_ptr, idx, oob_tag);
 }
 
 /* Perceus `rc == 1` in-place array set.
@@ -3746,15 +3799,30 @@ double s1_f64_round(double x) {
     return x >= 0.0 ? s1_f64_floor(x + 0.5) : s1_f64_ceil(x - 0.5);
 }
 double s1_f64_exp(double x) {
-    if (x != x) return 0.0 / 0.0;
-    if (x > 709.782712893384) return 1.0 / 0.0;
-    if (x < -745.1332191019412) return 0.0;
-    const double LN2 = 0.693147180559945309417;
-    int64_t k = (int64_t)s1_f64_floor(x / LN2 + 0.5);
-    double r = x - (double)k * LN2;
-    double term = 1.0, sum = 1.0;
-    for (int i = 1; i <= 18; ++i) { term *= r / (double)i; sum += term; }
-    if (k < -1022) {
+    if (__builtin_expect(x != x, 0)) return 0.0 / 0.0;
+    if (__builtin_expect(x > 709.782712893384, 0)) return 1.0 / 0.0;
+    if (__builtin_expect(x < -745.1332191019412, 0)) return 0.0;
+    const double INV_LN2 = 1.44269504088896340736;
+    const double LN2_HI  = 0x1.62e42fee00000p-1;
+    const double LN2_LO  = 0x1.a39ef35793c76p-33;
+    double kd = x * INV_LN2;
+    int64_t k = (int64_t)(kd >= 0.0 ? (kd + 0.5) : (kd - 0.5));
+    double dk = (double)k;
+    double r = (x - dk * LN2_HI) - dk * LN2_LO;
+    double r2 = r * r;
+    double r4 = r2 * r2;
+    double p01 = 1.0 + r;
+    double p23 = 0.5 + r * 0.16666666666666665741;
+    double p45 = 0.041666666666666664354 + r * 0.0083333333333333332177;
+    double p67 = 0.0013888888888888889419 + r * 0.00019841269841269841253;
+    double p89 = 2.4801587301587301566e-05 + r * 2.7557319223985892511e-06;
+    double p1011 = 2.7557319223985888276e-07 + r * 2.5052108385441720224e-08;
+    double p1213 = 2.0876756987868100187e-09 + r * 1.6059043836821613341e-10;
+    double q0 = p01 + r2 * p23;
+    double q1 = p45 + r2 * p67;
+    double q2 = p89 + r2 * p1011;
+    double sum = (q0 + r4 * q1) + (r4 * r4) * (q2 + r4 * p1213);
+    if (__builtin_expect(k < -1022, 0)) {
         int64_t k1 = k / 2, k2 = k - k1;
         uint64_t b1 = (uint64_t)(k1 + 1023) << 52, b2 = (uint64_t)(k2 + 1023) << 52;
         double s1 = 0.0, s2 = 0.0;
@@ -3800,17 +3868,56 @@ static double s1_wrap_pi(double x) {
     double k = s1_f64_floor((x + PI) / TWO_PI);
     return x - k * TWO_PI;
 }
+static inline double s1_sin_poly(double r, double r2) {
+    double p = -7.6471637318198164055e-13 + r2 * 2.8114572543455205981e-15;
+    p = 1.6059043836821613341e-10 + r2 * p;
+    p = -2.5052108385441720224e-08 + r2 * p;
+    p = 2.7557319223985892511e-06 + r2 * p;
+    p = -0.00019841269841269841253 + r2 * p;
+    p = 0.0083333333333333332177 + r2 * p;
+    p = -0.16666666666666665741 + r2 * p;
+    return r + (r * r2) * p;
+}
+static inline double s1_cos_poly(double r2) {
+    double p = -1.1470745597729724507e-11 + r2 * 4.7794773323873852534e-14;
+    p = 2.0876756987868100187e-09 + r2 * p;
+    p = -2.7557319223985888276e-07 + r2 * p;
+    p = 2.4801587301587301566e-05 + r2 * p;
+    p = -0.0013888888888888889419 + r2 * p;
+    p = 0.041666666666666664354 + r2 * p;
+    p = -0.5 + r2 * p;
+    return 1.0 + r2 * p;
+}
+static inline int64_t s1_trig_reduce(double x, double *out_r) {
+    const double INV_PI2 = 0.636619772367581343076;
+    const double PI2_HI  = 0x1.921fb54400000p+0;
+    const double PI2_LO  = 0x1.0b4611a600000p-34;
+    const double PI2_LO2 = 0x1.3198a2e037073p-69;
+    double kd = x * INV_PI2;
+    int64_t k = (int64_t)(kd >= 0.0 ? (kd + 0.5) : (kd - 0.5));
+    double dk = (double)k;
+    *out_r = ((x - dk * PI2_HI) - dk * PI2_LO) - dk * PI2_LO2;
+    return k;
+}
 double s1_f64_sin(double x) {
-    double r = s1_wrap_pi(x);
-    double r2 = r * r, term = r, sum = r;
-    for (int i = 1; i <= 16; ++i) { term *= -r2 / (double)((2 * i) * (2 * i + 1)); sum += term; }
-    return sum;
+    if (__builtin_expect(!(x == x) || x == 1.0 / 0.0 || x == -1.0 / 0.0, 0)) return 0.0 / 0.0;
+    if (__builtin_expect(x > 1e8 || x < -1e8, 0)) x = s1_wrap_pi(x);
+    double r = 0.0;
+    int64_t k = s1_trig_reduce(x, &r);
+    double r2 = r * r;
+    int64_t q = k & 3;
+    double res = (q & 1) ? s1_cos_poly(r2) : s1_sin_poly(r, r2);
+    return (q & 2) ? -res : res;
 }
 double s1_f64_cos(double x) {
-    double r = s1_wrap_pi(x);
-    double r2 = r * r, term = 1.0, sum = 1.0;
-    for (int i = 1; i <= 16; ++i) { term *= -r2 / (double)((2 * i - 1) * (2 * i)); sum += term; }
-    return sum;
+    if (__builtin_expect(!(x == x) || x == 1.0 / 0.0 || x == -1.0 / 0.0, 0)) return 0.0 / 0.0;
+    if (__builtin_expect(x > 1e8 || x < -1e8, 0)) x = s1_wrap_pi(x);
+    double r = 0.0;
+    int64_t k = s1_trig_reduce(x, &r);
+    double r2 = r * r;
+    int64_t q = (k + 1) & 3;
+    double res = (q & 1) ? s1_cos_poly(r2) : s1_sin_poly(r, r2);
+    return (q & 2) ? -res : res;
 }
 double s1_f64_tan(double x) { return s1_f64_sin(x) / s1_f64_cos(x); }
 double s1_f64_sinh(double x) { return 0.5 * (s1_f64_exp(x) - s1_f64_exp(-x)); }
