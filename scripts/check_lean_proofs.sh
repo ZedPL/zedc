@@ -51,7 +51,11 @@ PROOF_FILES=(
   "verify/lean/IfConvertImmRematSound.lean"
   "verify/lean/ParseNumDomainSound.lean"
   "verify/lean/PerceusZeroAliasMemorySound.lean"
-  "verify/lean/NetWireCodecSound.lean"
+  "verify/lean/NetWireCodecSound.lean
+  verify/lean/TaggedGuardBubbleSound.lean
+  verify/lean/MlKemNttRingSound.lean
+  verify/lean/SelfTcoInlineSound.lean
+  verify/lean/PgoColdLayoutSound.lean"
 )
 
 cd "${REPO_ROOT}"
