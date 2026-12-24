@@ -1,0 +1,495 @@
+//! Pure-Zed (`PortCaps = []`) LZ4 Block & Frame Codec + XXH32 (`zed/lib/compress/lz4_stream.zed`).
+//!
+//! Implements XXH32 (`xxh32`), LZ4 block compression/decompression (`lz4_compress_block`,
+//! `lz4_decompress_block`), and LZ4 Frame v1.6 compression/decompression (`lz4_compress_frame`,
+//! `lz4_decompress_frame`) with independent 64 KiB blocks, per-block checksums, content size, and content
+//! checksums. All functions are pure, deterministic, bounds-checked, and fail-closed via [Lz4Err]
+//! (`#corruptHeader | #badChecksum | #truncated | #outputOverflow`).
+
+/// Named XXH32, LZ4 block, and LZ4 frame format constants.
+local LZ4_C = {
+    #u32Mask -> 4294967295,
+    #u16Mask -> 65535,
+    #u8Mask -> 255,
+    #p1 -> 2654435761,
+    #p2 -> 2246822519,
+    #p3 -> 3266489917,
+    #p4 -> 668265263,
+    #p5 -> 374761393,
+    #minMatch -> 4,
+    #mfLimit -> 12,
+    #lastLit -> 5,
+    #maxDist -> 65535,
+    #hashSize -> 4096,
+    #hashShift -> 20,
+    #nibble -> 15,
+    #frameMagic -> 407708164,
+    #flgDefault -> 124,
+    #bd64k -> 64,
+    #blk64k -> 65536,
+    #blk256k -> 262144,
+    #blk1m -> 1048576,
+    #blk4m -> 4194304,
+    #uncompBit -> 2147483648,
+    #sizeMask -> 2147483647,
+    #minFrame -> 11,
+};
+
+/// Fail-closed error union for LZ4 block and frame decoding.
+type Lz4Err = #corruptHeader | #badChecksum | #truncated | #outputOverflow;
+
+local struct XxhInit { p: int = 0, h: int = 0 }
+
+local struct LenRes { val: int = 0, pos: int = 0, more: bool = true, err: Lz4Err | #ok = #ok }
+
+local struct DecSt { ip: int = 0, out: [int] = [], done: bool = false, err: Lz4Err | #ok = #ok }
+
+local struct CompSt { ip: int = 0, anchor: int = 0, ht: [int] = [], out: [int] = [] }
+
+local struct FrmHdr {
+    pos: int = 0,
+    blk_max: int = 0,
+    b_chk: bool = false,
+    has_csize: bool = false,
+    has_cchk: bool = false,
+    csize: int = 0,
+}
+
+local struct FrmLoop {
+    pos: int = 0,
+    total: int = 0,
+    chunks: [Bytes] = [],
+    done: bool = false,
+    err: Lz4Err | #ok = #ok,
+}
+
+local to_u8(x: int) -> int[0..=255] = if x >= 0 && x <= LZ4_C[#u8Mask] { x } else { 0 };
+
+local b_at(bs: Bytes, i: int) -> int[0..=255] = bs.get(i) else #outOfBounds -> @sentinel 0;
+
+local a_at(xs: [int], i: int) -> int = if i >= 0 && i < xs.len { xs[i] } else { 0 };
+
+local a_set(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len { xs.set(i, v) } else { xs };
+
+local u32(x: int) -> int = bitAnd(x, LZ4_C[#u32Mask]);
+
+local mul32(a: int, b: int) -> int {
+    au = u32(a);
+    bu = u32(b);
+    u32(bitAnd(au, LZ4_C[#u16Mask]) * bu + shl(bitAnd(shr(au, 16) * bu, LZ4_C[#u16Mask]), 16))
+}
+
+local rotl32(x: int, r: int) -> int = u32(bitOr(shl(u32(x), r), shr(u32(x), 32 - r)));
+
+local read_u32_le(bs: Bytes, off: int) -> int = bitOr(
+    bitOr(b_at(bs, off), shl(b_at(bs, off + 1), 8)),
+    bitOr(shl(b_at(bs, off + 2), 16), shl(b_at(bs, off + 3), 24)),
+);
+
+local u32_bytes(v: int) -> Bytes = Bytes(
+    to_u8(bitAnd(v, LZ4_C[#u8Mask])),
+    to_u8(bitAnd(shr(v, 8), LZ4_C[#u8Mask])),
+    to_u8(bitAnd(shr(v, 16), LZ4_C[#u8Mask])),
+    to_u8(bitAnd(shr(v, 24), LZ4_C[#u8Mask])),
+);
+
+local join_bytes(chunks: [Bytes]) -> Bytes = if chunks.len == 0 { Bytes() } else {
+    fin = loop {
+        initial .cur = chunks;
+        while cur.len > 1;
+        cur' = loop i {
+            initial .nxt: [Bytes] = [];
+            while i * 2 < cur.len;
+            j = i * 2;
+            a = if j < cur.len { cur[j] } else { Bytes() };
+            nxt' = if j + 1 < cur.len { nxt.push(a ++ cur[j + 1]) } else { nxt.push(a) };
+        }.nxt;
+    }.cur;
+    if fin.len > 0 { fin[0] } else { Bytes() }
+};
+
+local ints_to_bytes(xs: [int]) -> Bytes = if xs.len == 0 { Bytes() } else {
+    full = xs.len / 8;
+    c1 = for i in 0..<full {
+        p = i * 8;
+        Bytes(
+            to_u8(a_at(xs, p)),
+            to_u8(a_at(xs, p + 1)),
+            to_u8(a_at(xs, p + 2)),
+            to_u8(a_at(xs, p + 3)),
+            to_u8(a_at(xs, p + 4)),
+            to_u8(a_at(xs, p + 5)),
+            to_u8(a_at(xs, p + 6)),
+            to_u8(a_at(xs, p + 7)),
+        )
+    };
+    join_bytes(
+        loop i {
+            initial .cs = c1;
+            while full * 8 + i < xs.len;
+            cs' = cs.push(Bytes(to_u8(a_at(xs, full * 8 + i))));
+        }.cs,
+    )
+};
+
+local xxh_round(acc: int, lane: int) -> int = mul32(
+    rotl32(u32(acc + mul32(lane, LZ4_C[#p2])), 13),
+    LZ4_C[#p1],
+);
+
+/// Computes the standard 32-bit XXH32 hash of [data] with unsigned 32-bit [seed].
+///
+/// ## Params
+/// - [data]: Input byte buffer to hash.
+/// - [seed]: 32-bit seed value (masked to `0..=0xFFFFFFFF`).
+///
+/// ## Returns
+/// Unsigned 32-bit XXH32 digest in `0..=0xFFFFFFFF`.
+xxh32(data: Bytes, seed: int) -> int {
+    n = data.len;
+    s = u32(seed);
+    st = if n >= 16 {
+        lp = loop {
+            initial .p = 0;
+            initial .v1 = u32(s + LZ4_C[#p1] + LZ4_C[#p2]);
+            initial .v2 = u32(s + LZ4_C[#p2]);
+            initial .v3 = s;
+            initial .v4 = u32(s - LZ4_C[#p1]);
+            while p + 16 <= n;
+            v1' = xxh_round(v1, read_u32_le(data, p));
+            v2' = xxh_round(v2, read_u32_le(data, p + 4));
+            v3' = xxh_round(v3, read_u32_le(data, p + 8));
+            v4' = xxh_round(v4, read_u32_le(data, p + 12));
+            p' = p + 16;
+        };
+        XxhInit(p: lp.p, h: u32(rotl32(lp.v1, 1) + rotl32(lp.v2, 7) + rotl32(lp.v3, 12) + rotl32(lp.v4, 18)))
+    } else { XxhInit(p: 0, h: u32(s + LZ4_C[#p5])) };
+    lp4 = loop {
+        initial .p = st.p;
+        initial .h = u32(st.h + n);
+        while p + 4 <= n;
+        h' = mul32(rotl32(u32(h + mul32(read_u32_le(data, p), LZ4_C[#p3])), 17), LZ4_C[#p4]);
+        p' = p + 4;
+    };
+    lp1 = loop {
+        initial .p = lp4.p;
+        initial .h = lp4.h;
+        while p < n;
+        h' = mul32(rotl32(u32(h + mul32(b_at(data, p), LZ4_C[#p5])), 11), LZ4_C[#p1]);
+        p' = p + 1;
+    };
+    h1 = mul32(bitXor(lp1.h, shr(lp1.h, 15)), LZ4_C[#p2]);
+    h2 = mul32(bitXor(h1, shr(h1, 13)), LZ4_C[#p3]);
+    u32(bitXor(h2, shr(h2, 16)))
+}
+
+local push_extra_len(out: [int], rem: int) -> [int] = loop {
+    initial .acc = out;
+    initial .r = rem;
+    while r >= LZ4_C[#u8Mask];
+    acc' = acc.push(LZ4_C[#u8Mask]);
+    r' = r - LZ4_C[#u8Mask];
+}.acc.push(rem mod LZ4_C[#u8Mask]);
+
+local push_slice(out: [int], src: Bytes, start: int, count: int) -> [int] = loop i {
+    initial .acc = out;
+    while i < count;
+    acc' = acc.push(b_at(src, start + i));
+}.acc;
+
+local emit_literals_only(out: [int], src: Bytes, anchor: int, lit_len: int) -> [int] {
+    ln = if lit_len < LZ4_C[#nibble] { lit_len } else { LZ4_C[#nibble] };
+    o1 = out.push(shl(ln, 4));
+    o2 = if lit_len >= LZ4_C[#nibble] { push_extra_len(o1, lit_len - LZ4_C[#nibble]) } else { o1 };
+    push_slice(o2, src, anchor, lit_len)
+}
+
+local emit_seq(out: [int], src: Bytes, anchor: int, lit_len: int, dist: int, mlen: int) -> [int] {
+    ml_code = mlen - LZ4_C[#minMatch];
+    ln = if lit_len < LZ4_C[#nibble] { lit_len } else { LZ4_C[#nibble] };
+    mn = if ml_code < LZ4_C[#nibble] { ml_code } else { LZ4_C[#nibble] };
+    o1 = out.push(bitOr(shl(ln, 4), mn));
+    o2 = if lit_len >= LZ4_C[#nibble] { push_extra_len(o1, lit_len - LZ4_C[#nibble]) } else { o1 };
+    o3 = push_slice(o2, src, anchor, lit_len);
+    o4 = o3.push(bitAnd(dist, LZ4_C[#u8Mask])).push(bitAnd(shr(dist, 8), LZ4_C[#u8Mask]));
+    if ml_code >= LZ4_C[#nibble] { push_extra_len(o4, ml_code - LZ4_C[#nibble]) } else { o4 }
+}
+
+local extend_match(src: Bytes, cand: int, ip: int, mlim: int) -> int = loop {
+    initial .ml = LZ4_C[#minMatch];
+    while ip + ml < mlim && b_at(src, cand + ml) == b_at(src, ip + ml);
+    ml' = ml + 1;
+}.ml;
+
+local hash4(src: Bytes, ip: int) -> int = shr(mul32(read_u32_le(src, ip), LZ4_C[#p1]), LZ4_C[#hashShift]);
+
+/// Compresses [src] using the standard LZ4 block format with a 4096-entry hash table.
+///
+/// ## Params
+/// - [src]: Uncompressed input bytes.
+///
+/// ## Returns
+/// Standard LZ4-compressed block bytes (empty `Bytes()` when [src] is empty).
+lz4_compress_block(src: Bytes) -> Bytes {
+    n = src.len;
+    if n == 0 { Bytes() } else if n <= LZ4_C[#mfLimit] {
+        ints_to_bytes(emit_literals_only([], src, 0, n))
+    } else {
+        mflim = n - LZ4_C[#mfLimit];
+        mlim = n - LZ4_C[#lastLit];
+        ht0 = for _ in 0..<LZ4_C[#hashSize] { -1 };
+        fin = loop {
+            initial .st = CompSt(ip: 1, anchor: 0, ht: a_set(ht0, hash4(src, 0), 0), out: []);
+            while st.ip <= mflim;
+            h = hash4(src, st.ip);
+            cand = a_at(st.ht, h);
+            ht1 = a_set(st.ht, h, st.ip);
+            dist = st.ip - cand;
+            is_match = cand >= 0
+                && dist >= 1
+                && dist <= LZ4_C[#maxDist]
+                && read_u32_le(src, cand) == read_u32_le(src, st.ip);
+            st' = if is_match {
+                ml = extend_match(src, cand, st.ip, mlim);
+                o1 = emit_seq(st.out, src, st.anchor, st.ip - st.anchor, dist, ml);
+                CompSt(ip: st.ip + ml, anchor: st.ip + ml, ht: ht1, out: o1)
+            } else { st with { ip = st.ip + 1, ht = ht1 } };
+        }.st;
+        rem = n - fin.anchor;
+        ints_to_bytes(
+            if rem > 0 || fin.out.len == 0 { emit_literals_only(fin.out, src, fin.anchor, rem) } else {
+                fin.out
+            },
+        )
+    }
+}
+
+local read_extra_len(src: Bytes, pos0: int, base: int, cap: int) -> LenRes = loop {
+    initial .st = LenRes(val: base, pos: pos0, more: true, err: #ok);
+    while st.more && st.err is #ok;
+    st' = if st.pos >= src.len { st with { more = false, err = #truncated } } else {
+        b = b_at(src, st.pos);
+        nv = st.val + b;
+        if nv > cap { st with { more = false, err = #outputOverflow } } else {
+            st with { val = nv, pos = st.pos + 1, more = b == LZ4_C[#u8Mask] }
+        }
+    };
+}.st;
+
+local copy_match(out: [int], dist: int, mlen: int) -> [int] = loop i {
+    initial .acc = out;
+    while i < mlen;
+    acc' = acc.push(a_at(acc, acc.len - dist));
+}.acc;
+
+local dec_block_step(src: Bytes, st: DecSt, max_out: int) -> DecSt {
+    tok = b_at(src, st.ip);
+    ln0 = shr(tok, 4);
+    mn0 = bitAnd(tok, LZ4_C[#nibble]);
+    rem_cap = max_out - st.out.len;
+    lr = if ln0 == LZ4_C[#nibble] { read_extra_len(src, st.ip + 1, ln0, rem_cap) } else if ln0 > rem_cap {
+        LenRes(more: false, err: #outputOverflow)
+    } else { LenRes(val: ln0, pos: st.ip + 1, more: false, err: #ok) };
+    match lr.err {
+        #ok -> if lr.pos + lr.val > src.len { st with { err = #truncated } } else {
+            o1 = push_slice(st.out, src, lr.pos, lr.val);
+            p1 = lr.pos + lr.val;
+            if p1 == src.len {
+                if mn0 != 0 { st with { err = #truncated } } else {
+                    DecSt(ip: p1, out: o1, done: true, err: #ok)
+                }
+            } else if p1 + 2 > src.len { st with { err = #truncated } } else {
+                dist = bitOr(b_at(src, p1), shl(b_at(src, p1 + 1), 8));
+                if dist == 0 || dist > o1.len { st with { err = #corruptHeader } } else {
+                    mcap = max_out - o1.len;
+                    bm = mn0 + LZ4_C[#minMatch];
+                    mr = if mn0 == LZ4_C[#nibble] { read_extra_len(src, p1 + 2, bm, mcap) } else if bm
+                        > mcap { LenRes(more: false, err: #outputOverflow) } else {
+                        LenRes(val: bm, pos: p1 + 2, more: false, err: #ok)
+                    };
+                    match mr.err {
+                        #ok -> DecSt(
+                            ip: mr.pos,
+                            out: copy_match(o1, dist, mr.val),
+                            done: mr.pos == src.len,
+                            err: #ok,
+                        ),
+                        e -> st with { err = e },
+                    }
+                }
+            }
+        },
+        e -> st with { err = e },
+    }
+}
+
+/// Decompresses an LZ4 block [src] with strict bounds checking up to [max_output] bytes.
+///
+/// ## Params
+/// - [src]: LZ4-compressed block bytes.
+/// - [max_output]: Maximum allowed decompressed output length in bytes (`>= 0`).
+///
+/// ## Returns
+/// Decompressed `Bytes`, or `#truncated`, `#corruptHeader`, or `#outputOverflow`.
+lz4_decompress_block(src: Bytes, max_output: int) -> Bytes | Lz4Err {
+    if max_output < 0 { #outputOverflow } else if src.len == 0 { Bytes() } else {
+        fin = loop {
+            initial .st = DecSt();
+            while !st.done && st.err is #ok && st.ip < src.len;
+            st' = dec_block_step(src, st, max_output);
+        }.st;
+        match fin.err { #ok -> ints_to_bytes(fin.out), e -> e }
+    }
+}
+
+local u64_le_bytes(v: int) -> Bytes = u32_bytes(u32(v)) ++ u32_bytes(u32(shr(v, 32)));
+
+local read_u64_le(bs: Bytes, off: int) -> int = bitOr(
+    read_u32_le(bs, off),
+    shl(read_u32_le(bs, off + 4), 32),
+);
+
+local blk_max_for_id(id: int) -> int = match id {
+    4 -> LZ4_C[#blk64k],
+    5 -> LZ4_C[#blk256k],
+    6 -> LZ4_C[#blk1m],
+    7 -> LZ4_C[#blk4m],
+    _ -> 0,
+};
+
+/// Compresses [src] into a standard LZ4 Frame v1.6 byte stream (64 KiB independent blocks, per-block XXH32
+/// checksums, 8-byte content size, header checksum, EndMark, and content XXH32 checksum).
+///
+/// ## Params
+/// - [src]: Uncompressed input bytes.
+///
+/// ## Returns
+/// Valid LZ4 Frame v1.6 `Bytes`.
+lz4_compress_frame(src: Bytes) -> Bytes {
+    n = src.len;
+    fdesc = Bytes(to_u8(LZ4_C[#flgDefault]), to_u8(LZ4_C[#bd64k])) ++ u64_le_bytes(n);
+    hc = to_u8(bitAnd(shr(xxh32(fdesc, 0), 8), LZ4_C[#u8Mask]));
+    hdr = u32_bytes(LZ4_C[#frameMagic]) ++ fdesc ++ Bytes(hc);
+    blks = loop {
+        initial .off = 0;
+        initial .cs: [Bytes] = [hdr];
+        while off < n;
+        end = if off + LZ4_C[#blk64k] < n { off + LZ4_C[#blk64k] } else { n };
+        raw = src.slice(off, end);
+        comp = lz4_compress_block(raw);
+        use_comp = comp.len < raw.len;
+        payload = if use_comp { comp } else { raw };
+        sz_hdr = if use_comp { payload.len } else { bitOr(payload.len, LZ4_C[#uncompBit]) };
+        cs' = cs.push(u32_bytes(sz_hdr) ++ payload ++ u32_bytes(xxh32(payload, 0)));
+        off' = end;
+    }.cs;
+    join_bytes(blks.push(u32_bytes(0) ++ u32_bytes(xxh32(src, 0))))
+}
+
+local parse_frame_hdr(frame: Bytes, max_out: int) -> FrmHdr | Lz4Err {
+    if frame.len < LZ4_C[#minFrame] { #truncated } else if read_u32_le(frame, 0) != LZ4_C[#frameMagic] {
+        #corruptHeader
+    } else {
+        flg = b_at(frame, 4);
+        bd = b_at(frame, 5);
+        b_chk = bitAnd(flg, 16) != 0;
+        has_csize = bitAnd(flg, 8) != 0;
+        has_cchk = bitAnd(flg, 4) != 0;
+        bad_flg = bitAnd(shr(flg, 6), 3) != 1 || bitAnd(flg, 32) == 0 || bitAnd(flg, 3) != 0;
+        blk_max = blk_max_for_id(bitAnd(shr(bd, 4), 7));
+        if bad_flg || bitAnd(bd, 143) != 0 || blk_max == 0 { #corruptHeader } else {
+            hc_off = if has_csize { 14 } else { 6 };
+            if hc_off + 1 > frame.len { #truncated } else {
+                csize = if has_csize { read_u64_le(frame, 6) } else { 0 };
+                calc_hc = bitAnd(shr(xxh32(frame.slice(4, hc_off), 0), 8), LZ4_C[#u8Mask]);
+                if b_at(frame, hc_off) != calc_hc { #badChecksum } else if has_csize
+                    && (csize < 0 || csize > max_out) { #outputOverflow } else {
+                    FrmHdr(pos: hc_off + 1, blk_max:, b_chk:, has_csize:, has_cchk:, csize:)
+                }
+            }
+        }
+    }
+}
+
+local dec_frame_step(frame: Bytes, hdr: FrmHdr, st: FrmLoop, max_out: int) -> FrmLoop {
+    if st.pos + 4 > frame.len { st with { err = #truncated } } else {
+        raw_sz = read_u32_le(frame, st.pos);
+        p1 = st.pos + 4;
+        if raw_sz == 0 { st with { pos = p1, done = true } } else {
+            uncomp = bitAnd(raw_sz, LZ4_C[#uncompBit]) != 0;
+            bsz = bitAnd(raw_sz, LZ4_C[#sizeMask]);
+            if bsz > hdr.blk_max { st with { err = #corruptHeader } } else if p1 + bsz > frame.len {
+                st with { err = #truncated }
+            } else {
+                blk = frame.slice(p1, p1 + bsz);
+                p2 = p1 + bsz;
+                chk_ok = if !hdr.b_chk { #ok } else if p2 + 4 > frame.len { #truncated } else if xxh32(blk, 0)
+                    != read_u32_le(frame, p2) { #badChecksum } else { #ok };
+                p3 = if hdr.b_chk { p2 + 4 } else { p2 };
+                match chk_ok {
+                    #ok -> {
+                        rem = max_out - st.total;
+                        if uncomp {
+                            if bsz > rem { st with { err = #outputOverflow } } else {
+                                st with { pos = p3, total = st.total + bsz, chunks = st.chunks.push(blk) }
+                            }
+                        } else {
+                            bcap = if hdr.blk_max < rem { hdr.blk_max } else { rem };
+                            match lz4_decompress_block(blk, bcap) {
+                                #corruptHeader -> st with { err = #corruptHeader },
+                                #badChecksum -> st with { err = #badChecksum },
+                                #truncated -> st with { err = #truncated },
+                                #outputOverflow -> st with { err = #outputOverflow },
+                                dec -> st with {
+                                    pos = p3,
+                                    total = st.total + dec.len,
+                                    chunks = st.chunks.push(dec),
+                                },
+                            }
+                        }
+                    },
+                    e -> st with { err = e },
+                }
+            }
+        }
+    }
+}
+
+/// Decompresses and verifies an LZ4 Frame v1.6 byte stream up to [max_output] bytes.
+///
+/// ## Params
+/// - [frame]: Complete LZ4 Frame v1.6 byte buffer.
+/// - [max_output]: Maximum allowed decompressed output length in bytes (`>= 0`).
+///
+/// ## Returns
+/// Verified decompressed `Bytes`, or `#corruptHeader`, `#badChecksum`, `#truncated`, or `#outputOverflow`.
+lz4_decompress_frame(frame: Bytes, max_output: int) -> Bytes | Lz4Err {
+    if max_output < 0 { #outputOverflow } else {
+        match parse_frame_hdr(frame, max_output) {
+            #corruptHeader -> #corruptHeader,
+            #badChecksum -> #badChecksum,
+            #truncated -> #truncated,
+            #outputOverflow -> #outputOverflow,
+            hdr -> {
+                fin = loop {
+                    initial .st = FrmLoop(pos: hdr.pos);
+                    while !st.done && st.err is #ok;
+                    st' = dec_frame_step(frame, hdr, st, max_output);
+                }.st;
+                match fin.err {
+                    #ok -> {
+                        end_p = if hdr.has_cchk { fin.pos + 4 } else { fin.pos };
+                        if end_p > frame.len { #truncated } else if end_p != frame.len {
+                            #corruptHeader
+                        } else {
+                            out = join_bytes(fin.chunks);
+                            if hdr.has_csize && out.len != hdr.csize { #corruptHeader } else if hdr.has_cchk
+                                && xxh32(out, 0) != read_u32_le(frame, fin.pos) { #badChecksum } else { out }
+                        }
+                    },
+                    e -> e,
+                }
+            },
+        }
+    }
+}
