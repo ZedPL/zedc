@@ -1,0 +1,469 @@
+//! LSM-Tree Memtable + 64-bit Double-Hashed Bloom Filter + Multi-Way SSTable Compaction (`PortCaps = []`).
+//!
+//! Runs `scale` independent rounds (`1x: 1536 ops`, `8x: 12288 ops`, `O(scale)`). Maintains a sorted memtable
+//! (`MEM_CAP = 64`), immutable L0 SSTable runs (`L0_MAX = 4`) with 1024-bit 4-probe double-hashed Bloom
+//! filters, tombstone deletion, k-way merge L0->L1 compaction with bottom-level tombstone GC, and mixed
+//! point-get + k-way merge range-scan workloads with exact FNV-1a 64-bit digest verification.
+
+local ENTRY_W: int = 4;
+
+local MEM_CAP: int = 64;
+
+local L0_MAX: int = 4;
+
+local BLOOM_WORDS: int = 32;
+
+local BLOOM_BITS: int = 1024;
+
+local BLOOM_MASK: int = 1023;
+
+local BLOOM_K: int = 4;
+
+local OPS_PER_ROUND: int = 1536;
+
+local MIXED_CUTOFF: int = 1152;
+
+local KEY_SPACE: int = 1024;
+
+local QUERY_SPACE: int = 1408;
+
+local U32_MASK: int = 4294967295;
+
+local FNV_INIT_HI: int = 3421674724;
+
+local FNV_INIT_LO: int = 2216829733;
+
+local LCG_MASK: int = 2147483647;
+
+/// LSM-Tree engine state holding sorted memtable, L0 runs, compacted L1 run, and metrics.
+struct LsmDb {
+    mem: [int] = [],
+    l0_data: [int] = [],
+    l0_off: [int] = [],
+    l0_len: [int] = [],
+    l0_min: [int] = [],
+    l0_max: [int] = [],
+    l0_bloom: [int] = [],
+    l1_data: [int] = [],
+    l1_bloom: [int] = [],
+    l1_min: int = 0,
+    l1_max: int = 0,
+    l1_len: int = 0,
+    seq: int = 0,
+    st: [int] = [],
+}
+
+local gi(a: [int], i: int) -> int = if i >= 0 && i < a.len { a[i] } else { 0 };
+
+local si(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local with_st(db: LsmDb, st_n: [int]) -> LsmDb = LsmDb(
+    mem: db.mem,
+    l0_data: db.l0_data,
+    l0_off: db.l0_off,
+    l0_len: db.l0_len,
+    l0_min: db.l0_min,
+    l0_max: db.l0_max,
+    l0_bloom: db.l0_bloom,
+    l1_data: db.l1_data,
+    l1_bloom: db.l1_bloom,
+    l1_min: db.l1_min,
+    l1_max: db.l1_max,
+    l1_len: db.l1_len,
+    seq: db.seq,
+    st: st_n,
+);
+
+local lcg_next(s: int) -> int = bitAnd(s * 1103515245 + 12345, LCG_MASK);
+
+local fnv_u32(hi0: int, lo0: int, v: int) -> (int, int) {
+    r = loop k {
+        initial .hi = hi0;
+        initial .lo = lo0;
+        while k < 4;
+        x = bitXor(lo, bitAnd(shr(v, k * 8), 255));
+        p = x * 435;
+        hi' = bitAnd(hi * 435 + shr(p, 32) + bitAnd(x, 16777215) * 256, U32_MASK);
+        lo' = bitAnd(p, U32_MASK);
+    };
+    (r.hi, r.lo)
+}
+
+local fnv_u64(hi: int, lo: int, v: int) -> (int, int) {
+    (h1, l1) = fnv_u32(hi, lo, bitAnd(v, U32_MASK));
+    fnv_u32(h1, l1, bitAnd(shr(v, 32), U32_MASK))
+}
+
+local hex_d(n: int) -> Utf8String = if n < 10 { "${n}" } else if n == 10 { "a" } else if n == 11 {
+    "b"
+} else if n == 12 { "c" } else if n == 13 { "d" } else if n == 14 { "e" } else { "f" };
+
+local u32_hex(v: int) -> Utf8String = for k in 0..<8 { hex_d(bitAnd(shr(v, (7 - k) * 4), 15)) }.concat("");
+
+local parse_pos_int(s: Utf8String, def_val: int) -> int {
+    bs = s.bytes();
+    r = loop i {
+        initial .acc = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bs[i];
+        valid = b >= 48 && b <= 57 && acc <= 100000;
+        acc' = if valid { acc * 10 + (b - 48) } else { acc };
+        ok' = valid;
+    };
+    if r.ok && r.acc > 0 && r.acc <= 1000000 { r.acc } else { def_val }
+}
+
+local bloom_hashes(key: int) -> (int, int) {
+    (hi0, lo0) = fnv_u64(FNV_INIT_HI, FNV_INIT_LO, key);
+    (hi1, lo1) = fnv_u32(hi0, lo0, bitXor(key, 1597334677));
+    (lo1, bitOr(hi1, 1))
+}
+
+local bloom_add_key(bf0: [int], key: int) -> [int] {
+    (h1, h2) = bloom_hashes(key);
+    loop p {
+        initial .bf = bf0;
+        while p < BLOOM_K;
+        idx = bitAnd(h1 + p * h2, BLOOM_MASK);
+        w = shr(idx, 5);
+        m = shl(1, bitAnd(idx, 31));
+        bf' = si(bf, w, bitOr(gi(bf, w), m));
+    }.bf
+}
+
+local bloom_build(entries: [int], n: int) -> [int] = loop i {
+    initial .bf = for _w in 0..<BLOOM_WORDS { 0 };
+    while i < n;
+    bf' = bloom_add_key(bf, gi(entries, i * ENTRY_W));
+}.bf;
+
+local bloom_may_contain(bloom: [int], base: int, key: int) -> bool {
+    (h1, h2) = bloom_hashes(key);
+    loop p {
+        initial .ok = true;
+        while p < BLOOM_K && ok;
+        idx = bitAnd(h1 + p * h2, BLOOM_MASK);
+        w = base + shr(idx, 5);
+        m = shl(1, bitAnd(idx, 31));
+        ok' = bitAnd(gi(bloom, w), m) != 0;
+    }.ok
+}
+
+local lower_bound_run(data: [int], off: int, len: int, key: int) -> int = loop _i {
+    initial .lo = 0;
+    initial .hi = len;
+    while lo < hi;
+    mid = shr(lo + hi, 1);
+    lt = gi(data, (off + mid) * ENTRY_W) < key;
+    lo' = if lt { mid + 1 } else { lo };
+    hi' = if lt { hi } else { mid };
+}.lo;
+
+local append_all(dst0: [int], src: [int]) -> [int] = loop i {
+    initial .dst = dst0;
+    while i < src.len;
+    dst' = dst.push(gi(src, i));
+}.dst;
+
+local merge_src_entry(db: LsmDb, s: int, ps: int, l0_cnt: int) -> (int, int, int, int) {
+    if s == 0 {
+        b = ps * ENTRY_W;
+        (gi(db.mem, b), gi(db.mem, b + 1), gi(db.mem, b + 2), gi(db.mem, b + 3))
+    } else if s <= l0_cnt {
+        b = (gi(db.l0_off, l0_cnt - s) + ps) * ENTRY_W;
+        (gi(db.l0_data, b), gi(db.l0_data, b + 1), gi(db.l0_data, b + 2), gi(db.l0_data, b + 3))
+    } else {
+        b = ps * ENTRY_W;
+        (gi(db.l1_data, b), gi(db.l1_data, b + 1), gi(db.l1_data, b + 2), gi(db.l1_data, b + 3))
+    }
+}
+
+local merge_min_key(db: LsmDb, pos: [int], lim: [int], l0_cnt: int, k: int, hi: int) -> int = loop s {
+    initial .mk = -1;
+    while s < k;
+    ps = gi(pos, s);
+    mk' = if ps < gi(lim, s) {
+        (key, _v, _sq, _kd) = merge_src_entry(db, s, ps, l0_cnt);
+        if key <= hi && (mk < 0 || key < mk) { key } else { mk }
+    } else { mk };
+}.mk;
+
+local merge_pick_step(db: LsmDb, pos0: [int], lim: [int], l0_cnt: int, k: int, mk: int) -> (
+    [int],
+    int,
+    int,
+    int,
+) {
+    r = loop s {
+        initial .pos = pos0;
+        initial .bv = 0;
+        initial .bs = -1;
+        initial .bk = 0;
+        while s < k;
+        ps = gi(pos, s);
+        active = ps < gi(lim, s);
+        (key, sv, sq, sk) = if active { merge_src_entry(db, s, ps, l0_cnt) } else { (-1, 0, -1, 0) };
+        hit = active && key == mk;
+        win = hit && sq > bs;
+        bv' = if win { sv } else { bv };
+        bs' = if win { sq } else { bs };
+        bk' = if win { sk } else { bk };
+        pos' = if hit { si(pos, s, ps + 1) } else { pos };
+    };
+    (r.pos, r.bv, r.bs, r.bk)
+}
+
+local lsm_compact(db: LsmDb) -> LsmDb {
+    l0_cnt = db.l0_len.len;
+    k = 1 + l0_cnt + if db.l1_len > 0 { 1 } else { 0 };
+    pos0 = for _s in 0..<k { 0 };
+    lim = for s in 0..<k {
+        if s == 0 { 0 } else if s <= l0_cnt { gi(db.l0_len, l0_cnt - s) } else { db.l1_len }
+    };
+    mr = loop _step {
+        initial .pos = pos0;
+        initial .out = [];
+        initial .drop = 0;
+        initial .done = false;
+        while !done;
+        mk = merge_min_key(db, pos, lim, l0_cnt, k, LCG_MASK);
+        (pos1, bv, bs, bk) = if mk >= 0 { merge_pick_step(db, pos, lim, l0_cnt, k, mk) } else {
+            (pos, 0, -1, 0)
+        };
+        pos' = pos1;
+        out' = if mk >= 0 && bk == 1 { out.push(mk).push(bv).push(bs).push(1) } else { out };
+        drop' = if mk >= 0 && bk == 0 { drop + 1 } else { drop };
+        done' = mk < 0;
+    };
+    n1 = shr(mr.out.len, 2);
+    bf1 = bloom_build(mr.out, n1);
+    st1 = si(si(db.st, 3, gi(db.st, 3) + 1), 4, gi(db.st, 4) + mr.drop);
+    LsmDb(
+        mem: db.mem,
+        l1_data: mr.out,
+        l1_bloom: bf1,
+        l1_min: if n1 > 0 { gi(mr.out, 0) } else { 0 },
+        l1_max: if n1 > 0 { gi(mr.out, (n1 - 1) * ENTRY_W) } else { 0 },
+        l1_len: n1,
+        seq: db.seq,
+        st: st1,
+    )
+}
+
+local lsm_flush(db: LsmDb) -> LsmDb {
+    n = shr(db.mem.len, 2);
+    if n == 0 { db } else {
+        bf = bloom_build(db.mem, n);
+        off = shr(db.l0_data.len, 2);
+        db1 = LsmDb(
+            mem: [],
+            l0_data: append_all(db.l0_data, db.mem),
+            l0_off: db.l0_off.push(off),
+            l0_len: db.l0_len.push(n),
+            l0_min: db.l0_min.push(gi(db.mem, 0)),
+            l0_max: db.l0_max.push(gi(db.mem, (n - 1) * ENTRY_W)),
+            l0_bloom: append_all(db.l0_bloom, bf),
+            l1_data: db.l1_data,
+            l1_bloom: db.l1_bloom,
+            l1_min: db.l1_min,
+            l1_max: db.l1_max,
+            l1_len: db.l1_len,
+            seq: db.seq,
+            st: si(db.st, 2, gi(db.st, 2) + 1),
+        );
+        if db1.l0_len.len >= L0_MAX { lsm_compact(db1) } else { db1 }
+    }
+}
+
+local lsm_write(db: LsmDb, key: int, val: int, kind: int) -> LsmDb {
+    sq = db.seq + 1;
+    n = shr(db.mem.len, 2);
+    pos = lower_bound_run(db.mem, 0, n, key);
+    b = pos * ENTRY_W;
+    mem1 = if pos < n && gi(db.mem, b) == key {
+        si(si(si(db.mem, b + 1, val), b + 2, sq), b + 3, kind)
+    } else {
+        for i in 0..<(n + 1) * ENTRY_W {
+            if i < b { gi(db.mem, i) } else if i == b { key } else if i == b + 1 { val } else if i == b + 2 {
+                sq
+            } else if i == b + 3 { kind } else { gi(db.mem, i - ENTRY_W) }
+        }
+    };
+    si_idx = if kind == 1 { 0 } else { 1 };
+    db1 = LsmDb(
+        mem: mem1,
+        l0_data: db.l0_data,
+        l0_off: db.l0_off,
+        l0_len: db.l0_len,
+        l0_min: db.l0_min,
+        l0_max: db.l0_max,
+        l0_bloom: db.l0_bloom,
+        l1_data: db.l1_data,
+        l1_bloom: db.l1_bloom,
+        l1_min: db.l1_min,
+        l1_max: db.l1_max,
+        l1_len: db.l1_len,
+        seq: sq,
+        st: si(db.st, si_idx, gi(db.st, si_idx) + 1),
+    );
+    if shr(db1.mem.len, 2) >= MEM_CAP { lsm_flush(db1) } else { db1 }
+}
+
+local lsm_get_l0(db: LsmDb, key: int) -> (int, int, int, int) {
+    l0_cnt = db.l0_len.len;
+    r = loop step {
+        initial .status = 0;
+        initial .val = 0;
+        initial .skips = 0;
+        initial .fps = 0;
+        while step < l0_cnt && status == 0;
+        idx = l0_cnt - 1 - step;
+        in_rng = key >= gi(db.l0_min, idx) && key <= gi(db.l0_max, idx);
+        may = in_rng && bloom_may_contain(db.l0_bloom, idx * BLOOM_WORDS, key);
+        off = gi(db.l0_off, idx);
+        len = gi(db.l0_len, idx);
+        p = if may { lower_bound_run(db.l0_data, off, len, key) } else { len };
+        b = (off + p) * ENTRY_W;
+        hit = may && p < len && gi(db.l0_data, b) == key;
+        knd = if hit { gi(db.l0_data, b + 3) } else { 0 };
+        status' = if hit { if knd == 1 { 1 } else { 2 } } else { 0 };
+        val' = if hit && knd == 1 { gi(db.l0_data, b + 1) } else { 0 };
+        skips' = if in_rng && !may { skips + 1 } else { skips };
+        fps' = if may && !hit { fps + 1 } else { fps };
+    };
+    (r.status, r.val, r.skips, r.fps)
+}
+
+local lsm_get(db: LsmDb, key: int) -> LsmDb {
+    mem_n = shr(db.mem.len, 2);
+    mp = if mem_n > 0 { lower_bound_run(db.mem, 0, mem_n, key) } else { 0 };
+    mhit = mem_n > 0 && mp < mem_n && gi(db.mem, mp * ENTRY_W) == key;
+    (st0, val0) = if mhit {
+        knd = gi(db.mem, mp * ENTRY_W + 3);
+        (if knd == 1 { 1 } else { 2 }, if knd == 1 { gi(db.mem, mp * ENTRY_W + 1) } else { 0 })
+    } else { (0, 0) };
+    (st1, val1, sk1, fp1) = if st0 == 0 { lsm_get_l0(db, key) } else { (st0, val0, 0, 0) };
+    l1_rng = st1 == 0 && db.l1_len > 0 && key >= db.l1_min && key <= db.l1_max;
+    l1_may = l1_rng && bloom_may_contain(db.l1_bloom, 0, key);
+    l1_p = if l1_may { lower_bound_run(db.l1_data, 0, db.l1_len, key) } else { db.l1_len };
+    l1_hit = l1_may && l1_p < db.l1_len && gi(db.l1_data, l1_p * ENTRY_W) == key;
+    (status, val) = if l1_hit {
+        knd = gi(db.l1_data, l1_p * ENTRY_W + 3);
+        (if knd == 1 { 1 } else { 2 }, if knd == 1 { gi(db.l1_data, l1_p * ENTRY_W + 1) } else { 0 })
+    } else { (st1, val1) };
+    sk2 = sk1 + if l1_rng && !l1_may { 1 } else { 0 };
+    fp2 = fp1 + if l1_may && !l1_hit { 1 } else { 0 };
+    s_idx = if status == 1 { 5 } else if status == 2 { 6 } else { 7 };
+    (h1, l1) = fnv_u32(gi(db.st, 12), gi(db.st, 13), status);
+    (h2, l2) = fnv_u64(h1, l1, val);
+    st_n = si(
+        si(
+            si(si(si(db.st, s_idx, gi(db.st, s_idx) + 1), 8, gi(db.st, 8) + sk2), 9, gi(db.st, 9) + fp2),
+            12,
+            h2,
+        ),
+        13,
+        l2,
+    );
+    with_st(db, st_n)
+}
+
+local lsm_scan(db: LsmDb, lo: int, hi: int, track: bool) -> (LsmDb, int) {
+    l0_cnt = db.l0_len.len;
+    mem_n = shr(db.mem.len, 2);
+    k = 1 + l0_cnt + if db.l1_len > 0 { 1 } else { 0 };
+    pos0 = for s in 0..<k {
+        if s == 0 { if mem_n > 0 { lower_bound_run(db.mem, 0, mem_n, lo) } else { 0 } } else if s <= l0_cnt {
+            r = l0_cnt - s;
+            len = gi(db.l0_len, r);
+            if gi(db.l0_max, r) < lo || gi(db.l0_min, r) > hi { len } else {
+                lower_bound_run(db.l0_data, gi(db.l0_off, r), len, lo)
+            }
+        } else if db.l1_max < lo || db.l1_min > hi { db.l1_len } else {
+            lower_bound_run(db.l1_data, 0, db.l1_len, lo)
+        }
+    };
+    lim = for s in 0..<k {
+        if s == 0 { mem_n } else if s <= l0_cnt { gi(db.l0_len, l0_cnt - s) } else { db.l1_len }
+    };
+    sr = loop _step {
+        initial .pos = pos0;
+        initial .rows = 0;
+        initial .sum = 0;
+        initial .fh = gi(db.st, 12);
+        initial .fl = gi(db.st, 13);
+        initial .done = false;
+        while !done;
+        mk = merge_min_key(db, pos, lim, l0_cnt, k, hi);
+        (pos1, bv, _bs, bk) = if mk >= 0 { merge_pick_step(db, pos, lim, l0_cnt, k, mk) } else {
+            (pos, 0, -1, 0)
+        };
+        is_live = mk >= 0 && bk == 1;
+        (h1, l1) = if is_live { fnv_u32(fh, fl, mk) } else { (fh, fl) };
+        (h2, l2) = if is_live { fnv_u64(h1, l1, bv) } else { (h1, l1) };
+        pos' = pos1;
+        rows' = if is_live { rows + 1 } else { rows };
+        sum' = if is_live { sum + bv } else { sum };
+        fh' = h2;
+        fl' = l2;
+        done' = mk < 0;
+    };
+    st1 = if track { si(si(db.st, 10, gi(db.st, 10) + sr.rows), 11, gi(db.st, 11) + sr.sum) } else { db.st };
+    (with_st(db, si(si(st1, 12, sr.fh), 13, sr.fl)), sr.rows)
+}
+
+local run_round(r: int, tot: [int]) -> [int] {
+    st0 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, gi(tot, 13), gi(tot, 14)];
+    db0 = LsmDb(l1_bloom: for _w in 0..<BLOOM_WORDS { 0 }, st: st0);
+    dbf = loop op {
+        initial .db = db0;
+        initial .seed = bitAnd(192837465 + r * 2654435761, LCG_MASK);
+        while op < OPS_PER_ROUND;
+        s1 = lcg_next(seed);
+        s2 = lcg_next(s1);
+        r1 = shr(s1, 4);
+        r2 = shr(s2, 4);
+        db' = if op < MIXED_CUTOFF {
+            act = bitAnd(op, 15);
+            if act < 8 { lsm_write(db, r1 mod KEY_SPACE + 1, r2 mod 90000 + 100, 1) } else if act < 10 {
+                lsm_write(db, r1 mod KEY_SPACE + 1, 0, 0)
+            } else if act < 14 { lsm_get(db, r1 mod QUERY_SPACE + 1) } else {
+                lo = r1 mod (KEY_SPACE - 96) + 1;
+                (db2, _rows) = lsm_scan(db, lo, lo + 95, true);
+                db2
+            }
+        } else if bitAnd(op, 3) != 3 { lsm_get(db, r1 mod QUERY_SPACE + 1) } else {
+            lo = r1 mod (KEY_SPACE - 128) + 1;
+            (db2, _rows) = lsm_scan(db, lo, lo + 127, true);
+            db2
+        };
+        seed' = s2;
+    }.db;
+    (db_end, live) = lsm_scan(dbf, 1, KEY_SPACE, false);
+    for i in 0..<15 {
+        if i < 12 { gi(tot, i) + gi(db_end.st, i) } else if i == 12 { gi(tot, 12) + live } else if i == 13 {
+            gi(db_end.st, 12)
+        } else { gi(db_end.st, 13) }
+    }
+}
+
+/// Entry point for `lsm_memtable_compaction` (`argv[1]` = scale, default 1).
+main(m: MainArgs) -> int {
+    scale = if m.args.len > 1 { parse_pos_int(m.args[1], 1) } else { 1 };
+    tot0 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, FNV_INIT_HI, FNV_INIT_LO];
+    tot = loop r {
+        initial .acc = tot0;
+        while r < scale;
+        acc' = run_round(r, acc);
+    }.acc;
+    hex = u32_hex(gi(tot, 13)) ++ u32_hex(gi(tot, 14));
+    m.stdout <- "lsm_memtable_compaction scale=${scale} rounds=${scale} ops=${scale * OPS_PER_ROUND}"
+        ++ " mem_cap=${MEM_CAP} l0_max=${L0_MAX} bloom_bits=${BLOOM_BITS}\n"
+        ++ "storage puts=${gi(tot, 0)} deletes=${gi(tot, 1)} flushes=${gi(tot, 2)}"
+        ++ " compactions=${gi(tot, 3)} tombs_dropped=${gi(tot, 4)}\n"
+        ++ "reads found=${gi(tot, 5)} tombstone=${gi(tot, 6)} miss=${gi(tot, 7)}"
+        ++ " bloom_skips=${gi(tot, 8)} bloom_fp=${gi(tot, 9)}\n"
+        ++ "result live_keys=${gi(tot, 12)} scan_rows=${gi(tot, 10)} scan_sum=${gi(tot, 11)} fnv64=${hex}\n";
+    0
+}
