@@ -219,6 +219,7 @@ Each `RewriteStep` carries a compact rule identifier (`RewriteRule`) and minimal
 
 - **11 typed `FallbackLoss` decline classes:** `#onePass`, `#unsimplified`, `#partlySimplified`, `#plainFrame`, `#unspecialized`, `#sharedRc`, `#outgrown`, `#calledExternal`, `#boundsDynamic`, `#simdDeclined`, and `#fusionDeclined`.
 - **Structured `OptFallback` & bounded `FallbackLedger`:** Every entry binds a `FallbackCause { pass, reason }`, source/symbol location, and `FallbackLoss` class into a bounded `FallbackLedger` ordered by the total canonical comparator `fallback_cmp` so parallel worker merges are 100% deterministic.
+- **`--opt-notes` CLI & LSP surfacing (`format.zed`):** `zedc build --opt-notes [--json]` and `zedc opt-audit` render the sorted, deduplicated ledger via `format_opt_notes_text` (per-function grouped report with explicit truncation notice), deterministic RFC 8259 JSON, and LSP inlay hints without affecting generated code bytes or `--deny-warnings` exit status.
 
 ---
 

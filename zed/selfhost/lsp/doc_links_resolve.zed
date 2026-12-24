@@ -1,0 +1,396 @@
+//! Intra-doc `[symbol]` / `[param]` hyperlink resolver for pure-Zed LSP
+//! `textDocument/definition`, `textDocument/hover`, and `textDocument/documentLink`.
+//!
+//! Resolves `[param]`, `[field]`, `[Struct.field]`, `[Type]`, `[fn_name]`, `[module.symbol]`,
+//! and `[#atom]` against the documented item's parameters/fields, module-wide declarations,
+//! and imported cross-file symbols.
+
+import diag.text_util.{diag_int_dec};
+import lsp.doc_links_parse.{DocLinkOccurrence, find_doc_link_at_pos, scan_doc_links};
+import lsp.doc_links_scope.{build_doc_module_scope};
+import lsp.doc_links_types.{
+    DocDeclScope,
+    DocImportEntry,
+    DocModuleScope,
+    DocSymbolEntry,
+    format_mod_path,
+    format_symbol_hover_md,
+};
+import syntax.ast.dot_assign.{SyntaxMode};
+import syntax.format.text_util.{str_ends_with, str_starts_with};
+import zedc.core.text.{str_join, str_slice_bytes_safe};
+
+/// ASCII byte constants and attachment window limits for doc-link resolution.
+local K = { #dot -> 46, #max_annot_gap_lines -> 6 };
+
+/// Resolved hover payload for an intra-doc `[target]` link.
+///
+/// ## Fields
+/// - [name]: Target symbol name.
+/// - [kind]: Target symbol kind label.
+/// - [inferred_type]: Optional formatted type/signature.
+/// - [live_version]: Optional active live-patch slot version.
+/// - [markdown]: Formatted Markdown hover body identical to source-code hover.
+struct DocLinkHover {
+    name: Utf8String,
+    kind: Utf8String,
+    inferred_type: Utf8String | #none,
+    live_version: int | #none,
+    markdown: Utf8String,
+}
+
+/// Resolved definition target location for an intra-doc `[target]` link.
+///
+/// ## Fields
+/// - [uri]: Target document URI (current file or imported sibling file).
+/// - [line]: Zero-based target line.
+/// - [col]: Zero-based target Unicode scalar column.
+/// - [start_byte]: Inclusive UTF-8 start byte offset of target definition.
+/// - [end_byte]: Exclusive UTF-8 end byte offset of target definition.
+struct DocLinkLocation { uri: Utf8String, line: int, col: int, start_byte: int, end_byte: int }
+
+/// Resolved document-link entry for `textDocument/documentLink`.
+///
+/// ## Fields
+/// - [line]: Zero-based line of the `[target]` occurrence in the doc comment.
+/// - [start_col]: Zero-based inclusive scalar column of `[`.
+/// - [end_col]: Zero-based exclusive scalar column after `]`.
+/// - [target_uri]: Target URI with `#L<1-based-line>,<1-based-col>` location fragment.
+/// - [target_line]: Zero-based target definition line.
+/// - [target_col]: Zero-based target definition column.
+/// - [tooltip]: Hover signature tooltip string.
+struct DocLinkItem {
+    line: int,
+    start_col: int,
+    end_col: int,
+    target_uri: Utf8String,
+    target_line: int,
+    target_col: int,
+    tooltip: Utf8String,
+}
+
+/// Finds the last `.` byte offset in [s], or `-1` if absent.
+local rfind_dot(s: Utf8String) -> int {
+    bs = s.bytes();
+    loop {
+        initial i = bs.len - 1;
+        initial .hit = -1;
+        while i >= 0 && hit < 0;
+        if bs[i] == K[#dot] {
+            hit' = i;
+        } else {
+            i' = i - 1;
+        };
+    }.hit
+}
+
+/// Searches [entries] for the first [DocSymbolEntry] whose `name == want`.
+local find_sym_in_list(entries: [DocSymbolEntry], want: Utf8String) -> DocSymbolEntry | #none = loop i {
+    initial .hit: DocSymbolEntry | #none = #none;
+    while i < entries.len && hit is #none;
+    if entries[i].name == want {
+        hit' = entries[i];
+    };
+}.hit;
+
+/// Finds the documented declaration attached to an `#itemDoc` link, or `#none` for `#moduleDoc`.
+local find_owner_decl(scope: DocModuleScope, link: DocLinkOccurrence) -> DocDeclScope | #none {
+    match link.kind {
+        #moduleDoc -> #none,
+        #itemDoc -> if link.doc_block_end_line < 0 { #none } else {
+            min_ln = link.doc_block_end_line + 1;
+            max_ln = link.doc_block_end_line + K[#max_annot_gap_lines];
+            loop i {
+                initial .hit: DocDeclScope | #none = #none;
+                while i < scope.decls.len && hit is #none;
+                d = scope.decls[i];
+                if d.decl_start_line >= min_ln && d.decl_start_line <= max_ln {
+                    hit' = d;
+                };
+            }.hit
+        },
+    }
+}
+
+/// Searches open workspace [docs] for a sibling document matching [module_path].
+local find_sibling_doc(
+    cur_uri: Utf8String,
+    module_path: [Utf8String],
+    docs: Map(Utf8String, Utf8String),
+) -> (Utf8String, Utf8String) | #none {
+    rel = str_join(module_path, "/") ++ ".zed";
+    slash_rel = "/" ++ rel;
+    uris = docs.keys;
+    loop i {
+        initial .hit: (Utf8String, Utf8String) | #none = #none;
+        while i < uris.len && hit is #none;
+        u = uris[i];
+        if u != cur_uri && (u == rel || str_ends_with(u, slash_rel)) {
+            hit' = (u, docs[u]);
+        };
+    }.hit
+}
+
+/// Resolves an exported symbol [sym_name] from an imported [imp] against open workspace [docs].
+local resolve_imported_symbol(
+    cur_uri: Utf8String,
+    imp: DocImportEntry,
+    sym_name: Utf8String,
+    docs: Map(Utf8String, Utf8String),
+    mode: SyntaxMode,
+) -> DocSymbolEntry {
+    mstr = format_mod_path(imp.module_path);
+    fallback_sig = "import " ++ mstr ++ "." ++ sym_name;
+    fallback = DocSymbolEntry(
+        name: sym_name,
+        kind: "import",
+        inferred_type: #none,
+        signature_line: fallback_sig,
+        doc_summary: #none,
+        uri: cur_uri,
+        line: imp.line,
+        col: imp.col,
+        start_byte: imp.start_byte,
+        end_byte: imp.end_byte,
+        is_local: false,
+    );
+    match find_sibling_doc(cur_uri, imp.module_path, docs) {
+        #none -> fallback,
+        (sib_uri, sib_src) -> {
+            sib_scope = build_doc_module_scope(sib_uri, sib_src, mode);
+            match sib_scope.top_symbols.get(sym_name) {
+                #notFound -> fallback,
+                sym -> if sym.is_local then fallback else sym,
+            }
+        },
+    }
+}
+
+/// Resolves a qualified `[Qualifier.member]` target against local qualified symbols and unit imports.
+local resolve_qualified_target(
+    scope: DocModuleScope,
+    target: Utf8String,
+    docs: Map(Utf8String, Utf8String),
+    mode: SyntaxMode,
+) -> DocSymbolEntry | #none {
+    match scope.qualified_symbols.get(target) {
+        #notFound -> {
+            dot_idx = rfind_dot(target);
+            if dot_idx <= 0 { #none } else {
+                qual = str_slice_bytes_safe(target, 0, dot_idx);
+                member = str_slice_bytes_safe(target, dot_idx + 1, target.byte_len);
+                imp_hit = loop i {
+                    initial .hit: DocImportEntry | #none = #none;
+                    while i < scope.imports.len && hit is #none;
+                    imp = scope.imports[i];
+                    if !imp.is_selective
+                        && (imp.item_name == qual || format_mod_path(imp.module_path) == qual) {
+                        hit' = imp;
+                    };
+                }.hit;
+                match imp_hit {
+                    #none -> #none,
+                    imp -> resolve_imported_symbol(scope.uri, imp, member, docs, mode),
+                }
+            }
+        },
+        sym -> sym,
+    }
+}
+
+/// Resolves an unqualified `[name]` target against owner params/fields, top-level symbols, and imports.
+local resolve_unqualified_target(
+    scope: DocModuleScope,
+    owner: DocDeclScope | #none,
+    target: Utf8String,
+    docs: Map(Utf8String, Utf8String),
+    mode: SyntaxMode,
+) -> DocSymbolEntry | #none {
+    local_hit: DocSymbolEntry | #none = match owner {
+        #none -> #none,
+        d -> match find_sym_in_list(d.params, target) {
+            #none -> find_sym_in_list(d.fields, target),
+            p -> p,
+        },
+    };
+    match local_hit {
+        #none -> match scope.top_symbols.get(target) {
+            #notFound -> {
+                sel_hit = loop i {
+                    initial .hit: DocImportEntry | #none = #none;
+                    while i < scope.imports.len && hit is #none;
+                    imp = scope.imports[i];
+                    if imp.is_selective && imp.item_name == target {
+                        hit' = imp;
+                    };
+                }.hit;
+                match sel_hit {
+                    #none -> {
+                        unit_hit = loop i {
+                            initial .hit: DocImportEntry | #none = #none;
+                            while i < scope.imports.len && hit is #none;
+                            imp = scope.imports[i];
+                            if !imp.is_selective && imp.item_name == target {
+                                hit' = imp;
+                            };
+                        }.hit;
+                        match unit_hit {
+                            #none -> #none,
+                            imp -> DocSymbolEntry(
+                                name: target,
+                                kind: "module",
+                                inferred_type: #none,
+                                signature_line: "module " ++ format_mod_path(imp.module_path),
+                                doc_summary: #none,
+                                uri: scope.uri,
+                                line: imp.line,
+                                col: imp.col,
+                                start_byte: imp.start_byte,
+                                end_byte: imp.end_byte,
+                                is_local: false,
+                            ),
+                        }
+                    },
+                    imp -> resolve_imported_symbol(scope.uri, imp, target, docs, mode),
+                }
+            },
+            sym -> sym,
+        },
+        sym -> sym,
+    }
+}
+
+/// Resolves one [DocLinkOccurrence] against [scope] and open workspace [docs].
+///
+/// ## Params
+/// - [scope]: Indexed [DocModuleScope] for the current document.
+/// - [link]: Parsed [DocLinkOccurrence].
+/// - [docs]: Open workspace documents keyed by URI.
+/// - [mode]: Active `SyntaxMode`.
+///
+/// ## Returns
+/// Resolved [DocSymbolEntry], or `#none` when unresolved.
+resolve_doc_link_symbol(
+    scope: DocModuleScope,
+    link: DocLinkOccurrence,
+    docs: Map(Utf8String, Utf8String),
+    mode: SyntaxMode,
+) -> DocSymbolEntry | #none {
+    owner = find_owner_decl(scope, link);
+    if str_starts_with(link.target, "#") {
+        owner_atom: DocSymbolEntry | #none = match owner {
+            #none -> #none,
+            d -> find_sym_in_list(d.atoms, link.target),
+        };
+        match owner_atom {
+            #none -> scope.atoms.get(link.target) else #notFound -> @sentinel #none,
+            at -> at,
+        }
+    } else if rfind_dot(link.target) >= 0 {
+        resolve_qualified_target(scope, link.target, docs, mode)
+    } else {
+        resolve_unqualified_target(scope, owner, link.target, docs, mode)
+    }
+}
+
+/// Builds `(DocLinkHover, DocLinkLocation)` from resolved [sym] and [fn_versions].
+local symbol_to_hover_and_loc(
+    sym: DocSymbolEntry,
+    fn_versions: Map(Utf8String, int),
+) -> (DocLinkHover, DocLinkLocation) {
+    fkey = sym.uri ++ "::" ++ sym.name;
+    lv: int | #none = if fn_versions.contains(fkey) then fn_versions[fkey] else #none;
+    md = format_symbol_hover_md(sym.signature_line, sym.doc_summary);
+    hover = DocLinkHover(
+        name: sym.name,
+        kind: sym.kind,
+        inferred_type: sym.inferred_type,
+        live_version: lv,
+        markdown: md,
+    );
+    loc = DocLinkLocation(
+        uri: sym.uri,
+        line: sym.line,
+        col: sym.col,
+        start_byte: sym.start_byte,
+        end_byte: sym.end_byte,
+    );
+    (hover, loc)
+}
+
+/// Resolves an intra-doc `[target]` link at 0-based `(line, col)` for `textDocument/definition`
+/// and `textDocument/hover`.
+///
+/// ## Params
+/// - [uri]: Current document URI.
+/// - [src]: Current document UTF-8 source text.
+/// - [docs]: Open workspace documents keyed by URI (used for imported cross-file symbols).
+/// - [line]: Zero-based cursor line.
+/// - [col]: Zero-based Unicode scalar cursor column.
+/// - [mode]: Active `SyntaxMode`.
+/// - [fn_versions]: Active live-patch function versions keyed by `uri ++ "::" ++ name`.
+///
+/// ## Returns
+/// Matching `(DocLinkHover, DocLinkLocation)`, or `#none`.
+resolve_doc_link_at_pos(
+    uri: Utf8String,
+    src: Utf8String,
+    docs: Map(Utf8String, Utf8String),
+    line: int,
+    col: int,
+    mode: SyntaxMode,
+    fn_versions: Map(Utf8String, int),
+) -> (DocLinkHover, DocLinkLocation) | #none = match find_doc_link_at_pos(src, line, col) {
+    #none -> #none,
+    link -> {
+        scope = build_doc_module_scope(uri, src, mode);
+        match resolve_doc_link_symbol(scope, link, docs, mode) {
+            #none -> #none,
+            sym -> symbol_to_hover_and_loc(sym, fn_versions),
+        }
+    },
+};
+
+/// Collects all resolved intra-doc links in [src] for `textDocument/documentLink`.
+///
+/// ## Params
+/// - [uri]: Current document URI.
+/// - [src]: Current document UTF-8 source text.
+/// - [docs]: Open workspace documents keyed by URI.
+/// - [mode]: Active `SyntaxMode`.
+///
+/// ## Returns
+/// Ordered list of resolved [DocLinkItem] entries.
+collect_doc_links_in_source(
+    uri: Utf8String,
+    src: Utf8String,
+    docs: Map(Utf8String, Utf8String),
+    mode: SyntaxMode,
+) -> [DocLinkItem] {
+    links = scan_doc_links(src);
+    if links.len == 0 { [] } else {
+        scope = build_doc_module_scope(uri, src, mode);
+        loop i {
+            initial .out: [DocLinkItem] = [];
+            while i < links.len;
+            lk = links[i];
+            out' = match resolve_doc_link_symbol(scope, lk, docs, mode) {
+                #none -> out,
+                sym -> {
+                    frag = "#L" ++ diag_int_dec(sym.line + 1) ++ "," ++ diag_int_dec(sym.col + 1);
+                    out.push(
+                        DocLinkItem(
+                            line: lk.line,
+                            start_col: lk.start_col,
+                            end_col: lk.end_col,
+                            target_uri: sym.uri ++ frag,
+                            target_line: sym.line,
+                            target_col: sym.col,
+                            tooltip: sym.signature_line,
+                        ),
+                    )
+                },
+            };
+        }.out
+    }
+}

@@ -143,6 +143,10 @@ main() -> int = run_tail(5) + run_frame(4);
 3. **Deterministic parallel reductions (`><`):** Use `xs >< (+) tree` (default canonical
    balanced tree — bit-identical floats across core counts) or `compensated` (Neumaier `O(eps)`).
    Filter failure atoms with `.where` before reducing.
+4. **Typed value-returning `par_map` & `par [...]`:** Use `par_map(xs, f)` or `par [e0, e1, ...]`
+   for pure, non-`@cryptosafe` compute fan-out. The compiler audits purity fail-closed, promotes
+   shared captures atomically (`zed_rt_promote_rc_atomic`), gathers results in deterministic
+   ascending slot order (`live_objects() == 0`), and falls back sequentially below the work quantum.
 
 Before (avoid — `.filter(` and manual temporary accumulator loops):
 ```text
@@ -376,8 +380,8 @@ Apply these standards to every durable library, service, compiler, or multi-modu
 | **Tests & Coverage** | Unit + edge + property + negative-control tests; `>= 95.0%` unrounded R/F/L coverage; 0 failed/ignored tests; 4-way differential parity (`live_objects == 0`). | `zedc test`, `zedc cover`, `llvm-cov` |
 | **`<= O(n log n)` PMU** | `1x -> 8x` hardware-PMU scaling (`ZED_BENCH_REQUIRE_PMU=1`): `<= 9.0x` preferred (`< 10.5x` hard cap) for `O(n)`/`O(n log n)`, `<= 1.5x` `O(1)`, `<= 2.0x` `O(log n)`, plus quadratic negative control. | `zedc bench --require-pmu` |
 | **Markdown Docstrings** | `//!` module header + `///` on every top-level decl (`## Params`, `## Returns`, `## Fails`, `## Invariants`, `## Examples`); checked `[sym]` links; backtick non-link brackets (`[int]`, `xs[i]`). | `zedc doc --test --document-private --strict-links` |
-| **Capabilities, Paths & Security** | Pure core (`PortCaps = []`), explicit ports from `main(m: MainArgs)`, strictly Unix-structured paths (`/c/work/app.zed`, `//server/share/a.zed`, never raw `\`), `with taint(...)` + `@sanitizer` on untrusted input, `@cryptosafe(#secret)` on secret crypto. | `zedc ports`, `zedc diff` |
-| **Structural AST & Trust Audits** | Run whole-package typed AST & signature audits via `zedc query --ast-match` / MCP `lsp_ast_match`, plus `zedc proof --audit --no-cache`, `zedc kernel-gate`, `zedc cache`, and `zedc opt-audit`. | `zedc query --ast-match`, `zedc proof --audit`, `zedc opt-audit` |
+| **Capabilities, Paths & Security** | Pure core (`PortCaps = []`), explicit ports from `main(m: MainArgs)`, Unix-structured paths (`/c/work/app.zed`, `//server/share/a.zed`, never raw `\`), nanosecond monotonic clock (`monotonic_ns_fast()` / `Timer`, never wall clock for elapsed timing), pure value-threaded `Random.from_seed(seed)` vs. `Random.system()` / `CryptoRandom` (ChaCha20 DRBG + continuous NIST SP 800-90B RCT/APT `EntropyMonitor`), `with taint(...)` + `@sanitizer`, and `@cryptosafe(#secret)`. | `zedc ports`, `zedc diff` |
+| **Structural AST & Trust Audits** | Run whole-package typed AST & signature audits via `zedc query --ast-match` / MCP `lsp_ast_match`, plus `zedc proof --audit --no-cache`, `zedc kernel-gate`, `zedc cache`, `zedc opt-audit`, and `zedc build --opt-notes [--json]` (`OptFallback` ledger); CLI/LSP apply phased root-cause diagnostic cascade suppression (`diag_cascade.zed`). | `zedc query --ast-match`, `zedc proof --audit`, `zedc opt-audit`, `--opt-notes` |
 
 See the normative docstring specification in
 [`design/06-tooling-and-architecture/01-tooling-and-ide.md#normative-docstring--commenting-standard`](../design/06-tooling-and-architecture/01-tooling-and-ide.md#normative-docstring--commenting-standard)

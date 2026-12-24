@@ -1,0 +1,222 @@
+//! Structured `--opt-notes` driver projection (text, `zed.opt_notes.v1` JSON, and MCP tool payload)
+//! (`zed/selfhost/driver/agent_opt_notes.zed`).
+//!
+//! Bridges `opt.fallback_ledger` telemetry with `span.source.SourceMap` so every declined optimization
+//! carries exact `(file, line, col)` coordinates, deterministic `(file, line, col, pass, reason)` sorting,
+//! and strict-mode fail-closed auditing for CLI (`--opt-notes`) and MCP (`zed_opt_notes`) consumers.
+
+import diag.text_util.{json_quote_str};
+import driver.s1_core.error.{DriverError, rt_err};
+import driver.s1_core.text.{bytes_slice_str, str_eq_ignore_ascii};
+import opt.fallback_ledger.format.{format_located_opt_notes_json, format_located_opt_notes_text};
+import opt.fallback_ledger.located_collector.{
+    located_ledger_empty,
+    located_ledger_record,
+    sort_and_dedup_located,
+};
+import opt.fallback_ledger.reasons.{
+    FallbackReason,
+    LocatedFallback,
+    LocatedFallbackLedger,
+    fallback_reason_from_tag,
+    fallback_reason_tag,
+    opt_notes_schema_version,
+};
+import opt.fallback_ledger.types.{FallbackLedger, OptFallback};
+import span.source.{SourceMap};
+import span.types.{BytePos, FileId};
+
+/// ASCII byte values used when splitting `"<tag>: <detail>"` cause strings.
+local CAUSE_SEP = { #colon -> 58, #space -> 32, #sepLen -> 2 };
+
+/// Output encoding mode for `--opt-notes` driver and MCP queries.
+///
+/// ## Variants
+/// - [#optNotesText]: Compact human-readable multi-line `--opt-notes` report.
+/// - [#optNotesJson]: Standalone `zed.opt_notes.v1` RFC-8259 JSON ledger.
+/// - [#optNotesMcp]: MCP tool envelope (`tool: "zed_opt_notes"`) embedding filters and v1 JSON ledger.
+type OptNotesFormat = #optNotesText | #optNotesJson | #optNotesMcp;
+
+/// Filter and formatting options for an `--opt-notes` or MCP `zed_opt_notes` query.
+///
+/// ## Fields
+/// - [file_filter]: Optional exact file filter (`""` matches all files).
+/// - [func_filter]: Optional exact function filter (`""` matches all functions).
+/// - [pass_filter]: Optional exact pass filter (`""` matches all passes).
+/// - [reason_filter]: Optional exact reason tag filter (`""` matches all reasons).
+/// - [format]: Desired output encoding ([OptNotesFormat]).
+/// - [strict]: When `true`, fail closed (`passed = false`) if any fallback was recorded or truncated.
+struct OptNotesQuery {
+    file_filter: Utf8String,
+    func_filter: Utf8String,
+    pass_filter: Utf8String,
+    reason_filter: Utf8String,
+    format: OptNotesFormat,
+    strict: bool,
+}
+
+/// Completed driver/MCP response for an `--opt-notes` query.
+///
+/// ## Fields
+/// - [schema]: Stable schema version (`zed.opt_notes.v1`).
+/// - [total_recorded]: Total fallback records observed in the filtered ledger.
+/// - [shown]: Number of canonical deduplicated entries rendered.
+/// - [truncated]: `true` iff the underlying ledger truncated entries due to cap.
+/// - [passed]: `true` unless `strict == true` and (`total_recorded > 0` or `truncated`).
+/// - [rendered]: Final text, JSON, or MCP JSON payload.
+struct OptNotesReport {
+    schema: Utf8String,
+    total_recorded: int,
+    shown: int,
+    truncated: bool,
+    passed: bool,
+    rendered: Utf8String,
+}
+
+/// Parses a CLI/MCP `--opt-notes` format selector (`text`, `json`, `mcp`).
+parse_opt_notes_format(raw: Utf8String) -> #ok(OptNotesFormat) | #err(DriverError) {
+    if str_eq_ignore_ascii(raw, "text") { #ok(#optNotesText) } else if str_eq_ignore_ascii(raw, "json") {
+        #ok(#optNotesJson)
+    } else if str_eq_ignore_ascii(raw, "mcp") { #ok(#optNotesMcp) } else {
+        #err(rt_err("invalid --opt-notes format `" ++ raw ++ "`; expected one of: text, json, mcp"))
+    }
+}
+
+/// Returns a default unfiltered [OptNotesQuery] for [format] and [strict].
+opt_notes_query_default(format: OptNotesFormat, strict: bool) -> OptNotesQuery = OptNotesQuery(
+    file_filter: "",
+    func_filter: "",
+    pass_filter: "",
+    reason_filter: "",
+    format:,
+    strict:,
+);
+
+/// Splits a legacy `FallbackCause.reason` string (`"<tag>: <detail>"` or `"<tag>"`) into a structured
+/// [FallbackReason] and actionable detail string.
+local parse_cause_reason(raw: Utf8String) -> (FallbackReason, Utf8String) {
+    bs = raw.bytes();
+    sep = loop i {
+        initial .idx = -1;
+        while i + 1 < bs.len && idx < 0;
+        if bs[i] == CAUSE_SEP[#colon] && bs[i + 1] == CAUSE_SEP[#space] {
+            idx' = i;
+        };
+    }.idx;
+    if sep < 0 {
+        match fallback_reason_from_tag(raw) { #none -> (#custom(raw), ""), known -> (known, "") }
+    } else {
+        head = bytes_slice_str(bs, 0, sep);
+        tail = bytes_slice_str(bs, sep + CAUSE_SEP[#sepLen], bs.len);
+        match fallback_reason_from_tag(head) { #none -> (#custom(head), tail), known -> (known, tail) }
+    }
+}
+
+/// Resolves `(file, line, col)` for [e] against [sources] and [file_id], producing a [LocatedFallback].
+locate_fallback_entry(e: OptFallback, sources: SourceMap, file_id: FileId) -> LocatedFallback {
+    fname = sources.file_name(file_id) else #none -> @sentinel "<unknown>";
+    lc = sources.line_col(file_id, BytePos(raw: e.span_start));
+    (line, col) = match lc { #none -> (0, 0), pos -> (pos.line, pos.col) };
+    (reason, detail) = parse_cause_reason(e.cause.reason);
+    LocatedFallback(
+        file: fname,
+        line:,
+        col:,
+        span_start: e.span_start,
+        span_end: e.span_end,
+        func: e.func,
+        pass: e.cause.pass,
+        loss: e.loss,
+        reason:,
+        detail:,
+    )
+}
+
+/// Projects a [FallbackLedger] into a source-located [LocatedFallbackLedger] resolved via [sources] and
+/// canonically sorted by `(file, line, col, pass, reason)`.
+locate_fallback_ledger(l: FallbackLedger, sources: SourceMap, file_id: FileId) -> LocatedFallbackLedger {
+    located = loop i {
+        initial .acc = located_ledger_empty(l.cap);
+        while i < l.entries.len;
+        acc' = located_ledger_record(acc, locate_fallback_entry(l.entries[i], sources, file_id));
+    }.acc;
+    sorted = sort_and_dedup_located(located.entries);
+    located with { entries = sorted, total_recorded = l.total_recorded, truncated = l.truncated }
+}
+
+/// Returns `true` iff [e] satisfies every active filter predicate in [q].
+local entry_matches_query(e: LocatedFallback, q: OptNotesQuery) -> bool {
+    ok_file = q.file_filter.byte_len == 0 || e.file == q.file_filter;
+    ok_func = q.func_filter.byte_len == 0 || e.func == q.func_filter;
+    ok_pass = q.pass_filter.byte_len == 0 || e.pass == q.pass_filter;
+    ok_reason = q.reason_filter.byte_len == 0 || fallback_reason_tag(e.reason) == q.reason_filter;
+    ok_file && ok_func && ok_pass && ok_reason
+}
+
+/// Filters [l] by the active predicates in [q], returning a canonically sorted [LocatedFallbackLedger].
+filter_located_ledger(l: LocatedFallbackLedger, q: OptNotesQuery) -> LocatedFallbackLedger {
+    has_filter = q.file_filter.byte_len > 0
+        || q.func_filter.byte_len > 0
+        || q.pass_filter.byte_len > 0
+        || q.reason_filter.byte_len > 0;
+    if !has_filter { l with { entries = sort_and_dedup_located(l.entries) } } else {
+        matched = loop i {
+            initial .acc: [LocatedFallback] = [];
+            while i < l.entries.len;
+            if entry_matches_query(l.entries[i], q) {
+                acc*.push(l.entries[i]);
+            };
+        }.acc;
+        sorted = sort_and_dedup_located(matched);
+        LocatedFallbackLedger(
+            schema: opt_notes_schema_version(),
+            entries: sorted,
+            cap: l.cap,
+            total_recorded: sorted.len,
+            truncated: false,
+        )
+    }
+}
+
+/// Renders a deterministic RFC-8259 MCP tool payload (`zed_opt_notes`) embedding [l] and active filters.
+render_opt_notes_mcp_json(l: LocatedFallbackLedger, q: OptNotesQuery, passed: bool) -> Utf8String {
+    ok_str = if passed then "true" else "false";
+    strict_str = if q.strict then "true" else "false";
+    ledger_js = format_located_opt_notes_json(l);
+    "{\"tool\":\"zed_opt_notes\",\"schema\":"
+        ++ json_quote_str(opt_notes_schema_version())
+        ++ ",\"ok\":"
+        ++ ok_str
+        ++ ",\"strict\":"
+        ++ strict_str
+        ++ ",\"filters\":{\"file\":"
+        ++ json_quote_str(q.file_filter)
+        ++ ",\"func\":"
+        ++ json_quote_str(q.func_filter)
+        ++ ",\"pass\":"
+        ++ json_quote_str(q.pass_filter)
+        ++ ",\"reason\":"
+        ++ json_quote_str(q.reason_filter)
+        ++ "},\"ledger\":"
+        ++ ledger_js
+        ++ "}"
+}
+
+/// Executes an `--opt-notes` or MCP `zed_opt_notes` query against [l], returning a complete [OptNotesReport].
+run_agent_opt_notes(l: LocatedFallbackLedger, q: OptNotesQuery) -> OptNotesReport {
+    filtered = filter_located_ledger(l, q);
+    passed = !(q.strict && (filtered.total_recorded > 0 || filtered.truncated));
+    rendered = match q.format {
+        #optNotesText -> format_located_opt_notes_text(filtered),
+        #optNotesJson -> format_located_opt_notes_json(filtered),
+        #optNotesMcp -> render_opt_notes_mcp_json(filtered, q, passed),
+    };
+    OptNotesReport(
+        schema: opt_notes_schema_version(),
+        total_recorded: filtered.total_recorded,
+        shown: filtered.entries.len,
+        truncated: filtered.truncated,
+        passed:,
+        rendered:,
+    )
+}
