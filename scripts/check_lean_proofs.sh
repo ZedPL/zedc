@@ -53,6 +53,7 @@ PROOF_FILES=(
   "verify/lean/PerceusZeroAliasMemorySound.lean"
   "verify/lean/NetWireCodecSound.lean
   verify/lean/TaggedGuardBubbleSound.lean
+  verify/lean/ClosureEnvCaptureSound.lean
   verify/lean/MlKemNttRingSound.lean
   verify/lean/SelfTcoInlineSound.lean
   verify/lean/PgoColdLayoutSound.lean"
