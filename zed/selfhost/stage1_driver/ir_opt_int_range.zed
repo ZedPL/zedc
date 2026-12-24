@@ -1,0 +1,495 @@
+//! Sound static `int64` interval and counted-loop induction-variable analysis for
+//! `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Proves per-vreg closed signed bounds `[lo, hi]` strictly inside
+//! `[-SAFE_MAX, SAFE_MAX]` (`SAFE_MAX = 2^62 - 1`), strips provably-safe `IR_INT_CHECKED` flags on
+//! `IR_ADD`/`IR_SUB`/`IR_MUL`/`IR_NEG`/`IR_CMP`, eliminates dead `s1_int_dup`/`s1_int_drop` calls on proven
+//! non-BigInt vregs, and fails closed on `@cryptosafe` functions or invalid IR.
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_validate};
+import lower_bigint.{IR_INT_CHECKED, IR_INT_RC_GUARD};
+import stage1_driver.lower_frames.{ExtPool};
+
+/// Sound interval bounds (`2^62 - 1`), 32-bit mask, loop induction caps, and array length cap.
+local RK = {
+    #safe -> 4611686018427387903,
+    #u32 -> 4294967295,
+    #iv_init -> 1000000,
+    #iv_step -> 64,
+    #len -> 1099511627776,
+    #shl_k -> 32,
+    #shr_min -> 2,
+    #shr_k -> 62,
+    #off8 -> 8,
+    #passes -> 4,
+};
+
+/// Summary statistics returned by [optimize_int_checks_fn] and [optimize_int_checks_workspace].
+struct IntRangeStats {
+    fns_analyzed: int,
+    fns_skipped_cryptosafe: int,
+    checks_stripped: int,
+    rc_calls_removed: int,
+    iv_loops_refined: int,
+}
+
+local struct RangeState { known: [int], lo: [int], hi: [int] }
+
+local mk_stats(an: int, sk: int, st: int, rc: int, iv: int) -> IntRangeStats = IntRangeStats(
+    fns_analyzed: an,
+    fns_skipped_cryptosafe: sk,
+    checks_stripped: st,
+    rc_calls_removed: rc,
+    iv_loops_refined: iv,
+);
+
+/// Returns a zeroed [IntRangeStats] counter record.
+int_range_stats_zero() -> IntRangeStats = mk_stats(0, 0, 0, 0, 0);
+
+local in_safe(lo: int, hi: int) -> bool = lo <= hi && lo >= 0 - RK[#safe] && hi <= RK[#safe];
+
+local const_of(irf: IrFunc, v: int) -> (bool, int) = if v >= 0
+    && v < irf.ops.len
+    && gi(irf.ops, v, -1) == IR[#const_i64] { (true, gi(irf.imm, v, 0)) } else { (false, 0) };
+
+local ext_name(exts: ExtPool, fn_count: int, sym: int) -> Utf8String {
+    idx = sym - fn_count;
+    if idx >= 0 && idx < exts.names.len then exts.names[idx] else ""
+}
+
+local LEN_EXTS = ["s1_arr_len", "s1_str_len", "s1_str_char_len", "s1_bytes_len", "s1_map_len", "s1_set_len"];
+
+local set_range(st: RangeState, v: int, k: int, lo: int, hi: int) -> (RangeState, bool) = if k == 0
+    || !in_safe(lo, hi) { (st, false) } else if gi(st.known, v, 0) == 0 {
+    (RangeState(known: si(st.known, v, 1), lo: si(st.lo, v, lo), hi: si(st.hi, v, hi)), true)
+} else {
+    (ol, oh) = (gi(st.lo, v, lo), gi(st.hi, v, hi));
+    (nl, nh) = (max(ol, lo), min(oh, hi));
+    if nl <= nh && (nl != ol || nh != oh) {
+        (RangeState(known: st.known, lo: si(st.lo, v, nl), hi: si(st.hi, v, nh)), true)
+    } else { (st, false) }
+};
+
+/// Evaluates sound bitwise transfer functions (`IR_AND`, `IR_SHR`, `IR_SHL`, `IR_OR`, `IR_XOR`).
+local eval_bitwise(op: int, irf: IrFunc, st: RangeState, i: int) -> (int, int, int) {
+    (u0, u1) = (gi(irf.a0, i, -1), gi(irf.a1, i, -1));
+    (k0, k1) = (gi(st.known, u0, 0), gi(st.known, u1, 0));
+    (c0_ok, c0) = const_of(irf, u0);
+    (c1_ok, c1) = const_of(irf, u1);
+    if op == IR[#and] {
+        if c1_ok && c1 >= 0 && c1 <= RK[#safe] { (1, 0, c1) } else if c0_ok && c0 >= 0 && c0 <= RK[#safe] {
+            (1, 0, c0)
+        } else if k0 == 1 && k1 == 1 && gi(st.lo, u0, 0) >= 0 && gi(st.lo, u1, 0) >= 0 {
+            (1, 0, min(gi(st.hi, u0, 0), gi(st.hi, u1, 0)))
+        } else { (0, 0, 0) }
+    } else if op == IR[#shr] && c1_ok && c1 >= 1 && c1 <= RK[#shr_k] {
+        if k0 == 1 && gi(st.lo, u0, 0) >= 0 {
+            (1, shr(gi(st.lo, u0, 0), c1), shr(gi(st.hi, u0, 0), c1))
+        } else if c1 >= RK[#shr_min] { (1, 0, shr(RK[#safe], c1 - RK[#shr_min])) } else { (0, 0, 0) }
+    } else if op == IR[#shl] && k0 == 1 && c1_ok && c1 >= 0 && c1 <= RK[#shl_k] {
+        (lo0, hi0) = (gi(st.lo, u0, 0), gi(st.hi, u0, 0));
+        if lo0 >= 0 && hi0 <= shr(RK[#safe], c1) then (1, shl(lo0, c1), shl(hi0, c1)) else (0, 0, 0)
+    } else if (op == IR[#or] || op == IR[#xor])
+        && k0 == 1
+        && k1 == 1
+        && gi(st.lo, u0, 0) >= 0
+        && gi(st.lo, u1, 0) >= 0 {
+        hm = max(gi(st.hi, u0, 0), gi(st.hi, u1, 0));
+        if hm <= RK[#u32] then (1, 0, RK[#u32]) else if hm <= RK[#safe] then (1, 0, RK[#safe]) else (0, 0, 0)
+    } else { (0, 0, 0) }
+}
+
+/// Evaluates sound arithmetic, comparison, and select transfer functions.
+local eval_arith(op: int, irf: IrFunc, st: RangeState, i: int) -> (int, int, int) {
+    (u0, u1, u2) = (gi(irf.a0, i, -1), gi(irf.a1, i, -1), gi(irf.a2, i, -1));
+    (k0, k1) = (gi(st.known, u0, 0), gi(st.known, u1, 0));
+    if op == IR[#add] && k0 == 1 && k1 == 1 {
+        (nl, nh) = (gi(st.lo, u0, 0) + gi(st.lo, u1, 0), gi(st.hi, u0, 0) + gi(st.hi, u1, 0));
+        if in_safe(nl, nh) then (1, nl, nh) else (0, 0, 0)
+    } else if op == IR[#sub] && k0 == 1 && k1 == 1 {
+        (nl, nh) = (gi(st.lo, u0, 0) - gi(st.hi, u1, 0), gi(st.hi, u0, 0) - gi(st.lo, u1, 0));
+        if in_safe(nl, nh) then (1, nl, nh) else (0, 0, 0)
+    } else if op == IR[#mul] && k0 == 1 && k1 == 1 {
+        (la, ha, lb, hb) = (gi(st.lo, u0, 0), gi(st.hi, u0, 0), gi(st.lo, u1, 0), gi(st.hi, u1, 0));
+        (ma, mb) = (max(abs(la), abs(ha)), max(abs(lb), abs(hb)));
+        if ma == 0 || mb == 0 { (1, 0, 0) } else if ma <= RK[#safe] div mb {
+            (p0, p1, p2, p3) = (la * lb, la * hb, ha * lb, ha * hb);
+            (1, min(min(p0, p1), min(p2, p3)), max(max(p0, p1), max(p2, p3)))
+        } else { (0, 0, 0) }
+    } else if op == IR[#neg] && k0 == 1 { (1, 0 - gi(st.hi, u0, 0), 0 - gi(st.lo, u0, 0)) } else if op
+        == IR[#cmp] { (1, 0, 1) } else if op == IR[#select] && k1 == 1 && gi(st.known, u2, 0) == 1 {
+        (1, min(gi(st.lo, u1, 0), gi(st.lo, u2, 0)), max(gi(st.hi, u1, 0), gi(st.hi, u2, 0)))
+    } else { (0, 0, 0) }
+}
+
+local eval_phi_join(irf: IrFunc, st: RangeState, phi: int) -> (int, int, int) {
+    res = loop k {
+        initial .cnt = 0;
+        initial .ok = true;
+        initial .jlo = RK[#safe];
+        initial .jhi = 0 - RK[#safe];
+        while k < irf.phi_dsts.len && ok;
+        if gi(irf.phi_dsts, k, -1) == phi {
+            sv = gi(irf.phi_srcs, k, -1);
+            if gi(st.known, sv, 0) == 1 {
+                cnt' = cnt + 1;
+                jlo' = min(jlo, gi(st.lo, sv, 0));
+                jhi' = max(jhi, gi(st.hi, sv, 0));
+            } else {
+                ok' = false;
+            };
+        };
+    };
+    if res.ok && res.cnt > 0 then (1, res.jlo, res.jhi) else (0, 0, 0)
+}
+
+/// Runs one forward abstract interval transfer pass across all instructions `0..<n`.
+local forward_range_pass(irf: IrFunc, exts: ExtPool, fn_count: int, st0: RangeState) -> (RangeState, bool) {
+    out = loop i {
+        initial .st = st0;
+        initial .chg = false;
+        while i < irf.ops.len;
+        op = gi(irf.ops, i, -1);
+        if gi(irf.types, i, TY[#i64]) == TY[#i64] {
+            (k, lo, hi) = if op == IR[#const_i64] {
+                c = gi(irf.imm, i, 0);
+                if in_safe(c, c) then (1, c, c) else (0, 0, 0)
+            } else if op >= IR[#and] && op <= IR[#xor] || op == IR[#shl] || op == IR[#shr] {
+                eval_bitwise(op, irf, st, i)
+            } else if op >= IR[#add] && op <= IR[#mul]
+                || op == IR[#neg]
+                || op == IR[#cmp]
+                || op == IR[#select] { eval_arith(op, irf, st, i) } else if op == IR[#call]
+                && LEN_EXTS.contains(ext_name(exts, fn_count, gi(irf.a0, i, -1))) {
+                (1, 0, RK[#len])
+            } else if op == IR[#block_param] && gi(st.known, i, 0) == 0 { eval_phi_join(irf, st, i) } else {
+                (0, 0, 0)
+            };
+            (st1, did) = set_range(st, i, k, lo, hi);
+            st' = st1;
+            chg' = chg || did;
+        };
+    };
+    (out.st, out.chg)
+}
+
+/// Checks whether [hdr_b] terminates with `IR_BR_IF(cmp, body_b, _)` guarding `phi < lim` or `phi <= lim`.
+local find_loop_guard(irf: IrFunc, hdr_b: int, phi: int) -> (int, int) {
+    bl = gi(irf.block_len, hdr_b, 0);
+    term = gi(irf.block_start, hdr_b, 0) + bl - 1;
+    if bl <= 0 || gi(irf.ops, term, -1) != IR[#br_if] { (-1, -1) } else {
+        (cond, body_b) = (gi(irf.a0, term, -1), gi(irf.a1, term, -1));
+        if cond < 0 || gi(irf.ops, cond, -1) != IR[#cmp] { (-1, -1) } else {
+            (ca, cb, cc) = (gi(irf.a0, cond, -1), gi(irf.a1, cond, -1), gi(irf.a2, cond, -1));
+            if ca == phi && (cc == CC[#l] || cc == CC[#le]) { (cb, body_b) } else if cb == phi
+                && (cc == CC[#g] || cc == CC[#ge]) { (ca, body_b) } else { (-1, -1) }
+        }
+    }
+}
+
+local match_iv_step(irf: IrFunc, phi: int, src_v: int) -> int = if src_v < 0
+    || gi(irf.ops, src_v, -1) != IR[#add] { -1 } else {
+    (u0, u1) = (gi(irf.a0, src_v, -1), gi(irf.a1, src_v, -1));
+    (c0_ok, c0) = const_of(irf, u0);
+    (c1_ok, c1) = const_of(irf, u1);
+    if u0 == phi && c1_ok && c1 >= 1 && c1 <= RK[#iv_step] { c1 } else if u1 == phi
+        && c0_ok
+        && c0 >= 1
+        && c0 <= RK[#iv_step] { c0 } else { -1 }
+};
+
+local find_phi_src(irf: IrFunc, base: int, ln: int, phi: int) -> int = loop k {
+    initial .hit = -1;
+    while k < ln && hit < 0;
+    if gi(irf.phi_dsts, base + k, -1) == phi {
+        hit' = gi(irf.phi_srcs, base + k, -1);
+    };
+}.hit;
+
+/// Refines a single counted-loop `IR_BLOCK_PARAM` [phi] if init, step, and loop-body guard match.
+local refine_iv(irf: IrFunc, vblk: [int], dom: DomTree, st: RangeState, phi: int) -> (RangeState, bool) {
+    hdr_b = gi(vblk, phi, -1);
+    (lim_v, body_b) = if hdr_b >= 0 then find_loop_guard(irf, hdr_b, phi) else (-1, -1);
+    (lim_ok, lim_hi, lim_ld) = if lim_v < 0 || lim_v >= irf.ops.len { (false, 0, false) } else if gi(
+        st.known,
+        lim_v,
+        0,
+    )
+        == 1 {
+        if gi(st.lo, lim_v, 0) >= 0 && gi(st.hi, lim_v, 0) <= RK[#len] {
+            (true, gi(st.hi, lim_v, 0), false)
+        } else { (false, 0, false) }
+    } else if gi(irf.ops, lim_v, -1) == IR[#load_i64]
+        && (gi(irf.imm, lim_v, 0) == 0 || gi(irf.imm, lim_v, 0) == RK[#off8]) {
+        (true, RK[#len], true)
+    } else { (false, 0, false) };
+    if !lim_ok || body_b < 0 { (st, false) } else {
+        sc = loop j {
+            initial .ok = true;
+            initial .inits = 0;
+            initial .backs = 0;
+            initial .min_c = RK[#iv_init];
+            initial .max_c = 0;
+            initial .step_m = 0;
+            while j < irf.ops.len && ok;
+            if gi(irf.ops, j, -1) == IR[#jmp] && gi(irf.a0, j, -1) == hdr_b {
+                sv = find_phi_src(irf, gi(irf.a1, j, 0), gi(irf.a2, j, 0), phi);
+                pb = gi(vblk, j, -1);
+                if sv < 0 {
+                    ok' = false;
+                } else if pb >= 0 && ir_dom_dominates(dom, hdr_b, pb) {
+                    step = match_iv_step(irf, phi, sv);
+                    if step > 0 && ir_dom_dominates(dom, body_b, pb) {
+                        backs' = backs + 1;
+                        step_m' = max(step_m, step);
+                    } else {
+                        ok' = false;
+                    };
+                } else {
+                    (cok, cv) = const_of(irf, sv);
+                    if cok && cv >= 0 && cv <= RK[#iv_init] {
+                        inits' = inits + 1;
+                        min_c' = min(min_c, cv);
+                        max_c' = max(max_c, cv);
+                    } else {
+                        ok' = false;
+                    };
+                };
+            };
+        };
+        if sc.ok && sc.inits > 0 && sc.backs > 0 {
+            st1 = if lim_ld {
+                (sl, _) = set_range(st, lim_v, 1, 0, RK[#len]);
+                sl
+            } else { st };
+            set_range(st1, phi, 1, sc.min_c, max(sc.max_c, min(lim_hi, RK[#len]) + sc.step_m))
+        } else { (st, false) }
+    }
+}
+
+local mark_vregs(u0: [int], xs: [int], n: int) -> [int] = loop k {
+    initial .u = u0;
+    while k < xs.len;
+    v = gi(xs, k, -1);
+    if v >= 0 && v < n {
+        u' = si(u, v, 1);
+    };
+}.u;
+
+/// Strips provably-safe `IR_INT_CHECKED` flags and marks provably-dead `s1_int_dup`/`s1_int_drop` calls.
+local strip_and_mark_dead(irf: IrFunc, exts: ExtPool, fn_count: int, st: RangeState) -> (
+    [int],
+    [int],
+    int,
+    int,
+) {
+    n = irf.ops.len;
+    u1 = loop i {
+        initial .u = fill_ints(n, 0);
+        while i < n;
+        op = gi(irf.ops, i, -1);
+        ua = if ir_uses_a0(op) then si(u, gi(irf.a0, i, 0), 1) else u;
+        ub = if ir_uses_a1(op) then si(ua, gi(irf.a1, i, 0), 1) else ua;
+        u' = if ir_uses_a2(op) then si(ub, gi(irf.a2, i, 0), 1) else ub;
+    }.u;
+    used = mark_vregs(mark_vregs(mark_vregs(u1, irf.call_args, n), irf.phi_srcs, n), irf.phi_dsts, n);
+    res = loop i {
+        initial .nimm = irf.imm;
+        initial .dead = fill_ints(n, 0);
+        initial .stripped = 0;
+        initial .rc_rem = 0;
+        while i < n;
+        op = gi(irf.ops, i, -1);
+        if gi(irf.imm, i, 0) == IR_INT_CHECKED {
+            ok = if op >= IR[#add] && op <= IR[#mul] || op == IR[#neg] { gi(st.known, i, 0) == 1 } else if op
+                == IR[#cmp] {
+                gi(st.known, gi(irf.a0, i, -1), 0) == 1 && gi(st.known, gi(irf.a1, i, -1), 0) == 1
+            } else { false };
+            if ok {
+                nimm' = si(nimm, i, 0);
+                stripped' = stripped + 1;
+            };
+        } else if op == IR[#call]
+            && gi(irf.imm, i, 0) == IR_INT_RC_GUARD
+            && gi(irf.a2, i, 0) == 1
+            && gi(used, i, 0) == 0 {
+            nm = ext_name(exts, fn_count, gi(irf.a0, i, -1));
+            arg_v = gi(irf.call_args, gi(irf.a1, i, 0), -1);
+            if (nm == "" || nm == "s1_int_dup" || nm == "s1_int_drop")
+                && arg_v >= 0
+                && gi(st.known, arg_v, 0) == 1 {
+                dead' = si(dead, i, 1);
+                rc_rem' = rc_rem + 1;
+            };
+        };
+    };
+    (res.nimm, res.dead, res.stripped, res.rc_rem)
+}
+
+local push_remapped(dst: [int], src: [int], o2n: [int], base: int, ln: int) -> [int] = loop k {
+    initial .xs = dst;
+    while k < ln;
+    v = gi(src, base + k, 0);
+    xs' = xs.push(gi(o2n, v, v));
+}.xs;
+
+local build_vreg_remap(irf: IrFunc, dead: [int]) -> ([int], [int], [int]) {
+    ms = loop b {
+        initial .o2n = fill_ints(irf.ops.len, -1);
+        initial .nbs: [int] = [];
+        initial .nbl: [int] = [];
+        initial .cur = 0;
+        while b < irf.num_blocks;
+        (bs, bl) = (gi(irf.block_start, b, 0), gi(irf.block_len, b, 0));
+        ir = loop k {
+            initial .m = o2n;
+            initial .c = cur;
+            while k < bl;
+            idx = bs + k;
+            if gi(dead, idx, 0) == 0 {
+                m' = si(m, idx, c);
+                c' = c + 1;
+            };
+        };
+        (o2n', nbs', nbl', cur') = (ir.m, nbs.push(cur), nbl.push(ir.c - cur), ir.c);
+    };
+    (ms.o2n, ms.nbs, ms.nbl)
+}
+
+/// Compacts [irf] removing instructions marked `dead[i] == 1` and remapping all vreg IDs and slices.
+local compact_ir_func(irf: IrFunc, nimm: [int], dead: [int]) -> IrFunc {
+    (o2n, nbs, nbl) = build_vreg_remap(irf, dead);
+    reb = loop i {
+        initial .ops: [int] = [];
+        initial .tys: [int] = [];
+        initial .a0: [int] = [];
+        initial .a1: [int] = [];
+        initial .a2: [int] = [];
+        initial .imm: [int] = [];
+        initial .sec: [int] = [];
+        initial .ca: [int] = [];
+        initial .pd: [int] = [];
+        initial .ps: [int] = [];
+        while i < irf.ops.len;
+        if gi(dead, i, 0) == 0 {
+            op = gi(irf.ops, i, 0);
+            (u0, u1, u2) = (gi(irf.a0, i, 0), gi(irf.a1, i, 0), gi(irf.a2, i, 0));
+            r0 = if ir_uses_a0(op) then gi(o2n, u0, u0) else u0;
+            r2 = if ir_uses_a2(op) then gi(o2n, u2, u2) else u2;
+            (r1, ca2, pd2, ps2) = if ir_uses_call_args(op) {
+                (ca.len, push_remapped(ca, irf.call_args, o2n, u1, u2), pd, ps)
+            } else if op == IR[#jmp] {
+                (
+                    pd.len,
+                    ca,
+                    push_remapped(pd, irf.phi_dsts, o2n, u1, u2),
+                    push_remapped(ps, irf.phi_srcs, o2n, u1, u2),
+                )
+            } else { (if ir_uses_a1(op) then gi(o2n, u1, u1) else u1, ca, pd, ps) };
+            (ops', tys', a0', a1', a2') = (
+                ops.push(op),
+                tys.push(gi(irf.types, i, 0)),
+                a0.push(r0),
+                a1.push(r1),
+                a2.push(r2),
+            );
+            (imm', sec', ca', pd', ps') = (
+                imm.push(gi(nimm, i, 0)),
+                sec.push(gi(irf.secret, i, 0)),
+                ca2,
+                pd2,
+                ps2,
+            );
+        };
+    };
+    irf with {
+        block_start = nbs,
+        block_len = nbl,
+        ops = reb.ops,
+        types = reb.tys,
+        a0 = reb.a0,
+        a1 = reb.a1,
+        a2 = reb.a2,
+        imm = reb.imm,
+        secret = reb.sec,
+        call_args = reb.ca,
+        phi_dsts = reb.pd,
+        phi_srcs = reb.ps,
+    }
+}
+
+/// Runs sound static interval + counted-loop IV analysis on [irf] using external symbol base [fn_count].
+optimize_int_checks_fn_at(irf: IrFunc, exts: ExtPool, fn_count: int) -> (
+    IrFunc,
+    IntRangeStats,
+) = if irf.cryptosafe { (irf, mk_stats(0, 1, 0, 0, 0)) } else {
+    match ir_build_block_map(irf) {
+        #invalidIr -> (irf, int_range_stats_zero()),
+        vblk -> match ir_build_dom_tree(irf) {
+            #invalidIr -> (irf, int_range_stats_zero()),
+            dom -> {
+                n = irf.ops.len;
+                st0 = RangeState(known: fill_ints(n, 0), lo: fill_ints(n, 0), hi: fill_ints(n, 0));
+                fix = loop pass {
+                    initial .st = st0;
+                    initial .ivs = 0;
+                    initial .cont = true;
+                    while pass < RK[#passes] && cont;
+                    (st1, chg1) = forward_range_pass(irf, exts, fn_count, st);
+                    iv_r = loop p {
+                        initial .ist = st1;
+                        initial .icnt = 0;
+                        while p < n;
+                        if gi(irf.ops, p, -1) == IR[#block_param]
+                            && gi(irf.types, p, TY[#i64]) == TY[#i64]
+                            && gi(ist.known, p, 0) == 0 {
+                            (ist1, did) = refine_iv(irf, vblk, dom, ist, p);
+                            ist' = ist1;
+                            if did {
+                                icnt' = icnt + 1;
+                            };
+                        };
+                    };
+                    (st', ivs', cont') = (iv_r.ist, ivs + iv_r.icnt, chg1 || iv_r.icnt > 0);
+                };
+                (nimm, dead, stripped, rc_rem) = strip_and_mark_dead(irf, exts, fn_count, fix.st);
+                stats = mk_stats(1, 0, stripped, rc_rem, fix.ivs);
+                if stripped == 0 && rc_rem == 0 { (irf, stats) } else {
+                    cand = if rc_rem > 0 then compact_ir_func(irf, nimm, dead) else irf with { imm = nimm };
+                    if ir_validate(cand) is [int] then (cand, stats) else (irf, int_range_stats_zero())
+                }
+            },
+        },
+    }
+};
+
+/// Runs sound static interval + counted-loop IV optimization on a single `IrFunc` [irf].
+optimize_int_checks_fn(irf: IrFunc, exts: ExtPool) -> (IrFunc, IntRangeStats) = optimize_int_checks_fn_at(
+    irf,
+    exts,
+    0,
+);
+
+/// Runs sound static interval + counted-loop IV optimization across every `IrFunc` in [irs].
+optimize_int_checks_workspace(irs: [IrFunc], exts: ExtPool) -> ([IrFunc], IntRangeStats) {
+    fn_count = irs.len;
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = int_range_stats_zero();
+        while i < fn_count;
+        (opt_fn, st) = optimize_int_checks_fn_at(irs[i], exts, fn_count);
+        out' = out.push(opt_fn);
+        tot' = mk_stats(
+            tot.fns_analyzed + st.fns_analyzed,
+            tot.fns_skipped_cryptosafe + st.fns_skipped_cryptosafe,
+            tot.checks_stripped + st.checks_stripped,
+            tot.rc_calls_removed + st.rc_calls_removed,
+            tot.iv_loops_refined + st.iv_loops_refined,
+        );
+    };
+    (res.out, res.tot)
+}
