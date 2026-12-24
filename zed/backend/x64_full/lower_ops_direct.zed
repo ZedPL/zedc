@@ -1,0 +1,469 @@
+//! Direct physical-register x86-64 lowering helpers for scalar `f64`, integer ALU/shifts/cmp/select/div,
+//! spilled-constant rematerialization, and shuffle-free BigInt slow-call argument marshaling.
+//!
+//! Pure module (`PortCaps = []`). Shared by `lower_ops.zed`, `lower_bigint.zed`, and `lower_abi.zed` so all
+//! lowering modules stay compact (`<= 500` LOC) and emit zero unnecessary scratch moves while preserving
+//! exact operand ordering on non-commutative `dst == u1` aliasing and strict IEEE-754 non-contraction.
+
+import bytes_util.{EXT_OP, fits_i32, gi, patch_i32};
+import inst.{CC, OP, REG, inst_ri, inst_rr, inst_zero, mk_inst};
+import ir.{IR, RegAllocPlan};
+import par_copy.{emit1, load_gpr, load_xmm, store_gpr, store_xmm};
+import x64_abi_consts.{ABI};
+import x64_enc_consts.{WIDTH};
+
+/// Sentinel constants for direct-register lowering helpers.
+local DIR_K = { #none -> -1, #div_neg_one -> -1 };
+
+/// Bijective map: Low-ZIR binary integer ALU opcodes (`IR`) <-> x86-64 `rr` ALU opcodes (`OP`).
+local DIR_ALU_RR = { 4 <-> 0, 5 <-> 1, 6 <-> 2, 9 <-> 3, 10 <-> 4, 11 <-> 5 };
+
+/// Bijective involution swapping condition codes for `C cmp x` -> `x swap(cmp) C`.
+local DIR_CC_SWAP = {
+    2 <-> 7,
+    3 <-> 6,
+    4 <-> 4,
+    5 <-> 5,
+    6 <-> 3,
+    7 <-> 2,
+    12 <-> 15,
+    13 <-> 14,
+    14 <-> 13,
+    15 <-> 12,
+};
+
+/// Returns the allocated physical GPR/XMM register (`0..=15`) of vreg [vid], or `-1` if spilled/unallocated.
+alloc_reg(ra: RegAllocPlan, vid: int) -> int {
+    r = gi(ra.vreg_reg, vid, DIR_K[#none]);
+    if r >= 0 && r < ABI[#reg_count] then r else DIR_K[#none]
+}
+
+/// Returns `(buf, phys_gpr)` using vreg [vid]'s resident GPR directly, else loading from spill into [tmp].
+gpr_or_load(buf: [int], ra: RegAllocPlan, vid: int, tmp: int) -> ([int], int) {
+    r = alloc_reg(ra, vid);
+    if r >= 0 then (buf, r) else (load_gpr(buf, ra, vid, tmp), tmp)
+}
+
+/// Returns `(buf, phys_xmm)` using vreg [vid]'s resident XMM directly, else loading from spill into [tmp].
+xmm_or_load(buf: [int], ra: RegAllocPlan, vid: int, tmp: int) -> ([int], int) {
+    r = alloc_reg(ra, vid);
+    if r >= 0 then (buf, r) else (load_xmm(buf, ra, vid, tmp), tmp)
+}
+
+/// Materializes signed 32-bit integer [im] into physical GPR [dst] using shortest `xor32` or `mov_ri32`.
+remat_const_gpr(buf: [int], dst: int, im: int) -> [int] = if im == 0 {
+    emit1(buf, inst_rr(EXT_OP[#xor32_rr], dst, dst))
+} else { emit1(buf, inst_ri(OP[#mov_ri32], dst, im)) };
+
+/// Loads GPR vreg [vid] into [dst], rematerializing spilled `fits_i32` constants without a stack read.
+load_or_remat_gpr(
+    buf: [int],
+    ra: RegAllocPlan,
+    const_ok: [int],
+    const_val: [int],
+    vid: int,
+    dst: int,
+) -> [int] {
+    r = alloc_reg(ra, vid);
+    if r >= 0 { if r == dst then buf else emit1(buf, inst_rr(OP[#mov_rr], dst, r)) } else if gi(
+        const_ok,
+        vid,
+        0,
+    )
+        != 0
+        && fits_i32(gi(const_val, vid, 0)) { remat_const_gpr(buf, dst, gi(const_val, vid, 0)) } else {
+        load_gpr(buf, ra, vid, dst)
+    }
+}
+
+/// Returns `(buf, phys_gpr)` using vreg [vid]'s resident GPR, rematerializing spilled `i32` consts into
+/// [tmp], or loading from [vid]'s spill slot into [tmp].
+gpr_or_remat(buf: [int], ra: RegAllocPlan, const_ok: [int], const_val: [int], vid: int, tmp: int) -> (
+    [int],
+    int,
+) {
+    r = alloc_reg(ra, vid);
+    if r >= 0 then (buf, r) else (load_or_remat_gpr(buf, ra, const_ok, const_val, vid, tmp), tmp)
+}
+
+/// Returns swapped condition code for `C cmp x` -> `x swap(cmp) C`, or `-1` if unswappable.
+swap_cmp_cc(cc: int) -> int = DIR_CC_SWAP[cc] else #notFound -> @sentinel DIR_K[#none];
+
+/// Copies GPR vreg [src_v] directly into [dst_v]'s register or spill slot, rematerializing `i32` consts.
+direct_copy_vreg_gpr(
+    buf: [int],
+    ra: RegAllocPlan,
+    const_ok: [int],
+    const_val: [int],
+    dst_v: int,
+    src_v: int,
+) -> [int] {
+    rd = alloc_reg(ra, dst_v);
+    if rd >= 0 { load_or_remat_gpr(buf, ra, const_ok, const_val, src_v, rd) } else {
+        (ba, sv) = gpr_or_remat(buf, ra, const_ok, const_val, src_v, REG[#rax]);
+        store_gpr(ba, ra, dst_v, sv)
+    }
+}
+
+/// Emits fast-path checked `add`/`sub`/`mul`/`neg` ALU instruction into physical register [d] without
+/// clobbering source operands `u0`/`u1`.
+direct_checked_alu_body(
+    buf: [int],
+    ra: RegAllocPlan,
+    const_ok: [int],
+    const_val: [int],
+    op: int,
+    u0: int,
+    u1: int,
+    d: int,
+    r0: int,
+    r1: int,
+) -> [int] {
+    is_neg = op == IR[#neg];
+    c1 = !is_neg
+        && (op == IR[#add] || op == IR[#sub])
+        && gi(const_ok, u1, 0) != 0
+        && fits_i32(gi(const_val, u1, 0));
+    c0_add = op == IR[#add] && !c1 && gi(const_ok, u0, 0) != 0 && fits_i32(gi(const_val, u0, 0));
+    c0_zero_sub = op == IR[#sub] && !c1 && gi(const_ok, u0, 0) != 0 && gi(const_val, u0, 0) == 0;
+    if is_neg {
+        emit1(
+            load_or_remat_gpr(buf, ra, const_ok, const_val, u0, d),
+            mk_inst(OP[#neg_r], d, 0, 0, 0, 0, 0, 0),
+        )
+    } else if c0_zero_sub {
+        emit1(
+            load_or_remat_gpr(buf, ra, const_ok, const_val, u1, d),
+            mk_inst(OP[#neg_r], d, 0, 0, 0, 0, 0, 0),
+        )
+    } else if c1 {
+        b0 = load_or_remat_gpr(buf, ra, const_ok, const_val, u0, d);
+        emit1(b0, inst_ri(if op == IR[#add] then OP[#add_ri] else OP[#sub_ri], d, gi(const_val, u1, 0)))
+    } else if c0_add {
+        b0 = load_or_remat_gpr(buf, ra, const_ok, const_val, u1, d);
+        emit1(b0, inst_ri(OP[#add_ri], d, gi(const_val, u0, 0)))
+    } else {
+        mop = if op == IR[#add] then OP[#add_rr] else if op == IR[#sub] then OP[#sub_rr] else OP[#imul_rr];
+        if op != IR[#sub] && r0 >= 0 && r0 != d && r1 < 0 {
+            emit1(load_or_remat_gpr(buf, ra, const_ok, const_val, u1, d), inst_rr(mop, d, r0))
+        } else {
+            b0 = load_or_remat_gpr(buf, ra, const_ok, const_val, u0, d);
+            (b1, s1) = if u1 == u0 then (b0, d) else gpr_or_remat(b0, ra, const_ok, const_val, u1, REG[#r10]);
+            emit1(b1, inst_rr(mop, d, s1))
+        }
+    }
+}
+
+/// Marshals 1-, 2-, or 3-arg checked-BigInt slow-call inputs directly into `rdi`/`rsi`/`rdx` without
+/// redundant `r10`/`r11` shuffles, preserving exact swap ordering when `(r0 == rsi && r1 == rdi)`.
+marshal_bi_args(buf: [int], ra: RegAllocPlan, u0: int, u1: int, arity: int, cc_imm: int) -> [int] {
+    b0 = if arity < 2 { load_gpr(buf, ra, u0, REG[#rdi]) } else {
+        r0 = alloc_reg(ra, u0);
+        r1 = alloc_reg(ra, u1);
+        if r0 == REG[#rsi] && r1 == REG[#rdi] {
+            b_a = emit1(buf, inst_rr(OP[#mov_rr], REG[#r10], REG[#rdi]));
+            b_b = emit1(b_a, inst_rr(OP[#mov_rr], REG[#rdi], REG[#rsi]));
+            emit1(b_b, inst_rr(OP[#mov_rr], REG[#rsi], REG[#r10]))
+        } else if r1 == REG[#rdi] { load_gpr(load_gpr(buf, ra, u1, REG[#rsi]), ra, u0, REG[#rdi]) } else {
+            load_gpr(load_gpr(buf, ra, u0, REG[#rdi]), ra, u1, REG[#rsi])
+        }
+    };
+    if arity >= 3 { remat_const_gpr(b0, REG[#rdx], cc_imm) } else { b0 }
+}
+
+/// Emits signed `idiv` trap guard (`r_div == 0` -> `101`, `i64::MIN / -1` -> `102`) directly on [r_div].
+emit_div_guard_reg(buf: [int], r_div: int) -> [int] {
+    b0 = emit1(buf, inst_rr(OP[#test_rr], r_div, r_div));
+    b1 = emit1(b0, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#ne], 0, 0));
+    j1_off = b1.len - WIDTH[#imm32_bytes];
+    b2 = emit1(emit1(b1, inst_ri(OP[#mov_eax_imm32], 0, ABI[#trap_div_zero])), inst_zero(OP[#ud2]));
+    b3 = patch_i32(b2, j1_off, b2.len - (j1_off + WIDTH[#imm32_bytes]));
+    b4 = emit1(b3, inst_ri(OP[#cmp_ri], r_div, DIR_K[#div_neg_one]));
+    b5 = emit1(b4, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#ne], 0, 0));
+    j2_off = b5.len - WIDTH[#imm32_bytes];
+    b6 = emit1(b5, inst_ri(OP[#movabs], REG[#r11], -WIDTH[#i64_max] - 1));
+    b7 = emit1(b6, inst_rr(OP[#cmp_rr], REG[#rax], REG[#r11]));
+    b8 = emit1(b7, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#ne], 0, 0));
+    j3_off = b8.len - WIDTH[#imm32_bytes];
+    b9 = emit1(emit1(b8, inst_ri(OP[#mov_eax_imm32], 0, ABI[#trap_div_overflow])), inst_zero(OP[#ud2]));
+    b10 = patch_i32(b9, j3_off, b9.len - (j3_off + WIDTH[#imm32_bytes]));
+    patch_i32(b10, j2_off, b10.len - (j2_off + WIDTH[#imm32_bytes]))
+}
+
+/// Emits NaN-safe direct-register scalar `f64` comparison (`ucomisd` + `setcc`/`movzx` into `dst`).
+direct_lower_fcmp(buf: [int], ra: RegAllocPlan, i: int, u0: int, u1: int, cc: int) -> [int] {
+    (b0, s0) = xmm_or_load(buf, ra, u0, ABI[#xmm_scratch0]);
+    (b1, s1) = if u1 == u0 then (b0, s0) else xmm_or_load(b0, ra, u1, ABI[#xmm_scratch1]);
+    rd = alloc_reg(ra, i);
+    d = if rd >= 0 then rd else REG[#rax];
+    if cc == CC[#l] || cc == CC[#b] || cc == CC[#le] || cc == CC[#be] {
+        fc = if cc == CC[#l] || cc == CC[#b] then CC[#a] else CC[#ae];
+        b2 = emit1(b1, inst_rr(OP[#ucomisd], s1, s0));
+        b3 = emit1(emit1(b2, mk_inst(OP[#setcc], d, 0, 0, 0, fc, 0, 0)), inst_rr(OP[#movzx_r64_r8], d, d));
+        if rd >= 0 then b3 else store_gpr(b3, ra, i, REG[#rax])
+    } else if cc == CC[#g] || cc == CC[#a] || cc == CC[#ge] || cc == CC[#ae] {
+        fc = if cc == CC[#g] || cc == CC[#a] then CC[#a] else CC[#ae];
+        b2 = emit1(b1, inst_rr(OP[#ucomisd], s0, s1));
+        b3 = emit1(emit1(b2, mk_inst(OP[#setcc], d, 0, 0, 0, fc, 0, 0)), inst_rr(OP[#movzx_r64_r8], d, d));
+        if rd >= 0 then b3 else store_gpr(b3, ra, i, REG[#rax])
+    } else if cc == CC[#p] || cc == CC[#np] {
+        b2 = emit1(b1, inst_rr(OP[#ucomisd], s0, s1));
+        b3 = emit1(emit1(b2, mk_inst(OP[#setcc], d, 0, 0, 0, cc, 0, 0)), inst_rr(OP[#movzx_r64_r8], d, d));
+        if rd >= 0 then b3 else store_gpr(b3, ra, i, REG[#rax])
+    } else {
+        tmp = if d == REG[#r10] then REG[#r11] else REG[#r10];
+        c_p = if cc == CC[#e] then CC[#np] else CC[#p];
+        c_z = if cc == CC[#e] then CC[#e] else CC[#ne];
+        comb = if cc == CC[#e] then OP[#and_rr] else OP[#or_rr];
+        b2 = emit1(b1, inst_rr(OP[#ucomisd], s0, s1));
+        b3 = emit1(
+            emit1(b2, mk_inst(OP[#setcc], d, 0, 0, 0, c_p, 0, 0)),
+            mk_inst(OP[#setcc], tmp, 0, 0, 0, c_z, 0, 0),
+        );
+        b4 = emit1(emit1(b3, inst_rr(OP[#movzx_r64_r8], d, d)), inst_rr(OP[#movzx_r64_r8], tmp, tmp));
+        b5 = emit1(b4, inst_rr(comb, d, tmp));
+        if rd >= 0 then b5 else store_gpr(b5, ra, i, REG[#rax])
+    }
+}
+
+/// Emits direct-register binary `f64` ALU (`addsd`/`subsd`/`mulsd`/`divsd`) preserving exact operand order
+/// under non-commutative `dst == u1` aliasing.
+direct_lower_f64_bin(buf: [int], ra: RegAllocPlan, i: int, op: int, u0: int, u1: int) -> [int] {
+    mop = if op == IR[#fadd] { OP[#addsd] } else if op == IR[#fsub] { OP[#subsd] } else if op == IR[#fmul] {
+        OP[#mulsd]
+    } else { OP[#divsd] };
+    rd = alloc_reg(ra, i);
+    r0 = alloc_reg(ra, u0);
+    r1 = alloc_reg(ra, u1);
+    comm = op == IR[#fadd] || op == IR[#fmul];
+    if rd >= 0 && rd == r0 {
+        (b0, s1) = if u1 == u0 then (buf, rd) else xmm_or_load(buf, ra, u1, ABI[#xmm_scratch1]);
+        emit1(b0, inst_rr(mop, rd, s1))
+    } else if rd >= 0 && rd != r1 {
+        if comm && r0 >= 0 && r1 < 0 {
+            b0 = load_xmm(buf, ra, u1, rd);
+            emit1(b0, inst_rr(mop, rd, r0))
+        } else {
+            b0 = load_xmm(buf, ra, u0, rd);
+            (b1, s1) = if u1 == u0 then (b0, rd) else xmm_or_load(b0, ra, u1, ABI[#xmm_scratch1]);
+            emit1(b1, inst_rr(mop, rd, s1))
+        }
+    } else if rd >= 0 && rd == r1 && comm {
+        (b0, s0) = xmm_or_load(buf, ra, u0, ABI[#xmm_scratch0]);
+        emit1(b0, inst_rr(mop, rd, s0))
+    } else if rd >= 0 && rd == r1 {
+        b0 = load_xmm(buf, ra, u0, ABI[#xmm_scratch0]);
+        b1 = emit1(b0, inst_rr(mop, ABI[#xmm_scratch0], r1));
+        emit1(b1, inst_rr(OP[#movsd_rr], rd, ABI[#xmm_scratch0]))
+    } else if comm && r0 >= 0 && r1 < 0 {
+        b0 = load_xmm(buf, ra, u1, ABI[#xmm_scratch0]);
+        store_xmm(emit1(b0, inst_rr(mop, ABI[#xmm_scratch0], r0)), ra, i, ABI[#xmm_scratch0])
+    } else {
+        b0 = load_xmm(buf, ra, u0, ABI[#xmm_scratch0]);
+        (b1, s1) = if u1 == u0 then (b0, ABI[#xmm_scratch0]) else xmm_or_load(b0, ra, u1, ABI[#xmm_scratch1]);
+        store_xmm(emit1(b1, inst_rr(mop, ABI[#xmm_scratch0], s1)), ra, i, ABI[#xmm_scratch0])
+    }
+}
+
+/// Emits direct-register hardware `vfmadd213sd` for explicit `IR_FMA` (`u0 * u1 + u2`).
+local direct_lower_fma(buf: [int], ra: RegAllocPlan, i: int, u0: int, u1: int, u2: int) -> [int] {
+    rd = alloc_reg(ra, i);
+    r0 = alloc_reg(ra, u0);
+    r1 = alloc_reg(ra, u1);
+    r2 = alloc_reg(ra, u2);
+    if rd >= 0 && rd != r1 && rd != r2 {
+        b0 = if rd == r0 then buf else load_xmm(buf, ra, u0, rd);
+        (b1, s1) = if u1 == u0 then (b0, rd) else xmm_or_load(b0, ra, u1, ABI[#xmm_scratch0]);
+        (b2, s2) = if u2 == u0 then (b1, rd) else if u2 == u1 then (b1, s1) else xmm_or_load(
+            b1,
+            ra,
+            u2,
+            ABI[#xmm_scratch1],
+        );
+        emit1(b2, mk_inst(OP[#vfmadd213sd], rd, s1, s2, 0, 0, 0, 0))
+    } else if rd >= 0 && rd == r1 && rd != r2 {
+        (b0, s0) = xmm_or_load(buf, ra, u0, ABI[#xmm_scratch0]);
+        (b1, s2) = if u2 == u0 then (b0, s0) else xmm_or_load(b0, ra, u2, ABI[#xmm_scratch1]);
+        emit1(b1, mk_inst(OP[#vfmadd213sd], rd, s0, s2, 0, 0, 0, 0))
+    } else {
+        b0 = load_xmm(buf, ra, u0, ABI[#xmm_scratch_fma]);
+        (b1, s1) = if u1 == u0 then (b0, ABI[#xmm_scratch_fma]) else xmm_or_load(
+            b0,
+            ra,
+            u1,
+            ABI[#xmm_scratch0],
+        );
+        (b2, s2) = if u2 == u0 then (b1, ABI[#xmm_scratch_fma]) else if u2 == u1 then (
+            b1,
+            s1,
+        ) else xmm_or_load(b1, ra, u2, ABI[#xmm_scratch1]);
+        b3 = emit1(b2, mk_inst(OP[#vfmadd213sd], ABI[#xmm_scratch_fma], s1, s2, 0, 0, 0, 0));
+        store_xmm(b3, ra, i, ABI[#xmm_scratch_fma])
+    }
+}
+
+/// Direct physical-register lowering for scalar `f64` ALU, `sqrtsd`, `i2f`, `f2i`, `fcmp`, and `IR_FMA`.
+direct_lower_f64_op(buf: [int], ra: RegAllocPlan, i: int, op: int, u0: int, u1: int, u2: int) -> [int] {
+    rd = alloc_reg(ra, i);
+    if op == IR[#fsqrt] {
+        (b0, s0) = xmm_or_load(buf, ra, u0, ABI[#xmm_scratch0]);
+        if rd >= 0 { emit1(b0, inst_rr(OP[#sqrtsd], rd, s0)) } else {
+            store_xmm(emit1(b0, inst_rr(OP[#sqrtsd], ABI[#xmm_scratch0], s0)), ra, i, ABI[#xmm_scratch0])
+        }
+    } else if op == IR[#i2f] {
+        (b0, s0) = gpr_or_load(buf, ra, u0, REG[#r10]);
+        if rd >= 0 { emit1(b0, inst_rr(OP[#cvtsi2sd], rd, s0)) } else {
+            store_xmm(emit1(b0, inst_rr(OP[#cvtsi2sd], ABI[#xmm_scratch0], s0)), ra, i, ABI[#xmm_scratch0])
+        }
+    } else if op == IR[#f2i] {
+        (b0, s0) = xmm_or_load(buf, ra, u0, ABI[#xmm_scratch0]);
+        if rd >= 0 { emit1(b0, inst_rr(OP[#cvttsd2si], rd, s0)) } else {
+            store_gpr(emit1(b0, inst_rr(OP[#cvttsd2si], REG[#rax], s0)), ra, i, REG[#rax])
+        }
+    } else if op == IR[#fcmp] { direct_lower_fcmp(buf, ra, i, u0, u1, u2) } else if op == IR[#fma] {
+        direct_lower_fma(buf, ra, i, u0, u1, u2)
+    } else { direct_lower_f64_bin(buf, ra, i, op, u0, u1) }
+}
+
+/// Emits direct-register binary integer ALU (`add`/`sub`/`imul`/`and`/`or`/`xor`) preserving exact `sub`
+/// operand order under `dst == u1` aliasing.
+local direct_lower_int_alu(buf: [int], ra: RegAllocPlan, i: int, op: int, u0: int, u1: int) -> [int] {
+    mop = DIR_ALU_RR[op] else #notFound -> @sentinel OP[#xor_rr];
+    rd = alloc_reg(ra, i);
+    r0 = alloc_reg(ra, u0);
+    r1 = alloc_reg(ra, u1);
+    comm = op != IR[#sub];
+    if rd >= 0 && rd == r0 {
+        (b0, s1) = if u1 == u0 then (buf, rd) else gpr_or_load(buf, ra, u1, REG[#r10]);
+        emit1(b0, inst_rr(mop, rd, s1))
+    } else if rd >= 0 && rd != r1 {
+        if comm && r0 >= 0 && r1 < 0 { emit1(load_gpr(buf, ra, u1, rd), inst_rr(mop, rd, r0)) } else {
+            b0 = load_gpr(buf, ra, u0, rd);
+            (b1, s1) = if u1 == u0 then (b0, rd) else gpr_or_load(b0, ra, u1, REG[#r10]);
+            emit1(b1, inst_rr(mop, rd, s1))
+        }
+    } else if rd >= 0 && rd == r1 && comm {
+        (b0, s0) = gpr_or_load(buf, ra, u0, REG[#r10]);
+        emit1(b0, inst_rr(mop, rd, s0))
+    } else if rd >= 0 && rd == r1 {
+        tmp = if rd == REG[#rax] then REG[#r10] else REG[#rax];
+        b0 = load_gpr(buf, ra, u0, tmp);
+        emit1(emit1(b0, inst_rr(mop, tmp, rd)), inst_rr(OP[#mov_rr], rd, tmp))
+    } else if comm && r0 >= 0 && r0 != REG[#rax] && r1 < 0 {
+        b0 = load_gpr(buf, ra, u1, REG[#rax]);
+        store_gpr(emit1(b0, inst_rr(mop, REG[#rax], r0)), ra, i, REG[#rax])
+    } else {
+        (b0, s1) = if r1 >= 0 && r1 != REG[#rax] then (buf, r1) else (
+            load_gpr(buf, ra, u1, REG[#r10]),
+            REG[#r10],
+        );
+        b1 = load_gpr(b0, ra, u0, REG[#rax]);
+        s1_use = if u1 == u0 && r1 < 0 then REG[#rax] else s1;
+        store_gpr(emit1(b1, inst_rr(mop, REG[#rax], s1_use)), ra, i, REG[#rax])
+    }
+}
+
+/// Emits direct-register dynamic integer shifts (`shl`/`sar`/`shr` by `cl`) into destination GPR.
+local direct_lower_int_shift(buf: [int], ra: RegAllocPlan, i: int, op: int, u0: int, u1: int) -> [int] {
+    mop = if op == IR[#shl] then OP[#shl_cl] else if op == IR[#sar] then OP[#sar_cl] else OP[#shr_cl];
+    rd = alloc_reg(ra, i);
+    r0 = alloc_reg(ra, u0);
+    r1 = alloc_reg(ra, u1);
+    if rd >= 0 && rd != REG[#rcx] {
+        b0 = if r0 != REG[#rcx] { load_gpr(load_gpr(buf, ra, u1, REG[#rcx]), ra, u0, rd) } else if rd != r1 {
+            load_gpr(load_gpr(buf, ra, u0, rd), ra, u1, REG[#rcx])
+        } else {
+            b_sv = emit1(buf, inst_rr(OP[#mov_rr], REG[#r10], REG[#rcx]));
+            emit1(load_gpr(b_sv, ra, u1, REG[#rcx]), inst_rr(OP[#mov_rr], rd, REG[#r10]))
+        };
+        emit1(b0, mk_inst(mop, rd, 0, 0, 0, 0, 0, 0))
+    } else {
+        b0 = if r0 != REG[#rcx] { load_gpr(load_gpr(buf, ra, u1, REG[#rcx]), ra, u0, REG[#rax]) } else if r1
+            != REG[#rax] { load_gpr(load_gpr(buf, ra, u0, REG[#rax]), ra, u1, REG[#rcx]) } else {
+            b_sv = emit1(buf, inst_rr(OP[#mov_rr], REG[#r10], REG[#rcx]));
+            emit1(load_gpr(b_sv, ra, u1, REG[#rcx]), inst_rr(OP[#mov_rr], REG[#rax], REG[#r10]))
+        };
+        store_gpr(emit1(b0, mk_inst(mop, REG[#rax], 0, 0, 0, 0, 0, 0)), ra, i, REG[#rax])
+    }
+}
+
+/// Emits direct-register branchless `IR_SELECT` (`u0 != 0 ? u1 : u2`), handling every `dst == u0/u1/u2`
+/// alias.
+local direct_lower_int_select(buf: [int], ra: RegAllocPlan, i: int, u0: int, u1: int, u2: int) -> [int] {
+    rd = alloc_reg(ra, i);
+    r0 = alloc_reg(ra, u0);
+    r1 = alloc_reg(ra, u1);
+    r2 = alloc_reg(ra, u2);
+    if rd >= 0 && rd == r2 {
+        (b0, s0) = gpr_or_load(buf, ra, u0, REG[#r10]);
+        (b1, s1) = if u1 == u0 then (b0, s0) else gpr_or_load(b0, ra, u1, REG[#r11]);
+        b2 = emit1(b1, inst_rr(OP[#test_rr], s0, s0));
+        emit1(b2, mk_inst(OP[#cmovcc], rd, s1, 0, 0, CC[#ne], 0, 0))
+    } else if rd >= 0 && rd == r1 {
+        (b0, s0) = gpr_or_load(buf, ra, u0, REG[#r10]);
+        (b1, s2) = if u2 == u0 then (b0, s0) else gpr_or_load(b0, ra, u2, REG[#r11]);
+        b2 = emit1(b1, inst_rr(OP[#test_rr], s0, s0));
+        emit1(b2, mk_inst(OP[#cmovcc], rd, s2, 0, 0, CC[#e], 0, 0))
+    } else if rd >= 0 && rd != r0 {
+        b0 = load_gpr(buf, ra, u2, rd);
+        (b1, s0) = gpr_or_load(b0, ra, u0, REG[#r10]);
+        (b2, s1) = if u1 == u0 then (b1, s0) else gpr_or_load(b1, ra, u1, REG[#r11]);
+        b3 = emit1(b2, inst_rr(OP[#test_rr], s0, s0));
+        emit1(b3, mk_inst(OP[#cmovcc], rd, s1, 0, 0, CC[#ne], 0, 0))
+    } else if rd >= 0 {
+        // `rd == r0` and `rd != r1 && rd != r2`: `test rd, rd` before `load_gpr` (`mov`/`load_mem` keeps ZF).
+        (b0, s1) = gpr_or_load(buf, ra, u1, REG[#r11]);
+        b1 = emit1(b0, inst_rr(OP[#test_rr], rd, rd));
+        b2 = load_gpr(b1, ra, u2, rd);
+        emit1(b2, mk_inst(OP[#cmovcc], rd, s1, 0, 0, CC[#ne], 0, 0))
+    } else {
+        (b0, s0) = if r0 >= 0 && r0 != REG[#rax] then (buf, r0) else (
+            load_gpr(buf, ra, u0, REG[#r10]),
+            REG[#r10],
+        );
+        (b1, s1) = if r1 >= 0 && r1 != REG[#rax] then (b0, r1) else (
+            load_gpr(b0, ra, u1, REG[#r11]),
+            REG[#r11],
+        );
+        b2 = load_gpr(b1, ra, u2, REG[#rax]);
+        b3 = emit1(b2, inst_rr(OP[#test_rr], s0, s0));
+        store_gpr(emit1(b3, mk_inst(OP[#cmovcc], REG[#rax], s1, 0, 0, CC[#ne], 0, 0)), ra, i, REG[#rax])
+    }
+}
+
+/// Direct physical-register lowering for integer ALU, shifts, comparisons, `select`, `idiv`, and bitmanip.
+direct_lower_int_op(buf: [int], ra: RegAllocPlan, i: int, op: int, u0: int, u1: int, u2: int) -> [int] {
+    rd = alloc_reg(ra, i);
+    if op == IR[#neg] {
+        d = if rd >= 0 then rd else REG[#rax];
+        b1 = emit1(load_gpr(buf, ra, u0, d), mk_inst(OP[#neg_r], d, 0, 0, 0, 0, 0, 0));
+        if rd >= 0 then b1 else store_gpr(b1, ra, i, REG[#rax])
+    } else if op == IR[#popcnt] || op == IR[#lzcnt] || op == IR[#tzcnt] {
+        mop = if op == IR[#popcnt] then OP[#popcnt] else if op == IR[#lzcnt] then OP[#lzcnt] else OP[#tzcnt];
+        (b0, s0) = gpr_or_load(buf, ra, u0, REG[#r10]);
+        d = if rd >= 0 then rd else REG[#rax];
+        b1 = emit1(b0, inst_rr(mop, d, s0));
+        if rd >= 0 then b1 else store_gpr(b1, ra, i, REG[#rax])
+    } else if op == IR[#div] || op == IR[#mod] {
+        r1 = alloc_reg(ra, u1);
+        use_r1 = r1 >= 0 && r1 != REG[#rax] && r1 != REG[#rdx] && r1 != REG[#r11];
+        r_div = if use_r1 then r1 else REG[#r10];
+        b0 = if use_r1 { load_gpr(buf, ra, u0, REG[#rax]) } else {
+            load_gpr(load_gpr(buf, ra, u1, REG[#r10]), ra, u0, REG[#rax])
+        };
+        b1 = emit_div_guard_reg(b0, r_div);
+        b2 = emit1(emit1(b1, inst_zero(OP[#cqo])), mk_inst(OP[#idiv_r], 0, r_div, 0, 0, 0, 0, 0));
+        store_gpr(b2, ra, i, if op == IR[#div] then REG[#rax] else REG[#rdx])
+    } else if op == IR[#shl] || op == IR[#sar] || op == IR[#shr] {
+        direct_lower_int_shift(buf, ra, i, op, u0, u1)
+    } else if op == IR[#cmp] {
+        (b0, s0) = gpr_or_load(buf, ra, u0, REG[#r10]);
+        (b1, s1) = if u1 == u0 then (b0, s0) else gpr_or_load(b0, ra, u1, REG[#r11]);
+        b2 = emit1(b1, inst_rr(OP[#cmp_rr], s0, s1));
+        d = if rd >= 0 then rd else REG[#rax];
+        b3 = emit1(emit1(b2, mk_inst(OP[#setcc], d, 0, 0, 0, u2, 0, 0)), inst_rr(OP[#movzx_r64_r8], d, d));
+        if rd >= 0 then b3 else store_gpr(b3, ra, i, REG[#rax])
+    } else if op == IR[#select] { direct_lower_int_select(buf, ra, i, u0, u1, u2) } else {
+        direct_lower_int_alu(buf, ra, i, op, u0, u1)
+    }
+}
