@@ -1,26 +1,16 @@
-//! Wave O2-C Low-ZIR Dominator-Tree Global Value Numbering (GVN), Intra-Block Redundant Load Elimination
-//! (RLE), and Unchecked Strength Reduction pass.
-//!
-//! Pure, fail-closed transformation over SSA Low-ZIR (`IrFunc`):
-//! - Skips `@cryptosafe` functions verbatim (preserving constant-time code).
-//! - Deduplicates pure unchecked expressions across dominating blocks with commutative operand normalization
-//!   (`a0 <= a1`).
-//! - Eliminates redundant intra-block `IR_LOAD_I64` / `IR_LOAD_F64` loads and forwards store-to-load values
-//!   while invalidating on stores and non-RO calls.
-//! - Reduces unchecked `IR_MUL(x, 2^k)` (`1 <= k <= 62`) and `IR_ADD(x, x)` to `IR_SHL`, compacts dead pure
-//!   instructions, and gates on `ir_validate`.
+//! Low-ZIR Dominator-Tree GVN/CSE, Dominator Flat-Array Header Hoisting & RLE, Unchecked Strength Reduction,
+//! and SIB `IR_INT_RC_GUARD` Drop Sink (`PortCaps = []`, skips `@cryptosafe`, fail-closed via `ir_validate`).
 
 PortCaps = [];
 
-import bytes_util.{gi, si};
+import bytes_util.{fill_ints, gi, si};
 import ir.{IR, IrFunc, TY_I64, ir_uses_a0, ir_uses_a1, ir_uses_a2};
 import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
-import ir_validate.{ir_validate};
-import lower_bigint.{IR_RC_DUP_INLINE};
+import ir_validate.{ir_build_block_map, ir_validate};
+import lower_bigint.{IR_INT_RC_GUARD, IR_RC_DUP_INLINE};
 import span.types.{span_int_to_dec};
+import stage1_driver.ir_opt_licm_arr_dom.{hoist_flat_chains, match_flat_chain};
 import stage1_driver.lower_frames.{ExtPool};
-
-local GVN_CONST = { #max_shift -> 62, #shift_one -> 1, #no_vreg -> -1, #i64_flag -> 0, #f64_flag -> 1 };
 
 /// Summary counters for the Dominator-Tree GVN, RLE, and strength-reduction pass.
 struct GvnCseStats {
@@ -32,448 +22,459 @@ struct GvnCseStats {
 
 local struct IrBuf { ops: [int], types: [int], a0: [int], a1: [int], a2: [int], imm: [int], secret: [int] }
 
+local struct Ctx { f: IrFunc, dom: DomTree, bw: [int], ro: bool, exts: ExtPool, fc: int }
+
+local struct BlkMem { lt: Map(Utf8String, int), el: [(Utf8String, int)], dt: bool }
+
 local struct GvnState {
     buf: IrBuf,
     blk_of: [int],
-    const_known: [int],
-    const_val: [int],
+    ck: [int],
+    cv: [int],
     vmap: [int],
     gvn: Map(Utf8String, [int]),
-    pure_cse_elided: int,
-    loads_elided: int,
-    strength_reduced: int,
+    dom_ld: Map(Utf8String, [int]),
+    cse: int,
+    ld: int,
+    sr: int,
 }
 
-local stats_zero() -> GvnCseStats = GvnCseStats(
-    pure_cse_elided: 0,
-    loads_elided: 0,
-    strength_reduced: 0,
-    fns_skipped_cryptosafe: 0,
+local mk_st(c: int, l: int, s: int, k: int) -> GvnCseStats = GvnCseStats(
+    pure_cse_elided: c,
+    loads_elided: l,
+    strength_reduced: s,
+    fns_skipped_cryptosafe: k,
 );
 
-local buf_empty() -> IrBuf {
-    z: [int] = [];
-    IrBuf(ops: z, types: z, a0: z, a1: z, a2: z, imm: z, secret: z)
-}
-
 local buf_push(b: IrBuf, op: int, ty: int, u0: int, u1: int, u2: int, im: int, sec: int) -> (IrBuf, int) {
-    nv = b.ops.len;
-    b1 = b with {
-        ops = b.ops.push(op),
-        types = b.types.push(ty),
-        a0 = b.a0.push(u0),
-        a1 = b.a1.push(u1),
-        a2 = b.a2.push(u2),
-        imm = b.imm.push(im),
-        secret = b.secret.push(sec),
-    };
-    (b1, nv)
+    b1 = b with { ops = b.ops.push(op), types = b.types.push(ty), a0 = b.a0.push(u0), a1 = b.a1.push(u1) };
+    (b1 with { a2 = b1.a2.push(u2), imm = b1.imm.push(im), secret = b1.secret.push(sec) }, b.ops.len)
 }
 
-local make_filled(n: int, v: int) -> [int] = loop k {
-    initial .out: [int] = [];
-    while k < n;
-    out' = out.push(v);
-}.out;
-
-local str_has_prefix(s: Utf8String, pfx: Utf8String) -> bool = s.byte_len >= pfx.byte_len
-    && s.slice(0, pfx.byte_len) == pfx;
-
-local is_ro_call(op: int, sym: int, im: int, exts: ExtPool, fn_cnt: int) -> bool = if op != IR[#call] {
-    false
-} else if im == IR_RC_DUP_INLINE { true } else {
-    idx = sym - fn_cnt;
-    if idx >= 0 && idx < exts.names.len {
+local is_ro_call(op: int, sym: int, im: int, exts: ExtPool, fc: int) -> bool {
+    idx = sym - fc;
+    is_c = op == IR[#call] || op == IR[#call_word];
+    if op == IR[#call] && (im == IR_RC_DUP_INLINE || im == IR_INT_RC_GUARD) { true } else if is_c
+        && idx >= 0
+        && idx < exts.names.len {
         nm = exts.names[idx];
-        nm == "s1_arr_len"
-            || str_has_prefix(nm, "s1_arr_get")
-            || str_has_prefix(nm, "s1_box_get")
-            || nm == "s1_str_len"
-            || str_has_prefix(nm, "s1_f64_")
-            || nm == "s1_rc_dup"
+        a = nm == "s1_arr_len" || nm == "s1_arr_at" || nm == "s1_rc_dup" || nm == "s1_str_len";
+        b = nm == "s1_str_byte_at" || nm == "s1_str_eq" || nm == "s1_str_cmp";
+        c = nm.starts_with("s1_arr_get") || nm.starts_with("s1_box_get");
+        a || b || c || nm.starts_with("s1_f64_") || nm.starts_with("s1_int_")
     } else { false }
+}
+
+local is_mem_write(f: IrFunc, i: int, exts: ExtPool, fc: int) -> bool {
+    op = gi(f.ops, i, 0);
+    w = op == IR[#store_i64] || op == IR[#store_f64] || op == IR[#wipe] || op == IR[#call_indirect];
+    t = op == IR[#tail_call] || op == IR[#tail_call_indirect];
+    is_c = op == IR[#call] || op == IR[#call_word];
+    w || t || is_c && !is_ro_call(op, gi(f.a0, i, -1), gi(f.imm, i, 0), exts, fc)
+}
+
+local blk_hits(f: IrFunc, b: int, t: int) -> bool {
+    bl = gi(f.block_len, b, 0);
+    ti = gi(f.block_start, b, 0) + bl - 1;
+    op = if bl > 0 then gi(f.ops, ti, -1) else -1;
+    op == IR[#jmp] && gi(f.a0, ti, -1) == t
+        || op == IR[#br_if] && (gi(f.a1, ti, -1) == t || gi(f.a2, ti, -1) == t)
+}
+
+local build_blk_writes(f: IrFunc, exts: ExtPool, fc: int) -> ([int], bool) {
+    w = loop b {
+        initial .bw = fill_ints(f.num_blocks, 0);
+        initial .ro = true;
+        while b < f.num_blocks;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        wr = loop j {
+            initial .h = false;
+            while j < bl && !h;
+            h' = is_mem_write(f, bs + j, exts, fc);
+        }.h;
+        (bw', ro') = if wr then (si(bw, b, 1), false) else (bw, ro);
+    };
+    (w.bw, w.ro)
+}
+
+local path_mem_clean(f: IrFunc, u: int, d: int, bw: [int], ro: bool) -> bool = if ro { true } else {
+    loop {
+        initial .vis = fill_ints(f.num_blocks, 0);
+        initial .wl = [u];
+        initial .hd = 0;
+        initial .ok = true;
+        while hd < wl.len && ok;
+        cur = gi(wl, hd, 0);
+        hd' = hd + 1;
+        st = loop p {
+            initial .v = vis;
+            initial .q = wl;
+            initial .o = true;
+            while p < f.num_blocks && o;
+            if p != d && blk_hits(f, p, cur) {
+                (v', q', o') = if gi(bw, p, 1) != 0 { (v, q, false) } else if gi(v, p, 0) == 0 {
+                    (si(v, p, 1), q.push(p), true)
+                } else { (v, q, true) };
+            };
+        };
+        (vis', wl', ok') = (st.v, st.q, st.o);
+    }.ok
 };
 
-local is_commutative_op(op: int) -> bool = op == IR[#add]
-    || op == IR[#mul]
-    || op == IR[#and]
-    || op == IR[#or]
-    || op == IR[#xor]
-    || op == IR[#fadd]
-    || op == IR[#fmul];
+local hoist_dom_arr(f0: IrFunc, exts: ExtPool, fc: int) -> IrFunc = loop rd {
+    initial .f = f0;
+    initial .go = true;
+    while rd < 8 && go;
+    (nxt, chg) = match ir_build_dom_tree(f) {
+        #invalidIr -> (f, false),
+        dom -> {
+            db = match ir_build_block_map(f) { #invalidIr -> @sentinel [], m -> m };
+            (bw, ro) = build_blk_writes(f, exts, fc);
+            all = loop b {
+                initial .cs: [[int]] = [];
+                while b < f.num_blocks;
+                ch = match_flat_chain(f, db, b);
+                cs' = if ch.len == 11 then cs.push(ch) else cs;
+            }.cs;
+            grp = loop i {
+                initial .best: [[int]] = [];
+                while i < all.len && best.len < 2;
+                (c0, b0, a0v) = (all[i], gi(all[i], 1, -1), gi(all[i], 0, -1));
+                (fb0, bb0, hb0) = (gi(c0, 3, -1), gi(c0, 4, -1), gi(c0, 5, -1));
+                c0_ok = bb0 > b0
+                    && hb0 > b0
+                    && gi(bw, fb0, 1) == 0
+                    && gi(bw, bb0, 1) == 0
+                    && gi(bw, hb0, 1) == 0;
+                cand = if !c0_ok { [] } else {
+                    loop j {
+                        initial .g = [c0];
+                        while j < all.len;
+                        ck = if j > i then all[j] else [];
+                        (bk, fbk, bbk, hbk) = (gi(ck, 1, -1), gi(ck, 3, -1), gi(ck, 4, -1), gi(ck, 5, -1));
+                        ok1 = ck.len == 11 && gi(ck, 0, -1) == a0v && bk > b0 && bbk > b0 && hbk > b0;
+                        ok2 = ok1
+                            && gi(bw, bk, 1) == 0
+                            && gi(bw, fbk, 1) == 0
+                            && gi(bw, bbk, 1) == 0
+                            && gi(bw, hbk, 1) == 0;
+                        ok3 = ok2 && ir_dom_dominates(dom, b0, bk) && path_mem_clean(f, bk, b0, bw, ro);
+                        g' = if ok3 then g.push(ck) else g;
+                    }.g
+                };
+                best' = if cand.len >= 2 then cand else best;
+            }.best;
+            if grp.len < 2 { (f, false) } else {
+                (sb, sa) = (gi(grp[0], 1, 0), gi(grp[0], 0, 0));
+                cand = hoist_flat_chains(f, sb, false, sa, grp, fill_ints(grp.len, -1), []);
+                if ir_validate(cand) is [int] then (cand, true) else (f, false)
+            }
+        },
+    };
+    (f', go') = (nxt, chg);
+}.f;
 
-local is_gvn_pure(op: int, im: int) -> bool = if op == IR[#const_i64]
-    || op == IR[#const_f64]
-    || op == IR[#rodata_addr]
-    || op == IR[#fadd]
-    || op == IR[#fsub]
-    || op == IR[#fmul]
-    || op == IR[#fdiv]
-    || op == IR[#fcmp]
-    || op == IR[#i2f]
-    || op == IR[#f64_to_bits]
-    || op == IR[#f64_from_bits] { true } else if im == 0 {
-    op == IR[#add]
-        || op == IR[#sub]
-        || op == IR[#mul]
-        || op == IR[#and]
-        || op == IR[#or]
-        || op == IR[#xor]
-        || op == IR[#shl]
-        || op == IR[#shr]
-        || op == IR[#sar]
-        || op == IR[#neg]
-        || op == IR[#cmp]
-} else { false };
+local is_gvn_pure(op: int, im: int) -> bool {
+    c = op == IR[#const_i64] || op == IR[#const_f64] || op == IR[#rodata_addr];
+    f1 = op == IR[#fadd] || op == IR[#fsub] || op == IR[#fmul] || op == IR[#fdiv];
+    f2 = op == IR[#fcmp] || op == IR[#i2f] || op == IR[#f64_to_bits] || op == IR[#f64_from_bits];
+    i1 = op == IR[#add] || op == IR[#sub] || op == IR[#mul] || op == IR[#and] || op == IR[#or];
+    i2 = op == IR[#xor] || op == IR[#shl] || op == IR[#shr] || op == IR[#sar] || op == IR[#neg];
+    c || f1 || f2 || im == 0 && (i1 || i2 || op == IR[#cmp])
+}
 
-local expr_key(op: int, ty: int, u0: int, u1: int, u2: int, im: int) -> Utf8String = span_int_to_dec(op)
-    ++ ":"
-    ++ span_int_to_dec(ty)
-    ++ ":"
-    ++ span_int_to_dec(u0)
-    ++ ":"
-    ++ span_int_to_dec(u1)
-    ++ ":"
-    ++ span_int_to_dec(u2)
-    ++ ":"
-    ++ span_int_to_dec(im);
-
-local load_key(base: int, disp: int, is_f64: int) -> Utf8String = span_int_to_dec(base)
-    ++ ":"
-    ++ span_int_to_dec(disp)
-    ++ ":"
-    ++ span_int_to_dec(is_f64);
+local expr_key(op: int, ty: int, u0: int, u1: int, u2: int, im: int) -> Utf8String {
+    p = span_int_to_dec(op) ++ ":" ++ span_int_to_dec(ty) ++ ":" ++ span_int_to_dec(u0);
+    p ++ ":" ++ span_int_to_dec(u1) ++ ":" ++ span_int_to_dec(u2) ++ ":" ++ span_int_to_dec(im)
+}
 
 local pow2_shift(v: int) -> int = if v < 2 || bitAnd(v, v - 1) != 0 { 0 } else {
     loop k {
         initial .found = 0;
-        while k < GVN_CONST[#max_shift] && found == 0;
-        s = k + 1;
-        if shl(1, s) == v {
-            found' = s;
-        };
+        while k < 62 && found == 0;
+        found' = if shl(1, k + 1) == v then k + 1 else 0;
     }.found
 };
 
-local find_dom_vreg(cands: [int], blk_of: [int], dom: DomTree, cur_b: int) -> int = loop k {
-    initial .found = GVN_CONST[#no_vreg];
-    while k < cands.len && found == GVN_CONST[#no_vreg];
-    cand = gi(cands, k, GVN_CONST[#no_vreg]);
-    cb = gi(blk_of, cand, GVN_CONST[#no_vreg]);
-    if cand >= 0 && cb >= 0 && (cb == cur_b || ir_dom_dominates(dom, cb, cur_b)) {
-        found' = cand;
-    };
-}.found;
+local find_dom(cs: [int], bo: [int], ctx: Ctx, ub: int, ld: bool) -> int = loop k {
+    initial .hit = -1;
+    while k < cs.len && hit < 0;
+    c = gi(cs, k, -1);
+    cb = gi(bo, c, -1);
+    ok = c >= 0 && cb >= 0 && (if ld then cb != ub else cb == ub || ir_dom_dominates(ctx.dom, cb, ub));
+    ok2 = ok && (!ld || ir_dom_dominates(ctx.dom, cb, ub) && path_mem_clean(ctx.f, ub, cb, ctx.bw, ctx.ro));
+    hit' = if ok2 then c else -1;
+}.hit;
 
-local gvn_emit(st: GvnState, blk: int, op: int, ty: int, u0: int, u1: int, u2: int, im: int, sec: int) -> (
+local gvn_emit(s: GvnState, b: int, o: int, t: int, u0: int, u1: int, u2: int, w: int, k: int) -> (
     GvnState,
     int,
 ) {
-    (b1, nv) = buf_push(st.buf, op, ty, u0, u1, u2, im, sec);
-    is_ci = if op == IR[#const_i64] then 1 else 0;
-    st1 = st with {
-        buf = b1,
-        blk_of = st.blk_of.push(blk),
-        const_known = st.const_known.push(is_ci),
-        const_val = st.const_val.push(if is_ci != 0 then im else 0),
-    };
-    (st1, nv)
+    (b1, nv) = buf_push(s.buf, o, t, u0, u1, u2, w, k);
+    ci = if o == IR[#const_i64] then 1 else 0;
+    s1 = s with { buf = b1, blk_of = s.blk_of.push(b), ck = s.ck.push(ci) };
+    (s1 with { cv = s1.cv.push(if ci != 0 then w else 0) }, nv)
 }
 
-local gvn_record(gvn: Map(Utf8String, [int]), key: Utf8String, nv: int) -> Map(
-    Utf8String,
-    [int],
-) = match gvn.get(key) { #notFound -> gvn.set(key, [nv]), xs -> gvn.set(key, xs.push(nv)) };
+local gvn_rec(m: Map(Utf8String, [int]), k: Utf8String, v: int) -> Map(Utf8String, [int]) = match m.get(k) {
+    #notFound -> m.set(k, [v]),
+    xs -> m.set(k, xs.push(v)),
+};
 
-local gvn_ensure_const_i64(st: GvnState, dom: DomTree, blk: int, val: int) -> (GvnState, int) {
+local gvn_c64(st: GvnState, ctx: Ctx, blk: int, val: int) -> (GvnState, int) {
     ckey = expr_key(IR[#const_i64], TY_I64, 0, 0, 0, val);
-    hit = match st.gvn.get(ckey) {
-        #notFound -> GVN_CONST[#no_vreg],
-        cands -> find_dom_vreg(cands, st.blk_of, dom, blk),
-    };
+    hit = match st.gvn.get(ckey) { #notFound -> -1, cs -> find_dom(cs, st.blk_of, ctx, blk, false) };
     if hit >= 0 { (st, hit) } else {
         (st1, nv) = gvn_emit(st, blk, IR[#const_i64], TY_I64, 0, 0, 0, val, 0);
-        (st1 with { gvn = gvn_record(st1.gvn, ckey, nv) }, nv)
+        (st1 with { gvn = gvn_rec(st1.gvn, ckey, nv) }, nv)
     }
 }
 
-local try_strength_reduce(
-    st: GvnState,
-    dom: DomTree,
-    blk: int,
-    op: int,
-    ty: int,
-    u0: int,
-    u1: int,
-    im: int,
-) -> (GvnState, bool, int, int, int) {
-    if op == IR[#mul] && im == 0 && ty == TY_I64 {
-        k1 = if gi(st.const_known, u1, 0) != 0 then pow2_shift(gi(st.const_val, u1, 0)) else 0;
-        if k1 > 0 {
-            (st1, kv) = gvn_ensure_const_i64(st, dom, blk, k1);
-            (st1, true, IR[#shl], u0, kv)
-        } else {
-            k0 = if gi(st.const_known, u0, 0) != 0 then pow2_shift(gi(st.const_val, u0, 0)) else 0;
-            if k0 > 0 {
-                (st1, kv) = gvn_ensure_const_i64(st, dom, blk, k0);
-                (st1, true, IR[#shl], u1, kv)
-            } else { (st, false, op, u0, u1) }
-        }
-    } else if op == IR[#add] && im == 0 && ty == TY_I64 && u0 == u1 {
-        (st1, kv) = gvn_ensure_const_i64(st, dom, blk, GVN_CONST[#shift_one]);
-        (st1, true, IR[#shl], u0, kv)
-    } else { (st, false, op, u0, u1) }
-}
+local try_sr(s: GvnState, c: Ctx, b: int, op: int, ty: int, u0: int, u1: int, im: int) -> (
+    GvnState,
+    bool,
+    int,
+    int,
+    int,
+) = if op == IR[#mul] && im == 0 && ty == TY_I64 {
+    k1 = if gi(s.ck, u1, 0) != 0 then pow2_shift(gi(s.cv, u1, 0)) else 0;
+    k0 = if k1 == 0 && gi(s.ck, u0, 0) != 0 then pow2_shift(gi(s.cv, u0, 0)) else 0;
+    if k1 > 0 || k0 > 0 {
+        (st1, kv) = gvn_c64(s, c, b, if k1 > 0 then k1 else k0);
+        (st1, true, IR[#shl], if k1 > 0 then u0 else u1, kv)
+    } else { (s, false, op, u0, u1) }
+} else if op == IR[#add] && im == 0 && ty == TY_I64 && u0 == u1 {
+    (st1, kv) = gvn_c64(s, c, b, 1);
+    (st1, true, IR[#shl], u0, kv)
+} else { (s, false, op, u0, u1) };
 
-local step_pure_gvn(
-    st: GvnState,
-    dom: DomTree,
-    blk: int,
-    old_i: int,
-    op: int,
-    ty: int,
-    u0: int,
-    u1: int,
-    u2: int,
-    im: int,
-    sec: int,
-) -> GvnState {
-    (n0, n1) = if is_commutative_op(op) && u0 > u1 then (u1, u0) else (u0, u1);
+local gvn_pure(st: GvnState, ctx: Ctx, blk: int, i: int, ins: [int]) -> GvnState {
+    (op, ty, u0, u1, u2, im, sec) = (ins[0], ins[1], ins[2], ins[3], ins[4], ins[5], ins[6]);
+    c1 = op == IR[#add] || op == IR[#mul] || op == IR[#and] || op == IR[#or];
+    cm = c1 || op == IR[#xor] || op == IR[#fadd] || op == IR[#fmul];
+    (n0, n1) = if cm && u0 > u1 then (u1, u0) else (u0, u1);
     key = expr_key(op, ty, n0, n1, u2, im);
-    hit = match st.gvn.get(key) {
-        #notFound -> GVN_CONST[#no_vreg],
-        cands -> find_dom_vreg(cands, st.blk_of, dom, blk),
-    };
-    if hit >= 0 {
-        st with { vmap = si(st.vmap, old_i, hit), pure_cse_elided = st.pure_cse_elided + 1 }
-    } else {
-        (st1, nv) = gvn_emit(st, blk, op, ty, n0, n1, u2, im, sec);
-        st1 with { vmap = si(st1.vmap, old_i, nv), gvn = gvn_record(st1.gvn, key, nv) }
+    hit = match st.gvn.get(key) { #notFound -> -1, cs -> find_dom(cs, st.blk_of, ctx, blk, false) };
+    if hit >= 0 { st with { vmap = si(st.vmap, i, hit), cse = st.cse + 1 } } else {
+        (sa, nv) = gvn_emit(st, blk, op, ty, n0, n1, u2, im, sec);
+        sa with { vmap = si(sa.vmap, i, nv), gvn = gvn_rec(sa.gvn, key, nv) }
     }
 }
 
-local process_inst(
-    st: GvnState,
-    ltbl: Map(Utf8String, int),
-    irf: IrFunc,
-    dom: DomTree,
-    exts: ExtPool,
-    fn_cnt: int,
-    blk: int,
-    i: int,
-) -> (GvnState, Map(Utf8String, int)) {
-    op = gi(irf.ops, i, 0);
-    ty = gi(irf.types, i, 0);
-    raw0 = gi(irf.a0, i, 0);
-    raw1 = gi(irf.a1, i, 0);
-    raw2 = gi(irf.a2, i, 0);
-    im = gi(irf.imm, i, 0);
-    sec = gi(irf.secret, i, 0);
-    u0 = if ir_uses_a0(op) then gi(st.vmap, raw0, raw0) else raw0;
-    u1 = if ir_uses_a1(op) then gi(st.vmap, raw1, raw1) else raw1;
-    u2 = if ir_uses_a2(op) then gi(st.vmap, raw2, raw2) else raw2;
-    (st1, sr_hit, eop, eu0, eu1) = try_strength_reduce(st, dom, blk, op, ty, u0, u1, im);
-    st2 = if sr_hit then st1 with { strength_reduced = st1.strength_reduced + 1 } else st1;
-    empty_l: Map(Utf8String, int) = {};
-    if is_gvn_pure(eop, im) {
-        (step_pure_gvn(st2, dom, blk, i, eop, ty, eu0, eu1, u2, im, sec), ltbl)
-    } else if eop == IR[#load_i64] || eop == IR[#load_f64] {
-        lk = load_key(eu0, im, if eop == IR[#load_f64] then GVN_CONST[#f64_flag] else GVN_CONST[#i64_flag]);
-        match ltbl.get(lk) {
-            #notFound -> {
-                (st3, nv) = gvn_emit(st2, blk, eop, ty, eu0, eu1, u2, im, sec);
-                (st3 with { vmap = si(st3.vmap, i, nv) }, ltbl.set(lk, nv))
-            },
-            cached -> (
-                st2 with { vmap = si(st2.vmap, i, cached), loads_elided = st2.loads_elided + 1 },
-                ltbl,
-            ),
+local process_inst(st: GvnState, bm: BlkMem, ctx: Ctx, blk: int, i: int) -> (GvnState, BlkMem) {
+    f = ctx.f;
+    (op, ty, im, sec) = (gi(f.ops, i, 0), gi(f.types, i, 0), gi(f.imm, i, 0), gi(f.secret, i, 0));
+    (r0, r1, r2) = (gi(f.a0, i, 0), gi(f.a1, i, 0), gi(f.a2, i, 0));
+    u0 = if ir_uses_a0(op) then gi(st.vmap, r0, r0) else r0;
+    u1 = if ir_uses_a1(op) then gi(st.vmap, r1, r1) else r1;
+    u2 = if ir_uses_a2(op) then gi(st.vmap, r2, r2) else r2;
+    (st1, sr_hit, eop, eu0, eu1) = try_sr(st, ctx, blk, op, ty, u0, u1, im);
+    st2 = if sr_hit then st1 with { sr = st1.sr + 1 } else st1;
+    el0: Map(Utf8String, int) = {};
+    ee0: [(Utf8String, int)] = [];
+    if is_gvn_pure(eop, im) { (gvn_pure(st2, ctx, blk, i, [eop, ty, eu0, eu1, u2, im, sec]), bm) } else if eop
+        == IR[#load_i64]
+        && im != -16
+        || eop == IR[#load_f64] {
+        tag = if eop == IR[#load_f64] then ":1" else ":0";
+        lk = span_int_to_dec(eu0) ++ ":" ++ span_int_to_dec(im) ++ tag;
+        hl = match bm.lt.get(lk) { #notFound -> -1, v -> v };
+        hit = if hl >= 0 { hl } else if !bm.dt {
+            match st2.dom_ld.get(lk) { #notFound -> -1, cs -> find_dom(cs, st2.blk_of, ctx, blk, true) }
+        } else { -1 };
+        if hit >= 0 {
+            (st2 with { vmap = si(st2.vmap, i, hit), ld = st2.ld + 1 }, bm with { lt = bm.lt.set(lk, hit) })
+        } else {
+            (st3, nv) = gvn_emit(st2, blk, eop, ty, eu0, eu1, u2, im, sec);
+            (
+                st3 with { vmap = si(st3.vmap, i, nv) },
+                bm with { lt = bm.lt.set(lk, nv), el = bm.el.push((lk, nv)) },
+            )
         }
     } else if eop == IR[#store_i64] || eop == IR[#store_f64] {
         (st3, nv) = gvn_emit(st2, blk, eop, ty, eu0, eu1, u2, im, sec);
-        is_f = if eop == IR[#store_f64] then GVN_CONST[#f64_flag] else GVN_CONST[#i64_flag];
-        (st3 with { vmap = si(st3.vmap, i, nv) }, empty_l.set(load_key(eu0, im, is_f), eu1))
+        tag = if eop == IR[#store_f64] then ":1" else ":0";
+        lk = span_int_to_dec(eu0) ++ ":" ++ span_int_to_dec(im) ++ tag;
+        nl = if eop == IR[#store_i64] && im == -16 then el0 else el0.set(lk, eu1);
+        (st3 with { vmap = si(st3.vmap, i, nv) }, BlkMem(lt: nl, el: ee0, dt: true))
     } else {
         (st3, nv) = gvn_emit(st2, blk, eop, ty, eu0, eu1, u2, im, sec);
-        keep_l = if eop == IR[#call] { is_ro_call(eop, raw0, im, exts, fn_cnt) } else {
-            eop != IR[#call_word]
-                && eop != IR[#call_indirect]
-                && eop != IR[#tail_call]
-                && eop != IR[#tail_call_indirect]
-        };
-        (st3 with { vmap = si(st3.vmap, i, nv) }, if keep_l then ltbl else empty_l)
+        kp = !is_mem_write(f, i, ctx.exts, ctx.fc);
+        nm = if kp then bm else BlkMem(lt: el0, el: ee0, dt: true);
+        (st3 with { vmap = si(st3.vmap, i, nv) }, nm)
     }
 }
 
-local remap_vregs(xs: [int], vmap: [int]) -> [int] = loop k {
-    initial .out: [int] = [];
-    while k < xs.len;
-    v = gi(xs, k, 0);
-    out' = out.push(gi(vmap, v, v));
-}.out;
-
-local mark_vregs_live(live: [int], xs: [int]) -> [int] = loop k {
+local mark_live(live: [int], xs: [int]) -> [int] = loop k {
     initial .lv = live;
     while k < xs.len;
-    v = gi(xs, k, GVN_CONST[#no_vreg]);
-    if v >= 0 && v < lv.len {
-        lv' = si(lv, v, 1);
-    };
+    v = gi(xs, k, -1);
+    lv' = if v >= 0 && v < lv.len then si(lv, v, 1) else lv;
 }.lv;
 
-local compute_live_mask(irf: IrFunc) -> ([int], int) {
-    n = irf.ops.len;
+local buf_to_ir(f: IrFunc, bs: [int], bl: [int], b: IrBuf, vm: [int]) -> IrFunc {
+    f1 = f with { block_start = bs, block_len = bl, ops = b.ops, types = b.types, a0 = b.a0, a1 = b.a1 };
+    f2 = f1 with { a2 = b.a2, imm = b.imm, secret = b.secret };
+    f2 with {
+        call_args = for v in f.call_args { gi(vm, v, v) },
+        phi_dsts = for v in f.phi_dsts { gi(vm, v, v) },
+        phi_srcs = for v in f.phi_srcs { gi(vm, v, v) },
+    }
+}
+
+local rebuild_order(f: IrFunc, ord: [int], bs: [int], bl: [int]) -> IrFunc {
+    z: [int] = [];
+    vm = loop ni {
+        initial .m = fill_ints(f.ops.len, -1);
+        while ni < ord.len;
+        m' = si(m, gi(ord, ni, 0), ni);
+    }.m;
+    buf = loop ni {
+        initial .b = IrBuf(ops: z, types: z, a0: z, a1: z, a2: z, imm: z, secret: z);
+        while ni < ord.len;
+        oi = gi(ord, ni, 0);
+        op = gi(f.ops, oi, 0);
+        (r0, r1, r2) = (gi(f.a0, oi, 0), gi(f.a1, oi, 0), gi(f.a2, oi, 0));
+        u0 = if ir_uses_a0(op) then gi(vm, r0, r0) else r0;
+        u1 = if ir_uses_a1(op) then gi(vm, r1, r1) else r1;
+        u2 = if ir_uses_a2(op) then gi(vm, r2, r2) else r2;
+        (b', _) = buf_push(b, op, gi(f.types, oi, 0), u0, u1, u2, gi(f.imm, oi, 0), gi(f.secret, oi, 0));
+    }.b;
+    buf_to_ir(f, bs, bl, buf, vm)
+}
+
+local compact_dead_pure(f: IrFunc) -> IrFunc {
+    n = f.ops.len;
     lv0 = loop i {
-        initial .lv = make_filled(n, 0);
+        initial .lv = mark_live(mark_live(mark_live(fill_ints(n, 0), f.call_args), f.phi_dsts), f.phi_srcs);
         while i < n;
-        if !is_gvn_pure(gi(irf.ops, i, 0), gi(irf.imm, i, 0)) {
-            lv' = si(lv, i, 1);
-        };
+        lv' = if !is_gvn_pure(gi(f.ops, i, 0), gi(f.imm, i, 0)) then si(lv, i, 1) else lv;
     }.lv;
-    lv1 = mark_vregs_live(mark_vregs_live(mark_vregs_live(lv0, irf.call_args), irf.phi_dsts), irf.phi_srcs);
-    res = loop k {
-        initial .lv = lv1;
-        initial .dead_cnt = 0;
+    lm = loop k {
+        initial .lv = lv0;
+        initial .dead = 0;
         while k < n;
         i = n - 1 - k;
         if gi(lv, i, 0) != 0 {
-            op = gi(irf.ops, i, 0);
-            l1 = if ir_uses_a0(op) then si(lv, gi(irf.a0, i, 0), 1) else lv;
-            l2 = if ir_uses_a1(op) then si(l1, gi(irf.a1, i, 0), 1) else l1;
-            lv' = if ir_uses_a2(op) then si(l2, gi(irf.a2, i, 0), 1) else l2;
+            op = gi(f.ops, i, 0);
+            l1 = if ir_uses_a0(op) then si(lv, gi(f.a0, i, 0), 1) else lv;
+            l2 = if ir_uses_a1(op) then si(l1, gi(f.a1, i, 0), 1) else l1;
+            lv' = if ir_uses_a2(op) then si(l2, gi(f.a2, i, 0), 1) else l2;
         } else {
-            dead_cnt' = dead_cnt + 1;
+            dead' = dead + 1;
         };
     };
-    (res.lv, res.dead_cnt)
-}
-
-local buf_to_ir_func(irf: IrFunc, bs: [int], bl: [int], b: IrBuf, vm: [int]) -> IrFunc = IrFunc(
-    cryptosafe: irf.cryptosafe,
-    host_features: irf.host_features,
-    num_blocks: irf.num_blocks,
-    block_start: bs,
-    block_len: bl,
-    ops: b.ops,
-    types: b.types,
-    a0: b.a0,
-    a1: b.a1,
-    a2: b.a2,
-    imm: b.imm,
-    secret: b.secret,
-    call_args: remap_vregs(irf.call_args, vm),
-    phi_dsts: remap_vregs(irf.phi_dsts, vm),
-    phi_srcs: remap_vregs(irf.phi_srcs, vm),
-);
-
-local compact_dead_pure(irf: IrFunc) -> IrFunc {
-    (lv, dead_cnt) = compute_live_mask(irf);
-    if dead_cnt == 0 { irf } else {
-        res = loop b {
-            initial .buf = buf_empty();
-            initial .cmap = make_filled(irf.ops.len, GVN_CONST[#no_vreg]);
-            initial .bstart: [int] = [];
-            initial .blen: [int] = [];
-            while b < irf.num_blocks;
-            bs = gi(irf.block_start, b, 0);
-            bl = gi(irf.block_len, b, 0);
-            ns = buf.ops.len;
-            inner = loop j {
-                initial .cb = buf;
-                initial .cm = cmap;
-                while j < bl;
-                idx = bs + j;
-                if gi(lv, idx, 0) != 0 {
-                    op = gi(irf.ops, idx, 0);
-                    r0 = gi(irf.a0, idx, 0);
-                    r1 = gi(irf.a1, idx, 0);
-                    r2 = gi(irf.a2, idx, 0);
-                    u0 = if ir_uses_a0(op) then gi(cm, r0, r0) else r0;
-                    u1 = if ir_uses_a1(op) then gi(cm, r1, r1) else r1;
-                    u2 = if ir_uses_a2(op) then gi(cm, r2, r2) else r2;
-                    (cb', nv) = buf_push(
-                        cb,
-                        op,
-                        gi(irf.types, idx, 0),
-                        u0,
-                        u1,
-                        u2,
-                        gi(irf.imm, idx, 0),
-                        gi(irf.secret, idx, 0),
-                    );
-                    cm' = si(cm, idx, nv);
-                };
-            };
-            buf' = inner.cb;
-            cmap' = inner.cm;
-            bstart' = bstart.push(ns);
-            blen' = blen.push(inner.cb.ops.len - ns);
+    if lm.dead == 0 { f } else {
+        r = loop b {
+            initial .ord: [int] = [];
+            initial .bs: [int] = [];
+            initial .bl: [int] = [];
+            while b < f.num_blocks;
+            (s0, l0, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), ord.len);
+            o2 = loop j {
+                initial .o = ord;
+                while j < l0;
+                o' = if gi(lm.lv, s0 + j, 0) != 0 then o.push(s0 + j) else o;
+            }.o;
+            (ord', bs', bl') = (o2, bs.push(ns), bl.push(o2.len - ns));
         };
-        buf_to_ir_func(irf, res.bstart, res.blen, res.buf, res.cmap)
+        rebuild_order(f, r.ord, r.bs, r.bl)
     }
 }
 
-local run_gvn_cse(irf: IrFunc, dom: DomTree, exts: ExtPool, fn_cnt: int) -> (IrFunc, GvnCseStats) {
-    init_gvn: Map(Utf8String, [int]) = {};
+/// Sinks void `IR_INT_RC_GUARD` drops 1 slot past unchecked `add(base, shl(idx, 1..=3))` for SIB folding.
+local sink_drop_past_sib_add(f: IrFunc) -> IrFunc {
+    n = f.ops.len;
+    used = loop i {
+        initial .u = mark_live(mark_live(fill_ints(n, 0), f.call_args), f.phi_srcs);
+        while i < n;
+        op = gi(f.ops, i, 0);
+        u1 = if ir_uses_a0(op) then si(u, gi(f.a0, i, 0), 1) else u;
+        u2 = if ir_uses_a1(op) then si(u1, gi(f.a1, i, 0), 1) else u1;
+        u' = if ir_uses_a2(op) then si(u2, gi(f.a2, i, 0), 1) else u2;
+    }.u;
+    sw = loop b {
+        initial .ord = for i in 0..<n { i };
+        initial .chg = false;
+        while b < f.num_blocks;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        inn = loop j {
+            initial .o = ord;
+            initial .ch = chg;
+            while j + 3 < bl;
+            k = bs + j;
+            cv = if gi(f.ops, k, -1) == IR[#shl] && gi(f.imm, k, 0) == 0 then gi(f.a1, k, -1) else -1;
+            sc = if cv >= 0 && gi(f.ops, cv, -1) == IR[#const_i64] then gi(f.imm, cv, 0) else 0;
+            d1 = sc >= 1 && sc <= 3 && gi(f.ops, k + 1, -1) == IR[#call];
+            d2 = d1 && gi(f.imm, k + 1, 0) == IR_INT_RC_GUARD && gi(f.a2, k + 1, 0) == 1;
+            dr = d2 && gi(used, k + 1, 1) == 0 && gi(f.call_args, gi(f.a1, k + 1, 0), -1) != k;
+            (x0, x1) = (gi(f.a0, k + 2, -1), gi(f.a1, k + 2, -1));
+            ok = dr && gi(f.ops, k + 2, -1) == IR[#add] && gi(f.imm, k + 2, 0) == 0 && (x0 == k || x1 == k);
+            sw_ok = ok && x0 != k + 1 && x1 != k + 1;
+            (o', ch') = if sw_ok then (si(si(o, k + 1, k + 2), k + 2, k + 1), true) else (o, ch);
+        };
+        (ord', chg') = (inn.o, inn.ch);
+    };
+    if sw.chg then rebuild_order(f, sw.ord, f.block_start, f.block_len) else f
+}
+
+local run_gvn_dom(f: IrFunc, f0: IrFunc, dom: DomTree, exts: ExtPool, fc: int) -> (IrFunc, GvnCseStats) {
+    (bw, ro) = build_blk_writes(f, exts, fc);
+    ctx = Ctx(f:, dom:, bw:, ro:, exts:, fc:);
+    em: Map(Utf8String, [int]) = {};
     z: [int] = [];
+    eb = IrBuf(ops: z, types: z, a0: z, a1: z, a2: z, imm: z, secret: z);
     st0 = GvnState(
-        buf: buf_empty(),
+        buf: eb,
         blk_of: z,
-        const_known: z,
-        const_val: z,
-        vmap: make_filled(irf.ops.len, GVN_CONST[#no_vreg]),
-        gvn: init_gvn,
-        pure_cse_elided: 0,
-        loads_elided: 0,
-        strength_reduced: 0,
+        ck: z,
+        cv: z,
+        vmap: fill_ints(f.ops.len, -1),
+        gvn: em,
+        dom_ld: em,
+        cse: 0,
+        ld: 0,
+        sr: 0,
     );
     pass = loop b {
         initial .st = st0;
-        initial .bstart: [int] = [];
-        initial .blen: [int] = [];
-        while b < irf.num_blocks;
-        bs = gi(irf.block_start, b, 0);
-        bl = gi(irf.block_len, b, 0);
-        ns = st.buf.ops.len;
-        empty_l: Map(Utf8String, int) = {};
-        blk_res = loop j {
+        initial .bs0: [int] = [];
+        initial .bl0: [int] = [];
+        while b < f.num_blocks;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), st.buf.ops.len);
+        el0: Map(Utf8String, int) = {};
+        ee0: [(Utf8String, int)] = [];
+        br = loop j {
             initial .bst = st;
-            initial .ltbl = empty_l;
+            initial .bm = BlkMem(lt: el0, el: ee0, dt: false);
             while j < bl;
-            (bst', ltbl') = process_inst(bst, ltbl, irf, dom, exts, fn_cnt, b, bs + j);
+            (bst', bm') = process_inst(bst, bm, ctx, b, bs + j);
         };
-        st' = blk_res.bst;
-        bstart' = bstart.push(ns);
-        blen' = blen.push(blk_res.bst.buf.ops.len - ns);
+        d2 = loop k {
+            initial .dl = br.bst.dom_ld;
+            while k < br.bm.el.len;
+            (lk, nv) = br.bm.el[k];
+            dl' = gvn_rec(dl, lk, nv);
+        }.dl;
+        (st', bs0', bl0') = (br.bst with { dom_ld = d2 }, bs0.push(ns), bl0.push(br.bst.buf.ops.len - ns));
     };
-    mid = buf_to_ir_func(irf, pass.bstart, pass.blen, pass.st.buf, pass.st.vmap);
-    cand = compact_dead_pure(mid);
-    stats = GvnCseStats(
-        pure_cse_elided: pass.st.pure_cse_elided,
-        loads_elided: pass.st.loads_elided,
-        strength_reduced: pass.st.strength_reduced,
-        fns_skipped_cryptosafe: 0,
-    );
-    match ir_validate(cand) {
-        #invalidIr -> (irf, stats_zero()),
-        #cryptoViolation -> (irf, stats_zero()),
-        _ -> (cand, stats),
-    }
+    mid = buf_to_ir(f, pass.bs0, pass.bl0, pass.st.buf, pass.st.vmap);
+    cand = sink_drop_past_sib_add(compact_dead_pure(mid));
+    stf = mk_st(pass.st.cse, pass.st.ld, pass.st.sr, 0);
+    if ir_validate(cand) is [int] then (cand, stf) else (f0, mk_st(0, 0, 0, 0))
 }
 
-/// Runs Dominator-Tree pure GVN/CSE, intra-block RLE with store-to-load forwarding, and unchecked strength
-/// reduction on a single Low-ZIR function [irf]. Skips `@cryptosafe` functions verbatim and fails closed to
-/// [irf] if `ir_validate` rejects.
+/// Runs Dominator-Tree GVN/CSE, dominator flat-array header hoisting & RLE, store-to-load forwarding,
+/// unchecked strength reduction, and SIB drop sinking on one [IrFunc] (skips `@cryptosafe`).
 optimize_gvn_cse_fn(irf: IrFunc, exts: ExtPool, fn_cnt: int) -> (IrFunc, GvnCseStats) = if irf.cryptosafe {
-    (irf, GvnCseStats(pure_cse_elided: 0, loads_elided: 0, strength_reduced: 0, fns_skipped_cryptosafe: 1))
-} else if irf.num_blocks <= 0 || irf.ops.len <= 0 { (irf, stats_zero()) } else {
-    match ir_validate(irf) {
-        #invalidIr -> (irf, stats_zero()),
-        #cryptoViolation -> (irf, stats_zero()),
-        _ -> match ir_build_dom_tree(irf) {
-            #invalidIr -> (irf, stats_zero()),
-            dom -> run_gvn_cse(irf, dom, exts, fn_cnt),
-        },
+    (irf, mk_st(0, 0, 0, 1))
+} else if irf.num_blocks <= 0 || irf.ops.len <= 0 || !(ir_validate(irf) is [int]) {
+    (irf, mk_st(0, 0, 0, 0))
+} else {
+    f = hoist_dom_arr(irf, exts, fn_cnt);
+    match ir_build_dom_tree(f) {
+        #invalidIr -> (irf, mk_st(0, 0, 0, 0)),
+        dom -> run_gvn_dom(f, irf, dom, exts, fn_cnt),
     }
 };
 
@@ -481,15 +482,15 @@ optimize_gvn_cse_fn(irf: IrFunc, exts: ExtPool, fn_cnt: int) -> (IrFunc, GvnCseS
 optimize_gvn_cse_workspace(irs: [IrFunc], exts: ExtPool, fn_cnt: int) -> ([IrFunc], GvnCseStats) {
     res = loop i {
         initial .out: [IrFunc] = [];
-        initial .tot = stats_zero();
+        initial .tot = mk_st(0, 0, 0, 0);
         while i < irs.len;
         (f1, st) = optimize_gvn_cse_fn(irs[i], exts, fn_cnt);
         out' = out.push(f1);
-        tot' = GvnCseStats(
-            pure_cse_elided: tot.pure_cse_elided + st.pure_cse_elided,
-            loads_elided: tot.loads_elided + st.loads_elided,
-            strength_reduced: tot.strength_reduced + st.strength_reduced,
-            fns_skipped_cryptosafe: tot.fns_skipped_cryptosafe + st.fns_skipped_cryptosafe,
+        tot' = mk_st(
+            tot.pure_cse_elided + st.pure_cse_elided,
+            tot.loads_elided + st.loads_elided,
+            tot.strength_reduced + st.strength_reduced,
+            tot.fns_skipped_cryptosafe + st.fns_skipped_cryptosafe,
         );
     };
     (res.out, res.tot)
