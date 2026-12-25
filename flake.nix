@@ -10,12 +10,27 @@
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = import nixpkgs { inherit system; };
+        version = "0.9.1";
+        releaseTag = "v${version}";
+        bootstrapTag = "v0.9.0";
         targetId =
           if system == "x86_64-linux" then "x86_64-linux"
           else if system == "aarch64-linux" then "aarch64-linux"
           else if system == "x86_64-darwin" then "x86_64-macos"
           else if system == "aarch64-darwin" then "aarch64-macos"
           else throw "Unsupported Nix system: ${system}";
+        bootstrapHashes = {
+          x86_64-linux = "c6e2fe4a0c2be3b0300652653b7dd4cb5a8204857aef3591bbd20670b2797164";
+          aarch64-linux = "6126c2371925511dcabc5aa10b7e30d248017a6a97815222ff7037327ede14de";
+          x86_64-macos = "1d33270c222d18fc2340db6d6f6404ecfa3918b310fc1a54672ae37cfcce2e2e";
+          aarch64-macos = "8f733aa7fa909dacd48fea2ca631bce135a4cca8805e644078a8f6f5359ba79e";
+        };
+        bootstrapSha256 = bootstrapHashes.${targetId};
+        bootstrapBin = pkgs.fetchurl {
+          url = "https://github.com/ZedPL/zedc/releases/download/${bootstrapTag}/zedc-${targetId}";
+          sha256 = bootstrapSha256;
+          executable = true;
+        };
       in
       {
         devShells.default = pkgs.mkShell {
@@ -33,32 +48,42 @@
         packages = rec {
           zedpl = pkgs.stdenv.mkDerivation {
             pname = "zedpl";
-            version = "0.9.1";
+            inherit version;
             src = ./.;
             nativeBuildInputs = [ pkgs.bash pkgs.clang pkgs.coreutils ]
               ++ pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.lld ];
             dontConfigure = true;
             buildPhase = ''
               runHook preBuild
-              if [ -z "''${ZED_BOOTSTRAP_BIN:-}" ]; then
-                echo "Set ZED_BOOTSTRAP_BIN=/path/to/zedc (e.g. v0.9.0 release binary) to build offline in Nix." >&2
-                exit 1
-              fi
+              bootstrap_bin="$TMPDIR/zedc-bootstrap-${targetId}"
+              cp "${bootstrapBin}" "$bootstrap_bin"
+              chmod +x "$bootstrap_bin"
               bash scripts/build_pure_zed_release.sh build-native \
                 --target "${targetId}" \
-                --tag "v0.9.1" \
-                --bootstrap-bin "$ZED_BOOTSTRAP_BIN" \
+                --tag "${releaseTag}" \
+                --bootstrap-bin "$bootstrap_bin" \
+                --bootstrap-sha256 "${bootstrapSha256}" \
+                --stage-dir "$PWD/dist/stage/zedpl-${releaseTag}-${targetId}" \
                 --out-dir "$PWD/dist/out" \
                 --fixpoint
               runHook postBuild
             '';
             installPhase = ''
               runHook preInstall
+              stage_bin="$PWD/dist/stage/zedpl-${releaseTag}-${targetId}/bin"
               mkdir -p "$out/bin"
-              cp "$PWD/dist/out/zedc" "$out/bin/zedc"
+              cp "$stage_bin/zedc" "$out/bin/zedc"
               chmod +x "$out/bin/zedc"
-              ln -s zedc "$out/bin/zedi"
-              ln -s zedc "$out/bin/zedsh"
+              for tool in zedi zedsh; do
+                if [ -L "$stage_bin/$tool" ]; then
+                  cp -P "$stage_bin/$tool" "$out/bin/$tool"
+                elif [ -f "$stage_bin/$tool" ]; then
+                  cp "$stage_bin/$tool" "$out/bin/$tool"
+                  chmod +x "$out/bin/$tool"
+                else
+                  ln -s zedc "$out/bin/$tool"
+                fi
+              done
               runHook postInstall
             '';
             meta = with pkgs.lib; {

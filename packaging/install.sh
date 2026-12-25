@@ -1,7 +1,8 @@
 #!/usr/bin/env sh
 # ZedPL Universal Installer for Linux and macOS (https://zedpl.org/install.sh)
 # Installs zedc (compiler/LSP/MCP), zedi (interpreter/JIT/REPL), and zedsh (shell)
-# with mandatory SHA-256 verification against SHA256SUMS.txt.
+# with mandatory SHA-256 verification against SHA256SUMS.txt and pre-switch
+# verification of all three binaries before atomic activation.
 set -eu
 
 REPO="ZedPL/zedc"
@@ -13,6 +14,21 @@ die() { say "ERROR: $*"; exit 1; }
 
 need_cmd() {
   command -v "$1" >/dev/null 2>&1 || die "required command not found: $1"
+}
+
+fetch_file() {
+  url="$1"
+  out="$2"
+  case "$url" in
+    https://*)
+      curl --proto '=https' --tlsv1.2 -fsSL --retry 3 "$url" -o "$out" \
+        || die "failed to download ${url}"
+      ;;
+    *)
+      curl -fsSL --retry 3 "$url" -o "$out" \
+        || die "failed to download ${url}"
+      ;;
+  esac
 }
 
 need_cmd curl
@@ -36,21 +52,28 @@ esac
 
 TARGET="${ARCH_TAG}-${OS_TAG}"
 
+TMPDIR="$(mktemp -d)"
+STAGE_DIR=""
+cleanup() {
+  [ -n "$STAGE_DIR" ] && rm -rf "$STAGE_DIR"
+  rm -rf "$TMPDIR"
+}
+trap cleanup EXIT INT TERM
+
 if [ "$VERSION" = "latest" ]; then
-  API_URL="https://api.github.com/repos/${REPO}/releases/latest"
-  VERSION="$(curl -fsSL "$API_URL" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+  API_URL="${ZED_RELEASES_API_URL:-https://api.github.com/repos/${REPO}/releases/latest}"
+  LATEST_JSON="${TMPDIR}/latest.json"
+  fetch_file "$API_URL" "$LATEST_JSON"
+  VERSION="$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$LATEST_JSON" | head -n 1)"
   [ -n "$VERSION" ] || die "could not determine latest release tag from GitHub"
 fi
 
 ARCHIVE="zedpl-${VERSION}-${TARGET}.tar.xz"
-BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
-
-TMPDIR="$(mktemp -d)"
-trap 'rm -rf "$TMPDIR"' EXIT INT TERM
+BASE_URL="${ZED_DOWNLOAD_BASE_URL:-https://github.com/${REPO}/releases/download/${VERSION}}"
 
 say "Downloading ${ARCHIVE} (${VERSION})..."
-curl -fsSL --retry 3 "${BASE_URL}/${ARCHIVE}" -o "${TMPDIR}/${ARCHIVE}"
-curl -fsSL --retry 3 "${BASE_URL}/SHA256SUMS.txt" -o "${TMPDIR}/SHA256SUMS.txt"
+fetch_file "${BASE_URL}/${ARCHIVE}" "${TMPDIR}/${ARCHIVE}"
+fetch_file "${BASE_URL}/SHA256SUMS.txt" "${TMPDIR}/SHA256SUMS.txt"
 
 EXPECTED="$(awk -v f="$ARCHIVE" '$2 == f || $2 == ("*" f) { print $1; exit }' "${TMPDIR}/SHA256SUMS.txt")"
 [ -n "$EXPECTED" ] || die "checksum entry for ${ARCHIVE} not found in SHA256SUMS.txt"
@@ -66,18 +89,45 @@ fi
 [ "$ACTUAL" = "$EXPECTED" ] || die "SHA-256 mismatch for ${ARCHIVE}: expected ${EXPECTED}, got ${ACTUAL}"
 say "SHA-256 verified (${ACTUAL})"
 
+EXTRACT_DIR="${TMPDIR}/extract"
+mkdir -p "$EXTRACT_DIR"
+tar -xJf "${TMPDIR}/${ARCHIVE}" -C "$EXTRACT_DIR"
+
+SRC_BIN_DIR="${EXTRACT_DIR}/zedpl-${VERSION}-${TARGET}/bin"
+for bin in zedc zedi zedsh; do
+  SRC="${SRC_BIN_DIR}/${bin}"
+  [ -e "$SRC" ] || die "expected binary missing from archive: ${bin}"
+done
+
 mkdir -p "$INSTALL_DIR"
-tar -xJf "${TMPDIR}/${ARCHIVE}" -C "${TMPDIR}"
+STAGE_DIR="$(mktemp -d "${INSTALL_DIR}/.zedpl-stage.XXXXXX")"
 
 for bin in zedc zedi zedsh; do
-  SRC="${TMPDIR}/zedpl-${VERSION}-${TARGET}/bin/${bin}"
-  [ -f "$SRC" ] || die "expected binary missing from archive: ${bin}"
-  install -m 0755 "$SRC" "${INSTALL_DIR}/${bin}"
+  SRC="${SRC_BIN_DIR}/${bin}"
+  if [ -L "$SRC" ]; then
+    cp -P "$SRC" "${STAGE_DIR}/${bin}"
+  else
+    install -m 0755 "$SRC" "${STAGE_DIR}/${bin}"
+  fi
 done
+
+for bin in zedc zedi zedsh; do
+  [ -x "${STAGE_DIR}/${bin}" ] || die "staged binary is not executable: ${bin}"
+  "${STAGE_DIR}/${bin}" --version >/dev/null 2>&1 \
+    || die "pre-install verification failed for ${bin} --version; active installation untouched"
+done
+
+ZEDC_VER_OUT="$("${STAGE_DIR}/zedc" --version)"
+
+for bin in zedc zedi zedsh; do
+  mv -f "${STAGE_DIR}/${bin}" "${INSTALL_DIR}/${bin}"
+done
+rmdir "$STAGE_DIR" 2>/dev/null || true
+STAGE_DIR=""
 
 say "Installed zedc, zedi, and zedsh to ${INSTALL_DIR}"
 case ":${PATH}:" in
   *":${INSTALL_DIR}:"*) ;;
   *) say "Add ${INSTALL_DIR} to your PATH: export PATH=\"${INSTALL_DIR}:\$PATH\"" ;;
 esac
-"${INSTALL_DIR}/zedc" --version || true
+printf '%s\n' "$ZEDC_VER_OUT"

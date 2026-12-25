@@ -31,6 +31,8 @@ export async function loadPlaygroundCompiler(customUrl) {
       typeof exports.alloc !== 'function' ||
       typeof exports.dealloc !== 'function' ||
       typeof exports.eval_zed !== 'function' ||
+      typeof exports.check_zed !== 'function' ||
+      typeof exports.format_zed !== 'function' ||
       !(exports.memory instanceof WebAssembly.Memory)
     ) {
       throw new Error('Invalid zed_playground.wasm ABI exports');

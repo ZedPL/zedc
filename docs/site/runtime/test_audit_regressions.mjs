@@ -54,12 +54,13 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
   const memSec = sec(5, [1, 0, 1]);        // 1 memory, min 1 page
   const globSec = sec(6, [1, 0x7f, 1, 0x41, 0, 0x0b]); // mut i32 = 0
   const expSec = sec(7, [
-    5,
+    6,
     ...str('memory'), 0x02, 0,
     ...str('alloc'), 0x00, 0,
     ...str('dealloc'), 0x00, 1,
     ...str('eval_zed'), 0x00, 2,
     ...str('check_zed'), 0x00, 3,
+    ...str('format_zed'), 0x00, 3,
   ]);
   // Body 0 (alloc): if (global.get 0) { return 0 } global.set 0 (1); return 1024 (LEB128: 0x80, 0x08)
   const b0 = [0, 0x23, 0, 0x04, 0x40, 0x41, 0, 0x0f, 0x0b, 0x41, 1, 0x24, 0, 0x41, 0x80, 0x08, 0x0b];
@@ -90,6 +91,30 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
     assert.deepEqual(res, {});
   } finally {
     await fs.rm(tmpPath, { force: true });
+  }
+
+  // Missing format_zed or check_zed must fail ABI validation in loadPlaygroundCompiler.
+  const incompleteExpSec = sec(7, [
+    5,
+    ...str('memory'), 0x02, 0,
+    ...str('alloc'), 0x00, 0,
+    ...str('dealloc'), 0x00, 1,
+    ...str('eval_zed'), 0x00, 2,
+    ...str('check_zed'), 0x00, 3,
+  ]);
+  const incompleteWasm = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...typeSec, ...funcSec, ...memSec, ...globSec, ...incompleteExpSec, ...codeSec,
+  ]);
+  const tmpBadPath = path.join(os.tmpdir(), `zed_pg_missing_export_${process.pid}.wasm`);
+  await fs.writeFile(tmpBadPath, incompleteWasm);
+  try {
+    await assert.rejects(
+      () => loadPlaygroundCompiler(pathToFileURL(tmpBadPath)),
+      /Invalid zed_playground\.wasm ABI exports/,
+    );
+  } finally {
+    await fs.rm(tmpBadPath, { force: true });
   }
 }
 

@@ -1,5 +1,6 @@
 # ZedPL Universal Installer for Windows (https://zedpl.org/install.ps1)
-# Installs zedc.exe, zedi.exe, and zedsh.exe with mandatory SHA-256 verification.
+# Installs zedc.exe, zedi.exe, and zedsh.exe with mandatory SHA-256 verification
+# and pre-switch verification of all three binaries before atomic activation.
 $ErrorActionPreference = "Stop"
 
 $Repo = "ZedPL/zedc"
@@ -15,14 +16,16 @@ switch ($Arch) {
 $Target = "$ArchTag-windows"
 
 if ($Version -eq "latest") {
-  $Release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ "User-Agent" = "zedpl-installer" }
+  $ApiUrl = if ($env:ZED_RELEASES_API_URL) { $env:ZED_RELEASES_API_URL } else { "https://api.github.com/repos/$Repo/releases/latest" }
+  $Release = Invoke-RestMethod -Uri $ApiUrl -Headers @{ "User-Agent" = "zedpl-installer" }
   $Version = $Release.tag_name
   if (-not $Version) { throw "Could not resolve latest release tag from GitHub." }
 }
 
 $Archive = "zedpl-$Version-$Target.zip"
-$BaseUrl = "https://github.com/$Repo/releases/download/$Version"
+$BaseUrl = if ($env:ZED_DOWNLOAD_BASE_URL) { $env:ZED_DOWNLOAD_BASE_URL } else { "https://github.com/$Repo/releases/download/$Version" }
 $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("zedpl-install-" + [System.Guid]::NewGuid().ToString("N"))
+$StageDir = $null
 New-Item -ItemType Directory -Path $TmpDir | Out-Null
 
 try {
@@ -43,13 +46,41 @@ try {
 
   $ExtractDir = Join-Path $TmpDir "extract"
   Expand-Archive -Path $ArchivePath -DestinationPath $ExtractDir -Force
-  New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 
-  foreach ($Bin in @("zedc.exe", "zedi.exe", "zedsh.exe")) {
-    $Src = Join-Path $ExtractDir "zedpl-$Version-$Target\bin\$Bin"
-    if (-not (Test-Path $Src)) { throw "Expected binary missing from archive: $Bin" }
-    Copy-Item -Path $Src -Destination (Join-Path $InstallDir $Bin) -Force
+  $Bins = @("zedc.exe", "zedi.exe", "zedsh.exe")
+  $SrcBinDir = Join-Path $ExtractDir "zedpl-$Version-$Target\bin"
+  foreach ($Bin in $Bins) {
+    $Src = Join-Path $SrcBinDir $Bin
+    if (-not (Test-Path -Path $Src -PathType Leaf)) {
+      throw "Expected binary missing from archive: $Bin"
+    }
   }
+
+  New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+  $StageDir = Join-Path $InstallDir (".zedpl-stage-" + [System.Guid]::NewGuid().ToString("N"))
+  New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
+
+  foreach ($Bin in $Bins) {
+    Copy-Item -Path (Join-Path $SrcBinDir $Bin) -Destination (Join-Path $StageDir $Bin) -Force
+  }
+
+  $ZedcVerOut = $null
+  foreach ($Bin in $Bins) {
+    $StagedBin = Join-Path $StageDir $Bin
+    $VerOut = & $StagedBin --version 2>&1
+    if ($LASTEXITCODE -ne 0) {
+      throw "Pre-install verification failed for $Bin --version (exit $LASTEXITCODE); active installation untouched."
+    }
+    if ($Bin -eq "zedc.exe") {
+      $ZedcVerOut = $VerOut
+    }
+  }
+
+  foreach ($Bin in $Bins) {
+    Move-Item -Path (Join-Path $StageDir $Bin) -Destination (Join-Path $InstallDir $Bin) -Force
+  }
+  Remove-Item -Path $StageDir -Recurse -Force -ErrorAction SilentlyContinue
+  $StageDir = $null
 
   $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
   if ($UserPath -notlike "*$InstallDir*") {
@@ -59,7 +90,10 @@ try {
   }
 
   Write-Host "Installed zedc.exe, zedi.exe, and zedsh.exe to $InstallDir"
-  & (Join-Path $InstallDir "zedc.exe") --version
+  if ($ZedcVerOut) { Write-Host $ZedcVerOut }
 } finally {
+  if ($StageDir) {
+    Remove-Item -Path $StageDir -Recurse -Force -ErrorAction SilentlyContinue
+  }
   Remove-Item -Path $TmpDir -Recurse -Force -ErrorAction SilentlyContinue
 }
