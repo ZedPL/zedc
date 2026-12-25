@@ -1,0 +1,395 @@
+//! Pure-Zed (`PortCaps = []`) homogeneous 4D clip-space Sutherland-Hodgman polygon clipper for the tiled
+//! Vulkan software rasterizer (`zed/lib/gfx/frustum_clip_suth.zed`).
+//!
+//! Clips 4D homogeneous polygons and triangles against the 6 Vulkan frustum planes (`x in [-g*w, g*w]`,
+//! `y in [-g*w, g*w]`, `z in [0, w]` or OpenGL `z in [-w, w]`) plus a positive `w >= w_min` guard plane
+//! before perspective division. Uses 7-bit outcodes ([vertex_outcode]) for trivial accept/reject and
+//! selective plane clipping, canonical inside-to-outside edge intersection for bit-identical shared edges,
+//! convex fan triangulation ([triangulate_fan]), and Vulkan `VkViewport` projection into
+//! `gfx.tile_rasterizer` primitives ([project_to_raster_vertex], [clip_and_project_mesh]).
+
+PortCaps = [];
+
+import gfx.tile_rasterizer.{Triangle, Vertex};
+
+/// Outcode bit for the left clip plane (`x + guard_band * w < 0`).
+OUT_LEFT = 1;
+
+/// Outcode bit for the right clip plane (`guard_band * w - x < 0`).
+OUT_RIGHT = 2;
+
+/// Outcode bit for the bottom clip plane (`y + guard_band * w < 0`).
+OUT_BOTTOM = 4;
+
+/// Outcode bit for the top clip plane (`guard_band * w - y < 0`).
+OUT_TOP = 8;
+
+/// Outcode bit for the near clip plane (`z < 0` in Vulkan `[0, 1]` or `z + w < 0` in `[-1, 1]`).
+OUT_NEAR = 16;
+
+/// Outcode bit for the far clip plane (`w - z < 0`).
+OUT_FAR = 32;
+
+/// Outcode bit for the positive-W guard plane (`w < w_min`).
+OUT_W_MIN = 64;
+
+/// Default minimum homogeneous W threshold (`1e-6`) preventing division by zero or sign flips.
+DEFAULT_W_MIN = 1e-6;
+
+/// Default XY guard-band scale (`1.0`, exact canonical frustum).
+DEFAULT_GUARD_BAND = 1.0;
+
+/// Maximum allowed XY guard-band scale (`64.0`) for tiled rasterizer guard-band clipping.
+MAX_GUARD_BAND = 64.0;
+
+/// Maximum input polygon vertex count accepted by [clip_polygon] and [clip_poly_plane] (`64`).
+MAX_POLY_VERTS = 64;
+
+/// Fail-closed error atoms returned by clipping and projection operations.
+type ClipErr = #nonFinite | #invalidConfig | #invalidViewport | #degenerateW | #polyTooLarge;
+
+/// Clip-space depth convention: Vulkan `[0, w]` (`#depthZeroToOne`) or OpenGL `[-w, w]`
+/// (`#depthNegOneToOne`).
+type DepthMode = #depthZeroToOne | #depthNegOneToOne;
+
+/// Individual homogeneous 4D half-space plane used by [plane_distance] and [clip_poly_plane].
+type ClipPlane = #planeLeft | #planeRight | #planeBottom | #planeTop | #planeNear | #planeFar | #planeWMin;
+
+/// 4D homogeneous clip-space vertex with linear RGB color and `(u, v)` texture coordinates.
+struct ClipVertex { x: f64, y: f64, z: f64, w: f64, r: f64, g: f64, b: f64, u: f64, v: f64 }
+
+/// 4D homogeneous clip-space triangle defined by three ordered vertices ([v0], [v1], [v2]).
+struct ClipTriangle { v0: ClipVertex, v1: ClipVertex, v2: ClipVertex }
+
+/// Configuration for homogeneous clipping: [depth_mode], XY [guard_band] (`>= 1.0`), and [w_min] (`> 0`).
+struct ClipConfig { depth_mode: DepthMode, guard_band: f64, w_min: f64 }
+
+/// Vulkan-style viewport mapping NDC `[-1, 1] x [-1, 1]` and depth onto `[x, x+width] x [y, y+height]`.
+struct ClipViewport { x: f64, y: f64, width: f64, height: f64, min_depth: f64, max_depth: f64 }
+
+/// Deterministic telemetry counters returned by [clip_triangles] and [clip_and_project_mesh].
+struct ClipStats {
+    input_tris: int,
+    accepted_trivial: int,
+    rejected_trivial: int,
+    clipped_tris: int,
+    output_tris: int,
+}
+
+/// Result of [clip_triangles], pairing clipped 4D [tris] with [stats].
+struct ClipMeshResult { tris: [ClipTriangle], stats: ClipStats }
+
+/// Result of [clip_and_project_mesh], pairing screen-space rasterizer [tris] with [stats].
+struct ProjectResult { tris: [Triangle], stats: ClipStats }
+
+local is_fin(x: f64) -> bool = x == x && x - x == 0.0;
+
+local clamp_01(t: f64) -> f64 = if t < 0.0 { 0.0 } else if t > 1.0 { 1.0 } else { t };
+
+local valid_vertex(v: ClipVertex) -> bool {
+    ok_pos = is_fin(v.x) && is_fin(v.y) && is_fin(v.z) && is_fin(v.w);
+    ok_pos && is_fin(v.r) && is_fin(v.g) && is_fin(v.b) && is_fin(v.u) && is_fin(v.v)
+}
+
+local valid_poly(poly: [ClipVertex]) -> bool = loop i {
+    initial .ok = true;
+    while i < poly.len && ok;
+    ok' = valid_vertex(poly[i]);
+}.ok;
+
+local valid_tris(tris: [ClipTriangle]) -> bool = loop i {
+    initial .ok = true;
+    while i < tris.len && ok;
+    t = tris[i];
+    ok' = valid_vertex(t.v0) && valid_vertex(t.v1) && valid_vertex(t.v2);
+}.ok;
+
+local valid_config(cfg: ClipConfig) -> bool {
+    ok_gb = is_fin(cfg.guard_band) && cfg.guard_band >= 1.0 && cfg.guard_band <= MAX_GUARD_BAND;
+    ok_w = is_fin(cfg.w_min) && cfg.w_min > 0.0 && cfg.w_min <= 1.0;
+    ok_gb && ok_w
+}
+
+local valid_viewport(vp: ClipViewport) -> bool {
+    ok_xy = is_fin(vp.x) && is_fin(vp.y) && is_fin(vp.width) && is_fin(vp.height);
+    ok_sz = vp.width > 0.0 && vp.height > 0.0;
+    ok_z = is_fin(vp.min_depth)
+        && is_fin(vp.max_depth)
+        && vp.min_depth >= 0.0
+        && vp.max_depth <= 1.0
+        && vp.min_depth <= vp.max_depth;
+    ok_xy && ok_sz && ok_z
+}
+
+local interp_vertex(a: ClipVertex, b: ClipVertex, t: f64) -> ClipVertex = ClipVertex(
+    x: a.x + t * (b.x - a.x),
+    y: a.y + t * (b.y - a.y),
+    z: a.z + t * (b.z - a.z),
+    w: a.w + t * (b.w - a.w),
+    r: a.r + t * (b.r - a.r),
+    g: a.g + t * (b.g - a.g),
+    b: a.b + t * (b.b - a.b),
+    u: a.u + t * (b.u - a.u),
+    v: a.v + t * (b.v - a.v),
+);
+
+local intersect_in_out(v_in: ClipVertex, v_out: ClipVertex, d_in: f64, d_out: f64) -> ClipVertex {
+    denom = d_in - d_out;
+    t = if denom <= 0.0 { 0.0 } else { clamp_01(d_in / denom) };
+    interp_vertex(v_in, v_out, t)
+}
+
+/// Returns the default Vulkan [ClipConfig]: `#depthZeroToOne`, `guard_band = 1.0`, `w_min = 1e-6`.
+default_clip_config() -> ClipConfig = ClipConfig(
+    depth_mode: #depthZeroToOne,
+    guard_band: DEFAULT_GUARD_BAND,
+    w_min: DEFAULT_W_MIN,
+);
+
+/// Returns a Vulkan [ClipConfig] with the specified XY [guard_band] (`1.0..=64.0`), or `#invalidConfig`.
+guard_band_config(guard_band: f64) -> ClipConfig | ClipErr {
+    cfg = ClipConfig(depth_mode: #depthZeroToOne, guard_band:, w_min: DEFAULT_W_MIN);
+    if valid_config(cfg) { cfg } else { #invalidConfig }
+}
+
+/// Constructs a 4D homogeneous [ClipVertex] from clip-space `(x, y, z, w)`, RGB `(r, g, b)`, and `(u, v)`.
+clip_vertex(
+    x: f64,
+    y: f64,
+    z: f64,
+    w: f64,
+    r: f64,
+    g: f64,
+    b: f64,
+    u: f64,
+    v: f64,
+) -> ClipVertex = ClipVertex(x:, y:, z:, w:, r:, g:, b:, u:, v:);
+
+/// Constructs a Vulkan [ClipViewport] covering `[0, width] x [0, height]` with depth `[0.0, 1.0]`.
+clip_viewport(width: int, height: int) -> ClipViewport | ClipErr = if width <= 0 || height <= 0 {
+    #invalidViewport
+} else {
+    ClipViewport(x: 0.0, y: 0.0, width: f64(width), height: f64(height), min_depth: 0.0, max_depth: 1.0)
+};
+
+/// Evaluates the signed homogeneous half-space distance of [v] against [plane] (`>= 0.0` is inside).
+plane_distance(v: ClipVertex, plane: ClipPlane, cfg: ClipConfig) -> f64 = match plane {
+    #planeLeft -> v.x + cfg.guard_band * v.w,
+    #planeRight -> cfg.guard_band * v.w - v.x,
+    #planeBottom -> v.y + cfg.guard_band * v.w,
+    #planeTop -> cfg.guard_band * v.w - v.y,
+    #planeNear -> match cfg.depth_mode { #depthZeroToOne -> v.z, #depthNegOneToOne -> v.z + v.w },
+    #planeFar -> v.w - v.z,
+    #planeWMin -> v.w - cfg.w_min,
+};
+
+/// Computes the 7-bit frustum outcode for [v] under [cfg] (`0` means inside all 7 half-spaces).
+vertex_outcode(v: ClipVertex, cfg: ClipConfig) -> int {
+    gw = cfg.guard_band * v.w;
+    m0 = if v.x + gw < 0.0 { OUT_LEFT } else { 0 };
+    m1 = if gw - v.x < 0.0 { bitOr(m0, OUT_RIGHT) } else { m0 };
+    m2 = if v.y + gw < 0.0 { bitOr(m1, OUT_BOTTOM) } else { m1 };
+    m3 = if gw - v.y < 0.0 { bitOr(m2, OUT_TOP) } else { m2 };
+    near_d = match cfg.depth_mode { #depthZeroToOne -> v.z, #depthNegOneToOne -> v.z + v.w };
+    m4 = if near_d < 0.0 { bitOr(m3, OUT_NEAR) } else { m3 };
+    m5 = if v.w - v.z < 0.0 { bitOr(m4, OUT_FAR) } else { m4 };
+    if v.w < cfg.w_min { bitOr(m5, OUT_W_MIN) } else { m5 }
+}
+
+local clip_plane_raw(poly: [ClipVertex], plane: ClipPlane, cfg: ClipConfig) -> [ClipVertex] {
+    n = poly.len;
+    if n < 3 { [] } else {
+        res = loop i {
+            initial .out: [ClipVertex] = [];
+            while i < n;
+            s = poly[if i == 0 { n - 1 } else { i - 1 }];
+            e = poly[i];
+            ds = plane_distance(s, plane, cfg);
+            de = plane_distance(e, plane, cfg);
+            s_in = ds >= 0.0;
+            e_in = de >= 0.0;
+            out' = if s_in && e_in { out.push(e) } else if s_in && !e_in {
+                if ds > 0.0 { out.push(intersect_in_out(s, e, ds, de)) } else { out }
+            } else if !s_in && e_in {
+                if de > 0.0 { out.push(intersect_in_out(e, s, de, ds)).push(e) } else { out.push(e) }
+            } else { out };
+        }.out;
+        if res.len < 3 { [] } else { res }
+    }
+}
+
+/// Clips polygon [poly] against a single homogeneous [plane] using canonical inside-to-outside edges.
+clip_poly_plane(poly: [ClipVertex], plane: ClipPlane, cfg: ClipConfig) -> [ClipVertex]
+    | ClipErr = if !valid_config(cfg) { #invalidConfig } else if poly.len > MAX_POLY_VERTS {
+    #polyTooLarge
+} else if !valid_poly(poly) { #nonFinite } else { clip_plane_raw(poly, plane, cfg) };
+
+local clip_poly_mask(poly: [ClipVertex], mask: int, cfg: ClipConfig) -> [ClipVertex] {
+    p0 = if bitAnd(mask, OUT_W_MIN) != 0 { clip_plane_raw(poly, #planeWMin, cfg) } else { poly };
+    p1 = if p0.len >= 3 && bitAnd(mask, OUT_NEAR) != 0 { clip_plane_raw(p0, #planeNear, cfg) } else { p0 };
+    p2 = if p1.len >= 3 && bitAnd(mask, OUT_FAR) != 0 { clip_plane_raw(p1, #planeFar, cfg) } else { p1 };
+    p3 = if p2.len >= 3 && bitAnd(mask, OUT_LEFT) != 0 { clip_plane_raw(p2, #planeLeft, cfg) } else { p2 };
+    p4 = if p3.len >= 3 && bitAnd(mask, OUT_RIGHT) != 0 { clip_plane_raw(p3, #planeRight, cfg) } else { p3 };
+    p5 = if p4.len >= 3 && bitAnd(mask, OUT_BOTTOM) != 0 { clip_plane_raw(p4, #planeBottom, cfg) } else {
+        p4
+    };
+    p6 = if p5.len >= 3 && bitAnd(mask, OUT_TOP) != 0 { clip_plane_raw(p5, #planeTop, cfg) } else { p5 };
+    if p6.len < 3 { [] } else { p6 }
+}
+
+local clip_polygon_unchecked(poly: [ClipVertex], cfg: ClipConfig) -> [ClipVertex] {
+    n = poly.len;
+    if n < 3 { [] } else {
+        codes = loop i {
+            initial .all_or = 0;
+            initial .all_and = 127;
+            while i < n;
+            oc = vertex_outcode(poly[i], cfg);
+            all_or' = bitOr(all_or, oc);
+            all_and' = bitAnd(all_and, oc);
+        };
+        if codes.all_and != 0 { [] } else if codes.all_or == 0 { poly } else {
+            clip_poly_mask(poly, codes.all_or, cfg)
+        }
+    }
+}
+
+/// Clips convex 4D homogeneous polygon [poly] against all active frustum planes defined by [cfg].
+clip_polygon(poly: [ClipVertex], cfg: ClipConfig) -> [ClipVertex] | ClipErr = if !valid_config(cfg) {
+    #invalidConfig
+} else if poly.len > MAX_POLY_VERTS { #polyTooLarge } else if !valid_poly(poly) { #nonFinite } else {
+    clip_polygon_unchecked(poly, cfg)
+};
+
+/// Triangulates a convex polygon [poly] (`len >= 3`) as a winding-preserving fan rooted at `poly[0]`.
+triangulate_fan(poly: [ClipVertex]) -> [ClipTriangle] = if poly.len < 3 { [] } else {
+    v0 = poly[0];
+    for i in 1..<poly.len - 1 { ClipTriangle(v0:, v1: poly[i], v2: poly[i + 1]) }
+};
+
+local clip_tri_unchecked(tri: ClipTriangle, cfg: ClipConfig) -> ([ClipTriangle], int) {
+    c0 = vertex_outcode(tri.v0, cfg);
+    c1 = vertex_outcode(tri.v1, cfg);
+    c2 = vertex_outcode(tri.v2, cfg);
+    all_and = bitAnd(bitAnd(c0, c1), c2);
+    all_or = bitOr(bitOr(c0, c1), c2);
+    if all_and != 0 { ([], 0) } else if all_or == 0 { ([tri], 1) } else {
+        clipped = clip_poly_mask([tri.v0, tri.v1, tri.v2], all_or, cfg);
+        (triangulate_fan(clipped), 2)
+    }
+}
+
+/// Clips a single 4D triangle [tri] against the frustum in [cfg] and fan-triangulates the result.
+clip_triangle(tri: ClipTriangle, cfg: ClipConfig) -> [ClipTriangle] | ClipErr = if !valid_config(cfg) {
+    #invalidConfig
+} else if !valid_vertex(tri.v0) || !valid_vertex(tri.v1) || !valid_vertex(tri.v2) { #nonFinite } else {
+    (out, _) = clip_tri_unchecked(tri, cfg);
+    out
+};
+
+/// Clips a mesh of 4D triangles [tris] against [cfg], returning clipped triangles and [ClipStats].
+clip_triangles(tris: [ClipTriangle], cfg: ClipConfig) -> ClipMeshResult | ClipErr = if !valid_config(cfg) {
+    #invalidConfig
+} else if !valid_tris(tris) { #nonFinite } else {
+    lp = loop i {
+        initial .out: [ClipTriangle] = [];
+        initial .acc = 0;
+        initial .rej = 0;
+        initial .clp = 0;
+        while i < tris.len;
+        (sub, kind) = clip_tri_unchecked(tris[i], cfg);
+        acc' = acc + if kind == 1 { 1 } else { 0 };
+        rej' = rej + if kind == 0 { 1 } else { 0 };
+        clp' = clp + if kind == 2 { 1 } else { 0 };
+        out' = loop j {
+            initial .o = out;
+            while j < sub.len;
+            o*.push(sub[j]);
+        }.o;
+    };
+    stats = ClipStats(
+        input_tris: tris.len,
+        accepted_trivial: lp.acc,
+        rejected_trivial: lp.rej,
+        clipped_tris: lp.clp,
+        output_tris: lp.out.len,
+    );
+    ClipMeshResult(tris: lp.out, stats:)
+};
+
+local project_v_unchecked(cv: ClipVertex, vp: ClipViewport, mode: DepthMode) -> Vertex | ClipErr {
+    if cv.w <= 0.0 { #degenerateW } else {
+        inv_w = 1.0 / cv.w;
+        if !is_fin(inv_w) { #degenerateW } else {
+            ndc_x = cv.x * inv_w;
+            ndc_y = cv.y * inv_w;
+            ndc_z = cv.z * inv_w;
+            sx = vp.x + (ndc_x + 1.0) * 0.5 * vp.width;
+            sy = vp.y + (ndc_y + 1.0) * 0.5 * vp.height;
+            z_norm = match mode { #depthZeroToOne -> ndc_z, #depthNegOneToOne -> (ndc_z + 1.0) * 0.5 };
+            sz = vp.min_depth + z_norm * (vp.max_depth - vp.min_depth);
+            if !is_fin(sx) || !is_fin(sy) || !is_fin(sz) { #degenerateW } else {
+                Vertex(x: sx, y: sy, z: sz, inv_w:, r: cv.r, g: cv.g, b: cv.b)
+            }
+        }
+    }
+}
+
+/// Performs perspective division and Vulkan viewport mapping on [cv], returning a `tile_rasterizer` [Vertex].
+project_to_raster_vertex(cv: ClipVertex, vp: ClipViewport, mode: DepthMode) -> Vertex
+    | ClipErr = if !valid_viewport(vp) { #invalidViewport } else if !valid_vertex(cv) { #nonFinite } else {
+    project_v_unchecked(cv, vp, mode)
+};
+
+/// Clips 4D triangles [tris] against [cfg] and projects surviving triangles into `tile_rasterizer`
+/// [Triangle]s.
+clip_and_project_mesh(tris: [ClipTriangle], vp: ClipViewport, cfg: ClipConfig) -> ProjectResult | ClipErr {
+    if !valid_viewport(vp) { #invalidViewport } else if !valid_config(cfg) { #invalidConfig } else {
+        match clip_triangles(tris, cfg) {
+            ClipMeshResult(tris: ctris, stats:) -> {
+                lp = loop i {
+                    initial .out: [Triangle] = [];
+                    initial .failed = false;
+                    while i < ctris.len && !failed;
+                    ct = ctris[i];
+                    r0 = project_v_unchecked(ct.v0, vp, cfg.depth_mode);
+                    r1 = project_v_unchecked(ct.v1, vp, cfg.depth_mode);
+                    r2 = project_v_unchecked(ct.v2, vp, cfg.depth_mode);
+                    match (r0, r1, r2) {
+                        (
+                            Vertex(x: x0, y: y0, z: z0, inv_w: w0, r: r0c, g: g0, b: b0),
+                            Vertex(x: x1, y: y1, z: z1, inv_w: w1, r: r1c, g: g1, b: b1),
+                            Vertex(x: x2, y: y2, z: z2, inv_w: w2, r: r2c, g: g2, b: b2),
+                        ) -> {
+                            out*.push(
+                                Triangle(
+                                    v0: Vertex(x: x0, y: y0, z: z0, inv_w: w0, r: r0c, g: g0, b: b0),
+                                    v1: Vertex(x: x1, y: y1, z: z1, inv_w: w1, r: r1c, g: g1, b: b1),
+                                    v2: Vertex(x: x2, y: y2, z: z2, inv_w: w2, r: r2c, g: g2, b: b2),
+                                ),
+                            );
+                        },
+                        _ -> {
+                            failed' = true;
+                        },
+                    };
+                };
+                if lp.failed { #degenerateW } else { ProjectResult(tris: lp.out, stats:) }
+            },
+            e -> e,
+        }
+    }
+}
+
+/// Returns `true` iff [v] is finite and satisfies all 7 frustum half-spaces of [cfg] within tolerance [eps].
+verify_clipped_vertex(v: ClipVertex, cfg: ClipConfig, eps: f64) -> bool {
+    if !valid_vertex(v) || !valid_config(cfg) || !is_fin(eps) || eps < 0.0 { false } else {
+        plane_distance(v, #planeWMin, cfg) >= -eps
+            && plane_distance(v, #planeNear, cfg) >= -eps
+            && plane_distance(v, #planeFar, cfg) >= -eps
+            && plane_distance(v, #planeLeft, cfg) >= -eps
+            && plane_distance(v, #planeRight, cfg) >= -eps
+            && plane_distance(v, #planeBottom, cfg) >= -eps
+            && plane_distance(v, #planeTop, cfg) >= -eps
+    }
+}
