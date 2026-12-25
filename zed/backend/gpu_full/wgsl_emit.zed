@@ -1,0 +1,496 @@
+//! Pure-Zed WebGPU WGSL compute shader emitter and fail-closed structural validator
+//! (`zed/backend/gpu_full/wgsl_emit.zed`, `PortCaps = []`, Audit #19 P2). Emits tiled 16x16 FP32 GEMM,
+//! workgroup tree reduction, elementwise AXPY, and cert-gated Ozaki II CRT residue GEMM (periodic modular
+//! reduction guard), plus fail-closed structural & `@cryptosafe` validation.
+
+/// Total constant map for `gpu_full/wgsl_emit.zed`.
+local WGSL = {
+    #wg_max -> 256,
+    #wg_max_z -> 64,
+    #smem_16k -> 16384,
+    #smem_sat -> 1048576,
+    #mod_max -> 251,
+    #i32_max -> 2147483647,
+};
+
+/// Configuration record for WebGPU WGSL compute shader emission.
+struct WgslKernelSpec {
+    local_x: int,
+    local_y: int,
+    tile_k: int,
+    pad_smem: int,
+    reduce_local_x: int,
+    axpy_local_x: int,
+    ozaki_cert_verified: bool,
+    ozaki_modulus: int,
+    ozaki_reduce_period: int,
+    cryptosafe: bool,
+}
+
+/// Internal parser result holding a parsed integer/byte-size and next scan index.
+local struct WgslSpanVal { val: int, next: int }
+
+/// Fail-closed WebGPU WGSL specification and structural validation errors.
+type WgslEmitError = #invalidWorkgroupSize
+    | #workgroupMemoryExceeded
+    | #missingComputeAttr
+    | #unbalancedBraces
+    | #secretDependentBranch
+    | #unverifiedOzakiCert
+    | #invalidOzakiModulus
+    | #ozakiOverflowRisk;
+
+/// Returns canonical WebGPU-compliant 16x16x16 kernel spec (256 threads, padded SMEM, periodic Ozaki).
+wgsl_default_spec() -> WgslKernelSpec = WgslKernelSpec(
+    local_x: 16,
+    local_y: 16,
+    tile_k: 16,
+    pad_smem: 1,
+    reduce_local_x: 128,
+    axpy_local_x: 256,
+    ozaki_cert_verified: true,
+    ozaki_modulus: 251,
+    ozaki_reduce_period: 16,
+    cryptosafe: false,
+);
+
+/// Formats non-negative integer [n] as base-10 decimal ASCII.
+local wgsl_u(n: int) -> Utf8String = if n < 10 { from_codepoint(48 + n mod 10) } else {
+    wgsl_u(n div 10) ++ from_codepoint(48 + n mod 10)
+};
+
+/// Validates WebGPU workgroup limits (`<= 256` invocations) and `<= 16 KB` workgroup memory for [spec].
+wgsl_validate_spec(spec: WgslKernelSpec) -> int | WgslEmitError {
+    lx = spec.local_x;
+    ly = spec.local_y;
+    tk = spec.tile_k;
+    pd = spec.pad_smem;
+    rx = spec.reduce_local_x;
+    pow2 = rx == 2 || rx == 4 || rx == 8 || rx == 16 || rx == 32 || rx == 64 || rx == 128 || rx == 256;
+    bad_wg = lx < 1 || lx > WGSL[#wg_max] || ly < 1 || ly > WGSL[#wg_max] || lx * ly > WGSL[#wg_max];
+    bad_ax = spec.axpy_local_x < 1 || spec.axpy_local_x > WGSL[#wg_max];
+    if bad_wg || tk < 1 || pd < 0 || pd > 8 || !pow2 || bad_ax { #invalidWorkgroupSize } else {
+        smem = (ly * (tk + pd) + tk * (lx + pd)) * 4;
+        if smem > WGSL[#smem_16k] then #workgroupMemoryExceeded else smem
+    }
+}
+
+/// Validates Ozaki II certificate, prime modulus (`2..=251`), and periodic modular reduction `i32` bound.
+local wgsl_check_ozaki(spec: WgslKernelSpec) -> int | WgslEmitError {
+    bad_m = spec.ozaki_modulus < 2 || spec.ozaki_modulus > WGSL[#mod_max];
+    if !spec.ozaki_cert_verified { #unverifiedOzakiCert } else if bad_m {
+        #invalidOzakiModulus
+    } else if spec.ozaki_reduce_period < 1 { #ozakiOverflowRisk } else {
+        match wgsl_validate_spec(spec) {
+            (smem is int) -> {
+                mm = spec.ozaki_modulus - 1;
+                mt = spec.tile_k * mm * mm;
+                if mt > WGSL[#i32_max] div spec.ozaki_reduce_period
+                    || mm + spec.ozaki_reduce_period * mt > WGSL[#i32_max] { #ozakiOverflowRisk } else {
+                    smem
+                }
+            },
+            err -> err,
+        }
+    }
+}
+
+/// Emits WGSL GEMM bindings, workgroup tiles, entry signature, and coordinate prologue.
+local wgsl_gemm_hdr(spec: WgslKernelSpec, oz: bool) -> Utf8String {
+    lx = wgsl_u(spec.local_x);
+    ly = wgsl_u(spec.local_y);
+    tk = wgsl_u(spec.tile_k);
+    na = wgsl_u(spec.local_y * (spec.tile_k + spec.pad_smem));
+    nb = wgsl_u(spec.tile_k * (spec.local_x + spec.pad_smem));
+    ty = if oz then "i32" else "f32";
+    dn = if oz then "OzakiDims" else "GemmDims";
+    d3 = if oz then "modulus: i32" else "_pad: u32";
+    ba = if oz then "A_res" else "bufA";
+    bb = if oz then "B_res" else "bufB";
+    bc = if oz then "C_res" else "bufC";
+    h0 = "struct " ++ dn ++ " { M: u32, N: u32, K: u32, " ++ d3 ++ " };\n";
+    h1 = "@group(0) @binding(0) var<storage, read> " ++ ba ++ ": array<" ++ ty ++ ">;\n";
+    h2 = "@group(0) @binding(1) var<storage, read> " ++ bb ++ ": array<" ++ ty ++ ">;\n";
+    h3 = "@group(0) @binding(2) var<storage, read_write> " ++ bc ++ ": array<" ++ ty ++ ">;\n";
+    h4 = "@group(0) @binding(3) var<uniform> dims: " ++ dn ++ ";\n";
+    w0 = "var<workgroup> tileA: array<" ++ ty ++ ", " ++ na ++ ">;\n";
+    w1 = "var<workgroup> tileB: array<" ++ ty ++ ", " ++ nb ++ ">;\n";
+    w2 = "@compute @workgroup_size(" ++ lx ++ ", " ++ ly ++ ", 1)\n";
+    w3 = "fn main(\n  @builtin(local_invocation_id) lid: vec3<u32>,\n";
+    w4 = "  @builtin(workgroup_id) wg_id: vec3<u32>,\n) {\n  let lx: u32 = lid.x; let ly: u32 = lid.y;\n";
+    w5 = "  let row: u32 = wg_id.y * " ++ ly ++ "u + ly;\n  let col: u32 = wg_id.x * " ++ lx ++ "u + lx;\n";
+    w6 = "  let m_dim: u32 = dims.M; let n_dim: u32 = dims.N; let k_dim: u32 = dims.K;\n";
+    w7 = "  let num_tiles: u32 = (k_dim + " ++ tk ++ "u - 1u) / " ++ tk ++ "u;\n";
+    h0 ++ h1 ++ h2 ++ h3 ++ h4 ++ w0 ++ (w1 ++ w2 ++ w3 ++ w4 ++ w5 ++ w6 ++ w7)
+}
+
+/// Emits tiled FP32 GEMM (`oz == false`) or Ozaki II CRT residue GEMM (`oz == true`) WGSL.
+local wgsl_emit_gemm_core(spec: WgslKernelSpec, oz: bool) -> Utf8String | WgslEmitError {
+    lx = wgsl_u(spec.local_x);
+    ly = wgsl_u(spec.local_y);
+    tk = wgsl_u(spec.tile_k);
+    sa = wgsl_u(spec.tile_k + spec.pad_smem);
+    sb = wgsl_u(spec.local_x + spec.pad_smem);
+    ba = if oz then "A_res" else "bufA";
+    bb = if oz then "B_res" else "bufB";
+    bc = if oz then "C_res" else "bufC";
+    zl = if oz then "0i" else "0.0";
+    md = wgsl_u(spec.ozaki_modulus);
+    ini = if oz then "  let mod_i: i32 = " ++ md ++ "i; var acc: i32 = 0i;\n" else "  var acc: f32 = 0.0;\n";
+    l0 = "  for (var t: u32 = 0u; t < num_tiles; t = t + 1u) {\n";
+    l1 = "    for (var kk: u32 = lx; kk < " ++ tk ++ "u; kk = kk + " ++ lx ++ "u) {\n";
+    l2 = "      let a_col: u32 = t * " ++ tk ++ "u + kk;\n";
+    l3 = "      if (row < m_dim && a_col < k_dim) { tileA[ly * " ++ sa ++ "u + kk] = ";
+    l4 = ba ++ "[row * k_dim + a_col]; }\n      else { tileA[ly * " ++ sa ++ "u + kk] = " ++ zl ++ "; }\n";
+    l5 = "    }\n    for (var kk: u32 = ly; kk < " ++ tk ++ "u; kk = kk + " ++ ly ++ "u) {\n";
+    l6 = "      let b_row: u32 = t * " ++ tk ++ "u + kk;\n";
+    l7 = "      if (b_row < k_dim && col < n_dim) { tileB[kk * " ++ sb ++ "u + lx] = ";
+    l8 = bb ++ "[b_row * n_dim + col]; }\n      else { tileB[kk * " ++ sb ++ "u + lx] = " ++ zl ++ "; }\n";
+    l9 = "    }\n    workgroupBarrier();\n    for (var k: u32 = 0u; k < " ++ tk ++ "u; k = k + 1u) {\n";
+    ma = "      acc = acc + tileA[ly * " ++ sa ++ "u + k] * tileB[k * " ++ sb ++ "u + lx];\n";
+    mf = "      acc = fma(tileA[ly * " ++ sa ++ "u + k], tileB[k * " ++ sb ++ "u + lx], acc);\n";
+    mc = if oz then ma else mf;
+    pr = wgsl_u(spec.ozaki_reduce_period);
+    pm0 = "    if ((t + 1u) % " ++ pr ++ "u == 0u) { acc = ((acc % mod_i) + mod_i) % mod_i; }\n";
+    pm = if oz then pm0 else "";
+    e0 = "  if (row < m_dim && col < n_dim) { " ++ bc ++ "[row * n_dim + col] = ";
+    ep = e0 ++ (if oz then "((acc % mod_i) + mod_i) % mod_i" else "acc") ++ "; }\n}\n";
+    b0 = wgsl_gemm_hdr(spec, oz) ++ ini ++ l0 ++ l1 ++ l2 ++ l3 ++ l4 ++ l5;
+    b1 = l6 ++ l7 ++ l8 ++ l9 ++ mc ++ "    }\n" ++ pm ++ "    workgroupBarrier();\n  }\n";
+    src = b0 ++ b1 ++ ep;
+    match wgsl_validate_shader(src, spec.cryptosafe) { (_ok is int) -> src, err -> err }
+}
+
+/// Emits standards-compliant WebGPU WGSL tiled 16x16 FP32 GEMM compute shader.
+wgsl_emit_tiled_gemm(spec: WgslKernelSpec) -> Utf8String | WgslEmitError {
+    match wgsl_validate_spec(spec) { (_smem is int) -> wgsl_emit_gemm_core(spec, false), err -> err }
+}
+
+/// Emits cert-gated WebGPU WGSL Ozaki II CRT residue GEMM shader with periodic modular reduction guard.
+wgsl_emit_ozaki_residue_gemm(spec: WgslKernelSpec) -> Utf8String | WgslEmitError {
+    match wgsl_check_ozaki(spec) { (_smem is int) -> wgsl_emit_gemm_core(spec, true), err -> err }
+}
+
+/// Emits standards-compliant WebGPU WGSL workgroup tree reduction compute shader.
+wgsl_emit_workgroup_reduce(spec: WgslKernelSpec) -> Utf8String | WgslEmitError {
+    match wgsl_validate_spec(spec) {
+        (_smem is int) -> {
+            rx = wgsl_u(spec.reduce_local_x);
+            hf = wgsl_u(spec.reduce_local_x div 2);
+            s0 = "struct ReduceParams { count: u32, _pad0: u32, _pad1: u32, _pad2: u32 };\n";
+            s1 = "@group(0) @binding(0) var<storage, read> src: array<f32>;\n";
+            s2 = "@group(0) @binding(1) var<storage, read_write> dst: array<f32>;\n";
+            s3 = "@group(0) @binding(2) var<uniform> params: ReduceParams;\n";
+            s4a = "var<workgroup> sdata: array<f32, " ++ rx ++ ">;\n";
+            s4b = "@compute @workgroup_size(" ++ rx ++ ", 1, 1)\n";
+            s5 = "fn main(\n  @builtin(local_invocation_id) lid_v: vec3<u32>,\n";
+            s6 = "  @builtin(workgroup_id) wg_id: vec3<u32>,\n) {\n";
+            s7 = "  let lid: u32 = lid_v.x; let gid: u32 = wg_id.x * " ++ rx ++ "u + lid;\n";
+            s8 = "  if (gid < params.count) { sdata[lid] = src[gid]; } else { sdata[lid] = 0.0; }\n";
+            s9a = "  workgroupBarrier();\n  for (var stride: u32 = " ++ hf;
+            s9b = "u; stride > 0u; stride = stride >> 1u) {\n";
+            s10 = "    if (lid < stride) { sdata[lid] = sdata[lid] + sdata[lid + stride]; }\n";
+            s11 = "    workgroupBarrier();\n  }\n  if (lid == 0u) { dst[wg_id.x] = sdata[0u]; }\n}\n";
+            p0 = s0 ++ s1 ++ s2 ++ s3 ++ s4a ++ s4b ++ s5;
+            src = p0 ++ s6 ++ s7 ++ s8 ++ s9a ++ s9b ++ s10 ++ s11;
+            match wgsl_validate_shader(src, spec.cryptosafe) { (_ok is int) -> src, err -> err }
+        },
+        err -> err,
+    }
+}
+
+/// Emits standards-compliant WebGPU WGSL elementwise AXPY (`y = alpha * x + y`) compute shader.
+wgsl_emit_axpy(spec: WgslKernelSpec) -> Utf8String | WgslEmitError = match wgsl_validate_spec(spec) {
+    (_smem is int) -> {
+        ax = wgsl_u(spec.axpy_local_x);
+        s0 = "struct AxpyParams { n: u32, alpha: f32, _pad0: u32, _pad1: u32 };\n";
+        s1 = "@group(0) @binding(0) var<storage, read> x_buf: array<f32>;\n";
+        s2 = "@group(0) @binding(1) var<storage, read_write> y_buf: array<f32>;\n";
+        s3 = "@group(0) @binding(2) var<uniform> params: AxpyParams;\n";
+        s4 = "@compute @workgroup_size(" ++ ax ++ ", 1, 1)\n";
+        s5 = "fn main(@builtin(global_invocation_id) gid: vec3<u32>) {\n  let idx: u32 = gid.x;\n";
+        s6 = "  if (idx < params.n) { y_buf[idx] = fma(params.alpha, x_buf[idx], y_buf[idx]); }\n}\n";
+        src = s0 ++ s1 ++ s2 ++ s3 ++ s4 ++ s5 ++ s6;
+        match wgsl_validate_shader(src, spec.cryptosafe) { (_ok is int) -> src, err -> err }
+    },
+    err -> err,
+};
+
+/// Bounds-checked byte lookup on `[int]` returning [def] when [idx] is out of range.
+local wgsl_get(bs: [int], idx: int, def: int) -> int = bs[idx] else #outOfBounds -> @sentinel def;
+
+/// Converts UTF-8 string [s] to `[int]` bytes with `//` and `/* */` comments replaced by spaces.
+local wgsl_strip_comments(s: Utf8String) -> [int] {
+    raw = s.bytes();
+    n = raw.len;
+    loop {
+        initial .i = 0;
+        initial .m = 0;
+        initial .out: [int] = [];
+        while i < n;
+        c = raw[i];
+        nx = if i + 1 < n then raw[i + 1] else 0;
+        enter = m == 0 && c == 47 && (nx == 47 || nx == 42);
+        leave = m == 2 && c == 42 && nx == 47;
+        if enter || leave {
+            out' = out.push(32).push(32);
+            m' = if leave then 0 else if nx == 47 then 1 else 2;
+            i' = i + 2;
+        } else {
+            out' = out.push(if m == 0 || m == 1 && c == 10 then c else 32);
+            m' = if m == 1 && c == 10 then 0 else m;
+            i' = i + 1;
+        };
+    }.out
+}
+
+/// Returns `true` when [c] is an ASCII WGSL identifier character (`[A-Za-z0-9_]`).
+local wgsl_is_id(c: int) -> bool = c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 || c == 95;
+
+/// Advances [p] past whitespace (`id == false`) or identifier chars (`id == true`) in `bs[p..<n]`.
+local wgsl_skip(bs: [int], p: int, n: int, id: bool) -> int = loop {
+    initial .i = p;
+    while i < n
+        && (if id then wgsl_is_id(wgsl_get(bs, i, 0)) else wgsl_get(bs, i, 0) == 32
+            || wgsl_get(bs, i, 0) >= 9 && wgsl_get(bs, i, 0) <= 13);
+    i' = i + 1;
+}.i;
+
+/// Returns `true` when `bs[lo..<hi]` equals ASCII string [lit] (case-insensitive when [fold] is true).
+local wgsl_eq(bs: [int], lo: int, hi: int, lit: Utf8String, fold: bool) -> bool {
+    lb = lit.bytes();
+    if hi - lo != lb.len { false } else {
+        loop k {
+            initial .ok = true;
+            while k < lb.len && ok;
+            c = wgsl_get(bs, lo + k, -1);
+            ok' = (if fold && c >= 65 && c <= 90 then c + 32 else c) == lb[k];
+        }.ok
+    }
+}
+
+/// Parses a non-negative decimal integer at `bs[p..<n]` (allowing optional `u`/`i` suffix).
+local wgsl_uint(bs: [int], p: int, n: int) -> WgslSpanVal {
+    q = wgsl_skip(bs, p, n, false);
+    r = loop {
+        initial .i = q;
+        initial .val = 0;
+        initial .d = 0;
+        while i < n && wgsl_get(bs, i, 0) >= 48 && wgsl_get(bs, i, 0) <= 57;
+        val' = if val > WGSL[#smem_sat] then WGSL[#smem_sat] else val * 10 + (wgsl_get(bs, i, 0) - 48);
+        d' = d + 1;
+        i' = i + 1;
+    };
+    if r.d == 0 { WgslSpanVal(val: -1, next: p) } else {
+        nx = wgsl_get(bs, r.i, 0);
+        WgslSpanVal(val: r.val, next: if nx == 117 || nx == 105 then r.i + 1 else r.i)
+    }
+}
+
+/// Checks balanced `{}`, `()`, and `[]` across comment-stripped WGSL bytes [bs] (requires `>= 1` `{`).
+local wgsl_check_braces(bs: [int]) -> bool {
+    r = loop i {
+        initial .bd = 0;
+        initial .pd = 0;
+        initial .kd = 0;
+        initial .ok = true;
+        initial .hb = false;
+        while i < bs.len && ok;
+        c = wgsl_get(bs, i, 0);
+        bd' = bd + (if c == 123 then 1 else if c == 125 then -1 else 0);
+        pd' = pd + (if c == 40 then 1 else if c == 41 then -1 else 0);
+        kd' = kd + (if c == 91 then 1 else if c == 93 then -1 else 0);
+        hb' = hb || c == 123;
+        ok' = bd' >= 0 && pd' >= 0 && kd' >= 0;
+    };
+    r.ok && r.hb && r.bd == 0 && r.pd == 0 && r.kd == 0
+}
+
+/// Validates a `@workgroup_size(...)` argument list starting at `(` index [lp].
+local wgsl_check_wg_args(bs: [int], lp: int, n: int) -> bool {
+    r = loop {
+        initial .p = lp + 1;
+        initial .dim = 0;
+        initial .prod = 1;
+        initial .ok = true;
+        initial .done = false;
+        while p < n && ok && !done;
+        q = wgsl_skip(bs, p, n, false);
+        if wgsl_get(bs, q, 0) == 41 {
+            ok' = dim >= 1;
+            done' = true;
+        } else if dim >= 3 {
+            ok' = false;
+        } else {
+            pv = wgsl_uint(bs, q, n);
+            lim = if dim == 2 then WGSL[#wg_max_z] else WGSL[#wg_max];
+            nx = wgsl_skip(bs, pv.next, n, false);
+            c = wgsl_get(bs, nx, 0);
+            bad = pv.val <= 0 || pv.val > lim || prod * pv.val > WGSL[#wg_max] || c != 41 && c != 44;
+            ok' = !bad;
+            prod' = if bad then prod else prod * pv.val;
+            dim' = if bad then dim else dim + 1;
+            done' = !bad && c == 41;
+            p' = nx + 1;
+        };
+    };
+    r.ok && r.done && r.dim >= 1 && r.prod <= WGSL[#wg_max]
+}
+
+/// Parses a WGSL type expression at `bs[p..<n]` and returns `WgslSpanVal(val: bytes, next: end)` (`-1` err).
+local wgsl_type_bytes(bs: [int], p: int, n: int) -> WgslSpanVal {
+    t0 = wgsl_skip(bs, p, n, false);
+    t1 = wgsl_skip(bs, t0, n, true);
+    bad = WgslSpanVal(val: -1, next: p);
+    f_or_i = wgsl_eq(bs, t0, t1, "f32", false) || wgsl_eq(bs, t0, t1, "i32", false);
+    is4 = f_or_i || wgsl_eq(bs, t0, t1, "u32", false);
+    if t1 == t0 { bad } else if is4 { WgslSpanVal(val: 4, next: t1) } else if wgsl_eq(
+        bs,
+        t0,
+        t1,
+        "f16",
+        false,
+    ) { WgslSpanVal(val: 2, next: t1) } else {
+        lt = wgsl_skip(bs, t1, n, false);
+        if wgsl_get(bs, lt, 0) != 60 { bad } else if wgsl_eq(bs, t0, t1, "array", false) {
+            er = wgsl_type_bytes(bs, lt + 1, n);
+            cm = wgsl_skip(bs, er.next, n, false);
+            cr = if er.val > 0 && wgsl_get(bs, cm, 0) == 44 then wgsl_uint(bs, cm + 1, n) else bad;
+            gt = wgsl_skip(bs, cr.next, n, false);
+            if cr.val <= 0 || wgsl_get(bs, gt, 0) != 62 { bad } else {
+                tot = if cr.val > WGSL[#smem_sat] div er.val then WGSL[#smem_sat] else er.val * cr.val;
+                WgslSpanVal(val: tot, next: gt + 1)
+            }
+        } else {
+            is_v4 = wgsl_eq(bs, t0, t1, "vec3", false) || wgsl_eq(bs, t0, t1, "vec4", false);
+            mul = if wgsl_eq(bs, t0, t1, "atomic", false) then 1 else if wgsl_eq(
+                bs,
+                t0,
+                t1,
+                "vec2",
+                false,
+            ) then 2 else if is_v4 then 4 else 0;
+            er = if mul > 0 then wgsl_type_bytes(bs, lt + 1, n) else bad;
+            gt = wgsl_skip(bs, er.next, n, false);
+            if er.val <= 0 || wgsl_get(bs, gt, 0) != 62 { bad } else {
+                WgslSpanVal(val: er.val * mul, next: gt + 1)
+            }
+        }
+    }
+}
+
+/// Returns `true` when identifier `bs[lo..<hi]` contains any secret-bearing underscore-separated word.
+local wgsl_is_secret_id(bs: [int], lo: int, hi: int) -> bool = loop {
+    initial .p = lo;
+    initial .hit = false;
+    while p < hi && !hit;
+    if wgsl_get(bs, p, 0) == 95 {
+        p' = p + 1;
+    } else {
+        q = loop {
+            initial .j = p;
+            while j < hi && wgsl_get(bs, j, 0) != 95;
+            j' = j + 1;
+        }.j;
+        a = wgsl_eq(bs, p, q, "secret", true) || wgsl_eq(bs, p, q, "key", true);
+        b = wgsl_eq(bs, p, q, "sk", true) || wgsl_eq(bs, p, q, "nonce", true);
+        c = wgsl_eq(bs, p, q, "priv", true) || wgsl_eq(bs, p, q, "private", true);
+        d = wgsl_eq(bs, p, q, "plaintext", true) || wgsl_eq(bs, p, q, "seed", true);
+        hit' = a || b || c || d || wgsl_eq(bs, p, q, "passwd", true);
+        p' = q;
+    };
+}.hit;
+
+/// Returns `true` when a branch condition starting at [q] in `bs[q..<n]` references a secret identifier.
+local wgsl_branch_has_secret(bs: [int], q: int, n: int) -> bool = loop {
+    initial .p = q;
+    initial .pd = 0;
+    initial .sec = false;
+    initial .done = false;
+    while p < n && !sec && !done;
+    c = wgsl_get(bs, p, 0);
+    if c == 40 || c == 41 {
+        pd' = if c == 40 then pd + 1 else if pd > 0 then pd - 1 else 0;
+        p' = p + 1;
+    } else if c == 123 && pd == 0 {
+        done' = true;
+    } else if wgsl_is_id(c) {
+        e = wgsl_skip(bs, p, n, true);
+        sec' = wgsl_is_secret_id(bs, p, e);
+        p' = e;
+    } else {
+        p' = p + 1;
+    };
+}.sec;
+
+/// Single-pass structural scanner for `@compute`, `@workgroup_size`, `var<workgroup>` bytes, and
+/// `@cryptosafe` secret-dependent branches; returns workgroup memory bytes or fail-closed error.
+local wgsl_scan_body(bs: [int], cryptosafe: bool) -> int | WgslEmitError {
+    n = bs.len;
+    r = loop {
+        initial .i = 0;
+        initial .has_c = false;
+        initial .wg_cnt = 0;
+        initial .wg_ok = true;
+        initial .smem = 0;
+        initial .smem_ok = true;
+        initial .sec_br = false;
+        while i < n;
+        c = wgsl_get(bs, i, 0);
+        if c == 64 {
+            a0 = wgsl_skip(bs, i + 1, n, false);
+            a1 = wgsl_skip(bs, a0, n, true);
+            if wgsl_eq(bs, a0, a1, "compute", false) {
+                has_c' = true;
+            } else if wgsl_eq(bs, a0, a1, "workgroup_size", false) {
+                lp = wgsl_skip(bs, a1, n, false);
+                wg_cnt' = wg_cnt + 1;
+                wg_ok' = wg_ok && lp < n && wgsl_get(bs, lp, 0) == 40 && wgsl_check_wg_args(bs, lp, n);
+            };
+            i' = a1;
+        } else if wgsl_is_id(c) {
+            q = wgsl_skip(bs, i, n, true);
+            if wgsl_eq(bs, i, q, "var", false) {
+                lt = wgsl_skip(bs, q, n, false);
+                a0 = wgsl_skip(bs, lt + 1, n, false);
+                a1 = wgsl_skip(bs, a0, n, true);
+                gt = wgsl_skip(bs, a1, n, false);
+                is_wg = wgsl_get(bs, lt, 0) == 60 && wgsl_eq(bs, a0, a1, "workgroup", false);
+                if is_wg && wgsl_get(bs, gt, 0) == 62 {
+                    n0 = wgsl_skip(bs, gt + 1, n, false);
+                    n1 = wgsl_skip(bs, n0, n, true);
+                    col = wgsl_skip(bs, n1, n, false);
+                    tr = if n1 > n0 && wgsl_get(bs, col, 0) == 58 { wgsl_type_bytes(bs, col + 1, n) } else {
+                        WgslSpanVal(val: -1, next: col + 1)
+                    };
+                    smem_ok' = smem_ok && tr.val > 0;
+                    smem' = if tr.val > 0 then smem + tr.val else smem;
+                    i' = if tr.next > col then tr.next else col + 1;
+                } else {
+                    i' = q;
+                };
+            } else {
+                k0 = wgsl_eq(bs, i, q, "if", false) || wgsl_eq(bs, i, q, "switch", false);
+                kw = k0 || wgsl_eq(bs, i, q, "while", false);
+                is_br = cryptosafe && kw;
+                sec_br' = sec_br || is_br && wgsl_branch_has_secret(bs, q, n);
+                i' = q;
+            };
+        } else {
+            i' = i + 1;
+        };
+    };
+    if !r.has_c { #missingComputeAttr } else if r.wg_cnt == 0 || !r.wg_ok {
+        #invalidWorkgroupSize
+    } else if !r.smem_ok || r.smem > WGSL[#smem_16k] { #workgroupMemoryExceeded } else if r.sec_br {
+        #secretDependentBranch
+    } else { r.smem }
+}
+
+/// Fail-closed WGSL structural validator: checks balanced braces, `@compute`, `@workgroup_size` in `1..=256`,
+/// `var<workgroup>` memory `<= 16384` bytes, and no secret-dependent branches in `@cryptosafe`. Returns total
+/// `var<workgroup>` bytes on success.
+wgsl_validate_shader(src: Utf8String, cryptosafe: bool) -> int | WgslEmitError {
+    bs = wgsl_strip_comments(src);
+    if !wgsl_check_braces(bs) then #unbalancedBraces else wgsl_scan_body(bs, cryptosafe)
+}

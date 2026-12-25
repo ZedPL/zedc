@@ -1,14 +1,32 @@
 //! `zed::backend::mcu_rv32::elf_static_link` (`zed/backend/mcu_rv32/elf_static_link.zed`, `PortCaps = []`).
 //!
 //! Pure-Zed RISC-V RV32IMAC static ELF32 (`EM_RISCV = 243`) bare-metal linker and startup stub:
-//! 1. ELF32 header (`ET_EXEC`, `EM_RISCV = 243`, `EF_RISCV_RVC = 1`) + dual `PT_LOAD` program headers (Flash
-//!    RX + SRAM RW) and an independent ELF32 structural verifier.
-//! 2. `_start` RV32I startup stub initializing `gp`, `sp`, zeroing `.bss`, calling `main`, and halting
-//!    cleanly on return.
-//! 3. Fail-closed `@preallocated` / `--total` static Flash, SRAM, and zero-heap budget verifier.
-//! 4. Relocation checker and patcher for `R_RISCV_JAL` (17), `R_RISCV_HI20` (26), and `R_RISCV_LO12_I` (27)
-//!    with misaligned-PC and signed-range overflow guards.
+//! 1. ELF32 header (`ET_EXEC`, `EM_RISCV = 243`) + aligned dual `PT_LOAD` program headers (Flash RX mapped at
+//!    `flash_base` with ELF header excluded + 16-byte-aligned SRAM RW) + 6 section headers (`.text`,
+//!    `.rodata`, `.data`, `.bss`, `.shstrtab`).
+//! 2. `_start` RV32E-safe startup stub initializing `gp`/`sp`, copying `.data` via aligned word+byte loops,
+//!    zeroing `.bss`, calling `main`, and halting cleanly on return.
+//! 3. Fail-closed `@preallocated` / `--total` static Flash, SRAM, and zero-heap budget verifier backed by
+//!    `mcu_full.mcu_board_maps`.
+//! 4. Relocation checker and patcher for `R_RISCV_JAL` (17), `R_RISCV_HI20` (26), and `R_RISCV_LO12_I` (27).
 
+import isa.{RV_ENC, RV_FMT, ub};
+import mcu_full.mcu_board_maps.{board_usable_sram, rv32_board_map};
+import mcu_rv32.elf_shdr.{
+    ELF_HDR_K,
+    elf_align16,
+    elf_align4,
+    elf_append,
+    elf_append_shdrs32,
+    elf_emit_hdr32,
+    elf_emit_phdr32,
+    elf_push_u32,
+    elf_push_zeros,
+    elf_read_u16,
+    elf_read_u32,
+    elf_shstrtab_bytes,
+    elf_verify_phdr32,
+};
 import mcu_rv32.rv32_crt0.{
     RV32_CRT0_K,
     crt0_addi,
@@ -20,44 +38,15 @@ import mcu_rv32.rv32_crt0.{
     enc_branch_f3,
     rv32_build_crt0_words,
 };
-import isa.{RV_ENC, RV_FMT, ub};
 
-/// Architectural constants for ELF32 (`EM_RISCV = 243`), RV32I encoding, and MCU targets.
+/// Relocation and budget bounds constants for RV32 static linking.
 local RV32_K = {
-    #elf_mag_le -> 0x464C457F,
-    #elf_class32 -> 1,
-    #elf_data2lsb -> 1,
-    #ev_current -> 1,
-    #et_exec -> 2,
-    #em_riscv -> 243,
-    #ehdr_size -> 52,
-    #phdr_size -> 32,
-    #phdr_count -> 2,
-    #hdr_aligned -> 128,
-    #pt_load -> 1,
-    #pf_rx -> 5,
-    #pf_rw -> 6,
-    #stub_bytes -> 108,
-    #stub_call_off -> 96,
     #hi20_round -> 0x800,
-    #lo12_sign -> 2048,
-    #lo12_sub -> 4096,
     #jal_hi_mask -> 0xFFFFF000,
-    #align4_floor -> -4,
-    #align16_floor -> -16,
-    #phdr_align -> 16,
-    #off_class -> 4,
-    #off_data -> 5,
-    #off_type -> 16,
-    #off_mach -> 18,
-    #off_entry -> 24,
-    #off_flags -> 36,
-    #off_phnum -> 44,
     #jal_min -> -1048576,
     #jal_max -> 1048574,
     #u32_max -> 4294967295,
     #i32_min -> -2147483648,
-    #f3_sw12 -> 0x2000,
     #f3_bge12 -> 0x5000,
 };
 
@@ -81,6 +70,7 @@ type Rv32LinkErr = #heapNotAllowed
     | #misalignedPc
     | #misalignedSp
     | #misalignedBss
+    | #misalignedData
     | #misalignedReloc
     | #relocOutOfBounds
     | #relocOverflow
@@ -120,54 +110,21 @@ struct Rv32BudgetReport {
 struct Rv32Reloc { site_offset: int, reloc_type: int, target_addr: int, addend: int }
 
 /// Parsed summary returned by [rv32_verify_elf32].
-struct Rv32ElfInfo { machine: int, flags: int, entry_vaddr: int, phnum: int, total_bytes: int }
+struct Rv32ElfInfo { machine: int, flags: int, entry_vaddr: int, phnum: int, shnum: int, total_bytes: int }
 
 /// Complete linked static ELF32 firmware artifact.
 struct Rv32ElfImage { mcu: Rv32Mcu, budget: Rv32BudgetReport, elf_bytes: Vec(int) }
 
-/// Constructs an [Rv32McuProfile] from datasheet Flash and SRAM bounds.
-local mk_rv32_prof(mcu: Rv32Mcu, fb: int, fl: int, sb: int, sl: int) -> Rv32McuProfile = Rv32McuProfile(
-    mcu:,
-    flash_base: fb,
-    flash_bytes: fl,
-    sram_base: sb,
-    sram_bytes: sl,
-);
-
-/// Canonical Flash/SRAM profiles keyed by [Rv32Mcu].
-local RV32_MCU_CFG = {
-    #esp32c3 -> mk_rv32_prof(#esp32c3, 0x42000000, 4194304, 0x3FC80000, 409600),
-    #rp2350Hazard3 -> mk_rv32_prof(#rp2350Hazard3, 0x10000000, 2097152, 0x20000000, 532480),
-    #ch32v003 -> mk_rv32_prof(#ch32v003, 0x00000000, 16384, 0x20000000, 2048),
-};
-
-/// Returns the Flash/SRAM memory map for an RV32IMAC target MCU.
-rv32_mcu_profile(mcu: Rv32Mcu) -> Rv32McuProfile = RV32_MCU_CFG[mcu];
-
-/// Appends a 16-bit little-endian integer [v] onto [buf].
-local push_u16_le(buf: Vec(int), v: int) -> Vec(int) = buf
-    .push(bitAnd(v, RV_ENC[#m8]))
-    .push(ub(v, RV_ENC[#sh8], RV_ENC[#m8]));
-
-/// Appends a 32-bit little-endian integer [v] onto [buf].
-local push_u32_le(buf: Vec(int), v: int) -> Vec(int) = buf
-    .push(bitAnd(v, RV_ENC[#m8]))
-    .push(ub(v, RV_ENC[#sh8], RV_ENC[#m8]))
-    .push(ub(v, RV_ENC[#sh16], RV_ENC[#m8]))
-    .push(ub(v, RV_ENC[#sh24], RV_ENC[#m8]));
-
-/// Bounds-checked 16-bit little-endian read from [bs] at [off].
-local read_u16_le(bs: Vec(int), off: int) -> int = if off < 0 || off + 1 >= bs.len { 0 } else {
-    b0 = bitAnd(bs[off], RV_ENC[#m8]);
-    b1 = bitAnd(bs[off + 1], RV_ENC[#m8]);
-    bitOr(b0, shl(b1, RV_ENC[#sh8]))
-};
-
-/// Bounds-checked 32-bit little-endian read from [bs] at [off].
-local read_u32_le(bs: Vec(int), off: int) -> int {
-    lo = read_u16_le(bs, off);
-    hi = read_u16_le(bs, off + 2);
-    bitOr(lo, shl(hi, RV_ENC[#sh16]))
+/// Returns the canonical Flash/SRAM memory map for [mcu] sourced from `mcu_full.mcu_board_maps`.
+rv32_mcu_profile(mcu: Rv32Mcu) -> Rv32McuProfile {
+    m = rv32_board_map(mcu);
+    Rv32McuProfile(
+        mcu:,
+        flash_base: m.flash_base,
+        flash_bytes: m.flash_size,
+        sram_base: m.sram_base,
+        sram_bytes: board_usable_sram(m),
+    )
 }
 
 /// Bounds-guarded `RC=1` byte write.
@@ -181,19 +138,6 @@ local write_u32_le(bs: Vec(int), off: int, v: int) -> Vec(int) {
     b2 = set_b(b1, off + 2, ub(v, RV_ENC[#sh16], m8));
     set_b(b2, off + RV_ENC[#m2], ub(v, RV_ENC[#sh24], m8))
 }
-
-/// Appends all elements of [b] onto [a] with `RC=1` threading.
-local append_vec(a: Vec(int), b: Vec(int)) -> Vec(int) = loop i {
-    initial .out = a;
-    while i < b.len;
-    out*.push(b[i]);
-}.out;
-
-/// Computes the rounded upper 20-bit immediate (`(addr + 0x800) >> 12`) for `LUI`.
-local rv32_hi20(addr: int) -> int = crt0_hi20(addr);
-
-/// Computes the signed 12-bit lower immediate (`-2048..=2047`) for `ADDI`.
-local rv32_lo12(addr: int) -> int = crt0_lo12(addr);
 
 /// Encodes RV32I `LUI rd, imm20`.
 rv32_enc_lui(rd: int, imm20: int) -> int = crt0_lui(rd, imm20);
@@ -210,13 +154,10 @@ rv32_enc_bge(rs1: int, rs2: int, off13: int) -> int = enc_branch_f3(rs1, rs2, of
 /// Encodes RV32I `JAL rd, off21` (J-type immediate `[20|10:1|11|19:12]`).
 rv32_enc_jal(rd: int, off21: int) -> int = crt0_jal(rd, off21);
 
-/// Returns the architectural ELF `e_flags` for [mcu] (`EF_RISCV_RVC | EF_RISCV_RVE` on `ch32v003`).
-rv32_mcu_elf_flags(mcu: Rv32Mcu) -> int = match mcu {
-    #ch32v003 -> bitOr(RV32_CRT0_K[#ef_riscv_rvc], RV32_CRT0_K[#ef_riscv_rve]),
-    _ -> RV32_CRT0_K[#ef_riscv_rvc],
-};
+/// Returns the canonical ELF `e_flags` for [mcu] (`EF_RISCV_RVC | EF_RISCV_RVE` on `ch32v003`).
+rv32_mcu_elf_flags(mcu: Rv32Mcu) -> int = rv32_board_map(mcu).e_flags;
 
-/// Serializes the validated 108-byte RV32E-safe `_start` startup stub words to little-endian bytes.
+/// Serializes the validated 140-byte RV32E-safe `_start` startup stub words to little-endian bytes.
 local build_start_stub(
     gp_addr: int,
     sp_addr: int,
@@ -240,12 +181,11 @@ local build_start_stub(
     loop i {
         initial .out: Vec(int) = [];
         while i < words.len;
-        out' = push_u32_le(out, words[i]);
+        out' = elf_push_u32(out, words[i]);
     }.out
 }
 
-/// Emits the 108-byte RV32E-safe `_start` stub with `.data` flash-to-RAM copy and unsigned `BLTU` `.bss`
-/// zero.
+/// Emits the 140-byte RV32E-safe `_start` stub with aligned word + byte-tail `.data` copy and `.bss` zero.
 rv32_emit_start_stub_with_data(
     gp_addr: int,
     sp_addr: int,
@@ -258,16 +198,19 @@ rv32_emit_start_stub_with_data(
     main_pc: int,
 ) -> Vec(int) | Rv32LinkErr = if bitAnd(start_pc, RV_ENC[#m2]) != 0 || bitAnd(main_pc, 1) != 0 {
     #misalignedPc
-} else if bitAnd(sp_addr, RV_ENC[#m4]) != 0 { #misalignedSp } else if bitAnd(bss_start, RV_ENC[#m2]) != 0
-    || bitAnd(bss_end, RV_ENC[#m2]) != 0
-    || bss_end < bss_start { #misalignedBss } else {
-    call_delta = main_pc - (start_pc + RV32_K[#stub_call_off]);
+} else if bitAnd(sp_addr, RV_ENC[#m4]) != 0 { #misalignedSp } else if data_end < data_vma
+    || data_end > data_vma && (bitAnd(data_lma, RV_ENC[#m2]) != 0 || bitAnd(data_vma, RV_ENC[#m2]) != 0) {
+    #misalignedData
+} else if bitAnd(bss_start, RV_ENC[#m2]) != 0 || bitAnd(bss_end, RV_ENC[#m2]) != 0 || bss_end < bss_start {
+    #misalignedBss
+} else {
+    call_delta = main_pc - (start_pc + RV32_CRT0_K[#stub_call_off]);
     if call_delta < RV32_K[#jal_min] || call_delta > RV32_K[#jal_max] { #relocOverflow } else {
         build_start_stub(gp_addr, sp_addr, data_lma, data_vma, data_end, bss_start, bss_end, call_delta)
     }
 };
 
-/// Emits the 108-byte RV32E-safe `_start` startup stub (empty `.data`, unsigned `BLTU` `.bss` zeroing).
+/// Emits the 140-byte RV32E-safe `_start` startup stub (empty `.data`, unsigned `BLTU` `.bss` zeroing).
 rv32_emit_start_stub(
     gp_addr: int,
     sp_addr: int,
@@ -290,7 +233,6 @@ rv32_emit_start_stub(
 /// Verifies static Flash, SRAM, alignment, and `@preallocated` / `--total` zero-heap budgets.
 rv32_verify_budgets(mcu: Rv32Mcu, spec: Rv32BudgetSpec) -> Rv32BudgetReport | Rv32LinkErr {
     prof = rv32_mcu_profile(mcu);
-    k = RV32_K;
     e = RV_ENC;
     if spec.heap_bytes != 0 { #heapNotAllowed } else if spec.text_bytes < 0
         || spec.rodata_bytes < 0
@@ -300,17 +242,19 @@ rv32_verify_budgets(mcu: Rv32Mcu, spec: Rv32BudgetSpec) -> Rv32BudgetReport | Rv
         #misalignedPc
     } else if bitAnd(spec.stack_bytes, e[#m4]) != 0 { #misalignedSp } else if bitAnd(spec.bss_bytes, e[#m2])
         != 0 { #misalignedBss } else {
-        flash_used = k[#hdr_aligned] + k[#stub_bytes] + spec.text_bytes + spec.rodata_bytes + spec.data_bytes;
-        sram_used = spec.data_bytes + spec.bss_bytes + spec.stack_bytes;
+        stub_sz = RV32_CRT0_K[#stub_bytes];
+        rx_filesz = elf_align16(stub_sz + elf_align4(spec.text_bytes) + spec.rodata_bytes);
+        data_pad = elf_align4(spec.data_bytes);
+        flash_used = rx_filesz + spec.data_bytes;
+        sram_used = data_pad + spec.bss_bytes + spec.stack_bytes;
         if flash_used > prof.flash_bytes { #flashOverflow } else if sram_used > prof.sram_bytes {
             #sramOverflow
         } else {
-            entry_vaddr = prof.flash_base + k[#hdr_aligned];
-            main_vaddr = entry_vaddr + k[#stub_bytes];
-            data_pad = bitAnd(spec.data_bytes + e[#m2], k[#align4_floor]);
+            entry_vaddr = prof.flash_base;
+            main_vaddr = entry_vaddr + stub_sz;
             bss_start = prof.sram_base + data_pad;
             bss_end = bss_start + spec.bss_bytes;
-            sp_init = bitAnd(prof.sram_base + prof.sram_bytes, k[#align16_floor]);
+            sp_init = bitAnd(prof.sram_base + prof.sram_bytes, ELF_HDR_K[#align16_floor]);
             Rv32BudgetReport(
                 flash_used:,
                 flash_free: prof.flash_bytes - flash_used,
@@ -318,7 +262,7 @@ rv32_verify_budgets(mcu: Rv32Mcu, spec: Rv32BudgetSpec) -> Rv32BudgetReport | Rv
                 sram_free: prof.sram_bytes - sram_used,
                 entry_vaddr:,
                 main_vaddr:,
-                gp_vaddr: prof.sram_base + k[#hi20_round],
+                gp_vaddr: prof.sram_base + RV32_K[#hi20_round],
                 sp_init:,
                 bss_start:,
                 bss_end:,
@@ -335,12 +279,11 @@ rv32_apply_reloc(code: Vec(int), text_vaddr: int, rel: Rv32Reloc) -> Vec(int)
     match RV32_RELOC_TYPE.inv[rel.reloc_type] {
         #notFound -> #badRelocType,
         kind -> {
-            ins = read_u32_le(code, rel.site_offset);
+            ins = elf_read_u32(code, rel.site_offset);
             val = rel.target_addr + rel.addend;
             match kind {
                 #rRiscvJal -> {
-                    pc = text_vaddr + rel.site_offset;
-                    delta = val - pc;
+                    delta = val - (text_vaddr + rel.site_offset);
                     if bitAnd(val, 1) != 0 || bitAnd(delta, 1) != 0 { #misalignedPc } else if delta
                         < RV32_K[#jal_min]
                         || delta > RV32_K[#jal_max] { #relocOverflow } else {
@@ -353,16 +296,13 @@ rv32_apply_reloc(code: Vec(int), text_vaddr: int, rel: Rv32Reloc) -> Vec(int)
                         write_u32_le(code, rel.site_offset, patched)
                     }
                 },
-                // R_RISCV_HI20 patches bits [31:12] with +0x800 rounding compensation for signed lo12.
                 #rRiscvHi20 -> if val < RV32_K[#i32_min] || val > RV32_K[#u32_max] { #relocOverflow } else {
-                    hi20 = rv32_hi20(val);
-                    patched = bitOr(shl(hi20, RV_ENC[#sh12]), bitAnd(ins, RV_FMT[#m12]));
+                    patched = bitOr(shl(crt0_hi20(val), RV_ENC[#sh12]), bitAnd(ins, RV_FMT[#m12]));
                     write_u32_le(code, rel.site_offset, patched)
                 },
                 #rRiscvLo12I -> if val < RV32_K[#i32_min] || val > RV32_K[#u32_max] { #relocOverflow } else {
-                    lo12 = rv32_lo12(val);
                     patched = bitOr(
-                        shl(bitAnd(lo12, RV_FMT[#m12]), RV_ENC[#sh20]),
+                        shl(bitAnd(crt0_lo12(val), RV_FMT[#m12]), RV_ENC[#sh20]),
                         bitAnd(ins, RV_FMT[#m20]),
                     );
                     write_u32_le(code, rel.site_offset, patched)
@@ -378,8 +318,7 @@ rv32_apply_relocs(code: Vec(int), text_vaddr: int, relocs: Vec(Rv32Reloc)) -> Ve
         initial .buf: Vec(int) = code;
         initial .err: Rv32LinkErr | #ok = #ok;
         while i < relocs.len && err == #ok;
-        rel = relocs[i];
-        match rv32_apply_reloc(buf, text_vaddr, rel) {
+        match rv32_apply_reloc(buf, text_vaddr, relocs[i]) {
             (nb is Vec(int)) -> {
                 buf' = nb;
             },
@@ -391,56 +330,48 @@ rv32_apply_relocs(code: Vec(int), text_vaddr: int, relocs: Vec(Rv32Reloc)) -> Ve
     match st.err { #ok -> st.buf, e -> e }
 }
 
-/// Emits the 52-byte RV32 `ELF32` file header (`EM_RISCV = 243`, target-specific `e_flags`).
-local emit_elf32_hdr(entry_vaddr: int, e_flags: int) -> Vec(int) {
-    e0 = push_u32_le([], RV32_K[#elf_mag_le]);
-    e1 = e0.push(RV32_K[#elf_class32]).push(RV32_K[#elf_data2lsb]).push(RV32_K[#ev_current]).push(0);
-    b0 = push_u32_le(push_u32_le(e1, 0), 0);
-    b1 = push_u16_le(push_u16_le(b0, RV32_K[#et_exec]), RV32_K[#em_riscv]);
-    b2 = push_u32_le(push_u32_le(b1, RV32_K[#ev_current]), entry_vaddr);
-    b3 = push_u32_le(push_u32_le(b2, RV32_K[#ehdr_size]), 0);
-    b4 = push_u16_le(push_u32_le(b3, e_flags), RV32_K[#ehdr_size]);
-    b5 = push_u16_le(push_u16_le(b4, RV32_K[#phdr_size]), RV32_K[#phdr_count]);
-    push_u16_le(push_u16_le(push_u16_le(b5, 0), 0), 0)
-}
-
-/// Appends one 32-byte `PT_LOAD` program header onto [b].
-local emit_phdr32(b: Vec(int), off: int, va: int, pa: int, fsz: int, msz: int, fl: int, al: int) -> Vec(int) {
-    b1 = push_u32_le(push_u32_le(b, RV32_K[#pt_load]), off);
-    b2 = push_u32_le(push_u32_le(b1, va), pa);
-    push_u32_le(push_u32_le(push_u32_le(push_u32_le(b2, fsz), msz), fl), al)
-}
-
-/// Verifies an emitted RV32IMAC ELF32 image header (`EM_RISCV = 243`, `EF_RISCV_RVC`, aligned PC).
-rv32_verify_elf32(elf: Vec(int)) -> Rv32ElfInfo | Rv32LinkErr = if elf.len < RV32_K[#hdr_aligned] {
+/// Verifies an emitted RV32IMAC ELF32 image header, aligned `PT_LOAD` headers, and section headers.
+rv32_verify_elf32(elf: Vec(int)) -> Rv32ElfInfo | Rv32LinkErr = if elf.len < ELF_HDR_K[#hdr_aligned] {
     #elfTruncated
-} else if read_u32_le(elf, 0) != RV32_K[#elf_mag_le] { #elfBadMagic } else {
-    e_class = elf[RV32_K[#off_class]];
-    e_data = elf[RV32_K[#off_data]];
-    e_type = read_u16_le(elf, RV32_K[#off_type]);
-    e_mach = read_u16_le(elf, RV32_K[#off_mach]);
-    e_entry = read_u32_le(elf, RV32_K[#off_entry]);
-    e_flags = read_u32_le(elf, RV32_K[#off_flags]);
-    e_phnum = read_u16_le(elf, RV32_K[#off_phnum]);
-    if e_class != RV32_K[#elf_class32]
-        || e_data != RV32_K[#elf_data2lsb]
-        || e_type != RV32_K[#et_exec]
-        || e_mach != RV32_K[#em_riscv]
-        || e_phnum != RV32_K[#phdr_count] { #elfBadHeader } else if bitAnd(e_entry, 1) != 0 {
-        #misalignedPc
-    } else {
+} else if elf_read_u32(elf, 0) != ELF_HDR_K[#elf_mag_le] { #elfBadMagic } else {
+    k = ELF_HDR_K;
+    e_class = elf[k[#off_class]];
+    e_data = elf[k[#off_data]];
+    e_type = elf_read_u16(elf, k[#off_type]);
+    e_mach = elf_read_u16(elf, k[#off_mach]);
+    e_entry = elf_read_u32(elf, k[#off_entry]);
+    e_shoff = elf_read_u32(elf, k[#off_shoff]);
+    e_flags = elf_read_u32(elf, k[#off_flags]);
+    e_phnum = elf_read_u16(elf, k[#off_phnum]);
+    e_shent = elf_read_u16(elf, k[#off_shent]);
+    e_shnum = elf_read_u16(elf, k[#off_shnum]);
+    e_shstr = elf_read_u16(elf, k[#off_shstr]);
+    sh_ok = e_shnum > 0
+        && e_shent == k[#shdr_size]
+        && e_shstr < e_shnum
+        && e_shoff >= k[#hdr_aligned]
+        && e_shoff + e_shnum * e_shent <= elf.len;
+    ph_ok = elf_verify_phdr32(elf, k[#ehdr_size]) && elf_verify_phdr32(elf, k[#ehdr_size] + k[#phdr_size]);
+    if e_class != k[#elf_class32]
+        || e_data != k[#elf_data2lsb]
+        || e_type != k[#et_exec]
+        || e_mach != k[#em_riscv]
+        || e_phnum != k[#phdr_count]
+        || !sh_ok
+        || !ph_ok { #elfBadHeader } else if bitAnd(e_entry, 1) != 0 { #misalignedPc } else {
         Rv32ElfInfo(
             machine: e_mach,
             flags: e_flags,
             entry_vaddr: e_entry,
             phnum: e_phnum,
+            shnum: e_shnum,
             total_bytes: elf.len,
         )
     }
 };
 
-/// End-to-end pure-Zed RV32IMAC static ELF32 linker: verifies Flash/SRAM/zero-heap budgets, synthesizes
-/// `_start`, patches static relocations, and emits a verified ELF32 executable.
+/// End-to-end pure-Zed RV32IMAC static ELF32 linker: verifies budgets, synthesizes `_start`, patches
+/// relocations, aligns `PT_LOAD#1`, excludes ELF header from Flash VMA, and emits ELF32 section headers.
 rv32_link_static_elf(
     mcu: Rv32Mcu,
     text: Vec(int),
@@ -464,32 +395,60 @@ rv32_link_static_elf(
     if bud is Rv32LinkErr { bud } else {
         patched = rv32_apply_relocs(text, bud.main_vaddr, relocs);
         if patched is Rv32LinkErr { patched } else {
-            rx_filesz = RV32_K[#hdr_aligned] + RV32_K[#stub_bytes] + patched.len + rodata.len;
-            data_off = rx_filesz;
-            data_lma = prof.flash_base + data_off;
-            data_pad = bitAnd(data.len + RV_ENC[#m2], RV32_K[#align4_floor]);
-            (fb, sb, al) = (prof.flash_base, prof.sram_base, RV32_K[#phdr_align]);
+            (k, fb, sb) = (ELF_HDR_K, prof.flash_base, prof.sram_base);
+            text_pad = elf_align4(patched.len) - patched.len;
+            rx_raw = RV32_CRT0_K[#stub_bytes] + elf_align4(patched.len) + rodata.len;
+            rx_filesz = elf_align16(rx_raw);
+            rx_off = k[#hdr_aligned];
+            data_off = rx_off + rx_filesz;
+            data_lma = fb + rx_filesz;
+            shstr = elf_shstrtab_bytes();
+            shstr_off = data_off + data.len;
+            shoff = elf_align4(shstr_off + shstr.len);
             stub = build_start_stub(
                 bud.gp_vaddr,
                 bud.sp_init,
                 data_lma,
                 sb,
-                sb + data_pad,
+                sb + data.len,
                 bud.bss_start,
                 bud.bss_end,
-                bud.main_vaddr - (bud.entry_vaddr + RV32_K[#stub_call_off]),
+                bud.main_vaddr - (bud.entry_vaddr + RV32_CRT0_K[#stub_call_off]),
             );
-            h0 = emit_elf32_hdr(bud.entry_vaddr, rv32_mcu_elf_flags(mcu));
-            h1 = emit_phdr32(h0, 0, fb, fb, rx_filesz, rx_filesz, RV32_K[#pf_rx], al);
-            h2 = emit_phdr32(h1, data_off, sb, data_lma, data.len, data_pad + bss_bytes, RV32_K[#pf_rw], al);
-            padded = loop _i {
-                initial .b: Vec(int) = h2;
-                while b.len < RV32_K[#hdr_aligned];
-                b*.push(0);
-            }.b;
-            img0 = append_vec(append_vec(padded, stub), patched);
-            img1 = append_vec(append_vec(img0, rodata), data);
-            Rv32ElfImage(mcu:, budget: bud, elf_bytes: img1)
+            h0 = elf_emit_hdr32(bud.entry_vaddr, shoff, rv32_mcu_elf_flags(mcu));
+            h1 = elf_emit_phdr32(h0, rx_off, fb, fb, rx_filesz, rx_filesz, k[#pf_rx], k[#phdr_align]);
+            h2 = elf_emit_phdr32(
+                h1,
+                data_off,
+                sb,
+                data_lma,
+                data.len,
+                elf_align4(data.len) + bss_bytes,
+                k[#pf_rw],
+                k[#phdr_align],
+            );
+            hdr_pad = elf_push_zeros(h2, rx_off - h2.len);
+            rx_img = elf_push_zeros(
+                elf_append(elf_push_zeros(elf_append(elf_append(hdr_pad, stub), patched), text_pad), rodata),
+                rx_filesz - rx_raw,
+            );
+            body = elf_push_zeros(
+                elf_append(elf_append(rx_img, data), shstr),
+                shoff - (shstr_off + shstr.len),
+            );
+            elf_bytes = elf_append_shdrs32(
+                body,
+                fb,
+                sb,
+                patched.len,
+                rodata.len,
+                data.len,
+                bss_bytes,
+                data_off,
+                shstr_off,
+                shstr.len,
+            );
+            Rv32ElfImage(mcu:, budget: bud, elf_bytes:)
         }
     }
 }
