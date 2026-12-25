@@ -1,0 +1,354 @@
+//! Strict Red-Then-Green audit regression suite for `CLAUDE_AUDIT.md` findings:
+//! - `Z9`: All 4 RFC 8446 record-layer compliance fixes in `zed/lib/crypto/tls13_record.zed`
+//! - `Z10`: Exact IEEE-754 round-to-nearest-even `f64` parsing (subnormals, 54+ digit ties, `tie +/- 1e-60`,
+//!   770+ digit sticky bits, `2^53..2^60` integers) in `zed/lib/text/parse_num.zed`
+//! - `Z7`: Crypto hygiene (`PortCaps = []`, `SHA256_K` constant table, `sha3_shake256` `@cryptosafe` local
+//!   helpers, `ecdsa_p256`/`ed25519_sig` fail-closed error propagation,
+//!   `x25519`/`ml_kem_ntt`/`sha512_blake3`)
+
+PortCaps = [];
+
+import crypto.chacha20_poly1305 as cp;
+import crypto.crypto_bytes.{ct_eq_bytes};
+import crypto.ecdsa_p256.{ecdsa_p256_public_key, ecdsa_p256_sign_digest, ecdsa_p256_verify_digest};
+import crypto.ed25519_sig.{ed25519_public_key, ed25519_sign, ed25519_verify};
+import crypto.hkdf_hmac_sha256 as hkdf;
+import crypto.ml_kem_ntt.{inv_ntt, ntt};
+import crypto.primitives as prim;
+import crypto.sha3_shake256.{keccak_update, sha3_256, sha3_256_init, sha3_finalize, shake256};
+import crypto.sha512_blake3.{sha512};
+import crypto.tls13_record.{
+    Tls13Plaintext,
+    tls13_decode_inner_plaintext,
+    tls13_decode_plaintext,
+    tls13_encode_inner_plaintext,
+    tls13_open_record,
+    tls13_record_nonce,
+    tls13_seal_record,
+};
+import crypto.x25519.{x25519_basepoint, x25519_public_key};
+import crypto.x25519_dh.{x25519_shared_secret};
+import text.parse_num.{parse_f64};
+
+local IEEE = {
+    #canonNan -> 0x7FF8000000000000,
+    #posInf -> 0x7FF0000000000000,
+    #negInf -> 0xFFF0000000000000,
+    #signBit -> 0x8000000000000000,
+    #expBias -> 1023,
+    #mantScale -> 0x0010000000000000,
+};
+
+local P2_16 = 65536.0;
+
+local P2_N16 = 0.0000152587890625;
+
+/// Pure-Zed IEEE-754 `f64` bit extraction matching Python `struct.unpack('<Q', struct.pack('<d', x))[0]`.
+local f64_to_bits(x: f64) -> int = if x != x { IEEE[#canonNan] } else if x == 1.0 / 0.0 {
+    IEEE[#posInf]
+} else if x == -1.0 / 0.0 { IEEE[#negInf] } else if x == 0.0 {
+    if 1.0 / x < 0.0 { IEEE[#signBit] } else { 0 }
+} else {
+    sb = if x < 0.0 { IEEE[#signBit] } else { 0 };
+    ax = if x < 0.0 { -x } else { x };
+    hi = loop {
+        initial .v = ax;
+        initial .e = 0;
+        while v >= 2.0;
+        big = v >= P2_16;
+        v' = if big { v * P2_N16 } else { v * 0.5 };
+        e' = if big { e + 16 } else { e + 1 };
+    };
+    lo = loop {
+        initial .v = hi.v;
+        initial .e = hi.e;
+        while v < 1.0 && e > -1022;
+        tiny = v < P2_N16 && e - 16 >= -1022;
+        v' = if tiny { v * P2_16 } else { v * 2.0 };
+        e' = if tiny { e - 16 } else { e - 1 };
+    };
+    sub = lo.v < 1.0;
+    biased = if sub { 0 } else { lo.e + IEEE[#expBias] };
+    f0 = if sub { lo.v } else { lo.v - 1.0 };
+    mant = loop k {
+        initial .frac = f0;
+        initial .acc = 0;
+        while k < 52;
+        d = frac * 2.0;
+        b = if d >= 1.0 { 1 } else { 0 };
+        acc' = acc * 2 + b;
+        frac' = if b == 1 { d - 1.0 } else { d };
+    }.acc;
+    sb + biased * IEEE[#mantScale] + mant
+};
+
+local hex_nib(c: int) -> int = if c >= 48 && c <= 57 { c - 48 } else if c >= 97 && c <= 102 {
+    c - 87
+} else if c >= 65 && c <= 70 { c - 55 } else { 0 };
+
+local from_hex(s: Utf8String) -> [int] = for i in 0..<s.byte_len div 2 {
+    hex_nib(s.byte_at(i * 2)) * 16 + hex_nib(s.byte_at(i * 2 + 1))
+};
+
+local rep(b: int, n: int) -> [int] = for _i in 0..<n { b };
+
+local eq_b(a: [int], b: [int]) -> bool = ct_eq_bytes(a, b) == 1;
+
+local chk_bits(s: Utf8String, want_bits: int) -> bool = match parse_f64(s) {
+    #invalidNumber -> false,
+    v -> f64_to_bits(v) == want_bits,
+};
+
+local chk_inv_f64(s: Utf8String) -> bool = parse_f64(s) is #invalidNumber;
+
+/// Crafts a cryptographically valid RFC 8446 `TLSCiphertext` around arbitrary raw [inner] bytes so we can
+/// test `tls13_open_record` fail-closed handling of forbidden inner types, empty records, and oversize inner.
+local craft_tls_record(key32: [int], iv12: [int], seq: int, inner: [int]) -> [int] {
+    nonce = match tls13_record_nonce(iv12, seq) { bs -> if bs is [int] { bs } else { [] } };
+    elen = inner.len() + 16;
+    aad = [23, 3, 3, bitAnd(shr(elen, 8), 0xFF), bitAnd(elen, 0xFF)];
+    ct = match cp.chacha20_xor(key32, 1, nonce, inner) { bs -> if bs is [int] { bs } else { [] } };
+    otk = match cp.poly1305_key_gen(key32, nonce) { bs -> if bs is [int] { bs } else { [] } };
+    tag = match cp.poly1305_mac(otk, cp.build_mac_data(aad, ct)) { bs -> if bs is [int] { bs } else { [] } };
+    aad.concat(ct).concat(tag)
+}
+
+/// Z9(1): Protected `change_cipher_spec` (20) & unknown content types MUST return `#unexpectedMessage`.
+local test_z9_protected_ccs_rejected() -> bool {
+    key = from_hex("848e80ab93efeb09c572c66873c184f99207c95b0fc817f91e8e7e8e14ac5ca9");
+    iv = from_hex("cf782b88dd83549aadf1e984");
+    seal_rej = tls13_seal_record(key, iv, 0, 20, [1], 0) is #unexpectedMessage
+        && tls13_seal_record(key, iv, 1, 20, [1], 4) is #unexpectedMessage
+        && tls13_seal_record(key, iv, 2, 0, [1], 0) is #unexpectedMessage
+        && tls13_seal_record(key, iv, 3, 24, [1], 0) is #unexpectedMessage
+        && tls13_seal_record(key, iv, 4, 99, [1], 0) is #unexpectedMessage
+        && tls13_encode_inner_plaintext(20, [1], 0) is #unexpectedMessage;
+    w_ccs = craft_tls_record(key, iv, 10, [1, 20]);
+    w_ccs_pad = craft_tls_record(key, iv, 11, [1, 20, 0, 0, 0]);
+    w_unk = craft_tls_record(key, iv, 12, [1, 2, 99, 0]);
+    open_rej = tls13_open_record(key, iv, 10, w_ccs) is #unexpectedMessage
+        && tls13_open_record(key, iv, 11, w_ccs_pad) is #unexpectedMessage
+        && tls13_open_record(key, iv, 12, w_unk) is #unexpectedMessage
+        && tls13_decode_inner_plaintext([1, 20]) is #unexpectedMessage
+        && tls13_decode_inner_plaintext([1, 2, 99, 0]) is #unexpectedMessage;
+    seal_rej && open_rej
+}
+
+/// Z9(2): Empty alert (21) and handshake (22) protected records MUST return `#unexpectedMessage`; empty
+/// application_data (23) remains permitted per RFC 8446 §5.4.
+local test_z9_empty_alert_handshake_rejected() -> bool {
+    key = from_hex("848e80ab93efeb09c572c66873c184f99207c95b0fc817f91e8e7e8e14ac5ca9");
+    iv = from_hex("cf782b88dd83549aadf1e984");
+    seal_rej = tls13_seal_record(key, iv, 0, 21, [], 0) is #unexpectedMessage
+        && tls13_seal_record(key, iv, 1, 21, [], 6) is #unexpectedMessage
+        && tls13_seal_record(key, iv, 2, 22, [], 0) is #unexpectedMessage
+        && tls13_seal_record(key, iv, 3, 22, [], 6) is #unexpectedMessage;
+    w_a0 = craft_tls_record(key, iv, 20, [21]);
+    w_a1 = craft_tls_record(key, iv, 21, [21, 0, 0, 0]);
+    w_h0 = craft_tls_record(key, iv, 22, [22]);
+    w_h1 = craft_tls_record(key, iv, 23, [22, 0, 0]);
+    open_rej = tls13_open_record(key, iv, 20, w_a0) is #unexpectedMessage
+        && tls13_open_record(key, iv, 21, w_a1) is #unexpectedMessage
+        && tls13_open_record(key, iv, 22, w_h0) is #unexpectedMessage
+        && tls13_open_record(key, iv, 23, w_h1) is #unexpectedMessage
+        && tls13_decode_inner_plaintext([21]) is #unexpectedMessage
+        && tls13_decode_inner_plaintext([22, 0, 0]) is #unexpectedMessage;
+    app_empty_ok = match tls13_seal_record(key, iv, 24, 23, [], 5) {
+        w -> if w is [int] {
+            match tls13_open_record(key, iv, 24, w) {
+                Tls13Plaintext(content_type:, legacy_version: _, fragment:) -> content_type == 23
+                    && fragment.len() == 0,
+                _ -> false,
+            }
+        } else { false },
+    };
+    seal_rej && open_rej && app_empty_ok
+}
+
+/// Z9(3) & Z9(4): `maxInner = 16385` (`2^14 + 1`) limit and `legacy_record_version` ignored on decode.
+local test_z9_max_inner_and_legacy_version() -> bool {
+    key = from_hex("848e80ab93efeb09c572c66873c184f99207c95b0fc817f91e8e7e8e14ac5ca9");
+    iv = from_hex("cf782b88dd83549aadf1e984");
+    frag900 = rep(0x41, 900);
+    // 900 + 1 + 15485 = 16386 > 16385 MUST fail with #recordOverflow; 900 + 1 + 15484 = 16385 MUST pass.
+    ovf_seal = tls13_seal_record(key, iv, 30, 23, frag900, 15485) is #recordOverflow
+        && tls13_seal_record(key, iv, 31, 23, rep(0x42, 16384), 1) is #recordOverflow
+        && tls13_encode_inner_plaintext(23, frag900, 15485) is #recordOverflow;
+    ok_16385 = match tls13_seal_record(key, iv, 32, 23, frag900, 15484) {
+        w -> if w is [int] {
+            w.len() == 5 + 16385 + 16
+                && match tls13_open_record(key, iv, 32, w) {
+                    Tls13Plaintext(content_type:, legacy_version: _, fragment:) -> content_type == 23
+                        && eq_b(fragment, frag900),
+                    _ -> false,
+                }
+        } else { false },
+    };
+    inner_16386 = frag900.concat([23]).concat(rep(0, 15485));
+    w_ovf = craft_tls_record(key, iv, 33, inner_16386);
+    ovf_open = tls13_open_record(key, iv, 33, w_ovf) is #recordOverflow
+        && tls13_decode_inner_plaintext(inner_16386) is #recordOverflow;
+    // RFC 8446 §5.1: TLSPlaintext.legacy_record_version MUST be ignored for all purposes on receive.
+    v_0300 = match tls13_decode_plaintext([22, 0x03, 0x00, 0, 2, 0x41, 0x42]) {
+        Tls13Plaintext(content_type:, legacy_version:, fragment:) -> content_type == 22
+            && legacy_version == 0x0300
+            && eq_b(fragment, [0x41, 0x42]),
+        _ -> false,
+    };
+    v_0304 = match tls13_decode_plaintext([22, 0x03, 0x04, 0, 2, 0x43, 0x44]) {
+        Tls13Plaintext(content_type:, legacy_version:, fragment:) -> content_type == 22
+            && legacy_version == 0x0304
+            && eq_b(fragment, [0x43, 0x44]),
+        _ -> false,
+    };
+    v_0000 = match tls13_decode_plaintext([20, 0x00, 0x00, 0, 1, 0x01]) {
+        Tls13Plaintext(content_type:, legacy_version:, fragment:) -> content_type == 20
+            && legacy_version == 0x0000
+            && eq_b(fragment, [0x01]),
+        _ -> false,
+    };
+    v_ffff = match tls13_decode_plaintext([23, 0xFF, 0xFF, 0, 0]) {
+        Tls13Plaintext(content_type:, legacy_version:, fragment:) -> content_type == 23
+            && legacy_version == 0xFFFF
+            && fragment.len() == 0,
+        _ -> false,
+    };
+    ovf_seal && ok_16385 && ovf_open && v_0300 && v_0304 && v_0000 && v_ffff
+}
+
+/// Z10(b): Exact IEEE-754 subnormal rounding without double-rounding (`f64_to_bits` vs Python `float()`).
+local test_z10_subnormals() -> bool {
+    chk_bits("1.351593405410475e-308", 0x0009B8106EC9D287)
+        && chk_bits("-1.351593405410475e-308", 0x8009B8106EC9D287)
+        && chk_bits("2.4703282292062328e-324", 0x0000000000000001)
+        && chk_bits("-2.4703282292062328e-324", 0x8000000000000001)
+        && chk_bits("2.4703282292062327e-324", 0x0000000000000000)
+        && chk_bits("-2.4703282292062327e-324", 0x8000000000000000)
+        && chk_bits("4.9406564584124654e-324", 0x0000000000000001)
+        && chk_bits("5e-324", 0x0000000000000001)
+        && chk_bits("7.410984687618698e-324", 0x0000000000000001)
+        && chk_bits("7.4109846876186982e-324", 0x0000000000000002)
+        && chk_bits("2.2250738585072009e-308", 0x000FFFFFFFFFFFFF)
+        && chk_bits("2.2250738585072011e-308", 0x000FFFFFFFFFFFFF)
+        && chk_bits("2.2250738585072014e-308", 0x0010000000000000)
+        && chk_bits("1.1125369292536007e-308", 0x0008000000000000)
+        && chk_bits("1.234567890123456e-315", 0x000000000EE4DB1B)
+        && chk_bits("9.876543210987654e-320", 0x0000000000004E16)
+}
+
+/// Z10(a): Exact 54-digit ties, `tie + 1e-60`, `tie - 1e-60`, >770-digit sticky bits, and `2^53..2^60` ints.
+local test_z10_long_ties_and_ints() -> bool {
+    t0 = "1.00000000000000011102230246251565404236316680908203125";
+    t0_p = "1.000000000000000111022302462515654042363166809082031250000001";
+    t0_m = "1.000000000000000111022302462515654042363166809082031249999999";
+    t1 = "1.00000000000000033306690738754696212708950042724609375";
+    t1_p = "1.000000000000000333066907387546962127089500427246093750000001";
+    t1_m = "1.000000000000000333066907387546962127089500427246093749999999";
+    t2 = "1.00000000000000055511151231257827021181583404541015625";
+    t2_p = "1.000000000000000555111512312578270211815834045410156250000001";
+    t2_m = "1.000000000000000555111512312578270211815834045410156249999999";
+    tm = "1.02741291394155920269071202710620127618312835693359375";
+    tm_p = "1.027412913941559202690712027106201276183128356933593750000001";
+    tm_m = "1.027412913941559202690712027106201276183128356933593749999999";
+    z740 = loop i {
+        initial .s = "";
+        while i < 74;
+        s' = s ++ "0000000000";
+    }.s;
+    t0_far = t0 ++ z740 ++ "1";
+    ties_ok = chk_bits(t0, 0x3FF0000000000000)
+        && chk_bits(t0_p, 0x3FF0000000000001)
+        && chk_bits(t0_m, 0x3FF0000000000000)
+        && chk_bits(t0_far, 0x3FF0000000000001)
+        && chk_bits(t1, 0x3FF0000000000002)
+        && chk_bits(t1_p, 0x3FF0000000000002)
+        && chk_bits(t1_m, 0x3FF0000000000001)
+        && chk_bits(t2, 0x3FF0000000000002)
+        && chk_bits(t2_p, 0x3FF0000000000003)
+        && chk_bits(t2_m, 0x3FF0000000000002)
+        && chk_bits(tm, 0x3FF07048860DDF7A)
+        && chk_bits(tm_p, 0x3FF07048860DDF7A)
+        && chk_bits(tm_m, 0x3FF07048860DDF79);
+    ints_ok = chk_bits("9007199254740992", 0x4340000000000000)
+        && chk_bits("9007199254740993", 0x4340000000000000)
+        && chk_bits("9007199254740994", 0x4340000000000001)
+        && chk_bits("9007199254740995", 0x4340000000000002)
+        && chk_bits("1152921504606846976", 0x43B0000000000000)
+        && chk_bits("1152921504606847104", 0x43B0000000000000)
+        && chk_bits("1152921504606847105", 0x43B0000000000001)
+        && chk_bits("1152921504606847360", 0x43B0000000000002)
+        && chk_bits("1.7976931348623157e308", 0x7FEFFFFFFFFFFFFF)
+        && chk_bits("1.7976931348623158e308", 0x7FEFFFFFFFFFFFFF)
+        && chk_inv_f64("1.7976931348623159e308")
+        && chk_inv_f64("1e400");
+    ties_ok && ints_ok
+}
+
+/// Z7: Crypto hygiene parity across `hkdf_hmac_sha256`, `sha3_shake256`, `ecdsa_p256`, `ed25519_sig`,
+/// `x25519`, `x25519_dh`, `ml_kem_ntt`, `primitives`, and `sha512_blake3`.
+local test_z7_crypto_hygiene() -> bool {
+    abc = [97, 98, 99];
+    exp_sha256 = from_hex("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    h1 = match hkdf.sha256(abc) { bs -> if bs is [int] { eq_b(bs, exp_sha256) } else { false } };
+    h2 = match prim.sha256(abc) { bs -> if bs is [int] { eq_b(bs, exp_sha256) } else { false } };
+    exp_sha3 = from_hex("3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532");
+    s3_one = match sha3_256(abc) { bs -> if bs is [int] { eq_b(bs, exp_sha3) } else { false } };
+    s3_str = match keccak_update(sha3_256_init(), [97]) {
+        st1 -> if st1 is #invalidByte
+            || st1 is #invalidState
+            || st1 is #invalidOutputLength
+            || st1 is #invalidTagLength
+            || st1 is #wrongMode { false } else {
+            match keccak_update(st1, [98, 99]) {
+                st2 -> if st2 is #invalidByte
+                    || st2 is #invalidState
+                    || st2 is #invalidOutputLength
+                    || st2 is #invalidTagLength
+                    || st2 is #wrongMode { false } else {
+                    match sha3_finalize(st2) { bs -> if bs is [int] { eq_b(bs, exp_sha3) } else { false } }
+                },
+            }
+        },
+    };
+    s3_xof = match shake256(abc, 32) {
+        bs -> if bs is [int] {
+            eq_b(bs, from_hex("483366601360a8771c6863080cc4114d8db44530f8f1e1ee4f94ea37e78b5739"))
+        } else { false },
+    };
+    sk = from_hex("c9afa9d845ba75166b5c215767b1d6934e50c3db36e89b127b8a622b120f6721");
+    pk = match ecdsa_p256_public_key(sk) { bs -> if bs is [int] { bs } else { [] } };
+    ecdsa_ok = pk.len() == 65
+        && ecdsa_p256_sign_digest(sk, rep(1, 31)) is #invalidDigest
+        && ecdsa_p256_verify_digest(pk, rep(1, 31), rep(1, 64)) is #invalidDigest;
+    ed_sk = from_hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60");
+    ed_pk = match ed25519_public_key(ed_sk) { bs -> if bs is [int] { bs } else { [] } };
+    ed_sig = match ed25519_sign(ed_sk, []) { bs -> if bs is [int] { bs } else { [] } };
+    ed_ok = ed_pk.len() == 32
+        && ed_sig.len() == 64
+        && match ed25519_verify(ed_pk, [], ed_sig) { true -> true, _ -> false }
+        && ed25519_sign(ed_sk, [256]) is #invalidByte;
+    a_sk = from_hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a");
+    a_pk = match x25519_public_key(a_sk) { bs -> if bs is [int] { bs } else { [] } };
+    x2_ok = x25519_basepoint().len() == 32
+        && eq_b(a_pk, from_hex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"))
+        && x25519_shared_secret(a_sk, rep(0, 32)) is #lowOrderPoint;
+    s512_ok = match sha512(abc) { bs -> if bs is [int] { bs.len() == 64 } else { false } };
+    zpoly = rep(0, 256);
+    ntt_ok = match ntt(zpoly) {
+        p -> if p is [int] {
+            match inv_ntt(p) { q -> if q is [int] { q.len() == 256 } else { false } }
+        } else { false },
+    };
+    h1 && h2 && s3_one && s3_str && s3_xof && ecdsa_ok && ed_ok && x2_ok && s512_ok && ntt_ok
+}
+
+/// Entry point returning `0` iff all Z9, Z10, and Z7 audit checks pass; non-zero bitmask on failure.
+main() -> int {
+    r1 = if test_z9_protected_ccs_rejected() { 0 } else { 1 };
+    r2 = if test_z9_empty_alert_handshake_rejected() { 0 } else { 2 };
+    r3 = if test_z9_max_inner_and_legacy_version() { 0 } else { 4 };
+    r4 = if test_z10_subnormals() { 0 } else { 8 };
+    r5 = if test_z10_long_ties_and_ints() { 0 } else { 16 };
+    r6 = if test_z7_crypto_hygiene() { 0 } else { 32 };
+    r1 + r2 + r3 + r4 + r5 + r6
+}
