@@ -1,0 +1,315 @@
+//! Wave O29 `safe_i62` inline arithmetic pass for `zed/backend/wasm_full/` (`PortCaps = []`).
+//!
+//! Strips checked-int runtime calls (`ZIR_INT_MODE[#checked]` -> `ZIR_INT_MODE[#unchecked]`) on proven
+//! `safe_i62` (`[-2^62 + 1, 2^62 - 1]`) integer operations so `lower_zir_module` emits direct core Wasm
+//! `i64.{add,sub,mul,and,or,xor,shl,shr_s}` instructions with zero BigInt slow-path guards or imports.
+//! `@cryptosafe` functions and modules are skipped verbatim (`untouched_cryptosafe = true`).
+
+import leb128.{get_byte};
+import lower.{lower_zir_module};
+import lower_bigint.{zir_op_is_checked_int};
+import lower_ir.{LowerErr, ZIR_INT_MODE, ZIR_OP, ZirFunc, ZirModule};
+import wasm_opt_i62_inline_helpers.{
+    I62Range,
+    SAFE_I62,
+    WasmI62Op,
+    emit_wasm_i62_direct_op,
+    get_range,
+    i62_range_bounded,
+    i62_range_const,
+    i62_range_join,
+    i62_range_unknown,
+    in_safe_i62,
+    init_local_ranges,
+    invalidate_ranges,
+    prove_i62_binop,
+    set_range,
+    shr_pos,
+    stk_pop,
+    stk_push,
+    zir_op_to_i62_op,
+};
+
+/// Audit counters for checked-int ops stripped to direct `i64.*` instructions vs kept checked.
+///
+/// ## Fields
+/// - [stripped_add]: Checked `i64.add` ops stripped to direct `0x7c`.
+/// - [stripped_sub]: Checked `i64.sub` ops stripped to direct `0x7d`.
+/// - [stripped_mul]: Checked `i64.mul` ops stripped to direct `0x7e`.
+/// - [stripped_and]: Checked `i64.and` ops stripped to direct `0x83`.
+/// - [stripped_or]: Checked `i64.or` ops stripped to direct `0x84`.
+/// - [stripped_xor]: Checked `i64.xor` ops stripped to direct `0x85`.
+/// - [stripped_shl]: Checked `i64.shl` ops stripped to direct `0x86`.
+/// - [stripped_shr_s]: Checked `i64.shr_s` ops stripped to direct `0x87`.
+/// - [total_stripped]: Sum of all stripped ops across the 8 eligible `i64` ops.
+/// - [kept_checked]: Checked ops conservatively preserved (unproven `safe_i62` or ineligible op).
+/// - [untouched_cryptosafe]: `true` when skipped verbatim due to `@cryptosafe`.
+struct WasmI62Stats {
+    stripped_add: int,
+    stripped_sub: int,
+    stripped_mul: int,
+    stripped_and: int,
+    stripped_or: int,
+    stripped_xor: int,
+    stripped_shl: int,
+    stripped_shr_s: int,
+    total_stripped: int,
+    kept_checked: int,
+    untouched_cryptosafe: bool,
+}
+
+/// Result of running `optimize_zir_func_i62` on one [ZirFunc].
+struct WasmI62FuncResult { func: ZirFunc, stats: WasmI62Stats }
+
+/// Result of running `optimize_zir_module_i62` on one [ZirModule].
+struct WasmI62ModResult { module: ZirModule, stats: WasmI62Stats }
+
+/// Abstract interpreter state threaded through a single `$O(N)` pass over a [ZirFunc].
+local struct I62StepState { stk: [I62Range], sp: int, locs: [I62Range] }
+
+/// Returns a zeroed [WasmI62Stats] record with [untouched_cryptosafe] set to [untouched_cs].
+empty_i62_stats(untouched_cs: bool) -> WasmI62Stats = WasmI62Stats(
+    stripped_add: 0,
+    stripped_sub: 0,
+    stripped_mul: 0,
+    stripped_and: 0,
+    stripped_or: 0,
+    stripped_xor: 0,
+    stripped_shl: 0,
+    stripped_shr_s: 0,
+    total_stripped: 0,
+    kept_checked: 0,
+    untouched_cryptosafe: untouched_cs,
+);
+
+/// Combines two [WasmI62Stats] records by summing all counters.
+merge_i62_stats(a: WasmI62Stats, b: WasmI62Stats) -> WasmI62Stats = WasmI62Stats(
+    stripped_add: a.stripped_add + b.stripped_add,
+    stripped_sub: a.stripped_sub + b.stripped_sub,
+    stripped_mul: a.stripped_mul + b.stripped_mul,
+    stripped_and: a.stripped_and + b.stripped_and,
+    stripped_or: a.stripped_or + b.stripped_or,
+    stripped_xor: a.stripped_xor + b.stripped_xor,
+    stripped_shl: a.stripped_shl + b.stripped_shl,
+    stripped_shr_s: a.stripped_shr_s + b.stripped_shr_s,
+    total_stripped: a.total_stripped + b.total_stripped,
+    kept_checked: a.kept_checked + b.kept_checked,
+    untouched_cryptosafe: a.untouched_cryptosafe && b.untouched_cryptosafe,
+);
+
+/// Increments the stripped counter for [op] and `total_stripped` in [s].
+local bump_stripped(s: WasmI62Stats, op: WasmI62Op) -> WasmI62Stats {
+    t = s.total_stripped + 1;
+    match op {
+        #i64Add -> s with { stripped_add = s.stripped_add + 1, total_stripped = t },
+        #i64Sub -> s with { stripped_sub = s.stripped_sub + 1, total_stripped = t },
+        #i64Mul -> s with { stripped_mul = s.stripped_mul + 1, total_stripped = t },
+        #i64And -> s with { stripped_and = s.stripped_and + 1, total_stripped = t },
+        #i64Or -> s with { stripped_or = s.stripped_or + 1, total_stripped = t },
+        #i64Xor -> s with { stripped_xor = s.stripped_xor + 1, total_stripped = t },
+        #i64Shl -> s with { stripped_shl = s.stripped_shl + 1, total_stripped = t },
+        #i64ShrS -> s with { stripped_shr_s = s.stripped_shr_s + 1, total_stripped = t },
+    }
+}
+
+/// Pops [n] entries from [sp] (clamped at `0`) and pushes [val].
+local pop_n_push(stk: [I62Range], sp: int, n: int, val: I62Range) -> ([I62Range], int) {
+    sp0 = if sp > n then sp - n else 0;
+    stk_push(stk, sp0, val)
+}
+
+/// Steps abstract stack/local state for numeric conversions, bitmanip, stores, and control flow.
+local step_ctrl_and_misc(st: I62StepState, op: int) -> I62StepState = match ZIR_OP.inv[op] {
+    #i64ExtendI32S -> {
+        (ns, nsp) = pop_n_push(st.stk, st.sp, 1, i62_range_bounded(SAFE_I62[#i32Min], SAFE_I62[#i32Max]));
+        I62StepState(stk: ns, sp: nsp, locs: st.locs)
+    },
+    #i64ExtendI32U -> {
+        (ns, nsp) = pop_n_push(st.stk, st.sp, 1, i62_range_bounded(0, SAFE_I62[#u32Max]));
+        I62StepState(stk: ns, sp: nsp, locs: st.locs)
+    },
+    (#i64Clz | #i64Ctz | #i64Popcnt) -> {
+        (ns, nsp) = pop_n_push(st.stk, st.sp, 1, i62_range_bounded(0, SAFE_I62[#i64Bits]));
+        I62StepState(stk: ns, sp: nsp, locs: st.locs)
+    },
+    #i64Neg -> {
+        (a, sp1) = stk_pop(st.stk, st.sp);
+        r = if a.known && in_safe_i62(a.lo, a.hi) { i62_range_bounded(0 - a.hi, 0 - a.lo) } else {
+            i62_range_unknown()
+        };
+        (ns, nsp) = stk_push(st.stk, sp1, r);
+        I62StepState(stk: ns, sp: nsp, locs: st.locs)
+    },
+    #i64ShrU -> {
+        (b, sp1) = stk_pop(st.stk, st.sp);
+        (a, sp2) = stk_pop(st.stk, sp1);
+        r = if a.known && a.lo >= 0 && b.known && b.lo >= 0 && b.hi <= SAFE_I62[#maxShr] {
+            i62_range_bounded(shr_pos(a.lo, b.hi), shr_pos(a.hi, b.lo))
+        } else { i62_range_unknown() };
+        (ns, nsp) = stk_push(st.stk, sp2, r);
+        I62StepState(stk: ns, sp: nsp, locs: st.locs)
+    },
+    (#loop | #else | #end) -> I62StepState(stk: st.stk, sp: 0, locs: invalidate_ranges(st.locs)),
+    (#br | #return | #call | #returnCall | #callIndirect) -> I62StepState(stk: st.stk, sp: 0, locs: st.locs),
+    #block -> st,
+    (#i64Store | #i32Store | #i32Store8 | #f64Store | #gcStructSet) -> {
+        sp1 = if st.sp > 2 then st.sp - 2 else 0;
+        I62StepState(stk: st.stk, sp: sp1, locs: st.locs)
+    },
+    #gcArraySet -> {
+        sp1 = if st.sp > 3 then st.sp - 3 else 0;
+        I62StepState(stk: st.stk, sp: sp1, locs: st.locs)
+    },
+    _ -> {
+        pop_cnt = if op is int[13..=14, 22..=38, 43..=46, 48..=50, 80, 84..=85, 95..=96] { 2 } else { 1 };
+        (ns, nsp) = pop_n_push(st.stk, st.sp, pop_cnt, i62_range_unknown());
+        I62StepState(stk: ns, sp: nsp, locs: st.locs)
+    },
+};
+
+/// Steps abstract stack and local ranges for constants, locals, `select`, or delegates to
+/// `step_ctrl_and_misc`.
+local step_other_op(st: I62StepState, op: int, a0: int) -> I62StepState = match ZIR_OP.inv[op] {
+    #i64Const -> {
+        (ns, nsp) = stk_push(st.stk, st.sp, i62_range_const(a0));
+        I62StepState(stk: ns, sp: nsp, locs: st.locs)
+    },
+    (#i32Const | #f64Const | #f64CanonNan) -> {
+        (ns, nsp) = stk_push(st.stk, st.sp, i62_range_unknown());
+        I62StepState(stk: ns, sp: nsp, locs: st.locs)
+    },
+    #localGet -> {
+        (ns, nsp) = stk_push(st.stk, st.sp, get_range(st.locs, a0));
+        I62StepState(stk: ns, sp: nsp, locs: st.locs)
+    },
+    #localSet -> {
+        (v, sp1) = stk_pop(st.stk, st.sp);
+        I62StepState(stk: st.stk, sp: sp1, locs: set_range(st.locs, a0, v))
+    },
+    #localTee -> {
+        v = if st.sp > 0 then get_range(st.stk, st.sp - 1) else i62_range_unknown();
+        I62StepState(stk: st.stk, sp: st.sp, locs: set_range(st.locs, a0, v))
+    },
+    (#drop | #if | #brIf | #brTable) -> {
+        (_, sp1) = stk_pop(st.stk, st.sp);
+        I62StepState(stk: st.stk, sp: sp1, locs: st.locs)
+    },
+    #select -> {
+        (_, sp1) = stk_pop(st.stk, st.sp);
+        (v2, sp2) = stk_pop(st.stk, sp1);
+        (v1, sp3) = stk_pop(st.stk, sp2);
+        (ns, nsp) = stk_push(st.stk, sp3, i62_range_join(v1, v2));
+        I62StepState(stk: ns, sp: nsp, locs: st.locs)
+    },
+    _ -> step_ctrl_and_misc(st, op),
+};
+
+/// Runs the `$O(N)` `safe_i62` checked-int stripping pass on one [ZirFunc].
+///
+/// Proven `safe_i62` checked operations in `{i64Add, i64Sub, i64Mul, i64And, i64Or, i64Xor, i64Shl, i64ShrS}`
+/// have their `arg1` mode rewritten from `ZIR_INT_MODE[#checked]` to `ZIR_INT_MODE[#unchecked]`. When
+/// [is_cryptosafe] is `true`, [f] is returned verbatim without inspection or modification.
+///
+/// ## Params
+/// - [f]: Input Low-ZIR function.
+/// - [param_ranges]: Optional caller-supplied `safe_i62` intervals for parameters `0..param_ranges.len`.
+/// - [is_cryptosafe]: `true` when the enclosing module/function is `@cryptosafe`.
+///
+/// ## Returns
+/// [WasmI62FuncResult] containing the rewritten (or untouched) [ZirFunc] and exact [WasmI62Stats].
+optimize_zir_func_i62(
+    f: ZirFunc,
+    param_ranges: [I62Range],
+    is_cryptosafe: bool,
+) -> WasmI62FuncResult = if is_cryptosafe { WasmI62FuncResult(func: f, stats: empty_i62_stats(true)) } else {
+    n = f.ops.len;
+    init_locs = init_local_ranges(f.param_types, f.local_types, param_ranges);
+    res = loop i {
+        initial .st = I62StepState(stk: [], sp: 0, locs: init_locs);
+        initial .new_a1: [int] = [];
+        initial .stats = empty_i62_stats(false);
+        while i < n;
+        op = get_byte(f.ops, i, -1);
+        a0 = get_byte(f.arg0, i, 0);
+        a1 = get_byte(f.arg1, i, 0);
+        match zir_op_to_i62_op(op) {
+            #notI62Op -> {
+                st' = step_other_op(st, op, a0);
+                new_a1' = new_a1.push(a1);
+                if zir_op_is_checked_int(op, a1) {
+                    stats' = stats with { kept_checked = stats.kept_checked + 1 };
+                };
+            },
+            (wop is WasmI62Op) -> {
+                (b, sp1) = stk_pop(st.stk, st.sp);
+                (a, sp2) = stk_pop(st.stk, sp1);
+                r = prove_i62_binop(wop, a, b);
+                (ns, nsp) = stk_push(st.stk, sp2, r);
+                st' = I62StepState(stk: ns, sp: nsp, locs: st.locs);
+                if a1 == ZIR_INT_MODE[#checked] {
+                    if r.known {
+                        new_a1' = new_a1.push(ZIR_INT_MODE[#unchecked]);
+                        stats' = bump_stripped(stats, wop);
+                    } else {
+                        new_a1' = new_a1.push(a1);
+                        stats' = stats with { kept_checked = stats.kept_checked + 1 };
+                    };
+                } else {
+                    new_a1' = new_a1.push(a1);
+                };
+            },
+        };
+    };
+    WasmI62FuncResult(func: f with { arg1 = res.new_a1 }, stats: res.stats)
+};
+
+/// Runs the `safe_i62` inline arithmetic pass across every function in [m].
+///
+/// Skips `@cryptosafe` modules verbatim (`m.is_cryptosafe == true`, zero rewrites).
+///
+/// ## Params
+/// - [m]: Input Low-ZIR module.
+/// - [fn_param_ranges]: Per-function parameter interval facts parallel to `m.funcs` (empty entries default to
+///   unknown).
+///
+/// ## Returns
+/// [WasmI62ModResult] containing the optimized [ZirModule] and aggregated [WasmI62Stats].
+optimize_zir_module_i62(
+    m: ZirModule,
+    fn_param_ranges: [[I62Range]],
+) -> WasmI62ModResult = if m.is_cryptosafe {
+    WasmI62ModResult(module: m, stats: empty_i62_stats(true))
+} else {
+    nf = m.funcs.len;
+    acc = loop i {
+        initial .out: [ZirFunc] = [];
+        initial .stats = empty_i62_stats(false);
+        while i < nf;
+        f = m.funcs[i];
+        pr: [I62Range] = if i < fn_param_ranges.len then fn_param_ranges[i] else [];
+        r = optimize_zir_func_i62(f, pr, false);
+        out' = out.push(r.func);
+        stats' = merge_i62_stats(stats, r.stats);
+    };
+    WasmI62ModResult(module: m with { funcs = acc.out }, stats: acc.stats)
+};
+
+/// Optimizes [m] via `optimize_zir_module_i62` and lowers it to core WebAssembly binary bytes.
+///
+/// When all checked-int ops in [m] are proven `safe_i62`, `lower_zir_module` emits direct `i64.*` opcodes
+/// with ZERO `s1_int_*_slow` imports, ZERO `g_s1_bigint_active` global, and ZERO scratch locals.
+///
+/// ## Params
+/// - [m]: Input Low-ZIR module.
+/// - [fn_param_ranges]: Per-function parameter interval facts parallel to `m.funcs`.
+///
+/// ## Returns
+/// `(wasm_bytes, opt_result)` on success, or a fail-closed [LowerErr] atom.
+lower_zir_module_i62_inline(m: ZirModule, fn_param_ranges: [[I62Range]]) -> ([int], WasmI62ModResult)
+    | LowerErr {
+    opt = optimize_zir_module_i62(m, fn_param_ranges);
+    match lower_zir_module(opt.module) { (e is LowerErr) -> e, wasm -> (wasm, opt) }
+}
+
+/// Re-export helper: appends the direct Wasm `i64.*` opcode byte for proven `safe_i62` [op] onto [buf].
+emit_i62_inline_op(buf: [int], op: WasmI62Op) -> [int] = emit_wasm_i62_direct_op(buf, op);

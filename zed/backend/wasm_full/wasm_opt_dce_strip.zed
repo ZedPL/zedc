@@ -1,0 +1,459 @@
+//! Whole-module WebAssembly call-graph reachability tree-shaking pass (`PortCaps = []`).
+//!
+//! Computes exact transitive function reachability from all module roots (Exported functions, Start function,
+//! active Element table entries, and Global `ref.func` initializers), strips all unreferenced defined
+//! functions and unused imported functions, densely remaps remaining function indices across Import,
+//! Function, Global, Export, Start, Element, and Code sections, skips `@cryptosafe` modules verbatim, and
+//! post-validates every emitted binary via [validate_core_module].
+
+import consts.{WASM_EXT, WASM_LIMITS, WASM_SEC};
+import leb128.{append_bytes, get_byte, push_uleb_unchecked, set_byte};
+import sections.{
+    ModuleValidation,
+    emit_code_section,
+    emit_export_section,
+    emit_function_section,
+    emit_global_section,
+    emit_import_section,
+    encode_code_body,
+    encode_vec_payload,
+    frame_section,
+    validate_core_module,
+    wasm_core_header,
+};
+import validate_mod_types.{decode_valtype_at, pk_pos, pk_val, read_u32_pk, read_wasm_name};
+import wasm_opt_dce_strip_helpers.{
+    append_slice,
+    build_func_remap,
+    collect_body_callees,
+    collect_element_roots,
+    collect_export_roots,
+    collect_global_roots,
+    count_func_imports,
+    parse_code_spans,
+    parse_func_types,
+    rewrite_body_func_idxs,
+    skip_one_import,
+    walk_const_expr_refs,
+};
+
+/// Fail-closed error atoms returned by whole-module WebAssembly dead-function stripping.
+type WasmDceErr = #wasmDceInvalidModule | #wasmDceDecodeErr | #wasmDcePostValidateFailed;
+
+/// Result of whole-module WebAssembly call-graph reachability tree-shaking with audit metrics.
+struct WasmDceResult {
+    wasm: [int],
+    imports_before: int,
+    imports_after: int,
+    imports_stripped: int,
+    funcs_before: int,
+    funcs_after: int,
+    funcs_stripped: int,
+    bytes_before: int,
+    bytes_after: int,
+    untouched_cryptosafe: bool,
+}
+
+local struct SecSpan { sid: int, raw_start: int, payload_start: int, end: int }
+
+local struct ParsedMod {
+    secs: [SecSpan],
+    imp_fn_cnt: int,
+    def_ty_idxs: [int],
+    body_starts: [int],
+    body_ends: [int],
+    roots: [int],
+}
+
+local DCE_CFG = { #pctScale -> 100 };
+
+/// Updates [pm] with metadata and reachability roots extracted from one section `[s0..e0)`.
+local step_parse_sec(bytes: [int], sid: int, raw: int, s0: int, e0: int, pm: ParsedMod) -> ParsedMod
+    | #wasmDceDecodeErr {
+    p1 = pm with { secs = pm.secs.push(SecSpan(sid:, raw_start: raw, payload_start: s0, end: e0)) };
+    if sid == WASM_SEC[#import] {
+        ic = count_func_imports(bytes, s0, e0);
+        if ic < 0 then #wasmDceDecodeErr else p1 with { imp_fn_cnt = ic }
+    } else if sid == WASM_SEC[#function] {
+        match parse_func_types(bytes, s0, e0) {
+            #wasmDceDecodeErr -> #wasmDceDecodeErr,
+            ft -> p1 with { def_ty_idxs = ft },
+        }
+    } else if sid == WASM_SEC[#global] {
+        match collect_global_roots(bytes, s0, e0, p1.roots) {
+            #wasmDceDecodeErr -> #wasmDceDecodeErr,
+            nr -> p1 with { roots = nr },
+        }
+    } else if sid == WASM_SEC[#export] {
+        match collect_export_roots(bytes, s0, e0, p1.roots) {
+            #wasmDceDecodeErr -> #wasmDceDecodeErr,
+            nr -> p1 with { roots = nr },
+        }
+    } else if sid == WASM_SEC[#start] {
+        spk = read_u32_pk(bytes, s0, e0);
+        if spk < 0 then #wasmDceDecodeErr else p1 with { roots = p1.roots.push(pk_val(spk)) }
+    } else if sid == WASM_SEC[#element] {
+        match collect_element_roots(bytes, s0, e0, p1.roots) {
+            #wasmDceDecodeErr -> #wasmDceDecodeErr,
+            nr -> p1 with { roots = nr },
+        }
+    } else if sid == WASM_SEC[#code] {
+        match parse_code_spans(bytes, s0, e0) {
+            #wasmDceDecodeErr -> #wasmDceDecodeErr,
+            (bs, be) -> p1 with { body_starts = bs, body_ends = be },
+        }
+    } else { p1 }
+}
+
+/// Parses all top-level module sections, function counts, Code spans, and reachability roots.
+local parse_module_for_dce(bytes: [int]) -> ParsedMod | WasmDceErr {
+    init = ParsedMod(secs: [], imp_fn_cnt: 0, def_ty_idxs: [], body_starts: [], body_ends: [], roots: []);
+    n = bytes.len;
+    st = loop {
+        initial pos = WASM_LIMITS[#hdrBytes];
+        initial .pm = init;
+        initial .ok = true;
+        while pos < n && ok;
+        sid = get_byte(bytes, pos, -1);
+        pk = read_u32_pk(bytes, pos + 1, n);
+        if sid < 0 || pk < 0 || pk_pos(pk) + pk_val(pk) > n {
+            ok' = false;
+        } else {
+            s0 = pk_pos(pk);
+            e0 = s0 + pk_val(pk);
+            match step_parse_sec(bytes, sid, pos, s0, e0, pm) {
+                #wasmDceDecodeErr -> {
+                    ok' = false;
+                },
+                npm -> {
+                    pm' = npm;
+                },
+            };
+            pos' = e0;
+        };
+    };
+    if !st.ok || st.pm.def_ty_idxs.len != st.pm.body_starts.len then #wasmDceDecodeErr else st.pm
+}
+
+/// Runs iterative `O(V + E)` worklist BFS from [pm.roots], returning a `0/1` reachability mask over all
+/// `imp_fn_cnt + def_fn_cnt` functions.
+local compute_live_mask(bytes: [int], pm: ParsedMod) -> [int] | WasmDceErr {
+    tot = pm.imp_fn_cnt + pm.def_ty_idxs.len;
+    init_live = loop i {
+        initial .a: [int] = [];
+        while i < tot;
+        a' = a.push(0);
+    }.a;
+    seeded = loop i {
+        initial .lv = init_live;
+        initial .wl: [int] = [];
+        while i < pm.roots.len;
+        r = get_byte(pm.roots, i, -1);
+        if r >= 0 && r < tot && get_byte(lv, r, 1) == 0 {
+            lv' = set_byte(lv, r, 1);
+            wl' = wl.push(r);
+        };
+    };
+    bfs = loop {
+        initial head = 0;
+        initial .lv = seeded.lv;
+        initial .wl = seeded.wl;
+        initial .ok = true;
+        while head < wl.len && ok;
+        fn_idx = get_byte(wl, head, -1);
+        head' = head + 1;
+        if fn_idx >= pm.imp_fn_cnt {
+            def_i = fn_idx - pm.imp_fn_cnt;
+            b0 = get_byte(pm.body_starts, def_i, -1);
+            b1 = get_byte(pm.body_ends, def_i, -1);
+            match collect_body_callees(bytes, b0, b1) {
+                #wasmDceDecodeErr -> {
+                    ok' = false;
+                },
+                callees -> {
+                    upd = loop k {
+                        initial .l2 = lv;
+                        initial .w2 = wl;
+                        while k < callees.len;
+                        c = get_byte(callees, k, -1);
+                        if c >= 0 && c < tot && get_byte(l2, c, 1) == 0 {
+                            l2' = set_byte(l2, c, 1);
+                            w2' = w2.push(c);
+                        };
+                    };
+                    lv' = upd.l2;
+                    wl' = upd.w2;
+                },
+            };
+        };
+    };
+    if bfs.ok then bfs.lv else #wasmDceDecodeErr
+}
+
+/// Rebuilds Import section keeping all non-function imports and live imported functions.
+local rebuild_import_sec(bytes: [int], start: int, end: int, live: [int]) -> [int] | #wasmDceDecodeErr {
+    pk = read_u32_pk(bytes, start, end);
+    if pk < 0 { #wasmDceDecodeErr } else {
+        cnt = pk_val(pk);
+        st = loop i {
+            initial cur = pk_pos(pk);
+            initial fn_i = 0;
+            initial .kept = 0;
+            initial .out: [int] = [];
+            initial .ok = true;
+            while i < cnt && ok;
+            (kind, np) = skip_one_import(bytes, cur, end);
+            keep = np >= 0 && (kind != WASM_EXT[#func] || get_byte(live, fn_i, 0) != 0);
+            ok' = np >= 0;
+            fn_i' = if np >= 0 && kind == WASM_EXT[#func] then fn_i + 1 else fn_i;
+            out' = if keep then append_slice(out, bytes, cur, np) else out;
+            kept' = if keep then kept + 1 else kept;
+            cur' = if np >= 0 then np else cur;
+        };
+        if !st.ok then #wasmDceDecodeErr else emit_import_section(st.kept, st.out)
+    }
+}
+
+/// Rebuilds Function section keeping type indices of live defined functions only.
+local rebuild_func_sec(def_ty_idxs: [int], live: [int], imp_fn_cnt: int) -> [int] {
+    kept = loop f {
+        initial .out: [int] = [];
+        while f < def_ty_idxs.len;
+        out' = if get_byte(live, imp_fn_cnt + f, 0) != 0 then out.push(get_byte(def_ty_idxs, f, 0)) else out;
+    }.out;
+    if kept.len == 0 then [] else emit_function_section(kept)
+}
+
+/// Rebuilds Global section rewriting any `ref.func` immediates in global initializers.
+local rebuild_global_sec(bytes: [int], start: int, end: int, remap: [int]) -> [int] | #wasmDceDecodeErr {
+    pk = read_u32_pk(bytes, start, end);
+    if pk < 0 { #wasmDceDecodeErr } else {
+        cnt = pk_val(pk);
+        st = loop i {
+            initial cur = pk_pos(pk);
+            initial .out: [int] = [];
+            initial .ok = true;
+            while i < cnt && ok;
+            (_, pg) = decode_valtype_at(bytes, cur, end, false);
+            (rw, np) = if pg >= 0 && pg + 1 < end then walk_const_expr_refs(
+                bytes,
+                pg + 1,
+                end,
+                remap,
+                true,
+            ) else ([], -1);
+            ok' = np >= 0;
+            out' = if np >= 0 then append_bytes(append_slice(out, bytes, cur, pg + 1), rw) else out;
+            cur' = if np >= 0 then np else cur;
+        };
+        if !st.ok then #wasmDceDecodeErr else emit_global_section(cnt, st.out)
+    }
+}
+
+/// Rebuilds Export section remapping exported function indices via [remap].
+local rebuild_export_sec(bytes: [int], start: int, end: int, remap: [int]) -> [int] | #wasmDceDecodeErr {
+    pk = read_u32_pk(bytes, start, end);
+    if pk < 0 { #wasmDceDecodeErr } else {
+        cnt = pk_val(pk);
+        st = loop i {
+            initial cur = pk_pos(pk);
+            initial .out: [int] = [];
+            initial .ok = true;
+            while i < cnt && ok;
+            (_, _, p1) = read_wasm_name(bytes, cur, end);
+            kind = if p1 >= 0 && p1 < end then get_byte(bytes, p1, -1) else -1;
+            ipk = if kind >= 0 then read_u32_pk(bytes, p1 + 1, end) else -1;
+            ni = if ipk >= 0 && kind == WASM_EXT[#func] then get_byte(remap, pk_val(ipk), -1) else 0;
+            ok' = ipk >= 0 && ni >= 0;
+            out' = if ipk < 0 || ni < 0 { out } else if kind == WASM_EXT[#func] {
+                push_uleb_unchecked(append_slice(out, bytes, cur, p1 + 1), ni)
+            } else { append_slice(out, bytes, cur, pk_pos(ipk)) };
+            cur' = if ipk >= 0 then pk_pos(ipk) else cur;
+        };
+        if !st.ok then #wasmDceDecodeErr else emit_export_section(cnt, st.out)
+    }
+}
+
+/// Rebuilds Element section remapping every active table function index via [remap].
+local rebuild_element_sec(bytes: [int], start: int, end: int, remap: [int]) -> [int] | #wasmDceDecodeErr {
+    pk = read_u32_pk(bytes, start, end);
+    if pk < 0 { #wasmDceDecodeErr } else {
+        cnt = pk_val(pk);
+        st = loop i {
+            initial cur = pk_pos(pk);
+            initial .out: [int] = [];
+            initial .ok = true;
+            while i < cnt && ok;
+            flg = if cur < end then get_byte(bytes, cur, -1) else -1;
+            (rw_off, p1) = if flg == 0 then walk_const_expr_refs(bytes, cur + 1, end, remap, true) else (
+                [],
+                -1,
+            );
+            fpk = if p1 >= 0 then read_u32_pk(bytes, p1, end) else -1;
+            if fpk < 0 {
+                ok' = false;
+            } else {
+                fc = pk_val(fpk);
+                hdr = push_uleb_unchecked(append_bytes(out.push(0), rw_off), fc);
+                fs = loop k {
+                    initial .p = pk_pos(fpk);
+                    initial .fo = hdr;
+                    initial .fok = true;
+                    while k < fc && fok;
+                    ipk = read_u32_pk(bytes, p, end);
+                    ni = if ipk >= 0 then get_byte(remap, pk_val(ipk), -1) else -1;
+                    fok' = ipk >= 0 && ni >= 0;
+                    fo' = if ipk >= 0 && ni >= 0 then push_uleb_unchecked(fo, ni) else fo;
+                    p' = if ipk >= 0 then pk_pos(ipk) else p;
+                };
+                ok' = fs.fok;
+                out' = fs.fo;
+                cur' = fs.p;
+            };
+        };
+        if !st.ok { #wasmDceDecodeErr } else {
+            match frame_section(WASM_SEC[#element], encode_vec_payload(cnt, st.out)) {
+                #wasmSectionBounds -> #wasmDceDecodeErr,
+                framed -> framed,
+            }
+        }
+    }
+}
+
+/// Rebuilds Code section emitting only live defined function bodies with remapped call targets.
+local rebuild_code_sec(bytes: [int], pm: ParsedMod, live: [int], remap: [int]) -> [int] | #wasmDceDecodeErr {
+    st = loop f {
+        initial .kept = 0;
+        initial .out: [int] = [];
+        initial .ok = true;
+        while f < pm.body_starts.len && ok;
+        if get_byte(live, pm.imp_fn_cnt + f, 0) != 0 {
+            b0 = get_byte(pm.body_starts, f, 0);
+            b1 = get_byte(pm.body_ends, f, 0);
+            match rewrite_body_func_idxs(bytes, b0, b1, remap) {
+                #wasmDceDecodeErr -> {
+                    ok' = false;
+                },
+                rw -> {
+                    out' = append_bytes(out, encode_code_body(rw));
+                    kept' = kept + 1;
+                },
+            };
+        };
+    };
+    if !st.ok { #wasmDceDecodeErr } else if st.kept == 0 { [] } else { emit_code_section(st.kept, st.out) }
+}
+
+/// Rebuilds one section [sp] using reachability mask [live] and dense index map [remap].
+local rebuild_one_sec(bytes: [int], sp: SecSpan, pm: ParsedMod, live: [int], remap: [int]) -> [int]
+    | #wasmDceDecodeErr = if sp.sid == WASM_SEC[#import] {
+    rebuild_import_sec(bytes, sp.payload_start, sp.end, live)
+} else if sp.sid == WASM_SEC[#function] {
+    rebuild_func_sec(pm.def_ty_idxs, live, pm.imp_fn_cnt)
+} else if sp.sid == WASM_SEC[#global] {
+    rebuild_global_sec(bytes, sp.payload_start, sp.end, remap)
+} else if sp.sid == WASM_SEC[#export] {
+    rebuild_export_sec(bytes, sp.payload_start, sp.end, remap)
+} else if sp.sid == WASM_SEC[#start] {
+    spk = read_u32_pk(bytes, sp.payload_start, sp.end);
+    ni = if spk >= 0 then get_byte(remap, pk_val(spk), -1) else -1;
+    if ni < 0 { #wasmDceDecodeErr } else {
+        match frame_section(WASM_SEC[#start], push_uleb_unchecked([], ni)) {
+            #wasmSectionBounds -> #wasmDceDecodeErr,
+            framed -> framed,
+        }
+    }
+} else if sp.sid == WASM_SEC[#element] {
+    rebuild_element_sec(bytes, sp.payload_start, sp.end, remap)
+} else if sp.sid == WASM_SEC[#code] { rebuild_code_sec(bytes, pm, live, remap) } else {
+    append_slice([], bytes, sp.raw_start, sp.end)
+};
+
+/// Rebuilds all sections of parsed module [pm] and post-validates the resulting binary.
+local rebuild_and_validate(bytes: [int], pm: ParsedMod, live: [int]) -> WasmDceResult | WasmDceErr {
+    (remap, live_imp, live_def) = build_func_remap(live, pm.imp_fn_cnt);
+    rebuilt = loop i {
+        initial .out = wasm_core_header();
+        initial .ok = true;
+        while i < pm.secs.len && ok;
+        match rebuild_one_sec(bytes, pm.secs[i], pm, live, remap) {
+            #wasmDceDecodeErr -> {
+                ok' = false;
+            },
+            sec_bytes -> {
+                out' = append_bytes(out, sec_bytes);
+            },
+        };
+    };
+    if !rebuilt.ok { #wasmDceDecodeErr } else {
+        match validate_core_module(rebuilt.out) {
+            (post_mv is ModuleValidation) -> if post_mv.func_count != live_def {
+                #wasmDcePostValidateFailed
+            } else {
+                WasmDceResult(
+                    wasm: rebuilt.out,
+                    imports_before: pm.imp_fn_cnt,
+                    imports_after: live_imp,
+                    imports_stripped: pm.imp_fn_cnt - live_imp,
+                    funcs_before: pm.def_ty_idxs.len,
+                    funcs_after: live_def,
+                    funcs_stripped: pm.def_ty_idxs.len - live_def,
+                    bytes_before: bytes.len,
+                    bytes_after: rebuilt.out.len,
+                    untouched_cryptosafe: false,
+                )
+            },
+            _ -> #wasmDcePostValidateFailed,
+        }
+    }
+}
+
+/// Computes integer percentage binary size reduction (`0..=100`) achieved by [res].
+wasm_dce_reduction_pct(res: WasmDceResult) -> int = if res.bytes_before <= 0 { 0 } else {
+    (res.bytes_before - res.bytes_after) * DCE_CFG[#pctScale] div res.bytes_before
+};
+
+/// Computes the `0/1` call-graph reachability mask for every function (imports followed by defined functions)
+/// in validated WebAssembly module [bytes].
+compute_wasm_reachable_funcs(bytes: [int]) -> [int] | WasmDceErr = match validate_core_module(bytes) {
+    (mv is ModuleValidation) -> if mv.section_count < 0 { #wasmDceInvalidModule } else {
+        match parse_module_for_dce(bytes) {
+            (pm is ParsedMod) -> compute_live_mask(bytes, pm),
+            (e is WasmDceErr) -> e,
+        }
+    },
+    _ -> #wasmDceInvalidModule,
+};
+
+/// Strips all unreachable runtime helper functions and unreferenced function imports from core WebAssembly
+/// module [bytes], remapping all function indices and post-validating the emitted binary.
+///
+/// When [is_cryptosafe] is `true`, skips optimization and returns [bytes] verbatim.
+strip_unreachable_wasm_funcs(bytes: [int], is_cryptosafe: bool) -> WasmDceResult
+    | WasmDceErr = if is_cryptosafe {
+    WasmDceResult(
+        wasm: bytes,
+        imports_before: 0,
+        imports_after: 0,
+        imports_stripped: 0,
+        funcs_before: 0,
+        funcs_after: 0,
+        funcs_stripped: 0,
+        bytes_before: bytes.len,
+        bytes_after: bytes.len,
+        untouched_cryptosafe: true,
+    )
+} else {
+    match validate_core_module(bytes) {
+        (mv is ModuleValidation) -> if mv.section_count < 0 { #wasmDceInvalidModule } else {
+            match parse_module_for_dce(bytes) {
+                (pm is ParsedMod) -> match compute_live_mask(bytes, pm) {
+                    (live is [int]) -> rebuild_and_validate(bytes, pm, live),
+                    (e is WasmDceErr) -> e,
+                },
+                (e is WasmDceErr) -> e,
+            }
+        },
+        _ -> #wasmDceInvalidModule,
+    }
+};

@@ -1,0 +1,477 @@
+//! Exact AArch64 `CBZ`/`CBNZ`, `TBZ`/`TBNZ`, `TST` bit-mask, `MVN`, and `CSEL`/`CSINC`/`CSINV` bitfield
+//! codecs, `NZCV` liveness predicates, branch remapping, and Low-ZIR helpers (`PortCaps = []`).
+
+import branch_relax.{enc_tbz_word};
+import consts.{A64_COND, A64_ENC, A64_OP, A64_REG};
+import decode.{decode_word};
+import decode_mem_ctrl.{POS, W, b1, b2, r5, sb, ub};
+import encode.{encode_inst};
+import encode_clever.{a64_op_is_ccmp};
+import encode_ext.{bf, in_signed, ok_r, ok_r30};
+import ir.{IrFunc};
+import ir_consts.{IR_OP, VTY, ir_op_is_checked_int};
+import isa_tiers.{fill_i, gi, set_i};
+
+/// Conditional-select family tags (`-1..=3`, bijective).
+OPT_CSEL_KIND = { #none <-> -1, #csel <-> 0, #csinc <-> 1, #csinv <-> 2, #csneg <-> 3 };
+
+/// Architectural bitfield positions, tags, and ranges for branch/CSEL encoding and decoding.
+local BR_CODEC = {
+    #none -> -1,
+    #zero -> 0,
+    #one -> 1,
+    #two -> 2,
+    #three -> 3,
+    #logic_grp -> 10,
+    #csel_grp -> 212,
+    #log_imm_fixed -> 36,
+    #ands_opc -> 3,
+    #tbz_top6 -> 27,
+    #tbz_b5_mul -> 32,
+    #imm14_bits -> 14,
+    #imm19_bits -> 19,
+    #imm26_bits -> 26,
+    #bit_max -> 63,
+    #bit_width -> 64,
+    #cond_inv_bit -> 1,
+    #max_arm_ops -> 2,
+    #bit63_signed -> -9223372036854775808,
+};
+
+/// Inverts an architectural AArch64 condition code (`cond ^ 1`) for `cond in 0..=13`.
+arm64_invert_cond(cond: int) -> int = if cond >= 0 && cond <= A64_COND[#max_invertible] {
+    bitXor(cond, BR_CODEC[#cond_inv_bit])
+} else { BR_CODEC[#none] };
+
+/// Encodes a 64-bit conditional select family word (`sf=1, op, S=0, 11010100, rm, cond, o2, rn, rd`).
+local enc_csel_raw(op_bit: int, o2: int, rd: int, rn: int, rm: int, cond: int) -> int {
+    if !ok_r(rd) || !ok_r(rn) || !ok_r(rm) || cond < 0 || cond > A64_COND[#max_invertible] {
+        BR_CODEC[#none]
+    } else {
+        bitOr(
+            bf(BR_CODEC[#one], POS[#p31], W[#b1]),
+            bitOr(
+                bf(op_bit, POS[#p30], W[#b1]),
+                bitOr(
+                    bf(BR_CODEC[#csel_grp], POS[#p21], W[#b8]),
+                    bitOr(
+                        bf(rm, POS[#p16], W[#b5]),
+                        bitOr(
+                            bf(cond, POS[#p12], W[#b4]),
+                            bitOr(
+                                bf(o2, POS[#p10], W[#b2]),
+                                bitOr(bf(rn, POS[#p5], W[#b5]), bf(rd, POS[#p0], W[#b5])),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        )
+    }
+}
+
+/// Encodes 64-bit `CSEL Xd, Xn, Xm, cond` allowing `XZR (31)` on any register operand.
+arm64_encode_csel_zr(rd: int, rn: int, rm: int, cond: int) -> int = enc_csel_raw(0, 0, rd, rn, rm, cond);
+
+/// Encodes 64-bit `CSINC Xd, Xn, Xm, cond` (`cond ? Xn : Xm + 1`) allowing `XZR (31)`.
+arm64_encode_csinc_zr(rd: int, rn: int, rm: int, cond: int) -> int = enc_csel_raw(0, 1, rd, rn, rm, cond);
+
+/// Encodes 64-bit `CSINV Xd, Xn, Xm, cond` (`cond ? Xn : ~Xm`) allowing `XZR (31)`.
+arm64_encode_csinv(rd: int, rn: int, rm: int, cond: int) -> int = enc_csel_raw(1, 0, rd, rn, rm, cond);
+
+/// Encodes 64-bit `MVN Xd, Xm` (`ORN Xd, XZR, Xm`) for `rd, rm <= 30`.
+arm64_encode_mvn(rd: int, rm: int) -> int = if !ok_r30(rd) || !ok_r30(rm) { BR_CODEC[#none] } else {
+    bitOr(
+        bf(BR_CODEC[#one], POS[#p31], W[#b1]),
+        bitOr(
+            bf(BR_CODEC[#one], POS[#p29], W[#b2]),
+            bitOr(
+                bf(BR_CODEC[#logic_grp], POS[#p24], W[#b5]),
+                bitOr(
+                    bf(BR_CODEC[#one], POS[#p21], W[#b1]),
+                    bitOr(
+                        bf(rm, POS[#p16], W[#b5]),
+                        bitOr(bf(A64_REG[#zr], POS[#p5], W[#b5]), bf(rd, POS[#p0], W[#b5])),
+                    ),
+                ),
+            ),
+        ),
+    )
+};
+
+/// Decodes a 64-bit `CSEL`/`CSINC`/`CSINV`/`CSNEG` word into `(kind, rd, rn, rm, cond)`.
+arm64_decode_csel_family(w: int) -> (int, int, int, int, int) {
+    if w < 0 || w > A64_ENC[#u32_max] { (OPT_CSEL_KIND[#none], 0, 0, 0, 0) } else {
+        sf = b1(w, POS[#p31]);
+        s_bit = b1(w, POS[#p29]);
+        grp = ub(w, POS[#p21], W[#b8]);
+        cond = ub(w, POS[#p12], W[#b4]);
+        o2 = b2(w, POS[#p10]);
+        if sf != 1 || s_bit != 0 || grp != BR_CODEC[#csel_grp] || cond > A64_COND[#max_invertible] || o2 > 1 {
+            (OPT_CSEL_KIND[#none], 0, 0, 0, 0)
+        } else {
+            op_b = b1(w, POS[#p30]);
+            kind = if op_b == 0 && o2 == 0 { OPT_CSEL_KIND[#csel] } else if op_b == 0 && o2 == 1 {
+                OPT_CSEL_KIND[#csinc]
+            } else if op_b == 1 && o2 == 0 { OPT_CSEL_KIND[#csinv] } else { OPT_CSEL_KIND[#csneg] };
+            (kind, r5(w, POS[#p0]), r5(w, POS[#p5]), r5(w, POS[#p16]), cond)
+        }
+    }
+}
+
+/// Encodes 64-bit `TST Xn, #(1 << bit)` (`ANDS XZR, Xn, #(1 << bit)`) for `rn <= 30`, `bit in 0..=63`.
+arm64_encode_tst_bit_imm(rn: int, bit: int) -> int {
+    if !ok_r30(rn) || bit < 0 || bit > BR_CODEC[#bit_max] { BR_CODEC[#none] } else {
+        immr = if bit == 0 then 0 else BR_CODEC[#bit_width] - bit;
+        bitOr(
+            bf(BR_CODEC[#one], POS[#p31], W[#b1]),
+            bitOr(
+                bf(BR_CODEC[#ands_opc], POS[#p29], W[#b2]),
+                bitOr(
+                    bf(BR_CODEC[#log_imm_fixed], POS[#p23], W[#b6]),
+                    bitOr(
+                        bf(BR_CODEC[#one], POS[#p22], W[#b1]),
+                        bitOr(
+                            bf(immr, POS[#p16], W[#b6]),
+                            bitOr(bf(rn, POS[#p5], W[#b5]), bf(A64_REG[#zr], POS[#p0], W[#b5])),
+                        ),
+                    ),
+                ),
+            ),
+        )
+    }
+}
+
+/// Decodes 64-bit `TST Xn, #(1 << bit)` (`ANDS XZR, Xn, #single_bit`) into `(ok, rn, bit)`.
+arm64_decode_tst_bit_imm(w: int) -> (bool, int, int) {
+    if w < 0 || w > A64_ENC[#u32_max] { (false, 0, 0) } else {
+        rd = r5(w, POS[#p0]);
+        rn = r5(w, POS[#p5]);
+        if b1(w, POS[#p31]) == 1
+            && b2(w, POS[#p29]) == BR_CODEC[#ands_opc]
+            && ub(w, POS[#p23], W[#b6]) == BR_CODEC[#log_imm_fixed]
+            && b1(w, POS[#p22]) == 1
+            && ub(w, POS[#p10], W[#b6]) == 0
+            && rd == A64_REG[#zr]
+            && ok_r30(rn) {
+            immr = ub(w, POS[#p16], W[#b6]);
+            (true, rn, if immr == 0 then 0 else BR_CODEC[#bit_width] - immr)
+        } else { (false, 0, 0) }
+    }
+}
+
+/// Decodes 64-bit `TBZ`/`TBNZ Rt, #bit, disp` into `(ok, is_nz, reg, bit, disp_bytes)`.
+arm64_decode_tbz_word(w: int) -> (bool, bool, int, int, int) {
+    if w < 0 || w > A64_ENC[#u32_max] || ub(w, POS[#p25], W[#b6]) != BR_CODEC[#tbz_top6] {
+        (false, false, 0, 0, 0)
+    } else {
+        b5 = b1(w, POS[#p31]);
+        is_nz = b1(w, POS[#p24]) == BR_CODEC[#one];
+        b40 = ub(w, POS[#p19], W[#b5]);
+        disp = sb(w, POS[#p5], BR_CODEC[#imm14_bits]) * A64_ENC[#insn_bytes];
+        (true, is_nz, r5(w, POS[#p0]), b5 * BR_CODEC[#tbz_b5_mul] + b40, disp)
+    }
+}
+
+/// Returns bit index `0..=63` iff [mask] is an exact single-bit power of two, else `-1`.
+arm64_single_bit_index(mask: int) -> int {
+    if mask == BR_CODEC[#bit63_signed] || mask == shl(1, BR_CODEC[#bit_max]) {
+        BR_CODEC[#bit_max]
+    } else if mask <= 0 { BR_CODEC[#none] } else {
+        loop b {
+            initial .found = BR_CODEC[#none];
+            while b < BR_CODEC[#bit_max] && found < 0;
+            if mask == shl(1, b) {
+                found' = b;
+            };
+        }.found
+    }
+}
+
+/// Returns `true` iff [w] reads `NZCV` condition flags (or is unrecognized, fail-closed).
+arm64_word_reads_nzcv(w: int) -> bool {
+    (ck, _, _, _, _) = arm64_decode_csel_family(w);
+    if ck != OPT_CSEL_KIND[#none] { true } else {
+        (is_tbz, _, _, _, _) = arm64_decode_tbz_word(w);
+        (is_tst, _, _) = arm64_decode_tst_bit_imm(w);
+        if is_tbz || is_tst { false } else {
+            inst = decode_word(w);
+            if inst.op < 0 { true } else {
+                inst.op == A64_OP[#b_cond]
+                    || inst.op == A64_OP[#csel]
+                    || inst.op == A64_OP[#cset]
+                    || inst.op == A64_OP[#csinc]
+                    || inst.op == A64_OP[#csneg]
+                    || a64_op_is_ccmp(inst.op)
+            }
+        }
+    }
+}
+
+/// Returns the target word index iff [w] is a PC-relative branch, else `-1`.
+arm64_word_branch_target_idx(w: int, idx: int) -> int {
+    (is_tbz, _, _, _, tbz_disp) = arm64_decode_tbz_word(w);
+    if is_tbz { idx + tbz_disp div A64_ENC[#insn_bytes] } else {
+        inst = decode_word(w);
+        op = inst.op;
+        if op == A64_OP[#b]
+            || op == A64_OP[#bl]
+            || op == A64_OP[#b_cond]
+            || op == A64_OP[#cbz]
+            || op == A64_OP[#cbnz] { idx + inst.imm div A64_ENC[#insn_bytes] } else { BR_CODEC[#none] }
+    }
+}
+
+/// Counts incoming PC-relative branch targets per word index in [words] (`O(N)`).
+arm64_count_branch_targets(words: [int]) -> [int] = loop i {
+    initial .cnt = fill_i(words.len, 0);
+    while i < words.len;
+    tgt = arm64_word_branch_target_idx(gi(words, i, 0), i);
+    if tgt >= 0 && tgt < words.len {
+        cnt' = set_i(cnt, tgt, gi(cnt, tgt, 0) + 1);
+    };
+}.cnt;
+
+/// Re-encodes any PC-relative branch word [w] with new byte displacement [disp], or `-1` on overflow.
+arm64_reencode_branch(w: int, disp: int) -> int {
+    (is_tbz, is_nz, reg, bit, _) = arm64_decode_tbz_word(w);
+    if is_tbz { enc_tbz_word(is_nz, reg, bit, disp) } else {
+        inst = decode_word(w);
+        op = inst.op;
+        if op == A64_OP[#b] || op == A64_OP[#bl] {
+            if disp mod A64_ENC[#insn_bytes] != 0
+                || !in_signed(disp div A64_ENC[#insn_bytes], BR_CODEC[#imm26_bits]) { BR_CODEC[#none] } else {
+                encode_inst(inst with { imm = disp })
+            }
+        } else if op == A64_OP[#b_cond] || op == A64_OP[#cbz] || op == A64_OP[#cbnz] {
+            if disp mod A64_ENC[#insn_bytes] != 0
+                || !in_signed(disp div A64_ENC[#insn_bytes], BR_CODEC[#imm19_bits]) { BR_CODEC[#none] } else {
+                encode_inst(inst with { imm = disp })
+            }
+        } else { w }
+    }
+}
+
+/// Remaps every PC-relative branch in [out_words] from original indices via [old_to_new]; fails closed on
+/// OOB.
+arm64_remap_branches(out_words: [int], out_orig_idx: [int], out_orig_tgt: [int], old_to_new: [int]) -> (
+    [int],
+    bool,
+) {
+    res = loop i {
+        initial .ws = out_words;
+        initial .ok = true;
+        while i < ws.len && ok;
+        otgt = gi(out_orig_tgt, i, BR_CODEC[#none]);
+        if otgt >= 0 {
+            if otgt > old_to_new.len {
+                ok' = false;
+            } else {
+                ntgt = if otgt == old_to_new.len then ws.len else gi(old_to_new, otgt, BR_CODEC[#none]);
+                disp = (ntgt - i) * A64_ENC[#insn_bytes];
+                rew = if ntgt < 0 then BR_CODEC[#none] else arm64_reencode_branch(gi(ws, i, 0), disp);
+                if rew < 0 {
+                    ok' = false;
+                } else {
+                    ws' = set_i(ws, i, rew);
+                };
+            };
+        } else if gi(out_orig_idx, i, BR_CODEC[#none]) < 0 {
+            ok' = false;
+        };
+    };
+    (res.ws, res.ok)
+}
+
+/// Returns `(true, Xn)` iff [w] is `CMP Xn, #0` or `CMP Xn, XZR` with `Xn <= 30`, else `(false, 0)`.
+arm64_match_cmp_zero(w: int) -> (bool, int) {
+    inst = decode_word(w);
+    if inst.op == A64_OP[#cmp_imm]
+        && inst.rd == A64_REG[#zr]
+        && inst.imm == 0
+        && inst.shift == 0
+        && ok_r30(inst.rn) { (true, inst.rn) } else if inst.op == A64_OP[#cmp_reg]
+        && inst.rd == A64_REG[#zr]
+        && inst.shift == 0 {
+        if inst.rm == A64_REG[#zr] && ok_r30(inst.rn) { (true, inst.rn) } else if inst.rn == A64_REG[#zr]
+            && ok_r30(inst.rm) { (true, inst.rm) } else { (false, 0) }
+    } else { (false, 0) }
+}
+
+/// Decodes a single-instruction pure arm update for diamond `CSEL`/`CSINC`/`CSINV` fusion.
+arm64_match_diamond_arm_word(w: int) -> (int, int, int) {
+    if w >= 0
+        && w <= A64_ENC[#u32_max]
+        && b1(w, POS[#p31]) == 1
+        && b2(w, POS[#p29]) == 1
+        && ub(w, POS[#p24], W[#b5]) == BR_CODEC[#logic_grp]
+        && b2(w, POS[#p22]) == 0
+        && b1(w, POS[#p21]) == 1
+        && ub(w, POS[#p10], W[#b6]) == 0
+        && r5(w, POS[#p5]) == A64_REG[#zr]
+        && ok_r30(r5(w, POS[#p0]))
+        && ok_r30(r5(w, POS[#p16])) { (BR_CODEC[#three], r5(w, POS[#p0]), r5(w, POS[#p16])) } else {
+        inst = decode_word(w);
+        if inst.op == A64_OP[#orr_reg]
+            && inst.rn == A64_REG[#zr]
+            && inst.shift == 0
+            && ok_r30(inst.rd)
+            && ok_r(inst.rm) { (BR_CODEC[#one], inst.rd, inst.rm) } else if inst.op == A64_OP[#movz]
+            && inst.shift == 0
+            && ok_r30(inst.rd) {
+            if inst.imm == 0 { (BR_CODEC[#one], inst.rd, A64_REG[#zr]) } else if inst.imm == 1 {
+                (BR_CODEC[#two], inst.rd, A64_REG[#zr])
+            } else { (0, 0, 0) }
+        } else if inst.op == A64_OP[#movn] && inst.imm == 0 && inst.shift == 0 && ok_r30(inst.rd) {
+            (BR_CODEC[#three], inst.rd, A64_REG[#zr])
+        } else if inst.op == A64_OP[#add_imm]
+            && inst.imm == 1
+            && inst.shift == 0
+            && ok_r30(inst.rd)
+            && ok_r30(inst.rn) { (BR_CODEC[#two], inst.rd, inst.rn) } else { (0, 0, 0) }
+    }
+}
+
+/// Fuses two classified diamond arms `(t_tag, t_src)` and `(e_tag, e_src)` on [rd] under [cond].
+arm64_fuse_diamond_arms(rd: int, cond: int, t_tag: int, t_src: int, e_tag: int, e_src: int) -> (int, int) {
+    inv = arm64_invert_cond(cond);
+    if inv < 0 || !ok_r30(rd) { (OPT_CSEL_KIND[#none], BR_CODEC[#none]) } else if t_tag == BR_CODEC[#one]
+        && e_tag == BR_CODEC[#one] {
+        (OPT_CSEL_KIND[#csel], arm64_encode_csel_zr(rd, t_src, e_src, cond))
+    } else if t_tag == BR_CODEC[#one] && e_tag == BR_CODEC[#two] {
+        (OPT_CSEL_KIND[#csinc], arm64_encode_csinc_zr(rd, t_src, e_src, cond))
+    } else if t_tag == BR_CODEC[#two] && e_tag == BR_CODEC[#one] {
+        (OPT_CSEL_KIND[#csinc], arm64_encode_csinc_zr(rd, e_src, t_src, inv))
+    } else if t_tag == BR_CODEC[#one] && e_tag == BR_CODEC[#three] {
+        (OPT_CSEL_KIND[#csinv], arm64_encode_csinv(rd, t_src, e_src, cond))
+    } else if t_tag == BR_CODEC[#three] && e_tag == BR_CODEC[#one] {
+        (OPT_CSEL_KIND[#csinv], arm64_encode_csinv(rd, e_src, t_src, inv))
+    } else { (OPT_CSEL_KIND[#none], BR_CODEC[#none]) }
+}
+
+/// Returns `(true, const_val)` iff [v] is an `IR_OP[#const_i64]` in [fn].
+arm64_ir_const_i64(fn: IrFunc, v: int) -> (bool, int) = if v >= 0
+    && v < fn.ops.len
+    && gi(fn.ops, v, BR_CODEC[#none]) == IR_OP[#const_i64] { (true, gi(fn.imm, v, 0)) } else { (false, 0) };
+
+/// Returns `true` iff [v] is an in-bounds GPR-typed SSA value (`i64` or `ptr`).
+arm64_ir_is_gpr(fn: IrFunc, v: int) -> bool {
+    vt = gi(fn.vty, v, BR_CODEC[#none]);
+    v >= 0 && v < fn.ops.len && (vt == VTY[#i64] || vt == VTY[#ptr])
+}
+
+/// Classifies an IR arm value [v] as `(tag, base_v)` where `tag`: `1=val`, `2=base+1`, `3=~base`.
+arm64_classify_ir_arm_val(fn: IrFunc, v: int) -> (int, int) {
+    if !arm64_ir_is_gpr(fn, v) { (0, BR_CODEC[#none]) } else {
+        op = gi(fn.ops, v, BR_CODEC[#none]);
+        im = gi(fn.imm, v, 0);
+        if op == IR_OP[#const_i64] {
+            if im == 1 { (BR_CODEC[#two], BR_CODEC[#none]) } else if im == -1 {
+                (BR_CODEC[#three], BR_CODEC[#none])
+            } else { (BR_CODEC[#one], v) }
+        } else if op == IR_OP[#add] && !ir_op_is_checked_int(op, im) {
+            a = gi(fn.a0, v, BR_CODEC[#none]);
+            b = gi(fn.a1, v, BR_CODEC[#none]);
+            (ca, va) = arm64_ir_const_i64(fn, a);
+            (cb, vb) = arm64_ir_const_i64(fn, b);
+            if cb && vb == 1 && arm64_ir_is_gpr(fn, a) { (BR_CODEC[#two], a) } else if ca
+                && va == 1
+                && arm64_ir_is_gpr(fn, b) { (BR_CODEC[#two], b) } else { (BR_CODEC[#one], v) }
+        } else if op == IR_OP[#xor] {
+            a = gi(fn.a0, v, BR_CODEC[#none]);
+            b = gi(fn.a1, v, BR_CODEC[#none]);
+            (ca, va) = arm64_ir_const_i64(fn, a);
+            (cb, vb) = arm64_ir_const_i64(fn, b);
+            if cb && vb == -1 && arm64_ir_is_gpr(fn, a) { (BR_CODEC[#three], a) } else if ca
+                && va == -1
+                && arm64_ir_is_gpr(fn, b) { (BR_CODEC[#three], b) } else { (BR_CODEC[#one], v) }
+        } else { (BR_CODEC[#one], v) }
+    }
+}
+
+/// Matches `(x & (1 << b))` or `((x >> b) & 1)` in [fn], returning `(base_v, bit)` or `(-1, -1)`.
+arm64_match_ir_bit_test(fn: IrFunc, x: int) -> (int, int) {
+    if gi(fn.ops, x, BR_CODEC[#none]) != IR_OP[#and] { (BR_CODEC[#none], BR_CODEC[#none]) } else {
+        xa = gi(fn.a0, x, BR_CODEC[#none]);
+        xb = gi(fn.a1, x, BR_CODEC[#none]);
+        (cxa, vxa) = arm64_ir_const_i64(fn, xa);
+        (cxb, vxb) = arm64_ir_const_i64(fn, xb);
+        (base, bit) = if cxb && arm64_single_bit_index(vxb) >= 0 {
+            (xa, arm64_single_bit_index(vxb))
+        } else if cxa && arm64_single_bit_index(vxa) >= 0 { (xb, arm64_single_bit_index(vxa)) } else {
+            (BR_CODEC[#none], BR_CODEC[#none])
+        };
+        if bit == 0 && gi(fn.ops, base, BR_CODEC[#none]) == IR_OP[#shr] {
+            sa = gi(fn.a0, base, BR_CODEC[#none]);
+            (cs, sh) = arm64_ir_const_i64(fn, gi(fn.a1, base, BR_CODEC[#none]));
+            if cs && sh >= 0 && sh <= BR_CODEC[#bit_max] && arm64_ir_is_gpr(fn, sa) { (sa, sh) } else {
+                (base, bit)
+            }
+        } else if bit >= 0 && arm64_ir_is_gpr(fn, base) { (base, bit) } else {
+            (BR_CODEC[#none], BR_CODEC[#none])
+        }
+    }
+}
+
+/// Checks if block [b] is a small pure diamond arm (`<= 2` non-trapping GPR ops + `jmp` with 1 phi).
+arm64_inspect_ir_arm(fn: IrFunc, blk_st: [int], blk_ln: [int], preds: [int], b: int) -> (
+    bool,
+    int,
+    int,
+    int,
+) {
+    none = BR_CODEC[#none];
+    st = gi(blk_st, b, none);
+    ln = gi(blk_ln, b, 0);
+    ti = st + ln - 1;
+    if b <= 0
+        || st < 0
+        || gi(preds, b, 0) != 1
+        || ln < 1
+        || ln - 1 > BR_CODEC[#max_arm_ops]
+        || gi(fn.ops, ti, none) != IR_OP[#jmp] { (false, none, none, none) } else {
+        pure_ok = loop k {
+            initial .ok = true;
+            while k < ln - 1 && ok;
+            op = gi(fn.ops, st + k, none);
+            good = (op == IR_OP[#const_i64] || op == IR_OP[#add] || op == IR_OP[#sub] || op == IR_OP[#xor])
+                && !ir_op_is_checked_int(op, gi(fn.imm, st + k, 0))
+                && arm64_ir_is_gpr(fn, st + k);
+            if !good {
+                ok' = false;
+            };
+        }.ok;
+        eid = gi(fn.imm, ti, none);
+        if !pure_ok || eid < 0 || eid >= fn.edge_start.len || gi(fn.edge_len, eid, 0) != 1 {
+            (false, none, none, none)
+        } else {
+            es = gi(fn.edge_start, eid, 0);
+            (true, gi(fn.a0, ti, none), gi(fn.edge_dsts, es, none), gi(fn.edge_srcs, es, none))
+        }
+    }
+}
+
+/// Computes `(blk_start, blk_len, preds)` arrays for [fn] in a single `$O(N)` pass.
+arm64_compute_ir_cfg_spans(fn: IrFunc) -> ([int], [int], [int]) {
+    nb = fn.num_blocks;
+    res = loop i {
+        initial .st = fill_i(nb, BR_CODEC[#none]);
+        initial .ln = fill_i(nb, 0);
+        initial .pr = fill_i(nb, 0);
+        while i < fn.ops.len;
+        b = gi(fn.blk, i, BR_CODEC[#none]);
+        st' = if b >= 0 && b < nb && gi(st, b, BR_CODEC[#none]) < 0 then set_i(st, b, i) else st;
+        ln' = if b >= 0 && b < nb then set_i(ln, b, gi(ln, b, 0) + 1) else ln;
+        op = gi(fn.ops, i, BR_CODEC[#none]);
+        pr' = if op == IR_OP[#jmp] {
+            t0 = gi(fn.a0, i, BR_CODEC[#none]);
+            if t0 >= 0 && t0 < nb then set_i(pr, t0, gi(pr, t0, 0) + 1) else pr
+        } else if op == IR_OP[#br_if] {
+            t1 = gi(fn.a1, i, BR_CODEC[#none]);
+            t2 = gi(fn.a2, i, BR_CODEC[#none]);
+            p1 = if t1 >= 0 && t1 < nb then set_i(pr, t1, gi(pr, t1, 0) + 1) else pr;
+            if t2 >= 0 && t2 < nb then set_i(p1, t2, gi(p1, t2, 0) + 1) else p1
+        } else { pr };
+    };
+    (res.st, res.ln, res.pr)
+}

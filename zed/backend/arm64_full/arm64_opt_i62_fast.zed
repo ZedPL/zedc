@@ -1,0 +1,450 @@
+//! Sound `safe_i62` range analysis and checked-integer fast-path lowering pass for `arm64_full`
+//! (`PortCaps = []`).
+//!
+//! Strips `ADDS`/`SUBS` overflow branches (`B.VS`), `SMULH`/`ASRV`/`B.NE` multiply-overflow checks, and
+//! `g_s1_bigint_active` guards (`ADRP`/`ADD`/`LDR`/`CBNZ` + `BL s1_int_*_slow`) on `arm64_full` Low-ZIR
+//! checked integer ops proven to stay within `[-SAFE_I62_MAX, +SAFE_I62_MAX]` (`|x| <= 2^62 - 1`), while:
+//! - Preserving full `S1BigInt` slow paths on unbounded, potentially overflowing, or `int_checked_mod` ops.
+//! - Skipping `@cryptosafe` functions verbatim (zero IR rewrites, zero BigInt relocations).
+
+PortCaps = [];
+
+import consts.{A64_OP};
+import decode.{decode_bytes};
+import encode_clever.{A64_CLEVER_COND};
+import ir.{IrFunc, validate_ir_func};
+import ir_consts.{IR_INTRIN_ID, IR_LIMIT, IR_OP, ir_op_is_checked_int, ir_op_is_int_cmp};
+import isa_tiers.{fill_i, gi, set_i};
+import lower.{Arm64UnitImage, arm64_compile_cfg_fn};
+import lower_bigint.{RT_SYM_BI, lower_checked_int_op};
+import lower_ops.{emit_int_alu};
+import lower_step.{RelocBuf};
+import regalloc.{RegAllocResult};
+
+// --- 1. Safe-i62 Bounds & Public Data Structures ---
+
+/// Closed `safe_i62` magnitude bound (`2^62 - 1`), fixpoint cap, and shift limits.
+I62_K = {
+    #safe_max -> 4611686018427387903,
+    #max_rounds -> 8,
+    #max_shift -> 63,
+    #min_safe_shr -> 2,
+    #intrin_max_bits -> 64,
+};
+
+/// Per-instruction `safe_i62` interval proof and checked-op eligibility map for one `IrFunc`.
+struct I62RangeInfo {
+    known: [int],
+    lo: [int],
+    hi: [int],
+    safe_ops: [int],
+    proven_count: int,
+    kept_count: int,
+    skipped_cryptosafe: bool,
+}
+
+/// Result of stripping proven `safe_i62` BigInt/overflow checks from an `IrFunc`.
+struct I62FastResult { fn: IrFunc, info: I62RangeInfo, stripped_count: int, preserved_count: int }
+
+/// Decoded AArch64 machine-code audit counts for overflow branches, BigInt guards, and plain ALU ops.
+struct I62AuditStats {
+    adds_subs_count: int,
+    b_vs_count: int,
+    bi_active_relocs: int,
+    bi_slow_relocs: int,
+    plain_alu_count: int,
+    word_count: int,
+}
+
+// --- 2. Pure Interval Primitives ---
+
+local abs_i(x: int) -> int = if x < 0 then 0 - x else x;
+
+local min_i(a: int, b: int) -> int = if a < b then a else b;
+
+local max_i(a: int, b: int) -> int = if a > b then a else b;
+
+/// Returns `true` iff closed interval `[lo, hi]` lies strictly within `[-SAFE_I62_MAX, +SAFE_I62_MAX]`.
+in_safe_i62(lo: int, hi: int) -> bool = lo <= hi && lo >= 0 - I62_K[#safe_max] && hi <= I62_K[#safe_max];
+
+/// Returns `(true, lo, hi)` when `a * b` over `[l0, h0] x [l1, h1]` is guaranteed inside `safe_i62`.
+local mul_safe_range(l0: int, h0: int, l1: int, h1: int) -> (bool, int, int) {
+    m0 = max_i(abs_i(l0), abs_i(h0));
+    m1 = max_i(abs_i(l1), abs_i(h1));
+    if m0 == 0 || m1 == 0 { (true, 0, 0) } else if m0 > I62_K[#safe_max] div m1 { (false, 0, 0) } else {
+        p0 = l0 * l1;
+        p1 = l0 * h1;
+        p2 = h0 * l1;
+        p3 = h0 * h1;
+        lo = min_i(min_i(p0, p1), min_i(p2, p3));
+        hi = max_i(max_i(p0, p1), max_i(p2, p3));
+        (in_safe_i62(lo, hi), lo, hi)
+    }
+}
+
+/// Returns `(true, lo, hi)` for `IR_OP[#sdiv]` when both operands are `safe_i62` and
+/// `imm != int_checked_mod`.
+local sdiv_safe_range(l0: int, h0: int, l1: int, h1: int) -> (bool, int, int) {
+    if l1 >= 1 {
+        lo = if l0 < 0 then l0 div l1 else l0 div h1;
+        hi = if h0 < 0 then h0 div h1 else h0 div l1;
+        (in_safe_i62(lo, hi), lo, hi)
+    } else {
+        m0 = max_i(abs_i(l0), abs_i(h0));
+        (in_safe_i62(0 - m0, m0), 0 - m0, m0)
+    }
+}
+
+/// Evaluates the closed `safe_i62` join across all incoming edges targeting `IR_OP[#block_param]` [i].
+local eval_block_param_range(fn: IrFunc, kn: [int], rlo: [int], rhi: [int], i: int) -> (bool, int, int) {
+    n = fn.ops.len;
+    st = loop e {
+        initial .cnt = 0;
+        initial .all_ok = true;
+        initial .lo = 0;
+        initial .hi = 0;
+        while e < fn.edge_dsts.len && all_ok;
+        if gi(fn.edge_dsts, e, -1) == i {
+            src = gi(fn.edge_srcs, e, -1);
+            if src < 0 || src >= n || gi(kn, src, 0) == 0 {
+                all_ok' = false;
+            } else {
+                sl = gi(rlo, src, 0);
+                sh = gi(rhi, src, 0);
+                if cnt == 0 {
+                    lo' = sl;
+                    hi' = sh;
+                } else {
+                    lo' = min_i(lo, sl);
+                    hi' = max_i(hi, sh);
+                };
+                cnt' = cnt + 1;
+            };
+        };
+    };
+    if st.cnt > 0 && st.all_ok && in_safe_i62(st.lo, st.hi) { (true, st.lo, st.hi) } else { (false, 0, 0) }
+}
+
+/// Evaluates the forward `safe_i62` transfer function for bitwise `and`, logical `shr`, and `select`.
+local eval_bit_select_range(
+    op: int,
+    k0: bool,
+    l0: int,
+    h0: int,
+    k1: bool,
+    l1: int,
+    h1: int,
+    k2: bool,
+    l2: int,
+    h2: int,
+) -> (bool, int, int) = if op == IR_OP[#and] {
+    nn0 = k0 && l0 >= 0;
+    nn1 = k1 && l1 >= 0;
+    if nn0 && nn1 { (true, 0, min_i(h0, h1)) } else if nn0 { (true, 0, h0) } else if nn1 {
+        (true, 0, h1)
+    } else { (false, 0, 0) }
+} else if op == IR_OP[#shr] {
+    if k1 && l1 >= 0 && h1 <= I62_K[#max_shift] {
+        if k0 && l0 >= 0 { (true, shr(l0, h1), shr(h0, l1)) } else if l1 >= I62_K[#min_safe_shr] {
+            (true, 0, shr(I62_K[#safe_max], l1 - I62_K[#min_safe_shr]))
+        } else { (false, 0, 0) }
+    } else { (false, 0, 0) }
+} else if op == IR_OP[#select] {
+    if k1 && k2 then (true, min_i(l1, l2), max_i(h1, h2)) else (false, 0, 0)
+} else { (false, 0, 0) };
+
+/// Evaluates the forward `safe_i62` transfer function for arithmetic ops (`add`, `sub`, `mul`, `neg`,
+/// `sdiv`).
+local eval_arith_range(op: int, im: int, k0: bool, l0: int, h0: int, k1: bool, l1: int, h1: int) -> (
+    bool,
+    int,
+    int,
+) = if op == IR_OP[#add] {
+    if k0 && k1 && in_safe_i62(l0 + l1, h0 + h1) { (true, l0 + l1, h0 + h1) } else { (false, 0, 0) }
+} else if op == IR_OP[#sub] {
+    if k0 && k1 && in_safe_i62(l0 - h1, h0 - l1) { (true, l0 - h1, h0 - l1) } else { (false, 0, 0) }
+} else if op == IR_OP[#neg] {
+    if k0 && in_safe_i62(0 - h0, 0 - l0) { (true, 0 - h0, 0 - l0) } else { (false, 0, 0) }
+} else if op == IR_OP[#mul] { if k0 && k1 then mul_safe_range(l0, h0, l1, h1) else (false, 0, 0) } else if op
+    == IR_OP[#sdiv]
+    && im != IR_LIMIT[#int_checked_mod] {
+    if k0 && k1 then sdiv_safe_range(l0, h0, l1, h1) else (false, 0, 0)
+} else { (false, 0, 0) };
+
+/// Evaluates the forward `safe_i62` transfer function for a single instruction [i].
+local eval_inst_range(
+    fn: IrFunc,
+    kn: [int],
+    rlo: [int],
+    rhi: [int],
+    sk: [int],
+    slo: [int],
+    shi: [int],
+    i: int,
+) -> (bool, int, int) {
+    op = gi(fn.ops, i, -1);
+    im = gi(fn.imm, i, 0);
+    if op == IR_OP[#const_i64] { (in_safe_i62(im, im), im, im) } else if op == IR_OP[#param] {
+        ok = im >= 0 && im < sk.len && gi(sk, im, 0) != 0;
+        lo = gi(slo, im, 0);
+        hi = gi(shi, im, 0);
+        if ok && in_safe_i62(lo, hi) then (true, lo, hi) else (false, 0, 0)
+    } else if ir_op_is_int_cmp(op) || op == IR_OP[#fcmp_lt] || op == IR_OP[#fcmp_eq] {
+        (true, 0, 1)
+    } else if op == IR_OP[#intrin] && im >= IR_INTRIN_ID[#popcnt] && im <= IR_INTRIN_ID[#ctz] {
+        (true, 0, I62_K[#intrin_max_bits])
+    } else if op == IR_OP[#block_param] { eval_block_param_range(fn, kn, rlo, rhi, i) } else {
+        u0 = gi(fn.a0, i, -1);
+        u1 = gi(fn.a1, i, -1);
+        u2 = gi(fn.a2, i, -1);
+        k0 = u0 >= 0 && u0 < kn.len && gi(kn, u0, 0) != 0;
+        k1 = u1 >= 0 && u1 < kn.len && gi(kn, u1, 0) != 0;
+        k2 = u2 >= 0 && u2 < kn.len && gi(kn, u2, 0) != 0;
+        (l0, h0) = (gi(rlo, u0, 0), gi(rhi, u0, 0));
+        (l1, h1) = (gi(rlo, u1, 0), gi(rhi, u1, 0));
+        (l2, h2) = (gi(rlo, u2, 0), gi(rhi, u2, 0));
+        if op == IR_OP[#and] || op == IR_OP[#shr] || op == IR_OP[#select] {
+            eval_bit_select_range(op, k0, l0, h0, k1, l1, h1, k2, l2, h2)
+        } else { eval_arith_range(op, im, k0, l0, h0, k1, l1, h1) }
+    }
+}
+
+/// Runs one forward sweep of interval transfer over all instructions in [fn].
+local propagate_round(fn: IrFunc, kn: [int], rlo: [int], rhi: [int], sk: [int], slo: [int], shi: [int]) -> (
+    [int],
+    [int],
+    [int],
+    bool,
+) {
+    n = fn.ops.len;
+    st = loop i {
+        initial .k = kn;
+        initial .lo = rlo;
+        initial .hi = rhi;
+        initial .chg = false;
+        while i < n;
+        if gi(k, i, 0) == 0 {
+            (ok, nl, nh) = eval_inst_range(fn, k, lo, hi, sk, slo, shi, i);
+            if ok && in_safe_i62(nl, nh) {
+                k' = set_i(k, i, 1);
+                lo' = set_i(lo, i, nl);
+                hi' = set_i(hi, i, nh);
+                chg' = true;
+            };
+        };
+    };
+    (st.k, st.lo, st.hi, st.chg)
+}
+
+/// Returns `true` iff checked-int instruction [i] is proven `safe_i62` and safe to lower unchecked.
+local is_checked_op_proven_safe(fn: IrFunc, kn: [int], i: int) -> bool {
+    op = gi(fn.ops, i, -1);
+    im = gi(fn.imm, i, 0);
+    if !ir_op_is_checked_int(op, im) { false } else if op == IR_OP[#sdiv]
+        && im == IR_LIMIT[#int_checked_mod] { false } else {
+        u0 = gi(fn.a0, i, -1);
+        u1 = gi(fn.a1, i, -1);
+        k0 = u0 >= 0 && u0 < kn.len && gi(kn, u0, 0) != 0;
+        k1 = u1 >= 0 && u1 < kn.len && gi(kn, u1, 0) != 0;
+        kr = gi(kn, i, 0) != 0;
+        if op == IR_OP[#neg] { k0 && kr } else if ir_op_is_int_cmp(op) || op == IR_OP[#sdiv] {
+            k0 && k1
+        } else { k0 && k1 && kr }
+    }
+}
+
+// --- 3. Public Analysis, Rewriting, Lowering & Audit API ---
+
+/// Runs sound `safe_i62` interval analysis on [fn] with optional verified parameter range seeds.
+///
+/// Skips `@cryptosafe` functions verbatim (`skipped_cryptosafe = true`, zero proven rewrites) and fails
+/// closed on invalid IR (`validate_ir_func(fn) < 0`).
+arm64_analyze_safe_i62_with_seeds(
+    fn: IrFunc,
+    seed_known: [int],
+    seed_lo: [int],
+    seed_hi: [int],
+) -> I62RangeInfo {
+    n = fn.ops.len;
+    z = fill_i(n, 0);
+    if fn.cryptosafe {
+        I62RangeInfo(
+            known: z,
+            lo: z,
+            hi: z,
+            safe_ops: z,
+            proven_count: 0,
+            kept_count: 0,
+            skipped_cryptosafe: true,
+        )
+    } else if n == 0 || validate_ir_func(fn) < 0 {
+        I62RangeInfo(
+            known: z,
+            lo: z,
+            hi: z,
+            safe_ops: z,
+            proven_count: 0,
+            kept_count: 0,
+            skipped_cryptosafe: false,
+        )
+    } else {
+        fp = loop r {
+            initial .k = z;
+            initial .lo = z;
+            initial .hi = z;
+            initial .cont = true;
+            while r < I62_K[#max_rounds] && cont;
+            (nk, nl, nh, chg) = propagate_round(fn, k, lo, hi, seed_known, seed_lo, seed_hi);
+            k' = nk;
+            lo' = nl;
+            hi' = nh;
+            cont' = chg;
+        };
+        cls = loop i {
+            initial .sf = z;
+            initial .pr = 0;
+            initial .kp = 0;
+            while i < n;
+            op = gi(fn.ops, i, -1);
+            im = gi(fn.imm, i, 0);
+            if ir_op_is_checked_int(op, im) {
+                if is_checked_op_proven_safe(fn, fp.k, i) {
+                    sf' = set_i(sf, i, 1);
+                    pr' = pr + 1;
+                } else {
+                    kp' = kp + 1;
+                };
+            };
+        };
+        I62RangeInfo(
+            known: fp.k,
+            lo: fp.lo,
+            hi: fp.hi,
+            safe_ops: cls.sf,
+            proven_count: cls.pr,
+            kept_count: cls.kp,
+            skipped_cryptosafe: false,
+        )
+    }
+}
+
+/// Runs sound `safe_i62` interval analysis on [fn] assuming unbounded parameters.
+arm64_analyze_safe_i62(fn: IrFunc) -> I62RangeInfo {
+    e: [int] = [];
+    arm64_analyze_safe_i62_with_seeds(fn, e, e, e)
+}
+
+/// Strips `IR_LIMIT[#int_checked]` flags from proven `safe_i62` ops in [fn] while preserving BigInt slow
+/// paths for unbounded/overflow-capable ops and skipping `@cryptosafe` functions verbatim.
+arm64_strip_safe_i62_checks_with_seeds(
+    fn: IrFunc,
+    seed_known: [int],
+    seed_lo: [int],
+    seed_hi: [int],
+) -> I62FastResult {
+    info = arm64_analyze_safe_i62_with_seeds(fn, seed_known, seed_lo, seed_hi);
+    if info.skipped_cryptosafe || info.proven_count == 0 {
+        I62FastResult(fn:, info:, stripped_count: 0, preserved_count: info.kept_count)
+    } else {
+        new_imm = loop i {
+            initial .out = fn.imm;
+            while i < fn.ops.len;
+            if gi(info.safe_ops, i, 0) != 0 {
+                out' = set_i(out, i, 0);
+            };
+        }.out;
+        I62FastResult(
+            fn: fn with { imm = new_imm },
+            info:,
+            stripped_count: info.proven_count,
+            preserved_count: info.kept_count,
+        )
+    }
+}
+
+/// Strips `IR_LIMIT[#int_checked]` flags from proven `safe_i62` ops in [fn] with unbounded parameters.
+arm64_strip_safe_i62_checks(fn: IrFunc) -> I62FastResult {
+    e: [int] = [];
+    arm64_strip_safe_i62_checks_with_seeds(fn, e, e, e)
+}
+
+/// Drop-in instruction-level lowering helper: emits unchecked native AArch64 ALU (`ADD`/`SUB`/`NEG`/`MUL`/
+/// `CMP`/`SDIV`) when [is_safe_i62] or [cryptosafe] holds, and preserves `lower_checked_int_op` otherwise.
+arm64_lower_i62_fast_op(
+    ws: [int],
+    rb: RelocBuf,
+    ra: RegAllocResult,
+    i: int,
+    op: int,
+    u0: int,
+    u1: int,
+    imm: int,
+    is_safe_i62: bool,
+    cryptosafe: bool,
+) -> ([int], RelocBuf) = if cryptosafe {
+    (emit_int_alu(ws, ra, i, op, u0, u1, 0), rb)
+} else if ir_op_is_checked_int(op, imm) {
+    if is_safe_i62 && !(op == IR_OP[#sdiv] && imm == IR_LIMIT[#int_checked_mod]) {
+        (emit_int_alu(ws, ra, i, op, u0, u1, 0), rb)
+    } else { lower_checked_int_op(ws, rb, ra, i, op, u0, u1, imm) }
+} else { (emit_int_alu(ws, ra, i, op, u0, u1, 0), rb) };
+
+/// Runs `safe_i62` check stripping with verified parameter seeds and compiles [fn] via
+/// `arm64_compile_cfg_fn`.
+arm64_compile_safe_i62_fast_with_seeds(
+    fn: IrFunc,
+    seed_known: [int],
+    seed_lo: [int],
+    seed_hi: [int],
+) -> Arm64UnitImage {
+    res = arm64_strip_safe_i62_checks_with_seeds(fn, seed_known, seed_lo, seed_hi);
+    arm64_compile_cfg_fn(res.fn)
+}
+
+/// Runs `safe_i62` check stripping and compiles [fn] via `arm64_compile_cfg_fn`.
+arm64_compile_safe_i62_fast(fn: IrFunc) -> Arm64UnitImage {
+    res = arm64_strip_safe_i62_checks(fn);
+    arm64_compile_cfg_fn(res.fn)
+}
+
+/// Decodes [img] and counts `ADDS`/`SUBS`, `B.VS`, `g_s1_bigint_active` relocs, `s1_int_*_slow` relocs, and
+/// plain unchecked ALU ops (`ADD`/`SUB`/`NEG`/`MUL`).
+arm64_audit_i62_image(img: Arm64UnitImage) -> I62AuditStats {
+    insts = decode_bytes(img.code);
+    ic = loop i {
+        initial .as_c = 0;
+        initial .bvs = 0;
+        initial .pl = 0;
+        while i < insts.len;
+        inst = insts[i];
+        if inst.op == A64_OP[#adds_reg] || inst.op == A64_OP[#subs_reg] {
+            as_c' = as_c + 1;
+        } else if inst.op == A64_OP[#b_cond] && inst.cond == A64_CLEVER_COND[#vs] {
+            bvs' = bvs + 1;
+        } else if inst.op == A64_OP[#add_reg]
+            || inst.op == A64_OP[#sub_reg]
+            || inst.op == A64_OP[#neg]
+            || inst.op == A64_OP[#mul] {
+            pl' = pl + 1;
+        };
+    };
+    rc = loop k {
+        initial .act = 0;
+        initial .slw = 0;
+        while k < img.reloc_syms.len;
+        s = gi(img.reloc_syms, k, -1);
+        if s == RT_SYM_BI[#active] {
+            act' = act + 1;
+        } else if s >= RT_SYM_BI[#add] && s <= RT_SYM_BI[#cmp] {
+            slw' = slw + 1;
+        };
+    };
+    I62AuditStats(
+        adds_subs_count: ic.as_c,
+        b_vs_count: ic.bvs,
+        bi_active_relocs: rc.act,
+        bi_slow_relocs: rc.slw,
+        plain_alu_count: ic.pl,
+        word_count: img.words.len,
+    )
+}

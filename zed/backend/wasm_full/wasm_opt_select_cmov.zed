@@ -1,0 +1,244 @@
+//! Branchless WebAssembly `select` diamond collapse pass for `zed/backend/wasm_full/` (`PortCaps = []`).
+//!
+//! Collapses pure, trap-free, side-effect-free `if/else` value diamonds (`min`, `max`, `clamp`, `abs`,
+//! conditional moves), void `if/else` same-local assignments, and single-arm predicated local updates into
+//! branchless WebAssembly `select` (`0x1B`) instructions via deterministic fixpoint iteration.
+//!
+//! Strictly skips `@cryptosafe` functions and modules verbatim (`skipped_cryptosafe: true`), preserves
+//! stack-type and control-frame invariants, and never speculatively evaluates trapping or effectful ops.
+
+PortCaps = [];
+
+import consts.{WASM_VAL};
+import leb128.{get_byte};
+import lower_ir.{ZIR_OP, ZirBuilder, ZirFunc, ZirModule, zb_new, zb_op, zb_op1, zb_op2};
+import wasm_opt_select_cmov_helpers.{
+    WasmSelectOptCfg,
+    WasmSelectSite,
+    classify_select_site,
+    wasm_select_default_cfg,
+    zb_copy_slice,
+    zb_truncate,
+};
+
+/// Audit counters returned by branchless Wasm `select` diamond collapsing.
+struct WasmSelectOptStats {
+    value_diamonds_collapsed: int,
+    void_set_diamonds_collapsed: int,
+    single_arm_cmovs_collapsed: int,
+    total_selects_emitted: int,
+    scratch_locals_added: int,
+    iters_run: int,
+    skipped_cryptosafe: bool,
+}
+
+/// Result of running branchless Wasm `select` diamond collapsing on one [ZirFunc].
+struct WasmSelectFuncResult { func: ZirFunc, stats: WasmSelectOptStats }
+
+/// Result of running branchless Wasm `select` diamond collapsing across a [ZirModule].
+struct WasmSelectModResult { module: ZirModule, stats: WasmSelectOptStats }
+
+/// Internal single-pass rewrite result.
+local struct PassOnceOut { func: ZirFunc, val_cnt: int, void_cnt: int, arm_cnt: int, used_scratch: bool }
+
+local empty_stats(skipped_cs: bool) -> WasmSelectOptStats = WasmSelectOptStats(
+    value_diamonds_collapsed: 0,
+    void_set_diamonds_collapsed: 0,
+    single_arm_cmovs_collapsed: 0,
+    total_selects_emitted: 0,
+    scratch_locals_added: 0,
+    iters_run: 0,
+    skipped_cryptosafe: skipped_cs,
+);
+
+local merge_stats(a: WasmSelectOptStats, b: WasmSelectOptStats) -> WasmSelectOptStats = WasmSelectOptStats(
+    value_diamonds_collapsed: a.value_diamonds_collapsed + b.value_diamonds_collapsed,
+    void_set_diamonds_collapsed: a.void_set_diamonds_collapsed + b.void_set_diamonds_collapsed,
+    single_arm_cmovs_collapsed: a.single_arm_cmovs_collapsed + b.single_arm_cmovs_collapsed,
+    total_selects_emitted: a.total_selects_emitted + b.total_selects_emitted,
+    scratch_locals_added: a.scratch_locals_added + b.scratch_locals_added,
+    iters_run: a.iters_run + b.iters_run,
+    skipped_cryptosafe: a.skipped_cryptosafe || b.skipped_cryptosafe,
+);
+
+local is_ctrl_boundary(op: int) -> bool = op == ZIR_OP[#block]
+    || op == ZIR_OP[#loop]
+    || op == ZIR_OP[#if]
+    || op == ZIR_OP[#else]
+    || op == ZIR_OP[#end]
+    || op == ZIR_OP[#br]
+    || op == ZIR_OP[#brIf]
+    || op == ZIR_OP[#brTable]
+    || op == ZIR_OP[#return];
+
+/// Emits branchless `select` replacement for [site] onto [b], reordering pure conditions in place or staging
+/// non-reorderable conditions through [scratch_idx].
+local emit_collapsed_site(b: ZirBuilder, f: ZirFunc, site: WasmSelectSite, scratch_idx: int) -> (
+    ZirBuilder,
+    bool,
+) {
+    then_s = site.if_idx + 1;
+    then_e = match site.kind {
+        #valueDiamond -> site.else_idx,
+        #voidSetDiamond -> site.else_idx - 1,
+        #singleArmCmov -> site.end_idx - 1,
+    };
+    b_pre = if site.cond_start >= 0 { zb_truncate(b, b.ops.len - (site.if_idx - site.cond_start)) } else {
+        zb_op1(b, ZIR_OP[#localSet], scratch_idx)
+    };
+    b_then = zb_copy_slice(b_pre, f, then_s, then_e);
+    b_else = match site.kind {
+        #valueDiamond -> zb_copy_slice(b_then, f, site.else_idx + 1, site.end_idx),
+        #voidSetDiamond -> zb_copy_slice(b_then, f, site.else_idx + 1, site.end_idx - 1),
+        #singleArmCmov -> zb_op1(b_then, ZIR_OP[#localGet], site.target_local),
+    };
+    b_cond = if site.cond_start >= 0 { zb_copy_slice(b_else, f, site.cond_start, site.if_idx) } else {
+        zb_op1(b_else, ZIR_OP[#localGet], scratch_idx)
+    };
+    b_sel = zb_op(b_cond, ZIR_OP[#select]);
+    b_fin = match site.kind {
+        #valueDiamond -> b_sel,
+        (#voidSetDiamond | #singleArmCmov) -> zb_op1(b_sel, ZIR_OP[#localSet], site.target_local),
+    };
+    (b_fin, site.cond_start < 0)
+}
+
+/// Runs one deterministic linear sweep over [f], collapsing innermost flat pure `if/else` diamonds.
+local run_select_pass_once(f: ZirFunc, cfg: WasmSelectOptCfg, scratch_idx: int) -> PassOnceOut {
+    n = f.ops.len;
+    st = loop {
+        initial i = 0;
+        initial min_cond = 0;
+        initial .b = zb_new();
+        initial .vc = 0;
+        initial .sc = 0;
+        initial .ac = 0;
+        initial .used_tmp = false;
+        while i < n;
+        op = get_byte(f.ops, i, -1);
+        if op == ZIR_OP[#if] {
+            match classify_select_site(f, i, min_cond, cfg) {
+                #noMatch -> {
+                    b' = zb_op2(b, op, get_byte(f.arg0, i, 0), get_byte(f.arg1, i, 0));
+                    i' = i + 1;
+                    min_cond' = i + 1;
+                },
+                site -> {
+                    (nb, need_tmp) = emit_collapsed_site(b, f, site, scratch_idx);
+                    b' = nb;
+                    used_tmp' = used_tmp || need_tmp;
+                    match site.kind {
+                        #valueDiamond -> {
+                            vc' = vc + 1;
+                        },
+                        #voidSetDiamond -> {
+                            sc' = sc + 1;
+                        },
+                        #singleArmCmov -> {
+                            ac' = ac + 1;
+                        },
+                    };
+                    i' = site.end_idx + 1;
+                    min_cond' = site.end_idx + 1;
+                },
+            };
+        } else {
+            b' = zb_op2(b, op, get_byte(f.arg0, i, 0), get_byte(f.arg1, i, 0));
+            i' = i + 1;
+            if is_ctrl_boundary(op) {
+                min_cond' = i + 1;
+            };
+        };
+    };
+    nf = f with { ops = st.b.ops, arg0 = st.b.arg0, arg1 = st.b.arg1 };
+    PassOnceOut(func: nf, val_cnt: st.vc, void_cnt: st.sc, arm_cnt: st.ac, used_scratch: st.used_tmp)
+}
+
+/// Runs the branchless Wasm `select` diamond collapse pass on [f] with explicit [cfg], skipping `@cryptosafe`
+/// functions verbatim.
+///
+/// ## Params
+/// - [f]: Input Low-ZIR function.
+/// - [is_cryptosafe]: When `true`, returns [f] untouched with `skipped_cryptosafe: true`.
+/// - [cfg]: Cost and iteration limits.
+///
+/// ## Returns
+/// Optimized [ZirFunc] paired with rewrite audit counters.
+opt_wasm_select_func_cfg(f: ZirFunc, is_cryptosafe: bool, cfg: WasmSelectOptCfg) -> WasmSelectFuncResult {
+    if is_cryptosafe || f.ops.len != f.arg0.len || f.ops.len != f.arg1.len {
+        WasmSelectFuncResult(func: f, stats: empty_stats(is_cryptosafe))
+    } else {
+        scratch_slot = f.param_types.len + f.local_types.len;
+        fp = loop iter {
+            initial .cur = f;
+            initial .vc = 0;
+            initial .sc = 0;
+            initial .ac = 0;
+            initial .used_tmp = false;
+            initial .iters = 0;
+            initial .chg = true;
+            while iter < cfg.max_iters && chg;
+            p = run_select_pass_once(cur, cfg, scratch_slot);
+            delta = p.val_cnt + p.void_cnt + p.arm_cnt;
+            cur' = p.func;
+            vc' = vc + p.val_cnt;
+            sc' = sc + p.void_cnt;
+            ac' = ac + p.arm_cnt;
+            used_tmp' = used_tmp || p.used_scratch;
+            iters' = iters + 1;
+            chg' = delta > 0;
+        };
+        final_fn = if fp.used_tmp {
+            fp.cur with { local_types = fp.cur.local_types.push(WASM_VAL[#i32]) }
+        } else { fp.cur };
+        tot = fp.vc + fp.sc + fp.ac;
+        st = WasmSelectOptStats(
+            value_diamonds_collapsed: fp.vc,
+            void_set_diamonds_collapsed: fp.sc,
+            single_arm_cmovs_collapsed: fp.ac,
+            total_selects_emitted: tot,
+            scratch_locals_added: if fp.used_tmp then 1 else 0,
+            iters_run: fp.iters,
+            skipped_cryptosafe: false,
+        );
+        WasmSelectFuncResult(func: final_fn, stats: st)
+    }
+}
+
+/// Runs the branchless Wasm `select` diamond collapse pass on [f] using default limits.
+opt_wasm_select_func(f: ZirFunc, is_cryptosafe: bool) -> WasmSelectFuncResult = opt_wasm_select_func_cfg(
+    f,
+    is_cryptosafe,
+    wasm_select_default_cfg(),
+);
+
+/// Runs the branchless Wasm `select` diamond collapse pass across every function in [m] with [cfg], skipping
+/// `@cryptosafe` modules verbatim.
+opt_wasm_select_module_cfg(m: ZirModule, cfg: WasmSelectOptCfg) -> WasmSelectModResult = if m.is_cryptosafe {
+    WasmSelectModResult(module: m, stats: empty_stats(true))
+} else {
+    st = loop i {
+        initial .out: [ZirFunc] = [];
+        initial .agg = empty_stats(false);
+        while i < m.funcs.len;
+        r = opt_wasm_select_func_cfg(m.funcs[i], false, cfg);
+        out' = out.push(r.func);
+        agg' = merge_stats(agg, r.stats);
+    };
+    WasmSelectModResult(module: m with { funcs = st.out }, stats: st.agg)
+};
+
+/// Runs the branchless Wasm `select` diamond collapse pass across [m] using default limits.
+opt_wasm_select_module(m: ZirModule) -> WasmSelectModResult = opt_wasm_select_module_cfg(
+    m,
+    wasm_select_default_cfg(),
+);
+
+/// Convenience wrapper returning only the collapsed [ZirFunc] (skipping `@cryptosafe` verbatim).
+wasm_select_collapse_func(f: ZirFunc, is_cryptosafe: bool) -> ZirFunc = opt_wasm_select_func(
+    f,
+    is_cryptosafe,
+).func;
+
+/// Convenience wrapper returning only the collapsed [ZirModule] (skipping `@cryptosafe` verbatim).
+wasm_select_collapse_module(m: ZirModule) -> ZirModule = opt_wasm_select_module(m).module;

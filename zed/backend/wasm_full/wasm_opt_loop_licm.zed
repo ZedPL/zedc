@@ -1,0 +1,298 @@
+//! WebAssembly Loop-Invariant Code Motion (LICM) pass for `zed/backend/wasm_full/` (`PortCaps = []`).
+//!
+//! Hoists loop-invariant linear-memory `(data_ptr, len)` loads and non-trivial constants out of structured
+//! Wasm `loop` bodies into newly allocated loop-invariant locals, while preserving trap safety,
+//! memory-aliasing soundness, and verbatim `@cryptosafe` invariance.
+
+import consts.{WASM_LIMITS};
+import leb128.{get_byte};
+import lower_ir.{ZIR_OP, ZirBuilder, ZirFunc, ZirModule, zb_new, zb_op1, zb_op2};
+import wasm_opt_loop_licm_helpers.{
+    LICM_CFG,
+    LICM_KIND,
+    LICM_MEM_FLAG,
+    LicmCand,
+    LicmSite,
+    LoopSummary,
+    WasmLicmStats,
+    licm_analyze_loop,
+    licm_const_val_ty,
+    licm_empty_stats,
+    licm_find_cand,
+    licm_find_loop_end,
+    licm_find_loop_positions,
+    licm_is_branch_or_exit_op,
+    licm_is_hoistable_const,
+    licm_is_load_op,
+    licm_load_val_ty,
+    licm_load_width,
+    licm_merge_stats,
+};
+
+/// Per-function result of `opt_wasm_loop_licm_func` with rewrite audit statistics.
+struct WasmLicmFuncResult { func: ZirFunc, stats: WasmLicmStats }
+
+/// Per-module result of `opt_wasm_loop_licm_module` with aggregated rewrite statistics.
+struct WasmLicmModuleResult { module: ZirModule, stats: WasmLicmStats }
+
+/// Deduplicates or allocates a new [LicmCand] local slot, returning `-1` if local/hoist caps are hit.
+local add_or_get_cand(
+    cands: [LicmCand],
+    num_locals: int,
+    kind: int,
+    op: int,
+    a0: int,
+    a1: int,
+    val_ty: int,
+) -> ([LicmCand], int) {
+    hit = licm_find_cand(cands, kind, op, a0, a1);
+    if hit >= 0 { (cands, cands[hit].dst_local) } else if cands.len >= LICM_CFG[#maxHoistPerLoop]
+        || num_locals + cands.len >= WASM_LIMITS[#maxLocals] { (cands, -1) } else {
+        dst = num_locals + cands.len;
+        (cands.push(LicmCand(kind:, op:, a0:, a1:, val_ty:, dst_local: dst)), dst)
+    }
+}
+
+/// Checks whether `[i, i + 1]` is a trap-safe, alias-safe hoistable linear-memory load.
+local try_match_load(
+    f: ZirFunc,
+    i: int,
+    end_pos: int,
+    num_locals: int,
+    sum: LoopSummary,
+    depth: int,
+    pre_br: bool,
+) -> (int, int, int, int, int) {
+    if sum.has_call || depth != 0 || i + 1 >= end_pos { (0, 0, 0, 0, 0) } else {
+        op0 = get_byte(f.ops, i, -1);
+        a0 = get_byte(f.arg0, i, 0);
+        op1 = get_byte(f.ops, i + 1, -1);
+        off = get_byte(f.arg0, i + 1, 0);
+        flag = get_byte(f.arg1, i + 1, 0);
+        alias_ok = !sum.has_store || flag == LICM_MEM_FLAG[#immutHeader];
+        if !licm_is_load_op(op1) || off < 0 || !alias_ok { (0, 0, 0, 0, 0) } else {
+            w = licm_load_width(op1);
+            vt = licm_load_val_ty(op1);
+            if op0 == ZIR_OP[#localGet] && a0 >= 0 && a0 < num_locals && !sum.written[a0] {
+                if pre_br || off + w <= get_byte(sum.entry_end, a0, 0) {
+                    (LICM_KIND[#memLocalLoad], op1, a0, off, vt)
+                } else { (0, 0, 0, 0, 0) }
+            } else if op0 == ZIR_OP[#i32Const] && a0 >= 0 {
+                if pre_br || a0 + off + w <= sum.const_entry_end {
+                    (LICM_KIND[#memConstLoad], op1, a0, off, vt)
+                } else { (0, 0, 0, 0, 0) }
+            } else { (0, 0, 0, 0, 0) }
+        }
+    }
+}
+
+/// Collects deduplicated hoistable candidates and ordered replacement sites for `[loop_pos, end_pos]`.
+local collect_loop_plan(f: ZirFunc, loop_pos: int, end_pos: int, num_locals: int, sum: LoopSummary) -> (
+    [LicmCand],
+    [LicmSite],
+) {
+    st = loop {
+        initial i = loop_pos + 1;
+        initial depth = 0;
+        initial pre_br = true;
+        initial .cands: [LicmCand] = [];
+        initial .sites: [LicmSite] = [];
+        while i < end_pos;
+        (lk, lop, la0, loff, lvt) = try_match_load(f, i, end_pos, num_locals, sum, depth, pre_br);
+        if lk != 0 {
+            (nc, dst) = add_or_get_cand(cands, num_locals, lk, lop, la0, loff, lvt);
+            if dst >= 0 {
+                cands' = nc;
+                sites' = sites.push(LicmSite(pos: i, span: 2, dst_local: dst, is_load: true));
+            };
+            i' = i + 2;
+        } else {
+            op0 = get_byte(f.ops, i, -1);
+            a0 = get_byte(f.arg0, i, 0);
+            a1 = get_byte(f.arg1, i, 0);
+            if licm_is_hoistable_const(op0, a0) {
+                (nc, dst) = add_or_get_cand(
+                    cands,
+                    num_locals,
+                    LICM_KIND[#constVal],
+                    op0,
+                    a0,
+                    a1,
+                    licm_const_val_ty(op0),
+                );
+                if dst >= 0 {
+                    cands' = nc;
+                    sites' = sites.push(LicmSite(pos: i, span: 1, dst_local: dst, is_load: false));
+                };
+            } else {
+                if op0 == ZIR_OP[#block] || op0 == ZIR_OP[#loop] || op0 == ZIR_OP[#if] {
+                    depth' = depth + 1;
+                } else if op0 == ZIR_OP[#end] {
+                    depth' = if depth > 0 then depth - 1 else 0;
+                };
+                if depth == 0 && licm_is_branch_or_exit_op(op0) {
+                    pre_br' = false;
+                };
+            };
+            i' = i + 1;
+        };
+    };
+    (st.cands, st.sites)
+}
+
+/// Copies instructions `[lo, hi)` verbatim from [f] onto [b].
+local copy_range(b: ZirBuilder, f: ZirFunc, lo: int, hi: int) -> ZirBuilder = loop {
+    initial i = lo;
+    initial .out = b;
+    while i < hi;
+    out' = zb_op2(out, get_byte(f.ops, i, 0), get_byte(f.arg0, i, 0), get_byte(f.arg1, i, 0));
+    i' = i + 1;
+}.out;
+
+/// Emits stack-neutral preheader initializations `<expr>; local.set $dst` for every hoisted candidate.
+local emit_preheader(b: ZirBuilder, cands: [LicmCand]) -> ZirBuilder = loop k {
+    initial .out = b;
+    while k < cands.len;
+    c = cands[k];
+    b1 = if c.kind == LICM_KIND[#memLocalLoad] {
+        zb_op1(zb_op1(out, ZIR_OP[#localGet], c.a0), c.op, c.a1)
+    } else if c.kind == LICM_KIND[#memConstLoad] {
+        zb_op1(zb_op1(out, ZIR_OP[#i32Const], c.a0), c.op, c.a1)
+    } else { zb_op2(out, c.op, c.a0, c.a1) };
+    out' = zb_op1(b1, ZIR_OP[#localSet], c.dst_local);
+}.out;
+
+/// Rewrites loop body `[loop_pos + 1, end_pos)`, substituting each [LicmSite] with `local.get $dst`.
+local rewrite_loop_body(
+    b: ZirBuilder,
+    f: ZirFunc,
+    loop_pos: int,
+    end_pos: int,
+    sites: [LicmSite],
+) -> ZirBuilder = loop {
+    initial i = loop_pos + 1;
+    initial si = 0;
+    initial .out = b;
+    while i < end_pos;
+    if si < sites.len && sites[si].pos == i {
+        out' = zb_op1(out, ZIR_OP[#localGet], sites[si].dst_local);
+        i' = i + sites[si].span;
+        si' = si + 1;
+    } else {
+        out' = zb_op2(out, get_byte(f.ops, i, 0), get_byte(f.arg0, i, 0), get_byte(f.arg1, i, 0));
+        i' = i + 1;
+    };
+}.out;
+
+/// Tallies hoisted loads/consts and replaced sites for one transformed loop.
+local build_loop_stats(cands: [LicmCand], sites: [LicmSite]) -> WasmLicmStats {
+    cs = loop i {
+        initial .ld = 0;
+        initial .co = 0;
+        while i < cands.len;
+        if cands[i].kind == LICM_KIND[#constVal] {
+            co' = co + 1;
+        } else {
+            ld' = ld + 1;
+        };
+    };
+    ss = loop j {
+        initial .ld = 0;
+        initial .co = 0;
+        while j < sites.len;
+        if sites[j].is_load {
+            ld' = ld + 1;
+        } else {
+            co' = co + 1;
+        };
+    };
+    WasmLicmStats(
+        loops_scanned: 1,
+        loops_transformed: 1,
+        hoisted_loads: cs.ld,
+        hoisted_consts: cs.co,
+        replaced_load_sites: ss.ld,
+        replaced_const_sites: ss.co,
+        locals_added: cands.len,
+        skipped_cryptosafe: false,
+    )
+}
+
+/// Applies LICM to one structured `loop` starting at [loop_pos] in [f].
+local apply_loop_licm_one(f: ZirFunc, loop_pos: int) -> (ZirFunc, WasmLicmStats) {
+    end_pos = licm_find_loop_end(f.ops, loop_pos);
+    if end_pos < 0 { (f, licm_empty_stats(false)) } else {
+        num_locals = f.param_types.len + f.local_types.len;
+        sum = licm_analyze_loop(f, loop_pos, end_pos, num_locals);
+        (cands, sites) = collect_loop_plan(f, loop_pos, end_pos, num_locals, sum);
+        if cands.len == 0 { (f, licm_empty_stats(false) with { loops_scanned = 1 }) } else {
+            new_locs = loop k {
+                initial .lt = f.local_types;
+                while k < cands.len;
+                lt' = lt.push(cands[k].val_ty);
+            }.lt;
+            b0 = emit_preheader(copy_range(zb_new(), f, 0, loop_pos), cands);
+            b1 = zb_op2(
+                b0,
+                get_byte(f.ops, loop_pos, 0),
+                get_byte(f.arg0, loop_pos, 0),
+                get_byte(f.arg1, loop_pos, 0),
+            );
+            b2 = copy_range(rewrite_loop_body(b1, f, loop_pos, end_pos, sites), f, end_pos, f.ops.len);
+            nf = f with { local_types = new_locs, ops = b2.ops, arg0 = b2.arg0, arg1 = b2.arg1 };
+            (nf, build_loop_stats(cands, sites))
+        }
+    }
+}
+
+/// Runs WebAssembly Loop-Invariant Code Motion over one [ZirFunc], skipping `@cryptosafe` verbatim.
+///
+/// ## Params
+/// - [f]: Input Low-ZIR function.
+/// - [is_cryptosafe]: When `true`, returns [f] completely unchanged with `skipped_cryptosafe = true`.
+///
+/// ## Returns
+/// [WasmLicmFuncResult] containing the transformed function and exact hoisting statistics.
+opt_wasm_loop_licm_func(f: ZirFunc, is_cryptosafe: bool) -> WasmLicmFuncResult {
+    if is_cryptosafe { WasmLicmFuncResult(func: f, stats: licm_empty_stats(true)) } else if f.ops.len
+        != f.arg0.len
+        || f.ops.len != f.arg1.len { WasmLicmFuncResult(func: f, stats: licm_empty_stats(false)) } else {
+        lps = licm_find_loop_positions(f.ops);
+        st = loop {
+            initial idx = lps.len - 1;
+            initial .cur_f = f;
+            initial .acc = licm_empty_stats(false);
+            while idx >= 0;
+            (nf, ls) = apply_loop_licm_one(cur_f, get_byte(lps, idx, -1));
+            cur_f' = nf;
+            acc' = licm_merge_stats(acc, ls);
+            idx' = idx - 1;
+        };
+        WasmLicmFuncResult(func: st.cur_f, stats: st.acc)
+    }
+}
+
+/// Runs WebAssembly Loop-Invariant Code Motion over every function in [m], skipping `@cryptosafe` modules
+/// verbatim.
+///
+/// ## Params
+/// - [m]: Input Low-ZIR module.
+///
+/// ## Returns
+/// [WasmLicmModuleResult] containing the optimized module and aggregated hoisting statistics.
+opt_wasm_loop_licm_module(m: ZirModule) -> WasmLicmModuleResult {
+    if m.is_cryptosafe { WasmLicmModuleResult(module: m, stats: licm_empty_stats(true)) } else {
+        st = loop i {
+            initial .out: [ZirFunc] = [];
+            initial .acc = licm_empty_stats(false);
+            while i < m.funcs.len;
+            r = opt_wasm_loop_licm_func(m.funcs[i], false);
+            out' = out.push(r.func);
+            acc' = licm_merge_stats(acc, r.stats);
+        };
+        WasmLicmModuleResult(module: m with { funcs = st.out }, stats: st.acc)
+    }
+}
+
+/// Convenience wrapper returning the LICM-optimized [ZirModule] (verbatim when `m.is_cryptosafe`).
+opt_wasm_loop_licm_zir_module(m: ZirModule) -> ZirModule = opt_wasm_loop_licm_module(m).module;

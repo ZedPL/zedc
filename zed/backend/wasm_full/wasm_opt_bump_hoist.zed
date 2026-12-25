@@ -1,0 +1,493 @@
+//! Linear-Memory Bump-Allocator Bounds-Check Hoisting/Coalescing & Non-Escaping Small Struct/Tuple
+//! Scalarization for `zed/backend/wasm_full/` (`PortCaps = []`).
+//!
+//! 1. **Small Struct / Tuple Scalarization (SROA)**: Promotes non-escaping linear-memory structs/tuples
+//!    (`1..=4` scalar fields, `<= 32` bytes) directly into Wasm locals (`local.set`/`local.get`), eliding
+//!    heap allocation, bounds checks, and linear-memory load/store traffic.
+//! 2. **Straight-Line Bump-Check Coalescing**: Merges `N >= 2` consecutive linear-memory bump allocations
+//!    into a single overflow-safe pre-check (`base + total >u limit || end <u base`) and one `global.set`.
+//! 3. **Loop-Invariant Bump-Check Hoisting**: Hoists counted-loop per-iteration bump bounds checks into the
+//!    loop preheader (`trip_count * aligned_iter_bytes`), leaving unchecked pointer bumps inside the loop.
+//! 4. **`@cryptosafe` Verbatim Preservation**: All three transforms strictly skip `@cryptosafe` functions.
+
+import consts.{WASM_OP, WASM_VAL};
+import wasm_opt_bump_hoist_helpers.{
+    BUMP_CFG,
+    BumpAllocSite,
+    BumpCoalescePlan,
+    BumpEvalOutcome,
+    BumpHoistResult,
+    BumpHoistStatus,
+    BumpLoopSpec,
+    BumpOptRegion,
+    LoopBumpPlan,
+    ScalarizePlan,
+    ScalarizeStatus,
+    SmallStructSpec,
+    StructAccessOp,
+    align_up,
+    checked_add_ok,
+    checked_mul_ok,
+    concat_bytes,
+    emit_bump_bounds_guard,
+    emit_counted_loop_latch,
+    emit_i32_const,
+    emit_mem_accesses,
+    emit_op_u,
+    emit_scalar_accesses,
+    emit_single_bump_alloc,
+    emit_unchecked_bump_offset,
+    find_matching_field,
+    is_valid_align,
+    validate_struct_layout,
+};
+
+// --- 1. Straight-Line Bump-Allocator Bounds-Check Coalescing ---
+
+local mk_coalesce_err(status: BumpHoistStatus, n: int) -> BumpCoalescePlan = BumpCoalescePlan(
+    ok: false,
+    status:,
+    total_bytes: 0,
+    site_offsets: [],
+    checks_before: n,
+    checks_after: n,
+);
+
+/// Plans straight-line coalescing for [sites], failing closed on `@cryptosafe`, intervening effects,
+/// control-flow splits, invalid sizes/alignments, or 32-bit overflow.
+plan_bump_coalesce(sites: [BumpAllocSite], is_cryptosafe: bool) -> BumpCoalescePlan {
+    n = sites.len;
+    if is_cryptosafe { mk_coalesce_err(#skippedCryptosafe, n) } else if n < 2 {
+        mk_coalesce_err(#nothingToCoalesce, n)
+    } else {
+        st = loop i {
+            initial .off = 0;
+            initial .offs: [int] = [];
+            initial .err: BumpHoistStatus = #coalesced;
+            while i < n && err == #coalesced;
+            s = sites[i];
+            if s.has_intervening_effect || s.has_control_split {
+                err' = #interveningEffect;
+            } else if s.size_bytes <= 0 || !is_valid_align(s.align_bytes) || s.dst_local < 0 {
+                err' = #invalidAllocSpec;
+            } else {
+                a_off = align_up(off, s.align_bytes);
+                if !checked_add_ok(a_off, s.size_bytes, BUMP_CFG[#maxReserveBytes]) {
+                    err' = #overflowRisk;
+                } else {
+                    offs' = offs.push(a_off);
+                    off' = a_off + s.size_bytes;
+                };
+            };
+        };
+        if st.err != #coalesced { mk_coalesce_err(st.err, n) } else {
+            BumpCoalescePlan(
+                ok: true,
+                status: #coalesced,
+                total_bytes: st.off,
+                site_offsets: st.offs,
+                checks_before: n,
+                checks_after: 1,
+            )
+        }
+    }
+}
+
+/// Emits Wasm bytecode for straight-line [sites]: either 1 coalesced bounds guard + unchecked offsets when
+/// [plan] succeeds, or verbatim per-site checked bump allocations when [plan] is rejected/`@cryptosafe`.
+emit_coalesced_bump_wasm(
+    buf: [int],
+    sites: [BumpAllocSite],
+    hp_g: int,
+    lim_g: int,
+    oom_fn: int,
+    base_l: int,
+    end_l: int,
+    is_cryptosafe: bool,
+) -> ([int], BumpCoalescePlan) {
+    plan = plan_bump_coalesce(sites, is_cryptosafe);
+    if plan.ok {
+        b0 = emit_bump_bounds_guard(buf, hp_g, lim_g, oom_fn, base_l, end_l, plan.total_bytes);
+        b1 = loop i {
+            initial .out = b0;
+            while i < sites.len;
+            out' = emit_unchecked_bump_offset(out, base_l, plan.site_offsets[i], sites[i].dst_local);
+        }.out;
+        (b1, plan)
+    } else {
+        b1 = loop i {
+            initial .out = buf;
+            while i < sites.len;
+            s = sites[i];
+            sz = if s.size_bytes > 0 then s.size_bytes else 0;
+            out' = emit_single_bump_alloc(out, hp_g, lim_g, oom_fn, base_l, end_l, s.dst_local, sz);
+        }.out;
+        (b1, plan)
+    }
+}
+
+// --- 2. Loop-Invariant Bump-Allocator Bounds-Check Hoisting ---
+
+local mk_loop_err(status: BumpHoistStatus, tc: int) -> LoopBumpPlan = LoopBumpPlan(
+    ok: false,
+    status:,
+    aligned_iter_bytes: 0,
+    total_bytes: 0,
+    checks_before: if tc > 0 then tc else 0,
+    checks_after: if tc > 0 then tc else 0,
+);
+
+/// Plans loop-invariant bump-check hoisting for [spec], failing closed on `@cryptosafe`, empty trip count,
+/// inner `memory.grow`, non-invariant limit, dynamic size, invalid alignment, or multiplication overflow.
+plan_loop_bump_hoist(spec: BumpLoopSpec, is_cryptosafe: bool) -> LoopBumpPlan {
+    if is_cryptosafe { mk_loop_err(#skippedCryptosafe, spec.trip_count) } else if spec.trip_count <= 0 {
+        mk_loop_err(#emptyTrip, 0)
+    } else if spec.has_dynamic_size { mk_loop_err(#dynamicSize, spec.trip_count) } else if spec.has_inner_grow
+        || !spec.limit_invariant { mk_loop_err(#nonInvariant, spec.trip_count) } else if spec.iter_bytes <= 0
+        || !is_valid_align(spec.iter_align) { mk_loop_err(#invalidAllocSpec, spec.trip_count) } else {
+        a_iter = align_up(spec.iter_bytes, spec.iter_align);
+        if !checked_mul_ok(spec.trip_count, a_iter, BUMP_CFG[#maxReserveBytes]) {
+            mk_loop_err(#overflowRisk, spec.trip_count)
+        } else {
+            LoopBumpPlan(
+                ok: true,
+                status: #hoisted,
+                aligned_iter_bytes: a_iter,
+                total_bytes: spec.trip_count * a_iter,
+                checks_before: spec.trip_count,
+                checks_after: 1,
+            )
+        }
+    }
+}
+
+/// Emits a counted Wasm loop for [spec] using induction local [iv_local] and per-iteration pointer local
+/// [dst_local]: hoisted single preheader bounds check when [plan] succeeds, or per-iteration check otherwise.
+emit_hoisted_loop_bump_wasm(
+    buf: [int],
+    spec: BumpLoopSpec,
+    iv_local: int,
+    dst_local: int,
+    is_cryptosafe: bool,
+) -> ([int], LoopBumpPlan) {
+    plan = plan_loop_bump_hoist(spec, is_cryptosafe);
+    if plan.ok {
+        b0 = emit_bump_bounds_guard(
+            buf,
+            spec.hp_global,
+            spec.limit_global,
+            spec.oom_func,
+            spec.base_local,
+            spec.end_local,
+            plan.total_bytes,
+        );
+        b1 = emit_op_u(emit_i32_const(b0, 0), WASM_OP[#localSet], iv_local)
+            .push(WASM_OP[#loop])
+            .push(WASM_VAL[#blockVoid]);
+        b2 = emit_unchecked_bump_offset(b1, spec.base_local, 0, dst_local);
+        b3 = emit_op_u(
+            emit_i32_const(emit_op_u(b2, WASM_OP[#localGet], spec.base_local), plan.aligned_iter_bytes).push(
+                WASM_OP[#i32Add],
+            ),
+            WASM_OP[#localSet],
+            spec.base_local,
+        );
+        (emit_counted_loop_latch(b3, iv_local, spec.trip_count), plan)
+    } else {
+        b0 = emit_op_u(emit_i32_const(buf, 0), WASM_OP[#localSet], iv_local)
+            .push(WASM_OP[#loop])
+            .push(WASM_VAL[#blockVoid]);
+        sz = if spec.iter_bytes > 0 then spec.iter_bytes else 0;
+        b1 = emit_single_bump_alloc(
+            b0,
+            spec.hp_global,
+            spec.limit_global,
+            spec.oom_func,
+            spec.base_local,
+            spec.end_local,
+            dst_local,
+            sz,
+        );
+        tc = if spec.trip_count > 0 then spec.trip_count else 0;
+        (emit_counted_loop_latch(b1, iv_local, tc), plan)
+    }
+}
+
+// --- 3. Non-Escaping Small Struct / Tuple Scalarization into Wasm Locals ---
+
+local mk_scal_err(status: ScalarizeStatus) -> ScalarizePlan = ScalarizePlan(
+    ok: false,
+    status:,
+    field_locals: [],
+    field_types: [],
+    bytes_saved: 0,
+);
+
+/// Verifies every access in [accesses] targeting [spec.struct_id] matches a declared field's offset & type.
+local all_struct_accesses_valid(spec: SmallStructSpec, accesses: [StructAccessOp]) -> bool = loop i {
+    initial .ok = true;
+    while i < accesses.len && ok;
+    a = accesses[i];
+    ok' = if a.struct_id != spec.struct_id { true } else {
+        find_matching_field(spec.fields, a.offset, a.val_type) >= 0 && a.val_local >= 0
+    };
+}.ok;
+
+/// Plans SROA scalarization of [spec] into fresh Wasm locals starting at [next_local], failing closed on
+/// `@cryptosafe`, any escape path, dynamic offsets, aliasing, invalid layout, or mismatched accesses.
+plan_struct_scalarization(
+    spec: SmallStructSpec,
+    accesses: [StructAccessOp],
+    next_local: int,
+    is_cryptosafe: bool,
+) -> ScalarizePlan {
+    if is_cryptosafe { mk_scal_err(#skippedCryptosafe) } else if spec.escapes_return {
+        mk_scal_err(#escapesReturn)
+    } else if spec.escapes_mem_store { mk_scal_err(#escapesMemStore) } else if spec.escapes_call {
+        mk_scal_err(#escapesCall)
+    } else if spec.escapes_global { mk_scal_err(#escapesGlobal) } else if spec.has_dynamic_offset {
+        mk_scal_err(#dynamicOffset)
+    } else if spec.has_ptr_alias { mk_scal_err(#ptrAliased) } else if spec.fields.len == 0
+        || spec.fields.len > BUMP_CFG[#maxScalarFields] {
+        mk_scal_err(#tooManyFields)
+    } else if spec.total_bytes > BUMP_CFG[#maxScalarBytes] { mk_scal_err(#tooLarge) } else if !is_valid_align(
+        spec.align_bytes,
+    )
+        || !validate_struct_layout(spec.fields, spec.total_bytes) {
+        mk_scal_err(#invalidLayout)
+    } else if !all_struct_accesses_valid(spec, accesses) { mk_scal_err(#invalidAccess) } else {
+        st = loop i {
+            initial .locs: [int] = [];
+            initial .tys: [int] = [];
+            while i < spec.fields.len;
+            locs' = locs.push(next_local + i);
+            tys' = tys.push(spec.fields[i].val_type);
+        };
+        ScalarizePlan(
+            ok: true,
+            status: #scalarized,
+            field_locals: st.locs,
+            field_types: st.tys,
+            bytes_saved: spec.total_bytes,
+        )
+    }
+}
+
+/// Emits Wasm bytecode for [spec] and its [accesses]: zero-allocation `local.set`/`local.get` when [plan]
+/// succeeds, or heap bump allocation + linear-memory loads/stores when rejected or `@cryptosafe`.
+emit_scalarized_struct_wasm(
+    buf: [int],
+    spec: SmallStructSpec,
+    accesses: [StructAccessOp],
+    hp_g: int,
+    lim_g: int,
+    oom_fn: int,
+    base_l: int,
+    end_l: int,
+    next_local: int,
+    is_cryptosafe: bool,
+) -> ([int], ScalarizePlan) {
+    plan = plan_struct_scalarization(spec, accesses, next_local, is_cryptosafe);
+    if plan.ok { (emit_scalar_accesses(buf, spec, accesses, plan.field_locals), plan) } else {
+        sz = if spec.total_bytes > 0 then spec.total_bytes else 0;
+        b0 = emit_single_bump_alloc(buf, hp_g, lim_g, oom_fn, base_l, end_l, spec.ptr_local, sz);
+        (emit_mem_accesses(b0, spec, accesses), plan)
+    }
+}
+
+// --- 4. Unified Pipeline & Deterministic Differential Evaluator ---
+
+/// Runs the full Wave O29 Wasm linear-memory optimization pipeline on [reg], skipping all transforms verbatim
+/// when `reg.is_cryptosafe == true`.
+optimize_wasm_bump_and_scalarize(reg: BumpOptRegion) -> BumpHoistResult {
+    s_st = loop i {
+        initial .buf: [int] = [];
+        initial .tys: [int] = [];
+        initial .nloc = reg.next_local;
+        initial .scal_cnt = 0;
+        initial .saved_b = 0;
+        initial .chk_after = 0;
+        while i < reg.structs.len;
+        (nb, sp) = emit_scalarized_struct_wasm(
+            buf,
+            reg.structs[i],
+            reg.accesses,
+            reg.hp_global,
+            reg.limit_global,
+            reg.oom_func,
+            reg.base_local,
+            reg.end_local,
+            nloc,
+            reg.is_cryptosafe,
+        );
+        buf' = nb;
+        tys' = concat_bytes(tys, sp.field_types);
+        nloc' = nloc + sp.field_locals.len;
+        scal_cnt' = if sp.ok then scal_cnt + 1 else scal_cnt;
+        saved_b' = saved_b + sp.bytes_saved;
+        chk_after' = if sp.ok then chk_after else chk_after + 1;
+    };
+    (b_coal, cplan) = emit_coalesced_bump_wasm(
+        s_st.buf,
+        reg.bump_sites,
+        reg.hp_global,
+        reg.limit_global,
+        reg.oom_func,
+        reg.base_local,
+        reg.end_local,
+        reg.is_cryptosafe,
+    );
+    (b_final, l_before, l_after, l_hoisted) = if !reg.has_loop { (b_coal, 0, 0, 0) } else {
+        (bl, lp) = emit_hoisted_loop_bump_wasm(
+            b_coal,
+            reg.loop_spec,
+            s_st.nloc,
+            s_st.nloc + 1,
+            reg.is_cryptosafe,
+        );
+        (bl, lp.checks_before, lp.checks_after, if lp.ok then 1 else 0)
+    };
+    chk_before = reg.structs.len + cplan.checks_before + l_before;
+    chk_after = s_st.chk_after + cplan.checks_after + l_after;
+    BumpHoistResult(
+        code: b_final.push(WASM_OP[#end]),
+        extra_local_types: s_st.tys,
+        checks_before: chk_before,
+        checks_after: chk_after,
+        checks_eliminated: chk_before - chk_after,
+        bumps_coalesced: if cplan.ok then reg.bump_sites.len else 0,
+        loops_hoisted: l_hoisted,
+        structs_scalarized: s_st.scal_cnt,
+        bytes_saved_from_heap: s_st.saved_b,
+        untouched_cryptosafe: reg.is_cryptosafe,
+    )
+}
+
+/// Deterministic unoptimized reference evaluator for straight-line bump sites + optional loop against initial
+/// `[init_hp, limit)` linear memory.
+eval_bump_region_unopt(
+    sites: [BumpAllocSite],
+    has_loop: bool,
+    lspec: BumpLoopSpec,
+    init_hp: int,
+    limit: int,
+) -> BumpEvalOutcome {
+    s1 = loop i {
+        initial .hp = init_hp;
+        initial .chks = 0;
+        initial .acc = 0;
+        initial .oom = false;
+        while i < sites.len && !oom;
+        s = sites[i];
+        a_hp = align_up(hp, s.align_bytes);
+        nxt = a_hp + s.size_bytes;
+        chks' = chks + 1;
+        if nxt > limit || nxt < a_hp {
+            oom' = true;
+        } else {
+            acc' = acc + a_hp * (i + 1);
+            hp' = nxt;
+        };
+    };
+    if s1.oom || !has_loop {
+        BumpEvalOutcome(
+            trapped_oom: s1.oom,
+            final_hp: s1.hp,
+            checks_executed: s1.chks,
+            heap_bytes_used: s1.hp - init_hp,
+            checksum: s1.acc,
+        )
+    } else {
+        s2 = loop k {
+            initial .hp = s1.hp;
+            initial .chks = s1.chks;
+            initial .acc = s1.acc;
+            initial .oom = false;
+            while k < lspec.trip_count && !oom;
+            step = align_up(lspec.iter_bytes, lspec.iter_align);
+            nxt = hp + step;
+            chks' = chks + 1;
+            if nxt > limit || nxt < hp {
+                oom' = true;
+            } else {
+                acc' = acc + hp;
+                hp' = nxt;
+            };
+        };
+        BumpEvalOutcome(
+            trapped_oom: s2.oom,
+            final_hp: s2.hp,
+            checks_executed: s2.chks,
+            heap_bytes_used: s2.hp - init_hp,
+            checksum: s2.acc,
+        )
+    }
+}
+
+/// Deterministic optimized evaluator for coalesced straight-line bumps + hoisted loop against
+/// `[init_hp, limit)`.
+eval_bump_region_opt(
+    sites: [BumpAllocSite],
+    has_loop: bool,
+    lspec: BumpLoopSpec,
+    init_hp: int,
+    limit: int,
+    is_cryptosafe: bool,
+) -> BumpEvalOutcome {
+    cp = plan_bump_coalesce(sites, is_cryptosafe);
+    (hp1, chk1, acc1, oom1) = if !cp.ok {
+        r0 = eval_bump_region_unopt(sites, false, lspec, init_hp, limit);
+        (r0.final_hp, r0.checks_executed, r0.checksum, r0.trapped_oom)
+    } else if init_hp + cp.total_bytes > limit || init_hp + cp.total_bytes < init_hp {
+        (init_hp, 1, 0, true)
+    } else {
+        acc = loop i {
+            initial .a = 0;
+            while i < sites.len;
+            a' = a + (init_hp + cp.site_offsets[i]) * (i + 1);
+        }.a;
+        (init_hp + cp.total_bytes, 1, acc, false)
+    };
+    if oom1 || !has_loop {
+        BumpEvalOutcome(
+            trapped_oom: oom1,
+            final_hp: hp1,
+            checks_executed: chk1,
+            heap_bytes_used: hp1 - init_hp,
+            checksum: acc1,
+        )
+    } else {
+        lp = plan_loop_bump_hoist(lspec, is_cryptosafe);
+        if !lp.ok {
+            r2 = eval_bump_region_unopt([], true, lspec, hp1, limit);
+            BumpEvalOutcome(
+                trapped_oom: r2.trapped_oom,
+                final_hp: r2.final_hp,
+                checks_executed: chk1 + r2.checks_executed,
+                heap_bytes_used: r2.final_hp - init_hp,
+                checksum: acc1 + r2.checksum,
+            )
+        } else if hp1 + lp.total_bytes > limit || hp1 + lp.total_bytes < hp1 {
+            BumpEvalOutcome(
+                trapped_oom: true,
+                final_hp: hp1,
+                checks_executed: chk1 + 1,
+                heap_bytes_used: hp1 - init_hp,
+                checksum: acc1,
+            )
+        } else {
+            lacc = loop k {
+                initial .a = acc1;
+                while k < lspec.trip_count;
+                a' = a + hp1 + k * lp.aligned_iter_bytes;
+            }.a;
+            BumpEvalOutcome(
+                trapped_oom: false,
+                final_hp: hp1 + lp.total_bytes,
+                checks_executed: chk1 + 1,
+                heap_bytes_used: hp1 + lp.total_bytes - init_hp,
+                checksum: lacc,
+            )
+        }
+    }
+}

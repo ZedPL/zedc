@@ -1,0 +1,491 @@
+//! Wave O29 AArch64 branch and conditional-select lowering pass (`PortCaps = []`).
+//!
+//! Fuses `CMP #0 + B.EQ/B.NE` into `CBZ`/`CBNZ`, bit-test branches (`TST #(1<<b) + B.EQ/B.NE`,
+//! `(x & (1<<b)) ==/!= 0`, `((x >> b) & 1) ==/!= 0`, and sign-bit `CMP #0 + B.LT/B.GE/B.MI`) into
+//! `TBZ`/`TBNZ`, and small branch diamonds into branchless `CSEL`/`CSINC`/`CSINV`. Skips `@cryptosafe`
+//! functions verbatim to preserve ARMv8.4-DIT constant-time invariants.
+
+import arm64_opt_branch_csel_helpers.{
+    OPT_CSEL_KIND,
+    arm64_classify_ir_arm_val,
+    arm64_compute_ir_cfg_spans,
+    arm64_count_branch_targets,
+    arm64_decode_tst_bit_imm,
+    arm64_encode_csel_zr,
+    arm64_encode_csinc_zr,
+    arm64_encode_csinv,
+    arm64_fuse_diamond_arms,
+    arm64_inspect_ir_arm,
+    arm64_invert_cond,
+    arm64_ir_const_i64,
+    arm64_ir_is_gpr,
+    arm64_match_cmp_zero,
+    arm64_match_diamond_arm_word,
+    arm64_match_ir_bit_test,
+    arm64_remap_branches,
+    arm64_word_branch_target_idx,
+    arm64_word_reads_nzcv,
+};
+import branch_relax.{enc_tbz_word};
+import consts.{A64_COND, A64_ENC, A64_OP, A64_REG};
+import decode.{decode_word};
+import encode.{encode_inst, mk_inst};
+import encode_ext.{in_signed};
+import ir.{IrFunc};
+import ir_consts.{IR_OP, ir_op_is_checked_int};
+import isa_tiers.{fill_i, gi, set_i};
+import lower_ops.{emit_load_vreg, emit_store_vreg, emit_w};
+import regalloc.{RegAllocResult};
+
+/// Wave O29 fused branch / conditional-select site kinds (`-1..=6`, bijective).
+OPT_BR_KIND = {
+    #none <-> -1,
+    #cbz <-> 0,
+    #cbnz <-> 1,
+    #tbz <-> 2,
+    #tbnz <-> 3,
+    #csel <-> 4,
+    #csinc <-> 5,
+    #csinv <-> 6,
+};
+
+/// Local structural limits, displacements, and arm classification tags.
+local OPT_K = {
+    #none -> -1,
+    #one_arm_disp -> 8,
+    #two_arm_disp -> 12,
+    #imm14_bits -> 14,
+    #bit63 -> 63,
+    #arm_mov -> 1,
+    #arm_inc -> 2,
+    #arm_inv -> 3,
+};
+
+/// Bijective map from integer compare `IR_OP` to AArch64 condition code.
+local IR_CMP_COND = {
+    IR_OP[#cmp_eq] <-> A64_COND[#eq],
+    IR_OP[#cmp_ne] <-> A64_COND[#ne],
+    IR_OP[#cmp_lt] <-> A64_COND[#lt],
+    IR_OP[#cmp_le] <-> A64_COND[#le],
+    IR_OP[#cmp_gt] <-> A64_COND[#gt],
+};
+
+/// Output of the machine-word `arm64_opt_branch_csel_words` peephole pass.
+struct Arm64BranchCselResult {
+    words: [int],
+    cbz_fused: int,
+    tbz_fused: int,
+    csel_fused: int,
+    csinc_fused: int,
+    csinv_fused: int,
+    skipped_cryptosafe: bool,
+}
+
+/// Detected Low-ZIR branch or small-diamond lowering site for `CBZ`/`CBNZ`/`TBZ`/`TBNZ`/`CSEL`/`CSINC`/
+/// `CSINV`.
+struct Arm64IrBranchSite {
+    blk: int,
+    kind: int,
+    reg_v: int,
+    bit: int,
+    cond: int,
+    lhs_v: int,
+    rhs_v: int,
+    dst_v: int,
+    then_v: int,
+    else_v: int,
+    true_blk: int,
+    false_blk: int,
+    skip_tb: int,
+    skip_eb: int,
+}
+
+/// Summary plan returned by `arm64_analyze_branch_csel_ir`.
+struct Arm64IrBranchPlan {
+    sites: [Arm64IrBranchSite],
+    cbz_count: int,
+    tbz_count: int,
+    csel_count: int,
+    csinc_count: int,
+    csinv_count: int,
+    skipped_cryptosafe: bool,
+}
+
+/// Empty placeholder [Arm64IrBranchSite] for fail-closed misses.
+arm64_empty_branch_site() -> Arm64IrBranchSite = Arm64IrBranchSite(
+    blk: OPT_K[#none],
+    kind: OPT_BR_KIND[#none],
+    reg_v: OPT_K[#none],
+    bit: 0,
+    cond: 0,
+    lhs_v: OPT_K[#none],
+    rhs_v: OPT_K[#none],
+    dst_v: OPT_K[#none],
+    then_v: OPT_K[#none],
+    else_v: OPT_K[#none],
+    true_blk: OPT_K[#none],
+    false_blk: OPT_K[#none],
+    skip_tb: OPT_K[#none],
+    skip_eb: OPT_K[#none],
+);
+
+/// Builds an unchanged [Arm64BranchCselResult] (used for `@cryptosafe` skip or fail-closed overflow).
+local mk_noop_word_res(words: [int], skipped: bool) -> Arm64BranchCselResult = Arm64BranchCselResult(
+    words:,
+    cbz_fused: 0,
+    tbz_fused: 0,
+    csel_fused: 0,
+    csinc_fused: 0,
+    csinv_fused: 0,
+    skipped_cryptosafe: skipped,
+);
+
+/// Builds a `CBZ`/`CBNZ`/`TBZ`/`TBNZ` [Arm64IrBranchSite].
+local mk_br_site(
+    blk: int,
+    kind: int,
+    reg_v: int,
+    bit: int,
+    tb: int,
+    eb: int,
+) -> Arm64IrBranchSite = arm64_empty_branch_site() with {
+    blk = blk,
+    kind = kind,
+    reg_v = reg_v,
+    bit = bit,
+    true_blk = tb,
+    false_blk = eb,
+};
+
+/// Checks if a 2-arm small diamond (`B.cond +12; else_op; B +8; then_op`) fuses to `CSEL`/`CSINC`/`CSINV`.
+local try_word_2arm_diamond(words: [int], targets: [int], i: int) -> (int, int) {
+    if i + 3 >= words.len
+        || gi(targets, i + 1, 0) != 0
+        || gi(targets, i + 2, 0) != 0
+        || gi(targets, i + 3, 0) != 1 { (OPT_CSEL_KIND[#none], OPT_K[#none]) } else {
+        b0 = decode_word(gi(words, i, 0));
+        b2 = decode_word(gi(words, i + 2, 0));
+        if b0.op != A64_OP[#b_cond]
+            || b0.imm != OPT_K[#two_arm_disp]
+            || b0.cond > A64_COND[#max_invertible]
+            || b2.op != A64_OP[#b]
+            || b2.imm != OPT_K[#one_arm_disp] { (OPT_CSEL_KIND[#none], OPT_K[#none]) } else {
+            (et, erd, esrc) = arm64_match_diamond_arm_word(gi(words, i + 1, 0));
+            (tt, trd, tsrc) = arm64_match_diamond_arm_word(gi(words, i + 3, 0));
+            if et == 0 || tt == 0 || erd != trd { (OPT_CSEL_KIND[#none], OPT_K[#none]) } else {
+                arm64_fuse_diamond_arms(erd, b0.cond, tt, tsrc, et, esrc)
+            }
+        }
+    }
+}
+
+/// Checks if a 1-arm small diamond (`B.cond +8; else_op`) fuses to `CSEL`/`CSINC`/`CSINV`.
+local try_word_1arm_diamond(words: [int], targets: [int], i: int) -> (int, int) {
+    if i + 1 >= words.len || gi(targets, i + 1, 0) != 0 { (OPT_CSEL_KIND[#none], OPT_K[#none]) } else {
+        b0 = decode_word(gi(words, i, 0));
+        if b0.op != A64_OP[#b_cond] || b0.imm != OPT_K[#one_arm_disp] || b0.cond > A64_COND[#max_invertible] {
+            (OPT_CSEL_KIND[#none], OPT_K[#none])
+        } else {
+            (et, erd, esrc) = arm64_match_diamond_arm_word(gi(words, i + 1, 0));
+            if et == 0 { (OPT_CSEL_KIND[#none], OPT_K[#none]) } else {
+                arm64_fuse_diamond_arms(erd, b0.cond, OPT_K[#arm_mov], erd, et, esrc)
+            }
+        }
+    }
+}
+
+/// Checks if `(words[i], words[i+1])` fuses into `TBZ`/`TBNZ` or `CBZ`/`CBNZ`.
+local try_word_cbz_tbz(words: [int], targets: [int], i: int) -> (int, int, int) {
+    miss = (OPT_BR_KIND[#none], OPT_K[#none], OPT_K[#none]);
+    if i + 1 >= words.len || gi(targets, i + 1, 0) != 0 { miss } else {
+        w0 = gi(words, i, 0);
+        w1 = gi(words, i + 1, 0);
+        b1 = decode_word(w1);
+        fall_reads = i + 2 < words.len && arm64_word_reads_nzcv(gi(words, i + 2, 0));
+        if b1.op != A64_OP[#b_cond] || fall_reads { miss } else {
+            otgt = arm64_word_branch_target_idx(w1, i + 1);
+            imm14_ok = b1.imm mod A64_ENC[#insn_bytes] == 0
+                && in_signed(b1.imm div A64_ENC[#insn_bytes], OPT_K[#imm14_bits]);
+            (is_tst, tst_rn, tst_bit) = arm64_decode_tst_bit_imm(w0);
+            if is_tst && (b1.cond == A64_COND[#eq] || b1.cond == A64_COND[#ne]) && imm14_ok {
+                is_nz = b1.cond == A64_COND[#ne];
+                (
+                    if is_nz then OPT_BR_KIND[#tbnz] else OPT_BR_KIND[#tbz],
+                    enc_tbz_word(is_nz, tst_rn, tst_bit, 0),
+                    otgt,
+                )
+            } else {
+                (is_cmp0, cmp_rn) = arm64_match_cmp_zero(w0);
+                if !is_cmp0 { miss } else if b1.cond == A64_COND[#eq] || b1.cond == A64_COND[#ne] {
+                    is_nz = b1.cond == A64_COND[#ne];
+                    op = if is_nz then A64_OP[#cbnz] else A64_OP[#cbz];
+                    (
+                        if is_nz then OPT_BR_KIND[#cbnz] else OPT_BR_KIND[#cbz],
+                        encode_inst(mk_inst(op, cmp_rn, 0, 0, 0, 0, 0, 0)),
+                        otgt,
+                    )
+                } else if (b1.cond == A64_COND[#lt] || b1.cond == A64_COND[#mi] || b1.cond == A64_COND[#ge])
+                    && imm14_ok {
+                    is_nz = b1.cond != A64_COND[#ge];
+                    (
+                        if is_nz then OPT_BR_KIND[#tbnz] else OPT_BR_KIND[#tbz],
+                        enc_tbz_word(is_nz, cmp_rn, OPT_K[#bit63], 0),
+                        otgt,
+                    )
+                } else { miss }
+            }
+        }
+    }
+}
+
+/// Runs the `$O(N)` machine-word `CBZ`/`CBNZ`, `TBZ`/`TBNZ`, and `CSEL`/`CSINC`/`CSINV` peephole pass.
+///
+/// Skips `@cryptosafe` functions verbatim (`skipped_cryptosafe == true`). Fails closed to the original word
+/// stream if any remapped branch displacement exceeds its architectural range.
+arm64_opt_branch_csel_words(words: [int], cryptosafe: bool) -> Arm64BranchCselResult {
+    if cryptosafe { mk_noop_word_res(words, true) } else {
+        targets = arm64_count_branch_targets(words);
+        st = loop {
+            initial i = 0;
+            initial .out: [int] = [];
+            initial .orig_i: [int] = [];
+            initial .orig_t: [int] = [];
+            initial .o2n = fill_i(words.len, OPT_K[#none]);
+            initial .cbz_n = 0;
+            initial .tbz_n = 0;
+            initial .csel_n = 0;
+            initial .csinc_n = 0;
+            initial .csinv_n = 0;
+            while i < words.len;
+            (k2, w2) = try_word_2arm_diamond(words, targets, i);
+            (k1, w1) = if k2 != OPT_CSEL_KIND[#none] then (
+                OPT_CSEL_KIND[#none],
+                OPT_K[#none],
+            ) else try_word_1arm_diamond(words, targets, i);
+            (dk, dw, dstep) = if k2 != OPT_CSEL_KIND[#none] && w2 >= 0 { (k2, w2, 4) } else if k1
+                != OPT_CSEL_KIND[#none]
+                && w1 >= 0 { (k1, w1, 2) } else { (OPT_CSEL_KIND[#none], OPT_K[#none], 0) };
+            if dstep > 0 {
+                o2n' = set_i(o2n, i, out.len);
+                out*.push(dw);
+                orig_i*.push(i);
+                orig_t*.push(OPT_K[#none]);
+                csel_n' = csel_n + (if dk == OPT_CSEL_KIND[#csel] then 1 else 0);
+                csinc_n' = csinc_n + (if dk == OPT_CSEL_KIND[#csinc] then 1 else 0);
+                csinv_n' = csinv_n + (if dk == OPT_CSEL_KIND[#csinv] then 1 else 0);
+                i' = i + dstep;
+            } else {
+                (kb, wb, otgt) = try_word_cbz_tbz(words, targets, i);
+                if kb != OPT_BR_KIND[#none] && wb >= 0 {
+                    o2n' = set_i(o2n, i, out.len);
+                    out*.push(wb);
+                    orig_i*.push(i);
+                    orig_t*.push(otgt);
+                    cbz_n' = cbz_n + (if kb <= OPT_BR_KIND[#cbnz] then 1 else 0);
+                    tbz_n' = tbz_n + (if kb >= OPT_BR_KIND[#tbz] then 1 else 0);
+                    i' = i + 2;
+                } else {
+                    wi = gi(words, i, 0);
+                    o2n' = set_i(o2n, i, out.len);
+                    out*.push(wi);
+                    orig_i*.push(i);
+                    orig_t*.push(arm64_word_branch_target_idx(wi, i));
+                    i' = i + 1;
+                };
+            };
+        };
+        (remapped, ok) = arm64_remap_branches(st.out, st.orig_i, st.orig_t, st.o2n);
+        if !ok { mk_noop_word_res(words, false) } else {
+            Arm64BranchCselResult(
+                words: remapped,
+                cbz_fused: st.cbz_n,
+                tbz_fused: st.tbz_n,
+                csel_fused: st.csel_n,
+                csinc_fused: st.csinc_n,
+                csinv_fused: st.csinv_n,
+                skipped_cryptosafe: false,
+            )
+        }
+    }
+}
+
+/// Detects a small 2-arm diamond (`CSEL`/`CSINC`/`CSINV`) rooted at `br_if` instruction [ti] in block [b].
+local detect_ir_diamond(fn: IrFunc, blk_st: [int], blk_ln: [int], preds: [int], b: int, ti: int) -> (
+    bool,
+    Arm64IrBranchSite,
+) {
+    none = OPT_K[#none];
+    cv = gi(fn.a0, ti, none);
+    tb = gi(fn.a1, ti, none);
+    eb = gi(fn.a2, ti, none);
+    cop = gi(fn.ops, cv, none);
+    if tb == eb
+        || !IR_CMP_COND.contains(cop)
+        || ir_op_is_checked_int(cop, gi(fn.imm, cv, 0))
+        || !arm64_ir_is_gpr(fn, gi(fn.a0, cv, none))
+        || !arm64_ir_is_gpr(fn, gi(fn.a1, cv, none)) { (false, arm64_empty_branch_site()) } else {
+        (tok, tj, td, ts) = arm64_inspect_ir_arm(fn, blk_st, blk_ln, preds, tb);
+        (eok, ej, ed, es) = arm64_inspect_ir_arm(fn, blk_st, blk_ln, preds, eb);
+        if !tok || !eok || tj != ej || td != ed || !arm64_ir_is_gpr(fn, td) {
+            (false, arm64_empty_branch_site())
+        } else {
+            cond = IR_CMP_COND[cop];
+            (tt, tv) = arm64_classify_ir_arm_val(fn, ts);
+            (et, ev) = arm64_classify_ir_arm_val(fn, es);
+            (kind, fcond, ftv, fev) = if tt == OPT_K[#arm_mov] && et == OPT_K[#arm_inc] {
+                (OPT_BR_KIND[#csinc], cond, tv, ev)
+            } else if tt == OPT_K[#arm_inc] && et == OPT_K[#arm_mov] {
+                (OPT_BR_KIND[#csinc], arm64_invert_cond(cond), ev, tv)
+            } else if tt == OPT_K[#arm_mov] && et == OPT_K[#arm_inv] {
+                (OPT_BR_KIND[#csinv], cond, tv, ev)
+            } else if tt == OPT_K[#arm_inv] && et == OPT_K[#arm_mov] {
+                (OPT_BR_KIND[#csinv], arm64_invert_cond(cond), ev, tv)
+            } else { (OPT_BR_KIND[#csel], cond, ts, es) };
+            (
+                true,
+                Arm64IrBranchSite(
+                    blk: b,
+                    kind:,
+                    reg_v: none,
+                    bit: 0,
+                    cond: fcond,
+                    lhs_v: gi(fn.a0, cv, none),
+                    rhs_v: gi(fn.a1, cv, none),
+                    dst_v: td,
+                    then_v: ftv,
+                    else_v: fev,
+                    true_blk: tj,
+                    false_blk: tj,
+                    skip_tb: tb,
+                    skip_eb: eb,
+                ),
+            )
+        }
+    }
+}
+
+/// Detects a bit-test (`TBZ`/`TBNZ`) or compare-zero (`CBZ`/`CBNZ`) site at `br_if` [ti] in block [b].
+local detect_ir_cbz_tbz(fn: IrFunc, b: int, ti: int) -> (bool, Arm64IrBranchSite) {
+    none = OPT_K[#none];
+    cv = gi(fn.a0, ti, none);
+    tb = gi(fn.a1, ti, none);
+    eb = gi(fn.a2, ti, none);
+    cop = gi(fn.ops, cv, none);
+    if cv < 0 || ir_op_is_checked_int(cop, gi(fn.imm, cv, 0)) {
+        (false, arm64_empty_branch_site())
+    } else if cop == IR_OP[#cmp_lt] {
+        (c1, v1) = arm64_ir_const_i64(fn, gi(fn.a1, cv, none));
+        x = gi(fn.a0, cv, none);
+        if c1 && v1 == 0 && arm64_ir_is_gpr(fn, x) {
+            (true, mk_br_site(b, OPT_BR_KIND[#tbnz], x, OPT_K[#bit63], tb, eb))
+        } else { (false, arm64_empty_branch_site()) }
+    } else if cop == IR_OP[#cmp_eq] || cop == IR_OP[#cmp_ne] {
+        a = gi(fn.a0, cv, none);
+        c = gi(fn.a1, cv, none);
+        (ca, va) = arm64_ir_const_i64(fn, a);
+        (cc, vc) = arm64_ir_const_i64(fn, c);
+        x = if cc && vc == 0 then a else if ca && va == 0 then c else none;
+        if !arm64_ir_is_gpr(fn, x) { (false, arm64_empty_branch_site()) } else {
+            is_nz = cop == IR_OP[#cmp_ne];
+            (base, bit) = arm64_match_ir_bit_test(fn, x);
+            if bit >= 0 {
+                (
+                    true,
+                    mk_br_site(b, if is_nz then OPT_BR_KIND[#tbnz] else OPT_BR_KIND[#tbz], base, bit, tb, eb),
+                )
+            } else {
+                (true, mk_br_site(b, if is_nz then OPT_BR_KIND[#cbnz] else OPT_BR_KIND[#cbz], x, 0, tb, eb))
+            }
+        }
+    } else { (false, arm64_empty_branch_site()) }
+}
+
+/// Analyzes [fn] in `$O(V + E)` for `CBZ`/`CBNZ`, `TBZ`/`TBNZ`, and `CSEL`/`CSINC`/`CSINV` lowering sites.
+///
+/// Skips `@cryptosafe` functions verbatim (`skipped_cryptosafe == true`).
+arm64_analyze_branch_csel_ir(fn: IrFunc) -> Arm64IrBranchPlan {
+    if fn.cryptosafe {
+        Arm64IrBranchPlan(
+            sites: [],
+            cbz_count: 0,
+            tbz_count: 0,
+            csel_count: 0,
+            csinc_count: 0,
+            csinv_count: 0,
+            skipped_cryptosafe: true,
+        )
+    } else {
+        (blk_st, blk_ln, preds) = arm64_compute_ir_cfg_spans(fn);
+        res = loop b {
+            initial .sites: [Arm64IrBranchSite] = [];
+            initial .cbz_n = 0;
+            initial .tbz_n = 0;
+            initial .csel_n = 0;
+            initial .csinc_n = 0;
+            initial .csinv_n = 0;
+            while b < fn.num_blocks;
+            st_b = gi(blk_st, b, OPT_K[#none]);
+            ln_b = gi(blk_ln, b, 0);
+            ti = st_b + ln_b - 1;
+            if st_b >= 0 && ln_b >= 1 && gi(fn.ops, ti, OPT_K[#none]) == IR_OP[#br_if] {
+                (d_ok, d_site) = detect_ir_diamond(fn, blk_st, blk_ln, preds, b, ti);
+                (hit, site) = if d_ok then (true, d_site) else detect_ir_cbz_tbz(fn, b, ti);
+                if hit {
+                    sites*.push(site);
+                    k = site.kind;
+                    cbz_n' = cbz_n + (if k == OPT_BR_KIND[#cbz] || k == OPT_BR_KIND[#cbnz] then 1 else 0);
+                    tbz_n' = tbz_n + (if k == OPT_BR_KIND[#tbz] || k == OPT_BR_KIND[#tbnz] then 1 else 0);
+                    csel_n' = csel_n + (if k == OPT_BR_KIND[#csel] then 1 else 0);
+                    csinc_n' = csinc_n + (if k == OPT_BR_KIND[#csinc] then 1 else 0);
+                    csinv_n' = csinv_n + (if k == OPT_BR_KIND[#csinv] then 1 else 0);
+                };
+            };
+        };
+        Arm64IrBranchPlan(
+            sites: res.sites,
+            cbz_count: res.cbz_n,
+            tbz_count: res.tbz_n,
+            csel_count: res.csel_n,
+            csinc_count: res.csinc_n,
+            csinv_count: res.csinv_n,
+            skipped_cryptosafe: false,
+        )
+    }
+}
+
+/// Lowers a verified [Arm64IrBranchSite] onto [ws]; returns `#notApplicable` for `@cryptosafe` or invalid
+/// sites.
+arm64_lower_branch_csel_site(
+    ws: [int],
+    fn: IrFunc,
+    ra: RegAllocResult,
+    site: Arm64IrBranchSite,
+    target_disp: int,
+) -> [int] | #notApplicable {
+    if fn.cryptosafe || site.kind < 0 { #notApplicable } else if site.kind == OPT_BR_KIND[#cbz]
+        || site.kind == OPT_BR_KIND[#cbnz] {
+        w1 = emit_load_vreg(ws, ra, site.reg_v, A64_REG[#x16]);
+        op = if site.kind == OPT_BR_KIND[#cbnz] then A64_OP[#cbnz] else A64_OP[#cbz];
+        fw = encode_inst(mk_inst(op, A64_REG[#x16], 0, 0, 0, target_disp, 0, 0));
+        if fw < 0 then #notApplicable else w1.push(fw)
+    } else if site.kind == OPT_BR_KIND[#tbz] || site.kind == OPT_BR_KIND[#tbnz] {
+        w1 = emit_load_vreg(ws, ra, site.reg_v, A64_REG[#x16]);
+        fw = enc_tbz_word(site.kind == OPT_BR_KIND[#tbnz], A64_REG[#x16], site.bit, target_disp);
+        if fw < 0 then #notApplicable else w1.push(fw)
+    } else {
+        w1 = emit_load_vreg(emit_load_vreg(ws, ra, site.lhs_v, A64_REG[#x16]), ra, site.rhs_v, A64_REG[#x17]);
+        w2 = emit_w(w1, mk_inst(A64_OP[#cmp_reg], A64_REG[#zr], A64_REG[#x16], A64_REG[#x17], 0, 0, 0, 0));
+        (w3, rn) = if site.then_v < 0 { (w2, A64_REG[#zr]) } else {
+            (emit_load_vreg(w2, ra, site.then_v, A64_REG[#x16]), A64_REG[#x16])
+        };
+        (w4, rm) = if site.else_v < 0 { (w3, A64_REG[#zr]) } else {
+            (emit_load_vreg(w3, ra, site.else_v, A64_REG[#x17]), A64_REG[#x17])
+        };
+        fw = if site.kind == OPT_BR_KIND[#csinc] {
+            arm64_encode_csinc_zr(A64_REG[#x8], rn, rm, site.cond)
+        } else if site.kind == OPT_BR_KIND[#csinv] {
+            arm64_encode_csinv(A64_REG[#x8], rn, rm, site.cond)
+        } else { arm64_encode_csel_zr(A64_REG[#x8], rn, rm, site.cond) };
+        if fw < 0 then #notApplicable else emit_store_vreg(w4.push(fw), ra, site.dst_v, A64_REG[#x8])
+    }
+}

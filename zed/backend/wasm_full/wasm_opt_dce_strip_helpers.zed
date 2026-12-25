@@ -1,0 +1,466 @@
+//! Bytecode instruction scanner, callee collector, section-entry parsers, and function-index rewriter for
+//! whole-module WebAssembly call-graph reachability tree-shaking (`PortCaps = []`).
+//!
+//! Covers core WebAssembly 2.0, Tail-Call (`0x12`/`0x13`), Reference (`0xD0..=0xD2`), WasmGC (`0xFB`),
+//! Bulk-Memory (`0xFC`), and SIMD128 (`0xFD`) instruction encodings in single-pass `O(n)` scans.
+
+import consts.{WASM_EXT, WASM_LIMITS, WASM_OP};
+import leb128.{decode_sleb32, decode_sleb64, get_byte, push_uleb_unchecked};
+import opcodes_ext.{GC_OP, MISC_OP, wasm_op_is_mem_access, wasm_op_is_num};
+import validate_mod_types.{decode_valtype_at, pk_pos, pk_val, read_limits, read_u32_pk, read_wasm_name};
+
+/// Immediate byte widths, section limits, and SIMD/GC opcode bounds for bytecode scanning.
+local SCAN_CFG = {
+    #f32Bytes -> 4,
+    #f64Bytes -> 8,
+    #simdMemHi -> 0x0b,
+    #simdConst -> 0x0c,
+    #simdShuffle -> 0x0d,
+    #simdLaneLo -> 0x15,
+    #simdLaneHi -> 0x22,
+    #bulkCopyZeros -> 2,
+    #bulkFillZeros -> 1,
+    #satTruncHi -> 7,
+    #maxLimits -> 65536,
+};
+
+/// Appends slice `src[start..end)` onto [dst] in `O(end - start)` time (`RC=1`).
+append_slice(dst: [int], src: [int], start: int, end: int) -> [int] = if start >= end || start < 0 {
+    dst
+} else {
+    lim = if end <= src.len then end else src.len;
+    loop {
+        initial p = start;
+        initial .out = dst;
+        while p < lim;
+        out' = out.push(get_byte(src, p, 0));
+        p' = p + 1;
+    }.out
+};
+
+/// Skips the locals declaration vector at the start of a Code body `[start..end)`, returning the first
+/// instruction byte offset or `-1` on malformed input.
+skip_locals_header(bytes: [int], start: int, end: int) -> int {
+    dpk = read_u32_pk(bytes, start, end);
+    if dpk < 0 { -1 } else {
+        cnt = pk_val(dpk);
+        st = loop g {
+            initial .cur = pk_pos(dpk);
+            initial .ok = true;
+            while g < cnt && ok;
+            lpk = read_u32_pk(bytes, cur, end);
+            (_, np) = if lpk >= 0 then decode_valtype_at(bytes, pk_pos(lpk), end, false) else (0, -1);
+            ok' = np >= 0;
+            cur' = if np >= 0 then np else cur;
+        };
+        if st.ok then st.cur else -1
+    }
+}
+
+/// Skips `n` consecutive ULEB32 immediates starting at [pos] in `[0..end)`, returning next offset or `-1`.
+local skip_n_u32(bytes: [int], pos: int, end: int, n: int) -> int {
+    st = loop k {
+        initial .cur = pos;
+        initial .ok = true;
+        while k < n && ok;
+        pk = read_u32_pk(bytes, cur, end);
+        ok' = pk >= 0;
+        cur' = if pk >= 0 then pk_pos(pk) else cur;
+    };
+    if st.ok then st.cur else -1
+}
+
+/// Skips `br_table` target depths and default depth starting at [pos] in `[0..end)`.
+local skip_br_table_next(bytes: [int], pos: int, end: int) -> int {
+    cpk = read_u32_pk(bytes, pos, end);
+    if cpk < 0 then -1 else skip_n_u32(bytes, pk_pos(cpk), end, pk_val(cpk) + 1)
+}
+
+/// Skips `select t*` (`0x1C`) typed-select value-type vector starting at [pos] in `[0..end)`.
+local skip_select_t_next(bytes: [int], pos: int, end: int) -> int {
+    cpk = read_u32_pk(bytes, pos, end);
+    if cpk < 0 { -1 } else {
+        cnt = pk_val(cpk);
+        st = loop k {
+            initial .cur = pk_pos(cpk);
+            initial .ok = true;
+            while k < cnt && ok;
+            (_, np) = decode_valtype_at(bytes, cur, end, false);
+            ok' = np >= 0;
+            cur' = if np >= 0 then np else cur;
+        };
+        if st.ok then st.cur else -1
+    }
+}
+
+/// Skips a WasmGC (`0xFB`) instruction's sub-opcode and immediates starting at [pos] in `[0..end)`.
+local step_gc_next(bytes: [int], pos: int, end: int) -> int {
+    pk = read_u32_pk(bytes, pos, end);
+    if pk < 0 { -1 } else {
+        sub = pk_val(pk);
+        p = pk_pos(pk);
+        if sub == GC_OP[#structNew]
+            || sub == GC_OP[#structNewDefault]
+            || sub == GC_OP[#arrayNew]
+            || sub == GC_OP[#arrayNewDefault]
+            || sub >= GC_OP[#arrayGet] && sub <= GC_OP[#arraySet]
+            || sub == GC_OP[#refTest]
+            || sub == GC_OP[#refCast] { skip_n_u32(bytes, p, end, 1) } else if sub >= GC_OP[#structGet]
+            && sub <= GC_OP[#structSet]
+            || sub == GC_OP[#arrayNewFixed] { skip_n_u32(bytes, p, end, 2) } else if sub == GC_OP[#arrayLen]
+            || sub >= GC_OP[#i31New] && sub <= GC_OP[#i31GetU] { p } else { -1 }
+    }
+}
+
+/// Skips a Bulk-Memory / Misc (`0xFC`) instruction's sub-opcode and immediates at [pos] in `[0..end)`.
+local step_misc_next(bytes: [int], pos: int, end: int) -> int {
+    pk = read_u32_pk(bytes, pos, end);
+    if pk < 0 { -1 } else {
+        sub = pk_val(pk);
+        p = pk_pos(pk);
+        if sub == MISC_OP[#memoryCopy] {
+            if p + SCAN_CFG[#bulkCopyZeros] <= end then p + SCAN_CFG[#bulkCopyZeros] else -1
+        } else if sub == MISC_OP[#memoryFill] {
+            if p + SCAN_CFG[#bulkFillZeros] <= end then p + SCAN_CFG[#bulkFillZeros] else -1
+        } else if sub >= 0 && sub <= SCAN_CFG[#satTruncHi] { p } else { -1 }
+    }
+}
+
+/// Skips a SIMD128 (`0xFD`) instruction's sub-opcode and immediates starting at [pos] in `[0..end)`.
+local step_simd_next(bytes: [int], pos: int, end: int) -> int {
+    pk = read_u32_pk(bytes, pos, end);
+    if pk < 0 { -1 } else {
+        sub = pk_val(pk);
+        p = pk_pos(pk);
+        if sub <= SCAN_CFG[#simdMemHi] { skip_n_u32(bytes, p, end, 2) } else if sub == SCAN_CFG[#simdConst]
+            || sub == SCAN_CFG[#simdShuffle] {
+            if p + WASM_LIMITS[#simdV128Bytes] <= end then p + WASM_LIMITS[#simdV128Bytes] else -1
+        } else if sub >= SCAN_CFG[#simdLaneLo] && sub <= SCAN_CFG[#simdLaneHi] {
+            if p + 1 <= end then p + 1 else -1
+        } else { p }
+    }
+}
+
+/// Returns `true` iff [op] carries a single ULEB32 function-index immediate (`call`, `return_call`, or
+/// `ref.func`).
+is_func_ref_op(op: int) -> bool = op == WASM_OP[#call]
+    || op == WASM_OP[#returnCall]
+    || op == WASM_OP[#refFunc];
+
+/// Advances past one WebAssembly instruction at [pos] within `[0..end)`, returning the next byte offset or
+/// `-1` on unknown/truncated encoding.
+step_wasm_inst_next(bytes: [int], pos: int, end: int) -> int {
+    op = if pos >= 0 && pos < end then get_byte(bytes, pos, -1) else -1;
+    p = pos + 1;
+    if op < 0 { -1 } else if op == WASM_OP[#unreachable]
+        || op == WASM_OP[#nop]
+        || op == WASM_OP[#else]
+        || op == WASM_OP[#end]
+        || op == WASM_OP[#return]
+        || op == WASM_OP[#drop]
+        || op == WASM_OP[#select]
+        || op == WASM_OP[#refIsNull]
+        || wasm_op_is_num(op) { p } else if op == WASM_OP[#block]
+        || op == WASM_OP[#loop]
+        || op == WASM_OP[#if]
+        || op == WASM_OP[#memorySize]
+        || op == WASM_OP[#memoryGrow]
+        || op == WASM_OP[#refNull] { if p < end then p + 1 else -1 } else if op == WASM_OP[#br]
+        || op == WASM_OP[#brIf]
+        || is_func_ref_op(op)
+        || op >= WASM_OP[#localGet] && op <= WASM_OP[#globalSet] { skip_n_u32(bytes, p, end, 1) } else if op
+        == WASM_OP[#callIndirect]
+        || op == WASM_OP[#returnCallIndirect]
+        || wasm_op_is_mem_access(op) { skip_n_u32(bytes, p, end, 2) } else if op == WASM_OP[#brTable] {
+        skip_br_table_next(bytes, p, end)
+    } else if op == WASM_OP[#selectT] { skip_select_t_next(bytes, p, end) } else if op == WASM_OP[#i32Const] {
+        match decode_sleb32(bytes, p) {
+            #lebDecodeError -> -1,
+            d -> if d.next_pos <= end then d.next_pos else -1,
+        }
+    } else if op == WASM_OP[#i64Const] {
+        match decode_sleb64(bytes, p) {
+            #lebDecodeError -> -1,
+            d -> if d.next_pos <= end then d.next_pos else -1,
+        }
+    } else if op == WASM_OP[#f32Const] {
+        if p + SCAN_CFG[#f32Bytes] <= end then p + SCAN_CFG[#f32Bytes] else -1
+    } else if op == WASM_OP[#f64Const] {
+        if p + SCAN_CFG[#f64Bytes] <= end then p + SCAN_CFG[#f64Bytes] else -1
+    } else if op == WASM_OP[#prefixGc] { step_gc_next(bytes, p, end) } else if op == WASM_OP[#prefixMisc] {
+        step_misc_next(bytes, p, end)
+    } else if op == WASM_OP[#prefixSimd] { step_simd_next(bytes, p, end) } else { -1 }
+}
+
+/// Scans a single Code body `[body_start..body_end)` and returns all directly referenced function indices
+/// (`call`, `return_call`, `ref.func`).
+collect_body_callees(bytes: [int], body_start: int, body_end: int) -> [int] | #wasmDceDecodeErr {
+    code_p = skip_locals_header(bytes, body_start, body_end);
+    if code_p < 0 { #wasmDceDecodeErr } else {
+        st = loop {
+            initial pos = code_p;
+            initial .callees: [int] = [];
+            initial .ok = true;
+            while pos < body_end && ok;
+            op = get_byte(bytes, pos, -1);
+            if is_func_ref_op(op) {
+                pk = read_u32_pk(bytes, pos + 1, body_end);
+                ok' = pk >= 0;
+                callees' = if pk >= 0 then callees.push(pk_val(pk)) else callees;
+                pos' = if pk >= 0 then pk_pos(pk) else pos;
+            } else {
+                np = step_wasm_inst_next(bytes, pos, body_end);
+                ok' = np >= 0;
+                pos' = if np >= 0 then np else pos;
+            };
+        };
+        if st.ok then st.callees else #wasmDceDecodeErr
+    }
+}
+
+/// Rewrites a single Code body `[body_start..body_end)` using dense function index map [remap], updating all
+/// `call`, `return_call`, and `ref.func` immediates while preserving all other bytes verbatim.
+rewrite_body_func_idxs(bytes: [int], body_start: int, body_end: int, remap: [int]) -> [int]
+    | #wasmDceDecodeErr {
+    code_p = skip_locals_header(bytes, body_start, body_end);
+    if code_p < 0 { #wasmDceDecodeErr } else {
+        st = loop {
+            initial pos = code_p;
+            initial .out = append_slice([], bytes, body_start, code_p);
+            initial .ok = true;
+            while pos < body_end && ok;
+            op = get_byte(bytes, pos, -1);
+            if is_func_ref_op(op) {
+                pk = read_u32_pk(bytes, pos + 1, body_end);
+                ni = if pk >= 0 then get_byte(remap, pk_val(pk), -1) else -1;
+                ok' = pk >= 0 && ni >= 0;
+                out' = if pk >= 0 && ni >= 0 then push_uleb_unchecked(out.push(op), ni) else out;
+                pos' = if pk >= 0 then pk_pos(pk) else pos;
+            } else {
+                np = step_wasm_inst_next(bytes, pos, body_end);
+                ok' = np >= 0;
+                out' = if np >= 0 then append_slice(out, bytes, pos, np) else out;
+                pos' = if np >= 0 then np else pos;
+            };
+        };
+        if st.ok then st.out else #wasmDceDecodeErr
+    }
+}
+
+/// Walks a constant expression `[start..end)` terminated by `end` (`0x0B`): when [do_rewrite] is `false`,
+/// collects `ref.func` target indices; when `true`, emits rewritten bytes using [remap].
+walk_const_expr_refs(bytes: [int], start: int, end: int, remap: [int], do_rewrite: bool) -> ([int], int) {
+    st = loop {
+        initial .pos = start;
+        initial .out: [int] = [];
+        initial .done = false;
+        initial .ok = true;
+        while pos < end && !done && ok;
+        op = get_byte(bytes, pos, -1);
+        if op == WASM_OP[#end] {
+            out' = if do_rewrite then out.push(op) else out;
+            pos' = pos + 1;
+            done' = true;
+        } else if op == WASM_OP[#refFunc] {
+            pk = read_u32_pk(bytes, pos + 1, end);
+            ni = if pk >= 0 && do_rewrite then get_byte(remap, pk_val(pk), -1) else 0;
+            ok' = pk >= 0 && ni >= 0;
+            out' = if pk < 0 || ni < 0 { out } else if do_rewrite {
+                push_uleb_unchecked(out.push(op), ni)
+            } else { out.push(pk_val(pk)) };
+            pos' = if pk >= 0 then pk_pos(pk) else pos;
+        } else {
+            np = step_wasm_inst_next(bytes, pos, end);
+            ok' = np >= 0;
+            out' = if np >= 0 && do_rewrite then append_slice(out, bytes, pos, np) else out;
+            pos' = if np >= 0 then np else pos;
+        };
+    };
+    if st.ok && st.done then (st.out, st.pos) else ([], -1)
+}
+
+/// Parses one Import entry starting at [cur] within `[0..end)`, returning `(kind, next_pos)`.
+skip_one_import(bytes: [int], cur: int, end: int) -> (int, int) {
+    (_, _, p1) = read_wasm_name(bytes, cur, end);
+    (_, _, p2) = if p1 >= 0 then read_wasm_name(bytes, p1, end) else (0, 0, -1);
+    kind = if p2 >= 0 && p2 < end then get_byte(bytes, p2, -1) else -1;
+    if kind == WASM_EXT[#func] {
+        pk = read_u32_pk(bytes, p2 + 1, end);
+        if pk < 0 then (-1, -1) else (kind, pk_pos(pk))
+    } else if kind == WASM_EXT[#table] {
+        (_, pt) = decode_valtype_at(bytes, p2 + 1, end, false);
+        np = if pt >= 0 then read_limits(bytes, pt, end, SCAN_CFG[#maxLimits]) else -1;
+        if np < 0 then (-1, -1) else (kind, np)
+    } else if kind == WASM_EXT[#mem] {
+        np = read_limits(bytes, p2 + 1, end, SCAN_CFG[#maxLimits]);
+        if np < 0 then (-1, -1) else (kind, np)
+    } else if kind == WASM_EXT[#global] {
+        (_, pg) = decode_valtype_at(bytes, p2 + 1, end, false);
+        if pg >= 0 && pg < end then (kind, pg + 1) else (-1, -1)
+    } else { (-1, -1) }
+}
+
+/// Counts imported functions (`kind == 0`) in Import section `[start..end)`.
+count_func_imports(bytes: [int], start: int, end: int) -> int {
+    pk = read_u32_pk(bytes, start, end);
+    if pk < 0 { -1 } else {
+        cnt = pk_val(pk);
+        st = loop i {
+            initial cur = pk_pos(pk);
+            initial .fns = 0;
+            initial .ok = true;
+            while i < cnt && ok;
+            (kind, np) = skip_one_import(bytes, cur, end);
+            ok' = np >= 0;
+            fns' = if np >= 0 && kind == WASM_EXT[#func] then fns + 1 else fns;
+            cur' = if np >= 0 then np else cur;
+        };
+        if st.ok then st.fns else -1
+    }
+}
+
+/// Parses Function section type indices from `[start..end)`.
+parse_func_types(bytes: [int], start: int, end: int) -> [int] | #wasmDceDecodeErr {
+    pk = read_u32_pk(bytes, start, end);
+    if pk < 0 { #wasmDceDecodeErr } else {
+        cnt = pk_val(pk);
+        st = loop i {
+            initial cur = pk_pos(pk);
+            initial .tys: [int] = [];
+            initial .ok = true;
+            while i < cnt && ok;
+            tpk = read_u32_pk(bytes, cur, end);
+            ok' = tpk >= 0;
+            tys' = if tpk >= 0 then tys.push(pk_val(tpk)) else tys;
+            cur' = if tpk >= 0 then pk_pos(tpk) else cur;
+        };
+        if st.ok then st.tys else #wasmDceDecodeErr
+    }
+}
+
+/// Parses Code section body start/end byte offsets from `[start..end)`.
+parse_code_spans(bytes: [int], start: int, end: int) -> ([int], [int]) | #wasmDceDecodeErr {
+    pk = read_u32_pk(bytes, start, end);
+    if pk < 0 { #wasmDceDecodeErr } else {
+        cnt = pk_val(pk);
+        st = loop i {
+            initial cur = pk_pos(pk);
+            initial .bs: [int] = [];
+            initial .be: [int] = [];
+            initial .ok = true;
+            while i < cnt && ok;
+            bpk = read_u32_pk(bytes, cur, end);
+            b0 = if bpk >= 0 then pk_pos(bpk) else -1;
+            b1 = if bpk >= 0 then b0 + pk_val(bpk) else -1;
+            ok' = bpk >= 0 && b1 <= end;
+            bs' = if bpk >= 0 && b1 <= end then bs.push(b0) else bs;
+            be' = if bpk >= 0 && b1 <= end then be.push(b1) else be;
+            cur' = if bpk >= 0 && b1 <= end then b1 else cur;
+        };
+        if st.ok then (st.bs, st.be) else #wasmDceDecodeErr
+    }
+}
+
+/// Collects `ref.func` roots from Global section `[start..end)` into [roots].
+collect_global_roots(bytes: [int], start: int, end: int, roots: [int]) -> [int] | #wasmDceDecodeErr {
+    pk = read_u32_pk(bytes, start, end);
+    if pk < 0 { #wasmDceDecodeErr } else {
+        cnt = pk_val(pk);
+        st = loop i {
+            initial cur = pk_pos(pk);
+            initial .out = roots;
+            initial .ok = true;
+            while i < cnt && ok;
+            (_, pg) = decode_valtype_at(bytes, cur, end, false);
+            (refs, np) = if pg >= 0 && pg + 1 < end then walk_const_expr_refs(
+                bytes,
+                pg + 1,
+                end,
+                [],
+                false,
+            ) else ([], -1);
+            ok' = np >= 0;
+            out' = if np >= 0 then append_slice(out, refs, 0, refs.len) else out;
+            cur' = if np >= 0 then np else cur;
+        };
+        if st.ok then st.out else #wasmDceDecodeErr
+    }
+}
+
+/// Collects exported function indices (`kind == 0`) from Export section `[start..end)` into [roots].
+collect_export_roots(bytes: [int], start: int, end: int, roots: [int]) -> [int] | #wasmDceDecodeErr {
+    pk = read_u32_pk(bytes, start, end);
+    if pk < 0 { #wasmDceDecodeErr } else {
+        cnt = pk_val(pk);
+        st = loop i {
+            initial cur = pk_pos(pk);
+            initial .out = roots;
+            initial .ok = true;
+            while i < cnt && ok;
+            (_, _, p1) = read_wasm_name(bytes, cur, end);
+            kind = if p1 >= 0 && p1 < end then get_byte(bytes, p1, -1) else -1;
+            ipk = if kind >= 0 then read_u32_pk(bytes, p1 + 1, end) else -1;
+            ok' = ipk >= 0;
+            out' = if ipk >= 0 && kind == WASM_EXT[#func] then out.push(pk_val(ipk)) else out;
+            cur' = if ipk >= 0 then pk_pos(ipk) else cur;
+        };
+        if st.ok then st.out else #wasmDceDecodeErr
+    }
+}
+
+/// Collects function indices referenced by active Element segments in `[start..end)` into [roots].
+collect_element_roots(bytes: [int], start: int, end: int, roots: [int]) -> [int] | #wasmDceDecodeErr {
+    pk = read_u32_pk(bytes, start, end);
+    if pk < 0 { #wasmDceDecodeErr } else {
+        cnt = pk_val(pk);
+        st = loop i {
+            initial cur = pk_pos(pk);
+            initial .out = roots;
+            initial .ok = true;
+            while i < cnt && ok;
+            flg = if cur < end then get_byte(bytes, cur, -1) else -1;
+            (er, p1) = if flg == 0 then walk_const_expr_refs(bytes, cur + 1, end, [], false) else ([], -1);
+            fpk = if p1 >= 0 then read_u32_pk(bytes, p1, end) else -1;
+            if fpk < 0 {
+                ok' = false;
+            } else {
+                fc = pk_val(fpk);
+                fs = loop k {
+                    initial .p = pk_pos(fpk);
+                    initial .ro = append_slice(out, er, 0, er.len);
+                    initial .fok = true;
+                    while k < fc && fok;
+                    ipk = read_u32_pk(bytes, p, end);
+                    fok' = ipk >= 0;
+                    ro' = if ipk >= 0 then ro.push(pk_val(ipk)) else ro;
+                    p' = if ipk >= 0 then pk_pos(ipk) else p;
+                };
+                ok' = fs.fok;
+                out' = fs.ro;
+                cur' = fs.p;
+            };
+        };
+        if st.ok then st.out else #wasmDceDecodeErr
+    }
+}
+
+/// Builds dense function-index remapping `remap[old] -> new` (`-1` if dead), preserving import-before-def
+/// ordering, and returns `(remap, live_imp, live_def)`.
+build_func_remap(live: [int], imp_fn_cnt: int) -> ([int], int, int) {
+    st = loop i {
+        initial .rm: [int] = [];
+        initial .nxt = 0;
+        initial .li = 0;
+        initial .ld = 0;
+        while i < live.len;
+        if get_byte(live, i, 0) != 0 {
+            rm' = rm.push(nxt);
+            nxt' = nxt + 1;
+            li' = if i < imp_fn_cnt then li + 1 else li;
+            ld' = if i < imp_fn_cnt then ld else ld + 1;
+        } else {
+            rm' = rm.push(-1);
+        };
+    };
+    (st.rm, st.li, st.ld)
+}

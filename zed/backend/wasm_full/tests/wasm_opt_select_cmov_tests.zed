@@ -1,0 +1,429 @@
+//! Self-contained RED-then-GREEN test suite for branchless Wasm `select` diamond collapsing
+//! (`zed/backend/wasm_full/wasm_opt_select_cmov.zed`, `PortCaps = []`).
+//!
+//! Verifies positive collapses (`min`, `max`, `abs`, nested `clamp`, `void` same-local `if/else`, single-arm
+//! conditional move, scratch-local call condition), negative controls (trapping/effectful ops, mismatched
+//! locals, WasmGC refs, checked-int ops, cost-budget cap), verbatim `@cryptosafe` bypass, semantic
+//! equivalence via Low-ZIR evaluation, and full Wasm 2.0 module + body validation.
+
+PortCaps = [];
+
+import consts.{WASM_VAL};
+import leb128.{get_byte};
+import lower.{lower_zir_module};
+import lower_ir.{TY_GC, ZIR_INT_MODE, ZIR_OP, ZirFunc, ZirModule, zb_finish, zb_new, zb_op, zb_op1, zb_op2};
+import sections.{ModuleValidation, validate_core_module};
+import validate_body.{verify_all_code_bodies};
+import validate_mod.{parse_wasm_module_meta};
+import wasm_opt_select_cmov.{opt_wasm_select_func, opt_wasm_select_func_cfg, opt_wasm_select_module};
+import wasm_opt_select_cmov_helpers.{wasm_select_default_cfg};
+
+local ints_eq(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        ok' = get_byte(a, i, -1) == get_byte(b, i, -2);
+    }.ok;
+
+local count_op(ops: [int], target: int) -> int = loop i {
+    initial .cnt = 0;
+    while i < ops.len;
+    if get_byte(ops, i, -1) == target {
+        cnt' = cnt + 1;
+    };
+}.cnt;
+
+local funcs_verbatim_eq(a: ZirFunc, b: ZirFunc) -> bool = ints_eq(a.ops, b.ops)
+    && ints_eq(a.arg0, b.arg0)
+    && ints_eq(a.arg1, b.arg1)
+    && ints_eq(a.local_types, b.local_types);
+
+/// Finds matching `else` (or `-1`) and `end` indices for `if` at [if_i] (handles nested `if`).
+local find_if_span(ops: [int], if_i: int) -> (int, int) {
+    st = loop {
+        initial k = if_i + 1;
+        initial depth = 0;
+        initial .el = -1;
+        initial .en = -1;
+        while k < ops.len && en < 0;
+        op = get_byte(ops, k, -1);
+        if op == ZIR_OP[#if] || op == ZIR_OP[#block] || op == ZIR_OP[#loop] {
+            depth' = depth + 1;
+        } else if op == ZIR_OP[#else] && depth == 0 {
+            el' = k;
+        } else if op == ZIR_OP[#end] {
+            if depth == 0 {
+                en' = k;
+            } else {
+                depth' = depth - 1;
+            };
+        };
+        k' = k + 1;
+    };
+    (st.el, st.en)
+}
+
+local pop_n(xs: [int], n: int) -> [int] {
+    lim = if xs.len > n then xs.len - n else 0;
+    loop i {
+        initial .out: [int] = [];
+        while i < lim;
+        out' = out.push(get_byte(xs, i, 0));
+    }.out
+}
+
+/// Minimal pure Low-ZIR stack evaluator for semantic equivalence testing of integer diamonds.
+local eval_zir_i64(f: ZirFunc, args: [int]) -> int {
+    tot_loc = f.param_types.len + f.local_types.len;
+    init_loc = loop i {
+        initial .l: [int] = [];
+        while i < tot_loc;
+        l' = l.push(if i < args.len then args[i] else 0);
+    }.l;
+    st = loop {
+        initial pc = 0;
+        initial .stk: [int] = [];
+        initial .locs = init_loc;
+        initial skip_end: [int] = [];
+        while pc < f.ops.len;
+        op = get_byte(f.ops, pc, -1);
+        a0 = get_byte(f.arg0, pc, 0);
+        if op == ZIR_OP[#i64Const] || op == ZIR_OP[#i32Const] {
+            stk' = stk.push(a0);
+            pc' = pc + 1;
+        } else if op == ZIR_OP[#localGet] {
+            stk' = stk.push(locs[a0]);
+            pc' = pc + 1;
+        } else if op == ZIR_OP[#localSet] {
+            v = stk[stk.len - 1];
+            stk' = pop_n(stk, 1);
+            locs' = locs.set(a0, v);
+            pc' = pc + 1;
+        } else if op == ZIR_OP[#i64Neg] {
+            v = stk[stk.len - 1];
+            stk' = pop_n(stk, 1).push(-v);
+            pc' = pc + 1;
+        } else if op == ZIR_OP[#i64Add]
+            || op == ZIR_OP[#i64Sub]
+            || op == ZIR_OP[#i64LtS]
+            || op == ZIR_OP[#i64GtS]
+            || op == ZIR_OP[#i32Add]
+            || op == ZIR_OP[#i32Sub] {
+            rhs = stk[stk.len - 1];
+            lhs = stk[stk.len - 2];
+            res = if op == ZIR_OP[#i64Add] || op == ZIR_OP[#i32Add] { lhs + rhs } else if op
+                == ZIR_OP[#i64Sub]
+                || op == ZIR_OP[#i32Sub] { lhs - rhs } else if op == ZIR_OP[#i64LtS] {
+                if lhs < rhs then 1 else 0
+            } else { if lhs > rhs then 1 else 0 };
+            stk' = pop_n(stk, 2).push(res);
+            pc' = pc + 1;
+        } else if op == ZIR_OP[#select] {
+            cond = stk[stk.len - 1];
+            v2 = stk[stk.len - 2];
+            v1 = stk[stk.len - 3];
+            stk' = pop_n(stk, 3).push(if cond != 0 then v1 else v2);
+            pc' = pc + 1;
+        } else if op == ZIR_OP[#if] {
+            cond = stk[stk.len - 1];
+            stk' = pop_n(stk, 1);
+            (el, en) = find_if_span(f.ops, pc);
+            if cond != 0 {
+                skip_end' = skip_end.push(if el >= 0 then en else -1);
+                pc' = pc + 1;
+            } else if el >= 0 {
+                skip_end' = skip_end.push(-1);
+                pc' = el + 1;
+            } else {
+                pc' = en + 1;
+            };
+        } else if op == ZIR_OP[#else] {
+            tgt = skip_end[skip_end.len - 1];
+            skip_end' = pop_n(skip_end, 1);
+            pc' = tgt + 1;
+        } else if op == ZIR_OP[#end] {
+            if skip_end.len > 0 {
+                skip_end' = pop_n(skip_end, 1);
+            };
+            pc' = pc + 1;
+        } else {
+            pc' = pc + 1;
+        };
+    };
+    if st.stk.len > 0 then st.stk[st.stk.len - 1] else 0
+}
+
+local mk_min_fn() -> ZirFunc {
+    i64 = WASM_VAL[#i64];
+    b0 = zb_op(zb_op1(zb_op1(zb_new(), ZIR_OP[#localGet], 0), ZIR_OP[#localGet], 1), ZIR_OP[#i64LtS]);
+    b1 = zb_op1(zb_op1(b0, ZIR_OP[#if], i64), ZIR_OP[#localGet], 0);
+    b2 = zb_op(zb_op1(zb_op(b1, ZIR_OP[#else]), ZIR_OP[#localGet], 1), ZIR_OP[#end]);
+    zb_finish("min_i64", [i64, i64], i64, [], b2)
+}
+
+local mk_max_fn() -> ZirFunc {
+    i64 = WASM_VAL[#i64];
+    b0 = zb_op(zb_op1(zb_op1(zb_new(), ZIR_OP[#localGet], 0), ZIR_OP[#localGet], 1), ZIR_OP[#i64GtS]);
+    b1 = zb_op1(zb_op1(b0, ZIR_OP[#if], i64), ZIR_OP[#localGet], 0);
+    b2 = zb_op(zb_op1(zb_op(b1, ZIR_OP[#else]), ZIR_OP[#localGet], 1), ZIR_OP[#end]);
+    zb_finish("max_i64", [i64, i64], i64, [], b2)
+}
+
+local mk_abs_fn() -> ZirFunc {
+    i64 = WASM_VAL[#i64];
+    b0 = zb_op(zb_op1(zb_op1(zb_new(), ZIR_OP[#localGet], 0), ZIR_OP[#i64Const], 0), ZIR_OP[#i64LtS]);
+    b1 = zb_op(zb_op1(zb_op1(b0, ZIR_OP[#if], i64), ZIR_OP[#localGet], 0), ZIR_OP[#i64Neg]);
+    b2 = zb_op(zb_op1(zb_op(b1, ZIR_OP[#else]), ZIR_OP[#localGet], 0), ZIR_OP[#end]);
+    zb_finish("abs_i64", [i64], i64, [], b2)
+}
+
+local mk_clamp_fn() -> ZirFunc {
+    i64 = WASM_VAL[#i64];
+    b0 = zb_op(zb_op1(zb_op1(zb_new(), ZIR_OP[#localGet], 0), ZIR_OP[#localGet], 1), ZIR_OP[#i64LtS]);
+    b1 = zb_op(zb_op1(zb_op1(b0, ZIR_OP[#if], i64), ZIR_OP[#localGet], 1), ZIR_OP[#else]);
+    b2 = zb_op(zb_op1(zb_op1(b1, ZIR_OP[#localGet], 0), ZIR_OP[#localGet], 2), ZIR_OP[#i64GtS]);
+    b3 = zb_op(zb_op1(zb_op1(b2, ZIR_OP[#if], i64), ZIR_OP[#localGet], 2), ZIR_OP[#else]);
+    b4 = zb_op(zb_op(zb_op1(b3, ZIR_OP[#localGet], 0), ZIR_OP[#end]), ZIR_OP[#end]);
+    zb_finish("clamp_i64", [i64, i64, i64], i64, [], b4)
+}
+
+local mk_void_cmov_fn() -> ZirFunc {
+    i32 = WASM_VAL[#i32];
+    i64 = WASM_VAL[#i64];
+    vd = WASM_VAL[#blockVoid];
+    b0 = zb_op1(zb_op1(zb_new(), ZIR_OP[#localGet], 0), ZIR_OP[#if], vd);
+    b1 = zb_op(zb_op1(zb_op1(b0, ZIR_OP[#localGet], 1), ZIR_OP[#localSet], 3), ZIR_OP[#else]);
+    b2 = zb_op(zb_op1(zb_op1(b1, ZIR_OP[#localGet], 2), ZIR_OP[#localSet], 3), ZIR_OP[#end]);
+    zb_finish("void_cmov", [i32, i64, i64], i64, [i64], zb_op1(b2, ZIR_OP[#localGet], 3))
+}
+
+local mk_single_arm_cmov_fn() -> ZirFunc {
+    i32 = WASM_VAL[#i32];
+    i64 = WASM_VAL[#i64];
+    vd = WASM_VAL[#blockVoid];
+    b0 = zb_op1(zb_op1(zb_new(), ZIR_OP[#localGet], 2), ZIR_OP[#localSet], 3);
+    b1 = zb_op1(zb_op1(b0, ZIR_OP[#localGet], 0), ZIR_OP[#if], vd);
+    b2 = zb_op(zb_op1(zb_op1(b1, ZIR_OP[#localGet], 1), ZIR_OP[#localSet], 3), ZIR_OP[#end]);
+    zb_finish("arm_cmov", [i32, i64, i64], i64, [i64], zb_op1(b2, ZIR_OP[#localGet], 3))
+}
+
+local mk_call_cond_cmov_fn() -> ZirFunc {
+    i64 = WASM_VAL[#i64];
+    b0 = zb_op1(zb_op1(zb_new(), ZIR_OP[#call], 0), ZIR_OP[#if], i64);
+    b1 = zb_op(zb_op1(b0, ZIR_OP[#localGet], 0), ZIR_OP[#else]);
+    b2 = zb_op(zb_op1(b1, ZIR_OP[#localGet], 1), ZIR_OP[#end]);
+    zb_finish("call_cmov", [i64, i64], i64, [], b2)
+}
+
+local test_min_max_abs_diamonds() -> int {
+    f_min = mk_min_fn();
+    r_min = opt_wasm_select_func(f_min, false);
+    ok_min = r_min.stats.value_diamonds_collapsed == 1
+        && r_min.stats.scratch_locals_added == 0
+        && count_op(r_min.func.ops, ZIR_OP[#if]) == 0
+        && count_op(r_min.func.ops, ZIR_OP[#select]) == 1
+        && eval_zir_i64(r_min.func, [-7, 5]) == eval_zir_i64(f_min, [-7, 5])
+        && eval_zir_i64(r_min.func, [9, -3]) == eval_zir_i64(f_min, [9, -3])
+        && eval_zir_i64(r_min.func, [4, 4]) == 4;
+
+    f_max = mk_max_fn();
+    r_max = opt_wasm_select_func(f_max, false);
+    ok_max = r_max.stats.value_diamonds_collapsed == 1
+        && r_max.stats.scratch_locals_added == 0
+        && count_op(r_max.func.ops, ZIR_OP[#if]) == 0
+        && count_op(r_max.func.ops, ZIR_OP[#select]) == 1
+        && eval_zir_i64(r_max.func, [-7, 5]) == 5
+        && eval_zir_i64(r_max.func, [9, -3]) == 9;
+
+    f_abs = mk_abs_fn();
+    r_abs = opt_wasm_select_func(f_abs, false);
+    ok_abs = r_abs.stats.value_diamonds_collapsed == 1
+        && r_abs.stats.scratch_locals_added == 0
+        && count_op(r_abs.func.ops, ZIR_OP[#if]) == 0
+        && count_op(r_abs.func.ops, ZIR_OP[#select]) == 1
+        && eval_zir_i64(r_abs.func, [-42]) == 42
+        && eval_zir_i64(r_abs.func, [0]) == 0
+        && eval_zir_i64(r_abs.func, [19]) == 19;
+
+    if ok_min && ok_max && ok_abs then 0 else 1
+}
+
+local test_clamp_and_cmov_variants() -> int {
+    f_cl = mk_clamp_fn();
+    r_cl = opt_wasm_select_func(f_cl, false);
+    ok_cl = r_cl.stats.value_diamonds_collapsed == 2
+        && r_cl.stats.total_selects_emitted == 2
+        && r_cl.stats.scratch_locals_added == 0
+        && r_cl.stats.iters_run >= 2
+        && count_op(r_cl.func.ops, ZIR_OP[#if]) == 0
+        && count_op(r_cl.func.ops, ZIR_OP[#select]) == 2
+        && eval_zir_i64(r_cl.func, [-10, 0, 10]) == 0
+        && eval_zir_i64(r_cl.func, [5, 0, 10]) == 5
+        && eval_zir_i64(r_cl.func, [25, 0, 10]) == 10;
+
+    f_vc = mk_void_cmov_fn();
+    r_vc = opt_wasm_select_func(f_vc, false);
+    ok_vc = r_vc.stats.void_set_diamonds_collapsed == 1
+        && r_vc.stats.scratch_locals_added == 0
+        && count_op(r_vc.func.ops, ZIR_OP[#if]) == 0
+        && count_op(r_vc.func.ops, ZIR_OP[#select]) == 1
+        && eval_zir_i64(r_vc.func, [1, 11, 22]) == 11
+        && eval_zir_i64(r_vc.func, [0, 11, 22]) == 22;
+
+    f_ac = mk_single_arm_cmov_fn();
+    r_ac = opt_wasm_select_func(f_ac, false);
+    ok_ac = r_ac.stats.single_arm_cmovs_collapsed == 1
+        && r_ac.stats.scratch_locals_added == 0
+        && count_op(r_ac.func.ops, ZIR_OP[#if]) == 0
+        && count_op(r_ac.func.ops, ZIR_OP[#select]) == 1
+        && eval_zir_i64(r_ac.func, [1, 77, 33]) == 77
+        && eval_zir_i64(r_ac.func, [0, 77, 33]) == 33;
+
+    f_cc = mk_call_cond_cmov_fn();
+    r_cc = opt_wasm_select_func(f_cc, false);
+    ok_cc = r_cc.stats.value_diamonds_collapsed == 1
+        && r_cc.stats.scratch_locals_added == 1
+        && r_cc.func.local_types.len == 1
+        && count_op(r_cc.func.ops, ZIR_OP[#if]) == 0
+        && count_op(r_cc.func.ops, ZIR_OP[#select]) == 1;
+
+    if ok_cl && ok_vc && ok_ac && ok_cc then 0 else 2
+}
+
+local test_negative_controls() -> int {
+    i32 = WASM_VAL[#i32];
+    i64 = WASM_VAL[#i64];
+    vd = WASM_VAL[#blockVoid];
+
+    // 1. Trapping i64.div_s in then-branch -> MUST NOT collapse
+    bd0 = zb_op1(zb_op1(zb_new(), ZIR_OP[#localGet], 0), ZIR_OP[#if], i64);
+    bd1 = zb_op(zb_op1(zb_op1(bd0, ZIR_OP[#localGet], 1), ZIR_OP[#localGet], 2), ZIR_OP[#i64DivS]);
+    bd2 = zb_op(zb_op1(zb_op(bd1, ZIR_OP[#else]), ZIR_OP[#localGet], 1), ZIR_OP[#end]);
+    f_div = zb_finish("neg_div", [i32, i64, i64], i64, [], bd2);
+    r_div = opt_wasm_select_func(f_div, false);
+    ok1 = r_div.stats.total_selects_emitted == 0 && funcs_verbatim_eq(f_div, r_div.func);
+
+    // 2. Trapping i64.load in then-branch -> MUST NOT collapse
+    bl0 = zb_op1(zb_op1(zb_new(), ZIR_OP[#localGet], 0), ZIR_OP[#if], i64);
+    bl1 = zb_op1(zb_op1(bl0, ZIR_OP[#localGet], 1), ZIR_OP[#i64Load], 0);
+    bl2 = zb_op(zb_op1(zb_op(bl1, ZIR_OP[#else]), ZIR_OP[#i64Const], 0), ZIR_OP[#end]);
+    f_ld = zb_finish("neg_load", [i32, i32], i64, [], bl2);
+    r_ld = opt_wasm_select_func(f_ld, false);
+    ok2 = r_ld.stats.total_selects_emitted == 0 && funcs_verbatim_eq(f_ld, r_ld.func);
+
+    // 3. Side-effecting call in else-branch -> MUST NOT collapse
+    bc0 = zb_op1(zb_op1(zb_new(), ZIR_OP[#localGet], 0), ZIR_OP[#if], i64);
+    bc1 = zb_op(zb_op1(bc0, ZIR_OP[#localGet], 1), ZIR_OP[#else]);
+    bc2 = zb_op(zb_op1(bc1, ZIR_OP[#call], 0), ZIR_OP[#end]);
+    f_call = zb_finish("neg_call", [i32, i64], i64, [], bc2);
+    r_call = opt_wasm_select_func(f_call, false);
+    ok3 = r_call.stats.total_selects_emitted == 0 && funcs_verbatim_eq(f_call, r_call.func);
+
+    // 4. Void if/else setting DIFFERENT locals -> MUST NOT collapse
+    bm0 = zb_op1(zb_op1(zb_new(), ZIR_OP[#localGet], 0), ZIR_OP[#if], vd);
+    bm1 = zb_op(zb_op1(zb_op1(bm0, ZIR_OP[#localGet], 1), ZIR_OP[#localSet], 2), ZIR_OP[#else]);
+    bm2 = zb_op(zb_op1(zb_op1(bm1, ZIR_OP[#localGet], 1), ZIR_OP[#localSet], 3), ZIR_OP[#end]);
+    f_mis = zb_finish("neg_mismatch", [i32, i64], vd, [i64, i64], bm2);
+    r_mis = opt_wasm_select_func(f_mis, false);
+    ok4 = r_mis.stats.total_selects_emitted == 0 && funcs_verbatim_eq(f_mis, r_mis.func);
+
+    // 5. WasmGC ref-type if -> MUST NOT collapse to untyped core select
+    bg0 = zb_op1(zb_op1(zb_new(), ZIR_OP[#localGet], 0), ZIR_OP[#if], TY_GC[#pair]);
+    bg1 = zb_op(zb_op1(bg0, ZIR_OP[#localGet], 1), ZIR_OP[#else]);
+    bg2 = zb_op(zb_op1(bg1, ZIR_OP[#localGet], 2), ZIR_OP[#end]);
+    f_gc = zb_finish("neg_gc", [i32, TY_GC[#pair], TY_GC[#pair]], TY_GC[#pair], [], bg2);
+    r_gc = opt_wasm_select_func(f_gc, false);
+    ok5 = r_gc.stats.total_selects_emitted == 0 && funcs_verbatim_eq(f_gc, r_gc.func);
+
+    // 6. Checked-int arithmetic in branch -> MUST NOT collapse
+    bk0 = zb_op1(zb_op1(zb_new(), ZIR_OP[#localGet], 0), ZIR_OP[#if], i64);
+    bk1 = zb_op2(
+        zb_op1(zb_op1(bk0, ZIR_OP[#localGet], 1), ZIR_OP[#i64Const], 1),
+        ZIR_OP[#i64Add],
+        0,
+        ZIR_INT_MODE[#checked],
+    );
+    bk2 = zb_op(zb_op1(zb_op(bk1, ZIR_OP[#else]), ZIR_OP[#localGet], 1), ZIR_OP[#end]);
+    f_chk = zb_finish("neg_checked", [i32, i64], i64, [], bk2);
+    r_chk = opt_wasm_select_func(f_chk, false);
+    ok6 = r_chk.stats.total_selects_emitted == 0 && funcs_verbatim_eq(f_chk, r_chk.func);
+
+    // 7. Cost budget exceeded -> MUST NOT collapse
+    tight = wasm_select_default_cfg() with { max_branch_ops = 1 };
+    r_cap = opt_wasm_select_func_cfg(mk_abs_fn(), false, tight);
+    ok7 = r_cap.stats.total_selects_emitted == 0 && funcs_verbatim_eq(mk_abs_fn(), r_cap.func);
+
+    if ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 then 0 else 4
+}
+
+local test_cryptosafe_and_e2e_wasm() -> int {
+    i32 = WASM_VAL[#i32];
+    f_min = mk_min_fn();
+    r_cs = opt_wasm_select_func(f_min, true);
+    ok_cs_fn = r_cs.stats.skipped_cryptosafe
+        && r_cs.stats.total_selects_emitted == 0
+        && funcs_verbatim_eq(f_min, r_cs.func);
+
+    m_cs = ZirModule(
+        funcs: [mk_min_fn(), mk_abs_fn()],
+        use_gc: false,
+        mem_pages: 0,
+        data_bytes: [],
+        br_tables: [],
+        is_cryptosafe: true,
+    );
+    rm_cs = opt_wasm_select_module(m_cs);
+    ok_cs_mod = rm_cs.stats.skipped_cryptosafe
+        && rm_cs.stats.total_selects_emitted == 0
+        && funcs_verbatim_eq(m_cs.funcs[0], rm_cs.module.funcs[0])
+        && funcs_verbatim_eq(m_cs.funcs[1], rm_cs.module.funcs[1]);
+
+    // Full multi-function module: lower optimized module to Wasm 2.0 & validate bodies
+    f_pred = zb_finish("pred", [], i32, [], zb_op1(zb_new(), ZIR_OP[#i32Const], 1));
+    m = ZirModule(
+        funcs: [
+            f_pred,
+            mk_min_fn(),
+            mk_max_fn(),
+            mk_abs_fn(),
+            mk_clamp_fn(),
+            mk_void_cmov_fn(),
+            mk_single_arm_cmov_fn(),
+            mk_call_cond_cmov_fn(),
+        ],
+        use_gc: false,
+        mem_pages: 0,
+        data_bytes: [],
+        br_tables: [],
+        is_cryptosafe: false,
+    );
+    rm = opt_wasm_select_module(m);
+    ok_stats = !rm.stats.skipped_cryptosafe
+        && rm.stats.value_diamonds_collapsed == 6
+        && rm.stats.void_set_diamonds_collapsed == 1
+        && rm.stats.single_arm_cmovs_collapsed == 1
+        && rm.stats.total_selects_emitted == 8
+        && rm.stats.scratch_locals_added == 1;
+
+    ok_wasm = match lower_zir_module(rm.module) {
+        (bytes is [int]) -> {
+            v_core = match validate_core_module(bytes) {
+                (mv is ModuleValidation) -> mv.func_count == 8 && mv.code_count == 8,
+                _ -> false,
+            };
+            meta = parse_wasm_module_meta(bytes);
+            v_core && verify_all_code_bodies(bytes, meta)
+        },
+        _ -> false,
+    };
+
+    if ok_cs_fn && ok_cs_mod && ok_stats && ok_wasm then 0 else 8
+}
+
+main() -> int {
+    r1 = test_min_max_abs_diamonds();
+    r2 = test_clamp_and_cmov_variants();
+    r3 = test_negative_controls();
+    r4 = test_cryptosafe_and_e2e_wasm();
+    r1 + r2 + r3 + r4
+}

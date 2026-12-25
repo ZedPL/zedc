@@ -1,0 +1,252 @@
+//! Analysis, classification, and loop-region helpers for WebAssembly Loop-Invariant Code Motion
+//! (`zed/backend/wasm_full/wasm_opt_loop_licm_helpers.zed`, `PortCaps = []`).
+
+import consts.{WASM_VAL};
+import leb128.{get_byte};
+import lower_ir.{ZIR_OP, ZirFunc};
+
+/// Memory-load immutability tag stored in `ZirFunc.arg1` for linear-memory load ops.
+///
+/// `#default` (`0`) requires a store-free, call-free loop; `#immutHeader` (`1`) marks a provably non-aliasing
+/// immutable slice/array header load such as `(data_ptr, len)`.
+LICM_MEM_FLAG = { #default <-> 0, #immutHeader <-> 1 };
+
+/// Hoistable candidate classification tags.
+LICM_KIND = { #memLocalLoad <-> 1, #memConstLoad <-> 2, #constVal <-> 3 };
+
+/// Static tuning bounds for Wasm loop LICM (1-byte SLEB threshold and per-loop hoisting cap).
+LICM_CFG = { #smallImmMin -> -64, #smallImmMax -> 63, #maxHoistPerLoop -> 32 };
+
+/// Deduplicated loop-invariant expression selected for preheader hoisting into [dst_local].
+struct LicmCand { kind: int, op: int, a0: int, a1: int, val_ty: int, dst_local: int }
+
+/// Concrete replacement site inside a loop body mapping `[pos, pos + span)` to `local.get dst_local`.
+struct LicmSite { pos: int, span: int, dst_local: int, is_load: bool }
+
+/// Loop-body side-effect, local-write, and unconditional entry-load bound summary.
+struct LoopSummary {
+    has_call: bool,
+    has_store: bool,
+    written: [bool],
+    entry_end: [int],
+    const_entry_end: int,
+}
+
+/// Audit counters reported by the Wasm loop LICM pass.
+struct WasmLicmStats {
+    loops_scanned: int,
+    loops_transformed: int,
+    hoisted_loads: int,
+    hoisted_consts: int,
+    replaced_load_sites: int,
+    replaced_const_sites: int,
+    locals_added: int,
+    skipped_cryptosafe: bool,
+}
+
+/// Returns zeroed [WasmLicmStats] with [skipped_cryptosafe] flag.
+licm_empty_stats(skipped_cryptosafe: bool) -> WasmLicmStats = WasmLicmStats(
+    loops_scanned: 0,
+    loops_transformed: 0,
+    hoisted_loads: 0,
+    hoisted_consts: 0,
+    replaced_load_sites: 0,
+    replaced_const_sites: 0,
+    locals_added: 0,
+    skipped_cryptosafe:,
+);
+
+/// Sums two [WasmLicmStats] records across loops or functions.
+licm_merge_stats(a: WasmLicmStats, b: WasmLicmStats) -> WasmLicmStats = WasmLicmStats(
+    loops_scanned: a.loops_scanned + b.loops_scanned,
+    loops_transformed: a.loops_transformed + b.loops_transformed,
+    hoisted_loads: a.hoisted_loads + b.hoisted_loads,
+    hoisted_consts: a.hoisted_consts + b.hoisted_consts,
+    replaced_load_sites: a.replaced_load_sites + b.replaced_load_sites,
+    replaced_const_sites: a.replaced_const_sites + b.replaced_const_sites,
+    locals_added: a.locals_added + b.locals_added,
+    skipped_cryptosafe: a.skipped_cryptosafe || b.skipped_cryptosafe,
+);
+
+/// Returns `true` iff [op] is a linear-memory load opcode.
+licm_is_load_op(op: int) -> bool = op == ZIR_OP[#i32Load]
+    || op == ZIR_OP[#i64Load]
+    || op == ZIR_OP[#i32Load8U]
+    || op == ZIR_OP[#f64Load];
+
+/// Returns `true` iff [op] is a linear-memory store opcode.
+licm_is_store_op(op: int) -> bool = op == ZIR_OP[#i32Store]
+    || op == ZIR_OP[#i64Store]
+    || op == ZIR_OP[#i32Store8]
+    || op == ZIR_OP[#f64Store];
+
+/// Returns `true` iff [op] is a direct, indirect, or tail call opcode.
+licm_is_call_op(op: int) -> bool = op == ZIR_OP[#call]
+    || op == ZIR_OP[#returnCall]
+    || op == ZIR_OP[#callIndirect];
+
+/// Returns `true` iff [op] can divert control flow or enter a nested loop before subsequent body ops.
+licm_is_branch_or_exit_op(op: int) -> bool = op == ZIR_OP[#if]
+    || op == ZIR_OP[#br]
+    || op == ZIR_OP[#brIf]
+    || op == ZIR_OP[#brTable]
+    || op == ZIR_OP[#return]
+    || op == ZIR_OP[#loop]
+    || licm_is_call_op(op);
+
+/// Returns the Wasm value type produced by linear-memory load [op].
+licm_load_val_ty(op: int) -> int = if op == ZIR_OP[#i64Load] { WASM_VAL[#i64] } else if op
+    == ZIR_OP[#f64Load] { WASM_VAL[#f64] } else { WASM_VAL[#i32] };
+
+/// Returns the accessed byte width (`1`, `4`, or `8`) of linear-memory load [op].
+licm_load_width(op: int) -> int = if op == ZIR_OP[#i32Load8U] { 1 } else if op == ZIR_OP[#i32Load] {
+    4
+} else { 8 };
+
+/// Returns `true` iff `(op, a0)` is a non-trivial constant worth hoisting into a loop-invariant local.
+licm_is_hoistable_const(op: int, a0: int) -> bool = op == ZIR_OP[#f64Const]
+    || (op == ZIR_OP[#i32Const] || op == ZIR_OP[#i64Const])
+        && (a0 < LICM_CFG[#smallImmMin] || a0 > LICM_CFG[#smallImmMax]);
+
+/// Returns the Wasm value type produced by constant opcode [op].
+licm_const_val_ty(op: int) -> int = if op == ZIR_OP[#i64Const] { WASM_VAL[#i64] } else if op
+    == ZIR_OP[#f64Const] { WASM_VAL[#f64] } else { WASM_VAL[#i32] };
+
+/// Finds the matching `ZIR_OP[#end]` index for `ZIR_OP[#loop]` at [loop_pos], or `-1` if unbalanced.
+licm_find_loop_end(ops: [int], loop_pos: int) -> int {
+    st = loop {
+        initial i = loop_pos + 1;
+        initial depth = 1;
+        initial .found = -1;
+        while i < ops.len && found < 0;
+        op = get_byte(ops, i, -1);
+        if op == ZIR_OP[#block] || op == ZIR_OP[#loop] || op == ZIR_OP[#if] {
+            depth' = depth + 1;
+        } else if op == ZIR_OP[#end] {
+            if depth == 1 {
+                found' = i;
+            } else {
+                depth' = depth - 1;
+            };
+        };
+        i' = i + 1;
+    };
+    st.found
+}
+
+/// Collects all `ZIR_OP[#loop]` instruction indices in ascending order.
+licm_find_loop_positions(ops: [int]) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < ops.len;
+    if get_byte(ops, i, -1) == ZIR_OP[#loop] {
+        out' = out.push(i);
+    };
+}.out;
+
+/// Finds an existing deduplicated [LicmCand] matching `(kind, op, a0, a1)`, or returns `-1`.
+licm_find_cand(cands: [LicmCand], kind: int, op: int, a0: int, a1: int) -> int = loop i {
+    initial .hit = -1;
+    while i < cands.len && hit < 0;
+    c = cands[i];
+    if c.kind == kind && c.op == op && c.a0 == a0 && c.a1 == a1 {
+        hit' = i;
+    };
+}.hit;
+
+/// Creates a boolean array of length [n] filled with `false`.
+local mk_false_arr(n: int) -> [bool] = loop i {
+    initial .out: [bool] = [];
+    while i < n;
+    out' = out.push(false);
+}.out;
+
+/// Creates an integer array of length [n] filled with `0`.
+local mk_zero_arr(n: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(0);
+}.out;
+
+/// Scans `[loop_pos + 1, end_pos)` for calls, linear-memory stores, and mutated local indices.
+local scan_writes_and_effects(f: ZirFunc, loop_pos: int, end_pos: int, num_locals: int) -> (
+    bool,
+    bool,
+    [bool],
+) {
+    st = loop {
+        initial i = loop_pos + 1;
+        initial .has_call = false;
+        initial .has_store = false;
+        initial .written = mk_false_arr(num_locals);
+        while i < end_pos;
+        op = get_byte(f.ops, i, -1);
+        a0 = get_byte(f.arg0, i, 0);
+        if licm_is_call_op(op) {
+            has_call' = true;
+        };
+        if licm_is_store_op(op) {
+            has_store' = true;
+        };
+        if (op == ZIR_OP[#localSet] || op == ZIR_OP[#localTee]) && a0 >= 0 && a0 < num_locals {
+            written' = written.set(a0, true);
+        };
+        i' = i + 1;
+    };
+    (st.has_call, st.has_store, st.written)
+}
+
+/// Scans the unconditional loop-entry prefix (`rel_depth == 0` before any branch/exit) to record the highest
+/// provably in-bounds byte end `offset + width` per invariant base local and const addr.
+local scan_entry_bounds(f: ZirFunc, loop_pos: int, end_pos: int, num_locals: int, written: [bool]) -> (
+    [int],
+    int,
+) {
+    st = loop {
+        initial i = loop_pos + 1;
+        initial depth = 0;
+        initial active = true;
+        initial .entry_end = mk_zero_arr(num_locals);
+        initial .const_end = 0;
+        while i < end_pos && active;
+        op0 = get_byte(f.ops, i, -1);
+        a0 = get_byte(f.arg0, i, 0);
+        op1 = if i + 1 < end_pos then get_byte(f.ops, i + 1, -1) else -1;
+        off = if i + 1 < end_pos then get_byte(f.arg0, i + 1, 0) else 0;
+        if depth == 0 && i + 1 < end_pos && licm_is_load_op(op1) && off >= 0 {
+            w = licm_load_width(op1);
+            if op0 == ZIR_OP[#localGet] && a0 >= 0 && a0 < num_locals && !written[a0] {
+                cur = get_byte(entry_end, a0, 0);
+                nxt = off + w;
+                if nxt > cur {
+                    entry_end' = entry_end.set(a0, nxt);
+                };
+                i' = i + 2;
+            } else if op0 == ZIR_OP[#i32Const] && a0 >= 0 {
+                nxt = a0 + off + w;
+                if nxt > const_end {
+                    const_end' = nxt;
+                };
+                i' = i + 2;
+            } else {
+                i' = i + 1;
+            };
+        } else {
+            if op0 == ZIR_OP[#block] {
+                depth' = depth + 1;
+            } else if op0 == ZIR_OP[#end] {
+                depth' = if depth > 0 then depth - 1 else 0;
+            } else if depth == 0 && licm_is_branch_or_exit_op(op0) {
+                active' = false;
+            };
+            i' = i + 1;
+        };
+    };
+    (st.entry_end, st.const_end)
+}
+
+/// Computes the full [LoopSummary] for loop region `[loop_pos, end_pos]` of [f].
+licm_analyze_loop(f: ZirFunc, loop_pos: int, end_pos: int, num_locals: int) -> LoopSummary {
+    (has_call, has_store, written) = scan_writes_and_effects(f, loop_pos, end_pos, num_locals);
+    (entry_end, const_entry_end) = scan_entry_bounds(f, loop_pos, end_pos, num_locals, written);
+    LoopSummary(has_call:, has_store:, written:, entry_end:, const_entry_end:)
+}

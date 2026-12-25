@@ -1,0 +1,369 @@
+//! Types, layout validators, and Wasm 2.0 bytecode emission helpers for linear-memory bump-allocator
+//! bounds-check hoisting/coalescing and non-escaping small struct/tuple scalarization
+//! (`zed/backend/wasm_full/wasm_opt_bump_hoist_helpers.zed`, `PortCaps = []`).
+
+import consts.{WASM_ALIGN, WASM_OP, WASM_VAL};
+import leb128.{WASM_MAX_U32, append_bytes, push_sleb_unchecked, push_uleb_unchecked};
+
+/// Configuration limits and default Wasm global/helper indices for bump-allocator optimization.
+BUMP_CFG = {
+    #maxScalarFields -> 4,
+    #maxScalarBytes -> 32,
+    #maxReserveBytes -> 268435456,
+    #align1 -> 1,
+    #align2 -> 2,
+    #align4 -> 4,
+    #align8 -> 8,
+    #align16 -> 16,
+    #defaultHpGlobal -> 0,
+    #defaultLimitGlobal -> 1,
+    #defaultOomFunc -> 0,
+};
+
+/// Status discriminant returned by straight-line bump-check coalescing and loop-bump hoisting planners.
+type BumpHoistStatus = #coalesced
+    | #hoisted
+    | #skippedCryptosafe
+    | #nothingToCoalesce
+    | #emptyTrip
+    | #interveningEffect
+    | #nonInvariant
+    | #dynamicSize
+    | #invalidAllocSpec
+    | #overflowRisk;
+
+/// Status discriminant returned by non-escaping small struct/tuple scalarization analysis.
+type ScalarizeStatus = #scalarized
+    | #skippedCryptosafe
+    | #escapesReturn
+    | #escapesMemStore
+    | #escapesCall
+    | #escapesGlobal
+    | #dynamicOffset
+    | #ptrAliased
+    | #tooManyFields
+    | #tooLarge
+    | #invalidLayout
+    | #invalidAccess;
+
+/// Access operation kind for a struct/tuple field reference (`#load` or `#store`).
+type StructAccessKind = #load | #store;
+
+/// Descriptor for one linear-memory bump-allocation site in a straight-line basic block.
+struct BumpAllocSite {
+    site_id: int,
+    dst_local: int,
+    size_bytes: int,
+    align_bytes: int,
+    has_intervening_effect: bool,
+    has_control_split: bool,
+}
+
+/// Descriptor for a counted loop performing fixed-size per-iteration linear-memory bump allocations.
+struct BumpLoopSpec {
+    hp_global: int,
+    limit_global: int,
+    oom_func: int,
+    base_local: int,
+    end_local: int,
+    trip_count: int,
+    iter_bytes: int,
+    iter_align: int,
+    limit_invariant: bool,
+    has_inner_grow: bool,
+    has_dynamic_size: bool,
+}
+
+/// Single scalar field layout inside a candidate small struct or tuple.
+struct StructFieldSpec { offset: int, val_type: int }
+
+/// Escape and layout descriptor for a candidate non-escaping small struct or tuple allocation.
+struct SmallStructSpec {
+    struct_id: int,
+    ptr_local: int,
+    total_bytes: int,
+    align_bytes: int,
+    fields: [StructFieldSpec],
+    escapes_return: bool,
+    escapes_mem_store: bool,
+    escapes_call: bool,
+    escapes_global: bool,
+    has_dynamic_offset: bool,
+    has_ptr_alias: bool,
+}
+
+/// One linear-memory load or store against a candidate struct pointer (`ptr_local + offset`).
+struct StructAccessOp { kind: StructAccessKind, struct_id: int, offset: int, val_type: int, val_local: int }
+
+/// Planning summary for straight-line bump-check coalescing.
+struct BumpCoalescePlan {
+    ok: bool,
+    status: BumpHoistStatus,
+    total_bytes: int,
+    site_offsets: [int],
+    checks_before: int,
+    checks_after: int,
+}
+
+/// Planning summary for loop-invariant bump-check hoisting.
+struct LoopBumpPlan {
+    ok: bool,
+    status: BumpHoistStatus,
+    aligned_iter_bytes: int,
+    total_bytes: int,
+    checks_before: int,
+    checks_after: int,
+}
+
+/// Planning summary for non-escaping small struct/tuple scalarization into Wasm locals.
+struct ScalarizePlan {
+    ok: bool,
+    status: ScalarizeStatus,
+    field_locals: [int],
+    field_types: [int],
+    bytes_saved: int,
+}
+
+/// Full optimization region combining candidate small structs, straight-line bumps, and an optional loop.
+struct BumpOptRegion {
+    hp_global: int,
+    limit_global: int,
+    oom_func: int,
+    base_local: int,
+    end_local: int,
+    next_local: int,
+    structs: [SmallStructSpec],
+    accesses: [StructAccessOp],
+    bump_sites: [BumpAllocSite],
+    has_loop: bool,
+    loop_spec: BumpLoopSpec,
+    is_cryptosafe: bool,
+}
+
+/// Combined output and audit telemetry of `optimize_wasm_bump_and_scalarize`.
+struct BumpHoistResult {
+    code: [int],
+    extra_local_types: [int],
+    checks_before: int,
+    checks_after: int,
+    checks_eliminated: int,
+    bumps_coalesced: int,
+    loops_hoisted: int,
+    structs_scalarized: int,
+    bytes_saved_from_heap: int,
+    untouched_cryptosafe: bool,
+}
+
+/// Deterministic evaluation outcome for differential unoptimized vs optimized bump-region verification.
+struct BumpEvalOutcome {
+    trapped_oom: bool,
+    final_hp: int,
+    checks_executed: int,
+    heap_bytes_used: int,
+    checksum: int,
+}
+
+/// Returns `true` iff [a] is a supported power-of-two linear-memory alignment (`1, 2, 4, 8, 16`).
+is_valid_align(a: int) -> bool = a == BUMP_CFG[#align1]
+    || a == BUMP_CFG[#align2]
+    || a == BUMP_CFG[#align4]
+    || a == BUMP_CFG[#align8]
+    || a == BUMP_CFG[#align16];
+
+/// Rounds non-negative [size] up to the nearest multiple of valid power-of-two [align].
+align_up(size: int, align: int) -> int = if align <= 1 { size } else {
+    rem = size mod align;
+    if rem == 0 then size else size + (align - rem)
+};
+
+/// Returns the byte width of a supported Wasm scalar value type (`i32=4`, `f32=4`, `i64=8`, `f64=8`), or `0`
+/// if unsupported.
+scalar_type_width(vt: int) -> int = if vt == WASM_VAL[#i32] || vt == WASM_VAL[#f32] { 4 } else if vt
+    == WASM_VAL[#i64]
+    || vt == WASM_VAL[#f64] { 8 } else { 0 };
+
+/// Returns the Wasm linear-memory alignment exponent (`2` for 4-byte, `3` for 8-byte) for [vt].
+scalar_type_align_exp(vt: int) -> int = if vt == WASM_VAL[#i32] || vt == WASM_VAL[#f32] {
+    WASM_ALIGN[#a4]
+} else { WASM_ALIGN[#a8] };
+
+/// Returns the Wasm load opcode for scalar value type [vt].
+scalar_load_op(vt: int) -> int = if vt == WASM_VAL[#i32] { WASM_OP[#i32Load] } else if vt == WASM_VAL[#f32] {
+    WASM_OP[#f32Load]
+} else if vt == WASM_VAL[#i64] { WASM_OP[#i64Load] } else { WASM_OP[#f64Load] };
+
+/// Returns the Wasm store opcode for scalar value type [vt].
+scalar_store_op(vt: int) -> int = if vt == WASM_VAL[#i32] { WASM_OP[#i32Store] } else if vt
+    == WASM_VAL[#f32] { WASM_OP[#f32Store] } else if vt == WASM_VAL[#i64] { WASM_OP[#i64Store] } else {
+    WASM_OP[#f64Store]
+};
+
+/// Validates that all fields in [fields] have valid scalar types, aligned non-overlapping ranges within
+/// [total_bytes], and fit within `BUMP_CFG[#maxScalarBytes]`.
+validate_struct_layout(fields: [StructFieldSpec], total_bytes: int) -> bool {
+    n = fields.len;
+    if n < 1
+        || n > BUMP_CFG[#maxScalarFields]
+        || total_bytes <= 0
+        || total_bytes > BUMP_CFG[#maxScalarBytes] { false } else {
+        loop i {
+            initial .ok = true;
+            while i < n && ok;
+            fi = fields[i];
+            wi = scalar_type_width(fi.val_type);
+            in_bounds = wi > 0 && fi.offset >= 0 && fi.offset + wi <= total_bytes && fi.offset mod wi == 0;
+            no_overlap = if !in_bounds { false } else {
+                loop j {
+                    initial .disjoint = true;
+                    while j < i && disjoint;
+                    fj = fields[j];
+                    wj = scalar_type_width(fj.val_type);
+                    disjoint' = fi.offset + wi <= fj.offset || fj.offset + wj <= fi.offset;
+                }.disjoint
+            };
+            ok' = no_overlap;
+        }.ok
+    }
+}
+
+/// Finds the field index in [fields] matching exact [offset] and [val_type], or `-1` if absent.
+find_matching_field(fields: [StructFieldSpec], offset: int, val_type: int) -> int = loop i {
+    initial .idx = -1;
+    while i < fields.len && idx < 0;
+    f = fields[i];
+    idx' = if f.offset == offset && f.val_type == val_type then i else -1;
+}.idx;
+
+/// Appends `op uleb(imm)` onto [buf].
+emit_op_u(buf: [int], op: int, imm: int) -> [int] = push_uleb_unchecked(buf.push(op), imm);
+
+/// Appends `i32.const val` (SLEB128) onto [buf].
+emit_i32_const(buf: [int], val: int) -> [int] = push_sleb_unchecked(buf.push(WASM_OP[#i32Const]), val);
+
+/// Appends a typed scalar load (`align`, `offset`) onto [buf].
+emit_typed_load(buf: [int], vt: int, offset: int) -> [int] = push_uleb_unchecked(
+    push_uleb_unchecked(buf.push(scalar_load_op(vt)), scalar_type_align_exp(vt)),
+    offset,
+);
+
+/// Appends a typed scalar store (`align`, `offset`) onto [buf].
+emit_typed_store(buf: [int], vt: int, offset: int) -> [int] = push_uleb_unchecked(
+    push_uleb_unchecked(buf.push(scalar_store_op(vt)), scalar_type_align_exp(vt)),
+    offset,
+);
+
+/// Emits a single overflow-safe linear-memory bump bounds guard reserving [reserve_bytes]:
+/// `base = global.get $hp; end = base + reserve_bytes;`
+/// `if (end <u base || end >u global.get $limit) { call $oom(end); }` `global.set $hp = end;`
+emit_bump_bounds_guard(
+    buf: [int],
+    hp_global: int,
+    limit_global: int,
+    oom_func: int,
+    base_local: int,
+    end_local: int,
+    reserve_bytes: int,
+) -> [int] {
+    b0 = emit_op_u(emit_op_u(buf, WASM_OP[#globalGet], hp_global), WASM_OP[#localTee], base_local);
+    b1 = emit_op_u(emit_i32_const(b0, reserve_bytes).push(WASM_OP[#i32Add]), WASM_OP[#localTee], end_local);
+    b2 = emit_op_u(b1, WASM_OP[#localGet], base_local).push(WASM_OP[#i32LtU]);
+    b3 = emit_op_u(emit_op_u(b2, WASM_OP[#localGet], end_local), WASM_OP[#globalGet], limit_global)
+        .push(WASM_OP[#i32GtU])
+        .push(WASM_OP[#i32Or])
+        .push(WASM_OP[#if])
+        .push(WASM_VAL[#blockVoid]);
+    b4 = emit_op_u(emit_op_u(b3, WASM_OP[#localGet], end_local), WASM_OP[#call], oom_func).push(
+        WASM_OP[#end],
+    );
+    emit_op_u(emit_op_u(b4, WASM_OP[#localGet], end_local), WASM_OP[#globalSet], hp_global)
+}
+
+/// Emits an unchecked sub-allocation pointer calculation `dst_local = base_local + offset`.
+emit_unchecked_bump_offset(buf: [int], base_local: int, offset: int, dst_local: int) -> [int] {
+    b0 = emit_op_u(buf, WASM_OP[#localGet], base_local);
+    b1 = if offset == 0 { b0 } else { emit_i32_const(b0, offset).push(WASM_OP[#i32Add]) };
+    emit_op_u(b1, WASM_OP[#localSet], dst_local)
+}
+
+/// Emits one full unoptimized bump allocation with its own bounds check and `global.set $hp`.
+emit_single_bump_alloc(
+    buf: [int],
+    hp_global: int,
+    limit_global: int,
+    oom_func: int,
+    base_local: int,
+    end_local: int,
+    dst_local: int,
+    alloc_bytes: int,
+) -> [int] {
+    b0 = emit_bump_bounds_guard(buf, hp_global, limit_global, oom_func, base_local, end_local, alloc_bytes);
+    emit_unchecked_bump_offset(b0, base_local, 0, dst_local)
+}
+
+/// Emits the counted-loop latch `iv = iv + 1; br_if 0 (iv <u trip_count); end`.
+emit_counted_loop_latch(buf: [int], iv_local: int, trip_count: int) -> [int] {
+    b0 = emit_op_u(
+        emit_i32_const(emit_op_u(buf, WASM_OP[#localGet], iv_local), 1).push(WASM_OP[#i32Add]),
+        WASM_OP[#localTee],
+        iv_local,
+    );
+    emit_op_u(emit_i32_const(b0, trip_count).push(WASM_OP[#i32LtU]), WASM_OP[#brIf], 0).push(WASM_OP[#end])
+}
+
+/// Emits scalarized `local.set`/`local.get` accesses for [spec] using [field_locals].
+emit_scalar_accesses(
+    buf: [int],
+    spec: SmallStructSpec,
+    accesses: [StructAccessOp],
+    field_locals: [int],
+) -> [int] = loop i {
+    initial .out = buf;
+    while i < accesses.len;
+    a = accesses[i];
+    out' = if a.struct_id != spec.struct_id { out } else {
+        floc = field_locals[find_matching_field(spec.fields, a.offset, a.val_type)];
+        match a.kind {
+            #store -> emit_op_u(emit_op_u(out, WASM_OP[#localGet], a.val_local), WASM_OP[#localSet], floc),
+            #load -> emit_op_u(emit_op_u(out, WASM_OP[#localGet], floc), WASM_OP[#localSet], a.val_local),
+        }
+    };
+}.out;
+
+/// Emits unoptimized linear-memory load/store accesses for [spec] via `spec.ptr_local`.
+emit_mem_accesses(buf: [int], spec: SmallStructSpec, accesses: [StructAccessOp]) -> [int] = loop i {
+    initial .out = buf;
+    while i < accesses.len;
+    a = accesses[i];
+    out' = if a.struct_id != spec.struct_id { out } else {
+        match a.kind {
+            #store -> emit_typed_store(
+                emit_op_u(
+                    emit_op_u(out, WASM_OP[#localGet], spec.ptr_local),
+                    WASM_OP[#localGet],
+                    a.val_local,
+                ),
+                a.val_type,
+                a.offset,
+            ),
+            #load -> emit_op_u(
+                emit_typed_load(emit_op_u(out, WASM_OP[#localGet], spec.ptr_local), a.val_type, a.offset),
+                WASM_OP[#localSet],
+                a.val_local,
+            ),
+        }
+    };
+}.out;
+
+/// Returns `true` iff `a + b` stays within `[0, max_val]` without overflowing 32-bit unsigned bounds.
+checked_add_ok(a: int, b: int, max_val: int) -> bool = a >= 0
+    && b >= 0
+    && b <= max_val - a
+    && a + b <= WASM_MAX_U32();
+
+/// Returns `true` iff `a * b` stays within `[0, max_val]` without overflowing 32-bit unsigned bounds.
+checked_mul_ok(a: int, b: int, max_val: int) -> bool = if a < 0 || b < 0 { false } else if a == 0 || b == 0 {
+    true
+} else { b <= max_val div a && a * b <= WASM_MAX_U32() };
+
+/// Appends [src] onto [dst] using `leb128.append_bytes`.
+concat_bytes(dst: [int], src: [int]) -> [int] = append_bytes(dst, src);

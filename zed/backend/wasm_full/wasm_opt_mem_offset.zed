@@ -1,0 +1,410 @@
+//! Constant `i32.const K; i32.add` linear-memory address offset folding pass for `zed/backend/wasm_full/`
+//! (`PortCaps = []`).
+//!
+//! Folds non-negative constant address increments (`i32.const K; i32.add` and commuted
+//! `i32.const K; local.get X; i32.add`) directly into WebAssembly `i64.load`, `f64.load`, `i32.load`,
+//! `i32.load8_u`, `i64.store`, `f64.store`, `i32.store`, `i32.store8`, and SIMD128 `v128.load`/`v128.store`
+//! `offset=M+K` immediates over both Low-ZIR (`ZirFunc` / `ZirModule`) and raw Wasm bytecode (`[int]`).
+//!
+//! Safety invariants:
+//! - Strictly rejects negative `K < 0` and unsigned 32-bit overflow (`M + K > 2^32 - 1`).
+//! - Tracks exact straight-line Wasm operand stack height between `i32.add` and `store` so arbitrary
+//!   pure/straight-line store value expressions fold safely without crossing control-flow or call barriers.
+//! - Skips `@cryptosafe` functions and modules verbatim.
+
+import consts.{WASM_OP};
+import leb128.{get_byte, set_byte};
+import lower_ir.{ZIR_OP, ZirFunc, ZirModule};
+import wasm_opt_mem_offset_helpers.{
+    WasmMemFoldErr,
+    WasmMemInst,
+    checked_fold_offset,
+    decode_wasm_mem_stream,
+    emit_wasm_mem_inst,
+    wasm_is_mem_load,
+    wasm_is_mem_store,
+    wasm_stack_effect,
+    zir_is_mem_load,
+    zir_is_mem_store,
+    zir_stack_effect,
+};
+
+/// Result of folding constant memory offsets in a single Low-ZIR [ZirFunc].
+struct WasmZirMemFoldResult {
+    func: ZirFunc,
+    folds: int,
+    load_folds: int,
+    store_folds: int,
+    ops_removed: int,
+    untouched_cryptosafe: bool,
+}
+
+/// Result of folding constant memory offsets in a raw WebAssembly bytecode stream.
+struct WasmMemFoldResult {
+    code: [int],
+    folds: int,
+    load_folds: int,
+    store_folds: int,
+    bytes_saved: int,
+    untouched_cryptosafe: bool,
+}
+
+/// Matched consumer memory instruction for a candidate `i32.const K; i32.add` address expression.
+local type FoldTarget = #noTarget | #loadAt(int) | #storeAt(int);
+
+/// Output of one Low-ZIR folding pass iteration.
+local struct ZirPassOut { ops: [int], arg0: [int], arg1: [int], load_folds: int, store_folds: int }
+
+/// Output of one raw Wasm bytecode folding pass iteration.
+local struct WasmPassOut { insts: [WasmMemInst], load_folds: int, store_folds: int }
+
+/// Bounded fixpoint and straight-line store-value scan configuration constants.
+local FOLD_CFG = { #maxIters -> 8, #maxScanWindow -> 64, #stdAddOff -> 1, #commAddOff -> 2 };
+
+/// Allocates a zero-filled `[int]` vector of length [n].
+local zero_vec(n: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(0);
+}.out;
+
+/// Scans straight-line Low-ZIR instructions from [start] to locate the `load` (`rel_depth == 0`) or `store`
+/// (`rel_depth == 1`) that consumes the address produced immediately before [start].
+local find_zir_consumer(ops: [int], start: int) -> FoldTarget {
+    lim = if start + FOLD_CFG[#maxScanWindow] < ops.len { start + FOLD_CFG[#maxScanWindow] } else { ops.len };
+    loop {
+        initial .j = start;
+        initial .rel = 0;
+        initial .res: FoldTarget = #noTarget;
+        initial .done = false;
+        while j < lim && !done;
+        op = get_byte(ops, j, -1);
+        if rel == 0 && zir_is_mem_load(op) {
+            res' = #loadAt(j);
+            done' = true;
+        } else if rel == 1 && zir_is_mem_store(op) {
+            res' = #storeAt(j);
+            done' = true;
+        } else {
+            match zir_stack_effect(op) {
+                #barrier -> {
+                    done' = true;
+                },
+                (pops, pushes) -> if rel < pops {
+                    done' = true;
+                } else {
+                    rel' = rel - pops + pushes;
+                    j' = j + 1;
+                },
+            };
+        };
+    }.res
+}
+
+/// Runs one deterministic linear Low-ZIR memory-offset folding pass.
+local fold_zir_one_pass(ops: [int], arg0: [int], arg1: [int]) -> ZirPassOut {
+    n = ops.len;
+    st = loop {
+        initial .i = 0;
+        initial .skip = zero_vec(n);
+        initial .a0 = arg0;
+        initial .lf = 0;
+        initial .sf = 0;
+        while i < n;
+        if get_byte(skip, i, 0) != 0 {
+            i' = i + 1;
+        } else {
+            o0 = get_byte(ops, i, -1);
+            o1 = get_byte(ops, i + 1, -1);
+            o2 = get_byte(ops, i + 2, -1);
+            is_std = i + 2 < n && o0 == ZIR_OP[#i32Const] && o1 == ZIR_OP[#i32Add];
+            is_comm = !is_std
+                && i + 3 < n
+                && o0 == ZIR_OP[#i32Const]
+                && o1 == ZIR_OP[#localGet]
+                && o2 == ZIR_OP[#i32Add];
+            if is_std || is_comm {
+                add_idx = if is_std then i + FOLD_CFG[#stdAddOff] else i + FOLD_CFG[#commAddOff];
+                delta = get_byte(a0, i, -1);
+                tgt = find_zir_consumer(ops, add_idx + 1);
+                match tgt {
+                    #noTarget -> {
+                        i' = i + 1;
+                    },
+                    #loadAt(ti) -> match checked_fold_offset(get_byte(a0, ti, -1), delta) {
+                        #noFold -> {
+                            i' = i + 1;
+                        },
+                        sum -> {
+                            skip' = set_byte(set_byte(skip, i, 1), add_idx, 1);
+                            a0' = set_byte(a0, ti, sum);
+                            lf' = lf + 1;
+                            i' = i + 1;
+                        },
+                    },
+                    #storeAt(ti) -> match checked_fold_offset(get_byte(a0, ti, -1), delta) {
+                        #noFold -> {
+                            i' = i + 1;
+                        },
+                        sum -> {
+                            skip' = set_byte(set_byte(skip, i, 1), add_idx, 1);
+                            a0' = set_byte(a0, ti, sum);
+                            sf' = sf + 1;
+                            i' = i + 1;
+                        },
+                    },
+                };
+            } else {
+                i' = i + 1;
+            };
+        };
+    };
+    rebuilt = loop k {
+        initial .ro: [int] = [];
+        initial .ra0: [int] = [];
+        initial .ra1: [int] = [];
+        while k < n;
+        if get_byte(st.skip, k, 0) == 0 {
+            ro' = ro.push(get_byte(ops, k, 0));
+            ra0' = ra0.push(get_byte(st.a0, k, 0));
+            ra1' = ra1.push(get_byte(arg1, k, 0));
+        };
+    };
+    ZirPassOut(ops: rebuilt.ro, arg0: rebuilt.ra0, arg1: rebuilt.ra1, load_folds: st.lf, store_folds: st.sf)
+}
+
+/// Folds constant `i32.const K; i32.add` address arithmetic into Low-ZIR load/store offset immediates.
+///
+/// Skips `@cryptosafe` functions verbatim (`is_cryptosafe == true`).
+///
+/// ## Params
+/// - [f]: Input Low-ZIR function.
+/// - [is_cryptosafe]: `true` when the enclosing module/function is `@cryptosafe`.
+///
+/// ## Returns
+/// [WasmZirMemFoldResult] containing the folded [ZirFunc] and fold audit counters.
+fold_zir_mem_offsets_func(f: ZirFunc, is_cryptosafe: bool) -> WasmZirMemFoldResult {
+    if is_cryptosafe || f.ops.len != f.arg0.len || f.ops.len != f.arg1.len {
+        WasmZirMemFoldResult(
+            func: f,
+            folds: 0,
+            load_folds: 0,
+            store_folds: 0,
+            ops_removed: 0,
+            untouched_cryptosafe: is_cryptosafe,
+        )
+    } else {
+        orig_len = f.ops.len;
+        fp = loop it {
+            initial .cur_ops = f.ops;
+            initial .cur_a0 = f.arg0;
+            initial .cur_a1 = f.arg1;
+            initial .tot_lf = 0;
+            initial .tot_sf = 0;
+            initial .changed = true;
+            while it < FOLD_CFG[#maxIters] && changed;
+            step = fold_zir_one_pass(cur_ops, cur_a0, cur_a1);
+            step_folds = step.load_folds + step.store_folds;
+            cur_ops' = step.ops;
+            cur_a0' = step.arg0;
+            cur_a1' = step.arg1;
+            tot_lf' = tot_lf + step.load_folds;
+            tot_sf' = tot_sf + step.store_folds;
+            changed' = step_folds > 0;
+        };
+        nf = ZirFunc(
+            export_name: f.export_name,
+            param_types: f.param_types,
+            ret_type: f.ret_type,
+            local_types: f.local_types,
+            ops: fp.cur_ops,
+            arg0: fp.cur_a0,
+            arg1: fp.cur_a1,
+        );
+        WasmZirMemFoldResult(
+            func: nf,
+            folds: fp.tot_lf + fp.tot_sf,
+            load_folds: fp.tot_lf,
+            store_folds: fp.tot_sf,
+            ops_removed: orig_len - fp.cur_ops.len,
+            untouched_cryptosafe: false,
+        )
+    }
+}
+
+/// Folds constant `i32.const K; i32.add` address offsets across every function in [m].
+///
+/// Skips `@cryptosafe` modules verbatim (`m.is_cryptosafe == true`).
+fold_zir_mem_offsets_module(m: ZirModule) -> ZirModule = if m.is_cryptosafe { m } else {
+    opt_funcs = loop i {
+        initial .out: [ZirFunc] = [];
+        while i < m.funcs.len;
+        res = fold_zir_mem_offsets_func(m.funcs[i], false);
+        out' = out.push(res.func);
+    }.out;
+    m with { funcs = opt_funcs }
+};
+
+/// Returns the active effective offset of decoded Wasm instruction [ins].
+local inst_eff_off(ins: WasmMemInst) -> int = if ins.new_off >= 0 then ins.new_off else ins.imm1;
+
+/// Scans straight-line decoded Wasm instructions from [start] to locate the consuming `load` or `store`.
+local find_wasm_consumer(insts: [WasmMemInst], start: int) -> FoldTarget {
+    lim = if start + FOLD_CFG[#maxScanWindow] < insts.len { start + FOLD_CFG[#maxScanWindow] } else {
+        insts.len
+    };
+    loop {
+        initial .j = start;
+        initial .rel = 0;
+        initial .res: FoldTarget = #noTarget;
+        initial .done = false;
+        while j < lim && !done;
+        ins = insts[j];
+        if rel == 0 && wasm_is_mem_load(ins.op, ins.sub) {
+            res' = #loadAt(j);
+            done' = true;
+        } else if rel == 1 && wasm_is_mem_store(ins.op, ins.sub) {
+            res' = #storeAt(j);
+            done' = true;
+        } else {
+            match wasm_stack_effect(ins.op, ins.sub) {
+                #barrier -> {
+                    done' = true;
+                },
+                (pops, pushes) -> if rel < pops {
+                    done' = true;
+                } else {
+                    rel' = rel - pops + pushes;
+                    j' = j + 1;
+                },
+            };
+        };
+    }.res
+}
+
+/// Runs one deterministic linear raw-Wasm memory-offset folding pass over [insts].
+local fold_wasm_one_pass(insts: [WasmMemInst]) -> WasmPassOut {
+    n = insts.len;
+    init_offs = loop k {
+        initial .out: [int] = [];
+        while k < n;
+        out' = out.push(inst_eff_off(insts[k]));
+    }.out;
+    st = loop {
+        initial .i = 0;
+        initial .skip = zero_vec(n);
+        initial .offs = init_offs;
+        initial .lf = 0;
+        initial .sf = 0;
+        while i < n;
+        if get_byte(skip, i, 0) != 0 {
+            i' = i + 1;
+        } else {
+            i0 = insts[i];
+            is_std = i + 2 < n && i0.op == WASM_OP[#i32Const] && insts[i + 1].op == WASM_OP[#i32Add];
+            is_comm = !is_std
+                && i + 3 < n
+                && i0.op == WASM_OP[#i32Const]
+                && insts[i + 1].op == WASM_OP[#localGet]
+                && insts[i + 2].op == WASM_OP[#i32Add];
+            if is_std || is_comm {
+                add_idx = if is_std then i + FOLD_CFG[#stdAddOff] else i + FOLD_CFG[#commAddOff];
+                delta = i0.imm0;
+                match find_wasm_consumer(insts, add_idx + 1) {
+                    #noTarget -> {
+                        i' = i + 1;
+                    },
+                    #loadAt(ti) -> match checked_fold_offset(get_byte(offs, ti, -1), delta) {
+                        #noFold -> {
+                            i' = i + 1;
+                        },
+                        sum -> {
+                            skip' = set_byte(set_byte(skip, i, 1), add_idx, 1);
+                            offs' = set_byte(offs, ti, sum);
+                            lf' = lf + 1;
+                            i' = i + 1;
+                        },
+                    },
+                    #storeAt(ti) -> match checked_fold_offset(get_byte(offs, ti, -1), delta) {
+                        #noFold -> {
+                            i' = i + 1;
+                        },
+                        sum -> {
+                            skip' = set_byte(set_byte(skip, i, 1), add_idx, 1);
+                            offs' = set_byte(offs, ti, sum);
+                            sf' = sf + 1;
+                            i' = i + 1;
+                        },
+                    },
+                };
+            } else {
+                i' = i + 1;
+            };
+        };
+    };
+    kept = loop k {
+        initial .out: [WasmMemInst] = [];
+        while k < n;
+        if get_byte(st.skip, k, 0) == 0 {
+            ins = insts[k];
+            co = get_byte(st.offs, k, -1);
+            upd = if co != inst_eff_off(ins) then ins with { new_off = co } else ins;
+            out' = out.push(upd);
+        };
+    }.out;
+    WasmPassOut(insts: kept, load_folds: st.lf, store_folds: st.sf)
+}
+
+/// Folds constant `i32.const K; i32.add` address arithmetic into raw Wasm bytecode load/store offsets.
+///
+/// Skips `@cryptosafe` functions verbatim (`is_cryptosafe == true`) and fails closed with `#wasmDecodeError`
+/// on malformed Wasm instruction streams.
+///
+/// ## Params
+/// - [code]: Raw WebAssembly function instruction stream bytes (ending in `0x0b`).
+/// - [is_cryptosafe]: `true` when the function is `@cryptosafe`.
+///
+/// ## Returns
+/// [WasmMemFoldResult] with optimized bytecode and counters, or `#wasmDecodeError`.
+fold_wasm_mem_offsets(code: [int], is_cryptosafe: bool) -> WasmMemFoldResult
+    | WasmMemFoldErr = if is_cryptosafe {
+    WasmMemFoldResult(
+        code:,
+        folds: 0,
+        load_folds: 0,
+        store_folds: 0,
+        bytes_saved: 0,
+        untouched_cryptosafe: true,
+    )
+} else {
+    match decode_wasm_mem_stream(code) {
+        #wasmDecodeError -> #wasmDecodeError,
+        insts0 -> {
+            fp = loop it {
+                initial .cur = insts0;
+                initial .tot_lf = 0;
+                initial .tot_sf = 0;
+                initial .changed = true;
+                while it < FOLD_CFG[#maxIters] && changed;
+                step = fold_wasm_one_pass(cur);
+                cur' = step.insts;
+                tot_lf' = tot_lf + step.load_folds;
+                tot_sf' = tot_sf + step.store_folds;
+                changed' = step.load_folds + step.store_folds > 0;
+            };
+            out_code = loop k {
+                initial .buf: [int] = [];
+                while k < fp.cur.len;
+                buf' = emit_wasm_mem_inst(buf, code, fp.cur[k]);
+            }.buf;
+            WasmMemFoldResult(
+                code: out_code,
+                folds: fp.tot_lf + fp.tot_sf,
+                load_folds: fp.tot_lf,
+                store_folds: fp.tot_sf,
+                bytes_saved: code.len - out_code.len,
+                untouched_cryptosafe: false,
+            )
+        },
+    }
+};
