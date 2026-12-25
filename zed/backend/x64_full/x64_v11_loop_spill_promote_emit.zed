@@ -1,0 +1,315 @@
+//! Pass A exit store-back attachment (dedicated/fall-through/trampoline) and branch/relocation-preserving
+//! re-emission for `x64_v11_loop_spill_promote.zed` (`zed/backend/x64_full/`, `PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{append_ints, fill_ints, fits_i32, gi, patch_i32, si};
+import inst.{OP, REG, X64Inst, mk_inst};
+import lower.{UnitImage};
+import x64_pmu_opt_helpers.{MachCfg};
+import x64_v11_loop_spill_promote_codec.{V11Meta, V11_SP_K, x64_v11_fp_encode_inst};
+import x64_v11_loop_spill_promote_helpers.{V11FrameInfo, V11NatLoop, v11_enc_xs, v11_push_xs};
+
+local rb(r: int) -> int = if r >= 0 && r <= 15 then shl(1, r) else 0;
+
+local clr_b(m: int, w: int) -> int = bitAnd(m, bitXor(V11_SP_K[#all16], w));
+
+local is_br(op: int) -> bool = op == OP[#jmp_rel32] || op == OP[#jcc_rel32];
+
+/// Returns `true` iff natural loops [a] and [b] share at least one basic block.
+v11_loop_overlaps(a: [int], b: [int]) -> bool = loop i {
+    initial .hit = false;
+    while i < a.len && i < b.len && !hit;
+    if gi(a, i, 0) != 0 && gi(b, i, 0) != 0 {
+        hit' = true;
+    };
+}.hit;
+
+/// Checks strict single-backedge call-free natural loop and unique fall-through preheader invariants.
+v11_preheader_ok(cfg: MachCfg, ins: [X64Inst], has_r: [int], fi: V11FrameInfo, lp: V11NatLoop) -> (
+    bool,
+    bool,
+) {
+    if !lp.natural
+        || lp.has_call
+        || lp.back_cnt != 1
+        || lp.out_pred_cnt != 1
+        || lp.pre != lp.hdr - 1
+        || lp.pre < 0 { (false, false) } else {
+        (ps, pe) = (gi(cfg.b_st, lp.pre, 0), gi(cfg.b_en, lp.pre, 0));
+        no_epi = pe > ps
+            && (lp.pre > 0 || pe >= fi.body_st)
+            && loop k {
+                initial .ok = true;
+                while ps + k < pe && ok;
+                ci = ins[ps + k];
+                if ci.op == OP[#pop_r] || ci.op == OP[#ret] || ci.op == OP[#add_ri] && ci.dst == REG[#rsp] {
+                    ok' = false;
+                };
+            }.ok;
+        if !no_epi { (false, false) } else {
+            (lop, hr) = (ins[pe - 1].op, gi(has_r, pe - 1, 0) != 0);
+            if lop == OP[#jmp_rel32] { (!hr && gi(cfg.s0, lp.pre, -1) == lp.hdr, true) } else if lop
+                == OP[#jcc_rel32] { (!hr && gi(cfg.s0, lp.pre, -1) == lp.hdr, false) } else if lop == OP[#ret]
+                || lop == OP[#ud2]
+                || lop == OP[#jmp_reg] { (false, false) } else { (gi(cfg.s0, lp.pre, -1) == lp.hdr, false) }
+        }
+    }
+}
+
+/// Computes `S17`-safe available GPR (`r10`/`r11` + saved-free callee) and XMM (`xmm6..xmm15`) bitmasks.
+v11_s17_avail_regs(lps: [V11NatLoop], idx: int, fi: V11FrameInfo, cg: [int], cx: [int]) -> (int, int) {
+    lp = lps[idx];
+    f0 = loop j {
+        initial .fg = bitOr(bitOr(lp.rw_g, lp.live_g), gi(cg, lp.pre, 0));
+        initial .fx = bitOr(bitOr(lp.rw_x, lp.live_x), gi(cx, lp.pre, 0));
+        while j < lps.len;
+        lj = lps[j];
+        if j == idx || v11_loop_overlaps(lp.in_l, lj.in_l) {
+            (fg', fx') = loop b {
+                initial .g = bitOr(fg, bitOr(lj.rw_g, lj.live_g));
+                initial .x = bitOr(fx, bitOr(lj.rw_x, lj.live_x));
+                while b < lj.in_l.len;
+                if gi(lj.in_l, b, 0) != 0 {
+                    (g', x') = (bitOr(g, gi(cg, b, 0)), bitOr(x, gi(cx, b, 0)));
+                };
+            };
+        };
+    };
+    gpr_pool = bitOr(bitOr(rb(REG[#r10]), rb(REG[#r11])), fi.saved_free_g);
+    xmm_pool = 65472;
+    (bitAnd(gpr_pool, clr_b(V11_SP_K[#all16], f0.fg)), bitAnd(xmm_pool, clr_b(V11_SP_K[#all16], f0.fx)))
+}
+
+/// Collects spill slots already promoted by any earlier overlapping loop (`j < idx`).
+v11_overlap_claimed_slots(lps: [V11NatLoop], idx: int, lp_s: [[int]]) -> Map(int, int) = loop j {
+    initial .m: Map(int, int) = Map();
+    while j < idx;
+    if v11_loop_overlaps(lps[idx].in_l, lps[j].in_l) {
+        m' = loop k {
+            initial .mm = m;
+            while k < lp_s[j].len;
+            mm' = mm.set(gi(lp_s[j], k, 0), 1);
+        }.mm;
+    };
+}.m;
+
+/// Exit trampoline stub emitted for shared/critical taken loop exit edges.
+struct V11ExitStub { sb: [X64Inst], tgt: int }
+
+/// Per-block insertion buffers and rewritten instruction stream for Pass A emission.
+struct V11EmitPlan {
+    ins: [X64Inst],
+    pre_entry: [[X64Inst]],
+    pre_bjmp: [[X64Inst]],
+    ft_sb: [[X64Inst]],
+    ft_ld: [[X64Inst]],
+    stubs: [V11ExitStub],
+    sredir: [int],
+}
+
+local all_preds_in_l(ps: [int], in_l: [int]) -> bool = ps.len > 0
+    && loop i {
+        initial .ok = true;
+        while i < ps.len && ok;
+        p = gi(ps, i, -1);
+        ok' = p >= 0 && gi(in_l, p, 0) != 0;
+    }.ok;
+
+local collect_exit_blocks(cfg: MachCfg, in_l: [int]) -> [int] = loop u {
+    initial .em = fill_ints(cfg.nb, 0);
+    while u < cfg.nb;
+    if gi(in_l, u, 0) != 0 {
+        (t0, t1) = (gi(cfg.s0, u, -1), gi(cfg.s1, u, -1));
+        e1 = if t0 >= 0 && gi(in_l, t0, 0) == 0 then si(em, t0, 1) else em;
+        em' = if t1 >= 0 && gi(in_l, t1, 0) == 0 then si(e1, t1, 1) else e1;
+    };
+}.em;
+
+/// Attaches read-write accumulator store-backs [sbs] on every loop exit edge (inline at dedicated exit
+/// entries, inline on fall-through shared exits, and via trailing trampoline stubs on critical taken exits).
+v11_attach_exit_sbs(
+    cfg: MachCfg,
+    preds: [[int]],
+    bt: [int],
+    ep: V11EmitPlan,
+    in_l: [int],
+    sbs: [X64Inst],
+    ded0: [int],
+    cg0: [int],
+    cx0: [int],
+    cg_m: int,
+    cx_m: int,
+) -> (V11EmitPlan, [int], [int], [int], int) {
+    if sbs.len == 0 { (ep, ded0, cg0, cx0, 0) } else {
+        ex_m = collect_exit_blocks(cfg, in_l);
+        d_st = loop ex {
+            initial .pe = ep.pre_entry;
+            initial .ded = ded0;
+            initial .is_d = fill_ints(cfg.nb, 0);
+            initial .cg = cg0;
+            initial .cx = cx0;
+            initial .ec = 0;
+            while ex < cfg.nb;
+            if gi(ex_m, ex, 0) != 0 && ex > 0 && gi(ded, ex, 0) == 0 && all_preds_in_l(preds[ex], in_l) {
+                (pe', ded', is_d') = (pe.set(ex, v11_push_xs(pe[ex], sbs)), si(ded, ex, 1), si(is_d, ex, 1));
+                (cg', cx', ec') = (
+                    si(cg, ex, bitOr(gi(cg, ex, 0), cg_m)),
+                    si(cx, ex, bitOr(gi(cx, ex, 0), cx_m)),
+                    ec + sbs.len,
+                );
+            };
+        };
+        sh_st = loop u {
+            initial .ft = ep.ft_sb;
+            initial .st = ep.stubs;
+            initial .sr = ep.sredir;
+            initial .ec = d_st.ec;
+            while u < cfg.nb;
+            if gi(in_l, u, 0) != 0 {
+                last = gi(cfg.b_en, u, 1) - 1;
+                (lop, s0) = (ep.ins[last].op, gi(cfg.s0, u, -1));
+                do_ft = s0 >= 0 && gi(in_l, s0, 0) == 0 && gi(d_st.is_d, s0, 0) == 0 && lop != OP[#jmp_rel32];
+                tb = if is_br(lop) && gi(bt, last, -1) >= 0 then gi(cfg.blk_of, gi(bt, last, 0), -1) else -1;
+                do_tk = tb >= 0 && gi(in_l, tb, 0) == 0 && gi(d_st.is_d, tb, 0) == 0;
+                if do_ft {
+                    ft' = ft.set(u, v11_push_xs(ft[u], sbs));
+                };
+                if do_tk {
+                    sid = st.len;
+                    (st', sr') = (st.push(V11ExitStub(sb: sbs, tgt: gi(bt, last, 0))), si(sr, last, sid));
+                };
+                ec' = ec + (if do_ft then sbs.len else 0) + (if do_tk then sbs.len else 0);
+            };
+        };
+        (
+            ep with { pre_entry = d_st.pe, ft_sb = sh_st.ft, stubs = sh_st.st, sredir = sh_st.sr },
+            d_st.ded,
+            d_st.cg,
+            d_st.cx,
+            sh_st.ec,
+        )
+    }
+}
+
+local emit_blocks(unit: UnitImage, m: V11Meta, cfg: MachCfg, ep: V11EmitPlan) -> (
+    [int],
+    [int],
+    [int],
+    [int],
+    bool,
+) {
+    n = ep.ins.len;
+    em = loop b {
+        initial .buf: [int] = [];
+        initial .bo = fill_ints(cfg.nb, 0);
+        initial .io = fill_ints(n + 1, 0);
+        initial .eo = fill_ints(n, 0);
+        initial .ok = true;
+        while b < cfg.nb && ok;
+        bo' = si(bo, b, buf.len);
+        (b0, ok0) = v11_enc_xs(buf, ep.pre_entry[b]);
+        (st, en) = (gi(cfg.b_st, b, 0), gi(cfg.b_en, b, 0));
+        bk = loop {
+            initial k = st;
+            initial .cb = b0;
+            initial .cio = io;
+            initial .ceo = eo;
+            initial .cok = ok0;
+            while k < en && cok;
+            (cb0, cok0) = if k == en - 1 && ep.pre_bjmp[b].len > 0 then v11_enc_xs(cb, ep.pre_bjmp[b]) else (
+                cb,
+                cok,
+            );
+            cio1 = si(cio, k, cb0.len);
+            if !cok0 {
+                (cb', cio', ceo', cok') = (cb0, cio1, ceo, false);
+            } else if gi(m.has_r, k, 0) != 0 {
+                (p0, p1) = (gi(m.pcs, k, 0), gi(m.npcs, k, 0));
+                b1 = append_ints(cb0, for j in p0..<p1 { gi(unit.code, j, 0) });
+                (cb', cio', ceo', cok') = (b1, cio1, si(ceo, k, b1.len), true);
+            } else {
+                ci = ep.ins[k];
+                match x64_v11_fp_encode_inst(cb0, if is_br(ci.op) then ci with { disp = 0 } else ci) {
+                    #invalidInst -> {
+                        (cb', cio', ceo', cok') = (cb0, cio1, ceo, false);
+                    },
+                    b1 -> {
+                        (cb', cio', ceo', cok') = (b1, cio1, si(ceo, k, b1.len), true);
+                    },
+                };
+            };
+            k' = k + 1;
+        };
+        (b2, ok2) = if bk.cok then v11_enc_xs(bk.cb, ep.ft_sb[b]) else (bk.cb, false);
+        (b3, ok3) = if ok2 then v11_enc_xs(b2, ep.ft_ld[b]) else (b2, false);
+        (buf', io', eo', ok') = (b3, bk.cio, bk.ceo, ok3);
+    };
+    (em.buf, em.bo, si(em.io, n, em.buf.len), em.eo, em.ok)
+}
+
+/// Emits Pass A's rewritten blocks + exit stubs, patches all branch `rel32`s, and remaps relocations.
+v11_emit_promoted(unit: UnitImage, m: V11Meta, cfg: MachCfg, ep: V11EmitPlan) -> (UnitImage, bool) {
+    n = ep.ins.len;
+    (buf0, bo, io_a, eo, ok0) = emit_blocks(unit, m, cfg, ep);
+    sb = loop s {
+        initial .buf = buf0;
+        initial .so = fill_ints(ep.stubs.len, 0);
+        initial .se = fill_ints(ep.stubs.len, 0);
+        initial .ok = ok0;
+        while s < ep.stubs.len && ok;
+        so' = si(so, s, buf.len);
+        (b1, ok1) = v11_enc_xs(buf, ep.stubs[s].sb);
+        if !ok1 {
+            ok' = false;
+        } else {
+            match x64_v11_fp_encode_inst(b1, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0)) {
+                #invalidInst -> {
+                    ok' = false;
+                },
+                b2 -> {
+                    (buf', se') = (b2, si(se, s, b2.len));
+                },
+            };
+        };
+    };
+    p1 = loop k {
+        initial .buf = sb.buf;
+        initial .ok = sb.ok;
+        while k < n && ok;
+        t = gi(m.bt, k, -1);
+        if t >= 0 {
+            sr = gi(ep.sredir, k, -1);
+            to = if sr >= 0 then gi(sb.so, sr, 0) else if t == n then gi(io_a, n, 0) else gi(
+                bo,
+                gi(cfg.blk_of, t, 0),
+                0,
+            );
+            e = gi(eo, k, 0);
+            d = to - e;
+            (buf', ok') = if fits_i32(d) then (patch_i32(buf, e - 4, d), ok) else (buf, false);
+        };
+    };
+    p2 = loop s {
+        initial .buf = p1.buf;
+        initial .ok = p1.ok;
+        while s < ep.stubs.len && ok;
+        t = ep.stubs[s].tgt;
+        to = if t == n then gi(io_a, n, 0) else gi(bo, gi(cfg.blk_of, t, 0), 0);
+        e = gi(sb.se, s, 0);
+        d = to - e;
+        (buf', ok') = if fits_i32(d) then (patch_i32(buf, e - 4, d), ok) else (buf, false);
+    };
+    if !p2.ok { (unit, false) } else {
+        (
+            unit with {
+                code = p2.buf,
+                reloc_offs = for r in 0..<unit.reloc_offs.len {
+                    fi = gi(m.r_idx, r, 0);
+                    gi(io_a, fi, 0) + (gi(unit.reloc_offs, r, 0) - gi(m.pcs, fi, 0))
+                },
+            },
+            true,
+        )
+    }
+}

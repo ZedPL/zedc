@@ -1,0 +1,334 @@
+//! Pass B — Branchless `f64` sign-clear (`psllq $1`+`psrlq $1`), IEEE-exact `minsd`/`maxsd`, and bit-exact
+//! `movq+cmovcc+movq` machine peephole (`zed/backend/x64_full/`, `PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{append_ints, fill_ints, fits_i32, gi, patch_i32, si};
+import inst.{CC, OP, REG, X64Inst, inst_ri, inst_rr, mk_inst};
+import x64_pmu_opt_helpers.{MachCfg, x64_mach_build_cfg};
+import x64_v11_loop_spill_promote_codec.{
+    FP_EXT_OP,
+    V11Meta,
+    V11_SP_K,
+    v11_decode_meta,
+    x64_v11_fp_encode_inst,
+};
+import x64_v11_loop_spill_promote_helpers.{v11_blk_post_live, v11_enc_xs, v11_solve_liveness};
+import x64_v7_avx2_sib_helpers.{MachLive};
+
+/// Statistics reported by Pass B (`x64_v11_branchless_fp_stream`).
+struct X64V11BranchlessFpStats {
+    fabs_lowered: int,
+    minsd_lowered: int,
+    maxsd_lowered: int,
+    fcmov_lowered: int,
+    insts_saved: int,
+}
+
+/// Returns zero-initialized Pass B branchless FP peephole statistics.
+x64_v11_branchless_fp_stats_zero() -> X64V11BranchlessFpStats = X64V11BranchlessFpStats(
+    fabs_lowered: 0,
+    minsd_lowered: 0,
+    maxsd_lowered: 0,
+    fcmov_lowered: 0,
+    insts_saved: 0,
+);
+
+local struct FpMatch { len: int, kind: int, rep: [X64Inst] }
+
+local rb(r: int) -> int = if r >= 0 && r <= 15 then shl(1, r) else 0;
+
+local is_br(op: int) -> bool = op == OP[#jmp_rel32] || op == OP[#jcc_rel32];
+
+local no_fp() -> FpMatch = FpMatch(len: 0, kind: 0, rep: []);
+
+local is_xmm_zero(ci: X64Inst) -> bool = ci.op == OP[#xorpd] && ci.dst == ci.src
+    || ci.op == OP[#vxorpd] && ci.src == ci.src2;
+
+local span_clean(m: V11Meta, br_in: [int], k: int, ln: int, else_i: int) -> bool = k + ln <= m.ins.len
+    && loop j {
+        initial .ok = true;
+        while j < ln && ok;
+        idx = k + j;
+        t_ok = j == 0 || idx == else_i && gi(br_in, idx, 0) == 1 || gi(m.is_t, idx, 0) == 0;
+        ok' = gi(m.has_r, idx, 0) == 0 && t_ok;
+    }.ok;
+
+local fabs_rep(dst: int, src: int) -> [X64Inst] = if dst == src {
+    [inst_ri(FP_EXT_OP[#psllq_ri], dst, 1), inst_ri(FP_EXT_OP[#psrlq_ri], dst, 1)]
+} else {
+    [
+        inst_rr(OP[#movsd_rr], dst, src),
+        inst_ri(FP_EXT_OP[#psllq_ri], dst, 1),
+        inst_ri(FP_EXT_OP[#psrlq_ri], dst, 1),
+    ]
+};
+
+local ucmp_skip_neg(uc: X64Inst, jc: X64Inst, x: int, z: int) -> bool = uc.op == OP[#ucomisd]
+    && jc.op == OP[#jcc_rel32]
+    && (uc.dst == x && uc.src == z && jc.cc == CC[#a] || uc.dst == z && uc.src == x && jc.cc == CC[#b]);
+
+local ucmp_skip_nonneg(uc: X64Inst, jc: X64Inst, x: int, z: int) -> bool = uc.op == OP[#ucomisd]
+    && jc.op == OP[#jcc_rel32]
+    && (uc.dst == z && uc.src == x && jc.cc == CC[#be] || uc.dst == x && uc.src == z && jc.cc == CC[#ae]);
+
+local try_fabs_gpr_xor(m: V11Meta, br_in: [int], ag: [int], ax: [int], af: [int], k: int) -> FpMatch {
+    (ins, i0) = (m.ins, m.ins[k]);
+    if i0.op == OP[#movq_gpr_xmm] && span_clean(m, br_in, k, 4, -1) {
+        (i1, i2, i3) = (ins[k + 1], ins[k + 2], ins[k + 3]);
+        (ra, rm) = (i0.dst, i1.dst);
+        ok_and = i1.op == OP[#movabs]
+            && i1.imm == 9223372036854775807
+            && rm != ra
+            && i2.op == OP[#and_rr]
+            && (i2.dst == ra && i2.src == rm || i2.dst == rm && i2.src == ra)
+            && i3.op == OP[#movq_xmm_gpr]
+            && i3.src == i2.dst;
+        dead = gi(af, k + 3, 1) == 0 && bitAnd(gi(ag, k + 3, 65535), bitOr(rb(ra), rb(rm))) == 0;
+        if ok_and && dead then FpMatch(len: 4, kind: 1, rep: fabs_rep(i3.dst, i0.src)) else no_fp()
+    } else if i0.op == OP[#movabs] && i0.imm == -9223372036854775807 - 1 && span_clean(m, br_in, k, 6, -1) {
+        (i1, i2, i3, i4, i5) = (ins[k + 1], ins[k + 2], ins[k + 3], ins[k + 4], ins[k + 5]);
+        (rs, sm, z, x) = (i0.dst, i1.dst, i2.dst, i5.dst);
+        ok_x = i1.op == OP[#movq_xmm_gpr]
+            && i1.src == rs
+            && is_xmm_zero(i2)
+            && z != x
+            && sm != x
+            && sm != z
+            && ucmp_skip_nonneg(i3, i4, x, z)
+            && gi(m.bt, k + 4, -1) == k + 6
+            && i5.op == OP[#xorpd]
+            && i5.src == sm;
+        dead = gi(af, k + 5, 1) == 0
+            && bitAnd(gi(ag, k + 5, 65535), rb(rs)) == 0
+            && bitAnd(gi(ax, k + 5, 65535), bitOr(rb(sm), rb(z))) == 0;
+        if ok_x && dead then FpMatch(len: 6, kind: 1, rep: fabs_rep(x, x)) else no_fp()
+    } else { no_fp() }
+}
+
+local try_fabs_zsub(m: V11Meta, br_in: [int], ax: [int], af: [int], k: int) -> FpMatch {
+    (ins, i0) = (m.ins, m.ins[k]);
+    if !is_xmm_zero(i0) || k + 5 > ins.len { no_fp() } else {
+        (z, i1, i2, i3) = (i0.dst, ins[k + 1], ins[k + 2], ins[k + 3]);
+        x = if i3.op == OP[#subsd] && i3.dst == z && i3.src != z then i3.src else -1;
+        if x < 0 || !ucmp_skip_neg(i1, i2, x, z) { no_fp() } else if gi(m.bt, k + 2, -1) == k + 5
+            && span_clean(m, br_in, k, 5, -1)
+            && ins[k + 4].op == OP[#movsd_rr]
+            && ins[k + 4].dst == x
+            && ins[k + 4].src == z
+            && gi(af, k + 4, 1) == 0
+            && bitAnd(gi(ax, k + 4, 65535), rb(z)) == 0 {
+            FpMatch(len: 5, kind: 1, rep: fabs_rep(x, x))
+        } else if gi(m.bt, k + 2, -1) == k + 5
+            && span_clean(m, br_in, k, 6, k + 5)
+            && ins[k + 4].op == OP[#jmp_rel32]
+            && gi(m.bt, k + 4, -1) == k + 6
+            && ins[k + 5].op == OP[#movsd_rr]
+            && ins[k + 5].dst == z
+            && ins[k + 5].src == x
+            && gi(af, k + 5, 1) == 0 { FpMatch(len: 6, kind: 1, rep: fabs_rep(z, x)) } else if gi(
+            m.bt,
+            k + 2,
+            -1,
+        )
+            == k + 6
+            && span_clean(m, br_in, k, 7, k + 6)
+            && ins[k + 4].op == OP[#movsd_rr]
+            && ins[k + 4].src == z
+            && ins[k + 5].op == OP[#jmp_rel32]
+            && gi(m.bt, k + 5, -1) == k + 7
+            && ins[k + 6].op == OP[#movsd_rr]
+            && ins[k + 6].dst == ins[k + 4].dst
+            && ins[k + 6].src == x
+            && gi(af, k + 6, 1) == 0
+            && (ins[k + 4].dst == z || bitAnd(gi(ax, k + 6, 65535), rb(z)) == 0) {
+            FpMatch(len: 7, kind: 1, rep: fabs_rep(ins[k + 4].dst, x))
+        } else { no_fp() }
+    }
+}
+
+local fcmov_rep(uc: X64Inst, s0: int, s1: int, d: int, cc: int) -> [X64Inst] = [
+    uc,
+    inst_rr(OP[#movq_gpr_xmm], REG[#r10], s0),
+    inst_rr(OP[#movq_gpr_xmm], REG[#r11], s1),
+    mk_inst(OP[#cmovcc], REG[#r10], REG[#r11], 0, 0, cc, 0, 0),
+    inst_rr(OP[#movq_xmm_gpr], d, REG[#r10]),
+];
+
+local try_match_minmax_cmov(m: V11Meta, br_in: [int], ag: [int], af: [int], k: int) -> FpMatch {
+    (ins, i0) = (m.ins, m.ins[k]);
+    if i0.op != OP[#ucomisd] || k + 3 > ins.len { no_fp() } else {
+        (u, v, i1, i2) = (i0.dst, i0.src, ins[k + 1], ins[k + 2]);
+        if i1.op != OP[#jcc_rel32] || i2.op != OP[#movsd_rr] { no_fp() } else if gi(m.bt, k + 1, -1) == k + 3
+            && span_clean(m, br_in, k, 3, -1) {
+            (d, s, fd) = (i2.dst, i2.src, gi(af, k + 2, 1) == 0);
+            if u != v && i1.cc == CC[#a] && fd && d == v && s == u {
+                FpMatch(len: 3, kind: 2, rep: [inst_rr(FP_EXT_OP[#minsd], v, u)])
+            } else if u != v && i1.cc == CC[#a] && fd && d == u && s == v {
+                FpMatch(len: 3, kind: 3, rep: [inst_rr(FP_EXT_OP[#maxsd], u, v)])
+            } else if d != s && bitAnd(gi(ag, k + 2, 65535), 3072) == 0 {
+                FpMatch(len: 3, kind: 4, rep: fcmov_rep(i0, d, s, d, bitXor(i1.cc, 1)))
+            } else { no_fp() }
+        } else if gi(m.bt, k + 1, -1) == k + 4
+            && span_clean(m, br_in, k, 5, k + 4)
+            && ins[k + 3].op == OP[#jmp_rel32]
+            && gi(m.bt, k + 3, -1) == k + 5
+            && ins[k + 4].op == OP[#movsd_rr]
+            && ins[k + 4].dst == i2.dst {
+            (d, s0, s1, fd) = (i2.dst, i2.src, ins[k + 4].src, gi(af, k + 4, 1) == 0);
+            (wgt, wle) = if i1.cc == CC[#be] then (s0, s1) else (s1, s0);
+            ok_cc = i1.cc == CC[#be] || i1.cc == CC[#a];
+            if u != v && ok_cc && fd && wgt == v && wle == u && (d == v || d != u) {
+                rep = if d == v then [inst_rr(FP_EXT_OP[#minsd], v, u)] else [
+                    inst_rr(OP[#movsd_rr], d, v),
+                    inst_rr(FP_EXT_OP[#minsd], d, u),
+                ];
+                FpMatch(len: 5, kind: 2, rep:)
+            } else if u != v && ok_cc && fd && wgt == u && wle == v && (d == u || d != v) {
+                rep = if d == u then [inst_rr(FP_EXT_OP[#maxsd], u, v)] else [
+                    inst_rr(OP[#movsd_rr], d, u),
+                    inst_rr(FP_EXT_OP[#maxsd], d, v),
+                ];
+                FpMatch(len: 5, kind: 3, rep:)
+            } else if s0 != s1 && bitAnd(gi(ag, k + 4, 65535), 3072) == 0 {
+                FpMatch(len: 5, kind: 4, rep: fcmov_rep(i0, s0, s1, d, i1.cc))
+            } else { no_fp() }
+        } else { no_fp() }
+    }
+}
+
+local build_flat_post_live(cfg: MachCfg, ins: [X64Inst], has_r: [int], lv: MachLive) -> (
+    [int],
+    [int],
+    [int],
+) {
+    n = ins.len;
+    r = loop b {
+        initial .ag = fill_ints(n, V11_SP_K[#all16]);
+        initial .ax = fill_ints(n, V11_SP_K[#all16]);
+        initial .af = fill_ints(n, 1);
+        while b < cfg.nb;
+        (st, en) = (gi(cfg.b_st, b, 0), gi(cfg.b_en, b, 0));
+        (bg, bx, bf) = v11_blk_post_live(cfg, ins, has_r, lv, b);
+        bk = loop j {
+            initial .g = ag;
+            initial .x = ax;
+            initial .f = af;
+            while st + j < en;
+            (g', x', f') = (
+                si(g, st + j, gi(bg, j, V11_SP_K[#all16])),
+                si(x, st + j, gi(bx, j, V11_SP_K[#all16])),
+                si(f, st + j, gi(bf, j, 1)),
+            );
+        };
+        (ag', ax', af') = (bk.g, bk.x, bk.f);
+    };
+    (r.ag, r.ax, r.af)
+}
+
+local rewrite_and_emit_fp(code: [int], m: V11Meta, br_in: [int], ag: [int], ax: [int], af: [int]) -> (
+    [int],
+    [int],
+    [(int, int)],
+    X64V11BranchlessFpStats,
+    bool,
+) {
+    n = m.ins.len;
+    em = loop {
+        initial k = 0;
+        initial .buf: [int] = [];
+        initial .no = fill_ints(n + 1, 0);
+        initial .ke: [(int, int)] = [];
+        initial .fa = 0;
+        initial .mn = 0;
+        initial .mx = 0;
+        initial .cm = 0;
+        initial .sv = 0;
+        initial .ok = true;
+        while k < n && ok;
+        no1 = si(no, k, buf.len);
+        m0 = try_fabs_gpr_xor(m, br_in, ag, ax, af, k);
+        m1 = if m0.len > 0 then m0 else try_fabs_zsub(m, br_in, ax, af, k);
+        mt = if m1.len > 0 then m1 else try_match_minmax_cmov(m, br_in, ag, af, k);
+        if mt.len > 0 {
+            (b1, ok1) = v11_enc_xs(buf, mt.rep);
+            (buf', no', ok', k') = (b1, no1, ok1, k + mt.len);
+            fa' = fa + (if mt.kind == 1 then 1 else 0);
+            mn' = mn + (if mt.kind == 2 then 1 else 0);
+            mx' = mx + (if mt.kind == 3 then 1 else 0);
+            cm' = cm + (if mt.kind == 4 then 1 else 0);
+            sv' = sv + (if mt.len > mt.rep.len then mt.len - mt.rep.len else 0);
+        } else if gi(m.has_r, k, 0) != 0 {
+            (p0, p1) = (gi(m.pcs, k, 0), gi(m.npcs, k, 0));
+            b1 = append_ints(buf, for j in p0..<p1 { gi(code, j, 0) });
+            (buf', no', k') = (b1, no1, k + 1);
+        } else {
+            ci = m.ins[k];
+            match x64_v11_fp_encode_inst(buf, if is_br(ci.op) then ci with { disp = 0 } else ci) {
+                #invalidInst -> {
+                    (no', ok') = (no1, false);
+                },
+                b1 -> {
+                    ke' = if gi(m.bt, k, -1) >= 0 then ke.push((b1.len, gi(m.bt, k, 0))) else ke;
+                    (buf', no', k') = (b1, no1, k + 1);
+                },
+            };
+        };
+    };
+    st = X64V11BranchlessFpStats(
+        fabs_lowered: em.fa,
+        minsd_lowered: em.mn,
+        maxsd_lowered: em.mx,
+        fcmov_lowered: em.cm,
+        insts_saved: em.sv,
+    );
+    (em.buf, si(em.no, n, em.buf.len), em.ke, st, em.ok)
+}
+
+/// Core implementation of Pass B (`x64_v11_branchless_fp_stream`); skips `@cryptosafe` verbatim.
+v11_run_branchless_fp_stream(code: [int], rel_offs: [int], is_cryptosafe: bool) -> (
+    [int],
+    [int],
+    X64V11BranchlessFpStats,
+) {
+    z = x64_v11_branchless_fp_stats_zero();
+    if is_cryptosafe || code.len == 0 { (code, rel_offs, z) } else {
+        m = v11_decode_meta(code, rel_offs);
+        if !m.ok || m.ins.len < 3 { (code, rel_offs, z) } else {
+            cfg = x64_mach_build_cfg(m.ins, m.has_r, m.is_t, m.bt);
+            lv = v11_solve_liveness(cfg, m.ins, m.has_r);
+            if !lv.conv { (code, rel_offs, z) } else {
+                n = m.ins.len;
+                (ag, ax, af) = build_flat_post_live(cfg, m.ins, m.has_r, lv);
+                br_in = loop k {
+                    initial .c = fill_ints(n + 1, 0);
+                    while k < n;
+                    t = gi(m.bt, k, -1);
+                    if t >= 0 && t <= n {
+                        c' = si(c, t, gi(c, t, 0) + 1);
+                    };
+                }.c;
+                (buf, no_a, ke, st, ok) = rewrite_and_emit_fp(code, m, br_in, ag, ax, af);
+                if !ok || st.fabs_lowered + st.minsd_lowered + st.maxsd_lowered + st.fcmov_lowered == 0 {
+                    (code, rel_offs, z)
+                } else {
+                    pat = loop j {
+                        initial .b = buf;
+                        initial .pok = true;
+                        while j < ke.len && pok;
+                        (eo, t) = ke[j];
+                        d = gi(no_a, t, 0) - eo;
+                        (b', pok') = if fits_i32(d) then (patch_i32(b, eo - 4, d), pok) else (b, false);
+                    };
+                    if !pat.pok { (code, rel_offs, z) } else {
+                        nrel = for r in 0..<rel_offs.len {
+                            fi = gi(m.r_idx, r, 0);
+                            gi(no_a, fi, 0) + (gi(rel_offs, r, 0) - gi(m.pcs, fi, 0))
+                        };
+                        (pat.b, nrel, st)
+                    }
+                }
+            }
+        }
+    }
+}
