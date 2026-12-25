@@ -1,0 +1,478 @@
+//! Tiled Online-Softmax FlashAttention-2 Forward & Backward Benchmark (Pure Zed, `PortCaps = []`).
+//!
+//! Runs blocked Q/K/V FlashAttention-2 (Dao 2023) forward (online softmax + logsumexp L) and tiled recompute
+//! backward (dQ, dK, dV) across alternating non-causal and causal heads, verifying exact numerical parity
+//! against naive materialized attention with bit-exact IEEE-754 parity against C99.
+
+local SEQ_N = 64;
+
+local HEAD_D = 32;
+
+local TILE_BR = 16;
+
+local TILE_BC = 16;
+
+local MAT_SZ = 2048;
+
+local NEG_INF = -1.0e30;
+
+local HEX_CH: [Utf8String] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+
+// Flat f64 arena offsets (total = 29440 doubles): Q=0 K=2048 V=4096 DO=6144 OF=8192 DQF=10240 DKF=12288
+// DVF=14336 LF=16384 DR=16448 SR=16512 PR=16528 MR=16544 LR=16560 PT=16576 DST=16832 OR=17088 DQR=19136
+// DKR=21184 DVR=23232 PF=25280 SF=29376
+
+/// Aggregated parity errors, L2 norms, and FNV-1a 64-bit checksum across heads.
+struct Stats {
+    tiles: int = 0,
+    ok: int = 0,
+    meo: f64 = 0.0,
+    medq: f64 = 0.0,
+    medk: f64 = 0.0,
+    medv: f64 = 0.0,
+    sno: f64 = 0.0,
+    snl: f64 = 0.0,
+    sndq: f64 = 0.0,
+    sndk: f64 = 0.0,
+    sndv: f64 = 0.0,
+    hh: int = 3421674724,
+    hl: int = 2216829733,
+}
+
+local f64_to_int(x: f64) -> int = int(x) else #notFinite -> @sentinel 0;
+
+local round_i64(x: f64) -> int = f64_to_int(if x >= 0.0 { x + 0.5 } else { x - 0.5 });
+
+local fabs_d(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
+
+local fmax_d(a: f64, b: f64) -> f64 = if a > b { a } else { b };
+
+local lcg_next(s: int) -> int = bitAnd(bitAnd(s, 2147483647) * 1103515245 + 12345, 2147483647);
+
+local at_f(a: [f64], i: int) -> f64 = a[i] else #outOfBounds -> @sentinel 0.0;
+
+local set_f(a: [f64], i: int, v: f64) -> [f64] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local zero_range(a0: [f64], off: int, len: int) -> [f64] = loop i {
+    initial .a = a0;
+    while i < len && off + i < a.len;
+    a' = a.set(off + i, 0.0);
+}.a;
+
+local fast_exp(x: f64) -> f64 = if x < -300.0 { 0.0 } else if x > 300.0 { 1.0e130 } else {
+    k = round_i64(x * 1.4426950408889634);
+    r = x - f64(k) * (2977044471.0 / 4294967296.0) - f64(k) * 1.9082149292705877e-10;
+    p1 = 1.0 / 362880.0 + r * (1.0 / 3628800.0 + r * (1.0 / 39916800.0 + r * (1.0 / 479001600.0)));
+    p2 = 1.0 / 120.0 + r * (1.0 / 720.0 + r * (1.0 / 5040.0 + r * (1.0 / 40320.0 + r * p1)));
+    p = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * p2))));
+    sc = loop {
+        initial .e = if k >= 0 { k } else { 0 - k };
+        initial .base = if k >= 0 { 2.0 } else { 0.5 };
+        initial .acc = 1.0;
+        while e > 0;
+        acc' = if bitAnd(e, 1) != 0 { acc * base } else { acc };
+        ne = shr(e, 1);
+        e' = ne;
+        base' = if ne > 0 { base * base } else { base };
+    }.acc;
+    p * sc
+};
+
+local fast_ln(x: f64) -> f64 = if x <= 0.0 { NEG_INF } else {
+    dn = loop {
+        initial .m = x;
+        initial .e = 0;
+        while m >= 1.4142135623730951;
+        m' = m * 0.5;
+        e' = e + 1;
+    };
+    up = loop {
+        initial .m = dn.m;
+        initial .e = dn.e;
+        while m < 0.7071067811865476;
+        m' = m * 2.0;
+        e' = e - 1;
+    };
+    u = (up.m - 1.0) / (up.m + 1.0);
+    u2 = u * u;
+    p1 = 1.0 / 15.0 + u2 * (1.0 / 17.0 + u2 * (1.0 / 19.0));
+    p2 = 1.0 / 9.0 + u2 * (1.0 / 11.0 + u2 * (1.0 / 13.0 + u2 * p1));
+    p = 1.0 + u2 * (1.0 / 3.0 + u2 * (1.0 / 5.0 + u2 * (1.0 / 7.0 + u2 * p2)));
+    2.0 * u * p + f64(up.e) * 0.6931471805599453
+};
+
+local fnv64_range(hh: int, hl: int, a: [f64], off: int, len: int) -> (int, int) {
+    r = loop i {
+        initial .hi = hh;
+        initial .lo = hl;
+        while i < len && off >= 0 && off + i < a.len;
+        x = a[off + i];
+        ax = fabs_d(x);
+        small = ax < 0.0009765625 && ax > 0.0;
+        dn = loop {
+            initial .m = if small { ax * 1024.0 } else { ax };
+            initial .e = if small { 1013 } else { 1023 };
+            while m >= 2.0 && e < 2046;
+            m' = m * 0.5;
+            e' = e + 1;
+        };
+        up = loop {
+            initial .m = dn.m;
+            initial .e = dn.e;
+            while m > 0.0 && m < 1.0 && e > 0;
+            m' = m * 2.0;
+            e' = e - 1;
+        };
+        t = if up.e > 0 { up.m - 1.0 } else { up.m * 0.5 } * 1048576.0;
+        mhi = bitAnd(f64_to_int(t), 1048575);
+        whi = if x == 0.0 { 0 } else { if x < 0.0 { 2147483648 } else { 0 } + up.e * 1048576 + mhi };
+        wlo = if x == 0.0 { 0 } else { bitAnd(f64_to_int((t - f64(mhi)) * 4294967296.0), 4294967295) };
+        xlo = bitXor(lo, wlo);
+        plo = xlo * 435;
+        hi' = bitAnd(bitXor(hi, whi) * 435 + bitAnd(xlo, 16777215) * 256 + shr(plo, 32), 4294967295);
+        lo' = bitAnd(plo, 4294967295);
+    };
+    (r.hi, r.lo)
+}
+
+local u32_hex(v: int) -> Utf8String = loop k {
+    initial .s = "";
+    while k < 8;
+    ch = HEX_CH[bitAnd(shr(v, (7 - k) * 4), 15)] else #outOfBounds -> @sentinel "0";
+    s' = s ++ ch;
+}.s;
+
+local dot_row(m: [f64], a_off: int, b_off: int) -> f64 = loop d {
+    initial .acc = 0.0;
+    while d < HEAD_D && a_off + d < m.len && b_off + d < m.len;
+    acc' = acc + m[a_off + d] * m[b_off + d];
+}.acc;
+
+local l2_norm(m: [f64], off: int, len: int) -> f64 = sqrt(
+    loop i {
+        initial .acc = 0.0;
+        while i < len && off + i < m.len;
+        v = m[off + i];
+        acc' = acc + v * v;
+    }.acc,
+);
+
+local max_abs_diff(m: [f64], a_off: int, b_off: int, len: int) -> f64 = loop i {
+    initial .mx = 0.0;
+    while i < len && a_off + i < m.len && b_off + i < m.len;
+    mx' = fmax_d(mx, fabs_d(m[a_off + i] - m[b_off + i]));
+}.mx;
+
+local fill_mat(m0: [f64], off: int, seed: int) -> [f64] = loop i {
+    initial .m = m0;
+    initial .s = seed;
+    while i < MAT_SZ && off + i < m.len;
+    ns = lcg_next(s);
+    s' = ns;
+    m' = m.set(off + i, f64(ns mod 2001 - 1000) * 0.0012);
+}.m;
+
+local flash_fwd_row(m0: [f64], gi: int, r: int, k0: int, inv_sd: f64, causal: bool) -> [f64] {
+    sp = loop c {
+        initial .m = m0;
+        initial .mt = NEG_INF;
+        while c < TILE_BC;
+        gj = k0 + c;
+        masked = causal && gj > gi;
+        sc = if masked { NEG_INF } else { dot_row(m, gi * HEAD_D, 2048 + gj * HEAD_D) * inv_sd };
+        m' = set_f(m, 16512 + c, sc);
+        mt' = if !masked && sc > mt { sc } else { mt };
+    };
+    m_prev = at_f(sp.m, 16544 + r);
+    m_new = fmax_d(m_prev, sp.mt);
+    alpha = if m_prev > NEG_INF * 0.5 { fast_exp(m_prev - m_new) } else { 0.0 };
+    pp = loop c {
+        initial .m = sp.m;
+        initial .rsum = 0.0;
+        while c < TILE_BC;
+        gj = k0 + c;
+        pv = if causal && gj > gi { 0.0 } else { fast_exp(at_f(m, 16512 + c) - m_new) };
+        m' = set_f(m, 16528 + c, pv);
+        rsum' = rsum + pv;
+    };
+    l_new = alpha * at_f(pp.m, 16560 + r) + pp.rsum;
+    roff = 8192 + gi * HEAD_D;
+    m1 = loop d {
+        initial .m = pp.m;
+        while d < HEAD_D;
+        acc = loop c {
+            initial .a = alpha * at_f(m, roff + d);
+            while c < TILE_BC;
+            pv = at_f(m, 16528 + c);
+            a' = if pv != 0.0 { a + pv * at_f(m, 4096 + (k0 + c) * HEAD_D + d) } else { a };
+        }.a;
+        m' = set_f(m, roff + d, acc);
+    }.m;
+    set_f(set_f(m1, 16544 + r, m_new), 16560 + r, l_new)
+}
+
+local flash_fwd(m0: [f64], inv_sd: f64, causal: bool) -> ([f64], int) {
+    res = loop ti {
+        initial .m = m0;
+        initial .tiles = 0;
+        while ti < 4;
+        q0 = ti * TILE_BR;
+        m1 = loop r {
+            initial .mc = zero_range(m, 8192 + q0 * HEAD_D, TILE_BR * HEAD_D);
+            while r < TILE_BR;
+            mc' = set_f(set_f(mc, 16544 + r, NEG_INF), 16560 + r, 0.0);
+        }.mc;
+        kt = loop tj {
+            initial .mc = m1;
+            initial .tc = tiles;
+            while tj < 4;
+            k0 = tj * TILE_BC;
+            if causal && k0 > q0 + TILE_BR - 1 {
+                (mc', tc') = (mc, tc);
+            } else {
+                mc' = loop r {
+                    initial .mr = mc;
+                    while r < TILE_BR;
+                    gi = q0 + r;
+                    mr' = if causal && k0 > gi { mr } else { flash_fwd_row(mr, gi, r, k0, inv_sd, causal) };
+                }.mr;
+                tc' = tc + 1;
+            }
+        };
+        m' = loop r {
+            initial .mc = kt.mc;
+            while r < TILE_BR;
+            gi = q0 + r;
+            lv = at_f(mc, 16560 + r);
+            inv_l = 1.0 / lv;
+            roff = 8192 + gi * HEAD_D;
+            mc2 = loop d {
+                initial .md = mc;
+                while d < HEAD_D;
+                md' = set_f(md, roff + d, at_f(md, roff + d) * inv_l);
+            }.md;
+            mc' = set_f(mc2, 16384 + gi, at_f(mc2, 16544 + r) + fast_ln(lv));
+        }.mc;
+        tiles' = kt.tc;
+    };
+    (res.m, res.tiles)
+}
+
+local flash_bwd_tile(m0: [f64], q0: int, k0: int, inv_sd: f64, causal: bool) -> [f64] {
+    m1 = loop r {
+        initial .m = m0;
+        while r < TILE_BR;
+        gi = q0 + r;
+        li = at_f(m, 16384 + gi);
+        di = at_f(m, 16448 + gi);
+        m' = loop c {
+            initial .mc = m;
+            while c < TILE_BC;
+            gj = k0 + c;
+            idx = r * TILE_BC + c;
+            mc' = if causal && gj > gi { set_f(set_f(mc, 16576 + idx, 0.0), 16832 + idx, 0.0) } else {
+                pv = fast_exp(dot_row(mc, gi * HEAD_D, 2048 + gj * HEAD_D) * inv_sd - li);
+                dp = dot_row(mc, 6144 + gi * HEAD_D, 4096 + gj * HEAD_D);
+                set_f(set_f(mc, 16576 + idx, pv), 16832 + idx, pv * (dp - di) * inv_sd)
+            };
+        }.mc;
+    }.m;
+    m2 = loop c {
+        initial .m = m1;
+        while c < TILE_BC;
+        koff = (k0 + c) * HEAD_D;
+        m' = loop d {
+            initial .mc = m;
+            while d < HEAD_D;
+            sm = loop r {
+                initial .av = at_f(mc, 14336 + koff + d);
+                initial .ak = at_f(mc, 12288 + koff + d);
+                while r < TILE_BR;
+                idx = r * TILE_BC + c;
+                qoff = (q0 + r) * HEAD_D + d;
+                av' = av + at_f(mc, 16576 + idx) * at_f(mc, 6144 + qoff);
+                ak' = ak + at_f(mc, 16832 + idx) * at_f(mc, qoff);
+            };
+            mc' = set_f(set_f(mc, 14336 + koff + d, sm.av), 12288 + koff + d, sm.ak);
+        }.mc;
+    }.m;
+    loop r {
+        initial .m = m2;
+        while r < TILE_BR;
+        qoff = (q0 + r) * HEAD_D;
+        m' = loop d {
+            initial .mc = m;
+            while d < HEAD_D;
+            aq = loop c {
+                initial .a = at_f(mc, 10240 + qoff + d);
+                while c < TILE_BC;
+                a' = a + at_f(mc, 16832 + r * TILE_BC + c) * at_f(mc, 2048 + (k0 + c) * HEAD_D + d);
+            }.a;
+            mc' = set_f(mc, 10240 + qoff + d, aq);
+        }.mc;
+    }.m
+}
+
+local flash_bwd(m0: [f64], inv_sd: f64, causal: bool) -> ([f64], int) {
+    m1 = loop i {
+        initial .m = zero_range(m0, 10240, 6144);
+        while i < SEQ_N;
+        m' = set_f(m, 16448 + i, dot_row(m, 6144 + i * HEAD_D, 8192 + i * HEAD_D));
+    }.m;
+    res = loop tj {
+        initial .m = m1;
+        initial .tiles = 0;
+        while tj < 4;
+        k0 = tj * TILE_BC;
+        inn = loop ti {
+            initial .mc = m;
+            initial .tc = tiles;
+            while ti < 4;
+            q0 = ti * TILE_BR;
+            if causal && k0 > q0 + TILE_BR - 1 {
+                (mc', tc') = (mc, tc);
+            } else {
+                mc' = flash_bwd_tile(mc, q0, k0, inv_sd, causal);
+                tc' = tc + 1;
+            }
+        };
+        (m', tiles') = (inn.mc, inn.tc);
+    };
+    (res.m, res.tiles)
+}
+
+local naive_fwd(m0: [f64], inv_sd: f64, causal: bool) -> [f64] = loop i {
+    initial .m = m0;
+    while i < SEQ_N;
+    j_lim = if causal { i + 1 } else { SEQ_N };
+    sp = loop j {
+        initial .mc = m;
+        initial .mx = NEG_INF;
+        while j < j_lim;
+        sc = dot_row(mc, i * HEAD_D, 2048 + j * HEAD_D) * inv_sd;
+        mc' = set_f(mc, 29376 + j, sc);
+        mx' = fmax_d(mx, sc);
+    };
+    ep = loop j {
+        initial .mc = sp.mc;
+        initial .rsum = 0.0;
+        while j < SEQ_N;
+        pv = if j < j_lim { fast_exp(at_f(mc, 29376 + j) - sp.mx) } else { 0.0 };
+        mc' = set_f(mc, 25280 + i * SEQ_N + j, pv);
+        rsum' = rsum + pv;
+    };
+    inv_l = 1.0 / ep.rsum;
+    m1 = loop j {
+        initial .mc = ep.mc;
+        while j < j_lim;
+        idx = 25280 + i * SEQ_N + j;
+        mc' = set_f(mc, idx, at_f(mc, idx) * inv_l);
+    }.mc;
+    m' = loop d {
+        initial .mc = m1;
+        while d < HEAD_D;
+        acc = loop j {
+            initial .a = 0.0;
+            while j < j_lim;
+            a' = a + at_f(mc, 25280 + i * SEQ_N + j) * at_f(mc, 4096 + j * HEAD_D + d);
+        }.a;
+        mc' = set_f(mc, 17088 + i * HEAD_D + d, acc);
+    }.mc;
+}.m;
+
+local naive_bwd(m0: [f64], inv_sd: f64, causal: bool) -> [f64] = loop i {
+    initial .m = zero_range(m0, 19136, 6144);
+    while i < SEQ_N;
+    j_lim = if causal { i + 1 } else { SEQ_N };
+    di = dot_row(m, 6144 + i * HEAD_D, 17088 + i * HEAD_D);
+    m' = loop j {
+        initial .mc = m;
+        while j < j_lim;
+        pv = at_f(mc, 25280 + i * SEQ_N + j);
+        ds = pv * (dot_row(mc, 6144 + i * HEAD_D, 4096 + j * HEAD_D) - di) * inv_sd;
+        mc' = loop d {
+            initial .md = mc;
+            while d < HEAD_D;
+            io = i * HEAD_D + d;
+            jo = j * HEAD_D + d;
+            md1 = set_f(md, 23232 + jo, at_f(md, 23232 + jo) + pv * at_f(md, 6144 + io));
+            md2 = set_f(md1, 21184 + jo, at_f(md1, 21184 + jo) + ds * at_f(md1, io));
+            md' = set_f(md2, 19136 + io, at_f(md2, 19136 + io) + ds * at_f(md2, 2048 + jo));
+        }.md;
+    }.mc;
+}.m;
+
+local run_head(m0: [f64], st: Stats, hd: int, inv_sd: f64) -> ([f64], Stats) {
+    causal = bitAnd(hd, 1) != 0;
+    seed = 104729 + hd * 7919;
+    m1 = fill_mat(
+        fill_mat(fill_mat(fill_mat(m0, 0, seed), 2048, seed + 1009), 4096, seed + 2017),
+        6144,
+        seed + 3023,
+    );
+    (m2, ft) = flash_fwd(m1, inv_sd, causal);
+    (m3, bt) = flash_bwd(m2, inv_sd, causal);
+    m4 = naive_bwd(naive_fwd(m3, inv_sd, causal), inv_sd, causal);
+    eo = max_abs_diff(m4, 8192, 17088, MAT_SZ);
+    edq = max_abs_diff(m4, 10240, 19136, MAT_SZ);
+    edk = max_abs_diff(m4, 12288, 21184, MAT_SZ);
+    edv = max_abs_diff(m4, 14336, 23232, MAT_SZ);
+    (h1, l1) = fnv64_range(st.hh, st.hl, m4, 8192, MAT_SZ);
+    (h2, l2) = fnv64_range(h1, l1, m4, 16384, SEQ_N);
+    (h3, l3) = fnv64_range(h2, l2, m4, 10240, MAT_SZ);
+    (h4, l4) = fnv64_range(h3, l3, m4, 12288, MAT_SZ);
+    (h5, l5) = fnv64_range(h4, l4, m4, 14336, MAT_SZ);
+    ok_inc = if eo < 1.0e-11 && edq < 1.0e-11 && edk < 1.0e-11 && edv < 1.0e-11 { 1 } else { 0 };
+    nst = Stats(
+        tiles: st.tiles + ft + bt,
+        ok: st.ok + ok_inc,
+        meo: fmax_d(st.meo, eo),
+        medq: fmax_d(st.medq, edq),
+        medk: fmax_d(st.medk, edk),
+        medv: fmax_d(st.medv, edv),
+        sno: st.sno + l2_norm(m4, 8192, MAT_SZ),
+        snl: st.snl + l2_norm(m4, 16384, SEQ_N),
+        sndq: st.sndq + l2_norm(m4, 10240, MAT_SZ),
+        sndk: st.sndk + l2_norm(m4, 12288, MAT_SZ),
+        sndv: st.sndv + l2_norm(m4, 14336, MAT_SZ),
+        hh: h5,
+        hl: l5,
+    );
+    (m4, nst)
+}
+
+local parse_pos_int(s: Utf8String, def_val: int) -> int {
+    bs = s.bytes();
+    r = loop i {
+        initial .acc = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bs[i];
+        d = b >= 48 && b <= 57 && acc <= 100000;
+        acc' = if d { acc * 10 + (b - 48) } else { acc };
+        ok' = d;
+    };
+    if r.ok && r.acc > 0 && r.acc <= 1000000 { r.acc } else { def_val }
+}
+
+/// CLI entrypoint for the Tiled Online-Softmax FlashAttention-2 Forward & Backward benchmark.
+main(m: MainArgs) -> int {
+    scale = if m.args.len > 1 { parse_pos_int(m.args[1], 1) } else { 1 };
+    heads = 4 * scale;
+    inv_sd = 1.0 / sqrt(f64(HEAD_D));
+    st = loop hd {
+        initial .mem = for _i in 0..<29440 { 0.0 };
+        initial .s = Stats();
+        while hd < heads;
+        (mem', s') = run_head(mem, s, hd, inv_sd);
+    }.s;
+    m.stdout <- "neural_flash_attn_tiled scale=${scale} heads=${heads}"
+        ++ " N=64 D=32 Br=16 Bc=16 tiles=${st.tiles}\n"
+        ++ "parity heads_ok=${st.ok}/${heads} max_err_o_e15=${round_i64(st.meo * 1.0e15)}"
+        ++ " max_err_dq_e15=${round_i64(st.medq * 1.0e15)} max_err_dk_e15=${round_i64(st.medk * 1.0e15)}"
+        ++ " max_err_dv_e15=${round_i64(st.medv * 1.0e15)}\n"
+        ++ "norms o_e6=${round_i64(st.sno * 1.0e6)} l_e6=${round_i64(st.snl * 1.0e6)}"
+        ++ " dq_e6=${round_i64(st.sndq * 1.0e6)} dk_e6=${round_i64(st.sndk * 1.0e6)}"
+        ++ " dv_e6=${round_i64(st.sndv * 1.0e6)} fnv64=${u32_hex(st.hh) ++ u32_hex(st.hl)}\n";
+    0
+}

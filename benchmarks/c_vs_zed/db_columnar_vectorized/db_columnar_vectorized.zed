@@ -1,0 +1,493 @@
+//! Deterministic Columnar Vectorized OLAP Engine Benchmark (`PortCaps = []`).
+//!
+//! Columnar late-materialization scan with row-group zone-map pruning, 32-way radix-partitioned hash join
+//! (`orders |><| lineitem`), and vectorized open-addressing group-by hash aggregation over synthetic
+//! TPC-H-like tables with FNV-1a 64-bit digest.
+
+local VEC_SIZE = 1024;
+
+local RADIX_PARTS = 32;
+
+local CUTOFF_DATE = 1200;
+
+local M32 = 4294967295;
+
+/// Split-32 unsigned 64-bit FNV-1a accumulator.
+struct U64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// Synthetic columnar `orders` table with per-row-group `[min, max]` date zone maps (`zm` stride 2).
+struct OrdTable { key: [int] = [], date: [int] = [], seg: [int] = [], prio: [int] = [], zm: [int] = [] }
+
+/// Synthetic columnar `lineitem` table (`meta` packs `tax*6 + rf*2 + ls`; `zm` stride 2 `[min, max]`).
+struct LiTable {
+    key: [int] = [],
+    ship: [int] = [],
+    qty: [int] = [],
+    ext: [int] = [],
+    disc: [int] = [],
+    meta: [int] = [],
+    zm: [int] = [],
+}
+
+/// Filtered batch (`vals` stride 1 for orders `seg*4+prio`, stride 4 for lineitem `qty,rev,chg,flags`).
+struct SelBatch { key: [int] = [], vals: [int] = [], len: int = 0, rg_skip: int = 0, late_saved: int = 0 }
+
+/// Radix-partitioned buffer with 33-slot exclusive prefix offsets and scattered keys/payloads.
+struct RadixBuf { off: [int] = [], key: [int] = [], vals: [int] = [] }
+
+/// Open-addressing vectorized group-by hash table (`grp` stride 6; `meta` =
+/// `[groups, matches, coll, probes]`).
+struct AggState { ht_key: [int] = [], ht_gid: [int] = [], grp: [int] = [], meta: [int] = [] }
+
+local gi(a: [int], i: int) -> int = if i >= 0 && i < a.len { a[i] } else { 0 };
+
+local si(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local zeros_i(n: int) -> [int] = for _i in 0..<n { 0 };
+
+local lcg_next(s: int) -> int = bitAnd(s * 1103515245 + 12345, 2147483647);
+
+local radix_part(k: int) -> int = bitAnd(shr(bitAnd(k * 2654435761, M32), 16), 31);
+
+local ht_slot(k: int, mask: int) -> int = bitAnd(shr(bitAnd(k * 2246822519, M32), 5), mask);
+
+local with_meta(s: AggState, i: int, d: int) -> AggState {
+    AggState(ht_key: s.ht_key, ht_gid: s.ht_gid, grp: s.grp, meta: si(s.meta, i, gi(s.meta, i) + d))
+}
+
+local fnv_u32(h: U64, v: int) -> U64 {
+    r = loop k {
+        initial .hi = h.hi;
+        initial .lo = h.lo;
+        while k < 4;
+        x = bitXor(lo, bitAnd(shr(v, k * 8), 255));
+        p = x * 435;
+        hi' = bitAnd(hi * 435 + shr(p, 32) + bitAnd(x, 16777215) * 256, M32);
+        lo' = bitAnd(p, M32);
+    };
+    U64(hi: r.hi, lo: r.lo)
+}
+
+local fnv_i64(h: U64, v: int) -> U64 = fnv_u32(fnv_u32(h, bitAnd(v, M32)), bitAnd(shr(v, 32), M32));
+
+local fnv_arr(h0: U64, xs: [int]) -> U64 = loop i {
+    initial .h = h0;
+    while i < xs.len;
+    h' = fnv_i64(h, gi(xs, i));
+}.h;
+
+local fnv_hex(h: U64) -> Utf8String = loop i {
+    initial .out = "";
+    while i < 16;
+    d = bitAnd(shr(if i < 8 { h.hi } else { h.lo }, (7 - bitAnd(i, 7)) * 4), 15);
+    out' = out ++ "0123456789abcdef".slice(d, d + 1);
+}.out;
+
+local parse_pos_int(s: Utf8String, def_val: int) -> int {
+    bs = s.bytes();
+    r = loop i {
+        initial .acc = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bitAnd(bs[i], 255);
+        ok' = b >= 48 && b <= 57 && acc <= 1000000;
+        acc' = if b >= 48 && b <= 57 && acc <= 1000000 { acc * 10 + (b - 48) } else { acc };
+    };
+    if r.ok && r.acc > 0 && r.acc <= 1000000 { r.acc } else { def_val }
+}
+
+local sel_init(col: [int], base: int, sv0: [int], lo: int, hi: int) -> ([int], int) {
+    r = loop j {
+        initial .sv = sv0;
+        initial .c = 0;
+        while j < VEC_SIZE;
+        v = gi(col, base + j);
+        if v >= lo && v <= hi {
+            sv' = si(sv, c, j);
+            c' = c + 1;
+        };
+    };
+    (r.sv, r.c)
+}
+
+local sel_range(col: [int], base: int, sv0: [int], n: int, lo: int, hi: int) -> ([int], int) {
+    r = loop k {
+        initial .sv = sv0;
+        initial .c = 0;
+        while k < n;
+        rv = gi(sv, k);
+        v = gi(col, base + rv);
+        if v >= lo && v <= hi {
+            sv' = si(sv, c, rv);
+            c' = c + 1;
+        };
+    };
+    (r.sv, r.c)
+}
+
+local gen_orders(scale: int) -> OrdTable {
+    n_rgs = scale * 8;
+    n_rows = n_rgs * VEC_SIZE;
+    r = loop rg {
+        initial .key = zeros_i(n_rows);
+        initial .date = zeros_i(n_rows);
+        initial .seg = zeros_i(n_rows);
+        initial .prio = zeros_i(n_rows);
+        initial .zm = zeros_i(n_rgs * 2);
+        initial .s = 135792469;
+        while rg < n_rgs;
+        base_date = rg * 2200 div n_rgs;
+        base = rg * VEC_SIZE;
+        g = loop j {
+            initial .k = key;
+            initial .d = date;
+            initial .sg = seg;
+            initial .pr = prio;
+            initial .rmin = 999999;
+            initial .rmax = -1;
+            initial .st = s;
+            while j < VEC_SIZE;
+            idx = base + j;
+            s1 = lcg_next(st);
+            s2 = lcg_next(s1);
+            dv = base_date + shr(s1, 4) mod 180;
+            k' = si(k, idx, idx + 1);
+            d' = si(d, idx, dv);
+            sg' = si(sg, idx, shr(s1, 16) mod 5);
+            pr' = si(pr, idx, shr(s2, 4) mod 4);
+            rmin' = if dv < rmin { dv } else { rmin };
+            rmax' = if dv > rmax { dv } else { rmax };
+            st' = s2;
+        };
+        key' = g.k;
+        date' = g.d;
+        seg' = g.sg;
+        prio' = g.pr;
+        zm' = si(si(zm, rg * 2, g.rmin), rg * 2 + 1, g.rmax);
+        s' = g.st;
+    };
+    OrdTable(key: r.key, date: r.date, seg: r.seg, prio: r.prio, zm: r.zm)
+}
+
+local gen_lineitem(scale: int, ord_rgs: int) -> LiTable {
+    n_rgs = scale * 32;
+    n_rows = n_rgs * VEC_SIZE;
+    r = loop rg {
+        initial .key = zeros_i(n_rows);
+        initial .ship = zeros_i(n_rows);
+        initial .qty = zeros_i(n_rows);
+        initial .ext = zeros_i(n_rows);
+        initial .disc = zeros_i(n_rows);
+        initial .meta = zeros_i(n_rows);
+        initial .zm = zeros_i(n_rgs * 2);
+        initial .s = 987654321;
+        while rg < n_rgs;
+        base_ship = rg * 2400 div n_rgs;
+        base = rg * VEC_SIZE;
+        g = loop j {
+            initial .k = key;
+            initial .sh = ship;
+            initial .qt = qty;
+            initial .ex = ext;
+            initial .ds = disc;
+            initial .mt = meta;
+            initial .rmin = 999999;
+            initial .rmax = -1;
+            initial .st = s;
+            while j < VEC_SIZE;
+            idx = base + j;
+            s1 = lcg_next(st);
+            s2 = lcg_next(s1);
+            s3 = lcg_next(s2);
+            sd = base_ship + shr(s1, 4) mod 160;
+            est0 = sd - (1 + shr(s1, 12) mod 450);
+            est1 = if est0 < 0 { 0 } else { est0 };
+            est = if est1 > 2199 { 2199 } else { est1 };
+            erg0 = est * ord_rgs div 2200;
+            erg = if erg0 >= ord_rgs { ord_rgs - 1 } else { erg0 };
+            qv = 1 + shr(s2, 16) mod 50;
+            fl = shr(s1, 20) mod 3 * 2 + shr(s2, 24) mod 2;
+            k' = si(k, idx, erg * VEC_SIZE + shr(s2, 4) mod VEC_SIZE + 1);
+            sh' = si(sh, idx, sd);
+            qt' = si(qt, idx, qv);
+            ex' = si(ex, idx, qv * (100 + shr(s3, 4) mod 2400));
+            ds' = si(ds, idx, shr(s3, 16) mod 11);
+            mt' = si(mt, idx, shr(s3, 20) mod 9 * 6 + fl);
+            rmin' = if sd < rmin { sd } else { rmin };
+            rmax' = if sd > rmax { sd } else { rmax };
+            st' = s3;
+        };
+        key' = g.k;
+        ship' = g.sh;
+        qty' = g.qt;
+        ext' = g.ex;
+        disc' = g.ds;
+        meta' = g.mt;
+        zm' = si(si(zm, rg * 2, g.rmin), rg * 2 + 1, g.rmax);
+        s' = g.st;
+    };
+    LiTable(key: r.key, ship: r.ship, qty: r.qty, ext: r.ext, disc: r.disc, meta: r.meta, zm: r.zm)
+}
+
+local scan_orders(t: OrdTable) -> SelBatch {
+    n_rgs = shr(t.zm.len, 1);
+    r = loop rg {
+        initial .okey = zeros_i(t.key.len);
+        initial .oval = zeros_i(t.key.len);
+        initial .sel = zeros_i(VEC_SIZE);
+        initial .len = 0;
+        initial .rg_skip = 0;
+        initial .late_saved = 0;
+        while rg < n_rgs;
+        if gi(t.zm, rg * 2) >= CUTOFF_DATE {
+            rg_skip' = rg_skip + 1;
+        } else {
+            base = rg * VEC_SIZE;
+            (sv1, c1) = sel_init(t.date, base, sel, -1, CUTOFF_DATE - 1);
+            (sv2, c2) = sel_range(t.seg, base, sv1, c1, 1, 3);
+            mat = loop k {
+                initial .ok = okey;
+                initial .ov = oval;
+                initial .ln = len;
+                while k < c2;
+                idx = base + gi(sv2, k);
+                ok' = si(ok, ln, gi(t.key, idx));
+                ov' = si(ov, ln, gi(t.seg, idx) * 4 + gi(t.prio, idx));
+                ln' = ln + 1;
+            };
+            okey' = mat.ok;
+            oval' = mat.ov;
+            sel' = sv2;
+            len' = mat.ln;
+            late_saved' = late_saved + (VEC_SIZE - c1);
+        };
+    };
+    SelBatch(key: r.okey, vals: r.oval, len: r.len, rg_skip: r.rg_skip, late_saved: r.late_saved)
+}
+
+local scan_lineitem(t: LiTable) -> SelBatch {
+    n_rgs = shr(t.zm.len, 1);
+    r = loop rg {
+        initial .okey = zeros_i(t.key.len);
+        initial .oval = zeros_i(t.key.len * 4);
+        initial .sel = zeros_i(VEC_SIZE);
+        initial .len = 0;
+        initial .rg_skip = 0;
+        initial .late_saved = 0;
+        while rg < n_rgs;
+        if gi(t.zm, rg * 2 + 1) <= CUTOFF_DATE {
+            rg_skip' = rg_skip + 1;
+        } else {
+            base = rg * VEC_SIZE;
+            (sv1, c1) = sel_init(t.ship, base, sel, CUTOFF_DATE + 1, 999999);
+            (sv2, c2) = sel_range(t.qty, base, sv1, c1, 0, 36);
+            (sv3, c3) = sel_range(t.disc, base, sv2, c2, 2, 8);
+            mat = loop k {
+                initial .ok = okey;
+                initial .ov = oval;
+                initial .ln = len;
+                while k < c3;
+                idx = base + gi(sv3, k);
+                mt = gi(t.meta, idx);
+                rv = gi(t.ext, idx) * (100 - gi(t.disc, idx));
+                ch = rv * (100 + mt div 6) div 100;
+                p = ln * 4;
+                ok' = si(ok, ln, gi(t.key, idx));
+                ov' = si(si(si(si(ov, p, gi(t.qty, idx)), p + 1, rv), p + 2, ch), p + 3, mt mod 6);
+                ln' = ln + 1;
+            };
+            okey' = mat.ok;
+            oval' = mat.ov;
+            sel' = sv3;
+            len' = mat.ln;
+            late_saved' = late_saved + (VEC_SIZE - c1) + (VEC_SIZE - c2);
+        };
+    };
+    SelBatch(key: r.okey, vals: r.oval, len: r.len, rg_skip: r.rg_skip, late_saved: r.late_saved)
+}
+
+local radix_partition(src: SelBatch, stride: int) -> RadixBuf {
+    cnt = loop i {
+        initial .c = zeros_i(RADIX_PARTS);
+        while i < src.len;
+        p = radix_part(gi(src.key, i));
+        c' = si(c, p, gi(c, p) + 1);
+    }.c;
+    ox = loop p {
+        initial .off = zeros_i(RADIX_PARTS + 1);
+        initial .acc = 0;
+        while p < RADIX_PARTS;
+        off' = si(off, p, acc);
+        acc' = acc + gi(cnt, p);
+    };
+    off = si(ox.off, RADIX_PARTS, ox.acc);
+    r = loop i {
+        initial .cur = for p in 0..<RADIX_PARTS { gi(off, p) };
+        initial .pk = zeros_i(src.len);
+        initial .pv = zeros_i(src.len * stride);
+        while i < src.len;
+        k = gi(src.key, i);
+        p = radix_part(k);
+        pos = gi(cur, p);
+        cur' = si(cur, p, pos + 1);
+        pk' = si(pk, pos, k);
+        pv' = loop f {
+            initial .v = pv;
+            while f < stride;
+            v' = si(v, pos * stride + f, gi(src.vals, i * stride + f));
+        }.v;
+    };
+    RadixBuf(off:, key: r.pk, vals: r.pv)
+}
+
+local agg_update(st: AggState, gkey: int, qty: int, rev: int, chg: int) -> AggState {
+    slot = loop {
+        initial .sl = bitAnd(gkey * 73 + 19, 255);
+        while gi(st.ht_key, sl) != -1 && gi(st.ht_key, sl) != gkey;
+        sl' = bitAnd(sl + 1, 255);
+    }.sl;
+    m1 = si(st.meta, 1, gi(st.meta, 1) + 1);
+    if gi(st.ht_key, slot) == -1 {
+        gid = gi(m1, 0);
+        b = gid * 6;
+        g1 = si(si(si(si(si(si(st.grp, b, 1), b + 1, qty), b + 2, rev), b + 3, chg), b + 4, rev), b + 5, rev);
+        AggState(
+            ht_key: si(st.ht_key, slot, gkey),
+            ht_gid: si(st.ht_gid, slot, gid),
+            grp: g1,
+            meta: si(m1, 0, gid + 1),
+        )
+    } else {
+        b = gi(st.ht_gid, slot) * 6;
+        mn = gi(st.grp, b + 4);
+        mx = gi(st.grp, b + 5);
+        g0 = si(si(st.grp, b, gi(st.grp, b) + 1), b + 1, gi(st.grp, b + 1) + qty);
+        g1 = si(si(g0, b + 2, gi(g0, b + 2) + rev), b + 3, gi(g0, b + 3) + chg);
+        g2 = si(si(g1, b + 4, if rev < mn { rev } else { mn }), b + 5, if rev > mx { rev } else { mx });
+        AggState(ht_key: st.ht_key, ht_gid: st.ht_gid, grp: g2, meta: m1)
+    }
+}
+
+local join_partition(st0: AggState, po: RadixBuf, pl: RadixBuf, p: int) -> AggState {
+    b_beg = gi(po.off, p);
+    b_end = gi(po.off, p + 1);
+    p_beg = gi(pl.off, p);
+    p_end = gi(pl.off, p + 1);
+    if b_end <= b_beg || p_end <= p_beg { st0 } else {
+        cap = loop {
+            initial .c = 16;
+            while c < (b_end - b_beg) * 2;
+            c' = shl(c, 1);
+        }.c;
+        mask = cap - 1;
+        bld = loop {
+            initial .i = b_beg;
+            initial .hk = zeros_i(cap);
+            initial .hv = zeros_i(cap);
+            initial .coll = 0;
+            while i < b_end;
+            k = gi(po.key, i);
+            ins = loop {
+                initial .sl = ht_slot(k, mask);
+                initial .cl = 0;
+                while gi(hk, sl) != 0;
+                sl' = bitAnd(sl + 1, mask);
+                cl' = cl + 1;
+            };
+            hk' = si(hk, ins.sl, k);
+            hv' = si(hv, ins.sl, gi(po.vals, i));
+            coll' = coll + ins.cl;
+            i' = i + 1;
+        };
+        loop {
+            initial .j = p_beg;
+            initial .st = with_meta(st0, 2, bld.coll);
+            while j < p_end;
+            k = gi(pl.key, j);
+            pr = loop {
+                initial .sl = ht_slot(k, mask);
+                initial .steps = 1;
+                while gi(bld.hk, sl) != 0 && gi(bld.hk, sl) != k;
+                sl' = bitAnd(sl + 1, mask);
+                steps' = steps + 1;
+            };
+            st_s = with_meta(st, 3, pr.steps);
+            st' = if gi(bld.hk, pr.sl) == k {
+                q = j * 4;
+                agg_update(
+                    st_s,
+                    gi(bld.hv, pr.sl) * 6 + gi(pl.vals, q + 3),
+                    gi(pl.vals, q),
+                    gi(pl.vals, q + 1),
+                    gi(pl.vals, q + 2),
+                )
+            } else { st_s };
+            j' = j + 1;
+        }.st
+    }
+}
+
+local finalize_agg(st: AggState, so: SelBatch, sl: SelBatch) -> (int, int, int, int, U64) {
+    s0 = [so.rg_skip, sl.rg_skip, so.len, sl.len, so.late_saved + sl.late_saved];
+    h0 = fnv_arr(fnv_arr(U64(), s0), [gi(st.meta, 1), gi(st.meta, 2), gi(st.meta, 3), gi(st.meta, 0)]);
+    fin = loop gk {
+        initial .h = h0;
+        initial .t_qty = 0;
+        initial .t_rev = 0;
+        initial .t_chg = 0;
+        initial .mx_rev = 0;
+        while gk < 120;
+        slot = loop {
+            initial .s = bitAnd(gk * 73 + 19, 255);
+            while gi(st.ht_key, s) != -1 && gi(st.ht_key, s) != gk;
+            s' = bitAnd(s + 1, 255);
+        }.s;
+        if gi(st.ht_key, slot) == gk {
+            b = gi(st.ht_gid, slot) * 6;
+            g = st.grp;
+            rv = gi(g, b + 2);
+            t_qty' = t_qty + gi(g, b + 1);
+            t_rev' = t_rev + rv;
+            t_chg' = t_chg + gi(g, b + 3);
+            mx_rev' = if rv > mx_rev { rv } else { mx_rev };
+            h' = fnv_arr(h, [gk, gi(g, b), gi(g, b + 1), rv, gi(g, b + 3), gi(g, b + 4), gi(g, b + 5)]);
+        };
+    };
+    (fin.t_qty, fin.t_rev, fin.t_chg, fin.mx_rev, fin.h)
+}
+
+local run_bench(scale: int) -> Utf8String {
+    ord = gen_orders(scale);
+    li = gen_lineitem(scale, shr(ord.zm.len, 1));
+    so = scan_orders(ord);
+    sl = scan_lineitem(li);
+    po = radix_partition(so, 1);
+    pl = radix_partition(sl, 4);
+    st0 = AggState(
+        ht_key: for _i in 0..<256 { -1 },
+        ht_gid: zeros_i(256),
+        grp: zeros_i(720),
+        meta: zeros_i(4),
+    );
+    st = loop p {
+        initial .acc = st0;
+        while p < RADIX_PARTS;
+        acc' = join_partition(acc, po, pl, p);
+    }.acc;
+    (t_qty, t_rev, t_chg, mx_rev, h) = finalize_agg(st, so, sl);
+    "db_columnar_vectorized scale=${scale} orders=${ord.key.len} lineitem=${li.key.len} "
+        ++ "vec_size=${VEC_SIZE} radix_parts=${RADIX_PARTS}\n"
+        ++ "scan ord_rg_skip=${so.rg_skip} li_rg_skip=${sl.rg_skip} ord_sel=${so.len} "
+        ++ "li_sel=${sl.len} late_mat_saved=${so.late_saved + sl.late_saved}\n"
+        ++ "join matches=${gi(st.meta, 1)} build_coll=${gi(st.meta, 2)} "
+        ++ "probe_steps=${gi(st.meta, 3)} groups=${gi(st.meta, 0)}\n"
+        ++ "agg total_qty=${t_qty} total_rev=${t_rev} total_chg=${t_chg} "
+        ++ "max_group_rev=${mx_rev} fnv64=${fnv_hex(h)}\n"
+}
+
+/// CLI entrypoint for the columnar vectorized OLAP engine benchmark.
+main(m: MainArgs) -> int {
+    scale = bitAnd(if m.args.len > 1 { parse_pos_int(m.args[1], 1) } else { 1 }, 1048575);
+    m.stdout <- run_bench(scale);
+    0
+}

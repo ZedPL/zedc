@@ -1,0 +1,497 @@
+//! Shadow-Mapped Tiled 3D PBR Rasterizer with Hi-Z Depth Buffer (`PortCaps = []`).
+//!
+//! Two-pass 128x128 software pipeline: directional orthographic shadow map with 2x2 PCF filtering,
+//! perspective 8x8 tile binning, conservative Hi-Z tile rejection, perspective-correct barycentric
+//! interpolation, and Cook-Torrance GGX specular PBR + ACES tone mapping over a 6-mesh 3D scene.
+
+/// 3-component f64 vector or RGB color.
+struct Vec3 { x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0 }
+
+/// Flat 3D triangle mesh (pos/nrm packed x,y,z; idx packed i0,i1,i2; mat: [r,g,b,met,rgh]).
+struct Mesh { pos: [f64] = [], nrm: [f64] = [], idx: [int] = [], mat: [f64] = [] }
+
+/// Directional light and camera context for shadow lookup and PBR shading.
+struct Light { lvp: [f64] = [], dir: Vec3 = Vec3(), cam: Vec3 = Vec3() }
+
+/// Linearly threaded state (zb: depth[0..16384], shadow[16384..32768], hiz[32768..33024]; bi: counts[0..256],
+/// bins[256..65792], stats/hashes[65792..65805]).
+struct RState { fb: [int] = [], zb: [f64] = [], tb: [f64] = [], bi: [int] = [] }
+
+local gf(a: [f64], i: int) -> f64 = a[i] else #outOfBounds -> @sentinel 0.0;
+
+local gi(a: [int], i: int) -> int = a[i] else #outOfBounds -> @sentinel 0;
+
+local v3(x: f64, y: f64, z: f64) -> Vec3 = Vec3(x:, y:, z:);
+
+local v3_at(a: [f64], vi: int) -> Vec3 = v3(gf(a, vi * 3), gf(a, vi * 3 + 1), gf(a, vi * 3 + 2));
+
+local vdot(a: Vec3, b: Vec3) -> f64 = a.x * b.x + a.y * b.y + a.z * b.z;
+
+local vc(a: Vec3, b: Vec3) -> Vec3 = v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x);
+
+local clamp_f(v: f64, lo: f64, hi: f64) -> f64 = if v < lo { lo } else if v > hi { hi } else { v };
+
+local clamp_i(v: int, lo: int, hi: int) -> int = if v < lo { lo } else if v > hi { hi } else { v };
+
+local min_f(a: f64, b: f64) -> f64 = if a < b { a } else { b };
+
+local max_f(a: f64, b: f64) -> f64 = if a > b { a } else { b };
+
+local edge_fn(ax: f64, ay: f64, bx: f64, by: f64, px: f64, py: f64) -> f64 = (bx - ax) * (py - ay)
+    - (by - ay) * (px - ax);
+
+local vnorm(v: Vec3) -> Vec3 {
+    l2 = vdot(v, v);
+    if l2 <= 1.0e-18 { v3(0.0, 1.0, 0.0) } else {
+        inv = 1.0 / sqrt(l2);
+        v3(v.x * inv, v.y * inv, v.z * inv)
+    }
+}
+
+local fnv_u24(hi0: int, lo0: int, v: int) -> (int, int) = loop k {
+    initial .st = (hi0, lo0);
+    while k < 3;
+    (hi, lo) = st;
+    x = bitXor(lo, bitAnd(shr(v, (2 - k) * 8), 255));
+    nh = bitAnd(hi * 435 + shr(x * 435, 32) + bitAnd(x, 16777215) * 256, 4294967295);
+    st' = (nh, bitAnd(x * 435, 4294967295));
+}.st;
+
+local u32_hex(v: int) -> Utf8String = loop i {
+    initial .s = "";
+    while i < 8;
+    n = bitAnd(shr(v, (7 - i) * 4), 15);
+    s' = s ++ "0123456789abcdef".slice(n, n + 1);
+}.s;
+
+/// Deterministic degree-11 polynomial sine (zero libm transcendental drift).
+local poly_sin(x_in: f64) -> f64 {
+    (pi, hp) = (3.14159265358979323846, 1.57079632679489661923);
+    x2 = loop {
+        initial .x = x_in;
+        while x > pi || x < 0.0 - pi;
+        x' = if x > pi { x - 6.28318530717958647692 } else { x + 6.28318530717958647692 };
+    }.x;
+    xf = if x2 > hp { pi - x2 } else if x2 < 0.0 - hp { 0.0 - pi - x2 } else { x2 };
+    sq = xf * xf;
+    p1 = 0.0000027557319223985893 + sq * (0.0 - 0.00000002505210838544172);
+    p3 = 0.008333333333333333 + sq * (0.0 - 0.0001984126984126984 + sq * p1);
+    xf * (1.0 + sq * (0.0 - 0.16666666666666666 + sq * p3))
+}
+
+local pcos(x: f64) -> f64 = poly_sin(x + 1.57079632679489661923);
+
+local mat4_mul(a: [f64], b: [f64]) -> [f64] = for idx in 0..<16 {
+    (r, c) = (idx / 4 * 4, idx mod 4);
+    gf(a, r) * gf(b, c)
+        + gf(a, r + 1) * gf(b, 4 + c)
+        + gf(a, r + 2) * gf(b, 8 + c)
+        + gf(a, r + 3) * gf(b, 12 + c)
+};
+
+local mat4_pt(m: [f64], p: Vec3) -> Vec3 = v3(
+    gf(m, 0) * p.x + gf(m, 1) * p.y + gf(m, 2) * p.z + gf(m, 3),
+    gf(m, 4) * p.x + gf(m, 5) * p.y + gf(m, 6) * p.z + gf(m, 7),
+    gf(m, 8) * p.x + gf(m, 9) * p.y + gf(m, 10) * p.z + gf(m, 11),
+);
+
+local mat4_model(xf: [f64]) -> [f64] {
+    (cx, snx, cy, sny) = (pcos(gf(xf, 3)), poly_sin(gf(xf, 3)), pcos(gf(xf, 4)), poly_sin(gf(xf, 4)));
+    (sx, sy, sz) = (gf(xf, 5), gf(xf, 6), gf(xf, 7));
+    [cy * sx, sny * snx * sy, sny * cx * sz, gf(xf, 0), 0.0, cx * sy, (0.0 - snx) * sz, gf(xf, 1)]
+        ++ [(0.0 - sny) * sx, cy * snx * sy, cy * cx * sz, gf(xf, 2), 0.0, 0.0, 0.0, 1.0]
+}
+
+local rot_nrm(n: Vec3, xf: [f64]) -> Vec3 {
+    (cx, snx, cy, sny) = (pcos(gf(xf, 3)), poly_sin(gf(xf, 3)), pcos(gf(xf, 4)), poly_sin(gf(xf, 4)));
+    (ny1, nz1) = (n.y * cx - n.z * snx, n.y * snx + n.z * cx);
+    vnorm(v3(n.x * cy + nz1 * sny, ny1, nz1 * cy - n.x * sny))
+}
+
+local mat4_look_at(eye: Vec3, tgt: Vec3) -> [f64] {
+    f = vnorm(v3(tgt.x - eye.x, tgt.y - eye.y, tgt.z - eye.z));
+    r = vnorm(vc(f, v3(0.0, 1.0, 0.0)));
+    u = vc(r, f);
+    [r.x, r.y, r.z, 0.0 - vdot(r, eye), u.x, u.y, u.z, 0.0 - vdot(u, eye)]
+        ++ [0.0 - f.x, 0.0 - f.y, 0.0 - f.z, vdot(f, eye), 0.0, 0.0, 0.0, 1.0]
+}
+
+local pv3(a: [f64], v: Vec3) -> [f64] = a.push(v.x).push(v.y).push(v.z);
+
+/// Builds a subdivided 80-triangle unit icosphere with smooth analytical normals.
+local build_ico(mat: [f64]) -> Mesh {
+    ph = (1.0 + sqrt(5.0)) * 0.5;
+    bx = [-1.0, 1.0, -1.0, 1.0, 0.0, 0.0, 0.0, 0.0, ph, ph, 0.0 - ph, 0.0 - ph];
+    by = [ph, ph, 0.0 - ph, 0.0 - ph, -1.0, 1.0, -1.0, 1.0, 0.0, 0.0, 0.0, 0.0];
+    bz = [0.0, 0.0, 0.0, 0.0, ph, ph, 0.0 - ph, 0.0 - ph, -1.0, 1.0, -1.0, 1.0];
+    fa = [0, 0, 0, 0, 0, 1, 5, 11, 10, 7, 3, 3, 3, 3, 3, 4, 2, 6, 8, 9];
+    fb = [11, 5, 1, 7, 10, 5, 11, 10, 7, 1, 9, 4, 2, 6, 8, 9, 4, 2, 6, 8];
+    fc = [5, 1, 7, 10, 11, 9, 4, 2, 6, 8, 4, 2, 6, 8, 9, 5, 11, 10, 7, 1];
+    r = loop f {
+        initial .ps = for _ in 0..<0 { 0.0 };
+        initial .ix = for _ in 0..<0 { 0 };
+        while f < 20;
+        (ia, ib, ic, bv) = (gi(fa, f), gi(fb, f), gi(fc, f), f * 6);
+        a = vnorm(v3(gf(bx, ia), gf(by, ia), gf(bz, ia)));
+        b = vnorm(v3(gf(bx, ib), gf(by, ib), gf(bz, ib)));
+        c = vnorm(v3(gf(bx, ic), gf(by, ic), gf(bz, ic)));
+        (ab, bc) = (vnorm(v3(a.x + b.x, a.y + b.y, a.z + b.z)), vnorm(v3(b.x + c.x, b.y + c.y, b.z + c.z)));
+        ca = vnorm(v3(c.x + a.x, c.y + a.y, c.z + a.z));
+        ps' = pv3(pv3(pv3(pv3(pv3(pv3(ps, a), b), c), ab), bc), ca);
+        ix' = ix
+            ++ [bv, bv + 3, bv + 5, bv + 3, bv + 1, bv + 4, bv + 5, bv + 4, bv + 2, bv + 3, bv + 4, bv + 5];
+    };
+    Mesh(pos: r.ps, nrm: r.ps, idx: r.ix, mat:)
+}
+
+/// Builds a 12-triangle unit cube with flat per-face normals.
+local build_cube(mat: [f64]) -> Mesh {
+    nf = [0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0];
+    tf = [1.0, 0.0, 1.0, 0.0, -1.0, 0.0, 1.0, 0.0, 0.0, -1.0, 1.0, 0.0]
+        ++ [0.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0, 1.0];
+    r = loop f {
+        initial .ps = for _ in 0..<0 { 0.0 };
+        initial .nm = for _ in 0..<0 { 0.0 };
+        initial .ix = for _ in 0..<0 { 0 };
+        while f < 6;
+        (n, bv) = (v3_at(nf, f), f * 4);
+        (cx, cy, cz) = (n.x * 0.5, n.y * 0.5, n.z * 0.5);
+        (hx, hz) = (gf(tf, bv) * 0.5, gf(tf, bv + 1) * 0.5);
+        (ky, kz) = (gf(tf, bv + 2) * 0.5, gf(tf, bv + 3) * 0.5);
+        (p0, p1) = (v3(cx - hx, cy - ky, cz - hz - kz), v3(cx + hx, cy - ky, cz + hz - kz));
+        (p2, p3) = (v3(cx + hx, cy + ky, cz + hz + kz), v3(cx - hx, cy + ky, cz - hz + kz));
+        ps' = pv3(pv3(pv3(pv3(ps, p0), p1), p2), p3);
+        nm' = pv3(pv3(pv3(pv3(nm, n), n), n), n);
+        ix' = ix ++ [bv, bv + 1, bv + 2, bv, bv + 2, bv + 3];
+    };
+    Mesh(pos: r.ps, nrm: r.nm, idx: r.ix, mat:)
+}
+
+local bbox_i(a: f64, b: f64, c: f64) -> (int, int) = (
+    clamp_i(floor(min_f(a, min_f(b, c))), 0, 127),
+    clamp_i(floor(max_f(a, max_f(b, c))), 0, 127),
+);
+
+/// Pass 1: Rasterizes one mesh into the 128x128 directional orthographic shadow map (`zb[16384..32768]`).
+local submit_shadow_mesh(st0: RState, me: Mesh, lvp: [f64], xf: [f64]) -> RState {
+    lmvp = mat4_mul(lvp, mat4_model(xf));
+    loop t {
+        initial .st = st0;
+        while t < me.idx.len / 3;
+        c0 = mat4_pt(lmvp, v3_at(me.pos, gi(me.idx, t * 3)));
+        c1 = mat4_pt(lmvp, v3_at(me.pos, gi(me.idx, t * 3 + 1)));
+        c2 = mat4_pt(lmvp, v3_at(me.pos, gi(me.idx, t * 3 + 2)));
+        (ax0, ay0) = ((c0.x * 0.5 + 0.5) * 128.0, (0.5 - c0.y * 0.5) * 128.0);
+        (ax1, ay1) = ((c1.x * 0.5 + 0.5) * 128.0, (0.5 - c1.y * 0.5) * 128.0);
+        (ax2, ay2) = ((c2.x * 0.5 + 0.5) * 128.0, (0.5 - c2.y * 0.5) * 128.0);
+        a_raw = edge_fn(ax0, ay0, ax2, ay2, ax1, ay1);
+        if a_raw > 1.0e-6 || a_raw < 0.0 - 1.0e-6 {
+            flip = a_raw < 0.0;
+            (bx1, by1, bz1, bx2, by2, bz2) = if flip { (ax1, ay1, c1.z, ax2, ay2, c2.z) } else {
+                (ax2, ay2, c2.z, ax1, ay1, c1.z)
+            };
+            inv_a = 1.0 / if flip { 0.0 - a_raw } else { a_raw };
+            (x0, x1) = bbox_i(ax0, bx1, bx2);
+            (y0, y1) = bbox_i(ay0, by1, by2);
+            (bw, bh) = (x1 - x0 + 1, y1 - y0 + 1);
+            if bw > 0 && bh > 0 {
+                res = loop k {
+                    initial .zb = st.zb;
+                    initial .sw = gi(st.bi, 65793);
+                    while k < bw * bh;
+                    (px, py) = (x0 + k mod bw, y0 + k / bw);
+                    (cx, cy) = (f64(px) + 0.5, f64(py) + 0.5);
+                    (e0, e1) = (edge_fn(bx1, by1, bx2, by2, cx, cy), edge_fn(bx2, by2, ax0, ay0, cx, cy));
+                    e2 = edge_fn(ax0, ay0, bx1, by1, cx, cy);
+                    (z, pi) = ((e0 * c0.z + e1 * bz1 + e2 * bz2) * inv_a, 16384 + py * 128 + px);
+                    if e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0 && z >= 0.0 && z <= 1.0 && z < gf(zb, pi) {
+                        zb' = zb.set(pi, z);
+                        sw' = sw + 1;
+                    };
+                };
+                st' = RState(fb: st.fb, zb: res.zb, tb: st.tb, bi: st.bi.set(65793, res.sw));
+            };
+        };
+    }.st
+}
+
+local write_vtx(tb: [f64], o: int, sx: f64, sy: f64, z: f64, iw: f64, wp: Vec3, wn: Vec3) -> [f64] {
+    t1 = tb.set(o, sx).set(o + 1, sy).set(o + 2, z).set(o + 3, iw);
+    t2 = t1.set(o + 4, wp.x * iw).set(o + 5, wp.y * iw).set(o + 6, wp.z * iw);
+    t2.set(o + 7, wn.x * iw).set(o + 8, wn.y * iw).set(o + 9, wn.z * iw)
+}
+
+local tile_reject(ax: f64, ay: f64, bx: f64, by: f64, tx0: f64, ty0: f64) -> bool {
+    (cx, cy) = (if by - ay < 0.0 { tx0 + 8.0 } else { tx0 }, if bx - ax > 0.0 { ty0 + 8.0 } else { ty0 });
+    edge_fn(ax, ay, bx, by, cx, cy) < 0.0
+}
+
+local bin_tri(st: RState, ti: int, tx0: int, tx1: int, ty0: int, ty1: int) -> RState {
+    (o, b, tw, th) = (ti * 38, st.tb, tx1 - tx0 + 1, ty1 - ty0 + 1);
+    (x0, y0, x1) = (gf(b, o), gf(b, o + 1), gf(b, o + 10));
+    (y1, x2, y2) = (gf(b, o + 11), gf(b, o + 20), gf(b, o + 21));
+    bi1 = loop k {
+        initial .bi = st.bi;
+        while k < tw * th;
+        (tx, ty) = (tx0 + k mod tw, ty0 + k / tw);
+        (fx, fy) = (f64(tx * 8), f64(ty * 8));
+        if !tile_reject(x1, y1, x2, y2, fx, fy)
+            && !tile_reject(x2, y2, x0, y0, fx, fy)
+            && !tile_reject(x0, y0, x1, y1, fx, fy) {
+            tid = ty * 16 + tx;
+            cnt = gi(bi, tid);
+            if cnt < 256 {
+                bi' = bi.set(256 + tid * 256 + cnt, ti).set(tid, cnt + 1).set(65796, gi(bi, 65796) + 1);
+            };
+        };
+    }.bi;
+    RState(fb: st.fb, zb: st.zb, tb: st.tb, bi: bi1)
+}
+
+/// Pass 2: Transforms, back-face culls, packs perspective attributes, and bins one triangle.
+local submit_tri(st: RState, me: Mesh, md: [f64], mvp: [f64], xf: [f64], t: int) -> RState {
+    (i0, i1, i2) = (gi(me.idx, t * 3), gi(me.idx, t * 3 + 1), gi(me.idx, t * 3 + 2));
+    (p0, p1, p2) = (v3_at(me.pos, i0), v3_at(me.pos, i1), v3_at(me.pos, i2));
+    cw0 = gf(mvp, 12) * p0.x + gf(mvp, 13) * p0.y + gf(mvp, 14) * p0.z + gf(mvp, 15);
+    cw1 = gf(mvp, 12) * p1.x + gf(mvp, 13) * p1.y + gf(mvp, 14) * p1.z + gf(mvp, 15);
+    cw2 = gf(mvp, 12) * p2.x + gf(mvp, 13) * p2.y + gf(mvp, 14) * p2.z + gf(mvp, 15);
+    if cw0 <= 0.1 || cw1 <= 0.1 || cw2 <= 0.1 {
+        return RState(fb: st.fb, zb: st.zb, tb: st.tb, bi: st.bi.set(65795, gi(st.bi, 65795) + 1));
+    };
+    (iw0, iw1, iw2) = (1.0 / cw0, 1.0 / cw1, 1.0 / cw2);
+    (cp0, cp1, cp2) = (mat4_pt(mvp, p0), mat4_pt(mvp, p1), mat4_pt(mvp, p2));
+    (sx0, sy0) = ((cp0.x * iw0 * 0.5 + 0.5) * 128.0, (0.5 - cp0.y * iw0 * 0.5) * 128.0);
+    (sx1, sy1) = ((cp1.x * iw1 * 0.5 + 0.5) * 128.0, (0.5 - cp1.y * iw1 * 0.5) * 128.0);
+    (sx2, sy2) = ((cp2.x * iw2 * 0.5 + 0.5) * 128.0, (0.5 - cp2.y * iw2 * 0.5) * 128.0);
+    area = edge_fn(sx0, sy0, sx2, sy2, sx1, sy1);
+    (min_x, max_x) = bbox_i(sx0, sx1, sx2);
+    (min_y, max_y) = bbox_i(sy0, sy1, sy2);
+    ti = gi(st.bi, 65792);
+    if area <= 1.0e-9 || min_x > max_x || min_y > max_y || ti >= 512 {
+        return RState(fb: st.fb, zb: st.zb, tb: st.tb, bi: st.bi.set(65795, gi(st.bi, 65795) + 1));
+    };
+    (z0, z1, z2, o) = (cp0.z * iw0, cp1.z * iw1, cp2.z * iw2, ti * 38);
+    tb1 = write_vtx(st.tb, o, sx0, sy0, z0, iw0, mat4_pt(md, p0), rot_nrm(v3_at(me.nrm, i0), xf));
+    tb2 = write_vtx(tb1, o + 10, sx2, sy2, z2, iw2, mat4_pt(md, p2), rot_nrm(v3_at(me.nrm, i2), xf));
+    tb3 = write_vtx(tb2, o + 20, sx1, sy1, z1, iw1, mat4_pt(md, p1), rot_nrm(v3_at(me.nrm, i1), xf));
+    m = me.mat;
+    tb4 = tb3.set(o + 30, 1.0 / area).set(o + 31, min_f(z0, min_f(z1, z2))).set(o + 32, gf(m, 0));
+    tb5 = tb4.set(o + 33, gf(m, 1)).set(o + 34, gf(m, 2)).set(o + 35, gf(m, 3)).set(o + 36, gf(m, 4));
+    bi1 = st.bi.set(65792, ti + 1).set(65794, gi(st.bi, 65794) + 1);
+    bin_tri(RState(fb: st.fb, zb: st.zb, tb: tb5, bi: bi1), ti, min_x / 8, max_x / 8, min_y / 8, max_y / 8)
+}
+
+/// 2x2 PCF shadow visibility lookup with slope-scaled depth bias from `zb[16384..32768]`.
+local pcf_shadow(zb: [f64], lvp: [f64], wp: Vec3, ndotl: f64) -> f64 {
+    ls = mat4_pt(lvp, wp);
+    (sx, sy) = ((ls.x * 0.5 + 0.5) * 128.0 - 0.5, (0.5 - ls.y * 0.5) * 128.0 - 0.5);
+    if sx < 0.0 || sx >= 127.0 || sy < 0.0 || sy >= 127.0 || ls.z <= 0.0 || ls.z >= 1.0 {
+        return 1.0;
+    };
+    (ix, iy) = (clamp_i(floor(sx), 0, 126), clamp_i(floor(sy), 0, 126));
+    zr = ls.z - max_f(0.004, 0.015 * (1.0 - ndotl));
+    r0 = 16384 + iy * 128 + ix;
+    s0 = if zr <= gf(zb, r0) { 1.0 } else { 0.0 } + if zr <= gf(zb, r0 + 1) { 1.0 } else { 0.0 };
+    s1 = if zr <= gf(zb, r0 + 128) { 1.0 } else { 0.0 } + if zr <= gf(zb, r0 + 129) { 1.0 } else { 0.0 };
+    (s0 + s1) * 0.25
+}
+
+local aces_u8(x: f64) -> int {
+    xc = max_f(x, 0.0);
+    t = clamp_f(xc * (2.51 * xc + 0.03) / (xc * (2.43 * xc + 0.59) + 0.14), 0.0, 1.0);
+    clamp_i(floor(sqrt(t) * 255.0 + 0.5), 0, 255)
+}
+
+/// Cook-Torrance GGX specular + Lambertian diffuse PBR shader with 2x2 PCF shadows and ACES tone map.
+local shade_pbr(zb: [f64], lt: Light, wp: Vec3, wn: Vec3, b: [f64], o: int) -> (int, int) {
+    (ar, ag, ab, met, rgh) = (gf(b, o + 32), gf(b, o + 33), gf(b, o + 34), gf(b, o + 35), gf(b, o + 36));
+    (n, v) = (vnorm(wn), vnorm(v3(lt.cam.x - wp.x, lt.cam.y - wp.y, lt.cam.z - wp.z)));
+    h = vnorm(v3(v.x + lt.dir.x, v.y + lt.dir.y, v.z + lt.dir.z));
+    (ndotv, ndotl) = (max_f(vdot(n, v), 1.0e-4), max_f(vdot(n, lt.dir), 0.0));
+    (ndoth, hdotv) = (max_f(vdot(n, h), 0.0), clamp_f(vdot(h, v), 0.0, 1.0));
+    (a2, k, om) = (rgh * rgh * (rgh * rgh), (rgh + 1.0) * (rgh + 1.0) * 0.125, 1.0 - hdotv);
+    (dn, f5) = (ndoth * ndoth * (a2 - 1.0) + 1.0, om * om * (om * om) * om);
+    d_ggx = a2 / (3.14159265358979323846 * dn * dn + 1.0e-9);
+    g_sm = ndotv / (ndotv * (1.0 - k) + k) * (ndotl / (ndotl * (1.0 - k) + k));
+    fx = 0.04 + (ar - 0.04) * met + (1.0 - (0.04 + (ar - 0.04) * met)) * f5;
+    fy = 0.04 + (ag - 0.04) * met + (1.0 - (0.04 + (ag - 0.04) * met)) * f5;
+    fz = 0.04 + (ab - 0.04) * met + (1.0 - (0.04 + (ab - 0.04) * met)) * f5;
+    spec_s = d_ggx * g_sm / (4.0 * ndotv * ndotl + 1.0e-6);
+    vis = if ndotl > 0.0 { pcf_shadow(zb, lt.lvp, wp, ndotl) } else { 0.0 };
+    (lit, ip) = (ndotl * vis, 0.31830988618379067154 * (1.0 - met));
+    amb = 0.10 + 0.10 * clamp_f(n.y * 0.5 + 0.5, 0.0, 1.0);
+    fill = max_f(vdot(n, v3(-0.55, 0.45, -0.70)), 0.0) * 0.22;
+    cr = ((1.0 - fx) * ar * ip + fx * spec_s) * 2.85 * lit + ar * (amb + fill * 0.72);
+    cg = ((1.0 - fy) * ag * ip + fy * spec_s) * 2.75 * lit + ag * (amb + fill * 0.86);
+    cb = ((1.0 - fz) * ab * ip + fz * spec_s) * 2.55 * lit + ab * (amb + fill * 1.12);
+    (aces_u8(cr) * 65536 + aces_u8(cg) * 256 + aces_u8(cb), if ndotl > 0.0 && vis < 1.0 { 1 } else { 0 })
+}
+
+local interp3(b: [f64], o: int, w0: f64, w1: f64, w2: f64, iw: f64) -> Vec3 = v3(
+    (w0 * gf(b, o) + w1 * gf(b, o + 10) + w2 * gf(b, o + 20)) * iw,
+    (w0 * gf(b, o + 1) + w1 * gf(b, o + 11) + w2 * gf(b, o + 21)) * iw,
+    (w0 * gf(b, o + 2) + w1 * gf(b, o + 12) + w2 * gf(b, o + 22)) * iw,
+);
+
+/// Pass 3: Rasterizes one binned triangle over an 8x8 tile with Hi-Z rejection and perspective PBR.
+local rast_tile_tri(st: RState, lt: Light, ti: int, tid: int, px0: int, py0: int) -> RState {
+    (o, b) = (ti * 38, st.tb);
+    if gf(b, o + 31) > gf(st.zb, 32768 + tid) {
+        return RState(fb: st.fb, zb: st.zb, tb: st.tb, bi: st.bi.set(65797, gi(st.bi, 65797) + 1));
+    };
+    (x0, y0, x1) = (gf(b, o), gf(b, o + 1), gf(b, o + 10));
+    (y1, x2, y2, inv_a) = (gf(b, o + 11), gf(b, o + 20), gf(b, o + 21), gf(b, o + 30));
+    res = loop p {
+        initial .fb = st.fb;
+        initial .zb = st.zb;
+        initial .st3 = (gi(st.bi, 65798), gi(st.bi, 65799), gi(st.bi, 65800), false);
+        while p < 64;
+        (pt, dp, sp, wr) = st3;
+        (px, py) = (px0 + p mod 8, py0 + p / 8);
+        (cx, cy) = (f64(px) + 0.5, f64(py) + 0.5);
+        (e0, e1) = (edge_fn(x1, y1, x2, y2, cx, cy), edge_fn(x2, y2, x0, y0, cx, cy));
+        e2 = edge_fn(x0, y0, x1, y1, cx, cy);
+        if e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0 {
+            (w0, w1, w2) = (e0 * inv_a, e1 * inv_a, e2 * inv_a);
+            (z, pix) = (w0 * gf(b, o + 2) + w1 * gf(b, o + 12) + w2 * gf(b, o + 22), py * 128 + px);
+            if z >= 0.0 && z <= 1.0 && z < gf(zb, pix) {
+                iw = 1.0 / (w0 * gf(b, o + 3) + w1 * gf(b, o + 13) + w2 * gf(b, o + 23));
+                (wp, wn) = (interp3(b, o + 4, w0, w1, w2, iw), interp3(b, o + 7, w0, w1, w2, iw));
+                (rgb, sf) = shade_pbr(zb, lt, wp, wn, b, o);
+                zb' = zb.set(pix, z);
+                fb' = fb.set(pix, rgb);
+                st3' = (pt + 1, dp + 1, sp + sf, true);
+            } else {
+                st3' = (pt + 1, dp, sp, wr);
+            };
+        } else {
+            st3' = (pt + 1, dp, sp, wr);
+        };
+    };
+    (pt1, dp1, sp1, wr1) = res.st3;
+    zb1 = if wr1 {
+        mz = loop p {
+            initial .m = 0.0;
+            while p < 64;
+            m' = max_f(m, gf(res.zb, (py0 + p / 8) * 128 + px0 + p mod 8));
+        }.m;
+        res.zb.set(32768 + tid, mz)
+    } else { res.zb };
+    RState(fb: res.fb, zb: zb1, tb: st.tb, bi: st.bi.set(65798, pt1).set(65799, dp1).set(65800, sp1))
+}
+
+local clear_or_hash(st: RState, do_hash: bool) -> RState = if do_hash {
+    (fh, fl, dh, dl) = loop i {
+        initial .h = (gi(st.bi, 65801), gi(st.bi, 65802), gi(st.bi, 65803), gi(st.bi, 65804));
+        while i < 16384;
+        (fhi, flo, dhi, dlo) = h;
+        (f1, f2) = fnv_u24(fhi, flo, gi(st.fb, i));
+        (d1, d2) = fnv_u24(dhi, dlo, clamp_i(floor(gf(st.zb, i) * 16777215.0 + 0.5), 0, 16777215));
+        h' = (f1, f2, d1, d2);
+    }.h;
+    bi1 = st.bi.set(65801, fh).set(65802, fl).set(65803, dh).set(65804, dl);
+    RState(fb: st.fb, zb: st.zb, tb: st.tb, bi: bi1)
+} else {
+    clr = loop i {
+        initial .fb = st.fb;
+        initial .zb = st.zb;
+        initial .bi = st.bi.set(65792, 0);
+        while i < 16384;
+        y = i / 128;
+        fb' = fb.set(i, (12 + y * 16 / 128) * 65536 + (18 + y * 22 / 128) * 256 + (32 + y * 36 / 128));
+        z1 = zb.set(i, 1.0).set(16384 + i, 1.0);
+        zb' = if i < 256 { z1.set(32768 + i, 1.0) } else { z1 };
+        bi' = if i < 256 { bi.set(i, 0) } else { bi };
+    };
+    RState(fb: clr.fb, zb: clr.zb, tb: st.tb, bi: clr.bi)
+};
+
+local run_frame(st0: RState, ms: [Mesh], proj: [f64], lvp: [f64], ldir: Vec3, f: int, frames: int) -> RState {
+    ang = 6.28318530717958647692 * (f64(f) / f64(frames));
+    cam = v3(3.75 * pcos(ang), 1.48 + 0.28 * poly_sin(ang * 2.0), 3.75 * poly_sin(ang));
+    vp = mat4_mul(proj, mat4_look_at(cam, v3(0.0, 0.15, 0.0)));
+    (a1, a2, a3) = (ang + 0.55, ang + 2.6443951023931953, ang + 4.7387902047863905);
+    (y1, y2, y3) = (
+        0.32 + 0.22 * poly_sin(a1 * 2.0),
+        0.22 + 0.18 * pcos(a2 * 2.0),
+        0.48 - 0.16 * poly_sin(a3),
+    );
+    xfs = [
+        [0.0, 0.42, 0.0, 0.30 * poly_sin(ang), ang * 1.25, 0.78, 0.78, 0.78],
+        [1.48 * pcos(a1), y1, 1.48 * poly_sin(a1), a1 * 0.7, a1 * 1.3, 0.54, 0.54, 0.54],
+        [1.56 * pcos(a2), y2, 1.56 * poly_sin(a2), a2 * 0.85, 0.0 - a2 * 1.1, 0.48, 0.48, 0.48],
+        [1.38 * pcos(a3), y3, 1.38 * poly_sin(a3), 0.0 - a3 * 0.6, a3 * 1.5, 0.44, 0.44, 0.44],
+        [0.0, 0.0 - 0.82, 0.0, 0.0, 0.25, 3.8, 0.24, 3.8],
+        [0.0 - 2.15 * pcos(ang), 0.38, 0.0 - 2.15 * poly_sin(ang), 0.0, ang, 0.26, 2.2, 3.6],
+    ];
+    s1 = loop i {
+        initial .st = clear_or_hash(st0, false);
+        while i < 6;
+        (me, xf) = (ms[i] else #outOfBounds -> @sentinel Mesh(), xfs[i] else #outOfBounds -> @sentinel []);
+        (md, sh) = (mat4_model(xf), submit_shadow_mesh(st, me, lvp, xf));
+        mvp = mat4_mul(vp, md);
+        st' = loop t {
+            initial .cs = sh;
+            while t < me.idx.len / 3;
+            cs' = submit_tri(cs, me, md, mvp, xf, t);
+        }.cs;
+    }.st;
+    lt = Light(lvp:, dir: ldir, cam:);
+    s2 = loop tid {
+        initial .st = s1;
+        while tid < 256;
+        (cnt, px0, py0) = (gi(st.bi, tid), tid mod 16 * 8, tid / 16 * 8);
+        st' = loop k {
+            initial .cur = st;
+            while k < cnt;
+            cur' = rast_tile_tri(cur, lt, gi(cur.bi, 256 + tid * 256 + k), tid, px0, py0);
+        }.cur;
+    }.st;
+    clear_or_hash(s2, true)
+}
+
+/// CLI entrypoint for the shadow-mapped tiled 3D PBR rasterizer benchmark.
+main(m: MainArgs) -> int {
+    scale = if m.args.len > 1 {
+        bs = m.args[1].bytes();
+        r = loop i {
+            initial .acc = 0;
+            initial .ok = bs.len > 0;
+            while i < bs.len && ok;
+            d = bs[i] - 48;
+            ok' = d >= 0 && d <= 9 && acc <= 1000000;
+            acc' = if d >= 0 && d <= 9 { acc * 10 + d } else { acc };
+        };
+        if r.ok && r.acc > 0 && r.acc <= 1000000 { r.acc } else { 1 }
+    } else { 1 };
+    (frames, pf, lpos) = (scale * 2, 1.0 / 0.62, v3(3.2, 5.4, 2.8));
+    ms = [
+        build_ico([0.95, 0.76, 0.34, 0.90, 0.22]),
+        build_cube([0.18, 0.44, 0.88, 0.05, 0.24]),
+        build_cube([0.88, 0.38, 0.24, 0.85, 0.34]),
+        build_cube([0.16, 0.72, 0.42, 0.12, 0.28]),
+        build_cube([0.62, 0.60, 0.56, 0.02, 0.78]),
+        build_cube([0.36, 0.40, 0.48, 0.25, 0.52]),
+    ];
+    proj = [pf, 0.0, 0.0, 0.0, 0.0, pf, 0.0, 0.0]
+        ++ [0.0, 0.0, (0.0 - 24.0) / 23.75, (0.0 - 6.0) / 23.75, 0.0, 0.0, 0.0 - 1.0, 0.0];
+    lortho = [1.0 / 3.4, 0.0, 0.0, 0.0, 0.0, 1.0 / 3.4, 0.0, 0.0]
+        ++ [0.0, 0.0, (0.0 - 1.0) / 11.5, (0.0 - 0.5) / 11.5, 0.0, 0.0, 0.0, 1.0];
+    lvp = mat4_mul(lortho, mat4_look_at(lpos, v3(0.0, 0.0, 0.0)));
+    (fb0, zb0, tb0) = (for _ in 0..<16384 { 0 }, for _ in 0..<33024 { 1.0 }, for _ in 0..<19456 { 0.0 });
+    bi0 = for _ in 0..<65801 { 0 } ++ [3421674724, 2216829733, 3421674724, 2216829733];
+    fin = loop f {
+        initial .st = RState(fb: fb0, zb: zb0, tb: tb0, bi: bi0);
+        while f < frames;
+        st' = run_frame(st, ms, proj, lvp, vnorm(lpos), f, frames);
+    }.st;
+    b = fin.bi;
+    m.stdout <- "render_raster_pbr_shadow scale=${scale} width=128 height=128 shadow=128x128 tile=8x8"
+        ++ " frames=${frames} tris=140\n"
+        ++ "stats shadow_writes=${gi(b, 65793)} visible_tris=${gi(b, 65794)} culled_tris=${gi(b, 65795)}"
+        ++ " binned_entries=${gi(b, 65796)} hiz_culled=${gi(b, 65797)} pixels_tested=${gi(b, 65798)}"
+        ++ " depth_pass=${gi(b, 65799)} shadowed_px=${gi(b, 65800)}\n"
+        ++ "checksum fb_fnv64=${u32_hex(gi(b, 65801))}${u32_hex(gi(b, 65802))}"
+        ++ " depth_fnv64=${u32_hex(gi(b, 65803))}${u32_hex(gi(b, 65804))}\n";
+    0
+}
