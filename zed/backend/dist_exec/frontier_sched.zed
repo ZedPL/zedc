@@ -33,6 +33,8 @@ struct WaveSchedule {
     local _tag: #waveSchedule = #waveSchedule,
     ordered_task_indices: [int],
     wave_offsets: [int],
+    wave_epochs: [int],
+    wave_iters: [int],
     wave_ranks: [int],
     barriers: [WaveBarrier],
     max_rank: int,
@@ -92,12 +94,25 @@ local fs_radix_pass(order: [int], ranks: [int], shift: int[0..=24]) -> [int] {
     }.out
 }
 
-// Stable O(V) LSD radix sort of task indices `0..n` by `ranks` (`0..=16,777,215`).
-local fs_sort_indices_by_rank(ranks: [int], max_rank: int) -> [int] {
+local fs_sort_by_key(order: [int], keys: [int], max_key: int) -> [int] {
+    o1 = fs_radix_pass(order, keys, 0);
+    o2 = if max_key >= 256 then fs_radix_pass(o1, keys, 8) else o1;
+    if max_key >= 65536 then fs_radix_pass(o2, keys, 16) else o2
+}
+
+// Stable O(V) LSD radix sort of task indices `0..n` by lexicographic `(epoch, loop_iter, rank)`.
+local fs_sort_indices_by_tuple(
+    epochs: [int],
+    iters: [int],
+    ranks: [int],
+    max_ep: int,
+    max_it: int,
+    max_r: int,
+) -> [int] {
     o0 = fs_iota(ranks.len);
-    o1 = fs_radix_pass(o0, ranks, 0);
-    o2 = if max_rank >= 256 then fs_radix_pass(o1, ranks, 8) else o1;
-    if max_rank >= 65536 then fs_radix_pass(o2, ranks, 16) else o2
+    o1 = fs_sort_by_key(o0, ranks, max_r);
+    o2 = fs_sort_by_key(o1, iters, max_it);
+    fs_sort_by_key(o2, epochs, max_ep)
 }
 
 local fs_device_count_valid(d: int) -> bool = d is int[1, 2, 4, 8];
@@ -113,15 +128,72 @@ local fs_check_edges(tasks: [WaveTask], edge_srcs: [int], edge_dsts: [int]) -> i
         err' = if u < 0 || u >= n || v < 0 || v >= n || u == v { 2 } else {
             tu = tasks[u];
             tv = tasks[v];
-            frontier_ok = tv.epoch > tu.epoch || tv.epoch == tu.epoch && tv.loop_iter >= tu.loop_iter;
-            if tv.rank > tu.rank && frontier_ok then 0 else 3
+            lex_ok = tv.epoch > tu.epoch
+                || tv.epoch == tu.epoch && tv.loop_iter > tu.loop_iter
+                || tv.epoch == tu.epoch && tv.loop_iter == tu.loop_iter && tv.rank > tu.rank;
+            if lex_ok then 0 else 3
         };
         e' = e + 1;
     }.err
 }
 
-/// Validates `TraceOrderCert` monotonicity across all edges, coalesces equal-rank antichain tasks via O(V +
-/// E) LSD radix sort, and emits minimal cross-device barriers.
+local fs_group_waves(
+    ordered: [int],
+    epochs: [int],
+    iters: [int],
+    ranks: [int],
+    max_rank: int,
+    num_devices: int,
+) -> WaveSchedule {
+    n = ordered.len;
+    dev_mask = if num_devices == 1 then 1 else if num_devices == 2 then 3 else if num_devices
+        == 4 then 15 else 255;
+    first_idx = fs_get(ordered, 0, 0);
+    first_ep = fs_get(epochs, first_idx, 0);
+    first_it = fs_get(iters, first_idx, 0);
+    first_rank = fs_get(ranks, first_idx, 0);
+    grouped = loop {
+        initial i = 1;
+        initial cur_ep = first_ep;
+        initial cur_it = first_it;
+        initial cur_rank = first_rank;
+        initial .offs: [int] = [0];
+        initial .weps: [int] = [first_ep];
+        initial .wits: [int] = [first_it];
+        initial .wranks: [int] = [first_rank];
+        initial .bars = fs_empty_barriers();
+        while i < n;
+        idx = fs_get(ordered, i, 0);
+        ep = fs_get(epochs, idx, 0);
+        it = fs_get(iters, idx, 0);
+        rk = fs_get(ranks, idx, 0);
+        new_wave = ep != cur_ep || it != cur_it || rk != cur_rank;
+        offs' = if new_wave then offs.push(i) else offs;
+        weps' = if new_wave then weps.push(ep) else weps;
+        wits' = if new_wave then wits.push(it) else wits;
+        wranks' = if new_wave then wranks.push(rk) else wranks;
+        bars' = if new_wave then bars.push(
+            WaveBarrier(from_rank: cur_rank, to_rank: rk, epoch: ep, loop_iter: it, device_mask: dev_mask),
+        ) else bars;
+        cur_ep' = ep;
+        cur_it' = it;
+        cur_rank' = rk;
+        i' = i + 1;
+    };
+    WaveSchedule(
+        ordered_task_indices: ordered,
+        wave_offsets: grouped.offs.push(n),
+        wave_epochs: grouped.weps,
+        wave_iters: grouped.wits,
+        wave_ranks: grouped.wranks,
+        barriers: grouped.bars,
+        max_rank:,
+        num_devices:,
+    )
+}
+
+/// Validates `TraceOrderCert` lexicographic `(epoch, loop_iter, rank)` monotonicity across all edges,
+/// partitions waves by exact `(epoch, loop_iter, rank)` via O(V + E) LSD radix sort, and emits barriers.
 sched_build_wave_schedule(
     tasks: [WaveTask],
     edge_srcs: [int],
@@ -134,6 +206,8 @@ sched_build_wave_schedule(
     vchk = loop {
         initial i = 0;
         initial .err = 0;
+        initial .max_ep = 0;
+        initial .max_it = 0;
         initial .max_r = 0;
         initial .ranks: [int] = [];
         initial .epochs: [int] = [];
@@ -141,10 +215,14 @@ sched_build_wave_schedule(
         while i < n && i < tasks.len && err == 0;
         t = tasks[i];
         next_err = if !t.cert_verified then 1 else if t.epoch < 0
+            || t.epoch > 16777215
             || t.loop_iter < 0
+            || t.loop_iter > 16777215
             || t.rank < 0
             || t.rank > 16777215 then 2 else 0;
         err' = next_err;
+        max_ep' = if next_err == 0 && t.epoch > max_ep then t.epoch else max_ep;
+        max_it' = if next_err == 0 && t.loop_iter > max_it then t.loop_iter else max_it;
         max_r' = if next_err == 0 && t.rank > max_r then t.rank else max_r;
         ranks' = ranks.push(t.rank);
         epochs' = epochs.push(t.epoch);
@@ -154,43 +232,15 @@ sched_build_wave_schedule(
     if vchk.err == 1 { #unverifiedBarrier } else if vchk.err == 2 { #invalidTaskGraph } else {
         e_err = fs_check_edges(tasks, edge_srcs, edge_dsts);
         if e_err == 2 { #invalidTaskGraph } else if e_err == 3 { #frontierRegression } else {
-            ordered = fs_sort_indices_by_rank(vchk.ranks, vchk.max_r);
-            dev_mask = if num_devices == 1 then 1 else if num_devices == 2 then 3 else if num_devices
-                == 4 then 15 else 255;
-            first_idx = fs_get(ordered, 0, 0);
-            first_rank = fs_get(vchk.ranks, first_idx, 0);
-            grouped = loop {
-                initial i = 1;
-                initial cur_rank = first_rank;
-                initial .offs: [int] = [0];
-                initial .wranks: [int] = [first_rank];
-                initial .bars = fs_empty_barriers();
-                while i < n;
-                idx = fs_get(ordered, i, 0);
-                rk = fs_get(vchk.ranks, idx, 0);
-                new_wave = rk != cur_rank;
-                offs' = if new_wave then offs.push(i) else offs;
-                wranks' = if new_wave then wranks.push(rk) else wranks;
-                bars' = if new_wave then bars.push(
-                    WaveBarrier(
-                        from_rank: cur_rank,
-                        to_rank: rk,
-                        epoch: fs_get(vchk.epochs, idx, 0),
-                        loop_iter: fs_get(vchk.iters, idx, 0),
-                        device_mask: dev_mask,
-                    ),
-                ) else bars;
-                cur_rank' = rk;
-                i' = i + 1;
-            };
-            WaveSchedule(
-                ordered_task_indices: ordered,
-                wave_offsets: grouped.offs.push(n),
-                wave_ranks: grouped.wranks,
-                barriers: grouped.bars,
-                max_rank: vchk.max_r,
-                num_devices:,
-            )
+            ordered = fs_sort_indices_by_tuple(
+                vchk.epochs,
+                vchk.iters,
+                vchk.ranks,
+                vchk.max_ep,
+                vchk.max_it,
+                vchk.max_r,
+            );
+            fs_group_waves(ordered, vchk.epochs, vchk.iters, vchk.ranks, vchk.max_r, num_devices)
         }
     }
 };

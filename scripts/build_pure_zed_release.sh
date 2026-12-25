@@ -4,16 +4,16 @@
 # full pure-Zed test runner (native + riscv64 QEMU), and WASI builder.
 #
 # Usage:
-#   scripts/build_pure_zed_release.sh bootstrap [--bootstrap-tag <tag>] [--out <path>]
+#   scripts/build_pure_zed_release.sh bootstrap [--bootstrap-tag <tag>] [--bootstrap-sha256 <hex>] [--allow-latest] [--out <path>]
 #   scripts/build_pure_zed_release.sh build-native --target <id> --tag <tag> [options]
 #   scripts/build_pure_zed_release.sh test-suite --bin-dir <dir> [--runner <cmd>] [--ext <.exe>]
-#   scripts/build_pure_zed_release.sh build-wasi --tag <tag> [--bootstrap-bin <path>] [--out-dir <dir>]
+#   scripts/build_pure_zed_release.sh build-wasi --tag <tag> [--bootstrap-bin <path>] [--bootstrap-tag <tag>] [--bootstrap-sha256 <hex>] [--allow-latest] [--out-dir <dir>]
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BOOT_MAIN="$REPO_ROOT/zed/selfhost/zedc_full/boot_main.zed"
 RT_SHIM="$REPO_ROOT/zed/selfhost/stage1_driver/rt_shim.c"
-DEFAULT_FALLBACK_TAG="v0.9.0"
+DEFAULT_BOOTSTRAP_TAG="v0.9.0"
 
 die() {
   echo "error: $*" >&2
@@ -29,6 +29,61 @@ sha256_file() {
   else
     die "neither sha256sum nor shasum found on PATH"
   fi
+}
+
+is_valid_sha256_hex() {
+  case "$1" in
+    [0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F][0-9a-fA-F])
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
+# Pinned per-host SHA-256 table for sealed bootstrap release tags.
+# Verified against official GitHub Release `SHA256SUMS.txt` assets.
+pinned_bootstrap_sha256() {
+  local tag="$1"
+  local host_tgt="$2"
+  case "${tag}:${host_tgt}" in
+    v0.9.0:x86_64-linux)   echo "c6e2fe4a0c2be3b0300652653b7dd4cb5a8204857aef3591bbd20670b2797164" ;;
+    v0.9.0:aarch64-linux)  echo "6126c2371925511dcabc5aa10b7e30d248017a6a97815222ff7037327ede14de" ;;
+    v0.9.0:x86_64-macos)   echo "1d33270c222d18fc2340db6d6f6404ecfa3918b310fc1a54672ae37cfcce2e2e" ;;
+    v0.9.0:aarch64-macos)  echo "8f733aa7fa909dacd48fea2ca631bce135a4cca8805e644078a8f6f5359ba79e" ;;
+    v0.9.0:x86_64-windows) echo "8144b2efd0c16fa5360e3d2812abcac6e8a7d7068e2e8a2342e0b84857dbf81a" ;;
+    v0.9.0:aarch64-windows) echo "b0cceb77ff777d8d91c76551953b4c2870e1f431364be9dd9322e8dc90a22dd0" ;;
+    *) return 1 ;;
+  esac
+}
+
+verify_sha256_file() {
+  local file_path="$1"
+  local expected="$2"
+  local actual expected_lc actual_lc
+  actual="$(sha256_file "$file_path")"
+  expected_lc="$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]')"
+  actual_lc="$(printf '%s' "$actual" | tr '[:upper:]' '[:lower:]')"
+  if [ "$actual_lc" != "$expected_lc" ]; then
+    echo "error: SHA-256 mismatch for ${file_path}: expected ${expected_lc}, got ${actual_lc}" >&2
+    return 1
+  fi
+  return 0
+}
+
+fetch_release_sha256() {
+  local sums_url="$1"
+  local host_asset="$2"
+  shift 2
+  local sums_content hash
+  sums_content="$(curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 5 "$@" "$sums_url")" \
+    || die "failed to download SHA256SUMS.txt from ${sums_url}; pass --bootstrap-sha256 <hex> to verify explicitly"
+  hash="$(printf '%s\n' "$sums_content" | awk -v asset="$host_asset" '$2 == asset || $2 == ("*" asset) { print $1; exit }')"
+  if [ -z "$hash" ] || ! is_valid_sha256_hex "$hash"; then
+    die "no valid SHA-256 entry for ${host_asset} in ${sums_url}; pass --bootstrap-sha256 <hex>"
+  fi
+  echo "$hash"
 }
 
 detect_host_target_id() {
@@ -98,24 +153,45 @@ pick_c_compiler() {
 download_bootstrap_binary() {
   local bootstrap_tag="${1:-}"
   local out_path="${2:-}"
-  local host_tgt host_asset url fallback_url
+  local allow_latest="${3:-0}"
+  local explicit_sha256="${4:-${ZED_BOOTSTRAP_SHA256:-}}"
+  local host_tgt host_asset effective_tag cache_tag url sums_url expected_sha256 tmp_path
+
+  if [ -n "$bootstrap_tag" ] && [ "$allow_latest" -eq 1 ]; then
+    die "--allow-latest cannot be combined with --bootstrap-tag (${bootstrap_tag})"
+  fi
+  if [ -n "$explicit_sha256" ] && ! is_valid_sha256_hex "$explicit_sha256"; then
+    die "invalid --bootstrap-sha256 value (expected 64 hex chars): $explicit_sha256"
+  fi
+
   host_tgt="$(detect_host_target_id)"
   host_asset="$(artifact_name_for_target "$host_tgt")"
+
+  if [ "$allow_latest" -eq 1 ]; then
+    effective_tag=""
+    cache_tag="latest"
+  else
+    effective_tag="${bootstrap_tag:-$DEFAULT_BOOTSTRAP_TAG}"
+    cache_tag="$effective_tag"
+  fi
+
   if [ -z "$out_path" ]; then
-    out_path="$REPO_ROOT/dist/bootstrap/${host_asset}"
+    out_path="$REPO_ROOT/dist/bootstrap/${cache_tag}-${host_asset}"
   fi
   mkdir -p "$(dirname "$out_path")"
 
   if [ -n "${ZED_BOOTSTRAP_BIN:-}" ] && [ -f "$ZED_BOOTSTRAP_BIN" ]; then
     echo "==> Using pre-supplied bootstrap zedc: $ZED_BOOTSTRAP_BIN" >&2
-    cp "$ZED_BOOTSTRAP_BIN" "$out_path"
+    tmp_path="${out_path}.tmp.$$"
+    cp "$ZED_BOOTSTRAP_BIN" "$tmp_path"
+    if [ -n "$explicit_sha256" ]; then
+      if ! verify_sha256_file "$tmp_path" "$explicit_sha256"; then
+        rm -f "$tmp_path"
+        die "pre-supplied bootstrap binary failed SHA-256 verification"
+      fi
+    fi
+    mv -f "$tmp_path" "$out_path"
     if ! is_windows_target "$host_tgt"; then chmod +x "$out_path"; fi
-    echo "$out_path"
-    return 0
-  fi
-
-  if [ -x "$out_path" ] && "$out_path" --version >/dev/null 2>&1; then
-    echo "==> Reusing cached bootstrap zedc: $out_path" >&2
     echo "$out_path"
     return 0
   fi
@@ -126,28 +202,87 @@ download_bootstrap_binary() {
     auth_hdr=(-H "Authorization: Bearer ${tok}")
   fi
 
-  if [ -n "$bootstrap_tag" ]; then
-    url="https://github.com/ZedPL/zedc/releases/download/${bootstrap_tag}/${host_asset}"
-    echo "==> Downloading bootstrap zedc (${bootstrap_tag}): $url" >&2
-    curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 5 \
-      "${auth_hdr[@]}" -o "$out_path" "$url"
+  if [ -n "$effective_tag" ]; then
+    url="https://github.com/ZedPL/zedc/releases/download/${effective_tag}/${host_asset}"
+    sums_url="https://github.com/ZedPL/zedc/releases/download/${effective_tag}/SHA256SUMS.txt"
   else
     url="https://github.com/ZedPL/zedc/releases/latest/download/${host_asset}"
-    fallback_url="https://github.com/ZedPL/zedc/releases/download/${DEFAULT_FALLBACK_TAG}/${host_asset}"
-    echo "==> Downloading latest bootstrap zedc: $url" >&2
-    if ! curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 5 \
-      "${auth_hdr[@]}" -o "$out_path" "$url"; then
-      echo "==> Latest release asset unavailable; falling back to ${DEFAULT_FALLBACK_TAG}: $fallback_url" >&2
-      curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 5 \
-        "${auth_hdr[@]}" -o "$out_path" "$fallback_url"
-    fi
+    sums_url="https://github.com/ZedPL/zedc/releases/latest/download/SHA256SUMS.txt"
   fi
 
+  if [ -n "$explicit_sha256" ]; then
+    expected_sha256="$explicit_sha256"
+  elif [ -n "$effective_tag" ] && expected_sha256="$(pinned_bootstrap_sha256 "$effective_tag" "$host_tgt")"; then
+    :
+  else
+    expected_sha256="$(fetch_release_sha256 "$sums_url" "$host_asset" "${auth_hdr[@]}")"
+  fi
+
+  if [ -f "$out_path" ]; then
+    if verify_sha256_file "$out_path" "$expected_sha256"; then
+      if ! is_windows_target "$host_tgt"; then chmod +x "$out_path"; fi
+      if "$out_path" --version >/dev/null 2>&1; then
+        echo "==> Reusing SHA-256 verified cached bootstrap zedc (${cache_tag}/${host_tgt}): $out_path" >&2
+        echo "$out_path"
+        return 0
+      fi
+    fi
+    echo "==> Cached bootstrap zedc at ${out_path} failed verification; re-downloading..." >&2
+    rm -f "$out_path"
+  fi
+
+  tmp_path="${out_path}.tmp.$$"
+  rm -f "$tmp_path"
+  if [ -n "$effective_tag" ]; then
+    echo "==> Downloading pinned bootstrap zedc (${effective_tag}/${host_tgt}): $url" >&2
+  else
+    echo "==> Downloading latest bootstrap zedc (--allow-latest, ${host_tgt}): $url" >&2
+  fi
+  if ! curl --proto '=https' --tlsv1.2 -fsSL --retry 3 --retry-delay 5 \
+    "${auth_hdr[@]}" -o "$tmp_path" "$url"; then
+    rm -f "$tmp_path"
+    die "failed to download bootstrap zedc from $url"
+  fi
+
+  if ! verify_sha256_file "$tmp_path" "$expected_sha256"; then
+    rm -f "$tmp_path"
+    die "downloaded bootstrap zedc failed SHA-256 verification before chmod +x"
+  fi
+
+  mv -f "$tmp_path" "$out_path"
   if ! is_windows_target "$host_tgt"; then
     chmod +x "$out_path"
   fi
+  echo "==> SHA-256 verified bootstrap zedc (${expected_sha256}): $out_path" >&2
   "$out_path" --version >&2
   echo "$out_path"
+}
+
+detect_emit_obj_mode() {
+  local compiler_bin="$1"
+  local probe_dir probe_src probe_obj mode=""
+
+  [ -f "$compiler_bin" ] || die "bootstrap compiler not found: $compiler_bin"
+  probe_dir="$(mktemp -d "${TMPDIR:-/tmp}/zed_emit_probe.XXXXXX")"
+  probe_src="$probe_dir/probe.zed"
+  probe_obj="$probe_dir/probe.o"
+  printf 'main() -> int = 0;\n' > "$probe_src"
+
+  if "$compiler_bin" emit-obj "$probe_src" "$probe_obj" >/dev/null 2>&1 && [ -s "$probe_obj" ]; then
+    mode="emit-obj"
+  else
+    rm -f "$probe_obj"
+    if "$compiler_bin" build --emit-obj "$probe_src" -o "$probe_obj" >/dev/null 2>&1 && [ -s "$probe_obj" ]; then
+      mode="build-emit-obj"
+    fi
+  fi
+
+  rm -rf -- "$probe_dir"
+  if [ -z "$mode" ]; then
+    die "bootstrap compiler ($compiler_bin) supports neither 'emit-obj' nor 'build --emit-obj'; aborting before multi-stage build"
+  fi
+  echo "==> Verified bootstrap compiler object emission mode: ${mode}" >&2
+  echo "$mode"
 }
 
 write_cli_entry_c() {
@@ -195,15 +330,30 @@ emit_boot_obj() {
   local target_id="$2"
   local out_obj="$3"
   local hermetic="${4:-0}"
+  local emit_mode="${5:-emit-obj}"
   local host_tgt
   host_tgt="$(detect_host_target_id)"
 
   local -a emit_args=()
-  if [ "$target_id" = "x86_64-linux" ] && [ "$host_tgt" = "x86_64-linux" ]; then
-    emit_args=(emit-obj "$BOOT_MAIN" "$out_obj")
-  else
-    emit_args=(emit-obj --target "$target_id" "$BOOT_MAIN" "$out_obj")
-  fi
+  case "$emit_mode" in
+    emit-obj)
+      if [ "$target_id" = "x86_64-linux" ] && [ "$host_tgt" = "x86_64-linux" ]; then
+        emit_args=(emit-obj "$BOOT_MAIN" "$out_obj")
+      else
+        emit_args=(emit-obj --target "$target_id" "$BOOT_MAIN" "$out_obj")
+      fi
+      ;;
+    build-emit-obj)
+      if [ "$target_id" = "x86_64-linux" ] && [ "$host_tgt" = "x86_64-linux" ]; then
+        emit_args=(build --emit-obj "$BOOT_MAIN" -o "$out_obj")
+      else
+        emit_args=(build --emit-obj --target "$target_id" "$BOOT_MAIN" -o "$out_obj")
+      fi
+      ;;
+    *)
+      die "unknown emit_mode: $emit_mode"
+      ;;
+  esac
 
   if [ "$hermetic" = "1" ]; then
     env -i PATH=/nonexistent ZED_S1_VERIFY_LIVE_ZERO=1 "$compiler_bin" "${emit_args[@]}"
@@ -229,27 +379,42 @@ install_multicall_links() {
   fi
 }
 
+cleanup_wasi_stage() {
+  local d="${1:-}"
+  if [ -n "$d" ] && [ "$d" != "/" ] && [ -d "$d" ]; then
+    if rm --version >/dev/null 2>&1; then
+      rm -rf --one-file-system --preserve-root=all -- "$d"
+    else
+      rm -rf -- "$d"
+    fi
+  fi
+}
+
 cmd_bootstrap() {
-  local bootstrap_tag="" out_path=""
+  local bootstrap_tag="" out_path="" bootstrap_sha256="" allow_latest=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --bootstrap-tag) bootstrap_tag="$2"; shift 2 ;;
+      --bootstrap-sha256) bootstrap_sha256="$2"; shift 2 ;;
+      --allow-latest) allow_latest=1; shift 1 ;;
       --out) out_path="$2"; shift 2 ;;
       *) die "unknown bootstrap argument: $1" ;;
     esac
   done
-  download_bootstrap_binary "$bootstrap_tag" "$out_path"
+  download_bootstrap_binary "$bootstrap_tag" "$out_path" "$allow_latest" "$bootstrap_sha256"
 }
 
 cmd_build_native() {
-  local target_id="" tag_name="" bootstrap_bin="" bootstrap_tag="" cc_override=""
-  local out_dir="$REPO_ROOT/dist/out" stage_dir="" run_fixpoint=0
+  local target_id="" tag_name="" bootstrap_bin="" bootstrap_tag="" bootstrap_sha256="" cc_override=""
+  local out_dir="$REPO_ROOT/dist/out" stage_dir="" run_fixpoint=0 allow_latest=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --target) target_id="$2"; shift 2 ;;
       --tag) tag_name="$2"; shift 2 ;;
       --bootstrap-bin) bootstrap_bin="$2"; shift 2 ;;
       --bootstrap-tag) bootstrap_tag="$2"; shift 2 ;;
+      --bootstrap-sha256) bootstrap_sha256="$2"; shift 2 ;;
+      --allow-latest) allow_latest=1; shift 1 ;;
       --cc) cc_override="$2"; shift 2 ;;
       --out-dir) out_dir="$2"; shift 2 ;;
       --stage-dir) stage_dir="$2"; shift 2 ;;
@@ -267,7 +432,7 @@ cmd_build_native() {
     stage_dir="$REPO_ROOT/dist/stage/zedpl-${tag_name}-${target_id}"
   fi
 
-  local artifact_name cc_bin build_dir
+  local artifact_name cc_bin build_dir boot_emit_mode
   artifact_name="$(artifact_name_for_target "$target_id")"
   cc_bin="$(pick_c_compiler "$cc_override" "$target_id")"
   build_dir="$REPO_ROOT/dist/pure_zed_build/${target_id}"
@@ -275,26 +440,28 @@ cmd_build_native() {
   mkdir -p "$build_dir" "$stage_dir/bin" "$out_dir"
 
   if [ -z "$bootstrap_bin" ]; then
-    bootstrap_bin="$(download_bootstrap_binary "$bootstrap_tag" "")"
+    bootstrap_bin="$(download_bootstrap_binary "$bootstrap_tag" "" "$allow_latest" "$bootstrap_sha256")"
   fi
+
+  boot_emit_mode="$(detect_emit_obj_mode "$bootstrap_bin")"
 
   local entry_c="$build_dir/s1_cli_entry.c"
   local rt_obj="$build_dir/rt_shim.o"
   write_cli_entry_c "$entry_c"
   compile_rt_shim_zero_libm "$cc_bin" "$rt_obj"
 
-  echo "==> Stage 2: compiling boot_main.zed for ${target_id} via bootstrap zedc..."
-  emit_boot_obj "$bootstrap_bin" "$target_id" "$build_dir/s2.o" 0
+  echo "==> Stage 2: compiling boot_main.zed for ${target_id} via bootstrap zedc (${boot_emit_mode})..."
+  emit_boot_obj "$bootstrap_bin" "$target_id" "$build_dir/s2.o" 0 "$boot_emit_mode"
   link_stage_binary "$cc_bin" "$target_id" "$entry_c" "$rt_obj" "$build_dir/s2.o" "$build_dir/s2_zedc${ext}"
   local final_bin="$build_dir/s2_zedc${ext}"
 
   if [ "$run_fixpoint" -eq 1 ]; then
     echo "==> Stage 3 (hermetic): s2_zedc -> s3.o -> s3_zedc (ZED_S1_VERIFY_LIVE_ZERO=1)..."
-    emit_boot_obj "$build_dir/s2_zedc${ext}" "$target_id" "$build_dir/s3.o" 1
+    emit_boot_obj "$build_dir/s2_zedc${ext}" "$target_id" "$build_dir/s3.o" 1 "emit-obj"
     link_stage_binary "$cc_bin" "$target_id" "$entry_c" "$rt_obj" "$build_dir/s3.o" "$build_dir/s3_zedc${ext}"
 
     echo "==> Stage 4 (hermetic): s3_zedc -> s4.o (ZED_S1_VERIFY_LIVE_ZERO=1)..."
-    emit_boot_obj "$build_dir/s3_zedc${ext}" "$target_id" "$build_dir/s4.o" 1
+    emit_boot_obj "$build_dir/s3_zedc${ext}" "$target_id" "$build_dir/s4.o" 1 "emit-obj"
 
     local sha_s3 sha_s4
     sha_s3="$(sha256_file "$build_dir/s3.o")"
@@ -414,34 +581,48 @@ cmd_test_suite() {
 }
 
 cmd_build_wasi() {
-  local tag_name="" bootstrap_bin="" bootstrap_tag="" out_dir="$REPO_ROOT/dist/out"
+  local tag_name="" bootstrap_bin="" bootstrap_tag="" bootstrap_sha256="" allow_latest=0
+  local out_dir="$REPO_ROOT/dist/out"
   while [ $# -gt 0 ]; do
     case "$1" in
       --tag) tag_name="$2"; shift 2 ;;
       --bootstrap-bin) bootstrap_bin="$2"; shift 2 ;;
       --bootstrap-tag) bootstrap_tag="$2"; shift 2 ;;
+      --bootstrap-sha256) bootstrap_sha256="$2"; shift 2 ;;
+      --allow-latest) allow_latest=1; shift 1 ;;
       --out-dir) out_dir="$2"; shift 2 ;;
       *) die "unknown build-wasi argument: $1" ;;
     esac
   done
   [ -n "$tag_name" ] || die "--tag is required"
 
-  local host_tgt host_stage host_zedc
+  mkdir -p "$REPO_ROOT/dist" "$out_dir"
+  local stage_dir
+  stage_dir="$(mktemp -d "$REPO_ROOT/dist/wasi_stage.XXXXXX")"
+  trap 'cleanup_wasi_stage "$stage_dir"' EXIT INT TERM
+
+  local host_tgt host_stage host_out host_zedc
   host_tgt="$(detect_host_target_id)"
-  host_stage="$REPO_ROOT/dist/wasi_host_stage"
-  cmd_build_native \
-    --target "$host_tgt" \
-    --tag "$tag_name" \
-    --bootstrap-bin "$bootstrap_bin" \
-    --bootstrap-tag "$bootstrap_tag" \
-    --stage-dir "$host_stage" \
-    --out-dir "$REPO_ROOT/dist/wasi_host_out"
+  host_stage="$stage_dir/host_stage"
+  host_out="$stage_dir/host_out"
+
+  local -a native_args=(
+    --target "$host_tgt"
+    --tag "$tag_name"
+    --stage-dir "$host_stage"
+    --out-dir "$host_out"
+  )
+  [ -n "$bootstrap_bin" ] && native_args+=(--bootstrap-bin "$bootstrap_bin")
+  [ -n "$bootstrap_tag" ] && native_args+=(--bootstrap-tag "$bootstrap_tag")
+  [ -n "$bootstrap_sha256" ] && native_args+=(--bootstrap-sha256 "$bootstrap_sha256")
+  [ "$allow_latest" -eq 1 ] && native_args+=(--allow-latest)
+
+  cmd_build_native "${native_args[@]}"
   host_zedc="$host_stage/bin/zedc"
 
   cd "$REPO_ROOT"
-  mkdir -p "$out_dir"
-  local wasi_ws="$REPO_ROOT/dist/wasi_stage1_ws"
-  rm -rf "$wasi_ws" && mkdir -p "$wasi_ws"
+  local wasi_ws="$stage_dir/wasi_stage1_ws"
+  mkdir -p "$wasi_ws"
   cp zed/selfhost/stage1_driver/zed.manifest "$wasi_ws/zed.manifest"
   local pkg
   for pkg in span intern hash ds syntax stage1_driver; do
@@ -467,18 +648,19 @@ cmd_build_wasi() {
   ZED_S1_VERIFY_LIVE_ZERO=1 "$host_zedc" check --deny-warnings --dot-assign zed/lib/arch/arch_test.zed
   ZED_S1_VERIFY_LIVE_ZERO=1 "$host_zedc" test --no-cache --dot-assign zed/lib/arch/arch_test.zed
 
-  printf 'main() -> int = bitXor(6 * 7, 0);\n' > "$REPO_ROOT/dist/wasi_smoke.zed"
+  local wasi_smoke_zed="$stage_dir/wasi_smoke.zed"
+  local wasi_smoke_wasm="$stage_dir/wasi_smoke.wasm"
+  printf 'main() -> int = bitXor(6 * 7, 0);\n' > "$wasi_smoke_zed"
   ZED_S1_VERIFY_LIVE_ZERO=1 "$host_zedc" build --target wasm32-wasip1 --wasi --dot-assign \
-    "$REPO_ROOT/dist/wasi_smoke.zed" -o "$REPO_ROOT/dist/wasi_smoke.wasm"
-  wasm-validate "$REPO_ROOT/dist/wasi_smoke.wasm"
+    "$wasi_smoke_zed" -o "$wasi_smoke_wasm"
+  wasm-validate "$wasi_smoke_wasm"
   local wasi_smoke
-  wasi_smoke="$(wasmtime run "$REPO_ROOT/dist/wasi_smoke.wasm" | tr -d '\r\n')"
+  wasi_smoke="$(wasmtime run "$wasi_smoke_wasm" | tr -d '\r\n')"
   echo "wasi_smoke=$wasi_smoke"
   test "$wasi_smoke" = "42"
 
   # Run pure-Zed WASI test suite via freshly built host zedc + wasmtime validation.
   cmd_test_suite --bin-dir "$host_stage/bin"
-  rm -rf "$wasi_ws" "$REPO_ROOT/dist/wasi_smoke.zed" "$REPO_ROOT/dist/wasi_smoke.wasm" "$host_stage" "$REPO_ROOT/dist/wasi_host_out"
 }
 
 SUBCMD="${1:-}"

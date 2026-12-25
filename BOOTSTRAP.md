@@ -1,8 +1,8 @@
 # Zed Reproducible Bootstrap & `Zed0` Release Chain
 
-This document specifies the reproducible bootstrap chain, live self-hosting verification results, Wheeler Diverse Double-Compiling (DDC) and Trusted Computing Base (TCB) audit criteria, Rust-versus-selfhost performance baseline, and `rust-bootstrap` retirement boundary for the self-hosted Zed compiler (`Zed0`).
+This document specifies the pure-Zed reproducible bootstrap chain (`scripts/build_pure_zed_release.sh`), the C99 runtime shim (`zed/selfhost/stage1_driver/rt_shim.c`), live self-hosting fixpoint verification, Wheeler Diverse Double-Compiling (DDC) and Trusted Computing Base (TCB) audit criteria, and the completed `v0.9.0` (`Genesis`) Rust-bootstrap retirement record.
 
-> **Current Status (Rust Bootstrap Retired):** The Rust `stage0` bootstrap compiler (`crates/`) has been **retired** and permanently preserved at the `v0.9.0` (`Genesis`) release tag. Zed is now **100% pure-Zed self-hosted**: [`zed/selfhost/zedc_full/boot_main.zed`](zed/selfhost/zedc_full/boot_main.zed) + [`zed/selfhost/stage1_driver/main.zed`](zed/selfhost/stage1_driver/main.zed) + [`zed/backend/x64_full/`](zed/backend/x64_full/zed.manifest) + [`zed/selfhost/stage1_driver/rt_shim.c`](zed/selfhost/stage1_driver/rt_shim.c) live-bootstrap through a bit-for-bit hermetic `stage2 -> stage3 == stage4` zero-leak (`ZED_S1_VERIFY_LIVE_ZERO=1`) fixpoint with zero Rust, zero Cargo, zero Cranelift, and zero `-lm`. All `v0.9.1+` releases build directly via [`scripts/build_pure_zed_release.sh`](scripts/build_pure_zed_release.sh) anchored to the signed `v0.9.0` bootstrap binary.
+> **Current Status (100% Pure-Zed Self-Hosted):** The Rust `stage0` bootstrap compiler (`crates/`, `Cargo.toml`) has been **retired** from `main` and permanently preserved at the `v0.9.0` (`Genesis`) release tag. Zed builds end-to-end as a pure-Zed self-hosted compiler: [`zed/selfhost/zedc_full/boot_main.zed`](zed/selfhost/zedc_full/boot_main.zed) + [`zed/selfhost/stage1_driver/`](zed/selfhost/stage1_driver/main.zed) + [`zed/backend/`](zed/backend/x64_full/zed.manifest) + [`zed/selfhost/stage1_driver/rt_shim.c`](zed/selfhost/stage1_driver/rt_shim.c) live-bootstrap through a bit-for-bit hermetic `stage2 -> stage3 == stage4` zero-leak (`ZED_S1_VERIFY_LIVE_ZERO=1`) fixpoint with zero Rust, zero Cargo, zero Cranelift, and zero `-lm`. All `v0.9.1+` releases build directly via [`scripts/build_pure_zed_release.sh`](scripts/build_pure_zed_release.sh) anchored to the pinned, SHA-256-verified `v0.9.0` bootstrap binary.
 
 See [Self-Hosting and Bootstrap Architecture](design/06-tooling-and-architecture/02-self-hosting-and-bootstrap.md) for the normative specification.
 
@@ -12,83 +12,88 @@ See [Self-Hosting and Bootstrap Architecture](design/06-tooling-and-architecture
 
 Compiled executables are **never** committed to git history. Instead:
 
-1. When all retirement criteria in [§7](#7-rust-bootstrap-retirement-boundary) pass on the complete unified self-hosted compiler, the Rust bootstrap compiler (`stage0` host) is permanently preserved at tag `rust-bootstrap-v0.1`.
-2. The first sealed self-hosted compiler chain is tagged `zed0-v0.1`.
+1. The retired Rust bootstrap compiler (`stage0` host) is permanently preserved at the `v0.9.0` (`Genesis`) release tag (and its corresponding sealed `rust-bootstrap-v0.1` / `zed0-v0.1` lineage).
+2. `scripts/build_pure_zed_release.sh` defaults to the pinned `v0.9.0` bootstrap tag (never floating `releases/latest` unless `--allow-latest` is explicitly passed) and verifies every downloaded or cached bootstrap binary against its per-host SHA-256 digest **before** setting executable permissions (`chmod +x`).
 3. Every release publishes a machine-verifiable [`zed.bootstrap.zed0.v1`](#6-manifest-schema-zedbootstrapzed0v1) JSON manifest recording full 256-bit BLAKE3 digests for every stage in the linear append-only chain anchored back to `stage0`.
 4. **Strict ELF Hygiene:**
-   - Every stripped standalone **user** executable emitted by either host Rust `zedc` or self-compiled `stage2` stays strictly below `1,048,576` bytes (`< 1 MB`), with zero compiler symbols (defined or undefined), zero host `DT_RPATH` / `DT_RUNPATH` entries, zero DWARF debug bytes, and zero unexpected `DT_NEEDED` dynamic libraries.
-   - Stripped self-hosted **compiler** executables (`stage2 == stage3`) are `1,293,328` bytes (`1.23 MiB`, well within the `16 MiB` compiler-binary ceiling), with zero compiler symbols, zero host RPATHs, zero DWARF debug bytes, zero RWX `PT_LOAD` segments, and zero Rust/Cranelift code linked in.
+   - Every stripped standalone **user** executable emitted by self-compiled `zedc` stays strictly below `1,048,576` bytes (`< 1 MB`), with zero compiler symbols (defined or undefined), zero host `DT_RPATH` / `DT_RUNPATH` entries, zero DWARF debug bytes, and zero unexpected `DT_NEEDED` dynamic libraries.
+   - Stripped self-hosted **compiler** executables have zero host RPATHs, zero DWARF debug bytes, zero RWX `PT_LOAD` segments, zero `-lm` linkage, and zero Rust/Cranelift code linked in.
 
 ---
 
-## 2. Live Three-Stage Hermetic Fixpoint (`stage1 -> stage2 == stage3`)
+## 2. Pure-Zed Bootstrap Architecture & `rt_shim.c`
 
-The self-hosted bootstrap compiler and verification modules live in two layers:
+The self-hosted compiler and bootstrap verification modules live in two layers:
 
 | Layer / Module | Role |
 | --- | --- |
-| [`zed/selfhost/stage1_driver/main.zed`](zed/selfhost/stage1_driver/main.zed) + [`rt_shim.c`](zed/selfhost/stage1_driver/rt_shim.c) | Live 52-module, `1,344`-function pure-Zed self-hosting x86-64 compiler (`stage1`/`stage2`/`stage3`) plus minimal 658-line C99 OS/allocator/I/O shim (zero Rust, zero Cranelift). |
-| [`zed/bootstrap/stage1.zed`](zed/bootstrap/stage1.zed) + [`stage1/`](zed/bootstrap/stage1/manifest.zed) | Self-hosted frontend, ZIR elaborator, optimizer, certificate checker (`s1_verify_zir_cert`), bounded evaluator, and CLIF/ELF planner. |
-| [`zed/bootstrap/fixpoint.zed`](zed/bootstrap/fixpoint.zed) | Hermetic `stage1 -> stage2 -> stage3` fixpoint verifier, cross-directory path-invariance checker, and `zed.fixpoint.stage23.v1` JSON emitter. |
+| [`zed/selfhost/zedc_full/boot_main.zed`](zed/selfhost/zedc_full/boot_main.zed) + [`zed/selfhost/stage1_driver/`](zed/selfhost/stage1_driver/main.zed) | Pure-Zed multi-module self-hosting compiler and multicall CLI (`zedc`, `zedi`, `zedsh`) compiling workspaces directly to native object files (`emit-obj`) and WASI (`wasm32-wasip1`) with zero Rust and zero Cranelift. |
+| [`zed/selfhost/stage1_driver/rt_shim.c`](zed/selfhost/stage1_driver/rt_shim.c) | Standalone ~13.9K-line C99 runtime shim (zero Rust, zero Cranelift, zero GC, zero `-lm`, compiled with `-Wall -Wextra -Werror -fno-strict-aliasing`). |
+| [`zed/bootstrap/stage1.zed`](zed/bootstrap/stage1.zed) + [`stage1/`](zed/bootstrap/stage1/manifest.zed) | Self-hosted frontend, ZIR elaborator, optimizer, certificate checker (`s1_verify_zir_cert`), bounded evaluator, and ELF planner. |
+| [`zed/bootstrap/fixpoint.zed`](zed/bootstrap/fixpoint.zed) | Hermetic fixpoint verifier, cross-directory path-invariance checker, and `zed.fixpoint.stage23.v1` JSON emitter. |
 | [`zed/bootstrap/ddc.zed`](zed/bootstrap/ddc.zed) + [`ddc/elf_audit.zed`](zed/bootstrap/ddc/elf_audit.zed) | Wheeler Diverse Double-Compiling (DDC) verifier, Trusting-Trust detector, post-link ELF64 `W^X` & x86-64 machine-code verifier, and `zed.tcb.ddc.v1` report emitter. |
 | [`zed/bootstrap/equiv_scale_bench.zed`](zed/bootstrap/equiv_scale_bench.zed) | 70/70 equivalence verifier and 1-to-16 core compilation-time scaling analyzer (`zed.bootstrap.equiv_scale.v1`). |
 | [`zed/bootstrap/manifest.zed`](zed/bootstrap/manifest.zed) | Full 256-bit `Zed0` release-chain seal verifier, `O(1)` seal slot comparator, and `zed.bootstrap.zed0.v1` manifest emitter. |
 
-Every self-compilation step executes inside a completely cleared hermetic environment from distinct workspace directories:
+### `rt_shim.c` Runtime Architecture
 
-```bash
-env -i PATH=/nonexistent SOURCE_DATE_EPOCH=0 ./stage1 emit-obj /dir_a/main.zed /out/stage2.o
-env -i PATH=/nonexistent SOURCE_DATE_EPOCH=0 ./stage2 emit-obj /dir_b/main.zed /out/stage3.o
-```
+`zed/selfhost/stage1_driver/rt_shim.c` (`~13,932` lines of strict C99) is the sole C translation unit linked with self-compiled Zed objects and the 7-line CLI entry stub (`s1_cli_entry.c`). It has zero `<math.h>` (`-lm`) or garbage-collector dependencies and provides:
 
-### Live Verified Fixpoint Artifacts (`x86_64-unknown-linux-gnu`)
+- **Cross-Compiler & Cross-OS Portability (`§0`):** Unified macros for GCC, Clang, MinGW, and MSVC across Linux, macOS, and Windows (POSIX/Win32).
+- **Exact Deterministic Perceus Reference Counting (`§1`, `§1b`):** Deterministic heap refcounting with `rc == 1` in-place reuse, zero-leak exit verification (`ZED_S1_VERIFY_LIVE_ZERO=1`, asserting `g_s1_live_objects == 0`), and opt-in hardened audit checks (`ZED_RT_STRICT=1`).
+- **Box, Pair, String & Bytes Layouts (`§2`):** Box/pair allocation with in-place reuse and inline 16-byte immortal-header UTF-8 strings and `Bytes` matching `.rodata` layouts.
+- **Persistent Collections (`§3`, `§3b`, `§4`):** Persistent 8-way vector trie (`[T]`) with non-sticky `SHARED_COW` decay and amortized `rc == 1` `trie -> flat` re-flattening, plus persistent AVL trees (`Map` and `Set`).
+- **OS I/O & Arbitrary-Precision Numerics (`§5`, `§6`, `§6b`, `§10`):** CLI `argv` capture, POSIX/Win32 stdio and filesystem I/O, and exact Perceus-RC `BigInt` and `Rational` (`S1_AUX_RAT`) arithmetic.
+- **Standard Builtins, Pure-C Math & Dispatch (`§7`, `§8`):** Pure-C transcendental/floating-point builtins (zero `-lm`), higher-order array methods, structural equality, membership, streams, codecs, dynamic dispatch, and a zero-leak scoped recursion memoizer.
+
+### Pure-Zed Release & Fixpoint Flow (`scripts/build_pure_zed_release.sh`)
+
+1. **Pinned Bootstrap Acquisition (`bootstrap`):** Fetches the host-appropriate `zedc` binary from the pinned `v0.9.0` tag (keyed in cache as `dist/bootstrap/<tag>-<asset>`), verifies its SHA-256 digest against the embedded table (or `--bootstrap-sha256` / release `SHA256SUMS.txt`) **before** `chmod +x` and on every cache reuse, and refuses floating `releases/latest` unless `--allow-latest` is explicitly passed.
+2. **Pre-Flight Capability Check:** Probes the bootstrap compiler on a minimal single-line module to verify `emit-obj` (or cleanly adapt to `build --emit-obj`) before compiling `rt_shim.c` or starting multi-stage emission.
+3. **Stage 2 Build (`build-native`):** Compiles `rt_shim.c` with `-O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing` (zero `-lm`), emits `s2.o` from `zed/selfhost/zedc_full/boot_main.zed`, and links `s2_zedc`.
+4. **Hermetic Stage 3 == Stage 4 Fixpoint (`--fixpoint`):** Runs `s2_zedc` and `s3_zedc` inside `env -i PATH=/nonexistent ZED_S1_VERIFY_LIVE_ZERO=1`, asserting bit-for-bit equality `sha256(s3.o) == sha256(s4.o)`.
+5. **Multicall Staging & Test Suite (`test-suite`):** Stages `zedc` plus `zedi` and `zedsh` multicall links into `dist/stage/zedpl-<tag>-<target>/bin` (and copies the standalone binary to `dist/out/`), then executes the full pure-Zed language, selfhost, ABI, and cross-OS/ISA test suites under `ZED_S1_VERIFY_LIVE_ZERO=1`.
+6. **WASI Build (`build-wasi`):** Builds a host `zedc` in an isolated staging directory (cleaned up automatically via an `EXIT`/`INT`/`TERM` trap), compiles `wasi_main.zed` to `wasm32-wasip1`, validates with `wasm-validate`, and runs `wasmtime` smoke and test suites.
+
+---
+
+## 3. Historical `v0.9.0` (`Genesis`) Fixpoint & Wheeler DDC Record
+
+Before retiring the Rust `stage0` host compiler at `v0.9.0`, the initial self-hosting cutover verified both hermetic `stage1 -> stage2 == stage3` fixpoint convergence and Wheeler Diverse Double-Compiling (DDC) across distinct host compilation paths.
+
+### Verified `v0.9.0` Genesis Fixpoint Artifacts (`x86_64-unknown-linux-gnu`)
 
 | Artifact | Size (bytes) | SHA-256 Digest | Notes |
 | --- | ---: | --- | --- |
-| `stage1_A` (host Rust `zedc`: `Release` + `OptLevel::Speed` + `ld.lld`) | `6,558,576` | `b2b79b3deb7da745b1778b9a007ce5f9f56f013fd2e2bd0b3b404951cb27ed48` | Host-compiled genesis compiler (`stage1 != stage2`). |
+| `stage1_A` (historical Rust `zedc`: `Release` + `OptLevel::Speed` + `ld.lld`) | `6,558,576` | `b2b79b3deb7da745b1778b9a007ce5f9f56f013fd2e2bd0b3b404951cb27ed48` | Host-compiled genesis compiler (`stage1 != stage2`). |
 | `stage2.o == stage3.o` (self-emitted ELF64 `.o`, `1,344` functions) | `1,761,096` | `ad75b0e6c9fd1646c172e5be8616406f20f40bef4174ed8af810b556328542c0` | Bit-identical across `stage1 -> stage2` (`~117 s`) and `stage2 -> stage3` (`~5 s`, `> 22x` faster) from distinct directories. |
 | `stage2 == stage3` (stripped `-O2 -g0 -no-pie -Wl,--build-id=none -s`) | `1,293,328` | `c4bf5b444bfcda91e41f64f6f912de4be25830e27c1e1f184e8a84cfedb79371` | Bit-identical ELF (`blake3 = 243a856518328501a198cd1583856e5f57f059b60aad8bc7895b743856bdff20`), `0` debug bytes, `0` RWX segments, `0` compiler syms. |
-| `stage2 == stage3` (unstripped `-g0` link in `r8_stage1_real_compiler`) | `1,382,816` | `2ef6dd93bfb9199de9f90033f3a15a525b8def08f6fc17e9607046cfd9301994` | Linked from the exact same `1,761,096`-byte `stage2.o == stage3.o`. |
+| `stage2 == stage3` (unstripped `-g0` link) | `1,382,816` | `2ef6dd93bfb9199de9f90033f3a15a525b8def08f6fc17e9607046cfd9301994` | Linked from the exact same `1,761,096`-byte `stage2.o == stage3.o`. |
 
-Required fixpoint invariants enforced by `r8_stage1_real_compiler`, `r8_stage2_3_fixpoint`, and `r9_post_extract_reverify`:
-- `stage1` (host-compiled genesis) differs bit-for-bit from self-compiled `stage2`.
-- `stage2.o == stage3.o` and `stage2 == stage3` are **bit-for-bit identical** (identical ELF bytes, SHA-256, and BLAKE3-256 digests).
-- Independent builds in distinct directories (`dir_a` vs `dir_b`) produce bit-for-bit identical `.o` and linked ELF binaries with zero leaked host paths.
-- A 1-byte source modification (`stage2_tampered`) yields a distinct binary digest and is rejected fail-closed (`error_code = 4`).
-- Pre-execution and post-execution binary digests are identical.
-
----
-
-## 3. Wheeler Diverse Double-Compiling (DDC) & Post-Link TCB Audit
-
-To defend against self-reproducing Trusting-Trust compiler backdoors, `r8_ddc_audit` runs a live Wheeler Diverse Double-Compiling proof over the real self-hosting compiler:
+### Wheeler Diverse Double-Compiling (DDC) & Post-Link TCB Audit
 
 1. **Genuinely Diverse Host Compilation Paths (`stage1_A != stage1_B -> stage2_A == stage2_B`):**
-   - **Path A (`stage1_A`):** Host Rust `zedc` with `MiddleEndLevel::Release`, `OptLevel::Speed`, proof-driven lowering enabled, and `ld.lld` produces `6,558,576`-byte `stage1_A` (`sha256 = b2b79b3deb7da745b1778b9a007ce5f9f56f013fd2e2bd0b3b404951cb27ed48`).
-   - **Path B (`stage1_B`):** Host Rust `zedc` with `MiddleEndLevel::Off`, `OptLevel::Fast`, proof-driven lowering disabled, and the system `cc` linker produces `7,907,224`-byte `stage1_B` (`sha256 = 301110c3c18b7bd08c1223fcaa95f0b801a1525d2e0c7bdc58e78af6b8b957f0`).
-   - Both `stage1_A` and `stage1_B` hermetically compile the exact same 52-module `stage1_driver` source tree from distinct directories under `env -i PATH=/nonexistent SOURCE_DATE_EPOCH=0`.
-   - **Verified Result:** `stage1_A != stage1_B`, yet **`stage2_A.o == stage2_B.o` (`1,761,096` B, `ad75b0e6...`) AND `stage2_A == stage2_B` (`1,293,328` B, `c4bf5b44...`) are bit-for-bit identical**.
-2. **Real Trusting-Trust Trojan Negative Control:** Injecting a self-reproducing source payload into Path A produces a self-consistent trojan fixpoint (`stage2_trojan == stage3_trojan`) that passes naive fixpoint checks, yet is deterministically caught when compared against clean diverse `stage2_B` (`trojan_detected: true`, `error_code: 4`).
+   - **Path A (`stage1_A`):** Historical Rust `zedc` with `MiddleEndLevel::Release`, `OptLevel::Speed`, proof-driven lowering enabled, and `ld.lld` (`6,558,576` B, `sha256 = b2b79b3deb7da745b1778b9a007ce5f9f56f013fd2e2bd0b3b404951cb27ed48`).
+   - **Path B (`stage1_B`):** Historical Rust `zedc` with `MiddleEndLevel::Off`, `OptLevel::Fast`, proof-driven lowering disabled, and the system `cc` linker (`7,907,224` B, `sha256 = 301110c3c18b7bd08c1223fcaa95f0b801a1525d2e0c7bdc58e78af6b8b957f0`).
+   - Both hermetically compiled the same source tree from distinct directories under `env -i PATH=/nonexistent SOURCE_DATE_EPOCH=0`, yielding bit-identical `stage2_A.o == stage2_B.o` (`1,761,096` B) and `stage2_A == stage2_B` (`1,293,328` B).
+2. **Real Trusting-Trust Trojan Negative Control:** Injecting a self-reproducing source payload into Path A produces a self-consistent trojan fixpoint (`stage2_trojan == stage3_trojan`) that is deterministically caught when compared against clean diverse `stage2_B` (`trojan_detected: true`, `error_code: 4`).
 3. **Formal Kernel & `TraceOrderCert` Self-Verification:**
-   - Sealed proof kernel axioms are machine-checked under `lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean` using only standard Lean core axioms (`propext`, `Classical.choice`, `Quot.sound`; zero `sorryAx`).
+   - Sealed proof kernel axioms are machine-checked under `bash scripts/check_lean_proofs.sh` (`lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean`) using only standard Lean core axioms (`propext`, `Classical.choice`, `Quot.sound`; zero `sorryAx`).
    - Compiled self-hosted bootstrap TCB modules pass independent `TraceOrderCert` verification (`Grade::Proved`) on both `PreSpecZir` and `ResidualZir`, with 1-byte digest tampers and uncertified recursive call-graph SCCs rejected fail-closed.
 4. **Post-Link Native ELF64 & x86-64 Machine-Code Audit:**
-   - `elf_audit.zed` audits stripped `stage2_A` (`1,293,328` B): every `PT_LOAD` segment satisfies `W^X` (`0` `RWX` segments), `PT_GNU_STACK` is non-executable, `.text` is executable and non-writable, and `.debug_*` byte count is `0`.
-   - `31` real linked x86-64 routines (both self-compiled `stage2_A` compiler routines and linked `zed-rt` TCB routines) are decoded at instruction boundaries, verifying zero privileged/shellcode opcodes (`syscall`, `sysenter`, `sysret`, `int imm8`, `hlt`, `cli`, `sti`, `in`/`out`, `wrmsr`/`rdmsr`), bounded instruction-aligned branch targets, and valid `ret`/`ud2`/tail-`jmp` terminators.
+   - `elf_audit.zed` verifies every `PT_LOAD` segment satisfies `W^X` (`0` `RWX` segments), `PT_GNU_STACK` is non-executable, `.text` is executable and non-writable, and `.debug_*` byte count is `0`.
+   - `31` linked x86-64 routines are decoded at instruction boundaries, verifying zero privileged/shellcode opcodes (`syscall`, `sysenter`, `sysret`, `int imm8`, `hlt`, `cli`, `sti`, `in`/`out`, `wrmsr`/`rdmsr`), bounded instruction-aligned branch targets, and valid `ret`/`ud2`/tail-`jmp` terminators.
 
 ---
 
-## 4. Real Equivalence & Live 1-to-16 Core Rust vs Self-Compiled `stage2` Scaling
+## 4. Historical Genesis Equivalence & 1-to-16 Core Scaling Baseline
 
-`r8_equiv_scale_bench` and `r9_post_extract_reverify` measure genuine apples-to-apples native code generation between host Rust `zedc` and self-compiled native `stage2`:
+At the `v0.9.0` retirement cutover, apples-to-apples native code generation between the retired Rust `zedc` and self-compiled native `stage2` established:
 
-- **Equivalence Coverage (`70 / 70` targets, `0` divergences):**
-  - `25 / 25` live hardware equivalence targets compiled and executed by BOTH host Rust `zedc` and self-compiled `stage2` (`19` language-feature programs covering loops, structs, arrays, `f64`, closures, strings, `is` intervals, recursion, and multi-module imports, plus `6` real `zed/selfhost/{span,intern,hash,ds,syntax}` + compiler kernel drivers, alongside `25/25` `zed/compiler/**/*.zed` + `zed/rt/libzed.zed` host check/digest verification and `8` `stage2 fmt` round-trips).
-  - `14 / 14` `libzed` core-domain live hardware equivalence programs compiled and executed by BOTH Rust `zedc` and `stage2` (plus cross-directory sibling `libzed` 8-domain workspace compilation by `stage2` yielding a `11,096`-byte `< 1 MB` ELF with exact `hw == host == 857` parity in `r9_post_extract_reverify`).
-  - `31 / 31` falsification corpus programs (`zed/corpus/01-word-count` through `31-typechecker`, `39 / 39` units, including Corpus `#20` taint sanitizer enforcement) verified on host Rust `zedc`, plus `stage2` live hardware parity on supported corpus kernels.
-- **Live 1-to-16 Core Native `.o` Emission Scaling (`64` multi-function Zed units, symmetric thread barriers, bit-identical aggregate 256-bit BLAKE3 across all core counts `1, 2, 4, 8, 16`, `stage2` digest `17e5ce92de029e705a734e6911af7e1d215c68ccfac3c9f8662912bdbe9cc111`):**
+- **Equivalence Coverage (`70 / 70` targets, `0` divergences):** `25/25` compiler/language live hardware equivalence targets, `14/14` `libzed` core-domain equivalence programs, and `31/31` falsification corpus programs (`zed/corpus/01-word-count` through `31-typechecker`).
+- **Live 1-to-16 Core Native `.o` Emission Scaling (`64` multi-function Zed units, bit-identical aggregate 256-bit BLAKE3 across `1, 2, 4, 8, 16` cores, `stage2` digest `17e5ce92de029e705a734e6911af7e1d215c68ccfac3c9f8662912bdbe9cc111`):**
 
-| Cores | Host Rust `zedc` (`us`) | Self-Compiled `stage2` (`us`) | Aggregate Output Invariance |
+| Cores | Retired Rust `zedc` (`us`) | Self-Compiled `stage2` (`us`) | Aggregate Output Invariance |
 | ---: | ---: | ---: | --- |
 | 1 | `354,421` | `164,389` | Exact 256-bit match (`parity_1c = 0.46x`, `stage2` `2.16x` faster) |
 | 2 | `181,186` | `84,627` | Exact 256-bit match |
@@ -100,35 +105,39 @@ To defend against self-reproducing Trusting-Trust compiler backdoors, `r8_ddc_au
 
 ## 5. Verification Commands
 
-Run the full offline verification suite (static checks, Lean 4 formal audit, live `stage1 -> stage2 == stage3` fixpoint, Wheeler DDC, real Rust-vs-`stage2` equivalence and `1 -> 16` core scaling, `Zed0` chain seal, post-extraction verification, and pinned hardware-PMU scaling):
+Run the pure-Zed bootstrap, hermetic `stage2 -> stage3 == stage4` fixpoint verification, full zero-leak test suite, WASI build, and Lean 4 formal proofs:
 
 ```bash
-cargo fmt --all -- --check
-cargo run --offline -p xtask -- check-dag
-lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean
-cargo clippy --offline --workspace --all-targets --all-features -- -D warnings
-RUSTDOCFLAGS="-D warnings" cargo doc --offline --workspace --no-deps
+# 1. Acquire and SHA-256-verify the pinned v0.9.0 bootstrap binary
+BOOT_BIN="$(bash scripts/build_pure_zed_release.sh bootstrap)"
 
-# Live self-hosting fixpoint, Wheeler DDC, equivalence, scaling & Zed0 seal
-cargo test --offline --profile bench-test --all-features -p zed-driver --test r8_stage1_real_compiler -- --test-threads=1
-cargo test --offline --profile bench-test --all-features -p zed-driver --test r8_stage2_3_fixpoint -- --test-threads=1
-cargo test --offline --profile bench-test --all-features -p zed-driver --test r8_ddc_audit -- --test-threads=1
-cargo test --offline --profile bench-test --all-features -p zed-driver --test r8_equiv_scale_bench -- --test-threads=1
-cargo test --offline --profile bench-test --all-features -p zed-driver --test r8_rust_retire -- --test-threads=1
-cargo test --offline --profile bench-test --all-features -p zed-driver --test r9_post_extract_reverify -- --test-threads=1
+# 2. Build pure-Zed zedc and verify hermetic Stage 3 == Stage 4 fixpoint (zero Rust, zero -lm)
+bash scripts/build_pure_zed_release.sh build-native \
+  --target x86_64-linux \
+  --tag v0.9.1 \
+  --bootstrap-bin "$BOOT_BIN" \
+  --out-dir dist/out \
+  --fixpoint
 
-# Pinned hardware-PMU 1x -> 8x scaling (single-threaded)
-for suite in r8_stage2_3_fixpoint_scaling r8_ddc_audit_scaling r8_equiv_scale_bench_scaling r8_rust_retire_scaling r9_post_extract_reverify_scaling; do
-  ZED_BENCH_REQUIRE_PMU=1 cargo test --offline --profile bench-test --all-features \
-    -p zed-driver --test "$suite" -- --test-threads=1 --nocapture
-done
+# 3. Run the full pure-Zed multicall, ABI, language, and selfhost test suites (ZED_S1_VERIFY_LIVE_ZERO=1)
+bash scripts/build_pure_zed_release.sh test-suite \
+  --bin-dir dist/stage/zedpl-v0.9.1-x86_64-linux/bin
+
+# 4. Optional: build and validate the WASI target (requires wasm-validate and wasmtime)
+bash scripts/build_pure_zed_release.sh build-wasi \
+  --tag v0.9.1 \
+  --bootstrap-bin "$BOOT_BIN" \
+  --out-dir dist/out
+
+# 5. Verify Lean 4 formal soundness proofs (--trust=0, zero sorryAx)
+bash scripts/check_lean_proofs.sh
 ```
 
 ---
 
 ## 6. Manifest Schema (`zed.bootstrap.zed0.v1`)
 
-`zed/bootstrap/manifest.zed` emits strict RFC-8259 JSON conforming to schema `zed.bootstrap.zed0.v1` (illustrated below with live stripped `stage2 == stage3` dimensions):
+`zed/bootstrap/manifest.zed` emits strict RFC-8259 JSON conforming to schema `zed.bootstrap.zed0.v1` (illustrated below with the sealed `v0.9.0` genesis dimensions):
 
 ```json
 {
@@ -167,17 +176,14 @@ done
 
 ---
 
-## 7. `rust-bootstrap` Retirement Boundary
+## 7. Completed `rust-bootstrap` Retirement Criteria
 
-Native self-compiled `stage2 == stage3` already self-hosts its full 52-module, `1,344`-function compiler and `x64_full` backend, compiles multi-file `zed/selfhost/` crates and 8-domain sibling `libzed` workspaces, passes live Wheeler DDC (`stage1_A != stage1_B -> stage2_A == stage2_B`), and outperforms host Rust `zedc` across `1 -> 16` core native `.o` emission.
+All seven retirement criteria were satisfied prior to removing `crates/` and `Cargo.toml` from `main` and anchoring subsequent pure-Zed releases to `v0.9.0`:
 
-`stage0` (the host Rust compiler under `crates/`) remains active on `main` until all seven retirement criteria pass simultaneously on the unified pure-Zed self-hosted compiler (once the remaining `zed/selfhost/` type/refinement/capability/proof checker, partial evaluator, `TraceOrderCert` emitter, and full `31/31` corpus frontend/backend coverage are folded into `stage1_driver`):
 1. `70/70` end-to-end equivalence across compiler units, `libzed` core modules, and `31/31` corpus programs compiled directly by `stage2`.
 2. Zero open soundness defects.
 3. Reproducible `1 -> 16` core compilation-time baseline recorded.
 4. `TraceOrderCert` + Lean 4 `--trust=0` proof kernel replay.
-5. Self-hosted `libzed` runtime core replacing the remaining host runtime dependencies.
+5. Self-hosted runtime and pure-C99 `rt_shim.c` replacing all host Rust runtime dependencies.
 6. Post-link TCB machine-code verification on stripped `stage2`.
 7. Hermetic `stage2 == stage3` fixpoint and Wheeler DDC `stage2_A == stage2_B`.
-
-Once all seven retirement criteria pass on the unified self-hosted compiler, `stage0` will be sealed at tag `rust-bootstrap-v0.1` and subsequent toolchain releases will extend the append-only `zed0-v0.1` chain.

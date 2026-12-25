@@ -1,0 +1,492 @@
+//! Apple Metal Shading Language (MSL 3.1) compute kernel emitter and fail-closed validator
+//! (`zed/backend/gpu_full/metal_msl_emit.zed`, `PortCaps = []`, Audit #19 P2).
+//!
+//! Emits complete MSL 3.1 compute kernels: AXPY, Apple Silicon `simd_sum` fast-path reduction,
+//! `threadgroup`-tiled FP32 GEMM (`threadgroup float tile[16][16]`), and cert-gated Ozaki II
+//! `int64_t`-accumulator CRT residue GEMM, plus a fail-closed validator enforcing 32 KB threadgroup memory,
+//! 1024 threads/threadgroup, `kernel void` entrypoints, and `@cryptosafe` secret-branch checks.
+
+/// Total constant map for `gpu_full/metal_msl_emit.zed`.
+local MSL = {
+    #dec_base -> 10,
+    #ascii_zero -> 48,
+    #simd_width -> 32,
+    #tile_min -> 4,
+    #tile_max -> 32,
+    #tile_k_max -> 256,
+    #pad_max -> 8,
+    #max_tg_threads -> 1024,
+    #tg_mem_limit_32k -> 32768,
+    #f32_bytes -> 4,
+    #min_ozaki_mod -> 2,
+    #max_ozaki_mod -> 251,
+    #default_tile -> 16,
+    #default_reduce -> 128,
+    #default_ozaki_mod -> 251,
+};
+
+/// Configuration record for MSL 3.1 compute kernel emission.
+struct MslKernelSpec {
+    tile_m: int,
+    tile_n: int,
+    tile_k: int,
+    pad_tg: int,
+    reduce_threads: int,
+    ozaki_cert_verified: bool,
+    ozaki_modulus: int,
+    is_cryptosafe: bool,
+}
+
+/// Fail-closed MSL 3.1 emission validation errors.
+type MslEmitError = #invalidThreadgroup
+    | #tgMemLimitExceeded
+    | #unverifiedOzakiCert
+    | #invalidOzakiModulus
+    | #cryptosafeSecretBranch;
+
+/// Fail-closed MSL 3.1 source verification errors.
+type MslVerifyError = #tgMemLimitExceeded
+    | #threadsPerTgExceeded
+    | #missingKernelEntry
+    | #cryptosafeSecretBranch;
+
+/// Returns canonical 16x16x16 Apple Silicon MSL 3.1 kernel specification.
+msl_default_spec() -> MslKernelSpec = MslKernelSpec(
+    tile_m: MSL[#default_tile],
+    tile_n: MSL[#default_tile],
+    tile_k: MSL[#default_tile],
+    pad_tg: 0,
+    reduce_threads: MSL[#default_reduce],
+    ozaki_cert_verified: true,
+    ozaki_modulus: MSL[#default_ozaki_mod],
+    is_cryptosafe: false,
+);
+
+/// Formats non-negative integer [n] as base-10 decimal ASCII.
+local msl_int_str(n: int) -> Utf8String = if n < MSL[#dec_base] {
+    from_codepoint(MSL[#ascii_zero] + n mod MSL[#dec_base])
+} else { msl_int_str(n div MSL[#dec_base]) ++ from_codepoint(MSL[#ascii_zero] + n mod MSL[#dec_base]) };
+
+/// Computes static threadgroup memory bytes required by tiled GEMM for [spec].
+msl_tg_mem_bytes(spec: MslKernelSpec) -> int = (spec.tile_m * (spec.tile_k + spec.pad_tg)
+    + spec.tile_k * (spec.tile_n + spec.pad_tg))
+    * MSL[#f32_bytes];
+
+/// Validates threadgroup dimensions, SIMD-32 alignment, and the 32 KB threadgroup memory cap.
+msl_validate_spec(spec: MslKernelSpec) -> int | MslEmitError {
+    tm = spec.tile_m;
+    tn = spec.tile_n;
+    tk = spec.tile_k;
+    pd = spec.pad_tg;
+    rt = spec.reduce_threads;
+    th = tm * tn;
+    if tm < MSL[#tile_min]
+        || tm > MSL[#tile_max]
+        || tn < MSL[#tile_min]
+        || tn > MSL[#tile_max]
+        || tk < MSL[#tile_min]
+        || tk > MSL[#tile_k_max]
+        || pd < 0
+        || pd > MSL[#pad_max]
+        || th < MSL[#simd_width]
+        || th > MSL[#max_tg_threads]
+        || th mod MSL[#simd_width] != 0
+        || rt < MSL[#simd_width]
+        || rt > MSL[#max_tg_threads]
+        || rt mod MSL[#simd_width] != 0 { #invalidThreadgroup } else {
+        tg = msl_tg_mem_bytes(spec);
+        if tg > MSL[#tg_mem_limit_32k] then #tgMemLimitExceeded else tg
+    }
+}
+
+/// Emits the MSL 3.1 module header and shared constant-buffer parameter structs.
+msl_emit_preamble() -> Utf8String = "// Metal Shading Language (MSL) 3.1 compute module\n"
+    ++ "#include <metal_stdlib>\nusing namespace metal;\n\n"
+    ++ "struct MslAxpyParams { uint n; float alpha; };\nstruct MslReduceParams { uint n; };\n"
+    ++ "struct MslGemmDims { uint M; uint N; uint K; };\n"
+    ++ "struct MslOzakiDims { uint M; uint N; uint K; uint modulus; };\n\n";
+
+/// Emits an MSL 3.1 AXPY compute kernel (`y[i] = fma(alpha, x[i], y[i])`).
+msl_emit_axpy(spec: MslKernelSpec) -> Utf8String | MslEmitError = match msl_validate_spec(spec) {
+    (e is MslEmitError) -> e,
+    _ -> "kernel void zed_msl_axpy_f32(\n    device const float* x [[buffer(0)]],\n"
+        ++ "    device float* y [[buffer(1)]],\n    constant MslAxpyParams& p [[buffer(2)]],\n"
+        ++ "    uint gid [[thread_position_in_grid]]) {\n  if (gid >= p.n) { return; }\n"
+        ++ "  ulong idx = ulong(gid);\n  y[idx] = fma(p.alpha, x[idx], y[idx]);\n}\n\n",
+};
+
+/// Emits an Apple Silicon `simd_sum` fast-path threadgroup reduction kernel (1 barrier).
+msl_emit_simd_reduce(spec: MslKernelSpec) -> Utf8String | MslEmitError = match msl_validate_spec(spec) {
+    (e is MslEmitError) -> e,
+    _ -> {
+        rt = msl_int_str(spec.reduce_threads);
+        rt2 = msl_int_str(spec.reduce_threads * 2);
+        ns = msl_int_str(spec.reduce_threads div MSL[#simd_width]);
+        "kernel void zed_msl_reduce_sum_f32(\n    device const float* input [[buffer(0)]],\n"
+            ++ "    device float* block_out [[buffer(1)]],\n"
+            ++ "    constant MslReduceParams& p [[buffer(2)]],\n"
+            ++ "    uint tid [[thread_index_in_threadgroup]],\n"
+            ++ "    uint tgid [[threadgroup_position_in_grid]],\n"
+            ++ "    uint simd_lane [[thread_index_in_simdgroup]],\n"
+            ++ "    uint simd_id [[simdgroup_index_in_threadgroup]]) {\n  threadgroup float simd_partials["
+            ++ ns
+            ++ "];\n  ulong base = ulong(tgid) * "
+            ++ rt2
+            ++ "UL + ulong(tid);\n  float v = (base < ulong(p.n)) ? input[base] : 0.0f;\n"
+            ++ "  ulong base2 = base + "
+            ++ rt
+            ++ "UL;\n  if (base2 < ulong(p.n)) { v += input[base2]; }\n  float s = simd_sum(v);\n"
+            ++ "  if (simd_lane == 0u && simd_id < "
+            ++ ns
+            ++ "u) { simd_partials[simd_id] = s; }\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+            ++ "  if (simd_id == 0u) {\n    float b = (simd_lane < "
+            ++ ns
+            ++ "u) ? simd_partials[simd_lane] : 0.0f;\n    float tot = simd_sum(b);\n"
+            ++ "    if (simd_lane == 0u) { block_out[ulong(tgid)] = tot; }\n  }\n}\n\n"
+    },
+};
+
+/// Emits one bounds-checked 64-bit tile load assignment statement.
+local msl_tile_load(
+    lhs: Utf8String,
+    cond: Utf8String,
+    expr: Utf8String,
+    co: Utf8String,
+    cc: Utf8String,
+    zl: Utf8String,
+) -> Utf8String = lhs ++ " = (" ++ cond ++ ") ? " ++ co ++ expr ++ cc ++ " : " ++ zl ++ ";\n";
+
+/// Emits shared tile-load statements for MSL tiled GEMM (direct single-load when square).
+local msl_gemm_load_body(
+    spec: MslKernelSpec,
+    ta: Utf8String,
+    ab: Utf8String,
+    bb: Utf8String,
+    co: Utf8String,
+    cc: Utf8String,
+    zl: Utf8String,
+) -> Utf8String {
+    tm = msl_int_str(spec.tile_m);
+    tn = msl_int_str(spec.tile_n);
+    tk = msl_int_str(spec.tile_k);
+    ax = ab ++ "[ulong(row) * ulong(K) + ulong(ac)]";
+    bx = bb ++ "[ulong(br) * ulong(N) + ulong(col)]";
+    if spec.tile_m == spec.tile_k && spec.tile_n == spec.tile_k {
+        "    uint ac = t + tid.x;\n"
+            ++ msl_tile_load("    " ++ ta ++ "[tid.y][tid.x]", "row < M && ac < K", ax, co, cc, zl)
+            ++ "    uint br = t + tid.y;\n"
+            ++ msl_tile_load("    tileB[tid.y][tid.x]", "br < K && col < N", bx, co, cc, zl)
+    } else {
+        "    for (uint kk = tid.x; kk < "
+            ++ tk
+            ++ "u; kk += "
+            ++ tn
+            ++ "u) {\n      uint ac = t + kk;\n"
+            ++ msl_tile_load("      " ++ ta ++ "[tid.y][kk]", "row < M && ac < K", ax, co, cc, zl)
+            ++ "    }\n    for (uint kk = tid.y; kk < "
+            ++ tk
+            ++ "u; kk += "
+            ++ tm
+            ++ "u) {\n      uint br = t + kk;\n"
+            ++ msl_tile_load("      tileB[kk][tid.x]", "br < K && col < N", bx, co, cc, zl)
+            ++ "    }\n"
+    }
+}
+
+/// Emits common tiled GEMM prologue, `threadgroup` tiles, barriered K-loop, and custom epilogue.
+local msl_gemm_body(
+    spec: MslKernelSpec,
+    ty: Utf8String,
+    ta: Utf8String,
+    loads: Utf8String,
+    acc_init: Utf8String,
+    fma_stmt: Utf8String,
+    epilogue: Utf8String,
+) -> Utf8String {
+    tm = msl_int_str(spec.tile_m);
+    tn = msl_int_str(spec.tile_n);
+    tk = msl_int_str(spec.tile_k);
+    sa = msl_int_str(spec.tile_k + spec.pad_tg);
+    sb = msl_int_str(spec.tile_n + spec.pad_tg);
+    "  const uint M = dims.M; const uint N = dims.N; const uint K = dims.K;\n  threadgroup "
+        ++ ty
+        ++ " "
+        ++ ta
+        ++ "["
+        ++ tm
+        ++ "]["
+        ++ sa
+        ++ "];\n  threadgroup "
+        ++ ty
+        ++ " tileB["
+        ++ tk
+        ++ "]["
+        ++ sb
+        ++ "];\n  uint row = tgid.y * "
+        ++ tm
+        ++ "u + tid.y;\n  uint col = tgid.x * "
+        ++ tn
+        ++ "u + tid.x;\n"
+        ++ acc_init
+        ++ "  for (uint t = 0u; t < K; t += "
+        ++ tk
+        ++ "u) {\n"
+        ++ loads
+        ++ "    threadgroup_barrier(mem_flags::mem_threadgroup);\n    for (uint k = 0u; k < "
+        ++ tk
+        ++ "u; ++k) {\n"
+        ++ fma_stmt
+        ++ "    }\n    threadgroup_barrier(mem_flags::mem_threadgroup);\n  }\n"
+        ++ epilogue
+        ++ "}\n\n"
+}
+
+/// Emits an MSL 3.1 `threadgroup`-tiled FP32 GEMM kernel (`threadgroup float tile[16][16]`).
+msl_emit_tiled_gemm(spec: MslKernelSpec) -> Utf8String | MslEmitError = match msl_validate_spec(spec) {
+    (e is MslEmitError) -> e,
+    _ -> {
+        loads = msl_gemm_load_body(spec, "tile", "A", "B", "", "", "0.0f");
+        hdr = "kernel void zed_msl_tiled_gemm_f32(\n    device const float* A [[buffer(0)]],\n"
+            ++ "    device const float* B [[buffer(1)]],\n    device float* C [[buffer(2)]],\n"
+            ++ "    constant MslGemmDims& dims [[buffer(3)]],\n"
+            ++ "    uint2 tid [[thread_position_in_threadgroup]],\n"
+            ++ "    uint2 tgid [[threadgroup_position_in_grid]]) {\n";
+        epi = "  if (row < M && col < N) { C[ulong(row) * ulong(N) + ulong(col)] = acc; }\n";
+        hdr
+            ++ msl_gemm_body(
+                spec,
+                "float",
+                "tile",
+                loads,
+                "  float acc = 0.0f;\n",
+                "      acc = fma(tile[tid.y][k], tileB[k][tid.x], acc);\n",
+                epi,
+            )
+    },
+};
+
+/// Emits a cert-gated MSL 3.1 Ozaki II `int64_t`-accumulator CRT residue GEMM kernel.
+msl_emit_ozaki2_gemm(spec: MslKernelSpec) -> Utf8String | MslEmitError = match msl_validate_spec(spec) {
+    (e is MslEmitError) -> e,
+    _ -> if spec.is_cryptosafe { #cryptosafeSecretBranch } else if !spec.ozaki_cert_verified {
+        #unverifiedOzakiCert
+    } else if spec.ozaki_modulus < MSL[#min_ozaki_mod] || spec.ozaki_modulus > MSL[#max_ozaki_mod] {
+        #invalidOzakiModulus
+    } else {
+        loads = msl_gemm_load_body(spec, "tileA", "A_res", "B_res", "int32_t(", ")", "0");
+        hdr = "kernel void zed_msl_ozaki2_gemm_i64(\n    device const int8_t* A_res [[buffer(0)]],\n"
+            ++ "    device const int8_t* B_res [[buffer(1)]],\n    device int32_t* C_res [[buffer(2)]],\n"
+            ++ "    constant MslOzakiDims& dims [[buffer(3)]],\n"
+            ++ "    uint2 tid [[thread_position_in_threadgroup]],\n"
+            ++ "    uint2 tgid [[threadgroup_position_in_grid]]) {\n";
+        epi = "  if (row < M && col < N) {\n    int64_t m = int64_t(dims.modulus);\n"
+            ++ "    int64_t rem = acc % m;\n    if (rem < 0L) { rem += m; }\n"
+            ++ "    C_res[ulong(row) * ulong(N) + ulong(col)] = int32_t(rem);\n  }\n";
+        hdr
+            ++ msl_gemm_body(
+                spec,
+                "int32_t",
+                "tileA",
+                loads,
+                "  int64_t acc = 0L;\n",
+                "      acc += int64_t(tileA[tid.y][k]) * int64_t(tileB[k][tid.x]);\n",
+                epi,
+            )
+    },
+};
+
+/// Emits a complete MSL 3.1 compute module combining AXPY, `simd_sum` reduce, GEMM, and Ozaki II.
+msl_emit_module(spec: MslKernelSpec) -> Utf8String | MslEmitError = match msl_emit_axpy(spec) {
+    (e is MslEmitError) -> e,
+    (ax is Utf8String) -> match msl_emit_simd_reduce(spec) {
+        (e is MslEmitError) -> e,
+        (rd is Utf8String) -> match msl_emit_tiled_gemm(spec) {
+            (e is MslEmitError) -> e,
+            (gm is Utf8String) -> if spec.ozaki_cert_verified && !spec.is_cryptosafe {
+                match msl_emit_ozaki2_gemm(spec) {
+                    (e is MslEmitError) -> e,
+                    (oz is Utf8String) -> msl_emit_preamble() ++ ax ++ rd ++ gm ++ oz,
+                }
+            } else { msl_emit_preamble() ++ ax ++ rd ++ gm },
+        },
+    },
+};
+
+/// Returns `true` when byte [c] is an ASCII C/MSL identifier character.
+local msl_is_ident(c: int) -> bool = c >= 97 && c <= 122
+    || c >= 65 && c <= 90
+    || c >= 48 && c <= 57
+    || c == 95;
+
+/// Finds [needle] in `bs[lo..<hi]` (requiring C identifier boundaries when [whole] is `true`); `-1` on miss.
+local msl_scan(bs: Bytes, lo: int, hi: int, needle: Bytes, whole: bool) -> int = if needle.len == 0
+    || hi - lo < needle.len { -1 } else {
+    lim = hi - needle.len;
+    loop {
+        initial .i = lo;
+        initial .hit = -1;
+        while i <= lim && hit < 0;
+        m = loop k {
+            initial .ok = true;
+            while k < needle.len && ok;
+            ok' = bs[i + k] == needle[k];
+        }.ok;
+        ok_b = !whole
+            || (i == lo || !msl_is_ident(bs[i - 1]))
+                && (i + needle.len == hi || !msl_is_ident(bs[i + needle.len]));
+        if m && ok_b {
+            hit' = i;
+        } else {
+            i' = i + 1;
+        };
+    }.hit
+};
+
+/// Returns `true` when [tok] occurs as a whole C/MSL identifier inside `bs[lo..<hi]`.
+local msl_has_id(bs: Bytes, lo: int, hi: int, tok: Utf8String) -> bool = msl_scan(
+    bs,
+    lo,
+    hi,
+    tok.bytes(),
+    true,
+)
+    >= 0;
+
+/// Finds index of next newline byte at or after [pos] in `bs[pos..<n]`.
+local msl_find_eol(bs: Bytes, pos: int, n: int) -> int = loop {
+    initial .j = pos;
+    while j < n && bs[j] != 10;
+    j' = j + 1;
+}.j;
+
+/// Parses a non-negative base-10 integer starting at [pos] in `bs[pos..<hi]`; returns `-1` on miss.
+local msl_parse_uint(bs: Bytes, pos: int, hi: int) -> int = if pos >= hi || bs[pos] < 48 || bs[pos] > 57 {
+    -1
+} else {
+    loop {
+        initial i = pos;
+        initial .acc = 0;
+        while i < hi && bs[i] >= 48 && bs[i] <= 57;
+        acc' = acc * MSL[#dec_base] + (bs[i] - 48);
+        i' = i + 1;
+    }.acc
+};
+
+/// Returns byte size of an MSL scalar/vector element type declared on line `bs[lo..<hi]`.
+local msl_decl_elem_bytes(bs: Bytes, lo: int, hi: int) -> int = if msl_has_id(bs, lo, hi, "float4") {
+    16
+} else if msl_has_id(bs, lo, hi, "int64_t")
+    || msl_has_id(bs, lo, hi, "uint64_t")
+    || msl_has_id(bs, lo, hi, "float2") { 8 } else if msl_has_id(bs, lo, hi, "half")
+    || msl_has_id(bs, lo, hi, "int16_t")
+    || msl_has_id(bs, lo, hi, "uint16_t") { 2 } else if msl_has_id(bs, lo, hi, "int8_t")
+    || msl_has_id(bs, lo, hi, "uint8_t")
+    || msl_has_id(bs, lo, hi, "uchar") { 1 } else { 4 };
+
+/// Computes static byte footprint of a single `threadgroup` array declaration on `bs[lo..<hi]`.
+local msl_parse_tg_decl_bytes(bs: Bytes, lo: int, hi: int) -> int {
+    eb = msl_decl_elem_bytes(bs, lo, hi);
+    st = loop {
+        initial i = lo;
+        initial .prod = 1;
+        initial .dims = 0;
+        while i < hi;
+        if bs[i] == 91 {
+            v = msl_parse_uint(bs, i + 1, hi);
+            if v > 0 {
+                prod' = prod * v;
+                dims' = dims + 1;
+            };
+        };
+        i' = i + 1;
+    };
+    if st.dims > 0 then st.prod * eb else 0
+}
+
+/// Strips trailing `//` comment from line `bs[lo..<hi]`.
+local msl_strip_line_comment(bs: Bytes, lo: int, hi: int) -> int = loop {
+    initial .i = lo;
+    initial .end = hi;
+    while i + 1 < end;
+    if bs[i] == 47 && bs[i + 1] == 47 {
+        end' = i;
+    } else {
+        i' = i + 1;
+    };
+}.end;
+
+/// Scans MSL source [src] and returns the peak static `threadgroup` memory bytes per kernel.
+msl_scan_tg_mem_bytes(src: Utf8String) -> int {
+    bs = src.bytes();
+    n = bs.len;
+    tok_kern = "kernel void".bytes();
+    tok_tg = "threadgroup".bytes();
+    st = loop {
+        initial pos = 0;
+        initial .cur = 0;
+        initial .peak = 0;
+        while pos < n;
+        eol = msl_find_eol(bs, pos, n);
+        hi = msl_strip_line_comment(bs, pos, eol);
+        is_kern = msl_scan(bs, pos, hi, tok_kern, false) >= 0;
+        if is_kern && cur > peak {
+            peak' = cur;
+        };
+        tg_at = msl_scan(bs, pos, hi, tok_tg, true);
+        add_tg = if tg_at >= 0 then msl_parse_tg_decl_bytes(bs, tg_at, hi) else 0;
+        cur' = (if is_kern then 0 else cur) + add_tg;
+        pos' = if eol < n then eol + 1 else n;
+    };
+    if st.cur > st.peak then st.cur else st.peak
+}
+
+/// Returns `true` when code line `bs[lo..<hi]` contains a branch on a secret-tainted identifier.
+local msl_line_has_secret_branch(bs: Bytes, lo: int, hi: int) -> bool {
+    has_br = msl_has_id(bs, lo, hi, "if")
+        || msl_has_id(bs, lo, hi, "while")
+        || msl_has_id(bs, lo, hi, "for")
+        || msl_has_id(bs, lo, hi, "switch")
+        || msl_scan(bs, lo, hi, "?".bytes(), false) >= 0;
+    has_br
+        && (msl_scan(bs, lo, hi, "secret".bytes(), false) >= 0
+            || msl_has_id(bs, lo, hi, "sk")
+            || msl_has_id(bs, lo, hi, "priv")
+            || msl_has_id(bs, lo, hi, "nonce"))
+}
+
+/// Checks [src] for `@cryptosafe` secret-dependent branches (active if flag or annotation is set).
+local msl_has_cryptosafe_secret_branch(src: Utf8String, is_cryptosafe: bool) -> bool {
+    bs = src.bytes();
+    n = bs.len;
+    if !is_cryptosafe && msl_scan(bs, 0, n, "@cryptosafe".bytes(), false) < 0 { false } else {
+        loop {
+            initial pos = 0;
+            initial .bad = false;
+            while pos < n && !bad;
+            eol = msl_find_eol(bs, pos, n);
+            hi = msl_strip_line_comment(bs, pos, eol);
+            if msl_line_has_secret_branch(bs, pos, hi) {
+                bad' = true;
+            };
+            pos' = if eol < n then eol + 1 else n;
+        }.bad
+    }
+}
+
+/// Fail-closed MSL 3.1 source validator: enforces 32 KB threadgroup memory, <= 1024 threads/TG, `kernel void`
+/// entrypoint presence, and `@cryptosafe` secret-branch rejection.
+msl_validate_source(src: Utf8String, tg_mem_bytes: int, threads_per_tg: int, is_cryptosafe: bool) -> int
+    | MslVerifyError {
+    if threads_per_tg <= 0 || threads_per_tg > MSL[#max_tg_threads] { #threadsPerTgExceeded } else {
+        scanned = msl_scan_tg_mem_bytes(src);
+        eff_tg = if scanned > tg_mem_bytes then scanned else tg_mem_bytes;
+        if tg_mem_bytes < 0 || eff_tg > MSL[#tg_mem_limit_32k] { #tgMemLimitExceeded } else {
+            bs = src.bytes();
+            if msl_scan(bs, 0, bs.len, "kernel void ".bytes(), false) < 0 {
+                #missingKernelEntry
+            } else if msl_has_cryptosafe_secret_branch(src, is_cryptosafe) { #cryptosafeSecretBranch } else {
+                eff_tg
+            }
+        }
+    }
+}

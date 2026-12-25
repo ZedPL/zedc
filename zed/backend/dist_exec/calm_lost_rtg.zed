@@ -1,0 +1,415 @@
+//! `zed::backend::dist_exec::calm_lost_rtg` (`zed/backend/dist_exec/calm_lost_rtg.zed`, `PortCaps = []`).
+//! Core distributed execution invariants (Audit #21 F-08):
+//! 1. `#lost` cross-node partition edge tracking & fail-closed downstream propagation.
+//! 2. CALM monotonicity cone analysis & epoch barrier omission (omits barriers on proved-monotone cones;
+//!    retains barriers on `count`, negation, `else #notFound`, and stratified aggregates).
+//! 3. Tamper-evident wave lineage chains and `#idempotent(key)` replay deduplication.
+
+import frontier_sched.{SchedError, WaveBarrier, WaveSchedule, WaveTask, sched_build_wave_schedule};
+
+local cl_get(xs: [int], i: int, def: int) -> int = xs[i] else #outOfBounds -> @sentinel def;
+
+local cl_get_b(xs: [bool], i: int, def: bool) -> bool = xs[i] else #outOfBounds -> @sentinel def;
+
+local cl_set_b(xs: [bool], i: int, v: bool) -> [bool] = if i >= 0 && i < xs.len { xs.set(i, v) } else { xs };
+
+local cl_fill_bools(n: int, v: bool) -> [bool] = loop i {
+    initial .out: [bool] = [];
+    while i < n;
+    out' = out.push(v);
+}.out;
+
+local cl_mask42() -> int = 4398046511103;
+
+local cl_mix(st: int, val: int) -> int = bitAnd(
+    bitXor(bitAnd(st, cl_mask42()), bitAnd(val, cl_mask42())) * 1000003 + 1469598103,
+    cl_mask42(),
+);
+
+local cl_empty_barriers() -> [WaveBarrier] = [];
+
+local cl_empty_lineage() -> [WaveLineageRecord] = [];
+
+// --- Pillar 1: `#lost` Cross-Node Partition Edge Tracking & Fail-Closed Propagation ---
+
+/// Distributed node/wave liveness status (`#ok` or fail-closed `#lost`).
+type DistNodeStatus = #ok | #lost;
+
+/// Summary of fail-closed `#lost` propagation across a distributed task DAG and its cross-node edges.
+struct LostPropagationResult {
+    task_lost: [bool],
+    cross_node_edges: int,
+    lost_cross_edges: int,
+    lost_task_count: int,
+    healthy_task_count: int,
+    wave_status: DistNodeStatus,
+}
+
+/// Evaluates fail-closed liveness across a single edge `(src_node -> dst_node)`. Returns `#lost` if the
+/// source is `#lost`, destination worker is dead, or a cross-node link is down.
+lost_eval_edge(
+    src_status: DistNodeStatus,
+    src_node: int,
+    dst_node: int,
+    link_up: bool,
+    dst_alive: bool,
+) -> DistNodeStatus = match src_status {
+    #lost -> #lost,
+    #ok -> if !dst_alive || src_node != dst_node && !link_up then #lost else #ok,
+};
+
+local cl_failed_worker_map(failed_workers: [int]) -> int ->? bool = loop i {
+    initial .m: int ->? bool = Map();
+    while i < failed_workers.len;
+    m' = m.set(cl_get(failed_workers, i, -1), true);
+}.m;
+
+local cl_edges_valid(n: int, srcs: [int], dsts: [int]) -> bool = if srcs.len != dsts.len { false } else {
+    loop e {
+        initial .ok = true;
+        while e < srcs.len && ok;
+        u = cl_get(srcs, e, -1);
+        v = cl_get(dsts, e, -1);
+        ok' = u >= 0 && u < n && v >= 0 && v < n && u != v;
+    }.ok
+};
+
+local cl_lost_seed_tasks(
+    n: int,
+    task_nodes: [int],
+    edge_srcs: [int],
+    edge_dsts: [int],
+    failed_map: int ->? bool,
+    partitioned_edges: [bool],
+) -> [bool] {
+    base = loop i {
+        initial .lost: [bool] = [];
+        while i < n;
+        lost' = lost.push(failed_map.contains(cl_get(task_nodes, i, -1)));
+    }.lost;
+    loop e {
+        initial .lost = base;
+        while e < edge_srcs.len;
+        u = cl_get(edge_srcs, e, 0);
+        v = cl_get(edge_dsts, e, 0);
+        cross = cl_get(task_nodes, u, 0) != cl_get(task_nodes, v, 0);
+        part_cut = cross && cl_get_b(partitioned_edges, e, false);
+        lost' = if part_cut then cl_set_b(lost, v, true) else lost;
+    }.lost
+}
+
+local cl_lost_fixed_point(n: int, seed: [bool], edge_srcs: [int], edge_dsts: [int]) -> [bool] = loop {
+    initial iter = 0;
+    initial .lost = seed;
+    initial .changed = true;
+    while changed && iter < n;
+    step = loop e {
+        initial .cur = lost;
+        initial .any = false;
+        while e < edge_srcs.len;
+        u = cl_get(edge_srcs, e, 0);
+        v = cl_get(edge_dsts, e, 0);
+        prop = cl_get_b(cur, u, false) && !cl_get_b(cur, v, false);
+        cur' = if prop then cl_set_b(cur, v, true) else cur;
+        any' = any || prop;
+    };
+    lost' = step.cur;
+    changed' = step.any;
+    iter' = iter + 1;
+}.lost;
+
+/// Propagates `#lost` from failed workers and partitioned cross-node edges fail-closed across the DAG.
+lost_propagate_dag(
+    n: int,
+    task_nodes: [int],
+    edge_srcs: [int],
+    edge_dsts: [int],
+    failed_workers: [int],
+    partitioned_edges: [bool],
+) -> LostPropagationResult | #invalidTaskGraph = if n < 1
+    || task_nodes.len != n
+    || !cl_edges_valid(n, edge_srcs, edge_dsts)
+    || partitioned_edges.len != edge_srcs.len { #invalidTaskGraph } else {
+    fmap = cl_failed_worker_map(failed_workers);
+    seed = cl_lost_seed_tasks(n, task_nodes, edge_srcs, edge_dsts, fmap, partitioned_edges);
+    final_lost = cl_lost_fixed_point(n, seed, edge_srcs, edge_dsts);
+    ec = loop e {
+        initial .cross_cnt = 0;
+        initial .lost_cross = 0;
+        while e < edge_srcs.len;
+        u = cl_get(edge_srcs, e, 0);
+        v = cl_get(edge_dsts, e, 0);
+        is_cross = cl_get(task_nodes, u, 0) != cl_get(task_nodes, v, 0);
+        edge_lost = is_cross
+            && (cl_get_b(partitioned_edges, e, false)
+                || cl_get_b(final_lost, u, false)
+                || cl_get_b(final_lost, v, false));
+        cross_cnt' = if is_cross then cross_cnt + 1 else cross_cnt;
+        lost_cross' = if edge_lost then lost_cross + 1 else lost_cross;
+    };
+    lc = loop i {
+        initial .cnt = 0;
+        while i < n;
+        cnt' = if cl_get_b(final_lost, i, false) then cnt + 1 else cnt;
+    }.cnt;
+    LostPropagationResult(
+        task_lost: final_lost,
+        cross_node_edges: ec.cross_cnt,
+        lost_cross_edges: ec.lost_cross,
+        lost_task_count: lc,
+        healthy_task_count: n - lc,
+        wave_status: if lc > 0 || ec.lost_cross > 0 then #lost else #ok,
+    )
+};
+
+// --- Pillar 2: CALM Monotonicity Cone Analysis & Epoch Barrier Omission ---
+
+/// CALM op kinds: `0=map, 1=filter, 2=union, 3=join` (monotone);
+/// `4=count, 5=negation, 6=else#notFound, 7=stratified_agg` (non-monotone, barrier-requiring).
+calm_op_is_monotone(op_kind: int) -> bool = op_kind is int[0..=3];
+
+/// Returns `true` when [op_kind] requires a coordination epoch barrier (fail-closed on unknown op kinds).
+calm_op_requires_barrier(op_kind: int) -> bool = !calm_op_is_monotone(op_kind);
+
+/// Computes proved-monotone cones across a DAG: `cone[v] == true` iff `v` and all upstream ancestors are
+/// CALM-monotone (`0..=3`). Any `count` (4), negation (5), `else #notFound` (6), or unknown op taints its
+/// downstream cone.
+calm_analyze_monotone_cones(n: int, op_kinds: [int], edge_srcs: [int], edge_dsts: [int]) -> [bool]
+    | #invalidTaskGraph = if n < 1 || op_kinds.len != n || !cl_edges_valid(n, edge_srcs, edge_dsts) {
+    #invalidTaskGraph
+} else {
+    seed = loop i {
+        initial .out: [bool] = [];
+        while i < n;
+        out' = out.push(calm_op_is_monotone(cl_get(op_kinds, i, -1)));
+    }.out;
+    loop {
+        initial iter = 0;
+        initial .cone = seed;
+        initial .changed = true;
+        while changed && iter < n;
+        step = loop e {
+            initial .cur = cone;
+            initial .any = false;
+            while e < edge_srcs.len;
+            u = cl_get(edge_srcs, e, 0);
+            v = cl_get(edge_dsts, e, 0);
+            taint = !cl_get_b(cur, u, false) && cl_get_b(cur, v, false);
+            cur' = if taint then cl_set_b(cur, v, false) else cur;
+            any' = any || taint;
+        };
+        cone' = step.cur;
+        changed' = step.any;
+        iter' = iter + 1;
+    }.cone
+};
+
+/// CALM-optimized wave schedule retaining epoch barriers only before non-monotone waves.
+struct CalmWavePlan {
+    schedule: WaveSchedule,
+    kept_barriers: [WaveBarrier],
+    omitted_barrier_count: int,
+    monotone_cone_flags: [bool],
+    wave_barriers_required: [bool],
+}
+
+local cl_wave_needs_barrier(sched: WaveSchedule, w: int, cones: [bool], op_kinds: [int]) -> bool {
+    lo = cl_get(sched.wave_offsets, w, 0);
+    hi = cl_get(sched.wave_offsets, w + 1, lo);
+    loop {
+        initial pos = lo;
+        initial .req = false;
+        while pos < hi && !req;
+        tidx = cl_get(sched.ordered_task_indices, pos, 0);
+        mono = cl_get_b(cones, tidx, false) && calm_op_is_monotone(cl_get(op_kinds, tidx, -1));
+        req' = !mono;
+        pos' = pos + 1;
+    }.req
+}
+
+/// Builds a lexicographic `(epoch, loop_iter, rank)` wave schedule and applies CALM monotonicity analysis:
+/// omits epoch barriers on proved-monotone cones while keeping barriers on `count`, negation, and
+/// `else #notFound` waves.
+calm_build_wave_schedule(
+    tasks: [WaveTask],
+    op_kinds: [int],
+    edge_srcs: [int],
+    edge_dsts: [int],
+    num_devices: int,
+) -> CalmWavePlan | SchedError = if op_kinds.len != tasks.len { #invalidTaskGraph } else {
+    match sched_build_wave_schedule(tasks, edge_srcs, edge_dsts, num_devices) {
+        #unverifiedBarrier -> #unverifiedBarrier,
+        #frontierRegression -> #frontierRegression,
+        #invalidDeviceCount -> #invalidDeviceCount,
+        #invalidTaskGraph -> #invalidTaskGraph,
+        sched -> match calm_analyze_monotone_cones(tasks.len, op_kinds, edge_srcs, edge_dsts) {
+            #invalidTaskGraph -> #invalidTaskGraph,
+            cones -> {
+                nw = sched.wave_ranks.len;
+                filt = loop {
+                    initial w = 1;
+                    initial .kept = cl_empty_barriers();
+                    initial .omitted = 0;
+                    initial .req_flags: [bool] = [false];
+                    while w < nw;
+                    needs = cl_wave_needs_barrier(sched, w, cones, op_kinds);
+                    req_flags' = req_flags.push(needs);
+                    kept' = if needs && w - 1 < sched.barriers.len { kept.push(sched.barriers[w - 1]) } else {
+                        kept
+                    };
+                    omitted' = if needs then omitted else omitted + 1;
+                    w' = w + 1;
+                };
+                CalmWavePlan(
+                    schedule: sched,
+                    kept_barriers: filt.kept,
+                    omitted_barrier_count: filt.omitted,
+                    monotone_cone_flags: cones,
+                    wave_barriers_required: filt.req_flags,
+                )
+            },
+        },
+    }
+};
+
+// --- Pillar 3: Wave Lineage Chains & `#idempotent(key)` Replay Deduplication ---
+
+/// Tamper-evident per-wave lineage and idempotency token record.
+struct WaveLineageRecord {
+    wave_id: int,
+    epoch: int,
+    loop_iter: int,
+    rank: int,
+    parent_lineage_hash: int,
+    lineage_hash: int,
+    idempotency_key: int,
+}
+
+local cl_wave_lineage_hash(
+    parent_hash: int,
+    wave_id: int,
+    epoch: int,
+    loop_iter: int,
+    rank: int,
+    task_digest: int,
+) -> int {
+    h0 = cl_mix(2199023255579, parent_hash);
+    h1 = cl_mix(h0, wave_id);
+    h2 = cl_mix(h1, epoch);
+    h3 = cl_mix(h2, loop_iter);
+    h4 = cl_mix(h3, rank);
+    cl_mix(h4, task_digest) + 1
+}
+
+local cl_idempotency_key(lineage_hash: int, epoch: int, loop_iter: int, rank: int) -> int {
+    h0 = cl_mix(3141592653589, lineage_hash);
+    h1 = cl_mix(h0, epoch * 65537 + loop_iter * 257 + rank);
+    h1 + 1
+}
+
+/// Computes the deterministic chained wave lineage & `#idempotent(key)` tokens for every wave in [sched].
+rtg_build_wave_lineage(sched: WaveSchedule, tasks: [WaveTask]) -> [WaveLineageRecord] {
+    nw = sched.wave_ranks.len;
+    loop w {
+        initial prev_hash = 0;
+        initial .out = cl_empty_lineage();
+        while w < nw;
+        lo = cl_get(sched.wave_offsets, w, 0);
+        hi = cl_get(sched.wave_offsets, w + 1, lo);
+        tdig = loop {
+            initial pos = lo;
+            initial .acc = 17;
+            while pos < hi;
+            tidx = cl_get(sched.ordered_task_indices, pos, 0);
+            tid = if tidx >= 0 && tidx < tasks.len then tasks[tidx].task_id else -1;
+            pval = if tidx >= 0 && tidx < tasks.len then tasks[tidx].payload_val else 0;
+            acc' = cl_mix(cl_mix(acc, tid), pval);
+            pos' = pos + 1;
+        }.acc;
+        ep = cl_get(sched.wave_epochs, w, 0);
+        it = cl_get(sched.wave_iters, w, 0);
+        rk = cl_get(sched.wave_ranks, w, 0);
+        wid = w + 1;
+        lhash = cl_wave_lineage_hash(prev_hash, wid, ep, it, rk, tdig);
+        ikey = cl_idempotency_key(lhash, ep, it, rk);
+        out' = out.push(
+            WaveLineageRecord(
+                wave_id: wid,
+                epoch: ep,
+                loop_iter: it,
+                rank: rk,
+                parent_lineage_hash: prev_hash,
+                lineage_hash: lhash,
+                idempotency_key: ikey,
+            ),
+        );
+        prev_hash' = lhash;
+    }.out
+}
+
+/// Verifies parent-hash linkage and key integrity across a wave lineage chain; fails closed with
+/// `#lineageBroken` on any gap, tamper, or parent-hash mismatch.
+rtg_verify_lineage_chain(chain: [WaveLineageRecord]) -> #ok | #lineageBroken = if chain.len == 0 {
+    #lineageBroken
+} else {
+    ok = loop i {
+        initial expected_parent = 0;
+        initial .valid = true;
+        while i < chain.len && valid;
+        rec = chain[i];
+        expected_key = cl_idempotency_key(rec.lineage_hash, rec.epoch, rec.loop_iter, rec.rank);
+        valid' = rec.wave_id == i + 1
+            && rec.parent_lineage_hash == expected_parent
+            && rec.lineage_hash > 0
+            && rec.idempotency_key == expected_key;
+        expected_parent' = rec.lineage_hash;
+    }.valid;
+    if ok then #ok else #lineageBroken
+};
+
+/// Outcome of applying a wave under `#idempotent(key)` at-most-once replay deduplication.
+type IdempotentResult = #executed(key: int, digest: int)
+    | #idempotent(key: int, cached_digest: int)
+    | #lineageMismatch;
+
+/// Worker/coordinator ledger tracking applied `#idempotent(key)` wave digests and lineage hashes.
+struct IdempotentLedger {
+    applied_digests: int ->? int,
+    applied_lineages: int ->? int,
+    exec_count: int,
+    dedup_hits: int,
+}
+
+/// Constructs an empty [IdempotentLedger].
+idempotent_ledger_new() -> IdempotentLedger = IdempotentLedger(
+    applied_digests: Map(),
+    applied_lineages: Map(),
+    exec_count: 0,
+    dedup_hits: 0,
+);
+
+/// Applies a wave with `(key, lineage_hash, wave_digest)` under at-most-once `#idempotent(key)` semantics.
+/// Replays with matching lineage return `#idempotent(key, cached_digest)` without re-execution; replays with
+/// a conflicting lineage fail closed with `#lineageMismatch`.
+idempotent_apply_wave(ledger: IdempotentLedger, key: int, lineage_hash: int, wave_digest: int) -> (
+    IdempotentLedger,
+    IdempotentResult,
+) = match ledger.applied_digests.get(key) {
+    #notFound -> {
+        next = ledger with {
+            applied_digests = ledger.applied_digests.set(key, wave_digest),
+            applied_lineages = ledger.applied_lineages.set(key, lineage_hash),
+            exec_count = ledger.exec_count + 1,
+        };
+        (next, #executed(key:, digest: wave_digest))
+    },
+    prev_digest -> {
+        prev_lin = ledger.applied_lineages.get(key) else #notFound -> @sentinel -1;
+        if prev_lin != lineage_hash { (ledger, #lineageMismatch) } else {
+            (
+                ledger with { dedup_hits = ledger.dedup_hits + 1 },
+                #idempotent(key:, cached_digest: prev_digest),
+            )
+        }
+    },
+};

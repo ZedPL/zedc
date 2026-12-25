@@ -1,0 +1,309 @@
+//! Audit #21 regression & invariant tests for `zed/backend/dist_exec/` (`PortCaps = []`). Covers F-08
+//! (`#lost` cross-node partition propagation, CALM monotone barrier omission, wave lineage &
+//! `#idempotent(key)` replay deduplication), F-17 (unified `DistWorkerState`), F-18 (`DupHeap` SSA alias
+//! output), F-19 (lexicographic `(epoch, loop_iter, rank)` wave partitioning), and F-20 (full 256-bit
+//! `ClosureKey256` keys and single-pass BLAKE3 verification).
+
+import calm_lost_rtg.{
+    WaveLineageRecord,
+    calm_analyze_monotone_cones,
+    calm_build_wave_schedule,
+    calm_op_is_monotone,
+    calm_op_requires_barrier,
+    idempotent_apply_wave,
+    idempotent_ledger_new,
+    lost_eval_edge,
+    lost_propagate_dag,
+    rtg_build_wave_lineage,
+    rtg_verify_lineage_chain,
+};
+import closure_ship.{
+    dist_blake3_u8,
+    ship_closure_key256,
+    ship_encode_closure_frame,
+    ship_verify_and_hash_frame,
+};
+import frontier_sched.{WaveTask, sched_build_wave_schedule};
+import session_verify.{dist_worker_install_frame};
+import types.{
+    ClosureKey256,
+    closure_key256_eq,
+    dist_worker_has_key256,
+    dist_worker_mark_lost,
+    dist_worker_put_key256,
+    dist_worker_state_empty,
+};
+import verify_pipe.{verify_zir_and_rc};
+
+local set_at(xs: [int], idx: int, val: int) -> [int] = if idx >= 0 && idx < xs.len { xs.set(idx, val) } else {
+    xs
+};
+
+/// F-17 + F-20: verifies unified `DistWorkerState`, full 256-bit `ClosureKey256` collision immunity,
+/// single-pass BLAKE3 verification, and `#lost` worker eviction fail-closed rejection.
+test_f17_unified_worker_and_f20_keys256() -> bool {
+    w0 = dist_worker_state_empty(1, 10, 4242, 16);
+    // Two distinct 256-bit keys sharing an identical 64-bit `w0` prefix (collision under 64-bit truncation).
+    k1 = ClosureKey256(w0: 9876543210123, w1: 111, w2: 222, w3: 333);
+    k2 = ClosureKey256(w0: 9876543210123, w1: 111, w2: 222, w3: 999);
+    w1 = dist_worker_put_key256(w0, k1, 128);
+    w2 = dist_worker_put_key256(w1, k2, 256);
+    w3 = dist_worker_put_key256(w2, k1, 128);
+    key256_ok = !closure_key256_eq(k1, k2)
+        && w1.cached_count == 1
+        && dist_worker_has_key256(w1, k1)
+        && !dist_worker_has_key256(w1, k2)
+        && w2.cached_count == 2
+        && dist_worker_has_key256(w2, k1)
+        && dist_worker_has_key256(w2, k2)
+        && w3.cached_count == 2;
+    // Full 256-bit BLAKE3 digest preserves all 4x64-bit words and single-pass frame verification works.
+    frame = ship_encode_closure_frame(
+        16,
+        false,
+        false,
+        10,
+        4242,
+        3,
+        [0, 0, 1, 9],
+        [0, 0, 0, 0],
+        [-1, -1, 0, 2],
+        [-1, -1, 1, -1],
+        2,
+        [2, 1, 2, 1, 1, 0],
+    );
+    sp_ok = match ship_verify_and_hash_frame(frame) {
+        (#corruptClosure | #hashMismatch) -> false,
+        dg -> {
+            fk = ship_closure_key256(dg);
+            dg.len == 8 && (fk.w0 != 0 || fk.w1 != 0) && (fk.w2 != 0 || fk.w3 != 0)
+        },
+    };
+    inst_ok = match dist_worker_install_frame(w0, frame) {
+        (wi, vc) -> {
+            fk = ship_closure_key256(vc.hash_words);
+            wi.cached_count == 1 && dist_worker_has_key256(wi, fk)
+        },
+        _ -> false,
+    };
+    // Tampered frame fails closed; evicted `#lost` worker rejects installation with `#lost`.
+    tampered = set_at(frame, frame.len - 1, bitXor(frame[frame.len - 1], 1));
+    w_lost = dist_worker_mark_lost(w0);
+    fail_ok = match ship_verify_and_hash_frame(tampered) { #hashMismatch -> true, _ -> false }
+        && match dist_worker_install_frame(w_lost, frame) { #lost -> true, _ -> false };
+    key256_ok && sp_ok && inst_ok && fail_ok
+}
+
+/// F-18: verifies `DupHeap` sets `is_heap[i] = true` with shared RC alias root so consuming `DupHeap`'s SSA
+/// output passes Check 3, while leaks, use-after-free, and non-unique reuse fail closed.
+test_f18_dup_heap_ssa_output_and_rc() -> bool {
+    // Audit #21 empirical probe `dup_use_output`: Alloc(0), Dup(1<-0), Drop(2<-0), Return(3<-1).
+    dup_ret_out = verify_zir_and_rc([3, 4, 7, 9], [1, 1, 0, 1], [-1, 0, 0, 1], [-1, -1, -1, -1], 3) is #ok;
+    // Chained DupHeap + UseBorrow on dup output + Drop original + Consume dup1 + Return dup2.
+    dup_chain = verify_zir_and_rc(
+        [3, 4, 4, 5, 7, 6, 9],
+        [1, 1, 1, 0, 0, 0, 1],
+        [-1, 0, 1, 2, 0, 1, 2],
+        [-1, -1, -1, -1, -1, -1, -1],
+        6,
+    ) is #ok;
+    // Leak: Alloc(0), Dup(1<-0), Return(2<-1) leaves rc=1 -> `#invalidZirOrRc`.
+    leak_rej = verify_zir_and_rc([3, 4, 9], [1, 1, 1], [-1, 0, 1], [-1, -1, -1], 2) is #invalidZirOrRc;
+    // Use-after-free via dup alias: Alloc(0), Dup(1<-0), Drop(0), Drop(1), Borrow(1) -> `#invalidZirOrRc`.
+    uaf_rej = verify_zir_and_rc(
+        [3, 4, 7, 7, 5, 0, 9],
+        [1, 1, 0, 0, 0, 0, 0],
+        [-1, 0, 0, 1, 1, -1, 5],
+        [-1, -1, -1, -1, -1, -1, -1],
+        6,
+    ) is #invalidZirOrRc;
+    // Non-unique ReuseHeap on dup alias while rc == 2 -> `#invalidZirOrRc`.
+    reuse_rej = verify_zir_and_rc(
+        [3, 4, 8, 7, 9],
+        [1, 1, 1, 0, 1],
+        [-1, 0, 1, 0, 2],
+        [-1, -1, -1, -1, -1],
+        4,
+    ) is #invalidZirOrRc;
+    dup_ret_out && dup_chain && leak_rej && uaf_rej && reuse_rej
+}
+
+/// F-19: verifies lexicographic `(epoch, loop_iter, rank)` wave ordering & partitioning so distinct epochs or
+/// loop iterations with identical rank NEVER merge into a single wave.
+test_f19_epoch_iter_rank_wave_partition() -> bool {
+    // Audit #21 empirical probe `probe_dist2` (scrambled input order): 3 distinct waves, 2 barriers.
+    tasks = [
+        WaveTask(task_id: 2, epoch: 2, loop_iter: 9, rank: 2, payload_val: 30, cert_verified: true),
+        WaveTask(task_id: 1, epoch: 1, loop_iter: 5, rank: 1, payload_val: 20, cert_verified: true),
+        WaveTask(task_id: 0, epoch: 0, loop_iter: 0, rank: 1, payload_val: 10, cert_verified: true),
+    ];
+    p1_ok = match sched_build_wave_schedule(tasks, [2, 1], [1, 0], 4) {
+        (#unverifiedBarrier | #frontierRegression | #invalidDeviceCount | #invalidTaskGraph) -> false,
+        s -> s.wave_ranks.len == 3
+            && s.wave_epochs[0] == 0
+            && s.wave_epochs[1] == 1
+            && s.wave_epochs[2] == 2
+            && s.wave_iters[0] == 0
+            && s.wave_iters[1] == 5
+            && s.wave_iters[2] == 9
+            && s.wave_ranks[0] == 1
+            && s.wave_ranks[1] == 1
+            && s.wave_ranks[2] == 2
+            && s.barriers.len == 2
+            && s.barriers[0].epoch == 1
+            && s.barriers[0].loop_iter == 5
+            && s.barriers[1].epoch == 2
+            && s.barriers[1].loop_iter == 9,
+    };
+    // Same epoch, same rank, distinct `loop_iter` MUST stay in 2 separate waves.
+    it_tasks = [
+        WaveTask(task_id: 10, epoch: 0, loop_iter: 1, rank: 1, payload_val: 7, cert_verified: true),
+        WaveTask(task_id: 11, epoch: 0, loop_iter: 0, rank: 1, payload_val: 5, cert_verified: true),
+    ];
+    p2_ok = match sched_build_wave_schedule(it_tasks, [1], [0], 2) {
+        (#unverifiedBarrier | #frontierRegression | #invalidDeviceCount | #invalidTaskGraph) -> false,
+        s -> s.wave_ranks.len == 2 && s.wave_iters[0] == 0 && s.wave_iters[1] == 1 && s.barriers.len == 1,
+    };
+    // Epoch regression must fail closed with `#frontierRegression`.
+    reg_ok = match sched_build_wave_schedule(tasks, [0], [2], 2) { #frontierRegression -> true, _ -> false };
+    p1_ok && p2_ok && reg_ok
+}
+
+/// F-08 Pillar 1: verifies `#lost` cross-node partition edge tracking & fail-closed DAG propagation.
+test_f08_lost_cross_node_propagation() -> bool {
+    // 5-task DAG across 3 nodes: 0(n0) -> 1(n1) -> 2(n1) -> 3(n2) -> 4(n2).
+    nodes = [0, 1, 1, 2, 2];
+    srcs = [0, 1, 2, 3];
+    dsts = [1, 2, 3, 4];
+    ok_res = match lost_propagate_dag(5, nodes, srcs, dsts, [], [false, false, false, false]) {
+        #invalidTaskGraph -> false,
+        r -> r.wave_status is #ok
+            && r.cross_node_edges == 2
+            && r.lost_cross_edges == 0
+            && r.lost_task_count == 0
+            && r.healthy_task_count == 5,
+    };
+    // Partitioning cross-node edge 0 (n0->n1) marks tasks 1, 2, 3, 4 as `#lost` (task 0 stays healthy).
+    part_res = match lost_propagate_dag(5, nodes, srcs, dsts, [], [true, false, false, false]) {
+        #invalidTaskGraph -> false,
+        r -> r.wave_status is #lost
+            && r.cross_node_edges == 2
+            && r.lost_cross_edges == 2
+            && r.lost_task_count == 4
+            && r.healthy_task_count == 1
+            && !r.task_lost[0]
+            && r.task_lost[1]
+            && r.task_lost[4],
+    };
+    // Worker 2 eviction marks tasks 3, 4 as `#lost` while upstream tasks 0, 1, 2 remain healthy.
+    evict_res = match lost_propagate_dag(5, nodes, srcs, dsts, [2], [false, false, false, false]) {
+        #invalidTaskGraph -> false,
+        r -> r.wave_status is #lost
+            && r.lost_task_count == 2
+            && r.healthy_task_count == 3
+            && !r.task_lost[2]
+            && r.task_lost[3]
+            && r.task_lost[4],
+    };
+    edge_ok = lost_eval_edge(#ok, 0, 0, false, true) is #ok
+        && lost_eval_edge(#ok, 0, 1, false, true) is #lost
+        && lost_eval_edge(#ok, 0, 1, true, false) is #lost
+        && lost_eval_edge(#lost, 0, 0, true, true) is #lost;
+    ok_res && part_res && evict_res && edge_ok
+}
+
+/// F-08 Pillar 2: verifies CALM monotone barrier omission (omits barriers on proved-monotone cones; keeps
+/// barriers on `count`, negation, `else #notFound`, and unknown ops).
+test_f08_calm_monotone_barrier_omission() -> bool {
+    op_ok = calm_op_is_monotone(0)
+        && calm_op_is_monotone(3)
+        && calm_op_requires_barrier(4)
+        && calm_op_requires_barrier(5)
+        && calm_op_requires_barrier(6)
+        && calm_op_requires_barrier(99);
+    ts = [
+        WaveTask(task_id: 0, epoch: 0, loop_iter: 0, rank: 0, payload_val: 1, cert_verified: true),
+        WaveTask(task_id: 1, epoch: 1, loop_iter: 0, rank: 1, payload_val: 2, cert_verified: true),
+        WaveTask(task_id: 2, epoch: 2, loop_iter: 0, rank: 2, payload_val: 3, cert_verified: true),
+        WaveTask(task_id: 3, epoch: 3, loop_iter: 0, rank: 3, payload_val: 4, cert_verified: true),
+    ];
+    srcs = [0, 1, 2];
+    dsts = [1, 2, 3];
+    // Pure monotone cone: map(0) -> filter(1) -> union(2) -> join(3) omits all 3 epoch barriers.
+    mono_ok = match calm_build_wave_schedule(ts, [0, 1, 2, 3], srcs, dsts, 4) {
+        (#unverifiedBarrier | #frontierRegression | #invalidDeviceCount | #invalidTaskGraph) -> false,
+        p -> p.omitted_barrier_count == 3 && p.kept_barriers.len == 0 && p.monotone_cone_flags[3],
+    };
+    // Mixed cone with `count` (4) at wave 2: omits wave-1 barrier, keeps barriers at wave 2 and wave 3.
+    count_ok = match calm_build_wave_schedule(ts, [0, 1, 4, 0], srcs, dsts, 4) {
+        (#unverifiedBarrier | #frontierRegression | #invalidDeviceCount | #invalidTaskGraph) -> false,
+        p -> p.omitted_barrier_count == 1
+            && p.kept_barriers.len == 2
+            && !p.wave_barriers_required[1]
+            && p.wave_barriers_required[2]
+            && p.wave_barriers_required[3],
+    };
+    // Negation (5) and `else #notFound` (6) at wave 1 & wave 2 keep barriers.
+    neg_nf_ok = match calm_build_wave_schedule(ts, [0, 5, 6, 1], srcs, dsts, 2) {
+        (#unverifiedBarrier | #frontierRegression | #invalidDeviceCount | #invalidTaskGraph) -> false,
+        p -> p.omitted_barrier_count == 0 && p.kept_barriers.len == 3,
+    };
+    cone_bad = match calm_analyze_monotone_cones(0, [], [], []) { #invalidTaskGraph -> true, _ -> false };
+    op_ok && mono_ok && count_ok && neg_nf_ok && cone_bad
+}
+
+/// F-08 Pillar 3: verifies tamper-evident wave lineage chains and `#idempotent(key)` replay deduplication.
+test_f08_wave_lineage_and_idempotent_dedup() -> bool {
+    ts = [
+        WaveTask(task_id: 1, epoch: 0, loop_iter: 0, rank: 1, payload_val: 11, cert_verified: true),
+        WaveTask(task_id: 2, epoch: 1, loop_iter: 0, rank: 1, payload_val: 22, cert_verified: true),
+        WaveTask(task_id: 3, epoch: 2, loop_iter: 0, rank: 2, payload_val: 33, cert_verified: true),
+    ];
+    match sched_build_wave_schedule(ts, [0, 1], [1, 2], 2) {
+        (#unverifiedBarrier | #frontierRegression | #invalidDeviceCount | #invalidTaskGraph) -> false,
+        sched -> {
+            chain = rtg_build_wave_lineage(sched, ts);
+            lin_ok = chain.len == 3
+                && chain[0].parent_lineage_hash == 0
+                && chain[1].parent_lineage_hash == chain[0].lineage_hash
+                && chain[2].parent_lineage_hash == chain[1].lineage_hash
+                && rtg_verify_lineage_chain(chain) is #ok;
+            // Tamper with parent hash -> `#lineageBroken`.
+            bad_rec = chain[1] with { parent_lineage_hash = chain[1].parent_lineage_hash + 1 };
+            bad_chain = [chain[0], bad_rec, chain[2]];
+            tamper_ok = rtg_verify_lineage_chain(bad_chain) is #lineageBroken
+                && rtg_verify_lineage_chain([]) is #lineageBroken;
+            // `#idempotent(key)` replay deduplication + lineage-mismatch fail-closed check.
+            r0 = chain[0];
+            l0 = idempotent_ledger_new();
+            (l1, res1) = idempotent_apply_wave(l0, r0.idempotency_key, r0.lineage_hash, 777);
+            (l2, res2) = idempotent_apply_wave(l1, r0.idempotency_key, r0.lineage_hash, 999);
+            (l3, res3) = idempotent_apply_wave(l2, r0.idempotency_key, r0.lineage_hash + 1, 777);
+            idem_ok = match res1 {
+                #executed(key:, digest:) -> key == r0.idempotency_key && digest == 777,
+                _ -> false,
+            }
+                && match res2 {
+                    #idempotent(key:, cached_digest:) -> key == r0.idempotency_key && cached_digest == 777,
+                    _ -> false,
+                }
+                && res3 is #lineageMismatch
+                && l1.exec_count == 1
+                && l2.exec_count == 1
+                && l2.dedup_hits == 1
+                && l3.dedup_hits == 1;
+            lin_ok && tamper_ok && idem_ok
+        },
+    }
+}
+
+/// CLI entrypoint running all Audit #21 `dist_exec` regression tests; returns `0` on pass, `1` on fail.
+main() -> int {
+    ok = test_f17_unified_worker_and_f20_keys256()
+        && test_f18_dup_heap_ssa_output_and_rc()
+        && test_f19_epoch_iter_rank_wave_partition()
+        && test_f08_lost_cross_node_propagation()
+        && test_f08_calm_monotone_barrier_omission()
+        && test_f08_wave_lineage_and_idempotent_dedup();
+    if ok then 0 else 1
+}
