@@ -40,6 +40,17 @@ validate_release_tag() {
 
 resolve_source_tag() {
   local ver=""
+  if [ -n "${GITHUB_REF:-}" ]; then
+    case "$GITHUB_REF" in
+      refs/tags/v*)
+        local ref_tag="${GITHUB_REF#refs/tags/}"
+        if printf '%s' "${ref_tag#v}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'; then
+          printf '%s\n' "$ref_tag"
+          return 0
+        fi
+        ;;
+    esac
+  fi
   if [ -f "$REPO_ROOT/flake.nix" ]; then
     ver="$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$REPO_ROOT/flake.nix" | head -n 1)"
   fi
@@ -75,8 +86,13 @@ sync_tool_version() {
     rm -f "$tmp_file"
     die "failed to verify injected ZED_TOOL_VERSION=\"${ver}\" in ${target_file}"
   fi
+  if grep -Eq '^ZED_RELEASE_VERSION[[:space:]]*[:=]' "$tmp_file" \
+    && ! grep -Fxq 'ZED_RELEASE_VERSION: Utf8String = ZED_TOOL_VERSION;' "$tmp_file"; then
+    rm -f "$tmp_file"
+    die "ZED_RELEASE_VERSION in ${target_file} must alias ZED_TOOL_VERSION (single-source R5 invariant)"
+  fi
   mv -f "$tmp_file" "$target_file"
-  echo "==> Synced R5 ZED_TOOL_VERSION=\"${ver}\" in ${target_file}" >&2
+  echo "==> Synced R5 ZED_TOOL_VERSION/ZED_RELEASE_VERSION=\"${ver}\" in ${target_file}" >&2
 }
 
 cleanup_on_exit() {
@@ -482,10 +498,27 @@ verify_multicall_versions() {
   local expected_ver="$2"
   local runner_cmd="${3:-}"
   local ext="${4:-}"
-  local tool
+  local tool zedc_bin ver_json mcp_init
   for tool in zedc zedi zedsh; do
     verify_cli_version_output "${bin_dir}/${tool}${ext}" "$expected_ver" "$runner_cmd"
   done
+  zedc_bin="${bin_dir}/zedc${ext}"
+  if [ -n "$runner_cmd" ]; then
+    # shellcheck disable=SC2086
+    ver_json="$(ZED_S1_VERIFY_LIVE_ZERO=1 $runner_cmd "$zedc_bin" version --json | tr -d '\r\n')"
+    # shellcheck disable=SC2086
+    mcp_init="$(printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n' | ZED_S1_VERIFY_LIVE_ZERO=1 $runner_cmd "$zedc_bin" mcp --once | tr -d '\r\n')"
+  else
+    ver_json="$(ZED_S1_VERIFY_LIVE_ZERO=1 "$zedc_bin" version --json | tr -d '\r\n')"
+    mcp_init="$(printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n' | ZED_S1_VERIFY_LIVE_ZERO=1 "$zedc_bin" mcp --once | tr -d '\r\n')"
+  fi
+  if ! printf '%s\n' "$ver_json" | grep -Fq "\"version\":\"${expected_ver}\""; then
+    die "zedc version --json printed '${ver_json}', which does not match expected tag version '${expected_ver}'"
+  fi
+  if ! printf '%s\n' "$mcp_init" | grep -Fq "\"serverInfo\":{\"name\":\"zedc-mcp\",\"version\":\"${expected_ver}\"}"; then
+    die "zedc mcp initialize printed '${mcp_init}', which does not match expected tag version '${expected_ver}'"
+  fi
+  echo "  [version] zedc version --json & mcp initialize: ${expected_ver}"
 }
 
 infer_expected_ver_from_bin_dir() {
@@ -680,9 +713,14 @@ cmd_build_native() {
 
   cp "$final_bin" "$stage_dir/bin/zedc${ext}"
   install_multicall_links "$stage_dir/bin" "$target_id"
+  local staged_archive_ver
+  staged_archive_ver="$(infer_expected_ver_from_bin_dir "$stage_dir/bin")"
+  if [ -n "$staged_archive_ver" ] && [ "$staged_archive_ver" != "$expected_ver" ]; then
+    die "staged archive directory '${stage_dir}' encodes version '${staged_archive_ver}', expected '${expected_ver}'"
+  fi
   if [ "$target_id" = "$(detect_host_target_id)" ]; then
     if [ "$run_fixpoint" -eq 1 ] || grep -q 'zedc_full\.main' "$BOOT_MAIN"; then
-      echo "==> Verifying staged CLI version matches release tag (${expected_ver})..."
+      echo "==> Verifying staged CLI & MCP versions match release tag (${expected_ver})..."
       verify_multicall_versions "$stage_dir/bin" "$expected_ver" "" "$ext"
     fi
   fi
