@@ -1,0 +1,486 @@
+//! Shared `O(B+E)` helpers, BigInt/RC safety predicates, and fail-closed IR rebuilders for
+//! `stage1_driver.ir_opt_v11_sroa_fip_unbox` (`w39_opt_sroa_fip_unbox`, `PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import lower_bigint.{IR_INT_RC_GUARD};
+import stage1_driver.ir_opt_rc_coalesce.{rc_clear_ops, rc_ext_name};
+import stage1_driver.ir_opt_v11_beyond_perceus_helpers.{bp_is_c64, bp_live_after, bp_slice_cnt};
+
+/// Symbolic uniqueness lattice constants (`#unknown <-> 0`, `#unique_rc1 <-> 1`).
+SROA_FIP_UNIQ = { #unknown <-> 0, #unique_rc1 <-> 1 };
+
+/// Symbolic pass limits and allocation kind tags (no magic decimal constants).
+SROA_K = {
+    #max_fields -> 8,
+    #word_bytes -> 8,
+    #max_steps -> 24,
+    #kind_none -> 0,
+    #kind_alloc -> 1,
+    #kind_pair -> 2,
+    #pair_words -> 2,
+};
+
+/// Summary counters returned by `v11_sroa_fip_unbox_fn` and `v11_sroa_fip_unbox_workspace`.
+struct V11SroaFipStats {
+    loop_boxes_unboxed: int,
+    loop_phis_scalarized: int,
+    box_loads_eliminated: int,
+    box_stores_eliminated: int,
+    rc_ops_eliminated: int,
+    fip_sets_rewritten: int,
+    fns_skipped_cryptosafe: int,
+    fail_closed_reverts: int,
+}
+
+/// Verified single-use proven-unique (`RC == 1`) `s1_box_set` FIP rewrite plan.
+struct FipSetPlan { ok: bool, call_i: int, agg_v: int, val_v: int, byte_off: int, is_f64: bool }
+
+/// Returns a zeroed [V11SroaFipStats] record.
+sf_stats_zero() -> V11SroaFipStats = V11SroaFipStats(
+    loop_boxes_unboxed: 0,
+    loop_phis_scalarized: 0,
+    box_loads_eliminated: 0,
+    box_stores_eliminated: 0,
+    rc_ops_eliminated: 0,
+    fip_sets_rewritten: 0,
+    fns_skipped_cryptosafe: 0,
+    fail_closed_reverts: 0,
+);
+
+/// Adds two [V11SroaFipStats] records component-wise.
+sf_stats_add(a: V11SroaFipStats, b: V11SroaFipStats) -> V11SroaFipStats = V11SroaFipStats(
+    loop_boxes_unboxed: a.loop_boxes_unboxed + b.loop_boxes_unboxed,
+    loop_phis_scalarized: a.loop_phis_scalarized + b.loop_phis_scalarized,
+    box_loads_eliminated: a.box_loads_eliminated + b.box_loads_eliminated,
+    box_stores_eliminated: a.box_stores_eliminated + b.box_stores_eliminated,
+    rc_ops_eliminated: a.rc_ops_eliminated + b.rc_ops_eliminated,
+    fip_sets_rewritten: a.fip_sets_rewritten + b.fip_sets_rewritten,
+    fns_skipped_cryptosafe: a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+    fail_closed_reverts: a.fail_closed_reverts + b.fail_closed_reverts,
+);
+
+/// Marks all instruction indices in [xs] with value [v] in array [a].
+sf_mark_idxs(a: [int], xs: [int], v: int) -> [int] = loop k {
+    initial .o = a;
+    while k < xs.len;
+    o' = si(o, gi(xs, k, 0), v);
+}.o;
+
+/// Appends every element of [src] onto [dst].
+sf_append_all(dst: [int], src: [int]) -> [int] = loop k {
+    initial .a = dst;
+    while k < src.len;
+    a' = a.push(gi(src, k, -1));
+}.a;
+
+/// Finds index of [x] in [xs], or `-1` when absent.
+sf_idx_of(xs: [int], x: int) -> int = loop k {
+    initial .hit = -1;
+    while k < xs.len && hit < 0;
+    hit' = if gi(xs, k, -1) == x then k else hit;
+}.hit;
+
+/// Returns slot index `0..<nw` for word-aligned byte offset [d], or `-1` if out of range/unaligned.
+sf_slot_of(d: int, nw: int) -> int {
+    sl = d div SROA_K[#word_bytes];
+    if d >= 0 && sl * SROA_K[#word_bytes] == d && sl < nw then sl else -1
+}
+
+/// Returns `(ok, ty)` for a typed scalar store of [u1] with opcode [op].
+sf_ok_slot_store(f: IrFunc, taint: [int], op: int, u1: int) -> (bool, int) {
+    ty = if op == IR[#store_f64] then TY[#f64] else TY[#i64];
+    (u1 >= 0 && gi(f.types, u1, -1) == ty && (ty == TY[#f64] || gi(taint, u1, 1) == 0), ty)
+}
+
+/// Initializes `(sv, st, sdef)` arrays for an alloc or pair constructor at [av].
+sf_init_slots(f: IrFunc, tn: [int], av: int, k: int, nw: int) -> (bool, [int], [int], [int]) = if k
+    != SROA_K[#kind_pair] { (true, fill_ints(nw, -1), fill_ints(nw, -1), fill_ints(nw, -1)) } else {
+    cs = gi(f.a1, av, 0);
+    (v0, v1) = (gi(f.call_args, cs, -1), gi(f.call_args, cs + 1, -1));
+    if v0 < 0 || v1 < 0 || gi(tn, v0, 1) != 0 || gi(tn, v1, 1) != 0 { (false, [], [], []) } else {
+        (true, [v0, v1], [gi(f.types, v0, TY[#i64]), gi(f.types, v1, TY[#i64])], [av, av])
+    }
+};
+
+/// Returns `true` iff `call_args[idx]` is a constant `i64` zero.
+local is_z(f: IrFunc, idx: int) -> bool = bp_is_c64(f, gi(f.call_args, idx, -1))
+    && gi(f.imm, gi(f.call_args, idx, -1), -1) == 0;
+
+/// Matches pure-scalar (`ptr_mask == 0`, `1..=8` words) box/struct/tuple/pair allocations at [i].
+sf_match_scalar_alloc(f: IrFunc, fc: int, en: [Utf8String], i: int) -> (int, int) {
+    (op, cs, cl) = (gi(f.ops, i, -1), gi(f.a1, i, 0), gi(f.a2, i, 0));
+    nm = if op == IR[#call] && gi(f.secret, i, 0) == 0 && cl >= 1 && cs >= 0 && cs + cl <= f.call_args.len {
+        rc_ext_name(en, fc, gi(f.a0, i, -1))
+    } else { "" };
+    if nm == "" { (SROA_K[#kind_none], 0) } else if nm == "s1_box_pair" && cl == 2 {
+        (SROA_K[#kind_pair], SROA_K[#pair_words])
+    } else if nm == "s1_box_pair_rc" && cl == 3 && is_z(f, cs + 2) {
+        (SROA_K[#kind_pair], SROA_K[#pair_words])
+    } else {
+        a0 = gi(f.call_args, cs, -1);
+        nw = gi(f.imm, a0, 0);
+        ba = nm == "s1_box_alloc"
+            || nm == "s1_alloc_box"
+            || nm == "s1_alloc_struct"
+            || nm == "s1_alloc_tuple";
+        ok_a = bp_is_c64(f, a0)
+            && nw >= 1
+            && nw <= SROA_K[#max_fields]
+            && ((ba || nm == "zed_s1_alloc") && cl == 1
+                || ba && cl == 2 && is_z(f, cs + 1)
+                || nm == "s1_box_alloc_rc" && cl == 3 && is_z(f, cs + 1) && is_z(f, cs + 2));
+        if ok_a then (SROA_K[#kind_alloc], nw) else (SROA_K[#kind_none], 0)
+    }
+}
+
+/// Returns `true` iff [nm] is a BigInt or heap-RC runtime helper (excluding read-only scalar queries).
+sf_is_bigint_or_rc_name(nm: Utf8String) -> bool = nm.starts_with("s1_bigint_")
+    || nm.starts_with("s1_int_")
+    || nm.starts_with("s1_box_") && nm != "s1_box_get" && nm != "s1_box_get_rc_word"
+    || nm.starts_with("s1_alloc_")
+    || nm.starts_with("s1_arr_") && nm != "s1_arr_len"
+    || nm.starts_with("s1_farr_") && nm != "s1_farr_get"
+    || nm.starts_with("s1_str_") && nm != "s1_str_len" && nm != "s1_str_byte_len"
+    || nm.starts_with("s1_map_") && nm != "s1_map_len"
+    || nm.starts_with("s1_set_") && nm != "s1_set_len"
+    || nm.starts_with("s1_bytes_") && nm != "s1_bytes_len"
+    || nm == "zed_s1_alloc"
+    || nm == "s1_heap_alloc";
+
+/// Builds an `O(N)` per-vreg BigInt/RC/secret taint table (`1` = unsafe for unguarded scalar/FIP unbox).
+sf_build_rc_taint(f: IrFunc, fc: int, en: [Utf8String]) -> [int] = loop i {
+    initial .t = fill_ints(f.ops.len, 0);
+    while i < f.ops.len;
+    op = gi(f.ops, i, -1);
+    t1 = if gi(f.secret, i, 0) != 0 || gi(f.imm, i, 0) == IR_INT_RC_GUARD { si(t, i, 1) } else if op
+        == IR[#call]
+        || op == IR[#call_word] {
+        if sf_is_bigint_or_rc_name(rc_ext_name(en, fc, gi(f.a0, i, -1))) then si(t, i, 1) else t
+    } else { t };
+    t' = if op == IR[#call] && gi(f.a2, i, 0) == 1 {
+        nm = rc_ext_name(en, fc, gi(f.a0, i, -1));
+        arg = gi(f.call_args, gi(f.a1, i, 0), -1);
+        rc = nm == "s1_rc_dup"
+            || nm == "s1_rc_drop"
+            || nm == "s1_int_dup"
+            || nm == "s1_int_drop"
+            || gi(f.imm, i, 0) == IR_INT_RC_GUARD;
+        if rc && arg >= 0 && arg < f.ops.len then si(t1, arg, 1) else t1
+    } else { t1 };
+}.t;
+
+/// Appends one instruction tuple to [acc].
+local push_op(a: IrFunc, op: int, ty: int, u0: int, u1: int, u2: int, im: int, sc: int) -> IrFunc = a with {
+    ops = a.ops.push(op),
+    types = a.types.push(ty),
+    a0 = a.a0.push(u0),
+    a1 = a.a1.push(u1),
+    a2 = a.a2.push(u2),
+    imm = a.imm.push(im),
+    secret = a.secret.push(sc),
+};
+
+/// Appends one finalized basic block starting at [ns] to [a].
+local push_blk(a: IrFunc, ns: int) -> IrFunc = a with {
+    num_blocks = a.num_blocks + 1,
+    block_start = a.block_start.push(ns),
+    block_len = a.block_len.push(a.ops.len - ns),
+};
+
+/// Maps an operand vreg [old_v] through [alias] and [vmap], returning `-1` on fail-closed mismatch.
+local map_vreg(alias: [int], vmap: [int], old_v: int) -> int {
+    rv = loop step {
+        initial .cur = old_v;
+        while step < SROA_K[#max_steps] && cur >= 0 && cur < alias.len && gi(alias, cur, -1) >= 0;
+        cur' = gi(alias, cur, -1);
+    }.cur;
+    if rv >= 0 && rv < vmap.len then gi(vmap, rv, -1) else -1
+}
+
+/// Remaps a slice of vregs `src[s .. s + l]` into [dst], returning `(dst, ok)` fail-closed.
+local map_slice(al: [int], vm: [int], src: [int], s: int, l: int, dst: [int]) -> ([int], bool) = if s < 0
+    || l < 0
+    || s + l > src.len { (dst, false) } else {
+    r = loop k {
+        initial .o = dst;
+        initial .ok = true;
+        while k < l && ok;
+        mv = map_vreg(al, vm, gi(src, s + k, -1));
+        (o', ok') = if mv >= 0 then (o.push(mv), true) else (o, false);
+    };
+    (r.o, r.ok)
+};
+
+/// Appends one remapped instruction [idx] from [f] to [acc], returning `#invalidInst` on any bad vreg.
+local emit_mapped(f: IrFunc, alias: [int], vm: [int], acc: IrFunc, idx: int) -> IrFunc | #invalidInst {
+    (op, ty) = (gi(f.ops, idx, -1), gi(f.types, idx, TY[#i64]));
+    (u0, u1, u2) = (gi(f.a0, idx, 0), gi(f.a1, idx, 0), gi(f.a2, idx, 0));
+    (im, sc) = (gi(f.imm, idx, 0), gi(f.secret, idx, 0));
+    m0 = if ir_uses_a0(op) then map_vreg(alias, vm, u0) else u0;
+    m1 = if ir_uses_a1(op) then map_vreg(alias, vm, u1) else u1;
+    m2 = if ir_uses_a2(op) then map_vreg(alias, vm, u2) else u2;
+    if ir_uses_a0(op) && m0 < 0 || ir_uses_a1(op) && m1 < 0 || ir_uses_a2(op) && m2 < 0 {
+        return #invalidInst;
+    };
+    if ir_uses_call_args(op) {
+        (ca2, ok_c) = map_slice(alias, vm, f.call_args, u1, u2, acc.call_args);
+        a1 = if u2 > 0 then acc.call_args.len else 0;
+        if !ok_c then #invalidInst else push_op(acc with { call_args = ca2 }, op, ty, m0, a1, u2, im, sc)
+    } else if op == IR[#jmp] {
+        (pd2, ok_d) = map_slice(alias, vm, f.phi_dsts, u1, u2, acc.phi_dsts);
+        (ps2, ok_s) = if ok_d then map_slice(alias, vm, f.phi_srcs, u1, u2, acc.phi_srcs) else (
+            acc.phi_srcs,
+            false,
+        );
+        a1 = if u2 > 0 then acc.phi_dsts.len else 0;
+        if !ok_d || !ok_s then #invalidInst else push_op(
+            acc with { phi_dsts = pd2, phi_srcs = ps2 },
+            op,
+            ty,
+            u0,
+            a1,
+            u2,
+            im,
+            sc,
+        )
+    } else { push_op(acc, op, ty, m0, m1, m2, im, sc) }
+}
+
+/// Emits one `jmp` with expanded scalar PHI edges for [p] during loop-carried PHI scalarization.
+local emit_phi_jmp(
+    f: IrFunc,
+    vm: [int],
+    pn: (int, int, int),
+    ev: [int],
+    je: int,
+    acc: IrFunc,
+    idx: int,
+) -> IrFunc | #invalidInst {
+    (p, nw, pb) = pn;
+    (u0, u1, u2, ps) = (gi(f.a0, idx, 0), gi(f.a1, idx, 0), gi(f.a2, idx, 0), acc.phi_dsts.len);
+    r = loop k {
+        initial .pd = acc.phi_dsts;
+        initial .psa = acc.phi_srcs;
+        initial .ok = true;
+        while k < u2 && ok;
+        od = gi(f.phi_dsts, u1 + k, -1);
+        if je >= 0 && od == p {
+            ex = loop s {
+                initial .d = pd;
+                initial .sa = psa;
+                initial .eok = true;
+                while s < nw && eok;
+                mv = gi(vm, gi(ev, je * nw + s, -1), -1);
+                (d', sa', eok') = if mv >= 0 then (d.push(pb + s), sa.push(mv), true) else (d, sa, false);
+            };
+            (pd', psa', ok') = (ex.d, ex.sa, ex.eok);
+        } else {
+            (md, ms) = (gi(vm, od, -1), gi(vm, gi(f.phi_srcs, u1 + k, -1), -1));
+            (pd', psa', ok') = if md >= 0 && ms >= 0 then (pd.push(md), psa.push(ms), true) else (
+                pd,
+                psa,
+                false,
+            );
+        };
+    };
+    nl = r.pd.len - ps;
+    a1 = if nl > 0 then ps else 0;
+    (ty, im, sc) = (gi(f.types, idx, TY[#i64]), gi(f.imm, idx, 0), gi(f.secret, idx, 0));
+    if !r.ok then #invalidInst else push_op(
+        acc with { phi_dsts = r.pd, phi_srcs = r.psa },
+        IR[#jmp],
+        ty,
+        u0,
+        a1,
+        nl,
+        im,
+        sc,
+    )
+}
+
+/// Core fail-closed `O(N)` IR rebuilder supporting compaction/aliasing and optional PHI scalarization.
+local rebuild_core(
+    f: IrFunc,
+    dead: [int],
+    al: [int],
+    vm: [int],
+    pn: (int, int, int),
+    stys: [int],
+    jmps: [int],
+    ev: [int],
+) -> IrFunc | #invalidInst {
+    (p, nw, pb) = pn;
+    res = loop b {
+        initial .acc = rc_clear_ops(f) with { num_blocks = 0, block_start = [], block_len = [] };
+        initial .ok = true;
+        while b < f.num_blocks && ok;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        br = loop k {
+            initial .a = acc;
+            initial .bok = true;
+            while k < bl && bok;
+            idx = bs + k;
+            if p >= 0 && idx == p {
+                a' = loop r {
+                    initial .ca = a;
+                    while r < nw;
+                    ca' = push_op(ca, IR[#block_param], gi(stys, r, TY[#i64]), 0, 0, 0, 0, 0);
+                }.ca;
+            } else if gi(dead, idx, 0) == 0 {
+                je = if p >= 0 then sf_idx_of(jmps, idx) else -1;
+                nxt = if je >= 0 { emit_phi_jmp(f, vm, pn, ev, je, a, idx) } else {
+                    emit_mapped(f, al, vm, a, idx)
+                };
+                (a', bok') = match nxt { #invalidInst -> (a, false), a2 -> (a2, true) };
+            };
+        };
+        (acc', ok') = if !br.bok || br.a.ops.len <= ns then (acc, false) else (push_blk(br.a, ns), true);
+    };
+    if res.ok then res.acc else #invalidInst
+}
+
+/// Fail-closed `O(N)` IR rebuilder deleting instructions in [dead] and forwarding [alias] vregs.
+sf_rebuild_compact(f: IrFunc, dead: [int], alias: [int]) -> IrFunc | #invalidInst {
+    n = f.ops.len;
+    vm = loop i {
+        initial .m = fill_ints(n, -1);
+        initial .c = 0;
+        while i < n;
+        (m', c') = if gi(dead, i, 0) != 0 then (m, c) else (si(m, i, c), c + 1);
+    }.m;
+    rebuild_core(f, dead, alias, vm, (-1, 0, -1), [], [], [])
+}
+
+/// Fail-closed `O(N)` rewriter replacing loop-carried aggregate PHI [p] with [nw] scalar PHIs.
+sf_rewrite_loop_phi(
+    f: IrFunc,
+    p: int,
+    nw: int,
+    stys: [int],
+    jmps: [int],
+    evals: [int],
+    d_in: [int],
+    lds: [int],
+    lsl: [int],
+    rcs: [int],
+) -> IrFunc | #invalidInst {
+    n = f.ops.len;
+    dead = sf_mark_idxs(sf_mark_idxs(sf_mark_idxs(fill_ints(n, 0), d_in, 1), lds, 1), rcs, 1);
+    pl = loop i {
+        initial .vm = fill_ints(n, -1);
+        initial .c = 0;
+        initial .pb = -1;
+        while i < n;
+        if i == p {
+            (vm', c', pb') = (si(vm, i, c), c + nw, c);
+        } else if gi(dead, i, 0) == 0 {
+            (vm', c') = (si(vm, i, c), c + 1);
+        };
+    };
+    if pl.pb < 0 {
+        return #invalidInst;
+    };
+    vm = loop k {
+        initial .m = pl.vm;
+        while k < lds.len;
+        m' = si(m, gi(lds, k, 0), pl.pb + gi(lsl, k, 0));
+    }.m;
+    rebuild_core(f, dead, fill_ints(n, -1), vm, (p, nw, pl.pb), stys, jmps, evals)
+}
+
+/// Marks vregs poisoned from static `RC == 1` uniqueness (escapes, dups, `select`, multi-use `s1_box_set`).
+sf_mark_aliased_vregs(f: IrFunc, fc: int, en: [Utf8String], vb: [int]) -> [int] = loop i {
+    initial .b = fill_ints(f.ops.len, 0);
+    while i < f.ops.len;
+    n = f.ops.len;
+    (op, u0, u1, u2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+    b' = if gi(f.secret, i, 0) != 0 { si(b, i, 1) } else if op == IR[#store_i64] || op == IR[#store_f64] {
+        if u1 >= 0 && u1 < n then si(b, u1, 1) else b
+    } else if op == IR[#select] || op >= IR[#add] && op <= IR[#shr] {
+        s = op == IR[#select];
+        (x, y) = (if s then u1 else u0, if s then u2 else u1);
+        b1 = if x >= 0 && x < n then si(if s then si(b, i, 1) else b, x, 1) else if s then si(b, i, 1) else b;
+        if (s || ir_uses_a1(op)) && y >= 0 && y < n then si(b1, y, 1) else b1
+    } else if ir_uses_call_args(op) {
+        nm = if op == IR[#call] then rc_ext_name(en, fc, u0) else "";
+        is_s = op == IR[#call] && nm == "s1_box_set" && u2 == 4;
+        is_r = op == IR[#call] && (nm == "s1_box_get" || nm == "s1_rc_drop");
+        loop k {
+            initial .x = b;
+            while k < u2;
+            av = gi(f.call_args, u1 + k, -1);
+            psn = av >= 0
+                && av < n
+                && (nm == "s1_rc_dup"
+                    || !is_r
+                        && (bp_slice_cnt(f.call_args, u1, u2, av) > 1
+                            || !(is_s && k == 0)
+                            || bp_live_after(f, vb, gi(vb, i, -1), i, av)));
+            x' = if psn then si(x, av, 1) else x;
+        }.x
+    } else if op == IR[#jmp] {
+        cb = gi(vb, i, -1);
+        loop k {
+            initial .x = b;
+            while k < u2;
+            (d, s) = (gi(f.phi_dsts, u1 + k, -1), gi(f.phi_srcs, u1 + k, -1));
+            psn = s >= 0
+                && s < n
+                && (bp_slice_cnt(f.phi_srcs, u1, u2, s) > 1 || bp_live_after(f, vb, cb, i, s));
+            x1 = if psn then si(x, s, 1) else x;
+            x' = if psn && d >= 0 && d < n then si(x1, d, 1) else x1;
+        }.x
+    } else { b };
+}.b;
+
+/// Finds the first eligible single-use `s1_box_set` on a proven-unique (`RC == 1`) aggregate.
+sf_find_fip_set_plan(
+    f: IrFunc,
+    fc: int,
+    en: [Utf8String],
+    vb: [int],
+    tn: [int],
+    usz: ([int], [int]),
+) -> FipSetPlan {
+    (uq, sz) = usz;
+    loop i {
+        initial .pl = FipSetPlan(ok: false, call_i: -1, agg_v: -1, val_v: -1, byte_off: 0, is_f64: false);
+        while i < f.ops.len && !pl.ok;
+        if gi(f.ops, i, -1) == IR[#call]
+            && gi(f.a2, i, 0) == 4
+            && gi(f.secret, i, 0) == 0
+            && rc_ext_name(en, fc, gi(f.a0, i, -1)) == "s1_box_set" {
+            cs = gi(f.a1, i, 0);
+            (a, nw0) = (gi(f.call_args, cs, -1), gi(f.call_args, cs + 1, -1));
+            (fp0, v) = (gi(f.call_args, cs + 2, -1), gi(f.call_args, cs + 3, -1));
+            (nw, fp, vt) = (gi(sz, a, -1), gi(f.imm, fp0, -1), gi(f.types, v, -1));
+            v_ok = v >= 0
+                && v < f.ops.len
+                && gi(f.secret, v, 0) == 0
+                && (vt == TY[#f64] || vt == TY[#i64] && gi(tn, v, 1) == 0);
+            ok = a >= 0
+                && gi(uq, a, 0) == SROA_FIP_UNIQ[#unique_rc1]
+                && nw > 0
+                && bp_is_c64(f, nw0)
+                && gi(f.imm, nw0, -1) == nw
+                && bp_is_c64(f, fp0)
+                && fp >= 0
+                && fp < nw
+                && v_ok
+                && !bp_live_after(f, vb, gi(vb, i, -1), i, a);
+            if ok {
+                pl' = FipSetPlan(
+                    ok: true,
+                    call_i: i,
+                    agg_v: a,
+                    val_v: v,
+                    byte_off: fp * SROA_K[#word_bytes],
+                    is_f64: vt == TY[#f64],
+                );
+            };
+        };
+    }.pl
+}
