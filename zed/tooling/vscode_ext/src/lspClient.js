@@ -10,6 +10,11 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 30000;
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 5000;
 const DEFAULT_MAX_STDERR_BYTES = 16384;
 const MCP_PROTOCOL_VERSION = "2024-11-05";
+const SUPPORTED_MCP_PROTOCOL_VERSIONS = Object.freeze([
+  "2024-11-05",
+  "2025-03-26",
+  "2025-06-18",
+]);
 const MANIFEST_FILE = "zed.manifest";
 const MAX_MANIFEST_ASCENT = 16;
 
@@ -47,26 +52,87 @@ function attachStderrDiagnostics(err, stderrText) {
   return base;
 }
 
-function waitForChildExit(child, timeoutMs) {
-  if (!child || child.exitCode !== null && child.exitCode !== undefined) {
-    return Promise.resolve(true);
+function isChildExited(child) {
+  if (!child) { return true; }
+  return (child.exitCode !== null && child.exitCode !== undefined)
+    || (child.signalCode !== null && child.signalCode !== undefined);
+}
+
+function waitForChildExit(child, timeoutMs, unrefTimer) {
+  if (isChildExited(child)) {
+    return { promise: Promise.resolve(true), cancel() {} };
   }
-  return new Promise((resolve) => {
-    let settled = false;
-    const onDone = () => {
+  let settled = false;
+  let timer = null;
+  let onDone = null;
+  const promise = new Promise((resolve) => {
+    onDone = () => {
       if (settled) { return; }
       settled = true;
-      clearTimeout(timer);
+      if (timer) { clearTimeout(timer); }
       resolve(true);
     };
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       if (settled) { return; }
       settled = true;
       if (typeof child.removeListener === "function") { child.removeListener("exit", onDone); }
       resolve(false);
     }, timeoutMs);
+    if (unrefTimer && typeof timer.unref === "function") { timer.unref(); }
     if (typeof child.once === "function") { child.once("exit", onDone); }
   });
+  return {
+    promise,
+    cancel() {
+      if (settled) { return; }
+      settled = true;
+      if (timer) { clearTimeout(timer); }
+      if (onDone && typeof child.removeListener === "function") {
+        child.removeListener("exit", onDone);
+      }
+    },
+  };
+}
+
+async function terminateChildBounded(child, graceMs, unrefTimer) {
+  if (!child || isChildExited(child)) { return; }
+  const grace = normalizePositiveInt(graceMs, DEFAULT_SHUTDOWN_TIMEOUT_MS);
+  try {
+    if (child.stdin && !child.stdin.destroyed && typeof child.stdin.end === "function") {
+      child.stdin.end();
+    }
+  } catch (_) {}
+  if (isChildExited(child)) { return; }
+  const wait = waitForChildExit(child, grace, Boolean(unrefTimer));
+  try {
+    if (typeof child.kill === "function") { child.kill("SIGTERM"); }
+  } catch (_) {}
+  const exited = await wait.promise;
+  if (!exited && !isChildExited(child)) {
+    try {
+      if (typeof child.kill === "function") { child.kill("SIGKILL"); }
+    } catch (_) {}
+  }
+}
+
+function writeToChildStdin(child, data, encoding, onWriteError) {
+  const reportErr = (err) => {
+    const e = err instanceof Error ? err : new Error(String(err));
+    if (typeof onWriteError === "function") { onWriteError(e); }
+  };
+  if (!child || !child.stdin || child.stdin.destroyed || child.stdin.writableEnded) {
+    reportErr(new Error("Child stdin is closed"));
+    return false;
+  }
+  const cb = (err) => { if (err) { reportErr(err); } };
+  try {
+    if (encoding) { child.stdin.write(data, encoding, cb); }
+    else { child.stdin.write(data, cb); }
+    return true;
+  } catch (err) {
+    reportErr(err);
+    return false;
+  }
 }
 
 function fileUriToFsPath(input) {
@@ -212,6 +278,7 @@ class ZedLspClient {
     this.sentWorkspaceFolderUris = new Set();
     this.proc = null;
     this._session = null;
+    this._tearingDownSession = null;
     this._lastStderr = "";
     this.nextId = 1;
     this._fallbackPending = new Map();
@@ -265,15 +332,25 @@ class ZedLspClient {
       stderrText: "",
       initialized: false,
       initPromise: null,
+      teardownPromise: null,
       closed: false,
+      exited: false,
       cleanupListeners: null,
     };
     this.proc = child;
     this._session = session;
+    this._tearingDownSession = null;
     this.initialized = false;
     this.initPromise = null;
 
-    const onStdinError = () => {};
+    const onStdinError = (err) => {
+      if (session.closed || this._session !== session) { return; }
+      this._rejectSession(session, err, { terminate: true });
+    };
+    const onStdoutError = (err) => {
+      if (session.closed || this._session !== session) { return; }
+      this._rejectSession(session, err, { terminate: true });
+    };
     const onStderrError = () => {};
     const onStdout = (chunk) => this._onSessionData(session, chunk);
     const onStderr = (chunk) => {
@@ -282,6 +359,7 @@ class ZedLspClient {
       this._lastStderr = session.stderrText;
     };
     const onExit = (code, signal) => {
+      session.exited = true;
       const detail = signal ? `signal ${signal}` : `code ${code}`;
       this._rejectSession(session, new Error(`zedc lsp exited (${detail})`));
     };
@@ -291,11 +369,14 @@ class ZedLspClient {
         this.spawnWarned = true;
         this.onSpawnError(err, this.binaryPath);
       }
-      this._rejectSession(session, err);
+      this._rejectSession(session, err, { terminate: true });
     };
 
     if (child.stdin && typeof child.stdin.on === "function") { child.stdin.on("error", onStdinError); }
-    if (child.stdout && typeof child.stdout.on === "function") { child.stdout.on("data", onStdout); }
+    if (child.stdout && typeof child.stdout.on === "function") {
+      child.stdout.on("data", onStdout);
+      child.stdout.on("error", onStdoutError);
+    }
     if (child.stderr && typeof child.stderr.on === "function") {
       child.stderr.on("data", onStderr);
       child.stderr.on("error", onStderrError);
@@ -304,15 +385,11 @@ class ZedLspClient {
     child.on("error", onError);
 
     session.cleanupListeners = () => {
-      if (child.stdin && typeof child.stdin.removeListener === "function") {
-        child.stdin.removeListener("error", onStdinError);
-      }
       if (child.stdout && typeof child.stdout.removeListener === "function") {
         child.stdout.removeListener("data", onStdout);
       }
       if (child.stderr && typeof child.stderr.removeListener === "function") {
         child.stderr.removeListener("data", onStderr);
-        child.stderr.removeListener("error", onStderrError);
       }
       if (typeof child.removeListener === "function") {
         child.removeListener("exit", onExit);
@@ -327,7 +404,7 @@ class ZedLspClient {
     try {
       parsed = parseFrames(session.rxBuffer);
     } catch (err) {
-      this._rejectSession(session, err);
+      this._rejectSession(session, err, { terminate: true });
       return;
     }
     session.rxBuffer = parsed.remainder;
@@ -367,7 +444,7 @@ class ZedLspClient {
     }
   }
 
-  _rejectSession(session, err) {
+  _rejectSession(session, err, opts) {
     if (!session || session.closed) { return; }
     session.closed = true;
     if (typeof session.cleanupListeners === "function") { session.cleanupListeners(); }
@@ -394,6 +471,10 @@ class ZedLspClient {
       this.docVersions.clear();
       this.manifestRootsByDoc.clear();
       this.sentWorkspaceFolderUris.clear();
+    }
+    if (opts && opts.terminate && !session.exited && !session.teardownPromise) {
+      const graceMs = normalizePositiveInt(opts.graceMs, this.shutdownTimeoutMs);
+      session.teardownPromise = terminateChildBounded(session.child, graceMs, true).catch(() => {});
     }
   }
 
@@ -467,13 +548,15 @@ class ZedLspClient {
         );
       }, timeoutMs);
       pendingMap.set(id, { resolve, reject, timer });
-      try {
-        child.stdin.write(frameMessage(payload));
-      } catch (writeErr) {
-        pendingMap.delete(id);
-        clearTimeout(timer);
-        reject(writeErr);
-      }
+      writeToChildStdin(child, frameMessage(payload), null, (writeErr) => {
+        if (session) {
+          this._rejectSession(session, writeErr, { terminate: true });
+        } else if (pendingMap.has(id)) {
+          pendingMap.delete(id);
+          clearTimeout(timer);
+          reject(attachStderrDiagnostics(writeErr, this._lastStderr));
+        }
+      });
     });
   }
 
@@ -483,9 +566,21 @@ class ZedLspClient {
     return this._requestOnTarget(this.proc, session, method, params, options);
   }
 
+  _notifyOnTarget(child, session, method, params) {
+    return writeToChildStdin(
+      child,
+      frameMessage({ jsonrpc: "2.0", method, params }),
+      null,
+      (writeErr) => {
+        if (session) { this._rejectSession(session, writeErr, { terminate: true }); }
+      }
+    );
+  }
+
   notify(method, params) {
     this.start();
-    this.proc.stdin.write(frameMessage({ jsonrpc: "2.0", method, params }));
+    const session = this._session && this._session.child === this.proc ? this._session : null;
+    this._notifyOnTarget(this.proc, session, method, params);
   }
 
   buildClientCapabilities() {
@@ -535,29 +630,26 @@ class ZedLspClient {
         if (f && f.uri) { this.sentWorkspaceFolderUris.add(f.uri); }
       }
     }
-    const p = this._requestOnTarget(this.proc, session, "initialize", initParams).then(
-      (res) => {
-        if (session && (session.closed || this._session !== session)) { return res; }
-        this.notify("initialized", {});
-        if (session) { session.initialized = true; }
-        this.initialized = true;
-        const pending = this.workspaceFolders.filter(
-          (f) => f && f.uri && !this.sentWorkspaceFolderUris.has(f.uri)
-        );
-        if (pending.length > 0 && this.proc) {
-          for (const f of pending) { this.sentWorkspaceFolderUris.add(f.uri); }
-          this.notify("workspace/didChangeWorkspaceFolders", {
-            event: { added: pending, removed: [] },
-          });
-        }
-        return res;
-      },
-      (err) => {
-        if (session) { session.initPromise = null; }
-        if (!session || this._session === session) { this.initPromise = null; }
-        throw err;
+    const p = this._requestOnTarget(this.proc, session, "initialize", initParams).then((res) => {
+      if (session && (session.closed || this._session !== session)) { return res; }
+      this.notify("initialized", {});
+      if (session) { session.initialized = true; }
+      this.initialized = true;
+      const pending = this.workspaceFolders.filter(
+        (f) => f && f.uri && !this.sentWorkspaceFolderUris.has(f.uri)
+      );
+      if (pending.length > 0 && this.proc) {
+        for (const f of pending) { this.sentWorkspaceFolderUris.add(f.uri); }
+        this.notify("workspace/didChangeWorkspaceFolders", {
+          event: { added: pending, removed: [] },
+        });
       }
-    );
+      return res;
+    }).catch((err) => {
+      if (session) { session.initPromise = null; }
+      if (!session || this._session === session) { this.initPromise = null; }
+      throw err;
+    });
     if (session) { session.initPromise = p; }
     this.initPromise = p;
     return p;
@@ -682,33 +774,56 @@ class ZedLspClient {
     return this.request("zed/fastDevLink", { textDocument: { uri } });
   }
 
-  async shutdownAndExit(timeoutMs) {
-    if (!this.proc) { return; }
-    const child = this.proc;
-    const session = this._session && this._session.child === child ? this._session : null;
-    const deadline = normalizePositiveInt(timeoutMs, this.shutdownTimeoutMs);
-    const exitWait = waitForChildExit(child, deadline);
-    let exitedCleanly = false;
-    try {
-      await this._requestOnTarget(child, session, "shutdown", null, { timeoutMs: deadline });
-      if (child.stdin && !child.stdin.destroyed) {
-        child.stdin.write(frameMessage({ jsonrpc: "2.0", method: "exit", params: null }));
-        child.stdin.end();
+  shutdownAndExit(timeoutMs) {
+    const session = this._session && this._session.child === this.proc ? this._session : null;
+    if (session && session.teardownPromise) { return session.teardownPromise; }
+    if (!this.proc) {
+      if (this._tearingDownSession && this._tearingDownSession.teardownPromise) {
+        return this._tearingDownSession.teardownPromise;
       }
-      exitedCleanly = await exitWait;
-    } catch (_) {
-      exitedCleanly = false;
+      return Promise.resolve();
     }
-    if (!exitedCleanly) {
-      try { child.kill("SIGKILL"); } catch (_) {}
-    }
+    const child = this.proc;
+    const deadline = normalizePositiveInt(timeoutMs, this.shutdownTimeoutMs);
+    const reqBudget = Math.max(10, Math.floor(deadline * 0.6));
+    const graceBudget = Math.max(10, deadline - reqBudget);
+    const runTeardown = async () => {
+      const t0 = Date.now();
+      const exitWait = waitForChildExit(child, deadline);
+      let exitedCleanly = false;
+      try {
+        await this._requestOnTarget(child, session, "shutdown", null, { timeoutMs: reqBudget });
+        if (child.stdin && !child.stdin.destroyed) {
+          writeToChildStdin(child, frameMessage({ jsonrpc: "2.0", method: "exit", params: null }), null);
+          try { child.stdin.end(); } catch (_) {}
+        }
+        const remaining = Math.max(10, deadline - (Date.now() - t0));
+        const postWait = waitForChildExit(child, remaining);
+        exitedCleanly = await postWait.promise;
+        postWait.cancel();
+      } catch (_) {
+        exitedCleanly = isChildExited(child);
+      } finally {
+        exitWait.cancel();
+      }
+      if (session) {
+        this._rejectSession(session, new Error("zedc lsp shut down"));
+      } else if (this.proc === child) {
+        this.proc = null;
+        this.initialized = false;
+        this.initPromise = null;
+      }
+      if (!exitedCleanly && !isChildExited(child)) {
+        await terminateChildBounded(child, graceBudget);
+      }
+      if (this._tearingDownSession === session) { this._tearingDownSession = null; }
+    };
+    const p = runTeardown();
     if (session) {
-      this._rejectSession(session, new Error("zedc lsp shut down"));
-    } else if (this.proc === child) {
-      this.proc = null;
-      this.initialized = false;
-      this.initPromise = null;
+      session.teardownPromise = p;
+      this._tearingDownSession = session;
     }
+    return p;
   }
 }
 
@@ -723,14 +838,26 @@ class ZedMcpClient {
     this.requestTimeoutMs = normalizePositiveInt(opts.requestTimeoutMs, DEFAULT_REQUEST_TIMEOUT_MS);
     this.shutdownTimeoutMs = normalizePositiveInt(opts.shutdownTimeoutMs, DEFAULT_SHUTDOWN_TIMEOUT_MS);
     this.maxStderrBytes = normalizePositiveInt(opts.maxStderrBytes, DEFAULT_MAX_STDERR_BYTES);
+    this.requestedProtocolVersion = typeof opts.protocolVersion === "string" && opts.protocolVersion.length > 0
+      ? opts.protocolVersion
+      : MCP_PROTOCOL_VERSION;
+    this.supportedProtocolVersions = Array.isArray(opts.supportedProtocolVersions) && opts.supportedProtocolVersions.length > 0
+      ? opts.supportedProtocolVersions.slice()
+      : SUPPORTED_MCP_PROTOCOL_VERSIONS.slice();
+    this.clientCapabilities = opts.capabilities && typeof opts.capabilities === "object"
+      ? opts.capabilities
+      : {};
     this.proc = null;
     this._session = null;
+    this._tearingDownSession = null;
     this._lastStderr = "";
     this.nextId = 1;
     this._fallbackPending = new Map();
     this._fallbackRxText = "";
     this.initialized = false;
     this.initPromise = null;
+    this.protocolVersion = null;
+    this.serverCapabilities = null;
   }
 
   get pending() {
@@ -767,18 +894,32 @@ class ZedMcpClient {
       stderrText: "",
       initialized: false,
       initPromise: null,
+      protocolVersion: null,
+      serverCapabilities: null,
+      teardownPromise: null,
       closed: false,
+      exited: false,
       cleanupListeners: null,
     };
     this.proc = child;
     this._session = session;
+    this._tearingDownSession = null;
     this.initialized = false;
     this.initPromise = null;
+    this.protocolVersion = null;
+    this.serverCapabilities = null;
 
     if (child.stdout && typeof child.stdout.setEncoding === "function") {
       child.stdout.setEncoding("utf8");
     }
-    const onStdinError = () => {};
+    const onStdinError = (err) => {
+      if (session.closed || this._session !== session) { return; }
+      this._rejectSession(session, err, { terminate: true });
+    };
+    const onStdoutError = (err) => {
+      if (session.closed || this._session !== session) { return; }
+      this._rejectSession(session, err, { terminate: true });
+    };
     const onStderrError = () => {};
     const onStdout = (chunk) => this._onSessionData(session, chunk);
     const onStderr = (chunk) => {
@@ -787,16 +928,20 @@ class ZedMcpClient {
       this._lastStderr = session.stderrText;
     };
     const onExit = (code, signal) => {
+      session.exited = true;
       const detail = signal ? `signal ${signal}` : `code ${code}`;
       this._rejectSession(session, new Error(`zedc mcp exited (${detail})`));
     };
     const onError = (err) => {
       if (session.closed || this._session !== session) { return; }
-      this._rejectSession(session, err);
+      this._rejectSession(session, err, { terminate: true });
     };
 
     if (child.stdin && typeof child.stdin.on === "function") { child.stdin.on("error", onStdinError); }
-    if (child.stdout && typeof child.stdout.on === "function") { child.stdout.on("data", onStdout); }
+    if (child.stdout && typeof child.stdout.on === "function") {
+      child.stdout.on("data", onStdout);
+      child.stdout.on("error", onStdoutError);
+    }
     if (child.stderr && typeof child.stderr.on === "function") {
       child.stderr.on("data", onStderr);
       child.stderr.on("error", onStderrError);
@@ -805,15 +950,11 @@ class ZedMcpClient {
     child.on("error", onError);
 
     session.cleanupListeners = () => {
-      if (child.stdin && typeof child.stdin.removeListener === "function") {
-        child.stdin.removeListener("error", onStdinError);
-      }
       if (child.stdout && typeof child.stdout.removeListener === "function") {
         child.stdout.removeListener("data", onStdout);
       }
       if (child.stderr && typeof child.stderr.removeListener === "function") {
         child.stderr.removeListener("data", onStderr);
-        child.stderr.removeListener("error", onStderrError);
       }
       if (typeof child.removeListener === "function") {
         child.removeListener("exit", onExit);
@@ -838,7 +979,7 @@ class ZedMcpClient {
     session.rxText += Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
     let parsed;
     try { parsed = parseJsonLines(session.rxText); }
-    catch (err) { this._rejectSession(session, err); return; }
+    catch (err) { this._rejectSession(session, err, { terminate: true }); return; }
     session.rxText = parsed.remainder;
     this._dispatchMessages(parsed.messages, session.pending);
   }
@@ -856,7 +997,7 @@ class ZedMcpClient {
     this._dispatchMessages(parsed.messages, this._fallbackPending);
   }
 
-  _rejectSession(session, err) {
+  _rejectSession(session, err, opts) {
     if (!session || session.closed) { return; }
     session.closed = true;
     if (typeof session.cleanupListeners === "function") { session.cleanupListeners(); }
@@ -873,11 +1014,19 @@ class ZedMcpClient {
     session.rxText = "";
     session.initialized = false;
     session.initPromise = null;
+    session.protocolVersion = null;
+    session.serverCapabilities = null;
     if (isCurrent) {
       this._session = null;
       this.proc = null;
       this.initialized = false;
       this.initPromise = null;
+      this.protocolVersion = null;
+      this.serverCapabilities = null;
+    }
+    if (opts && opts.terminate && !session.exited && !session.teardownPromise) {
+      const graceMs = normalizePositiveInt(opts.graceMs, this.shutdownTimeoutMs);
+      session.teardownPromise = terminateChildBounded(session.child, graceMs, true).catch(() => {});
     }
   }
 
@@ -896,6 +1045,8 @@ class ZedMcpClient {
     this.proc = null;
     this.initialized = false;
     this.initPromise = null;
+    this.protocolVersion = null;
+    this.serverCapabilities = null;
   }
 
   _requestOnTarget(child, session, method, params, options) {
@@ -919,13 +1070,15 @@ class ZedMcpClient {
         );
       }, timeoutMs);
       pendingMap.set(id, { resolve, reject, timer });
-      try {
-        child.stdin.write(line, "utf8");
-      } catch (writeErr) {
-        pendingMap.delete(id);
-        clearTimeout(timer);
-        reject(writeErr);
-      }
+      writeToChildStdin(child, line, "utf8", (writeErr) => {
+        if (session) {
+          this._rejectSession(session, writeErr, { terminate: true });
+        } else if (pendingMap.has(id)) {
+          pendingMap.delete(id);
+          clearTimeout(timer);
+          reject(attachStderrDiagnostics(writeErr, this._lastStderr));
+        }
+      });
     });
   }
 
@@ -935,39 +1088,64 @@ class ZedMcpClient {
     return this._requestOnTarget(this.proc, session, method, params, options);
   }
 
-  notify(method, params) {
-    this.start();
+  _notifyOnTarget(child, session, method, params) {
     const payload = { jsonrpc: "2.0", method };
     if (params !== undefined) { payload.params = params; }
-    this.proc.stdin.write(JSON.stringify(payload) + "\n", "utf8");
+    return writeToChildStdin(child, JSON.stringify(payload) + "\n", "utf8", (writeErr) => {
+      if (session) { this._rejectSession(session, writeErr, { terminate: true }); }
+    });
+  }
+
+  notify(method, params) {
+    this.start();
+    const session = this._session && this._session.child === this.proc ? this._session : null;
+    this._notifyOnTarget(this.proc, session, method, params);
   }
 
   initialize() {
     if (this.initialized) { return Promise.resolve(null); }
     this.start();
-    const session = this._session && this._session.child === this.proc ? this._session : null;
+    const child = this.proc;
+    const session = this._session && this._session.child === child ? this._session : null;
     const activePromise = session ? session.initPromise : this.initPromise;
     if (activePromise) { return activePromise; }
 
     const initParams = {
-      protocolVersion: MCP_PROTOCOL_VERSION,
-      capabilities: {},
+      protocolVersion: this.requestedProtocolVersion,
+      capabilities: this.clientCapabilities,
       clientInfo: { name: "zed-vscode", version: "0.9.0" },
     };
-    const p = this._requestOnTarget(this.proc, session, "initialize", initParams).then(
-      (res) => {
-        if (session && (session.closed || this._session !== session)) { return res; }
-        this.notify("notifications/initialized", {});
-        if (session) { session.initialized = true; }
-        this.initialized = true;
-        return res;
-      },
-      (err) => {
-        if (session) { session.initPromise = null; }
-        if (!session || this._session === session) { this.initPromise = null; }
-        throw err;
+    const p = this._requestOnTarget(child, session, "initialize", initParams).then((res) => {
+      if (session && (session.closed || this._session !== session)) {
+        throw new Error("MCP session closed during initialize");
       }
-    );
+      const negotiatedVersion = res && typeof res.protocolVersion === "string"
+        ? res.protocolVersion
+        : null;
+      if (!negotiatedVersion || !this.supportedProtocolVersions.includes(negotiatedVersion)) {
+        throw new Error(`Unsupported MCP protocolVersion: ${String(negotiatedVersion)}`);
+      }
+      const serverCaps = res && res.capabilities && typeof res.capabilities === "object"
+        ? res.capabilities
+        : {};
+      const okNotify = this._notifyOnTarget(child, session, "notifications/initialized", {});
+      if (!okNotify) {
+        throw new Error("Failed to send MCP notifications/initialized");
+      }
+      if (session) {
+        session.protocolVersion = negotiatedVersion;
+        session.serverCapabilities = serverCaps;
+        session.initialized = true;
+      }
+      this.protocolVersion = negotiatedVersion;
+      this.serverCapabilities = serverCaps;
+      this.initialized = true;
+      return res;
+    }).catch((err) => {
+      if (session) { session.initPromise = null; }
+      if (!session || this._session === session) { this.initPromise = null; }
+      throw err;
+    });
     if (session) { session.initPromise = p; }
     this.initPromise = p;
     return p;
@@ -984,29 +1162,46 @@ class ZedMcpClient {
     return this.request("tools/call", { name, arguments: safeArgs });
   }
 
-  async close(timeoutMs) {
-    if (!this.proc) { return; }
+  close(timeoutMs) {
+    const session = this._session && this._session.child === this.proc ? this._session : null;
+    if (session && session.teardownPromise) { return session.teardownPromise; }
+    if (!this.proc) {
+      if (this._tearingDownSession && this._tearingDownSession.teardownPromise) {
+        return this._tearingDownSession.teardownPromise;
+      }
+      return Promise.resolve();
+    }
     const child = this.proc;
-    const session = this._session && this._session.child === child ? this._session : null;
     const deadline = normalizePositiveInt(timeoutMs, this.shutdownTimeoutMs);
+    const eofGrace = Math.max(10, Math.floor(deadline * 0.5));
+    const killGrace = Math.max(10, deadline - eofGrace);
+    const runClose = async () => {
+      if (session) {
+        this._rejectSession(session, new Error("zedc mcp closed"));
+      } else if (this.proc === child) {
+        this.proc = null;
+        this.initialized = false;
+        this.initPromise = null;
+      }
+      const exitWait = waitForChildExit(child, eofGrace);
+      try {
+        if (child.stdin && !child.stdin.destroyed && typeof child.stdin.end === "function") {
+          child.stdin.end();
+        }
+      } catch (_) {}
+      const exited = await exitWait.promise;
+      exitWait.cancel();
+      if (!exited && !isChildExited(child)) {
+        await terminateChildBounded(child, killGrace);
+      }
+      if (this._tearingDownSession === session) { this._tearingDownSession = null; }
+    };
+    const p = runClose();
     if (session) {
-      this._rejectSession(session, new Error("zedc mcp closed"));
-    } else if (this.proc === child) {
-      this.proc = null;
-      this.initialized = false;
-      this.initPromise = null;
+      session.teardownPromise = p;
+      this._tearingDownSession = session;
     }
-    const exitWait = waitForChildExit(child, deadline);
-    try {
-      if (child.stdin && !child.stdin.destroyed) { child.stdin.end(); }
-    } catch (_) {
-      try { child.kill("SIGKILL"); } catch (_e) {}
-      return;
-    }
-    const exited = await exitWait;
-    if (!exited) {
-      try { child.kill("SIGKILL"); } catch (_) {}
-    }
+    return p;
   }
 }
 
@@ -1030,6 +1225,7 @@ module.exports = {
   MANIFEST_FILE,
   MAX_MANIFEST_ASCENT,
   MCP_PROTOCOL_VERSION,
+  SUPPORTED_MCP_PROTOCOL_VERSIONS,
   ZedLspClient,
   ZedMcpClient,
   fileUriToFsPath,
