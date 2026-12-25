@@ -1,0 +1,385 @@
+//! Multi-function relocatable Mach-O 64-bit x86-64 (`MH_OBJECT`, `CPU_TYPE_X86_64`) `.o` object emitter for
+//! `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Consumes the exact same [Elf64Input] and [ComposedText] produced for
+//! `elf64_emit_object` and emits Apple `MH_OBJECT` (`0xFEEDFACF`) with `LC_SEGMENT_64` (`__TEXT,__text` +
+//! `__TEXT,__const`, 16-byte aligned), `LC_BUILD_VERSION` (`PLATFORM_MACOS = 1`, minos `13.0.0`, sdk
+//! `14.0.0`), `LC_SYMTAB`, `LC_DYSYMTAB` (locals -> defined externals -> undefined externals, leading `_`
+//! prefix on all global/undefined C/Zed symbols), and exact x86-64 Mach-O relocations (`BRANCH`, `SIGNED`,
+//! `UNSIGNED`, `GOT_LOAD`) with implicit addends patched into `__text`.
+
+PortCaps = [];
+
+import bytes_util.{align_pad, append_ints, fits_i32, gi, patch_i32, patch_i64, push_zeros};
+import elf64.{ComposedText, Elf64Input, compose_units};
+import lower.{RELOC, UnitImage};
+import lower_bigint.{BI_RELOC};
+import macho64_helpers.{
+    MACHO64,
+    MACHO_RELOC,
+    MACHO_SYM,
+    MachoStrtab,
+    macho_build_strtab,
+    macho_emit_build_version,
+    macho_emit_dysymtab_cmd,
+    macho_emit_hdr,
+    macho_emit_nlist64,
+    macho_emit_reloc,
+    macho_emit_sect64,
+    macho_emit_seg64,
+    macho_emit_symtab_cmd,
+    macho_materialize_helpers,
+    macho_to_u8_bytes,
+};
+import x64_enc_consts.{WIDTH};
+
+/// Missing-element sentinel for fail-closed input validation.
+local M64_SENT = { #miss -> -1 };
+
+/// Validates every byte in [xs] lies strictly in `0..=255`.
+local bytes_in_u8(xs: [int]) -> bool = loop i {
+    initial .ok = true;
+    while i < xs.len && ok;
+    b = gi(xs, i, M64_SENT[#miss]);
+    if b < 0 || b > WIDTH[#byte_mask] {
+        ok' = false;
+    };
+}.ok;
+
+/// Validates one relocation entry's kind, byte slot width, symbol range, and Mach-O implicit addend range.
+local reloc_entry_valid(code_len: int, tot_g: int, ro: int, rk: int, rs: int, radd: int) -> bool {
+    sym_ok = rs == RELOC[#sym_rodata]
+        || rs <= RELOC[#sym_fma_f64] && rs >= BI_RELOC[#sym_min]
+        || rs >= 0 && rs < tot_g;
+    if !sym_ok || ro < 0 { false } else if rk == RELOC[#abs64] {
+        i64_min = -WIDTH[#i64_max] - 1;
+        ro + WIDTH[#imm64_bytes] <= code_len && radd >= i64_min && radd <= WIDTH[#i64_max]
+    } else if rk == RELOC[#pc32] || rk == RELOC[#plt32] {
+        ro + WIDTH[#imm32_bytes] <= code_len && fits_i32(radd + WIDTH[#imm32_bytes])
+    } else if rk == MACHO_RELOC[#elf_got_pcrel] {
+        ro + WIDTH[#imm32_bytes] <= code_len && radd + WIDTH[#imm32_bytes] == 0
+    } else { false }
+}
+
+/// Validates all slices, byte ranges, symbol ranges, and Mach-O relocation constraints of [inp] fail-closed.
+///
+/// ## Params
+/// - [inp]: Candidate [Elf64Input] to validate for Mach-O 64 emission.
+///
+/// ## Returns
+/// `true` iff [inp] can be encoded as a valid `x86_64-macos` `MH_OBJECT`.
+macho64_validate_input(inp: Elf64Input) -> bool {
+    fn_cnt = inp.fn_offs.len;
+    ro_cnt = inp.ro_sym_names.len;
+    rc_cnt = inp.reloc_offs.len;
+    tot_g = fn_cnt + inp.ext_names.len;
+    lens_ok = fn_cnt == inp.fn_lens.len
+        && fn_cnt == inp.fn_names.len
+        && ro_cnt == inp.ro_sym_offs.len
+        && ro_cnt == inp.ro_sym_lens.len
+        && rc_cnt == inp.reloc_kinds.len
+        && rc_cnt == inp.reloc_syms.len
+        && rc_cnt == inp.reloc_addends.len;
+    if !lens_ok || !bytes_in_u8(inp.code) || !bytes_in_u8(inp.rodata) { false } else {
+        f_ok = loop i {
+            initial .ok = true;
+            while i < fn_cnt && ok;
+            o = gi(inp.fn_offs, i, M64_SENT[#miss]);
+            l = gi(inp.fn_lens, i, M64_SENT[#miss]);
+            if o < 0 || l < 0 || o + l > inp.code.len {
+                ok' = false;
+            };
+        }.ok;
+        r_ok = loop i {
+            initial .ok = f_ok;
+            while i < ro_cnt && ok;
+            o = gi(inp.ro_sym_offs, i, M64_SENT[#miss]);
+            l = gi(inp.ro_sym_lens, i, M64_SENT[#miss]);
+            if o < 0 || l < 0 || o + l > inp.rodata.len {
+                ok' = false;
+            };
+        }.ok;
+        loop i {
+            initial .ok = r_ok;
+            while i < rc_cnt && ok;
+            ro = gi(inp.reloc_offs, i, M64_SENT[#miss]);
+            rk = gi(inp.reloc_kinds, i, M64_SENT[#miss]);
+            rs = gi(inp.reloc_syms, i, BI_RELOC[#sym_min] + M64_SENT[#miss]);
+            ra = gi(inp.reloc_addends, i, 0);
+            if !reloc_entry_valid(inp.code.len, tot_g, ro, rk, rs, ra) {
+                ok' = false;
+            };
+        }.ok
+    }
+}
+
+/// Returns `true` iff `MH_SUBSECTIONS_VIA_SYMBOLS` is safe for [inp] without splitting referenced atoms.
+///
+/// Requires `__text` (when non-empty) to start at offset `0` with strictly increasing function offsets, and
+/// requires `.rodata`-relative relocations (when present) to target a non-empty single-atom `__const` with no
+/// extra local symbols splitting `__const`.
+local subsections_via_symbols_safe(inp: Elf64Input, has_ro_rel: bool) -> bool {
+    code_ok = if inp.code.len == 0 { true } else if inp.fn_offs.len == 0 || gi(inp.fn_offs, 0, -1) != 0 {
+        false
+    } else {
+        loop i {
+            initial .ok = true;
+            while i < inp.fn_offs.len && ok;
+            if i > 0 && gi(inp.fn_offs, i, 0) <= gi(inp.fn_offs, i - 1, 0) {
+                ok' = false;
+            };
+        }.ok
+    };
+    ro_ok = if !has_ro_rel then true else inp.rodata.len > 0 && inp.ro_sym_names.len == 0;
+    code_ok && ro_ok
+}
+
+/// Patches implicit Mach-O addends into [code] and serializes all `__text` `relocation_info` records.
+local patch_code_and_build_relocs(inp: Elf64Input, nlocal: int) -> ([int], [int]) {
+    st = loop i {
+        initial .code = inp.code;
+        initial .rels: [int] = [];
+        while i < inp.reloc_offs.len;
+        roff = gi(inp.reloc_offs, i, 0);
+        rk = gi(inp.reloc_kinds, i, 0);
+        rs = gi(inp.reloc_syms, i, 0);
+        radd = gi(inp.reloc_addends, i, 0);
+        msym = if rs == RELOC[#sym_rodata] then 0 else nlocal + rs;
+        if rk == RELOC[#abs64] {
+            code' = patch_i64(code, roff, radd);
+            rels' = macho_emit_reloc(rels, roff, msym, MACHO_RELOC[#flags_unsigned]);
+        } else if rk == RELOC[#plt32] {
+            code' = patch_i32(code, roff, radd + WIDTH[#imm32_bytes]);
+            rels' = macho_emit_reloc(rels, roff, msym, MACHO_RELOC[#flags_branch]);
+        } else if rk == RELOC[#pc32] {
+            code' = patch_i32(code, roff, radd + WIDTH[#imm32_bytes]);
+            rels' = macho_emit_reloc(rels, roff, msym, MACHO_RELOC[#flags_signed]);
+        } else {
+            code' = patch_i32(code, roff, radd + WIDTH[#imm32_bytes]);
+            rels' = macho_emit_reloc(rels, roff, msym, MACHO_RELOC[#flags_got_load]);
+        };
+    };
+    (st.code, st.rels)
+}
+
+/// Appends all `nlist_64` symbol table records sorted as locals -> defined externals -> undefined externals.
+local emit_all_nlists(
+    buf: [int],
+    inp: Elf64Input,
+    st: MachoStrtab,
+    need_base_ro: bool,
+    const_vmaddr: int,
+) -> [int] {
+    b0 = if need_base_ro {
+        macho_emit_nlist64(
+            buf,
+            st.base_ro_strx,
+            MACHO_SYM[#n_sect_local],
+            MACHO_SYM[#sect_const],
+            const_vmaddr,
+        )
+    } else { buf };
+    b1 = loop i {
+        initial .out = b0;
+        while i < inp.ro_sym_names.len;
+        out' = macho_emit_nlist64(
+            out,
+            gi(st.ro_strx, i, 0),
+            MACHO_SYM[#n_sect_local],
+            MACHO_SYM[#sect_const],
+            const_vmaddr + gi(inp.ro_sym_offs, i, 0),
+        );
+    }.out;
+    b2 = loop i {
+        initial .out = b1;
+        while i < inp.fn_offs.len;
+        out' = macho_emit_nlist64(
+            out,
+            gi(st.fn_strx, i, 0),
+            MACHO_SYM[#n_sect_ext],
+            MACHO_SYM[#sect_text],
+            gi(inp.fn_offs, i, 0),
+        );
+    }.out;
+    loop i {
+        initial .out = b2;
+        while i < inp.ext_names.len;
+        out' = macho_emit_nlist64(
+            out,
+            gi(st.ext_strx, i, 0),
+            MACHO_SYM[#n_undf_ext],
+            MACHO_SYM[#sect_none],
+            0,
+        );
+    }.out
+}
+
+/// Emits the Mach-O 64 header plus all 4 load commands (`LC_SEGMENT_64`, `LC_BUILD_VERSION`, `LC_SYMTAB`,
+/// `LC_DYSYMTAB`) and trailing header alignment padding up to [text_off].
+local emit_header_and_cmds(
+    mh_flags: int,
+    text_len: int,
+    text_off: int,
+    const_vmaddr: int,
+    ro_len: int,
+    const_off: int,
+    seg_size: int,
+    rel_off: int,
+    nreloc: int,
+    sym_off: int,
+    nlocal: int,
+    nextdef: int,
+    nundef: int,
+    str_off: int,
+    strsize: int,
+    hdr_pad: int,
+) -> [int] {
+    seg_cmd_sz = MACHO64[#seg_cmd_size] + MACHO64[#nsects] * MACHO64[#sect_size];
+    sizeofcmds = seg_cmd_sz + MACHO64[#build_ver_size] + MACHO64[#symtab_size] + MACHO64[#dysymtab_size];
+    nsyms = nlocal + nextdef + nundef;
+    h0 = macho_emit_hdr([], MACHO64[#ncmds], sizeofcmds, mh_flags);
+    h1 = macho_emit_seg64(h0, seg_size, text_off, MACHO64[#nsects]);
+    h2 = macho_emit_sect64(
+        h1,
+        "__text",
+        "__TEXT",
+        0,
+        text_len,
+        text_off,
+        MACHO64[#align16_log2],
+        if nreloc > 0 then rel_off else 0,
+        nreloc,
+        MACHO64[#s_attr_text],
+    );
+    h3 = macho_emit_sect64(
+        h2,
+        "__const",
+        "__TEXT",
+        const_vmaddr,
+        ro_len,
+        const_off,
+        MACHO64[#align16_log2],
+        0,
+        0,
+        MACHO64[#s_regular],
+    );
+    h4 = macho_emit_build_version(h3);
+    h5 = macho_emit_symtab_cmd(h4, if nsyms > 0 then sym_off else 0, nsyms, str_off, strsize);
+    push_zeros(macho_emit_dysymtab_cmd(h5, nlocal, nextdef, nundef), hdr_pad)
+}
+
+/// Emits a complete linkable Apple `x86_64-macos` Mach-O 64 `MH_OBJECT` `.o` file.
+///
+/// Consumes the exact same [Elf64Input] consumed by `elf64_emit_object` so `stage1_driver/compiler.zed` can
+/// dispatch `--target x86_64-macos` directly. Returns `[]` fail-closed on malformed inputs.
+///
+/// ## Params
+/// - [inp_raw]: Complete relocatable object input (`.text`, `.rodata`, symbols, and ELF-encoded relocations).
+///
+/// ## Returns
+/// Complete Mach-O 64 `.o` byte vector (`[int[0..=255]]`), or `[]` fail-closed on invalid input.
+macho64_emit_object(inp_raw: Elf64Input) -> [int[0..=255]] {
+    if !macho64_validate_input(inp_raw) { [] } else {
+        inp = macho_materialize_helpers(inp_raw);
+        has_ro_rel = inp.reloc_syms.any(rs -> rs == RELOC[#sym_rodata]);
+        need_base_ro = inp.rodata.len > 0 || has_ro_rel;
+        nlocal = (if need_base_ro then 1 else 0) + inp.ro_sym_names.len;
+        nextdef = inp.fn_offs.len;
+        nundef = inp.ext_names.len;
+        nsyms = nlocal + nextdef + nundef;
+        if nsyms > MACHO64[#symnum_max] { [] } else {
+            st = macho_build_strtab(inp, need_base_ro);
+            (patched_code, rel_bytes) = patch_code_and_build_relocs(inp, nlocal);
+            seg_cmd_sz = MACHO64[#seg_cmd_size] + MACHO64[#nsects] * MACHO64[#sect_size];
+            sizeofcmds = seg_cmd_sz
+                + MACHO64[#build_ver_size]
+                + MACHO64[#symtab_size]
+                + MACHO64[#dysymtab_size];
+            hdr_end = MACHO64[#hdr_size] + sizeofcmds;
+            hdr_pad = align_pad(hdr_end, MACHO64[#align16]);
+            text_off = hdr_end + hdr_pad;
+            text_pad = align_pad(patched_code.len, MACHO64[#align16]);
+            const_vmaddr = patched_code.len + text_pad;
+            const_off = text_off + const_vmaddr;
+            seg_size = const_vmaddr + inp.rodata.len;
+            ro_pad = align_pad(seg_size, MACHO64[#align8]);
+            rel_off = text_off + seg_size + ro_pad;
+            sym_off = rel_off + rel_bytes.len;
+            str_off = sym_off + nsyms * MACHO64[#nlist_size];
+            mh_flags = if subsections_via_symbols_safe(inp, has_ro_rel) then MACHO64[#mh_subsections] else 0;
+            b_hdr = emit_header_and_cmds(
+                mh_flags,
+                patched_code.len,
+                text_off,
+                const_vmaddr,
+                inp.rodata.len,
+                const_off,
+                seg_size,
+                rel_off,
+                inp.reloc_offs.len,
+                sym_off,
+                nlocal,
+                nextdef,
+                nundef,
+                str_off,
+                st.bytes.len,
+                hdr_pad,
+            );
+            b_text = push_zeros(append_ints(b_hdr, patched_code), text_pad);
+            b_ro = push_zeros(append_ints(b_text, inp.rodata), ro_pad);
+            b_rel = append_ints(b_ro, rel_bytes);
+            b_sym = emit_all_nlists(b_rel, inp, st, need_base_ro, const_vmaddr);
+            macho_to_u8_bytes(append_ints(b_sym, st.bytes))
+        }
+    }
+}
+
+/// Convenience entry composing [ComposedText] with [names], [exts], and [rodata] into a Mach-O 64 `.o`.
+///
+/// ## Params
+/// - [comp]: Pre-composed multi-function `.text` image from `compose_units`.
+/// - [names]: Defined global function symbol names matching `comp.fn_offs`.
+/// - [exts]: Undefined external C/runtime symbol names.
+/// - [rodata]: Constant-pool / LUT bytes for `__TEXT,__const`.
+///
+/// ## Returns
+/// Complete Mach-O 64 `.o` byte vector (`[int[0..=255]]`), or `[]` fail-closed on invalid input.
+macho64_emit_composed(
+    comp: ComposedText,
+    names: [Utf8String],
+    exts: [Utf8String],
+    rodata: [int],
+) -> [int[0..=255]] = macho64_emit_object(
+    Elf64Input(
+        code: comp.code,
+        rodata:,
+        fn_offs: comp.fn_offs,
+        fn_lens: comp.fn_lens,
+        fn_names: names,
+        ext_names: exts,
+        ro_sym_names: [],
+        ro_sym_offs: [],
+        ro_sym_lens: [],
+        reloc_offs: comp.reloc_offs,
+        reloc_kinds: comp.reloc_kinds,
+        reloc_syms: comp.reloc_syms,
+        reloc_addends: comp.reloc_addends,
+    ),
+);
+
+/// Convenience entry composing per-function [UnitImage]s into an `x86_64-macos` Mach-O 64 `.o` object file.
+///
+/// ## Params
+/// - [units]: Compiled per-function [UnitImage]s from `x64_full` lowering.
+/// - [names]: Defined global function symbol names (`names.len == units.len`).
+/// - [exts]: Undefined external C/runtime symbol names.
+/// - [rodata]: Constant-pool / LUT bytes for `__TEXT,__const`.
+///
+/// ## Returns
+/// Complete Mach-O 64 `.o` byte vector (`[int[0..=255]]`), or `[]` fail-closed on invalid input.
+macho64_emit_units(
+    units: [UnitImage],
+    names: [Utf8String],
+    exts: [Utf8String],
+    rodata: [int],
+) -> [int[0..=255]] = macho64_emit_composed(compose_units(units), names, exts, rodata);
