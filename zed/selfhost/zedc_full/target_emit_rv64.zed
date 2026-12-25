@@ -1,6 +1,8 @@
 //! Real multi-function ZIR-to-RV64GC ELF64 `.o` (`EM_RISCV = 243`, LP64D `e_flags = 0x4`) and static
-//! `riscv64-linux` executable lowering routed directly through `stage1_driver.riscv64_bridge` /
-//! `stage1_driver.riscv64_elf64_emit` (`PortCaps = []`).
+//! `riscv64-linux` executable lowering with reachability filtering, signed 64-bit constant bounds, explicit
+//! checked arithmetic traps (`add`/`sub`/`mul`/`neg`/`div`/`mod`/`shl`/`shr`), and collision-free export
+//! names routed through `stage1_driver.riscv64_bridge` / `stage1_driver.riscv64_elf64_emit`
+//! (`PortCaps = []`).
 
 PortCaps = [];
 
@@ -16,7 +18,8 @@ import elf64_rv64_reloc.{
     rv64_image_new,
     rv64_set_entry,
 };
-import intern.interner.{StringInterner, interner_resolve_or_empty};
+import inst.{CC};
+import intern.interner.{StringInterner};
 import ir.{IR, IrFunc, TY};
 import link_demos.{words_le};
 import lower.{UnitImage};
@@ -25,8 +28,18 @@ import stage1_driver.riscv64_elf64_emit.{compile_ir_func_riscv64, rv64_compose_u
 import zir.ir.{ZirModule, zir_const_val};
 import zir.ir_ids.{FuncId};
 import zir.ir_ops.{PrimOp};
+import zedc_full.target_emit_common.{
+    I64_MIN,
+    ReachablePlan,
+    compute_reachable_funcs,
+    is_i64_in_bounds,
+    resolve_unique_fn_names,
+};
 
-/// Accumulator building a single-block `ir.IrFunc` for RV64GC lowering.
+/// Sentinel `br_if` true-target patched to the shared trap block during `IrFunc` finalization.
+local RV_TRAP_SENTINEL = -1;
+
+/// Accumulator building a multi-block `ir.IrFunc` for RV64GC lowering.
 local struct RvIrAcc {
     ops: [int],
     tys: [int],
@@ -36,28 +49,36 @@ local struct RvIrAcc {
     imm: [int],
     sec: [int],
     call_args: [int],
+    bstarts: [int],
+    blens: [int],
+    cur_start: int,
+    has_trap: bool,
     vmap: Map(int, int),
     err: Utf8String,
 }
 
-/// Maps a scalar ZIR [PrimOp] to `(ir_op, arity)` (`(-1, 0)` if unsupported).
-local rv64_prim_op(op: PrimOp) -> (int, int) = match op {
-    #add -> (IR[#add], 2),
-    #sub -> (IR[#sub], 2),
-    #mul -> (IR[#mul], 2),
-    #div -> (IR[#div], 2),
-    #mod -> (IR[#mod], 2),
-    #bitAnd -> (IR[#and], 2),
-    #bitOr -> (IR[#or], 2),
-    #bitXor -> (IR[#xor], 2),
-    #shl -> (IR[#shl], 2),
-    #shr -> (IR[#sar], 2),
-    #neg -> (IR[#neg], 1),
-    _ -> (-1, 0),
-};
+/// Appends one `IrFunc` row onto [st], returning `(updated_state, new_vreg)`.
+local push_rv_op(st: RvIrAcc, op: int, u0: int, u1: int, u2: int, im: int, sec_bit: int, vid: int) -> (
+    RvIrAcc,
+    int,
+) {
+    vreg = st.ops.len;
+    vm = if vid >= 0 then st.vmap.set(vid, vreg) else st.vmap;
+    st2 = st with {
+        ops = st.ops.push(op),
+        tys = st.tys.push(TY[#i64]),
+        a0 = st.a0.push(u0),
+        a1 = st.a1.push(u1),
+        a2 = st.a2.push(u2),
+        imm = st.imm.push(im),
+        sec = st.sec.push(sec_bit),
+        vmap = vm,
+    };
+    (st2, vreg)
+}
 
-/// Appends one `IrFunc` row onto [st] and optionally records `vid -> vreg` in `st.vmap`.
-local push_rv_op(
+/// Appends one `IrFunc` row onto [st], discarding the newly created vreg index.
+local push_rv_op_acc(
     st: RvIrAcc,
     op: int,
     u0: int,
@@ -67,18 +88,22 @@ local push_rv_op(
     sec_bit: int,
     vid: int,
 ) -> RvIrAcc {
-    vreg = st.ops.len;
-    vm = if vid >= 0 then st.vmap.set(vid, vreg) else st.vmap;
-    st with {
-        ops = st.ops.push(op),
-        tys = st.tys.push(TY[#i64]),
-        a0 = st.a0.push(u0),
-        a1 = st.a1.push(u1),
-        a2 = st.a2.push(u2),
-        imm = st.imm.push(im),
-        sec = st.sec.push(sec_bit),
-        vmap = vm,
-    }
+    (st2, _) = push_rv_op(st, op, u0, u1, u2, im, sec_bit, vid);
+    st2
+}
+
+/// Closes the active basic block on [st] and advances `cur_start` to the next instruction index.
+local close_rv_block(st: RvIrAcc) -> RvIrAcc = st with {
+    bstarts = st.bstarts.push(st.cur_start),
+    blens = st.blens.push(st.ops.len - st.cur_start),
+    cur_start = st.ops.len,
+};
+
+/// Terminates the current block with `br_if cond_vreg, TRAP, next_block` and starts `next_block`.
+local emit_rv_trap_if(st: RvIrAcc, cond_vreg: int) -> RvIrAcc {
+    nxt_blk = st.bstarts.len + 1;
+    (s1, _) = push_rv_op(st, IR[#br_if], cond_vreg, RV_TRAP_SENTINEL, nxt_blk, 0, 0, -1);
+    close_rv_block(s1 with { has_trap = true })
 }
 
 /// Resolves all SSA input value IDs [ins] (count [n]) through [vm], failing closed on missing values.
@@ -100,56 +125,142 @@ local resolve_rv_ins(vm: Map(int, int), ins: [int], n: int) -> #ok([int]) | #err
     if st.miss then #err("RV64 lowering: unresolved SSA operand") else #ok(st.out)
 };
 
-/// Lowers one ZIR node [nid] onto [acc] fail-closed.
-local lower_rv64_node(zir: ZirModule, acc: RvIrAcc, nid: int) -> RvIrAcc {
+/// Emits `(va == I64_MIN && vb == -1)` trap check onto [st].
+local emit_rv_min_neg1_trap(st: RvIrAcc, va: int, vb: int) -> RvIrAcc {
+    (s1, cmin) = push_rv_op(st, IR[#const_i64], 0, 0, 0, I64_MIN, 0, -1);
+    (s2, cm1) = push_rv_op(s1, IR[#const_i64], 0, 0, 0, -1, 0, -1);
+    (s3, am) = push_rv_op(s2, IR[#cmp], va, cmin, CC[#e], 0, 0, -1);
+    (s4, bm) = push_rv_op(s3, IR[#cmp], vb, cm1, CC[#e], 0, 0, -1);
+    (s5, both) = push_rv_op(s4, IR[#and], am, bm, 0, 0, 0, -1);
+    emit_rv_trap_if(s5, both)
+}
+
+/// Emits shift-count bounds trap (`vb < 0 || vb >= 64`) onto [st].
+local emit_rv_shift_range_trap(st: RvIrAcc, vb: int) -> RvIrAcc {
+    (s1, cz) = push_rv_op(st, IR[#const_i64], 0, 0, 0, 0, 0, -1);
+    (s2, c64) = push_rv_op(s1, IR[#const_i64], 0, 0, 0, 64, 0, -1);
+    (s3, lt0) = push_rv_op(s2, IR[#cmp], vb, cz, CC[#l], 0, 0, -1);
+    (s4, ge64) = push_rv_op(s3, IR[#cmp], vb, c64, CC[#ge], 0, 0, -1);
+    (s5, bad) = push_rv_op(s4, IR[#or], lt0, ge64, 0, 0, 0, -1);
+    emit_rv_trap_if(s5, bad)
+}
+
+/// Emits checked signed 64-bit `add` or `sub` with explicit overflow trap.
+local emit_rv_checked_add_sub(st: RvIrAcc, is_add: bool, va: int, vb: int, out_vid: int) -> RvIrAcc {
+    (s1, vr) = push_rv_op(st, if is_add then IR[#add] else IR[#sub], va, vb, 0, 0, 0, out_vid);
+    (s2, cz) = push_rv_op(s1, IR[#const_i64], 0, 0, 0, 0, 0, -1);
+    (s3, c1) = push_rv_op(s2, IR[#cmp], vb, cz, CC[#l], 0, 0, -1);
+    (s4, c2) = if is_add { push_rv_op(s3, IR[#cmp], vr, va, CC[#l], 0, 0, -1) } else {
+        push_rv_op(s3, IR[#cmp], va, vr, CC[#l], 0, 0, -1)
+    };
+    (s5, ovf) = push_rv_op(s4, IR[#cmp], c1, c2, CC[#ne], 0, 0, -1);
+    emit_rv_trap_if(s5, ovf)
+}
+
+/// Emits checked signed 64-bit `mul` (`b != 0 => !(a == I64_MIN && b == -1) && (r / b == a)`).
+local emit_rv_checked_mul(st: RvIrAcc, va: int, vb: int, out_vid: int) -> RvIrAcc {
+    b0 = st.bstarts.len;
+    (s1, vr) = push_rv_op(st, IR[#mul], va, vb, 0, 0, 0, out_vid);
+    (s2, cz) = push_rv_op(s1, IR[#const_i64], 0, 0, 0, 0, 0, -1);
+    (s3, bz) = push_rv_op(s2, IR[#cmp], vb, cz, CC[#e], 0, 0, -1);
+    (s4, _) = push_rv_op(s3, IR[#br_if], bz, b0 + 3, b0 + 1, 0, 0, -1);
+    s5 = emit_rv_min_neg1_trap(close_rv_block(s4), va, vb);
+    (s6, q) = push_rv_op(s5, IR[#div], vr, vb, 0, 0, 0, -1);
+    (s7, ovf) = push_rv_op(s6, IR[#cmp], q, va, CC[#ne], 0, 0, -1);
+    emit_rv_trap_if(s7, ovf)
+}
+
+/// Emits checked binary arithmetic or bitwise RV64 IR for [op].
+local emit_rv_bin_prim(st: RvIrAcc, op: PrimOp, va: int, vb: int, out_vid: int) -> RvIrAcc = match op {
+    #add -> emit_rv_checked_add_sub(st, true, va, vb, out_vid),
+    #sub -> emit_rv_checked_add_sub(st, false, va, vb, out_vid),
+    #mul -> emit_rv_checked_mul(st, va, vb, out_vid),
+    (#div | #mod) -> {
+        (s1, cz) = push_rv_op(st, IR[#const_i64], 0, 0, 0, 0, 0, -1);
+        (s2, bz) = push_rv_op(s1, IR[#cmp], vb, cz, CC[#e], 0, 0, -1);
+        s3 = emit_rv_min_neg1_trap(emit_rv_trap_if(s2, bz), va, vb);
+        push_rv_op_acc(s3, if op is #div then IR[#div] else IR[#mod], va, vb, 0, 0, 0, out_vid)
+    },
+    #shl -> {
+        s1 = emit_rv_shift_range_trap(st, vb);
+        (s2, vr) = push_rv_op(s1, IR[#shl], va, vb, 0, 0, 0, out_vid);
+        (s3, back) = push_rv_op(s2, IR[#sar], vr, vb, 0, 0, 0, -1);
+        (s4, ovf) = push_rv_op(s3, IR[#cmp], back, va, CC[#ne], 0, 0, -1);
+        emit_rv_trap_if(s4, ovf)
+    },
+    #shr -> push_rv_op_acc(emit_rv_shift_range_trap(st, vb), IR[#sar], va, vb, 0, 0, 0, out_vid),
+    #bitAnd -> push_rv_op_acc(st, IR[#and], va, vb, 0, 0, 0, out_vid),
+    #bitOr -> push_rv_op_acc(st, IR[#or], va, vb, 0, 0, 0, out_vid),
+    #bitXor -> push_rv_op_acc(st, IR[#xor], va, vb, 0, 0, 0, out_vid),
+    _ -> st with { err = "RV64 lowering: unsupported primitive operation" },
+};
+
+/// Lowers one ZIR `#prim` node [op] with inputs [ins] onto [acc] fail-closed.
+local lower_rv64_prim(acc: RvIrAcc, op: PrimOp, ins: [int], out_vid: int) -> RvIrAcc = match op {
+    #neg -> match resolve_rv_ins(acc.vmap, ins, 1) {
+        #err(m) -> acc with { err = m },
+        #ok(vs) -> {
+            (s1, cmin) = push_rv_op(acc, IR[#const_i64], 0, 0, 0, I64_MIN, 0, -1);
+            (s2, ovf) = push_rv_op(s1, IR[#cmp], vs[0], cmin, CC[#e], 0, 0, -1);
+            push_rv_op_acc(emit_rv_trap_if(s2, ovf), IR[#neg], vs[0], 0, 0, 0, 0, out_vid)
+        },
+    },
+    (#add | #sub | #mul | #div | #mod | #shl | #shr | #bitAnd | #bitOr | #bitXor) -> match resolve_rv_ins(
+        acc.vmap,
+        ins,
+        2,
+    ) {
+        #err(m) -> acc with { err = m },
+        #ok(vs) -> emit_rv_bin_prim(acc, op, vs[0], vs[1], out_vid),
+    },
+    _ -> acc with { err = "RV64 lowering: unsupported primitive operation" },
+};
+
+/// Lowers one ZIR node [nid] onto [acc] fail-closed using compacted call map [id_map].
+local lower_rv64_node(zir: ZirModule, id_map: Map(int, int), acc: RvIrAcc, nid: int) -> RvIrAcc {
     nd = s3_node_at(zir, nid);
     ins = s3_node_ins(zir, nid);
     outs = s3_node_outs(zir, nid);
     out_vid = if outs.len > 0 then outs[0] else -1;
     match nd.kind {
         #constVal(cid) -> match zir_const_val(zir, cid) {
-            #some(#int(k)) -> push_rv_op(acc, IR[#const_i64], 0, 0, 0, k, 0, out_vid),
+            #some(#int(k)) -> if !is_i64_in_bounds(k) {
+                acc with { err = "RV64 lowering: integer constant outside signed 64-bit bounds" }
+            } else { push_rv_op_acc(acc, IR[#const_i64], 0, 0, 0, k, 0, out_vid) },
             _ -> acc with { err = "RV64 lowering: unsupported constant value" },
         },
-        #prim(op) -> {
-            (iop, arity) = rv64_prim_op(op);
-            if iop < 0 { acc with { err = "RV64 lowering: unsupported primitive operation" } } else {
-                match resolve_rv_ins(acc.vmap, ins, arity) {
-                    #err(m) -> acc with { err = m },
-                    #ok(vs) -> push_rv_op(acc, iop, vs[0], if arity == 2 then vs[1] else 0, 0, 0, 0, out_vid),
-                }
-            }
-        },
+        #prim(op) -> lower_rv64_prim(acc, op, ins, out_vid),
         #apply(tgt) -> match tgt {
-            #direct(callee) -> if callee < 0 || callee >= zir.funcs.len {
-                acc with { err = "RV64 lowering: direct call target out of bounds" }
-            } else {
-                c_reg = s3_region_at(zir, s3_func_at(zir, callee).body);
-                if ins.len != c_reg.params.len {
-                    acc with { err = "RV64 lowering: direct call arity mismatch" }
-                } else {
-                    match resolve_rv_ins(acc.vmap, ins, ins.len) {
-                        #err(m) -> acc with { err = m },
-                        #ok(args) -> {
-                            a_start = acc.call_args.len;
-                            ca2 = loop k {
-                                initial .c = acc.call_args;
-                                while k < args.len;
-                                c*.push(args[k]);
-                            }.c;
-                            push_rv_op(
-                                acc with { call_args = ca2 },
-                                IR[#call],
-                                callee,
-                                a_start,
-                                args.len,
-                                0,
-                                0,
-                                out_vid,
-                            )
-                        },
+            #direct(callee) -> match id_map.get(callee) {
+                #notFound -> acc with { err = "RV64 lowering: direct call target out of bounds" },
+                mapped -> {
+                    c_reg = s3_region_at(zir, s3_func_at(zir, callee).body);
+                    if ins.len != c_reg.params.len {
+                        acc with { err = "RV64 lowering: direct call arity mismatch" }
+                    } else {
+                        match resolve_rv_ins(acc.vmap, ins, ins.len) {
+                            #err(m) -> acc with { err = m },
+                            #ok(args) -> {
+                                a_start = acc.call_args.len;
+                                ca2 = loop k {
+                                    initial .c = acc.call_args;
+                                    while k < args.len;
+                                    c*.push(args[k]);
+                                }.c;
+                                push_rv_op_acc(
+                                    acc with { call_args = ca2 },
+                                    IR[#call],
+                                    mapped,
+                                    a_start,
+                                    args.len,
+                                    0,
+                                    0,
+                                    out_vid,
+                                )
+                            },
+                        }
                     }
-                }
+                },
             },
             _ -> acc with { err = "RV64 lowering: unsupported indirect apply target" },
         },
@@ -157,8 +268,44 @@ local lower_rv64_node(zir: ZirModule, acc: RvIrAcc, nid: int) -> RvIrAcc {
     }
 }
 
-/// Lowers one ZIR function [fid] into canonical `ir.IrFunc` for `stage1_driver.riscv64_elf64_emit`.
-local lower_zir_func_to_rv64_ir(zir: ZirModule, fid: FuncId, cryptosafe: bool) -> #ok(IrFunc)
+/// Appends the shared RV64 `ebreak` trap block (`div 0, 0`) if `st.has_trap` is `true` and patches sentinels.
+local finalize_rv64_ir(st: RvIrAcc, rreg: int, cryptosafe: bool) -> IrFunc {
+    (s0, _) = push_rv_op(st, IR[#ret], rreg, 0, 0, 0, 0, -1);
+    s1 = close_rv_block(s0);
+    fin = if !s1.has_trap { s1 } else {
+        trap_blk = s1.bstarts.len;
+        (t1, cz) = push_rv_op(s1, IR[#const_i64], 0, 0, 0, 0, 0, -1);
+        (t2, dv) = push_rv_op(t1, IR[#div], cz, cz, 0, 0, 0, -1);
+        (t3, _) = push_rv_op(t2, IR[#ret], dv, 0, 0, 0, 0, -1);
+        t4 = close_rv_block(t3);
+        a1_patched = for i in 0..<t4.a1.len {
+            if t4.ops[i] == IR[#br_if] && t4.a1[i] == RV_TRAP_SENTINEL then trap_blk else t4.a1[i]
+        };
+        t4 with { a1 = a1_patched }
+    };
+    IrFunc(
+        cryptosafe:,
+        host_features: 0,
+        num_blocks: fin.bstarts.len,
+        block_start: fin.bstarts,
+        block_len: fin.blens,
+        ops: fin.ops,
+        types: fin.tys,
+        a0: fin.a0,
+        a1: fin.a1,
+        a2: fin.a2,
+        imm: fin.imm,
+        secret: fin.sec,
+        call_args: fin.call_args,
+        phi_dsts: [],
+        phi_srcs: [],
+    )
+}
+
+/// Lowers one reachable ZIR function [fid] into canonical `ir.IrFunc` for `riscv64_elf64_emit`.
+local lower_zir_func_to_rv64_ir(zir: ZirModule, id_map: Map(int, int), fid: FuncId, cryptosafe: bool) -> #ok(
+    IrFunc,
+)
     | #err(Utf8String) {
     reg = s3_region_at(zir, s3_func_at(zir, fid).body);
     sec_bit = if cryptosafe then 1 else 0;
@@ -171,113 +318,77 @@ local lower_zir_func_to_rv64_ir(zir: ZirModule, fid: FuncId, cryptosafe: bool) -
         imm: [],
         sec: [],
         call_args: [],
+        bstarts: [],
+        blens: [],
+        cur_start: 0,
+        has_trap: false,
         vmap: Map(),
         err: "",
     );
     st1 = loop i {
         initial .a = st0;
         while i < reg.params.len;
-        a' = push_rv_op(a, IR[#param], 0, 0, 0, i, sec_bit, reg.params[i]);
+        a' = push_rv_op_acc(a, IR[#param], 0, 0, 0, i, sec_bit, reg.params[i]);
     }.a;
     st2 = loop ni {
         initial .a = st1;
         while ni < reg.nodes.len && a.err == "";
-        a' = lower_rv64_node(zir, a, reg.nodes[ni]);
+        a' = lower_rv64_node(zir, id_map, a, reg.nodes[ni]);
     }.a;
     if st2.err != "" { #err(st2.err) } else if reg.results.len == 0 {
         #err("RV64 lowering: function missing return value")
     } else {
         match st2.vmap.get(reg.results[0]) {
             #notFound -> #err("RV64 lowering: unresolved return value"),
-            rreg -> {
-                fin = push_rv_op(st2, IR[#ret], rreg, 0, 0, 0, 0, -1);
-                #ok(
-                    IrFunc(
-                        cryptosafe:,
-                        host_features: 0,
-                        num_blocks: 1,
-                        block_start: [0],
-                        block_len: [fin.ops.len],
-                        ops: fin.ops,
-                        types: fin.tys,
-                        a0: fin.a0,
-                        a1: fin.a1,
-                        a2: fin.a2,
-                        imm: fin.imm,
-                        secret: fin.sec,
-                        call_args: fin.call_args,
-                        phi_dsts: [],
-                        phi_srcs: [],
-                    ),
-                )
-            },
+            rreg -> #ok(finalize_rv64_ir(st2, rreg, cryptosafe)),
         }
     }
 }
 
-/// Compiles all functions in [zir] through `stage1_driver.riscv64_elf64_emit.compile_ir_func_riscv64`.
-local compile_all_zir_rv64_units(zir: ZirModule, entry_fid: FuncId) -> #ok(([UnitImage], int))
-    | #err(Utf8String) = if entry_fid < 0 || entry_fid >= zir.funcs.len {
-    #err("RV64 Linux emit: invalid FuncId")
-} else {
-    is_cs = zir.cryptosafe_funcs.len > 0;
-    st = loop i {
-        initial .units: [UnitImage] = [];
-        initial .insts = 0;
-        initial .err = "";
-        while i < zir.funcs.len && err == "";
-        match lower_zir_func_to_rv64_ir(zir, i, is_cs) {
-            #err(m) -> {
-                err' = m;
-            },
-            #ok(irf) -> match compile_ir_func_riscv64(irf) {
-                #invalidIr -> {
-                    err' = "RV64 bridge: invalid Low-ZIR function #" ++ fmt_int(i);
+/// Compiles all functions reachable from [entry_fid] through `compile_ir_func_riscv64`.
+local compile_reachable_zir_rv64_units(zir: ZirModule, entry_fid: FuncId) -> #ok(
+    (ReachablePlan, [UnitImage], int),
+)
+    | #err(Utf8String) = match compute_reachable_funcs(zir, entry_fid) {
+    #err(_) -> #err("RV64 Linux emit: invalid FuncId"),
+    #ok(plan) -> {
+        is_cs = zir.cryptosafe_funcs.len > 0;
+        st = loop k {
+            initial .units: [UnitImage] = [];
+            initial .insts = 0;
+            initial .err = "";
+            while k < plan.order.len && err == "";
+            fid = plan.order[k];
+            match lower_zir_func_to_rv64_ir(zir, plan.id_map, fid, is_cs) {
+                #err(m) -> {
+                    err' = m;
                 },
-                #cryptoViolation -> {
-                    err' = "RV64 bridge: @cryptosafe violation in function #" ++ fmt_int(i);
+                #ok(irf) -> match compile_ir_func_riscv64(irf) {
+                    #invalidIr -> {
+                        err' = "RV64 bridge: invalid Low-ZIR function #" ++ fmt_int(fid);
+                    },
+                    #cryptoViolation -> {
+                        err' = "RV64 bridge: @cryptosafe violation in function #" ++ fmt_int(fid);
+                    },
+                    #unsupportedRv64Op(d) -> {
+                        err' = "RV64 bridge: " ++ d;
+                    },
+                    #jumpRangeExceeded(r) -> {
+                        err' = "RV64 bridge: jump displacement out of range (" ++ fmt_int(r) ++ ")";
+                    },
+                    #encOutOfBounds -> {
+                        err' = "RV64 bridge: encoder index out of bounds";
+                    },
+                    u -> {
+                        units*.push(u);
+                        insts' = insts + irf.ops.len;
+                    },
                 },
-                #unsupportedRv64Op(d) -> {
-                    err' = "RV64 bridge: " ++ d;
-                },
-                #jumpRangeExceeded(r) -> {
-                    err' = "RV64 bridge: jump displacement out of range (" ++ fmt_int(r) ++ ")";
-                },
-                #encOutOfBounds -> {
-                    err' = "RV64 bridge: encoder index out of bounds";
-                },
-                u -> {
-                    units*.push(u);
-                    insts' = insts + irf.ops.len;
-                },
-            },
+            };
         };
-    };
-    if st.err != "" then #err(st.err) else #ok((st.units, st.insts))
+        if st.err != "" then #err(st.err) else #ok((plan, st.units, st.insts))
+    },
 };
-
-/// Resolves unique export symbol names for every function in [zir] (`export_name` on [entry_fid]).
-local resolve_rv64_fn_names(
-    zir: ZirModule,
-    interner: StringInterner,
-    entry_fid: FuncId,
-    export_name: Utf8String,
-) -> [Utf8String] {
-    e_nm = if export_name == "" then "main" else export_name;
-    loop i {
-        initial .names: [Utf8String] = [];
-        initial .used: Map(Utf8String, bool) = Map().set(e_nm, true);
-        while i < zir.funcs.len;
-        if i == entry_fid {
-            names*.push(e_nm);
-        } else {
-            raw = interner_resolve_or_empty(interner, s3_func_at(zir, i).name);
-            cand = if raw != "" && !used.contains(raw) then raw else "zed_fn_" ++ fmt_int(i);
-            names*.push(cand);
-            used' = used.set(cand, true);
-        };
-    }.names
-}
 
 /// Emits a real relocatable Linux `EM_RISCV` (`243`, `e_flags = 0x4`) ELF64 `.o` object with `.symtab` and
 /// `.strtab` via `stage1_driver.riscv64_bridge` + `stage1_driver.riscv64_elf64_emit`.
@@ -286,11 +397,11 @@ emit_rv64_obj_from_zir_named(
     interner: StringInterner,
     entry_fid: FuncId,
     export_name: Utf8String,
-) -> #ok(([int], int)) | #err(Utf8String) = match compile_all_zir_rv64_units(zir, entry_fid) {
+) -> #ok(([int], int)) | #err(Utf8String) = match compile_reachable_zir_rv64_units(zir, entry_fid) {
     #err(m) -> #err(m),
-    #ok((units, inst_cnt)) -> {
+    #ok((plan, units, inst_cnt)) -> {
         comp = rv64_compose_units(units);
-        names = resolve_rv64_fn_names(zir, interner, entry_fid, export_name);
+        names = resolve_unique_fn_names(zir, interner, plan.order, export_name, ["_start"]);
         inp = Elf64Input(
             code: comp.code,
             rodata: [],
@@ -323,11 +434,11 @@ build_rv64_unit_exec_image(code_bytes: [int]) -> Rv64Image = rv64_image_new()
     .rv64_add_reloc(0, 0, RV64_RELOC[#callPlt], 1, 0)
     .rv64_set_entry(0);
 
-/// Builds a multi-function static `Rv64Image` from [zir] calling [entry_fid] from `_start`.
+/// Builds a multi-function static `Rv64Image` from [zir] calling compacted entry `units[0]` from `_start`.
 build_rv64_exec_image_from_zir(zir: ZirModule, entry_fid: FuncId) -> #ok((Rv64Image, int))
-    | #err(Utf8String) = match compile_all_zir_rv64_units(zir, entry_fid) {
+    | #err(Utf8String) = match compile_reachable_zir_rv64_units(zir, entry_fid) {
     #err(m) -> #err(m),
-    #ok((units, inst_cnt)) -> {
+    #ok((_plan, units, inst_cnt)) -> {
         im0 = rv64_image_new().rv64_add_atom("_start", RV64_SEC[#text], rv64_start_trampoline(), 16);
         im1 = loop i {
             initial .im = im0;
@@ -335,7 +446,7 @@ build_rv64_exec_image_from_zir(zir: ZirModule, entry_fid: FuncId) -> #ok((Rv64Im
             im' = rv64_add_atom(im, "fn_" ++ fmt_int(i), RV64_SEC[#text], units[i].code, 16);
         }.im;
         st = loop i {
-            initial .im = rv64_add_reloc(im1, 0, 0, RV64_RELOC[#callPlt], 1 + entry_fid, 0);
+            initial .im = rv64_add_reloc(im1, 0, 0, RV64_RELOC[#callPlt], 1, 0);
             initial .err = "";
             while i < units.len && err == "";
             u = units[i];
