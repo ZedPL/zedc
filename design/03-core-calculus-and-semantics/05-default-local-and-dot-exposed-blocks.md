@@ -220,6 +220,29 @@ braced function, method, or lambda bodies:
      `W_UNUSED_VALUE`), while continuing to report unused bare local
      bindings `y = expr;`.
 
+6. **Trailing anonymous record literal advisory warning (`W_BLOCK_TRAIL_REC_LIT`):**
+   - Returning a trailing anonymous record literal `{ f1: e1, f2: e2 }` from a
+     block, `for` comprehension body, or `loop` body (Form 1/3) instead of
+     exposing those fields directly via Form 2 dot-field statements
+     (`.f1 = e1; .f2 = e2;`) emits the advisory warning
+     **`W_BLOCK_TRAIL_REC_LIT`** with a verified `BehaviorPreserving` repair
+     rewriting `{ f1: e1, f2: e2 }` → `.f1 = e1; .f2 = e2;`.
+   - **Six-condition soundness gate (`canRewriteBlockRecordToDot`):** Both the
+     warning and its automated rewrite are gated strictly on six decidable
+     conditions: (1) the block ends in a trailing anonymous record literal,
+     (2) the field list is non-empty (empty `{}` is excluded), (3) the block
+     prefix contains zero prior dot-exposed fields, (4) all field names are
+     distinct, (5) no earlier field name shadows a free variable of a later
+     field expression (`f_i ∉ FV(e_j)` for `i < j`), and (6) no field
+     expression contains unguarded control flow (`break`/`return`). Under these
+     conditions, rewriting Form 1/3 `{ f1: e1, ..., fk: ek }` to Form 2
+     `.f1 = e1; ...; .fk = ek;` preserves exact return values, canonical sorted
+     records, observable effect traces, `@cryptosafe` constant-time leakage
+     traces, and Perceus exact reference-count balance (formally verified in
+     `verify/lean/BlockRecordDotWarningSound.lean`,
+     `verify/lean/BlockFieldDotSugaringSound.lean`, and
+     `verify/lean/OptionalSemicolonDotAssignGrammarSound.lean`).
+
 ### 1.3 Scope Boundary & Exact Retirement of the `local` Keyword
 
 **Normative.** The `local` keyword is **completely retired inside all blocks
@@ -333,8 +356,9 @@ Decl          = ~RetiredLocal                                                   
               | ~Push                                                               L1
               | ~Binding                                                            L1
               | ~Signature                                                          L7
-              | ~IfStmt                                                             L1
-              | ~ExprStmt                                                           L1
+              | ~IfStmt                                                             L1  # optional trailing ';' (';'?); double ';;' -> E_EMPTY_STMT
+              | ~ForStmt                                                            L3  # optional trailing ';' (';'?); double ';;' -> E_EMPTY_STMT
+              | ~ExprStmt                                                           L1  # mandatory trailing ';'; stray ';' -> E_EMPTY_STMT
 RetiredLocal  = 'local' Decl                                                        L2  # always emits E_RETIRED_LOCAL_BINDING
 
 # --- 3. Loop `initial` with opt-in `.` exposure ---
