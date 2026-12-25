@@ -1,8 +1,8 @@
 /-
   Zero-Trust Lean 4 Proofs:
   Reactive vs `LoopInvariant(0)` Phase Seeding & `hoist_invariant_subgraphs` Soundness.
-  Formalizes `crates/zed-stage/src/reactive/{model,seed,lattice,planner}.rs`,
-  `crates/zed-opt/src/hoist/pass.rs`, and `crates/zed-verify/src/hoist_check{,_replay}.rs`:
+  Formalizes `zed/selfhost/stage/reactive/{model,seed,lattice,planner}.zed`,
+  `zed/selfhost/opt/hoist/pass.zed`, and `zed/selfhost/verify/hoist_check.zed`:
   (1) Bounded join-semilattice `Static < InitOnce < LoopInvariant(d) < WaveReactive(d) < Dynamic`
       with monotonic transfer functions (`bumpPhase`, `evalNodePhase`, `callArgTransfer`, `stepEnv`);
   (2) Seeding non-reactive called-function parameters at `LoopInvariant(0)` rather than
@@ -19,7 +19,7 @@ namespace ZedVerify.LoopInvariantSeedSound
 
 /-! ## 1. Five-Tier Variability Phase Lattice (`ChangeStratum`) -/
 
-/-- Variability phase lattice mirroring `ChangeStratum` in `crates/zed-stage/src/reactive/model.rs`,
+/-- Variability phase lattice mirroring `ChangeStratum` in `zed/selfhost/stage/reactive/model.zed`,
     where `dynamic` corresponds to the uncacheable `HotTransient` top ceiling. -/
 inductive Phase where
   | static
@@ -230,22 +230,22 @@ info: 'ZedVerify.LoopInvariantSeedSound.phase_join_mono' depends on axioms: [pro
 #guard_msgs in
 #print axioms ZedVerify.LoopInvariantSeedSound.phase_join_mono
 
-/-! ## 2. Monotonic Transfer Functions (`seed.rs` & `lattice.rs`) -/
+/-! ## 2. Monotonic Transfer Functions (`zed/selfhost/stage/reactive/seed.zed` & `zed/selfhost/stage/reactive/lattice.zed`) -/
 
 /-- Supremum of a list of input edge phases. -/
 def joinList : List Phase → Phase
   | [] => .static
   | p :: ps => Phase.join p (joinList ps)
 
-/-- Mirrors `ValueState::bump` in `crates/zed-stage/src/reactive/seed.rs`. -/
+/-- Mirrors `ValueState::bump` in `zed/selfhost/stage/reactive/seed.zed`. -/
 def bumpPhase (cur incoming : Phase) (secret : Bool) : Phase :=
   if secret then .dynamic else Phase.join cur incoming
 
-/-- Mirrors node transfer in `propagate_monotone` (`crates/zed-stage/src/reactive/lattice.rs`). -/
+/-- Mirrors node transfer in `propagate_monotone` (`zed/selfhost/stage/reactive/lattice.zed`). -/
 def evalNodePhase (ctrl : Phase) (inputs : List Phase) (secret impure : Bool) : Phase :=
   if secret || impure then .dynamic else Phase.join ctrl (joinList inputs)
 
-/-- Mirrors `propagate_direct_apply` argument filter (`crates/zed-stage/src/reactive/seed.rs:365`). -/
+/-- Mirrors `propagate_direct_apply` argument filter (`zed/selfhost/stage/reactive/seed.zed`). -/
 def callArgTransfer : Phase → Phase
   | .waveReactive w => .waveReactive w
   | .dynamic => .dynamic
@@ -500,7 +500,7 @@ info: 'ZedVerify.LoopInvariantSeedSound.iterStep_mono_and_extensive' depends on 
 #guard_msgs in
 #print axioms ZedVerify.LoopInvariantSeedSound.iterStep_mono_and_extensive
 
-/-- Exact mirror of `seed_param_and_value_facts` (`crates/zed-stage/src/reactive/seed.rs:162-177`). -/
+/-- Exact mirror of `seed_param_and_value_facts` (`zed/selfhost/stage/reactive/seed.zed`). -/
 def seedCalledParam (isCalled isInitOnce inCrypto : Bool) : Phase :=
   if inCrypto then .dynamic
   else if isCalled && !isInitOnce then .loopInvariant 0
@@ -676,7 +676,7 @@ inductive HoistRefusal where
   | fallibleInZeroTripLoop
   deriving DecidableEq, Repr
 
-/-- Hoist gate decision mirroring `SingleOutcome` in `crates/zed-opt/src/hoist/pass.rs`. -/
+/-- Hoist gate decision mirroring `SingleOutcome` in `zed/selfhost/opt/hoist/pass.zed`. -/
 inductive HoistDecision where
   | hoist (targetDepth : Nat)
   | lazyGuard

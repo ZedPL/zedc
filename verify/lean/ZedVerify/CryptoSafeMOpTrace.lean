@@ -836,7 +836,7 @@ info: 'ZedVerify.CryptoSafeMOpTrace.ctCheckMOp_rejects_secret_syscall' depends o
 #guard_msgs in
 #print axioms ZedVerify.CryptoSafeMOpTrace.ctCheckMOp_rejects_secret_syscall
 
-/-! ### 8. Executable Conformance Vectors (Mirrored 1-to-1 in Rust `lean_cryptosafe_mop_check.rs`) -/
+/-! ### 8. Executable Conformance Vectors (Mirrored in `zed/backend/x64_full/mop_verify_ct.zed`; archived Rust vector check at tag `v0.9.0`, see `BOOTSTRAP.md`) -/
 
 def initTaint (secRegs : List RegId) : TaintState :=
   { regSecret := fun r => memContains r secRegs

@@ -11,7 +11,7 @@
   Mirrors:
     - `zed/selfhost/stage1_driver/lower_match.zed`
         (match arm dispatch chains, single-load scrutinee tag hoisting)
-    - `zed/compiler/match_switch/model.zed` & `zed/compiler/match_switch/plan.zed`
+    - `zed/selfhost/codegen/match_plan.zed` & `zed/selfhost/codegen/match_gen.zed`
         (exact, inclusive range, half-open range patterns, boxed runtime tags,
          first-arm-wins precedence, range span validation)
     - `zed/backend/x64_full/superopt.zed`
@@ -487,7 +487,7 @@ theorem fastRangeSignedInclU64_eq_naive (x lo hi : UInt64)
             Load-Count Instrumented Execution Metrics
     ============================================================================ -/
 
-/-- Runtime boxed discriminant tag (matches `zed/compiler/match_switch/model.zed`). -/
+/-- Runtime boxed discriminant tag (matches `zed/selfhost/codegen/match_plan.zed`). -/
 abbrev TagId := UInt64
 
 /-- Runtime tag constant for `Unit`. -/

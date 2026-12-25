@@ -4,11 +4,11 @@
   Guard, and `theta_unpack` Escaping `RecordWith` Rejection.
 
   Matches:
-  - `crates/zed-verify/src/law_replay/incremental_commit.rs` (`commit_batch`, `drops_keypath`, `rewrites_keypath`, `commit_tier3`)
-  - `crates/zed-verify/src/law_replay/compact.rs` (`compact_module`, `remap_metadata`)
-  - `crates/zed-opt/src/carrier_fuse/analysis.rs` (`UseDefIndex::mark_metadata_refs`)
-  - `crates/zed-zir/src/tree_shake/demand.rs` (`DemandWalker::listed_nodes`)
-  - `crates/zed-opt/src/theta_unpack_state.rs` & `theta_unpack_with.rs`
+  - `zed/selfhost/verify/law_replay/incremental_commit.zed` (`commit_batch`, `drops_keypath`, `rewrites_keypath`, `commit_tier3`)
+  - `zed/selfhost/verify/law_replay/compact.zed` (`compact_module`, `remap_metadata`)
+  - `zed/selfhost/opt/carrier_fuse_guards.zed` (`UseDefIndex::mark_metadata_refs`)
+  - `zed/selfhost/zir/tree_shake/demand.zed` (`DemandWalker::listed_nodes`)
+  - `zed/selfhost/opt/theta_unpack_state.zed`
 
   Complete zero-trust kernel-checked proofs (`lean --trust=0 -DwarningAsError=true`).
 -/
@@ -105,7 +105,7 @@ def useCount (m : ZirMod) (v : ValueId) : Nat :=
 def DeadPrunable (m : ZirMod) (n : Node) : Prop :=
   n ∈ m.liveNodes ∧ n.isPure = true ∧ ∀ ov ∈ n.outputs, useCount m ov = 0
 
-/-- Single replay batch summary (`ReplayBatch` in `incremental_commit.rs`). -/
+/-- Single replay batch summary (`ReplayBatch` in `zed/selfhost/verify/law_replay/incremental_commit.zed`). -/
 structure ReplayBatch where
   deadNodes : List NodeId
   substOld : List ValueId
@@ -119,11 +119,11 @@ inductive CommitTier where
   | tier3Compact
   deriving Repr, DecidableEq
 
-/-- Mirrors `rewrites_keypath` in `incremental_commit.rs`. -/
+/-- Mirrors `rewrites_keypath` in `zed/selfhost/verify/law_replay/incremental_commit.zed`. -/
 def rewritesKeypath (m : ZirMod) (b : ReplayBatch) : Bool :=
   b.substOld.any (fun v => m.keypathDeps.contains v)
 
-/-- Mirrors `drops_keypath` in `incremental_commit.rs` (Wave 4 Bug #5 fix). -/
+/-- Mirrors `drops_keypath` in `zed/selfhost/verify/law_replay/incremental_commit.zed` (Wave 4 Bug #5 fix). -/
 def dropsKeypath (m : ZirMod) (b : ReplayBatch) : Bool :=
   !m.keypaths.isEmpty &&
     b.deadNodes.any (fun nid =>
@@ -294,7 +294,7 @@ theorem inplace_use_count_eq_tier3_when_metadata_survives
 
 /-! ## Part 3: Wave 4 Bug #2 — `carrier_fuse` Metadata Protection & `tree_shake` Listed-Node Guard -/
 
-/-- Mirrors `UseDefIndex::mark_metadata_refs` in `crates/zed-opt/src/carrier_fuse/analysis.rs`. -/
+/-- Mirrors `UseDefIndex::mark_metadata_refs` in `zed/selfhost/opt/carrier_fuse_guards.zed`. -/
 def isMetadataProtected (m : ZirMod) (v : ValueId) : Bool :=
   m.regionResults.contains v || m.allMetadataValRefs.contains v
 
@@ -338,7 +338,7 @@ theorem carrier_fuse_protects_keypath_deps (m : ZirMod) (n : Node) (kp : KeyPath
         rw [hprot] at hfalse
         contradiction
 
-/-- Mirrors `DemandWalker` deferrable pure activation in `crates/zed-zir/src/tree_shake/demand.rs`
+/-- Mirrors `DemandWalker` deferrable pure activation in `zed/selfhost/zir/tree_shake/demand.zed`
     with the Wave 4 Bug #2 `self.listed_nodes[def_nid]` guard. -/
 def treeShakeActivate (listed alreadyReach : List NodeId) (n : Node) : Bool :=
   !(alreadyReach.contains n.id) && listed.contains n.id && n.isPure
@@ -454,7 +454,7 @@ inductive ReceiverRepr where
   | flatI64
   deriving Repr, DecidableEq
 
-/-- Guard mirroring `theta_unpack_with.rs`: unpacking a `RecordWith` chain into a flat scalar
+/-- Guard mirroring `zed/selfhost/opt/theta_unpack_state.zed`: unpacking a `RecordWith` chain into a flat scalar
     is permitted only when the updated record does NOT escape to any non-loopback consumer. -/
 def canUnpackThetaRecordWith (updatedRecordEscapes : Bool) : Bool :=
   !updatedRecordEscapes

@@ -1,6 +1,6 @@
 /-
   Formal Zero-Trust Lean 4 Soundness Proof for `DbspPlanHandle`
-  (`crates/zed-rt/src/dbsp_plan*.rs` and `zed/selfhost/rt/dbsp_plan*.zed`):
+  (`zed/selfhost/rt/dbsp_plan*.zed`):
     1. Two-phase `prepare` / `commit` / `rollback` atomicity & phase discipline:
        - `prepare` + `rollback` (or cooperative abort / operator failure) leaves
          committed Z-set state and epoch bit-identical to the prior commit.
@@ -148,7 +148,7 @@ structure PlanSnapshot (K : Type) where
   arrangement : ZSet K
   integral : ZSet K
 
-/-- Formal model of `DbspPlanHandle` (`crates/zed-rt/src/dbsp_plan_exec.rs`). -/
+/-- Formal model of `DbspPlanHandle` (`zed/selfhost/rt/dbsp_plan_exec.zed`). -/
 structure PlanHandle (K : Type) where
   phase : Phase
   epoch : Nat

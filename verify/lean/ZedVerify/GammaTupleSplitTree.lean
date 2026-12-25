@@ -1,7 +1,7 @@
 /-
   ZedVerify.GammaTupleSplitTree — Machine-checked Lean 4 soundness proofs for
   Wave P1 nested `Gamma` tree tuple scalarization
-  (`crates/zed-opt/src/gamma_tuple_split_tree.rs` & `gamma_tuple_split.rs`).
+  (`zed/selfhost/opt/gamma_tuple_split_tree.zed` & `zed/selfhost/opt/gamma_tuple_split.zed`).
 
   Proves:
   * Denotational semantics preservation across arbitrarily nested `if / else if / else`
@@ -134,7 +134,7 @@ def foldHull : List (Option IntInterval) → Option IntInterval
     | some a, some b => some (a.hull b)
     | _, _ => none
 
-/-- Bottom-up slot interval hull mirroring `build_slot_fact` in `gamma_tuple_split_tree.rs`. -/
+/-- Bottom-up slot interval hull mirroring `build_slot_fact` in `zed/selfhost/opt/gamma_tuple_split_tree.zed`. -/
 def treeSlotHull {k : Nat} (leafBound : (Fin k → Int) → Fin k → IntInterval) :
     GammaTree k → Fin k → Option IntInterval
   | .make elems, s => some (leafBound elems s)

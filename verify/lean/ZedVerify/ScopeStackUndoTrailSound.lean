@@ -2,14 +2,14 @@
   O(1) Undo-Trail ScopeStack, Frame Duplicate vs. Shadowing Soundness,
   O(log F) Sorted Foreign-Symbol Binary Lookup, and Order-Independent
   Canonical Export Hash Determinism.
-  Zero-trust Lean 4 proofs for ZedPL/zedc (`crates/zed-resolve/src/scope_stack.rs`,
-  `scope_graph.rs`, `export_hash.rs`, and `zed/selfhost/resolve/` mirrors).
+  Zero-trust Lean 4 proofs for ZedPL/zedc (`zed/selfhost/resolve/scope_stack.zed`,
+  `zed/selfhost/resolve/scope_graph.zed`, `zed/selfhost/resolve/export_hash.zed`).
 -/
 namespace ZedVerify.ScopeStackUndoTrailSound
 
 /-! ## Section 1: O(1) Undo-Trail ScopeStack Model -/
 
-/-- Pure functional model of `zed_resolve::ScopeStack` (`scope_stack.rs`).
+/-- Pure functional model of `zed_resolve::ScopeStack` (`zed/selfhost/resolve/scope_stack.zed`).
     `bindings sym` stores `(depth, bindingId)` pairs with head = innermost binding.
     `trail` stores bound `SymId`s in LIFO order (head = most recent binding).
     `scopeMarks` stores `trail.length` at each scope entry (head = current frame mark). -/

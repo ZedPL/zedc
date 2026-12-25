@@ -1,7 +1,7 @@
 /-
   Zero-Trust Lean 4 Proofs (`--trust=0 -DwarningAsError=true`):
   Incremental Workspace Compilation & LSP Dirty-Cone Invalidation Soundness
-  (`crates/zed-driver/src/incremental_session*.rs`, `crates/zed-driver/src/dirty_cone*`):
+  (`zed/selfhost/driver/incremental_session*.zed`, `zed/selfhost/driver/dirty_cone*`):
   (1) Reverse-reachability dirty cone `dirtyCone(G, S)` soundness, completeness,
       monotonicity, union distributivity, and rank-enforced DAG acyclicity.
   (2) Cache-key determinism and cold-rebuild equivalence: every module outside

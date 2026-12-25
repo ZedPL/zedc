@@ -1,7 +1,7 @@
 /-
   Wave 5D-32 — Zero-Trust Lean 4 (`--trust=0`) Soundness Proof:
   `inline_small` `Gamma`/`Theta` `val_map` Remapping & Prelude Fast-Math Wrapper Preservation.
-  Mechanizes `crates/zed-opt/src/inline_small.rs`, `inline_small_clone.rs`, `inline_small_theta.rs`.
+  Mechanizes `zed/selfhost/opt/inline_small.zed`.
 -/
 
 namespace ZedVerify.InlineSmallGammaFastmath
@@ -28,7 +28,7 @@ mutual
     deriving DecidableEq, Repr
 end
 
-/-! ### 1. Arm-Isolated `val_map` Cloning (`inline_small_clone.rs` & `inline_small_theta.rs`) -/
+/-! ### 1. Arm-Isolated `val_map` Cloning (`zed/selfhost/opt/inline_small.zed` & `zed/selfhost/opt/inline_small.zed`) -/
 mutual
   def cloneNode (n : RvsdgNode) (vm : ValMap) (next : Nat) : RvsdgNode × ValMap × Nat :=
     match n with
@@ -394,12 +394,12 @@ end
  Quot.sound] -/
 #guard_msgs in #print axioms ZedVerify.InlineSmallGammaFastmath.clone_preserves_semantics_theta
 
-/-! ### 5. Prelude Fast-Math Wrapper & Eligibility Gate Preservation (`inline_small.rs`) -/
+/-! ### 5. Prelude Fast-Math Wrapper & Eligibility Gate Preservation (`zed/selfhost/opt/inline_small.zed`) -/
 inductive CalleeEligibility where | eligible (nodes : Nat) | recursive | impureOrSpecial | tooLarge deriving DecidableEq, Repr
-/-- Exact bitmask check from `inline_small_theta.rs:446` (`[0x3, 0x1c, 0x1e0, 0xe20]`). -/
+/-- Exact bitmask check from `zed/selfhost/opt/inline_small.zed` (`[0x3, 0x1c, 0x1e0, 0xe20]`). -/
 def isPreludeMathCore (mask : Nat) : Bool :=
   ((mask &&& 0x3) == 0x3) || ((mask &&& 0x1c) == 0x1c) || ((mask &&& 0x1e0) == 0x1e0) || ((mask &&& 0xe20) == 0xe20)
-/-- Exact prelude fast-math wrapper detector from `inline_small.rs:390-432`. -/
+/-- Exact prelude fast-math wrapper detector from `zed/selfhost/opt/inline_small.zed`. -/
 def isPreludeFastMathWrapper (oneFloatIO isMathSqrt onlyGuardPrims : Bool) (calleeMask : Nat) : Bool :=
   oneFloatIO && (isMathSqrt || (onlyGuardPrims && isPreludeMathCore calleeMask))
 def thetaNestingAllowed (thetaDepth : Nat) : Bool := decide (thetaDepth < 1)
@@ -431,7 +431,7 @@ theorem cryptosafe_mismatch_never_inlined (callerCs calleeCs : Bool) (elig : Cal
   cases callerCs <;> cases calleeCs <;> simp_all [canInlineCall]
 /-- info: 'ZedVerify.InlineSmallGammaFastmath.cryptosafe_mismatch_never_inlined' depends on axioms: [propext] -/
 #guard_msgs in #print axioms ZedVerify.InlineSmallGammaFastmath.cryptosafe_mismatch_never_inlined
-/-- Theorem 9: Nested `Theta` loops (`thetaDepth ≥ 1`) are rejected (`inline_small_theta.rs:48`). -/
+/-- Theorem 9: Nested `Theta` loops (`thetaDepth ≥ 1`) are rejected (`zed/selfhost/opt/inline_small.zed`). -/
 theorem nested_theta_rejected (d : Nat) (hd : d ≥ 1) : thetaNestingAllowed d = false := by
   simp only [thetaNestingAllowed, decide_eq_false_iff_not]; omega
 /-- info: 'ZedVerify.InlineSmallGammaFastmath.nested_theta_rejected' depends on axioms: [propext, Quot.sound] -/

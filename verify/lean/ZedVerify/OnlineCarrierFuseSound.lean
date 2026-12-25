@@ -1,7 +1,7 @@
 /-
   Wave 15 (Online Carrier Fusion): Welford / Sufficient-Statistics Online
   Carrier Homomorphic Fusion Equivalence.
-  Matches `crates/zed-opt/src/carrier_fuse/` and `online_reduce_fuse.rs`.
+  Matches `zed/selfhost/opt/carrier_fuse/` and `zed/selfhost/opt/online_reduce_fuse.zed`.
   Complete kernel-checked proofs.
 -/
 

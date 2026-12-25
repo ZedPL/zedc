@@ -1,7 +1,7 @@
 /-
   Zero-Trust Lean 4 (`--trust=0`) Formal Proof:
   `Gamma` Hoist/Sink & `DemandedBits` Bit-Mask Narrowing Soundness
-  (`crates/zed-opt/src/gamma_hoist_sink.rs`, `crates/zed-opt/src/demanded_bits*.rs`):
+  (`zed/selfhost/opt/gamma_hoist_sink.zed`, `zed/selfhost/opt/demanded_bits.zed`):
   (1) `Gamma` hoisting: common total-pure scalar expressions across every arm preserve
       exact evaluation semantics, never hoist fallible/div-by-zero/effectful/secret ops
       across untaken branches, and leave `@cryptosafe` regions untouched.
@@ -14,7 +14,7 @@
 -/
 namespace ZedVerify.GammaHoistDemandedSound
 
-/-! ## 1. `Gamma` Hoisting Soundness (`gamma_hoist_sink.rs`) -/
+/-! ## 1. `Gamma` Hoisting Soundness (`zed/selfhost/opt/gamma_hoist_sink.zed`) -/
 
 inductive PrimOp where
   | add | sub | mul | eq | ne
@@ -214,7 +214,7 @@ theorem gamma_hoist_cryptosafe_untouched {α : Type} (parentCrypto : Bool) (op :
  Quot.sound] -/
 #guard_msgs in #print axioms ZedVerify.GammaHoistDemandedSound.gamma_hoist_cryptosafe_untouched
 
-/-! ## 2. `Gamma` Single-Branch Sinking Soundness (`gamma_hoist_sink.rs`) -/
+/-! ## 2. `Gamma` Single-Branch Sinking Soundness (`zed/selfhost/opt/gamma_hoist_sink.zed`) -/
 
 inductive BranchUse where | unused | single (idx : Nat) | multi deriving DecidableEq, Repr
 
@@ -348,7 +348,7 @@ theorem gamma_sink_rejects_multi_use_and_cryptosafe {α : Type}
  Quot.sound] -/
 #guard_msgs in #print axioms ZedVerify.GammaHoistDemandedSound.gamma_sink_rejects_multi_use_and_cryptosafe
 
-/-! ## 3. `DemandedBits` & `KnownBits` 64-Bit Bit-Mask Narrowing (`demanded_bits*.rs`) -/
+/-! ## 3. `DemandedBits` & `KnownBits` 64-Bit Bit-Mask Narrowing (`zed/selfhost/opt/demanded_bits.zed`) -/
 
 abbrev BV64 := BitVec 64
 

@@ -5,8 +5,8 @@ namespace ZedVerify.UmpRegionArenaStack
 
 Machine-checked Lean 4 (`--trust=0 -DwarningAsError=true`) formalization and soundness
 proofs for UMP-3 (`StaticPlacement::StackLocal` + `StaticPlacement::RegionArena` in
-`crates/zed-zir/src/memory_plan*.rs`, `crates/zed-verify/src/memory_plan_arena_check.rs`,
-`crates/zed-rt/src/region_arena.rs`, and `crates/zed-codegen/src/ssa_ump_arena.rs`):
+`zed/selfhost/zir/memory_plan*.zed`, `zed/selfhost/verify/memory_plan_arena_check.zed`,
+`zed/selfhost/rt/region_arena.zed`, and `zed/selfhost/codegen/ssa_ump_arena.zed`):
 1. Placement Partition & Escape-Gated Eligibility (`StackLocal`, `RegionArena`, `Heap`)
 2. `StackLocal` Frame-Lifetime Soundness & Zero Dangling Pointers on Frame Exit
 3. `RegionArena` (`RcHeader::ARENA_ALLOCATED`) Unreachability & `O(1)` Bulk-Drop Soundness
@@ -271,7 +271,7 @@ info: 'ZedVerify.UmpRegionArenaStack.stack_local_soundness_end_to_end' depends o
 
 /-! ### 3. `RegionArena` (`RcHeader::ARENA_ALLOCATED`) Unreachability & `O(1)` Bulk-Drop Soundness -/
 
-/-- Exact runtime RC sentinel and flag constants matching `crates/zed-rt/src/region_arena.rs`. -/
+/-- Exact runtime RC sentinel and flag constants matching `zed/selfhost/rt/region_arena.zed`. -/
 def fastRcCeil : Nat := 2 ^ 62
 def rcRegionArena : Nat := fastRcCeil + 0xA2E4A2E4
 def regionArenaFlag : Nat := 0x4000
@@ -566,7 +566,7 @@ info: 'ZedVerify.UmpRegionArenaStack.arena_bulk_drop_zero_use_after_free' does n
 #guard_msgs in
 #print axioms ZedVerify.UmpRegionArenaStack.arena_bulk_drop_zero_use_after_free
 
-/-- Component summary mirroring `CompSummary` in `crates/zed-verify/src/memory_plan_arena_check.rs`. -/
+/-- Component summary mirroring `CompSummary` in `zed/selfhost/verify/memory_plan_arena_check.zed`. -/
 structure ArenaCompSummary where
   escaped : Bool
   isAncestor : Bool

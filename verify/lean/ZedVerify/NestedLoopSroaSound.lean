@@ -1,7 +1,7 @@
 /-
   Wave 16 (#c6fb12e6, #181): Conditional `Gamma`/`ElseHandle` `RecordWith` &
   2-Level Nested `Theta` SROA Unboxing Soundness.
-  Matches `crates/zed-opt/src/interproc_sroa/{loop_sroa,gamma_sroa,record_emit}.rs`.
+  Matches `zed/selfhost/opt/interproc_sroa/{analyze,rewrite,pass}.zed`.
 -/
 
 namespace ZedVerify.NestedLoopSroaSound
@@ -139,7 +139,7 @@ theorem nested_theta_sroa_sound (condFn errFn : Nat → Bool) (dx dy : Int) (k m
       rw [ih, else_handle_record_with_sroa_commutes, inner_theta_sroa_sound]
   rw [← h m b, rebox_unbox_id]
 
-/-- Mirrors `loop_sroa.rs` fail-closed eligibility gate (non-escaping, single-use, <= 8 rounds). -/
+/-- Mirrors `zed/selfhost/opt/interproc_sroa/analyze.zed` fail-closed eligibility gate (non-escaping, single-use, <= 8 rounds). -/
 def sroaEligible (escapes : Bool) (useCount rounds : Nat) : Bool :=
   !escapes && decide (useCount ≤ 1) && decide (rounds ≤ 8)
 

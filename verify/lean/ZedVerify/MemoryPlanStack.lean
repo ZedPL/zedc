@@ -3,7 +3,7 @@ namespace ZedVerify.MemoryPlanStack
 /-!
 ## `UMP-1B` Stack-Origin Tracking & Synthetic-RC Slot Exclusion Proofs
 
-Machine-checked Lean 4 soundness proofs for `crates/zed-codegen/src/ssa_ump_stack.rs`
+Machine-checked Lean 4 soundness proofs for `zed/selfhost/codegen/ssa_ump_stack.zed`
 (`StackOriginTracker`) and `UMP-1B` stack-resident synthetic-RC slot exclusion:
 1. Heap vs. Stack Partition & Synthetic RC Tag Soundness (`STACK_UNIQ_RC`, `RC_FRAME_IMMORTAL`)
 2. `mayOriginateOnStack` Propagation Across RVSDG Control Flow & Dataflow
@@ -12,7 +12,7 @@ Machine-checked Lean 4 soundness proofs for `crates/zed-codegen/src/ssa_ump_stac
 
 /-! ### 1. Heap vs. Stack Partition & Synthetic RC Tag Soundness -/
 
-/-- Synthetic RC tag constants matching `crates/zed-codegen/src/ssa_ump_stack.rs`. -/
+/-- Synthetic RC tag constants matching `zed/selfhost/codegen/ssa_ump_stack.zed`. -/
 def stackUniqRc : Nat := 1073741824
 def rcFrameImmortal : Nat := 18446744073709551615
 
@@ -102,7 +102,7 @@ info: 'ZedVerify.MemoryPlanStack.guarded_drop_never_corrupts_stack' depends on a
 
 abbrev ValueId := Nat
 
-/-- RVSDG value origin mirroring `StackOriginTracker` in `ssa_ump_stack.rs`. -/
+/-- RVSDG value origin mirroring `StackOriginTracker` in `zed/selfhost/codegen/ssa_ump_stack.zed`. -/
 inductive ValueDef where
   | heapAlloc
   | stackArrayMake

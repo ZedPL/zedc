@@ -1,6 +1,6 @@
 /-
   Zero-Trust Lean 4 (`--trust=0`) Formal Proof:
-  Mutual Tail-Call SCC Contification (`crates/zed-opt/src/contify_scc*`):
+  Mutual Tail-Call SCC Contification (`zed/selfhost/opt/contify_scc.zed`):
   (1) Tagged state-machine `Theta` loop preserves exact step-by-step evaluation
       semantics, termination, and fuel consumption (plus deterministic chain fast-path).
   (2) Bounded frame-slot allocation (`<= 32` slots, fail-closed at `33`) preserves

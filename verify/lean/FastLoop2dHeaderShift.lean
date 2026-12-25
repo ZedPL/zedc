@@ -3,12 +3,12 @@
   Zero-trust Lean 4 (`--trust=0`) soundness proofs for ZedPL/zedc (Waves 5D-27 + 5D-34).
 
   Mechanized source modules (read-only reference):
-  * `crates/zed-codegen/src/ssa_fast_loop_opt.rs` & `ssa_fast_loop_opt_emit.rs`
+  * `zed/selfhost/codegen/ssa_fast_loop_opt.zed` & `zed/selfhost/codegen/ssa_fast_loop_opt_emit.zed`
     (`ShiftRegPlan`, `ShiftReadAction::UseCarried`, `enter_fast_header_opt`,
      `and_shift_alias_guards`)
-  * `crates/zed-codegen/src/ssa_fast_loop_2d_skew.rs` & `ssa_fast_loop_2d_skew_step.rs`
+  * `zed/selfhost/codegen/ssa_fast_loop_2d_skew.zed` & `zed/selfhost/codegen/ssa_fast_loop_2d_skew_step.zed`
     (`emit_skew_prologue`, `emit_skew_main_step`, `emit_skew_epilogue`, `can_skew_2x`)
-  * `crates/zed-codegen/src/ssa_slp/mem.rs`
+  * `zed/selfhost/codegen/ssa_slp/mem.zed`
     (`collect_cg_mem_cands` guard `reg_crypto || !shift_reads.is_empty()`)
 
   All proofs use Lean 4 core only with zero custom trust escapes.
@@ -378,7 +378,7 @@ info: 'ZedVerify.FastLoop2dHeaderShift.skew_2x_levenshtein_equiv' depends on axi
 
 /-! ## Section 4: `ssa_slp` Virtual-Row Exclusion Guard & Stale-Row Counterexample -/
 
-/-- Exact mirror of `ssa_slp/mem.rs:80` (`collect_cg_mem_cands` exclusion guard). -/
+/-- Exact mirror of `zed/selfhost/codegen/ssa_slp/mem.zed` (`collect_cg_mem_cands` exclusion guard). -/
 def slpMemAllowed (regCrypto : Bool) (shiftReads : List ((Nat × Int) × Int)) : Bool :=
   !regCrypto && shiftReads.isEmpty
 

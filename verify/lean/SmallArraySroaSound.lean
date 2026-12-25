@@ -1,7 +1,7 @@
 /-
   Wave 5D-30 — Non-Escaping Small `ArrayMake` Scalar-Replacement (SROA) Soundness
   Zero-trust Lean 4 (`--trust=0`) formal soundness proofs mechanizing
-  `crates/zed-opt/src/small_array_sroa.rs` and `small_array_sroa/unroll.rs`:
+  `zed/selfhost/stage1_driver/ir_opt_sroa_stack_agg.zed` and `zed/selfhost/stage1_driver/ir_opt_v5_sroa_unroll_ext.zed` (historical `v0.9.0` pass; see `BOOTSTRAP.md`):
   - `ArrayMake` (`len ≤ 4`) scalar replacement into 4 register lanes (`lane0..lane3`)
   - `ArrayLen`, constant & dynamic `ArrayGet`, unique-owner `ArraySet` vs `#outOfBounds`
   - `ElseHandle` failure propagation, counted `0..k` `Theta` unrolling, `ArrayConcat` push unrolling
@@ -104,7 +104,7 @@ def sroaConcatPush (acc : List Int) (r : SroaLanes) : List Int :=
   | 3 => heapArrayPush (heapArrayPush (heapArrayPush acc r.lane0) r.lane1) r.lane2
   | _ => heapArrayPush (heapArrayPush (heapArrayPush (heapArrayPush acc r.lane0) r.lane1) r.lane2) r.lane3
 
-/-- Escape-fence and safety-gate preconditions mirroring `small_array_sroa.rs`. -/
+/-- Escape-fence and safety-gate preconditions mirroring `zed/selfhost/stage1_driver/ir_opt_sroa_stack_agg.zed`. -/
 structure SroaFence where
   len        : Nat
   escapes    : Bool

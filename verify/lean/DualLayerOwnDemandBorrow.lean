@@ -1,7 +1,7 @@
 /-
   ZedVerify.DualLayerOwnDemandBorrow — Machine-checked Lean 4 soundness proofs for
   Dual-Layer `OWN` × `DEMAND` CSR-CoW Perceus Borrow Inference (Commit `97f3511db`,
-  `crates/zed-zir/src/rc_borrow/{mod,proj}.rs`, `zed/selfhost/zir/rc_borrow.zed`):
+  `zed/selfhost/zir/rc_borrow.zed`, `zed/selfhost/zir/rc_borrow/proj.zed`):
   * Models the dual-layer `OwnLayer` (ownership provenance) × `DemandLayer` (consumer
     read/mutation/consume demand) product lattice,
   * Proves semilattice laws (commutativity, associativity, idempotence), monotonicity,

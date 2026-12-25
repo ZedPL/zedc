@@ -1,7 +1,7 @@
 /-
   ZedVerify.CodecFusePushAuto — UMP-8B Multi-Stage Allocation-Less Push-Automaton
   Codec Fusion (`Law M6`) Formal Proof (`lean --trust=0 -DwarningAsError=true`).
-  Formalizes `crates/zed-opt/src/codec_fuse/`:
+  Formalizes `zed/selfhost/opt/codec_fuse/`:
   1. Fusing `1-to-N` producer, `N-to-1` record-builder, `where`/`map` filter-transform,
      and sink stages into a single flat push-automaton `Theta` loop preserves exact
      output sequences, early-stop semantics, and failure-atom short-circuit precedence;
@@ -308,7 +308,7 @@ theorem unfused_nonempty_must_allocate (tokBytes recBytes outBytes : Nat)
     (unfusedAllocMetrics tokBytes recBytes outBytes).intermediateBytes > 0 := by
   simp only [AllocMetrics.intermediateBytes, unfusedAllocMetrics]; omega
 
-/-! ## 4. Fail-Closed Admission Gate (`crates/zed-opt/src/codec_fuse/graph.rs`) -/
+/-! ## 4. Fail-Closed Admission Gate (`zed/selfhost/opt/codec_fuse/graph.zed`) -/
 
 inductive RejectReason where
   | cryptosafeBarrier | escapingIntermediate | multiConsumerIntermediate

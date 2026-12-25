@@ -1,12 +1,12 @@
 /-
   Wave 16 (#179): `Theta` LICM IEEE-754 Exact Float `Div` Hoisting and
   Concrete `MapGet`/`*Len` Hoisting Soundness.
-  Matches `crates/zed-opt/src/theta_licm.rs` and `theta_acc_refine.rs`.
+  Matches `zed/selfhost/opt/theta_licm.zed`.
 -/
 
 namespace ZedVerify.ThetaLicmFloatSound
 
-/-- Division operand flavor modeled after `div_is_proved_safe` in `theta_licm.rs`. -/
+/-- Division operand flavor modeled after `div_is_proved_safe` in `zed/selfhost/opt/theta_licm.zed`. -/
 inductive DivFlavor where
   | f64
   | f32
@@ -14,7 +14,7 @@ inductive DivFlavor where
   | rat
   deriving Repr, DecidableEq
 
-/-- Mirrors `div_is_proved_safe` in `crates/zed-opt/src/theta_licm.rs`. -/
+/-- Mirrors `div_is_proved_safe` in `zed/selfhost/opt/theta_licm.zed`. -/
 def divSafeToHoist : DivFlavor → Bool
   | .f64 => true
   | .f32 => true

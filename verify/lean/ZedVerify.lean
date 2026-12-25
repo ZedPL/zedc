@@ -6,13 +6,13 @@
 
   Verified subsystems:
   * 3-opcode Farkas / Gomory–Chvátal linear & integer contradiction replayer
-    (`crates/zed-verify/src/farkas.rs`): `VarDomain.{int, rat}`, dense `Row`,
+    (`zed/selfhost/verify/farkas.zed`): `VarDomain.{int, rat}`, dense `Row`,
     `Step.{premise, negGoal, combine}`, and `verifyCert` (`sound_farkas_cert`,
     `sound_infeasible`, `sound_farkas_cert_int`).
   * Unified algebraic DDG `TraceOrderCert` 3-tier stratification, bilinear
     rational certificate verification, and `ZedProof` replay soundness.
   * Lexical scope specificity, local shadowing, and collision-free closed-export
-    incremental cutoff fingerprints (`crates/zed-resolve/`).
+    incremental cutoff fingerprints (`zed/selfhost/resolve/`).
   * Boundary-only IEEE-754 NaN canonicalization and DBSP incremental stream
     bilinear lift soundness.
   * Abstract-domain interval/congruence transfers, `BitVec 64` peepholes,
@@ -284,7 +284,7 @@ structure Problem where
   goal : Option Row
   deriving Repr
 
-/-- Domain lookup matching `farkas.rs::domain_of` (out-of-range defaults to `.rat`). -/
+/-- Domain lookup matching `zed/selfhost/verify/farkas.zed` (`domain_of`) (out-of-range defaults to `.rat`). -/
 def domainOf (p : Problem) (i : Nat) : VarDomain :=
   p.domains[i]?.getD .rat
 
@@ -662,7 +662,7 @@ theorem sound_farkas_cert_int (p : Problem) (cert : List Step) (hv : verifyCert 
 
 /-! ## Conformance vectors
 
-Mirrored verbatim by `crates/zed-verify/tests/lean_conformance.rs`; the Rust
+Mirrored by `zed/tests/port_verify_cert_replay/t01_farkas_domain_fact.zed` (archived Rust conformance harness at tag `v0.9.0`; see `BOOTSTRAP.md`); the
 replayer must return the same accept/reject verdict for every vector. -/
 
 /-- V1: difference cycle `x0 - x1 ≤ 2`, `x1 - x2 ≤ -1`, `x2 - x0 ≤ -2`. -/
@@ -911,7 +911,7 @@ theorem disjoint_keys_pairwise_ne (ks : List Nat) (hOk : verifyDisjointKeys ks =
   · exact Nat.ne_of_lt (strictly_ascending_aux_lt ks hOk.2 i j hlt hj)
   · exact Nat.ne_of_gt (strictly_ascending_aux_lt ks hOk.2 j i hgt hi)
 
-/-- Exact integer dot product matching `i128` dot products in `trace_order_tier3.rs`. -/
+/-- Exact integer dot product matching `i128` dot products in `zed/selfhost/verify/trace_order_tier3.zed`. -/
 def dotInt : List Int → List Int → Int
   | [],      _       => 0
   | _,       []      => 0
@@ -1067,7 +1067,7 @@ theorem rec_rank_well_founded (ranks : List Nat) :
   InvImage.wf (getNatRank ranks) Nat.lt_wfRel.wf
 
 /-- Exact stage-edge transition kind in a scoped `StreamPlan`, matching
-    `stream_ir_validate.rs` and `trace_order_stream.rs` 1-to-1. -/
+    `zed/selfhost/zir/stream_ir_validate.zed` and `zed/selfhost/verify/trace_order_stream.zed` 1-to-1. -/
 inductive StreamEdgeKind where
   | sameScope
   | enterScope
@@ -1420,7 +1420,7 @@ structure DisjointWriteEntry where
   regionWriteKeys : List Nat
   deriving DecidableEq, Repr
 
-/-- Executable grounded disjoint-write verifier matching `trace_order_disjoint.rs`:
+/-- Executable grounded disjoint-write verifier matching `zed/selfhost/verify/trace_order_disjoint.zed`:
     both `partitionKeys` and `regionWriteKeys` must be strictly ascending (`len >= 2`)
     and equal, rejecting colliding or mismatched region writes fail-closed. -/
 def verifyGroundedDisjointWrite (dw : DisjointWriteEntry) : Bool :=
@@ -1429,7 +1429,7 @@ def verifyGroundedDisjointWrite (dw : DisjointWriteEntry) : Bool :=
   decide (dw.partitionKeys = dw.regionWriteKeys)
 
 /-- Unified tiny-TCB certificate model spanning DDG Tiers 1, 2, and 3, synchronized
-    1-to-1 with `crates/zed-verify/src/trace_order*.rs`.
+    1-to-1 with `zed/selfhost/verify/trace_order*.zed`.
     `moduleCallEdges` spans the unified `FuncId ∪ Lambda` call graph (direct calls,
     resolved `Lambda` indirect calls, and direct self-application edges), while
     `hasUnresolvedIndirect` records whether any `ApplyTarget::Indirect` or higher-order
@@ -1703,7 +1703,7 @@ example : verifyTraceOrderCert t13dResolvedNonRecLambda = true := rfl
 /-!
 ## Exact-Integer Sparse Bilinear Contraction Certificate (`sound_bilinear_cert`)
 
-Model correspondence (`crates/zed-verify/src/bilinear.rs` ↔ Lean):
+Model correspondence (`zed/selfhost/verify/bilinear.zed` ↔ Lean):
 * `TensorEntry { i, j, k, coeff }` ↔ `TensorEntry` (`coeff != 0`, strictly ascending `(i, j, k)`).
 * `FactorEntry { axis, rank, coeff }` ↔ `FactorEntry` (`coeff != 0`, strictly ascending `(axis, rank)`).
 * `BilinearCert` (`dimM, dimN, dimP, rankR, scale = D > 0`) ↔ `BilinearCertModel`.
@@ -2090,7 +2090,7 @@ def b6MissingTargetTerm : BilinearCertModel :=
 /-!
 ## Canonical `zed.proof` Artifact & Interface-Pinned Reuse (`sound_proof_replay_artifact`)
 
-Model correspondence (`crates/zed-verify/src/proof_replay/` ↔ Lean):
+Model correspondence (`zed/selfhost/verify/proof_replay/` ↔ Lean):
 * `Digest` ↔ `HashVal := Nat` (exact equality and canonical `<` ordering).
 * `ProofCacheKey` ↔ `ProofCacheKeyModel` keyed strictly by `(obligationHash, kernelVersion,
   decidesHashes, interfaceHashes)` — never the provider implementation digest.
@@ -2618,7 +2618,7 @@ private def sgDownstreamQueries : List SymbolQueryModel :=
 /-! ### Reference-Closure Soundness for `compute_closed_export_summaries` -/
 
 /-- Same-unit declaration graph `(ownDigest, directRefs)` backing
-    `compute_closed_export_summaries` (`crates/zed-resolve/src/export_hash_symbol.rs`). -/
+    `compute_closed_export_summaries` (`zed/selfhost/resolve/export_hash_symbol.zed`). -/
 structure UnitDeclGraph where
   ownDigest : Nat → Nat
   refs : Nat → List Nat
@@ -2867,17 +2867,17 @@ theorem copysignRaw_nan_compat (x₁ x₂ y : IeeeVal) (hx : NanEquiv x₁ x₂)
       | finite _ _ => cases hx
       | nan _ _ => cases y <;> rfl
 
-/-- Interior unboxed unary float operations (`ssa_prim.rs`, `intrinsics_emit.rs`, `abi_map.rs`). -/
+/-- Interior unboxed unary float operations (`zed/selfhost/codegen/ssa_prim.zed`, `zed/selfhost/codegen/intrinsics_emit.zed`, `zed/selfhost/codegen/abi_map.zed`). -/
 inductive FloatUnOp where
   | fneg | fabs | sqrt | floor | ceil | trunc | roundEven | fpromote | fdemote
   deriving Repr, DecidableEq
 
-/-- Interior unboxed binary float operations (`ssa_prim.rs`, `intrinsics_emit.rs`). -/
+/-- Interior unboxed binary float operations (`zed/selfhost/codegen/ssa_prim.zed`, `zed/selfhost/codegen/intrinsics_emit.zed`). -/
 inductive FloatBinOp where
   | fadd | fsub | fmul | fdiv | fmin | fmax
   deriving Repr, DecidableEq
 
-/-- IEEE-754 scalar comparison predicates (`ssa_prim.rs::float_cmp_cc`). -/
+/-- IEEE-754 scalar comparison predicates (`zed/selfhost/codegen/ssa_prim.zed` (`float_cmp_cc`)). -/
 inductive FloatCmpOp where
   | feq | fne | flt | fle | fgt | fge
   deriving Repr, DecidableEq
@@ -3004,7 +3004,7 @@ info: 'ZedVerify.copysign_without_arg2_canon_unsound' does not depend on any axi
 /-!
 ## DBSP 2D bilinear differentiation for mutable-edge `nested_fix` (`ZedPL/zedc#8`)
 
-Model correspondence (Rust `crates/zed-rt/src/dbsp_fix_runner.rs` ↔ Lean):
+Model correspondence (`zed/selfhost/rt/dbsp_fix_runner.zed` ↔ Lean):
 * `ZBatch` / `ZArrangement` ↔ `ZSet α := α → Int` (pointwise signed weights).
 * The transition `π(X ⋈ E)` ↔ any `Bilinear` operator `J` (additive in each argument).
 * `distinct` ↔ an arbitrary function `distinct : ZSet α → ZSet α` (no property needed).
@@ -3272,12 +3272,12 @@ end DbspBilinear
 
 Rust / pure-Zed correspondence for the material below:
 
-* `crates/zed-domains/src/product_ops.rs` — congruence transfer functions
+* `zed/selfhost/domains/product_ops.zed` — congruence transfer functions
   (`rem_euclid_congruence`, `div_euclid_congruence`) ↔ A1/A2
   (`cong_divisor_step_dvd`, `cong_rem_euclid_sound`, `cong_div_euclid_sound`).
-* `crates/zed-domains/src/interval_bits.rs` — interval bitwise transfer
+* `zed/selfhost/domains/interval_bits.zed` — interval bitwise transfer
   (`bit_not`, `shl`, `shr`, nonnegative `and`/`or`/`xor`) ↔ B1–B5 (`ival_*_sound`).
-* `crates/zed-opt/src/bv_peephole.rs` — verified i64 peephole catalog ↔ C1–C11
+* `zed/selfhost/opt/bv_peephole.zed` — verified i64 peephole catalog ↔ C1–C11
   (`peep_*`), all over `BitVec 64` with exact two's-complement semantics.
 * `zed/backend/mop_verify/` — the pure-Zed binary verifier: decodes linked `.text`
   words, lowers them to the ISA-generic `MOp` list and re-checks untrusted per-PC
@@ -3297,7 +3297,7 @@ negative-ablation test (each mutation must make this file fail to check).
 
 section OfflineMOpDomains
 
-/-! ### A. Congruence rules (`crates/zed-domains/src/product_ops.rs`) -/
+/-! ### A. Congruence rules (`zed/selfhost/domains/product_ops.zed`) -/
 
 /-- A1 (divisor step): every `d ≡ rd (mod md)` is a multiple of `gcd(md, rd)`. -/
 theorem cong_divisor_step_dvd (md rd d : Int) (h : md ∣ d - rd) :
@@ -3337,7 +3337,7 @@ theorem cong_div_euclid_sound (x r m d : Int)
   rw [hq, hmd, show r / d + k * t - r / d = k * t by omega]
   exact Int.natAbs_dvd.mpr (Int.dvd_mul_right k t)
 
-/-! ### B. Interval bitwise transfer (`crates/zed-domains/src/interval_bits.rs`) -/
+/-! ### B. Interval bitwise transfer (`zed/selfhost/domains/interval_bits.zed`) -/
 
 /-- B1: `~x = -x - 1` maps `[lo, hi]` to `[-hi-1, -lo-1]`. -/
 theorem ival_bit_not_sound (x lo hi : Int) (h1 : lo ≤ x) (h2 : x ≤ hi) :
@@ -3375,7 +3375,7 @@ theorem ival_xor_nonneg_sound (a b n : Nat) (ha : a < 2 ^ n) (hb : b < 2 ^ n) :
     a ^^^ b < 2 ^ n :=
   Nat.xor_lt_two_pow ha hb
 
-/-! ### C. Verified i64 bitvector peephole catalog (`crates/zed-opt/src/bv_peephole.rs`) -/
+/-! ### C. Verified i64 bitvector peephole catalog (`zed/selfhost/opt/bv_peephole.zed`) -/
 
 /-- C1 `MulLea3`. -/
 theorem peep_mul_lea3 (x : BitVec 64) : x * 3 = x + (x <<< 1) := by
@@ -7276,7 +7276,7 @@ theorem single_else_post_wild_arms_dead
           · exact ih
 
 /-- Strips already-handled atom tags `seen` from one arm, dropping the arm when
-    all of its tags were already covered by earlier arms (`lower_expr_else.rs`). -/
+    all of its tags were already covered by earlier arms (`zed/selfhost/check/elab/lower_expr_else.zed`). -/
 def stripSeenTagsArm (seen : List Nat) (a : ElseArmSpec) : Option (List Nat × ElseArmSpec) :=
   match a.pat with
   | .tags ts =>
@@ -7473,7 +7473,7 @@ end SingleElseSemantics
 ## Left-Recursive Memo `ACTIVE_GEN` & `IMMORTAL_GEN` Invariance (`LrMemoGen`)
 
 Formalization of the `O(1)` generation-invalidated packrat + left-recursive PEG
-memoization table (`crates/zed-rt/src/user_grammar_rt/memo.rs`):
+memoization table (`zed/selfhost/rt/user_grammar_full/memo.zed`):
 * `IMMORTAL_GEN = 0xFFFF_FFFF` (`u32::MAX`) tags completed non-LR packrat entries.
 * `ACTIVE_GEN = 0xFFFF_FFFE` (`u32::MAX - 1`) tags active evaluation stack frames.
 * Per-position generation counters `lrGen[pos]` live strictly in `0 ..< ACTIVE_GEN`
@@ -7935,7 +7935,7 @@ end LrMemoGen
 ## 15-Float Format `OverflowMode::Saturate` vs `IEEE` Clamping Bounds (`Float15Overflow`)
 
 Formalization of the complete 15-format CPU/GPU floating-point catalog
-(`f128`..`f4e2m1` + `e8m0` in `crates/zed-num/src/low_float/`):
+(`f128`..`f4e2m1` + `e8m0` in `zed/selfhost/num/low_float.zed`):
 * Exact bit-partition layout (`signBits + expBits + mantBits = totalBits ≤ storageBits`)
   and positive finite maxima across all 15 formats.
 * `OverflowMode.saturate` (`OverflowMode::Saturate` / OCP MX `satfinite`) strictly
@@ -8050,7 +8050,7 @@ def EncodedClass.isNan : EncodedClass → Bool
   | _ => false
 
 /-- Overflow disposition matching `encode_inf_overflow_u128` and `encode_e8m0_overflow`
-    in `crates/zed-num/src/low_float/ratio_encode.rs`. -/
+    in `zed/selfhost/num/low_float_ratio_encode.zed`. -/
 def encodeOverflow (fmt : FloatFormat15) (mode : OverflowMode) (neg : Bool) : EncodedClass :=
   match fmt with
   | .e8m0 =>
@@ -8309,8 +8309,8 @@ end Float15Overflow
 ## Anti-Diagonal Tiled Wavefront Schedule & Serial/Parallel Equivalence (`TiledWavefront`)
 
 Formalization of 2D `R × C` anti-diagonal tiled wavefront execution
-(`crates/zed-rt/src/wavefront_tile.rs`, `crates/zed-rt/src/wavefront_tile/exec.rs`,
-and `crates/zed-codegen/src/wavefront_tiled/unswitch.rs`):
+(`zed/selfhost/rt/wavefront_tile.zed`, `zed/selfhost/rt/wavefront_full/tile_exec.zed`,
+and `zed/selfhost/codegen/wavefront_tiled/unswitch.zed`):
 * For any tile `(r, c)` on anti-diagonal wave `w = r + c`, all three predecessors
   `(r - 1, c)`, `(r, c - 1)`, and `(r - 1, c - 1)` lie strictly on earlier waves
   `w - 1 < w` and `w - 2 < w`.
@@ -8445,7 +8445,7 @@ theorem cell_dep_lifts_to_tile_schedule
       · right; rw [hStepR, hStepC]; exact IsTilePred.diag (r / tileR) (c / tileC)
 
 /-- Active tile-row range `(tiLo, tiHi)` on anti-diagonal `w`, mirroring
-    `TileGridLayout::diag_tile_row_range` in `crates/zed-rt/src/wavefront_tile.rs`. -/
+    `TileGridLayout::diag_tile_row_range` in `zed/selfhost/rt/wavefront_tile.zed`. -/
 def diagTileRowRange (tiCount tjCount w : Nat) : Nat × Nat :=
   if tiCount == 0 || tjCount == 0 then
     (1, 0)
@@ -10190,7 +10190,7 @@ Memory Plan (`design/05-compilation-and-runtime/10-unified-memory-plan.md`):
 
 /-! ### 1. Ownership-Cardinality Semilattice Soundness -/
 
-/-- Static ownership-cardinality lattice mirroring `StaticCard` in `memory_plan.rs`. -/
+/-- Static ownership-cardinality lattice mirroring `StaticCard` in `zed/selfhost/zir/memory_plan.zed`. -/
 inductive OwnershipMode where
   | scalar
   | borrowed
@@ -10199,7 +10199,7 @@ inductive OwnershipMode where
   | dynamic
   deriving DecidableEq, Repr, BEq
 
-/-- Semilattice join matching `StaticCard::join` in `crates/zed-zir/src/memory_plan.rs`. -/
+/-- Semilattice join matching `StaticCard::join` in `zed/selfhost/zir/memory_plan.zed`. -/
 def OwnershipMode.join : OwnershipMode → OwnershipMode → OwnershipMode
   | .scalar, x => x
   | x, .scalar => x
@@ -11198,13 +11198,13 @@ info: 'ZedVerify.UnifiedMemoryPlanPart2.interproc_sroa_field_flatten_eq' depends
 
 /-! ### 5. Poisoned-Heap Uniqueness Oracle Soundness (`UMP-1B`) -/
 
-/-- Outcome of `RtHeap::drop_unique_inner` in `crates/zed-rt/src/heap_unique_drop.rs`. -/
+/-- Outcome of `RtHeap::drop_unique_inner` in `zed/selfhost/rt/heap_unique_drop.zed`. -/
 inductive OracleDropResult where
   | freed
   | rejected
   deriving DecidableEq, Repr
 
-/-- Runtime poisoned-heap uniqueness oracle matching `crates/zed-rt/src/heap_unique_drop.rs`. -/
+/-- Runtime poisoned-heap uniqueness oracle matching `zed/selfhost/rt/heap_unique_drop.zed`. -/
 def dropUniqueOracle (poison : Bool) (rc : Nat) (trips : Nat) : OracleDropResult × Nat :=
   if poison then
     if rc == 1 then (.freed, trips)
@@ -13097,7 +13097,7 @@ namespace ZedVerify.MemoryPlanStack
 /-!
 ## `UMP-1B` Stack-Origin Tracking & Synthetic-RC Slot Exclusion Proofs
 
-Machine-checked Lean 4 soundness proofs for `crates/zed-codegen/src/ssa_ump_stack.rs`
+Machine-checked Lean 4 soundness proofs for `zed/selfhost/codegen/ssa_ump_stack.zed`
 (`StackOriginTracker`) and `UMP-1B` stack-resident synthetic-RC slot exclusion:
 1. Heap vs. Stack Partition & Synthetic RC Tag Soundness (`STACK_UNIQ_RC`, `RC_FRAME_IMMORTAL`)
 2. `mayOriginateOnStack` Propagation Across RVSDG Control Flow & Dataflow
@@ -13106,7 +13106,7 @@ Machine-checked Lean 4 soundness proofs for `crates/zed-codegen/src/ssa_ump_stac
 
 /-! ### 1. Heap vs. Stack Partition & Synthetic RC Tag Soundness -/
 
-/-- Synthetic RC tag constants matching `crates/zed-codegen/src/ssa_ump_stack.rs`. -/
+/-- Synthetic RC tag constants matching `zed/selfhost/codegen/ssa_ump_stack.zed`. -/
 def stackUniqRc : Nat := 1073741824
 def rcFrameImmortal : Nat := 18446744073709551615
 
@@ -13196,7 +13196,7 @@ info: 'ZedVerify.MemoryPlanStack.guarded_drop_never_corrupts_stack' depends on a
 
 abbrev ValueId := Nat
 
-/-- RVSDG value origin mirroring `StackOriginTracker` in `ssa_ump_stack.rs`. -/
+/-- RVSDG value origin mirroring `StackOriginTracker` in `zed/selfhost/codegen/ssa_ump_stack.zed`. -/
 inductive ValueDef where
   | heapAlloc
   | stackArrayMake
@@ -15009,10 +15009,10 @@ end ZedVerify.BoundsRemFlags
 /-
   ZedVerify.LemireFastMod — Machine-checked Lean 4 soundness proofs for:
   * Lemire's 2-instruction direct remainder `fastmod` (`compute_lemire_fastmod` in
-    `crates/zed-codegen/src/ssa_fast_div.rs`),
+    `zed/selfhost/codegen/ssa_fast_div.zed`),
   * Non-negative power-of-two Euclidean division/modulo shift-and-mask lowering,
   * `BitVec 64` peephole identities (`ClearLowestSetBit`, `add_neg`, `sub_neg` in
-    `crates/zed-opt/src/bv_peephole.rs`),
+    `zed/selfhost/opt/bv_peephole.zed`),
   * Concrete divisor witnesses (`d = 3, 7, 10, 100`) and negative-control boundary failure.
 
   All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).
@@ -15023,7 +15023,7 @@ namespace ZedVerify.LemireFastMod
 /-- 64-bit unsigned modulus `2^64`. -/
 def W64 : Nat := 2 ^ 64
 
-/-- Ceiling division `ceil(2^64 / d)` matching `two64.div_ceil(d)` in `ssa_fast_div.rs`. -/
+/-- Ceiling division `ceil(2^64 / d)` matching `two64.div_ceil(d)` in `zed/selfhost/codegen/ssa_fast_div.zed`. -/
 def ceilDivW64 (d : Nat) : Nat := (W64 + d - 1) / d
 
 /-- Lemire over-approximation error `e = ceil(2^64 / d) * d - 2^64`. -/
@@ -15225,8 +15225,8 @@ end ZedVerify.LemireFastMod
 
 /-
   ZedVerify.DropResidualMask — Machine-checked Lean 4 soundness proofs for
-  `direct_field_drop_mask` (`crates/zed-codegen/src/ssa_ump_reuse.rs`) and
-  flattened ownership-slot layouts (`crates/zed-zir/src/rc_dismantle_layout.rs`).
+  `direct_field_drop_mask` (`zed/selfhost/codegen/ssa_ump_reuse.zed`) and
+  flattened ownership-slot layouts (`zed/selfhost/zir/rc_dismantle_layout.zed`).
 
   Proves:
   * Exact bit-level equivalence between flattened ownership masks and direct
@@ -15246,7 +15246,7 @@ namespace ZedVerify.DropResidualMask
 /-- 64-bit all-ones mask matching `u64::MAX`. -/
 def U64_MAX : Nat := 2 ^ 64 - 1
 
-/-- Bitmask covering `[offset .. offset + count)` matching `bitmask_range` in `rc_dismantle_layout.rs`. -/
+/-- Bitmask covering `[offset .. offset + count)` matching `bitmask_range` in `zed/selfhost/zir/rc_dismantle_layout.zed`. -/
 def bitmaskRange (offset count : Nat) : Nat :=
   if count == 0 || offset ≥ 64 then
     0
@@ -15631,7 +15631,7 @@ def leadingScalarTupleLayout : AggLayout :=
       , { fieldIndex := 1, slotOffset := 0, slotCount := 1, mask := bitmaskRange 0 1 } ] }
 
 /-- Concrete witness formally ruling out the `reactor_test` `0b100 >> 1 == 0` leak bug
-    and matching all test assertions in `ssa_ump_reuse.rs::direct_field_drop_mask_maps_...`. -/
+    and matching all test assertions in `zed/selfhost/codegen/ssa_ump_reuse.zed` (`direct_field_drop_mask`). -/
 theorem reactor_test_nested_mask_sound :
     ((0b100 : Nat).testBit 1 = false) ∧
     (directFieldDropMask (some reactorTupleLayout) 0b100 = 0b10) ∧
@@ -15650,7 +15650,7 @@ end ZedVerify.DropResidualMask
 /-
   ZedVerify.GammaTupleSplitTree — Machine-checked Lean 4 soundness proofs for
   Wave P1 nested `Gamma` tree tuple scalarization
-  (`crates/zed-opt/src/gamma_tuple_split_tree.rs` & `gamma_tuple_split.rs`).
+  (`zed/selfhost/opt/gamma_tuple_split_tree.zed` & `zed/selfhost/opt/gamma_tuple_split.zed`).
 
   Proves:
   * Denotational semantics preservation across arbitrarily nested `if / else if / else`
@@ -15783,7 +15783,7 @@ def foldHull : List (Option IntInterval) → Option IntInterval
     | some a, some b => some (a.hull b)
     | _, _ => none
 
-/-- Bottom-up slot interval hull mirroring `build_slot_fact` in `gamma_tuple_split_tree.rs`. -/
+/-- Bottom-up slot interval hull mirroring `build_slot_fact` in `zed/selfhost/opt/gamma_tuple_split_tree.zed`. -/
 def treeSlotHull {k : Nat} (leafBound : (Fin k → Int) → Fin k → IntInterval) :
     GammaTree k → Fin k → Option IntInterval
   | .make elems, s => some (leafBound elems s)
@@ -16032,8 +16032,8 @@ end ZedVerify.GammaTupleSplitTree
 
 /-
   ZedVerify.InterprocSroa — Machine-checked Lean 4 soundness proofs for UMP-3A
-  Inter-Procedural SROA (`crates/zed-opt/src/interproc_sroa/` and
-  `crates/zed-verify/src/interproc_sroa_check.rs`):
+  Inter-Procedural SROA (`zed/selfhost/opt/interproc_sroa/` and
+  `zed/selfhost/verify/interproc_sroa_check.zed`):
   * Aggregate shape validity (`1..=16` fields/elements, `1..=8` sorted map keys,
     parameter-only map SROA),
   * Callee eligibility & isolation (`@cryptosafe`, `@fuel`, `@export("c")`,
@@ -16092,7 +16092,7 @@ def SroaAggShape.isValid (s : SroaAggShape) (isReturn : Bool) : Bool :=
       !isReturn && !ks.isEmpty && decide (ks.length ≤ MAX_INTERPROC_SROA_MAP_KEYS)
         && strictlySortedInt ks
 
-/-- Callee isolation & visibility attributes checked by `interproc_sroa_check.rs`. -/
+/-- Callee isolation & visibility attributes checked by `zed/selfhost/verify/interproc_sroa_check.zed`. -/
 structure CalleeAttrs where
   isExported : Bool
   isEntry : Bool
@@ -16103,7 +16103,7 @@ structure CalleeAttrs where
   allCallsDirect : Bool
   deriving Repr, DecidableEq
 
-/-- Closed-world callee eligibility mirroring `interproc_sroa_check.rs`. -/
+/-- Closed-world callee eligibility mirroring `zed/selfhost/verify/interproc_sroa_check.zed`. -/
 def calleeEligible (closedWorld hasEntry : Bool) (a : CalleeAttrs) : Bool :=
   !a.isExported && !a.isEntry && !a.isCryptosafe && !a.isMemoized && !a.hasFuel
     && a.allCallsDirect && (a.isPrivate || (closedWorld && hasEntry))
@@ -16333,7 +16333,7 @@ end ZedVerify.InterprocSroa
 /-
   ZedVerify.CarrierCodecFusion — Machine-checked Lean 4 soundness proofs for
   UMP-8 Universal Multi-Carrier Fusion (Law M5) and Multi-Stage Push-Automaton
-  Codec Composition (Law M6), mirroring `crates/zed-verify/src/carrier_codec_cert.rs`:
+  Codec Composition (Law M6), mirroring `zed/selfhost/verify/carrier_codec_cert.zed`:
   * Law M5 (`carrier_fuse`): single-pass fused consumer fold over
     `Array`/`Seq`/`Bytes`/`Utf8String`/`Stream`/`Map`/`Set` with `0` intermediate
     materialization (`law_m5_carrier_fusion_sound`, `law_m5_map_fusion_corollary`),
@@ -16716,8 +16716,8 @@ end ZedVerify.CarrierCodecFusion
 
 /-
   ZedVerify.FusedElse — Machine-checked Lean 4 soundness proofs for
-  Wave P2 guarded `FusedElse` lowering (`crates/zed-codegen/src/ssa_flat_else.rs`,
-  `ssa_flat_else_prefix.rs`) and unique `BytesBuf` push/append capacity-growth
+  Wave P2 guarded `FusedElse` lowering (`zed/selfhost/codegen/ssa_flat_else.zed`,
+  `zed/selfhost/codegen/ssa_flat_else_prefix.zed`) and unique `BytesBuf` push/append capacity-growth
   invariants:
   * Exact equivalence between `ElseHandle(ArrayGet/BytesGet/StrByteAt, #outOfBounds -> fallback)`
     and branchless/direct guarded scalar loads (`guarded_fused_else_equiv_orig`,
@@ -16834,7 +16834,7 @@ info: 'ZedVerify.FusedElse.guarded_fused_else_empty_buf_fallback' depends on axi
 #guard_msgs in
 #print axioms ZedVerify.FusedElse.guarded_fused_else_empty_buf_fallback
 
-/-- Guarded prefix-node eligibility flags mirroring `is_prefix_node` in `ssa_flat_else.rs`. -/
+/-- Guarded prefix-node eligibility flags mirroring `is_prefix_node` in `zed/selfhost/codegen/ssa_flat_else.zed`. -/
 structure PrefixNodeFlags where
   hasPreRc : Bool
   hasSharePromotion : Bool
@@ -16975,7 +16975,7 @@ end ZedVerify.FusedElse
 /-
   ZedVerify.ClosureDefunc — Machine-checked Lean 4 soundness proofs for
   Whole-Module RVSDG Closure Defunctionalization & Tagged-Switch
-  Devirtualization (`crates/zed-opt/src/closure_defunc/`):
+  Devirtualization (`zed/selfhost/opt/closure_defunc/`):
   * Known-closure direct devirtualization (`direct_devirt_preserves_denotation`),
   * Closed-set (`2..=4` tags) tagged-switch `Gamma` devirtualization
     (`tagged_switch_devirt_preserves_denotation`),
@@ -17175,7 +17175,7 @@ structure CertEntry where
   allAritiesMatch : Bool
   deriving Repr, DecidableEq
 
-/-- Abstract framed `ClosureDefuncCert` mirroring `closure_defunc/verify.rs`. -/
+/-- Abstract framed `ClosureDefuncCert` mirroring `zed/selfhost/opt/closure_defunc/plan.zed`. -/
 structure DefuncCert where
   beforeHash : Nat
   afterHash : Nat
@@ -17818,7 +17818,7 @@ end ZedVerify.UnmodeledFp
 /-
   ZedVerify.PackedInt — Machine-checked Lean 4 soundness proofs for
   Sub-Byte Integer & Balanced-Ternary `t1_58` Packed Codecs
-  (`crates/zed-num/src/packed_int/codecs.rs` &
+  (`zed/selfhost/num/packed_int_codecs.zed` &
   `zed/selfhost/num/packed_int_codecs.zed`):
   * Exact byte-ceiling formula (`packed_bytes_ceil_exact`),
   * Unsigned `u4` (2 nibbles/byte) and `u2` (4 lanes/byte) pack/unpack
@@ -18191,7 +18191,7 @@ end ZedVerify.PackedInt
 /-
   ZedVerify.UnboxedF64Conv — Machine-checked Lean 4 soundness proofs for
   unboxed `F64` conversion, truncation fusion, NaN canonicalization deferral,
-  and union type-tag specialization (`crates/zed-codegen/src/ssa_f64_conv.rs`):
+  and union type-tag specialization (`zed/selfhost/codegen/ssa_f64_conv.zed`):
   * Exact IEEE-754 binary64 integer bounds `MAX_LOSSLESS_I64_IN_F64 = 2^53`
     and `MAX_EXACT_I64_IN_F64 = 2^63 - 1024`,
   * Lossless `CastToInt(CastToF64(n)) = n` for `|n| ≤ 2^53` plus non-injective
@@ -19045,7 +19045,7 @@ end ZedVerify.BuffaCodecLaws
 
 /-
   ZedVerify.SymBceBounds — Machine-checked Lean 4 soundness proofs for
-  symbolic bounds-check elimination (`crates/zed-codegen/src/proof_opts_bce.rs`):
+  symbolic bounds-check elimination (`zed/selfhost/codegen/proof_opts_bce.zed`):
   * Monotone induction variable `i` starting at `0` with guard `i + stride ≤ len`
     guaranteeing `0 ≤ i + k < len` for all lanes `0 ≤ k < stride`,
   * Reverse cursor loop (`cur` decrementing from `len` while `cur ≥ width`)
@@ -19166,7 +19166,7 @@ info: 'ZedVerify.SymBceBounds.rev_cursor_desc_lane' depends on axioms: [propext,
 #guard_msgs in
 #print axioms ZedVerify.SymBceBounds.rev_cursor_desc_lane
 
-/-- Executable forward symbolic BCE guard matching `proof_opts_bce.rs`. -/
+/-- Executable forward symbolic BCE guard matching `zed/selfhost/codegen/proof_opts_bce.zed`. -/
 def symBceForwardCheck (i stride len k : Int) : Bool :=
   decide (0 ≤ i ∧ 0 < stride ∧ i ≤ I64_MAX - stride ∧ i + stride ≤ len ∧ 0 ≤ k ∧ k < stride)
 
@@ -22141,7 +22141,7 @@ end ZedVerify.BiMapInvolutionSubtype
 
 /-
   ZedVerify.SymbolicLoopBce — Machine-checked Lean 4 soundness proofs for
-  Wave #73 symbolic loop BCE (`crates/zed-codegen/src/proof_opts_bce*.rs`):
+  Wave #73 symbolic loop BCE (`zed/selfhost/codegen/proof_opts_bce*.zed`):
   * `ElseHandle` `+1 caught_atom` parameter-offset preservation (`body.params <-> ins`
     with `skip = 0` vs `handler.params[1..] <-> ins` with `skip = 1`),
   * Invariant `Theta` output aliasing (`nv == p -> o == iv`), preserving array length
@@ -22584,7 +22584,7 @@ end ZedVerify.SymbolicLoopBce
 /-
   ZedVerify.TarjanStackGuardUnbox — Machine-checked Lean 4 soundness proofs for
   Wave #79 iterative Tarjan SCC + bounded acyclic depth (`<= 16`) stack-guard precision
-  and return-ABI unboxing (`crates/zed-codegen/src/tree_shake_cg.rs`, `proof_taint.rs`):
+  and return-ABI unboxing (`zed/selfhost/codegen/tree_shake_cg.zed`, `zed/selfhost/codegen/proof_taint.zed`):
   * Every function in a cyclic SCC (`comp.length > 1` or self-loop), with an indirect
     or unknown call (`unk`), calling any guarded callee, or at acyclic call depth `> 16`
     is marked guarded (`guarded = true`),
@@ -22610,10 +22610,10 @@ def maxBoundedAcyclicDepth : Nat := 16
 def guardedDepthSentinel : Nat := 1000000
 
 /-- Taint bitmask bit reserved for untracked / `#stackOverflow` runtime failures
-    (`UNTRACKED_BIT` in `proof_taint.rs`). -/
+    (`UNTRACKED_BIT` in `zed/selfhost/codegen/proof_taint.zed`). -/
 def untrackedBit : Nat := 1
 
-/-- Per-SCC summary produced by `eval_scc` in `tree_shake_cg.rs`. -/
+/-- Per-SCC summary produced by `eval_scc` in `zed/selfhost/codegen/tree_shake_cg.zed`. -/
 structure SccSummary where
   compSize : Nat
   hasSelfLoop : Bool
@@ -22758,7 +22758,7 @@ info: 'ZedVerify.TarjanStackGuardUnbox.unguarded_call_chain_bounded' depends on 
 #guard_msgs in
 #print axioms ZedVerify.TarjanStackGuardUnbox.unguarded_call_chain_bounded
 
-/-- Models the separated ABI-boxing and taint-seeding states in `proof_taint.rs`. -/
+/-- Models the separated ABI-boxing and taint-seeding states in `zed/selfhost/codegen/proof_taint.zed`. -/
 structure FuncTaintState where
   isGuarded : Bool
   isForeign : Bool
@@ -22771,7 +22771,7 @@ structure FuncTaintState where
 def forceGuardedReturnAbi (st : FuncTaintState) : Bool :=
   !st.isForeign && st.isGuarded
 
-/-- Caller `Apply Direct(f)` taint mask seeded by `seed_tainted_nodes` in `proof_taint.rs`. -/
+/-- Caller `Apply Direct(f)` taint mask seeded by `seed_tainted_nodes` in `zed/selfhost/codegen/proof_taint.zed`. -/
 def callerApplyMask (callee : FuncTaintState) : Nat :=
   if callee.isGuarded && !callee.isNativeIntrinsic then
     callee.bodyMask ||| untrackedBit
@@ -22901,7 +22901,7 @@ end ZedVerify.TarjanStackGuardUnbox
 /-
   ZedVerify.ParForkScalarElision — Machine-checked Lean 4 soundness proofs for
   Wave #78 scalar non-failure check elision in inline `ParFork::All` and `DagSchedule`
-  (`crates/zed-codegen/src/par_fork/{inline,dag_inline}.rs`):
+  (`zed/selfhost/codegen/par_fork/{inline,dag_inline}.zed`):
   * `isProvablyNonFailure` holds iff an `SsaVal` is `UnboxedI64`, `UnboxedF64`,
     `UnboxedBool`, or `UnboxedUnit`,
   * Boxing any `isProvablyNonFailure` value produces a runtime tag (`tagInt`, `tagFloat`,
@@ -23278,7 +23278,7 @@ end ZedVerify.ParForkScalarElision
 /-
   ZedVerify.StageMixFanoutGate — Machine-checked Lean 4 soundness proofs for
   `zed-stage` partial-evaluation specialization fan-out & profitability gate
-  (`crates/zed-stage/src/mix/spec_call/fanout_gate.rs`):
+  (`zed/selfhost/stage/mix_spec_call_fanout_gate.zed`):
   * Models `BodyMetrics`, `largeCalleeMinNodes = 12`, `maxLowYieldClones = 2`,
     `bloatFactor = 4`, `isLargeCallee`, `isProfitableSpec`, `isAlwaysAllowedSpec`,
     and `SpecFanoutGate` (`shouldSkipPrespawn`, `decidePostFold`),
@@ -23697,7 +23697,7 @@ end ZedVerify.StageMixFanoutGate
 /-
   ZedVerify.LoopRecordSroa — Machine-checked Lean 4 soundness proofs for
   P1 UMP-3A Loop-Carried Record SROA (Commit `286bda3da`,
-  `crates/zed-opt/src/interproc_sroa/{loop_sroa,gamma_sroa,record_emit,theta_inline}.rs`):
+  `zed/selfhost/opt/interproc_sroa/{analyze,rewrite,pass,multiret}.zed`):
   * Models loop-carried unescaped record `Theta` headers, `NonEscapeCert`,
     field-wise scalar `Phi` unpacking, and scalarized `GetField`/`SetField` execution,
   * Proves semantic bisimulation between heap-allocated record `Theta` loops and
@@ -24041,7 +24041,7 @@ end ZedVerify.LoopRecordSroa
 /-
   ZedVerify.UmpRecordTreeReuse — Machine-checked Lean 4 soundness proofs for
   P0 Algebraic-Union Record-Tree Reuse Pool (Commit `1d0276ad4`,
-  `crates/zed-zir/src/{rc_reuse,rc_reuse_pool,rc_alias,rc_dismantle_layout}.rs`):
+  `zed/selfhost/zir/{rc_reuse,rc_reuse/pool,rc_alias,rc_dismantle_layout}.zed`):
   * Models algebraic-union record trees (`TreeNode`), typed reuse slots (`ReuseSlot`),
     same-shape compatibility (`shapeCompatible`), and unique-owner `rc == 1` gating,
   * Proves ownership disjointness (no live-alias clobbering on `rc >= 2`, slot removal
@@ -24337,7 +24337,7 @@ end ZedVerify.UmpRecordTreeReuse
 /-
   ZedVerify.DualLayerOwnDemandBorrow — Machine-checked Lean 4 soundness proofs for
   Dual-Layer `OWN` × `DEMAND` CSR-CoW Perceus Borrow Inference (Commit `97f3511db`,
-  `crates/zed-zir/src/rc_borrow/{mod,proj}.rs`, `zed/selfhost/zir/rc_borrow.zed`):
+  `zed/selfhost/zir/rc_borrow.zed`, `zed/selfhost/zir/rc_borrow/proj.zed`):
   * Models the dual-layer `OwnLayer` (ownership provenance) × `DemandLayer` (consumer
     read/mutation/consume demand) product lattice,
   * Proves semilattice laws (commutativity, associativity, idempotence), monotonicity,
@@ -24646,7 +24646,7 @@ end ZedVerify.DualLayerOwnDemandBorrow
 /-
   ZedVerify.LivePatchEpochBatch — Machine-checked Lean 4 soundness proofs for
   `LivePatchEngine` Epoch-Safe Shared Batch Promotion (Commit `71dd86ad8`,
-  `crates/zed-driver/src/live_eval/table/{mod,promote,shared_batch}.rs`):
+  `zed/selfhost/driver/live_eval/table.zed`, `zed/selfhost/driver/live_eval/table/promote.zed`, `zed/selfhost/driver/live_eval_shared_batch.zed`):
   * Models `LivePatchEngine` version epochs, active reader snapshots, immutable
     shared-batch storage (zero-`Arc` shared-batch promotion), and deferred reclamation,
   * Proves strict epoch monotonicity across single and `N` promotions,
@@ -24931,7 +24931,7 @@ end ZedVerify.LivePatchEpochBatch
 /-
   ZedVerify.MlPushdownFusion — Machine-checked Lean 4 soundness proofs for
   Zero-Alloc ML Pushdown Kernels (Commit `d9d053815`,
-  `crates/zed-opt/src/{online_reduce_fuse,quant_gemm_fuse,vmap_batch_lift}/kernel.rs`):
+  `zed/selfhost/opt/{online_reduce_fuse,quant_gemm_fuse,vmap_batch_lift}/kernel.zed`):
   * Models `online_reduce_fuse` (single-pass online Welford-style state recurrence),
     `quant_gemm_fuse` (fused on-the-fly dequantization + multiply-accumulate without
     materialized float/int tile), and `vmap_batch_lift` (loop-lifted batched pure kernel),
@@ -25269,7 +25269,7 @@ end ZedVerify.MlPushdownFusion
 /-
   ZedVerify.NestedRecordThetaSroa — Machine-checked Lean 4 soundness proofs for
   Wave 9 (#111): Multi-level nested-record `Theta` SROA and loop-depth hot inlining
-  (Commit `21e2bf1b`, `crates/zed-opt/src/interproc_sroa/`):
+  (Commit `21e2bf1b`, `zed/selfhost/opt/interproc_sroa/`):
   * Models nested record trees `Body { pos : Vec3, vel : Vec3, tag : Int }` with
     a cold sibling field `tag` across loop-carried `Theta` state,
   * Proves exact 1-step and `k`-step field bisimulation between heap-allocated
@@ -33087,7 +33087,7 @@ end ZedVerify.DirectArrayFlatMapSound
 
 /-
   Wave 15 (#158): Demand-Driven f64 NaN-Canonicalization Sinking and DFG Elision.
-  Matches `crates/zed-codegen/src/ssa_prim_f64.rs` and boundary-only canonical NaN
+  Matches `zed/selfhost/codegen/ssa_prim_f64.zed` and boundary-only canonical NaN
   preservation invariants. Complete kernel-checked proofs.
 -/
 
@@ -33126,7 +33126,7 @@ inductive ZirTy where
   | union (arms : List ZirPrimTy)
   deriving Repr, DecidableEq
 
-/-- Mirrors `zir_type_is_f64_only` in `crates/zed-codegen/src/ssa_prim_f64.rs`. -/
+/-- Mirrors `zir_type_is_f64_only` in `zed/selfhost/codegen/ssa_prim_f64.zed`. -/
 def zirTypeIsF64Only : ZirTy → Bool
   | .prim .f64 => true
   | .union arms =>
@@ -33257,7 +33257,7 @@ end ZedVerify.F64NanCanonSinkSound
 /-
   Wave 15 (#159): Loop Bounds-Check & #outOfBounds ElseHandle Elimination
   across Form-2 and Form-3 Loops.
-  Matches `crates/zed-opt/src/bounds_elim.rs`. Complete kernel-checked proofs.
+  Matches `zed/selfhost/opt/bounds_elim.zed`. Complete kernel-checked proofs.
 -/
 
 namespace ZedVerify.LoopBoundsElimForm23Sound
@@ -33419,7 +33419,7 @@ end ZedVerify.LoopBoundsElimForm23Sound
 
 /-
   Wave 15 (#160): Caller-Growth-Bounded Inliner & Cold ElseHandle No-Inline Guard.
-  Matches `crates/zed-opt/src/inline_budget.rs`. Complete kernel-checked proofs.
+  Matches `zed/selfhost/opt/inline_budget.zed`. Complete kernel-checked proofs.
 -/
 
 namespace ZedVerify.BoundedInlinerColdGuardSound
@@ -33450,7 +33450,7 @@ def effectiveTotalCeiling (inp : SitePolicyInput) : Nat :=
   if hasReserve then maxCallerTotalNodes + hotOrSingleUseReserve
   else maxCallerTotalNodes
 
-/-- Mirrors `allow_site_inline` policy in `crates/zed-opt/src/inline_budget.rs`. -/
+/-- Mirrors `allow_site_inline` policy in `zed/selfhost/opt/inline_budget.zed`. -/
 def allowSiteInline (inp : SitePolicyInput) : Bool :=
   if inp.isColdElse && inp.nodeCount > maxColdElseInlineNodes then
     false
@@ -33620,7 +33620,7 @@ end ZedVerify.BoundedInlinerColdGuardSound
 
 /-
   Wave 15 (#161): IntDomain-Proven Overflow-Free Int64 Codegen Fast Paths.
-  Matches `crates/zed-codegen/src/ssa_prim_int_fast.rs`. Complete kernel-checked proofs.
+  Matches `zed/selfhost/codegen/ssa_prim_small_int.zed` (and `zed/selfhost/codegen/proof_opts_prim.zed`; archived `v0.9.0` pass, see `BOOTSTRAP.md`). Complete kernel-checked proofs.
 -/
 
 namespace ZedVerify.Int64OverflowElisionSound
@@ -33637,7 +33637,7 @@ structure Interval where
 
 def contains (iv : Interval) (x : Int) : Prop := iv.lo ≤ x ∧ x ≤ iv.hi
 
-/-- Mirrors `bounds_fit_i64` in `crates/zed-codegen/src/ssa_prim_int_fast.rs`. -/
+/-- Mirrors `bounds_fit_i64` in `zed/selfhost/codegen/ssa_prim_small_int.zed` (and `zed/selfhost/codegen/proof_opts_prim.zed`; archived `v0.9.0` pass, see `BOOTSTRAP.md`). -/
 def boundsFitI64 (iv : Interval) : Bool :=
   decide (iv.lo ≤ iv.hi ∧ i64Min ≤ iv.lo ∧ iv.hi ≤ i64Max)
 
@@ -33810,7 +33810,7 @@ end ZedVerify.Int64OverflowElisionSound
 /-
   Wave 15 (#162): Dominator-Scoped RecordGet/ArrayLen/StrLen/BytesLen/TupleGet
   CSE & Theta Loop-Invariant Hoisting.
-  Matches `crates/zed-opt/src/cse_record_len.rs`. Complete kernel-checked proofs.
+  Matches `zed/selfhost/opt/cse_record_len.zed`. Complete kernel-checked proofs.
 -/
 
 namespace ZedVerify.DomRecordLenCseHoistSound
@@ -33850,7 +33850,7 @@ def isAtom : SsaVal → Bool
   | .atom _ => true
   | _ => false
 
-/-- Hoisting eligibility guard from `crates/zed-opt/src/cse_record_len.rs`. -/
+/-- Hoisting eligibility guard from `zed/selfhost/opt/cse_record_len.zed`. -/
 def canHoistProj (isCryptosafe : Bool) (isLoopInv : Bool) (mayBeAtom : Bool) : Bool :=
   !isCryptosafe && isLoopInv && !mayBeAtom
 
@@ -33974,7 +33974,7 @@ end ZedVerify.DomRecordLenCseHoistSound
 /-
   Wave 15 (Online Carrier Fusion): Welford / Sufficient-Statistics Online
   Carrier Homomorphic Fusion Equivalence.
-  Matches `crates/zed-opt/src/carrier_fuse/` and `online_reduce_fuse.rs`.
+  Matches `zed/selfhost/opt/carrier_fuse/` and `zed/selfhost/opt/online_reduce_fuse.zed`.
   Complete kernel-checked proofs.
 -/
 
@@ -34157,7 +34157,7 @@ end ZedVerify.OnlineCarrierFuseSound
 /-
   Wave 16 (#180): Interval-Driven Bitvector Peephole Strength Reductions,
   Dead-Mask Elision, Shift Combining, Static Zero-Mask, and `@cryptosafe` Guard.
-  Matches `crates/zed-opt/src/int_interval_prop.rs` and `crates/zed-opt/src/bv_peephole.rs`.
+  Matches `zed/selfhost/opt/int_interval_prop.zed` and `zed/selfhost/opt/bv_peephole.zed`.
 -/
 
 namespace ZedVerify.BvPeepholeSound
@@ -34253,7 +34253,7 @@ theorem bitand_zero_static_sound (x mask k : Nat)
     have hxb : x.testBit i = false := Nat.testBit_lt_two_pow hxlt
     rw [hxb, Bool.false_and]
 
-/-- Mirrors `@cryptosafe` peephole guard in `crates/zed-opt/src/int_interval_prop.rs`. -/
+/-- Mirrors `@cryptosafe` peephole guard in `zed/selfhost/opt/int_interval_prop.zed`. -/
 def peepholeAllowed (isCryptosafe : Bool) : Bool := !isCryptosafe
 
 /-- `@cryptosafe` functions never allow interval-driven bitvector peepholes. -/
@@ -34331,14 +34331,14 @@ end ZedVerify.BvPeepholeSound
 
 /-
   Wave 16 (#181): Cross-Representation `RcOp::TryReuse` Soundness Guard.
-  Matches `crates/zed-codegen/src/proof_opts.rs` (`ValRepr` + `reuse_from` invalidation).
+  Matches `zed/selfhost/codegen/proof_opts.zed` (`ValRepr` + `reuse_from` invalidation).
   Proves `TryReuse` is sound iff source and destination share identical heap `ValRepr`
   AND identical niche sentinel, preventing P0 cross-repr UAF / mis-tag.
 -/
 
 namespace ZedVerify.CrossReprTryReuseSound
 
-/-- Mirrors `ValRepr` in `crates/zed-codegen/src/proof_opts.rs`. -/
+/-- Mirrors `ValRepr` in `zed/selfhost/codegen/proof_opts.zed`. -/
 inductive ValRepr where
   | boxedWord
   | nichedPtr (sentinel : Nat)
@@ -34354,7 +34354,7 @@ def isHeapPtrRepr : ValRepr → Bool
   | .nichedPtr _ => true
   | _ => false
 
-/-- Mirrors the `#181` guard in `analyze_module_opts` (`crates/zed-codegen/src/proof_opts.rs`). -/
+/-- Mirrors the `#181` guard in `analyze_module_opts` (`zed/selfhost/codegen/proof_opts.zed`). -/
 def tryReuseAllowed (src dst : ValRepr) : Bool :=
   isHeapPtrRepr src && decide (src = dst)
 
@@ -34377,7 +34377,7 @@ inductive ReusePlan where
   | decRcAndAlloc
   deriving Repr, DecidableEq
 
-/-- Mirrors `proof_opts.rs`: invalid cross-repr reuse clears `reuse_from` so `dec_rc(from)` runs. -/
+/-- Mirrors `zed/selfhost/codegen/proof_opts.zed`: invalid cross-repr reuse clears `reuse_from` so `dec_rc(from)` runs. -/
 def planTryReuse (src dst : ValRepr) : ReusePlan :=
   if tryReuseAllowed src dst then .reuseInPlace src else .decRcAndAlloc
 
@@ -34510,7 +34510,7 @@ end ZedVerify.CrossReprTryReuseSound
 /-
   Wave 16 (#c6fb12e6, #181): Conditional `Gamma`/`ElseHandle` `RecordWith` &
   2-Level Nested `Theta` SROA Unboxing Soundness.
-  Matches `crates/zed-opt/src/interproc_sroa/{loop_sroa,gamma_sroa,record_emit}.rs`.
+  Matches `zed/selfhost/opt/interproc_sroa/{analyze,rewrite,pass}.zed`.
 -/
 
 namespace ZedVerify.NestedLoopSroaSound
@@ -34648,7 +34648,7 @@ theorem nested_theta_sroa_sound (condFn errFn : Nat → Bool) (dx dy : Int) (k m
       rw [ih, else_handle_record_with_sroa_commutes, inner_theta_sroa_sound]
   rw [← h m b, rebox_unbox_id]
 
-/-- Mirrors `loop_sroa.rs` fail-closed eligibility gate (non-escaping, single-use, <= 8 rounds). -/
+/-- Mirrors `zed/selfhost/opt/interproc_sroa/analyze.zed` fail-closed eligibility gate (non-escaping, single-use, <= 8 rounds). -/
 def sroaEligible (escapes : Bool) (useCount rounds : Nat) : Bool :=
   !escapes && decide (useCount ≤ 1) && decide (rounds ≤ 8)
 
@@ -34699,7 +34699,7 @@ end ZedVerify.NestedLoopSroaSound
 /-
   Wave 16 (#178): Multi-Stage UMP `codec_fuse` `ElseHandle` `caught_atom`
   Neutralization & `idx`-State Fusion Soundness.
-  Matches `crates/zed-opt/src/codec_fuse/{scan,fuse_pair,emit,clone}.rs`.
+  Matches `zed/selfhost/opt/codec_fuse/{scan_real,scan_real_else,emit_ops,fold_norm}.zed`.
 -/
 
 namespace ZedVerify.CodecFuseElseSound
@@ -34797,7 +34797,7 @@ theorem multi_stage_codec_fuse_sound {α β γ : Type} (oobAtom caughtAtom : Nat
     simp only [List.map_cons, fusedIdxFold, fusedTwoStage]
     exact ih (step acc idx (f x)) (idx + 1)
 
-/-- Mirrors `scan.rs` guard: `buf` must not appear in `ElseHandle` arms or other inputs. -/
+/-- Mirrors `zed/selfhost/opt/codec_fuse/scan_real.zed` guard: `buf` must not appear in `ElseHandle` arms or other inputs. -/
 def elseHandleFuseAllowed (inBounds : Bool) (bufInArms : Bool) (bufInOtherInputs : Bool) : Bool :=
   inBounds && !bufInArms && !bufInOtherInputs
 
@@ -34849,12 +34849,12 @@ end ZedVerify.CodecFuseElseSound
 /-
   Wave 16 (#179): `Theta` LICM IEEE-754 Exact Float `Div` Hoisting and
   Concrete `MapGet`/`*Len` Hoisting Soundness.
-  Matches `crates/zed-opt/src/theta_licm.rs` and `theta_acc_refine.rs`.
+  Matches `zed/selfhost/opt/theta_licm.zed`.
 -/
 
 namespace ZedVerify.ThetaLicmFloatSound
 
-/-- Division operand flavor modeled after `div_is_proved_safe` in `theta_licm.rs`. -/
+/-- Division operand flavor modeled after `div_is_proved_safe` in `zed/selfhost/opt/theta_licm.zed`. -/
 inductive DivFlavor where
   | f64
   | f32
@@ -34862,7 +34862,7 @@ inductive DivFlavor where
   | rat
   deriving Repr, DecidableEq
 
-/-- Mirrors `div_is_proved_safe` in `crates/zed-opt/src/theta_licm.rs`. -/
+/-- Mirrors `div_is_proved_safe` in `zed/selfhost/opt/theta_licm.zed`. -/
 def divSafeToHoist : DivFlavor → Bool
   | .f64 => true
   | .f32 => true
@@ -36569,7 +36569,7 @@ def HoistStepKind.targetDepthMatch (toDepth : Nat) : HoistStepKind -> Prop
   | .initOnce => toDepth = 0
   | .loopInvariant td _ => toDepth = td
 
-/-- Admissibility certificate predicate mirroring `hoist_check.rs`. -/
+/-- Admissibility certificate predicate mirroring `zed/selfhost/verify/hoist_check.zed`. -/
 def hoistCertValid (c : HoistCert) : Prop :=
   c.node.purity = .pure ∧
   c.node.cryptoSafe = false ∧
@@ -36766,7 +36766,7 @@ theorem affine_zero_init_sound (stride base : Int) (n : Nat) :
 #guard_msgs in
 #print axioms affine_zero_init_sound
 
-/-- Mirrors `affine_slot_facts` in `iv_mod_sr/affine.rs`: adds closed intervals
+/-- Mirrors `affine_slot_facts` in `zed/selfhost/opt/theta_licm.zed` (archived `v0.9.0` `iv_mod_sr` pass; see `BOOTSTRAP.md`): adds closed intervals
 `[lo, hi] + [slo, shi]` and returns `some` iff both endpoints fit in `i64`. -/
 def affineNextBounds (target stride : I64Interval) : Option I64Interval :=
   let nl := target.lo + stride.lo
@@ -37830,27 +37830,27 @@ end ZedVerify.MopUnmodeledCrypto
   Wave 19A (#183): Zero-Trust Soundness Proofs for Wave 2A-2 RT / Codegen / Opt Passes.
   Covers four `#183` subsystems with 32 theorems, 1:1 axiom guards, and 8 negative controls:
   1. `FlatSlab`/`FlatVec` unique-owner in-place reuse & 8-byte freelist alignment preservation
-     (`crates/zed-rt/src/flat_slab.rs`, `crates/zed-rt/src/flat_vec.rs`).
+     (`zed/selfhost/rt/flat_slab.zed`, `zed/selfhost/rt/flat_vec.zed`).
   2. `StaticStrEq` word-level compare, length-guard equivalence & elision guards
-     (`crates/zed-codegen/src/ssa_str_eq_static.rs`, `crates/zed-codegen/src/rt_str_eq.rs`).
+     (`zed/selfhost/codegen/rt_str_eq.zed` (archived `v0.9.0` static str-eq pass; see `BOOTSTRAP.md`)).
   3. `FoldPlanF32` exact superaccumulator algebra & Neumaier compensated reduction soundness
-     (`crates/zed-opt/src/fold_plan_exact.rs`, `crates/zed-opt/src/fold_plan_f32.rs`).
+     (`zed/selfhost/opt/fold_plan_exact.zed`, `zed/selfhost/opt/fold_plan_f32.zed`).
   4. `SsaFlatMutHeaderLicm` preheader header-load invariant & undo-table preservation
-     (`crates/zed-codegen/src/ssa_flat_header_licm.rs`, `ssa_flat_header_licm_ext.rs`).
+     (`zed/selfhost/codegen/ssa_flat_header_licm.zed`, `zed/selfhost/codegen/ssa_flat_header_licm_ext.zed`).
 -/
 
 namespace ZedVerify.Wave2A2RtCodegenSound
 
 /-! ## Section 1: FlatSlab / FlatVec Unique-Owner Reuse & Freelist Alignment -/
 
-/-- `HEADER_SIZE` (24 bytes) and `BUCKET_COUNT` (64) from `crates/zed-rt/src/flat_slab.rs`. -/
+/-- `HEADER_SIZE` (24 bytes) and `BUCKET_COUNT` (64) from `zed/selfhost/rt/flat_slab.zed`. -/
 def headerSize : Nat := 24
 def bucketCount : Nat := 64
 
 /-- Exact byte size for freelist bucket `b` (`cap = b + 1` trailing `u64` slots). -/
 def sizeForBucket (b : Nat) : Nat := headerSize + (b + 1) * 8
 
-/-- Mirrors `bucket_for_size` in `crates/zed-rt/src/flat_slab.rs`. -/
+/-- Mirrors `bucket_for_size` in `zed/selfhost/rt/flat_slab.zed`. -/
 def bucketForSize (bytes : Nat) : Option Nat :=
   if bytes ≥ headerSize + 8 then
     if (bytes - (headerSize + 8)) % 8 = 0 ∧ (bytes - (headerSize + 8)) / 8 < bucketCount then
@@ -37858,11 +37858,11 @@ def bucketForSize (bytes : Nat) : Option Nat :=
     else none
   else none
 
-/-- Mirrors `bucket_for_cap` / `try_recycle_flat_cap` in `crates/zed-rt/src/flat_slab.rs`. -/
+/-- Mirrors `bucket_for_cap` / `try_recycle_flat_cap` in `zed/selfhost/rt/flat_slab.zed`. -/
 def bucketForCap (cap : Nat) : Option Nat :=
   if 1 ≤ cap ∧ cap ≤ bucketCount then some (cap - 1) else none
 
-/-- Mirrors `grown_cap` in `crates/zed-rt/src/flat_vec.rs`. -/
+/-- Mirrors `grown_cap` in `zed/selfhost/rt/flat_vec.zed`. -/
 def grownCap (len : Nat) : Nat := max 4 (max (len * 2) (len + 1))
 
 /-- Mutation dispatch decision for `FlatVec` set/push under Perceus refcount `rc`. -/
@@ -37947,7 +37947,7 @@ theorem neg_shared_rc2_forces_cow :
 
 /-! ## Section 2: StaticStrEq Word-Level Compare & Length-Guard Equivalence -/
 
-/-- Runtime `Word` string representations mirrored from `crates/zed-codegen/src/rt_str_eq.rs`. -/
+/-- Runtime `Word` string representations mirrored from `zed/selfhost/codegen/rt_str_eq.zed`. -/
 inductive StrWord where
   | smallStr (bytes : List Nat)
   | ropeLeaf (bytes : List Nat)
@@ -37976,7 +37976,7 @@ def staticStrEqFast (w : StrWord) (lit : List Nat) : Bool :=
   | .ropeConcat cs => decide (cs.flatten.length = lit.length) && decide (cs.flatten = lit)
   | .nonStr _ => false
 
-/-- Mirrors `StaticStrEqPlan::build` elision eligibility in `ssa_str_eq_static.rs`. -/
+/-- Mirrors `StaticStrEqPlan::build` elision eligibility in `zed/selfhost/codegen/rt_str_eq.zed`. -/
 def strElideAllowed (optOn cryptosafe atomic escapes nonEqUse : Bool) : Bool :=
   optOn && !cryptosafe && !atomic && !escapes && !nonEqUse
 
@@ -38029,7 +38029,7 @@ theorem neg_atomic_or_escape_rejected :
 
 /-! ## Section 3: FoldPlanF32 Exact Superaccumulator & Neumaier Compensated Soundness -/
 
-/-- Exact associative `f32`/`f64` superaccumulator state (`crates/zed-opt/src/fold_plan_exact.rs`). -/
+/-- Exact associative `f32`/`f64` superaccumulator state (`zed/selfhost/opt/fold_plan_exact.zed`). -/
 inductive ExactAcc where
   | empty
   | finite (sum : Int) (sawPosOrNz : Bool)
@@ -38091,7 +38091,7 @@ theorem neg_uncomp_loses_residual (s x err : Int) (herr : err ≠ 0) :
 
 /-! ## Section 4: SsaFlatMutHeaderLicm Preheader Invariant Preservation -/
 
-/-- Object tag classification for preheader header hoisting (`ssa_flat_header_licm_ext.rs`). -/
+/-- Object tag classification for preheader header hoisting (`zed/selfhost/codegen/ssa_flat_header_licm_ext.zed`). -/
 inductive ObjTagKind where
   | flatI64
   | flatF64
@@ -38117,7 +38117,7 @@ structure HeapHeader where
   len : Nat
   deriving Repr, DecidableEq
 
-/-- Mirrors `emit_preheader_flat_header` in `crates/zed-codegen/src/ssa_flat_header_licm_ext.rs`. -/
+/-- Mirrors `emit_preheader_flat_header` in `zed/selfhost/codegen/ssa_flat_header_licm_ext.zed`. -/
 def preheaderHoist (h : HeapHeader) : Nat × Nat :=
   if h.isHeapPtr && isFlatTag h.tag then (tagCode h.tag, h.len) else (0, 0)
 
@@ -38333,7 +38333,7 @@ end ZedVerify.Wave2A2RtCodegenSound
 
 namespace ZedVerify.Wave2A3FusionSound
 
-/-! ### Section 1: Strict-IEEE Horizontal `SlpVec` Lane Packing (`slp_vec.rs`) -/
+/-! ### Section 1: Strict-IEEE Horizontal `SlpVec` Lane Packing (`zed/selfhost/opt/slp_vec.zed`) -/
 
 structure Lane2 (α : Type) where
   l0 : α
@@ -38509,7 +38509,7 @@ theorem neg_non_assoc_breaks_hom_fold :
       homFold (fun a b : Int => a - b) 0 [10, 3] - homFold (fun a b : Int => a - b) 0 [2] := by
   decide
 
-/-! ### Section 3: `ContifyScc` Mutual Tail-Call State-Machine Equivalence (`contify_scc.rs`) -/
+/-! ### Section 3: `ContifyScc` Mutual Tail-Call State-Machine Equivalence (`zed/selfhost/opt/contify_scc.zed`) -/
 
 inductive TailOutcome where
   | done (res : Int)
@@ -41298,9 +41298,9 @@ end ZedVerify.BigintDirectLimbSound
   Saturating/Wrapping Shift-Add CORDIC Invariants.
   Covers 32 theorems (including 8 fail-closed negative controls) with 1:1 axiom guards:
   1. Niche-tagged 8-byte aligned slab pointers & inline 3-bit tag round-trip exactness
-     (`crates/zed-codegen/src/abi_dual/niche.rs`, `crates/zed-rt/src/flat_slab.rs`).
+     (`zed/selfhost/codegen/abi_dual/niche.zed`, `zed/selfhost/rt/flat_slab.zed`).
   2. MCU `Fixed(m, n)` saturating/wrapping bounds, checked overflow guards, exact rescaling,
-     and monotonic shift-add CORDIC angular error decay (`crates/zed-driver/tests/r9_mcu_fixed.rs`).
+     and monotonic shift-add CORDIC angular error decay (`zed/backend/mcu_full/cordic_fixed_test.zed`).
 -/
 
 namespace ZedVerify.NicheSlabAndMcuFixedSound
@@ -41730,12 +41730,12 @@ end ZedVerify.NicheSlabAndMcuFixedSound
   Zero-Leak Reclamation on Drop.
 
   Mirrors:
-  - `crates/zed-rt/src/flat_slab.rs` (`FLAT_SLAB_MAX_CAP`, `BUCKET_COUNT`,
+  - `zed/selfhost/rt/flat_slab.zed` (`FLAT_SLAB_MAX_CAP`, `BUCKET_COUNT`,
     `BUCKET_POOL_LIMIT`, `bucket_for_cap`, `bucket_for_size`, `try_recycle_flat_cap`,
     `try_recycle`, `pop_recycled`, `drain_dealloc`)
-  - `crates/zed-rt/src/rc_fast.rs` (`DEAD_SLAB_FLAG`, `DEAD_SLAB_LINK_BIT`,
+  - `zed/selfhost/rt/rc_fast.zed` (`DEAD_SLAB_FLAG`, `DEAD_SLAB_LINK_BIT`,
     `DEAD_SLAB_NONE_RAW`, `slab_push_dead`, `slab_pop_dead`)
-  - `crates/zed-rt/src/heap.rs` (`alloc_raw`, `max_live_bytes` budget check before
+  - `zed/selfhost/rt/heap.zed` (`alloc_raw`, `max_live_bytes` budget check before
     `pop_recycled`, full `RcHeader` overwrite, `drain_freelists`)
 -/
 
@@ -41743,7 +41743,7 @@ namespace ZedVerify.FlatSlabBucketReuseSound
 
 /-! ## Section 1: Exact-Capacity Bucket Indexing & Bijection -/
 
-/-- `RcHeader` byte size (`HEADER_SIZE = 24` in `crates/zed-rt/src/heap_raw.rs`). -/
+/-- `RcHeader` byte size (`HEADER_SIZE = 24` in `zed/selfhost/rt/heap_raw.zed`). -/
 def headerSize : Nat := 24
 
 /-- Element stride in bytes (`size_of::<u64>() = 8`). -/
@@ -41778,7 +41778,7 @@ def bucketForSize (bytes : Nat) : Option Nat :=
       let bucket := delta / 8
       if bucket < bucketCount then some bucket else none
 
-/-- Exact 64-bit wrapping `bucket_for_size` mirroring `flat_slab.rs:50-61` bit-for-bit. -/
+/-- Exact 64-bit wrapping `bucket_for_size` mirroring `zed/selfhost/rt/flat_slab.zed` bit-for-bit. -/
 def bucketForSize64 (bytes : UInt64) : Option Nat :=
   let delta : UInt64 := bytes - UInt64.ofNat (headerSize + wordSize)
   if (delta &&& 7) != 0 then
@@ -41874,7 +41874,7 @@ theorem bucketForSize_injective (s1 s2 b : Nat)
   have ⟨_, hs2⟩ := bucketForSize_bijection_right s2 b h2
   rw [hs1, hs2]
 
-/-- Bit-exact equivalence between 64-bit wrapping `bucket_for_size` (`flat_slab.rs:50-61`) and `Nat` `bucketForSize`.
+/-- Bit-exact equivalence between 64-bit wrapping `bucket_for_size` (`zed/selfhost/rt/flat_slab.zed`) and `Nat` `bucketForSize`.
     In particular, underflow wraparound when `bytes < 32` never produces a false-positive bucket `< 64`. -/
 theorem bucketForSize64_eq_bucketForSize (bytes : UInt64) :
     bucketForSize64 bytes = bucketForSize bytes.toNat := by
@@ -41954,16 +41954,16 @@ theorem tryRecycleFlatCap_bucket_iff (cap : UInt32) :
 
 /-! ## Section 2: Bit-62 Tagged Intrusive Freelist & Header Re-Initialization -/
 
-/-- Flag bit set in `RcHeader::flags` while a dead node resides in `FlatSlab` (`rc_fast.rs:15`). -/
+/-- Flag bit set in `RcHeader::flags` while a dead node resides in `FlatSlab` (`zed/selfhost/rt/rc_fast.zed`). -/
 def deadSlabFlag : UInt16 := 0x2000
 
-/-- Bit-62 intrusive freelist link tag (`DEAD_SLAB_LINK_BIT = 1 << 62`, `rc_fast.rs:18`). -/
+/-- Bit-62 intrusive freelist link tag (`DEAD_SLAB_LINK_BIT = 1 << 62`, `zed/selfhost/rt/rc_fast.zed`). -/
 def deadSlabLinkBit : UInt64 := (1 : UInt64) <<< 62
 
-/-- Sentinel encoded at offset 0 of the tail node (`DEAD_SLAB_NONE_RAW = (1 << 62) | 4`, `rc_fast.rs:20`). -/
+/-- Sentinel encoded at offset 0 of the tail node (`DEAD_SLAB_NONE_RAW = (1 << 62) | 4`, `zed/selfhost/rt/rc_fast.zed`). -/
 def deadSlabNoneRaw : UInt64 := deadSlabLinkBit ||| 4
 
-/-- Fast-path RC ceiling (`FAST_RC_CEIL = 1 << 62`, `rc_fast.rs:138,182`). -/
+/-- Fast-path RC ceiling (`FAST_RC_CEIL = 1 << 62`, `zed/selfhost/rt/rc_fast.zed`). -/
 def fastRcCeil : UInt64 := (1 : UInt64) <<< 62
 
 /-- Canonical 8-byte aligned non-null heap pointer with bit 62 clear. -/
@@ -42346,7 +42346,7 @@ structure HeapState where
 def HeapInv (h : HeapState) : Prop :=
   h.slab.wf ∧ h.osAllocated = h.liveObjects + h.slab.pooledCount
 
-/-- Budget check mirroring `RtHeap::alloc_raw` (`heap.rs:408-412`): executed BEFORE `pop_recycled`. -/
+/-- Budget check mirroring `RtHeap::alloc_raw` (`zed/selfhost/rt/heap.zed`): executed BEFORE `pop_recycled`. -/
 def budgetAllows (maxLiveBytes : Option Nat) (liveBytes size : Nat) : Bool :=
   match maxLiveBytes with
   | none => true
@@ -42571,7 +42571,7 @@ theorem neg_bucket64_rejects_underflow :
   decide
 
 /-- Negative control: tight 48-byte budget with 1 live 48-byte object and 1 pooled 48-byte node
-    rejects a second 48-byte allocation (mirroring `flat_slab.rs:274-285`). -/
+    rejects a second 48-byte allocation (mirroring `zed/selfhost/rt/flat_slab.zed`). -/
 theorem neg_oom_rejects_even_with_pooled_node :
     let pooledSlab := emptySlab.setBucket 2 [0x1000]
     let tightHeap : HeapState :=
@@ -42796,8 +42796,8 @@ end ZedVerify.FlatSlabBucketReuseSound
 
 /-
   Zero-Trust Lean 4 Proof of Per-Touched-Function Local RC Audit Soundness
-  in `verify_combined_cert` (`crates/zed-verify/src/cert_replay.rs`,
-  `crates/zed-verify/src/fuse_check/{audit,unique_alias}.rs`).
+  in `verify_combined_cert` (`zed/selfhost/verify/cert_replay.zed`,
+  `zed/selfhost/verify/fuse_check/{audit,unique_alias}.zed`).
 
   Formally proves with zero `sorry`, zero custom `axiom`, and 1:1
   `#guard_msgs in #print axioms` guards:
@@ -43529,13 +43529,13 @@ end ZedVerify.CombinedCertLocalRc
   in `ssa_theta_fast_loop` & `const_map_lower`.
 
   Matches:
-  - `crates/zed-codegen/src/ssa_theta_fast_loop.rs` (`scan_body_for_fast_arrays`,
+  - `zed/selfhost/codegen/ssa_theta_fast_loop.zed` (`scan_body_for_fast_arrays`,
     `record_param_aliases` on `NodeKind::ElseHandle` body vs handler/default arms)
-  - `crates/zed-opt/src/const_map_lower.rs` (`resolve_const_map_bounded`,
+  - `zed/selfhost/opt/const_map_lower.zed` (`resolve_const_map_bounded`,
     `ValueOrigin::RegionParam` on `NodeKind::ElseHandle`)
-  - `crates/zed-opt/src/const_map_key.rs` (`child_capture_regions` returning
+  - `zed/selfhost/opt/const_map_lower_key.zed` (`child_capture_regions` returning
     `param_skip = 0` for `body` and `param_skip = 1` for `arms`/`default_arm`)
-  - `crates/zed-opt/src/const_map_lower_emit.rs` (`detach_dead_const_map_captures`)
+  - `zed/selfhost/opt/const_map_lower_emit.zed` (`detach_dead_const_map_captures`)
 
   Check with:
     lake env lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify/SsaThetaElseHandleSound.lean
@@ -43624,7 +43624,7 @@ def elseParamSkip : ElseChild -> Nat
   | .defaultArm => 1
 
 /-- Origin lookup for a `RegionParam(child, paramIdx)` under `skip(1)` semantics
-    (matching `const_map_lower.rs:253-259`). -/
+    (matching `zed/selfhost/opt/const_map_lower.zed`). -/
 def resolveElseParamOrigin (inputs : List ValId) (child : ElseChild) (paramIdx : Nat) :
     Option ValId :=
   match child with
@@ -44429,7 +44429,7 @@ end ZedVerify.SsaThetaElseHandleSound
 /-
   ZedVerify.CrossProcBorrowSound — Machine-checked Lean 4 soundness proofs for
   Zed's Cross-Procedural Perceus Borrow-Parameter Elision & Callee Restitution
-  (`CrossProcBorrow`, `crates/zed-zir/src/rc_borrow/mod.rs`, `rc_restitute_plan.rs`):
+  (`CrossProcBorrow`, `zed/selfhost/zir/rc_borrow.zed`, `zed/selfhost/zir/rc_restitute_plan.zed`):
   * (a) Reference-count conservation (`evalBorrowed = evalOwned`): when callee `f`
     borrows parameter `p` (read-only, non-escaping, never stored into heap/output or
     dropped), omitting caller `inc_rc(p)` and callee `dec_rc(p)` preserves the exact
@@ -45299,8 +45299,8 @@ end ZedVerify.CrossProcBorrowSound
   Constant-Map Lowering, Tuple-Key Bailout, `MapSet` Overwrite,
   Power-of-Two `Mul -> Shl` & Remap Pruning Soundness
   Zero-trust Lean 4 proofs for ZedPL/zedc Wave 5D-20.
-  Mechanizes `crates/zed-opt/src/const_map_key.rs`, `const_map_lower.rs`,
-  `const_map_lower_emit.rs`, and `bv_peephole.rs` (`MulPow2Shl`).
+  Mechanizes `zed/selfhost/opt/const_map_lower_key.zed`, `zed/selfhost/opt/const_map_lower.zed`,
+  `zed/selfhost/opt/const_map_lower_emit.zed`, and `zed/selfhost/opt/bv_peephole.zed` (`MulPow2Shl`).
 -/
 namespace ZedVerify.ConstMapTupleKey
 
@@ -45637,14 +45637,14 @@ theorem bv64_mul_pow2_eq_shl (x : BitVec 64) (k : Nat) : x * (1#64 <<< k) = x <<
     rw [BitVec.shiftLeft_eq_mul_twoPow, BitVec.one_mul]
   rw [h1, BitVec.mul_twoPow_eq_shiftLeft]
 
-/-- Theorem 21: Unsigned 64-bit `Mul -> Shl` equivalence (`bv_peephole.rs`). -/
+/-- Theorem 21: Unsigned 64-bit `Mul -> Shl` equivalence (`zed/selfhost/opt/bv_peephole.zed`). -/
 theorem uint64_mul_pow2_eq_shl (x : UInt64) (k : Nat) :
     x * ((1 : UInt64) <<< UInt64.ofNat k) = x <<< UInt64.ofNat k := by
   apply UInt64.eq_of_toBitVec_eq
   rw [UInt64.toBitVec_mul, UInt64.toBitVec_shiftLeft, UInt64.toBitVec_shiftLeft]
   exact bv64_mul_pow2_eq_shl x.toBitVec _
 
-/-- Theorem 22: Signed 64-bit two's-complement `Mul -> Shl` equivalence (`bv_peephole.rs`). -/
+/-- Theorem 22: Signed 64-bit two's-complement `Mul -> Shl` equivalence (`zed/selfhost/opt/bv_peephole.zed`). -/
 theorem int64_mul_pow2_eq_shl (x : Int64) (k : Nat) :
     x * ((1 : Int64) <<< Int64.ofNat k) = x <<< Int64.ofNat k := by
   apply Int64.toBitVec_inj.mp
@@ -45891,7 +45891,7 @@ end ZedVerify.ConstMapTupleKey
 
 namespace ZedVerify.DeadElseCowBounds
 
-/-! ## Part 1: Negated-Inequality Guard Extraction (`bounds_elim/guards.rs`) -/
+/-! ## Part 1: Negated-Inequality Guard Extraction (`zed/selfhost/opt/bounds_elim.zed`) -/
 /-- SSA value identifier modeled as `Nat`. -/
 abbrev Var := Nat
 /-- Concrete runtime valuation mapping SSA values to integers. -/
@@ -46390,12 +46390,12 @@ end ZedVerify.DeadElseCowBounds
   Zero-trust Lean 4 (`--trust=0`) soundness proofs for ZedPL/zedc (Waves 5D-27 + 5D-34).
 
   Mechanized source modules (read-only reference):
-  * `crates/zed-codegen/src/ssa_fast_loop_opt.rs` & `ssa_fast_loop_opt_emit.rs`
+  * `zed/selfhost/codegen/ssa_fast_loop_opt.zed` & `zed/selfhost/codegen/ssa_fast_loop_opt_emit.zed`
     (`ShiftRegPlan`, `ShiftReadAction::UseCarried`, `enter_fast_header_opt`,
      `and_shift_alias_guards`)
-  * `crates/zed-codegen/src/ssa_fast_loop_2d_skew.rs` & `ssa_fast_loop_2d_skew_step.rs`
+  * `zed/selfhost/codegen/ssa_fast_loop_2d_skew.zed` & `zed/selfhost/codegen/ssa_fast_loop_2d_skew_step.zed`
     (`emit_skew_prologue`, `emit_skew_main_step`, `emit_skew_epilogue`, `can_skew_2x`)
-  * `crates/zed-codegen/src/ssa_slp/mem.rs`
+  * `zed/selfhost/codegen/ssa_slp/mem.zed`
     (`collect_cg_mem_cands` guard `reg_crypto || !shift_reads.is_empty()`)
 
   All proofs use Lean 4 core only with zero custom trust escapes.
@@ -46765,7 +46765,7 @@ info: 'ZedVerify.FastLoop2dHeaderShift.skew_2x_levenshtein_equiv' depends on axi
 
 /-! ## Section 4: `ssa_slp` Virtual-Row Exclusion Guard & Stale-Row Counterexample -/
 
-/-- Exact mirror of `ssa_slp/mem.rs:80` (`collect_cg_mem_cands` exclusion guard). -/
+/-- Exact mirror of `zed/selfhost/codegen/ssa_slp/mem.zed` (`collect_cg_mem_cands` exclusion guard). -/
 def slpMemAllowed (regCrypto : Bool) (shiftReads : List ((Nat × Int) × Int)) : Bool :=
   !regCrypto && shiftReads.isEmpty
 
@@ -46903,7 +46903,7 @@ end ZedVerify.FastLoop2dHeaderShift
 /-
   Wave 5D-32 — Zero-Trust Lean 4 (`--trust=0`) Soundness Proof:
   `inline_small` `Gamma`/`Theta` `val_map` Remapping & Prelude Fast-Math Wrapper Preservation.
-  Mechanizes `crates/zed-opt/src/inline_small.rs`, `inline_small_clone.rs`, `inline_small_theta.rs`.
+  Mechanizes `zed/selfhost/opt/inline_small.zed`.
 -/
 
 namespace ZedVerify.InlineSmallGammaFastmath
@@ -46930,7 +46930,7 @@ mutual
     deriving DecidableEq, Repr
 end
 
-/-! ### 1. Arm-Isolated `val_map` Cloning (`inline_small_clone.rs` & `inline_small_theta.rs`) -/
+/-! ### 1. Arm-Isolated `val_map` Cloning (`zed/selfhost/opt/inline_small.zed` & `zed/selfhost/opt/inline_small.zed`) -/
 mutual
   def cloneNode (n : RvsdgNode) (vm : ValMap) (next : Nat) : RvsdgNode × ValMap × Nat :=
     match n with
@@ -47311,12 +47311,12 @@ end
 #guard_msgs in
 #print axioms ZedVerify.InlineSmallGammaFastmath.clone_preserves_semantics_theta
 
-/-! ### 5. Prelude Fast-Math Wrapper & Eligibility Gate Preservation (`inline_small.rs`) -/
+/-! ### 5. Prelude Fast-Math Wrapper & Eligibility Gate Preservation (`zed/selfhost/opt/inline_small.zed`) -/
 inductive CalleeEligibility where | eligible (nodes : Nat) | recursive | impureOrSpecial | tooLarge deriving DecidableEq, Repr
-/-- Exact bitmask check from `inline_small_theta.rs:446` (`[0x3, 0x1c, 0x1e0, 0xe20]`). -/
+/-- Exact bitmask check from `zed/selfhost/opt/inline_small.zed` (`[0x3, 0x1c, 0x1e0, 0xe20]`). -/
 def isPreludeMathCore (mask : Nat) : Bool :=
   ((mask &&& 0x3) == 0x3) || ((mask &&& 0x1c) == 0x1c) || ((mask &&& 0x1e0) == 0x1e0) || ((mask &&& 0xe20) == 0xe20)
-/-- Exact prelude fast-math wrapper detector from `inline_small.rs:390-432`. -/
+/-- Exact prelude fast-math wrapper detector from `zed/selfhost/opt/inline_small.zed`. -/
 def isPreludeFastMathWrapper (oneFloatIO isMathSqrt onlyGuardPrims : Bool) (calleeMask : Nat) : Bool :=
   oneFloatIO && (isMathSqrt || (onlyGuardPrims && isPreludeMathCore calleeMask))
 def thetaNestingAllowed (thetaDepth : Nat) : Bool := decide (thetaDepth < 1)
@@ -47350,7 +47350,7 @@ theorem cryptosafe_mismatch_never_inlined (callerCs calleeCs : Bool) (elig : Cal
 /-- info: 'ZedVerify.InlineSmallGammaFastmath.cryptosafe_mismatch_never_inlined' depends on axioms: [propext] -/
 #guard_msgs in
 #print axioms ZedVerify.InlineSmallGammaFastmath.cryptosafe_mismatch_never_inlined
-/-- Theorem 9: Nested `Theta` loops (`thetaDepth ≥ 1`) are rejected (`inline_small_theta.rs:48`). -/
+/-- Theorem 9: Nested `Theta` loops (`thetaDepth ≥ 1`) are rejected (`zed/selfhost/opt/inline_small.zed`). -/
 theorem nested_theta_rejected (d : Nat) (hd : d ≥ 1) : thetaNestingAllowed d = false := by
   simp only [thetaNestingAllowed, decide_eq_false_iff_not]; omega
 /-- info: 'ZedVerify.InlineSmallGammaFastmath.nested_theta_rejected' depends on axioms: [propext, Quot.sound] -/
@@ -47426,7 +47426,7 @@ end ZedVerify.InlineSmallGammaFastmath
 /-
   Wave 5D-30 — Non-Escaping Small `ArrayMake` Scalar-Replacement (SROA) Soundness
   Zero-trust Lean 4 (`--trust=0`) formal soundness proofs mechanizing
-  `crates/zed-opt/src/small_array_sroa.rs` and `small_array_sroa/unroll.rs`:
+  `zed/selfhost/stage1_driver/ir_opt_sroa_stack_agg.zed` and `zed/selfhost/stage1_driver/ir_opt_v5_sroa_unroll_ext.zed` (historical `v0.9.0` pass; see `BOOTSTRAP.md`):
   - `ArrayMake` (`len ≤ 4`) scalar replacement into 4 register lanes (`lane0..lane3`)
   - `ArrayLen`, constant & dynamic `ArrayGet`, unique-owner `ArraySet` vs `#outOfBounds`
   - `ElseHandle` failure propagation, counted `0..k` `Theta` unrolling, `ArrayConcat` push unrolling
@@ -47529,7 +47529,7 @@ def sroaConcatPush (acc : List Int) (r : SroaLanes) : List Int :=
   | 3 => heapArrayPush (heapArrayPush (heapArrayPush acc r.lane0) r.lane1) r.lane2
   | _ => heapArrayPush (heapArrayPush (heapArrayPush (heapArrayPush acc r.lane0) r.lane1) r.lane2) r.lane3
 
-/-- Escape-fence and safety-gate preconditions mirroring `small_array_sroa.rs`. -/
+/-- Escape-fence and safety-gate preconditions mirroring `zed/selfhost/stage1_driver/ir_opt_sroa_stack_agg.zed`. -/
 structure SroaFence where
   len        : Nat
   escapes    : Bool
@@ -47903,7 +47903,7 @@ end ZedVerify.SmallArraySroaSound
   Strict-IEEE 2-Wide/4-Wide VecLoad-Seeded SLP & Contiguous f64 ElseHandle
   Vector Lowering Soundness (Wave 5D-33).
   Zero-trust Lean 4 v4.36.0 standalone proof module for ZedPL/zedc.
-  Mechanizes `crates/zed-codegen/src/ssa_slp/{else_load,mem,plan,schedule,seed}.rs`.
+  Mechanizes `zed/selfhost/codegen/ssa_slp/{mem,mem_prov,plan,plan_deps}.zed`.
 -/
 
 namespace ZedVerify.SsaSlpStrictIeeeF64
@@ -48231,12 +48231,12 @@ info: 'ZedVerify.SsaSlpStrictIeeeF64.vec_store2_unique_matches_scalar_sets' depe
 
 -- Section 4: @cryptosafe Non-Interference Guard Soundness
 
-/-- SLP candidate node kinds corresponding to `SlpCgOp` in `ssa_slp.rs`. -/
+/-- SLP candidate node kinds corresponding to `SlpCgOp` in `zed/selfhost/codegen/ssa_slp/plan.zed`. -/
 inductive SlpNodeKind where
   | vecLoad | vecStore | f64Add | f64Sub | f64Mul | f64Div | f64Sqrt | i64BitXor
   deriving DecidableEq, Repr
 
-/-- Admissibility gate matching `mem.rs:80` and `seed.rs:170` (`@cryptosafe` isolation). -/
+/-- Admissibility gate matching `zed/selfhost/codegen/ssa_slp/mem.zed` and `zed/selfhost/codegen/ssa_slp/plan.zed` (`@cryptosafe` isolation). -/
 def slpAdmit (regCrypto : Bool) (k : SlpNodeKind) : Bool :=
   if regCrypto then (match k with | .i64BitXor => true | _ => false) else true
 
@@ -48379,8 +48379,8 @@ end ZedVerify.SsaSlpStrictIeeeF64
 /-
   Wave 5D-28 — UMP-8F/8G Cross-Stage Carrier Deforestation (Law M5) &
   Push-Automaton Codec Composition (Law M6) Zero-Trust Lean 4 Soundness Proof.
-  Mechanizes `crates/zed-opt/src/carrier_fuse/*.rs`, `crates/zed-opt/src/codec_fuse/*.rs`,
-  and `crates/zed-verify/src/carrier_codec_cert*.rs`.
+  Mechanizes `zed/selfhost/opt/carrier_fuse/*.zed`, `zed/selfhost/opt/codec_fuse/*.zed`,
+  and `zed/selfhost/verify/carrier_codec_cert*.zed`.
   Verified with: `lean --trust=0 -DwarningAsError=true verify/lean/Ump8CarrierCodecFuse.lean`
 -/
 
@@ -48882,9 +48882,9 @@ end ZedVerify.Ump8CarrierCodecFuse
 
 /-
   ZedVerify.SentinelRestitutionSound — Zero-trust Lean 4 (`--trust=0`) soundness proofs
-  for Zed's explicit `@sentinel` failure-handling discipline (`crates/zed-check/src/sentinel_lint.rs`,
+  for Zed's explicit `@sentinel` failure-handling discipline (`zed/selfhost/check/sentinel_lint.zed`,
   `design/04-type-system-and-verification/03-checking-and-narrowing.md` §4) and its
-  erasure-transparent integration with `OutcomeDisjointRestitution` (`crates/zed-zir/src/rc_restitute_else.rs`):
+  erasure-transparent integration with `OutcomeDisjointRestitution` (`zed/selfhost/zir/rc_restitute_else.zed`):
   1. Carrier & refined-domain partition: `isDisjointFailureAtom` vs `leafOverlapsOk` are
      mutually exclusive; same-carrier refined domains (e.g. `int[10..=30]` vs `-1`) still
      register as overlapping.
@@ -49611,8 +49611,8 @@ end ZedVerify.SentinelRestitutionSound
 /-
   ZedVerify.StrByteCharTotalitySound — Zero-trust Lean 4 (`--trust=0`) soundness proofs
   for bounded `Utf8String.byte_at` and `Utf8String.char_at` static totality discharge
-  (`crates/zed-check/src/coll_str.rs`, `crates/zed-check/src/rel_bounds/queries.rs`,
-  `crates/zed-check/src/rel_bounds/tests.rs`):
+  (`zed/selfhost/check/coll_str.zed`, `zed/selfhost/check/rel_bounds/queries.zed`,
+  `zed/selfhost/check/rel_bounds/tests/`):
   1. First-principles UTF-8 codepoint model (`1 ≤ cp.bytes.length ≤ 4`, every byte in `0..=255`):
      - `s.charLen ≤ s.byteLen ≤ 4 * s.charLen`,
      - `s.charLen = 0 ↔ s.byteLen = 0` (`!s.isEmpty ↔ 0 < s.charLen ↔ 0 < s.byteLen`),
@@ -49624,7 +49624,7 @@ end ZedVerify.SentinelRestitutionSound
      - Non-empty & edge offsets (`0`, `byteLen - 1`, `byteLen - 2`, `charLen - 1`),
      - Sum-offset guards (`start ≥ 0 ∧ i ≥ 0 ∧ start + i < s.byteLen` and `+ 1`),
      - Constant string literal interval guard (`coll_str::idx_proved_in_bounds`).
-  3. Unified relational bounds query `provesStrCallInBounds` (mirroring `rel_bounds/queries.rs`)
+  3. Unified relational bounds query `provesStrCallInBounds` (mirroring `zed/selfhost/check/rel_bounds/queries.zed`)
      proved sound against concrete checked `byte_at`/`char_at` runtime semantics, plus
      `for i in 0..<bound` loop totality induction.
   4. Six fail-closed negative controls:
@@ -49949,7 +49949,7 @@ def provesTermInBounds (env : List StrRelFact) (m : StrMetric) (idx : SymIdx) : 
                | _ => false)
          | _ => false)
 
-/-- Mirrors `crates/zed-check/src/rel_bounds/queries.rs::proves_str_call_in_bounds`:
+/-- Mirrors `zed/selfhost/check/rel_bounds/queries.zed::proves_str_call_in_bounds`:
     - `byChar = true` (`s.char_at`): requires bounds against `charLen s` ONLY.
     - `byChar = false` (`s.byte_at`): succeeds against `byteLen s` OR `charLen s`
       (since valid UTF-8 guarantees `s.charLen ≤ s.byteLen`). -/

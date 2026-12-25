@@ -1,7 +1,7 @@
 /-
   ZedVerify.DropResidualMask — Machine-checked Lean 4 soundness proofs for
-  `direct_field_drop_mask` (`crates/zed-codegen/src/ssa_ump_reuse.rs`) and
-  flattened ownership-slot layouts (`crates/zed-zir/src/rc_dismantle_layout.rs`).
+  `direct_field_drop_mask` (`zed/selfhost/codegen/ssa_ump_reuse.zed`) and
+  flattened ownership-slot layouts (`zed/selfhost/zir/rc_dismantle_layout.zed`).
 
   Proves:
   * Exact bit-level equivalence between flattened ownership masks and direct
@@ -21,7 +21,7 @@ namespace ZedVerify.DropResidualMask
 /-- 64-bit all-ones mask matching `u64::MAX`. -/
 def U64_MAX : Nat := 2 ^ 64 - 1
 
-/-- Bitmask covering `[offset .. offset + count)` matching `bitmask_range` in `rc_dismantle_layout.rs`. -/
+/-- Bitmask covering `[offset .. offset + count)` matching `bitmask_range` in `zed/selfhost/zir/rc_dismantle_layout.zed`. -/
 def bitmaskRange (offset count : Nat) : Nat :=
   if count == 0 || offset ≥ 64 then
     0
@@ -406,7 +406,7 @@ def leadingScalarTupleLayout : AggLayout :=
       , { fieldIndex := 1, slotOffset := 0, slotCount := 1, mask := bitmaskRange 0 1 } ] }
 
 /-- Concrete witness formally ruling out the `reactor_test` `0b100 >> 1 == 0` leak bug
-    and matching all test assertions in `ssa_ump_reuse.rs::direct_field_drop_mask_maps_...`. -/
+    and matching all test assertions in `zed/selfhost/codegen/ssa_ump_reuse.zed` (`direct_field_drop_mask`). -/
 theorem reactor_test_nested_mask_sound :
     ((0b100 : Nat).testBit 1 = false) ∧
     (directFieldDropMask (some reactorTupleLayout) 0b100 = 0b10) ∧

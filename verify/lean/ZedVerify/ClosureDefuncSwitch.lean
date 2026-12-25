@@ -1,6 +1,6 @@
 /-
   ZedVerify.ClosureDefuncSwitch — Zero-Trust Lean 4 (`--trust=0`) Proofs for
-  `crates/zed-opt/src/closure_defunc/`:
+  `zed/selfhost/opt/closure_defunc/`:
   (1) Direct unboxed `FuncDef` specialization with explicit capture parameters
       preserves exact observational equivalence (`ok`, `fail` atom, `@fuel`),
   (2) Closed-set `Gamma` tag switches (`<= 4` tags) with asymmetric capture

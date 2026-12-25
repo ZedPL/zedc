@@ -1,6 +1,6 @@
 /-
   Wave 15 (#158): Demand-Driven f64 NaN-Canonicalization Sinking and DFG Elision.
-  Matches `crates/zed-codegen/src/ssa_prim_f64.rs` and boundary-only canonical NaN
+  Matches `zed/selfhost/codegen/ssa_prim_f64.zed` and boundary-only canonical NaN
   preservation invariants. Complete kernel-checked proofs.
 -/
 
@@ -39,7 +39,7 @@ inductive ZirTy where
   | union (arms : List ZirPrimTy)
   deriving Repr, DecidableEq
 
-/-- Mirrors `zir_type_is_f64_only` in `crates/zed-codegen/src/ssa_prim_f64.rs`. -/
+/-- Mirrors `zir_type_is_f64_only` in `zed/selfhost/codegen/ssa_prim_f64.zed`. -/
 def zirTypeIsF64Only : ZirTy → Bool
   | .prim .f64 => true
   | .union arms =>

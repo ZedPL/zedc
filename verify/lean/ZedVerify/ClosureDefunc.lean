@@ -1,7 +1,7 @@
 /-
   ZedVerify.ClosureDefunc — Machine-checked Lean 4 soundness proofs for
   Whole-Module RVSDG Closure Defunctionalization & Tagged-Switch
-  Devirtualization (`crates/zed-opt/src/closure_defunc/`):
+  Devirtualization (`zed/selfhost/opt/closure_defunc/`):
   * Known-closure direct devirtualization (`direct_devirt_preserves_denotation`),
   * Closed-set (`2..=4` tags) tagged-switch `Gamma` devirtualization
     (`tagged_switch_devirt_preserves_denotation`),
@@ -201,7 +201,7 @@ structure CertEntry where
   allAritiesMatch : Bool
   deriving Repr, DecidableEq
 
-/-- Abstract framed `ClosureDefuncCert` mirroring `closure_defunc/verify.rs`. -/
+/-- Abstract framed `ClosureDefuncCert` mirroring `zed/selfhost/opt/closure_defunc/plan.zed`. -/
 structure DefuncCert where
   beforeHash : Nat
   afterHash : Nat

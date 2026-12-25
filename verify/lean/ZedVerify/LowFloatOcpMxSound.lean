@@ -2,8 +2,8 @@
   ZedVerify.LowFloatOcpMxSound — Zero-trust Lean 4 (`--trust=0`) formal proofs
   for OCP Microscaling (OCP-MX v1.0) low-bit floats (`f8e4m3fn`, `f8e5m2`,
   `f6e2m3`, `f6e3m2`, `f4e2m1`, `e8m0`) and packed integers (`i<N>`, `u<N>`,
-  balanced ternary `t1_58`) mirroring `crates/zed-num/src/low_float/` and
-  `crates/zed-num/src/packed_int.rs`.
+  balanced ternary `t1_58`) mirroring `zed/selfhost/num/low_float.zed` and
+  `zed/selfhost/num/packed_int.zed`.
 -/
 
 namespace ZedVerify.LowFloatOcpMxSound

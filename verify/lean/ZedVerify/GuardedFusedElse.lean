@@ -1,7 +1,7 @@
 /-
   ZedVerify.FusedElse — Machine-checked Lean 4 soundness proofs for
-  Wave P2 guarded `FusedElse` lowering (`crates/zed-codegen/src/ssa_flat_else.rs`,
-  `ssa_flat_else_prefix.rs`) and unique `BytesBuf` push/append capacity-growth
+  Wave P2 guarded `FusedElse` lowering (`zed/selfhost/codegen/ssa_flat_else.zed`,
+  `zed/selfhost/codegen/ssa_flat_else_prefix.zed`) and unique `BytesBuf` push/append capacity-growth
   invariants:
   * Exact equivalence between `ElseHandle(ArrayGet/BytesGet/StrByteAt, #outOfBounds -> fallback)`
     and branchless/direct guarded scalar loads (`guarded_fused_else_equiv_orig`,
@@ -118,7 +118,7 @@ info: 'ZedVerify.FusedElse.guarded_fused_else_empty_buf_fallback' depends on axi
 #guard_msgs in
 #print axioms ZedVerify.FusedElse.guarded_fused_else_empty_buf_fallback
 
-/-- Guarded prefix-node eligibility flags mirroring `is_prefix_node` in `ssa_flat_else.rs`. -/
+/-- Guarded prefix-node eligibility flags mirroring `is_prefix_node` in `zed/selfhost/codegen/ssa_flat_else.zed`. -/
 structure PrefixNodeFlags where
   hasPreRc : Bool
   hasSharePromotion : Bool

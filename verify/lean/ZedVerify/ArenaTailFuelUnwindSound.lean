@@ -5,14 +5,14 @@ namespace ZedVerify.ArenaTailFuelUnwindSound
 
 Machine-checked Lean 4 (`--trust=0 -DwarningAsError=true`) formalization and soundness
 proofs mirroring:
-- `crates/zed-rt/src/region_arena.rs` (`ArenaMark`, `RegionArena`, `enter_region`,
+- `zed/selfhost/rt/region_arena.zed` (`ArenaMark`, `RegionArena`, `enter_region`,
   `alloc_raw_header`, `leave_region`, `leave_region_token`, `is_region_arena_ptr`,
   `reject_arena_rc_ptr`)
-- `crates/zed-codegen/src/ssa_ump_arena.rs` (`admit_comp`, `enter`, `pop_mark`, `leave`,
+- `zed/selfhost/codegen/ssa_ump_arena.zed` (`admit_comp`, `enter`, `pop_mark`, `leave`,
   `emit_arena_leave_all_active`)
-- `crates/zed-codegen/src/tail_return_call.rs` (self-tail jump, direct `return_call`,
+- `zed/selfhost/codegen/tail_return_call.zed` (self-tail jump, direct `return_call`,
   indirect `return_call_indirect`, and fueled tail cleanup)
-- `crates/zed-codegen/src/ssa_lower_fuel/cleanup.rs` (`@fuel` early-exhaustion cleanup)
+- `zed/selfhost/codegen/ssa_lower_fuel/cleanup.zed` (`@fuel` early-exhaustion cleanup)
 
 Proved guarantees:
 1. Mark-stack LIFO depth preservation across `enter_region`, `alloc_bump`, `leave_region`,
@@ -31,7 +31,7 @@ Proved guarantees:
 
 /-! ### 1. `RegionArena` Mark-Stack Model & LIFO Depth Preservation -/
 
-/-- Upper bound of inline fast-RC refcounts (`1 << 62`), matching `crates/zed-rt/src/rc_fast.rs`. -/
+/-- Upper bound of inline fast-RC refcounts (`1 << 62`), matching `zed/selfhost/rt/rc_fast.zed`. -/
 def fastRcCeil : Nat := 4611686018427387904
 
 /-- Non-RC refcount sentinel for `RegionArena` objects (`(1 << 62) | 0xA2E4_A2E4`). -/

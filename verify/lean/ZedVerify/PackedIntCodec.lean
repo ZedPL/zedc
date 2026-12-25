@@ -1,7 +1,7 @@
 /-
   ZedVerify.PackedInt — Machine-checked Lean 4 soundness proofs for
   Sub-Byte Integer & Balanced-Ternary `t1_58` Packed Codecs
-  (`crates/zed-num/src/packed_int/codecs.rs` &
+  (`zed/selfhost/num/packed_int_codecs.zed` &
   `zed/selfhost/num/packed_int_codecs.zed`):
   * Exact byte-ceiling formula (`packed_bytes_ceil_exact`),
   * Unsigned `u4` (2 nibbles/byte) and `u2` (4 lanes/byte) pack/unpack

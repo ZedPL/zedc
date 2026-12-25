@@ -3,13 +3,13 @@
   in `ssa_theta_fast_loop` & `const_map_lower`.
 
   Matches:
-  - `crates/zed-codegen/src/ssa_theta_fast_loop.rs` (`scan_body_for_fast_arrays`,
+  - `zed/selfhost/codegen/ssa_theta_fast_loop.zed` (`scan_body_for_fast_arrays`,
     `record_param_aliases` on `NodeKind::ElseHandle` body vs handler/default arms)
-  - `crates/zed-opt/src/const_map_lower.rs` (`resolve_const_map_bounded`,
+  - `zed/selfhost/opt/const_map_lower.zed` (`resolve_const_map_bounded`,
     `ValueOrigin::RegionParam` on `NodeKind::ElseHandle`)
-  - `crates/zed-opt/src/const_map_key.rs` (`child_capture_regions` returning
+  - `zed/selfhost/opt/const_map_lower_key.zed` (`child_capture_regions` returning
     `param_skip = 0` for `body` and `param_skip = 1` for `arms`/`default_arm`)
-  - `crates/zed-opt/src/const_map_lower_emit.rs` (`detach_dead_const_map_captures`)
+  - `zed/selfhost/opt/const_map_lower_emit.zed` (`detach_dead_const_map_captures`)
 
   Check with:
     lake env lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify/SsaThetaElseHandleSound.lean
@@ -98,7 +98,7 @@ def elseParamSkip : ElseChild -> Nat
   | .defaultArm => 1
 
 /-- Origin lookup for a `RegionParam(child, paramIdx)` under `skip(1)` semantics
-    (matching `const_map_lower.rs:253-259`). -/
+    (matching `zed/selfhost/opt/const_map_lower.zed`). -/
 def resolveElseParamOrigin (inputs : List ValId) (child : ElseChild) (paramIdx : Nat) :
     Option ValId :=
   match child with

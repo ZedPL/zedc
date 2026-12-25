@@ -1,7 +1,7 @@
 /-
   ZedVerify.MlPushdownFusion — Machine-checked Lean 4 soundness proofs for
   Zero-Alloc ML Pushdown Kernels (Commit `d9d053815`,
-  `crates/zed-opt/src/{online_reduce_fuse,quant_gemm_fuse,vmap_batch_lift}/kernel.rs`):
+  `zed/selfhost/opt/{online_reduce_fuse,quant_gemm_fuse,vmap_batch_lift}/kernel.zed`):
   * Models `online_reduce_fuse` (single-pass online Welford-style state recurrence),
     `quant_gemm_fuse` (fused on-the-fly dequantization + multiply-accumulate without
     materialized float/int tile), and `vmap_batch_lift` (loop-lifted batched pure kernel),

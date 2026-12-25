@@ -1,7 +1,7 @@
 /-
   Standalone Zero-Trust Lean 4.36.0 Proof: ZIR Record/Struct TRMC Soundness.
-  Matches `crates/zed-zir/src/reuse_loop_trmc.rs`, `reuse_loop_trmc_emit.rs`,
-  and `crates/zed-codegen/src/rt_atoms_hole.rs`.
+  Matches `zed/selfhost/zir/reuse_loop_trmc.zed`, `zed/selfhost/zir/reuse_loop_trmc_emit.zed`,
+  and `zed/selfhost/codegen/rt_atoms_hole.zed`.
   Proves destination-passing Value-Hole TRMC equivalence with direct recursive
   multi-field record/struct construction, Perceus `rc == 1` hole-slot ownership
   preservation, early-abort drop safety, and five fail-closed negative controls.
@@ -62,7 +62,7 @@ def boxAllocZeroed (h : Heap) (spec : RecSpec) : Heap × Nat :=
   }
   (h ++ [cell], h.length)
 
-/-- Models `PrimOp::WriteHoleSlot(cellAddr, holeIdx, child)` from `rt_atoms_hole.rs`:
+/-- Models `PrimOp::WriteHoleSlot(cellAddr, holeIdx, child)` from `zed/selfhost/codegen/rt_atoms_hole.zed`:
     enforces unique `rc == 1`, non-atomic RC, bounds, write-once `unitHole`, and acyclicity. -/
 def writeHoleSlot (h : Heap) (cellAddr holeIdx : Nat) (child : SlotVal) : Option Heap :=
   match h[cellAddr]? with
@@ -152,7 +152,7 @@ def dropChain (h : Heap) : Nat → Option Nat → Nat
       | some (.ptr next) => dropChain h fuel (some next)
       | _ => 0
 
-/-- Mirrors `detect_trmc_candidates` eligibility guard in `reuse_loop_trmc.rs`. -/
+/-- Mirrors `detect_trmc_candidates` eligibility guard in `zed/selfhost/zir/reuse_loop_trmc.zed`. -/
 def trmcEligible (isTotalPure isCryptosafe escapes : Bool)
     (selfCalls holeUses holeRc : Nat) : Bool :=
   isTotalPure && !isCryptosafe && !escapes &&
@@ -416,7 +416,7 @@ theorem trmc_abort_drop_safe_single (spec : RecSpec) :
     dropChain res.1 2 (some res.2) = 0 := by
   simp [boxAllocZeroed, dropChain, (zeroed_slots_layout spec).1]
 
-/-- Theorem 5: Candidate eligibility guard iff (`reuse_loop_trmc.rs`). -/
+/-- Theorem 5: Candidate eligibility guard iff (`zed/selfhost/zir/reuse_loop_trmc.zed`). -/
 theorem trmc_candidate_guard_iff (p cs esc : Bool) (sc hu rc : Nat) :
     trmcEligible p cs esc sc hu rc = true ↔
       (p = true ∧ cs = false ∧ esc = false ∧ sc = 1 ∧ hu = 1 ∧ rc = 1) := by

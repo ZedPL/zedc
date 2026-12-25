@@ -1,7 +1,7 @@
 /-
   Zero-Trust Lean 4 (`--trust=0`) Formal Proof:
   Reverse-Mode AD (`vjp`) Soundness Through Guarded `Gamma` + `ElseHandle` `ArraySet`
-  (`crates/zed-zir/src/ad_vjp/{array_ops,ctrl_flow,ctrl_pb}.rs`):
+  (`zed/selfhost/zir/ad_vjp/{array_ops,ctrl_flow,ctrl_pb}.zed`):
 
   (1) In-bounds (`0 ≤ i < xs.length`): the adjoint of `xs` zeroes slot `i` and preserves
       all `j ≠ i`, while `dv += dout[i]` (and sparse-empty `dout = []` safely yields
@@ -72,10 +72,10 @@ def evalElseHandleSet (h : OobHandler) (xs : Arr) (i : Int) (v : Int) : Arr :=
 def evalGuardedGammaSet (h : OobHandler) (xs : Arr) (i : Int) (v : Int) : Arr :=
   if inBounds xs i then evalElseHandleSet h xs i v else xs
 
-/-! ## 2. Reverse-Mode VJP Semantics (`crates/zed-zir/src/ad_vjp/array_ops.rs`) -/
+/-! ## 2. Reverse-Mode VJP Semantics (`zed/selfhost/zir/ad_vjp/array_ops.zed`) -/
 
 /-- Reverse-mode VJP of an in-bounds `ArraySet(xs, i, v)` with sparse-empty cotangent
-    guard (`emit_array_set_vjp` in `array_ops.rs`): if `dout = []`, returns `([], 0)`;
+    guard (`emit_array_set_vjp` in `zed/selfhost/zir/ad_vjp/array_ops.zed`): if `dout = []`, returns `([], 0)`;
     otherwise returns `(dout.set i 0, dout[i])`. -/
 def vjpArraySetInBounds (k : Nat) (dout : Arr) : Arr × Int :=
   if dout.isEmpty then ([], 0)

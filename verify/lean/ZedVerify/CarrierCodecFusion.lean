@@ -1,7 +1,7 @@
 /-
   ZedVerify.CarrierCodecFusion — Machine-checked Lean 4 soundness proofs for
   UMP-8 Universal Multi-Carrier Fusion (Law M5) and Multi-Stage Push-Automaton
-  Codec Composition (Law M6), mirroring `crates/zed-verify/src/carrier_codec_cert.rs`:
+  Codec Composition (Law M6), mirroring `zed/selfhost/verify/carrier_codec_cert.zed`:
   * Law M5 (`carrier_fuse`): single-pass fused consumer fold over
     `Array`/`Seq`/`Bytes`/`Utf8String`/`Stream`/`Map`/`Set` with `0` intermediate
     materialization (`law_m5_carrier_fusion_sound`, `law_m5_map_fusion_corollary`),

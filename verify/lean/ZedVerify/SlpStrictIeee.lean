@@ -5,7 +5,7 @@
   (2) Boundary-Only IEEE-754 NaN Canonicalization (`toBits`, `totalOrder`,
       `hash`, `min`/`max`) observational indistinguishability vs eager per-op
   (3) Fail-Closed `#secret`-Tainted Gather & `@cryptosafe` Rejection
-  Mirrors `crates/zed-opt/src/slp_vec/` (`analyze.rs`, `iso.rs`, `mem.rs`).
+  Mirrors `zed/selfhost/opt/slp_vec.zed` & `zed/selfhost/opt/slp_vec_analyze.zed`.
 -/
 namespace ZedVerify.SlpStrictIeee
 

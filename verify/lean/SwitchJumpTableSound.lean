@@ -4,7 +4,7 @@
   Repository: ZedPL/zedc (pure-Zed self-hosted compiler)
   Module: verify/lean/SwitchJumpTableSound.lean
   Mirrors:
-    zed/compiler/match_switch.zed
+    zed/selfhost/codegen/match_gen.zed
     zed/backend/x64_full/x64_switch_opt.zed
     zed/backend/x64/switch_lut.zed
     zed/backend/arm64/switch_lut.zed

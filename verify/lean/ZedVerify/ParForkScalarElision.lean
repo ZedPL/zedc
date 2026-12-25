@@ -1,7 +1,7 @@
 /-
   ZedVerify.ParForkScalarElision — Machine-checked Lean 4 soundness proofs for
   Wave #78 scalar non-failure check elision in inline `ParFork::All` and `DagSchedule`
-  (`crates/zed-codegen/src/par_fork/{inline,dag_inline}.rs`):
+  (`zed/selfhost/codegen/par_fork/{inline,dag_inline}.zed`):
   * `isProvablyNonFailure` holds iff an `SsaVal` is `UnboxedI64`, `UnboxedF64`,
     `UnboxedBool`, or `UnboxedUnit`,
   * Boxing any `isProvablyNonFailure` value produces a runtime tag (`tagInt`, `tagFloat`,

@@ -1,7 +1,7 @@
 /-
   ZedVerify.OutcomeDisjointRestitutionV2 — Zero-trust Lean 4 (`--trust=0`) soundness proofs for
   multi-arm and nested `ElseHandle` Outcome-Disjoint Restitution in ZedPL Perceus RC
-  (`crates/zed-zir/src/rc_restitute_else.rs`, `rc_restitute_plan.rs`, `rc_verify_restitute.rs`):
+  (`zed/selfhost/zir/rc_restitute_else.zed`, `zed/selfhost/zir/rc_restitute_plan.zed`, `zed/selfhost/zir/rc_verify_restitute.zed`):
   1. `restitute_success_preserves_unique_rc1` & `restitute_err_restores_exact_heap_and_live_handle`
   2. `evalElseMulti_restitute_equiv_dup_ref` & `nested_else_chain_zero_leak`
   3. Negative controls: `neg_ctrl_mutating_before_oob_corrupts_restituted_xs` &

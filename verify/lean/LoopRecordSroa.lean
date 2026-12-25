@@ -1,7 +1,7 @@
 /-
   ZedVerify.LoopRecordSroa — Machine-checked Lean 4 soundness proofs for
   P1 UMP-3A Loop-Carried Record SROA (Commit `286bda3da`,
-  `crates/zed-opt/src/interproc_sroa/{loop_sroa,gamma_sroa,record_emit,theta_inline}.rs`):
+  `zed/selfhost/opt/interproc_sroa/{analyze,rewrite,pass,multiret}.zed`):
   * Models loop-carried unescaped record `Theta` headers, `NonEscapeCert`,
     field-wise scalar `Phi` unpacking, and scalarized `GetField`/`SetField` execution,
   * Proves semantic bisimulation between heap-allocated record `Theta` loops and

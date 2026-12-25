@@ -1,13 +1,13 @@
 /-
   Wave 16 (#181): Cross-Representation `RcOp::TryReuse` Soundness Guard.
-  Matches `crates/zed-codegen/src/proof_opts.rs` (`ValRepr` + `reuse_from` invalidation).
+  Matches `zed/selfhost/codegen/proof_opts.zed` (`ValRepr` + `reuse_from` invalidation).
   Proves `TryReuse` is sound iff source and destination share identical heap `ValRepr`
   AND identical niche sentinel, preventing P0 cross-repr UAF / mis-tag.
 -/
 
 namespace ZedVerify.CrossReprTryReuseSound
 
-/-- Mirrors `ValRepr` in `crates/zed-codegen/src/proof_opts.rs`. -/
+/-- Mirrors `ValRepr` in `zed/selfhost/codegen/proof_opts.zed`. -/
 inductive ValRepr where
   | boxedWord
   | nichedPtr (sentinel : Nat)
@@ -23,7 +23,7 @@ def isHeapPtrRepr : ValRepr → Bool
   | .nichedPtr _ => true
   | _ => false
 
-/-- Mirrors the `#181` guard in `analyze_module_opts` (`crates/zed-codegen/src/proof_opts.rs`). -/
+/-- Mirrors the `#181` guard in `analyze_module_opts` (`zed/selfhost/codegen/proof_opts.zed`). -/
 def tryReuseAllowed (src dst : ValRepr) : Bool :=
   isHeapPtrRepr src && decide (src = dst)
 
@@ -46,7 +46,7 @@ inductive ReusePlan where
   | decRcAndAlloc
   deriving Repr, DecidableEq
 
-/-- Mirrors `proof_opts.rs`: invalid cross-repr reuse clears `reuse_from` so `dec_rc(from)` runs. -/
+/-- Mirrors `zed/selfhost/codegen/proof_opts.zed`: invalid cross-repr reuse clears `reuse_from` so `dec_rc(from)` runs. -/
 def planTryReuse (src dst : ValRepr) : ReusePlan :=
   if tryReuseAllowed src dst then .reuseInPlace src else .decRcAndAlloc
 

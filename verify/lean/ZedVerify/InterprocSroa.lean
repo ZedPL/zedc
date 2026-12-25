@@ -1,7 +1,7 @@
 /-
   ZedVerify.InterprocSroa — Machine-checked Lean 4 soundness proofs for UMP-3A
-  Inter-Procedural SROA (`crates/zed-opt/src/interproc_sroa/` and
-  `crates/zed-verify/src/interproc_sroa_check.rs`):
+  Inter-Procedural SROA (`zed/selfhost/opt/interproc_sroa/` and
+  `zed/selfhost/verify/interproc_sroa_check.zed`):
   * Aggregate shape validity (`1..=16` fields/elements, `1..=8` sorted map keys,
     parameter-only map SROA),
   * Callee eligibility & isolation (`@cryptosafe`, `@fuel`, `@export("c")`,
@@ -60,7 +60,7 @@ def SroaAggShape.isValid (s : SroaAggShape) (isReturn : Bool) : Bool :=
       !isReturn && !ks.isEmpty && decide (ks.length ≤ MAX_INTERPROC_SROA_MAP_KEYS)
         && strictlySortedInt ks
 
-/-- Callee isolation & visibility attributes checked by `interproc_sroa_check.rs`. -/
+/-- Callee isolation & visibility attributes checked by `zed/selfhost/verify/interproc_sroa_check.zed`. -/
 structure CalleeAttrs where
   isExported : Bool
   isEntry : Bool
@@ -71,7 +71,7 @@ structure CalleeAttrs where
   allCallsDirect : Bool
   deriving Repr, DecidableEq
 
-/-- Closed-world callee eligibility mirroring `interproc_sroa_check.rs`. -/
+/-- Closed-world callee eligibility mirroring `zed/selfhost/verify/interproc_sroa_check.zed`. -/
 def calleeEligible (closedWorld hasEntry : Bool) (a : CalleeAttrs) : Bool :=
   !a.isExported && !a.isEntry && !a.isCryptosafe && !a.isMemoized && !a.hasFuel
     && a.allCallsDirect && (a.isPrivate || (closedWorld && hasEntry))

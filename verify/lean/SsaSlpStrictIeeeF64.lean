@@ -2,7 +2,7 @@
   Strict-IEEE 2-Wide/4-Wide VecLoad-Seeded SLP & Contiguous f64 ElseHandle
   Vector Lowering Soundness (Wave 5D-33).
   Zero-trust Lean 4 v4.36.0 standalone proof module for ZedPL/zedc.
-  Mechanizes `crates/zed-codegen/src/ssa_slp/{else_load,mem,plan,schedule,seed}.rs`.
+  Mechanizes `zed/selfhost/codegen/ssa_slp/{mem,mem_prov,plan,plan_deps}.zed`.
 -/
 
 namespace ZedVerify.SsaSlpStrictIeeeF64
@@ -318,12 +318,12 @@ info: 'ZedVerify.SsaSlpStrictIeeeF64.vec_store2_unique_matches_scalar_sets' depe
 
 -- Section 4: @cryptosafe Non-Interference Guard Soundness
 
-/-- SLP candidate node kinds corresponding to `SlpCgOp` in `ssa_slp.rs`. -/
+/-- SLP candidate node kinds corresponding to `SlpCgOp` in `zed/selfhost/codegen/ssa_slp/plan.zed`. -/
 inductive SlpNodeKind where
   | vecLoad | vecStore | f64Add | f64Sub | f64Mul | f64Div | f64Sqrt | i64BitXor
   deriving DecidableEq, Repr
 
-/-- Admissibility gate matching `mem.rs:80` and `seed.rs:170` (`@cryptosafe` isolation). -/
+/-- Admissibility gate matching `zed/selfhost/codegen/ssa_slp/mem.zed` and `zed/selfhost/codegen/ssa_slp/plan.zed` (`@cryptosafe` isolation). -/
 def slpAdmit (regCrypto : Bool) (k : SlpNodeKind) : Bool :=
   if regCrypto then (match k with | .i64BitXor => true | _ => false) else true
 

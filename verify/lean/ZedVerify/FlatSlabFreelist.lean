@@ -1,6 +1,6 @@
 /-
   ZedVerify.FlatSlabFreelist — Machine-checked Lean 4 (`--trust=0`) soundness proofs
-  for `crates/zed-rt/src/flat_slab.rs` and `crates/zed-rt/src/heap_unique_drop.rs`:
+  for `zed/selfhost/rt/flat_slab.zed` and `zed/selfhost/rt/heap_unique_drop.zed`:
 
   1. Exact-capacity bucketing (`1 <= cap <= 64`, `HEADER_SIZE = 24`, 8-byte slots)
      is injective, agrees between `bucketForCap` and `bucketForSize`, rejects
@@ -21,7 +21,7 @@
 
 namespace ZedVerify.FlatSlabFreelist
 
-/-! ## Constants mirroring `crates/zed-rt/src/flat_slab.rs`, `heap_raw.rs`, `rc_fast.rs` -/
+/-! ## Constants mirroring `zed/selfhost/rt/flat_slab.zed`, `zed/selfhost/rt/heap_raw.zed`, `zed/selfhost/rt/rc_fast.zed` -/
 
 /-- Fixed 24-byte `RcHeader` size (`8 + 1 + 1 + 2 + 4 + 4 + 4 = 24`). -/
 def HEADER_SIZE : Nat := 24
@@ -41,7 +41,7 @@ def BUCKET_POOL_LIMIT : Nat := 64
 /-- Flag bit set in `RcHeader.flags` while a dead block sits inside `FlatSlab`. -/
 def DEAD_SLAB_FLAG : Nat := 0x2000
 
-/-- Object tag discriminant matching `crates/zed-rt/src/heap.rs::ObjTag`. -/
+/-- Object tag discriminant matching `zed/selfhost/rt/heap.zed::ObjTag`. -/
 inductive ObjTag where
   | flatI64
   | flatF64
@@ -221,7 +221,7 @@ info: 'ZedVerify.FlatSlabFreelist.recycled_block_never_undersized' depends on ax
 
 /-! ## Part 2: 24-Byte `RcHeader` Full Reinitialization Across Reuse -/
 
-/-- Exact 24-byte C-ABI `RcHeader` model matching `crates/zed-rt/src/heap.rs::RcHeader`. -/
+/-- Exact 24-byte C-ABI `RcHeader` model matching `zed/selfhost/rt/heap.zed::RcHeader`. -/
 structure RcHeader where
   refcount : Nat    -- 8 bytes (offset 0..8)
   tag      : ObjTag -- 1 byte  (offset 8..9)
@@ -251,7 +251,7 @@ def markDeadInSlab (old : RcHeader) (taggedNextLink : Nat) : RcHeader :=
     refcount := taggedNextLink
     flags := old.flags ||| DEAD_SLAB_FLAG }
 
-/-- Full 24-byte `RcHeader` overwrite (`ptr.as_ptr().write(hdr)` in `heap.rs::alloc_raw`). -/
+/-- Full 24-byte `RcHeader` overwrite (`ptr.as_ptr().write(hdr)` in `zed/selfhost/rt/heap.zed` (`alloc_raw`)). -/
 def reinitHeader (_old : RcHeader) (tag : ObjTag) (len cap : Nat) : RcHeader :=
   { refcount := 1
     tag := tag
@@ -423,7 +423,7 @@ def initPoolHeap (limit : Option Nat) : PoolHeapState :=
     totalDeallocs := 0
     nextId := 1 }
 
-/-- Budget check executed BEFORE popping from `FlatSlab` (`heap.rs::alloc_raw`). -/
+/-- Budget check executed BEFORE popping from `FlatSlab` (`zed/selfhost/rt/heap.zed` (`alloc_raw`)). -/
 def budgetAllows (st : PoolHeapState) (bytes : Nat) : Bool :=
   match st.maxLiveBytes with
   | none => true
@@ -743,7 +743,7 @@ info: 'ZedVerify.FlatSlabFreelist.neg_pop_before_budget_leaks_pooled_block' depe
 
 /-! ## Part 4: `ZED_RT_ASSERT_UNIQUE=1` Poisoned-Heap UAF/Double-Free Detection -/
 
-/-- Runtime error outcomes for `drop_unique_inner` (`crates/zed-rt/src/heap_unique_drop.rs`). -/
+/-- Runtime error outcomes for `drop_unique_inner` (`zed/selfhost/rt/heap_unique_drop.zed`). -/
 inductive UniqueDropErr where
   | deadSlabUaf
   | poisonedRcNotOne
@@ -774,7 +774,7 @@ inductive UniqueDropResult where
   | err (e : UniqueDropErr) (st : UniqueDropHeap)
   deriving DecidableEq, Repr
 
-/-- Faithful model of `RtHeap::drop_unique_inner` (`crates/zed-rt/src/heap_unique_drop.rs:95-136`):
+/-- Faithful model of `RtHeap::drop_unique_inner` (`zed/selfhost/rt/heap_unique_drop.zed`):
     1. Rejects any block with `DEAD_SLAB_FLAG` set (double-free / UAF) fail-closed.
     2. When `assertUniquePoison = true` (`ZED_RT_ASSERT_UNIQUE=1`), audits `hdr.refcount == 1`
        and fails closed before freeing if `rc != 1` (shared, dead, immortal, or atomic).

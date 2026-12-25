@@ -6,7 +6,7 @@
   Repository: ZedPL/zedc (pure-Zed self-hosted compiler)
   Module: verify/lean/UnionAliasNarrowSound.lean
   Mirrors:
-    - zed/compiler/check.zed
+    - zed/selfhost/check/narrow_union.zed
         (`CheckEnv`, `env_bind_var`, `env_bind_alias`, `env_bind_field`,
          `narrow_var_and_preimage`, `narrow_target`, `narrow_env`, `elab_leaf`)
     - zed/selfhost/check/erased/arrow.zed (`resolve_fn_type_aliases`)
@@ -1196,7 +1196,7 @@ inductive VarTy where
   | record : VarTy
   deriving DecidableEq, Repr
 
-/-- Versioned variable entry mirroring `zed/compiler/check.zed` (`ty`, `ver`, `origSym`, `origVer`). -/
+/-- Versioned variable entry mirroring `zed/selfhost/check/narrow_union.zed` (`ty`, `ver`, `origSym`, `origVer`). -/
 structure VarEntry where
   ty      : VarTy
   ver     : Nat

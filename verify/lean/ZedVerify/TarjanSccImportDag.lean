@@ -1,8 +1,8 @@
 /-
   ZedVerify.TarjanSccImportDag — Zero-trust Lean 4 (`--trust=0`) formal proofs for
   Tarjan SCC condensation DAG acyclicity, shortest-cycle import witness soundness,
-  and deterministic topological compile-order invariance (`crates/zed-ds/src/scc.rs`,
-  `crates/zed-ds/src/graph.rs`, `crates/zed-resolve/src/cycles.rs`).
+  and deterministic topological compile-order invariance (`zed/selfhost/ds/scc.zed`,
+  `zed/selfhost/ds/graph.zed`, `zed/selfhost/resolve/cycles.zed`).
   All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).
 -/
 

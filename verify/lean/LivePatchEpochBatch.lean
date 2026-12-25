@@ -1,7 +1,7 @@
 /-
   ZedVerify.LivePatchEpochBatch — Machine-checked Lean 4 soundness proofs for
   `LivePatchEngine` Epoch-Safe Shared Batch Promotion (Commit `71dd86ad8`,
-  `crates/zed-driver/src/live_eval/table/{mod,promote,shared_batch}.rs`):
+  `zed/selfhost/driver/live_eval/table.zed`, `zed/selfhost/driver/live_eval/table/promote.zed`, `zed/selfhost/driver/live_eval_shared_batch.zed`):
   * Models `LivePatchEngine` version epochs, active reader snapshots, immutable
     shared-batch storage (zero-`Arc` shared-batch promotion), and deferred reclamation,
   * Proves strict epoch monotonicity across single and `N` promotions,

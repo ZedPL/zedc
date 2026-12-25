@@ -1,7 +1,7 @@
 /-
   Wave 16 (#180): Interval-Driven Bitvector Peephole Strength Reductions,
   Dead-Mask Elision, Shift Combining, Static Zero-Mask, and `@cryptosafe` Guard.
-  Matches `crates/zed-opt/src/int_interval_prop.rs` and `crates/zed-opt/src/bv_peephole.rs`.
+  Matches `zed/selfhost/opt/int_interval_prop.zed` and `zed/selfhost/opt/bv_peephole.zed`.
 -/
 
 namespace ZedVerify.BvPeepholeSound
@@ -97,7 +97,7 @@ theorem bitand_zero_static_sound (x mask k : Nat)
     have hxb : x.testBit i = false := Nat.testBit_lt_two_pow hxlt
     rw [hxb, Bool.false_and]
 
-/-- Mirrors `@cryptosafe` peephole guard in `crates/zed-opt/src/int_interval_prop.rs`. -/
+/-- Mirrors `@cryptosafe` peephole guard in `zed/selfhost/opt/int_interval_prop.zed`. -/
 def peepholeAllowed (isCryptosafe : Bool) : Bool := !isCryptosafe
 
 /-- `@cryptosafe` functions never allow interval-driven bitvector peepholes. -/

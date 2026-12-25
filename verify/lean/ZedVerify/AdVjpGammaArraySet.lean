@@ -1,7 +1,7 @@
 /-
   ZedVerify.AdVjpGammaArraySet — Zero-trust Lean 4 (`--trust=0`) soundness proofs for
   reverse-mode AD (`vjp`) through `Gamma` conditionals and `ArraySet` + `else #outOfBounds`
-  fallback in ZedPL (`crates/zed-zir/src/ad_vjp/{array_ops,ctrl_flow,ctrl_pb}.rs`):
+  fallback in ZedPL (`zed/selfhost/zir/ad_vjp/{array_ops,ctrl_flow,ctrl_pb}.zed`):
   * Exact integer-ring vector state `Vec := List Int` (exact linear-map directional
     derivative model without floating-point rounding noise),
   * `arraySetWithFallback xs idx val fallback`, `vjpGamma cond brTrue brFalse dOut`

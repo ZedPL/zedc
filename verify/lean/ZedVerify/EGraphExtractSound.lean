@@ -5,7 +5,7 @@
       Exact Semantic Preservation, and Cost Optimality (`cost(extracted) <= cost(orig)`)
   (3) Certificate Replay Soundness & Fail-Closed Rejection of Unproved Rules,
       Mismatched Rules, Cyclic Step Witnesses, and Cyclic Term Arenas
-  Mirrors `crates/zed-opt/src/egraph/` and `crates/zed-verify/src/egraph_verify/`.
+  Mirrors `zed/selfhost/opt/egraph/` and `zed/selfhost/verify/egraph_verify/`.
 -/
 namespace ZedVerify.EGraphExtractSound
 

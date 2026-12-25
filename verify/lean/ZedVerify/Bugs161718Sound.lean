@@ -1,20 +1,20 @@
 /-
   Zero-Trust Lean 4 (`--trust=0`) Formal Proofs for Bugs #16, #17, and #18:
-  (1) Bug #16 (`SubdagSubstTransitiveLiveSound`, `crates/zed-opt/src/egraph/zir_bridge/subdag_lower.rs`):
+  (1) Bug #16 (`SubdagSubstTransitiveLiveSound`, `zed/selfhost/opt/egraph/zir_bridge/subdag.zed`):
       Bounded transitive substitution chain resolution (`resolveSubst`) preserves
       liveness of transitively substituted definers without divergence on cycles,
       and complete child-region traversal covers all 7 region-carrying RVSDG node
       kinds (`Gamma`, `Theta`, `Lambda`, `ElseHandle`, `ParBool`, `ParFork`,
       `DagSchedule`), with decidable counterexamples for 1-hop lookup and omitted
       `ParFork`/`DagSchedule`.
-  (2) Bug #17 (`StreamBridgeAccDomainSound`, `crates/zed-opt/src/stream_bridge/lower.rs`):
+  (2) Bug #17 (`StreamBridgeAccDomainSound`, `zed/selfhost/opt/stream_bridge_lower.zed`):
       Seeding fused `Theta` accumulator facts from the widened loop-carried
       `acc_params` invariant is inductive for all `n : Nat` iterations, preserving
       exact constant-folding semantics, with a decidable counterexample showing
       singleton `init_acc` (`[0..=0]`) mis-constant-folds `foldN 0 (a + 2*i + 1) n`
       away from `n^2`.
-  (3) Bug #18 (`DiscardReindexCarrierSound`, `crates/zed-opt/src/laws/group_d2.rs`,
-      `group_a2.rs`, `crates/zed-verify/src/law_replay/group_a2.rs`):
+  (3) Bug #18 (`DiscardReindexCarrierSound`, `zed/selfhost/opt/laws/group_d2.zed`,
+      `zed/selfhost/opt/laws/group_a2.zed`, `zed/selfhost/verify/law_replay/group_a2.zed`):
       `discardCarrier Range = Map` and `discardCarrier Array = Map` preserve Law 5
       (`DiscardReindexCommutation`) value and runtime carrier-tag soundness, with
       decidable `#typeMismatch` counterexamples when copying `Range` or `Array`

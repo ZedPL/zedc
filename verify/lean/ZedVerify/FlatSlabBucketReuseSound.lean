@@ -4,12 +4,12 @@
   Zero-Leak Reclamation on Drop.
 
   Mirrors:
-  - `crates/zed-rt/src/flat_slab.rs` (`FLAT_SLAB_MAX_CAP`, `BUCKET_COUNT`,
+  - `zed/selfhost/rt/flat_slab.zed` (`FLAT_SLAB_MAX_CAP`, `BUCKET_COUNT`,
     `BUCKET_POOL_LIMIT`, `bucket_for_cap`, `bucket_for_size`, `try_recycle_flat_cap`,
     `try_recycle`, `pop_recycled`, `drain_dealloc`)
-  - `crates/zed-rt/src/rc_fast.rs` (`DEAD_SLAB_FLAG`, `DEAD_SLAB_LINK_BIT`,
+  - `zed/selfhost/rt/rc_fast.zed` (`DEAD_SLAB_FLAG`, `DEAD_SLAB_LINK_BIT`,
     `DEAD_SLAB_NONE_RAW`, `slab_push_dead`, `slab_pop_dead`)
-  - `crates/zed-rt/src/heap.rs` (`alloc_raw`, `max_live_bytes` budget check before
+  - `zed/selfhost/rt/heap.zed` (`alloc_raw`, `max_live_bytes` budget check before
     `pop_recycled`, full `RcHeader` overwrite, `drain_freelists`)
 -/
 
@@ -17,7 +17,7 @@ namespace ZedVerify.FlatSlabBucketReuseSound
 
 /-! ## Section 1: Exact-Capacity Bucket Indexing & Bijection -/
 
-/-- `RcHeader` byte size (`HEADER_SIZE = 24` in `crates/zed-rt/src/heap_raw.rs`). -/
+/-- `RcHeader` byte size (`HEADER_SIZE = 24` in `zed/selfhost/rt/heap_raw.zed`). -/
 def headerSize : Nat := 24
 
 /-- Element stride in bytes (`size_of::<u64>() = 8`). -/
@@ -52,7 +52,7 @@ def bucketForSize (bytes : Nat) : Option Nat :=
       let bucket := delta / 8
       if bucket < bucketCount then some bucket else none
 
-/-- Exact 64-bit wrapping `bucket_for_size` mirroring `flat_slab.rs:50-61` bit-for-bit. -/
+/-- Exact 64-bit wrapping `bucket_for_size` mirroring `zed/selfhost/rt/flat_slab.zed` bit-for-bit. -/
 def bucketForSize64 (bytes : UInt64) : Option Nat :=
   let delta : UInt64 := bytes - UInt64.ofNat (headerSize + wordSize)
   if (delta &&& 7) != 0 then
@@ -148,7 +148,7 @@ theorem bucketForSize_injective (s1 s2 b : Nat)
   have ⟨_, hs2⟩ := bucketForSize_bijection_right s2 b h2
   rw [hs1, hs2]
 
-/-- Bit-exact equivalence between 64-bit wrapping `bucket_for_size` (`flat_slab.rs:50-61`) and `Nat` `bucketForSize`.
+/-- Bit-exact equivalence between 64-bit wrapping `bucket_for_size` (`zed/selfhost/rt/flat_slab.zed`) and `Nat` `bucketForSize`.
     In particular, underflow wraparound when `bytes < 32` never produces a false-positive bucket `< 64`. -/
 theorem bucketForSize64_eq_bucketForSize (bytes : UInt64) :
     bucketForSize64 bytes = bucketForSize bytes.toNat := by
@@ -228,16 +228,16 @@ theorem tryRecycleFlatCap_bucket_iff (cap : UInt32) :
 
 /-! ## Section 2: Bit-62 Tagged Intrusive Freelist & Header Re-Initialization -/
 
-/-- Flag bit set in `RcHeader::flags` while a dead node resides in `FlatSlab` (`rc_fast.rs:15`). -/
+/-- Flag bit set in `RcHeader::flags` while a dead node resides in `FlatSlab` (`zed/selfhost/rt/rc_fast.zed`). -/
 def deadSlabFlag : UInt16 := 0x2000
 
-/-- Bit-62 intrusive freelist link tag (`DEAD_SLAB_LINK_BIT = 1 << 62`, `rc_fast.rs:18`). -/
+/-- Bit-62 intrusive freelist link tag (`DEAD_SLAB_LINK_BIT = 1 << 62`, `zed/selfhost/rt/rc_fast.zed`). -/
 def deadSlabLinkBit : UInt64 := (1 : UInt64) <<< 62
 
-/-- Sentinel encoded at offset 0 of the tail node (`DEAD_SLAB_NONE_RAW = (1 << 62) | 4`, `rc_fast.rs:20`). -/
+/-- Sentinel encoded at offset 0 of the tail node (`DEAD_SLAB_NONE_RAW = (1 << 62) | 4`, `zed/selfhost/rt/rc_fast.zed`). -/
 def deadSlabNoneRaw : UInt64 := deadSlabLinkBit ||| 4
 
-/-- Fast-path RC ceiling (`FAST_RC_CEIL = 1 << 62`, `rc_fast.rs:138,182`). -/
+/-- Fast-path RC ceiling (`FAST_RC_CEIL = 1 << 62`, `zed/selfhost/rt/rc_fast.zed`). -/
 def fastRcCeil : UInt64 := (1 : UInt64) <<< 62
 
 /-- Canonical 8-byte aligned non-null heap pointer with bit 62 clear. -/
@@ -620,7 +620,7 @@ structure HeapState where
 def HeapInv (h : HeapState) : Prop :=
   h.slab.wf ∧ h.osAllocated = h.liveObjects + h.slab.pooledCount
 
-/-- Budget check mirroring `RtHeap::alloc_raw` (`heap.rs:408-412`): executed BEFORE `pop_recycled`. -/
+/-- Budget check mirroring `RtHeap::alloc_raw` (`zed/selfhost/rt/heap.zed`): executed BEFORE `pop_recycled`. -/
 def budgetAllows (maxLiveBytes : Option Nat) (liveBytes size : Nat) : Bool :=
   match maxLiveBytes with
   | none => true
@@ -845,7 +845,7 @@ theorem neg_bucket64_rejects_underflow :
   decide
 
 /-- Negative control: tight 48-byte budget with 1 live 48-byte object and 1 pooled 48-byte node
-    rejects a second 48-byte allocation (mirroring `flat_slab.rs:274-285`). -/
+    rejects a second 48-byte allocation (mirroring `zed/selfhost/rt/flat_slab.zed`). -/
 theorem neg_oom_rejects_even_with_pooled_node :
     let pooledSlab := emptySlab.setBucket 2 [0x1000]
     let tightHeap : HeapState :=

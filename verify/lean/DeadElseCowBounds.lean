@@ -6,7 +6,7 @@
 
 namespace ZedVerify.DeadElseCowBounds
 
-/-! ## Part 1: Negated-Inequality Guard Extraction (`bounds_elim/guards.rs`) -/
+/-! ## Part 1: Negated-Inequality Guard Extraction (`zed/selfhost/opt/bounds_elim.zed`) -/
 /-- SSA value identifier modeled as `Nat`. -/
 abbrev Var := Nat
 /-- Concrete runtime valuation mapping SSA values to integers. -/

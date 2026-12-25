@@ -610,7 +610,7 @@ structure BasicBlock where
   term   : Term
   deriving DecidableEq, Repr
 
-/-- A Low-ZIR function mirroring `IrFunc` in `zed/selfhost/stage1_driver/ir.zed`. -/
+/-- A Low-ZIR function mirroring `IrFunc` in `zed/backend/x64_full/ir.zed`. -/
 structure IrFunc where
   id         : FuncId
   paramReg   : Reg

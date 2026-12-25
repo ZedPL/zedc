@@ -1,7 +1,7 @@
 /-
   Wave 15 (#159): Loop Bounds-Check & #outOfBounds ElseHandle Elimination
   across Form-2 and Form-3 Loops.
-  Matches `crates/zed-opt/src/bounds_elim.rs`. Complete kernel-checked proofs.
+  Matches `zed/selfhost/opt/bounds_elim.zed`. Complete kernel-checked proofs.
 -/
 
 namespace ZedVerify.LoopBoundsElimForm23Sound

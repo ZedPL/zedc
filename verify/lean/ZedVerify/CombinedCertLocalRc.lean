@@ -1,7 +1,7 @@
 /-
   Zero-Trust Lean 4 Proof of Per-Touched-Function Local RC Audit Soundness
-  in `verify_combined_cert` (`crates/zed-verify/src/cert_replay.rs`,
-  `crates/zed-verify/src/fuse_check/{audit,unique_alias}.rs`).
+  in `verify_combined_cert` (`zed/selfhost/verify/cert_replay.zed`,
+  `zed/selfhost/verify/fuse_check/{audit,unique_alias}.zed`).
 
   Formally proves with zero `sorry`, zero custom `axiom`, and 1:1
   `#guard_msgs in #print axioms` guards:

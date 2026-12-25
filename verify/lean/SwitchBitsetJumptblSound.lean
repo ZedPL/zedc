@@ -6,11 +6,11 @@
   Module: verify/lean/SwitchBitsetJumptblSound.lean
 
   Mirrors:
-    - `zed/compiler/interval_set/plan.zed` (`isp_build_bitmask64`, `is_eval_bitmask64_o1`,
+    - `zed/selfhost/codegen/match_gen/interval_set.zed` (`isp_build_bitmask64`, `is_eval_bitmask64_o1`,
       `isp_build_bsearch_flat`)
     - `zed/backend/x64/interval_set.zed` (`x64_emit_is_bitmask64_fn`, `x64i_tag_guard`,
       `x64i_epilogue`)
-    - `zed/compiler/match_switch.zed` (`ms_plan_switch`, `ms_eval_jt_o1`,
+    - `zed/selfhost/codegen/match_gen.zed` (`ms_plan_switch`, `ms_eval_jt_o1`,
       `ms_eval_bsearch_ologk`)
     - `zed/backend/x64/switch_lut.zed` (`x64_emit_rodata_lut_fn`, `x64_emit_jump_table_fn`,
       `x64_emit_bsearch_fn`)
@@ -339,7 +339,7 @@ theorem evalBitset64_split_reassemble (kMin m x : Word64) :
       evalBitset64 kMin m x := by
   rw [reassemble_splitMask64]
 
-/-! ### Closed-Interval List Bitset Collapse (`zed/compiler/interval_set/plan.zed`) -/
+/-! ### Closed-Interval List Bitset Collapse (`zed/selfhost/codegen/match_gen/interval_set.zed`) -/
 
 /-- Closed integer interval `[lo, hi]` (`lo ≤ x ≤ hi`). -/
 structure Interval where

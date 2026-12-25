@@ -2,15 +2,15 @@
   ZedVerify.UmpWave3Soundness — Machine-checked Lean 4 (`--trust=0`) soundness proofs
   for the Wave 3 UMP/RC P0 compiler & runtime invariants:
   1. `!value_may_be_atom` necessity and sufficiency for borrowed-read
-     `StaticCard::Unique` preservation (`memory_plan_classify.rs`, `prim_meta.rs`,
-     `unique_alias.rs`),
+     `StaticCard::Unique` preservation (`zed/selfhost/zir/memory_plan_classify.zed`, `zed/selfhost/zir/prim_meta.zed`,
+     `zed/selfhost/verify/fuse_check/unique_alias.zed`),
   2. `DEAD_SLAB_FLAG` (`0x2000`) + bit-62 tagged intrusive freelist double-free / UAF
-     detection and inline RC ceiling (`1 << 62`) soundness (`rc_fast.rs`,
-     `region_arena.rs`, `ssa_flat_mut.rs`),
+     detection and inline RC ceiling (`1 << 62`) soundness (`zed/selfhost/rt/rc_fast.zed`,
+     `zed/selfhost/rt/region_arena.zed`, `zed/selfhost/codegen/ssa_flat_mut.zed`),
   3. `RegionArena` `reg_results` escape rejection soundness in `admit_comp`
-     (`ssa_ump_arena.rs`),
+     (`zed/selfhost/codegen/ssa_ump_arena.zed`),
   4. `apply_alias_facts` `Unique` sanitization and conflicting-use downgrade soundness
-     (`rc_alias.rs`, `unique_alias.rs`, `ump_rc_spec_pass.rs`).
+     (`zed/selfhost/zir/rc_alias.zed`, `zed/selfhost/verify/fuse_check/unique_alias.zed`, `zed/selfhost/driver/middle_end/ump_rc_spec_pass.zed`).
 
   All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`), with zero
   `sorry`, `admit`, `axiom`, `unsafe`, `@[implemented_by]`, `@[extern]`, `partial`,
@@ -100,7 +100,7 @@ mutual
     | rv, t :: rest => valMatchesTy rv t ∨ valMatchesAny rv rest
 end
 
-/-- Borrowed-read primitive operations classified in `memory_plan_classify.rs`. -/
+/-- Borrowed-read primitive operations classified in `zed/selfhost/zir/memory_plan_classify.zed`. -/
 inductive BorrowPrimOp where
   | eq | ne | atomIs | isAnyAtom | atomTag
   | recordGet | arrayLen | arrayGet | tupleGet
@@ -317,10 +317,10 @@ info: 'ZedVerify.UmpWave3Soundness.inputsCannotPropagateRcAtom_sound' depends on
 
 /-! ### 2. `DEAD_SLAB_FLAG` + Bit-62 Tagged Freelist Double-Free Detection Soundness -/
 
-/-- Flag bit stored in `RcHeader::flags` while a dead node sits inside `FlatSlab` (`rc_fast.rs`). -/
+/-- Flag bit stored in `RcHeader::flags` while a dead node sits inside `FlatSlab` (`zed/selfhost/rt/rc_fast.zed`). -/
 def DEAD_SLAB_FLAG : Nat := 0x2000
 
-/-- Flag bit stored in `RcHeader::flags` for `RegionArena` objects (`region_arena.rs`). -/
+/-- Flag bit stored in `RcHeader::flags` for `RegionArena` objects (`zed/selfhost/rt/region_arena.zed`). -/
 def REGION_ARENA_FLAG : Nat := 0x4000
 
 /-- Combined special-header mask checked by `try_inc_rc_fast` and `try_dec_rc_fast`. -/
@@ -329,16 +329,16 @@ def SPECIAL_FLAGS : Nat := REGION_ARENA_FLAG ||| DEAD_SLAB_FLAG
 /-- Ceiling `1 << 62` separating live non-atomic refcounts from tagged dead links & arena tags. -/
 def FAST_RC_CEIL : Nat := 2 ^ 62
 
-/-- Cranelift `emit_inline_rc_step` ceiling `(1 << 62) - 2` (`ssa_flat_mut.rs`). -/
+/-- Cranelift `emit_inline_rc_step` ceiling `(1 << 62) - 2` (`zed/selfhost/codegen/ssa_flat_mut.zed`). -/
 def NON_ATOMIC_RC_LIMIT : Nat := 2 ^ 62 - 2
 
-/-- Bit-62 tag set on intrusive `FlatSlab` freelist `next` pointers (`rc_fast.rs`). -/
+/-- Bit-62 tag set on intrusive `FlatSlab` freelist `next` pointers (`zed/selfhost/rt/rc_fast.zed`). -/
 def DEAD_SLAB_LINK_BIT : Nat := 2 ^ 62
 
-/-- Sentinel `(1 << 62) | 4` for `None` at the tail of a `FlatSlab` freelist (`rc_fast.rs`). -/
+/-- Sentinel `(1 << 62) | 4` for `None` at the tail of a `FlatSlab` freelist (`zed/selfhost/rt/rc_fast.zed`). -/
 def DEAD_SLAB_NONE_RAW : Nat := 2 ^ 62 + 4
 
-/-- Sentinel refcount `(1 << 62) | 0xA2E4_A2E4` for `RegionArena` objects (`region_arena.rs`). -/
+/-- Sentinel refcount `(1 << 62) | 0xA2E4_A2E4` for `RegionArena` objects (`zed/selfhost/rt/region_arena.zed`). -/
 def RC_REGION_ARENA : Nat := 2 ^ 62 + 0xA2E4A2E4
 
 /-- 64-bit unsigned modulus `2^64`. -/
@@ -370,12 +370,12 @@ def inlineFastDecTaken (raw : Nat) : Bool :=
 def inlineFastIncTaken (raw : Nat) : Bool :=
   decide (wrappingSub64 raw 1 < FAST_RC_CEIL - 1)
 
-/-- Outcome of `try_inc_rc_fast` (`rc_fast.rs`). -/
+/-- Outcome of `try_inc_rc_fast` (`zed/selfhost/rt/rc_fast.zed`). -/
 inductive FastIncRes where
   | done | arena | deadSlab | slow
   deriving DecidableEq, Repr
 
-/-- Outcome of `try_dec_rc_fast` (`rc_fast.rs`). -/
+/-- Outcome of `try_dec_rc_fast` (`zed/selfhost/rt/rc_fast.zed`). -/
 inductive FastDecRes where
   | done | arena | deadSlab | slowOrRecycle
   deriving DecidableEq, Repr
@@ -592,7 +592,7 @@ info: 'ZedVerify.UmpWave3Soundness.zero_init_stack_header_clears_special_flags' 
 #print axioms ZedVerify.UmpWave3Soundness.zero_init_stack_header_clears_special_flags
 
 
-/-! ### 3. `RegionArena` `reg_results` Escape Rejection Soundness (`ssa_ump_arena.rs`) -/
+/-! ### 3. `RegionArena` `reg_results` Escape Rejection Soundness (`zed/selfhost/codegen/ssa_ump_arena.zed`) -/
 
 /-- Value representation relevant to `ssa_ump_arena::admit_comp`. -/
 inductive ArenaValRepr where
@@ -665,7 +665,7 @@ def admitValue (m : ArenaCompModel) (vid : Nat) : Bool :=
           (m.uses vid).all (admitUse m true)
     | .other => false
 
-/-- Full `admit_comp` admission predicate (`ssa_ump_arena.rs`). -/
+/-- Full `admit_comp` admission predicate (`zed/selfhost/codegen/ssa_ump_arena.zed`). -/
 def admitComp (m : ArenaCompModel) : Bool :=
   m.values.all (admitValue m)
 
@@ -810,7 +810,7 @@ info: 'ZedVerify.UmpWave3Soundness.admitComp_regResults_guard_neg_control' depen
 #print axioms ZedVerify.UmpWave3Soundness.admitComp_regResults_guard_neg_control
 
 
-/-! ### 4. `apply_alias_facts` `Unique` Sanitization Soundness (`rc_alias.rs`, `unique_alias.rs`) -/
+/-! ### 4. `apply_alias_facts` `Unique` Sanitization Soundness (`zed/selfhost/zir/rc_alias.zed`, `zed/selfhost/verify/fuse_check/unique_alias.zed`) -/
 
 /-- Alias classification mirroring `zed_zir::AliasClass`. -/
 inductive AliasClass where

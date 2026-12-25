@@ -1,8 +1,8 @@
 /-
   Zero-Trust Lean 4 (`--trust=0`) Formal Proof of Perceus `Gamma` Moved-Outer
-  Ownership Transfer Soundness (`crates/zed-zir/src/rc_restitute_plan.rs:427-448`,
-  `crates/zed-zir/src/rc_insert.rs:313-319, 426-491`, and
-  `crates/zed-zir/src/rc_verify_ext.rs:120-164`):
+  Ownership Transfer Soundness (`zed/selfhost/zir/rc_restitute_plan.zed`,
+  `zed/selfhost/zir/rc_insert.zed`, and
+  `zed/selfhost/zir/rc_verify_ext.zed`):
 
   1. When an outer-region owned value `ov` is dead after a `Gamma` node
      (`!is_live_after_in(..., ov, pos)`), not a direct `Gamma` input, not
@@ -188,7 +188,7 @@ theorem rcOpCount_replicate_consume (k : Nat) :
 /-- info: 'ZedVerify.RcRestituteGammaMovedOuterSound.rcOpCount_replicate_consume' does not depend on any axioms -/
 #guard_msgs in #print axioms ZedVerify.RcRestituteGammaMovedOuterSound.rcOpCount_replicate_consume
 
-/-! ## 2. `Gamma` Node Specification & `plan_gamma_node` (`rc_restitute_plan.rs:427-448`) -/
+/-! ## 2. `Gamma` Node Specification & `plan_gamma_node` (`zed/selfhost/zir/rc_restitute_plan.zed`) -/
 
 /-- Usage profile of outer value `ov` inside a single `Gamma` branch `br`. -/
 structure BranchProfile where
@@ -206,7 +206,7 @@ def BranchProfile.demandsOwned (b : BranchProfile) : Bool :=
   b.ownedUses > 0
 
 /-- Full eligibility context for one outer value `ov` at a `Gamma` node,
-    matching `crates/zed-zir/src/rc_restitute_plan.rs:427-448`. -/
+    matching `zed/selfhost/zir/rc_restitute_plan.zed`. -/
 structure GammaOuterSpec where
   ownedInOuter : Bool
   isDirectInput : Bool
@@ -220,7 +220,7 @@ structure GammaOuterSpec where
 def GammaOuterSpec.livenessWf (spec : GammaOuterSpec) : Prop :=
   spec.liveAfterGamma = decide (spec.postGammaUses > 0)
 
-/-- `outer_cands` predicate (`rc_restitute_plan.rs:431-438`). -/
+/-- `outer_cands` predicate (`zed/selfhost/zir/rc_restitute_plan.zed`). -/
 def isOuterCandidate (spec : GammaOuterSpec) : Bool :=
   spec.ownedInOuter
     && !spec.isDirectInput
@@ -228,11 +228,11 @@ def isOuterCandidate (spec : GammaOuterSpec) : Bool :=
     && !spec.liveAfterGamma
     && spec.branches.any BranchProfile.isUsed
 
-/-- `demand_idx.branches_demand_owned` predicate (`rc_restitute_plan.rs:441`). -/
+/-- `demand_idx.branches_demand_owned` predicate (`zed/selfhost/zir/rc_restitute_plan.zed`). -/
 def branchesDemandOwned (brs : List BranchProfile) : Bool :=
   brs.any BranchProfile.demandsOwned
 
-/-- Combined decision predicate in `plan_gamma_node` (`rc_restitute_plan.rs:427-447`). -/
+/-- Combined decision predicate in `plan_gamma_node` (`zed/selfhost/zir/rc_restitute_plan.zed`). -/
 def shouldMoveOuter (spec : GammaOuterSpec) : Bool :=
   isOuterCandidate spec && branchesDemandOwned spec.branches
 
@@ -243,7 +243,7 @@ structure TransferPlan where
   ownedOuterBranches : List Nat
   deriving DecidableEq, Repr
 
-/-- Exact specification of `rc_restitute_plan.rs:442-447`:
+/-- Exact specification of `zed/selfhost/zir/rc_restitute_plan.zed`:
     when `shouldMoveOuter spec` is true, move `ov` at `Gamma` AND call
     `plan.push_owned_outer(br, ov)` for EVERY branch `br` in `spec.branches`. -/
 def planGammaMovedOuter (spec : GammaOuterSpec) : TransferPlan :=
@@ -254,10 +254,10 @@ def planGammaMovedOuter (spec : GammaOuterSpec) : TransferPlan :=
     { movedAtGamma := false
       ownedOuterBranches := [] }
 
-/-! ## 3. Perceus Branch & Whole-Path Trace Compilation (`rc_insert.rs:313-319, 426-491`) -/
+/-! ## 3. Perceus Branch & Whole-Path Trace Compilation (`zed/selfhost/zir/rc_insert.zed`) -/
 
-/-- Branch-local Perceus trace for `ov`, matching `rc_insert.rs:313-319`
-    (entry `Drop` for unused `owned_outer`) and `is_borrowed_in_region` (`rc_insert.rs:471-491`). -/
+/-- Branch-local Perceus trace for `ov`, matching `zed/selfhost/zir/rc_insert.zed`
+    (entry `Drop` for unused `owned_outer`) and `is_borrowed_in_region` (`zed/selfhost/zir/rc_insert.zed`). -/
 def branchTrace (ownedInBranch : Bool) (b : BranchProfile) : List RcOp :=
   if ownedInBranch then
     match b.ownedUses with
@@ -429,7 +429,7 @@ theorem planGammaMovedOuter_fault_free (spec : GammaOuterSpec)
  Quot.sound] -/
 #guard_msgs in #print axioms ZedVerify.RcRestituteGammaMovedOuterSound.planGammaMovedOuter_fault_free
 
-/-- Verifier conformance (`rc_verify_ext.rs:142-163`): whenever `shouldMoveOuter spec = true`,
+/-- Verifier conformance (`zed/selfhost/zir/rc_verify_ext.zed`): whenever `shouldMoveOuter spec = true`,
     `ov` is not a direct input, is live in at least one branch, is demanded in owned mode
     by at least one branch, and is pushed to every branch region. -/
 theorem planGammaMovedOuter_satisfies_verify_ext (spec : GammaOuterSpec)

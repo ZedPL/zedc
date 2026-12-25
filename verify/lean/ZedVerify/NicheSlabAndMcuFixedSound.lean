@@ -3,9 +3,9 @@
   Saturating/Wrapping Shift-Add CORDIC Invariants.
   Covers 32 theorems (including 8 fail-closed negative controls) with 1:1 axiom guards:
   1. Niche-tagged 8-byte aligned slab pointers & inline 3-bit tag round-trip exactness
-     (`crates/zed-codegen/src/abi_dual/niche.rs`, `crates/zed-rt/src/flat_slab.rs`).
+     (`zed/selfhost/codegen/abi_dual/niche.zed`, `zed/selfhost/rt/flat_slab.zed`).
   2. MCU `Fixed(m, n)` saturating/wrapping bounds, checked overflow guards, exact rescaling,
-     and monotonic shift-add CORDIC angular error decay (`crates/zed-driver/tests/r9_mcu_fixed.rs`).
+     and monotonic shift-add CORDIC angular error decay (`zed/backend/mcu_full/cordic_fixed_test.zed`).
 -/
 
 namespace ZedVerify.NicheSlabAndMcuFixedSound

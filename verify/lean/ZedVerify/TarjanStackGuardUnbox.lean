@@ -1,7 +1,7 @@
 /-
   ZedVerify.TarjanStackGuardUnbox — Machine-checked Lean 4 soundness proofs for
   Wave #79 iterative Tarjan SCC + bounded acyclic depth (`<= 16`) stack-guard precision
-  and return-ABI unboxing (`crates/zed-codegen/src/tree_shake_cg.rs`, `proof_taint.rs`):
+  and return-ABI unboxing (`zed/selfhost/codegen/tree_shake_cg.zed`, `zed/selfhost/codegen/proof_taint.zed`):
   * Every function in a cyclic SCC (`comp.length > 1` or self-loop), with an indirect
     or unknown call (`unk`), calling any guarded callee, or at acyclic call depth `> 16`
     is marked guarded (`guarded = true`),
@@ -27,10 +27,10 @@ def maxBoundedAcyclicDepth : Nat := 16
 def guardedDepthSentinel : Nat := 1000000
 
 /-- Taint bitmask bit reserved for untracked / `#stackOverflow` runtime failures
-    (`UNTRACKED_BIT` in `proof_taint.rs`). -/
+    (`UNTRACKED_BIT` in `zed/selfhost/codegen/proof_taint.zed`). -/
 def untrackedBit : Nat := 1
 
-/-- Per-SCC summary produced by `eval_scc` in `tree_shake_cg.rs`. -/
+/-- Per-SCC summary produced by `eval_scc` in `zed/selfhost/codegen/tree_shake_cg.zed`. -/
 structure SccSummary where
   compSize : Nat
   hasSelfLoop : Bool
@@ -175,7 +175,7 @@ info: 'ZedVerify.TarjanStackGuardUnbox.unguarded_call_chain_bounded' depends on 
 #guard_msgs in
 #print axioms ZedVerify.TarjanStackGuardUnbox.unguarded_call_chain_bounded
 
-/-- Models the separated ABI-boxing and taint-seeding states in `proof_taint.rs`. -/
+/-- Models the separated ABI-boxing and taint-seeding states in `zed/selfhost/codegen/proof_taint.zed`. -/
 structure FuncTaintState where
   isGuarded : Bool
   isForeign : Bool
@@ -188,7 +188,7 @@ structure FuncTaintState where
 def forceGuardedReturnAbi (st : FuncTaintState) : Bool :=
   !st.isForeign && st.isGuarded
 
-/-- Caller `Apply Direct(f)` taint mask seeded by `seed_tainted_nodes` in `proof_taint.rs`. -/
+/-- Caller `Apply Direct(f)` taint mask seeded by `seed_tainted_nodes` in `zed/selfhost/codegen/proof_taint.zed`. -/
 def callerApplyMask (callee : FuncTaintState) : Nat :=
   if callee.isGuarded && !callee.isNativeIntrinsic then
     callee.bodyMask ||| untrackedBit

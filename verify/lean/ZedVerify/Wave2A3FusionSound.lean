@@ -9,7 +9,7 @@
 
 namespace ZedVerify.Wave2A3FusionSound
 
-/-! ### Section 1: Strict-IEEE Horizontal `SlpVec` Lane Packing (`slp_vec.rs`) -/
+/-! ### Section 1: Strict-IEEE Horizontal `SlpVec` Lane Packing (`zed/selfhost/opt/slp_vec.zed`) -/
 
 structure Lane2 (α : Type) where
   l0 : α
@@ -185,7 +185,7 @@ theorem neg_non_assoc_breaks_hom_fold :
       homFold (fun a b : Int => a - b) 0 [10, 3] - homFold (fun a b : Int => a - b) 0 [2] := by
   decide
 
-/-! ### Section 3: `ContifyScc` Mutual Tail-Call State-Machine Equivalence (`contify_scc.rs`) -/
+/-! ### Section 3: `ContifyScc` Mutual Tail-Call State-Machine Equivalence (`zed/selfhost/opt/contify_scc.zed`) -/
 
 inductive TailOutcome where
   | done (res : Int)

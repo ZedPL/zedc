@@ -1,6 +1,6 @@
 /-
   ZedVerify.LoopUnrollGammaSound — Zero-Trust Lean 4 Soundness Proofs (Wave 5D-7):
-  Counted `Theta` `2x`/`4x` loop unrolling (`crates/zed-opt/src/loop_unroll/{analyze,rewrite}.rs`):
+  Counted `Theta` `2x`/`4x` loop unrolling (`zed/selfhost/opt/loop_unroll/{analyze,rewrite}.zed`):
   (a) Exact `has_bulk = (i0 + u ≤ n)` bulk + `need_rem = (!has_bulk || i_mid < n)` epilogue equivalence.
   (b) `GammaBranch` `LoadParam { index }` scoping against `br.params[index]` (NOT enclosing `ThetaBody`).
   (c) Outer `ThetaBody`-captured value preservation across `Gamma` cloning (`bmap = vmap.clone()`).
@@ -366,7 +366,7 @@ theorem theta_gamma_unroll_e2e_sound (o : Nat → Int → Val) (base u : Nat) (h
   have hpos : 0 < u := by omega
   exact ⟨unroll_body_steps_sound o base u body outer s0 hwf hresLen hs0, by simpa [iterN] using unroll_body_steps_sound o base 1 body outer s0 hwf hresLen hs0,
     (unrolled_bulk_rem_equiv iv (evalBodyStep o outer body) hstr u hpos i0 n s0 hi0).1⟩
-/-! ## Part 4: Fail-Closed Eligibility Guards (Spec e — `analyze.rs`) -/
+/-! ## Part 4: Fail-Closed Eligibility Guards (Spec e — `zed/selfhost/opt/loop_unroll/analyze.zed`) -/
 mutual
   def isPureRegion (d : Nat) : Region → Bool | .mk _ ns _ => if d > 4 then false else isPureNodes d ns
   termination_by r => sizeOf r

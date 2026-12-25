@@ -1,7 +1,7 @@
 /-
   Wave 15 (#162): Dominator-Scoped RecordGet/ArrayLen/StrLen/BytesLen/TupleGet
   CSE & Theta Loop-Invariant Hoisting.
-  Matches `crates/zed-opt/src/cse_record_len.rs`. Complete kernel-checked proofs.
+  Matches `zed/selfhost/opt/cse_record_len.zed`. Complete kernel-checked proofs.
 -/
 
 namespace ZedVerify.DomRecordLenCseHoistSound
@@ -41,7 +41,7 @@ def isAtom : SsaVal → Bool
   | .atom _ => true
   | _ => false
 
-/-- Hoisting eligibility guard from `crates/zed-opt/src/cse_record_len.rs`. -/
+/-- Hoisting eligibility guard from `zed/selfhost/opt/cse_record_len.zed`. -/
 def canHoistProj (isCryptosafe : Bool) (isLoopInv : Bool) (mayBeAtom : Bool) : Bool :=
   !isCryptosafe && isLoopInv && !mayBeAtom
 

@@ -1,7 +1,7 @@
 /-
   ZedVerify.UmpRecordTreeReuse — Machine-checked Lean 4 soundness proofs for
   P0 Algebraic-Union Record-Tree Reuse Pool (Commit `1d0276ad4`,
-  `crates/zed-zir/src/{rc_reuse,rc_reuse_pool,rc_alias,rc_dismantle_layout}.rs`):
+  `zed/selfhost/zir/{rc_reuse,rc_reuse/pool,rc_alias,rc_dismantle_layout}.zed`):
   * Models algebraic-union record trees (`TreeNode`), typed reuse slots (`ReuseSlot`),
     same-shape compatibility (`shapeCompatible`), and unique-owner `rc == 1` gating,
   * Proves ownership disjointness (no live-alias clobbering on `rc >= 2`, slot removal

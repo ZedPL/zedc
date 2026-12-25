@@ -3,7 +3,7 @@
   Control-Capture Dependency Equivalence & α-Hash Topological Order Invariance
   (`lean --trust=0 -DwarningAsError=true`).
 
-  Formalizes `crates/zed-zir/src/hash/captures.rs` and `crates/zed-zir/src/hash_region.rs`:
+  Formalizes `zed/selfhost/zir/hash/captures.zed` and `zed/selfhost/zir/hash_region.zed`:
   1. Sparse control-capture dependency table (keyed strictly by control nodes with
      non-empty captured producers, skipping regions at control-ancestor depth 0)
      yields the exact same capture edge set as a dense full-module table.
@@ -50,7 +50,7 @@ def activeOwner : List (Nat × Option Nat) → Nat → Option Nat
   | (pRid, optCtrl) :: rest, r =>
       if pRid = r then optCtrl else activeOwner rest r
 
-/-- Mirrors `record_capture` in `crates/zed-zir/src/hash/captures.rs`. -/
+/-- Mirrors `record_capture` in `zed/selfhost/zir/hash/captures.zed`. -/
 def captureEdge (valDefs : Nat → Option ValueDef)
     (anc : List (Nat × Option Nat)) (useRid vid : Nat) : Option (Nat × Nat) :=
   match valDefs vid with
@@ -516,7 +516,7 @@ structure ValidTopoOrder (r : DagRegion) (ord : List Nat) : Prop where
   mem_iff : ∀ x, x ∈ ord ↔ x ∈ r.nodes
   respects_deps : ∀ u d, u ∈ r.nodes → d ∈ r.nodes → LocalDep r u d → Precedes ord d u
 
-/-- Fast-path predicate (`captures.rs` lines 270–289): `r.nodes` is already topological. -/
+/-- Fast-path predicate (`zed/selfhost/zir/hash/captures.zed` lines 270–289): `r.nodes` is already topological. -/
 def IsAlreadyTopo (r : DagRegion) : Prop :=
   r.nodes.Nodup ∧ ∀ u d, u ∈ r.nodes → d ∈ r.nodes → LocalDep r u d → Precedes r.nodes d u
 
@@ -744,7 +744,7 @@ theorem alpha_hash_region_results_order_invariant {δ : Type} (r : DagRegion)
   intro v _
   exact alpha_hash_topo_order_invariant r combine env0 ord1 ord2 h1 h2 v
 
-/-- Core Theorem 2c (`captures.rs` Already-Ordered Fast Path Soundness):
+/-- Core Theorem 2c (`zed/selfhost/zir/hash/captures.zed` Already-Ordered Fast Path Soundness):
     When `r.nodes` is already topologically ordered, skipping CSR `topo_sort`
     produces the exact same value and region-result digests as any valid topological sort. -/
 theorem fast_path_already_topo_eq_topo_sort {δ : Type} (r : DagRegion)

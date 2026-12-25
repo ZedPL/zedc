@@ -3,10 +3,10 @@
   `leaf_inline` `ValueRepr` Narrowing Guard & Boundary Representation Preservation.
 
   Matches:
-  - `crates/zed-zir/src/facts.rs` (`ValueRepr`) & `crates/zed-codegen/src/abi_map.rs` (`NichedPtr`)
-  - `crates/zed-zir/src/validate/repr.rs` (`repr_conflict`, `BoundaryReprMismatch`,
+  - `zed/selfhost/zir/facts.zed` (`ValueRepr`) & `zed/selfhost/codegen/abi_map.zed` (`NichedPtr`)
+  - `zed/selfhost/zir/validate/repr.zed` (`repr_conflict`, `BoundaryReprMismatch`,
     `Apply` / `Gamma` / `Theta` boundary checks)
-  - `crates/zed-codegen/src/leaf_inline.rs` & `crates/zed-codegen/src/leaf_inline_restitute.rs`
+  - `zed/selfhost/codegen/leaf_inline.zed` & `zed/selfhost/codegen/leaf_inline_restitute.zed`
     (`splice_leaf_call`, `resolve_subst`, `apply_subst_in_regions`)
 
   Proves:
@@ -46,7 +46,7 @@ def reprJoin (a b : ValueRepr) : ValueRepr :=
 def narrowsRepr (old new : ValueRepr) : Bool :=
   decide (new ≠ .mixed) && decide (new ≠ old)
 
-/-- Boundary representation conflict (mirrors `repr_conflict` in `zed-zir/src/validate/repr.rs`,
+/-- Boundary representation conflict (mirrors `repr_conflict` in `zed/selfhost/zir/validate/repr.zed`,
     extended to `NichedPtr`): two distinct non-`Mixed` representations conflict. -/
 def reprConflict (outer inner : ValueRepr) : Bool :=
   decide (outer ≠ .mixed) && decide (inner ≠ .mixed) && decide (outer ≠ inner)

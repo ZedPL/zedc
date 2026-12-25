@@ -1,7 +1,7 @@
 /-
   Zero-Trust Lean 4 Proofs (`--trust=0 -DwarningAsError=true`):
   Content-Addressed `.zedi` Export-Hash Cutoff & Bounded LRU Build-Cache Soundness
-  (`crates/zed-driver/src/zedi_cache.rs`, `crates/zed-driver/src/zedi_codec.rs`):
+  (`zed/selfhost/driver/zedi_cache.zed`, `zed/selfhost/driver/zedi_codec.zed`):
   (1) Content-addressed cache keyed by `(unit_source_hash, dep_interface_hashes,
       compiler_config_hash)`: cache-hit bit-equivalence (`cached_compile == cold_compile`),
       hit-path MRU promotion preserving occupancy, and `--no-cache` bypass equivalence.

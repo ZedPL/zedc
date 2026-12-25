@@ -1,8 +1,8 @@
 /-
   Wave 5D-28 — UMP-8F/8G Cross-Stage Carrier Deforestation (Law M5) &
   Push-Automaton Codec Composition (Law M6) Zero-Trust Lean 4 Soundness Proof.
-  Mechanizes `crates/zed-opt/src/carrier_fuse/*.rs`, `crates/zed-opt/src/codec_fuse/*.rs`,
-  and `crates/zed-verify/src/carrier_codec_cert*.rs`.
+  Mechanizes `zed/selfhost/opt/carrier_fuse/*.zed`, `zed/selfhost/opt/codec_fuse/*.zed`,
+  and `zed/selfhost/verify/carrier_codec_cert*.zed`.
   Verified with: `lean --trust=0 -DwarningAsError=true verify/lean/Ump8CarrierCodecFuse.lean`
 -/
 

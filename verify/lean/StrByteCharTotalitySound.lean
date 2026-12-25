@@ -1,8 +1,8 @@
 /-
   ZedVerify.StrByteCharTotalitySound — Zero-trust Lean 4 (`--trust=0`) soundness proofs
   for bounded `Utf8String.byte_at` and `Utf8String.char_at` static totality discharge
-  (`crates/zed-check/src/coll_str.rs`, `crates/zed-check/src/rel_bounds/queries.rs`,
-  `crates/zed-check/src/rel_bounds/tests.rs`):
+  (`zed/selfhost/check/coll_str.zed`, `zed/selfhost/check/rel_bounds/queries.zed`,
+  `zed/selfhost/check/rel_bounds/tests/`):
   1. First-principles UTF-8 codepoint model (`1 ≤ cp.bytes.length ≤ 4`, every byte in `0..=255`):
      - `s.charLen ≤ s.byteLen ≤ 4 * s.charLen`,
      - `s.charLen = 0 ↔ s.byteLen = 0` (`!s.isEmpty ↔ 0 < s.charLen ↔ 0 < s.byteLen`),
@@ -14,7 +14,7 @@
      - Non-empty & edge offsets (`0`, `byteLen - 1`, `byteLen - 2`, `charLen - 1`),
      - Sum-offset guards (`start ≥ 0 ∧ i ≥ 0 ∧ start + i < s.byteLen` and `+ 1`),
      - Constant string literal interval guard (`coll_str::idx_proved_in_bounds`).
-  3. Unified relational bounds query `provesStrCallInBounds` (mirroring `rel_bounds/queries.rs`)
+  3. Unified relational bounds query `provesStrCallInBounds` (mirroring `zed/selfhost/check/rel_bounds/queries.zed`)
      proved sound against concrete checked `byte_at`/`char_at` runtime semantics, plus
      `for i in 0..<bound` loop totality induction.
   4. Six fail-closed negative controls:
@@ -339,7 +339,7 @@ def provesTermInBounds (env : List StrRelFact) (m : StrMetric) (idx : SymIdx) : 
                | _ => false)
          | _ => false)
 
-/-- Mirrors `crates/zed-check/src/rel_bounds/queries.rs::proves_str_call_in_bounds`:
+/-- Mirrors `zed/selfhost/check/rel_bounds/queries.zed::proves_str_call_in_bounds`:
     - `byChar = true` (`s.char_at`): requires bounds against `charLen s` ONLY.
     - `byChar = false` (`s.byte_at`): succeeds against `byteLen s` OR `charLen s`
       (since valid UTF-8 guarantees `s.charLen ≤ s.byteLen`). -/

@@ -1,8 +1,8 @@
 /-
   ZedVerify.FlatVecSetInlineFast — Zero-trust Lean 4 soundness proofs for inline
   `FlatVec` (`FlatI64`/`FlatF64`) `.set(idx, val)` Perceus fast-path lowering
-  (`crates/zed-codegen/src/ssa_flat_vec.rs`, `ssa_flat_chain.rs`, `ssa_ump_elide.rs`,
-  `ssa_flat_mut.rs`; `crates/zed-rt/src/flat_vec.rs`, `flat_vec_ops.rs`):
+  (`zed/selfhost/codegen/ssa_flat_vec.zed`, `zed/selfhost/codegen/ssa_flat_chain.zed`, `zed/selfhost/codegen/ssa_ump_elide.zed`,
+  `zed/selfhost/codegen/ssa_flat_mut.zed`; `zed/selfhost/rt/flat_vec.zed`, `zed/selfhost/rt/flat_vec_prealloc.zed`):
   1. `unsigned_bounds_iff_signed_in_range`: signed `[0, len)` iff unsigned `<u len`.
   2. `inline_unique_inplace_equiv_ref`: `rc == 1` in-place store matches `refArraySet`
      in observable values and `liveCount` with `0` new allocations.
@@ -386,7 +386,7 @@ theorem invalid_or_poisoned_preserves_heap
 #guard_msgs in #print axioms ZedVerify.FlatVecSetInlineFast.invalid_or_poisoned_preserves_heap
 
 /-- Theorem 6: Branchless combined `rc == 1 ∧ obj_tag == want` XOR/OR guard equivalence
-    matching `crates/zed-codegen/src/ssa_ump_elide.rs`. -/
+    matching `zed/selfhost/codegen/ssa_ump_elide.zed`. -/
 theorem combined_rc_tag_guard_iff (rc objTag wantTag : BitVec 64) :
     (((rc ^^^ 1#64) ||| (objTag ^^^ wantTag)) = 0#64) ↔ (rc = 1#64 ∧ objTag = wantTag) := by
   constructor

@@ -157,7 +157,7 @@ structure LoopSpec where
   stepBody   : Block
   deriving Repr
 
-/-- Static four-form block classification aligned with `zed/compiler/dot_assign/check.zed`. -/
+/-- Static four-form block classification aligned with `zed/selfhost/check/block_check/dot_assign.zed`. -/
 inductive BlockForm where
   | form0Empty           : BlockForm
   | form1BareTail        : BlockForm

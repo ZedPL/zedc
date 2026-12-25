@@ -1,7 +1,7 @@
 /-
   ZedVerify.NestedRecordThetaSroa — Machine-checked Lean 4 soundness proofs for
   Wave 9 (#111): Multi-level nested-record `Theta` SROA and loop-depth hot inlining
-  (Commit `21e2bf1b`, `crates/zed-opt/src/interproc_sroa/`):
+  (Commit `21e2bf1b`, `zed/selfhost/opt/interproc_sroa/`):
   * Models nested record trees `Body { pos : Vec3, vel : Vec3, tag : Int }` with
     a cold sibling field `tag` across loop-carried `Theta` state,
   * Proves exact 1-step and `k`-step field bisimulation between heap-allocated

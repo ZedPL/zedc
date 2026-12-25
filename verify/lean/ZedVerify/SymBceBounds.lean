@@ -1,6 +1,6 @@
 /-
   ZedVerify.SymBceBounds — Machine-checked Lean 4 soundness proofs for
-  symbolic bounds-check elimination (`crates/zed-codegen/src/proof_opts_bce.rs`):
+  symbolic bounds-check elimination (`zed/selfhost/codegen/proof_opts_bce.zed`):
   * Monotone induction variable `i` starting at `0` with guard `i + stride ≤ len`
     guaranteeing `0 ≤ i + k < len` for all lanes `0 ≤ k < stride`,
   * Reverse cursor loop (`cur` decrementing from `len` while `cur ≥ width`)
@@ -121,7 +121,7 @@ info: 'ZedVerify.SymBceBounds.rev_cursor_desc_lane' depends on axioms: [propext,
 #guard_msgs in
 #print axioms ZedVerify.SymBceBounds.rev_cursor_desc_lane
 
-/-- Executable forward symbolic BCE guard matching `proof_opts_bce.rs`. -/
+/-- Executable forward symbolic BCE guard matching `zed/selfhost/codegen/proof_opts_bce.zed`. -/
 def symBceForwardCheck (i stride len k : Int) : Bool :=
   decide (0 ≤ i ∧ 0 < stride ∧ i ≤ I64_MAX - stride ∧ i + stride ≤ len ∧ 0 ≤ k ∧ k < stride)
 

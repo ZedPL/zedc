@@ -9,7 +9,7 @@
     - zed/selfhost/syntax/parser/stmt.zed (`parse_block_item`, `parse_expr_block_item`)
     - zed/selfhost/stage1_driver/parse_ctrl.zed (`step_if_loop_parse`, `step_block_next`,
       `step_mk_bind`, `step_ctrl_frames`)
-    - zed/compiler/dot_assign/model.zed (`da_diag_bare_with_exposed`,
+    - zed/selfhost/syntax/ast/dot_assign.zed (`da_diag_bare_with_exposed`,
       `da_diag_empty_block_value`, `da_diag_dup_def`)
     - zed/selfhost/check/block_check/analyze_forms.zed
       (Form 1 bare-tail vs Form 2 dot-exposed closed-record synthesis)

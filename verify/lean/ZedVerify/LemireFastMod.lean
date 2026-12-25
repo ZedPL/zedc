@@ -1,10 +1,10 @@
 /-
   ZedVerify.LemireFastMod — Machine-checked Lean 4 soundness proofs for:
   * Lemire's 2-instruction direct remainder `fastmod` (`compute_lemire_fastmod` in
-    `crates/zed-codegen/src/ssa_fast_div.rs`),
+    `zed/selfhost/codegen/ssa_fast_div.zed`),
   * Non-negative power-of-two Euclidean division/modulo shift-and-mask lowering,
   * `BitVec 64` peephole identities (`ClearLowestSetBit`, `add_neg`, `sub_neg` in
-    `crates/zed-opt/src/bv_peephole.rs`),
+    `zed/selfhost/opt/bv_peephole.zed`),
   * Concrete divisor witnesses (`d = 3, 7, 10, 100`) and negative-control boundary failure.
 
   All proofs use Lean 4 core only (`--trust=0 -DwarningAsError=true`).
@@ -15,7 +15,7 @@ namespace ZedVerify.LemireFastMod
 /-- 64-bit unsigned modulus `2^64`. -/
 def W64 : Nat := 2 ^ 64
 
-/-- Ceiling division `ceil(2^64 / d)` matching `two64.div_ceil(d)` in `ssa_fast_div.rs`. -/
+/-- Ceiling division `ceil(2^64 / d)` matching `two64.div_ceil(d)` in `zed/selfhost/codegen/ssa_fast_div.zed`. -/
 def ceilDivW64 (d : Nat) : Nat := (W64 + d - 1) / d
 
 /-- Lemire over-approximation error `e = ceil(2^64 / d) * d - 2^64`. -/

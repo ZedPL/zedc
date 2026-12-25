@@ -6,7 +6,7 @@
   Repository: ZedPL/zedc (pure-Zed self-hosted compiler)
   Module: verify/lean/BlockRecordDotWarningSound.lean
   Mirrors:
-    - zed/compiler/dot_assign/model.zed
+    - zed/selfhost/syntax/ast/dot_assign.zed
         (`da_diag_bare_with_exposed`, `da_diag_branch_exposed_mismatch`,
          `da_diag_branch_shape_mismatch`, `da_diag_empty_block_value`, `da_diag_dup_def`)
     - zed/selfhost/check/block_check/analyze_forms.zed

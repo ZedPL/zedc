@@ -2,8 +2,8 @@
   Constant-Map Lowering, Tuple-Key Bailout, `MapSet` Overwrite,
   Power-of-Two `Mul -> Shl` & Remap Pruning Soundness
   Zero-trust Lean 4 proofs for ZedPL/zedc Wave 5D-20.
-  Mechanizes `crates/zed-opt/src/const_map_key.rs`, `const_map_lower.rs`,
-  `const_map_lower_emit.rs`, and `bv_peephole.rs` (`MulPow2Shl`).
+  Mechanizes `zed/selfhost/opt/const_map_lower_key.zed`, `zed/selfhost/opt/const_map_lower.zed`,
+  `zed/selfhost/opt/const_map_lower_emit.zed`, and `zed/selfhost/opt/bv_peephole.zed` (`MulPow2Shl`).
 -/
 namespace ZedVerify.ConstMapTupleKey
 
@@ -340,14 +340,14 @@ theorem bv64_mul_pow2_eq_shl (x : BitVec 64) (k : Nat) : x * (1#64 <<< k) = x <<
     rw [BitVec.shiftLeft_eq_mul_twoPow, BitVec.one_mul]
   rw [h1, BitVec.mul_twoPow_eq_shiftLeft]
 
-/-- Theorem 21: Unsigned 64-bit `Mul -> Shl` equivalence (`bv_peephole.rs`). -/
+/-- Theorem 21: Unsigned 64-bit `Mul -> Shl` equivalence (`zed/selfhost/opt/bv_peephole.zed`). -/
 theorem uint64_mul_pow2_eq_shl (x : UInt64) (k : Nat) :
     x * ((1 : UInt64) <<< UInt64.ofNat k) = x <<< UInt64.ofNat k := by
   apply UInt64.eq_of_toBitVec_eq
   rw [UInt64.toBitVec_mul, UInt64.toBitVec_shiftLeft, UInt64.toBitVec_shiftLeft]
   exact bv64_mul_pow2_eq_shl x.toBitVec _
 
-/-- Theorem 22: Signed 64-bit two's-complement `Mul -> Shl` equivalence (`bv_peephole.rs`). -/
+/-- Theorem 22: Signed 64-bit two's-complement `Mul -> Shl` equivalence (`zed/selfhost/opt/bv_peephole.zed`). -/
 theorem int64_mul_pow2_eq_shl (x : Int64) (k : Nat) :
     x * ((1 : Int64) <<< Int64.ofNat k) = x <<< Int64.ofNat k := by
   apply Int64.toBitVec_inj.mp

@@ -1,7 +1,7 @@
 /-
   Wave 16 (#178): Multi-Stage UMP `codec_fuse` `ElseHandle` `caught_atom`
   Neutralization & `idx`-State Fusion Soundness.
-  Matches `crates/zed-opt/src/codec_fuse/{scan,fuse_pair,emit,clone}.rs`.
+  Matches `zed/selfhost/opt/codec_fuse/{scan_real,scan_real_else,emit_ops,fold_norm}.zed`.
 -/
 
 namespace ZedVerify.CodecFuseElseSound
@@ -99,7 +99,7 @@ theorem multi_stage_codec_fuse_sound {α β γ : Type} (oobAtom caughtAtom : Nat
     simp only [List.map_cons, fusedIdxFold, fusedTwoStage]
     exact ih (step acc idx (f x)) (idx + 1)
 
-/-- Mirrors `scan.rs` guard: `buf` must not appear in `ElseHandle` arms or other inputs. -/
+/-- Mirrors `zed/selfhost/opt/codec_fuse/scan_real.zed` guard: `buf` must not appear in `ElseHandle` arms or other inputs. -/
 def elseHandleFuseAllowed (inBounds : Bool) (bufInArms : Bool) (bufInOtherInputs : Bool) : Bool :=
   inBounds && !bufInArms && !bufInOtherInputs
 

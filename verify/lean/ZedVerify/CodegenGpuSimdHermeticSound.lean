@@ -1,12 +1,12 @@
 /-!
 # Hermetic GPU IR Validation & SIMD EVL/FastDiv Soundness
 
-Zero-trust Lean 4 formalization of `crates/zed-codegen/src/{gpu,simd}/`:
-- Part A (`gpu/{tiled,tiled_plan,tiled_spirv,schedule}.rs`): workgroup bounds,
+Zero-trust Lean 4 formalization of `zed/selfhost/codegen/{gpu,simd}/`:
+- Part A (`zed/selfhost/codegen/gpu/{tiled,tiled_plan,tiled_spirv,schedule}.zed`): workgroup bounds,
   shared-memory cap, balanced barrier convergence, and affine index OOB safety.
-- Part B (`simd/ir_reduce_evl.rs`): SIMD EVL tail masking (`n / vl` full chunks
+- Part B (`zed/selfhost/codegen/simd/ir_reduce_evl.zed`): SIMD EVL tail masking (`n / vl` full chunks
   + masked tail `n % vl`) covering `0 <= i < n` once with zero OOB lane writes.
-- Part C (`simd/{types,ir_fastdiv_bounds}.rs`): unsigned FastDiv `(x * m) >>> (W + s)`,
+- Part C (`zed/selfhost/codegen/simd/{types,ir_fastdiv_bounds}.zed`): unsigned FastDiv `(x * m) >>> (W + s)`,
   Zed's 64-bit `umulhi` lowering, and negative controls (`d = 0`, under-approx `m`).
 -/
 

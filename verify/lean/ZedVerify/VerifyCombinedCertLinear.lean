@@ -1,8 +1,8 @@
 /-
   ZedVerify.VerifyCombinedCertLinear — Zero-trust Lean 4 (`--trust=0`) soundness proofs
   for `O(V + E)` sparse-vec / timestamp-indexed combined certificate & Perceus RC-plan
-  verification (`crates/zed-zir/src/rc_verify.rs`, `rc_verify/state.rs`,
-  `crates/zed-verify/src/cert_replay.rs`, `fuse_check/unique_alias.rs`) vs `O(V^2)`:
+  verification (`zed/selfhost/zir/rc_verify.zed`, `zed/selfhost/zir/rc_verify/state.zed`,
+  `zed/selfhost/verify/cert_replay.zed`, `zed/selfhost/verify/fuse_check/unique_alias.zed`) vs `O(V^2)`:
   * ZIR region graph of `N` values with live, dropped, unique, and moved-outer state,
   * `hasStamp st cur v := st.getD v 0 == cur`, `stamp_fresh_after_bump`, `stamp_set_iff_mem`,
     `stamp_monotonic_preserves_invariant`, `verifyTimestampLinear_equiv_verifyNaive`,

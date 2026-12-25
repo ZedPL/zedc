@@ -2,7 +2,7 @@
   Zero-Trust Lean 4.36.0 Formal Soundness Proofs:
   x86-64 Multi-Way `cmp + br_if` Switch Lowering to Balanced Binary-Search Trees,
   Dense Jump Tables, and Branchless `@cryptosafe` `cmov` Dispatch
-  (`zed/backend/x64/switch_lut.zed`, `zed/compiler/match_switch/plan.zed`)
+  (`zed/backend/x64/switch_lut.zed`, `zed/selfhost/codegen/match_plan.zed`)
   Repository: ZedPL/zedc (pure-Zed self-hosted compiler)
   Module: verify/lean/X64SwitchJumpTableSound.lean
 
@@ -356,7 +356,7 @@ theorem evalLinearChain_strictlyAsc_hit (cs : List SwitchCase) (defTgt : BlockId
       exact ih (strictlyAsc_tail hasc) htail
 
 /-- First-arm-wins deduplication over a weakly sorted case list, mirroring `mp_dedup_sorted`
-    in `zed/compiler/match_switch/plan.zed`: skips any subsequent entry whose key equals the
+    in `zed/selfhost/codegen/match_plan.zed`: skips any subsequent entry whose key equals the
     immediately kept predecessor's key. -/
 def dedupSortedAux (prev : Word64) : List SwitchCase → List SwitchCase
   | [] => []

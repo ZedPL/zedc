@@ -1,6 +1,6 @@
 /-
   Wave 15 (#160): Caller-Growth-Bounded Inliner & Cold ElseHandle No-Inline Guard.
-  Matches `crates/zed-opt/src/inline_budget.rs`. Complete kernel-checked proofs.
+  Matches `zed/selfhost/opt/inline_budget.zed`. Complete kernel-checked proofs.
 -/
 
 namespace ZedVerify.BoundedInlinerColdGuardSound
@@ -31,7 +31,7 @@ def effectiveTotalCeiling (inp : SitePolicyInput) : Nat :=
   if hasReserve then maxCallerTotalNodes + hotOrSingleUseReserve
   else maxCallerTotalNodes
 
-/-- Mirrors `allow_site_inline` policy in `crates/zed-opt/src/inline_budget.rs`. -/
+/-- Mirrors `allow_site_inline` policy in `zed/selfhost/opt/inline_budget.zed`. -/
 def allowSiteInline (inp : SitePolicyInput) : Bool :=
   if inp.isColdElse && inp.nodeCount > maxColdElseInlineNodes then
     false

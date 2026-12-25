@@ -2,27 +2,27 @@
   Wave 19A (#183): Zero-Trust Soundness Proofs for Wave 2A-2 RT / Codegen / Opt Passes.
   Covers four `#183` subsystems with 32 theorems, 1:1 axiom guards, and 8 negative controls:
   1. `FlatSlab`/`FlatVec` unique-owner in-place reuse & 8-byte freelist alignment preservation
-     (`crates/zed-rt/src/flat_slab.rs`, `crates/zed-rt/src/flat_vec.rs`).
+     (`zed/selfhost/rt/flat_slab.zed`, `zed/selfhost/rt/flat_vec.zed`).
   2. `StaticStrEq` word-level compare, length-guard equivalence & elision guards
-     (`crates/zed-codegen/src/ssa_str_eq_static.rs`, `crates/zed-codegen/src/rt_str_eq.rs`).
+     (`zed/selfhost/codegen/rt_str_eq.zed` (archived `v0.9.0` static str-eq pass; see `BOOTSTRAP.md`)).
   3. `FoldPlanF32` exact superaccumulator algebra & Neumaier compensated reduction soundness
-     (`crates/zed-opt/src/fold_plan_exact.rs`, `crates/zed-opt/src/fold_plan_f32.rs`).
+     (`zed/selfhost/opt/fold_plan_exact.zed`, `zed/selfhost/opt/fold_plan_f32.zed`).
   4. `SsaFlatMutHeaderLicm` preheader header-load invariant & undo-table preservation
-     (`crates/zed-codegen/src/ssa_flat_header_licm.rs`, `ssa_flat_header_licm_ext.rs`).
+     (`zed/selfhost/codegen/ssa_flat_header_licm.zed`, `zed/selfhost/codegen/ssa_flat_header_licm_ext.zed`).
 -/
 
 namespace ZedVerify.Wave2A2RtCodegenSound
 
 /-! ## Section 1: FlatSlab / FlatVec Unique-Owner Reuse & Freelist Alignment -/
 
-/-- `HEADER_SIZE` (24 bytes) and `BUCKET_COUNT` (64) from `crates/zed-rt/src/flat_slab.rs`. -/
+/-- `HEADER_SIZE` (24 bytes) and `BUCKET_COUNT` (64) from `zed/selfhost/rt/flat_slab.zed`. -/
 def headerSize : Nat := 24
 def bucketCount : Nat := 64
 
 /-- Exact byte size for freelist bucket `b` (`cap = b + 1` trailing `u64` slots). -/
 def sizeForBucket (b : Nat) : Nat := headerSize + (b + 1) * 8
 
-/-- Mirrors `bucket_for_size` in `crates/zed-rt/src/flat_slab.rs`. -/
+/-- Mirrors `bucket_for_size` in `zed/selfhost/rt/flat_slab.zed`. -/
 def bucketForSize (bytes : Nat) : Option Nat :=
   if bytes ≥ headerSize + 8 then
     if (bytes - (headerSize + 8)) % 8 = 0 ∧ (bytes - (headerSize + 8)) / 8 < bucketCount then
@@ -30,11 +30,11 @@ def bucketForSize (bytes : Nat) : Option Nat :=
     else none
   else none
 
-/-- Mirrors `bucket_for_cap` / `try_recycle_flat_cap` in `crates/zed-rt/src/flat_slab.rs`. -/
+/-- Mirrors `bucket_for_cap` / `try_recycle_flat_cap` in `zed/selfhost/rt/flat_slab.zed`. -/
 def bucketForCap (cap : Nat) : Option Nat :=
   if 1 ≤ cap ∧ cap ≤ bucketCount then some (cap - 1) else none
 
-/-- Mirrors `grown_cap` in `crates/zed-rt/src/flat_vec.rs`. -/
+/-- Mirrors `grown_cap` in `zed/selfhost/rt/flat_vec.zed`. -/
 def grownCap (len : Nat) : Nat := max 4 (max (len * 2) (len + 1))
 
 /-- Mutation dispatch decision for `FlatVec` set/push under Perceus refcount `rc`. -/
@@ -119,7 +119,7 @@ theorem neg_shared_rc2_forces_cow :
 
 /-! ## Section 2: StaticStrEq Word-Level Compare & Length-Guard Equivalence -/
 
-/-- Runtime `Word` string representations mirrored from `crates/zed-codegen/src/rt_str_eq.rs`. -/
+/-- Runtime `Word` string representations mirrored from `zed/selfhost/codegen/rt_str_eq.zed`. -/
 inductive StrWord where
   | smallStr (bytes : List Nat)
   | ropeLeaf (bytes : List Nat)
@@ -148,7 +148,7 @@ def staticStrEqFast (w : StrWord) (lit : List Nat) : Bool :=
   | .ropeConcat cs => decide (cs.flatten.length = lit.length) && decide (cs.flatten = lit)
   | .nonStr _ => false
 
-/-- Mirrors `StaticStrEqPlan::build` elision eligibility in `ssa_str_eq_static.rs`. -/
+/-- Mirrors `StaticStrEqPlan::build` elision eligibility in `zed/selfhost/codegen/rt_str_eq.zed`. -/
 def strElideAllowed (optOn cryptosafe atomic escapes nonEqUse : Bool) : Bool :=
   optOn && !cryptosafe && !atomic && !escapes && !nonEqUse
 
@@ -201,7 +201,7 @@ theorem neg_atomic_or_escape_rejected :
 
 /-! ## Section 3: FoldPlanF32 Exact Superaccumulator & Neumaier Compensated Soundness -/
 
-/-- Exact associative `f32`/`f64` superaccumulator state (`crates/zed-opt/src/fold_plan_exact.rs`). -/
+/-- Exact associative `f32`/`f64` superaccumulator state (`zed/selfhost/opt/fold_plan_exact.zed`). -/
 inductive ExactAcc where
   | empty
   | finite (sum : Int) (sawPosOrNz : Bool)
@@ -263,7 +263,7 @@ theorem neg_uncomp_loses_residual (s x err : Int) (herr : err ≠ 0) :
 
 /-! ## Section 4: SsaFlatMutHeaderLicm Preheader Invariant Preservation -/
 
-/-- Object tag classification for preheader header hoisting (`ssa_flat_header_licm_ext.rs`). -/
+/-- Object tag classification for preheader header hoisting (`zed/selfhost/codegen/ssa_flat_header_licm_ext.zed`). -/
 inductive ObjTagKind where
   | flatI64
   | flatF64
@@ -289,7 +289,7 @@ structure HeapHeader where
   len : Nat
   deriving Repr, DecidableEq
 
-/-- Mirrors `emit_preheader_flat_header` in `crates/zed-codegen/src/ssa_flat_header_licm_ext.rs`. -/
+/-- Mirrors `emit_preheader_flat_header` in `zed/selfhost/codegen/ssa_flat_header_licm_ext.zed`. -/
 def preheaderHoist (h : HeapHeader) : Nat × Nat :=
   if h.isHeapPtr && isFlatTag h.tag then (tagCode h.tag, h.len) else (0, 0)
 

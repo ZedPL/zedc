@@ -1,7 +1,7 @@
 /-
   ZedVerify.UnboxedF64Conv — Machine-checked Lean 4 soundness proofs for
   unboxed `F64` conversion, truncation fusion, NaN canonicalization deferral,
-  and union type-tag specialization (`crates/zed-codegen/src/ssa_f64_conv.rs`):
+  and union type-tag specialization (`zed/selfhost/codegen/ssa_f64_conv.zed`):
   * Exact IEEE-754 binary64 integer bounds `MAX_LOSSLESS_I64_IN_F64 = 2^53`
     and `MAX_EXACT_I64_IN_F64 = 2^63 - 1024`,
   * Lossless `CastToInt(CastToF64(n)) = n` for `|n| ≤ 2^53` plus non-injective

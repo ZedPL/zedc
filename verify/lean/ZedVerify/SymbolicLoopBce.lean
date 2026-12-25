@@ -1,6 +1,6 @@
 /-
   ZedVerify.SymbolicLoopBce — Machine-checked Lean 4 soundness proofs for
-  Wave #73 symbolic loop BCE (`crates/zed-codegen/src/proof_opts_bce*.rs`):
+  Wave #73 symbolic loop BCE (`zed/selfhost/codegen/proof_opts_bce*.zed`):
   * `ElseHandle` `+1 caught_atom` parameter-offset preservation (`body.params <-> ins`
     with `skip = 0` vs `handler.params[1..] <-> ins` with `skip = 1`),
   * Invariant `Theta` output aliasing (`nv == p -> o == iv`), preserving array length
