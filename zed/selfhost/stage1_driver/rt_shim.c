@@ -3462,6 +3462,9 @@ double s1_f64_from_bits(int64_t bits) {
     uint64_t u = __builtin_expect(g_s1_slow_flags == 0u, 1)
         ? (uint64_t)bits
         : s1_int_to_u64_bits(bits);
+    if ((u & 0x7FFFFFFFFFFFFFFFULL) > 0x7FF0000000000000ULL) {
+        u = 0x7FF8000000000000ULL;
+    }
     double x = 0.0;
     memcpy(&x, &u, sizeof(x));
     return x;
@@ -8984,7 +8987,9 @@ S1_INLINE double s1_u64_to_dbl(uint64_t u) {
     return x;
 }
 S1_INLINE int s1_f64_signbit(double x) {
-    return (int)(s1_dbl_to_u64(x) >> 63);
+    uint64_t u = s1_dbl_to_u64(x);
+    if ((u & 0x7FFFFFFFFFFFFFFFULL) > 0x7FF0000000000000ULL) return 0;
+    return (int)(u >> 63);
 }
 S1_INLINE int s1_f64_isnan(double x) {
     return (s1_dbl_to_u64(x) & 0x7FFFFFFFFFFFFFFFULL) > 0x7FF0000000000000ULL;
@@ -12562,6 +12567,12 @@ int64_t s1_f64_bits_binary(int64_t op, int64_t a_bits, int64_t b_bits) {
         case 0: r = s1_f64_pow(a, b); break;                    /* pow */
         case 1: {                                               /* copysign */
             uint64_t ua = s1_int_to_u64_bits(a_bits), ub = s1_int_to_u64_bits(b_bits);
+            if ((ua & 0x7FFFFFFFFFFFFFFFULL) > 0x7FF0000000000000ULL) {
+                return (int64_t)0x7FF8000000000000ULL;
+            }
+            if ((ub & 0x7FFFFFFFFFFFFFFFULL) > 0x7FF0000000000000ULL) {
+                ub = 0x7FF8000000000000ULL;
+            }
             return (int64_t)((ua & ~(1ULL << 63)) | (ub & (1ULL << 63)));
         }
         case 2: r = s1_f64_min(a, b); break;                    /* min_ieee (IEEE 754-2019 minimum) */
@@ -13901,7 +13912,7 @@ int64_t s1_memo1_store_exit(int64_t fn_id, int64_t arg, int64_t res) {
 
 static double s1_f64_fma_impl(double a, double b, double c) {
     /* Pure C99 zero-libm Dekker-Veltkamp exact product + TwoSum (exact for two_prod & range reduction). */
-    if (a != a || b != b || c != c) return a + b + c;
+    if (a != a || b != b || c != c) return s1_f64_qnan();
     double p = a * b;
     if (p == 0.0 || p == s1_f64_pos_inf() || p == s1_f64_neg_inf() || c == s1_f64_pos_inf() || c == s1_f64_neg_inf()) {
         return p + c;
@@ -13924,7 +13935,8 @@ static double s1_f64_fma_impl(double a, double b, double c) {
 }
 
 double s1_f64_fma(int64_t a_bits, int64_t b_bits, int64_t c_bits) {
-    return s1_f64_fma_impl(s1_f64_from_bits(a_bits), s1_f64_from_bits(b_bits), s1_f64_from_bits(c_bits));
+    double r = s1_f64_fma_impl(s1_f64_from_bits(a_bits), s1_f64_from_bits(b_bits), s1_f64_from_bits(c_bits));
+    return (r != r) ? s1_f64_qnan() : r;
 }
 
 /* --- 10. Exact Arbitrary-Precision Perceus-RC Rationals (`S1_AUX_RAT`) --- */

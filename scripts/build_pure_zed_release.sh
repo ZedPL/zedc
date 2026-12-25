@@ -687,7 +687,8 @@ cmd_build_wasi() {
   mkdir -p "$REPO_ROOT/dist" "$out_dir"
   local stage_dir
   stage_dir="$(mktemp -d "$REPO_ROOT/dist/wasi_stage.XXXXXX")"
-  trap 'cleanup_wasi_stage "$stage_dir"' EXIT INT TERM
+  # shellcheck disable=SC2064
+  trap "cleanup_wasi_stage $(printf %q "$stage_dir")" EXIT INT TERM
 
   local host_tgt host_stage host_out host_zedc
   host_tgt="$(detect_host_target_id)"

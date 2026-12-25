@@ -1,0 +1,494 @@
+//! Red-Then-Green regression tests for Audit S17 (nested-loop spill-promotion register collision in
+//! `x64_v7_avx2_sib_loop.zed`), S18 (`@cryptosafe` secret-indexed memory load/store and unverified
+//! secret-taking call rejection in `ir_validate.zed`), and S19 (canonical NaN sign bit `0` in `copysign`,
+//! `f64_to_bits`, and `sort_f64s`) (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, gi};
+import inst.{CC, OP, REG, X64Inst, inst_mem, inst_ri, inst_rr, inst_zero, mk_inst};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import isa_tiers.{TIER_V3_PLUS_MASK};
+import num.float.{
+    CANON_F64_NAN_BITS,
+    F64_SIGN_MASK,
+    canon_f64_from_bits,
+    canon_f64_new,
+    canon_f64_sort_slice,
+    f64_from_bits,
+    f64_to_bits,
+};
+import stage1_driver.ir_build.{irb_emit_ret_checked, irb_finish, irb_new};
+import stage1_driver.ir_build_ext.{irb_param_ty};
+import stage1_driver.lower_frames.{Emit, ext_pool_new};
+import stage1_driver.lower_v3_for_builtins_ext.{try_lower_math_inline_v3};
+import x64_pmu_opt_helpers.{x64_mach_build_cfg};
+import x64_v7_avx2_sib_helpers.{V7Ctx, x64_v7_solve_liveness};
+import x64_v7_avx2_sib_loop.{x64_v7_loop_spill_promote};
+
+local A_K = {
+    #csCallBit -> 64,
+    #csArgShift -> 7,
+    #negNanHi -> -2251799813685248,
+    #posOneBits -> 4607182418800017408,
+    #negOneBits -> -4616189618054758400,
+    #posTwoHalfBits -> 4612811918334230528,
+    #negTwoHalfBits -> -4610560118520545280,
+    #negZeroBits -> -9223372036854775808,
+};
+
+local mk_v7_ctx(ins: [X64Inst], has_r: [int], csym: [int], bt: [int]) -> V7Ctx {
+    n = ins.len;
+    it = loop k {
+        initial .a = fill_ints(n + 1, 0);
+        while k < n;
+        t = gi(bt, k, -1);
+        if t >= 0 && t <= n {
+            a' = a.set(t, 1);
+        };
+    }.a;
+    cfg = x64_mach_build_cfg(ins, has_r, it, bt);
+    V7Ctx(cfg:, ins:, keep: fill_ints(n, 1), has_r:, csym:, bt:, esc: false, hf: true)
+}
+
+/// Builds the 19-instruction nested-loop shape where outer back-edge (blk 2 -> blk 1) precedes inner loop
+/// (blk 3 preheader writing `[rbp-16]`, blk 4 self-loop reloading `[rbp-16]`, blk 5 -> blk 2, blk 6 exit).
+local mk_s17_nested_gpr_ctx() -> V7Ctx {
+    ins: [X64Inst] = [
+        // Blk 0 (0..3): outer preheader storing `[rbp-8]`
+        mk_inst(OP[#push_r], 0, REG[#rbp], 0, 0, 0, 0, 0),
+        inst_rr(OP[#mov_rr], REG[#rbp], REG[#rsp]),
+        inst_ri(OP[#sub_ri], REG[#rsp], 16),
+        inst_mem(OP[#store_mem], REG[#rbp], REG[#rdi], -8),
+        // Blk 1 (4..6): outer header reloading `[rbp-8]`
+        inst_mem(OP[#load_mem], REG[#rcx], REG[#rbp], -8),
+        inst_rr(OP[#cmp_rr], REG[#rdx], REG[#rcx]),
+        mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#ge], 0, 0),
+        // Blk 2 (7..8): outer back-edge `2 -> 1` (scanned BEFORE inner loop blk 4!)
+        inst_ri(OP[#add_ri], REG[#rdx], 1),
+        mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0),
+        // Blk 3 (9..11): inner preheader writing `[rbp-16]` (not outer-invariant!) + exit guard
+        inst_mem(OP[#store_mem], REG[#rbp], REG[#rdx], -16),
+        inst_rr(OP[#cmp_rr], REG[#rax], REG[#rdx]),
+        mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#ge], 0, 0),
+        // Blk 4 (12..14): inner self-loop `4 -> 4` reloading `[rbp-16]`
+        inst_mem(OP[#load_mem], REG[#rcx], REG[#rbp], -16),
+        inst_rr(OP[#add_rr], REG[#rax], REG[#rcx]),
+        mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#l], 0, 0),
+        // Blk 5 (15): join back to outer latch blk 2
+        mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0),
+        // Blk 6 (16..18): epilogue (total = 19 instructions!)
+        inst_ri(OP[#add_ri], REG[#rsp], 16),
+        mk_inst(OP[#pop_r], REG[#rbp], 0, 0, 0, 0, 0, 0),
+        inst_zero(OP[#ret]),
+    ];
+    n = ins.len;
+    bt = fill_ints(n, -1).set(6, 9).set(8, 4).set(11, 16).set(14, 12).set(15, 7);
+    mk_v7_ctx(ins, fill_ints(n, 0), fill_ints(n, 0), bt)
+}
+
+/// Builds a nested-loop shape with a call in the outer loop and saved `r12`/`r13` callee-saved GPRs, plus a
+/// nested XMM spill-promotion shape proving distinct callee-saved GPRs and distinct XMMs.
+local mk_s17_nested_callee_ctx() -> V7Ctx {
+    ins: [X64Inst] = [
+        // Blk 0 (0..6): prologue saving r12, r13 + store `[rbp-8]`
+        mk_inst(OP[#push_r], 0, REG[#rbp], 0, 0, 0, 0, 0),
+        inst_rr(OP[#mov_rr], REG[#rbp], REG[#rsp]),
+        mk_inst(OP[#push_r], 0, REG[#r12], 0, 0, 0, 0, 0),
+        mk_inst(OP[#push_r], 0, REG[#r13], 0, 0, 0, 0, 0),
+        inst_ri(OP[#sub_ri], REG[#rsp], 16),
+        inst_mem(OP[#store_mem], REG[#rbp], REG[#rdi], -8),
+        inst_mem(OP[#store_mem], REG[#rbp], REG[#rsi], -16),
+        // Blk 1 (7..10): outer header with call (forces callee-saved regs!) + reload `[rbp-8]`
+        mk_inst(OP[#call_rel32], 0, 0, 0, 0, 0, 0, 0),
+        inst_mem(OP[#load_mem], REG[#rcx], REG[#rbp], -8),
+        inst_rr(OP[#cmp_rr], REG[#rbx], REG[#rcx]),
+        mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#ge], 0, 0),
+        // Blk 2 (11..12): outer back-edge `2 -> 1`
+        inst_ri(OP[#add_ri], REG[#rbx], 1),
+        mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0),
+        // Blk 3 (13..15): inner preheader writing `[rbp-16]` + exit guard
+        inst_mem(OP[#store_mem], REG[#rbp], REG[#rbx], -16),
+        inst_rr(OP[#cmp_rr], REG[#r14], REG[#rbx]),
+        mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#ge], 0, 0),
+        // Blk 4 (16..19): inner loop with call + reload `[rbp-16]`
+        mk_inst(OP[#call_rel32], 0, 0, 0, 0, 0, 0, 0),
+        inst_mem(OP[#load_mem], REG[#rcx], REG[#rbp], -16),
+        inst_rr(OP[#add_rr], REG[#r14], REG[#rcx]),
+        mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#l], 0, 0),
+        // Blk 5 (20): back to blk 2
+        mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0),
+        // Blk 6 (21..25): epilogue restoring r13, r12
+        inst_ri(OP[#add_ri], REG[#rsp], 16),
+        mk_inst(OP[#pop_r], REG[#r13], 0, 0, 0, 0, 0, 0),
+        mk_inst(OP[#pop_r], REG[#r12], 0, 0, 0, 0, 0, 0),
+        mk_inst(OP[#pop_r], REG[#rbp], 0, 0, 0, 0, 0, 0),
+        inst_zero(OP[#ret]),
+    ];
+    n = ins.len;
+    hr = fill_ints(n, 0).set(7, 1).set(16, 1);
+    bt = fill_ints(n, -1).set(10, 13).set(12, 7).set(15, 21).set(19, 16).set(20, 11);
+    mk_v7_ctx(ins, hr, fill_ints(n, 0), bt)
+}
+
+local mk_s17_nested_xmm_ctx() -> V7Ctx {
+    ins: [X64Inst] = [
+        mk_inst(OP[#push_r], 0, REG[#rbp], 0, 0, 0, 0, 0),
+        inst_rr(OP[#mov_rr], REG[#rbp], REG[#rsp]),
+        inst_ri(OP[#sub_ri], REG[#rsp], 16),
+        inst_mem(OP[#movsd_store], REG[#rbp], 0, -8),
+        inst_mem(OP[#movsd_store], REG[#rbp], 1, -16),
+        inst_mem(OP[#movsd_load], 2, REG[#rbp], -8),
+        inst_rr(OP[#addsd], 0, 2),
+        mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#ge], 0, 0),
+        inst_ri(OP[#add_ri], REG[#rdx], 1),
+        mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0),
+        inst_mem(OP[#movsd_store], REG[#rbp], 0, -16),
+        inst_rr(OP[#cmp_rr], REG[#rax], REG[#rdx]),
+        mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#ge], 0, 0),
+        inst_mem(OP[#movsd_load], 3, REG[#rbp], -16),
+        inst_rr(OP[#addsd], 0, 3),
+        mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#l], 0, 0),
+        mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0),
+        inst_ri(OP[#add_ri], REG[#rsp], 16),
+        mk_inst(OP[#pop_r], REG[#rbp], 0, 0, 0, 0, 0, 0),
+        inst_zero(OP[#ret]),
+    ];
+    n = ins.len;
+    bt = fill_ints(n, -1).set(7, 10).set(9, 5).set(12, 17).set(15, 13).set(16, 8);
+    mk_v7_ctx(ins, fill_ints(n, 0), fill_ints(n, 0), bt)
+}
+
+/// S17: Proves outer & inner loops get DISTINCT registers (never colliding on `r10`, `r12`, or `xmm8`).
+local test_s17_nested_loop_spill_promote() -> bool {
+    cx_g = mk_s17_nested_gpr_ctx();
+    (_, pre_g, ch_g) = x64_v7_loop_spill_promote(cx_g, x64_v7_solve_liveness(cx_g));
+    ok_g = ch_g == 2
+        && pre_g[0].len == 1
+        && pre_g[3].len == 1
+        && pre_g[0][0].dst == REG[#r10]
+        && pre_g[3][0].dst != REG[#r10]
+        && pre_g[3][0].dst != pre_g[0][0].dst;
+
+    cx_c = mk_s17_nested_callee_ctx();
+    (_, pre_c, ch_c) = x64_v7_loop_spill_promote(cx_c, x64_v7_solve_liveness(cx_c));
+    ok_c = ch_c == 2
+        && pre_c[0].len == 1
+        && pre_c[3].len == 1
+        && pre_c[0][0].dst == REG[#r12]
+        && pre_c[3][0].dst == REG[#r13]
+        && pre_c[3][0].dst != pre_c[0][0].dst;
+
+    cx_x = mk_s17_nested_xmm_ctx();
+    (_, pre_x, ch_x) = x64_v7_loop_spill_promote(cx_x, x64_v7_solve_liveness(cx_x));
+    ok_x = ch_x == 2 && pre_x[0].len == 1 && pre_x[3].len == 1 && pre_x[3][0].dst != pre_x[0][0].dst;
+    ok_g && ok_c && ok_x
+}
+
+local mk_cs_1b(
+    ops: [int],
+    tys: [int],
+    a0: [int],
+    a1: [int],
+    a2: [int],
+    imm: [int],
+    sec: [int],
+    cargs: [int],
+) -> IrFunc = IrFunc(
+    cryptosafe: true,
+    host_features: TIER_V3_PLUS_MASK,
+    num_blocks: 1,
+    block_start: [0],
+    block_len: [ops.len],
+    ops:,
+    types: tys,
+    a0:,
+    a1:,
+    a2:,
+    imm:,
+    secret: sec,
+    call_args: cargs,
+    phi_dsts: [],
+    phi_srcs: [],
+);
+
+/// S18a: Verifies `ir_validate` rejects secret-indexed loads/stores/LUTs & accepts public-indexed mem ops.
+local test_s18_cryptosafe_mem() -> bool {
+    // 1. Secret-indexed address load: `addr = base + (sec_idx << 3); load_i64(addr)` -> REJECT!
+    fn_sec_idx_ld = mk_cs_1b(
+        [IR[#param], IR[#param], IR[#const_i64], IR[#shl], IR[#add], IR[#load_i64], IR[#ret]],
+        fill_ints(7, TY[#i64]),
+        [0, 0, 0, 1, 0, 4, 5],
+        [0, 0, 0, 2, 3, 0, 0],
+        fill_ints(7, 0),
+        [0, 1, 3, 0, 0, 0, 0],
+        [0, 1, 0, 0, 0, 0, 0],
+        [],
+    );
+    // 2. Public-indexed address load: `addr = base + (pub_idx << 3); load_i64(addr)` -> ACCEPT!
+    fn_pub_idx_ld = fn_sec_idx_ld with { secret = fill_ints(7, 0) };
+    // 3. Secret-indexed store address -> REJECT! Public store address with secret value -> ACCEPT!
+    fn_sec_st_addr = mk_cs_1b(
+        [IR[#param], IR[#param], IR[#add], IR[#store_i64], IR[#ret]],
+        fill_ints(5, TY[#i64]),
+        [0, 0, 0, 2, 0],
+        [0, 0, 1, 0, 0],
+        fill_ints(5, 0),
+        [0, 1, 0, 0, 0],
+        [0, 1, 0, 0, 0],
+        [],
+    );
+    fn_pub_st_sec_val = mk_cs_1b(
+        [IR[#param], IR[#param], IR[#store_i64], IR[#ret]],
+        fill_ints(4, TY[#i64]),
+        [0, 0, 0, 0],
+        [0, 0, 1, 0],
+        fill_ints(4, 0),
+        [0, 1, 0, 0],
+        [0, 1, 0, 0],
+        [],
+    );
+    // 4. Secret rodata LUT index -> REJECT!
+    fn_sec_lut = mk_cs_1b(
+        [IR[#param], IR[#rodata_lut_load], IR[#ret]],
+        fill_ints(3, TY[#i64]),
+        [0, 0, 1],
+        [0, 0, 0],
+        [0, 0, 0],
+        [0, 0, 0],
+        [1, 0, 0],
+        [],
+    );
+    ir_validate(fn_sec_idx_ld) is #cryptoViolation
+        && ir_validate(fn_pub_idx_ld) is [int]
+        && ir_validate(fn_sec_st_addr) is #cryptoViolation
+        && ir_validate(fn_pub_st_sec_val) is [int]
+        && ir_validate(fn_sec_lut) is #cryptoViolation
+}
+
+/// S18b: Verifies `ir_validate` rejects unverified secret-taking calls & accepts public/verified calls.
+local test_s18_cryptosafe_calls() -> bool {
+    // 1. Direct calls (`IR[#call]`, `IR[#call_word]`, `IR[#tail_call]`) with secret arg & imm==0 -> REJECT!
+    fn_call_sec = mk_cs_1b(
+        [IR[#param], IR[#param], IR[#call], IR[#ret]],
+        fill_ints(4, TY[#i64]),
+        [0, 0, 1, 2],
+        [0, 0, 0, 0],
+        [0, 0, 2, 0],
+        [0, 1, 0, 0],
+        [0, 1, 0, 0],
+        [0, 1],
+    );
+    fn_cw_sec = mk_cs_1b(
+        [IR[#param], IR[#param], IR[#call_word], IR[#word_hi], IR[#ret]],
+        fill_ints(5, TY[#i64]),
+        [0, 0, 1, 2, 3],
+        [0, 0, 0, 0, 0],
+        [0, 0, 2, 0, 0],
+        [0, 1, 0, 0, 0],
+        [0, 1, 0, 0, 0],
+        [0, 1],
+    );
+    fn_tc_sec = mk_cs_1b(
+        [IR[#param], IR[#param], IR[#tail_call]],
+        fill_ints(3, TY[#i64]),
+        [0, 0, 1],
+        [0, 0, 0],
+        [0, 0, 2],
+        [0, 1, 0],
+        [0, 1, 0],
+        [0, 1],
+    );
+    // 2. Indirect call with public fn ptr but secret arg -> REJECT!
+    fn_ind_sec_arg = mk_cs_1b(
+        [IR[#param], IR[#param], IR[#call_indirect], IR[#ret]],
+        fill_ints(4, TY[#i64]),
+        [0, 0, 0, 2],
+        [0, 0, 0, 0],
+        [0, 0, 1, 0],
+        [0, 1, 0, 0],
+        [0, 1, 0, 0],
+        [1],
+    );
+    // 3. Public-arg call -> ACCEPT! Verified `@cryptosafe` call matching param mask -> ACCEPT!
+    fn_call_pub = fn_call_sec with { secret = fill_ints(4, 0) };
+    good_imm = bitOr(A_K[#csCallBit], shl(2, A_K[#csArgShift]));
+    bad_imm = bitOr(A_K[#csCallBit], shl(1, A_K[#csArgShift]));
+    fn_call_cs_ok = fn_call_sec with { imm = [0, 1, good_imm, 0] };
+    fn_call_cs_bad = fn_call_sec with { imm = [0, 1, bad_imm, 0] };
+    ir_validate(fn_call_sec) is #cryptoViolation
+        && ir_validate(fn_cw_sec) is #cryptoViolation
+        && ir_validate(fn_tc_sec) is #cryptoViolation
+        && ir_validate(fn_ind_sec_arg) is #cryptoViolation
+        && ir_validate(fn_call_pub) is [int]
+        && ir_validate(fn_call_cs_ok) is [int]
+        && ir_validate(fn_call_cs_bad) is #cryptoViolation
+}
+
+local test_s18_cryptosafe_mem_and_calls() -> bool = test_s18_cryptosafe_mem() && test_s18_cryptosafe_calls();
+
+/// Evaluates the single-block branchless `copysign` IR emitted by `try_lower_math_inline_v3` on raw bits.
+local eval_copysign_ir(irf: IrFunc, bx: int, by: int) -> int {
+    loop i {
+        initial .iv: [int] = [];
+        initial .ret = -1;
+        while i < irf.ops.len;
+        op = gi(irf.ops, i, -1);
+        a0 = gi(irf.a0, i, 0);
+        a1 = gi(irf.a1, i, 0);
+        a2 = gi(irf.a2, i, 0);
+        im = gi(irf.imm, i, 0);
+        (nv, nr) = if op == IR[#param] { (if im == 0 then bx else by, ret) } else if op == IR[#const_i64] {
+            (im, ret)
+        } else if op == IR[#f64_to_bits] || op == IR[#f64_from_bits] { (gi(iv, a0, 0), ret) } else if op
+            == IR[#and] { (bitAnd(gi(iv, a0, 0), gi(iv, a1, 0)), ret) } else if op == IR[#or] {
+            (bitOr(gi(iv, a0, 0), gi(iv, a1, 0)), ret)
+        } else if op == IR[#cmp] {
+            (x, y) = (gi(iv, a0, 0), gi(iv, a1, 0));
+            c = if a2 == CC[#g] then x > y else if a2 == CC[#l] then x < y else x == y;
+            (if c then 1 else 0, ret)
+        } else if op == IR[#select] {
+            (if gi(iv, a0, 0) != 0 then gi(iv, a1, 0) else gi(iv, a2, 0), ret)
+        } else if op == IR[#ret] { (0, gi(iv, a0, 0)) } else { (0, ret) };
+        (iv', ret') = (iv.push(nv), nr);
+    }.ret
+}
+
+/// Total-order `f64` insertion sort matching `algo.sort_search.sort_f64s`
+/// (`-Inf < -0.0 < +0.0 < +Inf < +NaN`, canonicalizing all NaNs to `+NaN`).
+local sort_f64s_total(xs: [f64]) -> [f64] {
+    qnan = copysign(0.0 / 0.0, 1.0);
+    lt = (a: f64, b: f64) -> if a != a { false } else if b != b { true } else if a < b { true } else if a
+        > b { false } else { copysign(1.0, a) < 0.0 && !(copysign(1.0, b) < 0.0) };
+    loop i {
+        initial .a = xs;
+        while i < a.len;
+        key = if a[i] != a[i] then qnan else a[i];
+        sh = loop {
+            initial .b = a;
+            initial .j = i - 1;
+            initial .go = true;
+            while go && j >= 0;
+            v = b[j];
+            if lt(key, v) {
+                (b', j') = (b.set(j + 1, v), j - 1);
+            } else {
+                go' = false;
+            };
+        };
+        a' = sh.b.set(sh.j + 1, key);
+    }.a
+}
+
+local is_canon_nan(x: f64) -> bool = x != x
+    && !(copysign(1.0, x) < 0.0)
+    && f64_to_bits(x) == CANON_F64_NAN_BITS;
+
+/// Checks lowered `copysign` IR contains canonical NaN guard ops (`f64_to_bits`, `cmp`, `select`,
+/// `f64_from_bits`) and evaluates negative/payload NaN and `-0.0` cases bit-exactly.
+local verify_copysign_ir(irf: IrFunc) -> bool {
+    st = loop i {
+        initial .to_b = 0;
+        initial .from_b = 0;
+        initial .cmps = 0;
+        initial .sels = 0;
+        while i < irf.ops.len;
+        op = gi(irf.ops, i, -1);
+        to_b' = if op == IR[#f64_to_bits] then to_b + 1 else to_b;
+        from_b' = if op == IR[#f64_from_bits] then from_b + 1 else from_b;
+        cmps' = if op == IR[#cmp] then cmps + 1 else cmps;
+        sels' = if op == IR[#select] then sels + 1 else sels;
+    };
+    ir_validate(irf) is [int]
+        && st.to_b >= 2
+        && st.from_b >= 1
+        && st.cmps >= 2
+        && st.sels >= 2
+        && eval_copysign_ir(irf, A_K[#posOneBits], A_K[#negNanHi]) == A_K[#posOneBits]
+        && eval_copysign_ir(irf, A_K[#negTwoHalfBits], A_K[#negNanHi]) == A_K[#posTwoHalfBits]
+        && eval_copysign_ir(irf, A_K[#negNanHi], A_K[#negOneBits]) == CANON_F64_NAN_BITS
+        && eval_copysign_ir(irf, A_K[#negNanHi] + 1, A_K[#negOneBits]) == CANON_F64_NAN_BITS
+        && eval_copysign_ir(irf, A_K[#posOneBits], A_K[#negZeroBits]) == A_K[#negOneBits]
+        && eval_copysign_ir(irf, A_K[#negOneBits], 0) == A_K[#posOneBits]
+}
+
+/// S19: Verifies canonical NaN sign bit `0` (`0x7ff8000000000000`) in lowered `copysign` IR, runtime
+/// `rt_shim.c` math/bit helpers, `f64_to_bits`/`f64_from_bits`, and `algo.sort_search.sort_f64s`.
+local test_s19_canonical_nan_sign_bit() -> bool {
+    (b1, px) = irb_param_ty(irb_new(false), 0, TY[#f64], 0);
+    (b2, py) = irb_param_ty(b1, 1, TY[#f64], 0);
+    ir_ok = match try_lower_math_inline_v3(
+        Emit(b: b2, exts: ext_pool_new()),
+        "copysign",
+        [#val(px, #f64), #val(py, #f64)],
+    ) {
+        #notInline -> false,
+        (em1, #val(vo, #f64)) -> verify_copysign_ir(irb_finish(irb_emit_ret_checked(em1.b, vo, []))),
+        _ -> false,
+    };
+    z = 0.0;
+    n_div = z / z;
+    n_neg = -(0.0 / 0.0);
+    n_sqrt = sqrt(-1.0);
+    n_pow = pow(-2.0, 0.5);
+    n_min = min_ieee(1.0, n_neg);
+    n_max = max_ieee(1.0, n_neg);
+    n_log = log(-1.0);
+    rt_cs_ok = !(copysign(1.0, n_pow) < 0.0)
+        && !(copysign(1.0, n_min) < 0.0)
+        && !(copysign(1.0, n_max) < 0.0)
+        && !(copysign(1.0, n_log) < 0.0)
+        && copysign(1.0, -0.0) < 0.0
+        && copysign(-2.5, n_pow) == 2.5
+        && copysign(-2.5, n_min) == 2.5
+        && copysign(n_neg, -1.0) != copysign(n_neg, -1.0);
+    b_div = f64_to_bits(n_div);
+    b_neg = f64_to_bits(n_neg);
+    b_sqrt = f64_to_bits(n_sqrt);
+    bits_ok = b_div == CANON_F64_NAN_BITS
+        && b_neg == CANON_F64_NAN_BITS
+        && b_sqrt == CANON_F64_NAN_BITS
+        && bitAnd(b_div, F64_SIGN_MASK) == 0
+        && bitAnd(b_neg, F64_SIGN_MASK) == 0
+        && bitAnd(b_sqrt, F64_SIGN_MASK) == 0
+        && f64_to_bits(f64_from_bits(A_K[#negNanHi])) == CANON_F64_NAN_BITS
+        && f64_to_bits(f64_from_bits(A_K[#negNanHi] + 1)) == CANON_F64_NAN_BITS
+        && canon_f64_from_bits(A_K[#negNanHi]).bits == CANON_F64_NAN_BITS;
+    pos_inf = 1.0 / 0.0;
+    neg_inf = -1.0 / 0.0;
+    s = sort_f64s_total([n_div, 2.5, 0.0, neg_inf, -0.0, pos_inf, n_neg, n_sqrt]);
+    cs = canon_f64_sort_slice(
+        [
+            canon_f64_new(n_div),
+            canon_f64_new(neg_inf),
+            canon_f64_new(-0.0),
+            canon_f64_new(0.0),
+            canon_f64_new(pos_inf),
+            canon_f64_from_bits(A_K[#negNanHi]),
+        ],
+    );
+    sort_ok = s.len == 8
+        && s[0] == neg_inf
+        && s[1] == 0.0
+        && 1.0 / s[1] < 0.0
+        && s[2] == 0.0
+        && 1.0 / s[2] > 0.0
+        && s[3] == 2.5
+        && s[4] == pos_inf
+        && is_canon_nan(s[5])
+        && is_canon_nan(s[6])
+        && is_canon_nan(s[7])
+        && cs.len == 6
+        && cs[4].bits == CANON_F64_NAN_BITS
+        && cs[5].bits == CANON_F64_NAN_BITS;
+    ir_ok && rt_cs_ok && bits_ok && sort_ok
+}
+
+/// Native test runner returning `0` iff S17, S18, and S19 regression suites all pass.
+main() -> int {
+    r17 = if test_s17_nested_loop_spill_promote() then 0 else 1;
+    r18 = if test_s18_cryptosafe_mem_and_calls() then 0 else 2;
+    r19 = if test_s19_canonical_nan_sign_bit() then 0 else 4;
+    r17 + r18 + r19
+}
