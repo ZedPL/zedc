@@ -14,7 +14,6 @@
     { id: 'graph_dijkstra', title: 'Graph Dijkstra', cat: 'memory', desc: 'Priority-queue shortest paths over weighted sparse graphs.' },
     { id: 'word_freq_hash', title: 'Word Frequency Hash', cat: 'strings', desc: 'Streaming tokenization and hash-map frequency aggregation.' },
     { id: 'json_escape_scan', title: 'JSON Escape Scan', cat: 'strings', desc: 'Byte-level string scanning and escaped-output construction (0.795x vs. GCC -O3).' },
-    { id: 'levenshtein_dp', title: 'Levenshtein Wavefront DP', cat: 'strings', desc: '2D dynamic-programming table compiled to tiled parallel diagonals (0.896x on bddicken_levenshtein).', optional: true },
   ];
 
   const root = document.documentElement;
