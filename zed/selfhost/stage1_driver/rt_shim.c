@@ -7255,12 +7255,20 @@ static S1MapNode *s1_m_insert_owned(S1MapNode *n, int64_t k, int64_t v, int64_t 
             return n;
         }
         S1MapNode *u = s1_m_ensure_unique(n, kv_rc);
+        if ((s1_m_flags(u) & 3u) != (kv_rc & 3u)) {
+            uint32_t aux = s1_hdr_aux(s1_chdr(u));
+            s1_hdr(u)->meta = s1_meta_pack(S1_KIND_MAP_NODE, (aux & ~3u) | (kv_rc & 3u), 0u);
+        }
         s1_drop_elem(k, kv_rc & 1u);
         s1_drop_elem(u->val, (kv_rc >> 1) & 1u);
         u->val = v;
         return u;
     }
     S1MapNode *u = s1_m_ensure_unique(n, kv_rc);
+    if ((s1_m_flags(u) & 3u) != (kv_rc & 3u)) {
+        uint32_t aux = s1_hdr_aux(s1_chdr(u));
+        s1_hdr(u)->meta = s1_meta_pack(S1_KIND_MAP_NODE, (aux & ~3u) | (kv_rc & 3u), 0u);
+    }
     if (c < 0) {
         u->left = s1_m_insert_owned(u->left, k, v, kkind, kv_rc);
     } else {
@@ -7495,6 +7503,7 @@ int64_t s1_map_set_rc(int64_t m_ptr, int64_t k, int64_t v, int64_t kkind, int64_
     uint32_t kv_rc = (uint32_t)(kv_rc_i & 3);
     if (__builtin_expect(g_s1_slow_flags == 0u, 1)) {
         if (kv_rc == 0u && m != NULL) kv_rc = (uint32_t)((s1_chdr(m)->meta >> 3) & 3u);
+        if (__builtin_expect(kkind == -1, 0)) kv_rc |= 1u;
         if (__builtin_expect(kkind == 0 && (kv_rc & 1u) != 0u, 0)) kkind = -1;
         if (__builtin_expect(kkind == 0 || (kkind == 1 && k != 0), 1)) {
             return (int64_t)(uintptr_t)s1_m_insert_fast(m, k, v, kkind, kv_rc);
@@ -7502,6 +7511,11 @@ int64_t s1_map_set_rc(int64_t m_ptr, int64_t k, int64_t v, int64_t kkind, int64_
         return (int64_t)(uintptr_t)s1_m_insert_owned(m, k, v, kkind, kv_rc);
     }
     if (kv_rc == 0u && m != NULL) kv_rc = s1_m_flags(m);
+    if (__builtin_expect(kkind == -1, 0)) kv_rc |= 1u;
+    if (__builtin_expect(g_zset_cnt != 0u, 0)) {
+        if ((kv_rc & 1u) == 0u && s1_zset_is_tracked(k)) kv_rc |= 1u;
+        if ((kv_rc & 2u) == 0u && s1_zset_is_tracked(v)) kv_rc |= 2u;
+    }
     if (__builtin_expect(kkind == 0 && (kv_rc & 1u) != 0u, 0)) kkind = -1;
     return (int64_t)(uintptr_t)s1_m_insert_owned(m, k, v, kkind, kv_rc);
 }
@@ -7510,6 +7524,7 @@ int64_t s1_map_set(int64_t m_ptr, int64_t k, int64_t v, int64_t kkind) {
     S1MapNode *m = (S1MapNode *)(uintptr_t)m_ptr;
     if (__builtin_expect(g_s1_slow_flags == 0u, 1)) {
         uint32_t kv_rc = m != NULL ? (uint32_t)((s1_chdr(m)->meta >> 3) & 3u) : (kkind != 0 ? 1u : 0u);
+        if (__builtin_expect(kkind == -1, 0)) kv_rc |= 1u;
         if (__builtin_expect(kkind == 0 && (kv_rc & 1u) != 0u, 0)) kkind = -1;
         if (__builtin_expect(kkind == 0 || (kkind == 1 && k != 0), 1)) {
             return (int64_t)(uintptr_t)s1_m_insert_fast(m, k, v, kkind, kv_rc);
@@ -7517,6 +7532,11 @@ int64_t s1_map_set(int64_t m_ptr, int64_t k, int64_t v, int64_t kkind) {
         return (int64_t)(uintptr_t)s1_m_insert_owned(m, k, v, kkind, kv_rc);
     }
     uint32_t kv_rc = m != NULL ? s1_m_flags(m) : (kkind != 0 ? 1u : 0u);
+    if (__builtin_expect(kkind == -1, 0)) kv_rc |= 1u;
+    if (__builtin_expect(g_zset_cnt != 0u, 0)) {
+        if ((kv_rc & 1u) == 0u && s1_zset_is_tracked(k)) kv_rc |= 1u;
+        if ((kv_rc & 2u) == 0u && s1_zset_is_tracked(v)) kv_rc |= 2u;
+    }
     if (__builtin_expect(kkind == 0 && (kv_rc & 1u) != 0u, 0)) kkind = -1;
     return (int64_t)(uintptr_t)s1_m_insert_owned(m, k, v, kkind, kv_rc);
 }
@@ -7525,11 +7545,52 @@ int64_t s1_map_remove(int64_t m_ptr, int64_t k, int64_t kkind) {
     S1MapNode *m = (S1MapNode *)(uintptr_t)m_ptr;
     if (m == NULL) return 0;
     uint32_t kv_rc = s1_m_flags(m);
-    if (__builtin_expect(kkind == 0 && (kv_rc & 1u) != 0u, 0)) kkind = -1;
+    if (__builtin_expect(
+            kkind == 0 && ((kv_rc & 1u) != 0u || (g_zset_cnt != 0u && s1_zset_is_tracked(k))),
+            0)) {
+        kkind = -1;
+    }
     return (int64_t)(uintptr_t)s1_m_remove_owned(m, k, kkind, kv_rc);
 }
 
 static int64_t s1_iset_contains_ptr(int64_t ptr, int64_t val);
+
+static inline const S1MapNode *s1_map_find_node(
+    const S1MapNode *cur,
+    int64_t k,
+    int64_t kkind
+) {
+    if (cur == NULL) return NULL;
+    if (__builtin_expect(
+            kkind == 0 && ((s1_m_flags(cur) & 1u) != 0u || (g_zset_cnt != 0u && s1_zset_is_tracked(k))),
+            0)) {
+        kkind = -1;
+    }
+    if (__builtin_expect(kkind == 0 && g_s1_bigint_active == 0, 1)) {
+        while (cur != NULL) {
+            int64_t ck = cur->key;
+            if (k == ck) return cur;
+            cur = k < ck ? cur->left : cur->right;
+        }
+        return NULL;
+    }
+    if (kkind == 1) {
+        S1StrKeyPref kp = s1_str_key_pref_init(s1_as_str(k));
+        while (cur != NULL) {
+            const S1Str *ck = s1_as_str(cur->key);
+            int c = s1_str_cmp_pref(&kp, ck);
+            if (c == 0) return cur;
+            cur = c < 0 ? cur->left : cur->right;
+        }
+        return NULL;
+    }
+    while (cur != NULL) {
+        int c = s1_key_cmp(k, cur->key, kkind);
+        if (c == 0) return cur;
+        cur = c < 0 ? cur->left : cur->right;
+    }
+    return NULL;
+}
 
 static S1_NOINLINE int64_t s1_map_contains_slow(int64_t m_ptr, int64_t k, int64_t kkind) {
     if (m_ptr != 0) {
@@ -7545,33 +7606,7 @@ static S1_NOINLINE int64_t s1_map_contains_slow(int64_t m_ptr, int64_t k, int64_
             return s1_iset_contains_ptr(m_ptr, k);
         }
     }
-    const S1MapNode *cur = (const S1MapNode *)(uintptr_t)m_ptr;
-    if (cur == NULL) return 0;
-    if (__builtin_expect(kkind == 0 && (s1_m_flags(cur) & 1u) != 0u, 0)) kkind = -1;
-    if (__builtin_expect(kkind == 0 && g_s1_bigint_active == 0, 1)) {
-        while (cur != NULL) {
-            int64_t ck = cur->key;
-            if (k == ck) return 1;
-            cur = k < ck ? cur->left : cur->right;
-        }
-        return 0;
-    }
-    if (kkind == 1) {
-        S1StrKeyPref kp = s1_str_key_pref_init(s1_as_str(k));
-        while (cur != NULL) {
-            const S1Str *ck = s1_as_str(cur->key);
-            int c = s1_str_cmp_pref(&kp, ck);
-            if (c == 0) return 1;
-            cur = c < 0 ? cur->left : cur->right;
-        }
-        return 0;
-    }
-    while (cur != NULL) {
-        int c = s1_key_cmp(k, cur->key, kkind);
-        if (c == 0) return 1;
-        cur = c < 0 ? cur->left : cur->right;
-    }
-    return 0;
+    return s1_map_find_node((const S1MapNode *)(uintptr_t)m_ptr, k, kkind) != NULL ? 1 : 0;
 }
 
 int64_t s1_map_contains(int64_t m_ptr, int64_t k, int64_t kkind) {
@@ -7675,48 +7710,11 @@ static S1_NOINLINE S1Word s1_map_get_slow(
     int64_t nf_tag
 ) {
     if (m_ptr != 0) s1_strict_check_kind(m_ptr, S1_KIND_MAP_NODE, "s1_map_get");
-    const S1MapNode *cur = (const S1MapNode *)(uintptr_t)m_ptr;
-    if (cur == NULL) {
-        S1Word w = {nf_tag, 0};
+    const S1MapNode *hit = s1_map_find_node((const S1MapNode *)(uintptr_t)m_ptr, k, kkind);
+    if (hit != NULL) {
+        s1_dup_elem(hit->val, (s1_m_flags(hit) >> 1) & 1u);
+        S1Word w = {0, hit->val};
         return w;
-    }
-    if (__builtin_expect(kkind == 0 && (s1_m_flags(cur) & 1u) != 0u, 0)) kkind = -1;
-    if (__builtin_expect(kkind == 0 && g_s1_bigint_active == 0, 1)) {
-        while (cur != NULL) {
-            int64_t ck = cur->key;
-            if (k == ck) {
-                s1_dup_elem(cur->val, (s1_m_flags(cur) >> 1) & 1u);
-                S1Word w = {0, cur->val};
-                return w;
-            }
-            cur = k < ck ? cur->left : cur->right;
-        }
-        S1Word w = {nf_tag, 0};
-        return w;
-    }
-    if (kkind == 1) {
-        S1StrKeyPref kp = s1_str_key_pref_init(s1_as_str(k));
-        while (cur != NULL) {
-            const S1Str *ck = s1_as_str(cur->key);
-            int c = s1_str_cmp_pref(&kp, ck);
-            if (c == 0) {
-                s1_dup_elem(cur->val, (s1_m_flags(cur) >> 1) & 1u);
-                S1Word w = {0, cur->val};
-                return w;
-            }
-            cur = c < 0 ? cur->left : cur->right;
-        }
-        S1Word w = {nf_tag, 0};
-        return w;
-    }
-    while (cur != NULL) {
-        int c = s1_key_cmp(k, cur->key, kkind);
-        if (c == 0) {
-            s1_dup_elem(cur->val, (s1_m_flags(cur) >> 1) & 1u);
-            S1Word w = {0, cur->val};
-            return w;
-        }
-        cur = c < 0 ? cur->left : cur->right;
     }
     S1Word w = {nf_tag, 0};
     return w;
