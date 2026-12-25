@@ -1,0 +1,389 @@
+//! Pure type-merge, failure-atom propagation, binary/index/call/atom-ctor type helpers (`PortCaps = []`) for
+//! body-first lambda return-type inference in `zed/selfhost/stage1_driver/`.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import intern.interner.{interner_resolve_or_empty};
+import syntax.ast.{arena_expr};
+import syntax.ast.expr.{ExprIndex};
+import syntax.ast.expr_ops.{BinOp, CallArg};
+import syntax.ast.ids.{ExprId};
+import stage1_driver.const_map.{resolve_const_field_key, resolve_const_map_index_key};
+import stage1_driver.lam_ret_ctx.{has_tagged_any_payload};
+import stage1_driver.lam_ret_guards.{
+    LamEnv,
+    lam_is_arr_idx_guarded,
+    lam_is_map_key_guarded,
+    lam_lookup_const_key_ty,
+    lam_unwrap_ann,
+};
+import stage1_driver.lower_box_pred.{mixed_union_payload};
+import stage1_driver.lower_frames.{LowerRo};
+import stage1_driver.s1_types.{
+    S1Type,
+    s1_assignable_env,
+    s1_coerce_ok_env,
+    s1_expand_alias,
+    s1_type_describe,
+    s1_type_is_tagged,
+    s1_union_members_env,
+    s1_union_merge,
+};
+import stage1_driver.types.{ModuleEnv, parse_int_lit};
+
+/// Safely merges two branch [S1Type]s, returning `#any` if either is `#any` and promoting `#int`/`#f64`.
+lam_merge_ty(a: S1Type, b: S1Type) -> S1Type = if a is #any || b is #any { #any } else if a is #int
+    && b is #f64
+    || a is #f64 && b is #int { #f64 } else { s1_union_merge(a, b) };
+
+/// Merges [b] into optional branch accumulator [acc].
+lam_merge_opt(acc: S1Type | #none, b: S1Type) -> S1Type = match acc {
+    #none -> b,
+    prev -> lam_merge_ty(prev, b),
+};
+
+/// Splits a mixed union [ty] into `(non_atom_inner, failure_atoms)` for operand failure propagation.
+lam_split_failures(aliases: Map(Utf8String, S1Type), ty: S1Type) -> (S1Type, [S1Type]) {
+    ms = s1_union_members_env(aliases, ty);
+    if ms.len <= 1 { (ty, []) } else {
+        st = loop k {
+            initial .vals: [S1Type] = [];
+            initial .atoms: [S1Type] = [];
+            while k < ms.len;
+            m = ms[k];
+            if m is #atom(_) || m is #atomVal(_, _) {
+                atoms' = atoms.push(m);
+            } else {
+                vals' = vals.push(m);
+            };
+        };
+        if st.vals.len == 0 { (ty, []) } else {
+            (if st.vals.len == 1 then st.vals[0] else #union(st.vals), st.atoms)
+        }
+    }
+}
+
+/// Re-attaches propagated failure atoms [atoms] onto [base].
+lam_attach_atoms(base: S1Type, atoms: [S1Type]) -> S1Type = loop k {
+    initial .cur = base;
+    while k < atoms.len;
+    cur' = s1_union_merge(cur, atoms[k]);
+}.cur;
+
+/// Computes binary expression [op] result type for operand types `(lt, rt)` preserving failure atoms.
+lam_binary_res_ty(aliases: Map(Utf8String, S1Type), op: BinOp, lt: S1Type, rt: S1Type) -> S1Type {
+    (li0, lf) = lam_split_failures(aliases, lt);
+    (ri0, rf) = lam_split_failures(aliases, rt);
+    (li, ri) = (s1_expand_alias(aliases, li0), s1_expand_alias(aliases, ri0));
+    core: S1Type = match op {
+        (#eq | #ne | #lt | #le | #gt | #ge | #and | #or | #in | #notIn) -> #bool,
+        (#intDiv | #mod) -> #int,
+        #concat -> match (li, ri) {
+            (#array(ea), #array(eb)) -> #array(
+                if ea is #any { eb } else if eb is #any { ea } else { s1_union_merge(ea, eb) },
+            ),
+            (#array(ea), _) -> #array(ea),
+            (_, #array(eb)) -> #array(eb),
+            (#str, _) -> #str,
+            (_, #str) -> #str,
+            (#bytes, _) -> #bytes,
+            (_, #bytes) -> #bytes,
+            _ -> #any,
+        },
+        #reduce -> s1_union_merge(
+            match li { #array(e) -> e, #set(e) -> e, #map(_, v) -> v, _ -> #any },
+            #atom("empty"),
+        ),
+        #pow -> if li is #f64 || ri is #f64 then #f64 else #int,
+        #div -> if li is #f64 || ri is #f64 { #f64 } else if li is #rat || ri is #rat {
+            #union([#rat, #atom("divByZero")])
+        } else if li is #int && ri is #int { #int } else { #any },
+        _ -> if li is #f64 || ri is #f64 { #f64 } else if li is #rat || ri is #rat { #rat } else if li is #any
+            && ri is #any { #any } else if (li is #int || li is #any) && (ri is #int || ri is #any) {
+            #int
+        } else { #any },
+    };
+    lam_attach_atoms(core, lf ++ rf)
+}
+
+local score_overload_tys(
+    aliases: Map(Utf8String, S1Type),
+    pts: [S1Type],
+    arg_tys: [S1Type],
+) -> int = if pts.len != arg_tys.len { -1 } else {
+    loop j {
+        initial .sc = 0;
+        while j < arg_tys.len && sc >= 0;
+        (g, w) = (arg_tys[j], pts[j]);
+        sc' = if g is #any || w is #any { sc + 1 } else if s1_type_describe(g) == s1_type_describe(w) {
+            sc + 3
+        } else if s1_assignable_env(aliases, g, w) { sc + 2 } else if s1_coerce_ok_env(aliases, g, w) {
+            sc + 1
+        } else { -1 };
+    }.sc
+};
+
+local pick_fn_overload(me: ModuleEnv, ovs: [int], arg_tys: [S1Type]) -> int = loop k {
+    initial .best = -1;
+    initial .bsc = -1;
+    while k < ovs.len;
+    fi = gi(ovs, k, -1);
+    if fi >= 0 && fi < me.fns.len {
+        sc = score_overload_tys(me.aliases, me.fns[fi].param_types, arg_tys);
+        if sc > bsc {
+            best' = fi;
+            bsc' = sc;
+        };
+    };
+}.best;
+
+/// Resolves return [S1Type] of a local overloaded function value `#record(["__s1_ovl_0", ...], ts)`.
+lam_pick_local_ovl_ret(aliases: Map(Utf8String, S1Type), ts: [S1Type], arg_tys: [S1Type]) -> S1Type = loop k {
+    initial .best: S1Type = #any;
+    initial .bsc = -1;
+    while k < ts.len;
+    match ts[k] {
+        #fn(pts, rt) -> {
+            sc = score_overload_tys(aliases, pts, arg_tys);
+            if sc > bsc {
+                best' = rt;
+                bsc' = sc;
+            };
+        },
+        _ -> {},
+    };
+}.best;
+
+local lam_builtin_call_ty(aliases: Map(Utf8String, S1Type), cnm: Utf8String, arg_tys: [S1Type]) -> S1Type {
+    a0 = if arg_tys.len > 0 then s1_expand_alias(aliases, arg_tys[0]) else #any;
+    if cnm == "Map" && arg_tys.len == 0 { #map(#any, #any) } else if cnm == "Set" && arg_tys.len == 0 {
+        #set(#any)
+    } else if cnm == "Bytes" { #bytes } else if cnm == "IntervalSet" { #set(#int) } else if cnm == "bitAnd"
+        || cnm == "bitOr"
+        || cnm == "bitXor"
+        || cnm == "shl"
+        || cnm == "shr"
+        || cnm == "len" { #int } else if cnm == "bool" { #bool } else if cnm == "from_codepoint"
+        || cnm == "int_to_dec" { #str } else if cnm == "str_from_bytes" {
+        #union([#str, #atom("badEncoding")])
+    } else if cnm == "readFile" {
+        #union(
+            [
+                #str,
+                #atom("notFound"),
+                #atom("permissionDenied"),
+                #atom("invalidUtf8"),
+                #atom("ioError"),
+                #atom("timeout"),
+            ],
+        )
+    } else if cnm == "fileExists" {
+        #union([#bool, #atom("permissionDenied"), #atom("ioError"), #atom("timeout")])
+    } else if cnm == "f64" { if a0 is #str then #union([#f64, #atom("invalid")]) else #f64 } else if cnm
+        == "int" { if a0 is #str then #union([#int, #atom("invalid")]) else #int } else if cnm == "char32" {
+        if a0 is #str then #int else #union([#int, #atom("invalid")])
+    } else if cnm == "min" || cnm == "max" || cnm == "abs" {
+        a1 = if arg_tys.len > 1 then s1_expand_alias(aliases, arg_tys[1]) else #any;
+        if a0 is #f64 || a1 is #f64 { #f64 } else if a0 is #rat || a1 is #rat { #rat } else { #int }
+    } else if cnm == "sqrt"
+        || cnm == "fabs"
+        || cnm == "sin"
+        || cnm == "cos"
+        || cnm == "tan"
+        || cnm == "exp"
+        || cnm == "log"
+        || cnm == "sinh"
+        || cnm == "cosh"
+        || cnm == "tanh"
+        || cnm == "pow"
+        || cnm == "atan2"
+        || cnm == "fma"
+        || cnm == "fmadd" { #f64 } else if cnm == "clockNow" && arg_tys.len == 0 {
+        #tuple([#int, #int])
+    } else { #any }
+}
+
+/// Resolves a direct/qualified call target [cnm] against module structs, overloads, functions, foreigns, and
+/// builtins.
+lam_resolve_fn_call_ty(me: ModuleEnv, cnm: Utf8String, arg_tys: [S1Type]) -> S1Type {
+    ovs = me.fn_overloads.get(cnm) else #notFound -> [];
+    fidx = if ovs.len > 1 { pick_fn_overload(me, ovs, arg_tys) } else {
+        me.fn_by_name.get(cnm) else #notFound -> -1
+    };
+    if fidx >= 0 && fidx < me.fns.len { me.fns[fidx].ret_type } else if me.struct_canon.contains(cnm) {
+        #struct(me.struct_canon.get(cnm))
+    } else if me.foreigns.contains(cnm) { me.foreigns.get(cnm).ret_type } else {
+        lam_builtin_call_ty(me.aliases, cnm, arg_tys)
+    }
+}
+
+local reorder_atom_arg_tys(
+    ro: LowerRo,
+    anm: Utf8String,
+    args: [CallArg],
+    arg_tys: [S1Type],
+) -> [S1Type] = match ro.mod_env.atom_fields.get(anm) {
+    #notFound -> arg_tys,
+    fnames -> {
+        by_lbl = loop k {
+            initial .m: Map(Utf8String, S1Type) = Map();
+            while k < args.len && k < arg_tys.len;
+            m' = match args[k].label {
+                #none -> m,
+                ls -> m.set(interner_resolve_or_empty(ro.it, ls), arg_tys[k]),
+            };
+        }.m;
+        if by_lbl.len == 0 { arg_tys } else {
+            loop k {
+                initial .out: [S1Type] = [];
+                while k < fnames.len;
+                out' = out.push(
+                    if by_lbl.contains(fnames[k]) { by_lbl.get(fnames[k]) } else if k < arg_tys.len {
+                        arg_tys[k]
+                    } else { #any },
+                );
+            }.out
+        }
+    },
+};
+
+local adjust_atom_slot_ty(pt: S1Type, want_tagged: bool) -> S1Type = if want_tagged
+    && !s1_type_is_tagged(pt) { s1_union_merge(pt, #atom("none")) } else if !want_tagged {
+    u = mixed_union_payload(pt);
+    if u is #any then pt else u
+} else { pt };
+
+/// Builds exact `#atom` or `#atomVal` type for `#anm(args...)`, NEVER fabricating `#atomVal(_, #any)`.
+lam_build_atom_ctor_ty(ro: LowerRo, anm: Utf8String, args: [CallArg], arg_tys: [S1Type]) -> S1Type {
+    me = ro.mod_env;
+    raw_mask = me.atom_tag_masks.get(anm) else #notFound -> -1;
+    tmask = if raw_mask >= 0 then raw_mask else 0;
+    if arg_tys.len == 0 { #atom(anm) } else if arg_tys.len == 1 {
+        pt = adjust_atom_slot_ty(arg_tys[0], bitAnd(tmask, 1) != 0);
+        if s1_expand_alias(me.aliases, pt) is #any || has_tagged_any_payload(me.aliases, pt) { #any } else {
+            #atomVal(anm, pt)
+        }
+    } else {
+        ord = reorder_atom_arg_tys(ro, anm, args, arg_tys);
+        st = loop k {
+            initial .ts: [S1Type] = [];
+            initial .bad = false;
+            while k < ord.len && !bad;
+            tk = adjust_atom_slot_ty(ord[k], bitAnd(tmask, shl(1, k)) != 0);
+            if has_tagged_any_payload(me.aliases, tk) {
+                bad' = true;
+            } else {
+                ts' = ts.push(tk);
+            };
+        };
+        if st.bad then #any else #atomVal(anm, #tuple(st.ts))
+    }
+}
+
+/// Checks constant-map index lookup for [ix] when unshadowed in [env], returning `S1Type | #none`.
+lam_const_index_ty(ro: LowerRo, env: LamEnv, ix: ExprIndex) -> S1Type | #none {
+    me = ro.mod_env;
+    rnm = match arena_expr(ro.arena, ix.receiver) {
+        #name(ms) -> interner_resolve_or_empty(ro.it, ms),
+        _ -> "",
+    };
+    fk = resolve_const_map_index_key(
+        ro.arena,
+        ro.it,
+        me.consts,
+        me.str_consts,
+        me.f64_consts,
+        rnm == "" || env.loc.contains(rnm),
+        ix.receiver,
+        ix.index,
+    );
+    if fk != "" then lam_lookup_const_key_ty(ro, fk) else #none
+}
+
+/// Checks constant/unit field lookup for `recv.fnm` when unshadowed in [env], returning `S1Type | #none`.
+lam_const_field_ty(ro: LowerRo, env: LamEnv, recv: int, fnm: Utf8String) -> S1Type | #none {
+    me = ro.mod_env;
+    fk = match arena_expr(ro.arena, recv) {
+        #name(rs) -> {
+            rnm = interner_resolve_or_empty(ro.it, rs);
+            if env.loc.contains(rnm) { "" } else if me.unit_aliases.contains(rnm) { rnm ++ "." ++ fnm } else {
+                resolve_const_field_key(
+                    ro.arena,
+                    ro.it,
+                    me.consts,
+                    me.str_consts,
+                    me.f64_consts,
+                    false,
+                    recv,
+                    fnm,
+                )
+            }
+        },
+        _ -> "",
+    };
+    if fk != "" then lam_lookup_const_key_ty(ro, fk) else #none
+}
+
+/// Resolves statically known call targets (`#atom`, local `#name`, module fn/struct, unit-qualified `#field`)
+/// returning `S1Type | #none` (`#none` means caller must evaluate `callee` dynamically).
+lam_static_callee_ty(ro: LowerRo, env: LamEnv, callee: ExprId, args: [CallArg], arg_tys: [S1Type]) -> S1Type
+    | #none {
+    me = ro.mod_env;
+    match arena_expr(ro.arena, callee) {
+        #atom(asym) -> lam_build_atom_ctor_ty(ro, interner_resolve_or_empty(ro.it, asym), args, arg_tys),
+        #name(sym) -> {
+            cnm = interner_resolve_or_empty(ro.it, sym);
+            if env.loc.contains(cnm) {
+                match s1_expand_alias(me.aliases, env.loc.get(cnm)) {
+                    #fn(_, rt) -> rt,
+                    #record(ns, ts) -> if ns.len > 0 && ns[0] == "__s1_ovl_0" {
+                        lam_pick_local_ovl_ret(me.aliases, ts, arg_tys)
+                    } else { #any },
+                    _ -> #any,
+                }
+            } else { lam_resolve_fn_call_ty(me, cnm, arg_tys) }
+        },
+        #field(ef) -> match arena_expr(ro.arena, ef.receiver) {
+            #name(us) -> {
+                unm = interner_resolve_or_empty(ro.it, us);
+                if !env.loc.contains(unm) && me.unit_aliases.contains(unm) {
+                    lam_resolve_fn_call_ty(
+                        me,
+                        unm ++ "." ++ interner_resolve_or_empty(ro.it, ef.field),
+                        arg_tys,
+                    )
+                } else { #none }
+            },
+            _ -> #none,
+        },
+        _ -> #none,
+    }
+}
+
+/// Computes `recv[idx]` result type preserving `#outOfBounds` / `#notFound` unless intra-lambda guarded.
+lam_finish_index_ty(ro: LowerRo, env: LamEnv, ix: ExprIndex, r_ty: S1Type, i_ty: S1Type) -> S1Type {
+    me = ro.mod_env;
+    (r_in, r_f) = lam_split_failures(me.aliases, r_ty);
+    (_i_in, i_f) = lam_split_failures(me.aliases, i_ty);
+    core: S1Type = match s1_expand_alias(me.aliases, r_in) {
+        #tuple(ts) -> match arena_expr(ro.arena, lam_unwrap_ann(ro, ix.index)) {
+            #int(sym) -> match parse_int_lit(interner_resolve_or_empty(ro.it, sym)) {
+                #badInt -> #any,
+                idx -> if idx >= 0 && idx < ts.len then ts[idx] else #any,
+            },
+            _ -> #any,
+        },
+        #array(et) -> if i_f.len == 0 && lam_is_arr_idx_guarded(ro, env, ix.receiver, ix.index) { et } else {
+            s1_union_merge(et, #atom("outOfBounds"))
+        },
+        #map(_, vt) -> if i_f.len == 0 && lam_is_map_key_guarded(ro, env, ix.receiver, ix.index) { vt } else {
+            s1_union_merge(vt, #atom("notFound"))
+        },
+        #bytes -> if i_f.len == 0 && lam_is_arr_idx_guarded(ro, env, ix.receiver, ix.index) { #int } else {
+            s1_union_merge(#int, #atom("outOfBounds"))
+        },
+        _ -> #any,
+    };
+    lam_attach_atoms(core, r_f ++ i_f)
+}

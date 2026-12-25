@@ -1,0 +1,426 @@
+//! Contextual lambda parameter/return expectation extraction and fail-closed `#atomVal(_, #any)` pair-load
+//! rejection (`PortCaps = []`) for `zed/selfhost/stage1_driver/`.
+
+PortCaps = [];
+
+import intern.interner.{interner_resolve_or_empty};
+import syntax.ast.expr_ops.{CallArg, Param};
+import stage1_driver.lower_box.{val_type_of};
+import stage1_driver.lower_frames.{AggVal, LowerFrame, LowerRo, LowerVal};
+import stage1_driver.s1_type_res.{resolve_s1_type};
+import stage1_driver.s1_types.{
+    S1Type,
+    s1_assignable_env,
+    s1_expand_alias,
+    s1_type_describe,
+    s1_union_members_env,
+};
+import stage1_driver.types.{CompileErr, ModuleEnv, err_check};
+
+/// Expected parameter and return types extracted from the enclosing lowering continuation frame.
+struct LamCtxExpect { param_tys: [S1Type], ret_ty: S1Type }
+
+local empty_ctx_expect() -> LamCtxExpect = LamCtxExpect(param_tys: [], ret_ty: #any);
+
+local is_concrete_acc_ty(ty: S1Type) -> bool = match ty {
+    (#any | #array(#any) | #set(#any) | #map(#any, _) | #map(_, #any)) -> false,
+    _ -> true,
+};
+
+/// Unwraps a single-non-atom union receiver type (e.g. `[T] | #outOfBounds`) to its non-atom [S1Type].
+local unwrap_single_non_atom(aliases: Map(Utf8String, S1Type), ty: S1Type) -> S1Type {
+    ms = s1_union_members_env(aliases, ty);
+    if ms.len <= 1 { ty } else {
+        st = loop k {
+            initial .found: S1Type = ty;
+            initial .cnt = 0;
+            while k < ms.len;
+            m = ms[k];
+            if !(m is #atom(_) || m is #atomVal(_, _)) {
+                found' = m;
+                cnt' = cnt + 1;
+            };
+        };
+        if st.cnt == 1 then st.found else ty
+    }
+}
+
+/// Extracts `#fn(pts, rt)` expectation from [ty] after alias expansion.
+local expect_from_fn_ty(aliases: Map(Utf8String, S1Type), ty: S1Type) -> LamCtxExpect = match s1_expand_alias(
+    aliases,
+    ty,
+) {
+    #fn(pts, rt) -> LamCtxExpect(param_tys: pts, ret_ty: rt),
+    _ -> empty_ctx_expect(),
+};
+
+/// Resolves the target parameter index for argument [arg_idx] of [args] against [pnames] starting at [off].
+local resolve_arg_param_idx(
+    ro: LowerRo,
+    args: [CallArg],
+    arg_idx: int,
+    pnames: [Utf8String],
+    off: int,
+) -> int = if arg_idx < 0 || arg_idx >= args.len { -1 } else {
+    match args[arg_idx].label {
+        #none -> arg_idx + off,
+        lsym -> {
+            lnm = interner_resolve_or_empty(ro.it, lsym);
+            hit = loop j {
+                initial .found = -1;
+                while j < pnames.len && found < 0;
+                if pnames[j] == lnm {
+                    found' = j;
+                };
+            }.found;
+            if hit >= 0 then hit else arg_idx + off
+        },
+    }
+};
+
+/// Extracts `#fn` expectation for a built-in array/set/range HOF method at argument [arg_idx].
+local expect_seq_hof(
+    ety: S1Type,
+    method: Utf8String,
+    arg_idx: int,
+    n_args: int,
+    acc_vals: [LowerVal],
+) -> LamCtxExpect = if arg_idx == 0
+    && (method == "where"
+        || method == "filter"
+        || method == "any"
+        || method == "all"
+        || method == "none"
+        || method == "find"
+        || method == "only"
+        || method == "partition"
+        || method == "count") { LamCtxExpect(param_tys: [ety], ret_ty: #bool) } else if arg_idx == 0
+    && (method == "map"
+        || method == "flat_map"
+        || method == "flatMap"
+        || method == "where_map"
+        || method == "whereMap"
+        || method == "sort_by"
+        || method == "sortBy"
+        || method == "group"
+        || method == "findMap") { LamCtxExpect(param_tys: [ety], ret_ty: #any) } else if arg_idx == 0
+    && (method == "reduce" || method == "scan" && n_args == 1) {
+    rt = if is_concrete_acc_ty(ety) then ety else #any;
+    LamCtxExpect(param_tys: [ety, ety], ret_ty: rt)
+} else if arg_idx == 1 && acc_vals.len >= 1 && (method == "foldl" || method == "scan" || method == "foldr") {
+    init_ty = val_type_of(acc_vals[0]);
+    pts = if method == "foldr" then [ety, init_ty] else [init_ty, ety];
+    rt = if is_concrete_acc_ty(init_ty) then init_ty else #any;
+    LamCtxExpect(param_tys: pts, ret_ty: rt)
+} else { empty_ctx_expect() };
+
+/// Looks up a single matching function signature by [cname] and [arity] (`-1` if none or ambiguous).
+local find_call_sig_idx(me: ModuleEnv, cname: Utf8String, arity: int) -> int {
+    ovs = me.fn_overloads.get(cname) else #notFound -> [];
+    if ovs.len > 1 {
+        st = loop k {
+            initial .hit = -1;
+            initial .cnt = 0;
+            while k < ovs.len;
+            fi = ovs[k];
+            if fi >= 0 && fi < me.fns.len && me.fns[fi].arity == arity {
+                hit' = fi;
+                cnt' = cnt + 1;
+            };
+        };
+        if st.cnt == 1 then st.hit else -1
+    } else {
+        fi = me.fn_by_name.get(cname) else #notFound -> -1;
+        if fi >= 0 && fi < me.fns.len then fi else -1
+    }
+}
+
+/// Extracts `#fn` expectation for a method call frame `#mcallPush(mf)`.
+local expect_from_mcall(
+    ro: LowerRo,
+    recv: LowerVal,
+    method: Utf8String,
+    args: [CallArg],
+    arg_idx: int,
+    acc_vals: [LowerVal],
+) -> LamCtxExpect {
+    me = ro.mod_env;
+    rty = s1_expand_alias(me.aliases, unwrap_single_non_atom(me.aliases, val_type_of(recv)));
+    match rty {
+        #array(ety) -> expect_seq_hof(ety, method, arg_idx, args.len, acc_vals),
+        #set(ety) -> expect_seq_hof(ety, method, arg_idx, args.len, acc_vals),
+        #tuple([#int, #int]) -> expect_seq_hof(#int, method, arg_idx, args.len, acc_vals),
+        #map(_, vt) -> if arg_idx == 0
+            && (method == "map" || method == "map_values" || method == "mapValues") {
+            LamCtxExpect(param_tys: [vt], ret_ty: #any)
+        } else { empty_ctx_expect() },
+        #struct(sn) -> {
+            fidx = me.methods.get(sn ++ "." ++ method)
+                else #notFound -> find_call_sig_idx(me, method, args.len + 1);
+            if fidx >= 0 && fidx < me.fns.len {
+                sig = me.fns[fidx];
+                pidx = resolve_arg_param_idx(ro, args, arg_idx, sig.param_names, 1);
+                if pidx >= 0 && pidx < sig.param_types.len {
+                    expect_from_fn_ty(me.aliases, sig.param_types[pidx])
+                } else { empty_ctx_expect() }
+            } else { empty_ctx_expect() }
+        },
+        _ -> {
+            fidx = find_call_sig_idx(me, method, args.len + 1);
+            if fidx >= 0 && fidx < me.fns.len {
+                sig = me.fns[fidx];
+                pidx = resolve_arg_param_idx(ro, args, arg_idx, sig.param_names, 1);
+                if pidx >= 0 && pidx < sig.param_types.len {
+                    expect_from_fn_ty(me.aliases, sig.param_types[pidx])
+                } else { empty_ctx_expect() }
+            } else { empty_ctx_expect() }
+        },
+    }
+}
+
+/// Extracts `#fn` expectation for a direct call or struct-constructor frame `#callPush(cf)`.
+local expect_from_call(ro: LowerRo, cname: Utf8String, args: [CallArg], arg_idx: int) -> LamCtxExpect {
+    me = ro.mod_env;
+    fidx = find_call_sig_idx(me, cname, args.len);
+    if fidx >= 0 && fidx < me.fns.len {
+        sig = me.fns[fidx];
+        pidx = resolve_arg_param_idx(ro, args, arg_idx, sig.param_names, 0);
+        if pidx >= 0 && pidx < sig.param_types.len {
+            expect_from_fn_ty(me.aliases, sig.param_types[pidx])
+        } else { empty_ctx_expect() }
+    } else {
+        match me.struct_by_name.get(cname) {
+            #notFound -> empty_ctx_expect(),
+            sidx -> if sidx >= 0 && sidx < me.structs.len {
+                sl = me.structs[sidx];
+                pidx = resolve_arg_param_idx(ro, args, arg_idx, sl.fields, 0);
+                if pidx >= 0 && pidx < sl.field_types.len {
+                    expect_from_fn_ty(me.aliases, sl.field_types[pidx])
+                } else { empty_ctx_expect() }
+            } else { empty_ctx_expect() },
+        }
+    }
+}
+
+/// Extracts contextual parameter and return expectations for a `#lambda` from the active [frames] stack.
+extract_lam_ctx_expect(ro: LowerRo, frames: [LowerFrame]) -> LamCtxExpect {
+    me = ro.mod_env;
+    if frames.len == 0 { expect_from_fn_ty(me.aliases, ro.ret_type) } else {
+        match frames[frames.len - 1] {
+            #mcallPush(mf) -> expect_from_mcall(ro, mf.recv, mf.method, mf.args, mf.idx - 1, mf.acc_vals),
+            #callPush(cf) -> if cf.is_atom_ctor { empty_ctx_expect() } else {
+                expect_from_call(ro, cf.callee_name, cf.args, cf.idx - 1)
+            },
+            #indCallPush(icf) -> match s1_expand_alias(me.aliases, val_type_of(icf.callee)) {
+                #fn(cpts, _) -> {
+                    ai = icf.idx - 1;
+                    if ai >= 0 && ai < cpts.len then expect_from_fn_ty(
+                        me.aliases,
+                        cpts[ai],
+                    ) else empty_ctx_expect()
+                },
+                _ -> empty_ctx_expect(),
+            },
+            #afterBind(ab) -> if ab.targets.len == 1 {
+                match ab.ty {
+                    #none -> empty_ctx_expect(),
+                    tid -> match resolve_s1_type(
+                        ro.arena,
+                        ro.it,
+                        me.struct_canon,
+                        me.aliases,
+                        me.alias_canon,
+                        tid,
+                    ) {
+                        #unknownType(_) -> empty_ctx_expect(),
+                        wt -> expect_from_fn_ty(me.aliases, wt),
+                    },
+                }
+            } else { empty_ctx_expect() },
+            #binOp(op, lhs_lv) -> if op is #reduce {
+                ety = match s1_expand_alias(
+                    me.aliases,
+                    unwrap_single_non_atom(me.aliases, val_type_of(lhs_lv)),
+                ) {
+                    #array(e) -> e,
+                    #set(e) -> e,
+                    #map(_, v) -> v,
+                    _ -> #any,
+                };
+                LamCtxExpect(param_tys: [ety, ety], ret_ty: if is_concrete_acc_ty(ety) then ety else #any)
+            } else { empty_ctx_expect() },
+            #afterRet -> expect_from_fn_ty(me.aliases, ro.ret_type),
+            _ -> empty_ctx_expect(),
+        }
+    }
+}
+
+/// Refines unannotated (`#any`) lambda parameter types [pts] against contextual expectations [exp_pts].
+refine_lam_params_from_ctx(pts: [S1Type], exp_pts: [S1Type]) -> [S1Type] = loop k {
+    initial .out: [S1Type] = [];
+    while k < pts.len;
+    pt = pts[k];
+    nt = if pt is #any && k < exp_pts.len && !(exp_pts[k] is #any) then exp_pts[k] else pt;
+    out' = out.push(nt);
+}.out;
+
+/// Iteratively checks whether [root_ty] contains any `#atomVal(_, #any)` whose payload cannot be safely
+/// retained when loaded from a raw `S1_KIND_PAIR`, returning the offending atom name or `""`.
+local find_tagged_any_atom(aliases: Map(Utf8String, S1Type), root_ty: S1Type) -> Utf8String {
+    st = loop {
+        initial .stk: [S1Type] = [root_ty];
+        initial .seen: Set(Utf8String) = Set();
+        initial .bad = "";
+        while stk.len > 0 && bad == "";
+        (rest, ty) = match stk.pop() { p -> p };
+        (stk', seen', bad') = match ty {
+            #alias(anm) -> if seen.contains(anm) { (rest, seen, bad) } else {
+                match aliases.get(anm) {
+                    #notFound -> (rest, seen.insert(anm), bad),
+                    exp -> (rest.push(exp), seen.insert(anm), bad),
+                }
+            },
+            #atomVal(nm, pty) -> {
+                pe = s1_expand_alias(aliases, pty);
+                if pe is #any then (rest, seen, nm) else (rest.push(pty), seen, bad)
+            },
+            #union(ms) -> {
+                has_any = loop k {
+                    initial .h = false;
+                    while k < ms.len && !h;
+                    h' = s1_expand_alias(aliases, ms[k]) is #any;
+                }.h;
+                if has_any then (rest, seen, "union") else (rest ++ ms, seen, bad)
+            },
+            #tuple(ts) -> (rest ++ ts, seen, bad),
+            #record(_, ts) -> (rest ++ ts, seen, bad),
+            #array(et) -> (rest.push(et), seen, bad),
+            #set(et) -> (rest.push(et), seen, bad),
+            #map(kt, vt) -> (rest.push(kt).push(vt), seen, bad),
+            #fn(ps, rt) -> (rest.push(rt) ++ ps, seen, bad),
+            _ -> (rest, seen, bad),
+        };
+    };
+    st.bad
+}
+
+/// Returns `true` iff [ty] contains any `#atomVal(tag, #any)` or `#union` containing `#any`.
+has_tagged_any_payload(aliases: Map(Utf8String, S1Type), ty: S1Type) -> bool = find_tagged_any_atom(
+    aliases,
+    ty,
+)
+    != "";
+
+/// Fails closed with `CompileErr` if [ty] contains `#atomVal(tag, #any)` or `#union([..., #any, ...])`,
+/// preventing silent RC UAF on raw tagged pair payload loads.
+check_no_tagged_any_payload(aliases: Map(Utf8String, S1Type), ty: S1Type, ctx: Utf8String) -> #ok
+    | CompileErr {
+    bad = find_tagged_any_atom(aliases, ty);
+    if bad == "" { #ok } else {
+        tag_desc = if bad == "union" then "union with any" else "#" ++ bad ++ "(any)";
+        err_check(
+            "E_TAGGED_ANY_PAYLOAD: cannot load `#any` payload from tagged pair `"
+                ++ tag_desc
+                ++ "` in "
+                ++ ctx
+                ++ " (got `"
+                ++ s1_type_describe(ty)
+                ++ "`)",
+        )
+    }
+}
+
+/// Checks every type in [tys] with [check_no_tagged_any_payload].
+check_closure_types_safe(aliases: Map(Utf8String, S1Type), tys: [S1Type], ctx: Utf8String) -> #ok
+    | CompileErr {
+    st = loop k {
+        initial .err: CompileErr | #none = #none;
+        while k < tys.len && err is #none;
+        err' = match check_no_tagged_any_payload(aliases, tys[k], ctx) { #err(e) -> #err(e), #ok -> err };
+    };
+    match st.err { #err(e) -> #err(e), #none -> #ok }
+}
+
+/// Merges local overloaded function closure [clv] into existing [prev] overload set.
+merge_local_fn_ovl(prev: LowerVal, clv: LowerVal) -> LowerVal = match clv {
+    #val(cv, #fn(cpts, crt)) -> {
+        (esls, etys): ([int], [S1Type]) = match prev {
+            #val(pv, #fn(pp, pr)) -> ([pv], [#fn(pp, pr)]),
+            #agg(ag) -> if ag.slot_names.len > 0 && ag.slot_names[0] == "__s1_ovl_0" {
+                (ag.slots, ag.slot_types)
+            } else { ([], []) },
+            _ -> ([], []),
+        };
+        mg = loop k {
+            initial .sls: [int] = [cv];
+            initial .tys: [S1Type] = [#fn(cpts, crt)];
+            initial .nms: [Utf8String] = ["__s1_ovl_0"];
+            while k < esls.len;
+            same = match etys[k] {
+                #fn(pp, _) -> pp.len == cpts.len
+                    && loop j {
+                        initial .ok = true;
+                        while j < pp.len && ok;
+                        ok' = s1_type_describe(pp[j]) == s1_type_describe(cpts[j]);
+                    }.ok,
+                _ -> false,
+            };
+            if !same {
+                (nms', sls', tys') = (nms.push("__s1_ovl_0"), sls.push(esls[k]), tys.push(etys[k]));
+            };
+        };
+        if mg.sls.len == 1 { clv } else {
+            #agg(
+                AggVal(
+                    fields: Map(),
+                    field_types: Map(),
+                    slot_names: mg.nms,
+                    slots: mg.sls,
+                    slot_types: mg.tys,
+                    ty: #record(mg.nms, mg.tys),
+                ),
+            )
+        }
+    },
+    _ -> clv,
+};
+
+/// Picks the best matching local overload index in [tys] for argument values [avs], or `-1`.
+pick_local_ovl_idx(al: Map(Utf8String, S1Type), tys: [S1Type], avs: [LowerVal]) -> int = loop k {
+    initial .best = -1;
+    initial .bsc = -1;
+    while k < tys.len;
+    sc = match tys[k] {
+        #fn(pts, _) -> if pts.len != avs.len { -1 } else {
+            loop j {
+                initial .s = 0;
+                while j < avs.len && s >= 0;
+                g = val_type_of(avs[j]);
+                eq = s1_type_describe(g) == s1_type_describe(pts[j]);
+                s' = if eq then s + 2 else if s1_assignable_env(al, g, pts[j]) then s + 1 else -1;
+            }.s
+        },
+        _ -> -1,
+    };
+    (best', bsc') = if sc > bsc then (k, sc) else (best, bsc);
+}.best;
+
+/// Resolves declared lambda/local-fn parameter names and types against `ro.mod_env`.
+resolve_lam_params_checked(ro: LowerRo, params: [Param]) -> ([Utf8String], [S1Type]) | CompileErr {
+    me = ro.mod_env;
+    ps = loop k {
+        initial .pns: [Utf8String] = [];
+        initial .pts: [S1Type] = [];
+        initial .err: CompileErr | #none = #none;
+        while k < params.len && err is #none;
+        pns' = pns.push(interner_resolve_or_empty(ro.it, params[k].name));
+        (pts', err') = match params[k].ty {
+            #none -> (pts.push(#any), err),
+            tid -> match resolve_s1_type(ro.arena, ro.it, me.struct_canon, me.aliases, me.alias_canon, tid) {
+                #unknownType(u) -> (pts, err_check("unknown lambda parameter type `" ++ u ++ "`")),
+                t -> (pts.push(t), err),
+            },
+        };
+    };
+    match ps.err { #err(e) -> #err(e), #none -> (ps.pns, ps.pts) }
+}
