@@ -1,0 +1,199 @@
+//! Audit #18 P0-4, P1-2, P1-5, P2-1 Red-then-Green regression suite for `cuda_emit`
+//! (`zed/backend/gpu_full/tests/cuda_emit_audit18_rtg_tests.zed`, `PortCaps = []`).
+//!
+//! Covers:
+//! 1. P0-4: 64-bit `int64_t` flat matrix/vector indexing across all GEMM, quant, and warp-reduce kernels.
+//! 2. P0-4: `__launch_bounds__(256)` + `warp < 32` bounds guard on `warp_sums[warp]`.
+//! 3. P1-2: 4x4 register-blocked FP32 GEMM (`float4` vectorized global loads) + branchless `__int_as_float`
+//!    FP8 E4M3FN and E8M0 decoders (zero `ldexpf`).
+//! 4. P1-5: `block_y`/`thread_y` + `int64_t elem_idx` in `ZedNanOrigin` and `zed_record_nan_f32` (zero
+//!    `(double)` casts / `cvt.f64.f32` in FP32 kernels).
+//! 5. P2-1: Single `if (M <= 0 || N <= 0 || K < 0) return;` guard per GEMM kernel and removal of dead
+//!    `#smemLimitExceeded` from `CuEmitError`.
+
+import cuda_emit.{
+    CuKernelSpec,
+    cu_emit_core_module,
+    cu_emit_preamble,
+    cu_emit_quant_fp8_mxfp8,
+    cu_emit_quant_i4_gemm,
+    cu_emit_tiled_gemm,
+    cu_emit_tiled_gemm_opt,
+    cu_emit_tiled_gemm_regblock4x4,
+    cu_emit_warp_reduce,
+    cu_validate_spec,
+};
+import ptx_cuda_verify.{kv_verify_cuda_uniformity};
+
+/// Counts non-overlapping occurrences of [needle] in [hay].
+local count_sub(hay: Utf8String, needle: Utf8String) -> int {
+    hb = hay.bytes();
+    nb = needle.bytes();
+    if nb.len == 0 || hb.len < nb.len { 0 } else {
+        lim = hb.len - nb.len;
+        loop {
+            initial .i = 0;
+            initial .cnt = 0;
+            while i <= lim;
+            m = loop k {
+                initial .ok = true;
+                while k < nb.len && ok;
+                ok' = hb[i + k] == nb[k];
+            }.ok;
+            if m {
+                cnt' = cnt + 1;
+                i' = i + nb.len;
+            } else {
+                i' = i + 1;
+            };
+        }.cnt
+    }
+}
+
+/// Returns `true` when [needle] occurs at least once in [hay].
+local has_sub(hay: Utf8String, needle: Utf8String) -> bool = count_sub(hay, needle) > 0;
+
+/// Returns canonical 16x16x16 bank-conflict-free CUDA kernel spec for testing.
+local test_spec(nan_on: bool, reduce_threads: int) -> CuKernelSpec = CuKernelSpec(
+    tile_m: 16,
+    tile_n: 16,
+    tile_k: 16,
+    pad_a: 1,
+    pad_b: 1,
+    block_reduce_threads: reduce_threads,
+    enable_nan_origin: nan_on,
+);
+
+/// 1. P0-4: Verifies all flat matrix/vector indices use `int64_t` (zero 32-bit `row * K` / `row * N`).
+test_p0_4_i64_indexing() -> bool {
+    sp = test_spec(true, 128);
+    gemm_ok = match cu_emit_tiled_gemm(sp) {
+        (s is Utf8String) -> has_sub(s, "int64_t row = (int64_t)blockIdx.y * 16LL")
+            && has_sub(s, "int64_t col = (int64_t)blockIdx.x * 16LL")
+            && has_sub(s, "A[row * (int64_t)K + ac]")
+            && has_sub(s, "B[br * (int64_t)N + col]")
+            && has_sub(s, "int64_t c_idx = row * (int64_t)N + col;")
+            && !has_sub(s, "A[row * K + ac]")
+            && !has_sub(s, "B[br * N + col]")
+            && !has_sub(s, "C[row * N + col]"),
+        _ -> false,
+    };
+    i4_ok = match cu_emit_quant_i4_gemm(sp) {
+        (s is Utf8String) -> has_sub(s, "int64_t packed_cols = ((int64_t)N + 1LL) >> 1;")
+            && has_sub(s, "B_i4[br * packed_cols + (col >> 1)]")
+            && has_sub(s, "A[row * (int64_t)K + ac]")
+            && !has_sub(s, "int packed_cols ="),
+        _ -> false,
+    };
+    fp8_ok = match cu_emit_quant_fp8_mxfp8(sp) {
+        (s is Utf8String) -> has_sub(s, "A_fp8[row * (int64_t)K + ac]")
+            && has_sub(s, "B_fp8[br * (int64_t)N + col]")
+            && has_sub(s, "int64_t gid = (int64_t)blockIdx.x * (int64_t)blockDim.x + (int64_t)threadIdx.x;")
+            && !has_sub(s, "A_fp8[row * K + ac]"),
+        _ -> false,
+    };
+    red_ok = match cu_emit_warp_reduce(sp) {
+        (s is Utf8String) -> has_sub(s, "int64_t gid = (int64_t)blockIdx.x * 128LL + (int64_t)threadIdx.x;")
+            && has_sub(s, "block_out[(int64_t)blockIdx.x] = wv;")
+            && !has_sub(s, "int gid ="),
+        _ -> false,
+    };
+    gemm_ok && i4_ok && fp8_ok && red_ok
+}
+
+/// 2. P0-4: Verifies `__launch_bounds__(256)` and `warp < 32` bounds guard in `zed_warp_reduce_sum_f32`.
+test_p0_4_warp_reduce_launch_bounds() -> bool {
+    ok_128 = match cu_emit_warp_reduce(test_spec(true, 128)) {
+        (s is Utf8String) -> has_sub(s, "__launch_bounds__(256) zed_warp_reduce_sum_f32(")
+            && has_sub(s, "if (lane == 0 && warp < 32 && warp < 4) warp_sums[warp] = val;"),
+        _ -> false,
+    };
+    ok_256 = match cu_emit_warp_reduce(test_spec(false, 256)) {
+        (s is Utf8String) -> has_sub(s, "__launch_bounds__(256) zed_warp_reduce_sum_f32(")
+            && has_sub(s, "if (lane == 0 && warp < 32 && warp < 8) warp_sums[warp] = val;"),
+        _ -> false,
+    };
+    ok_512 = match cu_emit_warp_reduce(test_spec(false, 512)) {
+        (s is Utf8String) -> has_sub(s, "__launch_bounds__(512) zed_warp_reduce_sum_f32(")
+            && has_sub(s, "if (lane == 0 && warp < 32 && warp < 16) warp_sums[warp] = val;"),
+        _ -> false,
+    };
+    ok_128 && ok_256 && ok_512
+}
+
+/// 3. P1-2: Verifies 4x4 register-blocked `float4` FP32 GEMM option and branchless `__int_as_float` decoders.
+test_p1_2_regblock_and_branchless_decoders() -> bool {
+    sp = test_spec(true, 128);
+    bad = sp with { tile_m = 2 };
+    rb_ok = match cu_emit_tiled_gemm_regblock4x4(sp) {
+        (s is Utf8String) -> has_sub(s, "zed_tiled_gemm_regblock4x4_f32(")
+            && has_sub(s, "__shared__ float sA[64][17];")
+            && has_sub(s, "__shared__ float sB[16][65];")
+            && has_sub(s, "float acc[4][4] = {{0.0f}}; float regA[4]; float regB[4];")
+            && has_sub(s, "float4 va = *reinterpret_cast<const float4*>(A + a_off);")
+            && has_sub(s, "float4 vb = *reinterpret_cast<const float4*>(B + b_off);")
+            && has_sub(s, "acc[mi][ni] = fmaf(regA[mi], regB[ni], acc[mi][ni]);")
+            && has_sub(s, "int64_t c_idx = r * (int64_t)N + c;")
+            && has_sub(s, "zed_record_nan_f32(nan_rec, 1, c_idx, acc[mi][ni]);")
+            && count_sub(s, "if (M <= 0 || N <= 0 || K < 0) return;") == 1,
+        _ -> false,
+    };
+    opt_ok = match cu_emit_tiled_gemm_opt(sp, true) {
+        (s is Utf8String) -> has_sub(s, "zed_tiled_gemm_regblock4x4_f32("),
+        _ -> false,
+    }
+        && match cu_emit_tiled_gemm_opt(sp, false) {
+            (s is Utf8String) -> has_sub(s, "zed_tiled_gemm_f32(")
+                && !has_sub(s, "zed_tiled_gemm_regblock4x4_f32("),
+            _ -> false,
+        }
+        && match cu_emit_tiled_gemm_regblock4x4(bad) { #invalidTileSpec -> true, _ -> false };
+    pre = cu_emit_preamble(true);
+    dec_ok = count_sub(pre, "__int_as_float(") == 2
+        && !has_sub(pre, "ldexpf")
+        && has_sub(pre, "0x00400000")
+        && has_sub(pre, "0x7FC00000");
+    rb_ok && opt_ok && dec_ok
+}
+
+/// 4. P1-5 & P2-1: Verifies 2D `ZedNanOrigin`, zero `cvt.f64.f32`, single bounds guard, and dead error clean.
+test_p1_5_and_p2_1_nan_origin_and_hygiene() -> bool {
+    sp = test_spec(true, 128);
+    pre_on = cu_emit_preamble(true);
+    pre_off = cu_emit_preamble(false);
+    nan_struct_ok = has_sub(pre_on, "int block_y;")
+        && has_sub(pre_on, "int thread_y;")
+        && has_sub(pre_on, "int64_t elem_idx;")
+        && has_sub(pre_on, "rec->block_y = (int)blockIdx.y;")
+        && has_sub(pre_on, "rec->thread_y = (int)threadIdx.y;")
+        && has_sub(pre_on, "void zed_record_nan_f32(")
+        && has_sub(pre_on, "void zed_record_nan(")
+        && !has_sub(pre_off, "atomicCAS");
+    core_ok = match cu_emit_core_module(sp) {
+        (s is Utf8String) -> !has_sub(s, "(double)acc")
+            && !has_sub(s, "(double)val")
+            && count_sub(s, "zed_record_nan_f32(nan_rec,") == 4
+            && count_sub(s, "if (M <= 0 || N <= 0 || K < 0) return;") == 3,
+        _ -> false,
+    };
+    // Exhaustive match on `cu_validate_spec` proves `#smemLimitExceeded` is removed from `CuEmitError`.
+    err_ok = match cu_validate_spec(sp with { tile_m = 2 }) { (n is int) -> n < 0, #invalidTileSpec -> true };
+    uni_ok = match cu_emit_core_module(sp) {
+        (s is Utf8String) -> match kv_verify_cuda_uniformity(s) { (n is int) -> n > 0, _ -> false },
+        _ -> false,
+    }
+        && match cu_emit_tiled_gemm_regblock4x4(sp) {
+            (s is Utf8String) -> match kv_verify_cuda_uniformity(s) { (n is int) -> n > 0, _ -> false },
+            _ -> false,
+        };
+    nan_struct_ok && core_ok && err_ok && uni_ok
+}
+
+/// CLI entrypoint running all Audit #18 `cuda_emit` RTG tests; returns `0` on pass, bitmask on fail.
+main() -> int {
+    r1 = if test_p0_4_i64_indexing() then 0 else 1;
+    r2 = if test_p0_4_warp_reduce_launch_bounds() then 0 else 2;
+    r3 = if test_p1_2_regblock_and_branchless_decoders() then 0 else 4;
+    r4 = if test_p1_5_and_p2_1_nan_origin_and_hygiene() then 0 else 8;
+    r1 + r2 + r3 + r4
+}

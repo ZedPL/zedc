@@ -1,15 +1,17 @@
 //! Cert-gated Ozaki II INT8 CRT `fp64` CUDA kernel emitter (`zed/backend/gpu_full/cuda_ozaki_emit.zed`,
 //! `PortCaps = []`, `design/04-05 §7`).
 //!
-//! Emits a multi-block `__shared__`-tiled INT8 CRT `fp64` matmul kernel with bit-exact 128-bit Garner
-//! mixed-radix reconstruction (`zed_ozaki2_crt_gemm_f64`), refusing emission fail-closed
-//! (`#unverifiedOzakiCert`) whenever the Ozaki II `BilinearCert` verification gate is false.
+//! Emits a standalone multi-block `__shared__`-tiled INT8 CRT `fp64` matmul kernel with `__constant__`
+//! moduli/Garner/Barrett tables, bank-conflict-free 4-byte-aligned packed `__dp4a` inner loops, 64-bit
+//! `int64_t` K-loop accumulators and flat matrix indices, and register-streaming 128-bit Garner CRT
+//! reconstruction (`zed_ozaki2_crt_gemm_f64`), failing closed (`#unverifiedOzakiCert`) if unverified.
 
 /// Total constant map for `gpu_full/cuda_ozaki_emit.zed`.
 local COZ = {
     #dec_base -> 10,
     #ascii_zero -> 48,
     #u128_bits -> 128,
+    #u32_bits -> 32,
     #max_moduli -> 16,
     #min_modulus -> 2,
     #max_modulus_i8 -> 251,
@@ -17,6 +19,8 @@ local COZ = {
     #tile_max -> 32,
     #max_block_threads -> 1024,
     #warp_size -> 32,
+    #smem_banks -> 32,
+    #word_bytes -> 4,
     #pad_max -> 8,
     #smem_limit_48k -> 49152,
     #bench_tile_lg -> 16,
@@ -45,15 +49,17 @@ struct CuOzakiSpec {
 /// Fail-closed Ozaki II CUDA emission validation errors.
 type CuOzakiError = #invalidTileSpec | #unverifiedOzakiCert | #invalidOzakiTable;
 
-/// Formats positive integer [n] as base-10 decimal ASCII.
-local cu_oz_int_str(n: int) -> Utf8String = loop {
-    initial cur = n;
-    initial out: Utf8String = "";
-    while cur > 0;
-    d = cur mod COZ[#dec_base];
-    cur' = cur div COZ[#dec_base];
-    out' = from_codepoint(COZ[#ascii_zero] + d) ++ out;
-    out'
+/// Formats integer [n] as base-10 decimal ASCII (returns `"0"` for `0`).
+cu_oz_int_str(n: int) -> Utf8String = if n == 0 { "0" } else if n < 0 { "-" ++ cu_oz_int_str(0 - n) } else {
+    loop {
+        initial cur = n;
+        initial out: Utf8String = "";
+        while cur > 0;
+        d = cur mod COZ[#dec_base];
+        cur' = cur div COZ[#dec_base];
+        out' = from_codepoint(COZ[#ascii_zero] + d) ++ out;
+        out'
+    }
 };
 
 /// Formats `[int]` list [xs] as a comma-separated C initializer body in O(n) via `.concat(", ")`.
@@ -66,6 +72,36 @@ local cu_oz_join_ints(xs: [int]) -> Utf8String {
     parts.concat(", ")
 }
 
+/// Formats `[int]` list [xs] as a comma-separated unsigned C initializer body (`...u`).
+local cu_oz_join_u32s(xs: [int]) -> Utf8String {
+    parts = loop i {
+        initial .out: [Utf8String] = [];
+        while i < xs.len;
+        out*.push(cu_oz_int_str(xs[i]) ++ "u");
+    }.out;
+    parts.concat(", ")
+}
+
+/// Precomputes 32-bit Barrett reciprocals `floor(2^32 / m)` for each modulus in [moduli].
+local cu_oz_barrett_mus(moduli: [int]) -> [int] {
+    base = shl(1, COZ[#u32_bits]);
+    loop i {
+        initial .out: [int] = [];
+        while i < moduli.len;
+        out*.push(base div moduli[i]);
+    }.out
+}
+
+/// Precomputes `2^32 mod m` constants for 64-bit Barrett reduction on each modulus in [moduli].
+local cu_oz_barrett_r32s(moduli: [int]) -> [int] {
+    base = shl(1, COZ[#u32_bits]);
+    loop i {
+        initial .out: [int] = [];
+        while i < moduli.len;
+        out*.push(base mod moduli[i]);
+    }.out
+}
+
 /// Iterative Euclidean GCD for validating pairwise-coprime positive Ozaki II CRT moduli.
 local cu_oz_gcd(a0: int, b0: int) -> int = loop {
     initial a = a0;
@@ -76,10 +112,30 @@ local cu_oz_gcd(a0: int, b0: int) -> int = loop {
     a'
 };
 
+/// Computes worst-case 32-bank column conflict count for `rows x (cols_w + pad)` 4-byte shared tile.
+cu_oz_smem_conflicts(rows: int, cols_w: int, pad: int) -> int {
+    lanes = if rows < COZ[#warp_size] then rows else COZ[#warp_size];
+    stride_w = cols_w + pad;
+    loop b {
+        initial .mx = 1;
+        while b < COZ[#smem_banks];
+        cnt = loop r {
+            initial .c = 0;
+            while r < lanes;
+            if r * stride_w mod COZ[#smem_banks] == b {
+                c' = c + 1;
+            };
+        }.c;
+        if cnt > mx {
+            mx' = cnt;
+        };
+    }.mx
+}
+
 /// Validates moduli bounds (`2..=251`), pairwise coprimality, `prod < 2^128`, and exact Garner inverses.
 local cu_oz_table_valid(moduli: [int], invs: [int]) -> bool {
     if moduli.len == 0 || moduli.len > COZ[#max_moduli] || moduli.len != invs.len { false } else {
-        cap = shl(1, 128);
+        cap = shl(1, COZ[#u128_bits]);
         loop j {
             initial ok = true;
             initial prod = 1;
@@ -103,9 +159,10 @@ local cu_oz_table_valid(moduli: [int], invs: [int]) -> bool {
     }
 }
 
-/// Validates [spec] for cert gate, moduli/Garner-inverse table bounds, warp alignment, and SMEM cap.
+/// Validates [spec] for cert gate, CRT tables, warp alignment, 32-bank SMEM conflicts, and 48 KB cap.
 cu_oz_validate_spec(spec: CuOzakiSpec) -> int | CuOzakiError {
-    smem = spec.tile_m * (spec.tile_k + spec.pad_a) + spec.tile_k * (spec.tile_n + spec.pad_b);
+    tk4 = (spec.tile_k + COZ[#word_bytes] - 1) div COZ[#word_bytes];
+    smem = (spec.tile_m * (tk4 + spec.pad_a) + spec.tile_n * (tk4 + spec.pad_b)) * COZ[#word_bytes];
     if !spec.cert_verified { #unverifiedOzakiCert } else if !cu_oz_table_valid(
         spec.moduli,
         spec.garner_invs,
@@ -121,11 +178,60 @@ cu_oz_validate_spec(spec: CuOzakiSpec) -> int | CuOzakiError {
         || spec.pad_a > COZ[#pad_max]
         || spec.pad_b < 0
         || spec.pad_b > COZ[#pad_max]
+        || cu_oz_smem_conflicts(spec.tile_m, tk4, spec.pad_a) > 1
+        || cu_oz_smem_conflicts(spec.tile_n, tk4, spec.pad_b) > 1
         || smem > COZ[#smem_limit_48k] { #invalidTileSpec } else { spec.moduli.len }
 }
 
+/// Emits standalone CUDA headers and guarded `ZedNanOrigin` / `zed_record_nan` definitions.
+local cu_oz_emit_preamble() -> Utf8String = "#include <cuda_runtime.h>\n"
+    ++ "#include <stdint.h>\n"
+    ++ "#include <stddef.h>\n"
+    ++ "#include <math.h>\n\n"
+    ++ "#ifndef ZED_NAN_ORIGIN_DEFINED\n"
+    ++ "#define ZED_NAN_ORIGIN_DEFINED\n"
+    ++ "struct ZedNanOrigin {\n"
+    ++ "  unsigned int recorded; int stage_id; int block_x; int thread_x; int elem_idx;\n"
+    ++ "};\n"
+    ++ "__device__ __forceinline__ void zed_record_nan(\n"
+    ++ "    ZedNanOrigin* rec, int stage_id, int elem_idx, double val) {\n"
+    ++ "  if (rec != nullptr && isnan(val)) {\n"
+    ++ "    if (atomicCAS(&rec->recorded, 0u, 1u) == 0u) {\n"
+    ++ "      rec->stage_id = stage_id;\n"
+    ++ "      rec->block_x = (int)blockIdx.x;\n"
+    ++ "      rec->thread_x = (int)threadIdx.x;\n"
+    ++ "      rec->elem_idx = elem_idx;\n"
+    ++ "    }\n"
+    ++ "  }\n"
+    ++ "}\n"
+    ++ "#endif\n\n";
+
+/// Emits division-free 32/64-bit Barrett modular reduction device helpers (zero `rem.s64`).
+local cu_oz_emit_barrett_helpers() -> Utf8String = "__device__ __forceinline__ uint32_t z_barrett_mod_u32(\n"
+    ++ "    uint32_t x, uint32_t m, uint32_t mu) {\n"
+    ++ "  uint32_t q = (uint32_t)(((uint64_t)x * (uint64_t)mu) >> 32);\n"
+    ++ "  uint32_t r = x - q * m;\n"
+    ++ "  return (r >= m) ? (r - m) : r;\n"
+    ++ "}\n"
+    ++ "__device__ __forceinline__ uint32_t z_barrett_mod_u64(\n"
+    ++ "    uint64_t u, uint32_t m, uint32_t mu, uint32_t r32) {\n"
+    ++ "  uint32_t r_hi = z_barrett_mod_u32((uint32_t)(u >> 32), m, mu);\n"
+    ++ "  uint32_t r_lo = z_barrett_mod_u32((uint32_t)(u & 0xFFFFFFFFULL), m, mu);\n"
+    ++ "  return z_barrett_mod_u32(r_hi * r32 + r_lo, m, mu);\n"
+    ++ "}\n"
+    ++ "__device__ __forceinline__ int z_barrett_mod_i64(\n"
+    ++ "    int64_t v, uint32_t m, uint32_t mu, uint32_t r32) {\n"
+    ++ "  if (v >= 0) return (int)z_barrett_mod_u64((uint64_t)v, m, mu, r32);\n"
+    ++ "  uint64_t mag = (uint64_t)(-(v + 1)) + 1ULL;\n"
+    ++ "  uint32_t r = z_barrett_mod_u64(mag, m, mu, r32);\n"
+    ++ "  return (r == 0u) ? 0 : (int)(m - r);\n"
+    ++ "}\n\n";
+
 /// Emits portable device 128-bit unsigned arithmetic for bit-exact Ozaki II Garner CRT reconstruction.
-local cu_oz_emit_u128_helpers() -> Utf8String = "struct ZedU128 { uint64_t lo; uint64_t hi; };\n"
+local cu_oz_emit_u128_helpers() -> Utf8String = "#ifndef ZED_U128_DEFINED\n"
+    ++ "#define ZED_U128_DEFINED\n"
+    ++ "struct ZedU128 { uint64_t lo; uint64_t hi; };\n"
+    ++ "#endif\n"
     ++ "__device__ __forceinline__ ZedU128 z_u128_add(ZedU128 a, ZedU128 b) {\n"
     ++ "  uint64_t lo = a.lo + b.lo;\n"
     ++ "  return {lo, a.hi + b.hi + (lo < a.lo ? 1ULL : 0ULL)};\n"
@@ -139,11 +245,12 @@ local cu_oz_emit_u128_helpers() -> Utf8String = "struct ZedU128 { uint64_t lo; u
     ++ "  uint64_t p1 = (a.lo >> 32) * (uint64_t)k + (p0 >> 32);\n"
     ++ "  return {(p0 & 0xFFFFFFFFULL) | (p1 << 32), a.hi * (uint64_t)k + (p1 >> 32)};\n"
     ++ "}\n"
-    ++ "__device__ __forceinline__ uint32_t z_u128_mod_u32(ZedU128 a, uint32_t m) {\n"
-    ++ "  uint64_t m64 = (uint64_t)m;\n"
-    ++ "  uint64_t t32 = (1ULL << 32) % m64;\n"
-    ++ "  uint64_t r1 = ((a.hi % m64) * t32 + (a.lo >> 32)) % m64;\n"
-    ++ "  return (uint32_t)((r1 * t32 + (a.lo & 0xFFFFFFFFULL)) % m64);\n"
+    ++ "__device__ __forceinline__ uint32_t z_u128_mod_u32(\n"
+    ++ "    ZedU128 a, uint32_t m, uint32_t mu, uint32_t r32) {\n"
+    ++ "  uint32_t r_hi = z_barrett_mod_u64(a.hi, m, mu, r32);\n"
+    ++ "  uint32_t r_lo = z_barrett_mod_u64(a.lo, m, mu, r32);\n"
+    ++ "  uint32_t r64 = z_barrett_mod_u32(r32 * r32, m, mu);\n"
+    ++ "  return z_barrett_mod_u32(r_hi * r64 + r_lo, m, mu);\n"
     ++ "}\n"
     ++ "__device__ __forceinline__ double z_u128_to_f64(ZedU128 a) {\n"
     ++ "  if (a.hi == 0ULL) return (double)a.lo;\n"
@@ -153,121 +260,159 @@ local cu_oz_emit_u128_helpers() -> Utf8String = "struct ZedU128 { uint64_t lo; u
     ++ "  return ldexp((double)(top | (rem != 0ULL ? 1ULL : 0ULL)), s);\n"
     ++ "}\n\n";
 
-/// Emits the per-modulus shared-memory INT8 tiled accumulation loop for `zed_ozaki2_crt_gemm_f64`.
+/// Emits `__constant__` tables for CRT moduli, Garner inverses, and Barrett reduction constants.
+local cu_oz_emit_const_tables(spec: CuOzakiSpec, nm: Utf8String) -> Utf8String {
+    mods = cu_oz_join_ints(spec.moduli);
+    invs = cu_oz_join_ints(spec.garner_invs);
+    mus = cu_oz_join_u32s(cu_oz_barrett_mus(spec.moduli));
+    r32s = cu_oz_join_u32s(cu_oz_barrett_r32s(spec.moduli));
+    "static __constant__ int MODULI["
+        ++ nm
+        ++ "] = {"
+        ++ mods
+        ++ "};\n"
+        ++ "static __constant__ int GINVS["
+        ++ nm
+        ++ "] = {"
+        ++ invs
+        ++ "};\n"
+        ++ "static __constant__ uint32_t BARRETT_MU["
+        ++ nm
+        ++ "] = {"
+        ++ mus
+        ++ "};\n"
+        ++ "static __constant__ uint32_t BARRETT_R32["
+        ++ nm
+        ++ "] = {"
+        ++ r32s
+        ++ "};\n\n"
+}
+
+/// Emits the per-modulus `__dp4a` tiled `int64_t` accumulation and streaming Garner update loop.
 local cu_oz_emit_res_loop(
     tm: Utf8String,
     tn: Utf8String,
     tk: Utf8String,
+    tk4: Utf8String,
+    tkp4: Utf8String,
     nmod: Utf8String,
-) -> Utf8String = "  int residues["
-    ++ nmod
-    ++ "];\n"
+) -> Utf8String = "  ZedU128 x = {0ULL, 0ULL}; ZedU128 P = {1ULL, 0ULL};\n"
+    ++ "  #pragma unroll\n"
     ++ "  for (int s = 0; s < "
     ++ nmod
     ++ "; ++s) {\n"
-    ++ "    int m = MODULI[s]; int half = m / 2; int acc = 0;\n"
-    ++ "    for (int t = 0; t < (K + "
-    ++ tk
-    ++ " - 1) / "
-    ++ tk
-    ++ "; ++t) {\n"
+    ++ "    int m = MODULI[s]; uint32_t mj = (uint32_t)m;\n"
+    ++ "    uint32_t mu = BARRETT_MU[s]; uint32_t r32 = BARRETT_R32[s];\n"
+    ++ "    int half = m >> 1; int64_t acc = 0;\n"
+    ++ "    for (int64_t t = 0; t < k_tiles; ++t) {\n"
     ++ "      for (int kk = tx; kk < "
-    ++ tk
+    ++ tkp4
     ++ "; kk += "
     ++ tn
     ++ ") {\n"
-    ++ "        int ac = t * "
+    ++ "        int64_t ac = t * (int64_t)"
     ++ tk
-    ++ " + kk;\n"
-    ++ "        int r = (row < M && ac < K) ? (int)(((A_int[row * K + ac] % m) + m) % m) : 0;\n"
+    ++ " + (int64_t)kk;\n"
+    ++ "        int r = (kk < "
+    ++ tk
+    ++ " && row < M64 && ac < K64)\n"
+    ++ "            ? z_barrett_mod_i64(A_int[(size_t)(row * K64 + ac)], mj, mu, r32) : 0;\n"
     ++ "        sA[ty][kk] = (int8_t)((r > half) ? (r - m) : r);\n"
     ++ "      }\n"
     ++ "      for (int kk = ty; kk < "
-    ++ tk
+    ++ tkp4
     ++ "; kk += "
     ++ tm
     ++ ") {\n"
-    ++ "        int br = t * "
+    ++ "        int64_t br = t * (int64_t)"
     ++ tk
-    ++ " + kk;\n"
-    ++ "        int r = (br < K && col < N) ? (int)(((B_int[br * N + col] % m) + m) % m) : 0;\n"
-    ++ "        sB[kk][tx] = (int8_t)((r > half) ? (r - m) : r);\n"
+    ++ " + (int64_t)kk;\n"
+    ++ "        int r = (kk < "
+    ++ tk
+    ++ " && br < K64 && col < N64)\n"
+    ++ "            ? z_barrett_mod_i64(B_int[(size_t)(br * N64 + col)], mj, mu, r32) : 0;\n"
+    ++ "        sB[tx][kk] = (int8_t)((r > half) ? (r - m) : r);\n"
     ++ "      }\n"
     ++ "      __syncthreads();\n"
-    ++ "      for (int k = 0; k < "
-    ++ tk
-    ++ "; ++k) { acc += (int)sA[ty][k] * (int)sB[k][tx]; }\n"
+    ++ "      const int* a_p4 = reinterpret_cast<const int*>(&sA[ty][0]);\n"
+    ++ "      const int* b_p4 = reinterpret_cast<const int*>(&sB[tx][0]);\n"
+    ++ "      int tile_acc = 0;\n"
+    ++ "      #pragma unroll\n"
+    ++ "      for (int k4 = 0; k4 < "
+    ++ tk4
+    ++ "; ++k4) {\n"
+    ++ "        tile_acc = __dp4a(a_p4[k4], b_p4[k4], tile_acc);\n"
+    ++ "      }\n"
+    ++ "      acc += (int64_t)tile_acc;\n"
     ++ "      __syncthreads();\n"
     ++ "    }\n"
-    ++ "    residues[s] = ((acc % m) + m) % m;\n"
-    ++ "  }\n";
-
-/// Emits the 128-bit Garner mixed-radix CRT reconstruction epilogue for `zed_ozaki2_crt_gemm_f64`.
-local cu_oz_emit_garner_epilogue(nmod: Utf8String) -> Utf8String = "  if (row < M && col < N) {\n"
-    ++ "    ZedU128 x = {0ULL, 0ULL}; ZedU128 P = {1ULL, 0ULL};\n"
-    ++ "    for (int j = 0; j < "
-    ++ nmod
-    ++ "; ++j) {\n"
-    ++ "      uint32_t mj = (uint32_t)MODULI[j];\n"
-    ++ "      int diff = (residues[j] - (int)z_u128_mod_u32(x, mj)) % (int)mj;\n"
-    ++ "      if (diff < 0) diff += (int)mj;\n"
-    ++ "      uint32_t c = (uint32_t)(((int64_t)diff * (int64_t)GINVS[j]) % (int64_t)mj);\n"
+    ++ "    if (row < M64 && col < N64) {\n"
+    ++ "      int res = z_barrett_mod_i64(acc, mj, mu, r32);\n"
+    ++ "      int diff = res - (int)z_u128_mod_u32(x, mj, mu, r32);\n"
+    ++ "      if (diff < 0) diff += m;\n"
+    ++ "      uint32_t c = z_barrett_mod_u32((uint32_t)diff * (uint32_t)GINVS[s], mj, mu);\n"
     ++ "      x = z_u128_add(x, z_u128_mul_u32(P, c));\n"
     ++ "      P = z_u128_mul_u32(P, mj);\n"
     ++ "    }\n"
+    ++ "  }\n";
+
+/// Emits the final signed-wraparound IEEE-754 `f64` conversion and 64-bit indexed store epilogue.
+local cu_oz_emit_garner_epilogue() -> Utf8String = "  if (row < M64 && col < N64) {\n"
     ++ "    ZedU128 halfP = {(P.lo >> 1) | (P.hi << 63), P.hi >> 1};\n"
     ++ "    bool neg = (x.hi > halfP.hi) || (x.hi == halfP.hi && x.lo > halfP.lo);\n"
     ++ "    double mag = z_u128_to_f64(neg ? z_u128_sub(P, x) : x);\n"
     ++ "    double val = ldexp(neg ? -mag : mag, -2 * frac_bits);\n"
-    ++ "    zed_record_nan(nan_rec, 4, row * N + col, val);\n"
-    ++ "    C_f64[row * N + col] = val;\n"
+    ++ "    int64_t c_idx = row * N64 + col;\n"
+    ++ "    zed_record_nan(nan_rec, 4, (int)c_idx, val);\n"
+    ++ "    C_f64[(size_t)c_idx] = val;\n"
     ++ "  }\n"
     ++ "}\n\n";
 
-/// Emits the CRT `fp64` matmul kernel source for an already-validated [spec] and [n_mod].
+/// Emits the standalone CRT `fp64` matmul kernel source for an already-validated [spec] and [n_mod].
 local cu_oz_emit_body(spec: CuOzakiSpec, n_mod: int) -> Utf8String {
+    tk4_n = (spec.tile_k + COZ[#word_bytes] - 1) div COZ[#word_bytes];
     tm = cu_oz_int_str(spec.tile_m);
     tn = cu_oz_int_str(spec.tile_n);
     tk = cu_oz_int_str(spec.tile_k);
-    sa = cu_oz_int_str(spec.tile_k + spec.pad_a);
-    sb = cu_oz_int_str(spec.tile_n + spec.pad_b);
+    tk4 = cu_oz_int_str(tk4_n);
+    tkp4 = cu_oz_int_str(tk4_n * COZ[#word_bytes]);
+    sa_b = cu_oz_int_str((tk4_n + spec.pad_a) * COZ[#word_bytes]);
+    sb_b = cu_oz_int_str((tk4_n + spec.pad_b) * COZ[#word_bytes]);
     nm = cu_oz_int_str(n_mod);
-    mods = cu_oz_join_ints(spec.moduli);
-    invs = cu_oz_join_ints(spec.garner_invs);
-    cu_oz_emit_u128_helpers()
+    cu_oz_emit_preamble()
+        ++ cu_oz_emit_barrett_helpers()
+        ++ cu_oz_emit_u128_helpers()
+        ++ cu_oz_emit_const_tables(spec, nm)
         ++ "extern \"C\" __global__ void zed_ozaki2_crt_gemm_f64(\n"
         ++ "    const int64_t* __restrict__ A_int, const int64_t* __restrict__ B_int,\n"
         ++ "    double* __restrict__ C_f64, int M, int N, int K, int frac_bits,\n"
         ++ "    ZedNanOrigin* nan_rec) {\n"
         ++ "  if (M <= 0 || N <= 0 || K < 0) return;\n"
-        ++ "  const int MODULI["
-        ++ nm
-        ++ "] = {"
-        ++ mods
-        ++ "};\n"
-        ++ "  const int GINVS["
-        ++ nm
-        ++ "] = {"
-        ++ invs
-        ++ "};\n"
-        ++ "  __shared__ int8_t sA["
+        ++ "  alignas(4) __shared__ int8_t sA["
         ++ tm
         ++ "]["
-        ++ sa
+        ++ sa_b
         ++ "];\n"
-        ++ "  __shared__ int8_t sB["
-        ++ tk
+        ++ "  alignas(4) __shared__ int8_t sB["
+        ++ tn
         ++ "]["
-        ++ sb
+        ++ sb_b
         ++ "];\n"
         ++ "  int ty = (int)threadIdx.y; int tx = (int)threadIdx.x;\n"
-        ++ "  int row = (int)blockIdx.y * "
+        ++ "  int64_t M64 = (int64_t)M; int64_t N64 = (int64_t)N; int64_t K64 = (int64_t)K;\n"
+        ++ "  int64_t row = (int64_t)blockIdx.y * (int64_t)"
         ++ tm
-        ++ " + ty; int col = (int)blockIdx.x * "
+        ++ " + (int64_t)ty;\n"
+        ++ "  int64_t col = (int64_t)blockIdx.x * (int64_t)"
         ++ tn
-        ++ " + tx;\n"
-        ++ cu_oz_emit_res_loop(tm, tn, tk, nm)
-        ++ cu_oz_emit_garner_epilogue(nm)
+        ++ " + (int64_t)tx;\n"
+        ++ "  int64_t k_tiles = (K64 + (int64_t)"
+        ++ tk
+        ++ " - 1LL) / (int64_t)"
+        ++ tk
+        ++ ";\n"
+        ++ cu_oz_emit_res_loop(tm, tn, tk, tk4, tkp4, nm)
+        ++ cu_oz_emit_garner_epilogue()
 }
 
 /// Cert-gated Ozaki II INT8 CRT `fp64` matmul kernel emitter (`#unverifiedOzakiCert` fail-closed).

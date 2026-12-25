@@ -1,0 +1,686 @@
+//! Im2Col + Tiled GEMM 2D Convolution + Spatial BatchNorm2D + ReLU (Forward & Backward) in f64
+//! (`PortCaps = [#Process, #Console]`).
+//!
+//! Executes deterministic Im2Col unpacking, 3-level tiled GEMM Conv2D forward (`W * Col + b`), spatial
+//! BatchNorm2D + ReLU forward/backward, tiled GEMM backward (`dW = dZ * Col^T`, `dCol = W^T * dZ`), and
+//! Col2Im scattering (`dX`), verifying Conv2D adjoint and BatchNorm orthogonality invariants with
+//! bit-identical C99 parity (`-ffp-contract=off`).
+
+PortCaps = [#Process, #Console];
+
+local BATCH: int = 4;
+
+local C_IN: int = 8;
+
+local H_IN: int = 16;
+
+local W_IN: int = 16;
+
+local K_H: int = 3;
+
+local K_W: int = 3;
+
+local PAD: int = 1;
+
+local STRIDE: int = 1;
+
+local C_OUT: int = 16;
+
+local H_OUT: int = 16;
+
+local W_OUT: int = 16;
+
+local TILE: int = 8;
+
+local M_DIM: int = 16;
+
+local K_DIM: int = 72;
+
+local P_DIM: int = 256;
+
+local X_IMG_SZ: int = 2048;
+
+local X_BATCH_SZ: int = 8192;
+
+local Y_IMG_SZ: int = 4096;
+
+local Y_BATCH_SZ: int = 16384;
+
+local W_SZ: int = 1152;
+
+local COL_SZ: int = 18432;
+
+local BN_M: int = 1024;
+
+local STEPS_PER_SCALE: int = 4;
+
+local OFF_X: int = 0;
+
+local OFF_W: int = 8192;
+
+local OFF_B: int = 9344;
+
+local OFF_GAMMA: int = 9360;
+
+local OFF_BETA: int = 9376;
+
+local OFF_DY: int = 9392;
+
+local OFF_ZCONV: int = 25776;
+
+local OFF_XHAT: int = 42160;
+
+local OFF_Y: int = 58544;
+
+local OFF_MEAN: int = 74928;
+
+local OFF_INVSTD: int = 74944;
+
+local OFF_DZCONV: int = 74960;
+
+local OFF_DX: int = 91344;
+
+local OFF_DW: int = 99536;
+
+local OFF_DB: int = 100688;
+
+local OFF_DGAMMA: int = 100704;
+
+local OFF_DBETA: int = 100720;
+
+local OFF_COL: int = 100736;
+
+local OFF_DCOL: int = 119168;
+
+local ARENA_LEN: int = 137600;
+
+local BN_EPS: f64 = 1.0e-5;
+
+local INV_BN_M: f64 = 1.0 / 1024.0;
+
+local INV_TOL: f64 = 1.0e-10;
+
+/// Split 32-bit FNV-1a 64-bit accumulator (`hi`, `lo` unsigned 32-bit halves).
+struct Fnv64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// Aggregated tile count, mathematical invariant pass count, and deterministic checksums.
+struct Stats {
+    tiles: int = 0,
+    ok: int = 0,
+    y_chk: int = 0,
+    dx_chk: int = 0,
+    dw_chk: int = 0,
+    bn_chk: int = 0,
+    fnv: Fnv64 = Fnv64(),
+}
+
+local f64_to_int(x: f64) -> int = int(x) else #notFinite -> @sentinel 0;
+
+local round_i64(x: f64) -> int = int(if x >= 0.0 { x + 0.5 } else { x - 0.5 }) else #notFinite -> @sentinel 0;
+
+local fabs_d(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
+
+local lcg_next(s: int) -> int = bitAnd(bitAnd(s, 2147483647) * 1103515245 + 12345, 2147483647);
+
+local gf(a: [f64], i: int) -> f64 = a[i] else #outOfBounds -> @sentinel 0.0;
+
+local zero_range(a0: [f64], off: int, len: int) -> [f64] = loop i {
+    initial .a = a0;
+    while i < len && off + i < a.len;
+    a' = a.set(off + i, 0.0);
+}.a;
+
+local fill_range(a0: [f64], off: int, len: int, seed: int, sc: f64) -> ([f64], int) {
+    r = loop i {
+        initial .a = a0;
+        initial .s = seed;
+        while i < len && off + i < a.len;
+        ns = lcg_next(s);
+        s' = ns;
+        a' = a.set(off + i, f64(ns mod 2001 - 1000) * sc);
+    };
+    (r.a, r.s)
+}
+
+local fill_gamma(a0: [f64], off: int, len: int, seed: int) -> ([f64], int) {
+    r = loop i {
+        initial .a = a0;
+        initial .s = seed;
+        while i < len && off + i < a.len;
+        ns = lcg_next(s);
+        s' = ns;
+        a' = a.set(off + i, 1.0 + f64(ns mod 1001 - 500) * 0.001);
+    };
+    (r.a, r.s)
+}
+
+local init_step(a0: [f64], seed: int) -> [f64] {
+    (a1, s1) = fill_range(a0, OFF_X, X_BATCH_SZ, seed, 0.001);
+    (a2, s2) = fill_range(a1, OFF_W, W_SZ, s1, 0.00025);
+    (a3, s3) = fill_range(a2, OFF_B, C_OUT, s2, 0.0001);
+    (a4, s4) = fill_gamma(a3, OFF_GAMMA, C_OUT, s3);
+    (a5, s5) = fill_range(a4, OFF_BETA, C_OUT, s4, 0.0002);
+    (a6, _s6) = fill_range(a5, OFF_DY, Y_BATCH_SZ, s5, 0.001);
+    a6
+}
+
+local im2col_kernel_row(a0: [f64], c_base: int, k_row: int, kh: int, kw: int) -> [f64] {
+    col_row = OFF_COL + k_row * P_DIM;
+    loop oh {
+        initial .a = a0;
+        while oh < H_OUT;
+        ih = oh * STRIDE - PAD + kh;
+        p_row = oh * W_OUT;
+        a' = loop ow {
+            initial .aw = a;
+            while ow < W_OUT;
+            iw = ow * STRIDE - PAD + kw;
+            v = if ih >= 0 && ih < H_IN && iw >= 0 && iw < W_IN { gf(aw, c_base + ih * W_IN + iw) } else {
+                0.0
+            };
+            aw' = aw.set(col_row + p_row + ow, v);
+        }.aw;
+    }.a
+}
+
+local im2col_img(a0: [f64], n: int) -> [f64] {
+    x_base = OFF_X + n * X_IMG_SZ;
+    loop ci {
+        initial .a = a0;
+        while ci < C_IN;
+        c_base = x_base + ci * H_IN * W_IN;
+        a' = loop kh {
+            initial .ak = a;
+            while kh < K_H;
+            ak' = loop kw {
+                initial .aw = ak;
+                while kw < K_W;
+                k_row = (ci * K_H + kh) * K_W + kw;
+                aw' = im2col_kernel_row(aw, c_base, k_row, kh, kw);
+            }.aw;
+        }.ak;
+    }.a
+}
+
+local col2im_kernel_row(a0: [f64], c_base: int, k_row: int, kh: int, kw: int) -> [f64] {
+    dcol_row = OFF_DCOL + k_row * P_DIM;
+    loop oh {
+        initial .a = a0;
+        while oh < H_OUT;
+        ih = oh * STRIDE - PAD + kh;
+        p_row = oh * W_OUT;
+        x_row = c_base + ih * W_IN;
+        a' = if ih < 0 || ih >= H_IN { a } else {
+            loop ow {
+                initial .aw = a;
+                while ow < W_OUT;
+                iw = ow * STRIDE - PAD + kw;
+                aw' = if iw >= 0 && iw < W_IN {
+                    idx = x_row + iw;
+                    aw.set(idx, gf(aw, idx) + gf(aw, dcol_row + p_row + ow))
+                } else { aw };
+            }.aw
+        };
+    }.a
+}
+
+local col2im_img(a0: [f64], n: int) -> [f64] {
+    dx_base = OFF_DX + n * X_IMG_SZ;
+    loop ci {
+        initial .a = a0;
+        while ci < C_IN;
+        c_base = dx_base + ci * H_IN * W_IN;
+        a' = loop kh {
+            initial .ak = a;
+            while kh < K_H;
+            ak' = loop kw {
+                initial .aw = ak;
+                while kw < K_W;
+                k_row = (ci * K_H + kh) * K_W + kw;
+                aw' = col2im_kernel_row(aw, c_base, k_row, kh, kw);
+            }.aw;
+        }.ak;
+    }.a
+}
+
+local gemm_fwd_tile(a0: [f64], z_base: int, ti: int, tj: int, tk: int) -> [f64] = loop di {
+    initial .a = a0;
+    while di < TILE;
+    i = ti + di;
+    w_row = OFF_W + i * K_DIM;
+    z_row = z_base + i * P_DIM;
+    a' = loop dj {
+        initial .aj = a;
+        while dj < TILE;
+        j = tj + dj;
+        acc = loop dk {
+            initial .s = gf(aj, z_row + j);
+            while dk < TILE;
+            k = tk + dk;
+            s' = s + gf(aj, w_row + k) * gf(aj, OFF_COL + k * P_DIM + j);
+        }.s;
+        aj' = aj.set(z_row + j, acc);
+    }.aj;
+}.a;
+
+local gemm_fwd_img(a0: [f64], n: int) -> ([f64], int) {
+    z_base = OFF_ZCONV + n * Y_IMG_SZ;
+    a1 = loop co {
+        initial .a = a0;
+        while co < M_DIM;
+        bv = gf(a, OFF_B + co);
+        row = z_base + co * P_DIM;
+        a' = loop p {
+            initial .ap = a;
+            while p < P_DIM;
+            ap' = ap.set(row + p, bv);
+        }.ap;
+    }.a;
+    r = loop bi {
+        initial .a = a1;
+        initial .tiles = 0;
+        while bi * TILE < M_DIM;
+        ti = bi * TILE;
+        rj = loop bj {
+            initial .aj = a;
+            initial .tj_cnt = tiles;
+            while bj * TILE < P_DIM;
+            tj = bj * TILE;
+            rk = loop bk {
+                initial .ak = aj;
+                initial .tk_cnt = tj_cnt;
+                while bk * TILE < K_DIM;
+                ak' = gemm_fwd_tile(ak, z_base, ti, tj, bk * TILE);
+                tk_cnt' = tk_cnt + 1;
+            };
+            (aj', tj_cnt') = (rk.ak, rk.tk_cnt);
+        };
+        (a', tiles') = (rj.aj, rj.tj_cnt);
+    };
+    (r.a, r.tiles)
+}
+
+local bn_channel_fwd(a0: [f64], c: int) -> [f64] {
+    sum = loop n {
+        initial .s = 0.0;
+        while n < BATCH;
+        row = OFF_ZCONV + n * Y_IMG_SZ + c * P_DIM;
+        s' = loop p {
+            initial .sp = s;
+            while p < P_DIM;
+            sp' = sp + gf(a0, row + p);
+        }.sp;
+    }.s;
+    mean = sum * INV_BN_M;
+    a1 = a0.set(OFF_MEAN + c, mean);
+    vsum = loop n {
+        initial .s = 0.0;
+        while n < BATCH;
+        row = OFF_ZCONV + n * Y_IMG_SZ + c * P_DIM;
+        s' = loop p {
+            initial .sp = s;
+            while p < P_DIM;
+            d = gf(a1, row + p) - mean;
+            sp' = sp + d * d;
+        }.sp;
+    }.s;
+    inv_std = 1.0 / sqrt(vsum * INV_BN_M + BN_EPS);
+    a2 = a1.set(OFF_INVSTD + c, inv_std);
+    g = gf(a2, OFF_GAMMA + c);
+    b = gf(a2, OFF_BETA + c);
+    loop n {
+        initial .a = a2;
+        while n < BATCH;
+        off_nc = n * Y_IMG_SZ + c * P_DIM;
+        a' = loop p {
+            initial .ap = a;
+            while p < P_DIM;
+            xh = (gf(ap, OFF_ZCONV + off_nc + p) - mean) * inv_std;
+            ap1 = ap.set(OFF_XHAT + off_nc + p, xh);
+            zbn = g * xh + b;
+            ap' = ap1.set(OFF_Y + off_nc + p, if zbn > 0.0 { zbn } else { 0.0 });
+        }.ap;
+    }.a
+}
+
+local batchnorm_relu_fwd(a0: [f64]) -> [f64] = loop c {
+    initial .a = a0;
+    while c < C_OUT;
+    a' = bn_channel_fwd(a, c);
+}.a;
+
+local bn_channel_bwd(a0: [f64], c: int) -> [f64] {
+    acc = loop n {
+        initial .dg = 0.0;
+        initial .db = 0.0;
+        while n < BATCH;
+        off_nc = n * Y_IMG_SZ + c * P_DIM;
+        rp = loop p {
+            initial .sdg = dg;
+            initial .sdb = db;
+            while p < P_DIM;
+            dz = if gf(a0, OFF_Y + off_nc + p) > 0.0 { gf(a0, OFF_DY + off_nc + p) } else { 0.0 };
+            sdb' = sdb + dz;
+            sdg' = sdg + dz * gf(a0, OFF_XHAT + off_nc + p);
+        };
+        (dg', db') = (rp.sdg, rp.sdb);
+    };
+    a1 = a0.set(OFF_DGAMMA + c, acc.dg);
+    a2 = a1.set(OFF_DBETA + c, acc.db);
+    sc = gf(a2, OFF_GAMMA + c) * gf(a2, OFF_INVSTD + c) * INV_BN_M;
+    bm = f64(BN_M);
+    loop n {
+        initial .a = a2;
+        while n < BATCH;
+        off_nc = n * Y_IMG_SZ + c * P_DIM;
+        a' = loop p {
+            initial .ap = a;
+            while p < P_DIM;
+            dz = if gf(ap, OFF_Y + off_nc + p) > 0.0 { gf(ap, OFF_DY + off_nc + p) } else { 0.0 };
+            xh = gf(ap, OFF_XHAT + off_nc + p);
+            ap' = ap.set(OFF_DZCONV + off_nc + p, sc * (bm * dz - acc.db - xh * acc.dg));
+        }.ap;
+    }.a
+}
+
+local relu_batchnorm_bwd(a0: [f64]) -> [f64] = loop c {
+    initial .a = a0;
+    while c < C_OUT;
+    a' = bn_channel_bwd(a, c);
+}.a;
+
+local gemm_bwd_dw_tile(a0: [f64], dz_base: int, ti: int, tj: int, tk: int) -> [f64] = loop di {
+    initial .a = a0;
+    while di < TILE;
+    i = ti + di;
+    dz_row = dz_base + i * P_DIM;
+    dw_row = OFF_DW + i * K_DIM;
+    a' = loop dj {
+        initial .aj = a;
+        while dj < TILE;
+        j = tj + dj;
+        col_row = OFF_COL + j * P_DIM;
+        acc = loop dk {
+            initial .s = gf(aj, dw_row + j);
+            while dk < TILE;
+            k = tk + dk;
+            s' = s + gf(aj, dz_row + k) * gf(aj, col_row + k);
+        }.s;
+        aj' = aj.set(dw_row + j, acc);
+    }.aj;
+}.a;
+
+local gemm_bwd_dw_img(a0: [f64], n: int) -> ([f64], int) {
+    dz_base = OFF_DZCONV + n * Y_IMG_SZ;
+    r = loop bi {
+        initial .a = a0;
+        initial .tiles = 0;
+        while bi * TILE < M_DIM;
+        ti = bi * TILE;
+        rj = loop bj {
+            initial .aj = a;
+            initial .tj_cnt = tiles;
+            while bj * TILE < K_DIM;
+            tj = bj * TILE;
+            rk = loop bk {
+                initial .ak = aj;
+                initial .tk_cnt = tj_cnt;
+                while bk * TILE < P_DIM;
+                ak' = gemm_bwd_dw_tile(ak, dz_base, ti, tj, bk * TILE);
+                tk_cnt' = tk_cnt + 1;
+            };
+            (aj', tj_cnt') = (rk.ak, rk.tk_cnt);
+        };
+        (a', tiles') = (rj.aj, rj.tj_cnt);
+    };
+    (r.a, r.tiles)
+}
+
+local gemm_bwd_dcol_tile(a0: [f64], dz_base: int, ti: int, tj: int, tk: int) -> [f64] = loop di {
+    initial .a = a0;
+    while di < TILE;
+    i = ti + di;
+    dc_row = OFF_DCOL + i * P_DIM;
+    a' = loop dj {
+        initial .aj = a;
+        while dj < TILE;
+        j = tj + dj;
+        acc = loop dk {
+            initial .s = gf(aj, dc_row + j);
+            while dk < TILE;
+            k = tk + dk;
+            s' = s + gf(aj, OFF_W + k * K_DIM + i) * gf(aj, dz_base + k * P_DIM + j);
+        }.s;
+        aj' = aj.set(dc_row + j, acc);
+    }.aj;
+}.a;
+
+local gemm_bwd_dcol_img(a0: [f64], n: int) -> ([f64], int) {
+    a1 = zero_range(a0, OFF_DCOL, COL_SZ);
+    dz_base = OFF_DZCONV + n * Y_IMG_SZ;
+    r = loop bi {
+        initial .a = a1;
+        initial .tiles = 0;
+        while bi * TILE < K_DIM;
+        ti = bi * TILE;
+        rj = loop bj {
+            initial .aj = a;
+            initial .tj_cnt = tiles;
+            while bj * TILE < P_DIM;
+            tj = bj * TILE;
+            rk = loop bk {
+                initial .ak = aj;
+                initial .tk_cnt = tj_cnt;
+                while bk * TILE < M_DIM;
+                ak' = gemm_bwd_dcol_tile(ak, dz_base, ti, tj, bk * TILE);
+                tk_cnt' = tk_cnt + 1;
+            };
+            (aj', tj_cnt') = (rk.ak, rk.tk_cnt);
+        };
+        (a', tiles') = (rj.aj, rj.tj_cnt);
+    };
+    (r.a, r.tiles)
+}
+
+local conv2d_bwd(a0: [f64]) -> ([f64], int) {
+    a1 = zero_range(a0, OFF_DW, W_SZ);
+    a2 = zero_range(a1, OFF_DB, C_OUT);
+    a3 = zero_range(a2, OFF_DX, X_BATCH_SZ);
+    a4 = loop c {
+        initial .a = a3;
+        while c < C_OUT;
+        s = loop n {
+            initial .sn = 0.0;
+            while n < BATCH;
+            row = OFF_DZCONV + n * Y_IMG_SZ + c * P_DIM;
+            sn' = loop p {
+                initial .sp = sn;
+                while p < P_DIM;
+                sp' = sp + gf(a, row + p);
+            }.sp;
+        }.sn;
+        a' = a.set(OFF_DB + c, s);
+    }.a;
+    r = loop n {
+        initial .a = a4;
+        initial .tiles = 0;
+        while n < BATCH;
+        ai = im2col_img(a, n);
+        (aw, tw) = gemm_bwd_dw_img(ai, n);
+        (ac, tc) = gemm_bwd_dcol_img(aw, n);
+        a' = col2im_img(ac, n);
+        tiles' = tiles + tw + tc;
+    };
+    (r.a, r.tiles)
+}
+
+local dot_range(a: [f64], off1: int, off2: int, len: int) -> f64 = loop i {
+    initial .s = 0.0;
+    while i < len;
+    s' = s + gf(a, off1 + i) * gf(a, off2 + i);
+}.s;
+
+local check_invariants(a: [f64]) -> int {
+    lhs = loop n {
+        initial .sn = 0.0;
+        while n < BATCH;
+        sn' = loop c {
+            initial .sc = sn;
+            while c < C_OUT;
+            bv = gf(a, OFF_B + c);
+            off_nc = n * Y_IMG_SZ + c * P_DIM;
+            sc' = loop p {
+                initial .sp = sc;
+                while p < P_DIM;
+                sp' = sp + (gf(a, OFF_ZCONV + off_nc + p) - bv) * gf(a, OFF_DZCONV + off_nc + p);
+            }.sp;
+        }.sc;
+    }.sn;
+    ex = fabs_d(lhs - dot_range(a, OFF_X, OFF_DX, X_BATCH_SZ));
+    ew = fabs_d(lhs - dot_range(a, OFF_W, OFF_DW, W_SZ));
+    if ex >= INV_TOL || ew >= INV_TOL { 0 } else {
+        bm = f64(BN_M);
+        loop c {
+            initial .ok = 1;
+            while c < C_OUT && ok == 1;
+            acc = loop n {
+                initial .s1 = 0.0;
+                initial .s2 = 0.0;
+                initial .sxx = 0.0;
+                while n < BATCH;
+                off_nc = n * Y_IMG_SZ + c * P_DIM;
+                rp = loop p {
+                    initial .p1 = s1;
+                    initial .p2 = s2;
+                    initial .pxx = sxx;
+                    while p < P_DIM;
+                    dz = gf(a, OFF_DZCONV + off_nc + p);
+                    xh = gf(a, OFF_XHAT + off_nc + p);
+                    p1' = p1 + dz;
+                    p2' = p2 + dz * xh;
+                    pxx' = pxx + xh * xh;
+                };
+                (s1', s2', sxx') = (rp.p1, rp.p2, rp.pxx);
+            };
+            sc = gf(a, OFF_GAMMA + c) * gf(a, OFF_INVSTD + c) * INV_BN_M;
+            exp_s2 = sc * gf(a, OFF_DGAMMA + c) * (bm - acc.sxx);
+            ok' = if fabs_d(acc.s1) < INV_TOL && fabs_d(acc.s2 - exp_s2) < INV_TOL { 1 } else { 0 };
+        }.ok
+    }
+}
+
+local fixed_checksum(a: [f64], off: int, len: int) -> int = loop i {
+    initial .s = 0;
+    while i < len;
+    s' = s + round_i64(gf(a, off + i) * 1000000.0);
+}.s;
+
+local fnv64_byte(h: Fnv64, b: int) -> Fnv64 {
+    xlo = bitXor(h.lo, bitAnd(b, 255));
+    t_lo = xlo * 435;
+    n_lo = bitAnd(t_lo, 4294967295);
+    carry = shr(t_lo, 32);
+    sh_hi = bitAnd(xlo, 16777215) * 256;
+    n_hi = bitAnd(h.hi * 435 + carry + sh_hi, 4294967295);
+    Fnv64(hi: n_hi, lo: n_lo)
+}
+
+local fnv64_f64(h: Fnv64, x: f64) -> Fnv64 {
+    (hi, lo) = if x == 0.0 { (0, 0) } else {
+        sign = if x < 0.0 { 1 } else { 0 };
+        ax = if x < 0.0 { 0.0 - x } else { x };
+        dn = loop {
+            initial .m = ax;
+            initial .e = 1023;
+            while m >= 2.0 && e < 2046;
+            m' = m * 0.5;
+            e' = e + 1;
+        };
+        up = loop {
+            initial .m = dn.m;
+            initial .e = dn.e;
+            while m < 1.0 && e > 0;
+            m' = m * 2.0;
+            e' = e - 1;
+        };
+        frac = if up.e > 0 { up.m - 1.0 } else { up.m * 0.5 };
+        t = frac * 1048576.0;
+        m_hi = f64_to_int(t);
+        m_lo = f64_to_int((t - f64(m_hi)) * 4294967296.0);
+        (sign * 2147483648 + up.e * 1048576 + m_hi, m_lo)
+    };
+    h1 = fnv64_byte(fnv64_byte(h, lo), shr(lo, 8));
+    h2 = fnv64_byte(fnv64_byte(h1, shr(lo, 16)), shr(lo, 24));
+    h3 = fnv64_byte(fnv64_byte(h2, hi), shr(hi, 8));
+    fnv64_byte(fnv64_byte(h3, shr(hi, 16)), shr(hi, 24))
+}
+
+local fnv64_range(h0: Fnv64, a: [f64], off: int, len: int) -> Fnv64 = loop i {
+    initial .h = h0;
+    while i < len;
+    h' = fnv64_f64(h, gf(a, off + i));
+}.h;
+
+local run_step(a0: [f64], st: Stats, step: int) -> ([f64], Stats) {
+    a1 = init_step(a0, 1315423 + step * 104729);
+    fwd = loop n {
+        initial .a = a1;
+        initial .ft = 0;
+        while n < BATCH;
+        ai = im2col_img(a, n);
+        (ag, tg) = gemm_fwd_img(ai, n);
+        a' = ag;
+        ft' = ft + tg;
+    };
+    a2 = batchnorm_relu_fwd(fwd.a);
+    a3 = relu_batchnorm_bwd(a2);
+    (a4, bt) = conv2d_bwd(a3);
+    h1 = fnv64_range(st.fnv, a4, OFF_DW, W_SZ);
+    h2 = fnv64_range(h1, a4, OFF_DB, C_OUT);
+    h3 = fnv64_range(h2, a4, OFF_DGAMMA, C_OUT);
+    h4 = fnv64_range(h3, a4, OFF_DBETA, C_OUT);
+    bn_c = fixed_checksum(a4, OFF_DGAMMA, C_OUT)
+        + fixed_checksum(a4, OFF_DBETA, C_OUT)
+        + fixed_checksum(a4, OFF_DB, C_OUT);
+    nst = Stats(
+        tiles: st.tiles + fwd.ft + bt,
+        ok: st.ok + check_invariants(a4),
+        y_chk: st.y_chk + fixed_checksum(a4, OFF_Y, Y_BATCH_SZ),
+        dx_chk: st.dx_chk + fixed_checksum(a4, OFF_DX, X_BATCH_SZ),
+        dw_chk: st.dw_chk + fixed_checksum(a4, OFF_DW, W_SZ),
+        bn_chk: st.bn_chk + bn_c,
+        fnv: h4,
+    );
+    (a4, nst)
+}
+
+local parse_scale(s: Utf8String) -> int {
+    bs = s.bytes();
+    r = loop i {
+        initial .a = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bitAnd(bs[i], 255) - 48;
+        (a', ok') = if b >= 0 && b <= 9 && a <= 1000000 { (a * 10 + b, true) } else { (a, false) };
+    };
+    if r.ok && r.a > 0 && r.a <= 1000000 { r.a } else { 1 }
+}
+
+/// CLI entrypoint for Im2Col + Tiled GEMM Conv2D + Spatial BatchNorm2D + ReLU forward/backward benchmark.
+main(m: MainArgs) -> int {
+    scale = if m.args.len > 1 { parse_scale(m.args[1]) } else { 1 };
+    steps = STEPS_PER_SCALE * scale;
+    st = loop step {
+        initial .arena = for _i in 0..<ARENA_LEN { 0.0 };
+        initial .s = Stats();
+        while step < steps;
+        (arena', s') = run_step(arena, s, step);
+    }.s;
+    m.stdout <- "neural_conv2d_im2col_gemm scale=${scale} steps=${steps}"
+        ++ " N=${BATCH} Cin=${C_IN} Cout=${C_OUT} H=${H_IN} W=${W_IN} K=${K_H} T=${TILE}"
+        ++ " tiles=${st.tiles} ok=${st.ok}/${steps}"
+        ++ " y_chk=${st.y_chk} dx_chk=${st.dx_chk}"
+        ++ " dw_chk=${st.dw_chk} bn_chk=${st.bn_chk}"
+        ++ " fnv=${st.fnv.hi}:${st.fnv.lo}\n";
+    0
+}

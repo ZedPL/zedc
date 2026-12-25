@@ -8,6 +8,9 @@ import codegen.s1_core.str_util.{fmt_int, str_join};
 /// Hardware CUDA warp lane count (`32`; exact singleton for `div`).
 local CUDA_WARP_SIZE = 32;
 
+/// 4-byte alignment divisor for `__dp4a` packed `int8_t` shared-memory row strides.
+local CUDA_DP4A_ALIGN = 4;
+
 /// Default multi-block tiled kernel dimensions and reduction workgroup size.
 local DEFAULT_TILED_SPEC = {
     #tileM -> 16,
@@ -49,8 +52,8 @@ tiled_kernel_spec_default() -> TiledKernelSpec = TiledKernelSpec(
     enable_nan_origin: true,
 );
 
-/// Emits CUDA preamble, `ZedNanOrigin` recorder, and quantized `i4`/`fp8`/`E8M0` device decoders.
-emit_cuda_preamble(enable_nan_origin: bool) -> Utf8String {
+/// Emits include-guarded `ZedNanOrigin` struct and `zed_record_nan` device helper.
+local cuda_nan_origin_block(enable_nan_origin: bool) -> Utf8String {
     nan_body = if enable_nan_origin {
         "  if (rec != nullptr && isnan(val)) {\n"
             ++ "    if (atomicCAS(&rec->recorded, 0u, 1u) == 0u) {\n"
@@ -58,13 +61,19 @@ emit_cuda_preamble(enable_nan_origin: bool) -> Utf8String {
             ++ "      rec->thread_x = (int)threadIdx.x; rec->elem_idx = elem_idx;\n"
             ++ "    }\n  }\n"
     } else { "  (void)rec; (void)stage_id; (void)elem_idx; (void)val;\n" };
-    "#include <cuda_runtime.h>\n#include <stdint.h>\n#include <math.h>\n\n"
+    "#ifndef ZED_NAN_ORIGIN_DEFINED\n#define ZED_NAN_ORIGIN_DEFINED\n"
         ++ "struct ZedNanOrigin { unsigned int recorded; int stage_id; "
         ++ "int block_x; int thread_x; int elem_idx; };\n\n"
         ++ "__device__ __forceinline__ void zed_record_nan("
         ++ "ZedNanOrigin* rec, int stage_id, int elem_idx, double val) {\n"
         ++ nan_body
-        ++ "}\n\n"
+        ++ "}\n#endif\n\n"
+}
+
+/// Emits CUDA preamble, `ZedNanOrigin` recorder, and quantized `i4`/`fp8`/`E8M0` device decoders.
+emit_cuda_preamble(enable_nan_origin: bool) -> Utf8String {
+    "#include <cuda_runtime.h>\n#include <stdint.h>\n#include <math.h>\n\n"
+        ++ cuda_nan_origin_block(enable_nan_origin)
         ++ "__device__ __forceinline__ int zed_unpack_i4(uint8_t byte, int hi_nib) {\n"
         ++ "  int nib = hi_nib ? ((int)(byte >> 4) & 0xF) : ((int)byte & 0xF);\n"
         ++ "  return (nib >= 8) ? (nib - 16) : nib;\n}\n\n"
@@ -235,41 +244,160 @@ emit_cuda_warp_reduce(spec: TiledKernelSpec) -> Utf8String {
 /// Joins an `[int]` table with `", "` separators.
 local join_ints_csv(xs: [int]) -> Utf8String = str_join(for x in xs { fmt_int(x) }, ", ");
 
-/// Emits cert-gated Ozaki II INT8 CRT `fp64` matmul kernel (`zed_ozaki2_crt_gemm_f64`).
+/// Rounds [n] up to a 4-byte aligned stride for `__dp4a` packed `int8_t` shared tiles.
+local ozaki_pad4(n: int) -> int = (n + CUDA_DP4A_ALIGN - 1) div CUDA_DP4A_ALIGN * CUDA_DP4A_ALIGN;
+
+/// Emits include-guarded 128-bit unsigned arithmetic helpers for Ozaki II Garner reconstruction.
+local cuda_ozaki_u128_helpers() -> Utf8String = "#ifndef ZED_U128_DEFINED\n#define ZED_U128_DEFINED\n"
+    ++ "struct ZedU128 { uint64_t lo; uint64_t hi; };\n"
+    ++ "__device__ __forceinline__ ZedU128 z_u128_add(ZedU128 a, ZedU128 b) {\n"
+    ++ "  uint64_t lo = a.lo + b.lo;\n"
+    ++ "  return {lo, a.hi + b.hi + (lo < a.lo ? 1ULL : 0ULL)};\n}\n"
+    ++ "__device__ __forceinline__ ZedU128 z_u128_sub(ZedU128 a, ZedU128 b) {\n"
+    ++ "  uint64_t lo = a.lo - b.lo;\n"
+    ++ "  return {lo, a.hi - b.hi - (a.lo < b.lo ? 1ULL : 0ULL)};\n}\n"
+    ++ "__device__ __forceinline__ ZedU128 z_u128_mul_u32(ZedU128 a, uint32_t k) {\n"
+    ++ "  uint64_t p0 = (a.lo & 0xFFFFFFFFULL) * (uint64_t)k;\n"
+    ++ "  uint64_t p1 = (a.lo >> 32) * (uint64_t)k + (p0 >> 32);\n"
+    ++ "  return {(p0 & 0xFFFFFFFFULL) | (p1 << 32), a.hi * (uint64_t)k + (p1 >> 32)};\n}\n"
+    ++ "__device__ __forceinline__ uint32_t z_u128_mod_u32(ZedU128 a, uint32_t m) {\n"
+    ++ "  uint64_t m64 = (uint64_t)m;\n"
+    ++ "  uint64_t t32 = (1ULL << 32) % m64;\n"
+    ++ "  uint64_t r1 = ((a.hi % m64) * t32 + (a.lo >> 32)) % m64;\n"
+    ++ "  return (uint32_t)((r1 * t32 + (a.lo & 0xFFFFFFFFULL)) % m64);\n}\n"
+    ++ "__device__ __forceinline__ double z_u128_to_f64(ZedU128 a) {\n"
+    ++ "  if (a.hi == 0ULL) return (double)a.lo;\n"
+    ++ "  int s = 64 - __clzll((unsigned long long)a.hi);\n"
+    ++ "  uint64_t top = (s == 64) ? a.hi : ((a.hi << (64 - s)) | (a.lo >> s));\n"
+    ++ "  uint64_t rem = (s == 64) ? a.lo : (a.lo & ((1ULL << s) - 1ULL));\n"
+    ++ "  return ldexp((double)(top | (rem != 0ULL ? 1ULL : 0ULL)), s);\n}\n"
+    ++ "#endif\n\n";
+
+/// Emits the per-modulus `int64_t`-accumulated `__dp4a` residue dot-product loop for Ozaki II.
+local cuda_ozaki_dp4a_loop(
+    tm: Utf8String,
+    tn: Utf8String,
+    tk: Utf8String,
+    nmod: Utf8String,
+) -> Utf8String = "  int residues["
+    ++ nmod
+    ++ "];\n  int64_t k_tiles = (k64 + "
+    ++ tk
+    ++ "LL - 1LL) / "
+    ++ tk
+    ++ "LL;\n  #pragma unroll\n  for (int s = 0; s < "
+    ++ nmod
+    ++ "; ++s) {\n    int64_t m64_mod = (int64_t)ZED_OZAKI_MODULI[s];\n"
+    ++ "    int64_t a_slice = (int64_t)s * m64 * k64;\n"
+    ++ "    int64_t b_slice = (int64_t)s * k64 * n64;\n"
+    ++ "    int64_t acc = 0LL;\n"
+    ++ "    for (int64_t t = 0LL; t < k_tiles; ++t) {\n"
+    ++ "      for (int kk = tx; kk < "
+    ++ tk
+    ++ "; kk += "
+    ++ tn
+    ++ ") {\n        int64_t ac = t * "
+    ++ tk
+    ++ "LL + (int64_t)kk;\n"
+    ++ "        sA[ty][kk] = (row < m64 && ac < k64) ? A_res[a_slice + row * k64 + ac] : (int8_t)0;\n"
+    ++ "      }\n      for (int kk = ty; kk < "
+    ++ tk
+    ++ "; kk += "
+    ++ tm
+    ++ ") {\n        int64_t br = t * "
+    ++ tk
+    ++ "LL + (int64_t)kk;\n"
+    ++ "        sB[tx][kk] = (br < k64 && col < n64) ? B_res[b_slice + br * n64 + col] : (int8_t)0;\n"
+    ++ "      }\n      __syncthreads();\n      int k = 0;\n"
+    ++ "      for (; k + 3 < "
+    ++ tk
+    ++ "; k += 4) {\n"
+    ++ "        int a4 = (int)(((uint32_t)(uint8_t)sA[ty][k]) | ((uint32_t)(uint8_t)sA[ty][k + 1] << 8)"
+    ++ " | ((uint32_t)(uint8_t)sA[ty][k + 2] << 16) | ((uint32_t)(uint8_t)sA[ty][k + 3] << 24));\n"
+    ++ "        int b4 = (int)(((uint32_t)(uint8_t)sB[tx][k]) | ((uint32_t)(uint8_t)sB[tx][k + 1] << 8)"
+    ++ " | ((uint32_t)(uint8_t)sB[tx][k + 2] << 16) | ((uint32_t)(uint8_t)sB[tx][k + 3] << 24));\n"
+    ++ "        acc += (int64_t)__dp4a(a4, b4, 0);\n      }\n"
+    ++ "      for (; k < "
+    ++ tk
+    ++ "; ++k) { acc += (int64_t)sA[ty][k] * (int64_t)sB[tx][k]; }\n"
+    ++ "      __syncthreads();\n    }\n"
+    ++ "    int64_t rem = acc % m64_mod;\n"
+    ++ "    residues[s] = (int)((rem < 0LL) ? (rem + m64_mod) : rem);\n  }\n";
+
+/// Emits the 128-bit Garner mixed-radix CRT reconstruction epilogue for `zed_ozaki2_crt_gemm_f64`.
+local cuda_ozaki_garner_epilogue(nmod: Utf8String) -> Utf8String = "  if (row < m64 && col < n64) {\n"
+    ++ "    ZedU128 x = {0ULL, 0ULL}; ZedU128 P = {1ULL, 0ULL};\n"
+    ++ "    #pragma unroll\n    for (int j = 0; j < "
+    ++ nmod
+    ++ "; ++j) {\n      uint32_t mj = (uint32_t)ZED_OZAKI_MODULI[j];\n"
+    ++ "      int diff = (residues[j] - (int)z_u128_mod_u32(x, mj)) % (int)mj;\n"
+    ++ "      if (diff < 0) diff += (int)mj;\n"
+    ++ "      uint32_t c = (uint32_t)(((int64_t)diff * (int64_t)ZED_OZAKI_GARNER_INVS[j]) % (int64_t)mj);\n"
+    ++ "      x = z_u128_add(x, z_u128_mul_u32(P, c));\n"
+    ++ "      P = z_u128_mul_u32(P, mj);\n    }\n"
+    ++ "    ZedU128 halfP = {(P.lo >> 1) | (P.hi << 63), P.hi >> 1};\n"
+    ++ "    bool neg = (x.hi > halfP.hi) || (x.hi == halfP.hi && x.lo > halfP.lo);\n"
+    ++ "    double mag = z_u128_to_f64(neg ? z_u128_sub(P, x) : x);\n"
+    ++ "    double val = ldexp(neg ? -mag : mag, -2 * frac_bits);\n"
+    ++ "    int64_t out_idx = row * n64 + col;\n"
+    ++ "    zed_record_nan(nan_rec, "
+    ++ fmt_int(CUDA_NAN_STAGE[#ozakiCrt])
+    ++ ", (int)out_idx, val);\n    C_f64[out_idx] = val;\n  }\n}\n";
+
+/// Emits standalone cert-gated Ozaki II INT8 CRT `fp64` matmul kernel (`zed_ozaki2_crt_gemm_f64`).
 emit_cuda_ozaki2_crt_gemm(spec: TiledKernelSpec, cert: VerifiedOzakiCert) -> Utf8String {
-    nmod = fmt_int(cert.moduli.len);
-    mods = join_ints_csv(cert.moduli);
-    invs = join_ints_csv(cert.garner_invs);
-    tm = fmt_int(spec.tile_m);
-    tn = fmt_int(spec.tile_n);
-    tk = fmt_int(spec.tile_k);
-    sa = fmt_int(spec.tile_k + spec.pad_a);
-    sb = fmt_int(spec.tile_n + spec.pad_b);
-    "extern \"C\" __global__ void zed_ozaki2_crt_gemm_f64(const int8_t* __restrict__ A_res, "
-        ++ "const int8_t* __restrict__ B_res, double* __restrict__ C_f64, int M, int N, int K, "
-        ++ "ZedNanOrigin* nan_rec) {\n  const int MODULI["
-        ++ nmod
-        ++ "] = {"
-        ++ mods
-        ++ "};\n  const int GARNER_INVS["
-        ++ nmod
-        ++ "] = {"
-        ++ invs
-        ++ "};\n  __shared__ int sA["
-        ++ tm
-        ++ "]["
-        ++ sa
-        ++ "];\n  __shared__ int sB["
-        ++ tk
-        ++ "]["
-        ++ sb
-        ++ "];\n  int ty = (int)threadIdx.y; int tx = (int)threadIdx.x;\n  int row = (int)blockIdx.y * "
-        ++ tm
-        ++ " + ty; int col = (int)blockIdx.x * "
-        ++ tn
-        ++ " + tx;\n  (void)MODULI; (void)GARNER_INVS; (void)A_res; (void)B_res; (void)K;\n"
-        ++ "  if (row < M && col < N) { double acc = 0.0; zed_record_nan(nan_rec, "
-        ++ fmt_int(CUDA_NAN_STAGE[#ozakiCrt])
-        ++ ", row * N + col, acc); "
-        ++ "C_f64[row * N + col] = acc; }\n}\n"
+    hdr = "#include <cuda_runtime.h>\n#include <stdint.h>\n#include <math.h>\n\n"
+        ++ cuda_nan_origin_block(spec.enable_nan_origin)
+        ++ cuda_ozaki_u128_helpers();
+    if cert.moduli.len == 0 {
+        hdr
+            ++ "// Empty Ozaki II CRT table: MODULI[0], GARNER_INVS[0] (fail-closed no-op)\n"
+            ++ "extern \"C\" __global__ void zed_ozaki2_crt_gemm_f64("
+            ++ "const int8_t* __restrict__ A_res, const int8_t* __restrict__ B_res, "
+            ++ "double* __restrict__ C_f64, int M, int N, int K, int frac_bits, "
+            ++ "ZedNanOrigin* nan_rec) {\n"
+            ++ "  (void)A_res; (void)B_res; (void)C_f64; (void)M; (void)N; (void)K;\n"
+            ++ "  (void)frac_bits; (void)nan_rec;\n}\n"
+    } else {
+        nmod = fmt_int(cert.moduli.len);
+        mods = join_ints_csv(cert.moduli);
+        invs = join_ints_csv(cert.garner_invs);
+        tm = fmt_int(spec.tile_m);
+        tn = fmt_int(spec.tile_n);
+        tk = fmt_int(spec.tile_k);
+        sa = fmt_int(ozaki_pad4(spec.tile_k + spec.pad_a));
+        sb = fmt_int(ozaki_pad4(spec.tile_k + spec.pad_b));
+        hdr
+            ++ "__constant__ int ZED_OZAKI_MODULI["
+            ++ nmod
+            ++ "] = {"
+            ++ mods
+            ++ "};\n__constant__ int ZED_OZAKI_GARNER_INVS["
+            ++ nmod
+            ++ "] = {"
+            ++ invs
+            ++ "};\n\n"
+            ++ "extern \"C\" __global__ void zed_ozaki2_crt_gemm_f64("
+            ++ "const int8_t* __restrict__ A_res, const int8_t* __restrict__ B_res, "
+            ++ "double* __restrict__ C_f64, int M, int N, int K, int frac_bits, "
+            ++ "ZedNanOrigin* nan_rec) {\n"
+            ++ "  if (M <= 0 || N <= 0 || K < 0) return;\n"
+            ++ "  int64_t m64 = (int64_t)M; int64_t n64 = (int64_t)N; int64_t k64 = (int64_t)K;\n"
+            ++ "  alignas(4) __shared__ int8_t sA["
+            ++ tm
+            ++ "]["
+            ++ sa
+            ++ "];\n  alignas(4) __shared__ int8_t sB["
+            ++ tn
+            ++ "]["
+            ++ sb
+            ++ "];\n  int ty = (int)threadIdx.y; int tx = (int)threadIdx.x;\n"
+            ++ "  int64_t row = (int64_t)blockIdx.y * "
+            ++ tm
+            ++ "LL + (int64_t)ty;\n  int64_t col = (int64_t)blockIdx.x * "
+            ++ tn
+            ++ "LL + (int64_t)tx;\n"
+            ++ cuda_ozaki_dp4a_loop(tm, tn, tk, nmod)
+            ++ cuda_ozaki_garner_epilogue(nmod)
+    }
 }

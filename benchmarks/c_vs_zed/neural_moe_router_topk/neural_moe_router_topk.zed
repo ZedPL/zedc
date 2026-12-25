@@ -1,0 +1,554 @@
+//! Sparse Mixture-of-Experts (MoE) Top-K Gating Router + Token Dispatch + SwiGLU FFN (Pure Zed).
+//!
+//! Runs multi-layer MoE transformer blocks with RMSNorm, noisy top-4 softmax router gating over 16 experts,
+//! router Z-loss, capacity-limited token-to-expert dispatch packing with overflow tracking, grouped expert
+//! SwiGLU FFN execution, always-active shared SwiGLU expert residual combine, load-balance auxiliary loss, L2
+//! norm aggregation, and bit-exact IEEE-754 FNV-1a checksum parity.
+
+PortCaps = [#Process, #Console];
+
+local SEQ_T = 96;
+
+local D_MODEL = 32;
+
+local D_FF = 64;
+
+local D_SHARED = 32;
+
+local N_EXPERTS = 16;
+
+local TOP_K = 4;
+
+local CAPACITY = 30;
+
+local LAYERS_PER_BATCH = 2;
+
+local BATCHES_PER_SCALE = 4;
+
+local TOK_SZ = 3072;
+
+local WR_SZ = 512;
+
+local EXP_MAT = 2048;
+
+local ALL_EXP = 32768;
+
+local SH_MAT = 1024;
+
+local DISP_SZ = 480;
+
+local ARENA_SZ = 111748;
+
+local RMS_EPS = 1.0e-6;
+
+local SHARED_ALPHA = 0.25;
+
+local NEG_INF = -1.0e30;
+
+local LN2_HI = 2977044471.0 / 4294967296.0;
+
+local LN2_LO = 1.9082149292705877e-10;
+
+// Flat f64 arena offsets (total = 111748 doubles): X=0 Y=3072 XN=6144 GAMMA=9216 WR=9248 BR=9760 WG=9776
+// WU=42544 WD=75312 SWG=108080 SWU=109104 SWD=110128 LOG=111152 PRB=111168 PSUM=111184 HID=111200 TOPP=111264
+// DWT=111268
+local OFF_X = 0;
+
+local OFF_Y = 3072;
+
+local OFF_XN = 6144;
+
+local OFF_GAMMA = 9216;
+
+local OFF_WR = 9248;
+
+local OFF_BR = 9760;
+
+local OFF_WG = 9776;
+
+local OFF_WU = 42544;
+
+local OFF_WD = 75312;
+
+local OFF_SWG = 108080;
+
+local OFF_SWU = 109104;
+
+local OFF_SWD = 110128;
+
+local OFF_LOG = 111152;
+
+local OFF_PRB = 111168;
+
+local OFF_PSUM = 111184;
+
+local OFF_HID = 111200;
+
+local OFF_TOPP = 111264;
+
+local OFF_DWT = 111268;
+
+local HEX_CH: [Utf8String] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+
+/// Aggregated L2 norms, router auxiliary & Z-loss, dropped token count, and FNV-1a 64-bit checksum.
+struct BenchState {
+    sum_l2: f64 = 0.0,
+    sum_aux: f64 = 0.0,
+    sum_zloss: f64 = 0.0,
+    total_dropped: int = 0,
+    hh: int = 3421674724,
+    hl: int = 2216829733,
+    seed: int = 506952113,
+}
+
+local f64_to_int(x: f64) -> int = int(x) else #notFinite -> @sentinel 0;
+
+local round_i64(x: f64) -> int = f64_to_int(if x >= 0.0 { x + 0.5 } else { x - 0.5 });
+
+local fabs_d(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
+
+local lcg_next(s: int) -> int = bitAnd(bitAnd(s, 2147483647) * 1103515245 + 12345, 2147483647);
+
+local at_f(a: [f64], i: int) -> f64 = a[i] else #outOfBounds -> @sentinel 0.0;
+
+local set_f(a: [f64], i: int, v: f64) -> [f64] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local at_i(a: [int], i: int) -> int = a[i] else #outOfBounds -> @sentinel 0;
+
+local set_i(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local fast_exp(x: f64) -> f64 = if x < -300.0 { 0.0 } else if x > 300.0 { 1.0e130 } else {
+    k = round_i64(x * 1.4426950408889634);
+    r = x - f64(k) * LN2_HI - f64(k) * LN2_LO;
+    p1 = 1.0 / 362880.0 + r * (1.0 / 3628800.0 + r * (1.0 / 39916800.0 + r * (1.0 / 479001600.0)));
+    p2 = 1.0 / 120.0 + r * (1.0 / 720.0 + r * (1.0 / 5040.0 + r * (1.0 / 40320.0 + r * p1)));
+    p = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * p2))));
+    sc = loop {
+        initial .e = if k >= 0 { k } else { 0 - k };
+        initial .base = if k >= 0 { 2.0 } else { 0.5 };
+        initial .acc = 1.0;
+        while e > 0;
+        acc' = if bitAnd(e, 1) != 0 { acc * base } else { acc };
+        ne = shr(e, 1);
+        e' = ne;
+        base' = if ne > 0 { base * base } else { base };
+    }.acc;
+    p * sc
+};
+
+local fast_ln(x: f64) -> f64 = if x <= 0.0 { -100.0 } else {
+    dn = loop {
+        initial .m = x;
+        initial .e = 0;
+        while m >= 2.0 && e < 1024;
+        m' = m * 0.5;
+        e' = e + 1;
+    };
+    up = loop {
+        initial .m = dn.m;
+        initial .e = dn.e;
+        while m < 1.0 && e > -1024;
+        m' = m * 2.0;
+        e' = e - 1;
+    };
+    u = (up.m - 1.0) / (up.m + 1.0);
+    u2 = u * u;
+    poly = 1.0
+        + u2 * (1.0 / 3.0 + u2 * (1.0 / 5.0 + u2 * (1.0 / 7.0 + u2 * (1.0 / 9.0 + u2 * (1.0 / 11.0)))));
+    2.0 * u * poly + f64(up.e) * (LN2_HI + LN2_LO)
+};
+
+local fnv64_u32(hi: int, lo: int, v: int) -> (int, int) {
+    xlo = bitXor(lo, bitAnd(v, 4294967295));
+    plo = xlo * 435;
+    (bitAnd(hi * 435 + bitAnd(xlo, 16777215) * 256 + shr(plo, 32), 4294967295), bitAnd(plo, 4294967295))
+}
+
+local fnv64_f64_range(hh: int, hl: int, a: [f64], off: int, len: int) -> (int, int) {
+    r = loop i {
+        initial .hi = hh;
+        initial .lo = hl;
+        while i < len && off >= 0 && off + i < a.len;
+        x = a[off + i];
+        ax = fabs_d(x);
+        small = ax < 0.0009765625 && ax > 0.0;
+        dn = loop {
+            initial .m = if small { ax * 1024.0 } else { ax };
+            initial .e = if small { 1013 } else { 1023 };
+            while m >= 2.0 && e < 2046;
+            m' = m * 0.5;
+            e' = e + 1;
+        };
+        up = loop {
+            initial .m = dn.m;
+            initial .e = dn.e;
+            while m > 0.0 && m < 1.0 && e > 0;
+            m' = m * 2.0;
+            e' = e - 1;
+        };
+        t = if up.e > 0 { up.m - 1.0 } else { up.m * 0.5 } * 1048576.0;
+        mhi = bitAnd(f64_to_int(t), 1048575);
+        whi = if x == 0.0 { 0 } else { if x < 0.0 { 2147483648 } else { 0 } + up.e * 1048576 + mhi };
+        wlo = if x == 0.0 { 0 } else { bitAnd(f64_to_int((t - f64(mhi)) * 4294967296.0), 4294967295) };
+        xlo = bitXor(lo, wlo);
+        plo = xlo * 435;
+        hi' = bitAnd(bitXor(hi, whi) * 435 + bitAnd(xlo, 16777215) * 256 + shr(plo, 32), 4294967295);
+        lo' = bitAnd(plo, 4294967295);
+    };
+    (r.hi, r.lo)
+}
+
+local u32_hex(v: int) -> Utf8String = loop k {
+    initial .s = "";
+    while k < 8;
+    ch = HEX_CH[bitAnd(shr(v, (7 - k) * 4), 15)] else #outOfBounds -> @sentinel "0";
+    s' = s ++ ch;
+}.s;
+
+local fill_range(m0: [f64], off: int, len: int, seed0: int, sc: f64, bias: f64) -> ([f64], int) {
+    r = loop i {
+        initial .m = m0;
+        initial .s = seed0;
+        while i < len && off + i < m.len;
+        ns = lcg_next(s);
+        s' = ns;
+        m' = m.set(off + i, bias + f64(ns mod 2001 - 1000) * sc);
+    };
+    (r.m, r.s)
+}
+
+local dot_vec(m: [f64], a_off: int, b_off: int, len: int) -> f64 = loop i {
+    initial .acc = 0.0;
+    while i < len && a_off + i < m.len && b_off + i < m.len;
+    acc' = acc + m[a_off + i] * m[b_off + i];
+}.acc;
+
+local l2_norm(m: [f64], off: int, len: int) -> f64 = sqrt(
+    loop i {
+        initial .acc = 0.0;
+        while i < len && off + i < m.len;
+        v = m[off + i];
+        acc' = acc + v * v;
+    }.acc,
+);
+
+local eval_swiglu_accum(
+    m0: [f64],
+    xn_off: int,
+    wg_off: int,
+    wu_off: int,
+    wd_off: int,
+    d_hid: int,
+    y_off: int,
+    weight: f64,
+) -> [f64] {
+    m1 = loop h {
+        initial .m = m0;
+        while h < d_hid;
+        roff = h * D_MODEL;
+        gv = dot_vec(m, xn_off, wg_off + roff, D_MODEL);
+        uv = dot_vec(m, xn_off, wu_off + roff, D_MODEL);
+        silu = gv / (1.0 + fast_exp(0.0 - gv));
+        m' = set_f(m, OFF_HID + h, silu * uv);
+    }.m;
+    loop d {
+        initial .m = m1;
+        while d < D_MODEL;
+        out_d = dot_vec(m, OFF_HID, wd_off + d * d_hid, d_hid);
+        m' = set_f(m, y_off + d, at_f(m, y_off + d) + weight * out_d);
+    }.m
+}
+
+local norm_and_softmax_token(m0: [f64], tok: int, seed0: int) -> ([f64], int, f64) {
+    toff = tok * D_MODEL;
+    prep = loop d {
+        initial .m = m0;
+        initial .sq = 0.0;
+        while d < D_MODEL;
+        v = at_f(m, OFF_X + toff + d);
+        sq' = sq + v * v;
+        m' = set_f(m, OFF_Y + toff + d, v);
+    };
+    inv_rms = 1.0 / sqrt(prep.sq / f64(D_MODEL) + RMS_EPS);
+    mn = loop d {
+        initial .m = prep.m;
+        while d < D_MODEL;
+        nv = at_f(m, OFF_X + toff + d) * inv_rms * at_f(m, OFF_GAMMA + d);
+        m' = set_f(m, OFF_XN + toff + d, nv);
+    }.m;
+    lg = loop e {
+        initial .m = mn;
+        initial .s = seed0;
+        initial .mx = NEG_INF;
+        while e < N_EXPERTS;
+        ns = lcg_next(s);
+        jitter = f64(ns mod 2001 - 1000) * 0.0002;
+        skew = f64(e mod 4 - 1) * 0.08;
+        lv = dot_vec(m, OFF_XN + toff, OFF_WR + e * D_MODEL, D_MODEL) + at_f(m, OFF_BR + e) + skew + jitter;
+        m' = set_f(m, OFF_LOG + e, lv);
+        s' = ns;
+        mx' = if lv > mx { lv } else { mx };
+    };
+    ex = loop e {
+        initial .m = lg.m;
+        initial .ps = 0.0;
+        while e < N_EXPERTS;
+        pe = fast_exp(at_f(m, OFF_LOG + e) - lg.mx);
+        m' = set_f(m, OFF_PRB + e, pe);
+        ps' = ps + pe;
+    };
+    lse = lg.mx + fast_ln(ex.ps);
+    inv_p = 1.0 / ex.ps;
+    mp = loop e {
+        initial .m = ex.m;
+        while e < N_EXPERTS;
+        pe = at_f(m, OFF_PRB + e) * inv_p;
+        m1 = set_f(m, OFF_PRB + e, pe);
+        m' = set_f(m1, OFF_PSUM + e, at_f(m1, OFF_PSUM + e) + pe);
+    }.m;
+    (mp, lg.s, lse * lse)
+}
+
+local select_topk_and_dispatch(
+    m0: [f64],
+    tok: int,
+    top_e0: [int],
+    dt0: [int],
+    sc0: [int],
+    tc0: [int],
+    drop0: int,
+) -> ([f64], [int], [int], [int], [int], int) {
+    sel = loop k {
+        initial .m = m0;
+        initial .te = top_e0;
+        initial .mask = 0;
+        initial .ws = 0.0;
+        while k < TOP_K;
+        best = loop e {
+            initial .be = 0;
+            initial .bp = -1.0;
+            while e < N_EXPERTS;
+            pe = at_f(m, OFF_PRB + e);
+            take = bitAnd(mask, shl(1, e)) == 0 && pe > bp;
+            be' = if take { e } else { be };
+            bp' = if take { pe } else { bp };
+        };
+        mask' = bitOr(mask, shl(1, best.be));
+        te' = set_i(te, k, best.be);
+        m' = set_f(m, OFF_TOPP + k, best.bp);
+        ws' = ws + best.bp;
+    };
+    inv_w = 1.0 / sel.ws;
+    disp = loop k {
+        initial .m = sel.m;
+        initial .dt = dt0;
+        initial .sc = sc0;
+        initial .tc = tc0;
+        initial .dr = drop0;
+        while k < TOP_K;
+        e = at_i(sel.te, k);
+        w = at_f(m, OFF_TOPP + k) * inv_w;
+        slot = at_i(sc, e);
+        ok = slot < CAPACITY;
+        idx = e * CAPACITY + slot;
+        dt' = if ok { set_i(dt, idx, tok) } else { dt };
+        m' = if ok { set_f(m, OFF_DWT + idx, w) } else { m };
+        sc' = if ok { set_i(sc, e, slot + 1) } else { sc };
+        tc' = if ok { set_i(tc, e, at_i(tc, e) + 1) } else { tc };
+        dr' = if ok { dr } else { dr + 1 };
+    };
+    (disp.m, sel.te, disp.dt, disp.sc, disp.tc, disp.dr)
+}
+
+local run_grouped_experts(m0: [f64], dt: [int], sc: [int]) -> ([f64], int) {
+    ge = loop e {
+        initial .m = m0;
+        initial .tr = 0;
+        while e < N_EXPERTS;
+        cnt = at_i(sc, e);
+        base = e * EXP_MAT;
+        m' = loop sl {
+            initial .im = m;
+            while sl < cnt;
+            idx = e * CAPACITY + sl;
+            tok = at_i(dt, idx);
+            w = at_f(im, OFF_DWT + idx);
+            toff = tok * D_MODEL;
+            im' = eval_swiglu_accum(
+                im,
+                OFF_XN + toff,
+                OFF_WG + base,
+                OFF_WU + base,
+                OFF_WD + base,
+                D_FF,
+                OFF_Y + toff,
+                w,
+            );
+        }.im;
+        tr' = tr + cnt;
+    };
+    ms = loop t {
+        initial .m = ge.m;
+        while t < SEQ_T;
+        toff = t * D_MODEL;
+        m' = eval_swiglu_accum(
+            m,
+            OFF_XN + toff,
+            OFF_SWG,
+            OFF_SWU,
+            OFF_SWD,
+            D_SHARED,
+            OFF_Y + toff,
+            SHARED_ALPHA,
+        );
+    }.m;
+    mc = loop i {
+        initial .m = ms;
+        while i < TOK_SZ;
+        m' = set_f(m, OFF_X + i, at_f(m, OFF_Y + i));
+    }.m;
+    (mc, ge.tr)
+}
+
+local run_moe_layer(m0: [f64], dt0: [int], tc0: [int], seed0: int, drop0: int) -> (
+    [f64],
+    [int],
+    [int],
+    int,
+    int,
+    f64,
+    f64,
+) {
+    mz = loop e {
+        initial .m = m0;
+        while e < N_EXPERTS;
+        m' = set_f(m, OFF_PSUM + e, 0.0);
+    }.m;
+    rt = loop t {
+        initial .m = mz;
+        initial .te = for _k in 0..<TOP_K { 0 };
+        initial .dt = dt0;
+        initial .sc = for _e in 0..<N_EXPERTS { 0 };
+        initial .tc = tc0;
+        initial .s = seed0;
+        initial .dr = drop0;
+        initial .zl = 0.0;
+        while t < SEQ_T;
+        (m1, s1, zsq) = norm_and_softmax_token(m, t, s);
+        (m2, te1, dt1, sc1, tc1, dr1) = select_topk_and_dispatch(m1, t, te, dt, sc, tc, dr);
+        (m', te', dt', sc', tc', s', dr', zl') = (m2, te1, dt1, sc1, tc1, s1, dr1, zl + zsq);
+    };
+    (mc, tr) = run_grouped_experts(rt.m, rt.dt, rt.sc);
+    inv_disp = if tr > 0 { 1.0 / f64(tr) } else { 0.0 };
+    inv_tok = 1.0 / f64(SEQ_T);
+    aux = loop e {
+        initial .a = 0.0;
+        while e < N_EXPERTS;
+        fe = f64(at_i(rt.sc, e)) * inv_disp;
+        pe = at_f(mc, OFF_PSUM + e) * inv_tok;
+        a' = a + fe * pe;
+    }.a;
+    (mc, rt.dt, rt.tc, rt.s, rt.dr, f64(N_EXPERTS) * aux, rt.zl * inv_tok)
+}
+
+local run_batch(m0: [f64], dt0: [int], tc0: [int], st: BenchState) -> ([f64], [int], [int], BenchState) {
+    (mx, s0) = fill_range(m0, OFF_X, TOK_SZ, st.seed + 7919, 0.001, 0.0);
+    lr = loop ly {
+        initial .m = mx;
+        initial .dt = dt0;
+        initial .tc = tc0;
+        initial .s = s0;
+        initial .dr = st.total_dropped;
+        initial .sa = st.sum_aux;
+        initial .sz = st.sum_zloss;
+        while ly < LAYERS_PER_BATCH;
+        (m1, s1) = fill_range(m, OFF_GAMMA, D_MODEL, s + 1009, 0.0001, 1.0);
+        (m2, s2) = fill_range(m1, OFF_WR, WR_SZ, s1 + 2017, 0.0005, 0.0);
+        (m3, s3) = fill_range(m2, OFF_BR, N_EXPERTS, s2 + 3023, 0.0002, 0.0);
+        (m4, s4) = fill_range(m3, OFF_WG, ALL_EXP, s3 + 4001, 0.00025, 0.0);
+        (m5, s5) = fill_range(m4, OFF_WU, ALL_EXP, s4 + 5003, 0.00025, 0.0);
+        (m6, s6) = fill_range(m5, OFF_WD, ALL_EXP, s5 + 6007, 0.0002, 0.0);
+        (m7, s7) = fill_range(m6, OFF_SWG, SH_MAT, s6 + 7001, 0.0003, 0.0);
+        (m8, s8) = fill_range(m7, OFF_SWU, SH_MAT, s7 + 8009, 0.0003, 0.0);
+        (m9, s9) = fill_range(m8, OFF_SWD, SH_MAT, s8 + 9001, 0.00025, 0.0);
+        (m10, dt1, tc1, s10, dr1, aux, zl) = run_moe_layer(m9, dt, tc, s9, dr);
+        (m', dt', tc', s', dr', sa', sz') = (m10, dt1, tc1, s10, dr1, sa + aux, sz + zl);
+    };
+    (nhh, nhl) = fnv64_f64_range(st.hh, st.hl, lr.m, OFF_X, TOK_SZ);
+    nst = BenchState(
+        sum_l2: st.sum_l2 + l2_norm(lr.m, OFF_X, TOK_SZ),
+        sum_aux: lr.sa,
+        sum_zloss: lr.sz,
+        total_dropped: lr.dr,
+        hh: nhh,
+        hl: nhl,
+        seed: lr.s,
+    );
+    (lr.m, lr.dt, lr.tc, nst)
+}
+
+local parse_pos_int(s: Utf8String, def_val: int) -> int {
+    bs = s.bytes();
+    r = loop i {
+        initial .acc = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bs[i];
+        d = b >= 48 && b <= 57 && acc <= 100000;
+        acc' = if d { acc * 10 + (b - 48) } else { acc };
+        ok' = d;
+    };
+    if r.ok && r.acc > 0 && r.acc <= 1000000 { r.acc } else { def_val }
+}
+
+local format_loads(tc: [int]) -> Utf8String = loop e {
+    initial .s = "";
+    while e < N_EXPERTS;
+    sep = if e > 0 { "," } else { "" };
+    s' = s ++ sep ++ "${at_i(tc, e)}";
+}.s;
+
+/// CLI entrypoint for the Sparse MoE Top-K Gating Router + Token Dispatch + SwiGLU FFN benchmark.
+main(m: MainArgs) -> int {
+    scale = if m.args.len > 1 { parse_pos_int(m.args[1], 1) } else { 1 };
+    batches = BATCHES_PER_SCALE * scale;
+    total_layers = batches * LAYERS_PER_BATCH;
+    res = loop b {
+        initial .mem = for _i in 0..<ARENA_SZ { 0.0 };
+        initial .dt = for _j in 0..<DISP_SZ { 0 };
+        initial .tc = for _e in 0..<N_EXPERTS { 0 };
+        initial .st = BenchState();
+        while b < batches;
+        (mem', dt', tc', st') = run_batch(mem, dt, tc, st);
+    };
+    agg = loop e {
+        initial .td = 0;
+        initial .mn = at_i(res.tc, 0);
+        initial .mx = at_i(res.tc, 0);
+        initial .hi = res.st.hh;
+        initial .lo = res.st.hl;
+        while e < N_EXPERTS;
+        c = at_i(res.tc, e);
+        td' = td + c;
+        mn' = if c < mn { c } else { mn };
+        mx' = if c > mx { c } else { mx };
+        (hi', lo') = fnv64_u32(hi, lo, c);
+    };
+    (fhi, flo) = fnv64_u32(agg.hi, agg.lo, res.st.total_dropped);
+    mean_load = f64(agg.td) / f64(N_EXPERTS);
+    imbalance = f64(agg.mx) / mean_load;
+    mean_aux = res.st.sum_aux / f64(total_layers);
+    mean_zloss = res.st.sum_zloss / f64(total_layers);
+    m.stdout <- "neural_moe_router_topk scale=${scale} batches=${batches} layers=${total_layers}"
+        ++ " tokens=${SEQ_T} d_model=${D_MODEL} d_ff=${D_FF} d_shared=${D_SHARED}"
+        ++ " experts=${N_EXPERTS} top_k=${TOP_K} cap=${CAPACITY}\n"
+        ++ "router dispatches=${agg.td} dropped=${res.st.total_dropped}"
+        ++ " min_load=${agg.mn} max_load=${agg.mx}"
+        ++ " imbalance_e6=${round_i64(imbalance * 1.0e6)}"
+        ++ " aux_loss_e6=${round_i64(mean_aux * 1.0e6)}"
+        ++ " z_loss_e6=${round_i64(mean_zloss * 1.0e6)}\n"
+        ++ "loads=${format_loads(res.tc)}\n"
+        ++ "metrics l2_norm_e6=${round_i64(res.st.sum_l2 * 1.0e6)}"
+        ++ " fnv64=${u32_hex(fhi) ++ u32_hex(flo)}\n";
+    0
+}

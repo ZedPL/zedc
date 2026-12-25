@@ -1,9 +1,11 @@
 //! Multi-block CUDA `.cu` kernel emitter (`zed/backend/gpu_full/cuda_emit.zed`, `PortCaps = []`,
 //! `design/05-04 §4.3`, `design/04-05 §6`).
 //!
-//! Emits real executable `sm_86`+ CUDA kernels: bank-conflict-free `__shared__` tiled FP32 GEMM, quantized
-//! `i4` & `fp8` E4M3FN dequant-GEMM, OCP `MXFP8` block-32 E8M0 dequant, 32-lane `__shfl_down_sync`
-//! warp-shuffle reduction, and opt-in `atomicCAS` dynamic NaN-origin capture.
+//! Emits real executable `sm_86`+ CUDA kernels: bank-conflict-free `__shared__` tiled & 4x4 register-blocked
+//! FP32 GEMM, quantized `i4` & `fp8` E4M3FN dequant-GEMM, OCP `MXFP8` block-32 E8M0 dequant, 32-lane
+//! `__shfl_down_sync` warp-shuffle reduction, and opt-in `atomicCAS` NaN-origin capture.
+
+import cuda_emit_helpers.{cu_emit_regblock4x4_body};
 
 /// Total constant map for `gpu_full/cuda_emit.zed`.
 local CU = {
@@ -14,9 +16,9 @@ local CU = {
     #tile_min -> 4,
     #tile_max -> 32,
     #max_block_threads -> 1024,
+    #launch_bounds_default -> 256,
     #pad_max -> 8,
     #f32_bytes -> 4,
-    #smem_limit_48k -> 49152,
     #bench_tile_lg -> 16,
     #bench_tile_sm -> 8,
     #bench_reduce_threads -> 128,
@@ -36,7 +38,7 @@ struct CuKernelSpec {
 }
 
 /// Fail-closed CUDA emission validation errors.
-type CuEmitError = #invalidTileSpec | #smemLimitExceeded;
+type CuEmitError = #invalidTileSpec;
 
 /// Formats non-negative integer [n] as base-10 decimal ASCII.
 local cu_int_str(n: int) -> Utf8String = if n < CU[#dec_base] {
@@ -92,29 +94,39 @@ local cu_check_spec_raw(spec: CuKernelSpec) -> int | #invalidTileSpec {
     }
 }
 
-/// Validates tile dimensions, warp alignment, bank-conflict padding, and 48 KB static SMEM cap.
+/// Validates tile dimensions, warp alignment, bank-conflict padding, and static SMEM footprint.
 cu_validate_spec(spec: CuKernelSpec) -> int | CuEmitError = cu_check_spec_raw(spec);
 
-/// Emits CUDA headers, `ZedNanOrigin` struct, NaN-origin recorder, and quantized device decoders.
+/// Emits shared NaN-origin recording body for `zed_record_nan` and `zed_record_nan_f32`.
+local cu_nan_record_body(enable_nan_origin: bool) -> Utf8String = if enable_nan_origin {
+    "  if (rec != nullptr && isnan(val)) {\n"
+        ++ "    if (atomicCAS(&rec->recorded, 0u, 1u) == 0u) {\n"
+        ++ "      rec->stage_id = stage_id;\n"
+        ++ "      rec->block_x = (int)blockIdx.x;\n"
+        ++ "      rec->block_y = (int)blockIdx.y;\n"
+        ++ "      rec->thread_x = (int)threadIdx.x;\n"
+        ++ "      rec->thread_y = (int)threadIdx.y;\n"
+        ++ "      rec->elem_idx = elem_idx;\n"
+        ++ "    }\n"
+        ++ "  }\n"
+} else { "  (void)rec; (void)stage_id; (void)elem_idx; (void)val;\n" };
+
+/// Emits CUDA headers, `ZedNanOrigin` struct, NaN-origin recorders, and branchless quantized decoders.
 cu_emit_preamble(enable_nan_origin: bool) -> Utf8String {
-    nan_body = if enable_nan_origin {
-        "  if (rec != nullptr && isnan(val)) {\n"
-            ++ "    if (atomicCAS(&rec->recorded, 0u, 1u) == 0u) {\n"
-            ++ "      rec->stage_id = stage_id;\n"
-            ++ "      rec->block_x = (int)blockIdx.x;\n"
-            ++ "      rec->thread_x = (int)threadIdx.x;\n"
-            ++ "      rec->elem_idx = elem_idx;\n"
-            ++ "    }\n"
-            ++ "  }\n"
-    } else { "  (void)rec; (void)stage_id; (void)elem_idx; (void)val;\n" };
+    nan_body = cu_nan_record_body(enable_nan_origin);
     "#include <cuda_runtime.h>\n"
         ++ "#include <stdint.h>\n"
         ++ "#include <math.h>\n\n"
         ++ "struct ZedNanOrigin {\n"
-        ++ "  unsigned int recorded; int stage_id; int block_x; int thread_x; int elem_idx;\n"
+        ++ "  unsigned int recorded; int stage_id; int block_x; int block_y;\n"
+        ++ "  int thread_x; int thread_y; int64_t elem_idx;\n"
         ++ "};\n\n"
         ++ "__device__ __forceinline__ void zed_record_nan(\n"
-        ++ "    ZedNanOrigin* rec, int stage_id, int elem_idx, double val) {\n"
+        ++ "    ZedNanOrigin* rec, int stage_id, int64_t elem_idx, double val) {\n"
+        ++ nan_body
+        ++ "}\n\n"
+        ++ "__device__ __forceinline__ void zed_record_nan_f32(\n"
+        ++ "    ZedNanOrigin* rec, int stage_id, int64_t elem_idx, float val) {\n"
         ++ nan_body
         ++ "}\n\n"
         ++ "__device__ __forceinline__ int zed_unpack_i4(uint8_t byte, int hi_nib) {\n"
@@ -122,18 +134,22 @@ cu_emit_preamble(enable_nan_origin: bool) -> Utf8String {
         ++ "  return (nib >= 8) ? (nib - 16) : nib;\n"
         ++ "}\n\n"
         ++ "__device__ __forceinline__ float zed_decode_fp8_e4m3fn(uint8_t b) {\n"
-        ++ "  if ((b & 0x7Fu) == 0x7Fu) return NAN;\n"
-        ++ "  int e = (int)((b >> 3) & 0xFu); int m = (int)(b & 0x7u);\n"
-        ++ "  if (e == 0 && m == 0) return (b & 0x80u) ? -0.0f : 0.0f;\n"
-        ++ "  float mag = (e == 0) ? ldexpf((float)m, -9) : ldexpf((float)(8 + m), e - 10);\n"
-        ++ "  return (b & 0x80u) ? -mag : mag;\n"
+        ++ "  int sign = ((int)(b & 0x80u)) << 24;\n"
+        ++ "  int mag = (int)(b & 0x7Fu);\n"
+        ++ "  int e = mag >> 3; int m = mag & 7;\n"
+        ++ "  int lz = (m >= 4) ? 0 : ((m >= 2) ? 1 : 2);\n"
+        ++ "  int sub_bits = (m == 0) ? 0 : (((120 - lz) << 23) | (((m << (lz + 1)) & 7) << 20));\n"
+        ++ "  int norm_bits = ((e + 120) << 23) | (m << 20);\n"
+        ++ "  int body = (mag == 0x7F) ? 0x7FC00000 : ((e == 0) ? sub_bits : norm_bits);\n"
+        ++ "  return __int_as_float(sign | body);\n"
         ++ "}\n\n"
         ++ "__device__ __forceinline__ float zed_decode_e8m0(uint8_t b) {\n"
-        ++ "  return (b == 255u) ? NAN : ldexpf(1.0f, (int)b - 127);\n"
+        ++ "  int bits = ((int)b == 255) ? 0x7FC00000 : (((int)b == 0) ? 0x00400000 : ((int)b << 23));\n"
+        ++ "  return __int_as_float(bits);\n"
         ++ "}\n\n"
 }
 
-/// Emits shared-memory tile declaration and thread coordinate prologue for a CUDA GEMM kernel.
+/// Emits shared-memory tile declaration and 64-bit thread coordinate prologue for a CUDA GEMM kernel.
 local cu_gemm_smem_hdr(spec: CuKernelSpec) -> Utf8String {
     tm = cu_int_str(spec.tile_m);
     tn = cu_int_str(spec.tile_n);
@@ -152,27 +168,28 @@ local cu_gemm_smem_hdr(spec: CuKernelSpec) -> Utf8String {
         ++ sb
         ++ "];\n"
         ++ "  int ty = (int)threadIdx.y; int tx = (int)threadIdx.x;\n"
-        ++ "  int row = (int)blockIdx.y * "
+        ++ "  int64_t row = (int64_t)blockIdx.y * "
         ++ tm
-        ++ " + ty; int col = (int)blockIdx.x * "
+        ++ "LL + (int64_t)ty;\n"
+        ++ "  int64_t col = (int64_t)blockIdx.x * "
         ++ tn
-        ++ " + tx;\n"
-        ++ "  if (M <= 0 || N <= 0 || K < 0) return;\n"
+        ++ "LL + (int64_t)tx;\n"
         ++ "  float acc = 0.0f;\n"
 }
 
-/// Emits shared-memory FMA reduction inner loop and NaN-checked output store epilogue.
+/// Emits shared-memory FMA reduction inner loop and 64-bit indexed FP32 NaN-checked output epilogue.
 local cu_gemm_fma_tail(tk: Utf8String, stage_id: Utf8String) -> Utf8String = "    __syncthreads();\n"
     ++ "    for (int k = 0; k < "
     ++ tk
     ++ "; ++k) { acc = fmaf(sA[ty][k], sB[k][tx], acc); }\n"
     ++ "    __syncthreads();\n"
     ++ "  }\n"
-    ++ "  if (row < M && col < N) {\n"
-    ++ "    zed_record_nan(nan_rec, "
+    ++ "  if (row < (int64_t)M && col < (int64_t)N) {\n"
+    ++ "    int64_t c_idx = row * (int64_t)N + col;\n"
+    ++ "    zed_record_nan_f32(nan_rec, "
     ++ stage_id
-    ++ ", row * N + col, (double)acc);\n"
-    ++ "    C[row * N + col] = acc;\n"
+    ++ ", c_idx, acc);\n"
+    ++ "    C[c_idx] = acc;\n"
     ++ "  }\n"
     ++ "}\n\n";
 
@@ -195,20 +212,20 @@ local cu_tiled_gemm_body(spec: CuKernelSpec) -> Utf8String {
         ++ "; kk += "
         ++ tn
         ++ ") {\n"
-        ++ "      int ac = t * "
+        ++ "      int64_t ac = (int64_t)t * "
         ++ tk
-        ++ " + kk;\n"
-        ++ "      sA[ty][kk] = (row < M && ac < K) ? A[row * K + ac] : 0.0f;\n"
+        ++ "LL + (int64_t)kk;\n"
+        ++ "      sA[ty][kk] = (row < (int64_t)M && ac < (int64_t)K) ? A[row * (int64_t)K + ac] : 0.0f;\n"
         ++ "    }\n"
         ++ "    for (int kk = ty; kk < "
         ++ tk
         ++ "; kk += "
         ++ tm
         ++ ") {\n"
-        ++ "      int br = t * "
+        ++ "      int64_t br = (int64_t)t * "
         ++ tk
-        ++ " + kk;\n"
-        ++ "      sB[kk][tx] = (br < K && col < N) ? B[br * N + col] : 0.0f;\n"
+        ++ "LL + (int64_t)kk;\n"
+        ++ "      sB[kk][tx] = (br < (int64_t)K && col < (int64_t)N) ? B[br * (int64_t)N + col] : 0.0f;\n"
         ++ "    }\n"
         ++ cu_gemm_fma_tail(tk, "1")
 }
@@ -217,6 +234,20 @@ local cu_tiled_gemm_body(spec: CuKernelSpec) -> Utf8String {
 cu_emit_tiled_gemm(spec: CuKernelSpec) -> Utf8String | CuEmitError = match cu_check_spec_raw(spec) {
     #invalidTileSpec -> #invalidTileSpec,
     _smem -> cu_tiled_gemm_body(spec),
+};
+
+/// Emits 4x4 register-blocked FP32 GEMM kernel (`zed_tiled_gemm_regblock4x4_f32`) with `float4` loads.
+cu_emit_tiled_gemm_regblock4x4(spec: CuKernelSpec) -> Utf8String | CuEmitError = match cu_check_spec_raw(
+    spec,
+) {
+    #invalidTileSpec -> #invalidTileSpec,
+    _smem -> cu_emit_regblock4x4_body(spec.tile_m, spec.tile_n, spec.tile_k, spec.pad_a, spec.pad_b),
+};
+
+/// Emits FP32 GEMM kernel selecting 4x4 register-blocked `float4` variant when [use_regblock_4x4] is true.
+cu_emit_tiled_gemm_opt(spec: CuKernelSpec, use_regblock_4x4: bool) -> Utf8String
+    | CuEmitError = if use_regblock_4x4 { cu_emit_tiled_gemm_regblock4x4(spec) } else {
+    cu_emit_tiled_gemm(spec)
 };
 
 /// Emits the body of the quantized `i4` dequant-GEMM kernel for a validated [spec].
@@ -229,8 +260,8 @@ local cu_quant_i4_body(spec: CuKernelSpec) -> Utf8String {
         ++ "    const float* __restrict__ scale_b, float* __restrict__ C,\n"
         ++ "    int M, int N, int K, ZedNanOrigin* nan_rec) {\n"
         ++ cu_gemm_smem_hdr(spec)
-        ++ "  int packed_cols = (N + 1) / 2;\n"
-        ++ "  float sc = (col < N) ? scale_b[col] : 0.0f;\n"
+        ++ "  int64_t packed_cols = ((int64_t)N + 1LL) >> 1;\n"
+        ++ "  float sc = (col < (int64_t)N) ? scale_b[col] : 0.0f;\n"
         ++ "  for (int t = 0; t < (K + "
         ++ tk
         ++ " - 1) / "
@@ -241,22 +272,22 @@ local cu_quant_i4_body(spec: CuKernelSpec) -> Utf8String {
         ++ "; kk += "
         ++ tn
         ++ ") {\n"
-        ++ "      int ac = t * "
+        ++ "      int64_t ac = (int64_t)t * "
         ++ tk
-        ++ " + kk;\n"
-        ++ "      sA[ty][kk] = (row < M && ac < K) ? A[row * K + ac] : 0.0f;\n"
+        ++ "LL + (int64_t)kk;\n"
+        ++ "      sA[ty][kk] = (row < (int64_t)M && ac < (int64_t)K) ? A[row * (int64_t)K + ac] : 0.0f;\n"
         ++ "    }\n"
         ++ "    for (int kk = ty; kk < "
         ++ tk
         ++ "; kk += "
         ++ tm
         ++ ") {\n"
-        ++ "      int br = t * "
+        ++ "      int64_t br = (int64_t)t * "
         ++ tk
-        ++ " + kk;\n"
-        ++ "      if (br < K && col < N) {\n"
+        ++ "LL + (int64_t)kk;\n"
+        ++ "      if (br < (int64_t)K && col < (int64_t)N) {\n"
         ++ "        uint8_t pb = B_i4[br * packed_cols + (col >> 1)];\n"
-        ++ "        sB[kk][tx] = (float)zed_unpack_i4(pb, col & 1) * sc;\n"
+        ++ "        sB[kk][tx] = (float)zed_unpack_i4(pb, (int)(col & 1LL)) * sc;\n"
         ++ "      } else { sB[kk][tx] = 0.0f; }\n"
         ++ "    }\n"
         ++ cu_gemm_fma_tail(tk, "2")
@@ -287,22 +318,22 @@ local cu_quant_fp8_body(spec: CuKernelSpec) -> Utf8String {
         ++ "; kk += "
         ++ tn
         ++ ") {\n"
-        ++ "      int ac = t * "
+        ++ "      int64_t ac = (int64_t)t * "
         ++ tk
-        ++ " + kk;\n"
-        ++ "      sA[ty][kk] = (row < M && ac < K)\n"
-        ++ "        ? zed_decode_fp8_e4m3fn(A_fp8[row * K + ac]) : 0.0f;\n"
+        ++ "LL + (int64_t)kk;\n"
+        ++ "      sA[ty][kk] = (row < (int64_t)M && ac < (int64_t)K)\n"
+        ++ "        ? zed_decode_fp8_e4m3fn(A_fp8[row * (int64_t)K + ac]) : 0.0f;\n"
         ++ "    }\n"
         ++ "    for (int kk = ty; kk < "
         ++ tk
         ++ "; kk += "
         ++ tm
         ++ ") {\n"
-        ++ "      int br = t * "
+        ++ "      int64_t br = (int64_t)t * "
         ++ tk
-        ++ " + kk;\n"
-        ++ "      sB[kk][tx] = (br < K && col < N)\n"
-        ++ "        ? zed_decode_fp8_e4m3fn(B_fp8[br * N + col]) : 0.0f;\n"
+        ++ "LL + (int64_t)kk;\n"
+        ++ "      sB[kk][tx] = (br < (int64_t)K && col < (int64_t)N)\n"
+        ++ "        ? zed_decode_fp8_e4m3fn(B_fp8[br * (int64_t)N + col]) : 0.0f;\n"
         ++ "    }\n"
         ++ cu_gemm_fma_tail(tk, "3");
     k_mx = "extern \"C\" __global__ void zed_mxfp8_dequant_f32(\n"
@@ -328,23 +359,31 @@ cu_emit_quant_fp8_mxfp8(spec: CuKernelSpec) -> Utf8String | CuEmitError = match 
 local cu_warp_reduce_body(spec: CuKernelSpec) -> Utf8String {
     bt = cu_int_str(spec.block_reduce_threads);
     wpb = cu_int_str(spec.block_reduce_threads div CU[#warp_size]);
-    "extern \"C\" __global__ void zed_warp_reduce_sum_f32(\n"
+    lb_n = if spec.block_reduce_threads > CU[#launch_bounds_default] { spec.block_reduce_threads } else {
+        CU[#launch_bounds_default]
+    };
+    lb = cu_int_str(lb_n);
+    "extern \"C\" __global__ void __launch_bounds__("
+        ++ lb
+        ++ ") zed_warp_reduce_sum_f32(\n"
         ++ "    const float* __restrict__ in_vals, float* __restrict__ block_out,\n"
         ++ "    int n, ZedNanOrigin* nan_rec) {\n"
         ++ "  if (n <= 0) return;\n"
         ++ "  __shared__ float warp_sums["
         ++ wpb
         ++ "];\n"
-        ++ "  int gid = (int)blockIdx.x * "
+        ++ "  int64_t gid = (int64_t)blockIdx.x * "
         ++ bt
-        ++ " + (int)threadIdx.x;\n"
-        ++ "  float val = (gid < n) ? in_vals[gid] : 0.0f;\n"
-        ++ "  zed_record_nan(nan_rec, 5, gid, (double)val);\n"
+        ++ "LL + (int64_t)threadIdx.x;\n"
+        ++ "  float val = (gid < (int64_t)n) ? in_vals[gid] : 0.0f;\n"
+        ++ "  zed_record_nan_f32(nan_rec, 5, gid, val);\n"
         ++ "  for (int off = 16; off > 0; off >>= 1) {\n"
         ++ "    val += __shfl_down_sync(0xFFFFFFFFu, val, off);\n"
         ++ "  }\n"
         ++ "  int lane = (int)threadIdx.x & 31; int warp = (int)threadIdx.x >> 5;\n"
-        ++ "  if (lane == 0) warp_sums[warp] = val;\n"
+        ++ "  if (lane == 0 && warp < 32 && warp < "
+        ++ wpb
+        ++ ") warp_sums[warp] = val;\n"
         ++ "  __syncthreads();\n"
         ++ "  if (warp == 0) {\n"
         ++ "    float wv = (lane < "
@@ -353,7 +392,7 @@ local cu_warp_reduce_body(spec: CuKernelSpec) -> Utf8String {
         ++ "    for (int off = 16; off > 0; off >>= 1) {\n"
         ++ "      wv += __shfl_down_sync(0xFFFFFFFFu, wv, off);\n"
         ++ "    }\n"
-        ++ "    if (lane == 0) block_out[blockIdx.x] = wv;\n"
+        ++ "    if (lane == 0) block_out[(int64_t)blockIdx.x] = wv;\n"
         ++ "  }\n"
         ++ "}\n"
 }
