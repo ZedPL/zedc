@@ -1,0 +1,494 @@
+//! Standalone middle-end compiler optimization pass for chunked (`<= 50`-matrix windows -> linear `O(N)`)
+//! optimal matrix-chain DP reassociation (`zed/selfhost/opt/matmul_chain_dp_opt.zed`, `PortCaps = []`).
+//!
+//! Detects maximal single-use `matmul(matmul(A, B), C)` chains in ZIR/expression trees (lengths `3..=50` in
+//! one `O(k^3)` DP window; `N > 50` chunked into `<= 50` runs -> `O(N)`), enforces algebraic licensing
+//! (`exact_ring || approx_licensed`, refusing strict `f64`/`f32`, `@cryptosafe` `@approx`, and
+//! non-associative octonions), and rewrites ONLY when strictly fewer scalar multiplications result
+//! (`dp < cur`).
+
+import math.matrix_chain.{ChainNode, ChainPlan, matrix_chain_window_limit, plan_matrix_chain_windowed};
+
+/// Numeric carrier / algebraic element kind attached to a matrix expression node.
+type MatmulElemKind = #exactInt
+    | #exactRat
+    | #modRing(int)
+    | #generalCommRing
+    | #strictF64
+    | #strictF32
+    | #approxF64
+    | #approxF32
+    | #complexInt
+    | #quatInt
+    | #octonionInt
+    | #octonionF64;
+
+/// Algebraic reassociation license verdict for a matmul chain.
+type MatmulLicense = #exactRing
+    | #approxLicensed
+    | #refusedStrictFloat
+    | #refusedNonAssocOctonion
+    | #refusedCryptoSafe
+    | #refusedInvalidCarrier;
+
+/// Expression node kind inside a flat-arena ZIR/expression tree.
+type MatmulIrKind = #matLeaf(int) | #matmul(int, int) | #add(int, int) | #unary(int, int);
+
+/// Single node in a flat-arena [MatmulIrGraph].
+struct MatmulIrNode { kind: MatmulIrKind, rows: int, cols: int, elem: MatmulElemKind, approx_licensed: bool }
+
+/// Flat-arena ZIR expression tree for middle-end matrix-chain DP optimization.
+struct MatmulIrGraph { nodes: [MatmulIrNode], root: int }
+
+/// Pass configuration governing window cap (`2..=50`), `@approx` licensing, and `@cryptosafe`.
+struct MatmulChainOptConfig { max_window: int, is_cryptosafe: bool, allow_approx: bool }
+
+/// Optimization pass telemetry counters.
+struct MatmulChainOptStats {
+    chains_found: int,
+    chains_rewritten: int,
+    chains_already_optimal: int,
+    chains_refused_strict_float: int,
+    chains_refused_non_assoc_octonion: int,
+    chains_refused_cryptosafe: int,
+    chains_refused_invalid_carrier: int,
+    max_chain_len: int,
+    chunks_planned: int,
+    ops_before: int,
+    ops_after: int,
+}
+
+/// Output returned by [run_matmul_chain_dp_opt].
+struct MatmulChainOptResult { graph: MatmulIrGraph, stats: MatmulChainOptStats, changed: bool }
+
+local struct RewriteState {
+    out_nodes: [MatmulIrNode],
+    remap: [int],
+    stats: MatmulChainOptStats,
+    changed: bool,
+}
+
+/// Returns the default `50`-matrix DP window limit ensuring linear `O(N)` scaling on long chains.
+matmul_chain_dp_window_limit() -> int = matrix_chain_window_limit();
+
+/// Returns default pass config (`max_window = 50`, `is_cryptosafe = false`, `allow_approx = true`).
+matmul_chain_opt_config_default() -> MatmulChainOptConfig = MatmulChainOptConfig(
+    max_window: matrix_chain_window_limit(),
+    is_cryptosafe: false,
+    allow_approx: true,
+);
+
+/// Checks whether algebraic carrier [elem] with [approx_licensed] and [cfg] licenses reassociation.
+matmul_check_license(
+    elem: MatmulElemKind,
+    approx_licensed: bool,
+    cfg: MatmulChainOptConfig,
+) -> MatmulLicense = match elem {
+    (#exactInt | #exactRat | #generalCommRing | #complexInt | #quatInt) -> #exactRing,
+    #modRing(m) -> if m >= 2 { #exactRing } else { #refusedInvalidCarrier },
+    (#octonionInt | #octonionF64) -> #refusedNonAssocOctonion,
+    (#strictF64 | #strictF32) -> #refusedStrictFloat,
+    (#approxF64 | #approxF32) -> if cfg.is_cryptosafe { #refusedCryptoSafe } else if approx_licensed
+        && cfg.allow_approx { #approxLicensed } else { #refusedStrictFloat },
+};
+
+local elem_tag(e: MatmulElemKind) -> int = match e {
+    #exactInt -> 1,
+    #exactRat -> 2,
+    #generalCommRing -> 3,
+    #strictF64 -> 4,
+    #strictF32 -> 5,
+    #approxF64 -> 6,
+    #approxF32 -> 7,
+    #complexInt -> 8,
+    #quatInt -> 9,
+    #octonionInt -> 10,
+    #octonionF64 -> 11,
+    #modRing(_) -> 12,
+};
+
+local elem_eq(a: MatmulElemKind, b: MatmulElemKind) -> bool = match (a, b) {
+    (#modRing(x), #modRing(y)) -> x == y,
+    _ -> elem_tag(a) == elem_tag(b),
+};
+
+local gi(xs: [int], i: int) -> int = if i >= 0 && i < xs.len { xs[i] } else { 0 };
+
+local si(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len { xs.set(i, v) } else { xs };
+
+local pop_i(xs: [int]) -> ([int], int) = match xs.pop() { #empty -> ([], 0), pair -> pair };
+
+local pnode(ns: [ChainNode], i: int) -> ChainNode = if i >= 0 && i < ns.len { ns[i] } else {
+    ChainNode(is_leaf: true, mat_idx: -1, left: -1, right: -1, rows: 0, mid: 0, cols: 0, ops: 0)
+};
+
+local i2s(n: int) -> Utf8String = if n < 0 { "-" ++ i2s(-n) } else if n < 10 {
+    ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"][n]
+} else { i2s(n div 10) ++ ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"][n mod 10] };
+
+local push_ir(g: MatmulIrGraph, nd: MatmulIrNode) -> (MatmulIrGraph, int) = (
+    MatmulIrGraph(nodes: g.nodes.push(nd), root: g.root),
+    g.nodes.len,
+);
+
+/// Constructs an empty [MatmulIrGraph].
+matmul_ir_empty() -> MatmulIrGraph = MatmulIrGraph(nodes: [], root: -1);
+
+/// Appends a matrix operand leaf node (`sym`, `r x c`, `e`) to [g].
+matmul_ir_leaf(g: MatmulIrGraph, sym: int, r: int, c: int, e: MatmulElemKind) -> (
+    MatmulIrGraph,
+    int,
+) = push_ir(g, MatmulIrNode(kind: #matLeaf(sym), rows: r, cols: c, elem: e, approx_licensed: false));
+
+/// Appends a binary `matmul(l, r)` node to [g].
+matmul_ir_matmul(g: MatmulIrGraph, l: int, r: int, e: MatmulElemKind, approx: bool) -> (MatmulIrGraph, int) {
+    rows = if l >= 0 && l < g.nodes.len { g.nodes[l].rows } else { 0 };
+    cols = if r >= 0 && r < g.nodes.len { g.nodes[r].cols } else { 0 };
+    push_ir(g, MatmulIrNode(kind: #matmul(l, r), rows:, cols:, elem: e, approx_licensed: approx))
+}
+
+/// Appends a non-matmul binary `#add(l, r)` node to [g].
+matmul_ir_add(g: MatmulIrGraph, l: int, r: int, e: MatmulElemKind) -> (MatmulIrGraph, int) {
+    rows = if l >= 0 && l < g.nodes.len { g.nodes[l].rows } else { 0 };
+    cols = if l >= 0 && l < g.nodes.len { g.nodes[l].cols } else { 0 };
+    push_ir(g, MatmulIrNode(kind: #add(l, r), rows:, cols:, elem: e, approx_licensed: false))
+}
+
+/// Appends a non-matmul unary node (`tag`, `a`) to [g].
+matmul_ir_unary(g: MatmulIrGraph, tag: int, a: int, r: int, c: int, e: MatmulElemKind) -> (
+    MatmulIrGraph,
+    int,
+) = push_ir(g, MatmulIrNode(kind: #unary(tag, a), rows: r, cols: c, elem: e, approx_licensed: false));
+
+/// Returns [g] with designated root node ID [root].
+matmul_ir_with_root(g: MatmulIrGraph, root: int) -> MatmulIrGraph = MatmulIrGraph(nodes: g.nodes, root:);
+
+local dims_valid(dims: [int]) -> bool = dims.len >= 2
+    && loop i {
+        initial .ok = true;
+        while i < dims.len && ok;
+        if gi(dims, i) <= 0 {
+            ok' = false;
+        };
+    }.ok;
+
+/// Builds a left-associated `matmul(matmul(...(M0, M1)...), M_{n-1})` IR tree from [dims].
+matmul_ir_build_ltr_chain(dims: [int], elem: MatmulElemKind, approx_licensed: bool) -> MatmulIrGraph
+    | #invalidDims {
+    if !dims_valid(dims) { #invalidDims } else {
+        st = loop i {
+            initial .g = matmul_ir_empty();
+            initial .acc = -1;
+            while i < dims.len - 1;
+            (g1, lf) = matmul_ir_leaf(g, i, gi(dims, i), gi(dims, i + 1), elem);
+            (g', acc') = if i == 0 { (g1, lf) } else { matmul_ir_matmul(g1, acc, lf, elem, approx_licensed) };
+        };
+        matmul_ir_with_root(st.g, st.acc)
+    }
+}
+
+/// Builds a right-associated `matmul(M0, matmul(M1, ...))` IR tree from [dims].
+matmul_ir_build_rtl_chain(dims: [int], elem: MatmulElemKind, approx_licensed: bool) -> MatmulIrGraph
+    | #invalidDims {
+    if !dims_valid(dims) { #invalidDims } else {
+        n = dims.len - 1;
+        ls = loop i {
+            initial .g = matmul_ir_empty();
+            initial .lids: [int] = [];
+            while i < n;
+            (g1, lf) = matmul_ir_leaf(g, i, gi(dims, i), gi(dims, i + 1), elem);
+            g' = g1;
+            lids' = lids.push(lf);
+        };
+        fin = loop step {
+            initial .g = ls.g;
+            initial .acc = gi(ls.lids, n - 1);
+            while step < n - 1;
+            (g', acc') = matmul_ir_matmul(g, gi(ls.lids, n - 2 - step), acc, elem, approx_licensed);
+        };
+        matmul_ir_with_root(fin.g, fin.acc)
+    }
+}
+
+/// Validates acyclicity, node bounds, and exact inner/outer matrix dimensions of [g] fail-closed.
+validate_matmul_ir(g: MatmulIrGraph) -> #ok | #emptyGraph | #invalidNode | #dimMismatch {
+    if g.nodes.len == 0 || g.root < 0 { #emptyGraph } else if g.root >= g.nodes.len { #invalidNode } else {
+        chk = loop i {
+            initial .err = 0;
+            while i < g.nodes.len && err == 0;
+            nd = g.nodes[i];
+            err' = if nd.rows <= 0 || nd.cols <= 0 { 2 } else {
+                match nd.kind {
+                    #matLeaf(_) -> 0,
+                    #unary(_, a) -> if a < 0 || a >= i { 1 } else { 0 },
+                    #add(l, r) -> if l < 0 || l >= i || r < 0 || r >= i { 1 } else if g.nodes[l].rows
+                        != g.nodes[r].rows
+                        || g.nodes[l].cols != g.nodes[r].cols { 2 } else { 0 },
+                    #matmul(l, r) -> if l < 0 || l >= i || r < 0 || r >= i { 1 } else if g.nodes[l].cols
+                        != g.nodes[r].rows
+                        || nd.rows != g.nodes[l].rows
+                        || nd.cols != g.nodes[r].cols { 2 } else { 0 },
+                }
+            };
+        };
+        if chk.err == 0 { #ok } else if chk.err == 1 { #invalidNode } else { #dimMismatch }
+    }
+}
+
+/// Computes exact reachable incoming use-counts in one reverse topological `O(V)` sweep (`uses[i] > 0` iff
+/// reachable from `g.root`, since every valid node has children `< i`).
+local compute_use_counts(g: MatmulIrGraph) -> [int] {
+    init_u = for i in 0..<g.nodes.len { if i == g.root { 1 } else { 0 } };
+    loop step {
+        initial .u = init_u;
+        while step <= g.root;
+        i = g.root - step;
+        if gi(u, i) > 0 {
+            u' = match g.nodes[i].kind {
+                #matLeaf(_) -> u,
+                #unary(_, a) -> si(u, a, gi(u, a) + 1),
+                #add(l, r) -> si(si(u, l, gi(u, l) + 1), r, gi(u, r) + 1),
+                #matmul(l, r) -> si(si(u, l, gi(u, l) + 1), r, gi(u, r) + 1),
+            };
+        };
+    }.u
+}
+
+/// Computes exact total scalar multiplications across all reachable `#matmul` nodes in [g].
+matmul_ir_total_ops(g: MatmulIrGraph) -> int {
+    if g.nodes.len == 0 || g.root < 0 || g.root >= g.nodes.len { 0 } else {
+        uses = compute_use_counts(g);
+        loop i {
+            initial .acc = 0;
+            while i < g.nodes.len;
+            if gi(uses, i) > 0 {
+                acc' = match g.nodes[i].kind {
+                    #matmul(l, r) -> acc + g.nodes[l].rows * g.nodes[l].cols * g.nodes[r].cols,
+                    _ -> acc,
+                };
+            };
+        }.acc
+    }
+}
+
+local format_node(g: MatmulIrGraph, id: int) -> Utf8String = if id < 0 || id >= g.nodes.len { "?" } else {
+    match g.nodes[id].kind {
+        #matLeaf(sym) -> "M" ++ i2s(sym),
+        #matmul(l, r) -> "(" ++ format_node(g, l) ++ " * " ++ format_node(g, r) ++ ")",
+        #add(l, r) -> "(" ++ format_node(g, l) ++ " + " ++ format_node(g, r) ++ ")",
+        #unary(tag, a) -> "U" ++ i2s(tag) ++ "(" ++ format_node(g, a) ++ ")",
+    }
+};
+
+/// Formats [g] from its root as a parenthesized expression string (e.g. `"((M0 * (M1 * M2)) * M3)"`).
+matmul_ir_format(g: MatmulIrGraph) -> Utf8String = if g.nodes.len == 0 || g.root < 0 { "" } else {
+    format_node(g, g.root)
+};
+
+local can_absorb(g: MatmulIrGraph, uses: [int], nid: int, p: MatmulIrNode) -> bool {
+    nd = g.nodes[nid];
+    nd.kind is #matmul(_, _)
+        && gi(uses, nid) == 1
+        && elem_eq(nd.elem, p.elem)
+        && nd.approx_licensed == p.approx_licensed
+}
+
+/// Iteratively flattens a maximal homogeneous single-use `#matmul` chain in exact left-to-right order.
+local collect_matmul_chain(g: MatmulIrGraph, uses: [int], root_id: int) -> { operands: [int], cur_ops: int } {
+    p = g.nodes[root_id];
+    st = loop {
+        initial .stk: [int] = [root_id];
+        initial .ops: [int] = [];
+        initial .cost = 0;
+        while stk.len > 0;
+        (rest, top) = pop_i(stk);
+        if top == root_id || can_absorb(g, uses, top, p) {
+            match g.nodes[top].kind {
+                #matmul(l, r) -> {
+                    cost' = cost + g.nodes[l].rows * g.nodes[l].cols * g.nodes[r].cols;
+                    stk' = rest.push(r).push(l);
+                },
+                _ -> {
+                    stk' = rest;
+                    ops' = ops.push(top);
+                },
+            };
+        } else {
+            stk' = rest;
+            ops' = ops.push(top);
+        };
+    };
+    .operands = st.ops;
+    .cur_ops = st.cost;
+}
+
+local emit_mapped(st: RewriteState, old_id: int, nd: MatmulIrNode) -> (RewriteState, int) {
+    out_id = st.out_nodes.len;
+    (st with { out_nodes = st.out_nodes.push(nd), remap = si(st.remap, old_id, out_id) }, out_id)
+}
+
+local emit_plan_sub(out: [MatmulIrNode], plan: ChainPlan, pidx: int, ops: [int], p: MatmulIrNode) -> (
+    [MatmulIrNode],
+    int,
+) {
+    pn = pnode(plan.nodes, pidx);
+    if pn.is_leaf { (out, gi(ops, pn.mat_idx)) } else {
+        (o1, lid) = emit_plan_sub(out, plan, pn.left, ops, p);
+        (o2, rid) = emit_plan_sub(o1, plan, pn.right, ops, p);
+        (o2.push(p with { kind = #matmul(lid, rid), rows = pn.rows, cols = pn.cols }), o2.len)
+    }
+}
+
+/// Clones the original parenthesization of an unrewritten `#matmul` chain without re-counting inner links.
+local clone_chain_orig(g: MatmulIrGraph, u: [int], root: int, id: int, st: RewriteState) -> (
+    RewriteState,
+    int,
+) {
+    nd = g.nodes[id];
+    if id != root && !can_absorb(g, u, id, g.nodes[root]) { (st, gi(st.remap, id)) } else {
+        match nd.kind {
+            #matmul(l, r) -> {
+                (st1, nl) = clone_chain_orig(g, u, root, l, st);
+                (st2, nr) = clone_chain_orig(g, u, root, r, st1);
+                emit_mapped(st2, id, nd with { kind = #matmul(nl, nr) })
+            },
+            _ -> (st, gi(st.remap, id)),
+        }
+    }
+}
+
+local bump_refusal(s: MatmulChainOptStats, lic: MatmulLicense, k: int) -> MatmulChainOptStats = s with {
+    chains_found = s.chains_found + 1,
+    chains_refused_strict_float = s.chains_refused_strict_float
+        + if lic is #refusedStrictFloat { 1 } else { 0 },
+    chains_refused_non_assoc_octonion = s.chains_refused_non_assoc_octonion
+        + if lic is #refusedNonAssocOctonion { 1 } else { 0 },
+    chains_refused_cryptosafe = s.chains_refused_cryptosafe + if lic is #refusedCryptoSafe { 1 } else { 0 },
+    chains_refused_invalid_carrier = s.chains_refused_invalid_carrier
+        + if lic is #refusedInvalidCarrier { 1 } else { 0 },
+    max_chain_len = if k > s.max_chain_len { k } else { s.max_chain_len },
+};
+
+local apply_dp_plan(
+    g: MatmulIrGraph,
+    u: [int],
+    id: int,
+    ops: [int],
+    new_ops: [int],
+    cur_ops: int,
+    cfg: MatmulChainOptConfig,
+    st: RewriteState,
+) -> (RewriteState, int) {
+    k = ops.len;
+    dims = for i in 0..=k { if i < k { g.nodes[gi(ops, i)].rows } else { g.nodes[gi(ops, k - 1)].cols } };
+    wl = matrix_chain_window_limit();
+    win = if cfg.max_window >= 2 && cfg.max_window <= wl { cfg.max_window } else { wl };
+    match plan_matrix_chain_windowed(dims, win) {
+        (#invalidDims | #invalidWindow) -> clone_chain_orig(g, u, id, id, st),
+        plan -> {
+            s0 = st.stats;
+            sb = s0 with {
+                chains_found = s0.chains_found + 1,
+                max_chain_len = if k > s0.max_chain_len { k } else { s0.max_chain_len },
+                chunks_planned = s0.chunks_planned + plan.chunk_count,
+            };
+            if plan.total_ops < cur_ops {
+                (on, nr) = emit_plan_sub(st.out_nodes, plan, plan.root, new_ops, g.nodes[id]);
+                s1 = sb with { chains_rewritten = s0.chains_rewritten + 1 };
+                (st with { out_nodes = on, remap = si(st.remap, id, nr), stats = s1, changed = true }, nr)
+            } else {
+                s1 = sb with { chains_already_optimal = s0.chains_already_optimal + 1 };
+                clone_chain_orig(g, u, id, id, st with { stats = s1 })
+            }
+        },
+    }
+}
+
+local opt_chain(g: MatmulIrGraph, u: [int], id: int, cfg: MatmulChainOptConfig, st: RewriteState) -> (
+    RewriteState,
+    int,
+) {
+    nd = g.nodes[id];
+    ch = collect_matmul_chain(g, u, id);
+    k = ch.operands.len;
+    lp = loop i {
+        initial .cs = st;
+        initial .no: [int] = [];
+        while i < k;
+        (sn, mp) = opt_node(g, u, gi(ch.operands, i), cfg, cs);
+        cs' = sn;
+        no' = no.push(mp);
+    };
+    st1 = lp.cs;
+    if k < 3 { clone_chain_orig(g, u, id, id, st1) } else {
+        lic = matmul_check_license(nd.elem, nd.approx_licensed, cfg);
+        if lic is #exactRing | #approxLicensed {
+            apply_dp_plan(g, u, id, ch.operands, lp.no, ch.cur_ops, cfg, st1)
+        } else { clone_chain_orig(g, u, id, id, st1 with { stats = bump_refusal(st1.stats, lic, k) }) }
+    }
+}
+
+local opt_node(g: MatmulIrGraph, u: [int], id: int, c: MatmulChainOptConfig, st: RewriteState) -> (
+    RewriteState,
+    int,
+) {
+    ex = gi(st.remap, id);
+    if ex >= 0 { (st, ex) } else {
+        nd = g.nodes[id];
+        match nd.kind {
+            #matLeaf(_) -> emit_mapped(st, id, nd),
+            #unary(tag, a) -> {
+                (s1, na) = opt_node(g, u, a, c, st);
+                emit_mapped(s1, id, nd with { kind = #unary(tag, na) })
+            },
+            #add(l, r) -> {
+                (s1, nl) = opt_node(g, u, l, c, st);
+                (s2, nr) = opt_node(g, u, r, c, s1);
+                emit_mapped(s2, id, nd with { kind = #add(nl, nr) })
+            },
+            #matmul(_, _) -> opt_chain(g, u, id, c, st),
+        }
+    }
+}
+
+/// Runs the chunked (`<= 50`-window) optimal matrix-chain DP pass over ZIR expression tree [g].
+run_matmul_chain_dp_opt(g: MatmulIrGraph, cfg: MatmulChainOptConfig) -> MatmulChainOptResult
+    | #emptyGraph
+    | #invalidNode
+    | #dimMismatch {
+    match validate_matmul_ir(g) {
+        #emptyGraph -> #emptyGraph,
+        #invalidNode -> #invalidNode,
+        #dimMismatch -> #dimMismatch,
+        #ok -> {
+            uses = compute_use_counts(g);
+            ops_before = matmul_ir_total_ops(g);
+            s0 = MatmulChainOptStats(
+                chains_found: 0,
+                chains_rewritten: 0,
+                chains_already_optimal: 0,
+                chains_refused_strict_float: 0,
+                chains_refused_non_assoc_octonion: 0,
+                chains_refused_cryptosafe: 0,
+                chains_refused_invalid_carrier: 0,
+                max_chain_len: 0,
+                chunks_planned: 0,
+                ops_before:,
+                ops_after: ops_before,
+            );
+            init_st = RewriteState(
+                out_nodes: [],
+                remap: for _i in 0..<g.nodes.len { -1 },
+                stats: s0,
+                changed: false,
+            );
+            (fin_st, new_root) = opt_node(g, uses, g.root, cfg, init_st);
+            out_g = if fin_st.changed { MatmulIrGraph(nodes: fin_st.out_nodes, root: new_root) } else { g };
+            MatmulChainOptResult(
+                graph: out_g,
+                stats: fin_st.stats with { ops_before = ops_before, ops_after = matmul_ir_total_ops(out_g) },
+                changed: fin_st.changed,
+            )
+        },
+    }
+}

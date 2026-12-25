@@ -1,0 +1,392 @@
+//! Opt-in `@inPlace` / FIP checked in-place contract verifier over SSA/ownership IR traces
+//! (`zed/selfhost/check/fip_inplace_contract.zed`, `PortCaps = []`).
+//!
+//! Preserves Zed's rule that ordinary optimization remarks NEVER break builds: unmarked updates record
+//! non-fatal [OptRemark] fallbacks and succeed, while explicitly requested `@inPlace` scopes or marked
+//! updates (`.set`, `.push`, `with { ... }`) verify statically unique ownership (`unique_rc1 == true`) and
+//! zero post-update aliases or reads of the old value, promoting any reuse fallback to a hard
+//! `#fipContractViolation(site_id, alias_reason)` compile error.
+
+PortCaps = [];
+
+/// Decimal digit lookup table for standalone diagnostic formatting.
+local DIGITS = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+
+/// SSA / ownership IR instruction vocabulary audited by the FIP in-place verifier.
+type SsaOp = #alloc(int)
+    | #param(bool)
+    | #dup(int)
+    | #alias(int)
+    | #read(int)
+    | #storeEscape(int)
+    | #updateSet(int, bool)
+    | #updatePush(int, bool)
+    | #updateWith(int, bool)
+    | #drop(int)
+    | #ret(int);
+
+/// Surface update form checked for zero-copy in-place reuse.
+type UpdateKind = #setOp | #pushOp | #withOp;
+
+/// Static alias or uniqueness reason preventing guaranteed in-place reuse.
+type AliasReason = #nonUniqueParam
+    | #dupAlias(int)
+    | #postUpdateRead(int)
+    | #postUpdateAlias(int)
+    | #escapedBeforeUpdate(int)
+    | #duplicateConsumingUpdate(int)
+    | #unknownOwner;
+
+/// Hard compile-time error emitted ONLY when an opted-in `@inPlace` contract cannot be statically proven.
+type FipError = #fipContractViolation(int, AliasReason);
+
+/// Single SSA instruction inside an ownership IR trace.
+struct SsaInst { inst_id: int, dst_vreg: int, op: SsaOp, site_id: int, label: Utf8String }
+
+/// Function-level SSA ownership IR trace audited by [verify_fip_inplace_contract].
+struct SsaTrace { fn_name: Utf8String, inplace_requested: bool, insts: [SsaInst] }
+
+/// Per-update static ownership and post-use verification proof record.
+struct UpdateProof {
+    site_id: int,
+    inst_id: int,
+    kind: UpdateKind,
+    src_vreg: int,
+    dst_vreg: int,
+    unique_rc1: bool,
+    zero_post_uses: bool,
+    inplace_proven: bool,
+    contract_enforced: bool,
+}
+
+/// Non-fatal optimization fallback remark emitted when `@inPlace` was NOT requested.
+struct OptRemark { site_id: int, inst_id: int, kind: UpdateKind, reason: AliasReason, message: Utf8String }
+
+/// Verification summary returned when a trace passes (including remark-only non-`@inPlace` builds).
+struct FipCheckReport {
+    fn_name: Utf8String,
+    inplace_requested: bool,
+    proven_inplace_count: int,
+    fallback_remark_count: int,
+    proofs: [UpdateProof],
+    remarks: [OptRemark],
+}
+
+/// Outcome of auditing an [SsaTrace] against the opt-in `@inPlace` FIP contract.
+type FipCheckResult = #ok(FipCheckReport) | FipError;
+
+/// Internal ownership and alias-root tracking tables across a linear SSA trace.
+local struct OwnerState {
+    roots: Map(int, int),
+    rcs: Map(int, int),
+    non_uniq_param: Map(int, bool),
+    escaped: Map(int, bool),
+    esc_inst: Map(int, int),
+    last_dup: Map(int, int),
+    consumed_at: Map(int, int),
+    dropped_vreg: Map(int, bool),
+}
+
+/// Internal accumulator across all instructions in a trace.
+local struct VerifyAcc {
+    owner: OwnerState,
+    proofs: [UpdateProof],
+    remarks: [OptRemark],
+    violations: [FipError],
+    proven_cnt: int,
+    remark_cnt: int,
+}
+
+/// Standalone base-10 integer formatter.
+local int_str(n: int) -> Utf8String = if n == 0 { "0" } else {
+    neg = n < 0;
+    v0 = if neg { -n } else { n };
+    ds = loop {
+        initial .x = v0;
+        initial .acc: [Utf8String] = [];
+        while x > 0;
+        d = x mod 10;
+        acc' = acc.push(if d >= 0 && d < DIGITS.len { DIGITS[d] } else { "0" });
+        x' = x div 10;
+    }.acc;
+    loop i {
+        initial .out = if neg { "-" } else { "" };
+        while i < ds.len;
+        idx = ds.len - 1 - i;
+        out' = out ++ if idx >= 0 && idx < ds.len { ds[idx] } else { "" };
+    }.out
+};
+
+/// Returns canonical snake_case tag for [reason].
+alias_reason_label(reason: AliasReason) -> Utf8String = match reason {
+    #nonUniqueParam -> "non_unique_param",
+    #dupAlias(_) -> "dup_alias",
+    #postUpdateRead(_) -> "post_update_read",
+    #postUpdateAlias(_) -> "post_update_alias",
+    #escapedBeforeUpdate(_) -> "escaped_before_update",
+    #duplicateConsumingUpdate(_) -> "duplicate_consuming_update",
+    #unknownOwner -> "unknown_owner",
+};
+
+/// Returns canonical label for [kind].
+local update_kind_label(kind: UpdateKind) -> Utf8String = match kind {
+    #setOp -> ".set",
+    #pushOp -> ".push",
+    #withOp -> "with",
+};
+
+/// Creates an empty [OwnerState].
+local owner_state_empty() -> OwnerState = OwnerState(
+    roots: Map(),
+    rcs: Map(),
+    non_uniq_param: Map(),
+    escaped: Map(),
+    esc_inst: Map(),
+    last_dup: Map(),
+    consumed_at: Map(),
+    dropped_vreg: Map(),
+);
+
+/// Registers a fresh uniquely-owned vreg [dst] with `rc = 1` (or `2` when [owned] is `false`).
+local register_fresh(st: OwnerState, dst: int, owned: bool) -> OwnerState = if dst < 0 { st } else {
+    st with {
+        roots = st.roots.set(dst, dst),
+        rcs = st.rcs.set(dst, if owned { 1 } else { 2 }),
+        non_uniq_param = st.non_uniq_param.set(dst, !owned),
+        escaped = st.escaped.set(dst, false),
+    }
+};
+
+/// Resolves the ownership equivalence-class root of [vreg], or `-1` if undefined.
+local lookup_root(st: OwnerState, vreg: int) -> int = match st.roots.get(vreg) { #notFound -> -1, r -> r };
+
+/// Applies a `#dup` or `#alias` instruction on [src], incrementing root RC and recording breaker [inst_id].
+local apply_dup_or_alias(st: OwnerState, src: int, dst: int, inst_id: int) -> OwnerState {
+    r = lookup_root(st, src);
+    if r < 0 { st } else {
+        cur_rc = match st.rcs.get(r) { #notFound -> 1, c -> c };
+        roots2 = if dst >= 0 { st.roots.set(dst, r) } else { st.roots };
+        st with { roots = roots2, rcs = st.rcs.set(r, cur_rc + 1), last_dup = st.last_dup.set(r, inst_id) }
+    }
+}
+
+/// Applies `#drop(src)`, decrementing root RC when positive.
+local apply_drop(st: OwnerState, src: int) -> OwnerState {
+    r = lookup_root(st, src);
+    if r < 0 { st } else {
+        cur_rc = match st.rcs.get(r) { #notFound -> 0, c -> c };
+        next_rc = if cur_rc > 0 { cur_rc - 1 } else { 0 };
+        st with { rcs = st.rcs.set(r, next_rc), dropped_vreg = st.dropped_vreg.set(src, true) }
+    }
+}
+
+/// Applies `#storeEscape(src)`, marking ownership root [r] as escaped and shared.
+local apply_escape(st: OwnerState, src: int, inst_id: int) -> OwnerState {
+    r = lookup_root(st, src);
+    if r < 0 { st } else {
+        cur_rc = match st.rcs.get(r) { #notFound -> 1, c -> c };
+        st with {
+            rcs = st.rcs.set(r, cur_rc + 1),
+            escaped = st.escaped.set(r, true),
+            esc_inst = st.esc_inst.set(r, inst_id),
+        }
+    }
+}
+
+/// Extracts `(kind, src_vreg, marked_inplace)` if [op] is a checked update, else `#none`.
+local unpack_update(op: SsaOp) -> (UpdateKind, int, bool) | #none = match op {
+    #updateSet(src, m) -> (#setOp, src, m),
+    #updatePush(src, m) -> (#pushOp, src, m),
+    #updateWith(src, m) -> (#withOp, src, m),
+    _ -> #none,
+};
+
+/// Checks pre-update static uniqueness (`unique_rc1 == true`) for [src] at its root [r].
+local check_pre_unique(st: OwnerState, src: int, r: int) -> #ok | AliasReason {
+    is_dropped = match st.dropped_vreg.get(src) { #notFound -> false, b -> b };
+    if r < 0 || is_dropped { #unknownOwner } else {
+        is_bad_param = match st.non_uniq_param.get(r) { #notFound -> false, b -> b };
+        if is_bad_param { #nonUniqueParam } else {
+            is_esc = match st.escaped.get(r) { #notFound -> false, b -> b };
+            if is_esc {
+                ei = match st.esc_inst.get(r) { #notFound -> -1, x -> x };
+                #escapedBeforeUpdate(ei)
+            } else {
+                prev_cons = match st.consumed_at.get(src) { #notFound -> -1, x -> x };
+                if prev_cons >= 0 { #duplicateConsumingUpdate(prev_cons) } else {
+                    rc = match st.rcs.get(r) { #notFound -> 0, c -> c };
+                    if rc <= 0 { #unknownOwner } else if rc != 1 {
+                        ld = match st.last_dup.get(r) { #notFound -> -1, x -> x };
+                        #dupAlias(ld)
+                    } else { #ok }
+                }
+            }
+        }
+    }
+}
+
+/// Scans instructions strictly after [idx] for any read, alias, or competing update of root [target_root].
+local check_post_uses(insts: [SsaInst], idx: int, st: OwnerState, target_root: int) -> #ok | AliasReason {
+    loop {
+        initial j = idx + 1;
+        initial .res: #ok | AliasReason = #ok;
+        while j < insts.len && res is #ok;
+        later = insts[j];
+        res' = match later.op {
+            #read(v) -> if lookup_root(st, v) == target_root { #postUpdateRead(later.inst_id) } else { #ok },
+            #ret(v) -> if lookup_root(st, v) == target_root { #postUpdateRead(later.inst_id) } else { #ok },
+            #storeEscape(v) -> if lookup_root(st, v) == target_root { #postUpdateRead(later.inst_id) } else {
+                #ok
+            },
+            #drop(v) -> if lookup_root(st, v) == target_root { #postUpdateRead(later.inst_id) } else { #ok },
+            #dup(v) -> if lookup_root(st, v) == target_root { #postUpdateAlias(later.inst_id) } else { #ok },
+            #alias(v) -> if lookup_root(st, v) == target_root { #postUpdateAlias(later.inst_id) } else {
+                #ok
+            },
+            #updateSet(v, _) -> if lookup_root(st, v) == target_root {
+                #duplicateConsumingUpdate(later.inst_id)
+            } else { #ok },
+            #updatePush(v, _) -> if lookup_root(st, v) == target_root {
+                #duplicateConsumingUpdate(later.inst_id)
+            } else { #ok },
+            #updateWith(v, _) -> if lookup_root(st, v) == target_root {
+                #duplicateConsumingUpdate(later.inst_id)
+            } else { #ok },
+            _ -> #ok,
+        };
+        j' = j + 1;
+    }.res
+}
+
+/// Evaluates one update instruction at [idx], updating ownership, proofs, remarks, and hard violations.
+local step_update(
+    trace: SsaTrace,
+    idx: int,
+    inst: SsaInst,
+    kind: UpdateKind,
+    src: int,
+    marked: bool,
+    acc: VerifyAcc,
+) -> VerifyAcc {
+    r = lookup_root(acc.owner, src);
+    pre = check_pre_unique(acc.owner, src, r);
+    post = if r < 0 { #unknownOwner } else { check_post_uses(trace.insts, idx, acc.owner, r) };
+    enforced = trace.inplace_requested || marked;
+    uniq_ok = pre is #ok;
+    post_ok = post is #ok;
+    proven = uniq_ok && post_ok;
+    pf = UpdateProof(
+        site_id: inst.site_id,
+        inst_id: inst.inst_id,
+        kind:,
+        src_vreg: src,
+        dst_vreg: inst.dst_vreg,
+        unique_rc1: uniq_ok,
+        zero_post_uses: post_ok,
+        inplace_proven: proven,
+        contract_enforced: enforced,
+    );
+    if proven {
+        st1 = acc.owner with {
+            rcs = acc.owner.rcs.set(r, 0),
+            consumed_at = acc.owner.consumed_at.set(src, inst.inst_id),
+        };
+        acc with {
+            owner = register_fresh(st1, inst.dst_vreg, true),
+            proofs = acc.proofs.push(pf),
+            proven_cnt = acc.proven_cnt + 1,
+        }
+    } else {
+        reason: AliasReason = match pre { #ok -> match post { #ok -> #unknownOwner, pr -> pr }, er -> er };
+        st_cow = register_fresh(acc.owner, inst.dst_vreg, true);
+        if enforced {
+            acc with {
+                owner = st_cow,
+                proofs = acc.proofs.push(pf),
+                violations = acc.violations.push(#fipContractViolation(inst.site_id, reason)),
+            }
+        } else {
+            msg = "opt-remark site#"
+                ++ int_str(inst.site_id)
+                ++ " ("
+                ++ update_kind_label(kind)
+                ++ "): fallback COW due to "
+                ++ alias_reason_label(reason);
+            rem = OptRemark(site_id: inst.site_id, inst_id: inst.inst_id, kind:, reason:, message: msg);
+            acc with {
+                owner = st_cow,
+                proofs = acc.proofs.push(pf),
+                remarks = acc.remarks.push(rem),
+                remark_cnt = acc.remark_cnt + 1,
+            }
+        }
+    }
+}
+
+/// Runs the full linear SSA/ownership pass over [trace] collecting proofs, remarks, and violations.
+local run_fip_pass(trace: SsaTrace) -> VerifyAcc {
+    init_acc = VerifyAcc(
+        owner: owner_state_empty(),
+        proofs: [],
+        remarks: [],
+        violations: [],
+        proven_cnt: 0,
+        remark_cnt: 0,
+    );
+    loop i {
+        initial .acc = init_acc;
+        while i < trace.insts.len;
+        inst = trace.insts[i];
+        acc' = match unpack_update(inst.op) {
+            (kind, src, marked) -> step_update(trace, i, inst, kind, src, marked, acc),
+            #none -> match inst.op {
+                #alloc(_) -> acc with { owner = register_fresh(acc.owner, inst.dst_vreg, true) },
+                #param(owned) -> acc with { owner = register_fresh(acc.owner, inst.dst_vreg, owned) },
+                #dup(src) -> acc with {
+                    owner = apply_dup_or_alias(acc.owner, src, inst.dst_vreg, inst.inst_id),
+                },
+                #alias(src) -> acc with {
+                    owner = apply_dup_or_alias(acc.owner, src, inst.dst_vreg, inst.inst_id),
+                },
+                #drop(src) -> acc with { owner = apply_drop(acc.owner, src) },
+                #storeEscape(src) -> acc with { owner = apply_escape(acc.owner, src, inst.inst_id) },
+                _ -> acc,
+            },
+        };
+    }.acc
+}
+
+/// Verifies [trace] against the opt-in `@inPlace` FIP contract, failing closed ONLY on opted-in sites.
+verify_fip_inplace_contract(trace: SsaTrace) -> FipCheckResult {
+    acc = run_fip_pass(trace);
+    if acc.violations.len > 0 { acc.violations[0] } else {
+        #ok(
+            FipCheckReport(
+                fn_name: trace.fn_name,
+                inplace_requested: trace.inplace_requested,
+                proven_inplace_count: acc.proven_cnt,
+                fallback_remark_count: acc.remark_cnt,
+                proofs: acc.proofs,
+                remarks: acc.remarks,
+            ),
+        )
+    }
+}
+
+/// Returns every hard `#fipContractViolation` across [trace] (empty when non-`@inPlace` or all proven).
+verify_fip_inplace_all_violations(trace: SsaTrace) -> [FipError] = run_fip_pass(trace).violations;
+
+/// Formats a human-readable verification diagnostic for [res].
+format_fip_result(res: FipCheckResult) -> Utf8String = match res {
+    #ok(rep) -> "fip-ok["
+        ++ rep.fn_name
+        ++ "]: proven="
+        ++ int_str(rep.proven_inplace_count)
+        ++ " remarks="
+        ++ int_str(rep.fallback_remark_count),
+    #fipContractViolation(site_id, reason) -> "#fipContractViolation(site="
+        ++ int_str(site_id)
+        ++ ", reason="
+        ++ alias_reason_label(reason)
+        ++ ")",
+};
