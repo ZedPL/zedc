@@ -1,0 +1,448 @@
+//! Deterministic DuckDB-Style Columnar Vectorized Hash-Table Group-By Aggregation with Row-Group Zone-Map
+//! Pruning, Two-Stage Selection Vectors, Late Materialization, and Salt-Tagged Linear Probing
+//! (`PortCaps = [#Process, #Console]`).
+
+PortCaps = [#Process, #Console];
+
+local VEC_SIZE: int = 2048;
+
+local RG_VECS: int = 8;
+
+local RG_ROWS: int = 16384;
+
+local RGS_PER_SCALE: int = 32;
+
+local HT_CAP: int = 32768;
+
+local HT_MASK: int = 32767;
+
+local MAX_GROUPS: int = 16384;
+
+local M31: int = 2147483647;
+
+local M32: int = 4294967295;
+
+local INF_MIN: int = 9000000000000;
+
+/// Split-32 unsigned 64-bit FNV-1a accumulator.
+struct Hash64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// Analytical query predicate and HAVING thresholds.
+struct QuerySpec {
+    day_lo: int = 0,
+    day_hi: int = 0,
+    reg_mask: int = 0,
+    chan_mask: int = 0,
+    having_cnt: int = 0,
+    having_rev: int = 0,
+}
+
+/// Per-query execution statistics and FNV-1a digest.
+struct QueryOut {
+    pruned_rg: int = 0,
+    pruned_rows: int = 0,
+    scanned: int = 0,
+    sel1: int = 0,
+    sel2: int = 0,
+    late_saved: int = 0,
+    groups: int = 0,
+    qual: int = 0,
+    probes: int = 0,
+    coll: int = 0,
+    total_rev: int = 0,
+    total_margin: int = 0,
+    top_key: int = -1,
+    top_rev: int = -1,
+    digest: Hash64 = Hash64(),
+}
+
+local gi(a: [int], i: int) -> int = a[i] else #outOfBounds -> @sentinel 0;
+
+local si(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local zeros(n: int) -> [int] = for _i in 0..<n { 0 };
+
+local lcg_next(s: int) -> int = bitAnd(s * 1103515245 + 12345, M31);
+
+local mix31(x: int) -> int {
+    a = bitAnd(bitXor(x, shr(x, 7)) * 668265263, M31);
+    b = bitAnd(bitXor(a, shr(a, 13)) * 374761393, M31);
+    bitXor(b, shr(b, 16))
+}
+
+local fnv64_i64(h: Hash64, v: int) -> Hash64 {
+    r = loop k {
+        initial .hi = h.hi;
+        initial .lo = h.lo;
+        while k < 8;
+        x = bitXor(lo, bitAnd(shr(v, k * 8), 255));
+        p = x * 435;
+        nhi = bitAnd(hi * 435 + shr(p, 32) + bitAnd(x, 16777215) * 256, M32);
+        (hi', lo') = (nhi, bitAnd(p, M32));
+    };
+    Hash64(hi: r.hi, lo: r.lo)
+}
+
+local fnv64_hex(h: Hash64) -> Utf8String = loop i {
+    initial .out = "";
+    while i < 16;
+    part = if i < 8 { h.hi } else { h.lo };
+    d = bitAnd(shr(part, (7 - bitAnd(i, 7)) * 4), 15);
+    out' = out ++ "0123456789abcdef".slice(d, d + 1);
+}.out;
+
+local rg_zonemap(rg: int) -> (int, int, int) {
+    base = bitAnd(rg * 13, 31) * 10 + 1;
+    s = mix31(rg * 911 + 17);
+    rmask = bitAnd(bitOr(bitOr(bitAnd(s, 65535), bitAnd(shr(s, 12), 65535)), 255), 65535);
+    (base, base + 44, rmask)
+}
+
+local fill_and_filter(
+    fcols: [int],
+    sel1: [int],
+    sel2: [int],
+    rg: int,
+    v: int,
+    base_day: int,
+    q: QuerySpec,
+) -> ([int], [int], [int], int, int) {
+    fc = loop i {
+        initial .rng = mix31(rg * 1315423 + v * 265443 + 97531);
+        initial .c = fcols;
+        while i < VEC_SIZE;
+        r1 = lcg_next(rng);
+        r2 = lcg_next(r1);
+        p = i * 3;
+        c1 = si(c, p, base_day + r1 mod 45);
+        c2 = si(c1, p + 1, bitAnd(shr(r1, 16), 15));
+        c' = si(c2, p + 2, bitAnd(shr(r2, 18), 7));
+        rng' = r2;
+    }.c;
+    st1 = loop i {
+        initial .s1 = sel1;
+        initial .n1 = 0;
+        while i < VEC_SIZE;
+        d = gi(fc, i * 3);
+        (s1', n1') = if d >= q.day_lo && d <= q.day_hi { (si(s1, n1, i), n1 + 1) } else { (s1, n1) };
+    };
+    st2 = loop i {
+        initial .s2 = sel2;
+        initial .n2 = 0;
+        while i < st1.n1;
+        row = gi(st1.s1, i);
+        p = row * 3;
+        ok = bitAnd(q.reg_mask, shl(1, gi(fc, p + 1))) != 0
+            && bitAnd(q.chan_mask, shl(1, gi(fc, p + 2))) != 0;
+        (s2', n2') = if ok { (si(s2, n2, row), n2 + 1) } else { (s2, n2) };
+    };
+    (fc, st1.s1, st2.s2, st1.n1, st2.n2)
+}
+
+local late_mat_keys(sel2: [int], khg: [int], rg: int, v: int, n2: int) -> [int] {
+    row_base = (rg * RG_VECS + v) * VEC_SIZE;
+    loop i {
+        initial .k = khg;
+        while i < n2;
+        row = gi(sel2, i);
+        h = mix31(row_base + row + 104729);
+        dept = bitAnd(h, 31) + bitAnd(shr(h, 22), 15);
+        cat = bitAnd(shr(h, 5), 15) + bitAnd(shr(h, 19), 7);
+        tier = bitAnd(shr(h, 10), 7);
+        key = dept * 256 + cat * 8 + tier;
+        p = i * 3;
+        k' = si(si(k, p, key), p + 1, mix31(key + 1337));
+    }.k
+}
+
+local probe_groups(
+    khg: [int],
+    salt0: [int],
+    kv0: [int],
+    grp0: [int],
+    ng0: int,
+    pr0: int,
+    co0: int,
+    n2: int,
+) -> ([int], [int], [int], [int], int, int, int) {
+    r = loop i {
+        initial .kh = khg;
+        initial .sa = salt0;
+        initial .kv = kv0;
+        initial .gr = grp0;
+        initial .ng = ng0;
+        initial .pr = pr0;
+        initial .co = co0;
+        while i < n2;
+        kp = i * 3;
+        key = gi(kh, kp);
+        hv = gi(kh, kp + 1);
+        salt = bitAnd(shr(hv, 22), 255) + 1;
+        p = loop _step {
+            initial .slot = bitAnd(hv, HT_MASK);
+            initial .gid = -1;
+            initial .ppr = pr;
+            initial .pco = co;
+            initial .done = false;
+            while !done;
+            sv = gi(sa, slot);
+            ppr' = ppr + 1;
+            (gid', pco', slot', done') = if sv == 0 { (-1, pco, slot, true) } else if sv == salt
+                && gi(kv, slot * 2) == key { (gi(kv, slot * 2 + 1), pco, slot, true) } else {
+                (-1, pco + 1, bitAnd(slot + 1, HT_MASK), false)
+            };
+        };
+        (pr', co') = (p.ppr, p.pco);
+        (kh', sa', kv', gr', ng') = if p.gid >= 0 { (si(kh, kp + 2, p.gid), sa, kv, gr, ng) } else {
+            sp = p.slot * 2;
+            gp = ng * 7;
+            g1 = si(si(si(si(gr, gp, key), gp + 1, 0), gp + 2, 0), gp + 3, 0);
+            g2 = si(si(si(g1, gp + 4, 0), gp + 5, INF_MIN), gp + 6, 0);
+            (si(kh, kp + 2, ng), si(sa, p.slot, salt), si(si(kv, sp, key), sp + 1, ng), g2, ng + 1)
+        };
+    };
+    (r.kh, r.sa, r.kv, r.gr, r.ng, r.pr, r.co)
+}
+
+local late_mat_aggregate(sel2: [int], khg: [int], grp0: [int], rg: int, v: int, n2: int) -> [int] {
+    row_base = (rg * RG_VECS + v) * VEC_SIZE;
+    loop i {
+        initial .gr = grp0;
+        while i < n2;
+        row = gi(sel2, i);
+        gp = gi(khg, i * 3 + 2) * 7;
+        p1 = mix31((row_base + row) * 3 + 77777);
+        qty = bitAnd(p1, 31) + 1;
+        price = 500 + shr(p1, 5) mod 24500;
+        disc = shr(p1, 20) mod 26;
+        gross = qty * price;
+        net_rev = gross - gross * disc div 100;
+        cost = price * (40 + shr(p1, 14) mod 31) div 100;
+        margin = net_rev - qty * cost;
+        g1 = si(si(gr, gp + 1, gi(gr, gp + 1) + 1), gp + 2, gi(gr, gp + 2) + qty);
+        g2 = si(si(g1, gp + 3, gi(g1, gp + 3) + net_rev), gp + 4, gi(g1, gp + 4) + margin);
+        g3 = if net_rev < gi(g2, gp + 5) { si(g2, gp + 5, net_rev) } else { g2 };
+        gr' = if net_rev > gi(g3, gp + 6) { si(g3, gp + 6, net_rev) } else { g3 };
+    }.gr
+}
+
+local finalize_query(
+    grp: [int],
+    ng: int,
+    probes: int,
+    coll: int,
+    q: QuerySpec,
+    pruned_rg: int,
+    pruned_rows: int,
+    scanned: int,
+    sel1: int,
+    sel2: int,
+    late_saved: int,
+) -> QueryOut {
+    r = loop g {
+        initial .qual = 0;
+        initial .trev = 0;
+        initial .tmar = 0;
+        initial .tkey = -1;
+        initial .topr = -1;
+        initial .h = Hash64();
+        while g < ng;
+        gp = g * 7;
+        cnt = gi(grp, gp + 1);
+        rev = gi(grp, gp + 3);
+        pass = cnt >= q.having_cnt && rev >= q.having_rev;
+        k = gi(grp, gp);
+        m = gi(grp, gp + 4);
+        better = rev > topr || rev == topr && (tkey < 0 || k < tkey);
+        (qual', trev', tmar') = if pass { (qual + 1, trev + rev, tmar + m) } else { (qual, trev, tmar) };
+        (tkey', topr') = if pass && better { (k, rev) } else { (tkey, topr) };
+        h' = if pass {
+            h1 = fnv64_i64(fnv64_i64(fnv64_i64(h, k), cnt), gi(grp, gp + 2));
+            fnv64_i64(fnv64_i64(fnv64_i64(fnv64_i64(h1, rev), m), gi(grp, gp + 5)), gi(grp, gp + 6))
+        } else { h };
+    };
+    QueryOut(
+        pruned_rg:,
+        pruned_rows:,
+        scanned:,
+        sel1:,
+        sel2:,
+        late_saved:,
+        groups: ng,
+        qual: r.qual,
+        probes:,
+        coll:,
+        total_rev: r.trev,
+        total_margin: r.tmar,
+        top_key: r.tkey,
+        top_rev: r.topr,
+        digest: r.h,
+    )
+}
+
+local run_query(total_rgs: int, q: QuerySpec) -> QueryOut {
+    r = loop rg {
+        initial .fc = zeros(VEC_SIZE * 3);
+        initial .s1 = zeros(VEC_SIZE);
+        initial .s2 = zeros(VEC_SIZE);
+        initial .kh = zeros(VEC_SIZE * 3);
+        initial .sa = zeros(HT_CAP);
+        initial .kv = zeros(HT_CAP * 2);
+        initial .gr = zeros(MAX_GROUPS * 7);
+        initial .ng = 0;
+        initial .pr = 0;
+        initial .co = 0;
+        initial .prg = 0;
+        initial .prow = 0;
+        initial .sc = 0;
+        initial .ts1 = 0;
+        initial .ts2 = 0;
+        initial .ls = 0;
+        while rg < total_rgs;
+        (min_d, max_d, rmask) = rg_zonemap(rg);
+        pruned = max_d < q.day_lo || min_d > q.day_hi || bitAnd(rmask, q.reg_mask) == 0;
+        (fc', s1', s2', kh', sa', kv', gr', ng', pr', co', prg', prow', sc', ts1', ts2', ls') = if pruned {
+            (fc, s1, s2, kh, sa, kv, gr, ng, pr, co, prg + 1, prow + RG_ROWS, sc, ts1, ts2, ls)
+        } else {
+            vr = loop v {
+                initial .vfc = fc;
+                initial .vs1 = s1;
+                initial .vs2 = s2;
+                initial .vkh = kh;
+                initial .vsa = sa;
+                initial .vkv = kv;
+                initial .vgr = gr;
+                initial .vng = ng;
+                initial .vpr = pr;
+                initial .vco = co;
+                initial .vsc = sc;
+                initial .vts1 = ts1;
+                initial .vts2 = ts2;
+                initial .vls = ls;
+                while v < RG_VECS;
+                (fc1, s11, s21, n1, n2) = fill_and_filter(vfc, vs1, vs2, rg, v, min_d, q);
+                (kh1, sa1, kv1, gr1, ng1, pr1, co1) = if n2 > 0 {
+                    kh0 = late_mat_keys(s21, vkh, rg, v, n2);
+                    (khp, sap, kvp, grp, ngp, prp, cop) = probe_groups(kh0, vsa, vkv, vgr, vng, vpr, vco, n2);
+                    (khp, sap, kvp, late_mat_aggregate(s21, khp, grp, rg, v, n2), ngp, prp, cop)
+                } else { (vkh, vsa, vkv, vgr, vng, vpr, vco) };
+                (vfc', vs1', vs2', vkh', vsa', vkv', vgr') = (fc1, s11, s21, kh1, sa1, kv1, gr1);
+                (vng', vpr', vco', vsc', vts1', vts2', vls') = (
+                    ng1,
+                    pr1,
+                    co1,
+                    vsc + VEC_SIZE,
+                    vts1 + n1,
+                    vts2 + n2,
+                    vls + VEC_SIZE - n2,
+                );
+            };
+            (
+                vr.vfc,
+                vr.vs1,
+                vr.vs2,
+                vr.vkh,
+                vr.vsa,
+                vr.vkv,
+                vr.vgr,
+                vr.vng,
+                vr.vpr,
+                vr.vco,
+                prg,
+                prow,
+                vr.vsc,
+                vr.vts1,
+                vr.vts2,
+                vr.vls,
+            )
+        };
+    };
+    finalize_query(r.gr, r.ng, r.pr, r.co, q, r.prg, r.prow, r.sc, r.ts1, r.ts2, r.ls)
+}
+
+local qspec(d0: int, d1: int, rm: int, cm: int, hc: int, hr: int) -> QuerySpec = QuerySpec(
+    day_lo: d0,
+    day_hi: d1,
+    reg_mask: rm,
+    chan_mask: cm,
+    having_cnt: hc,
+    having_rev: hr,
+);
+
+local fmt_qline(
+    qi: int,
+    o: QueryOut,
+) -> Utf8String = "q${qi} pruned_rg=${o.pruned_rg} scanned=${o.scanned} sel1=${o.sel1} sel2=${o.sel2}"
+    ++ " late_saved=${o.late_saved} groups=${o.groups} qual=${o.qual}"
+    ++ " probes=${o.probes} coll=${o.coll} top_key=${o.top_key} top_rev=${o.top_rev}"
+    ++ " fnv64=${fnv64_hex(o.digest)}\n";
+
+local run_bench(scale: int) -> Utf8String {
+    (total_rgs, total_rows) = (RGS_PER_SCALE * scale, RGS_PER_SCALE * scale * RG_ROWS);
+    qs = [
+        qspec(60, 220, 43690, 85, 2 * scale, 100000 * scale),
+        qspec(140, 310, 52428, 170, 2 * scale, 120000 * scale),
+        qspec(25, 275, 61680, 105, 3 * scale, 150000 * scale),
+    ];
+    hdr = "db_duckdb_hash_agg_late_mat scale=${scale} rgs=${total_rgs}"
+        ++ " rows=${total_rows} vec=${VEC_SIZE} ht_cap=${HT_CAP}\n";
+    acc = loop qi {
+        initial .out = hdr;
+        initial .sprg = 0;
+        initial .sprow = 0;
+        initial .ssc = 0;
+        initial .ss1 = 0;
+        initial .ss2 = 0;
+        initial .sls = 0;
+        initial .sgrp = 0;
+        initial .squal = 0;
+        initial .spr = 0;
+        initial .sco = 0;
+        initial .srev = 0;
+        initial .smar = 0;
+        initial .ah = Hash64();
+        while qi < 3;
+        q = qs[qi] else #outOfBounds -> @sentinel QuerySpec();
+        o = run_query(total_rgs, q);
+        out' = out ++ fmt_qline(qi, o);
+        (sprg', sprow', ssc', ss1', ss2', sls') = (
+            sprg + o.pruned_rg,
+            sprow + o.pruned_rows,
+            ssc + o.scanned,
+            ss1 + o.sel1,
+            ss2 + o.sel2,
+            sls + o.late_saved,
+        );
+        (sgrp', squal', spr', sco', srev', smar') = (
+            sgrp + o.groups,
+            squal + o.qual,
+            spr + o.probes,
+            sco + o.coll,
+            srev + o.total_rev,
+            smar + o.total_margin,
+        );
+        ah' = fnv64_i64(
+            fnv64_i64(fnv64_i64(fnv64_i64(ah, o.digest.hi), o.digest.lo), o.total_rev),
+            o.total_margin,
+        );
+    };
+    acc.out
+        ++ "total pruned_rg=${acc.sprg} pruned_rows=${acc.sprow} scanned=${acc.ssc}"
+        ++ " sel1=${acc.ss1} sel2=${acc.ss2} late_saved=${acc.sls}"
+        ++ " groups=${acc.sgrp} qual=${acc.squal} probes=${acc.spr} coll=${acc.sco}"
+        ++ " rev=${acc.srev} margin=${acc.smar} fnv64=${fnv64_hex(acc.ah)}\n"
+}
+
+/// CLI entrypoint for the DuckDB-style vectorized hash-table group-by late-materialization benchmark.
+main(m: MainArgs) -> int {
+    bs = if m.args.len > 1 { m.args[1].bytes() } else { "1".bytes() };
+    r = loop i {
+        initial .a = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bitAnd(bs[i], 255) - 48;
+        (a', ok') = if b >= 0 && b <= 9 && a <= 1000000 { (a * 10 + b, true) } else { (a, false) };
+    };
+    m.stdout <- run_bench(if r.ok && r.a > 0 && r.a <= 1000000 { r.a } else { 1 });
+    0
+}
