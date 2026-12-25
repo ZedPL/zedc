@@ -1,0 +1,294 @@
+//! Standalone `v22` Beyond-Perceus Zero-Alias IR Optimization Pass (`agy23v`, `PortCaps = []`).
+//!
+//! Exploits Zed's impossible-value-aliasing guarantee across 3 fail-closed passes (every transformed function
+//! is gated via `ir_validate(out) is [int]` and every `@cryptosafe` function is skipped verbatim):
+//! 1. Whole-Workspace Read-Only Parameter Borrow Inference (`v11_bp_infer_borrowed_params` +
+//!    `v11_bp_elide_borrow_rc`): monotone fixpoint inferring strictly borrowed parameters, eliding balanced
+//!    callee exit `s1_rc_drop` calls and paired caller `s1_rc_dup` calls with exact Perceus RC balance.
+//! 2. Non-Escaping Short-Lived Small-Box Scalarization (`v11_bp_elim_nonescaping_box`): replaces dominated
+//!    constant-offset loads from non-escaping `1..=8`-field scalar boxes with stored values and deletes the
+//!    `s1_box_alloc`, stores, and `s1_rc_drop`/`s1_rc_dup` ops completely (`0` mallocs, `0` frees, `0` RC).
+//! 3. Zero-Alias Linear Static-`RC==1` Chain Analysis (`v11_bp_static_rc1_analysis`,
+//!    `v11_bp_static_rc1_count`, `v11_bp_elide_unique_dup_drop`): tracks `{Unknown, UniqueRc1}` across fresh
+//!    allocs and single-use linear chains, rewriting provably `UniqueRc1` `s1_rc_dup` + immediate dead-owner
+//!    `s1_rc_drop` pairs to zero-cost identity moves.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc};
+import ir_dom.{DomTree, ir_build_dom_tree};
+import ir_validate.{ir_build_block_map, ir_validate};
+import stage1_driver.ir_opt_v11_beyond_perceus_borrow.{
+    bp_elide_borrow_rc_impl,
+    bp_infer_borrowed_params_impl,
+};
+import stage1_driver.ir_opt_v11_beyond_perceus_helpers.{
+    BP_UNIQ,
+    bp_count_uses,
+    bp_popcnt_mask,
+    bp_rebuild_ir,
+    bp_unary_ext_arg,
+};
+import stage1_driver.ir_opt_v11_beyond_perceus_uniq.{
+    bp_analyze_small_box,
+    bp_analyze_uniq_masked,
+    bp_scan_unique_pair,
+};
+
+/// Abstract zero-alias uniqueness lattice constants (`#unknown <-> 0`, `#unique_rc1 <-> 1`).
+V11_BP_UNIQ = { #unknown <-> 0, #unique_rc1 <-> 1 };
+
+/// Aggregate counters returned by [v11_beyond_perceus_workspace].
+struct V11BeyondPerceusStats {
+    borrowed_params: int,
+    caller_dups_elided: int,
+    callee_drops_elided: int,
+    caller_drops_inserted: int,
+    boxes_eliminated: int,
+    box_loads_replaced: int,
+    box_stores_deleted: int,
+    box_rc_ops_deleted: int,
+    static_rc1_defs: int,
+    unique_dup_drops_elided: int,
+    fns_skipped_cryptosafe: int,
+}
+
+/// Returns a zeroed [V11BeyondPerceusStats] record.
+v11_bp_stats_zero() -> V11BeyondPerceusStats = V11BeyondPerceusStats(
+    borrowed_params: 0,
+    caller_dups_elided: 0,
+    callee_drops_elided: 0,
+    caller_drops_inserted: 0,
+    boxes_eliminated: 0,
+    box_loads_replaced: 0,
+    box_stores_deleted: 0,
+    box_rc_ops_deleted: 0,
+    static_rc1_defs: 0,
+    unique_dup_drops_elided: 0,
+    fns_skipped_cryptosafe: 0,
+);
+
+/// Computes greatest monotone fixpoint of strictly borrowed parameter bitmasks over [irs], excluding any
+/// function `f` with `exported[f] != 0`, `@cryptosafe`, or address-taken.
+v11_bp_infer_borrowed_params_rooted(
+    irs: [IrFunc],
+    ext_names: [Utf8String],
+    exported: [int],
+) -> [int] = bp_infer_borrowed_params_impl(irs, ext_names, exported);
+
+/// Computes greatest monotone fixpoint of strictly borrowed parameter bitmasks over [irs].
+v11_bp_infer_borrowed_params(irs: [IrFunc], ext_names: [Utf8String]) -> [int] = bp_infer_borrowed_params_impl(
+    irs,
+    ext_names,
+    [],
+);
+
+/// Elides balanced callee exit `s1_rc_drop` and paired caller `s1_rc_dup` calls across [irs] using
+/// [borrow_masks]. Fails closed across the whole workspace if any transformed function fails `ir_validate`.
+v11_bp_elide_borrow_rc(irs: [IrFunc], ext_names: [Utf8String], borrow_masks: [int]) -> (
+    [IrFunc],
+    int,
+    int,
+    int,
+) = bp_elide_borrow_rc_impl(irs, ext_names, borrow_masks);
+
+local mark_list(a: [int], xs: [int], v: int) -> [int] = loop k {
+    initial .o = a;
+    while k < xs.len;
+    o' = si(o, gi(xs, k, 0), v);
+}.o;
+
+/// Eliminates non-escaping `1..=8`-field scalar `s1_box_alloc` boxes, replacing dominated constant-offset
+/// loads directly with stored values and deleting alloc/stores/RC ops (`0` mallocs, `0` frees, `0` RC).
+v11_bp_elim_nonescaping_box(irf: IrFunc, fn_cnt: int, ext_names: [Utf8String]) -> (
+    IrFunc,
+    int,
+    int,
+    int,
+    int,
+) {
+    if irf.cryptosafe || irf.ops.len == 0 || irf.num_blocks <= 0 || !(ir_validate(irf) is [int]) {
+        return (irf, 0, 0, 0, 0);
+    };
+    fp = loop step {
+        initial .cur = irf;
+        initial .bx = 0;
+        initial .ld = 0;
+        initial .st = 0;
+        initial .rc = 0;
+        initial .go = true;
+        while step < 16 && go;
+        match (ir_build_block_map(cur), ir_build_dom_tree(cur)) {
+            ((vb is [int]), (dom is DomTree)) -> {
+                us = bp_count_uses(cur);
+                hit = loop i {
+                    initial .found = false;
+                    initial .nf = cur;
+                    initial .dl = 0;
+                    initial .ds = 0;
+                    initial .dr = 0;
+                    while i < cur.ops.len && !found;
+                    if gi(cur.ops, i, -1) == IR[#call] {
+                        pl = bp_analyze_small_box(cur, fn_cnt, ext_names, vb, dom, us, i);
+                        if pl.ok {
+                            n = cur.ops.len;
+                            d0 = si(fill_ints(n, 0), pl.alloc_i, 1);
+                            dd = mark_list(mark_list(mark_list(d0, pl.stores, 1), pl.loads, 1), pl.rcs, 1);
+                            al = loop k {
+                                initial .m = fill_ints(n, -1);
+                                while k < pl.loads.len;
+                                m' = si(m, gi(pl.loads, k, 0), gi(pl.lvals, k, -1));
+                            }.m;
+                            cand = bp_rebuild_ir(cur, dd, al, [], [], -1, 0);
+                            if ir_validate(cand) is [int] {
+                                (found', nf', dl', ds', dr') = (
+                                    true,
+                                    cand,
+                                    pl.loads.len,
+                                    pl.stores.len,
+                                    pl.rcs.len,
+                                );
+                            };
+                        };
+                    };
+                };
+                (cur', bx', ld', st', rc', go') = if hit.found {
+                    (hit.nf, bx + 1, ld + hit.dl, st + hit.ds, rc + hit.dr, true)
+                } else { (cur, bx, ld, st, rc, false) };
+            },
+            _ -> {
+                go' = false;
+            },
+        };
+    };
+    (fp.cur, fp.bx, fp.ld, fp.st, fp.rc)
+}
+
+/// Computes per-SSA-def abstract uniqueness lattice `{Unknown (0), UniqueRc1 (1)}` across [irf].
+v11_bp_static_rc1_analysis(irf: IrFunc, fn_cnt: int, ext_names: [Utf8String]) -> [int] {
+    n = irf.ops.len;
+    if irf.cryptosafe || n == 0 || irf.num_blocks <= 0 || !(ir_validate(irf) is [int]) {
+        return fill_ints(n, BP_UNIQ[#unknown]);
+    };
+    match ir_build_block_map(irf) {
+        #invalidIr -> fill_ints(n, BP_UNIQ[#unknown]),
+        vb -> bp_analyze_uniq_masked(irf, fn_cnt, ext_names, vb, []),
+    }
+}
+
+/// Counts SSA definitions proven `UniqueRc1` in [irf] (`0` for `@cryptosafe` or invalid IR).
+v11_bp_static_rc1_count(irf: IrFunc, fn_cnt: int, ext_names: [Utf8String]) -> int {
+    u = v11_bp_static_rc1_analysis(irf, fn_cnt, ext_names);
+    loop i {
+        initial .c = 0;
+        while i < u.len;
+        c' = c + (if gi(u, i, 0) == BP_UNIQ[#unique_rc1] then 1 else 0);
+    }.c
+}
+
+/// Rewrites provably `UniqueRc1` `s1_rc_dup` + immediate dead-owner `s1_rc_drop` pairs in [irf] to zero-cost
+/// identity moves, skipping `@cryptosafe` verbatim and gating every rewrite via `ir_validate`.
+v11_bp_elide_unique_dup_drop(irf: IrFunc, fn_cnt: int, ext_names: [Utf8String]) -> (IrFunc, int) {
+    if irf.cryptosafe || irf.ops.len == 0 || irf.num_blocks <= 0 || !(ir_validate(irf) is [int]) {
+        return (irf, 0);
+    };
+    res = loop step {
+        initial .cur = irf;
+        initial .el = 0;
+        initial .go = true;
+        while step < 24 && go;
+        match ir_build_block_map(cur) {
+            #invalidIr -> {
+                go' = false;
+            },
+            vb -> {
+                (n, us) = (cur.ops.len, bp_count_uses(cur));
+                hit = loop di {
+                    initial .found = false;
+                    initial .nf = cur;
+                    while di < n && !found;
+                    v = if gi(us, di, 1) == 0 {
+                        bp_unary_ext_arg(cur, fn_cnt, ext_names, di, "s1_rc_dup")
+                    } else { -1 };
+                    b = if v >= 0 && gi(cur.secret, v, 0) == 0 then gi(vb, di, -1) else -1;
+                    dri = if b >= 0 { bp_scan_unique_pair(cur, fn_cnt, ext_names, vb, us, b, di, v) } else {
+                        -1
+                    };
+                    if dri >= 0 {
+                        mask = si(si(fill_ints(n, 0), di, 1), dri, 1);
+                        uq = bp_analyze_uniq_masked(cur, fn_cnt, ext_names, vb, mask);
+                        if gi(uq, v, 0) == BP_UNIQ[#unique_rc1] {
+                            cand = bp_rebuild_ir(cur, mask, fill_ints(n, -1), [], [], -1, 0);
+                            if ir_validate(cand) is [int] {
+                                (found', nf') = (true, cand);
+                            };
+                        };
+                    };
+                };
+                (cur', el', go') = if hit.found then (hit.nf, el + 1, true) else (cur, el, false);
+            },
+        };
+    };
+    (res.cur, res.el)
+}
+
+/// Runs all 3 standalone `v22` Beyond-Perceus Zero-Alias passes across workspace [irs].
+v11_beyond_perceus_workspace(irs: [IrFunc], ext_names: [Utf8String], exported: [int]) -> (
+    [IrFunc],
+    V11BeyondPerceusStats,
+) {
+    fc = irs.len;
+    masks = v11_bp_infer_borrowed_params_rooted(irs, ext_names, exported);
+    bp_cnt = loop f {
+        initial .c = 0;
+        while f < masks.len;
+        c' = c + bp_popcnt_mask(gi(masks, f, 0));
+    }.c;
+    (irs1, cdu, cdr, cins) = v11_bp_elide_borrow_rc(irs, ext_names, masks);
+    st = loop f {
+        initial .out: [IrFunc] = [];
+        initial .bx = 0;
+        initial .bl = 0;
+        initial .bs = 0;
+        initial .br = 0;
+        initial .rc1 = 0;
+        initial .udd = 0;
+        initial .cs = 0;
+        while f < fc;
+        irf = irs1[f];
+        if irf.cryptosafe {
+            out*.push(irf);
+            cs' = cs + 1;
+        } else {
+            (f1, nbx, nbl, nbs, nbr) = v11_bp_elim_nonescaping_box(irf, fc, ext_names);
+            (f2, nudd) = v11_bp_elide_unique_dup_drop(f1, fc, ext_names);
+            nrc1 = v11_bp_static_rc1_count(f2, fc, ext_names);
+            out*.push(f2);
+            (bx', bl', bs', br', rc1', udd') = (
+                bx + nbx,
+                bl + nbl,
+                bs + nbs,
+                br + nbr,
+                rc1 + nrc1,
+                udd + nudd,
+            );
+        };
+    };
+    (
+        st.out,
+        V11BeyondPerceusStats(
+            borrowed_params: bp_cnt,
+            caller_dups_elided: cdu,
+            callee_drops_elided: cdr,
+            caller_drops_inserted: cins,
+            boxes_eliminated: st.bx,
+            box_loads_replaced: st.bl,
+            box_stores_deleted: st.bs,
+            box_rc_ops_deleted: st.br,
+            static_rc1_defs: st.rc1,
+            unique_dup_drops_elided: st.udd,
+            fns_skipped_cryptosafe: st.cs,
+        ),
+    )
+}
