@@ -1,0 +1,498 @@
+//! Pure-Zed RV64 (`Zba` + `Zbb` + `RVV 1.0`) fail-closed codec, `O(N)` barrier/liveness scanner, and `O(B+E)`
+//! Low-ZIR `S28` BigInt/Perceus RC & alias safety analyzer (`PortCaps = []`).
+
+PortCaps = [];
+
+import riscv64_full.elf64_rv64_relocs.{gi};
+import riscv64_full.encode_rv64gc.{RV_K, RV_OPC};
+import riscv64_full.inst.{RVOP};
+import riscv64_full.isa_tiers.{RV64_GPR};
+import x64_full.ir.{IR, IrFunc, ir_is_call};
+import x64_full.ir_validate.{ir_validate};
+
+/// Symbolic opcodes, bitfield masks, and RVV/Zbb sub-opcode constants (`OP` masks).
+OP = {
+    #opaque -> -1,
+    #opcVLoad -> 0x07,
+    #opcVStore -> 0x27,
+    #opcVec -> 0x57,
+    #f3Add -> 0,
+    #f3Sll -> 1,
+    #f3Ld -> 3,
+    #f3Xor -> 4,
+    #f3Srl -> 5,
+    #f3Cfg -> 7,
+    #immRoriHi -> 0x600,
+    #h6Rori -> 0x18,
+    #vtE64M2 -> 0x0D9,
+    #vtMax -> 0x7FF,
+    #sh21 -> 21,
+    #sh26 -> 26,
+    #sh31 -> 31,
+    #scanMax -> 24,
+    #brBias -> 37,
+};
+
+/// Symbolic IR safety rejection codes returned by `rv64_analyze_ir_loop`.
+IR_SAFE = {
+    #ok -> 0,
+    #cryptosafe -> 1,
+    #invalidIr -> 2,
+    #noLoop -> 3,
+    #s28DropHazard -> 4,
+    #bigintUnguarded -> 5,
+    #aliasEscape -> 6,
+    #unsupported -> 7,
+};
+
+/// Bijective 64-bit R-type `(funct7 << 3) | funct3` table (`opcode = 0x33`) for RV64I, Zba, Zbb, M.
+RV_R_KEY = {
+    RVOP[#add] <-> 0x000,
+    RVOP[#sll] <-> 0x001,
+    RVOP[#xor] <-> 0x004,
+    RVOP[#srl] <-> 0x005,
+    RVOP[#or] <-> 0x006,
+    RVOP[#and] <-> 0x007,
+    RVOP[#sub] <-> 0x100,
+    RVOP[#orn] <-> 0x106,
+    RVOP[#andn] <-> 0x107,
+    RVOP[#sh1add] <-> 0x082,
+    RVOP[#sh2add] <-> 0x084,
+    RVOP[#sh3add] <-> 0x086,
+    RVOP[#min] <-> 0x02C,
+    RVOP[#minu] <-> 0x02D,
+    RVOP[#max] <-> 0x02E,
+    RVOP[#maxu] <-> 0x02F,
+    RVOP[#rol] <-> 0x181,
+    RVOP[#ror] <-> 0x185,
+};
+
+local RV_I_F3 = { RVOP[#addi] <-> 0, RVOP[#xori] <-> 4, RVOP[#andi] <-> 7 };
+
+local RV_ZBB_U = { RVOP[#clz] <-> 0x600, RVOP[#ctz] <-> 0x601, RVOP[#cpop] <-> 0x602 };
+
+local RV_RVV_F6 = {
+    RVOP[#vfadd_vv] <-> 0x00,
+    RVOP[#vfredosum_vs] <-> 0x03,
+    RVOP[#vfmul_vv] <-> 0x24,
+    RVOP[#vfmacc_vv] <-> 0x2C,
+};
+
+/// Decoded 32-bit RV64GC + Zba + Zbb + RVV 1.0 instruction (`op == OP[#opaque]` when unrecognized).
+struct RvRvvInst { op: int, rd: int, rs1: int, rs2: int, imm: int }
+
+/// Linear `O(N)` barrier summary for a 32-bit RV64 instruction stream.
+struct RvBarriers { ds: [RvRvvInst], btgt: [int], rbar: [int], bad: bool }
+
+/// Output of B-type / J-type displacement remapping (`ok == false` triggers clean revert).
+struct RvRemapOut { words: [int], cnt: int, ok: bool }
+
+/// Result of `O(B+E)` Low-ZIR loop and `S28` BigInt/Perceus RC/alias safety analysis.
+struct RvIrSafety { safe: bool, reason: int, loop_hdr: int, loop_body: int, f64_loads: int }
+
+/// Safe list setter returning the original slice on out-of-bounds index.
+rv64_set_i(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
+
+/// Allocates a zero-initialized integer array of length [n].
+rv64_fill_z(n: int) -> [int] = loop i {
+    initial .o: [int] = [];
+    while i < n;
+    o*.push(0);
+}.o;
+
+/// Extracts bitfield `(w >> s) & m`.
+local ub(w: int, s: int, m: int) -> int = bitAnd(shr(w, s), m);
+
+/// Sign-extends unsigned [u] of width [b].
+local sext(u: int, b: int) -> int = if u >= shl(1, b - 1) then u - shl(1, b) else u;
+
+/// Returns `true` iff [op] is one of the 6 RV64I conditional branch opcodes.
+rv64_is_br(op: int) -> bool = op >= RVOP[#beq] && op <= RVOP[#bgeu];
+
+/// Constructs an [RvRvvInst].
+local mk(op: int, rd: int, rs1: int, rs2: int, imm: int) -> RvRvvInst = RvRvvInst(op:, rd:, rs1:, rs2:, imm:);
+
+/// Packs an R-type 32-bit RISC-V word.
+local pack_r(o: int, d: int, f3: int, a: int, b: int, f7: int) -> int = bitOr(
+    bitOr(bitOr(o, shl(d, RV_K[#sh7])), shl(f3, RV_K[#sh12])),
+    bitOr(bitOr(shl(a, RV_K[#sh15]), shl(b, RV_K[#sh20])), shl(f7, RV_K[#sh25])),
+);
+
+/// Packs an I-type 32-bit RISC-V word.
+local pack_i(o: int, d: int, f3: int, a: int, m: int) -> int = bitOr(
+    bitOr(bitOr(o, shl(d, RV_K[#sh7])), shl(f3, RV_K[#sh12])),
+    bitOr(shl(a, RV_K[#sh15]), shl(bitAnd(m, RV_K[#m12]), RV_K[#sh20])),
+);
+
+/// Encodes a B-type branch word or fails closed with `#invalidInst`.
+local enc_b(op: int, a: int, b: int, im: int) -> int | #invalidInst = if im < RV_K[#s13Min]
+    || im > RV_K[#s13Max]
+    || im mod 2 != 0 { #invalidInst } else {
+    u = bitAnd(im, RV_K[#m13]);
+    f3 = if op <= RVOP[#bne] then op - RVOP[#beq] else op - OP[#brBias];
+    lo = bitOr(shl(ub(u, 1, RV_K[#m4]), 1), ub(u, RV_K[#sh11], 1));
+    hi = bitOr(shl(ub(u, RV_K[#sh12], 1), RV_K[#sh6]), ub(u, RV_K[#sh5], RV_K[#m6]));
+    pack_r(RV_OPC[#branch], lo, f3, a, b, hi)
+};
+
+/// Encodes a J-type `jal` word or fails closed with `#invalidInst`.
+local enc_j(d: int, im: int) -> int | #invalidInst = if im < RV_K[#s21Min]
+    || im > RV_K[#s21Max]
+    || im mod 2 != 0 { #invalidInst } else {
+    u = bitAnd(im, RV_K[#m21]);
+    p1 = bitOr(shl(ub(u, RV_K[#sh20], 1), OP[#sh31]), shl(ub(u, 1, RV_K[#m10]), OP[#sh21]));
+    p2 = bitOr(shl(ub(u, RV_K[#sh11], 1), RV_K[#sh20]), shl(ub(u, RV_K[#sh12], RV_K[#m8]), RV_K[#sh12]));
+    bitOr(bitOr(p1, p2), bitOr(shl(d, RV_K[#sh7]), RV_OPC[#jal]))
+};
+
+/// Encodes RVV 1.0 instructions (`vsetvli`, `vle64.v`, `vse64.v`, `vfmacc.vv`, `vfadd.vv`, `vfmul.vv`,
+/// `vfredosum.vs`) or fails closed with `#invalidInst`.
+local enc_rvv(op: int, d: int, a: int, b: int, im: int) -> int | #invalidInst = if op == RVOP[#vsetvli] {
+    if im >= 0 && im <= OP[#vtMax] && b == 0 then pack_i(OP[#opcVec], d, OP[#f3Cfg], a, im) else #invalidInst
+} else if (op == RVOP[#vle64_v] || op == RVOP[#vse64_v]) && b == 0 && im == 0 {
+    pack_r(if op == RVOP[#vle64_v] then OP[#opcVLoad] else OP[#opcVStore], d, OP[#f3Cfg], a, 0, 1)
+} else if im == 0 {
+    match RV_RVV_F6[op] {
+        #notFound -> #invalidInst,
+        f6 -> pack_r(OP[#opcVec], d, OP[#f3Sll], a, b, bitOr(1, shl(f6, 1))),
+    }
+} else { #invalidInst };
+
+/// Encodes non-table RV64I/Zbb immediate, load/store, upper, and jump forms (`#invalidInst` on err).
+local enc_misc(op: int, d: int, a: int, b: int, im: int) -> int | #invalidInst {
+    (s12, u6) = (im >= RV_K[#s12Min] && im <= RV_K[#s12Max], im >= 0 && im <= RV_K[#shamt64Max]);
+    if (op == RVOP[#slli] || op == RVOP[#srli] || op == RVOP[#rori]) && u6 {
+        f3 = if op == RVOP[#slli] then OP[#f3Sll] else OP[#f3Srl];
+        pack_i(RV_OPC[#opImm], d, f3, a, if op == RVOP[#rori] then bitOr(OP[#immRoriHi], im) else im)
+    } else if op == RVOP[#ld] && s12 { pack_i(RV_OPC[#load], d, OP[#f3Ld], a, im) } else if op == RVOP[#sd]
+        && s12 {
+        u = bitAnd(im, RV_K[#m12]);
+        pack_r(RV_OPC[#store], bitAnd(u, RV_K[#m5]), OP[#f3Ld], a, b, ub(u, RV_K[#sh5], RV_K[#m7]))
+    } else if (op == RVOP[#lui] || op == RVOP[#auipc]) && im >= 0 && im <= RV_K[#m20] {
+        bitOr(
+            bitOr(if op == RVOP[#lui] then RV_OPC[#lui] else RV_OPC[#auipc], shl(d, RV_K[#sh7])),
+            shl(im, RV_K[#sh12]),
+        )
+    } else if op == RVOP[#jal] { enc_j(d, im) } else if op == RVOP[#jalr] && s12 {
+        pack_i(RV_OPC[#jalr], d, OP[#f3Add], a, im)
+    } else { #invalidInst }
+}
+
+/// Fail-closed 32-bit encoder for RV64GC + Zba + Zbb (`clz`/`ctz`/`cpop`) + RVV 1.0 (`#invalidInst` on err).
+rv64_enc_checked(op: int, d: int, a: int, b: int, im: int) -> int | #invalidInst = if !(d >= 0
+    && d <= RV_K[#maxReg])
+    || !(a >= 0 && a <= RV_K[#maxReg])
+    || !(b >= 0 && b <= RV_K[#maxReg]) { #invalidInst } else if rv64_is_br(op) {
+    enc_b(op, a, b, im)
+} else if op >= RVOP[#vsetvli] && op <= RVOP[#vfredosum_vs] { enc_rvv(op, d, a, b, im) } else {
+    match RV_R_KEY[op] {
+        #notFound -> match RV_I_F3[op] {
+            #notFound -> match RV_ZBB_U[op] {
+                #notFound -> enc_misc(op, d, a, b, im),
+                zi -> if b == 0 && im == 0 then pack_i(
+                    RV_OPC[#opImm],
+                    d,
+                    OP[#f3Sll],
+                    a,
+                    zi,
+                ) else #invalidInst,
+            },
+            f3 -> if im >= RV_K[#s12Min] && im <= RV_K[#s12Max] then pack_i(
+                RV_OPC[#opImm],
+                d,
+                f3,
+                a,
+                im,
+            ) else #invalidInst,
+        },
+        k -> if im == 0 then pack_r(
+            RV_OPC[#op],
+            d,
+            bitAnd(k, RV_K[#m3]),
+            a,
+            b,
+            shr(k, RV_K[#sh3]),
+        ) else #invalidInst,
+    }
+};
+
+/// Decodes RVV 1.0 words (`opcode` in `{0x07, 0x27, 0x57}`) into [RvRvvInst].
+local dec_rvv(w: int, opc: int, d: int, f3: int, a: int, b: int) -> RvRvvInst {
+    (f6, vm) = (ub(w, OP[#sh26], RV_K[#m6]), ub(w, RV_K[#sh25], 1));
+    if opc == OP[#opcVec] && f3 == OP[#f3Cfg] && ub(w, OP[#sh31], 1) == 0 {
+        mk(RVOP[#vsetvli], d, a, 0, ub(w, RV_K[#sh20], OP[#vtMax]))
+    } else if (opc == OP[#opcVLoad] || opc == OP[#opcVStore]) && f3 == OP[#f3Cfg] && vm == 1 && f6 == 0 {
+        mk(if opc == OP[#opcVLoad] then RVOP[#vle64_v] else RVOP[#vse64_v], d, a, 0, 0)
+    } else if opc == OP[#opcVec] && f3 == OP[#f3Sll] && vm == 1 {
+        match RV_RVV_F6.inv[f6] { #notFound -> mk(OP[#opaque], 0, 0, 0, 0), op -> mk(op, d, a, b, 0) }
+    } else { mk(OP[#opaque], 0, 0, 0, 0) }
+}
+
+/// Decodes a 32-bit RV64GC + Zba + Zbb + RVV 1.0 word into [RvRvvInst] (`op == OP[#opaque]` on unknown).
+rv64_dec_word(w: int) -> RvRvvInst {
+    (opc, d, f3, a) = (
+        bitAnd(w, RV_K[#m7]),
+        ub(w, RV_K[#sh7], RV_K[#m5]),
+        ub(w, RV_K[#sh12], RV_K[#m3]),
+        ub(w, RV_K[#sh15], RV_K[#m5]),
+    );
+    (b, f7, h6, im) = (
+        ub(w, RV_K[#sh20], RV_K[#m5]),
+        ub(w, RV_K[#sh25], RV_K[#m7]),
+        ub(w, OP[#sh26], RV_K[#m6]),
+        ub(w, RV_K[#sh20], RV_K[#m12]),
+    );
+    if opc == RV_OPC[#op] {
+        match RV_R_KEY.inv[bitOr(shl(f7, RV_K[#sh3]), f3)] {
+            #notFound -> mk(OP[#opaque], 0, 0, 0, 0),
+            op -> mk(op, d, a, b, 0),
+        }
+    } else if opc == RV_OPC[#opImm] {
+        match RV_I_F3.inv[f3] {
+            #notFound -> if f3 == OP[#f3Sll] && h6 == 0 {
+                mk(RVOP[#slli], d, a, 0, ub(w, RV_K[#sh20], RV_K[#m6]))
+            } else if f3 == OP[#f3Sll] {
+                match RV_ZBB_U.inv[im] { #notFound -> mk(OP[#opaque], 0, 0, 0, 0), op -> mk(op, d, a, 0, 0) }
+            } else if f3 == OP[#f3Srl] && (h6 == 0 || h6 == OP[#h6Rori]) {
+                mk(if h6 == 0 then RVOP[#srli] else RVOP[#rori], d, a, 0, ub(w, RV_K[#sh20], RV_K[#m6]))
+            } else { mk(OP[#opaque], 0, 0, 0, 0) },
+            op -> mk(op, d, a, 0, sext(im, RV_K[#sh12])),
+        }
+    } else if opc == RV_OPC[#load] && f3 == OP[#f3Ld] {
+        mk(RVOP[#ld], d, a, 0, sext(im, RV_K[#sh12]))
+    } else if opc == RV_OPC[#store] && f3 == OP[#f3Ld] {
+        mk(RVOP[#sd], 0, a, b, sext(bitOr(shl(f7, RV_K[#sh5]), d), RV_K[#sh12]))
+    } else if opc == RV_OPC[#lui] || opc == RV_OPC[#auipc] {
+        mk(if opc == RV_OPC[#lui] then RVOP[#lui] else RVOP[#auipc], d, 0, 0, ub(w, RV_K[#sh12], RV_K[#m20]))
+    } else if opc == RV_OPC[#branch] && (f3 <= 1 || f3 >= OP[#f3Xor]) {
+        b1 = bitOr(shl(ub(w, OP[#sh31], 1), RV_K[#sh12]), shl(ub(w, RV_K[#sh7], 1), RV_K[#sh11]));
+        b2 = bitOr(shl(ub(w, RV_K[#sh25], RV_K[#m6]), RV_K[#sh5]), shl(ub(w, RV_K[#sh8], RV_K[#m4]), 1));
+        mk(if f3 <= 1 then RVOP[#beq] + f3 else OP[#brBias] + f3, 0, a, b, sext(bitOr(b1, b2), 13))
+    } else if opc == RV_OPC[#jal] {
+        j1 = bitOr(shl(ub(w, OP[#sh31], 1), RV_K[#sh20]), shl(ub(w, RV_K[#sh12], RV_K[#m8]), RV_K[#sh12]));
+        j2 = bitOr(shl(ub(w, RV_K[#sh20], 1), RV_K[#sh11]), shl(ub(w, OP[#sh21], RV_K[#m10]), 1));
+        mk(RVOP[#jal], d, 0, 0, sext(bitOr(j1, j2), 21))
+    } else if opc == RV_OPC[#jalr] && f3 == OP[#f3Add] {
+        mk(RVOP[#jalr], d, a, 0, sext(im, RV_K[#sh12]))
+    } else if opc == OP[#opcVec] || opc == OP[#opcVLoad] || opc == OP[#opcVStore] {
+        dec_rvv(w, opc, d, f3, a, b)
+    } else { mk(OP[#opaque], 0, 0, 0, 0) }
+}
+
+/// Safe decoded-instruction array lookup returning an opaque record on out-of-bounds.
+rv64_gi_d(ds: [RvRvvInst], i: int) -> RvRvvInst = ds[i] else #outOfBounds -> mk(OP[#opaque], 0, 0, 0, 0);
+
+/// Returns `true` iff [d] may read GPR [r] (conservatively `true` for opaque ops).
+local reads_r(d: RvRvvInst, r: int) -> bool = r != 0
+    && (d.op < 0
+        || !(d.op == RVOP[#lui] || d.op == RVOP[#auipc] || d.op == RVOP[#jal])
+            && (d.rs1 == r
+                || (RV_R_KEY.contains(d.op) || rv64_is_br(d.op) || d.op == RVOP[#sd]) && d.rs2 == r));
+
+/// Returns `true` iff [d] kills GPR [r] (unconditional write or `ret` on caller-saved scratch).
+local kills_r(d: RvRvvInst, r: int) -> bool {
+    wr = r != 0
+        && d.op >= 0
+        && d.op != RVOP[#sd]
+        && !rv64_is_br(d.op)
+        && !(d.op >= RVOP[#vle64_v] && d.op <= RVOP[#vfredosum_vs])
+        && d.rd == r;
+    ret_s = d.op == RVOP[#jalr]
+        && d.rd == 0
+        && d.rs1 == RV64_GPR[#ra]
+        && d.imm == 0
+        && (r >= 5 && r <= 7 || r >= 12 && r <= 17 || r >= 28 && r <= 31);
+    wr || ret_s
+}
+
+/// Conservative `O(1)`-bounded forward liveness query: returns `true` only when GPR [r] is provably dead.
+rv64_reg_dead(ds: [RvRvvInst], start: int, r: int, split: bool) -> bool = if r == 0 { true } else {
+    loop step {
+        initial idx = start;
+        initial .dead = false;
+        initial .done = false;
+        while !done && step < OP[#scanMax];
+        if idx < 0 || idx >= ds.len {
+            done' = true;
+        } else {
+            d = rv64_gi_d(ds, idx);
+            if reads_r(d, r) {
+                done' = true;
+            } else if kills_r(d, r) {
+                (dead', done') = (true, true);
+            } else if d.op == RVOP[#jal] && d.rd == 0 && d.imm mod 4 == 0 && d.imm != 0 {
+                ti = idx + d.imm div 4;
+                if ti >= 0 && ti < ds.len {
+                    idx' = ti;
+                } else {
+                    done' = true;
+                };
+            } else if split && rv64_is_br(d.op) && d.imm mod 4 == 0 {
+                ti = idx + d.imm div 4;
+                dead' = ti >= 0
+                    && ti < ds.len
+                    && rv64_reg_dead(ds, idx + 1, r, false)
+                    && rv64_reg_dead(ds, ti, r, false);
+                done' = true;
+            } else if rv64_is_br(d.op) || d.op == RVOP[#jal] || d.op == RVOP[#jalr] || d.op < 0 {
+                done' = true;
+            } else {
+                idx' = idx + 1;
+            };
+        };
+    }.dead
+};
+
+/// Single `O(N)` pass decoding [words], counting branch targets in `btgt`, and marking `auipc`/reloc
+/// barriers.
+rv64_build_barriers(words: [int], reloc_offs: [int]) -> RvBarriers {
+    n = words.len;
+    st = loop i {
+        initial .ds: [RvRvvInst] = [];
+        initial .btgt = rv64_fill_z(n);
+        initial .rbar = rv64_fill_z(n);
+        initial .bad = false;
+        while i < n;
+        d = rv64_dec_word(gi(words, i, 0));
+        ds*.push(d);
+        cj = rv64_is_br(d.op) || d.op == RVOP[#jal];
+        if cj && d.imm mod 4 != 0 {
+            bad' = true;
+        };
+        ti = i + d.imm div 4;
+        btgt' = if cj && d.imm mod 4 == 0 && ti >= 0 && ti < n then rv64_set_i(
+            btgt,
+            ti,
+            gi(btgt, ti, 0) + 1,
+        ) else btgt;
+        rbar' = if d.op == RVOP[#auipc] then rv64_set_i(rv64_set_i(rbar, i, 1), i + 1, 1) else rbar;
+    };
+    rb2 = loop k {
+        initial .rb = st.rbar;
+        while k < reloc_offs.len;
+        ri = gi(reloc_offs, k, -1) div 4;
+        rb' = if ri >= 0 && ri < n then rv64_set_i(rb, ri, 1) else rb;
+    }.rb;
+    RvBarriers(ds: st.ds, btgt: st.btgt, rbar: rb2, bad: st.bad)
+}
+
+/// Fail-closed B-type / J-type displacement remapper (`ok == false` if any re-encode returns `#invalidInst`).
+rv64_remap_bj(out: [int], src: [int], o2n: [int], old_n: int) -> RvRemapOut = if out.len == old_n {
+    RvRemapOut(words: out, cnt: 0, ok: true)
+} else {
+    st = loop k {
+        initial .res: [int] = [];
+        initial .cnt = 0;
+        initial .ok = true;
+        while k < out.len && ok;
+        w = gi(out, k, 0);
+        d = rv64_dec_word(w);
+        if rv64_is_br(d.op) || d.op == RVOP[#jal] {
+            ot = gi(src, k, k) + d.imm div 4;
+            nt = if ot < 0 then ot else if ot <= old_n then gi(o2n, ot, out.len) else ot + (out.len - old_n);
+            nd = (nt - k) * 4;
+            match rv64_enc_checked(d.op, d.rd, d.rs1, d.rs2, nd) {
+                #invalidInst -> {
+                    ok' = false;
+                },
+                rw -> {
+                    res*.push(rw);
+                    cnt' = cnt + (if nd != d.imm then 1 else 0);
+                },
+            };
+        } else {
+            res*.push(w);
+        };
+    };
+    RvRemapOut(words: st.res, cnt: st.cnt, ok: st.ok)
+};
+
+/// Returns a failed [RvIrSafety] record with rejection code [r].
+local ir_rej(r: int) -> RvIrSafety = RvIrSafety(
+    safe: false,
+    reason: r,
+    loop_hdr: -1,
+    loop_body: -1,
+    f64_loads: 0,
+);
+
+/// Single `O(B)` pass locating a counted header -> body -> header loop in [fn].
+local find_ir_loop(fn: IrFunc) -> (bool, int, int) {
+    st = loop b {
+        initial .found = false;
+        initial .hdr = -1;
+        initial .body = -1;
+        while b < fn.num_blocks && !found;
+        (bs, bl) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+        if bl > 0 && gi(fn.ops, bs + bl - 1, -1) == IR[#br_if] {
+            bt = gi(fn.a1, bs + bl - 1, -1);
+            if bt >= 0 && bt < fn.num_blocks && bt != b {
+                (tbs, tbl) = (gi(fn.block_start, bt, 0), gi(fn.block_len, bt, 0));
+                if tbl > 0 && gi(fn.ops, tbs + tbl - 1, -1) == IR[#jmp] && gi(fn.a0, tbs + tbl - 1, -1) == b {
+                    (found', hdr', body') = (true, b, bt);
+                };
+            };
+        };
+    };
+    (st.found, st.hdr, st.body)
+}
+
+/// Single `O(E_body)` pass enforcing `S28` Perceus RC, BigInt guard, alias, and FMA invariants on [body].
+local check_ir_body(fn: IrFunc, hdr: int, body: int, floor: bool, small: bool) -> RvIrSafety {
+    (bs, bl) = (gi(fn.block_start, body, 0), gi(fn.block_len, body, 0));
+    sc = loop k {
+        initial .haz = false;
+        initial .imem = false;
+        initial .alias = false;
+        initial .ld = 0;
+        initial .st = 0;
+        initial .b0 = -1;
+        initial .b1 = -1;
+        initial .fm = 0;
+        while k < bl;
+        idx = bs + k;
+        op = gi(fn.ops, idx, -1);
+        if ir_is_call(op) || op == IR[#wipe] || op == IR[#select] {
+            haz' = true;
+        } else if op == IR[#load_i64] || op == IR[#store_i64] {
+            imem' = true;
+        } else if op == IR[#load_f64] {
+            base = gi(fn.a0, idx, -1);
+            (b0', b1', ld') = (if ld == 0 then base else b0, if ld == 1 then base else b1, ld + 1);
+        } else if op == IR[#store_f64] {
+            base = gi(fn.a0, idx, -1);
+            (alias', st') = (alias || base == b0 || base == b1, st + 1);
+        } else if op == IR[#fmul] {
+            fm' = bitOr(fm, 1);
+        } else if op == IR[#fadd] {
+            fm' = bitOr(fm, 2);
+        } else if op == IR[#fma] {
+            fm' = bitOr(fm, 3);
+        };
+    };
+    if sc.haz { ir_rej(IR_SAFE[#s28DropHazard]) } else if sc.imem && !floor && !small {
+        ir_rej(IR_SAFE[#bigintUnguarded])
+    } else if sc.alias { ir_rej(IR_SAFE[#aliasEscape]) } else if sc.ld < 2 || sc.st != 0 || sc.fm != 3 {
+        ir_rej(IR_SAFE[#unsupported])
+    } else { RvIrSafety(safe: true, reason: IR_SAFE[#ok], loop_hdr: hdr, loop_body: body, f64_loads: sc.ld) }
+}
+
+/// `O(B+E)` Low-ZIR loop and `S28` BigInt/Perceus RC & alias/escape safety analyzer.
+rv64_analyze_ir_loop(fn: IrFunc, floor: bool, small: bool) -> RvIrSafety = if fn.cryptosafe {
+    ir_rej(IR_SAFE[#cryptosafe])
+} else {
+    match ir_validate(fn) {
+        (#invalidIr | #cryptoViolation) -> ir_rej(IR_SAFE[#invalidIr]),
+        taint -> {
+            has_sec = loop i {
+                initial .hit = false;
+                while i < taint.len && !hit;
+                hit' = gi(taint, i, 0) != 0 || gi(fn.secret, i, 0) != 0;
+            }.hit;
+            if has_sec { ir_rej(IR_SAFE[#cryptosafe]) } else {
+                (found, hdr, body) = find_ir_loop(fn);
+                if !found then ir_rej(IR_SAFE[#noLoop]) else check_ir_body(fn, hdr, body, floor, small)
+            }
+        },
+    }
+};

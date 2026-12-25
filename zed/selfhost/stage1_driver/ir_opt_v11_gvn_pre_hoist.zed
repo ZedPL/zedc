@@ -1,0 +1,492 @@
+//! Standalone `v11` `O(I + B + E)` Dominator-Tree GVN & Safe PRE hoisting pass (`PortCaps = []`). Runs
+//! Diamond PRE, Loop-Invariant PRE, and Dominator-Scoped GVN + Memory RLE/forwarding. Skips `@cryptosafe`
+//! verbatim, preserves BigInt/RC (`S28`), and reverts fail-closed via `#invalidInst`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, fits_i32, gi, si};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2};
+import ir_cfg_preds.{CfgPreds, build_cfg_preds, cfg_find_multi_latch_loops, cfg_pred_count};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map};
+import stage1_driver.ir_opt_v11_gvn_pre_hoist_helpers.{
+    V11GvnPreStats,
+    v11_gvn_blk_clobbers,
+    v11_gvn_build_blk_loop,
+    v11_gvn_check_ir,
+    v11_gvn_dom_preorder,
+    v11_gvn_expr_key,
+    v11_gvn_is_clobber_op,
+    v11_gvn_is_comm,
+    v11_gvn_is_hoistable_pure,
+    v11_gvn_is_imm_op,
+    v11_gvn_is_pure_gvn,
+    v11_gvn_is_safe_load,
+    v11_gvn_is_store_op,
+    v11_gvn_load_key,
+    v11_gvn_ops_dom_blk,
+    v11_gvn_ops_outside_loop,
+    v11_gvn_pre_inst_key,
+    v11_gvn_pre_stats_add,
+    v11_gvn_pre_stats_zero,
+    v11_gvn_rebuild_ir,
+    v11_gvn_simplify_id,
+};
+
+/// Symbolic constants for GVN/PRE pass limits and alignment checks.
+local PRE_K = { #none -> -1, #loop_rounds -> 2, #word_align_mask -> 7 };
+
+/// Scoped dominator-tree DFS walk state for Phase 3 GVN and memory RLE.
+local struct GvnWalk {
+    vn: Map(Utf8String, int),
+    undo_keys: [Utf8String],
+    scope_tout: [int],
+    scope_mark: [int],
+    scope_blk: [int],
+    scope_gen: [int],
+    sp: int,
+    next_gen: int,
+    dead: [int],
+    alias: [int],
+    swap_comm: [int],
+    gvn_elim: int,
+    ld_elim: int,
+    comm_canon: int,
+}
+
+/// Returns the canonical alias target for vreg [v], or [v] itself if unaliased.
+local resolve_alias(alias: [int], v: int) -> int {
+    a = gi(alias, v, PRE_K[#none]);
+    if a >= 0 then a else v
+}
+
+/// Collects PRE-eligible instruction keys from first diamond arm [b1] dominated by [p].
+local collect_arm1_keys(f: IrFunc, dom: DomTree, vblk: [int], taint: [int], p: int, b1: int) -> Map(
+    Utf8String,
+    int,
+) {
+    (bs, bl) = (gi(f.block_start, b1, 0), gi(f.block_len, b1, 0));
+    init_m: Map(Utf8String, int) = {};
+    loop k {
+        initial .m = init_m;
+        initial .clob = false;
+        while k + 1 < bl;
+        i = bs + k;
+        (op, im) = (gi(f.ops, i, PRE_K[#none]), gi(f.imm, i, 0));
+        if v11_gvn_is_clobber_op(op) {
+            clob' = true;
+        } else {
+            sec = gi(f.secret, i, 0) != 0 || gi(taint, i, 0) != 0;
+            elig = !sec
+                && v11_gvn_ops_dom_blk(f, dom, vblk, i, p)
+                && (v11_gvn_is_hoistable_pure(op, im) || !clob && v11_gvn_is_safe_load(f, taint, i));
+            if elig {
+                key = v11_gvn_pre_inst_key(f, i);
+                if m.get(key) is #notFound {
+                    m' = m.set(key, i);
+                };
+            };
+        };
+    }.m
+}
+
+/// Phase 1: `O(I + B + E)` Diamond PRE hoisting expressions computed on both arms of `br_if` into [p].
+local run_diamond_pre(f: IrFunc, dom: DomTree, vblk: [int], taint: [int], cp: CfgPreds) -> (
+    IrFunc,
+    int,
+    bool,
+) {
+    (n, nb) = (f.ops.len, f.num_blocks);
+    st = loop p {
+        initial .dead = fill_ints(n, 0);
+        initial .alias = fill_ints(n, PRE_K[#none]);
+        initial .hblk = fill_ints(n, PRE_K[#none]);
+        initial .cnt = 0;
+        while p < nb;
+        (ps, pl) = (gi(f.block_start, p, 0), gi(f.block_len, p, 0));
+        ti = ps + pl - 1;
+        if pl > 0 && gi(f.ops, ti, PRE_K[#none]) == IR[#br_if] {
+            (b1, b2) = (gi(f.a1, ti, PRE_K[#none]), gi(f.a2, ti, PRE_K[#none]));
+            arms_ok = b1 >= 0
+                && b2 >= 0
+                && b1 != b2
+                && b1 < nb
+                && b2 < nb
+                && cfg_pred_count(cp, b1) == 1
+                && cfg_pred_count(cp, b2) == 1
+                && ir_dom_dominates(dom, p, b1)
+                && ir_dom_dominates(dom, p, b2);
+            if arms_ok {
+                m1 = collect_arm1_keys(f, dom, vblk, taint, p, b1);
+                (s2, l2) = (gi(f.block_start, b2, 0), gi(f.block_len, b2, 0));
+                upd = loop k {
+                    initial .d = dead;
+                    initial .al = alias;
+                    initial .hb = hblk;
+                    initial .c = cnt;
+                    initial .clob = false;
+                    while k + 1 < l2;
+                    i2 = s2 + k;
+                    (op, im) = (gi(f.ops, i2, PRE_K[#none]), gi(f.imm, i2, 0));
+                    if v11_gvn_is_clobber_op(op) {
+                        clob' = true;
+                    } else {
+                        sec = gi(f.secret, i2, 0) != 0 || gi(taint, i2, 0) != 0;
+                        elig = !sec
+                            && v11_gvn_ops_dom_blk(f, dom, vblk, i2, p)
+                            && (v11_gvn_is_hoistable_pure(op, im)
+                                || !clob && v11_gvn_is_safe_load(f, taint, i2));
+                        if elig {
+                            hit = match m1.get(v11_gvn_pre_inst_key(f, i2)) {
+                                #notFound -> PRE_K[#none],
+                                v -> v,
+                            };
+                            if hit >= 0 && gi(d, hit, 0) == 0 && gi(d, i2, 0) == 0 {
+                                (d', al', hb', c') = (
+                                    si(si(d, hit, 1), i2, 1),
+                                    si(al, i2, hit),
+                                    si(hb, hit, p),
+                                    c + 1,
+                                );
+                            };
+                        };
+                    };
+                };
+                (dead', alias', hblk', cnt') = (upd.d, upd.al, upd.hb, upd.c);
+            };
+        };
+    };
+    if st.cnt == 0 { (f, 0, false) } else {
+        match v11_gvn_rebuild_ir(f, st.dead, st.alias, fill_ints(n, 0), st.hblk) {
+            #invalidInst -> (f, 0, true),
+            cand -> (cand, st.cnt, false),
+        }
+    }
+}
+
+/// Phase 2: single `O(I + B + E)` round of Loop-Invariant PRE hoisting into natural-loop preheaders.
+local run_loop_pre_round(f: IrFunc, dom: DomTree, vblk: [int], taint: [int]) -> (IrFunc, int, bool) {
+    (n, nb) = (f.ops.len, f.num_blocks);
+    lps = cfg_find_multi_latch_loops(f, dom);
+    if lps.len == 0 { (f, 0, false) } else {
+        (blk_clob, _) = v11_gvn_blk_clobbers(f);
+        blk_loop = v11_gvn_build_blk_loop(nb, lps);
+        lp_clob = loop li {
+            initial .lc = fill_ints(lps.len, 0);
+            while li < lps.len;
+            in_lp = lps[li].in_lp;
+            dirty = loop b {
+                initial .h = false;
+                while b < nb && !h;
+                h' = gi(in_lp, b, 0) != 0 && gi(blk_clob, b, 0) != 0;
+            }.h;
+            lc' = if dirty then si(lc, li, 1) else lc;
+        }.lc;
+        st = loop i {
+            initial .dead = fill_ints(n, 0);
+            initial .hblk = fill_ints(n, PRE_K[#none]);
+            initial .cnt = 0;
+            while i < n;
+            b = gi(vblk, i, PRE_K[#none]);
+            li = gi(blk_loop, b, PRE_K[#none]);
+            if li >= 0 {
+                lp = lps[li];
+                (op, im) = (gi(f.ops, i, PRE_K[#none]), gi(f.imm, i, 0));
+                sec = gi(f.secret, i, 0) != 0 || gi(taint, i, 0) != 0;
+                pure_ok = v11_gvn_is_hoistable_pure(op, im);
+                ld_ok = b == lp.hdr && gi(lp_clob, li, 1) == 0 && v11_gvn_is_safe_load(f, taint, i);
+                if !sec && (pure_ok || ld_ok) && v11_gvn_ops_outside_loop(f, dom, vblk, lp.in_lp, i, lp.pre) {
+                    (dead', hblk', cnt') = (si(dead, i, 1), si(hblk, i, lp.pre), cnt + 1);
+                };
+            };
+        };
+        if st.cnt == 0 { (f, 0, false) } else {
+            match v11_gvn_rebuild_ir(f, st.dead, fill_ints(n, PRE_K[#none]), fill_ints(n, 0), st.hblk) {
+                #invalidInst -> (f, 0, true),
+                cand -> (cand, st.cnt, false),
+            }
+        }
+    }
+}
+
+/// Pops dominator scopes whose `tout < cur_tin`, undoing their inserted value-number keys in `O(1)`
+/// amortized.
+local pop_gvn_scopes(st: GvnWalk, cur_tin: int) -> GvnWalk {
+    res = loop {
+        initial .vn = st.vn;
+        initial .uk = st.undo_keys;
+        initial .sp = st.sp;
+        while sp > 0 && gi(st.scope_tout, sp - 1, 0) < cur_tin;
+        mark = gi(st.scope_mark, sp - 1, 0);
+        vn2 = loop k {
+            initial .m = vn;
+            while mark + k < uk.len;
+            m' = m.set(uk[mark + k], PRE_K[#none]);
+        }.m;
+        (vn', uk', sp') = (vn2, uk.slice(0, mark), sp - 1);
+    };
+    st with { vn = res.vn, undo_keys = res.uk, sp = res.sp }
+}
+
+/// Returns `true` iff every predecessor of merge block [b] is a clean single-pred child of [idom_b].
+local preds_clean_from_idom(cp: CfgPreds, blk_clob: [int], b: int, idom_b: int) -> bool {
+    (pst, pen) = (gi(cp.off, b, 0), gi(cp.off, b + 1, 0));
+    idom_b >= 0
+        && pen > pst
+        && loop k {
+            initial .ok = true;
+            while pst + k < pen && ok;
+            p = gi(cp.preds, pst + k, PRE_K[#none]);
+            p_st = gi(cp.off, p, 0);
+            ok' = p >= 0
+                && gi(blk_clob, p, 1) == 0
+                && (p == idom_b || cfg_pred_count(cp, p) == 1 && gi(cp.preds, p_st, PRE_K[#none]) == idom_b);
+        }.ok
+}
+
+/// Handles one pure GVN instruction [i] in block starting at [bs] for Phase 3.
+local step_gvn_pure(st: GvnWalk, f: IrFunc, bs: int, i: int, op: int, ty: int, im: int) -> GvnWalk {
+    (r0, r1, r2) = (gi(f.a0, i, 0), gi(f.a1, i, 0), gi(f.a2, i, 0));
+    u0 = if ir_uses_a0(op) then resolve_alias(st.alias, r0) else 0;
+    u1 = if ir_uses_a1(op) then resolve_alias(st.alias, r1) else 0;
+    u2 = if ir_uses_a2(op) { resolve_alias(st.alias, r2) } else if op == IR[#cmp] || op == IR[#fcmp] {
+        r2
+    } else { 0 };
+    simp = v11_gvn_simplify_id(f, st.vn, op, im, u0, u1, u2);
+    if simp >= 0 && simp < i && gi(f.types, simp, PRE_K[#none]) == ty {
+        st with { dead = si(st.dead, i, 1), alias = si(st.alias, i, simp), gvn_elim = st.gvn_elim + 1 }
+    } else {
+        sw = v11_gvn_is_comm(op, r2) && u0 > u1;
+        (n0, n1) = if sw then (u1, u0) else (u0, u1);
+        im_k = if v11_gvn_is_imm_op(op) then im else 0;
+        key = v11_gvn_expr_key(op, ty, n0, n1, u2, im_k);
+        hit = match st.vn.get(key) { #notFound -> PRE_K[#none], v -> v };
+        is_cmp = op == IR[#cmp] || op == IR[#fcmp];
+        if hit >= 0 && hit < i && (!is_cmp || hit >= bs) {
+            st with {
+                dead = si(st.dead, i, 1),
+                alias = si(st.alias, i, hit),
+                gvn_elim = st.gvn_elim + 1,
+                comm_canon = st.comm_canon + (if sw then 1 else 0),
+            }
+        } else {
+            put = hit < 0 || is_cmp && hit < bs;
+            st with {
+                vn = if put then st.vn.set(key, i) else st.vn,
+                undo_keys = if put then st.undo_keys.push(key) else st.undo_keys,
+                swap_comm = if sw then si(st.swap_comm, i, 1) else st.swap_comm,
+                comm_canon = st.comm_canon + (if sw then 1 else 0),
+            }
+        }
+    }
+}
+
+/// Handles one load, store, or clobber instruction [i] in Phase 3, returning updated `(st, gen)`.
+local step_gvn_mem(
+    st: GvnWalk,
+    f: IrFunc,
+    taint: [int],
+    i: int,
+    op: int,
+    ty: int,
+    im: int,
+    is_sec: bool,
+    gen: int,
+) -> (GvnWalk, int) {
+    if v11_gvn_is_safe_load(f, taint, i) {
+        u0 = resolve_alias(st.alias, gi(f.a0, i, PRE_K[#none]));
+        lkey = v11_gvn_load_key(op, ty, u0, im, gen);
+        hit = match st.vn.get(lkey) { #notFound -> PRE_K[#none], v -> v };
+        if hit >= 0 && hit < i && gi(f.types, hit, PRE_K[#none]) == ty {
+            (
+                st with { dead = si(st.dead, i, 1), alias = si(st.alias, i, hit), ld_elim = st.ld_elim + 1 },
+                gen,
+            )
+        } else { (st with { vn = st.vn.set(lkey, i), undo_keys = st.undo_keys.push(lkey) }, gen) }
+    } else if v11_gvn_is_store_op(op) {
+        ng = st.next_gen;
+        sb = st with { next_gen = ng + 1 };
+        (u0, u1) = (
+            resolve_alias(sb.alias, gi(f.a0, i, PRE_K[#none])),
+            resolve_alias(sb.alias, gi(f.a1, i, PRE_K[#none])),
+        );
+        (lop, lty) = if op == IR[#store_f64] then (IR[#load_f64], TY[#f64]) else (IR[#load_i64], TY[#i64]);
+        fwd = !is_sec
+            && u0 >= 0
+            && u1 >= 0
+            && im >= 0
+            && bitAnd(im, PRE_K[#word_align_mask]) == 0
+            && fits_i32(im)
+            && gi(f.types, u1, PRE_K[#none]) == lty
+            && gi(f.secret, u1, 0) == 0
+            && gi(taint, u1, 0) == 0;
+        if fwd {
+            lkey = v11_gvn_load_key(lop, lty, u0, im, ng);
+            (sb with { vn = sb.vn.set(lkey, u1), undo_keys = sb.undo_keys.push(lkey) }, ng)
+        } else { (sb, ng) }
+    } else if v11_gvn_is_clobber_op(op) { (st with { next_gen = st.next_gen + 1 }, st.next_gen) } else {
+        (st, gen)
+    }
+}
+
+/// Processes all instructions in block [blk] for scoped pure GVN, load RLE, and store-to-load forwarding.
+local process_gvn_block(st0: GvnWalk, f: IrFunc, taint: [int], blk: int, gen0: int) -> (GvnWalk, int) {
+    (bs, bl) = (gi(f.block_start, blk, 0), gi(f.block_len, blk, 0));
+    res = loop k {
+        initial .st = st0;
+        initial .gen = gen0;
+        while k < bl;
+        i = bs + k;
+        (op, ty, im) = (gi(f.ops, i, PRE_K[#none]), gi(f.types, i, 0), gi(f.imm, i, 0));
+        is_sec = gi(f.secret, i, 0) != 0 || gi(taint, i, 0) != 0;
+        if !is_sec && v11_gvn_is_pure_gvn(op, im) {
+            st' = step_gvn_pure(st, f, bs, i, op, ty, im);
+        } else {
+            (st', gen') = step_gvn_mem(st, f, taint, i, op, ty, im, is_sec, gen);
+        };
+    };
+    (res.st, res.gen)
+}
+
+/// Phase 3: `O(I + B + E)` dominator-tree scoped GVN, load RLE, and store-to-load forwarding.
+local run_dom_gvn(f: IrFunc, dom: DomTree, taint: [int], cp: CfgPreds) -> (IrFunc, int, int, int, bool) {
+    (n, nb) = (f.ops.len, f.num_blocks);
+    order = v11_gvn_dom_preorder(nb, dom);
+    (blk_clob, fn_has_clob) = v11_gvn_blk_clobbers(f);
+    init_vn: Map(Utf8String, int) = {};
+    init_uk: [Utf8String] = [];
+    st0 = GvnWalk(
+        vn: init_vn,
+        undo_keys: init_uk,
+        scope_tout: fill_ints(nb, 0),
+        scope_mark: fill_ints(nb, 0),
+        scope_blk: fill_ints(nb, PRE_K[#none]),
+        scope_gen: fill_ints(nb, 0),
+        sp: 0,
+        next_gen: 1,
+        dead: fill_ints(n, 0),
+        alias: fill_ints(n, PRE_K[#none]),
+        swap_comm: fill_ints(n, 0),
+        gvn_elim: 0,
+        ld_elim: 0,
+        comm_canon: 0,
+    );
+    fin = loop idx {
+        initial .st = st0;
+        while idx < nb;
+        b = gi(order, idx, PRE_K[#none]);
+        if b >= 0 {
+            (btin, btout) = (gi(dom.tin, b, 1), gi(dom.tout, b, 1));
+            s1 = pop_gvn_scopes(st, btin);
+            p_blk = if s1.sp > 0 then gi(s1.scope_blk, s1.sp - 1, PRE_K[#none]) else PRE_K[#none];
+            p_gen = if s1.sp > 0 then gi(s1.scope_gen, s1.sp - 1, 0) else 0;
+            inherit = b == 0
+                || cfg_pred_count(cp, b) == 1
+                || !fn_has_clob
+                || preds_clean_from_idom(cp, blk_clob, b, p_blk);
+            (s2, gen0) = if inherit then (s1, p_gen) else (
+                s1 with { next_gen = s1.next_gen + 1 },
+                s1.next_gen,
+            );
+            mark = s2.undo_keys.len;
+            (s3, gen_out) = process_gvn_block(s2, f, taint, b, gen0);
+            sp0 = s3.sp;
+            st' = s3 with {
+                scope_tout = si(s3.scope_tout, sp0, btout),
+                scope_mark = si(s3.scope_mark, sp0, mark),
+                scope_blk = si(s3.scope_blk, sp0, b),
+                scope_gen = si(s3.scope_gen, sp0, gen_out),
+                sp = sp0 + 1,
+            };
+        };
+    }.st;
+    if fin.gvn_elim == 0 && fin.ld_elim == 0 && fin.comm_canon == 0 { (f, 0, 0, 0, false) } else {
+        match v11_gvn_rebuild_ir(f, fin.dead, fin.alias, fin.swap_comm, fill_ints(n, PRE_K[#none])) {
+            #invalidInst -> (f, 0, 0, 0, true),
+            cand -> (cand, fin.gvn_elim, fin.ld_elim, fin.comm_canon, false),
+        }
+    }
+}
+
+/// Executes Phase 2 loop-invariant PRE rounds and Phase 3 dominator GVN over [f1].
+local run_loop_and_gvn(f1: IrFunc, rev1: bool) -> (IrFunc, int, int, int, int, bool) {
+    lp = loop rd {
+        initial .cur = f1;
+        initial .tot = 0;
+        initial .rev = rev1;
+        initial .go = true;
+        while rd < PRE_K[#loop_rounds] && go;
+        (nxt, c, rv) = match v11_gvn_check_ir(cur) {
+            #invalidInst -> (cur, 0, true),
+            tc -> match ir_build_dom_tree(cur) {
+                #invalidIr -> (cur, 0, true),
+                dc -> match ir_build_block_map(cur) {
+                    #invalidIr -> (cur, 0, true),
+                    vc -> run_loop_pre_round(cur, dc, vc, tc),
+                },
+            },
+        };
+        (cur', tot', rev', go') = (nxt, tot + c, rev || rv, c > 0);
+    };
+    (f3, ge, le, cc, rev3) = match v11_gvn_check_ir(lp.cur) {
+        #invalidInst -> (lp.cur, 0, 0, 0, true),
+        tg -> match ir_build_dom_tree(lp.cur) {
+            #invalidIr -> (lp.cur, 0, 0, 0, true),
+            dg -> run_dom_gvn(lp.cur, dg, tg, build_cfg_preds(lp.cur)),
+        },
+    };
+    (f3, lp.tot, ge, le, cc, lp.rev || rev3)
+}
+
+/// Runs the standalone `O(I + B + E)` Dominator-Tree GVN & PRE hoisting pass on a single [irf].
+///
+/// Skips `@cryptosafe` functions verbatim and reverts cleanly (`fns_reverted_validate = 1`) on any
+/// `#invalidInst` or `ir_validate` failure.
+optimize_v11_gvn_pre_hoist_fn(irf: IrFunc) -> (IrFunc, V11GvnPreStats) {
+    z = v11_gvn_pre_stats_zero();
+    if irf.cryptosafe { (irf, z with { fns_skipped_cryptosafe = 1 }) } else {
+        match v11_gvn_check_ir(irf) {
+            #invalidInst -> (irf, z with { fns_reverted_validate = 1 }),
+            t0 -> match ir_build_dom_tree(irf) {
+                #invalidIr -> (irf, z with { fns_reverted_validate = 1 }),
+                dom0 -> match ir_build_block_map(irf) {
+                    #invalidIr -> (irf, z with { fns_reverted_validate = 1 }),
+                    vb0 -> {
+                        (f1, dp, rev1) = run_diamond_pre(irf, dom0, vb0, t0, build_cfg_preds(irf));
+                        (f3, lpc, ge, le, cc, any_rev) = run_loop_and_gvn(f1, rev1);
+                        changed = dp > 0 || lpc > 0 || ge > 0 || le > 0 || cc > 0;
+                        if !changed {
+                            (irf, z with { fns_reverted_validate = if any_rev then 1 else 0 })
+                        } else if v11_gvn_check_ir(f3) is [int] {
+                            (
+                                f3,
+                                V11GvnPreStats(
+                                    gvn_ops_eliminated: ge,
+                                    loads_eliminated: le,
+                                    diamond_pre_hoisted: dp,
+                                    loop_pre_hoisted: lpc,
+                                    comm_canonicalized: cc,
+                                    fns_optimized: 1,
+                                    fns_skipped_cryptosafe: 0,
+                                    fns_reverted_validate: if any_rev then 1 else 0,
+                                ),
+                            )
+                        } else { (irf, z with { fns_reverted_validate = 1 }) }
+                    },
+                },
+            },
+        }
+    }
+}
+
+/// Runs [optimize_v11_gvn_pre_hoist_fn] across every Low-ZIR function in [irs], aggregating telemetry.
+optimize_v11_gvn_pre_hoist_ws(irs: [IrFunc]) -> ([IrFunc], V11GvnPreStats) {
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = v11_gvn_pre_stats_zero();
+        while i < irs.len;
+        (f_opt, st) = optimize_v11_gvn_pre_hoist_fn(irs[i]);
+        (out', tot') = (out.push(f_opt), v11_gvn_pre_stats_add(tot, st));
+    };
+    (res.out, res.tot)
+}

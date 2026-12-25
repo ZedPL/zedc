@@ -1,0 +1,489 @@
+//! RED-THEN-GREEN native test suite for `rv64_v11_rvv_zba_zbb.zed` and `rv64_v11_rvv_zba_zbb_helpers.zed`
+//! (`PortCaps = []`, `main() -> int`).
+//!
+//! Covers:
+//! 1. Positive `Zba` (`sh1add`/`sh2add`/`sh3add`) and feature/liveness negative controls.
+//! 2. Positive `Zbb` (`andn`/`orn`, 2/3-insn `min`/`max`/`minu`/`maxu`, `rori`/`rol`/`ror`, 5/6/7-insn
+//!    `clz`/`cpop`/`ctz`, plus `IrFunc` `lzcnt`/`tzcnt`/`popcnt` lowering).
+//! 3. Positive strip-mined RVV 1.0 `vsetvli` + `vle64.v` + `vfmacc.vv` + `vfredosum.vs` + `sh3add` lowering
+//!    (fast-math & strict IEEE) with `ir_validate` verification.
+//! 4. Exact B/J branch-target & `Rv64UnitImage` relocation remapping.
+//! 5. Adversarial negative controls: `@cryptosafe`, `#secret` taint, aliasing/escaping stores, unguarded
+//!    BigInt `i64` flat-array loads, `S28` drop/select hazards, and `#invalidInst` revert.
+
+PortCaps = [];
+
+import riscv64_full.elf64_rv64_relocs.{
+    Rv64Reloc,
+    Rv64UnitImage,
+    gi,
+    rv64_reloc_call_plt,
+    rv64_reloc_pcrel_hi20,
+    rv64_reloc_pcrel_lo12_i,
+};
+import riscv64_full.inst.{RVOP};
+import riscv64_full.isa_tiers.{RV64_GPR, feat_zba, feat_zbb, tier_rv64gc, tier_rv64gc_zba_zbb, tier_rv64gcv};
+import riscv64_full.rv64_v11_rvv_zba_zbb.{
+    rv64_v11_emit_rvv_dot_loop,
+    rv64_v11_lower_ir_rvv_zba_zbb,
+    rv64_v11_lower_ir_zbb_bitcnt,
+    rv64_v11_opt_unit,
+    rv64_v11_opt_words,
+    rv64_v11_rvv_bytes_to_words,
+    rv64_v11_rvv_stats_zero,
+    rv64_v11_rvv_words_to_bytes,
+};
+import riscv64_full.rv64_v11_rvv_zba_zbb_helpers.{IR_SAFE, OP, rv64_dec_word, rv64_enc_checked, rv64_fill_z};
+import x64_full.ir.{IR, IrFunc, TY};
+import x64_full.ir_validate.{ir_validate};
+
+/// Unwraps a checked encoding for test fixtures (returns `-1` only on unexpected fixture error).
+local enc_u(op: int, rd: int, r1: int, r2: int, imm: int) -> int = match rv64_enc_checked(
+    op,
+    rd,
+    r1,
+    r2,
+    imm,
+) {
+    #invalidInst -> -1,
+    w -> w,
+};
+
+/// Returns `true` iff `rv64_enc_checked` fails closed with `#invalidInst`.
+local enc_is_invalid(op: int, rd: int, r1: int, r2: int, imm: int) -> bool = match rv64_enc_checked(
+    op,
+    rd,
+    r1,
+    r2,
+    imm,
+) {
+    #invalidInst -> true,
+    _ -> false,
+};
+
+/// Returns `true` iff two integer slices have identical length and elements.
+local eq_i(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        ok' = gi(a, i, -1) == gi(b, i, -2);
+    }.ok;
+
+/// Encodes an R-type test instruction.
+local w_r(op: int, rd: int, r1: int, r2: int) -> int = enc_u(op, rd, r1, r2, 0);
+
+/// Encodes an I-type test instruction.
+local w_i(op: int, rd: int, r1: int, imm: int) -> int = enc_u(op, rd, r1, 0, imm);
+
+/// Encodes a B-type branch test instruction.
+local w_b(op: int, r1: int, r2: int, imm: int) -> int = enc_u(op, 0, r1, r2, imm);
+
+/// Encodes a J-type `jal` test instruction.
+local w_j(rd: int, imm: int) -> int = enc_u(RVOP[#jal], rd, 0, 0, imm);
+
+/// Encodes `ret` (`jalr x0, ra, 0`).
+local w_ret() -> int = enc_u(RVOP[#jalr], 0, RV64_GPR[#ra], 0, 0);
+
+/// Verifies every word in [ws] decodes cleanly and round-trips through `rv64_enc_checked`.
+local all_rt(ws: [int]) -> bool = loop i {
+    initial .ok = true;
+    while i < ws.len && ok;
+    w = gi(ws, i, -1);
+    d = rv64_dec_word(w);
+    ok' = w >= 0
+        && d.op >= 0
+        && match rv64_enc_checked(d.op, d.rd, d.rs1, d.rs2, d.imm) { #invalidInst -> false, rw -> rw == w };
+}.ok;
+
+/// Verifies that `rv64_v11_opt_words` leaves [ws] completely unchanged with zero rewrites.
+local unch(ws: [int], feats: int, cs: bool) -> bool {
+    r = rv64_v11_opt_words(ws, [], feats, cs);
+    s = r.stats;
+    eq_i(r.words, ws)
+        && s.saved_words == 0
+        && s.zba_fused == 0
+        && s.zbb_logic_fused == 0
+        && s.zbb_minmax_fused == 0
+        && s.zbb_rot_fused == 0
+        && s.zbb_bitcnt_fused == 0
+        && s.skipped_cryptosafe == cs
+}
+
+/// Builds a valid 4-block counted `f64` dot-product `IrFunc` (with optional adversarial mutations).
+local mk_dot_ir(cs: bool, sec: bool, mode: int) -> IrFunc {
+    // mode: 0 = clean dot, 1 = unguarded i64 load (BigInt), 2 = aliasing f64 store, 3 = S28 call/drop
+    n_ops = if mode == 0 then 18 else 19;
+    b2_len = if mode == 0 then 8 else 9;
+    ops = [
+        // Block 0 (entry, idx 0..4): a, b, n, zero_f64, jmp hdr
+        IR[#param],
+        IR[#param],
+        IR[#param],
+        IR[#const_f64],
+        IR[#jmp],
+        // Block 1 (hdr, idx 5..8): iv, acc, cmp iv < n, br_if body/exit
+        IR[#block_param],
+        IR[#block_param],
+        IR[#cmp],
+        IR[#br_if],
+        // Block 2 (body, idx 9..16 or 17): shl, add a, add b, ld a, ld b, fmul, fadd, [extra], jmp hdr
+        IR[#const_i64],
+        IR[#add],
+        IR[#load_f64],
+        IR[#load_f64],
+        IR[#fmul],
+        IR[#fadd],
+        IR[#const_i64],
+    ];
+    ops2 = if mode == 1 { ops.push(IR[#load_i64]).push(IR[#jmp]).push(IR[#ret]) } else if mode == 2 {
+        ops.push(IR[#store_f64]).push(IR[#jmp]).push(IR[#ret])
+    } else if mode == 3 { ops.push(IR[#call]).push(IR[#jmp]).push(IR[#ret]) } else {
+        ops.push(IR[#jmp]).push(IR[#ret])
+    };
+    types = [
+        TY[#i64],
+        TY[#i64],
+        TY[#i64],
+        TY[#f64],
+        TY[#i64],
+        TY[#i64],
+        TY[#f64],
+        TY[#i64],
+        TY[#i64],
+        TY[#i64],
+        TY[#i64],
+        TY[#f64],
+        TY[#f64],
+        TY[#f64],
+        TY[#f64],
+        TY[#i64],
+    ];
+    types2 = if mode == 0 { types.push(TY[#i64]).push(TY[#f64]) } else {
+        types.push(TY[#i64]).push(TY[#i64]).push(TY[#f64])
+    };
+    a0 = [0, 1, 2, 0, 1, 0, 1, 5, 7, 0, 5, 0, 1, 11, 12, 0];
+    a0_2 = if mode == 1 { a0.push(0).push(1).push(6) } else if mode == 2 {
+        a0.push(0).push(1).push(6)
+    } else if mode == 3 { a0.push(0).push(1).push(6) } else { a0.push(1).push(6) };
+    a1 = [0, 0, 0, 0, 0, 0, 0, 2, 2, 0, 9, 0, 0, 12, 6, 0];
+    a1_2 = if mode == 1 { a1.push(0).push(2).push(0) } else if mode == 2 {
+        a1.push(14).push(2).push(0)
+    } else if mode == 3 { a1.push(0).push(2).push(0) } else { a1.push(2).push(0) };
+    a2 = [0, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0];
+    a2_2 = if mode == 0 { a2.push(2).push(0) } else { a2.push(0).push(2).push(0) };
+    imm = [0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0, 0, 0];
+    imm2 = if mode == 0 { imm.push(0).push(0) } else { imm.push(0).push(0).push(0) };
+    secs0 = rv64_fill_z(n_ops);
+    secs = if sec then (secs0.set(0, 1) else #outOfBounds -> secs0) else secs0;
+    IrFunc(
+        cryptosafe: cs,
+        host_features: tier_rv64gcv(),
+        num_blocks: 4,
+        block_start: [0, 5, 9, 9 + b2_len],
+        block_len: [5, 4, b2_len, 1],
+        ops: ops2,
+        types: types2,
+        a0: a0_2,
+        a1: a1_2,
+        a2: a2_2,
+        imm: imm2,
+        secret: secs,
+        call_args: [],
+        phi_dsts: [5, 6, 5, 6],
+        phi_srcs: [0, 3, 10, 14],
+    )
+}
+
+/// Tests positive `Zba` (`sh1add`/`sh2add`/`sh3add`) and feature/liveness negative controls.
+local test_zba() -> int {
+    (t0, a0, a1, a2) = (RV64_GPR[#t0], RV64_GPR[#a0], RV64_GPR[#a1], RV64_GPR[#a2]);
+    f_all = tier_rv64gc_zba_zbb();
+    f_gc = tier_rv64gc();
+    f_zbb = bitOr(f_gc, feat_zbb());
+
+    s3 = [w_i(RVOP[#slli], t0, a2, 3), w_r(RVOP[#add], a0, a1, t0), w_ret()];
+    s2 = [w_i(RVOP[#slli], t0, a2, 2), w_r(RVOP[#add], a0, t0, a1), w_ret()];
+    s1 = [w_i(RVOP[#slli], t0, a2, 1), w_r(RVOP[#add], t0, a1, t0), w_ret()];
+    (r3, r2, r1) = (
+        rv64_v11_opt_words(s3, [], f_all, false),
+        rv64_v11_opt_words(s2, [], f_all, false),
+        rv64_v11_opt_words(s1, [], f_all, false),
+    );
+    pos_ok = r3.stats.zba_fused == 1
+        && eq_i(r3.words, [w_r(RVOP[#sh3add], a0, a2, a1), w_ret()])
+        && r2.stats.zba_fused == 1
+        && eq_i(r2.words, [w_r(RVOP[#sh2add], a0, a2, a1), w_ret()])
+        && r1.stats.zba_fused == 1
+        && eq_i(r1.words, [w_r(RVOP[#sh1add], t0, a2, a1), w_ret()])
+        && all_rt(r3.words)
+        && all_rt(r2.words)
+        && all_rt(r1.words);
+
+    s_live = [w_i(RVOP[#slli], t0, a2, 3), w_r(RVOP[#add], a0, a1, t0), w_r(RVOP[#add], a0, a0, t0), w_ret()];
+    s_dup = [w_i(RVOP[#slli], t0, a2, 3), w_r(RVOP[#add], a0, t0, t0), w_ret()];
+    neg_ok = unch(s3, f_gc, false)
+        && unch(s3, f_zbb, false)
+        && unch(s_live, f_all, false)
+        && unch(s_dup, f_all, false);
+    if !pos_ok { 10 } else if !neg_ok { 11 } else { 0 }
+}
+
+/// Tests `Zbb` `andn`/`orn`, branchless `min`/`max`/`maxu`, `rori`/`rol`/`ror`, and `clz`/`ctz`/`cpop`.
+local test_zbb_bitmanip() -> int {
+    (t0, t1, t2, a0, a1, a2) = (
+        RV64_GPR[#t0],
+        RV64_GPR[#t1],
+        RV64_GPR[#t2],
+        RV64_GPR[#a0],
+        RV64_GPR[#a1],
+        RV64_GPR[#a2],
+    );
+    f_all = tier_rv64gc_zba_zbb();
+    f_zba = bitOr(tier_rv64gc(), feat_zba());
+
+    p_andn = [w_i(RVOP[#xori], t0, a2, -1), w_r(RVOP[#and], a0, a1, t0), w_ret()];
+    p_min = [w_b(RVOP[#blt], a0, a1, 8), w_i(RVOP[#addi], a0, a1, 0), w_ret()];
+    p_maxu = [w_i(RVOP[#addi], a0, a1, 0), w_b(RVOP[#bgeu], a1, a2, 8), w_i(RVOP[#addi], a0, a2, 0), w_ret()];
+    p_rori = [
+        w_i(RVOP[#slli], t0, a1, 13),
+        w_i(RVOP[#srli], t1, a1, 51),
+        w_r(RVOP[#or], a0, t0, t1),
+        w_ret(),
+    ];
+    p_ror = [
+        w_r(RVOP[#sub], t2, 0, a2),
+        w_r(RVOP[#srl], t0, a1, a2),
+        w_r(RVOP[#sll], t1, a1, t2),
+        w_r(RVOP[#or], a0, t0, t1),
+        w_ret(),
+    ];
+    p_clz = [
+        w_i(RVOP[#addi], a0, 0, 64),
+        w_b(RVOP[#beq], t0, 0, 16),
+        w_i(RVOP[#addi], a0, a0, -1),
+        w_i(RVOP[#srli], t0, t0, 1),
+        w_b(RVOP[#bne], t0, 0, -8),
+        w_ret(),
+    ];
+    p_cpop = [
+        w_i(RVOP[#addi], a0, 0, 0),
+        w_b(RVOP[#beq], t0, 0, 20),
+        w_i(RVOP[#addi], t1, t0, -1),
+        w_r(RVOP[#and], t0, t0, t1),
+        w_i(RVOP[#addi], a0, a0, 1),
+        w_b(RVOP[#bne], t0, 0, -12),
+        w_ret(),
+    ];
+    p_ctz = [
+        w_i(RVOP[#addi], a0, 0, 64),
+        w_b(RVOP[#beq], t0, 0, 24),
+        w_i(RVOP[#addi], a0, 0, -1),
+        w_i(RVOP[#addi], a0, a0, 1),
+        w_i(RVOP[#andi], t1, t0, 1),
+        w_i(RVOP[#srli], t0, t0, 1),
+        w_b(RVOP[#beq], t1, 0, -12),
+        w_ret(),
+    ];
+    (ra, rmin, rmaxu) = (
+        rv64_v11_opt_words(p_andn, [], f_all, false),
+        rv64_v11_opt_words(p_min, [], f_all, false),
+        rv64_v11_opt_words(p_maxu, [], f_all, false),
+    );
+    (rri, rrr, rclz, rcpop, rctz) = (
+        rv64_v11_opt_words(p_rori, [], f_all, false),
+        rv64_v11_opt_words(p_ror, [], f_all, false),
+        rv64_v11_opt_words(p_clz, [], f_all, false),
+        rv64_v11_opt_words(p_cpop, [], f_all, false),
+        rv64_v11_opt_words(p_ctz, [], f_all, false),
+    );
+    ok1 = ra.stats.zbb_logic_fused == 1
+        && eq_i(ra.words, [w_r(RVOP[#andn], a0, a1, a2), w_ret()])
+        && rmin.stats.zbb_minmax_fused == 1
+        && eq_i(rmin.words, [w_r(RVOP[#min], a0, a0, a1), w_ret()])
+        && rmaxu.stats.zbb_minmax_fused == 1
+        && eq_i(rmaxu.words, [w_r(RVOP[#maxu], a0, a1, a2), w_ret()])
+        && rri.stats.zbb_rot_fused == 1
+        && eq_i(rri.words, [w_i(RVOP[#rori], a0, a1, 51), w_ret()])
+        && rrr.stats.zbb_rot_fused == 1
+        && eq_i(rrr.words, [w_r(RVOP[#ror], a0, a1, a2), w_ret()]);
+    ok2 = rclz.stats.zbb_bitcnt_fused == 1
+        && eq_i(rclz.words, [w_i(RVOP[#clz], a0, t0, 0), w_ret()])
+        && rcpop.stats.zbb_bitcnt_fused == 1
+        && eq_i(rcpop.words, [w_i(RVOP[#cpop], a0, t0, 0), w_ret()])
+        && rctz.stats.zbb_bitcnt_fused == 1
+        && eq_i(rctz.words, [w_i(RVOP[#ctz], a0, t0, 0), w_ret()])
+        && all_rt(rclz.words)
+        && all_rt(rcpop.words)
+        && all_rt(rctz.words)
+        && unch(p_clz, f_zba, false)
+        && unch(p_cpop, f_zba, false)
+        && unch(p_ctz, f_zba, false);
+    if !ok1 { 20 } else if !ok2 { 21 } else { 0 }
+}
+
+/// Tests strip-mined RVV `vsetvli` + `vle64.v` + `vfmacc.vv` + `sh3add` lowering and `IrFunc` `clz/ctz/cpop`.
+local test_rvv_and_ir_lowering() -> int {
+    f_gcv = tier_rv64gcv();
+    clean_ir = mk_dot_ir(false, false, 0);
+    r_fast = rv64_v11_lower_ir_rvv_zba_zbb(clean_ir, f_gcv, false, false, false);
+    r_strict = rv64_v11_lower_ir_rvv_zba_zbb(clean_ir, f_gcv, true, false, false);
+    ok_fast = r_fast.lowered
+        && r_fast.reject_code == IR_SAFE[#ok]
+        && r_fast.stats.rvv_loops_lowered == 1
+        && ir_validate(r_fast.ir) is [int]
+        && all_rt(r_fast.rvv_words)
+        && rv64_dec_word(gi(r_fast.rvv_words, 1, 0)).op == RVOP[#vsetvli]
+        && rv64_dec_word(gi(r_fast.rvv_words, 2, 0)).op == RVOP[#vle64_v]
+        && rv64_dec_word(gi(r_fast.rvv_words, 4, 0)).op == RVOP[#vfmacc_vv]
+        && rv64_dec_word(gi(r_fast.rvv_words, 5, 0)).op == RVOP[#sh3add]
+        && rv64_dec_word(gi(r_fast.rvv_words, 10, 0)).op == RVOP[#vfredosum_vs];
+    ok_strict = r_strict.lowered
+        && r_strict.reject_code == IR_SAFE[#ok]
+        && ir_validate(r_strict.ir) is [int]
+        && all_rt(r_strict.rvv_words)
+        && rv64_dec_word(gi(r_strict.rvv_words, 4, 0)).op == RVOP[#vfmul_vv]
+        && rv64_dec_word(gi(r_strict.rvv_words, 5, 0)).op == RVOP[#vfredosum_vs];
+
+    // Direct IR lzcnt/tzcnt/popcnt -> Zbb clz/ctz/cpop lowering.
+    bc_ir = IrFunc(
+        cryptosafe: false,
+        host_features: f_gcv,
+        num_blocks: 1,
+        block_start: [0],
+        block_len: [5],
+        ops: [IR[#param], IR[#lzcnt], IR[#tzcnt], IR[#popcnt], IR[#ret]],
+        types: [TY[#i64], TY[#i64], TY[#i64], TY[#i64], TY[#i64]],
+        a0: [0, 0, 1, 2, 3],
+        a1: [0, 0, 0, 0, 0],
+        a2: [0, 0, 0, 0, 0],
+        imm: [0, 0, 0, 0, 0],
+        secret: [0, 0, 0, 0, 0],
+        call_args: [],
+        phi_dsts: [],
+        phi_srcs: [],
+    );
+    ok_bc = match rv64_v11_lower_ir_zbb_bitcnt(bc_ir, f_gcv) {
+        #invalidInst -> false,
+        ws -> ws.len == 3
+            && rv64_dec_word(gi(ws, 0, 0)).op == RVOP[#clz]
+            && rv64_dec_word(gi(ws, 1, 0)).op == RVOP[#ctz]
+            && rv64_dec_word(gi(ws, 2, 0)).op == RVOP[#cpop],
+    };
+    if !ok_fast { 30 } else if !ok_strict { 31 } else if !ok_bc { 32 } else { 0 }
+}
+
+/// Tests exact B/J branch-target & `Rv64UnitImage` relocation remapping.
+local test_branches_and_relocs() -> int {
+    (t0, t1, a0, a1, a2, a3) = (
+        RV64_GPR[#t0],
+        RV64_GPR[#t1],
+        RV64_GPR[#a0],
+        RV64_GPR[#a1],
+        RV64_GPR[#a2],
+        RV64_GPR[#a3],
+    );
+    f_all = tier_rv64gc_zba_zbb();
+    lp = [
+        w_b(RVOP[#beq], a3, 0, 32),
+        w_i(RVOP[#slli], t0, a2, 3),
+        w_r(RVOP[#add], t1, a1, t0),
+        w_i(RVOP[#ld], t0, t1, 0),
+        w_i(RVOP[#xori], t1, t0, -1),
+        w_r(RVOP[#and], a0, a0, t1),
+        w_i(RVOP[#addi], a3, a3, -1),
+        w_b(RVOP[#bne], a3, 0, -24),
+        enc_u(RVOP[#auipc], t0, 0, 0, 0),
+        w_i(RVOP[#addi], t0, t0, 0),
+        w_j(0, 8),
+        w_i(RVOP[#addi], a0, a0, 1),
+        w_ret(),
+    ];
+    rels = [rv64_reloc_pcrel_hi20(32, 0, 0), rv64_reloc_pcrel_lo12_i(36, 32), rv64_reloc_call_plt(40, 1)];
+    u0 = Rv64UnitImage(code: rv64_v11_rvv_words_to_bytes(lp), relocs: rels);
+    ur = rv64_v11_opt_unit(u0, f_all, false);
+    nws = rv64_v11_rvv_bytes_to_words(ur.unit.code);
+    d_beq = rv64_dec_word(gi(nws, 0, 0));
+    d_bne = rv64_dec_word(gi(nws, 5, 0));
+    nil_r = Rv64Reloc(offset: -1, kind: 0, sym_idx: 0, addend: 0, auipc_off: -1);
+    r0 = ur.unit.relocs[0] else #outOfBounds -> nil_r;
+    r1 = ur.unit.relocs[1] else #outOfBounds -> nil_r;
+    ok = nws.len == 11
+        && ur.stats.zba_fused == 1
+        && ur.stats.zbb_logic_fused == 1
+        && ur.stats.saved_words == 2
+        && ur.stats.branches_remapped == 2
+        && ur.stats.relocs_remapped == 3
+        && d_beq.imm == 24
+        && d_bne.imm == -16
+        && r0.offset == 24
+        && r1.offset == 28
+        && r1.auipc_off == 24
+        && all_rt(nws);
+    if ok then 0 else 40
+}
+
+/// Tests adversarial negative controls: `@cryptosafe`, `#secret`, BigInt, alias/escape, S28, `#invalidInst`.
+local test_adversarial_negatives() -> int {
+    (t0, a0, a1, a2, a3) = (RV64_GPR[#t0], RV64_GPR[#a0], RV64_GPR[#a1], RV64_GPR[#a2], RV64_GPR[#a3]);
+    f_gcv = tier_rv64gcv();
+    // 1. @cryptosafe word stream, unit, RVV emitter, and IrFunc + #secret taint.
+    s3 = [w_i(RVOP[#slli], t0, a2, 3), w_r(RVOP[#add], a0, a1, t0), w_ret()];
+    u0 = Rv64UnitImage(code: rv64_v11_rvv_words_to_bytes(s3), relocs: []);
+    cs_u = rv64_v11_opt_unit(u0, f_gcv, true);
+    cs_ir = rv64_v11_lower_ir_rvv_zba_zbb(mk_dot_ir(true, false, 0), f_gcv, false, false, false);
+    sec_ir = rv64_v11_lower_ir_rvv_zba_zbb(mk_dot_ir(false, true, 0), f_gcv, false, false, false);
+    cs_emit = match rv64_v11_emit_rvv_dot_loop(f_gcv, false, true) { #invalidInst -> true, _ -> false };
+    ok_cs = unch(s3, f_gcv, true)
+        && cs_u.stats.skipped_cryptosafe
+        && eq_i(cs_u.unit.code, u0.code)
+        && !cs_ir.lowered
+        && cs_ir.reject_code == IR_SAFE[#cryptosafe]
+        && cs_ir.stats.skipped_cryptosafe
+        && !sec_ir.lowered
+        && sec_ir.reject_code == IR_SAFE[#cryptosafe]
+        && cs_emit;
+
+    // 2. BigInt unguarded i64 load, aliasing store_f64, S28 call/drop hazard.
+    r_big = rv64_v11_lower_ir_rvv_zba_zbb(mk_dot_ir(false, false, 1), f_gcv, false, false, false);
+    r_big_ok = rv64_v11_lower_ir_rvv_zba_zbb(mk_dot_ir(false, false, 1), f_gcv, false, true, false);
+    r_alias = rv64_v11_lower_ir_rvv_zba_zbb(mk_dot_ir(false, false, 2), f_gcv, false, false, false);
+    r_s28 = rv64_v11_lower_ir_rvv_zba_zbb(mk_dot_ir(false, false, 3), f_gcv, false, false, false);
+    ok_s28 = !r_big.lowered
+        && r_big.reject_code == IR_SAFE[#bigintUnguarded]
+        && r_big_ok.lowered
+        && !r_alias.lowered
+        && r_alias.reject_code == IR_SAFE[#aliasEscape]
+        && !r_s28.lowered
+        && r_s28.reject_code == IR_SAFE[#s28DropHazard];
+
+    // 3. Invalid inputs: #invalidInst fail-closed, external branch crossing fusion, invalid IrFunc.
+    bad_ir = mk_dot_ir(false, false, 0) with { num_blocks = 0 };
+    r_bad = rv64_v11_lower_ir_rvv_zba_zbb(bad_ir, f_gcv, false, false, false);
+    br_x = [w_b(RVOP[#beq], a3, 0, 8), w_i(RVOP[#slli], t0, a2, 3), w_r(RVOP[#add], a0, a1, t0), w_ret()];
+    ok_inv = enc_is_invalid(RVOP[#add], 32, 1, 2, 0)
+        && enc_is_invalid(RVOP[#beq], 0, 1, 2, 3)
+        && enc_is_invalid(RVOP[#vsetvli], 5, 10, 0, OP[#vtMax] + 1)
+        && enc_is_invalid(OP[#opaque], 0, 0, 0, 0)
+        && !r_bad.lowered
+        && r_bad.reject_code == IR_SAFE[#invalidIr]
+        && r_bad.stats.reverted_invalid
+        && unch(br_x, f_gcv, false)
+        && rv64_v11_rvv_stats_zero(false, false).saved_words == 0;
+
+    if !ok_cs { 50 } else if !ok_s28 { 51 } else if !ok_inv { 52 } else { 0 }
+}
+
+/// Entrypoint executing all positive and adversarial RTG tests (`0` on full pass).
+main() -> int {
+    r1 = test_zba();
+    if r1 != 0 { r1 } else {
+        r2 = test_zbb_bitmanip();
+        if r2 != 0 { r2 } else {
+            r3 = test_rvv_and_ir_lowering();
+            if r3 != 0 { r3 } else {
+                r4 = test_branches_and_relocs();
+                if r4 != 0 { r4 } else { test_adversarial_negatives() }
+            }
+        }
+    }
+}

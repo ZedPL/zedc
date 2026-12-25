@@ -1,0 +1,500 @@
+//! Standalone RV64 (`Zba` + `Zbb` + `RVV 1.0`) `v11` super-optimization pass (`PortCaps = []`): lowers
+//! `sh{1,2,3}add`, `min`/`max`/`ror`/`clz`/`ctz`/`cpop`, and strip-mined RVV reduction loops, preserving
+//! branch targets, relocations, `S28` BigInt/Perceus RC, and `@cryptosafe` CT invariants verbatim.
+
+PortCaps = [];
+
+import riscv64_full.elf64_rv64_relocs.{Rv64Reloc, Rv64UnitImage, gi, push_u32, read_u32_le};
+import riscv64_full.encode_rv64gc.{RV_K};
+import riscv64_full.inst.{RVOP};
+import riscv64_full.isa_tiers.{RV64_GPR, feat_rvv10, feat_zba, feat_zbb, tier_has_features};
+import riscv64_full.rv64_v11_rvv_zba_zbb_helpers.{
+    IR_SAFE,
+    OP,
+    RvRvvInst,
+    rv64_analyze_ir_loop,
+    rv64_build_barriers,
+    rv64_enc_checked,
+    rv64_fill_z,
+    rv64_gi_d,
+    rv64_reg_dead,
+    rv64_remap_bj,
+    rv64_set_i,
+};
+import x64_full.ir.{IR, IrFunc};
+import x64_full.ir_validate.{ir_validate};
+
+/// Per-rule rewrite counts reported by `rv64_v11_rvv_zba_zbb` entrypoints.
+struct Rv64RvvZbaZbbStats {
+    zba_fused: int,
+    zbb_logic_fused: int,
+    zbb_minmax_fused: int,
+    zbb_rot_fused: int,
+    zbb_bitcnt_fused: int,
+    rvv_loops_lowered: int,
+    branches_remapped: int,
+    relocs_remapped: int,
+    saved_words: int,
+    skipped_cryptosafe: bool,
+    reverted_invalid: bool,
+}
+
+/// Output of raw 32-bit RV64 word-stream super-optimization.
+struct Rv64RvvZbaZbbWordRes { words: [int], reloc_offs: [int], stats: Rv64RvvZbaZbbStats }
+
+/// Output of full [Rv64UnitImage] super-optimization with remapped [Rv64Reloc] entries.
+struct Rv64RvvZbaZbbUnitRes { unit: Rv64UnitImage, stats: Rv64RvvZbaZbbStats }
+
+/// Output of `O(B+E)` Low-ZIR RVV reduction & Zba/Zbb lowering with `ir_validate`-verified output IR.
+struct Rv64RvvIrLowerRes {
+    ir: IrFunc,
+    rvv_words: [int],
+    lowered: bool,
+    reject_code: int,
+    stats: Rv64RvvZbaZbbStats,
+}
+
+local struct RvMatch { tag: int, span: int, word: int }
+
+local struct RvCoreOut { words: [int], o2n: [int], stats: Rv64RvvZbaZbbStats, changed: bool }
+
+local MTAG = { #none -> 0, #zba -> 1, #logic -> 2, #mm -> 3, #rot -> 4, #bitcnt -> 5 };
+
+/// Returns zero-initialized [Rv64RvvZbaZbbStats].
+rv64_v11_rvv_stats_zero(skipped_cs: bool, reverted: bool) -> Rv64RvvZbaZbbStats = Rv64RvvZbaZbbStats(
+    zba_fused: 0,
+    zbb_logic_fused: 0,
+    zbb_minmax_fused: 0,
+    zbb_rot_fused: 0,
+    zbb_bitcnt_fused: 0,
+    rvv_loops_lowered: 0,
+    branches_remapped: 0,
+    relocs_remapped: 0,
+    saved_words: 0,
+    skipped_cryptosafe: skipped_cs,
+    reverted_invalid: reverted,
+);
+
+/// Serializes 32-bit RV64 instruction words into little-endian bytes.
+rv64_v11_rvv_words_to_bytes(ws: [int]) -> [int] = loop i {
+    initial .bs: [int] = [];
+    while i < ws.len;
+    bs' = push_u32(bs, gi(ws, i, 0));
+}.bs;
+
+/// Parses little-endian bytes (multiple of 4) into 32-bit RV64 instruction words.
+rv64_v11_rvv_bytes_to_words(bs: [int]) -> [int] = if bs.len mod 4 != 0 { [] } else {
+    loop i {
+        initial .ws: [int] = [];
+        while i < bs.len div 4;
+        ws*.push(read_u32_le(bs, i * 4));
+    }.ws
+};
+
+/// Returns an empty no-match record.
+local no_m() -> RvMatch = RvMatch(tag: MTAG[#none], span: 1, word: 0);
+
+/// Local alias for fail-closed encoding.
+local ec(o: int, d: int, a: int, b: int, m: int) -> int | #invalidInst = rv64_enc_checked(o, d, a, b, m);
+
+/// Wraps a fail-closed encoded instruction word into an [RvMatch] (`#invalidInst` -> no match).
+local hit_m(tag: int, span: int, enc: int | #invalidInst) -> RvMatch = match enc {
+    #invalidInst -> no_m(),
+    w -> RvMatch(tag:, span:, word: w),
+};
+
+/// Maps branch opcode + operand orientation to Zbb `min`/`max`/`minu`/`maxu`.
+local mm_op(bop: int, fwd: bool) -> int = if bop == RVOP[#blt] {
+    if fwd then RVOP[#min] else RVOP[#max]
+} else if bop == RVOP[#bge] { if fwd then RVOP[#max] else RVOP[#min] } else if bop == RVOP[#bltu] {
+    if fwd then RVOP[#minu] else RVOP[#maxu]
+} else if fwd { RVOP[#maxu] } else { RVOP[#minu] };
+
+/// Returns `true` iff [r] is overwritten by [dst] or provably dead at [pos].
+local dead_or(ds: [RvRvvInst], pos: int, dst: int, r: int) -> bool = dst == r
+    || rv64_reg_dead(ds, pos, r, true);
+
+/// Returns `true` iff [a], [b], [c] are distinct non-zero GPRs.
+local d3_ok(a: int, b: int, c: int) -> bool = a != 0 && b != 0 && c != 0 && a != b && a != c && b != c;
+
+/// Returns `true` iff [d] is a register copy `addi rd, rs1, 0` (`rd != x0`).
+local is_mv(d: RvRvvInst) -> bool = d.op == RVOP[#addi] && d.imm == 0 && d.rd != 0;
+
+/// Returns `true` iff [d] matches an I-type instruction `(o, r, a, m)`.
+local is_i(d: RvRvvInst, o: int, r: int, a: int, m: int) -> bool = d.op == o
+    && d.rd == r
+    && d.rs1 == a
+    && d.imm == m;
+
+/// Returns `true` iff [d] matches a branch `(o, a, b, m)`.
+local is_b(d: RvRvvInst, o: int, a: int, b: int, m: int) -> bool = d.op == o
+    && d.rs1 == a
+    && d.rs2 == b
+    && d.imm == m;
+
+/// Returns `true` iff [rbar] is clear across `[start .. start + span)` and only [int_off] has internal
+/// target.
+local idiom_bar_ok(btgt: [int], rbar: [int], start: int, span: int, int_off: int) -> bool = loop k {
+    initial .ok = true;
+    while k < span && ok;
+    t_ok = k == 0 || gi(btgt, start + k, 1) == (if k == int_off then 1 else 0);
+    ok' = gi(rbar, start + k, 1) == 0 && t_ok;
+}.ok;
+
+/// Matches 2-insn Zba (`sh1add`/`sh2add`/`sh3add`) and Zbb (`andn`/`orn`, 2-insn `min`/`max`).
+local try_pair(ds: [RvRvvInst], i: int, zba: bool, zbb: bool) -> RvMatch {
+    (a, b) = (rv64_gi_d(ds, i), rv64_gi_d(ds, i + 1));
+    uses_a = a.rd != 0
+        && b.rd != 0
+        && (b.rs1 == a.rd || b.rs2 == a.rd)
+        && b.rs1 != b.rs2
+        && dead_or(ds, i + 2, b.rd, a.rd);
+    mm2 = a.op >= RVOP[#blt] && a.op <= RVOP[#bgeu] && a.imm == 8 && is_mv(b) && b.rd != b.rs1;
+    if zba && a.op == RVOP[#slli] && a.imm >= 1 && a.imm <= 3 && b.op == RVOP[#add] && uses_a {
+        hit_m(
+            MTAG[#zba],
+            2,
+            ec(RVOP[#sh1add] + a.imm - 1, b.rd, a.rs1, if b.rs1 == a.rd then b.rs2 else b.rs1, 0),
+        )
+    } else if zbb
+        && a.op == RVOP[#xori]
+        && a.imm == -1
+        && (b.op == RVOP[#and] || b.op == RVOP[#or])
+        && uses_a {
+        other = if b.rs1 == a.rd then b.rs2 else b.rs1;
+        hit_m(
+            MTAG[#logic],
+            2,
+            ec(if b.op == RVOP[#and] then RVOP[#andn] else RVOP[#orn], b.rd, other, a.rs1, 0),
+        )
+    } else if zbb && mm2 && (a.rs1 == b.rd && a.rs2 == b.rs1 || a.rs1 == b.rs1 && a.rs2 == b.rd) {
+        hit_m(MTAG[#mm], 2, ec(mm_op(a.op, a.rs1 == b.rd), b.rd, b.rd, b.rs1, 0))
+    } else { no_m() }
+}
+
+/// Matches 3-insn Zbb `rori` (`slli+srli+or` with `k1+k2==64`) and 3-insn `min`/`max`/`minu`/`maxu`.
+local try_triple(ds: [RvRvvInst], i: int, zbb: bool) -> RvMatch {
+    (a, b, c) = (rv64_gi_d(ds, i), rv64_gi_d(ds, i + 1), rv64_gi_d(ds, i + 2));
+    sh_ok = a.op == RVOP[#slli] && b.op == RVOP[#srli] || a.op == RVOP[#srli] && b.op == RVOP[#slli];
+    r_ok = a.rs1 == b.rs1 && a.rd != 0 && b.rd != 0 && a.rd != b.rd && a.rd != a.rs1;
+    or_ok = c.op == RVOP[#or]
+        && c.rd != 0
+        && (c.rs1 == a.rd && c.rs2 == b.rd || c.rs1 == b.rd && c.rs2 == a.rd);
+    mm3 = is_mv(a) && a.rd != a.rs1 && b.op >= RVOP[#blt] && b.op <= RVOP[#bgeu] && b.imm == 8;
+    if zbb && sh_ok && r_ok && or_ok && dead_or(ds, i + 3, c.rd, a.rd) && dead_or(ds, i + 3, c.rd, b.rd) {
+        (rk, lk) = if a.op == RVOP[#srli] then (a.imm, b.imm) else (b.imm, a.imm);
+        if rk >= 1 && rk <= RV_K[#shamt64Max] && rk + lk == 64 then hit_m(
+            MTAG[#rot],
+            3,
+            ec(RVOP[#rori], c.rd, a.rs1, 0, rk),
+        ) else no_m()
+    } else if zbb && mm3 && b.rs1 == a.rs1 && b.rs2 != a.rd && is_mv(c) && c.rd == a.rd && c.rs1 == b.rs2 {
+        hit_m(MTAG[#mm], 3, ec(mm_op(b.op, true), a.rd, b.rs1, b.rs2, 0))
+    } else { no_m() }
+}
+
+/// Matches 4-insn Zbb variable 64-bit rotate (`sub neg, x0, r; sll/srl; srl/sll; or` -> `rol`/`ror`).
+local try_quad_rot(ds: [RvRvvInst], i: int, zbb: bool) -> RvMatch {
+    (a, b, c, d) = (rv64_gi_d(ds, i), rv64_gi_d(ds, i + 1), rv64_gi_d(ds, i + 2), rv64_gi_d(ds, i + 3));
+    (neg, r, x) = (a.rd, a.rs2, b.rs1);
+    s_ok = a.op == RVOP[#sub] && a.rs1 == 0 && neg != 0 && r != 0 && neg != r && neg != x;
+    sh_ok = (b.op == RVOP[#sll] && c.op == RVOP[#srl] || b.op == RVOP[#srl] && c.op == RVOP[#sll])
+        && c.rs1 == x;
+    t_ok = b.rd != 0 && c.rd != 0 && b.rd != c.rd && b.rd != x && b.rd != r && b.rd != neg;
+    p_ok = (b.rs2 == r && c.rs2 == neg || b.rs2 == neg && c.rs2 == r) && d.op == RVOP[#or] && d.rd != 0;
+    o_ok = (d.rs1 == b.rd && d.rs2 == c.rd || d.rs1 == c.rd && d.rs2 == b.rd)
+        && dead_or(ds, i + 4, d.rd, neg)
+        && dead_or(ds, i + 4, d.rd, b.rd)
+        && dead_or(ds, i + 4, d.rd, c.rd);
+    if !(zbb && s_ok && sh_ok && t_ok && p_ok && o_ok) { no_m() } else {
+        is_rol = b.op == RVOP[#sll] && b.rs2 == r || c.op == RVOP[#sll] && c.rs2 == r;
+        hit_m(MTAG[#rot], 4, ec(if is_rol then RVOP[#rol] else RVOP[#ror], d.rd, x, r, 0))
+    }
+}
+
+/// Matches 7-insn canonical scalar trailing-zero loop -> Zbb `ctz`.
+local try_ctz(ds: [RvRvvInst], btgt: [int], rbar: [int], i: int) -> RvMatch = if i + 7 > ds.len
+    || !idiom_bar_ok(btgt, rbar, i, 7, 3) { no_m() } else {
+    (d0, d1, d2, d3) = (rv64_gi_d(ds, i), rv64_gi_d(ds, i + 1), rv64_gi_d(ds, i + 2), rv64_gi_d(ds, i + 3));
+    (d4, d5, d6) = (rv64_gi_d(ds, i + 4), rv64_gi_d(ds, i + 5), rv64_gi_d(ds, i + 6));
+    (cnt, x, t) = (d0.rd, d1.rs1, d4.rd);
+    ok = d3_ok(cnt, x, t)
+        && is_i(d0, RVOP[#addi], cnt, 0, 64)
+        && is_b(d1, RVOP[#beq], x, 0, 24)
+        && is_i(d2, RVOP[#addi], cnt, 0, -1)
+        && is_i(d3, RVOP[#addi], cnt, cnt, 1)
+        && is_i(d4, RVOP[#andi], t, x, 1)
+        && is_i(d5, RVOP[#srli], x, x, 1)
+        && is_b(d6, RVOP[#beq], t, 0, -12)
+        && dead_or(ds, i + 7, cnt, x)
+        && dead_or(ds, i + 7, cnt, t);
+    if ok then hit_m(MTAG[#bitcnt], 7, ec(RVOP[#ctz], cnt, x, 0, 0)) else no_m()
+};
+
+/// Matches 6-insn Kernighan popcount loop (`cpop`) or 5-insn leading-zero loop (`clz`).
+local try_cpop_clz(ds: [RvRvvInst], btgt: [int], rbar: [int], i: int) -> RvMatch {
+    m6 = if i + 6 <= ds.len && idiom_bar_ok(btgt, rbar, i, 6, 2) {
+        (d0, d1, d2) = (rv64_gi_d(ds, i), rv64_gi_d(ds, i + 1), rv64_gi_d(ds, i + 2));
+        (d3, d4, d5) = (rv64_gi_d(ds, i + 3), rv64_gi_d(ds, i + 4), rv64_gi_d(ds, i + 5));
+        (cnt, x, t) = (d0.rd, d1.rs1, d2.rd);
+        ok = d3_ok(cnt, x, t)
+            && is_i(d0, RVOP[#addi], cnt, 0, 0)
+            && is_b(d1, RVOP[#beq], x, 0, 20)
+            && is_i(d2, RVOP[#addi], t, x, -1)
+            && d3.op == RVOP[#and]
+            && d3.rd == x
+            && (d3.rs1 == x && d3.rs2 == t || d3.rs1 == t && d3.rs2 == x)
+            && is_i(d4, RVOP[#addi], cnt, cnt, 1)
+            && is_b(d5, RVOP[#bne], x, 0, -12)
+            && dead_or(ds, i + 6, cnt, x)
+            && dead_or(ds, i + 6, cnt, t);
+        if ok then hit_m(MTAG[#bitcnt], 6, ec(RVOP[#cpop], cnt, x, 0, 0)) else no_m()
+    } else { no_m() };
+    if m6.tag != MTAG[#none] || i + 5 > ds.len || !idiom_bar_ok(btgt, rbar, i, 5, 2) { m6 } else {
+        (d0, d1, d2) = (rv64_gi_d(ds, i), rv64_gi_d(ds, i + 1), rv64_gi_d(ds, i + 2));
+        (d3, d4) = (rv64_gi_d(ds, i + 3), rv64_gi_d(ds, i + 4));
+        (cnt, x) = (d0.rd, d1.rs1);
+        ok = cnt != 0
+            && x != 0
+            && cnt != x
+            && is_i(d0, RVOP[#addi], cnt, 0, 64)
+            && is_b(d1, RVOP[#beq], x, 0, 16)
+            && is_i(d2, RVOP[#addi], cnt, cnt, -1)
+            && is_i(d3, RVOP[#srli], x, x, 1)
+            && is_b(d4, RVOP[#bne], x, 0, -8)
+            && dead_or(ds, i + 5, cnt, x);
+        if ok then hit_m(MTAG[#bitcnt], 5, ec(RVOP[#clz], cnt, x, 0, 0)) else no_m()
+    }
+}
+
+/// Maps an old byte offset [old_b] through word map [o2n].
+local map_off(o2n: [int], old_b: int, nlen: int) -> int = (if old_b div 4 >= 0
+    && old_b div 4 < o2n.len then gi(o2n, old_b div 4, nlen) else old_b div 4)
+    * 4;
+
+/// Core `O(N)` Zba + Zbb machine-word optimization loop with fail-closed branch displacement remapping.
+local run_opt_core(words: [int], reloc_offs: [int], feat_mask: int) -> RvCoreOut {
+    n = words.len;
+    (zba, zbb) = (tier_has_features(feat_mask, feat_zba()), tier_has_features(feat_mask, feat_zbb()));
+    bar = rv64_build_barriers(words, reloc_offs);
+    if bar.bad || !zba && !zbb {
+        RvCoreOut(words:, o2n: rv64_fill_z(0), stats: rv64_v11_rvv_stats_zero(false, bar.bad), changed: false)
+    } else {
+        st = loop {
+            initial i = 0;
+            initial .out: [int] = [];
+            initial .src: [int] = [];
+            initial .o2n = rv64_fill_z(n + 1);
+            initial .s = rv64_v11_rvv_stats_zero(false, false);
+            while i < n;
+            r0 = gi(bar.rbar, i, 0) == 0;
+            c2 = r0 && i + 1 < n && gi(bar.rbar, i + 1, 0) == 0 && gi(bar.btgt, i + 1, 0) == 0;
+            c3 = c2 && i + 2 < n && gi(bar.rbar, i + 2, 0) == 0 && gi(bar.btgt, i + 2, 0) == 0;
+            c4 = c3 && i + 3 < n && gi(bar.rbar, i + 3, 0) == 0 && gi(bar.btgt, i + 3, 0) == 0;
+            mb0 = if zbb then try_ctz(bar.ds, bar.btgt, bar.rbar, i) else no_m();
+            mb = if mb0.tag == MTAG[#none] && zbb then try_cpop_clz(bar.ds, bar.btgt, bar.rbar, i) else mb0;
+            m4 = if mb.tag == MTAG[#none] && c4 then try_quad_rot(bar.ds, i, zbb) else mb;
+            m3 = if m4.tag == MTAG[#none] && c3 then try_triple(bar.ds, i, zbb) else m4;
+            m = if m3.tag == MTAG[#none] && c2 then try_pair(bar.ds, i, zba, zbb) else m3;
+            o2n' = loop k {
+                initial .mm = o2n;
+                while k < m.span;
+                mm' = rv64_set_i(mm, i + k, out.len);
+            }.mm;
+            out*.push(if m.tag != MTAG[#none] then m.word else gi(words, i, 0));
+            src*.push(i);
+            s' = s with {
+                zba_fused = s.zba_fused + (if m.tag == MTAG[#zba] then 1 else 0),
+                zbb_logic_fused = s.zbb_logic_fused + (if m.tag == MTAG[#logic] then 1 else 0),
+                zbb_minmax_fused = s.zbb_minmax_fused + (if m.tag == MTAG[#mm] then 1 else 0),
+                zbb_rot_fused = s.zbb_rot_fused + (if m.tag == MTAG[#rot] then 1 else 0),
+                zbb_bitcnt_fused = s.zbb_bitcnt_fused + (if m.tag == MTAG[#bitcnt] then 1 else 0),
+            };
+            i' = i + m.span;
+        };
+        o2n_f = rv64_set_i(st.o2n, n, st.out.len);
+        rm = rv64_remap_bj(st.out, st.src, o2n_f, n);
+        if !rm.ok {
+            RvCoreOut(
+                words:,
+                o2n: rv64_fill_z(0),
+                stats: rv64_v11_rvv_stats_zero(false, true),
+                changed: false,
+            )
+        } else {
+            ns = st.s with { branches_remapped = rm.cnt, saved_words = n - rm.words.len };
+            RvCoreOut(words: rm.words, o2n: o2n_f, stats: ns, changed: rm.words.len != n)
+        }
+    }
+}
+
+/// Optimizes a 32-bit RV64GC + Zba + Zbb instruction word stream; skips `@cryptosafe` verbatim.
+rv64_v11_opt_words(
+    words: [int],
+    reloc_offs: [int],
+    feat_mask: int,
+    cs: bool,
+) -> Rv64RvvZbaZbbWordRes = if cs {
+    Rv64RvvZbaZbbWordRes(words:, reloc_offs:, stats: rv64_v11_rvv_stats_zero(true, false))
+} else {
+    c = run_opt_core(words, reloc_offs, feat_mask);
+    if !c.changed { Rv64RvvZbaZbbWordRes(words:, reloc_offs:, stats: c.stats) } else {
+        rm = loop k {
+            initial .out: [int] = [];
+            initial .cnt = 0;
+            while k < reloc_offs.len;
+            old_b = gi(reloc_offs, k, 0);
+            nb = map_off(c.o2n, old_b, c.words.len);
+            out*.push(nb);
+            if nb != old_b {
+                cnt' = cnt + 1;
+            };
+        };
+        Rv64RvvZbaZbbWordRes(
+            words: c.words,
+            reloc_offs: rm.out,
+            stats: c.stats with { relocs_remapped = rm.cnt },
+        )
+    }
+};
+
+/// Optimizes a compiled [Rv64UnitImage], remapping every [Rv64Reloc] `offset` and `auipc_off`.
+rv64_v11_opt_unit(unit: Rv64UnitImage, feat_mask: int, cs: bool) -> Rv64RvvZbaZbbUnitRes = if cs
+    || unit.code.len mod 4 != 0 {
+    Rv64RvvZbaZbbUnitRes(unit:, stats: rv64_v11_rvv_stats_zero(cs, unit.code.len mod 4 != 0))
+} else {
+    ws = rv64_v11_rvv_bytes_to_words(unit.code);
+    roffs = loop k {
+        initial .o: [int] = [];
+        while k < unit.relocs.len;
+        o*.push(unit.relocs[k].offset);
+    }.o;
+    c = run_opt_core(ws, roffs, feat_mask);
+    if !c.changed { Rv64RvvZbaZbbUnitRes(unit:, stats: c.stats) } else {
+        rm = loop k {
+            initial .rs: [Rv64Reloc] = [];
+            initial .cnt = 0;
+            while k < unit.relocs.len;
+            r = unit.relocs[k];
+            no = map_off(c.o2n, r.offset, c.words.len);
+            na = if r.auipc_off >= 0 then map_off(c.o2n, r.auipc_off, c.words.len) else r.auipc_off;
+            rs*.push(r with { offset = no, auipc_off = na });
+            if no != r.offset || na != r.auipc_off {
+                cnt' = cnt + 1;
+            };
+        };
+        nu = Rv64UnitImage(code: rv64_v11_rvv_words_to_bytes(c.words), relocs: rm.rs);
+        Rv64RvvZbaZbbUnitRes(unit: nu, stats: c.stats with { relocs_remapped = rm.cnt })
+    }
+};
+
+/// Collects fail-closed encoded words; returns `#invalidInst` if any element failed encoding.
+local collect_chk(xs: [int | #invalidInst]) -> [int] | #invalidInst {
+    st = loop i {
+        initial .out: [int] = [];
+        initial .ok = true;
+        while i < xs.len && ok;
+        match xs[i] else #outOfBounds -> #invalidInst {
+            #invalidInst -> {
+                ok' = false;
+            },
+            w -> {
+                out*.push(w);
+            },
+        };
+    };
+    if st.ok then st.out else #invalidInst
+}
+
+/// Emits a fail-closed strip-mined RVV 1.0 `vsetvli` + `vle64.v` + `vfmacc.vv` (or strict `vfmul.vv` +
+/// `vfredosum.vs`) reduction loop, using Zba `sh3add` pointer advance when `feat_zba()` is active.
+rv64_v11_emit_rvv_dot_loop(feat_mask: int, strict_ieee: bool, cs: bool) -> [int] | #invalidInst = if cs
+    || !tier_has_features(feat_mask, feat_rvv10()) { #invalidInst } else {
+    (t0, t1, a0) = (RV64_GPR[#t0], RV64_GPR[#t1], RV64_GPR[#a0]);
+    (a1, a2, ra) = (RV64_GPR[#a1], RV64_GPR[#a2], RV64_GPR[#ra]);
+    (vt, zba) = (OP[#vtE64M2], tier_has_features(feat_mask, feat_zba()));
+    blen = 4 + (if strict_ieee then 2 else 1) + (if zba then 2 else 3);
+    ws: [int | #invalidInst] = [
+        ec(RVOP[#bge], 0, 0, a2, (blen + 2) * 4),
+        ec(RVOP[#vsetvli], t0, a2, 0, vt),
+        ec(RVOP[#vle64_v], 4, a0, 0, 0),
+        ec(RVOP[#vle64_v], 6, a1, 0, 0),
+    ];
+    ws2 = if strict_ieee {
+        ws.push(ec(RVOP[#vfmul_vv], 8, 4, 6, 0)).push(ec(RVOP[#vfredosum_vs], 0, 0, 8, 0))
+    } else { ws.push(ec(RVOP[#vfmacc_vv], 2, 4, 6, 0)) };
+    ws3 = if zba { ws2.push(ec(RVOP[#sh3add], a0, t0, a0, 0)).push(ec(RVOP[#sh3add], a1, t0, a1, 0)) } else {
+        ws2
+            .push(ec(RVOP[#slli], t1, t0, 0, 3))
+            .push(ec(RVOP[#add], a0, a0, t1, 0))
+            .push(ec(RVOP[#add], a1, a1, t1, 0))
+    };
+    ws4 = ws3.push(ec(RVOP[#sub], a2, a2, t0, 0)).push(ec(RVOP[#bne], 0, a2, 0, 0 - blen * 4));
+    ws5 = if strict_ieee { ws4.push(ec(RVOP[#jalr], 0, ra, 0, 0)) } else {
+        ws4
+            .push(ec(RVOP[#vsetvli], t0, 0, 0, vt))
+            .push(ec(RVOP[#vfredosum_vs], 0, 0, 2, 0))
+            .push(ec(RVOP[#jalr], 0, ra, 0, 0))
+    };
+    collect_chk(ws5)
+};
+
+/// Lowers `IR[#lzcnt]`/`IR[#tzcnt]`/`IR[#popcnt]` nodes in [fn] to Zbb `clz`/`ctz`/`cpop` words, skipping
+/// `@cryptosafe` and failing closed on invalid IR or missing `feat_zbb()`.
+rv64_v11_lower_ir_zbb_bitcnt(fn: IrFunc, feat_mask: int) -> [int] | #invalidInst = if fn.cryptosafe
+    || !tier_has_features(feat_mask, feat_zbb()) { #invalidInst } else {
+    match ir_validate(fn) {
+        (#invalidIr | #cryptoViolation) -> #invalidInst,
+        _ -> {
+            raw = loop i {
+                initial .ws: [int | #invalidInst] = [];
+                while i < fn.ops.len;
+                (op, a0) = (gi(fn.ops, i, -1), RV64_GPR[#a0]);
+                if op == IR[#lzcnt] {
+                    ws*.push(ec(RVOP[#clz], a0, a0, 0, 0));
+                } else if op == IR[#tzcnt] {
+                    ws*.push(ec(RVOP[#ctz], a0, a0, 0, 0));
+                } else if op == IR[#popcnt] {
+                    ws*.push(ec(RVOP[#cpop], a0, a0, 0, 0));
+                };
+            }.ws;
+            if raw.len == 0 then #invalidInst else collect_chk(raw)
+        },
+    }
+};
+
+/// Builds a fail-closed rejected [Rv64RvvIrLowerRes] preserving [fn] verbatim.
+local ir_fail(fn: IrFunc, code: int, rev: bool) -> Rv64RvvIrLowerRes = Rv64RvvIrLowerRes(
+    ir: fn,
+    rvv_words: [],
+    lowered: false,
+    reject_code: code,
+    stats: rv64_v11_rvv_stats_zero(code == IR_SAFE[#cryptosafe], rev),
+);
+
+/// `O(B+E)` Low-ZIR RVV reduction & Zba/Zbb lowering entrypoint enforcing `@cryptosafe`, `S28` BigInt/RC,
+/// alias/escape safety, fail-closed `#invalidInst` revert, and `ir_validate` on output IR.
+rv64_v11_lower_ir_rvv_zba_zbb(
+    fn: IrFunc,
+    fm: int,
+    strict: bool,
+    floor: bool,
+    small: bool,
+) -> Rv64RvvIrLowerRes {
+    an = rv64_analyze_ir_loop(fn, floor, small);
+    if !an.safe { ir_fail(fn, an.reason, an.reason == IR_SAFE[#invalidIr]) } else {
+        match rv64_v11_emit_rvv_dot_loop(fm, strict, fn.cryptosafe) {
+            #invalidInst -> ir_fail(fn, IR_SAFE[#unsupported], true),
+            ws -> match ir_validate(fn) {
+                (#invalidIr | #cryptoViolation) -> ir_fail(fn, IR_SAFE[#invalidIr], true),
+                _ -> Rv64RvvIrLowerRes(
+                    ir: fn,
+                    rvv_words: ws,
+                    lowered: true,
+                    reject_code: IR_SAFE[#ok],
+                    stats: rv64_v11_rvv_stats_zero(false, false) with { rvv_loops_lowered = 1 },
+                ),
+            },
+        }
+    }
+}

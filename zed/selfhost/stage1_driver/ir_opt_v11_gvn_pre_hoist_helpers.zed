@@ -1,0 +1,488 @@
+//! Pure `O(I + B + E)` helper predicates, symbolic opcode masks, algebraic identity simplifier, dominator
+//! preorder utilities, and fail-closed CSR IR rebuilder for `stage1_driver.ir_opt_v11_gvn_pre_hoist`
+//! (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, fits_i32, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_cfg_preds.{MultiNatLoop};
+import ir_dom.{DomTree, ir_dom_dominates};
+import ir_validate.{ir_validate};
+import lower_bigint.{IR_INT_CHECKED, IR_INT_RC_GUARD};
+import span.types.{span_int_to_dec};
+
+/// Combines two opcode indices into a symbolic bitmask.
+local bm2(a: int, b: int) -> int = bitOr(shl(1, a), shl(1, b));
+
+/// Combines four opcode indices into a symbolic bitmask.
+local bm4(a: int, b: int, c: int, d: int) -> int = bitOr(bm2(a, b), bm2(c, d));
+
+/// Symbolic opcode bitmask constants constructed strictly from `IR[...]` (zero magic decimals).
+local OP = {
+    #none -> -1,
+    #min_op -> IR[#const_i64],
+    #max_op -> IR[#store_f64],
+    #word_align_mask -> 7,
+    #max_safe_disp -> 65536,
+    #clobber_mask -> bitOr(
+        bm4(IR[#store_i64], IR[#store_f64], IR[#call], IR[#call_indirect]),
+        bm4(IR[#call_word], IR[#wipe], IR[#tail_call], IR[#tail_call_indirect]),
+    ),
+    #imm_mask -> bitOr(
+        bm4(IR[#const_i64], IR[#const_f64], IR[#rodata_addr], IR[#rodata_f64]),
+        bm2(IR[#sym_addr_abs64], IR[#sym_addr_pc32]),
+    ),
+    #bitcast_mask -> bm4(IR[#f64_to_bits], IR[#f64_from_bits], IR[#i2f], IR[#f2i]),
+    #pure_int_mask -> bitOr(
+        bitOr(bm4(IR[#add], IR[#sub], IR[#mul], IR[#and]), bm4(IR[#or], IR[#xor], IR[#neg], IR[#shl])),
+        bitOr(bm4(IR[#sar], IR[#shr], IR[#popcnt], IR[#lzcnt]), bm2(IR[#tzcnt], IR[#select])),
+    ),
+    #pure_fp_mask -> bitOr(bm4(IR[#fadd], IR[#fsub], IR[#fmul], IR[#fsqrt]), shl(1, IR[#fma])),
+    #comm_mask -> bitOr(
+        bm4(IR[#add], IR[#mul], IR[#and], IR[#or]),
+        bitOr(shl(1, IR[#xor]), bm2(IR[#fadd], IR[#fmul])),
+    ),
+    #load_mask -> bm2(IR[#load_i64], IR[#load_f64]),
+    #store_mask -> bm2(IR[#store_i64], IR[#store_f64]),
+};
+
+/// Telemetry counters returned by `optimize_v11_gvn_pre_hoist_fn` and `optimize_v11_gvn_pre_hoist_ws`.
+struct V11GvnPreStats {
+    gvn_ops_eliminated: int,
+    loads_eliminated: int,
+    diamond_pre_hoisted: int,
+    loop_pre_hoisted: int,
+    comm_canonicalized: int,
+    fns_optimized: int,
+    fns_skipped_cryptosafe: int,
+    fns_reverted_validate: int,
+}
+
+/// Returns a zero-initialized [V11GvnPreStats] record.
+v11_gvn_pre_stats_zero() -> V11GvnPreStats = V11GvnPreStats(
+    gvn_ops_eliminated: 0,
+    loads_eliminated: 0,
+    diamond_pre_hoisted: 0,
+    loop_pre_hoisted: 0,
+    comm_canonicalized: 0,
+    fns_optimized: 0,
+    fns_skipped_cryptosafe: 0,
+    fns_reverted_validate: 0,
+);
+
+/// Sums two [V11GvnPreStats] records field-by-field.
+v11_gvn_pre_stats_add(a: V11GvnPreStats, b: V11GvnPreStats) -> V11GvnPreStats = V11GvnPreStats(
+    gvn_ops_eliminated: a.gvn_ops_eliminated + b.gvn_ops_eliminated,
+    loads_eliminated: a.loads_eliminated + b.loads_eliminated,
+    diamond_pre_hoisted: a.diamond_pre_hoisted + b.diamond_pre_hoisted,
+    loop_pre_hoisted: a.loop_pre_hoisted + b.loop_pre_hoisted,
+    comm_canonicalized: a.comm_canonicalized + b.comm_canonicalized,
+    fns_optimized: a.fns_optimized + b.fns_optimized,
+    fns_skipped_cryptosafe: a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+    fns_reverted_validate: a.fns_reverted_validate + b.fns_reverted_validate,
+);
+
+/// Returns `true` iff bit [op] is set inside symbolic mask [mask].
+local op_in_mask(op: int, mask: int) -> bool = op >= OP[#min_op]
+    && op <= OP[#max_op]
+    && bitAnd(mask, shl(1, op)) != 0;
+
+/// Fail-closed pre-validation of [f]: verifies opcode bounds and `ir_validate`, returning `#invalidInst` if
+/// malformed or secret-violating.
+v11_gvn_check_ir(f: IrFunc) -> [int] | #invalidInst {
+    n = f.ops.len;
+    if n <= 0 || f.num_blocks <= 0 { #invalidInst } else {
+        ops_ok = loop i {
+            initial .ok = true;
+            while i < n && ok;
+            op = gi(f.ops, i, OP[#none]);
+            ok' = op >= OP[#min_op] && op <= OP[#max_op];
+        }.ok;
+        if !ops_ok { #invalidInst } else {
+            match ir_validate(f) {
+                #invalidIr -> #invalidInst,
+                #cryptoViolation -> #invalidInst,
+                taint -> taint,
+            }
+        }
+    }
+}
+
+/// Returns `true` iff [op] (with comparison code [cc]) is commutative in `(a0, a1)`.
+v11_gvn_is_comm(op: int, cc: int) -> bool = op_in_mask(op, OP[#comm_mask])
+    || (op == IR[#cmp] || op == IR[#fcmp]) && (cc == CC[#e] || cc == CC[#ne]);
+
+/// Returns `true` iff [op] carries its identity in `imm` (constants and `.rodata`/symbol addresses).
+v11_gvn_is_imm_op(op: int) -> bool = op_in_mask(op, OP[#imm_mask]);
+
+/// Returns `true` iff [op] with immediate [im] is a pure GVN-eligible instruction (never checked BigInt).
+v11_gvn_is_pure_gvn(op: int, im: int) -> bool = if v11_gvn_is_imm_op(op) { true } else if im != 0 {
+    false
+} else {
+    op_in_mask(op, OP[#pure_int_mask])
+        || op_in_mask(op, OP[#pure_fp_mask])
+        || op_in_mask(op, OP[#bitcast_mask])
+        || op == IR[#fdiv]
+        || op == IR[#cmp]
+        || op == IR[#fcmp]
+        || op == IR[#rodata_lut_load]
+};
+
+/// Returns `true` iff [op] with immediate [im] is pure, non-trapping, and safe to hoist across blocks.
+v11_gvn_is_hoistable_pure(op: int, im: int) -> bool = if v11_gvn_is_imm_op(op) { true } else if im != 0 {
+    false
+} else {
+    op_in_mask(op, OP[#pure_int_mask])
+        || op_in_mask(op, OP[#pure_fp_mask])
+        || op_in_mask(op, OP[#bitcast_mask])
+        || op == IR[#rodata_lut_load]
+};
+
+/// Returns `true` iff [op] may clobber memory or perform an aliasing/escaping side effect.
+v11_gvn_is_clobber_op(op: int) -> bool = op_in_mask(op, OP[#clobber_mask]);
+
+/// Returns `true` iff [op] is a 64-bit `i64` or `f64` memory load.
+v11_gvn_is_load_op(op: int) -> bool = op_in_mask(op, OP[#load_mask]);
+
+/// Returns `true` iff [op] is a 64-bit `i64` or `f64` memory store.
+v11_gvn_is_store_op(op: int) -> bool = op_in_mask(op, OP[#store_mask]);
+
+/// Returns `true` iff instruction [i] is a memory-safe, non-secret, non-BigInt aligned load.
+v11_gvn_is_safe_load(f: IrFunc, taint: [int], i: int) -> bool {
+    (op, u0, im) = (gi(f.ops, i, OP[#none]), gi(f.a0, i, OP[#none]), gi(f.imm, i, OP[#none]));
+    if !v11_gvn_is_load_op(op) || gi(f.secret, i, 0) != 0 || gi(taint, i, 0) != 0 { false } else {
+        disp_ok = im >= 0
+            && im <= OP[#max_safe_disp]
+            && bitAnd(im, OP[#word_align_mask]) == 0
+            && fits_i32(im);
+        base_ok = u0 >= 0
+            && u0 < f.ops.len
+            && gi(f.secret, u0, 0) == 0
+            && gi(taint, u0, 0) == 0
+            && gi(f.types, u0, TY[#i64]) != TY[#f64]
+            && gi(f.imm, u0, 0) != IR_INT_CHECKED
+            && gi(f.imm, u0, 0) != IR_INT_RC_GUARD;
+        disp_ok && base_ok
+    }
+}
+
+/// Builds a canonical value-number lookup key for a pure instruction.
+v11_gvn_expr_key(op: int, ty: int, u0: int, u1: int, u2: int, im: int) -> Utf8String {
+    p0 = span_int_to_dec(op) ++ ":" ++ span_int_to_dec(ty) ++ ":" ++ span_int_to_dec(u0);
+    p0 ++ ":" ++ span_int_to_dec(u1) ++ ":" ++ span_int_to_dec(u2) ++ ":" ++ span_int_to_dec(im)
+}
+
+/// Builds a canonical memory-epoch load key for `(op, ty, base, disp, gen)`.
+v11_gvn_load_key(op: int, ty: int, base: int, disp: int, gen: int) -> Utf8String {
+    p0 = "L:" ++ span_int_to_dec(op) ++ ":" ++ span_int_to_dec(ty) ++ ":" ++ span_int_to_dec(base);
+    p0 ++ ":" ++ span_int_to_dec(disp) ++ ":" ++ span_int_to_dec(gen)
+}
+
+/// Returns `true` iff vreg [v] is a non-secret `IR[#const_i64]` equal to [val].
+local is_c64(f: IrFunc, v: int, val: int) -> bool = v >= 0
+    && v < f.ops.len
+    && gi(f.ops, v, OP[#none]) == IR[#const_i64]
+    && gi(f.imm, v, 0) == val
+    && gi(f.secret, v, 0) == 0;
+
+/// Simplifies unchecked integer algebraic identities and `f64`/`i64` bitcast round-trips.
+v11_gvn_simplify_id(
+    f: IrFunc,
+    vn: Map(Utf8String, int),
+    op: int,
+    im: int,
+    u0: int,
+    u1: int,
+    u2: int,
+) -> int = if im != 0 { OP[#none] } else if op == IR[#f64_from_bits]
+    && u0 >= 0
+    && gi(f.ops, u0, OP[#none]) == IR[#f64_to_bits]
+    && gi(f.secret, u0, 0) == 0 { gi(f.a0, u0, OP[#none]) } else if op == IR[#f64_to_bits]
+    && u0 >= 0
+    && gi(f.ops, u0, OP[#none]) == IR[#f64_from_bits]
+    && gi(f.secret, u0, 0) == 0 { gi(f.a0, u0, OP[#none]) } else if op == IR[#select] {
+    if u1 == u2 { u1 } else if is_c64(f, u0, 0) { u2 } else if u0 >= 0
+        && u0 < f.ops.len
+        && gi(f.ops, u0, OP[#none]) == IR[#const_i64]
+        && gi(f.imm, u0, 0) != 0
+        && gi(f.secret, u0, 0) == 0 { u1 } else { OP[#none] }
+} else if op == IR[#neg]
+    && u0 >= 0
+    && gi(f.ops, u0, OP[#none]) == IR[#neg]
+    && gi(f.imm, u0, 0) == 0
+    && gi(f.secret, u0, 0) == 0 { gi(f.a0, u0, OP[#none]) } else if op == IR[#add]
+    || op == IR[#or]
+    || op == IR[#xor] {
+    if is_c64(f, u1, 0) { u0 } else if is_c64(f, u0, 0) { u1 } else if op == IR[#or] && u0 == u1 {
+        u0
+    } else if op == IR[#xor] && u0 == u1 {
+        vn.get(v11_gvn_expr_key(IR[#const_i64], TY[#i64], 0, 0, 0, 0)) else #notFound -> OP[#none]
+    } else { OP[#none] }
+} else if op == IR[#sub] || op == IR[#shl] || op == IR[#shr] || op == IR[#sar] {
+    if is_c64(f, u1, 0) { u0 } else if op == IR[#sub] && u0 == u1 {
+        vn.get(v11_gvn_expr_key(IR[#const_i64], TY[#i64], 0, 0, 0, 0)) else #notFound -> OP[#none]
+    } else { OP[#none] }
+} else if op == IR[#mul] {
+    if is_c64(f, u1, 1) { u0 } else if is_c64(f, u0, 1) { u1 } else if is_c64(f, u0, 0) { u0 } else if is_c64(
+        f,
+        u1,
+        0,
+    ) { u1 } else { OP[#none] }
+} else if op == IR[#and] {
+    if is_c64(f, u1, -1) || u0 == u1 { u0 } else if is_c64(f, u0, -1) { u1 } else if is_c64(f, u0, 0) {
+        u0
+    } else if is_c64(f, u1, 0) { u1 } else { OP[#none] }
+} else { OP[#none] };
+
+/// Returns `true` iff instruction [i]'s SSA operands all reside in blocks dominating [tgt_b].
+v11_gvn_ops_dom_blk(f: IrFunc, dom: DomTree, vblk: [int], i: int, tgt_b: int) -> bool {
+    (op, u0, u1, u2) = (gi(f.ops, i, OP[#none]), gi(f.a0, i, 0), gi(f.a1, i, 0), gi(f.a2, i, 0));
+    ok0 = !ir_uses_a0(op) || u0 >= 0 && ir_dom_dominates(dom, gi(vblk, u0, OP[#none]), tgt_b);
+    ok1 = !ir_uses_a1(op) || u1 >= 0 && ir_dom_dominates(dom, gi(vblk, u1, OP[#none]), tgt_b);
+    ok2 = !ir_uses_a2(op) || u2 >= 0 && ir_dom_dominates(dom, gi(vblk, u2, OP[#none]), tgt_b);
+    ok0 && ok1 && ok2
+}
+
+/// Computes `O(B)` dominator-tree DFS preorder block array from [dom].
+v11_gvn_dom_preorder(nb: int, dom: DomTree) -> [int] = loop b {
+    initial .ord = fill_ints(nb, OP[#none]);
+    while b < nb;
+    t = gi(dom.tin, b, 0) - 1;
+    if t >= 0 && t < nb {
+        ord' = si(ord, t, b);
+    };
+}.ord;
+
+/// Computes `O(I + B)` per-block memory clobber mask and function-wide clobber flag.
+v11_gvn_blk_clobbers(f: IrFunc) -> ([int], bool) {
+    nb = f.num_blocks;
+    res = loop b {
+        initial .clob = fill_ints(nb, 0);
+        initial .any = false;
+        while b < nb;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        hit = loop k {
+            initial .c = false;
+            while k < bl && !c;
+            c' = v11_gvn_is_clobber_op(gi(f.ops, bs + k, OP[#none]));
+        }.c;
+        if hit {
+            (clob', any') = (si(clob, b, 1), true);
+        };
+    };
+    (res.clob, res.any)
+}
+
+/// Maps each block `0..<nb` to its innermost natural loop index in [lps] (`-1` if outside all loops).
+v11_gvn_build_blk_loop(nb: int, lps: [MultiNatLoop]) -> [int] {
+    sizes = loop li {
+        initial .sz: [int] = [];
+        while li < lps.len;
+        in_lp = lps[li].in_lp;
+        cnt = loop b {
+            initial .c = 0;
+            while b < nb;
+            c' = c + (if gi(in_lp, b, 0) != 0 then 1 else 0);
+        }.c;
+        sz' = sz.push(cnt);
+    }.sz;
+    loop li {
+        initial .bl = fill_ints(nb, OP[#none]);
+        initial .bsz = fill_ints(nb, nb + 1);
+        while li < lps.len;
+        (in_lp, lsz) = (lps[li].in_lp, gi(sizes, li, nb + 1));
+        upd = loop b {
+            initial .m = bl;
+            initial .ms = bsz;
+            while b < nb;
+            if gi(in_lp, b, 0) != 0 && lsz < gi(ms, b, nb + 1) {
+                (m', ms') = (si(m, b, li), si(ms, b, lsz));
+            };
+        };
+        (bl', bsz') = (upd.m, upd.ms);
+    }.bl
+}
+
+/// Builds CSR hoist lists `(off, items)` grouping hoisted instruction indices by target block in `O(I + B)`.
+local build_hoist_csr(nb: int, hoist_blk: [int]) -> ([int], [int]) {
+    n = hoist_blk.len;
+    deg = loop i {
+        initial .d = fill_ints(nb, 0);
+        while i < n;
+        tb = gi(hoist_blk, i, OP[#none]);
+        if tb >= 0 && tb < nb {
+            d' = si(d, tb, gi(d, tb, 0) + 1);
+        };
+    }.d;
+    ps = loop b {
+        initial .off = fill_ints(nb + 1, 0);
+        initial .cur = fill_ints(nb, 0);
+        initial .acc = 0;
+        while b < nb;
+        nxt = acc + gi(deg, b, 0);
+        (off', cur', acc') = (si(off, b + 1, nxt), si(cur, b, acc), nxt);
+    };
+    items = loop i {
+        initial .cur = ps.cur;
+        initial .out = fill_ints(ps.acc, OP[#none]);
+        while i < n;
+        tb = gi(hoist_blk, i, OP[#none]);
+        if tb >= 0 && tb < nb {
+            pos = gi(cur, tb, 0);
+            (cur', out') = (si(cur, tb, pos + 1), si(out, pos, i));
+        };
+    }.out;
+    (ps.off, items)
+}
+
+/// Computes `O(I + B)` new vreg map for compaction, aliasing, and pre-terminator hoisting.
+local build_rebuild_vmap(f: IrFunc, dead: [int], alias: [int], hoff: [int], hitems: [int]) -> [int] {
+    (n, nb) = (f.ops.len, f.num_blocks);
+    p1 = loop b {
+        initial .vm = fill_ints(n, OP[#none]);
+        initial .nv = 0;
+        while b < nb;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        body = loop k {
+            initial .m = vm;
+            initial .c = nv;
+            while k + 1 < bl;
+            idx = bs + k;
+            if gi(dead, idx, 0) == 0 {
+                (m', c') = (si(m, idx, c), c + 1);
+            };
+        };
+        (hs, he) = (gi(hoff, b, 0), gi(hoff, b + 1, 0));
+        hoist = loop k {
+            initial .m = body.m;
+            initial .c = body.c;
+            while hs + k < he;
+            hi = gi(hitems, hs + k, OP[#none]);
+            if hi >= 0 && hi < n {
+                (m', c') = (si(m, hi, c), c + 1);
+            };
+        };
+        if bl > 0 {
+            ti = bs + bl - 1;
+            (vm', nv') = (si(hoist.m, ti, hoist.c), hoist.c + 1);
+        } else {
+            (vm', nv') = (hoist.m, hoist.c);
+        };
+    };
+    loop i {
+        initial .v = p1.vm;
+        while i < n;
+        a = gi(alias, i, OP[#none]);
+        if a >= 0 {
+            v' = si(v, i, gi(p1.vm, a, OP[#none]));
+        };
+    }.v
+}
+
+/// Appends one remapped instruction [idx] from [f] into [acc], applying [vm] and [swap_comm].
+local emit_mapped_inst(f: IrFunc, vm: [int], swap_comm: [int], acc: IrFunc, idx: int) -> IrFunc {
+    (op, u0, u1, u2) = (gi(f.ops, idx, 0), gi(f.a0, idx, 0), gi(f.a1, idx, 0), gi(f.a2, idx, 0));
+    a0m = if ir_uses_a0(op) then gi(vm, u0, OP[#none]) else u0;
+    (ca, pd, ps, n0, n1, n2) = if op == IR[#jmp] {
+        base = acc.phi_dsts.len;
+        pr = loop k {
+            initial .ds = acc.phi_dsts;
+            initial .ss = acc.phi_srcs;
+            while k < u2;
+            (d, s) = (gi(f.phi_dsts, u1 + k, OP[#none]), gi(f.phi_srcs, u1 + k, OP[#none]));
+            (ds', ss') = (ds.push(gi(vm, d, OP[#none])), ss.push(gi(vm, s, OP[#none])));
+        };
+        (acc.call_args, pr.ds, pr.ss, u0, if u2 > 0 then base else 0, u2)
+    } else if op == IR[#br_if] {
+        (acc.call_args, acc.phi_dsts, acc.phi_srcs, a0m, u1, u2)
+    } else if ir_uses_call_args(op) {
+        base = acc.call_args.len;
+        ca2 = loop k {
+            initial .c = acc.call_args;
+            while k < u2;
+            c' = c.push(gi(vm, gi(f.call_args, u1 + k, OP[#none]), OP[#none]));
+        }.c;
+        (ca2, acc.phi_dsts, acc.phi_srcs, a0m, if u2 > 0 then base else 0, u2)
+    } else {
+        a1m = if ir_uses_a1(op) then gi(vm, u1, OP[#none]) else u1;
+        a2m = if ir_uses_a2(op) then gi(vm, u2, OP[#none]) else u2;
+        (o0, o1) = if gi(swap_comm, idx, 0) != 0 then (a1m, a0m) else (a0m, a1m);
+        (acc.call_args, acc.phi_dsts, acc.phi_srcs, o0, o1, a2m)
+    };
+    acc with {
+        ops = acc.ops.push(op),
+        types = acc.types.push(gi(f.types, idx, 0)),
+        a0 = acc.a0.push(n0),
+        a1 = acc.a1.push(n1),
+        a2 = acc.a2.push(n2),
+        imm = acc.imm.push(gi(f.imm, idx, 0)),
+        secret = acc.secret.push(gi(f.secret, idx, 0)),
+        call_args = ca,
+        phi_dsts = pd,
+        phi_srcs = ps,
+    }
+}
+
+/// Rebuilds [f] in `O(I + B + E)` applying dead-code compaction, aliasing, commutative swaps, and
+/// pre-terminator hoisting, failing closed with `#invalidInst` if `ir_validate` rejects the output.
+v11_gvn_rebuild_ir(f: IrFunc, dead: [int], alias: [int], swap_comm: [int], hoist_blk: [int]) -> IrFunc
+    | #invalidInst {
+    nb = f.num_blocks;
+    (hoff, hitems) = build_hoist_csr(nb, hoist_blk);
+    vm = build_rebuild_vmap(f, dead, alias, hoff, hitems);
+    z: [int] = [];
+    e0 = f with { num_blocks = 0, block_start = z, block_len = z, ops = z, types = z, a0 = z, a1 = z };
+    empty = e0 with { a2 = z, imm = z, secret = z, call_args = z, phi_dsts = z, phi_srcs = z };
+    cand = loop b {
+        initial .acc = empty;
+        while b < nb;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        a1 = loop k {
+            initial .ia = acc;
+            while k + 1 < bl;
+            if gi(dead, bs + k, 0) == 0 {
+                ia' = emit_mapped_inst(f, vm, swap_comm, ia, bs + k);
+            };
+        }.ia;
+        (hs, he) = (gi(hoff, b, 0), gi(hoff, b + 1, 0));
+        a2 = loop k {
+            initial .ia = a1;
+            while hs + k < he;
+            hi = gi(hitems, hs + k, OP[#none]);
+            if hi >= 0 && hi < f.ops.len {
+                ia' = emit_mapped_inst(f, vm, swap_comm, ia, hi);
+            };
+        }.ia;
+        a3 = if bl > 0 then emit_mapped_inst(f, vm, swap_comm, a2, bs + bl - 1) else a2;
+        acc' = a3 with {
+            num_blocks = a3.num_blocks + 1,
+            block_start = a3.block_start.push(ns),
+            block_len = a3.block_len.push(a3.ops.len - ns),
+        };
+    }.acc;
+    if ir_validate(cand) is [int] then cand else #invalidInst
+}
+
+/// Returns `true` iff instruction [i]'s SSA operands are all outside [in_lp] and dominate [pre].
+v11_gvn_ops_outside_loop(f: IrFunc, dom: DomTree, vblk: [int], in_lp: [int], i: int, pre: int) -> bool {
+    (op, u0, u1, u2) = (gi(f.ops, i, OP[#none]), gi(f.a0, i, 0), gi(f.a1, i, 0), gi(f.a2, i, 0));
+    (b0, b1, b2) = (gi(vblk, u0, OP[#none]), gi(vblk, u1, OP[#none]), gi(vblk, u2, OP[#none]));
+    ok0 = !ir_uses_a0(op) || b0 >= 0 && gi(in_lp, b0, 0) == 0 && ir_dom_dominates(dom, b0, pre);
+    ok1 = !ir_uses_a1(op) || b1 >= 0 && gi(in_lp, b1, 0) == 0 && ir_dom_dominates(dom, b1, pre);
+    ok2 = !ir_uses_a2(op) || b2 >= 0 && gi(in_lp, b2, 0) == 0 && ir_dom_dominates(dom, b2, pre);
+    ok0 && ok1 && ok2
+}
+
+/// Builds a canonical PRE expression key for hoistable instruction [i] (sorting commutative operands).
+v11_gvn_pre_inst_key(f: IrFunc, i: int) -> Utf8String {
+    (op, ty, im) = (gi(f.ops, i, OP[#none]), gi(f.types, i, 0), gi(f.imm, i, 0));
+    (r0, r1, r2) = (gi(f.a0, i, 0), gi(f.a1, i, 0), gi(f.a2, i, 0));
+    u0 = if ir_uses_a0(op) then r0 else 0;
+    u1 = if ir_uses_a1(op) then r1 else 0;
+    u2 = if ir_uses_a2(op) then r2 else 0;
+    (n0, n1) = if v11_gvn_is_comm(op, r2) && u0 > u1 then (u1, u0) else (u0, u1);
+    im_k = if v11_gvn_is_imm_op(op) || op == IR[#load_i64] || op == IR[#load_f64] then im else 0;
+    v11_gvn_expr_key(op, ty, n0, n1, u2, im_k)
+}
