@@ -1,0 +1,498 @@
+//! Standalone x86-64 AVX2+FMA 4×-unrolled loop vectorizer & memory-operand fusion pass (`PortCaps = []`).
+//!
+//! Recognizes inner `f64` reduction & map loops (dot product, AXPY/SAXPY, matmul k-loop, FFT butterfly,
+//! N-body force accumulation) over proven unit-stride flat arrays (`elem_rc == 0`, zero aliasing), emits
+//! 32-byte-aligned 4×-unrolled 256-bit `YMM` (`16 f64`/iter, 4 accumulators `ymm0..ymm3`) machine code with
+//! fused `vfmadd231pd`/`vfnmadd231pd ymm, ymm, [base + idx*8 + disp]`, `vhaddpd` + `vextractf128` horizontal
+//! reduction epilogue, `n % 16` scalar tail, and `vzeroupper; ret`. Fail-closed on `@cryptosafe`, `#secret`
+//! taint, missing `AVX2+FMA`, aliasing, RC elements, non-unit stride, and strict FP associativity/rounding.
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, gi};
+import inst.{CC, OP, REG, inst_ri, inst_rr};
+import ir.{IR, IrFunc, TY};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_propagate_secret};
+import isa_tiers.{isa_has_features};
+import lower.{UnitImage};
+import x64_enc_consts.{VEX};
+import x64_v11_avx2_fma_unroll_helpers.{
+    Avx2UnrollContract,
+    Avx2UnrollErr,
+    Avx2UnrollKind,
+    Avx2UnrollPlan,
+    Avx2UnrollStats,
+    V11_AVX2_FMA_MASK,
+    V11_OPC,
+    enc_hred4_accum,
+    v11_abs_alias,
+    v11_align32,
+    v11_alu,
+    v11_bcast,
+    v11_fma4,
+    v11_fmasd,
+    v11_fnm4,
+    v11_gpr,
+    v11_jcc,
+    v11_ld4,
+    v11_mk_unit,
+    v11_p32,
+    v11_sd_mem,
+    v11_st4,
+    v11_step_jb,
+    v11_store_pro,
+    v11_vec_lim,
+    v11_vz_ret,
+    verify_v11_avx2_stream,
+};
+
+/// Combined result of analyzing, emitting, and verifying a 4×-unrolled AVX2+FMA memory-fused kernel.
+struct Avx2UnrollResult { plan: Avx2UnrollPlan, unit: UnitImage, stats: Avx2UnrollStats }
+
+// --- 1. 4×-Unrolled AVX2+FMA Kernel Emitters (Dot, Matmul-K, N-Body, AXPY, FFT Butterfly) ---
+
+local zero_4acc(buf: [int], start_k: int) -> [int] = loop k {
+    initial .out = buf;
+    while k < 4;
+    r = start_k + k;
+    out' = if r < 4 then v11_alu(out, 1, VEX[#pp_66], V11_OPC[#vxorpd], r, r, r) else out;
+}.out;
+
+/// Emits 4×-unrolled reduction (`#dotFma`, `#matmulK`, `#nbodyForce`): `16 f64`/iter across `ymm0..ymm3`,
+/// fused `vfmadd231pd ymm, ymm, [rsi + rcx*8 + disp]`, `vhaddpd`+`vextractf128` epilogue, & scalar tail.
+local emit_unroll4_red(kind: Avx2UnrollKind) -> [int] | Avx2UnrollErr {
+    (is_mm, is_nb) = (kind is #matmulK, kind is #nbodyForce);
+    b0 = if is_nb then v11_bcast([], 8, 0) else [];
+    b1 = if is_mm then b0 else v11_alu(b0, 1, VEX[#pp_66], V11_OPC[#vxorpd], 0, 0, 0);
+    (b2, j_le) = v11_jcc(v11_gpr(b1, [inst_rr(OP[#test_rr], REG[#rdx], REG[#rdx])]), CC[#le]);
+    b3 = if is_mm then zero_4acc(v11_alu(b2, 0, VEX[#pp_66], V11_OPC[#vmovapd], 8, 0, 0), 0) else zero_4acc(
+        b2,
+        1,
+    );
+    (b4, j_lt) = v11_vec_lim(
+        v11_gpr(b3, [inst_rr(EXT_OP[#xor32_rr], REG[#rcx], REG[#rcx])]),
+        REG[#r8],
+        REG[#rdx],
+    );
+    b5 = v11_align32(b4);
+    lp = b5.len;
+    b6 = loop k {
+        initial .c = b5;
+        while k < 4;
+        d = k * 32;
+        c1 = v11_ld4(c, 4 + k, REG[#rdi], REG[#rcx], d);
+        c2 = if is_nb then v11_alu(c1, 1, VEX[#pp_66], V11_OPC[#vsubpd], 4 + k, 4 + k, 8) else c1;
+        c' = v11_fma4(c2, k, 4 + k, REG[#rsi], REG[#rcx], d);
+    }.c;
+    b7 = v11_step_jb(b6, REG[#rcx], REG[#r8], 16, lp);
+    b8 = match enc_hred4_accum(b7) { #invalidInst -> [], nb -> nb };
+    if b8.len == 0 { #invalidInst } else {
+        (b9, j_ae) = v11_jcc(
+            v11_gpr(v11_p32(b8, j_lt, b8.len), [inst_rr(OP[#cmp_rr], REG[#rcx], REG[#rdx])]),
+            CC[#ae],
+        );
+        tlp = b9.len;
+        t0 = v11_sd_mem(b9, 1, REG[#rdi], REG[#rcx], false);
+        t1 = if is_nb then v11_alu(t0, 0, VEX[#pp_f2], V11_OPC[#vsubpd], 1, 1, 8) else t0;
+        b10 = v11_step_jb(v11_fmasd(t1, 0, 1, REG[#rsi], REG[#rcx], false), REG[#rcx], REG[#rdx], 1, tlp);
+        b11 = v11_p32(b10, j_ae, b10.len);
+        b12 = if is_mm then v11_alu(b11, 0, VEX[#pp_f2], V11_OPC[#vaddpd], 0, 0, 8) else b11;
+        v11_vz_ret(v11_p32(b12, j_le, b12.len))
+    }
+}
+
+/// Emits 4×-unrolled AXPY/SAXPY (`y: rdi, x: rsi, n: rdx, alpha: xmm0 -> rax=n`) with fused
+/// `vfmadd231pd ymm{0..3}, ymm8, [rsi + rcx*8 + disp]`, overlap guard, and scalar tail.
+local emit_unroll4_axpy() -> [int] {
+    (b0, j_le) = v11_store_pro(REG[#rdx], REG[#rcx]);
+    (b1, j_al) = v11_jcc(
+        v11_gpr(
+            v11_bcast(b0, 8, 0),
+            [
+                inst_rr(OP[#mov_rr], REG[#r10], REG[#rdi]),
+                inst_rr(OP[#sub_rr], REG[#r10], REG[#rsi]),
+                inst_ri(OP[#sub_ri], REG[#r10], 1),
+                inst_ri(OP[#cmp_ri], REG[#r10], 127),
+            ],
+        ),
+        CC[#b],
+    );
+    (b2, j_lt) = v11_vec_lim(b1, REG[#r8], REG[#rdx]);
+    b3 = v11_align32(b2);
+    lp = b3.len;
+    b4 = loop k {
+        initial .c = b3;
+        while k < 4;
+        c' = v11_ld4(c, k, REG[#rdi], REG[#rcx], k * 32);
+    }.c;
+    b5 = loop k {
+        initial .c = b4;
+        while k < 4;
+        c' = v11_fma4(c, k, 8, REG[#rsi], REG[#rcx], k * 32);
+    }.c;
+    b6 = loop k {
+        initial .c = b5;
+        while k < 4;
+        c' = v11_st4(c, k, REG[#rdi], REG[#rcx], k * 32);
+    }.c;
+    b7 = v11_step_jb(b6, REG[#rcx], REG[#r8], 16, lp);
+    (b8, j_ae) = v11_jcc(
+        v11_gpr(
+            v11_p32(v11_p32(b7, j_al, b7.len), j_lt, b7.len),
+            [inst_rr(OP[#cmp_rr], REG[#rcx], REG[#rdx])],
+        ),
+        CC[#ae],
+    );
+    tlp = b8.len;
+    t2 = v11_sd_mem(
+        v11_fmasd(v11_sd_mem(b8, 1, REG[#rdi], REG[#rcx], false), 1, 8, REG[#rsi], REG[#rcx], false),
+        1,
+        REG[#rdi],
+        REG[#rcx],
+        true,
+    );
+    b9 = v11_step_jb(t2, REG[#rcx], REG[#rdx], 1, tlp);
+    v11_vz_ret(v11_p32(v11_p32(b9, j_ae, b9.len), j_le, b9.len))
+}
+
+/// Emits 4×-unrolled radix-2 FFT butterfly (`u: rdi, v: rsi, w: rdx, n: rcx -> rax=n`) using fused
+/// `vfmadd231pd` (`u + v*w`) + `vfnmadd231pd` (`u - v*w`), overlap guards, and scalar tail.
+local emit_unroll4_butterfly() -> [int] {
+    (b0, j_le) = v11_store_pro(REG[#rcx], REG[#r8]);
+    (b1, j1) = v11_abs_alias(b0, REG[#rdi], REG[#rsi]);
+    (b2, j2) = v11_abs_alias(b1, REG[#rdi], REG[#rdx]);
+    (b3, j3) = v11_abs_alias(b2, REG[#rsi], REG[#rdx]);
+    (b4, j_lt) = v11_vec_lim(b3, REG[#r9], REG[#rcx]);
+    b5 = v11_align32(b4);
+    lp = b5.len;
+    b6 = loop k {
+        initial .c = b5;
+        while k < 4;
+        d = k * 32;
+        c1 = v11_alu(v11_ld4(c, k, REG[#rdi], REG[#r8], d), 1, VEX[#pp_66], V11_OPC[#vmovapd], 8 + k, 0, k);
+        c2 = v11_ld4(c1, 4 + k, REG[#rsi], REG[#r8], d);
+        c3 = v11_fnm4(v11_fma4(c2, k, 4 + k, REG[#rdx], REG[#r8], d), 8 + k, 4 + k, REG[#rdx], REG[#r8], d);
+        c' = v11_st4(v11_st4(c3, k, REG[#rdi], REG[#r8], d), 8 + k, REG[#rsi], REG[#r8], d);
+    }.c;
+    b7 = v11_step_jb(b6, REG[#r8], REG[#r9], 16, lp);
+    b7p = v11_p32(v11_p32(v11_p32(v11_p32(b7, j1, b7.len), j2, b7.len), j3, b7.len), j_lt, b7.len);
+    (b8, j_ae) = v11_jcc(v11_gpr(b7p, [inst_rr(OP[#cmp_rr], REG[#r8], REG[#rcx])]), CC[#ae]);
+    tlp = b8.len;
+    t1 = v11_alu(v11_sd_mem(b8, 0, REG[#rdi], REG[#r8], false), 0, VEX[#pp_66], V11_OPC[#vmovapd], 2, 0, 0);
+    t2 = v11_sd_mem(t1, 1, REG[#rsi], REG[#r8], false);
+    t3 = v11_fmasd(v11_fmasd(t2, 0, 1, REG[#rdx], REG[#r8], false), 2, 1, REG[#rdx], REG[#r8], true);
+    t4 = v11_sd_mem(v11_sd_mem(t3, 0, REG[#rdi], REG[#r8], true), 2, REG[#rsi], REG[#r8], true);
+    b9 = v11_step_jb(t4, REG[#r8], REG[#rcx], 1, tlp);
+    v11_vz_ret(v11_p32(v11_p32(b9, j_ae, b9.len), j_le, b9.len))
+}
+
+// --- 2. Dominator-Based Multi-Block Natural-Loop IR Analyzer & Entrypoints ---
+
+local struct LoopCx { f: IrFunc, d: DomTree, vb: [int], hdr: int, body: int, iv: int }
+
+local iop(f: IrFunc, v: int) -> int = if v >= 0 then gi(f.ops, v, -1) else -1;
+
+local ia0(f: IrFunc, v: int) -> int = if v >= 0 then gi(f.a0, v, -1) else -1;
+
+local ia1(f: IrFunc, v: int) -> int = if v >= 0 then gi(f.a1, v, -1) else -1;
+
+local ia2(f: IrFunc, v: int) -> int = if v >= 0 then gi(f.a2, v, -1) else -1;
+
+local is_c64(f: IrFunc, v: int, k: int) -> bool = iop(f, v) == IR[#const_i64] && gi(f.imm, v, 0) == k;
+
+local is_inv(cx: LoopCx, v: int) -> bool = v >= 0
+    && gi(cx.vb, v, -1) >= 0
+    && gi(cx.vb, v, -1) != cx.hdr
+    && gi(cx.vb, v, -1) != cx.body
+    && ir_dom_dominates(cx.d, gi(cx.vb, v, -1), cx.hdr);
+
+local is_stride8(f: IrFunc, v: int, iv: int) -> bool = gi(f.imm, v, 0) == 0
+    && (iop(f, v) == IR[#shl] && ia0(f, v) == iv && is_c64(f, ia1(f, v), 3)
+        || iop(f, v) == IR[#mul]
+            && (ia0(f, v) == iv && is_c64(f, ia1(f, v), 8) || ia1(f, v) == iv && is_c64(f, ia0(f, v), 8)));
+
+local u8_base(cx: LoopCx, v: int) -> int = if iop(cx.f, v) != IR[#add] || gi(cx.f.imm, v, 0) != 0 {
+    -1
+} else if is_stride8(cx.f, ia1(cx.f, v), cx.iv) && is_inv(cx, ia0(cx.f, v)) {
+    ia0(cx.f, v)
+} else if is_stride8(cx.f, ia0(cx.f, v), cx.iv) && is_inv(cx, ia1(cx.f, v)) { ia1(cx.f, v) } else { -1 };
+
+local ld_f64_base(cx: LoopCx, v: int) -> int {
+    m = if iop(cx.f, v) == IR[#f64_from_bits] then ia0(cx.f, v) else v;
+    o = iop(cx.f, m);
+    if (o == IR[#load_f64] && m == v || o == IR[#load_i64] && m != v) && gi(cx.f.imm, m, 0) == 0 {
+        u8_base(cx, ia0(cx.f, m))
+    } else { -1 }
+}
+
+local phi_src(f: IrFunc, ji: int, dst: int) -> int = loop k {
+    initial .hit = -1;
+    while k < ia2(f, ji) && hit < 0;
+    if gi(f.phi_dsts, ia1(f, ji) + k, -1) == dst {
+        hit' = gi(f.phi_srcs, ia1(f, ji) + k, -1);
+    };
+}.hit;
+
+local acc_init_zero(f: IrFunc, h: int, body: int, acc: int) -> bool {
+    r = loop b {
+        initial .fd = false;
+        initial .z = true;
+        while b < f.num_blocks;
+        ji = gi(f.block_start, b, 0) + gi(f.block_len, b, 0) - 1;
+        if b != body && iop(f, ji) == IR[#jmp] && ia0(f, ji) == h {
+            sv = phi_src(f, ji, acc);
+            if sv >= 0 {
+                iz = iop(f, sv) == IR[#const_f64] && gi(f.imm, sv, 0) == 0
+                    || iop(f, sv) == IR[#f64_from_bits] && is_c64(f, ia0(f, sv), 0);
+                (fd', z') = (true, z && iz);
+            };
+        };
+    };
+    r.fd && r.z
+}
+
+local is_dx_sub(cx: LoopCx, v: int) -> bool = iop(cx.f, v) == IR[#fsub]
+    && ld_f64_base(cx, ia0(cx.f, v)) >= 0
+    && is_inv(cx, ia1(cx.f, v));
+
+local classify_red(cx: LoopCx, acc: int, anx: int, z0: bool) -> (Avx2UnrollKind | #none, bool) {
+    f = cx.f;
+    (o, x, y, z) = (iop(f, anx), ia0(f, anx), ia1(f, anx), ia2(f, anx));
+    (px, py, ct) = if o == IR[#fma] && z == acc { (x, y, false) } else if o == IR[#fadd]
+        && (x == acc || y == acc) {
+        rhs = if x == acc then y else x;
+        if iop(f, rhs) == IR[#fmul] then (ia0(f, rhs), ia1(f, rhs), true) else (-1, -1, false)
+    } else { (-1, -1, false) };
+    if px < 0 || py < 0 { (#none, false) } else if is_dx_sub(cx, px) && ld_f64_base(cx, py) >= 0
+        || is_dx_sub(cx, py) && ld_f64_base(cx, px) >= 0 { (#nbodyForce, ct) } else if ld_f64_base(cx, px)
+        >= 0
+        && ld_f64_base(cx, py) >= 0 { (if z0 then #dotFma else #matmulK, ct) } else { (#none, false) }
+}
+
+local store_f64_val(f: IrFunc, s: int) -> int = if iop(f, s) == IR[#store_f64] { ia1(f, s) } else if iop(
+    f,
+    ia1(f, s),
+)
+    == IR[#f64_to_bits] { ia0(f, ia1(f, s)) } else { -1 };
+
+local classify_stores(cx: LoopCx, s0: int, s1: int) -> (Avx2UnrollKind | #none, bool) {
+    f = cx.f;
+    if s1 < 0 {
+        (ob, v) = (u8_base(cx, ia0(f, s0)), store_f64_val(f, s0));
+        if ob < 0 || v < 0 { (#none, false) } else if iop(f, v) == IR[#fma]
+            && ld_f64_base(cx, ia2(f, v)) == ob {
+            ok = ld_f64_base(cx, ia0(f, v)) >= 0 && is_inv(cx, ia1(f, v))
+                || ld_f64_base(cx, ia1(f, v)) >= 0 && is_inv(cx, ia0(f, v));
+            if ok then (#axpyFma, false) else (#none, false)
+        } else if iop(f, v) == IR[#fadd] {
+            (x, y) = (ia0(f, v), ia1(f, v));
+            pr = if ld_f64_base(cx, x) == ob then y else if ld_f64_base(cx, y) == ob then x else -1;
+            ok = iop(f, pr) == IR[#fmul]
+                && (ld_f64_base(cx, ia0(f, pr)) >= 0 && is_inv(cx, ia1(f, pr))
+                    || ld_f64_base(cx, ia1(f, pr)) >= 0 && is_inv(cx, ia0(f, pr)));
+            if ok then (#axpyFma, true) else (#none, false)
+        } else { (#none, false) }
+    } else {
+        (ob0, ob1, v0, v1) = (
+            u8_base(cx, ia0(f, s0)),
+            u8_base(cx, ia0(f, s1)),
+            store_f64_val(f, s0),
+            store_f64_val(f, s1),
+        );
+        ok = ob0 >= 0
+            && ob1 >= 0
+            && ob0 != ob1
+            && v0 >= 0
+            && v1 >= 0
+            && (iop(f, v0) == IR[#fadd] && iop(f, v1) == IR[#fsub]
+                || iop(f, v0) == IR[#fma] && (iop(f, v1) == IR[#fsub] || iop(f, v1) == IR[#fma]));
+        if ok then (#fftButterfly, iop(f, v0) != IR[#fma] || iop(f, v1) != IR[#fma]) else (#none, false)
+    }
+}
+
+local build_plan(
+    k: Avx2UnrollKind,
+    ct: bool,
+    h: int,
+    b: int,
+    ex: int,
+    hf: int,
+    c: Avx2UnrollContract,
+) -> Avx2UnrollPlan | Avx2UnrollErr {
+    red = k is #dotFma || k is #matmulK || k is #nbodyForce;
+    if !red && !c.no_alias { #rejectedAliasing } else if red && !c.approx_fp && !c.canonical_tree_order
+        || ct && !c.approx_fp { #rejectedFpContract } else {
+        (sc16, v16, fm) = match k {
+            #dotFma -> (96, 11, 4),
+            #matmulK -> (96, 11, 4),
+            #nbodyForce -> (112, 15, 4),
+            #axpyFma -> (112, 15, 4),
+            #fftButterfly -> (176, 31, 8),
+        };
+        Avx2UnrollPlan(
+            kind: k,
+            hdr: h,
+            body: b,
+            ex:,
+            unroll_factor: 4,
+            elems_per_iter: 16,
+            accum_count: 4,
+            fused_fma_per_iter: fm,
+            scalar_insts_per_16: sc16,
+            vec_insts_per_16: v16,
+            uses_fma_contract: ct,
+            needs_alias_guard: !red,
+            host_features: hf,
+        )
+    }
+}
+
+local op_allowed(o: int) -> bool = o == IR[#const_i64]
+    || o == IR[#const_f64]
+    || o == IR[#add]
+    || o == IR[#mul]
+    || o == IR[#shl]
+    || o >= IR[#fadd] && o <= IR[#fmul]
+    || o == IR[#fma]
+    || o == IR[#load_i64]
+    || o >= IR[#f64_to_bits] && o <= IR[#load_f64];
+
+local scan_body(f: IrFunc, taint: [int], bs: int, bl: int) -> (int, int, int, int) {
+    r = loop k {
+        initial .er = 0;
+        initial .stc = 0;
+        initial .s0 = -1;
+        initial .s1 = -1;
+        while k < bl - 1 && er == 0;
+        (i, o) = (bs + k, iop(f, bs + k));
+        if gi(taint, i, 0) != 0 {
+            er' = 1;
+        } else if o == IR[#store_f64] || o == IR[#store_i64] {
+            (stc', s0', s1') = (stc + 1, if stc == 0 then i else s0, if stc == 1 then i else s1);
+        } else if !op_allowed(o) {
+            er' = 2;
+        };
+    };
+    (r.er, r.stc, r.s0, r.s1)
+}
+
+local analyze_hdr(
+    f: IrFunc,
+    d: DomTree,
+    vb: [int],
+    taint: [int],
+    h: int,
+    hf: int,
+    c: Avx2UnrollContract,
+) -> Avx2UnrollPlan | Avx2UnrollErr {
+    (hs, hl) = (gi(f.block_start, h, 0), gi(f.block_len, h, 0));
+    (ci, bi) = (hs + hl - 2, hs + hl - 1);
+    if hl < 3 || iop(f, ci) != IR[#cmp] || iop(f, bi) != IR[#br_if] || ia0(f, bi) != ci {
+        #noVectorizableLoop
+    } else if gi(taint, ci, 0) != 0 { #cryptosafeViolation } else {
+        nb = loop k {
+            initial .n = 0;
+            while k < hl - 2 && iop(f, hs + k) == IR[#block_param];
+            n' = n + 1;
+        }.n;
+        (t1, t2) = (ia1(f, bi), ia2(f, bi));
+        (body, ex) = if ir_dom_dominates(d, h, t1) && t1 != h && !ir_dom_dominates(d, t1, h) {
+            (t1, t2)
+        } else if ir_dom_dominates(d, h, t2) && t2 != h { (t2, t1) } else { (-1, -1) };
+        (bs, bl) = if body >= 0 then (gi(f.block_start, body, 0), gi(f.block_len, body, 0)) else (0, 0);
+        j2 = bs + bl - 1;
+        if nb != 1 && nb != 2
+            || body < 0
+            || bl < 2
+            || iop(f, j2) != IR[#jmp]
+            || ia0(f, j2) != h
+            || ia2(f, j2) != nb { #noVectorizableLoop } else {
+            (iv, acc) = if nb == 1 { (hs, -1) } else if gi(f.types, hs, 0) == TY[#i64]
+                && gi(f.types, hs + 1, 0) == TY[#f64] { (hs, hs + 1) } else if gi(f.types, hs + 1, 0)
+                == TY[#i64]
+                && gi(f.types, hs, 0) == TY[#f64] { (hs + 1, hs) } else { (-1, -1) };
+            inx = phi_src(f, j2, iv);
+            st1 = iop(f, inx) == IR[#add]
+                && (ia0(f, inx) == iv && is_c64(f, ia1(f, inx), 1)
+                    || ia1(f, inx) == iv && is_c64(f, ia0(f, inx), 1));
+            if iv < 0 || !st1 { #rejectedStride } else {
+                (ber, stc, s0, s1) = scan_body(f, taint, bs, bl);
+                if ber == 1 { #cryptosafeViolation } else if ber != 0 { #noVectorizableLoop } else {
+                    cx = LoopCx(f:, d:, vb:, hdr: h, body:, iv:);
+                    (kr, ct) = if acc >= 0 && stc == 0 {
+                        classify_red(cx, acc, phi_src(f, j2, acc), acc_init_zero(f, h, body, acc))
+                    } else if acc < 0 && (stc == 1 || stc == 2) { classify_stores(cx, s0, s1) } else {
+                        (#none, false)
+                    };
+                    match kr { #none -> #rejectedStride, k -> build_plan(k, ct, h, body, ex, hf, c) }
+                }
+            }
+        }
+    }
+}
+
+/// Analyzes [fn] for a 4×-unrolled AVX2+FMA memory-fused inner loop under [host_features] and [contract].
+analyze_v11_avx2_fma_loop(fn: IrFunc, host_features: int, contract: Avx2UnrollContract) -> Avx2UnrollPlan
+    | Avx2UnrollErr = if fn.cryptosafe { #cryptosafeViolation } else if !isa_has_features(
+    host_features,
+    V11_AVX2_FMA_MASK,
+) { #unsupportedFeature } else if !contract.elem_rc_zero { #rejectedElemRc } else if fn.num_blocks < 3
+    || fn.ops.len < 6 { #noVectorizableLoop } else {
+    match (ir_build_dom_tree(fn), ir_build_block_map(fn)) {
+        ((d is DomTree), (vb is [int])) -> {
+            taint = ir_propagate_secret(fn);
+            loop h {
+                initial .hit: Avx2UnrollPlan | Avx2UnrollErr = #noVectorizableLoop;
+                while h < fn.num_blocks && hit is #noVectorizableLoop;
+                if h > 0 && gi(d.tin, h, 0) > 0 {
+                    hit' = analyze_hdr(fn, d, vb, taint, h, host_features, contract);
+                };
+            }.hit
+        },
+        _ -> #noVectorizableLoop,
+    }
+};
+
+/// Emits and self-verifies a standalone SysV AMD64 4×-unrolled AVX2+FMA `UnitImage` for [kind].
+emit_v11_avx2_fma_unroll_unit(
+    kind: Avx2UnrollKind,
+    host_features: int,
+    cryptosafe: bool,
+    contract: Avx2UnrollContract,
+) -> (UnitImage, Avx2UnrollStats) | Avx2UnrollErr {
+    red = kind is #dotFma || kind is #matmulK || kind is #nbodyForce;
+    if cryptosafe { #cryptosafeViolation } else if !isa_has_features(host_features, V11_AVX2_FMA_MASK) {
+        #unsupportedFeature
+    } else if !contract.elem_rc_zero { #rejectedElemRc } else if !red && !contract.no_alias {
+        #rejectedAliasing
+    } else if red && !contract.approx_fp && !contract.canonical_tree_order { #rejectedFpContract } else {
+        raw: [int] | Avx2UnrollErr = match kind {
+            #dotFma -> emit_unroll4_red(#dotFma),
+            #matmulK -> emit_unroll4_red(#matmulK),
+            #nbodyForce -> emit_unroll4_red(#nbodyForce),
+            #axpyFma -> emit_unroll4_axpy(),
+            #fftButterfly -> emit_unroll4_butterfly(),
+        };
+        match raw {
+            (e is Avx2UnrollErr) -> e,
+            code -> match verify_v11_avx2_stream(code) {
+                #invalidInst -> #invalidInst,
+                stats -> (v11_mk_unit(code, host_features), stats),
+            },
+        }
+    }
+}
+
+/// End-to-end `x64_v11` AVX2+FMA 4×-unroll & memory-operand fusion pass over [fn].
+optimize_v11_avx2_fma_unroll_fn(
+    fn: IrFunc,
+    host_features: int,
+    contract: Avx2UnrollContract,
+) -> Avx2UnrollResult | Avx2UnrollErr = match analyze_v11_avx2_fma_loop(fn, host_features, contract) {
+    (e is Avx2UnrollErr) -> e,
+    plan -> match emit_v11_avx2_fma_unroll_unit(plan.kind, host_features, fn.cryptosafe, contract) {
+        (e is Avx2UnrollErr) -> e,
+        (unit, stats) -> Avx2UnrollResult(plan:, unit:, stats:),
+    },
+};

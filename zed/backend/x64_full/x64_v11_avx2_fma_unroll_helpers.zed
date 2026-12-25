@@ -1,0 +1,497 @@
+//! Algorithmic VEX-128/256 SIB*8 encoders, types, and byte-exact stream verifier for
+//! `x64_v11_avx2_fma_unroll` (`zed/backend/x64_full/`, `PortCaps = []`).
+//!
+//! Encodes shortest canonical 2/3-byte VEX instructions with `[base + idx*8 + disp]` memory operands
+//! (`vfmadd231pd`, `vfnmadd231pd`, `vmovupd`, `vfmadd231sd`, `vfnmadd231sd`, `vmovsd`), `vhaddpd`, and
+//! `vextractf128`, and verifies every emitted byte against Intel SDM canonical encodings + `vzeroupper`.
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, append_ints, fits_i32, fits_i8, push_u32, si};
+import decode.{decode_inst};
+import decode_mem.{byte_at, decode_mem_op};
+import encode.{encode_inst};
+import encode_simd.{calc_modrm_rr, reg_ok};
+import inst.{CC, OP, REG, X64Inst, inst_ri, inst_rr, inst_zero, mk_inst};
+import isa_tiers.{FEAT};
+import loop_align.{emit_nop_pad};
+import lower.{UnitImage};
+import x64_enc_consts.{EVEX, MODRM, REGBITS, SIB, VEX, WIDTH};
+
+/// Supported 4×-unrolled AVX2+FMA memory-fused inner-loop kernel classes.
+type Avx2UnrollKind = #dotFma | #axpyFma | #matmulK | #fftButterfly | #nbodyForce;
+
+/// Fail-closed status / rejection tags for `x64_v11` analysis, codegen, and verification.
+type Avx2UnrollErr = #invalidInst
+    | #unsupportedFeature
+    | #cryptosafeViolation
+    | #rejectedAliasing
+    | #rejectedElemRc
+    | #rejectedStride
+    | #rejectedFpContract
+    | #noVectorizableLoop;
+
+/// Proven flat-array, aliasing, and FP associativity/rounding contract for `x64_v11`.
+struct Avx2UnrollContract { elem_rc_zero: bool, no_alias: bool, approx_fp: bool, canonical_tree_order: bool }
+
+/// Analyzed 4×-unrolled AVX2+FMA loop plan with scalar-vs-vector instruction-count accounting.
+struct Avx2UnrollPlan {
+    kind: Avx2UnrollKind,
+    hdr: int,
+    body: int,
+    ex: int,
+    unroll_factor: int,
+    elems_per_iter: int,
+    accum_count: int,
+    fused_fma_per_iter: int,
+    scalar_insts_per_16: int,
+    vec_insts_per_16: int,
+    uses_fma_contract: bool,
+    needs_alias_guard: bool,
+    host_features: int,
+}
+
+/// Verified byte-stream metrics returned by [verify_v11_avx2_stream] and kernel emitters.
+struct Avx2UnrollStats {
+    total_bytes: int,
+    ymm_insts: int,
+    fused_fma_mem_insts: int,
+    vmovupd_insts: int,
+    vhaddpd_insts: int,
+    vextractf128_insts: int,
+    scalar_tail_insts: int,
+    has_vzeroupper: bool,
+}
+
+/// Composite ISA mask required by every `x64_v11` fused AVX2+FMA kernel (`AVX2 | FMA`).
+V11_AVX2_FMA_MASK = bitOr(FEAT[#avx2], FEAT[#fma]);
+
+/// Canonical wire opcode bytes for `x64_v11` VEX-128 / VEX-256 instructions.
+V11_OPC = {
+    #align32 -> 32,
+    #vmov_ld -> 16,
+    #vmov_st -> 17,
+    #vbc_ext -> 25,
+    #vmovapd -> 40,
+    #vxorpd -> 87,
+    #vaddpd -> 88,
+    #vsubpd -> 92,
+    #vzeroupper -> 119,
+    #vhaddpd -> 124,
+    #vfmadd231pd -> 184,
+    #vfmadd231sd -> 185,
+    #vfnmadd231pd -> 188,
+    #vfnmadd231sd -> 189,
+    #vzu_p1 -> 248,
+};
+
+// --- 1. Canonical Shortest VEX-128 / VEX-256 + SIB*8 Encoders ---
+
+local emit_vex_x(
+    buf: [int],
+    reg: int,
+    vvvv: int,
+    idx: int,
+    rm: int,
+    map: int,
+    w: int,
+    l: int,
+    pp: int,
+) -> [int] {
+    (r_inv, x_inv, b_inv) = (
+        1 - reg div REGBITS[#hi_step],
+        1 - idx div REGBITS[#hi_step],
+        1 - rm div REGBITS[#hi_step],
+    );
+    v_inv = REGBITS[#reg4_mask] - bitAnd(vvvv, REGBITS[#reg4_mask]);
+    l_bit = l * EVEX[#p1_fixed_bit];
+    if map == VEX[#map_0f] && w == 0 && x_inv == 1 && b_inv == 1 {
+        buf.push(VEX[#vex2]).push(r_inv * VEX[#bit7] + v_inv * MODRM[#reg_step] + l_bit + pp)
+    } else {
+        p1 = r_inv * VEX[#bit7] + x_inv * VEX[#bit6] + b_inv * VEX[#bit5] + map;
+        p2 = w * VEX[#bit7] + v_inv * MODRM[#reg_step] + l_bit + pp;
+        buf.push(VEX[#vex3]).push(p1).push(p2)
+    }
+}
+
+local emit_modrm_sib8(buf: [int], reg: int, base: int, idx: int, disp: int) -> [int] {
+    (r3, b3, i3) = (
+        bitAnd(reg, REGBITS[#low3_mask]),
+        bitAnd(base, REGBITS[#low3_mask]),
+        bitAnd(idx, REGBITS[#low3_mask]),
+    );
+    sib = SIB[#scale_max] * SIB[#scale_step] + i3 * MODRM[#reg_step] + b3;
+    if disp == 0 && b3 != MODRM[#rm_rip] {
+        buf.push(r3 * MODRM[#reg_step] + MODRM[#rm_sib]).push(sib)
+    } else if fits_i8(disp) {
+        buf
+            .push(MODRM[#mod_disp8] + r3 * MODRM[#reg_step] + MODRM[#rm_sib])
+            .push(sib)
+            .push(bitAnd(disp, WIDTH[#byte_mask]))
+    } else { push_u32(buf.push(MODRM[#mod_disp32] + r3 * MODRM[#reg_step] + MODRM[#rm_sib]).push(sib), disp) }
+}
+
+local sib_operands_ok(r: int, v: int, base: int, idx: int, disp: int) -> bool = reg_ok(r)
+    && reg_ok(v)
+    && reg_ok(base)
+    && reg_ok(idx)
+    && idx != SIB[#index_none]
+    && fits_i32(disp);
+
+/// Encodes fused memory-operand `vfmadd231pd ymm[dst], ymm[src1], [base + idx*8 + disp]`.
+enc_vfmadd231pd_sib(buf: [int], dst: int, src1: int, base: int, idx: int, disp: int) -> [int]
+    | #invalidInst = if !sib_operands_ok(dst, src1, base, idx, disp) { #invalidInst } else {
+    v11_fma4(buf, dst, src1, base, idx, disp)
+};
+
+/// Encodes fused memory-operand `vfnmadd231pd ymm[dst], ymm[src1], [base + idx*8 + disp]`.
+enc_vfnmadd231pd_sib(buf: [int], dst: int, src1: int, base: int, idx: int, disp: int) -> [int]
+    | #invalidInst = if !sib_operands_ok(dst, src1, base, idx, disp) { #invalidInst } else {
+    v11_fnm4(buf, dst, src1, base, idx, disp)
+};
+
+/// Encodes 256-bit `vmovupd ymm, [base + idx*8 + disp]` (`is_store=false`) or store (`is_store=true`).
+enc_vmovupd_sib(buf: [int], reg: int, base: int, idx: int, disp: int, is_store: bool) -> [int]
+    | #invalidInst = if !sib_operands_ok(reg, 0, base, idx, disp) { #invalidInst } else if is_store {
+    v11_st4(buf, reg, base, idx, disp)
+} else { v11_ld4(buf, reg, base, idx, disp) };
+
+/// Encodes 256-bit `vhaddpd ymm[dst], ymm[s1], ymm[s2]` (`VEX.256.66.0F.W0 7C /r`).
+enc_vhaddpd_ymm(buf: [int], dst: int, s1: int, s2: int) -> [int] | #invalidInst = if !reg_ok(dst)
+    || !reg_ok(s1)
+    || !reg_ok(s2) { #invalidInst } else { v11_alu(buf, 1, VEX[#pp_66], V11_OPC[#vhaddpd], dst, s1, s2) };
+
+/// Encodes `vextractf128 xmm[dst_xmm], ymm[src_ymm], imm8` (`VEX.256.66.0F3A.W0 19 /r ib`).
+enc_vextractf128_rr(buf: [int], dst_xmm: int, src_ymm: int, imm8: int) -> [int] | #invalidInst = if !reg_ok(
+    dst_xmm,
+)
+    || !reg_ok(src_ymm)
+    || imm8 < 0
+    || imm8 > 1 { #invalidInst } else {
+    emit_vex_x(buf, src_ymm, 0, 0, dst_xmm, VEX[#map_0f3a], 0, 1, VEX[#pp_66])
+        .push(V11_OPC[#vbc_ext])
+        .push(calc_modrm_rr(src_ymm, dst_xmm))
+        .push(imm8)
+};
+
+/// Appends balanced 4-accumulator (`ymm0..ymm3 -> xmm0`) horizontal `f64` sum reduction (`vaddpd`, `vhaddpd`,
+/// `vextractf128`, `vaddsd`).
+enc_hred4_accum(buf: [int]) -> [int] | #invalidInst {
+    b0 = v11_alu(buf, 1, VEX[#pp_66], V11_OPC[#vaddpd], 0, 0, 1);
+    b1 = v11_alu(b0, 1, VEX[#pp_66], V11_OPC[#vaddpd], 2, 2, 3);
+    b2 = v11_alu(b1, 1, VEX[#pp_66], V11_OPC[#vaddpd], 0, 0, 2);
+    match enc_vhaddpd_ymm(b2, 0, 0, 0) {
+        #invalidInst -> #invalidInst,
+        b3 -> match enc_vextractf128_rr(b3, 1, 0, 1) {
+            #invalidInst -> #invalidInst,
+            b4 -> v11_alu(b4, 0, VEX[#pp_f2], V11_OPC[#vaddpd], 0, 0, 1),
+        },
+    }
+}
+
+/// Compact emitters for `x64_v11` loop bodies, scalar tails, GPR branches, and 32B loop alignment.
+v11_ld4(b: [int], r: int, bs: int, ix: int, d: int) -> [int] = emit_modrm_sib8(
+    emit_vex_x(b, r, 0, ix, bs, 1, 0, 1, 1).push(V11_OPC[#vmov_ld]),
+    r,
+    bs,
+    ix,
+    d,
+);
+
+v11_st4(b: [int], r: int, bs: int, ix: int, d: int) -> [int] = emit_modrm_sib8(
+    emit_vex_x(b, r, 0, ix, bs, 1, 0, 1, 1).push(V11_OPC[#vmov_st]),
+    r,
+    bs,
+    ix,
+    d,
+);
+
+v11_fma4(b: [int], d: int, s1: int, bs: int, ix: int, dp: int) -> [int] = emit_modrm_sib8(
+    emit_vex_x(b, d, s1, ix, bs, 2, 1, 1, 1).push(V11_OPC[#vfmadd231pd]),
+    d,
+    bs,
+    ix,
+    dp,
+);
+
+v11_fnm4(b: [int], d: int, s1: int, bs: int, ix: int, dp: int) -> [int] = emit_modrm_sib8(
+    emit_vex_x(b, d, s1, ix, bs, 2, 1, 1, 1).push(V11_OPC[#vfnmadd231pd]),
+    d,
+    bs,
+    ix,
+    dp,
+);
+
+v11_sd_mem(b: [int], r: int, bs: int, ix: int, st: bool) -> [int] = emit_modrm_sib8(
+    emit_vex_x(b, r, 0, ix, bs, 1, 0, 0, 3).push(if st then V11_OPC[#vmov_st] else V11_OPC[#vmov_ld]),
+    r,
+    bs,
+    ix,
+    0,
+);
+
+v11_fmasd(b: [int], d: int, s1: int, bs: int, ix: int, neg: bool) -> [int] = emit_modrm_sib8(
+    emit_vex_x(b, d, s1, ix, bs, 2, 1, 0, 1).push(
+        if neg then V11_OPC[#vfnmadd231sd] else V11_OPC[#vfmadd231sd],
+    ),
+    d,
+    bs,
+    ix,
+    0,
+);
+
+v11_bcast(b: [int], d: int, s: int) -> [int] = emit_vex_x(b, d, 0, 0, s, 2, 0, 1, 1)
+    .push(V11_OPC[#vbc_ext])
+    .push(calc_modrm_rr(d, s));
+
+v11_alu(b: [int], l: int, pp: int, opc: int, d: int, s1: int, s2: int) -> [int] = emit_vex_x(
+    b,
+    d,
+    s1,
+    0,
+    s2,
+    1,
+    0,
+    l,
+    pp,
+)
+    .push(opc)
+    .push(calc_modrm_rr(d, s2));
+
+v11_gpr(buf: [int], insts: [X64Inst]) -> [int] = loop i {
+    initial .out = buf;
+    while i < insts.len;
+    out' = match encode_inst(insts[i]) { #invalidInst -> out, bs -> append_ints(out, bs) };
+}.out;
+
+v11_jcc(buf: [int], cc: int) -> ([int], int) {
+    b1 = v11_gpr(buf, [mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, cc, 0, 0)]);
+    (b1, b1.len)
+}
+
+v11_p32(buf: [int], je: int, tgt: int) -> [int] {
+    d = tgt - je;
+    b0 = si(si(buf, je - 4, bitAnd(d, WIDTH[#byte_mask])), je - 3, bitAnd(shr(d, 8), WIDTH[#byte_mask]));
+    si(si(b0, je - 2, bitAnd(shr(d, 16), WIDTH[#byte_mask])), je - 1, bitAnd(shr(d, 24), WIDTH[#byte_mask]))
+}
+
+v11_align32(buf: [int]) -> [int] {
+    rem = buf.len mod V11_OPC[#align32];
+    (out, _) = emit_nop_pad(buf, if rem == 0 then 0 else V11_OPC[#align32] - rem)
+        else #invalidBudget -> @sentinel ((buf, 0));
+    out
+}
+
+v11_vz_ret(buf: [int]) -> [int] = v11_gpr(
+    buf.push(VEX[#vex2]).push(V11_OPC[#vzu_p1]).push(V11_OPC[#vzeroupper]),
+    [inst_zero(OP[#ret])],
+);
+
+v11_step_jb(buf: [int], idx: int, lim: int, step: int, tgt: int) -> [int] {
+    (b1, j) = v11_jcc(
+        v11_gpr(buf, [inst_ri(OP[#add_ri], idx, step), inst_rr(OP[#cmp_rr], idx, lim)]),
+        CC[#b],
+    );
+    v11_p32(b1, j, tgt)
+}
+
+v11_store_pro(n_reg: int, idx_reg: int) -> ([int], int) {
+    (b0, j_le) = v11_jcc(
+        v11_gpr([], [inst_rr(EXT_OP[#xor32_rr], REG[#rax], REG[#rax]), inst_rr(OP[#test_rr], n_reg, n_reg)]),
+        CC[#le],
+    );
+    b1 = v11_gpr(b0, [inst_rr(OP[#mov_rr], REG[#rax], n_reg), inst_rr(EXT_OP[#xor32_rr], idx_reg, idx_reg)]);
+    (b1, j_le)
+}
+
+v11_vec_lim(buf: [int], lim: int, n_reg: int) -> ([int], int) = v11_jcc(
+    v11_gpr(buf, [inst_rr(OP[#mov_rr], lim, n_reg), inst_ri(OP[#and_ri], lim, -16)]),
+    CC[#e],
+);
+
+v11_abs_alias(buf: [int], a: int, b: int) -> ([int], int) = v11_jcc(
+    v11_gpr(
+        buf,
+        [
+            inst_rr(OP[#mov_rr], REG[#r10], a),
+            inst_rr(OP[#sub_rr], REG[#r10], b),
+            inst_ri(OP[#add_ri], REG[#r10], 127),
+            inst_ri(OP[#cmp_ri], REG[#r10], 254),
+        ],
+    ),
+    CC[#be],
+);
+
+v11_mk_unit(code: [int], host_features: int) -> UnitImage = UnitImage(
+    code:,
+    reloc_offs: [],
+    reloc_kinds: [],
+    reloc_syms: [],
+    reloc_addends: [],
+    callee_count: 0,
+    spill_slots: 0,
+    sub_rsp: 0,
+    cryptosafe: false,
+    host_features:,
+);
+
+// --- 2. Byte-Exact VEX-128/256 + Canonical Multi-Byte NOP + GPR Stream Verifier ---
+
+local b_at(buf: [int], off: int) -> int = byte_at(buf, off) else #decodeError -> @sentinel -1;
+
+local zeros_ok(buf: [int], off: int, cnt: int) -> bool = loop k {
+    initial .ok = true;
+    while k < cnt && ok;
+    ok' = b_at(buf, off + k) == 0;
+}.ok;
+
+local dec_canon_nop_len(buf: [int], off: int) -> int {
+    (b0, b1, b2) = (b_at(buf, off), b_at(buf, off + 1), b_at(buf, off + 2));
+    if b0 == 144 { 1 } else if b0 == 102 && b1 == 144 { 2 } else {
+        p = if b0 == 102 && b1 == 15 && b2 == 31 { 1 } else if b0 == 15 && b1 == 31 { 0 } else { -1 };
+        if p < 0 { 0 } else {
+            m = b_at(buf, off + p + 2);
+            z = off + p + 3;
+            if m == 0 && p == 0 { 3 } else if m == 64 && p == 0 && zeros_ok(buf, z, 1) { 4 } else if m == 68
+                && zeros_ok(buf, z, 2) { 5 + p } else if m == 128 && p == 0 && zeros_ok(buf, z, 4) {
+                7
+            } else if m == 132 && zeros_ok(buf, z, 5) { 8 + p } else { 0 }
+        }
+    }
+}
+
+/// Decodes one VEX-128/256 instruction: `cls`: `1`=ymm_alu, `2`=fused_fma_mem, `3`=vmovupd, `4`=vhaddpd,
+/// `5`=vextractf128, `6`=xmm_scalar, `7`=vzeroupper.
+local dec_v11_vex(buf: [int], off: int) -> (int, int) {
+    v2 = b_at(buf, off) == VEX[#vex2];
+    (q1, q2, op, mo) = if v2 { (b_at(buf, off + 1), 0, b_at(buf, off + 2), off + 3) } else {
+        (b_at(buf, off + 1), b_at(buf, off + 2), b_at(buf, off + 3), off + 4)
+    };
+    if v2 && q1 == V11_OPC[#vzu_p1] && op == V11_OPC[#vzeroupper] {
+        return (off + 3, 7);
+    };
+    m = b_at(buf, mo);
+    if q1 < 0 || q2 < 0 || op < 0 || m < 0 {
+        return (-1, 0);
+    };
+    (mp, r, x, b, w, l, pp) = if v2 {
+        (
+            VEX[#map_0f],
+            1 - q1 div VEX[#bit7],
+            0,
+            0,
+            0,
+            bitAnd(q1 div EVEX[#p1_fixed_bit], 1),
+            bitAnd(q1, VEX[#pp_mask]),
+        )
+    } else {
+        (
+            bitAnd(q1, VEX[#map_mask]),
+            1 - q1 div VEX[#bit7],
+            1 - bitAnd(q1 div VEX[#bit6], 1),
+            1 - bitAnd(q1 div VEX[#bit5], 1),
+            q2 div VEX[#bit7],
+            bitAnd(q2 div EVEX[#p1_fixed_bit], 1),
+            bitAnd(q2, VEX[#pp_mask]),
+        )
+    };
+    rr = m div MODRM[#mod_disp8] == MODRM[#mod_reg_val];
+    nx = if rr { mo + 1 } else {
+        match decode_mem_op(buf, mo, r, x, b) { #decodeError -> -1, md -> md.next_off }
+    };
+    if nx < 0 { (-1, 0) } else if mp == VEX[#map_0f] && w == 0 && l == 1 && pp == VEX[#pp_66] {
+        c = if (op == V11_OPC[#vmov_ld] || op == V11_OPC[#vmov_st]) && !rr { 3 } else if op
+            == V11_OPC[#vhaddpd]
+            && rr { 4 } else if (op == V11_OPC[#vaddpd]
+            || op == V11_OPC[#vsubpd]
+            || op == V11_OPC[#vxorpd]
+            || op == V11_OPC[#vmovapd])
+            && rr { 1 } else { 0 };
+        if c > 0 then (nx, c) else (-1, 0)
+    } else if mp == VEX[#map_0f] && w == 0 && l == 0 && (pp == VEX[#pp_f2] || pp == VEX[#pp_66]) {
+        ok = pp == VEX[#pp_f2]
+            && (op == V11_OPC[#vmov_ld]
+                || op == V11_OPC[#vmov_st]
+                || op == V11_OPC[#vaddpd]
+                || op == V11_OPC[#vsubpd])
+            || pp == VEX[#pp_66] && op == V11_OPC[#vmovapd] && rr;
+        if ok then (nx, 6) else (-1, 0)
+    } else if mp == VEX[#map_0f38] && pp == VEX[#pp_66] {
+        c = if w == 1 && l == 1 && (op == V11_OPC[#vfmadd231pd] || op == V11_OPC[#vfnmadd231pd]) && !rr {
+            2
+        } else if w == 1 && l == 0 && (op == V11_OPC[#vfmadd231sd] || op == V11_OPC[#vfnmadd231sd]) {
+            6
+        } else if w == 0 && l == 1 && op == V11_OPC[#vbc_ext] && rr { 1 } else { 0 };
+        if c > 0 then (nx, c) else (-1, 0)
+    } else if mp == VEX[#map_0f3a]
+        && pp == VEX[#pp_66]
+        && w == 0
+        && l == 1
+        && op == V11_OPC[#vbc_ext]
+        && rr
+        && b_at(buf, nx) >= 0
+        && b_at(buf, nx) <= 1 { (nx + 1, 5) } else { (-1, 0) }
+}
+
+/// Verifies every byte of emitted `x64_v11` AVX2+FMA machine code, enforcing canonical decode & `vzeroupper`.
+verify_v11_avx2_stream(buf: [int]) -> Avx2UnrollStats | #invalidInst {
+    if buf.len == 0 {
+        return #invalidInst;
+    };
+    st = loop {
+        initial .off = 0;
+        initial .ym = 0;
+        initial .fm = 0;
+        initial .vm = 0;
+        initial .vh = 0;
+        initial .ve = 0;
+        initial .sc = 0;
+        initial .vz = false;
+        initial .dirty = false;
+        initial .bad = false;
+        while off < buf.len && !bad;
+        b0 = b_at(buf, off);
+        nl = dec_canon_nop_len(buf, off);
+        if nl > 0 {
+            off' = off + nl;
+        } else if b0 == VEX[#vex2] || b0 == VEX[#vex3] {
+            (nx, c) = dec_v11_vex(buf, off);
+            if nx <= off {
+                bad' = true;
+            } else {
+                (off', ym', fm', vm', vh', ve', sc', vz', dirty') = (
+                    nx,
+                    ym + (if c >= 1 && c <= 5 then 1 else 0),
+                    fm + (if c == 2 then 1 else 0),
+                    vm + (if c == 3 then 1 else 0),
+                    vh + (if c == 4 then 1 else 0),
+                    ve + (if c == 5 then 1 else 0),
+                    sc + (if c == 6 then 1 else 0),
+                    vz || c == 7,
+                    if c == 7 then false else if c >= 1 && c <= 5 then true else dirty,
+                );
+            };
+        } else {
+            match decode_inst(buf, off) {
+                #decodeError -> {
+                    bad' = true;
+                },
+                dr -> {
+                    off' = dr.next_off;
+                },
+            };
+        };
+    };
+    if st.bad || st.dirty { #invalidInst } else {
+        Avx2UnrollStats(
+            total_bytes: buf.len,
+            ymm_insts: st.ym,
+            fused_fma_mem_insts: st.fm,
+            vmovupd_insts: st.vm,
+            vhaddpd_insts: st.vh,
+            vextractf128_insts: st.ve,
+            scalar_tail_insts: st.sc,
+            has_vzeroupper: st.vz,
+        )
+    }
+}
