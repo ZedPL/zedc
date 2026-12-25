@@ -1,0 +1,338 @@
+//! AST-based lint pass (`PortCaps = []`) emitting `W_BLOCK_TRAIL_REC_LIT` when a block, `for`, or `loop`
+//! returns a trailing anonymous record literal `{ f1: e1, f2: e2 }` where `.f1 = e1; .f2 = e2;` dot-setting
+//! applies.
+//!
+//! Pure module (`PortCaps = []`). Operates directly on `syntax.ast.AstArena` spans and source text with zero
+//! false positives on standalone `{ a: 1 }`, `Foo { a: 1 }`, `r with { a: 1 }`, or `{ #k -> v }`.
+
+import diag.text_util.{diag_int_dec, str_trim};
+import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
+import span.types.{Span, file_id_new};
+import syntax.ast.{AstArena, arena_expr, arena_expr_span};
+import syntax.ast.expr_ops.{RecordField};
+import syntax.parser.{parse_module_with_mode};
+import zedc.core.text.{str_join, str_slice_bytes_safe};
+
+/// Stable diagnostic code for trailing anonymous record literals in blocks, `for`, and `loop`.
+W_BLOCK_TRAIL_REC_LIT = "W_BLOCK_TRAIL_REC_LIT";
+
+/// Enclosing block construct kind for a [DotBlockWarning].
+///
+/// ## Variants
+/// - `#block`: Plain block expression or function/branch/arm body `{ ... }`.
+/// - `#for`: Body block of a `for` comprehension.
+/// - `#loop`: Body block of a `loop` expression.
+type DotBlockKind = #block | #for | #loop;
+
+/// Structured `W_BLOCK_TRAIL_REC_LIT` diagnostic emitted by `check_dot_block_lint_arena`.
+///
+/// ## Fields
+/// - [code]: Permanent warning code (`"W_BLOCK_TRAIL_REC_LIT"`).
+/// - [kind]: Enclosing construct kind (`#block`, `#for`, or `#loop`).
+/// - [span]: Exact source [Span] of the trailing anonymous record literal `{ ... }`.
+/// - [line]: 1-based line number of `span.start`.
+/// - [col]: 1-based column number of `span.start`.
+/// - [span_text]: Exact source slice covered by [span].
+/// - [message]: Human-readable diagnostic message.
+/// - [suggestion]: Suggested dot-setting rewrite (`.f1 = e1; .f2 = e2;`).
+struct DotBlockWarning {
+    code: Utf8String,
+    kind: DotBlockKind,
+    span: Span,
+    line: int,
+    col: int,
+    span_text: Utf8String,
+    message: Utf8String,
+    suggestion: Utf8String,
+}
+
+/// Auto-total ASCII byte constants used for line/comment and delimiter scanning.
+local LINT_B = {
+    #tab -> 9,
+    #lf -> 10,
+    #cr -> 13,
+    #space -> 32,
+    #slash -> 47,
+    #semi -> 59,
+    #lbrace -> 123,
+    #rbrace -> 125,
+};
+
+/// Auto-total map from [DotBlockKind] to its human-readable construct label.
+local KIND_LABELS = { #block -> "block", #for -> "for block", #loop -> "loop block" };
+
+/// Returns `true` when [b] is ASCII horizontal or vertical whitespace.
+local is_ws_byte(b: int) -> bool = b == LINT_B[#space]
+    || b == LINT_B[#tab]
+    || b == LINT_B[#lf]
+    || b == LINT_B[#cr];
+
+/// Computes the 0-based byte start offset of every 1-based line in [bs].
+local build_line_starts(bs: Bytes) -> [int] = loop {
+    initial i: int[0..] = 0;
+    initial .starts: [int] = [0];
+    while i < bs.len;
+    if bs[i] == LINT_B[#lf] {
+        starts*.push(i + 1);
+    };
+    i' = i + 1;
+}.starts;
+
+/// Converts byte offset [pos] into 1-based `(line, col)` using [starts] via binary search.
+local offset_to_line_col(starts: [int], pos: int) -> (int, int) {
+    idx = loop {
+        initial .lo = 0;
+        initial .hi = starts.len;
+        while lo + 1 < hi;
+        mid = (lo + hi) div 2;
+        if starts[mid] <= pos {
+            lo' = mid;
+        } else {
+            hi' = mid;
+        };
+    }.lo;
+    (idx + 1, pos - starts[idx] + 1)
+}
+
+/// Finds the byte index of the first `//` comment on the line `[ls, le)`, or [le] if none.
+local line_comment_start(bs: Bytes, ls: int, le: int) -> int {
+    loop {
+        initial .i = ls;
+        initial .found = le;
+        while i + 1 < le && found == le;
+        if bs[i] == LINT_B[#slash] && bs[i + 1] == LINT_B[#slash] {
+            found' = i;
+        };
+        i' = i + 1;
+    }.found
+}
+
+/// Returns the last non-whitespace code byte strictly before [pos] (skipping `//` comments), or `-1`.
+local prev_code_byte(bs: Bytes, starts: [int], pos: int) -> int {
+    (line1, _) = offset_to_line_col(starts, pos);
+    loop {
+        initial li = line1 - 1;
+        initial .res = -1;
+        while li >= 0 && res < 0;
+        ls = starts[li];
+        raw_end = if li == line1 - 1 then pos else if li + 1 < starts.len then starts[li + 1] else bs.len;
+        ce = line_comment_start(bs, ls, raw_end);
+        hit = loop {
+            initial p = ce - 1;
+            initial .b = -1;
+            while p >= ls && b < 0;
+            cur = bs[p];
+            if !is_ws_byte(cur) {
+                b' = cur;
+            };
+            p' = p - 1;
+        }.b;
+        if hit >= 0 {
+            res' = hit;
+        };
+        li' = li - 1;
+    }.res
+}
+
+/// Returns `true` iff the code byte immediately before a trailing `#record` allows block dot-setting (`{`,
+/// `;`, or `}` — ruling out `Foo { a: 1 }`, `r with { a: 1 }`, and standalone `= { a: 1 }`).
+local prev_byte_allows_dot_block(bs: Bytes, starts: [int], pos: int) -> bool {
+    b = prev_code_byte(bs, starts, pos);
+    b == LINT_B[#lbrace] || b == LINT_B[#semi] || b == LINT_B[#rbrace]
+}
+
+/// Builds the `.f1 = e1; .f2 = e2;` dot-setting rewrite for [fields], or `""` if inapplicable.
+local build_dot_rewrite(
+    source: Utf8String,
+    it: StringInterner,
+    arena: AstArena,
+    fields: [RecordField],
+) -> Utf8String {
+    if fields.len == 0 { "" } else {
+        st = loop {
+            initial i: int[0..] = 0;
+            initial .seen: Set(Utf8String) = Set();
+            initial .parts: [Utf8String] = [];
+            initial .ok = true;
+            while i < fields.len && ok;
+            f = fields[i];
+            fname = interner_resolve_or_empty(it, f.name);
+            if fname.byte_len == 0 || seen.contains(fname) {
+                ok' = false;
+            } else {
+                vtext = match f.value {
+                    #none -> fname,
+                    vid -> match arena_expr_span(arena, vid) {
+                        #none -> "",
+                        vsp -> str_trim(str_slice_bytes_safe(source, vsp.start.raw, vsp.end.raw)),
+                    },
+                };
+                if vtext.byte_len == 0 {
+                    ok' = false;
+                } else {
+                    seen' = seen.insert(fname);
+                    parts*.push("." ++ fname ++ " = " ++ vtext ++ ";");
+                };
+            };
+            i' = i + 1;
+        };
+        if st.ok then str_join(st.parts, " ") else ""
+    }
+}
+
+/// Maps every `#for` and `#loop` body `ExprId` in [arena] to its [DotBlockKind].
+local collect_loop_for_bodies(arena: AstArena) -> Map(int, DotBlockKind) = loop {
+    initial i: int[0..] = 0;
+    initial .out: Map(int, DotBlockKind) = Map();
+    while i < arena.exprs.len;
+    out' = match arena.exprs[i] {
+        #for(ef) -> out.set(ef.body, #for),
+        #loop(el) -> out.set(el.body, #loop),
+        _ -> out,
+    };
+    i' = i + 1;
+}.out;
+
+/// Sorts [ws] deterministically by `(span.start asc, span.end asc)` via insertion sort.
+local sort_warnings(ws: [DotBlockWarning]) -> [DotBlockWarning] {
+    if ws.len <= 1 { ws } else {
+        loop {
+            initial i: int[0..] = 0;
+            initial .out: [DotBlockWarning] = [];
+            while i < ws.len;
+            cur = ws[i];
+            pos = loop {
+                initial j: int[0..] = 0;
+                initial .ins = out.len;
+                while j < out.len && ins == out.len;
+                ex = out[j];
+                if cur.span.start.raw < ex.span.start.raw
+                    || cur.span.start.raw == ex.span.start.raw && cur.span.end.raw < ex.span.end.raw {
+                    ins' = j;
+                };
+                j' = j + 1;
+            }.ins;
+            out' = out.slice(0, pos).push(cur) ++ out.slice(pos, out.len);
+            i' = i + 1;
+        }.out
+    }
+}
+
+/// Inspects one block's trailing expression [tid] and returns a [DotBlockWarning] when
+/// `W_BLOCK_TRAIL_REC_LIT` applies, or `#none` otherwise.
+local check_block_tail(
+    source: Utf8String,
+    bs: Bytes,
+    starts: [int],
+    it: StringInterner,
+    arena: AstArena,
+    kind: DotBlockKind,
+    tid: int,
+) -> DotBlockWarning | #none = match arena_expr(arena, tid) {
+    #record(fields) -> match arena_expr_span(arena, tid) {
+        #none -> #none,
+        sp -> {
+            s0 = sp.start.raw;
+            e0 = sp.end.raw;
+            bounds_ok = s0 >= 0
+                && e0 > s0
+                && e0 <= bs.len
+                && bs[s0] == LINT_B[#lbrace]
+                && bs[e0 - 1] == LINT_B[#rbrace];
+            if !bounds_ok || !prev_byte_allows_dot_block(bs, starts, s0) { #none } else {
+                sugg = build_dot_rewrite(source, it, arena, fields);
+                if sugg.byte_len == 0 { #none } else {
+                    (line, col) = offset_to_line_col(starts, s0);
+                    span_text = str_slice_bytes_safe(source, s0, e0);
+                    msg = W_BLOCK_TRAIL_REC_LIT
+                        ++ ": "
+                        ++ KIND_LABELS[kind]
+                        ++ " returns trailing anonymous record literal; use dot-setting `"
+                        ++ sugg
+                        ++ "`";
+                    DotBlockWarning(
+                        code: W_BLOCK_TRAIL_REC_LIT,
+                        kind:,
+                        span: sp,
+                        line:,
+                        col:,
+                        span_text:,
+                        message: msg,
+                        suggestion: sugg,
+                    )
+                }
+            }
+        },
+    },
+    _ -> #none,
+};
+
+/// Runs the `W_BLOCK_TRAIL_REC_LIT` lint pass over a parsed [arena] and its [source] buffer.
+///
+/// ## Params
+/// - [source]: Raw UTF-8 Zed source text corresponding to [arena].
+/// - [it]: Symbol interner populated during parsing.
+/// - [arena]: Flat parsed `AstArena`.
+///
+/// ## Returns
+/// Deterministically ordered list of [DotBlockWarning] diagnostics.
+check_dot_block_lint_arena(source: Utf8String, it: StringInterner, arena: AstArena) -> [DotBlockWarning] {
+    bs = source.bytes();
+    starts = build_line_starts(bs);
+    owners = collect_loop_for_bodies(arena);
+    raw = loop {
+        initial i: int[0..] = 0;
+        initial .out: [DotBlockWarning] = [];
+        while i < arena.exprs.len;
+        match arena.exprs[i] {
+            #block(blk) -> match blk.tail {
+                #none -> {},
+                tid -> {
+                    kind = owners.get(i) else #notFound -> #block;
+                    match check_block_tail(source, bs, starts, it, arena, kind, tid) {
+                        #none -> {},
+                        w -> {
+                            out*.push(w);
+                        },
+                    };
+                },
+            },
+            _ -> {},
+        };
+        i' = i + 1;
+    }.out;
+    sort_warnings(raw)
+}
+
+/// Parses [source] under `SyntaxMode::DotAssign` and runs `check_dot_block_lint_arena`.
+///
+/// ## Params
+/// - [source]: Raw UTF-8 Zed source text.
+///
+/// ## Returns
+/// Deterministically ordered list of [DotBlockWarning] diagnostics.
+check_dot_block_lint_source(source: Utf8String) -> [DotBlockWarning] {
+    (it1, parsed) = parse_module_with_mode(file_id_new(0), source, interner_new(), #dotAssign);
+    check_dot_block_lint_arena(source, it1, parsed.arena)
+}
+
+/// Formats one [DotBlockWarning] as a single CLI warning line with file, line, column, code, and suggestion.
+///
+/// ## Params
+/// - [file]: Logical or workspace-relative file path.
+/// - [w]: Warning record produced by [check_dot_block_lint_arena].
+///
+/// ## Returns
+/// Formatted diagnostic string.
+format_dot_block_warning(file: Utf8String, w: DotBlockWarning) -> Utf8String = file
+    ++ ":"
+    ++ diag_int_dec(w.line)
+    ++ ":"
+    ++ diag_int_dec(w.col)
+    ++ ": [warning] "
+    ++ w.code
+    ++ ": "
+    ++ w.message
+    ++ " (try: "
+    ++ w.suggestion
+    ++ ")";
