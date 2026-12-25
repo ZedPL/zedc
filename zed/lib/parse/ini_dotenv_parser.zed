@@ -1,0 +1,489 @@
+//! Pure-Zed (`PortCaps = []`) spec-compliant, fail-closed INI & `.env` configuration parser and round-trip
+//! serializer with sections, quoted escapes, inline comments, multiline values, and configurable
+//! duplicate-key handling (`zed/lib/parse/ini_dotenv_parser.zed`).
+
+PortCaps = [];
+
+import parse.ini_dotenv_parser_helpers.{
+    HelperStatus,
+    IniCur,
+    IniRawOut,
+    ie_adv,
+    ie_byte,
+    ie_escape_double,
+    ie_is_comment_char,
+    ie_is_ctl,
+    ie_is_hws,
+    ie_is_key_char,
+    ie_is_key_first,
+    ie_needs_quote,
+    ie_parse_bool,
+    ie_parse_int,
+    ie_scan_bare_value,
+    ie_scan_double_quoted,
+    ie_scan_eol,
+    ie_scan_single_quoted,
+    ie_skip_hws,
+    ie_slice,
+    ie_strip_bom,
+    ie_valid_key,
+    ie_valid_section,
+};
+
+/// Configuration grammar dialect for parsing and serialization.
+type IniEnvDialect = #ini | #dotenv;
+
+/// Policy controlling how duplicate `(section, key)` pairs are handled during parsing.
+type DupKeyPolicy = #error | #lastWins | #firstWins | #keepAll;
+
+/// Quoting style recorded on a parsed [IniEnvEntry].
+type QuoteKind = #bare | #single | #double;
+
+/// Half-open byte span `[start, end)` with 1-based `line` and `col` coordinates.
+struct IniEnvSpan { start: int, end: int, line: int, col: int }
+
+/// Single parsed INI or `.env` key-value entry with source spans and metadata.
+struct IniEnvEntry {
+    section: Utf8String,
+    key: Utf8String,
+    value: Utf8String,
+    quoted: QuoteKind,
+    exported: bool,
+    key_span: IniEnvSpan,
+    val_span: IniEnvSpan,
+}
+
+/// Ordered INI or `.env` configuration document preserving entry order.
+struct IniEnvDoc { dialect: IniEnvDialect, entries: [IniEnvEntry] }
+
+/// Parser options controlling dialect syntax, multiline values, comments, and duplicate keys.
+struct IniEnvOptions {
+    dialect: IniEnvDialect,
+    dup_policy: DupKeyPolicy,
+    allow_colon_sep: bool,
+    allow_export_prefix: bool,
+    allow_sections: bool,
+    allow_multiline_quoted: bool,
+    allow_line_continuation: bool,
+    allow_inline_comments: bool,
+}
+
+/// Serializer options controlling output dialect, `export` prefixing, quoting, and line endings.
+struct SerializeOptions { dialect: IniEnvDialect, emit_export: bool, always_quote: bool, crlf: bool }
+
+/// Fail-closed error union for INI & `.env` parsing, typed lookups, and serialization.
+type IniEnvErr = #invalidInput(IniEnvSpan)
+    | #unexpectedEof(IniEnvSpan)
+    | #unterminatedSection(IniEnvSpan)
+    | #invalidSection(IniEnvSpan)
+    | #sectionNotAllowed(IniEnvSpan)
+    | #invalidKey(IniEnvSpan)
+    | #missingEquals(IniEnvSpan)
+    | #unterminatedQuote(IniEnvSpan)
+    | #invalidEscape(IniEnvSpan)
+    | #invalidControlChar(IniEnvSpan)
+    | #trailingGarbage(IniEnvSpan)
+    | #duplicateKey(IniEnvSpan)
+    | #overflow
+    | #notFound;
+
+/// Byte constants used by the top-level INI/`.env` parser.
+local B_TOP = { #lf -> 10, #cr -> 13, #dq -> 34, #sq -> 39, #cl -> 58, #eq -> 61, #lb -> 91, #rb -> 93 };
+
+/// Result of parsing a `[section]` header line.
+local struct SecOut { name: Utf8String, c: IniCur }
+
+/// Result of parsing a single key-value entry line.
+local struct EntryOut { ent: IniEnvEntry, c: IniCur }
+
+/// Returns strict INI parser options with a custom duplicate-key policy.
+ini_options_with_dup(dup_policy: DupKeyPolicy) -> IniEnvOptions = IniEnvOptions(
+    dialect: #ini,
+    dup_policy:,
+    allow_colon_sep: true,
+    allow_export_prefix: false,
+    allow_sections: true,
+    allow_multiline_quoted: true,
+    allow_line_continuation: true,
+    allow_inline_comments: true,
+);
+
+/// Returns the default strict INI parser options (`#error` on duplicate keys).
+ini_options_default() -> IniEnvOptions = ini_options_with_dup(#error);
+
+/// Returns strict `.env` parser options with a custom duplicate-key policy.
+dotenv_options_with_dup(dup_policy: DupKeyPolicy) -> IniEnvOptions = IniEnvOptions(
+    dialect: #dotenv,
+    dup_policy:,
+    allow_colon_sep: false,
+    allow_export_prefix: true,
+    allow_sections: false,
+    allow_multiline_quoted: true,
+    allow_line_continuation: false,
+    allow_inline_comments: true,
+);
+
+/// Returns the default strict `.env` parser options (`#error` on duplicate keys).
+dotenv_options_default() -> IniEnvOptions = dotenv_options_with_dup(#error);
+
+/// Returns the default INI serialization options (`key = value`, LF line endings).
+ini_serialize_default() -> SerializeOptions = SerializeOptions(
+    dialect: #ini,
+    emit_export: false,
+    always_quote: false,
+    crlf: false,
+);
+
+/// Returns the default `.env` serialization options (`KEY=VALUE`, LF line endings).
+dotenv_serialize_default() -> SerializeOptions = SerializeOptions(
+    dialect: #dotenv,
+    emit_export: false,
+    always_quote: false,
+    crlf: false,
+);
+
+/// Builds an [IniEnvSpan] on cursor `c`'s line for byte range `[a, b)`.
+local mk_sp(c: IniCur, a: int, b: int) -> IniEnvSpan = IniEnvSpan(
+    start: a,
+    end: b,
+    line: c.ln,
+    col: a - c.ls + 1,
+);
+
+/// Builds a synthetic zero-span used when serializing invalid programmatic documents.
+local zero_sp() -> IniEnvSpan = IniEnvSpan(start: 0, end: 0, line: 1, col: 1);
+
+/// Maps a failed [IniRawOut] helper status into an [IniEnvErr].
+local map_err(r: IniRawOut) -> IniEnvErr {
+    sp = IniEnvSpan(start: r.ep, end: r.ee, line: r.eln, col: r.ep - r.els + 1);
+    match r.st {
+        #errEof -> #unexpectedEof(sp),
+        #errUnterminatedQuote -> #unterminatedQuote(sp),
+        #errInvalidEscape -> #invalidEscape(sp),
+        #errInvalidControl -> #invalidControlChar(sp),
+        #errTrailingGarbage -> #trailingGarbage(sp),
+        #errOk -> #invalidInput(sp),
+    }
+}
+
+/// Parses a `[section]` header line starting at `[`.
+local parse_sec(s: Utf8String, c0: IniCur, o: IniEnvOptions) -> SecOut | IniEnvErr {
+    if !o.allow_sections { #sectionNotAllowed(mk_sp(c0, c0.p, c0.p + 1)) } else {
+        st = loop {
+            initial .p = c0.p + 1;
+            initial .ok = false;
+            initial .ctl = -1;
+            initial .lb = -1;
+            while p < s.byte_len
+                && !ok
+                && ctl < 0
+                && lb < 0
+                && ie_byte(s, p) != B_TOP[#lf]
+                && ie_byte(s, p) != B_TOP[#cr];
+            ch = ie_byte(s, p);
+            (p', ok', ctl', lb') = if ch == B_TOP[#rb] { (p, true, ctl, lb) } else if ch == B_TOP[#lb] {
+                (p, false, ctl, p)
+            } else if ie_is_ctl(ch) { (p, false, p, lb) } else { (p + 1, false, ctl, lb) };
+        };
+        if st.ctl >= 0 { #invalidControlChar(mk_sp(c0, st.ctl, st.ctl + 1)) } else if st.lb >= 0 {
+            #invalidSection(mk_sp(c0, st.lb, st.lb + 1))
+        } else if !st.ok { #unterminatedSection(mk_sp(c0, c0.p, st.p)) } else {
+            a = ie_skip_hws(s, ie_adv(c0, 1)).p;
+            b = loop {
+                initial .e = st.p;
+                while e > a && ie_is_hws(ie_byte(s, e - 1));
+                e' = e - 1;
+            }.e;
+            name = ie_slice(s, a, b);
+            if !ie_valid_section(name) { #invalidSection(mk_sp(c0, c0.p, st.p + 1)) } else {
+                nc = IniCur(p: st.p + 1, ln: c0.ln, ls: c0.ls);
+                eol = ie_scan_eol(s, nc, o.allow_inline_comments, o.dialect == #ini);
+                if eol.st != #errOk { map_err(eol) } else { SecOut(name:, c: eol.c) }
+            }
+        }
+    }
+}
+
+/// Checks for a `.env` `export` keyword followed by horizontal whitespace at cursor `c0`.
+local strip_export(s: Utf8String, c0: IniCur, allow: bool) -> (bool, IniCur) {
+    if allow
+        && c0.p + 6 < s.byte_len
+        && ie_slice(s, c0.p, c0.p + 6) == "export"
+        && ie_is_hws(ie_byte(s, c0.p + 6)) { (true, ie_skip_hws(s, ie_adv(c0, 6))) } else { (false, c0) }
+}
+
+/// Parses a single key-value entry line in `sec`.
+local parse_kv(s: Utf8String, c0: IniCur, sec: Utf8String, o: IniEnvOptions) -> EntryOut | IniEnvErr {
+    (exported, ck) = strip_export(s, c0, o.allow_export_prefix);
+    is_env = o.dialect == #dotenv;
+    if !ie_is_key_first(ie_byte(s, ck.p), is_env) { #invalidKey(mk_sp(ck, ck.p, ck.p + 1)) } else {
+        ke = loop {
+            initial .p = ck.p + 1;
+            while ie_is_key_char(ie_byte(s, p));
+            p' = p + 1;
+        }.p;
+        key = ie_slice(s, ck.p, ke);
+        key_span = mk_sp(ck, ck.p, ke);
+        cs = ie_skip_hws(s, IniCur(p: ke, ln: ck.ln, ls: ck.ls));
+        sep = ie_byte(s, cs.p);
+        if sep != B_TOP[#eq] && !(o.allow_colon_sep && sep == B_TOP[#cl]) {
+            #missingEquals(mk_sp(cs, cs.p, cs.p + 1))
+        } else {
+            cv = ie_skip_hws(s, ie_adv(cs, 1));
+            vb = ie_byte(s, cv.p);
+            (quoted, vr) = if vb == B_TOP[#dq] {
+                (#double, ie_scan_double_quoted(s, cv, o.allow_multiline_quoted))
+            } else if vb == B_TOP[#sq] {
+                (#single, ie_scan_single_quoted(s, cv, o.allow_multiline_quoted))
+            } else {
+                (
+                    #bare,
+                    ie_scan_bare_value(s, cv, !is_env, o.allow_inline_comments, o.allow_line_continuation),
+                )
+            };
+            if vr.st != #errOk { map_err(vr) } else {
+                eol = ie_scan_eol(s, vr.c, o.allow_inline_comments, !is_env);
+                if eol.st != #errOk { map_err(eol) } else {
+                    val_span = mk_sp(cv, cv.p, vr.end_p);
+                    ent = IniEnvEntry(
+                        section: sec,
+                        key:,
+                        value: vr.text,
+                        quoted:,
+                        exported:,
+                        key_span:,
+                        val_span:,
+                    );
+                    EntryOut(ent:, c: eol.c)
+                }
+            }
+        }
+    }
+}
+
+/// Finds the first index of `(sec, key)` in `es`, or `-1` if absent.
+local find_idx(es: [IniEnvEntry], sec: Utf8String, key: Utf8String) -> int {
+    loop i {
+        initial .idx = -1;
+        while i < es.len && idx < 0;
+        idx' = if es[i].section == sec && es[i].key == key { i } else { -1 };
+    }.idx
+}
+
+/// Replaces entry at `target` index in `es` with `ent`, preserving order.
+local replace_at(es: [IniEnvEntry], target: int, ent: IniEnvEntry) -> [IniEnvEntry] {
+    loop i {
+        initial .out: [IniEnvEntry] = [];
+        while i < es.len;
+        out' = out.push(if i == target { ent } else { es[i] });
+    }.out
+}
+
+/// Inserts `ent` into `es` according to `pol`, failing with `#duplicateKey` on `#error`.
+local insert_ent(es: [IniEnvEntry], ent: IniEnvEntry, pol: DupKeyPolicy) -> [IniEnvEntry]
+    | #duplicateKey(IniEnvSpan) {
+    if pol == #keepAll { es.push(ent) } else {
+        idx = find_idx(es, ent.section, ent.key);
+        if idx < 0 { es.push(ent) } else if pol == #error { #duplicateKey(ent.key_span) } else if pol
+            == #firstWins { es } else { replace_at(es, idx, ent) }
+    }
+}
+
+/// Parses an INI or `.env` document using explicit [IniEnvOptions].
+parse_ini_env(src: Utf8String, opts: IniEnvOptions) -> IniEnvDoc | IniEnvErr {
+    is_ini = opts.dialect == #ini;
+    c_start = ie_strip_bom(src);
+    st = loop {
+        initial .c = c_start;
+        initial .sec = "";
+        initial .es: [IniEnvEntry] = [];
+        initial .herr = false;
+        initial .err: IniEnvErr = #notFound;
+        while !herr && c.p < src.byte_len;
+        c1 = ie_skip_hws(src, c);
+        b = ie_byte(src, c1.p);
+        (c', sec', es', herr', err') = if b < 0 { (c1, sec, es, false, err) } else if b == B_TOP[#lf]
+            || b == B_TOP[#cr]
+            || ie_is_comment_char(b, is_ini) {
+            eol = ie_scan_eol(src, c1, true, is_ini);
+            if eol.st != #errOk { (c1, sec, es, true, map_err(eol)) } else { (eol.c, sec, es, false, err) }
+        } else if b == B_TOP[#lb] {
+            match parse_sec(src, c1, opts) {
+                SecOut(name:, c: nc) -> (nc, name, es, false, err),
+                e -> (c1, sec, es, true, e),
+            }
+        } else {
+            match parse_kv(src, c1, sec, opts) {
+                EntryOut(ent:, c: nc) -> match insert_ent(es, ent, opts.dup_policy) {
+                    #duplicateKey(sp) -> (c1, sec, es, true, #duplicateKey(sp)),
+                    next_e -> (nc, sec, next_e, false, err),
+                },
+                e -> (c1, sec, es, true, e),
+            }
+        };
+    };
+    if st.herr { st.err } else { IniEnvDoc(dialect: opts.dialect, entries: st.es) }
+}
+
+/// Parses an INI document with default strict options (`parse_ini_env(src, ini_options_default())`).
+parse_ini(src: Utf8String) -> IniEnvDoc | IniEnvErr = parse_ini_env(src, ini_options_default());
+
+/// Parses a `.env` document with default strict options (`parse_ini_env(src, dotenv_options_default())`).
+parse_dotenv(src: Utf8String) -> IniEnvDoc | IniEnvErr = parse_ini_env(src, dotenv_options_default());
+
+/// Finds the last matching [IniEnvEntry] for `(sec, key)`, or returns `#notFound`.
+local find_last(doc: IniEnvDoc, sec: Utf8String, key: Utf8String) -> IniEnvEntry | #notFound {
+    idx = loop i {
+        initial .found = -1;
+        while i < doc.entries.len;
+        found' = if doc.entries[i].section == sec && doc.entries[i].key == key { i } else { found };
+    }.found;
+    if idx < 0 { #notFound } else { doc.entries[idx] }
+}
+
+/// Looks up the effective string value for `(section, key)`, failing with `#notFound` when absent.
+ini_get(doc: IniEnvDoc, section: Utf8String, key: Utf8String) -> Utf8String | IniEnvErr {
+    match find_last(doc, section, key) { #notFound -> #notFound, ent -> ent.value }
+}
+
+/// Looks up the effective string value for a top-level `.env` `key`, or `#notFound`.
+dotenv_get(doc: IniEnvDoc, key: Utf8String) -> Utf8String | IniEnvErr = ini_get(doc, "", key);
+
+/// Returns all values recorded for `(section, key)` in document order (useful under `#keepAll`).
+ini_get_all(doc: IniEnvDoc, section: Utf8String, key: Utf8String) -> [Utf8String] {
+    loop i {
+        initial .out: [Utf8String] = [];
+        while i < doc.entries.len;
+        e = doc.entries[i];
+        out' = if e.section == section && e.key == key { out.push(e.value) } else { out };
+    }.out
+}
+
+/// Looks up `(section, key)` and strictly parses it as a signed 64-bit integer.
+ini_get_int(doc: IniEnvDoc, section: Utf8String, key: Utf8String) -> int | IniEnvErr {
+    match find_last(doc, section, key) {
+        #notFound -> #notFound,
+        ent -> match ie_parse_int(ent.value) {
+            #invalidInput -> #invalidInput(ent.val_span),
+            #overflow -> #overflow,
+            v -> v,
+        },
+    }
+}
+
+/// Looks up `(section, key)` and strictly parses it as a boolean
+/// (`true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`).
+ini_get_bool(doc: IniEnvDoc, section: Utf8String, key: Utf8String) -> bool | IniEnvErr {
+    match find_last(doc, section, key) {
+        #notFound -> #notFound,
+        ent -> match ie_parse_bool(ent.value) { #invalidInput -> #invalidInput(ent.val_span), v -> v },
+    }
+}
+
+/// Returns `true` if `doc` contains at least one entry matching `(section, key)`.
+ini_has_key(doc: IniEnvDoc, section: Utf8String, key: Utf8String) -> bool = find_idx(
+    doc.entries,
+    section,
+    key,
+)
+    >= 0;
+
+/// Returns `true` if `xs` already contains `target`.
+local has_str(xs: [Utf8String], target: Utf8String) -> bool {
+    loop i {
+        initial .ok = false;
+        while i < xs.len && !ok;
+        ok' = xs[i] == target;
+    }.ok
+}
+
+/// Returns unique non-empty section names in `doc` in first-appearance order.
+ini_sections(doc: IniEnvDoc) -> [Utf8String] {
+    loop i {
+        initial .out: [Utf8String] = [];
+        while i < doc.entries.len;
+        sec = doc.entries[i].section;
+        out' = if sec.byte_len > 0 && !has_str(out, sec) { out.push(sec) } else { out };
+    }.out
+}
+
+/// Returns unique keys inside `section` in first-appearance order.
+ini_keys_in_section(doc: IniEnvDoc, section: Utf8String) -> [Utf8String] {
+    loop i {
+        initial .out: [Utf8String] = [];
+        while i < doc.entries.len;
+        e = doc.entries[i];
+        out' = if e.section == section && !has_str(out, e.key) { out.push(e.key) } else { out };
+    }.out
+}
+
+/// Escapes a string value for safe double-quoted INI or `.env` serialization.
+escape_quoted_value(s: Utf8String) -> Utf8String = ie_escape_double(s);
+
+/// Formats a single [IniEnvEntry] line according to `o`.
+local fmt_line(e: IniEnvEntry, o: SerializeOptions) -> Utf8String {
+    is_ini = o.dialect == #ini;
+    pfx = if !is_ini && (o.emit_export || e.exported) { "export " } else { "" };
+    sep = if is_ini { " = " } else { "=" };
+    val = if ie_needs_quote(e.value, is_ini, o.always_quote) {
+        "\"" ++ ie_escape_double(e.value) ++ "\""
+    } else { e.value };
+    pfx ++ e.key ++ sep ++ val
+}
+
+/// Validates all entries in `doc` before serializing with `o`.
+local check_ser(doc: IniEnvDoc, o: SerializeOptions) -> #ok | IniEnvErr {
+    is_env = o.dialect == #dotenv;
+    st = loop i {
+        initial .herr = false;
+        initial .err: IniEnvErr = #notFound;
+        while i < doc.entries.len && !herr;
+        e = doc.entries[i];
+        (herr', err') = if is_env && e.section.byte_len > 0 {
+            (true, #sectionNotAllowed(zero_sp()))
+        } else if e.section.byte_len > 0 && !ie_valid_section(e.section) {
+            (true, #invalidSection(zero_sp()))
+        } else if !ie_valid_key(e.key, is_env) { (true, #invalidKey(zero_sp())) } else { (false, err) };
+    };
+    if st.herr { st.err } else { #ok }
+}
+
+/// Emits all entries in `sec` joined by `nl`.
+local emit_sec(doc: IniEnvDoc, sec: Utf8String, o: SerializeOptions, nl: Utf8String) -> Utf8String {
+    loop i {
+        initial .out = "";
+        while i < doc.entries.len;
+        e = doc.entries[i];
+        out' = if e.section == sec { out ++ fmt_line(e, o) ++ nl } else { out };
+    }.out
+}
+
+/// Serializes `doc` into a round-trip-safe INI or `.env` string using explicit [SerializeOptions].
+serialize_ini_env(doc: IniEnvDoc, opts: SerializeOptions) -> Utf8String | IniEnvErr {
+    match check_ser(doc, opts) {
+        #ok -> {
+            nl = if opts.crlf { "\r\n" } else { "\n" };
+            if opts.dialect == #dotenv { emit_sec(doc, "", opts, nl) } else {
+                glob = emit_sec(doc, "", opts, nl);
+                secs = ini_sections(doc);
+                loop i {
+                    initial .out = glob;
+                    while i < secs.len;
+                    sec = secs[i];
+                    sep = if out.byte_len > 0 { nl } else { "" };
+                    out' = out ++ sep ++ "[" ++ sec ++ "]" ++ nl ++ emit_sec(doc, sec, opts, nl);
+                }.out
+            }
+        },
+        e -> e,
+    }
+}
+
+/// Serializes `doc` as a round-trip-safe INI string using [ini_serialize_default].
+serialize_ini(doc: IniEnvDoc) -> Utf8String | IniEnvErr = serialize_ini_env(doc, ini_serialize_default());
+
+/// Serializes `doc` as a round-trip-safe `.env` string using [dotenv_serialize_default].
+serialize_dotenv(doc: IniEnvDoc) -> Utf8String | IniEnvErr = serialize_ini_env(
+    doc,
+    dotenv_serialize_default(),
+);
