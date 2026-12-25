@@ -22,6 +22,10 @@ if ($Version -eq "latest") {
   if (-not $Version) { throw "Could not resolve latest release tag from GitHub." }
 }
 
+if (-not $Version.StartsWith("v")) {
+  $Version = "v$Version"
+}
+
 $Archive = "zedpl-$Version-$Target.zip"
 $BaseUrl = if ($env:ZED_DOWNLOAD_BASE_URL) { $env:ZED_DOWNLOAD_BASE_URL } else { "https://github.com/$Repo/releases/download/$Version" }
 $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("zedpl-install-" + [System.Guid]::NewGuid().ToString("N"))
@@ -67,6 +71,7 @@ try {
   $ZedcVerOut = $null
   foreach ($Bin in $Bins) {
     $StagedBin = Join-Path $StageDir $Bin
+    $global:LASTEXITCODE = 0
     $VerOut = & $StagedBin --version 2>&1
     if ($LASTEXITCODE -ne 0) {
       throw "Pre-install verification failed for $Bin --version (exit $LASTEXITCODE); active installation untouched."
@@ -82,11 +87,32 @@ try {
   Remove-Item -Path $StageDir -Recurse -Force -ErrorAction SilentlyContinue
   $StageDir = $null
 
-  $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-  if ($UserPath -notlike "*$InstallDir*") {
-    $NewPath = if ($UserPath) { "$UserPath;$InstallDir" } else { $InstallDir }
-    [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
-    Write-Host "Added $InstallDir to your User PATH (restart terminal to take effect)."
+  $EnvKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+  try {
+    $UserPath = if ($EnvKey) {
+      $EnvKey.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    } else {
+      ""
+    }
+    $NormalizedInstallDir = $InstallDir.TrimEnd('\', '/')
+    $PathEntries = @()
+    if ($UserPath) {
+      $PathEntries = $UserPath -split ';' | Where-Object { $_ -ne "" } | ForEach-Object { $_.Trim().TrimEnd('\', '/') }
+    }
+    $AlreadyInPath = $false
+    foreach ($Entry in $PathEntries) {
+      if ([string]::Equals($Entry, $NormalizedInstallDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $AlreadyInPath = $true
+        break
+      }
+    }
+    if (-not $AlreadyInPath) {
+      $NewPath = if ($UserPath) { "$UserPath;$InstallDir" } else { $InstallDir }
+      [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
+      Write-Host "Added $InstallDir to your User PATH (restart terminal to take effect)."
+    }
+  } finally {
+    if ($EnvKey) { $EnvKey.Dispose() }
   }
 
   Write-Host "Installed zedc.exe, zedi.exe, and zedsh.exe to $InstallDir"

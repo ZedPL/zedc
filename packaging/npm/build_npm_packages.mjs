@@ -52,7 +52,7 @@ const mainDir = path.join(outDir, "cli");
 fs.mkdirSync(path.join(mainDir, "bin"), { recursive: true });
 
 const launcherSource = `#!/usr/bin/env node
-const { spawnSync } = require("node:child_process");
+const { spawn } = require("node:child_process");
 const path = require("node:path");
 const tool = path.basename(process.argv[1]).replace(/\\.(js|cjs|cmd|ps1)$/i, "");
 const key = \`\${process.platform}-\${process.arch}\`;
@@ -65,12 +65,40 @@ try {
   console.error(\`zedpl: unsupported platform \${key} or missing optional package \${pkg}\`);
   process.exit(1);
 }
-const res = spawnSync(binPath, process.argv.slice(2), { stdio: "inherit" });
-if (res.error) {
-  console.error(res.error.message);
+
+const child = spawn(binPath, process.argv.slice(2), { stdio: "inherit" });
+
+// Ignore SIGINT in the launcher so Ctrl-C goes cleanly to the child (e.g. zedsh)
+// without killing the launcher prematurely.
+process.on("SIGINT", () => {});
+
+const forwardSignal = (sig) => {
+  if (child.pid && child.exitCode === null && child.signalCode === null) {
+    try {
+      child.kill(sig);
+    } catch (_) {}
+  }
+};
+process.on("SIGTERM", () => forwardSignal("SIGTERM"));
+process.on("SIGHUP", () => forwardSignal("SIGHUP"));
+
+child.on("error", (err) => {
+  console.error(err.message);
   process.exit(1);
-}
-process.exit(res.status === null ? 1 : res.status);
+});
+
+child.on("exit", (code, signal) => {
+  if (signal) {
+    process.removeAllListeners(signal);
+    try {
+      process.kill(process.pid, signal);
+    } catch (_) {
+      process.exit(1);
+    }
+    return;
+  }
+  process.exit(code === null ? 1 : code);
+});
 `;
 
 for (const name of ["zedc", "zedi", "zedsh"]) {

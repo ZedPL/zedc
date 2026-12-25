@@ -32,6 +32,8 @@ All official **`zedpl`** releases publish signed binaries for **`zedc`** (compil
 
 ## Linux
 
+> **Minimum Linux requirement:** Prebuilt Linux binaries (`x86_64` and `aarch64`, including `.tar.xz`, `.deb`, `.rpm`, `.pkg.tar.zst`, npm, and PyPI `manylinux_2_34` wheels) require **glibc 2.34 or newer** (e.g., Ubuntu 22.04+, Debian 12+, Fedora 35+, RHEL/Rocky/Alma 9+, Arch Linux). On older glibc or musl systems, use the Docker/OCI image or the portable `wasm32-wasip1` binary below.
+
 - **Homebrew on Linux:**
   ```bash
   brew install zedpl/tap/zedpl
@@ -83,7 +85,7 @@ All official **`zedpl`** releases publish signed binaries for **`zedc`** (compil
 
 ## Cross-Platform, Containers, CI, & WebAssembly
 
-- **PyPI (`uv`, `pipx`, or `pip`):**
+- **PyPI (`uv`, `pipx`, or `pip`, Linux requires glibc 2.34+ / `manylinux_2_34`):**
   ```bash
   uv tool install zedpl
   # or: pip install zedpl

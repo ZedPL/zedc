@@ -31,6 +31,172 @@ function toFinite(val, fallback) {
   return Number.isFinite(n) ? n : fallback;
 }
 
+function isIdentStart(ch) {
+  return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch === '_';
+}
+
+function isIdentCont(ch) {
+  return isIdentStart(ch) || (ch >= '0' && ch <= '9');
+}
+
+function skipLineComment(src, i) {
+  while (i < src.length && src[i] !== '\n') i += 1;
+  return i;
+}
+
+function skipBlockComment(src, i) {
+  let depth = 1;
+  i += 2;
+  while (i < src.length && depth > 0) {
+    if (src[i] === '/' && src[i + 1] === '*') {
+      depth += 1;
+      i += 2;
+    } else if (src[i] === '*' && src[i + 1] === '/') {
+      depth -= 1;
+      i += 2;
+    } else {
+      i += 1;
+    }
+  }
+  return i;
+}
+
+function skipStringLiteral(src, i) {
+  if (src.startsWith('"""', i)) {
+    i += 3;
+    while (i < src.length) {
+      if (src[i] === '\\' && i + 1 < src.length) {
+        i += 2;
+      } else if (src.startsWith('"""', i)) {
+        return i + 3;
+      } else {
+        i += 1;
+      }
+    }
+    return i;
+  }
+  i += 1;
+  while (i < src.length) {
+    if (src[i] === '\\' && i + 1 < src.length) {
+      i += 2;
+    } else if (src[i] === '"') {
+      return i + 1;
+    } else {
+      i += 1;
+    }
+  }
+  return i;
+}
+
+function skipTrivia(src, i) {
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') {
+      i += 1;
+    } else if (ch === '/' && src[i + 1] === '/') {
+      i = skipLineComment(src, i + 2);
+    } else if (ch === '/' && src[i + 1] === '*') {
+      i = skipBlockComment(src, i);
+    } else {
+      break;
+    }
+  }
+  return i;
+}
+
+function findBindingSpan(code, varName) {
+  const src = String(code ?? '');
+  if (!varName) return null;
+  let i = 0;
+  let prevCanDot = false;
+  let prevWasDot = false;
+
+  while (i < src.length) {
+    i = skipTrivia(src, i);
+    if (i >= src.length) break;
+    const ch = src[i];
+
+    if (ch === '"') {
+      i = skipStringLiteral(src, i);
+      prevCanDot = true;
+      prevWasDot = false;
+      continue;
+    }
+
+    let identStart = -1;
+    let identEnd = -1;
+    let isMemberAccess = false;
+    if (ch === '.' && !prevCanDot && i + 1 < src.length && isIdentStart(src[i + 1])) {
+      identStart = i + 1;
+      identEnd = identStart + 1;
+      while (identEnd < src.length && isIdentCont(src[identEnd])) identEnd += 1;
+    } else if (isIdentStart(ch)) {
+      identStart = i;
+      identEnd = i + 1;
+      while (identEnd < src.length && isIdentCont(src[identEnd])) identEnd += 1;
+      isMemberAccess = prevWasDot;
+    }
+
+    if (identStart !== -1) {
+      const ident = src.slice(identStart, identEnd);
+      if (!isMemberAccess && ident === varName) {
+        const eqPos = skipTrivia(src, identEnd);
+        if (src[eqPos] === '=' && src[eqPos + 1] !== '=' && src[eqPos + 1] !== '>') {
+          let valStart = eqPos + 1;
+          while (valStart < src.length && /\s/.test(src[valStart])) valStart += 1;
+          let j = valStart;
+          let depth = 0;
+          let semiIdx = -1;
+          while (j < src.length) {
+            const c = src[j];
+            if (c === '"') {
+              j = skipStringLiteral(src, j);
+            } else if (c === '/' && src[j + 1] === '/') {
+              j = skipLineComment(src, j + 2);
+            } else if (c === '/' && src[j + 1] === '*') {
+              j = skipBlockComment(src, j);
+            } else if (c === '(' || c === '[' || c === '{') {
+              depth += 1;
+              j += 1;
+            } else if (c === ')' || c === ']' || c === '}') {
+              if (depth > 0) depth -= 1;
+              j += 1;
+            } else if (c === ';' && depth === 0) {
+              semiIdx = j;
+              break;
+            } else {
+              j += 1;
+            }
+          }
+          if (semiIdx !== -1) {
+            let valEnd = semiIdx;
+            while (valEnd > valStart && /\s/.test(src[valEnd - 1])) valEnd -= 1;
+            return { valStart, valEnd, semiIdx, value: src.slice(valStart, valEnd) };
+          }
+        }
+      }
+      i = identEnd;
+      prevCanDot = true;
+      prevWasDot = false;
+      continue;
+    }
+
+    if (ch >= '0' && ch <= '9') {
+      i += 1;
+      while (i < src.length && isIdentCont(src[i])) i += 1;
+      prevCanDot = true;
+      prevWasDot = false;
+      continue;
+    }
+
+    prevWasDot = ch === '.';
+    prevCanDot = ch === ')' || ch === ']' || ch === '}';
+    i += 1;
+  }
+
+  return null;
+}
+
 /**
  * Encodes plain text as a valid double-quoted Zed string literal.
  */
@@ -64,24 +230,21 @@ export function decodeZedStringLiteral(expr) {
 
 /**
  * Extracts the current Zed literal expression assigned to `varName`
- * (`varName = <expr>;` or `.varName = <expr>;`).
+ * (`varName = <expr>;` or `.varName = <expr>;`), skipping comments and strings.
  */
 export function readBindingValue(code, varName) {
-  const escaped = varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(`(^|[\\s{;])(\\.?)${escaped}\\s*=\\s*([^;\\n]+);`, 'm');
-  const m = re.exec(code);
-  return m ? m[3].trim() : null;
+  const span = findBindingSpan(code, varName);
+  return span ? span.value : null;
 }
 
 /**
  * Updates the first assignment to `varName` (`varName = <old>;` or `.varName = <old>;`)
- * to `newExpr`, preserving indentation and dot-exposure prefix.
+ * to `newExpr`, preserving indentation, comments, strings, and dot-exposure prefix.
  */
 export function writeBindingValue(code, varName, newExpr) {
-  const escaped = varName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(`(^|[\\s{;])(\\.?${escaped}\\s*=\\s*)([^;\\n]+)(;)`, 'm');
-  if (!re.test(code)) return code;
-  return code.replace(re, (_, pre, lhs, _old, semi) => `${pre}${lhs}${newExpr}${semi}`);
+  const span = findBindingSpan(code, varName);
+  if (!span) return code;
+  return `${code.slice(0, span.valStart)}${String(newExpr)}${code.slice(span.valEnd)}`;
 }
 
 /**
@@ -160,19 +323,51 @@ export function parseDirectives(rawSource) {
   return { visibleCode, controls, outputs };
 }
 
+function decimalPlaces(value) {
+  if (!Number.isFinite(value)) return 0;
+  const text = String(value).toLowerCase();
+  const expIdx = text.indexOf('e');
+  if (expIdx !== -1) {
+    const mantissa = text.slice(0, expIdx);
+    const exponent = Number(text.slice(expIdx + 1));
+    const fracLen = (mantissa.split('.')[1] || '').length;
+    return Math.max(0, fracLen - exponent);
+  }
+  const dotIdx = text.indexOf('.');
+  return dotIdx === -1 ? 0 : text.length - dotIdx - 1;
+}
+
 /**
- * Formats a numeric slider/number value snapped cleanly to `step` so integer
- * controls never display spurious floating-point decimals.
+ * Formats a numeric slider/number value snapped cleanly to `step` within
+ * `[min, lastValidStep <= max]` using precision derived from both `min` and `step`.
  */
 export function snapNumericLiteral(rawVal, ctrl) {
   const num = Number(rawVal);
-  if (!Number.isFinite(num)) return String(ctrl.min);
-  const clamped = Math.min(ctrl.max, Math.max(ctrl.min, num));
-  const step = ctrl.step > 0 ? ctrl.step : 1;
-  const snapped = Math.round((clamped - ctrl.min) / step) * step + ctrl.min;
-  if (Number.isInteger(step) && Number.isInteger(ctrl.min)) {
-    return String(Math.round(snapped));
+  const min = Number.isFinite(ctrl.min) ? ctrl.min : 0;
+  const max = Number.isFinite(ctrl.max) ? ctrl.max : min;
+  const step = ctrl.step > 0 && Number.isFinite(ctrl.step) ? ctrl.step : 1;
+  const decimals = Math.min(20, Math.max(decimalPlaces(step), decimalPlaces(min)));
+
+  const formatValue = (val) => {
+    if (decimals === 0) {
+      const rounded = Math.round(val);
+      return String(Object.is(rounded, -0) ? 0 : rounded);
+    }
+    const fixed = val.toFixed(decimals);
+    return Number(fixed) === 0 ? (0).toFixed(decimals) : fixed;
+  };
+
+  if (!Number.isFinite(num)) return formatValue(min);
+
+  const clamped = Math.min(max, Math.max(min, num));
+  const span = max - min;
+  let maxStepIndex = span <= 0 ? 0 : Math.floor(span / step + 1e-12);
+  const tol = 1e-12 * Math.max(1, Math.abs(max), Math.abs(min));
+  while (maxStepIndex > 0 && min + maxStepIndex * step > max + tol) {
+    maxStepIndex -= 1;
   }
-  const decimals = (String(step).split('.')[1] || '').length;
-  return snapped.toFixed(decimals);
+  const rawStepIndex = Math.round((clamped - min) / step);
+  const stepIndex = Math.max(0, Math.min(maxStepIndex, rawStepIndex));
+  const snapped = Math.min(max, Math.max(min, min + stepIndex * step));
+  return formatValue(snapped);
 }

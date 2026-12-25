@@ -1,0 +1,509 @@
+#!/usr/bin/env node
+// Empirical verification suite for Packaging, CI, & Installer Audit fixes:
+// P1, P2, P4, P5, P8, P9, P10, P11, P12, P13, P14.
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync, spawn } from "node:child_process";
+
+const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../..");
+
+function runCmd(cmd, args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, {
+      cwd: opts.cwd,
+      env: opts.env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d) => { stdout += d.toString(); });
+    child.stderr.on("data", (d) => { stderr += d.toString(); });
+    child.on("error", reject);
+    child.on("close", (status, signal) => resolve({ status, signal, stdout, stderr }));
+  });
+}
+
+function sha256Hex(buf) {
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}
+
+async function withServer(handler, fn) {
+  const server = http.createServer(handler);
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    return await fn(baseUrl);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+function parseYamlViaPython(filePath) {
+  const out = execFileSync(
+    "python3",
+    [
+      "-c",
+      "import json, sys, yaml; print(json.dumps(yaml.safe_load(open(sys.argv[1], encoding='utf-8'))))",
+      filePath,
+    ],
+    { encoding: "utf8" },
+  );
+  return JSON.parse(out);
+}
+
+// ============================================================================
+// P1, P2, P9, P14 (release.yml YAML + structure checks)
+// ============================================================================
+{
+  const releasePath = path.join(repoRoot, ".github/workflows/release.yml");
+  const releaseText = await fsp.readFile(releasePath, "utf8");
+  const releaseYaml = parseYamlViaPython(releasePath);
+
+  // P14: First job checks docs/RELEASE_NOTES_${TAG_NAME}.md early
+  const jobNames = Object.keys(releaseYaml.jobs);
+  assert.equal(jobNames[0], "cross_os_isa_qemu", "expected cross_os_isa_qemu to be first job");
+  const firstJobSteps = releaseYaml.jobs[jobNames[0]].steps;
+  const notesStepIdx = firstJobSteps.findIndex((s) => (s.run || "").includes("docs/RELEASE_NOTES_${TAG_NAME}.md"));
+  assert.ok(notesStepIdx > 0 && notesStepIdx <= 2, "P14: first job must check docs/RELEASE_NOTES_${TAG_NAME}.md early");
+
+  // P1: package_channels packs dist-npm into .tgz, smoke-tests, uploads dist-npm-tarballs/
+  const pkgSteps = releaseYaml.jobs.package_channels.steps;
+  assert.ok(pkgSteps.some((s) => (s.run || "").includes("npm pack --pack-destination")), "P1: must pack npm packages via npm pack");
+  assert.ok(
+    pkgSteps.some((s) => (s.run || "").includes("node_modules/.bin/zedc") && (s.run || "").includes("--version")),
+    "P1: must include pre-publish smoke test running zedc --version from installed .tgz",
+  );
+  const uploadStep = pkgSteps.find((s) => (s.uses || "").startsWith("actions/upload-artifact"));
+  assert.ok(uploadStep && uploadStep.with.path.includes("dist-npm-tarballs/"), "P1: must upload dist-npm-tarballs/");
+
+  // P2: publish_omarchy has permissions: contents: write
+  assert.equal(
+    releaseYaml.jobs.publish_omarchy.permissions?.contents,
+    "write",
+    "P2: publish_omarchy must have permissions: contents: write",
+  );
+
+  // P9: publish_npm idempotent via npm view; publish_pypi sets skip-existing: true
+  const npmPubRun = releaseYaml.jobs.publish_npm.steps.map((s) => s.run || "").join("\n");
+  assert.ok(npmPubRun.includes('npm view "${pkg}@${ver}" version'), "P9: publish_npm must check npm view before publishing");
+  assert.ok(npmPubRun.includes("bundle/dist-npm-tarballs/platforms/*.tgz"), "P1: publish_npm must publish packed .tgz tarballs");
+
+  const pypiStep = releaseYaml.jobs.publish_pypi.steps.find((s) => (s.uses || "").startsWith("pypa/gh-action-pypi-publish"));
+  assert.equal(pypiStep?.with?.["skip-existing"], true, "P9: publish_pypi must set skip-existing: true");
+  assert.ok(releaseText.length > 0);
+  console.log("PASS: P1/P2/P9/P14 release.yml checks");
+}
+
+// ============================================================================
+// P1 & P5: Build npm packages, pack .tgz preserving 0755, smoke-test install,
+// and empirically verify SIGINT/SIGTERM/exit-code handling in npm CLI launcher
+// ============================================================================
+{
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "zed-p1-p5-"));
+  try {
+    const binariesRoot = path.join(tmpDir, "extracted");
+    const platforms = [
+      { dir: "x86_64-linux", ext: "" },
+      { dir: "aarch64-linux", ext: "" },
+      { dir: "x86_64-macos", ext: "" },
+      { dir: "aarch64-macos", ext: "" },
+      { dir: "x86_64-windows", ext: ".exe" },
+      { dir: "aarch64-windows", ext: ".exe" },
+    ];
+    for (const p of platforms) {
+      const binDir = path.join(binariesRoot, p.dir, "bin");
+      await fsp.mkdir(binDir, { recursive: true });
+      for (const name of ["zedc", "zedi", "zedsh"]) {
+        const script = p.ext
+          ? "MZ_MOCK_PE"
+          : `#!/usr/bin/env sh\necho "${name} 0.9.1"\n`;
+        await fsp.writeFile(path.join(binDir, `${name}${p.ext}`), script, { mode: 0o755 });
+      }
+    }
+
+    const outNpm = path.join(tmpDir, "dist-npm");
+    execFileSync("node", [path.join(repoRoot, "packaging/npm/build_npm_packages.mjs"), "v0.9.1", binariesRoot, outNpm], {
+      stdio: "pipe",
+    });
+
+    // Pack into .tgz tarballs and verify 0755 mode is preserved in tarball
+    const tgzPlatforms = path.join(tmpDir, "tarballs/platforms");
+    const tgzCli = path.join(tmpDir, "tarballs/cli");
+    await fsp.mkdir(tgzPlatforms, { recursive: true });
+    await fsp.mkdir(tgzCli, { recursive: true });
+
+    const hostPlatDir = process.platform === "linux" && process.arch === "arm64"
+      ? "pkg-cli-linux-arm64"
+      : "pkg-cli-linux-x64";
+    const platTgzName = execFileSync("npm", ["pack", "--pack-destination", tgzPlatforms], {
+      cwd: path.join(outNpm, hostPlatDir),
+      encoding: "utf8",
+    }).trim().split("\n").pop();
+    const cliTgzName = execFileSync("npm", ["pack", "--pack-destination", tgzCli], {
+      cwd: path.join(outNpm, "cli"),
+      encoding: "utf8",
+    }).trim().split("\n").pop();
+
+    const platTgz = path.join(tgzPlatforms, platTgzName);
+    const cliTgz = path.join(tgzCli, cliTgzName);
+
+    const tarList = execFileSync("tar", ["-tvzf", platTgz], { encoding: "utf8" });
+    for (const bin of ["zedc", "zedi", "zedsh"]) {
+      const line = tarList.split("\n").find((l) => l.endsWith(`package/bin/${bin}`));
+      assert.ok(line && line.startsWith("-rwxr-xr-x"), `P1: expected 0755 mode for ${bin} in .tgz, got: ${line}`);
+    }
+
+    // Smoke-test installing packed .tgz tarballs into a temp dir and running zedc --version
+    const smokeDir = path.join(tmpDir, "smoke");
+    await fsp.mkdir(smokeDir, { recursive: true });
+    execFileSync("npm", ["--prefix", smokeDir, "install", "--no-audit", "--no-fund", "--omit=optional", platTgz, cliTgz], {
+      stdio: "pipe",
+    });
+    for (const bin of ["zedc", "zedi", "zedsh"]) {
+      const out = execFileSync(path.join(smokeDir, "node_modules/.bin", bin), ["--version"], { encoding: "utf8" }).trim();
+      assert.equal(out, `${bin} 0.9.1`, `P1: smoke test output mismatch for ${bin}`);
+    }
+    console.log("PASS: P1 npm pack 0755 mode & pre-publish .tgz smoke test");
+
+    // P5: Empirical SIGINT test on installed launcher!
+    // Replace installed platform zedsh binary with a script that traps SIGINT,
+    // prints CAUGHT_SIGINT, and exits 0 (just like an interactive shell on Ctrl-C).
+    const hostPkgName = hostPlatDir.replace("pkg-", "@zedpl/");
+    const installedZedsh = path.join(smokeDir, "node_modules", hostPkgName, "bin", "zedsh");
+    await fsp.writeFile(
+      installedZedsh,
+      [
+        "#!/usr/bin/env bash",
+        "caught=0",
+        "trap 'caught=1; echo CAUGHT_SIGINT' INT",
+        "echo READY",
+        "for i in $(seq 1 50); do",
+        "  if [ \"$caught\" -eq 1 ]; then break; fi",
+        "  sleep 0.05",
+        "done",
+        "if [ \"$caught\" -eq 1 ]; then exit 0; else exit 99; fi",
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    const launcherPath = path.join(smokeDir, "node_modules/.bin/zedsh");
+    const sigintResult = await new Promise((resolve, reject) => {
+      // Spawn in its own process group (detached: true) so we can deliver SIGINT
+      // to the entire foreground process group (-pid), simulating terminal Ctrl-C!
+      const child = spawn(launcherPath, [], {
+        detached: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      let sent = false;
+      child.stdout.on("data", (d) => {
+        stdout += d.toString();
+        if (!sent && stdout.includes("READY")) {
+          sent = true;
+          // Send SIGINT to the process group (both launcher and zedsh!)
+          process.kill(-child.pid, "SIGINT");
+        }
+      });
+      child.stderr.on("data", (d) => { stderr += d.toString(); });
+      child.on("error", reject);
+      child.on("close", (code, signal) => resolve({ code, signal, stdout, stderr }));
+    });
+    assert.equal(sigintResult.code, 0, `P5: launcher must survive SIGINT and exit 0 with child; got code=${sigintResult.code} sig=${sigintResult.signal} stderr=${sigintResult.stderr}`);
+    assert.ok(sigintResult.stdout.includes("CAUGHT_SIGINT"), `P5: child must receive SIGINT; stdout=${sigintResult.stdout}`);
+
+    // P5b: SIGTERM forwarding & signal re-raise
+    await fsp.writeFile(
+      installedZedsh,
+      "#!/usr/bin/env bash\necho READY\nsleep 10\n",
+      { mode: 0o755 },
+    );
+    const sigtermResult = await new Promise((resolve, reject) => {
+      const child = spawn(launcherPath, [], { stdio: ["ignore", "pipe", "pipe"] });
+      let stdout = "";
+      let sent = false;
+      child.stdout.on("data", (d) => {
+        stdout += d.toString();
+        if (!sent && stdout.includes("READY")) {
+          sent = true;
+          child.kill("SIGTERM");
+        }
+      });
+      child.on("error", reject);
+      child.on("close", (code, signal) => resolve({ code, signal }));
+    });
+    assert.equal(sigtermResult.signal, "SIGTERM", `P5: launcher must forward SIGTERM and re-raise SIGTERM; got ${JSON.stringify(sigtermResult)}`);
+
+    // P5c: Non-zero exit code propagation
+    await fsp.writeFile(installedZedsh, "#!/usr/bin/env sh\nexit 37\n", { mode: 0o755 });
+    const exitResult = await runCmd(launcherPath, []);
+    assert.equal(exitResult.status, 37, "P5: launcher must exit with child exit code");
+    console.log("PASS: P5 npm CLI launcher SIGINT ignore, SIGTERM forward/re-raise & exit code");
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+}
+
+// ============================================================================
+// P4: PyPI wheels use manylinux_2_34 & INSTALL.md documents glibc 2.34
+// ============================================================================
+{
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "zed-p4-"));
+  try {
+    const binariesRoot = path.join(tmpDir, "extracted");
+    for (const p of [
+      { dir: "x86_64-linux", ext: "" },
+      { dir: "aarch64-linux", ext: "" },
+      { dir: "x86_64-macos", ext: "" },
+      { dir: "aarch64-macos", ext: "" },
+      { dir: "x86_64-windows", ext: ".exe" },
+      { dir: "aarch64-windows", ext: ".exe" },
+    ]) {
+      const binDir = path.join(binariesRoot, p.dir, "bin");
+      await fsp.mkdir(binDir, { recursive: true });
+      for (const name of ["zedc", "zedi", "zedsh"]) {
+        await fsp.writeFile(path.join(binDir, `${name}${p.ext}`), "mock", { mode: 0o755 });
+      }
+    }
+    const outPypi = path.join(tmpDir, "dist-pypi");
+    execFileSync("node", [path.join(repoRoot, "packaging/pypi/build_wheels.mjs"), "v0.9.1", binariesRoot, outPypi], {
+      stdio: "pipe",
+    });
+    const wheels = await fsp.readdir(outPypi);
+    assert.ok(wheels.includes("zedpl-0.9.1-py3-none-manylinux_2_34_x86_64.whl"), "P4: missing manylinux_2_34_x86_64 wheel");
+    assert.ok(wheels.includes("zedpl-0.9.1-py3-none-manylinux_2_34_aarch64.whl"), "P4: missing manylinux_2_34_aarch64 wheel");
+    assert.ok(!wheels.some((w) => w.includes("manylinux_2_17") || w.includes("manylinux2014")), "P4: old manylinux_2_17/2014 tag must not be used");
+
+    // Verify WHEEL metadata inside the zip
+    const wheelMeta = execFileSync(
+      "python3",
+      ["-c", "import sys, zipfile; print(zipfile.ZipFile(sys.argv[1]).read('zedpl-0.9.1.dist-info/WHEEL').decode())", path.join(outPypi, "zedpl-0.9.1-py3-none-manylinux_2_34_x86_64.whl")],
+      { encoding: "utf8" },
+    );
+    assert.ok(wheelMeta.includes("Tag: py3-none-manylinux_2_34_x86_64"), "P4: WHEEL metadata must declare manylinux_2_34_x86_64");
+
+    const installMd = await fsp.readFile(path.join(repoRoot, "INSTALL.md"), "utf8");
+    assert.ok(installMd.includes("glibc 2.34"), "P4: INSTALL.md must document minimum glibc 2.34");
+    console.log("PASS: P4 manylinux_2_34 wheels & INSTALL.md glibc 2.34 docs");
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+}
+
+// ============================================================================
+// P8: cross-os-isa-syscalls.yml triggers & dynamic version
+// ============================================================================
+{
+  const wfPath = path.join(repoRoot, ".github/workflows/cross-os-isa-syscalls.yml");
+  const wfText = await fsp.readFile(wfPath, "utf8");
+  const wfYaml = parseYamlViaPython(wfPath);
+  // PyYAML parses unquoted `on:` as boolean True
+  const onBlock = wfYaml.on || wfYaml.true;
+  assert.ok(Array.isArray(onBlock?.schedule) && onBlock.schedule.length > 0 && onBlock.schedule[0].cron, "P8: must have nightly schedule cron");
+  assert.ok(onBlock?.pull_request?.paths?.includes("zed/backend/**"), "P8: must trigger on zed/backend/**");
+  assert.ok(onBlock?.pull_request?.paths?.includes("zed/selfhost/stage1_driver/rt_shim.c"), "P8: must trigger on rt_shim.c");
+  assert.ok(!wfText.includes("v0.9.1"), "P8: must not hardcode v0.9.1");
+  console.log("PASS: P8 cross-os-isa-syscalls.yml triggers & dynamic version");
+}
+
+// ============================================================================
+// P10 & P11: preremove.sh (rpm upgrade vs uninstall, deb remove) &
+// postinstall.sh / COPR %post / Dockerfile missing-trailing-newline guard
+// ============================================================================
+{
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "zed-p10-p11-"));
+  try {
+    const shellsFile = path.join(tmpDir, "shells");
+    const postinstall = path.join(repoRoot, "packaging/scripts/postinstall.sh");
+    const preremove = path.join(repoRoot, "packaging/scripts/preremove.sh");
+
+    // P11: Missing trailing newline in /etc/shells
+    await fsp.writeFile(shellsFile, "/bin/sh", "utf8"); // NO trailing newline!
+    const rPost = await runCmd("sh", [postinstall], { env: { ...process.env, ZED_SHELLS_FILE: shellsFile } });
+    assert.equal(rPost.status, 0, `P11: postinstall failed: ${rPost.stderr}`);
+    const afterPost = await fsp.readFile(shellsFile, "utf8");
+    assert.equal(afterPost, "/bin/sh\n/usr/bin/zedsh\n", `P11: missing newline must be inserted before /usr/bin/zedsh; got ${JSON.stringify(afterPost)}`);
+
+    // P11 idempotency
+    const rPost2 = await runCmd("sh", [postinstall], { env: { ...process.env, ZED_SHELLS_FILE: shellsFile } });
+    assert.equal(rPost2.status, 0);
+    assert.equal(await fsp.readFile(shellsFile, "utf8"), "/bin/sh\n/usr/bin/zedsh\n", "P11: postinstall must be idempotent");
+
+    // P10: RPM upgrade ($1 = 1) must NOT remove /usr/bin/zedsh
+    const rRpmUpgrade = await runCmd("sh", [preremove, "1"], { env: { ...process.env, ZED_SHELLS_FILE: shellsFile } });
+    assert.equal(rRpmUpgrade.status, 0);
+    assert.equal(await fsp.readFile(shellsFile, "utf8"), "/bin/sh\n/usr/bin/zedsh\n", "P10: rpm upgrade ($1=1) must preserve /usr/bin/zedsh");
+
+    // P10: DEB upgrade ($1 = upgrade) must NOT remove /usr/bin/zedsh
+    const rDebUpgrade = await runCmd("sh", [preremove, "upgrade"], { env: { ...process.env, ZED_SHELLS_FILE: shellsFile } });
+    assert.equal(rDebUpgrade.status, 0);
+    assert.equal(await fsp.readFile(shellsFile, "utf8"), "/bin/sh\n/usr/bin/zedsh\n", "P10: deb upgrade must preserve /usr/bin/zedsh");
+
+    // P10: RPM uninstall ($1 = 0) MUST remove /usr/bin/zedsh
+    const rRpmUninstall = await runCmd("sh", [preremove, "0"], { env: { ...process.env, ZED_SHELLS_FILE: shellsFile } });
+    assert.equal(rRpmUninstall.status, 0);
+    assert.equal(await fsp.readFile(shellsFile, "utf8"), "/bin/sh\n", "P10: rpm uninstall ($1=0) must remove /usr/bin/zedsh");
+
+    // Re-add and test DEB remove ($1 = remove)
+    await runCmd("sh", [postinstall], { env: { ...process.env, ZED_SHELLS_FILE: shellsFile } });
+    const rDebRemove = await runCmd("sh", [preremove, "remove"], { env: { ...process.env, ZED_SHELLS_FILE: shellsFile } });
+    assert.equal(rDebRemove.status, 0);
+    assert.equal(await fsp.readFile(shellsFile, "utf8"), "/bin/sh\n", "P10: deb remove must remove /usr/bin/zedsh");
+
+    // P11: COPR spec & Dockerfile checks
+    const specText = await fsp.readFile(path.join(repoRoot, "packaging/copr/zedpl.spec.tmpl"), "utf8");
+    assert.ok(specText.includes("tail -c 1 /etc/shells | wc -l"), "P11: COPR %post must check missing trailing newline");
+
+    const dockerText = await fsp.readFile(path.join(repoRoot, "packaging/Dockerfile"), "utf8");
+    assert.ok(dockerText.includes("tail -c 1 /etc/shells | wc -l"), "P11: Dockerfile must check missing trailing newline");
+    assert.ok(!dockerText.includes("ZED_VERSION=0.0.1"), "P14: Dockerfile must not default ZED_VERSION=0.0.1");
+    assert.ok(dockerText.includes('test -n "${ZED_VERSION}"'), "P14: Dockerfile must fail if ZED_VERSION is unset");
+    console.log("PASS: P10 preremove.sh & P11 /etc/shells trailing newline + P14 Dockerfile");
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+}
+
+// ============================================================================
+// P12 & P13: install.sh & install.ps1 hardening + byte-identity
+// ============================================================================
+{
+  const pkgSh = await fsp.readFile(path.join(repoRoot, "packaging/install.sh"), "utf8");
+  const siteSh = await fsp.readFile(path.join(repoRoot, "docs/site/install.sh"), "utf8");
+  assert.equal(pkgSh, siteSh, "P12: packaging/install.sh and docs/site/install.sh must be byte-identical");
+  assert.ok(pkgSh.includes("main() {"), "P12: install.sh must wrap body in main()");
+  assert.equal(pkgSh.trimEnd().split("\n").pop(), 'main "$@"', 'P12: install.sh last line must call main "$@"');
+  assert.ok(pkgSh.includes("need_cmd xz"), "P12: install.sh must check need_cmd xz");
+  assert.ok(!/\bTMPDIR=/.test(pkgSh), "P12: install.sh must not clobber TMPDIR");
+  assert.ok(pkgSh.includes("ZED_TMPDIR="), "P12: install.sh must use ZED_TMPDIR");
+
+  const pkgPs1 = await fsp.readFile(path.join(repoRoot, "packaging/install.ps1"), "utf8");
+  const sitePs1 = await fsp.readFile(path.join(repoRoot, "docs/site/install.ps1"), "utf8");
+  assert.equal(pkgPs1, sitePs1, "P13: packaging/install.ps1 and docs/site/install.ps1 must be byte-identical");
+  assert.ok(pkgPs1.includes('$Version.StartsWith("v")'), "P13: install.ps1 must normalize missing v prefix");
+  assert.ok(!pkgPs1.includes('-notlike "*$InstallDir*"'), "P13: install.ps1 must not use substring -notlike PATH check");
+  assert.ok(pkgPs1.includes("DoNotExpandEnvironmentNames"), "P13: install.ps1 must read User PATH with DoNotExpandEnvironmentNames");
+  assert.ok(pkgPs1.includes("-split ';'"), "P13: install.ps1 must split PATH on ';'");
+  assert.ok(pkgPs1.includes("$LASTEXITCODE -ne 0"), "P13: install.ps1 must check native $LASTEXITCODE");
+
+  // Empirical P12 test: ZED_VERSION=0.9.1 (without v) normalizes to v0.9.1,
+  // and broken zedc --version fails closed with glibc 2.34 note on Linux!
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "zed-p12-"));
+  try {
+    const osName = process.platform === "darwin" ? "macos" : "linux";
+    const archName = process.arch === "arm64" ? "aarch64" : "x86_64";
+    const target = `${archName}-${osName}`;
+    const ver = "v0.9.1";
+    const archiveName = `zedpl-${ver}-${target}.tar.xz`;
+
+    async function makeArchive(sub, scripts) {
+      const root = path.join(tmpDir, sub);
+      const binDir = path.join(root, `zedpl-${ver}-${target}/bin`);
+      await fsp.mkdir(binDir, { recursive: true });
+      for (const [name, content] of Object.entries(scripts)) {
+        await fsp.writeFile(path.join(binDir, name), content, { mode: 0o755 });
+      }
+      const outArc = path.join(tmpDir, `${sub}.tar.xz`);
+      execFileSync("tar", ["-cJf", outArc, "-C", root, `zedpl-${ver}-${target}`]);
+      return fsp.readFile(outArc);
+    }
+
+    const goodArc = await makeArchive("good", {
+      zedc: '#!/usr/bin/env sh\necho "zedc 0.9.1"\n',
+      zedi: '#!/usr/bin/env sh\necho "zedi 0.9.1"\n',
+      zedsh: '#!/usr/bin/env sh\necho "zedsh 0.9.1"\n',
+    });
+    const badZedcArc = await makeArchive("bad", {
+      zedc: "#!/usr/bin/env sh\nexit 127\n",
+      zedi: '#!/usr/bin/env sh\necho "zedi 0.9.1"\n',
+      zedsh: '#!/usr/bin/env sh\necho "zedsh 0.9.1"\n',
+    });
+
+    await withServer((req, res) => {
+      if (req.url === `/good/${archiveName}`) {
+        res.writeHead(200);
+        res.end(goodArc);
+      } else if (req.url === "/good/SHA256SUMS.txt") {
+        res.writeHead(200);
+        res.end(`${sha256Hex(goodArc)}  ${archiveName}\n`);
+      } else if (req.url === `/bad/${archiveName}`) {
+        res.writeHead(200);
+        res.end(badZedcArc);
+      } else if (req.url === "/bad/SHA256SUMS.txt") {
+        res.writeHead(200);
+        res.end(`${sha256Hex(badZedcArc)}  ${archiveName}\n`);
+      } else {
+        res.writeHead(404);
+        res.end("not found");
+      }
+    }, async (baseUrl) => {
+      const installDir = path.join(tmpDir, "bin");
+      // Pass ZED_VERSION=0.9.1 WITHOUT leading 'v'
+      const rOk = await runCmd(path.join(repoRoot, "packaging/install.sh"), [], {
+        env: {
+          ...process.env,
+          ZED_VERSION: "0.9.1",
+          ZED_INSTALL_DIR: installDir,
+          ZED_DOWNLOAD_BASE_URL: `${baseUrl}/good`,
+        },
+      });
+      assert.equal(rOk.status, 0, `P12: install.sh failed with ZED_VERSION=0.9.1: ${rOk.stderr}`);
+      assert.equal(rOk.stdout.trim(), "zedc 0.9.1");
+
+      // Fail-closed on broken zedc --version with glibc 2.34 note on Linux
+      const rBad = await runCmd(path.join(repoRoot, "packaging/install.sh"), [], {
+        env: {
+          ...process.env,
+          ZED_VERSION: "0.9.1",
+          ZED_INSTALL_DIR: installDir,
+          ZED_DOWNLOAD_BASE_URL: `${baseUrl}/bad`,
+        },
+      });
+      assert.notEqual(rBad.status, 0, "P12: install.sh must fail closed when zedc --version fails");
+      if (process.platform === "linux") {
+        assert.ok(rBad.stderr.includes("glibc 2.34"), `P12: expected glibc 2.34 note on Linux, got: ${rBad.stderr}`);
+      }
+    });
+    console.log("PASS: P12 & P13 install.sh / install.ps1 hardening & empirical checks");
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+}
+
+// ============================================================================
+// P14: mise-asdf/bin/list-all sorts pre-releases BEFORE finals
+// ============================================================================
+{
+  const listAllBin = path.join(repoRoot, "packaging/mise-asdf/bin/list-all");
+  await withServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify([
+      { tag_name: "v0.9.1", draft: false },
+      { tag_name: "v0.9.1-rc2", draft: false },
+      { tag_name: "v0.9.1-rc1", draft: false },
+      { tag_name: "v0.9.0", draft: false },
+      { tag_name: "v0.10.0", draft: false },
+      { tag_name: "v0.10.0-alpha.1", draft: false },
+    ]));
+  }, async (baseUrl) => {
+    const r = await runCmd(listAllBin, [], {
+      env: { ...process.env, ZED_RELEASES_API_URL: `${baseUrl}/releases` },
+    });
+    assert.equal(r.status, 0, `P14: list-all failed: ${r.stderr}`);
+    assert.deepEqual(
+      r.stdout.trim().split("\n"),
+      ["0.9.0", "0.9.1-rc1", "0.9.1-rc2", "0.9.1", "0.10.0-alpha.1", "0.10.0"],
+      "P14: pre-releases must sort before final releases",
+    );
+    console.log("PASS: P14 mise-asdf list-all pre-release version ordering");
+  });
+}
+
+console.log("ALL_PACKAGING_AUDIT_P1_P14_TESTS_PASSED");

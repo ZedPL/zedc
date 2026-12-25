@@ -281,10 +281,76 @@ function renderTableWidget(label, surface, unit) {
   `;
 }
 
-function renderSparklineWidget(label, surface, unit) {
-  const nums = (surface.match(/-?\d+(?:\.\d+)?/g) || [])
-    .map(Number)
-    .filter((n) => Number.isFinite(n));
+export function extractSparklineNumbers(surface, entry = null) {
+  const structured = Array.isArray(entry)
+    ? entry
+    : Array.isArray(entry?.numbers)
+      ? entry.numbers
+      : Array.isArray(entry?.values)
+        ? entry.values
+        : Array.isArray(entry?.value)
+          ? entry.value
+          : null;
+  if (structured) {
+    return structured.filter((n) => typeof n === 'number' && Number.isFinite(n));
+  }
+
+  const text = String(surface ?? '');
+  const nums = [];
+  const isIdentStart = (c) => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c === '_';
+  const isIdentCont = (c) => isIdentStart(c) || (c >= '0' && c <= '9');
+  const isDigit = (c) => c >= '0' && c <= '9';
+  const numRe = /^[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/;
+
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '"') {
+      i += 1;
+      while (i < text.length) {
+        if (text[i] === '\\' && i + 1 < text.length) {
+          i += 2;
+        } else if (text[i] === '"') {
+          i += 1;
+          break;
+        } else {
+          i += 1;
+        }
+      }
+      continue;
+    }
+    if (ch === '#' && i + 1 < text.length && isIdentStart(text[i + 1])) {
+      i += 2;
+      while (i < text.length && isIdentCont(text[i])) i += 1;
+      continue;
+    }
+    if (isIdentStart(ch)) {
+      i += 1;
+      while (i < text.length && isIdentCont(text[i])) i += 1;
+      continue;
+    }
+    if (isDigit(ch) || ((ch === '-' || ch === '+') && i + 1 < text.length && isDigit(text[i + 1]))) {
+      const m = numRe.exec(text.slice(i));
+      if (m) {
+        const end = i + m[0].length;
+        if (end < text.length && isIdentStart(text[end])) {
+          i = end + 1;
+          while (i < text.length && isIdentCont(text[i])) i += 1;
+          continue;
+        }
+        const n = Number(m[0]);
+        if (Number.isFinite(n)) nums.push(n);
+        i = end;
+        continue;
+      }
+    }
+    i += 1;
+  }
+  return nums;
+}
+
+function renderSparklineWidget(label, surface, unit, entry = null) {
+  const nums = extractSparklineNumbers(surface, entry);
   if (nums.length < 2) {
     return `
       <div class="out-card out-card-number">
@@ -376,7 +442,7 @@ export function renderSingleOutputWidget(spec, entry, stdout) {
   }
 
   if (spec.display === 'sparkline') {
-    return renderSparklineWidget(label, surface, unit);
+    return renderSparklineWidget(label, surface, unit, entry);
   }
 
   if (spec.display === 'badge' || spec.display === 'status') {

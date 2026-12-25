@@ -14,8 +14,8 @@ if (!versionArg || !binariesRoot || !outDir) {
 
 const version = versionArg.replace(/^v/, "");
 const WHEELS = [
-  { dir: "x86_64-linux", tag: "manylinux_2_17_x86_64.manylinux2014_x86_64", ext: "" },
-  { dir: "aarch64-linux", tag: "manylinux_2_17_aarch64.manylinux2014_aarch64", ext: "" },
+  { dir: "x86_64-linux", tag: "manylinux_2_34_x86_64", ext: "" },
+  { dir: "aarch64-linux", tag: "manylinux_2_34_aarch64", ext: "" },
   { dir: "x86_64-macos", tag: "macosx_11_0_x86_64", ext: "" },
   { dir: "aarch64-macos", tag: "macosx_11_0_arm64", ext: "" },
   { dir: "x86_64-windows", tag: "win_amd64", ext: ".exe" },

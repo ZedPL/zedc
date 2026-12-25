@@ -11,10 +11,19 @@ import {
   decodeZedStringLiteral,
   encodeZedStringLiteral,
   parseDirectives,
+  readBindingValue,
   snapNumericLiteral,
   writeBindingValue,
 } from './directives.js';
-import { renderSingleOutputWidget } from './controls_ui.js';
+import { extractSparklineNumbers, renderSingleOutputWidget } from './controls_ui.js';
+import { renderDbspWaveSvg } from '../visualizers/dag_viz.js';
+import { handleWorkerMessage } from '../playground_worker.js';
+import {
+  PLAYGROUND_TIMEOUT_MESSAGE,
+  PLAYGROUND_TIMEOUT_MS,
+  createWorkerPlaygroundRunner,
+  init as initApp,
+} from '../app.js';
 import { parseProgram } from './reactive_parser.js';
 import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } from './inspector_ui.js';
 
@@ -383,6 +392,322 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
   assert.ok(highlightZed('a ~plus~ b').includes('<span class="tok-op">~plus~</span>'));
   assert.ok(highlightZed('"""multi\nline"""').includes('tok-string'));
   assert.ok(highlightZed('a ++ b').includes('<span class="tok-op">++</span>'));
+}
+
+
+// 10. W1: Playground Web Worker off-thread evaluation, 2s hang timeout, clean
+//     worker terminate & recreate, and Node/no-Worker graceful fallback.
+{
+  assert.equal(PLAYGROUND_TIMEOUT_MS, 2000);
+  assert.equal(
+    PLAYGROUND_TIMEOUT_MESSAGE,
+    'Evaluation timed out (>2s) — check for non-terminating recursion',
+  );
+
+  // Direct worker message handler backed by real zed_playground.wasm
+  const replies = [];
+  await handleWorkerMessage(
+    { id: 1, op: 'evaluate', source: '.x = 20 + 22;\n' },
+    (msg) => replies.push(msg),
+  );
+  assert.equal(replies.length, 1);
+  assert.equal(replies[0].ok, true);
+  assert.equal(replies[0].result.ok, true);
+  assert.equal(replies[0].result.fields.x.surface, '42');
+
+  // Watchdog timeout terminates hung worker and recreates a fresh worker cleanly
+  let created = 0;
+  let terminated = 0;
+  const runner = createWorkerPlaygroundRunner({
+    timeoutMs: 40,
+    workerFactory() {
+      created += 1;
+      const listeners = new Map();
+      return {
+        addEventListener(type, fn) {
+          if (!listeners.has(type)) listeners.set(type, []);
+          listeners.get(type).push(fn);
+        },
+        postMessage(msg) {
+          if (msg.source.includes('f(n + 1)')) {
+            // Simulate non-terminating recursion (never replies)
+            return;
+          }
+          setTimeout(() => {
+            for (const fn of listeners.get('message') || []) {
+              fn({ data: { id: msg.id, ok: true, result: { ok: true, value: '42' } } });
+            }
+          }, 5);
+        },
+        terminate() {
+          terminated += 1;
+        },
+      };
+    },
+  });
+
+  const hung = await runner.evaluate('f(n: int) -> int = f(n + 1); .x = f(0);');
+  assert.equal(hung.ok, false);
+  assert.equal(hung.timedOut, true);
+  assert.equal(hung.error, PLAYGROUND_TIMEOUT_MESSAGE);
+  assert.equal(hung.diagnostics[0].message, PLAYGROUND_TIMEOUT_MESSAGE);
+  assert.equal(created, 1);
+  assert.equal(terminated, 1);
+
+  const recovered = await runner.evaluate('.x = 42;');
+  assert.equal(recovered.ok, true);
+  assert.equal(recovered.value, '42');
+  assert.equal(created, 2, 'must recreate a fresh worker after timeout');
+  runner.terminate();
+
+  // Graceful fallback when global Worker is unavailable (Node tests)
+  const fallbackRunner = createWorkerPlaygroundRunner();
+  const fallbackRes = await fallbackRunner.evaluate('.x = 6 * 7;\n');
+  assert.equal(fallbackRes.ok, true);
+  assert.equal(fallbackRes.fields.x.surface, '42');
+}
+
+// 11. W3: Tokenizer-based directive binding read/write skips comments & strings.
+{
+  const withSemicolonInStr = 'name = "a; b";\n.out = name;\n';
+  assert.equal(readBindingValue(withSemicolonInStr, 'name'), '"a; b"');
+  const editedStr = writeBindingValue(withSemicolonInStr, 'name', '"x; y"');
+  assert.equal(editedStr, 'name = "x; y";\n.out = name;\n');
+
+  const withEscapedQuote = 'name = "a\\" ; b";\n';
+  assert.equal(readBindingValue(withEscapedQuote, 'name'), '"a\\" ; b"');
+  assert.equal(writeBindingValue(withEscapedQuote, 'name', '"clean"'), 'name = "clean";\n');
+
+  const withLineComment = '// n = 5;\nn = 10;\n';
+  assert.equal(readBindingValue(withLineComment, 'n'), '10');
+  assert.equal(writeBindingValue(withLineComment, 'n', '42'), '// n = 5;\nn = 42;\n');
+
+  const withNestedBlockComment = '/* n = 5; /* n = 6; */ n = 7; */\n.n = 10;\n';
+  assert.equal(readBindingValue(withNestedBlockComment, 'n'), '10');
+  assert.equal(
+    writeBindingValue(withNestedBlockComment, 'n', '99'),
+    '/* n = 5; /* n = 6; */ n = 7; */\n.n = 99;\n',
+  );
+
+  const withFakeInString = 'msg = "n = 5;";\nn = 10;\n';
+  assert.equal(readBindingValue(withFakeInString, 'n'), '10');
+  assert.equal(writeBindingValue(withFakeInString, 'n', '12'), 'msg = "n = 5;";\nn = 12;\n');
+
+  const withCompareAndMember = 'ok = n == 5;\nobj.n = 1;\nn = 2;\n';
+  assert.equal(readBindingValue(withCompareAndMember, 'n'), '2');
+  assert.equal(
+    writeBindingValue(withCompareAndMember, 'n', '8'),
+    'ok = n == 5;\nobj.n = 1;\nn = 8;\n',
+  );
+}
+
+// 12. W4: snapNumericLiteral clamps to [min, lastValidStep <= max] and derives
+//     decimal precision from both min and step including scientific notation.
+{
+  assert.equal(snapNumericLiteral(11, { min: 0, max: 11, step: 3 }), '9');
+  assert.equal(snapNumericLiteral(100, { min: 0, max: 11, step: 3 }), '9');
+  assert.equal(snapNumericLiteral(-5, { min: 0, max: 11, step: 3 }), '0');
+  assert.equal(snapNumericLiteral(3e-7, { min: 0, max: 1e-6, step: 1e-7 }), '0.0000003');
+  assert.equal(snapNumericLiteral(1.25, { min: 0.25, max: 5.25, step: 1 }), '1.25');
+  assert.equal(snapNumericLiteral(0.3, { min: 0, max: 0.3, step: 0.1 }), '0.3');
+}
+
+// 13. W5: renderDbspWaveSvg must report live row count accounting for -1 retractions.
+{
+  const wave0 = renderDbspWaveSvg({ waveIndex: 0 });
+  assert.ok(wave0.includes('Total: 1 row'), 'wave 0 must show Total: 1 row');
+  const wave5 = renderDbspWaveSvg({ waveIndex: 5 });
+  assert.ok(wave5.includes('+1 (&quot;k5&quot;)'), 'wave 5 must insert k5');
+  assert.ok(wave5.includes('-1 (&quot;k4&quot;)'), 'wave 5 must retract k4');
+  assert.ok(wave5.includes('Total: 1 row'), 'wave 5 must show Total: 1 row after retraction');
+  assert.ok(!wave5.includes('Total: 6 rows'), 'wave 5 must not ignore retractions');
+}
+
+// 14. W6: renderSparklineWidget accepts structured numeric arrays, parses scientific
+//     notation as a single number, and ignores digits inside identifiers.
+{
+  const spec = { name: 'series', display: 'sparkline', label: 'Series', unit: '' };
+  assert.deepEqual(extractSparklineNumbers('[1.5e-7, 2.5e-7, 4.0e-7]'), [1.5e-7, 2.5e-7, 4e-7]);
+  assert.deepEqual(extractSparklineNumbers('{ x1: 5 }'), [5]);
+  assert.deepEqual(extractSparklineNumbers('{ x1: 5, x2: 10, x3: 15 }'), [5, 10, 15]);
+  assert.deepEqual(
+    extractSparklineNumbers('ignored 999', { values: [10, 20, 30] }),
+    [10, 20, 30],
+  );
+
+  const structuredHtml = renderSingleOutputWidget(
+    spec,
+    { surface: 'ignored 999', values: [10, 20, 30] },
+    '',
+  );
+  assert.ok(structuredHtml.includes('10..30'), 'structured numeric array must drive sparkline range');
+
+  const sciHtml = renderSingleOutputWidget(spec, { surface: '[1.5e-7, 2.5e-7]' }, '');
+  assert.ok(sciHtml.includes('1.5e-7..2.5e-7'), 'scientific notation must stay a single number');
+  assert.ok(!sciHtml.includes('>-7..'), 'exponent must not be parsed as separate negative number');
+
+  const identHtml = renderSingleOutputWidget(spec, { surface: '{ x1: 5 }' }, '');
+  assert.ok(
+    !identHtml.includes('<svg class="out-sparkline"'),
+    'single field { x1: 5 } must not turn identifier digit 1 into a 2-point sparkline',
+  );
+}
+
+// 15. W7: app.js attaches theme, sidebar, and hash handlers before loading lessons
+//     and tolerates missing individual lesson JSON fetches without breaking UI.
+{
+  const makeMockEl = (id = '') => {
+    const listeners = new Map();
+    const attrs = new Map();
+    const classes = new Set();
+    return {
+      id,
+      hidden: false,
+      disabled: false,
+      value: '',
+      textContent: '',
+      innerHTML: '',
+      attrs,
+      classes,
+      classList: {
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        toggle: (c, force) => {
+          if (force === undefined) {
+            if (classes.has(c)) { classes.delete(c); return false; }
+            classes.add(c); return true;
+          }
+          if (force) classes.add(c); else classes.delete(c);
+          return Boolean(force);
+        },
+        contains: (c) => classes.has(c),
+      },
+      setAttribute: (k, v) => attrs.set(k, String(v)),
+      getAttribute: (k) => attrs.get(k) ?? null,
+      addEventListener: (ev, fn) => {
+        if (!listeners.has(ev)) listeners.set(ev, []);
+        listeners.get(ev).push(fn);
+      },
+      dispatch: (ev, payload = {}) => {
+        for (const fn of listeners.get(ev) || []) fn(payload);
+      },
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      appendChild: (c) => c,
+    };
+  };
+
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevFetch = globalThis.fetch;
+  try {
+    const byId = new Map();
+    for (const id of [
+      'runner-badge', 'topic-view', 'toc-tree', 'toc-filter', 'expand-all',
+      'collapse-all', 'prev-topic', 'next-topic', 'bfs-progress', 'sidebar-toggle',
+      'theme-toggle', 'landing-view', 'docs-layout', 'nav-home', 'nav-docs',
+    ]) {
+      byId.set(id, makeMockEl(id));
+    }
+    const layoutEl = makeMockEl('layout');
+    const docRoot = makeMockEl('html');
+    docRoot.setAttribute('data-theme', 'dark');
+    const winListeners = new Map();
+
+    globalThis.document = {
+      documentElement: docRoot,
+      getElementById: (id) => byId.get(id) || null,
+      querySelector: (sel) => (sel === '.layout' ? layoutEl : null),
+      querySelectorAll: () => [],
+      createElement: (tag) => makeMockEl(tag),
+    };
+    globalThis.window = {
+      location: { hash: '#missing-topic' },
+      history: { replaceState: (_s, _t, url) => { globalThis.window.location.hash = url; } },
+      addEventListener: (ev, fn) => {
+        if (!winListeners.has(ev)) winListeners.set(ev, []);
+        winListeners.get(ev).push(fn);
+      },
+    };
+    globalThis.fetch = async (url) => {
+      if (url === 'toc.json') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            tiers: [
+              {
+                id: 't0',
+                title: 'Tier 0',
+                badge: 'T0',
+                anchor: '#t0',
+                expandedByDefault: true,
+                topics: [
+                  { id: 'good-topic', title: 'Good', summary: 'Works', anchor: '#good-topic' },
+                  { id: 'missing-topic', title: 'Missing', summary: '404s', anchor: '#missing-topic' },
+                ],
+              },
+            ],
+          }),
+        };
+      }
+      if (url === 'pages/good-topic.json') {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            highlights: [],
+            sections: [],
+            example: { title: 'Ex', description: '', code: '.x = 1;\n' },
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    };
+
+    await initApp({ forceRebind: true });
+
+    assert.ok(winListeners.has('hashchange'), 'hashchange handler must be attached');
+    assert.ok(
+      byId.get('topic-view').innerHTML.includes('Lesson Unavailable'),
+      'missing individual lesson must render a graceful Lesson Unavailable card',
+    );
+    const themeBtn = byId.get('theme-toggle');
+    themeBtn.dispatch('click', { currentTarget: themeBtn });
+    assert.equal(docRoot.getAttribute('data-theme'), 'light', 'theme toggle must work despite 404 lesson');
+
+    const sidebarBtn = byId.get('sidebar-toggle');
+    sidebarBtn.dispatch('click', { currentTarget: sidebarBtn });
+    assert.equal(layoutEl.classList.contains('sidebar-hidden'), true, 'sidebar toggle must work');
+    assert.equal(sidebarBtn.getAttribute('aria-expanded'), 'false');
+
+    // Even on a fresh load where toc.json fails completely, theme & sidebar handlers work
+    const freshThemeBtn = makeMockEl('theme-toggle');
+    byId.set('theme-toggle', freshThemeBtn);
+    docRoot.setAttribute('data-theme', 'dark');
+    globalThis.fetch = async () => ({ ok: false, status: 500, json: async () => ({}) });
+    await initApp({ forceRebind: true });
+    freshThemeBtn.dispatch('click', { currentTarget: freshThemeBtn });
+    assert.equal(docRoot.getAttribute('data-theme'), 'light', 'theme toggle must still work when toc.json fails');
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.fetch = prevFetch;
+  }
+}
+
+// 16. W9: firebase.json must include a WASM- and Worker-compatible CSP header.
+{
+  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../../..');
+  const firebaseCfg = JSON.parse(await fs.readFile(path.join(repoRoot, 'firebase.json'), 'utf8'));
+  const wildcardBlock = (firebaseCfg.hosting?.headers || []).find((h) => h.source === '**');
+  assert.ok(wildcardBlock, 'firebase.json must have a "**" headers block');
+  const csp = (wildcardBlock.headers || []).find((h) => h.key === 'Content-Security-Policy');
+  assert.ok(csp && typeof csp.value === 'string', 'firebase.json must define Content-Security-Policy');
+  assert.ok(csp.value.includes("'wasm-unsafe-eval'"), 'CSP must allow wasm-unsafe-eval');
+  assert.ok(csp.value.includes("worker-src 'self'"), "CSP must allow worker-src 'self'");
+  assert.ok(csp.value.includes("script-src 'self'"), "CSP must allow script-src 'self'");
+  assert.ok(!/(^|[;\s])'unsafe-eval'/.test(csp.value), 'CSP must not allow arbitrary unsafe-eval');
 }
 
 console.log('AUDIT_JS_REGRESSIONS_OK');

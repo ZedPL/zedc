@@ -241,13 +241,18 @@ export function renderDbspWaveSvg({ waveIndex = 1 } = {}) {
   const wave = clamp(waveIndex, 0, 999);
   const deltaInsert = `+1 ("k${wave}")`;
   const deltaDelete = wave > 0 ? `-1 ("k${wave - 1}")` : '0 (init)';
-  const netCount = wave + 1;
+  let liveRows = 0;
+  for (let w = 0; w <= wave; w += 1) {
+    liveRows += 1;
+    if (w > 0) liveRows -= 1;
+  }
+  const rowLabel = liveRows === 1 ? '1 row' : `${liveRows} rows`;
 
   const stages = [
     box(20, 48, 134, 54, `Update #${wave}`, `${deltaInsert}, ${deltaDelete}`, '#7aa2f7', '#1a2538', ' data-stage="input"'),
     box(182, 48, 128, 54, 'Filter changes', 'Only changed rows', '#4fd1c5', '#172b32', ' data-stage="filter"'),
     box(338, 48, 144, 54, 'Incremental Join', 'Join new rows w/ state', '#e0af68', '#2a2419', ' data-stage="join"'),
-    box(510, 48, 114, 54, 'Accumulate', `Total: ${netCount} rows`, '#9ece6a', '#1d2d22', ' data-stage="integrate"'),
+    box(510, 48, 114, 54, 'Accumulate', `Total: ${rowLabel}`, '#9ece6a', '#1d2d22', ' data-stage="integrate"'),
   ];
 
   const links = [

@@ -6,8 +6,6 @@
 set -eu
 
 REPO="ZedPL/zedc"
-VERSION="${ZED_VERSION:-latest}"
-INSTALL_DIR="${ZED_INSTALL_DIR:-$HOME/.local/bin}"
 
 say() { printf 'zedpl-install: %s\n' "$*" >&2; }
 die() { say "ERROR: $*"; exit 1; }
@@ -31,103 +29,128 @@ fetch_file() {
   esac
 }
 
-need_cmd curl
-need_cmd tar
-need_cmd uname
-
-OS="$(uname -s)"
-ARCH="$(uname -m)"
-
-case "$OS" in
-  Linux)  OS_TAG="linux" ;;
-  Darwin) OS_TAG="macos" ;;
-  *)      die "unsupported OS: $OS (use https://zedpl.org/install.ps1 on Windows)" ;;
-esac
-
-case "$ARCH" in
-  x86_64|amd64)   ARCH_TAG="x86_64" ;;
-  aarch64|arm64)  ARCH_TAG="aarch64" ;;
-  *)              die "unsupported architecture: $ARCH" ;;
-esac
-
-TARGET="${ARCH_TAG}-${OS_TAG}"
-
-TMPDIR="$(mktemp -d)"
+ZED_TMPDIR=""
 STAGE_DIR=""
 cleanup() {
   [ -n "$STAGE_DIR" ] && rm -rf "$STAGE_DIR"
-  rm -rf "$TMPDIR"
+  [ -n "$ZED_TMPDIR" ] && rm -rf "$ZED_TMPDIR"
 }
-trap cleanup EXIT INT TERM
 
-if [ "$VERSION" = "latest" ]; then
-  API_URL="${ZED_RELEASES_API_URL:-https://api.github.com/repos/${REPO}/releases/latest}"
-  LATEST_JSON="${TMPDIR}/latest.json"
-  fetch_file "$API_URL" "$LATEST_JSON"
-  VERSION="$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$LATEST_JSON" | head -n 1)"
-  [ -n "$VERSION" ] || die "could not determine latest release tag from GitHub"
-fi
+main() {
+  VERSION="${ZED_VERSION:-latest}"
+  INSTALL_DIR="${ZED_INSTALL_DIR:-$HOME/.local/bin}"
 
-ARCHIVE="zedpl-${VERSION}-${TARGET}.tar.xz"
-BASE_URL="${ZED_DOWNLOAD_BASE_URL:-https://github.com/${REPO}/releases/download/${VERSION}}"
+  need_cmd curl
+  need_cmd tar
+  need_cmd xz
+  need_cmd uname
 
-say "Downloading ${ARCHIVE} (${VERSION})..."
-fetch_file "${BASE_URL}/${ARCHIVE}" "${TMPDIR}/${ARCHIVE}"
-fetch_file "${BASE_URL}/SHA256SUMS.txt" "${TMPDIR}/SHA256SUMS.txt"
+  OS="$(uname -s)"
+  ARCH="$(uname -m)"
 
-EXPECTED="$(awk -v f="$ARCHIVE" '$2 == f || $2 == ("*" f) { print $1; exit }' "${TMPDIR}/SHA256SUMS.txt")"
-[ -n "$EXPECTED" ] || die "checksum entry for ${ARCHIVE} not found in SHA256SUMS.txt"
+  case "$OS" in
+    Linux)  OS_TAG="linux" ;;
+    Darwin) OS_TAG="macos" ;;
+    *)      die "unsupported OS: $OS (use https://zedpl.org/install.ps1 on Windows)" ;;
+  esac
 
-if command -v sha256sum >/dev/null 2>&1; then
-  ACTUAL="$(sha256sum "${TMPDIR}/${ARCHIVE}" | awk '{print $1}')"
-elif command -v shasum >/dev/null 2>&1; then
-  ACTUAL="$(shasum -a 256 "${TMPDIR}/${ARCHIVE}" | awk '{print $1}')"
-else
-  die "neither sha256sum nor shasum found to verify download integrity"
-fi
+  case "$ARCH" in
+    x86_64|amd64)   ARCH_TAG="x86_64" ;;
+    aarch64|arm64)  ARCH_TAG="aarch64" ;;
+    *)              die "unsupported architecture: $ARCH" ;;
+  esac
 
-[ "$ACTUAL" = "$EXPECTED" ] || die "SHA-256 mismatch for ${ARCHIVE}: expected ${EXPECTED}, got ${ACTUAL}"
-say "SHA-256 verified (${ACTUAL})"
+  TARGET="${ARCH_TAG}-${OS_TAG}"
 
-EXTRACT_DIR="${TMPDIR}/extract"
-mkdir -p "$EXTRACT_DIR"
-tar -xJf "${TMPDIR}/${ARCHIVE}" -C "$EXTRACT_DIR"
+  ZED_TMPDIR="$(mktemp -d)"
+  STAGE_DIR=""
+  trap cleanup EXIT INT TERM
 
-SRC_BIN_DIR="${EXTRACT_DIR}/zedpl-${VERSION}-${TARGET}/bin"
-for bin in zedc zedi zedsh; do
-  SRC="${SRC_BIN_DIR}/${bin}"
-  [ -e "$SRC" ] || die "expected binary missing from archive: ${bin}"
-done
-
-mkdir -p "$INSTALL_DIR"
-STAGE_DIR="$(mktemp -d "${INSTALL_DIR}/.zedpl-stage.XXXXXX")"
-
-for bin in zedc zedi zedsh; do
-  SRC="${SRC_BIN_DIR}/${bin}"
-  if [ -L "$SRC" ]; then
-    cp -P "$SRC" "${STAGE_DIR}/${bin}"
-  else
-    install -m 0755 "$SRC" "${STAGE_DIR}/${bin}"
+  if [ "$VERSION" = "latest" ]; then
+    API_URL="${ZED_RELEASES_API_URL:-https://api.github.com/repos/${REPO}/releases/latest}"
+    LATEST_JSON="${ZED_TMPDIR}/latest.json"
+    fetch_file "$API_URL" "$LATEST_JSON"
+    VERSION="$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$LATEST_JSON" | head -n 1)"
+    [ -n "$VERSION" ] || die "could not determine latest release tag from GitHub"
   fi
-done
 
-for bin in zedc zedi zedsh; do
-  [ -x "${STAGE_DIR}/${bin}" ] || die "staged binary is not executable: ${bin}"
-  "${STAGE_DIR}/${bin}" --version >/dev/null 2>&1 \
-    || die "pre-install verification failed for ${bin} --version; active installation untouched"
-done
+  case "$VERSION" in
+    v*) ;;
+    *)  VERSION="v${VERSION}" ;;
+  esac
 
-ZEDC_VER_OUT="$("${STAGE_DIR}/zedc" --version)"
+  ARCHIVE="zedpl-${VERSION}-${TARGET}.tar.xz"
+  BASE_URL="${ZED_DOWNLOAD_BASE_URL:-https://github.com/${REPO}/releases/download/${VERSION}}"
 
-for bin in zedc zedi zedsh; do
-  mv -f "${STAGE_DIR}/${bin}" "${INSTALL_DIR}/${bin}"
-done
-rmdir "$STAGE_DIR" 2>/dev/null || true
-STAGE_DIR=""
+  say "Downloading ${ARCHIVE} (${VERSION})..."
+  fetch_file "${BASE_URL}/${ARCHIVE}" "${ZED_TMPDIR}/${ARCHIVE}"
+  fetch_file "${BASE_URL}/SHA256SUMS.txt" "${ZED_TMPDIR}/SHA256SUMS.txt"
 
-say "Installed zedc, zedi, and zedsh to ${INSTALL_DIR}"
-case ":${PATH}:" in
-  *":${INSTALL_DIR}:"*) ;;
-  *) say "Add ${INSTALL_DIR} to your PATH: export PATH=\"${INSTALL_DIR}:\$PATH\"" ;;
-esac
-printf '%s\n' "$ZEDC_VER_OUT"
+  EXPECTED="$(awk -v f="$ARCHIVE" '$2 == f || $2 == ("*" f) { print $1; exit }' "${ZED_TMPDIR}/SHA256SUMS.txt")"
+  [ -n "$EXPECTED" ] || die "checksum entry for ${ARCHIVE} not found in SHA256SUMS.txt"
+
+  if command -v sha256sum >/dev/null 2>&1; then
+    ACTUAL="$(sha256sum "${ZED_TMPDIR}/${ARCHIVE}" | awk '{print $1}')"
+  elif command -v shasum >/dev/null 2>&1; then
+    ACTUAL="$(shasum -a 256 "${ZED_TMPDIR}/${ARCHIVE}" | awk '{print $1}')"
+  else
+    die "neither sha256sum nor shasum found to verify download integrity"
+  fi
+
+  [ "$ACTUAL" = "$EXPECTED" ] || die "SHA-256 mismatch for ${ARCHIVE}: expected ${EXPECTED}, got ${ACTUAL}"
+  say "SHA-256 verified (${ACTUAL})"
+
+  EXTRACT_DIR="${ZED_TMPDIR}/extract"
+  mkdir -p "$EXTRACT_DIR"
+  tar -xJf "${ZED_TMPDIR}/${ARCHIVE}" -C "$EXTRACT_DIR"
+
+  SRC_BIN_DIR="${EXTRACT_DIR}/zedpl-${VERSION}-${TARGET}/bin"
+  for bin in zedc zedi zedsh; do
+    SRC="${SRC_BIN_DIR}/${bin}"
+    [ -e "$SRC" ] || die "expected binary missing from archive: ${bin}"
+  done
+
+  mkdir -p "$INSTALL_DIR"
+  STAGE_DIR="$(mktemp -d "${INSTALL_DIR}/.zedpl-stage.XXXXXX")"
+
+  for bin in zedc zedi zedsh; do
+    SRC="${SRC_BIN_DIR}/${bin}"
+    if [ -L "$SRC" ]; then
+      cp -P "$SRC" "${STAGE_DIR}/${bin}"
+    else
+      install -m 0755 "$SRC" "${STAGE_DIR}/${bin}"
+    fi
+  done
+
+  for bin in zedc zedi zedsh; do
+    [ -x "${STAGE_DIR}/${bin}" ] || die "staged binary is not executable: ${bin}"
+    if ! "${STAGE_DIR}/${bin}" --version >/dev/null 2>&1; then
+      if [ "$OS_TAG" = "linux" ]; then
+        die "pre-install verification failed for ${bin} --version (Linux prebuilt binaries require glibc 2.34+); active installation untouched"
+      fi
+      die "pre-install verification failed for ${bin} --version; active installation untouched"
+    fi
+  done
+
+  if ! ZEDC_VER_OUT="$("${STAGE_DIR}/zedc" --version)"; then
+    if [ "$OS_TAG" = "linux" ]; then
+      die "pre-install verification failed for zedc --version (Linux prebuilt binaries require glibc 2.34+); active installation untouched"
+    fi
+    die "pre-install verification failed for zedc --version; active installation untouched"
+  fi
+
+  for bin in zedc zedi zedsh; do
+    mv -f "${STAGE_DIR}/${bin}" "${INSTALL_DIR}/${bin}"
+  done
+  rmdir "$STAGE_DIR" 2>/dev/null || true
+  STAGE_DIR=""
+
+  say "Installed zedc, zedi, and zedsh to ${INSTALL_DIR}"
+  case ":${PATH}:" in
+    *":${INSTALL_DIR}:"*) ;;
+    *) say "Add ${INSTALL_DIR} to your PATH: export PATH=\"${INSTALL_DIR}:\$PATH\"" ;;
+  esac
+  printf '%s\n' "$ZEDC_VER_OUT"
+}
+
+main "$@"

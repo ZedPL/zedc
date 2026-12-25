@@ -38,7 +38,153 @@ const state = {
   cleanupTopic: null,
 };
 
+export const PLAYGROUND_TIMEOUT_MS = 2000;
+export const PLAYGROUND_TIMEOUT_MESSAGE =
+  'Evaluation timed out (>2s) — check for non-terminating recursion';
+
+export function createWorkerPlaygroundRunner({
+  workerFactory,
+  timeoutMs = PLAYGROUND_TIMEOUT_MS,
+  fallbackRunner,
+} = {}) {
+  const getFallback = () => fallbackRunner || createPlaygroundRunner();
+  if (!workerFactory && typeof Worker === 'undefined') {
+    return getFallback();
+  }
+
+  let worker = null;
+  let nextId = 1;
+  let active = null;
+  const queue = [];
+
+  function disposeWorker() {
+    if (worker) {
+      try {
+        worker.terminate();
+      } catch {
+        // Ignore terminate errors on already-closed workers.
+      }
+      worker = null;
+    }
+  }
+
+  function spawnWorker() {
+    if (worker) return worker;
+    const w = workerFactory
+      ? workerFactory()
+      : new Worker(new URL('./playground_worker.js', import.meta.url), { type: 'module' });
+    const onMessage = (event) => {
+      const data = event && 'data' in event ? event.data : event;
+      if (!active || data?.id !== active.id) return;
+      const req = active;
+      active = null;
+      clearTimeout(req.timer);
+      if (data.ok) {
+        req.resolve(data.result);
+      } else {
+        req.reject(new Error(data.error || 'Playground worker evaluation failed'));
+      }
+      pump();
+    };
+    const onError = (event) => {
+      disposeWorker();
+      if (active) {
+        const req = active;
+        active = null;
+        clearTimeout(req.timer);
+        req.reject(new Error(event?.message || 'Playground worker crashed'));
+      }
+      pump();
+    };
+    if (typeof w.addEventListener === 'function') {
+      w.addEventListener('message', onMessage);
+      w.addEventListener('error', onError);
+    } else {
+      w.onmessage = onMessage;
+      w.onerror = onError;
+    }
+    worker = w;
+    return worker;
+  }
+
+  function pump() {
+    if (active || queue.length === 0) return;
+    const req = queue.shift();
+    active = req;
+    let w;
+    try {
+      w = spawnWorker();
+    } catch {
+      active = null;
+      getFallback()[req.op](req.source).then(req.resolve, req.reject);
+      pump();
+      return;
+    }
+    req.timer = setTimeout(() => {
+      if (active !== req) return;
+      active = null;
+      disposeWorker();
+      req.resolve({
+        ok: false,
+        timedOut: true,
+        error: PLAYGROUND_TIMEOUT_MESSAGE,
+        diagnostics: [
+          {
+            severity: 'error',
+            code: 'E_TIMEOUT',
+            line: 1,
+            col: 1,
+            message: PLAYGROUND_TIMEOUT_MESSAGE,
+          },
+        ],
+      });
+      pump();
+    }, timeoutMs);
+    w.postMessage({ id: req.id, op: req.op, source: req.source });
+  }
+
+  function invoke(op, source) {
+    return new Promise((resolve, reject) => {
+      queue.push({ id: nextId++, op, source, resolve, reject, timer: null });
+      pump();
+    });
+  }
+
+  return {
+    __isWorkerRunner: true,
+    evaluate(source) {
+      return invoke('evaluate', source);
+    },
+    check(source) {
+      return invoke('check', source);
+    },
+    format(source) {
+      return invoke('format', source);
+    },
+    terminate() {
+      disposeWorker();
+      if (active) {
+        clearTimeout(active.timer);
+        active = null;
+      }
+      queue.length = 0;
+    },
+  };
+}
+
+let cachedWorkerPlayground = null;
+
 function getPlayground() {
+  if (typeof window !== 'undefined' && window.ZedPlayground && window.ZedPlayground.__isWorkerRunner) {
+    return window.ZedPlayground;
+  }
+  if (typeof Worker !== 'undefined') {
+    if (!cachedWorkerPlayground) {
+      cachedWorkerPlayground = createWorkerPlaygroundRunner();
+    }
+    if (typeof window !== 'undefined') window.ZedPlayground = cachedWorkerPlayground;
+    return cachedWorkerPlayground;
+  }
   if (typeof window !== 'undefined' && window.ZedPlayground && typeof window.ZedPlayground.evaluate === 'function') {
     return window.ZedPlayground;
   }
@@ -327,6 +473,30 @@ function renderTopic(index) {
 
   const view = document.getElementById('topic-view');
   if (!view) return;
+  if (topic.loadError || (!topic.example && (!Array.isArray(topic.examples) || topic.examples.length === 0))) {
+    view.innerHTML = `
+      <header class="topic-header">
+        <span class="topic-kicker">${escapeHtml(tier.badge)} &middot; ${escapeHtml(tier.title)}</span>
+        <h1>${richText(topic.title)}</h1>
+        <p class="topic-summary">${richText(topic.summary || '')}</p>
+      </header>
+      <section class="card">
+        <h2>Lesson Unavailable</h2>
+        <p style="color:var(--err)">${escapeHtml(topic.loadError || 'Unable to load this lesson.')}</p>
+      </section>
+    `;
+    const prevBtn = document.getElementById('prev-topic');
+    const nextBtn = document.getElementById('next-topic');
+    const progress = document.getElementById('bfs-progress');
+    if (prevBtn) prevBtn.disabled = index === 0;
+    if (nextBtn) nextBtn.disabled = index === state.flatTopics.length - 1;
+    if (progress) progress.textContent = `Lesson ${index + 1} of ${state.flatTopics.length}`;
+    if (window.location.hash !== topic.anchor) {
+      window.history.replaceState(null, '', topic.anchor);
+    }
+    renderTree(document.getElementById('toc-filter')?.value ?? '');
+    return;
+  }
   const highlights = (topic.highlights || [])
     .map((h) => `<li>${richText(h)}</li>`)
     .join('');
@@ -557,28 +727,11 @@ function selectByHash() {
   renderTopic(idx >= 0 ? idx : 0);
 }
 
-async function init() {
-  updateRunnerBadge();
-  initLandingShowcase(getPlayground);
-  try {
-    const resp = await fetch('toc.json');
-    if (!resp.ok) {
-      throw new Error(`HTTP ${resp.status} loading toc.json`);
-    }
-    state.toc = await resp.json();
-    state.flatTopics = buildFlatTopics(state.toc);
-    await Promise.all(state.flatTopics.map(async ({topic}) => {
-      const response = await fetch('pages/' + topic.id + '.json');
-      if (!response.ok) throw new Error('Cannot load ' + topic.id);
-      Object.assign(topic, await response.json());
-    }));
-  } catch (err) {
-    const view = document.getElementById('topic-view');
-    if (view) {
-      view.innerHTML = `<section class="card"><h2>Curriculum Unavailable</h2><p style="color:var(--err)">${escapeHtml(String(err?.message || err))}</p></section>`;
-    }
-    return;
-  }
+let globalHandlersAttached = false;
+
+function attachGlobalHandlers(forceRebind = false) {
+  if (globalHandlersAttached && !forceRebind) return;
+  globalHandlersAttached = true;
 
   document.getElementById('toc-tree')?.addEventListener('click', (ev) => {
     const toggle = ev.target.closest('[data-toggle-tier]');
@@ -599,6 +752,7 @@ async function init() {
 
   document.getElementById('toc-filter')?.addEventListener('input', (e) => renderTree(e.target.value));
   document.getElementById('expand-all')?.addEventListener('click', () => {
+    if (!state.toc) return;
     for (const tier of state.toc.tiers) state.expandedTiers.add(tier.id);
     renderTree(document.getElementById('toc-filter')?.value ?? '');
   });
@@ -622,6 +776,41 @@ async function init() {
 
   window.addEventListener('hashchange', selectByHash);
   window.addEventListener('zed-runner-ready', updateRunnerBadge);
+}
+
+export async function init({ forceRebind = false } = {}) {
+  updateRunnerBadge();
+  attachGlobalHandlers(forceRebind);
+  initLandingShowcase(getPlayground);
+  try {
+    const resp = await fetch('toc.json');
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status} loading toc.json`);
+    }
+    state.toc = await resp.json();
+    state.flatTopics = buildFlatTopics(state.toc);
+    await Promise.all(state.flatTopics.map(async ({ topic }) => {
+      try {
+        const response = await fetch('pages/' + topic.id + '.json');
+        if (!response.ok) {
+          topic.loadError = `Cannot load ${topic.id} (HTTP ${response.status})`;
+          return;
+        }
+        Object.assign(topic, await response.json());
+        delete topic.loadError;
+      } catch (lessonErr) {
+        topic.loadError = `Cannot load ${topic.id}: ${String(lessonErr?.message || lessonErr)}`;
+      }
+    }));
+  } catch (err) {
+    const view = document.getElementById('topic-view');
+    if (view) {
+      view.innerHTML = `<section class="card"><h2>Curriculum Unavailable</h2><p style="color:var(--err)">${escapeHtml(String(err?.message || err))}</p></section>`;
+    }
+    selectByHash();
+    return;
+  }
+
   selectByHash();
 }
 
