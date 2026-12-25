@@ -1,0 +1,456 @@
+//! Pure-Zed Red-Then-Green RTG test suite for `CLAUDE_AUDIT.md` `R7` (RISC-V `select` with shared
+//! spilled/scratch operands clobbering `t5` before reading `s2`; `PortCaps = []`, `main() -> int`).
+//!
+//! Compiles real spilled-register `IR[#select]` functions via `compile_ir_func_riscv64` and lowers direct
+//! `Rv64RaPlan` cases via `lower_rv_int_op`, verifies exact RV64I machine-word encodings, and executes the
+//! emitted RV64I machine code on a bit-exact `(lo32, hi32)` RV64I + stack-memory interpreter for both
+//! `cond == 0` and `cond != 0` across public and `@cryptosafe` functions.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY};
+import isa_tiers.{FEAT};
+import lower.{UnitImage};
+import stage1_driver.riscv64_bridge.{rv64_regalloc_fn};
+import stage1_driver.riscv64_bridge_enc.{RV_BR_CC, RV_FP_CC, Rv64RaPlan};
+import stage1_driver.riscv64_elf64_emit.{RV_ELF, compile_ir_func_riscv64};
+import stage1_driver.riscv64_elf64_tables.{RV_ELF_HDR};
+import stage1_driver.riscv64_ops_lower.{lower_rv_int_op};
+
+local M32 = 0xFFFFFFFF;
+
+local MEM_SLOTS = 640;
+
+local INIT_RA_LO = 0xDEAD0000;
+
+local struct RvExecRes { ok: bool, rlo: [int], rhi: [int], mlo: [int], mhi: [int] }
+
+local u32(bs: [int], o: int) -> int = gi(bs, o, 0)
+    + shl(gi(bs, o + 1, 0), 8)
+    + shl(gi(bs, o + 2, 0), 16)
+    + shl(gi(bs, o + 3, 0), 24);
+
+local add64(a0: int, a1: int, b0: int, b1: int) -> (int, int) {
+    s0 = a0 + b0;
+    (bitAnd(s0, M32), bitAnd(a1 + b1 + shr(s0, 32), M32))
+}
+
+local sub64(a0: int, a1: int, b0: int, b1: int) -> (int, int) {
+    (n0, n1) = add64(bitXor(b0, M32), bitXor(b1, M32), 1, 0);
+    add64(a0, a1, n0, n1)
+}
+
+local shl64(lo: int, hi: int, sh: int) -> (int, int) = if sh == 0 then (lo, hi) else if sh < 32 then (
+    bitAnd(shl(lo, sh), M32),
+    bitAnd(bitOr(shl(hi, sh), shr(lo, 32 - sh)), M32),
+) else (0, bitAnd(shl(lo, sh - 32), M32));
+
+local srl64(lo: int, hi: int, sh: int) -> (int, int) = if sh == 0 then (lo, hi) else if sh < 32 then (
+    bitAnd(bitOr(shr(lo, sh), shl(hi, 32 - sh)), M32),
+    shr(hi, sh),
+) else (shr(hi, sh - 32), 0);
+
+local ult64(a0: int, a1: int, b0: int, b1: int) -> bool = a1 < b1 || a1 == b1 && a0 < b0;
+
+local sext32(v: int) -> (int, int) {
+    lo = bitAnd(v, M32);
+    (lo, if bitAnd(lo, 0x80000000) != 0 then M32 else 0)
+}
+
+local sext12(im: int) -> (int, int) {
+    u = bitAnd(im, 4095);
+    if u >= 2048 then (bitAnd(u + 0xFFFFF000, M32), M32) else (u, 0)
+}
+
+local eval_alu(opc: int, w: int, f3: int, f7: int, a0: int, a1: int, b0: int, b1: int) -> (int, int)
+    | #bad = if opc == 0x37 { sext32(bitAnd(w, 0xFFFFF000)) } else if opc == 0x1B && f3 == 0 {
+    (i0, _) = sext12(shr(w, 20));
+    sext32(a0 + i0)
+} else if opc == 0x13 {
+    (i0, i1) = sext12(shr(w, 20));
+    sh = bitAnd(shr(w, 20), 63);
+    if f3 == 0 { add64(a0, a1, i0, i1) } else if f3 == 3 {
+        (if ult64(a0, a1, i0, i1) then 1 else 0, 0)
+    } else if f3 == 4 { (bitXor(a0, i0), bitXor(a1, i1)) } else if f3 == 6 {
+        (bitOr(a0, i0), bitOr(a1, i1))
+    } else if f3 == 7 { (bitAnd(a0, i0), bitAnd(a1, i1)) } else if f3 == 1 { shl64(a0, a1, sh) } else if f3
+        == 5
+        && bitAnd(shr(w, 26), 63) == 0 { srl64(a0, a1, sh) } else { #bad }
+} else if opc == 0x33 {
+    if f3 == 0 && f7 == 0 { add64(a0, a1, b0, b1) } else if f3 == 0 && f7 == 0x20 {
+        sub64(a0, a1, b0, b1)
+    } else if f3 == 3 && f7 == 0 { (if ult64(a0, a1, b0, b1) then 1 else 0, 0) } else if f3 == 4 && f7 == 0 {
+        (bitXor(a0, b0), bitXor(a1, b1))
+    } else if f3 == 6 && f7 == 0 { (bitOr(a0, b0), bitOr(a1, b1)) } else if f3 == 7 && f7 == 0 {
+        (bitAnd(a0, b0), bitAnd(a1, b1))
+    } else { #bad }
+} else { #bad };
+
+/// Executes branchless RV64I machine bytes [code] with 64-bit GPRs and 8B-aligned stack memory.
+local exec_rv64(
+    code: [int],
+    rlo0: [int],
+    rhi0: [int],
+    mlo0: [int],
+    mhi0: [int],
+    need_ret: bool,
+) -> RvExecRes {
+    r = loop pc {
+        initial .rlo = rlo0;
+        initial .rhi = rhi0;
+        initial .mlo = mlo0;
+        initial .mhi = mhi0;
+        initial .ok = bitAnd(code.len, 3) == 0;
+        initial .done = false;
+        while pc * 4 + 4 <= code.len && ok && !done;
+        w = u32(code, pc * 4);
+        (opc, rd, f3, r1, r2, f7) = (
+            bitAnd(w, 127),
+            bitAnd(shr(w, 7), 31),
+            bitAnd(shr(w, 12), 7),
+            bitAnd(shr(w, 15), 31),
+            bitAnd(shr(w, 20), 31),
+            bitAnd(shr(w, 25), 127),
+        );
+        (a0, a1, b0, b1) = (gi(rlo, r1, 0), gi(rhi, r1, 0), gi(rlo, r2, 0), gi(rhi, r2, 0));
+        if opc == 0x67 && rd == 0 && r1 == 1 && f3 == 0 {
+            done' = true;
+        } else if opc == 0x03 && f3 == 3 {
+            (i0, i1) = sext12(shr(w, 20));
+            (ad0, ad1) = add64(a0, a1, i0, i1);
+            sl = shr(ad0, 3);
+            if ad1 != 0 || bitAnd(ad0, 7) != 0 || sl < 0 || sl >= mlo.len {
+                ok' = false;
+            } else if rd != 0 {
+                (rlo', rhi') = (si(rlo, rd, gi(mlo, sl, 0)), si(rhi, rd, gi(mhi, sl, 0)));
+            };
+        } else if opc == 0x23 && f3 == 3 {
+            (i0, i1) = sext12(bitOr(rd, shl(f7, 5)));
+            (ad0, ad1) = add64(a0, a1, i0, i1);
+            sl = shr(ad0, 3);
+            if ad1 != 0 || bitAnd(ad0, 7) != 0 || sl < 0 || sl >= mlo.len {
+                ok' = false;
+            } else {
+                (mlo', mhi') = (si(mlo, sl, b0), si(mhi, sl, b1));
+            };
+        } else if opc == 0x53 && f7 == 0x79 {
+            ok' = ok;
+        } else {
+            match eval_alu(opc, w, f3, f7, a0, a1, b0, b1) {
+                #bad -> {
+                    ok' = false;
+                },
+                (v0, v1) -> if rd != 0 {
+                    (rlo', rhi') = (si(rlo, rd, v0), si(rhi, rd, v1));
+                },
+            };
+        };
+    };
+    RvExecRes(ok: r.ok && (!need_ret || r.done), rlo: r.rlo, rhi: r.rhi, mlo: r.mlo, mhi: r.mhi)
+}
+
+local mk_plan(vr: [int], vs: [int], slots: int, max_out: int) -> Rv64RaPlan = Rv64RaPlan(
+    vreg_reg: vr,
+    vreg_spill: vs,
+    callee_gprs: [],
+    callee_fprs: [],
+    cal_g_mask: 0,
+    cal_f_mask: 0,
+    spill_slots: slots,
+    max_out_stack: max_out,
+    frame_bytes: (slots + max_out + 2) * 8,
+    frameless: false,
+);
+
+/// Builds a 28-param `IrFunc` so `rv64_regalloc_fn` spills params `24..27`, runs `select(u0, u1, u2)`, keeps
+/// all 28 params live via trailing XOR chain, and returns `(sel_res, xor_sum)` via `ret_word`.
+local build_spilled_select_ir(cs: bool, u0: int, u1: int, u2: int) -> IrFunc {
+    np = 28;
+    b0 = loop k {
+        initial .ops = fill_ints(np, IR[#param]).push(IR[#select]);
+        initial .a0 = fill_ints(np, 0).push(u0);
+        initial .a1 = fill_ints(np, 0).push(u1);
+        initial .a2 = fill_ints(np, 0).push(u2);
+        while k < np - 1;
+        ops*.push(IR[#xor]);
+        a0*.push(if k == 0 then 0 else np + k);
+        a1*.push(k + 1);
+        a2*.push(0);
+    };
+    ops = b0.ops.push(IR[#ret_word]);
+    n = ops.len;
+    IrFunc(
+        cryptosafe: cs,
+        host_features: FEAT[#popcnt] + FEAT[#lzcnt] + FEAT[#bmi1],
+        num_blocks: 1,
+        block_start: [0],
+        block_len: [n],
+        ops:,
+        types: fill_ints(n, TY[#i64]),
+        a0: b0.a0.push(np),
+        a1: b0.a1.push(n - 2),
+        a2: b0.a2.push(0),
+        imm: fill_ints(n, 0),
+        secret: fill_ints(n, if cs then 1 else 0),
+        call_args: [],
+        phi_dsts: [],
+        phi_srcs: [],
+    )
+}
+
+/// Calls a compiled 28-param RV64 function on `exec_rv64` with `a0..a7` + 20 incoming stack args.
+local call_fn28(code: [int], plo: [int], phi: [int]) -> (bool, int, int) {
+    sp0 = 3584;
+    r0 = loop k {
+        initial .lo = si(si(fill_ints(32, 0), 1, INIT_RA_LO), 2, sp0);
+        initial .hi = fill_ints(32, 0);
+        while k < 8;
+        (lo', hi') = (si(lo, 10 + k, gi(plo, k, 0)), si(hi, 10 + k, gi(phi, k, 0)));
+    };
+    m0 = loop k {
+        initial .lo = fill_ints(MEM_SLOTS, 0);
+        initial .hi = fill_ints(MEM_SLOTS, 0);
+        while k < 20;
+        sl = shr(sp0, 3) + k;
+        (lo', hi') = (si(lo, sl, gi(plo, 8 + k, 0)), si(hi, sl, gi(phi, 8 + k, 0)));
+    };
+    res = exec_rv64(code, r0.lo, r0.hi, m0.lo, m0.hi, true);
+    abi_ok = res.ok
+        && gi(res.rlo, 2, -1) == sp0
+        && gi(res.rhi, 2, -1) == 0
+        && gi(res.rlo, 1, -1) == INIT_RA_LO;
+    (abi_ok, gi(res.rlo, 10, -1), gi(res.rhi, 10, -1))
+}
+
+local no_branches(code: [int]) -> bool = code.len > 0
+    && bitAnd(code.len, 3) == 0
+    && loop i {
+        initial .ok = true;
+        while i * 4 + 4 <= code.len && ok;
+        opc = bitAnd(u32(code, i * 4), 127);
+        if opc == 0x63 || opc == 0x6F {
+            ok' = false;
+        };
+    }.ok;
+
+local run_direct_case(
+    ra: Rv64RaPlan,
+    u0: int,
+    u1: int,
+    u2: int,
+    rlo0: [int],
+    rhi0: [int],
+    mlo0: [int],
+    mhi0: [int],
+    dst_reg: int,
+    dst_slot: int,
+    want_lo: int,
+    want_hi: int,
+) -> bool = match lower_rv_int_op([], ra, 3, IR[#select], u0, u1, u2, 0) {
+    #unsupportedRv64Op -> false,
+    #encOutOfBounds -> false,
+    code -> {
+        res = exec_rv64(code, rlo0, rhi0, mlo0, mhi0, false);
+        (got_lo, got_hi) = if dst_reg >= 0 { (gi(res.rlo, dst_reg, -1), gi(res.rhi, dst_reg, -1)) } else {
+            (gi(res.mlo, dst_slot, -1), gi(res.mhi, dst_slot, -1))
+        };
+        res.ok && no_branches(code) && got_lo == want_lo && got_hi == want_hi
+    },
+};
+
+/// 1. Direct `R7` encoding + execution: `select c, v1, v1` with `v1` at `0(sp)` and `rd = a1` / spilled.
+local test_r7_direct_same_spilled_arm() -> bool {
+    ra_reg = mk_plan([10, -1, -1, 11], [-1, 0, -1, -1], 1, 0);
+    enc_reg = match lower_rv_int_op([], ra_reg, 3, IR[#select], 0, 1, 1, 0) {
+        #unsupportedRv64Op -> false,
+        #encOutOfBounds -> false,
+        code -> code.len == 4 && u32(code, 0) == 0x00013583,
+    };
+    mlo1 = si(fill_ints(MEM_SLOTS, 0), 0, 0x9ABCDEF0);
+    mhi1 = si(fill_ints(MEM_SLOTS, 0), 0, 0x12345678);
+    z32 = fill_ints(32, 0);
+    ok_c0 = run_direct_case(ra_reg, 0, 1, 1, z32, z32, mlo1, mhi1, 11, 0, 0x9ABCDEF0, 0x12345678);
+    ok_c1 = run_direct_case(ra_reg, 0, 1, 1, si(z32, 10, 1), z32, mlo1, mhi1, 11, 0, 0x9ABCDEF0, 0x12345678);
+    ra_sp = mk_plan([-1, -1, -1, -1], [0, 1, -1, 2], 3, 0);
+    enc_sp = match lower_rv_int_op([], ra_sp, 3, IR[#select], 0, 1, 1, 0) {
+        #unsupportedRv64Op -> false,
+        #encOutOfBounds -> false,
+        code -> code.len == 8 && u32(code, 0) == 0x00813F03 && u32(code, 4) == 0x01E13823,
+    };
+    mlo2 = si(si(fill_ints(MEM_SLOTS, 0), 0, 0), 1, 0xCAFEBABE);
+    mhi2 = si(si(fill_ints(MEM_SLOTS, 0), 0, 0), 1, 0xDEADBEEF);
+    ok_sp0 = run_direct_case(ra_sp, 0, 1, 1, z32, z32, mlo2, mhi2, -1, 2, 0xCAFEBABE, 0xDEADBEEF);
+    ok_sp1 = run_direct_case(
+        ra_sp,
+        0,
+        1,
+        1,
+        z32,
+        z32,
+        si(mlo2, 0, M32),
+        si(mhi2, 0, M32),
+        -1,
+        2,
+        0xCAFEBABE,
+        0xDEADBEEF,
+    );
+    oob_ok = match lower_rv_int_op([], ra_reg, 3, IR[#select], 99, 1, 1, 0) {
+        #encOutOfBounds -> true,
+        _ -> false,
+    };
+    enc_reg && ok_c0 && ok_c1 && enc_sp && ok_sp0 && ok_sp1 && oob_ok
+}
+
+/// 2. Full `compile_ir_func_riscv64` with genuine regalloc spills for `select(c, v1, v1)` &
+///    `select(v1, v1, v1)`.
+local test_r7_full_compile_same_spilled() -> bool {
+    check_one = (cs: bool, u0: int, u1: int, u2: int, c0_lo: int, c0_hi: int, w0_lo: int, w0_hi: int) -> {
+        fn = build_spilled_select_ir(cs, u0, u1, u2);
+        ra = rv64_regalloc_fn(fn, fill_ints(fn.ops.len, 0)).ra;
+        spilled = gi(ra.vreg_reg, u1, 0) < 0 && gi(ra.vreg_spill, u1, -1) >= 0;
+        match compile_ir_func_riscv64(fn) {
+            (u is UnitImage) -> {
+                plo0 = si(si(fill_ints(28, 7), u1, 0x9ABCDEF0), u0, c0_lo);
+                phi0 = si(si(fill_ints(28, 3), u1, 0x12345678), u0, c0_hi);
+                (ok0, g0l, g0h) = call_fn28(u.code, plo0, phi0);
+                plo1 = si(plo0, u0, 0x00000001);
+                phi1 = si(phi0, u0, 0x80000000);
+                (ok1, g1l, g1h) = call_fn28(u.code, plo1, phi1);
+                w1l = if u0 == u1 then 0x00000001 else 0x9ABCDEF0;
+                w1h = if u0 == u1 then 0x80000000 else 0x12345678;
+                spilled
+                    && no_branches(u.code)
+                    && ok0
+                    && g0l == w0_lo
+                    && g0h == w0_hi
+                    && ok1
+                    && g1l == w1l
+                    && g1h == w1h
+            },
+            _ -> false,
+        }
+    };
+    check_one(false, 25, 26, 26, 0, 0, 0x9ABCDEF0, 0x12345678)
+        && check_one(true, 25, 26, 26, 0, 0, 0x9ABCDEF0, 0x12345678)
+        && check_one(false, 26, 26, 26, 0, 0, 0, 0)
+        && check_one(true, 26, 26, 26, 0, 0, 0, 0)
+}
+
+/// 3. Full `compile_ir_func_riscv64` for distinct/cond-aliased spilled arms (`c==u1`, `c==u2`, all spilled).
+local test_r7_full_compile_distinct_and_cond_alias() -> bool {
+    check_ab = (cs: bool, u0: int, u1: int, u2: int) -> {
+        fn = build_spilled_select_ir(cs, u0, u1, u2);
+        ra = rv64_regalloc_fn(fn, fill_ints(fn.ops.len, 0)).ra;
+        spilled = gi(ra.vreg_reg, u0, 0) < 0 && gi(ra.vreg_reg, u1, 0) < 0 && gi(ra.vreg_reg, u2, 0) < 0;
+        match compile_ir_func_riscv64(fn) {
+            (u is UnitImage) -> {
+                base_lo = si(si(fill_ints(28, 5), u1, 0x11223344), u2, 0xAABBCCDD);
+                base_hi = si(si(fill_ints(28, 9), u1, 0x55667788), u2, 0xEEFF0011);
+                (ok0, g0l, g0h) = call_fn28(u.code, si(base_lo, u0, 0), si(base_hi, u0, 0));
+                (ok1, g1l, g1h) = call_fn28(u.code, si(base_lo, u0, 0x0000002A), si(base_hi, u0, 0x70000000));
+                (ef_lo, ef_hi) = if u0 == u2 then (0, 0) else (0xAABBCCDD, 0xEEFF0011);
+                (et_lo, et_hi) = if u0 == u1 then (0x0000002A, 0x70000000) else (0x11223344, 0x55667788);
+                spilled
+                    && no_branches(u.code)
+                    && ok0
+                    && g0l == ef_lo
+                    && g0h == ef_hi
+                    && ok1
+                    && g1l == et_lo
+                    && g1h == et_hi
+            },
+            _ -> false,
+        }
+    };
+    check_ab(false, 25, 26, 27)
+        && check_ab(true, 25, 26, 27)
+        && check_ab(false, 26, 26, 27)
+        && check_ab(false, 27, 26, 27)
+}
+
+/// 4. Scratch-reg `t5` (`s2 == 30`) anti-clobber, equal-reg coalesced arms, and `> 2047B` large-frame spills.
+local test_r7_scratch_alias_and_large_frame() -> bool {
+    z32 = fill_ints(32, 0);
+    zmem = fill_ints(MEM_SLOTS, 0);
+    ra_t5 = mk_plan([10, 11, 30, 12], [-1, -1, -1, -1], 0, 0);
+    r_lo0 = si(si(z32, 11, 0x11112222), 30, 0x33334444);
+    r_hi0 = si(si(z32, 11, 0x55556666), 30, 0x77778888);
+    ok_t5_0 = run_direct_case(ra_t5, 0, 1, 2, r_lo0, r_hi0, zmem, zmem, 12, 0, 0x33334444, 0x77778888);
+    ok_t5_1 = run_direct_case(
+        ra_t5,
+        0,
+        1,
+        2,
+        si(r_lo0, 10, 1),
+        r_hi0,
+        zmem,
+        zmem,
+        12,
+        0,
+        0x11112222,
+        0x55556666,
+    );
+    ra_same_t5 = mk_plan([10, 30, 30, 12], [-1, -1, -1, -1], 0, 0);
+    ok_st5_0 = run_direct_case(ra_same_t5, 0, 1, 2, r_lo0, r_hi0, zmem, zmem, 12, 0, 0x33334444, 0x77778888);
+    ok_st5_1 = run_direct_case(
+        ra_same_t5,
+        0,
+        1,
+        2,
+        si(r_lo0, 10, 9),
+        r_hi0,
+        zmem,
+        zmem,
+        12,
+        0,
+        0x33334444,
+        0x77778888,
+    );
+    ra_big = mk_plan([-1, -1, -1, -1], [0, 1, 2, 3], 4, 300);
+    mlo_b = si(si(zmem, 301, 0xFACEB00C), 302, 0x0D15EA5E);
+    mhi_b = si(si(zmem, 301, 0x01020304), 302, 0x05060708);
+    ok_big_same = run_direct_case(ra_big, 0, 1, 1, z32, z32, mlo_b, mhi_b, -1, 303, 0xFACEB00C, 0x01020304);
+    ok_big_0 = run_direct_case(ra_big, 0, 1, 2, z32, z32, mlo_b, mhi_b, -1, 303, 0x0D15EA5E, 0x05060708);
+    ok_big_1 = run_direct_case(
+        ra_big,
+        0,
+        1,
+        2,
+        z32,
+        z32,
+        si(mlo_b, 300, 1),
+        mhi_b,
+        -1,
+        303,
+        0xFACEB00C,
+        0x01020304,
+    );
+    ok_t5_0 && ok_t5_1 && ok_st5_0 && ok_st5_1 && ok_big_same && ok_big_0 && ok_big_1
+}
+
+/// 5. Style cleanup invariants: disjoint `RV_BR_CC`/`RV_FP_CC` maps and single-source `RV_ELF_HDR`.
+local test_riscv64_style_table_invariants() -> bool = RV_BR_CC[#eq] == 0
+    && RV_BR_CC[#ne] == 1
+    && RV_BR_CC[#lt] == 4
+    && RV_BR_CC[#ge] == 5
+    && RV_BR_CC[#ltu] == 6
+    && RV_BR_CC[#geu] == 7
+    && RV_FP_CC[#fle] == 0
+    && RV_FP_CC[#flt] == 1
+    && RV_FP_CC[#feq] == 2
+    && RV_ELF[#em_riscv] == RV_ELF_HDR[#em_riscv]
+    && RV_ELF[#ef_double] == RV_ELF_HDR[#ef_double]
+    && RV_ELF[#u32_radix] == RV_ELF_HDR[#u32_radix]
+    && RV_ELF_HDR[#em_riscv] == 243
+    && RV_ELF_HDR[#ef_double] == 4
+    && RV_ELF_HDR[#u32_radix] == 4294967296;
+
+/// Runs all `R7` RISC-V spilled/scratch `select` RTG tests; returns `0` on full pass.
+main() -> int = if !test_r7_direct_same_spilled_arm() { 1 } else if !test_r7_full_compile_same_spilled() {
+    2
+} else if !test_r7_full_compile_distinct_and_cond_alias() {
+    3
+} else if !test_r7_scratch_alias_and_large_frame() { 4 } else if !test_riscv64_style_table_invariants() {
+    5
+} else { 0 };
