@@ -24,7 +24,7 @@ function Normalize-PathEntry {
       # Keep syntactically normalized entry if host path APIs reject non-canonical forms.
     }
   }
-  if ($Cleaned.Length -gt 3 -or ($Cleaned.Length -eq 3 -and $Cleaned[1] -ne ':')) {
+  if ($Cleaned -notmatch '^[A-Za-z]:\\$' -and $Cleaned -ne '\') {
     $Cleaned = $Cleaned.TrimEnd('\')
   }
   return $Cleaned
@@ -49,6 +49,7 @@ if ($Version -eq "latest") {
   if (-not $Version) { throw "Could not resolve latest release tag from GitHub." }
 }
 
+$Version = $Version.Trim()
 if (-not $Version.StartsWith("v")) {
   $Version = "v$Version"
 }

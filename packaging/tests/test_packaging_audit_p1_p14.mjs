@@ -66,12 +66,14 @@ function parseYamlViaPython(filePath) {
   const releaseText = await fsp.readFile(releasePath, "utf8");
   const releaseYaml = parseYamlViaPython(releasePath);
 
-  // P14: First job checks docs/RELEASE_NOTES_${TAG_NAME}.md early
+  // P14: Both concurrent Step 1 jobs (cross_os_isa_qemu & build) check docs/RELEASE_NOTES_${TAG_NAME}.md early
   const jobNames = Object.keys(releaseYaml.jobs);
   assert.equal(jobNames[0], "cross_os_isa_qemu", "expected cross_os_isa_qemu to be first job");
   const firstJobSteps = releaseYaml.jobs[jobNames[0]].steps;
   const notesStepIdx = firstJobSteps.findIndex((s) => (s.run || "").includes("docs/RELEASE_NOTES_${TAG_NAME}.md"));
   assert.ok(notesStepIdx > 0 && notesStepIdx <= 2, "P14: first job must check docs/RELEASE_NOTES_${TAG_NAME}.md early");
+  const buildNotesIdx = releaseYaml.jobs.build.steps.findIndex((s) => (s.run || "").includes("docs/RELEASE_NOTES_${TAG_NAME}.md"));
+  assert.ok(buildNotesIdx > 0 && buildNotesIdx <= 2, "P14: build job must also check docs/RELEASE_NOTES_${TAG_NAME}.md early");
 
   // P1 & P14: package_channels delegates npm pack + smoke test to reusable script, uploads dist-npm-tarballs/
   const pkgSteps = releaseYaml.jobs.package_channels.steps;
@@ -302,9 +304,14 @@ function parseYamlViaPython(filePath) {
     );
     assert.ok(wheelMeta.includes("Tag: py3-none-manylinux_2_34_x86_64"), "P4: WHEEL metadata must declare manylinux_2_34_x86_64");
 
+    // Verify packaging/pypi/verify_wheels.mjs passes on the built wheels
+    execFileSync("node", [path.join(repoRoot, "packaging/pypi/verify_wheels.mjs"), "v0.9.1", outPypi], {
+      stdio: "pipe",
+    });
+
     const installMd = await fsp.readFile(path.join(repoRoot, "INSTALL.md"), "utf8");
     assert.ok(installMd.includes("glibc 2.34"), "P4: INSTALL.md must document minimum glibc 2.34");
-    console.log("PASS: P4 manylinux_2_34 wheels & INSTALL.md glibc 2.34 docs");
+    console.log("PASS: P4 manylinux_2_34 wheels, verify_wheels.mjs & INSTALL.md glibc 2.34 docs");
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }

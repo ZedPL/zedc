@@ -66,11 +66,11 @@ try {
   process.exit(1);
 }
 
-const child = spawn(binPath, process.argv.slice(2), { stdio: "inherit" });
-
 // Ignore SIGINT in the launcher so Ctrl-C goes cleanly to the child (e.g. zedsh)
 // without killing the launcher prematurely.
 process.on("SIGINT", () => {});
+
+const child = spawn(binPath, process.argv.slice(2), { stdio: "inherit" });
 
 const forwardSignal = (sig) => {
   if (child.pid && child.exitCode === null && child.signalCode === null) {
@@ -89,6 +89,9 @@ child.on("error", (err) => {
 
 child.on("exit", (code, signal) => {
   if (signal) {
+    process.removeAllListeners("SIGINT");
+    process.removeAllListeners("SIGTERM");
+    process.removeAllListeners("SIGHUP");
     process.removeAllListeners(signal);
     try {
       process.kill(process.pid, signal);

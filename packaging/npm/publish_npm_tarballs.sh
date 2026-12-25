@@ -53,7 +53,8 @@ publish_if_missing() {
     return 0
   fi
 
-  if npm view "${pkg}@${ver}" version >/dev/null 2>&1; then
+  local published_ver=""
+  if published_ver="$(npm view "${pkg}@${ver}" version 2>/dev/null)" && [ "${published_ver%$'\r'}" = "$ver" ]; then
     echo "Skipping ${pkg}@${ver} (already published on npm)"
     return 0
   fi
