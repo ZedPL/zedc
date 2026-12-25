@@ -1,0 +1,499 @@
+//! Pure-Zed (`PortCaps = []`) VROOOM Swapchain Synchronization & Presentation Pacing Engine
+//! (`zed/lib/vrooom/swapchain_sync.zed`).
+//!
+//! Provides a Vulkan/DX12-style frame-in-flight timeline semaphore ring, swapchain image acquire/present
+//! state machine, `#fifo`/`#fifoRelaxed`/`#mailbox`/`#immediate` pacing, resize/minimized invalidation with
+//! generation-tagged stale-handle rejection, telemetry ([sw_stats]), and invariant checking ([sw_verify]).
+
+PortCaps = [];
+
+/// Swapchain bounds (`#minImages`, `#maxImages`, `#minFif`, `#maxFif`, `#maxExtent`) and sentinel [SW_NONE].
+SW_LIMITS = { #minImages -> 2, #maxImages -> 8, #minFif -> 1, #maxFif -> 4, #maxExtent -> 16384 };
+
+SW_NONE = -1;
+
+/// Presentation pacing mode, surface health status, and image/slot lifecycle states.
+type PresentMode = #fifo | #fifoRelaxed | #mailbox | #immediate;
+
+type SwStatus = #ok | #suboptimal | #outOfDate | #minimized;
+
+type ImageState = #available | #acquired | #rendering | #queued | #displayed;
+
+type SlotState = #idle | #acquired | #submitted;
+
+/// Fail-closed error atoms returned by swapchain synchronization operations.
+type SwErr = #invalidConfig
+    | #invalidState
+    | #invalidSlot
+    | #invalidImage
+    | #staleGeneration
+    | #outOfDate
+    | #minimized
+    | #noImageAvailable
+    | #frameInFlightBusy
+    | #timelineRegression
+    | #timeRegression;
+
+/// Swapchain configuration passed to [sw_new] and [sw_recreate].
+struct SwConfig {
+    width: int = 1920,
+    height: int = 1080,
+    image_count: int = 3,
+    frames_in_flight: int = 2,
+    present_mode: PresentMode = #fifo,
+    refresh_period_ns: int = 16666667,
+}
+
+/// Monotonic GPU timeline semaphore tracking submitted vs. completed values.
+struct TimelineSem { submitted_val: int = 0, completed_val: int = 0 }
+
+/// Frame-in-flight ring slot bound to a timeline semaphore signal value.
+struct FrameSlot {
+    slot_idx: int = 0,
+    state: SlotState = #idle,
+    image_idx: int = -1,
+    generation: int = 0,
+    signal_val: int = 0,
+    frame_id: int = 0,
+}
+
+/// Swapchain image state and presentation queue metadata.
+struct SwapImage {
+    image_idx: int = 0,
+    state: ImageState = #available,
+    owner_slot: int = -1,
+    last_signal_val: int = 0,
+    present_seq: int = 0,
+}
+
+/// Presentation clock, vblank schedule, and pacing counters.
+struct PacingState {
+    now_ns: int = 0,
+    next_vblank_ns: int = 16666667,
+    vblank_count: int = 0,
+    vblank_missed: bool = false,
+    last_present_ns: int = 0,
+    displayed_image: int = -1,
+    presented_frames: int = 0,
+    dropped_frames: int = 0,
+    late_presents: int = 0,
+    suboptimal_presents: int = 0,
+    resize_count: int = 0,
+}
+
+/// Pure-Zed swapchain synchronization engine state.
+struct SwapchainSync {
+    cfg: SwConfig = SwConfig(),
+    generation: int = 1,
+    status: SwStatus = #ok,
+    timeline: TimelineSem = TimelineSem(),
+    slots: [FrameSlot] = [],
+    images: [SwapImage] = [],
+    cursor: int = 0,
+    next_frame_id: int = 1,
+    next_present_seq: int = 1,
+    pacing: PacingState = PacingState(),
+}
+
+/// Result of [sw_acquire_next]: updated state, acquired slot/image, generation, and waited timeline value.
+struct AcquireResult {
+    sw: SwapchainSync = SwapchainSync(),
+    slot_idx: int = -1,
+    image_idx: int = -1,
+    generation: int = 0,
+    frame_id: int = 0,
+    wait_timeline_val: int = 0,
+    status: SwStatus = #ok,
+}
+
+/// Result of [sw_submit]: updated state, submitted slot/image, and assigned timeline signal value.
+struct SubmitResult {
+    sw: SwapchainSync = SwapchainSync(),
+    slot_idx: int = -1,
+    image_idx: int = -1,
+    signal_val: int = 0,
+}
+
+/// Result of [sw_present]: updated state, immediate scanout flag, optional mailbox-dropped image, status.
+struct PresentResult {
+    sw: SwapchainSync = SwapchainSync(),
+    immediate: bool = false,
+    dropped_idx: int = -1,
+    status: SwStatus = #ok,
+}
+
+/// Live telemetry snapshot returned by [sw_stats].
+struct SwStats {
+    generation: int = 1,
+    status: SwStatus = #ok,
+    in_flight_slots: int = 0,
+    available_images: int = 0,
+    queued_images: int = 0,
+    timeline_submitted: int = 0,
+    timeline_completed: int = 0,
+    pacing: PacingState = PacingState(),
+}
+
+local cfg_valid(c: SwConfig) -> bool = c.width >= 1
+    && c.width <= SW_LIMITS[#maxExtent]
+    && c.height >= 1
+    && c.height <= SW_LIMITS[#maxExtent]
+    && c.image_count >= SW_LIMITS[#minImages]
+    && c.image_count <= SW_LIMITS[#maxImages]
+    && c.frames_in_flight >= SW_LIMITS[#minFif]
+    && c.frames_in_flight <= SW_LIMITS[#maxFif]
+    && c.refresh_period_ns > 0
+    && (c.present_mode != #mailbox || c.image_count >= 3);
+
+local make_slots(n: int, sig: int) -> [FrameSlot] = loop i {
+    initial .out: [FrameSlot] = [];
+    while i < n;
+    out' = out.push(FrameSlot(slot_idx: i, state: #idle, image_idx: SW_NONE, signal_val: sig));
+}.out;
+
+local make_images(n: int, sig: int) -> [SwapImage] = loop i {
+    initial .out: [SwapImage] = [];
+    while i < n;
+    out' = out.push(SwapImage(image_idx: i, state: #available, owner_slot: SW_NONE, last_signal_val: sig));
+}.out;
+
+local find_avail_image(imgs: [SwapImage], done: int) -> int = loop i {
+    initial .f = SW_NONE;
+    while i < imgs.len && f < 0;
+    f' = if imgs[i].state == #available && imgs[i].last_signal_val <= done { i } else { SW_NONE };
+}.f;
+
+local find_queued(imgs: [SwapImage], done: int, need_ready: bool, want_latest: bool) -> int = loop i {
+    initial .best = SW_NONE;
+    initial .bseq = 0;
+    while i < imgs.len;
+    im = imgs[i];
+    ok = im.state == #queued && (!need_ready || im.last_signal_val <= done);
+    better = ok && (best < 0 || if want_latest { im.present_seq > bseq } else { im.present_seq < bseq });
+    best' = if better { i } else { best };
+    bseq' = if better { im.present_seq } else { bseq };
+}.best;
+
+local scanout_image(sw: SwapchainSync, idx: int, ts: int, late: bool) -> SwapchainSync {
+    old = sw.pacing.displayed_image;
+    im1 = if old >= 0 && old != idx {
+        sw.images.set(old, sw.images[old] with { state = #available, present_seq = 0 })
+    } else { sw.images };
+    im2 = im1.set(idx, im1[idx] with { state = #displayed, present_seq = 0 });
+    sw with {
+        images = im2,
+        pacing = sw.pacing with {
+            displayed_image = idx,
+            vblank_missed = false,
+            presented_frames = sw.pacing.presented_frames + 1,
+            last_present_ns = ts,
+            late_presents = sw.pacing.late_presents + if late { 1 } else { 0 },
+        },
+    }
+}
+
+local drain_immediate(sw: SwapchainSync, now_ns: int) -> SwapchainSync {
+    done = sw.timeline.completed_val;
+    pick = find_queued(sw.images, done, true, true);
+    if pick < 0 { sw } else {
+        st = loop i {
+            initial .im = sw.images;
+            initial .dr = 0;
+            while i < im.len;
+            sup = i != pick && im[i].state == #queued && im[i].last_signal_val <= done;
+            im' = if sup { im.set(i, im[i] with { state = #available, present_seq = 0 }) } else { im };
+            dr' = dr + if sup { 1 } else { 0 };
+        };
+        scanout_image(
+            sw with {
+                images = st.im,
+                pacing = sw.pacing with { dropped_frames = sw.pacing.dropped_frames + st.dr },
+            },
+            pick,
+            now_ns,
+            false,
+        )
+    }
+}
+
+/// Creates a new [SwapchainSync] state machine from validated [cfg].
+sw_new(cfg: SwConfig) -> SwapchainSync | SwErr = if !cfg_valid(cfg) { #invalidConfig } else {
+    SwapchainSync(
+        cfg:,
+        slots: make_slots(cfg.frames_in_flight, 0),
+        images: make_images(cfg.image_count, 0),
+        pacing: PacingState(now_ns: 0, next_vblank_ns: cfg.refresh_period_ns),
+    )
+};
+
+/// Returns `true` if [sw_acquire_next] can currently acquire a slot and image without error.
+sw_can_acquire(sw: SwapchainSync) -> bool = (sw.status == #ok || sw.status == #suboptimal)
+    && sw.cursor >= 0
+    && sw.cursor < sw.slots.len
+    && sw.slots[sw.cursor].state == #idle
+    && find_avail_image(sw.images, sw.timeline.completed_val) >= 0;
+
+/// Advances the GPU timeline semaphore to [completed_val], retiring completed frame-in-flight slots.
+sw_gpu_complete(sw: SwapchainSync, completed_val: int) -> SwapchainSync | SwErr = if completed_val
+    < sw.timeline.completed_val
+    || completed_val > sw.timeline.submitted_val { #timelineRegression } else {
+    st = loop i {
+        initial .sl = sw.slots;
+        initial .im = sw.images;
+        while i < sl.len;
+        s = sl[i];
+        ret = s.state == #submitted && s.signal_val <= completed_val;
+        sl' = if ret { sl.set(i, s with { state = #idle, image_idx = SW_NONE }) } else { sl };
+        im' = if ret && s.image_idx >= 0 && s.image_idx < im.len && im[s.image_idx].owner_slot == i {
+            im.set(s.image_idx, im[s.image_idx] with { owner_slot = SW_NONE })
+        } else { im };
+    };
+    sw with { timeline = sw.timeline with { completed_val = completed_val }, slots = st.sl, images = st.im }
+};
+
+/// Acquires the next ring slot and an available swapchain image, advancing the ring cursor.
+sw_acquire_next(sw: SwapchainSync) -> AcquireResult | SwErr = if sw.status == #minimized {
+    #minimized
+} else if sw.status == #outOfDate { #outOfDate } else if sw.cursor < 0 || sw.cursor >= sw.slots.len {
+    #invalidSlot
+} else if sw.slots[sw.cursor].state != #idle { #frameInFlightBusy } else {
+    img_idx = find_avail_image(sw.images, sw.timeline.completed_val);
+    if img_idx < 0 { #noImageAvailable } else {
+        si = sw.cursor;
+        slot = sw.slots[si];
+        fid = sw.next_frame_id;
+        ns = slot with { state = #acquired, image_idx = img_idx, generation = sw.generation, frame_id = fid };
+        ni = sw.images[img_idx] with { state = #acquired, owner_slot = si };
+        nsw = sw with {
+            slots = sw.slots.set(si, ns),
+            images = sw.images.set(img_idx, ni),
+            cursor = (si + 1) mod sw.cfg.frames_in_flight,
+            next_frame_id = fid + 1,
+        };
+        AcquireResult(
+            sw: nsw,
+            slot_idx: si,
+            image_idx: img_idx,
+            generation: sw.generation,
+            frame_id: fid,
+            wait_timeline_val: slot.signal_val,
+            status: sw.status,
+        )
+    }
+};
+
+/// Submits the recorded frame in [slot_idx] for [generation], advancing the timeline semaphore.
+sw_submit(sw: SwapchainSync, slot_idx: int, generation: int) -> SubmitResult | SwErr = if generation
+    != sw.generation { #staleGeneration } else if slot_idx < 0 || slot_idx >= sw.slots.len {
+    #invalidSlot
+} else {
+    slot = sw.slots[slot_idx];
+    img_idx = slot.image_idx;
+    if slot.state != #acquired
+        || img_idx < 0
+        || img_idx >= sw.images.len
+        || sw.images[img_idx].state != #acquired
+        || sw.images[img_idx].owner_slot != slot_idx { #invalidState } else {
+        sig = sw.timeline.submitted_val + 1;
+        nsw = sw with {
+            timeline = sw.timeline with { submitted_val = sig },
+            slots = sw.slots.set(slot_idx, slot with { state = #submitted, signal_val = sig }),
+            images = sw.images.set(
+                img_idx,
+                sw.images[img_idx] with { state = #rendering, last_signal_val = sig },
+            ),
+        };
+        SubmitResult(sw: nsw, slot_idx:, image_idx: img_idx, signal_val: sig)
+    }
+};
+
+/// Presents rendered [image_idx] for [generation] according to [sw.cfg.present_mode].
+sw_present(sw: SwapchainSync, image_idx: int, generation: int) -> PresentResult | SwErr = if generation
+    != sw.generation { #staleGeneration } else if sw.status == #minimized { #minimized } else if sw.status
+    == #outOfDate { #outOfDate } else if image_idx < 0 || image_idx >= sw.images.len {
+    #invalidImage
+} else if sw.images[image_idx].state != #rendering { #invalidState } else {
+    sub_inc = if sw.status == #suboptimal { 1 } else { 0 };
+    sw0 = sw with {
+        pacing = sw.pacing with { suboptimal_presents = sw.pacing.suboptimal_presents + sub_inc },
+    };
+    img = sw0.images[image_idx];
+    done = sw0.timeline.completed_val;
+    ready = img.last_signal_val <= done;
+    mode = sw0.cfg.present_mode;
+    if mode == #immediate && ready {
+        sw1 = scanout_image(sw0, image_idx, sw0.pacing.now_ns, false);
+        PresentResult(sw: sw1, immediate: true, dropped_idx: SW_NONE, status: sw1.status)
+    } else if mode == #fifoRelaxed
+        && ready
+        && sw0.pacing.vblank_missed
+        && find_queued(sw0.images, done, false, false) < 0 {
+        sw1 = scanout_image(sw0, image_idx, sw0.pacing.now_ns, true);
+        PresentResult(sw: sw1, immediate: true, dropped_idx: SW_NONE, status: sw1.status)
+    } else if mode == #mailbox {
+        old_q = find_queued(sw0.images, done, false, false);
+        im1 = if old_q >= 0 {
+            sw0.images.set(old_q, sw0.images[old_q] with { state = #available, present_seq = 0 })
+        } else { sw0.images };
+        seq = sw0.next_present_seq;
+        sw1 = sw0 with {
+            images = im1.set(image_idx, im1[image_idx] with { state = #queued, present_seq = seq }),
+            next_present_seq = seq + 1,
+            pacing = sw0.pacing with {
+                dropped_frames = sw0.pacing.dropped_frames + if old_q >= 0 { 1 } else { 0 },
+            },
+        };
+        PresentResult(sw: sw1, immediate: false, dropped_idx: old_q, status: sw1.status)
+    } else {
+        seq = sw0.next_present_seq;
+        sw1 = sw0 with {
+            images = sw0.images.set(image_idx, img with { state = #queued, present_seq = seq }),
+            next_present_seq = seq + 1,
+        };
+        PresentResult(sw: sw1, immediate: false, dropped_idx: SW_NONE, status: sw1.status)
+    }
+};
+
+/// Advances the presentation clock to [now_ns] and processes vblank (or immediate) scanouts.
+sw_tick_clock(sw: SwapchainSync, now_ns: int) -> SwapchainSync | SwErr = if now_ns < sw.pacing.now_ns {
+    #timeRegression
+} else {
+    sw0 = sw with { pacing = sw.pacing with { now_ns = now_ns } };
+    per = sw0.cfg.refresh_period_ns;
+    nvb = sw0.pacing.next_vblank_ns;
+    sw1 = if now_ns < nvb { sw0 } else {
+        steps = (now_ns - nvb) / per + 1;
+        cap = if steps < sw0.images.len { steps } else { sw0.images.len };
+        dr = loop k {
+            initial .cur = sw0;
+            initial .hit = false;
+            while k < cap;
+            pick = find_queued(cur.images, cur.timeline.completed_val, true, false);
+            cur' = if pick >= 0 { scanout_image(cur, pick, nvb + k * per, false) } else { cur };
+            hit' = pick >= 0;
+        };
+        dr.cur with {
+            pacing = dr.cur.pacing with {
+                vblank_count = dr.cur.pacing.vblank_count + steps,
+                next_vblank_ns = nvb + steps * per,
+                vblank_missed = steps > cap || !dr.hit,
+            },
+        }
+    };
+    if sw1.cfg.present_mode == #immediate { drain_immediate(sw1, now_ns) } else { sw1 }
+};
+
+/// Marks a healthy swapchain as `#suboptimal` (continues rendering while signaling recreation).
+sw_mark_suboptimal(sw: SwapchainSync) -> SwapchainSync = if sw.status == #ok {
+    sw with { status = #suboptimal }
+} else { sw };
+
+/// Invalidates the swapchain on surface resize (`0x0` transitions to `#minimized`, else `#outOfDate`).
+sw_invalidate(sw: SwapchainSync, new_w: int, new_h: int) -> SwapchainSync | SwErr = if new_w < 0
+    || new_h < 0
+    || new_w > SW_LIMITS[#maxExtent]
+    || new_h > SW_LIMITS[#maxExtent] { #invalidConfig } else if new_w == 0 || new_h == 0 {
+    sw with { status = #minimized }
+} else { sw with { status = #outOfDate } };
+
+/// Recreates the swapchain with [new_cfg], draining the GPU timeline and incrementing `generation`.
+sw_recreate(sw: SwapchainSync, new_cfg: SwConfig) -> SwapchainSync | SwErr = if !cfg_valid(new_cfg) {
+    #invalidConfig
+} else {
+    dv = sw.timeline.submitted_val;
+    SwapchainSync(
+        cfg: new_cfg,
+        generation: sw.generation + 1,
+        status: #ok,
+        timeline: TimelineSem(submitted_val: dv, completed_val: dv),
+        slots: make_slots(new_cfg.frames_in_flight, dv),
+        images: make_images(new_cfg.image_count, dv),
+        cursor: 0,
+        next_frame_id: sw.next_frame_id,
+        next_present_seq: sw.next_present_seq,
+        pacing: sw.pacing with {
+            displayed_image = SW_NONE,
+            vblank_missed = false,
+            next_vblank_ns = sw.pacing.now_ns + new_cfg.refresh_period_ns,
+            resize_count = sw.pacing.resize_count + 1,
+        },
+    )
+};
+
+/// Returns live telemetry counters for [sw].
+sw_stats(sw: SwapchainSync) -> SwStats {
+    inf = loop i {
+        initial .c = 0;
+        while i < sw.slots.len;
+        c' = c + if sw.slots[i].state != #idle { 1 } else { 0 };
+    }.c;
+    ic = loop i {
+        initial .av = 0;
+        initial .qu = 0;
+        while i < sw.images.len;
+        av' = av + if sw.images[i].state == #available { 1 } else { 0 };
+        qu' = qu + if sw.images[i].state == #queued { 1 } else { 0 };
+    };
+    SwStats(
+        generation: sw.generation,
+        status: sw.status,
+        in_flight_slots: inf,
+        available_images: ic.av,
+        queued_images: ic.qu,
+        timeline_submitted: sw.timeline.submitted_val,
+        timeline_completed: sw.timeline.completed_val,
+        pacing: sw.pacing,
+    )
+}
+
+/// Verifies all structural, timeline, slot-image ownership, and pacing invariants of [sw].
+sw_verify(sw: SwapchainSync) -> bool {
+    base_ok = cfg_valid(sw.cfg)
+        && sw.generation >= 1
+        && sw.slots.len == sw.cfg.frames_in_flight
+        && sw.images.len == sw.cfg.image_count
+        && sw.cursor >= 0
+        && sw.cursor < sw.slots.len
+        && sw.timeline.completed_val >= 0
+        && sw.timeline.completed_val <= sw.timeline.submitted_val
+        && sw.pacing.now_ns >= 0
+        && sw.pacing.next_vblank_ns >= 0;
+    slots_ok = loop i {
+        initial .ok = base_ok;
+        while i < sw.slots.len && ok;
+        s = sw.slots[i];
+        st_ok = if s.state == #idle { s.image_idx == SW_NONE } else if s.state == #acquired {
+            s.image_idx >= 0
+                && s.image_idx < sw.images.len
+                && sw.images[s.image_idx].state == #acquired
+                && sw.images[s.image_idx].owner_slot == i
+                && s.generation == sw.generation
+        } else {
+            s.signal_val > sw.timeline.completed_val
+                && s.signal_val <= sw.timeline.submitted_val
+                && s.generation == sw.generation
+        };
+        ok' = s.slot_idx == i && st_ok;
+    }.ok;
+    ic = loop i {
+        initial .ok = slots_ok;
+        initial .dc = 0;
+        initial .qc = 0;
+        while i < sw.images.len && ok;
+        im = sw.images[i];
+        own_ok = im.state != #acquired
+            || im.owner_slot >= 0
+                && im.owner_slot < sw.slots.len
+                && sw.slots[im.owner_slot].state == #acquired
+                && sw.slots[im.owner_slot].image_idx == i;
+        dc' = dc + if im.state == #displayed { 1 } else { 0 };
+        qc' = qc + if im.state == #queued { 1 } else { 0 };
+        ok' = im.image_idx == i
+            && own_ok
+            && (im.state != #queued || im.present_seq > 0)
+            && (im.state != #displayed || sw.pacing.displayed_image == i);
+    };
+    di = sw.pacing.displayed_image;
+    disp_ok = if di == SW_NONE { ic.dc == 0 } else { di >= 0 && di < sw.images.len && ic.dc == 1 };
+    ic.ok && disp_ok && (sw.cfg.present_mode != #mailbox || ic.qc <= 1)
+}
