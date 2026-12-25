@@ -1,0 +1,498 @@
+//! Unit, negative-control, `mop_verify`, `@cryptosafe`, and strict-IEEE-754 bit-identity tests for 4-wide
+//! AVX2 multilane vectorization (`simd_avx2`, `loop_idioms_simd`, `simd_avx2_match`, `simd_avx2_lower`,
+//! `ir_opt_slp_f64`), fast FP lowering (`x64_fp_lower`), and `x64_fast_lower` (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import decode.{decode_inst};
+import inst.{CC, OP};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_build_block_map, ir_validate};
+import isa_tiers.{TIER_BASELINE_MASK, TIER_V3_PLUS_MASK};
+import loop_idioms_simd.{X64LoopSimdDecode, x64_decode_loop_simd, x64_verify_strict_avx2_stream};
+import lower.{UnitImage, lower_plan};
+import mop_verify.{VerifyReport, verify_machine_code};
+import num.float.{f64_to_bits};
+import pipeline.{CertifiedUnit, compile_and_verify_fn};
+import regalloc.{regalloc_fn};
+import simd_avx2.{
+    AVX2_OP,
+    Avx2EncErr,
+    Avx2Inst,
+    avx2_encode_checked,
+    avx2_verify_vzeroupper_guard,
+    mk_avx2_mem,
+    mk_avx2_rrm,
+    mk_avx2_rrr,
+    mk_avx2_sib,
+    mk_vzeroupper,
+};
+import simd_avx2_lower.{
+    Avx2KernelDesc,
+    detect_avx2_kernel_in_ir,
+    emit_avx2_kernel_unit,
+    try_avx2_auto_dispatch,
+    try_avx2_auto_dispatch_ext,
+};
+import simd_avx2_match.{
+    ExactAvx2Match,
+    ExactAvx2MatchExt,
+    match_exact_avx2_kernel,
+    match_exact_avx2_kernel_ext,
+};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_close_block,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_finish,
+    irb_new,
+    irb_open_block,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+};
+import stage1_driver.ir_opt_slp_f64.{
+    detect_slp_f64_bundles,
+    detect_slp_f64_bundles_disjoint,
+    detect_slp_f64_bundles_ext,
+    detect_slp_f64_dot4_bundles,
+    detect_slp_f64_outer4_bundles,
+    emit_slp_f64_outer4_bytes,
+};
+import x64_abi_consts.{ABI};
+import x64_fp_lower.{analyze_fma_fusion_policy, fast_emit_const_f64_isa};
+
+local has_sub(buf: [int], pat: [int]) -> bool = pat.len <= buf.len
+    && loop i {
+        initial .f = false;
+        while i + pat.len <= buf.len && !f;
+        f' = loop j {
+            initial .ok = true;
+            while j < pat.len && ok;
+            ok' = gi(buf, i + j, -1) == gi(pat, j, -2);
+        }.ok;
+    }.f;
+
+local ends_vz(c: [int], wret: bool) -> bool {
+    n = c.len - (if wret then 1 else 0);
+    n >= 3
+        && gi(c, n - 3, 0) == 197
+        && gi(c, n - 2, 0) == 248
+        && gi(c, n - 1, 0) == 119
+        && (!wret || gi(c, c.len - 1, 0) == 195)
+}
+
+local em(b: IrBuilder, o: int, t: int, x: int, y: int, m: int) -> (IrBuilder, int) {
+    irb_emit(b, o, t, x, y, 0, m, 0)
+}
+
+local em_n(b: IrBuilder, o: int, t: int, n: int, st: int, base: int) -> (IrBuilder, [int]) {
+    s = loop k {
+        initial .c = b;
+        initial .vs: [int] = [];
+        while k < n;
+        (cn, v) = em(c, o, t, base, 0, k * st);
+        (c', vs') = (cn, vs.push(v));
+    };
+    (s.c, s.vs)
+}
+
+local mk_ps(gp: int, fp: int, cs: bool) -> IrBuilder {
+    (b1, _) = em_n(irb_new(cs), IR[#param], TY[#i64], gp, 1, 0);
+    (b2, _) = em_n(b1, IR[#param], TY[#f64], fp, 1, 0);
+    b2
+}
+
+local count_op(code: [int], target_op: int) -> int {
+    st = loop {
+        initial .off = 0;
+        initial .cnt = 0;
+        initial .ok = true;
+        while off < code.len && ok;
+        match decode_inst(code, off) {
+            #decodeError -> {
+                ok' = false;
+            },
+            res -> {
+                (cnt', off') = (cnt + (if res.inst.op == target_op then 1 else 0), res.next_off);
+            },
+        };
+    };
+    if st.ok then st.cnt else -1
+}
+
+/// Builds 4-lane outer-accumulator IR (`0`=bc+fadd, `1`=vec+fsub+bitcast, `2..5`=negatives).
+local mk_outer4_slp_ir(mode: int, cs: bool) -> IrFunc {
+    a0s = loop k {
+        initial .b = mk_ps(2, 1, cs);
+        initial .vs: [int] = [];
+        while k < 4;
+        (ba, v) = em(b, IR[#load_f64], TY[#f64], 0, 0, 64 + k * 8);
+        (b', vs') = (ba, vs.push(v));
+    };
+    (stride, aop) = (if mode == 5 then 16 else 8, if mode == 1 then IR[#fsub] else IR[#fadd]);
+    st = loop k {
+        initial .b = a0s.b;
+        initial .outs: [int] = [];
+        while k < 4;
+        (ba, rb) = if mode == 1 {
+            (bt, li) = em(b, IR[#load_i64], TY[#i64], 1, 0, k * stride);
+            em(bt, IR[#f64_from_bits], TY[#f64], li, 0, 0)
+        } else { em(b, IR[#load_f64], TY[#f64], 1, 0, k * stride) };
+        (bb, lv) = if mode == 1 then em(ba, IR[#load_f64], TY[#f64], 0, 0, k * 8) else (ba, 2);
+        (bc, pr) = em(bb, IR[#fmul], TY[#f64], lv, rb, 0);
+        ai = if mode == 2 && k == 1 { a0s.vs[0] } else if mode == 3 && k == 1 { outs[0] } else { a0s.vs[k] };
+        (bd, nx) = em(bc, aop, TY[#f64], ai, pr, 0);
+        be = if mode == 4 && k == 1 {
+            (bt, _) = em(bd, IR[#store_f64], TY[#i64], 0, nx, 128);
+            bt
+        } else { bd };
+        (b', outs') = (be, outs.push(nx));
+    };
+    (b3, s01) = em(st.b, IR[#fadd], TY[#f64], st.outs[0], st.outs[1], 0);
+    (b4, s23) = em(b3, IR[#fadd], TY[#f64], st.outs[2], st.outs[3], 0);
+    (b5, sum) = em(b4, IR[#fadd], TY[#f64], s01, s23, 0);
+    (b6, _) = em(b5, IR[#ret], TY[#f64], sum, 0, 0);
+    irb_finish(irb_close_block(b6))
+}
+
+/// Builds a valid 4-block Low-ZIR `#outerAcc4F64` loop (`out[0..3] += a[k] * B[k*stride + 0..3]`).
+local mk_outer4_loop_ir(use_fma: bool, cs: bool) -> IrFunc {
+    (b0, c0) = em(mk_ps(5, 0, cs), IR[#const_i64], TY[#i64], 0, 0, 0);
+    (b1, c1) = em(b0, IR[#const_i64], TY[#i64], 0, 0, 1);
+    (b2, c3) = em(b1, IR[#const_i64], TY[#i64], 0, 0, 3);
+    (b2a, ias) = em_n(b2, IR[#load_f64], TY[#f64], 4, 8, 0);
+    (b3, j0) = irb_emit_jmp_placeholder(b2a);
+    (b4, hdr) = irb_open_block(b3);
+    (b5, iv) = em(b4, IR[#block_param], TY[#i64], 0, 0, 0);
+    (b5a, bps) = em_n(b5, IR[#block_param], TY[#f64], 4, 0, 0);
+    (b6, cmp) = irb_emit(b5a, IR[#cmp], TY[#i64], iv, 4, CC[#l], 0, 0);
+    (b7, br) = irb_emit_br_placeholder(b6, cmp, 2);
+    (b8, _) = irb_open_block(b7);
+    (b9, off) = em(b8, IR[#mul], TY[#i64], iv, 3, 0);
+    (b10, rp) = em(b9, IR[#add], TY[#i64], 2, off, 0);
+    (b11, sh) = em(b10, IR[#shl], TY[#i64], iv, c3, 0);
+    (b12, ap) = em(b11, IR[#add], TY[#i64], 1, sh, 0);
+    (b13, av) = em(b12, IR[#load_f64], TY[#f64], ap, 0, 0);
+    ls = loop k {
+        initial .b = b13;
+        initial .nx: [int] = [];
+        while k < 4;
+        (ba, bv) = em(b, IR[#load_f64], TY[#f64], rp, 0, k * 8);
+        (bb, nv) = if use_fma { irb_emit(ba, IR[#fma], TY[#f64], av, bv, bps[k], 0, 0) } else {
+            (bm, pr) = em(ba, IR[#fmul], TY[#f64], av, bv, 0);
+            em(bm, IR[#fadd], TY[#f64], bps[k], pr, 0)
+        };
+        (b', nx') = (bb, nx.push(nv));
+    };
+    (b14, ivn) = em(ls.b, IR[#add], TY[#i64], iv, c1, 0);
+    (b15, j2) = irb_emit_jmp_placeholder(b14);
+    (b16, ex) = irb_open_block(b15);
+    stb = loop k {
+        initial .b = b16;
+        while k < 4;
+        (ba, _) = em(b, IR[#store_f64], TY[#i64], 0, bps[k], k * 8);
+        b' = ba;
+    }.b;
+    (b17, _) = em(stb, IR[#ret], TY[#i64], iv, 0, 0);
+    ds = [iv].concat(bps);
+    b18 = irb_patch_jmp_phi(irb_patch_br_else(irb_close_block(b17), br, ex), j0, hdr, ds, [c0].concat(ias));
+    irb_finish(irb_patch_jmp_phi(b18, j2, hdr, ds, [ivn].concat(ls.nx)))
+}
+
+/// Builds a 4-block `#scaleAddF64` (`mode == 0`) or post-IV-SR `iv += 8` `#dotF64` (`mode == 1`) loop.
+local mk_loop_ir(mode: int, cs: bool) -> IrFunc {
+    b_in = mk_ps(if mode == 0 then 4 else 3, if mode == 0 then 1 else 0, cs);
+    (b0, c0) = em(b_in, IR[#const_i64], TY[#i64], 0, 0, 0);
+    (b1, cs1) = em(b0, IR[#const_i64], TY[#i64], 0, 0, if mode == 0 then 1 else 8);
+    (b2, c3) = em(b1, IR[#const_i64], TY[#i64], 0, 0, 3);
+    (b3, z0, lim) = if mode == 0 { (b2, -1, 3) } else {
+        (bt, z) = em(b2, IR[#const_f64], TY[#f64], 0, 0, 0);
+        (bu, lm) = em(bt, IR[#shl], TY[#i64], 2, c3, 0);
+        (bu, z, lm)
+    };
+    (b4, j0) = irb_emit_jmp_placeholder(b3);
+    (b5, hdr) = irb_open_block(b4);
+    (b6, iv) = em(b5, IR[#block_param], TY[#i64], 0, 0, 0);
+    (b7, acc) = if mode == 0 then (b6, -1) else em(b6, IR[#block_param], TY[#f64], 0, 0, 0);
+    (b8, cmp) = irb_emit(b7, IR[#cmp], TY[#i64], iv, lim, CC[#l], 0, 0);
+    (b9, br) = irb_emit_br_placeholder(b8, cmp, 2);
+    (b10, _) = irb_open_block(b9);
+    (b11, off) = if mode == 0 then em(b10, IR[#shl], TY[#i64], iv, c3, 0) else (b10, iv);
+    (b12, p1) = em(b11, IR[#add], TY[#i64], if mode == 0 then 1 else 0, off, 0);
+    (b13, v1) = em(b12, IR[#load_f64], TY[#f64], p1, 0, 0);
+    (b14, p2) = em(b13, IR[#add], TY[#i64], if mode == 0 then 2 else 1, off, 0);
+    (b15, v2) = em(b14, IR[#load_f64], TY[#f64], p2, 0, 0);
+    (b16, ml) = em(b15, IR[#fmul], TY[#f64], if mode == 0 then 4 else v1, v2, 0);
+    (b17, ad) = em(b16, IR[#fadd], TY[#f64], if mode == 0 then v1 else acc, ml, 0);
+    b18 = if mode == 0 {
+        (bo, op) = em(b17, IR[#add], TY[#i64], 0, off, 0);
+        (bs, _) = em(bo, IR[#store_f64], TY[#i64], op, ad, 0);
+        bs
+    } else { b17 };
+    (b19, ivn) = em(b18, IR[#add], TY[#i64], iv, cs1, 0);
+    (b20, j2) = irb_emit_jmp_placeholder(b19);
+    (b21, ex) = irb_open_block(b20);
+    (rt, rv) = if mode == 0 then (TY[#i64], iv) else (TY[#f64], acc);
+    (b22, _) = em(b21, IR[#ret], rt, rv, 0, 0);
+    (ds, s0, s2) = if mode == 0 then ([iv], [c0], [ivn]) else ([iv, acc], [c0, z0], [ivn, ad]);
+    b23 = irb_patch_jmp_phi(irb_patch_br_else(irb_close_block(b22), br, ex), j0, hdr, ds, s0);
+    irb_finish(irb_patch_jmp_phi(b23, j2, hdr, ds, s2))
+}
+
+local mk_slp_ilv(fwd: bool) -> IrFunc {
+    st = loop k {
+        initial .b = mk_ps(if fwd then 2 else 3, 0, false);
+        while k < 4;
+        (ba, la) = em(b, IR[#load_f64], TY[#f64], if fwd then 0 else 1, 0, k * 8);
+        (bb, lb) = em(ba, IR[#load_f64], TY[#f64], if fwd then 1 else 2, 0, k * 8);
+        (bc, rv) = em(bb, IR[#fadd], TY[#f64], la, lb, 0);
+        (bd, _) = em(bc, IR[#store_f64], TY[#i64], 0, rv, (k + (if fwd then 1 else 0)) * 8);
+        b' = bd;
+    }.b;
+    (be, _) = em(st, IR[#ret], TY[#i64], 0, 0, 0);
+    irb_finish(irb_close_block(be))
+}
+
+/// Test 1a: Direct 4-wide AVX2 `vmovupd`/`vmulpd`/`vaddpd` VEX encoding, decode, and outer4 SLP emission.
+local test_avx2_4wide_vex_and_outer4_slp() -> bool {
+    vm = TIER_V3_PLUS_MASK;
+    seq: [Avx2Inst] = [
+        mk_avx2_mem(AVX2_OP[#vmovupd_load], 0, 7, 0),
+        mk_avx2_mem(AVX2_OP[#vbroadcastsd_mem], 1, 6, 0),
+        mk_avx2_rrm(AVX2_OP[#vmulpd_mem], 1, 1, 2, 0),
+        mk_avx2_rrr(AVX2_OP[#vaddpd], 0, 0, 1),
+        mk_avx2_mem(AVX2_OP[#vmovupd_store], 0, 7, 0),
+        mk_vzeroupper(),
+    ];
+    enc = loop i {
+        initial .buf: [int] = [];
+        initial .ok = true;
+        while i < seq.len && ok;
+        (ok', buf') = match avx2_encode_checked(buf, seq[i], vm, false) {
+            (_e is Avx2EncErr) -> (false, buf),
+            nb -> (ok, nb),
+        };
+    };
+    sib_ok = match avx2_encode_checked([], mk_avx2_sib(AVX2_OP[#vmovupd_load_sib], 0, 7, 6, 0), vm, false) {
+        (bs is [int]) -> bs.len == 5 && gi(bs, 0, 0) == 197,
+        _ -> false,
+    };
+    vz_ok = avx2_verify_vzeroupper_guard(seq, true) && !avx2_verify_vzeroupper_guard([seq[0], seq[3]], true);
+    str_ok = match x64_verify_strict_avx2_stream(enc.buf) { (tot, ymm) -> tot == 6 && ymm == 5, _ -> false };
+    (f_bc, f_vc) = (mk_outer4_slp_ir(0, false), mk_outer4_slp_ir(1, false));
+    (b_bc, b_vc) = (detect_slp_f64_outer4_bundles(f_bc), detect_slp_f64_outer4_bundles(f_vc));
+    slp_ok = !(ir_validate(f_bc) is #invalidIr)
+        && !(ir_validate(f_vc) is #invalidIr)
+        && b_bc.len == 1
+        && b_bc[0].is_broadcast
+        && b_vc.len == 1
+        && !b_vc[0].is_broadcast
+        && match (
+            emit_slp_f64_outer4_bytes(b_bc[0], 0, 6, vm, false, false, true),
+            emit_slp_f64_outer4_bytes(b_vc[0], 7, 6, vm, false, false, true),
+        ) {
+            ((c0 is [int]), (c1 is [int])) -> ends_vz(c0, false)
+                && ends_vz(c1, false)
+                && !has_sub(c0, [184])
+                && !has_sub(c1, [184])
+                && match (x64_verify_strict_avx2_stream(c0), x64_verify_strict_avx2_stream(c1)) {
+                    ((t0, y0), (t1, y1)) -> t0 == 4 && y0 == 3 && t1 == 4 && y1 == 3,
+                    _ -> false,
+                },
+            _ -> false,
+        };
+    enc.ok && sib_ok && vz_ok && str_ok && x64_decode_loop_simd(enc.buf, 0) is X64LoopSimdDecode && slp_ok
+}
+
+local u_strict_ok(u: UnitImage | #none, chk_ma: bool) -> bool = match u {
+    (ui is UnitImage) -> ends_vz(ui.code, true)
+        && !has_sub(ui.code, [184])
+        && (!chk_ma || has_sub(ui.code, [89]) && has_sub(ui.code, [88])),
+    _ -> false,
+};
+
+/// Test 1b: 4-block `#outerAcc4F64`, `#scaleAddF64`, and post-IV-SR `#dotF64` matching & strict lowering.
+local test_avx2_loop_match_and_dispatch() -> bool {
+    (f_o4s, f_o4f) = (mk_outer4_loop_ir(false, false), mk_outer4_loop_ir(true, false));
+    (f_sa, f_ivd) = (mk_loop_ir(0, false), mk_loop_ir(1, false));
+    ir_ok = !(ir_validate(f_o4s) is #invalidIr)
+        && !(ir_validate(f_o4f) is #invalidIr)
+        && !(ir_validate(f_sa) is #invalidIr)
+        && !(ir_validate(f_ivd) is #invalidIr);
+    m_ok = match (
+        match_exact_avx2_kernel_ext(f_o4s),
+        match_exact_avx2_kernel_ext(f_o4f),
+        match_exact_avx2_kernel_ext(f_sa),
+        match_exact_avx2_kernel(f_ivd),
+    ) {
+        (
+            (m0 is ExactAvx2MatchExt),
+            (m1 is ExactAvx2MatchExt),
+            (m2 is ExactAvx2MatchExt),
+            (m3 is ExactAvx2Match),
+        ) -> m0.kind == #outerAcc4F64
+            && m0.strict_ieee
+            && m1.kind == #outerAcc4F64
+            && !m1.strict_ieee
+            && m2.kind == #scaleAddF64
+            && m2.strict_ieee
+            && m3.kind == #dotF64
+            && m3.strict_ieee,
+        _ -> false,
+    };
+    d_ok = match detect_avx2_kernel_in_ir(f_o4s, TIER_V3_PLUS_MASK) {
+        (d is Avx2KernelDesc) -> d.kind == #outerAcc4F64 && d.strict_ieee && !d.uses_fma,
+        _ -> false,
+    };
+    ir_ok
+        && m_ok
+        && d_ok
+        && u_strict_ok(try_avx2_auto_dispatch_ext(f_o4s), true)
+        && u_strict_ok(try_avx2_auto_dispatch_ext(f_sa), false)
+        && u_strict_ok(try_avx2_auto_dispatch(f_ivd), false)
+}
+
+/// Test 2: Exact strict-IEEE-754 bit-identity (double rounding, signed zeros, subnormals, non-associativity).
+local test_strict_ieee754_bit_identity() -> bool {
+    eps = 1.0 / 4503599627370496.0;
+    (a, b, c) = (1.0 + eps, 1.0 + eps, 0.0 - (1.0 + 2.0 * eps));
+    (pz, nz, sub, big) = (0.0, 0.0 / -1.0, 1.0e-308 * 1.0e-15, 9007199254740992.0);
+    dr_ok = f64_to_bits(a * b + c) == 0 && f64_to_bits(c + a * b) == 0;
+    sz_ok = f64_to_bits(nz) != 0 && f64_to_bits(nz + nz) == f64_to_bits(nz) && f64_to_bits(nz + pz) == 0;
+    (acc_init, brow) = ([c, nz, big, 0.0], [b, 1.0, 1.0, sub]);
+    res4 = for j in 0..<4 { acc_init[j] + a * brow[j] };
+    o4_ok = f64_to_bits(res4[0]) == 0
+        && f64_to_bits(res4[1]) == f64_to_bits(a)
+        && f64_to_bits(res4[2]) == f64_to_bits(big + a * 1.0)
+        && f64_to_bits(res4[3]) == f64_to_bits(a * sub);
+    (va, vb) = ([big, 1.0, 1.0, -big], [1.0, 1.0, 1.0, 1.0]);
+    dot_ltr = 0.0 + va[0] * vb[0] + va[1] * vb[1] + va[2] * vb[2] + va[3] * vb[3];
+    dot_tree = va[0] * vb[0] + va[1] * vb[1] + (va[2] * vb[2] + va[3] * vb[3]);
+    dr_ok && sz_ok && o4_ok && f64_to_bits(dot_ltr) == 0 && f64_to_bits(dot_tree) != f64_to_bits(dot_ltr)
+}
+
+/// Test 3: Aliasing array negative controls (IR SLP/outer4, runtime alias guard bytes, mutable overlap).
+local test_aliasing_negative_controls() -> bool {
+    (f_ilv, f_fwd) = (mk_slp_ilv(false), mk_slp_ilv(true));
+    slp_alias_ok = detect_slp_f64_bundles(f_ilv).len == 0
+        && detect_slp_f64_bundles_ext(f_ilv, false).len == 0
+        && detect_slp_f64_bundles_disjoint(f_ilv).len == 1
+        && detect_slp_f64_bundles_ext(f_fwd, true).len == 0
+        && detect_slp_f64_outer4_bundles(mk_outer4_slp_ir(2, false)).len == 0
+        && detect_slp_f64_outer4_bundles(mk_outer4_slp_ir(3, false)).len == 0
+        && detect_slp_f64_outer4_bundles(mk_outer4_slp_ir(4, false)).len == 0
+        && detect_slp_f64_outer4_bundles(mk_outer4_slp_ir(5, false)).len == 0;
+    al_rsi = [73, 137, 250, 73, 41, 242, 73, 255, 202, 73, 131, 250, 31, 15, 130];
+    al_rdx = [73, 137, 250, 73, 41, 210, 73, 255, 202, 73, 131, 250, 31, 15, 130];
+    vm = TIER_V3_PLUS_MASK;
+    guard_ok = match (
+        emit_avx2_kernel_unit(#axpyF64, true, vm, false),
+        emit_avx2_kernel_unit(#scaleAddF64, true, vm, false),
+        emit_avx2_kernel_unit(#mapAddF64, true, vm, false),
+    ) {
+        ((u0 is UnitImage), (u1 is UnitImage), (u2 is UnitImage)) -> has_sub(u0.code, al_rsi)
+            && has_sub(u1.code, al_rsi)
+            && has_sub(u1.code, al_rdx)
+            && has_sub(u2.code, al_rsi)
+            && has_sub(u2.code, al_rdx),
+        _ -> false,
+    };
+    arr = loop i {
+        initial .a = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        while i < 7;
+        a' = a.set(i + 1, a[i] + 1.0) else #outOfBounds -> a;
+    }.a;
+    slp_alias_ok
+        && guard_ok
+        && f64_to_bits(arr[4]) == f64_to_bits(5.0)
+        && f64_to_bits(arr[7]) == f64_to_bits(8.0)
+}
+
+/// Test 4a: Strict non-`@approx` FMA non-contraction negative control + `@cryptosafe` skip.
+local test_fma_non_contract_and_cryptosafe() -> bool {
+    vm = TIER_V3_PLUS_MASK;
+    (b0, ml) = em(mk_ps(0, 3, false), IR[#fmul], TY[#f64], 0, 1, 0);
+    (b1, ad) = em(b0, IR[#fadd], TY[#f64], ml, 2, 0);
+    (b2, _) = em(b1, IR[#ret], TY[#f64], ad, 0, 0);
+    ffn = irb_finish(irb_close_block(b2)) with { host_features = vm };
+    vblk = ir_build_block_map(ffn);
+    ra = regalloc_fn(ffn, vblk, ABI[#ra_max_callee_gprs], ABI[#ra_max_caller_gprs], ABI[#ra_max_xmms]);
+    fma_neg_ok = analyze_fma_fusion_policy(ffn, vblk, ra, true, false).fused_count == 0
+        && analyze_fma_fusion_policy(ffn, vblk, ra, true, true).fused_count == 1
+        && analyze_fma_fusion_policy(ffn with { cryptosafe = true }, vblk, ra, true, true).fused_count == 0
+        && match lower_plan(ffn, vblk, ra) {
+            #invalidIr -> false,
+            u -> count_op(u.code, OP[#vfmadd213sd]) == 0
+                && count_op(u.code, OP[#mulsd]) == 1
+                && count_op(u.code, OP[#addsd]) == 1
+                && verify_machine_code(u.code, u.reloc_offs, u.host_features, false, 0, 0) is VerifyReport,
+        };
+    b_o4 = detect_slp_f64_outer4_bundles(mk_outer4_slp_ir(0, false));
+    approx_ok = b_o4.len == 1
+        && match emit_slp_f64_outer4_bytes(b_o4[0], 0, 6, vm, false, true, true) {
+            (ap_code is [int]) -> has_sub(ap_code, [184])
+                && x64_verify_strict_avx2_stream(ap_code) is #decodeError,
+            _ -> false,
+        };
+    f_o4_cs = mk_outer4_loop_ir(false, true);
+    (b_vx, b_cs) = (
+        fast_emit_const_f64_isa([], ra, vm, false, 0, 0),
+        fast_emit_const_f64_isa([], ra, vm, true, 0, 0),
+    );
+    r_mm = avx2_encode_checked([], mk_avx2_rrm(AVX2_OP[#vmulpd_mem], 0, 0, 7, 0), vm, true);
+    cs_ok = detect_slp_f64_outer4_bundles(mk_outer4_slp_ir(0, true)).len == 0
+        && detect_slp_f64_dot4_bundles(mk_outer4_slp_ir(0, true)).len == 0
+        && emit_slp_f64_outer4_bytes(b_o4[0], 0, 6, vm, true, false, true) is #cryptosafeViolation
+        && match_exact_avx2_kernel_ext(f_o4_cs) is #none
+        && try_avx2_auto_dispatch_ext(f_o4_cs) is #none
+        && detect_avx2_kernel_in_ir(f_o4_cs, vm) is #cryptosafeViolation
+        && emit_avx2_kernel_unit(#outerAcc4F64, true, vm, true) is #cryptosafeViolation
+        && avx2_encode_checked([], mk_avx2_rrr(AVX2_OP[#vaddpd], 0, 0, 1), vm, true) is #cryptosafeViolation
+        && r_mm is #cryptosafeViolation
+        && avx2_encode_checked([], mk_avx2_rrr(AVX2_OP[#vpaddq], 0, 0, 1), vm, true) is [int]
+        && gi(b_vx, 0, 0) == 197
+        && gi(b_cs, 0, 0) == 102;
+    fma_neg_ok && approx_ok && cs_ok
+}
+
+/// Test 4b: End-to-end `mop_verify` certification on `x64_fast_lower` (3-addr add + bool cmp) &
+/// `@cryptosafe`.
+local test_mop_verify_fast_lower_and_ct() -> bool {
+    (i0, sm) = em(mk_ps(2, 0, false), IR[#add], TY[#i64], 0, 1, 0);
+    (i1, z0) = em(i0, IR[#const_i64], TY[#i64], 0, 0, 0);
+    (i2, cp1) = irb_emit(i1, IR[#cmp], TY[#i64], sm, z0, CC[#g], 0, 0);
+    (i3, cp2) = irb_emit(i2, IR[#cmp], TY[#i64], cp1, z0, CC[#e], 0, 0);
+    (i4, _) = em(i3, IR[#ret], TY[#i64], cp2, 0, 0);
+    fn_int = irb_finish(irb_close_block(i4)) with { host_features = TIER_BASELINE_MASK };
+    (c0, _) = irb_emit(irb_new(true), IR[#param], TY[#i64], 0, 0, 0, 0, 1);
+    (c1, _) = irb_emit(c0, IR[#param], TY[#i64], 0, 0, 0, 1, 1);
+    (c2, _) = irb_emit(c1, IR[#param], TY[#i64], 0, 0, 0, 2, 1);
+    (c3, sl) = irb_emit(c2, IR[#select], TY[#i64], 0, 1, 2, 0, 0);
+    (c4, _) = em(c3, IR[#wipe], TY[#i64], 0, 0, 0);
+    (c5, _) = em(c4, IR[#ret], TY[#i64], sl, 0, 0);
+    ct_fn = irb_finish(irb_close_block(c5)) with { host_features = TIER_V3_PLUS_MASK };
+    (mc, mcl, mx) = (ABI[#ra_max_callee_gprs], ABI[#ra_max_caller_gprs], ABI[#ra_max_xmms]);
+    int_ok = match compile_and_verify_fn(fn_int, mc, mcl, mx, 0, 0) {
+        (c is CertifiedUnit) -> c.report.inst_count > 0,
+        _ -> false,
+    };
+    ct_ok = match compile_and_verify_fn(ct_fn, mc, mcl, mx, ABI[#ct_secret_3arg_mask], 0) {
+        (c is CertifiedUnit) -> c.report.cmov_count == 1
+            && c.report.branch_count == 0
+            && c.report.wipe_count >= 1,
+        _ -> false,
+    };
+    int_ok && ct_ok
+}
+
+/// Runs all 4-wide AVX2 multilane, strict-IEEE-754, aliasing, FMA non-contraction, `@cryptosafe`, and
+/// `mop_verify` tests, returning `0` on full pass.
+main() -> int = (if test_avx2_4wide_vex_and_outer4_slp() then 0 else 1)
+    + (if test_avx2_loop_match_and_dispatch() then 0 else 2)
+    + (if test_strict_ieee754_bit_identity() then 0 else 4)
+    + (if test_aliasing_negative_controls() then 0 else 8)
+    + (if test_fma_non_contract_and_cryptosafe() then 0 else 16)
+    + (if test_mop_verify_fast_lower_and_ct() then 0 else 32);

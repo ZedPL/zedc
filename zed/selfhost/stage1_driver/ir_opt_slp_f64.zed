@@ -1,9 +1,13 @@
-//! Straight-line & unrolled 2-wide/4-wide contiguous `f64` SLP analyzer & AVX/AVX2 planner (`PortCaps = []`).
+//! Straight-line, unrolled, and 4-lane outer-accumulator `f64` SLP analyzer & strict-IEEE-754 AVX/AVX2
+//! planner (`PortCaps = []`).
 
-import bytes_util.{append_ints, fill_ints, fits_i32, gi, si};
-import encode_simd.{calc_modrm_rr, emit_modrm_mem, reg_ok};
-import ir.{IR, IrFunc, TY, ir_is_call, ir_is_term, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+PortCaps = [];
+
+import bytes_util.{fill_ints, fits_i32, gi, si};
+import encode_simd.{reg_ok};
+import ir.{IR, IrFunc, TY};
 import isa_tiers.{FEAT, isa_has_features};
+import loop_idioms_simd.{x64_append_dot4_strict_hred, x64_emit_vex128_f64_slp2};
 import simd_avx2.{
     AVX2_FMA_MASK,
     AVX2_OP,
@@ -12,10 +16,11 @@ import simd_avx2.{
     avx2_encode_checked,
     mk_avx2_mem,
     mk_avx2_rr,
+    mk_avx2_rrm,
     mk_avx2_rrr,
     mk_vzeroupper,
 };
-import x64_enc_consts.{MODRM, REGBITS, VEX};
+import x64_fp_lower.{fp_compute_use_counts, fp_has_bar, fp_ld_raw, fp_res_addr, fp_scan_outer4_rows};
 
 SLP_WIDTH_2 = 2;
 
@@ -39,7 +44,6 @@ struct SlpBundle {
     rhs_load_insts: [int],
 }
 
-/// Verified contiguous 4-lane `f64` dot-product partial-sum bundle (`s4 = (((s0+p0)+p1)+p2)+p3`).
 struct SlpDot4Bundle {
     block_idx: int,
     init_acc_vreg: int,
@@ -52,6 +56,21 @@ struct SlpDot4Bundle {
     insts: [int],
 }
 
+/// Verified 4-lane independent-accumulator outer-product bundle (`acc_j' = acc_j (+|-) s_or_a[j] * B[j]`).
+struct SlpOuter4Bundle {
+    block_idx: int,
+    ir_op: int,
+    is_broadcast: bool,
+    scalar_vreg: int,
+    lhs_base: int,
+    lhs_disp: int,
+    rhs_base: int,
+    rhs_disp: int,
+    acc_in: [int],
+    acc_out: [int],
+    insts: [int],
+}
+
 struct SlpPlanStats {
     bundles_4wide: int,
     bundles_2wide: int,
@@ -60,14 +79,11 @@ struct SlpPlanStats {
     saved_alu_ops: int,
 }
 
-/// Compact lane candidate: `v = [0:st, 1:op, 2:lhs, 3:rhs, 4:ir_op, 5:db, 6:dd, 7:lb, 8:ld, 9:rb, 10:rd]`.
-local struct LaneCand { v: [int], rld: bool }
+local struct Cand { v: [int], rld: bool }
 
-local is_un(op: int) -> bool = op == IR[#fsqrt] || op == IR[#neg];
+local op(f: IrFunc, i: int) -> int = gi(f.ops, i, -1);
 
-local is_ld(f: IrFunc, v: int, s: int, h: int) -> bool = v >= s && v < h && gi(f.ops, v, -1) == IR[#load_f64];
-
-local bu(u: [int], i: int) -> [int] = if i >= 0 && i < u.len then si(u, i, gi(u, i, 0) + 1) else u;
+local is_un(o: int) -> bool = o == IR[#fsqrt] || o == IR[#neg];
 
 local mark_u(a: [int], ks: [int]) -> [int] = loop k {
     initial .u = a;
@@ -75,73 +91,37 @@ local mark_u(a: [int], ks: [int]) -> [int] = loop k {
     u' = si(u, ks[k], 1);
 }.u;
 
-local compute_uses(f: IrFunc) -> [int] {
-    u1 = loop i {
-        initial .u = fill_ints(f.ops.len, 0);
-        while i < f.ops.len;
-        (op, a0, a1, a2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
-        t0 = bu(u, if ir_uses_a0(op) then a0 else -1);
-        t1 = bu(bu(t0, if ir_uses_a1(op) then a1 else -1), if ir_uses_a2(op) then a2 else -1);
-        u' = if !ir_uses_call_args(op) { t1 } else {
-            loop k {
-                initial .cu = t1;
-                while k < a2;
-                cu' = bu(cu, gi(f.call_args, a1 + k, -1));
-            }.cu
-        };
-    }.u;
-    loop k {
-        initial .u = u1;
-        while k < f.phi_srcs.len;
-        u' = bu(u, gi(f.phi_srcs, k, -1));
-    }.u
-}
-
-local res_addr(f: IrFunc, idx: int, ext: bool) -> (int, int) {
-    (p, d) = (gi(f.a0, idx, -1), gi(f.imm, idx, 0));
-    if ext && p >= 0 && gi(f.ops, p, -1) == IR[#add] && gi(f.imm, p, -1) == 0 {
-        (a0, a1) = (gi(f.a0, p, -1), gi(f.a1, p, -1));
-        if a1 >= 0 && gi(f.ops, a1, -1) == IR[#const_i64] { (a0, d + gi(f.imm, a1, 0)) } else if a0 >= 0
-            && gi(f.ops, a0, -1) == IR[#const_i64] { (a1, d + gi(f.imm, a0, 0)) } else { (p, d) }
-    } else { (p, d) }
-}
-
-local collect_cands(f: IrFunc, uses: [int], bs: int, be: int, ext: bool) -> [LaneCand] = loop i {
-    initial .out: [LaneCand] = [];
+local collect_cands(f: IrFunc, u: [int], bs: int, be: int, ext: bool) -> [Cand] = loop i {
+    initial .out: [Cand] = [];
     while bs + i < be;
-    idx = bs + i;
-    oi = gi(f.a1, idx, -1);
-    op = gi(f.ops, oi, -1);
-    ok = op == IR[#fadd]
-        || op == IR[#fsub]
-        || op == IR[#fmul]
-        || ext && (op == IR[#fdiv] || op == IR[#fsqrt]);
-    st_ok = gi(f.ops, idx, -1) == IR[#store_f64] && oi >= bs && oi < idx && ok;
-    if st_ok && gi(f.types, oi, -1) == TY[#f64] && gi(uses, oi, 0) == 1 {
-        (db, dd) = res_addr(f, idx, ext);
+    (idx, sop, rv0) = (bs + i, op(f, bs + i), gi(f.a1, bs + i, -1));
+    oi = if sop == IR[#store_f64] { rv0 } else if ext
+        && sop == IR[#store_i64]
+        && rv0 >= bs
+        && rv0 < idx
+        && op(f, rv0) == IR[#f64_to_bits]
+        && gi(u, rv0, 0) == 1 { gi(f.a0, rv0, -1) } else { -1 };
+    o = op(f, oi);
+    ok = o == IR[#fadd] || o == IR[#fsub] || o == IR[#fmul] || ext && (o == IR[#fdiv] || o == IR[#fsqrt]);
+    if oi >= bs && oi < idx && ok && gi(f.types, oi, -1) == TY[#f64] && gi(u, oi, 0) == 1 {
+        (db, dd) = fp_res_addr(f, idx, ext);
         (u0, u1) = (gi(f.a0, oi, -1), gi(f.a1, oi, -1));
-        (l0, l1) = (is_ld(f, u0, bs, oi), ext && is_ld(f, u1, bs, oi));
-        z0 = ext
-            && op == IR[#fsub]
-            && !l0
-            && l1
-            && u0 >= 0
-            && gi(f.ops, u0, -1) == IR[#const_f64]
-            && gi(f.imm, u0, -1) == 0;
-        sw = ext && !l0 && l1 && (op == IR[#fadd] || op == IR[#fmul]);
-        (li, rv, kop) = if op == IR[#fsqrt] { (u0, -1, op) } else if z0 { (u1, -1, IR[#neg]) } else if sw {
-            (u1, u0, op)
-        } else { (u0, u1, op) };
-        if is_ld(f, li, bs, oi) && (is_un(kop) || rv >= 0 && gi(f.types, rv, -1) == TY[#f64]) {
-            rld = !is_un(kop) && is_ld(f, rv, bs, oi);
-            (lb, ld) = res_addr(f, li, ext);
-            (rb, rd) = if rld then res_addr(f, rv, ext) else (-1, 0);
-            out*.push(LaneCand(v: [idx, oi, li, rv, kop, db, dd, lb, ld, rb, rd], rld:));
+        (l0, l1) = (fp_ld_raw(f, u0, bs, oi, ext) >= 0, ext && fp_ld_raw(f, u1, bs, oi, ext) >= 0);
+        z0 = ext && o == IR[#fsub] && !l0 && l1 && op(f, u0) == IR[#const_f64] && gi(f.imm, u0, -1) == 0;
+        sw = ext && !l0 && l1 && (o == IR[#fadd] || o == IR[#fmul]);
+        (li, rv, kop) = if o == IR[#fsqrt] { (u0, -1, o) } else if z0 { (u1, -1, IR[#neg]) } else if sw {
+            (u1, u0, o)
+        } else { (u0, u1, o) };
+        if fp_ld_raw(f, li, bs, oi, ext) >= 0 && (is_un(kop) || rv >= 0 && gi(f.types, rv, -1) == TY[#f64]) {
+            rld = !is_un(kop) && fp_ld_raw(f, rv, bs, oi, ext) >= 0;
+            (lb, ld) = fp_res_addr(f, li, ext);
+            (rb, rd) = if rld then fp_res_addr(f, rv, ext) else (-1, 0);
+            out*.push(Cand(v: [idx, oi, li, rv, kop, db, dd, lb, ld, rb, rd], rld:));
         };
     };
 }.out;
 
-local match_run(cs: [LaneCand], uc: [int], ci: int, w: int, bc: bool) -> [int] {
+local match_run(cs: [Cand], uc: [int], ci: int, w: int, bc: bool) -> [int] {
     (c0, a, un) = (cs[ci], cs[ci].v, is_un(cs[ci].v[4]));
     if !un && !bc && !c0.rld || un && bc { [] } else {
         st = loop s {
@@ -150,107 +130,92 @@ local match_run(cs: [LaneCand], uc: [int], ci: int, w: int, bc: bool) -> [int] {
             while s < w - 1 && ok;
             o = (s + 1) * 8;
             hit = loop j {
-                initial .f = -1;
-                while j < cs.len && f < 0;
+                initial .h = -1;
+                while j < cs.len && h < 0;
                 (ck, b) = (cs[j], cs[j].v);
-                b1 = gi(uc, j, 0) == 0 && b[5] == a[5] && b[4] == a[4] && b[6] == a[6] + o;
-                b2 = b1 && b[7] == a[7] && b[8] == a[8] + o;
+                m1 = gi(uc, j, 0) == 0
+                    && b[5] == a[5]
+                    && b[4] == a[4]
+                    && b[6] == a[6] + o
+                    && b[7] == a[7]
+                    && b[8] == a[8] + o;
                 rok = un || (if bc then b[3] == a[3] else ck.rld && b[9] == a[9] && b[10] == a[10] + o);
-                f' = if b2 && rok then j else f;
-            }.f;
+                h' = if m1 && rok then j else h;
+            }.h;
             (ok', sel') = (hit >= 0, if hit >= 0 then sel.push(hit) else sel);
         };
         if st.ok && st.sel.len == w then st.sel else []
     }
 }
 
-local has_bar(f: IrFunc, lo: int, hi: int, mst: int, ms: [int]) -> bool {
-    um = mark_u(fill_ints(f.ops.len, 0), ms);
-    loop m {
-        initial .bad = false;
-        while lo + m < hi && !bad;
-        cur = lo + m;
-        if gi(um, cur, 0) == 0 {
-            op = gi(f.ops, cur, -1);
-            b0 = op == IR[#store_f64] || op == IR[#store_i64] || op == IR[#wipe];
-            bad' = b0
-                || ir_is_call(op)
-                || ir_is_term(op)
-                || mst >= 0 && cur > mst && (op == IR[#load_f64] || op == IR[#load_i64]);
-        };
-    }.bad
-}
-
-local deps_ok(f: IrFunc, cs: [LaneCand], ui: [int], sel: [int], bc: bool, na: bool, ms: [int]) -> bool {
-    (a0, nb) = (cs[sel[0]].v, !is_un(cs[sel[0]].v[4]) && !bc);
+local try_mk_slp(f: IrFunc, cs: [Cand], ui: [int], b: int, sel: [int], bc: bool, na: bool) -> (
+    SlpBundle,
+    [int],
+)
+    | #none {
+    (a0, w, un) = (cs[sel[0]].v, sel.len, is_un(cs[sel[0]].v[4]));
+    nb = un || bc;
+    sts = for k in 0..<w { cs[sel[k]].v[0] };
+    ops = for k in 0..<w { cs[sel[k]].v[1] };
+    lls = for k in 0..<w { cs[sel[k]].v[2] };
+    rls = if nb then [] else for k in 0..<w { cs[sel[k]].v[3] };
+    ms = sts.concat(ops).concat(lls).concat(rls);
     st = loop i {
-        initial .ok = fits_i32(a0[6]) && fits_i32(a0[8]) && (!nb || fits_i32(a0[10]));
+        initial .ok = fits_i32(a0[6]) && fits_i32(a0[8]) && (nb || fits_i32(a0[10]));
         initial .lo = a0[2];
         initial .hi = a0[0];
         initial .mst = a0[0];
-        while i < sel.len && ok;
+        while i < w && ok;
         a = cs[sel[i]].v;
-        clm = gi(ui, a[0], 0) + gi(ui, a[1], 0) + gi(ui, a[2], 0) != 0 || nb && gi(ui, a[3], 0) != 0;
+        clm = gi(ui, a[0], 0) + gi(ui, a[1], 0) + gi(ui, a[2], 0) != 0 || !nb && gi(ui, a[3], 0) != 0;
         raw = clm
             || loop j {
-                initial .b = false;
-                while j < sel.len && !b;
+                initial .bad = false;
+                while j < w && !bad;
                 c = cs[sel[j]].v;
                 lr = a[0] < c[2] && (if a[5] == c[7] then a[6] < c[8] + 8 && c[8] < a[6] + 8 else !na);
-                rr = nb
+                rr = !nb
                     && a[0] < c[3]
                     && (if a[5] == c[9] then a[6] < c[10] + 8 && c[10] < a[6] + 8 else !na);
-                b' = lr || rr;
-            }.b;
-        l1 = if nb then min(min(lo, a[2]), a[3]) else min(lo, a[2]);
+                bad' = lr || rr;
+            }.bad;
+        l1 = if !nb then min(min(lo, a[2]), a[3]) else min(lo, a[2]);
         (ok', lo', hi', mst') = (!raw, min(l1, a[0]), max(hi, a[0]), min(mst, a[0]));
     };
-    st.ok && !(bc && a0[3] >= st.lo) && !has_bar(f, st.lo, st.hi, st.mst, ms)
-}
-
-local build_bundle(blk: int, cs: [LaneCand], sel: [int], bc: bool) -> (SlpBundle, [int]) {
-    (a0, un) = (cs[sel[0]].v, is_un(cs[sel[0]].v[4]));
-    ls = loop i {
-        initial .sts: [int] = [];
-        initial .ops: [int] = [];
-        initial .lls: [int] = [];
-        initial .rls: [int] = [];
-        while i < sel.len;
-        a = cs[sel[i]].v;
-        (sts', ops', lls') = (sts.push(a[0]), ops.push(a[1]), lls.push(a[2]));
-        rls' = if un || bc then rls else rls.push(a[3]);
-    };
-    nb = un || bc;
-    bd = SlpBundle(
-        block_idx: blk,
-        width: sel.len,
-        ir_op: a0[4],
-        dst_base: a0[5],
-        dst_disp: a0[6],
-        lhs_base: a0[7],
-        lhs_disp: a0[8],
-        rhs_base: if nb then -1 else a0[9],
-        rhs_disp: if nb then 0 else a0[10],
-        rhs_is_broadcast: !un && bc,
-        rhs_scalar_vreg: if !un && bc then a0[3] else -1,
-        store_insts: ls.sts,
-        op_insts: ls.ops,
-        lhs_load_insts: ls.lls,
-        rhs_load_insts: ls.rls,
-    );
-    (bd, ls.sts.concat(ls.ops).concat(ls.lls).concat(ls.rls))
+    if !st.ok || bc && a0[3] >= st.lo || fp_has_bar(f, st.lo, st.hi, st.mst, ms) { #none } else {
+        (
+            SlpBundle(
+                block_idx: b,
+                width: w,
+                ir_op: a0[4],
+                dst_base: a0[5],
+                dst_disp: a0[6],
+                lhs_base: a0[7],
+                lhs_disp: a0[8],
+                rhs_base: if nb then -1 else a0[9],
+                rhs_disp: if nb then 0 else a0[10],
+                rhs_is_broadcast: !un && bc,
+                rhs_scalar_vreg: if !un && bc then a0[3] else -1,
+                store_insts: sts,
+                op_insts: ops,
+                lhs_load_insts: lls,
+                rhs_load_insts: rls,
+            ),
+            ms,
+        )
+    }
 }
 
 local detect_core(f: IrFunc, na: bool, ext: bool) -> [SlpBundle] = if f.cryptosafe || f.num_blocks <= 0 {
     []
 } else {
-    (uses, ws) = (compute_uses(f), [SLP_WIDTH_4, SLP_WIDTH_2]);
+    (uses, ws) = (fp_compute_use_counts(f), [SLP_WIDTH_4, SLP_WIDTH_2]);
     loop b {
         initial .out: [SlpBundle] = [];
         while b < f.num_blocks;
         bs = gi(f.block_start, b, 0);
         cs = collect_cands(f, uses, bs, bs + gi(f.block_len, b, 0), ext);
-        if cs.len >= SLP_WIDTH_2 {
+        if cs.len >= 2 {
             out' = loop wi {
                 initial .uc = fill_ints(cs.len, 0);
                 initial .ui = fill_ints(f.ops.len, 0);
@@ -269,9 +234,11 @@ local detect_core(f: IrFunc, na: bool, ext: bool) -> [SlpBundle] = if f.cryptosa
                             true,
                         );
                         if sel.len == w {
-                            (bd, ms) = build_bundle(b, cs, sel, bc);
-                            if deps_ok(f, cs, u, sel, bc, na, ms) {
-                                (c', u', r') = (mark_u(c, sel), mark_u(u, ms), r.push(bd));
+                            match try_mk_slp(f, cs, u, b, sel, bc, na) {
+                                #none -> {},
+                                (bd, ms) -> {
+                                    (c', u', r') = (mark_u(c, sel), mark_u(u, ms), r.push(bd));
+                                },
                             };
                         };
                     };
@@ -282,69 +249,16 @@ local detect_core(f: IrFunc, na: bool, ext: bool) -> [SlpBundle] = if f.cryptosa
     }.out
 };
 
-/// Detects fail-closed conservative 4-wide/2-wide `f64` SLP bundles (rejects cross-base store-before-load).
 detect_slp_f64_bundles(fn: IrFunc) -> [SlpBundle] = detect_core(fn, false, false);
 
-/// Detects 4-wide/2-wide `f64` SLP bundles when distinct pointer bases are proven non-aliasing.
 detect_slp_f64_bundles_disjoint(fn: IrFunc) -> [SlpBundle] = detect_core(fn, true, false);
 
-/// Extended 4-wide/2-wide `f64` SLP detector (`fdiv`/`fsqrt`/`neg`/commutative broadcast/`add(base,imm)`).
 detect_slp_f64_bundles_ext(fn: IrFunc, no_alias: bool) -> [SlpBundle] = detect_core(fn, no_alias, true);
 
-local try_dot4(f: IrFunc, uses: [int], ui: [int], blk: int, bs: int, s4: int) -> SlpDot4Bundle | #none {
-    ch = loop s {
-        initial .cur = s4;
-        initial .ok = true;
-        initial .ad = [-1, 0, -1, 0];
-        initial .lo = s4;
-        initial .ms: [int] = [];
-        while s < 4 && ok;
-        a0k = (s == 0 || gi(uses, cur, 0) == 1) && cur >= bs && gi(ui, cur, 0) == 0;
-        a_ok = a0k && gi(f.ops, cur, -1) == IR[#fadd] && gi(f.types, cur, -1) == TY[#f64];
-        (a0, a1) = if a_ok then (gi(f.a0, cur, -1), gi(f.a1, cur, -1)) else (-1, -1);
-        m0 = a_ok && a0 >= bs && a0 < cur && gi(f.ops, a0, -1) == IR[#fmul] && gi(uses, a0, 0) == 1;
-        m1 = a_ok && a1 >= bs && a1 < cur && gi(f.ops, a1, -1) == IR[#fmul] && gi(uses, a1, 0) == 1;
-        (pv, mi) = if m1 then (a0, a1) else if m0 then (a1, a0) else (-1, -1);
-        (l0, l1) = if mi >= 0 then (gi(f.a0, mi, -1), gi(f.a1, mi, -1)) else (-1, -1);
-        if mi < 0 || pv < 0 || gi(ui, mi, 0) != 0 || !is_ld(f, l0, bs, mi) || !is_ld(f, l1, bs, mi) {
-            ok' = false;
-        } else {
-            (ab, ad0) = res_addr(f, l0, true);
-            (bb, bd0) = res_addr(f, l1, true);
-            o = s * 8;
-            hit = s == 0
-                || ab == ad[0] && ad0 == ad[1] - o && bb == ad[2] && bd0 == ad[3] - o
-                || bb == ad[0] && bd0 == ad[1] - o && ab == ad[2] && ad0 == ad[3] - o;
-            if !hit {
-                ok' = false;
-            } else {
-                ad' = if s == 0 then [ab, ad0, bb, bd0] else ad;
-                (cur', lo', ms') = (pv, min(lo, min(l0, l1)), ms.push(cur).push(mi).push(l0).push(l1));
-            };
-        };
-    };
-    (ld0, rd0) = (ch.ad[1] - 24, ch.ad[3] - 24);
-    if !ch.ok || !fits_i32(ld0) || !fits_i32(rd0) || has_bar(f, ch.lo, s4, -1, ch.ms) { #none } else {
-        SlpDot4Bundle(
-            block_idx: blk,
-            init_acc_vreg: ch.cur,
-            final_acc_vreg: s4,
-            lhs_base: ch.ad[0],
-            lhs_disp: ld0,
-            rhs_base: ch.ad[2],
-            rhs_disp: rd0,
-            same_addr: ch.ad[0] == ch.ad[2] && ld0 == rd0,
-            insts: ch.ms,
-        )
-    }
-}
-
-/// Detects contiguous 4-lane left-associated `f64` dot-product partial sums (`(((s+p0)+p1)+p2)+p3`), never
-/// reordering additions or contracting `IR[#fma]` and rejecting multi-use intermediates or barriers.
 detect_slp_f64_dot4_bundles(fn: IrFunc) -> [SlpDot4Bundle] = if fn.cryptosafe || fn.num_blocks <= 0 {
     []
 } else {
-    uses = compute_uses(fn);
+    uses = fp_compute_use_counts(fn);
     loop b {
         initial .out: [SlpDot4Bundle] = [];
         initial .ui = fill_ints(fn.ops.len, 0);
@@ -354,28 +268,103 @@ detect_slp_f64_dot4_bundles(fn: IrFunc) -> [SlpDot4Bundle] = if fn.cryptosafe ||
             initial .o = out;
             initial .u = ui;
             while k < bl;
-            match try_dot4(fn, uses, u, b, bs, bs + k) {
-                #none -> {},
-                bd -> {
-                    (u', o') = (mark_u(u, bd.insts), o.push(bd));
-                },
+            s4 = bs + k;
+            ch = loop s {
+                initial .cur = s4;
+                initial .ok = true;
+                initial .ad = [-1, 0, -1, 0];
+                initial .lo = s4;
+                initial .ms: [int] = [];
+                while s < 4 && ok;
+                aok = (s == 0 || gi(uses, cur, 0) == 1)
+                    && cur >= bs
+                    && gi(u, cur, 0) == 0
+                    && op(fn, cur) == IR[#fadd]
+                    && gi(fn.types, cur, -1) == TY[#f64];
+                (a0, a1) = if aok then (gi(fn.a0, cur, -1), gi(fn.a1, cur, -1)) else (-1, -1);
+                m0 = aok && a0 >= bs && a0 < cur && op(fn, a0) == IR[#fmul] && gi(uses, a0, 0) == 1;
+                m1 = aok && a1 >= bs && a1 < cur && op(fn, a1) == IR[#fmul] && gi(uses, a1, 0) == 1;
+                (pv, mi) = if m1 then (a0, a1) else if m0 then (a1, a0) else (-1, -1);
+                (l0, l1) = if mi >= 0 then (gi(fn.a0, mi, -1), gi(fn.a1, mi, -1)) else (-1, -1);
+                if mi < 0
+                    || pv < 0
+                    || gi(u, mi, 0) != 0
+                    || fp_ld_raw(fn, l0, bs, mi, false) < 0
+                    || fp_ld_raw(fn, l1, bs, mi, false) < 0 {
+                    ok' = false;
+                } else {
+                    (ab, ad0) = fp_res_addr(fn, l0, true);
+                    (bb, bd0) = fp_res_addr(fn, l1, true);
+                    off = s * 8;
+                    hit = s == 0
+                        || ab == ad[0] && ad0 == ad[1] - off && bb == ad[2] && bd0 == ad[3] - off
+                        || bb == ad[0] && bd0 == ad[1] - off && ab == ad[2] && ad0 == ad[3] - off;
+                    ok' = hit;
+                    if hit {
+                        (ad', cur', lo', ms') = (
+                            if s == 0 then [ab, ad0, bb, bd0] else ad,
+                            pv,
+                            min(lo, min(l0, l1)),
+                            ms.push(cur).push(mi).push(l0).push(l1),
+                        );
+                    };
+                };
+            };
+            (ld0, rd0) = (ch.ad[1] - 24, ch.ad[3] - 24);
+            if ch.ok && fits_i32(ld0) && fits_i32(rd0) && !fp_has_bar(fn, ch.lo, s4, -1, ch.ms) {
+                bd = SlpDot4Bundle(
+                    block_idx: b,
+                    init_acc_vreg: ch.cur,
+                    final_acc_vreg: s4,
+                    lhs_base: ch.ad[0],
+                    lhs_disp: ld0,
+                    rhs_base: ch.ad[2],
+                    rhs_disp: rd0,
+                    same_addr: ch.ad[0] == ch.ad[2] && ld0 == rd0,
+                    insts: ch.ms,
+                );
+                (u', o') = (mark_u(u, ch.ms), o.push(bd));
             };
         };
         (out', ui') = (st.o, st.u);
     }.out
 };
 
+/// Detects 4-lane independent-accumulator outer-product bundles (`acc_j' = acc_j (+|-) s_or_a[j] * B[j]`),
+/// proving all 4 accumulators are strictly independent (zero horizontal reassociation) and barrier-free.
+detect_slp_f64_outer4_bundles(fn: IrFunc) -> [SlpOuter4Bundle] {
+    rows = fp_scan_outer4_rows(fn);
+    for i in 0..<rows.len {
+        r = rows[i];
+        SlpOuter4Bundle(
+            block_idx: r[0],
+            ir_op: r[1],
+            is_broadcast: r[2] != 0,
+            scalar_vreg: r[3],
+            lhs_base: r[4],
+            lhs_disp: r[5],
+            rhs_base: r[6],
+            rhs_disp: r[7],
+            acc_in: [r[8], r[9], r[10], r[11]],
+            acc_out: [r[12], r[13], r[14], r[15]],
+            insts: for k in 16..<r.len { r[k] },
+        )
+    }
+}
+
 slp_f64_plan_stats(bs: [SlpBundle]) -> SlpPlanStats {
     s = loop i {
         initial .c = [0, 0, 0, 0, 0];
         while i < bs.len;
         (b, w) = (bs[i], bs[i].width);
-        (w4, w2, mf) = (
-            if w == 4 then 1 else 0,
-            if w == 2 then 1 else 0,
-            if b.rhs_is_broadcast || is_un(b.ir_op) then 2 else 3,
-        );
-        c' = [c[0] + w4, c[1] + w2, c[2] + w, c[3] + mf * (w - 1), c[4] + w - 1];
+        mf = if b.rhs_is_broadcast || is_un(b.ir_op) then 2 else 3;
+        c' = [
+            c[0] + (if w == 4 then 1 else 0),
+            c[1] + (if w == 2 then 1 else 0),
+            c[2] + w,
+            c[3] + mf * (w - 1),
+            c[4] + w - 1,
+        ];
     }.c;
     SlpPlanStats(
         bundles_4wide: s[0],
@@ -386,26 +375,7 @@ slp_f64_plan_stats(bs: [SlpBundle]) -> SlpPlanStats {
     )
 }
 
-local vx(b: [int], r: int, v: int, m: int, pp: int) -> [int] {
-    (ri, bi) = (1 - r div REGBITS[#hi_step], 1 - m div REGBITS[#hi_step]);
-    vi = REGBITS[#reg4_mask] - bitAnd(v, REGBITS[#reg4_mask]);
-    p2 = vi * MODRM[#reg_step] + pp;
-    if bi == 1 { b.push(VEX[#vex2]).push(ri * VEX[#bit7] + p2) } else {
-        b.push(VEX[#vex3]).push(ri * VEX[#bit7] + VEX[#bit6] + bi * VEX[#bit5] + VEX[#map_0f]).push(p2)
-    }
-}
-
-local v2m(b: [int], r: int, p: int, d: int, o: int) -> [int] {
-    emit_modrm_mem(vx(b, r, 0, p, 1).push(o), r, p, d)
-}
-
-local v2r(b: [int], r: int, v: int, m: int, p: int, o: int) -> [int] {
-    vx(b, r, v, m, p).push(o).push(calc_modrm_rr(r, m))
-}
-
 local vld(r: int, p: int, d: int) -> Avx2Inst = mk_avx2_mem(AVX2_OP[#vmovupd_load], r, p, d);
-
-local vst(r: int, p: int, d: int) -> Avx2Inst = mk_avx2_mem(AVX2_OP[#vmovupd_store], r, p, d);
 
 local v3(o: int, d: int, s1: int, s2: int) -> Avx2Inst = mk_avx2_rrr(o, d, s1, s2);
 
@@ -416,79 +386,101 @@ local enc_avx2(seq: [Avx2Inst], hf: int, cs: bool, vz: bool) -> [int] | Avx2EncE
         initial .buf: [int] = [];
         initial .err: #ok | Avx2EncErr = #ok;
         while i < s1.len && err is #ok;
-        r = avx2_encode_checked(buf, s1[i], ehf, cs);
-        (err', buf') = match r { (e is Avx2EncErr) -> (e, buf), nb -> (err, nb) };
+        (err', buf') = match avx2_encode_checked(buf, s1[i], ehf, cs) {
+            (e is Avx2EncErr) -> (e, buf),
+            nb -> (err, nb),
+        };
     };
     match st.err { #ok -> st.buf, (e is Avx2EncErr) -> e }
 }
 
-local emit_4w(b: SlpBundle, dr: int, lr: int, rr: int, hf: int, cs: bool, vz: bool) -> [int] | Avx2EncErr {
-    (op, ld0, st0) = (b.ir_op, vld(0, lr, b.lhs_disp), vst(0, dr, b.dst_disp));
-    vop = if op == IR[#fadd] { AVX2_OP[#vaddpd] } else if op == IR[#fsub] { AVX2_OP[#vsubpd] } else if op
-        == IR[#fmul] { AVX2_OP[#vmulpd] } else if op == IR[#fdiv] { AVX2_OP[#vdivpd] } else { -1 };
-    seq: [Avx2Inst] = if op == IR[#fsqrt] { [ld0, mk_avx2_rr(AVX2_OP[#vsqrtpd], 0, 0), st0] } else if op
-        == IR[#neg] {
-        [vld(1, lr, b.lhs_disp), v3(AVX2_OP[#vpxor], 0, 0, 0), v3(AVX2_OP[#vsubpd], 0, 0, 1), st0]
-    } else if vop < 0 { [] } else {
-        rd = b.rhs_disp;
-        ri = if b.rhs_is_broadcast then mk_avx2_rr(AVX2_OP[#vbroadcastsd_rr], 1, 1) else vld(1, rr, rd);
-        [ld0, ri, v3(vop, 0, 0, 1), st0]
-    };
-    if seq.len == 0 then #invalidInst else enc_avx2(seq, hf, cs, vz)
-}
-
-local emit_2w(b: SlpBundle, dr: int, lr: int, rr: int, hf: int) -> [int] | Avx2EncErr {
-    ehf = if isa_has_features(hf, FEAT[#avx2]) then bitOr(hf, FEAT[#avx]) else hf;
-    op = b.ir_op;
-    opc = if op == IR[#fadd] { 88 } else if op == IR[#fsub] { 92 } else if op == IR[#fmul] { 89 } else if op
-        == IR[#fdiv] { 94 } else { -1 };
-    if !isa_has_features(ehf, FEAT[#avx]) { #unsupportedFeature } else if op == IR[#fsqrt] {
-        v2m(v2r(v2m([], 0, lr, b.lhs_disp, 16), 0, 0, 0, 1, 81), 0, dr, b.dst_disp, 17)
-    } else if op == IR[#neg] {
-        v2m(v2r(v2r(v2m([], 1, lr, b.lhs_disp, 16), 0, 0, 0, 1, 87), 0, 0, 1, 1, 92), 0, dr, b.dst_disp, 17)
-    } else if opc < 0 { #invalidInst } else {
-        b0 = v2m([], 0, lr, b.lhs_disp, 16);
-        b1 = if b.rhs_is_broadcast then v2r(b0, 1, 0, 1, 3, 18) else v2m(b0, 1, rr, b.rhs_disp, 16);
-        v2m(v2r(b1, 0, 0, 1, 1, opc), 0, dr, b.dst_disp, 17)
-    }
-}
-
-/// Emits canonical AVX/AVX2 bytes for one 2-wide/4-wide [b], gated fail-closed on ISA & `@cryptosafe`.
 emit_slp_f64_bundle_bytes(b: SlpBundle, dr: int, lr: int, rr: int, hf: int, cs: bool, vz: bool) -> [int]
     | Avx2EncErr {
     nr = b.rhs_is_broadcast || is_un(b.ir_op);
-    bad = !reg_ok(dr) || !reg_ok(lr) || !fits_i32(b.dst_disp) || !fits_i32(b.lhs_disp);
-    badr = !nr && (!reg_ok(rr) || !fits_i32(b.rhs_disp));
-    if cs { #cryptosafeViolation } else if bad || badr { #invalidInst } else if b.width == SLP_WIDTH_4 {
-        emit_4w(b, dr, lr, rr, hf, cs, vz)
-    } else if b.width == SLP_WIDTH_2 { emit_2w(b, dr, lr, rr, hf) } else { #invalidInst }
+    bad = !reg_ok(dr)
+        || !reg_ok(lr)
+        || !fits_i32(b.dst_disp)
+        || !fits_i32(b.lhs_disp)
+        || !nr && (!reg_ok(rr) || !fits_i32(b.rhs_disp));
+    o = b.ir_op;
+    if cs { #cryptosafeViolation } else if bad { #invalidInst } else if b.width == 4 {
+        (ld0, st0) = (vld(0, lr, b.lhs_disp), mk_avx2_mem(AVX2_OP[#vmovupd_store], 0, dr, b.dst_disp));
+        vop = if o == IR[#fadd] { AVX2_OP[#vaddpd] } else if o == IR[#fsub] { AVX2_OP[#vsubpd] } else if o
+            == IR[#fmul] { AVX2_OP[#vmulpd] } else if o == IR[#fdiv] { AVX2_OP[#vdivpd] } else { -1 };
+        seq: [Avx2Inst] = if o == IR[#fsqrt] { [ld0, mk_avx2_rr(AVX2_OP[#vsqrtpd], 0, 0), st0] } else if o
+            == IR[#neg] {
+            [vld(1, lr, b.lhs_disp), v3(AVX2_OP[#vpxor], 0, 0, 0), v3(AVX2_OP[#vsubpd], 0, 0, 1), st0]
+        } else if vop < 0 { [] } else {
+            ri = if b.rhs_is_broadcast then mk_avx2_rr(AVX2_OP[#vbroadcastsd_rr], 1, 1) else vld(
+                1,
+                rr,
+                b.rhs_disp,
+            );
+            [ld0, ri, v3(vop, 0, 0, 1), st0]
+        };
+        if seq.len == 0 then #invalidInst else enc_avx2(seq, hf, cs, vz)
+    } else if b.width == 2 {
+        match x64_emit_vex128_f64_slp2(
+            o,
+            dr,
+            lr,
+            rr,
+            b.dst_disp,
+            b.lhs_disp,
+            b.rhs_disp,
+            b.rhs_is_broadcast,
+            hf,
+        ) {
+            #invalidInst -> #invalidInst,
+            #unsupportedFeature -> #unsupportedFeature,
+            bs -> bs,
+        }
+    } else { #invalidInst }
 }
 
-local DOT4_LO = [197, 251, 88, 193, 197, 241, 21, 209, 197, 251, 88, 194, 196, 227, 125, 25, 201, 1];
-
-local DOT4_HI = [197, 251, 88, 193, 197, 241, 21, 209, 197, 251, 88, 194];
-
-/// Emits 4-wide AVX2 bytes for one [SlpDot4Bundle] (`xmm0`/`ymm0` acc): strict lane-exact `vmulpd` + `vaddsd`
-/// by default (`ap = false`), or `vfmadd231pd` only when `ap`.
 emit_slp_f64_dot4_bytes(b: SlpDot4Bundle, lr: int, rr: int, hf: int, cs: bool, ap: bool, vz: bool) -> [int]
     | Avx2EncErr {
     sa = b.same_addr;
-    bad = !reg_ok(lr) || !sa && !reg_ok(rr) || !fits_i32(b.lhs_disp) || !fits_i32(b.rhs_disp);
-    if cs { #cryptosafeViolation } else if bad { #invalidInst } else if ap
-        && !isa_has_features(hf, AVX2_FMA_MASK) { #unsupportedFeature } else {
+    if cs { #cryptosafeViolation } else if !reg_ok(lr)
+        || !sa && !reg_ok(rr)
+        || !fits_i32(b.lhs_disp)
+        || !fits_i32(b.rhs_disp) { #invalidInst } else if ap && !isa_has_features(hf, AVX2_FMA_MASK) {
+        #unsupportedFeature
+    } else {
         ld = if sa then [vld(1, lr, b.lhs_disp)] else [vld(1, lr, b.lhs_disp), vld(2, rr, b.rhs_disp)];
-        op = if ap then v3(AVX2_OP[#vfmadd231pd], 0, 1, if sa then 1 else 2) else v3(
-            AVX2_OP[#vmulpd],
-            1,
+        aop = v3(
+            if ap then AVX2_OP[#vfmadd231pd] else AVX2_OP[#vmulpd],
+            if ap then 0 else 1,
             1,
             if sa then 1 else 2,
         );
-        match enc_avx2(ld.push(op), hf, cs, ap && vz) {
+        match enc_avx2(ld.push(aop), hf, cs, ap && vz) {
             (e is Avx2EncErr) -> e,
-            b0 -> if ap { b0 } else {
-                b1 = append_ints(append_ints(b0, DOT4_LO), DOT4_HI);
-                if vz then append_ints(b1, [197, 248, 119]) else b1
-            },
+            b0 -> if ap then b0 else x64_append_dot4_strict_hred(b0, vz),
         }
     }
 }
+
+/// Emits 4-wide AVX2 bytes for [SlpOuter4Bundle] (`ymm0` = 4 independent accumulators): strict `vmulpd [mem]`
+/// + `vaddpd`/`vsubpd` by default (`ap=false`), or `vfmadd231pd` only when `ap && b.ir_op == IR[#fadd]`.
+emit_slp_f64_outer4_bytes(
+    b: SlpOuter4Bundle,
+    lr: int,
+    rr: int,
+    hf: int,
+    cs: bool,
+    ap: bool,
+    vz: bool,
+) -> [int] | Avx2EncErr = if cs { #cryptosafeViolation } else if !reg_ok(rr)
+    || !fits_i32(b.rhs_disp)
+    || !b.is_broadcast && (!reg_ok(lr) || !fits_i32(b.lhs_disp)) { #invalidInst } else if ap
+    && !isa_has_features(hf, AVX2_FMA_MASK) { #unsupportedFeature } else {
+    i0 = if b.is_broadcast then mk_avx2_rr(AVX2_OP[#vbroadcastsd_rr], 1, 1) else vld(1, lr, b.lhs_disp);
+    seq = if ap && b.ir_op == IR[#fadd] {
+        [i0, vld(2, rr, b.rhs_disp), v3(AVX2_OP[#vfmadd231pd], 0, 1, 2)]
+    } else {
+        aop = if b.ir_op == IR[#fsub] then AVX2_OP[#vsubpd] else AVX2_OP[#vaddpd];
+        [i0, mk_avx2_rrm(AVX2_OP[#vmulpd_mem], 1, 1, rr, b.rhs_disp), v3(aop, 0, 0, 1)]
+    };
+    enc_avx2(seq, hf, cs, vz)
+};
