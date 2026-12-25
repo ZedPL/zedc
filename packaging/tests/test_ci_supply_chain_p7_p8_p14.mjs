@@ -562,7 +562,7 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
         '  if [ "${1:-}" = "--target" ]; then shift 2; fi',
         '  src="$1"; out="$2"',
         '  if [[ "$src" == *boot_main.zed ]]; then',
-        `    cp "${path.join(fakeRepo, "zed/selfhost/zedc/version_info.zed")}" "${observedFile}"`,
+        '    cp "$(dirname "$src")/../zedc/version_info.zed" "' + observedFile + '"',
         '    if [ "${MOCK_BOOT_FAIL:-0}" = "1" ]; then exit 42; fi',
         "  fi",
         '  c_tmp="$(mktemp --suffix=.c)"',
@@ -628,6 +628,290 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
   // Real repo version_info.zed was never touched
   assert.equal(await fsp.readFile(realVersionInfoPath, "utf8"), realVersionInfoBefore);
   console.log("PASS: R5 shell syntax, resolve-tag, sync-version, and build-native injection/restore");
+}
+
+// ============================================================================
+// 6. P16: wasi_main.zed imports ZED_TOOL_VERSION, build-wasi verifies tag
+//    version, signal traps exit 130/143 on INT/TERM, build-native never
+//    mutates tracked version_info.zed, flake.nix == version_info.zed sync
+//    check, and sync_omarchy_repo.sh uses http.extraHeader (no token in URL)
+// ============================================================================
+{
+  // 6a. wasi_main.zed must import ZED_TOOL_VERSION from zedc.version_info (no hardcoded 0.9.0)
+  const wasiMainPath = path.join(repoRoot, "zed/selfhost/stage1_driver/wasi_main.zed");
+  const wasiMainSrc = await fsp.readFile(wasiMainPath, "utf8");
+  assert.ok(
+    wasiMainSrc.includes("import zedc.version_info.{ZED_TOOL_VERSION};"),
+    "P16: wasi_main.zed must import ZED_TOOL_VERSION from zedc.version_info",
+  );
+  assert.ok(
+    !wasiMainSrc.includes("0.9.0"),
+    "P16: wasi_main.zed must not hardcode version 0.9.0",
+  );
+
+  // 6b. build_pure_zed_release.sh build-wasi syncs version into staged workspace and checks tag version
+  const buildScript = path.join(repoRoot, "scripts/build_pure_zed_release.sh");
+  const buildSrc = await fsp.readFile(buildScript, "utf8");
+  assert.ok(
+    buildSrc.includes("zedc/version_info.zed") && buildSrc.includes('zed-wasi ${expected_ver}'),
+    "P16: build-wasi must sync zedc/version_info.zed into WASI workspace and verify printed version matches --tag",
+  );
+
+  // 6c. Signal traps: ZERO `trap ... EXIT INT TERM` in build_pure_zed_release.sh,
+  //     packaging/install.sh, docs/site/install.sh, and sync_omarchy_repo.sh!
+  for (const rel of [
+    "scripts/build_pure_zed_release.sh",
+    "packaging/install.sh",
+    "docs/site/install.sh",
+    "packaging/omarchy/sync_omarchy_repo.sh",
+  ]) {
+    const txt = await fsp.readFile(path.join(repoRoot, rel), "utf8");
+    assert.ok(
+      !/trap\s+[^\n]*EXIT\s+INT\s+TERM/.test(txt),
+      `P16: ${rel} must not use broken 'trap ... EXIT INT TERM' pattern`,
+    );
+    assert.ok(
+      txt.includes("trap 'exit 130' INT") && txt.includes("trap 'exit 143' TERM"),
+      `P16: ${rel} must trap INT -> exit 130 and TERM -> exit 143`,
+    );
+  }
+
+  // Empirical SIGTERM test on build_pure_zed_release.sh: receiving SIGTERM mid-build
+  // MUST terminate with exit 143, run EXIT cleanup, and NEVER continue to later stages!
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "zed-p16-"));
+  try {
+    const fakeRepo = path.join(tmpDir, "fake_repo");
+    await fsp.mkdir(path.join(fakeRepo, "scripts"), { recursive: true });
+    await fsp.mkdir(path.join(fakeRepo, "zed/selfhost/zedc"), { recursive: true });
+    await fsp.mkdir(path.join(fakeRepo, "zed/selfhost/zedc_full"), { recursive: true });
+    await fsp.mkdir(path.join(fakeRepo, "zed/selfhost/stage1_driver"), { recursive: true });
+    await fsp.copyFile(buildScript, path.join(fakeRepo, "scripts/build_pure_zed_release.sh"));
+    await fsp.chmod(path.join(fakeRepo, "scripts/build_pure_zed_release.sh"), 0o755);
+    await fsp.writeFile(path.join(fakeRepo, "LICENSE"), "MIT\n");
+    await fsp.writeFile(path.join(fakeRepo, "README.md"), "# mock\n");
+    const origVerInfo = await fsp.readFile(path.join(repoRoot, "zed/selfhost/zedc/version_info.zed"), "utf8");
+    await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/zedc/version_info.zed"), origVerInfo, "utf8");
+    await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/zedc_full/boot_main.zed"), "main() -> int = 0;\n");
+    await fsp.writeFile(
+      path.join(fakeRepo, "zed/selfhost/stage1_driver/rt_shim.c"),
+      "void s1_init_argv(int argc, char **argv) { (void)argc; (void)argv; }\n",
+    );
+    await fsp.writeFile(
+      path.join(fakeRepo, "zed/selfhost/zedc_full/mcp_tty_bridge.c"),
+      "int mcp_tty_stub(void) { return 0; }\n",
+    );
+
+    const trackedObserved = path.join(tmpDir, "tracked_during_emit.zed");
+    const stagedObserved = path.join(tmpDir, "staged_during_emit.zed");
+    const stage3RanMarker = path.join(tmpDir, "stage3_ran");
+    const mockBoot = path.join(tmpDir, "mock_boot_sigterm");
+    await fsp.writeFile(
+      mockBoot,
+      [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        'if [ "${1:-}" = "emit-obj" ]; then',
+        "  shift",
+        '  if [ "${1:-}" = "--target" ]; then shift 2; fi',
+        '  src="$1"; out="$2"',
+        '  if [[ "$src" == *boot_main.zed ]]; then',
+        `    cp "${path.join(fakeRepo, "zed/selfhost/zedc/version_info.zed")}" "${trackedObserved}"`,
+        '    staged_ver="$(dirname "$src")/../zedc/version_info.zed"',
+        `    cp "$staged_ver" "${stagedObserved}"`,
+        '    if [ "${MOCK_SEND_SIGTERM:-0}" = "1" ]; then',
+        "      kill -TERM $PPID",
+        "    fi",
+        "  fi",
+        '  c_tmp="$(mktemp --suffix=.c)"',
+        '  printf "#include <stdint.h>\\nint64_t zed_main(int64_t m) { (void)m; return 0; }\\n" > "$c_tmp"',
+        '  cc -c "$c_tmp" -o "$out"',
+        '  rm -f "$c_tmp"',
+        "  exit 0",
+        "fi",
+        'echo "mock-boot 0.9.0"',
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    const mockCc = path.join(tmpDir, "mock_cc");
+    await fsp.writeFile(
+      mockCc,
+      [
+        "#!/usr/bin/env bash",
+        'for a in "$@"; do',
+        '  if [[ "$a" == *s2_zedc* ]]; then',
+        `    touch "${stage3RanMarker}"`,
+        "  fi",
+        "done",
+        'exec cc "$@"',
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    // P16.2: SIGTERM during emit-obj MUST stop immediately with exit 143 (NOT continue to link s2_zedc!)
+    const rTerm = await runCmd(
+      "bash",
+      [
+        path.join(fakeRepo, "scripts/build_pure_zed_release.sh"),
+        "build-native",
+        "--target", "x86_64-linux",
+        "--tag", "v0.9.2",
+        "--bootstrap-bin", mockBoot,
+        "--cc", mockCc,
+        "--out-dir", path.join(tmpDir, "out_term"),
+        "--stage-dir", path.join(tmpDir, "stage_term"),
+      ],
+      { env: { ...process.env, MOCK_SEND_SIGTERM: "1" } },
+    );
+    assert.equal(rTerm.status, 143, `P16: SIGTERM must exit 143, got status=${rTerm.status} sig=${rTerm.signal} stderr=${rTerm.stderr}`);
+    await assert.rejects(
+      () => fsp.access(stage3RanMarker),
+      "P16: build_pure_zed_release.sh must NOT continue executing link/stage after SIGTERM",
+    );
+
+    // P16.3: Tracked version_info.zed must NEVER be mutated even while emit-obj is running!
+    assert.equal(
+      await fsp.readFile(trackedObserved, "utf8"),
+      origVerInfo,
+      "P16: tracked zed/selfhost/zedc/version_info.zed must NOT be mutated during build-native",
+    );
+    assert.ok(
+      (await fsp.readFile(stagedObserved, "utf8")).includes('ZED_TOOL_VERSION: Utf8String = "0.9.2";'),
+      "P16: staged copy of version_info.zed must contain injected tag version 0.9.2",
+    );
+
+    // P16.2b: Empirical SIGTERM test on packaging/install.sh
+    const installDir = path.join(tmpDir, "inst_term_bin");
+    const rInstTerm = await withServer((req, res) => {
+      // Hold connection briefly while client receives SIGTERM
+      setTimeout(() => {
+        if (!res.writableEnded) {
+          res.writeHead(200);
+          res.end("slow");
+        }
+      }, 400);
+    }, async (baseUrl) => {
+      const child = spawn("sh", [path.join(repoRoot, "packaging/install.sh")], {
+        env: {
+          ...process.env,
+          ZED_VERSION: "v0.9.1",
+          ZED_INSTALL_DIR: installDir,
+          ZED_DOWNLOAD_BASE_URL: baseUrl,
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      await new Promise((r) => setTimeout(r, 80));
+      child.kill("SIGTERM");
+      return new Promise((resolve, reject) => {
+        child.on("error", reject);
+        child.on("close", (status, signal) => resolve({ status, signal }));
+      });
+    });
+    assert.ok(
+      rInstTerm.status === 143 || rInstTerm.signal === "SIGTERM",
+      `P16: install.sh must terminate cleanly on SIGTERM (exit 143 or SIGTERM), got ${JSON.stringify(rInstTerm)}`,
+    );
+
+    // P16.4: check-version-sync passes on repo and fails closed on mismatch
+    const rSyncOk = await runCmd("bash", [buildScript, "check-version-sync"]);
+    assert.equal(rSyncOk.status, 0, `P16: check-version-sync failed on real repo: ${rSyncOk.stderr}`);
+
+    const badFlake = path.join(tmpDir, "flake_mismatch.nix");
+    await fsp.writeFile(badFlake, '{\n  version = "9.9.9";\n}\n', "utf8");
+    const rSyncBad = await runCmd("bash", [
+      buildScript,
+      "check-version-sync",
+      "--flake", badFlake,
+      "--version-file", path.join(repoRoot, "zed/selfhost/zedc/version_info.zed"),
+    ]);
+    assert.notEqual(rSyncBad.status, 0, "P16: check-version-sync must fail when flake.nix and version_info.zed disagree");
+    assert.ok(
+      rawWorkflows.get("ci.yml").includes("scripts/build_pure_zed_release.sh check-version-sync"),
+      "P16: ci.yml must run check-version-sync",
+    );
+
+    // P16.5: sync_omarchy_repo.sh must pass BOT_TOKEN via http.extraHeader, never in clone URL or .git/config
+    const omarchySyncPath = path.join(repoRoot, "packaging/omarchy/sync_omarchy_repo.sh");
+    const omarchySyncSrc = await fsp.readFile(omarchySyncPath, "utf8");
+    assert.ok(
+      !/x-access-token:\$\{?BOT_TOKEN\}?@/.test(omarchySyncSrc),
+      "P16: sync_omarchy_repo.sh must not embed BOT_TOKEN in git clone URL",
+    );
+    assert.ok(
+      omarchySyncSrc.includes("extraHeader") && omarchySyncSrc.includes("Authorization: Basic"),
+      "P16: sync_omarchy_repo.sh must pass Authorization: Basic via git http.extraHeader",
+    );
+
+    const mockBin = path.join(tmpDir, "mock_git_bin");
+    await fsp.mkdir(mockBin, { recursive: true });
+    const gitLog = path.join(tmpDir, "git_calls.log");
+    const gitConfigSnap = path.join(tmpDir, "git_config_snap.txt");
+    await fsp.writeFile(
+      path.join(mockBin, "git"),
+      [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        `printf '%s\\n' "$*" >> "${gitLog}"`,
+        'args=("$@")',
+        'for ((i=0; i<${#args[@]}; i++)); do',
+        '  if [ "${args[$i]}" = "clone" ]; then',
+        '    url="${args[$((i+1))]}"',
+        '    dest="${args[$((i+2))]}"',
+        '    mkdir -p "$dest/.git"',
+        '    printf "[remote \\"origin\\"]\\n\\turl = %s\\n" "$url" > "$dest/.git/config"',
+        `    cp "$dest/.git/config" "${gitConfigSnap}"`,
+        "    exit 0",
+        "  fi",
+        '  if [ "${args[$i]}" = "diff" ]; then',
+        "    exit 1",
+        "  fi",
+        "done",
+        "exit 0",
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    const mockArchDir = path.join(tmpDir, "omarchy_arch");
+    const mockBundleDir = path.join(tmpDir, "omarchy_bundle");
+    await fsp.mkdir(path.join(mockArchDir, "x86_64"), { recursive: true });
+    await fsp.mkdir(path.join(mockArchDir, "aarch64"), { recursive: true });
+    await fsp.mkdir(path.join(mockBundleDir, "dist-channels/omarchy/.omarchy"), { recursive: true });
+    await fsp.writeFile(path.join(mockArchDir, "x86_64/zedpl-bin-0.9.1-1-x86_64.pkg.tar.zst"), "x");
+    await fsp.writeFile(path.join(mockArchDir, "aarch64/zedpl-bin-0.9.1-1-aarch64.pkg.tar.zst"), "a");
+    await fsp.writeFile(path.join(mockBundleDir, "dist-channels/omarchy/PKGBUILD"), "pkgver=0.9.1\n");
+    await fsp.writeFile(path.join(mockBundleDir, "dist-channels/omarchy/zedpl-bin.install"), "post_install() {}\n");
+    await fsp.writeFile(path.join(mockBundleDir, "dist-channels/omarchy/.omarchy/package.json"), "{}\n");
+
+    const secretTok = "ghs_super_secret_p16_token";
+    const expectedB64 = Buffer.from(`x-access-token:${secretTok}`, "utf8").toString("base64");
+    const rSyncSite = await runCmd(
+      "bash",
+      [
+        omarchySyncPath,
+        "--tag", "v0.9.1",
+        "--arch-dir", mockArchDir,
+        "--bundle-dir", mockBundleDir,
+        "--sync-site",
+      ],
+      { env: { ...process.env, BOT_TOKEN: secretTok, PATH: `${mockBin}:${process.env.PATH}` } },
+    );
+    assert.equal(rSyncSite.status, 0, `P16: sync_omarchy_repo.sh --sync-site failed: ${rSyncSite.stderr}`);
+    const calls = await fsp.readFile(gitLog, "utf8");
+    const cloneLine = calls.split("\n").find((l) => l.includes("clone"));
+    const pushLine = calls.split("\n").find((l) => l.includes("push"));
+    assert.ok(cloneLine && cloneLine.includes(`Authorization: Basic ${expectedB64}`), `P16: clone must pass extraHeader auth: ${cloneLine}`);
+    assert.ok(pushLine && pushLine.includes(`Authorization: Basic ${expectedB64}`), `P16: push must pass extraHeader auth: ${pushLine}`);
+    assert.ok(!cloneLine.includes(secretTok), `P16: clone URL must not contain raw token: ${cloneLine}`);
+    const cfgSnap = await fsp.readFile(gitConfigSnap, "utf8");
+    assert.ok(!cfgSnap.includes(secretTok) && !cfgSnap.includes(expectedB64), `P16: .git/config must never contain token: ${cfgSnap}`);
+    assert.ok(cfgSnap.includes("https://github.com/ZedPL/zedpl.github.io.git"), `P16: remote URL must stay clean: ${cfgSnap}`);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+  console.log("PASS: P16 wasi_main version sync, signal traps (exit 143), non-mutating build, flake/version sync, & omarchy extraHeader auth");
 }
 
 console.log("ALL_CI_SUPPLY_CHAIN_P7_P8_P14_TESTS_PASSED");

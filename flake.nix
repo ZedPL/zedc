@@ -10,7 +10,7 @@
     flake-utils.lib.eachDefaultSystem (system:
       let
         pkgs = import nixpkgs { inherit system; };
-        version = "0.9.1";
+        version = "0.9.0";
         releaseTag = "v${version}";
         bootstrapTag = "v0.9.0";
         targetId =

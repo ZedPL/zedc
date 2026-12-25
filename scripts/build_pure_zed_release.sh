@@ -5,6 +5,7 @@
 #
 # Usage:
 #   scripts/build_pure_zed_release.sh resolve-tag
+#   scripts/build_pure_zed_release.sh check-version-sync [--flake <path>] [--version-file <path>]
 #   scripts/build_pure_zed_release.sh sync-version --tag <tag> [--version-file <path>]
 #   scripts/build_pure_zed_release.sh bootstrap [--bootstrap-tag <tag>] [--bootstrap-sha256 <hex>] [--allow-latest] [--out <path>]
 #   scripts/build_pure_zed_release.sh build-native --target <id> --tag <tag> [options]
@@ -20,8 +21,7 @@ VERSION_INFO_ZED="$REPO_ROOT/zed/selfhost/zedc/version_info.zed"
 DEFAULT_BOOTSTRAP_TAG="v0.9.0"
 
 _CLEANUP_WASI_STAGE=""
-_VERSION_BACKUP_FILE=""
-_VERSION_BACKUP_TARGET=""
+_CLEANUP_SRC_STAGE=""
 
 die() {
   echo "error: $*" >&2
@@ -78,22 +78,19 @@ sync_tool_version() {
   echo "==> Synced R5 ZED_TOOL_VERSION=\"${ver}\" in ${target_file}" >&2
 }
 
-restore_tool_version() {
-  if [ -n "${_VERSION_BACKUP_FILE:-}" ] && [ -f "${_VERSION_BACKUP_FILE}" ] && [ -n "${_VERSION_BACKUP_TARGET:-}" ]; then
-    mv -f "$_VERSION_BACKUP_FILE" "$_VERSION_BACKUP_TARGET"
-  fi
-  _VERSION_BACKUP_FILE=""
-  _VERSION_BACKUP_TARGET=""
-}
-
 cleanup_on_exit() {
-  restore_tool_version
+  if [ -n "${_CLEANUP_SRC_STAGE:-}" ]; then
+    cleanup_wasi_stage "$_CLEANUP_SRC_STAGE"
+    _CLEANUP_SRC_STAGE=""
+  fi
   if [ -n "${_CLEANUP_WASI_STAGE:-}" ]; then
     cleanup_wasi_stage "$_CLEANUP_WASI_STAGE"
     _CLEANUP_WASI_STAGE=""
   fi
 }
-trap cleanup_on_exit EXIT INT TERM
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap cleanup_on_exit EXIT
 
 sha256_file() {
   local f="$1"
@@ -415,6 +412,7 @@ emit_boot_obj() {
   local out_obj="$3"
   local hermetic="${4:-0}"
   local emit_mode="${5:-emit-obj}"
+  local boot_main_path="${6:-$BOOT_MAIN}"
   local host_tgt
   host_tgt="$(detect_host_target_id)"
 
@@ -422,16 +420,16 @@ emit_boot_obj() {
   case "$emit_mode" in
     emit-obj)
       if [ "$target_id" = "x86_64-linux" ] && [ "$host_tgt" = "x86_64-linux" ]; then
-        emit_args=(emit-obj "$BOOT_MAIN" "$out_obj")
+        emit_args=(emit-obj "$boot_main_path" "$out_obj")
       else
-        emit_args=(emit-obj --target "$target_id" "$BOOT_MAIN" "$out_obj")
+        emit_args=(emit-obj --target "$target_id" "$boot_main_path" "$out_obj")
       fi
       ;;
     build-emit-obj)
       if [ "$target_id" = "x86_64-linux" ] && [ "$host_tgt" = "x86_64-linux" ]; then
-        emit_args=(build --emit-obj "$BOOT_MAIN" -o "$out_obj")
+        emit_args=(build --emit-obj "$boot_main_path" -o "$out_obj")
       else
-        emit_args=(build --emit-obj --target "$target_id" "$BOOT_MAIN" -o "$out_obj")
+        emit_args=(build --emit-obj --target "$target_id" "$boot_main_path" -o "$out_obj")
       fi
       ;;
     *)
@@ -444,6 +442,53 @@ emit_boot_obj() {
   else
     ZED_S1_VERIFY_LIVE_ZERO=1 "$compiler_bin" "${emit_args[@]}"
   fi
+}
+
+stage_versioned_source_tree() {
+  local tag_name="$1"
+  local parent_dir="$2"
+  local stage_root="$parent_dir/src_stage"
+  local stage_zed="$stage_root/zed"
+  local stage_selfhost="$stage_zed/selfhost"
+  local stage_zedc="$stage_selfhost/zedc"
+  local stage_zedc_full="$stage_selfhost/zedc_full"
+  local stage_s1="$stage_selfhost/stage1_driver"
+  local entry base
+
+  rm -rf "$stage_root"
+  mkdir -p "$stage_zedc" "$stage_zedc_full" "$stage_s1"
+
+  shopt -s nullglob
+  for entry in "$REPO_ROOT/zed"/*; do
+    base="$(basename "$entry")"
+    [ "$base" = "selfhost" ] && continue
+    ln -s "$entry" "$stage_zed/$base" 2>/dev/null || cp -R "$entry" "$stage_zed/$base"
+  done
+  for entry in "$REPO_ROOT/zed/selfhost"/*; do
+    base="$(basename "$entry")"
+    case "$base" in
+      zedc|zedc_full|stage1_driver) continue ;;
+    esac
+    ln -s "$entry" "$stage_selfhost/$base" 2>/dev/null || cp -R "$entry" "$stage_selfhost/$base"
+  done
+  for entry in "$REPO_ROOT/zed/selfhost/zedc_full"/*; do
+    base="$(basename "$entry")"
+    ln -s "$entry" "$stage_zedc_full/$base" 2>/dev/null || cp -R "$entry" "$stage_zedc_full/$base"
+  done
+  for entry in "$REPO_ROOT/zed/selfhost/stage1_driver"/*; do
+    base="$(basename "$entry")"
+    ln -s "$entry" "$stage_s1/$base" 2>/dev/null || cp -R "$entry" "$stage_s1/$base"
+  done
+  for entry in "$REPO_ROOT/zed/selfhost/zedc"/*; do
+    base="$(basename "$entry")"
+    [ "$base" = "version_info.zed" ] && continue
+    ln -s "$entry" "$stage_zedc/$base" 2>/dev/null || cp -R "$entry" "$stage_zedc/$base"
+  done
+  shopt -u nullglob
+
+  cp "$VERSION_INFO_ZED" "$stage_zedc/version_info.zed"
+  sync_tool_version "$tag_name" "$stage_zedc/version_info.zed"
+  printf '%s\n' "$stage_root"
 }
 
 install_multicall_links() {
@@ -537,26 +582,26 @@ cmd_build_native() {
   compile_rt_shim_zero_libm "$cc_bin" "$rt_obj"
   compile_mcp_tty_bridge "$cc_bin" "$tty_obj"
 
-  # R5: Inject validated release version into zed/selfhost/zedc/version_info.zed
-  # before Stage 2/3/4 compilation, and restore the source file immediately after
-  # compilation (and via cleanup_on_exit trap on any failure/signal).
-  _VERSION_BACKUP_FILE="$(mktemp "${TMPDIR:-/tmp}/zed_version_info_backup.XXXXXX")"
-  cp -p "$VERSION_INFO_ZED" "$_VERSION_BACKUP_FILE"
-  _VERSION_BACKUP_TARGET="$VERSION_INFO_ZED"
-  sync_tool_version "$tag_name" "$VERSION_INFO_ZED"
+  # R5/P16: Stage a symlink-overlay source tree inside build_dir and inject the
+  # validated release version ONLY into the staged copy of version_info.zed so the
+  # tracked repository file is never mutated (safe under SIGKILL & parallel builds).
+  local staged_src staged_boot_main
+  staged_src="$(stage_versioned_source_tree "$tag_name" "$build_dir")"
+  _CLEANUP_SRC_STAGE="$staged_src"
+  staged_boot_main="$staged_src/zed/selfhost/zedc_full/boot_main.zed"
 
   echo "==> Stage 2: compiling boot_main.zed for ${target_id} via bootstrap zedc (${boot_emit_mode})..."
-  emit_boot_obj "$bootstrap_bin" "$target_id" "$build_dir/s2.o" 0 "$boot_emit_mode"
+  emit_boot_obj "$bootstrap_bin" "$target_id" "$build_dir/s2.o" 0 "$boot_emit_mode" "$staged_boot_main"
   link_stage_binary "$cc_bin" "$target_id" "$entry_c" "$rt_obj" "$tty_obj" "$build_dir/s2.o" "$build_dir/s2_zedc${ext}"
   local final_bin="$build_dir/s2_zedc${ext}"
 
   if [ "$run_fixpoint" -eq 1 ]; then
     echo "==> Stage 3 (hermetic): s2_zedc -> s3.o -> s3_zedc (ZED_S1_VERIFY_LIVE_ZERO=1)..."
-    emit_boot_obj "$build_dir/s2_zedc${ext}" "$target_id" "$build_dir/s3.o" 1 "emit-obj"
+    emit_boot_obj "$build_dir/s2_zedc${ext}" "$target_id" "$build_dir/s3.o" 1 "emit-obj" "$staged_boot_main"
     link_stage_binary "$cc_bin" "$target_id" "$entry_c" "$rt_obj" "$tty_obj" "$build_dir/s3.o" "$build_dir/s3_zedc${ext}"
 
     echo "==> Stage 4 (hermetic): s3_zedc -> s4.o (ZED_S1_VERIFY_LIVE_ZERO=1)..."
-    emit_boot_obj "$build_dir/s3_zedc${ext}" "$target_id" "$build_dir/s4.o" 1 "emit-obj"
+    emit_boot_obj "$build_dir/s3_zedc${ext}" "$target_id" "$build_dir/s4.o" 1 "emit-obj" "$staged_boot_main"
 
     local sha_s3 sha_s4
     sha_s3="$(sha256_file "$build_dir/s3.o")"
@@ -570,7 +615,8 @@ cmd_build_native() {
     final_bin="$build_dir/s3_zedc${ext}"
   fi
 
-  restore_tool_version
+  cleanup_wasi_stage "$_CLEANUP_SRC_STAGE"
+  _CLEANUP_SRC_STAGE=""
 
   cp "$final_bin" "$stage_dir/bin/zedc${ext}"
   install_multicall_links "$stage_dir/bin" "$target_id"
@@ -794,26 +840,23 @@ cmd_build_wasi() {
   host_zedc="$host_stage/bin/zedc"
 
   cd "$REPO_ROOT"
-  local wasi_ws="$stage_dir/wasi_stage1_ws"
-  mkdir -p "$wasi_ws"
-  cp zed/selfhost/stage1_driver/zed.manifest "$wasi_ws/zed.manifest"
-  local pkg
-  for pkg in span intern hash ds syntax stage1_driver; do
-    cp -R "zed/selfhost/$pkg" "$wasi_ws/$pkg"
-  done
-  rm -f "$wasi_ws/stage1_driver/zed.manifest"
-  cp zed/backend/x64_full/*.zed "$wasi_ws/"
+  local wasi_src
+  wasi_src="$(stage_versioned_source_tree "$tag_name" "$stage_dir")"
+  local wasi_main="$wasi_src/zed/selfhost/stage1_driver/wasi_main.zed"
 
   local out_wasm="$out_dir/zedc-wasm32-wasi.wasm"
-  ZED_S1_VERIFY_LIVE_ZERO=1 "$host_zedc" check --deny-warnings --dot-assign "$wasi_ws/stage1_driver/wasi_main.zed"
+  ZED_S1_VERIFY_LIVE_ZERO=1 "$host_zedc" check --deny-warnings --dot-assign "$wasi_main"
   ZED_S1_VERIFY_LIVE_ZERO=1 "$host_zedc" build --target wasm32-wasip1 --wasi --dot-assign \
-    "$wasi_ws/stage1_driver/wasi_main.zed" -o "$out_wasm"
+    "$wasi_main" -o "$out_wasm"
   wasm-validate "$out_wasm"
 
-  local wasi_ver
+  local expected_ver wasi_ver
+  expected_ver="$(validate_release_tag "$tag_name")"
   wasi_ver="$(wasmtime run "$out_wasm" version | tr -d '\r\n')"
   echo "wasi_ver=$wasi_ver"
-  echo "$wasi_ver" | grep -q "zed-wasi"
+  if ! printf '%s\n' "$wasi_ver" | grep -Fq "zed-wasi ${expected_ver}"; then
+    die "WASI binary printed version '${wasi_ver}' which does not match expected tag version '${expected_ver}'"
+  fi
 
   # Run cross-OS/ISA syscall tests and WASI smoke execution under wasmtime.
   ZED_S1_VERIFY_LIVE_ZERO=1 "$host_zedc" check --deny-warnings --dot-assign zed/tests/cross_os_isa/syscalls_and_intrinsics_test.zed
@@ -841,6 +884,31 @@ cmd_resolve_tag() {
   resolve_source_tag
 }
 
+cmd_check_version_sync() {
+  local flake_file="$REPO_ROOT/flake.nix"
+  local version_file="$VERSION_INFO_ZED"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --flake) flake_file="$2"; shift 2 ;;
+      --version-file) version_file="$2"; shift 2 ;;
+      *) die "unknown check-version-sync argument: $1" ;;
+    esac
+  done
+  [ -f "$flake_file" ] || die "flake.nix not found: ${flake_file}"
+  [ -f "$version_file" ] || die "version_info.zed not found: ${version_file}"
+  local flake_ver zed_ver
+  flake_ver="$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$flake_file" | head -n 1)"
+  zed_ver="$(sed -n 's/^ZED_TOOL_VERSION:[[:space:]]*Utf8String[[:space:]]*=[[:space:]]*"\([^"]*\)";.*/\1/p' "$version_file" | head -n 1)"
+  [ -n "$flake_ver" ] || die "could not extract version from ${flake_file}"
+  [ -n "$zed_ver" ] || die "could not extract ZED_TOOL_VERSION from ${version_file}"
+  validate_release_tag "$flake_ver" >/dev/null
+  validate_release_tag "$zed_ver" >/dev/null
+  if [ "$flake_ver" != "$zed_ver" ]; then
+    die "version mismatch: ${flake_file} has '${flake_ver}' but ${version_file} has '${zed_ver}'"
+  fi
+  echo "VERSION_SYNC_OK (${flake_ver})"
+}
+
 cmd_sync_version() {
   local tag_name="" version_file="$VERSION_INFO_ZED"
   while [ $# -gt 0 ]; do
@@ -855,10 +923,11 @@ cmd_sync_version() {
 }
 
 SUBCMD="${1:-}"
-[ -n "$SUBCMD" ] || die "expected subcommand: resolve-tag | sync-version | bootstrap | build-native | test-suite | build-wasi"
+[ -n "$SUBCMD" ] || die "expected subcommand: resolve-tag | check-version-sync | sync-version | bootstrap | build-native | test-suite | build-wasi"
 shift
 case "$SUBCMD" in
   resolve-tag) cmd_resolve_tag "$@" ;;
+  check-version-sync) cmd_check_version_sync "$@" ;;
   sync-version) cmd_sync_version "$@" ;;
   bootstrap) cmd_bootstrap "$@" ;;
   build-native) cmd_build_native "$@" ;;

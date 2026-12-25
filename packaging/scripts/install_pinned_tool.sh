@@ -100,7 +100,9 @@ else
 fi
 
 ZED_TOOL_TMPDIR="$(mktemp -d)"
-trap 'rm -rf "$ZED_TOOL_TMPDIR"' EXIT INT TERM
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'rm -rf "$ZED_TOOL_TMPDIR"' EXIT
 
 ARCHIVE_PATH="${ZED_TOOL_TMPDIR}/${ARCHIVE}"
 EXTRACT_DIR="${ZED_TOOL_TMPDIR}/extract"

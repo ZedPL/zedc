@@ -64,7 +64,9 @@ main() {
 
   ZED_TMPDIR="$(mktemp -d)"
   STAGE_DIR=""
-  trap cleanup EXIT INT TERM
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap cleanup EXIT
 
   if [ "$VERSION" = "latest" ]; then
     API_URL="${ZED_RELEASES_API_URL:-https://api.github.com/repos/${REPO}/releases/latest}"

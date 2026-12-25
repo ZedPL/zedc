@@ -22,7 +22,10 @@ import { initLandingShowcase } from './landing.js';
 import { mountCodeEditor } from './runtime/code_editor.js';
 import { renderControlsBar, renderOutputPanel } from './runtime/controls_ui.js';
 import { parseDirectives, writeBindingValue } from './runtime/directives.js';
-import { createPlaygroundRunner } from './runtime/playground_wasm.js';
+import {
+  compilePlaygroundWasmModule,
+  createPlaygroundRunner,
+} from './runtime/playground_wasm.js';
 
 /** Escapes prose and renders `inline code` spans as <code> for friendlier lesson text. */
 function richText(value) {
@@ -42,6 +45,9 @@ const state = {
 export const PLAYGROUND_TIMEOUT_MS = 2000;
 export const PLAYGROUND_TIMEOUT_MESSAGE =
   'Evaluation timed out (> 2s) — check for non-terminating recursion';
+export const PLAYGROUND_LOADING_STATUS = 'Loading compiler…';
+export const PLAYGROUND_READY_STATUS = 'Live Zed Compiler';
+export const PLAYGROUND_ERROR_STATUS = 'Compiler failed to load';
 export const CONTROL_DEBOUNCE_MS = 50;
 export const THEME_STORAGE_KEY = 'zed-docs-theme';
 
@@ -107,8 +113,10 @@ export function createCoalescedEvaluator(evalFn, { debounceMs = CONTROL_DEBOUNCE
 
 export function createWorkerPlaygroundRunner({
   workerFactory,
+  moduleLoader = compilePlaygroundWasmModule,
   timeoutMs = PLAYGROUND_TIMEOUT_MS,
   fallbackRunner,
+  onStatusChange,
 } = {}) {
   const getFallback = () => fallbackRunner || createPlaygroundRunner();
   if (!workerFactory && typeof Worker === 'undefined') {
@@ -116,11 +124,50 @@ export function createWorkerPlaygroundRunner({
   }
 
   let worker = null;
+  let workerReady = false;
+  let workerInitPending = null;
+  let sharedModulePromise = null;
+  let status = { state: 'idle', message: PLAYGROUND_LOADING_STATUS };
   let nextId = 1;
   let active = null;
+  let disposed = false;
+  let workerGen = 0;
   const queue = [];
 
+  function setStatus(nextState, message) {
+    status = { state: nextState, message };
+    try {
+      onStatusChange?.(status);
+    } catch {
+      // Ignore UI observer errors.
+    }
+  }
+
+  function makeLoadError(message) {
+    return {
+      ok: false,
+      loadFailed: true,
+      error: message,
+      diagnostics: [
+        {
+          severity: 'error',
+          code: 'E_WASM_LOAD',
+          line: 1,
+          col: 1,
+          message,
+        },
+      ],
+    };
+  }
+
   function disposeWorker() {
+    workerGen += 1;
+    workerReady = false;
+    if (workerInitPending) {
+      const pending = workerInitPending;
+      workerInitPending = null;
+      pending.reject(new Error('Playground worker terminated during initialization'));
+    }
     if (worker) {
       try {
         worker.terminate();
@@ -131,101 +178,187 @@ export function createWorkerPlaygroundRunner({
     }
   }
 
-  function spawnWorker() {
-    if (worker) return worker;
-    const w = workerFactory
-      ? workerFactory()
-      : new Worker(new URL('./playground_worker.js', import.meta.url), { type: 'module' });
-    const onMessage = (event) => {
-      const data = event && 'data' in event ? event.data : event;
-      if (!active || data?.id !== active.id) return;
-      const req = active;
-      active = null;
-      clearTimeout(req.timer);
-      if (data.ok) {
-        if (data.result?.trapped) {
-          // Dispose worker after a WASM trap so the next run starts with fresh linear memory.
-          disposeWorker();
-        }
-        req.resolve(data.result);
-      } else {
-        req.reject(new Error(data.error || 'Playground worker evaluation failed'));
+  function ensureModule() {
+    if (!sharedModulePromise) {
+      setStatus('loading', PLAYGROUND_LOADING_STATUS);
+      sharedModulePromise = Promise.resolve()
+        .then(() => moduleLoader())
+        .catch((err) => {
+          sharedModulePromise = null;
+          throw err;
+        });
+    }
+    return sharedModulePromise;
+  }
+
+  function ensureWorkerReady() {
+    if (worker && workerReady) {
+      return Promise.resolve(worker);
+    }
+    if (worker && workerInitPending) {
+      return workerInitPending.promise;
+    }
+    return ensureModule().then((mod) => {
+      if (disposed) {
+        throw new Error('Playground runner terminated');
       }
-      pump();
-    };
-    const onError = (event) => {
-      disposeWorker();
-      if (active) {
+      if (worker && workerReady) return worker;
+      if (worker && workerInitPending) return workerInitPending.promise;
+
+      const gen = ++workerGen;
+      let w;
+      try {
+        w = workerFactory
+          ? workerFactory()
+          : new Worker(new URL('./playground_worker.js', import.meta.url), { type: 'module' });
+      } catch (spawnErr) {
+        if (!workerFactory) {
+          return { __fallback: true };
+        }
+        throw spawnErr;
+      }
+
+      let resolveInit;
+      let rejectInit;
+      const readyPromise = new Promise((res, rej) => {
+        resolveInit = res;
+        rejectInit = rej;
+      });
+      workerInitPending = { promise: readyPromise, resolve: resolveInit, reject: rejectInit };
+
+      const onMessage = (event) => {
+        if (gen !== workerGen) return;
+        const data = event && 'data' in event ? event.data : event;
+        if (data?.type === 'ready') {
+          const pending = workerInitPending;
+          workerInitPending = null;
+          if (data.ok) {
+            workerReady = true;
+            setStatus('ready', PLAYGROUND_READY_STATUS);
+            pending?.resolve(w);
+          } else {
+            const msg = String(data.error || 'Failed to initialize Zed compiler worker');
+            disposeWorker();
+            pending?.reject(new Error(msg));
+          }
+          return;
+        }
+        if (!active || data?.id !== active.id) return;
         const req = active;
         active = null;
         clearTimeout(req.timer);
+        if (data.ok) {
+          if (data.result?.trapped) {
+            // Dispose worker after a WASM trap so the next run starts with fresh linear memory.
+            disposeWorker();
+          }
+          req.resolve(data.result);
+        } else {
+          req.reject(new Error(data.error || 'Playground worker evaluation failed'));
+        }
+        pump();
+      };
+      const onError = (event) => {
+        if (gen !== workerGen) return;
         const message = String(event?.message || 'Playground worker crashed');
-        req.resolve({
-          ok: false,
-          trapped: true,
-          error: message,
-          diagnostics: [
-            {
-              severity: 'error',
-              code: 'E_WASM_TRAP',
-              line: 1,
-              col: 1,
-              message,
-            },
-          ],
-        });
+        if (workerInitPending) {
+          const pending = workerInitPending;
+          workerInitPending = null;
+          disposeWorker();
+          pending.reject(new Error(message));
+          return;
+        }
+        disposeWorker();
+        if (active) {
+          const req = active;
+          active = null;
+          clearTimeout(req.timer);
+          req.resolve({
+            ok: false,
+            trapped: true,
+            error: message,
+            diagnostics: [
+              {
+                severity: 'error',
+                code: 'E_WASM_TRAP',
+                line: 1,
+                col: 1,
+                message,
+              },
+            ],
+          });
+        }
+        pump();
+      };
+      if (typeof w.addEventListener === 'function') {
+        w.addEventListener('message', onMessage);
+        w.addEventListener('error', onError);
+      } else {
+        w.onmessage = onMessage;
+        w.onerror = onError;
       }
-      pump();
-    };
-    if (typeof w.addEventListener === 'function') {
-      w.addEventListener('message', onMessage);
-      w.addEventListener('error', onError);
-    } else {
-      w.onmessage = onMessage;
-      w.onerror = onError;
-    }
-    worker = w;
-    return worker;
+      worker = w;
+      w.postMessage({ type: 'init', module: mod });
+      return readyPromise;
+    });
   }
 
   function pump() {
-    if (active || queue.length === 0) return;
+    if (disposed || active || queue.length === 0) return;
     const req = queue.shift();
     active = req;
-    let w;
-    try {
-      w = spawnWorker();
-    } catch {
-      active = null;
-      getFallback()[req.op](req.source).then(req.resolve, req.reject);
-      pump();
-      return;
-    }
-    req.timer = setTimeout(() => {
-      if (active !== req) return;
-      active = null;
-      disposeWorker();
-      req.resolve({
-        ok: false,
-        timedOut: true,
-        error: PLAYGROUND_TIMEOUT_MESSAGE,
-        diagnostics: [
-          {
-            severity: 'error',
-            code: 'E_TIMEOUT',
-            line: 1,
-            col: 1,
-            message: PLAYGROUND_TIMEOUT_MESSAGE,
-          },
-        ],
-      });
-      pump();
-    }, timeoutMs);
-    w.postMessage({ id: req.id, op: req.op, source: req.source });
+
+    ensureWorkerReady().then(
+      (w) => {
+        if (disposed || active !== req) return;
+        if (w?.__fallback) {
+          active = null;
+          setStatus('ready', PLAYGROUND_READY_STATUS);
+          getFallback()[req.op](req.source).then(req.resolve, req.reject);
+          pump();
+          return;
+        }
+        // Start the 2-second execution watchdog ONLY AFTER the worker reports ready,
+        // never while downloading or compiling zed_playground.wasm.
+        req.timer = setTimeout(() => {
+          if (active !== req) return;
+          active = null;
+          disposeWorker();
+          req.resolve({
+            ok: false,
+            timedOut: true,
+            error: PLAYGROUND_TIMEOUT_MESSAGE,
+            diagnostics: [
+              {
+                severity: 'error',
+                code: 'E_TIMEOUT',
+                line: 1,
+                col: 1,
+                message: PLAYGROUND_TIMEOUT_MESSAGE,
+              },
+            ],
+          });
+          pump();
+        }, timeoutMs);
+        w.postMessage({ id: req.id, op: req.op, source: req.source });
+      },
+      (err) => {
+        if (disposed || active !== req) return;
+        active = null;
+        const message = String(err?.message || err || PLAYGROUND_ERROR_STATUS);
+        setStatus('error', message);
+        req.resolve(makeLoadError(message));
+        pump();
+      },
+    );
   }
 
   function invoke(op, source) {
     return new Promise((resolve, reject) => {
+      if (disposed) {
+        reject(new Error('Playground runner terminated'));
+        return;
+      }
       queue.push({ id: nextId++, op, source, resolve, reject, timer: null });
       pump();
     });
@@ -233,6 +366,9 @@ export function createWorkerPlaygroundRunner({
 
   return {
     __isWorkerRunner: true,
+    getStatus() {
+      return status;
+    },
     evaluate(source) {
       return invoke('evaluate', source);
     },
@@ -243,6 +379,7 @@ export function createWorkerPlaygroundRunner({
       return invoke('format', source);
     },
     terminate() {
+      disposed = true;
       disposeWorker();
       if (active) {
         clearTimeout(active.timer);
@@ -261,7 +398,9 @@ function getPlayground() {
   }
   if (typeof Worker !== 'undefined') {
     if (!cachedWorkerPlayground) {
-      cachedWorkerPlayground = createWorkerPlaygroundRunner();
+      cachedWorkerPlayground = createWorkerPlaygroundRunner({
+        onStatusChange: updateRunnerBadge,
+      });
     }
     if (typeof window !== 'undefined') window.ZedPlayground = cachedWorkerPlayground;
     return cachedWorkerPlayground;
@@ -274,10 +413,27 @@ function getPlayground() {
   return runner;
 }
 
-function updateRunnerBadge() {
+function updateRunnerBadge(status) {
   const el = document.getElementById('runner-badge');
   if (!el) return;
-  el.textContent = 'Live Zed Compiler';
+  const effective = status || cachedWorkerPlayground?.getStatus?.();
+  if (!effective) {
+    el.textContent = typeof Worker !== 'undefined' ? PLAYGROUND_LOADING_STATUS : PLAYGROUND_READY_STATUS;
+    return;
+  }
+  if (effective.state === 'loading' || effective.state === 'idle') {
+    el.textContent = PLAYGROUND_LOADING_STATUS;
+    el.title = 'Downloading and compiling the in-browser Zed compiler';
+    if (el.dataset) el.dataset.status = 'loading';
+  } else if (effective.state === 'error') {
+    el.textContent = PLAYGROUND_ERROR_STATUS;
+    el.title = effective.message || PLAYGROUND_ERROR_STATUS;
+    if (el.dataset) el.dataset.status = 'error';
+  } else {
+    el.textContent = PLAYGROUND_READY_STATUS;
+    el.title = 'In-browser Zed compiler ready';
+    if (el.dataset) el.dataset.status = 'ready';
+  }
 }
 
 function buildFlatTopics(toc) {
@@ -688,6 +844,10 @@ async function renderTopic(index, { unknownHash = '' } = {}) {
     const ticket = ++requestSeq;
     try {
       const playground = getPlayground();
+      const st = playground.getStatus?.();
+      if (st && (st.state === 'idle' || st.state === 'loading')) {
+        outputPanel.innerHTML = `<div class="out-empty" data-compiler-loading>${escapeHtml(PLAYGROUND_LOADING_STATUS)}</div>`;
+      }
       const res = await playground.evaluate(sourceCode);
       if (ticket !== requestSeq) return;
       renderOutputPanel(outputPanel, res, activeSpec.outputs);
@@ -963,7 +1123,7 @@ function attachGlobalHandlers(forceRebind = false) {
   window.addEventListener('hashchange', () => {
     void selectByHash();
   });
-  window.addEventListener('zed-runner-ready', updateRunnerBadge);
+  window.addEventListener('zed-runner-ready', () => updateRunnerBadge());
 }
 
 export async function init({ forceRebind = false } = {}) {

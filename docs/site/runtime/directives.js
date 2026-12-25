@@ -110,6 +110,9 @@ function findBindingSpan(code, varName) {
   let i = 0;
   let prevCanDot = false;
   let prevWasDot = false;
+  let prevIdent = '';
+  const braceStack = [];
+  let nestedFallback = null;
 
   while (i < src.length) {
     i = skipTrivia(src, i);
@@ -120,6 +123,25 @@ function findBindingSpan(code, varName) {
       i = skipStringLiteral(src, i);
       prevCanDot = true;
       prevWasDot = false;
+      prevIdent = '';
+      continue;
+    }
+
+    if (ch === '{') {
+      braceStack.push(prevIdent === 'with' ? 'with' : 'block');
+      prevCanDot = false;
+      prevWasDot = false;
+      prevIdent = '';
+      i += 1;
+      continue;
+    }
+
+    if (ch === '}') {
+      if (braceStack.length > 0) braceStack.pop();
+      prevCanDot = true;
+      prevWasDot = false;
+      prevIdent = '';
+      i += 1;
       continue;
     }
 
@@ -128,6 +150,7 @@ function findBindingSpan(code, varName) {
       while (i < src.length && isIdentCont(src[i])) i += 1;
       prevCanDot = true;
       prevWasDot = false;
+      prevIdent = '';
       continue;
     }
 
@@ -186,13 +209,21 @@ function findBindingSpan(code, varName) {
           }
           if (semiIdx !== -1) {
             const valEnd = lastNonTriviaEnd;
-            return { valStart, valEnd, semiIdx, value: src.slice(valStart, valEnd) };
+            const span = { valStart, valEnd, semiIdx, value: src.slice(valStart, valEnd) };
+            // Prefer top-level (brace depth 0) bindings; never target fields inside `with { ... }`.
+            if (braceStack.length === 0) {
+              return span;
+            }
+            if (nestedFallback === null && !braceStack.includes('with')) {
+              nestedFallback = span;
+            }
           }
         }
       }
       i = identEnd;
       prevCanDot = true;
       prevWasDot = false;
+      prevIdent = isMemberAccess || ch === '.' ? '' : ident;
       continue;
     }
 
@@ -201,15 +232,17 @@ function findBindingSpan(code, varName) {
       while (i < src.length && isIdentCont(src[i])) i += 1;
       prevCanDot = true;
       prevWasDot = false;
+      prevIdent = '';
       continue;
     }
 
     prevWasDot = ch === '.';
     prevCanDot = ch === ')' || ch === ']' || ch === '}';
+    prevIdent = '';
     i += 1;
   }
 
-  return null;
+  return nestedFallback;
 }
 
 /**

@@ -13,18 +13,61 @@ export const REQUIRED_PLAYGROUND_EXPORTS = Object.freeze({
   format_zed: 'function',
 });
 
+let cachedModulePromise = null;
 let cachedInstancePromise = null;
 
-async function fetchWasmBytes(wasmUrl) {
+async function compileWasmFromUrl(wasmUrl) {
   if (wasmUrl.protocol === 'file:' && typeof process !== 'undefined' && process.versions?.node) {
     const fs = await import('node:fs/promises');
-    return fs.readFile(wasmUrl);
+    const bytes = await fs.readFile(wasmUrl);
+    return WebAssembly.compile(bytes);
   }
   const resp = await fetch(wasmUrl);
   if (!resp.ok) {
     throw new Error(`Unable to load Zed compiler WebAssembly (HTTP ${resp.status})`);
   }
-  return resp.arrayBuffer();
+  const contentType = resp.headers?.get?.('content-type') || '';
+  if (
+    typeof WebAssembly.compileStreaming === 'function' &&
+    (!contentType || contentType.toLowerCase().includes('application/wasm'))
+  ) {
+    try {
+      return await WebAssembly.compileStreaming(resp);
+    } catch {
+      const retry = await fetch(wasmUrl);
+      if (!retry.ok) {
+        throw new Error(`Unable to load Zed compiler WebAssembly (HTTP ${retry.status})`);
+      }
+      return WebAssembly.compile(await retry.arrayBuffer());
+    }
+  }
+  return WebAssembly.compile(await resp.arrayBuffer());
+}
+
+/**
+ * Fetches, compiles (preferring `WebAssembly.compileStreaming` with `fetch`
+ * ArrayBuffer fallback), and ABI-validates `zed_playground.wasm` ONCE into a
+ * reusable `WebAssembly.Module` that can be shared across Web Workers via
+ * `postMessage` without re-downloading.
+ */
+export async function compilePlaygroundWasmModule(customUrl) {
+  if (!customUrl && cachedModulePromise) {
+    return cachedModulePromise;
+  }
+  const url = customUrl || new URL('../wasm/zed_playground.wasm', import.meta.url);
+  const promise = (async () => {
+    const mod = await compileWasmFromUrl(url);
+    validatePlaygroundWasmModule(mod);
+    return mod;
+  })().catch((err) => {
+    if (!customUrl) cachedModulePromise = null;
+    throw err;
+  });
+
+  if (!customUrl) {
+    cachedModulePromise = promise;
+  }
+  return promise;
 }
 
 export function validatePlaygroundWasmModule(mod) {
@@ -84,63 +127,65 @@ export function formatWasmTrapDiagnostic(err) {
   };
 }
 
+export async function instantiatePlaygroundCompiler(mod) {
+  validatePlaygroundWasmModule(mod);
+  const instance = await WebAssembly.instantiate(mod);
+  const exports = instance.exports;
+  validatePlaygroundInstanceExports(exports);
+
+  function invoke(fnName, source) {
+    const fn = exports[fnName];
+    if (typeof fn !== 'function') {
+      throw new Error(`Missing WASM export ${fnName}`);
+    }
+    const input = encoder.encode(String(source ?? ''));
+    const inPtr = exports.alloc(input.length) >>> 0;
+    if (inPtr === 0) throw new Error('WASM allocator returned null');
+    let packed;
+    try {
+      new Uint8Array(exports.memory.buffer, inPtr, input.length).set(input);
+      packed = BigInt(fn(inPtr, input.length));
+    } catch (err) {
+      if (isWasmTrapError(err)) {
+        return formatWasmTrapDiagnostic(err);
+      }
+      throw err;
+    } finally {
+      exports.dealloc(inPtr, input.length);
+    }
+
+    const outPtr = Number((packed >> 32n) & 0xffffffffn);
+    const outLen = Number(packed & 0xffffffffn);
+    if (outPtr === 0) throw new Error('WASM returned empty response buffer');
+    let jsonText;
+    try {
+      jsonText = decoder.decode(new Uint8Array(exports.memory.buffer, outPtr, outLen));
+    } finally {
+      exports.dealloc(outPtr, outLen);
+    }
+    return JSON.parse(jsonText);
+  }
+
+  return {
+    evaluate(source) {
+      return invoke('eval_zed', source);
+    },
+    check(source) {
+      return invoke('check_zed', source);
+    },
+    format(source) {
+      return invoke('format_zed', source);
+    },
+  };
+}
+
 export async function loadPlaygroundCompiler(customUrl) {
   if (!customUrl && cachedInstancePromise) {
     return cachedInstancePromise;
   }
-  const url = customUrl || new URL('../wasm/zed_playground.wasm', import.meta.url);
   const promise = (async () => {
-    const bytes = await fetchWasmBytes(url);
-    const mod = await WebAssembly.compile(bytes);
-    validatePlaygroundWasmModule(mod);
-    const instance = await WebAssembly.instantiate(mod);
-    const exports = instance.exports;
-    validatePlaygroundInstanceExports(exports);
-
-    function invoke(fnName, source) {
-      const fn = exports[fnName];
-      if (typeof fn !== 'function') {
-        throw new Error(`Missing WASM export ${fnName}`);
-      }
-      const input = encoder.encode(String(source ?? ''));
-      const inPtr = exports.alloc(input.length) >>> 0;
-      if (inPtr === 0) throw new Error('WASM allocator returned null');
-      let packed;
-      try {
-        new Uint8Array(exports.memory.buffer, inPtr, input.length).set(input);
-        packed = BigInt(fn(inPtr, input.length));
-      } catch (err) {
-        if (isWasmTrapError(err)) {
-          return formatWasmTrapDiagnostic(err);
-        }
-        throw err;
-      } finally {
-        exports.dealloc(inPtr, input.length);
-      }
-
-      const outPtr = Number((packed >> 32n) & 0xffffffffn);
-      const outLen = Number(packed & 0xffffffffn);
-      if (outPtr === 0) throw new Error('WASM returned empty response buffer');
-      let jsonText;
-      try {
-        jsonText = decoder.decode(new Uint8Array(exports.memory.buffer, outPtr, outLen));
-      } finally {
-        exports.dealloc(outPtr, outLen);
-      }
-      return JSON.parse(jsonText);
-    }
-
-    return {
-      evaluate(source) {
-        return invoke('eval_zed', source);
-      },
-      check(source) {
-        return invoke('check_zed', source);
-      },
-      format(source) {
-        return invoke('format_zed', source);
-      },
-    };
+    const mod = await compilePlaygroundWasmModule(customUrl);
+    return instantiatePlaygroundCompiler(mod);
   })().catch((err) => {
     if (!customUrl) cachedInstancePromise = null;
     throw err;

@@ -85,7 +85,9 @@ INSTALL_HOOK="${BUNDLE_DIR}/dist-channels/omarchy/zedpl-bin.install"
 [ -f "$INSTALL_HOOK" ] || die "missing Omarchy install hook: ${INSTALL_HOOK}"
 
 ZED_ARCH_TMPDIR="$(mktemp -d)"
-trap 'rm -rf "$ZED_ARCH_TMPDIR"' EXIT INT TERM
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'rm -rf "$ZED_ARCH_TMPDIR"' EXIT
 
 build_pkg() {
   local arch="$1"

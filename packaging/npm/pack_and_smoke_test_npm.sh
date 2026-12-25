@@ -66,7 +66,9 @@ for bin in zedc zedi zedsh; do
 done
 
 SMOKE_DIR="$(mktemp -d)"
-trap 'rm -rf "$SMOKE_DIR"' EXIT INT TERM
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'rm -rf "$SMOKE_DIR"' EXIT
 
 npm --prefix "$SMOKE_DIR" install --no-audit --no-fund --omit=optional "$HOST_TGZ" "$CLI_TGZ"
 "$SMOKE_DIR/node_modules/.bin/zedc" --version

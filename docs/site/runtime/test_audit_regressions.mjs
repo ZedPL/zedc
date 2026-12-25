@@ -30,6 +30,7 @@ import {
 } from './directives.js';
 import {
   extractSparklineNumbers,
+  renderOutputPanel,
   renderSingleOutputWidget,
   renderSparklineWidget,
 } from './controls_ui.js';
@@ -443,7 +444,12 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
     /<img[^>]*id="scaling-chart-img"[^>]*loading="eager"/i.test(benchHtml),
     'hidden scaling-chart-img must use loading="eager" so browsers actually fetch it',
   );
-  assert.ok(benchHtml.includes('escapeHtml(b.title)'), 'benchmarks.html must escape card titles');
+  assert.ok(
+    /<script\s+src="benchmarks\.js"\s+defer><\/script>/i.test(benchHtml),
+    'benchmarks.html must load external benchmarks.js',
+  );
+  const benchJs = await fs.readFile(path.join(siteRoot, 'benchmarks.js'), 'utf8');
+  assert.ok(benchJs.includes('escapeHtml(b.title)'), 'benchmarks.js must escape card titles');
 
   const landingJs = await fs.readFile(path.join(siteRoot, 'landing.js'), 'utf8');
   assert.ok(landingJs.includes('escapeHtml(ex.tab)'), 'landing.js must escape showcase tab labels');
@@ -516,6 +522,7 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
   let terminated = 0;
   const runner = createWorkerPlaygroundRunner({
     timeoutMs: 40,
+    moduleLoader: async () => ({ __mockModule: true }),
     workerFactory() {
       created += 1;
       const listeners = new Map();
@@ -525,6 +532,14 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
           listeners.get(type).push(fn);
         },
         postMessage(msg) {
+          if (msg?.type === 'init') {
+            setTimeout(() => {
+              for (const fn of listeners.get('message') || []) {
+                fn({ data: { type: 'ready', ok: true } });
+              }
+            }, 1);
+            return;
+          }
           if (msg.source.includes('f(n + 1)')) {
             // Simulate non-terminating recursion (never replies)
             return;
@@ -646,6 +661,25 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
     writeBindingValue(withPrimedAndMember, 'n', '8'),
     "n' = n + 1;\nok = n == 5;\nobj.n = 1;\ntag = #n;\nn = 8;\n",
   );
+
+  // W3 remaining case: brace-nesting depth tracking so `with { n = 1; }` or any
+  // nested `{ n = 1; }` never shadows top-level `.n = 5;` (depth 0).
+  const withRecordUpdate = 'q = p with { n = 1; }; .n = 5;';
+  assert.equal(readBindingValue(withRecordUpdate, 'n'), '5', 'W3: must read top-level .n = 5, not n = 1 inside with { ... }');
+  assert.equal(
+    writeBindingValue(withRecordUpdate, 'n', '9'),
+    'q = p with { n = 1; }; .n = 9;',
+    'W3: must edit top-level .n = 5, never n = 1 inside with { ... }',
+  );
+  const withNestedBlockBeforeTop = 'helper() -> int = { n = 1; n };\n.n = 5;\n';
+  assert.equal(readBindingValue(withNestedBlockBeforeTop, 'n'), '5', 'W3: top-level depth-0 binding must beat nested block binding');
+  assert.equal(
+    writeBindingValue(withNestedBlockBeforeTop, 'n', '42'),
+    'helper() -> int = { n = 1; n };\n.n = 42;\n',
+  );
+  const onlyWithUpdate = 'q = p with { n = 1; };';
+  assert.equal(readBindingValue(onlyWithUpdate, 'n'), null, 'W3: record-update field inside with { ... } is not a binding');
+  assert.equal(writeBindingValue(onlyWithUpdate, 'n', '9'), onlyWithUpdate);
 }
 
 // 12. W4: snapNumericLiteral clamps to [min, lastValidStep <= max] and derives
@@ -708,13 +742,50 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
     'single field { x1: 5 } must not turn identifier digit 1 into a 2-point sparkline',
   );
 
-  // Badge tones: #ok -> tone-ok, failure atoms -> tone-warn, ordinary symbolic atoms -> tone-info.
+  // Badge tones: #ok -> tone-ok, failure atoms (including #rejected and any
+  // non-positive atom in a `Value | #atom` failure union) -> tone-warn,
+  // ordinary symbolic atoms -> tone-info.
   const badgeSpec = { name: 'status', display: 'badge', label: 'Status', unit: '' };
   assert.ok(renderSingleOutputWidget(badgeSpec, { surface: '#ok' }, '').includes('tone-ok'));
   assert.ok(renderSingleOutputWidget(badgeSpec, { surface: '#divByZero' }, '').includes('tone-warn'));
   assert.ok(renderSingleOutputWidget(badgeSpec, { surface: '#noSuchSlot' }, '').includes('tone-warn'));
+  assert.ok(renderSingleOutputWidget(badgeSpec, { surface: '#rejected' }, '').includes('tone-warn'), 'W6: #rejected must render as failure badge');
+  assert.ok(renderSingleOutputWidget(badgeSpec, { surface: '#customFailed' }, '').includes('tone-warn'), 'W6: *Failed atom must render as failure badge');
   assert.ok(renderSingleOutputWidget(badgeSpec, { surface: '#north' }, '').includes('tone-info'));
   assert.ok(!renderSingleOutputWidget(badgeSpec, { surface: '#north' }, '').includes('tone-warn'));
+
+  // W6: renderOutputPanel uses inferred union type from compiler symbols so ANY
+  // failure atom (e.g. `int | #teapot`) renders as tone-warn without fixed prefix lists,
+  // while pure atom enums (`#north | #south`) stay tone-info.
+  const panelHost = { innerHTML: '' };
+  renderOutputPanel(
+    panelHost,
+    {
+      ok: true,
+      fields: { status: { surface: '#teapot', kind: 'atom' } },
+      symbols: [{ name: 'status', kind: 'binding', type: 'int | #teapot', value: '#teapot' }],
+      stdout: '',
+    },
+    [badgeSpec],
+  );
+  assert.ok(
+    panelHost.innerHTML.includes('tone-warn'),
+    `W6: atom in Value | #atom failure union must render tone-warn, got: ${panelHost.innerHTML}`,
+  );
+  renderOutputPanel(
+    panelHost,
+    {
+      ok: true,
+      fields: { status: { surface: '#north', kind: 'atom' } },
+      symbols: [{ name: 'status', kind: 'binding', type: '#north | #south', value: '#north' }],
+      stdout: '',
+    },
+    [badgeSpec],
+  );
+  assert.ok(
+    panelHost.innerHTML.includes('tone-info') && !panelHost.innerHTML.includes('tone-warn'),
+    `W6: pure atom enum must render tone-info, got: ${panelHost.innerHTML}`,
+  );
 }
 
 // 15. W7 + W9: app.js attaches handlers first, loads lessons lazily on demand,

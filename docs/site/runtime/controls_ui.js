@@ -169,16 +169,58 @@ export function renderControlsBar(container, controls, { onControlChange } = {})
   };
 }
 
-const POSITIVE_ATOMS = new Set(['#ok', '#pass', '#valid', '#ready', '#done', '#true']);
-const FAILURE_ATOM_RE =
-  /^#(?:err|error|fail|invalid|divByZero|outOfBounds|notFound|notStocked|noSuch|empty|overflow|underflow|timeout|denied|missing|bad|illegal|broken|panic|trap|unsupported)/i;
+const POSITIVE_ATOMS = new Set(['#ok', '#pass', '#valid', '#ready', '#done', '#true', '#accepted', '#allowed']);
+const FAILURE_ATOM_PREFIX_RE =
+  /^#(?:err|error|fail|invalid|divByZero|outOfBounds|notFound|notStocked|noSuch|empty|overflow|underflow|timeout|denied|missing|bad|illegal|broken|panic|trap|unsupported|reject|refuse|block|abort|cancel|forbid|unauth|exhaust|expire|corrupt|malformed|mismatch|conflict|unreachable|unknown|disabled|closed|dropped|exceed|limit|fault|halt|oom)/i;
+const FAILURE_ATOM_SUFFIX_RE =
+  /[a-z0-9_](?:Err|Error|Fail|Failed|Failure|Denied|Rejected|Refused|Invalid|NotFound|Overflow|Underflow|Timeout|Mismatch|Exhausted|Expired|Blocked|Aborted|Forbidden|Canceled|Cancelled)$/;
 
 function isPositiveAtom(surface) {
   return typeof surface === 'string' && POSITIVE_ATOMS.has(surface.toLowerCase());
 }
 
 function isFailureAtom(surface) {
-  return typeof surface === 'string' && FAILURE_ATOM_RE.test(surface);
+  return (
+    typeof surface === 'string' &&
+    surface.startsWith('#') &&
+    !isPositiveAtom(surface) &&
+    (FAILURE_ATOM_PREFIX_RE.test(surface) || FAILURE_ATOM_SUFFIX_RE.test(surface))
+  );
+}
+
+function splitTopLevelUnion(typeStr) {
+  const parts = [];
+  let cur = '';
+  let depth = 0;
+  for (let i = 0; i < typeStr.length; i += 1) {
+    const ch = typeStr[i];
+    if (ch === '(' || ch === '[' || ch === '{') {
+      depth += 1;
+      cur += ch;
+    } else if (ch === ')' || ch === ']' || ch === '}') {
+      depth = Math.max(0, depth - 1);
+      cur += ch;
+    } else if (ch === '|' && depth === 0) {
+      if (cur.trim()) parts.push(cur.trim());
+      cur = '';
+    } else {
+      cur += ch;
+    }
+  }
+  if (cur.trim()) parts.push(cur.trim());
+  return parts;
+}
+
+function isFailureUnionAtom(surface, fieldType) {
+  if (typeof surface !== 'string' || !surface.startsWith('#') || isPositiveAtom(surface)) {
+    return false;
+  }
+  if (typeof fieldType !== 'string' || !fieldType.includes('|')) return false;
+  const branches = splitTopLevelUnion(fieldType);
+  if (branches.length < 2) return false;
+  const hasAtomBranch = branches.some((b) => b === surface || b.startsWith(`${surface}(`) || b.startsWith('#'));
+  const hasValueBranch = branches.some((b) => !b.startsWith('#') && b !== 'Never');
+  return hasAtomBranch && hasValueBranch;
 }
 
 function splitTopLevelItems(inner) {
@@ -455,7 +497,10 @@ export function renderSingleOutputWidget(spec, entry, stdout) {
 
   if (spec.display === 'badge' || spec.display === 'status') {
     const tone =
-      entry.bool === false || entry.isError === true || isFailureAtom(surface)
+      entry.bool === false ||
+      entry.isError === true ||
+      isFailureUnionAtom(surface, entry.type) ||
+      isFailureAtom(surface)
         ? 'tone-warn'
         : entry.bool === true || isPositiveAtom(surface)
           ? 'tone-ok'
@@ -527,12 +572,27 @@ export function renderOutputPanel(container, result, outputSpecs) {
 
   const fields = result.fields || {};
   const stdout = result.stdout || '';
+  const symbolTypes = new Map();
+  if (Array.isArray(result.symbols)) {
+    for (const sym of result.symbols) {
+      if (!sym?.name || typeof sym.type !== 'string') continue;
+      if (!symbolTypes.has(sym.name) || sym.kind === 'binding') {
+        symbolTypes.set(sym.name, sym.type);
+      }
+    }
+  }
 
   let html = '';
   if (outputSpecs && outputSpecs.length > 0) {
     html += `<div class="out-grid">`;
     for (const spec of outputSpecs) {
-      html += renderSingleOutputWidget(spec, fields[spec.name], stdout);
+      const rawEntry = fields[spec.name];
+      const inferredType = symbolTypes.get(spec.name);
+      const entry =
+        rawEntry && !rawEntry.type && inferredType
+          ? { ...rawEntry, type: inferredType }
+          : rawEntry;
+      html += renderSingleOutputWidget(spec, entry, stdout);
     }
     html += `</div>`;
   } else {
