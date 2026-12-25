@@ -1,0 +1,338 @@
+//! Red-Then-Green end-to-end tests for pure-Zed `stage1_driver` -> `zed/backend/wasm_full/` Wasm32/WASI
+//! Preview 1 emission (`PortCaps = []`).
+//!
+//! Verifies:
+//! 1. Canonical 8-byte Wasm header (`\0asm\1\0\0\0`), `validate_core_module` (`wf_validate_core`), and
+//!    `validate_wasip1_module` pass on emitted binaries.
+//! 2. Valid exports (`"memory"`, `"_start"`, `"zed_main"`, user exports) and WASI Preview 1 imports
+//!    (`wasi_snapshot_preview1.proc_exit`).
+//! 3. `@cryptosafe` constant-time lowering emits branchless `select` (`0x1B`) with zero `if`/`br_if`/
+//!    `br_table` and zero imports.
+//! 4. Structured CFG loops (`while`), nested `if`/`else`, `f64` arithmetic + comparisons + `sqrt`,
+//!    multi-function calls, `.rodata` data section, and benchmark-style kernels emit validated Wasm32.
+//! 5. Fail-closed negative controls reject invalid Zed input and corrupted Wasm headers.
+
+PortCaps = [];
+
+import leb128.{decode_sleb32, decode_sleb64, decode_uleb32};
+import stage1_driver.compiler.{compile_source_to_wasm32_wasi};
+import stage1_driver.wasm_wasi_emit.{wasm_validate_core_bytes, wasm_validate_wasip1_bytes};
+import wasm_full.consts.{WASM_HDR, WASM_OP, WASM_SEC};
+
+/// Checks the canonical 8-byte core Wasm binary header (`\0asm\x01\x00\x00\x00`).
+local has_wasm_header(bs: [int[0..=255]]) -> bool = bs.len >= 8
+    && bs[0] == WASM_HDR[#magic0]
+    && bs[1] == WASM_HDR[#magic1]
+    && bs[2] == WASM_HDR[#magic2]
+    && bs[3] == WASM_HDR[#magic3]
+    && bs[4] == WASM_HDR[#ver0]
+    && bs[5] == 0
+    && bs[6] == 0
+    && bs[7] == 0;
+
+/// Returns `true` iff ASCII substring [needle] appears inside byte slice `bs[lo..hi)`.
+local slice_contains_ascii(bs: [int[0..=255]], lo: int, hi: int, needle: Utf8String) -> bool {
+    n = needle.byte_len;
+    if n <= 0 || hi - lo < n { false } else {
+        loop i {
+            initial .found = false;
+            while lo + i + n <= hi && !found;
+            hit = loop k {
+                initial .ok = true;
+                while k < n && ok;
+                if bs[lo + i + k] != needle.byte_at(k) {
+                    ok' = false;
+                };
+            }.ok;
+            if hit {
+                found' = true;
+            };
+        }.found
+    }
+}
+
+/// Locates section payload byte range `(start, end)` for [target_sec_id], or `(-1, -1)` if absent.
+local find_section_range(bs: [int[0..=255]], target_sec_id: int) -> (int, int) {
+    raw: [int] = for i in 0..<bs.len { bs[i] };
+    st = loop {
+        initial .pos = 8;
+        initial .slo = -1;
+        initial .shi = -1;
+        initial .done = false;
+        while pos < raw.len && !done;
+        sid = raw[pos];
+        match decode_uleb32(raw, pos + 1) {
+            #lebDecodeError -> {
+                done' = true;
+            },
+            d -> {
+                pay_lo = d.next_pos;
+                pay_hi = pay_lo + d.value;
+                if sid == target_sec_id {
+                    slo' = pay_lo;
+                    shi' = pay_hi;
+                    done' = true;
+                } else {
+                    pos' = pay_hi;
+                };
+            },
+        };
+    };
+    (st.slo, st.shi)
+}
+
+/// Skips one Wasm instruction's immediate bytes starting at [p] after opcode [op], returning next index.
+local skip_wasm_op_imms(raw: [int], op: int, p: int) -> int = if op == WASM_OP[#block]
+    || op == WASM_OP[#loop]
+    || op == WASM_OP[#if] { p + 1 } else if op == WASM_OP[#br]
+    || op == WASM_OP[#brIf]
+    || op == WASM_OP[#call]
+    || op == WASM_OP[#localGet]
+    || op == WASM_OP[#localSet]
+    || op == WASM_OP[#localTee]
+    || op == WASM_OP[#globalGet]
+    || op == WASM_OP[#globalSet] {
+    match decode_uleb32(raw, p) { #lebDecodeError -> raw.len, d -> d.next_pos }
+} else if op == WASM_OP[#callIndirect] || op >= WASM_OP[#i32Load] && op <= WASM_OP[#i32Store8] {
+    match decode_uleb32(raw, p) {
+        #lebDecodeError -> raw.len,
+        d1 -> match decode_uleb32(raw, d1.next_pos) { #lebDecodeError -> raw.len, d2 -> d2.next_pos },
+    }
+} else if op == WASM_OP[#brTable] {
+    match decode_uleb32(raw, p) {
+        #lebDecodeError -> raw.len,
+        d0 -> loop k {
+            initial .cur = d0.next_pos;
+            while k <= d0.value && cur < raw.len;
+            cur' = match decode_uleb32(raw, cur) { #lebDecodeError -> raw.len, dk -> dk.next_pos };
+        }.cur,
+    }
+} else if op == WASM_OP[#i32Const] {
+    match decode_sleb32(raw, p) { #lebDecodeError -> raw.len, d -> d.next_pos }
+} else if op == WASM_OP[#i64Const] {
+    match decode_sleb64(raw, p) { #lebDecodeError -> raw.len, d -> d.next_pos }
+} else if op == WASM_OP[#f64Const] { p + 8 } else { p };
+
+/// Decodes every instruction in the Wasm Code section `[clo..chi)` and counts `(select, branch, loop)` ops.
+local code_sec_op_counts(bs: [int[0..=255]], clo: int, chi: int) -> (int, int, int) {
+    raw: [int] = for i in 0..<bs.len { bs[i] };
+    match decode_uleb32(raw, clo) {
+        #lebDecodeError -> (-1, -1, -1),
+        fc -> {
+            st = loop f {
+                initial .pos = fc.next_pos;
+                initial .sels = 0;
+                initial .brs = 0;
+                initial .loops = 0;
+                while f < fc.value && pos < chi;
+                match decode_uleb32(raw, pos) {
+                    #lebDecodeError -> {
+                        pos' = chi;
+                    },
+                    bsz -> {
+                        b_end = bsz.next_pos + bsz.value;
+                        loc_end = match decode_uleb32(raw, bsz.next_pos) {
+                            #lebDecodeError -> b_end,
+                            lc -> loop g {
+                                initial .lp = lc.next_pos;
+                                while g < lc.value && lp < b_end;
+                                lp' = match decode_uleb32(raw, lp) {
+                                    #lebDecodeError -> b_end,
+                                    dg -> dg.next_pos + 1,
+                                };
+                            }.lp,
+                        };
+                        ins = loop {
+                            initial .p = loc_end;
+                            initial .sc = sels;
+                            initial .bc = brs;
+                            initial .lc = loops;
+                            while p < b_end;
+                            op = raw[p];
+                            sc' = if op == WASM_OP[#select] then sc + 1 else sc;
+                            bc' = if op == WASM_OP[#if] || op == WASM_OP[#brIf] || op == WASM_OP[#brTable] {
+                                bc + 1
+                            } else { bc };
+                            lc' = if op == WASM_OP[#loop] then lc + 1 else lc;
+                            p' = skip_wasm_op_imms(raw, op, p + 1);
+                        };
+                        (pos', sels', brs', loops') = (b_end, ins.sc, ins.bc, ins.lc);
+                    },
+                };
+            };
+            (st.sels, st.brs, st.loops)
+        },
+    }
+}
+
+/// 1. Simple multi-function WASI module: `\0asm` header, `validate_core_module`, `validate_wasip1_module`,
+///    valid `"memory"`, `"_start"`, `"zed_main"`, `"add2"` exports, and `wasi_snapshot_preview1.proc_exit`.
+local test_basic_wasi_header_exports_imports() -> bool {
+    src = "add2(a: int[0..=1000], b: int[0..=1000]) -> int = a + b * 2;\n"
+        ++ "main() -> int = add2(10, 16);\n";
+    match compile_source_to_wasm32_wasi(src) {
+        #err(_) -> false,
+        bs -> {
+            hdr_ok = has_wasm_header(bs);
+            core_ok = wasm_validate_core_bytes(bs) is int;
+            wasi_ok = wasm_validate_wasip1_bytes(bs) is int;
+            (elo, ehi) = find_section_range(bs, WASM_SEC[#export]);
+            exp_ok = elo >= 0
+                && slice_contains_ascii(bs, elo, ehi, "memory")
+                && slice_contains_ascii(bs, elo, ehi, "_start")
+                && slice_contains_ascii(bs, elo, ehi, "zed_main")
+                && slice_contains_ascii(bs, elo, ehi, "add2");
+            (ilo, ihi) = find_section_range(bs, WASM_SEC[#import]);
+            imp_ok = ilo >= 0
+                && slice_contains_ascii(bs, ilo, ihi, "wasi_snapshot_preview1")
+                && slice_contains_ascii(bs, ilo, ihi, "proc_exit");
+            hdr_ok && core_ok && wasi_ok && exp_ok && imp_ok
+        },
+    }
+}
+
+/// 2. `@cryptosafe` constant-time function emits branchless `select` (`0x1B`), zero `if`/`br_if`/`br_table`,
+///    zero imports, and passes both core and WASI validation.
+local test_cryptosafe_branchless_select() -> bool {
+    src = "@cryptosafe\nct_pick(cond: int, a: int, b: int) -> int = if cond != 0 { a } else { b };\n";
+    match compile_source_to_wasm32_wasi(src) {
+        #err(_) -> false,
+        bs -> {
+            hdr_ok = has_wasm_header(bs);
+            core_ok = wasm_validate_core_bytes(bs) is int;
+            wasi_ok = wasm_validate_wasip1_bytes(bs) is int;
+            (ilo, _ihi) = find_section_range(bs, WASM_SEC[#import]);
+            no_imp = ilo < 0;
+            (elo, ehi) = find_section_range(bs, WASM_SEC[#export]);
+            exp_ok = elo >= 0 && slice_contains_ascii(bs, elo, ehi, "ct_pick");
+            (clo, chi) = find_section_range(bs, WASM_SEC[#code]);
+            (sel_c, br_c, _lp_c) = if clo >= 0 then code_sec_op_counts(bs, clo, chi) else (-1, -1, -1);
+            hdr_ok && core_ok && wasi_ok && no_imp && exp_ok && sel_c >= 1 && br_c == 0
+        },
+    }
+}
+
+/// 3. Structured CFG loops (`while`), nested branches (`if`/`else`), `break`, and multi-variable phis.
+local test_structured_cfg_loops_and_branches() -> bool {
+    src = "collatz_steps(n0: int[1..=10000]) -> int {\n"
+        ++ "    loop {\n"
+        ++ "        initial .n = n0;\n"
+        ++ "        initial .steps = 0;\n"
+        ++ "        while n > 1 && steps < 500;\n"
+        ++ "        n' = if n mod 2 == 0 { n div 2 } else { 3 * n + 1 };\n"
+        ++ "        steps' = steps + 1;\n"
+        ++ "    }.steps\n"
+        ++ "}\n"
+        ++ "sum_odd(lim: int[0..=500]) -> int {\n"
+        ++ "    loop i {\n"
+        ++ "        initial .acc = 0;\n"
+        ++ "        while i < lim;\n"
+        ++ "        if i mod 2 != 0 { acc' = acc + i; };\n"
+        ++ "    }.acc\n"
+        ++ "}\n"
+        ++ "main() -> int = collatz_steps(27) + sum_odd(50);\n";
+    match compile_source_to_wasm32_wasi(src) {
+        #err(_) -> false,
+        bs -> {
+            (clo, chi) = find_section_range(bs, WASM_SEC[#code]);
+            (_sel_c, _br_c, loop_c) = if clo >= 0 then code_sec_op_counts(bs, clo, chi) else (-1, -1, -1);
+            has_wasm_header(bs)
+                && wasm_validate_core_bytes(bs) is int
+                && wasm_validate_wasip1_bytes(bs) is int
+                && loop_c >= 2
+        },
+    }
+}
+
+/// 4. Multi-function `f64` math, `sqrt`, IEEE-754 comparisons, structs, arrays, and `.rodata` strings
+///    mirroring the C99-vs-Zed numerical benchmark kernels (`mandelbrot_avx` / `nbody` / `fft_audio_eq`).
+local test_multifunc_f64_struct_rodata_benchmark() -> bool {
+    src = "struct Vec2 { x: f64 = 0.0, y: f64 = 0.0 }\n"
+        ++ "step_vec(v: Vec2, dt: f64) -> Vec2 = Vec2(x: v.x + dt * v.y, y: v.y - dt * v.x);\n"
+        ++ "norm2(v: Vec2) -> f64 = sqrt(v.x * v.x + v.y * v.y);\n"
+        ++ "escape_iters(cx: f64, cy: f64, max_it: int[1..=256]) -> int {\n"
+        ++ "    loop {\n"
+        ++ "        initial .zx = 0.0;\n"
+        ++ "        initial .zy = 0.0;\n"
+        ++ "        initial .it = 0;\n"
+        ++ "        while it < max_it && zx * zx + zy * zy <= 4.0;\n"
+        ++ "        nzx = zx * zx - zy * zy + cx;\n"
+        ++ "        nzy = 2.0 * zx * zy + cy;\n"
+        ++ "        zx' = nzx;\n"
+        ++ "        zy' = nzy;\n"
+        ++ "        it' = it + 1;\n"
+        ++ "    }.it\n"
+        ++ "}\n"
+        ++ "label() -> Utf8String = \"bench_ok\";\n"
+        ++ "main() -> int {\n"
+        ++ "    v = step_vec(Vec2(x: 1.0, y: 0.5), 0.1);\n"
+        ++ "    d = norm2(v);\n"
+        ++ "    e = escape_iters(-0.743643, 0.131825, 64);\n"
+        ++ "    s = label();\n"
+        ++ "    if d > 0.5 && s.byte_len == 8 { e } else { 0 }\n"
+        ++ "}\n";
+    match compile_source_to_wasm32_wasi(src) {
+        #err(_) -> false,
+        bs -> {
+            (dlo, dhi) = find_section_range(bs, WASM_SEC[#data]);
+            has_data = dlo >= 0 && slice_contains_ascii(bs, dlo, dhi, "bench_ok");
+            (elo, ehi) = find_section_range(bs, WASM_SEC[#export]);
+            has_exps = elo >= 0
+                && slice_contains_ascii(bs, elo, ehi, "step_vec")
+                && slice_contains_ascii(bs, elo, ehi, "norm2")
+                && slice_contains_ascii(bs, elo, ehi, "escape_iters")
+                && slice_contains_ascii(bs, elo, ehi, "zed_main");
+            has_wasm_header(bs)
+                && wasm_validate_core_bytes(bs) is int
+                && wasm_validate_wasip1_bytes(bs) is int
+                && has_data
+                && has_exps
+        },
+    }
+}
+
+/// 5. Pure non-BigInt WASI module emits ONLY `wasi_snapshot_preview1.proc_exit` (zero `"env"` imports).
+local test_pure_wasi_zero_env_imports() -> bool {
+    src = "main() -> int = bitXor(40, 2);\n";
+    match compile_source_to_wasm32_wasi(src) {
+        #err(_) -> false,
+        bs -> {
+            (ilo, ihi) = find_section_range(bs, WASM_SEC[#import]);
+            imp_ok = ilo >= 0
+                && slice_contains_ascii(bs, ilo, ihi, "wasi_snapshot_preview1")
+                && slice_contains_ascii(bs, ilo, ihi, "proc_exit")
+                && !slice_contains_ascii(bs, ilo, ihi, "env");
+            (elo, ehi) = find_section_range(bs, WASM_SEC[#export]);
+            exp_ok = elo >= 0
+                && slice_contains_ascii(bs, elo, ehi, "memory")
+                && slice_contains_ascii(bs, elo, ehi, "_start")
+                && slice_contains_ascii(bs, elo, ehi, "zed_main");
+            has_wasm_header(bs)
+                && wasm_validate_core_bytes(bs) is int
+                && wasm_validate_wasip1_bytes(bs) is int
+                && imp_ok
+                && exp_ok
+        },
+    }
+}
+
+/// 6. Fail-closed negative controls: malformed source returns `#err(...)` and corrupted Wasm header fails.
+local test_fail_closed_negative_controls() -> bool {
+    bad_src = match compile_source_to_wasm32_wasi("broken(x: int) -> int = ;") {
+        #err(_) -> true,
+        _ -> false,
+    };
+    bad_hdr_bytes: [int[0..=255]] = [1, 2, 3, 4, 1, 0, 0, 0];
+    bad_hdr = wasm_validate_core_bytes(bad_hdr_bytes) is #wasmBadHeader;
+    bad_src && bad_hdr
+}
+
+main() -> int {
+    b0 = if test_basic_wasi_header_exports_imports() then 0 else 1;
+    b1 = if test_cryptosafe_branchless_select() then 0 else 2;
+    b2 = if test_structured_cfg_loops_and_branches() then 0 else 4;
+    b3 = if test_multifunc_f64_struct_rodata_benchmark() then 0 else 8;
+    b4 = if test_pure_wasi_zero_env_imports() then 0 else 16;
+    b5 = if test_fail_closed_negative_controls() then 0 else 32;
+    b0 + b1 + b2 + b3 + b4 + b5
+}

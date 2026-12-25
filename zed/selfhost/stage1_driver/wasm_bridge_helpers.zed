@@ -1,0 +1,499 @@
+//! CFG dominator-tree structuring, workspace signature planning, and scalar Low-ZIR-to-Wasm32 helpers
+//! (`zed/selfhost/stage1_driver/wasm_bridge_helpers.zed`, `PortCaps = []`).
+//!
+//! Pure module (`PortCaps = []`). Computes immediate dominators and sorted merge-child CSR tables in
+//! `O(B + E)` from `x64_full`'s `DomTree`, infers exact call-site signatures for user & `ExtPool` symbols,
+//! and lowers all scalar `IrFunc` instructions (`0..=51`) into `wasm_full/lower_ir` `ZIR_OP` streams.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_block_term_targets};
+import lower_bigint.{IR_INT_CHECKED};
+import lower_ir.{ZIR_INT_MODE, ZIR_OP, ZirBuilder, ZirFunc, zb_finish, zb_new, zb_op, zb_op1, zb_op2};
+import wasm_full.consts.{WASM_VAL};
+
+/// Linear memory scratch slots, `.rodata` base offset, and Wasm page geometry.
+WASM_MEM_CFG = { #scratchF64 -> 0, #scratchWordHi -> 8, #rodataBase -> 64, #pageBytes -> 65536 };
+
+/// Signed 64-bit minimum (`-2^63`) and unsigned 32-bit mask for IEEE-754 bit splits & unsigned compares.
+local NUM_K = { #i64Min -> -9223372036854775807 - 1, #u32Mask -> 4294967295, #shift32 -> 32 };
+
+/// Declared WebAssembly function import descriptor emitted in the Import section (`2`).
+struct WasmImportEntry { mod_name: Utf8String, field_name: Utf8String, param_types: [int], ret_type: int }
+
+/// Resolved Wasm signature and `@cryptosafe` metadata for one `ZirModule.funcs` slot.
+struct WasmFuncMeta { param_types: [int], ret_type: int, is_cryptosafe: bool }
+
+/// Precomputed dominator-tree structuring plan (`O(B)` beyond-relooper layout) for one reducible `IrFunc`.
+struct CfgPlan { nb: int, idom: [int], is_loop: [int], is_merge: [int], m_off: [int], m_csr: [int] }
+
+/// Converts an `x64_full` IR value type tag (`TY_I64`/`TY_F64`/`TY_WORD_PTR`) to Wasm value type byte.
+ir_ty_to_wasm(ty: int) -> int = if ty == TY[#f64] then WASM_VAL[#f64] else WASM_VAL[#i64];
+
+/// Appends a typed zero constant (`i64.const 0`, `f64.const 0.0`, `i32.const 0`, or no-op for void).
+zb_push_zero(b: ZirBuilder, wty: int) -> ZirBuilder = if wty == WASM_VAL[#blockVoid] { b } else if wty
+    == WASM_VAL[#f64] { zb_op2(b, ZIR_OP[#f64Const], 0, 0) } else if wty == WASM_VAL[#i32] {
+    zb_op1(b, ZIR_OP[#i32Const], 0)
+} else { zb_op1(b, ZIR_OP[#i64Const], 0) };
+
+/// Loads local [loc] onto the Wasm operand stack.
+local zb_get(b: ZirBuilder, loc: int) -> ZirBuilder = zb_op1(b, ZIR_OP[#localGet], loc);
+
+/// Stores the top of stack into local [dst].
+local zb_set(b: ZirBuilder, dst: int) -> ZirBuilder = zb_op1(b, ZIR_OP[#localSet], dst);
+
+/// Bitcasts local [loc] between `f64` and `i64` via linear-memory scratch slot `0`.
+local zb_bitcast_f64(b: ZirBuilder, loc: int, to_i64: bool) -> ZirBuilder {
+    st = if to_i64 then ZIR_OP[#f64Store] else ZIR_OP[#i64Store];
+    ld = if to_i64 then ZIR_OP[#i64Load] else ZIR_OP[#f64Load];
+    b0 = zb_get(zb_op1(b, ZIR_OP[#i32Const], WASM_MEM_CFG[#scratchF64]), loc);
+    zb_op1(zb_op1(zb_op1(b0, st, 0), ZIR_OP[#i32Const], WASM_MEM_CFG[#scratchF64]), ld, 0)
+}
+
+/// Loads local [loc] of type [from_ty] coerced to [to_ty] (bitcasting `i64 <-> f64` via scratch slot `0`).
+zb_get_typed(b: ZirBuilder, loc: int, from_ty: int, to_ty: int) -> ZirBuilder = if from_ty == to_ty {
+    zb_get(b, loc)
+} else if from_ty == WASM_VAL[#f64] && to_ty == WASM_VAL[#i64] {
+    zb_bitcast_f64(b, loc, true)
+} else if from_ty == WASM_VAL[#i64] && to_ty == WASM_VAL[#f64] {
+    zb_bitcast_f64(b, loc, false)
+} else if from_ty == WASM_VAL[#i64] && to_ty == WASM_VAL[#i32] {
+    zb_op(zb_get(b, loc), ZIR_OP[#i32WrapI64])
+} else { zb_op(zb_get(b, loc), ZIR_OP[#i64ExtendI32S]) };
+
+/// Appends an IEEE-754 `f64.const` from signed 64-bit bit pattern [bits].
+zb_push_f64_const(b: ZirBuilder, bits: int) -> ZirBuilder {
+    m = NUM_K[#u32Mask];
+    zb_op2(b, ZIR_OP[#f64Const], bitAnd(bits, m), bitAnd(shr(bits, NUM_K[#shift32]), m))
+}
+
+/// Computes canonical signature key string for `call_indirect` type matching.
+wasm_sig_key(ps: [int], rt: int) -> Utf8String {
+    p_str = loop k {
+        initial .s = "";
+        while k < ps.len;
+        t = gi(ps, k, 0);
+        s' = s ++ (if t == WASM_VAL[#f64] then "f" else if t == WASM_VAL[#i32] then "w" else "i");
+    }.s;
+    r_tag = if rt == WASM_VAL[#blockVoid] then "v" else if rt == WASM_VAL[#f64] then "f" else if rt
+        == WASM_VAL[#i32] then "w" else "i";
+    p_str ++ ":" ++ r_tag
+}
+
+/// Builds a stub `ZirFunc` matching signature `(ps, rt)` for an imported or indirect-sig entry.
+wasm_make_stub_func(ps: [int], rt: int) -> ZirFunc = zb_finish("", ps, rt, [], zb_push_zero(zb_new(), rt));
+
+/// Infers `(param_types, ret_type)` for one defined `IrFunc` from its `IR_PARAM` and `IR_RET*` ops.
+local infer_defined_sig(fn: IrFunc) -> ([int], int) {
+    b0 = gi(fn.block_len, 0, 0);
+    mp = loop k {
+        initial .m = 0;
+        while k < b0;
+        p = gi(fn.imm, k, 0) + 1;
+        m' = if gi(fn.ops, k, -1) == IR[#param] && p > m then p else m;
+    }.m;
+    ps = loop k {
+        initial .a = fill_ints(mp, WASM_VAL[#i64]);
+        while k < b0;
+        a' = if gi(fn.ops, k, -1) == IR[#param] {
+            si(a, gi(fn.imm, k, 0), ir_ty_to_wasm(gi(fn.types, k, 0)))
+        } else { a };
+    }.a;
+    rt = loop i {
+        initial .r = -1;
+        while i < fn.ops.len && r < 0;
+        op = gi(fn.ops, i, -1);
+        r' = if op == IR[#ret] then ir_ty_to_wasm(gi(fn.types, gi(fn.a0, i, 0), 0)) else if op
+            == IR[#ret_word] then WASM_VAL[#i64] else r;
+    }.r;
+    (ps, rt)
+}
+
+/// Propagates return types for tail-call-only functions from their direct callees.
+local propagate_tail_ret_tys(irs: [IrFunc], raw_rts: [int]) -> [int] = loop fi {
+    initial .rts = for i in 0..<raw_rts.len {
+        if gi(raw_rts, i, -1) >= 0 then gi(raw_rts, i, 0) else WASM_VAL[#i64]
+    };
+    while fi < irs.len;
+    if gi(raw_rts, fi, -1) < 0 {
+        f = irs[fi];
+        tr = loop i {
+            initial .r = -1;
+            while i < f.ops.len && r < 0;
+            sym = gi(f.a0, i, -1);
+            r' = if gi(f.ops, i, -1) == IR[#tail_call] && sym >= 0 && sym < irs.len then gi(
+                rts,
+                sym,
+                -1,
+            ) else r;
+        }.r;
+        rts' = if tr >= 0 then si(rts, fi, tr) else rts;
+    };
+}.rts;
+
+/// Extracts Wasm value types for [aln] call arguments starting at [ast] in [f].
+local call_arg_tys(f: IrFunc, ast: int, aln: int) -> [int] = for k in 0..<aln {
+    ir_ty_to_wasm(gi(f.types, gi(f.call_args, ast + k, 0), 0))
+};
+
+/// Classifies `ExtPool` int-RC helpers that are no-ops without BigInt (`1`=drop, `2`=dup/ret, `0`=other).
+wasm_elidable_int_rc(name: Utf8String) -> int = if name == "s1_int_drop" { 1 } else if name == "s1_int_dup"
+    || name == "s1_int_return_main" { 2 } else { 0 };
+
+/// Returns `true` iff any non-`@cryptosafe` function uses checked integer ops or BigInt producer helpers.
+wasm_mod_has_bigint(irs: [IrFunc], ext_names: [Utf8String], fn_cnt: int) -> bool = loop fi {
+    initial .bi = false;
+    while fi < fn_cnt && !bi;
+    f = irs[fi];
+    bi' = !f.cryptosafe
+        && loop i {
+            initial .h = false;
+            while i < f.ops.len && !h;
+            (op, sym) = (gi(f.ops, i, -1), gi(f.a0, i, -1));
+            is_chk = (op >= IR[#add] && op <= IR[#mod] || op == IR[#neg] || op == IR[#cmp])
+                && gi(f.imm, i, 0) == IR_INT_CHECKED;
+            is_eb = (op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call])
+                && sym >= fn_cnt
+                && sym < fn_cnt + ext_names.len
+                && wasm_elidable_int_rc(ext_names[sym - fn_cnt]) == 0
+                && ext_names[sym - fn_cnt].starts_with("s1_int_");
+            h' = is_chk || is_eb;
+        }.h;
+}.bi;
+
+/// Scans all `irs` to detect referenced `ExtPool` symbols and infer call-site signatures.
+wasm_scan_workspace_refs(irs: [IrFunc], ext_elide: [int], fn_cnt: int, ext_cnt: int, mod_has_bi: bool) -> (
+    [int],
+    [[int]],
+    [int],
+    [int],
+    [[int]],
+) {
+    def_ps0: [[int]] = for i in 0..<fn_cnt { infer_defined_sig(irs[i])[0] };
+    def_rt0: [int] = propagate_tail_ret_tys(irs, for i in 0..<fn_cnt { infer_defined_sig(irs[i])[1] });
+    st = loop fi {
+        initial .eu = fill_ints(ext_cnt, 0);
+        initial .ep: [[int]] = for _k in 0..<ext_cnt { [] };
+        initial .er = fill_ints(ext_cnt, WASM_VAL[#i64]);
+        initial .dp = def_ps0;
+        while fi < fn_cnt;
+        f = irs[fi];
+        (elide_ok, cur_rt) = (f.cryptosafe || !mod_has_bi, gi(def_rt0, fi, WASM_VAL[#i64]));
+        in_st = loop i {
+            initial .u = eu;
+            initial .p = ep;
+            initial .r = er;
+            initial .d = dp;
+            while i < f.ops.len;
+            op = gi(f.ops, i, -1);
+            if op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call] {
+                (sym, ast, aln) = (gi(f.a0, i, -1), gi(f.a1, i, 0), gi(f.a2, i, 0));
+                if sym >= fn_cnt && sym < fn_cnt + ext_cnt {
+                    ek = sym - fn_cnt;
+                    if !(elide_ok && gi(ext_elide, ek, 0) != 0) && gi(u, ek, 0) < 2 {
+                        rt = if op == IR[#tail_call] then cur_rt else ir_ty_to_wasm(gi(f.types, i, 0));
+                        u' = si(u, ek, 2);
+                        p' = p.set(ek, call_arg_tys(f, ast, aln)) else #outOfBounds -> @sentinel p;
+                        r' = si(r, ek, rt);
+                    };
+                } else if sym >= 0 && sym < fn_cnt && aln > d[sym].len {
+                    old_p = d[sym];
+                    ext_d = loop k {
+                        initial .acc = old_p;
+                        while old_p.len + k < aln;
+                        acc' = acc.push(
+                            ir_ty_to_wasm(gi(f.types, gi(f.call_args, ast + old_p.len + k, 0), 0)),
+                        );
+                    }.acc;
+                    d' = d.set(sym, ext_d) else #outOfBounds -> @sentinel d;
+                };
+            } else if op == IR[#sym_addr_abs64] || op == IR[#sym_addr_pc32] {
+                sym = gi(f.imm, i, -1);
+                if sym >= fn_cnt && sym < fn_cnt + ext_cnt && gi(u, sym - fn_cnt, 0) == 0 {
+                    u' = si(u, sym - fn_cnt, 1);
+                };
+            };
+        };
+        (eu', ep', er', dp') = (in_st.u, in_st.p, in_st.r, in_st.d);
+    };
+    (st.eu, st.ep, st.er, def_rt0, st.dp)
+}
+
+/// Registers any `IR_CALL_INDIRECT` / `IR_TAIL_CALL_INDIRECT` signatures missing from [metas0].
+wasm_collect_indirect_sigs(irs: [IrFunc], metas0: [WasmFuncMeta], def_rts: [int]) -> (
+    Map(Utf8String, int),
+    [WasmFuncMeta],
+    [ZirFunc],
+) {
+    base = loop i {
+        initial .m: Map(Utf8String, int) = Map();
+        while i < metas0.len;
+        k = wasm_sig_key(metas0[i].param_types, metas0[i].ret_type);
+        m' = if m.contains(k) then m else m.set(k, i);
+    }.m;
+    st = loop fi {
+        initial .m = base;
+        initial .ms = metas0;
+        initial .stubs: [ZirFunc] = [];
+        while fi < irs.len;
+        f = irs[fi];
+        cur_rt = gi(def_rts, fi, WASM_VAL[#i64]);
+        in_st = loop i {
+            initial .mm = m;
+            initial .mms = ms;
+            initial .ss = stubs;
+            while i < f.ops.len;
+            op = gi(f.ops, i, -1);
+            if op == IR[#call_indirect] || op == IR[#tail_call_indirect] {
+                ps = call_arg_tys(f, gi(f.a1, i, 0), gi(f.a2, i, 0));
+                rt = if op == IR[#tail_call_indirect] then cur_rt else ir_ty_to_wasm(gi(f.types, i, 0));
+                k = wasm_sig_key(ps, rt);
+                if !mm.contains(k) {
+                    mm' = mm.set(k, mms.len);
+                    mms' = mms.push(WasmFuncMeta(param_types: ps, ret_type: rt, is_cryptosafe: false));
+                    ss' = ss.push(wasm_make_stub_func(ps, rt));
+                };
+            };
+        };
+        (m', ms', stubs') = (in_st.mm, in_st.mms, in_st.ss);
+    };
+    (st.m, st.ms, st.stubs)
+}
+
+/// Recovers immediate dominators `idom[0..nb-1]` in `O(nb)` from Euler-tour [dom].
+local recover_idom_from_dom(nb: int, dom: DomTree) -> [int] {
+    inv = loop b {
+        initial .a = fill_ints(nb + 1, -1);
+        while b < nb;
+        t = gi(dom.tin, b, -1);
+        a' = if t >= 1 && t <= nb then si(a, t, b) else a;
+    }.a;
+    loop t {
+        initial .idom = fill_ints(nb, -1);
+        initial .stk = fill_ints(nb, 0);
+        initial .sp = 0;
+        while t < nb;
+        u = gi(inv, t + 1, -1);
+        if u >= 0 {
+            tu = gi(dom.tout, u, 0);
+            sp1 = loop {
+                initial .s = sp;
+                while s > 0 && gi(dom.tout, gi(stk, s - 1, 0), -1) < tu;
+                s' = s - 1;
+            }.s;
+            idom' = if sp1 > 0 then si(idom, u, gi(stk, sp1 - 1, -1)) else idom;
+            (stk', sp') = (si(stk, sp1, u), sp1 + 1);
+        };
+    }.idom
+}
+
+/// Builds loop-header flags, merge-node flags, and ascending-RPO merge-child CSR lists for [fn].
+wasm_build_cfg_plan(fn: IrFunc) -> CfgPlan | #invalidCfg = match ir_build_dom_tree(fn) {
+    #invalidIr -> #invalidCfg,
+    dom -> {
+        nb = fn.num_blocks;
+        idom = recover_idom_from_dom(nb, dom);
+        ed = loop b {
+            initial .lp = fill_ints(nb, 0);
+            initial .fp = fill_ints(nb, 0);
+            while b < nb;
+            (op, t0, t1) = ir_dom_block_term_targets(fn, b);
+            (lp1, fp1) = if (op == IR[#jmp] || op == IR[#br_if]) && t0 >= 0 && t0 < nb {
+                if t0 <= b then (si(lp, t0, 1), fp) else (lp, si(fp, t0, gi(fp, t0, 0) + 1))
+            } else { (lp, fp) };
+            (lp', fp') = if op == IR[#br_if] && t1 >= 0 && t1 < nb && t1 != t0 {
+                if t1 <= b then (si(lp1, t1, 1), fp1) else (lp1, si(fp1, t1, gi(fp1, t1, 0) + 1))
+            } else { (lp1, fp1) };
+        };
+        is_merge = for b in 0..<nb { if b > 0 && gi(ed.fp, b, 0) >= 2 then 1 else 0 };
+        cnt = loop c {
+            initial .a = fill_ints(nb + 1, 0);
+            while c < nb;
+            p = gi(idom, c, -1);
+            a' = if gi(is_merge, c, 0) != 0 && p >= 0 && p < nb then si(a, p + 1, gi(a, p + 1, 0) + 1) else a;
+        }.a;
+        m_off = loop v {
+            initial .o = cnt;
+            while v < nb;
+            o' = si(o, v + 1, gi(o, v + 1, 0) + gi(o, v, 0));
+        }.o;
+        m_csr = loop c {
+            initial .t = fill_ints(gi(m_off, nb, 0), 0);
+            initial .cur = for i in 0..<m_off.len { gi(m_off, i, 0) };
+            while c < nb;
+            p = gi(idom, c, -1);
+            if gi(is_merge, c, 0) != 0 && p >= 0 && p < nb {
+                pos = gi(cur, p, 0);
+                (t', cur') = (si(t, pos, c), si(cur, p, pos + 1));
+            };
+        }.t;
+        CfgPlan(nb:, idom:, is_loop: ed.lp, is_merge:, m_off:, m_csr:)
+    },
+};
+
+/// Loads two locals [l0] and [l1] sequentially onto the Wasm operand stack.
+local zb_get2(b: ZirBuilder, l0: int, l1: int) -> ZirBuilder = zb_get(zb_get(b, l0), l1);
+
+/// Emits signed or unsigned 64-bit integer comparison (`IR_CMP`) pushing `i64` `0` or `1`.
+local zb_emit_i64_cmp(b: ZirBuilder, l0: int, l1: int, cc: int, chk: int) -> ZirBuilder = if cc == CC[#b]
+    || cc == CC[#ae]
+    || cc == CC[#be]
+    || cc == CC[#a] {
+    b0 = zb_op(zb_op1(zb_get(b, l0), ZIR_OP[#i64Const], NUM_K[#i64Min]), ZIR_OP[#i64Xor]);
+    b1 = zb_op(zb_op1(zb_get(b0, l1), ZIR_OP[#i64Const], NUM_K[#i64Min]), ZIR_OP[#i64Xor]);
+    wop = if cc == CC[#b] then ZIR_OP[#i64LtS] else if cc == CC[#ae] then ZIR_OP[#i64GeS] else if cc
+        == CC[#be] then ZIR_OP[#i64LeS] else ZIR_OP[#i64GtS];
+    zb_op(zb_op(b1, wop), ZIR_OP[#i64ExtendI32U])
+} else {
+    wop = if cc == CC[#e] then ZIR_OP[#i64Eq] else if cc == CC[#ne] then ZIR_OP[#i64Ne] else if cc
+        == CC[#l] then ZIR_OP[#i64LtS] else if cc == CC[#ge] then ZIR_OP[#i64GeS] else if cc
+        == CC[#le] then ZIR_OP[#i64LeS] else if cc == CC[#g] then ZIR_OP[#i64GtS] else -1;
+    if wop < 0 then zb_op1(b, ZIR_OP[#i64Const], 0) else zb_op(
+        zb_op2(zb_get2(b, l0, l1), wop, 0, chk),
+        ZIR_OP[#i64ExtendI32U],
+    )
+};
+
+/// Emits NaN-exact IEEE-754 `f64` comparison (`IR_FCMP`) pushing `i64` `0` or `1`.
+local zb_emit_f64_cmp(b: ZirBuilder, l0: int, l1: int, cc: int) -> ZirBuilder {
+    raw = if cc == CC[#l] || cc == CC[#b] { zb_op(zb_get2(b, l0, l1), ZIR_OP[#f64Lt]) } else if cc == CC[#le]
+        || cc == CC[#be] { zb_op(zb_get2(b, l0, l1), ZIR_OP[#f64Le]) } else if cc == CC[#g] || cc == CC[#a] {
+        zb_op(zb_get2(b, l0, l1), ZIR_OP[#f64Gt])
+    } else if cc == CC[#ge] || cc == CC[#ae] { zb_op(zb_get2(b, l1, l0), ZIR_OP[#f64Le]) } else if cc
+        == CC[#e]
+        || cc == CC[#ne] {
+        b1 = zb_op(zb_get2(zb_op(zb_get2(b, l0, l1), ZIR_OP[#f64Le]), l1, l0), ZIR_OP[#f64Le]);
+        b2 = zb_op(b1, ZIR_OP[#i32And]);
+        if cc == CC[#ne] then zb_op(b2, ZIR_OP[#i32Eqz]) else b2
+    } else if cc == CC[#p] || cc == CC[#np] {
+        b1 = zb_op(zb_get2(zb_op(zb_get2(b, l0, l0), ZIR_OP[#f64Le]), l1, l1), ZIR_OP[#f64Le]);
+        b2 = zb_op(b1, ZIR_OP[#i32And]);
+        if cc == CC[#p] then zb_op(b2, ZIR_OP[#i32Eqz]) else b2
+    } else { zb_op1(b, ZIR_OP[#i32Const], 0) };
+    zb_op(raw, ZIR_OP[#i64ExtendI32U])
+}
+
+/// Emits a linear-memory `i32` base address with signed [disp], returning `(builder, nonneg_offset)`.
+local zb_emit_mem_addr(b: ZirBuilder, base_loc: int, disp: int) -> (ZirBuilder, int) {
+    b0 = zb_op(zb_get(b, base_loc), ZIR_OP[#i32WrapI64]);
+    if disp >= 0 then (b0, disp) else (zb_op(zb_op1(b0, ZIR_OP[#i32Const], disp), ZIR_OP[#i32Add]), 0)
+}
+
+/// Maps binary `i64` arithmetic/bitwise/shift `IrFunc` opcodes to `ZIR_OP` codes (`-1` if not binary).
+local map_i64_bin_op(op: int) -> int = if op == IR[#add] then ZIR_OP[#i64Add] else if op
+    == IR[#sub] then ZIR_OP[#i64Sub] else if op == IR[#mul] then ZIR_OP[#i64Mul] else if op
+    == IR[#div] then ZIR_OP[#i64DivS] else if op == IR[#mod] then ZIR_OP[#i64RemS] else if op
+    == IR[#and] then ZIR_OP[#i64And] else if op == IR[#or] then ZIR_OP[#i64Or] else if op
+    == IR[#xor] then ZIR_OP[#i64Xor] else if op == IR[#shl] then ZIR_OP[#i64Shl] else if op
+    == IR[#sar] then ZIR_OP[#i64ShrS] else if op == IR[#shr] then ZIR_OP[#i64ShrU] else -1;
+
+/// Emits integer ALU, `cmp`, `select`, `neg`, and bit-manipulation instructions into [dst_loc].
+local emit_int_scalar(
+    b: ZirBuilder,
+    op: int,
+    l0: int,
+    l1: int,
+    l2: int,
+    a2: int,
+    chk: int,
+    dst: int,
+) -> ZirBuilder {
+    bin = map_i64_bin_op(op);
+    val = if bin >= 0 {
+        zb_op2(
+            zb_get2(b, l0, l1),
+            bin,
+            0,
+            if op >= IR[#add] && op <= IR[#mod] then chk else ZIR_INT_MODE[#unchecked],
+        )
+    } else if op == IR[#neg] { zb_op2(zb_get(b, l0), ZIR_OP[#i64Neg], 0, chk) } else if op == IR[#cmp] {
+        zb_emit_i64_cmp(b, l0, l1, a2, chk)
+    } else if op == IR[#select] {
+        zb_op(
+            zb_op(zb_op1(zb_get(zb_get2(b, l1, l2), l0), ZIR_OP[#i64Const], 0), ZIR_OP[#i64Ne]),
+            ZIR_OP[#select],
+        )
+    } else {
+        uop = if op == IR[#popcnt] then ZIR_OP[#i64Popcnt] else if op
+            == IR[#lzcnt] then ZIR_OP[#i64Clz] else ZIR_OP[#i64Ctz];
+        zb_op(zb_get(b, l0), uop)
+    };
+    zb_set(val, dst)
+}
+
+/// Emits `f64` ALU, `sqrt`, `fcmp`, `i2f`, `f2i`, and `fma` instructions into [dst].
+local emit_f64_scalar(b: ZirBuilder, op: int, l0: int, l1: int, l2: int, a2: int, dst: int) -> ZirBuilder {
+    val = if op == IR[#fcmp] { zb_emit_f64_cmp(b, l0, l1, a2) } else if op == IR[#fsqrt]
+        || op == IR[#i2f]
+        || op == IR[#f2i] {
+        uop = if op == IR[#fsqrt] then ZIR_OP[#f64Sqrt] else if op
+            == IR[#i2f] then ZIR_OP[#f64ConvertI64S] else ZIR_OP[#i64TruncF64S];
+        zb_op(zb_get(b, l0), uop)
+    } else if op == IR[#fma] {
+        zb_op(zb_get(zb_op(zb_get2(b, l0, l1), ZIR_OP[#f64Mul]), l2), ZIR_OP[#f64Add])
+    } else {
+        fop = if op == IR[#fadd] then ZIR_OP[#f64Add] else if op == IR[#fsub] then ZIR_OP[#f64Sub] else if op
+            == IR[#fmul] then ZIR_OP[#f64Mul] else ZIR_OP[#f64Div];
+        zb_op(zb_get2(b, l0, l1), fop)
+    };
+    zb_set(val, dst)
+}
+
+/// Emits linear-memory load/store, `.rodata`, `word_hi`, `f64` bitcast, and `@cryptosafe` `wipe` ops.
+local emit_mem_misc_scalar(
+    b: ZirBuilder,
+    fn: IrFunc,
+    op: int,
+    l0: int,
+    l1: int,
+    im: int,
+    dst: int,
+) -> ZirBuilder = if op == IR[#load_i64] || op == IR[#load_f64] {
+    (b0, off) = zb_emit_mem_addr(b, l0, im);
+    zb_set(zb_op1(b0, if op == IR[#load_f64] then ZIR_OP[#f64Load] else ZIR_OP[#i64Load], off), dst)
+} else if op == IR[#store_i64] || op == IR[#store_f64] {
+    (b0, off) = zb_emit_mem_addr(b, l0, im);
+    zb_op1(zb_get(b0, l1), if op == IR[#store_f64] then ZIR_OP[#f64Store] else ZIR_OP[#i64Store], off)
+} else if op == IR[#rodata_addr] {
+    zb_set(zb_op1(b, ZIR_OP[#i64Const], WASM_MEM_CFG[#rodataBase] + im), dst)
+} else if op == IR[#rodata_f64] {
+    zb_set(zb_op1(zb_op1(b, ZIR_OP[#i32Const], WASM_MEM_CFG[#rodataBase] + im), ZIR_OP[#f64Load], 0), dst)
+} else if op == IR[#rodata_lut_load] {
+    b1 = zb_op(zb_op1(zb_op(zb_get(b, l0), ZIR_OP[#i32WrapI64]), ZIR_OP[#i32Const], 3), ZIR_OP[#i32Shl]);
+    zb_set(
+        zb_op1(
+            zb_op(zb_op1(b1, ZIR_OP[#i32Const], WASM_MEM_CFG[#rodataBase] + im), ZIR_OP[#i32Add]),
+            ZIR_OP[#i64Load],
+            0,
+        ),
+        dst,
+    )
+} else if op == IR[#word_hi] {
+    zb_set(zb_op1(zb_op1(b, ZIR_OP[#i32Const], WASM_MEM_CFG[#scratchWordHi]), ZIR_OP[#i64Load], 0), dst)
+} else if op == IR[#f64_to_bits] || op == IR[#f64_from_bits] {
+    zb_set(zb_bitcast_f64(b, l0, op == IR[#f64_to_bits]), dst)
+} else if op == IR[#wipe] {
+    zb_set(zb_push_zero(b, ir_ty_to_wasm(gi(fn.types, gi(fn.a0, dst, 0), 0))), l0)
+} else { b };
+
+/// Lowers one non-call, non-symbol, non-terminator `IrFunc` instruction [idx] onto [b].
+zb_emit_scalar_inst(b: ZirBuilder, fn: IrFunc, locs: [int], idx: int, chk: int) -> ZirBuilder {
+    op = gi(fn.ops, idx, -1);
+    if op == IR[#param] || op == IR[#block_param] { b } else if op == IR[#const_i64] {
+        zb_set(zb_op1(b, ZIR_OP[#i64Const], gi(fn.imm, idx, 0)), gi(locs, idx, 0))
+    } else if op == IR[#const_f64] {
+        zb_set(zb_push_f64_const(b, gi(fn.imm, idx, 0)), gi(locs, idx, 0))
+    } else {
+        (a0, a1, a2) = (gi(fn.a0, idx, 0), gi(fn.a1, idx, 0), gi(fn.a2, idx, 0));
+        (l0, l1, l2) = (gi(locs, a0, 0), gi(locs, a1, 0), gi(locs, a2, 0));
+        dst = if op == IR[#wipe] then idx else gi(locs, idx, 0);
+        if op >= IR[#add] && op <= IR[#select] || op >= IR[#popcnt] && op <= IR[#tzcnt] {
+            emit_int_scalar(b, op, l0, l1, l2, a2, chk, dst)
+        } else if op >= IR[#fadd] && op <= IR[#fma] { emit_f64_scalar(b, op, l0, l1, l2, a2, dst) } else {
+            emit_mem_misc_scalar(b, fn, op, l0, l1, gi(fn.imm, idx, 0), dst)
+        }
+    }
+}
