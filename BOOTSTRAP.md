@@ -28,7 +28,7 @@ The self-hosted compiler and bootstrap verification modules live in two layers:
 | Layer / Module | Role |
 | --- | --- |
 | [`zed/selfhost/zedc_full/boot_main.zed`](zed/selfhost/zedc_full/boot_main.zed) + [`zed/selfhost/stage1_driver/`](zed/selfhost/stage1_driver/main.zed) | Pure-Zed multi-module self-hosting compiler and multicall CLI (`zedc`, `zedi`, `zedsh`) compiling workspaces directly to native object files (`emit-obj`) and WASI (`wasm32-wasip1`) with zero Rust and zero Cranelift. |
-| [`zed/selfhost/stage1_driver/rt_shim.c`](zed/selfhost/stage1_driver/rt_shim.c) + [`zed/selfhost/zedc_full/mcp_tty_bridge.c`](zed/selfhost/zedc_full/mcp_tty_bridge.c) | Standalone ~14.7K-line C99 runtime shim (`14,656` lines) plus 165-line POSIX/Win32 raw-mode TTY bridge for interactive `zedc mcp install` (zero Rust, zero Cranelift, zero GC, zero `-lm`, both compiled with `-Wall -Wextra -Werror -fno-strict-aliasing`). |
+| [`zed/selfhost/stage1_driver/rt_shim.c`](zed/selfhost/stage1_driver/rt_shim.c) + [`zed/selfhost/zedc_full/mcp_tty_bridge.c`](zed/selfhost/zedc_full/mcp_tty_bridge.c) | Standalone ~16.5K-line C99 runtime shim plus 165-line POSIX/Win32 raw-mode TTY bridge for interactive `zedc mcp install` (zero Rust, zero Cranelift, zero GC, zero `-lm`, both compiled with `-Wall -Wextra -Werror -fno-strict-aliasing`). |
 | [`zed/bootstrap/stage1.zed`](zed/bootstrap/stage1.zed) + [`stage1/`](zed/bootstrap/stage1/manifest.zed) | Self-hosted frontend, ZIR elaborator, optimizer, certificate checker (`s1_verify_zir_cert`), bounded evaluator, and ELF planner. |
 | [`zed/bootstrap/fixpoint.zed`](zed/bootstrap/fixpoint.zed) | Hermetic fixpoint verifier, cross-directory path-invariance checker, and `zed.fixpoint.stage23.v1` JSON emitter. |
 | [`zed/bootstrap/ddc.zed`](zed/bootstrap/ddc.zed) + [`ddc/elf_audit.zed`](zed/bootstrap/ddc/elf_audit.zed) | Wheeler Diverse Double-Compiling (DDC) verifier, Trusting-Trust detector, post-link ELF64 `W^X` & x86-64 machine-code verifier, and `zed.tcb.ddc.v1` report emitter. |
@@ -37,7 +37,7 @@ The self-hosted compiler and bootstrap verification modules live in two layers:
 
 ### `rt_shim.c` Runtime Architecture
 
-`zed/selfhost/stage1_driver/rt_shim.c` (`14,656` lines of strict C99), linked alongside the 165-line POSIX/Win32 TTY bridge [`zed/selfhost/zedc_full/mcp_tty_bridge.c`](zed/selfhost/zedc_full/mcp_tty_bridge.c) and the 7-line CLI entry stub (`s1_cli_entry.c`), forms the minimal C99 host runtime boundary. It has zero `<math.h>` (`-lm`) or garbage-collector dependencies and provides:
+`zed/selfhost/stage1_driver/rt_shim.c` (~16.5K lines of strict C99), linked alongside the 165-line POSIX/Win32 TTY bridge [`zed/selfhost/zedc_full/mcp_tty_bridge.c`](zed/selfhost/zedc_full/mcp_tty_bridge.c) and the 7-line CLI entry stub (`s1_cli_entry.c`), forms the minimal C99 host runtime boundary. It has zero `<math.h>` (`-lm`) or garbage-collector dependencies and provides:
 
 - **Cross-Compiler & Cross-OS Portability (`§0`):** Unified macros for GCC, Clang, MinGW, and MSVC across Linux, macOS, and Windows (POSIX/Win32).
 - **Exact Deterministic Perceus Reference Counting (`§1`, `§1b`):** Deterministic heap refcounting with `rc == 1` in-place reuse, zero-leak exit verification (`ZED_S1_VERIFY_LIVE_ZERO=1`, asserting `g_s1_live_objects == 0`), and opt-in hardened audit checks (`ZED_RT_STRICT=1`).

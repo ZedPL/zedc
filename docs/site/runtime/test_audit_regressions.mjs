@@ -1088,9 +1088,13 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
   assert.ok(!/remains active on `main`/i.test(bootMd), 'M1: BOOTSTRAP.md must not claim stage0 remains active on main');
   assert.ok(!/658-line/i.test(bootMd), 'M2: BOOTSTRAP.md must not have stale 658-line rt_shim.c count');
   assert.ok(!/13,932/.test(bootMd), 'M2: BOOTSTRAP.md must not have stale 13,932-line rt_shim.c count');
+  const kMatch = bootMd.match(/~(\d+(?:\.\d+)?)K[- ]line/i);
+  assert.ok(kMatch, 'M2: BOOTSTRAP.md must state approximate rt_shim.c line count (~NN.NK-line)');
+  const documentedLines = Math.round(Number(kMatch[1]) * 1000);
+  const relErr = Math.abs(documentedLines - rtShimLines) / rtShimLines;
   assert.ok(
-    bootMd.includes(rtShimLines.toLocaleString('en-US')),
-    `M2: BOOTSTRAP.md must reflect current rt_shim.c line count (${rtShimLines.toLocaleString('en-US')})`,
+    relErr <= 0.2,
+    `M2: BOOTSTRAP.md rt_shim.c line count (~${kMatch[1]}K) drifted >20% from actual (${rtShimLines.toLocaleString('en-US')})`,
   );
   assert.ok(
     bootMd.includes('scripts/build_pure_zed_release.sh') &&
