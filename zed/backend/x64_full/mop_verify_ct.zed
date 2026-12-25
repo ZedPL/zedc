@@ -1,0 +1,458 @@
+//! Multi-block `@cryptosafe` machine-code secret-taint forward dataflow fixpoint verifier (`L6`).
+//!
+//! Pure module (`PortCaps = []`). Runs a finite-height monotone forward dataflow fixpoint over per-block
+//! `(gpr_sec, xmm_sec, slot_sec, flags, mem)` bitmasks (bitwise OR join at CFG merges/loop headers), rejects
+//! secret-dependent branches/addresses/shifts/shuffles and non-DOIT variable-latency ops (`idiv`/`cqo`/FP/
+//! traps) in any block, and verifies every `ret`/tail-call block scrubs all non-return secret-tainted
+//! registers and stack spill slots.
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, gi, si};
+import inst.{OP, REG};
+import mop_checks.{
+    DecodedStream,
+    InstFlags,
+    allow_rsp_mop,
+    bit_is_set,
+    bit_set,
+    build_checked_reloc_set,
+    ct_fp_mop_ok,
+    decode_with_pcs,
+    is_bad_frame_load,
+    is_fp_reg,
+};
+import mop_lower.{MOP, MOP_FLAG, MOP_SYS_K, MOp, isa_lower_x64_to_mops};
+import mop_verify_types.{
+    CT_K,
+    CtCfg,
+    CtEnv,
+    CtState,
+    FrameSnap,
+    all_insts_ct_ok,
+    all_insts_isa_ok,
+    build_ct_cfg,
+    empty_ct_state,
+    entry_ct_state,
+    mk_blk_inst_flags,
+    prop_ct_edge,
+    slot_is_sec,
+    slot_set,
+    slots_clean,
+};
+import x64_abi_consts.{ABI};
+import x64_enc_consts.{WIDTH};
+
+/// Post-fixpoint report certifying multi-block `@cryptosafe` constant-time safety.
+///
+/// ## Fields
+/// - [block_count]: Number of basic blocks partitioned from `.text`.
+/// - [inst_count]: Total canonical instructions decoded and checked.
+/// - [iterations]: Total worklist block evaluations executed to reach fixpoint.
+/// - [cmov_count]: Count of branchless `cmovcc` instructions.
+/// - [branch_count]: Count of public-condition `jcc_rel32` instructions.
+/// - [wipe_count]: Count of explicit spill/register zero-wipes.
+/// - [ret_count]: Count of reachable `ret` terminator blocks verified.
+struct CtFixpointReport {
+    block_count: int,
+    inst_count: int,
+    iterations: int,
+    cmov_count: int,
+    branch_count: int,
+    wipe_count: int,
+    ret_count: int,
+}
+
+/// Steps secret taint across one `MOP[#load]` in multi-block `@cryptosafe` mode.
+local step_blk_load(st: CtState, fr: FrameSnap, op: int, m: MOp, local_f: int) -> (CtState, bool) {
+    bad_addr = bit_is_set(st.gpr_sec, m.src1) || bit_is_set(st.gpr_sec, m.src2);
+    bad_fp_ld = is_bad_frame_load(op, m, local_f);
+    if bad_addr || bad_fp_ld { (st, false) } else {
+        (t, ok) = if op == OP[#pop_r] {
+            roff = fr.rsp_delta + (if fr.rbp_pushed then ABI[#stack_slot_bytes] else 0);
+            if fr.rbp_pushed && roff == 0 { (false, true) } else if roff < 0
+                && bitAnd(roff, ABI[#stack_slot_align_mask]) == 0 { (slot_is_sec(st, roff), true) } else {
+                (true, false)
+            }
+        } else if m.src1 == REG[#rbp]
+            && m.src2 < 0
+            && bitAnd(m.disp, ABI[#stack_slot_align_mask]) == 0
+            && m.disp < 0 { (slot_is_sec(st, m.disp), true) } else if m.src1 == REG[#rsp]
+            && m.src2 < 0
+            && m.disp >= 0
+            && m.disp < local_f {
+            roff = fr.rsp_delta + m.disp + (if fr.rbp_pushed then ABI[#stack_slot_bytes] else 0);
+            if roff < 0 && bitAnd(roff, ABI[#stack_slot_align_mask]) == 0 {
+                (slot_is_sec(st, roff), true)
+            } else { (st.mem_sec, true) }
+        } else if m.src1 < 0 && m.src2 < 0 { (false, true) } else { (st.mem_sec, true) };
+        st1 = if m.is_xmm then st with { xmm_sec = bit_set(st.xmm_sec, m.dst, t) } else st with {
+            gpr_sec = bit_set(st.gpr_sec, m.dst, t),
+        };
+        (st1, ok)
+    }
+}
+
+/// Steps secret taint across one `MOP[#store]` in multi-block `@cryptosafe` mode.
+local step_blk_store(st: CtState, fr: FrameSnap, op: int, m: MOp, fl: InstFlags, local_f: int) -> (
+    CtState,
+    bool,
+) {
+    bad_addr = bit_is_set(st.gpr_sec, m.src1);
+    is_wipe = m.flag == MOP_FLAG[#zero_wipe];
+    vt = !is_wipe && (if m.is_xmm then bit_is_set(st.xmm_sec, m.src2) else bit_is_set(st.gpr_sec, m.src2));
+    if bad_addr { (st, false) } else if op == OP[#push_r] {
+        roff = fl.new_rsp + (if fr.rbp_pushed || fl.push_rbp then ABI[#stack_slot_bytes] else 0);
+        if fl.push_rbp && roff == 0 { (st, !vt) } else if roff < 0
+            && bitAnd(roff, ABI[#stack_slot_align_mask]) == 0 { (slot_set(st, roff, vt), true) } else {
+            (st, false)
+        }
+    } else if m.src1 == REG[#rbp] {
+        bad_st = m.disp > -ABI[#stack_slot_bytes]
+            || m.disp < -local_f
+            || bitAnd(m.disp, ABI[#stack_slot_align_mask]) != 0;
+        if bad_st { (st, false) } else { (slot_set(st, m.disp, vt), true) }
+    } else if m.src1 == REG[#rsp] {
+        bad_sp = m.disp < 0
+            || bitAnd(m.disp, ABI[#stack_slot_align_mask]) != 0
+            || m.disp + ABI[#stack_slot_bytes] > local_f
+            || vt;
+        (st, !bad_sp)
+    } else { (st with { mem_sec = st.mem_sec || vt }, true) }
+}
+
+/// Steps secret taint across one `MOP[#set_reg]` micro-op.
+local step_blk_set_reg(st: CtState, m: MOp, setcc_full_zext: bool) -> (CtState, bool) {
+    if m.flag == MOP_FLAG[#const] {
+        st1 = if m.is_xmm then st with { xmm_sec = bit_set(st.xmm_sec, m.dst, false) } else st with {
+            gpr_sec = bit_set(st.gpr_sec, m.dst, false),
+        };
+        (st1, true)
+    } else if m.flag == MOP_FLAG[#setcc] {
+        t = if setcc_full_zext then st.flags_sec else st.flags_sec || bit_is_set(st.gpr_sec, m.src1);
+        (st with { gpr_sec = bit_set(st.gpr_sec, m.dst, t) }, !st.flags_fp)
+    } else if m.flag == MOP_FLAG[#var_shift] {
+        bad_cnt = bit_is_set(st.gpr_sec, m.src2);
+        t = bit_is_set(st.gpr_sec, m.src1) || bad_cnt;
+        (st with { gpr_sec = bit_set(st.gpr_sec, m.dst, t) }, !bad_cnt)
+    } else {
+        t = if m.flag == MOP_FLAG[#gpr_to_xmm] { bit_is_set(st.gpr_sec, m.src1) } else if m.flag
+            == MOP_FLAG[#xmm_to_gpr] { bit_is_set(st.xmm_sec, m.src1) } else if m.is_xmm {
+            bit_is_set(st.xmm_sec, m.src1) || bit_is_set(st.xmm_sec, m.src2)
+        } else { bit_is_set(st.gpr_sec, m.src1) || bit_is_set(st.gpr_sec, m.src2) };
+        st1 = if m.is_xmm then st with { xmm_sec = bit_set(st.xmm_sec, m.dst, t) } else st with {
+            gpr_sec = bit_set(st.gpr_sec, m.dst, t),
+        };
+        (st1, true)
+    }
+}
+
+/// Steps secret taint across a direct or indirect call micro-op using per-site argument masks when supplied.
+local step_blk_call(st: CtState, env: CtEnv, m: MOp, rel_off: int) -> (CtState, bool) {
+    if m.flag == MOP_SYS_K[#call_reg] && bit_is_set(st.gpr_sec, m.src1) { (st, false) } else {
+        def_pack = CT_K[#sysv_arg_gpr] + shl(CT_K[#sysv_arg_xmm], CT_K[#arg_xmm_shift]);
+        pack = if m.flag == MOP_SYS_K[#call_rel] {
+            env.call_arg_masks.get(rel_off) else #notFound -> @sentinel def_pack
+        } else { def_pack };
+        arg_g = bitAnd(pack, ABI[#reg_mask_all]);
+        arg_x = bitAnd(shr(pack, CT_K[#arg_xmm_shift]), ABI[#reg_mask_all]);
+        is_w = bitAnd(shr(pack, CT_K[#word_ret_shift]), 1) != 0;
+        g_in = bitAnd(st.gpr_sec, arg_g) != 0;
+        x_in = bitAnd(st.xmm_sec, arg_x) != 0;
+        if !g_in && !x_in && !st.mem_sec {
+            g1 = bit_set(st.gpr_sec, REG[#rax], false);
+            g2 = if is_w then bit_set(g1, REG[#rdx], false) else g1;
+            x1 = bit_set(st.xmm_sec, 0, false);
+            (st with { gpr_sec = g2, xmm_sec = x1, flags_sec = true, flags_fp = true }, true)
+        } else {
+            nx = if x_in then bitOr(st.xmm_sec, ABI[#reg_mask_all]) else bitOr(
+                st.xmm_sec,
+                CT_K[#xmm_scratch],
+            );
+            (
+                st with {
+                    gpr_sec = bitOr(st.gpr_sec, ABI[#sysv_caller_saved_gpr_mask]),
+                    xmm_sec = nx,
+                    flags_sec = true,
+                    flags_fp = true,
+                    mem_sec = true,
+                },
+                true,
+            )
+        }
+    }
+}
+
+/// Steps secret taint across non-memory `MOp`s (`branch`, `opaque`, `flags`, `ite`, `set_reg`, `sys`).
+local step_blk_non_mem(
+    st: CtState,
+    env: CtEnv,
+    m: MOp,
+    fl: InstFlags,
+    rel_off: int,
+    setcc_full_zext: bool,
+) -> (CtState, bool) = if m.kind == MOP[#branch] && m.flag == MOP_FLAG[#cond_branch] {
+    (st, !st.flags_sec && !st.flags_fp)
+} else if m.kind == MOP[#branch] && fl.is_rel_jmp {
+    ok = bitAnd(st.gpr_sec, CT_K[#tail_scrub_gpr]) == 0
+        && bitAnd(st.xmm_sec, CT_K[#xmm_scratch]) == 0
+        && slots_clean(st);
+    (st, ok)
+} else if m.kind == MOP[#opaque] {
+    sm = if m.is_xmm then st.xmm_sec else st.gpr_sec;
+    bad_ctrl = m.flag == MOP_FLAG[#secret_ctrl] && bit_is_set(sm, m.src1);
+    t = bit_is_set(sm, m.dst) || bit_is_set(sm, m.src1) || bit_is_set(sm, m.src2);
+    st1 = st with { flags_sec = st.flags_sec || t };
+    st2 = if m.is_xmm then st1 with { xmm_sec = bit_set(sm, m.dst, t) } else st1 with {
+        gpr_sec = bit_set(sm, m.dst, t),
+    };
+    (st2, !bad_ctrl)
+} else if m.kind == MOP[#flags] {
+    sm = if m.is_xmm then st.xmm_sec else st.gpr_sec;
+    fp_f = !m.is_xmm && (is_fp_reg(m.src1) || is_fp_reg(m.src2));
+    f_t = bit_is_set(sm, m.src1) || bit_is_set(sm, m.src2) || fp_f;
+    is_part = m.flag == MOP_FLAG[#partial_flags];
+    (
+        st with {
+            flags_sec = if is_part then st.flags_sec || f_t else f_t,
+            flags_fp = if is_part then st.flags_fp || fp_f else fp_f,
+        },
+        true,
+    )
+} else if m.kind == MOP[#ite] {
+    t = st.flags_sec || bit_is_set(st.gpr_sec, m.dst) || bit_is_set(st.gpr_sec, m.src1);
+    (st with { gpr_sec = bit_set(st.gpr_sec, m.dst, t) }, !st.flags_fp)
+} else if m.kind == MOP[#set_reg] { step_blk_set_reg(st, m, setcc_full_zext) } else if m.kind == MOP[#sys]
+    && (m.flag == MOP_SYS_K[#call_rel] || m.flag == MOP_SYS_K[#call_reg]) {
+    step_blk_call(st, env, m, rel_off)
+} else if m.kind == MOP[#sys] && m.flag == MOP_SYS_K[#jmp_reg] {
+    ok = !bit_is_set(st.gpr_sec, m.src1)
+        && bitAnd(st.gpr_sec, CT_K[#tail_scrub_gpr]) == 0
+        && bitAnd(st.xmm_sec, CT_K[#xmm_scratch]) == 0
+        && slots_clean(st);
+    (st, ok)
+} else if m.kind == MOP[#sys] && m.flag == MOP_SYS_K[#ret] {
+    non_ret_g = bitXor(ABI[#reg_mask_all], env.ret_gpr_mask);
+    non_ret_x = bitXor(ABI[#reg_mask_all], CT_K[#ret_xmm0]);
+    ok = bitAnd(st.gpr_sec, non_ret_g) == 0 && bitAnd(st.xmm_sec, non_ret_x) == 0 && slots_clean(st);
+    (st, ok)
+} else { (st, true) };
+
+/// Transfers `(CtState, FrameSnap)` across one instruction at index [k] inside a basic block.
+local step_blk_inst(st0: CtState, fr0: FrameSnap, env: CtEnv, k: int, b_end: int) -> (
+    CtState,
+    FrameSnap,
+    bool,
+) {
+    ins = env.ds.insts[k];
+    op = ins.op;
+    pc = gi(env.ds.pcs, k, 0);
+    npc = gi(env.ds.next_pcs, k, 0);
+    (fl, pre_ok) = mk_blk_inst_flags(fr0, ins, gi(env.cfg.is_rel, k, 0) != 0);
+    zext_next = op == OP[#setcc]
+        && k + 1 < b_end
+        && env.ds.insts[k + 1].op == OP[#movzx_r64_r8]
+        && env.ds.insts[k + 1].dst == ins.dst
+        && env.ds.insts[k + 1].src == ins.dst;
+    local_f = -fr0.rsp_delta - (if fr0.rbp_pushed then ABI[#stack_slot_bytes] else 0);
+    mops = isa_lower_x64_to_mops(ins, pc, npc);
+    rel_off = npc - WIDTH[#imm32_bytes];
+    mres = loop j {
+        initial .cs = st0;
+        initial .ok = pre_ok;
+        while j < mops.len && ok;
+        m = mops[j];
+        writes_gpr = m.kind == MOP[#set_reg]
+            || m.kind == MOP[#load]
+            || m.kind == MOP[#ite]
+            || m.kind == MOP[#opaque];
+        bad_rsp = writes_gpr && !m.is_xmm && m.dst == REG[#rsp] && !allow_rsp_mop(op, ins.dst, m);
+        bad_rbp = writes_gpr && !m.is_xmm && m.dst == REG[#rbp] && !(fl.rbp_init || fl.rbp_pop_m);
+        fp_ok = ct_fp_mop_ok(op, ins.dst, m, fl, fr0.rbp_set, fr0.rbp_popped);
+        if bad_rsp || bad_rbp || !fp_ok {
+            ok' = false;
+        } else {
+            (ns, sok) = if m.kind == MOP[#load] { step_blk_load(cs, fr0, op, m, local_f) } else if m.kind
+                == MOP[#store] { step_blk_store(cs, fr0, op, m, fl, local_f) } else {
+                step_blk_non_mem(cs, env, m, fl, rel_off, zext_next)
+            };
+            (cs', ok') = (ns, sok);
+        };
+    };
+    fr1 = FrameSnap(
+        rsp_delta: fl.new_rsp,
+        rbp_pushed: fr0.rbp_pushed || fl.push_rbp,
+        rbp_set: fr0.rbp_set || fl.rbp_init,
+        rbp_popped: fr0.rbp_popped || fl.rbp_pop_m,
+        in_ep: fl.in_ep,
+    );
+    (mres.cs, fr1, mres.ok)
+}
+
+/// Evaluates basic block [b] from entry `(st0, fr0)`, returning `(exit_st, exit_fr, ok)`.
+local eval_ct_block(env: CtEnv, b: int, st0: CtState, fr0: FrameSnap) -> (CtState, FrameSnap, bool) {
+    bs = gi(env.cfg.b_start, b, 0);
+    be = gi(env.cfg.b_end, b, 0);
+    res = loop k {
+        initial .cs = st0;
+        initial .cf = fr0;
+        initial .ok = true;
+        while bs + k < be && ok;
+        (ns, nf, iok) = step_blk_inst(cs, cf, env, bs + k, be);
+        (cs', cf', ok') = (ns, nf, iok);
+    };
+    (res.cs, res.cf, res.ok)
+}
+
+/// Counts summary instruction metrics and reachable `ret` blocks for [CtFixpointReport].
+local build_ct_report(ds: DecodedStream, cfg: CtCfg, vis: [int], iters: int) -> CtFixpointReport {
+    counts = loop k {
+        initial .cmov = 0;
+        initial .br = 0;
+        initial .wipe = 0;
+        while k < ds.insts.len;
+        ins = ds.insts[k];
+        op = ins.op;
+        is_w = op == OP[#store_zero_mem]
+            || (op == OP[#xor_rr] || op == EXT_OP[#xor32_rr] || op == OP[#xorpd]) && ins.dst == ins.src;
+        cmov' = cmov + (if op == OP[#cmovcc] then 1 else 0);
+        br' = br + (if op == OP[#jcc_rel32] then 1 else 0);
+        wipe' = wipe + (if is_w then 1 else 0);
+    };
+    rets = loop b {
+        initial .rc = 0;
+        while b < cfg.nb;
+        if gi(vis, b, 0) != 0 && ds.insts[gi(cfg.b_end, b, 1) - 1].op == OP[#ret] {
+            rc' = rc + 1;
+        };
+    }.rc;
+    CtFixpointReport(
+        block_count: cfg.nb,
+        inst_count: ds.insts.len,
+        iterations: iters,
+        cmov_count: counts.cmov,
+        branch_count: counts.br,
+        wipe_count: counts.wipe,
+        ret_count: rets,
+    )
+}
+
+/// Runs the finite-height multi-block `@cryptosafe` secret-taint forward fixpoint over an already-decoded
+/// instruction stream [ds].
+verify_ct_cfg_decoded(
+    ds: DecodedStream,
+    rel_set: Map(int, int),
+    init_secret_gpr_mask: int,
+    init_secret_xmm_mask: int,
+    allow_rdx_ret: bool,
+    call_arg_masks: Map(int, int),
+) -> CtFixpointReport | #ctViolation {
+    cfg = build_ct_cfg(ds, rel_set);
+    if !cfg.ok || cfg.nb <= 0 || !all_insts_ct_ok(ds, cfg) { #ctViolation } else {
+        ret_g = if allow_rdx_ret then CT_K[#ret_rax_rdx] else CT_K[#ret_rax];
+        env = CtEnv(ds:, cfg:, ret_gpr_mask: ret_g, call_arg_masks:);
+        nb = cfg.nb;
+        in_st0 = for b in 0..<nb {
+            if b == 0 then entry_ct_state(init_secret_gpr_mask, init_secret_xmm_mask) else empty_ct_state()
+        };
+        f0 = FrameSnap(rsp_delta: 0, rbp_pushed: false, rbp_set: false, rbp_popped: false, in_ep: false);
+        in_fr0 = for _ in 0..<nb { f0 };
+        max_iters = (nb + 1) * CT_K[#max_iter_per_blk];
+        fp = loop {
+            initial .in_st = in_st0;
+            initial .in_fr = in_fr0;
+            initial .vis = si(fill_ints(nb, 0), 0, 1);
+            initial .in_q = si(fill_ints(nb, 0), 0, 1);
+            initial .q = [0];
+            initial .head = 0;
+            initial .iters = 0;
+            initial .ok = true;
+            while head < q.len && ok && iters < max_iters;
+            b = gi(q, head, 0);
+            head' = head + 1;
+            iq0 = si(in_q, b, 0);
+            (ex_st, ex_fr, bok) = eval_ct_block(env, b, in_st[b], in_fr[b]);
+            iters' = iters + 1;
+            if !bok {
+                (in_q', ok') = (iq0, false);
+            } else {
+                (st1, fr1, v1, iq1, q1, ok1) = prop_ct_edge(
+                    gi(cfg.succ0, b, -1),
+                    ex_st,
+                    ex_fr,
+                    in_st,
+                    in_fr,
+                    vis,
+                    iq0,
+                    q,
+                );
+                if !ok1 {
+                    (in_st', in_fr', vis', in_q', q', ok') = (st1, fr1, v1, iq1, q1, false);
+                } else {
+                    (in_st', in_fr', vis', in_q', q', ok') = prop_ct_edge(
+                        gi(cfg.succ1, b, -1),
+                        ex_st,
+                        ex_fr,
+                        st1,
+                        fr1,
+                        v1,
+                        iq1,
+                        q1,
+                    );
+                };
+            };
+        };
+        if !fp.ok || fp.head < fp.q.len then #ctViolation else build_ct_report(ds, cfg, fp.vis, fp.iters)
+    }
+}
+
+/// Verifies raw x86-64 machine code [code] across all basic blocks with explicit return-register and
+/// per-call-site SysV argument-mask metadata.
+verify_cryptosafe_cfg_ex(
+    code: [int],
+    reloc_offs: [int],
+    host_features: int,
+    init_secret_gpr_mask: int,
+    init_secret_xmm_mask: int,
+    allow_rdx_ret: bool,
+    call_arg_masks: Map(int, int),
+) -> CtFixpointReport | #decodeError | #isaViolation | #meetsViolation | #ctViolation = match decode_with_pcs(
+    code,
+) {
+    #decodeError -> #decodeError,
+    ds -> {
+        (rel_set, rel_ok) = build_checked_reloc_set(reloc_offs, code.len);
+        if !rel_ok { #meetsViolation } else if !all_insts_isa_ok(ds, host_features) { #isaViolation } else {
+            verify_ct_cfg_decoded(
+                ds,
+                rel_set,
+                init_secret_gpr_mask,
+                init_secret_xmm_mask,
+                allow_rdx_ret,
+                call_arg_masks,
+            )
+        }
+    },
+};
+
+/// Verifies raw x86-64 machine code [code] across all basic blocks using a finite-height forward secret-taint
+/// fixpoint (fail-closed on decode, ISA, relocation, secret-branch/address/div, or unscrubbed-exit leaks).
+verify_cryptosafe_cfg(
+    code: [int],
+    reloc_offs: [int],
+    host_features: int,
+    init_secret_gpr_mask: int,
+    init_secret_xmm_mask: int,
+) -> CtFixpointReport
+    | #decodeError
+    | #isaViolation
+    | #meetsViolation
+    | #ctViolation = verify_cryptosafe_cfg_ex(
+    code,
+    reloc_offs,
+    host_features,
+    init_secret_gpr_mask,
+    init_secret_xmm_mask,
+    false,
+    Map(),
+);

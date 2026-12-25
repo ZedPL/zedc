@@ -1,0 +1,450 @@
+//! Red-Then-Green tests for L6 multi-block `@cryptosafe` machine-code secret-taint fixpoint
+//! (`mop_verify_ct.zed`) and L7 clean struct refactor (`mop_verify.zed`).
+//!
+//! Pure test module (`PortCaps = []`). Proves:
+//! 1. Multi-block `@cryptosafe` loops branching on a secret flag, accessing a secret address, running `idiv`,
+//!    or leaking a secret in an unscrubbed spill slot or non-return register at ANY `ret` are REJECTED
+//!    fail-closed (`#ctViolation`).
+//! 2. Multi-block `@cryptosafe` loops using public branch conditions + branchless `cmovcc` and scrubbing all
+//!    non-return secret registers & stack spill slots before every `ret` are ACCEPTED (`rc=0`).
+//! 3. Secret taint propagated across a loop back-edge (`bb1 -> bb2 -> bb1`) via a register or stack spill
+//!    slot is caught on the 2nd fixpoint iteration (with clean positive controls proving exact causality).
+//! 4. Public-vs-secret `call_rel32` active argument masks and existing single-block `mop_verify` invariants
+//!    remain 100% preserved.
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, patch_i32};
+import encode.{encode_inst_into};
+import inst.{CC, OP, REG, X64Inst, inst_mem, inst_ri, inst_rr, inst_zero, mk_inst};
+import isa_tiers.{TIER_BASELINE_MASK, TIER_V3_PLUS_MASK, TIER_V4_PLUS_MASK};
+import mop_verify.{VerifyReport, verify_machine_code};
+import mop_verify_ct.{CtFixpointReport, verify_cryptosafe_cfg, verify_cryptosafe_cfg_ex};
+import x64_abi_consts.{ABI};
+
+local TK = { #imm4 -> 4, #frame16 -> 16, #bad_byte -> 6, #rdi_mask -> 128, #rsi_mask -> 64 };
+
+local enc(buf: [int], ins: X64Inst) -> [int] = match encode_inst_into(buf, ins) {
+    #invalidInst -> buf,
+    b -> b,
+};
+
+local enc_all(buf0: [int], xs: [X64Inst]) -> [int] = loop i {
+    initial .b = buf0;
+    while i < xs.len;
+    b' = enc(b, xs[i]);
+}.b;
+
+local enc_pro(frame_bytes: int) -> [int] {
+    p0 = enc_all(
+        [],
+        [mk_inst(OP[#push_r], 0, REG[#rbp], 0, 0, 0, 0, 0), inst_rr(OP[#mov_rr], REG[#rbp], REG[#rsp])],
+    );
+    if frame_bytes > 0 then enc(p0, inst_ri(OP[#sub_ri], REG[#rsp], frame_bytes)) else p0
+}
+
+local enc_epi(buf0: [int], frame_bytes: int) -> [int] {
+    b1 = if frame_bytes > 0 then enc(buf0, inst_ri(OP[#add_ri], REG[#rsp], frame_bytes)) else buf0;
+    enc_all(b1, [mk_inst(OP[#pop_r], REG[#rbp], 0, 0, 0, 0, 0, 0), inst_zero(OP[#ret])])
+}
+
+local mk_jcc(cc: int) -> X64Inst = mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, cc, 0, 0);
+
+local mk_jmp() -> X64Inst = mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0);
+
+local patch_rel(code: [int], disp_off: int, target_off: int) -> [int] = patch_i32(
+    code,
+    disp_off,
+    target_off - (disp_off + TK[#imm4]),
+);
+
+/// Builds a 4-block `@cryptosafe` `cmov` loop (`rdi` secret, `rsi` public trip count):
+/// - `bb0`: spill `rdi` to `[rbp - 8]`, `xor ecx, ecx`, `mov rax, rdi`.
+/// - `bb1` (header): `cmp rcx, rsi; jge exit`.
+/// - `bb2` (body): reload `r8 = [rbp - 8]`, `r9 = rax ^ r8`, `test r8, r8`, `cmovne rax, r9`, optional secret
+///   branch (`bad_br`) / secret address (`bad_addr`) / `idiv` (`bad_idiv`), `rcx += 1`, `jmp bb1`.
+/// - `bb3` (exit): wipe `[rbp - 8]` (unless `skip_wipe`), scrub `rdi, r8, r9` (unless `skip_scrub`), `ret`.
+local build_ct_cmov_loop(
+    bad_br: bool,
+    bad_addr: bool,
+    bad_idiv: bool,
+    skip_wipe: bool,
+    skip_scrub: bool,
+) -> [int] {
+    b0 = enc_all(
+        enc_pro(TK[#frame16]),
+        [
+            inst_mem(OP[#store_mem], REG[#rbp], REG[#rdi], -8),
+            inst_rr(EXT_OP[#xor32_rr], REG[#rcx], REG[#rcx]),
+            inst_rr(OP[#mov_rr], REG[#rax], REG[#rdi]),
+        ],
+    );
+    hdr = b0.len;
+    b1 = enc_all(b0, [inst_rr(OP[#cmp_rr], REG[#rcx], REG[#rsi]), mk_jcc(CC[#ge])]);
+    j_exit = b1.len - TK[#imm4];
+    b2 = enc_all(
+        b1,
+        [
+            inst_mem(OP[#load_mem], REG[#r8], REG[#rbp], -8),
+            inst_rr(OP[#mov_rr], REG[#r9], REG[#rax]),
+            inst_rr(OP[#xor_rr], REG[#r9], REG[#r8]),
+            inst_rr(OP[#test_rr], REG[#r8], REG[#r8]),
+            mk_inst(OP[#cmovcc], REG[#rax], REG[#r9], 0, 0, CC[#ne], 0, 0),
+        ],
+    );
+    (b3, j_bad) = if bad_br {
+        bt = enc(b2, mk_jcc(CC[#ne]));
+        (bt, bt.len - TK[#imm4])
+    } else if bad_addr {
+        (enc(b2, mk_inst(OP[#load_sib], REG[#r9], REG[#rsi], REG[#r8], 3, 0, 0, 0)), -1)
+    } else if bad_idiv { (enc(b2, mk_inst(OP[#idiv_r], 0, REG[#r8], 0, 0, 0, 0, 0)), -1) } else { (b2, -1) };
+    b4 = enc_all(b3, [inst_ri(OP[#add_ri], REG[#rcx], 1), mk_jmp()]);
+    j_back = b4.len - TK[#imm4];
+    ex = b4.len;
+    b5 = if skip_wipe then b4 else enc(b4, inst_mem(OP[#store_zero_mem], REG[#rbp], 0, -8));
+    b6 = if skip_scrub {
+        enc_all(b5, [inst_rr(OP[#xor_rr], REG[#rdi], REG[#rdi]), inst_rr(OP[#xor_rr], REG[#r8], REG[#r8])])
+    } else {
+        enc_all(
+            b5,
+            [
+                inst_rr(OP[#xor_rr], REG[#rdi], REG[#rdi]),
+                inst_rr(OP[#xor_rr], REG[#r8], REG[#r8]),
+                inst_rr(OP[#xor_rr], REG[#r9], REG[#r9]),
+            ],
+        )
+    };
+    b7 = enc_epi(b6, TK[#frame16]);
+    c1 = patch_rel(patch_rel(b7, j_exit, ex), j_back, hdr);
+    if j_bad >= 0 then patch_rel(c1, j_bad, ex) else c1
+}
+
+/// Test 1: Valid multi-block `@cryptosafe` `cmov` loop with full spill & register scrubbing is ACCEPTED,
+/// while secret-flag branch, secret address, `idiv`, unscrubbed spill, or unscrubbed reg is REJECTED.
+local test_multiblock_cmov_loop_and_rejections() -> bool {
+    sg = TK[#rdi_mask];
+    good = build_ct_cmov_loop(false, false, false, false, false);
+    ok_ct = match verify_cryptosafe_cfg(good, [], TIER_V3_PLUS_MASK, sg, 0) {
+        (rep is CtFixpointReport) -> rep.block_count == 4
+            && rep.cmov_count == 1
+            && rep.branch_count == 1
+            && rep.ret_count == 1
+            && rep.iterations > rep.block_count,
+        _ -> false,
+    };
+    ok_vm = match verify_machine_code(good, [], TIER_V3_PLUS_MASK, true, sg, 0) {
+        (vr is VerifyReport) -> vr.cmov_count == 1 && vr.branch_count == 1 && vr.idiv_count == 0,
+        _ -> false,
+    };
+    b_br = build_ct_cmov_loop(true, false, false, false, false);
+    b_addr = build_ct_cmov_loop(false, true, false, false, false);
+    b_div = build_ct_cmov_loop(false, false, true, false, false);
+    b_wipe = build_ct_cmov_loop(false, false, false, true, false);
+    b_scrub = build_ct_cmov_loop(false, false, false, false, true);
+    rej_ct = verify_cryptosafe_cfg(b_br, [], TIER_V3_PLUS_MASK, sg, 0) is #ctViolation
+        && verify_cryptosafe_cfg(b_addr, [], TIER_V3_PLUS_MASK, sg, 0) is #ctViolation
+        && verify_cryptosafe_cfg(b_div, [], TIER_V3_PLUS_MASK, sg, 0) is #ctViolation
+        && verify_cryptosafe_cfg(b_wipe, [], TIER_V3_PLUS_MASK, sg, 0) is #ctViolation
+        && verify_cryptosafe_cfg(b_scrub, [], TIER_V3_PLUS_MASK, sg, 0) is #ctViolation;
+    rej_vm = verify_machine_code(b_br, [], TIER_V3_PLUS_MASK, true, sg, 0) is #ctViolation
+        && verify_machine_code(b_addr, [], TIER_V3_PLUS_MASK, true, sg, 0) is #ctViolation
+        && verify_machine_code(b_wipe, [], TIER_V3_PLUS_MASK, true, sg, 0) is #ctViolation
+        && verify_machine_code(b_scrub, [], TIER_V3_PLUS_MASK, true, sg, 0) is #ctViolation;
+    ok_ct && ok_vm && rej_ct && rej_vm
+}
+
+/// Builds a loop testing back-edge secret taint propagation (`bb1 -> bb2 -> bb1`):
+/// - `mode == 0`: clean positive control (`rcx += 1` public; `cmov` on `rax`; scrubbed exit).
+/// - `mode == 1`: back-edge taints loop counter `rcx` (`xor rcx, rdi`) -> caught at `bb1` on 2nd iteration!
+/// - `mode == 2`: back-edge taints spill slot `[rbp - 8]`, reloaded in `bb1` for branch -> caught on 2nd
+///   iter!
+/// - `mode == 3`: back-edge spills secret to `[rbp - 8]` in `bb2`, exit `bb3` forgets wipe -> caught on 2nd
+///   iter!
+local build_backedge_taint_loop(mode: int) -> [int] {
+    b0 = enc_all(
+        enc_pro(TK[#frame16]),
+        [
+            inst_mem(OP[#store_zero_mem], REG[#rbp], 0, -8),
+            inst_rr(EXT_OP[#xor32_rr], REG[#rcx], REG[#rcx]),
+            inst_rr(OP[#mov_rr], REG[#rax], REG[#rdi]),
+        ],
+    );
+    hdr = b0.len;
+    b1 = if mode == 2 {
+        enc_all(
+            b0,
+            [
+                inst_mem(OP[#load_mem], REG[#r8], REG[#rbp], -8),
+                inst_rr(OP[#cmp_rr], REG[#r8], REG[#rsi]),
+                mk_jcc(CC[#ge]),
+            ],
+        )
+    } else { enc_all(b0, [inst_rr(OP[#cmp_rr], REG[#rcx], REG[#rsi]), mk_jcc(CC[#ge])]) };
+    j_exit = b1.len - TK[#imm4];
+    b2 = if mode == 1 { enc_all(b1, [inst_rr(OP[#xor_rr], REG[#rcx], REG[#rdi]), mk_jmp()]) } else if mode
+        == 2
+        || mode == 3 {
+        enc_all(
+            b1,
+            [
+                inst_mem(OP[#store_mem], REG[#rbp], REG[#rdi], -8),
+                inst_ri(OP[#add_ri], REG[#rcx], 1),
+                mk_jmp(),
+            ],
+        )
+    } else {
+        enc_all(
+            b1,
+            [
+                inst_rr(OP[#mov_rr], REG[#r9], REG[#rax]),
+                inst_rr(OP[#xor_rr], REG[#r9], REG[#rdi]),
+                inst_rr(OP[#test_rr], REG[#rdi], REG[#rdi]),
+                mk_inst(OP[#cmovcc], REG[#rax], REG[#r9], 0, 0, CC[#ne], 0, 0),
+                inst_ri(OP[#add_ri], REG[#rcx], 1),
+                mk_jmp(),
+            ],
+        )
+    };
+    j_back = b2.len - TK[#imm4];
+    ex = b2.len;
+    b3 = if mode == 3 { b2 } else { enc(b2, inst_mem(OP[#store_zero_mem], REG[#rbp], 0, -8)) };
+    b4 = enc_all(
+        b3,
+        [
+            inst_rr(OP[#xor_rr], REG[#rdi], REG[#rdi]),
+            inst_rr(OP[#xor_rr], REG[#r8], REG[#r8]),
+            inst_rr(OP[#xor_rr], REG[#r9], REG[#r9]),
+        ],
+    );
+    b5 = enc_epi(b4, TK[#frame16]);
+    patch_rel(patch_rel(b5, j_exit, ex), j_back, hdr)
+}
+
+/// Test 2: Back-edge taint propagation (`bb1 -> bb2 -> bb1`) via register, spill-slot branch, and spill-slot
+/// exit leak is caught on the 2nd fixpoint iteration, while the clean control passes.
+local test_backedge_second_iteration_fixpoint() -> bool {
+    sg = TK[#rdi_mask];
+    c_ok = build_backedge_taint_loop(0);
+    c_reg = build_backedge_taint_loop(1);
+    c_slot_br = build_backedge_taint_loop(2);
+    c_slot_ret = build_backedge_taint_loop(3);
+    pos_ok = match verify_cryptosafe_cfg(c_ok, [], TIER_V3_PLUS_MASK, sg, 0) {
+        (rep is CtFixpointReport) -> rep.block_count == 4 && rep.iterations >= 5 && rep.cmov_count == 1,
+        _ -> false,
+    };
+    neg_ok = verify_cryptosafe_cfg(c_reg, [], TIER_V3_PLUS_MASK, sg, 0) is #ctViolation
+        && verify_cryptosafe_cfg(c_slot_br, [], TIER_V3_PLUS_MASK, sg, 0) is #ctViolation
+        && verify_cryptosafe_cfg(c_slot_ret, [], TIER_V3_PLUS_MASK, sg, 0) is #ctViolation
+        && verify_machine_code(c_reg, [], TIER_V3_PLUS_MASK, true, sg, 0) is #ctViolation
+        && verify_machine_code(c_slot_br, [], TIER_V3_PLUS_MASK, true, sg, 0) is #ctViolation
+        && verify_machine_code(c_slot_ret, [], TIER_V3_PLUS_MASK, true, sg, 0) is #ctViolation;
+    pos_ok && neg_ok
+}
+
+/// Builds a two-`ret` `@cryptosafe` function (public early-return guard + main `ret`), optionally omitting
+/// the secret register scrub on the early `ret` block.
+local build_two_ret_fn(scrub_early: bool) -> [int] {
+    b0 = enc_all(
+        enc_pro(TK[#frame16]),
+        [
+            inst_mem(OP[#store_mem], REG[#rbp], REG[#rdi], -8),
+            inst_rr(OP[#test_rr], REG[#rsi], REG[#rsi]),
+            mk_jcc(CC[#le]),
+        ],
+    );
+    j_early = b0.len - TK[#imm4];
+    b1 = enc_all(
+        b0,
+        [
+            inst_mem(OP[#load_mem], REG[#rax], REG[#rbp], -8),
+            inst_mem(OP[#store_zero_mem], REG[#rbp], 0, -8),
+            inst_rr(OP[#xor_rr], REG[#rdi], REG[#rdi]),
+        ],
+    );
+    b2 = enc_epi(b1, TK[#frame16]);
+    early_pc = b2.len;
+    b3 = enc_all(
+        b2,
+        [inst_rr(EXT_OP[#xor32_rr], REG[#rax], REG[#rax]), inst_mem(OP[#store_zero_mem], REG[#rbp], 0, -8)],
+    );
+    b4 = if scrub_early then enc(b3, inst_rr(OP[#xor_rr], REG[#rdi], REG[#rdi])) else b3;
+    b5 = enc_epi(b4, TK[#frame16]);
+    patch_rel(b5, j_early, early_pc)
+}
+
+/// Test 3: Multi-exit `@cryptosafe` checks EVERY reachable `ret` block (passes when both scrub, rejects when
+/// either `ret` omits register scrub) and verifies per-call active argument masks cleanly.
+local test_multi_ret_and_call_arg_masks() -> bool {
+    sg = TK[#rdi_mask];
+    good_2r = build_two_ret_fn(true);
+    bad_2r = build_two_ret_fn(false);
+    ok_2r = match verify_cryptosafe_cfg(good_2r, [], TIER_V3_PLUS_MASK, sg, 0) {
+        (rep is CtFixpointReport) -> rep.ret_count == 2,
+        _ -> false,
+    };
+    rej_2r = verify_cryptosafe_cfg(bad_2r, [], TIER_V3_PLUS_MASK, sg, 0) is #ctViolation;
+    // Public 1-arg call (`rdi` public, `rsi` secret) inside a loop: `rax` stays public for loop bound `jge`,
+    // while `rsi` stays tainted and must be scrubbed at `ret`.
+    c0 = enc_all(
+        enc_pro(TK[#frame16]),
+        [inst_rr(OP[#mov_rr], REG[#r8], REG[#rdi]), inst_rr(EXT_OP[#xor32_rr], REG[#rcx], REG[#rcx])],
+    );
+    hdr = c0.len;
+    c1 = enc_all(
+        c0,
+        [inst_rr(OP[#mov_rr], REG[#rdi], REG[#r8]), mk_inst(OP[#call_rel32], 0, 0, 0, 0, 0, 0, 0)],
+    );
+    call_ro = c1.len - TK[#imm4];
+    c2 = enc_all(c1, [inst_rr(OP[#cmp_rr], REG[#rcx], REG[#rax]), mk_jcc(CC[#ge])]);
+    j_ex = c2.len - TK[#imm4];
+    c3 = enc_all(c2, [inst_ri(OP[#add_ri], REG[#rcx], 1), mk_jmp()]);
+    j_bk = c3.len - TK[#imm4];
+    ex = c3.len;
+    c4 = enc_all(
+        c3,
+        [inst_rr(OP[#mov_rr], REG[#rax], REG[#rsi]), inst_rr(OP[#xor_rr], REG[#rsi], REG[#rsi])],
+    );
+    call_loop = patch_rel(patch_rel(enc_epi(c4, TK[#frame16]), j_ex, ex), j_bk, hdr);
+    arg1_rdi = Map().set(call_ro, TK[#rdi_mask]);
+    // With exact 1-arg mask (`rdi` only) and secret in `rsi`: public call -> ACCEPTED!
+    ok_pub_call = verify_cryptosafe_cfg_ex(
+        call_loop,
+        [call_ro],
+        TIER_V3_PLUS_MASK,
+        TK[#rsi_mask],
+        0,
+        false,
+        arg1_rdi,
+    ) is CtFixpointReport;
+    // With default conservative all-6-arg mask (or when `rdi` itself is secret): REJECTED!
+    rej_cons_call = verify_cryptosafe_cfg(
+        call_loop,
+        [call_ro],
+        TIER_V3_PLUS_MASK,
+        TK[#rsi_mask],
+        0,
+    ) is #ctViolation
+        && verify_cryptosafe_cfg_ex(
+            call_loop,
+            [call_ro],
+            TIER_V3_PLUS_MASK,
+            TK[#rdi_mask],
+            0,
+            false,
+            arg1_rdi,
+        ) is #ctViolation;
+    ok_2r && rej_2r && ok_pub_call && rej_cons_call
+}
+
+/// Test 4 (L7 regression): Single-block `verify_machine_code` preserves exact decode, ISA, `Meets`, and CT
+/// behavior after splitting `VerifySt` into clean `FrameSt`/`SecretSt`/`VerifyCounters` sub-structs.
+local test_l7_single_block_verify_preserved() -> bool {
+    clean_sb = enc_epi(
+        enc_all(
+            enc_pro(TK[#frame16]),
+            [
+                inst_mem(OP[#store_mem], REG[#rbp], REG[#rdi], -8),
+                inst_rr(OP[#cmp_rr], REG[#rdi], REG[#rsi]),
+                mk_inst(OP[#cmovcc], REG[#rax], REG[#rdi], 0, 0, CC[#ne], 0, 0),
+                inst_mem(OP[#store_zero_mem], REG[#rbp], 0, -8),
+            ],
+        ),
+        TK[#frame16],
+    );
+    ok_sb = match verify_machine_code(clean_sb, [], TIER_V3_PLUS_MASK, true, ABI[#ct_secret_rdi_mask], 0) {
+        (vr is VerifyReport) -> vr.cmov_count == 1
+            && vr.wipe_count == 1
+            && vr.branch_count == 0
+            && vr.frame_depth == -24,
+        _ -> false,
+    };
+    raw_jcc = enc_all([], [mk_jcc(CC[#ne]), inst_zero(OP[#ret])]);
+    bad_shl = enc_all([], [mk_inst(OP[#shl_cl], REG[#rax], 0, 0, 0, 0, 0, 0), inst_zero(OP[#ret])]);
+    bad_rbp = enc_all([], [inst_rr(OP[#mov_rr], REG[#rbp], REG[#rdi]), inst_zero(OP[#ret])]);
+    bad_fma = enc_all([], [mk_inst(OP[#vfmadd213sd], 0, 1, 2, 0, 0, 0, 0), inst_zero(OP[#ret])]);
+    neg_ok = verify_machine_code([TK[#bad_byte]], [], TIER_BASELINE_MASK, false, 0, 0) is #decodeError
+        && verify_machine_code(bad_fma, [], TIER_BASELINE_MASK, false, 0, 0) is #isaViolation
+        && verify_machine_code(bad_rbp, [], TIER_V3_PLUS_MASK, true, 0, 0) is #meetsViolation
+        && verify_machine_code(raw_jcc, [], TIER_BASELINE_MASK, true, 0, 0) is #ctViolation
+        && verify_machine_code(bad_shl, [], TIER_V3_PLUS_MASK, true, 2, 0) is #ctViolation;
+    ok_sb && neg_ok
+}
+
+/// Test 5: Callee-saved `push`/`pop` frame-offset tracking (clean prologue `push rbx` restored by
+/// `xor rbx, rbx; pop rbx` ACCEPTED; pushing secret `rdi` and popping into `rbx` REJECTED) + tail-call and L7
+/// `mop_verify` edge regressions (`pshufb`, `load_sib`, `store [rsp]`, `call_reg`, `jmp_reg`).
+local test_callee_push_pop_and_mop_edges() -> bool {
+    sg = TK[#rdi_mask];
+    // Multi-block loop using callee-saved `rbx` for secret: `push rbp; mov rbp, rsp; push rbx; sub rsp, 8`.
+    p0 = enc_all(
+        [],
+        [
+            mk_inst(OP[#push_r], 0, REG[#rbp], 0, 0, 0, 0, 0),
+            inst_rr(OP[#mov_rr], REG[#rbp], REG[#rsp]),
+            mk_inst(OP[#push_r], 0, REG[#rbx], 0, 0, 0, 0, 0),
+            inst_ri(OP[#sub_ri], REG[#rsp], 8),
+            inst_rr(OP[#mov_rr], REG[#rbx], REG[#rdi]),
+            inst_rr(EXT_OP[#xor32_rr], REG[#rcx], REG[#rcx]),
+        ],
+    );
+    hdr = p0.len;
+    p1 = enc_all(p0, [inst_rr(OP[#cmp_rr], REG[#rcx], REG[#rsi]), mk_jcc(CC[#ge])]);
+    j_ex = p1.len - TK[#imm4];
+    p2 = enc_all(
+        p1,
+        [inst_rr(OP[#xor_rr], REG[#rbx], REG[#rdi]), inst_ri(OP[#add_ri], REG[#rcx], 1), mk_jmp()],
+    );
+    j_bk = p2.len - TK[#imm4];
+    ex = p2.len;
+    p3 = enc_all(
+        p2,
+        [
+            inst_rr(OP[#mov_rr], REG[#rax], REG[#rbx]),
+            inst_rr(OP[#xor_rr], REG[#rdi], REG[#rdi]),
+            inst_ri(OP[#add_ri], REG[#rsp], 8),
+            inst_rr(OP[#xor_rr], REG[#rbx], REG[#rbx]),
+            mk_inst(OP[#pop_r], REG[#rbx], 0, 0, 0, 0, 0, 0),
+            mk_inst(OP[#pop_r], REG[#rbp], 0, 0, 0, 0, 0, 0),
+            inst_zero(OP[#ret]),
+        ],
+    );
+    good_callee = patch_rel(patch_rel(p3, j_ex, ex), j_bk, hdr);
+    bad_push_sec = enc_all(
+        [],
+        [
+            mk_inst(OP[#push_r], 0, REG[#rbp], 0, 0, 0, 0, 0),
+            inst_rr(OP[#mov_rr], REG[#rbp], REG[#rsp]),
+            mk_inst(OP[#push_r], 0, REG[#rdi], 0, 0, 0, 0, 0),
+            inst_rr(OP[#xor_rr], REG[#rdi], REG[#rdi]),
+            mk_inst(OP[#pop_r], REG[#rbx], 0, 0, 0, 0, 0, 0),
+            mk_inst(OP[#pop_r], REG[#rbp], 0, 0, 0, 0, 0, 0),
+            inst_zero(OP[#ret]),
+        ],
+    );
+    bad_pshuf = enc_all([], [inst_rr(OP[#pshufb], 0, 1), inst_zero(OP[#ret])]);
+    bad_sib = enc_all(
+        [],
+        [mk_inst(OP[#load_sib], REG[#rax], REG[#rsi], REG[#rdi], 3, 0, 0, 0), inst_zero(OP[#ret])],
+    );
+    bad_rsp_st = enc_epi(
+        enc(enc_pro(TK[#frame16]), inst_mem(OP[#store_mem], REG[#rsp], REG[#rdi], 0)),
+        TK[#frame16],
+    );
+    bad_creg = enc_epi(enc(enc_pro(0), mk_inst(OP[#call_reg], 0, REG[#rdi], 0, 0, 0, 0, 0)), 0);
+    bad_jreg = enc_all([], [mk_inst(OP[#jmp_reg], 0, REG[#rdi], 0, 0, 0, 0, 0)]);
+    verify_cryptosafe_cfg(good_callee, [], TIER_V4_PLUS_MASK, sg, 0) is CtFixpointReport
+        && verify_machine_code(good_callee, [], TIER_V4_PLUS_MASK, true, sg, 0) is VerifyReport
+        && verify_cryptosafe_cfg(bad_push_sec, [], TIER_V3_PLUS_MASK, sg, 0) is #ctViolation
+        && verify_machine_code(bad_pshuf, [], TIER_V3_PLUS_MASK, true, 0, 2) is #ctViolation
+        && verify_machine_code(bad_sib, [], TIER_V3_PLUS_MASK, true, sg, 0) is #ctViolation
+        && verify_machine_code(bad_rsp_st, [], TIER_V3_PLUS_MASK, true, sg, 0) is #ctViolation
+        && verify_machine_code(bad_creg, [], TIER_V3_PLUS_MASK, true, sg, 0) is #ctViolation
+        && verify_machine_code(bad_jreg, [], TIER_V3_PLUS_MASK, true, sg, 0) is #ctViolation
+}
+
+/// Standalone RTG test entrypoint returning `0` on full pass (non-zero bitmask on failure).
+main() -> int = (if test_multiblock_cmov_loop_and_rejections() then 0 else 1)
+    + (if test_backedge_second_iteration_fixpoint() then 0 else 2)
+    + (if test_multi_ret_and_call_arg_masks() then 0 else 4)
+    + (if test_l7_single_block_verify_preserved() then 0 else 8)
+    + (if test_callee_push_pop_and_mop_edges() then 0 else 16);

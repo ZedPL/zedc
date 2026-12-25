@@ -1,0 +1,453 @@
+//! Shared state structs, multi-block CFG builder, and finite-height secret-taint lattice helpers for
+//! `mop_verify.zed` (`L7`) and `mop_verify_ct.zed` (`L6`) in `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Splits the 28-field `VerifySt` into clean frame, secret, and counter
+//! sub-structs plus per-instruction context records, and provides the bitmask lattice & machine CFG builder
+//! for multi-block `@cryptosafe` verification.
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, gi, si};
+import inst.{OP, REG, X64Inst};
+import isa_tiers.{isa_allows_evex_inst, isa_has_features, isa_inst_is_doit_safe, isa_inst_req_features};
+import mop_checks.{DecodedStream, InstFlags, is_fp_reg, step_rsp_delta};
+import x64_abi_consts.{ABI};
+import x64_enc_consts.{WIDTH};
+
+/// Bijective map: 1-bit verifier map/taint flags (`0` = clear, `1` = set, `2` = frameless entry mode).
+FLAG_BIT = { #clear <-> 0, #set <-> 1, #frameless <-> 2 };
+
+/// Bitmask and lattice-bound constants for multi-block `@cryptosafe` verification.
+CT_K = {
+    #max_slots -> 120,
+    #half_slots -> 60,
+    #mask60 -> 1152921504606846975,
+    #sysv_arg_gpr -> 966,
+    #sysv_arg_xmm -> 255,
+    #ret_rax -> 1,
+    #ret_rax_rdx -> 5,
+    #ret_xmm0 -> 1,
+    #xmm_scratch -> 49152,
+    #tail_scrub_gpr -> 64521,
+    #arg_xmm_shift -> 16,
+    #word_ret_shift -> 32,
+    #max_iter_per_blk -> 160,
+};
+
+// --- 1. L7 Clean Sub-Structs for `mop_verify.zed` ---
+
+/// Stack-frame and epilogue tracking sub-state for `Meets` + linear CT verification.
+struct FrameSt {
+    rsp_delta: int,
+    frame_depth: int,
+    frame_locked: bool,
+    rbp_pushed: bool,
+    rbp_set: bool,
+    rbp_popped: bool,
+    seen_term: bool,
+    in_epilogue: bool,
+    entry_ok_now: int,
+}
+
+/// 1-bit `#secret` taint and spill-zeroization sub-state for linear CT verification.
+struct SecretSt {
+    gpr_sec: int,
+    xmm_sec: int,
+    flags_sec: bool,
+    flags_fp: bool,
+    mem_sec: bool,
+    any_slot_sec: bool,
+    slot_sec: Map(int, int),
+    dirty_spills: Map(int, int),
+    dirty_count: int,
+}
+
+/// Decoded instruction and micro-operation summary counters.
+struct VerifyCounters {
+    mop_count: int,
+    cmov_count: int,
+    wipe_count: int,
+    branch_count: int,
+    intra_br_count: int,
+    guard_count: int,
+    idiv_count: int,
+}
+
+/// Composed verifier state threaded cleanly through `mop_verify.zed`.
+struct VerifySt {
+    ok_isa: bool,
+    ok_meets: bool,
+    ok_ct: bool,
+    frame: FrameSt,
+    sec: SecretSt,
+    cnt: VerifyCounters,
+}
+
+/// Function-wide immutable verification environment passed to `step_verify_inst`.
+struct VerifyCfg { pc_set: Map(int, int), rel_set: Map(int, int), host_features: int, cryptosafe: bool }
+
+/// Per-instruction micro-op verification context passed to `run_mops` and `step_ct_mop`.
+struct MopCtx {
+    op: int,
+    inst_dst: int,
+    fl: InstFlags,
+    cryptosafe: bool,
+    allow_rbp_pop_ct: bool,
+    prev_rbp_set: bool,
+    prev_rbp_popped: bool,
+}
+
+/// Constructs the initial empty [VerifySt] seeded with caller `#secret` GPR/XMM masks.
+mk_init_verify_st(init_secret_gpr_mask: int, init_secret_xmm_mask: int) -> VerifySt = VerifySt(
+    ok_isa: true,
+    ok_meets: true,
+    ok_ct: true,
+    frame: FrameSt(
+        rsp_delta: 0,
+        frame_depth: 0,
+        frame_locked: false,
+        rbp_pushed: false,
+        rbp_set: false,
+        rbp_popped: false,
+        seen_term: false,
+        in_epilogue: false,
+        entry_ok_now: FLAG_BIT[#clear],
+    ),
+    sec: SecretSt(
+        gpr_sec: init_secret_gpr_mask,
+        xmm_sec: init_secret_xmm_mask,
+        flags_sec: true,
+        flags_fp: true,
+        mem_sec: false,
+        any_slot_sec: false,
+        slot_sec: Map(),
+        dirty_spills: Map(),
+        dirty_count: 0,
+    ),
+    cnt: VerifyCounters(
+        mop_count: 0,
+        cmov_count: 0,
+        wipe_count: 0,
+        branch_count: 0,
+        intra_br_count: 0,
+        guard_count: 0,
+        idiv_count: 0,
+    ),
+);
+
+// --- 2. L6 Multi-Block `@cryptosafe` Lattice & CFG Helpers ---
+
+/// Finite-height abstract secret-taint state (`156` monotone bits; bitwise-OR join).
+struct CtState {
+    gpr_sec: int,
+    xmm_sec: int,
+    slot_sec_lo: int,
+    slot_sec_hi: int,
+    slot_overflow: bool,
+    flags_sec: bool,
+    flags_fp: bool,
+    mem_sec: bool,
+}
+
+/// Per-block stack-frame snapshot checked for exact consistency at every CFG join.
+struct FrameSnap { rsp_delta: int, rbp_pushed: bool, rbp_set: bool, rbp_popped: bool, in_ep: bool }
+
+/// Decoded machine basic-block CFG used by the forward fixpoint solver.
+struct CtCfg { nb: int, b_start: [int], b_end: [int], succ0: [int], succ1: [int], is_rel: [int], ok: bool }
+
+/// Read-only verification parameters threaded through block and instruction transfer helpers.
+struct CtEnv { ds: DecodedStream, cfg: CtCfg, ret_gpr_mask: int, call_arg_masks: Map(int, int) }
+
+set_ct_st(xs: [CtState], i: int, v: CtState) -> [CtState] = if i >= 0 && i < xs.len then xs.set(i, v) else xs;
+
+set_fr_sn(xs: [FrameSnap], i: int, v: FrameSnap) -> [FrameSnap] = if i >= 0 && i < xs.len then xs.set(
+    i,
+    v,
+) else xs;
+
+empty_ct_state() -> CtState = CtState(
+    gpr_sec: 0,
+    xmm_sec: 0,
+    slot_sec_lo: 0,
+    slot_sec_hi: 0,
+    slot_overflow: false,
+    flags_sec: false,
+    flags_fp: false,
+    mem_sec: false,
+);
+
+entry_ct_state(init_gpr: int, init_xmm: int) -> CtState = CtState(
+    gpr_sec: bitAnd(init_gpr, ABI[#reg_mask_all]),
+    xmm_sec: bitAnd(init_xmm, ABI[#reg_mask_all]),
+    slot_sec_lo: 0,
+    slot_sec_hi: 0,
+    slot_overflow: false,
+    flags_sec: true,
+    flags_fp: true,
+    mem_sec: false,
+);
+
+ct_join(a: CtState, b: CtState) -> CtState = CtState(
+    gpr_sec: bitOr(a.gpr_sec, b.gpr_sec),
+    xmm_sec: bitOr(a.xmm_sec, b.xmm_sec),
+    slot_sec_lo: bitOr(a.slot_sec_lo, b.slot_sec_lo),
+    slot_sec_hi: bitOr(a.slot_sec_hi, b.slot_sec_hi),
+    slot_overflow: a.slot_overflow || b.slot_overflow,
+    flags_sec: a.flags_sec || b.flags_sec,
+    flags_fp: a.flags_fp || b.flags_fp,
+    mem_sec: a.mem_sec || b.mem_sec,
+);
+
+ct_eq(a: CtState, b: CtState) -> bool = a.gpr_sec == b.gpr_sec
+    && a.xmm_sec == b.xmm_sec
+    && a.slot_sec_lo == b.slot_sec_lo
+    && a.slot_sec_hi == b.slot_sec_hi
+    && a.slot_overflow == b.slot_overflow
+    && a.flags_sec == b.flags_sec
+    && a.flags_fp == b.flags_fp
+    && a.mem_sec == b.mem_sec;
+
+frame_eq(a: FrameSnap, b: FrameSnap) -> bool = a.rsp_delta == b.rsp_delta
+    && a.rbp_pushed == b.rbp_pushed
+    && a.rbp_set == b.rbp_set
+    && a.rbp_popped == b.rbp_popped
+    && a.in_ep == b.in_ep;
+
+local slot_index(disp: int) -> int = if disp < 0 && bitAnd(disp, ABI[#stack_slot_align_mask]) == 0 then shr(
+    -disp,
+    3,
+)
+    - 1 else -1;
+
+slot_is_sec(st: CtState, disp: int) -> bool {
+    idx = slot_index(disp);
+    if idx < 0 { true } else if idx < CT_K[#half_slots] {
+        bitAnd(st.slot_sec_lo, shl(1, idx)) != 0
+    } else if idx < CT_K[#max_slots] { bitAnd(st.slot_sec_hi, shl(1, idx - CT_K[#half_slots])) != 0 } else {
+        st.slot_overflow
+    }
+}
+
+slot_set(st: CtState, disp: int, on: bool) -> CtState {
+    idx = slot_index(disp);
+    if idx < 0 { st with { slot_overflow = st.slot_overflow || on } } else if idx < CT_K[#half_slots] {
+        bit = shl(1, idx);
+        nlo = if on then bitOr(st.slot_sec_lo, bit) else bitAnd(st.slot_sec_lo, bitXor(CT_K[#mask60], bit));
+        st with { slot_sec_lo = nlo }
+    } else if idx < CT_K[#max_slots] {
+        bit = shl(1, idx - CT_K[#half_slots]);
+        nhi = if on then bitOr(st.slot_sec_hi, bit) else bitAnd(st.slot_sec_hi, bitXor(CT_K[#mask60], bit));
+        st with { slot_sec_hi = nhi }
+    } else { st with { slot_overflow = st.slot_overflow || on } }
+}
+
+slots_clean(st: CtState) -> bool = st.slot_sec_lo == 0 && st.slot_sec_hi == 0 && !st.slot_overflow;
+
+local is_cfg_term_op(op: int) -> bool = op == OP[#jcc_rel32]
+    || op == OP[#jmp_rel32]
+    || op == OP[#ret]
+    || op == OP[#jmp_reg]
+    || op == OP[#ud2];
+
+/// Computes successor block indices `(succ0, succ1, ok)` for every basic block in [ds].
+local build_cfg_edges(ds: DecodedStream, nb: int, ben: [int], bo: [int], bt: [int], ir: [int]) -> (
+    [int],
+    [int],
+    bool,
+) {
+    ed = loop b {
+        initial .s0 = fill_ints(nb, -1);
+        initial .s1 = fill_ints(nb, -1);
+        initial .ok = true;
+        while b < nb && ok;
+        last = gi(ben, b, 0) - 1;
+        op = ds.insts[last].op;
+        hrel = gi(ir, last, 0) != 0;
+        nxt = if b + 1 < nb then b + 1 else -1;
+        tb = gi(bo, gi(bt, last, -1), -1);
+        if op == OP[#jcc_rel32] {
+            if nxt < 0 || tb < 0 {
+                ok' = false;
+            } else {
+                (s0', s1') = (si(s0, b, nxt), si(s1, b, if tb == nxt then -1 else tb));
+            };
+        } else if op == OP[#jmp_rel32] && !hrel {
+            if tb < 0 {
+                ok' = false;
+            } else {
+                s0' = si(s0, b, tb);
+            };
+        } else if op != OP[#ret] && op != OP[#jmp_reg] && op != OP[#ud2] && !(op == OP[#jmp_rel32] && hrel) {
+            if nxt < 0 {
+                ok' = false;
+            } else {
+                s0' = si(s0, b, nxt);
+            };
+        };
+    };
+    (ed.s0, ed.s1, ed.ok)
+}
+
+/// Partitions [ds] into basic blocks and resolves intra-function branch targets against [rel_set].
+build_ct_cfg(ds: DecodedStream, rel_set: Map(int, int)) -> CtCfg {
+    n = ds.insts.len;
+    pc_idx = loop k {
+        initial .m: Map(int, int) = Map();
+        while k < n;
+        m*.set(gi(ds.pcs, k, 0), k);
+    }.m;
+    scan = loop k {
+        initial .ldr = fill_ints(n, 0);
+        initial .bt = fill_ints(n, -1);
+        initial .ir = fill_ints(n, 0);
+        initial .ok = n > 0;
+        while k < n && ok;
+        ins = ds.insts[k];
+        op = ins.op;
+        npc = gi(ds.next_pcs, k, 0);
+        hrel = rel_set.len > 0 && rel_set.contains(npc - WIDTH[#imm32_bytes]);
+        ir' = if hrel then si(ir, k, 1) else ir;
+        l0 = if k == 0 then si(ldr, 0, 1) else ldr;
+        if op == OP[#jcc_rel32] || op == OP[#jmp_rel32] && !hrel {
+            tidx = pc_idx.get(npc + ins.disp) else #notFound -> @sentinel -1;
+            if tidx < 0 {
+                (ok', ldr') = (false, l0);
+            } else {
+                l1 = si(l0, tidx, 1);
+                (ldr', bt') = (if k + 1 < n then si(l1, k + 1, 1) else l1, si(bt, k, tidx));
+            };
+        } else {
+            ldr' = if is_cfg_term_op(op) && k + 1 < n then si(l0, k + 1, 1) else l0;
+        };
+    };
+    if !scan.ok { CtCfg(nb: 0, b_start: [], b_end: [], succ0: [], succ1: [], is_rel: [], ok: false) } else {
+        part = loop k {
+            initial .bst: [int] = [];
+            initial .bo = fill_ints(n, 0);
+            while k < n;
+            bst1 = if gi(scan.ldr, k, 0) != 0 then bst.push(k) else bst;
+            (bst', bo') = (bst1, si(bo, k, bst1.len - 1));
+        };
+        nb = part.bst.len;
+        ben = for b in 0..<nb { if b + 1 < nb then gi(part.bst, b + 1, n) else n };
+        (s0, s1, ok) = build_cfg_edges(ds, nb, ben, part.bo, scan.bt, scan.ir);
+        CtCfg(nb:, b_start: part.bst, b_end: ben, succ0: s0, succ1: s1, is_rel: scan.ir, ok:)
+    }
+}
+
+/// Checks DOIT opcode safety, relocation discipline, and frame-pointer non-escape for all instructions.
+all_insts_ct_ok(ds: DecodedStream, cfg: CtCfg) -> bool = loop k {
+    initial .ok = true;
+    while k < ds.insts.len && ok;
+    ins = ds.insts[k];
+    op = ins.op;
+    hrel = gi(cfg.is_rel, k, 0) != 0;
+    doit_ok = op == OP[#jcc_rel32] || isa_inst_is_doit_safe(op);
+    rel_ok = (op != OP[#call_rel32] || hrel) && (op != OP[#lea_rip] && op != EXT_OP[#load_rip] || hrel);
+    lea_ok = (op != OP[#lea_mem] || !is_fp_reg(ins.src))
+        && (op != EXT_OP[#lea_sib] || !is_fp_reg(ins.src) && !is_fp_reg(ins.src2));
+    if !doit_ok || !rel_ok || !lea_ok {
+        ok' = false;
+    };
+}.ok;
+
+/// Checks Lemire ISA capability gating for every decoded instruction.
+all_insts_isa_ok(ds: DecodedStream, host_features: int) -> bool = loop k {
+    initial .ok = true;
+    while k < ds.insts.len && ok;
+    ins = ds.insts[k];
+    op = ins.op;
+    is_evex = op == OP[#vgf2p8affineqb] || op == OP[#vpermb] || op == OP[#vpdpbusd_zmm];
+    iok = if is_evex then isa_allows_evex_inst(host_features, ins) else isa_has_features(
+        host_features,
+        isa_inst_req_features(op),
+    );
+    if !iok {
+        ok' = false;
+    };
+}.ok;
+
+/// Returns `true` iff [ds] contains any intra-function conditional or non-relocated unconditional branch.
+has_intra_branch(ds: DecodedStream, rel_set: Map(int, int)) -> bool = loop k {
+    initial .found = false;
+    while k < ds.insts.len && !found;
+    op = ds.insts[k].op;
+    npc = gi(ds.next_pcs, k, 0);
+    hrel = rel_set.len > 0 && rel_set.contains(npc - WIDTH[#imm32_bytes]);
+    if op == OP[#jcc_rel32] || op == OP[#jmp_rel32] && !hrel {
+        found' = true;
+    };
+}.found;
+
+/// Propagates `(exit_st, exit_fr)` along one CFG edge into successor block [tgt], queuing [tgt] if its joined
+/// entry taint state grew monotonically.
+prop_ct_edge(
+    tgt: int,
+    exit_st: CtState,
+    exit_fr: FrameSnap,
+    in_st: [CtState],
+    in_fr: [FrameSnap],
+    vis: [int],
+    in_q: [int],
+    q: [int],
+) -> ([CtState], [FrameSnap], [int], [int], [int], bool) {
+    if tgt < 0 { (in_st, in_fr, vis, in_q, q, true) } else if gi(vis, tgt, 0) == 0 {
+        (
+            set_ct_st(in_st, tgt, exit_st),
+            set_fr_sn(in_fr, tgt, exit_fr),
+            si(vis, tgt, 1),
+            si(in_q, tgt, 1),
+            q.push(tgt),
+            true,
+        )
+    } else if !frame_eq(in_fr[tgt], exit_fr) { (in_st, in_fr, vis, in_q, q, false) } else {
+        joined = ct_join(in_st[tgt], exit_st);
+        if ct_eq(joined, in_st[tgt]) { (in_st, in_fr, vis, in_q, q, true) } else {
+            nq = if gi(in_q, tgt, 0) == 0 then q.push(tgt) else q;
+            (set_ct_st(in_st, tgt, joined), in_fr, vis, si(in_q, tgt, 1), nq, true)
+        }
+    }
+}
+
+/// Classifies instruction-level frame & epilogue preconditions for one instruction inside a CT basic block.
+mk_blk_inst_flags(fr0: FrameSnap, ins: X64Inst, hrel: bool) -> (InstFlags, bool) {
+    op = ins.op;
+    is_rel_jmp = op == OP[#jmp_rel32] && hrel;
+    in_ep = fr0.in_ep || op == OP[#pop_r] || op == OP[#add_ri] && ins.dst == REG[#rsp];
+    new_rsp = step_rsp_delta(fr0.rsp_delta, ins);
+    is_rbp_setup = op == OP[#mov_rr] && ins.dst == REG[#rbp] && ins.src == REG[#rsp];
+    pre_frame = !fr0.rbp_set && !fr0.in_ep;
+    fl = InstFlags(
+        is_rel_jmp:,
+        is_rel_call: op == OP[#call_rel32] && hrel,
+        is_rel_lea: (op == OP[#lea_rip] || op == OP[#movsd_rip] || op == EXT_OP[#load_rip]) && hrel,
+        is_term: op == OP[#ret] || op == OP[#jmp_reg] || is_rel_jmp,
+        in_ep:,
+        new_rsp:,
+        f_depth: 0,
+        f_locked: false,
+        rbp_init: pre_frame && fr0.rbp_pushed && fr0.rsp_delta == -ABI[#stack_slot_bytes] && is_rbp_setup,
+        rbp_pop_m: in_ep
+            && fr0.rbp_pushed
+            && !fr0.rbp_popped
+            && op == OP[#pop_r]
+            && ins.dst == REG[#rbp]
+            && new_rsp == 0,
+        push_rbp: pre_frame
+            && !fr0.rbp_pushed
+            && op == OP[#push_r]
+            && ins.src == REG[#rbp]
+            && fr0.rsp_delta == 0,
+    );
+    imm_rsp_ok = op != OP[#sub_ri] && op != OP[#add_ri]
+        || ins.dst != REG[#rsp]
+        || ins.imm > 0 && bitAnd(ins.imm, ABI[#stack_slot_align_mask]) == 0;
+    ep_ok = !fr0.in_ep
+        || op == OP[#pop_r]
+        || op == OP[#add_ri] && ins.dst == REG[#rsp]
+        || (op == OP[#xor_rr] || op == EXT_OP[#xor32_rr] || op == OP[#xorpd]) && ins.dst == ins.src
+        || fl.is_term
+        || op == OP[#nop];
+    term_fr_ok = !fl.is_term || new_rsp == 0 && (!fr0.rbp_pushed || fr0.rbp_popped || fl.rbp_pop_m);
+    (fl, imm_rsp_ok && ep_ok && term_fr_ok && new_rsp <= 0)
+}
