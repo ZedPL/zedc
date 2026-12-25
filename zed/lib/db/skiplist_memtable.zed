@@ -1,0 +1,497 @@
+//! Pure-Zed (`PortCaps = []`) deterministic array-arena skip-list memtable
+//! (`zed/lib/db/skiplist_memtable.zed`).
+//!
+//! Ordered `Bytes -> Bytes` LSM-style memtable ([SkipMemtable]) backed by a flat node arena ([SkipNode]) with
+//! deterministic tower heights, `O(log n)` point lookups ([memtable_get]), ordered range/prefix scans
+//! ([memtable_range], [memtable_scan_from], [memtable_prefix_scan]), tombstone deletion ([memtable_delete]),
+//! tombstone compaction ([memtable_compact]), and fail-closed verification ([memtable_verify_invariants]).
+
+PortCaps = [];
+
+/// Sentinel arena index indicating no successor node at a skip-list level.
+SKIPLIST_NIL = -1;
+
+/// Fixed arena index of the head sentinel node in every [SkipMemtable].
+SKIPLIST_HEAD = 0;
+
+/// Default maximum tower height (`1..=16`) used by [memtable_new].
+SKIPLIST_DEFAULT_MAX_LEVEL = 12;
+
+/// Hard upper bound on configurable tower height accepted by [memtable_with_config].
+SKIPLIST_MAX_LEVEL_CAP = 16;
+
+/// Default positive deterministic PRNG seed (`0x5EED1234`) used by [memtable_new].
+SKIPLIST_DEFAULT_SEED = 1592594996;
+
+/// Fail-closed error atoms returned by [SkipMemtable] lookups, scans, constructors, and verifiers.
+type MemtableErr = #notFound
+    | #tombstone
+    | #empty
+    | #invalidRange
+    | #invalidLimit
+    | #invalidConfig
+    | #corruptMemtable;
+
+/// Arena-allocated skip-list node storing [key], [value], [is_tombstone], [seq], [height], and [forward].
+struct SkipNode { key: Bytes, value: Bytes, is_tombstone: bool, seq: int, height: int, forward: [int] }
+
+/// Public entry view returned by lookups, extrema queries, and ordered scans.
+struct MemtableEntry { key: Bytes, value: Bytes, is_tombstone: bool, seq: int }
+
+/// Deterministic array-arena skip-list memtable mapping `Bytes -> Bytes` in unsigned byte order.
+struct SkipMemtable {
+    nodes: [SkipNode],
+    max_level: int,
+    level: int,
+    live_count: int,
+    tombstone_count: int,
+    next_seq: int,
+    approx_bytes: int,
+    rng_state: int,
+}
+
+/// Structural and accounting census returned by [memtable_verify_invariants].
+struct MemtableStats {
+    node_count: int,
+    live_count: int,
+    tombstone_count: int,
+    active_level: int,
+    max_level: int,
+    approx_bytes: int,
+    next_seq: int,
+}
+
+local RNG_CFG = { #mul -> 1103515245, #inc -> 12345, #mod -> 2147483647, #shift -> 8 };
+
+local bytes_cmp(a: Bytes, b: Bytes) -> int {
+    d = loop i {
+        initial .r = 0;
+        while i < a.len && i < b.len && r == 0;
+        r' = if a[i] < b[i] { -1 } else if a[i] > b[i] { 1 } else { 0 };
+    }.r;
+    if d != 0 { d } else if a.len < b.len { -1 } else if a.len > b.len { 1 } else { 0 }
+}
+
+local has_prefix(key: Bytes, pfx: Bytes) -> bool = key.len >= pfx.len
+    && loop i {
+        initial .ok = true;
+        while i < pfx.len && ok;
+        ok' = key[i] == pfx[i];
+    }.ok;
+
+local next_height(rng: int, max_level: int) -> (int, int) {
+    s0 = if rng <= 0 { SKIPLIST_DEFAULT_SEED } else { rng };
+    s1 = (s0 * RNG_CFG[#mul] + RNG_CFG[#inc]) mod RNG_CFG[#mod];
+    ns = if s1 <= 0 { 1 } else { s1 };
+    h = loop {
+        initial .lv = 1;
+        initial .b = shr(ns, RNG_CFG[#shift]);
+        while lv < max_level && bitAnd(b, 1) == 1;
+        lv' = lv + 1;
+        b' = shr(b, 1);
+    }.lv;
+    (h, ns)
+}
+
+local to_entry(nd: SkipNode) -> MemtableEntry = MemtableEntry(
+    key: nd.key,
+    value: nd.value,
+    is_tombstone: nd.is_tombstone,
+    seq: nd.seq,
+);
+
+local mk_empty_mt(max_level: int, seed: int) -> SkipMemtable {
+    hd = SkipNode(
+        key: Bytes(),
+        value: Bytes(),
+        is_tombstone: false,
+        seq: 0,
+        height: max_level,
+        forward: for _i in 0..<max_level { SKIPLIST_NIL },
+    );
+    SkipMemtable(
+        nodes: [hd],
+        max_level:,
+        level: 0,
+        live_count: 0,
+        tombstone_count: 0,
+        next_seq: 1,
+        approx_bytes: 0,
+        rng_state: seed,
+    )
+}
+
+local seek_ge(mt: SkipMemtable, key: Bytes) -> int = if mt.level <= 0 { SKIPLIST_NIL } else {
+    pred = loop step {
+        initial .cur = SKIPLIST_HEAD;
+        while step < mt.level;
+        lv = mt.level - 1 - step;
+        cur' = loop {
+            initial .c = cur;
+            while mt.nodes[c].forward[lv] != SKIPLIST_NIL
+                && bytes_cmp(mt.nodes[mt.nodes[c].forward[lv]].key, key) < 0;
+            c' = mt.nodes[c].forward[lv];
+        }.c;
+    }.cur;
+    mt.nodes[pred].forward[0]
+};
+
+local find_preds(mt: SkipMemtable, key: Bytes) -> [int] {
+    init_p = for _j in 0..<mt.max_level { SKIPLIST_HEAD };
+    if mt.level <= 0 { init_p } else {
+        loop step {
+            initial .cur = SKIPLIST_HEAD;
+            initial .preds = init_p;
+            while step < mt.level;
+            lv = mt.level - 1 - step;
+            adv = loop {
+                initial .c = cur;
+                while mt.nodes[c].forward[lv] != SKIPLIST_NIL
+                    && bytes_cmp(mt.nodes[mt.nodes[c].forward[lv]].key, key) < 0;
+                c' = mt.nodes[c].forward[lv];
+            }.c;
+            cur' = adv;
+            preds' = preds.set(lv, adv);
+        }.preds
+    }
+}
+
+local upsert_node(
+    mt: SkipMemtable,
+    key: Bytes,
+    value: Bytes,
+    is_tomb: bool,
+    seq: int,
+    adv: bool,
+) -> SkipMemtable {
+    preds = find_preds(mt, key);
+    cand = mt.nodes[preds[0]].forward[0];
+    nseq = if adv { mt.next_seq + 1 } else { mt.next_seq };
+    val = if is_tomb { Bytes() } else { value };
+    if cand != SKIPLIST_NIL && bytes_cmp(mt.nodes[cand].key, key) == 0 {
+        old = mt.nodes[cand];
+        upd = old with { value = val, is_tombstone = is_tomb, seq = seq };
+        dl = if old.is_tombstone && !is_tomb { 1 } else if !old.is_tombstone && is_tomb { -1 } else { 0 };
+        mt with {
+            nodes = mt.nodes.set(cand, upd),
+            live_count = mt.live_count + dl,
+            tombstone_count = mt.tombstone_count - dl,
+            next_seq = nseq,
+            approx_bytes = mt.approx_bytes + val.len - old.value.len,
+        }
+    } else {
+        (h, nrng) = next_height(mt.rng_state, mt.max_level);
+        idx = mt.nodes.len;
+        fwd = for lv in 0..<h { mt.nodes[preds[lv]].forward[lv] };
+        ns0 = mt.nodes.push(SkipNode(key:, value: val, is_tombstone: is_tomb, seq:, height: h, forward: fwd));
+        ns1 = loop lv {
+            initial .arr = ns0;
+            while lv < h;
+            p = preds[lv];
+            pn = arr[p];
+            arr' = arr.set(p, pn with { forward = pn.forward.set(lv, idx) });
+        }.arr;
+        mt with {
+            nodes = ns1,
+            level = if h > mt.level { h } else { mt.level },
+            live_count = mt.live_count + if is_tomb { 0 } else { 1 },
+            tombstone_count = mt.tombstone_count + if is_tomb { 1 } else { 0 },
+            next_seq = nseq,
+            approx_bytes = mt.approx_bytes + key.len + val.len,
+            rng_state = nrng,
+        }
+    }
+}
+
+local scan_chain(
+    mt: SkipMemtable,
+    s: int,
+    hi_on: bool,
+    hi: Bytes,
+    px_on: bool,
+    px: Bytes,
+    lim: int,
+    tomb: bool,
+) -> [MemtableEntry] = loop {
+    initial .cur = s;
+    initial .out: [MemtableEntry] = [];
+    while cur != SKIPLIST_NIL
+        && out.len < lim
+        && (!hi_on || bytes_cmp(mt.nodes[cur].key, hi) <= 0)
+        && (!px_on || has_prefix(mt.nodes[cur].key, px));
+    nd = mt.nodes[cur];
+    if tomb || !nd.is_tombstone {
+        out*.push(to_entry(nd));
+    };
+    cur' = nd.forward[0];
+}.out;
+
+local verify_level0(mt: SkipMemtable) -> (bool, int, int, int, int, int) {
+    n = mt.nodes.len;
+    st = loop {
+        initial .cur = mt.nodes[SKIPLIST_HEAD].forward[0];
+        initial .steps = 0;
+        initial .live = 0;
+        initial .tomb = 0;
+        initial .bytes = 0;
+        initial .max_h = 0;
+        initial .prev = SKIPLIST_NIL;
+        initial .ok = true;
+        while cur != SKIPLIST_NIL && ok;
+        if cur <= SKIPLIST_HEAD || cur >= n || steps >= n - 1 {
+            ok' = false;
+        } else {
+            nd = mt.nodes[cur];
+            ord = prev == SKIPLIST_NIL || bytes_cmp(mt.nodes[prev].key, nd.key) < 0;
+            ok' = nd.height >= 1
+                && nd.height <= mt.max_level
+                && nd.forward.len == nd.height
+                && nd.seq > 0
+                && nd.seq < mt.next_seq
+                && (!nd.is_tombstone || nd.value.len == 0)
+                && ord;
+            steps' = steps + 1;
+            live' = live + if nd.is_tombstone { 0 } else { 1 };
+            tomb' = tomb + if nd.is_tombstone { 1 } else { 0 };
+            bytes' = bytes + nd.key.len + nd.value.len;
+            max_h' = if nd.height > max_h { nd.height } else { max_h };
+            prev' = cur;
+            cur' = nd.forward[0];
+        };
+    };
+    (st.ok, st.steps, st.live, st.tomb, st.bytes, st.max_h)
+}
+
+local verify_upper_level(mt: SkipMemtable, lv: int) -> bool {
+    n = mt.nodes.len;
+    want = loop i {
+        initial .cnt = 0;
+        while i < n;
+        cnt' = cnt + if i > SKIPLIST_HEAD && mt.nodes[i].height > lv { 1 } else { 0 };
+    }.cnt;
+    st = loop {
+        initial .cur = mt.nodes[SKIPLIST_HEAD].forward[lv];
+        initial .steps = 0;
+        initial .prev = SKIPLIST_NIL;
+        initial .ok = true;
+        while cur != SKIPLIST_NIL && ok;
+        if cur <= SKIPLIST_HEAD || cur >= n || steps >= n {
+            ok' = false;
+        } else {
+            nd = mt.nodes[cur];
+            ord = prev == SKIPLIST_NIL || bytes_cmp(mt.nodes[prev].key, nd.key) < 0;
+            ok' = nd.height > lv && nd.forward.len == nd.height && ord;
+            steps' = steps + 1;
+            prev' = cur;
+            cur' = nd.forward[lv];
+        };
+    };
+    st.ok && st.steps == want && (lv < mt.level || st.steps == 0)
+}
+
+/// Creates an empty [SkipMemtable] using [SKIPLIST_DEFAULT_MAX_LEVEL] and [SKIPLIST_DEFAULT_SEED].
+memtable_new() -> SkipMemtable = mk_empty_mt(SKIPLIST_DEFAULT_MAX_LEVEL, SKIPLIST_DEFAULT_SEED);
+
+/// Creates an empty [SkipMemtable] with explicit [max_level] (`1..=16`) and positive [seed], or
+/// `#invalidConfig`.
+memtable_with_config(max_level: int, seed: int) -> SkipMemtable | MemtableErr = if max_level < 1
+    || max_level > SKIPLIST_MAX_LEVEL_CAP
+    || seed <= 0 { #invalidConfig } else { mk_empty_mt(max_level, seed) };
+
+/// Returns the number of live (non-tombstone) entries currently visible in [mt].
+memtable_len(mt: SkipMemtable) -> int = mt.live_count;
+
+/// Returns the number of tombstone markers currently stored in [mt].
+memtable_tombstone_count(mt: SkipMemtable) -> int = mt.tombstone_count;
+
+/// Returns total key nodes in the arena of [mt] (live plus tombstones, excluding [SKIPLIST_HEAD]).
+memtable_node_count(mt: SkipMemtable) -> int = if mt.nodes.len > 0 { mt.nodes.len - 1 } else { 0 };
+
+/// Returns `true` iff [mt] contains no live entries.
+memtable_is_empty(mt: SkipMemtable) -> bool = mt.live_count == 0;
+
+/// Returns the approximate payload byte footprint (keys plus live values) of [mt].
+memtable_approx_bytes(mt: SkipMemtable) -> int = mt.approx_bytes;
+
+/// Inserts or overwrites ([key], [value]) as a live entry in [mt] with a fresh monotonic sequence number.
+memtable_put(mt: SkipMemtable, key: Bytes, value: Bytes) -> SkipMemtable = upsert_node(
+    mt,
+    key,
+    value,
+    false,
+    mt.next_seq,
+    true,
+);
+
+/// Records a tombstone deletion marker for [key] in [mt] (updating in place or inserting a tombstone node).
+memtable_delete(mt: SkipMemtable, key: Bytes) -> SkipMemtable = upsert_node(
+    mt,
+    key,
+    Bytes(),
+    true,
+    mt.next_seq,
+    true,
+);
+
+/// Point-looks up [key] in [mt], returning its live value, `#tombstone` if deleted, or `#notFound`.
+memtable_get(mt: SkipMemtable, key: Bytes) -> Bytes | MemtableErr {
+    idx = seek_ge(mt, key);
+    if idx == SKIPLIST_NIL || bytes_cmp(mt.nodes[idx].key, key) != 0 {
+        #notFound
+    } else if mt.nodes[idx].is_tombstone { #tombstone } else { mt.nodes[idx].value }
+}
+
+/// Point-looks up [key] in [mt], returning its full [MemtableEntry] (including tombstones) or `#notFound`.
+memtable_get_entry(mt: SkipMemtable, key: Bytes) -> MemtableEntry | MemtableErr {
+    idx = seek_ge(mt, key);
+    if idx == SKIPLIST_NIL || bytes_cmp(mt.nodes[idx].key, key) != 0 { #notFound } else {
+        to_entry(mt.nodes[idx])
+    }
+}
+
+/// Returns `true` iff [key] has a live (non-tombstone) entry in [mt].
+memtable_contains(mt: SkipMemtable, key: Bytes) -> bool = match memtable_get_entry(mt, key) {
+    MemtableEntry(key: _, value: _, is_tombstone: t, seq: _) -> !t,
+    _ -> false,
+};
+
+/// Returns `true` iff [key] is currently marked with a tombstone in [mt].
+memtable_has_tombstone(mt: SkipMemtable, key: Bytes) -> bool = match memtable_get(mt, key) {
+    #tombstone -> true,
+    _ -> false,
+};
+
+/// Returns the lexicographically smallest live [MemtableEntry] in [mt], or `#empty`.
+memtable_min(mt: SkipMemtable) -> MemtableEntry | MemtableErr = if mt.live_count <= 0 { #empty } else {
+    idx = loop {
+        initial .c = mt.nodes[SKIPLIST_HEAD].forward[0];
+        while c != SKIPLIST_NIL && mt.nodes[c].is_tombstone;
+        c' = mt.nodes[c].forward[0];
+    }.c;
+    if idx == SKIPLIST_NIL { #empty } else { to_entry(mt.nodes[idx]) }
+};
+
+/// Returns the lexicographically largest live [MemtableEntry] in [mt], or `#empty`.
+memtable_max(mt: SkipMemtable) -> MemtableEntry | MemtableErr = if mt.live_count <= 0 { #empty } else {
+    tail = loop step {
+        initial .cur = SKIPLIST_HEAD;
+        while step < mt.level;
+        lv = mt.level - 1 - step;
+        cur' = loop {
+            initial .c = cur;
+            while mt.nodes[c].forward[lv] != SKIPLIST_NIL;
+            c' = mt.nodes[c].forward[lv];
+        }.c;
+    }.cur;
+    if tail != SKIPLIST_HEAD && !mt.nodes[tail].is_tombstone { to_entry(mt.nodes[tail]) } else {
+        last = loop {
+            initial .c = mt.nodes[SKIPLIST_HEAD].forward[0];
+            initial .best = SKIPLIST_NIL;
+            while c != SKIPLIST_NIL;
+            best' = if !mt.nodes[c].is_tombstone { c } else { best };
+            c' = mt.nodes[c].forward[0];
+        }.best;
+        if last == SKIPLIST_NIL { #empty } else { to_entry(mt.nodes[last]) }
+    }
+};
+
+/// Returns all entries in [mt] in ascending byte order, including tombstones iff [include_tombstones].
+memtable_entries(mt: SkipMemtable, include_tombstones: bool) -> [MemtableEntry] = scan_chain(
+    mt,
+    mt.nodes[SKIPLIST_HEAD].forward[0],
+    false,
+    Bytes(),
+    false,
+    Bytes(),
+    mt.nodes.len,
+    include_tombstones,
+);
+
+/// Returns up to [limit] entries in `[lo, hi]` (`#invalidLimit` if `< 0`, `#invalidRange` if [lo] `>` [hi]).
+memtable_range(
+    mt: SkipMemtable,
+    lo: Bytes,
+    hi: Bytes,
+    limit: int,
+    include_tombstones: bool,
+) -> [MemtableEntry] | MemtableErr = if limit < 0 { #invalidLimit } else if bytes_cmp(lo, hi) > 0 {
+    #invalidRange
+} else if limit == 0 || mt.nodes.len <= 1 { [] } else {
+    scan_chain(mt, seek_ge(mt, lo), true, hi, false, Bytes(), limit, include_tombstones)
+};
+
+/// Seeks to the first key `>= start` in [mt] and returns up to [limit] entries (`#invalidLimit` if `< 0`).
+memtable_scan_from(mt: SkipMemtable, start: Bytes, limit: int, include_tombstones: bool) -> [MemtableEntry]
+    | MemtableErr = if limit < 0 { #invalidLimit } else if limit == 0 || mt.nodes.len <= 1 { [] } else {
+    scan_chain(mt, seek_ge(mt, start), false, Bytes(), false, Bytes(), limit, include_tombstones)
+};
+
+/// Seeks to [prefix] in [mt] and returns up to [limit] entries starting with [prefix] (`#invalidLimit` if
+/// `< 0`).
+memtable_prefix_scan(mt: SkipMemtable, prefix: Bytes, limit: int, include_tombstones: bool) -> [MemtableEntry]
+    | MemtableErr = if limit < 0 { #invalidLimit } else if limit == 0 || mt.nodes.len <= 1 { [] } else {
+    scan_chain(mt, seek_ge(mt, prefix), false, Bytes(), true, prefix, limit, include_tombstones)
+};
+
+/// Compacts [mt] into a fresh arena containing only live entries, purging all tombstones while preserving
+/// `seq`.
+memtable_compact(mt: SkipMemtable) -> SkipMemtable = if mt.tombstone_count == 0 { mt } else {
+    live = memtable_entries(mt, false);
+    rebuilt = loop i {
+        initial .acc = mk_empty_mt(mt.max_level, mt.rng_state);
+        while i < live.len;
+        e = live[i];
+        acc' = upsert_node(acc, e.key, e.value, false, e.seq, false);
+    }.acc;
+    rebuilt with { next_seq = mt.next_seq }
+};
+
+/// Verifies arena bounds, tower heights, acyclicity, level ordering, and counters; returns [MemtableStats] or
+/// `#corruptMemtable`.
+memtable_verify_invariants(mt: SkipMemtable) -> MemtableStats | MemtableErr {
+    hdr_ok = mt.max_level >= 1
+        && mt.max_level <= SKIPLIST_MAX_LEVEL_CAP
+        && mt.level >= 0
+        && mt.level <= mt.max_level
+        && mt.nodes.len >= 1
+        && mt.live_count >= 0
+        && mt.tombstone_count >= 0
+        && mt.approx_bytes >= 0
+        && mt.next_seq >= 1;
+    if !hdr_ok { #corruptMemtable } else {
+        hd = mt.nodes[SKIPLIST_HEAD];
+        head_ok = hd.height == mt.max_level
+            && hd.forward.len == mt.max_level
+            && hd.key.len == 0
+            && hd.value.len == 0
+            && !hd.is_tombstone
+            && hd.seq == 0;
+        if !head_ok { #corruptMemtable } else {
+            (ok0, steps, live, tomb, bsz, max_h) = verify_level0(mt);
+            base_ok = ok0
+                && steps == mt.nodes.len - 1
+                && live == mt.live_count
+                && tomb == mt.tombstone_count
+                && bsz == mt.approx_bytes
+                && max_h == mt.level;
+            if !base_ok { #corruptMemtable } else {
+                up_ok = loop lv {
+                    initial .g = true;
+                    while lv < mt.max_level && g;
+                    g' = if lv == 0 { true } else { verify_upper_level(mt, lv) };
+                }.g;
+                if up_ok {
+                    MemtableStats(
+                        node_count: steps,
+                        live_count: live,
+                        tombstone_count: tomb,
+                        active_level: mt.level,
+                        max_level: mt.max_level,
+                        approx_bytes: bsz,
+                        next_seq: mt.next_seq,
+                    )
+                } else { #corruptMemtable }
+            }
+        }
+    }
+}
