@@ -1,0 +1,462 @@
+//! Static type-directed `.serializeText` IR lowering (`C35`, `PortCaps = []`) for `stage1_driver`.
+//!
+//! Generates canonical text serializers directly from each receiver's static `S1Type` using existing
+//! `rt_shim.c` string/formatting primitives (`s1_int_to_dec`, `s1_f64_bits_to_str`, `s1_bool_to_str`,
+//! `s1_rat_to_str`, `s1_str_replace`, `s1_str_concat`, `s1_str_join`, `s1_str_from_codepoint`), escaping
+//! strings canonically and rejecting non-serializable types (`#fn`, `#void`, `#mainArgs`) at compile time.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import inst.{CC_E};
+import ir.{IR_CMP, TY_F64, TY_I64};
+import stage1_driver.ir_build.{
+    irb_block_param,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_load_i64,
+    irb_open_block,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+};
+import stage1_driver.ir_build_ext.{irb_close_counted_loop, irb_mark_rc, irb_open_counted_loop};
+import stage1_driver.lower_box.{
+    box_val_to_word,
+    emit_rt_call,
+    lookup_struct_layout,
+    s1_struct_is_scalarized,
+    val_type_of,
+};
+import stage1_driver.lower_frames.{Emit, LowerVal};
+import stage1_driver.lower_num_alg_check.{hurwitz_is_int, hurwitz_tag};
+import stage1_driver.lower_union.{s1_non_atom_tag_id, s1_union_multi_non_atom};
+import stage1_driver.rc_lower.{emit_load_tagged_pair, emit_load_typed_word, emit_mark_word_ty};
+import stage1_driver.rc_meta.{RC_KIND, RC_LAYOUT};
+import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_expand_alias, s1_type_describe, s1_union_members_env};
+import stage1_driver.types.{CompileErr, ModuleEnv, err_check};
+
+/// ASCII codepoints used by canonical `.serializeText` formatting and string escaping.
+local SER_CP = {
+    #tab -> 9,
+    #lf -> 10,
+    #cr -> 13,
+    #dquote -> 34,
+    #lparen -> 40,
+    #rparen -> 41,
+    #comma -> 44,
+    #colon -> 58,
+    #lbrack -> 91,
+    #bslash -> 92,
+    #rbrack -> 93,
+    #lowerN -> 110,
+    #lowerR -> 114,
+    #lowerT -> 116,
+    #lbrace -> 123,
+    #rbrace -> 125,
+};
+
+/// Maximum static nesting depth for compile-time serializer expansion before dynamic fallback.
+local MAX_SER_DEPTH = 12;
+
+local ser_err(ty: S1Type) -> CompileErr = err_check(
+    "E_TYPE_MISMATCH: `serializeText` unsupported for non-serializable type `" ++ s1_type_describe(ty) ++ "`",
+);
+
+local emit_cp(fc: int, em: Emit, cp: int) -> (Emit, int) {
+    (b1, cv) = irb_const_i64(em.b, cp);
+    emit_rt_call(fc, Emit(b: b1, exts: em.exts), "s1_str_from_codepoint", [cv])
+}
+
+local emit_cat(fc: int, em: Emit, a: int, b: int) -> (Emit, int) = emit_rt_call(
+    fc,
+    em,
+    "s1_str_concat",
+    [a, b],
+);
+
+local emit_ascii_str(fc: int, em: Emit, s: Utf8String) -> (Emit, int) = if s.byte_len == 0 {
+    emit_rt_call(fc, em, "s1_str_empty", [])
+} else {
+    st = loop i {
+        initial .cur = em;
+        initial .acc = -1;
+        while i < s.byte_len;
+        b = s.byte_at(i) else #outOfBounds -> @sentinel 0;
+        (e1, ch) = emit_cp(fc, cur, b);
+        (cur', acc') = if acc < 0 then (e1, ch) else emit_cat(fc, e1, acc, ch);
+    };
+    (st.cur, st.acc)
+};
+
+local emit_wrap(fc: int, em: Emit, lo_cp: int, mid: int, hi_cp: int) -> (Emit, int) {
+    (e1, lb) = emit_cp(fc, em, lo_cp);
+    (e2, rb) = emit_cp(fc, e1, hi_cp);
+    (e3, t1) = emit_cat(fc, e2, lb, mid);
+    emit_cat(fc, e3, t1, rb)
+}
+
+local emit_rep_esc(fc: int, em: Emit, sv: int, from_cp: int, esc_cp: int) -> (Emit, int) {
+    (e1, f_s) = emit_cp(fc, em, from_cp);
+    (e2, bs) = emit_cp(fc, e1, SER_CP[#bslash]);
+    (e3, ec) = emit_cp(fc, e2, esc_cp);
+    (e4, to_s) = emit_cat(fc, e3, bs, ec);
+    emit_rt_call(fc, e4, "s1_str_replace", [sv, f_s, to_s])
+}
+
+/// Emits canonical double-quoted string escaping (`\\`, `\"`, `\n`, `\r`, `\t`).
+local emit_escape_str(fc: int, em: Emit, sv: int) -> (Emit, int) {
+    (e1, s1) = emit_rep_esc(fc, em, sv, SER_CP[#bslash], SER_CP[#bslash]);
+    (e2, s2) = emit_rep_esc(fc, e1, s1, SER_CP[#dquote], SER_CP[#dquote]);
+    (e3, s3) = emit_rep_esc(fc, e2, s2, SER_CP[#lf], SER_CP[#lowerN]);
+    (e4, s4) = emit_rep_esc(fc, e3, s3, SER_CP[#cr], SER_CP[#lowerR]);
+    (e5, s5) = emit_rep_esc(fc, e4, s4, SER_CP[#tab], SER_CP[#lowerT]);
+    emit_wrap(fc, e5, SER_CP[#dquote], s5, SER_CP[#dquote])
+}
+
+/// Validates every element type in [ts] is canonically serializable.
+local check_ser_list(me: ModuleEnv, ts: [S1Type], seen: Set(Utf8String), d: int) -> #ok
+    | CompileErr = loop k {
+    initial .res: #ok | CompileErr = #ok;
+    while k < ts.len && res is #ok;
+    res' = check_ser_ty(me, ts[k], seen, d);
+}.res;
+
+/// Recursively verifies [ty] has a canonical text representation, rejecting `#fn`, `#void`, `#mainArgs`.
+local check_ser_ty(me: ModuleEnv, ty: S1Type, seen: Set(Utf8String), d: int) -> #ok | CompileErr = if d <= 0 {
+    #ok
+} else {
+    match ty {
+        (#int | #f64 | #rat | #bool | #str | #bytes | #unit | #atom(_) | #any) -> #ok,
+        (#fn(_, _) | #void | #mainArgs) -> ser_err(ty),
+        #alias(nm) -> if seen.contains(nm) then #ok else check_ser_ty(
+            me,
+            s1_expand_alias(me.aliases, ty),
+            seen.insert(nm),
+            d - 1,
+        ),
+        #struct(sn) -> if seen.contains(sn) { #ok } else {
+            sl = lookup_struct_layout(me, sn);
+            if sl.name != "" {
+                check_ser_list(me, sl.field_types, seen.insert(sn), d - 1)
+            } else if hurwitz_tag(ty) != "" { #ok } else { ser_err(ty) }
+        },
+        #record(_, ftys) -> check_ser_list(me, ftys, seen, d - 1),
+        #tuple(ts) -> check_ser_list(me, ts, seen, d - 1),
+        #union(ms) -> check_ser_list(me, ms, seen, d - 1),
+        #array(et) -> check_ser_ty(me, et, seen, d - 1),
+        #set(et) -> check_ser_ty(me, et, seen, d - 1),
+        #atomVal(_, pt) -> check_ser_ty(me, pt, seen, d - 1),
+        #map(kt, vt) -> match check_ser_ty(me, kt, seen, d - 1) {
+            #err(e) -> #err(e),
+            #ok -> check_ser_ty(me, vt, seen, d - 1),
+        },
+    }
+};
+
+/// Serializes a Hurwitz algebra value (`complex`, `quat`, `oct`) by its exact `#int` or `#f64` components.
+local emit_ser_hurwitz(fc: int, em: Emit, ptr: int, sn: Utf8String) -> (Emit, int) {
+    dim = if sn == "__AlgCI" || sn == "__AlgCF" then 2 else if sn == "__AlgQI"
+        || sn == "__AlgQF" then 4 else 8;
+    rn = if hurwitz_is_int(sn) then "s1_int_to_dec" else "s1_f64_bits_to_str";
+    (e0, lb) = emit_cp(fc, em, SER_CP[#lbrace]);
+    (e1, cm) = emit_cp(fc, e0, SER_CP[#comma]);
+    st = loop k {
+        initial .cur = e1;
+        initial .acc = lb;
+        while k < dim;
+        (e_c, a0) = if k > 0 then emit_cat(fc, cur, acc, cm) else (cur, acc);
+        (bl, cw) = irb_load_i64(e_c.b, ptr, (k + 1) * RC_LAYOUT[#wordBytes]);
+        (e_s, cs) = emit_rt_call(fc, Emit(b: bl, exts: e_c.exts), rn, [cw]);
+        (cur', acc') = emit_cat(fc, e_s, a0, cs);
+    };
+    (e2, rb) = emit_cp(fc, st.cur, SER_CP[#rbrace]);
+    emit_cat(fc, e2, st.acc, rb)
+}
+
+/// Serializes an ordered list of 1-word SSA slots [ws] with parallel types [tys] as `{f0,f1,...}`.
+local emit_ser_words_brace(me: ModuleEnv, em: Emit, ws: [int], tys: [S1Type], d: int) -> (Emit, int)
+    | CompileErr {
+    fc = me.fns.len;
+    if ws.len == 0 { emit_ascii_str(fc, em, "{}") } else {
+        (e0, lb) = emit_cp(fc, em, SER_CP[#lbrace]);
+        (e1, cm) = if ws.len > 1 then emit_cp(fc, e0, SER_CP[#comma]) else (e0, -1);
+        st = loop k {
+            initial .cur = e1;
+            initial .acc = lb;
+            initial .err: CompileErr | #none = #none;
+            while k < ws.len && err is #none;
+            (e_c, a0) = if k > 0 then emit_cat(fc, cur, acc, cm) else (cur, acc);
+            ft = if k < tys.len then tys[k] else #any;
+            (cur', acc', err') = match emit_ser_word(me, e_c, gi(ws, k, 0), ft, d - 1) {
+                #err(e) -> (cur, acc, #err(e)),
+                (e_s, fs) -> match emit_cat(fc, e_s, a0, fs) { (e_j, a1) -> (e_j, a1, err) },
+            };
+        };
+        match st.err {
+            #err(e) -> #err(e),
+            #none -> {
+                (e2, rb) = emit_cp(fc, st.cur, SER_CP[#rbrace]);
+                emit_cat(fc, e2, st.acc, rb)
+            },
+        }
+    }
+}
+
+/// Loads each field of a heap-boxed struct/record/tuple at [ptr] by static [ftys] and formats `{f0,f1,...}`.
+local emit_ser_boxed_fields(me: ModuleEnv, em: Emit, ptr: int, ftys: [S1Type], d: int) -> (Emit, int)
+    | CompileErr {
+    fc = me.fns.len;
+    if ftys.len == 0 { emit_ascii_str(fc, em, "{}") } else {
+        (e0, lb) = emit_cp(fc, em, SER_CP[#lbrace]);
+        (e1, cm) = if ftys.len > 1 then emit_cp(fc, e0, SER_CP[#comma]) else (e0, -1);
+        st = loop k {
+            initial .cur = e1;
+            initial .acc = lb;
+            initial .err: CompileErr | #none = #none;
+            while k < ftys.len && err is #none;
+            (e_c, a0) = if k > 0 then emit_cat(fc, cur, acc, cm) else (cur, acc);
+            ft = ftys[k];
+            (bl, fw) = emit_load_typed_word(me, e_c.b, ptr, k * RC_LAYOUT[#wordBytes], ft);
+            (cur', acc', err') = match emit_ser_word(me, Emit(b: bl, exts: e_c.exts), fw, ft, d - 1) {
+                #err(e) -> (cur, acc, #err(e)),
+                (e_s, fs) -> match emit_cat(fc, e_s, a0, fs) { (e_j, a1) -> (e_j, a1, err) },
+            };
+        };
+        match st.err {
+            #err(e) -> #err(e),
+            #none -> {
+                (e2, rb) = emit_cp(fc, st.cur, SER_CP[#rbrace]);
+                emit_cat(fc, e2, st.acc, rb)
+            },
+        }
+    }
+}
+
+/// Serializes an `[ety]` array at [ptr] via a counted loop and wraps with [open_cp]..[close_cp].
+local emit_ser_arr(me: ModuleEnv, em: Emit, ptr: int, ety: S1Type, open_cp: int, close_cp: int, d: int) -> (
+    Emit,
+    int,
+)
+    | CompileErr {
+    fc = me.fns.len;
+    (b0, len_v) = irb_load_i64(em.b, ptr, 0);
+    (e1, parts0) = emit_rt_call(fc, Emit(b: b0, exts: em.exts), "s1_arr_empty", []);
+    (b1, one_rc) = irb_const_i64(e1.b, 1);
+    (b_body, hdr_blk, i_v, parts_v, br_i) = irb_open_counted_loop(b1, parts0, len_v);
+    (e_g, ew) = emit_rt_call(fc, Emit(b: b_body, exts: e1.exts), "s1_arr_get_unchecked", [ptr, i_v]);
+    b_w = emit_mark_word_ty(me, e_g.b, ew, ety);
+    match emit_ser_word(me, Emit(b: b_w, exts: e_g.exts), ew, ety, d - 1) {
+        #err(e) -> #err(e),
+        (e_s, es) -> {
+            (e_p, parts1) = emit_rt_call(fc, e_s, "s1_arr_push_rc", [parts_v, es, one_rc]);
+            b_ex = irb_close_counted_loop(e_p.b, hdr_blk, i_v, parts_v, parts1, br_i);
+            (e_c, sep) = emit_cp(fc, Emit(b: b_ex, exts: e_p.exts), SER_CP[#comma]);
+            (e_j, body) = emit_rt_call(fc, e_c, "s1_str_join", [parts_v, sep]);
+            emit_wrap(fc, e_j, open_cp, body, close_cp)
+        },
+    }
+}
+
+/// Serializes a `Map(kty, vty)` at [ptr] as `{k0:v0,k1:v1,...}` (`{}` when empty/null).
+local emit_ser_map(me: ModuleEnv, em: Emit, ptr: int, kty: S1Type, vty: S1Type, d: int) -> (Emit, int)
+    | CompileErr {
+    fc = me.fns.len;
+    (e1, ks) = emit_rt_call(fc, em, "s1_map_to_keys_arr", [ptr]);
+    (e2, vs) = emit_rt_call(fc, e1, "s1_map_to_vals_arr", [ptr]);
+    (b0, len_v) = irb_load_i64(e2.b, ks, 0);
+    (e3, parts0) = emit_rt_call(fc, Emit(b: b0, exts: e2.exts), "s1_arr_empty", []);
+    (b1, one_rc) = irb_const_i64(e3.b, 1);
+    (b_body, hdr_blk, i_v, parts_v, br_i) = irb_open_counted_loop(b1, parts0, len_v);
+    (e_k, kw) = emit_rt_call(fc, Emit(b: b_body, exts: e3.exts), "s1_arr_get_unchecked", [ks, i_v]);
+    (e_v, vw) = emit_rt_call(
+        fc,
+        Emit(b: emit_mark_word_ty(me, e_k.b, kw, kty), exts: e_k.exts),
+        "s1_arr_get_unchecked",
+        [vs, i_v],
+    );
+    b_v = emit_mark_word_ty(me, e_v.b, vw, vty);
+    match emit_ser_word(me, Emit(b: b_v, exts: e_v.exts), kw, kty, d - 1) {
+        #err(e) -> #err(e),
+        (e_ks, kstr) -> match emit_ser_word(me, e_ks, vw, vty, d - 1) {
+            #err(e) -> #err(e),
+            (e_vs, vstr) -> {
+                (e_col, col) = emit_cp(fc, e_vs, SER_CP[#colon]);
+                (e_c1, t1) = emit_cat(fc, e_col, kstr, col);
+                (e_c2, ent) = emit_cat(fc, e_c1, t1, vstr);
+                (e_p, parts1) = emit_rt_call(fc, e_c2, "s1_arr_push_rc", [parts_v, ent, one_rc]);
+                b_ex = irb_close_counted_loop(e_p.b, hdr_blk, i_v, parts_v, parts1, br_i);
+                (e_sep, sep) = emit_cp(fc, Emit(b: b_ex, exts: e_p.exts), SER_CP[#comma]);
+                (e_j, body) = emit_rt_call(fc, e_sep, "s1_str_join", [parts_v, sep]);
+                emit_wrap(fc, e_j, SER_CP[#lbrace], body, SER_CP[#rbrace])
+            },
+        },
+    }
+}
+
+/// Serializes one member [m] of a tagged union from payload word [pv].
+local emit_ser_union_arm(me: ModuleEnv, em: Emit, pv: int, m: S1Type, d: int) -> (Emit, int)
+    | CompileErr = match m {
+    #atom(anm) -> emit_ascii_str(me.fns.len, em, "#" ++ anm),
+    #atomVal(anm, pty) -> match emit_ser_word(me, em, pv, pty, d - 1) {
+        #err(e) -> #err(e),
+        (e1, ps) -> {
+            (e2, pre) = emit_ascii_str(me.fns.len, e1, "#" ++ anm ++ "(");
+            (e3, t1) = emit_cat(me.fns.len, e2, pre, ps);
+            (e4, rp) = emit_cp(me.fns.len, e3, SER_CP[#rparen]);
+            emit_cat(me.fns.len, e4, t1, rp)
+        },
+    },
+    _ -> emit_ser_word(me, em, pv, m, d - 1),
+};
+
+/// Serializes an unboxed `#tagged(tv, pv, ty)` union via tag-dispatched per-member static lowering.
+local emit_ser_tagged(me: ModuleEnv, em: Emit, tv: int, pv: int, ty: S1Type, d: int) -> (Emit, int)
+    | CompileErr {
+    ms = s1_union_members_env(me.aliases, ty);
+    if ms.len == 0 { emit_ascii_str(me.fns.len, em, "{}") } else if ms.len == 1 {
+        emit_ser_union_arm(me, em, pv, ms[0], d)
+    } else {
+        multi_na = s1_union_multi_non_atom(me.aliases, ty);
+        st = loop k {
+            initial .cur = em;
+            initial .jmps: [int] = [];
+            initial .vals: [int] = [];
+            initial .err: CompileErr | #none = #none;
+            while k < ms.len && err is #none;
+            m = ms[k];
+            is_last = k + 1 == ms.len;
+            tid = match m {
+                #atom(a) -> atom_tag_id(a),
+                #atomVal(a, _) -> atom_tag_id(a),
+                _ -> if multi_na then s1_non_atom_tag_id(m) else 0,
+            };
+            (em_arm, br_k) = if is_last { (cur, -1) } else {
+                (b1, tc) = irb_const_i64(cur.b, tid);
+                (b2, eq) = irb_emit(b1, IR_CMP, TY_I64, tv, tc, CC_E, 0, 0);
+                (b3, bi) = irb_emit_br_placeholder(b2, eq, b2.block_start.len);
+                (b4, _ab) = irb_open_block(b3);
+                (Emit(b: b4, exts: cur.exts), bi)
+            };
+            (cur', jmps', vals', err') = match emit_ser_union_arm(me, em_arm, pv, m, d) {
+                #err(e) -> (cur, jmps, vals, #err(e)),
+                (e_s, sv) -> {
+                    (bj, ji) = irb_emit_jmp_placeholder(e_s.b);
+                    b_next = if is_last { bj } else {
+                        (bn, _nb) = irb_open_block(irb_patch_br_else(bj, br_k, bj.block_start.len));
+                        bn
+                    };
+                    (Emit(b: b_next, exts: e_s.exts), jmps.push(ji), vals.push(sv), err)
+                },
+            };
+        };
+        match st.err {
+            #err(e) -> #err(e),
+            #none -> {
+                (b_jn, jblk) = irb_open_block(st.cur.b);
+                (b_p, p_s) = irb_block_param(b_jn);
+                b_mk = irb_mark_rc(b_p, p_s, RC_KIND[#ptr]);
+                b_fin = loop k {
+                    initial .cb = b_mk;
+                    while k < st.jmps.len;
+                    cb' = irb_patch_jmp_phi(cb, gi(st.jmps, k, -1), jblk, [p_s], [gi(st.vals, k, 0)]);
+                }.cb;
+                (Emit(b: b_fin, exts: st.cur.exts), p_s)
+            },
+        }
+    }
+}
+
+/// Serializes a 1-word boxed/scalar SSA value [w] according to its exact static `S1Type` [ty].
+local emit_ser_word(me: ModuleEnv, em: Emit, w: int, ty: S1Type, d: int) -> (Emit, int) | CompileErr {
+    fc = me.fns.len;
+    if d <= 0 { emit_rt_call(fc, em, "s1_serialize_text", [w]) } else {
+        exp_ty = s1_expand_alias(me.aliases, ty);
+        match exp_ty {
+            #int -> emit_rt_call(fc, em, "s1_int_to_dec", [w]),
+            #bool -> emit_rt_call(fc, em, "s1_bool_to_str", [w]),
+            #f64 -> emit_rt_call(fc, em, "s1_f64_bits_to_str", [w]),
+            #rat -> emit_rt_call(fc, em, "s1_rat_to_str", [w]),
+            #str -> emit_escape_str(fc, em, w),
+            #bytes -> {
+                (e1, hx) = emit_rt_call(fc, em, "s1_bytes_to_hex", [w]);
+                emit_wrap(fc, e1, SER_CP[#dquote], hx, SER_CP[#dquote])
+            },
+            #unit -> emit_ascii_str(fc, em, "()"),
+            (#fn(_, _) | #void | #mainArgs) -> ser_err(exp_ty),
+            #struct(sn) -> {
+                sl = lookup_struct_layout(me, sn);
+                if sl.name == "" {
+                    if hurwitz_tag(exp_ty) != "" then emit_ser_hurwitz(fc, em, w, sn) else ser_err(exp_ty)
+                } else if sl.fields.len == 0 { emit_ascii_str(fc, em, "{}") } else if sl.fields.len == 1
+                    && s1_struct_is_scalarized(sl) {
+                    emit_ser_words_brace(me, em, [w], sl.field_types, d)
+                } else { emit_ser_boxed_fields(me, em, w, sl.field_types, d) }
+            },
+            #record(_, ftys) -> emit_ser_boxed_fields(me, em, w, ftys, d),
+            #tuple(ts) -> if ts.len == 0 then emit_ascii_str(fc, em, "()") else emit_ser_boxed_fields(
+                me,
+                em,
+                w,
+                ts,
+                d,
+            ),
+            #array(ety) -> emit_ser_arr(me, em, w, ety, SER_CP[#lbrack], SER_CP[#rbrack], d),
+            #set(ety) -> {
+                (e1, ks) = emit_rt_call(fc, em, "s1_map_to_keys_arr", [w]);
+                emit_ser_arr(me, e1, ks, ety, SER_CP[#lbrace], SER_CP[#rbrace], d)
+            },
+            #map(kty, vty) -> emit_ser_map(me, em, w, kty, vty, d),
+            (#atom(_) | #atomVal(_, _) | #union(_)) -> {
+                (b1, tv, pv) = emit_load_tagged_pair(me, em.b, w, exp_ty);
+                emit_ser_tagged(me, Emit(b: b1, exts: em.exts), tv, pv, exp_ty, d)
+            },
+            #any -> emit_rt_call(fc, em, "s1_serialize_text", [w]),
+            #alias(_) -> emit_rt_call(fc, em, "s1_serialize_text", [w]),
+        }
+    }
+}
+
+/// Lowers `.serializeText` on any typed [LowerVal] [lv] directly from its static `S1Type` (`C35`).
+///
+/// Rejects non-serializable types (`#fn`, `#void`, `#mainArgs`, or aggregates containing them) at compile
+/// time with `E_TYPE_MISMATCH`.
+lower_serialize_text_val(me: ModuleEnv, em: Emit, lv: LowerVal) -> (Emit, LowerVal) | CompileErr = match lv {
+    (#void | #term) -> err_check("E_TYPE_MISMATCH: `serializeText` requires a concrete value"),
+    _ -> match check_ser_ty(me, val_type_of(lv), Set(), MAX_SER_DEPTH) {
+        #err(e) -> #err(e),
+        #ok -> {
+            res = match lv {
+                #val(v, ty) -> {
+                    et = s1_expand_alias(me.aliases, ty);
+                    if et is #f64 && gi(em.b.types, v, TY_I64) == TY_F64 {
+                        match box_val_to_word(me.fns.len, em, #val(v, #f64)) {
+                            #err(e) -> #err(e),
+                            (e1, bw) -> emit_rt_call(me.fns.len, e1, "s1_f64_bits_to_str", [bw]),
+                        }
+                    } else { emit_ser_word(me, em, v, et, MAX_SER_DEPTH) }
+                },
+                #arr(ptr, ety, _) -> emit_ser_arr(
+                    me,
+                    em,
+                    ptr,
+                    ety,
+                    SER_CP[#lbrack],
+                    SER_CP[#rbrack],
+                    MAX_SER_DEPTH,
+                ),
+                #agg(ag) -> match s1_expand_alias(me.aliases, ag.ty) {
+                    #tuple(ts) -> if ts.len == 0 { emit_ascii_str(me.fns.len, em, "()") } else {
+                        emit_ser_words_brace(me, em, ag.slots, ag.slot_types, MAX_SER_DEPTH)
+                    },
+                    _ -> emit_ser_words_brace(me, em, ag.slots, ag.slot_types, MAX_SER_DEPTH),
+                },
+                #boxed(ptr, ty) -> emit_ser_word(me, em, ptr, ty, MAX_SER_DEPTH),
+                #tagged(tv, pv, ty) -> emit_ser_tagged(me, em, tv, pv, ty, MAX_SER_DEPTH),
+                _ -> err_check("E_TYPE_MISMATCH: `serializeText` requires a concrete value"),
+            };
+            match res { #err(e) -> #err(e), (em1, sv) -> (em1, #val(sv, #str)) }
+        },
+    },
+};
