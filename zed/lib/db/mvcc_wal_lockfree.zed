@@ -1,0 +1,494 @@
+//! Pure-Zed (`PortCaps = []`) in-memory lock-free MVCC snapshot-isolation transaction manager with version
+//! chains, Serializable Snapshot Isolation (SSI) rw-antidependency conflict detection, IEEE 802.3 CRC-32
+//! framed WAL records, epoch garbage collection, and crash replay (`zed/lib/db/mvcc_wal_lockfree.zed`).
+
+PortCaps = [];
+
+/// 4-byte ASCII magic (`"MVCC"` = `0x4D564343`) prefixing every WAL frame.
+WAL_MAGIC = 1297499203;
+
+/// Transaction isolation level (`#snapshotIsolation` or `#serializable` with SSI rw-tracking).
+type IsolationLevel = #snapshotIsolation | #serializable;
+
+/// Lifecycle status of a transaction in [MvccDb].
+type TxStatus = #txActive | #txCommitted | #txAborted;
+
+/// Wire operation tag for CRC-framed WAL records.
+type WalOp = #walBegin | #walWrite | #walDelete | #walCommit | #walAbort | #walCheckpoint;
+
+/// Fail-closed error union returned by MVCC transaction, SSI, WAL codec, and replay APIs.
+type MvccErr = #invalidTx(int)
+    | #txNotActive(int)
+    | #emptyKey
+    | #writeConflict(Utf8String)
+    | #ssiSerializationFailure(int)
+    | #walBadMagic
+    | #walBadHeader(int)
+    | #walTruncated
+    | #walBadCrc(int)
+    | #walCorruptPayload
+    | #walLsnOutOfOrder(int);
+
+/// Single committed version in a key's MVCC version chain (`end_ts == 0` while live).
+struct VersionNode { tx_id: int, begin_ts: int, end_ts: int, is_tombstone: bool, value: Utf8String }
+
+/// Ordered MVCC version chain for [key] (appended in commit-timestamp order).
+struct VersionChain { key: Utf8String, versions: [VersionNode] }
+
+/// Buffered write or delete intent held privately by an active transaction until commit.
+struct WriteIntent { key: Utf8String, value: Utf8String, is_delete: bool }
+
+/// SSI rw-antidependency edge (`reader_tx -rw-> writer_tx`) recorded on [key].
+struct RwEdge { reader_tx: int, writer_tx: int, key: Utf8String }
+
+/// Per-transaction state: snapshot timestamp, SIREAD keys, and buffered writes.
+struct TxRecord {
+    tx_id: int,
+    start_ts: int,
+    commit_ts: int,
+    iso: IsolationLevel,
+    status: TxStatus,
+    reads: [Utf8String],
+    writes: [WriteIntent],
+}
+
+/// Decoded WAL record carrying [lsn], [tx_id], [ts], [op], [key], and [value].
+struct WalRecord { lsn: int, tx_id: int, ts: int, op: WalOp, key: Utf8String, value: Utf8String }
+
+/// Immutable snapshot of the in-memory lock-free MVCC database and CRC-framed WAL stream.
+struct MvccDb {
+    next_tx: int,
+    clock: int,
+    next_lsn: int,
+    chains: [VersionChain],
+    txs: [TxRecord],
+    rw_edges: [RwEdge],
+    wal: Bytes,
+}
+
+/// Output of [mvcc_begin]: updated [db], assigned [tx_id], and snapshot [start_ts].
+struct BeginResult { db: MvccDb, tx_id: int, start_ts: int }
+
+/// Output of [mvcc_read]: updated [db] (with SIREAD tracking), [found], [value], and [version_tx].
+struct ReadResult { db: MvccDb, found: bool, value: Utf8String, version_tx: int }
+
+/// Output of [mvcc_commit]: updated [db], assigned [commit_ts], and commit WAL [lsn].
+struct CommitResult { db: MvccDb, commit_ts: int, lsn: int }
+
+/// Output of [mvcc_gc]: updated [db], [reclaimed_versions], and active [low_water_ts].
+struct GcResult { db: MvccDb, reclaimed_versions: int, low_water_ts: int }
+
+/// Output of [wal_decode_stream]: decoded [records], [valid_bytes], and [truncated_tail].
+struct WalDecodeResult { records: [WalRecord], valid_bytes: int, truncated_tail: bool }
+
+/// Output of [mvcc_replay_wal]: recovered [db] and crash-recovery counters.
+struct ReplayResult { db: MvccDb, applied: int, rolled_back: int, replayed: int, torn_tail: bool }
+
+local OPS: [WalOp] = [#walBegin, #walWrite, #walDelete, #walCommit, #walAbort, #walCheckpoint];
+
+local b_at(bs: Bytes, i: int) -> int[0..=255] = bs.get(i) else #outOfBounds -> @sentinel 0;
+
+local u8m(v: int) -> int[0..=255] = if bitAnd(v, 255) >= 0 && bitAnd(v, 255) <= 255 { bitAnd(v, 255) } else {
+    0
+};
+
+local be32(bs: Bytes, o: int) -> int = shl(b_at(bs, o), 24)
+    + shl(b_at(bs, o + 1), 16)
+    + shl(b_at(bs, o + 2), 8)
+    + b_at(bs, o + 3);
+
+local put32(v: int) -> Bytes = Bytes(u8m(shr(v, 24)), u8m(shr(v, 16)), u8m(shr(v, 8)), u8m(v));
+
+/// Computes the IEEE 802.3 CRC-32 checksum over [data] as an unsigned 32-bit integer.
+wal_crc32(data: Bytes) -> int = bitXor(
+    loop i {
+        initial .c = 4294967295;
+        while i < data.len;
+        c' = loop _b {
+            initial .v = bitXor(c, b_at(data, i));
+            while _b < 8;
+            v' = if bitAnd(v, 1) != 0 { bitXor(shr(v, 1), 3988292384) } else { shr(v, 1) };
+        }.v;
+    }.c,
+    4294967295,
+);
+
+/// Encodes a single [WalRecord] into a self-framing CRC-32 protected byte frame.
+wal_encode_record(rec: WalRecord) -> Bytes {
+    kb = rec.key.bytes();
+    vb = rec.value.bytes();
+    pay = put32(kb.len) ++ kb ++ put32(vb.len) ++ vb;
+    oc = if rec.op == #walBegin { 1 } else if rec.op == #walWrite { 2 } else if rec.op == #walDelete {
+        3
+    } else if rec.op == #walCommit { 4 } else if rec.op == #walAbort { 5 } else { 6 };
+    h = put32(WAL_MAGIC) ++ Bytes(1, u8m(oc), 0, 0) ++ put32(rec.lsn) ++ put32(rec.tx_id);
+    body = h ++ put32(rec.ts) ++ put32(pay.len) ++ pay;
+    body ++ put32(wal_crc32(body))
+}
+
+local dec_frame(raw: Bytes, o: int) -> (WalRecord, int) | MvccErr {
+    rem = raw.len - o;
+    if rem < 28 { #walTruncated } else if be32(raw, o) != WAL_MAGIC { #walBadMagic } else {
+        ver = b_at(raw, o + 4);
+        code = b_at(raw, o + 5);
+        lsn = be32(raw, o + 8);
+        pl = be32(raw, o + 20);
+        if ver != 1 || code < 1 || code > 6 { #walBadHeader(if ver != 1 { ver } else { code }) } else if pl
+            < 8
+            || rem < 28 + pl { #walTruncated } else if wal_crc32(raw.slice(o, o + 24 + pl))
+            != be32(raw, o + 24 + pl) { #walBadCrc(lsn) } else {
+            po = o + 24;
+            kl = be32(raw, po);
+            vl = if kl >= 0 && 8 + kl <= pl { be32(raw, po + 4 + kl) } else { -1 };
+            if vl < 0 || 8 + kl + vl != pl { #walCorruptPayload } else {
+                k = str_from_bytes(raw.slice(po + 4, po + 4 + kl)) else #badEncoding -> @sentinel "";
+                v = str_from_bytes(raw.slice(po + 8 + kl, po + 8 + kl + vl))
+                    else #badEncoding -> @sentinel "";
+                tx_id = be32(raw, o + 12);
+                ts = be32(raw, o + 16);
+                (WalRecord(lsn:, tx_id:, ts:, op: OPS[code - 1], key: k, value: v), 28 + pl)
+            }
+        }
+    }
+}
+
+/// Decodes a CRC-framed WAL stream; tolerates a partial tail frame when [allow_torn_tail] is `true`.
+wal_decode_stream(raw: Bytes, allow_torn_tail: bool) -> WalDecodeResult | MvccErr {
+    st = loop {
+        initial .off = 0;
+        initial .recs: [WalRecord] = [];
+        initial .torn = false;
+        initial .err: #ok | MvccErr = #ok;
+        while off < raw.len && !torn && err == #ok;
+        one = dec_frame(raw, off);
+        if one is MvccErr && allow_torn_tail && one == #walTruncated {
+            torn' = true;
+        } else if one is MvccErr {
+            err' = one;
+        } else {
+            (r, fl) = one;
+            recs' = recs ++ [r];
+            off' = off + fl;
+        };
+    };
+    match st.err {
+        #ok -> WalDecodeResult(records: st.recs, valid_bytes: st.off, truncated_tail: st.torn),
+        e -> e,
+    }
+}
+
+local f_tx(txs: [TxRecord], id: int) -> int = loop i {
+    initial .f = -1;
+    while i < txs.len && f < 0;
+    f' = if txs[i].tx_id == id { i } else { f };
+}.f;
+
+local f_ch(cs: [VersionChain], k: Utf8String) -> int = loop i {
+    initial .f = -1;
+    while i < cs.len && f < 0;
+    f' = if cs[i].key == k { i } else { f };
+}.f;
+
+local f_wr(ws: [WriteIntent], k: Utf8String) -> int = loop i {
+    initial .f = -1;
+    while i < ws.len && f < 0;
+    f' = if ws[i].key == k { i } else { f };
+}.f;
+
+local has_k(xs: [Utf8String], k: Utf8String) -> bool = loop i {
+    initial .ok = false;
+    while i < xs.len && !ok;
+    ok' = xs[i] == k;
+}.ok;
+
+local act_tx(db: MvccDb, id: int) -> int | MvccErr {
+    ti = f_tx(db.txs, id);
+    if ti < 0 { #invalidTx(id) } else if db.txs[ti].status != #txActive { #txNotActive(id) } else { ti }
+}
+
+local add_wal(d: MvccDb, tx_id: int, ts: int, op: WalOp, key: Utf8String, value: Utf8String) -> MvccDb {
+    f = wal_encode_record(WalRecord(lsn: d.next_lsn, tx_id:, ts:, op:, key:, value:));
+    d with { next_lsn = d.next_lsn + 1, wal = d.wal ++ f }
+}
+
+local add_rw(d: MvccDb, r: int, w: int, key: Utf8String) -> MvccDb = if loop i {
+    initial .ok = r == w;
+    while i < d.rw_edges.len && !ok;
+    e = d.rw_edges[i];
+    ok' = e.reader_tx == r && e.writer_tx == w && e.key == key;
+}.ok { d } else { d with { rw_edges = d.rw_edges ++ [RwEdge(reader_tx: r, writer_tx: w, key:)] } };
+
+/// Creates a new empty lock-free MVCC database with monotonic transaction and LSN clocks.
+mvcc_new() -> MvccDb {
+    MvccDb(next_tx: 1, clock: 0, next_lsn: 1, chains: [], txs: [], rw_edges: [], wal: Bytes())
+}
+
+/// Starts a new transaction at the current snapshot [clock] under [iso] and logs `#walBegin`.
+mvcc_begin(db: MvccDb, iso: IsolationLevel) -> BeginResult {
+    tid = db.next_tx;
+    sts = db.clock;
+    r = TxRecord(tx_id: tid, start_ts: sts, commit_ts: 0, iso:, status: #txActive, reads: [], writes: []);
+    d1 = add_wal(db with { next_tx = tid + 1, txs = db.txs ++ [r] }, tid, sts, #walBegin, "", "");
+    BeginResult(db: d1, tx_id: tid, start_ts: sts)
+}
+
+/// Reads [key] within [tx_id]'s MVCC snapshot (honoring read-your-own-writes and SSI SIREAD tracking).
+mvcc_read(db: MvccDb, tx_id: int, key: Utf8String) -> ReadResult | MvccErr {
+    if key.bytes().len == 0 { #emptyKey } else {
+        ti = act_tx(db, tx_id);
+        if ti is MvccErr { ti } else {
+            tx = db.txs[ti];
+            wi = f_wr(tx.writes, key);
+            if wi >= 0 {
+                w = tx.writes[wi];
+                val = if w.is_delete { "" } else { w.value };
+                ReadResult(db:, found: !w.is_delete, value: val, version_tx: tx_id)
+            } else {
+                t1 = tx with { reads = tx.reads ++ [key] };
+                d0 = if has_k(tx.reads, key) { db } else { db with { txs = db.txs.set(ti, t1) } };
+                ci = f_ch(d0.chains, key);
+                s0 = tx.start_ts;
+                (d1, r0) = if ci < 0 { (d0, (0, false, "", 0)) } else {
+                    vs = d0.chains[ci].versions;
+                    st = loop i {
+                        initial .d = d0;
+                        initial .res = (0, false, "", 0);
+                        while i < vs.len;
+                        v = vs[i];
+                        d' = if v.begin_ts > s0 && v.tx_id != tx_id { add_rw(d, tx_id, v.tx_id, key) } else {
+                            d
+                        };
+                        (b0, _, _, _) = res;
+                        ok = v.begin_ts <= s0 && (v.end_ts == 0 || v.end_ts > s0) && v.begin_ts >= b0;
+                        nv = if v.is_tombstone { "" } else { v.value };
+                        res' = if ok { (v.begin_ts, !v.is_tombstone, nv, v.tx_id) } else { res };
+                    };
+                    (st.d, st.res)
+                };
+                d2 = loop i {
+                    initial .d = d1;
+                    while i < d.txs.len;
+                    o = d.txs[i];
+                    hit = o.tx_id != tx_id && o.status == #txActive && f_wr(o.writes, key) >= 0;
+                    d' = if hit { add_rw(d, tx_id, o.tx_id, key) } else { d };
+                }.d;
+                (_, fnd, val, vtx) = r0;
+                ReadResult(db: d2, found: fnd, value: val, version_tx: vtx)
+            }
+        }
+    }
+}
+
+local buf_wr(db: MvccDb, tx_id: int, key: Utf8String, val: Utf8String, del: bool) -> MvccDb | MvccErr {
+    if key.bytes().len == 0 { #emptyKey } else {
+        ti = act_tx(db, tx_id);
+        if ti is MvccErr { ti } else {
+            tx = db.txs[ti];
+            wi = f_wr(tx.writes, key);
+            it = WriteIntent(key:, value: val, is_delete: del);
+            ws1 = if wi >= 0 { tx.writes.set(wi, it) } else { tx.writes ++ [it] };
+            d1 = db with { txs = db.txs.set(ti, tx with { writes = ws1 }) };
+            s0 = tx.start_ts;
+            loop i {
+                initial .d = d1;
+                while i < d.txs.len;
+                o = d.txs[i];
+                c = o.tx_id != tx_id
+                    && (o.status == #txActive || o.status == #txCommitted && o.commit_ts > s0);
+                d' = if c && has_k(o.reads, key) { add_rw(d, o.tx_id, tx_id, key) } else { d };
+            }.d
+        }
+    }
+}
+
+/// Buffers a write of [v] to [k] in active [tx] and records SSI rw-antidependencies.
+mvcc_write(db: MvccDb, tx: int, k: Utf8String, v: Utf8String) -> MvccDb | MvccErr {
+    buf_wr(db, tx, k, v, false)
+}
+
+/// Buffers a tombstone deletion of [k] in active [tx] and records SSI rw-antidependencies.
+mvcc_delete(db: MvccDb, tx: int, k: Utf8String) -> MvccDb | MvccErr = buf_wr(db, tx, k, "", true);
+
+local tx_st(txs: [TxRecord], id: int) -> TxStatus {
+    ti = f_tx(txs, id);
+    if ti < 0 { #txAborted } else { txs[ti].status }
+}
+
+local has_in(db: MvccDb, tgt: int) -> bool = loop i {
+    initial .ok = false;
+    while i < db.rw_edges.len && !ok;
+    e = db.rw_edges[i];
+    ok' = e.writer_tx == tgt && tx_st(db.txs, e.reader_tx) != #txAborted;
+}.ok;
+
+local ssi_bad(db: MvccDb, id: int) -> bool = has_in(db, id)
+    && loop i {
+        initial .b = false;
+        while i < db.rw_edges.len && !b;
+        e = db.rw_edges[i];
+        b' = e.reader_tx == id && tx_st(db.txs, e.writer_tx) == #txCommitted;
+    }.b
+    || loop i {
+        initial .b = false;
+        while i < db.rw_edges.len && !b;
+        e = db.rw_edges[i];
+        b' = e.writer_tx == id && tx_st(db.txs, e.reader_tx) == #txCommitted && has_in(db, e.reader_tx);
+    }.b;
+
+local ins_ver(cs: [VersionChain], tid: int, cts: int, w: WriteIntent) -> [VersionChain] {
+    nd = VersionNode(tx_id: tid, begin_ts: cts, end_ts: 0, is_tombstone: w.is_delete, value: w.value);
+    ci = f_ch(cs, w.key);
+    if ci < 0 { cs ++ [VersionChain(key: w.key, versions: [nd])] } else {
+        vs = cs[ci].versions;
+        vs1 = for j in 0..<vs.len { if vs[j].end_ts == 0 { vs[j] with { end_ts = cts } } else { vs[j] } };
+        cs.set(ci, cs[ci] with { versions = vs1 ++ [nd] })
+    }
+}
+
+/// Validates WW conflicts and SSI rw-antidependencies, installs versions, and appends WAL frames.
+mvcc_commit(db: MvccDb, tx_id: int) -> CommitResult | MvccErr {
+    ti = act_tx(db, tx_id);
+    if ti is MvccErr { ti } else {
+        tx = db.txs[ti];
+        ww = loop i {
+            initial .hit = "";
+            while i < tx.writes.len && hit.bytes().len == 0;
+            k = tx.writes[i].key;
+            ci = f_ch(db.chains, k);
+            vs = if ci >= 0 { db.chains[ci].versions } else { [] };
+            hit' = if vs.len > 0 && vs[vs.len - 1].begin_ts > tx.start_ts { k } else { hit };
+        }.hit;
+        if ww.bytes().len > 0 { #writeConflict(ww) } else if tx.iso == #serializable && ssi_bad(db, tx_id) {
+            #ssiSerializationFailure(tx_id)
+        } else {
+            cts = db.clock + 1;
+            d1 = loop i {
+                initial .d = db with { clock = cts };
+                while i < tx.writes.len;
+                w = tx.writes[i];
+                op = if w.is_delete { #walDelete } else { #walWrite };
+                d0 = d with { chains = ins_ver(d.chains, tx_id, cts, w) };
+                d' = add_wal(d0, tx_id, cts, op, w.key, w.value);
+            }.d;
+            d2 = add_wal(d1, tx_id, cts, #walCommit, "", "");
+            d3 = d2 with { txs = d2.txs.set(ti, d2.txs[ti] with { status = #txCommitted, commit_ts = cts }) };
+            CommitResult(db: d3, commit_ts: cts, lsn: d3.next_lsn - 1)
+        }
+    }
+}
+
+/// Aborts active transaction [tx_id], discards buffered writes, and logs `#walAbort`.
+mvcc_abort(db: MvccDb, tx_id: int) -> MvccDb | MvccErr {
+    ti = act_tx(db, tx_id);
+    if ti is MvccErr { ti } else {
+        t1 = db.txs[ti] with { status = #txAborted, writes = [] };
+        add_wal(db with { txs = db.txs.set(ti, t1) }, tx_id, db.clock, #walAbort, "", "")
+    }
+}
+
+/// Appends a CRC-framed `#walCheckpoint` marker recording the current [clock].
+mvcc_checkpoint(db: MvccDb) -> MvccDb = add_wal(db, 0, db.clock, #walCheckpoint, "", "");
+
+/// Reclaims superseded MVCC versions invisible to all active and future snapshots.
+mvcc_gc(db: MvccDb) -> GcResult {
+    lw = loop i {
+        initial .m = db.clock + 1;
+        while i < db.txs.len;
+        t = db.txs[i];
+        m' = if t.status == #txActive && t.start_ts < m { t.start_ts } else { m };
+    }.m;
+    st = loop i {
+        initial .ch: [VersionChain] = [];
+        initial .recl = 0;
+        while i < db.chains.len;
+        c = db.chains[i];
+        kept = loop j {
+            initial .acc: [VersionNode] = [];
+            while j < c.versions.len;
+            v = c.versions[j];
+            e = v.end_ts;
+            dead = e > 0 && e < lw || v.is_tombstone && e == 0 && v.begin_ts < lw && acc.len == 0;
+            acc' = if dead { acc } else { acc ++ [v] };
+        }.acc;
+        recl' = recl + (c.versions.len - kept.len);
+        ch' = if kept.len > 0 { ch ++ [c with { versions = kept }] } else { ch };
+    };
+    GcResult(db: db with { chains = st.ch }, reclaimed_versions: st.recl, low_water_ts: lw)
+}
+
+/// Returns the number of MVCC versions retained in [key]'s version chain.
+mvcc_chain_len(db: MvccDb, key: Utf8String) -> int {
+    ci = f_ch(db.chains, key);
+    if ci < 0 { 0 } else { db.chains[ci].versions.len }
+}
+
+/// Returns the lifecycle [TxStatus] of [tx_id], or `#invalidTx(tx_id)` if unknown.
+mvcc_tx_status(db: MvccDb, tx_id: int) -> TxStatus | MvccErr {
+    ti = f_tx(db.txs, tx_id);
+    if ti < 0 { #invalidTx(tx_id) } else { db.txs[ti].status }
+}
+
+/// Replays a CRC-framed WAL stream into a fresh [MvccDb], committing complete transactions and rolling back
+/// aborted or in-flight transactions (with optional torn-tail crash tolerance).
+mvcc_replay_wal(raw: Bytes, allow_torn_tail: bool) -> ReplayResult | MvccErr {
+    dec = wal_decode_stream(raw, allow_torn_tail);
+    if dec is MvccErr { dec } else {
+        st = loop i {
+            initial .meta = (0, 0, 0, 0, 0, 0);
+            initial .ch: [VersionChain] = [];
+            initial .pend: [(int, [WriteIntent])] = [];
+            initial .err: #ok | MvccErr = #ok;
+            while i < dec.records.len && err == #ok;
+            r = dec.records[i];
+            (plsn, mtx, mts, app, rol, inf) = meta;
+            if r.lsn <= plsn {
+                err' = #walLsnOutOfOrder(r.lsn);
+            } else {
+                pi = loop j {
+                    initial .f = -1;
+                    while j < pend.len && f < 0;
+                    (tid, _) = pend[j];
+                    f' = if tid == r.tx_id { j } else { f };
+                }.f;
+                op = r.op;
+                is_w = op == #walWrite || op == #walDelete;
+                is_end = op == #walCommit || op == #walAbort;
+                di = if (op == #walBegin || is_w) && pi < 0 { 1 } else if is_end && pi >= 0 { -1 } else { 0 };
+                nt = if r.tx_id > mtx { r.tx_id } else { mtx };
+                ns = if r.ts > mts { r.ts } else { mts };
+                a1 = if op == #walCommit { app + 1 } else { app };
+                r1 = if op == #walAbort { rol + 1 } else { rol };
+                meta' = (r.lsn, nt, ns, a1, r1, inf + di);
+                if op == #walCommit && pi >= 0 {
+                    (_, ws) = pend[pi];
+                    ch' = loop k {
+                        initial .c = ch;
+                        while k < ws.len;
+                        c' = ins_ver(c, r.tx_id, r.ts, ws[k]);
+                    }.c;
+                    pend' = pend.set(pi, (-1, []));
+                } else if op == #walAbort && pi >= 0 {
+                    pend' = pend.set(pi, (-1, []));
+                } else if op == #walBegin || is_w {
+                    wi = WriteIntent(key: r.key, value: r.value, is_delete: op == #walDelete);
+                    add = if is_w { [wi] } else { [] };
+                    pend' = if pi < 0 { pend ++ [(r.tx_id, add)] } else {
+                        (tid, ws) = pend[pi];
+                        pend.set(pi, (tid, ws ++ add))
+                    };
+                };
+            };
+        };
+        match st.err {
+            #ok -> {
+                (plsn, mtx, mts, app, rol, inf) = st.meta;
+                wb = raw.slice(0, dec.valid_bytes);
+                d0 = mvcc_new() with { next_tx = mtx + 1, clock = mts, next_lsn = plsn + 1 };
+                db = d0 with { chains = st.ch, wal = wb };
+                (rr, tt) = (dec.records.len, dec.truncated_tail);
+                ReplayResult(db:, applied: app, rolled_back: rol + inf, replayed: rr, torn_tail: tt)
+            },
+            e -> e,
+        }
+    }
+}
