@@ -1,0 +1,441 @@
+//! ARM64 (`arm64_full`) integer `MADD`/`MSUB` and `@approx`-guarded floating-point `FMADD`/`FMSUB`
+//! intra-block fusion planner, checked 32-bit encoders, round-trip decoder, and direct register/spill
+//! lowering (`PortCaps = []`).
+//!
+//! Integer `mul + add` and `c - mul` fuse unconditionally for unchecked wrapping 64-bit integer ops (exact
+//! modulo `$2^{64}`), while floating-point `fmul + fadd` and `c - fmul` are gated strictly behind `@approx`
+//! to preserve bit-identical IEEE-754 double-rounding parity. `@cryptosafe` functions are skipped verbatim.
+
+import consts.{A64_ENC, A64_OP, A64_REG};
+import encode.{encode_inst, mk_inst};
+import encode_ext.{bf, ok_r, ok_r30};
+import ir.{IrFunc, ir_op_is_call};
+import ir_consts.{IR_OP, ir_op_is_checked_int};
+import isa_tiers.{feat_fp, fill_i, gi, set_i, tier_has_features};
+import regalloc.{RegAllocResult};
+
+// --- 1. Fusion Kinds, ARMv8-A Encoding Constants, & Data Structures ---
+
+/// Bijective ARM64 fused multiply-accumulate instruction kinds (`0..=4`).
+MADD_KIND = { #none <-> 0, #madd <-> 1, #msub <-> 2, #fmadd <-> 3, #fmsub <-> 4 };
+
+/// Exact ARMv8-A 64-bit opcode base words and bitfield layout constants for `MADD`/`MSUB`/`FMADD`/`FMSUB`.
+local MADD_ENC = {
+    #madd_base -> 2600468480,
+    #msub_base -> 2600501248,
+    #fmadd_base -> 524288000,
+    #fmsub_base -> 524320768,
+    #base_mask -> 4292902912,
+    #rn_pos -> 5,
+    #ra_pos -> 10,
+    #rm_pos -> 16,
+    #reg_bits -> 5,
+    #reg_mask -> 31,
+};
+
+/// Sentinel values used by the fusion planner.
+local MADD_SENT = { #none -> -1, #no -> 0, #yes -> 1 };
+
+/// Fail-closed encoding and lowering error union for ARM64 `MADD`/`MSUB`/`FMADD`/`FMSUB`.
+type MaddEncErr = #invalidReg | #invalidKind | #unsupportedFeature | #cryptosafeViolation | #approxRequired;
+
+/// Decoded 4-operand ARM64 `MADD`/`MSUB`/`FMADD`/`FMSUB` instruction fields.
+struct DecodedMadd { kind: int, rd: int, rn: int, rm: int, ra: int }
+
+/// Intra-block `MADD`/`MSUB`/`FMADD`/`FMSUB` fusion plan produced by [plan_arm64_madd_fmadd].
+struct Arm64MaddFusionPlan {
+    skip_mul: [int],
+    fuse_kind: [int],
+    fused_mul: [int],
+    fused_addend: [int],
+    int_madd_count: int,
+    int_msub_count: int,
+    fp_fmadd_count: int,
+    fp_fmsub_count: int,
+    fp_blocked_strict_ieee: int,
+    skipped_cryptosafe: bool,
+}
+
+// --- 2. Exact 32-Bit ARMv8-A Encoders & Round-Trip Decoder ---
+
+local pack_4reg(base: int, rd: int, rn: int, rm: int, ra: int) -> int {
+    w = MADD_ENC[#reg_bits];
+    bitOr(
+        base,
+        bitOr(
+            bf(rm, MADD_ENC[#rm_pos], w),
+            bitOr(bf(ra, MADD_ENC[#ra_pos], w), bitOr(bf(rn, MADD_ENC[#rn_pos], w), rd)),
+        ),
+    )
+}
+
+/// Encodes 64-bit integer `MADD Xd, Xn, Xm, Xa` (`Xd = Xa + Xn * Xm`, exact mod `$2^{64}`).
+enc_madd_x(rd: int, rn: int, rm: int, ra: int) -> int | MaddEncErr {
+    if !ok_r30(rd) || !ok_r30(rn) || !ok_r30(rm) || !ok_r30(ra) { #invalidReg } else {
+        pack_4reg(MADD_ENC[#madd_base], rd, rn, rm, ra)
+    }
+}
+
+/// Encodes 64-bit integer `MSUB Xd, Xn, Xm, Xa` (`Xd = Xa - Xn * Xm`, exact mod `$2^{64}`).
+enc_msub_x(rd: int, rn: int, rm: int, ra: int) -> int | MaddEncErr {
+    if !ok_r30(rd) || !ok_r30(rn) || !ok_r30(rm) || !ok_r30(ra) { #invalidReg } else {
+        pack_4reg(MADD_ENC[#msub_base], rd, rn, rm, ra)
+    }
+}
+
+/// Encodes scalar `f64` `FMADD Dd, Dn, Dm, Da` (`Dd = fma(Dn, Dm, Da)`).
+enc_fmadd_d_word(dd: int, dn: int, dm: int, da: int) -> int | MaddEncErr {
+    if !ok_r(dd) || !ok_r(dn) || !ok_r(dm) || !ok_r(da) { #invalidReg } else {
+        pack_4reg(MADD_ENC[#fmadd_base], dd, dn, dm, da)
+    }
+}
+
+/// Encodes scalar `f64` `FMSUB Dd, Dn, Dm, Da` (`Dd = fma(-Dn, Dm, Da)`).
+enc_fmsub_d_word(dd: int, dn: int, dm: int, da: int) -> int | MaddEncErr {
+    if !ok_r(dd) || !ok_r(dn) || !ok_r(dm) || !ok_r(da) { #invalidReg } else {
+        pack_4reg(MADD_ENC[#fmsub_base], dd, dn, dm, da)
+    }
+}
+
+/// Fail-closed checked encoder enforcing `@cryptosafe`, `@approx` (for FP), and `feat_fp()`.
+encode_madd_checked(
+    kind: int,
+    rd: int,
+    rn: int,
+    rm: int,
+    ra: int,
+    host_feats: int,
+    allow_approx: bool,
+    cryptosafe: bool,
+) -> int | MaddEncErr {
+    if cryptosafe { #cryptosafeViolation } else if kind == MADD_KIND[#madd] {
+        enc_madd_x(rd, rn, rm, ra)
+    } else if kind == MADD_KIND[#msub] { enc_msub_x(rd, rn, rm, ra) } else if kind == MADD_KIND[#fmadd]
+        || kind == MADD_KIND[#fmsub] {
+        if !allow_approx { #approxRequired } else if !tier_has_features(host_feats, feat_fp()) {
+            #unsupportedFeature
+        } else if kind == MADD_KIND[#fmadd] { enc_fmadd_d_word(rd, rn, rm, ra) } else {
+            enc_fmsub_d_word(rd, rn, rm, ra)
+        }
+    } else { #invalidKind }
+}
+
+/// Decodes a 32-bit AArch64 instruction word into [DecodedMadd] (`#none` if not
+/// `MADD`/`MSUB`/`FMADD`/`FMSUB`).
+decode_madd_fmadd_word(word: int) -> DecodedMadd {
+    if word < 0 || word > A64_ENC[#u32_max] {
+        DecodedMadd(kind: MADD_KIND[#none], rd: 0, rn: 0, rm: 0, ra: 0)
+    } else {
+        mask = MADD_ENC[#reg_mask];
+        base = bitAnd(word, MADD_ENC[#base_mask]);
+        rd = bitAnd(word, mask);
+        rn = bitAnd(shr(word, MADD_ENC[#rn_pos]), mask);
+        ra = bitAnd(shr(word, MADD_ENC[#ra_pos]), mask);
+        rm = bitAnd(shr(word, MADD_ENC[#rm_pos]), mask);
+        kind = if base == MADD_ENC[#madd_base] && ok_r30(ra) { MADD_KIND[#madd] } else if base
+            == MADD_ENC[#msub_base]
+            && ok_r30(ra) { MADD_KIND[#msub] } else if base == MADD_ENC[#fmadd_base] {
+            MADD_KIND[#fmadd]
+        } else if base == MADD_ENC[#fmsub_base] { MADD_KIND[#fmsub] } else { MADD_KIND[#none] };
+        DecodedMadd(kind:, rd:, rn:, rm:, ra:)
+    }
+}
+
+// --- 3. `$O(V + E)` Use-Count & Operand-Liveness Helpers ---
+
+local bump_use(uses: [int], v: int) -> [int] = if v >= 0 && v < uses.len then set_i(
+    uses,
+    v,
+    gi(uses, v, 0) + 1,
+) else uses;
+
+local compute_use_counts(fn: IrFunc) -> [int] {
+    n = fn.ops.len;
+    u1 = loop i {
+        initial .u = fill_i(n, 0);
+        while i < n;
+        u' = bump_use(
+            bump_use(bump_use(u, gi(fn.a0, i, MADD_SENT[#none])), gi(fn.a1, i, MADD_SENT[#none])),
+            gi(fn.a2, i, MADD_SENT[#none]),
+        );
+    }.u;
+    u2 = loop k {
+        initial .u = u1;
+        while k < fn.call_args.len;
+        u' = bump_use(u, gi(fn.call_args, k, MADD_SENT[#none]));
+    }.u;
+    loop k {
+        initial .u = u2;
+        while k < fn.edge_srcs.len;
+        u' = bump_use(u, gi(fn.edge_srcs, k, MADD_SENT[#none]));
+    }.u
+}
+
+local is_sec(fn: IrFunc, v: int) -> bool = v >= 0 && gi(fn.is_secret, v, 0) != 0;
+
+local gpr_live_across(fn: IrFunc, ra: RegAllocResult, p: int, i: int, v: int) -> bool {
+    rv = gi(ra.vreg_phys, v, MADD_SENT[#none]);
+    sv = gi(ra.vreg_spill, v, MADD_SENT[#none]);
+    loop k {
+        initial .ok = v >= 0 && (rv >= 0 || sv >= 0);
+        while ok && p + 1 + k < i;
+        idx = p + 1 + k;
+        op = gi(fn.ops, idx, MADD_SENT[#none]);
+        rk = gi(ra.vreg_phys, idx, MADD_SENT[#none]);
+        sk = gi(ra.vreg_spill, idx, MADD_SENT[#none]);
+        is_fp = gi(ra.vreg_is_fp, idx, 0) != 0;
+        clob_call = (ir_op_is_call(op) || ir_op_is_checked_int(op, gi(fn.imm, idx, 0)))
+            && rv >= 0
+            && rv < A64_REG[#callee_saved_lo];
+        clob_reg = rv >= 0 && !is_fp && rk == rv;
+        clob_sp = sv >= 0 && sk == sv;
+        clob_wipe = op == IR_OP[#wipe] && gi(fn.a0, idx, MADD_SENT[#none]) == v;
+        if clob_call || clob_reg || clob_sp || clob_wipe {
+            ok' = false;
+        };
+    }.ok
+}
+
+local fp_live_across(fn: IrFunc, ra: RegAllocResult, p: int, i: int, v: int) -> bool {
+    rv = gi(ra.vreg_phys, v, MADD_SENT[#none]);
+    sv = gi(ra.vreg_spill, v, MADD_SENT[#none]);
+    loop k {
+        initial .ok = v >= 0 && (rv >= 0 || sv >= 0);
+        while ok && p + 1 + k < i;
+        idx = p + 1 + k;
+        op = gi(fn.ops, idx, MADD_SENT[#none]);
+        rk = gi(ra.vreg_phys, idx, MADD_SENT[#none]);
+        sk = gi(ra.vreg_spill, idx, MADD_SENT[#none]);
+        is_fp = gi(ra.vreg_is_fp, idx, 0) != 0;
+        clob_call = ir_op_is_call(op)
+            && rv >= 0
+            && (rv < A64_REG[#simd_callee_lo] || rv > A64_REG[#simd_callee_hi]);
+        clob_reg = rv >= 0 && is_fp && rk == rv;
+        clob_sp = sv >= 0 && sk == sv;
+        clob_wipe = op == IR_OP[#wipe] && gi(fn.a0, idx, MADD_SENT[#none]) == v;
+        if clob_call || clob_reg || clob_sp || clob_wipe {
+            ok' = false;
+        };
+    }.ok
+}
+
+local can_fuse_int_mul(
+    fn: IrFunc,
+    ra: RegAllocResult,
+    uses: [int],
+    sm: [int],
+    p: int,
+    addend: int,
+    i: int,
+    bi: int,
+) -> bool {
+    if p < 0
+        || p >= i
+        || p == addend
+        || addend < 0
+        || gi(fn.ops, p, MADD_SENT[#none]) != IR_OP[#mul]
+        || ir_op_is_checked_int(IR_OP[#mul], gi(fn.imm, p, 0))
+        || gi(fn.blk, p, MADD_SENT[#none]) != bi
+        || gi(uses, p, 0) != 1
+        || gi(sm, p, 0) != 0
+        || is_sec(fn, p)
+        || is_sec(fn, addend) { false } else {
+        ma = gi(fn.a0, p, MADD_SENT[#none]);
+        mb = gi(fn.a1, p, MADD_SENT[#none]);
+        !is_sec(fn, ma)
+            && !is_sec(fn, mb)
+            && gpr_live_across(fn, ra, p, i, ma)
+            && gpr_live_across(fn, ra, p, i, mb)
+    }
+}
+
+local can_fuse_fp_mul(
+    fn: IrFunc,
+    ra: RegAllocResult,
+    uses: [int],
+    sm: [int],
+    p: int,
+    addend: int,
+    i: int,
+    bi: int,
+) -> bool {
+    if p < 0
+        || p >= i
+        || p == addend
+        || addend < 0
+        || gi(fn.ops, p, MADD_SENT[#none]) != IR_OP[#fmul]
+        || gi(fn.blk, p, MADD_SENT[#none]) != bi
+        || gi(uses, p, 0) != 1
+        || gi(sm, p, 0) != 0
+        || is_sec(fn, p)
+        || is_sec(fn, addend) { false } else {
+        ma = gi(fn.a0, p, MADD_SENT[#none]);
+        mb = gi(fn.a1, p, MADD_SENT[#none]);
+        !is_sec(fn, ma)
+            && !is_sec(fn, mb)
+            && fp_live_across(fn, ra, p, i, ma)
+            && fp_live_across(fn, ra, p, i, mb)
+    }
+}
+
+/// Evaluates candidate fusion `(kind, mul_idx, addend_idx, blocked_strict_ieee)` at instruction [i].
+local match_fusion_at(
+    fn: IrFunc,
+    ra: RegAllocResult,
+    uses: [int],
+    sm: [int],
+    i: int,
+    allow_approx: bool,
+    has_fp: bool,
+) -> (int, int, int, int) {
+    none = MADD_SENT[#none];
+    op = gi(fn.ops, i, none);
+    im = gi(fn.imm, i, 0);
+    u0 = gi(fn.a0, i, none);
+    u1 = gi(fn.a1, i, none);
+    bi = gi(fn.blk, i, none);
+    if is_sec(fn, i) { (MADD_KIND[#none], none, none, 0) } else if op == IR_OP[#add]
+        && !ir_op_is_checked_int(op, im) {
+        if can_fuse_int_mul(fn, ra, uses, sm, u0, u1, i, bi) {
+            (MADD_KIND[#madd], u0, u1, 0)
+        } else if can_fuse_int_mul(fn, ra, uses, sm, u1, u0, i, bi) { (MADD_KIND[#madd], u1, u0, 0) } else {
+            (MADD_KIND[#none], none, none, 0)
+        }
+    } else if op == IR_OP[#sub] && !ir_op_is_checked_int(op, im) {
+        // Exact MSUB requires `c - (a * b)` (subtrahend u1 == mul); never fuse `(a * b) - c`.
+        if can_fuse_int_mul(fn, ra, uses, sm, u1, u0, i, bi) { (MADD_KIND[#msub], u1, u0, 0) } else {
+            (MADD_KIND[#none], none, none, 0)
+        }
+    } else if op == IR_OP[#fadd] && has_fp {
+        (p, addend) = if can_fuse_fp_mul(fn, ra, uses, sm, u0, u1, i, bi) {
+            (u0, u1)
+        } else if can_fuse_fp_mul(fn, ra, uses, sm, u1, u0, i, bi) { (u1, u0) } else { (none, none) };
+        if p < 0 { (MADD_KIND[#none], none, none, 0) } else if !allow_approx {
+            (MADD_KIND[#none], none, none, 1)
+        } else { (MADD_KIND[#fmadd], p, addend, 0) }
+    } else if op == IR_OP[#fsub] && has_fp {
+        // Exact FMSUB requires `c - (a * b)` (subtrahend u1 == fmul); never fuse `(a * b) - c`.
+        if !can_fuse_fp_mul(fn, ra, uses, sm, u1, u0, i, bi) {
+            (MADD_KIND[#none], none, none, 0)
+        } else if !allow_approx { (MADD_KIND[#none], none, none, 1) } else { (MADD_KIND[#fmsub], u1, u0, 0) }
+    } else { (MADD_KIND[#none], none, none, 0) }
+}
+
+// --- 4. Intra-Block Fusion Planner & Direct Lowering ---
+
+/// Plans intra-block ARM64 `MADD`/`MSUB` (exact for unchecked `i64`) and `@approx`-guarded `FMADD`/`FMSUB`
+/// fusions for [fn], skipping `@cryptosafe` functions verbatim.
+plan_arm64_madd_fmadd(fn: IrFunc, ra: RegAllocResult, allow_approx: bool) -> Arm64MaddFusionPlan {
+    n = fn.ops.len;
+    if fn.cryptosafe {
+        Arm64MaddFusionPlan(
+            skip_mul: fill_i(n, MADD_SENT[#no]),
+            fuse_kind: fill_i(n, MADD_KIND[#none]),
+            fused_mul: fill_i(n, MADD_SENT[#none]),
+            fused_addend: fill_i(n, MADD_SENT[#none]),
+            int_madd_count: 0,
+            int_msub_count: 0,
+            fp_fmadd_count: 0,
+            fp_fmsub_count: 0,
+            fp_blocked_strict_ieee: 0,
+            skipped_cryptosafe: true,
+        )
+    } else {
+        uses = compute_use_counts(fn);
+        has_fp = tier_has_features(fn.host_feats, feat_fp());
+        st = loop i {
+            initial .sm = fill_i(n, MADD_SENT[#no]);
+            initial .fk = fill_i(n, MADD_KIND[#none]);
+            initial .fm = fill_i(n, MADD_SENT[#none]);
+            initial .fa = fill_i(n, MADD_SENT[#none]);
+            initial .c_madd = 0;
+            initial .c_msub = 0;
+            initial .c_fmadd = 0;
+            initial .c_fmsub = 0;
+            initial .c_blk = 0;
+            while i < n;
+            (kind, mul_i, addend, blk) = match_fusion_at(fn, ra, uses, sm, i, allow_approx, has_fp);
+            if blk > 0 {
+                c_blk' = c_blk + blk;
+            } else if kind != MADD_KIND[#none] {
+                sm' = set_i(sm, mul_i, MADD_SENT[#yes]);
+                fk' = set_i(fk, i, kind);
+                fm' = set_i(fm, i, mul_i);
+                fa' = set_i(fa, i, addend);
+                if kind == MADD_KIND[#madd] {
+                    c_madd' = c_madd + 1;
+                } else if kind == MADD_KIND[#msub] {
+                    c_msub' = c_msub + 1;
+                } else if kind == MADD_KIND[#fmadd] {
+                    c_fmadd' = c_fmadd + 1;
+                } else {
+                    c_fmsub' = c_fmsub + 1;
+                };
+            };
+        };
+        Arm64MaddFusionPlan(
+            skip_mul: st.sm,
+            fuse_kind: st.fk,
+            fused_mul: st.fm,
+            fused_addend: st.fa,
+            int_madd_count: st.c_madd,
+            int_msub_count: st.c_msub,
+            fp_fmadd_count: st.c_fmadd,
+            fp_fmsub_count: st.c_fmsub,
+            fp_blocked_strict_ieee: st.c_blk,
+            skipped_cryptosafe: false,
+        )
+    }
+}
+
+local reg_or_load(words: [int], ra: RegAllocResult, v: int, tmp: int, is_fp: bool) -> ([int], int) {
+    r = gi(ra.vreg_phys, v, MADD_SENT[#none]);
+    if r >= 0 { (words, r) } else {
+        off = ra.spill_base_off + gi(ra.vreg_spill, v, 0) * A64_ENC[#word_bytes];
+        op = if is_fp then A64_OP[#ldr_d_uoff] else A64_OP[#ldr_uoff];
+        (words.push(encode_inst(mk_inst(op, tmp, A64_REG[#sp], 0, 0, off, 0, 0))), tmp)
+    }
+}
+
+/// Lowers one fused instruction at [idx] from [plan] into 32-bit AArch64 words using resident registers with
+/// spill-slot fallback (`x16`/`x17`/`x8` for GPRs, `d29`/`d30`/`d31` for `f64`).
+lower_arm64_madd_fmadd_inst(
+    ws: [int],
+    fn: IrFunc,
+    ra: RegAllocResult,
+    plan: Arm64MaddFusionPlan,
+    idx: int,
+    allow_approx: bool,
+) -> [int] | MaddEncErr {
+    if fn.cryptosafe { #cryptosafeViolation } else {
+        kind = gi(plan.fuse_kind, idx, MADD_KIND[#none]);
+        mul_i = gi(plan.fused_mul, idx, MADD_SENT[#none]);
+        addend = gi(plan.fused_addend, idx, MADD_SENT[#none]);
+        if kind == MADD_KIND[#none] || mul_i < 0 || addend < 0 { #invalidKind } else {
+            is_fp = kind == MADD_KIND[#fmadd] || kind == MADD_KIND[#fmsub];
+            t0 = if is_fp then A64_REG[#fp_scratch0] else A64_REG[#x16];
+            t1 = if is_fp then A64_REG[#fp_scratch1] else A64_REG[#x17];
+            t2 = if is_fp then A64_REG[#fp_scratch2] else A64_REG[#x8];
+            (w0, rn) = reg_or_load(ws, ra, gi(fn.a0, mul_i, MADD_SENT[#none]), t0, is_fp);
+            (w1, rm) = reg_or_load(w0, ra, gi(fn.a1, mul_i, MADD_SENT[#none]), t1, is_fp);
+            (w2, ra_r) = reg_or_load(w1, ra, addend, t2, is_fp);
+            rdp = gi(ra.vreg_phys, idx, MADD_SENT[#none]);
+            rd = if rdp >= 0 then rdp else t0;
+            match encode_madd_checked(kind, rd, rn, rm, ra_r, fn.host_feats, allow_approx, fn.cryptosafe) {
+                #invalidReg -> #invalidReg,
+                #invalidKind -> #invalidKind,
+                #unsupportedFeature -> #unsupportedFeature,
+                #cryptosafeViolation -> #cryptosafeViolation,
+                #approxRequired -> #approxRequired,
+                word -> {
+                    w3 = w2.push(word);
+                    if rdp >= 0 { w3 } else {
+                        off = ra.spill_base_off + gi(ra.vreg_spill, idx, 0) * A64_ENC[#word_bytes];
+                        sop = if is_fp then A64_OP[#str_d_uoff] else A64_OP[#str_uoff];
+                        w3.push(encode_inst(mk_inst(sop, rd, A64_REG[#sp], 0, 0, off, 0, 0)))
+                    }
+                },
+            }
+        }
+    }
+}

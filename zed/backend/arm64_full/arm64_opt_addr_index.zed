@@ -1,0 +1,283 @@
+//! Pure-Zed `$O(N)` ARM64 (`arm64_full`) pre/post-indexed (`[xN, #imm]!`, `[xN], #imm`) and shifted-register
+//! (`[xN, xM, lsl #3]`) addressing-mode folding pass (`PortCaps = []`).
+//!
+//! Folds adjacent loop-pointer updates and scaled-index address computations while preserving basic-block
+//! branch targets, direct-branch displacements, NZCV flag semantics, register liveness, AAPCS64 SP alignment,
+//! and `@cryptosafe` streams verbatim.
+
+import arm64_opt_addr_index_helpers.{
+    AddrIdxReject,
+    dec_a64_lsl_imm,
+    enc_a64_post_index,
+    enc_a64_pre_index,
+    enc_a64_reg_lsl3,
+    gpr_dead_after,
+};
+import consts.{A64_ENC, A64_OP, a64_op_is_direct_branch, a64_scaled_add_imm};
+import decode.{decode_word, invalid_inst};
+import encode.{ArmInst, encode_inst, mk_inst, words_to_bytes};
+import encode_ext.{ok_r30};
+import isa_tiers.{fill_i, gi, read_u32_le, set_i};
+
+/// Folding statistics emitted by `arm64_opt_addr_index_words`.
+struct AddrIndexStats {
+    post_idx: int,
+    pre_idx: int,
+    reg_lsl3: int,
+    reg_lsl3_3op: int,
+    insns_saved: int,
+    skipped_cs: bool,
+}
+
+/// Output of `arm64_opt_addr_index_words`.
+struct AddrIndexResult { words: [int], stats: AddrIndexStats }
+
+local FOLD_TAG = { #none -> 0, #post -> 1, #pre -> 2, #lsl3_2 -> 3, #lsl3_3 -> 4 };
+
+local LIM = { #simm9_min -> -256, #simm9_max -> 255, #lsl3 -> 3 };
+
+local gi_inst(xs: [ArmInst], i: int) -> ArmInst = xs[i] else #outOfBounds -> @sentinel invalid_inst();
+
+/// Returns `(is_zero_offset_mem, is_load, is_fp)` for 64-bit GPR or FP zero-offset load/store [d].
+local classify_zero_mem(d: ArmInst) -> (bool, bool, bool) = if d.imm != 0 {
+    (false, false, false)
+} else if d.op == A64_OP[#ldr_uoff] || d.op == A64_OP[#ldur] { (true, true, false) } else if d.op
+    == A64_OP[#str_uoff]
+    || d.op == A64_OP[#stur] { (true, false, false) } else if d.op == A64_OP[#ldr_d_uoff] {
+    (true, true, true)
+} else if d.op == A64_OP[#str_d_uoff] { (true, false, true) } else { (false, false, false) };
+
+/// Classifies an in-place pointer step `ADD`/`SUB base, base, #imm`, returning signed delta or rejection.
+local classify_ptr_step(d: ArmInst, base_reg: int) -> int | AddrIdxReject {
+    if (d.op == A64_OP[#adds_imm] || d.op == A64_OP[#subs_imm]) && d.rd == d.rn && d.rn == base_reg {
+        #flagSettingAlu
+    } else if (d.op == A64_OP[#add_imm] || d.op == A64_OP[#sub_imm]) && d.rd == d.rn && d.rn == base_reg {
+        mag = a64_scaled_add_imm(d.imm, d.shift);
+        delta = if d.op == A64_OP[#add_imm] then mag else -mag;
+        if delta == 0 { #notAddrPattern } else if delta < LIM[#simm9_min] || delta > LIM[#simm9_max] {
+            #immOutOfRange
+        } else { delta }
+    } else { #notAddrPattern }
+}
+
+/// Checks post-indexed `[xN], #imm` folding eligibility on `(w_mem, w_alu)`.
+check_post_index_pair(w_mem: int, w_alu: int) -> int | AddrIdxReject {
+    d_mem = decode_word(w_mem);
+    d_alu = decode_word(w_alu);
+    (ok_m, is_ld, is_fp) = classify_zero_mem(d_mem);
+    if !ok_m { #notAddrPattern } else {
+        match classify_ptr_step(d_alu, d_mem.rn) {
+            (e is AddrIdxReject) -> e,
+            (delta is int) -> enc_a64_post_index(is_ld, is_fp, d_mem.rd, d_mem.rn, delta),
+        }
+    }
+}
+
+/// Checks pre-indexed `[xN, #imm]!` folding eligibility on `(w_alu, w_mem)`.
+check_pre_index_pair(w_alu: int, w_mem: int) -> int | AddrIdxReject {
+    d_alu = decode_word(w_alu);
+    d_mem = decode_word(w_mem);
+    (ok_m, is_ld, is_fp) = classify_zero_mem(d_mem);
+    if !ok_m { #notAddrPattern } else {
+        match classify_ptr_step(d_alu, d_mem.rn) {
+            (e is AddrIdxReject) -> e,
+            (delta is int) -> enc_a64_pre_index(is_ld, is_fp, d_mem.rd, d_mem.rn, delta),
+        }
+    }
+}
+
+/// Checks 2-instruction shifted-register `[xN, xM, lsl #3]` folding on `(add_lsl3, zero_mem)`. Returns
+/// `(encoded_word, temp_reg)` on match; caller must verify `temp_reg` is dead after `w_mem`.
+check_reg_lsl3_pair(w_add: int, w_mem: int) -> (int, int) | AddrIdxReject {
+    d_add = decode_word(w_add);
+    d_mem = decode_word(w_mem);
+    (ok_m, is_ld, is_fp) = classify_zero_mem(d_mem);
+    if !ok_m || d_add.op != A64_OP[#add_reg] || d_add.shift != LIM[#lsl3] || d_mem.rn != d_add.rd {
+        #notAddrPattern
+    } else if !ok_r30(d_add.rd) || !ok_r30(d_add.rn) || !ok_r30(d_add.rm) { #invalidReg } else if !is_ld
+        && !is_fp
+        && d_mem.rd == d_add.rd { #tempStillLive } else {
+        match enc_a64_reg_lsl3(is_ld, is_fp, d_mem.rd, d_add.rn, d_add.rm) {
+            (e is AddrIdxReject) -> e,
+            (w is int) -> (w, d_add.rd),
+        }
+    }
+}
+
+/// Checks 3-instruction `lsl #3; add; zero_mem` folding into `[xN, xM, lsl #3]`. Returns
+/// `(encoded_word, idx_reg, temp_reg)` on match; caller must verify both temps are dead.
+check_reg_lsl3_triple(w_lsl: int, w_add: int, w_mem: int) -> (int, int, int) | AddrIdxReject {
+    (idx_reg, xm, sh) = dec_a64_lsl_imm(w_lsl);
+    d_add = decode_word(w_add);
+    d_mem = decode_word(w_mem);
+    (ok_m, is_ld, is_fp) = classify_zero_mem(d_mem);
+    if idx_reg < 0
+        || sh != LIM[#lsl3]
+        || !ok_m
+        || d_add.op != A64_OP[#add_reg]
+        || d_add.shift != 0
+        || d_mem.rn != d_add.rd { #notAddrPattern } else {
+        xn = if d_add.rm == idx_reg && d_add.rn != idx_reg { d_add.rn } else if d_add.rn == idx_reg
+            && d_add.rm != idx_reg { d_add.rm } else { -1 };
+        if xn < 0 { #notAddrPattern } else if !ok_r30(d_add.rd) || !ok_r30(xn) || !ok_r30(xm) {
+            #invalidReg
+        } else if !is_ld && !is_fp && (d_mem.rd == d_add.rd || d_mem.rd == idx_reg) { #tempStillLive } else {
+            match enc_a64_reg_lsl3(is_ld, is_fp, d_mem.rd, xn, xm) {
+                (e is AddrIdxReject) -> e,
+                (w is int) -> (w, idx_reg, d_add.rd),
+            }
+        }
+    }
+}
+
+local decode_and_mark(words: [int]) -> ([ArmInst], [int]) {
+    n = words.len;
+    st = loop i {
+        initial .ds: [ArmInst] = [];
+        initial .t = fill_i(n, 0);
+        while i < n;
+        d = decode_word(gi(words, i, -1));
+        ti = i + d.imm div A64_ENC[#insn_bytes];
+        ds*.push(d);
+        t' = if a64_op_is_direct_branch(d.op) && ti >= 0 && ti < n then set_i(t, ti, 1) else t;
+    };
+    (st.ds, st.t)
+}
+
+local is_killed_by_mem(d_mem: ArmInst, reg: int) -> bool {
+    (ok_m, is_ld, is_fp) = classify_zero_mem(d_mem);
+    ok_m && is_ld && !is_fp && d_mem.rd == reg
+}
+
+local try_fold_3op(insts: [ArmInst], words: [int], tgts: [int], i: int) -> (int, int, int) {
+    if i + 2 >= words.len || gi(tgts, i + 1, 0) != 0 || gi(tgts, i + 2, 0) != 0 {
+        (FOLD_TAG[#none], -1, 1)
+    } else {
+        match check_reg_lsl3_triple(gi(words, i, -1), gi(words, i + 1, -1), gi(words, i + 2, -1)) {
+            (fw, ix, tmp) -> {
+                dm = gi_inst(insts, i + 2);
+                tmp_dead = is_killed_by_mem(dm, tmp) || gpr_dead_after(insts, words, tgts, i + 3, tmp);
+                ix_dead = ix == tmp
+                    || is_killed_by_mem(dm, ix)
+                    || gpr_dead_after(insts, words, tgts, i + 3, ix);
+                if tmp_dead && ix_dead then (FOLD_TAG[#lsl3_3], fw, 3) else (FOLD_TAG[#none], -1, 1)
+            },
+            _ -> (FOLD_TAG[#none], -1, 1),
+        }
+    }
+}
+
+local try_fold_2op(insts: [ArmInst], words: [int], tgts: [int], i: int) -> (int, int, int) {
+    if i + 1 >= words.len || gi(tgts, i + 1, 0) != 0 { (FOLD_TAG[#none], -1, 1) } else {
+        w0 = gi(words, i, -1);
+        w1 = gi(words, i + 1, -1);
+        match check_reg_lsl3_pair(w0, w1) {
+            (fw, tmp) -> {
+                dm = gi_inst(insts, i + 1);
+                ok = is_killed_by_mem(dm, tmp) || gpr_dead_after(insts, words, tgts, i + 2, tmp);
+                if ok then (FOLD_TAG[#lsl3_2], fw, 2) else (FOLD_TAG[#none], -1, 1)
+            },
+            _ -> match check_post_index_pair(w0, w1) {
+                (fw is int) -> (FOLD_TAG[#post], fw, 2),
+                _ -> match check_pre_index_pair(w0, w1) {
+                    (fw is int) -> (FOLD_TAG[#pre], fw, 2),
+                    _ -> (FOLD_TAG[#none], -1, 1),
+                },
+            },
+        }
+    }
+}
+
+local remap_branches(out: [int], src: [int], o2n: [int], old_n: int) -> [int] = if out.len == old_n {
+    out
+} else {
+    m = out.len;
+    loop k {
+        initial .res: [int] = [];
+        while k < m;
+        w = gi(out, k, -1);
+        d = decode_word(w);
+        ot = gi(src, k, k) + d.imm div A64_ENC[#insn_bytes];
+        nt = if ot < 0 then ot else if ot <= old_n then gi(o2n, ot, m) else ot + (m - old_n);
+        nd = (nt - k) * A64_ENC[#insn_bytes];
+        rw = if a64_op_is_direct_branch(d.op) {
+            encode_inst(mk_inst(d.op, d.rd, d.rn, 0, 0, nd, d.cond, d.shift))
+        } else { -1 };
+        res*.push(if rw >= 0 then rw else w);
+    }.res
+};
+
+/// Runs the `$O(N)` ARM64 pre/post-index and shifted-register `[xN, xM, lsl #3]` folding pass over 32-bit
+/// word stream [words]. Skips `@cryptosafe` streams verbatim (`skipped_cs = true`).
+arm64_opt_addr_index_words(words: [int], cryptosafe: bool) -> AddrIndexResult = if cryptosafe {
+    s0 = AddrIndexStats(
+        post_idx: 0,
+        pre_idx: 0,
+        reg_lsl3: 0,
+        reg_lsl3_3op: 0,
+        insns_saved: 0,
+        skipped_cs: true,
+    );
+    AddrIndexResult(words:, stats: s0)
+} else {
+    n = words.len;
+    (insts, tgts) = decode_and_mark(words);
+    st = loop {
+        initial i = 0;
+        initial .out: [int] = [];
+        initial .src: [int] = [];
+        initial .o2n = fill_i(n + 1, 0);
+        initial .c_post = 0;
+        initial .c_pre = 0;
+        initial .c_l2 = 0;
+        initial .c_l3 = 0;
+        while i < n;
+        cur = out.len;
+        (t3, w3, s3) = try_fold_3op(insts, words, tgts, i);
+        (tag, fw, step) = if t3 != FOLD_TAG[#none] then (t3, w3, s3) else try_fold_2op(insts, words, tgts, i);
+        m1 = set_i(o2n, i, cur);
+        m2 = if step >= 2 then set_i(m1, i + 1, cur) else m1;
+        o2n' = if step >= 3 then set_i(m2, i + 2, cur) else m2;
+        c_post' = c_post + (if tag == FOLD_TAG[#post] then 1 else 0);
+        c_pre' = c_pre + (if tag == FOLD_TAG[#pre] then 1 else 0);
+        c_l2' = c_l2 + (if tag == FOLD_TAG[#lsl3_2] then 1 else 0);
+        c_l3' = c_l3 + (if tag == FOLD_TAG[#lsl3_3] then 1 else 0);
+        out*.push(if tag != FOLD_TAG[#none] then fw else gi(words, i, -1));
+        src*.push(i);
+        i' = i + step;
+    };
+    saved = st.c_post + st.c_pre + st.c_l2 + st.c_l3 * 2;
+    sf = AddrIndexStats(
+        post_idx: st.c_post,
+        pre_idx: st.c_pre,
+        reg_lsl3: st.c_l2,
+        reg_lsl3_3op: st.c_l3,
+        insns_saved: saved,
+        skipped_cs: false,
+    );
+    AddrIndexResult(words: remap_branches(st.out, st.src, set_i(st.o2n, n, st.out.len), n), stats: sf)
+};
+
+/// Byte-stream wrapper for `arm64_opt_addr_index_words` on little-endian 32-bit AArch64 code buffers.
+arm64_opt_addr_index_bytes(code: [int], cryptosafe: bool) -> ([int], AddrIndexStats) {
+    if code.len mod A64_ENC[#insn_bytes] != 0 || cryptosafe {
+        s0 = AddrIndexStats(
+            post_idx: 0,
+            pre_idx: 0,
+            reg_lsl3: 0,
+            reg_lsl3_3op: 0,
+            insns_saved: 0,
+            skipped_cs: cryptosafe,
+        );
+        (code, s0)
+    } else {
+        n = code.len div A64_ENC[#insn_bytes];
+        ws = loop i {
+            initial .buf: [int] = [];
+            while i < n;
+            buf*.push(read_u32_le(code, i * A64_ENC[#insn_bytes]));
+        }.buf;
+        res = arm64_opt_addr_index_words(ws, false);
+        (words_to_bytes(res.words), res.stats)
+    }
+}

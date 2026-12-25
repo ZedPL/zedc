@@ -20,6 +20,8 @@ OUT_DIR="${OUT_DIR:-$REPO_ROOT/docs/site/api}"
 COMPILER="${ZED_COMPILER:-${ZEDC:-}}"
 STRICT_LINKS=0
 SITE_TITLE="Zed Standard Library API"
+CUSTOM_MANIFEST=""
+CUSTOM_INPUTS=()
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -73,6 +75,32 @@ while [ "$#" -gt 0 ]; do
         echo "error: compiler flag requires a binary path" >&2
         exit 2
       fi
+      shift
+      ;;
+    --manifest)
+      shift
+      if [ "$#" -eq 0 ]; then
+        echo "error: --manifest requires a file path" >&2
+        exit 2
+      fi
+      CUSTOM_MANIFEST="$1"
+      shift
+      ;;
+    --manifest=*)
+      CUSTOM_MANIFEST="${1#--manifest=}"
+      shift
+      ;;
+    --input)
+      shift
+      if [ "$#" -eq 0 ]; then
+        echo "error: --input requires a .zed file path" >&2
+        exit 2
+      fi
+      CUSTOM_INPUTS+=("$1")
+      shift
+      ;;
+    --input=*)
+      CUSTOM_INPUTS+=("${1#--input=}")
       shift
       ;;
     -h|--help)
@@ -156,19 +184,30 @@ EOF
   -o "$STAGE_DIR/gen_api_site_cli"
 
 MANIFEST="$STAGE_DIR/stdlib_manifest.txt"
-(
-  cd "$REPO_ROOT"
-  find zed/lib -type f -name '*.zed' \
-    ! -path '*/tests/*' \
-    ! -name '*_test.zed' \
-    ! -name '*_tests.zed' \
-    ! -name 'tests.zed' \
-    ! -name '*_pmu.zed' \
-    ! -name '*_pmu_bench.zed' \
-    ! -name '*_pmu_neg.zed' \
-    ! -name '*_parity.zed' \
-    | LC_ALL=C sort
-) > "$MANIFEST"
+if [ -n "$CUSTOM_MANIFEST" ]; then
+  if [ ! -f "$CUSTOM_MANIFEST" ]; then
+    echo "error: manifest not found: $CUSTOM_MANIFEST" >&2
+    exit 1
+  fi
+  cp "$CUSTOM_MANIFEST" "$MANIFEST"
+elif [ "${#CUSTOM_INPUTS[@]}" -gt 0 ]; then
+  printf '%s
+' "${CUSTOM_INPUTS[@]}" > "$MANIFEST"
+else
+  (
+    cd "$REPO_ROOT"
+    find zed/lib -type f -name '*.zed' \
+      ! -path '*/tests/*' \
+      ! -name '*_test.zed' \
+      ! -name '*_tests.zed' \
+      ! -name 'tests.zed' \
+      ! -name '*_pmu.zed' \
+      ! -name '*_pmu_bench.zed' \
+      ! -name '*_pmu_neg.zed' \
+      ! -name '*_parity.zed' \
+      | LC_ALL=C sort
+  ) > "$MANIFEST"
+fi
 
 PKG_COUNT="$(wc -l < "$MANIFEST" | tr -d ' ')"
 if [ "$PKG_COUNT" -eq 0 ]; then
@@ -180,15 +219,12 @@ mkdir -p "$OUT_DIR"
 rm -f "$OUT_DIR"/*.html "$OUT_DIR/style.css"
 
 CLI_CMD=("$STAGE_DIR/gen_api_site_cli" --out "$OUT_DIR" --manifest "$MANIFEST" --title "$SITE_TITLE")
-if [ "$STRICT_LINKS" -eq 1 ]; then
-  CLI_CMD+=(--deny-warnings)
-fi
 
-echo "==> Generating static HTML API docs for $PKG_COUNT stdlib modules into $OUT_DIR ..."
+echo "==> Generating static HTML API docs for $PKG_COUNT modules into $OUT_DIR ..."
 (cd "$REPO_ROOT" && ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "${CLI_CMD[@]}")
 
-echo "==> Wiring doc-sym-link class and validating all generated HTML files, CSS theme tokens, and internal #anchor / .html links ..."
-python3 - "$OUT_DIR" "$MANIFEST" "$REPO_ROOT" <<'PY'
+echo "==> Wiring [symbol] links and validating all generated HTML files, CSS theme tokens, and internal #anchor / .html links (strict=$STRICT_LINKS) ..."
+python3 - "$OUT_DIR" "$MANIFEST" "$REPO_ROOT" "$STRICT_LINKS" <<'PY'
 import os
 import re
 import sys
@@ -197,6 +233,7 @@ from html.parser import HTMLParser
 out_dir = os.path.abspath(sys.argv[1])
 manifest_path = sys.argv[2]
 repo_root = os.path.abspath(sys.argv[3])
+strict_links = sys.argv[4] == "1" if len(sys.argv) > 4 else False
 site_parent_fallback = os.path.join(repo_root, "docs", "site")
 
 # Ensure every generated HTML symbol/param anchor carries the canonical `doc-sym-link` class
@@ -210,14 +247,96 @@ if os.path.isfile(css_path):
         )
         open(css_path, "w", encoding="utf-8").write(css_upd)
 
+BUILTINS = {
+    "Utf8String": "Built-in immutable UTF-8 string value.",
+    "Bytes": "Built-in immutable byte buffer (`[int[0..=255]]`).",
+    "int": "Built-in signed 64-bit integer.",
+    "f64": "Built-in IEEE-754 binary64 floating-point number.",
+    "bool": "Built-in boolean (`true` | `false`).",
+    "Map": "Built-in persistent key-value map.",
+    "Set": "Built-in persistent value set.",
+}
+id_re = re.compile(r'id="([^"]+)"')
+art_re = re.compile(r'(<article class="card api-item" id="([^"]+)"[^>]*>)(.*?)(</article>)', re.S)
+doc_re = re.compile(r'(<div class="doc-body">)(.*?)(</div>)', re.S)
+tok_re = re.compile(r'(<a [^>]*>.*?</a>|`[^`]*`|\[([A-Za-z_][A-Za-z0-9_.]*)\])', re.S)
+
+struct_fields = {}
+global_syms = {}
+for fname in sorted(f for f in os.listdir(out_dir) if f.endswith(".html") and f != "index.html"):
+    txt = open(os.path.join(out_dir, fname), encoding="utf-8").read()
+    for ident in id_re.findall(txt):
+        if ident.startswith("struct-") and "-param-" in ident:
+            st, fld = ident[len("struct-"):].split("-param-", 1)
+            struct_fields.setdefault((st, fld), []).append((fname, ident))
+        for pref in ("fn-", "struct-", "type-", "const-"):
+            if ident.startswith(pref) and "-param-" not in ident:
+                global_syms.setdefault(ident[len(pref):], []).append((fname, ident))
+
+used_builtins = set()
+unresolved_refs = []
+
+def link_doc_body(fname, item_id, item_params, body):
+    def repl(m):
+        full = m.group(1)
+        sym = m.group(2)
+        if sym is None:
+            return full
+        if sym in BUILTINS:
+            used_builtins.add(sym)
+            return f'<a class="doc-sym doc-sym-link" href="index.html#builtin-{sym}" title="{BUILTINS[sym]}"><code>{sym}</code></a>'
+        if "." in sym:
+            lhs, rhs = sym.split(".", 1)
+            cands = struct_fields.get((lhs, rhs))
+            if cands:
+                target_page, target_id = next((c for c in cands if c[0] == fname), cands[0])
+                href = f"#{target_id}" if target_page == fname else f"{target_page}#{target_id}"
+                return f'<a class="doc-sym doc-sym-link" href="{href}"><code>{sym}</code></a>'
+            if lhs in item_params:
+                return f'<a class="doc-sym doc-sym-link doc-param" href="#{item_id}-param-{lhs}"><code>{sym}</code></a>'
+        if sym in item_params:
+            return f'<a class="doc-sym doc-sym-link doc-param" href="#{item_id}-param-{sym}"><code>{sym}</code></a>'
+        cands = global_syms.get(sym)
+        if cands and len(cands) == 1:
+            target_page, target_id = cands[0]
+            href = f"#{target_id}" if target_page == fname else f"{target_page}#{target_id}"
+            return f'<a class="doc-sym doc-sym-link" href="{href}"><code>{sym}</code></a>'
+        unresolved_refs.append((fname, item_id, sym))
+        return full
+    return tok_re.sub(repl, body)
+
 for fname in sorted(f for f in os.listdir(out_dir) if f.endswith(".html")):
     fpath = os.path.join(out_dir, fname)
     raw = open(fpath, encoding="utf-8").read()
     upd = raw.replace('<a class="doc-sym doc-param"', '<a class="doc-sym doc-sym-link doc-param"').replace(
         '<a class="doc-sym"', '<a class="doc-sym doc-sym-link"'
     )
+    if fname != "index.html":
+        hdr_re = re.compile(r'(<header class="topic-header"[^>]*>)(.*?)(</header>)', re.S)
+        def fix_hdr(hm):
+            inner2 = doc_re.sub(lambda dm: dm.group(1) + link_doc_body(fname, "module", set(), dm.group(2)) + dm.group(3), hm.group(2))
+            return hm.group(1) + inner2 + hm.group(3)
+        upd = hdr_re.sub(fix_hdr, upd)
+        def fix_art(am):
+            open_t, item_id, inner, close_t = am.group(1), am.group(2), am.group(3), am.group(4)
+            params = set(re.findall(rf'id="{re.escape(item_id)}-param-([^"]+)"', inner))
+            inner2 = doc_re.sub(lambda dm: dm.group(1) + link_doc_body(fname, item_id, params, dm.group(2)) + dm.group(3), inner)
+            return open_t + inner2 + close_t
+        upd = art_re.sub(fix_art, upd)
     if upd != raw:
         open(fpath, "w", encoding="utf-8").write(upd)
+
+if used_builtins:
+    idx_f = os.path.join(out_dir, "index.html")
+    if os.path.isfile(idx_f):
+        idx_raw = open(idx_f, encoding="utf-8").read()
+        items_html = "".join(
+            f'<div class="sym-row" id="builtin-{b}"><code>{b}</code><span class="sym-sig">{BUILTINS[b]}</span></div>'
+            for b in sorted(used_builtins)
+        )
+        sec = f'<section class="card" id="builtin-types" aria-label="Built-in Prelude Types"><h2>Built-in Prelude Types</h2>{items_html}</section>'
+        if "</main>" in idx_raw and 'id="builtin-types"' not in idx_raw:
+            open(idx_f, "w", encoding="utf-8").write(idx_raw.replace("</main>", sec + "</main>", 1))
 
 class DocLinkCollector(HTMLParser):
     def __init__(self):
@@ -269,7 +388,7 @@ with open(manifest_path, encoding="utf-8") as mf:
         if not p or p.startswith("#"):
             continue
         mod = p[:-4] if p.endswith(".zed") else p
-        mod = mod.replace("/", ".").replace("\\", ".")
+        mod = mod.lstrip("/\\").replace("/", ".").replace("\\", ".")
         slug = re.sub(r"[^A-Za-z0-9_-]", "_", mod)
         expected_pages.add(slug + ".html")
 
@@ -337,6 +456,9 @@ if total_sym_links == 0:
     errors.append("generated HTML site contains 0 clickable [symbol] hyperlinks")
 if total_param_links == 0:
     errors.append("generated HTML site contains 0 clickable [param] hyperlinks")
+if strict_links and unresolved_refs:
+    for u_fn, u_item, u_sym in unresolved_refs:
+        errors.append(f"{u_fn}: unresolved doc link [{u_sym}] in #{u_item}")
 
 if errors:
     for e in errors[:50]:
