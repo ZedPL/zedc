@@ -1,0 +1,355 @@
+//! Red-Then-Green verification suite for `zed/backend/wasm_full/` safety, `@cryptosafe` shadow-stack
+//! zero-wipe, and REA Audit #12 local/constant-folding optimization parity (`PortCaps = []`).
+//!
+//! Verifies:
+//! 1. Unchecked `i64.div_s` / `i64.rem_s` emit explicit `#101` (`divisor == 0`) and `#102` (`INT64_MIN / -1`)
+//!    guards before the Wasm hardware op (zero unguarded VM traps).
+//! 2. Checked `i64.div_s` / `i64.rem_s` guard `divisor == 0` with `#101` while promoting `(INT64_MIN, -1)` to
+//!    `s1_int_{div,mod}_slow`.
+//! 3. `@cryptosafe` functions allocate a linear-memory shadow-stack frame (`$sp` global), zero-wipe it with
+//!    `memory.fill` (`0xFC 0x0B 0x00`) and scrub scalar locals before every return, and pass `validate_ct`.
+//! 4. `@cryptosafe` fail-closed rejection of secret `br_if`, `br_table` (IR + bytecode), and `div`/`rem`.
+//! 5. Low-ZIR & bytecode constant folding, left-constant mul strength reduction, self-copy elimination,
+//!    boolean `extend_i32_u + ne 0` fusion, and `wasm_opt_const_prop` wiring.
+
+PortCaps = [];
+
+import consts.{WASM_OP, WASM_TRAP, WASM_VAL};
+import leb128.{WASM_INT_BOUNDS, get_byte, push_sleb_unchecked, str_to_bytes};
+import lower.{lower_zir_module};
+import lower_ir.{
+    LowerErr,
+    ZIR_INT_MODE,
+    ZIR_OP,
+    ZirFunc,
+    ZirModule,
+    zb_finish,
+    zb_new,
+    zb_op,
+    zb_op1,
+    zb_op2,
+};
+import lower_validate.{validate_zir_module_strict};
+import opcodes_ext.{MISC_OP};
+import sections.{ModuleValidation, validate_core_module};
+import superopt_peephole.{superopt_zir_func};
+import validate_ct.{verify_wasm_module_ct};
+import validate_mod.{parse_wasm_module_meta};
+import validate_mod_types.{pk_pos, pk_val, read_u32_pk};
+import wasm_opt_dce_strip_helpers.{append_slice, skip_locals_header};
+
+/// Returns `true` iff contiguous byte pattern [needle] occurs inside [hay].
+local has_subseq(hay: [int], needle: [int]) -> bool = needle.len <= hay.len
+    && loop i {
+        initial .found = needle.len == 0;
+        while i + needle.len <= hay.len && !found;
+        found' = loop j {
+            initial .ok = true;
+            while j < needle.len && ok;
+            ok' = get_byte(hay, i + j, -1) == get_byte(needle, j, -2);
+        }.ok;
+    }.found;
+
+/// Counts non-overlapping occurrences of [needle] in [hay].
+local count_subseq(hay: [int], needle: [int]) -> int = if needle.len == 0 || needle.len > hay.len { 0 } else {
+    loop {
+        initial i = 0;
+        initial .cnt = 0;
+        while i + needle.len <= hay.len;
+        hit = loop j {
+            initial .ok = true;
+            while j < needle.len && ok;
+            ok' = get_byte(hay, i + j, -1) == get_byte(needle, j, -2);
+        }.ok;
+        if hit {
+            cnt' = cnt + 1;
+            i' = i + needle.len;
+        } else {
+            i' = i + 1;
+        };
+    }.cnt
+};
+
+/// Returns `true` iff ASCII substring [needle] appears in [hay].
+local wasm_has_str(hay: [int], needle: Utf8String) -> bool = has_subseq(hay, str_to_bytes(needle));
+
+/// Extracts concatenated raw instruction bytes (skipping locals headers) across all code bodies of [wasm].
+local extract_code_instrs(wasm: [int]) -> [int] {
+    meta = parse_wasm_module_meta(wasm);
+    if !meta.ok || meta.code_start < 0 || meta.code_end <= meta.code_start { [] } else {
+        loop f {
+            initial cur = meta.code_start;
+            initial .out: [int] = [];
+            while f < meta.code_cnt;
+            bpk = read_u32_pk(wasm, cur, meta.code_end);
+            if bpk < 0 {
+                break;
+            };
+            b0 = pk_pos(bpk);
+            b1 = b0 + pk_val(bpk);
+            ins0 = skip_locals_header(wasm, b0, b1);
+            out' = if ins0 >= 0 && b1 <= meta.code_end then append_slice(out, wasm, ins0, b1) else out;
+            cur' = b1;
+        }.out
+    }
+}
+
+/// Lowers [m] and verifies core WebAssembly 2.0 binary soundness via `validate_core_module`.
+local lower_and_check(m: ZirModule) -> (bool, [int]) = match lower_zir_module(m) {
+    (is LowerErr) -> (false, []),
+    bs -> {
+        ok = match validate_core_module(bs) { (mv is ModuleValidation) -> mv.section_count >= 4, _ -> false };
+        (ok, bs)
+    },
+};
+
+/// Constructs a linear-memory [ZirModule] with explicit [mem_pages], [br_tables], and [is_cryptosafe].
+local mk_mod(
+    funcs: [ZirFunc],
+    mem_pages: int,
+    br_tables: [[int]],
+    is_cryptosafe: bool,
+) -> ZirModule = ZirModule(funcs:, use_gc: false, mem_pages:, data_bytes: [], br_tables:, is_cryptosafe:);
+
+/// Builds expected SLEB-encoded trap sequence `i32.const <code>; drop; unreachable`.
+local trap_seq(code: int) -> [int] = push_sleb_unchecked([WASM_OP[#i32Const]], code)
+    .push(WASM_OP[#drop])
+    .push(WASM_OP[#unreachable]);
+
+/// Builds `fn(a: i64, b: i64) -> i64` applying `(op, mode)`.
+local mk_div_fn(name: Utf8String, op: int, mode: int) -> ZirFunc {
+    i64 = WASM_VAL[#i64];
+    b = zb_new().zb_op1(ZIR_OP[#localGet], 0).zb_op1(ZIR_OP[#localGet], 1).zb_op2(op, 0, mode);
+    zb_finish(name, [i64, i64], i64, [], b)
+}
+
+/// 1. Unchecked `i64.div_s` / `i64.rem_s` must guard BOTH `divisor == 0` (`#101`) and `(INT64_MIN, -1)`
+///    (`#102`) before executing the Wasm hardware division/remainder instruction.
+local test_guarded_div_rem_unchecked() -> int {
+    f_div = mk_div_fn("safe_div", ZIR_OP[#i64DivS], ZIR_INT_MODE[#unchecked]);
+    f_rem = mk_div_fn("safe_rem", ZIR_OP[#i64RemS], ZIR_INT_MODE[#unchecked]);
+    (ok, wasm) = lower_and_check(mk_mod([f_div, f_rem], 0, [], false));
+    ins = extract_code_instrs(wasm);
+    t101 = trap_seq(WASM_TRAP[#divZero]);
+    t102 = trap_seq(WASM_TRAP[#divOverflow]);
+    min64_bytes = push_sleb_unchecked([WASM_OP[#i64Const]], WASM_INT_BOUNDS[#minI64]);
+    guards_ok = count_subseq(ins, t101) == 2
+        && count_subseq(ins, t102) == 2
+        && count_subseq(ins, [WASM_OP[#i64Eqz], WASM_OP[#if], WASM_VAL[#i64]]) == 2
+        && count_subseq(ins, min64_bytes) == 2
+        && has_subseq(ins, [WASM_OP[#i64DivS]])
+        && has_subseq(ins, [WASM_OP[#i64RemS]])
+        && !has_subseq(ins, [WASM_OP[#localGet], 0, WASM_OP[#localGet], 1, WASM_OP[#i64DivS]])
+        && !has_subseq(ins, [WASM_OP[#localGet], 0, WASM_OP[#localGet], 1, WASM_OP[#i64RemS]]);
+    if ok && guards_ok then 0 else 1
+}
+
+/// 2. Checked `i64.div_s` / `i64.rem_s` must guard `divisor == 0` with `#101` (never reaching raw Wasm
+///    divide-by-zero) while promoting `(INT64_MIN, -1)` to `s1_int_{div,mod}_slow` (zero `#102` trap).
+local test_guarded_div_rem_checked() -> int {
+    f_div = mk_div_fn("chk_div", ZIR_OP[#i64DivS], ZIR_INT_MODE[#checked]);
+    f_rem = mk_div_fn("chk_rem", ZIR_OP[#i64RemS], ZIR_INT_MODE[#checked]);
+    (ok, wasm) = lower_and_check(mk_mod([f_div, f_rem], 0, [], false));
+    ins = extract_code_instrs(wasm);
+    t101 = trap_seq(WASM_TRAP[#divZero]);
+    t102 = trap_seq(WASM_TRAP[#divOverflow]);
+    guards_ok = count_subseq(ins, t101) == 2
+        && count_subseq(ins, t102) == 0
+        && wasm_has_str(wasm, "s1_int_div_slow")
+        && wasm_has_str(wasm, "s1_int_mod_slow")
+        && wasm_has_str(wasm, "g_s1_bigint_active");
+    if ok && guards_ok then 0 else 2
+}
+
+/// Builds a multi-function `@cryptosafe` module with helper call, early `return`, and branchless `select`.
+local mk_cryptosafe_mod() -> ZirModule {
+    i32 = WASM_VAL[#i32];
+    i64 = WASM_VAL[#i64];
+    b_mix = zb_new()
+        .zb_op1(ZIR_OP[#localGet], 0)
+        .zb_op1(ZIR_OP[#localGet], 1)
+        .zb_op(ZIR_OP[#i64Xor])
+        .zb_op1(ZIR_OP[#localSet], 2)
+        .zb_op1(ZIR_OP[#localGet], 2)
+        .zb_op1(ZIR_OP[#i64Const], 7)
+        .zb_op(ZIR_OP[#i64Rotl]);
+    f_mix = zb_finish("ct_mix", [i64, i64], i64, [i64], b_mix);
+    b_top = zb_new()
+        .zb_op1(ZIR_OP[#localGet], 1)
+        .zb_op1(ZIR_OP[#localGet], 2)
+        .zb_op1(ZIR_OP[#call], 0)
+        .zb_op1(ZIR_OP[#localSet], 3)
+        .zb_op1(ZIR_OP[#localGet], 3)
+        .zb_op1(ZIR_OP[#localGet], 2)
+        .zb_op1(ZIR_OP[#localGet], 0)
+        .zb_op(ZIR_OP[#select])
+        .zb_op(ZIR_OP[#return]);
+    f_top = zb_finish("ct_select_mix", [i32, i64, i64], i64, [i64], b_top);
+    mk_mod([f_mix, f_top], 0, [], true)
+}
+
+/// 3. `@cryptosafe` functions emit shadow-stack prologue (`global.get $sp; sub; local.tee; global.set $sp`),
+///    bulk-memory `memory.fill` (`0xFC 0x0B 0x00`) zero-wipe and scalar local scrub before every return, and
+///    pass both `validate_core_module` and `verify_wasm_module_ct(wasm, -1)`.
+local test_cryptosafe_shadow_stack_wipe() -> int {
+    m = mk_cryptosafe_mod();
+    (ok, wasm) = lower_and_check(m);
+    ct_ok = match verify_wasm_module_ct(wasm, -1) { #cryptosafeViolation -> false, n -> n == 2 };
+    meta = parse_wasm_module_meta(wasm);
+    ins = extract_code_instrs(wasm);
+    mem_fill_seq = [WASM_OP[#i32Const], 0];
+    fill_op = [WASM_OP[#prefixMisc], MISC_OP[#memoryFill], 0];
+    sp_pro = [WASM_OP[#globalGet], 0];
+    sp_set = [WASM_OP[#globalSet], 0];
+    scrub_i64 = [WASM_OP[#i64Const], 0, WASM_OP[#localSet], 0];
+    wipe_ok = meta.mem_cnt >= 1
+        && count_subseq(ins, fill_op) >= 2
+        && has_subseq(ins, mem_fill_seq)
+        && count_subseq(ins, sp_pro) >= 2
+        && count_subseq(ins, sp_set) >= 4
+        && has_subseq(ins, scrub_i64);
+    if ok && ct_ok && wipe_ok then 0 else 4
+}
+
+/// 4. `@cryptosafe` fail-closed negative controls: rejects secret `br_if`, `br_table` (both in
+///    `validate_zir_module_strict` and `lower_zir_module`), secret `if`, and `i64.div_s`/`i64.rem_s`.
+local test_cryptosafe_negative_controls() -> int {
+    i32 = WASM_VAL[#i32];
+    i64 = WASM_VAL[#i64];
+    vd = WASM_VAL[#blockVoid];
+    // Secret br_if (param 0 is secret under @cryptosafe).
+    b_br = zb_new()
+        .zb_op1(ZIR_OP[#block], vd)
+        .zb_op1(ZIR_OP[#localGet], 0)
+        .zb_op1(ZIR_OP[#brIf], 0)
+        .zb_op(ZIR_OP[#end])
+        .zb_op1(ZIR_OP[#i64Const], 1);
+    m_br = mk_mod([zb_finish("bad_br", [i32], i64, [], b_br)], 1, [], true);
+    // br_table under @cryptosafe (must be rejected even at validate_zir_module_strict!).
+    b_bt = zb_new()
+        .zb_op1(ZIR_OP[#block], vd)
+        .zb_op1(ZIR_OP[#block], vd)
+        .zb_op1(ZIR_OP[#localGet], 0)
+        .zb_op2(ZIR_OP[#brTable], 0, 1)
+        .zb_op(ZIR_OP[#end])
+        .zb_op(ZIR_OP[#end])
+        .zb_op1(ZIR_OP[#i64Const], 0);
+    m_bt = mk_mod([zb_finish("bad_bt", [i32], i64, [], b_bt)], 1, [[0]], true);
+    // Unchecked div/rem under @cryptosafe.
+    m_div = mk_mod([mk_div_fn("bad_div", ZIR_OP[#i64DivS], ZIR_INT_MODE[#unchecked])], 1, [], true);
+    m_rem = mk_mod([mk_div_fn("bad_rem", ZIR_OP[#i64RemS], ZIR_INT_MODE[#unchecked])], 1, [], true);
+    // Secret dst or secret len passed to ZIR_OP[#memFill] under @cryptosafe must fail closed.
+    b_mf_dst = zb_new()
+        .zb_op1(ZIR_OP[#localGet], 0)
+        .zb_op1(ZIR_OP[#i32Const], 0)
+        .zb_op1(ZIR_OP[#i32Const], 16)
+        .zb_op(ZIR_OP[#memFill]);
+    m_mf_dst = mk_mod([zb_finish("bad_mfd", [i32], vd, [], b_mf_dst)], 1, [], true);
+    b_mf_len = zb_new()
+        .zb_op1(ZIR_OP[#i32Const], 0)
+        .zb_op1(ZIR_OP[#i32Const], 0)
+        .zb_op1(ZIR_OP[#localGet], 0)
+        .zb_op(ZIR_OP[#memFill]);
+    m_mf_len = mk_mod([zb_finish("bad_mfl", [i32], vd, [], b_mf_len)], 1, [], true);
+    // Explicit public #memFill + #wipeLocal under @cryptosafe must lower & pass CT verification.
+    b_mf_ok = zb_new()
+        .zb_op1(ZIR_OP[#localGet], 0)
+        .zb_op1(ZIR_OP[#localSet], 1)
+        .zb_op1(ZIR_OP[#i32Const], 0)
+        .zb_op1(ZIR_OP[#i32Const], 0)
+        .zb_op1(ZIR_OP[#i32Const], 16)
+        .zb_op(ZIR_OP[#memFill])
+        .zb_op1(ZIR_OP[#wipeLocal], 1)
+        .zb_op1(ZIR_OP[#localGet], 0);
+    m_mf_ok = mk_mod([zb_finish("ok_wipe", [i64], i64, [i64], b_mf_ok)], 1, [], true);
+    (w_ok, w_bs) = lower_and_check(m_mf_ok);
+    w_ct_ok = w_ok && match verify_wasm_module_ct(w_bs, -1) { #cryptosafeViolation -> false, n -> n == 1 };
+    ok = validate_zir_module_strict(m_br) is #cryptosafeViolation
+        && lower_zir_module(m_br) is #cryptosafeViolation
+        && validate_zir_module_strict(m_bt) is #cryptosafeViolation
+        && lower_zir_module(m_bt) is #cryptosafeViolation
+        && validate_zir_module_strict(m_div) is #cryptosafeViolation
+        && lower_zir_module(m_div) is #cryptosafeViolation
+        && validate_zir_module_strict(m_rem) is #cryptosafeViolation
+        && lower_zir_module(m_rem) is #cryptosafeViolation
+        && validate_zir_module_strict(m_mf_dst) is #cryptosafeViolation
+        && lower_zir_module(m_mf_dst) is #cryptosafeViolation
+        && validate_zir_module_strict(m_mf_len) is #cryptosafeViolation
+        && lower_zir_module(m_mf_len) is #cryptosafeViolation
+        && w_ct_ok;
+    if ok then 0 else 8
+}
+
+/// 5. Superopt & const-prop elimination of redundant local `get`/`set`/`tee`, constant folding, left-const
+///    mul strength reduction, self-copy removal, and boolean `extend_i32_u + ne 0` fusion.
+local test_superopt_const_fold_and_local_elim() -> int {
+    i32 = WASM_VAL[#i32];
+    i64 = WASM_VAL[#i64];
+    // (a) Low-ZIR superopt: const fold (3+4 -> 7), left-const (3 * x -> (x<<1)+x), self-copy (get 0; set 0),
+    // i32 identity (+0), bool round-trip (lt_s; extend_i32_u; const 0; ne -> lt_s).
+    b1 = zb_new()
+        .zb_op1(ZIR_OP[#localGet], 0)
+        .zb_op1(ZIR_OP[#localSet], 0)
+        .zb_op1(ZIR_OP[#i64Const], 3)
+        .zb_op1(ZIR_OP[#localGet], 0)
+        .zb_op(ZIR_OP[#i64Mul])
+        .zb_op1(ZIR_OP[#i64Const], 3)
+        .zb_op1(ZIR_OP[#i64Const], 4)
+        .zb_op(ZIR_OP[#i64Add])
+        .zb_op(ZIR_OP[#i64Add]);
+    f1 = zb_finish("fold_mul", [i64], i64, [], b1);
+    f1_opt = superopt_zir_func(f1);
+    has_7 = loop i {
+        initial .hit = false;
+        while i < f1_opt.ops.len && !hit;
+        hit' = f1_opt.ops[i] == ZIR_OP[#i64Const] && f1_opt.arg0[i] == 7;
+    }.hit;
+    no_mul_self = loop i {
+        initial .ok = true;
+        while i < f1_opt.ops.len && ok;
+        ok' = f1_opt.ops[i] != ZIR_OP[#i64Mul] && f1_opt.ops[i] != ZIR_OP[#localSet];
+    }.ok;
+    // (b) Boolean round-trip: local.get 0; local.get 1; i64.lt_s; i64.extend_i32_u; i64.const 0; i64.ne ->
+    // local.get 0; local.get 1; i64.lt_s (3 ops instead of 6!).
+    b2 = zb_new()
+        .zb_op1(ZIR_OP[#localGet], 0)
+        .zb_op1(ZIR_OP[#localGet], 1)
+        .zb_op(ZIR_OP[#i64LtS])
+        .zb_op(ZIR_OP[#i64ExtendI32U])
+        .zb_op1(ZIR_OP[#i64Const], 0)
+        .zb_op(ZIR_OP[#i64Ne]);
+    f2_opt = superopt_zir_func(zb_finish("cmp_rt", [i64, i64], i32, [], b2));
+    cmp_ok = f2_opt.ops.len == 3 && f2_opt.ops[2] == ZIR_OP[#i64LtS];
+    // (c) End-to-end lower_zir_module wiring of `wasm_opt_const_prop`: (x * 16) + (20 + 22) -> (x << 4) + 42.
+    b3 = zb_new()
+        .zb_op1(ZIR_OP[#localGet], 0)
+        .zb_op1(ZIR_OP[#i64Const], 16)
+        .zb_op(ZIR_OP[#i64Mul])
+        .zb_op1(ZIR_OP[#localSet], 1)
+        .zb_op1(ZIR_OP[#localGet], 1)
+        .zb_op1(ZIR_OP[#i64Const], 20)
+        .zb_op1(ZIR_OP[#i64Const], 22)
+        .zb_op(ZIR_OP[#i64Add])
+        .zb_op(ZIR_OP[#i64Add]);
+    (ok3, w3) = lower_and_check(mk_mod([zb_finish("sr_fold", [i64], i64, [i64], b3)], 0, [], false));
+    ins3 = extract_code_instrs(w3);
+    e2e_ok = ok3
+        && has_subseq(ins3, [WASM_OP[#i64Const], 4, WASM_OP[#i64Shl]])
+        && has_subseq(ins3, [WASM_OP[#i64Const], 42, WASM_OP[#i64Add]])
+        && !has_subseq(ins3, [WASM_OP[#i64Mul]])
+        && !has_subseq(ins3, [WASM_OP[#localSet]]);
+    // (d) Negative control: div-by-zero constant expression MUST NOT fold away the trap guard!
+    b4 = zb_new().zb_op1(ZIR_OP[#i64Const], 10).zb_op1(ZIR_OP[#i64Const], 0).zb_op(ZIR_OP[#i64DivS]);
+    (ok4, w4) = lower_and_check(mk_mod([zb_finish("div0_const", [], i64, [], b4)], 0, [], false));
+    neg_div_ok = ok4 && has_subseq(extract_code_instrs(w4), trap_seq(101));
+    if has_7 && no_mul_self && cmp_ok && e2e_ok && neg_div_ok then 0 else 16
+}
+
+main() -> int {
+    r1 = test_guarded_div_rem_unchecked();
+    r2 = test_guarded_div_rem_checked();
+    r3 = test_cryptosafe_shadow_stack_wipe();
+    r4 = test_cryptosafe_negative_controls();
+    r5 = test_superopt_const_fold_and_local_elim();
+    r1 + r2 + r3 + r4 + r5
+}
