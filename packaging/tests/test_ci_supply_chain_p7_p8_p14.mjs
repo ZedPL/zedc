@@ -1051,4 +1051,166 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
   console.log("PASS: P6 release.yml docs sync PR workflow & scripts/sync_release_docs_pr.sh");
 }
 
+// ============================================================================
+// 8. P6 & P7 residual: deploy-docs-firebase.yml release/dispatch triggers,
+//    SHA-256 verified release asset download + repo-staged fallback, and
+//    packaging/omarchy/build_arch_packages.sh pinned ARCH_IMAGE_REF + pacman -Syu
+// ============================================================================
+{
+  // 8a. P6: deploy-docs-firebase.yml triggers on release published & workflow_dispatch(release_tag)
+  const deployDocsYaml = parsedWorkflows.get("deploy-docs-firebase.yml");
+  const deployDocsOn = deployDocsYaml.on || deployDocsYaml.true;
+  assert.ok(
+    Array.isArray(deployDocsOn?.release?.types) && deployDocsOn.release.types.includes("published"),
+    "P6: deploy-docs-firebase.yml must trigger on release: types: [published]",
+  );
+  assert.ok(
+    deployDocsOn?.workflow_dispatch?.inputs?.release_tag !== undefined,
+    "P6: deploy-docs-firebase.yml workflow_dispatch must expose optional release_tag input",
+  );
+  assert.equal(
+    deployDocsYaml.concurrency?.["cancel-in-progress"],
+    false,
+    "P6: deploy-docs-firebase.yml must serialize live deploys with concurrency.cancel-in-progress: false",
+  );
+
+  const deployDocsSteps = deployDocsYaml.jobs?.deploy?.steps || [];
+  const refreshStep = deployDocsSteps.find((s) => (s.run || "").includes("scripts/update_docs_site_release.sh"));
+  assert.ok(refreshStep, "P6: deploy-docs-firebase.yml must have a docs refresh step");
+  assert.ok(
+    typeof refreshStep.env?.REQUESTED_TAG === "string"
+      && refreshStep.env.REQUESTED_TAG.includes("inputs.release_tag")
+      && refreshStep.env.REQUESTED_TAG.includes("github.event.release.tag_name"),
+    "P6: deploy-docs-firebase.yml must pass inputs.release_tag / github.event.release.tag_name via env.REQUESTED_TAG",
+  );
+  const refreshRun = refreshStep.run || "";
+  assert.ok(
+    !refreshRun.includes("${{ inputs.") && !refreshRun.includes("${{ github.event."),
+    "P6: deploy-docs-firebase.yml must not interpolate untrusted event/input expressions directly into shell run",
+  );
+  assert.ok(
+    refreshRun.includes("zed_playground.wasm") && refreshRun.includes("zedc-wasm32-wasi.wasm"),
+    "P6: deploy-docs-firebase.yml must download playground and WASI WASM assets from release",
+  );
+  assert.ok(
+    refreshRun.includes("repo-staged docs/site"),
+    "P6: deploy-docs-firebase.yml must fall back cleanly to repo-staged docs/site assets when release assets are absent",
+  );
+  assert.ok(
+    refreshRun.includes("trap 'exit 129' HUP")
+      && refreshRun.includes("trap 'exit 130' INT")
+      && refreshRun.includes("trap 'exit 143' TERM"),
+    "P6: deploy-docs-firebase.yml refresh step must install clean HUP/INT/TERM signal traps",
+  );
+
+  // 8b. P7 residual: packaging/omarchy/build_arch_packages.sh pinned ARCH_IMAGE_REF + pacman -Syu
+  const archScriptPath = path.join(repoRoot, "packaging/omarchy/build_arch_packages.sh");
+  const archSrc = await fsp.readFile(archScriptPath, "utf8");
+  assert.ok(
+    !archSrc.includes("archlinux:latest"),
+    "P7: packaging/omarchy/build_arch_packages.sh must not hardcode floating archlinux:latest",
+  );
+  assert.match(
+    archSrc,
+    /ARCH_IMAGE_REF="\$\{ARCH_IMAGE_REF:-archlinux:base-[0-9.]+@sha256:[0-9a-f]{64}\}"/,
+    "P7: build_arch_packages.sh must default ARCH_IMAGE_REF to a pinned archlinux tag+sha256 digest",
+  );
+  assert.ok(
+    archSrc.includes("pacman -Syu --noconfirm"),
+    "P7: build_arch_packages.sh must run full upgrade 'pacman -Syu --noconfirm' instead of partial-upgrade 'pacman -Sy'",
+  );
+  assert.ok(
+    !/pacman\s+-Sy(?:\s|$)/.test(archSrc),
+    "P7: build_arch_packages.sh must not run partial-upgrade 'pacman -Sy'",
+  );
+
+  // Empirical docker-mode verification with mock docker binary
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "zed-p7-arch-docker-"));
+  try {
+    const mockBundle = path.join(tmpDir, "bundle");
+    const mockOut = path.join(tmpDir, "out");
+    const mockBin = path.join(tmpDir, "mock_bin");
+    const dockerLog = path.join(tmpDir, "docker_args.log");
+    await fsp.mkdir(mockBundle, { recursive: true });
+    await fsp.mkdir(mockBin, { recursive: true });
+
+    await fsp.writeFile(
+      path.join(mockBin, "docker"),
+      [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        `printf '%s\\n' "$@" > "${dockerLog}"`,
+        "exit 0",
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    const mockEnv = { ...process.env, PATH: `${mockBin}:${process.env.PATH}` };
+    delete mockEnv.ARCH_IMAGE_REF;
+
+    // Default pinned ARCH_IMAGE_REF succeeds and invokes docker with pinned digest & pacman -Syu
+    const rDefault = await runCmd("bash", [
+      archScriptPath,
+      "--mode", "docker",
+      "--tag", "v0.9.1",
+      "--bundle-dir", mockBundle,
+      "--out-dir", mockOut,
+      "--license", path.join(repoRoot, "LICENSE"),
+    ], { env: mockEnv });
+    assert.equal(rDefault.status, 0, `P7: default docker mode failed: ${rDefault.stderr}`);
+    const defaultArgs = await fsp.readFile(dockerLog, "utf8");
+    assert.match(
+      defaultArgs,
+      /archlinux:base-[0-9.]+@sha256:[0-9a-f]{64}/,
+      `P7: docker run must receive pinned archlinux digest, got:\n${defaultArgs}`,
+    );
+    assert.ok(
+      defaultArgs.includes("pacman -Syu --noconfirm"),
+      `P7: docker run script must invoke pacman -Syu --noconfirm, got:\n${defaultArgs}`,
+    );
+    assert.ok(
+      !/pacman\s+-Sy(?:\s|$)/.test(defaultArgs),
+      `P7: docker run script must not invoke partial-upgrade pacman -Sy, got:\n${defaultArgs}`,
+    );
+
+    // Configurable ARCH_IMAGE_REF override works for pinned refs
+    const customRef = "ghcr.io/example/archlinux:base-20261220@sha256:" + "a".repeat(64);
+    const rCustom = await runCmd("bash", [
+      archScriptPath,
+      "--mode", "docker",
+      "--tag", "v0.9.1",
+      "--bundle-dir", mockBundle,
+      "--out-dir", mockOut,
+      "--license", path.join(repoRoot, "LICENSE"),
+    ], { env: { ...mockEnv, ARCH_IMAGE_REF: customRef } });
+    assert.equal(rCustom.status, 0, `P7: custom pinned ARCH_IMAGE_REF failed: ${rCustom.stderr}`);
+    assert.ok(
+      (await fsp.readFile(dockerLog, "utf8")).includes(customRef),
+      "P7: custom ARCH_IMAGE_REF override must be forwarded to docker run",
+    );
+
+    // Floating :latest and unpinned image refs MUST fail closed without invoking docker
+    for (const badRef of ["archlinux:latest", "ghcr.io/org/archlinux:latest", "archlinux", "archlinux:base bad"]) {
+      await fsp.rm(dockerLog, { force: true });
+      const rBad = await runCmd("bash", [
+        archScriptPath,
+        "--mode", "docker",
+        "--tag", "v0.9.1",
+        "--bundle-dir", mockBundle,
+        "--out-dir", mockOut,
+        "--license", path.join(repoRoot, "LICENSE"),
+      ], { env: { ...mockEnv, ARCH_IMAGE_REF: badRef } });
+      assert.notEqual(rBad.status, 0, `P7: floating/unpinned ARCH_IMAGE_REF=${JSON.stringify(badRef)} must fail closed`);
+      await assert.rejects(
+        () => fsp.access(dockerLog),
+        `P7: rejected ARCH_IMAGE_REF=${JSON.stringify(badRef)} must not invoke docker`,
+      );
+    }
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+  console.log("PASS: P6 deploy-docs-firebase.yml release/dispatch triggers & P7 build_arch_packages.sh pinned image + pacman -Syu");
+}
+
 console.log("ALL_CI_SUPPLY_CHAIN_P7_P8_P14_TESTS_PASSED");

@@ -7,7 +7,11 @@
 #
 # Usage:
 #   packaging/omarchy/build_arch_packages.sh --tag <tag> --bundle-dir <dir> --out-dir <dir> \
-#     [--license <path>] [--mode docker|local] [--require-repo-add]
+#     [--license <path>] [--mode docker|local] [--arch-image <ref>] [--require-repo-add]
+#
+# Environment:
+#   ARCH_IMAGE_REF  Pinned Arch Linux container image reference (tag and/or @sha256 digest;
+#                   floating :latest is rejected fail-closed).
 set -euo pipefail
 
 die() {
@@ -21,6 +25,8 @@ OUT_DIR=""
 LICENSE_PATH=""
 MODE="docker"
 REQUIRE_REPO_ADD=0
+# P7: Pinned official library/archlinux base image (2026-12-20 OCI index digest)
+ARCH_IMAGE_REF="${ARCH_IMAGE_REF:-archlinux:base-20261220.0.641360@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -29,6 +35,7 @@ while [ $# -gt 0 ]; do
     --out-dir) OUT_DIR="$2"; shift 2 ;;
     --license) LICENSE_PATH="$2"; shift 2 ;;
     --mode) MODE="$2"; shift 2 ;;
+    --arch-image) ARCH_IMAGE_REF="$2"; shift 2 ;;
     --require-repo-add) REQUIRE_REPO_ADD=1; shift 1 ;;
     *) die "unknown argument: $1" ;;
   esac
@@ -57,6 +64,17 @@ esac
 mkdir -p "${OUT_DIR}/x86_64" "${OUT_DIR}/aarch64"
 
 if [ "$MODE" = "docker" ]; then
+  case "$ARCH_IMAGE_REF" in
+    ""|*:latest|*[[:space:]]*)
+      die "ARCH_IMAGE_REF must be a pinned non-latest image reference: ${ARCH_IMAGE_REF}"
+      ;;
+    *@sha256:*|*:*)
+      ;;
+    *)
+      die "ARCH_IMAGE_REF must specify a pinned tag or @sha256 digest: ${ARCH_IMAGE_REF}"
+      ;;
+  esac
+
   BUNDLE_ABS="$(cd "$BUNDLE_DIR" && pwd)"
   OUT_ABS="$(cd "$OUT_DIR" && pwd)"
   LICENSE_ABS="$(cd "$(dirname "$LICENSE_PATH")" && pwd)/$(basename "$LICENSE_PATH")"
@@ -66,16 +84,16 @@ if [ "$MODE" = "docker" ]; then
     -v "${LICENSE_ABS}:/work/LICENSE:ro" \
     -v "${SCRIPT_ABS}:/work/build_arch_packages.sh:ro" \
     -v "${OUT_ABS}:/work/out" \
-    archlinux:latest bash -euo pipefail -c "
-      pacman -Sy --noconfirm zstd pacman-contrib
-      bash /work/build_arch_packages.sh \
+    "$ARCH_IMAGE_REF" bash -euo pipefail -c '
+      pacman -Syu --noconfirm --needed zstd pacman-contrib
+      exec bash /work/build_arch_packages.sh \
         --mode local \
         --require-repo-add \
-        --tag '${TAG_NAME}' \
+        --tag "$1" \
         --bundle-dir /work/bundle \
         --license /work/LICENSE \
         --out-dir /work/out
-    "
+    ' _ "${TAG_NAME}"
   exit 0
 fi
 
@@ -85,6 +103,7 @@ INSTALL_HOOK="${BUNDLE_DIR}/dist-channels/omarchy/zedpl-bin.install"
 [ -f "$INSTALL_HOOK" ] || die "missing Omarchy install hook: ${INSTALL_HOOK}"
 
 ZED_ARCH_TMPDIR="$(mktemp -d)"
+trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'rm -rf "$ZED_ARCH_TMPDIR"' EXIT
