@@ -1,0 +1,485 @@
+//! Pure-Zed (`PortCaps = []`) gRPC over HTTP/2 wire codec (`zed/lib/net/grpc_frame_codec.zed`).
+//!
+//! Implements gRPC length-prefixed wire message framing (1-byte compressed flag + 4-byte big-endian unsigned
+//! length + payload), canonical `grpc-status` (`0..=16`) parsing/formatting, `grpc-message` percent-encoding
+//! (`0x20..=0x7E` excluding `%`), `grpc-timeout` (`H`/`M`/`S`/`m`/`u`/`n`) parsing, nanosecond conversion,
+//! and serialization, with fail-closed strict bounds error atoms ([GrpcCodecErr]).
+
+PortCaps = [];
+
+/// Fixed 5-byte gRPC length-prefixed message header size (`1` flag byte + `4` length bytes).
+GRPC_FRAME_HEADER_LEN = 5;
+
+/// Default gRPC maximum receive/send message size (`4 MiB` = `4_194_304` bytes).
+GRPC_DEFAULT_MAX_MSG_BYTES = 4_194_304;
+
+/// Maximum wire-representable gRPC frame payload length (`2^32 - 1` = `4_294_967_295` bytes).
+GRPC_MAX_FRAME_LEN = 4_294_967_295;
+
+/// Highest canonical gRPC status code (`16` = `UNAUTHENTICATED`).
+GRPC_MAX_STATUS_CODE = 16;
+
+/// Maximum ASCII digit count permitted in a `grpc-timeout` value (`8` digits).
+GRPC_TIMEOUT_MAX_DIGITS = 8;
+
+/// Maximum numeric value permitted in a `grpc-timeout` header (`99_999_999`).
+GRPC_TIMEOUT_MAX_VALUE = 99_999_999;
+
+/// Canonical gRPC status codes (`0..=16`) per gRPC over HTTP/2 specification.
+GRPC_STATUS = {
+    #ok -> 0,
+    #cancelled -> 1,
+    #unknown -> 2,
+    #invalidArgument -> 3,
+    #deadlineExceeded -> 4,
+    #notFound -> 5,
+    #alreadyExists -> 6,
+    #permissionDenied -> 7,
+    #resourceExhausted -> 8,
+    #failedPrecondition -> 9,
+    #aborted -> 10,
+    #outOfRange -> 11,
+    #unimplemented -> 12,
+    #internal -> 13,
+    #unavailable -> 14,
+    #dataLoss -> 15,
+    #unauthenticated -> 16,
+};
+
+/// Fail-closed strict bounds and syntax error atoms returned by gRPC wire codec routines.
+type GrpcCodecErr = #truncated
+    | #invalidFlag
+    | #messageTooLarge
+    | #trailingBytes
+    | #invalidOffset
+    | #invalidStatus
+    | #invalidPercentEncoding
+    | #invalidTimeout
+    | #timeoutOverflow;
+
+/// Canonical `grpc-timeout` unit suffixes (`H`, `M`, `S`, `m`, `u`, `n`).
+type GrpcTimeoutUnit = #hour | #minute | #second | #millisecond | #microsecond | #nanosecond;
+
+/// Single gRPC length-prefixed wire message with [compressed] flag and raw [payload] bytes.
+struct GrpcFrame { compressed: bool = false, payload: Bytes = Bytes() }
+
+/// Decoded 5-byte gRPC frame header holding [compressed] flag and unsigned 32-bit [length].
+struct GrpcFrameHeader { compressed: bool = false, length: int = 0 }
+
+/// Decoded gRPC [frame] paired with the next wire offset [next_off] immediately following it.
+struct DecodedGrpcFrame { frame: GrpcFrame = GrpcFrame(), next_off: int = 0 }
+
+/// Parsed `grpc-timeout` header value (`0..=99_999_999`) paired with its [GrpcTimeoutUnit].
+struct GrpcTimeout { value: int = 0, unit: GrpcTimeoutUnit = #nanosecond }
+
+local K = { #u8 -> 0xFF, #nib -> 0x0F, #s4 -> 4, #s8 -> 8, #s16 -> 16, #s24 -> 24, #b10 -> 10, #hx -> 10 };
+
+local A1 = { #sp -> 0x20, #pct -> 0x25, #d0 -> 0x30, #d9 -> 0x39, #uA -> 0x41, #uF -> 0x46, #til -> 0x7E };
+
+local A2 = {
+    #uH -> 0x48,
+    #uM -> 0x4D,
+    #uS -> 0x53,
+    #lA -> 0x61,
+    #lF -> 0x66,
+    #lM -> 0x6D,
+    #lN -> 0x6E,
+    #lU -> 0x75,
+};
+
+local NS = {
+    #ns -> 1,
+    #us -> 1_000,
+    #ms -> 1_000_000,
+    #sec -> 1_000_000_000,
+    #min -> 60_000_000_000,
+    #hr -> 3_600_000_000_000,
+    #maxHr -> 2_562_047,
+};
+
+local E = {
+    #ok -> 0,
+    #tr -> 1,
+    #fl -> 2,
+    #lg -> 3,
+    #tl -> 4,
+    #of -> 5,
+    #st -> 6,
+    #pc -> 7,
+    #tm -> 8,
+    #ov -> 9,
+};
+
+local STATUS_NAMES = [
+    "OK",
+    "CANCELLED",
+    "UNKNOWN",
+    "INVALID_ARGUMENT",
+    "DEADLINE_EXCEEDED",
+    "NOT_FOUND",
+    "ALREADY_EXISTS",
+    "PERMISSION_DENIED",
+    "RESOURCE_EXHAUSTED",
+    "FAILED_PRECONDITION",
+    "ABORTED",
+    "OUT_OF_RANGE",
+    "UNIMPLEMENTED",
+    "INTERNAL",
+    "UNAVAILABLE",
+    "DATA_LOSS",
+    "UNAUTHENTICATED",
+];
+
+local to_err(code: int) -> GrpcCodecErr = if code == E[#tr] { #truncated } else if code == E[#fl] {
+    #invalidFlag
+} else if code == E[#lg] { #messageTooLarge } else if code == E[#tl] { #trailingBytes } else if code
+    == E[#of] { #invalidOffset } else if code == E[#st] { #invalidStatus } else if code == E[#pc] {
+    #invalidPercentEncoding
+} else if code == E[#tm] { #invalidTimeout } else { #timeoutOverflow };
+
+local join_bytes(chunks: [Bytes]) -> Bytes = if chunks.len == 0 { Bytes() } else {
+    fin = loop _s {
+        initial .cur = chunks;
+        while cur.len > 1;
+        cur' = loop i {
+            initial .nxt: [Bytes] = [];
+            while i * 2 < cur.len;
+            j = i * 2;
+            nxt*.push(if j + 1 < cur.len { cur[j] ++ cur[j + 1] } else { cur[j] });
+        }.nxt;
+    }.cur;
+    if fin.len > 0 { fin[0] } else { Bytes() }
+};
+
+local bytes_of(xs: [int]) -> Bytes = if xs.len == 0 { Bytes() } else {
+    join_bytes(for i in 0..<xs.len { Bytes(bitAnd(xs[i], K[#u8])) })
+};
+
+local uint_to_str(n: int) -> Utf8String = if n == 0 { "0" } else {
+    rev = loop _s {
+        initial .x = n;
+        initial .ds: [int] = [];
+        while x > 0;
+        ds*.push(A1[#d0] + x mod K[#b10]);
+        x' = x div K[#b10];
+    }.ds;
+    fwd = for i in 0..<rev.len { rev[rev.len - 1 - i] };
+    str_from_bytes(bytes_of(fwd)) else #badEncoding -> @sentinel ""
+};
+
+local hex_upper(v: int) -> int = if v < K[#hx] { A1[#d0] + v } else { A1[#uA] + v - K[#hx] };
+
+local hex_val(b: int) -> int = if b >= A1[#d0] && b <= A1[#d9] { b - A1[#d0] } else if b >= A1[#uA]
+    && b <= A1[#uF] { b - A1[#uA] + K[#hx] } else if b >= A2[#lA] && b <= A2[#lF] {
+    b - A2[#lA] + K[#hx]
+} else { -1 };
+
+local is_unencoded_msg_byte(b: int) -> bool = b >= A1[#sp] && b <= A1[#til] && b != A1[#pct];
+
+local ceil_div(a: int, d: int) -> int = a div d + if a mod d == 0 { 0 } else { 1 };
+
+local unit_str(unit: GrpcTimeoutUnit) -> Utf8String = match unit {
+    #hour -> "H",
+    #minute -> "M",
+    #second -> "S",
+    #millisecond -> "m",
+    #microsecond -> "u",
+    #nanosecond -> "n",
+};
+
+local unit_nanos(unit: GrpcTimeoutUnit) -> int = match unit {
+    #hour -> NS[#hr],
+    #minute -> NS[#min],
+    #second -> NS[#sec],
+    #millisecond -> NS[#ms],
+    #microsecond -> NS[#us],
+    #nanosecond -> NS[#ns],
+};
+
+local parse_unit_byte(b: int) -> GrpcTimeoutUnit | #invalidTimeout = if b == A2[#uH] { #hour } else if b
+    == A2[#uM] { #minute } else if b == A2[#uS] { #second } else if b == A2[#lM] { #millisecond } else if b
+    == A2[#lU] { #microsecond } else if b == A2[#lN] { #nanosecond } else { #invalidTimeout };
+
+local encode_frame_raw(frame: GrpcFrame) -> Bytes {
+    plen = frame.payload.len;
+    flag = if frame.compressed { 1 } else { 0 };
+    hdr = bytes_of(
+        [
+            flag,
+            bitAnd(shr(plen, K[#s24]), K[#u8]),
+            bitAnd(shr(plen, K[#s16]), K[#u8]),
+            bitAnd(shr(plen, K[#s8]), K[#u8]),
+            bitAnd(plen, K[#u8]),
+        ],
+    );
+    if plen == 0 { hdr } else { hdr ++ frame.payload }
+}
+
+local decode_hdr_raw(buf: Bytes, off: int, max_msg_bytes: int) -> (int, bool, int) {
+    if off < 0 || off > buf.len { (E[#of], false, 0) } else if max_msg_bytes < 0
+        || max_msg_bytes > GRPC_MAX_FRAME_LEN { (E[#lg], false, 0) } else if buf.len - off
+        < GRPC_FRAME_HEADER_LEN { (E[#tr], false, 0) } else {
+        flag = buf[off];
+        if flag != 0 && flag != 1 { (E[#fl], false, 0) } else {
+            hi = bitOr(shl(buf[off + 1], K[#s24]), shl(buf[off + 2], K[#s16]));
+            lo = bitOr(shl(buf[off + 3], K[#s8]), buf[off + 4]);
+            mlen = bitOr(hi, lo);
+            if mlen > max_msg_bytes { (E[#lg], false, 0) } else { (E[#ok], flag == 1, mlen) }
+        }
+    }
+}
+
+local decode_frame_raw(buf: Bytes, off: int, max_msg_bytes: int) -> (int, DecodedGrpcFrame) {
+    (ec, cmp, mlen) = decode_hdr_raw(buf, off, max_msg_bytes);
+    if ec != E[#ok] { (ec, DecodedGrpcFrame()) } else {
+        start = off + GRPC_FRAME_HEADER_LEN;
+        if buf.len - start < mlen { (E[#tr], DecodedGrpcFrame()) } else {
+            end = start + mlen;
+            payload = if mlen == 0 { Bytes() } else { buf.slice(start, end) };
+            (E[#ok], DecodedGrpcFrame(frame: GrpcFrame(compressed: cmp, payload:), next_off: end))
+        }
+    }
+}
+
+local parse_timeout_raw(raw: Utf8String) -> (int, GrpcTimeout) {
+    bs = raw.bytes();
+    n = bs.len;
+    if n < 2 || n > GRPC_TIMEOUT_MAX_DIGITS + 1 { (E[#tm], GrpcTimeout()) } else {
+        match parse_unit_byte(bs[n - 1]) {
+            #invalidTimeout -> (E[#tm], GrpcTimeout()),
+            unit -> {
+                st = loop i {
+                    initial .ok = true;
+                    initial .acc = 0;
+                    while ok && i < n - 1;
+                    b = bs[i];
+                    if b >= A1[#d0] && b <= A1[#d9] {
+                        acc' = acc * K[#b10] + (b - A1[#d0]);
+                    } else {
+                        ok' = false;
+                    };
+                };
+                if !st.ok { (E[#tm], GrpcTimeout()) } else { (E[#ok], GrpcTimeout(value: st.acc, unit:)) }
+            },
+        }
+    }
+}
+
+/// Encodes a single [GrpcFrame] into its 5-byte big-endian length-prefixed wire representation, enforcing
+/// `0 <= frame.payload.len <= max_msg_bytes <= GRPC_MAX_FRAME_LEN`.
+grpc_encode_frame(frame: GrpcFrame, max_msg_bytes: int) -> Bytes | GrpcCodecErr {
+    if max_msg_bytes < 0 || max_msg_bytes > GRPC_MAX_FRAME_LEN || frame.payload.len > max_msg_bytes {
+        #messageTooLarge
+    } else { encode_frame_raw(frame) }
+}
+
+/// Decodes and validates a 5-byte gRPC frame header in [buf] at byte offset [off], enforcing strict flag (`0`
+/// or `1`), bounds, and [max_msg_bytes] limits.
+grpc_decode_frame_header(buf: Bytes, off: int, max_msg_bytes: int) -> GrpcFrameHeader | GrpcCodecErr {
+    (ec, cmp, mlen) = decode_hdr_raw(buf, off, max_msg_bytes);
+    if ec != E[#ok] { to_err(ec) } else { GrpcFrameHeader(compressed: cmp, length: mlen) }
+}
+
+/// Decodes one complete gRPC length-prefixed frame from [buf] starting at [off], returning the decoded
+/// [GrpcFrame] and [next_off] or a fail-closed [GrpcCodecErr].
+grpc_decode_frame_at(buf: Bytes, off: int, max_msg_bytes: int) -> DecodedGrpcFrame | GrpcCodecErr {
+    (ec, dec) = decode_frame_raw(buf, off, max_msg_bytes);
+    if ec != E[#ok] { to_err(ec) } else { dec }
+}
+
+/// Decodes exactly one gRPC frame spanning all of [buf], failing with `#trailingBytes` if extra octets remain
+/// after the frame.
+grpc_decode_frame_exact(buf: Bytes, max_msg_bytes: int) -> GrpcFrame | GrpcCodecErr {
+    (ec, dec) = decode_frame_raw(buf, 0, max_msg_bytes);
+    if ec != E[#ok] { to_err(ec) } else if dec.next_off != buf.len { #trailingBytes } else { dec.frame }
+}
+
+/// Encodes a sequence of [frames] into a single concatenated gRPC wire buffer, enforcing [max_msg_bytes] on
+/// every frame.
+grpc_encode_frames(frames: [GrpcFrame], max_msg_bytes: int) -> Bytes | GrpcCodecErr {
+    if max_msg_bytes < 0 || max_msg_bytes > GRPC_MAX_FRAME_LEN { #messageTooLarge } else {
+        st = loop i {
+            initial .ok = true;
+            initial .chunks: [Bytes] = [];
+            while ok && i < frames.len;
+            if frames[i].payload.len > max_msg_bytes {
+                ok' = false;
+            } else {
+                chunks*.push(encode_frame_raw(frames[i]));
+            };
+        };
+        if !st.ok { #messageTooLarge } else { join_bytes(st.chunks) }
+    }
+}
+
+/// Decodes zero or more concatenated gRPC frames spanning all of [buf], enforcing per-frame [max_msg_bytes]
+/// and frame-count cap [max_frames].
+grpc_decode_frames(buf: Bytes, max_msg_bytes: int, max_frames: int) -> [GrpcFrame] | GrpcCodecErr {
+    if max_msg_bytes < 0 || max_msg_bytes > GRPC_MAX_FRAME_LEN || max_frames < 0 { #messageTooLarge } else {
+        st = loop _s {
+            initial .off = 0;
+            initial .err = E[#ok];
+            initial .out: [GrpcFrame] = [];
+            while err == E[#ok] && off < buf.len;
+            if out.len >= max_frames {
+                err' = E[#lg];
+            } else {
+                (ec, dec) = decode_frame_raw(buf, off, max_msg_bytes);
+                err' = ec;
+                if ec == E[#ok] {
+                    out*.push(dec.frame);
+                    off' = dec.next_off;
+                }
+            };
+        };
+        if st.err != E[#ok] { to_err(st.err) } else { st.out }
+    }
+}
+
+/// Returns `true` iff [code] is a canonical gRPC status code (`0..=16`).
+grpc_status_is_valid(code: int) -> bool = code >= 0 && code <= GRPC_MAX_STATUS_CODE;
+
+/// Returns the canonical uppercase gRPC status name (e.g. `"OK"`, `"NOT_FOUND"`) for [code], or
+/// `#invalidStatus`.
+grpc_status_name(code: int) -> Utf8String | GrpcCodecErr = if grpc_status_is_valid(code) {
+    STATUS_NAMES[code]
+} else { #invalidStatus };
+
+/// Formats a canonical gRPC status [code] (`0..=16`) as its ASCII decimal `grpc-status` header value.
+grpc_format_status(code: int) -> Utf8String | GrpcCodecErr = if grpc_status_is_valid(code) {
+    uint_to_str(code)
+} else { #invalidStatus };
+
+/// Strictly parses a canonical ASCII decimal `grpc-status` header value (`"0"`..`"16"`, rejecting non-digits,
+/// signs, whitespace, and non-canonical leading zeros).
+grpc_parse_status(raw: Utf8String) -> int | GrpcCodecErr {
+    bs = raw.bytes();
+    n = bs.len;
+    if n < 1 || n > 2 || n == 2 && bs[0] == A1[#d0] { #invalidStatus } else {
+        st = loop i {
+            initial .ok = true;
+            initial .acc = 0;
+            while ok && i < n;
+            b = bs[i];
+            if b >= A1[#d0] && b <= A1[#d9] {
+                acc' = acc * K[#b10] + (b - A1[#d0]);
+            } else {
+                ok' = false;
+            };
+        };
+        if !st.ok || !grpc_status_is_valid(st.acc) { #invalidStatus } else { st.acc }
+    }
+}
+
+/// Percent-encodes a UTF-8 [msg] for the `grpc-message` HTTP/2 header per gRPC spec: printable ASCII
+/// `0x20..=0x7E` except `%` pass through verbatim; all other UTF-8 octets encode as uppercase `%XX`.
+grpc_encode_message(msg: Utf8String) -> Utf8String {
+    bs = msg.bytes();
+    out = loop i {
+        initial .xs: [int] = [];
+        while i < bs.len;
+        b = bs[i];
+        if is_unencoded_msg_byte(b) { xs*.push(b) } else {
+            xs*.push(A1[#pct]);
+            xs*.push(hex_upper(bitAnd(shr(b, K[#s4]), K[#nib])));
+            xs*.push(hex_upper(bitAnd(b, K[#nib])));
+        };
+    }.xs;
+    str_from_bytes(bytes_of(out)) else #badEncoding -> @sentinel ""
+}
+
+/// Strictly decodes a percent-encoded `grpc-message` HTTP/2 header value into UTF-8, rejecting malformed
+/// `%XX` escapes, unencoded control/non-ASCII octets, and invalid UTF-8 sequences.
+grpc_decode_message(raw: Utf8String) -> Utf8String | GrpcCodecErr {
+    bs = raw.bytes();
+    n = bs.len;
+    st = loop _s {
+        initial .i = 0;
+        initial .ok = true;
+        initial .xs: [int] = [];
+        while ok && i < n;
+        b = bs[i];
+        if b == A1[#pct] {
+            if i + 2 >= n {
+                ok' = false;
+            } else {
+                hi = hex_val(bs[i + 1]);
+                lo = hex_val(bs[i + 2]);
+                if hi < 0 || lo < 0 {
+                    ok' = false;
+                } else {
+                    xs*.push(bitOr(shl(hi, K[#s4]), lo));
+                    i' = i + 3;
+                }
+            }
+        } else if is_unencoded_msg_byte(b) {
+            xs*.push(b);
+            i' = i + 1;
+        } else {
+            ok' = false;
+        };
+    };
+    if !st.ok { #invalidPercentEncoding } else {
+        match str_from_bytes(bytes_of(st.xs)) { #badEncoding -> #invalidPercentEncoding, s -> s }
+    }
+}
+
+/// Parses a `grpc-timeout` header (`1..=8` ASCII digits followed by unit `H`/`M`/`S`/`m`/`u`/`n`).
+grpc_parse_timeout(raw: Utf8String) -> GrpcTimeout | GrpcCodecErr {
+    (ec, t) = parse_timeout_raw(raw);
+    if ec != E[#ok] { to_err(ec) } else { t }
+}
+
+/// Serializes a [GrpcTimeout] into its canonical `grpc-timeout` header string, failing with `#invalidTimeout`
+/// for negative values or `#timeoutOverflow` when `value > 99_999_999`.
+grpc_format_timeout(timeout: GrpcTimeout) -> Utf8String | GrpcCodecErr {
+    if timeout.value < 0 { #invalidTimeout } else if timeout.value > GRPC_TIMEOUT_MAX_VALUE {
+        #timeoutOverflow
+    } else { uint_to_str(timeout.value) ++ unit_str(timeout.unit) }
+}
+
+/// Converts a [GrpcTimeout] to signed 64-bit nanoseconds, failing with `#invalidTimeout` for negative values
+/// or `#timeoutOverflow` if `value > 99_999_999` or the nanosecond product exceeds 64-bit `int`.
+grpc_timeout_to_nanos(timeout: GrpcTimeout) -> int | GrpcCodecErr {
+    if timeout.value < 0 { #invalidTimeout } else if timeout.value > GRPC_TIMEOUT_MAX_VALUE {
+        #timeoutOverflow
+    } else {
+        is_hr_ovf = match timeout.unit { #hour -> timeout.value > NS[#maxHr], _ -> false };
+        if is_hr_ovf { #timeoutOverflow } else { timeout.value * unit_nanos(timeout.unit) }
+    }
+}
+
+/// Parses a `grpc-timeout` header string directly into signed 64-bit nanoseconds.
+grpc_parse_timeout_nanos(raw: Utf8String) -> int | GrpcCodecErr {
+    (ec, t) = parse_timeout_raw(raw);
+    if ec != E[#ok] { to_err(ec) } else { grpc_timeout_to_nanos(t) }
+}
+
+local timeout_from_nonneg_nanos(nanos: int) -> GrpcTimeout {
+    if nanos <= GRPC_TIMEOUT_MAX_VALUE { GrpcTimeout(value: nanos, unit: #nanosecond) } else {
+        us = ceil_div(nanos, NS[#us]);
+        if us <= GRPC_TIMEOUT_MAX_VALUE { GrpcTimeout(value: us, unit: #microsecond) } else {
+            ms = ceil_div(nanos, NS[#ms]);
+            if ms <= GRPC_TIMEOUT_MAX_VALUE { GrpcTimeout(value: ms, unit: #millisecond) } else {
+                sec = ceil_div(nanos, NS[#sec]);
+                if sec <= GRPC_TIMEOUT_MAX_VALUE { GrpcTimeout(value: sec, unit: #second) } else {
+                    mins = ceil_div(nanos, NS[#min]);
+                    if mins <= GRPC_TIMEOUT_MAX_VALUE { GrpcTimeout(value: mins, unit: #minute) } else {
+                        GrpcTimeout(value: ceil_div(nanos, NS[#hr]), unit: #hour)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Converts a non-negative nanosecond duration into the finest canonical [GrpcTimeout] fitting in at most 8
+/// ASCII digits (rounding up only when coarsening unit precision).
+grpc_timeout_from_nanos(nanos: int) -> GrpcTimeout | GrpcCodecErr = if nanos < 0 { #invalidTimeout } else {
+    timeout_from_nonneg_nanos(nanos)
+};
+
+/// Formats a non-negative nanosecond duration directly into a canonical `grpc-timeout` header string.
+grpc_format_timeout_nanos(nanos: int) -> Utf8String | GrpcCodecErr = if nanos < 0 { #invalidTimeout } else {
+    grpc_format_timeout(timeout_from_nonneg_nanos(nanos))
+};
