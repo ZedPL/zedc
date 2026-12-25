@@ -1,0 +1,450 @@
+//! Wave O33 Low-ZIR `v20c` hotspot-crush optimization pass (`PortCaps = []`).
+//!
+//! Pure module (`PortCaps = []`). Targets the four `v20c` high-ratio benchmark regressions and remaining
+//! instruction overhead (`eigen_svd`, `fft_audio_eq`, `compiler_egraph_eqsat_ac`, `clevernet_h3_quic`):
+//! 1. General constant-tag / `#outOfBounds` sentinel jump threading (`crush_sentinel_thread_fn`).
+//! 2. Dominating RO-field/header load CSE, guarded bounds & constant-index subsumption, constant
+//!    `br_if -> jmp` folding, plus flexible flat-array header batch hoisting (`crush_flat_hdr_dom_cse_fn`).
+//! 3. Sound non-BigInt `[0, 2^32-1]` & `rotl32` `IR_INT_CHECKED` stripping (`crush_narrow_u32_checked_fn`).
+//! 4. Pure cold-only op sinking (`crush_cold_op_sink_fn`) and high-pressure loop redundant scaled-by-8
+//!    derived IV trimming (`crush_redundant_iv_trim_fn`). Skips `@cryptosafe` functions verbatim and gates
+//!    every transformation fail-closed via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, ir_uses_a0, ir_uses_a1, ir_uses_a2};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_validate};
+import span.types.{span_int_to_dec};
+import stage1_driver.ir_opt_licm_arr_dom.{hits, hoist_flat_chains, no_ext};
+import stage1_driver.ir_opt_v10_hotspot_crush_ext.{crush_cold_op_sink_fn, crush_redundant_iv_trim_fn};
+import stage1_driver.ir_opt_v10_hotspot_crush_helpers.{
+    HotspotCrushStats,
+    crush_narrow_u32_checked_fn,
+    crush_sentinel_thread_fn,
+    hc_blk_term,
+    hc_build_preds,
+    hc_compact_dead,
+    hc_const_i64,
+    hc_eval_const_cmp,
+    hc_ext_name,
+    hc_is_ro_call,
+    hotspot_crush_stats_add,
+    hotspot_crush_stats_zero,
+};
+import stage1_driver.lower_frames.{ExtPool};
+
+// --- Sub-Pass 2A: Dominating RO-Field/Header CSE & Guarded Bounds/Constant Subsumption ---
+
+local k2(a: int, b: int) -> Utf8String = span_int_to_dec(a) ++ ":" ++ span_int_to_dec(b);
+
+local struct DomFacts {
+    loads: Map(Utf8String, int),
+    ib_pair: Map(Utf8String, int),
+    max_ib: Map(int, int),
+    nonnull: Map(int, int),
+}
+
+local struct CseBlkState { f: IrFunc, df: DomFacts, rep: [int], dead: [int], chks: int, lds: int, brs: int }
+
+local empty_facts() -> DomFacts = DomFacts(loads: Map(), ib_pair: Map(), max_ib: Map(), nonnull: Map());
+
+local clear_mut(df: DomFacts) -> DomFacts = df with { loads = Map(), ib_pair = Map(), max_ib = Map() };
+
+local is_data_ptr_derived(f: IrFunc, v: int) -> bool {
+    op = gi(f.ops, v, -1);
+    if op == IR[#load_i64] && gi(f.imm, v, 0) == 16 { true } else if op == IR[#add] {
+        (u0, u1) = (gi(f.a0, v, -1), gi(f.a1, v, -1));
+        gi(f.ops, u0, -1) == IR[#load_i64] && gi(f.imm, u0, 0) == 16
+            || gi(f.ops, u1, -1) == IR[#load_i64] && gi(f.imm, u1, 0) == 16
+    } else { false }
+}
+
+local inst_full_clobber(f: IrFunc, exts: ExtPool, fn_cnt: int, i: int) -> bool {
+    op = gi(f.ops, i, -1);
+    if op == IR[#call] || op == IR[#call_word] {
+        nm = hc_ext_name(exts, fn_cnt, gi(f.a0, i, -1));
+        !hc_is_ro_call(f, exts, fn_cnt, i) && nm != "s1_rc_dup"
+    } else if op == IR[#call_indirect] || op == IR[#tail_call] || op == IR[#tail_call_indirect] {
+        true
+    } else if op == IR[#store_i64] || op == IR[#store_f64] { !is_data_ptr_derived(f, gi(f.a0, i, -1)) } else {
+        false
+    }
+}
+
+local build_blk_clob(f: IrFunc, exts: ExtPool, fn_cnt: int) -> [int] = loop b {
+    initial .cl = fill_ints(f.num_blocks, 0);
+    while b < f.num_blocks;
+    (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+    bad = loop k {
+        initial .h = false;
+        while k < bl && !h;
+        h' = inst_full_clobber(f, exts, fn_cnt, bs + k);
+    }.h;
+    cl' = if bad then si(cl, b, 1) else cl;
+}.cl;
+
+local between_has_clob(f: IrFunc, d: int, b: int, cl: [int]) -> bool {
+    nb = f.num_blocks;
+    loop p {
+        initial .vis = si(fill_ints(nb, 0), b, 1);
+        initial .wl = [b];
+        initial .bad = false;
+        while p < wl.len && !bad;
+        cur = gi(wl, p, -1);
+        st = loop u {
+            initial .v = vis;
+            initial .q = wl;
+            initial .hit = false;
+            while u < nb && !hit;
+            if hits(f, u, cur) && u != d {
+                if gi(cl, u, 0) != 0 {
+                    hit' = true;
+                } else if gi(v, u, 0) == 0 {
+                    (v', q') = (si(v, u, 1), q.push(u));
+                };
+            };
+        };
+        (vis', wl', bad') = (st.v, st.q, st.hit);
+    }.bad
+}
+
+local res_rep(rep: [int], v: int) -> int = loop s {
+    initial .c = v;
+    while s < 8 && c >= 0 && c < rep.len && gi(rep, c, -1) >= 0;
+    c' = gi(rep, c, c);
+}.c;
+
+local add_edge_guard(f: IrFunc, rep: [int], df: DomFacts, cond: int, is_t: bool) -> DomFacts {
+    cv = res_rep(rep, cond);
+    op = gi(f.ops, cv, -1);
+    if op == IR[#cmp] && gi(f.imm, cv, 0) == 0 && gi(f.secret, cv, 0) == 0 {
+        (u0, u1, cc) = (res_rep(rep, gi(f.a0, cv, -1)), res_rep(rep, gi(f.a1, cv, -1)), gi(f.a2, cv, -1));
+        (k0, c0) = hc_const_i64(f, u0);
+        (k1, c1) = hc_const_i64(f, u1);
+        if is_t && cc == CC[#ne] && k1 && c1 == 0 || !is_t && cc == CC[#e] && k1 && c1 == 0 {
+            df with { nonnull = df.nonnull.set(u0, 1) }
+        } else if is_t && cc == CC[#b] {
+            df1 = df with { ib_pair = df.ib_pair.set(k2(u1, u0), 1) };
+            if k0 && c0 >= 0 {
+                prev = df1.max_ib.get(u1) else #notFound -> @sentinel -1;
+                if c0 > prev then df1 with { max_ib = df1.max_ib.set(u1, c0) } else df1
+            } else { df1 }
+        } else if is_t && cc == CC[#a] {
+            df1 = df with { ib_pair = df.ib_pair.set(k2(u0, u1), 1) };
+            if k1 && c1 >= 0 {
+                prev = df1.max_ib.get(u0) else #notFound -> @sentinel -1;
+                if c1 > prev then df1 with { max_ib = df1.max_ib.set(u0, c1) } else df1
+            } else { df1 }
+        } else { df }
+    } else if is_t && cv >= 0 { df with { nonnull = df.nonnull.set(cv, 1) } } else { df }
+}
+
+local eval_dom_cmp(f: IrFunc, df: DomFacts, u0: int, u1: int, cc: int) -> int {
+    (k0, c0) = hc_const_i64(f, u0);
+    (k1, c1) = hc_const_i64(f, u1);
+    if k0 && k1 { hc_eval_const_cmp(c0, c1, cc) } else if k1 && c1 == 0 && df.nonnull.contains(u0) {
+        if cc == CC[#ne] then 1 else if cc == CC[#e] then 0 else -1
+    } else if cc == CC[#b] {
+        if df.ib_pair.contains(k2(u1, u0)) { 1 } else if k0 && c0 >= 0 {
+            if c0 <= (df.max_ib.get(u1) else #notFound -> @sentinel -1) then 1 else -1
+        } else { -1 }
+    } else if cc == CC[#a] {
+        if df.ib_pair.contains(k2(u0, u1)) { 1 } else if k1 && c1 >= 0 {
+            if c1 <= (df.max_ib.get(u0) else #notFound -> @sentinel -1) then 1 else -1
+        } else { -1 }
+    } else { -1 }
+}
+
+local dom_idom_of(dom: DomTree, b: int) -> int = loop u {
+    initial .best = -1;
+    initial .btin = -1;
+    while u < b;
+    tu = gi(dom.tin, u, 0);
+    if tu > btin && ir_dom_dominates(dom, u, b) {
+        (best', btin') = (u, tu);
+    };
+}.best;
+
+local dom_cse_in_facts(
+    f: IrFunc,
+    dom: DomTree,
+    pc: [int],
+    sp: [int],
+    cl: [int],
+    ef: [DomFacts],
+    rep: [int],
+    b: int,
+) -> DomFacts = if b == 0 || gi(dom.tin, b, 0) == 0 { empty_facts() } else if gi(pc, b, 0) == 1 {
+    p = gi(sp, b, 0);
+    df0 = if p >= 0 && p < b then ef[p] else empty_facts();
+    pti = hc_blk_term(f, p);
+    if p >= 0 && p < b && gi(f.ops, pti, -1) == IR[#br_if] {
+        (tb, fb) = (gi(f.a1, pti, -1), gi(f.a2, pti, -1));
+        if tb != fb then add_edge_guard(f, rep, df0, gi(f.a0, pti, -1), b == tb) else df0
+    } else { df0 }
+} else {
+    d = dom_idom_of(dom, b);
+    df0 = if d >= 0 && d < b then ef[d] else empty_facts();
+    if d >= 0 && d < b && between_has_clob(f, d, b, cl) then clear_mut(df0) else df0
+};
+
+local dom_cse_step(st: CseBlkState, exts: ExtPool, fn_cnt: int, i: int) -> CseBlkState {
+    (cf, df, rp) = (st.f, st.df, st.rep);
+    (op, im) = (gi(cf.ops, i, -1), gi(cf.imm, i, 0));
+    u0 = if ir_uses_a0(op) then res_rep(rp, gi(cf.a0, i, -1)) else gi(cf.a0, i, 0);
+    u1 = if ir_uses_a1(op) then res_rep(rp, gi(cf.a1, i, -1)) else gi(cf.a1, i, 0);
+    u2 = if ir_uses_a2(op) then res_rep(rp, gi(cf.a2, i, -1)) else gi(cf.a2, i, 0);
+    cf1 = cf with { a0 = si(cf.a0, i, u0), a1 = si(cf.a1, i, u1), a2 = si(cf.a2, i, u2) };
+    st1 = st with { f = cf1 };
+    if op == IR[#load_i64] && gi(cf1.secret, i, 0) == 0 && (im == -8 || im >= 0) {
+        key = k2(u0, im);
+        match df.loads.get(key) {
+            #notFound -> st1 with { df = df with { loads = df.loads.set(key, i) } },
+            prev -> st1 with { rep = si(rp, i, prev), dead = si(st.dead, i, 1), lds = st.lds + 1 },
+        }
+    } else if op == IR[#cmp] && im == 0 && gi(cf1.secret, i, 0) == 0 {
+        ev = eval_dom_cmp(cf1, df, u0, u1, u2);
+        if ev >= 0 {
+            cf2 = cf1 with {
+                ops = si(cf1.ops, i, IR[#const_i64]),
+                a0 = si(cf1.a0, i, 0),
+                a1 = si(cf1.a1, i, 0),
+                a2 = si(cf1.a2, i, 0),
+                imm = si(cf1.imm, i, ev),
+            };
+            st1 with { f = cf2, chks = st.chks + 1 }
+        } else { st1 }
+    } else if op == IR[#and] && im == 0 && gi(cf1.secret, i, 0) == 0 {
+        (c0k, c0v) = hc_const_i64(cf1, u0);
+        (c1k, c1v) = hc_const_i64(cf1, u1);
+        if c0k && c1k {
+            cf2 = cf1 with {
+                ops = si(cf1.ops, i, IR[#const_i64]),
+                a0 = si(cf1.a0, i, 0),
+                a1 = si(cf1.a1, i, 0),
+                imm = si(cf1.imm, i, bitAnd(c0v, c1v)),
+            };
+            st1 with { f = cf2 }
+        } else { st1 }
+    } else if op == IR[#br_if] && gi(cf1.secret, i, 0) == 0 {
+        (ck, cv) = hc_const_i64(cf1, u0);
+        if ck {
+            tgt = if cv != 0 then gi(cf1.a1, i, 0) else gi(cf1.a2, i, 0);
+            cf2 = cf1 with {
+                ops = si(cf1.ops, i, IR[#jmp]),
+                a0 = si(cf1.a0, i, tgt),
+                a1 = si(cf1.a1, i, 0),
+                a2 = si(cf1.a2, i, 0),
+            };
+            st1 with { f = cf2, brs = st.brs + 1 }
+        } else { st1 }
+    } else if inst_full_clobber(cf1, exts, fn_cnt, i) { st1 with { df = clear_mut(df) } } else { st1 }
+}
+
+local dom_cse_walk(f0: IrFunc, exts: ExtPool, fn_cnt: int) -> (IrFunc, int, int, int) {
+    (nb, n) = (f0.num_blocks, f0.ops.len);
+    match ir_build_dom_tree(f0) {
+        #invalidIr -> (f0, 0, 0, 0),
+        dom -> {
+            (pc, sp) = hc_build_preds(f0);
+            cl = build_blk_clob(f0, exts, fn_cnt);
+            exit_f0 = for _ in 0..<nb { empty_facts() };
+            st = loop b {
+                initial .f = f0;
+                initial .ef = exit_f0;
+                initial .rep = fill_ints(n, -1);
+                initial .dead = fill_ints(n, 0);
+                initial .chks = 0;
+                initial .lds = 0;
+                initial .brs = 0;
+                while b < nb;
+                df_in = dom_cse_in_facts(f, dom, pc, sp, cl, ef, rep, b);
+                (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+                s0 = CseBlkState(f:, df: df_in, rep:, dead:, chks:, lds:, brs:);
+                bk = loop k {
+                    initial .cur = s0;
+                    while k < bl;
+                    cur' = dom_cse_step(cur, exts, fn_cnt, bs + k);
+                }.cur;
+                (f', ef', rep', dead', chks', lds', brs') = (
+                    bk.f,
+                    ef.set(b, bk.df) else #outOfBounds -> @sentinel ef,
+                    bk.rep,
+                    bk.dead,
+                    bk.chks,
+                    bk.lds,
+                    bk.brs,
+                );
+            };
+            if st.chks + st.lds + st.brs == 0 { (f0, 0, 0, 0) } else {
+                ca = for k in 0..<st.f.call_args.len { res_rep(st.rep, gi(st.f.call_args, k, 0)) };
+                ps = for k in 0..<st.f.phi_srcs.len { res_rep(st.rep, gi(st.f.phi_srcs, k, 0)) };
+                f_sub = st.f with { call_args = ca, phi_srcs = ps };
+                cand = if st.lds > 0 then hc_compact_dead(f_sub, st.dead) else f_sub;
+                if ir_validate(cand) is [int] then (cand, st.chks, st.lds, st.brs) else (f0, 0, 0, 0)
+            }
+        },
+    }
+}
+
+// --- Sub-Pass 2B: Flexible Flat-Array Header Batch Hoisting ---
+
+local flex_ne0(f: IrFunc, cv: int) -> int {
+    op = gi(f.ops, cv, -1);
+    if op == IR[#cmp] && gi(f.a2, cv, -1) == CC[#ne] {
+        (k0, c0) = hc_const_i64(f, gi(f.a0, cv, -1));
+        (k1, c1) = hc_const_i64(f, gi(f.a1, cv, -1));
+        if k1 && c1 == 0 then gi(f.a0, cv, -1) else if k0 && c0 == 0 then gi(f.a1, cv, -1) else -1
+    } else if cv >= 0 && op != IR[#cmp] && op != IR[#const_i64] { cv } else { -1 }
+}
+
+local find_blk_ld(f: IrFunc, b: int, arr: int, off: int) -> int {
+    (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+    loop k {
+        initial .r = -1;
+        while k < bl && r < 0;
+        i = bs + k;
+        if gi(f.ops, i, -1) == IR[#load_i64] && gi(f.a0, i, -1) == arr && gi(f.imm, i, 999) == off {
+            r' = i;
+        };
+    }.r
+}
+
+local match_flex_flat_chain(f: IrFunc, vb: [int], pc: [int], b: int) -> [int] {
+    ti = hc_blk_term(f, b);
+    ca = if ti >= 0 && gi(f.ops, ti, -1) == IR[#br_if] then flex_ne0(f, gi(f.a0, ti, -1)) else -1;
+    (fb, sb) = if ca >= 0 then (gi(f.a1, ti, -1), gi(f.a2, ti, -1)) else (-1, -1);
+    f1 = fb >= 0 && fb != b && fb != sb && gi(pc, fb, 0) == 1;
+    (fs, fl) = if f1 then (gi(f.block_start, fb, 0), gi(f.block_len, fb, 0)) else (0, 0);
+    mi = if f1 && no_ext(f, vb, fs, fs + fl, -1, fb, -1, -1) then find_blk_ld(f, fb, ca, -8) else -1;
+    fti = if mi >= 0 then hc_blk_term(f, fb) else -1;
+    fbr = fti >= 0 && gi(f.ops, fti, -1) == IR[#br_if] && gi(f.a2, fti, -1) == sb;
+    fc = if fbr then gi(f.a0, fti, -1) else -1;
+    fm = if fc >= fs && fc < fti then flex_ne0(f, fc) else -1;
+    (m0k, m0v) = hc_const_i64(f, gi(f.a0, fm, -1));
+    (m1k, m1v) = hc_const_i64(f, gi(f.a1, fm, -1));
+    m_ok = fm >= fs
+        && fm < fti
+        && gi(f.ops, fm, -1) == IR[#and]
+        && (gi(f.a0, fm, -1) == mi && m1k && m1v == 16384 || gi(f.a1, fm, -1) == mi && m0k && m0v == 16384);
+    bb = if m_ok then gi(f.a1, fti, -1) else -1;
+    b1 = bb >= 0 && bb != b && bb != fb && bb != sb && gi(pc, bb, 0) == 1;
+    li = if b1 then find_blk_ld(f, bb, ca, 0) else -1;
+    bti = if li >= 0 then hc_blk_term(f, bb) else -1;
+    bc = if bti >= 0 && gi(f.ops, bti, -1) == IR[#br_if] then gi(f.a0, bti, -1) else -1;
+    (bs_b, cc) = (gi(f.block_start, bb, 0), gi(f.a2, bc, -1));
+    idx = if bc >= bs_b && bc < bti && gi(f.ops, bc, -1) == IR[#cmp] {
+        if cc == CC[#b] && gi(f.a1, bc, -1) == li { gi(f.a0, bc, -1) } else if cc == CC[#a]
+            && gi(f.a0, bc, -1) == li { gi(f.a1, bc, -1) } else { -1 }
+    } else { -1 };
+    (hb, ob) = if idx >= 0 then (gi(f.a1, bti, -1), gi(f.a2, bti, -1)) else (-1, -1);
+    h1 = hb >= 0 && hb != b && hb != fb && hb != bb && hb != sb && gi(pc, hb, 0) == 1;
+    di = if h1 then find_blk_ld(f, hb, ca, 16) else -1;
+    if di >= 0 then [ca, b, ti, fb, bb, hb, sb, ob, li, di, idx] else []
+}
+
+local clob_free3(cl: [int], b1: int, b2: int, b3: int) -> bool = gi(cl, b1, 1) == 0
+    && gi(cl, b2, 1) == 0
+    && gi(cl, b3, 1) == 0;
+
+local hoist_flex_flat_once(f: IrFunc, exts: ExtPool, fn_cnt: int) -> (IrFunc, int, int) {
+    match (ir_build_dom_tree(f), ir_build_block_map(f)) {
+        ((dom is DomTree), (vb is [int])) -> {
+            (pc, _) = hc_build_preds(f);
+            cl = build_blk_clob(f, exts, fn_cnt);
+            all = loop b {
+                initial .cs: [[int]] = [];
+                while b < f.num_blocks;
+                ch = match_flex_flat_chain(f, vb, pc, b);
+                cs' = if ch.len == 11 then cs.push(ch) else cs;
+            }.cs;
+            grp = loop i {
+                initial .best: [[int]] = [];
+                while i < all.len && best.len < 2;
+                (c0, b0, arr) = (all[i], gi(all[i], 1, -1), gi(all[i], 0, -1));
+                (fb0, bb0, hb0) = (gi(c0, 3, -1), gi(c0, 4, -1), gi(c0, 5, -1));
+                ok0 = bb0 > b0 && hb0 > b0 && clob_free3(cl, fb0, bb0, hb0);
+                cand = if !ok0 { [] } else {
+                    loop j {
+                        initial .g = [c0];
+                        while j < all.len;
+                        ck = if j > i then all[j] else [];
+                        (bk, fbk, bbk, hbk) = (gi(ck, 1, -1), gi(ck, 3, -1), gi(ck, 4, -1), gi(ck, 5, -1));
+                        ok1 = ck.len == 11 && gi(ck, 0, -1) == arr && bk > b0 && bbk > b0 && hbk > b0;
+                        ok2 = ok1 && gi(cl, bk, 1) == 0 && clob_free3(cl, fbk, bbk, hbk);
+                        ok3 = ok2 && ir_dom_dominates(dom, b0, bk) && !between_has_clob(f, b0, bk, cl);
+                        g' = if ok3 then g.push(ck) else g;
+                    }.g
+                };
+                best' = if cand.len >= 2 then cand else best;
+            }.best;
+            if grp.len < 2 { (f, 0, 0) } else {
+                (hb, ha, bs0) = (gi(grp[0], 1, 0), gi(grp[0], 0, 0), fill_ints(grp.len, -1));
+                cand = hoist_flat_chains(f, hb, false, ha, grp, bs0, []);
+                if ir_validate(cand) is [int] { (cand, grp.len - 1, (grp.len - 1) * 2) } else { (f, 0, 0) }
+            }
+        },
+        _ -> (f, 0, 0),
+    }
+}
+
+/// Sub-pass 2: dominating RO-field/header CSE, guarded bounds folding, and flexible flat-chain hoisting.
+crush_flat_hdr_dom_cse_fn(irf: IrFunc, exts: ExtPool, fn_cnt: int) -> (IrFunc, int, int, int) {
+    if irf.cryptosafe || irf.ops.len == 0 { (irf, 0, 0, 0) } else {
+        (f1, c1, l1, b1) = dom_cse_walk(irf, exts, fn_cnt);
+        h = loop rd {
+            initial .cur = f1;
+            initial .ch = 0;
+            initial .ld = 0;
+            initial .go = true;
+            while rd < 4 && go;
+            (nxt, dc, dl) = hoist_flex_flat_once(cur, exts, fn_cnt);
+            (cur', ch', ld', go') = if dc > 0 then (nxt, ch + dc, ld + dl, true) else (cur, ch, ld, false);
+        };
+        (f2, c2, l2, b2) = if h.ch > 0 then dom_cse_walk(h.cur, exts, fn_cnt) else (h.cur, 0, 0, 0);
+        (f2, c1 + h.ch + c2, l1 + h.ld + l2, b1 + b2)
+    }
+}
+
+/// Runs the complete Wave O33 `v10` hotspot-crush pass on one [IrFunc], gated fail-closed by `ir_validate`.
+optimize_hotspot_crush_fn(irf: IrFunc, exts: ExtPool, fn_cnt: int) -> (IrFunc, HotspotCrushStats) {
+    z = hotspot_crush_stats_zero();
+    if irf.cryptosafe { (irf, z with { fns_scanned = 1, fns_skipped_cryptosafe = 1 }) } else {
+        (f1, n_st) = crush_sentinel_thread_fn(irf, exts, fn_cnt);
+        (f2, n_ck, n_ld, n_br) = crush_flat_hdr_dom_cse_fn(f1, exts, fn_cnt);
+        (f3, n_u32) = crush_narrow_u32_checked_fn(f2);
+        (f4, n_sk) = crush_cold_op_sink_fn(f3);
+        (f5, n_iv) = crush_redundant_iv_trim_fn(f4);
+        chg = n_st + n_ck + n_ld + n_br + n_u32 + n_sk + n_iv > 0;
+        st = HotspotCrushStats(
+            fns_scanned: 1,
+            fns_optimized: if chg then 1 else 0,
+            fns_skipped_cryptosafe: 0,
+            sentinel_edges_threaded: n_st,
+            hdr_checks_folded: n_ck,
+            hdr_loads_elided: n_ld,
+            branches_folded: n_br,
+            checked_ops_stripped: n_u32,
+            cold_ops_sunk: n_sk,
+            redundant_ivs_trimmed: n_iv,
+        );
+        if !chg { (irf, st) } else if ir_validate(f5) is [int] { (f5, st) } else {
+            (irf, z with { fns_scanned = 1 })
+        }
+    }
+}
+
+/// Runs [optimize_hotspot_crush_fn] across all functions in [irs], accumulating aggregate telemetry.
+optimize_hotspot_crush_workspace(irs: [IrFunc], exts: ExtPool, fn_cnt: int) -> ([IrFunc], HotspotCrushStats) {
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = hotspot_crush_stats_zero();
+        while i < irs.len;
+        (f1, s1) = optimize_hotspot_crush_fn(irs[i], exts, fn_cnt);
+        (out', tot') = (out.push(f1), hotspot_crush_stats_add(tot, s1));
+    };
+    (res.out, res.tot)
+}

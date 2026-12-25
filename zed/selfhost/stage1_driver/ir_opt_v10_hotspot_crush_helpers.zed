@@ -1,0 +1,469 @@
+//! Wave O33 helper analyses and standalone sub-passes for `stage1_driver.ir_opt_v10_hotspot_crush`
+//! (`PortCaps = []`).
+//!
+//! Provides:
+//! 1. Shared IR/CFG/clobber utilities (`hc_blk_term`, `hc_const_i64`, `hc_eval_const_cmp`, `hc_is_ro_call`,
+//!    `hc_build_preds`, `hc_compact_dead`).
+//! 2. Sub-pass 1 (`crush_sentinel_thread_fn`): general `#outOfBounds` / constant-tag sentinel jump threading
+//!    without requiring `s0 == ti - 1` (fixes the `v20c` `eigen_svd` `+18.68%` regression).
+//! 3. Sub-pass 3 (`crush_narrow_u32_checked_fn`): sound non-BigInt `[0, 2^32-1]` & `rotl32` range propagation
+//!    stripping safe `IR_INT_CHECKED` flags (`clevernet_h3_quic` `qr`/`chacha_block`). All passes skip
+//!    `@cryptosafe` verbatim and fail closed via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_validate};
+import lower_bigint.{IR_INT_CHECKED, is_checked_int_op};
+import stage1_driver.ir_opt_licm_arr_dom.{no_ext};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like, ir_remap_inst};
+import stage1_driver.ir_opt_str_bytes_scan.{sym_in};
+import stage1_driver.lower_frames.{ExtPool};
+
+local HC_RO_CALLS = "|s1_arr_len|s1_arr_get|s1_arr_get_checked|s1_arr_get_unchecked|s1_box_get|"
+    ++ "s1_bytes_len|s1_str_len|s1_str_byte_len|s1_int_add_slow|s1_int_sub_slow|s1_int_mul_slow|"
+    ++ "s1_int_cmp_slow|s1_int_bitand|s1_int_bitor|s1_int_bitxor|s1_int_shl|s1_int_shr|"
+    ++ "s1_int_dup|s1_int_drop|s1_const_cache_get|";
+
+local LIM = {
+    #u32 -> 4294967295,
+    #mul30 -> 1073741823,
+    #small -> 1152921504606846976,
+    #i61 -> 2305843009213693951,
+};
+
+/// Telemetry counters returned by `optimize_hotspot_crush_fn` and `optimize_hotspot_crush_workspace`.
+struct HotspotCrushStats {
+    fns_scanned: int,
+    fns_optimized: int,
+    fns_skipped_cryptosafe: int,
+    sentinel_edges_threaded: int,
+    hdr_checks_folded: int,
+    hdr_loads_elided: int,
+    branches_folded: int,
+    checked_ops_stripped: int,
+    cold_ops_sunk: int,
+    redundant_ivs_trimmed: int,
+}
+
+/// Returns a zero-initialized [HotspotCrushStats].
+hotspot_crush_stats_zero() -> HotspotCrushStats = HotspotCrushStats(
+    fns_scanned: 0,
+    fns_optimized: 0,
+    fns_skipped_cryptosafe: 0,
+    sentinel_edges_threaded: 0,
+    hdr_checks_folded: 0,
+    hdr_loads_elided: 0,
+    branches_folded: 0,
+    checked_ops_stripped: 0,
+    cold_ops_sunk: 0,
+    redundant_ivs_trimmed: 0,
+);
+
+/// Adds two [HotspotCrushStats] records field-wise.
+hotspot_crush_stats_add(a: HotspotCrushStats, b: HotspotCrushStats) -> HotspotCrushStats = HotspotCrushStats(
+    fns_scanned: a.fns_scanned + b.fns_scanned,
+    fns_optimized: a.fns_optimized + b.fns_optimized,
+    fns_skipped_cryptosafe: a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+    sentinel_edges_threaded: a.sentinel_edges_threaded + b.sentinel_edges_threaded,
+    hdr_checks_folded: a.hdr_checks_folded + b.hdr_checks_folded,
+    hdr_loads_elided: a.hdr_loads_elided + b.hdr_loads_elided,
+    branches_folded: a.branches_folded + b.branches_folded,
+    checked_ops_stripped: a.checked_ops_stripped + b.checked_ops_stripped,
+    cold_ops_sunk: a.cold_ops_sunk + b.cold_ops_sunk,
+    redundant_ivs_trimmed: a.redundant_ivs_trimmed + b.redundant_ivs_trimmed,
+);
+
+/// Returns the terminator instruction index of basic block [b], or `-1` if empty.
+hc_blk_term(f: IrFunc, b: int) -> int = if b < 0 || b >= f.num_blocks || gi(f.block_len, b, 0) <= 0 {
+    -1
+} else { gi(f.block_start, b, 0) + gi(f.block_len, b, 0) - 1 };
+
+/// Returns `(true, imm)` iff vreg [v] is an `IR_CONST_I64`.
+hc_const_i64(f: IrFunc, v: int) -> (bool, int) = if v >= 0
+    && v < f.ops.len
+    && gi(f.ops, v, -1) == IR[#const_i64] then (true, gi(f.imm, v, 0)) else (false, 0);
+
+/// Evaluates `a <cc> b` for constant `i64` operands, returning `1`, `0`, or `-1` if unsigned-signed.
+hc_eval_const_cmp(a: int, b: int, cc: int) -> int {
+    u = a >= 0 && b >= 0;
+    if cc == CC[#e] { if a == b then 1 else 0 } else if cc == CC[#ne] { if a != b then 1 else 0 } else if cc
+        == CC[#l]
+        || u && cc == CC[#b] { if a < b then 1 else 0 } else if cc == CC[#le] || u && cc == CC[#be] {
+        if a <= b then 1 else 0
+    } else if cc == CC[#g] || u && cc == CC[#a] { if a > b then 1 else 0 } else if cc == CC[#ge]
+        || u && cc == CC[#ae] { if a >= b then 1 else 0 } else { -1 }
+}
+
+local swap_cc(cc: int) -> int = if cc == CC[#l] { CC[#g] } else if cc == CC[#le] { CC[#ge] } else if cc
+    == CC[#g] { CC[#l] } else if cc == CC[#ge] { CC[#le] } else if cc == CC[#b] { CC[#a] } else if cc
+    == CC[#be] { CC[#ae] } else if cc == CC[#a] { CC[#b] } else if cc == CC[#ae] { CC[#be] } else { cc };
+
+/// Returns the external symbol name for call target [sym], or `""` for local functions.
+hc_ext_name(exts: ExtPool, fn_cnt: int, sym: int) -> Utf8String {
+    k = sym - fn_cnt;
+    if k >= 0 && k < exts.names.len then exts.names[k] else ""
+}
+
+/// Returns `true` iff instruction [idx] is a direct call to a strictly read-only runtime symbol.
+hc_is_ro_call(f: IrFunc, exts: ExtPool, fn_cnt: int, idx: int) -> bool {
+    op = gi(f.ops, idx, -1);
+    nm = hc_ext_name(exts, fn_cnt, gi(f.a0, idx, -1));
+    (op == IR[#call] || op == IR[#call_word]) && sym_in(HC_RO_CALLS, nm)
+}
+
+/// Computes `(pred_cnt, single_pred)` arrays for all basic blocks in [f].
+hc_build_preds(f: IrFunc) -> ([int], [int]) {
+    nb = f.num_blocks;
+    st = loop b {
+        initial .pc = fill_ints(nb, 0);
+        initial .sp = fill_ints(nb, -1);
+        while b < nb;
+        ti = hc_blk_term(f, b);
+        op = gi(f.ops, ti, -1);
+        t0 = if op == IR[#jmp] then gi(f.a0, ti, -1) else if op == IR[#br_if] then gi(f.a1, ti, -1) else -1;
+        t1 = if op == IR[#br_if] then gi(f.a2, ti, -1) else -1;
+        (pc1, sp1) = if t0 >= 0 && t0 < nb { (si(pc, t0, gi(pc, t0, 0) + 1), si(sp, t0, b)) } else {
+            (pc, sp)
+        };
+        (pc', sp') = if t1 >= 0 && t1 < nb && t1 != t0 {
+            (si(pc1, t1, gi(pc1, t1, 0) + 1), si(sp1, t1, b))
+        } else { (pc1, sp1) };
+    };
+    (st.pc, st.sp)
+}
+
+/// Compacts instructions marked `dead[i] != 0` out of [f], remapping all SSA vregs cleanly.
+hc_compact_dead(f: IrFunc, dead: [int]) -> IrFunc {
+    (n, nb) = (f.ops.len, f.num_blocks);
+    vm = loop i {
+        initial .m = fill_ints(n, -1);
+        initial .cur = 0;
+        while i < n;
+        (m', cur') = if gi(dead, i, 0) == 0 then (si(m, i, cur), cur + 1) else (m, cur);
+    }.m;
+    loop b {
+        initial .acc = ir_empty_like(f);
+        while b < nb;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        a2 = loop k {
+            initial .a = acc;
+            while k < bl;
+            idx = bs + k;
+            a' = if gi(dead, idx, 0) == 0 then ir_remap_inst(f, idx, vm, 0, nb, false, a) else a;
+        }.a;
+        acc' = a2 with {
+            num_blocks = a2.num_blocks + 1,
+            block_start = a2.block_start.push(ns),
+            block_len = a2.block_len.push(a2.ops.len - ns),
+        };
+    }.acc
+}
+
+// --- Sub-Pass 1: General Constant-Tag / `#outOfBounds` Sentinel Jump Threading ---
+
+local struct SentMatch { ok: bool, ti: int, jb: int, taken: int, ost: int, oti: int, dst: int, f64_raw: int }
+
+local struct SentCand { ok: bool, blk: int, ti: int, dst: int, f64_arg: int, pd: [int], ps: [int] }
+
+local no_sent_match() -> SentMatch = SentMatch(
+    ok: false,
+    ti: -1,
+    jb: -1,
+    taken: -1,
+    ost: -1,
+    oti: -1,
+    dst: -1,
+    f64_raw: -1,
+);
+
+local no_sent() -> SentCand = SentCand(ok: false, blk: -1, ti: -1, dst: -1, f64_arg: -1, pd: [], ps: []);
+
+local find_jmp_phi_src(f: IrFunc, ti: int, dst_bp: int) -> int {
+    (ps, pn) = (gi(f.a1, ti, 0), gi(f.a2, ti, 0));
+    loop k {
+        initial .r = -1;
+        while k < pn && r < 0;
+        r' = if gi(f.phi_dsts, ps + k, -1) == dst_bp then gi(f.phi_srcs, ps + k, -1) else r;
+    }.r
+}
+
+local match_sent_branch(f: IrFunc, exts: ExtPool, fn_cnt: int, vb: [int], b: int) -> SentMatch {
+    ti = hc_blk_term(f, b);
+    is_j = ti >= 0 && gi(f.ops, ti, -1) == IR[#jmp] && gi(f.a2, ti, 0) >= 1;
+    jb = if is_j then gi(f.a0, ti, -1) else -1;
+    if jb < 0 || jb == b {
+        return no_sent_match();
+    };
+    (jst, jln, jti) = (gi(f.block_start, jb, 0), gi(f.block_len, jb, 0), hc_blk_term(f, jb));
+    cv = if jln >= 3 && gi(f.ops, jti, -1) == IR[#br_if] then gi(f.a0, jti, -1) else -1;
+    jb_ok = cv >= jst
+        && cv < jti
+        && gi(f.ops, cv, -1) == IR[#cmp]
+        && gi(f.imm, cv, 0) == 0
+        && loop k {
+            initial .ok = true;
+            while k + 1 < jln && ok;
+            o = gi(f.ops, jst + k, -1);
+            ok' = gi(f.secret, jst + k, 0) == 0
+                && (o == IR[#block_param] || o == IR[#const_i64] || jst + k == cv);
+        }.ok;
+    if !jb_ok {
+        return no_sent_match();
+    };
+    (k0, k1, cc) = (gi(f.a0, cv, -1), gi(f.a1, cv, -1), gi(f.a2, cv, -1));
+    (c0_ok, c0_v) = hc_const_i64(f, k0);
+    (c1_ok, c1_v) = hc_const_i64(f, k1);
+    (ptg, kval, eff_cc) = if k0 >= jst && k0 < jti && gi(f.ops, k0, -1) == IR[#block_param] && c1_ok {
+        (k0, c1_v, cc)
+    } else if k1 >= jst && k1 < jti && gi(f.ops, k1, -1) == IR[#block_param] && c0_ok {
+        (k1, c0_v, swap_cc(cc))
+    } else { (-1, 0, -1) };
+    (stg_ok, stg_v) = hc_const_i64(f, if ptg >= 0 then find_jmp_phi_src(f, ti, ptg) else -1);
+    ev = if stg_ok then hc_eval_const_cmp(stg_v, kval, eff_cc) else -1;
+    taken = if ev == 1 then gi(f.a1, jti, -1) else if ev == 0 then gi(f.a2, jti, -1) else -1;
+    if taken < 0 || taken == b || taken == jb {
+        return no_sent_match();
+    };
+    (ost, oln, oti) = (gi(f.block_start, taken, 0), gi(f.block_len, taken, 0), hc_blk_term(f, taken));
+    dst = if oln >= 1 && oln <= 3 && gi(f.ops, oti, -1) == IR[#jmp] then gi(f.a0, oti, -1) else -1;
+    if dst < 0 || dst == jb || dst == taken {
+        return no_sent_match();
+    };
+    f64_raw = if oln >= 2 && gi(f.ops, ost, -1) == IR[#f64_from_bits] && gi(f.secret, ost, 0) == 0 {
+        gi(f.a0, ost, -1)
+    } else { -1 };
+    drp_nm = hc_ext_name(exts, fn_cnt, gi(f.a0, ost + 1, -1));
+    drp_ok = oln <= 2
+        || gi(f.ops, ost + 1, -1) == IR[#call]
+            && gi(f.a2, ost + 1, 0) == 1
+            && drp_nm == "s1_int_drop"
+            && gi(f.call_args, gi(f.a1, ost + 1, 0), -1) == ptg
+            && stg_v > 0 - LIM[#small]
+            && stg_v < LIM[#small];
+    if !(oln == 1 || f64_raw >= 0 && drp_ok) {
+        return no_sent_match();
+    };
+    if !no_ext(f, vb, jst, jst + jln, -1, jb, taken, -1)
+        || !no_ext(f, vb, ost, ost + oln, -1, taken, -1, -1) {
+        return no_sent_match();
+    };
+    SentMatch(ok: true, ti:, jb:, taken:, ost:, oti:, dst:, f64_raw:)
+}
+
+local match_sent_cand(f: IrFunc, exts: ExtPool, fn_cnt: int, vb: [int], dom: DomTree, b: int) -> SentCand {
+    m = match_sent_branch(f, exts, fn_cnt, vb, b);
+    if !m.ok {
+        return no_sent();
+    };
+    farg_m = if m.f64_raw < 0 { -1 } else if gi(vb, m.f64_raw, -1) == m.jb {
+        find_jmp_phi_src(f, m.ti, m.f64_raw)
+    } else if m.f64_raw < m.ti && ir_dom_dominates(dom, gi(vb, m.f64_raw, -1), b) { m.f64_raw } else { -2 };
+    if m.f64_raw >= 0 && farg_m < 0 {
+        return no_sent();
+    };
+    (ops_s, ops_n) = (gi(f.a1, m.oti, 0), gi(f.a2, m.oti, 0));
+    mp = loop k {
+        initial .pd: [int] = [];
+        initial .ps: [int] = [];
+        initial .ok = true;
+        while k < ops_n && ok;
+        (dv, sv) = (gi(f.phi_dsts, ops_s + k, -1), gi(f.phi_srcs, ops_s + k, -1));
+        nsv = if m.f64_raw >= 0 && sv == m.ost { -100 } else if gi(vb, sv, -1) == m.jb {
+            find_jmp_phi_src(f, m.ti, sv)
+        } else if gi(vb, sv, -1) != m.taken && sv < m.ti && ir_dom_dominates(dom, gi(vb, sv, -1), b) {
+            sv
+        } else { -1 };
+        (pd', ps', ok') = (pd.push(dv), ps.push(nsv), nsv != -1);
+    };
+    if !mp.ok then no_sent() else SentCand(
+        ok: true,
+        blk: b,
+        ti: m.ti,
+        dst: m.dst,
+        f64_arg: farg_m,
+        pd: mp.pd,
+        ps: mp.ps,
+    )
+}
+
+local apply_sent_cand(f: IrFunc, c: SentCand) -> IrFunc {
+    if c.f64_arg < 0 {
+        p_st = f.phi_dsts.len;
+        ap = loop k {
+            initial .pd = f.phi_dsts;
+            initial .ps = f.phi_srcs;
+            while k < c.pd.len;
+            (pd', ps') = (pd.push(gi(c.pd, k, 0)), ps.push(gi(c.ps, k, 0)));
+        };
+        f with {
+            a0 = si(f.a0, c.ti, c.dst),
+            a1 = si(f.a1, c.ti, p_st),
+            a2 = si(f.a2, c.ti, c.pd.len),
+            phi_dsts = ap.pd,
+            phi_srcs = ap.ps,
+        }
+    } else {
+        (n, nb) = (f.ops.len, f.num_blocks);
+        vm = for i in 0..<n { if i < c.ti then i else i + 1 };
+        loop b {
+            initial .acc = ir_empty_like(f);
+            while b < nb;
+            (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+            a2 = loop k {
+                initial .a = acc;
+                while k < bl;
+                idx = bs + k;
+                if idx == c.ti {
+                    f_id = a.ops.len;
+                    a_f = a with {
+                        ops = a.ops.push(IR[#f64_from_bits]),
+                        types = a.types.push(TY[#f64]),
+                        a0 = a.a0.push(gi(vm, c.f64_arg, c.f64_arg)),
+                        a1 = a.a1.push(0),
+                        a2 = a.a2.push(0),
+                        imm = a.imm.push(0),
+                        secret = a.secret.push(0),
+                    };
+                    p_st = a_f.phi_dsts.len;
+                    ap = loop j {
+                        initial .pd = a_f.phi_dsts;
+                        initial .ps = a_f.phi_srcs;
+                        while j < c.pd.len;
+                        sv = gi(c.ps, j, -1);
+                        msv = if sv == -100 then f_id else gi(vm, sv, sv);
+                        (pd', ps') = (pd.push(gi(vm, gi(c.pd, j, 0), 0)), ps.push(msv));
+                    };
+                    a' = a_f with {
+                        ops = a_f.ops.push(IR[#jmp]),
+                        types = a_f.types.push(TY[#i64]),
+                        a0 = a_f.a0.push(c.dst),
+                        a1 = a_f.a1.push(p_st),
+                        a2 = a_f.a2.push(c.pd.len),
+                        imm = a_f.imm.push(0),
+                        secret = a_f.secret.push(0),
+                        phi_dsts = ap.pd,
+                        phi_srcs = ap.ps,
+                    };
+                } else {
+                    a' = ir_remap_inst(f, idx, vm, 0, nb, false, a);
+                };
+            }.a;
+            acc' = a2 with {
+                num_blocks = a2.num_blocks + 1,
+                block_start = a2.block_start.push(ns),
+                block_len = a2.block_len.push(a2.ops.len - ns),
+            };
+        }.acc
+    }
+}
+
+/// Sub-pass 1: threads constant-tag / `#outOfBounds` sentinel jumps regardless of `s0` block placement.
+crush_sentinel_thread_fn(irf: IrFunc, exts: ExtPool, fn_cnt: int) -> (IrFunc, int) {
+    if irf.cryptosafe || irf.num_blocks < 3 || irf.ops.len == 0 { (irf, 0) } else {
+        st = loop rd {
+            initial .cur = irf;
+            initial .cnt = 0;
+            initial .go = true;
+            while rd < 32 && go;
+            (cur', cnt', go') = match (ir_build_block_map(cur), ir_build_dom_tree(cur)) {
+                ((vb is [int]), (dom is DomTree)) -> {
+                    hit = loop b {
+                        initial .c = no_sent();
+                        while b < cur.num_blocks && !c.ok;
+                        c' = match_sent_cand(cur, exts, fn_cnt, vb, dom, b);
+                    }.c;
+                    if hit.ok {
+                        cand = apply_sent_cand(cur, hit);
+                        if ir_validate(cand) is [int] then (cand, cnt + 1, true) else (cur, cnt, false)
+                    } else { (cur, cnt, false) }
+                },
+                _ -> (cur, cnt, false),
+            };
+        };
+        (st.cur, st.cnt)
+    }
+}
+
+// --- Sub-Pass 3: Sound Non-BigInt `[0, 2^32-1]` & `rotl32` `IR_INT_CHECKED` Stripping ---
+
+local eval_narrow_op(f: IrFunc, i: int, nb: [int], lo: [int], hi: [int]) -> (bool, int, int, bool) {
+    (op, u0, u1) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1));
+    if op == IR[#const_i64] {
+        c = gi(f.imm, i, 0);
+        if c >= 0 - LIM[#i61] && c <= LIM[#i61] then (true, c, c, false) else (false, 0, 0, false)
+    } else if op == IR[#and] {
+        (k0, c0) = hc_const_i64(f, u0);
+        (k1, c1) = hc_const_i64(f, u1);
+        b_ok = gi(nb, u0, 0) == 1 && gi(nb, u1, 0) == 1;
+        if k1 && c1 >= 0 && c1 <= LIM[#i61] { (true, 0, c1, b_ok) } else if k0 && c0 >= 0 && c0 <= LIM[#i61] {
+            (true, 0, c0, b_ok)
+        } else if b_ok && gi(lo, u0, -1) >= 0 && gi(lo, u1, -1) >= 0 {
+            (true, 0, min(gi(hi, u0, 0), gi(hi, u1, 0)), true)
+        } else { (b_ok, 0 - LIM[#i61], LIM[#i61], b_ok) }
+    } else if gi(nb, u0, 0) != 1 || gi(nb, u1, 0) != 1 { (false, 0, 0, false) } else {
+        (l0, h0, l1, h1) = (gi(lo, u0, 0), gi(hi, u0, 0), gi(lo, u1, 0), gi(hi, u1, 0));
+        if op == IR[#xor] || op == IR[#or] {
+            if l0 >= 0 && l1 >= 0 && h0 <= LIM[#u32] && h1 <= LIM[#u32] { (true, 0, LIM[#u32], true) } else {
+                (true, 0 - LIM[#i61], LIM[#i61], true)
+            }
+        } else if op == IR[#shl] {
+            (k1, sh) = hc_const_i64(f, u1);
+            if k1 && sh >= 0 && sh <= 31 && l0 >= 0 && h0 <= shr(LIM[#i61], sh) {
+                (true, shl(l0, sh), shl(h0, sh), true)
+            } else { (false, 0, 0, false) }
+        } else if op == IR[#shr] || op == IR[#sar] {
+            (k1, sh) = hc_const_i64(f, u1);
+            if k1 && sh >= 0 && sh <= 62 && l0 >= 0 then (true, shr(l0, sh), shr(h0, sh), true) else (
+                false,
+                0,
+                0,
+                false,
+            )
+        } else if op == IR[#add] {
+            if l0 + l1 >= 0 - LIM[#i61] && h0 + h1 <= LIM[#i61] { (true, l0 + l1, h0 + h1, true) } else {
+                (false, 0, 0, false)
+            }
+        } else if op == IR[#sub] {
+            if l0 - h1 >= 0 - LIM[#i61] && h0 - l1 <= LIM[#i61] { (true, l0 - h1, h0 - l1, true) } else {
+                (false, 0, 0, false)
+            }
+        } else if op == IR[#mul] {
+            m = LIM[#mul30];
+            if l0 >= 0 - m && h0 <= m && l1 >= 0 - m && h1 <= m {
+                (true, 0 - LIM[#i61], LIM[#i61], true)
+            } else { (false, 0, 0, false) }
+        } else if op == IR[#cmp] { (true, 0, 1, true) } else { (false, 0, 0, false) }
+    }
+}
+
+/// Sub-pass 3: propagates non-BigInt `[0, 2^32-1]` & `rotl32` intervals and strips safe `IR_INT_CHECKED`.
+crush_narrow_u32_checked_fn(irf: IrFunc) -> (IrFunc, int) {
+    n = irf.ops.len;
+    if irf.cryptosafe || n == 0 { (irf, 0) } else {
+        st = loop i {
+            initial .nb = fill_ints(n, 0);
+            initial .lo = fill_ints(n, 0);
+            initial .hi = fill_ints(n, 0);
+            initial .imm = irf.imm;
+            initial .cnt = 0;
+            while i < n;
+            if gi(irf.secret, i, 0) == 0 && gi(irf.types, i, -1) == TY[#i64] {
+                (ok, lv, hv, can_s) = eval_narrow_op(irf, i, nb, lo, hi);
+                if ok {
+                    (nb', lo', hi') = (si(nb, i, 1), si(lo, i, lv), si(hi, i, hv));
+                };
+                if can_s && is_checked_int_op(gi(irf.ops, i, -1)) && gi(imm, i, 0) == IR_INT_CHECKED {
+                    (imm', cnt') = (si(imm, i, 0), cnt + 1);
+                };
+            };
+        };
+        if st.cnt == 0 { (irf, 0) } else {
+            cand = irf with { imm = st.imm };
+            if ir_validate(cand) is [int] then (cand, st.cnt) else (irf, 0)
+        }
+    }
+}

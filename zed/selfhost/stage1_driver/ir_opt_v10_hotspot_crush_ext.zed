@@ -1,0 +1,344 @@
+//! Wave O33 Low-ZIR `v20c` hotspot-crush extension sub-passes (`PortCaps = []`):
+//! 1. Sub-pass 4A (`crush_cold_op_sink_fn`): sinks pure cold-only ops (such as `IR_F64_TO_BITS` before
+//!    `s1_arr_set_checked_rc` slow paths) into unique-predecessor successor blocks.
+//! 2. Sub-pass 4B (`crush_redundant_iv_trim_fn`): trims redundant scaled-by-8 derived IVs in high-pressure
+//!    loops (`>= 7` `i64` header phis) to reduce latch spills. Skips `@cryptosafe` functions verbatim and
+//!    gates every rewrite fail-closed via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_validate};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like, ir_remap_inst, ir_sl_has};
+import stage1_driver.ir_opt_str_bytes_scan.{NatLoop, find_natural_loops};
+import stage1_driver.ir_opt_v10_hotspot_crush_helpers.{hc_blk_term, hc_build_preds, hc_const_i64};
+
+local IV_HIGH_PRESSURE_MIN_BPS = 7;
+
+// --- Sub-Pass 4A: Pure Cold-Only Op Sinking (`f64_to_bits`, etc.) ---
+
+local is_sinkable_op(f: IrFunc, i: int) -> bool {
+    (op, im) = (gi(f.ops, i, -1), gi(f.imm, i, 0));
+    gi(f.secret, i, 0) == 0
+        && (op == IR[#f64_to_bits]
+            || op == IR[#f64_from_bits]
+            || im == 0 && (op >= IR[#add] && op <= IR[#mul] || op >= IR[#and] && op <= IR[#shr]))
+}
+
+local find_sink_target(f: IrFunc, vb: [int], dom: DomTree, pc: [int], b: int, i: int) -> int {
+    ti = hc_blk_term(f, b);
+    (tb, fb) = (gi(f.a1, ti, -1), gi(f.a2, ti, -1));
+    st = loop u {
+        initial .u_cnt = 0;
+        initial .in_t = true;
+        initial .in_f = true;
+        while u < f.ops.len && (in_t || in_f);
+        (op, x0, x1, x2) = (gi(f.ops, u, -1), gi(f.a0, u, -1), gi(f.a1, u, -1), gi(f.a2, u, -1));
+        hit = ir_uses_a0(op) && x0 == i
+            || ir_uses_a1(op) && x1 == i
+            || ir_uses_a2(op) && x2 == i
+            || ir_uses_call_args(op) && ir_sl_has(f.call_args, x1, x2, i)
+            || op == IR[#jmp] && ir_sl_has(f.phi_srcs, x1, x2, i);
+        if hit {
+            ub = gi(vb, u, -1);
+            (u_cnt', in_t', in_f') = (
+                u_cnt + 1,
+                in_t && ub >= tb && tb > b && gi(pc, tb, 0) == 1 && ir_dom_dominates(dom, tb, ub),
+                in_f && ub >= fb && fb > b && gi(pc, fb, 0) == 1 && ir_dom_dominates(dom, fb, ub),
+            );
+        };
+    };
+    if st.u_cnt == 0 { -1 } else if st.in_t { tb } else if st.in_f { fb } else { -1 }
+}
+
+local apply_sink(f: IrFunc, src_i: int, tgt_b: int) -> IrFunc {
+    (n, nb) = (f.ops.len, f.num_blocks);
+    vm = loop b {
+        initial .m = fill_ints(n, -1);
+        initial .cur = 0;
+        while b < nb;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        (m0, c0) = if b == tgt_b then (si(m, src_i, cur), cur + 1) else (m, cur);
+        inn = loop k {
+            initial .mm = m0;
+            initial .cc = c0;
+            while k < bl;
+            idx = bs + k;
+            (mm', cc') = if idx == src_i then (mm, cc) else (si(mm, idx, cc), cc + 1);
+        };
+        (m', cur') = (inn.mm, inn.cc);
+    }.m;
+    loop b {
+        initial .acc = ir_empty_like(f);
+        while b < nb;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        a0 = if b == tgt_b then ir_remap_inst(f, src_i, vm, 0, nb, false, acc) else acc;
+        a1 = loop k {
+            initial .a = a0;
+            while k < bl;
+            idx = bs + k;
+            a' = if idx == src_i then a else ir_remap_inst(f, idx, vm, 0, nb, false, a);
+        }.a;
+        acc' = a1 with {
+            num_blocks = a1.num_blocks + 1,
+            block_start = a1.block_start.push(ns),
+            block_len = a1.block_len.push(a1.ops.len - ns),
+        };
+    }.acc
+}
+
+/// Sub-pass 4A: sinks pure cold-only ops (e.g. `f64_to_bits`) into unique-predecessor successor blocks.
+crush_cold_op_sink_fn(irf: IrFunc) -> (IrFunc, int) {
+    if irf.cryptosafe || irf.num_blocks < 3 || irf.ops.len == 0 { (irf, 0) } else {
+        st = loop rd {
+            initial .cur = irf;
+            initial .cnt = 0;
+            initial .go = true;
+            while rd < 24 && go;
+            (cur', cnt', go') = match (ir_build_block_map(cur), ir_build_dom_tree(cur)) {
+                ((vb is [int]), (dom is DomTree)) -> {
+                    (pc, _) = hc_build_preds(cur);
+                    hit = loop b {
+                        initial .si0 = -1;
+                        initial .tb0 = -1;
+                        while b < cur.num_blocks && si0 < 0;
+                        ti = hc_blk_term(cur, b);
+                        if ti >= 0 && gi(cur.ops, ti, -1) == IR[#br_if] {
+                            (bs, bl) = (gi(cur.block_start, b, 0), gi(cur.block_len, b, 0));
+                            r = loop k {
+                                initial .mi = -1;
+                                initial .mt = -1;
+                                while k + 1 < bl && mi < 0;
+                                idx = bs + k;
+                                if is_sinkable_op(cur, idx) {
+                                    t = find_sink_target(cur, vb, dom, pc, b, idx);
+                                    if t >= 0 {
+                                        (mi', mt') = (idx, t);
+                                    };
+                                };
+                            };
+                            (si0', tb0') = (r.mi, r.mt);
+                        };
+                    };
+                    if hit.si0 >= 0 {
+                        cand = apply_sink(cur, hit.si0, hit.tb0);
+                        if ir_validate(cand) is [int] then (cand, cnt + 1, true) else (cur, cnt, false)
+                    } else { (cur, cnt, false) }
+                },
+                _ -> (cur, cnt, false),
+            };
+        };
+        (st.cur, st.cnt)
+    }
+}
+
+// --- Sub-Pass 4B: High-Pressure Loop Redundant Scaled-by-8 Derived IV Trimming ---
+
+local struct IvHit { hdr: int, b_i: int, s_i: int, ns0: int }
+
+local no_iv_hit() -> IvHit = IvHit(hdr: -1, b_i: -1, s_i: -1, ns0: -1);
+
+local find_phi_for(f: IrFunc, ti: int, bp: int) -> int {
+    (ps, pn) = (gi(f.a1, ti, 0), gi(f.a2, ti, 0));
+    loop k {
+        initial .r = -1;
+        while k < pn && r < 0;
+        r' = if gi(f.phi_dsts, ps + k, -1) == bp then gi(f.phi_srcs, ps + k, -1) else r;
+    }.r
+}
+
+local iv_const_step(f: IrFunc, bp: int, nx: int) -> int {
+    if nx < 0 || gi(f.ops, nx, -1) != IR[#add] || gi(f.imm, nx, 0) != 0 { -1 } else {
+        (u0, u1) = (gi(f.a0, nx, -1), gi(f.a1, nx, -1));
+        (k0, c0) = hc_const_i64(f, u0);
+        (k1, c1) = hc_const_i64(f, u1);
+        if u0 == bp && k1 && c1 > 0 then c1 else if u1 == bp && k0 && c0 > 0 then c0 else -1
+    }
+}
+
+local init_is_8x(f: IrFunc, init_b: int, init_s: int) -> bool {
+    (kb, cb) = hc_const_i64(f, init_b);
+    (ks, cs) = hc_const_i64(f, init_s);
+    if kb && ks { cs == cb * 8 } else if gi(f.ops, init_s, -1) == IR[#shl] && gi(f.imm, init_s, 0) == 0 {
+        (k1, c1) = hc_const_i64(f, gi(f.a1, init_s, -1));
+        gi(f.a0, init_s, -1) == init_b && k1 && c1 == 3
+    } else if gi(f.ops, init_s, -1) == IR[#mul] && gi(f.imm, init_s, 0) == 0 {
+        (u0, u1) = (gi(f.a0, init_s, -1), gi(f.a1, init_s, -1));
+        (k0, c0) = hc_const_i64(f, u0);
+        (k1, c1) = hc_const_i64(f, u1);
+        u0 == init_b && k1 && c1 == 8 || u1 == init_b && k0 && c0 == 8
+    } else { false }
+}
+
+local vreg_uses_ok(f: IrFunc, vb: [int], in_lp: [int], v: int, skip_u: int) -> (int, bool) {
+    st = loop u {
+        initial .cnt = 0;
+        initial .in_only = true;
+        while u < f.ops.len;
+        if u != skip_u {
+            (op, x0, x1, x2) = (gi(f.ops, u, -1), gi(f.a0, u, -1), gi(f.a1, u, -1), gi(f.a2, u, -1));
+            hit = ir_uses_a0(op) && x0 == v
+                || ir_uses_a1(op) && x1 == v
+                || ir_uses_a2(op) && x2 == v
+                || ir_uses_call_args(op) && ir_sl_has(f.call_args, x1, x2, v)
+                || op == IR[#jmp] && ir_sl_has(f.phi_srcs, x1, x2, v);
+            if hit {
+                (cnt', in_only') = (cnt + 1, in_only && gi(in_lp, gi(vb, u, -1), 0) != 0);
+            };
+        };
+    };
+    (st.cnt, st.in_only)
+}
+
+local remap_hdr_jmp(f: IrFunc, idx: int, hdr: int, bp_s: int, vm: [int], a0: IrFunc) -> IrFunc {
+    (ps, pn, nps) = (gi(f.a1, idx, 0), gi(f.a2, idx, 0), a0.phi_dsts.len);
+    ap = loop j {
+        initial .pd = a0.phi_dsts;
+        initial .qs = a0.phi_srcs;
+        initial .cnt = 0;
+        while j < pn;
+        dv = gi(f.phi_dsts, ps + j, -1);
+        sv = gi(f.phi_srcs, ps + j, -1);
+        if dv != bp_s {
+            (pd', qs', cnt') = (pd.push(gi(vm, dv, dv)), qs.push(gi(vm, sv, sv)), cnt + 1);
+        };
+    };
+    a0 with {
+        ops = a0.ops.push(IR[#jmp]),
+        types = a0.types.push(TY[#i64]),
+        a0 = a0.a0.push(hdr),
+        a1 = a0.a1.push(nps),
+        a2 = a0.a2.push(ap.cnt),
+        imm = a0.imm.push(0),
+        secret = a0.secret.push(0),
+        phi_dsts = ap.pd,
+        phi_srcs = ap.qs,
+    }
+}
+
+local apply_iv_trim(f: IrFunc, hdr: int, bp_b: int, bp_s: int, nx_s: int) -> IrFunc {
+    (n, nb, hs, hl) = (f.ops.len, f.num_blocks, gi(f.block_start, hdr, 0), gi(f.block_len, hdr, 0));
+    ins_at = loop k {
+        initial .p = hs;
+        while k < hl && gi(f.ops, hs + k, -1) == IR[#block_param];
+        p' = hs + k + 1;
+    }.p;
+    vm0 = loop i {
+        initial .m = fill_ints(n, -1);
+        initial .cur = 0;
+        while i < n;
+        c1 = if i == ins_at then cur + 2 else cur;
+        (m', cur') = if i == bp_s || i == nx_s then (m, c1) else (si(m, i, c1), c1 + 1);
+    }.m;
+    vm = si(vm0, bp_s, gi(vm0, ins_at, 0) - 1);
+    loop b {
+        initial .acc = ir_empty_like(f);
+        while b < nb;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        a2 = loop k {
+            initial .a = acc;
+            while k < bl;
+            idx = bs + k;
+            a0 = if idx == ins_at {
+                c3_id = a.ops.len;
+                a with {
+                    ops = a.ops.push(IR[#const_i64]).push(IR[#shl]),
+                    types = a.types.push(TY[#i64]).push(TY[#i64]),
+                    a0 = a.a0.push(0).push(gi(vm, bp_b, bp_b)),
+                    a1 = a.a1.push(0).push(c3_id),
+                    a2 = a.a2.push(0).push(0),
+                    imm = a.imm.push(3).push(0),
+                    secret = a.secret.push(0).push(0),
+                }
+            } else { a };
+            a' = if idx == bp_s || idx == nx_s { a0 } else if gi(f.ops, idx, -1) == IR[#jmp]
+                && gi(f.a0, idx, -1) == hdr { remap_hdr_jmp(f, idx, hdr, bp_s, vm, a0) } else {
+                ir_remap_inst(f, idx, vm, 0, nb, false, a0)
+            };
+        }.a;
+        acc' = a2 with {
+            num_blocks = a2.num_blocks + 1,
+            block_start = a2.block_start.push(ns),
+            block_len = a2.block_len.push(a2.ops.len - ns),
+        };
+    }.acc
+}
+
+local find_iv_pair_in_loop(f: IrFunc, vb: [int], lp: NatLoop) -> IvHit {
+    (pre, hdr, lat) = (lp.preheader, lp.header, lp.latch);
+    (pti, lti) = (hc_blk_term(f, pre), hc_blk_term(f, lat));
+    if pre < 0 || lat < 0 || gi(f.ops, pti, -1) != IR[#jmp] || gi(f.ops, lti, -1) != IR[#jmp] {
+        return no_iv_hit();
+    };
+    (hs, hl) = (gi(f.block_start, hdr, 0), gi(f.block_len, hdr, 0));
+    bps = loop k {
+        initial .xs: [int] = [];
+        while k < hl && gi(f.ops, hs + k, -1) == IR[#block_param];
+        xs' = if gi(f.types, hs + k, -1) == TY[#i64] then xs.push(hs + k) else xs;
+    }.xs;
+    if bps.len < IV_HIGH_PRESSURE_MIN_BPS {
+        return no_iv_hit();
+    };
+    loop a {
+        initial .r = no_iv_hit();
+        while a < bps.len && r.hdr < 0;
+        b_i = gi(bps, a, -1);
+        (ib, nb2) = (find_phi_for(f, pti, b_i), find_phi_for(f, lti, b_i));
+        sb = iv_const_step(f, b_i, nb2);
+        in_lp = lp.in_loop;
+        (b_uc, _) = if sb > 0 then vreg_uses_ok(f, vb, in_lp, b_i, nb2) else (0, false);
+        if sb > 0 && b_uc > 0 {
+            r' = loop c {
+                initial .rr = no_iv_hit();
+                while c < bps.len && rr.hdr < 0;
+                s_i = gi(bps, c, -1);
+                if s_i != b_i {
+                    (is0, ns0) = (find_phi_for(f, pti, s_i), find_phi_for(f, lti, s_i));
+                    ss = iv_const_step(f, s_i, ns0);
+                    if ss == sb * 8 && init_is_8x(f, ib, is0) {
+                        (_, in_o) = vreg_uses_ok(f, vb, in_lp, s_i, ns0);
+                        (nu, _) = vreg_uses_ok(f, vb, in_lp, ns0, lti);
+                        if in_o && nu == 0 {
+                            rr' = IvHit(hdr:, b_i:, s_i:, ns0:);
+                        };
+                    };
+                };
+            }.rr;
+        };
+    }.r
+}
+
+local try_trim_iv_once(f: IrFunc) -> (IrFunc, bool) {
+    match (ir_build_dom_tree(f), ir_build_block_map(f)) {
+        ((dom is DomTree), (vb is [int])) -> {
+            lps = find_natural_loops(f, dom);
+            hit = loop li {
+                initial .res = no_iv_hit();
+                while li < lps.len && res.hdr < 0;
+                res' = find_iv_pair_in_loop(f, vb, lps[li]);
+            }.res;
+            if hit.hdr < 0 { (f, false) } else {
+                cand = apply_iv_trim(f, hit.hdr, hit.b_i, hit.s_i, hit.ns0);
+                if ir_validate(cand) is [int] then (cand, true) else (f, false)
+            }
+        },
+        _ -> (f, false),
+    }
+}
+
+/// Sub-pass 4B: trims redundant scaled-by-8 derived IVs in high-pressure loops (`>= 7` `i64` header phis).
+crush_redundant_iv_trim_fn(irf: IrFunc) -> (IrFunc, int) {
+    if irf.cryptosafe || irf.num_blocks < 3 || irf.ops.len == 0 { (irf, 0) } else {
+        st = loop rd {
+            initial .cur = irf;
+            initial .cnt = 0;
+            initial .go = true;
+            while rd < 8 && go;
+            (nxt, chg) = try_trim_iv_once(cur);
+            (cur', cnt', go') = if chg then (nxt, cnt + 1, true) else (cur, cnt, false);
+        };
+        (st.cur, st.cnt)
+    }
+}
