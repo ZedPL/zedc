@@ -1,0 +1,460 @@
+//! Standalone WebAssembly 32 (`wasm_full`) `v11` instruction-stream peephole & SIMD128 `f64x2` lane-pair
+//! optimizer (`PortCaps = []`), skipping `@cryptosafe` verbatim.
+//!
+//! Proven-sound rewrites over core WebAssembly 2.0 + SIMD128 (`0xFD`) bytecode bodies:
+//! 1. Stack-traffic reduction: `local.set $x; local.get $x` -> `local.tee $x`.
+//! 2. Algebraic & redundant-op elimination: `nop`, `i64.const 0; i64.add/sub/or/xor`, `i64.const 1; i64.mul`,
+//!    and boolean-sound `i32.eqz; i32.eqz` (only when preceded by a `{0,1}` boolean producer OR followed by a
+//!    truthiness consumer `br_if`/`if`/`select`/`i32.eqz`, preserving arbitrary-`i32` normalization).
+//! 3. Feature-gated (`simd128`) `v128` `f64x2` `load`/`add`/`mul`/`store` lane-pair fusion (both automatic
+//!    14-to-6 stream fusion and checked standalone emitter `wasm_v11_fuse_f64x2_lane_pair`), enforcing strict
+//!    contiguous `+8` offsets, alignment bounds, non-overlap alias checks, and `@cryptosafe` rejection.
+
+PortCaps = [];
+
+import leb128.{append_bytes, decode_sleb32, decode_sleb64, decode_uleb32, get_byte, push_uleb_unchecked};
+import opcodes_ext.{SIMD_OP};
+import wasm_full.consts.{WASM_ALIGN, WASM_OP, WASM_VAL};
+
+/// Supported `f64x2` vector arithmetic ops for lane-pair SIMD128 fusion.
+type WasmF64x2Op = #f64x2Add | #f64x2Mul;
+
+/// Fail-closed error atoms for `wasm_v11_opt_body` and `wasm_v11_fuse_f64x2_lane_pair`.
+type WasmV11Err = #wasmDecodeError
+    | #simdDisabled
+    | #cryptosafeViolation
+    | #aliasHazard
+    | #badAlignment
+    | #invalidOperand;
+
+/// Decoded WebAssembly bytecode instruction with original `[s, e)` byte span.
+struct WasmV11Inst { op: int, sub: int, imm0: int, imm1: int, s: int, e: int }
+
+/// Per-rule rewrite counters returned by `wasm_v11_opt_body`.
+struct WasmV11PeepStats {
+    local_tee_fused: int,
+    nop_elim: int,
+    const_arith_elim: int,
+    double_eqz_elim: int,
+    simd_f64x2_fused: int,
+    insts_saved: int,
+    bytes_saved: int,
+    skipped_cryptosafe: bool,
+}
+
+/// Output of `wasm_v11_opt_body` (`code` bytes plus audit statistics).
+struct WasmV11PeepResult { code: [int], stats: WasmV11PeepStats }
+
+local V11_W = { #f32B -> 4, #f64B -> 8, #v128B -> 16, #lanePairLen -> 14, #maxPasses -> 2 };
+
+/// Returns zero-initialized [WasmV11PeepStats].
+wasm_v11_peep_stats_zero(skipped_cs: bool) -> WasmV11PeepStats = WasmV11PeepStats(
+    local_tee_fused: 0,
+    nop_elim: 0,
+    const_arith_elim: 0,
+    double_eqz_elim: 0,
+    simd_f64x2_fused: 0,
+    insts_saved: 0,
+    bytes_saved: 0,
+    skipped_cryptosafe: skipped_cs,
+);
+
+local mk_wi(op: int, sub: int, i0: int, i1: int, s: int, e: int) -> WasmV11Inst = WasmV11Inst(
+    op:,
+    sub:,
+    imm0: i0,
+    imm1: i1,
+    s:,
+    e:,
+);
+
+local gi_wi(xs: [WasmV11Inst], i: int) -> WasmV11Inst = xs[i]
+    else #outOfBounds -> @sentinel mk_wi(-1, 0, 0, 0, 0, 0);
+
+local copy_slice(dst: [int], src: [int], s: int, e: int) -> [int] = loop {
+    initial p = s;
+    initial .out = dst;
+    while p < e;
+    out*.push(get_byte(src, p, 0));
+    p' = p + 1;
+}.out;
+
+local clamp_u(x: int) -> int[0..] = if x < 0 then 0 else x;
+
+local emit_simd_sub(buf: [int], sub: int[0..]) -> [int] = push_uleb_unchecked(
+    buf.push(WASM_OP[#prefixSimd]),
+    sub,
+);
+
+local emit_u_op(buf: [int], op: int, arg: int) -> [int] = push_uleb_unchecked(buf.push(op), clamp_u(arg));
+
+local emit_v128_mem(buf: [int], sub: int[0..], al: int, off: int) -> [int] = push_uleb_unchecked(
+    push_uleb_unchecked(emit_simd_sub(buf, sub), clamp_u(al)),
+    clamp_u(off),
+);
+
+// --- 1. Fail-Closed WebAssembly 2.0 + SIMD128 Bytecode Stream Decoder ---
+
+local decode_simd_at(code: [int], pos: int) -> WasmV11Inst | #wasmDecodeError = match decode_uleb32(
+    code,
+    pos + 1,
+) {
+    #lebDecodeError -> #wasmDecodeError,
+    sd -> {
+        (sub, p) = (sd.value, sd.next_pos);
+        if sub == SIMD_OP[#v128Load] || sub == SIMD_OP[#v128Store] {
+            match decode_uleb32(code, p) {
+                #lebDecodeError -> #wasmDecodeError,
+                al -> if al.value > WASM_ALIGN[#a16] { #wasmDecodeError } else {
+                    match decode_uleb32(code, al.next_pos) {
+                        #lebDecodeError -> #wasmDecodeError,
+                        of -> mk_wi(WASM_OP[#prefixSimd], sub, al.value, of.value, pos, of.next_pos),
+                    }
+                },
+            }
+        } else if sub == SIMD_OP[#v128Const] || sub == SIMD_OP[#i8x16Shuffle] {
+            if p + V11_W[#v128B] > code.len { #wasmDecodeError } else {
+                mk_wi(WASM_OP[#prefixSimd], sub, 0, 0, pos, p + V11_W[#v128B])
+            }
+        } else if sub == SIMD_OP[#i32x4Extract]
+            || sub == SIMD_OP[#i64x2Extract]
+            || sub == SIMD_OP[#i64x2Replace]
+            || sub == SIMD_OP[#f64x2Extract]
+            || sub == SIMD_OP[#f64x2Replace] {
+            if p >= code.len { #wasmDecodeError } else {
+                mk_wi(WASM_OP[#prefixSimd], sub, get_byte(code, p, 0), 0, pos, p + 1)
+            }
+        } else { mk_wi(WASM_OP[#prefixSimd], sub, 0, 0, pos, p) }
+    },
+};
+
+local decode_br_table_at(code: [int], pos: int) -> WasmV11Inst | #wasmDecodeError = match decode_uleb32(
+    code,
+    pos + 1,
+) {
+    #lebDecodeError -> #wasmDecodeError,
+    cd -> {
+        sc = loop k {
+            initial .cur = cd.next_pos;
+            initial .ok = true;
+            while k <= cd.value && ok;
+            match decode_uleb32(code, cur) {
+                #lebDecodeError -> {
+                    ok' = false;
+                },
+                td -> {
+                    cur' = td.next_pos;
+                },
+            };
+        };
+        if !sc.ok then #wasmDecodeError else mk_wi(WASM_OP[#brTable], 0, cd.value, 0, pos, sc.cur)
+    },
+};
+
+local decode_one(code: [int], pos: int) -> WasmV11Inst | #wasmDecodeError {
+    op = get_byte(code, pos, -1);
+    if op < 0 { #wasmDecodeError } else if op == WASM_OP[#prefixSimd] { decode_simd_at(code, pos) } else if op
+        == WASM_OP[#brTable] { decode_br_table_at(code, pos) } else if op == WASM_OP[#block]
+        || op == WASM_OP[#loop]
+        || op == WASM_OP[#if] {
+        if pos + 1 >= code.len { #wasmDecodeError } else {
+            mk_wi(op, 0, get_byte(code, pos + 1, 0), 0, pos, pos + 2)
+        }
+    } else if op == WASM_OP[#br]
+        || op == WASM_OP[#brIf]
+        || op == WASM_OP[#call]
+        || op == WASM_OP[#returnCall]
+        || op == WASM_OP[#localGet]
+        || op == WASM_OP[#localSet]
+        || op == WASM_OP[#localTee]
+        || op == WASM_OP[#globalGet]
+        || op == WASM_OP[#globalSet]
+        || op == WASM_OP[#memorySize]
+        || op == WASM_OP[#memoryGrow] {
+        match decode_uleb32(code, pos + 1) {
+            #lebDecodeError -> #wasmDecodeError,
+            d -> mk_wi(op, 0, d.value, 0, pos, d.next_pos),
+        }
+    } else if op == WASM_OP[#callIndirect] || op == WASM_OP[#returnCallIndirect] {
+        match decode_uleb32(code, pos + 1) {
+            #lebDecodeError -> #wasmDecodeError,
+            t -> match decode_uleb32(code, t.next_pos) {
+                #lebDecodeError -> #wasmDecodeError,
+                tb -> mk_wi(op, 0, t.value, tb.value, pos, tb.next_pos),
+            },
+        }
+    } else if op >= WASM_OP[#i32Load] && op <= WASM_OP[#i64Store32] {
+        match decode_uleb32(code, pos + 1) {
+            #lebDecodeError -> #wasmDecodeError,
+            al -> match decode_uleb32(code, al.next_pos) {
+                #lebDecodeError -> #wasmDecodeError,
+                of -> mk_wi(op, 0, al.value, of.value, pos, of.next_pos),
+            },
+        }
+    } else if op == WASM_OP[#i32Const] {
+        match decode_sleb32(code, pos + 1) {
+            #lebDecodeError -> #wasmDecodeError,
+            d -> mk_wi(op, 0, d.value, 0, pos, d.next_pos),
+        }
+    } else if op == WASM_OP[#i64Const] {
+        match decode_sleb64(code, pos + 1) {
+            #lebDecodeError -> #wasmDecodeError,
+            d -> mk_wi(op, 0, d.value, 0, pos, d.next_pos),
+        }
+    } else if op == WASM_OP[#f32Const] {
+        if pos + 1 + V11_W[#f32B] > code.len { #wasmDecodeError } else {
+            mk_wi(op, 0, 0, 0, pos, pos + 1 + V11_W[#f32B])
+        }
+    } else if op == WASM_OP[#f64Const] {
+        if pos + 1 + V11_W[#f64B] > code.len { #wasmDecodeError } else {
+            mk_wi(op, 0, 0, 0, pos, pos + 1 + V11_W[#f64B])
+        }
+    } else if op == WASM_OP[#unreachable]
+        || op == WASM_OP[#nop]
+        || op == WASM_OP[#else]
+        || op == WASM_OP[#end]
+        || op == WASM_OP[#return]
+        || op == WASM_OP[#drop]
+        || op == WASM_OP[#select]
+        || op >= WASM_OP[#i32Eqz] && op <= WASM_OP[#i64Extend32S] { mk_wi(op, 0, 0, 0, pos, pos + 1) } else {
+        #wasmDecodeError
+    }
+}
+
+/// Decodes a complete core WebAssembly + SIMD128 instruction byte sequence into [WasmV11Inst]s.
+wasm_v11_decode_body(code: [int]) -> [WasmV11Inst] | #wasmDecodeError {
+    st = loop {
+        initial pos = 0;
+        initial .out: [WasmV11Inst] = [];
+        initial .ok = true;
+        while pos < code.len && ok;
+        match decode_one(code, pos) {
+            #wasmDecodeError -> {
+                ok' = false;
+            },
+            ins -> {
+                out*.push(ins);
+                pos' = ins.e;
+            },
+        };
+    };
+    if !st.ok then #wasmDecodeError else st.out
+}
+
+// --- 2. Rule C: Feature-Gated `v128` SIMD128 `f64x2` Load/Add/Mul/Store Lane-Pair Helper ---
+
+local pair_alias_safe(dst: int, d_off: int, src: int, s_off: int, no_alias: bool) -> bool = if dst == src {
+    diff = if d_off >= s_off then d_off - s_off else s_off - d_off;
+    d_off == s_off || diff >= V11_W[#v128B]
+} else { no_alias };
+
+local min_i(a: int, b: int) -> int = if a < b then a else b;
+
+/// Emits a validated `v128.load; v128.load; f64x2.{add,mul}; v128.store` lane-pair bytecode sequence.
+///
+/// Fails closed with `#cryptosafeViolation`, `#simdDisabled`, `#invalidOperand`, `#badAlignment`, or
+/// `#aliasHazard` when any soundness precondition is violated.
+wasm_v11_fuse_f64x2_lane_pair(
+    op: WasmF64x2Op,
+    dst_loc: int,
+    a_loc: int,
+    b_loc: int,
+    d_al: int,
+    d_off: int,
+    a_al: int,
+    a_off: int,
+    b_al: int,
+    b_off: int,
+    simd128_en: bool,
+    no_alias: bool,
+    cryptosafe: bool,
+) -> [int] | WasmV11Err = if cryptosafe { #cryptosafeViolation } else if !simd128_en {
+    #simdDisabled
+} else if dst_loc < 0 || a_loc < 0 || b_loc < 0 || d_off < 0 || a_off < 0 || b_off < 0 {
+    #invalidOperand
+} else if d_al < 0
+    || d_al > WASM_ALIGN[#a8]
+    || a_al < 0
+    || a_al > WASM_ALIGN[#a8]
+    || b_al < 0
+    || b_al > WASM_ALIGN[#a8] { #badAlignment } else if !pair_alias_safe(
+    dst_loc,
+    d_off,
+    a_loc,
+    a_off,
+    no_alias,
+)
+    || !pair_alias_safe(dst_loc, d_off, b_loc, b_off, no_alias) { #aliasHazard } else {
+    sub = match op { #f64x2Add -> SIMD_OP[#f64x2Add], #f64x2Mul -> SIMD_OP[#f64x2Mul] };
+    b0 = emit_u_op([], WASM_OP[#localGet], dst_loc);
+    b1 = emit_v128_mem(emit_u_op(b0, WASM_OP[#localGet], a_loc), SIMD_OP[#v128Load], a_al, a_off);
+    b2 = emit_v128_mem(emit_u_op(b1, WASM_OP[#localGet], b_loc), SIMD_OP[#v128Load], b_al, b_off);
+    emit_v128_mem(emit_simd_sub(b2, sub), SIMD_OP[#v128Store], d_al, d_off)
+};
+
+/// Matches a contiguous 14-instruction 2-lane scalar `f64` load/add|mul/store pair at `insts[i..i+14]`.
+local try_fuse_lane_pair_at(insts: [WasmV11Inst], i: int, simd128_en: bool, no_alias: bool) -> [int]
+    | #noMatch = if !simd128_en || i + V11_W[#lanePairLen] > insts.len { #noMatch } else {
+    (g0, g1, l0, g2, l1, ar0, s0) = (
+        gi_wi(insts, i),
+        gi_wi(insts, i + 1),
+        gi_wi(insts, i + 2),
+        gi_wi(insts, i + 3),
+        gi_wi(insts, i + 4),
+        gi_wi(insts, i + 5),
+        gi_wi(insts, i + 6),
+    );
+    (g3, g4, l2, g5, l3, ar1, s1) = (
+        gi_wi(insts, i + 7),
+        gi_wi(insts, i + 8),
+        gi_wi(insts, i + 9),
+        gi_wi(insts, i + 10),
+        gi_wi(insts, i + 11),
+        gi_wi(insts, i + 12),
+        gi_wi(insts, i + 13),
+    );
+    gets_ok = g0.op == WASM_OP[#localGet]
+        && g1.op == WASM_OP[#localGet]
+        && g2.op == WASM_OP[#localGet]
+        && g3.op == WASM_OP[#localGet]
+        && g4.op == WASM_OP[#localGet]
+        && g5.op == WASM_OP[#localGet]
+        && g0.imm0 == g3.imm0
+        && g1.imm0 == g4.imm0
+        && g2.imm0 == g5.imm0;
+    mem_ok = l0.op == WASM_OP[#f64Load]
+        && l1.op == WASM_OP[#f64Load]
+        && l2.op == WASM_OP[#f64Load]
+        && l3.op == WASM_OP[#f64Load]
+        && s0.op == WASM_OP[#f64Store]
+        && s1.op == WASM_OP[#f64Store]
+        && l2.imm1 == l0.imm1 + 8
+        && l3.imm1 == l1.imm1 + 8
+        && s1.imm1 == s0.imm1 + 8;
+    op_ok = ar0.op == ar1.op && (ar0.op == WASM_OP[#f64Add] || ar0.op == WASM_OP[#f64Mul]);
+    if !gets_ok || !mem_ok || !op_ok { #noMatch } else {
+        vop: WasmF64x2Op = if ar0.op == WASM_OP[#f64Add] then #f64x2Add else #f64x2Mul;
+        match wasm_v11_fuse_f64x2_lane_pair(
+            vop,
+            g0.imm0,
+            g1.imm0,
+            g2.imm0,
+            min_i(s0.imm0, s1.imm0),
+            s0.imm1,
+            min_i(l0.imm0, l2.imm0),
+            l0.imm1,
+            min_i(l1.imm0, l3.imm0),
+            l1.imm1,
+            simd128_en,
+            no_alias,
+            false,
+        ) {
+            (bs is [int]) -> bs,
+            _ -> #noMatch,
+        }
+    }
+};
+
+// --- 3. Rules A & B: Stack-Tee, Const-Arith, Boolean-Sound `i32.eqz; i32.eqz`, & `nop` Sweep ---
+
+local is_bool_producer(ins: WasmV11Inst) -> bool = ins.op >= WASM_OP[#i32Eqz] && ins.op <= 0x66
+    || ins.op == WASM_OP[#i32Const] && (ins.imm0 == 0 || ins.imm0 == 1);
+
+local is_bool_consumer(op: int) -> bool = op == WASM_OP[#brIf]
+    || op == WASM_OP[#if]
+    || op == WASM_OP[#select]
+    || op == WASM_OP[#i32Eqz];
+
+local is_i64_noop_arith(a: WasmV11Inst, b: WasmV11Inst) -> bool = a.op == WASM_OP[#i64Const]
+    && (a.imm0 == 0
+        && (b.op == WASM_OP[#i64Add]
+            || b.op == WASM_OP[#i64Sub]
+            || b.op == WASM_OP[#i64Or]
+            || b.op == WASM_OP[#i64Xor])
+        || a.imm0 == 1 && b.op == WASM_OP[#i64Mul]);
+
+local run_wasm_sweep(
+    code: [int],
+    insts: [WasmV11Inst],
+    simd128_en: bool,
+    no_alias: bool,
+    s0: WasmV11PeepStats,
+) -> ([int], WasmV11PeepStats, bool) {
+    n = insts.len;
+    st = loop {
+        initial i = 0;
+        initial .out: [int] = [];
+        initial .prev = mk_wi(-1, 0, 0, 0, 0, 0);
+        initial .s = s0;
+        initial .chg = false;
+        while i < n;
+        (a, b, c) = (gi_wi(insts, i), gi_wi(insts, i + 1), gi_wi(insts, i + 2));
+        if a.op == WASM_OP[#nop] {
+            s' = s with { nop_elim = s.nop_elim + 1, insts_saved = s.insts_saved + 1 };
+            chg' = true;
+            i' = i + 1;
+        } else if i + 1 < n && a.op == WASM_OP[#localSet] && b.op == WASM_OP[#localGet] && a.imm0 == b.imm0 {
+            out' = emit_u_op(out, WASM_OP[#localTee], a.imm0);
+            prev' = mk_wi(WASM_OP[#localTee], 0, a.imm0, 0, 0, 0);
+            s' = s with { local_tee_fused = s.local_tee_fused + 1, insts_saved = s.insts_saved + 1 };
+            chg' = true;
+            i' = i + 2;
+        } else if i + 1 < n && is_i64_noop_arith(a, b) {
+            s' = s with { const_arith_elim = s.const_arith_elim + 1, insts_saved = s.insts_saved + 2 };
+            chg' = true;
+            i' = i + 2;
+        } else if i + 1 < n
+            && a.op == WASM_OP[#i32Eqz]
+            && b.op == WASM_OP[#i32Eqz]
+            && (is_bool_producer(prev) || i + 2 < n && is_bool_consumer(c.op)) {
+            s' = s with { double_eqz_elim = s.double_eqz_elim + 1, insts_saved = s.insts_saved + 2 };
+            chg' = true;
+            i' = i + 2;
+        } else {
+            match try_fuse_lane_pair_at(insts, i, simd128_en, no_alias) {
+                (vbs is [int]) -> {
+                    out' = append_bytes(out, vbs);
+                    prev' = mk_wi(WASM_OP[#prefixSimd], SIMD_OP[#v128Store], 0, 0, 0, 0);
+                    s' = s with {
+                        simd_f64x2_fused = s.simd_f64x2_fused + 1,
+                        insts_saved = s.insts_saved + 8,
+                    };
+                    chg' = true;
+                    i' = i + V11_W[#lanePairLen];
+                },
+                #noMatch -> {
+                    out' = copy_slice(out, code, a.s, a.e);
+                    prev' = a;
+                    i' = i + 1;
+                },
+            };
+        };
+    };
+    (st.out, st.s with { bytes_saved = st.s.bytes_saved + (code.len - st.out.len) }, st.chg)
+}
+
+/// Optimizes a WebAssembly 2.0 + SIMD128 instruction body in up to 2 passes; skips `@cryptosafe` verbatim.
+wasm_v11_opt_body(code: [int], simd128_en: bool, no_alias: bool, cryptosafe: bool) -> WasmV11PeepResult
+    | #wasmDecodeError = if cryptosafe {
+    WasmV11PeepResult(code:, stats: wasm_v11_peep_stats_zero(true))
+} else {
+    st = loop pass {
+        initial .cur = code;
+        initial .stats = wasm_v11_peep_stats_zero(false);
+        initial .ok = true;
+        initial .cont = true;
+        while pass < V11_W[#maxPasses] && ok && cont;
+        match wasm_v11_decode_body(cur) {
+            #wasmDecodeError -> {
+                ok' = false;
+            },
+            ins -> {
+                (nxt, st2, chg) = run_wasm_sweep(cur, ins, simd128_en, no_alias, stats);
+                cur' = nxt;
+                stats' = st2;
+                cont' = chg;
+            },
+        };
+    };
+    if !st.ok then #wasmDecodeError else WasmV11PeepResult(code: st.cur, stats: st.stats)
+};

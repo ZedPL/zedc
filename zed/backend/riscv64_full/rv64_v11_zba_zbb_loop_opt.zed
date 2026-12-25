@@ -1,0 +1,498 @@
+//! Standalone RISC-V 64 (`RV64GC` + `Zba` + `Zbb`) `v11` machine-code loop & bitmanip optimizer
+//! (`PortCaps = []`), gated on ISA feature bitmask (`feat_zba`, `feat_zbb`), skipping `@cryptosafe` verbatim,
+//! and preserving every `B`-type / `J`-type branch target and relocation offset.
+
+PortCaps = [];
+
+import riscv64_full.elf64_rv64_relocs.{Rv64Reloc, Rv64UnitImage, gi, push_u32, read_u32_le};
+import riscv64_full.inst.{RVOP};
+import riscv64_full.isa_tiers.{RV64_GPR, feat_zba, feat_zbb, tier_has_features};
+
+/// Decoded 32-bit RV64 instruction record (`op` is a `RVOP` ID or `-1` for unrecognized/opaque ops).
+struct RvV11Inst { op: int, rd: int, rs1: int, rs2: int, imm: int }
+
+/// Per-rule rewrite counts reported by `rv64_v11_zba_zbb_opt_words` and `rv64_v11_zba_zbb_opt_unit`.
+struct Rv64V11OptStats {
+    zba_fused: int,
+    zbb_andn_orn_fused: int,
+    zbb_min_max_fused: int,
+    zbb_rot_fused: int,
+    branches_remapped: int,
+    relocs_remapped: int,
+    saved_words: int,
+    skipped_cryptosafe: bool,
+}
+
+/// Output of raw 32-bit RV64 word-stream optimization.
+struct Rv64V11OptResult { words: [int], reloc_offs: [int], stats: Rv64V11OptStats }
+
+/// Output of full [Rv64UnitImage] optimization with remapped [Rv64Reloc] entries.
+struct Rv64V11UnitResult { unit: Rv64UnitImage, stats: Rv64V11OptStats }
+
+local struct RvMatch { tag: int, span: int, word: int }
+
+local RV_R_KEY = {
+    RVOP[#add] <-> 0x000,
+    RVOP[#sll] <-> 0x001,
+    RVOP[#xor] <-> 0x004,
+    RVOP[#srl] <-> 0x005,
+    RVOP[#or] <-> 0x006,
+    RVOP[#and] <-> 0x007,
+    RVOP[#sub] <-> 0x100,
+    RVOP[#orn] <-> 0x106,
+    RVOP[#andn] <-> 0x107,
+    RVOP[#sh1add] <-> 0x082,
+    RVOP[#sh2add] <-> 0x084,
+    RVOP[#sh3add] <-> 0x086,
+    RVOP[#min] <-> 0x02C,
+    RVOP[#minu] <-> 0x02D,
+    RVOP[#max] <-> 0x02E,
+    RVOP[#maxu] <-> 0x02F,
+    RVOP[#rol] <-> 0x181,
+    RVOP[#ror] <-> 0x185,
+};
+
+local V11_T = { #zba -> 1, #andn -> 2, #mm -> 3, #rot -> 4, #scan -> 24 };
+
+/// Returns zero-initialized [Rv64V11OptStats].
+rv64_v11_opt_stats_zero(skipped_cs: bool) -> Rv64V11OptStats = Rv64V11OptStats(
+    zba_fused: 0,
+    zbb_andn_orn_fused: 0,
+    zbb_min_max_fused: 0,
+    zbb_rot_fused: 0,
+    branches_remapped: 0,
+    relocs_remapped: 0,
+    saved_words: 0,
+    skipped_cryptosafe: skipped_cs,
+);
+
+local si(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
+
+local fill_z(n: int) -> [int] = loop i {
+    initial .o: [int] = [];
+    while i < n;
+    o*.push(0);
+}.o;
+
+local ub(w: int, sh: int, m: int) -> int = bitAnd(shr(w, sh), m);
+
+local sext(u: int, b: int) -> int = if u >= shl(1, b - 1) then u - shl(1, b) else u;
+
+local pr(opc: int, rd: int, f3: int, r1: int, r2: int, f7: int) -> int = bitOr(
+    bitOr(bitOr(opc, shl(rd, 7)), shl(f3, 12)),
+    bitOr(bitOr(shl(r1, 15), shl(r2, 20)), shl(f7, 25)),
+);
+
+local pi(opc: int, rd: int, f3: int, r1: int, im: int) -> int = bitOr(
+    bitOr(bitOr(opc, shl(rd, 7)), shl(f3, 12)),
+    bitOr(shl(r1, 15), shl(bitAnd(im, 4095), 20)),
+);
+
+local is_br(op: int) -> bool = op >= RVOP[#beq] && op <= RVOP[#bgeu];
+
+local mk_i(o: int, d: int, a: int, b: int, m: int) -> RvV11Inst = RvV11Inst(
+    op: o,
+    rd: d,
+    rs1: a,
+    rs2: b,
+    imm: m,
+);
+
+local enc_b(op: int, r1: int, r2: int, im: int) -> int = if im < -4096 || im > 4094 || im mod 2 != 0 {
+    -1
+} else {
+    u = bitAnd(im, 8191);
+    f3 = if op <= RVOP[#bne] then op - RVOP[#beq] else op - 37;
+    pr(0x63, bitOr(shl(ub(u, 1, 15), 1), ub(u, 11, 1)), f3, r1, r2, bitOr(shl(ub(u, 12, 1), 6), ub(u, 5, 63)))
+};
+
+local enc_j(rd: int, im: int) -> int = if im < -1048576 || im > 1048574 || im mod 2 != 0 { -1 } else {
+    u = bitAnd(im, 2097151);
+    p = bitOr(
+        bitOr(shl(ub(u, 20, 1), 31), shl(ub(u, 1, 1023), 21)),
+        bitOr(shl(ub(u, 11, 1), 20), shl(ub(u, 12, 255), 12)),
+    );
+    bitOr(p, bitOr(shl(rd, 7), 0x6F))
+};
+
+/// Encodes one RV64GC + Zba + Zbb `RVOP` instruction into a 32-bit word (`-1` on invalid operands).
+rv64_v11_enc_word(op: int, rd: int, rs1: int, rs2: int, imm: int) -> int {
+    s12 = imm >= -2048 && imm <= 2047;
+    u6 = imm >= 0 && imm <= 63;
+    if rd < 0 || rd > 31 || rs1 < 0 || rs1 > 31 || rs2 < 0 || rs2 > 31 { -1 } else if is_br(op) {
+        enc_b(op, rs1, rs2, imm)
+    } else {
+        match RV_R_KEY[op] {
+            #notFound -> if op == RVOP[#addi] && s12 { pi(0x13, rd, 0, rs1, imm) } else if op == RVOP[#xori]
+                && s12 { pi(0x13, rd, 4, rs1, imm) } else if op == RVOP[#slli] && u6 {
+                pi(0x13, rd, 1, rs1, imm)
+            } else if op == RVOP[#srli] && u6 { pi(0x13, rd, 5, rs1, imm) } else if op == RVOP[#rori] && u6 {
+                pi(0x13, rd, 5, rs1, bitOr(0x600, imm))
+            } else if op == RVOP[#ld] && s12 { pi(0x03, rd, 3, rs1, imm) } else if op == RVOP[#sd] && s12 {
+                u = bitAnd(imm, 4095);
+                pr(0x23, bitAnd(u, 31), 3, rs1, rs2, ub(u, 5, 127))
+            } else if (op == RVOP[#lui] || op == RVOP[#auipc]) && imm >= 0 && imm <= 1048575 {
+                bitOr(bitOr(if op == RVOP[#lui] then 0x37 else 0x17, shl(rd, 7)), shl(imm, 12))
+            } else if op == RVOP[#jal] { enc_j(rd, imm) } else if op == RVOP[#jalr] && s12 {
+                pi(0x67, rd, 0, rs1, imm)
+            } else { -1 },
+            k -> pr(0x33, rd, bitAnd(k, 7), rs1, rs2, shr(k, 3)),
+        }
+    }
+}
+
+/// Decodes a 32-bit RV64GC + Zba + Zbb instruction word into [RvV11Inst] (`op == -1` for opaque words).
+rv64_v11_dec_word(w: int) -> RvV11Inst {
+    (opc, rd, f3, r1) = (bitAnd(w, 127), ub(w, 7, 31), ub(w, 12, 7), ub(w, 15, 31));
+    (r2, f7, h6) = (ub(w, 20, 31), ub(w, 25, 127), ub(w, 26, 63));
+    if opc == 0x33 {
+        match RV_R_KEY.inv[bitOr(shl(f7, 3), f3)] {
+            #notFound -> mk_i(-1, 0, 0, 0, 0),
+            op -> mk_i(op, rd, r1, r2, 0),
+        }
+    } else if opc == 0x13 && (f3 == 0 || f3 == 4) {
+        mk_i(if f3 == 0 then RVOP[#addi] else RVOP[#xori], rd, r1, 0, sext(ub(w, 20, 4095), 12))
+    } else if opc == 0x13 && f3 == 1 && h6 == 0 { mk_i(RVOP[#slli], rd, r1, 0, ub(w, 20, 63)) } else if opc
+        == 0x13
+        && f3 == 5
+        && (h6 == 0 || h6 == 0x18) {
+        mk_i(if h6 == 0 then RVOP[#srli] else RVOP[#rori], rd, r1, 0, ub(w, 20, 63))
+    } else if opc == 0x03 && f3 == 3 { mk_i(RVOP[#ld], rd, r1, 0, sext(ub(w, 20, 4095), 12)) } else if opc
+        == 0x23
+        && f3 == 3 { mk_i(RVOP[#sd], 0, r1, r2, sext(bitOr(shl(f7, 5), rd), 12)) } else if opc == 0x37
+        || opc == 0x17 {
+        mk_i(if opc == 0x37 then RVOP[#lui] else RVOP[#auipc], rd, 0, 0, ub(w, 12, 1048575))
+    } else if opc == 0x63 && (f3 <= 1 || f3 >= 4) {
+        b1 = bitOr(shl(ub(w, 31, 1), 12), shl(ub(w, 7, 1), 11));
+        b2 = bitOr(shl(ub(w, 25, 63), 5), shl(ub(w, 8, 15), 1));
+        mk_i(if f3 <= 1 then RVOP[#beq] + f3 else 37 + f3, 0, r1, r2, sext(bitOr(b1, b2), 13))
+    } else if opc == 0x6F {
+        j1 = bitOr(shl(ub(w, 31, 1), 20), shl(ub(w, 12, 255), 12));
+        j2 = bitOr(shl(ub(w, 20, 1), 11), shl(ub(w, 21, 1023), 1));
+        mk_i(RVOP[#jal], rd, 0, 0, sext(bitOr(j1, j2), 21))
+    } else if opc == 0x67 && f3 == 0 { mk_i(RVOP[#jalr], rd, r1, 0, sext(ub(w, 20, 4095), 12)) } else {
+        mk_i(-1, 0, 0, 0, 0)
+    }
+}
+
+/// Serializes 32-bit RV64 instruction words into little-endian bytes.
+rv64_v11_words_to_bytes(ws: [int]) -> [int] = loop i {
+    initial .bs: [int] = [];
+    while i < ws.len;
+    bs' = push_u32(bs, gi(ws, i, 0));
+}.bs;
+
+/// Parses little-endian bytes (multiple of 4) into 32-bit RV64 instruction words.
+rv64_v11_bytes_to_words(bs: [int]) -> [int] = if bs.len mod 4 != 0 { [] } else {
+    loop i {
+        initial .ws: [int] = [];
+        while i < bs.len div 4;
+        ws*.push(read_u32_le(bs, i * 4));
+    }.ws
+};
+
+// --- 2. Conservative Register Liveness & Zba/Zbb Pattern Matchers ---
+
+local gi_d(ds: [RvV11Inst], i: int) -> RvV11Inst = ds[i] else #outOfBounds -> mk_i(-1, 0, 0, 0, 0);
+
+local is_ret_dead(d: RvV11Inst, r: int) -> bool = d.op == RVOP[#jalr]
+    && d.rd == 0
+    && d.rs1 == RV64_GPR[#ra]
+    && d.imm == 0
+    && (r >= 5 && r <= 7 || r >= 12 && r <= 17 || r >= 28 && r <= 31);
+
+local reads_r(d: RvV11Inst, r: int) -> bool = if r == 0 { false } else if d.op < 0 { true } else if d.op
+    == RVOP[#lui]
+    || d.op == RVOP[#auipc]
+    || d.op == RVOP[#jal] { false } else {
+    d.rs1 == r || (RV_R_KEY.contains(d.op) || is_br(d.op) || d.op == RVOP[#sd]) && d.rs2 == r
+};
+
+local writes_r(d: RvV11Inst, r: int) -> bool = r != 0
+    && d.op >= 0
+    && d.op != RVOP[#sd]
+    && !is_br(d.op)
+    && d.rd == r;
+
+local reg_dead(ds: [RvV11Inst], start: int, r: int, split: bool) -> bool = if r == 0 { true } else {
+    loop step {
+        initial idx = start;
+        initial .dead = false;
+        initial .done = false;
+        while !done && step < V11_T[#scan];
+        if idx < 0 || idx >= ds.len {
+            done' = true;
+        } else {
+            d = gi_d(ds, idx);
+            if reads_r(d, r) {
+                done' = true;
+            } else if writes_r(d, r) || is_ret_dead(d, r) {
+                dead' = true;
+                done' = true;
+            } else if d.op == RVOP[#jal] && d.rd == 0 && d.imm mod 4 == 0 && d.imm != 0 {
+                ti = idx + d.imm div 4;
+                if ti >= 0 && ti < ds.len {
+                    idx' = ti;
+                } else {
+                    done' = true;
+                };
+            } else if split && is_br(d.op) && d.imm mod 4 == 0 {
+                ti = idx + d.imm div 4;
+                dead' = ti >= 0
+                    && ti < ds.len
+                    && reg_dead(ds, idx + 1, r, false)
+                    && reg_dead(ds, ti, r, false);
+                done' = true;
+            } else if is_br(d.op) || d.op == RVOP[#jal] || d.op == RVOP[#jalr] || d.op < 0 {
+                done' = true;
+            } else {
+                idx' = idx + 1;
+            };
+        };
+    }.dead
+};
+
+local no_m() -> RvMatch = RvMatch(tag: 0, span: 1, word: -1);
+
+local hit_m(tag: int, span: int, w: int) -> RvMatch = if w < 0 then no_m() else RvMatch(tag:, span:, word: w);
+
+local mm_op(bop: int, fwd: bool) -> int = if bop == RVOP[#blt] {
+    if fwd then RVOP[#min] else RVOP[#max]
+} else if bop == RVOP[#bge] { if fwd then RVOP[#max] else RVOP[#min] } else if bop == RVOP[#bltu] {
+    if fwd then RVOP[#minu] else RVOP[#maxu]
+} else if fwd { RVOP[#maxu] } else { RVOP[#minu] };
+
+local dead_or(ds: [RvV11Inst], pos: int, dst: int, r: int) -> bool = dst == r || reg_dead(ds, pos, r, true);
+
+local is_mv(d: RvV11Inst) -> bool = d.op == RVOP[#addi] && d.imm == 0 && d.rd != 0;
+
+local try_pair(ds: [RvV11Inst], i: int, zba: bool, zbb: bool) -> RvMatch {
+    (a, b) = (gi_d(ds, i), gi_d(ds, i + 1));
+    uses_a = a.rd != 0
+        && b.rd != 0
+        && (b.rs1 == a.rd || b.rs2 == a.rd)
+        && b.rs1 != b.rs2
+        && dead_or(ds, i + 2, b.rd, a.rd);
+    mm2 = a.op >= RVOP[#blt] && a.op <= RVOP[#bgeu] && a.imm == 8 && is_mv(b) && b.rd != b.rs1;
+    if zba && a.op == RVOP[#slli] && a.imm >= 1 && a.imm <= 3 && b.op == RVOP[#add] && uses_a {
+        base = if b.rs1 == a.rd then b.rs2 else b.rs1;
+        hit_m(V11_T[#zba], 2, rv64_v11_enc_word(RVOP[#sh1add] + a.imm - 1, b.rd, a.rs1, base, 0))
+    } else if zbb
+        && a.op == RVOP[#xori]
+        && a.imm == -1
+        && (b.op == RVOP[#and] || b.op == RVOP[#or])
+        && uses_a {
+        other = if b.rs1 == a.rd then b.rs2 else b.rs1;
+        op = if b.op == RVOP[#and] then RVOP[#andn] else RVOP[#orn];
+        hit_m(V11_T[#andn], 2, rv64_v11_enc_word(op, b.rd, other, a.rs1, 0))
+    } else if zbb && mm2 && (a.rs1 == b.rd && a.rs2 == b.rs1 || a.rs1 == b.rs1 && a.rs2 == b.rd) {
+        hit_m(V11_T[#mm], 2, rv64_v11_enc_word(mm_op(a.op, a.rs1 == b.rd), b.rd, b.rd, b.rs1, 0))
+    } else { no_m() }
+}
+
+local try_triple(ds: [RvV11Inst], i: int, zbb: bool) -> RvMatch {
+    (a, b, c) = (gi_d(ds, i), gi_d(ds, i + 1), gi_d(ds, i + 2));
+    sh_ok = a.op == RVOP[#slli] && b.op == RVOP[#srli] || a.op == RVOP[#srli] && b.op == RVOP[#slli];
+    r_ok = a.rs1 == b.rs1 && a.rd != 0 && b.rd != 0 && a.rd != b.rd && a.rd != a.rs1;
+    or_ok = c.op == RVOP[#or]
+        && c.rd != 0
+        && (c.rs1 == a.rd && c.rs2 == b.rd || c.rs1 == b.rd && c.rs2 == a.rd);
+    mm3 = is_mv(a) && a.rd != a.rs1 && b.op >= RVOP[#blt] && b.op <= RVOP[#bgeu] && b.imm == 8;
+    if zbb && sh_ok && r_ok && or_ok && dead_or(ds, i + 3, c.rd, a.rd) && dead_or(ds, i + 3, c.rd, b.rd) {
+        rk = if a.op == RVOP[#srli] then a.imm else b.imm;
+        lk = if a.op == RVOP[#srli] then b.imm else a.imm;
+        if rk >= 1 && rk <= 63 && rk + lk == 64 {
+            hit_m(V11_T[#rot], 3, rv64_v11_enc_word(RVOP[#rori], c.rd, a.rs1, 0, rk))
+        } else { no_m() }
+    } else if zbb && mm3 && b.rs1 == a.rs1 && b.rs2 != a.rd && is_mv(c) && c.rd == a.rd && c.rs1 == b.rs2 {
+        hit_m(V11_T[#mm], 3, rv64_v11_enc_word(mm_op(b.op, true), a.rd, b.rs1, b.rs2, 0))
+    } else { no_m() }
+}
+
+/// Matches 4-insn 64-bit variable rotate: `SUB neg, x0, r; SLL/SRL t1, x, r/neg; SRL/SLL t2, x, neg/r; OR`.
+local try_quad_rot(ds: [RvV11Inst], i: int, zbb: bool) -> RvMatch {
+    (a, b, c, d) = (gi_d(ds, i), gi_d(ds, i + 1), gi_d(ds, i + 2), gi_d(ds, i + 3));
+    (neg, r, x) = (a.rd, a.rs2, b.rs1);
+    s_ok = a.op == RVOP[#sub] && a.rs1 == 0 && neg != 0 && r != 0 && neg != r && neg != x;
+    sh_ok = (b.op == RVOP[#sll] && c.op == RVOP[#srl] || b.op == RVOP[#srl] && c.op == RVOP[#sll])
+        && c.rs1 == x;
+    t_ok = b.rd != 0 && c.rd != 0 && b.rd != c.rd && b.rd != x && b.rd != r && b.rd != neg;
+    p_ok = (b.rs2 == r && c.rs2 == neg || b.rs2 == neg && c.rs2 == r) && d.op == RVOP[#or] && d.rd != 0;
+    o_ok = (d.rs1 == b.rd && d.rs2 == c.rd || d.rs1 == c.rd && d.rs2 == b.rd)
+        && dead_or(ds, i + 4, d.rd, neg)
+        && dead_or(ds, i + 4, d.rd, b.rd)
+        && dead_or(ds, i + 4, d.rd, c.rd);
+    if !(zbb && s_ok && sh_ok && t_ok && p_ok && o_ok) { no_m() } else {
+        is_rol = b.op == RVOP[#sll] && b.rs2 == r || c.op == RVOP[#sll] && c.rs2 == r;
+        hit_m(V11_T[#rot], 4, rv64_v11_enc_word(if is_rol then RVOP[#rol] else RVOP[#ror], d.rd, x, r, 0))
+    }
+}
+
+// --- 3. Barrier Scan, B/J Displacement Remapping, & Public Entrypoints ---
+
+local build_barriers(words: [int], reloc_offs: [int]) -> ([RvV11Inst], [int], [int], bool) {
+    n = words.len;
+    st = loop i {
+        initial .ds: [RvV11Inst] = [];
+        initial .btgt = fill_z(n);
+        initial .rbar = fill_z(n);
+        initial .bad = false;
+        while i < n;
+        d = rv64_v11_dec_word(gi(words, i, 0));
+        ds*.push(d);
+        cj = is_br(d.op) || d.op == RVOP[#jal];
+        if cj && d.imm mod 4 != 0 {
+            bad' = true;
+        };
+        ti = i + d.imm div 4;
+        btgt' = if cj && d.imm mod 4 == 0 && ti >= 0 && ti < n then si(btgt, ti, 1) else btgt;
+        rbar' = if d.op == RVOP[#auipc] {
+            r1 = si(rbar, i, 1);
+            if i + 1 < n then si(r1, i + 1, 1) else r1
+        } else { rbar };
+    };
+    rb2 = loop k {
+        initial .rb = st.rbar;
+        while k < reloc_offs.len;
+        ri = gi(reloc_offs, k, -1) div 4;
+        rb' = if ri >= 0 && ri < n then si(rb, ri, 1) else rb;
+    }.rb;
+    (st.ds, st.btgt, rb2, st.bad)
+}
+
+local remap_bj(out: [int], src: [int], o2n: [int], old_n: int) -> ([int], int, bool) = if out.len == old_n {
+    (out, 0, true)
+} else {
+    st = loop k {
+        initial .res: [int] = [];
+        initial .cnt = 0;
+        initial .ok = true;
+        while k < out.len && ok;
+        w = gi(out, k, 0);
+        d = rv64_v11_dec_word(w);
+        if is_br(d.op) || d.op == RVOP[#jal] {
+            ot = gi(src, k, k) + d.imm div 4;
+            nt = if ot < 0 then ot else if ot <= old_n then gi(o2n, ot, out.len) else ot + (out.len - old_n);
+            nd = (nt - k) * 4;
+            rw = rv64_v11_enc_word(d.op, d.rd, d.rs1, d.rs2, nd);
+            ok' = rw >= 0;
+            if rw >= 0 {
+                res*.push(rw);
+                cnt' = cnt + (if nd != d.imm then 1 else 0);
+            };
+        } else {
+            res*.push(w);
+        };
+    };
+    (st.res, st.cnt, st.ok)
+};
+
+local map_off(o2n: [int], old_b: int, nlen: int) -> int {
+    oi = old_b div 4;
+    (if oi >= 0 && oi < o2n.len then gi(o2n, oi, nlen) else oi) * 4
+}
+
+local free_at(rb: [int], bt: [int], k: int) -> bool = gi(rb, k, 0) == 0 && gi(bt, k, 0) == 0;
+
+local run_opt_core(words: [int], reloc_offs: [int], feat_mask: int) -> ([int], [int], Rv64V11OptStats, bool) {
+    n = words.len;
+    zba = tier_has_features(feat_mask, feat_zba());
+    zbb = tier_has_features(feat_mask, feat_zbb());
+    (ds, btgt, rbar, bad) = build_barriers(words, reloc_offs);
+    if bad || !zba && !zbb { (words, fill_z(0), rv64_v11_opt_stats_zero(false), false) } else {
+        st = loop {
+            initial i = 0;
+            initial .out: [int] = [];
+            initial .src: [int] = [];
+            initial .o2n = fill_z(n + 1);
+            initial .s = rv64_v11_opt_stats_zero(false);
+            while i < n;
+            r0 = gi(rbar, i, 0) == 0;
+            c2 = r0 && i + 1 < n && free_at(rbar, btgt, i + 1);
+            c3 = c2 && i + 2 < n && free_at(rbar, btgt, i + 2);
+            c4 = c3 && i + 3 < n && free_at(rbar, btgt, i + 3);
+            m4 = if c4 then try_quad_rot(ds, i, zbb) else no_m();
+            m3 = if m4.tag == 0 && c3 then try_triple(ds, i, zbb) else m4;
+            m = if m3.tag == 0 && c2 then try_pair(ds, i, zba, zbb) else m3;
+            o2n' = loop k {
+                initial .mm = o2n;
+                while k < m.span;
+                mm' = si(mm, i + k, out.len);
+            }.mm;
+            out*.push(if m.tag != 0 then m.word else gi(words, i, 0));
+            src*.push(i);
+            s' = s with {
+                zba_fused = s.zba_fused + (if m.tag == V11_T[#zba] then 1 else 0),
+                zbb_andn_orn_fused = s.zbb_andn_orn_fused + (if m.tag == V11_T[#andn] then 1 else 0),
+                zbb_min_max_fused = s.zbb_min_max_fused + (if m.tag == V11_T[#mm] then 1 else 0),
+                zbb_rot_fused = s.zbb_rot_fused + (if m.tag == V11_T[#rot] then 1 else 0),
+            };
+            i' = i + m.span;
+        };
+        o2n_f = si(st.o2n, n, st.out.len);
+        (remapped, br_cnt, ok) = remap_bj(st.out, st.src, o2n_f, n);
+        if !ok { (words, fill_z(0), rv64_v11_opt_stats_zero(false), false) } else {
+            stats = st.s with { branches_remapped = br_cnt, saved_words = n - remapped.len };
+            (remapped, o2n_f, stats, remapped.len != n)
+        }
+    }
+}
+
+/// Optimizes a 32-bit RV64GC + Zba + Zbb instruction word stream; skips `@cryptosafe` verbatim.
+rv64_v11_zba_zbb_opt_words(
+    words: [int],
+    reloc_offs: [int],
+    feat_mask: int,
+    cryptosafe: bool,
+) -> Rv64V11OptResult = if cryptosafe {
+    Rv64V11OptResult(words:, reloc_offs:, stats: rv64_v11_opt_stats_zero(true))
+} else {
+    (nw, o2n, st0, chg) = run_opt_core(words, reloc_offs, feat_mask);
+    if !chg { Rv64V11OptResult(words:, reloc_offs:, stats: st0) } else {
+        rm = loop k {
+            initial .out: [int] = [];
+            initial .cnt = 0;
+            while k < reloc_offs.len;
+            old_b = gi(reloc_offs, k, 0);
+            nb = map_off(o2n, old_b, nw.len);
+            out*.push(nb);
+            if nb != old_b {
+                cnt' = cnt + 1;
+            };
+        };
+        Rv64V11OptResult(words: nw, reloc_offs: rm.out, stats: st0 with { relocs_remapped = rm.cnt })
+    }
+};
+
+/// Optimizes a compiled [Rv64UnitImage], remapping every [Rv64Reloc] `offset` and `auipc_off`.
+rv64_v11_zba_zbb_opt_unit(
+    unit: Rv64UnitImage,
+    feat_mask: int,
+    cryptosafe: bool,
+) -> Rv64V11UnitResult = if cryptosafe || unit.code.len mod 4 != 0 {
+    Rv64V11UnitResult(unit:, stats: rv64_v11_opt_stats_zero(cryptosafe))
+} else {
+    ws = rv64_v11_bytes_to_words(unit.code);
+    roffs = loop k {
+        initial .o: [int] = [];
+        while k < unit.relocs.len;
+        o*.push(unit.relocs[k].offset);
+    }.o;
+    (nw, o2n, st0, chg) = run_opt_core(ws, roffs, feat_mask);
+    if !chg { Rv64V11UnitResult(unit:, stats: st0) } else {
+        rm = loop k {
+            initial .rs: [Rv64Reloc] = [];
+            initial .cnt = 0;
+            while k < unit.relocs.len;
+            r = unit.relocs[k];
+            no = map_off(o2n, r.offset, nw.len);
+            na = if r.auipc_off >= 0 then map_off(o2n, r.auipc_off, nw.len) else r.auipc_off;
+            rs*.push(r with { offset = no, auipc_off = na });
+            if no != r.offset || na != r.auipc_off {
+                cnt' = cnt + 1;
+            };
+        };
+        nu = Rv64UnitImage(code: rv64_v11_words_to_bytes(nw), relocs: rm.rs);
+        Rv64V11UnitResult(unit: nu, stats: st0 with { relocs_remapped = rm.cnt })
+    }
+};
