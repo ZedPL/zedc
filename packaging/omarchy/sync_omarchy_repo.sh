@@ -61,14 +61,20 @@ if [ "$SYNC_SITE" -eq 1 ]; then
   git config --global user.email "release-bot@zedpl.org"
 
   ZED_SITE_TMPDIR="$(mktemp -d)"
+  trap 'exit 129' HUP
   trap 'exit 130' INT
   trap 'exit 143' TERM
   trap 'rm -rf "$ZED_SITE_TMPDIR"' EXIT
   SITE_DIR="${ZED_SITE_TMPDIR}/site"
 
   AUTH_B64="$(printf 'x-access-token:%s' "${BOT_TOKEN}" | base64 | tr -d '\r\n')"
-  GIT_AUTH_ARGS=(-c "http.https://github.com/.extraHeader=Authorization: Basic ${AUTH_B64}")
-  git "${GIT_AUTH_ARGS[@]}" clone "https://github.com/${SITE_REPO}.git" "$SITE_DIR"
+  git_with_auth() {
+    GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0="http.https://github.com/.extraHeader" \
+    GIT_CONFIG_VALUE_0="Authorization: Basic ${AUTH_B64}" \
+    git "$@"
+  }
+  git_with_auth clone "https://github.com/${SITE_REPO}.git" "$SITE_DIR"
   mkdir -p \
     "${SITE_DIR}/arch/x86_64" \
     "${SITE_DIR}/arch/aarch64" \
@@ -87,7 +93,7 @@ if [ "$SYNC_SITE" -eq 1 ]; then
     git add arch omarchy
     if ! git diff --cached --quiet; then
       git commit -m "chore(omarchy): publish zedpl-bin ${TAG_NAME} pacman repo & recipe"
-      git "${GIT_AUTH_ARGS[@]}" push origin HEAD
+      git_with_auth push origin HEAD
     fi
   )
 fi

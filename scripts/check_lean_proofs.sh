@@ -1,15 +1,23 @@
 #!/usr/bin/env bash
 # check_lean_proofs.sh — Zero-trust Lean 4 proof verification gate for ZedPL/zedc.
 # Auto-discovers (or accepts explicit) `.lean` proof files, runs a string-and-nested-comment-aware
-# forbidden-token audit, verifies `verify/lean/baseline.lock`, and checks every proof with
-# `lean --trust=0 -DwarningAsError=true` plus a `Lean.collectAxioms` kernel axiom audit.
+# forbidden-token audit (via scripts/lean_audit_common.mjs), verifies `verify/lean/baseline.lock`
+# (plus optional `lean-toolchain` / `lake-manifest.json`), and checks every proof with
+# `lean --trust=0 -DwarningAsError=true` plus a `Lean.collectAxioms` kernel axiom/opaque audit.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+AUDIT_JS="${SCRIPT_DIR}/lean_audit_common.mjs"
+
+if ! command -v node >/dev/null 2>&1; then
+  echo "ERROR: node is required for scripts/lean_audit_common.mjs" >&2
+  exit 1
+fi
 
 STRICT_AXIOMS=1
 CHECK_BASELINE_LOCK=0
+SELF_TEST=0
 BASELINE_LOCK_PATH="${REPO_ROOT}/verify/lean/baseline.lock"
 BASELINE_FILE_OVERRIDE=""
 EXPLICIT_FILES=()
@@ -25,6 +33,7 @@ Options:
                              (if no FILE.lean arguments are given, runs baseline-lock check only)
   --baseline-lock <PATH>     Override baseline lockfile path (default: verify/lean/baseline.lock)
   --baseline-file <PATH>     Override target Lean file for baseline lock check
+  --self-test                Run built-in negative & positive zero-trust verification self-tests
   -h, --help                 Show this help message
 USAGE
 }
@@ -59,6 +68,10 @@ while [ "$#" -gt 0 ]; do
       BASELINE_FILE_OVERRIDE="$2"
       shift 2
       ;;
+    --self-test)
+      SELF_TEST=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -85,346 +98,211 @@ done
 run_baseline_lock_check() {
   local lock_path="$1"
   local file_override="$2"
-  python3 - "${REPO_ROOT}" "${lock_path}" "${file_override}" <<'PY'
-import hashlib, os, re, sys
-
-repo_root, lock_path, file_override = sys.argv[1], sys.argv[2], sys.argv[3]
-
-if not os.path.isfile(lock_path):
-    print(f"ERROR: baseline lockfile not found: {lock_path}", file=sys.stderr)
-    sys.exit(1)
-
-FORBID = re.compile(
-    r'\b(sorry|sorryAx|admit|axiom|native_decide|partial|unsafe|opaque|implemented_by|run_cmd|debug\.skipKernelTC|csimp|ofReduceBool|trustCompiler)\b'
-)
-
-def strip_lean_comments_and_strings(src: str) -> str:
-    out = []
-    i, n = 0, len(src)
-    depth = 0
-    while i < n:
-        ch = src[i]
-        if depth > 0:
-            if src[i:i+2] == '/-':
-                depth += 1
-                out.append('  ')
-                i += 2
-            elif src[i:i+2] == '-/':
-                depth -= 1
-                out.append('  ')
-                i += 2
-            else:
-                out.append('\n' if ch == '\n' else ' ')
-                i += 1
-            continue
-        if src[i:i+2] == '--':
-            while i < n and src[i] != '\n':
-                out.append(' ')
-                i += 1
-            continue
-        if src[i:i+2] == '/-':
-            depth = 1
-            out.append('  ')
-            i += 2
-            continue
-        if ch == 'r' and (i == 0 or not (src[i-1].isalnum() or src[i-1] in '_.\'')):
-            j = i + 1
-            while j < n and src[j] == '#':
-                j += 1
-            if j < n and src[j] == '"':
-                hashes = j - (i + 1)
-                closing = '"' + ('#' * hashes)
-                out.append(' ' * (j - i + 1))
-                i = j + 1
-                closed = False
-                while i < n:
-                    if src.startswith(closing, i):
-                        out.append(' ' * len(closing))
-                        i += len(closing)
-                        closed = True
-                        break
-                    out.append('\n' if src[i] == '\n' else ' ')
-                    i += 1
-                if not closed:
-                    raise ValueError("unterminated raw string literal")
-                continue
-        if ch == '"':
-            out.append(' ')
-            i += 1
-            closed = False
-            while i < n:
-                c = src[i]
-                if c == '\\' and i + 1 < n:
-                    out.append(' ')
-                    out.append('\n' if src[i+1] == '\n' else ' ')
-                    i += 2
-                    continue
-                if c == '"':
-                    out.append(' ')
-                    i += 1
-                    closed = True
-                    break
-                out.append('\n' if c == '\n' else ' ')
-                i += 1
-            if not closed:
-                raise ValueError("unterminated string literal")
-            continue
-        if ch == '\'' and (i == 0 or not (src[i-1].isalnum() or src[i-1] in '_\'»')):
-            if i + 2 < n and src[i+1] == '\\':
-                j = i + 2
-                if j < n:
-                    j += 1
-                    while j < n and src[j] != '\'' and src[j] != '\n' and (j - i) <= 10:
-                        j += 1
-                    if j < n and src[j] == '\'':
-                        out.append(' ' * (j - i + 1))
-                        i = j + 1
-                        continue
-            elif i + 2 < n and src[i+1] != '\'' and src[i+1] != '\n' and src[i+2] == '\'':
-                out.append('   ')
-                i += 3
-                continue
-        if ch == '«':
-            out.append(ch)
-            i += 1
-            while i < n and src[i] != '»':
-                out.append(src[i])
-                i += 1
-            if i < n:
-                out.append('»')
-                i += 1
-            continue
-        out.append(ch)
-        i += 1
-    if depth > 0:
-        raise ValueError("unterminated block comment")
-    return ''.join(out)
-
-lock_kv = {}
-explicit_theorems = []
-with open(lock_path, encoding='utf-8') as f:
-    for lineno, raw in enumerate(f, 1):
-        line = raw.strip()
-        if not line or line.startswith('#'):
-            continue
-        if '=' not in line:
-            print(f"ERROR: malformed line {lineno} in {lock_path}: {line}", file=sys.stderr)
-            sys.exit(1)
-        k, v = [p.strip() for p in line.split('=', 1)]
-        if v.startswith('"') and v.endswith('"') and len(v) >= 2:
-            v_parsed = v[1:-1]
-        elif v.startswith('[') and v.endswith(']'):
-            v_parsed = [x.strip().strip('"') for x in v[1:-1].split(',') if x.strip()]
-        else:
-            v_parsed = v
-        if k == 'theorem':
-            explicit_theorems.append(str(v_parsed))
-        elif k == 'theorems' and isinstance(v_parsed, list):
-            explicit_theorems.extend(v_parsed)
-        else:
-            lock_kv[k] = v_parsed
-
-required_keys = [
-    'schema_version', 'file', 'theorem_count', 'axiom_guard_count',
-    'definition_count', 'theorems_sha256', 'definitions_sha256',
-    'axiom_guards_sha256', 'combined_sha256'
-]
-for rk in required_keys:
-    if rk not in lock_kv:
-        print(f"ERROR: missing required key `{rk}` in {lock_path}", file=sys.stderr)
-        sys.exit(1)
-
-target_rel = lock_kv['file']
-target_path = file_override if file_override else (
-    target_rel if os.path.isabs(target_rel) else os.path.join(repo_root, target_rel)
-)
-if not os.path.isfile(target_path):
-    print(f"ERROR: baseline target Lean file not found: {target_path}", file=sys.stderr)
-    sys.exit(1)
-
-src = open(target_path, encoding='utf-8').read()
-try:
-    stripped = strip_lean_comments_and_strings(src)
-except ValueError as e:
-    print(f"ERROR: lexer error in {target_path}: {e}", file=sys.stderr)
-    sys.exit(1)
-
-m = FORBID.search(stripped)
-if m:
-    line_no = stripped[:m.start()].count('\n') + 1
-    print(f"ERROR: forbidden token `{m.group(1)}` at {target_path}:{line_no}", file=sys.stderr)
-    sys.exit(1)
-
-def normalize_ws(s: str) -> str:
-    return ' '.join(s.split())
-
-def extract_decl_name(rest: str) -> str:
-    t = rest.strip()
-    mm = re.match(r'[A-Za-z0-9_.\']+', t)
-    return mm.group(0) if mm else ''
-
-def strip_visibility_prefix(t: str) -> str:
-    if t.startswith('private '):
-        t = t[8:]
-    elif t.startswith('protected '):
-        t = t[10:]
-    if t.startswith('noncomputable '):
-        t = t[14:]
-    return t
-
-def is_critical_def_line(body: str) -> bool:
-    return any(body.startswith(p) for p in ('def ', 'inductive ', 'structure ', 'abbrev ', 'class '))
-
-def is_top_level_boundary(t: str) -> bool:
-    b = strip_visibility_prefix(t)
-    return (
-        is_critical_def_line(b)
-        or any(b.startswith(p) for p in ('theorem ', 'lemma ', 'namespace ', 'end ', 'section ', '#print ', '#guard_msgs'))
-    )
-
-def update_namespace_stack(t: str, ns: list[str]):
-    if t.startswith('namespace '):
-        nm = extract_decl_name(t[10:])
-        return (True, ns + nm.split('.') if nm else ns)
-    if t.startswith('end '):
-        nm = extract_decl_name(t[4:])
-        parts = nm.split('.') if nm else []
-        if not nm or len(ns) < len(parts):
-            return (True, ns)
-        if ns[len(ns) - len(parts):] == parts:
-            return (True, ns[:len(ns) - len(parts)])
-        return (True, ns)
-    return (False, ns)
-
-def qualify_decl(ns: list[str], depth: int, name: str) -> str:
-    if depth <= 0:
-        return name
-    return '.'.join(ns[:depth]) + '.' + name
-
-def sha256_lines(lines: list[str]) -> str:
-    return hashlib.sha256('\n'.join(lines).encode('utf-8')).hexdigest()
-
-lines = stripped.splitlines()
-idx = 0
-theorems = {}
-defs = []
-guards = []
-ns = []
-while idx < len(lines):
-    t = lines[idx].strip()
-    is_ns, next_ns = update_namespace_stack(t, ns)
-    if is_ns:
-        ns = next_ns
-        idx += 1
-        continue
-    if t.startswith('#print axioms '):
-        nm = extract_decl_name(t[14:])
-        if nm:
-            guards.append((list(ns), nm))
-        idx += 1
-        continue
-    body = strip_visibility_prefix(t)
-    thm_rest = None
-    if body.startswith('theorem '):
-        thm_rest = body[8:]
-    elif body.startswith('lemma '):
-        thm_rest = body[6:]
-    if thm_rest is not None:
-        nm = extract_decl_name(thm_rest)
-        if nm:
-            parts = [body]
-            j = idx + 1
-            has_eq = ':=' in body
-            while not has_eq and j < len(lines):
-                nt = lines[j].strip()
-                if nt.startswith('| ') or nt == '|' or is_top_level_boundary(nt):
-                    break
-                parts.append(nt)
-                if ':=' in nt:
-                    has_eq = True
-                j += 1
-            sig = ' '.join(parts)
-            hdr = normalize_ws(sig.split(':=')[0])
-            q = qualify_decl(ns, len(ns), nm)
-            theorems[q] = hdr
-            idx = j
-            continue
-        idx += 1
-        continue
-    if is_critical_def_line(body):
-        parts = [body]
-        j = idx + 1
-        while j < len(lines) and not is_top_level_boundary(lines[j].strip()):
-            nt = lines[j].strip()
-            if nt:
-                parts.append(nt)
-            j += 1
-        defs.append(normalize_ws(' '.join(parts)))
-        idx = j
-        continue
-    idx += 1
-
-unmatched_guards = []
-resolved_guards = []
-for g_ns, g_nm in guards:
-    found = None
-    for depth in range(len(g_ns), -1, -1):
-        cand = qualify_decl(g_ns, depth, g_nm)
-        if cand in theorems:
-            found = cand
-            break
-    if found is None:
-        unmatched_guards.append(g_nm)
-    else:
-        resolved_guards.append(found)
-
-if unmatched_guards:
-    print(f"ERROR: `#print axioms` target(s) missing from {target_path}: {', '.join(unmatched_guards[:10])}", file=sys.stderr)
-    sys.exit(1)
-
-missing_explicit = [name for name in explicit_theorems if name not in theorems]
-if missing_explicit:
-    print(f"ERROR: baseline.lock theorem(s) missing from {target_path}: {', '.join(missing_explicit[:10])}", file=sys.stderr)
-    sys.exit(1)
-
-sorted_tkeys = sorted(theorems.keys())
-thm_vals = [theorems[k] for k in sorted_tkeys]
-sorted_defs = sorted(defs)
-sorted_guards = sorted(set(resolved_guards))
-t_sha = sha256_lines(thm_vals)
-d_sha = sha256_lines(sorted_defs)
-a_sha = sha256_lines(sorted_guards)
-comb_src = f"v1\ntheorems={len(sorted_tkeys)}\naxioms={len(sorted_guards)}\ndefs={len(sorted_defs)}\n{t_sha}\n{d_sha}\n{a_sha}\n"
-c_sha = hashlib.sha256(comb_src.encode('utf-8')).hexdigest()
-
-actual = {
-    'schema_version': '1',
-    'theorem_count': str(len(sorted_tkeys)),
-    'axiom_guard_count': str(len(sorted_guards)),
-    'definition_count': str(len(sorted_defs)),
-    'theorems_sha256': t_sha,
-    'definitions_sha256': d_sha,
-    'axiom_guards_sha256': a_sha,
-    'combined_sha256': c_sha,
+  node "${AUDIT_JS}" check-baseline-lock "${REPO_ROOT}" "${lock_path}" "${file_override}"
 }
 
-mismatches = []
-for k, val in actual.items():
-    if str(lock_kv.get(k)) != val:
-        mismatches.append(f"{k}: expected {lock_kv.get(k)}, got {val}")
-
-if mismatches:
-    print(f"ERROR: baseline lock mismatch against {lock_path}:", file=sys.stderr)
-    for mm in mismatches:
-        print(f"  - {mm}", file=sys.stderr)
-    sys.exit(1)
-
-print(
-    f"==> Baseline lock PASS ({lock_path}: {len(sorted_tkeys)} theorems, "
-    f"{len(sorted_guards)} axiom guards, {len(sorted_defs)} defs, combined={c_sha[:16]}...)."
-)
-PY
+SELF_TEST_TMPDIR=""
+cleanup_self_test() {
+  if [ -n "${SELF_TEST_TMPDIR:-}" ] && [ -d "${SELF_TEST_TMPDIR}" ]; then
+    rm -rf -- "${SELF_TEST_TMPDIR}"
+    SELF_TEST_TMPDIR=""
+  fi
 }
+
+run_self_test() {
+  local checker="${SCRIPT_DIR}/check_lean_proofs.sh"
+  SELF_TEST_TMPDIR="$(mktemp -d /tmp/zed_lean_selftest_XXXXXX)"
+  local tmp_dir="${SELF_TEST_TMPDIR}"
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap cleanup_self_test EXIT
+
+  local pass=0 fail=0
+
+  assert_reject() {
+    local name="$1"
+    local file="$2"
+    shift 2
+    local out
+    if out="$(bash "${checker}" "$@" "${file}" 2>&1)"; then
+      echo "FAIL [${name}]: expected non-zero exit, got rc=0" >&2
+      echo "${out}" >&2
+      fail=$((fail + 1))
+    else
+      echo "PASS [${name}]: rejected as expected"
+      pass=$((pass + 1))
+    fi
+  }
+
+  assert_pass() {
+    local name="$1"
+    shift
+    local out
+    if out="$(bash "${checker}" "$@" 2>&1)"; then
+      echo "PASS [${name}]: passed as expected"
+      pass=$((pass + 1))
+    else
+      echo "FAIL [${name}]: expected rc=0, got non-zero" >&2
+      echo "${out}" >&2
+      fail=$((fail + 1))
+    fi
+  }
+
+  # 1. Direct custom axiom (`axiom bad : False`) MUST be rejected
+  cat > "${tmp_dir}/direct_axiom.lean" <<'EOF'
+axiom bad : False
+theorem bad_false : 1 = 2 := bad.elim
+EOF
+  assert_reject "L2 direct custom axiom bad : False" "${tmp_dir}/direct_axiom.lean"
+
+  # 2. L2 string-literal comment-opener bypass MUST be rejected
+  cat > "${tmp_dir}/string_comment_bypass.lean" <<'EOF'
+def opener : String := "/-"
+axiom shortcut : False
+theorem one_is_two : 1 = 2 := shortcut.elim
+EOF
+  assert_reject "L2 string-literal /- bypass" "${tmp_dir}/string_comment_bypass.lean"
+
+  # 3. L2 escaped quote inside string literal followed by axiom MUST be rejected
+  cat > "${tmp_dir}/escaped_quote_bypass.lean" <<'EOF'
+def opener : String := "escaped \" /-"
+axiom shortcut2 : False
+theorem bad2 : False := shortcut2
+EOF
+  assert_reject "L2 escaped-quote string /- bypass" "${tmp_dir}/escaped_quote_bypass.lean"
+
+  # 4. L2 forbidden tokens (all disallowed soundness escapes)
+  for tok_case in \
+    "sorry:theorem bad_sorry : 1 = 2 := by sorry" \
+    "sorryAx:theorem bad_sorryax : 1 = 2 := sorryAx (1 = 2) false" \
+    "csimp:def f (x : Nat) : Nat := x\n@[csimp] theorem f_csimp : @f = @f := rfl" \
+    "debug.skipKernelTC:set_option debug.skipKernelTC true\ntheorem ok_triv : 1 = 1 := rfl" \
+    "run_cmd:run_cmd pure ()" \
+    "native_decide:theorem bad_nd : 1 = 1 := by native_decide" \
+    "partial:partial def loop_inf (n : Nat) : Nat := loop_inf n" \
+    "unsafe:unsafe def bad_u : Nat := 0" \
+    "opaque:opaque bad_o : Nat := 0" \
+    "implemented_by:def impl_x : Nat := 0\n@[implemented_by impl_x] def orig_x : Nat := 0" \
+    "admit:theorem bad_admit : 1 = 2 := by admit"
+  do
+    local tok="${tok_case%%:*}"
+    local body="${tok_case#*:}"
+    printf '%b\n' "${body}" > "${tmp_dir}/forbid_${tok}.lean"
+    assert_reject "L2 forbidden ${tok}" "${tmp_dir}/forbid_${tok}.lean"
+  done
+
+  # 5. L2 programmatic axiom injection via run_elab (bypasses text scan, caught by Lean.collectAxioms)
+  cat > "${tmp_dir}/run_elab_axiom.lean" <<'EOF'
+import Lean
+run_elab do
+  let decl := Lean.Declaration.axiomDecl {
+    name := `secret_ax,
+    levelParams := [],
+    type := Lean.mkConst ``False,
+    isUnsafe := false
+  }
+  Lean.addDecl decl
+theorem bad_elab : 1 = 2 := secret_ax.elim
+EOF
+  assert_reject "L2 run_elab programmatic axiom injection" "${tmp_dir}/run_elab_axiom.lean" --strict-axioms
+
+  # 6. L2 #exit interrupt before audit footer MUST be rejected
+  cat > "${tmp_dir}/hash_exit_bypass.lean" <<'EOF'
+theorem ok_before_exit : 1 = 1 := rfl
+#exit
+EOF
+  assert_reject "L2 #exit early termination" "${tmp_dir}/hash_exit_bypass.lean" --strict-axioms
+
+  # 7. L2 unterminated block comment MUST fail closed
+  cat > "${tmp_dir}/unterminated_comment.lean" <<'EOF'
+/- unterminated block comment
+theorem never_closed : 1 = 1 := rfl
+EOF
+  assert_reject "L2 unterminated block comment" "${tmp_dir}/unterminated_comment.lean"
+
+  # 8. Positive: benign string literal containing "/-" with valid theorem MUST PASS
+  cat > "${tmp_dir}/benign_string_opener.lean" <<'EOF'
+def opener : String := "/-"
+theorem valid_after_str : 1 + 1 = 2 := rfl
+EOF
+  assert_pass "L2 benign string /- with valid theorem (--strict-axioms)" \
+    --strict-axioms "${tmp_dir}/benign_string_opener.lean"
+
+  # 9. Positive: clean real proof file MUST PASS (--strict-axioms with Lean.collectAxioms)
+  assert_pass "L2 clean valid proof Arm64LoadStoreAliasSound.lean (--strict-axioms)" \
+    --strict-axioms "${REPO_ROOT}/verify/lean/Arm64LoadStoreAliasSound.lean"
+
+  # 10. L3 baseline.lock check PASS on real verify/lean/baseline.lock (ZedVerify.lean)
+  assert_pass "L3 --check-baseline-lock on verify/lean/baseline.lock" \
+    --check-baseline-lock
+
+  # 11. L3 tampered baseline.lock (wrong theorem_count) MUST be rejected
+  sed 's/^theorem_count = .*/theorem_count = 99999/' "${REPO_ROOT}/verify/lean/baseline.lock" \
+    > "${tmp_dir}/tampered_baseline.lock"
+  local out
+  if out="$(bash "${checker}" --check-baseline-lock --baseline-lock "${tmp_dir}/tampered_baseline.lock" 2>&1)"; then
+    echo "FAIL [L3 tampered baseline.lock]: expected non-zero exit, got rc=0" >&2
+    echo "${out}" >&2
+    fail=$((fail + 1))
+  else
+    echo "PASS [L3 tampered baseline.lock]: rejected as expected"
+    pass=$((pass + 1))
+  fi
+
+  # 12. L3 tampered baseline.lock with nonexistent explicit theorem MUST be rejected
+  cp "${REPO_ROOT}/verify/lean/baseline.lock" "${tmp_dir}/missing_thm_baseline.lock"
+  echo 'theorem = "ZedVerify.nonexistent_phantom_theorem_xyz"' >> "${tmp_dir}/missing_thm_baseline.lock"
+  if out="$(bash "${checker}" --check-baseline-lock --baseline-lock "${tmp_dir}/missing_thm_baseline.lock" 2>&1)"; then
+    echo "FAIL [L3 missing explicit theorem in baseline.lock]: expected non-zero exit, got rc=0" >&2
+    echo "${out}" >&2
+    fail=$((fail + 1))
+  else
+    echo "PASS [L3 missing explicit theorem in baseline.lock]: rejected as expected"
+    pass=$((pass + 1))
+  fi
+
+  # 13. L3 lean-toolchain & lake-manifest.json lock check (matching passes, mismatched/unpinned fails closed)
+  mkdir -p "${tmp_dir}/fake_repo_ok/verify/lean" "${tmp_dir}/fake_repo_bad_tc/verify/lean" "${tmp_dir}/fake_repo_bad_manifest/verify/lean"
+  printf 'leanprover/lean4:v4.36.0\n' > "${tmp_dir}/fake_repo_ok/verify/lean/lean-toolchain"
+  printf '{"packages":[{"name":"std","rev":"0123456789abcdef"}]}\n' > "${tmp_dir}/fake_repo_ok/verify/lean/lake-manifest.json"
+  if out="$(node "${AUDIT_JS}" check-toolchain "${tmp_dir}/fake_repo_ok" "Lean (version 4.36.0, x86_64-unknown-linux-gnu)" 2>&1)"; then
+    echo "PASS [L3 matching lean-toolchain + pinned lake-manifest.json]: passed as expected"
+    pass=$((pass + 1))
+  else
+    echo "FAIL [L3 matching lean-toolchain + pinned lake-manifest.json]: expected rc=0" >&2
+    echo "${out}" >&2
+    fail=$((fail + 1))
+  fi
+
+  printf 'leanprover/lean4:v4.99.0\n' > "${tmp_dir}/fake_repo_bad_tc/verify/lean/lean-toolchain"
+  if out="$(node "${AUDIT_JS}" check-toolchain "${tmp_dir}/fake_repo_bad_tc" "Lean (version 4.36.0, x86_64-unknown-linux-gnu)" 2>&1)"; then
+    echo "FAIL [L3 mismatched lean-toolchain]: expected non-zero exit, got rc=0" >&2
+    echo "${out}" >&2
+    fail=$((fail + 1))
+  else
+    echo "PASS [L3 mismatched lean-toolchain]: rejected as expected"
+    pass=$((pass + 1))
+  fi
+
+  printf '{"packages":[{"name":"unpinned_pkg"}]}\n' > "${tmp_dir}/fake_repo_bad_manifest/verify/lean/lake-manifest.json"
+  if out="$(node "${AUDIT_JS}" check-toolchain "${tmp_dir}/fake_repo_bad_manifest" "Lean (version 4.36.0, x86_64-unknown-linux-gnu)" 2>&1)"; then
+    echo "FAIL [L3 unpinned lake-manifest.json]: expected non-zero exit, got rc=0" >&2
+    echo "${out}" >&2
+    fail=$((fail + 1))
+  else
+    echo "PASS [L3 unpinned lake-manifest.json]: rejected as expected"
+    pass=$((pass + 1))
+  fi
+
+  echo "==> Self-test summary: PASS=${pass}, FAIL=${fail}"
+  [ "${fail}" -eq 0 ]
+}
+
+if [ "${SELF_TEST}" -eq 1 ]; then
+  run_self_test
+  exit $?
+fi
 
 # If --check-baseline-lock was requested with no explicit files, run only the baseline lock check.
 if [ "${CHECK_BASELINE_LOCK}" -eq 1 ] && [ "${#EXPLICIT_FILES[@]}" -eq 0 ]; then
@@ -441,7 +319,19 @@ if ! command -v lean >/dev/null 2>&1; then
   fi
 fi
 
-echo "==> Lean toolchain: $(lean --version)"
+if [ -z "${ELAN_HOME:-}" ]; then
+  _lean_bin="$(command -v lean || true)"
+  if [ -n "${_lean_bin}" ]; then
+    _elan_candidate="$(cd "$(dirname "${_lean_bin}")/.." 2>/dev/null && pwd || true)"
+    if [ -d "${_elan_candidate}/toolchains" ] && [ ! -d "${HOME}/.elan/toolchains" ]; then
+      export ELAN_HOME="${_elan_candidate}"
+    fi
+  fi
+fi
+
+LEAN_VERSION_STR="$(lean --version)"
+echo "==> Lean toolchain: ${LEAN_VERSION_STR}"
+node "${AUDIT_JS}" check-toolchain "${REPO_ROOT}" "${LEAN_VERSION_STR}"
 
 if [ "${#EXPLICIT_FILES[@]}" -gt 0 ]; then
   PROOF_FILES=("${EXPLICIT_FILES[@]}")
@@ -460,154 +350,8 @@ fi
 
 echo "==> Checking ${#PROOF_FILES[@]} Lean 4 proof file(s) (strict_axioms=${STRICT_AXIOMS})."
 
-# Fail-closed zero-trust token scan with a proper string-and-nested-comment-aware Lean lexer.
-python3 - "${PROOF_FILES[@]}" <<'PY'
-import os, re, sys
-
-FORBID = re.compile(
-    r'\b(sorry|sorryAx|admit|axiom|native_decide|partial|unsafe|opaque|implemented_by|run_cmd|debug\.skipKernelTC|csimp|ofReduceBool|trustCompiler)\b'
-)
-
-def strip_lean_comments_and_strings(src: str) -> str:
-    out = []
-    i, n = 0, len(src)
-    depth = 0
-    while i < n:
-        ch = src[i]
-        if depth > 0:
-            if src[i:i+2] == '/-':
-                depth += 1
-                out.append('  ')
-                i += 2
-            elif src[i:i+2] == '-/':
-                depth -= 1
-                out.append('  ')
-                i += 2
-            else:
-                out.append('\n' if ch == '\n' else ' ')
-                i += 1
-            continue
-
-        # Line comment: -- ... \n
-        if src[i:i+2] == '--':
-            while i < n and src[i] != '\n':
-                out.append(' ')
-                i += 1
-            continue
-
-        # Block comment: /- ... -/ (nestable)
-        if src[i:i+2] == '/-':
-            depth = 1
-            out.append('  ')
-            i += 2
-            continue
-
-        # Raw string literal: r#*"..."#*
-        if ch == 'r' and (i == 0 or not (src[i-1].isalnum() or src[i-1] in '_.\'')):
-            j = i + 1
-            while j < n and src[j] == '#':
-                j += 1
-            if j < n and src[j] == '"':
-                hashes = j - (i + 1)
-                closing = '"' + ('#' * hashes)
-                out.append(' ' * (j - i + 1))
-                i = j + 1
-                closed = False
-                while i < n:
-                    if src.startswith(closing, i):
-                        out.append(' ' * len(closing))
-                        i += len(closing)
-                        closed = True
-                        break
-                    out.append('\n' if src[i] == '\n' else ' ')
-                    i += 1
-                if not closed:
-                    raise ValueError("unterminated raw string literal")
-                continue
-
-        # String literal: "..." with \" and \\ escapes
-        if ch == '"':
-            out.append(' ')
-            i += 1
-            closed = False
-            while i < n:
-                c = src[i]
-                if c == '\\' and i + 1 < n:
-                    out.append(' ')
-                    out.append('\n' if src[i+1] == '\n' else ' ')
-                    i += 2
-                    continue
-                if c == '"':
-                    out.append(' ')
-                    i += 1
-                    closed = True
-                    break
-                out.append('\n' if c == '\n' else ' ')
-                i += 1
-            if not closed:
-                raise ValueError("unterminated string literal")
-            continue
-
-        # Character literal: '...' (distinguished from identifier prime suffix x')
-        if ch == '\'' and (i == 0 or not (src[i-1].isalnum() or src[i-1] in '_\'»')):
-            if i + 2 < n and src[i+1] == '\\':
-                j = i + 2
-                if j < n:
-                    j += 1
-                    while j < n and src[j] != '\'' and src[j] != '\n' and (j - i) <= 10:
-                        j += 1
-                    if j < n and src[j] == '\'':
-                        out.append(' ' * (j - i + 1))
-                        i = j + 1
-                        continue
-            elif i + 2 < n and src[i+1] != '\'' and src[i+1] != '\n' and src[i+2] == '\'':
-                out.append('   ')
-                i += 3
-                continue
-
-        # Escaped identifier: «...»
-        if ch == '«':
-            out.append(ch)
-            i += 1
-            while i < n and src[i] != '»':
-                out.append(src[i])
-                i += 1
-            if i < n:
-                out.append('»')
-                i += 1
-            continue
-
-        out.append(ch)
-        i += 1
-
-    if depth > 0:
-        raise ValueError("unterminated block comment")
-    return ''.join(out)
-
-bad = []
-for p in sys.argv[1:]:
-    if not os.path.isfile(p):
-        bad.append((p, "<missing file>", 0))
-        continue
-    raw = open(p, encoding='utf-8').read()
-    try:
-        clean = strip_lean_comments_and_strings(raw)
-    except ValueError as e:
-        bad.append((p, f"<lex error: {e}>", 0))
-        continue
-    m = FORBID.search(clean)
-    if m:
-        line_no = clean[:m.start()].count('\n') + 1
-        bad.append((p, m.group(1), line_no))
-
-if bad:
-    for p, tok, line_no in bad:
-        loc = f"{p}:{line_no}" if line_no else p
-        print(f"ERROR: forbidden zero-trust token `{tok}` in {loc}", file=sys.stderr)
-    sys.exit(1)
-
-print(f"==> Zero-trust token audit PASS across all {len(sys.argv) - 1} file(s).")
-PY
+# Fail-closed zero-trust token scan with shared string-and-nested-comment-aware Lean lexer.
+node "${AUDIT_JS}" token-audit "${PROOF_FILES[@]}"
 
 JOBS="${LEAN_JOBS:-$(nproc 2>/dev/null || echo 4)}"
 if [ "${JOBS}" -gt 16 ]; then
@@ -621,7 +365,7 @@ export STRICT_AXIOMS
 check_one() {
   local proof="$1"
   if [ "${STRICT_AXIOMS}" -eq 1 ]; then
-    local tmp_lean
+    local tmp_lean out rc=0
     tmp_lean="$(mktemp /tmp/zed_lean_audit_XXXXXX.lean)"
     {
       echo "import Lean.Elab.Command"
@@ -639,6 +383,8 @@ section __ZedAxiomAudit
     match cinfo with
     | _root_.Lean.ConstantInfo.axiomInfo _ =>
       bad := s!"disallowed axiom declaration {declName}" :: bad
+    | _root_.Lean.ConstantInfo.opaqueInfo _ =>
+      bad := s!"disallowed opaque declaration {declName}" :: bad
     | _root_.Lean.ConstantInfo.thmInfo _ =>
       let axioms ← _root_.Lean.collectAxioms declName
       checked := checked + 1
@@ -652,8 +398,14 @@ section __ZedAxiomAudit
 end __ZedAxiomAudit
 LEAN_AUDIT_EOF
     } > "${tmp_lean}"
-    local rc=0
-    if ! lean --trust=0 -DwarningAsError=true "${tmp_lean}"; then
+    if out="$(lean --trust=0 -DwarningAsError=true "${tmp_lean}" 2>&1)"; then
+      printf '%s\n' "${out}"
+      if ! printf '%s\n' "${out}" | grep -Fq "AXIOM_AUDIT_OK checked="; then
+        echo "FAIL: ${proof} (missing AXIOM_AUDIT_OK marker — audit section was bypassed)" >&2
+        rc=1
+      fi
+    else
+      printf '%s\n' "${out}" >&2
       echo "FAIL: ${proof}" >&2
       rc=1
     fi

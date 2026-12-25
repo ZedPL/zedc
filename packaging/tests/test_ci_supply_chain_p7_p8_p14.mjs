@@ -342,6 +342,14 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
   const installMd = await fsp.readFile(path.join(repoRoot, "INSTALL.md"), "utf8");
   assert.ok(installMd.includes("gh attestation verify"), "P12: INSTALL.md must document gh attestation verify");
   assert.ok(installMd.includes("sha256sum -c"), "P12: INSTALL.md must document sha256sum verification");
+  assert.ok(
+    !/In addition to checking\s+SHA-256 digests,\s*(?:\n\s*```|$)/.test(installMd),
+    "P12: INSTALL.md attestation intro sentence must not be truncated before the code block",
+  );
+  assert.ok(
+    /In addition to checking[\s\S]*?SHA-256 digests,[\s\S]*?gh attestation verify[\s\S]*?:/m.test(installMd),
+    "P12: INSTALL.md attestation intro sentence must be complete",
+  );
   const releaseRaw = rawWorkflows.get("release.yml");
   assert.ok(releaseRaw.includes("gh attestation verify"), "P12: release.yml release notes must include gh attestation verify guidance");
   assert.ok(releaseRaw.includes("sha256sum -c"), "P12: release.yml release notes must include sha256sum verification guidance");
@@ -467,6 +475,8 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
 {
   const bashScripts = [
     "scripts/build_pure_zed_release.sh",
+    "scripts/sync_release_docs_pr.sh",
+    "scripts/update_docs_site_release.sh",
     "packaging/scripts/install_pinned_tool.sh",
     "packaging/npm/pack_and_smoke_test_npm.sh",
     "packaging/npm/publish_npm_tarballs.sh",
@@ -658,9 +668,12 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
   );
 
   // 6c. Signal traps: ZERO `trap ... EXIT INT TERM` in build_pure_zed_release.sh,
-  //     packaging/install.sh, docs/site/install.sh, and sync_omarchy_repo.sh!
+  //     packaging/install.sh, docs/site/install.sh, sync_omarchy_repo.sh,
+  //     update_docs_site_release.sh, and sync_release_docs_pr.sh!
   for (const rel of [
     "scripts/build_pure_zed_release.sh",
+    "scripts/update_docs_site_release.sh",
+    "scripts/sync_release_docs_pr.sh",
     "packaging/install.sh",
     "docs/site/install.sh",
     "packaging/omarchy/sync_omarchy_repo.sh",
@@ -673,6 +686,17 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
     assert.ok(
       txt.includes("trap 'exit 130' INT") && txt.includes("trap 'exit 143' TERM"),
       `P16: ${rel} must trap INT -> exit 130 and TERM -> exit 143`,
+    );
+  }
+  for (const rel of [
+    "scripts/update_docs_site_release.sh",
+    "scripts/sync_release_docs_pr.sh",
+    "packaging/omarchy/sync_omarchy_repo.sh",
+  ]) {
+    const txt = await fsp.readFile(path.join(repoRoot, rel), "utf8");
+    assert.ok(
+      txt.includes("trap 'exit 129' HUP"),
+      `P16: ${rel} must trap HUP -> exit 129`,
     );
   }
 
@@ -832,7 +856,7 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
       "P16: ci.yml must run check-version-sync",
     );
 
-    // P16.5: sync_omarchy_repo.sh must pass BOT_TOKEN via http.extraHeader, never in clone URL or .git/config
+    // P16.5: sync_omarchy_repo.sh must pass BOT_TOKEN via GIT_CONFIG_COUNT env vars (never in URL, argv, or .git/config)
     const omarchySyncPath = path.join(repoRoot, "packaging/omarchy/sync_omarchy_repo.sh");
     const omarchySyncSrc = await fsp.readFile(omarchySyncPath, "utf8");
     assert.ok(
@@ -840,13 +864,20 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
       "P16: sync_omarchy_repo.sh must not embed BOT_TOKEN in git clone URL",
     );
     assert.ok(
-      omarchySyncSrc.includes("extraHeader") && omarchySyncSrc.includes("Authorization: Basic"),
-      "P16: sync_omarchy_repo.sh must pass Authorization: Basic via git http.extraHeader",
+      omarchySyncSrc.includes("GIT_CONFIG_COUNT=1")
+        && omarchySyncSrc.includes('GIT_CONFIG_KEY_0="http.https://github.com/.extraHeader"')
+        && omarchySyncSrc.includes("Authorization: Basic"),
+      "P16: sync_omarchy_repo.sh must pass Authorization: Basic via GIT_CONFIG_COUNT env vars",
+    );
+    assert.ok(
+      !omarchySyncSrc.includes("-c \"http.https://github.com/.extraHeader"),
+      "P16: sync_omarchy_repo.sh must not pass auth header via git -c argv",
     );
 
     const mockBin = path.join(tmpDir, "mock_git_bin");
     await fsp.mkdir(mockBin, { recursive: true });
     const gitLog = path.join(tmpDir, "git_calls.log");
+    const gitEnvLog = path.join(tmpDir, "git_env.log");
     const gitConfigSnap = path.join(tmpDir, "git_config_snap.txt");
     await fsp.writeFile(
       path.join(mockBin, "git"),
@@ -854,6 +885,7 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
         "#!/usr/bin/env bash",
         "set -euo pipefail",
         `printf '%s\\n' "$*" >> "${gitLog}"`,
+        `printf 'CMD=%s CNT=%s KEY=%s VAL=%s\\n' "$1" "\${GIT_CONFIG_COUNT:-}" "\${GIT_CONFIG_KEY_0:-}" "\${GIT_CONFIG_VALUE_0:-}" >> "${gitEnvLog}"`,
         'args=("$@")',
         'for ((i=0; i<${#args[@]}; i++)); do',
         '  if [ "${args[$i]}" = "clone" ]; then',
@@ -900,18 +932,123 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
     );
     assert.equal(rSyncSite.status, 0, `P16: sync_omarchy_repo.sh --sync-site failed: ${rSyncSite.stderr}`);
     const calls = await fsp.readFile(gitLog, "utf8");
+    const envLines = (await fsp.readFile(gitEnvLog, "utf8")).split("\n");
     const cloneLine = calls.split("\n").find((l) => l.includes("clone"));
     const pushLine = calls.split("\n").find((l) => l.includes("push"));
-    assert.ok(cloneLine && cloneLine.includes(`Authorization: Basic ${expectedB64}`), `P16: clone must pass extraHeader auth: ${cloneLine}`);
-    assert.ok(pushLine && pushLine.includes(`Authorization: Basic ${expectedB64}`), `P16: push must pass extraHeader auth: ${pushLine}`);
-    assert.ok(!cloneLine.includes(secretTok), `P16: clone URL must not contain raw token: ${cloneLine}`);
+    assert.ok(cloneLine && !cloneLine.includes(secretTok) && !cloneLine.includes(expectedB64), `P16: clone argv must never expose token or auth header: ${cloneLine}`);
+    assert.ok(pushLine && !pushLine.includes(secretTok) && !pushLine.includes(expectedB64), `P16: push argv must never expose token or auth header: ${pushLine}`);
+    const cloneEnv = envLines.find((l) => l.startsWith("CMD=clone "));
+    const pushEnv = envLines.find((l) => l.startsWith("CMD=push "));
+    assert.ok(cloneEnv && cloneEnv.includes("CNT=1 KEY=http.https://github.com/.extraHeader") && cloneEnv.includes(`VAL=Authorization: Basic ${expectedB64}`), `P16: clone must pass env auth: ${cloneEnv}`);
+    assert.ok(pushEnv && pushEnv.includes("CNT=1 KEY=http.https://github.com/.extraHeader") && pushEnv.includes(`VAL=Authorization: Basic ${expectedB64}`), `P16: push must pass env auth: ${pushEnv}`);
     const cfgSnap = await fsp.readFile(gitConfigSnap, "utf8");
     assert.ok(!cfgSnap.includes(secretTok) && !cfgSnap.includes(expectedB64), `P16: .git/config must never contain token: ${cfgSnap}`);
     assert.ok(cfgSnap.includes("https://github.com/ZedPL/zedpl.github.io.git"), `P16: remote URL must stay clean: ${cfgSnap}`);
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
-  console.log("PASS: P16 wasi_main version sync, signal traps (exit 143), non-mutating build, flake/version sync, & omarchy extraHeader auth");
+  console.log("PASS: P16 wasi_main version sync, signal traps (HUP/INT/TERM), non-mutating build, flake/version sync, & omarchy GIT_CONFIG_COUNT auth");
+}
+
+// ============================================================================
+// 7. P6: release.yml publish_docs_playground opens PR syncing generated
+//    docs/site/api/ & docs/site/wasm/ onto main without overwriting newer
+//    docs/site/ edits, and scripts/sync_release_docs_pr.sh works end-to-end
+// ============================================================================
+{
+  const releaseYaml = parsedWorkflows.get("release.yml");
+  const docsJob = releaseYaml.jobs.publish_docs_playground;
+  assert.equal(docsJob.permissions?.contents, "write", "P6: publish_docs_playground must have contents: write");
+  assert.equal(docsJob.permissions?.["pull-requests"], "write", "P6: publish_docs_playground must have pull-requests: write");
+  assert.ok(
+    docsJob.steps.some((s) => (s.run || "").includes("scripts/sync_release_docs_pr.sh")),
+    "P6: publish_docs_playground must invoke scripts/sync_release_docs_pr.sh",
+  );
+
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "zed-p6-sync-"));
+  try {
+    const bareOrigin = path.join(tmpDir, "origin.git");
+    const seedWork = path.join(tmpDir, "seed");
+    const relWork = path.join(tmpDir, "release_checkout");
+    execFileSync("git", ["init", "--bare", "--initial-branch=main", bareOrigin], { stdio: "pipe" });
+    execFileSync("git", ["clone", bareOrigin, seedWork], { stdio: "pipe" });
+    execFileSync("git", ["-C", seedWork, "config", "user.name", "Test"], { stdio: "pipe" });
+    execFileSync("git", ["-C", seedWork, "config", "user.email", "test@example.com"], { stdio: "pipe" });
+
+    await fsp.mkdir(path.join(seedWork, "docs/site/api"), { recursive: true });
+    await fsp.mkdir(path.join(seedWork, "docs/site/wasm"), { recursive: true });
+    await fsp.writeFile(path.join(seedWork, "docs/site/index.html"), "<h1>v0.9.0</h1>\n");
+    await fsp.writeFile(path.join(seedWork, "docs/site/api/index.html"), "<h1>API v0.9.0</h1>\n");
+    await fsp.writeFile(path.join(seedWork, "docs/site/wasm/zed_playground.wasm"), "WASM_OLD");
+    execFileSync("git", ["-C", seedWork, "add", "."], { stdio: "pipe" });
+    execFileSync("git", ["-C", seedWork, "commit", "-m", "initial v0.9.0"], { stdio: "pipe" });
+    execFileSync("git", ["-C", seedWork, "tag", "v0.9.1"], { stdio: "pipe" });
+    execFileSync("git", ["-C", seedWork, "push", "origin", "main", "v0.9.1"], { stdio: "pipe" });
+
+    // Simulate a typo fix landing on main AFTER tag v0.9.1 was cut
+    await fsp.writeFile(path.join(seedWork, "docs/site/index.html"), "<h1>v0.9.0 typo fixed on main</h1>\n");
+    execFileSync("git", ["-C", seedWork, "add", "docs/site/index.html"], { stdio: "pipe" });
+    execFileSync("git", ["-C", seedWork, "commit", "-m", "fix typo on main"], { stdio: "pipe" });
+    execFileSync("git", ["-C", seedWork, "push", "origin", "main"], { stdio: "pipe" });
+
+    // Simulate detached release tag checkout with freshly generated v0.9.1 API docs & WASM
+    execFileSync("git", ["clone", "--branch", "v0.9.1", bareOrigin, relWork], { stdio: "pipe" });
+    await fsp.writeFile(path.join(relWork, "docs/site/api/index.html"), "<h1>API v0.9.1</h1>\n");
+    await fsp.writeFile(path.join(relWork, "docs/site/api/new_module.html"), "<p>new</p>\n");
+    await fsp.writeFile(path.join(relWork, "docs/site/wasm/zed_playground.wasm"), "WASM_NEW");
+    await fsp.writeFile(path.join(relWork, "docs/site/wasm/zedc-wasm32-wasi.wasm"), "WASI_NEW");
+
+    const mockGhDir = path.join(tmpDir, "mock_gh");
+    await fsp.mkdir(mockGhDir, { recursive: true });
+    const ghLog = path.join(tmpDir, "gh_calls.log");
+    const prState = path.join(tmpDir, "pr_exists");
+    await fsp.writeFile(
+      path.join(mockGhDir, "gh"),
+      [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        `printf '%s\\n' "$*" >> "${ghLog}"`,
+        'if [ "$1" = "pr" ] && [ "$2" = "list" ]; then',
+        `  if [ -f "${prState}" ]; then echo "https://github.com/ZedPL/zedc/pull/999"; fi`,
+        "  exit 0",
+        "fi",
+        'if [ "$1" = "pr" ] && [ "$2" = "create" ]; then',
+        `  touch "${prState}"`,
+        '  echo "https://github.com/ZedPL/zedc/pull/999"',
+        "  exit 0",
+        "fi",
+        "exit 1",
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    const syncScript = path.join(repoRoot, "scripts/sync_release_docs_pr.sh");
+    const envWithGh = { ...process.env, PATH: `${mockGhDir}:${process.env.PATH}` };
+
+    // First run creates branch chore/docs-sync-v0.9.1 off origin/main and opens PR
+    const r1 = await runCmd("bash", [syncScript, "--tag", "v0.9.1", "--base", "main", "--repo-dir", relWork], { env: envWithGh });
+    assert.equal(r1.status, 0, `P6 sync_release_docs_pr.sh run 1 failed: ${r1.stderr}`);
+    assert.ok(r1.stdout.includes("Opened docs sync PR"), `expected PR creation output, got: ${r1.stdout}`);
+
+    // Verify pushed branch preserves main's typo fix in docs/site/index.html AND updates api/ & wasm/
+    const idxOnBranch = execFileSync("git", ["-C", bareOrigin, "show", "chore/docs-sync-v0.9.1:docs/site/index.html"], { encoding: "utf8" });
+    assert.ok(idxOnBranch.includes("typo fixed on main"), "P6: sync PR must preserve newer docs/site/index.html on main");
+    const apiOnBranch = execFileSync("git", ["-C", bareOrigin, "show", "chore/docs-sync-v0.9.1:docs/site/api/index.html"], { encoding: "utf8" });
+    assert.ok(apiOnBranch.includes("API v0.9.1"), "P6: sync PR must include newly generated API docs");
+    const wasmOnBranch = execFileSync("git", ["-C", bareOrigin, "show", "chore/docs-sync-v0.9.1:docs/site/wasm/zed_playground.wasm"], { encoding: "utf8" });
+    assert.equal(wasmOnBranch, "WASM_NEW", "P6: sync PR must include newly generated playground WASM");
+
+    // Second run is idempotent (updates branch, does NOT create duplicate PR)
+    const r2 = await runCmd("bash", [syncScript, "--tag", "v0.9.1", "--base", "main", "--repo-dir", relWork], { env: envWithGh });
+    assert.equal(r2.status, 0, `P6 sync_release_docs_pr.sh run 2 failed: ${r2.stderr}`);
+    assert.ok(r2.stdout.includes("Updated existing docs sync PR"), `expected idempotent PR update, got: ${r2.stdout}`);
+    const ghCalls = (await fsp.readFile(ghLog, "utf8")).trim().split("\n");
+    assert.equal(ghCalls.filter((l) => l.startsWith("pr create")).length, 1, "P6: gh pr create must be called only once");
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+  console.log("PASS: P6 release.yml docs sync PR workflow & scripts/sync_release_docs_pr.sh");
 }
 
 console.log("ALL_CI_SUPPLY_CHAIN_P7_P8_P14_TESTS_PASSED");

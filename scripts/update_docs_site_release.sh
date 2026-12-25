@@ -41,7 +41,10 @@ cleanup() {
     mv "$API_OLD" "$API_DIR" 2>/dev/null || true
   fi
 }
-trap cleanup EXIT INT TERM
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap cleanup EXIT
 
 while [ $# -gt 0 ]; do
   case "$1" in
