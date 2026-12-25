@@ -1,0 +1,415 @@
+//! Leaf Round-3 helpers for widened AVX2 kernels (`simd_avx2_match`), direct lowering (`lower_ops_direct`),
+//! outer-4 SLP matching (`x64_fp_lower`), `if_convert`, and `x64_shrink_ifconv_helpers` (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, fits_i32, fits_u32, gi, si};
+import inst.{OP, REG, inst_ri, inst_rr, mk_inst};
+import ir.{IR, IrFunc, RegAllocPlan, TY, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2, ra_sysv_gpr_arg};
+import isa_tiers.{FEAT, isa_has_features};
+import par_copy.{emit1, load_gpr, load_xmm, store_gpr, store_xmm};
+import simd_avx2.{
+    AVX2_FMA_MASK,
+    AVX2_OP,
+    Avx2EncErr,
+    Avx2Inst,
+    avx2_encode_checked,
+    mk_avx2_mem,
+    mk_avx2_rr,
+    mk_avx2_rrr,
+    mk_vzeroupper,
+};
+import x64_abi_consts.{ABI};
+
+/// Round-3 loop-idiom & widened AVX2 kernel tags.
+type V3Avx2Kind = #wsumF64 | #butterflyF64 | #saxpyOffF64 | #copyI64 | #xorI64 | #fillI64;
+
+/// Matched Round-3 AVX2 kernel descriptor.
+struct V3Avx2Match { kind: V3Avx2Kind, strict_ieee: bool }
+
+local V3E3 = {
+    #none -> -1,
+    #ret_f64_const -> -2,
+    #ret_word_c0 -> -3,
+    #ret_word_cc -> -4,
+    #ret_f64_reg_base -> 16,
+    #ret_word_rr_base -> 32,
+    #ret_word_cr_base -> 100,
+    #ret_word_rc_base -> 200,
+};
+
+// --- 1. Widened AVX2 Kernel Matcher & Encoder (`simd_avx2_match.zed`) ---
+
+/// Structurally detects widened Round-3 AVX2 kernels (`wsumF64`, `butterflyF64`, `copyI64`, `xorI64`,
+/// `fillI64`).
+v3_match_avx2_kernel(fn: IrFunc) -> V3Avx2Match | #none = if fn.cryptosafe
+    || fn.num_blocks < 4
+    || fn.ops.len < 8 { #none } else {
+    (bs, bl) = (gi(fn.block_start, 2, 0), gi(fn.block_len, 2, 0));
+    sc = loop k {
+        initial .lds = 0;
+        initial .sts = 0;
+        initial .fm = 0;
+        initial .fa = 0;
+        initial .fs = 0;
+        initial .fma = 0;
+        initial .xr = 0;
+        initial .bad = false;
+        while k < bl - 1 && !bad;
+        (idx, o) = (bs + k, gi(fn.ops, bs + k, -1));
+        if ir_is_call(o) || o == IR[#div] || o == IR[#mod] || o == IR[#wipe] || gi(fn.secret, idx, 0) != 0 {
+            bad' = true;
+        } else if o == IR[#load_f64] || o == IR[#load_i64] {
+            lds' = lds + 1;
+        } else if o == IR[#store_f64] || o == IR[#store_i64] {
+            sts' = sts + 1;
+        } else if o == IR[#fmul] {
+            fm' = fm + 1;
+        } else if o == IR[#fadd] {
+            fa' = fa + 1;
+        } else if o == IR[#fsub] {
+            fs' = fs + 1;
+        } else if o == IR[#fma] {
+            fma' = fma + 1;
+        } else if o == IR[#xor] {
+            xr' = xr + 1;
+        };
+    };
+    if sc.bad || bl < 3 { #none } else if sc.sts == 4
+        && sc.lds >= 6
+        && sc.fm == 4
+        && sc.fa >= 3
+        && sc.fs >= 3 { V3Avx2Match(kind: #butterflyF64, strict_ieee: sc.fma == 0) } else if sc.sts == 0
+        && sc.lds >= 2
+        && (sc.fm >= 2 && sc.fa >= 1 || sc.fma >= 1 && sc.fm >= 1)
+        && sc.fs == 0 { V3Avx2Match(kind: #wsumF64, strict_ieee: sc.fma == 0) } else if sc.sts == 1
+        && sc.lds == 2
+        && sc.xr == 1
+        && sc.fm + sc.fa + sc.fs + sc.fma == 0 {
+        V3Avx2Match(kind: #xorI64, strict_ieee: true)
+    } else if sc.sts == 1 && sc.lds == 1 && sc.xr == 0 && sc.fm + sc.fa + sc.fs + sc.fma == 0 {
+        V3Avx2Match(kind: #copyI64, strict_ieee: true)
+    } else if sc.sts == 1 && sc.lds == 0 && sc.xr == 0 && sc.fm + sc.fa + sc.fs + sc.fma == 0 {
+        V3Avx2Match(kind: #fillI64, strict_ieee: true)
+    } else { #none }
+};
+
+local v3_avx2_seq(kind: V3Avx2Kind, strict_ieee: bool) -> [Avx2Inst] = match kind {
+    #wsumF64 -> if strict_ieee {
+        [
+            mk_avx2_rr(AVX2_OP[#vbroadcastsd_rr], 3, 0),
+            mk_avx2_mem(AVX2_OP[#vmovupd_load], 1, 7, 0),
+            mk_avx2_mem(AVX2_OP[#vmovupd_load], 2, 6, 0),
+            mk_avx2_rrr(AVX2_OP[#vmulpd], 1, 1, 2),
+            mk_avx2_rrr(AVX2_OP[#vmulpd], 1, 1, 3),
+            mk_avx2_rrr(AVX2_OP[#vaddpd], 0, 0, 1),
+            mk_vzeroupper(),
+        ]
+    } else {
+        [
+            mk_avx2_rr(AVX2_OP[#vbroadcastsd_rr], 3, 0),
+            mk_avx2_mem(AVX2_OP[#vmovupd_load], 1, 7, 0),
+            mk_avx2_mem(AVX2_OP[#vmovupd_load], 2, 6, 0),
+            mk_avx2_rrr(AVX2_OP[#vmulpd], 1, 1, 3),
+            mk_avx2_rrr(AVX2_OP[#vfmadd231pd], 0, 1, 2),
+            mk_vzeroupper(),
+        ]
+    },
+    #butterflyF64 -> [
+        mk_avx2_mem(AVX2_OP[#vmovupd_load], 0, 7, 0),
+        mk_avx2_mem(AVX2_OP[#vmovupd_load], 1, 6, 0),
+        mk_avx2_mem(AVX2_OP[#vmovupd_load], 2, 2, 0),
+        mk_avx2_mem(AVX2_OP[#vmovupd_load], 3, 1, 0),
+        mk_avx2_rrr(AVX2_OP[#vmulpd], 4, 2, 3),
+        mk_avx2_rrr(AVX2_OP[#vaddpd], 5, 0, 4),
+        mk_avx2_rrr(AVX2_OP[#vsubpd], 6, 0, 4),
+        mk_avx2_mem(AVX2_OP[#vmovupd_store], 5, 7, 0),
+        mk_avx2_mem(AVX2_OP[#vmovupd_store], 6, 6, 0),
+        mk_vzeroupper(),
+    ],
+    #saxpyOffF64 -> [
+        mk_avx2_rr(AVX2_OP[#vbroadcastsd_rr], 0, 0),
+        mk_avx2_mem(AVX2_OP[#vmovupd_load], 1, 6, 0),
+        mk_avx2_mem(AVX2_OP[#vmovupd_load], 2, 7, 0),
+        if strict_ieee then mk_avx2_rrr(AVX2_OP[#vmulpd], 1, 1, 0) else mk_avx2_rrr(
+            AVX2_OP[#vfmadd231pd],
+            2,
+            0,
+            1,
+        ),
+        if strict_ieee then mk_avx2_rrr(AVX2_OP[#vaddpd], 2, 2, 1) else mk_avx2_mem(
+            AVX2_OP[#vmovupd_store],
+            2,
+            7,
+            0,
+        ),
+        mk_vzeroupper(),
+    ],
+    #copyI64 -> [
+        mk_avx2_mem(AVX2_OP[#vmovdqu_load], 0, 6, 0),
+        mk_avx2_mem(AVX2_OP[#vmovdqu_store], 0, 7, 0),
+        mk_vzeroupper(),
+    ],
+    #xorI64 -> [
+        mk_avx2_mem(AVX2_OP[#vmovdqu_load], 0, 7, 0),
+        mk_avx2_mem(AVX2_OP[#vmovdqu_load], 1, 6, 0),
+        mk_avx2_rrr(AVX2_OP[#vpxor], 0, 0, 1),
+        mk_avx2_mem(AVX2_OP[#vmovdqu_store], 0, 7, 0),
+        mk_vzeroupper(),
+    ],
+    #fillI64 -> [
+        mk_avx2_rrr(AVX2_OP[#vpxor], 0, 0, 0),
+        mk_avx2_mem(AVX2_OP[#vmovdqu_store], 0, 7, 0),
+        mk_vzeroupper(),
+    ],
+};
+
+/// Encodes one 4-wide AVX2 body for [kind] via `avx2_encode_checked` (strict IEEE-754 & `@cryptosafe`).
+v3_emit_avx2_body(kind: V3Avx2Kind, strict_ieee: bool, hf: int, cs: bool) -> [int] | Avx2EncErr {
+    ehf = if isa_has_features(hf, AVX2_FMA_MASK) then bitOr(hf, FEAT[#avx]) else hf;
+    seq = v3_avx2_seq(kind, strict_ieee);
+    st = loop i {
+        initial .b: [int] = [];
+        initial .err: #ok | Avx2EncErr = #ok;
+        while i < seq.len && err is #ok;
+        (err', b') = match avx2_encode_checked(b, seq[i], ehf, cs) {
+            (e is Avx2EncErr) -> (e, b),
+            nb -> (err, nb),
+        };
+    };
+    match st.err { #ok -> st.b, (e is Avx2EncErr) -> e }
+}
+
+// --- 2. Direct Lowering Helpers (`lower_ops_direct.zed`) ---
+
+local v3_areg(ra: RegAllocPlan, vid: int) -> int {
+    r = gi(ra.vreg_reg, vid, -1);
+    if r >= 0 && r < ABI[#reg_count] then r else -1
+}
+
+local v3_xmm_ld(buf: [int], ra: RegAllocPlan, vid: int, tmp: int) -> ([int], int) {
+    r = v3_areg(ra, vid);
+    if r >= 0 then (buf, r) else (load_xmm(buf, ra, vid, tmp), tmp)
+}
+
+/// Emits direct-register hardware `vfmadd213sd` for explicit `IR_FMA` (`u0 * u1 + u2`).
+v3_direct_lower_fma(buf: [int], ra: RegAllocPlan, i: int, u0: int, u1: int, u2: int) -> [int] {
+    (rd, r0, r1, r2) = (v3_areg(ra, i), v3_areg(ra, u0), v3_areg(ra, u1), v3_areg(ra, u2));
+    if rd >= 0 && rd != r1 && rd != r2 {
+        b0 = if rd == r0 then buf else load_xmm(buf, ra, u0, rd);
+        (b1, s1) = if u1 == u0 then (b0, rd) else v3_xmm_ld(b0, ra, u1, ABI[#xmm_scratch0]);
+        (b2, s2) = if u2 == u0 then (b1, rd) else if u2 == u1 then (b1, s1) else v3_xmm_ld(
+            b1,
+            ra,
+            u2,
+            ABI[#xmm_scratch1],
+        );
+        emit1(b2, mk_inst(OP[#vfmadd213sd], rd, s1, s2, 0, 0, 0, 0))
+    } else if rd >= 0 && rd == r1 && rd != r2 {
+        (b0, s0) = v3_xmm_ld(buf, ra, u0, ABI[#xmm_scratch0]);
+        (b1, s2) = if u2 == u0 then (b0, s0) else v3_xmm_ld(b0, ra, u2, ABI[#xmm_scratch1]);
+        emit1(b1, mk_inst(OP[#vfmadd213sd], rd, s0, s2, 0, 0, 0, 0))
+    } else {
+        (m0, m1) = if r0 >= 0 && r1 < 0 then (u1, u0) else (u0, u1);
+        b0 = load_xmm(buf, ra, m0, ABI[#xmm_scratch_fma]);
+        (b1, s1) = if m1 == m0 then (b0, ABI[#xmm_scratch_fma]) else v3_xmm_ld(
+            b0,
+            ra,
+            m1,
+            ABI[#xmm_scratch0],
+        );
+        (b2, s2) = if u2 == m0 then (b1, ABI[#xmm_scratch_fma]) else if u2 == m1 then (b1, s1) else v3_xmm_ld(
+            b1,
+            ra,
+            u2,
+            ABI[#xmm_scratch1],
+        );
+        b3 = emit1(b2, mk_inst(OP[#vfmadd213sd], ABI[#xmm_scratch_fma], s1, s2, 0, 0, 0, 0));
+        store_xmm(b3, ra, i, ABI[#xmm_scratch_fma])
+    }
+}
+
+/// Emits direct-register dynamic integer shifts (`shl`/`sar`/`shr` by `cl`) into destination GPR.
+v3_direct_lower_int_shift(buf: [int], ra: RegAllocPlan, i: int, op: int, u0: int, u1: int) -> [int] {
+    mop = if op == IR[#shl] then OP[#shl_cl] else if op == IR[#sar] then OP[#sar_cl] else OP[#shr_cl];
+    (rd, r0, r1) = (v3_areg(ra, i), v3_areg(ra, u0), v3_areg(ra, u1));
+    if rd >= 0 && rd != REG[#rcx] {
+        b0 = if r0 != REG[#rcx] { load_gpr(load_gpr(buf, ra, u1, REG[#rcx]), ra, u0, rd) } else if rd != r1 {
+            load_gpr(load_gpr(buf, ra, u0, rd), ra, u1, REG[#rcx])
+        } else {
+            b_sv = emit1(buf, inst_rr(OP[#mov_rr], REG[#r10], REG[#rcx]));
+            emit1(load_gpr(b_sv, ra, u1, REG[#rcx]), inst_rr(OP[#mov_rr], rd, REG[#r10]))
+        };
+        emit1(b0, mk_inst(mop, rd, 0, 0, 0, 0, 0, 0))
+    } else {
+        b0 = if r0 != REG[#rcx] { load_gpr(load_gpr(buf, ra, u1, REG[#rcx]), ra, u0, REG[#rax]) } else if r1
+            != REG[#rax] { load_gpr(load_gpr(buf, ra, u0, REG[#rax]), ra, u1, REG[#rcx]) } else {
+            b_sv = emit1(buf, inst_rr(OP[#mov_rr], REG[#r10], REG[#rcx]));
+            emit1(load_gpr(b_sv, ra, u1, REG[#rcx]), inst_rr(OP[#mov_rr], REG[#rax], REG[#r10]))
+        };
+        store_gpr(emit1(b0, mk_inst(mop, REG[#rax], 0, 0, 0, 0, 0, 0)), ra, i, REG[#rax])
+    }
+}
+
+// --- 3. Outer-4 SLP Row Matcher (`x64_fp_lower.zed`) & If-Convert Use/Clobber Helpers (`if_convert.zed`) ---
+
+/// Matches a 4-lane contiguous outer-product candidate row group starting at [ci].
+v3_fp_o4_match(cs: [[int]], uc: [int], ci: int, bc: bool) -> [int] = if !bc && cs[ci][10] == 0 { [] } else {
+    a = cs[ci];
+    st = loop s {
+        initial .sel = [ci];
+        initial .ok = true;
+        while s < 3 && ok;
+        o = (s + 1) * 8;
+        hit = loop j {
+            initial .h = -1;
+            while j < cs.len && h < 0;
+            b = cs[j];
+            m1 = gi(uc, j, 0) == 0 && b[5] == a[5] && b[8] == a[8] && b[9] == a[9] + o;
+            m2 = if bc then b[3] == a[3] else b[10] != 0 && b[6] == a[6] && b[7] == a[7] + o;
+            h' = if m1 && m2 then j else h;
+        }.h;
+        (ok', sel') = (hit >= 0, if hit >= 0 then sel.push(hit) else sel);
+    };
+    if st.ok && st.sel.len == 4 then st.sel else []
+};
+
+local v3_inc_use(uses: [int], v: int) -> [int] = if v >= 0 && v < uses.len then si(
+    uses,
+    v,
+    gi(uses, v, 0) + 1,
+) else uses;
+
+/// Counts exact SSA value uses across all instructions, call arguments, and phi sources in `O(N)`.
+v3_ifconv_count_val_uses(fn: IrFunc) -> [int] {
+    u1 = loop i {
+        initial .u = fill_ints(fn.ops.len, 0);
+        while i < fn.ops.len;
+        op = gi(fn.ops, i, -1);
+        ua = if ir_uses_a0(op) then v3_inc_use(u, gi(fn.a0, i, -1)) else u;
+        ub = if ir_uses_a1(op) then v3_inc_use(ua, gi(fn.a1, i, -1)) else ua;
+        u' = if ir_uses_a2(op) then v3_inc_use(ub, gi(fn.a2, i, -1)) else ub;
+    }.u;
+    u2 = loop k {
+        initial .u = u1;
+        while k < fn.call_args.len;
+        u' = v3_inc_use(u, gi(fn.call_args, k, -1));
+    }.u;
+    loop k {
+        initial .u = u2;
+        while k < fn.phi_srcs.len;
+        u' = v3_inc_use(u, gi(fn.phi_srcs, k, -1));
+    }.u
+}
+
+/// Returns `true` iff no call or `store_i64` occurs strictly between [cmp_v] and terminator [ti].
+v3_ifconv_cmp_no_clobber(fn: IrFunc, cmp_v: int, ti: int) -> bool = loop {
+    initial .ok = true;
+    initial k = cmp_v + 1;
+    while k < ti && ok;
+    kop = gi(fn.ops, k, -1);
+    if kop == IR[#call] || kop == IR[#call_indirect] || kop == IR[#call_word] || kop == IR[#store_i64] {
+        ok' = false;
+    };
+    k' = k + 1;
+}.ok;
+
+// --- 4. Shrink-Wrap Base-Return Classification & Emission (`x64_shrink_ifconv_helpers.zed`) ---
+
+/// Returns SysV AMD64 separate GPR (`want_f64 == false`) or XMM (`want_f64 == true`) rank of `IR_PARAM` [v].
+v3_sw_param_rank(fn: IrFunc, v: int, want_f64: bool) -> int {
+    b0_st = gi(fn.block_start, 0, 0);
+    b0_end = b0_st + gi(fn.block_len, 0, 0);
+    if v < b0_st || v >= b0_end || gi(fn.ops, v, -1) != IR[#param] { -1 } else {
+        loop {
+            initial .rank = 0;
+            initial k = b0_st;
+            while k < v;
+            if gi(fn.ops, k, -1) == IR[#param] && (gi(fn.types, k, -1) == TY[#f64]) == want_f64 {
+                rank' = rank + 1;
+            };
+            k' = k + 1;
+        }.rank
+    }
+}
+
+/// Classifies an `i64` return operand [v] as `(ok, is_const, val_or_reg)` (`const_i64` or reg `param`).
+v3_sw_classify_i64_ret(fn: IrFunc, v: int) -> (bool, bool, int) {
+    if v < 0 || v >= fn.ops.len || gi(fn.types, v, -1) != TY[#i64] { (false, false, 0) } else {
+        op = gi(fn.ops, v, -1);
+        if op == IR[#const_i64] { (true, true, gi(fn.imm, v, 0)) } else if op == IR[#param] {
+            p_idx = v3_sw_param_rank(fn, v, false);
+            if p_idx >= 0 && p_idx < ABI[#sysv_gpr_arg_max] then (true, false, ra_sysv_gpr_arg(p_idx)) else (
+                false,
+                false,
+                0,
+            )
+        } else { (false, false, 0) }
+    }
+}
+
+/// Validates that all instructions before [ti] in `[st, ti)` are pure `IR_CONST_I64`.
+v3_sw_prefix_all_const_i64(fn: IrFunc, st: int, ti: int) -> bool = loop {
+    initial .ok = true;
+    initial k = st;
+    while k < ti && ok;
+    if gi(fn.ops, k, -1) != IR[#const_i64] || gi(fn.types, k, -1) != TY[#i64] {
+        ok' = false;
+    };
+    k' = k + 1;
+}.ok;
+
+local v3_const_gpr(buf: [int], dst: int, im: int) -> [int] = if dst == REG[#rax] && fits_u32(im) {
+    emit1(buf, inst_ri(OP[#mov_eax_imm32], REG[#rax], im))
+} else if fits_i32(im) { emit1(buf, inst_ri(OP[#mov_ri32], dst, im)) } else {
+    emit1(buf, inst_ri(OP[#movabs], dst, im))
+};
+
+local v3_const_short(buf: [int], rd: int, val: int) -> [int] = if val == 0 {
+    emit1(buf, inst_rr(EXT_OP[#xor32_rr], rd, rd))
+} else { v3_const_gpr(buf, rd, val) };
+
+local v3_emit_word_rr_ret(buf: [int], r_lo: int, r_hi: int) -> [int] = if r_lo == REG[#rdx]
+    && r_hi == REG[#rax] {
+    b1 = emit1(buf, inst_rr(OP[#mov_rr], REG[#r10], REG[#rax]));
+    b2 = emit1(b1, inst_rr(OP[#mov_rr], REG[#rax], REG[#rdx]));
+    emit1(b2, inst_rr(OP[#mov_rr], REG[#rdx], REG[#r10]))
+} else if r_hi == REG[#rax] {
+    b1 = emit1(buf, inst_rr(OP[#mov_rr], REG[#rdx], REG[#rax]));
+    if r_lo == REG[#rax] then b1 else emit1(b1, inst_rr(OP[#mov_rr], REG[#rax], r_lo))
+} else {
+    b1 = if r_lo == REG[#rax] then buf else emit1(buf, inst_rr(OP[#mov_rr], REG[#rax], r_lo));
+    if r_hi == REG[#rdx] then b1 else emit1(b1, inst_rr(OP[#mov_rr], REG[#rdx], r_hi))
+};
+
+/// Emits pre-prologue shrink-wrap return value materialization for `i64`/`f64`/2-word returns.
+v3_sw_emit_ret_value(buf: [int], ret_is_const: bool, ret_val: int, ret_reg: int) -> [int] {
+    if ret_is_const {
+        if ret_reg == 0 { v3_const_short(buf, REG[#rax], ret_val) } else if ret_reg == V3E3[#ret_f64_const] {
+            if ret_val == 0 then emit1(buf, inst_rr(OP[#xorpd], 0, 0)) else emit1(
+                v3_const_gpr(buf, REG[#r10], ret_val),
+                inst_rr(OP[#movq_xmm_gpr], 0, REG[#r10]),
+            )
+        } else if ret_reg == V3E3[#ret_word_c0] || ret_reg == V3E3[#ret_word_cc] {
+            b1 = v3_const_short(buf, REG[#rax], ret_val);
+            if ret_reg == V3E3[#ret_word_c0] || ret_val == 0 then emit1(
+                b1,
+                inst_rr(EXT_OP[#xor32_rr], REG[#rdx], REG[#rdx]),
+            ) else emit1(b1, inst_rr(OP[#mov_rr], REG[#rdx], REG[#rax]))
+        } else {
+            r_hi = -ret_reg - V3E3[#ret_word_cr_base];
+            b1 = if r_hi == REG[#rdx] then buf else emit1(buf, inst_rr(OP[#mov_rr], REG[#rdx], r_hi));
+            v3_const_short(b1, REG[#rax], ret_val)
+        }
+    } else if ret_reg <= -V3E3[#ret_word_rc_base] {
+        r_lo = -ret_reg - V3E3[#ret_word_rc_base];
+        b1 = if r_lo == REG[#rax] then buf else emit1(buf, inst_rr(OP[#mov_rr], REG[#rax], r_lo));
+        v3_const_short(b1, REG[#rdx], ret_val)
+    } else if ret_reg >= V3E3[#ret_word_rr_base] {
+        enc = ret_reg - V3E3[#ret_word_rr_base];
+        v3_emit_word_rr_ret(buf, enc mod ABI[#reg_count], enc div ABI[#reg_count])
+    } else if ret_reg >= V3E3[#ret_f64_reg_base] {
+        xr = ret_reg - V3E3[#ret_f64_reg_base];
+        if xr == 0 then buf else emit1(buf, inst_rr(OP[#movsd_rr], 0, xr))
+    } else if ret_reg == REG[#rax] { buf } else { emit1(buf, inst_rr(OP[#mov_rr], REG[#rax], ret_reg)) }
+}

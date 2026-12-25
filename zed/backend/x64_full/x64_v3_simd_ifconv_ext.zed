@@ -1,0 +1,409 @@
+//! Round-3 PMU-driven loop-idiom matchers/emitters and frame-escape memory disambiguation helpers for
+//! `loop_idioms.zed` and `x64_inst_sched.zed` (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fits_i32, gi, patch_i32};
+import decode.{decode_inst};
+import encode_simd.{reg_ok};
+import inst.{CC, OP, REG, X64Inst, inst_mem, inst_ri, inst_rr, inst_zero, mk_inst};
+import ir.{IR, IrFunc, TY};
+import par_copy.{emit1};
+import x64_enc_consts.{WIDTH};
+
+local v3_op(f: IrFunc, v: int) -> int = if v >= 0 then gi(f.ops, v, -1) else -1;
+
+local v3_a0(f: IrFunc, v: int) -> int = if v >= 0 then gi(f.a0, v, -1) else -1;
+
+local v3_a1(f: IrFunc, v: int) -> int = if v >= 0 then gi(f.a1, v, -1) else -1;
+
+local v3_a2(f: IrFunc, v: int) -> int = if v >= 0 then gi(f.a2, v, -1) else -1;
+
+local v3_im(f: IrFunc, v: int) -> int = if v >= 0 then gi(f.imm, v, 0) else 0;
+
+local v3_c64(f: IrFunc, v: int, val: int) -> bool = v3_op(f, v) == IR[#const_i64] && v3_im(f, v) == val;
+
+local v3_add0(f: IrFunc, v: int) -> bool = v3_op(f, v) == IR[#add] && v3_im(f, v) == 0;
+
+local v3_inc(f: IrFunc, v: int, iv: int, st: int) -> bool = v3_add0(f, v)
+    && (v3_a0(f, v) == iv && v3_c64(f, v3_a1(f, v), st) || v3_a1(f, v) == iv && v3_c64(f, v3_a0(f, v), st));
+
+local v3_sc8(f: IrFunc, v: int, iv: int) -> bool = v3_im(f, v) == 0
+    && (v3_op(f, v) == IR[#mul]
+        && (v3_a0(f, v) == iv && v3_c64(f, v3_a1(f, v), 8) || v3_a1(f, v) == iv && v3_c64(f, v3_a0(f, v), 8))
+        || v3_op(f, v) == IR[#shl] && v3_a0(f, v) == iv && v3_c64(f, v3_a1(f, v), 3));
+
+local v3_addr(f: IrFunc, v: int, bp: int, iv: int, biv: bool) -> bool = v3_add0(f, v)
+    && if biv { v3_a0(f, v) == bp && v3_a1(f, v) == iv || v3_a1(f, v) == bp && v3_a0(f, v) == iv } else {
+        v3_a0(f, v) == bp && v3_sc8(f, v3_a1(f, v), iv) || v3_a1(f, v) == bp && v3_sc8(f, v3_a0(f, v), iv)
+    };
+
+local v3_phi(f: IrFunc, ji: int, epl: int, dst: int) -> int = if v3_a2(f, ji) != epl { -1 } else {
+    ps = v3_a1(f, ji);
+    loop k {
+        initial .h = -1;
+        while k < epl && h < 0;
+        if gi(f.phi_dsts, ps + k, -1) == dst {
+            h' = gi(f.phi_srcs, ps + k, -1);
+        };
+    }.h
+};
+
+// --- 1. Tight Array Fill / Copy / XOR Loop-Idiom Matcher & `mop_verify`-Clean Emitter ---
+
+local p_rel32(b: [int], end_pos: int, tgt: int) -> [int] = patch_i32(
+    b,
+    end_pos - WIDTH[#imm32_bytes],
+    tgt - end_pos,
+);
+
+/// Emits runtime overlap check `0 < (dst - src) < 32` (`r11 = dst - src - 1; cmp r11, 31; jb scalar`).
+local emit_alias32_guard(buf: [int], r_dst: int, r_src: int) -> ([int], int) {
+    b0 = emit1(emit1(buf, inst_rr(OP[#mov_rr], REG[#r11], r_dst)), inst_rr(OP[#sub_rr], REG[#r11], r_src));
+    b1 = emit1(emit1(b0, inst_ri(OP[#sub_ri], REG[#r11], 1)), inst_ri(OP[#cmp_ri], REG[#r11], 31));
+    b2 = emit1(b1, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#b], 0, 0));
+    (b2, b2.len)
+}
+
+/// Emits 1 lane of copy (`mode=0`), in-place XOR (`mode=1`), or key-XOR (`mode=2`, key in `r_src`).
+local emit_lane_op(b: [int], mode: int, r_dst: int, r_src: int, disp: int) -> [int] = if mode == 0 {
+    b1 = emit1(b, inst_mem(OP[#load_mem], REG[#r10], r_src, disp));
+    emit1(b1, inst_mem(OP[#store_mem], r_dst, REG[#r10], disp))
+} else if mode == 1 {
+    b1 = emit1(b, inst_mem(OP[#load_mem], REG[#r10], r_dst, disp));
+    b2 = emit1(b1, inst_mem(OP[#load_mem], REG[#r11], r_src, disp));
+    b3 = emit1(b2, inst_rr(OP[#xor_rr], REG[#r10], REG[#r11]));
+    emit1(b3, inst_mem(OP[#store_mem], r_dst, REG[#r10], disp))
+} else {
+    b1 = emit1(b, inst_mem(OP[#load_mem], REG[#r10], r_dst, disp));
+    b2 = emit1(b1, inst_rr(OP[#xor_rr], REG[#r10], r_src));
+    emit1(b2, inst_mem(OP[#store_mem], r_dst, REG[#r10], disp))
+};
+
+/// Emits `mop_verify`-clean 4x8B (32B) unrolled copy/xor/key-xor + scalar tail (`ret_cnt` returns `cnt`).
+local emit_4x_mem_idiom(mode: int, r_dst: int, r_src: int, r_cnt: int, ret_cnt: bool) -> [int] {
+    p0 = emit1([], inst_rr(EXT_OP[#xor32_rr], REG[#rax], REG[#rax]));
+    p1 = emit1(p0, inst_rr(OP[#test_rr], r_cnt, r_cnt));
+    p2 = emit1(p1, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#le], 0, 0));
+    j_zero = p2.len;
+    p3 = if ret_cnt then emit1(p2, inst_rr(OP[#mov_rr], REG[#rax], r_cnt)) else p2;
+    (b0, j_al) = if mode < 2 then emit_alias32_guard(p3, r_dst, r_src) else (p3, -1);
+    hdr4 = b0.len;
+    b1 = emit1(emit1(b0, inst_ri(OP[#cmp_ri], r_cnt, 4)), mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#l], 0, 0));
+    j_tail = b1.len;
+    b2 = loop k {
+        initial .bb = b1;
+        while k < 4;
+        bb' = emit_lane_op(bb, mode, r_dst, r_src, k * 8);
+    }.bb;
+    b3 = emit1(b2, inst_ri(OP[#add_ri], r_dst, 32));
+    b4 = if mode < 2 then emit1(b3, inst_ri(OP[#add_ri], r_src, 32)) else b3;
+    b5 = emit1(emit1(b4, inst_ri(OP[#sub_ri], r_cnt, 4)), mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
+    b6 = p_rel32(b5, b5.len, hdr4);
+    tail_hdr = b6.len;
+    b7 = emit1(
+        emit1(b6, inst_rr(OP[#test_rr], r_cnt, r_cnt)),
+        mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#le], 0, 0),
+    );
+    j_done = b7.len;
+    b8 = emit1(emit_lane_op(b7, mode, r_dst, r_src, 0), inst_ri(OP[#add_ri], r_dst, 8));
+    b9 = if mode < 2 then emit1(b8, inst_ri(OP[#add_ri], r_src, 8)) else b8;
+    b10 = emit1(emit1(b9, inst_ri(OP[#sub_ri], r_cnt, 1)), mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
+    b11 = emit1(p_rel32(b10, b10.len, tail_hdr), inst_zero(OP[#ret]));
+    ret_off = b11.len - 1;
+    b12 = p_rel32(p_rel32(p_rel32(b11, j_zero, ret_off), j_tail, tail_hdr), j_done, ret_off);
+    if j_al >= 0 then p_rel32(b12, j_al, tail_hdr) else b12
+}
+
+/// Emits `mop_verify`-clean 4x8B const-fill (`dst=rdi, cnt=rsi`, returning `0` or `cnt`).
+local emit_4x_fill_ret(fval: int, ret_cnt: bool) -> [int] {
+    is_z = fval == 0;
+    p0 = emit1([], inst_rr(EXT_OP[#xor32_rr], REG[#rax], REG[#rax]));
+    p1 = emit1(
+        emit1(p0, inst_rr(OP[#test_rr], REG[#rsi], REG[#rsi])),
+        mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#le], 0, 0),
+    );
+    j_z = p1.len;
+    p2 = if ret_cnt then emit1(p1, inst_rr(OP[#mov_rr], REG[#rax], REG[#rsi])) else p1;
+    b0 = if is_z then p2 else emit1(p2, inst_ri(OP[#mov_ri32], REG[#r11], fval));
+    hdr4 = b0.len;
+    b1 = emit1(
+        emit1(b0, inst_ri(OP[#cmp_ri], REG[#rsi], 4)),
+        mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#l], 0, 0),
+    );
+    j_t = b1.len;
+    b2 = loop k {
+        initial .bb = b1;
+        while k < 4;
+        ins = if is_z then inst_mem(OP[#store_zero_mem], REG[#rdi], 0, k * 8) else inst_mem(
+            OP[#store_mem],
+            REG[#rdi],
+            REG[#r11],
+            k * 8,
+        );
+        bb' = emit1(bb, ins);
+    }.bb;
+    b3 = emit1(emit1(b2, inst_ri(OP[#add_ri], REG[#rdi], 32)), inst_ri(OP[#sub_ri], REG[#rsi], 4));
+    b4 = p_rel32(emit1(b3, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0)), b3.len + 5, hdr4);
+    th = b4.len;
+    b5 = emit1(
+        emit1(b4, inst_rr(OP[#test_rr], REG[#rsi], REG[#rsi])),
+        mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#le], 0, 0),
+    );
+    j_d = b5.len;
+    st1 = if is_z then inst_mem(OP[#store_zero_mem], REG[#rdi], 0, 0) else inst_mem(
+        OP[#store_mem],
+        REG[#rdi],
+        REG[#r11],
+        0,
+    );
+    b6 = emit1(emit1(emit1(b5, st1), inst_ri(OP[#add_ri], REG[#rdi], 8)), inst_ri(OP[#sub_ri], REG[#rsi], 1));
+    b7 = emit1(
+        p_rel32(emit1(b6, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0)), b6.len + 5, th),
+        inst_zero(OP[#ret]),
+    );
+    ro = b7.len - 1;
+    p_rel32(p_rel32(p_rel32(b7, j_z, ro), j_t, th), j_d, ro)
+}
+
+local v3_check_hdr1(f: IrFunc, hs: int, hl: int, iv: int, np: int) -> (bool, bool) {
+    if hl < 3 { (false, false) } else {
+        (ci, bi) = (hs + hl - 2, hs + hl - 1);
+        (c0, c1, cc) = (v3_a0(f, ci), v3_a1(f, ci), v3_a2(f, ci));
+        ok0 = v3_op(f, iv) == IR[#block_param]
+            && gi(f.types, iv, -1) == TY[#i64]
+            && v3_op(f, ci) == IR[#cmp]
+            && v3_op(f, bi) == IR[#br_if]
+            && v3_a0(f, bi) == ci
+            && (v3_a1(f, bi) == 2 && v3_a2(f, bi) == 3 || v3_a1(f, bi) == 3 && v3_a2(f, bi) == 2);
+        lim = if c0 == iv then c1 else if c1 == iv then c0 else -1;
+        biv = lim != np && v3_sc8(f, lim, np);
+        norm = c0 == iv && cc == CC[#l] || c1 == iv && cc == CC[#g];
+        inv = c0 == iv && cc == CC[#ge] || c1 == iv && cc == CC[#le];
+        ord = v3_a1(f, bi) == 2 && norm || v3_a1(f, bi) == 3 && inv;
+        (ok0 && ord && (lim == np || biv), ok0 && ord && biv)
+    }
+}
+
+local v3_ret_kind(f: IrFunc, es: int, el: int, iv: int, biv: bool) -> int {
+    ti = es + el - 1;
+    rv = v3_a0(f, ti);
+    if el == 1 && v3_op(f, ti) == IR[#ret] && rv == iv && !biv { 1 } else if el >= 1
+        && el <= 2
+        && v3_op(f, ti) == IR[#ret]
+        && v3_c64(f, rv, 0) { 0 } else { -1 }
+}
+
+local v3_body_scan_st(f: IrFunc, bs: int, bl: int) -> (bool, int) {
+    sc = loop k {
+        initial .ok = true;
+        initial .si = -1;
+        initial .cnt = 0;
+        while k < bl - 1 && ok;
+        (idx, o) = (bs + k, v3_op(f, bs + k));
+        if (o == IR[#store_i64] || o == IR[#store_f64]) && gi(f.secret, idx, 0) == 0 {
+            (si', cnt') = (idx, cnt + 1);
+        } else {
+            pure = gi(f.secret, idx, 0) == 0
+                && (o == IR[#const_i64]
+                    || o == IR[#const_f64]
+                    || (o == IR[#add] || o == IR[#mul] || o == IR[#shl] || o == IR[#xor])
+                        && v3_im(f, idx) == 0
+                    || o == IR[#load_i64] && v3_im(f, idx) == 0);
+            if !pure {
+                ok' = false;
+            };
+        };
+    };
+    (sc.ok && sc.cnt == 1, sc.si)
+}
+
+local v3_emit_idiom_body(fn: IrFunc, g: int, np: int, hs: int, biv: bool, rk: int, si_i: int) -> [int]
+    | #none {
+    (sop, sv) = (v3_op(fn, si_i), v3_a1(fn, si_i));
+    if g == 2 {
+        is_c = sop == IR[#store_i64] && v3_op(fn, sv) == IR[#const_i64] && fits_i32(v3_im(fn, sv));
+        is_fz = sop == IR[#store_f64] && v3_op(fn, sv) == IR[#const_f64] && v3_im(fn, sv) == 0;
+        if is_c then emit_4x_fill_ret(v3_im(fn, sv), rk == 1) else if is_fz then emit_4x_fill_ret(
+            0,
+            rk == 1,
+        ) else #none
+    } else if sop != IR[#store_i64] { #none } else if np == 2
+        && v3_op(fn, sv) == IR[#load_i64]
+        && v3_im(fn, sv) == 0
+        && v3_addr(fn, v3_a0(fn, sv), 1, hs, biv) {
+        emit_4x_mem_idiom(0, REG[#rdi], REG[#rsi], REG[#rdx], rk == 1)
+    } else if v3_op(fn, sv) == IR[#xor] && v3_im(fn, sv) == 0 {
+        (x0, x1) = (v3_a0(fn, sv), v3_a1(fn, sv));
+        d0 = v3_op(fn, x0) == IR[#load_i64] && v3_im(fn, x0) == 0 && v3_addr(fn, v3_a0(fn, x0), 0, hs, biv);
+        d1 = v3_op(fn, x1) == IR[#load_i64] && v3_im(fn, x1) == 0 && v3_addr(fn, v3_a0(fn, x1), 0, hs, biv);
+        (dl, ov) = if d0 then (x0, x1) else if d1 then (x1, x0) else (-1, -1);
+        if dl < 0 { #none } else if np == 2
+            && v3_op(fn, ov) == IR[#load_i64]
+            && v3_im(fn, ov) == 0
+            && v3_addr(fn, v3_a0(fn, ov), 1, hs, biv) {
+            emit_4x_mem_idiom(1, REG[#rdi], REG[#rsi], REG[#rdx], rk == 1)
+        } else if np == 2 && ov == 1 {
+            emit_4x_mem_idiom(2, REG[#rdi], REG[#rsi], REG[#rdx], rk == 1)
+        } else if np == 1 && ov == 2 { emit_4x_mem_idiom(2, REG[#rdi], REG[#rdx], REG[#rsi], rk == 1) } else {
+            #none
+        }
+    } else { #none }
+}
+
+/// Matches 4-block indexed fill/copy/xor/key-xor raw-pointer loops and emits `mop_verify`-clean code.
+v3_try_loop_idiom_code(fn: IrFunc) -> [int] | #none {
+    if fn.cryptosafe || fn.num_blocks != 4 || fn.ops.len < 8 { #none } else {
+        (b0l, hs, hl) = (gi(fn.block_len, 0, 0), gi(fn.block_start, 1, 0), gi(fn.block_len, 1, 0));
+        (bs, bl, es, el) = (
+            gi(fn.block_start, 2, 0),
+            gi(fn.block_len, 2, 0),
+            gi(fn.block_start, 3, 0),
+            gi(fn.block_len, 3, 0),
+        );
+        (j0, j2) = (b0l - 1, bs + bl - 1);
+        p_cnt = loop k {
+            initial .g = 0;
+            initial .ok = true;
+            while k < b0l - 1 && ok && v3_op(fn, k) == IR[#param];
+            ok' = gi(fn.types, k, -1) == TY[#i64] && v3_im(fn, k) == g && gi(fn.secret, k, 0) == 0;
+            g' = g + 1;
+        };
+        j0ok = p_cnt.ok
+            && (p_cnt.g == 2 || p_cnt.g == 3)
+            && v3_op(fn, j0) == IR[#jmp]
+            && v3_a0(fn, j0) == 1
+            && v3_a2(fn, j0) == 1;
+        if !j0ok { #none } else {
+            (h2, biv2) = v3_check_hdr1(fn, hs, hl, hs, if p_cnt.g == 2 then 1 else 2);
+            (h1, biv1) = if !h2 && p_cnt.g == 3 then v3_check_hdr1(fn, hs, hl, hs, 1) else (false, false);
+            (hok, biv, np) = if h2 then (true, biv2, if p_cnt.g == 2 then 1 else 2) else (h1, biv1, 1);
+            rk = if hok then v3_ret_kind(fn, es, el, hs, biv) else -1;
+            in_ok = hok
+                && rk >= 0
+                && v3_c64(fn, v3_phi(fn, j0, 1, hs), 0)
+                && v3_op(fn, j2) == IR[#jmp]
+                && v3_a0(fn, j2) == 1
+                && v3_inc(fn, v3_phi(fn, j2, 1, hs), hs, if biv then 8 else 1);
+            (sok, si_i) = if in_ok then v3_body_scan_st(fn, bs, bl) else (false, -1);
+            if !sok || v3_im(fn, si_i) != 0 || !v3_addr(fn, v3_a0(fn, si_i), 0, hs, biv) { #none } else {
+                v3_emit_idiom_body(fn, p_cnt.g, np, hs, biv, rk, si_i)
+            }
+        }
+    }
+}
+
+/// Emits 4x8B key-XOR (`dst[i] ^= key`) for `(dst: rdi, key: rsi, cnt: rdx)` or `(dst, cnt, key)`.
+v3_emit_key_xor_4x(r_dst: int, r_key: int, r_cnt: int, ret_cnt: bool) -> [int] | #invalidReg {
+    ok = reg_ok(r_dst)
+        && reg_ok(r_key)
+        && reg_ok(r_cnt)
+        && r_dst != r_key
+        && r_dst != r_cnt
+        && r_key != r_cnt
+        && r_dst != REG[#r10]
+        && r_key != REG[#r10]
+        && r_cnt != REG[#r10];
+    if !ok then #invalidReg else emit_4x_mem_idiom(2, r_dst, r_key, r_cnt, ret_cnt)
+}
+
+local is_bin0(fn: IrFunc, i: int, op: int, u0: int, u1: int) -> bool = v3_op(fn, i) == op
+    && gi(fn.imm, i, 1) == 0
+    && v3_a0(fn, i) == u0
+    && v3_a1(fn, i) == u1;
+
+local is_phi2(fn: IrFunc, p: int, d0: int, s0: int, d1: int, s1: int) -> bool = gi(fn.phi_dsts, p, -1) == d0
+    && gi(fn.phi_srcs, p, -1) == s0
+    && gi(fn.phi_dsts, p + 1, -1) == d1
+    && gi(fn.phi_srcs, p + 1, -1) == s1;
+
+/// Verifies exact canonical 4-block raw-pointer zero/const-fill `(dst, cnt) -> 0` and returns `(ok, val)`.
+v3_match_canonical_fill(fn: IrFunc) -> (bool, int) {
+    (h0, b0, x0) = (gi(fn.block_start, 1, -1), gi(fn.block_start, 2, -1), gi(fn.block_start, 3, -1));
+    e_ok = gi(fn.block_start, 0, -1) == 0
+        && gi(fn.block_len, 0, 0) == 4
+        && v3_op(fn, 0) == IR[#param]
+        && v3_op(fn, 1) == IR[#param]
+        && gi(fn.types, 0, -1) != TY[#f64]
+        && gi(fn.types, 1, -1) == TY[#i64]
+        && v3_c64(fn, 2, 0)
+        && v3_a0(fn, 3) == 1
+        && v3_a2(fn, 3) == 2;
+    h_ok = gi(fn.block_len, 1, 0) == 4
+        && v3_op(fn, h0) == IR[#block_param]
+        && v3_op(fn, h0 + 1) == IR[#block_param]
+        && is_bin0(fn, h0 + 2, IR[#cmp], h0 + 1, 1)
+        && v3_a2(fn, h0 + 2) == CC[#l]
+        && v3_a0(fn, h0 + 3) == h0 + 2;
+    b_ok = gi(fn.block_len, 2, 0) == 7
+        && v3_op(fn, b0) == IR[#const_i64]
+        && fits_i32(gi(fn.imm, b0, 0))
+        && is_bin0(fn, b0 + 1, IR[#store_i64], h0, b0)
+        && v3_c64(fn, b0 + 2, 8)
+        && is_bin0(fn, b0 + 3, IR[#add], h0, b0 + 2)
+        && v3_c64(fn, b0 + 4, 1)
+        && is_bin0(fn, b0 + 5, IR[#add], h0 + 1, b0 + 4)
+        && v3_a2(fn, b0 + 6) == 2;
+    x_ok = gi(fn.block_len, 3, 0) == 2
+        && v3_c64(fn, x0, 0)
+        && v3_op(fn, x0 + 1) == IR[#ret]
+        && v3_a0(fn, x0 + 1) == x0;
+    p_ok = is_phi2(fn, v3_a1(fn, 3), h0, 0, h0 + 1, 2)
+        && is_phi2(fn, v3_a1(fn, b0 + 6), h0, b0 + 3, h0 + 1, b0 + 5);
+    (e_ok && h_ok && b_ok && x_ok && p_ok, gi(fn.imm, b0, 0))
+}
+
+// --- 2. Non-Escaping Frame/Base Memory Disambiguation & Unit Decoding (`x64_inst_sched.zed`) ---
+
+/// Returns `true` iff any instruction in [insts] takes the address of `rbp` or `rsp` (stack escape).
+v3_unit_rbp_escapes(insts: [X64Inst]) -> bool = loop k {
+    initial .esc = false;
+    while k < insts.len && !esc;
+    ins = insts[k];
+    op = ins.op;
+    is_ea = (op == OP[#lea_mem] || op == EXT_OP[#lea_sib])
+        && (ins.src == REG[#rbp] || ins.src == REG[#rsp] || ins.src2 == REG[#rbp] || ins.src2 == REG[#rsp]);
+    is_mv = op == OP[#mov_rr]
+        && (ins.src == REG[#rbp] && ins.dst != REG[#rsp] || ins.src == REG[#rsp] && ins.dst != REG[#rbp]);
+    esc' = is_ea || is_mv;
+}.esc;
+
+/// Returns `true` iff two memory accesses `(base, off, sz)` may alias given `!rbp_esc`.
+v3_mem_may_alias(ab: int, ao: int, asz: int, bb: int, bo: int, bsz: int, rbp_esc: bool) -> bool = if ab >= 0
+    && ab == bb { !(ao + asz <= bo || bo + bsz <= ao) } else if !rbp_esc
+    && ab == REG[#rbp]
+    && ao < 0
+    && bb >= 0
+    && bb != REG[#rbp]
+    && bb != REG[#rsp] { false } else if !rbp_esc
+    && bb == REG[#rbp]
+    && bo < 0
+    && ab >= 0
+    && ab != REG[#rbp]
+    && ab != REG[#rsp] { false } else { true };
+
+/// Decodes a compiled code buffer into `(insts, pcs, next_pcs)`, failing closed on `#decodeError`.
+v3_decode_unit_code(buf: [int]) -> ([X64Inst], [int], [int]) | #decodeError = if buf.len == 0 {
+    #decodeError
+} else {
+    st = loop {
+        initial off = 0;
+        initial .insts: [X64Inst] = [];
+        initial .pcs: [int] = [];
+        initial .npcs: [int] = [];
+        initial .ok = true;
+        while off < buf.len && ok;
+        match decode_inst(buf, off) {
+            #decodeError -> {
+                ok' = false;
+            },
+            r -> {
+                insts*.push(r.inst);
+                pcs*.push(off);
+                npcs*.push(r.next_off);
+                off' = r.next_off;
+            },
+        };
+    };
+    if st.ok then (st.insts, st.pcs, st.npcs) else #decodeError
+};

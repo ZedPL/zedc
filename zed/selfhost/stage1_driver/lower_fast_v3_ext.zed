@@ -1,0 +1,422 @@
+//! PMU-driven Round-3 direct AST fast-lowering & safe helper inlining (`PortCaps = []`) for `stage1_driver/`.
+//!
+//! Directly lowers safe flat-array getters/setters, batched multi-write chains, constant scalar array fills,
+//! branchless `abs_f64`, and small pure scalar/bitwise/2-field-struct helpers. Fail-closed under
+//! `@cryptosafe`, secret parameters, or any type mismatch so `check_call_arg_sound` never misses an error.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import inst.{CC};
+import intern.interner.{interner_resolve_or_empty};
+import ir.{IR, TY};
+import syntax.ast.{arena_expr, arena_stmt};
+import syntax.ast.expr.{ExprBinary, ExprIf};
+import syntax.ast.expr_ops.{BinOp, CallArg};
+import syntax.ast.ids.{ExprId};
+import stage1_driver.ir_build.{
+    irb_block_param,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_open_block,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+};
+import stage1_driver.ir_build_ext.{irb_block_param_ty, irb_const_f64, irb_mark_rc};
+import stage1_driver.lower_arr_fast.{arr_elem_is_fast_scalar, emit_fast_flat_arr_get_or_default};
+import stage1_driver.lower_box.{lookup_struct_layout, s1_struct_is_scalarized};
+import stage1_driver.lower_box_ext.{lbe_const_of, lbe_is_non_bi_imm};
+import stage1_driver.lower_fast_v2.{nf_vreg_range_cls};
+import stage1_driver.lower_fast_v2_ext.{
+    emit_bitwise_v3_fast,
+    emit_f64_abs_branchless,
+    emit_fast_fill_arr_const,
+    emit_int_bin_v3_fast,
+};
+import stage1_driver.lower_fast_v3_ext2.{
+    v3_bind_params,
+    v3_emit_field_val,
+    v3_emit_unary_val,
+    v3_fn_body_id,
+    v3_lookup_uniq_fn,
+    v3_match_f64_abs_if,
+    v3_match_make_filled_loop,
+    v3_match_safe_get_fn,
+    v3_name_of,
+    v3_pack_struct2,
+    v3_ret_matches_sig,
+    v3_same_sc,
+    v3_unwrap_e,
+};
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal};
+import stage1_driver.parse_f64.{parse_f64_lit_bits};
+import stage1_driver.rc_meta.{RC_KIND};
+import stage1_driver.s1_types.{S1Type, atom_tag_id};
+import stage1_driver.types.{FnSig, parse_int_lit_signed};
+
+local V3_K = {
+    #maxDepth -> 3,
+    #maxCallerOps -> 1150,
+    #maxFillCallerOps -> 2400,
+    #maxStmts -> 10,
+    #maxFill -> 1048576,
+};
+
+local try_make_fill(ro: LowerRo, em: Emit, sig: FnSig, avs: [LowerVal], bid: ExprId) -> (Emit, LowerVal)
+    | #noInline {
+    ety = match sig.ret_type { #array(e) -> if arr_elem_is_fast_scalar(e) then e else #void, _ -> #void };
+    (nv, vv) = if arr_elem_is_fast_scalar(ety) && sig.arity == 2 && avs.len == 2 {
+        match (avs[0], avs[1]) {
+            (#val(n, #int), #val(v, vt)) -> if v3_same_sc(vt, ety) then (n, v) else (-1, -1),
+            _ -> (-1, -1),
+        }
+    } else { (-1, -1) };
+    (nk, nc) = lbe_const_of(em.b, Map(), nv);
+    (vk, fw) = if ety is #int {
+        (ok, c) = lbe_const_of(em.b, Map(), vv);
+        (ok && lbe_is_non_bi_imm(c), c)
+    } else if vv >= 0 && vv < em.b.ops.len && gi(em.b.ops, vv, -1) == IR[#const_f64] {
+        (true, gi(em.b.imm, vv, 0))
+    } else { (false, 0) };
+    ok = nk
+        && vk
+        && nc >= 0
+        && nc <= V3_K[#maxFill]
+        && v3_match_make_filled_loop(ro, bid, sig.param_names[0], sig.param_names[1]);
+    if ok then emit_fast_fill_arr_const(ro.mod_env.fns.len, em, nc, fw, ety) else #noInline
+}
+
+local eval_bool_sc(
+    ro: LowerRo,
+    pe: Map(Utf8String, LowerVal),
+    e1: Emit,
+    is_a: bool,
+    vl: int,
+    rhs: ExprId,
+    d: int,
+) -> (Emit, LowerVal) | #noInline {
+    (b1, br) = irb_emit_br_placeholder(e1.b, vl, e1.b.block_start.len);
+    (b2, _) = irb_open_block(b1);
+    (es, j1, v1, be) = if is_a { (Emit(b: b2, exts: e1.exts), -1, 0, br) } else {
+        (ba, ot) = irb_const_i64(b2, 1);
+        (bb, jt) = irb_emit_jmp_placeholder(ba);
+        (Emit(b: irb_open_block(irb_patch_br_else(bb, br, bb.block_start.len))[0], exts: e1.exts), jt, ot, -1)
+    };
+    match eval_e(ro, pe, es, rhs, d + 1) {
+        (e2, #val(vr, #bool)) -> {
+            (b3, jr) = irb_emit_jmp_placeholder(e2.b);
+            (b4, jo, vo) = if is_a {
+                (bz, zf) = irb_const_i64(irb_open_block(irb_patch_br_else(b3, be, b3.block_start.len))[0], 0);
+                (bw, jf) = irb_emit_jmp_placeholder(bz);
+                (bw, jf, zf)
+            } else { (b3, j1, v1) };
+            (b5, jb) = irb_open_block(b4);
+            (b6, pv) = irb_block_param(b5);
+            b7 = irb_patch_jmp_phi(irb_patch_jmp_phi(b6, jr, jb, [pv], [vr]), jo, jb, [pv], [vo]);
+            (Emit(b: b7, exts: e2.exts), #val(pv, #bool))
+        },
+        _ -> #noInline,
+    }
+}
+
+local eval_f64_bin(e2: Emit, op: BinOp, vl: int, vr: int) -> (Emit, LowerVal) | #noInline {
+    fo = match op { #add -> IR[#fadd], #sub -> IR[#fsub], #mul -> IR[#fmul], #div -> IR[#fdiv], _ -> -1 };
+    fc = match op {
+        #eq -> CC[#e],
+        #ne -> CC[#ne],
+        #lt -> CC[#l],
+        #le -> CC[#le],
+        #gt -> CC[#g],
+        #ge -> CC[#ge],
+        _ -> -1,
+    };
+    if fo >= 0 {
+        (b1, o) = irb_emit(e2.b, fo, TY[#f64], vl, vr, 0, 0, 0);
+        (Emit(b: b1, exts: e2.exts), #val(o, #f64))
+    } else if fc >= 0 {
+        (b1, o) = irb_emit(e2.b, IR[#fcmp], TY[#i64], vl, vr, fc, 0, 0);
+        (Emit(b: b1, exts: e2.exts), #val(o, #bool))
+    } else { #noInline }
+}
+
+local eval_bin(ro: LowerRo, pe: Map(Utf8String, LowerVal), em0: Emit, eb: ExprBinary, d: int) -> (
+    Emit,
+    LowerVal,
+)
+    | #noInline = match eval_e(ro, pe, em0, eb.lhs, d + 1) {
+    #noInline -> #noInline,
+    (e1, lv) -> if eb.op is #and || eb.op is #or {
+        match lv { #val(vl, #bool) -> eval_bool_sc(ro, pe, e1, eb.op is #and, vl, eb.rhs, d), _ -> #noInline }
+    } else {
+        match eval_e(ro, pe, e1, eb.rhs, d + 1) {
+            #noInline -> #noInline,
+            (e2, rv) -> match (lv, rv) {
+                (#val(vl, #f64), #val(vr, #f64)) -> eval_f64_bin(e2, eb.op, vl, vr),
+                (#val(vl, #int), #val(vr, #int)) -> emit_int_bin_v3_fast(e2, eb.op, vl, vr),
+                _ -> #noInline,
+            },
+        }
+    },
+};
+
+local eval_if(ro: LowerRo, pe: Map(Utf8String, LowerVal), em0: Emit, ife: ExprIf, d: int) -> (Emit, LowerVal)
+    | #noInline = match ife.else_branch {
+    #none -> #noInline,
+    eb -> {
+        av = v3_match_f64_abs_if(ro, pe, ife, eb);
+        if av >= 0 {
+            (b1, rv) = emit_f64_abs_branchless(em0.b, av);
+            (Emit(b: b1, exts: em0.exts), #val(rv, #f64))
+        } else {
+            match eval_e(ro, pe, em0, ife.cond, d + 1) {
+                (e1, #val(cv, #bool)) -> {
+                    (b1, br) = irb_emit_br_placeholder(e1.b, cv, e1.b.block_start.len);
+                    e1t = Emit(b: irb_open_block(b1)[0], exts: e1.exts);
+                    match eval_e(ro, pe, e1t, ife.then_branch, d + 1) {
+                        (e2, #val(tv, tt)) -> if tt is #int || tt is #f64 || tt is #bool {
+                            (b3, jt) = irb_emit_jmp_placeholder(e2.b);
+                            e2e = Emit(
+                                b: irb_open_block(irb_patch_br_else(b3, br, b3.block_start.len))[0],
+                                exts: e2.exts,
+                            );
+                            match eval_e(ro, pe, e2e, eb, d + 1) {
+                                (e3, #val(ev, et)) -> if v3_same_sc(tt, et) {
+                                    (b6, je) = irb_emit_jmp_placeholder(e3.b);
+                                    (b7, jb) = irb_open_block(b6);
+                                    (b8, pv) = irb_block_param_ty(
+                                        b7,
+                                        if tt is #f64 then TY[#f64] else TY[#i64],
+                                    );
+                                    nb = !(tt is #int)
+                                        || nf_vreg_range_cls(b8, Map(), tv) >= 1
+                                            && nf_vreg_range_cls(b8, Map(), ev) >= 1
+                                            && gi(b8.vreg_rc, tv, 0) == RC_KIND[#none]
+                                            && gi(b8.vreg_rc, ev, 0) == RC_KIND[#none];
+                                    bm = if tt is #int && !nb then irb_mark_rc(b8, pv, RC_KIND[#int]) else b8;
+                                    b9 = irb_patch_jmp_phi(
+                                        irb_patch_jmp_phi(bm, jt, jb, [pv], [tv]),
+                                        je,
+                                        jb,
+                                        [pv],
+                                        [ev],
+                                    );
+                                    (Emit(b: b9, exts: e3.exts), #val(pv, tt))
+                                } else { #noInline },
+                                _ -> #noInline,
+                            }
+                        } else { #noInline },
+                        _ -> #noInline,
+                    }
+                },
+                _ -> #noInline,
+            }
+        }
+    },
+};
+
+local eval_e(ro: LowerRo, pe: Map(Utf8String, LowerVal), em: Emit, eid: ExprId, d: int) -> (Emit, LowerVal)
+    | #noInline = if d > 8 { #noInline } else {
+    u = v3_unwrap_e(ro, eid);
+    match arena_expr(ro.arena, u) {
+        #int(s) -> match parse_int_lit_signed(interner_resolve_or_empty(ro.it, s), false) {
+            #badInt -> #noInline,
+            n -> if lbe_is_non_bi_imm(n) {
+                (b1, v) = irb_const_i64(em.b, n);
+                (Emit(b: b1, exts: em.exts), #val(v, #int))
+            } else { #noInline },
+        },
+        #float(s) -> match parse_f64_lit_bits(interner_resolve_or_empty(ro.it, s)) {
+            #badFloat -> #noInline,
+            bits -> {
+                (b1, v) = irb_const_f64(em.b, bits);
+                (Emit(b: b1, exts: em.exts), #val(v, #f64))
+            },
+        },
+        #bool(bv) -> {
+            (b1, v) = irb_const_i64(em.b, if bv then 1 else 0);
+            (Emit(b: b1, exts: em.exts), #val(v, #bool))
+        },
+        #name(s) -> {
+            nm = interner_resolve_or_empty(ro.it, s);
+            match pe.get(nm) {
+                #notFound -> match ro.mod_env.consts.get(nm) {
+                    #notFound -> #noInline,
+                    cv -> if lbe_is_non_bi_imm(cv) {
+                        (b1, v) = irb_const_i64(em.b, cv);
+                        (Emit(b: b1, exts: em.exts), #val(v, #int))
+                    } else { #noInline },
+                },
+                lv -> (em, lv),
+            }
+        },
+        #field(f) -> match eval_e(ro, pe, em, f.receiver, d + 1) {
+            #noInline -> #noInline,
+            (e1, lv) -> v3_emit_field_val(ro, e1, lv, interner_resolve_or_empty(ro.it, f.field)),
+        },
+        #unary(un) -> match eval_e(ro, pe, em, un.operand, d + 1) {
+            #noInline -> #noInline,
+            (e1, lv) -> v3_emit_unary_val(e1, un.op, lv),
+        },
+        #binary(eb) -> eval_bin(ro, pe, em, eb, d),
+        #if(ife) -> eval_if(ro, pe, em, ife, d),
+        #call(c) -> eval_call(ro, pe, em, c.callee, c.args, d),
+        #block(blk) -> eval_blk(ro, pe, em, blk.stmts, blk.tail, d),
+        _ -> #noInline,
+    }
+};
+
+local eval_call(
+    ro: LowerRo,
+    pe: Map(Utf8String, LowerVal),
+    em: Emit,
+    cal: ExprId,
+    args: [CallArg],
+    d: int,
+) -> (Emit, LowerVal) | #noInline {
+    cn = v3_name_of(ro, cal);
+    if cn == "" { #noInline } else {
+        ev = loop k {
+            initial .ce = em;
+            initial .vs: [LowerVal] = [];
+            initial .ok = true;
+            while k < args.len && ok;
+            r = match args[k].value {
+                #none -> match args[k].label {
+                    #none -> #noInline,
+                    ls -> match pe.get(interner_resolve_or_empty(ro.it, ls)) {
+                        #notFound -> #noInline,
+                        lv -> (ce, lv),
+                    },
+                },
+                ve -> eval_e(ro, pe, ce, ve, d + 1),
+            };
+            (ce', vs', ok') = match r { #noInline -> (ce, vs, false), (e1, lv) -> (e1, vs.push(lv), true) };
+        };
+        is_b = (cn == "bitAnd" || cn == "bitOr" || cn == "bitXor" || cn == "shl" || cn == "shr")
+            && ev.vs.len == 2;
+        if !ev.ok { #noInline } else if is_b {
+            match (ev.vs[0], ev.vs[1]) {
+                (#val(v0, #int), #val(v1, #int)) -> {
+                    (b1, o) = emit_bitwise_v3_fast(ev.ce.b, false, cn, v0, v1);
+                    (Emit(b: b1, exts: ev.ce.exts), #val(o, #int))
+                },
+                _ -> #noInline,
+            }
+        } else {
+            match v3_lookup_uniq_fn(ro, cn) {
+                #none -> {
+                    sl = lookup_struct_layout(ro.mod_env, cn);
+                    if s1_struct_is_scalarized(sl) && sl.fields.len == 2 && args.len == 2 {
+                        v3_pack_struct2(ro, ev.ce, sl, args, ev.vs)
+                    } else { #noInline }
+                },
+                cs -> if cs.ret_type is #array(_) { #noInline } else {
+                    try_inline_fast_v3_call(ro, ev.ce, cs, ev.vs, d + 1)
+                },
+            }
+        }
+    }
+}
+
+local eval_blk(
+    ro: LowerRo,
+    pe0: Map(Utf8String, LowerVal),
+    em: Emit,
+    ss: [int],
+    tl: ExprId | #none,
+    d: int,
+) -> (Emit, LowerVal) | #noInline = match tl {
+    #none -> #noInline,
+    te -> if ss.len > V3_K[#maxStmts] { #noInline } else {
+        st = loop k {
+            initial .ce = em;
+            initial .pe = pe0;
+            initial .ok = true;
+            while k < ss.len && ok;
+            (ce', pe', ok') = match arena_stmt(ro.arena, gi(ss, k, -1)) {
+                #bind(sb) -> if sb.targets.len == 1 {
+                    match sb.targets[0] {
+                        #name(ts) -> {
+                            nm = interner_resolve_or_empty(ro.it, ts);
+                            if pe.contains(nm) { (ce, pe, false) } else {
+                                match eval_e(ro, pe, ce, sb.value, d + 1) {
+                                    (e1, lv) -> (e1, pe.set(nm, lv), true),
+                                    #noInline -> (ce, pe, false),
+                                }
+                            }
+                        },
+                        _ -> (ce, pe, false),
+                    }
+                } else { (ce, pe, false) },
+                _ -> (ce, pe, false),
+            };
+        };
+        if !st.ok { #noInline } else { eval_e(ro, st.pe, st.ce, te, d) }
+    },
+};
+
+/// Direct Round-3 AST fast-lowering hook for `#if`-guarded safe array getters, constant fills, branchless
+/// `abs_f64`, and small pure straight-line scalar/bitwise/2-field-struct helpers. Keeps `#else` getters and
+/// array setters on the standard `ir_opt_inline` + `ir_opt_arr_uniq` path and caps caller growth below
+/// `HUGE_CALLER_ORIG_OPS`.
+try_inline_fast_v3_call(ro: LowerRo, em0: Emit, sig: FnSig, avs: [LowerVal], depth: int) -> (Emit, LowerVal)
+    | #noInline {
+    ok0 = depth <= V3_K[#maxDepth]
+        && !ro.is_cryptosafe
+        && !sig.is_cryptosafe
+        && sig.init_sec_gpr == 0
+        && !sig.is_foreign
+        && sig.unit_idx == ro.unit_idx
+        && sig.sym_idx != ro.cur_fn_idx
+        && avs.len == sig.arity
+        && em0.b.ops.len <= V3_K[#maxFillCallerOps];
+    if !ok0 { #noInline } else {
+        match v3_bind_params(sig, avs) {
+            #bad -> #noInline,
+            pe -> {
+                bid = v3_fn_body_id(ro, sig);
+                fc = ro.mod_env.fns.len;
+                if bid < 0 { #noInline } else {
+                    match try_make_fill(ro, em0, sig, avs, bid) {
+                        #noInline -> if em0.b.ops.len > V3_K[#maxCallerOps] || sig.ret_type is #array(_) {
+                            #noInline
+                        } else {
+                            match v3_match_safe_get_fn(ro, sig) {
+                                (ety, dc) -> match (avs[0], avs[1]) {
+                                    (#arr(ap, _, _), #val(iv, #int)) -> {
+                                        (b1, toob) = irb_const_i64(em0.b, atom_tag_id("outOfBounds"));
+                                        (b2, dv) = if ety is #f64 then irb_const_f64(
+                                            b1,
+                                            dc,
+                                        ) else irb_const_i64(b1, dc);
+                                        (e1, rv) = emit_fast_flat_arr_get_or_default(
+                                            fc,
+                                            Emit(b: b2, exts: em0.exts),
+                                            ap,
+                                            ety,
+                                            iv,
+                                            dv,
+                                            toob,
+                                        );
+                                        (e1, #val(rv, ety))
+                                    },
+                                    _ -> #noInline,
+                                },
+                                #none -> match eval_e(ro, pe, em0, bid, depth) {
+                                    #noInline -> #noInline,
+                                    (e1, lv) -> if v3_ret_matches_sig(sig.ret_type, lv) then (
+                                        e1,
+                                        lv,
+                                    ) else #noInline,
+                                },
+                            }
+                        },
+                        res -> res,
+                    }
+                }
+            },
+        }
+    }
+}

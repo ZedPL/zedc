@@ -1,0 +1,493 @@
+//! Round-3 PMU-driven extension helpers for IV-SR, store-sinking/S2L forwarding, and `s1_box_alloc_rc`
+//! (`int_mask > 0`) temporary box elimination (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_validate};
+import lower_bigint.{IR_INT_RC_GUARD};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like, ir_remap_inst};
+import stage1_driver.ir_opt_rc_coalesce.{rc_count_uses};
+import stage1_driver.lower_frames.{ExtPool};
+
+local K = { #slot -> 8, #max_sh -> 6, #small_int -> 1152921504606846976 };
+
+local b2i(c: bool) -> int = if c then 1 else 0;
+
+/// Re-exports exact per-vreg SSA use counts across `a0`/`a1`/`a2`, `call_args`, and `phi_srcs`.
+ivsr_use_counts(f: IrFunc) -> [int] = rc_count_uses(f);
+
+/// Returns `true` iff [v] is a constant shift count in `1..=6` (multipliers `2..=64`).
+ivsr_is_const_sh(f: IrFunc, v: int) -> bool = v >= 0
+    && gi(f.ops, v, -1) == IR[#const_i64]
+    && gi(f.imm, v, 0) >= 1
+    && gi(f.imm, v, 0) <= K[#max_sh];
+
+/// Finds a unique loop-interior `IR_ADD(src, inv)` (`sh == false`) or `IR_SHL(src, 1..=6)` consumer.
+ivsr_find_unique_use(
+    f: IrFunc,
+    mask: [int],
+    vblk: [int],
+    dom: DomTree,
+    ph: (int, int),
+    uses: [int],
+    src: int,
+    sh: bool,
+) -> (int, int) = if gi(uses, src, 0) != 1 { (-1, -1) } else {
+    (pre, hdr) = ph;
+    tgt = if sh then IR[#shl] else IR[#add];
+    st = loop u {
+        initial .uid = -1;
+        initial .arg = -1;
+        while u < f.ops.len && uid < 0;
+        if u > src
+            && gi(mask, gi(vblk, u, -1), 0) == 1
+            && gi(f.ops, u, -1) == tgt
+            && gi(f.types, u, -1) == TY[#i64]
+            && gi(f.imm, u, -1) == 0
+            && gi(f.secret, u, 0) == 0 {
+            (x0, x1) = (gi(f.a0, u, -1), gi(f.a1, u, -1));
+            if sh {
+                if x0 == src && ivsr_is_const_sh(f, x1) {
+                    (uid', arg') = (u, x1);
+                };
+            } else {
+                b = if x0 == src && x1 != src { x1 } else if x1 == src && x0 != src { x0 } else { -1 };
+                vb = if b >= 0 then gi(vblk, b, -1) else -1;
+                if vb >= 0 && vb <= pre && vb < hdr && ir_dom_dominates(dom, vb, pre) {
+                    (uid', arg') = (u, b);
+                };
+            };
+        };
+    };
+    (st.uid, st.arg)
+};
+
+local has_live_use(f: IrFunc, dr: [int], v: int, sk_u: int, ps: int, pe: int, sk_d: int) -> bool {
+    op_use = loop u {
+        initial .hit = false;
+        while u < f.ops.len && !hit;
+        if u != sk_u && gi(dr, u, 0) == 0 {
+            (op, x0, x1, x2) = (gi(f.ops, u, -1), gi(f.a0, u, -1), gi(f.a1, u, -1), gi(f.a2, u, -1));
+            ch = ir_uses_call_args(op)
+                && loop k {
+                    initial .h = false;
+                    while k < x2 && !h;
+                    h' = gi(f.call_args, x1 + k, -1) == v;
+                }.h;
+            hit' = ir_uses_a0(op) && x0 == v || ir_uses_a1(op) && x1 == v || ir_uses_a2(op) && x2 == v || ch;
+        };
+    }.hit;
+    op_use
+        || loop p {
+            initial .hit = false;
+            while p < f.phi_srcs.len && !hit;
+            sk = sk_d >= 0 && p >= ps && p < pe && gi(f.phi_dsts, p, -1) == sk_d;
+            hit' = !sk && gi(f.phi_srcs, p, -1) == v;
+        }.hit
+}
+
+/// Computes `need_phi[c]` (`1` iff candidate target `cand_ts[c]` has a live external use outside [drop]).
+ivsr_compute_need_phi(f: IrFunc, drop: [int], cand_ts: [int]) -> [int] = loop c {
+    initial .np = fill_ints(cand_ts.len, 0);
+    while c < cand_ts.len;
+    np' = si(np, c, b2i(has_live_use(f, drop, gi(cand_ts, c, -1), -1, 0, 0, -1)));
+}.np;
+
+/// Identifies basic IVs made dead after IV-SR: returns `(dead_bp_mask, updated_drop)`.
+ivsr_find_dead_ivs(f: IrFunc, latch: int, bps: [int], nxts: [int], drop0: [int]) -> ([int], [int]) {
+    lj = gi(f.block_start, latch, 0) + gi(f.block_len, latch, 0) - 1;
+    (lps, lpe) = (gi(f.a1, lj, 0), gi(f.a1, lj, 0) + gi(f.a2, lj, 0));
+    st = loop k {
+        initial .dbp = fill_ints(f.ops.len, 0);
+        initial .dr = drop0;
+        while k < bps.len;
+        (bp, nxt) = (gi(bps, k, -1), gi(nxts, k, -1));
+        ok = bp >= 0
+            && nxt >= 0
+            && gi(dr, bp, 0) == 0
+            && gi(dr, nxt, 0) == 0
+            && gi(f.imm, nxt, -1) == 0
+            && gi(f.secret, nxt, 0) == 0
+            && !has_live_use(f, dr, bp, nxt, 0, 0, -1)
+            && !has_live_use(f, dr, nxt, -1, lps, lpe, bp);
+        (dbp', dr') = if ok then (si(dbp, bp, 1), si(si(dr, bp, 1), nxt, 1)) else (dbp, dr);
+    };
+    (st.dbp, st.dr)
+}
+
+local add_li_nc(f: IrFunc, sn: [int], c: int, ok: bool, v: int, mask: [int], vblk: [int]) -> ([int], int) {
+    op = if ok && v >= 0 && v < sn.len then gi(f.ops, v, -1) else -1;
+    vb = if op >= 0 && op != IR[#const_i64] && op != IR[#const_f64] then gi(vblk, v, -1) else -1;
+    if vb >= 0 && gi(mask, vb, 0) == 0 && gi(sn, v, 1) == 0 then (si(sn, v, 1), c + 1) else (sn, c)
+}
+
+/// Computes `(header_phis, non_const_live_ins)` for a natural loop so immediates do not bloat pressure.
+ivsr_loop_pressure(f: IrFunc, mask: [int], vblk: [int], hdr: int, max_li: int) -> (int, int) {
+    (hs, hl) = (gi(f.block_start, hdr, 0), gi(f.block_len, hdr, 0));
+    phis = loop k {
+        initial .c = 0;
+        while k < hl;
+        c' = c + b2i(gi(f.ops, hs + k, -1) == IR[#block_param]);
+    }.c;
+    li = loop i {
+        initial .sn = fill_ints(f.ops.len, 0);
+        initial .cnt = 0;
+        while i < f.ops.len && cnt <= max_li;
+        if gi(mask, gi(vblk, i, -1), 0) == 1 {
+            (op, x0, x1, x2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+            (s0, c0) = add_li_nc(f, sn, cnt, ir_uses_a0(op), x0, mask, vblk);
+            (s1, c1) = add_li_nc(f, s0, c0, ir_uses_a1(op), x1, mask, vblk);
+            (s2, c2) = add_li_nc(f, s1, c1, ir_uses_a2(op), x2, mask, vblk);
+            arr = if op == IR[#jmp] then f.phi_srcs else f.call_args;
+            st = loop k {
+                initial .s = s2;
+                initial .c = c2;
+                while (ir_uses_call_args(op) || op == IR[#jmp]) && k < x2 && c <= max_li;
+                (s', c') = add_li_nc(f, s, c, true, gi(arr, x1 + k, -1), mask, vblk);
+            };
+            (sn', cnt') = (st.s, st.c);
+        };
+    }.cnt;
+    (phis, li)
+}
+
+/// Filters tracked DSE stores across a load at `(lb, lo)`, keeping `.rodata` and disjoint same-base slots.
+ss_filter_dse_load(sb: [int], so: [int], lb: int, lo: int, is_ro: bool) -> ([int], [int]) = if is_ro {
+    (sb, so)
+} else {
+    st = loop k {
+        initial .nb: [int] = [];
+        initial .no: [int] = [];
+        while k < sb.len;
+        (b, o) = (gi(sb, k, -1), gi(so, k, 0));
+        d = o - lo;
+        if b == lb && (d >= K[#slot] || d <= -K[#slot]) {
+            (nb', no') = (nb.push(b), no.push(o));
+        };
+    };
+    (st.nb, st.no)
+};
+
+local struct S2lEnt { b: int, o: int, v: int, isf: int }
+
+local upd_s2l(es: [S2lEnt], b: int, o: int, v: int, isf: int) -> [S2lEnt] = loop k {
+    initial .out: [S2lEnt] = [];
+    while k < es.len;
+    e = es[k];
+    d = e.o - o;
+    if e.b == b && (d >= K[#slot] || d <= -K[#slot]) {
+        out' = out.push(e);
+    };
+}.out.push(S2lEnt(b:, o:, v:, isf:));
+
+/// Fail-closed intra-block Store-to-Load Forwarding (`store [p+off], v ... load [p+off] -> v`).
+ss_intra_block_s2l(f: IrFunc) -> (IrFunc, int) {
+    n = f.ops.len;
+    sc = loop b {
+        initial .fwd = fill_ints(n, -1);
+        initial .cnt = 0;
+        while b < f.num_blocks;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        inn = loop k {
+            initial .fw = fwd;
+            initial .cc = cnt;
+            initial .es: [S2lEnt] = [];
+            while k < bl;
+            (idx, op) = (bs + k, gi(f.ops, bs + k, -1));
+            if ir_is_call(op) || op == IR[#wipe] || gi(f.secret, idx, 0) != 0 {
+                es' = [];
+            } else if op == IR[#store_i64] || op == IR[#store_f64] {
+                es' = upd_s2l(
+                    es,
+                    gi(f.a0, idx, -1),
+                    gi(f.imm, idx, 0),
+                    gi(f.a1, idx, -1),
+                    b2i(op == IR[#store_f64]),
+                );
+            } else if op == IR[#load_i64] || op == IR[#load_f64] {
+                (lb, lo, lf) = (gi(f.a0, idx, -1), gi(f.imm, idx, 0), b2i(op == IR[#load_f64]));
+                hit = loop m {
+                    initial .rv = -1;
+                    while m < es.len && rv < 0;
+                    rv' = if es[m].b == lb && es[m].o == lo && es[m].isf == lf then es[m].v else rv;
+                }.rv;
+                if hit >= 0 {
+                    (fw', cc') = (si(fw, idx, hit), cc + 1);
+                };
+            };
+        };
+        (fwd', cnt') = (inn.fw, inn.cc);
+    };
+    if sc.cnt == 0 { (f, 0) } else {
+        vm = loop i {
+            initial .m = fill_ints(n, -1);
+            initial .cur = 0;
+            while i < n;
+            rv = gi(sc.fwd, i, -1);
+            (m', cur') = if rv >= 0 then (si(m, i, gi(m, rv, rv)), cur) else (si(m, i, cur), cur + 1);
+        }.m;
+        cand = loop b {
+            initial .acc = ir_empty_like(f);
+            while b < f.num_blocks;
+            (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+            a2 = loop k {
+                initial .a = acc;
+                while k < bl;
+                a' = if gi(sc.fwd, bs + k, -1) < 0 {
+                    ir_remap_inst(f, bs + k, vm, 0, f.num_blocks, false, a)
+                } else { a };
+            }.a;
+            acc' = a2 with {
+                num_blocks = a2.num_blocks + 1,
+                block_start = a2.block_start.push(ns),
+                block_len = a2.block_len.push(a2.ops.len - ns),
+            };
+        }.acc;
+        if ir_validate(cand) is [int] then (cand, sc.cnt) else (f, 0)
+    }
+}
+
+local is_sm(f: IrFunc, v: int, ty: int) -> bool = ty == TY[#f64]
+    || {
+        (op, im) = (gi(f.ops, v, -1), gi(f.imm, v, 0));
+        if op == IR[#const_i64] { im > 0 - K[#small_int] && im < K[#small_int] } else {
+            op == IR[#f64_to_bits]
+                || op == IR[#fcmp]
+                || op == IR[#f2i]
+                || im == 0 && (op >= IR[#add] && op <= IR[#select] || op >= IR[#popcnt] && op <= IR[#tzcnt])
+        }
+    };
+
+local enm(ex: ExtPool, fc: int, sym: int) -> Utf8String = if sym >= fc
+    && sym - fc < ex.names.len then ex.names[sym - fc] else "";
+
+local sl_has(a: [int], s: int, l: int, tgt: int) -> bool = loop k {
+    initial .h = false;
+    while s >= 0 && k < l && s + k < a.len && !h;
+    h' = gi(a, s + k, -1) == tgt;
+}.h;
+
+local struct RcPlan {
+    ok: bool,
+    hdr: [int],
+    sv: [int],
+    st: [int],
+    del: [int],
+    lds: [int],
+    lvs: [int],
+    drps: [int],
+}
+
+local rej_rc() -> RcPlan = RcPlan(ok: false, hdr: [], sv: [], st: [], del: [], lds: [], lvs: [], drps: []);
+
+local step_rc_use(
+    f: IrFunc,
+    ex: ExtPool,
+    fc: int,
+    vb: [int],
+    uc: [int],
+    ab: int,
+    i: int,
+    j: int,
+    p: RcPlan,
+    seen: bool,
+) -> (RcPlan, bool) {
+    (op, u0, u1, u2) = (gi(f.ops, j, -1), gi(f.a0, j, -1), gi(f.a1, j, -1), gi(f.a2, j, -1));
+    (h0, h12) = (ir_uses_a0(op) && u0 == i, ir_uses_a1(op) && u1 == i || ir_uses_a2(op) && u2 == i);
+    ca = ir_uses_call_args(op) && sl_has(f.call_args, u1, u2, i);
+    ph = op == IR[#jmp] && sl_has(f.phi_srcs, u1, u2, i);
+    nw = gi(p.hdr, 0, 0);
+    if !(h0 || h12 || ca || ph) { (p, seen) } else if j <= i || h12 || ph || gi(f.secret, j, 0) != 0 {
+        (p with { ok = false }, seen)
+    } else if (op == IR[#store_i64] || op == IR[#store_f64]) && h0 && !ca {
+        (dp, isf) = (gi(f.imm, j, -1), op == IR[#store_f64]);
+        k = dp div 8;
+        oks = gi(vb, j, -1) == ab
+            && !seen
+            && dp >= 0
+            && k * 8 == dp
+            && k < nw
+            && gi(p.sv, k, -1) < 0
+            && u1 >= 0
+            && u1 != i
+            && (gi(f.types, u1, -1) == TY[#f64]) == isf;
+        (
+            if oks then p with {
+                sv = si(p.sv, k, u1),
+                st = si(p.st, k, if isf then TY[#f64] else TY[#i64]),
+                del = p.del.push(j),
+            } else p with { ok = false },
+            seen,
+        )
+    } else if (op == IR[#load_i64] || op == IR[#load_f64]) && h0 && !ca {
+        (dp, isf) = (gi(f.imm, j, -1), op == IR[#load_f64]);
+        k = dp div 8;
+        v = if dp >= 0 && k * 8 == dp && k < nw then gi(p.sv, k, -1) else -1;
+        okl = v >= 0 && (gi(p.st, k, -1) == TY[#f64]) == isf && (gi(f.types, j, -1) == TY[#f64]) == isf;
+        (
+            if okl then p with { lds = p.lds.push(j), lvs = p.lvs.push(v), del = p.del.push(j) } else p with {
+                ok = false,
+            },
+            seen || gi(vb, j, -1) == ab,
+        )
+    } else if op == IR[#call]
+        && !h0
+        && ca
+        && u2 == 1
+        && gi(f.call_args, u1, -1) == i
+        && enm(ex, fc, u0) == "s1_rc_drop"
+        && gi(uc, j, 1) == 0 { (p with { drps = p.drps.push(j) }, seen || gi(vb, j, -1) == ab) } else {
+        (p with { ok = false }, seen)
+    }
+}
+
+local plan_rc(f: IrFunc, ex: ExtPool, fc: int, vb: [int], uc: [int], i: int, idrp: int) -> RcPlan {
+    (cs, cl, ab) = (gi(f.a1, i, 0), gi(f.a2, i, 0), gi(vb, i, -1));
+    okc = ab >= 0
+        && gi(f.ops, i, -1) == IR[#call]
+        && gi(f.secret, i, 0) == 0
+        && cl == 3
+        && enm(ex, fc, gi(f.a0, i, -1)) == "s1_box_alloc_rc";
+    (a0, a1, a2) = if okc then (
+        gi(f.call_args, cs, -1),
+        gi(f.call_args, cs + 1, -1),
+        gi(f.call_args, cs + 2, -1),
+    ) else (-1, -1, -1);
+    (nw, pm, im) = (gi(f.imm, a0, 0), gi(f.imm, a1, -1), gi(f.imm, a2, -1));
+    okh = okc
+        && gi(f.ops, a0, -1) == IR[#const_i64]
+        && gi(f.ops, a1, -1) == IR[#const_i64]
+        && gi(f.ops, a2, -1) == IR[#const_i64]
+        && nw >= 1
+        && nw <= 16
+        && pm >= 0
+        && pm < shl(1, nw)
+        && im > 0
+        && im < shl(1, nw)
+        && bitAnd(pm, im) == 0;
+    if !okh { rej_rc() } else {
+        p0 = rej_rc() with {
+            ok = true,
+            hdr = [nw, pm, im],
+            sv = fill_ints(nw, -1),
+            st = fill_ints(nw, -1),
+            del = [i],
+        };
+        sc = loop j {
+            initial .p = p0;
+            initial .sn = false;
+            while j < f.ops.len && p.ok;
+            (p', sn') = step_rc_use(f, ex, fc, vb, uc, ab, i, j, p, sn);
+        }.p;
+        ck = loop k {
+            initial .g = sc.ok && sc.drps.len >= 1;
+            initial .ni = false;
+            while k < nw && g;
+            (v, ty) = (gi(sc.sv, k, -1), gi(sc.st, k, -1));
+            if bitAnd(pm, shl(1, k)) != 0 {
+                g' = v < 0 || ty == TY[#i64];
+            } else if bitAnd(im, shl(1, k)) != 0 && v >= 0 {
+                (g', ni') = (ty == TY[#i64], ni || !is_sm(f, v, ty));
+            };
+        };
+        if ck.g && (!ck.ni || idrp >= 0) then sc else rej_rc()
+    }
+}
+
+local apply_rc(f: IrFunc, pl: RcPlan, idrp: int) -> IrFunc {
+    (nw, pm, im) = (gi(pl.hdr, 0, 0), gi(pl.hdr, 1, 0), gi(pl.hdr, 2, 0));
+    (rcd, rcf) = (gi(f.a0, gi(pl.drps, 0, 0), -1), gi(f.imm, gi(pl.drps, 0, 0), 0));
+    ds = loop k {
+        initial .sy: [int] = [];
+        initial .vs: [int] = [];
+        initial .fl: [int] = [];
+        while k < nw;
+        (v, ty) = (gi(pl.sv, k, -1), gi(pl.st, k, -1));
+        if v >= 0 && bitAnd(pm, shl(1, k)) != 0 && rcd >= 0 {
+            (sy', vs', fl') = (sy.push(rcd), vs.push(v), fl.push(rcf));
+        } else if v >= 0 && bitAnd(im, shl(1, k)) != 0 && !is_sm(f, v, ty) && idrp >= 0 {
+            (sy', vs', fl') = (sy.push(idrp), vs.push(v), fl.push(IR_INT_RC_GUARD));
+        };
+    };
+    vm0 = loop i {
+        initial .m = fill_ints(f.ops.len, -1);
+        initial .cur = 0;
+        while i < f.ops.len;
+        dl = sl_has(pl.del, 0, pl.del.len, i);
+        dp = !dl && sl_has(pl.drps, 0, pl.drps.len, i);
+        (m', cur') = if dp then (m, cur + ds.sy.len) else if dl then (m, cur) else (si(m, i, cur), cur + 1);
+    }.m;
+    vm = loop k {
+        initial .m = vm0;
+        while k < pl.lds.len;
+        m' = si(m, gi(pl.lds, k, 0), gi(vm0, gi(pl.lvs, k, 0), -1));
+    }.m;
+    loop b {
+        initial .acc = ir_empty_like(f);
+        while b < f.num_blocks;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        a2 = loop k {
+            initial .a = acc;
+            while k < bl;
+            idx = bs + k;
+            dl = sl_has(pl.del, 0, pl.del.len, idx);
+            a' = if !dl && sl_has(pl.drps, 0, pl.drps.len, idx) {
+                loop d {
+                    initial .ea = a;
+                    while d < ds.sy.len;
+                    ea' = ea with {
+                        ops = ea.ops.push(IR[#call]),
+                        types = ea.types.push(TY[#i64]),
+                        a0 = ea.a0.push(gi(ds.sy, d, 0)),
+                        a1 = ea.a1.push(ea.call_args.len),
+                        a2 = ea.a2.push(1),
+                        imm = ea.imm.push(gi(ds.fl, d, 0)),
+                        secret = ea.secret.push(0),
+                        call_args = ea.call_args.push(gi(vm, gi(ds.vs, d, 0), 0)),
+                    };
+                }.ea
+            } else if dl { a } else { ir_remap_inst(f, idx, vm, 0, f.num_blocks, false, a) };
+        }.a;
+        acc' = a2 with {
+            num_blocks = a2.num_blocks + 1,
+            block_start = a2.block_start.push(ns),
+            block_len = a2.block_len.push(a2.ops.len - ns),
+        };
+    }.acc
+}
+
+/// Eliminates non-escaping `s1_box_alloc_rc(nw, ptr_mask, int_mask)` boxes (`int_mask > 0`) with 0 leaks.
+tbe_elim_rc_int_boxes(irf: IrFunc, exts: ExtPool, fn_cnt: int) -> (IrFunc, int, int) = if irf.cryptosafe
+    || irf.ops.len == 0
+    || irf.num_blocks <= 0 { (irf, 0, 0) } else {
+    idrp = match exts.by_name.get("s1_int_drop") { #notFound -> -1, idx -> fn_cnt + idx };
+    res = loop pass {
+        initial .cur = irf;
+        initial .na = 0;
+        initial .nr = 0;
+        initial .go = true;
+        while pass < 16 && go;
+        (cur', na', nr', go') = match ir_build_block_map(cur) {
+            #invalidIr -> (cur, na, nr, false),
+            vb -> {
+                uc = rc_count_uses(cur);
+                hit = loop i {
+                    initial .pl = rej_rc();
+                    while i < cur.ops.len && !pl.ok;
+                    pl' = plan_rc(cur, exts, fn_cnt, vb, uc, i, idrp);
+                }.pl;
+                cand = if hit.ok then apply_rc(cur, hit, idrp) else cur;
+                if hit.ok && ir_validate(cand) is [int] then (cand, na + 1, nr + hit.drps.len, true) else (
+                    cur,
+                    na,
+                    nr,
+                    false,
+                )
+            },
+        };
+    };
+    (res.cur, res.na, res.nr)
+};

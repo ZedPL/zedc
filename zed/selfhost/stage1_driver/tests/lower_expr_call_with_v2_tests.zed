@@ -1,0 +1,485 @@
+//! Unit, IR-inspection, strict zero-leak runtime, and fail-closed negative-control tests for the `v2` fast
+//! lowering paths across `lower_expr`, `lower_expr_fast_ext`, `lower_call`, `lower_closure`, `lower_agg`,
+//! `lower_ctrl`, `lower_guard`, and `lower_with` (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import inst.{OP};
+import ir.{IR_CALL, IR_CALL_INDIRECT, IR_CALL_WORD, IR_F64_TO_BITS, IR_RET, IR_RET_WORD, IrFunc, TY_I64};
+import ir_validate.{ir_validate};
+import isa_tiers.{isa_inst_is_doit_safe};
+import mop_checks.{decode_with_pcs};
+import mop_verify.{VerifyReport, verify_machine_code};
+import stage1_driver.ir_build.{irb_const_i64, irb_emit_jmp_placeholder, irb_new, irb_open_block};
+import stage1_driver.ir_build.{irb_patch_jmp_phi};
+import stage1_driver.closure_plan.{plan_workspace_closures};
+import stage1_driver.lower_expr.{lower_fn_to_ir_with_closures};
+import stage1_driver.lower_expr_fast_ext.{is_clean_tuple_slot, trace_known_closure_pair};
+import stage1_driver.lower_frames.{Emit, ext_pool_new};
+import stage1_driver.lower_guard.{irb_try_pop_trailing_jmp};
+import stage1_driver.mod_graph.{build_workspace_env};
+import stage1_driver.rodata.{rodata_pool_new};
+import stage1_driver.static_check.{run_unit_static_checks};
+import stage1_driver.types.{FnSig, ModuleEnv};
+import stage1_driver.verify_unit.{compile_one_verified_unit};
+import x64_abi_consts.{ABI};
+
+struct BoxedState { a: int, b: int, xs: [int], ys: [f64], name: Utf8String }
+
+local TK = { #i64Max -> 9223372036854775807, #loopN -> 32 };
+
+/// Self-recursive local 2-tuple function exercising `IR_RET_WORD`, `IR_CALL_WORD`, early `return`, and joins.
+local tuple2_rec_step(xs: [int], n: int) -> ([int], int) {
+    if n <= 0 {
+        return (xs, xs.len);
+    };
+    if n == 1 { (xs.push(101), xs.len + 1) } else {
+        (xs1, acc) = tuple2_rec_step(xs.push(n), n - 1);
+        (xs1, acc + n)
+    }
+}
+
+/// Public (non-local) 2-tuple function negative control (must remain boxed `IR_RET`).
+pub_tuple2_boxed(xs: [int], k: int) -> ([int], int) = (xs.push(k), k * 2);
+
+local update_state_ctor(s: BoxedState, v: int, f: f64) -> BoxedState = BoxedState(
+    a: s.a,
+    b: s.b + v,
+    xs: s.xs.push(v),
+    ys: if v mod 2 == 0 { s.ys.push(f) } else { s.ys },
+    name: s.name,
+);
+
+local helper_add2(a: int, b: int) -> int = a + b;
+
+local helper_f64_bits(x: f64, y: f64) -> f64 = x * y + 0.125;
+
+local opt_arr_len(xs: [int] | #none) -> int = xs.len;
+
+@cryptosafe
+local cs_v2_probe(pub_k: int, sec: int) -> int {
+    p = (sec, pub_k);
+    (a, b) = p;
+    bitXor(a, b) + 1
+}
+
+local count_op(fn: IrFunc, target: int) -> int = loop i {
+    initial .c = 0;
+    while i < fn.ops.len;
+    c' = if gi(fn.ops, i, -1) == target then c + 1 else c;
+}.c;
+
+local has_ext(names: [Utf8String], target: Utf8String) -> bool = loop i {
+    initial .hit = false;
+    while i < names.len && !hit;
+    hit' = names[i] == target;
+}.hit;
+
+local non_ret_calls_ext(fn: IrFunc, exts: [Utf8String], fn_cnt: int, target: Utf8String) -> bool {
+    ei = loop i {
+        initial .f = -1;
+        while i < exts.len && f < 0;
+        f' = if exts[i] == target then i else f;
+    }.f;
+    ei >= 0
+        && loop b {
+            initial .hit = false;
+            while b < fn.block_start.len && !hit;
+            (bs, bl) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+            if bl > 0 && gi(fn.ops, bs + bl - 1, -1) != IR_RET {
+                hit' = loop j {
+                    initial .h = false;
+                    while j < bl && !h;
+                    h' = gi(fn.ops, bs + j, -1) == IR_CALL && gi(fn.a0, bs + j, -1) == fn_cnt + ei;
+                }.h;
+            };
+        }.hit
+}
+
+local all_insts_doit_safe(code: [int]) -> bool = match decode_with_pcs(code) {
+    #decodeError -> false,
+    dec -> loop i {
+        initial .ok = true;
+        while i < dec.insts.len && ok;
+        op = dec.insts[i].op;
+        ok' = op == OP[#jcc_rel32] || isa_inst_is_doit_safe(op);
+    }.ok,
+};
+
+local lower_named(src: Utf8String, fn_name: Utf8String) -> (IrFunc, FnSig, [Utf8String])
+    | #fail = match build_workspace_env(Map().set("main", src), "main") {
+    #err(_) -> #fail,
+    ws0 -> {
+        ws = plan_workspace_closures(ws0).ws;
+        idx = loop i {
+            initial .f = -1;
+            while i < ws.fns.len && f < 0;
+            f' = if ws.fns[i].name == fn_name then i else f;
+        }.f;
+        if idx < 0 || idx >= ws.fns.len { #fail } else {
+            sig = ws.fns[idx];
+            match ws.units[sig.unit_idx] {
+                #outOfBounds -> #fail,
+                unit -> match run_unit_static_checks(
+                    unit.arena,
+                    unit.it,
+                    unit.top_decls,
+                    unit.scope.struct_by_name,
+                ) {
+                    #err(_) -> #fail,
+                    #ok -> match lower_fn_to_ir_with_closures(
+                        unit.arena,
+                        unit.it,
+                        unit.scope,
+                        sig,
+                        ext_pool_new(),
+                        rodata_pool_new(),
+                    ) {
+                        #err(_) -> #fail,
+                        out -> (out.irf, sig, out.exts.names),
+                    },
+                },
+            }
+        }
+    },
+};
+
+local min_mod_env() -> ModuleEnv | #fail = match build_workspace_env(
+    Map().set("main", "main() -> int = 0;\n"),
+    "main",
+) {
+    #err(_) -> #fail,
+    ws -> match ws.units[0] { #outOfBounds -> #fail, u -> u.scope },
+};
+
+local verify_x64(irf: IrFunc, sig: FnSig, check_doit: bool) -> bool = match ir_validate(irf) {
+    (#invalidIr | #cryptoViolation) -> false,
+    _ -> match compile_one_verified_unit(
+        irf,
+        sig,
+        ABI[#ra_max_callee_gprs],
+        ABI[#ra_max_caller_gprs],
+        ABI[#ra_max_xmms],
+    ) {
+        #err(_) -> false,
+        unit -> {
+            rep = verify_machine_code(unit.code, unit.reloc_offs, unit.host_features, false, 0, 0);
+            rep is VerifyReport && (!check_doit || all_insts_doit_safe(unit.code))
+        },
+    },
+};
+
+/// Test 1: 2-tuple register-pair ABI (`IR_RET_WORD`/`IR_CALL_WORD`), `IR_F64_TO_BITS`, and negative controls.
+local test_tuple2_ret_word_and_joins() -> bool {
+    (xs_out, tot) = tuple2_rec_step([], 8);
+    ok_rec = xs_out.len == 8 && tot == 43 && (xs_out[0] else #outOfBounds -> -1) == 8;
+    // Mixed `#agg` vs `#boxed` branch join and mismatched slot fallback.
+    (j_xs, j_k) = if tot > 20 { tuple2_rec_step([1], 2) } else { pub_tuple2_boxed([1], 2) };
+    (b_xs, b_k) = if tot < 0 { tuple2_rec_step([1], 2) } else { pub_tuple2_boxed([1], 5) };
+    ok_join = j_xs.len == 3 && j_k == 5 && b_xs.len == 2 && b_k == 10;
+    // `f64` + RC 2-tuple literal roundtrip & mismatched slot union join.
+    (fv, sv) = (3.5, "ok");
+    mix_t = if tot > 0 { (1, 2) } else { (1, #none) };
+    (m0, m1) = mix_t;
+    ok_mix = fv == 3.5 && sv == "ok" && m0 == 1 && match m1 { #none -> false, n -> n == 2 };
+    ok_clean = match min_mod_env() {
+        #fail -> false,
+        me -> is_clean_tuple_slot(me, #int)
+            && is_clean_tuple_slot(me, #f64)
+            && is_clean_tuple_slot(me, #array(#int))
+            && !is_clean_tuple_slot(me, #any)
+            && !is_clean_tuple_slot(me, #union([#int, #atom("none")])),
+    };
+    src = "local t2_rec(xs: [int], n: int) -> ([int], int) {\n"
+        ++ "    if n <= 0 { return (xs, 0); };\n"
+        ++ "    (a, b) = t2_rec(xs.push(n), n - 1);\n"
+        ++ "    (a, b + n)\n"
+        ++ "}\n"
+        ++ "pub_t2(xs: [int], n: int) -> ([int], int) = (xs.push(n), n);\n"
+        ++ "local f64_t2(x: f64, y: int) -> f64 {\n"
+        ++ "    (a, b) = (x + 1.0, y);\n"
+        ++ "    a + f64(b)\n"
+        ++ "}\n"
+        ++ "main() -> int {\n"
+        ++ "    (a, s) = t2_rec([], 3);\n"
+        ++ "    (b, t) = pub_t2(a, s);\n"
+        ++ "    if f64_t2(1.0, t) > 0.0 then b.len else 0\n"
+        ++ "}\n";
+    ok_ir_rec = match lower_named(src, "t2_rec") {
+        #fail -> false,
+        (irf, sig, _) -> count_op(irf, IR_RET_WORD) >= 2
+            && count_op(irf, IR_CALL_WORD) >= 1
+            && count_op(irf, IR_RET) == 0
+            && verify_x64(irf, sig, false),
+    };
+    ok_ir_pub = match lower_named(src, "pub_t2") {
+        #fail -> false,
+        (irf, sig, _) -> count_op(irf, IR_RET_WORD) == 0
+            && count_op(irf, IR_RET) >= 1
+            && verify_x64(irf, sig, false),
+    };
+    ok_ir_f64 = match lower_named(src, "f64_t2") {
+        #fail -> false,
+        (irf, sig, exts) -> count_op(irf, IR_F64_TO_BITS) >= 1
+            && !has_ext(exts, "s1_f64_to_bits")
+            && verify_x64(irf, sig, false),
+    };
+    ok_rec && ok_join && ok_mix && ok_clean && ok_ir_rec && ok_ir_pub && ok_ir_f64
+}
+
+/// Test 2: Struct-ctor-to-`with`, linear `s1_box_take_field`, RC `emit_box_set_fast`, & negative controls.
+local test_struct_ctor_with_and_rc_fast_set() -> bool {
+    s0 = BoxedState(a: 7, b: 0, xs: [10], ys: [1.0], name: "base");
+    // Shared alias negative control: `s0` must remain untouched after `update_state_ctor`.
+    s_cow = update_state_ctor(s0, 4, 2.5);
+    ok_cow = s0.b == 0
+        && s0.xs.len == 1
+        && s0.ys.len == 1
+        && s_cow.b == 4
+        && s_cow.xs.len == 2
+        && s_cow.ys.len == 2;
+    // Linear unique update loop (`rc == 1`).
+    s_fin = loop i {
+        initial .st = BoxedState(a: 1, b: 0, xs: [], ys: [], name: "lin");
+        while i < TK[#loopN];
+        st' = update_state_ctor(st, i, f64(i));
+    }.st;
+    ok_lin = s_fin.a == 1
+        && s_fin.b == 496
+        && s_fin.xs.len == 32
+        && s_fin.ys.len == 16
+        && s_fin.name == "lin";
+    // Punned struct ctor (negative control for `scan_ctor_with` `#none` match) + positional rejection.
+    (a, b, xs, ys, name) = (9, 10, [11], [12.0], "pun");
+    s_pun = BoxedState(a:, b:, xs:, ys:, name:);
+    pos_src = "struct S { a: int, b: int, c: int }\nlocal p() -> S = S(1, 2, 3);\nmain() -> int = p().a;\n";
+    ok_pos_pun = s_pun.a == 9
+        && s_pun.b == 10
+        && s_pun.xs.len == 1
+        && s_pun.name == "pun"
+        && lower_named(pos_src, "p") is #fail;
+    src = "struct S { a: int, xs: [int], ys: [int] }\n"
+        ++ "local upd(s: S, x: int) -> S = S(a: s.a, xs: s.xs.push(x), ys: s.ys);\n"
+        ++ "main() -> int { s = upd(S(a: 1, xs: [], ys: []), 5); s.xs.len }\n";
+    ok_ir = match lower_named(src, "upd") {
+        #fail -> false,
+        (irf, sig, exts) -> has_ext(exts, "s1_box_take_field")
+            && !has_ext(exts, "s1_box_alloc")
+            && verify_x64(irf, sig, false),
+    };
+    // Negative control: passing `[int]` to a `#struct` field in a ctor MUST fail check (no `is_detach`).
+    bad_src = "struct Child { x: int, y: int, z: int }\n"
+        ++ "struct Par { tag: int, ch: Child, k: int }\n"
+        ++ "bad(p: Par, arr: [int]) -> Par = Par(tag: p.tag, ch: arr, k: p.k);\n"
+        ++ "main() -> int = 0;\n";
+    ok_reject_det = lower_named(bad_src, "bad") is #fail;
+    ok_cow && ok_lin && ok_pos_pun && ok_ir && ok_reject_det
+}
+
+/// Test 3: Known-closure devirtualization (`trace_known_closure_pair` / `emit_clo_call_fast`) + `f64` guard.
+local test_known_closure_devirt_and_f64_guard() -> bool {
+    f_ref = helper_add2;
+    r_ref = f_ref(19, 23);
+    f_f64 = helper_f64_bits;
+    r_f64 = f_f64(2.5, 4.0);
+    // Lambda returning f64 (must NOT be mis-marked `RC_INT` via `empty_fn_sig`!).
+    lam_f64 = (u: f64) -> u * 3.0 + 0.5;
+    bias = 100;
+    lam_cap = (u: int) -> u + bias;
+    ok_rt = r_ref == 42 && r_f64 == 10.125 && lam_f64(2.0) == 6.5 && lam_cap(7) == 107;
+    src = "local add1(x: int) -> int = x + 1;\n"
+        ++ "probe_fnref(x: int) -> int { f = add1; f(x) }\n"
+        ++ "probe_lam(x: int) -> int { g = (v: int) -> v + 2; g(x) }\n"
+        ++ "main() -> int = probe_fnref(1) + probe_lam(2);\n";
+    ok_fnref_ir = match lower_named(src, "probe_fnref") {
+        #fail -> false,
+        (irf, sig, _) -> count_op(irf, IR_CALL_INDIRECT) == 0
+            && count_op(irf, IR_CALL) >= 1
+            && verify_x64(irf, sig, false),
+    };
+    ok_lam_ir = match lower_named(src, "probe_lam") {
+        #fail -> false,
+        (irf, sig, _) -> count_op(irf, IR_CALL_INDIRECT) == 0
+            && count_op(irf, IR_CALL) >= 1
+            && verify_x64(irf, sig, false),
+    };
+    // Negative control: `trace_known_closure_pair` skips `@cryptosafe` builders.
+    ok_cs = match min_mod_env() {
+        #fail -> false,
+        me -> match trace_known_closure_pair(me, Emit(b: irb_new(true), exts: ext_pool_new()), 0) {
+            (sym_cs, ep_cs, orig_cs) -> sym_cs == -1 && !ep_cs && orig_cs == -1,
+        },
+    };
+    ok_rt && ok_fnref_ir && ok_lam_ir && ok_cs
+}
+
+/// Test 4: Fast tagged array `.len`, const-zero guard fold, and `irb_try_pop_trailing_jmp` controls.
+local test_guarded_arr_len_and_pop_jmp() -> bool {
+    ok_len = opt_arr_len([10, 20, 30]) == 3 && opt_arr_len([]) == 0 && opt_arr_len(#none) == 0;
+    src = "probe_len(xs: [int] | #none) -> int = xs.len;\n"
+        ++ "main() -> int = probe_len([1, 2]) + probe_len(#none);\n";
+    ok_ir = match lower_named(src, "probe_len") {
+        #fail -> false,
+        (irf, sig, exts) -> !has_ext(exts, "s1_any_len") && verify_x64(irf, sig, false),
+    };
+    // Positive & negative controls for `irb_try_pop_trailing_jmp`.
+    (b0, _) = irb_const_i64(irb_new(false), 7);
+    (b1, j0) = irb_emit_jmp_placeholder(b0);
+    pop_ok = match irb_try_pop_trailing_jmp(b1, j0) {
+        #none -> false,
+        bp -> bp.ops.len == 1 && gi(bp.block_len, 0, 1) == 0,
+    };
+    (b2, blk1) = irb_open_block(b1);
+    b3 = irb_patch_jmp_phi(b2, j0, blk1, [], []);
+    pop_neg_patched = irb_try_pop_trailing_jmp(b3, j0) is #none;
+    pop_neg_idx = irb_try_pop_trailing_jmp(b1, 0) is #none;
+    ok_len && ok_ir && pop_ok && pop_neg_patched && pop_neg_idx
+}
+
+/// Test 5: `@cryptosafe` DOIT skip + BigInt exactness inside 2-tuples and boxed structs.
+local test_cryptosafe_and_bigint_controls() -> bool {
+    mx = TK[#i64Max];
+    big = mx + 5;
+    (bi_a, bi_b) = (big, big - 5);
+    s_bi = BoxedState(a: big, b: 1, xs: [big], ys: [1.5], name: "bi");
+    s_bi2 = update_state_ctor(s_bi, big, 2.0);
+    ok_bi = bi_a == mx + 5
+        && bi_b == mx
+        && s_bi2.a == big
+        && s_bi2.b == big + 1
+        && s_bi2.xs.len == 2
+        && (s_bi2.xs[1] else #outOfBounds -> 0) == big;
+    ok_cs_rt = cs_v2_probe(3, 5) == 7;
+    src = "@cryptosafe\n"
+        ++ "local cs_t2(pub_k: int, sec: int[0..=65535] with taint(#secret)) -> (int, int) {\n"
+        ++ "    (bitXor(sec, pub_k), bitOr(sec, 1))\n"
+        ++ "}\n"
+        ++ "@cryptosafe\n"
+        ++ "cs_main(pub_k: int, sec: int[0..=65535] with taint(#secret)) -> int {\n"
+        ++ "    (a, b) = cs_t2(pub_k, sec);\n"
+        ++ "    bitXor(a, b)\n"
+        ++ "}\n"
+        ++ "main() -> int = cs_main(1, 9);\n";
+    ok_cs_ir = match lower_named(src, "cs_t2") {
+        #fail -> false,
+        (irf, sig, _) -> count_op(irf, IR_RET_WORD) == 0 && verify_x64(irf, sig, true),
+    };
+    ok_bi && ok_cs_rt && ok_cs_ir
+}
+
+/// Test 6: Loop 2-tuple joins (`find_loops` `([int], [int])`, `(Struct, [int])`) & `#agg`/`#boxed` primed.
+local test_loop_tuple2_joins_and_primed() -> bool {
+    // 1) `find_loops` pattern: `initial .q: ([int], [int])` updated by `if ... then (a', w') else q`.
+    fl_r = loop s {
+        initial .m = [1, 0, 0, 1];
+        initial .wl = [3];
+        while wl.len > 0 && s < 8;
+        cur = wl[wl.len - 1] else #outOfBounds -> 0;
+        (m', wl') = loop p {
+            initial .q: ([int], [int]) = (m, wl.slice(0, wl.len - 1));
+            while p < 4;
+            (a, w) = q;
+            hit = (a[p] else #outOfBounds -> 1) == 0 && p + 1 == cur;
+            q' = if hit then (a.set(p, 1) else #outOfBounds -> a, w.push(p)) else q;
+        }.q;
+    };
+    (m_out, wl_out) = (fl_r.m, fl_r.wl);
+    ok_fl = m_out.len == 4
+        && (m_out[0] else #outOfBounds -> -1) == 1
+        && (m_out[1] else #outOfBounds -> -1) == 1
+        && (m_out[2] else #outOfBounds -> -1) == 1
+        && (m_out[3] else #outOfBounds -> -1) == 1
+        && wl_out.len == 0;
+    // 2) `(BoxedState, [int])` loop join (`pre_blks` / `opt_direct` pattern).
+    s0 = BoxedState(a: 1, b: 0, xs: [], ys: [], name: "st");
+    (sf, log) = loop k {
+        initial .st: (BoxedState, [int]) = (s0, []);
+        while k < 4;
+        (cc, cs) = st;
+        st' = if k mod 2 == 0 { (cc with { b = cc.b + k + 1 }, cs.push(k)) } else { (cc, cs.push(10 + k)) };
+    }.st;
+    ok_st = sf.b == 4 && log.len == 4 && (log[3] else #outOfBounds -> -1) == 13;
+    // 3) Boxed return assigned to `#agg`-initialized loop var (direct + multi-target tuple).
+    (ba, bn) = loop i {
+        initial .q: ([int], int) = ([], 0);
+        initial .c = 0;
+        while i < 3;
+        (xs, _) = q;
+        (q', c') = (pub_tuple2_boxed(xs, i + 1), c + 1);
+    }.q;
+    ok_b2a = ba.len == 3 && bn == 6 && (ba[2] else #outOfBounds -> -1) == 3;
+    // 4) `#agg` literal assigned to `#boxed`-initialized loop var (reverse direction).
+    rev = loop i {
+        initial .q = pub_tuple2_boxed([], 1);
+        initial .sum = 0;
+        while i < 3;
+        (xs, k) = q;
+        q' = (xs.push(k + i), k + 1);
+        sum' = sum + k;
+    };
+    (ra, rk) = rev.q;
+    ok_a2b = rev.sum == 9 && ra.len == 4 && rk == 5;
+    // 5) IR checks: `find_loops` loop body/join stays scalarized (no in-loop `s1_box_alloc`) & no p0 phis.
+    fl_src = "local probe_fl(dummy: [int], n: int) -> int {\n"
+        ++ "    (a, w) = loop p {\n"
+        ++ "        initial .q: ([int], [int]) = ([0, 0, 0], [10]);\n"
+        ++ "        while p < n;\n"
+        ++ "        (x, y) = q;\n"
+        ++ "        q' = if (x[p] else #outOfBounds -> 1) == 0 then ([1, 1, 1], y.push(p)) else q;\n"
+        ++ "    }.q;\n"
+        ++ "    dummy.len + a.len + w.len\n"
+        ++ "}\n"
+        ++ "local probe_fl_tail(dummy: [int], n: int) -> int {\n"
+        ++ "    (a, w) = loop p {\n"
+        ++ "        initial q: ([int], [int]) = ([0, 0, 0], [10]);\n"
+        ++ "        while p < n;\n"
+        ++ "        (x, y) = q;\n"
+        ++ "        q' = if (x[p] else #outOfBounds -> 1) == 0 then ([1, 1, 1], y.push(p)) else q;\n"
+        ++ "        q'\n"
+        ++ "    };\n"
+        ++ "    dummy.len + a.len + w.len\n"
+        ++ "}\n"
+        ++ "pub_p(xs: [int], k: int) -> ([int], int) = (xs.push(k), k);\n"
+        ++ "local probe_b2a(dummy: [int]) -> int {\n"
+        ++ "    (a, k) = loop i {\n"
+        ++ "        initial .q: ([int], int) = ([], 0);\n"
+        ++ "        while i < 2;\n"
+        ++ "        (xs, _) = q;\n"
+        ++ "        q' = pub_p(xs, i);\n"
+        ++ "    }.q;\n"
+        ++ "    dummy.len + a.len + k\n"
+        ++ "}\n"
+        ++ "main() -> int = probe_fl([], 3) + probe_fl_tail([], 3) + probe_b2a([]);\n";
+    no_p0_phi = (irf: IrFunc) -> loop k {
+        initial .ok = true;
+        while k < irf.phi_srcs.len && ok;
+        if gi(irf.phi_srcs, k, -1) == 0 {
+            ok' = false;
+        };
+    }.ok;
+    ok_ir_fl = match lower_named(fl_src, "probe_fl") {
+        #fail -> false,
+        (irf, sig, exts) -> !non_ret_calls_ext(irf, exts, 5, "s1_box_alloc")
+            && no_p0_phi(irf)
+            && verify_x64(irf, sig, false),
+    };
+    ok_ir_fl_tail = match lower_named(fl_src, "probe_fl_tail") {
+        #fail -> false,
+        (irf, sig, exts) -> !has_ext(exts, "s1_box_alloc") && no_p0_phi(irf) && verify_x64(irf, sig, false),
+    };
+    ok_ir_b2a = match lower_named(fl_src, "probe_b2a") {
+        #fail -> false,
+        (irf, sig, _) -> no_p0_phi(irf) && verify_x64(irf, sig, false),
+    };
+    ok_fl && ok_st && ok_b2a && ok_a2b && ok_ir_fl && ok_ir_fl_tail && ok_ir_b2a
+}
+
+/// Runs all v2 fast-lowering regression tests and returns `0` on full pass.
+main() -> int = if !test_tuple2_ret_word_and_joins() { 1 } else if !test_struct_ctor_with_and_rc_fast_set() {
+    2
+} else if !test_known_closure_devirt_and_f64_guard() { 3 } else if !test_guarded_arr_len_and_pop_jmp() {
+    4
+} else if !test_cryptosafe_and_bigint_controls() { 5 } else if !test_loop_tuple2_joins_and_primed() {
+    6
+} else { 0 };

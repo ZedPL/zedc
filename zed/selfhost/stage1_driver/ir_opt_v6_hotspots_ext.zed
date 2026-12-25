@@ -1,0 +1,470 @@
+//! Round-6 PMU IR hotspot helpers (`PortCaps = []`): exact low-mask modular arithmetic rewriting, strict
+//! RC-guard-safe memory-write classification, and unchecked div/mod/shift/mask strength reduction
+//! (correlated-branch helpers live in `ir_opt_v6_hotspots_ext2.zed`).
+//!
+//! Pure module (`PortCaps = []`). Never treats `IR_INT_RC_GUARD` or `s1_int_drop` as read-only; skips
+//! `@cryptosafe` and `#secret` verbatim; gates all IR rewrites fail-closed via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_validate.{ir_propagate_secret, ir_validate};
+import lower_bigint.{IR_INT_CHECKED, IR_INT_RC_GUARD, IR_RC_DUP_INLINE};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_close_block,
+    irb_emit,
+    irb_finish,
+    irb_new,
+    irb_open_block,
+    irb_patch_jmp_phi,
+};
+import stage1_driver.ir_opt_mem_licm_helpers.{irb_copy_inst};
+import stage1_driver.ir_opt_rc_coalesce.{rc_count_uses};
+import stage1_driver.lower_frames.{ExtPool};
+
+local V6K = { #safe62 -> 4611686018427387903, #m32 -> 4294967295, #m31 -> 2147483647, #b31 -> 2147483648 };
+
+local ext_nm(exts: ExtPool, fc: int, sym: int) -> Utf8String {
+    idx = sym - fc;
+    if idx >= 0 && idx < exts.names.len then exts.names[idx] else ""
+}
+
+local is_low_mask(m: int) -> bool = m > 0 && m <= V6K[#m32] && bitAnd(m, m + 1) == 0;
+
+local is_c64(f: IrFunc, v: int) -> bool = v >= 0 && v < f.ops.len && gi(f.ops, v, -1) == IR[#const_i64];
+
+local is_void_int_drop(f: IrFunc, exts: ExtPool, fc: int, tot_u: [int], i: int) -> bool {
+    op = gi(f.ops, i, -1);
+    ok0 = op == IR[#call] && gi(f.imm, i, 0) == IR_INT_RC_GUARD && gi(f.a2, i, 0) == 1;
+    ok0 && gi(tot_u, i, 1) == 0 && ext_nm(exts, fc, gi(f.a0, i, -1)) == "s1_int_drop"
+}
+
+local bump_u(u: [int], v: int) -> [int] = if v >= 0 && v < u.len then si(u, v, gi(u, v, 0) + 1) else u;
+
+local bump_sl(u0: [int], xs: [int], s: int, l: int) -> [int] = loop k {
+    initial .x = u0;
+    while k < l;
+    x' = bump_u(x, gi(xs, s + k, -1));
+}.x;
+
+local count_non_drop_uses(f: IrFunc, exts: ExtPool, fc: int) -> [int] {
+    (n, tot) = (f.ops.len, rc_count_uses(f));
+    loop i {
+        initial .u = fill_ints(n, 0);
+        while i < n;
+        if !is_void_int_drop(f, exts, fc, tot, i) {
+            (op, a0, a1, a2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+            u1 = if ir_uses_a0(op) then bump_u(u, a0) else u;
+            u2 = if ir_uses_a1(op) then bump_u(u1, a1) else u1;
+            u3 = if ir_uses_a2(op) then bump_u(u2, a2) else u2;
+            u4 = if ir_uses_call_args(op) then bump_sl(u3, f.call_args, a1, a2) else u3;
+            u' = if op == IR[#jmp] then bump_sl(u4, f.phi_srcs, a1, a2) else u4;
+        };
+    }.u
+}
+
+local masked_within(f: IrFunc, v: int, lim: int) -> bool = if is_c64(f, v) {
+    c = gi(f.imm, v, 0);
+    c >= 0 && c <= lim && bitAnd(c, lim) == c
+} else if v >= 0 && v < f.ops.len && gi(f.ops, v, -1) == IR[#and] {
+    (u0, u1) = (gi(f.a0, v, -1), gi(f.a1, v, -1));
+    k1 = is_c64(f, u1) && gi(f.imm, u1, -1) >= 0 && bitAnd(gi(f.imm, u1, 0), lim) == gi(f.imm, u1, 0);
+    k0 = is_c64(f, u0) && gi(f.imm, u0, -1) >= 0 && bitAnd(gi(f.imm, u0, 0), lim) == gi(f.imm, u0, 0);
+    k0 || k1
+} else { false };
+
+local signed_mod_const(c: int, m: int) -> int {
+    cm = bitAnd(c, m);
+    if cm >= shr(m, 1) + 1 then cm - (m + 1) else cm
+}
+
+local struct ModPlan { kind: [int], mask: [int], argx: [int], cval: [int], wrap: [int], any: bool }
+
+local set_pl(p: ModPlan, v: int, kd: int, m: int, xv: int, cv: int, wr: int) -> ModPlan = p with {
+    kind = si(p.kind, v, kd),
+    mask = si(p.mask, v, m),
+    argx = si(p.argx, v, xv),
+    cval = si(p.cval, v, cv),
+    wrap = si(p.wrap, v, wr),
+    any = true,
+};
+
+local plan_mod_node(
+    f: IrFunc,
+    taint: [int],
+    ndu: [int],
+    pl: ModPlan,
+    v: int,
+    m: int,
+    dep: int,
+    par: int,
+) -> ModPlan {
+    if v < 0
+        || v >= f.ops.len
+        || dep > 4
+        || gi(taint, v, 0) != 0
+        || gi(ndu, v, 2) != 1
+        || gi(pl.kind, v, 0) != 0 { pl } else {
+        (op, im, u0, u1) = (gi(f.ops, v, -1), gi(f.imm, v, 0), gi(f.a0, v, -1), gi(f.a1, v, -1));
+        if op == IR[#mul] && im == IR_INT_CHECKED {
+            (xv, cv) = if is_c64(f, u1) && !is_c64(f, u0) { (u0, u1) } else if is_c64(f, u0)
+                && !is_c64(f, u1) { (u1, u0) } else { (-1, -1) };
+            if xv < 0 || gi(taint, xv, 0) != 0 { pl } else {
+                (co, cs, sc) = (gi(f.imm, cv, 0), signed_mod_const(gi(f.imm, cv, 0), m), V6K[#safe62] div m);
+                (acs, wr) = (if cs < 0 then 0 - cs else cs, if dep > 0 then 1 else 0);
+                if acs <= sc {
+                    if masked_within(f, xv, m) && co == cs && wr == 0 then pl else set_pl(
+                        pl,
+                        v,
+                        1,
+                        m,
+                        xv,
+                        cs,
+                        wr,
+                    )
+                } else if m == V6K[#m32] {
+                    if masked_within(f, xv, V6K[#m31]) && co == cs then pl else set_pl(
+                        pl,
+                        v,
+                        2,
+                        m,
+                        xv,
+                        cs,
+                        wr,
+                    )
+                } else { pl }
+            }
+        } else if op == IR[#shl] && im == IR_INT_CHECKED && is_c64(f, u1) && gi(taint, u0, 0) == 0 {
+            k = gi(f.imm, u1, -1);
+            sm = if k >= 1 && k <= 31 then shr(m, k) else 0;
+            if sm > 0 && !masked_within(f, u0, sm) {
+                p1 = set_pl(pl, v, 3, sm, u0, k, 0);
+                if dep == 0 && par >= 0 && gi(pl.kind, par, 0) == 0 then set_pl(
+                    p1,
+                    par,
+                    4,
+                    0,
+                    v,
+                    0,
+                    0,
+                ) else p1
+            } else { pl }
+        } else if op == IR[#add] || op == IR[#sub] || op == IR[#xor] || op == IR[#or] {
+            plan_mod_node(
+                f,
+                taint,
+                ndu,
+                plan_mod_node(f, taint, ndu, pl, u0, m, dep + 1, -1),
+                u1,
+                m,
+                dep + 1,
+                -1,
+            )
+        } else { pl }
+    }
+}
+
+local emit_c(b: IrBuilder, v: int) -> (IrBuilder, int) = irb_emit(b, IR[#const_i64], TY[#i64], 0, 0, 0, v, 0);
+
+local emit_chk(b: IrBuilder, op: int, x: int, y: int) -> (IrBuilder, int) = irb_emit(
+    b,
+    op,
+    TY[#i64],
+    x,
+    y,
+    0,
+    IR_INT_CHECKED,
+    0,
+);
+
+local emit_mod_rew(bb: IrBuilder, vm: [int], f: IrFunc, pl: ModPlan, idx: int) -> (IrBuilder, int) {
+    (kd, m, xv, cs, wr) = (
+        gi(pl.kind, idx, 0),
+        gi(pl.mask, idx, 0),
+        gi(pl.argx, idx, 0),
+        gi(pl.cval, idx, 0),
+        gi(pl.wrap, idx, 0),
+    );
+    xm0 = gi(vm, xv, xv);
+    if kd == 4 { (bb, xm0) } else if kd == 1 {
+        (b1, xm) = if masked_within(f, xv, m) { (bb, xm0) } else {
+            (ba, km) = emit_c(bb, m);
+            emit_chk(ba, IR[#and], xm0, km)
+        };
+        (b2, kcs) = emit_c(b1, cs);
+        (b3, p0) = emit_chk(b2, IR[#mul], xm, kcs);
+        if wr == 0 { (b3, p0) } else {
+            (b4, km2) = emit_c(b3, m);
+            emit_chk(b4, IR[#and], p0, km2)
+        }
+    } else if kd == 2 {
+        (b1, k31) = emit_c(bb, V6K[#m31]);
+        (b2, x0) = emit_chk(b1, IR[#and], xm0, k31);
+        (b3, kcs) = emit_c(b2, cs);
+        (b4, p0) = emit_chk(b3, IR[#mul], x0, kcs);
+        (b5, p1) = if bitAnd(cs, 1) == 0 { (b4, p0) } else {
+            (ba, kb) = emit_c(b4, V6K[#b31]);
+            (bc, xb) = emit_chk(ba, IR[#and], xm0, kb);
+            emit_chk(bc, IR[#add], p0, xb)
+        };
+        if wr == 0 { (b5, p1) } else {
+            (b6, km2) = emit_c(b5, m);
+            emit_chk(b6, IR[#and], p1, km2)
+        }
+    } else {
+        (b1, km) = emit_c(bb, m);
+        (b2, xm) = emit_chk(b1, IR[#and], xm0, km);
+        (b3, kk) = emit_c(b2, cs);
+        emit_chk(b3, IR[#shl], xm, kk)
+    }
+}
+
+/// Rewrites checked `mul`/`shl` inside low-bitmask `and(..., 2^k - 1)` trees (`k <= 32`) into overflow-free
+/// exact congruent `i62` arithmetic before BigInt elimination; skips `@cryptosafe` & `#secret` verbatim.
+v6_rewrite_mod_mask_arith(f: IrFunc, exts: ExtPool, fn_cnt: int) -> IrFunc = if f.cryptosafe
+    || f.ops.len < 3
+    || f.num_blocks <= 0 { f } else {
+    (n, nb, taint) = (f.ops.len, f.num_blocks, ir_propagate_secret(f));
+    ndu = count_non_drop_uses(f, exts, fn_cnt);
+    z = fill_ints(n, 0);
+    pl = loop i {
+        initial .p = ModPlan(kind: z, mask: z, argx: z, cval: z, wrap: z, any: false);
+        while i < n;
+        if gi(f.ops, i, -1) == IR[#and] && gi(taint, i, 0) == 0 {
+            (u0, u1) = (gi(f.a0, i, -1), gi(f.a1, i, -1));
+            (rt, mv) = if is_c64(f, u1) && is_low_mask(gi(f.imm, u1, 0)) {
+                (u0, gi(f.imm, u1, 0))
+            } else if is_c64(f, u0) && is_low_mask(gi(f.imm, u0, 0)) { (u1, gi(f.imm, u0, 0)) } else {
+                (-1, 0)
+            };
+            if rt >= 0 {
+                p' = plan_mod_node(f, taint, ndu, p, rt, mv, 0, i);
+            };
+        };
+    }.p;
+    if !pl.any { f } else {
+        st = loop b {
+            initial .ib = irb_new(f.cryptosafe) with { host_features = f.host_features };
+            initial .vm = fill_ints(n, -1);
+            initial .js: [int] = [];
+            initial .jo: [int] = [];
+            while b < nb;
+            (bc, _) = if b == 0 then (ib, 0) else irb_open_block(ib);
+            (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+            sb = loop k {
+                initial .bb = bc;
+                initial .v = vm;
+                initial .a = js;
+                initial .c = jo;
+                while k < bl;
+                (idx, o) = (bs + k, gi(f.ops, bs + k, -1));
+                if gi(pl.kind, idx, 0) != 0 {
+                    (b1, nv) = emit_mod_rew(bb, v, f, pl, idx);
+                    (bb', v') = (b1, si(v, idx, nv));
+                } else if o == IR[#jmp] {
+                    (b1, ji) = irb_emit(bb, IR[#jmp], TY[#i64], gi(f.a0, idx, 0), 0, 0, 0, 0);
+                    (bb', v', a', c') = (b1, si(v, idx, ji), a.push(ji), c.push(idx));
+                } else {
+                    (bb', v') = irb_copy_inst(bb, v, f, idx, gi(f.imm, idx, 0));
+                };
+            };
+            (ib', vm', js', jo') = (irb_close_block(sb.bb), sb.v, sb.a, sb.c);
+        };
+        bf = loop k {
+            initial .b = st.ib;
+            while k < st.js.len;
+            (ji, oi) = (gi(st.js, k, 0), gi(st.jo, k, 0));
+            (ps, pl0) = (gi(f.a1, oi, 0), gi(f.a2, oi, 0));
+            ds = for p in 0..<pl0 { gi(st.vm, gi(f.phi_dsts, ps + p, 0), 0) };
+            ss = for p in 0..<pl0 { gi(st.vm, gi(f.phi_srcs, ps + p, 0), 0) };
+            b' = irb_patch_jmp_phi(b, ji, gi(f.a0, oi, 0), ds, ss);
+        }.b;
+        cand = irb_finish(bf);
+        if ir_validate(cand) is [int] then cand else f
+    }
+};
+
+local RO_MEM_EXACT = "|s1_arr_len|s1_arr_at|s1_rc_dup|s1_str_len|s1_str_byte_at|s1_str_byte_at_unchecked|"
+    ++ "s1_str_eq|s1_str_cmp|s1_const_cache_get|s1_bytes_len|s1_arr_eq|s1_arr_contains|"
+    ++ "s1_f64_to_bits|s1_f64_from_bits|s1_f64_bits_round_i64|";
+
+/// Strict read-only call classifier for GVN/RLE: NEVER treats `IR_INT_RC_GUARD` or `s1_int_drop` as RO.
+v6_is_ro_call_strict(op: int, sym: int, im: int, exts: ExtPool, fc: int) -> bool = if op == IR[#call]
+    && im == IR_RC_DUP_INLINE { true } else if op == IR[#call] && im == IR_INT_RC_GUARD { false } else if (op
+    == IR[#call]
+    || op == IR[#call_word])
+    && sym >= fc
+    && sym - fc < exts.names.len {
+    nm = exts.names[sym - fc];
+    nm.starts_with("s1_arr_get")
+        || nm.starts_with("s1_box_get")
+        || nm.byte_len > 0 && RO_MEM_EXACT.contains("|" ++ nm ++ "|")
+} else { false };
+
+/// Strict memory-write classifier: NEVER treats `IR_INT_RC_GUARD` or `s1_int_drop` as read-only.
+v6_is_mem_write(f: IrFunc, i: int, exts: ExtPool, fc: int) -> bool {
+    op = gi(f.ops, i, 0);
+    w = op == IR[#store_i64] || op == IR[#store_f64] || op == IR[#wipe] || op == IR[#call_indirect];
+    t = op == IR[#tail_call] || op == IR[#tail_call_indirect];
+    is_c = op == IR[#call] || op == IR[#call_word];
+    w || t || is_c && !v6_is_ro_call_strict(op, gi(f.a0, i, -1), gi(f.imm, i, 0), exts, fc)
+}
+
+/// Computes `(block_writes, is_whole_fn_readonly)` using strict [v6_is_mem_write].
+v6_build_blk_writes(f: IrFunc, exts: ExtPool, fc: int) -> ([int], bool) {
+    w = loop b {
+        initial .bw = fill_ints(f.num_blocks, 0);
+        initial .ro = true;
+        while b < f.num_blocks;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        wr = loop j {
+            initial .h = false;
+            while j < bl && !h;
+            h' = v6_is_mem_write(f, bs + j, exts, fc);
+        }.h;
+        (bw', ro') = if wr then (si(bw, b, 1), false) else (bw, ro);
+    };
+    (w.bw, w.ro)
+}
+
+local is_nonneg_buf(ops: [int], a0: [int], a1: [int], imm: [int], ck: [int], cv: [int], v: int) -> bool = if v
+    < 0
+    || v >= ops.len { false } else if gi(ck, v, 0) != 0 { gi(cv, v, -1) >= 0 } else if gi(imm, v, 0) != 0 {
+    false
+} else {
+    op = gi(ops, v, -1);
+    if op == IR[#cmp] || op == IR[#fcmp] || op == IR[#popcnt] || op == IR[#lzcnt] || op == IR[#tzcnt] {
+        true
+    } else if op == IR[#and] {
+        (x0, x1) = (gi(a0, v, -1), gi(a1, v, -1));
+        gi(ck, x0, 0) != 0 && gi(cv, x0, -1) >= 0 || gi(ck, x1, 0) != 0 && gi(cv, x1, -1) >= 0
+    } else if op == IR[#shr] {
+        x1 = gi(a1, v, -1);
+        gi(ck, x1, 0) != 0 && gi(cv, x1, 0) >= 1 && gi(cv, x1, 99) <= 63
+    } else { false }
+};
+
+local pow2_exp(v: int) -> int = if v < 2 || bitAnd(v, v - 1) != 0 { 0 } else {
+    loop k {
+        initial .found = 0;
+        while k < 62 && found == 0;
+        found' = if shl(1, k + 1) == v then k + 1 else 0;
+    }.found
+};
+
+/// Extra unchecked strength reductions for `ir_opt_gvn_cse`: non-neg `div`/`mod` by `2^k` and shift-chain
+/// folding (`shr`/`shl`/`sar`). Returns `(hit, new_op, new_a0, const_rhs)`.
+v6_try_sr_ext(
+    ops: [int],
+    a0: [int],
+    a1: [int],
+    imm: [int],
+    ck: [int],
+    cv: [int],
+    op: int,
+    u0: int,
+    u1: int,
+    im: int,
+) -> (bool, int, int, int) = if im != 0 { (false, op, u0, 0) } else if (op == IR[#div] || op == IR[#mod])
+    && gi(ck, u1, 0) != 0 {
+    (sh, dv) = (pow2_exp(gi(cv, u1, 0)), gi(cv, u1, 0));
+    if sh > 0 && is_nonneg_buf(ops, a0, a1, imm, ck, cv, u0) {
+        if op == IR[#div] then (true, IR[#shr], u0, sh) else (true, IR[#and], u0, dv - 1)
+    } else { (false, op, u0, 0) }
+} else if (op == IR[#shr] || op == IR[#shl] || op == IR[#sar])
+    && gi(ck, u1, 0) != 0
+    && u0 >= 0
+    && gi(ops, u0, -1) == op
+    && gi(imm, u0, 0) == 0 {
+    (k2, p1) = (gi(cv, u1, -1), gi(a1, u0, -1));
+    k1 = if gi(ck, p1, 0) != 0 then gi(cv, p1, -1) else -1;
+    if k1 >= 0 && k2 >= 0 && k1 + k2 < 64 { (true, op, gi(a0, u0, -1), k1 + k2) } else { (false, op, u0, 0) }
+} else { (false, op, u0, 0) };
+
+/// Returns `rx` if `and(shl(and(x, m2), k), m)` is a no-op outer mask (`(m2 << k) & m == m2 << k`), else
+/// `-1`.
+v6_fold_and_shl_mask(
+    ops: [int],
+    a0: [int],
+    a1: [int],
+    imm: [int],
+    ck: [int],
+    cv: [int],
+    u0: int,
+    u1: int,
+) -> int {
+    (rx, m) = if gi(ck, u1, 0) != 0 { (u0, gi(cv, u1, 0)) } else if gi(ck, u0, 0) != 0 {
+        (u1, gi(cv, u0, 0))
+    } else { (-1, 0) };
+    if rx < 0 || !is_low_mask(m) || gi(ops, rx, -1) != IR[#shl] || gi(imm, rx, 0) != 0 { -1 } else {
+        (sx, sk) = (gi(a0, rx, -1), gi(a1, rx, -1));
+        k = if gi(ck, sk, 0) != 0 then gi(cv, sk, -1) else -1;
+        im_s = gi(imm, sx, -1);
+        ok_s = k >= 1
+            && k <= 31
+            && sx >= 0
+            && gi(ops, sx, -1) == IR[#and]
+            && (im_s == 0 || im_s == IR_INT_CHECKED);
+        if !ok_s { -1 } else {
+            (y0, y1) = (gi(a0, sx, -1), gi(a1, sx, -1));
+            m2 = if gi(ck, y1, 0) != 0 { gi(cv, y1, -1) } else if gi(ck, y0, 0) != 0 { gi(cv, y0, -1) } else {
+                -1
+            };
+            if m2 >= 0 && m2 <= V6K[#m32] && bitAnd(shl(m2, k), m) == shl(m2, k) then rx else -1
+        }
+    }
+}
+
+local unwrap_superset_and(
+    ops: [int],
+    a0: [int],
+    a1: [int],
+    imm: [int],
+    ck: [int],
+    cv: [int],
+    v: int,
+    m: int,
+) -> int {
+    if v < 0 || gi(ops, v, -1) != IR[#and] || gi(imm, v, 0) != 0 { -1 } else {
+        (x0, x1) = (gi(a0, v, -1), gi(a1, v, -1));
+        if gi(ck, x1, 0) != 0 && gi(cv, x1, -1) >= 0 && bitAnd(m, gi(cv, x1, 0)) == m { x0 } else if gi(
+            ck,
+            x0,
+            0,
+        )
+            != 0
+            && gi(cv, x0, -1) >= 0
+            && bitAnd(m, gi(cv, x0, 0)) == m { x1 } else { -1 }
+    }
+}
+
+/// Detects unchecked `and(mul/add/sub(and(x, m2), y), m)` (`m = 2^k - 1 <= 2^32 - 1`, `m <= m2`), returning
+/// `(hit, inner_op, new_a0, new_a1, mask_vreg)` to strip the redundant inner mask post-BigInt-elim.
+v6_strip_and_inner_mask(
+    ops: [int],
+    a0: [int],
+    a1: [int],
+    imm: [int],
+    ck: [int],
+    cv: [int],
+    u0: int,
+    u1: int,
+) -> (bool, int, int, int, int) {
+    (rx, mv, m) = if gi(ck, u1, 0) != 0 { (u0, u1, gi(cv, u1, 0)) } else if gi(ck, u0, 0) != 0 {
+        (u1, u0, gi(cv, u0, 0))
+    } else { (-1, -1, 0) };
+    rop = if rx >= 0 then gi(ops, rx, -1) else -1;
+    ok = is_low_mask(m) && gi(imm, rx, 0) == 0 && (rop == IR[#mul] || rop == IR[#add] || rop == IR[#sub]);
+    if !ok { (false, 0, 0, 0, 0) } else {
+        (x0, x1) = (gi(a0, rx, -1), gi(a1, rx, -1));
+        (n0, n1) = (
+            unwrap_superset_and(ops, a0, a1, imm, ck, cv, x0, m),
+            unwrap_superset_and(ops, a0, a1, imm, ck, cv, x1, m),
+        );
+        if n0 >= 0 || n1 >= 0 {
+            (true, rop, if n0 >= 0 then n0 else x0, if n1 >= 0 then n1 else x1, mv)
+        } else { (false, 0, 0, 0, 0) }
+    }
+}

@@ -1,0 +1,495 @@
+//! Round-5 PMU backend helpers (`PortCaps = []`):
+//! 1. Clone-mode exact non-guard use counts, safe intermediate elision, and value availability,
+//! 2. Zero-overflow modular-masked checked ALU lowering (`bitAnd(x op y, M)` for `0 <= M <= i64_max`),
+//! 3. Exact Lemire multiply-shift and non-negative power-of-2 constant `div`/`mod` machine lowering, and
+//! 4. Loop-aware static CFG edge weights for contiguous hot-loop Pettis-Hansen layout.
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, fits_i32, gi, patch_i32, si};
+import clever_opt.{BIT_IDIOM, X64BitIdiom};
+import inst.{CC, OP, REG, X64Inst, inst_ri, inst_rr, inst_zero, mk_inst};
+import ir.{IR, IrFunc, RegAllocPlan, ir_is_call};
+import isa_tiers.{FEAT, isa_has_features};
+import lower_abi.{is_bi_ovf_op, is_bi_rc_guard};
+import lower_bigint.{BI_RELOC, lower_checked_div_mod_no_bi, zero_checked_dst};
+import lower_clever_helpers.{BiAnaCtx};
+import lower_ops.{emit_const_gpr_fast, emit_u32_mask_shifts};
+import lower_ops_direct.{alloc_reg, direct_copy_vreg_gpr};
+import opt_shrinkwrap_cmov.{X64ShrinkCmovPlan};
+import par_copy.{emit1, load_gpr, store_gpr};
+import x64_enc_consts.{WIDTH};
+
+local V5_K = { #none -> -1, #max_u31 -> 2147483647, #shift_base -> 31, #max_p2 -> 4611686018427387904 };
+
+local e2(b: [int], a: X64Inst, c: X64Inst) -> [int] = emit1(emit1(b, a), c);
+
+local e3(b: [int], a: X64Inst, c: X64Inst, d: X64Inst) -> [int] = emit1(e2(b, a, c), d);
+
+// --- 1. Clone-Mode Exact Non-Guard Uses, Safe Elision, & Value Availability ---
+
+/// Returns `true` iff instruction [i] is a non-inline call that may allocate a BigInt.
+x64_v5_is_bi_clobber_call(fn: IrFunc, uses: [int], i: int) -> bool {
+    (op, im) = (gi(fn.ops, i, -1), gi(fn.imm, i, 0));
+    rc_ok = op == IR[#call]
+        && gi(fn.a2, i, 0) == 1
+        && gi(uses, i, 1) == 0
+        && im >= BI_RELOC[#ir_rc_dup_inline]
+        && im <= BI_RELOC[#ir_int_rc_guard];
+    ir_is_call(op) && !rc_ok
+}
+
+local is_clone_trans(cx: BiAnaCtx, m: int) -> bool {
+    (op, im) = (gi(cx.fn.ops, m, -1), gi(cx.fn.imm, m, 0));
+    is_bi_ovf_op(cx.fn, cx.ana, cx.cp, m)
+        || (op == IR[#div] || op == IR[#mod]) && im == BI_RELOC[#ir_int_checked]
+        || x64_v5_is_bi_clobber_call(cx.fn, cx.cp.uses, m)
+}
+
+/// Computes non-guard use counts for whole-function clone mode (every `is_bi_rc_guard` is skipped).
+x64_v5_build_clone_ng_uses(fn: IrFunc, cp: X64ShrinkCmovPlan) -> [int] = loop i {
+    initial .u = cp.uses;
+    while i < fn.ops.len;
+    fv = gi(cp.stl_fwd, i, -1);
+    u1 = if fv >= 0 && fv < fn.ops.len then si(u, fv, gi(u, fv, 0) + 1) else u;
+    u' = if is_bi_rc_guard(fn, cp, i) {
+        av = gi(fn.call_args, gi(fn.a1, i, 0), -1);
+        if av >= 0 && av < fn.ops.len then si(u1, av, gi(u1, av, 1) - 1) else u1
+    } else { u1 };
+}.u;
+
+/// Returns `true` iff no active slow-clone transition lies in `(e, up]` excluding `(xa, xb, xc)`.
+x64_v5_clone_elide_ok(cx: BiAnaCtx, hsk: [int], e: int, up: int, xa: int, xb: int, xc: int) -> bool = e >= 0
+    && loop d {
+        initial .ok = true;
+        while e + 1 + d <= up && ok;
+        m = e + 1 + d;
+        if m != xa
+            && m != xb
+            && m != xc
+            && gi(hsk, m, 0) == 0
+            && gi(cx.cp.skip_inst, m, 0) == 0
+            && is_clone_trans(cx, m) {
+            ok' = false;
+        };
+    }.ok;
+
+/// Returns `true` iff intermediate [e] can be safely elided on the fast path in whole-function clone mode.
+x64_v5_clone_can_elide(cx: BiAnaCtx, hsk: [int], e: int, cons: int, xa: int, xb: int, xc: int) -> bool {
+    le = gi(cx.ana.live_end, e, -1);
+    e >= 0
+        && e < cons
+        && gi(cx.cp.skip_inst, e, 0) == 0
+        && gi(hsk, e, 0) == 0
+        && gi(cx.ana.vblk, e, -1) == gi(cx.ana.vblk, cons, -2)
+        && gi(cx.ng, e, 99) == 1
+        && le >= cons
+        && gi(cx.ana.vblk, le, -1) == gi(cx.ana.vblk, cons, -2)
+        && x64_v5_clone_elide_ok(cx, hsk, e, le, xa, xb, xc)
+}
+
+/// Plans safe intermediate elision `(ea, eb, ec)` for matched [X64BitIdiom] [id] in clone mode.
+x64_v5_clone_plan_elide(cx: BiAnaCtx, hsk: [int], i: int, id: X64BitIdiom) -> (int, int, int) {
+    (a, b, c, k) = (id.elide_a, id.elide_b, id.elide_c, id.kind);
+    ok = (v: int, xa: int, xb: int, xc: int) -> x64_v5_clone_can_elide(cx, hsk, v, i, xa, xb, xc);
+    if k == BIT_IDIOM[#rot32_in] {
+        eb = if ok(b, -1, b, -1) then b else -1;
+        ea = if eb >= 0 && ok(a, a, eb, -1) then a else -1;
+        (ea, eb, if ok(c, ea, eb, c) then c else -1)
+    } else if k == BIT_IDIOM[#rot32_out] {
+        ec = if ok(c, -1, -1, c) then c else -1;
+        ea = if ec >= 0 && ok(a, a, -1, ec) then a else -1;
+        (ea, if ec >= 0 && ok(b, ea, b, ec) then b else -1, ec)
+    } else if k == BIT_IDIOM[#tzcnt] {
+        ec = if ok(c, -1, -1, c) then c else -1;
+        eb = if ec >= 0 && ok(b, -1, b, ec) then b else -1;
+        (if eb >= 0 && ok(a, a, eb, ec) then a else -1, eb, ec)
+    } else if k == BIT_IDIOM[#mod_alu_mask] { (if ok(a, a, -1, -1) then a else -1, -1, -1) } else {
+        ea = if ok(a, a, -1, -1) then a else -1;
+        (ea, if ok(b, ea, b, -1) then b else -1, -1)
+    }
+}
+
+/// Returns `true` iff vreg [v] holds its un-clobbered value at [pos] in whole-function clone mode.
+x64_v5_clone_val_avail_at(cx: BiAnaCtx, hsk: [int], v: int, pos: int, ea: int, eb: int, ec: int) -> bool {
+    (fn, ra, ana, cp) = (cx.fn, cx.ra, cx.ana, cx.cp);
+    if v < 0 || v >= fn.ops.len || gi(cp.skip_inst, v, 0) != 0 || gi(hsk, v, 0) != 0 { false } else {
+        (r, sp) = (alloc_reg(ra, v), gi(ra.vreg_spill, v, -1));
+        if r < 0 && gi(ana.const_ok, v, 0) != 0 { true } else if gi(ana.live_end, v, -1) >= pos {
+            r >= 0 || sp >= 0
+        } else if v >= pos
+            || gi(ana.vblk, v, -1) != gi(ana.vblk, pos, -2)
+            || r < 0 && sp < 0
+            || r == REG[#rax]
+            || r == REG[#rcx]
+            || r == REG[#rdx] { false } else {
+            has_fma = isa_has_features(fn.host_features, bitOr(FEAT[#avx], FEAT[#fma]));
+            loop d {
+                initial .ok = true;
+                while v + 1 + d < pos && ok;
+                k = v + 1 + d;
+                sk = gi(cp.skip_inst, k, 0) != 0
+                    || gi(hsk, k, 0) != 0
+                    || k == ea
+                    || k == eb
+                    || k == ec
+                    || is_bi_rc_guard(fn, cp, k);
+                if !sk {
+                    (opk, imk) = (gi(fn.ops, k, -1), gi(fn.imm, k, 0));
+                    dup = opk == IR[#call]
+                        && gi(fn.a2, k, 0) == 1
+                        && imk == BI_RELOC[#ir_rc_dup_inline]
+                        && gi(cp.uses, k, 1) == 0;
+                    if ir_is_call(opk) && !dup
+                        || opk == IR[#fma] && !has_fma
+                        || opk == IR[#wipe] && gi(fn.a0, k, -1) == v
+                        || r >= 0 && alloc_reg(ra, k) == r
+                        || r < 0 && sp >= 0 && gi(ra.vreg_spill, k, -1) == sp {
+                        ok' = false;
+                    };
+                };
+            }.ok
+        }
+    }
+}
+
+/// Returns `true` iff any checked-int or BigInt-RC op follows [i] before a return/tail-call in the block.
+x64_v5_block_tail_needs_bi(fn: IrFunc, i: int, blk_end: int) -> bool {
+    top = if blk_end - 1 > i then gi(fn.ops, blk_end - 1, -1) else -1;
+    if !(top == IR[#ret] || top == IR[#ret_word] || top == IR[#tail_call] || top == IR[#tail_call_indirect]) {
+        true
+    } else {
+        loop k {
+            initial .need = false;
+            while i + 1 + k < blk_end && !need;
+            im = gi(fn.imm, i + 1 + k, 0);
+            if im == BI_RELOC[#ir_int_checked] || im == BI_RELOC[#ir_int_rc_guard] {
+                need' = true;
+            };
+        }.need
+    }
+}
+
+// --- 2. Modular-Masked Checked ALU Lowering (`bitAnd(x op y, M)`, `0 <= M <= i64_max`) ---
+
+/// Loads GPR vreg [v] into [dst], rematerializing any compile-time `const_i64` (including 64-bit `movabs`).
+x64_v5_load_val(buf: [int], ra: RegAllocPlan, cok: [int], cval: [int], v: int, dst: int) -> [int] {
+    r = alloc_reg(ra, v);
+    if r >= 0 { if r == dst then buf else emit1(buf, inst_rr(OP[#mov_rr], dst, r)) } else if gi(cok, v, 0)
+        != 0 { emit_const_gpr_fast(buf, dst, gi(cval, v, 0)) } else { load_gpr(buf, ra, v, dst) }
+}
+
+local v5_gpr_val(buf: [int], ra: RegAllocPlan, cok: [int], cval: [int], v: int, tmp: int) -> ([int], int) {
+    r = alloc_reg(ra, v);
+    if r >= 0 then (buf, r) else (x64_v5_load_val(buf, ra, cok, cval, v, tmp), tmp)
+}
+
+local emit_mod_alu_core(
+    b: [int],
+    ra: RegAllocPlan,
+    cok: [int],
+    cv: [int],
+    t_op: int,
+    x: int,
+    y: int,
+    d: int,
+) -> [int] {
+    if t_op == IR[#neg] {
+        emit1(x64_v5_load_val(b, ra, cok, cv, x, d), mk_inst(OP[#neg_r], d, 0, 0, 0, 0, 0, 0))
+    } else if t_op == IR[#shl] {
+        (k, b0) = (gi(cv, y, 0), x64_v5_load_val(b, ra, cok, cv, x, d));
+        if k == 0 then b0 else emit1(b0, inst_ri(OP[#shl_ri], d, k))
+    } else if t_op == IR[#sub] {
+        if gi(cok, y, 0) != 0 && fits_i32(gi(cv, y, 0)) {
+            emit1(x64_v5_load_val(b, ra, cok, cv, x, d), inst_ri(OP[#sub_ri], d, gi(cv, y, 0)))
+        } else if y == x { emit1(b, inst_rr(EXT_OP[#xor32_rr], d, d)) } else if d == alloc_reg(ra, y) {
+            b0 = emit1(b, inst_rr(OP[#mov_rr], REG[#r10], d));
+            emit1(x64_v5_load_val(b0, ra, cok, cv, x, d), inst_rr(OP[#sub_rr], d, REG[#r10]))
+        } else {
+            (b1, sy) = v5_gpr_val(x64_v5_load_val(b, ra, cok, cv, x, d), ra, cok, cv, y, REG[#r10]);
+            emit1(b1, inst_rr(OP[#sub_rr], d, sy))
+        }
+    } else {
+        c1 = t_op == IR[#add] && gi(cok, y, 0) != 0 && fits_i32(gi(cv, y, 0));
+        c0 = !c1 && t_op == IR[#add] && gi(cok, x, 0) != 0 && fits_i32(gi(cv, x, 0));
+        if c1 || c0 {
+            (sv, im) = if c1 then (x, gi(cv, y, 0)) else (y, gi(cv, x, 0));
+            emit1(x64_v5_load_val(b, ra, cok, cv, sv, d), inst_ri(OP[#add_ri], d, im))
+        } else {
+            mop = if t_op == IR[#add] then OP[#add_rr] else OP[#imul_rr];
+            if d == alloc_reg(ra, y) && d != alloc_reg(ra, x) {
+                (b0, sx) = v5_gpr_val(b, ra, cok, cv, x, REG[#r10]);
+                emit1(b0, inst_rr(mop, d, sx))
+            } else if y == x { emit1(x64_v5_load_val(b, ra, cok, cv, x, d), inst_rr(mop, d, d)) } else {
+                (b1, sy) = v5_gpr_val(x64_v5_load_val(b, ra, cok, cv, x, d), ra, cok, cv, y, REG[#r10]);
+                emit1(b1, inst_rr(mop, d, sy))
+            }
+        }
+    }
+}
+
+/// Emits zero-overflow fused `bitAnd(x op y, mask)` directly into vreg [i] on `g_s1_bigint_active == 0`.
+x64_v5_emit_mod_alu_mask(
+    buf: [int],
+    fn: IrFunc,
+    ra: RegAllocPlan,
+    cok: [int],
+    cval: [int],
+    i: int,
+    id: X64BitIdiom,
+) -> [int] {
+    mv = if gi(fn.a0, i, -1) == id.elide_a then gi(fn.a1, i, -1) else gi(fn.a0, i, -1);
+    (mask, rd) = (gi(cval, mv, 0), alloc_reg(ra, i));
+    d = if rd >= 0 then rd else REG[#rax];
+    b_res = if mask == 0 { emit1(buf, inst_rr(EXT_OP[#xor32_rr], d, d)) } else {
+        b1 = emit_mod_alu_core(buf, ra, cok, cval, id.rot_k, id.x, id.y, d);
+        if mask == WIDTH[#u32_max] { emit_u32_mask_shifts(b1, d) } else if fits_i32(mask) {
+            emit1(b1, inst_ri(OP[#and_ri], d, mask))
+        } else { emit1(emit_const_gpr_fast(b1, REG[#r10], mask), inst_rr(OP[#and_rr], d, REG[#r10])) }
+    };
+    if rd >= 0 then b_res else store_gpr(b_res, ra, i, REG[#rax])
+}
+
+// --- 3. Exact Lemire & Non-Negative Power-of-2 Constant `div`/`mod` Lowering ---
+
+local exact_pow2_k(d: int) -> int = if d < 2 || bitAnd(d, d - 1) != 0 { -1 } else {
+    loop k {
+        initial .v = d;
+        initial .s = 0;
+        while k < 63 && v > 1;
+        (v', s') = (v div 2, s + 1);
+    }.s
+};
+
+local lemire_params(ad: int) -> (int, int) {
+    l = loop {
+        initial .s = 2;
+        while shl(1, s) < ad;
+        s' = s + 1;
+    }.s;
+    sh = V5_K[#shift_base] + l;
+    (sh, (shl(1, sh) + ad - 1) div ad)
+}
+
+local emit_pow2_dm(
+    b: [int],
+    ra: RegAllocPlan,
+    cok: [int],
+    cv: [int],
+    i: int,
+    op: int,
+    u0: int,
+    dv: int,
+    pk: int,
+    is_nn: bool,
+) -> [int] {
+    (rd, is_neg, ad) = (alloc_reg(ra, i), dv < 0, if dv < 0 then 0 - dv else dv);
+    if is_nn && !is_neg {
+        d = if rd >= 0 then rd else REG[#rax];
+        b0 = x64_v5_load_val(b, ra, cok, cv, u0, d);
+        b1 = if op == IR[#div] { emit1(b0, inst_ri(OP[#shr_ri], d, pk)) } else if fits_i32(ad - 1) {
+            emit1(b0, inst_ri(OP[#and_ri], d, ad - 1))
+        } else { e2(b0, inst_ri(OP[#shl_ri], d, 64 - pk), inst_ri(OP[#shr_ri], d, 64 - pk)) };
+        if rd >= 0 then b1 else store_gpr(b1, ra, i, REG[#rax])
+    } else {
+        d = if rd >= 0 && rd != alloc_reg(ra, u0) then rd else REG[#rax];
+        b1 = e2(
+            x64_v5_load_val(b, ra, cok, cv, u0, d),
+            inst_rr(OP[#mov_rr], REG[#r10], d),
+            inst_ri(OP[#sar_ri], REG[#r10], 63),
+        );
+        b2 = e3(
+            b1,
+            inst_ri(OP[#shr_ri], REG[#r10], 64 - pk),
+            inst_rr(OP[#add_rr], REG[#r10], d),
+            inst_ri(OP[#sar_ri], REG[#r10], pk),
+        );
+        b3 = if op == IR[#div] {
+            b3a = emit1(b2, inst_rr(OP[#mov_rr], d, REG[#r10]));
+            if is_neg then emit1(b3a, mk_inst(OP[#neg_r], d, 0, 0, 0, 0, 0, 0)) else b3a
+        } else { e2(b2, inst_ri(OP[#shl_ri], REG[#r10], pk), inst_rr(OP[#sub_rr], d, REG[#r10])) };
+        if d == rd then b3 else store_gpr(b3, ra, i, d)
+    }
+}
+
+local emit_lemire_fast_body(
+    b_c: [int],
+    op: int,
+    ad: int,
+    is_neg: bool,
+    sh: int,
+    mult: int,
+    is_nn: bool,
+) -> [int] {
+    bf1 = if is_nn {
+        e2(
+            emit_const_gpr_fast(b_c, REG[#r10], mult),
+            inst_rr(OP[#imul_rr], REG[#r10], REG[#rax]),
+            inst_ri(OP[#shr_ri], REG[#r10], sh),
+        )
+    } else {
+        e2(
+            emit_const_gpr_fast(b_c, REG[#rdx], mult),
+            inst_rr(OP[#imul_rr], REG[#r11], REG[#rdx]),
+            inst_ri(OP[#shr_ri], REG[#r11], sh),
+        )
+    };
+    if is_nn {
+        if op == IR[#div] {
+            bn = if is_neg then emit1(bf1, mk_inst(OP[#neg_r], REG[#r10], 0, 0, 0, 0, 0, 0)) else bf1;
+            emit1(bn, inst_rr(OP[#mov_rr], REG[#rax], REG[#r10]))
+        } else {
+            e3(
+                bf1,
+                inst_ri(OP[#mov_ri32], REG[#r11], ad),
+                inst_rr(OP[#imul_rr], REG[#r10], REG[#r11]),
+                inst_rr(OP[#sub_rr], REG[#rax], REG[#r10]),
+            )
+        }
+    } else if op == IR[#div] {
+        bs0 = if is_neg then emit1(bf1, inst_ri(OP[#xor_ri], REG[#r10], -1)) else bf1;
+        e3(
+            bs0,
+            inst_rr(OP[#xor_rr], REG[#r11], REG[#r10]),
+            inst_rr(OP[#sub_rr], REG[#r11], REG[#r10]),
+            inst_rr(OP[#mov_rr], REG[#rax], REG[#r11]),
+        )
+    } else {
+        bs1 = e2(bf1, inst_rr(OP[#xor_rr], REG[#r11], REG[#r10]), inst_rr(OP[#sub_rr], REG[#r11], REG[#r10]));
+        e3(
+            bs1,
+            inst_ri(OP[#mov_ri32], REG[#rdx], ad),
+            inst_rr(OP[#imul_rr], REG[#r11], REG[#rdx]),
+            inst_rr(OP[#sub_rr], REG[#rax], REG[#r11]),
+        )
+    }
+}
+
+local emit_lemire_guarded(
+    b: [int],
+    ra: RegAllocPlan,
+    cok: [int],
+    cv: [int],
+    i: int,
+    op: int,
+    u0: int,
+    dv: int,
+    ad: int,
+    sh: int,
+    mult: int,
+    is_nn: bool,
+    is_u31: bool,
+) -> [int] {
+    b0 = x64_v5_load_val(b, ra, cok, cv, u0, REG[#rax]);
+    if is_u31 {
+        store_gpr(emit_lemire_fast_body(b0, op, ad, dv < 0, sh, mult, true), ra, i, REG[#rax])
+    } else {
+        b_g = if is_nn { b0 } else {
+            b1 = e2(b0, inst_rr(OP[#mov_rr], REG[#r10], REG[#rax]), inst_ri(OP[#sar_ri], REG[#r10], 63));
+            e3(
+                b1,
+                inst_rr(OP[#mov_rr], REG[#r11], REG[#rax]),
+                inst_rr(OP[#xor_rr], REG[#r11], REG[#r10]),
+                inst_rr(OP[#sub_rr], REG[#r11], REG[#r10]),
+            )
+        };
+        b_c = e2(
+            b_g,
+            inst_ri(OP[#cmp_ri], if is_nn then REG[#rax] else REG[#r11], V5_K[#max_u31]),
+            mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#a], 0, 0),
+        );
+        j_slow = b_c.len - WIDTH[#imm32_bytes];
+        bf3 = emit1(
+            emit_lemire_fast_body(b_c, op, ad, dv < 0, sh, mult, is_nn),
+            mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0),
+        );
+        j_done = bf3.len - WIDTH[#imm32_bytes];
+        bf4 = emit1(bf3, inst_zero(OP[#ud2]));
+        bs_h = patch_i32(bf4, j_slow, bf4.len - (j_slow + WIDTH[#imm32_bytes]));
+        bs_p = e3(
+            bs_h,
+            if is_nn then inst_rr(EXT_OP[#xor32_rr], REG[#rdx], REG[#rdx]) else inst_zero(OP[#cqo]),
+            inst_ri(OP[#mov_ri32], REG[#r10], dv),
+            mk_inst(OP[#idiv_r], 0, REG[#r10], 0, 0, 0, 0, 0),
+        );
+        bs_e = if op == IR[#mod] then emit1(bs_p, inst_rr(OP[#mov_rr], REG[#rax], REG[#rdx])) else bs_p;
+        store_gpr(patch_i32(bs_e, j_done, bs_e.len - (j_done + WIDTH[#imm32_bytes])), ra, i, REG[#rax])
+    }
+}
+
+/// Strength-reduces constant-divisor `IR_DIV`/`IR_MOD` (`|d| == 1`, `|d| == 2^k`, or Lemire `3..=2^31-1`).
+x64_v5_emit_const_div_mod(
+    b: [int],
+    ra: RegAllocPlan,
+    cok: [int],
+    cv: [int],
+    nn: [int],
+    u31: [int],
+    i: int,
+    op: int,
+    u0: int,
+    u1: int,
+) -> ([int], bool) {
+    dv = if gi(cok, u1, 0) != 0 then gi(cv, u1, 0) else 0;
+    ad = if dv < 0 then 0 - dv else dv;
+    if dv == 0 || ad > V5_K[#max_p2] { (b, false) } else if dv == 1 {
+        (
+            if op == IR[#div] then direct_copy_vreg_gpr(b, ra, cok, cv, i, u0) else zero_checked_dst(
+                b,
+                ra,
+                i,
+            ),
+            true,
+        )
+    } else if dv == -1 { if op == IR[#mod] then (zero_checked_dst(b, ra, i), true) else (b, false) } else {
+        (pk, is_nn, is_u31) = (exact_pow2_k(ad), gi(nn, u0, 0) != 0, gi(u31, u0, 0) != 0);
+        if pk >= 1 && pk < 63 { (emit_pow2_dm(b, ra, cok, cv, i, op, u0, dv, pk, is_nn), true) } else if ad
+            >= 3
+            && ad <= V5_K[#max_u31] {
+            (sh, mult) = lemire_params(ad);
+            (emit_lemire_guarded(b, ra, cok, cv, i, op, u0, dv, ad, sh, mult, is_nn, is_u31), true)
+        } else { (b, false) }
+    }
+}
+
+/// Lowers fast-path checked `IR_DIV`/`IR_MOD` with full constant `1`/`mod -1`/`pow2`/Lemire folding.
+x64_v5_checked_div_mod_fast(
+    b: [int],
+    ra: RegAllocPlan,
+    cok: [int],
+    cv: [int],
+    i: int,
+    op: int,
+    u0: int,
+    u1: int,
+) -> ([int], int) {
+    (b1, hit) = x64_v5_emit_const_div_mod(b, ra, cok, cv, [], [], i, op, u0, u1);
+    if hit then (b1, -1) else lower_checked_div_mod_no_bi(b, ra, i, op, u0, u1)
+}
+
+/// Marks blocks belonging to any natural loop (`in_loop[b] == 1`) via reverse reachability from backedges.
+x64_v5_mark_loop_blocks(nb: int, cs: [int], cd: [int], tin: [int], tout: [int]) -> [int] = loop k {
+    initial .in_l = fill_ints(nb, 0);
+    while k < cs.len && k < cd.len;
+    (u, v) = (gi(cs, k, -1), gi(cd, k, -1));
+    (tu, tv) = (gi(tin, u, -1), gi(tin, v, -1));
+    if u >= 0 && v >= 0 && (u == v || tu >= 0 && tv >= 0 && tv <= tu && gi(tout, u, -1) <= gi(tout, v, -2)) {
+        vis = loop p {
+            initial .m = si(si(fill_ints(nb, 0), v, 1), u, 1);
+            initial .wl = if u == v then [] else [u];
+            while p < wl.len;
+            cur = gi(wl, p, -1);
+            st = loop e {
+                initial .mm = m;
+                initial .qq = wl;
+                while e < cs.len && e < cd.len;
+                ps = gi(cs, e, -1);
+                if gi(cd, e, -1) == cur && ps >= 0 && ps < nb && gi(mm, ps, 1) == 0 {
+                    (mm', qq') = (si(mm, ps, 1), qq.push(ps));
+                };
+            };
+            (m', wl') = (st.mm, st.qq);
+        }.m;
+        in_l' = for b in 0..<nb { if gi(in_l, b, 0) != 0 || gi(vis, b, 0) != 0 then 1 else 0 };
+    };
+}.in_l;

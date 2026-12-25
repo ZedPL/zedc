@@ -1,0 +1,356 @@
+//! Pure Low-ZIR analysis, bitset/range planning, dead-op pruning, and CFG/switch-tree rewrite helpers for
+//! `ir_opt_v7_stream_switch.zed` (`PortCaps = []`). Skips `@cryptosafe` verbatim, preserves BigInt safety,
+//! and fails closed via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import if_convert.{x64_count_val_uses};
+import inst.{CC};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_validate.{ir_validate};
+import lower_bigint.{BI_RELOC};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like, ir_push_mapped_slice};
+import x64_switch_tail_helpers.{SwTreeNode};
+
+/// Shared bitset, range, BigInt-disjointness, and switch-tree thresholds.
+V7_K = { #bs_min -> 3, #bs_span -> 63, #sw_min -> 4, #bi_lim -> 1073741824, #sp_lim -> 4611686018427387903 };
+
+/// Rewrite plan shared by value-level and CFG-level transforms (`fl`: `1=ctg`, `2=inv`, `4=hreg`).
+struct V7Plan {
+    kind: int = 0,
+    sc: int = -1,
+    dcmp: int = -1,
+    bv: int = 0,
+    hv: int = 0,
+    hcc: int = 0,
+    mask: int = 0,
+    fl: int = 0,
+    et: int = 0,
+    nt: int = 0,
+    cim: int = 0,
+    hoist: [int] = [],
+    nodes: [SwTreeNode] = [],
+}
+
+local go(f: IrFunc, i: int) -> int = gi(f.ops, i, -1);
+
+local ga0(f: IrFunc, i: int) -> int = gi(f.a0, i, -1);
+
+local ga1(f: IrFunc, i: int) -> int = gi(f.a1, i, -1);
+
+local ga2(f: IrFunc, i: int) -> int = gi(f.a2, i, -1);
+
+local gim(f: IrFunc, i: int) -> int = gi(f.imm, i, 0);
+
+/// Returns `(block_start, block_len, term_idx)` for basic block [b] in [f].
+v7_blk3(f: IrFunc, b: int) -> (int, int, int) {
+    (s, l) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+    (s, l, s + l - 1)
+}
+
+/// Computes incoming predecessor counts for every block in [f] (entry block 0 seeded with 1).
+v7_preds(f: IrFunc) -> [int] = loop b {
+    initial .p = if f.num_blocks > 0 then si(fill_ints(f.num_blocks, 0), 0, 1) else [];
+    while b < f.num_blocks;
+    inc = (a: [int], t: int) -> if t >= 0 && t < f.num_blocks then si(a, t, gi(a, t, 0) + 1) else a;
+    (bs, bl, ti) = v7_blk3(f, b);
+    op = if bl > 0 && bs >= 0 && bs + bl <= f.ops.len then go(f, ti) else -1;
+    p1 = if op == IR[#jmp] then inc(p, ga0(f, ti)) else p;
+    p' = if op == IR[#br_if] then inc(inc(p1, ga1(f, ti)), ga2(f, ti)) else p1;
+}.p;
+
+/// Returns external runtime symbol name for direct call at [i], or `""` if not an external call.
+v7_call_nm(f: IrFunc, fc: int, ex: [Utf8String], i: int) -> Utf8String {
+    (op, sym) = (go(f, i), ga0(f, i));
+    if (op == IR[#call] || op == IR[#call_word]) && sym >= fc && sym - fc < ex.len then ex[sym - fc] else ""
+}
+
+/// Returns `true` iff [v] is an unsecret `IR_CONST_I64`.
+v7_is_c64(f: IrFunc, v: int) -> bool = go(f, v) == IR[#const_i64] && gi(f.secret, v, 0) == 0;
+
+/// Returns `2` if [v] is nonneg and `< 2^48` (BigInt-safe), `1` if nonneg `i64`, else `0`.
+v7_nonneg_cls(f: IrFunc, fc: int, ex: [Utf8String], v: int) -> int {
+    if gi(f.types, v, -1) != TY[#i64] {
+        return 0;
+    };
+    (op, im, u0, u1, nm) = (go(f, v), gim(f, v), ga0(f, v), ga1(f, v), v7_call_nm(f, fc, ex, v));
+    ln = nm == "s1_arr_len" || nm == "s1_str_len" || nm == "s1_str_byte_len" || nm == "s1_bytes_len";
+    c1 = if v7_is_c64(f, u1) then gim(f, u1) else if v7_is_c64(f, u0) then gim(f, u0) else -1;
+    ak = if op == IR[#and] && im == 0 then c1 else -1;
+    if ln || op >= IR[#popcnt] && op <= IR[#tzcnt] || ak >= 0 && ak <= V7_K[#bi_lim] {
+        return 2;
+    };
+    sh = op == IR[#shr] && im == 0 && v7_is_c64(f, u1) && gim(f, u1) >= 1 && gim(f, u1) <= 63;
+    if op == IR[#const_i64] && im >= 0 || ak >= 0 || sh then 1 else 0
+}
+
+/// Checks whether `[lo, hi]` is safe for unsigned range/bitset collapse (including BigInt disjointness).
+v7_bounds_safe(lo: int, hi: int, chk: bool) -> bool {
+    lim = if chk then V7_K[#bi_lim] else V7_K[#sp_lim];
+    lo <= hi && lo >= 0 - lim && hi <= lim
+}
+
+/// Computes exact 64-bit signed-i64 bitset mask (bit-63 safe) and distinct key count.
+v7_bitset_mask(keys: [int], base: int) -> (int, int) {
+    st = loop i {
+        initial .lo = 0;
+        initial .hi = false;
+        initial .dc = 0;
+        while i < keys.len;
+        b = gi(keys, i, 0) - base;
+        if b >= 0 && b <= 63 && !(if b == 63 then hi else bitAnd(lo, shl(1, b)) != 0) {
+            (dc', hi', lo') = (dc + 1, hi || b == 63, if b == 63 then lo else bitOr(lo, shl(1, b)));
+        };
+    };
+    (if st.hi then -9223372036854775807 - 1 + st.lo else st.lo, st.dc)
+}
+
+/// Builds a bitset (or contiguous unsigned-range) [V7Plan] for equality keys [ks] on [sc].
+v7_plan_bitset(ks: [int], sc: int, chk: bool, inv: bool) -> V7Plan | #none {
+    mm = loop i {
+        initial .lo = gi(ks, 0, 0);
+        initial .hi = gi(ks, 0, 0);
+        while i < ks.len;
+        v = gi(ks, i, 0);
+        (lo', hi') = (if v < lo then v else lo, if v > hi then v else hi);
+    };
+    if !v7_bounds_safe(mm.lo, mm.hi, chk) || mm.hi - mm.lo > V7_K[#bs_span] {
+        return #none;
+    };
+    base = if mm.lo >= 0 && mm.hi <= V7_K[#bs_span] then 0 else mm.lo;
+    (mask, dc) = v7_bitset_mask(ks, base);
+    if dc < V7_K[#bs_min] {
+        return #none;
+    };
+    ctg = dc == mm.hi - mm.lo + 1;
+    (bv, hv) = (if ctg then mm.lo else base, if ctg then mm.hi - mm.lo else mm.hi - base);
+    fl = (if ctg then 1 else 0) + (if inv then 2 else 0);
+    V7Plan(kind: 1, sc:, bv:, hv:, hcc: if inv then CC[#a] else CC[#be], mask:, fl:)
+}
+
+/// Follows up to 4 single-pred empty `IR_JMP` (0-phi) trampoline blocks starting at [b0].
+v7_skip_tramp(f: IrFunc, pr: [int], b0: int) -> (int, [int]) {
+    st = loop k {
+        initial .cur = b0;
+        initial .tr: [int] = [];
+        initial .ok = true;
+        while k < 4 && ok && cur >= 0 && cur < f.num_blocks && gi(pr, cur, 0) == 1;
+        (bs, bl, _) = v7_blk3(f, cur);
+        nxt = if bl == 1 && go(f, bs) == IR[#jmp] && ga2(f, bs) == 0 then ga0(f, bs) else -1;
+        n_ok = nxt >= 0 && nxt < f.num_blocks && nxt != cur && gi(pr, nxt, 0) == 1;
+        (tr', cur', ok') = if n_ok then (tr.push(cur), nxt, true) else (tr, cur, false);
+    };
+    (st.cur, st.tr)
+}
+
+// --- Shared Compact IR Builders & CFG Rewrite Rebuilder ---
+
+local v7_push(a: IrFunc, op: int, ty: int, u0: int, u1: int, u2: int, im: int, sc: int) -> IrFunc = a with {
+    ops = a.ops.push(op),
+    types = a.types.push(ty),
+    a0 = a.a0.push(u0),
+    a1 = a.a1.push(u1),
+    a2 = a.a2.push(u2),
+    imm = a.imm.push(im),
+    secret = a.secret.push(sc),
+};
+
+/// Appends an unsecret `IR_CONST_I64` with immediate [k] onto [a].
+v7_pk(a: IrFunc, k: int) -> IrFunc = v7_push(a, IR[#const_i64], TY[#i64], 0, 0, 0, k, 0);
+
+/// Appends an unsecret unchecked `TY_I64` op with operands `(u0, u1, u2)` onto [a].
+v7_p3(a: IrFunc, op: int, u0: int, u1: int, u2: int) -> IrFunc = v7_push(a, op, TY[#i64], u0, u1, u2, 0, 0);
+
+/// Appends optional `sv - bv` when `bv != 0`, returning `(acc, shifted_vreg)`.
+v7_emit_sub(a: IrFunc, sv: int, bv: int) -> (IrFunc, int) {
+    if bv == 0 then (a, sv) else (v7_p3(v7_pk(a, bv), IR[#sub], sv, a.ops.len, 0), a.ops.len + 1)
+}
+
+/// Emits a value-level bitset or unsigned range-check [V7Plan] into [a0] using value map [im].
+v7_emit_val_plan(a0: IrFunc, im: [int], p: V7Plan) -> IrFunc {
+    (a1, dv) = v7_emit_sub(a0, gi(im, p.sc, p.sc), p.bv);
+    (ctg, inv, hr) = (bitAnd(p.fl, 1) != 0, bitAnd(p.fl, 2) != 0, bitAnd(p.fl, 4) != 0);
+    (a2, hv) = if hr then (a1, gi(im, p.hv, p.hv)) else (v7_pk(a1, p.hv), a1.ops.len);
+    if p.kind == 2 || ctg {
+        return v7_p3(a2, IR[#cmp], dv, hv, p.hcc);
+    };
+    ic = a2.ops.len;
+    a4 = v7_pk(v7_p3(a2, IR[#cmp], dv, hv, CC[#be]), p.mask);
+    a6 = v7_p3(v7_p3(a4, IR[#shr], ic + 1, dv, 0), IR[#and], ic + 2, ic, 0);
+    if inv then v7_p3(v7_pk(a6, 1), IR[#xor], ic + 3, ic + 4, 0) else a6
+}
+
+/// Closes a basic block starting at instruction index [st0] on [a].
+v7_close(a: IrFunc, st0: int) -> IrFunc = a with {
+    num_blocks = a.num_blocks + 1,
+    block_start = a.block_start.push(st0),
+    block_len = a.block_len.push(a.ops.len - st0),
+};
+
+/// Remaps and emits instruction [idx] from [f] into [a] using block map [bm] and value map [im].
+v7_emit_m(a: IrFunc, f: IrFunc, bm: [int], im: [int], idx: int) -> IrFunc {
+    (op, r0, r1, r2) = (go(f, idx), ga0(f, idx), ga1(f, idx), ga2(f, idx));
+    (ca, jm, br) = (ir_uses_call_args(op), op == IR[#jmp], op == IR[#br_if]);
+    u0 = if jm then gi(bm, r0, r0) else if ir_uses_a0(op) then gi(im, r0, r0) else r0;
+    u1a = if ca then a.call_args.len else if jm then a.phi_dsts.len else gi(im, r1, r1);
+    u1 = if br then gi(bm, r1, r1) else if ca || jm || ir_uses_a1(op) then u1a else r1;
+    u2 = if br then gi(bm, r2, r2) else if ir_uses_a2(op) then gi(im, r2, r2) else r2;
+    a1 = v7_push(a, op, gi(f.types, idx, TY[#i64]), u0, u1, u2, gim(f, idx), gi(f.secret, idx, 0));
+    if ca {
+        return a1 with { call_args = ir_push_mapped_slice(a1.call_args, f.call_args, im, r1, r2) };
+    };
+    if !jm {
+        return a1;
+    };
+    pd = ir_push_mapped_slice(a1.phi_dsts, f.phi_dsts, im, r1, r2);
+    a1 with { phi_dsts = pd, phi_srcs = ir_push_mapped_slice(a1.phi_srcs, f.phi_srcs, im, r1, r2) }
+}
+
+/// Emits slice `[bs..bs+ln)` from [f] into [a], skipping indices [s0] and [s1].
+v7_emit_sl(a: IrFunc, f: IrFunc, bm: [int], im: [int], sl: (int, int, int, int)) -> IrFunc {
+    (bs, ln, s0, s1) = sl;
+    loop k {
+        initial .x = a;
+        while k < ln;
+        x' = if bs + k != s0 && bs + k != s1 then v7_emit_m(x, f, bm, im, bs + k) else x;
+    }.x
+}
+
+/// Records remapped indices for slice `[bs..bs+ln)` skipping [s0] and [s1], returning `(im, next_idx)`.
+v7_remap_sl(im: [int], c0: int, sl: (int, int, int, int)) -> ([int], int) {
+    (bs, ln, s0, s1) = sl;
+    r = loop k {
+        initial .m = im;
+        initial .c = c0;
+        while k < ln;
+        (m', c') = if bs + k != s0 && bs + k != s1 then (si(m, bs + k, c), c + 1) else (m, c);
+    };
+    (r.m, r.c)
+}
+
+/// Prunes newly dead pure `const_i64`/`cmp`/`and`/`or` ops left behind by value-level rewrites.
+v7_prune_val_dead(f0: IrFunc) -> IrFunc = loop rd {
+    initial .cur = f0;
+    initial .cont = true;
+    while rd < 8 && cont;
+    (n, u) = (cur.ops.len, x64_count_val_uses(cur));
+    mk = loop i {
+        initial .dd = fill_ints(n, 0);
+        initial .any = false;
+        while i < n;
+        (op, im) = (go(cur, i), gim(cur, i));
+        p = op == IR[#const_i64]
+            || (op == IR[#or] || op == IR[#and]) && im == 0
+            || op == IR[#cmp] && (im == 0 || im == BI_RELOC[#ir_int_checked]);
+        if gi(u, i, 1) == 0 && gi(cur.secret, i, 0) == 0 && p {
+            (dd', any') = (si(dd, i, 1), true);
+        };
+    };
+    if !mk.any {
+        cont' = false;
+    } else {
+        bm = for b in 0..<cur.num_blocks { b };
+        im = loop i {
+            initial .m = fill_ints(n, -1);
+            initial .c = 0;
+            while i < n;
+            (m', c') = if gi(mk.dd, i, 0) == 0 then (si(m, i, c), c + 1) else (m, c);
+        }.m;
+        fin = loop b {
+            initial .a = ir_empty_like(cur);
+            while b < cur.num_blocks;
+            (bs, bl, _) = v7_blk3(cur, b);
+            st0 = a.ops.len;
+            a2 = loop k {
+                initial .x = a;
+                while k < bl;
+                x' = if gi(mk.dd, bs + k, 0) == 0 then v7_emit_m(x, cur, bm, im, bs + k) else x;
+            }.x;
+            a' = v7_close(a2, st0);
+        }.a;
+        (cur', cont') = if ir_validate(fin) is [int] then (fin, true) else (cur, false);
+    };
+}.cur;
+
+local emit_nd(a: IrFunc, bm: [int], bb: int, sv: int, cim: int, nd: SwTreeNode) -> IrFunc {
+    (ki, tb) = (a.ops.len, if nd.tn then bb + nd.tt else gi(bm, nd.tt, nd.tt));
+    fb = if nd.fn_ then bb + nd.ft else gi(bm, nd.ft, nd.ft);
+    v7_p3(v7_push(v7_pk(a, nd.key), IR[#cmp], TY[#i64], sv, ki, nd.cc, cim, 0), IR[#br_if], ki + 1, tb, fb)
+}
+
+local emit_tail(p1: IrFunc, bm: [int], im: [int], p: V7Plan, st0: int, bb: int) -> IrFunc {
+    (p2, dv) = v7_emit_sub(p1, gi(im, p.sc, p.sc), p.bv);
+    (et, nt, ctg, hr) = (gi(bm, p.et, p.et), gi(bm, p.nt, p.nt), bitAnd(p.fl, 1) != 0, bitAnd(p.fl, 4) != 0);
+    if p.kind == 1 {
+        kh = p2.ops.len;
+        a4 = v7_p3(v7_pk(p2, p.hv), IR[#cmp], dv, kh, CC[#be]);
+        if ctg {
+            return v7_close(v7_p3(a4, IR[#br_if], kh + 1, et, nt), st0);
+        };
+        ah = v7_close(v7_p3(a4, IR[#br_if], kh + 1, bb + 1, nt), st0);
+        sb = ah.ops.len;
+        b4 = v7_p3(v7_pk(v7_p3(v7_pk(ah, p.mask), IR[#shr], sb, dv, 0), 1), IR[#and], sb + 1, sb + 2, 0);
+        return v7_close(v7_p3(b4, IR[#br_if], sb + 3, et, nt), sb);
+    };
+    if p.kind == 2 {
+        (p3, hv) = if hr then (p2, gi(im, p.hv, p.hv)) else (v7_pk(p2, p.hv), p2.ops.len);
+        return v7_close(v7_p3(v7_p3(p3, IR[#cmp], dv, hv, p.hcc), IR[#br_if], p3.ops.len, et, nt), st0);
+    };
+    ah = v7_close(emit_nd(p2, bm, bb, dv, p.cim, p.nodes[0]), st0);
+    loop k {
+        initial .a = ah;
+        while k < p.nodes.len;
+        a' = if k > 0 then v7_close(emit_nd(a, bm, bb, dv, p.cim, p.nodes[k]), a.ops.len) else a;
+    }.a
+}
+
+/// Applies all planned CFG rewrites in [plans] atomically and validates fail-closed via `ir_validate`.
+v7_apply_cfg(f: IrFunc, plans: [V7Plan], hmap: [int], rem: [int]) -> IrFunc | #invalidIr {
+    rm = loop b {
+        initial .bm = fill_ints(f.num_blocks, -1);
+        initial .im = fill_ints(f.ops.len, -1);
+        initial .nb = 0;
+        initial .ni = 0;
+        while b < f.num_blocks;
+        if gi(rem, b, 0) == 0 {
+            (bs, bl, _) = v7_blk3(f, b);
+            (bm', pi) = (si(bm, b, nb), gi(hmap, b, -1));
+            if pi < 0 {
+                (im', ni') = v7_remap_sl(im, ni, (bs, bl, -1, -1));
+                nb' = nb + 1;
+            } else {
+                p = plans[pi];
+                (m1, n1) = v7_remap_sl(im, ni, (bs, bl - 1, p.dcmp, -1));
+                m2 = loop j {
+                    initial .m = m1;
+                    while j < p.hoist.len;
+                    m' = si(m, gi(p.hoist, j, 0), n1 + j);
+                }.m;
+                (ctg, hr, sn) = (bitAnd(p.fl, 1) != 0, bitAnd(p.fl, 4) != 0, if p.bv != 0 then 2 else 0);
+                eb = if p.kind == 1 then if ctg then 1 else 2 else if p.kind == 2 then 1 else p.nodes.len;
+                e2 = if p.kind == 2 then if hr then 2 else 3 else p.nodes.len * 3;
+                ei = if p.kind == 1 then if ctg then 3 else 8 else e2;
+                (im', nb', ni') = (m2, nb + eb, n1 + p.hoist.len + sn + ei);
+            };
+        };
+    };
+    fin = loop b {
+        initial .acc = ir_empty_like(f);
+        while b < f.num_blocks;
+        if gi(rem, b, 0) == 0 {
+            (bs, bl, _) = v7_blk3(f, b);
+            (st0, pi) = (acc.ops.len, gi(hmap, b, -1));
+            acc' = if pi < 0 { v7_close(v7_emit_sl(acc, f, rm.bm, rm.im, (bs, bl, -1, -1)), st0) } else {
+                p = plans[pi];
+                p1 = loop j {
+                    initial .a = v7_emit_sl(acc, f, rm.bm, rm.im, (bs, bl - 1, p.dcmp, -1));
+                    while j < p.hoist.len;
+                    a' = v7_pk(a, gim(f, gi(p.hoist, j, 0)));
+                }.a;
+                emit_tail(p1, rm.bm, rm.im, p, st0, gi(rm.bm, b, 0))
+            };
+        };
+    }.acc;
+    if ir_validate(fin) is [int] then fin else #invalidIr
+}

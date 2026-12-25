@@ -1,26 +1,26 @@
-//! Fail-closed Low-ZIR IV Strength Reduction (IV-SR, `PortCaps = []`): `<= 2` derived IVs per loop; skips
-//! high-pressure loops (`> 10` header PHIs / `> 12` live-ins) and `@cryptosafe`; gates via `ir_validate`.
+//! Fail-closed Low-ZIR IV Strength Reduction (IV-SR v3, `PortCaps = []`): single-PHI fused pointer-affine
+//! chains (`base + ((i*s + b) << k)`), shifts `1..=6`, descending IVs, dead basic-IV cleanup, non-const
+//! register-pressure gating, `@cryptosafe` skip, and `ir_validate` verification.
 
 PortCaps = [];
 
 import bytes_util.{fill_ints, gi, si};
-import ir.{IR, IrFunc, TY_I64, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir.{IR, IrFunc, TY_I64};
 import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
 import ir_validate.{ir_build_block_map, ir_validate};
-import stage1_driver.ir_build.{
-    IrBuilder,
-    irb_close_block,
-    irb_emit,
-    irb_finish,
-    irb_new,
-    irb_open_block,
-    irb_patch_jmp_phi,
-    irb_push_call_args,
+import stage1_driver.ir_build.{IrBuilder, irb_close_block, irb_emit, irb_finish, irb_new, irb_open_block};
+import stage1_driver.ir_opt_str_bytes_scan.{find_strict_loop};
+import stage1_driver.ir_opt_v3_ivsr_slp_ext.{
+    ivsr_compute_need_phi,
+    ivsr_find_dead_ivs,
+    ivsr_find_unique_use,
+    ivsr_is_const_sh,
+    ivsr_loop_pressure,
+    ivsr_use_counts,
 };
+import stage1_driver.ir_opt_v3_ivsr_slp_ext2.{ivsr_copy_inst, ivsr_patch_jmps, ivsr_phi_src};
 
-local SK = { #mul -> 1, #aff -> 2, #add_iv -> 3, #shl -> 4, #ptr_shl -> 5, #max_iv -> 2, #sh3 -> 3 };
-
-local RP = { #max_phi -> 10, #max_li -> 12, #max_tot -> 14 };
+local SK = { #sub_iv -> 1, #max_phi -> 4, #max_all -> 8, #rp_phi -> 12, #rp_li -> 18, #rp_tot -> 24 };
 
 /// Summary counters returned by [optimize_iv_sr_fn] and [optimize_iv_sr_workspace].
 struct IvSrStats {
@@ -42,157 +42,59 @@ local mk_st(m: int, a: int, sh: int, l: int, k: int) -> IvSrStats = IvSrStats(
 /// Returns a zeroed [IvSrStats] record.
 iv_sr_stats_zero() -> IvSrStats = mk_st(0, 0, 0, 0, 0);
 
-local mv(vm: [int], v: int) -> int = gi(vm, v, v);
-
 local struct SrLoop { hdr: int, pre: int, latch: int, mask: [int], vblk: [int] }
 
-local struct BasicIv { bp: int, init: int, next: int, step_v: int, step_val: int, step_c: bool }
+local struct BasicIv { bp: int, init: int, next: int, sv: int, sval: int, sc: bool, neg: bool }
 
-local struct SrCand { k: int, t: int, x: int, x2: int, iv: int, a: int, b: int, c: int }
+/// Packed candidate: `v = [k, t, pc, iv, a, b1, b2, sh, base]`, `fs = fused_insts`.
+local struct SrCand { v: [int], fs: [int] }
 
-local struct SrEdges { bp: [int], ci: [int], cn: [int] }
+local struct SrEdges { bp: [int], ci: [int], cn: [int], dbp: [int] }
+
+local mv(vm: [int], v: int) -> int = gi(vm, v, v);
 
 local b2i(c: bool) -> int = if c then 1 else 0;
 
 local em(b: IrBuilder, op: int, x: int, y: int) -> (IrBuilder, int) = irb_emit(b, op, TY_I64, x, y, 0, 0, 0);
 
-local bt(irf: IrFunc, b: int) -> int = gi(irf.block_start, b, 0) + gi(irf.block_len, b, 0) - 1;
+local bt(f: IrFunc, b: int) -> int = gi(f.block_start, b, 0) + gi(f.block_len, b, 0) - 1;
 
-local has_edge(irf: IrFunc, p: int, dst: int) -> bool {
-    ti = bt(irf, p);
-    op = if gi(irf.block_len, p, 0) > 0 then gi(irf.ops, ti, -1) else -1;
-    op == IR[#jmp] && gi(irf.a0, ti, -1) == dst
-        || op == IR[#br_if] && (gi(irf.a1, ti, -1) == dst || gi(irf.a2, ti, -1) == dst)
-}
-
-local analyze_loop(irf: IrFunc, dom: DomTree, hdr: int) -> SrLoop {
-    nb = irf.num_blocks;
-    empty = SrLoop(hdr: -1, pre: -1, latch: -1, mask: [], vblk: []);
-    pr = loop p {
-        initial .pc = 0;
-        initial .pre = -1;
-        initial .lc = 0;
-        initial .lat = -1;
-        while p < nb;
-        if gi(dom.tin, p, 0) > 0 && has_edge(irf, p, hdr) {
-            is_b = ir_dom_dominates(dom, hdr, p);
-            (lc', lat') = if is_b then (lc + 1, p) else (lc, lat);
-            (pc', pre') = if is_b then (pc, pre) else (pc + 1, p);
-        };
+local is_inv(v: int, lp: SrLoop, d: DomTree) -> bool = v >= 0
+    && {
+        vb = gi(lp.vblk, v, -1);
+        vb >= 0 && vb <= lp.pre && vb < lp.hdr && ir_dom_dominates(d, vb, lp.pre)
     };
-    (pre, lat) = (pr.pre, pr.lat);
-    ok0 = pr.pc == 1 && pr.lc == 1 && pre < hdr && lat >= hdr && ir_dom_dominates(dom, pre, hdr);
-    if !ok0 || gi(irf.ops, bt(irf, pre), -1) != IR[#jmp] || gi(irf.ops, bt(irf, lat), -1) != IR[#jmp] {
-        return empty;
-    };
-    mask = loop idx {
-        initial .m = si(si(fill_ints(nb, 0), hdr, 1), lat, 1);
-        initial .wl: [int] = if lat == hdr then [] else [lat];
-        while idx < wl.len;
-        st = loop p {
-            initial .mm = m;
-            initial .qq = wl;
-            while p < nb;
-            if gi(mm, p, 0) == 0 && gi(dom.tin, p, 0) > 0 && has_edge(irf, p, gi(wl, idx, -1)) {
-                (mm', qq') = (si(mm, p, 1), qq.push(p));
-            };
-        };
-        (m', wl') = (st.mm, st.qq);
-    }.m;
-    ok = gi(mask, pre, 0) == 0
-        && loop b {
-            initial .g = true;
-            while b < nb && g;
-            if gi(mask, b, 0) == 1 {
-                cl = b == hdr
-                    || loop p {
-                        initial .c = true;
-                        while p < nb && c;
-                        c' = !(gi(mask, p, 0) == 0 && gi(dom.tin, p, 0) > 0 && has_edge(irf, p, b));
-                    }.c;
-                g' = b >= hdr && ir_dom_dominates(dom, hdr, b) && cl;
-            };
-        }.g;
-    if !ok { empty } else {
-        match ir_build_block_map(irf) {
-            #invalidIr -> empty,
-            vb -> SrLoop(hdr:, pre:, latch: lat, mask:, vblk: vb),
-        }
-    }
-}
 
-local phi_src(irf: IrFunc, jmp_i: int, bp: int) -> int {
-    (ps, pl) = (gi(irf.a1, jmp_i, 0), gi(irf.a2, jmp_i, 0));
-    loop k {
-        initial .r = -1;
-        while k < pl && r < 0;
-        r' = if gi(irf.phi_dsts, ps + k, -1) == bp then gi(irf.phi_srcs, ps + k, -1) else r;
-    }.r
-}
-
-local is_inv(v: int, lp: SrLoop, d: DomTree) -> bool {
-    vb = if v >= 0 then gi(lp.vblk, v, -1) else -1;
-    vb >= 0 && vb <= lp.pre && vb < lp.hdr && ir_dom_dominates(d, vb, lp.pre)
-}
-
-local add_li(seen: [int], c: int, ok: bool, v: int, lp: SrLoop) -> ([int], int) {
-    vb = if ok && v >= 0 && v < seen.len then gi(lp.vblk, v, -1) else -1;
-    if vb >= 0 && gi(lp.mask, vb, 0) == 0 && gi(seen, v, 1) == 0 then (si(seen, v, 1), c + 1) else (seen, c)
-}
-
-local loop_high_rp(irf: IrFunc, lp: SrLoop) -> bool {
-    (hs, hl) = (gi(irf.block_start, lp.hdr, 0), gi(irf.block_len, lp.hdr, 0));
-    phis = loop k {
-        initial .c = 0;
-        while k < hl;
-        c' = c + b2i(gi(irf.ops, hs + k, -1) == IR[#block_param]);
-    }.c;
-    li = loop i {
-        initial .sn = fill_ints(irf.ops.len, 0);
-        initial .cnt = 0;
-        while phis <= RP[#max_phi] && i < irf.ops.len && cnt <= RP[#max_li] && phis + cnt <= RP[#max_tot];
-        if gi(lp.mask, gi(lp.vblk, i, -1), 0) == 1 {
-            (op, x0) = (gi(irf.ops, i, -1), gi(irf.a0, i, -1));
-            (x1, x2) = (gi(irf.a1, i, -1), gi(irf.a2, i, -1));
-            (s0, c0) = add_li(sn, cnt, ir_uses_a0(op), x0, lp);
-            (s1, c1) = add_li(s0, c0, ir_uses_a1(op), x1, lp);
-            (s2, c2) = add_li(s1, c1, ir_uses_a2(op), x2, lp);
-            arr = if op == IR[#jmp] then irf.phi_srcs else irf.call_args;
-            st = loop k {
-                initial .s = s2;
-                initial .c = c2;
-                while (ir_uses_call_args(op) || op == IR[#jmp]) && k < x2 && c <= RP[#max_li];
-                (s', c') = add_li(s, c, true, gi(arr, x1 + k, -1), lp);
-            };
-            (sn', cnt') = (st.s, st.c);
-        };
-    }.cnt;
-    phis > RP[#max_phi] || li > RP[#max_li] || phis + li > RP[#max_tot]
-}
-
-local find_basic_ivs(irf: IrFunc, lp: SrLoop, dom: DomTree) -> [BasicIv] {
-    (pj, lj) = (bt(irf, lp.pre), bt(irf, lp.latch));
-    (hs, hl) = (gi(irf.block_start, lp.hdr, 0), gi(irf.block_len, lp.hdr, 0));
+local find_basic_ivs(f: IrFunc, lp: SrLoop, dom: DomTree) -> [BasicIv] {
+    (pj, lj, hs, hl) = (
+        bt(f, lp.pre),
+        bt(f, lp.latch),
+        gi(f.block_start, lp.hdr, 0),
+        gi(f.block_len, lp.hdr, 0),
+    );
     loop k {
         initial .ivs: [BasicIv] = [];
         while k < hl;
         i = hs + k;
-        if gi(irf.ops, i, -1) == IR[#block_param] && gi(irf.types, i, -1) == TY_I64 {
-            (ini, nxt) = (phi_src(irf, pj, i), phi_src(irf, lj, i));
-            ok0 = is_inv(ini, lp, dom) && nxt >= 0 && gi(irf.ops, nxt, -1) == IR[#add];
-            ok_n = ok0
-                && gi(irf.types, nxt, -1) == TY_I64
-                && gi(irf.imm, nxt, -1) == 0
-                && gi(irf.secret, nxt, 0) == 0;
-            if ok_n {
-                (x0, x1) = (gi(irf.a0, nxt, -1), gi(irf.a1, nxt, -1));
-                sv = if x0 == i then x1 else if x1 == i then x0 else -1;
-                is_c = sv >= 0 && gi(irf.ops, sv, -1) == IR[#const_i64];
-                cval = if is_c then gi(irf.imm, sv, 0) else 0;
-                ok_s = sv >= 0 && gi(irf.types, sv, -1) == TY_I64 && gi(irf.secret, sv, 0) == 0;
-                if ok_s && (is_c && cval != 0 || !is_c && is_inv(sv, lp, dom)) {
-                    iv = BasicIv(bp: i, init: ini, next: nxt, step_v: sv, step_val: cval, step_c: is_c);
-                    ivs' = ivs.push(iv);
+        if gi(f.ops, i, -1) == IR[#block_param] && gi(f.types, i, -1) == TY_I64 {
+            (ini, nxt) = (ivsr_phi_src(f, pj, i), ivsr_phi_src(f, lj, i));
+            nop = if nxt >= 0 then gi(f.ops, nxt, -1) else -1;
+            if is_inv(ini, lp, dom)
+                && (nop == IR[#add] || nop == IR[#sub])
+                && gi(f.types, nxt, -1) == TY_I64
+                && gi(f.imm, nxt, -1) == 0
+                && gi(f.secret, nxt, 0) == 0 {
+                (x0, x1, neg) = (gi(f.a0, nxt, -1), gi(f.a1, nxt, -1), nop == IR[#sub]);
+                sv = if neg { if x0 == i then x1 else -1 } else if x0 == i { x1 } else if x1 == i {
+                    x0
+                } else { -1 };
+                sc = sv >= 0 && gi(f.ops, sv, -1) == IR[#const_i64];
+                sval = if sc then gi(f.imm, sv, 0) else 0;
+                if sv >= 0
+                    && gi(f.types, sv, -1) == TY_I64
+                    && gi(f.secret, sv, 0) == 0
+                    && (sc && sval != 0 || !sc && is_inv(sv, lp, dom)) {
+                    ivs' = ivs.push(BasicIv(bp: i, init: ini, next: nxt, sv:, sval:, sc:, neg:));
                 };
             };
         };
@@ -205,111 +107,187 @@ local iv_of(ivs: [BasicIv], v: int) -> int = loop k {
     r' = if ivs[k].bp == v then k else r;
 }.r;
 
-local cand_of(cs: [SrCand], v: int) -> int = loop k {
+local cd_of(cs: [SrCand], v: int) -> int = loop k {
     initial .r = -1;
     while k < cs.len && r < 0;
-    r' = if cs[k].t == v then k else r;
+    r' = if gi(cs[k].v, 1, -1) == v then k else r;
 }.r;
 
-local match_iv_inv(x0: int, x1: int, ivs: [BasicIv], lp: SrLoop, dom: DomTree) -> (int, int) {
+local used_cd(cs: [SrCand], v: int) -> bool = cd_of(cs, v) >= 0
+    || loop k {
+        initial .h = false;
+        while k < cs.len && !h;
+        h' = loop m {
+            initial .fh = false;
+            while m < cs[k].fs.len && !fh;
+            fh' = gi(cs[k].fs, m, -1) == v;
+        }.fh;
+    }.h;
+
+local fu(f: IrFunc, lp: SrLoop, d: DomTree, u: [int], x: int, sh: bool) -> (int, int) = ivsr_find_unique_use(
+    f,
+    lp.mask,
+    lp.vblk,
+    d,
+    (lp.pre, lp.hdr),
+    u,
+    x,
+    sh,
+);
+
+local m_iv(x0: int, x1: int, ivs: [BasicIv], lp: SrLoop, d: DomTree) -> (int, int) {
     (i0, i1) = (iv_of(ivs, x0), iv_of(ivs, x1));
-    if i0 >= 0 && is_inv(x1, lp, dom) then (i0, x1) else if i1 >= 0 && is_inv(x0, lp, dom) then (
-        i1,
-        x0,
-    ) else (-1, -1)
+    if i0 >= 0 && is_inv(x1, lp, d) then (i0, x1) else if i1 >= 0 && is_inv(x0, lp, d) then (i1, x0) else (
+        -1,
+        -1,
+    )
 }
 
-local find_unique_add(irf: IrFunc, lp: SrLoop, dom: DomTree, src_i: int) -> (int, int) {
-    st = loop u {
-        initial .cnt = loop p {
-            initial .c = 0;
-            while p < irf.phi_srcs.len && c == 0;
-            c' = b2i(gi(irf.phi_srcs, p, -1) == src_i);
-        }.c;
-        initial .uid = -1;
-        initial .base = -1;
-        while u < irf.ops.len && cnt <= 1;
-        op = gi(irf.ops, u, -1);
-        (x0, x1, x2) = (gi(irf.a0, u, -1), gi(irf.a1, u, -1), gi(irf.a2, u, -1));
-        ch = loop k {
-            initial .h = 0;
-            while ir_uses_call_args(op) && k < x2;
-            h' = h + b2i(gi(irf.call_args, x1 + k, -1) == src_i);
-        }.h;
-        h0 = b2i(ir_uses_a0(op) && x0 == src_i) + b2i(ir_uses_a1(op) && x1 == src_i);
-        hits = h0 + b2i(ir_uses_a2(op) && x2 == src_i) + ch;
-        if hits > 0 {
-            cnt' = cnt + hits;
-            ok_a = hits == 1
-                && u > src_i
-                && gi(lp.mask, gi(lp.vblk, u, -1), 0) == 1
-                && gi(irf.secret, u, 0) == 0;
-            if ok_a && op == IR[#add] && gi(irf.types, u, -1) == TY_I64 && gi(irf.imm, u, -1) == 0 {
-                b = if x0 == src_i then x1 else x0;
-                (uid', base') = if is_inv(b, lp, dom) then (u, b) else (uid, base);
+local match_mul_cd(
+    f: IrFunc,
+    lp: SrLoop,
+    d: DomTree,
+    u: [int],
+    cs: [SrCand],
+    i: int,
+    iv: int,
+    sv: int,
+) -> SrCand {
+    (f1, b1) = fu(f, lp, d, u, i, false);
+    ok1 = f1 >= 0 && !used_cd(cs, f1);
+    (f2, b2) = if ok1 then fu(f, lp, d, u, f1, false) else (-1, -1);
+    ok2 = f2 >= 0 && !used_cd(cs, f2);
+    top = if ok2 then f2 else if ok1 then f1 else i;
+    (su, shv) = fu(f, lp, d, u, top, true);
+    oks = su >= 0 && !used_cd(cs, su);
+    (pu, pb) = if oks then fu(f, lp, d, u, su, false) else (-1, -1);
+    okp = pu >= 0 && !used_cd(cs, pu);
+    fs0: [int] = if okp || oks || ok1 then [i] else [];
+    fs1 = if ok1 && (ok2 || oks) then fs0.push(f1) else fs0;
+    fs = if okp then (if ok2 then fs1.push(f2) else fs1).push(su) else if ok2 && oks then fs1.push(
+        f2,
+    ) else fs1;
+    t = if okp then pu else if oks then su else top;
+    SrCand(
+        v: [
+            0,
+            t,
+            -1,
+            iv,
+            sv,
+            if ok1 then b1 else -1,
+            if ok2 then b2 else -1,
+            if oks then shv else -1,
+            if okp then pb else -1,
+        ],
+        fs:,
+    )
+}
+
+local collect_pass(
+    f: IrFunc,
+    lp: SrLoop,
+    ivs: [BasicIv],
+    d: DomTree,
+    u: [int],
+    cs0: [SrCand],
+    hi: bool,
+) -> [SrCand] = loop i {
+    initial .cs = cs0;
+    while i < f.ops.len && cs.len < SK[#max_all];
+    if gi(lp.vblk, i, -1) >= 0
+        && gi(lp.mask, gi(lp.vblk, i, -1), 0) == 1
+        && gi(f.types, i, -1) == TY_I64
+        && gi(f.imm, i, -1) == 0
+        && gi(f.secret, i, 0) == 0
+        && !used_cd(cs, i) {
+        (op, x0, x1) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1));
+        if op == IR[#mul] {
+            (iv, sv) = m_iv(x0, x1, ivs, lp, d);
+            if iv >= 0 {
+                cs' = cs.push(match_mul_cd(f, lp, d, u, cs, i, iv, sv));
+            };
+        } else if op == IR[#add]
+            && !loop k {
+                initial .h = false;
+                while k < ivs.len && !h;
+                h' = ivs[k].next == i;
+            }.h {
+            (c0, c1) = (cd_of(cs, x0), cd_of(cs, x1));
+            (pc, cb) = if c0 >= 0 && is_inv(x1, lp, d) then (c0, x1) else if c1 >= 0
+                && is_inv(x0, lp, d) then (c1, x0) else (-1, -1);
+            if pc >= 0 && (gi(cs[pc].v, 7, -1) >= 0 || gi(cs[pc].v, 4, -1) >= 0) {
+                cs' = cs.push(SrCand(v: [0, i, pc, -1, -1, -1, -1, -1, cb], fs: []));
+            } else {
+                (iv, bv) = m_iv(x0, x1, ivs, lp, d);
+                if iv >= 0 {
+                    (su, shv) = fu(f, lp, d, u, i, true);
+                    oks = su >= 0 && !used_cd(cs, su);
+                    (pu, pb) = if oks then fu(f, lp, d, u, su, false) else (-1, -1);
+                    if pu >= 0 && !used_cd(cs, pu) {
+                        cs' = cs.push(SrCand(v: [0, pu, -1, iv, -1, bv, -1, shv, pb], fs: [i, su]));
+                    } else if oks {
+                        cs' = cs.push(SrCand(v: [0, su, -1, iv, -1, bv, -1, shv, -1], fs: [i]));
+                    } else if !hi && gi(f.ops, bv, -1) != IR[#const_i64] {
+                        cs' = cs.push(SrCand(v: [0, i, -1, iv, -1, bv, -1, -1, -1], fs: []));
+                    };
+                };
+            };
+        } else if op == IR[#sub] && !hi && iv_of(ivs, x1) >= 0 && is_inv(x0, lp, d) {
+            cs' = cs.push(SrCand(v: [SK[#sub_iv], i, -1, iv_of(ivs, x1), -1, x0, -1, -1, -1], fs: []));
+        } else if op == IR[#shl] && ivsr_is_const_sh(f, x1) {
+            iv = iv_of(ivs, x0);
+            pc = if iv < 0 then cd_of(cs, x0) else -1;
+            if iv >= 0 || pc >= 0 {
+                (pu, pb) = fu(f, lp, d, u, i, false);
+                if pu >= 0 && !used_cd(cs, pu) {
+                    cs' = cs.push(SrCand(v: [0, pu, pc, iv, -1, -1, -1, x1, pb], fs: [i]));
+                } else if !hi || gi(f.imm, x1, 0) == 3 {
+                    cs' = cs.push(SrCand(v: [0, i, pc, iv, -1, -1, -1, x1, -1], fs: []));
+                };
             };
         };
     };
-    if st.cnt == 1 then (st.uid, st.base) else (-1, -1)
+}.cs;
+
+local build_drop(n: int, cs: [SrCand]) -> [int] = loop c {
+    initial .d = fill_ints(n, 0);
+    while c < cs.len;
+    d' = loop m {
+        initial .dd = si(d, gi(cs[c].v, 1, 0), 1);
+        while m < cs[c].fs.len;
+        dd' = si(dd, gi(cs[c].fs, m, 0), 1);
+    }.dd;
+}.d;
+
+local collect_cands(f: IrFunc, lp: SrLoop, ivs: [BasicIv], d: DomTree) -> ([SrCand], [int], [int]) {
+    u = ivsr_use_counts(f);
+    c2 = collect_pass(f, lp, ivs, d, u, collect_pass(f, lp, ivs, d, u, [], true), false);
+    best = loop k {
+        initial .cur = c2;
+        while k < c2.len;
+        np = ivsr_compute_need_phi(
+            f,
+            build_drop(f.ops.len, cur),
+            for m in 0..<cur.len { gi(cur[m].v, 1, -1) },
+        );
+        phis = loop m {
+            initial .s = 0;
+            while m < np.len;
+            s' = s + gi(np, m, 0);
+        }.s;
+        cur' = if phis > SK[#max_phi] && cur.len > 0 then cur.slice(0, cur.len - 1) else cur;
+    }.cur;
+    dr_f = build_drop(f.ops.len, best);
+    (best, dr_f, ivsr_compute_need_phi(f, dr_f, for m in 0..<best.len { gi(best[m].v, 1, -1) }))
 }
 
-local is_c3(f: IrFunc, v: int) -> bool = v >= 0
-    && gi(f.ops, v, -1) == IR[#const_i64]
-    && gi(f.imm, v, 0) == SK[#sh3];
+local get_c(b: IrBuilder, vm: [int], v: int, val: int, lp: SrLoop, d: DomTree) -> (
+    IrBuilder,
+    int,
+) = if is_inv(v, lp, d) { (b, mv(vm, v)) } else { irb_emit(b, IR[#const_i64], TY_I64, 0, 0, 0, val, 0) };
 
-local collect_cands(irf: IrFunc, lp: SrLoop, ivs: [BasicIv], dom: DomTree) -> [SrCand] {
-    loop i {
-        initial .cs: [SrCand] = [];
-        while i < irf.ops.len && cs.len < SK[#max_iv];
-        ib = gi(lp.vblk, i, -1);
-        ok_i = ib >= 0 && gi(lp.mask, ib, 0) == 1 && gi(irf.types, i, -1) == TY_I64;
-        if ok_i && gi(irf.imm, i, -1) == 0 && gi(irf.secret, i, 0) == 0 && cand_of(cs, i) < 0 {
-            (op, x0, x1) = (gi(irf.ops, i, -1), gi(irf.a0, i, -1), gi(irf.a1, i, -1));
-            if op == IR[#mul] {
-                (iv, str_v) = match_iv_inv(x0, x1, ivs, lp, dom);
-                if iv >= 0 {
-                    (fu, fb) = find_unique_add(irf, lp, dom, i);
-                    fu_ok = fu >= 0 && cand_of(cs, fu) < 0;
-                    (f2, b2) = if fu_ok then find_unique_add(irf, lp, dom, fu) else (-1, -1);
-                    cs' = cs.push(
-                        if f2 >= 0 && cand_of(cs, f2) < 0 {
-                            SrCand(k: SK[#aff], t: f2, x: i, x2: fu, iv:, a: str_v, b: fb, c: b2)
-                        } else if fu_ok {
-                            SrCand(k: SK[#aff], t: fu, x: i, x2: -1, iv:, a: str_v, b: fb, c: -1)
-                        } else { SrCand(k: SK[#mul], t: i, x: -1, x2: -1, iv:, a: str_v, b: -1, c: -1) },
-                    );
-                };
-            } else if op == IR[#add] {
-                is_n = loop k {
-                    initial .h = false;
-                    while k < ivs.len && !h;
-                    h' = ivs[k].next == i;
-                }.h;
-                (iv, base) = if is_n then (-1, -1) else match_iv_inv(x0, x1, ivs, lp, dom);
-                if iv >= 0 && gi(irf.ops, base, -1) != IR[#const_i64] {
-                    cs' = cs.push(SrCand(k: SK[#add_iv], t: i, x: -1, x2: -1, iv:, a: -1, b: base, c: -1));
-                };
-            } else if op == IR[#shl] && is_c3(irf, x1) {
-                iv = iv_of(ivs, x0);
-                pc = if iv < 0 then cand_of(cs, x0) else -1;
-                if iv >= 0 || pc >= 0 {
-                    (pu, pb) = find_unique_add(irf, lp, dom, i);
-                    cs' = cs.push(
-                        if pu >= 0 && cand_of(cs, pu) < 0 {
-                            SrCand(k: SK[#ptr_shl], t: pu, x: i, x2: pc, iv:, a: x1, b: pb, c: -1)
-                        } else { SrCand(k: SK[#shl], t: i, x: pc, x2: -1, iv:, a: x1, b: -1, c: -1) },
-                    );
-                };
-            };
-        };
-    }.cs
-}
-
-local get_c(b: IrBuilder, vm: [int], v: int, val: int, lp: SrLoop, d: DomTree) -> (IrBuilder, int) {
-    if is_inv(v, lp, d) then (b, mv(vm, v)) else irb_emit(b, IR[#const_i64], TY_I64, 0, 0, 0, val, 0)
-}
-
-local emit_pre(b0: IrBuilder, vm: [int], cs: [SrCand], ivs: [BasicIv], ld: (SrLoop, DomTree)) -> (
+local emit_pre(b0: IrBuilder, f: IrFunc, vm: [int], cs: [SrCand], ivs: [BasicIv], ld: (SrLoop, DomTree)) -> (
     IrBuilder,
     [int],
     [int],
@@ -320,93 +298,68 @@ local emit_pre(b0: IrBuilder, vm: [int], cs: [SrCand], ivs: [BasicIv], ld: (SrLo
         initial .ci: [int] = [];
         initial .cs_v: [int] = [];
         while c < cs.len;
-        cd = cs[c];
-        if cd.k == SK[#mul] || cd.k == SK[#aff] {
-            iv = ivs[cd.iv];
-            (ii, sv) = (gi(vm, iv.init, iv.init), gi(vm, cd.a, cd.a));
-            (b1, tm) = em(b, IR[#mul], ii, sv);
-            (b2a, iv1) = if cd.k == SK[#aff] then em(b1, IR[#add], tm, gi(vm, cd.b, cd.b)) else (b1, tm);
-            (b2, ivv) = if cd.c >= 0 then em(b2a, IR[#add], iv1, gi(vm, cd.c, cd.c)) else (b2a, iv1);
-            (b3, stv) = if iv.step_c && iv.step_val == 1 { (b2, sv) } else {
-                (b2b, sr) = get_c(b2, vm, iv.step_v, iv.step_val, lp, dom);
-                em(b2b, IR[#mul], sv, sr)
-            };
-            (b', ci', cs_v') = (b3, ci.push(ivv), cs_v.push(stv));
-        } else if cd.k == SK[#add_iv] {
-            iv = ivs[cd.iv];
-            (b1, ivv) = em(b, IR[#add], gi(vm, iv.init, iv.init), gi(vm, cd.b, cd.b));
-            (b2, stv) = get_c(b1, vm, iv.step_v, iv.step_val, lp, dom);
-            (b', ci', cs_v') = (b2, ci.push(ivv), cs_v.push(stv));
+        cv = cs[c].v;
+        (k, pc, ivi, av0, b1, b2, sh, bs) = (cv[0], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7], cv[8]);
+        (b1b, vi0, vs0) = if pc >= 0 { (b, gi(ci, pc, 0), gi(cs_v, pc, 0)) } else {
+            iv = ivs[ivi];
+            (ba, sr) = get_c(b, vm, iv.sv, iv.sval, lp, dom);
+            (bb, sv) = if iv.neg then em(ba, IR[#neg], sr, 0) else (ba, sr);
+            (bb, mv(vm, iv.init), sv)
+        };
+        if k == SK[#sub_iv] {
+            (b2b, ni) = em(b1b, IR[#sub], mv(vm, b1), vi0);
+            (b3b, ns) = em(b2b, IR[#neg], vs0, 0);
+            (b', ci', cs_v') = (b3b, ci.push(ni), cs_v.push(ns));
         } else {
-            (b1, c3) = get_c(b, vm, cd.a, SK[#sh3], lp, dom);
-            pc = if cd.k == SK[#ptr_shl] then cd.x2 else cd.x;
-            (b2, xi, xs) = if cd.iv >= 0 {
-                iv = ivs[cd.iv];
-                (b1a, sr) = get_c(b1, vm, iv.step_v, iv.step_val, lp, dom);
-                (b1a, gi(vm, iv.init, iv.init), sr)
-            } else { (b1, gi(ci, pc, 0), gi(cs_v, pc, 0)) };
-            (b3, bi) = em(b2, IR[#shl], xi, c3);
-            (b4, bs) = em(b3, IR[#shl], xs, c3);
-            (b5, fi) = if cd.k == SK[#ptr_shl] then em(b4, IR[#add], gi(vm, cd.b, cd.b), bi) else (b4, bi);
-            (b', ci', cs_v') = (b5, ci.push(fi), cs_v.push(bs));
+            (b2b, vi1, vs1) = if av0 >= 0 {
+                av = mv(vm, av0);
+                (ba, mi) = em(b1b, IR[#mul], vi0, av);
+                (bb, ms) = if pc < 0 && ivs[ivi].sc && !ivs[ivi].neg && ivs[ivi].sval == 1 then (
+                    ba,
+                    av,
+                ) else em(ba, IR[#mul], av, vs0);
+                (bb, mi, ms)
+            } else { (b1b, vi0, vs0) };
+            (b3b, vi2) = if b1 >= 0 then em(b2b, IR[#add], vi1, mv(vm, b1)) else (b2b, vi1);
+            (b4b, vi3) = if b2 >= 0 then em(b3b, IR[#add], vi2, mv(vm, b2)) else (b3b, vi2);
+            (b5b, vi4, vs2) = if sh >= 0 {
+                (ba, shv) = get_c(b4b, vm, sh, gi(f.imm, sh, 3), lp, dom);
+                (bb, si0) = em(ba, IR[#shl], vi3, shv);
+                (bc, ss0) = em(bb, IR[#shl], vs1, shv);
+                (bc, si0, ss0)
+            } else { (b4b, vi3, vs1) };
+            (b6b, vi5) = if bs >= 0 then em(b5b, IR[#add], mv(vm, bs), vi4) else (b5b, vi4);
+            (b', ci', cs_v') = (b6b, ci.push(vi5), cs_v.push(vs2));
         };
     };
     (st.b, st.ci, st.cs_v)
 }
 
-local copy_inst(b: IrBuilder, vm: [int], irf: IrFunc, oi: int) -> (IrBuilder, [int]) {
-    (op, oa0, oa1, oa2) = (gi(irf.ops, oi, -1), gi(irf.a0, oi, 0), gi(irf.a1, oi, 0), gi(irf.a2, oi, 0));
-    (b1, fa1) = if ir_uses_call_args(op) {
-        (bc, cs, _) = irb_push_call_args(b, for k in 0..<oa2 { gi(vm, gi(irf.call_args, oa1 + k, -1), 0) });
-        (bc, cs)
-    } else { (b, if ir_uses_a1(op) then gi(vm, oa1, oa1) else oa1) };
-    na0 = if ir_uses_a0(op) then mv(vm, oa0) else oa0;
-    na2 = if ir_uses_a2(op) then mv(vm, oa2) else oa2;
-    (im, sc) = (gi(irf.imm, oi, 0), gi(irf.secret, oi, 0));
-    (b2, ni) = irb_emit(b1, op, gi(irf.types, oi, TY_I64), na0, fa1, na2, im, sc);
-    (b2, si(vm, oi, ni))
-}
-
-local patch_jmps(b0: IrBuilder, irf: IrFunc, vm: [int], lp: SrLoop, ed: SrEdges) -> IrBuilder {
-    pj = gi(b0.block_start, lp.pre, 0) + gi(b0.block_len, lp.pre, 0) - 1;
-    lj = gi(b0.block_start, lp.latch, 0) + gi(b0.block_len, lp.latch, 0) - 1;
-    loop i {
-        initial .b = b0;
-        while i < b.ops.len;
-        if gi(b.ops, i, -1) == IR[#jmp] {
-            (ps, pl) = (gi(b.a1, i, 0), gi(b.a2, i, 0));
-            d0 = for k in 0..<pl { mv(vm, gi(irf.phi_dsts, ps + k, -1)) };
-            s0 = for k in 0..<pl { mv(vm, gi(irf.phi_srcs, ps + k, -1)) };
-            ex = loop c {
-                initial .d = d0;
-                initial .s = s0;
-                while (i == pj || i == lj) && c < ed.bp.len;
-                src = gi(if i == pj then ed.ci else ed.cn, c, 0);
-                (d', s') = (d.push(gi(ed.bp, c, 0)), s.push(src));
-            };
-            b' = irb_patch_jmp_phi(b, i, gi(b.a0, i, 0), ex.d, ex.s);
-        };
-    }.b
-}
-
-local rewrite_loop(irf: IrFunc, lp: SrLoop, ivs: [BasicIv], cs: [SrCand], dom: DomTree) -> IrFunc {
-    drop = loop c {
-        initial .d = fill_ints(irf.ops.len, 0);
-        while c < cs.len;
-        cd = cs[c];
-        d0 = si(d, cd.t, 1);
-        d1 = if (cd.k == SK[#aff] || cd.k == SK[#ptr_shl]) && cd.x >= 0 then si(d0, cd.x, 1) else d0;
-        d' = if cd.k == SK[#aff] && cd.x2 >= 0 then si(d1, cd.x2, 1) else d1;
-    }.d;
+local rewrite_loop(
+    f: IrFunc,
+    lp: SrLoop,
+    ivs: [BasicIv],
+    cs: [SrCand],
+    dr0: [int],
+    np: [int],
+    d: DomTree,
+) -> IrFunc {
+    (dbp, drop) = ivsr_find_dead_ivs(
+        f,
+        lp.latch,
+        for k in 0..<ivs.len { ivs[k].bp },
+        for k in 0..<ivs.len { ivs[k].next },
+        dr0,
+    );
     z: [int] = [];
     st = loop blk {
-        initial .b = irb_new(irf.cryptosafe) with { host_features = irf.host_features };
-        initial .vm = fill_ints(irf.ops.len, -1);
-        initial .ed = SrEdges(bp: z, ci: z, cn: z);
+        initial .b = irb_new(f.cryptosafe) with { host_features = f.host_features };
+        initial .vm = fill_ints(f.ops.len, -1);
+        initial .ed = SrEdges(bp: z, ci: z, cn: z, dbp:);
         initial .cst = z;
-        while blk < irf.num_blocks;
+        while blk < f.num_blocks;
         (b_cur, _) = if blk == 0 then (b, 0) else irb_open_block(b);
-        (os, ol) = (gi(irf.block_start, blk, 0), gi(irf.block_len, blk, 0));
+        (os, ol) = (gi(f.block_start, blk, 0), gi(f.block_len, blk, 0));
         sb = loop k {
             initial .bb = b_cur;
             initial .v = vm;
@@ -415,18 +368,30 @@ local rewrite_loop(irf: IrFunc, lp: SrLoop, ivs: [BasicIv], cs: [SrCand], dom: D
             initial .bpd = false;
             while k < ol;
             (oi, last) = (os + k, k == ol - 1);
-            do_bp = blk == lp.hdr && !bpd && gi(irf.ops, oi, -1) != IR[#block_param];
+            do_bp = blk == lp.hdr && !bpd && gi(f.ops, oi, -1) != IR[#block_param];
             rb = loop c {
                 initial .ea = bb;
                 initial .vv = v;
                 initial .bps = e.bp;
                 while do_bp && c < cs.len;
-                (ea1, bi) = em(ea, IR[#block_param], 0, 0);
-                (ea', vv', bps') = (ea1, si(vv, cs[c].t, bi), bps.push(bi));
+                if gi(np, c, 0) != 0 {
+                    (ea1, bi) = em(ea, IR[#block_param], 0, 0);
+                    (ea', vv', bps') = (ea1, si(vv, gi(cs[c].v, 1, 0), bi), bps.push(bi));
+                };
             };
-            (b2, i1, s1) = if blk == lp.pre && last { emit_pre(rb.ea, rb.vv, cs, ivs, (lp, dom)) } else {
-                (rb.ea, e.ci, s0)
-            };
+            (b2, i1, s1) = if blk == lp.pre && last {
+                (bp1, aci, acs) = emit_pre(rb.ea, f, rb.vv, cs, ivs, (lp, d));
+                flt = loop c {
+                    initial .fi: [int] = [];
+                    initial .fs: [int] = [];
+                    while c < cs.len;
+                    (fi', fs') = if gi(np, c, 0) != 0 then (
+                        fi.push(gi(aci, c, 0)),
+                        fs.push(gi(acs, c, 0)),
+                    ) else (fi, fs);
+                };
+                (bp1, flt.fi, flt.fs)
+            } else { (rb.ea, e.ci, s0) };
             rl = loop c {
                 initial .ea = b2;
                 initial .nx = e.cn;
@@ -434,12 +399,12 @@ local rewrite_loop(irf: IrFunc, lp: SrLoop, ivs: [BasicIv], cs: [SrCand], dom: D
                 (ea1, ni) = em(ea, IR[#add], gi(rb.bps, c, 0), gi(s1, c, 0));
                 (ea', nx') = (ea1, nx.push(ni));
             };
-            (bb', v') = if gi(drop, oi, 0) == 1 then (rl.ea, rb.vv) else copy_inst(rl.ea, rb.vv, irf, oi);
-            (e', s0', bpd') = (SrEdges(bp: rb.bps, ci: i1, cn: rl.nx), s1, bpd || do_bp);
+            (bb', v') = if gi(drop, oi, 0) == 1 then (rl.ea, rb.vv) else ivsr_copy_inst(rl.ea, rb.vv, f, oi);
+            (e', s0', bpd') = (SrEdges(bp: rb.bps, ci: i1, cn: rl.nx, dbp:), s1, bpd || do_bp);
         };
         (b', vm', ed', cst') = (irb_close_block(sb.bb), sb.v, sb.e, sb.s0);
     };
-    irb_finish(patch_jmps(st.b, irf, st.vm, lp, st.ed))
+    irb_finish(ivsr_patch_jmps(st.b, f, st.vm, (lp.pre, lp.latch), (st.ed.bp, st.ed.ci, st.ed.cn, st.ed.dbp)))
 }
 
 /// Applies fail-closed IV-SR to all eligible loops in [irf], skipping `@cryptosafe` verbatim.
@@ -451,30 +416,40 @@ optimize_iv_sr_fn(irf: IrFunc) -> (IrFunc, IvSrStats) {
         initial .cur = irf;
         initial .st = iv_sr_stats_zero();
         while hdr < cur.num_blocks;
-        match ir_build_dom_tree(cur) {
-            #invalidIr -> {},
-            dom -> {
-                lp = analyze_loop(cur, dom, hdr);
-                ivs = if lp.hdr >= 0 && !loop_high_rp(cur, lp) then find_basic_ivs(cur, lp, dom) else [];
-                cs = if ivs.len > 0 then collect_cands(cur, lp, ivs, dom) else [];
-                if cs.len > 0 {
-                    nxt = rewrite_loop(cur, lp, ivs, cs, dom);
-                    if ir_validate(nxt) is [int] {
-                        cur' = nxt;
-                        t = loop c {
-                            initial .m = st.muls_reduced;
-                            initial .a = st.addrs_reduced;
-                            initial .sh = st.shifts_reduced;
-                            while c < cs.len;
-                            k = cs[c].k;
-                            m' = m + b2i(k <= SK[#aff]);
-                            a' = a + b2i(k == SK[#aff] || k == SK[#add_iv] || k == SK[#ptr_shl]);
-                            sh' = sh + b2i(k >= SK[#shl]);
-                        };
-                        st' = mk_st(t.m, t.a, t.sh, st.loops_transformed + 1, st.fns_skipped_cryptosafe);
+        match (ir_build_dom_tree(cur), ir_build_block_map(cur)) {
+            ((dom is DomTree), (vb is [int])) -> {
+                nl = find_strict_loop(cur, dom, hdr);
+                lp = SrLoop(hdr: nl.header, pre: nl.preheader, latch: nl.latch, mask: nl.in_loop, vblk: vb);
+                (ph, li) = if lp.hdr >= 0 then ivsr_loop_pressure(
+                    cur,
+                    lp.mask,
+                    lp.vblk,
+                    lp.hdr,
+                    SK[#rp_li],
+                ) else (99, 0);
+                ivs = if lp.hdr >= 0 && ph <= SK[#rp_phi] && li <= SK[#rp_li] && ph + li <= SK[#rp_tot] {
+                    find_basic_ivs(cur, lp, dom)
+                } else { [] };
+                (cs, dr, np) = if ivs.len > 0 then collect_cands(cur, lp, ivs, dom) else ([], [], []);
+                nxt = if cs.len > 0 then rewrite_loop(cur, lp, ivs, cs, dr, np, dom) else cur;
+                if cs.len > 0 && ir_validate(nxt) is [int] {
+                    cur' = nxt;
+                    t = loop c {
+                        initial .m = st.muls_reduced;
+                        initial .a = st.addrs_reduced;
+                        initial .sh = st.shifts_reduced;
+                        while c < cs.len;
+                        cv = cs[c].v;
+                        (m', a', sh') = (
+                            m + b2i(cv[4] >= 0),
+                            a + b2i(cv[5] >= 0 || cv[8] >= 0),
+                            sh + b2i(cv[7] >= 0),
+                        );
                     };
+                    st' = mk_st(t.m, t.a, t.sh, st.loops_transformed + 1, st.fns_skipped_cryptosafe);
                 };
             },
+            _ -> {},
         };
     };
     (res.cur, res.st)
@@ -484,16 +459,19 @@ optimize_iv_sr_fn(irf: IrFunc) -> (IrFunc, IvSrStats) {
 optimize_iv_sr_workspace(fns: [IrFunc]) -> ([IrFunc], IvSrStats) {
     res = loop i {
         initial .out: [IrFunc] = [];
-        initial .m = 0;
-        initial .a = 0;
-        initial .sh = 0;
-        initial .l = 0;
-        initial .k = 0;
+        initial .s = iv_sr_stats_zero();
         while i < fns.len;
         (f1, s1) = optimize_iv_sr_fn(fns[i]);
-        out' = out.push(f1);
-        (m', a', sh') = (m + s1.muls_reduced, a + s1.addrs_reduced, sh + s1.shifts_reduced);
-        (l', k') = (l + s1.loops_transformed, k + s1.fns_skipped_cryptosafe);
+        (out', s') = (
+            out.push(f1),
+            mk_st(
+                s.muls_reduced + s1.muls_reduced,
+                s.addrs_reduced + s1.addrs_reduced,
+                s.shifts_reduced + s1.shifts_reduced,
+                s.loops_transformed + s1.loops_transformed,
+                s.fns_skipped_cryptosafe + s1.fns_skipped_cryptosafe,
+            ),
+        );
     };
-    (res.out, mk_st(res.m, res.a, res.sh, res.l, res.k))
+    (res.out, res.s)
 }

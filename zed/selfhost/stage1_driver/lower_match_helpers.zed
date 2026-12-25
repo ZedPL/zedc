@@ -1,13 +1,14 @@
-//! Switch-key extraction, constant scrutinee folding, and canonical `#or` literal/atom compare-chain helpers
-//! (`PortCaps = []`) for `zed/selfhost/stage1_driver/lower_match.zed`.
+//! Switch-key extraction, constant scrutinee folding, covered-atom pruning, and compact range/bitmask/linear
+//! `#or` literal/atom dispatch helpers (`PortCaps = []`) for `zed/selfhost/stage1_driver/lower_match.zed`.
 
 PortCaps = [];
 
 import bytes_util.{gi};
-import inst.{CC_E};
+import inst.{CC};
 import intern.interner.{interner_resolve_or_empty};
-import ir.{IR_CMP, IR_CONST_I64, TY_I64};
+import ir.{IR_AND, IR_CMP, IR_CONST_I64, IR_SHL, IR_SUB, TY_I64};
 import syntax.ast.{arena_pat};
+import syntax.ast.expr_ops.{MatchArm};
 import syntax.ast.ids.{PatId};
 import stage1_driver.ir_build.{
     IrBuilder,
@@ -18,15 +19,20 @@ import stage1_driver.ir_build.{
     irb_patch_br_else,
 };
 import stage1_driver.lower_box_ext.{lbe_is_non_bi_imm};
-import stage1_driver.lower_frames.{LowerRo, LowerVal};
-import stage1_driver.lower_match_util.{atom_pat_is_irrefutable};
-import stage1_driver.s1_types.{atom_tag_id};
-import stage1_driver.types.{parse_int_lit_signed};
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal, Machine, MatchFrame};
+import stage1_driver.lower_match_util.{add_covered_arm_atoms, atom_pat_is_irrefutable};
+import stage1_driver.lower_pat.{narrow_union_after_atoms};
+import stage1_driver.lower_pat_deep.{emit_pat_test_deep};
+import stage1_driver.rodata.{RodataPool};
+import stage1_driver.s1_types.{atom_tag_id, s1_type_is_tagged};
+import stage1_driver.types.{CompileErr, parse_int_lit_signed};
 
-/// Extracts deduplicated switch keys `(sv, keys)` for a literal/atom or flat `#or` pattern, or `#none`.
-collect_pat_keys(ro: LowerRo, scrut: LowerVal, pid: PatId) -> (int, [int]) | #none = if ro.is_cryptosafe {
-    #none
-} else {
+local RANGE_LIM = 1000000000;
+
+/// Extracts deduplicated switch keys `(sv, keys)` for a literal/atom or flat `#or` pattern, pruning any atom
+/// variants already in [covered]. Returns `(sv, [])` when every key was already covered (dead arm).
+collect_pat_keys(ro: LowerRo, scrut: LowerVal, pid: PatId, covered: Set(Utf8String)) -> (int, [int])
+    | #none = if ro.is_cryptosafe { #none } else {
     (is_tag, sv) = match scrut {
         #val(v, _) -> (false, v),
         #tagged(tv, _, _) -> (true, tv),
@@ -39,7 +45,7 @@ collect_pat_keys(ro: LowerRo, scrut: LowerVal, pid: PatId) -> (int, [int]) | #no
             initial .seen: Set(int) = Set();
             initial .ok = ps.len > 0;
             while k < ps.len && ok;
-            ko: int | #no = match arena_pat(ro.arena, gi(ps, k, -1)) {
+            ko: int | #skip | #no = match arena_pat(ro.arena, gi(ps, k, -1)) {
                 #int(pi) -> if is_tag { #no } else {
                     match parse_int_lit_signed(interner_resolve_or_empty(ro.it, pi.text), pi.neg) {
                         #badInt -> #no,
@@ -48,40 +54,121 @@ collect_pat_keys(ro: LowerRo, scrut: LowerVal, pid: PatId) -> (int, [int]) | #no
                 },
                 #bool(fl) -> if is_tag then #no else if fl then 1 else 0,
                 #atom(pa) -> if is_tag && atom_pat_is_irrefutable(ro, pa) {
-                    atom_tag_id(interner_resolve_or_empty(ro.it, pa.name))
+                    anm = interner_resolve_or_empty(ro.it, pa.name);
+                    if covered.contains(anm) then #skip else atom_tag_id(anm)
                 } else { #no },
                 _ -> #no,
             };
             (ks', seen', ok') = match ko {
                 #no -> (ks, seen, false),
+                #skip -> (ks, seen, true),
                 v -> if seen.contains(v) then (ks, seen, true) else (ks.push(v), seen.insert(v), true),
             };
         };
-        if st.ok && st.ks.len > 0 then (sv, st.ks) else #none
+        if st.ok then (sv, st.ks) else #none
     }
 };
 
-/// Emits a canonical linear `IR_CMP(sv, k, CC_E, 0) + IR_BR_IF` chain sharing one body block for `#or`.
-emit_or_lit_chain(b0: IrBuilder, sv: int, ks: [int]) -> (IrBuilder, [int]) {
-    body = b0.block_start.len + ks.len - 1;
-    st = loop k {
-        initial .cb = b0;
-        initial .lb = -1;
-        while k < ks.len;
-        (b1, kv) = irb_const_i64(cb, gi(ks, k, 0));
-        (b2, eq) = irb_emit(b1, IR_CMP, TY_I64, sv, kv, CC_E, 0, 0);
-        (b3, bi) = irb_emit_br_placeholder(b2, eq, body);
-        (cb', lb') = if k + 1 < ks.len {
-            (b4, nb) = irb_open_block(b3);
-            (irb_patch_br_else(b4, bi, nb), bi)
-        } else { (b3, bi) };
+/// Returns `true` iff [pid] is an irrefutable `#atom` pattern matching the sole remaining variant of [scrut]
+/// after subtracting [covered].
+arm_matches_sole_rem_atom(ro: LowerRo, scrut: LowerVal, pid: PatId, covered: Set(Utf8String)) -> bool {
+    if covered.len == 0 {
+        return false;
     };
-    (bb, _) = irb_open_block(st.cb);
-    (bb, [st.lb])
+    match scrut {
+        #tagged(_, _, bty) -> match arena_pat(ro.arena, pid) {
+            #atom(pa) -> if !atom_pat_is_irrefutable(ro, pa) { false } else {
+                anm = interner_resolve_or_empty(ro.it, pa.name);
+                match narrow_union_after_atoms(ro, bty, covered) {
+                    #atom(rn) -> rn == anm,
+                    #atomVal(rn, _) -> rn == anm,
+                    _ -> false,
+                }
+            },
+            _ -> false,
+        },
+        _ -> false,
+    }
+}
+
+/// Computes `(lo, hi)` bounds of non-empty integer key array [ks].
+local keys_bounds(ks: [int]) -> (int, int) {
+    k0 = gi(ks, 0, 0);
+    st = loop k {
+        initial .lo = k0;
+        initial .hi = k0;
+        while k < ks.len;
+        v = gi(ks, k, 0);
+        (lo', hi') = (if v < lo then v else lo, if v > hi then v else hi);
+    };
+    (st.lo, st.hi)
+}
+
+/// Emits a compact range test (`(u64)(sv - lo) <= span`), dense 61-bit bitmask test (`ks.len >= 4`), or
+/// canonical linear `IR_CMP(sv, k, CC_E, 0) + IR_BR_IF` chain sharing one body block for `#or`.
+emit_or_lit_chain(b0: IrBuilder, sv: int, ks: [int]) -> (IrBuilder, [int]) {
+    (lo, hi) = keys_bounds(ks);
+    span = hi - lo;
+    in_lim = lo >= 0 - RANGE_LIM && lo <= RANGE_LIM && span >= 0 && span <= RANGE_LIM;
+    if in_lim && ks.len >= 3 && span + 1 == ks.len {
+        (b1, dv) = if lo == 0 { (b0, sv) } else {
+            (ba, lv) = irb_const_i64(b0, lo);
+            irb_emit(ba, IR_SUB, TY_I64, sv, lv, 0, 0, 0)
+        };
+        (b2, spv) = irb_const_i64(b1, span);
+        (b3, hit) = irb_emit(b2, IR_CMP, TY_I64, dv, spv, CC[#be], 0, 0);
+        (b4, bi) = irb_emit_br_placeholder(b3, hit, b3.block_start.len);
+        (b5, _) = irb_open_block(b4);
+        (b5, [bi])
+    } else if in_lim && ks.len >= 4 && span >= 3 && span <= 60 {
+        mask = loop k {
+            initial .m = 0;
+            while k < ks.len;
+            m' = bitOr(m, shl(1, gi(ks, k, 0) - lo));
+        }.m;
+        (b1, dv) = if lo == 0 { (b0, sv) } else {
+            (ba, lv) = irb_const_i64(b0, lo);
+            irb_emit(ba, IR_SUB, TY_I64, sv, lv, 0, 0, 0)
+        };
+        (b2, spv) = irb_const_i64(b1, span);
+        (b3, rng) = irb_emit(b2, IR_CMP, TY_I64, dv, spv, CC[#be], 0, 0);
+        (b4, br1) = irb_emit_br_placeholder(b3, rng, b3.block_start.len);
+        (b5, _) = irb_open_block(b4);
+        (b6, one) = irb_const_i64(b5, 1);
+        (b7, sh) = irb_emit(b6, IR_SHL, TY_I64, one, dv, 0, 0, 0);
+        (b8, mv) = irb_const_i64(b7, mask);
+        (b9, bits) = irb_emit(b8, IR_AND, TY_I64, sh, mv, 0, 0, 0);
+        (b10, z0) = irb_const_i64(b9, 0);
+        (b11, hit) = irb_emit(b10, IR_CMP, TY_I64, bits, z0, CC[#ne], 0, 0);
+        (b12, br2) = irb_emit_br_placeholder(b11, hit, b11.block_start.len);
+        (b13, _) = irb_open_block(b12);
+        (b13, [br1, br2])
+    } else {
+        body = b0.block_start.len + ks.len - 1;
+        st = loop k {
+            initial .cb = b0;
+            initial .lb = -1;
+            while k < ks.len;
+            (b1, kv) = irb_const_i64(cb, gi(ks, k, 0));
+            (b2, eq) = irb_emit(b1, IR_CMP, TY_I64, sv, kv, CC[#e], 0, 0);
+            (b3, bi) = irb_emit_br_placeholder(b2, eq, body);
+            (cb', lb') = if k + 1 < ks.len {
+                (b4, nb) = irb_open_block(b3);
+                (irb_patch_br_else(b4, bi, nb), bi)
+            } else { (b3, bi) };
+        };
+        (bb, _) = irb_open_block(st.cb);
+        (bb, [st.lb])
+    }
 }
 
 /// Checks constant scrutinee [sv] against switch keys [ks]: `1` (hit), `0` (dead), or `-1` (dynamic).
-const_keys_hit(b: IrBuilder, is_tag: bool, sv: int, ks: [int]) -> int = if gi(b.ops, sv, -1) != IR_CONST_I64
+const_keys_hit(b: IrBuilder, is_tag: bool, sv: int, ks: [int]) -> int = if ks.len == 0 { 0 } else if gi(
+    b.ops,
+    sv,
+    -1,
+)
+    != IR_CONST_I64
     || gi(b.secret, sv, 0) != 0
     || !is_tag && !lbe_is_non_bi_imm(gi(b.imm, sv, 0)) { -1 } else {
     cv = gi(b.imm, sv, 0);
@@ -90,4 +177,93 @@ const_keys_hit(b: IrBuilder, is_tag: bool, sv: int, ks: [int]) -> int = if gi(b.
         while k < ks.len && h == 0;
         h' = if gi(ks, k, 0) == cv then 1 else 0;
     }.h
+};
+
+/// Returns `1` (const true), `0` (const false), or `-1` (dynamic) for non-secret constant `IR_CONST_I64` tag
+/// comparison `tv == want` (or `tv != 0` when [ne_zero] is `true`).
+const_tag_match_res(b: IrBuilder, is_cs: bool, tv: int, want: int, ne_zero: bool) -> int = if is_cs
+    || gi(b.ops, tv, -1) != IR_CONST_I64
+    || gi(b.secret, tv, 0) != 0 { -1 } else {
+    cv = gi(b.imm, tv, 0);
+    if if ne_zero then cv != 0 else cv == want then 1 else 0
+};
+
+/// Emits a branch-to-body when [hit >= 0], else skips branching for a statically known hit (`hit < 0`).
+emit_opt_arm_br(b: IrBuilder, hit: int) -> (IrBuilder, int) = if hit < 0 { (b, -1) } else {
+    (b2, bri) = irb_emit_br_placeholder(b, hit, b.block_start.len);
+    (bo, _) = irb_open_block(b2);
+    (bo, bri)
+};
+
+/// Emits the dynamic or constant-folded wildcard `else` guard (`tv != 0`), returning `(b, br_or_neg1)`.
+emit_else_wild_br(b: IrBuilder, tv: int, cw: int) -> (IrBuilder, int) = if cw == 1 { (b, -1) } else {
+    (b0, z) = irb_const_i64(b, 0);
+    (b1, hit) = irb_emit(b0, IR_CMP, TY_I64, tv, z, CC[#ne], 0, 0);
+    emit_opt_arm_br(b1, hit)
+};
+
+/// Emits the branch test for one match arm, using canonical range/bitmask/`#or` chains when eligible.
+test_match_arm_pat(
+    ro: LowerRo,
+    m: Machine,
+    mf: MatchFrame,
+    arm: MatchArm,
+    b0: IrBuilder,
+    eff_sc: LowerVal,
+    pks: (int, [int]) | #none,
+    skip: bool,
+) -> (Emit, RodataPool, [int], Set(Utf8String)) | CompileErr = if skip {
+    (Emit(b: b0, exts: m.st.exts), m.st.rodata, [], mf.covered_atoms)
+} else {
+    cov2 = add_covered_arm_atoms(ro, arm, mf.covered_atoms);
+    match match pks { (sv, ks) -> if ks.len >= 2 then (sv, ks) else #none, #none -> #none } {
+        (sv, ks) -> {
+            (b2, brs) = emit_or_lit_chain(b0, sv, ks);
+            (Emit(b: b2, exts: m.st.exts), m.st.rodata, brs, cov2)
+        },
+        #none -> match emit_pat_test_deep(ro, Emit(b: b0, exts: m.st.exts), m.st.rodata, eff_sc, arm.pat) {
+            #err(e) -> #err(e),
+            pt -> {
+                (b2, brs) = if pt.always { (pt.em.b, []) } else {
+                    (bx, bi) = irb_emit_br_placeholder(pt.em.b, pt.pred, pt.em.b.block_start.len);
+                    (by, _) = irb_open_block(bx);
+                    (by, [bi])
+                };
+                (Emit(b: b2, exts: pt.em.exts), pt.rd, brs, cov2)
+            },
+        },
+    }
+};
+
+/// Emits the dynamic or constant-folded atom-arm test inside `else`.
+emit_else_atom_test(
+    ro: LowerRo,
+    m: Machine,
+    scrut: LowerVal,
+    pid: PatId,
+    tv: int,
+    anm: Utf8String,
+    irref: bool,
+    ct: int,
+) -> (Emit, RodataPool, int) | CompileErr = if ct == 1 {
+    (Emit(b: m.st.b, exts: m.st.exts), m.st.rodata, -1)
+} else if irref {
+    (b0, tc) = irb_const_i64(m.st.b, atom_tag_id(anm));
+    (b1, h) = irb_emit(b0, IR_CMP, TY_I64, tv, tc, CC[#e], 0, 0);
+    (Emit(b: b1, exts: m.st.exts), m.st.rodata, h)
+} else {
+    match emit_pat_test_deep(ro, Emit(b: m.st.b, exts: m.st.exts), m.st.rodata, scrut, pid) {
+        #err(e) -> #err(e),
+        pt -> (pt.em, pt.rd, pt.pred),
+    }
+};
+
+/// Returns `true` iff [scrut] narrows to a non-tagged `#int`/`#bool` after subtracting [covered].
+scrut_narrow_prim(ro: LowerRo, scrut: LowerVal, covered: Set(Utf8String)) -> LowerVal = match if covered.len
+    > 0 then scrut else #void {
+    #tagged(_, pv, bty) -> {
+        rt = narrow_union_after_atoms(ro, bty, covered);
+        if !s1_type_is_tagged(rt) && (rt is #int || rt is #bool) then #val(pv, rt) else scrut
+    },
+    _ -> scrut,
 };

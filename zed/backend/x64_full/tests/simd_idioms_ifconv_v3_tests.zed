@@ -1,0 +1,466 @@
+//! Round-3 unit, negative-control, `mop_verify`, `@cryptosafe`, and runtime tests for widened AVX2 matchers,
+//! 4x8B loop idioms, branchless `if_convert`, `f64`/pure-prefix `shrink_wrap`, direct lowering, copy-coalesce
+//! CSE/folding, and non-escaping frame disambiguation (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, gi};
+import copy_coalesce.{optimize_copy_coalesce_and_remat_stats};
+import decode.{decode_inst};
+import encode.{encode_inst_into};
+import if_convert.{x64_count_val_uses, x64_detect_if_conv_at, x64_lower_if_conv_site};
+import inst.{CC, OP, REG, X64Inst, inst_mem, inst_ri, inst_rr, inst_zero, mk_inst};
+import ir.{IR, IrFunc, RegAllocPlan, TY};
+import ir_validate.{ir_build_block_map};
+import isa_tiers.{TIER_BASELINE_MASK, TIER_V3_PLUS_MASK};
+import loop_idioms.{x64_try_loop_idiom_unit};
+import loop_idioms_simd.{
+    X64_LOOP_OP,
+    X64LoopSimdDecode,
+    mk_loop_simd,
+    x64_decode_loop_simd,
+    x64_encode_loop_simd,
+    x64_verify_strict_avx2_stream,
+};
+import lower.{UnitImage};
+import lower_ops_direct.{direct_lower_f64_op, direct_lower_int_op, remat_const_gpr};
+import mop_verify.{VerifyReport, verify_machine_code};
+import shrink_wrap.{X64EarlyReturnPlan, x64_detect_early_return_prefix, x64_emit_early_return_prefix};
+import simd_avx2.{AVX2_OP, avx2_encode_checked, mk_avx2_rrm};
+import simd_avx2_match.{match_exact_avx2_v3};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_close_block,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_finish,
+    irb_new,
+    irb_open_block,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+};
+import superopt_peephole_core.{analyze_x64_superopt_core};
+import x64_fast_lower.{fast_lower_int_direct};
+import x64_fp_lower.{fast_lower_f64_direct};
+import x64_inst_sched.{schedule_unit_blocks};
+import x64_v3_simd_ifconv_ext.{v3_emit_key_xor_4x, v3_mem_may_alias, v3_unit_rbp_escapes};
+import x64_v3_simd_ifconv_ext2.{v3_mark_multiuse_const_skips};
+import x64_v3_simd_ifconv_ext3.{V3Avx2Match, v3_emit_avx2_body};
+
+local em(b: IrBuilder, o: int, t: int, x: int, y: int, m: int) -> (IrBuilder, int) = irb_emit(
+    b,
+    o,
+    t,
+    x,
+    y,
+    0,
+    m,
+    0,
+);
+
+local dec_ops(code: [int]) -> (bool, [X64Inst]) {
+    st = loop {
+        initial off = 0;
+        initial .out: [X64Inst] = [];
+        initial .ok = true;
+        while off < code.len && ok;
+        match decode_inst(code, off) {
+            #decodeError -> {
+                ok' = false;
+            },
+            r -> {
+                out*.push(r.inst);
+                off' = r.next_off;
+            },
+        };
+    };
+    (st.ok, st.out)
+}
+
+local cnt_op(xs: [X64Inst], op: int) -> int = loop i {
+    initial .c = 0;
+    while i < xs.len;
+    c' = if xs[i].op == op then c + 1 else c;
+}.c;
+
+local mop_ok(code: [int], hf: int) -> bool = verify_machine_code(code, [], hf, false, 0, 0) is VerifyReport;
+
+local mk_ra(regs: [int], spills: [int], nsp: int) -> RegAllocPlan = RegAllocPlan(
+    vreg_reg: regs,
+    vreg_spill: spills,
+    callee_regs: [],
+    callee_count: 0,
+    spill_slots: nsp,
+    max_out_stack: 0,
+    sub_rsp: (nsp + 1) div 2 * 16,
+);
+
+/// Builds a 4-block indexed raw-pointer loop (`mode`: 0=fill, 1=copy, 2=xor_mem, 3=key_xor, 4=bad_call).
+local mk_idiom_loop(mode: int, cs: bool) -> IrFunc {
+    b0 = irb_new(cs);
+    (b1, p0) = em(b0, IR[#param], TY[#i64], 0, 0, 0);
+    (b2, p1) = em(b1, IR[#param], TY[#i64], 0, 0, 1);
+    (b3, p2) = if mode == 0 then (b2, -1) else em(b2, IR[#param], TY[#i64], 0, 0, 2);
+    (b4, z0) = em(b3, IR[#const_i64], TY[#i64], 0, 0, 0);
+    (b5, j0) = irb_emit_jmp_placeholder(b4);
+    (b6, _) = irb_open_block(irb_close_block(b5));
+    (b7, iv) = em(b6, IR[#block_param], TY[#i64], 0, 0, 0);
+    lim = if mode == 0 then p1 else p2;
+    (b8, cmp) = irb_emit(b7, IR[#cmp], TY[#i64], iv, lim, CC[#l], 0, 0);
+    (b9, br) = irb_emit_br_placeholder(b8, cmp, 2);
+    (b10, _) = irb_open_block(irb_close_block(b9));
+    (b11, c8) = em(b10, IR[#const_i64], TY[#i64], 0, 0, 8);
+    (b12, off) = em(b11, IR[#mul], TY[#i64], iv, c8, 0);
+    (b13, ad) = em(b12, IR[#add], TY[#i64], p0, off, 0);
+    (b14, b_end) = if mode == 0 {
+        (t0, c7) = em(b13, IR[#const_i64], TY[#i64], 0, 0, 7);
+        em(t0, IR[#store_i64], TY[#i64], ad, c7, 0)
+    } else if mode == 1 {
+        (t0, as_) = em(b13, IR[#add], TY[#i64], p1, off, 0);
+        (t1, lv) = em(t0, IR[#load_i64], TY[#i64], as_, 0, 0);
+        em(t1, IR[#store_i64], TY[#i64], ad, lv, 0)
+    } else if mode == 2 {
+        (t0, as_) = em(b13, IR[#add], TY[#i64], p1, off, 0);
+        (t1, l0) = em(t0, IR[#load_i64], TY[#i64], ad, 0, 0);
+        (t2, l1) = em(t1, IR[#load_i64], TY[#i64], as_, 0, 0);
+        (t3, xv) = em(t2, IR[#xor], TY[#i64], l0, l1, 0);
+        em(t3, IR[#store_i64], TY[#i64], ad, xv, 0)
+    } else if mode == 3 {
+        (t0, l0) = em(b13, IR[#load_i64], TY[#i64], ad, 0, 0);
+        (t1, xv) = em(t0, IR[#xor], TY[#i64], l0, p1, 0);
+        em(t1, IR[#store_i64], TY[#i64], ad, xv, 0)
+    } else {
+        (t0, cv) = em(b13, IR[#call], TY[#i64], 0, 0, 0);
+        em(t0, IR[#store_i64], TY[#i64], ad, cv, 0)
+    };
+    _ = b_end;
+    (b15, c1) = em(b14, IR[#const_i64], TY[#i64], 0, 0, 1);
+    (b16, iv1) = em(b15, IR[#add], TY[#i64], iv, c1, 0);
+    (b17, j2) = irb_emit_jmp_placeholder(b16);
+    (b18, _) = irb_open_block(irb_close_block(b17));
+    (b19, _) = em(b18, IR[#ret], TY[#i64], iv, 0, 0);
+    b20 = irb_patch_jmp_phi(
+        irb_patch_jmp_phi(irb_patch_br_else(b19, br, 3), j0, 1, [iv], [z0]),
+        j2,
+        1,
+        [iv],
+        [iv1],
+    );
+    irb_finish(irb_close_block(b20)) with { host_features = TIER_V3_PLUS_MASK }
+}
+
+/// Test 1: AVX2 V3 matchers/encoders + loop_idioms_simd round-trips + `@cryptosafe`/ISA negative controls.
+local test_v3_avx2_match_and_encode() -> bool {
+    vm = TIER_V3_PLUS_MASK;
+    ok_rrm = avx2_encode_checked([], mk_avx2_rrm(AVX2_OP[#vsubpd_mem], 0, 1, 7, 0), vm, false) is [int]
+        && avx2_encode_checked([], mk_avx2_rrm(AVX2_OP[#vpxor_mem], 0, 1, 7, 0), vm, false) is [int]
+        && avx2_encode_checked(
+            [],
+            mk_avx2_rrm(AVX2_OP[#vsubpd_mem], 0, 1, 7, 0),
+            vm,
+            true,
+        ) is #cryptosafeViolation
+        && avx2_encode_checked([], mk_avx2_rrm(AVX2_OP[#vpxor_mem], 0, 1, 7, 0), vm, true) is [int];
+    s_ops = [
+        mk_loop_simd(X64_LOOP_OP[#vsubpd_ymm_mem], 1, 0, 7, 32),
+        mk_loop_simd(X64_LOOP_OP[#vpand_ymm], 2, 1, 3, 0),
+        mk_loop_simd(X64_LOOP_OP[#vpor_ymm], 4, 2, 5, 0),
+        mk_loop_simd(X64_LOOP_OP[#vzeroupper], 0, 0, 0, 0),
+    ];
+    st = loop k {
+        initial .b: [int] = [];
+        initial .ok = true;
+        while k < s_ops.len && ok;
+        off0 = b.len;
+        (ok', b') = match x64_encode_loop_simd(b, s_ops[k]) {
+            #invalidInst -> (false, b),
+            nb -> match x64_decode_loop_simd(nb, off0) {
+                (d is X64LoopSimdDecode) -> (d.next_off == nb.len && d.inst.op == s_ops[k].op, nb),
+                _ -> (false, nb),
+            },
+        };
+    };
+    ok_str = st.ok && match x64_verify_strict_avx2_stream(st.b) { (t, y) -> t == 4 && y == 3, _ -> false };
+    ok_m = match match_exact_avx2_v3(mk_idiom_loop(0, false)) {
+        (m is V3Avx2Match) -> m.kind == #fillI64,
+        _ -> false,
+    }
+        && match match_exact_avx2_v3(mk_idiom_loop(1, false)) {
+            (m is V3Avx2Match) -> m.kind == #copyI64,
+            _ -> false,
+        }
+        && match match_exact_avx2_v3(mk_idiom_loop(2, false)) {
+            (m is V3Avx2Match) -> m.kind == #xorI64,
+            _ -> false,
+        }
+        && match_exact_avx2_v3(mk_idiom_loop(1, true)) is #none
+        && match_exact_avx2_v3(mk_idiom_loop(4, false)) is #none;
+    ok_body = v3_emit_avx2_body(#wsumF64, true, vm, false) is [int]
+        && v3_emit_avx2_body(#wsumF64, false, vm, false) is [int]
+        && v3_emit_avx2_body(#butterflyF64, true, vm, false) is [int]
+        && v3_emit_avx2_body(#saxpyOffF64, true, vm, false) is [int]
+        && v3_emit_avx2_body(#copyI64, true, vm, false) is [int]
+        && v3_emit_avx2_body(#xorI64, true, vm, true) is [int]
+        && v3_emit_avx2_body(#fillI64, true, vm, true) is [int]
+        && v3_emit_avx2_body(#wsumF64, true, vm, true) is #cryptosafeViolation
+        && v3_emit_avx2_body(#wsumF64, true, TIER_BASELINE_MASK, false) is #unsupportedFeature;
+    ok_rrm && ok_str && ok_m && ok_body
+}
+
+/// Test 2: 4x8B fill/copy/xor/key-xor loop idioms + `mop_verify` + negative controls.
+local test_v3_loop_idioms() -> bool {
+    chk = (m: int) -> match x64_try_loop_idiom_unit(mk_idiom_loop(m, false)) {
+        (u is UnitImage) -> u.code.len > 20 && mop_ok(u.code, TIER_V3_PLUS_MASK),
+        _ -> false,
+    };
+    ok_pos = chk(0) && chk(1) && chk(2) && chk(3);
+    ok_kx = match v3_emit_key_xor_4x(REG[#rdi], REG[#rsi], REG[#rdx], true) {
+        (c is [int]) -> c.len > 20 && mop_ok(c, TIER_BASELINE_MASK),
+        _ -> false,
+    };
+    ok_neg = x64_try_loop_idiom_unit(mk_idiom_loop(1, true)) is #none
+        && x64_try_loop_idiom_unit(mk_idiom_loop(4, false)) is #none
+        && v3_emit_key_xor_4x(REG[#rdi], REG[#rdi], REG[#rdx], false) is #invalidReg
+        && v3_emit_key_xor_4x(REG[#rdi], REG[#r10], REG[#rdx], false) is #invalidReg;
+    ok_pos && ok_kx && ok_neg
+}
+
+/// Builds a 4-block diamond (`if p0 < p1 { c_t } else { c_e }`) or impure arm (`bad=true`).
+local mk_diamond(c_t: int, c_e: int, bad: bool) -> IrFunc {
+    (b0, p0) = em(irb_new(false), IR[#param], TY[#i64], 0, 0, 0);
+    (b1, p1) = em(b0, IR[#param], TY[#i64], 0, 0, 1);
+    (b2, cp) = irb_emit(b1, IR[#cmp], TY[#i64], p0, p1, CC[#l], 0, 0);
+    (b3, br) = irb_emit_br_placeholder(b2, cp, 1);
+    (b4, _) = irb_open_block(irb_close_block(b3));
+    (b5, tv) = if bad then em(b4, IR[#div], TY[#i64], p0, p1, 0) else em(
+        b4,
+        IR[#const_i64],
+        TY[#i64],
+        0,
+        0,
+        c_t,
+    );
+    (b6, jt) = irb_emit_jmp_placeholder(b5);
+    (b7, _) = irb_open_block(irb_close_block(b6));
+    (b8, ev) = em(b7, IR[#const_i64], TY[#i64], 0, 0, c_e);
+    (b9, je) = irb_emit_jmp_placeholder(b8);
+    (b10, _) = irb_open_block(irb_close_block(b9));
+    (b11, res) = em(b10, IR[#block_param], TY[#i64], 0, 0, 0);
+    (b12, _) = em(b11, IR[#ret], TY[#i64], res, 0, 0);
+    b13 = irb_patch_jmp_phi(
+        irb_patch_jmp_phi(irb_patch_br_else(b12, br, 2), jt, 3, [res], [tv]),
+        je,
+        3,
+        [res],
+        [ev],
+    );
+    irb_finish(irb_close_block(b13)) with { host_features = TIER_BASELINE_MASK }
+}
+
+/// Builds an `f64` early-return shrink-wrap candidate (`if f0 cc 0.0` or `if f0 cc f1`).
+local mk_sw_f64(cc: int, vs_p1: bool, inv_arm: bool, cs: bool) -> IrFunc {
+    (b0, p0) = em(irb_new(cs), IR[#param], TY[#f64], 0, 0, 0);
+    (b1, p1) = if vs_p1 then em(b0, IR[#param], TY[#f64], 0, 0, 1) else em(
+        b0,
+        IR[#const_f64],
+        TY[#f64],
+        0,
+        0,
+        0,
+    );
+    (b2, cp) = irb_emit(b1, IR[#fcmp], TY[#i64], p0, p1, cc, 0, 0);
+    (b3, br) = irb_emit_br_placeholder(b2, cp, if inv_arm then 2 else 1);
+    (b4, _) = irb_open_block(irb_close_block(b3));
+    (b5, _) = em(b4, IR[#ret], TY[#f64], p0, 0, 0);
+    (b6, _) = irb_open_block(irb_close_block(b5));
+    (b7, sm) = em(b6, IR[#fadd], TY[#f64], p0, p1, 0);
+    (b8, _) = em(b7, IR[#ret], TY[#f64], sm, 0, 0);
+    irb_finish(irb_close_block(irb_patch_br_else(b8, br, if inv_arm then 1 else 2))) with {
+        host_features = TIER_BASELINE_MASK,
+    }
+}
+
+/// Test 3: Branchless `if_convert` (`setcc`/const-arm) & `f64`/pure-prefix `shrink_wrap` + negative controls.
+local test_v3_ifconv_and_shrinkwrap() -> bool {
+    f01 = mk_diamond(1, 0, false);
+    vb = ir_build_block_map(f01) else #invalidIr -> @sentinel [];
+    (ok1, s1) = x64_detect_if_conv_at(f01, [0, 1, 1, 2], x64_count_val_uses(f01), vb, [0, 0, 0, 0], 0);
+    ra = mk_ra([REG[#rdi], REG[#rsi], -1, -1, -1, -1, -1, -1, REG[#rax], -1], fill_ints(10, -1), 0);
+    ok_setcc = ok1
+        && match x64_lower_if_conv_site([], f01, ra, s1) {
+            #notConvertible -> false,
+            code -> {
+                (dok, ins) = dec_ops(code);
+                dok && cnt_op(ins, OP[#setcc]) == 1 && cnt_op(ins, OP[#cmovcc]) == 0
+            },
+        };
+    f_bad = mk_diamond(1, 0, true);
+    vb_b = ir_build_block_map(f_bad) else #invalidIr -> @sentinel [];
+    (ok_b, _) = x64_detect_if_conv_at(f_bad, [0, 1, 1, 2], x64_count_val_uses(f_bad), vb_b, [0, 0, 0, 0], 0);
+    sw_z = x64_detect_early_return_prefix(mk_sw_f64(CC[#l], false, false, false));
+    sw_rr = x64_detect_early_return_prefix(mk_sw_f64(CC[#le], true, false, false));
+    ok_sw = match sw_z {
+        (p is X64EarlyReturnPlan) -> mop_ok(x64_emit_early_return_prefix(p).push(195), TIER_BASELINE_MASK),
+        _ -> false,
+    }
+        && match sw_rr {
+            (p is X64EarlyReturnPlan) -> mop_ok(
+                x64_emit_early_return_prefix(p).push(195),
+                TIER_BASELINE_MASK,
+            ),
+            _ -> false,
+        };
+    ok_sw_neg = x64_detect_early_return_prefix(mk_sw_f64(CC[#e], false, false, false)) is #noShrinkWrap
+        && x64_detect_early_return_prefix(mk_sw_f64(CC[#l], false, true, false)) is #noShrinkWrap
+        && x64_detect_early_return_prefix(mk_sw_f64(CC[#l], false, false, true)) is #noShrinkWrap;
+    ok_setcc && !ok_b && ok_sw && ok_sw_neg
+}
+
+/// Test 4: Direct op lowering (`xor/sub/and/or/cmp/fcmp/select` self-identities, `mov_eax_imm32`, multi-use
+/// skip).
+local test_v3_direct_and_fast_lower() -> bool {
+    ra = mk_ra([REG[#rdi], REG[#rsi], REG[#rax], REG[#rdx], -1], [-1, -1, -1, -1, 0], 1);
+    (d1, i_xor) = dec_ops(direct_lower_int_op([], ra, 2, IR[#xor], 0, 0, 0));
+    (d2, i_cmp) = dec_ops(direct_lower_int_op([], ra, 2, IR[#cmp], 0, 0, CC[#e]));
+    (d3, i_sel) = dec_ops(direct_lower_int_op([], ra, 2, IR[#select], 1, 0, 0));
+    (d4, i_fcmp) = dec_ops(direct_lower_f64_op([], ra, 2, IR[#fcmp], 0, 0, CC[#e]));
+    (d5, i_ffcmp) = dec_ops(fast_lower_f64_direct([], ra, 2, IR[#fcmp], 0, 0, CC[#ne]));
+    (d6, i_sub_al) = dec_ops(
+        direct_lower_int_op(
+            [],
+            mk_ra([REG[#rdi], REG[#rsi], REG[#rsi]], [-1, -1, -1], 0),
+            2,
+            IR[#sub],
+            0,
+            1,
+            0,
+        ),
+    );
+    ok_dir = d1
+        && i_xor.len == 1
+        && i_xor[0].op == EXT_OP[#xor32_rr]
+        && d2
+        && i_cmp.len == 1
+        && i_cmp[0].op == OP[#mov_eax_imm32]
+        && i_cmp[0].imm == 1
+        && d3
+        && cnt_op(i_sel, OP[#cmovcc]) == 0
+        && d4
+        && cnt_op(i_fcmp, OP[#setcc]) == 1
+        && cnt_op(i_fcmp, OP[#and_rr]) == 0
+        && d5
+        && cnt_op(i_ffcmp, OP[#setcc]) == 1
+        && cnt_op(i_ffcmp, OP[#or_rr]) == 0
+        && d6
+        && i_sub_al.len == 3
+        && i_sub_al[1].op == OP[#sub_rr]
+        && remat_const_gpr([], REG[#rax], 42).len == 5;
+    (b0, p0) = em(irb_new(false), IR[#param], TY[#i64], 0, 0, 0);
+    (b1, c5) = em(b0, IR[#const_i64], TY[#i64], 0, 0, 5);
+    (b2, a1) = em(b1, IR[#add], TY[#i64], p0, c5, 0);
+    (b3, a2) = em(b2, IR[#add], TY[#i64], a1, c5, 0);
+    (b4, _) = em(b3, IR[#ret], TY[#i64], a2, 0, 0);
+    fn_mu = irb_finish(irb_close_block(b4)) with { host_features = TIER_BASELINE_MASK };
+    sk_mu = v3_mark_multiuse_const_skips(fn_mu, [0, 0, 0, 0, 0], [0], fill_ints(5, 0), fill_ints(5, -1));
+    sk_cs = v3_mark_multiuse_const_skips(
+        fn_mu with { cryptosafe = true },
+        [0, 0, 0, 0, 0],
+        [0],
+        fill_ints(5, 0),
+        fill_ints(5, -1),
+    );
+    (b5, _) = em(b4, IR[#call], TY[#i64], 0, 0, 0);
+    _ = b5;
+    fn_ca = fn_mu with { call_args = [c5] };
+    sk_ca = v3_mark_multiuse_const_skips(fn_ca, [0, 0, 0, 0, 0], [0], fill_ints(5, 0), fill_ints(5, -1));
+    ana = analyze_x64_superopt_core(fn_mu, [0, 0, 0, 0, 0]);
+    ok_fl = match fast_lower_int_direct([], fn_mu, ra, ana, 2, IR[#sub], 0, 0, 0) {
+        (c is [int]) -> {
+            (ok_, ins) = dec_ops(c);
+            ok_ && ins.len == 1 && ins[0].op == EXT_OP[#xor32_rr]
+        },
+        _ -> false,
+    };
+    ok_dir && gi(sk_mu, c5, 0) == 1 && gi(sk_cs, c5, 0) == 0 && gi(sk_ca, c5, 0) == 0 && ok_fl
+}
+
+/// Test 5: Copy-coalesce folding/identities/CSE + `x64_inst_sched` non-escaping frame disambiguation.
+local test_v3_coalesce_and_sched() -> bool {
+    (b0, p0) = em(irb_new(false), IR[#param], TY[#i64], 0, 0, 0);
+    (b1, p1) = em(b0, IR[#param], TY[#i64], 0, 0, 1);
+    (b2, c10) = em(b1, IR[#const_i64], TY[#i64], 0, 0, 10);
+    (b3, c32) = em(b2, IR[#const_i64], TY[#i64], 0, 0, 32);
+    (b4, cf) = em(b3, IR[#add], TY[#i64], c10, c32, 0);
+    (b5, n1) = em(b4, IR[#neg], TY[#i64], p0, 0, 0);
+    (b6, n2) = em(b5, IR[#neg], TY[#i64], n1, 0, 0);
+    (b7, s1) = em(b6, IR[#add], TY[#i64], n2, p1, 0);
+    (b8, s2) = em(b7, IR[#add], TY[#i64], p1, n2, 0);
+    (b9, s3) = em(b8, IR[#add], TY[#i64], s1, s2, 0);
+    (b10, fin) = em(b9, IR[#add], TY[#i64], s3, cf, 0);
+    (b11, _) = em(b10, IR[#ret], TY[#i64], fin, 0, 0);
+    fn0 = irb_finish(irb_close_block(b11)) with { host_features = TIER_BASELINE_MASK };
+    (_, st) = optimize_copy_coalesce_and_remat_stats(fn0);
+    (_, st_cs) = optimize_copy_coalesce_and_remat_stats(fn0 with { cryptosafe = true });
+    ins_no_esc = [
+        mk_inst(OP[#push_r], 0, REG[#rbp], 0, 0, 0, 0, 0),
+        inst_rr(OP[#mov_rr], REG[#rbp], REG[#rsp]),
+        inst_ri(OP[#sub_ri], REG[#rsp], 32),
+        inst_mem(OP[#store_mem], REG[#rbp], REG[#rax], -8),
+        inst_mem(OP[#load_mem], REG[#rcx], REG[#rdi], 0),
+        inst_rr(OP[#add_rr], REG[#rdx], REG[#rcx]),
+        inst_ri(OP[#add_ri], REG[#rsp], 32),
+        mk_inst(OP[#pop_r], REG[#rbp], 0, 0, 0, 0, 0, 0),
+        inst_zero(OP[#ret]),
+    ];
+    ins_esc = [inst_mem(OP[#lea_mem], REG[#rsi], REG[#rbp], -8), inst_zero(OP[#ret])];
+    code_s = loop k {
+        initial .buf: [int] = [];
+        while k < ins_no_esc.len;
+        buf' = encode_inst_into(buf, ins_no_esc[k]) else #invalidInst -> @sentinel buf;
+    }.buf;
+    u0 = UnitImage(
+        code: code_s,
+        reloc_offs: [],
+        reloc_kinds: [],
+        reloc_syms: [],
+        reloc_addends: [],
+        callee_count: 0,
+        spill_slots: 1,
+        sub_rsp: 16,
+        cryptosafe: false,
+        host_features: TIER_BASELINE_MASK,
+    );
+    (u1, sst) = schedule_unit_blocks(u0);
+    (_, sst_cs) = schedule_unit_blocks(u0 with { cryptosafe = true });
+    st.copies_forwarded >= 3
+        && st_cs.skipped_cryptosafe == 1
+        && !v3_unit_rbp_escapes(ins_no_esc)
+        && v3_unit_rbp_escapes(ins_esc)
+        && !v3_mem_may_alias(REG[#rbp], -8, 8, REG[#rdi], 0, 8, false)
+        && v3_mem_may_alias(REG[#rbp], -8, 8, REG[#rdi], 0, 8, true)
+        && sst.loads_hoisted >= 1
+        && mop_ok(u1.code, TIER_BASELINE_MASK)
+        && sst_cs.skipped_cryptosafe == 1
+}
+
+/// Test 6: Native runtime kernel validating branchless diamonds, XOR, and strict-IEEE `f64` end-to-end.
+local test_v3_runtime_e2e() -> bool {
+    (a, b) = loop i {
+        initial .acc = 0;
+        initial .f = 0.0;
+        while i < 128;
+        v = if bitAnd(i, 3) == 0 then i * 5 + 3 else i * 2 - 1;
+        acc' = bitXor(acc + v, bitAnd(i, 7));
+        f' = f + (if f == f then f64(i) * 0.5 else 1.0);
+    };
+    a == 22208 && b == 4064.0
+}
+
+/// Standalone test runner returning `0` on full pass, or a nonzero bitmask identifying failing suites.
+main() -> int = (if test_v3_avx2_match_and_encode() then 0 else 1)
+    + (if test_v3_loop_idioms() then 0 else 2)
+    + (if test_v3_ifconv_and_shrinkwrap() then 0 else 4)
+    + (if test_v3_direct_and_fast_lower() then 0 else 8)
+    + (if test_v3_coalesce_and_sched() then 0 else 16)
+    + (if test_v3_runtime_e2e() then 0 else 32);

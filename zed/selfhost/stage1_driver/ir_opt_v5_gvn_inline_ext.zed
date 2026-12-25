@@ -1,0 +1,365 @@
+//! Round-5 pure hot-loop acyclic leaf inliner and paired flat-array length CSE / BCE pass (`PortCaps = []`)
+//! for `stage1_driver.ir_opt_gvn`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc};
+import ir_dom.{DomTree, ir_build_dom_tree};
+import ir_validate.{ir_build_block_map, ir_validate};
+import span.types.{span_int_to_dec};
+import stage1_driver.ir_opt_arr_uniq.{optimize_arr_uniq_fn};
+import stage1_driver.ir_opt_cfg_simplify.{optimize_cfg_simplify_fn};
+import stage1_driver.ir_opt_corr_branch.{optimize_corr_branch_fn};
+import stage1_driver.ir_opt_inline_multi.{
+    inline_callee_targets_blk0,
+    inline_count_const_args,
+    inline_detarget_tail_calls,
+    inline_is_acyclic_leaf,
+    inline_loop_block_mask,
+    inline_multi_block_call,
+    inline_raw_param_count,
+    inline_shift_loop_mask,
+    inline_single_block_call,
+    inline_tail_call_site,
+};
+import stage1_driver.ir_opt_inline_with_helpers.{v5_hot_sig_ok, v5_synth_arr_exts};
+import stage1_driver.ir_opt_mem_licm_helpers.{ir_compact};
+import stage1_driver.ir_opt_sccp.{optimize_sccp_fn};
+import stage1_driver.ir_opt_v5_gvn_inline_ext2.{
+    LenPair,
+    v5_blk_hits,
+    v5_build_dirty_len,
+    v5_collect_flat_len_pairs,
+    v5_len_clean,
+};
+
+local LIM = { #mOp -> 512, #mBk -> 64, #sOp -> 112, #sBk -> 16, #oOp -> 1400, #cOp -> 4200, #cBk -> 420 };
+
+local struct LenWalk {
+    stout: [int],
+    smark: [int],
+    sp: int,
+    facts: Map(Utf8String, int),
+    uk: [Utf8String],
+    uv: [int],
+    dead: [int],
+    alias: [int],
+    fold1: [int],
+    chg: int,
+}
+
+local c64(f: IrFunc, v: int, w: int) -> bool = v >= 0
+    && v < f.ops.len
+    && gi(f.ops, v, -1) == IR[#const_i64]
+    && gi(f.imm, v, 0) == w;
+
+local bterm(f: IrFunc, b: int) -> (int, int) {
+    (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+    if bl <= 0 then (-1, -1) else (bs + bl - 1, gi(f.ops, bs + bl - 1, -1))
+}
+
+local hot_site_ok(f: IrFunc, fi: int, ci: int, g: IrFunc, gid: int) -> bool {
+    (op, pc, ast, aln) = (gi(f.ops, ci, -1), inline_raw_param_count(g), gi(f.a1, ci, 0), gi(f.a2, ci, 0));
+    is_t = op == IR[#tail_call];
+    eb = if g.num_blocks == 1 then 0 else g.num_blocks + 1;
+    cok = g.ops.len <= LIM[#sOp] && g.num_blocks <= LIM[#sBk]
+        || inline_count_const_args(f, ci) >= 2 && g.ops.len <= LIM[#mOp] && g.num_blocks <= LIM[#mBk];
+    cok
+        && !f.cryptosafe
+        && !g.cryptosafe
+        && gid != fi
+        && f.host_features == g.host_features
+        && f.ops.len + g.ops.len <= LIM[#cOp]
+        && f.num_blocks + eb <= LIM[#cBk]
+        && (op == IR[#call] || is_t)
+        && gi(f.imm, ci, 0) == 0
+        && aln == pc
+        && ast + aln <= f.call_args.len
+        && v5_hot_sig_ok(f, g, ci, pc, is_t)
+}
+
+local find_hot_site(f: IrFunc, fi: int, snap: [IrFunc], elig: [int], in_l: [int], min_ci: int) -> (
+    int,
+    int,
+    int,
+) = loop b {
+    initial .r = (-1, -1, -1);
+    while b < f.num_blocks && r[1] < 0;
+    (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+    if gi(in_l, b, 0) != 0 && bs + bl > min_ci {
+        r' = loop k {
+            initial .h = (-1, -1, -1);
+            while k < bl && h[1] < 0;
+            (idx, op, s) = (bs + k, gi(f.ops, bs + k, -1), gi(f.a0, bs + k, -1));
+            ok = idx >= min_ci
+                && (op == IR[#call] || op == IR[#tail_call])
+                && s >= 0
+                && s < snap.len
+                && gi(elig, s, 0) != 0
+                && hot_site_ok(f, fi, idx, snap[s], s);
+            h' = if ok then (b, idx, s) else h;
+        }.h;
+    };
+}.r;
+
+local splice_hot_site(f: IrFunc, cb: int, ci: int, g: IrFunc) -> (IrFunc, int, int) {
+    pc = inline_raw_param_count(g);
+    if gi(f.ops, ci, -1) == IR[#tail_call] {
+        m = if inline_callee_targets_blk0(g) then 1 else 0;
+        (inline_tail_call_site(f, cb, ci, g), ci + g.ops.len - pc + m, g.num_blocks - 1 + m)
+    } else {
+        ge = inline_detarget_tail_calls(g, gi(f.types, ci, 0));
+        if ge.num_blocks == 1 {
+            (inline_single_block_call(f, cb, ci, ge), ci + ge.ops.len - pc - 1, 0)
+        } else {
+            m = if inline_callee_targets_blk0(ge) then 1 else 0;
+            (inline_multi_block_call(f, cb, ci, ge), ci + ge.ops.len - pc + m + 1, ge.num_blocks + m)
+        }
+    }
+}
+
+/// Cost-bounded hot-loop acyclic leaf inliner for `optimize_gvn_workspace` (e.g. `qr` -> `chacha_block`),
+/// followed by SCCP, CFG simplification, loop-carried `arr_uniq`, and correlated-branch cleanup.
+v5_hot_loop_inline_workspace(irs: [IrFunc]) -> [IrFunc] {
+    fc = irs.len;
+    if fc <= 1 { irs } else {
+        elig = for s in 0..<fc {
+            g = irs[s];
+            if g.ops.len <= LIM[#mOp] && g.num_blocks <= LIM[#mBk] && inline_is_acyclic_leaf(g, fc) {
+                1
+            } else { 0 }
+        };
+        for fi in 0..<fc {
+            f0 = irs[fi];
+            if f0.cryptosafe || f0.num_blocks < 2 || f0.ops.len > LIM[#oOp] { f0 } else {
+                st = loop step {
+                    initial .cur = f0;
+                    initial .in_l = inline_loop_block_mask(f0);
+                    initial .scan = 0;
+                    initial .cnt = 0;
+                    initial .done = false;
+                    while step < 10 && !done;
+                    (cb, ci, sym) = find_hot_site(cur, fi, irs, elig, in_l, scan);
+                    if ci < 0 {
+                        done' = true;
+                    } else {
+                        (cand, nx, ba) = splice_hot_site(cur, cb, ci, irs[sym]);
+                        if ir_validate(cand) is [int] {
+                            (cur', in_l', scan', cnt') = (
+                                cand,
+                                inline_shift_loop_mask(in_l, cb, ba),
+                                nx,
+                                cnt + 1,
+                            );
+                        } else {
+                            scan' = ci + 1;
+                        };
+                    };
+                };
+                if st.cnt == 0 { f0 } else {
+                    f2 = optimize_cfg_simplify_fn(optimize_sccp_fn(st.cur)[0])[0];
+                    ex = v5_synth_arr_exts(f2, fc);
+                    f3 = if ex.len > 0 then optimize_arr_uniq_fn(f2, fc, ex)[0] else f2;
+                    f6 = optimize_sccp_fn(optimize_cfg_simplify_fn(optimize_corr_branch_fn(f3)[0])[0])[0];
+                    if ir_validate(f6) is [int] then f6 else st.cur
+                }
+            }
+        }
+    }
+}
+
+local fget(w: LenWalk, k: Utf8String) -> int = w.facts.get(k) else #notFound -> -1;
+
+local fset(w: LenWalk, k: Utf8String, val: int) -> LenWalk = if fget(w, k) == val { w } else {
+    w with { facts = w.facts.set(k, val), uk = w.uk.push(k), uv = w.uv.push(fget(w, k)) }
+};
+
+local k1(p: Utf8String, a: int) -> Utf8String = p ++ span_int_to_dec(a);
+
+local k2(p: Utf8String, a: int, b: int) -> Utf8String = p ++ span_int_to_dec(a) ++ ":" ++ span_int_to_dec(b);
+
+local add_edge_facts(f: IrFunc, b: int, st: LenWalk) -> LenWalk {
+    pr = loop p {
+        initial .r = (0, -1);
+        while p < f.num_blocks && r[0] < 2;
+        r' = if v5_blk_hits(f, p, b) then (r[0] + 1, p) else r;
+    }.r;
+    (ti, op) = if pr[0] == 1 then bterm(f, pr[1]) else (-1, -1);
+    if op != IR[#br_if] || gi(f.a1, ti, -1) == gi(f.a2, ti, -1) { st } else {
+        (cv, is_t) = (gi(f.a0, ti, -1), gi(f.a1, ti, -1) == b);
+        (cop, x0, y0, cc) = (
+            if cv >= 0 then gi(f.ops, cv, -1) else -1,
+            gi(f.a0, cv, -1),
+            gi(f.a1, cv, -1),
+            gi(f.a2, cv, -1),
+        );
+        x = if x0 >= 0 && gi(st.alias, x0, -1) >= 0 then gi(st.alias, x0, x0) else x0;
+        y = if y0 >= 0 && gi(st.alias, y0, -1) >= 0 then gi(st.alias, y0, y0) else y0;
+        if is_t {
+            w1 = if cv >= 0 then fset(st, k1("f:", cv), 1) else st;
+            nv = if cop == IR[#cmp] && cc == CC[#ne] {
+                if c64(f, y, 0) then x else if c64(f, x, 0) then y else -1
+            } else { -1 };
+            w2 = if nv >= 0 then fset(w1, k1("f:", nv), 1) else w1;
+            if cop != IR[#cmp] || gi(f.imm, cv, 0) != 0 { w2 } else if cc == CC[#b] || cc == CC[#a] {
+                (lx, ly) = if cc == CC[#b] then (x, y) else (y, x);
+                w3 = fset(w2, k2("u:", lx, ly), 1);
+                kv = if lx >= 0 && gi(f.ops, lx, -1) == IR[#const_i64] then gi(f.imm, lx, -1) else -1;
+                if kv >= 0 && kv > fget(w3, k1("c:", ly)) then fset(w3, k1("c:", ly), kv) else w3
+            } else if cc == CC[#l] || cc == CC[#g] {
+                (lx, ly) = if cc == CC[#l] then (x, y) else (y, x);
+                fset(w2, k2("l:", lx, ly), 1)
+            } else if cc == CC[#ge] && c64(f, y, 0) || cc == CC[#le] && c64(f, x, 0) {
+                fset(w2, k1("n:", if cc == CC[#ge] then x else y), 1)
+            } else { w2 }
+        } else if cop == IR[#cmp]
+            && gi(f.imm, cv, 0) == 0
+            && (cc == CC[#l] && c64(f, y, 0) || cc == CC[#g] && c64(f, x, 0)) {
+            fset(st, k1("n:", if cc == CC[#l] then x else y), 1)
+        } else { st }
+    }
+}
+
+local is_ult(f: IrFunc, w: LenWalk, idx: int, lv: int) -> bool {
+    c_ok = idx >= 0 && gi(f.ops, idx, -1) == IR[#const_i64] && gi(f.imm, idx, -1) >= 0;
+    fget(w, k2("u:", idx, lv)) == 1
+        || (c_ok || fget(w, k1("n:", idx)) == 1) && fget(w, k2("l:", idx, lv)) == 1
+        || c_ok && gi(f.imm, idx, 0) <= fget(w, k1("c:", lv))
+}
+
+local step_len_blk(f: IrFunc, di: [int], db: [int], pairs: [LenPair], b: int, st0: LenWalk) -> LenWalk {
+    (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+    loop k {
+        initial .w = st0;
+        while k < bl;
+        i = bs + k;
+        (op, im) = (gi(f.ops, i, -1), gi(f.imm, i, 0));
+        if gi(f.secret, i, 0) == 0 && op == IR[#load_i64] && im == 0 {
+            (arr, dk) = (gi(f.a0, i, -1), k1("d:", gi(f.a0, i, -1)));
+            enc = fget(w, dk);
+            (pv, pb) = if enc >= 0 then (shr(enc, 16), bitAnd(enc, 65535)) else (-1, -1);
+            rp = if pv >= 0 && v5_len_clean(f, di, db, pv, pb, i, b) { pv } else {
+                loop j {
+                    initial .hv = -1;
+                    while j < pairs.len && hv < 0;
+                    p = pairs[j];
+                    hv' = if p.arr == arr
+                        && fget(w, k1("f:", p.fv)) == 1
+                        && v5_len_clean(f, di, db, p.lv, p.jb, i, b) then p.lv else hv;
+                }.hv
+            };
+            if rp >= 0 {
+                w' = w with { dead = si(w.dead, i, 1), alias = si(w.alias, i, rp), chg = bitOr(w.chg, 1) };
+            } else if arr >= 0 && b < 65535 {
+                w' = fset(w, dk, shl(i, 16) + b);
+            };
+        } else if gi(f.secret, i, 0) == 0 && op == IR[#cmp] && im == 0 {
+            (u0, u1, cc) = (gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+            r0 = if u0 >= 0 && gi(w.alias, u0, -1) >= 0 then gi(w.alias, u0, u0) else u0;
+            r1 = if u1 >= 0 && gi(w.alias, u1, -1) >= 0 then gi(w.alias, u1, u1) else u1;
+            hit = if cc == CC[#b] {
+                is_ult(f, w, r0, r1)
+                    || loop j {
+                        initial .ok = false;
+                        while j < pairs.len && !ok;
+                        p = pairs[j];
+                        if p.lv == r1 && fget(w, k1("f:", p.fv)) == 1 {
+                            enc = fget(w, k1("d:", p.arr));
+                            (pv, pb) = if enc >= 0 then (shr(enc, 16), bitAnd(enc, 65535)) else (-1, -1);
+                            ok' = pv >= 0
+                                && is_ult(f, w, r0, pv)
+                                && v5_len_clean(f, di, db, pv, pb, i, b)
+                                && v5_len_clean(f, di, db, p.lv, p.jb, i, b);
+                        };
+                    }.ok
+            } else if cc == CC[#l] || cc == CC[#g] {
+                (lx, ly) = if cc == CC[#l] then (r0, r1) else (r1, r0);
+                fget(w, k2("l:", lx, ly)) == 1
+            } else { false };
+            if hit {
+                w' = w with { fold1 = si(w.fold1, i, 1), chg = bitOr(w.chg, 2) };
+            };
+        };
+    }.w
+}
+
+local run_flat_len_walk(f0: IrFunc, dom: DomTree, bmap: [int]) -> (IrFunc, bool) {
+    (di, db) = v5_build_dirty_len(f0);
+    (n, nb, pairs) = (f0.ops.len, f0.num_blocks, v5_collect_flat_len_pairs(f0, bmap, di));
+    ord = loop b {
+        initial .o = fill_ints(nb, -1);
+        while b < nb;
+        t = gi(dom.tin, b, 0) - 1;
+        o' = if t >= 0 && t < nb then si(o, t, b) else o;
+    }.o;
+    st0 = LenWalk(
+        stout: fill_ints(nb, 0),
+        smark: fill_ints(nb, 0),
+        sp: 0,
+        facts: {},
+        uk: [],
+        uv: [],
+        dead: fill_ints(n, 0),
+        alias: fill_ints(n, -1),
+        fold1: fill_ints(n, 0),
+        chg: 0,
+    );
+    fin = loop idx {
+        initial .w = st0;
+        while idx < nb;
+        b = gi(ord, idx, -1);
+        if b >= 0 {
+            w1 = loop {
+                initial .cw = w;
+                while cw.sp > 0 && gi(cw.stout, cw.sp - 1, 0) < gi(dom.tin, b, 1);
+                (s, mk) = (cw.sp - 1, gi(cw.smark, cw.sp - 1, 0));
+                m2 = loop k {
+                    initial .m = cw.facts;
+                    while mk + k < cw.uk.len;
+                    u = cw.uk.len - 1 - k;
+                    m' = m.set(cw.uk[u], gi(cw.uv, u, -1));
+                }.m;
+                cw' = cw with { sp = s, facts = m2, uk = cw.uk.slice(0, mk), uv = cw.uv.slice(0, mk) };
+            }.cw;
+            s = w1.sp;
+            w2 = w1 with {
+                stout = si(w1.stout, s, gi(dom.tout, b, 1)),
+                smark = si(w1.smark, s, w1.uk.len),
+                sp = s + 1,
+            };
+            w' = step_len_blk(f0, di, db, pairs, b, add_edge_facts(f0, b, w2));
+        };
+    }.w;
+    if fin.chg == 0 { (f0, false) } else {
+        f1 = if bitAnd(fin.chg, 2) == 0 { f0 } else {
+            f0 with {
+                ops = for i in 0..<n {
+                    if gi(fin.fold1, i, 0) != 0 then IR[#const_i64] else gi(f0.ops, i, 0)
+                },
+                a0 = for i in 0..<n { if gi(fin.fold1, i, 0) != 0 then 0 else gi(f0.a0, i, 0) },
+                a1 = for i in 0..<n { if gi(fin.fold1, i, 0) != 0 then 0 else gi(f0.a1, i, 0) },
+                a2 = for i in 0..<n { if gi(fin.fold1, i, 0) != 0 then 0 else gi(f0.a2, i, 0) },
+                imm = for i in 0..<n { if gi(fin.fold1, i, 0) != 0 then 1 else gi(f0.imm, i, 0) },
+            }
+        };
+        f2 = if bitAnd(fin.chg, 1) != 0 then ir_compact(f1, fin.dead, fin.alias) else f1;
+        f3 = if bitAnd(fin.chg, 2) != 0 then optimize_cfg_simplify_fn(optimize_sccp_fn(f2)[0])[0] else f2;
+        if ir_validate(f3) is [int] then (f3, true) else (f0, false)
+    }
+}
+
+/// Eliminates redundant `load_i64(arr, 0)` array-length loads and redundant `cmp(idx, len, CC[#b])` bounds
+/// checks (including paired flat-header `h_len` and `idx >= 0 && idx < len` -> `idx <u len`).
+v5_flat_len_cse_fn(f0: IrFunc) -> (IrFunc, bool) = if f0.cryptosafe || f0.num_blocks < 3 || f0.ops.len == 0 {
+    (f0, false)
+} else {
+    match ir_build_dom_tree(f0) {
+        #invalidIr -> (f0, false),
+        dom -> match ir_build_block_map(f0) {
+            #invalidIr -> (f0, false),
+            bmap -> run_flat_len_walk(f0, dom, bmap),
+        },
+    }
+};

@@ -1,0 +1,489 @@
+//! Round-6 PMU IR hotspot unit, negative-control, and `@cryptosafe` tests (`PortCaps = []`).
+//!
+//! Covers low-mask mod-arith rewriting, strict RC-guard GVN/RLE/SR, hot multi-`s1_arr_set` inlining,
+//! unsigned/offset correlated branches, multi-latch LICM, outer-dom PHI trampolines, and chained cold calls.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import inst.{CC};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import lower_bigint.{IR_INT_CHECKED, IR_INT_RC_GUARD};
+import pipeline.{compile_and_verify_fn};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_block_param,
+    irb_close_block,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_finish,
+    irb_load_i64,
+    irb_new,
+    irb_open_block,
+    irb_param,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+    irb_push_call_args,
+    irb_store_i64,
+};
+import stage1_driver.ir_opt_cfg_simplify.{optimize_cfg_simplify_fn};
+import stage1_driver.ir_opt_cold_calls.{optimize_cold_calls_fn};
+import stage1_driver.ir_opt_corr_branch.{optimize_corr_branch_fn};
+import stage1_driver.ir_opt_gvn_cse.{optimize_gvn_cse_fn};
+import stage1_driver.ir_opt_inline.{optimize_workspace_irs};
+import stage1_driver.ir_opt_int_licm.{optimize_int_licm_fn};
+import stage1_driver.ir_opt_phi_simplify.{phi_thread_trampolines};
+import stage1_driver.ir_opt_scalar.{optimize_ir_func};
+import stage1_driver.ir_opt_v6_hotspots_ext.{v6_is_mem_write, v6_rewrite_mod_mask_arith};
+import stage1_driver.lower_frames.{ExtPool, ext_pool_intern, ext_pool_new};
+import stage1_driver.types.{FnSig, empty_fn_sig};
+import x64_abi_consts.{ABI};
+
+local M32 = 4294967295;
+
+local M31 = 2147483647;
+
+local valid_ir(f: IrFunc) -> bool = ir_validate(f) is [int];
+
+local x64_ok(f: IrFunc) -> bool {
+    (mc, ml, mx) = (ABI[#ra_max_callee_gprs], ABI[#ra_max_caller_gprs], ABI[#ra_max_xmms]);
+    match compile_and_verify_fn(f, mc, ml, mx, 0, 0) {
+        (#invalidIr | #cryptoViolation | #decodeError | #isaViolation | #meetsViolation | #ctViolation) -> {
+            false
+        },
+        _ -> true,
+    }
+}
+
+local count_op(f: IrFunc, target: int) -> int = loop i {
+    initial .c = 0;
+    while i < f.ops.len;
+    c' = c + (if gi(f.ops, i, -1) == target then 1 else 0);
+}.c;
+
+local has_const(f: IrFunc, val: int) -> bool = loop i {
+    initial .h = false;
+    while i < f.ops.len && !h;
+    h' = gi(f.ops, i, -1) == IR[#const_i64] && gi(f.imm, i, 0) == val;
+}.h;
+
+local count_user_calls(f: IrFunc, fc: int) -> int = loop i {
+    initial .c = 0;
+    while i < f.ops.len;
+    op = gi(f.ops, i, -1);
+    c' = c
+        + (if (op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call])
+            && gi(f.a0, i, -1) < fc then 1 else 0);
+}.c;
+
+local e0(b: IrBuilder, o: int, x: int, y: int, z: int) -> (IrBuilder, int) {
+    irb_emit(b, o, TY[#i64], x, y, z, 0, 0)
+}
+
+local ec(b: IrBuilder, o: int, x: int, y: int, z: int) -> (IrBuilder, int) {
+    irb_emit(b, o, TY[#i64], x, y, z, IR_INT_CHECKED, 0)
+}
+
+local emit_call(b0: IrBuilder, op: int, sym: int, args: [int], hint: int) -> (IrBuilder, int) {
+    (b1, cs, cl) = irb_push_call_args(b0, args);
+    irb_emit(b1, op, TY[#i64], sym, cs, cl, hint, 0)
+}
+
+local mk_drop_exts() -> (ExtPool, int) = ext_pool_intern(ext_pool_new(), 2, "s1_int_drop");
+
+/// 1. Modular-mask arithmetic rewriting: Dilithium Montgomery, large odd u32, LCG M31, shl + negs + cs.
+local build_mod_mul_ir(cval: int, mval: int, ext_u: bool, drop: bool, sd: int, sec: int, cs: bool) -> IrFunc {
+    (b0, p) = irb_param(irb_new(cs), 0, sec);
+    (b1, kc) = irb_const_i64(b0, cval);
+    (b2, km) = irb_const_i64(b1, mval);
+    (b3, mv) = ec(b2, IR[#mul], p, kc, 0);
+    (b4, av) = ec(b3, IR[#and], mv, km, 0);
+    (b5, rv) = if drop {
+        (bx, _) = emit_call(b4, IR[#call], sd, [mv], IR_INT_RC_GUARD);
+        (bx, av)
+    } else if ext_u { ec(b4, IR[#add], av, mv, 0) } else { (b4, av) };
+    (b6, _) = e0(b5, IR[#ret], rv, 0, 0);
+    irb_finish(irb_close_block(b6))
+}
+
+local build_lcg_shl_ir(is_shl: bool) -> IrFunc {
+    (b0, s) = irb_param(irb_new(false), 0, 0);
+    if !is_shl {
+        (b1, kc) = irb_const_i64(b0, 1103515245);
+        (b2, k2) = irb_const_i64(b1, 12345);
+        (b3, km) = irb_const_i64(b2, M31);
+        (b4, mv) = ec(b3, IR[#mul], s, kc, 0);
+        (b5, ad) = ec(b4, IR[#add], mv, k2, 0);
+        (b6, av) = ec(b5, IR[#and], ad, km, 0);
+        (b7, _) = e0(b6, IR[#ret], av, 0, 0);
+        irb_finish(irb_close_block(b7))
+    } else {
+        (b1, k13) = irb_const_i64(b0, 13);
+        (b2, km) = irb_const_i64(b1, M32);
+        (b3, sh) = ec(b2, IR[#shl], s, k13, 0);
+        (b4, xo) = ec(b3, IR[#xor], s, sh, 0);
+        (b5, av) = ec(b4, IR[#and], xo, km, 0);
+        (b6, _) = e0(b5, IR[#ret], av, 0, 0);
+        irb_finish(irb_close_block(b6))
+    }
+}
+
+local test_mod_mask_arith() -> bool {
+    (ex, sd) = mk_drop_exts();
+    f_mont = build_mod_mul_ir(4236238847, M32, false, true, sd, 0, false);
+    o_mont = v6_rewrite_mod_mask_arith(f_mont, ex, 2);
+    o_mont2 = v6_rewrite_mod_mask_arith(o_mont, ex, 2);
+    f_odd = build_mod_mul_ir(2654435761, M32, false, false, sd, 0, false);
+    o_odd = v6_rewrite_mod_mask_arith(f_odd, ex, 2);
+    o_odd2 = v6_rewrite_mod_mask_arith(o_odd, ex, 2);
+    o_lcg = v6_rewrite_mod_mask_arith(build_lcg_shl_ir(false), ex, 2);
+    o_shl = v6_rewrite_mod_mask_arith(build_lcg_shl_ir(true), ex, 2);
+    f_neg_u = build_mod_mul_ir(4236238847, M32, true, false, sd, 0, false);
+    o_neg_u = v6_rewrite_mod_mask_arith(f_neg_u, ex, 2);
+    f_sec = build_mod_mul_ir(4236238847, M32, false, false, sd, 1, false);
+    o_sec = v6_rewrite_mod_mask_arith(f_sec, ex, 2);
+    f_cs = build_mod_mul_ir(4236238847, M32, false, false, sd, 0, true);
+    o_cs = optimize_ir_func(f_cs, ex, 2);
+    ok_p = valid_ir(o_mont)
+        && has_const(o_mont, -58728449)
+        && o_mont.ops.len == o_mont2.ops.len
+        && x64_ok(o_mont)
+        && valid_ir(o_odd)
+        && has_const(o_odd, -1640531535)
+        && has_const(o_odd, 2147483648)
+        && o_odd.ops.len == o_odd2.ops.len
+        && x64_ok(o_odd)
+        && valid_ir(o_lcg)
+        && count_op(o_lcg, IR[#and]) == 3
+        && valid_ir(o_shl)
+        && has_const(o_shl, shr(M32, 13))
+        && x64_ok(o_shl);
+    ok_n = o_neg_u.ops.len == f_neg_u.ops.len
+        && !has_const(o_neg_u, -58728449)
+        && o_sec.ops.len == f_sec.ops.len
+        && o_cs.ops.len == f_cs.ops.len;
+    ok_p && ok_n
+}
+
+/// 2. GVN/CSE: nonneg div/mod SR, shift-chain SR, cross-block store->load, strict RC-guard barrier, cs.
+local build_gvn_sr_ir(nonneg: bool, cs: bool) -> IrFunc {
+    (b0, x) = irb_param(irb_new(cs), 0, 0);
+    (b1, k255) = irb_const_i64(b0, 255);
+    (b2, k16) = irb_const_i64(b1, 16);
+    (b3, k3) = irb_const_i64(b2, 3);
+    (b4, k5) = irb_const_i64(b3, 5);
+    (b5, v) = e0(b4, IR[#and], x, k255, 0);
+    src = if nonneg then v else x;
+    (b6, q) = e0(b5, IR[#div], src, k16, 0);
+    (b7, r) = e0(b6, IR[#mod], src, k16, 0);
+    (b8, s1) = e0(b7, IR[#shr], x, k3, 0);
+    (b9, s2) = e0(b8, IR[#shr], s1, k5, 0);
+    (b10, t1) = e0(b9, IR[#add], q, r, 0);
+    (b11, t2) = e0(b10, IR[#add], t1, s2, 0);
+    (b12, _) = e0(b11, IR[#ret], t2, 0, 0);
+    irb_finish(irb_close_block(b12))
+}
+
+local build_xblk_st_ld_ir(with_drop: bool, s_drop: int) -> IrFunc {
+    (b0, p) = irb_param(irb_new(false), 0, 0);
+    (b1, v) = irb_param(b0, 1, 0);
+    b2 = irb_store_i64(b1, p, v, 16);
+    (b3, j0) = irb_emit_jmp_placeholder(b2);
+    (b4, _) = irb_open_block(b3);
+    b5 = irb_patch_jmp_phi(b4, j0, 1, [], []);
+    b6 = if with_drop {
+        (bx, _) = emit_call(b5, IR[#call], s_drop, [v], IR_INT_RC_GUARD);
+        bx
+    } else { b5 };
+    (b7, ld) = irb_load_i64(b6, p, 16);
+    (b8, _) = e0(b7, IR[#ret], ld, 0, 0);
+    irb_finish(irb_close_block(b8))
+}
+
+local build_gvn_inner_mask_ir() -> IrFunc {
+    (b0, x) = irb_param(irb_new(false), 0, 0);
+    (b1, km) = irb_const_i64(b0, M32);
+    (b2, kc) = irb_const_i64(b1, -58728449);
+    (b3, xm) = e0(b2, IR[#and], x, km, 0);
+    (b4, mv) = e0(b3, IR[#mul], xm, kc, 0);
+    (b5, av) = e0(b4, IR[#and], mv, km, 0);
+    (b6, _) = e0(b5, IR[#ret], av, 0, 0);
+    irb_finish(irb_close_block(b6))
+}
+
+local test_gvn_strict_and_sr() -> bool {
+    (ex, sd) = mk_drop_exts();
+    (op_p, st_p) = optimize_gvn_cse_fn(build_gvn_sr_ir(true, false), ex, 2);
+    (op_n, st_n) = optimize_gvn_cse_fn(build_gvn_sr_ir(false, false), ex, 2);
+    (op_cs, st_cs) = optimize_gvn_cse_fn(build_gvn_sr_ir(true, true), ex, 2);
+    f_sl = build_xblk_st_ld_ir(false, sd);
+    (op_sl, st_sl) = optimize_gvn_cse_fn(f_sl, ex, 2);
+    f_dr = build_xblk_st_ld_ir(true, sd);
+    (op_dr, st_dr) = optimize_gvn_cse_fn(f_dr, ex, 2);
+    (op_im, st_im) = optimize_gvn_cse_fn(build_gvn_inner_mask_ir(), ex, 2);
+    drop_idx = loop i {
+        initial .hit = -1;
+        while i < f_dr.ops.len && hit < 0;
+        if gi(f_dr.ops, i, -1) == IR[#call] && gi(f_dr.imm, i, 0) == IR_INT_RC_GUARD {
+            hit' = i;
+        };
+    }.hit;
+    ok_sr = valid_ir(op_p)
+        && st_p.strength_reduced >= 3
+        && count_op(op_p, IR[#div]) == 0
+        && count_op(op_p, IR[#mod]) == 0
+        && has_const(op_p, 8)
+        && x64_ok(op_p)
+        && valid_ir(op_im)
+        && st_im.strength_reduced >= 1
+        && count_op(op_im, IR[#and]) == 1
+        && x64_ok(op_im)
+        && count_op(op_n, IR[#div]) == 1
+        && count_op(op_n, IR[#mod]) == 1
+        && st_cs.fns_skipped_cryptosafe == 1;
+    ok_mem = valid_ir(op_sl)
+        && st_sl.loads_elided == 1
+        && count_op(op_sl, IR[#load_i64]) == 0
+        && x64_ok(op_sl)
+        && drop_idx >= 0
+        && v6_is_mem_write(f_dr, drop_idx, ex, 2)
+        && st_dr.loads_elided == 0
+        && count_op(op_dr, IR[#load_i64]) == 1;
+    ok_sr && ok_mem
+}
+
+/// 3. Hot multi-`s1_arr_set` loop/const-arg inlining (+ push/cold/cryptosafe negative controls).
+local build_mblk_mut_callee(sym_ext: int, cs: bool) -> IrFunc {
+    (b0, a) = irb_param(irb_new(cs), 0, 0);
+    (b1, i) = irb_param(b0, 1, 0);
+    (b2, v) = irb_param(b1, 2, 0);
+    (b3, z) = irb_const_i64(b2, 0);
+    (b4, cmp) = e0(b3, IR[#cmp], i, z, CC[#ge]);
+    (b5, br) = irb_emit_br_placeholder(b4, cmp, 1);
+    (b6, _) = irb_open_block(b5);
+    (b7, r1) = emit_call(b6, IR[#call], sym_ext, [a, i, v], 0);
+    (b8, r2) = emit_call(b7, IR[#call], sym_ext, [r1, i, v], 0);
+    (b9, _) = e0(b8, IR[#ret], r2, 0, 0);
+    (b10, eb) = irb_open_block(irb_close_block(b9));
+    (b11, _) = e0(b10, IR[#ret], a, 0, 0);
+    irb_finish(irb_patch_br_else(irb_close_block(b11), br, eb))
+}
+
+local build_caller_for_mut(in_loop: bool, use_consts: bool, cs: bool) -> IrFunc {
+    (b0, a) = irb_param(irb_new(cs), 0, 0);
+    (b1, i) = irb_param(b0, 1, 0);
+    (b2, v) = irb_param(b1, 2, 0);
+    (b3, c1) = irb_const_i64(b2, 1);
+    (b4, c7) = irb_const_i64(b3, 7);
+    (ai, av) = if use_consts then (c1, c7) else (i, v);
+    if !in_loop {
+        (b5, r) = emit_call(b4, IR[#call], 1, [a, ai, av], 0);
+        (b6, _) = e0(b5, IR[#ret], r, 0, 0);
+        irb_finish(irb_close_block(b6))
+    } else {
+        (b5, k0) = irb_const_i64(b4, 0);
+        (b6, k4) = irb_const_i64(b5, 4);
+        (b7, je) = irb_emit_jmp_placeholder(b6);
+        (b8, _) = irb_open_block(b7);
+        (b9, bp_a) = irb_block_param(b8);
+        (b10, bp_k) = irb_block_param(b9);
+        b11 = irb_patch_jmp_phi(b10, je, 1, [bp_a, bp_k], [a, k0]);
+        (b12, cmp) = e0(b11, IR[#cmp], bp_k, k4, CC[#l]);
+        (b13, br) = irb_emit_br_placeholder(b12, cmp, 2);
+        (b14, _) = irb_open_block(b13);
+        (b15, na) = emit_call(b14, IR[#call], 1, [bp_a, ai, av], 0);
+        (b16, nk) = e0(b15, IR[#add], bp_k, c1, 0);
+        (b17, jb) = irb_emit_jmp_placeholder(b16);
+        b18 = irb_patch_jmp_phi(b17, jb, 1, [bp_a, bp_k], [na, nk]);
+        (b19, eb) = irb_open_block(irb_close_block(b18));
+        (b20, _) = e0(b19, IR[#ret], bp_a, 0, 0);
+        irb_finish(irb_patch_br_else(irb_close_block(b20), br, eb))
+    }
+}
+
+local test_hot_multi_set_inline() -> bool {
+    sigs: [FnSig] = [empty_fn_sig(), empty_fn_sig()];
+    (e1, s_set) = ext_pool_intern(ext_pool_new(), 2, "s1_arr_set_checked_rc");
+    (e2, s_push) = ext_pool_intern(e1, 2, "s1_arr_push_rc");
+    g_set = build_mblk_mut_callee(s_set, false);
+    g_push = build_mblk_mut_callee(s_push, false);
+    g_cs = build_mblk_mut_callee(s_set, true);
+    w_hot = optimize_workspace_irs(sigs, [build_caller_for_mut(true, true, false), g_set], e2);
+    w_cold = optimize_workspace_irs(sigs, [build_caller_for_mut(false, false, false), g_set], e2);
+    w_push = optimize_workspace_irs(sigs, [build_caller_for_mut(true, true, false), g_push], e2);
+    w_cs = optimize_workspace_irs(sigs, [build_caller_for_mut(true, true, false), g_cs], e2);
+    valid_ir(w_hot[0])
+        && count_user_calls(w_hot[0], 2) == 0
+        && x64_ok(w_hot[0])
+        && count_user_calls(w_cold[0], 2) == 1
+        && count_user_calls(w_push[0], 2) == 1
+        && count_user_calls(w_cs[0], 2) == 1
+}
+
+/// 4. Correlated-branch: unsigned `CC[#a]`, signed-to-unsigned `i>=0 && i<len => i<u len`, offset bounds.
+local build_uconst_corr_ir(c_hi: int, c_lo: int, cs: bool) -> IrFunc {
+    (b0, len) = irb_param(irb_new(cs), 0, 0);
+    (b1, k1) = irb_const_i64(b0, c_hi);
+    (b2, k2) = irb_const_i64(b1, c_lo);
+    (b3, cm1) = e0(b2, IR[#cmp], k1, len, CC[#b]);
+    (b4, br1) = irb_emit_br_placeholder(b3, cm1, 1);
+    (b5, _) = irb_open_block(b4);
+    (b6, cm2) = e0(b5, IR[#cmp], k2, len, CC[#b]);
+    (b7, br2) = irb_emit_br_placeholder(b6, cm2, 2);
+    (b8, _) = irb_open_block(b7);
+    (b9, r1) = irb_const_i64(b8, 1);
+    (b10, _) = e0(b9, IR[#ret], r1, 0, 0);
+    (b11, eb) = irb_open_block(irb_close_block(b10));
+    (b12, r0) = irb_const_i64(b11, 0);
+    (b13, _) = e0(b12, IR[#ret], r0, 0, 0);
+    b14 = irb_patch_br_else(irb_patch_br_else(irb_close_block(b13), br1, eb), br2, eb);
+    irb_finish(b14)
+}
+
+local build_s2u_and_off_ir(check_nn: bool, mode_off: bool) -> IrFunc {
+    (b0, x) = irb_param(irb_new(false), 0, 0);
+    (b1, len) = irb_param(b0, 1, 0);
+    (b2, z) = irb_const_i64(b1, 0);
+    (b3, c1) = irb_const_i64(b2, 1);
+    (b4, c2) = irb_const_i64(b3, 2);
+    (b5, x1) = e0(b4, IR[#add], x, c1, 0);
+    (b6, x2) = e0(b5, IR[#add], x, c2, 0);
+    (b7, cg) = e0(b6, IR[#cmp], x, if check_nn then z else x, if check_nn then CC[#ge] else CC[#e]);
+    (b8, br0) = irb_emit_br_placeholder(b7, cg, 1);
+    (b9, _) = irb_open_block(b8);
+    (b10, cm1) = e0(b9, IR[#cmp], if mode_off then x2 else x, len, if mode_off then CC[#b] else CC[#l]);
+    (b11, br1) = irb_emit_br_placeholder(b10, cm1, 2);
+    (b12, _) = irb_open_block(b11);
+    (b13, cm2) = e0(b12, IR[#cmp], if mode_off then x1 else x, len, CC[#b]);
+    (b14, br2) = irb_emit_br_placeholder(b13, cm2, 3);
+    (b15, _) = irb_open_block(b14);
+    (b16, _) = e0(b15, IR[#ret], c1, 0, 0);
+    (b17, eb) = irb_open_block(irb_close_block(b16));
+    (b18, _) = e0(b17, IR[#ret], z, 0, 0);
+    b19 = irb_patch_br_else(
+        irb_patch_br_else(irb_patch_br_else(irb_close_block(b18), br0, eb), br1, eb),
+        br2,
+        eb,
+    );
+    irb_finish(b19)
+}
+
+local test_corr_branch_bounds() -> bool {
+    (o_hi, s_hi) = optimize_corr_branch_fn(build_uconst_corr_ir(780, 768, false));
+    (o_lo, s_lo) = optimize_corr_branch_fn(build_uconst_corr_ir(768, 780, false));
+    (o_cs, s_cs) = optimize_corr_branch_fn(build_uconst_corr_ir(780, 768, true));
+    (o_s2u, s_s2u) = optimize_corr_branch_fn(build_s2u_and_off_ir(true, false));
+    (o_off, s_off) = optimize_corr_branch_fn(build_s2u_and_off_ir(true, true));
+    (o_wrap, s_wrap) = optimize_corr_branch_fn(build_s2u_and_off_ir(false, true));
+    valid_ir(o_hi)
+        && s_hi.branches_folded >= 1
+        && x64_ok(o_hi)
+        && s_lo.branches_folded == 0
+        && s_cs.fns_skipped_cryptosafe == 1
+        && valid_ir(o_s2u)
+        && s_s2u.branches_folded >= 1
+        && x64_ok(o_s2u)
+        && valid_ir(o_off)
+        && s_off.branches_folded >= 1
+        && x64_ok(o_off)
+        && s_wrap.branches_folded == 0
+}
+
+/// 5. Multi-latch int LICM, outer-dom PHI trampoline threading, and chained cold-call marking.
+local build_multilatch_licm_ir(cs: bool) -> IrFunc {
+    (b0, a) = irb_param(irb_new(cs), 0, 0);
+    (b1, n) = irb_param(b0, 1, 0);
+    (b2, z) = irb_const_i64(b1, 0);
+    (b3, c1) = irb_const_i64(b2, 1);
+    (b4, j0) = irb_emit_jmp_placeholder(b3);
+    (b5, _) = irb_open_block(b4);
+    (b6, bi) = irb_block_param(b5);
+    (b7, ba) = irb_block_param(b6);
+    b8 = irb_patch_jmp_phi(b7, j0, 1, [bi, ba], [z, z]);
+    (b9, inv) = e0(b8, IR[#add], a, c1, 0);
+    (b10, cmp) = e0(b9, IR[#cmp], bi, n, CC[#l]);
+    (b11, br1) = irb_emit_br_placeholder(b10, cmp, 2);
+    (b12, _) = irb_open_block(b11);
+    (b13, bit) = e0(b12, IR[#and], bi, c1, 0);
+    (b14, br2) = irb_emit_br_placeholder(b13, bit, 3);
+    (b15, _) = irb_open_block(b14);
+    (b16, ni1) = e0(b15, IR[#add], bi, c1, 0);
+    (b17, na1) = e0(b16, IR[#add], ba, inv, 0);
+    (b18, jl1) = irb_emit_jmp_placeholder(b17);
+    b19 = irb_patch_jmp_phi(b18, jl1, 1, [bi, ba], [ni1, na1]);
+    (b20, b_ev) = irb_open_block(irb_close_block(b19));
+    b21 = irb_patch_br_else(b20, br2, b_ev);
+    (b22, ni2) = e0(b21, IR[#add], bi, c1, 0);
+    (b23, jl2) = irb_emit_jmp_placeholder(b22);
+    b24 = irb_patch_jmp_phi(b23, jl2, 1, [bi, ba], [ni2, ba]);
+    (b25, eb) = irb_open_block(irb_close_block(b24));
+    (b26, _) = e0(b25, IR[#ret], ba, 0, 0);
+    irb_finish(irb_patch_br_else(irb_close_block(b26), br1, eb))
+}
+
+local build_outer_tramp_and_cold_ir(for_cold: bool, cs: bool) -> IrFunc {
+    (b0, c) = irb_param(irb_new(cs), 0, 0);
+    (b1, x) = irb_param(b0, 1, 0);
+    if !for_cold {
+        (b2, k7) = irb_const_i64(b1, 7);
+        (b3, j0) = irb_emit_jmp_placeholder(b2);
+        (b4, _) = irb_open_block(b3);
+        (b5, bp1) = irb_block_param(b4);
+        b6 = irb_patch_jmp_phi(b5, j0, 1, [bp1], [x]);
+        (b7, j1) = irb_emit_jmp_placeholder(b6);
+        (b8, _) = irb_open_block(b7);
+        (b9, bp2a) = irb_block_param(b8);
+        (b10, bp2b) = irb_block_param(b9);
+        b11 = irb_patch_jmp_phi(b10, j1, 2, [bp2a, bp2b], [bp1, k7]);
+        (b12, s) = e0(b11, IR[#add], bp2a, bp2b, 0);
+        (b13, _) = e0(b12, IR[#ret], s, 0, 0);
+        irb_finish(irb_close_block(b13))
+    } else {
+        (b2, br) = irb_emit_br_placeholder(b1, c, 1);
+        (b3, _) = irb_open_block(b2);
+        (b4, r1) = emit_call(b3, IR[#call], 2, [x], 0);
+        (b5, jc) = irb_emit_jmp_placeholder(b4);
+        (b6, _) = irb_open_block(b5);
+        b7 = irb_patch_jmp_phi(b6, jc, 2, [], []);
+        (b8, r2) = emit_call(b7, IR[#call], 3, [r1, x], 0);
+        (b9, _) = e0(b8, IR[#ret], r2, 0, 0);
+        (b10, eb) = irb_open_block(irb_close_block(b9));
+        (b11, _) = e0(b10, IR[#ret], x, 0, 0);
+        irb_finish(irb_patch_br_else(irb_close_block(b11), br, eb))
+    }
+}
+
+local test_licm_phi_cold() -> bool {
+    exts = ["s1_arr_get_checked", "s1_int_add_slow"];
+    (ol, sl) = optimize_int_licm_fn(build_multilatch_licm_ir(false));
+    (_, sl_cs) = optimize_int_licm_fn(build_multilatch_licm_ir(true));
+    f_tr = build_outer_tramp_and_cold_ir(false, false);
+    (_, ct) = phi_thread_trampolines(f_tr);
+    (ot, st_tr) = optimize_cfg_simplify_fn(f_tr);
+    (oc, sc) = optimize_cold_calls_fn(build_outer_tramp_and_cold_ir(true, false), 2, exts);
+    (_, sc_cs) = optimize_cold_calls_fn(build_outer_tramp_and_cold_ir(true, true), 2, exts);
+    valid_ir(ol)
+        && sl.alu_hoisted >= 1
+        && x64_ok(ol)
+        && sl_cs.fns_skipped_cryptosafe == 1
+        && valid_ir(ot)
+        && ct >= 1
+        && st_tr.jumps_threaded >= 1
+        && x64_ok(ot)
+        && valid_ir(oc)
+        && sc.calls_marked == 2
+        && x64_ok(oc)
+        && sc_cs.fns_skipped_cryptosafe == 1
+}
+
+/// Entrypoint returning `0` on full pass (or non-zero failing test index).
+main() -> int {
+    if !test_mod_mask_arith() { 1 } else if !test_gvn_strict_and_sr() {
+        2
+    } else if !test_hot_multi_set_inline() { 3 } else if !test_corr_branch_bounds() {
+        4
+    } else if !test_licm_phi_cold() { 5 } else { 0 }
+}

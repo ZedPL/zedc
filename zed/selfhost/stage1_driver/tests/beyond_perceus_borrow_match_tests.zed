@@ -1,0 +1,492 @@
+//! Beyond-Perceus dual borrowed-param inference (`RC_PTR` + `RC_INT`), transitive seeding, call barriers,
+//! borrowed-parent & live-owner field-load elision, 2-tuple register return unboxing, `rc_pass_ext` /
+//! `rc_lower` fast paths, `lower_match_helpers` range/bitmask/const-tag dispatch, and `lower_box_ext`
+//! shift/range-class tests with positive + negative controls (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import inst.{CC};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import lower_bigint.{IR_INT_RC_GUARD, IR_RC_DROP_INLINE, IR_RC_DUP_INLINE};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_block_param,
+    irb_close_block,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_jmp_placeholder,
+    irb_finish,
+    irb_load_i64,
+    irb_new,
+    irb_open_block,
+    irb_param,
+    irb_patch_jmp_phi,
+    irb_push_call_args,
+    irb_store_i64,
+};
+import stage1_driver.lower_box_ext.{lbe_fold_int_arith, lbe_vreg_range_cls};
+import stage1_driver.lower_frames.{Emit, ExtPool, ext_pool_intern, ext_pool_new};
+import stage1_driver.lower_match_helpers.{const_keys_hit, const_tag_match_res, emit_or_lit_chain};
+import stage1_driver.rc_borrow_analyze.{rc_borrow_analyze_workspace, rc_infer_borrow_masks_dual};
+import stage1_driver.rc_borrow_ext.{rbe_unbox_tuple_returns_ws};
+import stage1_driver.rc_lower.{emit_box_pair_for_ty, emit_rt_str_cmp_em};
+import stage1_driver.rc_meta.{RC_KIND, TaggedRcInfo};
+import stage1_driver.rc_pass_ext.{
+    rpe_const_tag_is_rc,
+    rpe_poly_only_f64_bits,
+    rpe_prune_non_bi_vrc,
+    rpe_scan_emit_meta,
+};
+import stage1_driver.s1_types.{S1Type, atom_tag_id};
+import stage1_driver.types.{FnSig, ModuleEnv, empty_fn_sig};
+
+type TriAtom = #alpha | #beta(int) | #gamma(Utf8String);
+
+local empty_env() -> ModuleEnv = ModuleEnv(
+    fns: [],
+    fn_by_name: Map(),
+    fn_overloads: Map(),
+    foreigns: Map(),
+    methods: Map(),
+    structs: [],
+    struct_by_name: Map(),
+    struct_canon: Map(),
+    consts: Map(),
+    str_consts: Map(),
+    f64_consts: Map(),
+    const_fns: Map(),
+    aliases: Map(),
+    alias_canon: Map(),
+    alias_int_ranges: Map(),
+    unit_aliases: Set(),
+    atom_fields: Map(),
+    atom_tag_masks: Map(),
+    lambda_syms: Map(),
+    fnref_syms: Map(),
+);
+
+local mk_sig(idx: int, nm: Utf8String, ar: int, cs: bool, ret: S1Type) -> FnSig = empty_fn_sig() with {
+    sym_idx = idx,
+    name = nm,
+    export_name = nm,
+    arity = ar,
+    is_local = true,
+    is_cryptosafe = cs,
+    ret_type = ret,
+};
+
+local emit_c(b0: IrBuilder, sym: int, args: [int], hint: int) -> (IrBuilder, int) {
+    (b1, cs, cl) = irb_push_call_args(b0, args);
+    irb_emit(b1, IR[#call], TY[#i64], sym, cs, cl, hint, 0)
+}
+
+local fin_ret(b: IrBuilder, v: int) -> IrFunc {
+    (b1, _) = irb_emit(b, IR[#ret], TY[#i64], v, 0, 0, 0, 0);
+    irb_finish(irb_close_block(b1))
+}
+
+local cnt_op(irf: IrFunc, op: int) -> int = loop i {
+    initial .c = 0;
+    while i < irf.ops.len;
+    if gi(irf.ops, i, -1) == op {
+        c' = c + 1;
+    };
+}.c;
+
+local cnt_rt(irf: IrFunc, ex: ExtPool, fc: int, nm: Utf8String) -> int = match ex.by_name.get(nm) {
+    #notFound -> 0,
+    ei -> loop i {
+        initial .c = 0;
+        while i < irf.ops.len;
+        if gi(irf.ops, i, -1) == IR[#call] && gi(irf.a0, i, -1) == fc + ei {
+            c' = c + 1;
+        };
+    }.c,
+};
+
+local mk_ti(k: int, ax: int, tl: [int]) -> TaggedRcInfo = TaggedRcInfo(kind: k, aux_tag: ax, tag_list: tl);
+
+local ir_ok(irf: IrFunc) -> bool = ir_validate(irf) is [int];
+
+/// Test 1: Dual `RC_PTR` + `RC_INT` borrow inference, transitive seeding, and tail-call/`@cryptosafe`
+/// barriers.
+local test_dual_borrow_and_barriers() -> bool {
+    fns = [
+        mk_sig(0, "leaf", 2, false, #int) with { param_types = [#str, #int] },
+        mk_sig(1, "wrap", 2, false, #int) with { param_types = [#str, #int] },
+        mk_sig(2, "caller", 2, false, #int) with { param_types = [#str, #int] },
+        mk_sig(3, "tc_tgt", 1, false, #int) with { param_types = [#str] },
+        mk_sig(4, "tc_src", 0, false, #int),
+        mk_sig(5, "cs_tgt", 1, false, #int) with { param_types = [#str] },
+        mk_sig(6, "cs_src", 1, true, #int) with { param_types = [#str] },
+    ];
+    fc = fns.len;
+    (ex1, slen) = ext_pool_intern(ext_pool_new(), fc, "s1_str_len");
+    (ex2, dup) = ext_pool_intern(ex1, fc, "s1_rc_dup");
+    (ex3, drp) = ext_pool_intern(ex2, fc, "s1_rc_drop");
+    (ex4, idup) = ext_pool_intern(ex3, fc, "s1_int_dup");
+    (ex5, idrp) = ext_pool_intern(ex4, fc, "s1_int_drop");
+    (ex6, aemp) = ext_pool_intern(ex5, fc, "s1_arr_empty");
+    // 0: leaf(p0: str, p1: int) drops p0 (RC_PTR) and p1 (RC_INT).
+    (a1, lp0) = irb_param(irb_new(false), 0, 0);
+    (a2, lp1) = irb_param(a1, 1, 0);
+    (a3, lres) = emit_c(a2, slen, [lp0], 0);
+    (a4, _) = emit_c(a3, drp, [lp0], IR_RC_DROP_INLINE);
+    (a5, _) = emit_c(a4, idrp, [lp1], IR_INT_RC_GUARD);
+    ir0 = fin_ret(a5, lres);
+    // 1: wrap(p0, p1) forwards both to leaf without local drops (transitive seeding!).
+    (w1, wp0) = irb_param(irb_new(false), 0, 0);
+    (w2, wp1) = irb_param(w1, 1, 0);
+    (w3, wres) = emit_c(w2, 0, [wp0, wp1], 0);
+    ir1 = fin_ret(w3, wres);
+    // 2: caller(p0, p1) dups both, calls wrap(p0, p1), drops both.
+    (c1, cp0) = irb_param(irb_new(false), 0, 0);
+    (c2, cp1) = irb_param(c1, 1, 0);
+    (c3, _) = emit_c(c2, dup, [cp0], IR_RC_DUP_INLINE);
+    (c4, _) = emit_c(c3, idup, [cp1], IR_INT_RC_GUARD);
+    (c5, cres) = emit_c(c4, 1, [cp0, cp1], 0);
+    (c6, _) = emit_c(c5, drp, [cp0], IR_RC_DROP_INLINE);
+    (c7, _) = emit_c(c6, idrp, [cp1], IR_INT_RC_GUARD);
+    ir2 = fin_ret(c7, cres);
+    // 3/4: tail-call barrier clears 3; 5/6: @cryptosafe caller barrier clears 5.
+    (t1, tp0) = irb_param(irb_new(false), 0, 0);
+    (t2, tres) = emit_c(t1, slen, [tp0], 0);
+    (t3, _) = emit_c(t2, drp, [tp0], IR_RC_DROP_INLINE);
+    ir3 = fin_ret(t3, tres);
+    (ts1, loc_a) = emit_c(irb_new(false), aemp, [], 0);
+    (ts2, tcs, tcl) = irb_push_call_args(ts1, [loc_a]);
+    (ts3, _) = irb_emit(ts2, IR[#tail_call], TY[#i64], 3, tcs, tcl, 0, 0);
+    ir4 = irb_finish(irb_close_block(ts3));
+    (q1, qp0) = irb_param(irb_new(true), 0, 0);
+    (q2, qres) = emit_c(q1, 5, [qp0], 0);
+    irs = [ir0, ir1, ir2, ir3, ir4, ir3, fin_ret(q2, qres)];
+    (rm, im) = rc_infer_borrow_masks_dual(fns, irs, ex6);
+    res = rc_borrow_analyze_workspace(fns, irs, ex6);
+    gi(rm, 0, 0) == 1
+        && gi(im, 0, 0) == 2
+        && gi(rm, 1, 0) == 1
+        && gi(im, 1, 0) == 2
+        && gi(rm, 2, 0) == 1
+        && gi(im, 2, 0) == 2
+        && gi(rm, 3, -1) == 0
+        && gi(rm, 5, -1) == 0
+        && cnt_rt(res.irs[0], ex6, fc, "s1_rc_drop") == 0
+        && cnt_rt(res.irs[0], ex6, fc, "s1_int_drop") == 0
+        && cnt_rt(res.irs[2], ex6, fc, "s1_rc_dup") == 0
+        && cnt_rt(res.irs[2], ex6, fc, "s1_int_dup") == 0
+        && cnt_rt(res.irs[3], ex6, fc, "s1_rc_drop") == 1
+        && cnt_rt(res.irs[5], ex6, fc, "s1_rc_drop") == 1
+        && ir_ok(res.irs[0])
+        && ir_ok(res.irs[1])
+        && ir_ok(res.irs[2])
+}
+
+/// Test 2: Borrowed-parent & same-block live-owner field-load RC elision + mutated/escaping negatives.
+local test_borrowed_and_live_owner_loads() -> bool {
+    fns = [
+        mk_sig(0, "bp_ld", 1, false, #int) with { param_types = [#str] },
+        mk_sig(1, "loc_ld", 0, false, #int),
+        mk_sig(2, "mut_ld", 1, false, #int) with { param_types = [#str] },
+        mk_sig(3, "esc_ld", 1, false, #str) with { param_types = [#str] },
+    ];
+    fc = fns.len;
+    (ex1, alen) = ext_pool_intern(ext_pool_new(), fc, "s1_arr_len");
+    (ex2, dup) = ext_pool_intern(ex1, fc, "s1_rc_dup");
+    (ex3, drp) = ext_pool_intern(ex2, fc, "s1_rc_drop");
+    (ex4, idup) = ext_pool_intern(ex3, fc, "s1_int_dup");
+    (ex5, idrp) = ext_pool_intern(ex4, fc, "s1_int_drop");
+    (ex6, boxa) = ext_pool_intern(ex5, fc, "s1_box_alloc");
+    // 0: borrowed param p0 -> ptr field f0 + int field f1 dup/drop all elided.
+    (a1, p0) = irb_param(irb_new(false), 0, 0);
+    (a2, f0) = irb_load_i64(a1, p0, 0);
+    (a3, _) = emit_c(a2, dup, [f0], IR_RC_DUP_INLINE);
+    (a4, n0) = emit_c(a3, alen, [f0], 0);
+    (a5, _) = emit_c(a4, drp, [f0], IR_RC_DROP_INLINE);
+    (a6, f1) = irb_load_i64(a5, p0, 8);
+    (a7, _) = emit_c(a6, idup, [f1], IR_INT_RC_GUARD);
+    (a8, _) = emit_c(a7, idrp, [f1], IR_INT_RC_GUARD);
+    (a9, _) = emit_c(a8, drp, [p0], IR_RC_DROP_INLINE);
+    // 1: same-block local owner alive past field drop -> elides field dup/drop.
+    (l1, c2) = irb_const_i64(irb_new(false), 2);
+    (l2, c1) = irb_const_i64(l1, 1);
+    (l3, ox) = emit_c(l2, boxa, [c2, c1], 0);
+    (l4, lv) = irb_load_i64(l3, ox, 0);
+    (l5, _) = emit_c(l4, dup, [lv], IR_RC_DUP_INLINE);
+    (l6, r1) = emit_c(l5, alen, [lv], 0);
+    (l7, _) = emit_c(l6, drp, [lv], IR_RC_DROP_INLINE);
+    (l8, _) = emit_c(l7, alen, [ox], 0);
+    (l9, _) = emit_c(l8, drp, [ox], IR_RC_DROP_INLINE);
+    // 2: negative — mutating owner blocks elision.
+    (m1, mp0) = irb_param(irb_new(false), 0, 0);
+    (m2, mf0) = irb_load_i64(m1, mp0, 0);
+    (m3, _) = emit_c(m2, dup, [mf0], IR_RC_DUP_INLINE);
+    (m4, mz) = irb_const_i64(m3, 0);
+    m5 = irb_store_i64(m4, mp0, mz, 0);
+    (m6, mr) = emit_c(m5, alen, [mf0], 0);
+    (m7, _) = emit_c(m6, drp, [mf0], IR_RC_DROP_INLINE);
+    (m8, _) = emit_c(m7, drp, [mp0], IR_RC_DROP_INLINE);
+    // 3: negative — returning loaded field keeps dup.
+    (e1, ep0) = irb_param(irb_new(false), 0, 0);
+    (e2, ef0) = irb_load_i64(e1, ep0, 0);
+    (e3, _) = emit_c(e2, dup, [ef0], IR_RC_DUP_INLINE);
+    (e4, _) = emit_c(e3, drp, [ep0], IR_RC_DROP_INLINE);
+    res = rc_borrow_analyze_workspace(
+        fns,
+        [fin_ret(a9, n0), fin_ret(l9, r1), fin_ret(m8, mr), fin_ret(e4, ef0)],
+        ex6,
+    );
+    cnt_rt(res.irs[0], ex6, fc, "s1_rc_dup") == 0
+        && cnt_rt(res.irs[0], ex6, fc, "s1_rc_drop") == 0
+        && cnt_rt(res.irs[0], ex6, fc, "s1_int_dup") == 0
+        && cnt_rt(res.irs[0], ex6, fc, "s1_int_drop") == 0
+        && cnt_rt(res.irs[1], ex6, fc, "s1_rc_dup") == 0
+        && cnt_rt(res.irs[1], ex6, fc, "s1_rc_drop") == 1
+        && cnt_rt(res.irs[2], ex6, fc, "s1_rc_dup") == 1
+        && cnt_rt(res.irs[3], ex6, fc, "s1_rc_dup") == 1
+        && ir_ok(res.irs[0])
+        && ir_ok(res.irs[1])
+}
+
+/// Test 3: Interprocedural 2-tuple register return unboxing (`IR[#ret_word]` / `IR[#call_word]`) + negatives.
+local test_tuple2_ret_unbox() -> bool {
+    t_ret = #tuple([#str, #int]);
+    fns = [
+        mk_sig(0, "mk_pair", 2, false, t_ret),
+        mk_sig(1, "use_pair", 2, false, #int),
+        mk_sig(2, "esc_pair", 2, false, t_ret),
+        mk_sig(3, "use_esc", 2, false, #int),
+        mk_sig(4, "cs_pair", 2, true, t_ret),
+    ];
+    fc = fns.len;
+    (ex1, boxa) = ext_pool_intern(ext_pool_new(), fc, "s1_box_alloc");
+    (ex2, drp) = ext_pool_intern(ex1, fc, "s1_rc_drop");
+    (ex3, idrp) = ext_pool_intern(ex2, fc, "s1_int_drop");
+    (ex4, alen) = ext_pool_intern(ex3, fc, "s1_arr_len");
+    (ex5, push) = ext_pool_intern(ex4, fc, "s1_arr_push_rc");
+    (a1, p0) = irb_param(irb_new(false), 0, 0);
+    (a2, p1) = irb_param(a1, 1, 0);
+    (a3, k2) = irb_const_i64(a2, 2);
+    (a4, k1) = irb_const_i64(a3, 1);
+    (a5, bx) = emit_c(a4, boxa, [k2, k1], 0);
+    a6 = irb_store_i64(a5, bx, p0, 0);
+    a7 = irb_store_i64(a6, bx, p1, 8);
+    ir0 = fin_ret(a7, bx);
+    (u1, up0) = irb_param(irb_new(false), 0, 0);
+    (u2, up1) = irb_param(u1, 1, 0);
+    (u3, pr) = emit_c(u2, 0, [up0, up1], 0);
+    (u4, f0) = irb_load_i64(u3, pr, 0);
+    (u5, f1) = irb_load_i64(u4, pr, 8);
+    (u6, n0) = emit_c(u5, alen, [f0], 0);
+    (u7, sm) = irb_emit(u6, IR[#add], TY[#i64], n0, f1, 0, 0, 0);
+    (u8, _) = emit_c(u7, drp, [pr], IR_RC_DROP_INLINE);
+    (e1, ep0) = irb_param(irb_new(false), 0, 0);
+    (e2, ep1) = irb_param(e1, 1, 0);
+    (e3, epr) = emit_c(e2, 2, [ep0, ep1], 0);
+    (e4, _) = emit_c(e3, push, [ep0, epr], 0);
+    irs = [ir0, fin_ret(u8, sm), ir0, fin_ret(e4, ep1), ir0 with { cryptosafe = true }];
+    (out, cnt) = rbe_unbox_tuple_returns_ws(fns, irs, ex5, Set(), boxa, drp, idrp, 0);
+    cnt == 1
+        && cnt_op(out[0], IR[#ret_word]) == 1
+        && cnt_rt(out[0], ex5, fc, "s1_box_alloc") == 0
+        && cnt_op(out[1], IR[#call_word]) == 1
+        && cnt_op(out[1], IR[#word_hi]) == 1
+        && cnt_op(out[1], IR[#load_i64]) == 0
+        && cnt_rt(out[1], ex5, fc, "s1_rc_drop") == 1
+        && cnt_op(out[2], IR[#ret_word]) == 0
+        && cnt_rt(out[2], ex5, fc, "s1_box_alloc") == 1
+        && cnt_op(out[4], IR[#ret_word]) == 0
+        && ir_ok(out[0])
+        && ir_ok(out[1])
+}
+
+/// Test 4: `rc_pass_ext` (const tag RC, non-BigInt pruning, f64-bits poly, emit skip) & `rc_lower`.
+local test_rc_pass_ext_and_rc_lower() -> bool {
+    ok_tag = rpe_const_tag_is_rc(mk_ti(RC_KIND[#ptr], 0, []), 9)
+        && rpe_const_tag_is_rc(mk_ti(RC_KIND[#tagZero], 0, []), 0)
+        && !rpe_const_tag_is_rc(mk_ti(RC_KIND[#tagZero], 0, []), 5)
+        && rpe_const_tag_is_rc(mk_ti(RC_KIND[#tagEq], 7, []), 7)
+        && !rpe_const_tag_is_rc(mk_ti(RC_KIND[#tagEq], 7, []), 8)
+        && rpe_const_tag_is_rc(mk_ti(RC_KIND[#tagIn], 0, [2, 3, 9]), 9)
+        && !rpe_const_tag_is_rc(mk_ti(RC_KIND[#tagNotin], 0, [2, 3, 9]), 3)
+        && rpe_const_tag_is_rc(mk_ti(RC_KIND[#tagNotin], 0, [2, 3, 9]), 4);
+    (b1, p0) = irb_param(irb_new(false), 0, 0);
+    (b2, c1) = irb_const_i64(b1, 1);
+    (b3, c2) = irb_const_i64(b2, 2);
+    (b4, sel_ok) = irb_emit(b3, IR[#select], TY[#i64], c1, c1, c2, 0, 0);
+    (b5, sel_bad) = irb_emit(b4, IR[#select], TY[#i64], c1, p0, c2, 0, 0);
+    (b6, j0) = irb_emit_jmp_placeholder(b5);
+    (b7, blk1) = irb_open_block(b6);
+    (b8, bp_ok) = irb_block_param(b7);
+    (b9, bp_bad) = irb_block_param(b8);
+    b10 = irb_patch_jmp_phi(b9, j0, blk1, [bp_ok, bp_bad], [sel_ok, sel_bad]);
+    (b11, _) = irb_emit(b10, IR[#ret], TY[#i64], bp_bad, 0, 0, 0, 0);
+    b_fin = irb_close_block(b11);
+    vrc0 = for _ in 0..<b_fin.ops.len { RC_KIND[#int] };
+    vrc1 = rpe_prune_non_bi_vrc(b_fin, 0, ext_pool_new(), vrc0);
+    vrc_cs = rpe_prune_non_bi_vrc(b_fin with { cryptosafe = true }, 0, ext_pool_new(), vrc0);
+    ok_prune = gi(vrc1, c1, -1) == RC_KIND[#none]
+        && gi(vrc1, sel_ok, -1) == RC_KIND[#none]
+        && gi(vrc1, bp_ok, -1) == RC_KIND[#none]
+        && gi(vrc1, p0, -1) == RC_KIND[#int]
+        && gi(vrc1, sel_bad, -1) == RC_KIND[#int]
+        && gi(vrc1, bp_bad, -1) == RC_KIND[#int]
+        && gi(vrc_cs, c1, -1) == RC_KIND[#int];
+    (f1, fp0) = irb_param(irb_new(false), 0, 0);
+    (f2, fp1) = irb_param(f1, 1, 0);
+    (f3, fc) = irb_const_i64(f2, 1);
+    (f4, fs) = irb_emit(f3, IR[#select], TY[#i64], fc, fp0, fp1, 0, 0);
+    (f5, _) = irb_emit(f4, IR[#f64_from_bits], TY[#f64], fs, 0, 0, 0, 0);
+    ok_f64 = rpe_poly_only_f64_bits(f5, 0, ext_pool_new(), fp0)
+        && !rpe_poly_only_f64_bits(f5, 0, ext_pool_new(), fc);
+    (s1, sp_pub) = irb_param(irb_new(true), 0, 0);
+    (s2, sp_sec) = irb_param(s1, 1, 1);
+    (_, sk_cs) = rpe_scan_emit_meta(s2, [RC_KIND[#int], RC_KIND[#int]], 0, ext_pool_new());
+    (n1, n_rd) = irb_emit(irb_new(false), IR[#rodata_addr], TY[#i64], 0, 0, 0, 0, 0);
+    (n2, n_z) = irb_const_i64(n1, 0);
+    (_, sk_n) = rpe_scan_emit_meta(n2, [RC_KIND[#ptr], RC_KIND[#ptr]], 0, ext_pool_new());
+    ok_meta = gi(sk_cs, sp_pub, -1) == 0
+        && gi(sk_cs, sp_sec, -1) == 1
+        && gi(sk_n, n_rd, -1) == 1
+        && gi(sk_n, n_z, -1) == 1;
+    u_ty = #union([#atom("a"), #atomVal("b", #str), #atomVal("c", #str), #atomVal("d", #int)]);
+    (p_b1, p_tv) = irb_const_i64(irb_new(false), atom_tag_id("b"));
+    (p_b2, p_pv) = irb_param(p_b1, 0, 0);
+    (em_p, _) = emit_box_pair_for_ty(empty_env(), Emit(b: p_b2, exts: ext_pool_new()), p_tv, p_pv, u_ty);
+    ok_box = em_p.exts.by_name.contains("s1_box_pair_rc")
+        && !em_p.exts.by_name.contains("s1_box_pair_taglist");
+    (sc1, sv) = irb_param(irb_new(false), 0, 0);
+    sv_l = #val(sv, #str);
+    ok_str = match emit_rt_str_cmp_em(
+        0,
+        Emit(b: sc1, exts: ext_pool_new()),
+        sv_l,
+        sv_l,
+        true,
+        false,
+        CC[#e],
+    ) {
+        (em_s, rv) -> gi(em_s.b.ops, rv, -1) == IR[#const_i64]
+            && gi(em_s.b.imm, rv, 0) == 1
+            && !em_s.exts.by_name.contains("s1_str_eq"),
+        _ -> false,
+    }
+        && match emit_rt_str_cmp_em(
+            0,
+            Emit(b: sc1 with { cryptosafe = true }, exts: ext_pool_new()),
+            sv_l,
+            sv_l,
+            true,
+            false,
+            CC[#e],
+        ) {
+            (em_cs, _) -> em_cs.exts.by_name.contains("s1_str_eq"),
+            _ -> false,
+        };
+    ok_tag && ok_prune && ok_f64 && ok_meta && ok_box && ok_str
+}
+
+/// Test 5: `lower_match_helpers` range/bitmask/const-tag + `lower_box_ext` range class & pow2-mul shift.
+local test_match_and_box_ext_helpers() -> bool {
+    (b0, sv) = irb_param(irb_new(false), 0, 0);
+    (b_rng, br_rng) = emit_or_lit_chain(b0, sv, [10, 11, 12, 13]);
+    (b_msk, br_msk) = emit_or_lit_chain(b0, sv, [2, 5, 9, 14]);
+    (b_lin, br_lin) = emit_or_lit_chain(b0, sv, [1, 99]);
+    has_be = loop i {
+        initial .h = false;
+        while i < b_rng.ops.len && !h;
+        h' = gi(b_rng.ops, i, -1) == IR[#cmp] && gi(b_rng.a2, i, -1) == CC[#be];
+    }.h;
+    has_shl = loop i {
+        initial .h = false;
+        while i < b_msk.ops.len && !h;
+        h' = gi(b_msk.ops, i, -1) == IR[#shl];
+    }.h;
+    (c1, k5) = irb_const_i64(b0, 5);
+    ok_m = br_rng.len == 1
+        && has_be
+        && br_msk.len == 2
+        && has_shl
+        && br_lin.len == 1
+        && const_keys_hit(c1, false, k5, [2, 5, 9]) == 1
+        && const_keys_hit(c1, false, k5, [1, 3, 7]) == 0
+        && const_keys_hit(c1, false, k5, []) == 0
+        && const_keys_hit(c1, false, sv, [5]) == -1
+        && const_tag_match_res(c1, false, k5, 5, false) == 1
+        && const_tag_match_res(c1, false, k5, 7, false) == 0
+        && const_tag_match_res(c1, false, k5, 0, true) == 1
+        && const_tag_match_res(c1, true, k5, 5, false) == -1;
+    (x1, xp) = irb_param(irb_new(false), 0, 0);
+    (x2, pc) = irb_emit(x1, IR[#popcnt], TY[#i64], xp, 0, 0, 0, 0);
+    (x3, fi) = irb_emit(x2, IR[#f2i], TY[#i64], xp, 0, 0, 0, 0);
+    (x4, k34) = irb_const_i64(x3, 34);
+    (x5, k32) = irb_const_i64(x4, 32);
+    (x6, k8) = irb_const_i64(x5, 8);
+    (x7, sr34) = irb_emit(x6, IR[#shr], TY[#i64], xp, k34, 0, 0, 0);
+    (x8, sr32) = irb_emit(x7, IR[#shr], TY[#i64], xp, k32, 0, 0, 0);
+    cs = Map().set(k34, 34).set(k32, 32).set(k8, 8);
+    ok_cls = lbe_vreg_range_cls(x8, cs, pc) == 3
+        && lbe_vreg_range_cls(x8, cs, fi) == 1
+        && lbe_vreg_range_cls(x8, cs, sr34) == 3
+        && lbe_vreg_range_cls(x8, cs, sr32) == 2;
+    ok_shl = match lbe_fold_int_arith(x8, cs, false, IR[#mul], pc, k8) {
+        (xf, _, ov) -> gi(xf.ops, ov, -1) == IR[#shl],
+        #none -> false,
+    }
+        && lbe_fold_int_arith(x8, cs, false, IR[#mul], xp, k8) is #none
+        && lbe_fold_int_arith(x8, cs, true, IR[#mul], pc, k8) is #none;
+    ok_m && ok_cls && ok_shl
+}
+
+local match_range_rt(x: int) -> int = match x {
+    (-2 | -1 | 0 | 1 | 2) -> 10 + x,
+    (10 | 11 | 12 | 13) -> 100 + x,
+    (20 | 23 | 27 | 31 | 55) -> 200 + x,
+    _ -> -9,
+};
+
+local match_tri_rt(a: TriAtom) -> int = match a { #alpha -> 1, #beta(n) -> n * 2, #gamma(s) -> s.len };
+
+local pair_work(s: Utf8String, n: int) -> (Utf8String, int) = (if n > 0 then s ++ "!" else s, n + 1);
+
+@cryptosafe
+local cs_rt_check(k: int, s: Utf8String) -> int = if s == s then match k { (0 | 1) -> 11, _ -> 22 } else 0;
+
+/// Test 6: End-to-end strict zero-leak runtime verification (range/bitmask/atom/tuple/str/BigInt/cryptosafe).
+local test_runtime_strict_and_bigint() -> bool {
+    cases = [
+        (-3, -9),
+        (-2, 8),
+        (2, 12),
+        (3, -9),
+        (9, -9),
+        (10, 110),
+        (13, 113),
+        (20, 220),
+        (21, -9),
+        (55, 255),
+    ];
+    ok_m = loop i {
+        initial .ok = true;
+        while i < cases.len && ok;
+        (k, want) = cases[i];
+        ok' = match_range_rt(k) == want;
+    }.ok;
+    ok_a = match_tri_rt(#alpha) == 1 && match_tri_rt(#beta(7)) == 14 && match_tri_rt(#gamma("abcd")) == 4;
+    (s0, n0) = pair_work("hi", 9);
+    ok_p = s0 == "hi!" && n0 == 10 && s0 == s0 && !(s0 != s0) && s0 <= s0 && !(s0 < s0);
+    big = 9223372036854775807 + 1;
+    (bs, bn) = pair_work("bi", big);
+    ok_bi = bs == "bi!" && bn == 9223372036854775809 && bn - 2 == 9223372036854775807;
+    xs: [(int, Utf8String)] = [(1, "a"), (2, "bb")];
+    ys: [(int | #none, Utf8String)] = xs;
+    ok_c = ys.len == 2 && match ys[0] { (n, st) -> match n { #none -> 0, v -> v } + st.len, _ -> 0 } == 2;
+    ok_m && ok_a && ok_p && ok_bi && ok_c && cs_rt_check(1, "sec") == 11 && cs_rt_check(5, "sec") == 22
+}
+
+main() -> int = if !test_dual_borrow_and_barriers() { 1 } else if !test_borrowed_and_live_owner_loads() {
+    2
+} else if !test_tuple2_ret_unbox() { 3 } else if !test_rc_pass_ext_and_rc_lower() {
+    4
+} else if !test_match_and_box_ext_helpers() { 5 } else if !test_runtime_strict_and_bigint() { 6 } else { 0 };

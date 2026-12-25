@@ -1,0 +1,488 @@
+//! Pure AST pattern matchers, validators, and leaf scalar emitters (`PortCaps = []`) for Round-3 direct
+//! fast-lowering (`lower_fast_v3_ext`).
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import intern.interner.{interner_resolve_or_empty};
+import ir.{IR, TY};
+import lower_bigint.{IR_INT_CHECKED};
+import syntax.ast.{arena_decl, arena_expr, arena_stmt};
+import syntax.ast.expr.{ExprIf};
+import syntax.ast.expr_ops.{CallArg, UnaryOp};
+import syntax.ast.ids.{ExprId};
+import stage1_driver.ir_build.{irb_const_i64, irb_emit, irb_load_i64};
+import stage1_driver.ir_build_ext.{irb_mark_rc};
+import stage1_driver.lower_arr_fast.{arr_elem_is_fast_scalar};
+import stage1_driver.lower_box.{lookup_struct_layout, make_scalar_struct_agg};
+import stage1_driver.lower_box_ext.{lbe_const_of, lbe_is_non_bi_imm};
+import stage1_driver.lower_fast_v2.{nf_emit_bool_not, nf_vreg_range_cls};
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal};
+import stage1_driver.lower_num_fast.{emit_f64_neg_fast};
+import stage1_driver.parse_f64.{parse_f64_lit_bits};
+import stage1_driver.rc_meta.{RC_KIND, RC_LAYOUT};
+import stage1_driver.s1_types.{S1Type};
+import stage1_driver.types.{FnSig, StructLayout, parse_int_lit_signed};
+
+/// Parsed multi-write safe flat-array setter chain (`base_eid`, element type, reversed AST write lists).
+struct SetChainAst { base_eid: ExprId, ety: S1Type, rev_idx: [ExprId], rev_val: [ExprId], rev_off: [int] }
+
+/// Strips wrapping `#annotated` and single-tail empty `#block` wrappers around [eid].
+v3_unwrap_e(ro: LowerRo, eid: ExprId) -> ExprId = loop {
+    initial .c = eid;
+    initial .go = true;
+    while go;
+    (c', go') = match arena_expr(ro.arena, c) {
+        #annotated(an) -> (an.expr, true),
+        #block(b) -> if b.stmts.len == 0 { match b.tail { #none -> (c, false), t -> (t, true) } } else {
+            (c, false)
+        },
+        _ -> (c, false),
+    };
+}.c;
+
+/// Returns the identifier text of unwrapped [eid], or `""`.
+v3_name_of(ro: LowerRo, eid: ExprId) -> Utf8String = match arena_expr(ro.arena, v3_unwrap_e(ro, eid)) {
+    #name(s) -> interner_resolve_or_empty(ro.it, s),
+    _ -> "",
+};
+
+/// Returns the value `ExprId` of call argument [a], or `-1`.
+v3_arg_eid(a: CallArg) -> ExprId = match a.value { #none -> -1, e -> e };
+
+/// Returns `true` iff [a] and [b] are identical fast scalar types (`#int`, `#f64`, or `#bool`).
+v3_same_sc(a: S1Type, b: S1Type) -> bool = a is #int && b is #int
+    || a is #f64 && b is #f64
+    || a is #bool && b is #bool;
+
+/// Looks up a uniquely resolved (non-overloaded) user function signature by name [cn].
+v3_lookup_uniq_fn(ro: LowerRo, cn: Utf8String) -> FnSig | #none {
+    i = ro.mod_env.fn_by_name.get(cn) else #notFound -> -1;
+    ovs = ro.mod_env.fn_overloads.get(cn) else #notFound -> [];
+    if ovs.len <= 1 && i >= 0 && i < ro.mod_env.fns.len then ro.mod_env.fns[i] else #none
+}
+
+/// Returns the unwrapped body `ExprId` of top-level `#function` declaration [sig], or `-1`.
+v3_fn_body_id(ro: LowerRo, sig: FnSig) -> ExprId = match arena_decl(ro.arena, sig.decl_id) {
+    #function(f) -> v3_unwrap_e(ro, f.body),
+    _ -> -1,
+};
+
+/// Parses a signed non-BigInt `#int` literal or `#f64` literal bits matching [ety], else `#none`.
+v3_parse_const_ty(ro: LowerRo, eid: ExprId, ety: S1Type) -> int | #none {
+    u = v3_unwrap_e(ro, eid);
+    (neg, inn) = match arena_expr(ro.arena, u) {
+        #unary(un) -> if un.op is #neg then (true, v3_unwrap_e(ro, un.operand)) else (false, u),
+        _ -> (false, u),
+    };
+    match arena_expr(ro.arena, inn) {
+        #int(s) -> if ety is #int {
+            match parse_int_lit_signed(interner_resolve_or_empty(ro.it, s), neg) {
+                #badInt -> #none,
+                n -> if lbe_is_non_bi_imm(n) then n else #none,
+            }
+        } else { #none },
+        #float(s) -> if ety is #f64 {
+            t = (if neg then "-" else "") ++ interner_resolve_or_empty(ro.it, s);
+            match parse_f64_lit_bits(t) { #badFloat -> #none, bits -> bits }
+        } else { #none },
+        _ -> #none,
+    }
+}
+
+local is_zero_e(ro: LowerRo, eid: ExprId) -> bool = match arena_expr(ro.arena, v3_unwrap_e(ro, eid)) {
+    #int(s) -> interner_resolve_or_empty(ro.it, s) == "0",
+    _ -> false,
+};
+
+local is_len_e(ro: LowerRo, eid: ExprId, anm: Utf8String) -> bool = match arena_expr(
+    ro.arena,
+    v3_unwrap_e(ro, eid),
+) {
+    #field(f) -> interner_resolve_or_empty(ro.it, f.field) == "len" && v3_name_of(ro, f.receiver) == anm,
+    #methodCall(m) -> m.args.len == 0
+        && interner_resolve_or_empty(ro.it, m.method) == "len"
+        && v3_name_of(ro, m.receiver) == anm,
+    _ -> false,
+};
+
+local bnd_kind(
+    ro: LowerRo,
+    eid: ExprId,
+    anm: Utf8String,
+    inm: Utf8String,
+    pos: bool,
+) -> int = match arena_expr(ro.arena, v3_unwrap_e(ro, eid)) {
+    #binary(x) -> {
+        (il, ir) = (v3_name_of(ro, x.lhs) == inm, v3_name_of(ro, x.rhs) == inm);
+        lo = if pos {
+            x.op is #ge && il && is_zero_e(ro, x.rhs) || x.op is #le && is_zero_e(ro, x.lhs) && ir
+        } else { x.op is #lt && il && is_zero_e(ro, x.rhs) || x.op is #gt && is_zero_e(ro, x.lhs) && ir };
+        hi = if pos {
+            x.op is #lt && il && is_len_e(ro, x.rhs, anm) || x.op is #gt && is_len_e(ro, x.lhs, anm) && ir
+        } else {
+            x.op is #ge && il && is_len_e(ro, x.rhs, anm) || x.op is #le && is_len_e(ro, x.lhs, anm) && ir
+        };
+        if lo then 1 else if hi then 2 else 0
+    },
+    _ -> 0,
+};
+
+local match_bounds_cond(ro: LowerRo, eid: ExprId, anm: Utf8String, inm: Utf8String) -> int = match arena_expr(
+    ro.arena,
+    v3_unwrap_e(ro, eid),
+) {
+    #binary(b) -> if b.op is #and || b.op is #or {
+        pos = b.op is #and;
+        (k0, k1) = (bnd_kind(ro, b.lhs, anm, inm, pos), bnd_kind(ro, b.rhs, anm, inm, pos));
+        if k0 + k1 == 3 && k0 != k1 then if pos then 1 else -1 else 0
+    } else { 0 },
+    _ -> 0,
+};
+
+local is_idx_e(ro: LowerRo, eid: ExprId, anm: Utf8String, inm: Utf8String) -> bool = match arena_expr(
+    ro.arena,
+    v3_unwrap_e(ro, eid),
+) {
+    #index(ix) -> v3_name_of(ro, ix.receiver) == anm && v3_name_of(ro, ix.index) == inm,
+    _ -> false,
+};
+
+local is_set_e(
+    ro: LowerRo,
+    eid: ExprId,
+    anm: Utf8String,
+    inm: Utf8String,
+    vnm: Utf8String,
+) -> bool = match arena_expr(ro.arena, v3_unwrap_e(ro, eid)) {
+    #methodCall(m) -> m.args.len == 2
+        && interner_resolve_or_empty(ro.it, m.method) == "set"
+        && v3_name_of(ro, m.receiver) == anm
+        && v3_name_of(ro, v3_arg_eid(m.args[0])) == inm
+        && v3_name_of(ro, v3_arg_eid(m.args[1])) == vnm,
+    _ -> false,
+};
+
+/// Matches an `#if`-guarded safe scalar array getter `if 0 <= i < a.len { a[i] } else { C }` (leaving
+/// `a[i] else #outOfBounds -> C` on the standard `ir_opt_licm_arr` BCE + `ir_opt_inline` path).
+v3_match_safe_get_fn(ro: LowerRo, sig: FnSig) -> (S1Type, int) | #none {
+    ety = match sig.ret_type { #int -> #int, #f64 -> #f64, _ -> #void };
+    ok0 = sig.arity == 2
+        && arr_elem_is_fast_scalar(ety)
+        && sig.param_types.len == 2
+        && sig.param_names.len == 2
+        && match sig.param_types[0] { #array(e) -> v3_same_sc(e, ety), _ -> false }
+        && sig.param_types[1] is #int;
+    bid = if ok0 then v3_fn_body_id(ro, sig) else -1;
+    if bid < 0 { #none } else {
+        (anm, inm) = (sig.param_names[0], sig.param_names[1]);
+        def_e = match arena_expr(ro.arena, bid) {
+            #if(ife) -> match ife.else_branch {
+                #none -> -1,
+                eb -> {
+                    d = match_bounds_cond(ro, ife.cond, anm, inm);
+                    if d == 1 && is_idx_e(ro, ife.then_branch, anm, inm) { eb } else if d == -1
+                        && is_idx_e(ro, eb, anm, inm) { ife.then_branch } else { -1 }
+                },
+            },
+            _ -> -1,
+        };
+        if def_e < 0 { #none } else {
+            match v3_parse_const_ty(ro, def_e, ety) { #none -> #none, dc -> (ety, dc) }
+        }
+    }
+}
+
+/// Matches a safe scalar array setter `if 0 <= i < a.len { a.set(i, v) } else { a }`.
+v3_match_safe_set_fn(ro: LowerRo, sig: FnSig) -> S1Type | #none {
+    ety = match sig.ret_type { #array(e) -> if arr_elem_is_fast_scalar(e) then e else #void, _ -> #void };
+    ok0 = sig.arity == 3
+        && arr_elem_is_fast_scalar(ety)
+        && sig.param_types.len == 3
+        && sig.param_names.len == 3
+        && match sig.param_types[0] { #array(e) -> v3_same_sc(e, ety), _ -> false }
+        && sig.param_types[1] is #int
+        && v3_same_sc(sig.param_types[2], ety);
+    bid = if ok0 then v3_fn_body_id(ro, sig) else -1;
+    if bid < 0 { #none } else {
+        (anm, inm, vnm) = (sig.param_names[0], sig.param_names[1], sig.param_names[2]);
+        match arena_expr(ro.arena, bid) {
+            #if(ife) -> match ife.else_branch {
+                #none -> #none,
+                eb -> {
+                    d = match_bounds_cond(ro, ife.cond, anm, inm);
+                    ok = d == 1 && is_set_e(ro, ife.then_branch, anm, inm, vnm) && v3_name_of(ro, eb) == anm
+                        || d == -1
+                            && is_set_e(ro, eb, anm, inm, vnm)
+                            && v3_name_of(ro, ife.then_branch) == anm;
+                    if ok then ety else #none
+                },
+            },
+            _ -> #none,
+        }
+    }
+}
+
+/// Matches an affine-offset wrapper `f(a, i, v) = safe_set(a, CONST + i, v)` for constant `CONST`.
+v3_match_affine_set_wrap(ro: LowerRo, sig: FnSig) -> (S1Type, int) | #none {
+    bid = if sig.arity == 3 && sig.param_names.len == 3 then v3_fn_body_id(ro, sig) else -1;
+    if bid < 0 { #none } else {
+        (anm, rnm, vnm) = (sig.param_names[0], sig.param_names[1], sig.param_names[2]);
+        match arena_expr(ro.arena, bid) {
+            #call(c) -> if c.args.len != 3
+                || v3_name_of(ro, v3_arg_eid(c.args[0])) != anm
+                || v3_name_of(ro, v3_arg_eid(c.args[2])) != vnm { #none } else {
+                match v3_lookup_uniq_fn(ro, v3_name_of(ro, c.callee)) {
+                    #none -> #none,
+                    isig -> match v3_match_safe_set_fn(ro, isig) {
+                        #none -> #none,
+                        et -> match arena_expr(ro.arena, v3_unwrap_e(ro, v3_arg_eid(c.args[1]))) {
+                            #binary(b) -> if b.op is #add {
+                                (ln, rn) = (v3_name_of(ro, b.lhs), v3_name_of(ro, b.rhs));
+                                cs = ro.mod_env.consts;
+                                if rn == rnm && cs.contains(ln) && lbe_is_non_bi_imm(cs.get(ln)) {
+                                    (et, cs.get(ln))
+                                } else if ln == rnm && cs.contains(rn) && lbe_is_non_bi_imm(cs.get(rn)) {
+                                    (et, cs.get(rn))
+                                } else { #none }
+                            } else { #none },
+                            _ -> #none,
+                        },
+                    },
+                }
+            },
+            _ -> #none,
+        }
+    }
+}
+
+/// Collects a chain of `2..=6` nested safe/affine flat-array setter calls rooted at [eid].
+v3_match_set_chain_ast(ro: LowerRo, eid: ExprId) -> SetChainAst | #none {
+    st = loop step {
+        initial .cur = v3_unwrap_e(ro, eid);
+        initial .ri: [ExprId] = [];
+        initial .rv: [ExprId] = [];
+        initial .roff: [int] = [];
+        initial .ety: S1Type = #void;
+        initial .ok = true;
+        while step < 8 && ok;
+        hit = match arena_expr(ro.arena, cur) {
+            #call(c) -> if c.args.len == 3 {
+                (e0, e1, e2) = (v3_arg_eid(c.args[0]), v3_arg_eid(c.args[1]), v3_arg_eid(c.args[2]));
+                match v3_lookup_uniq_fn(ro, v3_name_of(ro, c.callee)) {
+                    #none -> #stop,
+                    cs -> match v3_match_safe_set_fn(ro, cs) {
+                        #none -> match v3_match_affine_set_wrap(ro, cs) {
+                            #none -> #stop,
+                            (et, off) -> #step(et, off, e0, e1, e2),
+                        },
+                        et -> #step(et, 0, e0, e1, e2),
+                    },
+                }
+            } else { #stop },
+            _ -> #stop,
+        };
+        (cur', ri', rv', roff', ety', ok') = match hit {
+            #step(et, off, e0, e1, e2) -> if e0 >= 0
+                && e1 >= 0
+                && e2 >= 0
+                && (ety is #void || v3_same_sc(ety, et)) {
+                (v3_unwrap_e(ro, e0), ri.push(e1), rv.push(e2), roff.push(off), et, true)
+            } else { (cur, ri, rv, roff, ety, false) },
+            #stop -> (cur, ri, rv, roff, ety, false),
+        };
+    };
+    if st.ri.len >= 2 && st.ri.len <= 6 {
+        SetChainAst(base_eid: st.cur, ety: st.ety, rev_idx: st.ri, rev_val: st.rv, rev_off: st.roff)
+    } else { #none }
+}
+
+/// Returns `true` iff [bid] is `loop i { initial .a = []; while i < nnm; a' = a.push(vnm); }.a`.
+v3_match_make_filled_loop(
+    ro: LowerRo,
+    bid: ExprId,
+    nnm: Utf8String,
+    vnm: Utf8String,
+) -> bool = match arena_expr(ro.arena, bid) {
+    #field(fld) -> match arena_expr(ro.arena, v3_unwrap_e(ro, fld.receiver)) {
+        #loop(lp) -> match lp.step_var {
+            #none -> false,
+            ss -> match arena_expr(ro.arena, lp.body) {
+                #block(blk) -> blk.stmts.len == 3
+                    && blk.tail is #none
+                    && {
+                        (snm, fnm) = (
+                            interner_resolve_or_empty(ro.it, ss),
+                            interner_resolve_or_empty(ro.it, fld.field),
+                        );
+                        s0 = match arena_stmt(ro.arena, gi(blk.stmts, 0, -1)) {
+                            #initial(i) -> match i.target {
+                                #typed(t) -> interner_resolve_or_empty(ro.it, t.name),
+                                #names(ns) -> if ns.len == 1 then interner_resolve_or_empty(
+                                    ro.it,
+                                    ns[0],
+                                ) else "",
+                                _ -> "",
+                            }
+                                == fnm
+                                && match arena_expr(ro.arena, v3_unwrap_e(ro, i.value)) {
+                                    #array(es) -> es.len == 0,
+                                    _ -> false,
+                                },
+                            _ -> false,
+                        };
+                        s1 = match arena_stmt(ro.arena, gi(blk.stmts, 1, -1)) {
+                            #while(ce) -> match arena_expr(ro.arena, v3_unwrap_e(ro, ce)) {
+                                #binary(wb) -> wb.op is #lt
+                                    && v3_name_of(ro, wb.lhs) == snm
+                                    && v3_name_of(ro, wb.rhs) == nnm,
+                                _ -> false,
+                            },
+                            _ -> false,
+                        };
+                        s2 = match arena_stmt(ro.arena, gi(blk.stmts, 2, -1)) {
+                            #bind(sb) -> sb.targets.len == 1
+                                && match sb.targets[0] {
+                                    #name(ts) -> interner_resolve_or_empty(ro.it, ts) == fnm ++ "'",
+                                    _ -> false,
+                                }
+                                && match arena_expr(ro.arena, v3_unwrap_e(ro, sb.value)) {
+                                    #methodCall(mc) -> mc.args.len == 1
+                                        && interner_resolve_or_empty(ro.it, mc.method) == "push"
+                                        && v3_name_of(ro, mc.receiver) == fnm
+                                        && v3_name_of(ro, v3_arg_eid(mc.args[0])) == vnm,
+                                    _ -> false,
+                                },
+                            _ -> false,
+                        };
+                        s0 && s1 && s2
+                    },
+                _ -> false,
+            },
+        },
+        _ -> false,
+    },
+    _ -> false,
+};
+
+/// Matches `if x < 0.0 { 0.0 - x } else { x }` against [pe] and returns `x`'s `#f64` vreg, or `-1`.
+v3_match_f64_abs_if(ro: LowerRo, pe: Map(Utf8String, LowerVal), ife: ExprIf, eb: ExprId) -> int {
+    xnm = v3_name_of(ro, eb);
+    if xnm == "" { -1 } else {
+        match (
+            pe.get(xnm),
+            arena_expr(ro.arena, v3_unwrap_e(ro, ife.cond)),
+            arena_expr(ro.arena, v3_unwrap_e(ro, ife.then_branch)),
+        ) {
+            (#val(xv, #f64), #binary(cb), #binary(tb)) -> if cb.op is #lt
+                && v3_name_of(ro, cb.lhs) == xnm
+                && match v3_parse_const_ty(ro, cb.rhs, #f64) { 0 -> true, _ -> false }
+                && tb.op is #sub
+                && match v3_parse_const_ty(ro, tb.lhs, #f64) { 0 -> true, _ -> false }
+                && v3_name_of(ro, tb.rhs) == xnm { xv } else { -1 },
+            _ -> -1,
+        }
+    }
+}
+
+/// Strictly binds [avs] to [sig] parameters, failing closed (`#bad`) on any type/arity mismatch.
+v3_bind_params(sig: FnSig, avs: [LowerVal]) -> Map(Utf8String, LowerVal) | #bad {
+    st = loop k {
+        initial .pe: Map(Utf8String, LowerVal) = Map();
+        initial .ok = sig.param_names.len == avs.len && sig.param_types.len == avs.len;
+        while k < avs.len && ok;
+        (pnm, pty, av) = (sig.param_names[k], sig.param_types[k], avs[k]);
+        m = match (pty, av) {
+            (#int, #val(_, #int)) -> true,
+            (#f64, #val(_, #f64)) -> true,
+            (#bool, #val(_, #bool)) -> true,
+            (#array(#int), #arr(_, #int, _)) -> true,
+            (#array(#f64), #arr(_, #f64, _)) -> true,
+            (#struct(s1), #agg(ag)) -> match ag.ty { #struct(s2) -> s1 == s2, _ -> false },
+            (#struct(s1), #boxed(_, #struct(s2))) -> s1 == s2,
+            _ -> false,
+        };
+        (pe', ok') = if m then (pe.set(pnm, av), true) else (pe, false);
+    };
+    if st.ok then st.pe else #bad
+}
+
+/// Returns `true` iff inlined result [lv] strictly matches [ret_ty] without requiring boxing or tagging.
+v3_ret_matches_sig(ret_ty: S1Type, lv: LowerVal) -> bool = match (ret_ty, lv) {
+    (#int, #val(_, #int)) -> true,
+    (#f64, #val(_, #f64)) -> true,
+    (#bool, #val(_, #bool)) -> true,
+    (#array(r), #arr(_, e, _)) -> v3_same_sc(r, e),
+    (#struct(s1), #agg(ag)) -> match ag.ty { #struct(s2) -> s1 == s2, _ -> false },
+    _ -> false,
+};
+
+/// Packs a 2-field scalarized `int`/`bool` struct constructor directly into `#agg`.
+v3_pack_struct2(ro: LowerRo, em: Emit, sl: StructLayout, args: [CallArg], vs: [LowerVal]) -> (Emit, LowerVal)
+    | #noInline {
+    st = loop k {
+        initial .fm: Map(Utf8String, int) = Map();
+        initial .ok = true;
+        while k < 2 && ok;
+        fnm = match args[k].label { #none -> sl.fields[k], ls -> interner_resolve_or_empty(ro.it, ls) };
+        fp = sl.field_index.get(fnm) else #notFound -> -1;
+        ft = if fp >= 0 && fp < sl.field_types.len then sl.field_types[fp] else #void;
+        (fm', ok') = match (ft, vs[k]) {
+            (#int, #val(v, #int)) -> (fm.set(fnm, v), true),
+            (#bool, #val(v, #bool)) -> (fm.set(fnm, v), true),
+            _ -> (fm, false),
+        };
+    };
+    if st.ok && st.fm.contains(sl.fields[0]) && st.fm.contains(sl.fields[1]) {
+        (em, #agg(make_scalar_struct_agg(sl, [st.fm.get(sl.fields[0]), st.fm.get(sl.fields[1])])))
+    } else { #noInline }
+}
+
+/// Emits pure unary `-`/`!` on an already-evaluated scalar [lv].
+v3_emit_unary_val(e1: Emit, op: UnaryOp, lv: LowerVal) -> (Emit, LowerVal) | #noInline = match lv {
+    #val(v, #int) -> if op is #neg {
+        (vk, cv) = lbe_const_of(e1.b, Map(), v);
+        (b1, nv) = if vk && lbe_is_non_bi_imm(0 - cv) { irb_const_i64(e1.b, 0 - cv) } else {
+            ck = if nf_vreg_range_cls(e1.b, Map(), v) >= 2 then 0 else IR_INT_CHECKED;
+            irb_emit(e1.b, IR[#neg], TY[#i64], v, 0, 0, ck, 0)
+        };
+        (Emit(b: b1, exts: e1.exts), #val(nv, #int))
+    } else { #noInline },
+    #val(v, #f64) -> if op is #neg {
+        (b1, nv) = emit_f64_neg_fast(e1.b, v);
+        (Emit(b: b1, exts: e1.exts), #val(nv, #f64))
+    } else { #noInline },
+    #val(v, #bool) -> if op is #not {
+        (b1, nv) = nf_emit_bool_not(e1.b, Map(), false, v);
+        (Emit(b: b1, exts: e1.exts), #val(nv, #bool))
+    } else { #noInline },
+    _ -> #noInline,
+};
+
+/// Projects a scalar `#agg` field or Perceus-marked `#array` field from a boxed struct [lv].
+v3_emit_field_val(ro: LowerRo, e1: Emit, lv: LowerVal, fnm: Utf8String) -> (Emit, LowerVal)
+    | #noInline = match lv {
+    #agg(ag) -> match ag.fields.get(fnm) {
+        #notFound -> #noInline,
+        wv -> match ag.field_types.get(fnm) {
+            #int -> (e1, #val(wv, #int)),
+            #bool -> (e1, #val(wv, #bool)),
+            #f64 -> {
+                (b1, fv) = irb_emit(e1.b, IR[#f64_from_bits], TY[#f64], wv, 0, 0, 0, 0);
+                (Emit(b: b1, exts: e1.exts), #val(fv, #f64))
+            },
+            _ -> #noInline,
+        },
+    },
+    #boxed(ptr, #struct(sn)) -> {
+        sl = lookup_struct_layout(ro.mod_env, sn);
+        fp = sl.field_index.get(fnm) else #notFound -> -1;
+        ft = if fp >= 0 && fp < sl.field_types.len then sl.field_types[fp] else #void;
+        if fp >= 0 && (ft is #array(#int) || ft is #array(#f64)) {
+            (b1, ap) = irb_load_i64(e1.b, ptr, fp * RC_LAYOUT[#wordBytes]);
+            b2 = irb_mark_rc(b1, ap, RC_KIND[#ptr]);
+            (Emit(b: b2, exts: e1.exts), #arr(ap, match ft { #array(e) -> e, _ -> #int }, -1))
+        } else { #noInline }
+    },
+    _ -> #noInline,
+};

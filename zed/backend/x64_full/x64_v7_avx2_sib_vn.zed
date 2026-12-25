@@ -1,0 +1,392 @@
+//! Unified intra-block `[rbp - off]` value numbering + forward copy propagation and GPR/XMM retargeting &
+//! accumulator coalescing passes for `x64_v7_avx2_sib_opt` (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, gi, si};
+import inst.{OP, REG, X64Inst, inst_rr};
+import x64_v7_avx2_sib_helpers.{MachLive, V7Ctx, x64_v7_blk_la, x64_v7_rw_info};
+
+local rb(r: int) -> int = if r >= 0 && r <= 15 then shl(1, r) else 0;
+
+local is_fp(r: int) -> bool = r == REG[#rbp] || r == REG[#rsp];
+
+local set_i(xs: [X64Inst], i: int, v: X64Inst) -> [X64Inst] = if i >= 0 && i < xs.len then xs.set(
+    i,
+    v,
+) else xs;
+
+// --- 1. Unified Intra-Block `[rbp - off]` Value Numbering + Forward Copy Propagation ---
+
+local sub_g(ci: X64Inst, o: int, n: int) -> (X64Inst, bool) {
+    op = ci.op;
+    if op == OP[#mov_rr]
+        || op == OP[#lea_mem]
+        || op == OP[#load_mem]
+        || op == OP[#movsd_load]
+        || op == EXT_OP[#movaps_load]
+        || op == OP[#cvtsi2sd]
+        || op == OP[#movq_xmm_gpr] {
+        if ci.src == o then (ci with { src = n }, true) else (ci, false)
+    } else if op == EXT_OP[#lea_sib] || op == OP[#load_sib] {
+        if (ci.src == o || ci.src2 == o) && !is_fp(n) then (
+            ci with { src = if ci.src == o then n else ci.src, src2 = if ci.src2 == o then n else ci.src2 },
+            true,
+        ) else (ci, false)
+    } else if op == OP[#store_mem] || op == OP[#cmp_rr] || op == OP[#test_rr] {
+        if ci.dst == o || ci.src == o then (
+            ci with { dst = if ci.dst == o then n else ci.dst, src = if ci.src == o then n else ci.src },
+            true,
+        ) else (ci, false)
+    } else if op == OP[#store_zero_mem]
+        || op == OP[#movsd_store]
+        || op == EXT_OP[#movaps_store]
+        || op == OP[#cmp_ri] { if ci.dst == o then (ci with { dst = n }, true) else (ci, false) } else if (op
+        >= OP[#add_rr]
+        && op <= OP[#xor_rr]
+        || op == OP[#cmovcc])
+        && ci.src == o
+        && ci.dst != o { (ci with { src = n }, true) } else { (ci, false) }
+}
+
+local sub_x(ci: X64Inst, o: int, n: int) -> (X64Inst, bool) {
+    op = ci.op;
+    if op >= OP[#addsd] && op <= OP[#ucomisd] || op == OP[#movsd_rr] || op == OP[#xorpd] {
+        (ci with { dst = if ci.dst == o then n else ci.dst, src = if ci.src == o then n else ci.src }, true)
+    } else if op == OP[#movsd_load]
+        || op == OP[#cvtsi2sd]
+        || op == OP[#movq_xmm_gpr]
+        || op == OP[#movsd_rip] { (ci with { dst = if ci.dst == o then n else ci.dst }, true) } else if op
+        == OP[#movsd_store]
+        || op == OP[#cvttsd2si]
+        || op == OP[#movq_gpr_xmm] { (ci with { src = if ci.src == o then n else ci.src }, true) } else {
+        (ci, false)
+    }
+}
+
+local inv_cp(cp: [int], ba: int, wm: int) -> [int] = loop r {
+    initial .a = cp;
+    while r < 16;
+    s = gi(a, ba + r, -1);
+    if bitAnd(wm, rb(r)) != 0 || s >= 0 && bitAnd(wm, rb(s)) != 0 {
+        a' = si(a, ba + r, -1);
+    };
+}.a;
+
+local clr_vns(vns: [int], ba: int, m: int, nv: int) -> ([int], int) {
+    r = loop i {
+        initial .a = vns;
+        initial .c = nv;
+        while i < 16;
+        if bitAnd(m, rb(i)) != 0 {
+            (a', c') = (si(a, ba + i, c), c + 1);
+        };
+    };
+    (r.a, r.c)
+}
+
+local prop_inst(ci: X64Inst, cp: [int], hr: bool, cs: int) -> (X64Inst, int) {
+    (rg, _, _, _, fl) = x64_v7_rw_info(ci, hr, cs);
+    fc = loop r {
+        initial .x = ci;
+        initial .dc = 0;
+        while r < 16;
+        s = gi(cp, r, -1);
+        if !hr && bitAnd(fl, 4) == 0 && s >= 0 && bitAnd(rg, rb(r)) != 0 {
+            (nx, ok) = sub_g(x, r, s);
+            if ok {
+                (x', dc') = (nx, dc + 1);
+            };
+        };
+    };
+    ci1 = fc.x;
+    ixs = !hr
+        && bitAnd(fl, 4) == 0
+        && (ci1.op >= OP[#addsd] && ci1.op <= OP[#ucomisd]
+            || ci1.op == OP[#movsd_rr]
+            || ci1.op == OP[#movsd_store]);
+    xsr = if ixs then gi(cp, 16 + ci1.src, -1) else -1;
+    if xsr >= 0 then (ci1 with { src = xsr }, fc.dc + 1) else (ci1, fc.dc)
+}
+
+local vn_step_load(ci: X64Inst, vns: [int], cp: [int], sm: Map(int, int), nv: int) -> (
+    X64Inst,
+    int,
+    [int],
+    [int],
+    Map(int, int),
+    int,
+) {
+    ix = if ci.op == OP[#movsd_load] then 1 else 0;
+    ba = ix * 16;
+    tok = sm[ci.disp] else #notFound -> @sentinel -1;
+    cp1 = inv_cp(cp, ba, rb(ci.dst));
+    if tok >= 0 && bitAnd(tok, 1) == ix {
+        sv = tok div 2;
+        if gi(vns, ba + ci.dst, -2) == sv { (ci, -1, vns, cp, sm, nv) } else {
+            rr = loop r {
+                initial .h = -1;
+                while r < 16 && h < 0;
+                if (ba != 0 || !is_fp(r)) && gi(vns, ba + r, -1) == sv {
+                    h' = r;
+                };
+            }.h;
+            if rr >= 0 {
+                rt = if gi(cp1, ba + rr, -1) >= 0 then gi(cp1, ba + rr, -1) else rr;
+                ni = inst_rr(if ix == 1 then OP[#movsd_rr] else OP[#mov_rr], ci.dst, rr);
+                (
+                    ni,
+                    1,
+                    si(vns, ba + ci.dst, sv),
+                    if ci.dst != rt then si(cp1, ba + ci.dst, rt) else cp1,
+                    sm,
+                    nv,
+                )
+            } else { (ci, 0, si(vns, ba + ci.dst, sv), cp1, sm, nv) }
+        }
+    } else { (ci, 0, si(vns, ba + ci.dst, nv), cp1, sm.set(ci.disp, nv * 2 + ix), nv + 1) }
+}
+
+local vn_step_other(
+    ci: X64Inst,
+    hr: bool,
+    cs: int,
+    mok: bool,
+    vns: [int],
+    cp: [int],
+    sm: Map(int, int),
+    nv: int,
+) -> ([int], [int], Map(int, int), int) {
+    op = ci.op;
+    (_, wg, _, wx, fl) = x64_v7_rw_info(ci, hr, cs);
+    if bitAnd(fl, 4) != 0 { (for r in 0..<32 { nv + r }, fill_ints(32, -1), Map(), nv + 32) } else {
+        (v1, n1) = clr_vns(vns, 0, wg, nv);
+        (v2, n2) = clr_vns(v1, 16, wx, n1);
+        sm1 = if mok && op == OP[#store_zero_mem] && ci.dst == REG[#rbp] && ci.disp < 0 then sm.set(
+            ci.disp,
+            -1,
+        ) else if mok && op == EXT_OP[#movaps_store] && ci.dst == REG[#rbp] && ci.disp < 0 then sm
+            .set(ci.disp, -1)
+            .set(ci.disp + 8, -1) else sm;
+        (v2, inv_cp(inv_cp(cp, 0, wg), 16, wx), sm1, n2)
+    }
+}
+
+/// Runs unified intra-block `[rbp - off]` value numbering and forward GPR/XMM copy propagation over [cx].
+x64_v7_vn_and_prop(cx: V7Ctx) -> (V7Ctx, int) {
+    mok = !cx.esc && cx.hf;
+    res = loop b {
+        initial .c = cx;
+        initial .chg = 0;
+        while b < cx.cfg.nb;
+        bk = loop {
+            initial k = gi(cx.cfg.b_st, b, 0);
+            initial .vns = for r in 0..<32 { r };
+            initial .cp = fill_ints(32, -1);
+            initial .sm: Map(int, int) = Map();
+            initial .nv = 32;
+            initial .ca = c.ins;
+            initial .kp = c.keep;
+            initial .cc = chg;
+            while k < gi(cx.cfg.b_en, b, 0);
+            if gi(kp, k, 0) != 0 {
+                (hr, cs) = (gi(cx.has_r, k, 0) != 0, gi(cx.csym, k, 0));
+                (ci, dd) = prop_inst(ca[k], cp, hr, cs);
+                op = ci.op;
+                if !hr && (op == OP[#mov_rr] && !is_fp(ci.dst) && !is_fp(ci.src) || op == OP[#movsd_rr]) {
+                    ba = if op == OP[#movsd_rr] then 16 else 0;
+                    vs = gi(vns, ba + ci.src, -1);
+                    if ci.dst == ci.src || gi(vns, ba + ci.dst, -2) == vs {
+                        (kp', cc') = (si(kp, k, 0), cc + 1);
+                    } else {
+                        cp1 = inv_cp(cp, ba, rb(ci.dst));
+                        rt = if gi(cp1, ba + ci.src, -1) >= 0 then gi(cp1, ba + ci.src, -1) else ci.src;
+                        (ca', vns') = (if dd > 0 then set_i(ca, k, ci) else ca, si(vns, ba + ci.dst, vs));
+                        (cp', cc') = (
+                            if ci.dst != rt then si(cp1, ba + ci.dst, rt) else cp1,
+                            cc + (if dd > 0 then 1 else 0),
+                        );
+                    };
+                } else if mok
+                    && !hr
+                    && (op == OP[#store_mem] && !is_fp(ci.src) || op == OP[#movsd_store])
+                    && ci.dst == REG[#rbp]
+                    && ci.disp < 0 {
+                    ix = if op == OP[#movsd_store] then 1 else 0;
+                    tok = gi(vns, ix * 16 + ci.src, -1) * 2 + ix;
+                    if (sm[ci.disp] else #notFound -> @sentinel -2) == tok && tok >= 0 {
+                        (kp', cc') = (si(kp, k, 0), cc + 1);
+                    } else {
+                        (ca', sm', cc') = (
+                            if dd > 0 then set_i(ca, k, ci) else ca,
+                            sm.set(ci.disp, tok),
+                            cc + (if dd > 0 then 1 else 0),
+                        );
+                    };
+                } else if mok
+                    && !hr
+                    && (op == OP[#load_mem] && !is_fp(ci.dst) || op == OP[#movsd_load])
+                    && ci.src == REG[#rbp]
+                    && ci.disp < 0 {
+                    (ni, st, vn1, cp1, sm1, nv1) = vn_step_load(ci, vns, cp, sm, nv);
+                    (vns', cp', sm', nv') = (vn1, cp1, sm1, nv1);
+                    if st < 0 {
+                        (kp', cc') = (si(kp, k, 0), cc + 1);
+                    } else if st > 0 {
+                        (ca', cc') = (set_i(ca, k, ni), cc + 1);
+                    };
+                } else {
+                    (ca', cc') = (if dd > 0 then set_i(ca, k, ci) else ca, cc + (if dd > 0 then 1 else 0));
+                    (vns', cp', sm', nv') = vn_step_other(ci, hr, cs, mok, vns, cp, sm, nv);
+                };
+            };
+            k' = k + 1;
+        };
+        (c', chg') = (c with { ins = bk.ca, keep = bk.kp }, bk.cc);
+    };
+    (res.c, res.chg)
+}
+
+// --- 2. GPR Retargeting & XMM Accumulator Coalescing ---
+
+local try_gpr_rt(cx: V7Ctx, ca: [X64Inst], kp: [int], st: int, k: int, dst: int, tmp: int) -> (
+    [X64Inst],
+    [int],
+    bool,
+) {
+    sc = loop {
+        initial p = k - 1;
+        initial .h = -1;
+        initial .ok = true;
+        while p >= st && p >= k - 16 && h < 0 && ok;
+        if gi(kp, p, 0) != 0 {
+            if gi(cx.has_r, p, 0) != 0 {
+                ok' = false;
+            } else {
+                cp = ca[p];
+                (rg, wg, _, _, fl) = x64_v7_rw_info(cp, false, gi(cx.csym, p, 0));
+                if bitAnd(fl, 4) != 0 || cp.op == OP[#call_rel32] || cp.op == OP[#call_reg] {
+                    ok' = false;
+                } else if cp.dst == tmp
+                    && (cp.op == OP[#lea_mem]
+                        || cp.op == EXT_OP[#lea_sib]
+                        || cp.op == OP[#load_mem]
+                        || cp.op == OP[#load_sib]
+                        || cp.op == OP[#mov_ri32]
+                        || cp.op == OP[#movabs]) {
+                    h' = p;
+                } else if bitAnd(bitOr(rg, wg), bitOr(rb(dst), rb(tmp))) != 0 {
+                    ok' = false;
+                };
+            };
+        };
+        p' = p - 1;
+    };
+    if sc.h >= 0 && sc.ok then (set_i(ca, sc.h, ca[sc.h] with { dst = dst }), si(kp, k, 0), true) else (
+        ca,
+        kp,
+        false,
+    )
+}
+
+local try_xmm_coal(cx: V7Ctx, ca: [X64Inst], kp: [int], st: int, k: int, acc: int, tmp: int) -> (
+    [X64Inst],
+    [int],
+    bool,
+) {
+    sc = loop {
+        initial p = k - 1;
+        initial .f = -1;
+        initial .kd = 0;
+        initial .ok = true;
+        while p >= st && p >= k - 48 && f < 0 && ok;
+        if gi(kp, p, 0) != 0 {
+            if gi(cx.has_r, p, 0) != 0 {
+                ok' = false;
+            } else {
+                cp = ca[p];
+                (_, _, rx, wx, fl) = x64_v7_rw_info(cp, false, gi(cx.csym, p, 0));
+                if bitAnd(fl, 4) != 0 || cp.op == OP[#call_rel32] || cp.op == OP[#call_reg] {
+                    ok' = false;
+                } else if (cp.op == OP[#addsd] || cp.op == OP[#mulsd]) && cp.dst == tmp && cp.src == acc {
+                    (f', kd') = (p, 2);
+                } else if bitAnd(bitOr(rx, wx), rb(acc)) != 0 {
+                    ok' = false;
+                } else if cp.dst == tmp
+                    && (cp.op == OP[#movsd_rr]
+                        || cp.op == OP[#movsd_load]
+                        || cp.op == OP[#sqrtsd]
+                        || cp.op == OP[#cvtsi2sd]
+                        || cp.op == OP[#movq_xmm_gpr]
+                        || cp.op == OP[#xorpd] && cp.src == tmp) {
+                    (f', kd') = (p, 1);
+                } else if bitAnd(bitOr(rx, wx), rb(tmp)) != 0 {
+                    (_, sok) = sub_x(cp, tmp, acc);
+                    if !sok {
+                        ok' = false;
+                    };
+                };
+            };
+        };
+        p' = p - 1;
+    };
+    if sc.f < 0 || !sc.ok { (ca, kp, false) } else {
+        rw2 = loop {
+            initial p = sc.f;
+            initial .a = ca;
+            while p < k;
+            if gi(kp, p, 0) != 0 {
+                cp = a[p];
+                (nc, _) = sub_x(cp, tmp, acc);
+                a' = if p == sc.f && sc.kd == 2 then set_i(a, p, cp with { dst = acc, src = tmp }) else set_i(
+                    a,
+                    p,
+                    nc,
+                );
+            };
+            p' = p + 1;
+        }.a;
+        (rw2, si(kp, k, 0), true)
+    }
+}
+
+/// Retargets dead-temp GPR moves and coalesces dead-temp XMM accumulator chains across [cx].
+x64_v7_retarget_xmm(cx: V7Ctx, lv: MachLive) -> (V7Ctx, int) {
+    res = loop b {
+        initial .c = cx;
+        initial .chg = 0;
+        while b < cx.cfg.nb;
+        (st, en) = (gi(cx.cfg.b_st, b, 0), gi(cx.cfg.b_en, b, 0));
+        (ag, ax, _) = x64_v7_blk_la(c, lv, b);
+        bk = loop {
+            initial k = st;
+            initial .ca = c.ins;
+            initial .kp = c.keep;
+            initial .cc = chg;
+            while k < en;
+            if gi(kp, k, 0) != 0 && gi(cx.has_r, k, 0) == 0 {
+                ci = ca[k];
+                if ci.op == OP[#mov_rr]
+                    && !is_fp(ci.dst)
+                    && !is_fp(ci.src)
+                    && ci.dst != ci.src
+                    && bitAnd(gi(ag, k - st, 65535), rb(ci.src)) == 0 {
+                    (na, nk, ok) = try_gpr_rt(c, ca, kp, st, k, ci.dst, ci.src);
+                    if ok {
+                        (ca', kp', cc') = (na, nk, cc + 1);
+                    };
+                } else if ci.op == OP[#movsd_rr]
+                    && ci.dst != ci.src
+                    && bitAnd(gi(ax, k - st, 65535), rb(ci.src)) == 0 {
+                    (na, nk, ok) = try_xmm_coal(c, ca, kp, st, k, ci.dst, ci.src);
+                    if ok {
+                        (ca', kp', cc') = (na, nk, cc + 1);
+                    };
+                };
+            };
+            k' = k + 1;
+        };
+        (c', chg') = (c with { ins = bk.ca, keep = bk.kp }, bk.cc);
+    };
+    (res.c, res.chg)
+}

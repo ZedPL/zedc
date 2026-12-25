@@ -1,0 +1,468 @@
+//! Wave O7 PMU-driven standalone Low-ZIR optimization pass (`PortCaps = []`): 64-bit bitset membership
+//! collapse (`k >= 3`, span `<= 63`), unsigned single-compare range-check collapse, balanced `O(log N)`
+//! binary-search switch trees (`>= 4` arms), and algebraic producer-consumer loop deforestation. Skips
+//! `@cryptosafe` verbatim and fails closed via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import if_convert.{x64_count_val_uses};
+import inst.{CC};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import lower_bigint.{BI_RELOC};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like};
+import stage1_driver.ir_opt_v7_deforest.{v7_find_and_deforest};
+import stage1_driver.ir_opt_v7_stream_switch_helpers.{
+    V7Plan,
+    V7_K,
+    v7_apply_cfg,
+    v7_bounds_safe,
+    v7_close,
+    v7_emit_m,
+    v7_emit_val_plan,
+    v7_is_c64,
+    v7_nonneg_cls,
+    v7_plan_bitset,
+    v7_preds,
+    v7_prune_val_dead,
+    v7_skip_tramp,
+};
+import x64_switch_tail_helpers.{sw_build_chain_nodes};
+
+/// Summary counters returned by [optimize_stream_switch_fn] and [optimize_stream_switch_workspace].
+struct StreamSwitchStats {
+    bitsets_collapsed: int = 0,
+    ranges_collapsed: int = 0,
+    switches_balanced: int = 0,
+    loops_deforested: int = 0,
+    fns_skipped_cryptosafe: int = 0,
+}
+
+/// Returns a zeroed [StreamSwitchStats] record.
+stream_switch_stats_zero() -> StreamSwitchStats = StreamSwitchStats();
+
+local go(f: IrFunc, i: int) -> int = gi(f.ops, i, -1);
+
+local ga0(f: IrFunc, i: int) -> int = gi(f.a0, i, -1);
+
+local ga1(f: IrFunc, i: int) -> int = gi(f.a1, i, -1);
+
+local ga2(f: IrFunc, i: int) -> int = gi(f.a2, i, -1);
+
+local gim(f: IrFunc, i: int) -> int = gi(f.imm, i, 0);
+
+local SWAP_CC = { 12 -> 15, 13 -> 14, 14 -> 13, 15 -> 12 };
+
+local INV_CC = { 4 -> 5, 5 -> 4, 12 -> 13, 13 -> 12, 14 -> 15, 15 -> 14 };
+
+local struct CmpRes { ok: bool, sc: int, cc: int, rhs: int, isc: bool, ki: int, im: int }
+
+local NO_CMP = CmpRes(ok: false, sc: -1, cc: -1, rhs: 0, isc: false, ki: -1, im: 0);
+
+// --- 1. Value-Level In-Block Bitset & Range-Check Collapse ---
+
+local cmp_info(f: IrFunc, ci: int, inv: bool) -> CmpRes {
+    if go(f, ci) != IR[#cmp] || gi(f.secret, ci, 0) != 0 {
+        return NO_CMP;
+    };
+    (u0, u1, cc0, im) = (ga0(f, ci), ga1(f, ci), ga2(f, ci), gim(f, ci));
+    cc = if inv then (INV_CC[cc0] else #notFound -> @sentinel -1) else cc0;
+    o1 = (im == 0 || im == BI_RELOC[#ir_int_checked]) && cc >= 0;
+    if !(o1 && gi(f.types, u0, -1) == TY[#i64] && gi(f.types, u1, -1) == TY[#i64]) {
+        return NO_CMP;
+    };
+    if v7_is_c64(f, u1) {
+        return CmpRes(ok: true, sc: u0, cc:, rhs: gim(f, u1), isc: true, ki: u1, im:);
+    };
+    if v7_is_c64(f, u0) {
+        sw = SWAP_CC[cc] else #notFound -> @sentinel cc;
+        return CmpRes(ok: true, sc: u1, cc: sw, rhs: gim(f, u0), isc: true, ki: u0, im:);
+    };
+    CmpRes(ok: true, sc: u0, cc:, rhs: u1, isc: false, ki: -1, im:)
+}
+
+local collect_val_eqs(f: IrFunc, root: int, bop: int, wcc: int) -> (bool, int, [int], bool) {
+    st = loop step {
+        initial .stk = [root];
+        initial .sc = -1;
+        initial .ks: [int] = [];
+        initial .chk = false;
+        initial .ok = true;
+        while step < 64 && stk.len > 0 && ok;
+        (v, stk1) = (gi(stk, stk.len - 1, -1), stk.slice(0, stk.len - 1));
+        if go(f, v) == bop && gim(f, v) == 0 && gi(f.secret, v, 0) == 0 {
+            stk' = stk1.push(ga0(f, v)).push(ga1(f, v));
+        } else {
+            r = cmp_info(f, v, false);
+            bad = !r.ok || !r.isc || r.cc != wcc || sc >= 0 && sc != r.sc;
+            (stk', sc', chk', ks', ok') = if bad then (stk1, sc, chk, ks, false) else (
+                stk1,
+                r.sc,
+                chk || r.im != 0,
+                ks.push(r.rhs),
+                true,
+            );
+        };
+    };
+    (st.ok && st.stk.len == 0 && st.sc >= 0 && st.ks.len >= V7_K[#bs_min], st.sc, st.ks, st.chk)
+}
+
+local plan_range(f: IrFunc, fc: int, ex: [Utf8String], cs: (int, int), fl: (bool, bool, bool)) -> V7Plan
+    | #none {
+    (c0, c1) = cs;
+    (i0, i1, iout) = fl;
+    (a, b) = (cmp_info(f, c0, i0), cmp_info(f, c1, i1));
+    (is_lo, is_hi) = ((c: int) -> c == CC[#ge] || c == CC[#g], (c: int) -> c == CC[#le] || c == CC[#l]);
+    same = a.ok && b.ok && a.sc == b.sc;
+    (lo, hi) = if same && is_lo(a.cc) && is_hi(b.cc) then (a, b) else if same
+        && is_lo(b.cc)
+        && is_hi(a.cc) then (b, a) else (NO_CMP, NO_CMP);
+    if !lo.ok || !lo.isc {
+        return #none;
+    };
+    (chk, lo_i) = (lo.im != 0 || hi.im != 0, if lo.cc == CC[#ge] then lo.rhs else lo.rhs + 1);
+    (lo_ok, mfl) = (lo.cc == CC[#ge] || lo.rhs < 9223372036854775807, 1 + (if iout then 2 else 0));
+    if hi.isc {
+        hi_i = if hi.cc == CC[#le] then hi.rhs else hi.rhs - 1;
+        ok = lo_ok && (hi.cc == CC[#le] || hi.rhs > -9223372036854775807) && v7_bounds_safe(lo_i, hi_i, chk);
+        cc = if iout then CC[#a] else CC[#be];
+        return if ok then V7Plan(kind: 2, sc: lo.sc, bv: lo_i, hv: hi_i - lo_i, hcc: cc, fl: mfl) else #none;
+    };
+    nn = v7_nonneg_cls(f, fc, ex, hi.rhs);
+    if !(lo_ok && lo_i == 0 && nn >= (if chk then 2 else 1)) {
+        return #none;
+    };
+    ucc = if hi.cc == CC[#l] then if iout then CC[#ae] else CC[#b] else if iout then CC[#a] else CC[#be];
+    V7Plan(kind: 2, sc: lo.sc, hv: hi.rhs, hcc: ucc, fl: mfl + 4)
+}
+
+local scan_val(f: IrFunc, fc: int, ex: [Utf8String]) -> (Map(int, V7Plan), int, int) {
+    n = f.ops.len;
+    ps = loop i {
+        initial .p = fill_ints(n, 0);
+        while i < n;
+        op = go(f, i);
+        if (op == IR[#or] || op == IR[#and]) && gim(f, i) == 0 {
+            p1 = if go(f, ga0(f, i)) == op then si(p, ga0(f, i), 1) else p;
+            p' = if go(f, ga1(f, i)) == op then si(p1, ga1(f, i), 1) else p1;
+        };
+    }.p;
+    sc = loop i {
+        initial .pm: Map(int, V7Plan) = Map();
+        initial .nb = 0;
+        initial .nr = 0;
+        while i < n;
+        op = go(f, i);
+        ok = (op == IR[#or] || op == IR[#and])
+            && gim(f, i) == 0
+            && gi(f.secret, i, 0) == 0
+            && gi(ps, i, 0) == 0;
+        if ok {
+            is_or = op == IR[#or];
+            (bok, sv, ks, chk) = collect_val_eqs(f, i, op, if is_or then CC[#e] else CC[#ne]);
+            pl = if bok then v7_plan_bitset(ks, sv, chk, !is_or) else plan_range(
+                f,
+                fc,
+                ex,
+                (ga0(f, i), ga1(f, i)),
+                (is_or, is_or, is_or),
+            );
+            (pm', nb', nr') = match pl {
+                #none -> (pm, nb, nr),
+                vp -> (
+                    pm.set(i, vp),
+                    nb + (if vp.kind == 1 then 1 else 0),
+                    nr + (if vp.kind == 2 then 1 else 0),
+                ),
+            };
+        };
+    };
+    (sc.pm, sc.nb, sc.nr)
+}
+
+local opt_val_level(f: IrFunc, fc: int, ex: [Utf8String]) -> (IrFunc, int, int) {
+    (pm, nb, nr) = scan_val(f, fc, ex);
+    if nb + nr == 0 {
+        return (f, 0, 0);
+    };
+    bm = for b in 0..<f.num_blocks { b };
+    im = loop i {
+        initial .m = fill_ints(f.ops.len, 0);
+        initial .c = 0;
+        while i < f.ops.len;
+        cnt = match pm.get(i) {
+            #notFound -> 1,
+            vp -> {
+                (ctg, inv, hr) = (bitAnd(vp.fl, 1) != 0, bitAnd(vp.fl, 2) != 0, bitAnd(vp.fl, 4) != 0);
+                s0 = if vp.kind == 2 || ctg then if hr then 1 else 2 else 5 + (if inv then 2 else 0);
+                (if vp.bv != 0 then 2 else 0) + s0
+            },
+        };
+        (m', c') = (si(m, i, c + cnt - 1), c + cnt);
+    }.m;
+    fin = loop b {
+        initial .a = ir_empty_like(f);
+        while b < f.num_blocks;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), a.ops.len);
+        a2 = loop k {
+            initial .x = a;
+            while k < bl;
+            x' = match pm.get(bs + k) {
+                #notFound -> v7_emit_m(x, f, bm, im, bs + k),
+                vp -> v7_emit_val_plan(x, im, vp),
+            };
+        }.x;
+        a' = v7_close(a2, ns);
+    }.a;
+    if ir_validate(fin) is [int] then (v7_prune_val_dead(fin), nb, nr) else (f, 0, 0)
+}
+
+// --- 2. CFG-Level Bitset Collapse, Range-Check Collapse, & Balanced Switch Trees ---
+
+local struct EqArm { ok: bool, ci: int, sc: int, key: int, ki: int, et: int, nt: int, im: int }
+
+local NO_ARM = EqArm(ok: false, ci: -1, sc: -1, key: 0, ki: -1, et: -1, nt: -1, im: 0);
+
+local struct CfgCtx { fc: int, ex: [Utf8String], us: [int], pr: [int] }
+
+local struct WalkRes { rbs: [int], ks: [int], ts: [int], hoist: [int], cur: int, cim: int, dup: bool }
+
+local is_pure_blk(f: IrFunc, bs: int, bl: int, ci: int) -> bool = loop k {
+    initial .g = true;
+    while k < bl - 1 && g;
+    g' = bs + k == ci || v7_is_c64(f, bs + k);
+}.g;
+
+local match_cfg_eq(f: IrFunc, us: [int], b: int, pure: bool) -> EqArm {
+    (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+    ti = bs + bl - 1;
+    if bl < 2 || go(f, ti) != IR[#br_if] {
+        return NO_ARM;
+    };
+    (ci, tb, fb) = (ga0(f, ti), ga1(f, ti), ga2(f, ti));
+    ok0 = ci >= bs && ci < ti && gi(us, ci, 0) == 1 && tb >= 0 && fb >= 0 && tb != fb;
+    r = if ok0 && tb < f.num_blocks && fb < f.num_blocks then cmp_info(f, ci, false) else NO_CMP;
+    if !(r.ok && r.isc && (r.cc == CC[#e] || r.cc == CC[#ne]) && (!pure || is_pure_blk(f, bs, bl, ci))) {
+        return NO_ARM;
+    };
+    (et, nt) = if r.cc == CC[#e] then (tb, fb) else (fb, tb);
+    EqArm(ok: true, ci:, sc: r.sc, key: r.rhs, ki: r.ki, et:, nt:, im: r.im)
+}
+
+local collect_hoists(f: IrFunc, us: [int], cb: int, ci: int, ki: int, h0: [int]) -> [int] {
+    (bs, bl) = (gi(f.block_start, cb, 0), gi(f.block_len, cb, 0));
+    loop k {
+        initial .h = h0;
+        while k < bl - 1;
+        idx = bs + k;
+        h' = if idx != ci && gi(us, idx, 0) > (if idx == ki then 1 else 0) then h.push(idx) else h;
+    }.h
+}
+
+local walk_eq(f: IrFunc, c: CfgCtx, clm: [int], b0: int, m0: EqArm, same_eq: bool) -> WalkRes {
+    wk = loop {
+        initial .rbs = [b0];
+        initial .ks = [m0.key];
+        initial .ts = [m0.et];
+        initial .hoist: [int] = [];
+        initial .cur = m0.nt;
+        initial .cim = m0.im;
+        initial .sb = Map().set(b0, 1);
+        initial .sk = Map().set(m0.key, 1);
+        initial .dup = false;
+        initial .ok = true;
+        while ok && cur >= 0 && cur < f.num_blocks;
+        (nxt, trs) = v7_skip_tramp(f, c.pr, cur);
+        t_ok = loop j {
+            initial .o = true;
+            while j < trs.len && o;
+            t = gi(trs, j, -1);
+            o' = gi(clm, t, 0) == 0 && !sb.contains(t);
+        }.o;
+        n_ok = nxt > b0 && nxt < f.num_blocks && gi(clm, nxt, 0) == 0 && !sb.contains(nxt);
+        mi = if n_ok && t_ok && gi(c.pr, nxt, 0) == 1 then match_cfg_eq(f, c.us, nxt, true) else NO_ARM;
+        if !mi.ok || mi.sc != m0.sc || same_eq && mi.et != m0.et {
+            ok' = false;
+        } else if !same_eq && sk.contains(mi.key) {
+            (dup', ok') = (true, false);
+        } else {
+            r1 = loop j {
+                initial .r = rbs;
+                initial .s = sb;
+                while j < trs.len;
+                t = gi(trs, j, 0);
+                (r', s') = (r.push(t), s.set(t, 1));
+            };
+            (rbs', sb', ks', ts') = (r1.r.push(nxt), r1.s.set(nxt, 1), ks.push(mi.key), ts.push(mi.et));
+            sk*.set(mi.key, 1);
+            hoist' = collect_hoists(f, c.us, nxt, mi.ci, mi.ki, hoist);
+            (cim', cur') = (if cim != 0 || mi.im != 0 then BI_RELOC[#ir_int_checked] else 0, mi.nt);
+        };
+    };
+    WalkRes(rbs: wk.rbs, ks: wk.ks, ts: wk.ts, hoist: wk.hoist, cur: wk.cur, cim: wk.cim, dup: wk.dup)
+}
+
+local try_range_m(f: IrFunc, c: CfgCtx, clm: [int], args: (int, int, int, int), inv: bool) -> (V7Plan, [int])
+    | #none {
+    (b0, ci0, nr, sh) = args;
+    (b1, trs) = v7_skip_tramp(f, c.pr, nr);
+    t_ok = loop j {
+        initial .o = true;
+        while j < trs.len && o;
+        o' = gi(clm, gi(trs, j, -1), 0) == 0;
+    }.o;
+    if !(b1 > b0 && b1 < f.num_blocks && gi(clm, b1, 0) == 0 && gi(c.pr, b1, 0) == 1 && t_ok) {
+        return #none;
+    };
+    (bs1, bl1) = (gi(f.block_start, b1, 0), gi(f.block_len, b1, 0));
+    ti1 = bs1 + bl1 - 1;
+    if bl1 < 2 || go(f, ti1) != IR[#br_if] {
+        return #none;
+    };
+    (ci1, t1, f1) = (ga0(f, ti1), ga1(f, ti1), ga2(f, ti1));
+    p1 = ci1 >= bs1 && ci1 < ti1 && gi(c.us, ci1, 0) == 1 && is_pure_blk(f, bs1, bl1, ci1);
+    (sok, inv1, ot) = if !p1 then (false, false, -1) else if f1 == sh then (true, false, t1) else if t1
+        == sh then (true, true, f1) else (false, false, -1);
+    if !sok || ot < 0 || ot >= f.num_blocks || ot == sh {
+        return #none;
+    };
+    match plan_range(f, c.fc, c.ex, (ci0, ci1), (inv, inv1, false)) {
+        #none -> #none,
+        vp -> (
+            vp with { dcmp = ci0, et = ot, nt = sh, hoist = collect_hoists(f, c.us, b1, ci1, -1, []) },
+            trs.push(b1),
+        ),
+    }
+}
+
+local sort_cases(keys: [int], tgts: [int]) -> ([int], [int]) {
+    st = loop i {
+        initial .ak = keys;
+        initial .at = tgts;
+        while i < ak.len;
+        inn = loop j {
+            initial .k = ak;
+            initial .t = at;
+            while j + 1 < k.len - i;
+            (ka, kb, ta, tb) = (gi(k, j, 0), gi(k, j + 1, 0), gi(t, j, 0), gi(t, j + 1, 0));
+            (k', t') = if ka > kb then (si(si(k, j, kb), j + 1, ka), si(si(t, j, tb), j + 1, ta)) else (k, t);
+        };
+        (ak', at') = (inn.k, inn.t);
+    };
+    (st.ak, st.at)
+}
+
+local try_eq_plan(f: IrFunc, c: CfgCtx, clm: [int], b: int, m0: EqArm) -> (V7Plan, [int]) | #none {
+    bw = walk_eq(f, c, clm, b, m0, true);
+    if bw.ks.len >= V7_K[#bs_min] && bw.cur != m0.et {
+        match v7_plan_bitset(bw.ks, m0.sc, bw.cim != 0, false) {
+            #none -> {},
+            vp -> {
+                p = vp with { dcmp = m0.ci, et = m0.et, nt = bw.cur, hoist = bw.hoist };
+                return (p, bw.rbs.slice(1, bw.rbs.len));
+            },
+        };
+    };
+    sw = walk_eq(f, c, clm, b, m0, false);
+    if sw.dup || sw.ks.len < V7_K[#sw_min] {
+        return #none;
+    };
+    (sks, sts) = sort_cases(sw.ks, sw.ts);
+    ecim = if sw.cim != 0 && v7_bounds_safe(gi(sks, 0, 0), gi(sks, sks.len - 1, 0), true) then 0 else sw.cim;
+    (nodes, dsub, dlo) = sw_build_chain_nodes(sks, sts, sw.cur, ecim, true);
+    bv = if dsub then dlo else 0;
+    pl = V7Plan(kind: 3, sc: m0.sc, dcmp: m0.ci, bv:, nt: sw.cur, cim: ecim, hoist: sw.hoist, nodes:);
+    (pl, sw.rbs.slice(1, sw.rbs.len))
+}
+
+local detect_cfg_plans(f: IrFunc, fc: int, ex: [Utf8String]) -> ([V7Plan], [int], [int], [int]) {
+    (nb, c) = (f.num_blocks, CfgCtx(fc:, ex:, us: x64_count_val_uses(f), pr: v7_preds(f)));
+    res = loop b {
+        initial .plans: [V7Plan] = [];
+        initial .hmap = fill_ints(nb, -1);
+        initial .rem = fill_ints(nb, 0);
+        initial .clm = fill_ints(nb, 0);
+        initial .cnts = [0, 0, 0];
+        while b < nb;
+        if gi(clm, b, 0) == 0 {
+            m0 = match_cfg_eq(f, c.us, b, false);
+            picked = if m0.ok { try_eq_plan(f, c, clm, b, m0) } else {
+                (bs0, bl0) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+                ti0 = bs0 + bl0 - 1;
+                br0 = bl0 >= 2 && go(f, ti0) == IR[#br_if];
+                (ci0, t0, f0) = if br0 then (ga0(f, ti0), ga1(f, ti0), ga2(f, ti0)) else (-1, -1, -1);
+                if ci0 < bs0 || ci0 >= ti0 || gi(c.us, ci0, 0) != 1 || t0 == f0 { #none } else {
+                    match try_range_m(f, c, clm, (b, ci0, t0, f0), false) {
+                        #none -> try_range_m(f, c, clm, (b, ci0, f0, t0), true),
+                        hit -> hit,
+                    }
+                }
+            };
+            match picked {
+                #none -> {},
+                (pl, rbs) -> {
+                    (hmap', plans') = (si(hmap, b, plans.len), plans.push(pl));
+                    mk = loop k {
+                        initial .cl = si(clm, b, 1);
+                        initial .rm = rem;
+                        while k < rbs.len;
+                        (cl', rm') = (si(cl, gi(rbs, k, 0), 1), si(rm, gi(rbs, k, 0), 1));
+                    };
+                    (clm', rem', cnts') = (mk.cl, mk.rm, si(cnts, pl.kind - 1, gi(cnts, pl.kind - 1, 0) + 1));
+                },
+            };
+        };
+    };
+    (res.plans, res.hmap, res.rem, res.cnts)
+}
+
+// --- 3. Public Function & Workspace Entrypoints ---
+
+/// Runs bitset collapse, unsigned range collapse, balanced switch trees, and loop deforestation on [irf].
+optimize_stream_switch_fn(irf: IrFunc, fn_cnt: int, ext_names: [Utf8String]) -> (IrFunc, StreamSwitchStats) {
+    if irf.cryptosafe {
+        return (irf, StreamSwitchStats(fns_skipped_cryptosafe: 1));
+    };
+    if irf.ops.len == 0 || irf.num_blocks <= 0 {
+        return (irf, stream_switch_stats_zero());
+    };
+    (f1, vbs, vrg) = opt_val_level(irf, fn_cnt, ext_names);
+    (plans, hmap, rem, cnts) = detect_cfg_plans(f1, fn_cnt, ext_names);
+    (f2, obs, org, osw) = if plans.len == 0 { (f1, 0, 0, 0) } else {
+        match v7_apply_cfg(f1, plans, hmap, rem) {
+            #invalidIr -> (f1, 0, 0, 0),
+            opt -> (opt, gi(cnts, 0, 0), gi(cnts, 1, 0), gi(cnts, 2, 0)),
+        }
+    };
+    (f3, df) = v7_find_and_deforest(f2, fn_cnt, ext_names);
+    s = StreamSwitchStats(
+        bitsets_collapsed: vbs + obs,
+        ranges_collapsed: vrg + org,
+        switches_balanced: osw,
+        loops_deforested: df,
+    );
+    (f3, s)
+}
+
+/// Runs [optimize_stream_switch_fn] across every `IrFunc` in [irs], aggregating [StreamSwitchStats].
+optimize_stream_switch_workspace(irs: [IrFunc], fn_cnt: int, ext_names: [Utf8String]) -> (
+    [IrFunc],
+    StreamSwitchStats,
+) {
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .t = stream_switch_stats_zero();
+        while i < irs.len;
+        (of, s) = optimize_stream_switch_fn(irs[i], fn_cnt, ext_names);
+        out*.push(of);
+        t' = StreamSwitchStats(
+            bitsets_collapsed: t.bitsets_collapsed + s.bitsets_collapsed,
+            ranges_collapsed: t.ranges_collapsed + s.ranges_collapsed,
+            switches_balanced: t.switches_balanced + s.switches_balanced,
+            loops_deforested: t.loops_deforested + s.loops_deforested,
+            fns_skipped_cryptosafe: t.fns_skipped_cryptosafe + s.fns_skipped_cryptosafe,
+        );
+    };
+    (res.out, res.t)
+}

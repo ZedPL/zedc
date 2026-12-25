@@ -1,0 +1,461 @@
+//! Round-3 PMU-driven helpers for `x64_fast_lower.zed` and `copy_coalesce.zed` (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, fits_i32, gi, si};
+import inst.{CC, OP, REG, inst_ri};
+import ir.{IR, IrFunc, RegAllocPlan, TY, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_dom_dominates};
+import isa_tiers.{FEAT};
+import liveness.{LiveInfo};
+import lower_bigint.{BI_RELOC, is_checked_int_op};
+import par_copy.{emit1, load_gpr, store_gpr};
+import superopt_peephole_core.{X64SuperoptAna};
+import x64_enc_consts.{WIDTH};
+
+local V3K2 = { #fold_lim -> 1000000000, #cse_win -> 48 };
+
+local V3_CC_SWAP2 = {
+    2 <-> 7,
+    3 <-> 6,
+    4 <-> 4,
+    5 <-> 5,
+    6 <-> 3,
+    7 <-> 2,
+    12 <-> 15,
+    13 <-> 14,
+    14 <-> 13,
+    15 <-> 12,
+};
+
+local v2_op(f: IrFunc, v: int) -> int = if v >= 0 then gi(f.ops, v, -1) else -1;
+
+local v2_a0(f: IrFunc, v: int) -> int = if v >= 0 then gi(f.a0, v, -1) else -1;
+
+local v2_a1(f: IrFunc, v: int) -> int = if v >= 0 then gi(f.a1, v, -1) else -1;
+
+local v2_a2(f: IrFunc, v: int) -> int = if v >= 0 then gi(f.a2, v, -1) else -1;
+
+local v2_im(f: IrFunc, v: int) -> int = if v >= 0 then gi(f.imm, v, 0) else 0;
+
+local v2_c64(f: IrFunc, v: int, val: int) -> bool = v2_op(f, v) == IR[#const_i64] && v2_im(f, v) == val;
+
+local v2_is_mul_c(c: int) -> bool = c == 0 || c == 1 || c == -1 || c > 1 && bitAnd(c, c - 1) == 0;
+
+local v2_swap_cc(cc: int) -> int = V3_CC_SWAP2[cc] else #notFound -> @sentinel -1;
+
+local v2_clr(a: [int], v: int) -> [int] = if v >= 0 && v < a.len then si(a, v, 0) else a;
+
+// --- 1. Multi-Use Foldable `const_i64` Skip & Bool-Cmp Helpers (`x64_fast_lower.zed`) ---
+
+/// Returns `true` iff `const_i64` [c] used in unchecked instruction [i] is folded as an immediate without
+/// ever reading [c]'s physical register or spill slot.
+local v3_use_folds_const(f: IrFunc, i: int, c: int, no_bmi: bool) -> bool {
+    (op, u0, u1, u2) = (v2_op(f, i), v2_a0(f, i), v2_a1(f, i), v2_a2(f, i));
+    val = v2_im(f, c);
+    chk = v2_im(f, i) == BI_RELOC[#ir_int_checked] && is_checked_int_op(op);
+    if chk || u0 == c && u1 == c || ir_uses_a2(op) && u2 == c { false } else {
+        oth = if u0 == c then u1 else u0;
+        oth_c = oth >= 0 && v2_op(f, oth) == IR[#const_i64];
+        if op == IR[#store_i64] { u1 == c && val == 0 } else if oth_c { false } else if op == IR[#cmp] {
+            u1 == c || u0 == c && v2_swap_cc(u2) >= 0
+        } else if op == IR[#add] { true } else if op == IR[#sub] { u1 == c || u0 == c && val == 0 } else if op
+            == IR[#or] { val == 0 } else if op == IR[#mul] { v2_is_mul_c(val) } else if op == IR[#sar]
+            || op == IR[#shr]
+            || op == IR[#shl] && (no_bmi || !(u0 >= 0 && v2_c64(f, u0, 1))) {
+            u1 == c && val >= 0 && val <= WIDTH[#shift_mask_64]
+        } else { false }
+    }
+}
+
+/// Marks `skip_inst[c] = 1` for multi-use `fits_i32` `const_i64` vregs whose EVERY use folds inline.
+v3_mark_multiuse_const_skips(
+    fn: IrFunc,
+    vblk: [int],
+    skip_blk: [int],
+    skip_in: [int],
+    stl_fwd: [int],
+) -> [int] = if fn.cryptosafe || fn.ops.len == 0 { skip_in } else {
+    n = fn.ops.len;
+    no_bmi = bitAnd(fn.host_features, bitOr(FEAT[#bmi1], FEAT[#bmi2])) == 0;
+    c0 = for i in 0..<n {
+        if gi(skip_in, i, 0) == 0
+            && gi(skip_blk, gi(vblk, i, 0), 0) == 0
+            && v2_op(fn, i) == IR[#const_i64]
+            && fits_i32(v2_im(fn, i)) then 1 else 0
+    };
+    c1 = loop k {
+        initial .a = c0;
+        while k < fn.call_args.len;
+        a' = v2_clr(a, gi(fn.call_args, k, -1));
+    }.a;
+    c2 = loop k {
+        initial .a = c1;
+        while k < fn.phi_srcs.len;
+        a' = v2_clr(a, gi(fn.phi_srcs, k, -1));
+    }.a;
+    c3 = loop k {
+        initial .a = c2;
+        while k < stl_fwd.len;
+        a' = v2_clr(a, gi(stl_fwd, k, -1));
+    }.a;
+    c4 = loop i {
+        initial .a = c3;
+        while i < n;
+        (op, u0, u1, u2) = (v2_op(fn, i), v2_a0(fn, i), v2_a1(fn, i), v2_a2(fn, i));
+        in_sk = gi(skip_blk, gi(vblk, i, 0), 0) != 0;
+        if in_sk {
+            a1 = if ir_uses_a0(op) then v2_clr(a, u0) else a;
+            a2 = if ir_uses_a1(op) then v2_clr(a1, u1) else a1;
+            a' = if ir_uses_a2(op) then v2_clr(a2, u2) else a2;
+        } else if gi(skip_in, i, 0) == 0 {
+            a1 = if ir_uses_a0(op) && gi(a, u0, 0) != 0 && !v3_use_folds_const(fn, i, u0, no_bmi) then si(
+                a,
+                u0,
+                0,
+            ) else a;
+            a2 = if ir_uses_a1(op) && gi(a1, u1, 0) != 0 && !v3_use_folds_const(fn, i, u1, no_bmi) then si(
+                a1,
+                u1,
+                0,
+            ) else a1;
+            a' = if ir_uses_a2(op) && gi(a2, u2, 0) != 0 then si(a2, u2, 0) else a2;
+        };
+    }.a;
+    loop i {
+        initial .sk = skip_in;
+        while i < n;
+        sk' = if gi(c4, i, 0) != 0 then si(sk, i, 1) else sk;
+    }.sk
+};
+
+local is_bool_v(f: IrFunc, v: int) -> bool = v >= 0
+    && (gi(f.ops, v, -1) == IR[#cmp] || gi(f.ops, v, -1) == IR[#fcmp]);
+
+/// Collapses non-`@cryptosafe` `cmp(bool_val, 0|1, cc)` into `mov` (identity) or `xor 1` (negation).
+v3_try_bool_cmp(
+    b: [int],
+    f: IrFunc,
+    ra: RegAllocPlan,
+    a: X64SuperoptAna,
+    i: int,
+    u0: int,
+    u1: int,
+    cc: int,
+) -> [int] | #noMatch {
+    (c0, c1, sw) = (gi(a.const_ok, u0, 0) != 0, gi(a.const_ok, u1, 0) != 0, v2_swap_cc(cc));
+    (xv, ecc, cv) = if !f.cryptosafe && c1 && is_bool_v(f, u0) {
+        (u0, cc, gi(a.const_val, u1, 0))
+    } else if !f.cryptosafe && c0 && sw >= 0 && is_bool_v(f, u1) { (u1, sw, gi(a.const_val, u0, 0)) } else {
+        (-1, -1, -1)
+    };
+    m = if xv < 0 { 0 } else if cv == 0 {
+        if ecc == CC[#ne] || ecc == CC[#g] || ecc == CC[#a] { 1 } else if ecc == CC[#e]
+            || ecc == CC[#le]
+            || ecc == CC[#be] { 2 } else { 0 }
+    } else if cv == 1 {
+        if ecc == CC[#e] || ecc == CC[#ge] || ecc == CC[#ae] { 1 } else if ecc == CC[#ne]
+            || ecc == CC[#l]
+            || ecc == CC[#b] { 2 } else { 0 }
+    } else { 0 };
+    if m == 0 { #noMatch } else {
+        (rd, rx) = (gi(ra.vreg_reg, i, -1), gi(ra.vreg_reg, xv, -1));
+        if m == 1 {
+            if rd >= 0 { load_gpr(b, ra, xv, rd) } else if rx >= 0 { store_gpr(b, ra, i, rx) } else {
+                store_gpr(load_gpr(b, ra, xv, 0), ra, i, 0)
+            }
+        } else {
+            d = if rd >= 0 then rd else REG[#rax];
+            b1 = emit1(load_gpr(b, ra, xv, d), inst_ri(OP[#xor_ri], d, 1));
+            if rd >= 0 then b1 else store_gpr(b1, ra, i, 0)
+        }
+    }
+}
+
+// --- 2. Pure IR Constant-Folding, Algebraic Identities, & Call-Free Intra-Block CSE (`copy_coalesce`) ---
+
+local v2_is_comm(op: int) -> bool = op == IR[#add]
+    || op == IR[#mul]
+    || op == IR[#and]
+    || op == IR[#or]
+    || op == IR[#xor]
+    || op == IR[#fadd]
+    || op == IR[#fmul];
+
+local v2_is_cse_op(op: int) -> bool = op >= IR[#add] && op <= IR[#mul]
+    || op >= IR[#and] && op <= IR[#cmp]
+    || op >= IR[#fadd] && op <= IR[#f2i]
+    || op == IR[#f64_to_bits]
+    || op == IR[#f64_from_bits];
+
+local v2_eval_cmp(cc: int, x: int, y: int) -> int = if cc == CC[#e] { if x == y then 1 else 0 } else if cc
+    == CC[#ne] { if x != y then 1 else 0 } else if cc == CC[#l] { if x < y then 1 else 0 } else if cc
+    == CC[#ge] { if x >= y then 1 else 0 } else if cc == CC[#le] { if x <= y then 1 else 0 } else if cc
+    == CC[#g] { if x > y then 1 else 0 } else { -1 };
+
+/// Evaluates an unchecked constant-foldable integer instruction, returning `(ok, folded_val)`.
+local v3_try_const_fold(f: IrFunc, i: int) -> (bool, int) {
+    (op, u0, u1, u2) = (v2_op(f, i), v2_a0(f, i), v2_a1(f, i), v2_a2(f, i));
+    if v2_im(f, i) != 0 || gi(f.types, i, -1) != TY[#i64] { (false, 0) } else if op == IR[#neg]
+        && v2_op(f, u0) == IR[#const_i64] {
+        v = v2_im(f, u0);
+        if v > -V3K2[#fold_lim] && v < V3K2[#fold_lim] then (true, 0 - v) else (false, 0)
+    } else if (op == IR[#sub] || op == IR[#xor]) && u0 == u1 { (true, 0) } else if op == IR[#cmp]
+        && u0 == u1 {
+        t = u2 == CC[#e] || u2 == CC[#le] || u2 == CC[#ge] || u2 == CC[#ae] || u2 == CC[#be];
+        f_ = u2 == CC[#ne] || u2 == CC[#l] || u2 == CC[#g] || u2 == CC[#b] || u2 == CC[#a];
+        (t || f_, if t then 1 else 0)
+    } else if (op == IR[#and] || op == IR[#mul]) && (v2_c64(f, u0, 0) || v2_c64(f, u1, 0)) {
+        (true, 0)
+    } else if v2_op(f, u0) == IR[#const_i64] && v2_op(f, u1) == IR[#const_i64] {
+        (x, y, lim) = (v2_im(f, u0), v2_im(f, u1), V3K2[#fold_lim]);
+        sm = x > -lim && x < lim && y > -lim && y < lim;
+        if op == IR[#add] && sm { (true, x + y) } else if op == IR[#sub] && sm { (true, x - y) } else if op
+            == IR[#mul]
+            && x > -30000
+            && x < 30000
+            && y > -30000
+            && y < 30000 { (true, x * y) } else if op == IR[#and] { (true, bitAnd(x, y)) } else if op
+            == IR[#or] { (true, bitOr(x, y)) } else if op == IR[#xor] { (true, bitXor(x, y)) } else if op
+            == IR[#cmp] {
+            r = v2_eval_cmp(u2, x, y);
+            (r >= 0, if r >= 0 then r else 0)
+        } else { (false, 0) }
+    } else { (false, 0) }
+}
+
+/// Rewrites constant-foldable unchecked ops in-place to `IR[#const_i64]` (safe, preserves block layout).
+v3_ir_const_fold_inplace(fn: IrFunc, taint: [int], wiped: [int]) -> (IrFunc, int) {
+    st = loop i {
+        initial .ops = fn.ops;
+        initial .a0 = fn.a0;
+        initial .a1 = fn.a1;
+        initial .a2 = fn.a2;
+        initial .imm = fn.imm;
+        initial .cnt = 0;
+        while i < fn.ops.len;
+        if gi(taint, i, 1) + gi(wiped, i, 0) == 0 {
+            (ok, val) = v3_try_const_fold(fn, i);
+            if ok {
+                ops' = si(ops, i, IR[#const_i64]);
+                a0' = si(a0, i, 0);
+                a1' = si(a1, i, 0);
+                a2' = si(a2, i, 0);
+                imm' = si(imm, i, val);
+                cnt' = cnt + 1;
+            };
+        };
+    };
+    if st.cnt == 0 then (fn, 0) else (
+        fn with { ops = st.ops, a0 = st.a0, a1 = st.a1, a2 = st.a2, imm = st.imm },
+        st.cnt,
+    )
+}
+
+/// Checks extra algebraic identities (`neg(neg(x))`, `xor(xor(x,y),y)`, `and(and(x,m),m)`, `cmp(bool,0|1)`).
+v3_match_extra_identity(fn: IrFunc, i: int, r0: int, r1: int, taint: [int], wiped: [int]) -> int {
+    (op, im, u2) = (v2_op(fn, i), v2_im(fn, i), v2_a2(fn, i));
+    if im != 0 || gi(taint, i, 1) + gi(wiped, i, 0) != 0 { -1 } else if op == IR[#neg]
+        && r0 >= 0
+        && v2_op(fn, r0) == IR[#neg]
+        && v2_im(fn, r0) == 0 { v2_a0(fn, r0) } else if op == IR[#xor]
+        && r0 >= 0
+        && v2_op(fn, r0) == IR[#xor]
+        && v2_im(fn, r0) == 0 {
+        if v2_a1(fn, r0) == r1 then v2_a0(fn, r0) else if v2_a0(fn, r0) == r1 then v2_a1(fn, r0) else -1
+    } else if op == IR[#and]
+        && r0 >= 0
+        && v2_op(fn, r0) == IR[#and]
+        && v2_im(fn, r0) == 0
+        && (v2_a1(fn, r0) == r1 || v2_a0(fn, r0) == r1) { r0 } else if op == IR[#cmp] {
+        b0 = r0 >= 0 && (v2_op(fn, r0) == IR[#cmp] || v2_op(fn, r0) == IR[#fcmp]);
+        b1 = r1 >= 0 && (v2_op(fn, r1) == IR[#cmp] || v2_op(fn, r1) == IR[#fcmp]);
+        sw = v2_swap_cc(u2);
+        (bv, kv, ecc) = if b0 && v2_op(fn, r1) == IR[#const_i64] { (r0, v2_im(fn, r1), u2) } else if b1
+            && v2_op(fn, r0) == IR[#const_i64]
+            && sw >= 0 { (r1, v2_im(fn, r0), sw) } else { (-1, -1, -1) };
+        ok_z = kv == 0 && (ecc == CC[#ne] || ecc == CC[#g] || ecc == CC[#a]);
+        ok_o = kv == 1 && (ecc == CC[#e] || ecc == CC[#ge] || ecc == CC[#ae]);
+        if bv >= 0 && (ok_z || ok_o) then bv else -1
+    } else { -1 }
+}
+
+/// Scans [fn] within call-free segments of each basic block for duplicate pure ops & wide constants.
+v3_find_local_cse_fwd(fn: IrFunc, taint: [int], wiped: [int], fwd0: [int]) -> [int] = loop b {
+    initial .fwd = fwd0;
+    while b < fn.num_blocks;
+    (bs, bl) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+    fwd' = loop k {
+        initial .f = fwd;
+        initial seg_s = bs;
+        while k < bl;
+        (i, op, im) = (bs + k, v2_op(fn, bs + k), v2_im(fn, bs + k));
+        is_bar = ir_is_call(op)
+            || op == IR[#fma]
+            || op == IR[#wipe]
+            || im == BI_RELOC[#ir_int_checked] && is_checked_int_op(op);
+        if is_bar {
+            seg_s' = i + 1;
+        } else if gi(f, i, -1) < 0 && gi(taint, i, 1) + gi(wiped, i, 0) == 0 {
+            wide_c = op == IR[#const_f64] || op == IR[#const_i64] && !fits_i32(im);
+            pure_e = v2_is_cse_op(op) && im == 0;
+            if wide_c || pure_e {
+                (u0, u1, u2) = (v2_a0(fn, i), v2_a1(fn, i), v2_a2(fn, i));
+                lo = if i - V3K2[#cse_win] > seg_s then i - V3K2[#cse_win] else seg_s;
+                hit = loop j {
+                    initial .h = -1;
+                    while lo + j < i && h < 0;
+                    p = lo + j;
+                    if gi(f, p, -1) < 0
+                        && v2_op(fn, p) == op
+                        && v2_im(fn, p) == im
+                        && gi(fn.types, p, -1) == gi(fn.types, i, -2) {
+                        same = if wide_c { true } else {
+                            (p0, p1, p2) = (v2_a0(fn, p), v2_a1(fn, p), v2_a2(fn, p));
+                            eq_ord = (!ir_uses_a0(op) || p0 == u0)
+                                && (!ir_uses_a1(op) || p1 == u1)
+                                && (!ir_uses_a2(op) || p2 == u2)
+                                && (op != IR[#cmp] && op != IR[#fcmp] || p2 == u2);
+                            eq_sw = v2_is_comm(op) && p0 == u1 && p1 == u0;
+                            eq_ord || eq_sw
+                        };
+                        if same {
+                            h' = p;
+                        };
+                    };
+                }.h;
+                if hit >= 0 {
+                    f' = si(f, i, hit);
+                };
+            };
+        };
+    }.f;
+}.fwd;
+
+local v3_max_loop_back(fn: IrFunc) -> [int] = loop b {
+    initial .m = fill_ints(fn.num_blocks, -1);
+    while b < fn.num_blocks;
+    ti = gi(fn.block_start, b, 0) + gi(fn.block_len, b, 0) - 1;
+    op = v2_op(fn, ti);
+    t1 = if op == IR[#jmp] then v2_a0(fn, ti) else if op == IR[#br_if] then v2_a1(fn, ti) else -1;
+    t2 = if op == IR[#br_if] then v2_a2(fn, ti) else -1;
+    m1 = if t1 >= 0 && t1 <= b && b > gi(m, t1, -1) then si(m, t1, b) else m;
+    m' = if t2 >= 0 && t2 <= b && b > gi(m1, t2, -1) then si(m1, t2, b) else m1;
+}.m;
+
+local v3_find_loop_ph(
+    fn: IrFunc,
+    dom: DomTree,
+    csum: [int],
+    db: int,
+    bh: int,
+    u_lo: int,
+    u_hi: int,
+    le: int,
+) -> int = loop k {
+    initial .f = -1;
+    while k < bh && f < 0;
+    b = bh - 1 - k;
+    (bs, bl) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+    ti = bs + bl - 1;
+    if b != db
+        && bl > 0
+        && ir_dom_dominates(dom, b, bh)
+        && ir_dom_dominates(dom, b, u_lo)
+        && ir_dom_dominates(dom, b, u_hi)
+        && gi(csum, le, 0) == gi(csum, ti, 0) {
+        ip = if v2_op(fn, ti) == IR[#br_if] && ti > bs && v2_op(fn, ti - 1) == IR[#cmp] then ti - 1 else ti;
+        f' = if v2_op(fn, ip) > IR[#block_param] then ip else -1;
+    };
+}.f;
+
+/// Plans sinking call-crossing `!fits_i32` `const_i64` into call-free inner-loop preheaders.
+v3_plan_loop_wide_i64_remat(
+    ctx: (IrFunc, [int], DomTree, [int], LiveInfo, [int]),
+    sp: ([int], [int], [int], [int]),
+    acc: ([int], [int], [int], int),
+) -> ([int], [int], [int], int) {
+    (fn, vblk, dom, taint, live, csum) = ctx;
+    (ublk, first_u, last_u, wiped) = sp;
+    (hd0, nx0, dead0, cnt0) = acc;
+    (n, nb, ml) = (fn.ops.len, fn.num_blocks, v3_max_loop_back(fn));
+    res = loop c {
+        initial .hd = hd0;
+        initial .nx = nx0;
+        initial .dead = dead0;
+        initial .cnt = cnt0;
+        while c < n;
+        (fu, lu) = (gi(first_u, c, n), gi(last_u, c, -1));
+        if gi(dead, c, 0) == 0
+            && v2_op(fn, c) == IR[#const_i64]
+            && !fits_i32(v2_im(fn, c))
+            && fu <= lu
+            && gi(taint, c, 1) + gi(wiped, c, 0) == 0
+            && gi(live.crosses_call, c, 0) != 0 {
+            (u_lo, u_hi, db) = (gi(vblk, fu, -1), gi(vblk, lu, -1), gi(vblk, c, -1));
+            if u_lo > 0 && u_lo != db && gi(ublk, c, -1) != db {
+                inn = loop h {
+                    initial .bh = -1;
+                    initial .bm = nb;
+                    while h <= u_lo;
+                    mh = gi(ml, h, -1);
+                    if mh >= u_hi && mh - h < bm - bh {
+                        (bh', bm') = (h, mh);
+                    };
+                };
+                if inn.bh > 0 {
+                    (ls, le) = (
+                        gi(fn.block_start, inn.bh, 0),
+                        gi(fn.block_start, inn.bm, 0) + gi(fn.block_len, inn.bm, 0) - 1,
+                    );
+                    if fu >= ls && lu <= le && gi(csum, le, 0) == gi(csum, ls, 0) {
+                        ph = v3_find_loop_ph(fn, dom, csum, db, inn.bh, u_lo, u_hi, le);
+                        if ph >= 0 {
+                            (nx', hd', dead', cnt') = (
+                                si(nx, c, gi(hd, ph, -1)),
+                                si(hd, ph, c),
+                                si(dead, c, 1),
+                                cnt + 1,
+                            );
+                        };
+                    };
+                };
+            };
+        };
+    };
+    (res.hd, res.nx, res.dead, res.cnt)
+}
+
+/// Returns `true` iff any instruction strictly in `(lo_e, hi_e)` reads vreg [v].
+v3_range_reads(fn: IrFunc, lo_e: int, hi_e: int, v: int) -> bool = loop k {
+    initial .hit = false;
+    while lo_e + 1 + k < hi_e && !hit;
+    idx = lo_e + 1 + k;
+    (op, u0) = (gi(fn.ops, idx, -1), gi(fn.a0, idx, -1));
+    br_cmp = op == IR[#br_if]
+        && gi(fn.ops, u0, -1) == IR[#cmp]
+        && (gi(fn.a0, u0, -1) == v || gi(fn.a1, u0, -1) == v);
+    r_op = br_cmp
+        || ir_uses_a0(op) && u0 == v
+        || ir_uses_a1(op) && gi(fn.a1, idx, -1) == v
+        || ir_uses_a2(op) && gi(fn.a2, idx, -1) == v;
+    has_sl = ir_uses_call_args(op) || op == IR[#jmp];
+    arr = if op == IR[#jmp] then fn.phi_srcs else fn.call_args;
+    hit' = r_op
+        || has_sl
+            && loop m {
+                initial .h = false;
+                while m < gi(fn.a2, idx, 0) && !h;
+                h' = gi(arr, gi(fn.a1, idx, 0) + m, -1) == v;
+            }.h;
+}.hit;
+
+/// Returns `true` iff any block in `[sb ..= lb]` has an inner backedge into `(hd ..= sb]`.
+v3_has_inner_back(fn: IrFunc, hd: int, sb: int, lb: int) -> bool = loop b {
+    initial .hit = false;
+    while sb + b <= lb && !hit;
+    ti = gi(fn.block_start, sb + b, 0) + gi(fn.block_len, sb + b, 0) - 1;
+    (op, t0, t1, t2) = (gi(fn.ops, ti, -1), gi(fn.a0, ti, -1), gi(fn.a1, ti, -1), gi(fn.a2, ti, -1));
+    hit' = op == IR[#jmp] && t0 > hd && t0 <= sb
+        || op == IR[#br_if] && (t1 > hd && t1 <= sb || t2 > hd && t2 <= sb);
+}.hit;

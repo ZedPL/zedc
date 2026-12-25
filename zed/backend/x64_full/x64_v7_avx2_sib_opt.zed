@@ -1,0 +1,442 @@
+//! Standalone x86-64 post-schedule optimization pass (`x64_v7_opt_unit`) & 4-wide AVX2 loop vectorizer
+//! (`x64_v7_avx2_vec_ir`): SIB addressing folding, `setcc`+`movzx`+`test`+`jcc` branch fusion, redundant
+//! `cmp reg, 0`/`test` elimination, unified `[rbp - off]` VN + copy prop, loop-invariant spill promotion,
+//! GPR/XMM retargeting, and CFG DCE (`PortCaps = []`, skips `@cryptosafe` verbatim).
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, append_ints, fill_ints, fits_i32, gi, patch_i32, si};
+import encode.{encode_inst_into};
+import inst.{CC, OP, REG, X64Inst, inst_rr, mk_inst};
+import ir.{IrFunc};
+import lower.{UnitImage};
+import mop_checks.{DecodedStream, decode_with_pcs};
+import x64_pmu_opt_helpers.{x64_mach_build_cfg, x64_mach_spill_dse};
+import x64_v4_pmu_opt_ext.{x64_mach_drop_fallthrough_jmps};
+import x64_v7_avx2_sib_helpers.{
+    MachLive,
+    V7Ctx,
+    x64_v7_blk_la,
+    x64_v7_cfg_dce,
+    x64_v7_rw_info,
+    x64_v7_solve_liveness,
+};
+import x64_v7_avx2_sib_loop.{x64_v7_loop_spill_promote};
+import x64_v7_avx2_sib_vec.{x64_v7_try_avx2_vec_ir};
+import x64_v7_avx2_sib_vn.{x64_v7_retarget_xmm, x64_v7_vn_and_prop};
+
+local rb(r: int) -> int = if r >= 0 && r <= 15 then shl(1, r) else 0;
+
+local is_fp(r: int) -> bool = r == REG[#rbp] || r == REG[#rsp];
+
+local is_br(op: int) -> bool = op == OP[#jmp_rel32] || op == OP[#jcc_rel32];
+
+local set_i(xs: [X64Inst], i: int, v: X64Inst) -> [X64Inst] = if i >= 0 && i < xs.len then xs.set(
+    i,
+    v,
+) else xs;
+
+local next_k(kp: [int], k0: int, en: int) -> int = loop {
+    initial k = k0 + 1;
+    initial .h = -1;
+    while k < en && h < 0;
+    if gi(kp, k, 0) != 0 {
+        h' = k;
+    };
+    k' = k + 1;
+}.h;
+
+// --- 1. Metadata & Re-Emit ---
+
+local struct V7Meta { hr: [int], ri: [int], cs: [int], it: [int], bt: [int], esc: bool, hf: bool, ok: bool }
+
+local v7_build_meta(unit: UnitImage, ds: DecodedStream) -> V7Meta {
+    n = ds.insts.len;
+    omap = loop k {
+        initial .m: Map(int, int) = Map();
+        while k < n;
+        m*.set(gi(ds.pcs, k, 0), k);
+    }.m.set(unit.code.len, n);
+    rm = loop r {
+        initial .hr = fill_ints(n, 0);
+        initial .ri = fill_ints(unit.reloc_offs.len, -1);
+        initial .cs = fill_ints(n, 0);
+        initial .ok = true;
+        while r < unit.reloc_offs.len && ok;
+        ro = gi(unit.reloc_offs, r, -1);
+        fi = loop {
+            initial .lo = 0;
+            initial .hi = n;
+            while lo < hi;
+            mid = lo + (hi - lo) div 2;
+            (lo', hi') = if gi(ds.next_pcs, mid, 0) <= ro then (mid + 1, hi) else (lo, mid);
+        }.lo;
+        if fi < n && ro >= gi(ds.pcs, fi, 0) && ro < gi(ds.next_pcs, fi, 0) {
+            (hr', ri', cs') = (si(hr, fi, 1), si(ri, r, fi), si(cs, fi, gi(unit.reloc_syms, r, 0)));
+        } else {
+            ok' = false;
+        };
+    };
+    tg = loop k {
+        initial .it = fill_ints(n + 1, 0);
+        initial .bt = fill_ints(n, -1);
+        initial .esc = false;
+        initial .ok = rm.ok;
+        while k < n && ok;
+        (ins, nr) = (ds.insts[k], gi(rm.hr, k, 0) == 0);
+        (op, sp) = (ins.op, is_fp(ins.src));
+        st = op == OP[#store_mem]
+            || op == OP[#store_zero_mem]
+            || op == OP[#movsd_store]
+            || op == EXT_OP[#movaps_store];
+        if op == OP[#lea_mem] && sp
+            || (op == EXT_OP[#lea_sib] || op == OP[#load_sib]) && (sp || is_fp(ins.src2))
+            || op == OP[#mov_rr] && sp && !is_fp(ins.dst)
+            || k >= 2 && ins.dst == REG[#rbp] && op != OP[#pop_r] && !st {
+            esc' = true;
+        };
+        if is_br(op) && nr {
+            t = omap[gi(ds.next_pcs, k, 0) + ins.disp] else #notFound -> @sentinel -1;
+            (it', bt', ok') = if t >= 0 then (si(it, t, 1), si(bt, k, t), ok) else (it, bt, false);
+        } else if !nr && op == OP[#jcc_rel32]
+            || nr
+                && (op == OP[#lea_rip]
+                    || op == EXT_OP[#load_rip]
+                    || op == OP[#movsd_rip]
+                    || op == OP[#call_rel32]) {
+            ok' = false;
+        };
+    };
+    hf = n >= 2
+        && ds.insts[0].op == OP[#push_r]
+        && ds.insts[0].src == REG[#rbp]
+        && ds.insts[1].op == OP[#mov_rr]
+        && ds.insts[1].dst == REG[#rbp]
+        && ds.insts[1].src == REG[#rsp];
+    V7Meta(hr: rm.hr, ri: rm.ri, cs: rm.cs, it: tg.it, bt: tg.bt, esc: tg.esc, hf:, ok: tg.ok)
+}
+
+local enc_xs(b0: [int], xs: [X64Inst]) -> ([int], bool) {
+    r = loop i {
+        initial .b = b0;
+        initial .ok = true;
+        while i < xs.len && ok;
+        match encode_inst_into(b, xs[i]) {
+            #invalidInst -> {
+                ok' = false;
+            },
+            nb -> {
+                b' = nb;
+            },
+        };
+    };
+    (r.b, r.ok)
+}
+
+local v7_emit_patch(unit: UnitImage, ds: DecodedStream, m: V7Meta, cx: V7Ctx, pre: [[X64Inst]]) -> UnitImage {
+    n = cx.ins.len;
+    em = loop b {
+        initial .buf: [int] = [];
+        initial .no = fill_ints(n + 1, 0);
+        initial .ok = true;
+        while b < cx.cfg.nb && ok;
+        (st, en, pxs) = (gi(cx.cfg.b_st, b, 0), gi(cx.cfg.b_en, b, 0), pre[b]);
+        eb = en > st && gi(cx.keep, en - 1, 0) != 0 && is_br(cx.ins[en - 1].op);
+        bk = loop {
+            initial k = st;
+            initial .cb = buf;
+            initial .cno = no;
+            initial .cok = ok;
+            while k < en && cok;
+            cno1 = si(cno, k, cb.len);
+            (cb0, cok0) = if eb && k == en - 1 && pxs.len > 0 then enc_xs(cb, pxs) else (cb, cok);
+            if !cok0 {
+                (cb', cno', cok') = (cb0, cno1, false);
+            } else if gi(cx.keep, k, 0) == 0 {
+                (cb', cno', cok') = (cb0, cno1, true);
+            } else if gi(cx.has_r, k, 0) != 0 {
+                (s0, e0) = (gi(ds.pcs, k, 0), gi(ds.next_pcs, k, 0));
+                (cb', cno', cok') = (append_ints(cb0, for j in s0..<e0 { gi(unit.code, j, 0) }), cno1, true);
+            } else {
+                ci = cx.ins[k];
+                match encode_inst_into(cb0, if is_br(ci.op) then ci with { disp = 0 } else ci) {
+                    #invalidInst -> {
+                        (cb', cno', cok') = (cb0, cno1, false);
+                    },
+                    b1 -> {
+                        (cb', cno', cok') = (b1, cno1, true);
+                    },
+                };
+            };
+            k' = k + 1;
+        };
+        (b2, ok2) = if bk.cok && !eb && pxs.len > 0 then enc_xs(bk.cb, pxs) else (bk.cb, bk.cok);
+        (buf', no', ok') = (b2, bk.cno, ok2);
+    };
+    no_a = si(em.no, n, em.buf.len);
+    pat = loop k {
+        initial .buf = em.buf;
+        initial .ok = em.ok;
+        while k < n && ok;
+        t = gi(cx.bt, k, -1);
+        if t >= 0 && gi(cx.keep, k, 0) != 0 {
+            eo = gi(no_a, k + 1, 0);
+            d = gi(no_a, t, 0) - eo;
+            (buf', ok') = if fits_i32(d) then (patch_i32(buf, eo - 4, d), ok) else (buf, false);
+        };
+    };
+    if !pat.ok { unit } else {
+        unit with {
+            code = pat.buf,
+            reloc_offs = for r in 0..<unit.reloc_offs.len {
+                fi = gi(m.ri, r, 0);
+                gi(no_a, fi, 0) + (gi(unit.reloc_offs, r, 0) - gi(ds.pcs, fi, 0))
+            },
+        }
+    }
+}
+
+// --- 2. Pass 1: SIB Addressing & Memory-Displacement Folding ---
+
+local find_lea_use(cx: V7Ctx, k0: int, en: int, tmp: int, km: int) -> int = loop {
+    initial k = k0 + 1;
+    initial .s = 0;
+    initial .h = -1;
+    initial .stop = false;
+    while k < en && s < 6 && h < 0 && !stop;
+    if gi(cx.keep, k, 0) != 0 {
+        s' = s + 1;
+        (ci, hr) = (cx.ins[k], gi(cx.has_r, k, 0) != 0);
+        (rg, wg, _, _, fl) = x64_v7_rw_info(ci, hr, gi(cx.csym, k, 0));
+        im = !hr
+            && ((ci.op == OP[#load_mem] || ci.op == OP[#movsd_load]) && ci.src == tmp
+                || (ci.op == OP[#store_mem] && ci.src != tmp
+                    || ci.op == OP[#store_zero_mem]
+                    || ci.op == OP[#movsd_store])
+                    && ci.dst == tmp);
+        if im {
+            h' = k;
+        } else if bitAnd(fl, 4) != 0 || bitAnd(wg, bitOr(km, rb(tmp))) != 0 || bitAnd(rg, rb(tmp)) != 0 {
+            stop' = true;
+        };
+    };
+    k' = k + 1;
+}.h;
+
+local v7_fold_sib_mem(cx: V7Ctx, lv: MachLive) -> (V7Ctx, int) {
+    res = loop b {
+        initial .c = cx;
+        initial .chg = 0;
+        while b < cx.cfg.nb;
+        (st, en) = (gi(cx.cfg.b_st, b, 0), gi(cx.cfg.b_en, b, 0));
+        (ag, _, af) = x64_v7_blk_la(c, lv, b);
+        bk = loop {
+            initial k = st;
+            initial .ca = c.ins;
+            initial .kp = c.keep;
+            initial .cc = chg;
+            while k < en;
+            if gi(kp, k, 0) != 0 && gi(cx.has_r, k, 0) == 0 {
+                c0 = ca[k];
+                if (c0.op == EXT_OP[#lea_sib] && !is_fp(c0.src2) || c0.op == OP[#lea_mem]) && !is_fp(c0.src) {
+                    km = bitOr(rb(c0.src), if c0.op == EXT_OP[#lea_sib] then rb(c0.src2) else 0);
+                    uk = find_lea_use(c with { ins = ca, keep = kp }, k, en, c0.dst, km);
+                    if uk >= 0 && fits_i32(c0.disp + ca[uk].disp) {
+                        c1 = ca[uk];
+                        dead = c1.op == OP[#load_mem] && c1.dst == c0.dst
+                            || bitAnd(gi(ag, uk - st, 65535), rb(c0.dst)) == 0;
+                        if dead && c0.op == EXT_OP[#lea_sib] && c1.op == OP[#load_mem] && !is_fp(c1.dst) {
+                            ni = mk_inst(
+                                OP[#load_sib],
+                                c1.dst,
+                                c0.src,
+                                c0.src2,
+                                c0.scale,
+                                0,
+                                c0.disp + c1.disp,
+                                0,
+                            );
+                            (ca', kp', cc') = (set_i(ca, uk, ni), si(kp, k, 0), cc + 1);
+                        } else if dead && c0.op == OP[#lea_mem] {
+                            ni = if c1.op == OP[#load_mem] || c1.op == OP[#movsd_load] then c1 with {
+                                src = c0.src,
+                                disp = c0.disp + c1.disp,
+                            } else c1 with { dst = c0.src, disp = c0.disp + c1.disp };
+                            (ca', kp', cc') = (set_i(ca, uk, ni), si(kp, k, 0), cc + 1);
+                        };
+                    };
+                } else if c0.op == OP[#shl_ri] && c0.imm >= 1 && c0.imm <= 3 && !is_fp(c0.dst) {
+                    nk = next_k(kp, k, en);
+                    if nk >= 0 && gi(cx.has_r, nk, 0) == 0 && ca[nk].op == OP[#add_rr] {
+                        c1 = ca[nk];
+                        dok = c1.dst == c0.dst
+                            || c1.src == c0.dst && bitAnd(gi(ag, nk - st, 65535), rb(c0.dst)) == 0;
+                        if !is_fp(c1.dst)
+                            && !is_fp(c1.src)
+                            && c1.dst != c1.src
+                            && dok
+                            && gi(af, nk - st, 1) == 0 {
+                            bs = if c1.dst == c0.dst then c1.src else c1.dst;
+                            (ca', kp', cc') = (
+                                set_i(ca, nk, mk_inst(EXT_OP[#lea_sib], c1.dst, bs, c0.dst, c0.imm, 0, 0, 0)),
+                                si(kp, k, 0),
+                                cc + 1,
+                            );
+                        };
+                    };
+                };
+            };
+            k' = k + 1;
+        };
+        (c', chg') = (c with { ins = bk.ca, keep = bk.kp }, bk.cc);
+    };
+    (res.c, res.chg)
+}
+
+// --- 3. Pass 2: `setcc`+`movzx`+(`mov`)+`test`+`jcc` Fusion & Redundant `cmp 0`/`test` ---
+
+local try_fuse_setcc(ca: [X64Inst], kp: [int], hr: [int], ag: [int], af: [int], st: int, en: int, k: int) -> (
+    [X64Inst],
+    [int],
+    bool,
+) {
+    c0 = ca[k];
+    k1 = next_k(kp, k, en);
+    if k1 < 0
+        || gi(hr, k1, 0) != 0
+        || ca[k1].op != OP[#movzx_r64_r8]
+        || ca[k1].src != c0.dst
+        || is_fp(ca[k1].dst) { (ca, kp, false) } else {
+        c1 = ca[k1];
+        k2 = next_k(kp, k1, en);
+        hm = k2 >= 0
+            && gi(hr, k2, 0) == 0
+            && ca[k2].op == OP[#mov_rr]
+            && ca[k2].src == c1.dst
+            && !is_fp(ca[k2].dst);
+        (kt, rc) = if hm then (next_k(kp, k2, en), ca[k2].dst) else (k2, c1.dst);
+        kj = if kt >= 0 then next_k(kp, kt, en) else -1;
+        if kt < 0 || kj < 0 || gi(hr, kt, 0) != 0 || gi(hr, kj, 0) != 0 { (ca, kp, false) } else {
+            (ct, cj) = (ca[kt], ca[kj]);
+            tz = ct.op == OP[#test_rr] && ct.dst == rc && ct.src == rc
+                || ct.op == OP[#cmp_ri] && ct.dst == rc && ct.imm == 0;
+            dr = bitAnd(gi(ag, kj - st, 65535), bitOr(rb(c0.dst), bitOr(rb(c1.dst), rb(rc)))) == 0;
+            if tz
+                && cj.op == OP[#jcc_rel32]
+                && (cj.cc == CC[#e] || cj.cc == CC[#ne])
+                && gi(af, kj - st, 1) == 0
+                && dr {
+                kp1 = si(si(si(kp, k, 0), k1, 0), kt, 0);
+                nc = if cj.cc == CC[#e] then bitXor(c0.cc, 1) else c0.cc;
+                (set_i(ca, kj, cj with { cc = nc }), if hm then si(kp1, k2, 0) else kp1, true)
+            } else { (ca, kp, false) }
+        }
+    }
+}
+
+local v7_fuse_branches(cx: V7Ctx, lv: MachLive) -> (V7Ctx, int) {
+    res = loop b {
+        initial .c = cx;
+        initial .chg = 0;
+        while b < cx.cfg.nb;
+        (st, en) = (gi(cx.cfg.b_st, b, 0), gi(cx.cfg.b_en, b, 0));
+        (ag, _, af) = x64_v7_blk_la(c, lv, b);
+        bk = loop {
+            initial k = st;
+            initial .ca = c.ins;
+            initial .kp = c.keep;
+            initial .cc = chg;
+            while k < en;
+            if gi(kp, k, 0) != 0 && gi(cx.has_r, k, 0) == 0 {
+                c0 = ca[k];
+                k1 = next_k(kp, k, en);
+                izf = c0.op == OP[#and_rr]
+                    || c0.op == OP[#or_rr]
+                    || c0.op == OP[#xor_rr]
+                    || c0.op == OP[#and_ri]
+                    || c0.op == OP[#xor_ri];
+                ias = c0.op == OP[#add_rr]
+                    || c0.op == OP[#sub_rr]
+                    || c0.op == OP[#add_ri]
+                    || c0.op == OP[#sub_ri]
+                    || c0.op == OP[#neg_r];
+                if c0.op == OP[#setcc] {
+                    (na, nk, ok) = try_fuse_setcc(ca, kp, cx.has_r, ag, af, st, en, k);
+                    if ok {
+                        (ca', kp', cc') = (na, nk, cc + 1);
+                    };
+                } else if (izf || ias || c0.op == OP[#test_rr] && c0.dst == c0.src)
+                    && k1 >= 0
+                    && gi(cx.has_r, k1, 0) == 0 {
+                    c1 = ca[k1];
+                    tz = c1.op == OP[#test_rr] && c1.dst == c0.dst && c1.src == c0.dst
+                        || c1.op == OP[#cmp_ri] && c1.dst == c0.dst && c1.imm == 0;
+                    k2 = if tz then next_k(kp, k1, en) else -1;
+                    zcc = k2 >= 0
+                        && gi(cx.has_r, k2, 0) == 0
+                        && gi(af, k2 - st, 1) == 0
+                        && (ca[k2].op == OP[#jcc_rel32]
+                            || ca[k2].op == OP[#setcc]
+                            || ca[k2].op == OP[#cmovcc])
+                        && (ca[k2].cc == CC[#e]
+                            || ca[k2].cc == CC[#ne]
+                            || ca[k2].cc == CC[#s]
+                            || ca[k2].cc == CC[#ns]);
+                    if tz && (izf || c0.op == OP[#test_rr] || zcc) {
+                        (kp', cc') = (si(kp, k1, 0), cc + 1);
+                    };
+                } else if c0.op == OP[#cmp_ri] && c0.imm == 0 && !is_fp(c0.dst) {
+                    (ca', cc') = (set_i(ca, k, inst_rr(OP[#test_rr], c0.dst, c0.dst)), cc + 1);
+                };
+            };
+            k' = k + 1;
+        };
+        (c', chg') = (c with { ins = bk.ca, keep = bk.kp }, bk.cc);
+    };
+    (res.c, res.chg)
+}
+
+/// Re-exported 4-wide strict-IEEE AVX2 stride-1 loop vectorizer (`IrFunc -> UnitImage | #none`).
+x64_v7_avx2_vec_ir(fn: IrFunc) -> UnitImage | #none = x64_v7_try_avx2_vec_ir(fn);
+
+/// Standalone post-schedule x86-64 machine optimization pass (`PortCaps = []`, skips `@cryptosafe` verbatim).
+x64_v7_opt_unit(unit: UnitImage) -> UnitImage = if unit.cryptosafe || unit.code.len == 0 { unit } else {
+    match decode_with_pcs(unit.code) {
+        #decodeError -> unit,
+        ds -> {
+            m = v7_build_meta(unit, ds);
+            if !m.ok { unit } else {
+                cfg = x64_mach_build_cfg(ds.insts, m.hr, m.it, m.bt);
+                c0 = V7Ctx(
+                    cfg:,
+                    ins: ds.insts,
+                    keep: fill_ints(ds.insts.len, 1),
+                    has_r: m.hr,
+                    csym: m.cs,
+                    bt: m.bt,
+                    esc: m.esc,
+                    hf: m.hf,
+                );
+                lv0 = x64_v7_solve_liveness(c0);
+                (c1, n1) = v7_fold_sib_mem(c0, lv0);
+                lv1 = if n1 > 0 then x64_v7_solve_liveness(c1) else lv0;
+                (c2, n2) = v7_fuse_branches(c1, lv1);
+                (c3, n3) = x64_v7_vn_and_prop(c2);
+                (k4, n4) = x64_mach_spill_dse(cfg, c3.ins, c3.keep, m.hr, m.esc, m.hf);
+                c4 = c3 with { keep = k4 };
+                lv4 = if n2 + n3 + n4 > 0 then x64_v7_solve_liveness(c4) else lv1;
+                (hi, hpre, nh) = x64_v7_loop_spill_promote(c4, lv4);
+                (c5, n5) = if nh > 0 then x64_v7_vn_and_prop(c4 with { ins = hi }) else (c4, 0);
+                lv5 = if nh + n5 > 0 then x64_v7_solve_liveness(c5) else lv4;
+                (c6, n6) = x64_v7_retarget_xmm(c5, lv5);
+                (c6b, n6b) = if n6 > 0 then x64_v7_vn_and_prop(c6) else (c6, 0);
+                lv6 = if n6 + n6b > 0 then x64_v7_solve_liveness(c6b) else lv5;
+                (k7, n7) = x64_v7_cfg_dce(c6b, lv6);
+                (k8, n8) = x64_mach_drop_fallthrough_jmps(c6b.ins, k7, m.hr, m.bt);
+                if n1 + n2 + n3 + n4 + nh + n5 + n6 + n6b + n7 + n8 == 0 { unit } else {
+                    v7_emit_patch(unit, ds, m, c6b with { keep = k8 }, hpre)
+                }
+            }
+        },
+    }
+};

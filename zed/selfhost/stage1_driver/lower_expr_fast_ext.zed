@@ -1,0 +1,500 @@
+//! Fast lowering helpers: 2-tuple register-pair ABI, struct-to-`with` rewrite, and known-closure tracing
+//! (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+import ir.{IR_CALL, IR_CONST_I64, IR_F64_TO_BITS, IR_SYM_ADDR_PC32, TY_I64};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+import syntax.ast.expr.{ExprCall};
+import syntax.ast.expr_ops.{CallArg, FieldUpdate};
+import syntax.ast.ids.{ExprId};
+import stage1_driver.ir_build.{irb_const_i64, irb_emit, irb_emit_ret_word_checked};
+import stage1_driver.ir_build.{irb_load_i64, irb_push_call_args};
+import stage1_driver.ir_build_ext.{irb_emit_call_indirect, irb_mark_rc};
+import stage1_driver.lower_box.{box_val_to_word_env, coerce_and_box_word, lookup_struct_layout};
+import stage1_driver.lower_box.{s1_struct_is_scalarized, unbox_word_to_val, val_type_of};
+import stage1_driver.lower_call_typecheck.{s1_types_coerce_compat, s1_types_sound_compat};
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal};
+import stage1_driver.lower_guard.{box_clo_call_args};
+import stage1_driver.lower_ret.{emit_fn_return_em};
+import stage1_driver.rc_lower.{emit_load_typed_word, emit_mark_word_ty};
+import stage1_driver.rc_meta.{RC_KIND, RC_LAYOUT, s1_type_word_is_int, s1_type_word_is_rc};
+import stage1_driver.record_canon.{s1_word_repr_eq};
+import stage1_driver.s1_types.{S1Type, s1_expand_alias, s1_type_describe, s1_type_is_tagged};
+import stage1_driver.s1_types.{s1_union_members_env};
+import stage1_driver.types.{CompileErr, FnSig, ModuleEnv, StructLayout, empty_fn_sig, err_check, err_lower};
+
+local FK = { #cap -> 120, #bigN -> 48, #bigC -> 5 };
+
+/// Returns `true` iff [ty] is a clean single-word non-tagged, non-`#any` type for scalarized tuple slots.
+is_clean_tuple_slot(me: ModuleEnv, ty: S1Type) -> bool {
+    te = s1_expand_alias(me.aliases, ty);
+    !s1_type_is_tagged(ty)
+        && !s1_type_is_tagged(te)
+        && match te {
+            #struct(sn) -> {
+                sl = lookup_struct_layout(me, sn);
+                sl.fields.len > 0 && !s1_struct_is_scalarized(sl)
+            },
+            (#int | #bool | #f64 | #str | #bytes | #array(_) | #map(_, _) | #set(_) | #record(_, _)) -> true,
+            _ -> false,
+        }
+}
+
+local push_cargs(stk: [ExprId], args: [CallArg]) -> [ExprId] = loop k {
+    initial .s = stk;
+    while k < args.len;
+    s' = match args[k].value { #none -> s, id -> s.push(id) };
+}.s;
+
+local push_blk_es(arena: AstArena, stk: [ExprId], stmts: [int], tail: ExprId | #none) -> ([ExprId], int) {
+    bs = loop k {
+        initial .s = stk;
+        initial .rc = 0;
+        while k < stmts.len;
+        (s', rc') = match arena_stmt(arena, gi(stmts, k, -1)) {
+            #bind(bd) -> (s.push(bd.value), rc),
+            #initial(ini) -> (s.push(ini.value), rc),
+            (#while(we) | #until(we) | #expr(we)) -> (s.push(we), rc),
+            #return(rs) -> (s ++ rs, rc + 1),
+            #push(ps) -> (s.push(ps.value), rc),
+            _ -> (s, rc),
+        };
+    };
+    (match tail { #none -> bs.s, te -> bs.s.push(te) }, bs.rc)
+}
+
+local push_upds(stk: [ExprId], us: [FieldUpdate]) -> [ExprId] = loop k {
+    initial .s = stk;
+    while k < us.len;
+    s' = s.push(us[k].value);
+}.s;
+
+local scan_fn_cx(a: AstArena, it: StringInterner, me: ModuleEnv, sig: FnSig, has_rc: bool) -> bool {
+    body = match arena_decl(a, sig.decl_id) { #function(f) -> f.body, _ -> -1 };
+    body >= 0
+        && {
+            st = loop {
+                initial .wl: [ExprId] = [body];
+                initial .n = 0;
+                initial .lps = 0;
+                initial .ifs = 0;
+                initial .uc = 0;
+                initial .big = false;
+                initial .sr = false;
+                while wl.len > 0 && n < FK[#cap] && !sr;
+                (eid, rest) = (gi(wl, wl.len - 1, -1), wl.slice(0, wl.len - 1));
+                n' = n + 1;
+                (wl', lps', ifs', uc', big', sr') = match arena_expr(a, eid) {
+                    #unary(u) -> (rest.push(u.operand), lps, ifs, uc, big, sr),
+                    #binary(b) -> (rest.push(b.lhs).push(b.rhs), lps, ifs, uc, big, sr),
+                    #index(ix) -> (rest.push(ix.receiver).push(ix.index), lps, ifs, uc, big, sr),
+                    #field(ef) -> (rest.push(ef.receiver), lps, ifs, uc, big, sr),
+                    (#tuple(es) | #array(es)) -> (rest ++ es, lps, ifs, uc, big, sr),
+                    #annotated(an) -> (rest.push(an.expr), lps, ifs, uc, big, sr),
+                    #else(el) -> (rest.push(el.expr), lps, ifs, uc, big, sr),
+                    #if(ei) -> {
+                        w1 = rest.push(ei.cond).push(ei.then_branch);
+                        (match ei.else_branch { #none -> w1, eb -> w1.push(eb) }, lps, ifs + 1, uc, big, sr)
+                    },
+                    #match(em) -> (rest.push(em.scrutinee), lps, ifs, uc, true, sr),
+                    #loop(lp) -> (rest.push(lp.body), lps + 1, ifs, uc, big, sr),
+                    #for(fr) -> (rest.push(fr.body), lps + 1, ifs, uc, big, sr),
+                    #block(blk) -> match push_blk_es(a, rest, blk.stmts, blk.tail) {
+                        (w1, dr) -> (w1, lps, ifs, uc, big || dr > 0, sr),
+                    },
+                    #call(c) -> {
+                        cnm = match arena_expr(a, c.callee) {
+                            #name(s) -> interner_resolve_or_empty(it, s),
+                            _ -> "",
+                        };
+                        du = if cnm != "" && me.fn_by_name.contains(cnm) then 1 else 0;
+                        (
+                            push_cargs(rest.push(c.callee), c.args),
+                            lps,
+                            ifs,
+                            uc + du,
+                            big,
+                            sr || cnm == sig.name,
+                        )
+                    },
+                    #methodCall(mc) -> (push_cargs(rest.push(mc.receiver), mc.args), lps, ifs, uc, big, sr),
+                    #with(ew) -> (push_upds(rest.push(ew.base), ew.updates), lps, ifs, uc, big, sr),
+                    _ -> (rest, lps, ifs, uc, big, sr),
+                };
+            };
+            st.sr
+                || has_rc && (st.big || st.n >= FK[#bigN] || st.lps >= 2 || st.ifs >= 2 || st.uc >= FK[#bigC])
+        }
+}
+
+/// Returns `true` iff local 2-tuple function [sig] uses direct `(RAX, RDX)` `IR_RET_WORD` / `IR_CALL_WORD`.
+sig_uses_tuple2_ret_word(a: AstArena, it: StringInterner, me: ModuleEnv, sig: FnSig) -> bool = match (
+    !sig.is_local || sig.is_foreign || sig.is_cryptosafe || me.fnref_syms.contains(sig.sym_idx),
+    sig.ret_type,
+) {
+    (false, #tuple(ts)) -> ts.len == 2
+        && is_clean_tuple_slot(me, ts[0])
+        && is_clean_tuple_slot(me, ts[1])
+        && scan_fn_cx(a, it, me, sig, s1_type_word_is_rc(me, ts[0]) || s1_type_word_is_rc(me, ts[1])),
+    _ -> false,
+};
+
+/// Boxes [lv] to a single 64-bit word using direct `IR_F64_TO_BITS` for `#f64` when not `@cryptosafe`.
+box_tuple_slot_fast(me: ModuleEnv, em: Emit, lv: LowerVal) -> (Emit, int) | CompileErr = match lv {
+    #val(v, #f64) -> if !em.b.cryptosafe {
+        (b1, wv) = irb_emit(em.b, IR_F64_TO_BITS, TY_I64, v, 0, 0, 0, 0);
+        (Emit(b: b1, exts: em.exts), wv)
+    } else { box_val_to_word_env(me, em, lv) },
+    _ -> box_val_to_word_env(me, em, lv),
+};
+
+local coerce_slot_w(me: ModuleEnv, em: Emit, w: int, gt: S1Type, wt: S1Type) -> (Emit, int)
+    | CompileErr = if s1_word_repr_eq(gt, wt) { (em, w) } else {
+    (e0, uv) = unbox_word_to_val(me, em, w, gt);
+    coerce_and_box_word(me, e0, uv, wt)
+};
+
+local extract_tuple2_words(me: ModuleEnv, em: Emit, uval: LowerVal, ts: [S1Type]) -> (Emit, int, int)
+    | CompileErr = match uval {
+    #agg(ag) -> if ag.slots.len != 2 { err_lower("internal 2-tuple aggregate slot count mismatch") } else {
+        g0 = if ag.slot_types.len > 0 then ag.slot_types[0] else #any;
+        g1 = if ag.slot_types.len > 1 then ag.slot_types[1] else #any;
+        match coerce_slot_w(me, em, gi(ag.slots, 0, 0), g0, ts[0]) {
+            #err(e) -> #err(e),
+            (e1, lo) -> match coerce_slot_w(me, e1, gi(ag.slots, 1, 0), g1, ts[1]) {
+                #err(e) -> #err(e),
+                (e2, hi) -> (e2, lo, hi),
+            },
+        }
+    },
+    _ -> match coerce_and_box_word(me, em, uval, #tuple(ts)) {
+        #err(e) -> #err(e),
+        (em1, ptr) -> {
+            (b1, lo) = emit_load_typed_word(me, em1.b, ptr, 0, ts[0]);
+            (b2, hi) = emit_load_typed_word(me, b1, ptr, RC_LAYOUT[#wordBytes], ts[1]);
+            (Emit(b: b2, exts: em1.exts), lo, hi)
+        },
+    },
+};
+
+/// Emits function return ABI routing register-pair 2-tuple functions to `IR_RET_WORD`.
+emit_fn_return_fast(ro: LowerRo, em: Emit, val: LowerVal) -> Emit | CompileErr {
+    (me, fi) = (ro.mod_env, ro.cur_fn_idx);
+    sig = if fi >= 0 && fi < me.fns.len then me.fns[fi] else empty_fn_sig();
+    if sig.unit_idx != ro.unit_idx || !sig_uses_tuple2_ret_word(ro.arena, ro.it, me, sig) {
+        emit_fn_return_em(ro, em, val)
+    } else {
+        (gt, ms) = (val_type_of(val), s1_union_members_env(me.aliases, val_type_of(val)));
+        u_ok = ms.len > 1
+            && loop k {
+                initial .ok = false;
+                while k < ms.len && !ok;
+                ok' = s1_types_sound_compat(me, ms[k], ro.ret_type);
+            }.ok;
+        if !u_ok && !s1_types_coerce_compat(me, gt, ro.ret_type) {
+            m = "type mismatch in return value: expected `" ++ s1_type_describe(ro.ret_type);
+            err_check(m ++ "`, got `" ++ s1_type_describe(gt) ++ "`")
+        } else {
+            (eu, uv) = match val {
+                #tagged(_, pv, #union(_)) -> unbox_word_to_val(me, em, pv, ro.ret_type),
+                _ -> (em, val),
+            };
+            match ro.ret_type {
+                #tuple(ts) -> match extract_tuple2_words(me, eu, uv, ts) {
+                    #err(e) -> #err(e),
+                    (e1, lo, hi) -> Emit(
+                        b: irb_emit_ret_word_checked(e1.b, lo, hi, ro.wipe_vregs),
+                        exts: e1.exts,
+                    ),
+                },
+                _ -> emit_fn_return_em(ro, em, val),
+            }
+        }
+    }
+}
+
+local call_ret_non_tagged(ro: LowerRo, c: ExprCall) -> bool = match arena_expr(ro.arena, c.callee) {
+    #name(cs) -> {
+        (me, cn) = (ro.mod_env, interner_resolve_or_empty(ro.it, cs));
+        ovs = me.fn_overloads.get(cn) else #notFound -> [];
+        fi = me.fn_by_name.get(cn) else #notFound -> -1;
+        if ovs.len <= 1 && fi >= 0 && fi < me.fns.len {
+            rt = me.fns[fi].ret_type;
+            !s1_type_is_tagged(rt) && !(rt is #any)
+        } else { cn == "bitAnd" || cn == "bitOr" || cn == "bitXor" || cn == "shl" || cn == "shr" }
+    },
+    _ -> false,
+};
+
+local fld_nt(ro: LowerRo, env: Map(Utf8String, LowerVal), rec: ExprId, f: SymId) -> bool = match arena_expr(
+    ro.arena,
+    rec,
+) {
+    #name(ns) -> match env.get(interner_resolve_or_empty(ro.it, ns)) {
+        #boxed(_, #struct(sn)) -> {
+            sl = lookup_struct_layout(ro.mod_env, sn);
+            fp = sl.field_index.get(interner_resolve_or_empty(ro.it, f)) else #notFound -> -1;
+            ft = if fp >= 0 && fp < sl.field_types.len then sl.field_types[fp] else #any;
+            fp >= 0 && !s1_type_is_tagged(ft) && !(ft is #any)
+        },
+        _ -> false,
+    },
+    _ -> false,
+};
+
+local expr_non_tagged_safe(ro: LowerRo, env: Map(Utf8String, LowerVal), root: ExprId) -> bool {
+    me = ro.mod_env;
+    loop {
+        initial .wl: [ExprId] = [root];
+        initial .ok = true;
+        while wl.len > 0 && ok;
+        (eid, rest) = (gi(wl, wl.len - 1, -1), wl.slice(0, wl.len - 1));
+        (wl', ok') = match arena_expr(ro.arena, eid) {
+            (#int(_) | #float(_) | #bool(_) | #string(_)) -> (rest, ok),
+            #name(s) -> {
+                nm = interner_resolve_or_empty(ro.it, s);
+                k = match env.get(nm) {
+                    #notFound -> me.consts.contains(nm)
+                        || me.str_consts.contains(nm)
+                        || me.f64_consts.contains(nm),
+                    lv -> !s1_type_is_tagged(val_type_of(lv)) && !(val_type_of(lv) is #any),
+                };
+                (rest, k)
+            },
+            #field(ef) -> (rest, fld_nt(ro, env, ef.receiver, ef.field)),
+            #unary(u) -> (rest.push(u.operand), ok),
+            #binary(b) -> if b.op is #div || b.op is #mod then (rest, false) else (
+                rest.push(b.lhs).push(b.rhs),
+                ok,
+            ),
+            #if(ei) -> match ei.else_branch {
+                #none -> (rest, false),
+                eb -> (rest.push(ei.then_branch).push(eb), ok),
+            },
+            #block(blk) -> if blk.stmts.len == 0 {
+                match blk.tail { #none -> (rest, false), te -> (rest.push(te), ok) }
+            } else { (rest, false) },
+            #methodCall(mc) -> if interner_resolve_or_empty(ro.it, mc.method) == "push" {
+                (rest.push(mc.receiver), ok)
+            } else { (rest, false) },
+            #call(c) -> (rest, call_ret_non_tagged(ro, c)),
+            _ -> (rest, false),
+        };
+    }.ok
+}
+
+local bsv(env: Map(Utf8String, LowerVal), nm: Utf8String, sn: Utf8String) -> (Utf8String, int)
+    | #none = match env.get(nm) {
+    #boxed(p, #struct(bsn)) -> if bsn == sn then (nm, p) else #none,
+    _ -> #none,
+};
+
+local find_base(ro: LowerRo, env: Map(Utf8String, LowerVal), root: ExprId, sn: Utf8String) -> (
+    Utf8String,
+    int,
+)
+    | #none {
+    st = loop {
+        initial .wl: [ExprId] = [root];
+        initial .hnm = "";
+        initial .hp = -1;
+        initial .n = 0;
+        while wl.len > 0 && hnm == "" && n < 32;
+        (eid, rest) = (gi(wl, wl.len - 1, -1), wl.slice(0, wl.len - 1));
+        n' = n + 1;
+        (wl', hnm', hp') = match arena_expr(ro.arena, eid) {
+            #field(ef) -> match arena_expr(ro.arena, ef.receiver) {
+                #name(ns) -> match bsv(env, interner_resolve_or_empty(ro.it, ns), sn) {
+                    (nm, p) -> (rest, nm, p),
+                    #none -> (rest, hnm, hp),
+                },
+                _ -> (rest.push(ef.receiver), hnm, hp),
+            },
+            #methodCall(mc) -> (push_cargs(rest.push(mc.receiver), mc.args), hnm, hp),
+            #call(c) -> (push_cargs(rest, c.args), hnm, hp),
+            #if(ei) -> {
+                w1 = rest.push(ei.then_branch);
+                (match ei.else_branch { #none -> w1, eb -> w1.push(eb) }, hnm, hp)
+            },
+            #block(blk) -> (match blk.tail { #none -> rest, te -> rest.push(te) }, hnm, hp),
+            _ -> (rest, hnm, hp),
+        };
+    };
+    if st.hnm != "" then (st.hnm, st.hp) else #none
+}
+
+struct CtorScan { ok: bool, bnm: Utf8String, bp: int, upds: [FieldUpdate], unc: int, rcm: bool }
+
+local scan_arg(
+    ro: LowerRo,
+    env: Map(Utf8String, LowerVal),
+    sl: StructLayout,
+    a: CallArg,
+    sc: CtorScan,
+) -> CtorScan {
+    match (a.label, a.value) {
+        ((#none, _) | (_, #none)) -> sc with { ok = false },
+        (lsym, veid) -> {
+            fnm = interner_resolve_or_empty(ro.it, lsym);
+            fp = sl.field_index.get(fnm) else #notFound -> -1;
+            ft = if fp >= 0 && fp < sl.field_types.len then sl.field_types[fp] else #any;
+            id_hit = match arena_expr(ro.arena, veid) {
+                #field(ef) -> if interner_resolve_or_empty(ro.it, ef.field) == fnm {
+                    match arena_expr(ro.arena, ef.receiver) {
+                        #name(ns) -> bsv(env, interner_resolve_or_empty(ro.it, ns), sl.name),
+                        _ -> #none,
+                    }
+                } else { #none },
+                _ -> #none,
+            };
+            match id_hit {
+                (nm, p) -> if sc.bnm != "" && (sc.bnm != nm || sc.bp != p) { sc with { ok = false } } else {
+                    sc with { bnm = nm, bp = p, unc = sc.unc + 1 }
+                },
+                #none -> {
+                    bad_d = ft is #struct(_)
+                        && match arena_expr(ro.arena, veid) {
+                            #name(vs) -> env.get(interner_resolve_or_empty(ro.it, vs)) is #arr(_, _, _)
+                                | #val(_, #map(_, _)),
+                            _ -> false,
+                        };
+                    if bad_d
+                        || !s1_type_is_tagged(ft) && !(ft is #any) && !expr_non_tagged_safe(ro, env, veid) {
+                        sc with { ok = false }
+                    } else {
+                        sc1 = if s1_type_word_is_rc(ro.mod_env, ft) && !s1_type_is_tagged(ft) {
+                            match find_base(ro, env, veid, sl.name) {
+                                (nm, p) -> if sc.bnm == "" {
+                                    sc with { bnm = nm, bp = p, rcm = true }
+                                } else if sc.bnm == nm && sc.bp == p { sc with { rcm = true } } else { sc },
+                                #none -> sc,
+                            }
+                        } else { sc };
+                        u = FieldUpdate(path: [lsym], value: veid, span: a.span);
+                        sc1 with { upds = sc1.upds.push(u) }
+                    }
+                },
+            }
+        },
+    }
+}
+
+scan_ctor_with(
+    ro: LowerRo,
+    env: Map(Utf8String, LowerVal),
+    sl: StructLayout,
+    args: [CallArg],
+) -> CtorScan = loop k {
+    initial .sc = CtorScan(ok: true, bnm: "", bp: -1, upds: [], unc: 0, rcm: false);
+    initial .seen: Set(Utf8String) = Set();
+    while k < args.len && sc.ok;
+    (sc', seen') = match args[k].label {
+        #none -> (sc with { ok = false }, seen),
+        lsym -> {
+            fnm = interner_resolve_or_empty(ro.it, lsym);
+            if !sl.field_index.contains(fnm) || seen.contains(fnm) { (sc with { ok = false }, seen) } else {
+                (scan_arg(ro, env, sl, args[k], sc), seen.insert(fnm))
+            }
+        },
+    };
+}.sc;
+
+/// Returns `true` iff lambda body [e] is statically pure `#int` (no `#f64`/`#rat`/tags).
+lam_body_is_int(r: LowerRo, env: Map(Utf8String, LowerVal), ps: ([Utf8String], [S1Type]), e: ExprId) -> bool {
+    (pns, pts) = ps;
+    me = r.mod_env;
+    pm = loop k {
+        initial .m: Map(Utf8String, S1Type) = Map();
+        while k < pns.len && k < pts.len;
+        m' = m.set(pns[k], pts[k]);
+    }.m;
+    st = loop {
+        initial .wl: [ExprId] = [e];
+        initial .ok = true;
+        initial .n = 0;
+        while wl.len > 0 && ok && n < 32;
+        (eid, rest) = (gi(wl, wl.len - 1, -1), wl.slice(0, wl.len - 1));
+        n' = n + 1;
+        (wl', ok') = match arena_expr(r.arena, eid) {
+            #int(_) -> (rest, ok),
+            #name(s) -> {
+                nm = interner_resolve_or_empty(r.it, s);
+                t: S1Type = pm.get(nm)
+                    else #notFound -> match env.get(nm) {
+                        #notFound -> if me.consts.contains(nm) then #int else #any,
+                        lv -> val_type_of(lv),
+                    };
+                (rest, !s1_type_is_tagged(t) && s1_expand_alias(me.aliases, t) is #int)
+            },
+            #unary(u) -> if u.op is #neg then (rest.push(u.operand), ok) else (rest, false),
+            #binary(b) -> if b.op is #add || b.op is #sub || b.op is #mul {
+                (rest.push(b.lhs).push(b.rhs), ok)
+            } else { (rest, false) },
+            #block(blk) -> if blk.stmts.len == 0 {
+                match blk.tail { #none -> (rest, false), te -> (rest.push(te), ok) }
+            } else { (rest, false) },
+            #if(ei) -> match ei.else_branch {
+                #none -> (rest, false),
+                eb -> (rest.push(ei.then_branch).push(eb), ok),
+            },
+            _ -> (rest, false),
+        };
+    };
+    st.ok && st.wl.len == 0
+}
+
+/// Traces closure vreg [v] back to `s1_box_pair(IR_SYM_ADDR_PC32(sym), ep_v)`.
+trace_known_closure_pair(me: ModuleEnv, em: Emit, v: int) -> (int, bool, int) {
+    b = em.b;
+    pi = if !b.cryptosafe && v >= 0 && v < b.ops.len {
+        em.exts.by_name.get("s1_box_pair") else #notFound -> -1
+    } else { -1 };
+    ok = pi >= 0 && gi(b.ops, v, -1) == IR_CALL && gi(b.a0, v, -1) == me.fns.len + pi && gi(b.a2, v, 0) == 2;
+    cs = if ok then gi(b.a1, v, 0) else -1;
+    (cp, ep) = if cs >= 0 then (gi(b.call_args, cs, -1), gi(b.call_args, cs + 1, -1)) else (-1, -1);
+    if cp < 0 || cp >= b.ops.len || gi(b.ops, cp, -1) != IR_SYM_ADDR_PC32 { (-1, false, -1) } else {
+        sym = gi(b.imm, cp, -1);
+        ep0 = ep >= 0 && gi(b.ops, ep, -1) == IR_CONST_I64 && gi(b.imm, ep, -1) == 0;
+        orig = loop k {
+            initial .f = -1;
+            while k < me.fns.len && f < 0;
+            f' = if (me.fnref_syms.get(k) else #notFound -> -1) == sym then k else f;
+        }.f;
+        (sym, ep0, orig)
+    }
+}
+
+/// Emits a direct or indirect closure call (skipping env load when `ep0`, direct `IR_CALL` when safe).
+emit_clo_call_fast(
+    me: ModuleEnv,
+    em0: Emit,
+    p: int,
+    f: (S1Type, [S1Type]),
+    a: [LowerVal],
+    t: (int, bool, int),
+) -> (Emit, LowerVal) | CompileErr {
+    (rty, ptys) = f;
+    (ksym, ep0, orig) = t;
+    dir = ksym >= 0
+        && ksym < me.fns.len
+        && orig < 0
+        && (s1_type_word_is_rc(me, rty) || s1_type_word_is_int(me, rty));
+    (b1, cp) = if dir then (em0.b, -1) else irb_load_i64(em0.b, p, 0);
+    (b2, ep) = if ep0 { irb_const_i64(b1, 0) } else {
+        (ba, ev) = irb_load_i64(b1, p, RC_LAYOUT[#wordBytes]);
+        (irb_mark_rc(ba, ev, RC_KIND[#ptr]), ev)
+    };
+    match box_clo_call_args(me, Emit(b: b2, exts: em0.exts), ep, ptys, a) {
+        #err(e) -> #err(e),
+        (eb, ws) -> {
+            (b3, rw) = if dir {
+                (bp, cs, cl) = irb_push_call_args(eb.b, ws);
+                irb_emit(bp, IR_CALL, TY_I64, ksym, cs, cl, 0, 0)
+            } else { irb_emit_call_indirect(eb.b, cp, ws, TY_I64) };
+            unbox_word_to_val(me, Emit(b: emit_mark_word_ty(me, b3, rw, rty), exts: eb.exts), rw, rty)
+        },
+    }
+}
