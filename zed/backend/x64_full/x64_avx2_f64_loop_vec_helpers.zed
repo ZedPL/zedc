@@ -1,0 +1,500 @@
+//! Pure-Zed helpers for 4×`f64` AVX2+FMA loop vectorization (`zed/backend/x64_full/`, `PortCaps = []`).
+//!
+//! Provides:
+//! 1. Algorithmic VEX-128 (`vmovsd`, `vaddsd`, `vmulsd`, `vfmadd231sd`, `vaddpd`, `vunpckhpd`) and
+//!    `vextractf128` encoders for horizontal 4-lane reductions and `n % 4` scalar cleanup loops.
+//! 2. Byte-exact x86-64 + multi-byte NOP + VEX-128 + VEX-256 stream verifier (`verify_avx2_f64_stream`)
+//!    proving zero unknown bytes, zero unauthorized FMA ops, and `vzeroupper` before `ret`.
+//! 3. Dominator-based multi-block natural-loop IR analyzer (`analyze_avx2_f64_loop_fn`) that detects unit-
+//!    stride `f64` dot, sum, AXPY, map-add, map-mul, and scale loops in standalone OR post-`raw_farr_hoist`
+//!    guarded CFGs, failing closed on `@cryptosafe`, `#secret` taint, missing ISA bits, or non-unit strides.
+
+PortCaps = [];
+
+import bytes_util.{fits_i32, gi};
+import decode.{decode_inst};
+import decode_mem.{byte_at, decode_mem_op};
+import encode_simd.{calc_modrm_rr, emit_modrm_mem, reg_ok};
+import inst.{CC};
+import ir.{IR, IrFunc, TY, ir_is_call};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_propagate_secret};
+import isa_tiers.{FEAT, isa_has_features};
+import x64_enc_consts.{EVEX, MODRM, REGBITS, VEX};
+
+/// Supported 4×`f64` AVX2 loop kernel classes.
+type Avx2F64Kind = #dotFma | #dotMulAdd | #sumF64 | #axpyFma | #axpyMulAdd | #mapAdd | #mapMul | #scaleF64;
+
+/// Fail-closed error tags for 4×`f64` AVX2 loop analysis, codegen, and verification.
+type Avx2F64Err = #invalidInst | #unsupportedFeature | #cryptosafeViolation | #noVectorizableLoop;
+
+/// Analyzed 4×`f64` loop vectorization plan produced by [analyze_avx2_f64_loop_fn].
+struct Avx2F64Plan {
+    kind: Avx2F64Kind,
+    hdr: int,
+    body: int,
+    ex: int,
+    use_fma: bool,
+    vec_width: int,
+    needs_alias_guard: bool,
+    host_features: int,
+}
+
+/// Verified byte-stream metrics returned by [verify_avx2_f64_stream] and kernel emitters.
+struct Avx2F64EmitStats {
+    total_bytes: int,
+    ymm_insts: int,
+    fma_insts: int,
+    vec_loads: int,
+    vec_stores: int,
+    scalar_tail_insts: int,
+    has_vzeroupper: bool,
+}
+
+local VK = {
+    #vmov_ld -> 16,
+    #vmov_st -> 17,
+    #vunpckhpd -> 21,
+    #vbc_or_ext -> 25,
+    #vxorpd -> 87,
+    #vaddpd -> 88,
+    #vmulpd -> 89,
+    #vzeroupper -> 119,
+    #vfmadd231pd -> 184,
+    #vfmadd231sd -> 185,
+    #vzu_p1 -> 248,
+};
+
+local b_at(buf: [int], off: int) -> int = byte_at(buf, off) else #decodeError -> @sentinel -1;
+
+// --- 1. Algorithmic VEX-128 Scalar Cleanup & Horizontal Reduction Encoders ---
+
+local emit_vex_c(buf: [int], reg: int, vvvv: int, rm: int, map: int, w: int, l: int, pp: int) -> [int] {
+    (r_inv, b_inv) = (1 - reg div REGBITS[#hi_step], 1 - rm div REGBITS[#hi_step]);
+    v_inv = REGBITS[#reg4_mask] - bitAnd(vvvv, REGBITS[#reg4_mask]);
+    l_bit = l * EVEX[#p1_fixed_bit];
+    if map == VEX[#map_0f] && w == 0 && b_inv == 1 {
+        buf.push(VEX[#vex2]).push(r_inv * VEX[#bit7] + v_inv * MODRM[#reg_step] + l_bit + pp)
+    } else {
+        p1 = r_inv * VEX[#bit7] + VEX[#bit6] + b_inv * VEX[#bit5] + map;
+        p2 = w * VEX[#bit7] + v_inv * MODRM[#reg_step] + l_bit + pp;
+        buf.push(VEX[#vex3]).push(p1).push(p2)
+    }
+}
+
+/// Encodes VEX-128 scalar `vmovsd xmm, [base + disp]` (`is_store=false`) or `vmovsd [base + disp], xmm`.
+avx2_enc_vmovsd_mem(buf: [int], xmm: int, base: int, disp: int, is_store: bool) -> [int] | #invalidInst {
+    if !reg_ok(xmm) || !reg_ok(base) || !fits_i32(disp) { #invalidInst } else {
+        opc = if is_store then VK[#vmov_st] else VK[#vmov_ld];
+        emit_modrm_mem(
+            emit_vex_c(buf, xmm, 0, base, VEX[#map_0f], 0, 0, VEX[#pp_f2]).push(opc),
+            xmm,
+            base,
+            disp,
+        )
+    }
+}
+
+/// Encodes VEX-128 `vaddsd` (`op=0`), `vmulsd` (`op=1`), `vaddpd` (`op=2`), `vunpckhpd` (`op=3`), or
+/// `vfmadd231sd` (`op=4`).
+avx2_enc_vex128_rrr(buf: [int], op: int, dst: int, s1: int, s2: int) -> [int] | #invalidInst {
+    if !reg_ok(dst) || !reg_ok(s1) || !reg_ok(s2) { #invalidInst } else if op == 4 {
+        emit_vex_c(buf, dst, s1, s2, VEX[#map_0f38], 1, 0, VEX[#pp_66])
+            .push(VK[#vfmadd231sd])
+            .push(calc_modrm_rr(dst, s2))
+    } else {
+        (pp, opc) = if op == 0 { (VEX[#pp_f2], VK[#vaddpd]) } else if op == 1 {
+            (VEX[#pp_f2], VK[#vmulpd])
+        } else if op == 2 { (VEX[#pp_66], VK[#vaddpd]) } else { (VEX[#pp_66], VK[#vunpckhpd]) };
+        emit_vex_c(buf, dst, s1, s2, VEX[#map_0f], 0, 0, pp).push(opc).push(calc_modrm_rr(dst, s2))
+    }
+}
+
+/// Encodes `vextractf128 xmm_dst, ymm_src, imm8` (`VEX.256.66.0F3A.W0 19 /r ib`).
+avx2_enc_vextractf128(buf: [int], dst_xmm: int, src_ymm: int, imm8: int) -> [int] | #invalidInst {
+    if !reg_ok(dst_xmm) || !reg_ok(src_ymm) || imm8 < 0 || imm8 > 1 { #invalidInst } else {
+        emit_vex_c(buf, src_ymm, 0, dst_xmm, VEX[#map_0f3a], 0, 1, VEX[#pp_66])
+            .push(VK[#vbc_or_ext])
+            .push(calc_modrm_rr(src_ymm, dst_xmm))
+            .push(imm8)
+    }
+}
+
+/// Appends the canonical 4-lane horizontal `f64` sum reduction `ymm0 -> xmm0`.
+avx2_enc_hred4_f64(buf: [int]) -> [int] | #invalidInst {
+    b1 = match avx2_enc_vextractf128(buf, 1, 0, 1) { #invalidInst -> [], b -> b };
+    b2 = if b1.len > 0 then (avx2_enc_vex128_rrr(b1, 2, 0, 0, 1) else #invalidInst -> []) else [];
+    b3 = if b2.len > 0 then (avx2_enc_vex128_rrr(b2, 3, 1, 0, 0) else #invalidInst -> []) else [];
+    if b3.len > 0 then avx2_enc_vex128_rrr(b3, 0, 0, 0, 1) else #invalidInst
+}
+
+// --- 2. Byte-Exact x86-64 + Multi-Byte NOP + VEX-128 + VEX-256 Stream Verifier ---
+
+local struct VexStep { next_off: int, cls: int }
+
+local zeros_ok(buf: [int], off: int, cnt: int) -> bool = loop k {
+    initial .ok = true;
+    while k < cnt && ok;
+    ok' = b_at(buf, off + k) == 0;
+}.ok;
+
+/// Recognizes canonical Intel 1..9-byte alignment NOPs (`90`, `66 90`, `[66] 0F 1F ...`), returning length.
+local dec_canon_nop_len(buf: [int], off: int) -> int {
+    (b0, b1, b2) = (b_at(buf, off), b_at(buf, off + 1), b_at(buf, off + 2));
+    if b0 == 144 { 1 } else if b0 == 102 && b1 == 144 { 2 } else {
+        p = if b0 == 102 && b1 == 15 && b2 == 31 { 1 } else if b0 == 15 && b1 == 31 { 0 } else { -1 };
+        if p < 0 { 0 } else {
+            m = b_at(buf, off + p + 2);
+            z = off + p + 3;
+            if m == 0 && p == 0 { 3 } else if m == 64 && p == 0 && zeros_ok(buf, z, 1) { 4 } else if m == 68
+                && zeros_ok(buf, z, 2) { 5 + p } else if m == 128 && p == 0 && zeros_ok(buf, z, 4) {
+                7
+            } else if m == 132 && zeros_ok(buf, z, 5) { 8 + p } else { 0 }
+        }
+    }
+}
+
+local step_modrm(buf: [int], m_off: int, r: int, x: int, b: int, cls: int) -> VexStep {
+    m = b_at(buf, m_off);
+    if m < 0 { VexStep(next_off: -1, cls: 0) } else if m div MODRM[#mod_disp8] == MODRM[#mod_reg_val] {
+        VexStep(next_off: m_off + 1, cls:)
+    } else {
+        match decode_mem_op(buf, m_off, r, x, b) {
+            #decodeError -> VexStep(next_off: -1, cls: 0),
+            md -> VexStep(next_off: md.next_off, cls:),
+        }
+    }
+}
+
+local dec_vex_0f(buf: [int], m_off: int, r: int, x: int, b: int, l: int, pp: int, opc: int) -> VexStep {
+    if l == 1 && pp == VEX[#pp_66] {
+        cls = if opc == VK[#vmov_ld] { 3 } else if opc == VK[#vmov_st] { 4 } else if opc == VK[#vaddpd]
+            || opc == VK[#vmulpd]
+            || opc == VK[#vxorpd] { 1 } else { 0 };
+        if cls > 0 then step_modrm(buf, m_off, r, x, b, cls) else VexStep(next_off: -1, cls: 0)
+    } else if l == 0 && (pp == VEX[#pp_f2] || pp == VEX[#pp_66]) {
+        ok = pp == VEX[#pp_f2]
+            && (opc == VK[#vmov_ld] || opc == VK[#vmov_st] || opc == VK[#vaddpd] || opc == VK[#vmulpd])
+            || pp == VEX[#pp_66] && (opc == VK[#vaddpd] || opc == VK[#vunpckhpd]);
+        if ok then step_modrm(buf, m_off, r, x, b, 5) else VexStep(next_off: -1, cls: 0)
+    } else { VexStep(next_off: -1, cls: 0) }
+}
+
+/// Decodes one VEX-128/VEX-256 instruction payload; `cls`: `1`=ymm_alu, `2`=ymm_fma, `3`=ymm_ld, `4`=ymm_st,
+/// `5`=xmm_scalar, `6`=xmm_fma, `7`=vzeroupper.
+local dec_vex_step(buf: [int], off: int, allow_fma: bool) -> VexStep {
+    b0 = b_at(buf, off);
+    if b0 == VEX[#vex2] {
+        (p1, opc) = (b_at(buf, off + 1), b_at(buf, off + 2));
+        if p1 == VK[#vzu_p1] && opc == VK[#vzeroupper] { VexStep(next_off: off + 3, cls: 7) } else if p1 < 0
+            || opc < 0 { VexStep(next_off: -1, cls: 0) } else {
+            (r, l, pp) = (
+                1 - p1 div VEX[#bit7],
+                bitAnd(p1 div EVEX[#p1_fixed_bit], 1),
+                bitAnd(p1, VEX[#pp_mask]),
+            );
+            dec_vex_0f(buf, off + 3, r, 0, 0, l, pp, opc)
+        }
+    } else if b0 == VEX[#vex3] {
+        (p1, p2, opc) = (b_at(buf, off + 1), b_at(buf, off + 2), b_at(buf, off + 3));
+        if p1 < 0 || p2 < 0 || opc < 0 { VexStep(next_off: -1, cls: 0) } else {
+            (r, x, b, map) = (
+                1 - p1 div VEX[#bit7],
+                1 - bitAnd(p1 div VEX[#bit6], 1),
+                1 - bitAnd(p1 div VEX[#bit5], 1),
+                bitAnd(p1, VEX[#map_mask]),
+            );
+            (w, l, pp) = (
+                p2 div VEX[#bit7],
+                bitAnd(p2 div EVEX[#p1_fixed_bit], 1),
+                bitAnd(p2, VEX[#pp_mask]),
+            );
+            if map == VEX[#map_0f] && w == 0 { dec_vex_0f(buf, off + 4, r, x, b, l, pp, opc) } else if map
+                == VEX[#map_0f38]
+                && pp == VEX[#pp_66] {
+                cls = if w == 0 && l == 1 && opc == VK[#vbc_or_ext] { 1 } else if w == 1
+                    && l == 1
+                    && opc == VK[#vfmadd231pd]
+                    && allow_fma { 2 } else if w == 1 && l == 0 && opc == VK[#vfmadd231sd] && allow_fma {
+                    6
+                } else { 0 };
+                if cls > 0 then step_modrm(buf, off + 4, r, x, b, cls) else VexStep(next_off: -1, cls: 0)
+            } else if map == VEX[#map_0f3a]
+                && pp == VEX[#pp_66]
+                && w == 0
+                && l == 1
+                && opc == VK[#vbc_or_ext] {
+                s = step_modrm(buf, off + 4, r, x, b, 5);
+                if s.next_off > 0 && b_at(buf, s.next_off) >= 0 {
+                    VexStep(next_off: s.next_off + 1, cls: 5)
+                } else { VexStep(next_off: -1, cls: 0) }
+            } else { VexStep(next_off: -1, cls: 0) }
+        }
+    } else { VexStep(next_off: -1, cls: 0) }
+}
+
+/// Verifies every byte of emitted AVX2 4×`f64` machine code [buf], enforcing canonical decode, FMA policy,
+/// and `vzeroupper` before `ret`.
+verify_avx2_f64_stream(buf: [int], allow_fma: bool) -> Avx2F64EmitStats | #invalidInst {
+    if buf.len == 0 {
+        return #invalidInst;
+    };
+    st = loop {
+        initial .off = 0;
+        initial .ym = 0;
+        initial .fm = 0;
+        initial .ld = 0;
+        initial .st = 0;
+        initial .sc = 0;
+        initial .vz = false;
+        initial .dirty = false;
+        initial .bad = false;
+        while off < buf.len && !bad;
+        b0 = b_at(buf, off);
+        nl = dec_canon_nop_len(buf, off);
+        if nl > 0 {
+            off' = off + nl;
+        } else if b0 == VEX[#vex2] || b0 == VEX[#vex3] {
+            vs = dec_vex_step(buf, off, allow_fma);
+            if vs.next_off <= off {
+                bad' = true;
+            } else {
+                off' = vs.next_off;
+                ym' = ym + (if vs.cls >= 1 && vs.cls <= 4 then 1 else 0);
+                fm' = fm + (if vs.cls == 2 || vs.cls == 6 then 1 else 0);
+                ld' = ld + (if vs.cls == 3 then 1 else 0);
+                st' = st + (if vs.cls == 4 then 1 else 0);
+                sc' = sc + (if vs.cls == 5 || vs.cls == 6 then 1 else 0);
+                vz' = vz || vs.cls == 7;
+                dirty' = if vs.cls == 7 then false else if vs.cls >= 1 && vs.cls <= 4 then true else dirty;
+            };
+        } else {
+            match decode_inst(buf, off) {
+                #decodeError -> {
+                    bad' = true;
+                },
+                dr -> {
+                    off' = dr.next_off;
+                },
+            };
+        };
+    };
+    if st.bad || st.dirty { #invalidInst } else {
+        Avx2F64EmitStats(
+            total_bytes: buf.len,
+            ymm_insts: st.ym,
+            fma_insts: st.fm,
+            vec_loads: st.ld,
+            vec_stores: st.st,
+            scalar_tail_insts: st.sc,
+            has_vzeroupper: st.vz,
+        )
+    }
+}
+
+// --- 3. Multi-Block Natural-Loop IR Analyzer (Standalone & Post-`raw_farr_hoist`) ---
+
+local struct LpCx { f: IrFunc, d: DomTree, vb: [int], hdr: int, body: int, iv: int, hf: int }
+
+local op(f: IrFunc, v: int) -> int = if v >= 0 then gi(f.ops, v, -1) else -1;
+
+local a0(f: IrFunc, v: int) -> int = if v >= 0 then gi(f.a0, v, -1) else -1;
+
+local a1(f: IrFunc, v: int) -> int = if v >= 0 then gi(f.a1, v, -1) else -1;
+
+local a2(f: IrFunc, v: int) -> int = if v >= 0 then gi(f.a2, v, -1) else -1;
+
+local is_c64(f: IrFunc, v: int, val: int) -> bool = op(f, v) == IR[#const_i64] && gi(f.imm, v, 0) == val;
+
+local is_inv(cx: LpCx, v: int) -> bool {
+    b = if v >= 0 then gi(cx.vb, v, -1) else -1;
+    b >= 0 && b != cx.hdr && b != cx.body && ir_dom_dominates(cx.d, b, cx.hdr)
+}
+
+local is_sc8(f: IrFunc, v: int, iv: int) -> bool {
+    (o, x, y) = (op(f, v), a0(f, v), a1(f, v));
+    gi(f.imm, v, 0) == 0
+        && (o == IR[#shl] && x == iv && is_c64(f, y, 3)
+            || o == IR[#mul] && (x == iv && is_c64(f, y, 8) || y == iv && is_c64(f, x, 8)))
+}
+
+local addr_base(cx: LpCx, v: int) -> int {
+    f = cx.f;
+    if op(f, v) != IR[#add] || gi(f.imm, v, 0) != 0 { -1 } else {
+        (x, y) = (a0(f, v), a1(f, v));
+        if is_sc8(f, y, cx.iv) && is_inv(cx, x) { x } else if is_sc8(f, x, cx.iv) && is_inv(cx, y) {
+            y
+        } else { -1 }
+    }
+}
+
+local load_f64_base(cx: LpCx, v: int) -> int {
+    f = cx.f;
+    m = if op(f, v) == IR[#f64_from_bits] then a0(f, v) else v;
+    o = op(f, m);
+    ok = (o == IR[#load_f64] && m == v || o == IR[#load_i64] && m != v) && gi(f.imm, m, 0) == 0;
+    if ok then addr_base(cx, a0(f, m)) else -1
+}
+
+local phi_src_in(f: IrFunc, ji: int, dst: int) -> int {
+    (ps, pn) = (a1(f, ji), a2(f, ji));
+    loop k {
+        initial .hit = -1;
+        while k < pn && hit < 0;
+        if gi(f.phi_dsts, ps + k, -1) == dst {
+            hit' = gi(f.phi_srcs, ps + k, -1);
+        };
+    }.hit
+}
+
+local classify_red(cx: LpCx, acc: int, anx: int) -> Avx2F64Kind | #none {
+    (f, has_fma) = (cx.f, isa_has_features(cx.hf, FEAT[#fma]));
+    (o, x, y, z) = (op(f, anx), a0(f, anx), a1(f, anx), a2(f, anx));
+    if o == IR[#fma] && z == acc {
+        if load_f64_base(cx, x) >= 0 && load_f64_base(cx, y) >= 0 {
+            if has_fma then #dotFma else #dotMulAdd
+        } else { #none }
+    } else if o == IR[#fadd] && (x == acc || y == acc) {
+        rhs = if x == acc then y else x;
+        if op(f, rhs) == IR[#fmul] {
+            if load_f64_base(cx, a0(f, rhs)) >= 0 && load_f64_base(cx, a1(f, rhs)) >= 0 { #dotMulAdd } else {
+                #none
+            }
+        } else if load_f64_base(cx, rhs) >= 0 { #sumF64 } else { #none }
+    } else { #none }
+}
+
+local classify_store(cx: LpCx, sti: int) -> Avx2F64Kind | #none {
+    (f, has_fma) = (cx.f, isa_has_features(cx.hf, FEAT[#fma]));
+    (ob, sv) = (addr_base(cx, a0(f, sti)), a1(f, sti));
+    val = if op(f, sti) == IR[#store_f64] { sv } else if op(f, sv) == IR[#f64_to_bits] { a0(f, sv) } else {
+        -1
+    };
+    if ob < 0 || val < 0 || gi(f.imm, sti, 0) != 0 {
+        return #none;
+    };
+    (o, x, y, z) = (op(f, val), a0(f, val), a1(f, val), a2(f, val));
+    if o == IR[#fma] && load_f64_base(cx, z) == ob {
+        ok = load_f64_base(cx, x) >= 0 && is_inv(cx, y) || load_f64_base(cx, y) >= 0 && is_inv(cx, x);
+        if ok then if has_fma then #axpyFma else #axpyMulAdd else #none
+    } else if o == IR[#fadd] || o == IR[#fmul] {
+        (bx, by) = (load_f64_base(cx, x), load_f64_base(cx, y));
+        if o == IR[#fadd] && (bx == ob || by == ob) {
+            pr = if bx == ob then y else x;
+            if op(f, pr) == IR[#fmul] {
+                (p0, p1) = (a0(f, pr), a1(f, pr));
+                ok = load_f64_base(cx, p0) >= 0 && is_inv(cx, p1)
+                    || load_f64_base(cx, p1) >= 0 && is_inv(cx, p0);
+                if ok then #axpyMulAdd else #none
+            } else { #none }
+        } else if bx >= 0 && by >= 0 { if o == IR[#fadd] then #mapAdd else #mapMul } else if o == IR[#fmul]
+            && (bx >= 0 && is_inv(cx, y) || by >= 0 && is_inv(cx, x)) { #scaleF64 } else { #none }
+    } else { #none }
+}
+
+local body_scan_ok(f: IrFunc, taint: [int], bs: int, bl: int) -> (bool, int, int) {
+    r = loop k {
+        initial .ok = bl >= 2;
+        initial .stc = 0;
+        initial .sti = -1;
+        while k < bl - 1 && ok;
+        (i, o) = (bs + k, op(f, bs + k));
+        pure = o == IR[#const_i64]
+            || o == IR[#const_f64]
+            || (o == IR[#add] || o == IR[#mul] || o == IR[#shl]) && gi(f.imm, i, 0) == 0
+            || (o == IR[#load_i64] || o == IR[#load_f64]) && gi(f.imm, i, 0) == 0
+            || o == IR[#f64_from_bits]
+            || o == IR[#f64_to_bits]
+            || o == IR[#fadd]
+            || o == IR[#fmul]
+            || o == IR[#fma];
+        is_st = o == IR[#store_f64] || o == IR[#store_i64];
+        if gi(taint, i, 0) != 0 || ir_is_call(o) || !pure && !is_st {
+            ok' = false;
+        } else if is_st {
+            (stc', sti') = (stc + 1, i);
+        };
+    };
+    (r.ok, r.stc, r.sti)
+}
+
+local try_hdr_vec(f: IrFunc, d: DomTree, vb: [int], taint: [int], h: int, hf: int) -> Avx2F64Plan | #none {
+    (hs, hl) = (gi(f.block_start, h, 0), gi(f.block_len, h, 0));
+    (ci, bi) = (hs + hl - 2, hs + hl - 1);
+    if hl < 3
+        || op(f, ci) != IR[#cmp]
+        || op(f, bi) != IR[#br_if]
+        || a0(f, bi) != ci
+        || gi(taint, ci, 0) != 0 {
+        return #none;
+    };
+    (c0, c1, cc, t1, t2) = (a0(f, ci), a1(f, ci), a2(f, ci), a1(f, bi), a2(f, bi));
+    n_bp = loop k {
+        initial .c = 0;
+        while k < hl - 2 && op(f, hs + k) == IR[#block_param];
+        c' = c + 1;
+    }.c;
+    (body, ex) = if ir_dom_dominates(d, h, t1) && t1 != h && !ir_dom_dominates(d, t1, h) {
+        (t1, t2)
+    } else if ir_dom_dominates(d, h, t2) && t2 != h { (t2, t1) } else { (-1, -1) };
+    if n_bp != 1 && n_bp != 2 || body < 0 {
+        return #none;
+    };
+    (bs, bl) = (gi(f.block_start, body, 0), gi(f.block_len, body, 0));
+    j2 = bs + bl - 1;
+    if bl < 2 || op(f, j2) != IR[#jmp] || a0(f, j2) != h || a2(f, j2) != n_bp {
+        return #none;
+    };
+    (iv, acc) = if n_bp == 1 { (hs, -1) } else if gi(f.types, hs, 0) == TY[#i64]
+        && gi(f.types, hs + 1, 0) == TY[#f64] { (hs, hs + 1) } else if gi(f.types, hs + 1, 0) == TY[#i64]
+        && gi(f.types, hs, 0) == TY[#f64] { (hs + 1, hs) } else { (-1, -1) };
+    cx = LpCx(f:, d:, vb:, hdr: h, body:, iv:, hf:);
+    hi = if c0 == iv then c1 else if c1 == iv then c0 else -1;
+    cc_ok = c0 == iv && (cc == CC[#l] || cc == CC[#b] || cc == CC[#ge] || cc == CC[#ae])
+        || c1 == iv && (cc == CC[#g] || cc == CC[#a] || cc == CC[#le] || cc == CC[#be]);
+    inx = phi_src_in(f, j2, iv);
+    step1 = op(f, inx) == IR[#add]
+        && gi(f.imm, inx, 0) == 0
+        && (a0(f, inx) == iv && is_c64(f, a1(f, inx), 1) || a1(f, inx) == iv && is_c64(f, a0(f, inx), 1));
+    (bok, stc, sti) = if iv >= 0 && hi >= 0 && cc_ok && step1 && is_inv(cx, hi) {
+        body_scan_ok(f, taint, bs, bl)
+    } else { (false, 0, -1) };
+    kind_r = if !bok { #none } else if acc >= 0 && stc == 0 {
+        classify_red(cx, acc, phi_src_in(f, j2, acc))
+    } else if acc < 0 && stc == 1 { classify_store(cx, sti) } else { #none };
+    match kind_r {
+        #none -> #none,
+        k -> Avx2F64Plan(
+            kind: k,
+            hdr: h,
+            body:,
+            ex:,
+            use_fma: k is #dotFma || k is #axpyFma,
+            vec_width: 4,
+            needs_alias_guard: stc == 1,
+            host_features: hf,
+        ),
+    }
+}
+
+/// Analyzes [fn] for a 4×`f64` AVX2 vectorizable natural inner loop (standalone or post-`raw_farr_hoist`).
+analyze_avx2_f64_loop_fn(fn: IrFunc, host_features: int) -> Avx2F64Plan | Avx2F64Err {
+    if fn.cryptosafe { #cryptosafeViolation } else if !isa_has_features(host_features, FEAT[#avx2]) {
+        #unsupportedFeature
+    } else if fn.num_blocks < 3 || fn.ops.len < 6 { #noVectorizableLoop } else {
+        match (ir_build_dom_tree(fn), ir_build_block_map(fn)) {
+            ((d is DomTree), (vb is [int])) -> {
+                taint = ir_propagate_secret(fn);
+                res = loop h {
+                    initial .hit: Avx2F64Plan | #none = #none;
+                    while h < fn.num_blocks && hit is #none;
+                    if h > 0 && gi(d.tin, h, 0) > 0 {
+                        hit' = try_hdr_vec(fn, d, vb, taint, h, host_features);
+                    };
+                }.hit;
+                match res { #none -> #noVectorizableLoop, p -> p }
+            },
+            _ -> #noVectorizableLoop,
+        }
+    }
+}

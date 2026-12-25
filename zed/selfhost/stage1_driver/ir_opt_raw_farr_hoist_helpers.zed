@@ -1,0 +1,498 @@
+//! Fail-closed analysis helpers for invariant read-only flat-array base-pointer & length hoisting
+//! (`stage1_driver.ir_opt_raw_farr_hoist`, `PortCaps = []`).
+//!
+//! Detects loop-invariant read-only flat arrays (`len <= 512` proven flat or `S1_KIND_ARR` checked once in
+//! preheader) indexed inside counted inner loops (`i = lo..hi`) via `s1_arr_get`, `s1_farr_get`,
+//! `s1_arr_get_unchecked`, `s1_farr_get_unchecked`, `s1_arr_get_checked`, or `s1_arr_len`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_dom_dominates};
+import ir_validate.{ir_propagate_secret};
+import lower_bigint.{IR_INT_RC_GUARD, IR_RC_DUP_INLINE};
+import stage1_driver.ir_opt_flat_arr_raw_ptr_helpers.{fr_is_affine};
+import stage1_driver.ir_opt_int_licm_analysis.{
+    INT_LICM_SAFE_LIM,
+    int_licm_bti,
+    int_licm_is_inv0,
+    int_licm_phi_src,
+};
+import stage1_driver.ir_opt_mem_licm_helpers.{LicmEdges, licm_has_edge};
+
+/// Flat-array preheader guard mode (`0`: `[arr+0]==0`; `1`: `([arr-8]&m)==e`).
+RAW_FARR_GUARD = { #trie_null -> 0, #s1_flat_meta -> 1 };
+
+/// Hoistable array read site tags inside a counted loop body.
+RAW_FARR_SITE = { #i64 -> 0, #f64 -> 1, #i64_f64 -> 2, #word -> 3, #word_f64 -> 4, #len -> 5 };
+
+/// Flat-array header ABI descriptor parameterizing flat-tag/trie guard, `len`, and `data_ptr` offsets.
+struct RawFarrAbi {
+    guard_kind: int,
+    guard_off: int,
+    guard_mask: int,
+    guard_expect: int,
+    len_off: int,
+    data_ptr_off: int,
+    flat_len_thresh: int,
+}
+
+/// One distinct loop-invariant read-only candidate array hoisted into the loop preheader.
+struct RawFarrCand { arr_vreg: int, proven_flat: bool, known_len: int }
+
+/// One hoistable `s1_arr_get` / `s1_farr_get` / `s1_arr_get_checked` / `s1_arr_len` call site in the loop.
+struct RawFarrSite { inst_idx: int, arr_idx: int, idx_vreg: int, kind: int, aux_vreg: int, aux_f64_vreg: int }
+
+/// Complete analyzed plan for hoisting invariant flat-array base pointers & lengths out of a counted loop.
+struct RawFarrLoopPlan {
+    hdr: int,
+    pre: int,
+    lat: int,
+    ex: int,
+    in_lp: [int],
+    iv: int,
+    iv0: int,
+    hi: int,
+    step: int,
+    is_le: bool,
+    arrs: [RawFarrCand],
+    sites: [RawFarrSite],
+    live_out: [int],
+}
+
+local struct RfCtx {
+    f: IrFunc,
+    dom: DomTree,
+    vb: [int],
+    taint: [int],
+    pre: int,
+    in_lp: [int],
+    fc: int,
+    exts: [Utf8String],
+    abi: RawFarrAbi,
+}
+
+local mk_abi(gk: int, go: int, gm: int, ge: int, lo: int, dp: int) -> RawFarrAbi {
+    RawFarrAbi(
+        guard_kind: gk,
+        guard_off: go,
+        guard_mask: gm,
+        guard_expect: ge,
+        len_off: lo,
+        data_ptr_off: dp,
+        flat_len_thresh: 512,
+    )
+}
+
+/// Default flat-array ABI with `hdr->trie` at `+0` (`== NULL`), `len` at `+8`, and `data_ptr` at `+16`.
+raw_farr_abi_trie_null() -> RawFarrAbi = mk_abi(0, 0, 0, 0, 8, 16);
+
+/// Runtime `S1Arr` ABI (`rt_shim.c`): `meta` at `-8` (`(meta & 16392) == 16384`), `len` at `+0`, `data`
+/// `+16`.
+raw_farr_abi_s1_arr() -> RawFarrAbi = mk_abi(1, -8, 16392, 16384, 0, 16);
+
+local mk_site(i: int, ai: int, ix: int, kd: int, av: int, af: int) -> RawFarrSite {
+    RawFarrSite(inst_idx: i, arr_idx: ai, idx_vreg: ix, kind: kd, aux_vreg: av, aux_f64_vreg: af)
+}
+
+local ext_nm(exts: [Utf8String], fc: int, sym: int) -> Utf8String {
+    k = sym - fc;
+    if k >= 0 && k < exts.len then exts[k] else ""
+}
+
+local is_ro_get(nm: Utf8String) -> bool = nm == "s1_arr_get"
+    || nm == "s1_farr_get"
+    || nm == "s1_arr_get_unchecked"
+    || nm == "s1_farr_get_unchecked";
+
+local is_ro_rt(nm: Utf8String) -> bool = is_ro_get(nm)
+    || nm == "s1_arr_get_checked"
+    || nm == "s1_arr_len"
+    || nm == "s1_rc_dup"
+    || nm == "s1_int_dup"
+    || nm == "s1_f64_from_bits"
+    || nm == "s1_f64_to_bits";
+
+local is_flat_alloc(nm: Utf8String) -> bool = nm == "s1_farr_new"
+    || nm == "s1_arr_new_flat"
+    || nm == "s1_arr_from_words_rc"
+    || nm == "s1_arr_repeat_rc";
+
+local trace_root(f: IrFunc, v0: int, dpo: int) -> int = loop s {
+    initial .v = v0;
+    initial .go = true;
+    while s < 8 && go;
+    (o, x0, x1) = (gi(f.ops, v, -1), gi(f.a0, v, -1), gi(f.a1, v, -1));
+    if o == IR[#add] || o == IR[#sub] {
+        (o0, o1) = (gi(f.ops, x0, -1), gi(f.ops, x1, -1));
+        nx = if o0 == IR[#param] || o0 == IR[#load_i64] || o0 == IR[#call] { x0 } else if o1 == IR[#param]
+            || o1 == IR[#load_i64]
+            || o1 == IR[#call] { x1 } else { -1 };
+        (v', go') = if nx >= 0 then (nx, true) else (v, false);
+    } else if o == IR[#load_i64] && gi(f.imm, v, -1) == dpo {
+        v' = x0;
+    } else {
+        go' = false;
+    };
+}.v;
+
+local is_disjoint(cx: RfCtx, rt: int, arr: int) -> bool = rt >= 0
+    && rt != arr
+    && {
+        (o, ao) = (gi(cx.f.ops, rt, -1), gi(cx.f.ops, arr, -1));
+        o == IR[#param] && (ao == IR[#param] || ao == IR[#call] || ao == IR[#rodata_addr])
+            || o == IR[#call] && is_flat_alloc(ext_nm(cx.exts, cx.fc, gi(cx.f.a0, rt, -1)))
+    };
+
+local is_arr_ro(cx: RfCtx, arr: int) -> bool {
+    f = cx.f;
+    if !int_licm_is_inv0(cx.dom, cx.vb, cx.pre, cx.in_lp, arr)
+        || gi(f.secret, arr, 0) != 0
+        || gi(cx.taint, arr, 0) != 0 {
+        return false;
+    };
+    loop i {
+        initial .der = si(fill_ints(f.ops.len, 0), arr, 1);
+        initial .ok = true;
+        while i < f.ops.len && ok;
+        o = if gi(cx.in_lp, gi(cx.vb, i, -1), 0) != 0 then gi(f.ops, i, -1) else -1;
+        (u0, u1) = (gi(f.a0, i, -1), gi(f.a1, i, -1));
+        if o == IR[#load_i64] && gi(der, u0, 0) != 0 && gi(f.imm, i, -1) == cx.abi.data_ptr_off {
+            der' = si(der, i, 1);
+        } else if (o == IR[#add] || o == IR[#sub]) && (gi(der, u0, 0) != 0 || gi(der, u1, 0) != 0) {
+            der' = si(der, i, 1);
+        } else if o == IR[#store_i64] || o == IR[#store_f64] {
+            ok' = gi(der, u0, 0) == 0 && is_disjoint(cx, trace_root(f, u0, cx.abi.data_ptr_off), arr);
+        } else if o == IR[#call_indirect] || o == IR[#wipe] {
+            ok' = false;
+        } else if o >= 0 && ir_uses_call_args(o) {
+            nm = if o == IR[#call] || o == IR[#call_word] then ext_nm(cx.exts, cx.fc, u0) else "";
+            im = gi(f.imm, i, 0);
+            ro = o == IR[#call] && (im == IR_INT_RC_GUARD || im == IR_RC_DUP_INLINE) || is_ro_rt(nm);
+            if !ro {
+                ok' = loop a {
+                    initial .ca = true;
+                    while a < gi(f.a2, i, 0) && ca;
+                    ca' = gi(der, gi(f.call_args, u1 + a, -1), 0) == 0;
+                }.ca;
+            };
+        };
+    }.ok
+}
+
+local check_proven_flat(cx: RfCtx, arr: int) -> (bool, int) {
+    (f, o) = (cx.f, gi(cx.f.ops, arr, -1));
+    if o == IR[#rodata_addr] { (true, -1) } else if o != IR[#call] || gi(f.a2, arr, 0) < 1 {
+        (false, -1)
+    } else {
+        nm = ext_nm(cx.exts, cx.fc, gi(f.a0, arr, -1));
+        ai = if nm == "s1_arr_from_words_rc" && gi(f.a2, arr, 0) >= 2 then 1 else 0;
+        lv = gi(f.call_args, gi(f.a1, arr, 0) + ai, -1);
+        kl = if gi(f.ops, lv, -1) == IR[#const_i64] then gi(f.imm, lv, -1) else -1;
+        th = cx.abi.flat_len_thresh;
+        if nm == "s1_farr_new" || nm == "s1_arr_new_flat" {
+            (true, if kl > 0 && kl <= th then kl else -1)
+        } else if (nm == "s1_arr_repeat_rc" || nm == "s1_arr_from_words_rc") && kl >= 3 && kl <= th {
+            (true, kl)
+        } else { (false, -1) }
+    }
+}
+
+local loop_cfg_ok(
+    f: IrFunc,
+    d: DomTree,
+    e: LicmEdges,
+    h: int,
+    pre: int,
+    lp: [int],
+    be: int,
+    ex: int,
+) -> bool {
+    np = loop b {
+        initial .c = 0;
+        while b < f.num_blocks && c < 2;
+        c' = c + (if licm_has_edge(e, b, ex) then 1 else 0);
+    }.c;
+    ex_bp = gi(f.block_len, ex, 0) > 0 && gi(f.ops, gi(f.block_start, ex, 0), -1) == IR[#block_param];
+    if gi(lp, be, 0) == 0 || gi(lp, ex, 0) != 0 || ex <= pre || np != 1 || ex_bp {
+        return false;
+    };
+    st = loop b {
+        initial .ok = true;
+        initial .bc = 0;
+        initial .oc = 0;
+        while b < f.num_blocks && ok;
+        if gi(lp, b, 0) != 0 {
+            (bs, bl, o, t1, t2) = (
+                gi(f.block_start, b, 0),
+                gi(f.block_len, b, 0),
+                gi(e.top, b, -1),
+                gi(e.s0, b, -1),
+                gi(e.s1, b, -1),
+            );
+            bad_e = b != h && (t1 < 0 || gi(lp, t1, 0) == 0 || o == IR[#br_if] && gi(lp, t2, 0) == 0);
+            in_be = t1 >= 0 && t1 != h && gi(lp, t1, 0) != 0 && ir_dom_dominates(d, t1, b)
+                || t2 >= 0 && t2 != h && gi(lp, t2, 0) != 0 && ir_dom_dominates(d, t2, b);
+            has_s = loop k {
+                initial .s = false;
+                while k < bl && !s;
+                s' = gi(f.secret, bs + k, 0) != 0;
+            }.s;
+            (ok', bc', oc') = (
+                b > pre && ir_dom_dominates(d, h, b) && !bad_e && !in_be && !has_s,
+                bc + 1,
+                oc + bl,
+            );
+        };
+    };
+    st.ok && st.bc <= 64 && st.oc <= 512
+}
+
+local bump_if(m: [int], lp: [int], vb: [int], u: int, inc: bool) -> [int] = if u >= 0
+    && (inc || gi(lp, gi(vb, u, -1), 0) != 0) then si(m, u, gi(m, u, 0) + 1) else m;
+
+local scan_operands(f: IrFunc, vb: [int], lp: [int], only_out: bool) -> ([int], [int], [int]) {
+    n = f.ops.len;
+    st = loop i {
+        initial .cnt = fill_ints(n, 0);
+        initial .fb = fill_ints(n, -1);
+        initial .wh = fill_ints(n, -1);
+        while i < n;
+        if !only_out || gi(lp, gi(vb, i, -1), 0) == 0 {
+            (o, u0, u1, u2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+            c1 = if ir_uses_a0(o) then bump_if(cnt, lp, vb, u0, !only_out) else cnt;
+            c2 = if ir_uses_a1(o) then bump_if(c1, lp, vb, u1, !only_out) else c1;
+            c3 = if ir_uses_a2(o) then bump_if(c2, lp, vb, u2, !only_out) else c2;
+            cnt' = if ir_uses_call_args(o) || o == IR[#jmp] {
+                xs = if o == IR[#jmp] then f.phi_srcs else f.call_args;
+                loop k {
+                    initial .x = c3;
+                    while k < u2;
+                    x' = bump_if(x, lp, vb, gi(xs, u1 + k, -1), !only_out);
+                }.x
+            } else { c3 };
+            fb' = if !only_out && o == IR[#f64_from_bits] && u0 >= 0 then si(fb, u0, i) else fb;
+            wh' = if !only_out && o == IR[#word_hi] && u0 >= 0 {
+                si(wh, u0, if gi(wh, u0, -1) == -1 then i else -2)
+            } else { wh };
+        };
+    };
+    (st.cnt, st.fb, st.wh)
+}
+
+local collect_live_outs(f: IrFunc, vb: [int], hdr: int, lp: [int]) -> (bool, [int]) {
+    (lo, _, _) = scan_operands(f, vb, lp, true);
+    r = loop i {
+        initial .xs: [int] = [];
+        initial .ok = true;
+        while i < f.ops.len && ok;
+        if gi(lo, i, 0) != 0 {
+            (xs', ok') = if gi(vb, i, -1) == hdr && gi(f.ops, i, -1) == IR[#block_param] then (
+                xs.push(i),
+                true,
+            ) else (xs, false);
+        };
+    };
+    (r.ok, r.xs)
+}
+
+local detect_iv(cx: RfCtx, hdr: int, lat: int) -> [int] {
+    (f, hti) = (cx.f, int_licm_bti(cx.f, hdr));
+    (hs, cv) = (gi(f.block_start, hdr, 0), gi(f.a0, hti, -1));
+    if cv < hs || cv >= hti || gi(f.ops, cv, -1) != IR[#cmp] {
+        return [];
+    };
+    (c0, c1, cc) = (gi(f.a0, cv, -1), gi(f.a1, cv, -1), gi(f.a2, cv, -1));
+    l_ok = (cc == CC[#l] || cc == CC[#b] || cc == CC[#le] || cc == CC[#be])
+        && gi(f.ops, c0, -1) == IR[#block_param]
+        && gi(cx.vb, c0, -1) == hdr;
+    g_ok = (cc == CC[#g] || cc == CC[#a] || cc == CC[#ge] || cc == CC[#ae])
+        && gi(f.ops, c1, -1) == IR[#block_param]
+        && gi(cx.vb, c1, -1) == hdr;
+    (iv, hi, le) = if l_ok { (c0, c1, cc == CC[#le] || cc == CC[#be]) } else if g_ok {
+        (c1, c0, cc == CC[#ge] || cc == CC[#ae])
+    } else { (-1, -1, false) };
+    hok = int_licm_is_inv0(cx.dom, cx.vb, cx.pre, cx.in_lp, hi)
+        || gi(f.ops, hi, -1) == IR[#const_i64]
+            && gi(f.imm, hi, 0) > 0
+            && gi(f.imm, hi, 0) < INT_LICM_SAFE_LIM;
+    (iv0, nx) = (
+        int_licm_phi_src(f, int_licm_bti(f, cx.pre), iv),
+        int_licm_phi_src(f, int_licm_bti(f, lat), iv),
+    );
+    sv = if nx >= 0 && gi(f.ops, nx, -1) == IR[#add] {
+        if gi(f.a0, nx, -1) == iv then gi(f.a1, nx, -1) else if gi(f.a1, nx, -1) == iv then gi(
+            f.a0,
+            nx,
+            -1,
+        ) else -1
+    } else { -1 };
+    st = if sv >= 0 && gi(f.ops, sv, -1) == IR[#const_i64] then gi(f.imm, sv, 0) else 0;
+    if iv < 0
+        || !hok
+        || !(st == 1 || st == 2 || st == 4 || st == 8)
+        || !int_licm_is_inv0(cx.dom, cx.vb, cx.pre, cx.in_lp, iv0) { [] } else {
+        [iv, iv0, hi, st, if le then 1 else 0]
+    }
+}
+
+local add_arr(arrs: [RawFarrCand], cx: RfCtx, av: int) -> ([RawFarrCand], int) {
+    hit = loop k {
+        initial .idx = -1;
+        while k < arrs.len && idx < 0;
+        idx' = if arrs[k].arr_vreg == av then k else idx;
+    }.idx;
+    if hit >= 0 { (arrs, hit) } else {
+        (pf, kl) = check_proven_flat(cx, av);
+        (arrs.push(RawFarrCand(arr_vreg: av, proven_flat: pf, known_len: kl)), arrs.len)
+    }
+}
+
+local match_site(
+    cx: RfCtx,
+    iv: int,
+    i: int,
+    u: ([int], [int], [int]),
+    arrs: [RawFarrCand],
+    ss: [RawFarrSite],
+) -> ([RawFarrCand], [RawFarrSite]) {
+    (f, o) = (cx.f, gi(cx.f.ops, i, -1));
+    (us, fbu, whu) = u;
+    (nm, as0, al) = (ext_nm(cx.exts, cx.fc, gi(f.a0, i, -1)), gi(f.a1, i, 0), gi(f.a2, i, 0));
+    av = if al >= 1 then gi(f.call_args, as0, -1) else -1;
+    ix = if al >= 2 then gi(f.call_args, as0 + 1, -1) else -1;
+    if o == IR[#call] && nm == "s1_arr_len" && al == 1 && is_arr_ro(cx, av) {
+        (a1, ai) = add_arr(arrs, cx, av);
+        return (a1, ss.push(mk_site(i, ai, -1, 5, -1, -1)));
+    };
+    if !is_arr_ro(cx, av)
+        || !fr_is_affine(f, cx.dom, cx.vb, cx.pre, cx.in_lp, iv, ix, 0)
+        || gi(cx.taint, ix, 0) != 0 {
+        return (arrs, ss);
+    };
+    if o == IR[#call] && is_ro_get(nm) && al == 2 {
+        (a1, ai) = add_arr(arrs, cx, av);
+        fb = gi(fbu, i, -1);
+        fu = gi(f.types, i, 0) == TY[#i64]
+            && gi(us, i, 0) == 1
+            && fb >= 0
+            && gi(cx.in_lp, gi(cx.vb, fb, -1), 0) != 0;
+        kd = if gi(f.types, i, 0) == TY[#f64] { 1 } else if fu { 2 } else { 0 };
+        return (a1, ss.push(mk_site(i, ai, ix, kd, if fu then fb else -1, -1)));
+    };
+    if o == IR[#call_word] && nm == "s1_arr_get_checked" && al == 3 {
+        wh = gi(whu, i, -1);
+        if wh >= 0 && gi(cx.in_lp, gi(cx.vb, wh, -1), 0) != 0 && gi(us, i, 0) <= 2 {
+            (a1, ai) = add_arr(arrs, cx, av);
+            fb = gi(fbu, wh, -1);
+            fu = gi(us, wh, 0) == 1 && fb >= 0 && gi(cx.in_lp, gi(cx.vb, fb, -1), 0) != 0;
+            return (a1, ss.push(mk_site(i, ai, ix, if fu then 4 else 3, wh, if fu then fb else -1)));
+        };
+    };
+    (arrs, ss)
+}
+
+/// Versioning block layout computed for a hoisted counted loop.
+struct RfLay { ga: [int], lp: [int], gb: [int], bf: [int], bs: [int], bg: [int], ids: [int] }
+
+local map_seq(base: [int], blks: [int], off: int) -> [int] = loop k {
+    initial .m = base;
+    while k < blks.len;
+    m' = si(m, gi(blks, k, 0), off + k);
+}.m;
+
+/// Partitions blocks around [pl] into pre-loop, guard chain, fast loop, slow loop, and post-loop regions.
+rf_build_lay(nb: int, pl: RawFarrLoopPlan) -> RfLay {
+    pt = loop b {
+        initial .ga: [int] = [];
+        initial .lp: [int] = [];
+        initial .gb: [int] = [];
+        while b < nb;
+        if b < pl.pre {
+            ga' = ga.push(b);
+        } else if b > pl.pre {
+            (lp', gb') = if gi(pl.in_lp, b, 0) != 0 then (lp.push(b), gb) else (lp, gb.push(b));
+        };
+    };
+    (g0, fp, n) = (pl.pre + 1, pl.pre + 1 + pl.arrs.len * 3, pt.lp.len);
+    (fh, fe, sp, sh, se, ej) = (fp + 1, fp + 1 + n, fp + 2 + n, fp + 3 + n, fp + 3 + 2 * n, fp + 4 + 2 * n);
+    bm0 = for k in 0..<nb { if k <= pl.pre then k else 0 };
+    RfLay(
+        ga: pt.ga,
+        lp: pt.lp,
+        gb: pt.gb,
+        bf: map_seq(bm0, pt.lp, fh),
+        bs: map_seq(bm0, pt.lp, sh),
+        bg: map_seq(bm0, pt.gb, ej + 1),
+        ids: [g0, fp, fh, fe, sp, sh, se, ej],
+    )
+}
+
+local is_slow_tramp(f: IrFunc, e: LicmEdges, pre: int) -> bool = gi(f.block_len, pre, 0) == 1
+    && loop b {
+        initial .c = 0;
+        while b < f.num_blocks && c < 4;
+        c' = c + (if gi(e.top, b, -1) == IR[#br_if] && gi(e.s1, b, -1) == pre then 1 else 0);
+    }.c
+        >= 4;
+
+/// Analyzes natural loop `(hpl=[hdr,pre,lat], lp)` for flat-array base-pointer & length hoisting.
+rf_analyze_loop(
+    f: IrFunc,
+    d: DomTree,
+    vb: [int],
+    e: LicmEdges,
+    hpl: [int],
+    lp: [int],
+    fc: int,
+    exts: [Utf8String],
+    abi: RawFarrAbi,
+) -> RawFarrLoopPlan | #none {
+    (hdr, pre, lat, hti) = (hpl[0], hpl[1], hpl[2], int_licm_bti(f, hpl[0]));
+    (be, ex) = (gi(f.a1, hti, -1), gi(f.a2, hti, -1));
+    if gi(f.block_len, hdr, 0) <= 0
+        || gi(f.ops, hti, -1) != IR[#br_if]
+        || is_slow_tramp(f, e, pre)
+        || !loop_cfg_ok(f, d, e, hdr, pre, lp, be, ex) {
+        return #none;
+    };
+    (lo_ok, live_out) = collect_live_outs(f, vb, hdr, lp);
+    cx = RfCtx(f:, dom: d, vb:, taint: ir_propagate_secret(f), pre:, in_lp: lp, fc:, exts:, abi:);
+    ivi = if lo_ok then detect_iv(cx, hdr, lat) else [];
+    if ivi.len != 5 {
+        return #none;
+    };
+    (iv, iv0, hi, step, is_le) = (ivi[0], ivi[1], ivi[2], ivi[3], ivi[4] != 0);
+    u = scan_operands(f, vb, lp, false);
+    st = loop i {
+        initial .arrs: [RawFarrCand] = [];
+        initial .ss: [RawFarrSite] = [];
+        while i < f.ops.len;
+        o = gi(f.ops, i, -1);
+        if gi(lp, gi(vb, i, -1), 0) != 0
+            && gi(cx.taint, i, 0) == 0
+            && (o == IR[#call] || o == IR[#call_word]) {
+            (arrs', ss') = match_site(cx, iv, i, u, arrs, ss);
+        };
+    };
+    has_g = st.ss.any(s -> s.kind != 5);
+    if st.arrs.len == 0 || !has_g { #none } else {
+        RawFarrLoopPlan(
+            hdr:,
+            pre:,
+            lat:,
+            ex:,
+            in_lp: lp,
+            iv:,
+            iv0:,
+            hi:,
+            step:,
+            is_le:,
+            arrs: st.arrs,
+            sites: st.ss,
+            live_out:,
+        )
+    }
+}

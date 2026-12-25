@@ -1,0 +1,403 @@
+//! Pure-Zed x86-64 AVX2 4×`f64` (`ymm`) loop vectorizer & SysV AMD64 kernel codegen (`PortCaps = []`).
+//!
+//! Emits complete, 32-byte-aligned 4×`f64` AVX2+FMA and strict non-FMA (`vmulpd` + `vaddpd`) vector loops
+//! with runtime alias-overlap guards, 4-lane horizontal reductions, `n % 4` scalar cleanup loops (`vmovsd`,
+//! `vfmadd231sd`/`vmulsd`/`vaddsd`), and trailing `vzeroupper; ret`. Every GPR instruction is encoded via
+//! `encode.zed`, every 256-bit `ymm` op via `simd_avx2.zed`, and every emitted byte is self-verified via
+//! `verify_avx2_f64_stream` (fail-closed on `@cryptosafe` or missing AVX2/FMA capabilities).
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, append_ints, si};
+import encode.{encode_inst};
+import inst.{CC, OP, REG, X64Inst, inst_ri, inst_rr, inst_zero, mk_inst};
+import ir.{IrFunc};
+import isa_tiers.{FEAT, isa_has_features};
+import loop_align.{emit_nop_pad};
+import lower.{UnitImage};
+import simd_avx2.{
+    AVX2_OP,
+    Avx2EncErr,
+    Avx2Inst,
+    avx2_encode_checked,
+    mk_avx2_mem,
+    mk_avx2_rr,
+    mk_avx2_rrr,
+    mk_vzeroupper,
+};
+import x64_avx2_f64_loop_vec_helpers.{
+    Avx2F64EmitStats,
+    Avx2F64Err,
+    Avx2F64Kind,
+    Avx2F64Plan,
+    analyze_avx2_f64_loop_fn,
+    avx2_enc_hred4_f64,
+    avx2_enc_vex128_rrr,
+    avx2_enc_vmovsd_mem,
+    verify_avx2_f64_stream,
+};
+
+/// Combined result of analyzing, emitting, and verifying a 4×`f64` AVX2 loop kernel.
+struct Avx2F64VecResult { plan: Avx2F64Plan, unit: UnitImage, stats: Avx2F64EmitStats }
+
+local K = { #align32 -> 32, #mask -> 255 };
+
+local struct EmBuf { buf: [int], err: #ok | Avx2F64Err }
+
+local em0() -> EmBuf = EmBuf(buf: [], err: #ok);
+
+local em_gpr(e: EmBuf, insts: [X64Inst]) -> EmBuf {
+    if !(e.err is #ok) { e } else {
+        st = loop i {
+            initial .out = e.buf;
+            initial .ok = true;
+            while i < insts.len && ok;
+            match encode_inst(insts[i]) {
+                #invalidInst -> {
+                    ok' = false;
+                },
+                bs -> {
+                    out' = append_ints(out, bs);
+                },
+            };
+        };
+        if st.ok then EmBuf(buf: st.out, err: #ok) else EmBuf(buf: st.out, err: #invalidInst)
+    }
+}
+
+local em_jcc(e: EmBuf, cc: int) -> (EmBuf, int) {
+    e1 = em_gpr(e, [mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, cc, 0, 0)]);
+    (e1, e1.buf.len)
+}
+
+local em_p32(e: EmBuf, je: int, tgt: int) -> EmBuf {
+    if !(e.err is #ok) || je < 4 { e } else {
+        d = tgt - je;
+        b0 = si(si(e.buf, je - 4, bitAnd(d, K[#mask])), je - 3, bitAnd(shr(d, 8), K[#mask]));
+        b1 = si(si(b0, je - 2, bitAnd(shr(d, 16), K[#mask])), je - 1, bitAnd(shr(d, 24), K[#mask]));
+        EmBuf(buf: b1, err: #ok)
+    }
+}
+
+local em_align32(e: EmBuf) -> EmBuf {
+    if !(e.err is #ok) { e } else {
+        rem = e.buf.len mod K[#align32];
+        (out, _) = emit_nop_pad(e.buf, if rem == 0 then 0 else K[#align32] - rem)
+            else #invalidBudget -> @sentinel ((e.buf, 0));
+        EmBuf(buf: out, err: #ok)
+    }
+}
+
+local em_ymm(e: EmBuf, insts: [Avx2Inst], hf: int) -> EmBuf {
+    if !(e.err is #ok) { e } else {
+        ehf = if isa_has_features(hf, FEAT[#avx2]) then bitOr(hf, FEAT[#avx]) else hf;
+        st = loop i {
+            initial .out = e.buf;
+            initial .er: #ok | Avx2EncErr = #ok;
+            while i < insts.len && er is #ok;
+            (er', out') = match avx2_encode_checked(out, insts[i], ehf, false) {
+                (er1 is Avx2EncErr) -> (er1, out),
+                nb -> (er, nb),
+            };
+        };
+        match st.er {
+            #ok -> EmBuf(buf: st.out, err: #ok),
+            #invalidInst -> EmBuf(buf: st.out, err: #invalidInst),
+            #unsupportedFeature -> EmBuf(buf: st.out, err: #unsupportedFeature),
+            #cryptosafeViolation -> EmBuf(buf: st.out, err: #cryptosafeViolation),
+        }
+    }
+}
+
+local em_vmovsd(e: EmBuf, xmm: int, base: int, is_st: bool) -> EmBuf = if !(e.err is #ok) { e } else {
+    match avx2_enc_vmovsd_mem(e.buf, xmm, base, 0, is_st) {
+        #invalidInst -> EmBuf(buf: e.buf, err: #invalidInst),
+        nb -> EmBuf(buf: nb, err: #ok),
+    }
+};
+
+local em_v128(e: EmBuf, op: int, d: int, s1: int, s2: int) -> EmBuf = if !(e.err is #ok) { e } else {
+    match avx2_enc_vex128_rrr(e.buf, op, d, s1, s2) {
+        #invalidInst -> EmBuf(buf: e.buf, err: #invalidInst),
+        nb -> EmBuf(buf: nb, err: #ok),
+    }
+};
+
+local em_hred(e: EmBuf) -> EmBuf = if !(e.err is #ok) { e } else {
+    match avx2_enc_hred4_f64(e.buf) {
+        #invalidInst -> EmBuf(buf: e.buf, err: #invalidInst),
+        nb -> EmBuf(buf: nb, err: #ok),
+    }
+};
+
+/// Emits runtime overlap guard `0 < (out_r - src_r) < 32` (`jb rel32`) -> full scalar fallback.
+local em_alias(e: EmBuf, out_r: int, src_r: int) -> (EmBuf, int) {
+    e1 = em_gpr(
+        e,
+        [
+            inst_rr(OP[#mov_rr], REG[#r10], out_r),
+            inst_rr(OP[#sub_rr], REG[#r10], src_r),
+            inst_ri(OP[#sub_ri], REG[#r10], 1),
+            inst_ri(OP[#cmp_ri], REG[#r10], 31),
+        ],
+    );
+    em_jcc(e1, CC[#b])
+}
+
+local em_finish(e: EmBuf, j1: int, j2: int, hf: int) -> [int] | Avx2F64Err {
+    done = e.buf.len;
+    e1 = em_p32(em_p32(e, j1, done), j2, done);
+    e2 = em_gpr(em_ymm(e1, [mk_vzeroupper()], hf), [inst_zero(OP[#ret])]);
+    match e2.err { #ok -> e2.buf, (er is Avx2F64Err) -> er }
+}
+
+local vld(r: int, p: int) -> Avx2Inst = mk_avx2_mem(AVX2_OP[#vmovupd_load], r, p, 0);
+
+local vst(r: int, p: int) -> Avx2Inst = mk_avx2_mem(AVX2_OP[#vmovupd_store], r, p, 0);
+
+local v3(o: int, d: int, s1: int, s2: int) -> Avx2Inst = mk_avx2_rrr(o, d, s1, s2);
+
+/// Emits 4×`f64` dot product (`a: rdi, b: rsi, n: rdx -> xmm0`) in FMA (`vfmadd231pd`) or non-FMA
+/// (`vmulpd` + `vaddpd`) mode, with 4-lane horizontal reduction and `n % 4` scalar cleanup.
+local emit_dot_f64(use_fma: bool, hf: int) -> [int] | Avx2F64Err {
+    e0 = em_gpr(
+        em_ymm(em0(), [v3(AVX2_OP[#vxorpd_ymm], 0, 0, 0)], hf),
+        [inst_rr(OP[#test_rr], REG[#rdx], REG[#rdx])],
+    );
+    (e1, j_le) = em_jcc(e0, CC[#le]);
+    (e2, j_lt4) = em_jcc(em_gpr(e1, [inst_ri(OP[#cmp_ri], REG[#rdx], 4)]), CC[#l]);
+    e3 = em_align32(
+        em_gpr(e2, [inst_rr(OP[#mov_rr], REG[#rcx], REG[#rdx]), inst_ri(OP[#shr_ri], REG[#rcx], 2)]),
+    );
+    lp = e3.buf.len;
+    vops = if use_fma { [vld(1, REG[#rdi]), vld(2, REG[#rsi]), v3(AVX2_OP[#vfmadd231pd], 0, 1, 2)] } else {
+        [vld(1, REG[#rdi]), vld(2, REG[#rsi]), v3(AVX2_OP[#vmulpd], 1, 1, 2), v3(AVX2_OP[#vaddpd], 0, 0, 1)]
+    };
+    e4 = em_gpr(
+        em_ymm(e3, vops, hf),
+        [
+            inst_ri(OP[#add_ri], REG[#rdi], 32),
+            inst_ri(OP[#add_ri], REG[#rsi], 32),
+            inst_ri(OP[#sub_ri], REG[#rcx], 1),
+        ],
+    );
+    (e5, j_vlp) = em_jcc(e4, CC[#ne]);
+    e6 = em_hred(em_p32(e5, j_vlp, lp));
+    tchk = e6.buf.len;
+    (e7, j_tz) = em_jcc(em_gpr(em_p32(e6, j_lt4, tchk), [inst_ri(OP[#and_ri], REG[#rdx], 3)]), CC[#e]);
+    tlp = e7.buf.len;
+    e8 = em_vmovsd(em_vmovsd(e7, 1, REG[#rdi], false), 2, REG[#rsi], false);
+    e9 = if use_fma then em_v128(e8, 4, 0, 1, 2) else em_v128(em_v128(e8, 1, 1, 1, 2), 0, 0, 0, 1);
+    e10 = em_gpr(
+        e9,
+        [
+            inst_ri(OP[#add_ri], REG[#rdi], 8),
+            inst_ri(OP[#add_ri], REG[#rsi], 8),
+            inst_ri(OP[#sub_ri], REG[#rdx], 1),
+        ],
+    );
+    (e11, j_tlp) = em_jcc(e10, CC[#ne]);
+    em_finish(em_p32(e11, j_tlp, tlp), j_le, j_tz, hf)
+}
+
+/// Emits 4×`f64` sum reduction (`a: rdi, n: rsi -> xmm0`) using `vmovupd` + `vaddpd` + `n % 4` scalar tail.
+local emit_sum_f64(hf: int) -> [int] | Avx2F64Err {
+    e0 = em_gpr(
+        em_ymm(em0(), [v3(AVX2_OP[#vxorpd_ymm], 0, 0, 0)], hf),
+        [inst_rr(OP[#test_rr], REG[#rsi], REG[#rsi])],
+    );
+    (e1, j_le) = em_jcc(e0, CC[#le]);
+    (e2, j_lt4) = em_jcc(em_gpr(e1, [inst_ri(OP[#cmp_ri], REG[#rsi], 4)]), CC[#l]);
+    e3 = em_align32(
+        em_gpr(e2, [inst_rr(OP[#mov_rr], REG[#rcx], REG[#rsi]), inst_ri(OP[#shr_ri], REG[#rcx], 2)]),
+    );
+    lp = e3.buf.len;
+    e4 = em_gpr(
+        em_ymm(e3, [vld(1, REG[#rdi]), v3(AVX2_OP[#vaddpd], 0, 0, 1)], hf),
+        [inst_ri(OP[#add_ri], REG[#rdi], 32), inst_ri(OP[#sub_ri], REG[#rcx], 1)],
+    );
+    (e5, j_vlp) = em_jcc(e4, CC[#ne]);
+    e6 = em_hred(em_p32(e5, j_vlp, lp));
+    tchk = e6.buf.len;
+    (e7, j_tz) = em_jcc(em_gpr(em_p32(e6, j_lt4, tchk), [inst_ri(OP[#and_ri], REG[#rsi], 3)]), CC[#e]);
+    tlp = e7.buf.len;
+    e8 = em_v128(em_vmovsd(e7, 1, REG[#rdi], false), 0, 0, 0, 1);
+    e9 = em_gpr(e8, [inst_ri(OP[#add_ri], REG[#rdi], 8), inst_ri(OP[#sub_ri], REG[#rsi], 1)]);
+    (e10, j_tlp) = em_jcc(e9, CC[#ne]);
+    em_finish(em_p32(e10, j_tlp, tlp), j_le, j_tz, hf)
+}
+
+/// Emits alias-guarded 2-ptr store kernel (`out: rdi, x: rsi, n: rdx, alpha: xmm0 -> rax=n`): `mode=0` AXPY
+/// FMA, `mode=1` AXPY mul+add, `mode=2` scale `out[i] = alpha * x[i]`.
+local emit_2p_f64(mode: int, hf: int) -> [int] | Avx2F64Err {
+    e0 = em_gpr(
+        em0(),
+        [inst_rr(EXT_OP[#xor32_rr], REG[#rax], REG[#rax]), inst_rr(OP[#test_rr], REG[#rdx], REG[#rdx])],
+    );
+    (e1, j_le) = em_jcc(e0, CC[#le]);
+    e2 = em_ymm(
+        em_gpr(e1, [inst_rr(OP[#mov_rr], REG[#rax], REG[#rdx])]),
+        [mk_avx2_rr(AVX2_OP[#vbroadcastsd_rr], 0, 0)],
+        hf,
+    );
+    (e3, j_lt4) = em_jcc(em_gpr(e2, [inst_ri(OP[#cmp_ri], REG[#rdx], 4)]), CC[#l]);
+    (e4, j_al) = em_alias(e3, REG[#rdi], REG[#rsi]);
+    e5 = em_align32(
+        em_gpr(e4, [inst_rr(OP[#mov_rr], REG[#rcx], REG[#rdx]), inst_ri(OP[#shr_ri], REG[#rcx], 2)]),
+    );
+    lp = e5.buf.len;
+    vops: [Avx2Inst] = if mode == 0 {
+        [vld(1, REG[#rsi]), vld(2, REG[#rdi]), v3(AVX2_OP[#vfmadd231pd], 2, 0, 1), vst(2, REG[#rdi])]
+    } else if mode == 1 {
+        [
+            vld(1, REG[#rsi]),
+            vld(2, REG[#rdi]),
+            v3(AVX2_OP[#vmulpd], 1, 0, 1),
+            v3(AVX2_OP[#vaddpd], 2, 2, 1),
+            vst(2, REG[#rdi]),
+        ]
+    } else { [vld(1, REG[#rsi]), v3(AVX2_OP[#vmulpd], 1, 1, 0), vst(1, REG[#rdi])] };
+    e6 = em_gpr(
+        em_ymm(e5, vops, hf),
+        [
+            inst_ri(OP[#add_ri], REG[#rdi], 32),
+            inst_ri(OP[#add_ri], REG[#rsi], 32),
+            inst_ri(OP[#sub_ri], REG[#rcx], 1),
+        ],
+    );
+    (e7, j_vlp) = em_jcc(e6, CC[#ne]);
+    (e8, j_tz) = em_jcc(em_gpr(em_p32(e7, j_vlp, lp), [inst_ri(OP[#and_ri], REG[#rdx], 3)]), CC[#e]);
+    tlp = e8.buf.len;
+    e9 = em_vmovsd(em_p32(em_p32(e8, j_lt4, tlp), j_al, tlp), 1, REG[#rsi], false);
+    e10 = if mode == 2 { em_vmovsd(em_v128(e9, 1, 1, 1, 0), 1, REG[#rdi], true) } else {
+        e9a = em_vmovsd(e9, 2, REG[#rdi], false);
+        e9b = if mode == 0 then em_v128(e9a, 4, 2, 0, 1) else em_v128(em_v128(e9a, 1, 1, 0, 1), 0, 2, 2, 1);
+        em_vmovsd(e9b, 2, REG[#rdi], true)
+    };
+    e11 = em_gpr(
+        e10,
+        [
+            inst_ri(OP[#add_ri], REG[#rdi], 8),
+            inst_ri(OP[#add_ri], REG[#rsi], 8),
+            inst_ri(OP[#sub_ri], REG[#rdx], 1),
+        ],
+    );
+    (e12, j_tlp) = em_jcc(e11, CC[#ne]);
+    em_finish(em_p32(e12, j_tlp, tlp), j_le, j_tz, hf)
+}
+
+/// Emits dual-alias-guarded 3-ptr map kernel (`out: rdi, a: rsi, b: rdx, n: rcx -> rax=n`): `is_mul=false` ->
+/// `vaddpd`, `is_mul=true` -> `vmulpd`, with `n % 4` scalar cleanup.
+local emit_3p_map_f64(is_mul: bool, hf: int) -> [int] | Avx2F64Err {
+    e0 = em_gpr(
+        em0(),
+        [inst_rr(EXT_OP[#xor32_rr], REG[#rax], REG[#rax]), inst_rr(OP[#test_rr], REG[#rcx], REG[#rcx])],
+    );
+    (e1, j_le) = em_jcc(e0, CC[#le]);
+    (e2, j_lt4) = em_jcc(
+        em_gpr(e1, [inst_rr(OP[#mov_rr], REG[#rax], REG[#rcx]), inst_ri(OP[#cmp_ri], REG[#rcx], 4)]),
+        CC[#l],
+    );
+    (e3, j_a1) = em_alias(e2, REG[#rdi], REG[#rsi]);
+    (e4, j_a2) = em_alias(e3, REG[#rdi], REG[#rdx]);
+    e5 = em_align32(
+        em_gpr(e4, [inst_rr(OP[#mov_rr], REG[#r8], REG[#rcx]), inst_ri(OP[#shr_ri], REG[#r8], 2)]),
+    );
+    lp = e5.buf.len;
+    vop = if is_mul then AVX2_OP[#vmulpd] else AVX2_OP[#vaddpd];
+    e6 = em_gpr(
+        em_ymm(e5, [vld(0, REG[#rsi]), vld(1, REG[#rdx]), v3(vop, 0, 0, 1), vst(0, REG[#rdi])], hf),
+        [
+            inst_ri(OP[#add_ri], REG[#rdi], 32),
+            inst_ri(OP[#add_ri], REG[#rsi], 32),
+            inst_ri(OP[#add_ri], REG[#rdx], 32),
+            inst_ri(OP[#sub_ri], REG[#r8], 1),
+        ],
+    );
+    (e7, j_vlp) = em_jcc(e6, CC[#ne]);
+    (e8, j_tz) = em_jcc(em_gpr(em_p32(e7, j_vlp, lp), [inst_ri(OP[#and_ri], REG[#rcx], 3)]), CC[#e]);
+    tlp = e8.buf.len;
+    e9 = em_p32(em_p32(em_p32(e8, j_lt4, tlp), j_a1, tlp), j_a2, tlp);
+    e10 = em_vmovsd(
+        em_v128(
+            em_vmovsd(em_vmovsd(e9, 0, REG[#rsi], false), 1, REG[#rdx], false),
+            if is_mul then 1 else 0,
+            0,
+            0,
+            1,
+        ),
+        0,
+        REG[#rdi],
+        true,
+    );
+    e11 = em_gpr(
+        e10,
+        [
+            inst_ri(OP[#add_ri], REG[#rdi], 8),
+            inst_ri(OP[#add_ri], REG[#rsi], 8),
+            inst_ri(OP[#add_ri], REG[#rdx], 8),
+            inst_ri(OP[#sub_ri], REG[#rcx], 1),
+        ],
+    );
+    (e12, j_tlp) = em_jcc(e11, CC[#ne]);
+    em_finish(em_p32(e12, j_tlp, tlp), j_le, j_tz, hf)
+}
+
+/// Emits a verified standalone SysV AMD64 4×`f64` AVX2 `UnitImage` + [Avx2F64EmitStats] for [kind].
+emit_avx2_f64_loop_unit(kind: Avx2F64Kind, host_features: int, cryptosafe: bool) -> (
+    UnitImage,
+    Avx2F64EmitStats,
+)
+    | Avx2F64Err {
+    if cryptosafe {
+        return #cryptosafeViolation;
+    };
+    need_fma = kind is #dotFma || kind is #axpyFma;
+    req = if need_fma then bitOr(FEAT[#avx2], FEAT[#fma]) else FEAT[#avx2];
+    if !isa_has_features(host_features, req) {
+        return #unsupportedFeature;
+    };
+    raw = match kind {
+        #dotFma -> emit_dot_f64(true, host_features),
+        #dotMulAdd -> emit_dot_f64(false, host_features),
+        #sumF64 -> emit_sum_f64(host_features),
+        #axpyFma -> emit_2p_f64(0, host_features),
+        #axpyMulAdd -> emit_2p_f64(1, host_features),
+        #scaleF64 -> emit_2p_f64(2, host_features),
+        #mapAdd -> emit_3p_map_f64(false, host_features),
+        #mapMul -> emit_3p_map_f64(true, host_features),
+    };
+    match raw {
+        (e is Avx2F64Err) -> e,
+        code -> match verify_avx2_f64_stream(code, need_fma) {
+            #invalidInst -> #invalidInst,
+            stats -> (
+                UnitImage(
+                    code:,
+                    reloc_offs: [],
+                    reloc_kinds: [],
+                    reloc_syms: [],
+                    reloc_addends: [],
+                    callee_count: 0,
+                    spill_slots: 0,
+                    sub_rsp: 0,
+                    cryptosafe: false,
+                    host_features:,
+                ),
+                stats,
+            ),
+        },
+    }
+}
+
+/// End-to-end 4×`f64` AVX2 loop vectorizer: analyzes [fn] (standalone or post-`raw_farr_hoist`), emits a
+/// verified SysV AMD64 4×`f64` `ymm` kernel with `n % 4` scalar cleanup, and returns [Avx2F64VecResult].
+vectorize_avx2_f64_fn(fn: IrFunc, host_features: int) -> Avx2F64VecResult | Avx2F64Err {
+    match analyze_avx2_f64_loop_fn(fn, host_features) {
+        (e is Avx2F64Err) -> e,
+        plan -> match emit_avx2_f64_loop_unit(plan.kind, host_features, fn.cryptosafe) {
+            (e is Avx2F64Err) -> e,
+            (unit, stats) -> Avx2F64VecResult(plan:, unit:, stats:),
+        },
+    }
+}
