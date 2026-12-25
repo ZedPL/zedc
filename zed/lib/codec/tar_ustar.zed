@@ -1,0 +1,485 @@
+//! Pure-Zed (`PortCaps = []`) POSIX.1-1988 USTAR `.tar` archive encoder and decoder with 512-byte headers,
+//! octal checksum verification, prefix/name path splitting, multi-entry extraction, and round-trip laws
+//! (`zed/lib/codec/tar_ustar.zed`).
+
+PortCaps = [];
+
+/// Standard POSIX USTAR block size in bytes (`512`).
+TAR_BLOCK_SIZE = 512;
+
+/// Number of consecutive all-zero 512-byte blocks marking end of archive (`2`).
+TAR_EOF_BLOCKS = 2;
+
+/// Maximum byte length of the USTAR `name` header field (`100`).
+TAR_NAME_MAX = 100;
+
+/// Maximum byte length of the USTAR `prefix` header field (`155`).
+TAR_PREFIX_MAX = 155;
+
+/// Maximum byte length of the USTAR `linkname` header field (`100`).
+TAR_LINKNAME_MAX = 100;
+
+/// Maximum byte length of the USTAR `uname` and `gname` header fields (`32`).
+TAR_UNAME_MAX = 32;
+
+/// Maximum integer representable in a 7-digit octal field (`8^7 - 1 = 2097151`).
+TAR_MAX_OCTAL_7 = 2097151;
+
+/// Maximum integer representable in an 11-digit octal field (`8^11 - 1 = 8589934591`).
+TAR_MAX_OCTAL_11 = 8589934591;
+
+/// POSIX.1-1988 USTAR entry type flag.
+type TarEntryType = #file | #hardlink | #symlink | #charDev | #blockDev | #directory | #fifo | #contiguous;
+
+/// Fail-closed error union returned by USTAR header, checksum, path, encode, decode, and extraction APIs.
+type TarErr = #unalignedArchive
+    | #truncatedArchive
+    | #invalidEof
+    | #invalidHeaderLen
+    | #invalidMagic
+    | #invalidVersion
+    | #checksumMismatch(int)
+    | #invalidOctal
+    | #invalidTypeFlag(int)
+    | #emptyPath
+    | #pathTooLong
+    | #fieldTooLong
+    | #fieldOutOfRange
+    | #embeddedNul
+    | #badUtf8
+    | #sizeMismatch
+    | #unexpectedData
+    | #entryNotFound;
+
+/// Decoded or to-be-encoded 512-byte POSIX.1-1988 USTAR header metadata.
+struct TarHeader {
+    path: Utf8String,
+    mode: int = 420,
+    uid: int = 0,
+    gid: int = 0,
+    size: int = 0,
+    mtime: int = 0,
+    entry_type: TarEntryType = #file,
+    linkname: Utf8String = "",
+    uname: Utf8String = "",
+    gname: Utf8String = "",
+    devmajor: int = 0,
+    devminor: int = 0,
+}
+
+/// Single archive entry pairing its POSIX USTAR [header] with raw payload [data].
+struct TarEntry { header: TarHeader, data: Bytes }
+
+local type StepErr = #ok | TarErr;
+
+local C = {
+    #nul -> 0,
+    #space -> 32,
+    #slash -> 47,
+    #digit0 -> 48,
+    #digit7 -> 55,
+    #modeOff -> 100,
+    #uidOff -> 108,
+    #gidOff -> 116,
+    #sizeOff -> 124,
+    #mtimeOff -> 136,
+    #chkOff -> 148,
+    #chkEnd -> 156,
+    #typeOff -> 156,
+    #linkOff -> 157,
+    #magicOff -> 257,
+    #verOff -> 263,
+    #unameOff -> 265,
+    #gnameOff -> 297,
+    #devMajOff -> 329,
+    #devMinOff -> 337,
+    #prefixOff -> 345,
+    #padLen -> 12,
+    #maxFullPath -> 256,
+    #maxChkOct6 -> 262143,
+};
+
+local u8(v: int) -> int[0..=255] = if v >= 0 && v <= 255 { v } else { 0 };
+
+local b_at(bs: Bytes, i: int) -> int[0..=255] = bs.get(i) else #outOfBounds -> @sentinel 0;
+
+local repeat_byte(b: int[0..=255], n: int) -> Bytes = if n <= 0 { Bytes() } else {
+    loop {
+        initial .acc = Bytes();
+        initial .chunk = Bytes(b);
+        initial .rem = n;
+        while rem > 0;
+        acc' = if bitAnd(rem, 1) != 0 { acc ++ chunk } else { acc };
+        chunk' = if rem > 1 { chunk ++ chunk } else { chunk };
+        rem' = shr(rem, 1);
+    }.acc
+};
+
+local has_nul(bs: Bytes) -> bool = loop i {
+    initial .found = false;
+    while i < bs.len && !found;
+    found' = b_at(bs, i) == C[#nul];
+}.found;
+
+local ustar_magic() -> Bytes = Bytes(117, 115, 116, 97, 114, 0);
+
+local ustar_version() -> Bytes = Bytes(48, 48);
+
+local allows_data(et: TarEntryType) -> bool = match et { #file -> true, #contiguous -> true, _ -> false };
+
+local typeflag_to_byte(et: TarEntryType) -> int[0..=255] = match et {
+    #file -> 48,
+    #hardlink -> 49,
+    #symlink -> 50,
+    #charDev -> 51,
+    #blockDev -> 52,
+    #directory -> 53,
+    #fifo -> 54,
+    #contiguous -> 55,
+};
+
+local typeflag_from_byte(b: int) -> TarEntryType | TarErr = if b == 48 || b == 0 { #file } else if b == 49 {
+    #hardlink
+} else if b == 50 { #symlink } else if b == 51 { #charDev } else if b == 52 { #blockDev } else if b == 53 {
+    #directory
+} else if b == 54 { #fifo } else if b == 55 { #contiguous } else { #invalidTypeFlag(b) };
+
+local encode_fixed_str(s: Utf8String, width: int) -> Bytes | TarErr {
+    bs = s.bytes();
+    if bs.len > width { #fieldTooLong } else if has_nul(bs) { #embeddedNul } else {
+        bs ++ repeat_byte(0, width - bs.len)
+    }
+}
+
+local decode_cstr(block: Bytes, off: int, width: int) -> Utf8String | TarErr {
+    n = loop i {
+        initial .k = width;
+        while i < width && k == width;
+        k' = if b_at(block, off + i) == C[#nul] { i } else { k };
+    }.k;
+    match str_from_bytes(block.slice(off, off + n)) { #badEncoding -> #badUtf8, s -> s }
+}
+
+local encode_octal(val: int, digits: int, max_val: int, tail: Bytes) -> Bytes | TarErr {
+    if val < 0 || val > max_val { #fieldOutOfRange } else {
+        rev = loop i {
+            initial .v = val;
+            initial .ds: [int] = [];
+            while i < digits;
+            ds*.push(C[#digit0] + bitAnd(v, 7));
+            v' = shr(v, 3);
+        }.ds;
+        body = loop i {
+            initial .out = Bytes();
+            while i < digits;
+            out' = out ++ Bytes(u8(rev[digits - 1 - i]));
+        }.out;
+        body ++ tail
+    }
+}
+
+local decode_octal(block: Bytes, off: int, width: int, allow_empty: bool) -> int | TarErr {
+    st = loop i {
+        initial .mode = 0;
+        initial .val = 0;
+        initial .seen = false;
+        initial .bad = false;
+        while i < width && !bad && mode != 3;
+        b = b_at(block, off + i);
+        is_dig = b >= C[#digit0] && b <= C[#digit7];
+        if mode == 0 && b == C[#space] {
+            mode' = 0;
+        } else if b == C[#nul] {
+            mode' = 3;
+        } else if (mode == 0 || mode == 1) && is_dig {
+            mode' = 1;
+            val' = val * 8 + (b - C[#digit0]);
+            seen' = true;
+        } else if (mode == 1 || mode == 2) && b == C[#space] {
+            mode' = 2;
+        } else {
+            bad' = true;
+        }
+    };
+    if st.bad { #invalidOctal } else if !st.seen { if allow_empty { 0 } else { #invalidOctal } } else {
+        st.val
+    }
+}
+
+local checksum_raw(block: Bytes) -> int = loop i {
+    initial .acc = 0;
+    while i < TAR_BLOCK_SIZE;
+    acc' = acc + if i >= C[#chkOff] && i < C[#chkEnd] { C[#space] } else { b_at(block, i) };
+}.acc;
+
+local all_zero_from(archive: Bytes, off: int) -> bool = loop {
+    initial .p = off;
+    initial .ok = true;
+    while p < archive.len && ok;
+    ok' = tar_is_zero_block(archive.slice(p, p + TAR_BLOCK_SIZE));
+    p' = p + TAR_BLOCK_SIZE;
+}.ok;
+
+local scan_tar(archive: Bytes, keep_data: bool) -> [TarEntry] | TarErr {
+    if archive.len == 0 { #truncatedArchive } else if archive.len mod TAR_BLOCK_SIZE != 0 {
+        #unalignedArchive
+    } else {
+        st = loop {
+            initial .off = 0;
+            initial .done = false;
+            initial .entries: [TarEntry] = [];
+            initial .err: StepErr = #ok;
+            while off < archive.len && !done && err is #ok;
+            blk = archive.slice(off, off + TAR_BLOCK_SIZE);
+            if tar_is_zero_block(blk) {
+                if off + TAR_BLOCK_SIZE * TAR_EOF_BLOCKS > archive.len {
+                    err' = #truncatedArchive;
+                } else if !all_zero_from(archive, off + TAR_BLOCK_SIZE) {
+                    err' = #invalidEof;
+                } else {
+                    done' = true;
+                }
+            } else {
+                h = tar_decode_header(blk);
+                if h is TarErr {
+                    err' = h;
+                } else {
+                    pad = tar_padded_size(h.size);
+                    ds = off + TAR_BLOCK_SIZE;
+                    if ds + pad > archive.len {
+                        err' = #truncatedArchive;
+                    } else {
+                        payload = if keep_data { archive.slice(ds, ds + h.size) } else { Bytes() };
+                        entries*.push(TarEntry(header: h, data: payload));
+                        off' = ds + pad;
+                    }
+                }
+            }
+        };
+        e = st.err;
+        if e is TarErr { e } else if st.done { st.entries } else { #truncatedArchive }
+    }
+}
+
+/// Rounds a payload [size] in bytes up to the next 512-byte USTAR block boundary (`0` when `size <= 0`).
+tar_padded_size(size: int) -> int = if size <= 0 { 0 } else {
+    (size + TAR_BLOCK_SIZE - 1) / TAR_BLOCK_SIZE * TAR_BLOCK_SIZE
+};
+
+/// Constructs a regular-file [TarEntry] for [path] and [data] with default mode `0644` (`420`).
+tar_file_entry(path: Utf8String, data: Bytes) -> TarEntry = TarEntry(
+    header: TarHeader(path:, mode: 420, size: data.len, entry_type: #file),
+    data:,
+);
+
+/// Constructs a directory [TarEntry] for [path] with default mode `0755` (`493`) and empty payload.
+tar_dir_entry(path: Utf8String) -> TarEntry = TarEntry(
+    header: TarHeader(path:, mode: 493, size: 0, entry_type: #directory),
+    data: Bytes(),
+);
+
+/// Returns `true` iff [block] is exactly 512 zero bytes.
+tar_is_zero_block(block: Bytes) -> bool = block.len == TAR_BLOCK_SIZE
+    && loop i {
+        initial .ok = true;
+        while i < TAR_BLOCK_SIZE && ok;
+        ok' = b_at(block, i) == C[#nul];
+    }.ok;
+
+/// Joins USTAR [prefix] and [name] into a single archive path (`name` when [prefix] is empty).
+tar_join_path(prefix: Utf8String, name: Utf8String) -> Utf8String = if prefix.bytes().len == 0 { name } else {
+    prefix ++ "/" ++ name
+};
+
+/// Splits [path] into `(prefix, name)` fitting USTAR `prefix` (`<= 155` B) and `name` (`<= 100` B).
+tar_split_path(path: Utf8String) -> (Utf8String, Utf8String) | TarErr {
+    pb = path.bytes();
+    if pb.len == 0 { #emptyPath } else if has_nul(pb) { #embeddedNul } else if pb.len <= TAR_NAME_MAX {
+        ("", path)
+    } else if pb.len > C[#maxFullPath] { #pathTooLong } else {
+        lo = if pb.len - TAR_NAME_MAX - 1 > 1 { pb.len - TAR_NAME_MAX - 1 } else { 1 };
+        hi = if pb.len - 2 < TAR_PREFIX_MAX { pb.len - 2 } else { TAR_PREFIX_MAX };
+        split = loop {
+            initial .k = hi;
+            initial .pos = -1;
+            while k >= lo && pos < 0;
+            pos' = if b_at(pb, k) == C[#slash] { k } else { -1 };
+            k' = k - 1;
+        }.pos;
+        if split < 0 { #pathTooLong } else {
+            p_str = str_from_bytes(pb.slice(0, split)) else #badEncoding -> @sentinel "";
+            n_str = str_from_bytes(pb.slice(split + 1, pb.len)) else #badEncoding -> @sentinel "";
+            (p_str, n_str)
+        }
+    }
+}
+
+/// Computes the unsigned POSIX USTAR checksum of a 512-byte [block] (bytes `148..156` treated as spaces).
+tar_header_checksum(block: Bytes) -> int | TarErr = if block.len != TAR_BLOCK_SIZE {
+    #invalidHeaderLen
+} else { checksum_raw(block) };
+
+/// Returns `true` iff [block] is 512 bytes and its stored octal checksum matches [tar_header_checksum].
+tar_verify_checksum(block: Bytes) -> bool = if block.len != TAR_BLOCK_SIZE { false } else {
+    stored = decode_octal(block, C[#chkOff], 8, false);
+    if stored is int { stored == checksum_raw(block) } else { false }
+};
+
+local encode_header_tail(hdr: TarHeader, prefix: Utf8String) -> Bytes | TarErr {
+    l_b = encode_fixed_str(hdr.linkname, TAR_LINKNAME_MAX);
+    un_b = encode_fixed_str(hdr.uname, TAR_UNAME_MAX);
+    gn_b = encode_fixed_str(hdr.gname, TAR_UNAME_MAX);
+    dm_b = encode_octal(hdr.devmajor, 7, TAR_MAX_OCTAL_7, Bytes(0));
+    dn_b = encode_octal(hdr.devminor, 7, TAR_MAX_OCTAL_7, Bytes(0));
+    p_b = encode_fixed_str(prefix, TAR_PREFIX_MAX);
+    if l_b is TarErr { l_b } else if un_b is TarErr { un_b } else if gn_b is TarErr {
+        gn_b
+    } else if dm_b is TarErr { dm_b } else if dn_b is TarErr { dn_b } else if p_b is TarErr { p_b } else {
+        Bytes(typeflag_to_byte(hdr.entry_type))
+            ++ l_b
+            ++ ustar_magic()
+            ++ ustar_version()
+            ++ un_b
+            ++ gn_b
+            ++ dm_b
+            ++ dn_b
+            ++ p_b
+            ++ repeat_byte(0, C[#padLen])
+    }
+}
+
+/// Encodes [hdr] into a canonical 512-byte POSIX.1-1988 USTAR header block with computed octal checksum.
+tar_encode_header(hdr: TarHeader) -> Bytes | TarErr {
+    if !allows_data(hdr.entry_type) && hdr.size != 0 { #unexpectedData } else {
+        sp = tar_split_path(hdr.path);
+        if sp is TarErr { sp } else {
+            n_b = encode_fixed_str(sp[1], TAR_NAME_MAX);
+            m_b = encode_octal(hdr.mode, 7, TAR_MAX_OCTAL_7, Bytes(0));
+            u_b = encode_octal(hdr.uid, 7, TAR_MAX_OCTAL_7, Bytes(0));
+            g_b = encode_octal(hdr.gid, 7, TAR_MAX_OCTAL_7, Bytes(0));
+            s_b = encode_octal(hdr.size, 11, TAR_MAX_OCTAL_11, Bytes(0));
+            t_b = encode_octal(hdr.mtime, 11, TAR_MAX_OCTAL_11, Bytes(0));
+            tail = encode_header_tail(hdr, sp[0]);
+            if n_b is TarErr { n_b } else if m_b is TarErr { m_b } else if u_b is TarErr {
+                u_b
+            } else if g_b is TarErr { g_b } else if s_b is TarErr { s_b } else if t_b is TarErr {
+                t_b
+            } else if tail is TarErr { tail } else {
+                head = n_b ++ m_b ++ u_b ++ g_b ++ s_b ++ t_b;
+                draft = head ++ repeat_byte(32, 8) ++ tail;
+                chk = encode_octal(checksum_raw(draft), 6, C[#maxChkOct6], Bytes(0, 32));
+                if chk is TarErr { chk } else { head ++ chk ++ tail }
+            }
+        }
+    }
+}
+
+local decode_header_fields(block: Bytes, path: Utf8String) -> TarHeader | TarErr {
+    mode = decode_octal(block, C[#modeOff], 8, false);
+    uid = decode_octal(block, C[#uidOff], 8, false);
+    gid = decode_octal(block, C[#gidOff], 8, false);
+    size = decode_octal(block, C[#sizeOff], 12, false);
+    mtime = decode_octal(block, C[#mtimeOff], 12, false);
+    et = typeflag_from_byte(b_at(block, C[#typeOff]));
+    ln = decode_cstr(block, C[#linkOff], TAR_LINKNAME_MAX);
+    un = decode_cstr(block, C[#unameOff], TAR_UNAME_MAX);
+    gn = decode_cstr(block, C[#gnameOff], TAR_UNAME_MAX);
+    dm = decode_octal(block, C[#devMajOff], 8, true);
+    dn = decode_octal(block, C[#devMinOff], 8, true);
+    if mode is TarErr { mode } else if uid is TarErr { uid } else if gid is TarErr {
+        gid
+    } else if size is TarErr { size } else if mtime is TarErr { mtime } else if et is TarErr {
+        et
+    } else if !allows_data(et) && size != 0 { #unexpectedData } else if ln is TarErr {
+        ln
+    } else if un is TarErr { un } else if gn is TarErr { gn } else if dm is TarErr {
+        dm
+    } else if dn is TarErr { dn } else {
+        TarHeader(
+            path:,
+            mode:,
+            uid:,
+            gid:,
+            size:,
+            mtime:,
+            entry_type: et,
+            linkname: ln,
+            uname: un,
+            gname: gn,
+            devmajor: dm,
+            devminor: dn,
+        )
+    }
+}
+
+/// Validates and decodes a 512-byte POSIX.1-1988 USTAR header [block].
+tar_decode_header(block: Bytes) -> TarHeader | TarErr {
+    if block.len != TAR_BLOCK_SIZE { #invalidHeaderLen } else {
+        stored = decode_octal(block, C[#chkOff], 8, false);
+        if stored is TarErr { stored } else if stored != checksum_raw(block) {
+            #checksumMismatch(stored)
+        } else if block.slice(C[#magicOff], C[#verOff]) != ustar_magic() {
+            #invalidMagic
+        } else if block.slice(C[#verOff], C[#unameOff]) != ustar_version() { #invalidVersion } else {
+            name = decode_cstr(block, 0, TAR_NAME_MAX);
+            prefix = decode_cstr(block, C[#prefixOff], TAR_PREFIX_MAX);
+            if name is TarErr { name } else if prefix is TarErr { prefix } else {
+                path = tar_join_path(prefix, name);
+                if path.bytes().len == 0 { #emptyPath } else { decode_header_fields(block, path) }
+            }
+        }
+    }
+}
+
+/// Encodes [entries] into a complete POSIX USTAR `.tar` archive terminated by two 512-byte zero blocks.
+tar_encode(entries: [TarEntry]) -> Bytes | TarErr {
+    st = loop i {
+        initial .out = Bytes();
+        initial .err: StepErr = #ok;
+        while i < entries.len && err is #ok;
+        e = entries[i];
+        if !allows_data(e.header.entry_type) && (e.data.len != 0 || e.header.size != 0) {
+            err' = #unexpectedData;
+        } else if e.header.size != e.data.len {
+            err' = #sizeMismatch;
+        } else {
+            hb = tar_encode_header(e.header);
+            if hb is TarErr {
+                err' = hb;
+            } else {
+                pad = tar_padded_size(e.data.len) - e.data.len;
+                out' = out ++ hb ++ e.data ++ repeat_byte(0, pad);
+            }
+        }
+    };
+    e = st.err;
+    if e is TarErr { e } else { st.out ++ repeat_byte(0, TAR_BLOCK_SIZE * TAR_EOF_BLOCKS) }
+}
+
+/// Decodes all entries from a POSIX USTAR [archive] stream, validating headers, checksums, and EOF blocks.
+tar_decode(archive: Bytes) -> [TarEntry] | TarErr = scan_tar(archive, true);
+
+/// Lists all decoded [TarHeader] records from [archive] without copying entry payload data.
+tar_list(archive: Bytes) -> [TarHeader] | TarErr {
+    res = scan_tar(archive, false);
+    if res is TarErr { res } else { for i in 0..<res.len { res[i].header } }
+}
+
+/// Finds and returns the first [TarEntry] whose `header.path == path` in [archive].
+tar_find(archive: Bytes, path: Utf8String) -> TarEntry | TarErr {
+    entries = tar_decode(archive);
+    if entries is TarErr { entries } else {
+        idx = loop i {
+            initial .found = -1;
+            while i < entries.len && found < 0;
+            found' = if entries[i].header.path == path { i } else { -1 };
+        }.found;
+        if idx < 0 { #entryNotFound } else { entries[idx] }
+    }
+}
+
+/// Extracts the payload bytes of the first entry matching [path] in [archive].
+tar_extract(archive: Bytes, path: Utf8String) -> Bytes | TarErr {
+    entry = tar_find(archive, path);
+    if entry is TarErr { entry } else { entry.data }
+}
