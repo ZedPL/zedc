@@ -1,0 +1,500 @@
+//! Shared Low-ZIR (`x64_full.ir.IrFunc`) validation, buffer-pointer provenance, and structured CFG planning
+//! for `zir_to_ptx_lower.zed` and `zir_to_spirv_lower.zed` (`PortCaps = []`).
+
+PortCaps = [];
+
+import x64_full.bytes_util.{fill_ints, gi, si};
+import x64_full.inst.{CC};
+import x64_full.ir.{IR, IrFunc, TY, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2};
+import x64_full.ir_dom.{DomTree, ir_dom_block_term_targets, ir_dom_dominates};
+import x64_full.ir_validate.{IrValidInfo, ir_validate_with_dom};
+
+/// Shared numeric constants for GPU lowering analysis and SPIR-V structured CFG planning.
+local GH = { #align_8 -> 8, #syn_cont -> 1, #syn_sel -> 2, #syn_unreach -> 3 };
+
+/// Fail-closed errors returned by Low-ZIR -> PTX 8.0 and SPIR-V 1.6 kernel lowering.
+type ZirGpuError = #invalidIr
+    | #cryptoViolation
+    | #unsupportedHostCall
+    | #unsupportedHostSymbol
+    | #unsupportedGpuOp
+    | #invalidKernelParams
+    | #invalidBufferBase
+    | #unalignedAccess
+    | #irreducibleOrUnsupportedCfg;
+
+/// Validated GPU kernel lowering plan shared by both PTX 8.0 and SPIR-V 1.6 emitters.
+struct ZirGpuPlan {
+    is_ptr_mode: bool,
+    in_ty: int,
+    out_ty: int,
+    param_kind: [int],
+    ptr_buf: [int],
+    dom: DomTree,
+    max_phi_arity: int,
+    has_f64: bool,
+}
+
+/// Structured CFG and trampoline block plan enabling 100% Vulkan 1.3 valid SPIR-V 1.6 emission.
+struct ZirSpvCfg {
+    nb: int,
+    is_loop_hdr: [int],
+    loop_merge: [int],
+    loop_cont: [int],
+    sel_merge: [int],
+    jmp_tgt: [int],
+    br_t: [int],
+    br_f: [int],
+    syn_phi_blk: [int] = [],
+    syn_next: [int] = [],
+    emit_order: [int] = [],
+}
+
+local struct ParamRes { ptr_mode: bool, in_ty: int, pkind: [int], pbuf: [int] }
+
+local struct PtrRes { pb: [int] }
+
+local struct MemRes { in_ty: int, out_ty: int, max_phi: int, has_f64: bool }
+
+local struct CfgAcc {
+    cfg: ZirSpvCfg,
+    last_in_l: [int],
+    claimed: [int],
+    sk: [int] = [],
+    so: [int] = [],
+    su: [int] = [],
+    err: bool = false,
+}
+
+local cc_ok(cc: int, fp: bool) -> bool = cc >= CC[#b] && cc <= CC[#a]
+    || cc >= CC[#l] && cc <= CC[#g]
+    || fp && (cc == CC[#p] || cc == CC[#np]);
+
+local is_mem_op(op: int) -> bool = op == IR[#load_i64]
+    || op == IR[#load_f64]
+    || op == IR[#store_i64]
+    || op == IR[#store_f64];
+
+/// Fails closed on host-only Low-ZIR opcodes (heap calls, host symbols, BigInt slow paths, host ABI).
+local check_gpu_ops(fn: IrFunc) -> #ok | ZirGpuError {
+    code = loop i {
+        initial .err = 0;
+        while i < fn.ops.len && err == 0;
+        (op, u2, im) = (gi(fn.ops, i, -1), gi(fn.a2, i, -1), gi(fn.imm, i, 0));
+        is_c = ir_is_call(op)
+            || op == IR[#word_hi]
+            || op == IR[#tail_call]
+            || op == IR[#tail_call_indirect]
+            || op >= IR[#add] && op <= IR[#cmp] && im != 0;
+        is_u = op == IR[#wipe]
+            || op == IR[#ret_word]
+            || op == IR[#lzcnt]
+            || op == IR[#tzcnt]
+            || op == IR[#cmp] && !cc_ok(u2, false)
+            || op == IR[#fcmp] && !cc_ok(u2, true);
+        err' = if is_c { 1 } else if op >= IR[#rodata_addr] && op <= IR[#sym_addr_pc32] { 2 } else if is_u {
+            3
+        } else { 0 };
+    }.err;
+    if code == 1 { #unsupportedHostCall } else if code == 2 { #unsupportedHostSymbol } else if code == 3 {
+        #unsupportedGpuOp
+    } else { #ok }
+}
+
+/// Validates leading `IR_PARAM` declarations and classifies Mode A (scalar) vs Mode B (explicit buffer ptr).
+local analyze_params(fn: IrFunc) -> ParamRes | ZirGpuError {
+    (n, b0_len) = (fn.ops.len, gi(fn.block_len, 0, 0));
+    st = loop k {
+        initial .pkind = fill_ints(n, -1);
+        initial .pbuf = fill_ints(n, -1);
+        initial .seen = fill_ints(4, 0);
+        initial .cnt = 0;
+        initial .pm = false;
+        initial .in_ty = TY[#i64];
+        initial .ok = true;
+        while k < b0_len && ok && gi(fn.ops, k, -1) == IR[#param];
+        (idx, ty) = (gi(fn.imm, k, -1), gi(fn.types, k, -1));
+        m = if cnt == 0 then ty == TY[#word_ptr] else pm;
+        bad = idx < 0
+            || idx > 3
+            || gi(seen, idx, 1) != 0
+            || cnt == 0 && idx != 0
+            || m && (idx <= 1 && ty != TY[#word_ptr] || idx >= 2 && ty != TY[#i64])
+            || !m && (idx == 0 && ty == TY[#word_ptr] || idx >= 1 && ty != TY[#i64] || idx > 2);
+        if bad {
+            ok' = false;
+        } else {
+            pkind' = si(pkind, k, if m || idx == 0 then idx else idx + 1);
+            pbuf' = if m && idx <= 1 then si(pbuf, k, idx) else pbuf;
+            (seen', pm', in_ty', cnt') = (si(seen, idx, 1), m, if !m && idx == 0 then ty else in_ty, cnt + 1);
+        };
+    };
+    if !st.ok || st.cnt == 0 || st.pm && (gi(st.seen, 0, 0) == 0 || gi(st.seen, 1, 0) == 0) {
+        #invalidKernelParams
+    } else { ParamRes(ptr_mode: st.pm, in_ty: st.in_ty, pkind: st.pkind, pbuf: st.pbuf) }
+}
+
+/// Propagates buffer pointer provenance (`0=p_in`, `1=p_out`, `-1=scalar`) to fixpoint across ops and phis.
+local propagate_ptrs(fn: IrFunc, pbuf0: [int]) -> PtrRes | ZirGpuError {
+    res = loop p {
+        initial .pb = pbuf0;
+        initial .err = 0;
+        initial .chg = true;
+        while p < fn.num_blocks + 2 && err == 0 && chg;
+        st = loop i {
+            initial .cur = pb;
+            initial .e = 0;
+            initial .c = false;
+            while i < fn.ops.len && e == 0;
+            (op, u0, u1, u2) = (gi(fn.ops, i, -1), gi(fn.a0, i, -1), gi(fn.a1, i, -1), gi(fn.a2, i, -1));
+            old = gi(cur, i, -1);
+            if op == IR[#add] || op == IR[#sub] {
+                (b0, b1) = (gi(cur, u0, -1), gi(cur, u1, -1));
+                nv = if b0 >= 0 then b0 else b1;
+                bad = op == IR[#add] && b0 >= 0 && b1 >= 0 || op == IR[#sub] && b1 >= 0;
+                (cur', e', c') = if bad { (cur, 1, c) } else if nv != old { (si(cur, i, nv), e, true) } else {
+                    (cur, e, c)
+                };
+            } else if op == IR[#select] {
+                (b0, b1, b2) = (gi(cur, u0, -1), gi(cur, u1, -1), gi(cur, u2, -1));
+                bad = b0 >= 0 || (b1 >= 0 || b2 >= 0) && b1 != b2;
+                (cur', e', c') = if bad { (cur, 1, c) } else if b1 != old { (si(cur, i, b1), e, true) } else {
+                    (cur, e, c)
+                };
+            } else if op == IR[#jmp] {
+                phi = loop k {
+                    initial .pc = cur;
+                    initial .pe = 0;
+                    initial .pch = c;
+                    while k < u2 && pe == 0;
+                    (dv, sv) = (gi(fn.phi_dsts, u1 + k, -1), gi(fn.phi_srcs, u1 + k, -1));
+                    (bd, bs) = (gi(pc, dv, -1), gi(pc, sv, -1));
+                    (pc', pe', pch') = if bs >= 0 && bd >= 0 && bd != bs { (pc, 1, pch) } else if bs >= 0
+                        && bd != bs { (si(pc, dv, bs), pe, true) } else { (pc, pe, pch) };
+                };
+                (cur', e', c') = (phi.pc, phi.pe, phi.pch);
+            };
+        };
+        (pb', err', chg') = (st.cur, st.e, st.c);
+    };
+    if res.err != 0 then #invalidBufferBase else PtrRes(pb: res.pb)
+}
+
+/// Validates pointer uses, 8-byte alignment, phi agreement, return types, and infers buffer element types.
+local check_mem_and_types(fn: IrFunc, ptr_mode: bool, in_ty0: int, pb: [int]) -> MemRes | ZirGpuError {
+    st = loop i {
+        initial .err = 0;
+        initial .ret_ty = -1;
+        initial .in_i = 0;
+        initial .in_f = 0;
+        initial .out_i = 0;
+        initial .out_f = 0;
+        initial .max_phi = 0;
+        initial .has_f = false;
+        while i < fn.ops.len && err == 0;
+        (op, ty) = (gi(fn.ops, i, -1), gi(fn.types, i, 0));
+        (u0, u1, u2, im) = (gi(fn.a0, i, -1), gi(fn.a1, i, -1), gi(fn.a2, i, -1), gi(fn.imm, i, 0));
+        has_f' = has_f || ty == TY[#f64];
+        if is_mem_op(op) {
+            (b0, is_st) = (gi(pb, u0, -1), op == IR[#store_i64] || op == IR[#store_f64]);
+            if b0 < 0 || is_st && gi(pb, u1, -1) >= 0 {
+                err' = 1;
+            } else if im mod GH[#align_8] != 0 {
+                err' = 2;
+            } else {
+                f = if op == IR[#load_f64] || op == IR[#store_f64] then 1 else 0;
+                (in_f', in_i') = if b0 == 0 then (in_f + f, in_i + 1 - f) else (in_f, in_i);
+                (out_f', out_i') = if b0 == 0 then (out_f, out_i) else (out_f + f, out_i + 1 - f);
+            };
+        } else if op == IR[#ret] && !ptr_mode {
+            rt = gi(fn.types, u0, -1);
+            bad_r = gi(pb, u0, -1) >= 0 || rt == TY[#word_ptr] || ret_ty >= 0 && ret_ty != rt;
+            (err', ret_ty') = if bad_r then (1, ret_ty) else (err, rt);
+        } else if op == IR[#jmp] {
+            max_phi' = max(max_phi, u2);
+            bad_p = loop k {
+                initial .bad = false;
+                while k < u2 && !bad;
+                bad' = gi(pb, gi(fn.phi_dsts, u1 + k, -1), -1) != gi(pb, gi(fn.phi_srcs, u1 + k, -1), -1);
+            }.bad;
+            err' = if bad_p then 1 else err;
+        } else if op != IR[#add] && op != IR[#sub] && op != IR[#select] && op != IR[#ret] {
+            has_p = ir_uses_a0(op) && gi(pb, u0, -1) >= 0
+                || ir_uses_a1(op) && gi(pb, u1, -1) >= 0
+                || ir_uses_a2(op) && gi(pb, u2, -1) >= 0;
+            err' = if has_p then 1 else err;
+        };
+    };
+    if st.err == 1 { #invalidBufferBase } else if st.err == 2 { #unalignedAccess } else if !ptr_mode
+        && st.ret_ty < 0 { #invalidIr } else {
+        in_ty = if !ptr_mode then in_ty0 else if st.in_f > 0 && st.in_i == 0 then TY[#f64] else TY[#i64];
+        out_ty = if !ptr_mode then st.ret_ty else if st.out_f > 0
+            && st.out_i == 0 then TY[#f64] else TY[#i64];
+        MemRes(
+            in_ty:,
+            out_ty:,
+            max_phi: st.max_phi,
+            has_f64: st.has_f || in_ty == TY[#f64] || out_ty == TY[#f64],
+        )
+    }
+}
+
+/// Validates [fn] and produces a shared [ZirGpuPlan] for both PTX 8.0 and SPIR-V 1.6 lowering.
+zir_gpu_analyze(fn: IrFunc) -> ZirGpuPlan | ZirGpuError = match ir_validate_with_dom(fn) {
+    (info is IrValidInfo) -> match check_gpu_ops(fn) {
+        #ok -> match analyze_params(fn) {
+            (pr is ParamRes) -> match propagate_ptrs(fn, pr.pbuf) {
+                (pt is PtrRes) -> match check_mem_and_types(fn, pr.ptr_mode, pr.in_ty, pt.pb) {
+                    (mr is MemRes) -> ZirGpuPlan(
+                        is_ptr_mode: pr.ptr_mode,
+                        in_ty: mr.in_ty,
+                        out_ty: mr.out_ty,
+                        param_kind: pr.pkind,
+                        ptr_buf: pt.pb,
+                        dom: info.dom,
+                        max_phi_arity: mr.max_phi,
+                        has_f64: mr.has_f64,
+                    ),
+                    err -> err,
+                },
+                err -> err,
+            },
+            err -> err,
+        },
+        err -> err,
+    },
+    err -> err,
+};
+
+local is_back(dom: DomTree, u: int, v: int) -> bool = v >= 0 && ir_dom_dominates(dom, v, u);
+
+local nat_loop_exit(fn: IrFunc, dom: DomTree, hdr: int) -> (int, int) {
+    nb = fn.num_blocks;
+    sd = loop u {
+        initial .q: [int] = [];
+        initial .il = si(fill_ints(nb, 0), hdr, 1);
+        initial .mx = hdr;
+        while u < nb;
+        (_, t0, t1) = ir_dom_block_term_targets(fn, u);
+        if (t0 == hdr && is_back(dom, u, t0) || t1 == hdr && is_back(dom, u, t1)) && gi(il, u, 0) == 0 {
+            (il', q', mx') = (si(il, u, 1), q.push(u), max(mx, u));
+        };
+    };
+    res = loop {
+        initial .il = sd.il;
+        initial q = sd.q;
+        initial head = 0;
+        initial .mx = sd.mx;
+        while head < q.len;
+        cur = gi(q, head, 0);
+        head' = head + 1;
+        st = loop p {
+            initial .m_il = il;
+            initial .nq = q;
+            initial .m = mx;
+            while p < nb;
+            (_, t0, t1) = ir_dom_block_term_targets(fn, p);
+            if (t0 == cur || t1 == cur) && gi(m_il, p, 0) == 0 {
+                (m_il', nq', m') = (si(m_il, p, 1), nq.push(p), max(m, p));
+            };
+        };
+        (il', q', mx') = (st.m_il, st.nq, st.m);
+    };
+    ex = loop u {
+        initial .e = -1;
+        while u < nb && e != -2;
+        if gi(res.il, u, 0) != 0 {
+            (_, t0, t1) = ir_dom_block_term_targets(fn, u);
+            e1 = if t0 >= 0 && gi(res.il, t0, 0) == 0 { if e >= 0 && e != t0 then -2 else t0 } else { e };
+            e' = if e1 == -2 { -2 } else if t1 >= 0 && gi(res.il, t1, 0) == 0 {
+                if e1 >= 0 && e1 != t1 then -2 else t1
+            } else { e1 };
+        };
+    }.e;
+    (ex, res.mx)
+}
+
+local pdom_only_ret(pd: [int], x: int, nb: int, vx: int) -> bool = loop k {
+    initial .c = x;
+    while k <= nb && c < nb;
+    c' = gi(pd, c, vx);
+}.c
+    == vx;
+
+local pdom_lca(pd: [int], a0: int, b0: int, vx: int) -> int = loop k {
+    initial .a = a0;
+    initial .b = b0;
+    while k <= vx + 2 && a != b;
+    (a', b') = if a < b then (gi(pd, a, vx), b) else (a, gi(pd, b, vx));
+}.a;
+
+local compute_ipdom(fn: IrFunc, dom: DomTree, is_lh: [int], lm: [int]) -> [int] {
+    (nb, vx) = (fn.num_blocks, fn.num_blocks * 2);
+    loop k {
+        initial .pd = fill_ints(vx + 1, vx);
+        while k < nb;
+        b = nb - 1 - k;
+        (op, t0, t1) = ir_dom_block_term_targets(fn, b);
+        (s0, s1) = (if is_back(dom, b, t0) then nb + t0 else t0, if is_back(dom, b, t1) then nb + t1 else t1);
+        m = if gi(is_lh, b, 0) != 0 {
+            x = gi(lm, b, -1);
+            if x >= 0 && x < nb then x else vx
+        } else if op == IR[#jmp] { s0 } else if op == IR[#br_if] {
+            (r0, r1) = (pdom_only_ret(pd, s0, nb, vx), pdom_only_ret(pd, s1, nb, vx));
+            if r0 && !r1 { s1 } else if !r0 && r1 { s0 } else { pdom_lca(pd, s0, s1, vx) }
+        } else { vx };
+        pd' = si(pd, b, m);
+    }.pd
+}
+
+local add_syn(a: CfgAcc, kind: int, owner: int, pblk: int, nxt: int, ult: int) -> (CfgAcc, int) {
+    c = a.cfg;
+    nc = c with { syn_phi_blk = c.syn_phi_blk.push(pblk), syn_next = c.syn_next.push(nxt) };
+    (a with { cfg = nc, sk = a.sk.push(kind), so = a.so.push(owner), su = a.su.push(ult) }, c.nb + a.sk.len)
+}
+
+local init_loops_cfg(fn: IrFunc, dom: DomTree) -> CfgAcc {
+    nb = fn.num_blocks;
+    lh = loop u {
+        initial .h = fill_ints(nb, 0);
+        while u < nb;
+        (_, t0, t1) = ir_dom_block_term_targets(fn, u);
+        h1 = if is_back(dom, u, t0) then si(h, t0, 1) else h;
+        h' = if is_back(dom, u, t1) then si(h1, t1, 1) else h1;
+    }.h;
+    neg = fill_ints(nb, -1);
+    c0 = ZirSpvCfg(
+        nb:,
+        is_loop_hdr: lh,
+        loop_merge: neg,
+        loop_cont: neg,
+        sel_merge: neg,
+        jmp_tgt: neg,
+        br_t: neg,
+        br_f: neg,
+    );
+    a1 = loop h {
+        initial .a = CfgAcc(cfg: c0, last_in_l: neg, claimed: fill_ints(nb, 0));
+        while h < nb && !a.err;
+        if gi(lh, h, 0) != 0 {
+            (ex, mx) = nat_loop_exit(fn, dom, h);
+            if ex == -2 {
+                a' = a with { err = true };
+            } else {
+                (ac, cid) = add_syn(a, GH[#syn_cont], h, h, h, nb + h);
+                (am, mid, clm) = if ex >= 0 && gi(ac.claimed, ex, 0) == 0 {
+                    (ac, ex, si(ac.claimed, ex, 1))
+                } else {
+                    (au, uid) = add_syn(ac, GH[#syn_unreach], h, -1, -1, nb * 2);
+                    (au, uid, au.claimed)
+                };
+                nc = am.cfg with {
+                    loop_merge = si(am.cfg.loop_merge, h, mid),
+                    loop_cont = si(am.cfg.loop_cont, h, cid),
+                };
+                a' = am with { cfg = nc, last_in_l = si(am.last_in_l, h, mx), claimed = clm };
+            };
+        };
+    }.a;
+    loop u {
+        initial .a = a1;
+        while u < nb;
+        (op, t0, t1) = ir_dom_block_term_targets(fn, u);
+        c = a.cfg;
+        r0 = if is_back(dom, u, t0) then gi(c.loop_cont, t0, t0) else t0;
+        r1 = if is_back(dom, u, t1) then gi(c.loop_cont, t1, t1) else t1;
+        a' = if op == IR[#jmp] { a with { cfg = c with { jmp_tgt = si(c.jmp_tgt, u, r0) } } } else if op
+            == IR[#br_if] {
+            a with { cfg = c with { br_t = si(c.br_t, u, r0), br_f = si(c.br_f, u, r1) } }
+        } else { a };
+    }.a
+}
+
+local push_tramps(ord: [int], a: CfgAcc, ult: int) -> [int] = loop k {
+    initial .o = ord;
+    while k < a.sk.len;
+    idx = a.sk.len - 1 - k;
+    if gi(a.sk, idx, 0) == GH[#syn_sel] && gi(a.su, idx, -1) == ult {
+        o*.push(a.cfg.nb + idx);
+    };
+}.o;
+
+local build_emit_order(a: CfgAcc) -> [int] {
+    c = a.cfg;
+    eo0 = loop b {
+        initial .ord: [int] = [];
+        while b < c.nb;
+        o2 = push_tramps(ord, a, b).push(b);
+        ord' = loop j {
+            initial .o = o2;
+            while j < c.nb;
+            h = c.nb - 1 - j;
+            if gi(c.is_loop_hdr, h, 0) != 0 && gi(a.last_in_l, h, -1) == b {
+                o' = push_tramps(o, a, c.nb + h).push(gi(c.loop_cont, h, -1));
+            };
+        }.o;
+    }.ord;
+    loop k {
+        initial .o = eo0;
+        while k < a.sk.len;
+        if gi(a.sk, k, 0) == GH[#syn_unreach] {
+            o*.push(c.nb + k);
+        };
+    }.o
+}
+
+local rep_eq(xs: [int], u: int, old_v: int, new_v: int) -> [int] = if gi(xs, u, -1) == old_v then si(
+    xs,
+    u,
+    new_v,
+) else xs;
+
+/// Builds complete structured SPIR-V CFG (`OpLoopMerge`, `OpSelectionMerge`, trampolines, and emit order).
+zir_build_spv_cfg(fn: IrFunc, dom: DomTree) -> ZirSpvCfg | ZirGpuError {
+    (nb, vx) = (fn.num_blocks, fn.num_blocks * 2);
+    a0 = init_loops_cfg(fn, dom);
+    if a0.err { #irreducibleOrUnsupportedCfg } else {
+        pdom = compute_ipdom(fn, dom, a0.cfg.is_loop_hdr, a0.cfg.loop_merge);
+        a1 = loop b {
+            initial .a = a0;
+            while b < nb;
+            (op, _, _) = ir_dom_block_term_targets(fn, b);
+            if op == IR[#br_if] && gi(a.cfg.is_loop_hdr, b, 0) == 0 {
+                rm = gi(pdom, b, vx);
+                if rm == vx {
+                    (a2, uid) = add_syn(a, GH[#syn_unreach], b, -1, -1, vx);
+                    a' = a2 with { cfg = a2.cfg with { sel_merge = si(a2.cfg.sel_merge, b, uid) } };
+                } else if rm < nb && gi(a.claimed, rm, 0) == 0 {
+                    a' = a with {
+                        cfg = a.cfg with { sel_merge = si(a.cfg.sel_merge, b, rm) },
+                        claimed = si(a.claimed, rm, 1),
+                    };
+                } else {
+                    cur_t = loop k {
+                        initial .t = if rm >= nb && rm < vx then gi(a.cfg.loop_cont, rm - nb, -1) else rm;
+                        while k < a.sk.len;
+                        if gi(a.sk, k, 0) == GH[#syn_sel]
+                            && gi(a.su, k, -1) == rm
+                            && ir_dom_dominates(dom, gi(a.so, k, -1), b) {
+                            t' = nb + k;
+                        };
+                    }.t;
+                    (a2, tid) = add_syn(a, GH[#syn_sel], b, if rm < nb then rm else rm - nb, cur_t, rm);
+                    a3 = loop u {
+                        initial .cu = a2.cfg;
+                        while u < nb;
+                        if u != cur_t && ir_dom_dominates(dom, b, u) {
+                            cu' = cu with {
+                                jmp_tgt = rep_eq(cu.jmp_tgt, u, cur_t, tid),
+                                br_t = rep_eq(cu.br_t, u, cur_t, tid),
+                                br_f = rep_eq(cu.br_f, u, cur_t, tid),
+                            };
+                        };
+                    }.cu;
+                    a' = a2 with { cfg = a3 with { sel_merge = si(a3.sel_merge, b, tid) } };
+                };
+            };
+        }.a;
+        a1.cfg with { emit_order = build_emit_order(a1) }
+    }
+}
