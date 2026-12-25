@@ -1,0 +1,499 @@
+//! Fail-closed Low-ZIR Closure Devirtualization, Env Forwarding, Closure Inlining & Env-Box Elimination Pass
+//! (`PortCaps = []`).
+//!
+//! Performs four coordinated transformations across the workspace:
+//! 1. Interprocedural monomorphic closure parameter propagation across closed call chains.
+//! 2. Intra- & inter-procedural indirect-call devirtualization (`IR_CALL_INDIRECT` / `IR_TAIL_CALL_INDIRECT`
+//!    -> direct `IR_CALL` / `IR_TAIL_CALL`) + slot-1 closure env forwarding.
+//! 3. Direct inlining of devirtualized closure bodies at their call sites.
+//! 4. Fixpoint non-escaping closure-pair (`s1_box_pair*`) and closure-env (`s1_box_alloc*` / `zed_s1_alloc`)
+//!    heap-allocation elimination with exact Perceus RC preservation.
+//!
+//! Skips `@cryptosafe` functions verbatim and fail-closes every rewrite via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_validate};
+import stage1_driver.ir_opt_closure_devirt_helpers.{
+    CloBoxMeta,
+    CloSyms,
+    clo_analyze_interproc_params,
+    clo_can_inline_callee,
+    clo_is_box_call,
+    clo_is_pair_call,
+    clo_local_box_syms,
+    clo_match_box_alloc,
+    clo_match_slot_load,
+    clo_resolve_fnptr,
+    clo_resolve_syms,
+    clo_slice_has,
+    clo_slot_never_overwritten,
+    clo_compact_with_drop_expand,
+    clo_dce_dead_sym_addrs,
+    clo_slot_unclobbered,
+};
+import stage1_driver.ir_opt_inline_multi.{
+    inline_detarget_tail_calls,
+    inline_multi_block_call,
+    inline_single_block_call,
+};
+import stage1_driver.ir_opt_mem_licm_helpers.{ir_compact};
+import stage1_driver.lower_frames.{ExtPool};
+
+/// Summary counters returned by [optimize_closure_devirt_fn] and [optimize_closure_devirt_workspace].
+struct ClosureDevirtStats {
+    indirect_calls_devirt: int,
+    interproc_calls_devirt: int,
+    env_loads_forwarded: int,
+    closures_inlined: int,
+    env_boxes_eliminated: int,
+    closure_pairs_eliminated: int,
+    fns_skipped_cryptosafe: int,
+}
+
+local mk_st(
+    d: int,
+    p: int,
+    e: int,
+    n: int,
+    b: int,
+    c: int,
+    s: int,
+) -> ClosureDevirtStats = ClosureDevirtStats(
+    indirect_calls_devirt: d,
+    interproc_calls_devirt: p,
+    env_loads_forwarded: e,
+    closures_inlined: n,
+    env_boxes_eliminated: b,
+    closure_pairs_eliminated: c,
+    fns_skipped_cryptosafe: s,
+);
+
+/// Returns a zeroed [ClosureDevirtStats] record.
+closure_devirt_stats_zero() -> ClosureDevirtStats = mk_st(0, 0, 0, 0, 0, 0, 0);
+
+local add_st(a: ClosureDevirtStats, b: ClosureDevirtStats) -> ClosureDevirtStats = mk_st(
+    a.indirect_calls_devirt + b.indirect_calls_devirt,
+    a.interproc_calls_devirt + b.interproc_calls_devirt,
+    a.env_loads_forwarded + b.env_loads_forwarded,
+    a.closures_inlined + b.closures_inlined,
+    a.env_boxes_eliminated + b.env_boxes_eliminated,
+    a.closure_pairs_eliminated + b.closure_pairs_eliminated,
+    a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+);
+
+local collect_slot1_env(f: IrFunc, syms: CloSyms) -> ([int], [int]) {
+    r = loop i {
+        initial .ev = fill_ints(f.ops.len, -1);
+        initial .ed = fill_ints(f.ops.len, -1);
+        while i < f.ops.len;
+        if clo_is_pair_call(f, syms, i) {
+            ep = gi(f.call_args, gi(f.a1, i, 0) + 1, -1);
+            if ep >= 0 {
+                (ev', ed') = (si(ev, i, ep), si(ed, i, i));
+            };
+        } else if gi(f.ops, i, -1) == IR[#store_i64] && gi(f.imm, i, 0) == 8 {
+            bx = gi(f.a0, i, -1);
+            if clo_is_box_call(f, syms, bx) && gi(ev, bx, -1) < 0 {
+                (ev', ed') = (si(ev, bx, gi(f.a1, i, -1)), si(ed, bx, i));
+            };
+        };
+    };
+    (r.ev, r.ed)
+}
+
+local resolve_ind_callee(
+    f: IrFunc,
+    vblk: [int],
+    dom: DomTree,
+    syms: CloSyms,
+    bsym: [int],
+    fn_cnt: int,
+    fp: int,
+) -> (int, bool) {
+    ds = clo_resolve_fnptr(f, fp, fn_cnt, 0);
+    if ds >= 0 { (ds, false) } else {
+        (fb, fs) = clo_match_slot_load(f, syms, fp);
+        if fb >= 0 && fs == 0 {
+            s0 = gi(bsym, fb, -1);
+            if s0 >= 0 {
+                is_p = gi(f.ops, fb, -1) == IR[#param];
+                ok = if is_p then clo_slot_never_overwritten(f, fb, 0, fb) else clo_slot_unclobbered(
+                    f,
+                    vblk,
+                    dom,
+                    syms,
+                    fb,
+                    0,
+                    fb,
+                    fp,
+                );
+                if ok then (s0, is_p) else (-1, false)
+            } else { (-1, false) }
+        } else { (-1, false) }
+    }
+}
+
+local devirt_and_fwd_env(f: IrFunc, syms: CloSyms, fn_cnt: int, p_syms: [int]) -> (
+    IrFunc,
+    [int],
+    int,
+    int,
+    int,
+) {
+    (n, z_tgts) = (f.ops.len, fill_ints(fn_cnt, 0));
+    match ir_build_block_map(f) {
+        #invalidIr -> (f, z_tgts, 0, 0, 0),
+        vblk -> match ir_build_dom_tree(f) {
+            #invalidIr -> (f, z_tgts, 0, 0, 0),
+            dom -> {
+                bsym = clo_local_box_syms(f, syms, fn_cnt, p_syms);
+                (s1v, s1d) = collect_slot1_env(f, syms);
+                st = loop i {
+                    initial .ops = f.ops;
+                    initial .a0 = f.a0;
+                    initial .imm = f.imm;
+                    initial .dd = fill_ints(n, 0);
+                    initial .al = fill_ints(n, -1);
+                    initial .tgts = z_tgts;
+                    initial .dv = 0;
+                    initial .ip = 0;
+                    initial .ef = 0;
+                    while i < n;
+                    op = gi(f.ops, i, -1);
+                    (lb, ls) = clo_match_slot_load(f, syms, i);
+                    if lb >= 0 && ls == 1 {
+                        (ep, def_i) = (gi(s1v, lb, -1), gi(s1d, lb, -1));
+                        if ep >= 0
+                            && def_i >= 0
+                            && clo_slot_unclobbered(f, vblk, dom, syms, lb, 8, def_i, i) {
+                            (dd', al', ef') = (si(dd, i, 1), si(al, i, ep), ef + 1);
+                        };
+                    } else if op == IR[#call_indirect] || op == IR[#tail_call_indirect] {
+                        (sym, is_ip) = resolve_ind_callee(f, vblk, dom, syms, bsym, fn_cnt, gi(f.a0, i, -1));
+                        if sym >= 0 {
+                            nop = if op == IR[#call_indirect] then IR[#call] else IR[#tail_call];
+                            (ops', a0', imm') = (si(ops, i, nop), si(a0, i, sym), si(imm, i, 0));
+                            (tgts', dv', ip') = (si(tgts, sym, 1), dv + 1, ip + (if is_ip then 1 else 0));
+                        };
+                    };
+                };
+                if st.dv == 0 && st.ef == 0 { (f, z_tgts, 0, 0, 0) } else {
+                    f1 = f with { ops = st.ops, a0 = st.a0, imm = st.imm };
+                    f2 = if st.ef > 0 then ir_compact(f1, st.dd, st.al) else f1;
+                    if ir_validate(f2) is [int] then (f2, st.tgts, st.dv, st.ip, st.ef) else (
+                        f,
+                        z_tgts,
+                        0,
+                        0,
+                        0,
+                    )
+                }
+            },
+        },
+    }
+}
+
+local inline_devirt_closures(f: IrFunc, f_idx: int, irs: [IrFunc], tgts: [int]) -> (IrFunc, int) {
+    sites = loop i {
+        initial .cs: [int] = [];
+        while i < f.ops.len;
+        if gi(f.ops, i, -1) == IR[#call] && gi(f.imm, i, 0) == 0 {
+            sym = gi(f.a0, i, -1);
+            if sym >= 0 && sym < irs.len && gi(tgts, sym, 0) == 1 {
+                cs' = cs.push(i);
+            };
+        };
+    }.cs;
+    if sites.len == 0 { (f, 0) } else {
+        r = loop k {
+            initial .cur = f;
+            initial .cnt = 0;
+            while k < sites.len;
+            ci = gi(sites, sites.len - 1 - k, -1);
+            if ci >= 0 && ci < cur.ops.len && gi(cur.ops, ci, -1) == IR[#call] {
+                sym = gi(cur.a0, ci, -1);
+                if sym >= 0 && sym < irs.len && clo_can_inline_callee(cur, ci, irs[sym], sym, f_idx) {
+                    match ir_build_block_map(cur) {
+                        #invalidIr -> {},
+                        vb -> {
+                            cb = gi(vb, ci, -1);
+                            if cb >= 0 {
+                                g = inline_detarget_tail_calls(irs[sym], gi(cur.types, ci, TY[#i64]));
+                                cand = if g.num_blocks == 1 then inline_single_block_call(
+                                    cur,
+                                    cb,
+                                    ci,
+                                    g,
+                                ) else inline_multi_block_call(cur, cb, ci, g);
+                                if ir_validate(cand) is [int] {
+                                    (cur', cnt') = (cand, cnt + 1);
+                                };
+                            };
+                        },
+                    };
+                };
+            };
+        };
+        (r.cur, r.cnt)
+    }
+}
+
+local struct BoxUses {
+    ok: bool,
+    sv: [int],
+    sd: [int],
+    stores: [int],
+    loads: [int],
+    lslots: [int],
+    dups: [int],
+    drops: [int],
+}
+
+local struct BoxElimPlan {
+    ok: bool,
+    is_pair: bool,
+    del_insts: [int],
+    loads: [int],
+    lvals: [int],
+    drop_expand_idx: int,
+    drop_child_vals: [int],
+}
+
+local scan_box_uses(f: IrFunc, vblk: [int], syms: CloSyms, bx: int, bm: CloBoxMeta) -> BoxUses {
+    bx_blk = gi(vblk, bx, -1);
+    st = loop i {
+        initial .ok = true;
+        initial .sv = bm.init_vals;
+        initial .sd = fill_ints(bm.nw, if bm.is_pair then bx else -1);
+        initial .stores: [int] = [];
+        initial .loads: [int] = [];
+        initial .lslots: [int] = [];
+        initial .dups: [int] = [];
+        initial .drops: [int] = [];
+        while i < f.ops.len && ok;
+        if i != bx {
+            (op, u0, u1, u2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+            uses_bx = ir_uses_a0(op) && u0 == bx
+                || ir_uses_a1(op) && u1 == bx
+                || ir_uses_a2(op) && u2 == bx
+                || ir_uses_call_args(op) && clo_slice_has(f.call_args, u1, u2, bx)
+                || op == IR[#jmp] && clo_slice_has(f.phi_srcs, u1, u2, bx);
+            if uses_bx {
+                (lb, ls) = clo_match_slot_load(f, syms, i);
+                if op == IR[#store_i64] && u0 == bx && u1 != bx && !bm.is_pair && gi(vblk, i, -1) == bx_blk {
+                    off = gi(f.imm, i, -1);
+                    sl = if off >= 0 && bitAnd(off, 7) == 0 then shr(off, 3) else -1;
+                    if sl >= 0 && sl < bm.nw && gi(sd, sl, -1) < 0 && i > bx {
+                        (sv', sd', stores') = (si(sv, sl, u1), si(sd, sl, i), stores.push(i));
+                    } else {
+                        ok' = false;
+                    };
+                } else if lb == bx && ls >= 0 && ls < bm.nw {
+                    (loads', lslots') = (loads.push(i), lslots.push(ls));
+                } else if op == IR[#call]
+                    && u2 == 1
+                    && syms.dup_sym >= 0
+                    && u0 == syms.dup_sym
+                    && bm.pm == 0 {
+                    dups' = dups.push(i);
+                } else if op == IR[#call] && u2 == 1 && syms.drop_sym >= 0 && u0 == syms.drop_sym {
+                    drops' = drops.push(i);
+                } else {
+                    ok' = false;
+                };
+            };
+        };
+    };
+    BoxUses(
+        ok: st.ok,
+        sv: st.sv,
+        sd: st.sd,
+        stores: st.stores,
+        loads: st.loads,
+        lslots: st.lslots,
+        dups: st.dups,
+        drops: st.drops,
+    )
+}
+
+local mk_plan(
+    ok: bool,
+    ip: bool,
+    d: [int],
+    l: [int],
+    lv: [int],
+    ei: int,
+    cv: [int],
+) -> BoxElimPlan = BoxElimPlan(
+    ok:,
+    is_pair: ip,
+    del_insts: d,
+    loads: l,
+    lvals: lv,
+    drop_expand_idx: ei,
+    drop_child_vals: cv,
+);
+
+local analyze_box_elim(f: IrFunc, vblk: [int], dom: DomTree, syms: CloSyms, bx: int) -> BoxElimPlan {
+    z: [int] = [];
+    bad = mk_plan(false, false, z, z, z, -1, z);
+    bm = clo_match_box_alloc(f, syms, bx);
+    if !bm.ok { bad } else {
+        st = scan_box_uses(f, vblk, syms, bx, bm);
+        if !st.ok { bad } else {
+            bx_blk = gi(vblk, bx, -1);
+            chk = loop k {
+                initial .ok = true;
+                initial .lvs: [int] = [];
+                initial .max_ld = -1;
+                initial .all_same = true;
+                while k < st.loads.len && ok;
+                (li, sl) = (gi(st.loads, k, -1), gi(st.lslots, k, -1));
+                (wv, di) = (gi(st.sv, sl, -1), gi(st.sd, sl, -1));
+                (db, lb2) = (gi(vblk, di, -1), gi(vblk, li, -1));
+                dom_ok = wv >= 0
+                    && di >= 0
+                    && (db == lb2 && di < li || db != lb2 && ir_dom_dominates(dom, db, lb2));
+                (ok', lvs', max_ld', all_same') = (
+                    dom_ok,
+                    lvs.push(wv),
+                    if li > max_ld then li else max_ld,
+                    all_same && lb2 == bx_blk,
+                );
+            };
+            if !chk.ok { bad } else if bm.pm == 0 {
+                mk_plan(true, bm.is_pair, [bx] ++ st.stores ++ st.dups ++ st.drops, st.loads, chk.lvs, -1, z)
+            } else if st.dups.len == 0 && st.drops.len == 1 && syms.drop_sym >= 0 {
+                di = gi(st.drops, 0, -1);
+                if gi(vblk, di, -1) == bx_blk && chk.all_same && di > chk.max_ld {
+                    cvals = loop s {
+                        initial .cv: [int] = [];
+                        initial .cok = true;
+                        while s < bm.nw && cok;
+                        if bitAnd(bm.pm, shl(1, s)) != 0 {
+                            wv = gi(st.sv, s, -1);
+                            if wv >= 0 && wv < di {
+                                cv' = cv.push(wv);
+                            } else {
+                                cok' = false;
+                            };
+                        };
+                    };
+                    if cvals.cok then mk_plan(
+                        true,
+                        bm.is_pair,
+                        [bx] ++ st.stores ++ st.drops,
+                        st.loads,
+                        chk.lvs,
+                        di,
+                        cvals.cv,
+                    ) else bad
+                } else { bad }
+            } else { bad }
+        }
+    }
+}
+
+local elim_boxes_once(f: IrFunc, syms: CloSyms) -> (IrFunc, int, int) {
+    match ir_build_block_map(f) {
+        #invalidIr -> (f, 0, 0),
+        vblk -> match ir_build_dom_tree(f) {
+            #invalidIr -> (f, 0, 0),
+            dom -> {
+                n = f.ops.len;
+                r = loop i {
+                    initial .dd = fill_ints(n, 0);
+                    initial .al = fill_ints(n, -1);
+                    initial .exp = -1;
+                    initial .cvals: [int] = [];
+                    initial .eb = 0;
+                    initial .cp = 0;
+                    initial .stop = false;
+                    while i < n && !stop;
+                    if gi(dd, i, 0) == 0 {
+                        pl = analyze_box_elim(f, vblk, dom, syms, i);
+                        if pl.ok && (pl.drop_expand_idx < 0 || eb + cp == 0) {
+                            d1 = loop k {
+                                initial .d = dd;
+                                while k < pl.del_insts.len;
+                                d' = si(d, gi(pl.del_insts, k, 0), 1);
+                            }.d;
+                            la = loop k {
+                                initial .d = d1;
+                                initial .a = al;
+                                while k < pl.loads.len;
+                                (d', a') = (
+                                    si(d, gi(pl.loads, k, 0), 1),
+                                    si(a, gi(pl.loads, k, 0), gi(pl.lvals, k, -1)),
+                                );
+                            };
+                            (dd', al', eb', cp') = (
+                                la.d,
+                                la.a,
+                                eb + (if pl.is_pair then 0 else 1),
+                                cp + (if pl.is_pair then 1 else 0),
+                            );
+                            if pl.drop_expand_idx >= 0 {
+                                (exp', cvals', stop') = (pl.drop_expand_idx, pl.drop_child_vals, true);
+                            };
+                        };
+                    };
+                };
+                if r.eb + r.cp == 0 { (f, 0, 0) } else {
+                    c1 = clo_compact_with_drop_expand(f, r.dd, r.al, r.exp, syms.drop_sym, r.cvals);
+                    if ir_validate(c1) is [int] then (clo_dce_dead_sym_addrs(c1), r.eb, r.cp) else (f, 0, 0)
+                }
+            },
+        },
+    }
+}
+
+local run_on_fn(fn: IrFunc, f_idx: int, irs: [IrFunc], syms: CloSyms, fn_cnt: int, p_syms: [int]) -> (
+    IrFunc,
+    ClosureDevirtStats,
+) {
+    if fn.cryptosafe { (fn, mk_st(0, 0, 0, 0, 0, 0, 1)) } else if fn.ops.len == 0 || fn.num_blocks <= 0 {
+        (fn, closure_devirt_stats_zero())
+    } else {
+        (f1, tgts, dv, ip, ef) = devirt_and_fwd_env(fn, syms, fn_cnt, p_syms);
+        (f2, inl) = inline_devirt_closures(f1, f_idx, irs, tgts);
+        be = loop rd {
+            initial .cur = f2;
+            initial .eb = 0;
+            initial .cp = 0;
+            initial .go = dv > 0 || ef > 0 || inl > 0;
+            while rd < 2 && go;
+            (nxt, e1, c1) = elim_boxes_once(cur, syms);
+            (cur', eb', cp', go') = (nxt, eb + e1, cp + c1, e1 + c1 > 0);
+        };
+        (be.cur, mk_st(dv, ip, ef, inl, be.eb, be.cp, 0))
+    }
+}
+
+/// Runs closure devirtualization, env forwarding, inlining, and box elimination on a single [IrFunc].
+optimize_closure_devirt_fn(fn: IrFunc, irs: [IrFunc], exts: ExtPool, fn_cnt: int) -> (
+    IrFunc,
+    ClosureDevirtStats,
+) = run_on_fn(fn, -1, irs, clo_resolve_syms(exts, fn_cnt), fn_cnt, []);
+
+/// Runs workspace-wide interprocedural closure devirtualization, env forwarding, inlining, and closure-env
+/// heap-allocation elimination across all functions in [irs].
+optimize_closure_devirt_workspace(irs: [IrFunc], exts: ExtPool, fn_cnt: int) -> (
+    [IrFunc],
+    ClosureDevirtStats,
+) {
+    syms = clo_resolve_syms(exts, fn_cnt);
+    p_map = clo_analyze_interproc_params(irs, syms, fn_cnt);
+    r = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = closure_devirt_stats_zero();
+        while i < irs.len;
+        (opt_f, st) = run_on_fn(irs[i], i, irs, syms, fn_cnt, p_map[i]);
+        (out', tot') = (out.push(opt_f), add_st(tot, st));
+    };
+    (r.out, r.tot)
+}

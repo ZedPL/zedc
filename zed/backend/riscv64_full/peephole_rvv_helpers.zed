@@ -1,0 +1,432 @@
+//! Pure-Zed RV64GC + Zba + Zbb instruction codec, branch/jump remapper, relocation barriers, and machine-code
+//! peephole helper rules (`PortCaps = []`).
+//!
+//! Covers all 6 B-type branches (`beq`/`bne`/`blt`/`bge`/`bltu`/`bgeu`), J-type `jal`, `auipc+lo12`
+//! relocation barriers, `slt`/`sltu + bne -> blt`/`bltu`, `sd + ld` forwarding/elision, Zba `sh{1,2,3}add`,
+//! and Zbb `andn`/`orn`/`xnor`/`min`/`minu`/`max`/`maxu`/`roriw` fusions matching
+//! `verify/lean/RiscvPeepholeSound.lean`.
+
+/// RISC-V 64 target ISA feature bitmasks.
+RV_FEAT = { #rv64gc -> 1, #zba -> 2, #rvv10 -> 4, #zbb -> 8, #full -> 15 };
+
+/// Exact RV64GC / Zba / Zbb / RVV 1.0 architectural opcodes.
+RV_OPC = {
+    #load -> 0x03,
+    #opImm -> 0x13,
+    #auipc -> 0x17,
+    #opImm32 -> 0x1B,
+    #store -> 0x23,
+    #op -> 0x33,
+    #lui -> 0x37,
+    #opV -> 0x57,
+    #br -> 0x63,
+    #jal -> 0x6F,
+    #ret -> 0x00008067,
+};
+
+/// Decoded RV64GC + Zba + Zbb instruction opcode and struct.
+type Rv64Op = #addi
+    | #slli
+    | #xori
+    | #add
+    | #sub
+    | #slt
+    | #sltu
+    | #xor
+    | #or
+    | #and
+    | #sh1add
+    | #sh2add
+    | #sh3add
+    | #andn
+    | #orn
+    | #xnor
+    | #min
+    | #minu
+    | #max
+    | #maxu
+    | #slliw
+    | #srliw
+    | #roriw
+    | #ld
+    | #sd
+    | #lui
+    | #auipc
+    | #beq
+    | #bne
+    | #blt
+    | #bge
+    | #bltu
+    | #bgeu
+    | #jal
+    | #other;
+
+struct Rv64Inst { op: Rv64Op, rd: int, rs1: int, rs2: int, imm: int }
+
+/// Fail-closed Zba fusion rejections and peephole result types.
+type ZbaFuseReject = #zbaDisabled | #notShiftAdd | #invalidShift | #zeroReg | #duplicateTemp | #tempLive;
+
+struct Rv64PeepStats {
+    nop_elim: int,
+    copy_fold: int,
+    zba_fuse: int,
+    zbb_fuse: int,
+    br_fuse: int,
+    sd_ld_fwd: int,
+    lui_cleanup: int,
+    skipped_cs: bool,
+}
+
+struct Rv64PeepResult { words: [int], stats: Rv64PeepStats }
+
+ub(w: int, sh: int, m: int) -> int = bitAnd(shr(w, sh), m);
+
+sext(u: int, b: int) -> int = if u >= shl(1, b - 1) then u - shl(1, b) else u;
+
+ok_r(r: int) -> bool = r >= 0 && r <= 31;
+
+/// Safe indexed read from [xs] with fallback [def].
+gi(xs: [int], i: int, def: int) -> int = xs[i] else #outOfBounds -> def;
+
+app_i(a: [int], b: [int]) -> [int] = loop i {
+    initial .o = a;
+    while i < b.len;
+    o*.push(gi(b, i, 0));
+}.o;
+
+er(o: int, d: int, f3: int, r1: int, r2: int, f7: int) -> int = bitOr(
+    bitOr(bitOr(o, shl(d, 7)), shl(f3, 12)),
+    bitOr(bitOr(shl(r1, 15), shl(r2, 20)), shl(f7, 25)),
+);
+
+p3(b: int, d: int, s1: int, s2: int) -> int = bitOr(bitOr(b, shl(d, 7)), bitOr(shl(s1, 15), shl(s2, 20)));
+
+/// Serializes 32-bit instruction words [ws] to little-endian bytes.
+words_to_bytes(ws: [int]) -> [int] = loop i {
+    initial .bs: [int] = [];
+    while i < ws.len;
+    w = gi(ws, i, 0);
+    bs' = bs.push(bitAnd(w, 255)).push(ub(w, 8, 255)).push(ub(w, 16, 255)).push(ub(w, 24, 255));
+}.bs;
+
+/// Constructs an [Rv64Inst] record.
+mk_rv64(op: Rv64Op, rd: int, rs1: int, rs2: int, imm: int) -> Rv64Inst = Rv64Inst(op:, rd:, rs1:, rs2:, imm:);
+
+/// Returns `true` iff [op] is one of the 6 RV64 B-type conditional branches.
+is_rv64_branch(op: Rv64Op) -> bool = match op {
+    (#beq | #bne | #blt | #bge | #bltu | #bgeu) -> true,
+    _ -> false,
+};
+
+local is_rv64_r_alu(op: Rv64Op) -> bool = match op {
+    (#add
+    | #sub
+    | #slt
+    | #sltu
+    | #xor
+    | #or
+    | #and
+    | #sh1add
+    | #sh2add
+    | #sh3add
+    | #andn
+    | #orn
+    | #xnor
+    | #min
+    | #minu
+    | #max
+    | #maxu) -> true,
+    _ -> false,
+};
+
+local enc_branch(op: Rv64Op, r1: int, r2: int, im: int) -> int = if im < -4096 || im > 4094 || im mod 2 != 0 {
+    -1
+} else {
+    u = bitAnd(im, 8191);
+    f3 = match op { #beq -> 0, #bne -> 1, #blt -> 4, #bge -> 5, #bltu -> 6, _ -> 7 };
+    lo = bitOr(shl(ub(u, 1, 15), 1), ub(u, 11, 1));
+    hi = bitOr(shl(ub(u, 12, 1), 6), ub(u, 5, 63));
+    er(RV_OPC[#br], lo, f3, r1, r2, hi)
+};
+
+local enc_jal(d: int, im: int) -> int = if im < -1048576 || im > 1048574 || im mod 2 != 0 { -1 } else {
+    u = bitAnd(im, 2097151);
+    j_hi = bitOr(shl(ub(u, 20, 1), 31), shl(ub(u, 1, 1023), 21));
+    j_lo = bitOr(shl(ub(u, 11, 1), 20), shl(ub(u, 12, 255), 12));
+    bitOr(bitOr(j_hi, j_lo), bitOr(shl(d, 7), RV_OPC[#jal]))
+};
+
+local enc_r_alu(op: Rv64Op, d: int, r1: int, r2: int) -> int = match op {
+    #add -> er(RV_OPC[#op], d, 0, r1, r2, 0x00),
+    #sub -> er(RV_OPC[#op], d, 0, r1, r2, 0x20),
+    #slt -> er(RV_OPC[#op], d, 2, r1, r2, 0x00),
+    #sltu -> er(RV_OPC[#op], d, 3, r1, r2, 0x00),
+    #xor -> er(RV_OPC[#op], d, 4, r1, r2, 0x00),
+    #or -> er(RV_OPC[#op], d, 6, r1, r2, 0x00),
+    #and -> er(RV_OPC[#op], d, 7, r1, r2, 0x00),
+    #sh1add -> er(RV_OPC[#op], d, 2, r1, r2, 0x10),
+    #sh2add -> er(RV_OPC[#op], d, 4, r1, r2, 0x10),
+    #sh3add -> er(RV_OPC[#op], d, 6, r1, r2, 0x10),
+    #andn -> er(RV_OPC[#op], d, 7, r1, r2, 0x20),
+    #orn -> er(RV_OPC[#op], d, 6, r1, r2, 0x20),
+    #xnor -> er(RV_OPC[#op], d, 4, r1, r2, 0x20),
+    #min -> er(RV_OPC[#op], d, 4, r1, r2, 0x05),
+    #minu -> er(RV_OPC[#op], d, 5, r1, r2, 0x05),
+    #max -> er(RV_OPC[#op], d, 6, r1, r2, 0x05),
+    #maxu -> er(RV_OPC[#op], d, 7, r1, r2, 0x05),
+    _ -> -1,
+};
+
+/// Encodes any supported RV64GC/Zba/Zbb instruction (`-1` on invalid operands).
+enc_rv64(i: Rv64Inst) -> int {
+    (d, r1, r2, im) = (i.rd, i.rs1, i.rs2, i.imm);
+    if !ok_r(d) || !ok_r(r1) || !ok_r(r2) { -1 } else if is_rv64_r_alu(i.op) {
+        enc_r_alu(i.op, d, r1, r2)
+    } else if is_rv64_branch(i.op) { enc_branch(i.op, r1, r2, im) } else {
+        match i.op {
+            #addi -> if im < -2048 || im > 2047 then -1 else p3(RV_OPC[#opImm], d, r1, bitAnd(im, 4095)),
+            #slli -> if im < 0 || im > 63 then -1 else p3(bitOr(RV_OPC[#opImm], shl(1, 12)), d, r1, im),
+            #xori -> if im < -2048 || im > 2047 then -1 else p3(
+                bitOr(RV_OPC[#opImm], shl(4, 12)),
+                d,
+                r1,
+                bitAnd(im, 4095),
+            ),
+            #slliw -> if im < 0 || im > 31 then -1 else er(RV_OPC[#opImm32], d, 1, r1, im, 0x00),
+            #srliw -> if im < 0 || im > 31 then -1 else er(RV_OPC[#opImm32], d, 5, r1, im, 0x00),
+            #roriw -> if im < 0 || im > 31 then -1 else er(RV_OPC[#opImm32], d, 5, r1, im, 0x30),
+            #ld -> if im < -2048 || im > 2047 then -1 else p3(
+                bitOr(RV_OPC[#load], shl(3, 12)),
+                d,
+                r1,
+                bitAnd(im, 4095),
+            ),
+            #sd -> if im < -2048 || im > 2047 { -1 } else {
+                u = bitAnd(im, 4095);
+                er(RV_OPC[#store], bitAnd(u, 31), 3, r1, r2, ub(u, 5, 127))
+            },
+            #lui -> if im < 0 || im > 1048575 then -1 else bitOr(bitOr(RV_OPC[#lui], shl(d, 7)), shl(im, 12)),
+            #auipc -> if im < 0 || im > 1048575 then -1 else bitOr(
+                bitOr(RV_OPC[#auipc], shl(d, 7)),
+                shl(im, 12),
+            ),
+            #jal -> enc_jal(d, im),
+            _ -> -1,
+        }
+    }
+}
+
+local decode_r_alu(f3: int, f7: int, rd: int, r1: int, r2: int) -> Rv64Inst {
+    op: Rv64Op = if f7 == 0x00 {
+        if f3 == 0 then #add else if f3 == 2 then #slt else if f3 == 3 then #sltu else if f3
+            == 4 then #xor else if f3 == 6 then #or else if f3 == 7 then #and else #other
+    } else if f7 == 0x20 {
+        if f3 == 0 then #sub else if f3 == 4 then #xnor else if f3 == 6 then #orn else if f3
+            == 7 then #andn else #other
+    } else if f7 == 0x10 {
+        if f3 == 2 then #sh1add else if f3 == 4 then #sh2add else if f3 == 6 then #sh3add else #other
+    } else if f7 == 0x05 {
+        if f3 == 4 then #min else if f3 == 5 then #minu else if f3 == 6 then #max else if f3
+            == 7 then #maxu else #other
+    } else { #other };
+    if op == #other then mk_rv64(#other, 0, 0, 0, 0) else mk_rv64(op, rd, r1, r2, 0)
+}
+
+local decode_branch(w: int, f3: int, r1: int, r2: int) -> Rv64Inst {
+    op: Rv64Op = if f3 == 0 then #beq else if f3 == 1 then #bne else if f3 == 4 then #blt else if f3
+        == 5 then #bge else if f3 == 6 then #bltu else if f3 == 7 then #bgeu else #other;
+    if op == #other { mk_rv64(#other, 0, 0, 0, 0) } else {
+        b1 = bitOr(shl(ub(w, 31, 1), 12), shl(ub(w, 7, 1), 11));
+        b2 = bitOr(shl(ub(w, 25, 63), 5), shl(ub(w, 8, 15), 1));
+        mk_rv64(op, 0, r1, r2, sext(bitOr(b1, b2), 13))
+    }
+}
+
+/// Decodes a 32-bit RV64GC/Zba/Zbb word [w] into [Rv64Inst]; unrecognized/RVV words decode as `#other`.
+decode_rv64_word(w: int) -> Rv64Inst {
+    (opc, rd, f3, r1, r2, f7) = (
+        bitAnd(w, 127),
+        ub(w, 7, 31),
+        ub(w, 12, 7),
+        ub(w, 15, 31),
+        ub(w, 20, 31),
+        ub(w, 25, 127),
+    );
+    if opc == RV_OPC[#opImm] && f3 == 0 { mk_rv64(#addi, rd, r1, 0, sext(ub(w, 20, 4095), 12)) } else if opc
+        == RV_OPC[#opImm]
+        && f3 == 1
+        && ub(w, 26, 63) == 0 { mk_rv64(#slli, rd, r1, 0, ub(w, 20, 63)) } else if opc == RV_OPC[#opImm]
+        && f3 == 4 { mk_rv64(#xori, rd, r1, 0, sext(ub(w, 20, 4095), 12)) } else if opc == RV_OPC[#opImm32]
+        && f3 == 1
+        && f7 == 0x00 { mk_rv64(#slliw, rd, r1, 0, r2) } else if opc == RV_OPC[#opImm32]
+        && f3 == 5
+        && (f7 == 0x00 || f7 == 0x30) {
+        mk_rv64(if f7 == 0x00 then #srliw else #roriw, rd, r1, 0, r2)
+    } else if opc == RV_OPC[#op] { decode_r_alu(f3, f7, rd, r1, r2) } else if opc == RV_OPC[#load]
+        && f3 == 3 { mk_rv64(#ld, rd, r1, 0, sext(ub(w, 20, 4095), 12)) } else if opc == RV_OPC[#store]
+        && f3 == 3 { mk_rv64(#sd, 0, r1, r2, sext(bitOr(shl(f7, 5), rd), 12)) } else if opc == RV_OPC[#lui] {
+        mk_rv64(#lui, rd, 0, 0, ub(w, 12, 1048575))
+    } else if opc == RV_OPC[#auipc] { mk_rv64(#auipc, rd, 0, 0, ub(w, 12, 1048575)) } else if opc
+        == RV_OPC[#br] { decode_branch(w, f3, r1, r2) } else if opc == RV_OPC[#jal] {
+        j1 = bitOr(shl(ub(w, 31, 1), 20), shl(ub(w, 12, 255), 12));
+        j2 = bitOr(shl(ub(w, 20, 1), 11), shl(ub(w, 21, 1023), 1));
+        mk_rv64(#jal, rd, 0, 0, sext(bitOr(j1, j2), 21))
+    } else { mk_rv64(#other, 0, 0, 0, 0) }
+}
+
+/// Rule 1a: `true` iff [i] is a no-op `addi xD, xD, 0`, `addi x0, xS, 0`, or `lui x0, imm`.
+is_rv64_nop(i: Rv64Inst) -> bool = i.op == #addi && i.imm == 0 && (i.rd == i.rs1 || i.rd == 0)
+    || i.op == #lui && i.rd == 0;
+
+local inst_reads_reg(d: Rv64Inst, r: int) -> bool = if r == 0
+    || d.op == #lui
+    || d.op == #auipc
+    || d.op == #jal
+    || d.op == #other { false } else {
+    has_rs2 = is_rv64_r_alu(d.op) || is_rv64_branch(d.op) || d.op == #sd;
+    d.rs1 == r || has_rs2 && d.rs2 == r
+};
+
+/// Returns `true` iff register [r] is provably overwritten before any read in the straight-line window.
+reg_dead(insts: [Rv64Inst], st: int, r: int) -> bool = if r == 0 { true } else {
+    loop k {
+        initial .dead = false;
+        initial .done = false;
+        while !done && k < 16 && st + k < insts.len;
+        d = insts[st + k] else #outOfBounds -> mk_rv64(#other, 0, 0, 0, 0);
+        bar = is_rv64_branch(d.op) || d.op == #jal || d.op == #auipc || d.op == #other;
+        rd = inst_reads_reg(d, r);
+        wr = !bar && d.op != #sd && d.rd == r;
+        dead' = !rd && wr;
+        done' = rd || wr || bar;
+    }.dead
+};
+
+/// Rule 2: checks `slli xT, xIdx, 1..3; add xD, xBase, xT` -> `sh{1,2,3}add xD, xIdx, xBase`.
+check_zba_fuse(i0: Rv64Inst, i1: Rv64Inst, zb: bool, td: bool) -> int | ZbaFuseReject = if !zb {
+    #zbaDisabled
+} else if i0.op != #slli || i1.op != #add || i1.rs1 != i0.rd && i1.rs2 != i0.rd {
+    #notShiftAdd
+} else if i0.imm < 1 || i0.imm > 3 { #invalidShift } else if i0.rd == 0 || i1.rd == 0 {
+    #zeroReg
+} else if i1.rs1 == i0.rd && i1.rs2 == i0.rd { #duplicateTemp } else if i1.rd != i0.rd && !td {
+    #tempLive
+} else {
+    op: Rv64Op = if i0.imm == 1 then #sh1add else if i0.imm == 2 then #sh2add else #sh3add;
+    enc_rv64(mk_rv64(op, i1.rd, i0.rs1, if i1.rs1 == i0.rd then i1.rs2 else i1.rs1, 0))
+};
+
+local try_zbb_pair(a: Rv64Inst, b: Rv64Inst, td: bool) -> (int, int) = if a.op == #xori
+    && a.imm == -1
+    && a.rd != 0
+    && (b.op == #and || b.op == #or || b.op == #xor)
+    && (b.rs1 == a.rd || b.rs2 == a.rd)
+    && (b.rs1 != a.rd || b.rs2 != a.rd)
+    && (b.rd == a.rd || td) {
+    other = if b.rs1 == a.rd then b.rs2 else b.rs1;
+    op: Rv64Op = if b.op == #and then #andn else if b.op == #or then #orn else #xnor;
+    (6, enc_rv64(mk_rv64(op, b.rd, other, a.rs1, 0)))
+} else if a.op == #xor && a.rd != 0 && b.op == #xori && b.imm == -1 && b.rs1 == a.rd && (b.rd == a.rd || td) {
+    (6, enc_rv64(mk_rv64(#xnor, b.rd, a.rs1, a.rs2, 0)))
+} else if (a.op == #blt || a.op == #bge || a.op == #bltu || a.op == #bgeu)
+    && a.imm == 8
+    && b.op == #addi
+    && b.imm == 0
+    && b.rd != 0
+    && b.rd != b.rs1
+    && (a.rs1 == b.rd && a.rs2 == b.rs1 || a.rs1 == b.rs1 && a.rs2 == b.rd) {
+    fwd = a.rs1 == b.rd;
+    op: Rv64Op = match a.op {
+        #blt -> if fwd then #min else #max,
+        #bge -> if fwd then #max else #min,
+        #bltu -> if fwd then #minu else #maxu,
+        _ -> if fwd then #maxu else #minu,
+    };
+    (6, enc_rv64(mk_rv64(op, b.rd, b.rd, b.rs1, 0)))
+} else { (0, -1) };
+
+/// Matches 3-instruction Zbb idioms: `srliw+slliw+or -> roriw` and `mv+blt/bge+mv -> min/max`.
+try_triple(a: Rv64Inst, b: Rv64Inst, c: Rv64Inst, zbb: bool, td0: bool, td1: bool) -> (int, int) = if !zbb {
+    (0, -1)
+} else if (a.op == #srliw && b.op == #slliw || a.op == #slliw && b.op == #srliw)
+    && a.rs1 == b.rs1
+    && a.rd != 0
+    && b.rd != 0
+    && a.rd != b.rd
+    && a.rd != a.rs1
+    && c.op == #or
+    && (c.rs1 == a.rd && c.rs2 == b.rd || c.rs1 == b.rd && c.rs2 == a.rd)
+    && (c.rd == a.rd || td0)
+    && (c.rd == b.rd || td1) {
+    rk = if a.op == #srliw then a.imm else b.imm;
+    lk = if a.op == #srliw then b.imm else a.imm;
+    if rk >= 1 && rk <= 31 && rk + lk == 32 { (6, enc_rv64(mk_rv64(#roriw, c.rd, a.rs1, 0, rk))) } else {
+        (0, -1)
+    }
+} else if a.op == #addi
+    && a.imm == 0
+    && a.rd != 0
+    && a.rd != a.rs1
+    && (b.op == #blt || b.op == #bge || b.op == #bltu || b.op == #bgeu)
+    && b.imm == 8
+    && b.rs1 == a.rs1
+    && b.rs2 != a.rd
+    && c.op == #addi
+    && c.imm == 0
+    && c.rd == a.rd
+    && c.rs1 == b.rs2 {
+    op: Rv64Op = match b.op { #blt -> #min, #bge -> #max, #bltu -> #minu, _ -> #maxu };
+    (6, enc_rv64(mk_rv64(op, a.rd, b.rs1, b.rs2, 0)))
+} else { (0, -1) };
+
+/// Matches 2-instruction peephole fusions (tags: 1/2 copy, 3 zba, 4/5 lui, 6 zbb, 7 slt+bne, 8/9 sd+ld).
+try_pair(a: Rv64Inst, b: Rv64Inst, zba: bool, zbb: bool, td: bool, tgt_safe: bool) -> (int, int) = if a.op
+    == #slli
+    && b.op == #add {
+    match check_zba_fuse(a, b, zba, td) { (w is int) -> (3, w), _ -> (0, -1) }
+} else if (a.op == #slt || a.op == #sltu)
+    && a.rd != 0
+    && b.op == #bne
+    && (b.rs1 == a.rd && b.rs2 == 0 || b.rs1 == 0 && b.rs2 == a.rd)
+    && td
+    && tgt_safe {
+    (7, enc_rv64(mk_rv64(if a.op == #slt then #blt else #bltu, 0, a.rs1, a.rs2, b.imm)))
+} else if a.op == #sd && b.op == #ld && a.rs1 == b.rs1 && a.imm == b.imm {
+    if b.rd == a.rs2 || b.rd == 0 { (8, enc_rv64(a)) } else {
+        (9, enc_rv64(mk_rv64(#addi, b.rd, a.rs2, 0, 0)))
+    }
+} else if a.op == #lui && a.rd != 0 && b.op == #addi && b.rs1 == a.rd && (b.rd == a.rd || td) {
+    if a.imm == 0 {
+        if b.rd == 0 then (5, -1) else (4, enc_rv64(mk_rv64(#addi, b.rd, 0, 0, b.imm)))
+    } else if b.imm == 0 && b.rd != 0 { (4, enc_rv64(mk_rv64(#lui, b.rd, 0, 0, a.imm))) } else { (0, -1) }
+} else if a.op == #addi && a.imm == 0 && a.rd != 0 && a.rd != a.rs1 && (b.rd == a.rd || td) {
+    if b.op == #addi && b.rs1 == a.rd {
+        if b.rd == a.rs1 && b.imm == 0 then (2, -1) else (1, enc_rv64(mk_rv64(#addi, b.rd, a.rs1, 0, b.imm)))
+    } else if is_rv64_r_alu(b.op) && (b.rs1 == a.rd || b.rs2 == a.rd) {
+        s1 = if b.rs1 == a.rd then a.rs1 else b.rs1;
+        s2 = if b.rs2 == a.rd then a.rs1 else b.rs2;
+        (1, enc_rv64(mk_rv64(b.op, b.rd, s1, s2, 0)))
+    } else { (0, -1) }
+} else if zbb { try_zbb_pair(a, b, td) } else { (0, -1) };
+
+/// Checks whether register [r] is not immediately read at branch target index [ti].
+target_safe_dead(ds: [Rv64Inst], ti: int, r: int) -> bool = if ti < 0 || ti >= ds.len { true } else {
+    !inst_reads_reg(ds[ti] else #outOfBounds -> mk_rv64(#other, 0, 0, 0, 0), r)
+};
+
+/// Remaps PC-relative displacements for all 6 B-type branches and J-type `jal` after deletions/fusions.
+remap_br(out: [int], src: [int], o2n: [int], n: int) -> [int] = if out.len == n { out } else {
+    loop k {
+        initial .res: [int] = [];
+        while k < out.len;
+        w = gi(out, k, 0);
+        d = decode_rv64_word(w);
+        ot = gi(src, k, k) + d.imm div 4;
+        nt = if ot < 0 then ot else if ot <= n then gi(o2n, ot, out.len) else ot + (out.len - n);
+        aligned = d.imm mod 4 == 0;
+        rw = if aligned && is_rv64_branch(d.op) {
+            enc_rv64(mk_rv64(d.op, 0, d.rs1, d.rs2, (nt - k) * 4))
+        } else if aligned && d.op == #jal { enc_rv64(mk_rv64(#jal, d.rd, 0, 0, (nt - k) * 4)) } else { -1 };
+        res*.push(if rw >= 0 then rw else w);
+    }.res
+};

@@ -1,0 +1,500 @@
+//! Standalone post-schedule x86-64 loop machine optimizer (`zed/backend/x64_full/`, `PortCaps = []`).
+//!
+//! Performs convergent 64-iteration CFG stack-reload & edge-sensitive non-zero guard elimination,
+//! machine-level SIB `[base + idx*scale + disp]` & address-arithmetic folding, `cmp reg, 0` -> `test` &
+//! redundant flag-test elimination, and dead-temp SSE copy folding + CFG DCE. Skips `@cryptosafe` units
+//! verbatim and fails closed to the input `UnitImage` on any decode/encode anomaly.
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, fits_i32, gi, si};
+import encode.{encode_stream_relaxed};
+import inst.{CC, OP, REG, X64Inst, inst_mem, inst_rr, mk_inst};
+import lower.{UnitImage};
+import mop_lower.{mop_compact_imm_inst, mop_inst_liveness, mop_preserves_flags, mop_step_live_bwd};
+import x64_loop_mach_opt_helpers.{
+    lmo_cfg_reload_and_nz,
+    lmo_decode_meta,
+    lmo_is_fp,
+    lmo_rb,
+    lmo_si_x,
+    lmo_solve_live,
+};
+import x64_pmu_opt_helpers.{
+    MachCfg,
+    x64_mach_build_cfg,
+    x64_mach_copy_fwd,
+    x64_mach_dead_reg_dce,
+    x64_mach_spill_dse,
+};
+import x64_v4_pmu_opt_ext.{x64_mach_drop_fallthrough_jmps};
+
+local LMO_K = { #all_r -> 65535, #max_passes -> 2, #scan_lim -> 6 };
+
+/// Per-unit optimization counters returned by `x64_loop_mach_opt_unit_stats`.
+struct X64LoopMachOptStats {
+    sib_folded: int,
+    cmp_elided: int,
+    reloads_elided: int,
+    temp_folded: int,
+    total_saved: int,
+}
+
+/// Returns zero-initialized loop machine optimization statistics.
+x64_loop_mach_opt_stats_zero() -> X64LoopMachOptStats = X64LoopMachOptStats(
+    sib_folded: 0,
+    cmp_elided: 0,
+    reloads_elided: 0,
+    temp_folded: 0,
+    total_saved: 0,
+);
+
+local collect_kept(kp: [int], bs: int, be: int) -> [int] = loop {
+    initial k = bs;
+    initial .xs: [int] = [];
+    while k < be;
+    if gi(kp, k, 0) != 0 {
+        xs*.push(k);
+    };
+    k' = k + 1;
+}.xs;
+
+local block_post_live(ks: [int], ins: [X64Inst], hr: [int], om: [int], b: int, fok: bool) -> [int] {
+    m0 = gi(om, b, 0);
+    loop j {
+        initial .pm = fill_ints(ks.len, 0);
+        initial .lg = bitAnd(m0, 65535);
+        initial .lx = bitAnd(shr(m0, 16), 65535);
+        initial .lf = bitAnd(shr(m0, 32), 1);
+        initial .zx = 0;
+        while j < ks.len;
+        p = ks.len - 1 - j;
+        ki = gi(ks, p, 0);
+        pm' = si(pm, p, bitOr(lg, bitOr(shl(lx, 16), shl(lf, 32))));
+        (lg', lx', lf', zx') = mop_step_live_bwd(lg, lx, lf, zx, ins[ki], gi(hr, ki, 0) != 0, fok);
+    }.pm
+}
+
+// --- Stage 2: SIB `[base + idx*scale + disp]` & Address-Arithmetic Folding ---
+
+local try_sib_triple(i0: X64Inst, i1: X64Inst, i2: X64Inst, d2_t: bool, df2: bool) -> (int, X64Inst) {
+    (t, idx, sh) = (i0.dst, i0.src, i1.imm);
+    ok = df2
+        && i0.op == OP[#mov_rr]
+        && i1.op == OP[#shl_ri]
+        && i2.op == OP[#add_rr]
+        && !lmo_is_fp(t)
+        && idx != REG[#rsp]
+        && sh >= 1
+        && sh <= 3
+        && i1.dst == t;
+    if !ok { (0, i0) } else if i2.dst == t && i2.src != t && !lmo_is_fp(i2.src) {
+        (1, mk_inst(EXT_OP[#lea_sib], t, i2.src, idx, sh, 0, 0, 0))
+    } else if i2.src == t && i2.dst != t && !lmo_is_fp(i2.dst) && d2_t {
+        (1, mk_inst(EXT_OP[#lea_sib], i2.dst, i2.dst, idx, sh, 0, 0, 0))
+    } else { (0, i0) }
+}
+
+local try_sib_pair(i0: X64Inst, i1: X64Inst, d1_t: bool, df1: bool) -> (int, X64Inst) {
+    (op0, op1, t) = (i0.op, i1.op, i0.dst);
+    if op0 == OP[#shl_ri] && op1 == OP[#add_rr] && df1 && i0.imm >= 1 && i0.imm <= 3 && t != REG[#rsp] {
+        if i1.dst == t && i1.src != t && !lmo_is_fp(t) {
+            (1, mk_inst(EXT_OP[#lea_sib], t, i1.src, t, i0.imm, 0, 0, 0))
+        } else if i1.src == t && i1.dst != t && !lmo_is_fp(i1.dst) && d1_t {
+            (1, mk_inst(EXT_OP[#lea_sib], i1.dst, i1.dst, t, i0.imm, 0, 0, 0))
+        } else { (0, i0) }
+    } else if op0 == OP[#mov_rr] && !lmo_is_fp(t) && df1 {
+        if op1 == OP[#add_rr] && i1.dst == t && i1.src != t && i0.src != t && i1.src != REG[#rsp] {
+            (1, mk_inst(EXT_OP[#lea_sib], t, i0.src, i1.src, 0, 0, 0, 0))
+        } else if (op1 == OP[#add_ri] || op1 == OP[#sub_ri]) && i1.dst == t {
+            d = if op1 == OP[#add_ri] then i1.imm else 0 - i1.imm;
+            if fits_i32(d) then (1, inst_mem(OP[#lea_mem], t, i0.src, d)) else (0, i0)
+        } else { (0, i0) }
+    } else if op0 == EXT_OP[#lea_sib] && (op1 == OP[#add_ri] || op1 == OP[#sub_ri]) && i1.dst == t && df1 {
+        d = i0.disp + (if op1 == OP[#add_ri] then i1.imm else 0 - i1.imm);
+        if fits_i32(d) then (1, i0 with { disp = d }) else (0, i0)
+    } else if op0 == OP[#lea_mem]
+        && op1 == EXT_OP[#lea_sib]
+        && i1.src == t
+        && i1.src2 != t
+        && !lmo_is_fp(i0.src)
+        && (i1.dst == t || d1_t)
+        && fits_i32(i0.disp + i1.disp) { (1, i1 with { src = i0.src, disp = i0.disp + i1.disp }) } else {
+        (0, i0)
+    }
+}
+
+local try_lea_mem_scan(ks: [int], p: int, o: [X64Inst], hr: [int], pm: [int], fok: bool) -> (int, X64Inst) {
+    (k0, i0) = (gi(ks, p, 0), o[gi(ks, p, 0)]);
+    op0 = i0.op;
+    if gi(hr, k0, 1) != 0 || op0 != EXT_OP[#lea_sib] && op0 != OP[#lea_mem] || lmo_is_fp(i0.src) {
+        (-1, i0)
+    } else {
+        t = i0.dst;
+        guard = bitOr(
+            lmo_rb(t),
+            bitOr(lmo_rb(i0.src), if op0 == EXT_OP[#lea_sib] then lmo_rb(i0.src2) else 0),
+        );
+        sc = loop s {
+            initial .hit = -1;
+            initial .rep = i0;
+            initial .stop = false;
+            while s < LMO_K[#scan_lim] && p + 1 + s < ks.len && !stop;
+            kj = gi(ks, p + 1 + s, 0);
+            if gi(hr, kj, 1) != 0 {
+                stop' = true;
+            } else {
+                (cj, opj) = (o[kj], o[kj].op);
+                d_after = bitAnd(gi(pm, p + 1 + s, LMO_K[#all_r]), lmo_rb(t)) == 0;
+                sd = i0.disp + cj.disp;
+                if op0 == EXT_OP[#lea_sib]
+                    && opj == OP[#load_mem]
+                    && cj.src == t
+                    && fits_i32(sd)
+                    && (cj.dst == t || d_after) {
+                    (hit', rep', stop') = (
+                        kj,
+                        mk_inst(OP[#load_sib], cj.dst, i0.src, i0.src2, i0.scale, 0, sd, 0),
+                        true,
+                    );
+                } else if op0 == OP[#lea_mem]
+                    && (opj == OP[#load_mem] || opj == OP[#movsd_load])
+                    && cj.src == t
+                    && fits_i32(sd)
+                    && (opj == OP[#load_mem] && cj.dst == t || d_after) {
+                    (hit', rep', stop') = (kj, inst_mem(opj, cj.dst, i0.src, sd), true);
+                } else if op0 == OP[#lea_mem]
+                    && (opj == OP[#store_mem] && cj.src != t || opj == OP[#movsd_store])
+                    && cj.dst == t
+                    && fits_i32(sd)
+                    && d_after {
+                    (hit', rep', stop') = (kj, inst_mem(opj, i0.src, cj.src, sd), true);
+                } else {
+                    (rg, wg, _, _, _, _, dk) = mop_inst_liveness(cj, false, fok);
+                    if dk == 4 || bitAnd(rg, lmo_rb(t)) != 0 || bitAnd(wg, guard) != 0 {
+                        stop' = true;
+                    };
+                };
+            };
+        };
+        (sc.hit, sc.rep)
+    }
+}
+
+local lmo_sib_and_addr_fold(cfg: MachCfg, ins: [X64Inst], kp: [int], hr: [int], om: [int], fok: bool) -> (
+    [X64Inst],
+    [int],
+    int,
+) {
+    res = loop b {
+        initial .co = ins;
+        initial .ck = kp;
+        initial .sv = 0;
+        while b < cfg.nb;
+        ks = collect_kept(ck, gi(cfg.b_st, b, 0), gi(cfg.b_en, b, 0));
+        if ks.len >= 2 {
+            pm = block_post_live(ks, co, hr, om, b, fok);
+            bk = loop {
+                initial p = 0;
+                initial .o = co;
+                initial .k0 = ck;
+                initial .s = sv;
+                while p + 1 < ks.len;
+                (k0i, k1i) = (gi(ks, p, 0), gi(ks, p + 1, 0));
+                if gi(k0, k0i, 0) == 0 || gi(k0, k1i, 0) == 0 || gi(hr, k0i, 0) != 0 {
+                    p' = p + 1;
+                } else {
+                    k2i = if p + 2 < ks.len then gi(ks, p + 2, 0) else -1;
+                    (m3, r3) = if k2i >= 0
+                        && gi(k0, k2i, 0) != 0
+                        && gi(hr, k1i, 0) == 0
+                        && gi(hr, k2i, 0) == 0 {
+                        m2p = gi(pm, p + 2, LMO_K[#all_r]);
+                        try_sib_triple(
+                            o[k0i],
+                            o[k1i],
+                            o[k2i],
+                            bitAnd(m2p, lmo_rb(o[k0i].dst)) == 0,
+                            shr(m2p, 32) == 0,
+                        )
+                    } else { (0, o[k0i]) };
+                    if m3 != 0 {
+                        (o', k0', s', p') = (lmo_si_x(o, k0i, r3), si(si(k0, k1i, 0), k2i, 0), s + 2, p + 3);
+                    } else {
+                        (m2, r2) = if gi(hr, k1i, 0) == 0 {
+                            m1p = gi(pm, p + 1, LMO_K[#all_r]);
+                            try_sib_pair(
+                                o[k0i],
+                                o[k1i],
+                                bitAnd(m1p, lmo_rb(o[k0i].dst)) == 0,
+                                shr(m1p, 32) == 0,
+                            )
+                        } else { (0, o[k0i]) };
+                        if m2 != 0 {
+                            (o', k0', s', p') = (lmo_si_x(o, k0i, r2), si(k0, k1i, 0), s + 1, p + 2);
+                        } else {
+                            (hj, rj) = try_lea_mem_scan(ks, p, o, hr, pm, fok);
+                            if hj >= 0 && gi(k0, hj, 0) != 0 {
+                                (o', k0', s', p') = (lmo_si_x(o, hj, rj), si(k0, k0i, 0), s + 1, p + 1);
+                            } else {
+                                p' = p + 1;
+                            };
+                        };
+                    };
+                };
+            };
+            (co', ck', sv') = (bk.o, bk.k0, bk.s);
+        };
+    };
+    (res.co, res.ck, res.sv)
+}
+
+// --- Stage 3: `cmp reg, 0` & Redundant Flag-Test Elimination ---
+
+local alu_flag_state(ci: X64Inst) -> (int, bool) {
+    op = ci.op;
+    if op == OP[#and_rr]
+        || op == OP[#or_rr]
+        || op == OP[#xor_rr]
+        || op == OP[#and_ri]
+        || op == OP[#xor_ri]
+        || op == EXT_OP[#xor32_rr]
+        || op == OP[#test_rr] && ci.dst == ci.src { (ci.dst, true) } else if op == OP[#add_rr]
+        || op == OP[#sub_rr]
+        || op == OP[#add_ri]
+        || op == OP[#sub_ri]
+        || op == OP[#neg_r]
+        || op >= OP[#shl_ri] && op <= OP[#shr_ri] && ci.imm != 0 { (ci.dst, false) } else { (-1, false) }
+}
+
+local lmo_cmp_flag_opt(cfg: MachCfg, ins: [X64Inst], kp: [int], hr: [int], om: [int], fok: bool) -> (
+    [X64Inst],
+    [int],
+    int,
+) {
+    res = loop b {
+        initial .co = ins;
+        initial .ck = kp;
+        initial .sv = 0;
+        while b < cfg.nb;
+        ks = collect_kept(ck, gi(cfg.b_st, b, 0), gi(cfg.b_en, b, 0));
+        if ks.len >= 1 {
+            pm = block_post_live(ks, co, hr, om, b, fok);
+            bk = loop p {
+                initial .o = co;
+                initial .k0 = ck;
+                initial .s = sv;
+                initial .fr = -1;
+                initial .fx = false;
+                while p < ks.len;
+                (ki, ci, h) = (gi(ks, p, 0), o[gi(ks, p, 0)], gi(hr, gi(ks, p, 0), 0) != 0);
+                fl_d = shr(gi(pm, p, shl(1, 32)), 32) == 0;
+                is_zt = !h
+                    && (ci.op == OP[#test_rr] && ci.dst == ci.src || ci.op == OP[#cmp_ri] && ci.imm == 0);
+                if is_zt && fl_d {
+                    (k0', s') = (si(k0, ki, 0), s + 1);
+                } else if is_zt && ci.dst == fr {
+                    nx_ok = if fx { true } else if p + 1 < ks.len {
+                        nx = o[gi(ks, p + 1, 0)];
+                        (nx.op == OP[#jcc_rel32] || nx.op == OP[#setcc] || nx.op == OP[#cmovcc])
+                            && (nx.cc == CC[#e] || nx.cc == CC[#ne] || nx.cc == CC[#s] || nx.cc == CC[#ns])
+                            && shr(gi(pm, p + 1, shl(1, 32)), 32) == 0
+                    } else { false };
+                    if nx_ok {
+                        (k0', s') = (si(k0, ki, 0), s + 1);
+                    } else if ci.op == OP[#cmp_ri] {
+                        (o', s', fr', fx') = (
+                            lmo_si_x(o, ki, inst_rr(OP[#test_rr], ci.dst, ci.dst)),
+                            s + 1,
+                            ci.dst,
+                            true,
+                        );
+                    } else {
+                        (fr', fx') = (ci.dst, true);
+                    };
+                } else {
+                    ni = if !h then mop_compact_imm_inst(ci, fl_d) else ci;
+                    (o', s') = if ni.op != ci.op then (lmo_si_x(o, ki, ni), s + 1) else (o, s);
+                    (nfr, nfx) = if !h then alu_flag_state(ni) else (-1, false);
+                    if nfr >= 0 {
+                        (fr', fx') = (nfr, nfx);
+                    } else if !h && mop_preserves_flags(ni) {
+                        (_, wg, _, _, _, _, dk) = mop_inst_liveness(ni, false, fok);
+                        if dk == 4 || fr >= 0 && bitAnd(wg, lmo_rb(fr)) != 0 {
+                            (fr', fx') = (-1, false);
+                        };
+                    } else {
+                        (fr', fx') = (-1, false);
+                    };
+                };
+            };
+            (co', ck', sv') = (bk.o, bk.k0, bk.s);
+        };
+    };
+    (res.co, res.ck, res.sv)
+}
+
+// --- Stage 4: Dead-Temp SSE Copy Folding ---
+
+local lmo_temp_copy_fold(cfg: MachCfg, ins: [X64Inst], kp: [int], hr: [int], om: [int], fok: bool) -> (
+    [X64Inst],
+    [int],
+    int,
+) {
+    res = loop b {
+        initial .co = ins;
+        initial .ck = kp;
+        initial .sv = 0;
+        while b < cfg.nb;
+        ks = collect_kept(ck, gi(cfg.b_st, b, 0), gi(cfg.b_en, b, 0));
+        if ks.len >= 2 {
+            pm = block_post_live(ks, co, hr, om, b, fok);
+            bk = loop {
+                initial p = 0;
+                initial .o = co;
+                initial .k0 = ck;
+                initial .s = sv;
+                while p + 1 < ks.len;
+                (k0i, k1i) = (gi(ks, p, 0), gi(ks, p + 1, 0));
+                if gi(k0, k0i, 0) == 0 || gi(k0, k1i, 0) == 0 || gi(hr, k0i, 0) != 0 || gi(hr, k1i, 0) != 0 {
+                    p' = p + 1;
+                } else {
+                    (i0, i1) = (o[k0i], o[k1i]);
+                    k2i = if p + 2 < ks.len then gi(ks, p + 2, 0) else -1;
+                    is_t3 = k2i >= 0
+                        && gi(k0, k2i, 0) != 0
+                        && gi(hr, k2i, 0) == 0
+                        && i0.op == OP[#movsd_rr]
+                        && i0.dst != i0.src
+                        && i1.op >= OP[#addsd]
+                        && i1.op <= OP[#divsd]
+                        && i1.dst == i0.dst
+                        && o[k2i].op == OP[#movsd_rr]
+                        && o[k2i].dst == i0.src
+                        && o[k2i].src == i0.dst
+                        && bitAnd(shr(gi(pm, p + 2, shl(LMO_K[#all_r], 16)), 16), lmo_rb(i0.dst)) == 0;
+                    if is_t3 {
+                        ns = if i1.src == i0.dst then i0.src else i1.src;
+                        (o', k0', s', p') = (
+                            lmo_si_x(o, k0i, i1 with { dst = i0.src, src = ns }),
+                            si(si(k0, k1i, 0), k2i, 0),
+                            s + 2,
+                            p + 3,
+                        );
+                    } else if (i0.op == OP[#movsd_load]
+                        || i0.op == OP[#movsd_rip]
+                        || i0.op == OP[#movq_xmm_gpr]
+                        || i0.op == OP[#movsd_rr]
+                        || i0.op == OP[#xorpd] && i0.dst == i0.src)
+                        && i1.op == OP[#movsd_rr]
+                        && i1.src == i0.dst
+                        && i1.dst != i0.dst
+                        && bitAnd(shr(gi(pm, p + 1, shl(LMO_K[#all_r], 16)), 16), lmo_rb(i0.dst)) == 0 {
+                        ni = if i0.op == OP[#xorpd] then inst_rr(OP[#xorpd], i1.dst, i1.dst) else i0 with {
+                            dst = i1.dst,
+                        };
+                        (o', k0', s', p') = (lmo_si_x(o, k0i, ni), si(k0, k1i, 0), s + 1, p + 2);
+                    } else {
+                        p' = p + 1;
+                    };
+                };
+            };
+            (co', ck', sv') = (bk.o, bk.k0, bk.s);
+        };
+    };
+    (res.co, res.ck, res.sv)
+}
+
+local run_opt_pass(ins: [X64Inst], kp: [int], hr: [int], is_t: [int], bt: [int], esc: bool, hf: bool) -> (
+    [X64Inst],
+    [int],
+    int,
+    int,
+    int,
+    int,
+    bool,
+) {
+    fok = !esc && hf;
+    cfg0 = x64_mach_build_cfg(ins, hr, is_t, bt);
+    (i1, k1, r_sv, br_sv) = lmo_cfg_reload_and_nz(cfg0, ins, kp, hr, esc, hf);
+    cfg1 = if br_sv > 0 then x64_mach_build_cfg(i1, hr, is_t, bt) else cfg0;
+    (om1, cv1) = lmo_solve_live(cfg1, i1, k1, hr, fok);
+    if !cv1 { (i1, k1, 0, 0, r_sv + br_sv, 0, false) } else {
+        (i2, k2, s_sv) = lmo_sib_and_addr_fold(cfg1, i1, k1, hr, om1, fok);
+        (om2, cv2) = if s_sv > 0 then lmo_solve_live(cfg1, i2, k2, hr, fok) else (om1, true);
+        (i3, k3, c_sv) = if cv2 then lmo_cmp_flag_opt(cfg1, i2, k2, hr, om2, fok) else (i2, k2, 0);
+        (i4, k4, t_sv) = if cv2 then lmo_temp_copy_fold(cfg1, i3, k3, hr, om2, fok) else (i3, k3, 0);
+        (i5, k5, cf_sv) = x64_mach_copy_fwd(cfg1, i4, k4, hr);
+        (k6, d_sv) = x64_mach_dead_reg_dce(cfg1, i5, k5, hr);
+        (k7, sd_sv) = x64_mach_spill_dse(cfg1, i5, k6, hr, esc, hf);
+        (k8, fj_sv) = x64_mach_drop_fallthrough_jmps(i5, k7, hr, bt);
+        (i5, k8, s_sv, c_sv, r_sv + br_sv + sd_sv, t_sv + cf_sv + d_sv + fj_sv, true)
+    }
+}
+
+/// Runs standalone x86-64 loop machine optimization on [unit], returning the optimized unit and stats. Skips
+/// `@cryptosafe` units verbatim and fails closed to [unit] on any decode/liveness/encode error.
+x64_loop_mach_opt_unit_stats(unit: UnitImage) -> (UnitImage, X64LoopMachOptStats) = if unit.cryptosafe
+    || unit.code.len == 0 { (unit, x64_loop_mach_opt_stats_zero()) } else {
+    dm = lmo_decode_meta(unit);
+    if !dm.ok || dm.ins.len == 0 { (unit, x64_loop_mach_opt_stats_zero()) } else {
+        st = loop pass {
+            initial .ins = dm.ins;
+            initial .kp = fill_ints(dm.ins.len, 1);
+            initial .sib_s = 0;
+            initial .cmp_s = 0;
+            initial .rel_s = 0;
+            initial .tmp_s = 0;
+            initial .go = true;
+            while go && pass < LMO_K[#max_passes];
+            (i1, k1, ss, cs, rs, ts, cv) = run_opt_pass(
+                ins,
+                kp,
+                dm.has_r,
+                dm.is_t,
+                dm.bt,
+                dm.esc,
+                dm.has_frame,
+            );
+            (ins', kp', go') = (i1, k1, cv && ss + cs + rs + ts > 0);
+            (sib_s', cmp_s', rel_s', tmp_s') = (sib_s + ss, cmp_s + cs, rel_s + rs, tmp_s + ts);
+        };
+        tot = st.sib_s + st.cmp_s + st.rel_s + st.tmp_s;
+        if tot == 0 { (unit, x64_loop_mach_opt_stats_zero()) } else {
+            (buf, no, ok) = encode_stream_relaxed(
+                unit.code,
+                st.ins,
+                st.kp,
+                dm.offs,
+                dm.ends,
+                dm.has_r,
+                dm.bt,
+            );
+            if !ok { (unit, x64_loop_mach_opt_stats_zero()) } else {
+                out_u = unit with {
+                    code = buf,
+                    reloc_offs = for r in 0..<unit.reloc_offs.len {
+                        fi = gi(dm.r_idx, r, 0);
+                        gi(no, fi, 0) + (gi(unit.reloc_offs, r, 0) - gi(dm.offs, fi, 0))
+                    },
+                };
+                (
+                    out_u,
+                    X64LoopMachOptStats(
+                        sib_folded: st.sib_s,
+                        cmp_elided: st.cmp_s,
+                        reloads_elided: st.rel_s,
+                        temp_folded: st.tmp_s,
+                        total_saved: tot,
+                    ),
+                )
+            }
+        }
+    }
+};
+
+/// Runs standalone x86-64 loop machine optimization on [unit] (pipeline hook entrypoint).
+x64_loop_mach_opt(unit: UnitImage) -> UnitImage {
+    (u, _) = x64_loop_mach_opt_unit_stats(unit);
+    u
+}

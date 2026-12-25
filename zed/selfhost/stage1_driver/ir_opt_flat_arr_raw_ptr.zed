@@ -1,0 +1,500 @@
+//! Fail-closed Low-ZIR multi-block flat-array raw-pointer loop versioning & affine BCE pass
+//! (`PortCaps = []`).
+//!
+//! Versions both read-only and in-place mutating (`rc == 1`, flat non-RC) counted/flag-guarded natural loops
+//! into a fast loop where hoisted `(flat_flag, uniq_flag, len, data_ptr)` checks and affine unsigned bounds
+//! checks (`cmp(idx, len, CC[#b])`) are proven once in the preheader and folded away, exposing direct
+//! `[data_ptr + idx*8]` raw loads/stores while keeping owning arrays live across loop exit. Skips
+//! `@cryptosafe` functions verbatim and fails closed via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_validate};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_close_block,
+    irb_emit,
+    irb_finish,
+    irb_new,
+    irb_open_block,
+    irb_patch_jmp_phi,
+};
+import stage1_driver.ir_opt_flat_arr_raw_ptr_helpers.{FR_GK, FlatRawGuard, FlatRawPlan, fr_analyze_loop};
+import stage1_driver.ir_opt_int_licm_analysis.{INT_LICM_SAFE_LIM, int_licm_bti, int_licm_is_inv0};
+import stage1_driver.ir_opt_licm_scalar.{CopySt, fg_emit_sorted_and, fv_copy_blks};
+import stage1_driver.ir_opt_mem_licm_helpers.{
+    irb_copy_inst,
+    licm_build_bmap,
+    licm_build_edges,
+    licm_collect_nat_loop,
+    licm_find_preheader,
+    licm_has_edge,
+};
+
+/// Summary counters returned by [optimize_flat_arr_raw_ptr_fn] and [optimize_flat_arr_raw_ptr_workspace].
+struct FlatArrRawPtrStats {
+    loops_versioned: int,
+    guards_hoisted: int,
+    bce_folded: int,
+    fns_skipped_cryptosafe: int,
+}
+
+local mk_st(lv: int, gh: int, bf: int, sk: int) -> FlatArrRawPtrStats = FlatArrRawPtrStats(
+    loops_versioned: lv,
+    guards_hoisted: gh,
+    bce_folded: bf,
+    fns_skipped_cryptosafe: sk,
+);
+
+/// Returns a zeroed [FlatArrRawPtrStats] record.
+flat_arr_raw_ptr_stats_zero() -> FlatArrRawPtrStats = mk_st(0, 0, 0, 0);
+
+local add_st(a: FlatArrRawPtrStats, b: FlatArrRawPtrStats) -> FlatArrRawPtrStats = mk_st(
+    a.loops_versioned + b.loops_versioned,
+    a.guards_hoisted + b.guards_hoisted,
+    a.bce_folded + b.bce_folded,
+    a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+);
+
+local struct VerLay {
+    ga: [int],
+    fl: [int],
+    sl: [int],
+    gb: [int],
+    bm_f: [int],
+    bm_s: [int],
+    bm_g: [int],
+    b_fpre: int,
+    b_fhdr: int,
+    b_fex: int,
+    b_spre: int,
+    b_shdr: int,
+    b_sex: int,
+    b_ej: int,
+}
+
+local struct GuardBld { b: IrBuilder, preds: [int], hi: [int], vld: bool }
+
+local em(b: IrBuilder, o: int, ty: int, x0: int, x1: int, x2: int, w: int) -> (IrBuilder, int) = irb_emit(
+    b,
+    o,
+    ty,
+    x0,
+    x1,
+    x2,
+    w,
+    0,
+);
+
+local has_v(xs: [int], v: int) -> bool = loop k {
+    initial .h = false;
+    while k < xs.len && !h;
+    h' = gi(xs, k, -1) == v;
+}.h;
+
+local map_seq(base: [int], blks: [int], off: int) -> [int] = loop k {
+    initial .m = base;
+    while k < blks.len;
+    m' = si(m, gi(blks, k, 0), off + k);
+}.m;
+
+local build_layout(nb: int, pl: FlatRawPlan) -> VerLay {
+    part = loop b {
+        initial .ga: [int] = [];
+        initial .fl: [int] = [];
+        initial .sl: [int] = [];
+        initial .gb: [int] = [];
+        while b < nb;
+        if b < pl.pre {
+            ga' = ga.push(b);
+        } else if b > pl.pre {
+            if gi(pl.in_lp, b, 0) != 0 {
+                sl' = sl.push(b);
+                fl' = if gi(pl.reach_fast, b, 0) != 0 then fl.push(b) else fl;
+            } else {
+                gb' = gb.push(b);
+            };
+        };
+    };
+    (b_fpre, b_fhdr) = (pl.pre + 1, pl.pre + 2);
+    (b_fex, b_spre, b_shdr) = (b_fhdr + part.fl.len, b_fhdr + part.fl.len + 1, b_fhdr + part.fl.len + 2);
+    (b_sex, b_ej) = (b_shdr + part.sl.len, b_shdr + part.sl.len + 1);
+    bm0 = loop k {
+        initial .m = fill_ints(nb, 0);
+        while k <= pl.pre;
+        m' = si(m, k, k);
+    }.m;
+    VerLay(
+        ga: part.ga,
+        fl: part.fl,
+        sl: part.sl,
+        gb: part.gb,
+        bm_f: map_seq(bm0, part.fl, b_fhdr),
+        bm_s: map_seq(bm0, part.sl, b_shdr),
+        bm_g: map_seq(bm0, part.gb, b_ej + 1),
+        b_fpre:,
+        b_fhdr:,
+        b_fex:,
+        b_spre:,
+        b_shdr:,
+        b_sex:,
+        b_ej:,
+    )
+}
+
+local emit_max_expr(
+    f: IrFunc,
+    dom: DomTree,
+    vb: [int],
+    pl: FlatRawPlan,
+    g: GuardBld,
+    vm: [int],
+    clim: int,
+    v: int,
+) -> (GuardBld, int) {
+    if !g.vld || v < 0 || v >= f.ops.len {
+        return (g with { vld = false }, -1);
+    };
+    cached = gi(g.hi, v, -1);
+    if cached >= 0 {
+        return (g, cached);
+    };
+    o = gi(f.ops, v, -1);
+    if o == IR[#const_i64] {
+        w = gi(f.imm, v, 0);
+        if w < 0 || w >= INT_LICM_SAFE_LIM {
+            return (g with { vld = false }, -1);
+        };
+        (b1, cv) = em(g.b, IR[#const_i64], TY[#i64], 0, 0, 0, w);
+        return (g with { b = b1, hi = si(g.hi, v, cv) }, cv);
+    };
+    if int_licm_is_inv0(dom, vb, pl.pre, pl.in_lp, v) {
+        mv = gi(vm, v, v);
+        (b1, cmp_v) = em(g.b, IR[#cmp], TY[#i64], mv, clim, CC[#b], 0);
+        return (g with { b = b1, preds = g.preds.push(cmp_v), hi = si(g.hi, v, mv) }, mv);
+    };
+    if o == IR[#add] || o == IR[#mul] {
+        (g1, r0) = emit_max_expr(f, dom, vb, pl, g, vm, clim, gi(f.a0, v, -1));
+        (g2, r1) = emit_max_expr(f, dom, vb, pl, g1, vm, clim, gi(f.a1, v, -1));
+        if !g2.vld || r0 < 0 || r1 < 0 {
+            return (g2 with { vld = false }, -1);
+        };
+        (b1, hv) = em(g2.b, o, TY[#i64], r0, r1, 0, 0);
+        return (g2 with { b = b1, hi = si(g2.hi, v, hv) }, hv);
+    };
+    (g with { vld = false }, -1)
+}
+
+local emit_bce_setup(
+    f: IrFunc,
+    dom: DomTree,
+    vb: [int],
+    pl: FlatRawPlan,
+    b0: IrBuilder,
+    vm: [int],
+    clim: int,
+) -> GuardBld {
+    iv0_m = gi(vm, pl.iv0, pl.iv0);
+    (b1, c_iv0) = em(b0, IR[#cmp], TY[#i64], iv0_m, clim, CC[#b], 0);
+    (b2, bnd_v, ps1) = if int_licm_is_inv0(dom, vb, pl.pre, pl.in_lp, pl.bnd) {
+        bm = gi(vm, pl.bnd, pl.bnd);
+        (bb, cb) = em(b1, IR[#cmp], TY[#i64], bm, clim, CC[#b], 0);
+        (bb, bm, [c_iv0, cb])
+    } else {
+        (bb, cb) = em(b1, IR[#const_i64], TY[#i64], 0, 0, 0, gi(f.imm, pl.bnd, 0));
+        (bb, cb, [c_iv0])
+    };
+    (b3, c_ne, max_iv) = if pl.is_le {
+        (bb, cn) = em(b2, IR[#cmp], TY[#i64], iv0_m, bnd_v, CC[#be], 0);
+        (bb, cn, bnd_v)
+    } else if pl.iv_k == 0 {
+        (ba, cn) = em(b2, IR[#cmp], TY[#i64], iv0_m, bnd_v, CC[#b], 0);
+        (bb, c1) = em(ba, IR[#const_i64], TY[#i64], 0, 0, 0, 1);
+        (bc, mx) = em(bb, IR[#sub], TY[#i64], bnd_v, c1, 0, 0);
+        (bc, cn, mx)
+    } else {
+        (ba, ck) = em(b2, IR[#const_i64], TY[#i64], 0, 0, 0, pl.iv_k);
+        (bb, ik) = em(ba, IR[#add], TY[#i64], iv0_m, ck, 0, 0);
+        (bc, cn) = em(bb, IR[#cmp], TY[#i64], ik, bnd_v, CC[#b], 0);
+        (bd, ck1) = em(bc, IR[#const_i64], TY[#i64], 0, 0, 0, pl.iv_k + 1);
+        (be, mx) = em(bd, IR[#sub], TY[#i64], bnd_v, ck1, 0, 0);
+        (be, cn, mx)
+    };
+    GuardBld(b: b3, preds: ps1.push(c_ne), hi: si(fill_ints(f.ops.len, -1), pl.iv, max_iv), vld: true)
+}
+
+local emit_pre_guards(f: IrFunc, dom: DomTree, vb: [int], pl: FlatRawPlan, b0: IrBuilder, vm: [int]) -> (
+    IrBuilder,
+    int,
+    bool,
+) {
+    pre_s = b0.ops.len;
+    has_bce = loop k {
+        initial .h = false;
+        while k < pl.guards.len && !h;
+        h' = pl.guards[k].kind == FR_GK[#affine_bce];
+    }.h;
+    (b1, clim) = em(b0, IR[#const_i64], TY[#i64], 0, 0, 0, INT_LICM_SAFE_LIM);
+    (b2, cz) = em(b1, IR[#const_i64], TY[#i64], 0, 0, 0, 0);
+    g_init = if has_bce then emit_bce_setup(f, dom, vb, pl, b2, vm, clim) else GuardBld(
+        b: b2,
+        preds: [],
+        hi: fill_ints(f.ops.len, -1),
+        vld: true,
+    );
+    st = loop k {
+        initial .g = g_init;
+        initial .sf: [int] = [];
+        while k < pl.guards.len && g.vld;
+        gd = pl.guards[k];
+        if gd.kind == FR_GK[#affine_bce] {
+            (g1, mx) = emit_max_expr(f, dom, vb, pl, g, vm, clim, gd.flag_v);
+            if g1.vld && mx >= 0 {
+                (ba, cb) = em(g1.b, IR[#cmp], TY[#i64], mx, gi(vm, gd.len_v, gd.len_v), CC[#b], 0);
+                g' = g1 with { b = ba, preds = g1.preds.push(cb) };
+            } else {
+                g' = g1 with { vld = false };
+            };
+        } else {
+            fm = gi(vm, gd.flag_v, gd.flag_v);
+            if !has_v(sf, fm) {
+                (ba, cf) = em(g.b, IR[#cmp], TY[#i64], fm, cz, CC[#ne], 0);
+                (g', sf') = (g with { b = ba, preds = g.preds.push(cf) }, sf.push(fm));
+            };
+        };
+    };
+    if !st.g.vld || st.g.preds.len == 0 {
+        return (st.g.b, -1, false);
+    };
+    (b_end, ok_v) = fg_emit_sorted_and(st.g.b, pre_s, st.g.preds);
+    (b_end, ok_v, true)
+}
+
+local copy_fast_blks(f: IrFunc, pl: FlatRawPlan, ly: VerLay, st0: CopySt) -> CopySt = loop p {
+    initial .st = st0;
+    while p < ly.fl.len;
+    blk = gi(ly.fl, p, 0);
+    (bc, _) = irb_open_block(st.b);
+    (s0, l0) = (gi(f.block_start, blk, 0), gi(f.block_len, blk, 0));
+    sb = loop k {
+        initial .bb = bc;
+        initial .v = st.vm;
+        initial .a = st.js;
+        initial .c = st.jo;
+        while k < l0;
+        (idx, o) = (s0 + k, gi(f.ops, s0 + k, -1));
+        if o == IR[#jmp] {
+            (bb1, ji) = em(bb, IR[#jmp], TY[#i64], gi(ly.bm_f, gi(f.a0, idx, 0), 0), 0, 0, 0);
+            (bb', v', a', c') = (bb1, si(v, idx, ji), a.push(ji), c.push(idx));
+        } else if o == IR[#br_if] {
+            (u1, u2) = (gi(f.a1, idx, 0), gi(f.a2, idx, 0));
+            if gi(pl.fold_blk, blk, -1) >= 0 {
+                (bb1, ji) = em(bb, IR[#jmp], TY[#i64], gi(ly.bm_f, u1, 0), 0, 0, 0);
+                (bb', v') = (bb1, si(v, idx, ji));
+            } else {
+                t1 = if blk == pl.hdr && u1 == pl.ex then ly.b_fex else gi(ly.bm_f, u1, 0);
+                t2 = if blk == pl.hdr && u2 == pl.ex then ly.b_fex else gi(ly.bm_f, u2, 0);
+                (bb1, bi) = em(bb, IR[#br_if], TY[#i64], gi(v, gi(f.a0, idx, 0), 0), t1, t2, 0);
+                (bb', v') = (bb1, si(v, idx, bi));
+            };
+        } else {
+            (bb', v') = irb_copy_inst(bb, v, f, idx, gi(f.imm, idx, 0));
+        };
+    };
+    st' = CopySt(b: irb_close_block(sb.bb), vm: sb.v, js: sb.a, jo: sb.c);
+}.st;
+
+local patch_jmps(f: IrFunc, b0: IrBuilder, js: [int], jo: [int], bm: [int], vm: [int]) -> IrBuilder = loop k {
+    initial .b = b0;
+    while k < js.len;
+    (ji, oi) = (gi(js, k, 0), gi(jo, k, 0));
+    (ps, pn, tgt) = (gi(f.a1, oi, 0), gi(f.a2, oi, 0), gi(bm, gi(f.a0, oi, 0), 0));
+    ds = for m in 0..<pn { gi(vm, gi(f.phi_dsts, ps + m, 0), 0) };
+    ss = for m in 0..<pn { gi(vm, gi(f.phi_srcs, ps + m, 0), 0) };
+    b' = irb_patch_jmp_phi(b, ji, tgt, ds, ss);
+}.b;
+
+local open_jmp_blk(b0: IrBuilder, tgt: int) -> (IrBuilder, int) {
+    (ba, _) = irb_open_block(b0);
+    (bb, j) = em(ba, IR[#jmp], TY[#i64], tgt, 0, 0, 0);
+    (irb_close_block(bb), j)
+}
+
+local emit_versioned(f: IrFunc, dom: DomTree, vb: [int], pl: FlatRawPlan) -> (IrFunc, bool, VerLay) {
+    ly = build_layout(f.num_blocks, pl);
+    ib0 = irb_new(f.cryptosafe) with { host_features = f.host_features };
+    st0 = CopySt(b: ib0, vm: fill_ints(f.ops.len, -1), js: [], jo: []);
+    s_ga = fv_copy_blks(f, st0, ly.bm_g, ly.ga, -1, -1, -1);
+    (bp0, _) = if pl.pre == 0 then (s_ga.b, 0) else irb_open_block(s_ga.b);
+    (ps0, pln) = (gi(f.block_start, pl.pre, 0), gi(f.block_len, pl.pre, 0));
+    sp = loop k {
+        initial .b = bp0;
+        initial .v = s_ga.vm;
+        while k + 1 < pln;
+        (b', v') = irb_copy_inst(b, v, f, ps0 + k, gi(f.imm, ps0 + k, 0));
+    };
+    (bp1, ok_v, g_ok) = emit_pre_guards(f, dom, vb, pl, sp.b, sp.v);
+    if !g_ok {
+        return (f, false, ly);
+    };
+    (bp2, _) = em(bp1, IR[#br_if], TY[#i64], ok_v, ly.b_fpre, ly.b_spre, 0);
+    (b_fp, j_fp) = open_jmp_blk(irb_close_block(bp2), ly.b_fhdr);
+    s_fl = copy_fast_blks(f, pl, ly, CopySt(b: b_fp, vm: sp.v, js: [], jo: []));
+    (b_fe, j_fe) = open_jmp_blk(s_fl.b, ly.b_ej);
+    (b_sp, j_sp) = open_jmp_blk(b_fe, ly.b_shdr);
+    s_sl = fv_copy_blks(
+        f,
+        CopySt(b: b_sp, vm: sp.v, js: [], jo: []),
+        ly.bm_s,
+        ly.sl,
+        pl.hdr,
+        pl.ex,
+        ly.b_sex,
+    );
+    (b_se, j_se) = open_jmp_blk(s_sl.b, ly.b_ej);
+    (b_ej0, _) = irb_open_block(b_se);
+    ej = loop k {
+        initial .b = b_ej0;
+        initial .bps: [int] = [];
+        initial .vg = sp.v;
+        while k < pl.live_out.len;
+        ov = gi(pl.live_out, k, 0);
+        (b', nv) = em(b, IR[#block_param], gi(f.types, ov, TY[#i64]), 0, 0, 0, 0);
+        (bps', vg') = (bps.push(nv), si(vg, ov, nv));
+    };
+    (b_ej1, _) = em(ej.b, IR[#jmp], TY[#i64], gi(ly.bm_g, pl.ex, 0), 0, 0, 0);
+    st_gb = CopySt(b: irb_close_block(b_ej1), vm: ej.vg, js: s_ga.js, jo: s_ga.jo);
+    s_gb = fv_copy_blks(f, st_gb, ly.bm_g, ly.gb, -1, -1, -1);
+    pti = int_licm_bti(f, pl.pre);
+    (ps, pn) = (gi(f.a1, pti, 0), gi(f.a2, pti, 0));
+    fp_d = for m in 0..<pn { gi(s_fl.vm, gi(f.phi_dsts, ps + m, 0), 0) };
+    fp_s = for m in 0..<pn { gi(sp.v, gi(f.phi_srcs, ps + m, 0), 0) };
+    sp_d = for m in 0..<pn { gi(s_sl.vm, gi(f.phi_dsts, ps + m, 0), 0) };
+    fe_s = for m in 0..<pl.live_out.len { gi(s_fl.vm, gi(pl.live_out, m, 0), 0) };
+    se_s = for m in 0..<pl.live_out.len { gi(s_sl.vm, gi(pl.live_out, m, 0), 0) };
+    b_p1 = irb_patch_jmp_phi(s_gb.b, j_fp, ly.b_fhdr, fp_d, fp_s);
+    b_p2 = irb_patch_jmp_phi(b_p1, j_sp, ly.b_shdr, sp_d, fp_s);
+    b_p3 = irb_patch_jmp_phi(b_p2, j_fe, ly.b_ej, ej.bps, fe_s);
+    b_p4 = irb_patch_jmp_phi(b_p3, j_se, ly.b_ej, ej.bps, se_s);
+    b_p5 = patch_jmps(f, b_p4, s_fl.js, s_fl.jo, ly.bm_f, s_fl.vm);
+    b_p6 = patch_jmps(f, b_p5, s_sl.js, s_sl.jo, ly.bm_s, s_sl.vm);
+    cand = irb_finish(patch_jmps(f, b_p6, s_gb.js, s_gb.jo, ly.bm_g, s_gb.vm));
+    if ir_validate(cand) is [int] then (cand, true, ly) else (f, false, ly)
+}
+
+local mark_done(old_dh: [int], ly: VerLay, new_nb: int) -> [int] {
+    m1 = loop k {
+        initial .m = fill_ints(new_nb, 0);
+        while k < ly.ga.len;
+        ob = gi(ly.ga, k, 0);
+        m' = if gi(old_dh, ob, 0) != 0 then si(m, gi(ly.bm_g, ob, 0), 1) else m;
+    }.m;
+    m2 = loop k {
+        initial .m = m1;
+        while k < ly.gb.len;
+        ob = gi(ly.gb, k, 0);
+        m' = if gi(old_dh, ob, 0) != 0 then si(m, gi(ly.bm_g, ob, 0), 1) else m;
+    }.m;
+    m3 = loop k {
+        initial .m = m2;
+        while k < ly.fl.len;
+        m' = si(m, ly.b_fhdr + k, 1);
+    }.m;
+    loop k {
+        initial .m = m3;
+        while k < ly.sl.len;
+        m' = si(m, ly.b_shdr + k, 1);
+    }.m
+}
+
+local count_bce(gs: [FlatRawGuard]) -> int = loop k {
+    initial .c = 0;
+    while k < gs.len;
+    c' = c + (if gs[k].kind == FR_GK[#affine_bce] then 1 else 0);
+}.c;
+
+/// Runs fail-closed multi-block flat-array raw-pointer versioning & affine BCE on a single [IrFunc].
+optimize_flat_arr_raw_ptr_fn(f0: IrFunc) -> (IrFunc, FlatArrRawPtrStats) {
+    if f0.cryptosafe {
+        return (f0, mk_st(0, 0, 0, 1));
+    };
+    if f0.num_blocks < 4 || f0.ops.len == 0 {
+        return (f0, flat_arr_raw_ptr_stats_zero());
+    };
+    res = loop rd {
+        initial .cur = f0;
+        initial .dh = fill_ints(f0.num_blocks, 0);
+        initial .lv = 0;
+        initial .gh = 0;
+        initial .bf = 0;
+        initial .go = true;
+        while rd < 8 && go;
+        step = match ir_build_dom_tree(cur) {
+            #invalidIr -> (cur, dh, 0, 0, false),
+            dom -> {
+                (vb, e, nb) = (licm_build_bmap(cur), licm_build_edges(cur), cur.num_blocks);
+                r = loop h {
+                    initial .cf = cur;
+                    initial .ndh = dh;
+                    initial .dgh = 0;
+                    initial .dbf = 0;
+                    initial .hit = false;
+                    while h < nb && !hit;
+                    if h > 0 && gi(dom.tin, h, 0) > 0 && gi(ndh, h, 0) == 0 {
+                        be = loop t {
+                            initial .c = 0;
+                            initial .l = -1;
+                            while t < nb;
+                            ok = t >= h && gi(dom.tin, t, 0) > 0 && licm_has_edge(e, t, h);
+                            (c', l') = if ok && ir_dom_dominates(dom, h, t) then (c + 1, t) else (c, l);
+                        };
+                        (inl, _) = if be.c == 1 && gi(e.top, be.l, -1) == IR[#jmp] then licm_collect_nat_loop(
+                            nb,
+                            dom,
+                            e,
+                            h,
+                        ) else ([], false);
+                        pre = if inl.len > 0 then licm_find_preheader(cf, dom, e, h, inl, false) else -1;
+                        if pre >= 0 {
+                            match fr_analyze_loop(cf, dom, vb, h, pre, be.l, inl) {
+                                #none -> {},
+                                pl -> {
+                                    (vf, ok, ly) = emit_versioned(cf, dom, vb, pl);
+                                    if ok {
+                                        (cf', ndh', dgh', dbf', hit') = (
+                                            vf,
+                                            mark_done(ndh, ly, vf.num_blocks),
+                                            pl.guards.len,
+                                            count_bce(pl.guards),
+                                            true,
+                                        );
+                                    };
+                                },
+                            };
+                        };
+                    };
+                };
+                (r.cf, r.ndh, r.dgh, r.dbf, r.hit)
+            },
+        };
+        (nf, ndh, dgh, dbf, hit) = step;
+        (cur', dh', lv', gh', bf', go') = (nf, ndh, lv + (if hit then 1 else 0), gh + dgh, bf + dbf, hit);
+    };
+    (res.cur, mk_st(res.lv, res.gh, res.bf, 0))
+}
+
+/// Runs [optimize_flat_arr_raw_ptr_fn] across every function in [irs], accumulating aggregate stats.
+optimize_flat_arr_raw_ptr_workspace(irs: [IrFunc]) -> ([IrFunc], FlatArrRawPtrStats) {
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = flat_arr_raw_ptr_stats_zero();
+        while i < irs.len;
+        (f_opt, st) = optimize_flat_arr_raw_ptr_fn(irs[i]);
+        (out', tot') = (out.push(f_opt), add_st(tot, st));
+    };
+    (res.out, res.tot)
+}

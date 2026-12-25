@@ -1,0 +1,500 @@
+//! Wave O28 standalone Low-ZIR pass: Byte/string/flat-array loop raw-pointer hoisting + ASCII/bounded integer
+//! range check `(u64)(c - lo) <= (hi - lo)` single-compare collapse and case-insensitive ASCII letter/hex
+//! pair collapse (`PortCaps = []`).
+//!
+//! Targets `regex_nfa`, `regex_pikevm_dfa`, `json_dom`, and `bpe_tokenizer_gpt4`. Safety invariants:
+//! - Skips `@cryptosafe` functions verbatim.
+//! - Never treats `IR_INT_RC_GUARD`, `s1_int_drop`, or `s1_rc_drop` as read-only.
+//! - Never hoists `s1_rc_drop(arr)` or raw pointers across mutating/aliasing loops.
+//! - Fails closed on every rewrite via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc};
+import ir_dom.{DomTree, ir_build_dom_tree};
+import ir_validate.{ir_build_block_map, ir_validate};
+import stage1_driver.ir_opt_dfa_byte_loop_helpers.{
+    DfaLoop,
+    FlatChain,
+    dfa_a0,
+    dfa_a1,
+    dfa_a2,
+    dfa_arr_ro,
+    dfa_bl,
+    dfa_bs,
+    dfa_bti,
+    dfa_eb,
+    dfa_emit_u_range,
+    dfa_find_loops,
+    dfa_hoist_arr_in_loop,
+    dfa_hoist_len_direct,
+    dfa_im,
+    dfa_match_chain,
+    dfa_n_pred,
+    dfa_op,
+    dfa_p0,
+    dfa_p3,
+    dfa_pi,
+    dfa_prune_unreach,
+    dfa_remap_modes,
+};
+import stage1_driver.ir_opt_licm_arr_dom.{empty_ir, no_ext};
+
+/// Safe half-range bound (`2^60`) so `hi - lo` never overflows signed 64-bit arithmetic.
+local HALF_I60 = 1152921504606846976;
+
+/// Summary counters returned by [optimize_dfa_byte_loop_fn] and [optimize_dfa_byte_loop_workspace].
+struct DfaByteLoopStats {
+    loops_analyzed: int,
+    ptrs_hoisted: int,
+    lens_hoisted: int,
+    ranges_collapsed: int,
+    case_pairs_collapsed: int,
+    fns_skipped_cryptosafe: int,
+}
+
+local mk_st(la: int, ph: int, lh: int, rc: int, cp: int, sk: int) -> DfaByteLoopStats = DfaByteLoopStats(
+    loops_analyzed: la,
+    ptrs_hoisted: ph,
+    lens_hoisted: lh,
+    ranges_collapsed: rc,
+    case_pairs_collapsed: cp,
+    fns_skipped_cryptosafe: sk,
+);
+
+/// Returns a zeroed [DfaByteLoopStats] record.
+dfa_byte_loop_stats_zero() -> DfaByteLoopStats = mk_st(0, 0, 0, 0, 0, 0);
+
+local add_st(a: DfaByteLoopStats, b: DfaByteLoopStats) -> DfaByteLoopStats = mk_st(
+    a.loops_analyzed + b.loops_analyzed,
+    a.ptrs_hoisted + b.ptrs_hoisted,
+    a.lens_hoisted + b.lens_hoisted,
+    a.ranges_collapsed + b.ranges_collapsed,
+    a.case_pairs_collapsed + b.case_pairs_collapsed,
+    a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+);
+
+/// Parses an unchecked signed constant comparison `x >= k` / `x > k` / `x <= k` / `x < k`. Returns
+/// `(ok, x, is_lo, bound, strict)`.
+local parse_bound_cmp(f: IrFunc, cv: int) -> (bool, int, bool, int, bool) {
+    no = (false, -1, false, 0, false);
+    if cv < 0 || dfa_op(f, cv) != IR[#cmp] || dfa_im(f, cv) != 0 || gi(f.secret, cv, 0) != 0 { no } else {
+        (x0, x1, cc) = (dfa_a0(f, cv), dfa_a1(f, cv), dfa_a2(f, cv));
+        k1 = x1 >= 0 && dfa_op(f, x1) == IR[#const_i64];
+        k0 = x0 >= 0 && dfa_op(f, x0) == IR[#const_i64];
+        if k1 && (cc == CC[#ge] || cc == CC[#g]) { (true, x0, true, dfa_im(f, x1), cc == CC[#g]) } else if k1
+            && (cc == CC[#le] || cc == CC[#l]) { (true, x0, false, dfa_im(f, x1), cc == CC[#l]) } else if k0
+            && (cc == CC[#le] || cc == CC[#l]) { (true, x1, true, dfa_im(f, x0), cc == CC[#l]) } else if k0
+            && (cc == CC[#ge] || cc == CC[#g]) { (true, x1, false, dfa_im(f, x0), cc == CC[#g]) } else { no }
+    }
+}
+
+/// Matches a range pair (`&&`: `lo <= x <= hi`, `||`: `x < lo || x > hi`). Returns `(ok, x, lo, span, cc)`
+/// where `cc` is `CC[#be]` (for `&&`) or `CC[#a]` (for `||`).
+local match_range_pair(f: IrFunc, c1: int, c2: int, is_or: bool) -> (bool, int, int, int, int) {
+    no = (false, -1, 0, 0, 0);
+    (ok1, x1, il1, b1, st1) = parse_bound_cmp(f, c1);
+    (ok2, x2, il2, b2, st2) = parse_bound_cmp(f, c2);
+    if !ok1 || !ok2 || x1 != x2 || il1 == il2 { no } else {
+        (raw_lo, l_st, raw_hi, h_st) = if il1 then (b1, st1, b2, st2) else (b2, st2, b1, st1);
+        if !is_or {
+            lo = if l_st then raw_lo + 1 else raw_lo;
+            hi = if h_st then raw_hi - 1 else raw_hi;
+            if lo >= 0 - HALF_I60 && hi <= HALF_I60 && hi >= lo { (true, x1, lo, hi - lo, CC[#be]) } else {
+                no
+            }
+        } else {
+            // `x < lo_v` (il=false, st=true -> lo_v=raw_hi) or `x <= k` (lo_v=raw_hi+1), paired with
+            // `x > hi_v` (il=true, st=true -> hi_v=raw_lo) or `x >= k` (hi_v=raw_lo-1).
+            lo = if h_st then raw_hi else raw_hi + 1;
+            hi = if l_st then raw_lo else raw_lo - 1;
+            if lo >= 0 - HALF_I60 && hi <= HALF_I60 && hi >= lo { (true, x1, lo, hi - lo, CC[#a]) } else {
+                no
+            }
+        }
+    }
+}
+
+/// Collapses dataflow `and(c >= lo, c <= hi)` and `or(c < lo, c > hi)` into `(u64)(c - lo) <= span`.
+local collapse_df_ranges(f: IrFunc) -> (IrFunc, int) {
+    n = f.ops.len;
+    r = loop b {
+        initial .cur = empty_ir(f);
+        initial .vm = fill_ints(n, -1);
+        initial .md: [int] = [];
+        initial .cnt = 0;
+        while b < f.num_blocks;
+        (bs0, ln, ns) = (dfa_bs(f, b), dfa_bl(f, b), cur.ops.len);
+        inner = loop k {
+            initial .cc = cur;
+            initial .vv = vm;
+            initial .mm = md;
+            initial .ct = cnt;
+            while k < ln;
+            i = bs0 + k;
+            o = dfa_op(f, i);
+            is_b = (o == IR[#and] || o == IR[#or]) && dfa_im(f, i) == 0 && gi(f.secret, i, 0) == 0;
+            (ok, x, lo, sp, ucc) = if is_b {
+                match_range_pair(f, dfa_a0(f, i), dfa_a1(f, i), o == IR[#or])
+            } else { (false, -1, 0, 0, 0) };
+            if ok {
+                (c1, m1, res) = dfa_emit_u_range(cc, mm, x, lo, sp, ucc);
+                (cc', vv', mm', ct') = (c1, si(vv, i, res), m1, ct + 1);
+            } else {
+                (ty, sc) = (gi(f.types, i, 0), gi(f.secret, i, 0));
+                c1 = dfa_pi(cc, o, ty, dfa_a0(f, i), dfa_a1(f, i), dfa_a2(f, i), dfa_im(f, i), sc);
+                (cc', vv', mm') = (c1, si(vv, i, cc.ops.len), mm.push(0));
+            };
+        };
+        (cur', vm', md', cnt') = (dfa_eb(inner.cc, ns), inner.vv, inner.mm, inner.ct);
+    };
+    if r.cnt == 0 { (f, 0) } else {
+        pd = for v in f.phi_dsts { gi(r.vm, v, v) };
+        ps = for v in f.phi_srcs { gi(r.vm, v, v) };
+        cand = dfa_remap_modes(r.cur, r.vm, r.md, pd, ps);
+        if ir_validate(cand) is [int] then (cand, r.cnt) else (f, 0)
+    }
+}
+
+local is_pure_cmp_blk(f: IrFunc, b: int, cv: int) -> bool {
+    (st, ln) = (dfa_bs(f, b), dfa_bl(f, b));
+    ti = st + ln - 1;
+    loop k {
+        initial .ok = ln >= 2 && cv >= st && cv < ti;
+        while k < ln - 1 && ok;
+        i = st + k;
+        o = dfa_op(f, i);
+        ok' = i == cv || o == IR[#const_i64];
+    }.ok
+}
+
+/// Collapses 2-block short-circuit `&&` / `||` ASCII range checks into a single unsigned compare.
+local collapse_cfg_ranges(f: IrFunc, db: [int]) -> (IrFunc, int) {
+    n = f.ops.len;
+    r = loop b {
+        initial .cur = empty_ir(f);
+        initial .vm = fill_ints(n, -1);
+        initial .md: [int] = [];
+        initial .cnt = 0;
+        while b < f.num_blocks;
+        (bs0, ln, ns) = (dfa_bs(f, b), dfa_bl(f, b), cur.ops.len);
+        ti = bs0 + ln - 1;
+        // Check if `b` is the head of a 2-block range diamond (`&&` or `||`).
+        is_br = ln > 0 && dfa_op(f, ti) == IR[#br_if];
+        (c1, t1, f1) = if is_br then (dfa_a0(f, ti), dfa_a1(f, ti), dfa_a2(f, ti)) else (-1, -1, -1);
+        // Try `&&`: `t1` is second check, `f1` is shared false target.
+        and_b1 = if is_br && t1 != b && t1 != f1 && dfa_n_pred(f, t1) == 1 { t1 } else { -1 };
+        and_ti2 = if and_b1 >= 0 && dfa_bl(f, and_b1) >= 2 then dfa_bti(f, and_b1) else -1;
+        and_ok0 = and_ti2 >= 0
+            && dfa_op(f, and_ti2) == IR[#br_if]
+            && dfa_a2(f, and_ti2) == f1
+            && dfa_a1(f, and_ti2) != and_b1
+            && is_pure_cmp_blk(f, and_b1, dfa_a0(f, and_ti2))
+            && no_ext(f, db, dfa_bs(f, and_b1), dfa_bs(f, and_b1) + dfa_bl(f, and_b1), -1, and_b1, -1, -1);
+        (ok_a, xa, loa, spa, cca) = if and_ok0 { match_range_pair(f, c1, dfa_a0(f, and_ti2), false) } else {
+            (false, -1, 0, 0, 0)
+        };
+        // Try `||`: `f1` is second check, `t1` is shared true target.
+        or_b1 = if !ok_a && is_br && f1 != b && f1 != t1 && dfa_n_pred(f, f1) == 1 { f1 } else { -1 };
+        or_ti2 = if or_b1 >= 0 && dfa_bl(f, or_b1) >= 2 then dfa_bti(f, or_b1) else -1;
+        or_ok0 = or_ti2 >= 0
+            && dfa_op(f, or_ti2) == IR[#br_if]
+            && dfa_a1(f, or_ti2) == t1
+            && dfa_a2(f, or_ti2) != or_b1
+            && is_pure_cmp_blk(f, or_b1, dfa_a0(f, or_ti2))
+            && no_ext(f, db, dfa_bs(f, or_b1), dfa_bs(f, or_b1) + dfa_bl(f, or_b1), -1, or_b1, -1, -1);
+        (ok_o, xo, loo, spo, cco) = if or_ok0 { match_range_pair(f, c1, dfa_a0(f, or_ti2), true) } else {
+            (false, -1, 0, 0, 0)
+        };
+        inner = loop k {
+            initial .cc = cur;
+            initial .vv = vm;
+            initial .mm = md;
+            while k < ln;
+            i = bs0 + k;
+            if k == ln - 1 && (ok_a || ok_o) {
+                (rx, rlo, rsp, rcc) = if ok_a then (xa, loa, spa, cca) else (xo, loo, spo, cco);
+                (nt, nf) = if ok_a then (dfa_a1(f, and_ti2), f1) else (t1, dfa_a2(f, or_ti2));
+                (c_r, m_r, rv) = dfa_emit_u_range(cc, mm, rx, rlo, rsp, rcc);
+                c_br = dfa_p3(c_r, IR[#br_if], rv, nt, nf);
+                (cc', vv', mm') = (c_br, si(vv, i, c_r.ops.len), m_r.push(2));
+            } else {
+                (ty, sc) = (gi(f.types, i, 0), gi(f.secret, i, 0));
+                c_cp = dfa_pi(
+                    cc,
+                    dfa_op(f, i),
+                    ty,
+                    dfa_a0(f, i),
+                    dfa_a1(f, i),
+                    dfa_a2(f, i),
+                    dfa_im(f, i),
+                    sc,
+                );
+                (cc', vv', mm') = (c_cp, si(vv, i, cc.ops.len), mm.push(0));
+            };
+        };
+        (cur', vm', md', cnt') = (
+            dfa_eb(inner.cc, ns),
+            inner.vv,
+            inner.mm,
+            cnt + (if ok_a || ok_o then 1 else 0),
+        );
+    };
+    if r.cnt == 0 { (f, 0) } else {
+        pd = for v in f.phi_dsts { gi(r.vm, v, v) };
+        ps = for v in f.phi_srcs { gi(r.vm, v, v) };
+        cand = dfa_prune_unreach(dfa_remap_modes(r.cur, r.vm, r.md, pd, ps));
+        if ir_validate(cand) is [int] then (cand, r.cnt) else (f, 0)
+    }
+}
+
+/// Parses an unsigned range compare `(u64)(x - lo) <= span` (`CC[#be]`), returning `(ok, x, lo, span)`.
+local parse_u_range(f: IrFunc, rv: int) -> (bool, int, int, int) {
+    no = (false, -1, 0, 0);
+    if rv < 0
+        || dfa_op(f, rv) != IR[#cmp]
+        || dfa_im(f, rv) != 0
+        || dfa_a2(f, rv) != CC[#be]
+        || gi(f.secret, rv, 0) != 0 { no } else {
+        (df, sp_v) = (dfa_a0(f, rv), dfa_a1(f, rv));
+        if sp_v < 0 || dfa_op(f, sp_v) != IR[#const_i64] || df < 0 { no } else {
+            sp = dfa_im(f, sp_v);
+            if sp >= 0 && dfa_op(f, df) == IR[#sub] && dfa_im(f, df) == 0 {
+                lo_v = dfa_a1(f, df);
+                if lo_v >= 0 && dfa_op(f, lo_v) == IR[#const_i64] {
+                    (true, dfa_a0(f, df), dfa_im(f, lo_v), sp)
+                } else { no }
+            } else { no }
+        }
+    }
+}
+
+local match_ascii_case_pair(f: IrFunc, r1: int, r2: int) -> (bool, int, int, int) {
+    no = (false, -1, 0, 0);
+    (ok1, x1, lo1, sp1) = parse_u_range(f, r1);
+    (ok2, x2, lo2, sp2) = parse_u_range(f, r2);
+    if !ok1 || !ok2 || x1 != x2 || sp1 != sp2 { no } else {
+        (la, lb) = if lo1 < lo2 then (lo1, lo2) else (lo2, lo1);
+        ok = la >= 0 && lb == la + 32 && bitAnd(la, 32) == 0 && la div 32 == (la + sp1) div 32;
+        if ok then (true, x1, lb, sp1) else no
+    }
+}
+
+local is_pure_urange_blk(f: IrFunc, b: int, cv: int) -> bool {
+    (st, ln) = (dfa_bs(f, b), dfa_bl(f, b));
+    ti = st + ln - 1;
+    loop k {
+        initial .ok = ln >= 2 && cv >= st && cv < ti;
+        while k < ln - 1 && ok;
+        i = st + k;
+        o = dfa_op(f, i);
+        ok' = i == cv || o == IR[#const_i64] || (o == IR[#sub] || o == IR[#cmp]) && dfa_im(f, i) == 0;
+    }.ok
+}
+
+/// Collapses `(c - 'A') <=u 25 || (c - 'a') <=u 25` (and hex `'A'..'F' || 'a'..'f'`) into
+/// `((c | 32) - 'a') <=u span` in short-circuit 2-block CFG diamonds.
+local collapse_ascii_case_pairs(f: IrFunc, db: [int]) -> (IrFunc, int) {
+    n = f.ops.len;
+    r = loop b {
+        initial .cur = empty_ir(f);
+        initial .vm = fill_ints(n, -1);
+        initial .md: [int] = [];
+        initial .cnt = 0;
+        while b < f.num_blocks;
+        (bs0, ln, ns) = (dfa_bs(f, b), dfa_bl(f, b), cur.ops.len);
+        ti = bs0 + ln - 1;
+        is_br = ln > 0 && dfa_op(f, ti) == IR[#br_if];
+        (r1, hit_b, b1) = if is_br then (dfa_a0(f, ti), dfa_a1(f, ti), dfa_a2(f, ti)) else (-1, -1, -1);
+        b1_ok = is_br && b1 != b && b1 != hit_b && dfa_n_pred(f, b1) == 1 && dfa_bl(f, b1) >= 2;
+        ti2 = if b1_ok then dfa_bti(f, b1) else -1;
+        c_ok = ti2 >= 0
+            && dfa_op(f, ti2) == IR[#br_if]
+            && dfa_a1(f, ti2) == hit_b
+            && dfa_a2(f, ti2) != b1
+            && is_pure_urange_blk(f, b1, dfa_a0(f, ti2))
+            && no_ext(f, db, dfa_bs(f, b1), dfa_bs(f, b1) + dfa_bl(f, b1), -1, b1, -1, -1);
+        (ok_p, px, plb, psp) = if c_ok then match_ascii_case_pair(f, r1, dfa_a0(f, ti2)) else (
+            false,
+            -1,
+            0,
+            0,
+        );
+        inner = loop k {
+            initial .cc = cur;
+            initial .vv = vm;
+            initial .mm = md;
+            while k < ln;
+            i = bs0 + k;
+            if k == ln - 1 && ok_p {
+                s0 = cc.ops.len;
+                c1 = dfa_p0(cc, IR[#const_i64], 0, 32);
+                c2 = dfa_p3(c1, IR[#or], px, s0, 0);
+                c3 = dfa_p0(c2, IR[#const_i64], 0, plb);
+                c4 = dfa_p3(c3, IR[#sub], s0 + 1, s0 + 2, 0);
+                c5 = dfa_p0(c4, IR[#const_i64], 0, psp);
+                c6 = dfa_p3(c5, IR[#cmp], s0 + 3, s0 + 4, CC[#be]);
+                c7 = dfa_p3(c6, IR[#br_if], s0 + 5, hit_b, dfa_a2(f, ti2));
+                m1 = mm.push(2).push(1).push(2).push(2).push(2).push(2).push(2);
+                (cc', vv', mm') = (c7, si(vv, i, s0 + 6), m1);
+            } else {
+                (ty, sc) = (gi(f.types, i, 0), gi(f.secret, i, 0));
+                c_cp = dfa_pi(
+                    cc,
+                    dfa_op(f, i),
+                    ty,
+                    dfa_a0(f, i),
+                    dfa_a1(f, i),
+                    dfa_a2(f, i),
+                    dfa_im(f, i),
+                    sc,
+                );
+                (cc', vv', mm') = (c_cp, si(vv, i, cc.ops.len), mm.push(0));
+            };
+        };
+        (cur', vm', md', cnt') = (dfa_eb(inner.cc, ns), inner.vv, inner.mm, cnt + (if ok_p then 1 else 0));
+    };
+    if r.cnt == 0 { (f, 0) } else {
+        pd = for v in f.phi_dsts { gi(r.vm, v, v) };
+        ps = for v in f.phi_srcs { gi(r.vm, v, v) };
+        cand = dfa_prune_unreach(dfa_remap_modes(r.cur, r.vm, r.md, pd, ps));
+        if ir_validate(cand) is [int] then (cand, r.cnt) else (f, 0)
+    }
+}
+
+local collect_len_mask(f: IrFunc, lp: DfaLoop, arr: int) -> ([int], int) {
+    r = loop b {
+        initial .m = fill_ints(f.ops.len, 0);
+        initial .c = 0;
+        while b < f.num_blocks;
+        if gi(lp.in_lp, b, 0) != 0 {
+            in_b = loop k {
+                initial .x = m;
+                initial .ct = c;
+                while k < dfa_bl(f, b);
+                i = dfa_bs(f, b) + k;
+                ok = dfa_op(f, i) == IR[#load_i64]
+                    && dfa_a0(f, i) == arr
+                    && dfa_im(f, i) == 0
+                    && gi(f.secret, i, 0) == 0;
+                (x', ct') = if ok then (si(x, i, 1), ct + 1) else (x, ct);
+            };
+            (m', c') = (in_b.x, in_b.ct);
+        };
+    };
+    (r.m, r.c)
+}
+
+local try_hoist_one_loop(
+    f: IrFunc,
+    dom: DomTree,
+    db: [int],
+    ext_names: [Utf8String],
+    fn_cnt: int,
+    lp: DfaLoop,
+) -> (IrFunc, int, int) {
+    // 1. Find read-only loop-invariant flat-array chains (4-block, 3-block BCE'd, or 2-block).
+    c_res = loop b {
+        initial .ta = -1;
+        initial .chs: [FlatChain] = [];
+        while b < f.num_blocks;
+        if gi(lp.in_lp, b, 0) != 0 {
+            ch = dfa_match_chain(f, db, lp, b);
+            if ch.kind > 0 {
+                if ta < 0 && dfa_arr_ro(f, dom, db, ext_names, fn_cnt, lp, ch.arr) || ch.arr == ta {
+                    (ta', chs') = (ch.arr, chs.push(ch));
+                };
+            };
+        };
+    };
+    if c_res.chs.len > 0 {
+        (lmask, lcnt) = collect_len_mask(f, lp, c_res.ta);
+        cand = dfa_hoist_arr_in_loop(f, lp, c_res.ta, c_res.chs, lmask);
+        if ir_validate(cand) is [int] then (cand, c_res.chs.len, lcnt) else (f, 0, 0)
+    } else {
+        // 2. Fallback: standalone `load_i64(s, 0)` in `lp.hdr` (unconditionally non-null on entry).
+        hdr_s = loop k {
+            initial .s = -1;
+            while k < dfa_bl(f, lp.hdr) && s < 0;
+            i = dfa_bs(f, lp.hdr) + k;
+            ok = dfa_op(f, i) == IR[#load_i64]
+                && dfa_im(f, i) == 0
+                && gi(f.secret, i, 0) == 0
+                && dfa_arr_ro(f, dom, db, ext_names, fn_cnt, lp, dfa_a0(f, i));
+            s' = if ok then dfa_a0(f, i) else s;
+        }.s;
+        if hdr_s >= 0 {
+            (lmask, lcnt) = collect_len_mask(f, lp, hdr_s);
+            cand = dfa_hoist_len_direct(f, lp, hdr_s, lmask);
+            if ir_validate(cand) is [int] then (cand, 0, lcnt) else (f, 0, 0)
+        } else { (f, 0, 0) }
+    }
+}
+
+/// Runs byte/string/flat-array loop raw-pointer hoisting and ASCII range collapse on a single [IrFunc].
+optimize_dfa_byte_loop_fn(f: IrFunc, fn_cnt: int, ext_names: [Utf8String]) -> (IrFunc, DfaByteLoopStats) {
+    if f.cryptosafe { (f, mk_st(0, 0, 0, 0, 0, 1)) } else if f.ops.len == 0 || f.num_blocks == 0 {
+        (f, dfa_byte_loop_stats_zero())
+    } else {
+        // Phase 1: ASCII / bounded integer range collapse (dataflow + 2-block CFG + case-insensitive pairs).
+        (f1, rc_df) = collapse_df_ranges(f);
+        (f2, rc_cfg) = match ir_build_block_map(f1) {
+            #invalidIr -> (f1, 0),
+            db1 -> collapse_cfg_ranges(f1, db1),
+        };
+        (f3, cp_cnt) = match ir_build_block_map(f2) {
+            #invalidIr -> (f2, 0),
+            db2 -> collapse_ascii_case_pairs(f2, db2),
+        };
+        // Phase 2: Multi-latch byte/string/flat-array loop raw-pointer & length hoisting (up to 6 arrays).
+        lp_r = loop rd {
+            initial .cur = f3;
+            initial .la = 0;
+            initial .ph = 0;
+            initial .lh = 0;
+            initial .go = true;
+            while rd < 6 && go;
+            step = match ir_build_dom_tree(cur) {
+                #invalidIr -> (cur, 0, 0, 0, false),
+                dom -> match ir_build_block_map(cur) {
+                    #invalidIr -> (cur, 0, 0, 0, false),
+                    db -> {
+                        lps = dfa_find_loops(cur, dom);
+                        hit = loop j {
+                            initial .c = cur;
+                            initial .p = 0;
+                            initial .l = 0;
+                            initial .done = false;
+                            while j < lps.len && !done;
+                            (nc, np, nl) = try_hoist_one_loop(c, dom, db, ext_names, fn_cnt, lps[j]);
+                            if np > 0 || nl > 0 {
+                                (c', p', l', done') = (nc, np, nl, true);
+                            };
+                        };
+                        (hit.c, if rd == 0 then lps.len else 0, hit.p, hit.l, hit.done)
+                    },
+                },
+            };
+            (s_cur, s_la, s_ph, s_lh, s_go) = step;
+            (cur', la', ph', lh', go') = (s_cur, la + s_la, ph + s_ph, lh + s_lh, s_go);
+        };
+        (lp_r.cur, mk_st(lp_r.la, lp_r.ph, lp_r.lh, rc_df + rc_cfg, cp_cnt, 0))
+    }
+}
+
+/// Runs `optimize_dfa_byte_loop_fn` across every function in [irs], aggregating [DfaByteLoopStats].
+optimize_dfa_byte_loop_workspace(irs: [IrFunc], fn_cnt: int, ext_names: [Utf8String]) -> (
+    [IrFunc],
+    DfaByteLoopStats,
+) {
+    r = loop i {
+        initial .out: [IrFunc] = [];
+        initial .st = dfa_byte_loop_stats_zero();
+        while i < irs.len;
+        (nf, fs) = optimize_dfa_byte_loop_fn(irs[i], fn_cnt, ext_names);
+        (out', st') = (out.push(nf), add_st(st, fs));
+    };
+    (r.out, r.st)
+}

@@ -1,0 +1,477 @@
+//! Wave O28 Standalone QUIC/HTTP Zero-Copy Slice, Branchless Varint & Delimiter Optimization Pass.
+//!
+//! Pure module (`PortCaps = []`). Performs:
+//! 1. Zero-copy identity slice/offset view elision (`s1_*_slice(p, 0, len(p))` -> `p`, `x + 0` -> `x`).
+//! 2. Narrow-range & `{0,1}` dataflow + interprocedural non-escaping parameter seeding.
+//! 3. Branchless `{0,1} * x` -> `(-bit) & x` / `shl(bit, k)` folding, power-of-2 `div`/`mod` -> `sar`/`and`,
+//!    chained shift/mask folding, and safe `IR_INT_CHECKED` + dead `s1_int_dup`/`s1_int_drop` elimination.
+//! 4. Multi-byte delimiter check strength reduction (`x == K1 || x == K2` single-bit-diff -> `(x|d)==(K1|d)`,
+//!    ASCII range `x >= lo && x <= hi` -> `(x - lo) <_u (hi - lo + 1)`, and `x == K1 && y == K2` ->
+//!    `((x ^ K1) | (y ^ K2)) == 0`). Skips `@cryptosafe` functions verbatim and fails closed via
+//!    `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_validate.{ir_validate};
+import lower_bigint.{IR_INT_CHECKED, IR_INT_RC_GUARD};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like};
+import stage1_driver.ir_opt_quic_slice_varint_helpers.{
+    QRange,
+    QV_SAFE_LIM,
+    QuicSliceVarintStats,
+    analyze_narrow_ranges,
+    fold_slice_views_fn,
+    quic_slice_varint_stats_zero,
+    qv_add_stats,
+    qv_emit_inst,
+    qv_ext_name,
+    qv_is_low_mask,
+    qv_is_pow2_pos,
+    qv_log2_pow2,
+};
+import stage1_driver.ir_opt_sccp_eval.{ir_count_live_uses};
+
+local MAX_SEED_PARAMS = 8;
+
+local struct RwState {
+    acc: IrFunc,
+    vm: [int],
+    raw_pd: [int],
+    raw_ps: [int],
+    off_f: int,
+    var_f: int,
+    bm_f: int,
+    del_f: int,
+    chk_s: int,
+    rc_rm: int,
+}
+
+local is_const(f: IrFunc, v: int) -> (bool, int) = if v >= 0
+    && v < f.ops.len
+    && gi(f.ops, v, -1) == IR[#const_i64] then (true, gi(f.imm, v, 0)) else (false, 0);
+
+local cmp_const_info(f: IrFunc, v: int) -> (bool, int, int, int) {
+    if v < 0 || v >= f.ops.len || gi(f.ops, v, -1) != IR[#cmp] { (false, -1, 0, -1) } else {
+        (u0, u1, cc) = (gi(f.a0, v, -1), gi(f.a1, v, -1), gi(f.a2, v, -1));
+        (k1, c1) = is_const(f, u1);
+        if k1 { (true, u0, c1, cc) } else {
+            (k0, c0) = is_const(f, u0);
+            if k0 && (cc == CC[#e] || cc == CC[#ne]) { (true, u1, c0, cc) } else { (false, -1, 0, -1) }
+        }
+    }
+}
+
+local can_strip_checked(f: IrFunc, r: QRange, i: int) -> bool {
+    op = gi(f.ops, i, -1);
+    (u0, u1) = (gi(f.a0, i, -1), gi(f.a1, i, -1));
+    if op == IR[#cmp] || op == IR[#and] || op == IR[#or] || op == IR[#xor] {
+        gi(r.nb, u0, 0) == 1 && gi(r.nb, u1, 0) == 1
+    } else if op == IR[#sar] || op == IR[#shr] {
+        gi(r.nb, u0, 0) == 1 && gi(r.has_r, u1, 0) == 1 && gi(r.lo, u1, -1) >= 0 && gi(r.hi, u1, 99) <= 62
+    } else if op == IR[#neg] { gi(r.has_r, i, 0) == 1 && gi(r.nb, u0, 0) == 1 } else if op == IR[#add]
+        || op == IR[#sub]
+        || op == IR[#mul]
+        || op == IR[#shl] { gi(r.has_r, i, 0) == 1 && gi(r.nb, u0, 0) == 1 && gi(r.nb, u1, 0) == 1 } else {
+        false
+    }
+}
+
+local try_delim_rewrite(f: IrFunc, r: QRange, st: RwState, i: int) -> (bool, RwState) {
+    op = gi(f.ops, i, -1);
+    (u0, u1) = (gi(f.a0, i, -1), gi(f.a1, i, -1));
+    (ok0, x0, k0, cc0) = cmp_const_info(f, u0);
+    (ok1, x1, k1, cc1) = cmp_const_info(f, u1);
+    if !(ok0 && ok1 && gi(r.nb, x0, 0) == 1 && gi(r.nb, x1, 0) == 1) { (false, st) } else if x0 == x1
+        && (op == IR[#or] && cc0 == CC[#e] && cc1 == CC[#e]
+            || op == IR[#and] && cc0 == CC[#ne] && cc1 == CC[#ne])
+        && qv_is_pow2_pos(bitXor(k0, k1)) {
+        (a1, cd) = qv_emit_inst(st.acc, IR[#const_i64], TY[#i64], 0, 0, 0, bitXor(k0, k1));
+        (a2, cm) = qv_emit_inst(a1, IR[#const_i64], TY[#i64], 0, 0, 0, bitOr(k0, k1));
+        (a3, ov) = qv_emit_inst(a2, IR[#or], TY[#i64], gi(st.vm, x0, x0), cd, 0, 0);
+        (a4, rv) = qv_emit_inst(a3, IR[#cmp], TY[#i64], ov, cm, cc0, 0);
+        (true, st with { acc = a4, vm = si(st.vm, i, rv), del_f = st.del_f + 1 })
+    } else if op == IR[#and]
+        && x0 == x1
+        && (cc0 == CC[#ge] && cc1 == CC[#le] || cc0 == CC[#le] && cc1 == CC[#ge]) {
+        (lo, hi) = if cc0 == CC[#ge] then (k0, k1) else (k1, k0);
+        if lo >= 0 && hi >= lo && hi <= QV_SAFE_LIM {
+            (a1, clo) = qv_emit_inst(st.acc, IR[#const_i64], TY[#i64], 0, 0, 0, lo);
+            (a2, csp) = qv_emit_inst(a1, IR[#const_i64], TY[#i64], 0, 0, 0, hi - lo + 1);
+            (a3, sv) = qv_emit_inst(a2, IR[#sub], TY[#i64], gi(st.vm, x0, x0), clo, 0, 0);
+            (a4, rv) = qv_emit_inst(a3, IR[#cmp], TY[#i64], sv, csp, CC[#b], 0);
+            (true, st with { acc = a4, vm = si(st.vm, i, rv), del_f = st.del_f + 1 })
+        } else { (false, st) }
+    } else if op == IR[#and] && x0 != x1 && cc0 == CC[#e] && cc1 == CC[#e] {
+        (a1, c0) = qv_emit_inst(st.acc, IR[#const_i64], TY[#i64], 0, 0, 0, k0);
+        (a2, c1) = qv_emit_inst(a1, IR[#const_i64], TY[#i64], 0, 0, 0, k1);
+        (a3, cz) = qv_emit_inst(a2, IR[#const_i64], TY[#i64], 0, 0, 0, 0);
+        (a4, d0) = qv_emit_inst(a3, IR[#xor], TY[#i64], gi(st.vm, x0, x0), c0, 0, 0);
+        (a5, d1) = qv_emit_inst(a4, IR[#xor], TY[#i64], gi(st.vm, x1, x1), c1, 0, 0);
+        (a6, ov) = qv_emit_inst(a5, IR[#or], TY[#i64], d0, d1, 0, 0);
+        (a7, rv) = qv_emit_inst(a6, IR[#cmp], TY[#i64], ov, cz, CC[#e], 0);
+        (true, st with { acc = a7, vm = si(st.vm, i, rv), del_f = st.del_f + 1 })
+    } else { (false, st) }
+}
+
+local try_bit_mul_rewrite(f: IrFunc, r: QRange, st: RwState, i: int) -> (bool, RwState) {
+    (u0, u1) = (gi(f.a0, i, -1), gi(f.a1, i, -1));
+    is_l = gi(r.is01, u0, 0) == 1 && gi(r.nb, u1, 0) == 1;
+    is_r = gi(r.is01, u1, 0) == 1 && gi(r.nb, u0, 0) == 1;
+    if !(is_l || is_r) { (false, st) } else {
+        (bo, vo) = if is_l then (u0, u1) else (u1, u0);
+        (bv, vv) = (gi(st.vm, bo, bo), gi(st.vm, vo, vo));
+        (kc, cv) = is_const(f, vo);
+        sh = if kc then qv_log2_pow2(cv) else -1;
+        if kc && cv == 0 {
+            (a1, rv) = qv_emit_inst(st.acc, IR[#const_i64], TY[#i64], 0, 0, 0, 0);
+            (true, st with { acc = a1, vm = si(st.vm, i, rv), bm_f = st.bm_f + 1 })
+        } else if kc && cv == 1 { (true, st with { vm = si(st.vm, i, bv), bm_f = st.bm_f + 1 }) } else if sh
+            >= 1
+            && sh <= 60 {
+            (a1, cs) = qv_emit_inst(st.acc, IR[#const_i64], TY[#i64], 0, 0, 0, sh);
+            (a2, rv) = qv_emit_inst(a1, IR[#shl], TY[#i64], bv, cs, 0, 0);
+            (true, st with { acc = a2, vm = si(st.vm, i, rv), bm_f = st.bm_f + 1 })
+        } else {
+            (a1, nv) = qv_emit_inst(st.acc, IR[#neg], TY[#i64], bv, 0, 0, 0);
+            (a2, rv) = qv_emit_inst(a1, IR[#and], TY[#i64], nv, vv, 0, 0);
+            (true, st with { acc = a2, vm = si(st.vm, i, rv), bm_f = st.bm_f + 1 })
+        }
+    }
+}
+
+local try_varint_sr_rewrite(f: IrFunc, r: QRange, st: RwState, i: int) -> (bool, RwState) {
+    op = gi(f.ops, i, -1);
+    (u0, u1, im) = (gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.imm, i, 0));
+    (k0, c0) = is_const(f, u0);
+    (k1, c1) = is_const(f, u1);
+    if op == IR[#add] && (im == 0 || can_strip_checked(f, r, i)) && (k1 && c1 == 0 || k0 && c0 == 0) {
+        src = if k1 && c1 == 0 then u0 else u1;
+        (true, st with { vm = si(st.vm, i, gi(st.vm, src, src)), off_f = st.off_f + 1 })
+    } else if op == IR[#sub] && (im == 0 || can_strip_checked(f, r, i)) && k1 && c1 == 0 {
+        (true, st with { vm = si(st.vm, i, gi(st.vm, u0, u0)), off_f = st.off_f + 1 })
+    } else if (op == IR[#shl] || op == IR[#sar] || op == IR[#shr]) && gi(r.nb, u0, 0) == 1 && k1 && c1 == 0 {
+        (true, st with { vm = si(st.vm, i, gi(st.vm, u0, u0)), var_f = st.var_f + 1 })
+    } else if op == IR[#and]
+        && k1
+        && qv_is_low_mask(c1)
+        && gi(r.has_r, u0, 0) == 1
+        && gi(r.lo, u0, -1) >= 0
+        && gi(r.hi, u0, QV_SAFE_LIM) <= c1 {
+        (true, st with { vm = si(st.vm, i, gi(st.vm, u0, u0)), var_f = st.var_f + 1 })
+    } else if op == IR[#and] && k1 && c1 >= 0 && u0 >= 0 && gi(f.ops, u0, -1) == IR[#and] {
+        (kp, cp) = is_const(f, gi(f.a1, u0, -1));
+        px = gi(f.a0, u0, -1);
+        if kp && cp >= 0 && px >= 0 {
+            nim = if gi(r.nb, px, 0) == 1 then 0 else gi(f.imm, u0, 0);
+            (a1, cm) = qv_emit_inst(st.acc, IR[#const_i64], TY[#i64], 0, 0, 0, bitAnd(cp, c1));
+            (a2, rv) = qv_emit_inst(a1, IR[#and], TY[#i64], gi(st.vm, px, px), cm, 0, nim);
+            (true, st with { acc = a2, vm = si(st.vm, i, rv), var_f = st.var_f + 1 })
+        } else { (false, st) }
+    } else if op == IR[#sar]
+        && k1
+        && c1 >= 0
+        && u0 >= 0
+        && gi(f.ops, u0, -1) == IR[#sar]
+        && gi(r.nb, gi(f.a0, u0, -1), 0) == 1 {
+        (kp, cp) = is_const(f, gi(f.a1, u0, -1));
+        if kp && cp >= 0 && cp + c1 <= 62 {
+            px = gi(f.a0, u0, -1);
+            (a1, cs) = qv_emit_inst(st.acc, IR[#const_i64], TY[#i64], 0, 0, 0, cp + c1);
+            (a2, rv) = qv_emit_inst(a1, IR[#sar], TY[#i64], gi(st.vm, px, px), cs, 0, 0);
+            (true, st with { acc = a2, vm = si(st.vm, i, rv), var_f = st.var_f + 1 })
+        } else { (false, st) }
+    } else if (op == IR[#div] || op == IR[#mod])
+        && gi(r.nb, u0, 0) == 1
+        && gi(r.has_r, u0, 0) == 1
+        && gi(r.lo, u0, -1) >= 0
+        && k1
+        && qv_log2_pow2(c1) >= 1 {
+        sh = qv_log2_pow2(c1);
+        (cv, rop) = if op == IR[#div] then (sh, IR[#sar]) else (c1 - 1, IR[#and]);
+        (a1, ck) = qv_emit_inst(st.acc, IR[#const_i64], TY[#i64], 0, 0, 0, cv);
+        (a2, rv) = qv_emit_inst(a1, rop, TY[#i64], gi(st.vm, u0, u0), ck, 0, 0);
+        (true, st with { acc = a2, vm = si(st.vm, i, rv), var_f = st.var_f + 1 })
+    } else { (false, st) }
+}
+
+local emit_mapped_default(f: IrFunc, r: QRange, st: RwState, i: int) -> RwState {
+    op = gi(f.ops, i, -1);
+    (u0, u1, u2, im) = (gi(f.a0, i, 0), gi(f.a1, i, 0), gi(f.a2, i, 0), gi(f.imm, i, 0));
+    strip = im == IR_INT_CHECKED && can_strip_checked(f, r, i);
+    n0 = if ir_uses_a0(op) then gi(st.vm, u0, u0) else u0;
+    n1 = if ir_uses_a1(op) then gi(st.vm, u1, u1) else if ir_uses_call_args(
+        op,
+    ) then st.acc.call_args.len else if op == IR[#jmp] then st.raw_pd.len else u1;
+    n2 = if ir_uses_a2(op) then gi(st.vm, u2, u2) else u2;
+    ca = if ir_uses_call_args(op) {
+        loop c {
+            initial .xs = st.acc.call_args;
+            while c < u2;
+            xs' = xs.push(gi(st.vm, gi(f.call_args, u1 + c, 0), 0));
+        }.xs
+    } else { st.acc.call_args };
+    (pd, ps) = if op == IR[#jmp] {
+        pr = loop c {
+            initial .d = st.raw_pd;
+            initial .s = st.raw_ps;
+            while c < u2;
+            (d', s') = (d.push(gi(f.phi_dsts, u1 + c, 0)), s.push(gi(f.phi_srcs, u1 + c, 0)));
+        };
+        (pr.d, pr.s)
+    } else { (st.raw_pd, st.raw_ps) };
+    nv = st.acc.ops.len;
+    a1 = st.acc with {
+        ops = st.acc.ops.push(op),
+        types = st.acc.types.push(gi(f.types, i, 0)),
+        a0 = st.acc.a0.push(n0),
+        a1 = st.acc.a1.push(n1),
+        a2 = st.acc.a2.push(n2),
+        imm = st.acc.imm.push(if strip then 0 else im),
+        secret = st.acc.secret.push(gi(f.secret, i, 0)),
+        call_args = ca,
+    };
+    st with {
+        acc = a1,
+        vm = si(st.vm, i, nv),
+        raw_pd = pd,
+        raw_ps = ps,
+        chk_s = st.chk_s + (if strip then 1 else 0),
+    }
+}
+
+local step_inst(f: IrFunc, fc: int, ex: [Utf8String], r: QRange, uses: [int], s: RwState, i: int) -> RwState {
+    op = gi(f.ops, i, -1);
+    is_dead_rc = op == IR[#call]
+        && gi(f.a2, i, 0) == 1
+        && gi(uses, i, 1) == 0
+        && (gi(f.imm, i, 0) == IR_INT_RC_GUARD
+            || qv_ext_name(ex, fc, gi(f.a0, i, -1)) == "s1_int_drop"
+            || qv_ext_name(ex, fc, gi(f.a0, i, -1)) == "s1_int_dup")
+        && gi(r.nb, gi(f.call_args, gi(f.a1, i, 0), -1), 0) == 1;
+    if is_dead_rc { s with { rc_rm = s.rc_rm + 1 } } else if op == IR[#mul] {
+        (hit_m, sm) = try_bit_mul_rewrite(f, r, s, i);
+        if hit_m then sm else emit_mapped_default(f, r, s, i)
+    } else if op == IR[#and] || op == IR[#or] {
+        (hit_d, sd) = try_delim_rewrite(f, r, s, i);
+        if hit_d { sd } else {
+            (hit_v, sv) = try_varint_sr_rewrite(f, r, s, i);
+            if hit_v then sv else emit_mapped_default(f, r, s, i)
+        }
+    } else if op == IR[#add]
+        || op == IR[#sub]
+        || op == IR[#shl]
+        || op == IR[#sar]
+        || op == IR[#shr]
+        || op == IR[#div]
+        || op == IR[#mod] {
+        (hit_v, sv) = try_varint_sr_rewrite(f, r, s, i);
+        if hit_v then sv else emit_mapped_default(f, r, s, i)
+    } else { emit_mapped_default(f, r, s, i) }
+}
+
+local rewrite_varint_delim_fn(f: IrFunc, fc: int, ex: [Utf8String], r: QRange) -> (
+    IrFunc,
+    QuicSliceVarintStats,
+) {
+    n = f.ops.len;
+    uses = ir_count_live_uses(f, fill_ints(n, 0), false);
+    st0 = RwState(
+        acc: ir_empty_like(f),
+        vm: fill_ints(n, -1),
+        raw_pd: [],
+        raw_ps: [],
+        off_f: 0,
+        var_f: 0,
+        bm_f: 0,
+        del_f: 0,
+        chk_s: 0,
+        rc_rm: 0,
+    );
+    fin = loop b {
+        initial .st = st0;
+        while b < f.num_blocks;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), st.acc.ops.len);
+        st1 = loop k {
+            initial .s = st;
+            while k < bl;
+            s' = step_inst(f, fc, ex, r, uses, s, bs + k);
+        }.s;
+        st' = st1 with {
+            acc = st1.acc with {
+                num_blocks = st1.acc.num_blocks + 1,
+                block_start = st1.acc.block_start.push(ns),
+                block_len = st1.acc.block_len.push(st1.acc.ops.len - ns),
+            },
+        };
+    }.st;
+    if fin.off_f + fin.var_f + fin.bm_f + fin.del_f + fin.chk_s + fin.rc_rm == 0 {
+        (f, quic_slice_varint_stats_zero())
+    } else {
+        mpd = for k in 0..<fin.raw_pd.len { gi(fin.vm, gi(fin.raw_pd, k, 0), 0) };
+        mps = for k in 0..<fin.raw_ps.len { gi(fin.vm, gi(fin.raw_ps, k, 0), 0) };
+        cand = fin.acc with { phi_dsts = mpd, phi_srcs = mps };
+        if ir_validate(cand) is [int] {
+            (
+                cand,
+                QuicSliceVarintStats(
+                    slices_elided: 0,
+                    offset_views_folded: fin.off_f,
+                    varint_ops_folded: fin.var_f,
+                    bit_mul_folded: fin.bm_f,
+                    delim_checks_reduced: fin.del_f,
+                    checked_stripped: fin.chk_s,
+                    rc_guards_removed: fin.rc_rm,
+                    fns_skipped_cryptosafe: 0,
+                ),
+            )
+        } else { (f, quic_slice_varint_stats_zero()) }
+    }
+}
+
+local optimize_fn_seeded(
+    f: IrFunc,
+    fc: int,
+    ex: [Utf8String],
+    p_nb: [int],
+    p_hr: [int],
+    p_lo: [int],
+    p_hi: [int],
+) -> (IrFunc, QuicSliceVarintStats) {
+    if f.cryptosafe {
+        (f, quic_slice_varint_stats_zero() with { fns_skipped_cryptosafe = 1 })
+    } else if f.ops.len <= 0 { (f, quic_slice_varint_stats_zero()) } else {
+        (f1, sl_el, sl_rc) = fold_slice_views_fn(f, fc, ex);
+        r = analyze_narrow_ranges(f1, fc, ex, p_nb, p_hr, p_lo, p_hi);
+        (f2, st2) = rewrite_varint_delim_fn(f1, fc, ex, r);
+        (f2, st2 with { slices_elided = sl_el, rc_guards_removed = st2.rc_guards_removed + sl_rc })
+    }
+}
+
+/// Runs the standalone QUIC/HTTP slice, varint, and delimiter optimization pass on one function [f].
+optimize_quic_slice_varint_fn(f: IrFunc, fn_cnt: int, ext_names: [Utf8String]) -> (
+    IrFunc,
+    QuicSliceVarintStats,
+) = optimize_fn_seeded(f, fn_cnt, ext_names, [], [], [], []);
+
+local struct SeedTable { seen: [int], nb: [int], hr: [int], lo: [int], hi: [int] }
+
+local join_seed(u: SeedTable, slot: int, anb: int, ahr: int, alo: int, ahi: int) -> SeedTable = if gi(
+    u.seen,
+    slot,
+    0,
+)
+    == 0 {
+    SeedTable(
+        seen: si(u.seen, slot, 1),
+        nb: si(u.nb, slot, anb),
+        hr: si(u.hr, slot, ahr),
+        lo: si(u.lo, slot, alo),
+        hi: si(u.hi, slot, ahi),
+    )
+} else {
+    (olo, ohi) = (gi(u.lo, slot, 0), gi(u.hi, slot, 0));
+    SeedTable(
+        seen: u.seen,
+        nb: si(u.nb, slot, if gi(u.nb, slot, 0) == 1 && anb == 1 then 1 else 0),
+        hr: si(u.hr, slot, if gi(u.hr, slot, 0) == 1 && ahr == 1 then 1 else 0),
+        lo: si(u.lo, slot, if alo < olo then alo else olo),
+        hi: si(u.hi, slot, if ahi > ohi then ahi else ohi),
+    )
+};
+
+local collect_ws_seeds(irs: [IrFunc], fc: int, ex: [Utf8String]) -> SeedTable {
+    sz = fc * MAX_SEED_PARAMS;
+    empty = SeedTable(
+        seen: fill_ints(sz, 0),
+        nb: fill_ints(sz, 0),
+        hr: fill_ints(sz, 0),
+        lo: fill_ints(sz, 0),
+        hi: fill_ints(sz, 0),
+    );
+    meta = loop f {
+        initial .has_ind = false;
+        initial .at = fill_ints(fc, 0);
+        while f < fc && !has_ind;
+        irf = irs[f];
+        inn = loop i {
+            initial .hi_ind = has_ind;
+            initial .a = at;
+            while i < irf.ops.len && !hi_ind;
+            op = gi(irf.ops, i, -1);
+            if op == IR[#call_indirect] || op == IR[#tail_call_indirect] {
+                hi_ind' = true;
+            } else if op == IR[#sym_addr_pc32] || op == IR[#sym_addr_abs64] {
+                sym = gi(irf.imm, i, -1);
+                if sym >= 0 && sym < fc {
+                    a' = si(a, sym, 1);
+                };
+            };
+        };
+        (has_ind', at') = (inn.hi_ind, inn.a);
+    };
+    if meta.has_ind || fc <= 1 { empty } else {
+        ranges = for f in 0..<fc { analyze_narrow_ranges(irs[f], fc, ex, [], [], [], []) };
+        loop f {
+            initial .tb = empty;
+            while f < fc;
+            (irf, rf) = (irs[f], ranges[f]);
+            tb' = loop i {
+                initial .t = tb;
+                while i < irf.ops.len;
+                (op, sym) = (gi(irf.ops, i, -1), gi(irf.a0, i, -1));
+                if (op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call])
+                    && sym > 0
+                    && sym < fc
+                    && gi(meta.at, sym, 0) == 0
+                    && !irs[sym].cryptosafe {
+                    (cs, cl) = (gi(irf.a1, i, 0), gi(irf.a2, i, 0));
+                    lim = if cl < MAX_SEED_PARAMS then cl else MAX_SEED_PARAMS;
+                    t' = loop k {
+                        initial .u = t;
+                        while k < lim;
+                        av = gi(irf.call_args, cs + k, -1);
+                        u' = join_seed(
+                            u,
+                            sym * MAX_SEED_PARAMS + k,
+                            gi(rf.nb, av, 0),
+                            gi(rf.has_r, av, 0),
+                            gi(rf.lo, av, 0),
+                            gi(rf.hi, av, 0),
+                        );
+                    }.u;
+                };
+            }.t;
+        }.tb
+    }
+}
+
+/// Runs the standalone QUIC/HTTP slice, varint, and delimiter pass across all functions in [irs].
+optimize_quic_slice_varint_workspace(irs: [IrFunc], fn_cnt: int, ext_names: [Utf8String]) -> (
+    [IrFunc],
+    QuicSliceVarintStats,
+) {
+    fc = irs.len;
+    if fc == 0 { (irs, quic_slice_varint_stats_zero()) } else {
+        tb = collect_ws_seeds(irs, fc, ext_names);
+        res = loop f {
+            initial .out: [IrFunc] = [];
+            initial .tot = quic_slice_varint_stats_zero();
+            while f < fc;
+            base = f * MAX_SEED_PARAMS;
+            p_nb = for k in 0..<MAX_SEED_PARAMS {
+                if gi(tb.seen, base + k, 0) == 1 then gi(tb.nb, base + k, 0) else 0
+            };
+            p_hr = for k in 0..<MAX_SEED_PARAMS {
+                if gi(tb.seen, base + k, 0) == 1 then gi(tb.hr, base + k, 0) else 0
+            };
+            p_lo = for k in 0..<MAX_SEED_PARAMS { gi(tb.lo, base + k, 0) };
+            p_hi = for k in 0..<MAX_SEED_PARAMS { gi(tb.hi, base + k, 0) };
+            (nf, st) = optimize_fn_seeded(irs[f], fn_cnt, ext_names, p_nb, p_hr, p_lo, p_hi);
+            (out', tot') = (out.push(nf), qv_add_stats(tot, st));
+        };
+        (res.out, res.tot)
+    }
+}

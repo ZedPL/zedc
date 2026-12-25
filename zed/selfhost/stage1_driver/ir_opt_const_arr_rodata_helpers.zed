@@ -1,0 +1,424 @@
+//! Pattern matching, use classification, and safe IR rewrite helpers for
+//! `zed/selfhost/stage1_driver/ir_opt_const_arr_rodata.zed` (`PortCaps = []`).
+//!
+//! Pure module (`PortCaps = []`). Identifies compile-time constant literal arrays (`s1_heap_alloc` + constant
+//! `IR_STORE_I64` + `s1_arr_from_words_rc(..., 0)`), classifies all SSA uses without ever treating
+//! `s1_int_drop` or `IR_INT_RC_GUARD` as read-only, and provides fail-closed IR rewrite primitives for direct
+//! constant/select folding and immortal `s1_const_cache` promotion.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like, ir_remap_inst};
+import stage1_driver.lower_frames.{ExtPool};
+
+/// Pass limits and constants for constant literal array promotion.
+CAR_K = { #maxLen -> 256, #maxSelectLen -> 8, #wordBytes -> 8, #immCap -> 256, #maxIters -> 32 };
+
+/// Matched compile-time constant literal array `[c0, c1, ..., c_{n-1}]` (`elem_rc == 0`).
+struct ConstArrMatch {
+    ok: bool,
+    blk: int,
+    alloc_i: int,
+    arr_i: int,
+    arr_sym: int,
+    arr_argc: int,
+    len: int,
+    vals: [int],
+    store_idxs: [int],
+}
+
+/// Classification of every SSA use of a matched constant literal array `arr_i`.
+struct ConstArrUses {
+    has_mut: bool,
+    has_other: bool,
+    fold_cnt: int,
+    fold_kind: [int],
+    fold_val: [int],
+    rc_del: [int],
+}
+
+/// Returns the external symbol name for call target [sym] given [fc] user functions, or `""`.
+car_ext_name(exts: ExtPool, fc: int, sym: int) -> Utf8String {
+    ei = sym - fc;
+    if ei >= 0 && ei < exts.names.len { exts.names[ei] } else { "" }
+}
+
+/// Looks up external symbol index (`fc + idx`) by name in [exts], or `-1` if absent.
+car_find_ext_sym(exts: ExtPool, fc: int, nm: Utf8String) -> int = match exts.by_name.get(nm) {
+    #notFound -> -1,
+    idx -> fc + idx,
+};
+
+/// Extracts a compile-time 64-bit constant word from SSA vreg [v] (`IR_CONST_I64` or
+/// `f64_to_bits(const_f64)`).
+car_const_word_of(f: IrFunc, v: int) -> (bool, int) {
+    if v < 0 || v >= f.ops.len { (false, 0) } else {
+        op = gi(f.ops, v, -1);
+        if op == IR[#const_i64] { (true, gi(f.imm, v, 0)) } else if op == IR[#f64_to_bits] {
+            fv = gi(f.a0, v, -1);
+            if fv >= 0 && gi(f.ops, fv, -1) == IR[#const_f64] then (true, gi(f.imm, fv, 0)) else (false, 0)
+        } else { (false, 0) }
+    }
+}
+
+/// Returns `true` iff instruction [i] in [f] references SSA value [tgt] in any operand, call arg, or phi src.
+car_inst_uses(f: IrFunc, i: int, tgt: int) -> bool {
+    (op, u0, u1, u2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+    direct = ir_uses_a0(op) && u0 == tgt || ir_uses_a1(op) && u1 == tgt || ir_uses_a2(op) && u2 == tgt;
+    if direct { true } else if ir_uses_call_args(op) {
+        loop k {
+            initial .h = false;
+            while k < u2 && !h;
+            h' = gi(f.call_args, u1 + k, -1) == tgt;
+        }.h
+    } else if op == IR[#jmp] {
+        loop k {
+            initial .h = false;
+            while k < u2 && !h;
+            h' = gi(f.phi_srcs, u1 + k, -1) == tgt;
+        }.h
+    } else { false }
+}
+
+/// Returns `true` iff instruction [v] has zero SSA uses anywhere in [f].
+local vreg_is_unused(f: IrFunc, v: int) -> bool = loop i {
+    initial .unused = true;
+    while i < f.ops.len && unused;
+    if car_inst_uses(f, i, v) {
+        unused' = false;
+    };
+}.unused;
+
+/// Returns `true` iff [arr_i] is already passed to `s1_const_cache_put` (already promoted).
+local is_already_cached(f: IrFunc, exts: ExtPool, fc: int, arr_i: int) -> bool = loop i {
+    initial .h = false;
+    while i < f.ops.len && !h;
+    if gi(f.ops, i, -1) == IR[#call]
+        && gi(f.a2, i, 0) == 2
+        && car_ext_name(exts, fc, gi(f.a0, i, -1)) == "s1_const_cache_put"
+        && gi(f.call_args, gi(f.a1, i, 0) + 1, -1) == arr_i {
+        h' = true;
+    };
+}.h;
+
+/// Returns an empty non-matching [ConstArrMatch].
+local no_match() -> ConstArrMatch = ConstArrMatch(
+    ok: false,
+    blk: -1,
+    alloc_i: -1,
+    arr_i: -1,
+    arr_sym: -1,
+    arr_argc: 0,
+    len: 0,
+    vals: [],
+    store_idxs: [],
+);
+
+/// Scans all uses of temporary buffer [buf_v] to confirm it is populated exclusively by constant stores.
+local scan_buf_const_stores(f: IrFunc, vb: [int], buf_v: int, arr_i: int, blk: int, n: int) -> (
+    bool,
+    [int],
+    [int],
+) {
+    st = loop i {
+        initial .ok = true;
+        initial .vals = fill_ints(n, 0);
+        initial .seen = fill_ints(n, 0);
+        initial .sidxs: [int] = [];
+        while i < f.ops.len && ok;
+        if i != arr_i && car_inst_uses(f, i, buf_v) {
+            op = gi(f.ops, i, -1);
+            u0 = gi(f.a0, i, -1);
+            u1 = gi(f.a1, i, -1);
+            disp = gi(f.imm, i, -1);
+            is_st = op == IR[#store_i64]
+                && u0 == buf_v
+                && u1 != buf_v
+                && i > buf_v
+                && i < arr_i
+                && gi(vb, i, -1) == blk
+                && disp >= 0
+                && disp mod CAR_K[#wordBytes] == 0;
+            slot = if is_st then disp div CAR_K[#wordBytes] else -1;
+            (ck, cv) = if is_st && slot >= 0 && slot < n then car_const_word_of(f, u1) else (false, 0);
+            if ck {
+                vals' = si(vals, slot, cv);
+                seen' = si(seen, slot, 1);
+                sidxs' = sidxs.push(i);
+            } else {
+                ok' = false;
+            };
+        };
+    };
+    all_seen = st.ok
+        && loop k {
+            initial .a = true;
+            while k < n && a;
+            a' = gi(st.seen, k, 0) == 1;
+        }.a;
+    (all_seen, st.vals, st.sidxs)
+}
+
+/// Attempts to match a compile-time constant literal array at instruction [arr_i] in [f].
+car_match_const_arr(f: IrFunc, vb: [int], exts: ExtPool, fc: int, arr_i: int) -> ConstArrMatch {
+    if gi(f.ops, arr_i, -1) != IR[#call] || gi(f.imm, arr_i, 0) != 0 { no_match() } else {
+        (sym, cs, argc) = (gi(f.a0, arr_i, -1), gi(f.a1, arr_i, 0), gi(f.a2, arr_i, 0));
+        nm = car_ext_name(exts, fc, sym);
+        is_arr_ctor = nm == "s1_arr_from_words_rc" && argc == 3 || nm == "s1_arr_from_words" && argc == 2;
+        if !is_arr_ctor || is_already_cached(f, exts, fc, arr_i) { no_match() } else {
+            (buf_v, len_v) = (gi(f.call_args, cs, -1), gi(f.call_args, cs + 1, -1));
+            erc_ok = argc == 2
+                || gi(f.ops, gi(f.call_args, cs + 2, -1), -1) == IR[#const_i64]
+                    && gi(f.imm, gi(f.call_args, cs + 2, -1), -1) == 0;
+            len_ok = len_v >= 0 && gi(f.ops, len_v, -1) == IR[#const_i64];
+            n = if len_ok then gi(f.imm, len_v, -1) else -1;
+            blk = gi(vb, arr_i, -1);
+            buf_ok = erc_ok
+                && n >= 1
+                && n <= CAR_K[#maxLen]
+                && buf_v >= 0
+                && buf_v < arr_i
+                && gi(vb, buf_v, -2) == blk
+                && gi(f.ops, buf_v, -1) == IR[#call]
+                && gi(f.a2, buf_v, 0) == 1
+                && car_ext_name(exts, fc, gi(f.a0, buf_v, -1)) == "s1_heap_alloc";
+            bytes_v = if buf_ok then gi(f.call_args, gi(f.a1, buf_v, 0), -1) else -1;
+            bytes_ok = buf_ok
+                && bytes_v >= 0
+                && gi(f.ops, bytes_v, -1) == IR[#const_i64]
+                && gi(f.imm, bytes_v, -1) == n * CAR_K[#wordBytes];
+            if !bytes_ok { no_match() } else {
+                (ok_st, vals, sidxs) = scan_buf_const_stores(f, vb, buf_v, arr_i, blk, n);
+                if !ok_st { no_match() } else {
+                    ConstArrMatch(
+                        ok: true,
+                        blk:,
+                        alloc_i: buf_v,
+                        arr_i:,
+                        arr_sym: sym,
+                        arr_argc: argc,
+                        len: n,
+                        vals:,
+                        store_idxs: sidxs,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Returns `true` iff all elements in [vals] are identical.
+local all_vals_equal(vals: [int]) -> bool = if vals.len <= 1 { true } else {
+    v0 = gi(vals, 0, 0);
+    loop k {
+        initial .eq = true;
+        while k < vals.len && eq;
+        eq' = gi(vals, k, 0) == v0;
+    }.eq
+};
+
+/// Returns `true` iff external call [nm] is a pure array element getter.
+local is_arr_getter(nm: Utf8String) -> bool = nm == "s1_arr_get_checked"
+    || nm == "s1_arr_get_unchecked"
+    || nm == "s1_arr_get"
+    || nm == "s1_arr_at";
+
+/// Returns `true` iff external call [nm] mutates or consumes an array in place.
+local is_arr_mutator(nm: Utf8String) -> bool = nm == "s1_arr_set_checked_rc"
+    || nm == "s1_arr_set_checked"
+    || nm == "s1_arr_set_rc"
+    || nm == "s1_arr_set"
+    || nm == "s1_arr_push_rc"
+    || nm == "s1_arr_push"
+    || nm == "s1_arr_pop_rc"
+    || nm == "s1_arr_pop";
+
+/// Returns `true` iff every use of data pointer [ptr_v] (and 1-hop `IR_ADD` offsets) is a pure load.
+local ptr_is_readonly(f: IrFunc, ptr_v: int) -> bool = loop i {
+    initial .ok = true;
+    while i < f.ops.len && ok;
+    if car_inst_uses(f, i, ptr_v) {
+        op = gi(f.ops, i, -1);
+        if (op == IR[#load_i64] || op == IR[#load_f64]) && gi(f.a0, i, -1) == ptr_v {
+            ok' = ok;
+        } else if op == IR[#add] {
+            ok' = loop j {
+                initial .sub_ok = true;
+                while j < f.ops.len && sub_ok;
+                if car_inst_uses(f, j, i) {
+                    jop = gi(f.ops, j, -1);
+                    sub_ok' = (jop == IR[#load_i64] || jop == IR[#load_f64]) && gi(f.a0, j, -1) == i;
+                };
+            }.sub_ok;
+        } else {
+            ok' = false;
+        };
+    };
+}.ok;
+
+/// Classifies all SSA uses of matched constant array [m] in [f]. `fold_kind[i]`: `0` = none, `1` = replace
+/// with `IR_CONST_I64(fold_val[i])`, `2` = replace with select LUT.
+car_analyze_uses(f: IrFunc, exts: ExtPool, fc: int, m: ConstArrMatch) -> ConstArrUses {
+    n_ops = f.ops.len;
+    unif = all_vals_equal(m.vals);
+    st = loop i {
+        initial .has_mut = false;
+        initial .has_other = false;
+        initial .fcnt = 0;
+        initial .fk = fill_ints(n_ops, 0);
+        initial .fv = fill_ints(n_ops, 0);
+        initial .rd = fill_ints(n_ops, 0);
+        while i < n_ops;
+        if car_inst_uses(f, i, m.arr_i) {
+            (op, u0, u1, u2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+            if op == IR[#load_i64] && u0 == m.arr_i && gi(f.imm, i, -1) == 0 {
+                (fk', fv', fcnt') = (si(fk, i, 1), si(fv, i, m.len), fcnt + 1);
+            } else if op == IR[#load_i64] && u0 == m.arr_i && gi(f.imm, i, -1) == -8 {
+                has_other' = true;
+            } else if op == IR[#load_i64]
+                && u0 == m.arr_i
+                && gi(f.imm, i, -1) == 16
+                && ptr_is_readonly(f, i) {
+                has_other' = true;
+            } else if op == IR[#load_i64] && u0 == m.arr_i {
+                (has_mut', has_other') = (true, true);
+            } else if op == IR[#call_word] && is_arr_getter(car_ext_name(exts, fc, u0)) {
+                has_other' = true;
+            } else if op == IR[#call] {
+                nm = car_ext_name(exts, fc, u0);
+                a0_v = if u2 >= 1 then gi(f.call_args, u1, -1) else -1;
+                a1_v = if u2 >= 2 then gi(f.call_args, u1 + 1, -1) else -1;
+                if nm == "s1_arr_len" && u2 == 1 && a0_v == m.arr_i {
+                    (fk', fv', fcnt') = (si(fk, i, 1), si(fv, i, m.len), fcnt + 1);
+                } else if is_arr_getter(nm) && u2 == 2 && a0_v == m.arr_i && a1_v != m.arr_i {
+                    is_ci = a1_v >= 0 && gi(f.ops, a1_v, -1) == IR[#const_i64];
+                    ci = if is_ci then gi(f.imm, a1_v, -1) else -1;
+                    if is_ci && ci >= 0 && ci < m.len {
+                        (fk', fv', fcnt') = (si(fk, i, 1), si(fv, i, gi(m.vals, ci, 0)), fcnt + 1);
+                    } else if nm == "s1_arr_get_unchecked" && unif {
+                        (fk', fv', fcnt') = (si(fk, i, 1), si(fv, i, gi(m.vals, 0, 0)), fcnt + 1);
+                    } else if nm == "s1_arr_get_unchecked" && m.len <= CAR_K[#maxSelectLen] {
+                        (fk', fv', fcnt') = (si(fk, i, 2), si(fv, i, a1_v), fcnt + 1);
+                    } else {
+                        has_other' = true;
+                    };
+                } else if (nm == "s1_rc_dup" || nm == "s1_rc_drop")
+                    && u2 == 1
+                    && a0_v == m.arr_i
+                    && vreg_is_unused(f, i) {
+                    rd' = si(rd, i, 1);
+                } else if is_arr_mutator(nm) || nm == "s1_int_drop" || nm == "s1_int_dup" {
+                    (has_mut', has_other') = (true, true);
+                } else {
+                    has_other' = true;
+                };
+            } else {
+                has_other' = true;
+            };
+        };
+    };
+    ConstArrUses(
+        has_mut: st.has_mut,
+        has_other: st.has_other,
+        fold_cnt: st.fcnt,
+        fold_kind: st.fk,
+        fold_val: st.fv,
+        rc_del: st.rd,
+    )
+}
+
+/// Emits one instruction with no call args / phi edges into [acc].
+car_emit_op(acc: IrFunc, op: int, x0: int, x1: int, x2: int, im: int) -> IrFunc = IrFunc(
+    cryptosafe: acc.cryptosafe,
+    host_features: acc.host_features,
+    num_blocks: acc.num_blocks,
+    block_start: acc.block_start,
+    block_len: acc.block_len,
+    ops: acc.ops.push(op),
+    types: acc.types.push(TY[#i64]),
+    a0: acc.a0.push(x0),
+    a1: acc.a1.push(x1),
+    a2: acc.a2.push(x2),
+    imm: acc.imm.push(im),
+    secret: acc.secret.push(0),
+    call_args: acc.call_args,
+    phi_dsts: acc.phi_dsts,
+    phi_srcs: acc.phi_srcs,
+);
+
+/// Emits a branchless `IR_CMP` + `IR_SELECT` lookup chain for `m.vals[idx_v]` (`m.len <= 8`).
+car_emit_select_lut(acc0: IrFunc, idx_v: int, vals: [int]) -> IrFunc {
+    r0 = acc0.ops.len;
+    a0 = car_emit_op(acc0, IR[#const_i64], 0, 0, 0, gi(vals, 0, 0));
+    loop k {
+        initial .a = a0;
+        while k + 1 < vals.len;
+        idx = k + 1;
+        vk = gi(vals, idx, 0);
+        prev = r0 + k * 4;
+        a' = IrFunc(
+            cryptosafe: a.cryptosafe,
+            host_features: a.host_features,
+            num_blocks: a.num_blocks,
+            block_start: a.block_start,
+            block_len: a.block_len,
+            ops: a.ops.push(IR[#const_i64]).push(IR[#cmp]).push(IR[#const_i64]).push(IR[#select]),
+            types: a.types.push(TY[#i64]).push(TY[#i64]).push(TY[#i64]).push(TY[#i64]),
+            a0: a.a0.push(0).push(idx_v).push(0).push(prev + 2),
+            a1: a.a1.push(0).push(prev + 1).push(0).push(prev + 3),
+            a2: a.a2.push(0).push(0).push(0).push(prev),
+            imm: a.imm.push(idx).push(CC[#eq]).push(vk).push(0),
+            secret: a.secret.push(0).push(0).push(0).push(0),
+            call_args: a.call_args,
+            phi_dsts: a.phi_dsts,
+            phi_srcs: a.phi_srcs,
+        );
+    }.a
+}
+
+/// Emits a call instruction with argument list [args] into [acc].
+car_emit_call(acc: IrFunc, sym: int, args: [int]) -> (IrFunc, int) {
+    ast = acc.call_args.len;
+    ca = loop k {
+        initial .c = acc.call_args;
+        while k < args.len;
+        c' = c.push(gi(args, k, 0));
+    }.c;
+    a1 = car_emit_op(acc, IR[#call], sym, ast, args.len, 0) with { call_args = ca };
+    (a1, a1.ops.len - 1)
+}
+
+/// Emits an unconditional `IR_JMP` to [dst_blk] with one phi edge `[phi_dst <- phi_src]`.
+car_emit_jmp_phi(acc: IrFunc, dst_blk: int, phi_dst: int, phi_src: int) -> IrFunc {
+    ps = acc.phi_dsts.len;
+    car_emit_op(acc, IR[#jmp], dst_blk, ps, 1, 0) with {
+        phi_dsts = acc.phi_dsts.push(phi_dst),
+        phi_srcs = acc.phi_srcs.push(phi_src),
+    }
+}
+
+/// Scans all functions in [irs] for existing `s1_const_cache_get`/`put` constant slot IDs.
+car_max_const_cache_slot(irs: [IrFunc], fc: int, exts: ExtPool) -> int = loop fi {
+    initial .mx = -1;
+    while fi < irs.len;
+    f = irs[fi];
+    mx' = loop i {
+        initial .m = mx;
+        while i < f.ops.len;
+        if gi(f.ops, i, -1) == IR[#call] && gi(f.a2, i, 0) >= 1 {
+            nm = car_ext_name(exts, fc, gi(f.a0, i, -1));
+            if nm == "s1_const_cache_get" || nm == "s1_const_cache_put" {
+                sv = gi(f.call_args, gi(f.a1, i, 0), -1);
+                if sv >= 0 && gi(f.ops, sv, -1) == IR[#const_i64] {
+                    slot = gi(f.imm, sv, -1);
+                    if slot > m {
+                        m' = slot;
+                    };
+                };
+            };
+        };
+    }.m;
+}.mx;

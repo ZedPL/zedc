@@ -1,0 +1,496 @@
+//! Decode/metadata, full-CFG liveness, and convergent 64-iter CFG stack-reload + edge-sensitive non-zero
+//! guard elimination helpers for `x64_loop_mach_opt.zed` (`zed/backend/x64_full/`, `PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, gi, si};
+import decode.{decode_inst};
+import inst.{CC, OP, REG, X64Inst, inst_ri, inst_rr, inst_zero};
+import lower.{UnitImage};
+import mop_lower.{mop_inst_liveness, mop_step_live_bwd};
+import x64_pmu_opt_helpers.{MachCfg};
+import x64_v4_pmu_opt_ext.{x64_mach_build_preds};
+
+local H_K = {
+    #max_c -> 32,
+    #ztag -> -2,
+    #max_it -> 64,
+    #all_r -> 65535,
+    #callee -> 61448,
+    #all_s -> 4611686018427387903,
+};
+
+/// Returns the 1-bit register mask for architectural register index [r] (`0..=15`).
+lmo_rb(r: int) -> int = if r >= 0 && r <= 15 then shl(1, r) else 0;
+
+/// Returns `true` iff [r] is a frame/stack pointer (`rbp` or `rsp`).
+lmo_is_fp(r: int) -> bool = r == REG[#rbp] || r == REG[#rsp];
+
+/// In-place `X64Inst` array update preserving `RC=1`.
+lmo_si_x(a: [X64Inst], i: int, v: X64Inst) -> [X64Inst] = if i >= 0 && i < a.len then a.set(i, v) else a;
+
+local sb_mask(d: int) -> int = if d < 0 && d >= -496 && (0 - d) mod 8 == 0 then shl(
+    1,
+    (0 - d) div 8 - 1,
+) else 0;
+
+local is_st(op: int) -> bool = op == OP[#store_mem]
+    || op == OP[#store_zero_mem]
+    || op == OP[#movsd_store]
+    || op == EXT_OP[#movaps_store];
+
+/// Decoded instruction stream, relocation ownership, branch targets, and stack-escape metadata.
+struct LmoMeta {
+    ins: [X64Inst],
+    offs: [int],
+    ends: [int],
+    has_r: [int],
+    r_idx: [int],
+    is_t: [int],
+    bt: [int],
+    esc: bool,
+    has_frame: bool,
+    ok: bool,
+}
+
+local decode_stream(code: [int]) -> ([X64Inst], [int], [int], bool, bool, bool) {
+    dec = loop {
+        initial .off = 0;
+        initial .ins: [X64Inst] = [];
+        initial .offs: [int] = [];
+        initial .ends: [int] = [];
+        initial .esc = false;
+        initial .ok = true;
+        while ok && off < code.len;
+        match decode_inst(code, off) {
+            #decodeError -> {
+                ok' = false;
+            },
+            dr -> {
+                (op, s, s2, d) = (dr.inst.op, dr.inst.src, dr.inst.src2, dr.inst.dst);
+                ok' = op != OP[#jmp_reg];
+                esc' = esc
+                    || op == OP[#lea_mem] && lmo_is_fp(s)
+                    || (op == EXT_OP[#lea_sib] || op == OP[#load_sib]) && (lmo_is_fp(s) || lmo_is_fp(s2))
+                    || op == OP[#mov_rr] && lmo_is_fp(s) && !lmo_is_fp(d)
+                    || ins.len >= 2 && d == REG[#rbp] && op != OP[#pop_r] && !is_st(op);
+                (ins', offs', ends', off') = (
+                    ins.push(dr.inst),
+                    offs.push(off),
+                    ends.push(dr.next_off),
+                    dr.next_off,
+                );
+            },
+        };
+    };
+    hf = dec.ok
+        && dec.ins.len >= 2
+        && dec.ins[0].op == OP[#push_r]
+        && dec.ins[0].src == REG[#rbp]
+        && dec.ins[1].op == OP[#mov_rr]
+        && dec.ins[1].dst == REG[#rbp]
+        && dec.ins[1].src == REG[#rsp];
+    (dec.ins, dec.offs, dec.ends, dec.esc, hf, dec.ok)
+}
+
+/// Decodes [unit] and builds exact relocation and branch-target metadata, failing closed on any anomaly.
+lmo_decode_meta(unit: UnitImage) -> LmoMeta {
+    (ins, offs, ends, esc, hf, dok) = decode_stream(unit.code);
+    n = ins.len;
+    omap = loop k {
+        initial .m: Map(int, int) = Map();
+        while dok && k < n;
+        m*.set(gi(offs, k, 0), k);
+    }.m.set(unit.code.len, n);
+    rm = loop r {
+        initial .hr = fill_ints(n, 0);
+        initial .ri = fill_ints(unit.reloc_offs.len, -1);
+        initial .ok = dok;
+        while ok && r < unit.reloc_offs.len;
+        ro = gi(unit.reloc_offs, r, -1);
+        fi = loop {
+            initial .lo = 0;
+            initial .hi = n;
+            while lo < hi;
+            mid = lo + (hi - lo) div 2;
+            (lo', hi') = if gi(ends, mid, 0) <= ro then (mid + 1, hi) else (lo, mid);
+        }.lo;
+        (hr', ri', ok') = if fi < n && ro >= gi(offs, fi, 0) && ro < gi(ends, fi, 0) then (
+            si(hr, fi, 1),
+            si(ri, r, fi),
+            ok,
+        ) else (hr, ri, false);
+    };
+    tg = loop k {
+        initial .it = fill_ints(n + 1, 0);
+        initial .bt = fill_ints(n, -1);
+        initial .ok = rm.ok;
+        while ok && k < n;
+        (ci, nr) = (ins[k], gi(rm.hr, k, 0) == 0);
+        if (ci.op == OP[#jmp_rel32] || ci.op == OP[#jcc_rel32]) && nr {
+            t = omap[gi(ends, k, 0) + ci.disp] else #notFound -> @sentinel -1;
+            (it', bt', ok') = if t >= 0 then (si(it, t, 1), si(bt, k, t), ok) else (it, bt, false);
+        } else if !nr && ci.op == OP[#jcc_rel32]
+            || nr
+                && (ci.op == OP[#lea_rip]
+                    || ci.op == EXT_OP[#load_rip]
+                    || ci.op == OP[#movsd_rip]
+                    || ci.op == OP[#call_rel32]) {
+            ok' = false;
+        };
+    };
+    LmoMeta(
+        ins:,
+        offs:,
+        ends:,
+        has_r: rm.hr,
+        r_idx: rm.ri,
+        is_t: tg.it,
+        bt: tg.bt,
+        esc:,
+        has_frame: hf,
+        ok: tg.ok,
+    )
+}
+
+/// Solves full-CFG backward GPR, XMM, and RFLAGS liveness across [cfg], returning packed live-out masks.
+lmo_solve_live(cfg: MachCfg, ins: [X64Inst], kp: [int], hr: [int], fok: bool) -> ([int], bool) {
+    nb = cfg.nb;
+    fp = loop it {
+        initial .im = fill_ints(nb, 0);
+        initial .om = fill_ints(nb, 0);
+        initial .chg = true;
+        while chg && it < H_K[#max_it];
+        st = loop j {
+            initial .aim = im;
+            initial .aom = om;
+            initial .ch = false;
+            while j < nb;
+            b = nb - 1 - j;
+            (t0, t1) = (gi(cfg.s0, b, -1), gi(cfg.s1, b, -1));
+            m0 = bitOr(if t0 >= 0 then gi(aim, t0, 0) else 0, if t1 >= 0 then gi(aim, t1, 0) else 0);
+            (bs, be) = (gi(cfg.b_st, b, 0), gi(cfg.b_en, b, 0));
+            bk = loop {
+                initial k = be - 1;
+                initial .lg = bitAnd(m0, 65535);
+                initial .lx = bitAnd(shr(m0, 16), 65535);
+                initial .lf = bitAnd(shr(m0, 32), 1);
+                initial .zx = 0;
+                while k >= bs;
+                if gi(kp, k, 0) != 0 {
+                    (lg', lx', lf', zx') = mop_step_live_bwd(lg, lx, lf, zx, ins[k], gi(hr, k, 0) != 0, fok);
+                };
+                k' = k - 1;
+            };
+            mi = bitOr(bk.lg, bitOr(shl(bk.lx, 16), shl(bk.lf, 32)));
+            if m0 != gi(aom, b, 0) || mi != gi(aim, b, 0) {
+                (aom', aim', ch') = (si(aom, b, m0), si(aim, b, mi), true);
+            };
+        };
+        (im', om', chg') = (st.aim, st.aom, st.ch);
+    };
+    (fp.om, !fp.chg)
+}
+
+// --- Convergent 64-Iteration Forward Stack-Reload & Edge-Sensitive Non-Zero Dataflow ---
+
+local struct RCache { es: [int], nz_g: int, nz_s: int }
+
+local rc_empty() -> RCache = RCache(es: [], nz_g: 0, nz_s: 0);
+
+local rc_has(es: [int], e: int) -> bool = loop k {
+    initial .h = false;
+    while k < es.len && !h;
+    h' = gi(es, k, -1) == e;
+}.h;
+
+local rc_eq(a: RCache, b: RCache) -> bool = a.nz_g == b.nz_g
+    && a.nz_s == b.nz_s
+    && a.es.len == b.es.len
+    && loop k {
+        initial .eq = true;
+        while k < a.es.len && eq;
+        eq' = rc_has(b.es, gi(a.es, k, -1));
+    }.eq;
+
+local rc_filter(c: RCache, keep: [int]) -> RCache = c with {
+    es = loop k {
+        initial .o: [int] = [];
+        while k < c.es.len;
+        if gi(keep, k, 0) != 0 {
+            o*.push(gi(c.es, k, 0));
+        };
+    }.o,
+};
+
+local rc_inter(a: RCache, b: RCache) -> RCache = RCache(
+    es: if a.es.len == 0 || b.es.len == 0 then [] else rc_filter(
+        a,
+        for k in 0..<a.es.len { if rc_has(b.es, gi(a.es, k, -1)) then 1 else 0 },
+    ).es,
+    nz_g: bitAnd(a.nz_g, b.nz_g),
+    nz_s: bitAnd(a.nz_s, b.nz_s),
+);
+
+local rc_prune_mem(c: RCache, base: int, disp: int, sz: int, esc: bool) -> RCache {
+    c1 = rc_filter(
+        c,
+        for k in 0..<c.es.len {
+            e = gi(c.es, k, 0);
+            (eb, ed) = (e mod 1024 div 64, e div 1024 - 32768);
+            hit = if esc || base == REG[#rsp] || eb == REG[#rsp] then true else if base == REG[#rbp]
+                && disp < 0 then eb == REG[#rbp] && disp < ed + 8 && ed < disp + sz else if base
+                == REG[#rbp] then true else !(eb == REG[#rbp] && ed < 0);
+            if hit then 0 else 1
+        },
+    );
+    if esc || base == REG[#rsp] || base == REG[#rbp] && disp >= 0 { c1 with { nz_s = 0 } } else if base
+        == REG[#rbp] {
+        c1 with {
+            nz_s = bitAnd(
+                c1.nz_s,
+                bitXor(H_K[#all_s], bitOr(sb_mask(disp), if sz > 8 then sb_mask(disp + 8) else 0)),
+            ),
+        }
+    } else { c1 }
+}
+
+local rc_prune_regs(c: RCache, wg: int, wx: int) -> RCache = if wg == 0 && wx == 0 { c } else {
+    c1 = rc_filter(
+        c,
+        for k in 0..<c.es.len {
+            pk = gi(c.es, k, 0) mod 1024;
+            (eb, ex, er) = (pk div 64, pk div 32 mod 2, pk mod 32 - 2);
+            if bitAnd(wg, lmo_rb(eb)) != 0
+                || er >= 0 && bitAnd(if ex != 0 then wx else wg, lmo_rb(er)) != 0 then 0 else 1
+        },
+    );
+    c1 with { nz_g = bitAnd(c1.nz_g, bitXor(H_K[#all_r], wg)) }
+};
+
+local rc_put(c: RCache, b: int, d: int, x: int, r: int) -> RCache = if d < -32768
+    || d > 32767
+    || c.es.len >= H_K[#max_c] { c } else {
+    e = (d + 32768) * 1024 + b * 64 + x * 32 + (r + 2);
+    if rc_has(c.es, e) then c else c with { es = c.es.push(e) }
+};
+
+local rc_lookup(c: RCache, b: int, d: int, x: int, pref: int) -> int = if d < -32768
+    || d > 32767 then -1 else loop k {
+    initial .hit = -1;
+    while k < c.es.len && hit != pref;
+    e = gi(c.es, k, 0);
+    if e div 32 == (d + 32768) * 32 + b * 2 + x {
+        r = e mod 32 - 2;
+        if r == pref || hit == -1 {
+            hit' = r;
+        };
+    };
+}.hit;
+
+local rc_mark_nz(c: RCache, r: int, fok: bool) -> RCache = c with {
+    nz_g = bitOr(c.nz_g, lmo_rb(r)),
+    nz_s = if !fok then c.nz_s else loop k {
+        initial .m = c.nz_s;
+        while k < c.es.len;
+        e = gi(c.es, k, 0);
+        if e mod 1024 == REG[#rbp] * 64 + r + 2 {
+            m' = bitOr(m, sb_mask(e div 1024 - 32768));
+        };
+    }.m,
+};
+
+local rc_step(c0: RCache, ci: X64Inst, hr: bool, esc: bool, hf: bool) -> (RCache, X64Inst, int, int) {
+    (op, fok, priv) = (ci.op, !esc && hf, !esc && hf && ci.dst == REG[#rbp] && ci.disp < 0);
+    if !hr && is_st(op) {
+        (is_x, sz) = (
+            if op == OP[#movsd_store] || op == EXT_OP[#movaps_store] then 1 else 0,
+            if op == EXT_OP[#movaps_store] then 16 else 8,
+        );
+        rv = if op == OP[#store_zero_mem] then H_K[#ztag] else ci.src;
+        if sz == 8 && priv && rc_lookup(c0, ci.dst, ci.disp, is_x, rv) == rv { (c0, ci, 0, 1) } else {
+            c1 = rc_prune_mem(c0, ci.dst, ci.disp, sz, esc);
+            c2 = if sz == 8 && (is_x != 0 || !lmo_is_fp(rv)) then rc_put(
+                c1,
+                ci.dst,
+                ci.disp,
+                is_x,
+                rv,
+            ) else c1;
+            sm = if is_x == 0
+                && priv
+                && op == OP[#store_mem]
+                && bitAnd(c0.nz_g, lmo_rb(ci.src)) != 0 then sb_mask(ci.disp) else 0;
+            (if sm != 0 then c2 with { nz_s = bitOr(c2.nz_s, sm) } else c2, ci, 1, 0)
+        }
+    } else if !hr && (op == OP[#load_mem] && !lmo_is_fp(ci.dst) || op == OP[#movsd_load]) {
+        is_x = if op == OP[#movsd_load] then 1 else 0;
+        hit = rc_lookup(c0, ci.src, ci.disp, is_x, ci.dst);
+        if hit == ci.dst { (c0, ci, 0, 1) } else {
+            c1 = if is_x != 0 then rc_prune_regs(c0, 0, lmo_rb(ci.dst)) else rc_prune_regs(
+                c0,
+                lmo_rb(ci.dst),
+                0,
+            );
+            c2 = if is_x != 0 || ci.dst != ci.src then rc_put(c1, ci.src, ci.disp, is_x, ci.dst) else c1;
+            sm = if is_x == 0 && fok && ci.src == REG[#rbp] then sb_mask(ci.disp) else 0;
+            c3 = if is_x == 0
+                && (sm != 0 && bitAnd(c0.nz_s, sm) != 0 || hit >= 0 && bitAnd(c0.nz_g, lmo_rb(hit)) != 0) {
+                c2 with { nz_g = bitOr(c2.nz_g, lmo_rb(ci.dst)) }
+            } else { c2 };
+            ni = if is_x != 0 { if hit >= 0 then inst_rr(OP[#movsd_rr], ci.dst, hit) else ci } else if hit
+                == H_K[#ztag] {
+                inst_ri(if ci.dst == REG[#rax] then OP[#mov_eax_imm32] else OP[#mov_ri32], ci.dst, 0)
+            } else if hit >= 0 && !lmo_is_fp(hit) { inst_rr(OP[#mov_rr], ci.dst, hit) } else { ci };
+            (c3, ni, 1, if ni.op != op then 1 else 0)
+        }
+    } else if op == OP[#call_rel32] || op == OP[#call_reg] {
+        if !fok { (rc_empty(), ci, 1, 0) } else {
+            c1 = rc_filter(
+                c0,
+                for k in 0..<c0.es.len {
+                    e = gi(c0.es, k, 0);
+                    (pk, ed) = (e mod 1024, e div 1024 - 32768);
+                    er = pk mod 32 - 2;
+                    is_ce = er == H_K[#ztag] || er == REG[#rbx] || er >= REG[#r12] && er <= REG[#r15];
+                    if pk div 32 == REG[#rbp] * 2 && ed < 0 && is_ce then 1 else 0
+                },
+            );
+            (c1 with { nz_g = bitAnd(c1.nz_g, H_K[#callee]) }, ci, 1, 0)
+        }
+    } else {
+        (_, wg, _, wx, _, _, dk) = mop_inst_liveness(ci, hr, fok);
+        hr_ro = op == EXT_OP[#load_rip] || op == OP[#lea_rip] || op == OP[#movsd_rip];
+        if dk == 4 || hr && !hr_ro || bitAnd(wg, bitOr(lmo_rb(REG[#rbp]), lmo_rb(REG[#rsp]))) != 0 {
+            (rc_empty(), ci, 1, 0)
+        } else { (rc_prune_regs(c0, wg, wx), ci, 1, 0) }
+    }
+}
+
+local prev_kept(kp: [int], hi: int, lo: int) -> int = loop {
+    initial k = hi;
+    initial .h = -1;
+    while k >= lo && h < 0;
+    (h', k') = (if gi(kp, k, 0) != 0 then k else -1, k - 1);
+}.h;
+
+local blk_zero_br(ins: [X64Inst], kp: [int], hr: [int], bs: int, be: int) -> (int, bool, int) {
+    last = prev_kept(kp, be - 1, bs);
+    if last <= bs || gi(hr, last, 0) != 0 || ins[last].op != OP[#jcc_rel32] { (-1, false, -1) } else {
+        cc = ins[last].cc;
+        prev = if cc == CC[#e] || cc == CC[#ne] then prev_kept(kp, last - 1, bs) else -1;
+        if prev < bs || gi(hr, prev, 0) != 0 { (-1, false, -1) } else {
+            pi = ins[prev];
+            ok = pi.op == OP[#test_rr] && pi.dst == pi.src || pi.op == OP[#cmp_ri] && pi.imm == 0;
+            if ok && !lmo_is_fp(pi.dst) then (pi.dst, cc == CC[#e], last) else (-1, false, -1)
+        }
+    }
+}
+
+local meet_edges(o0: [RCache], o1: [RCache], cfg: MachCfg, vis: [int], ps: [int], b: int) -> RCache = loop k {
+    initial .acc = rc_empty();
+    initial .has = false;
+    while k < ps.len;
+    p = gi(ps, k, -1);
+    if p >= 0 && gi(vis, p, 0) != 0 {
+        ec = if gi(cfg.s0, p, -1) == b && gi(cfg.s1, p, -1) != b then o0[p] else if gi(cfg.s1, p, -1) == b
+            && gi(cfg.s0, p, -1) != b then o1[p] else rc_inter(o0[p], o1[p]);
+        (acc', has') = if !has then (ec, true) else (rc_inter(acc, ec), true);
+    };
+}.acc;
+
+local solve_reload_cfg(cfg: MachCfg, ins: [X64Inst], kp: [int], hr: [int], esc: bool, hf: bool) -> [RCache] {
+    (nb, empties, fok) = (cfg.nb, for _ in 0..<cfg.nb { rc_empty() }, !esc && hf);
+    if nb <= 1 { empties } else {
+        (reach, preds) = x64_mach_build_preds(cfg);
+        fp = loop it {
+            initial .o0 = empties;
+            initial .o1 = empties;
+            initial .vis = fill_ints(nb, 0);
+            initial .chg = true;
+            while chg && it < H_K[#max_it];
+            st = loop b {
+                initial .a0 = o0;
+                initial .a1 = o1;
+                initial .vs = vis;
+                initial .ch = false;
+                while b < nb;
+                if gi(reach, b, 0) != 0 {
+                    c_in = if b == 0 then rc_empty() else meet_edges(a0, a1, cfg, vs, preds[b], b);
+                    (bs, be) = (gi(cfg.b_st, b, 0), gi(cfg.b_en, b, 0));
+                    c_out = loop {
+                        initial k = bs;
+                        initial .c = c_in;
+                        while k < be;
+                        if gi(kp, k, 0) != 0 {
+                            (c', _, _, _) = rc_step(c, ins[k], gi(hr, k, 0) != 0, esc, hf);
+                        };
+                        k' = k + 1;
+                    }.c;
+                    (zr, is_je, _) = blk_zero_br(ins, kp, hr, bs, be);
+                    (e0, e1) = if zr >= 0 && is_je then (rc_mark_nz(c_out, zr, fok), c_out) else if zr
+                        >= 0 then (c_out, rc_mark_nz(c_out, zr, fok)) else (c_out, c_out);
+                    if gi(vs, b, 0) == 0 || !rc_eq(e0, a0[b]) || !rc_eq(e1, a1[b]) {
+                        a0' = a0.set(b, e0) else #outOfBounds -> @sentinel a0;
+                        a1' = a1.set(b, e1) else #outOfBounds -> @sentinel a1;
+                        (vs', ch') = (si(vs, b, 1), true);
+                    };
+                };
+            };
+            (o0', o1', vis', chg') = (st.a0, st.a1, st.vs, st.ch);
+        };
+        if fp.chg then empties else for b in 0..<nb {
+            if b == 0 || gi(reach, b, 0) == 0 then rc_empty() else meet_edges(
+                fp.o0,
+                fp.o1,
+                cfg,
+                fp.vis,
+                preds[b],
+                b,
+            )
+        }
+    }
+}
+
+/// Runs convergent 64-iteration CFG stack-reload forwarding and edge-sensitive non-zero branch folding.
+lmo_cfg_reload_and_nz(cfg: MachCfg, ins: [X64Inst], kp: [int], hr: [int], esc: bool, hf: bool) -> (
+    [X64Inst],
+    [int],
+    int,
+    int,
+) {
+    in_c = solve_reload_cfg(cfg, ins, kp, hr, esc, hf);
+    res = loop b {
+        initial .co = ins;
+        initial .ck = kp;
+        initial .rel_sv = 0;
+        initial .br_sv = 0;
+        while b < cfg.nb;
+        (bs, be) = (gi(cfg.b_st, b, 0), gi(cfg.b_en, b, 0));
+        bk = loop {
+            initial k = bs;
+            initial .c = in_c[b];
+            initial .o = co;
+            initial .k0 = ck;
+            initial .rs = rel_sv;
+            while k < be;
+            if gi(k0, k, 0) != 0 {
+                (c', ni, kb, dc) = rc_step(c, o[k], gi(hr, k, 0) != 0, esc, hf);
+                (o', k0', rs') = (
+                    if dc != 0 && kb != 0 then lmo_si_x(o, k, ni) else o,
+                    if kb == 0 then si(k0, k, 0) else k0,
+                    rs + dc,
+                );
+            };
+            k' = k + 1;
+        };
+        (zr, is_je, last) = blk_zero_br(bk.o, bk.k0, hr, bs, be);
+        is_nz = zr >= 0 && last >= 0 && bitAnd(bk.c.nz_g, lmo_rb(zr)) != 0;
+        (co', ck', rel_sv', br_sv') = if is_nz && is_je {
+            (lmo_si_x(bk.o, last, inst_zero(OP[#nop])), si(bk.k0, last, 0), bk.rs, br_sv + 1)
+        } else if is_nz {
+            (lmo_si_x(bk.o, last, bk.o[last] with { op = OP[#jmp_rel32], cc = 0 }), bk.k0, bk.rs, br_sv + 1)
+        } else { (bk.o, bk.k0, bk.rs, br_sv) };
+    };
+    (res.co, res.ck, res.rel_sv, res.br_sv)
+}

@@ -1,0 +1,421 @@
+//! Beyond-Perceus zero-alias static `UNIQ=1` linear ownership optimization pass (`PortCaps = []`).
+//!
+//! Eliminates statically redundant `rc == 1`, non-null, and flat-array `meta` branches, prunes dead
+//! copy-fallback blocks, and cancels matched `dup`/`drop` pairs (including inline RC ops) across
+//! single-function and whole-workspace IR. Skips `@cryptosafe` functions verbatim and fails closed via
+//! `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_validate};
+import lower_bigint.{IR_INT_RC_GUARD};
+import stage1_driver.ir_opt_rc_coalesce.{rc_clear_ops, rc_count_uses, rc_ext_name, rc_rebuild_delete};
+import stage1_driver.ir_opt_static_uniq_fip_helpers.{SUF_BIT, suf_analyze_workspace, suf_match_guard_cond};
+
+/// Summary counters returned by [optimize_static_uniq_fip_fn] and [optimize_static_uniq_fip_workspace].
+struct StaticUniqFipStats {
+    rc_branches_elided: int,
+    guard_branches_elided: int,
+    copy_fallbacks_pruned: int,
+    dup_drop_pairs_elided: int,
+    fns_skipped_cryptosafe: int,
+}
+
+local mk_st(rcb: int, gb: int, cf: int, dd: int, sk: int) -> StaticUniqFipStats = StaticUniqFipStats(
+    rc_branches_elided: rcb,
+    guard_branches_elided: gb,
+    copy_fallbacks_pruned: cf,
+    dup_drop_pairs_elided: dd,
+    fns_skipped_cryptosafe: sk,
+);
+
+/// Returns a zeroed [StaticUniqFipStats] record.
+static_uniq_fip_stats_zero() -> StaticUniqFipStats = mk_st(0, 0, 0, 0, 0);
+
+local add_st(a: StaticUniqFipStats, b: StaticUniqFipStats) -> StaticUniqFipStats = mk_st(
+    a.rc_branches_elided + b.rc_branches_elided,
+    a.guard_branches_elided + b.guard_branches_elided,
+    a.copy_fallbacks_pruned + b.copy_fallbacks_pruned,
+    a.dup_drop_pairs_elided + b.dup_drop_pairs_elided,
+    a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+);
+
+local struct GuardFact { blk: int, vreg: int, bits: int }
+
+local gop(f: IrFunc, i: int) -> int = gi(f.ops, i, -1);
+
+local blk_term(f: IrFunc, b: int) -> int {
+    bl = gi(f.block_len, b, 0);
+    if bl <= 0 then -1 else gi(f.block_start, b, 0) + bl - 1
+}
+
+local is_ro_cancel_safe(f: IrFunc, fc: int, en: [Utf8String], i: int) -> bool {
+    op = gop(f, i);
+    if op == IR[#store_i64] || op == IR[#store_f64] || op == IR[#wipe] { false } else if op == IR[#call]
+        || op == IR[#call_word]
+        || op == IR[#tail_call] {
+        // Safety invariant: NEVER treat IR_INT_RC_GUARD or s1_int_drop as read-only!
+        if gi(f.imm, i, 0) == IR_INT_RC_GUARD { false } else {
+            nm = rc_ext_name(en, fc, gi(f.a0, i, -1));
+            nm == "s1_arr_len" || nm == "s1_box_get" || nm == "s1_box_get_rc_word"
+        }
+    } else { op != IR[#call_indirect] && op != IR[#tail_call_indirect] }
+}
+
+local match_dup_kind(f: IrFunc, fc: int, en: [Utf8String], uc: [int], i: int) -> int {
+    if gop(f, i) != IR[#call] || gi(f.a2, i, 0) != 1 || gi(uc, i, 0) != 0 { 0 } else {
+        nm = rc_ext_name(en, fc, gi(f.a0, i, -1));
+        if nm == "s1_rc_dup" then 1 else if nm == "s1_int_dup" then 2 else 0
+    }
+}
+
+local match_drop_kind(f: IrFunc, fc: int, en: [Utf8String], uc: [int], i: int) -> int {
+    if gop(f, i) != IR[#call] || gi(f.a2, i, 0) != 1 || gi(uc, i, 0) != 0 { 0 } else {
+        nm = rc_ext_name(en, fc, gi(f.a0, i, -1));
+        if nm == "s1_rc_drop" then 1 else if nm == "s1_int_drop" then 2 else 0
+    }
+}
+
+/// Cancels matched intra-block `s1_rc_dup`/`s1_rc_drop` (including inline RC ops) and
+/// `s1_int_dup`/`s1_int_drop` pairs across read-only non-aliasing windows.
+local cancel_dup_drop_fn(f: IrFunc, fc: int, en: [Utf8String]) -> (IrFunc, int) {
+    (n, uc) = (f.ops.len, rc_count_uses(f));
+    st = loop b {
+        initial .dead = fill_ints(n, 0);
+        initial .pairs = 0;
+        while b < f.num_blocks;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        be = bs + bl;
+        res = loop k {
+            initial .d = dead;
+            initial .p = pairs;
+            while k < bl;
+            i = bs + k;
+            dk = if gi(d, i, 0) == 0 then match_dup_kind(f, fc, en, uc, i) else 0;
+            if dk > 0 {
+                xv = gi(f.call_args, gi(f.a1, i, 0), -1);
+                hit = loop j {
+                    initial .found = -1;
+                    initial .ok = true;
+                    while i + 1 + j < be && found < 0 && ok;
+                    ri = i + 1 + j;
+                    if gi(d, ri, 0) == 0 {
+                        rk = match_drop_kind(f, fc, en, uc, ri);
+                        if rk == dk && gi(f.call_args, gi(f.a1, ri, 0), -1) == xv {
+                            found' = ri;
+                        } else if !is_ro_cancel_safe(f, fc, en, ri) {
+                            ok' = false;
+                        };
+                    };
+                }.found;
+                if hit >= 0 {
+                    (d', p') = (si(si(d, i, 1), hit, 1), p + 1);
+                };
+            };
+        };
+        (dead', pairs') = (res.d, res.p);
+    };
+    if st.pairs == 0 { (f, 0) } else {
+        cand = rc_rebuild_delete(f, st.dead);
+        if ir_validate(cand) is [int] then (cand, st.pairs) else (f, 0)
+    }
+}
+
+local pred_counts(f: IrFunc) -> [int] = loop b {
+    initial .pc = fill_ints(f.num_blocks, 0);
+    while b < f.num_blocks;
+    ti = blk_term(f, b);
+    op = gop(f, ti);
+    if op == IR[#jmp] {
+        t = gi(f.a0, ti, -1);
+        if t >= 0 && t < f.num_blocks {
+            pc' = si(pc, t, gi(pc, t, 0) + 1);
+        };
+    } else if op == IR[#br_if] {
+        (t1, t2) = (gi(f.a1, ti, -1), gi(f.a2, ti, -1));
+        pc1 = if t1 >= 0 && t1 < f.num_blocks then si(pc, t1, gi(pc, t1, 0) + 1) else pc;
+        pc' = if t2 >= 0 && t2 < f.num_blocks then si(pc1, t2, gi(pc1, t2, 0) + 1) else pc1;
+    };
+}.pc;
+
+local guard_bits_for(req: int) -> int = if req == SUF_BIT[#flat_nonrc] { SUF_BIT[#flat_only] } else if req
+    == SUF_BIT[#flat_any] { bitOr(SUF_BIT[#nonnull], SUF_BIT[#flat_any]) } else if req == SUF_BIT[#uniq] {
+    SUF_BIT[#uniq_only]
+} else { req };
+
+local collect_dom_guards(f: IrFunc, pc: [int], tainted: [int]) -> [GuardFact] = loop b {
+    initial .gs: [GuardFact] = [];
+    while b < f.num_blocks;
+    ti = blk_term(f, b);
+    if gop(f, ti) == IR[#br_if] {
+        (pv, req, sense) = suf_match_guard_cond(f, gi(f.a0, ti, -1));
+        if pv >= 0 && req > 0 {
+            ht = if sense == 1 then gi(f.a1, ti, -1) else gi(f.a2, ti, -1);
+            ok_u = req != SUF_BIT[#uniq] || gi(tainted, pv, 0) == 0;
+            if ht >= 0 && ht < f.num_blocks && ht != b && gi(pc, ht, 0) == 1 && ok_u {
+                gs' = gs.push(GuardFact(blk: ht, vreg: pv, bits: guard_bits_for(req)));
+            };
+        };
+    };
+}.gs;
+
+local effective_facts(dom: DomTree, gs: [GuardFact], vfacts: [int], pv: int, b: int) -> int = loop k {
+    initial .acc = gi(vfacts, pv, 0);
+    while k < gs.len;
+    g = gs[k];
+    if g.vreg == pv && ir_dom_dominates(dom, g.blk, b) {
+        acc' = bitOr(acc, g.bits);
+    };
+}.acc;
+
+local rewrite_folded_terms(f: IrFunc, fold_tgt: [int]) -> IrFunc {
+    n = f.ops.len;
+    st = loop i {
+        initial .ops = f.ops;
+        initial .a0 = f.a0;
+        initial .a1 = f.a1;
+        initial .a2 = f.a2;
+        while i < n;
+        tgt = gi(fold_tgt, i, -1);
+        if tgt >= 0 {
+            ops' = si(ops, i, IR[#jmp]);
+            a0' = si(a0, i, tgt);
+            a1' = si(a1, i, 0);
+            a2' = si(a2, i, 0);
+        };
+    };
+    f with { ops = st.ops, a0 = st.a0, a1 = st.a1, a2 = st.a2 }
+}
+
+local reachable_blocks(f: IrFunc) -> [int] {
+    nb = f.num_blocks;
+    if nb <= 0 { [] } else {
+        loop step {
+            initial .vis = si(fill_ints(nb, 0), 0, 1);
+            initial .q = [0];
+            initial .qi = 0;
+            while qi < q.len;
+            b = gi(q, qi, 0);
+            ti = blk_term(f, b);
+            op = gop(f, ti);
+            (v1, q1) = if op == IR[#jmp] {
+                t = gi(f.a0, ti, -1);
+                if t >= 0 && t < nb && gi(vis, t, 0) == 0 then (si(vis, t, 1), q.push(t)) else (vis, q)
+            } else if op == IR[#br_if] {
+                (t1, t2) = (gi(f.a1, ti, -1), gi(f.a2, ti, -1));
+                (va, qa) = if t1 >= 0 && t1 < nb && gi(vis, t1, 0) == 0 then (
+                    si(vis, t1, 1),
+                    q.push(t1),
+                ) else (vis, q);
+                if t2 >= 0 && t2 < nb && gi(va, t2, 0) == 0 then (si(va, t2, 1), qa.push(t2)) else (va, qa)
+            } else { (vis, q) };
+            (vis', q', qi') = (v1, q1, qi + 1);
+        }.vis
+    }
+}
+
+local push_mapped_inst(f: IrFunc, idx: int, vm: [int], bm: [int], acc: IrFunc) -> IrFunc {
+    (op, ty, u0, u1, u2) = (
+        gop(f, idx),
+        gi(f.types, idx, TY[#i64]),
+        gi(f.a0, idx, 0),
+        gi(f.a1, idx, 0),
+        gi(f.a2, idx, 0),
+    );
+    (im, sc) = (gi(f.imm, idx, 0), gi(f.secret, idx, 0));
+    if op == IR[#jmp] {
+        ps = acc.phi_dsts.len;
+        ph = loop k {
+            initial .pd = acc.phi_dsts;
+            initial .ps_a = acc.phi_srcs;
+            while k < u2;
+            pd' = pd.push(gi(vm, gi(f.phi_dsts, u1 + k, 0), 0));
+            ps_a' = ps_a.push(gi(vm, gi(f.phi_srcs, u1 + k, 0), 0));
+        };
+        acc with {
+            ops = acc.ops.push(op),
+            types = acc.types.push(ty),
+            a0 = acc.a0.push(gi(bm, u0, 0)),
+            a1 = acc.a1.push(ps),
+            a2 = acc.a2.push(u2),
+            imm = acc.imm.push(im),
+            secret = acc.secret.push(sc),
+            phi_dsts = ph.pd,
+            phi_srcs = ph.ps_a,
+        }
+    } else if op == IR[#br_if] {
+        acc with {
+            ops = acc.ops.push(op),
+            types = acc.types.push(ty),
+            a0 = acc.a0.push(gi(vm, u0, 0)),
+            a1 = acc.a1.push(gi(bm, u1, 0)),
+            a2 = acc.a2.push(gi(bm, u2, 0)),
+            imm = acc.imm.push(im),
+            secret = acc.secret.push(sc),
+        }
+    } else if ir_uses_call_args(op) {
+        cs = acc.call_args.len;
+        ca = loop k {
+            initial .c = acc.call_args;
+            while k < u2;
+            c' = c.push(gi(vm, gi(f.call_args, u1 + k, 0), 0));
+        }.c;
+        acc with {
+            ops = acc.ops.push(op),
+            types = acc.types.push(ty),
+            a0 = acc.a0.push(if ir_uses_a0(op) then gi(vm, u0, 0) else u0),
+            a1 = acc.a1.push(cs),
+            a2 = acc.a2.push(u2),
+            imm = acc.imm.push(im),
+            secret = acc.secret.push(sc),
+            call_args = ca,
+        }
+    } else {
+        acc with {
+            ops = acc.ops.push(op),
+            types = acc.types.push(ty),
+            a0 = acc.a0.push(if ir_uses_a0(op) then gi(vm, u0, 0) else u0),
+            a1 = acc.a1.push(if ir_uses_a1(op) then gi(vm, u1, 0) else u1),
+            a2 = acc.a2.push(if ir_uses_a2(op) then gi(vm, u2, 0) else u2),
+            imm = acc.imm.push(im),
+            secret = acc.secret.push(sc),
+        }
+    }
+}
+
+/// Prunes unreachable basic blocks (e.g. dead copy fallbacks) fail-closed via `ir_validate`.
+local prune_unreachable_blocks(f: IrFunc) -> (IrFunc, int) {
+    vis = reachable_blocks(f);
+    nb = f.num_blocks;
+    mp = loop b {
+        initial .bm = fill_ints(nb, -1);
+        initial .vm = fill_ints(f.ops.len, -1);
+        initial .nb2 = 0;
+        initial .ni = 0;
+        while b < nb;
+        if gi(vis, b, 0) != 0 {
+            (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+            vm2 = loop k {
+                initial .m = vm;
+                while k < bl;
+                m' = si(m, bs + k, ni + k);
+            }.m;
+            (bm', vm', nb2', ni') = (si(bm, b, nb2), vm2, nb2 + 1, ni + bl);
+        };
+    };
+    pruned = nb - mp.nb2;
+    if pruned <= 0 { (f, 0) } else {
+        cand0 = rc_clear_ops(f) with { num_blocks = 0, block_start = [], block_len = [] };
+        cand = loop b {
+            initial .acc = cand0;
+            while b < nb;
+            if gi(vis, b, 0) != 0 {
+                (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+                a2 = loop k {
+                    initial .a = acc;
+                    while k < bl;
+                    a' = push_mapped_inst(f, bs + k, mp.vm, mp.bm, a);
+                }.a;
+                acc' = a2 with {
+                    num_blocks = a2.num_blocks + 1,
+                    block_start = a2.block_start.push(ns),
+                    block_len = a2.block_len.push(a2.ops.len - ns),
+                };
+            };
+        }.acc;
+        if ir_validate(cand) is [int] then (cand, pruned) else (f, 0)
+    }
+}
+
+local fold_uniq_branches_fn(f: IrFunc, vfacts: [int], tainted: [int]) -> (IrFunc, int, int, int) {
+    match (ir_build_block_map(f), ir_build_dom_tree(f)) {
+        ((_vb is [int]), (dom is DomTree)) -> {
+            pc = pred_counts(f);
+            gs = collect_dom_guards(f, pc, tainted);
+            sc = loop b {
+                initial .ft = fill_ints(f.ops.len, -1);
+                initial .rc_el = 0;
+                initial .gd_el = 0;
+                while b < f.num_blocks;
+                ti = blk_term(f, b);
+                if gop(f, ti) == IR[#br_if] {
+                    (pv, req, sense) = suf_match_guard_cond(f, gi(f.a0, ti, -1));
+                    if pv >= 0 && req > 0 {
+                        kn = effective_facts(dom, gs, vfacts, pv, b);
+                        if bitAnd(kn, req) == req {
+                            tgt = if sense == 1 then gi(f.a1, ti, -1) else gi(f.a2, ti, -1);
+                            if tgt >= 0 && tgt < f.num_blocks {
+                                ft' = si(ft, ti, tgt);
+                                if req == SUF_BIT[#uniq] {
+                                    rc_el' = rc_el + 1;
+                                } else {
+                                    gd_el' = gd_el + 1;
+                                };
+                            };
+                        };
+                    };
+                };
+            };
+            if sc.rc_el + sc.gd_el == 0 { (f, 0, 0, 0) } else {
+                f1 = rewrite_folded_terms(f, sc.ft);
+                (f2, pr) = prune_unreachable_blocks(f1);
+                if ir_validate(f2) is [int] then (f2, sc.rc_el, sc.gd_el, pr) else (f, 0, 0, 0)
+            }
+        },
+        _ -> (f, 0, 0, 0),
+    }
+}
+
+/// Runs the fail-closed static `UNIQ=1` linear ownership & FIP pass on a single function [irf].
+optimize_static_uniq_fip_fn(irf: IrFunc, fn_cnt: int, ext_names: [Utf8String]) -> (
+    IrFunc,
+    StaticUniqFipStats,
+) {
+    if irf.cryptosafe { (irf, mk_st(0, 0, 0, 0, 1)) } else if irf.ops.len == 0 || irf.num_blocks <= 0 {
+        (irf, static_uniq_fip_stats_zero())
+    } else {
+        (f1, dd) = cancel_dup_drop_fn(irf, fn_cnt, ext_names);
+        (vfs, tms) = suf_analyze_workspace([f1], fn_cnt, ext_names);
+        (f2, rcb, gb, cf) = fold_uniq_branches_fn(f1, vfs[0], tms[0]);
+        (f2, mk_st(rcb, gb, cf, dd, 0))
+    }
+}
+
+/// Runs the whole-program fail-closed static `UNIQ=1` linear ownership & FIP pass across [irs].
+optimize_static_uniq_fip_workspace(irs: [IrFunc], fn_cnt: int, ext_names: [Utf8String]) -> (
+    [IrFunc],
+    StaticUniqFipStats,
+) {
+    if irs.len == 0 { (irs, static_uniq_fip_stats_zero()) } else {
+        s1 = loop i {
+            initial .out: [IrFunc] = [];
+            initial .dd = 0;
+            initial .sk = 0;
+            while i < irs.len;
+            f = irs[i];
+            if f.cryptosafe {
+                (out', sk') = (out.push(f), sk + 1);
+            } else {
+                (f1, c1) = cancel_dup_drop_fn(f, fn_cnt, ext_names);
+                (out', dd') = (out.push(f1), dd + c1);
+            };
+        };
+        (vfs, tms) = suf_analyze_workspace(s1.out, fn_cnt, ext_names);
+        s2 = loop i {
+            initial .out: [IrFunc] = [];
+            initial .st = mk_st(0, 0, 0, s1.dd, s1.sk);
+            while i < s1.out.len;
+            f = s1.out[i];
+            if f.cryptosafe || f.ops.len == 0 || f.num_blocks <= 0 {
+                out' = out.push(f);
+            } else {
+                (f2, rcb, gb, cf) = fold_uniq_branches_fn(f, vfs[i], tms[i]);
+                (out', st') = (out.push(f2), add_st(st, mk_st(rcb, gb, cf, 0, 0)));
+            };
+        };
+        (s2.out, s2.st)
+    }
+}

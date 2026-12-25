@@ -1,0 +1,343 @@
+//! Wave O28 Standalone Constant-Divisor Strength Reduction Pass (`PortCaps = []`).
+//!
+//! Eliminates hardware `idiv` instructions on constant positive divisors:
+//! - Non-negative `x div 2^k` -> `IR_SHR(x, k)` and `x mod 2^k` -> `IR_AND(x, 2^k - 1)`.
+//! - Trivial `x div 1` -> `x`, `x mod 1` -> `0`, and `0 <= x < d` -> `0` / `x`.
+//! - Non-power-of-2 constant `d >= 3` via exact 64-bit magic multiplier:
+//!   - Non-negative `0 <= x <= xmax`: `q = shr(shr(x, pre_shr) * mult, post_shr)`
+//!   - Signed `-abs_max <= x <= abs_max`: `q = sar(x * mult, post_shr) + shr(x, 63)`
+//!   - Remainder: `r = x - q * d`
+//!
+//! Skips `@cryptosafe` functions verbatim and fails closed via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY};
+import ir_dom.{DomTree, ir_build_dom_tree};
+import ir_validate.{ir_build_block_map, ir_validate};
+import lower_bigint.{IR_INT_CHECKED};
+import stage1_driver.ir_opt_bigint_elim_facts.{BI_K, FullRange, RangeState, WsSeed, const_of, ws_seed_empty};
+import stage1_driver.ir_opt_const_divmod_sr_helpers.{
+    ConstDivModStats,
+    DM_K,
+    DivModGuard,
+    collect_divmod_guards,
+    compute_magic_nonneg,
+    compute_magic_signed,
+    const_divmod_stats_zero,
+    dm_collect_reach_elig,
+    dm_pow2_shift,
+    query_divmod_range,
+    refine_ext_bitops,
+};
+import stage1_driver.ir_opt_int_range_loops.{analyze_int_ranges_ext};
+import stage1_driver.ir_opt_int_range_ws.{run_ws_kleene};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like, ir_remap_inst};
+import stage1_driver.lower_frames.{ExtPool};
+
+local struct FnPlan {
+    kinds: [int],
+    pre_s: [int],
+    mults: [int],
+    post_s: [int],
+    cnt_p2_div: int,
+    cnt_p2_mod: int,
+    cnt_m_div: int,
+    cnt_m_mod: int,
+    cnt_triv: int,
+}
+
+local push_op(a: IrFunc, op: int, u0: int, u1: int, im: int) -> IrFunc = a with {
+    ops = a.ops.push(op),
+    types = a.types.push(TY[#i64]),
+    a0 = a.a0.push(u0),
+    a1 = a.a1.push(u1),
+    a2 = a.a2.push(0),
+    imm = a.imm.push(im),
+    secret = a.secret.push(0),
+};
+
+local plan_op_len(k: int, pre: int) -> int = if k == DM_K[#kind_none] { 1 } else if k == DM_K[#kind_div_one]
+    || k == DM_K[#kind_mod_self] { 0 } else if k == DM_K[#kind_const_zero] { 1 } else if k
+    == DM_K[#kind_pow2_div]
+    || k == DM_K[#kind_pow2_mod] { 2 } else if k == DM_K[#kind_magic_udiv] {
+    if pre > 0 then 6 else 4
+} else if k == DM_K[#kind_magic_umod] { if pre > 0 then 8 else 6 } else if k == DM_K[#kind_magic_sdiv] {
+    7
+} else if k == DM_K[#kind_magic_smod] { 9 } else { 1 };
+
+local classify_one(op: int, d: int, hlo: bool, hhi: bool, lo: int, hi: int) -> (int, int, int, int) {
+    is_div = op == IR[#div];
+    if d == 1 {
+        if is_div then (DM_K[#kind_div_one], 0, 0, 0) else (DM_K[#kind_const_zero], 0, 0, 0)
+    } else if hlo && hhi && lo >= 0 && hi < d {
+        if is_div then (DM_K[#kind_const_zero], 0, 0, 0) else (DM_K[#kind_mod_self], 0, 0, 0)
+    } else {
+        pk = dm_pow2_shift(d);
+        if pk >= 1 && hlo && lo >= 0 {
+            if is_div then (DM_K[#kind_pow2_div], 0, 0, pk) else (DM_K[#kind_pow2_mod], 0, d - 1, 0)
+        } else if pk < 0 && hlo && hhi && lo >= 0 && hi >= 0 {
+            (ok, pre, m, post) = compute_magic_nonneg(d, hi);
+            if ok { (if is_div then DM_K[#kind_magic_udiv] else DM_K[#kind_magic_umod], pre, m, post) } else {
+                (DM_K[#kind_none], 0, 0, 0)
+            }
+        } else if pk < 0 && hlo && hhi && lo < 0 && hi >= lo {
+            amax = max(abs(lo), abs(hi));
+            (ok, m, post) = compute_magic_signed(d, amax);
+            if ok { (if is_div then DM_K[#kind_magic_sdiv] else DM_K[#kind_magic_smod], 0, m, post) } else {
+                (DM_K[#kind_none], 0, 0, 0)
+            }
+        } else { (DM_K[#kind_none], 0, 0, 0) }
+    }
+}
+
+local plan_fn_divmod(irf: IrFunc, fr: FullRange, dom: DomTree, vblk: [int], gs: [DivModGuard]) -> FnPlan {
+    n = irf.ops.len;
+    z = fill_ints(n, 0);
+    r = loop i {
+        initial .ks = z;
+        initial .ps = z;
+        initial .ms = z;
+        initial .shs = z;
+        initial .p2d = 0;
+        initial .p2m = 0;
+        initial .md = 0;
+        initial .mm = 0;
+        initial .tr = 0;
+        while i < n;
+        op = gi(irf.ops, i, -1);
+        im = gi(irf.imm, i, 0);
+        if (op == IR[#div] || op == IR[#mod])
+            && gi(irf.types, i, TY[#i64]) == TY[#i64]
+            && (im == 0 || im == IR_INT_CHECKED) {
+            (u0, u1) = (gi(irf.a0, i, -1), gi(irf.a1, i, -1));
+            (c1_ok, d) = const_of(irf, u1);
+            b = gi(vblk, i, -1);
+            if c1_ok && d >= 1 && b >= 0 && u0 >= 0 && u0 < n {
+                (hlo, hhi, lo, hi, nb) = query_divmod_range(irf, dom, vblk, fr, gs, b, u0);
+                if im == 0 || nb {
+                    (k, pre, m, post) = classify_one(op, d, hlo, hhi, lo, hi);
+                    if k != DM_K[#kind_none] {
+                        (ks', ps', ms', shs') = (
+                            si(ks, i, k),
+                            si(ps, i, pre),
+                            si(ms, i, m),
+                            si(shs, i, post),
+                        );
+                        if k == DM_K[#kind_pow2_div] {
+                            p2d' = p2d + 1;
+                        } else if k == DM_K[#kind_pow2_mod] {
+                            p2m' = p2m + 1;
+                        } else if k == DM_K[#kind_magic_udiv] || k == DM_K[#kind_magic_sdiv] {
+                            md' = md + 1;
+                        } else if k == DM_K[#kind_magic_umod] || k == DM_K[#kind_magic_smod] {
+                            mm' = mm + 1;
+                        } else {
+                            tr' = tr + 1;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    FnPlan(
+        kinds: r.ks,
+        pre_s: r.ps,
+        mults: r.ms,
+        post_s: r.shs,
+        cnt_p2_div: r.p2d,
+        cnt_p2_mod: r.p2m,
+        cnt_m_div: r.md,
+        cnt_m_mod: r.mm,
+        cnt_triv: r.tr,
+    )
+}
+
+local build_vmap(irf: IrFunc, pl: FnPlan) -> [int] {
+    n = irf.ops.len;
+    vm0 = loop i {
+        initial .m = fill_ints(n, -1);
+        initial .cur = 0;
+        while i < n;
+        k = gi(pl.kinds, i, 0);
+        ln = plan_op_len(k, gi(pl.pre_s, i, 0));
+        (m', cur') = if ln > 0 then (si(m, i, cur + ln - 1), cur + ln) else (m, cur);
+    }.m;
+    loop pass {
+        initial .m = vm0;
+        initial .chg = true;
+        while pass < 8 && chg;
+        st = loop i {
+            initial .mm = m;
+            initial .d = false;
+            while i < n;
+            if gi(mm, i, -1) < 0 {
+                t = gi(mm, gi(irf.a0, i, -1), -1);
+                if t >= 0 {
+                    (mm', d') = (si(mm, i, t), true);
+                };
+            };
+        };
+        (m', chg') = (st.mm, st.d);
+    }.m
+}
+
+local emit_rewritten_op(a: IrFunc, k: int, x: int, dv: int, pre: int, m: int, post: int) -> IrFunc = if k
+    == DM_K[#kind_div_one]
+    || k == DM_K[#kind_mod_self] { a } else if k == DM_K[#kind_const_zero] {
+    push_op(a, IR[#const_i64], 0, 0, 0)
+} else if k == DM_K[#kind_pow2_div] {
+    cs = a.ops.len;
+    push_op(push_op(a, IR[#const_i64], 0, 0, post), IR[#shr], x, cs, 0)
+} else if k == DM_K[#kind_pow2_mod] {
+    cm = a.ops.len;
+    push_op(push_op(a, IR[#const_i64], 0, 0, m), IR[#and], x, cm, 0)
+} else if k == DM_K[#kind_magic_udiv] || k == DM_K[#kind_magic_umod] {
+    (a1, x1) = if pre > 0 {
+        ck = a.ops.len;
+        a0 = push_op(push_op(a, IR[#const_i64], 0, 0, pre), IR[#shr], x, ck, 0);
+        (a0, ck + 1)
+    } else { (a, x) };
+    cm = a1.ops.len;
+    a2 = push_op(push_op(a1, IR[#const_i64], 0, 0, m), IR[#mul], x1, cm, 0);
+    prod = cm + 1;
+    cs = a2.ops.len;
+    a3 = push_op(push_op(a2, IR[#const_i64], 0, 0, post), IR[#shr], prod, cs, 0);
+    q = cs + 1;
+    if k == DM_K[#kind_magic_udiv] { a3 } else {
+        qd = a3.ops.len;
+        push_op(push_op(a3, IR[#mul], q, dv, 0), IR[#sub], x, qd, 0)
+    }
+} else {
+    cm = a.ops.len;
+    a1 = push_op(push_op(a, IR[#const_i64], 0, 0, m), IR[#mul], x, cm, 0);
+    prod = cm + 1;
+    cs = a1.ops.len;
+    a2 = push_op(push_op(a1, IR[#const_i64], 0, 0, post), IR[#sar], prod, cs, 0);
+    q0 = cs + 1;
+    c63 = a2.ops.len;
+    a3 = push_op(push_op(a2, IR[#const_i64], 0, 0, 63), IR[#shr], x, c63, 0);
+    sgn = c63 + 1;
+    a4 = push_op(a3, IR[#add], q0, sgn, 0);
+    q = a4.ops.len - 1;
+    if k == DM_K[#kind_magic_sdiv] { a4 } else {
+        qd = a4.ops.len;
+        push_op(push_op(a4, IR[#mul], q, dv, 0), IR[#sub], x, qd, 0)
+    }
+};
+
+local rewrite_fn_divmod(irf: IrFunc, pl: FnPlan) -> IrFunc {
+    vm = build_vmap(irf, pl);
+    cand = loop b {
+        initial .acc = ir_empty_like(irf);
+        while b < irf.num_blocks;
+        (bs, bl, ns) = (gi(irf.block_start, b, 0), gi(irf.block_len, b, 0), acc.ops.len);
+        a2 = loop k {
+            initial .a = acc;
+            while k < bl;
+            idx = bs + k;
+            kind = gi(pl.kinds, idx, 0);
+            a' = if kind == DM_K[#kind_none] {
+                ir_remap_inst(irf, idx, vm, 0, irf.num_blocks, false, a)
+            } else {
+                emit_rewritten_op(
+                    a,
+                    kind,
+                    gi(vm, gi(irf.a0, idx, 0), 0),
+                    gi(vm, gi(irf.a1, idx, 0), 0),
+                    gi(pl.pre_s, idx, 0),
+                    gi(pl.mults, idx, 0),
+                    gi(pl.post_s, idx, 0),
+                )
+            };
+        }.a;
+        acc' = a2 with {
+            num_blocks = a2.num_blocks + 1,
+            block_start = a2.block_start.push(ns),
+            block_len = a2.block_len.push(a2.ops.len - ns),
+        };
+    }.acc;
+    if ir_validate(cand) is [int] then cand else irf
+}
+
+local run_fn_seeded(irf: IrFunc, exts: ExtPool, fc: int, ps: RangeState, pnb: [int], ws: WsSeed) -> (
+    IrFunc,
+    ConstDivModStats,
+) {
+    if irf.cryptosafe { (irf, const_divmod_stats_zero() with { fns_skipped_cryptosafe = 1 }) } else {
+        bm = ir_build_block_map(irf);
+        dt = ir_build_dom_tree(irf);
+        (ok, fr0, _) = analyze_int_ranges_ext(irf, exts, fc, ps, pnb, ws);
+        if !ok || !(bm is [int]) || !(dt is DomTree) {
+            (irf, const_divmod_stats_zero() with { fns_analyzed = 1 })
+        } else {
+            fr = refine_ext_bitops(irf, exts, fc, fr0);
+            gs = collect_divmod_guards(irf, fr);
+            pl = plan_fn_divmod(irf, fr, dt, bm, gs);
+            tot = pl.cnt_p2_div + pl.cnt_p2_mod + pl.cnt_m_div + pl.cnt_m_mod + pl.cnt_triv;
+            if tot == 0 { (irf, const_divmod_stats_zero() with { fns_analyzed = 1 }) } else {
+                out = rewrite_fn_divmod(irf, pl);
+                if out.ops.len == irf.ops.len && out.ops == irf.ops {
+                    (irf, const_divmod_stats_zero() with { fns_analyzed = 1 })
+                } else {
+                    (
+                        out,
+                        ConstDivModStats(
+                            fns_analyzed: 1,
+                            fns_skipped_cryptosafe: 0,
+                            pow2_div_folded: pl.cnt_p2_div,
+                            pow2_mod_folded: pl.cnt_p2_mod,
+                            magic_div_folded: pl.cnt_m_div,
+                            magic_mod_folded: pl.cnt_m_mod,
+                            trivial_folded: pl.cnt_triv,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Runs constant-divisor strength reduction on a single [IrFunc] [irf] without interprocedural seeding.
+optimize_const_divmod_sr_fn(irf: IrFunc, exts: ExtPool, fn_count: int) -> (
+    IrFunc,
+    ConstDivModStats,
+) = run_fn_seeded(irf, exts, fn_count, RangeState(known: [], lo: [], hi: []), [], ws_seed_empty());
+
+/// Runs interprocedurally-seeded constant-divisor strength reduction across all functions in [irs].
+optimize_const_divmod_sr_workspace(irs: [IrFunc], exts: ExtPool) -> ([IrFunc], ConstDivModStats) {
+    fc = irs.len;
+    if fc == 0 { (irs, const_divmod_stats_zero()) } else {
+        (reach, elig, arr_ok) = dm_collect_reach_elig(irs, exts);
+        (pk0, plo0, phi0, pnb0, ws0, a_ok) = run_ws_kleene(irs, exts, reach, elig, arr_ok);
+        (pk, plo, phi, pnb, ws) = if !arr_ok || a_ok || ws0.ak == 0 {
+            (pk0, plo0, phi0, pnb0, if a_ok then ws0 else ws0 with { ak = 0, alo = 0, ahi = 0 })
+        } else {
+            (pk1, plo1, phi1, pnb1, ws1, _) = run_ws_kleene(irs, exts, reach, elig, false);
+            (pk1, plo1, phi1, pnb1, ws1)
+        };
+        mp = BI_K[#mp];
+        res = loop f {
+            initial .out: [IrFunc] = [];
+            initial .st = const_divmod_stats_zero();
+            while f < fc;
+            b = f * mp;
+            ps = RangeState(known: pk.slice(b, b + mp), lo: plo.slice(b, b + mp), hi: phi.slice(b, b + mp));
+            (f1, s1) = run_fn_seeded(irs[f], exts, fc, ps, pnb.slice(b, b + mp), ws);
+            (out', st') = (
+                out.push(f1),
+                ConstDivModStats(
+                    fns_analyzed: st.fns_analyzed + s1.fns_analyzed,
+                    fns_skipped_cryptosafe: st.fns_skipped_cryptosafe + s1.fns_skipped_cryptosafe,
+                    pow2_div_folded: st.pow2_div_folded + s1.pow2_div_folded,
+                    pow2_mod_folded: st.pow2_mod_folded + s1.pow2_mod_folded,
+                    magic_div_folded: st.magic_div_folded + s1.magic_div_folded,
+                    magic_mod_folded: st.magic_mod_folded + s1.magic_mod_folded,
+                    trivial_folded: st.trivial_folded + s1.trivial_folded,
+                ),
+            );
+        };
+        (res.out, res.st)
+    }
+}

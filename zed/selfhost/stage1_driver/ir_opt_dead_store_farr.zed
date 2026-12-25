@@ -1,0 +1,469 @@
+//! Wave O28 fail-closed Low-ZIR Dead Flat-Array Overwrite Elimination & Redundant Zero-Initialization Elision
+//! pass (`PortCaps = []`) for `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Performs two sound, fail-closed transformations:
+//! 1. Intra-block disjoint-index-aware flat-array DSE: eliminates overwritten `IR_STORE_I64`/`IR_STORE_F64`
+//!    stores to identical canonicalized `(root, kind, idx_v, off)` slots across provably disjoint loads and
+//!    stores, plus dead stores preceding `s1_rc_drop(arr)` on non-escaping fresh arrays without ever moving
+//!    `s1_rc_drop` or treating `IR_INT_RC_GUARD` / `s1_int_drop` as read-only.
+//! 2. Redundant zero-initialization elision: bypasses pure zero-fill counted loops over freshly zeroed
+//!    `s1_heap_alloc` buffers, bypasses write-only loops unconditionally overwritten across `0..<n` before
+//!    any read, and rewrites fresh `s1_arr_fill(n, 0)` calls to `s1_arr_alloc_uninit(n)` when available.
+//!    Skips `@cryptosafe` functions verbatim and validates every rewrite via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_validate};
+import stage1_driver.ir_opt_dead_store_farr_helpers.{
+    CountedLoopInfo,
+    FK,
+    FarrAddr,
+    FarrProv,
+    addrs_exact_same,
+    addrs_provably_disjoint,
+    all_outside_uses_dom_by,
+    analyze_counted_loop,
+    build_farr_prov,
+    has_use_after,
+    is_exact_zero_val,
+    is_farr_load,
+    is_farr_store,
+    parse_farr_addr,
+    root_escapes_before,
+};
+import stage1_driver.ir_opt_str_bytes_scan.{NatLoop, ext_sym, find_natural_loops};
+
+/// Summary counters returned by [optimize_dead_store_farr_fn] and [optimize_dead_store_farr_workspace].
+struct DeadStoreFarrStats {
+    dead_overwrites_elided: int,
+    dead_before_drop_elided: int,
+    zero_init_loops_elided: int,
+    fill_calls_elided: int,
+    fns_skipped_cryptosafe: int,
+}
+
+local mk_st(ov: int, dr: int, zl: int, fc: int, sk: int) -> DeadStoreFarrStats = DeadStoreFarrStats(
+    dead_overwrites_elided: ov,
+    dead_before_drop_elided: dr,
+    zero_init_loops_elided: zl,
+    fill_calls_elided: fc,
+    fns_skipped_cryptosafe: sk,
+);
+
+/// Returns a zeroed [DeadStoreFarrStats] record.
+dead_store_farr_stats_zero() -> DeadStoreFarrStats = mk_st(0, 0, 0, 0, 0);
+
+local add_st(a: DeadStoreFarrStats, b: DeadStoreFarrStats) -> DeadStoreFarrStats = mk_st(
+    a.dead_overwrites_elided + b.dead_overwrites_elided,
+    a.dead_before_drop_elided + b.dead_before_drop_elided,
+    a.zero_init_loops_elided + b.zero_init_loops_elided,
+    a.fill_calls_elided + b.fill_calls_elided,
+    a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+);
+
+local kill_has(ks: [FarrAddr], ad: FarrAddr) -> bool = loop k {
+    initial .hit = false;
+    while k < ks.len && !hit;
+    hit' = addrs_exact_same(ks[k], ad);
+}.hit;
+
+local filter_kill_by_load(ks: [FarrAddr], ld: FarrAddr, prov: FarrProv) -> [FarrAddr] = loop k {
+    initial .out: [FarrAddr] = [];
+    while k < ks.len;
+    out' = if addrs_provably_disjoint(ld, ks[k], prov) then out.push(ks[k]) else out;
+}.out;
+
+local int_list_has(xs: [int], v: int) -> bool = loop k {
+    initial .hit = false;
+    while k < xs.len && !hit;
+    hit' = gi(xs, k, FK[#none]) == v;
+}.hit;
+
+local filter_dead_roots_by_load(drs: [int], ld: FarrAddr, prov: FarrProv) -> [int] = loop k {
+    initial .out: [int] = [];
+    while k < drs.len;
+    r = gi(drs, k, FK[#none]);
+    owner_ld = gi(prov.data_owner, ld.root, FK[#none]);
+    disj = ld.is_ro || ld.root != r && owner_ld != r && gi(prov.alloc_kind, ld.root, 0) != FK[#alloc_none];
+    out' = if disj then out.push(r) else out;
+}.out;
+
+local is_dead_drop_target(f: IrFunc, prov: FarrProv, fn_cnt: int, exts: [Utf8String], idx: int) -> int {
+    op = gi(f.ops, idx, FK[#none]);
+    if op == IR[#call] && gi(f.a2, idx, 0) == 1 {
+        nm = ext_sym(exts, fn_cnt, gi(f.a0, idx, FK[#none]));
+        if nm == "s1_rc_drop" {
+            arg = gi(f.call_args, gi(f.a1, idx, 0), FK[#none]);
+            ak = gi(prov.alloc_kind, arg, FK[#alloc_none]);
+            if arg >= 0
+                && ak != FK[#alloc_none]
+                && !has_use_after(f, arg, idx)
+                && !root_escapes_before(f, arg, idx) { arg } else { FK[#none] }
+        } else { FK[#none] }
+    } else { FK[#none] }
+}
+
+local blk_term(f: IrFunc, b: int) -> int {
+    ln = gi(f.block_len, b, 0);
+    if ln > 0 then gi(f.block_start, b, 0) + ln - 1 else FK[#none]
+}
+
+local push_mapped(dst: [int], src: [int], vm: [int], s: int, l: int) -> [int] = loop k {
+    initial .o = dst;
+    while k < l;
+    o*.push(gi(vm, gi(src, s + k, 0), 0));
+}.o;
+
+local empty_ir(f: IrFunc) -> IrFunc {
+    z: [int] = [];
+    f1 = f with { num_blocks = 0, block_start = z, block_len = z, ops = z, types = z, a0 = z, a1 = z };
+    f1 with { a2 = z, imm = z, secret = z, call_args = z, phi_dsts = z, phi_srcs = z }
+}
+
+local emit_mapped(f: IrFunc, vm: [int], bm: [int], a: IrFunc, i: int) -> IrFunc {
+    (op, u0, u1, u2) = (gi(f.ops, i, 0), gi(f.a0, i, 0), gi(f.a1, i, 0), gi(f.a2, i, 0));
+    (ca, j, br) = (ir_uses_call_args(op), op == IR[#jmp], op == IR[#br_if]);
+    m0 = if j then gi(bm, u0, u0) else if ir_uses_a0(op) then gi(vm, u0, u0) else u0;
+    m1 = if ca then a.call_args.len else if j then a.phi_dsts.len else if br then gi(
+        bm,
+        u1,
+        u1,
+    ) else if ir_uses_a1(op) then gi(vm, u1, u1) else u1;
+    m2 = if ca || j then u2 else if br then gi(bm, u2, u2) else if ir_uses_a2(op) then gi(vm, u2, u2) else u2;
+    a1 = a with {
+        ops = a.ops.push(op),
+        types = a.types.push(gi(f.types, i, 0)),
+        a0 = a.a0.push(m0),
+        a1 = a.a1.push(m1),
+        a2 = a.a2.push(m2),
+        imm = a.imm.push(gi(f.imm, i, 0)),
+        secret = a.secret.push(gi(f.secret, i, 0)),
+    };
+    a1 with {
+        call_args = if ca then push_mapped(a1.call_args, f.call_args, vm, u1, u2) else a1.call_args,
+        phi_dsts = if j then push_mapped(a1.phi_dsts, f.phi_dsts, vm, u1, u2) else a1.phi_dsts,
+        phi_srcs = if j then push_mapped(a1.phi_srcs, f.phi_srcs, vm, u1, u2) else a1.phi_srcs,
+    }
+}
+
+/// Removes instructions marked `dead[i] == 1` and returns the compacted [IrFunc], failing closed via
+/// `ir_validate`.
+local compact_del_insts(f: IrFunc, dead: [int]) -> (IrFunc, bool) {
+    n = f.ops.len;
+    vm = loop i {
+        initial .m = fill_ints(n, FK[#none]);
+        initial cur = 0;
+        while i < n;
+        (m', cur') = if gi(dead, i, 0) == 0 then (si(m, i, cur), cur + 1) else (m, cur);
+    }.m;
+    bm = for b in 0..<f.num_blocks { b };
+    cand = loop b {
+        initial .acc = empty_ir(f);
+        while b < f.num_blocks;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        a2 = loop k {
+            initial .a = acc;
+            while k < bl;
+            a' = if gi(dead, bs + k, 0) == 0 then emit_mapped(f, vm, bm, a, bs + k) else a;
+        }.a;
+        acc' = a2 with {
+            num_blocks = a2.num_blocks + 1,
+            block_start = a2.block_start.push(ns),
+            block_len = a2.block_len.push(a2.ops.len - ns),
+        };
+    }.acc;
+    if ir_validate(cand) is [int] then (cand, true) else (f, false)
+}
+
+/// Retargets `pre -> exit_blk` for bypassed loops (`pre_to_exit[pre] >= 0`) and compacts unreachable blocks.
+local bypass_loops_and_compact(f: IrFunc, pre_to_exit: [int]) -> (IrFunc, bool) {
+    nb = f.num_blocks;
+    reach = loop step {
+        initial .vis = si(fill_ints(nb, 0), 0, 1);
+        initial .wl: [int] = [0];
+        while wl.len > 0;
+        (cur, wl0) = (wl[wl.len - 1], wl.slice(0, wl.len - 1));
+        ti = blk_term(f, cur);
+        (op, by) = (if ti >= 0 then gi(f.ops, ti, -1) else -1, gi(pre_to_exit, cur, -1));
+        (t0, t1) = if by >= 0 { (by, -1) } else if op == IR[#jmp] { (gi(f.a0, ti, -1), -1) } else if op
+            == IR[#br_if] { (gi(f.a1, ti, -1), gi(f.a2, ti, -1)) } else { (-1, -1) };
+        (v1, w1) = if t0 >= 0 && gi(vis, t0, 0) == 0 then (si(vis, t0, 1), wl0.push(t0)) else (vis, wl0);
+        (vis', wl') = if t1 >= 0 && gi(v1, t1, 0) == 0 then (si(v1, t1, 1), w1.push(t1)) else (v1, w1);
+    }.vis;
+    bm_st = loop b {
+        initial .bm = fill_ints(nb, FK[#none]);
+        initial .vm = fill_ints(f.ops.len, FK[#none]);
+        initial .nb2 = 0;
+        initial .nv2 = 0;
+        while b < nb;
+        if gi(reach, b, 0) != 0 {
+            (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+            vm2 = loop k {
+                initial .m = vm;
+                while k < bl;
+                m' = si(m, bs + k, nv2 + k);
+            }.m;
+            (bm', vm', nb2', nv2') = (si(bm, b, nb2), vm2, nb2 + 1, nv2 + bl);
+        };
+    };
+    cand = loop b {
+        initial .acc = empty_ir(f);
+        while b < nb;
+        if gi(reach, b, 0) != 0 {
+            (bs, bl, ns, by) = (
+                gi(f.block_start, b, 0),
+                gi(f.block_len, b, 0),
+                acc.ops.len,
+                gi(pre_to_exit, b, -1),
+            );
+            a2 = loop k {
+                initial .a = acc;
+                while k < bl;
+                a' = if by >= 0 && k == bl - 1 {
+                    a with {
+                        ops = a.ops.push(IR[#jmp]),
+                        types = a.types.push(TY[#i64]),
+                        a0 = a.a0.push(gi(bm_st.bm, by, 0)),
+                        a1 = a.a1.push(a.phi_dsts.len),
+                        a2 = a.a2.push(0),
+                        imm = a.imm.push(0),
+                        secret = a.secret.push(0),
+                    }
+                } else { emit_mapped(f, bm_st.vm, bm_st.bm, a, bs + k) };
+            }.a;
+            acc' = a2 with {
+                num_blocks = a2.num_blocks + 1,
+                block_start = a2.block_start.push(ns),
+                block_len = a2.block_len.push(a2.ops.len - ns),
+            };
+        };
+    }.acc;
+    if ir_validate(cand) is [int] then (cand, true) else (f, false)
+}
+
+/// Runs intra-block disjoint-index-aware flat-array overwrite & dead-before-drop store elimination.
+local run_intra_farr_dse(f: IrFunc, fn_cnt: int, exts: [Utf8String]) -> (IrFunc, int, int) {
+    n = f.ops.len;
+    prov = build_farr_prov(f, fn_cnt, exts);
+    res = loop b {
+        initial .dead = fill_ints(n, 0);
+        initial .ov = 0;
+        initial .dr = 0;
+        while b < f.num_blocks;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        sc = loop st {
+            initial .d = dead;
+            initial .oc = ov;
+            initial .dc = dr;
+            initial .ks: [FarrAddr] = [];
+            initial .drs: [int] = [];
+            while st < bl;
+            idx = bs + bl - 1 - st;
+            op = gi(f.ops, idx, FK[#none]);
+            if ir_is_call(op) || op == IR[#wipe] || gi(f.secret, idx, 0) != 0 {
+                dt = is_dead_drop_target(f, prov, fn_cnt, exts, idx);
+                (ks', drs') = ([], if dt >= 0 then [dt] else []);
+            } else if is_farr_load(op) {
+                ld = parse_farr_addr(f, gi(f.a0, idx, FK[#none]), gi(f.imm, idx, 0));
+                (ks', drs') = (filter_kill_by_load(ks, ld, prov), filter_dead_roots_by_load(drs, ld, prov));
+            } else if is_farr_store(op) {
+                ad = parse_farr_addr(f, gi(f.a0, idx, FK[#none]), gi(f.imm, idx, 0));
+                ow = gi(prov.data_owner, ad.root, FK[#none]);
+                if kill_has(ks, ad) {
+                    (d', oc') = (si(d, idx, 1), oc + 1);
+                } else if int_list_has(drs, ad.root) || ow >= 0 && int_list_has(drs, ow) {
+                    (d', dc') = (si(d, idx, 1), dc + 1);
+                } else {
+                    ks' = ks.push(ad);
+                };
+            };
+        };
+        (dead', ov', dr') = (sc.d, sc.oc, sc.dc);
+    };
+    if res.ov + res.dr == 0 { (f, 0, 0) } else {
+        (f2, ok) = compact_del_insts(f, res.dead);
+        if ok then (f2, res.ov, res.dr) else (f, 0, 0)
+    }
+}
+
+local same_limit(f: IrFunc, a: int, b: int) -> bool = a >= 0
+    && b >= 0
+    && (a == b
+        || gi(f.ops, a, FK[#none]) == IR[#const_i64]
+            && gi(f.ops, b, FK[#none]) == IR[#const_i64]
+            && gi(f.imm, a, 0) == gi(f.imm, b, 1));
+
+local straight_line_no_read_between(
+    f: IrFunc,
+    start_blk: int,
+    after_idx: int,
+    target_blk: int,
+    root: int,
+) -> bool {
+    loop step {
+        initial .cur = start_blk;
+        initial .ok = true;
+        initial .done = false;
+        while step < f.num_blocks && ok && !done;
+        (bs, bl) = (gi(f.block_start, cur, 0), gi(f.block_len, cur, 0));
+        clean = loop k {
+            initial .c = true;
+            while k < bl && c;
+            i = bs + k;
+            if cur != start_blk || i > after_idx {
+                op = gi(f.ops, i, FK[#none]);
+                if ir_is_call(op) || op == IR[#wipe] || gi(f.secret, i, 0) != 0 {
+                    c' = false;
+                } else if is_farr_load(op) {
+                    ad = parse_farr_addr(f, gi(f.a0, i, FK[#none]), gi(f.imm, i, 0));
+                    c' = ad.is_ro || ad.root != root;
+                };
+            };
+        }.c;
+        if !clean {
+            ok' = false;
+        } else if cur == target_blk {
+            done' = true;
+        } else {
+            ti = bs + bl - 1;
+            if bl > 0 && gi(f.ops, ti, FK[#none]) == IR[#jmp] {
+                cur' = gi(f.a0, ti, FK[#none]);
+            } else {
+                ok' = false;
+            };
+        };
+    }.done
+}
+
+local find_ext_sym(exts: [Utf8String], fn_cnt: int, target: Utf8String) -> int = loop k {
+    initial .sym = FK[#none];
+    while k < exts.len && sym < 0;
+    sym' = if exts[k] == target then fn_cnt + k else sym;
+}.sym;
+
+/// Rewrites fresh `s1_arr_fill(n, 0)` calls overwritten across `0..<n` before any read to
+/// `s1_arr_alloc_uninit(n)`.
+local run_fill_uninit_rewrite(
+    f: IrFunc,
+    vb: [int],
+    dom: DomTree,
+    prov: FarrProv,
+    infos: [CountedLoopInfo],
+    fn_cnt: int,
+    exts: [Utf8String],
+) -> (IrFunc, int) {
+    uninit_sym = find_ext_sym(exts, fn_cnt, "s1_arr_alloc_uninit");
+    if uninit_sym < 0 { (f, 0) } else {
+        st = loop k {
+            initial .cur = f;
+            initial .cnt = 0;
+            while k < infos.len;
+            li = infos[k];
+            if li.valid && li.uncond_iv_store {
+                ow = gi(prov.data_owner, li.store_root, FK[#none]);
+                if ow >= 0 && gi(prov.alloc_kind, ow, 0) == FK[#alloc_fill] {
+                    nm = ext_sym(exts, fn_cnt, gi(cur.a0, ow, FK[#none]));
+                    (cs, cl) = (gi(cur.a1, ow, 0), gi(cur.a2, ow, 0));
+                    ok_fill = nm == "s1_arr_fill"
+                        && cl == 2
+                        && same_limit(cur, gi(cur.call_args, cs, FK[#none]), li.limit)
+                        && is_exact_zero_val(cur, gi(cur.call_args, cs + 1, FK[#none]));
+                    ob = gi(vb, ow, FK[#none]);
+                    if ok_fill
+                        && ob >= 0
+                        && ir_dom_dominates(dom, ob, li.preheader)
+                        && straight_line_no_read_between(cur, ob, ow, li.preheader, li.store_root) {
+                        cur' = cur with { a0 = si(cur.a0, ow, uninit_sym), a2 = si(cur.a2, ow, 1) };
+                        cnt' = cnt + 1;
+                    };
+                };
+            };
+        };
+        if st.cnt > 0 && ir_validate(st.cur) is [int] then (st.cur, st.cnt) else (f, 0)
+    }
+}
+
+/// Elides redundant zero-init loops on fresh `s1_heap_alloc` buffers and loops overwritten across `0..<n`.
+local run_zero_init_loop_elision(f: IrFunc, fn_cnt: int, exts: [Utf8String]) -> (IrFunc, int, int) {
+    (dom, vb) = (ir_build_dom_tree(f), ir_build_block_map(f));
+    if !(dom is DomTree && vb is [int]) { (f, 0, 0) } else {
+        lps = find_natural_loops(f, dom);
+        if lps.len == 0 { (f, 0, 0) } else {
+            prov = build_farr_prov(f, fn_cnt, exts);
+            infos = loop k {
+                initial .xs: [CountedLoopInfo] = [];
+                while k < lps.len;
+                xs' = xs.push(analyze_counted_loop(f, vb, dom, prov, lps[k]));
+            }.xs;
+            (f1, fc) = run_fill_uninit_rewrite(f, vb, dom, prov, infos, fn_cnt, exts);
+            pl = loop k {
+                initial .by = fill_ints(f1.num_blocks, FK[#none]);
+                initial .zl = 0;
+                while k < infos.len;
+                li = infos[k];
+                if li.valid && li.only_writes_root && gi(by, li.preheader, FK[#none]) < 0 {
+                    is_zb = gi(prov.alloc_kind, li.store_root, 0) == FK[#alloc_zero_buf]
+                        && li.all_zero_stores
+                        && all_outside_uses_dom_by(f1, vb, dom, lps[k].in_loop, li.store_root, li.exit_blk);
+                    ov_hit = if is_zb { true } else {
+                        loop j {
+                            initial .h = false;
+                            while j < infos.len && !h;
+                            lj = infos[j];
+                            if j != k
+                                && lj.valid
+                                && lj.uncond_iv_store
+                                && lj.store_root == li.store_root
+                                && same_limit(f1, li.limit, lj.limit)
+                                && straight_line_no_read_between(
+                                    f1,
+                                    li.exit_blk,
+                                    FK[#none],
+                                    lj.preheader,
+                                    li.store_root,
+                                ) {
+                                h' = true;
+                            };
+                        }.h
+                    };
+                    if ov_hit {
+                        (by', zl') = (si(by, li.preheader, li.exit_blk), zl + 1);
+                    };
+                };
+            };
+            if pl.zl == 0 { (f1, 0, fc) } else {
+                (f2, ok) = bypass_loops_and_compact(f1, pl.by);
+                if ok then (f2, pl.zl, fc) else (f1, 0, fc)
+            }
+        }
+    }
+}
+
+/// Runs dead flat-array overwrite elimination and redundant zero-initialization elision on [f].
+optimize_dead_store_farr_fn(f: IrFunc, fn_cnt: int, exts: [Utf8String]) -> (IrFunc, DeadStoreFarrStats) {
+    if f.cryptosafe { (f, mk_st(0, 0, 0, 0, 1)) } else if f.ops.len == 0 || f.num_blocks == 0 {
+        (f, dead_store_farr_stats_zero())
+    } else {
+        (f1, ov, dr) = run_intra_farr_dse(f, fn_cnt, exts);
+        (f2, zl, fc) = run_zero_init_loop_elision(f1, fn_cnt, exts);
+        (f2, mk_st(ov, dr, zl, fc, 0))
+    }
+}
+
+/// Runs [optimize_dead_store_farr_fn] across all functions in [irs], aggregating [DeadStoreFarrStats].
+optimize_dead_store_farr_workspace(irs: [IrFunc], fn_cnt: int, exts: [Utf8String]) -> (
+    [IrFunc],
+    DeadStoreFarrStats,
+) {
+    st = loop i {
+        initial .out: [IrFunc] = [];
+        initial .acc = dead_store_farr_stats_zero();
+        while i < irs.len;
+        (f2, fs) = optimize_dead_store_farr_fn(irs[i], fn_cnt, exts);
+        (out', acc') = (out.push(f2), add_st(acc, fs));
+    };
+    (st.out, st.acc)
+}

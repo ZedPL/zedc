@@ -1,0 +1,498 @@
+//! Pure Low-ZIR analysis and eligibility helpers for `stage1_driver.ir_opt_closure_devirt` (`PortCaps = []`).
+//!
+//! Provides `ExtPool` closure-runtime symbol resolution, interprocedural monomorphic closure parameter
+//! propagation across closed call chains, slot-0/slot-1 non-clobber verification, box/slot matching, and
+//! closure-body inline eligibility checks.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_dom_dominates};
+import lower_bigint.{IR_RC_DUP_INLINE};
+import ir_validate.{ir_validate};
+import stage1_driver.ir_opt_field_steal_helpers.{fs_emit_raw};
+import stage1_driver.ir_opt_inline_multi.{inline_callee_param_count};
+import stage1_driver.ir_opt_mem_licm_helpers.{ir_compact};
+import stage1_driver.ir_opt_rc_coalesce.{rc_clear_ops, rc_count_uses, rc_push_inst};
+import stage1_driver.lower_frames.{ExtPool};
+
+local CD_H = {
+    #none -> -1,
+    #top -> -2,
+    #word -> 8,
+    #max_depth -> 12,
+    #max_fp_iters -> 4,
+    #max_inline_ops -> 160,
+    #max_inline_blks -> 16,
+    #max_caller_ops -> 4096,
+    #max_slots -> 16,
+};
+
+/// Resolved runtime symbol indices for closure boxes, env boxes, and Perceus RC operations.
+struct CloSyms {
+    pair_sym: int,
+    pair_rc_sym: int,
+    box_sym: int,
+    box_rc_sym: int,
+    alloc_sym: int,
+    box_get_sym: int,
+    dup_sym: int,
+    drop_sym: int,
+}
+
+/// Matched constant-layout closure-pair or env-box allocation metadata.
+struct CloBoxMeta { ok: bool, nw: int, pm: int, is_pair: bool, init_vals: [int] }
+
+local find_ext(exts: ExtPool, fn_cnt: int, name: Utf8String) -> int = match exts.by_name.get(name) {
+    #notFound -> CD_H[#none],
+    idx -> fn_cnt + idx,
+};
+
+/// Resolves all closure-related runtime extern symbol indices from [exts] relative to [fn_cnt].
+clo_resolve_syms(exts: ExtPool, fn_cnt: int) -> CloSyms = CloSyms(
+    pair_sym: find_ext(exts, fn_cnt, "s1_box_pair"),
+    pair_rc_sym: find_ext(exts, fn_cnt, "s1_box_pair_rc"),
+    box_sym: find_ext(exts, fn_cnt, "s1_box_alloc"),
+    box_rc_sym: find_ext(exts, fn_cnt, "s1_box_alloc_rc"),
+    alloc_sym: find_ext(exts, fn_cnt, "zed_s1_alloc"),
+    box_get_sym: find_ext(exts, fn_cnt, "s1_box_get"),
+    dup_sym: find_ext(exts, fn_cnt, "s1_rc_dup"),
+    drop_sym: find_ext(exts, fn_cnt, "s1_rc_drop"),
+);
+
+/// Returns `true` iff slice `arr[s .. s + l)` contains [target].
+clo_slice_has(arr: [int], s: int, l: int, target: int) -> bool = loop k {
+    initial .found = false;
+    while s >= 0 && k < l && s + k < arr.len && !found;
+    found' = gi(arr, s + k, -1) == target;
+}.found;
+
+/// Counts leading `IR[#param]` instructions in entry block `0` of [f].
+clo_raw_param_cnt(f: IrFunc) -> int = loop k {
+    initial .c = 0;
+    while k < gi(f.block_len, 0, 0) && gi(f.ops, k, CD_H[#none]) == IR[#param];
+    c' = c + 1;
+}.c;
+
+/// Returns `true` iff instruction [i] is a `s1_box_pair` or `s1_box_pair_rc` call.
+clo_is_pair_call(f: IrFunc, syms: CloSyms, i: int) -> bool = gi(f.ops, i, -1) == IR[#call]
+    && (syms.pair_sym >= 0 && gi(f.a0, i, -1) == syms.pair_sym && gi(f.a2, i, 0) == 2
+        || syms.pair_rc_sym >= 0 && gi(f.a0, i, -1) == syms.pair_rc_sym && gi(f.a2, i, 0) == 3);
+
+/// Returns `true` iff instruction [i] is a `s1_box_alloc`, `s1_box_alloc_rc`, or `zed_s1_alloc` call.
+clo_is_box_call(f: IrFunc, syms: CloSyms, i: int) -> bool = gi(f.ops, i, -1) == IR[#call]
+    && (syms.box_sym >= 0 && gi(f.a0, i, -1) == syms.box_sym && gi(f.a2, i, 0) == 2
+        || syms.box_rc_sym >= 0 && gi(f.a0, i, -1) == syms.box_rc_sym && gi(f.a2, i, 0) == 3
+        || syms.alloc_sym >= 0 && gi(f.a0, i, -1) == syms.alloc_sym && gi(f.a2, i, 0) == 1);
+
+/// Extracts `(base, slot_idx)` if instruction [i] is `IR_LOAD_I64(base, k*8)` or `s1_box_get(base, k)`.
+clo_match_slot_load(f: IrFunc, syms: CloSyms, i: int) -> (int, int) {
+    op = gi(f.ops, i, CD_H[#none]);
+    if op == IR[#load_i64] {
+        off = gi(f.imm, i, CD_H[#none]);
+        if off >= 0 && bitAnd(off, 7) == 0 then (gi(f.a0, i, -1), shr(off, 3)) else (-1, -1)
+    } else if op == IR[#call]
+        && syms.box_get_sym >= 0
+        && gi(f.a0, i, -1) == syms.box_get_sym
+        && gi(f.a2, i, 0) == 2 {
+        cs = gi(f.a1, i, 0);
+        (bx, iv) = (gi(f.call_args, cs, -1), gi(f.call_args, cs + 1, -1));
+        if iv >= 0 && gi(f.ops, iv, -1) == IR[#const_i64] && gi(f.imm, iv, -1) >= 0 {
+            (bx, gi(f.imm, iv, -1))
+        } else { (-1, -1) }
+    } else { (-1, -1) }
+}
+
+/// Matches a constant-size closure-pair or env-box allocation at [i].
+clo_match_box_alloc(f: IrFunc, syms: CloSyms, i: int) -> CloBoxMeta {
+    z: [int] = [];
+    bad = CloBoxMeta(ok: false, nw: 0, pm: 0, is_pair: false, init_vals: z);
+    if i < 0 || i >= f.ops.len || gi(f.ops, i, -1) != IR[#call] || gi(f.secret, i, 0) != 0 { bad } else {
+        (sym, cs, cl) = (gi(f.a0, i, -1), gi(f.a1, i, 0), gi(f.a2, i, 0));
+        if syms.pair_sym >= 0 && sym == syms.pair_sym && cl == 2 {
+            CloBoxMeta(
+                ok: true,
+                nw: 2,
+                pm: 0,
+                is_pair: true,
+                init_vals: [gi(f.call_args, cs, -1), gi(f.call_args, cs + 1, -1)],
+            )
+        } else if syms.pair_rc_sym >= 0 && sym == syms.pair_rc_sym && cl == 3 {
+            ev = gi(f.call_args, cs + 2, -1);
+            enc = gi(f.imm, ev, -1);
+            if ev >= 0 && gi(f.ops, ev, -1) == IR[#const_i64] && enc >= 0 && enc <= 3 {
+                CloBoxMeta(
+                    ok: true,
+                    nw: 2,
+                    pm: enc,
+                    is_pair: true,
+                    init_vals: [gi(f.call_args, cs, -1), gi(f.call_args, cs + 1, -1)],
+                )
+            } else { bad }
+        } else if clo_is_box_call(f, syms, i) {
+            a0 = gi(f.call_args, cs, -1);
+            nw = gi(f.imm, a0, 0);
+            ok_n = a0 >= 0 && gi(f.ops, a0, -1) == IR[#const_i64] && nw >= 1 && nw <= CD_H[#max_slots];
+            if !ok_n { bad } else if sym == syms.alloc_sym && cl == 1 {
+                CloBoxMeta(ok: true, nw:, pm: 0, is_pair: false, init_vals: fill_ints(nw, -1))
+            } else {
+                a1 = gi(f.call_args, cs + 1, -1);
+                pm = gi(f.imm, a1, -1);
+                ok_m = a1 >= 0 && gi(f.ops, a1, -1) == IR[#const_i64] && pm >= 0 && pm < shl(1, nw);
+                ok_rc = if sym == syms.box_rc_sym {
+                    a2 = gi(f.call_args, cs + 2, -1);
+                    a2 >= 0 && gi(f.ops, a2, -1) == IR[#const_i64] && gi(f.imm, a2, 1) == 0
+                } else { true };
+                if ok_m && ok_rc then CloBoxMeta(
+                    ok: true,
+                    nw:,
+                    pm:,
+                    is_pair: false,
+                    init_vals: fill_ints(nw, -1),
+                ) else bad
+            }
+        } else { bad }
+    }
+}
+
+/// Resolves a function-pointer vreg [v] to a workspace symbol index (`0 <= sym < fn_cnt`) or `-1`.
+clo_resolve_fnptr(f: IrFunc, v: int, fn_cnt: int, depth: int) -> int {
+    if depth > CD_H[#max_depth] || v < 0 || v >= f.ops.len { -1 } else {
+        op = gi(f.ops, v, -1);
+        if op == IR[#sym_addr_pc32] || op == IR[#sym_addr_abs64] {
+            sym = gi(f.imm, v, -1);
+            if sym >= 0 && sym < fn_cnt then sym else -1
+        } else if op == IR[#select] {
+            s1 = clo_resolve_fnptr(f, gi(f.a1, v, -1), fn_cnt, depth + 1);
+            s2 = clo_resolve_fnptr(f, gi(f.a2, v, -1), fn_cnt, depth + 1);
+            if s1 >= 0 && s1 == s2 then s1 else -1
+        } else { -1 }
+    }
+}
+
+/// Returns `true` iff [f] has no `IR_STORE_I64`/`IR_STORE_F64`/`IR_WIPE` writing `[base + off]`.
+clo_slot_never_overwritten(f: IrFunc, base: int, off: int, skip_idx: int) -> bool = loop i {
+    initial .ok = true;
+    while i < f.ops.len && ok;
+    if i != skip_idx {
+        op = gi(f.ops, i, -1);
+        if op == IR[#store_i64] || op == IR[#store_f64] {
+            if gi(f.a0, i, -1) == base {
+                so = gi(f.imm, i, 0);
+                if so > off - CD_H[#word] && so < off + CD_H[#word] {
+                    ok' = false;
+                };
+            };
+        } else if op == IR[#wipe] && gi(f.a0, i, -1) == base {
+            ok' = false;
+        };
+    };
+}.ok;
+
+/// Returns `true` iff [base] does not escape to any non-RC call or unknown store/phi.
+clo_base_non_escaping(f: IrFunc, base: int, syms: CloSyms) -> bool = loop i {
+    initial .ok = true;
+    while i < f.ops.len && ok;
+    op = gi(f.ops, i, -1);
+    (u0, u1, u2) = (gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+    mem_op = op == IR[#load_i64] || op == IR[#load_f64] || op == IR[#store_i64] || op == IR[#store_f64];
+    is_rc = op == IR[#call] && u2 == 1 && (u0 == syms.dup_sym || u0 == syms.drop_sym);
+    is_bg = op == IR[#call] && syms.box_get_sym >= 0 && u0 == syms.box_get_sym && u2 == 2;
+    bad_a0 = ir_uses_a0(op) && u0 == base && !mem_op;
+    bad_ca = ir_uses_call_args(op) && !is_rc && !is_bg && clo_slice_has(f.call_args, u1, u2, base);
+    bad_phi = op == IR[#jmp] && clo_slice_has(f.phi_srcs, u1, u2, base);
+    if bad_a0 || ir_uses_a1(op) && u1 == base || ir_uses_a2(op) && u2 == base || bad_ca || bad_phi {
+        ok' = false;
+    };
+}.ok;
+
+local is_clobber_inst(f: IrFunc, syms: CloSyms, k: int, base: int, off: int, non_esc: bool) -> bool {
+    op = gi(f.ops, k, -1);
+    if op == IR[#store_i64] || op == IR[#store_f64] {
+        so = gi(f.imm, k, 0);
+        if gi(f.a0, k, -1) == base then so > off - CD_H[#word] && so < off + CD_H[#word] else !non_esc
+    } else if op == IR[#wipe] { gi(f.a0, k, -1) == base || !non_esc } else if ir_is_call(op) {
+        im = gi(f.imm, k, 0);
+        is_ro = op == IR[#call]
+            && (im == IR_RC_DUP_INLINE
+                || syms.dup_sym >= 0 && gi(f.a0, k, -1) == syms.dup_sym && gi(f.a2, k, 0) == 1);
+        !non_esc && !is_ro
+    } else { false }
+}
+
+/// Returns `true` iff `[base + off]` stored at [def_idx] is dominating and unclobbered at [use_idx].
+clo_slot_unclobbered(
+    f: IrFunc,
+    vblk: [int],
+    dom: DomTree,
+    syms: CloSyms,
+    base: int,
+    off: int,
+    def_idx: int,
+    use_idx: int,
+) -> bool {
+    (db, ub) = (gi(vblk, def_idx, -1), gi(vblk, use_idx, -1));
+    if db < 0 || ub < 0 { false } else if db == ub {
+        if def_idx >= use_idx { false } else {
+            non_esc = clo_base_non_escaping(f, base, syms);
+            loop k {
+                initial .ok = true;
+                while def_idx + 1 + k < use_idx && ok;
+                if is_clobber_inst(f, syms, def_idx + 1 + k, base, off, non_esc) {
+                    ok' = false;
+                };
+            }.ok
+        }
+    } else if ir_dom_dominates(dom, db, ub) {
+        clo_base_non_escaping(f, base, syms) && clo_slot_never_overwritten(f, base, off, def_idx)
+    } else { false }
+}
+
+/// Computes per-vreg closure target symbol (`0 <= sym < fn_cnt`, or `-1`) for function [f].
+clo_local_box_syms(f: IrFunc, syms: CloSyms, fn_cnt: int, param_syms: [int]) -> [int] {
+    n = f.ops.len;
+    s1 = loop i {
+        initial .m = fill_ints(n, -1);
+        while i < n;
+        op = gi(f.ops, i, -1);
+        if op == IR[#param] {
+            pidx = gi(f.imm, i, -1);
+            ps = if pidx >= 0 && pidx < param_syms.len then gi(param_syms, pidx, -1) else -1;
+            if ps >= 0 && clo_slot_never_overwritten(f, i, 0, i) {
+                m' = si(m, i, ps);
+            };
+        } else if clo_is_pair_call(f, syms, i) {
+            sym = clo_resolve_fnptr(f, gi(f.call_args, gi(f.a1, i, 0), -1), fn_cnt, 0);
+            if sym >= 0 && clo_slot_never_overwritten(f, i, 0, i) {
+                m' = si(m, i, sym);
+            };
+        } else if op == IR[#store_i64] && gi(f.imm, i, 1) == 0 {
+            bx = gi(f.a0, i, -1);
+            if clo_is_box_call(f, syms, bx) && gi(m, bx, -1) < 0 {
+                sym = clo_resolve_fnptr(f, gi(f.a1, i, -1), fn_cnt, 0);
+                if sym >= 0 && clo_slot_never_overwritten(f, bx, 0, i) {
+                    m' = si(m, bx, sym);
+                };
+            };
+        };
+    }.m;
+    loop i {
+        initial .m = s1;
+        while i < n;
+        if gi(f.ops, i, -1) == IR[#select] && gi(m, i, -1) < 0 {
+            (a, b) = (gi(m, gi(f.a1, i, -1), -1), gi(m, gi(f.a2, i, -1), -1));
+            if a >= 0 && a == b {
+                m' = si(m, i, a);
+            };
+        };
+    }.m
+}
+
+local find_addr_taken(irs: [IrFunc], fn_cnt: int) -> [int] = loop u {
+    initial .at = fill_ints(fn_cnt, 0);
+    while u < irs.len;
+    f = irs[u];
+    at' = loop i {
+        initial .a = at;
+        while i < f.ops.len;
+        op = gi(f.ops, i, -1);
+        if op == IR[#sym_addr_pc32] || op == IR[#sym_addr_abs64] {
+            sym = gi(f.imm, i, -1);
+            if sym >= 0 && sym < fn_cnt {
+                a' = si(a, sym, 1);
+            };
+        };
+    }.a;
+}.at;
+
+local count_direct_callers(irs: [IrFunc], fn_cnt: int) -> [int] = loop u {
+    initial .cc = fill_ints(fn_cnt, 0);
+    while u < irs.len;
+    f = irs[u];
+    cc' = loop i {
+        initial .c = cc;
+        while i < f.ops.len;
+        op = gi(f.ops, i, -1);
+        if (op == IR[#call] || op == IR[#tail_call]) && gi(f.imm, i, 0) == 0 {
+            sym = gi(f.a0, i, -1);
+            if sym >= 0 && sym < fn_cnt {
+                c' = si(c, sym, gi(c, sym, 0) + 1);
+            };
+        };
+    }.c;
+}.cc;
+
+local join_sym(cur: int, inc: int) -> int = if cur == CD_H[#top] || inc == CD_H[#top] {
+    CD_H[#top]
+} else if cur == -1 { inc } else if cur == inc { cur } else { CD_H[#top] };
+
+/// Propagates monomorphic closure-box arguments across closed workspace call chains (fixed-point).
+clo_analyze_interproc_params(irs: [IrFunc], syms: CloSyms, fn_cnt: int) -> [[int]] {
+    (at, cc) = (find_addr_taken(irs, fn_cnt), count_direct_callers(irs, fn_cnt));
+    closed = for u in 0..<irs.len {
+        if !irs[u].cryptosafe && gi(at, u, 1) == 0 && gi(cc, u, 0) > 0 then 1 else 0
+    };
+    init_p: [[int]] = for u in 0..<irs.len {
+        fill_ints(clo_raw_param_cnt(irs[u]), if gi(closed, u, 0) == 1 then -1 else CD_H[#top])
+    };
+    loop rd {
+        initial .ps = init_p;
+        initial .chg = true;
+        while rd < CD_H[#max_fp_iters] && chg;
+        step = loop u {
+            initial .nxt = ps;
+            initial .c = false;
+            while u < irs.len;
+            f = irs[u];
+            if !f.cryptosafe {
+                lmap = clo_local_box_syms(f, syms, fn_cnt, ps[u]);
+                upd = loop i {
+                    initial .np = nxt;
+                    initial .uc = c;
+                    while i < f.ops.len;
+                    op = gi(f.ops, i, -1);
+                    if (op == IR[#call] || op == IR[#tail_call]) && gi(f.imm, i, 0) == 0 {
+                        tgt = gi(f.a0, i, -1);
+                        if tgt >= 0 && tgt < irs.len && gi(closed, tgt, 0) == 1 {
+                            (cs, cl, trow) = (gi(f.a1, i, 0), gi(f.a2, i, 0), np[tgt]);
+                            arg_r = loop k {
+                                initial .row = trow;
+                                initial .rc = uc;
+                                while k < cl && k < row.len;
+                                asym = gi(lmap, gi(f.call_args, cs + k, -1), -1);
+                                inc = if asym >= 0 then asym else CD_H[#top];
+                                old = gi(row, k, CD_H[#top]);
+                                jn = join_sym(old, inc);
+                                if jn != old {
+                                    (row', rc') = (si(row, k, jn), true);
+                                };
+                            };
+                            (np', uc') = (np.set(tgt, arg_r.row), arg_r.rc);
+                        };
+                    };
+                };
+                (nxt', c') = (upd.np, upd.uc);
+            };
+        };
+        (ps', chg') = (step.nxt, step.c);
+    }.ps
+}
+
+/// Checks whether callee [g] (at index [g_idx]) is safe and within budget to inline at `IR_CALL` [ci].
+clo_can_inline_callee(f: IrFunc, ci: int, g: IrFunc, g_idx: int, f_idx: int) -> bool {
+    if g.cryptosafe || g_idx == f_idx || g.ops.len <= 0 || g.num_blocks <= 0 { false } else if g.ops.len
+        > CD_H[#max_inline_ops]
+        || g.num_blocks > CD_H[#max_inline_blks] { false } else if f.ops.len + g.ops.len
+        > CD_H[#max_caller_ops] { false } else {
+        (pc, cs, cl) = (inline_callee_param_count(g), gi(f.a1, ci, 0), gi(f.a2, ci, 0));
+        if pc < 0 || pc != cl || cs < 0 || cs + cl > f.call_args.len { false } else {
+            args_ok = loop k {
+                initial .ok = true;
+                while k < cl && ok;
+                av = gi(f.call_args, cs + k, -1);
+                if av < 0 || av >= ci {
+                    ok' = false;
+                };
+            }.ok;
+            if !args_ok { false } else {
+                st = loop i {
+                    initial .ok = true;
+                    initial .ex = 0;
+                    while i < g.ops.len && ok;
+                    op = gi(g.ops, i, -1);
+                    is_d = op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call];
+                    bad = op == IR[#ret_word]
+                        || op == IR[#tail_call_indirect]
+                        || is_d && gi(g.a0, i, -1) == g_idx;
+                    if bad {
+                        ok' = false;
+                    } else if op == IR[#ret] || op == IR[#tail_call] {
+                        ex' = ex + 1;
+                    };
+                };
+                lo = gi(g.ops, g.ops.len - 1, -1);
+                st.ok && st.ex > 0 && (g.num_blocks > 1 || lo == IR[#ret] || lo == IR[#tail_call])
+            }
+        }
+    }
+}
+
+/// Compacts [f] applying dead/alias arrays and optionally expanding [exp_idx] into `s1_rc_drop(child)`.
+clo_compact_with_drop_expand(
+    f: IrFunc,
+    dead: [int],
+    alias: [int],
+    exp_idx: int,
+    drop_sym: int,
+    child_vals: [int],
+) -> IrFunc {
+    if exp_idx < 0 || child_vals.len == 0 { ir_compact(f, dead, alias) } else {
+        n = f.ops.len;
+        lm = loop i {
+            initial .m = fill_ints(n, -1);
+            initial .c = 0;
+            while i < n;
+            if gi(dead, i, 0) == 0 {
+                (m', c') = (si(m, i, c), c + 1);
+            } else if i == exp_idx {
+                c' = c + child_vals.len;
+            };
+        }.m;
+        vm = for i in 0..<n {
+            if gi(dead, i, 0) == 0 || gi(alias, i, -1) < 0 { gi(lm, i, -1) } else {
+                rt = loop s {
+                    initial .c = i;
+                    while s <= n && c >= 0 && gi(alias, c, -1) >= 0;
+                    c' = gi(alias, c, -1);
+                }.c;
+                if rt >= 0 && rt < n then gi(lm, rt, -1) else -1
+            }
+        };
+        loop b {
+            initial .acc = rc_clear_ops(f) with { num_blocks = 0, block_start = [], block_len = [] };
+            while b < f.num_blocks;
+            (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+            a2 = loop k {
+                initial .a = acc;
+                while k < bl;
+                idx = bs + k;
+                if gi(dead, idx, 0) == 0 {
+                    a' = rc_push_inst(f, vm, a, idx);
+                } else if idx == exp_idx {
+                    a' = loop r {
+                        initial .ca = a;
+                        while r < child_vals.len;
+                        ca0 = ca with { call_args = ca.call_args.push(gi(vm, gi(child_vals, r, 0), 0)) };
+                        (ca', _) = fs_emit_raw(ca0, IR[#call], drop_sym, ca.call_args.len, 1, 0);
+                    }.ca;
+                };
+            }.a;
+            nl = a2.ops.len - ns;
+            acc' = if nl > 0 then a2 with {
+                num_blocks = a2.num_blocks + 1,
+                block_start = a2.block_start.push(ns),
+                block_len = a2.block_len.push(nl),
+            } else a2;
+        }.acc
+    }
+}
+
+/// Removes unused pure `IR_SYM_ADDR_*` and `IR_LOAD_I64` instructions left dead after box elimination.
+clo_dce_dead_sym_addrs(f: IrFunc) -> IrFunc {
+    (n, uses) = (f.ops.len, rc_count_uses(f));
+    st = loop i {
+        initial .dd = fill_ints(n, 0);
+        initial .cnt = 0;
+        while i < n;
+        op = gi(f.ops, i, -1);
+        if gi(uses, i, 1) == 0
+            && (op == IR[#sym_addr_pc32] || op == IR[#sym_addr_abs64] || op == IR[#load_i64]) {
+            (dd', cnt') = (si(dd, i, 1), cnt + 1);
+        };
+    };
+    if st.cnt == 0 { f } else {
+        cand = ir_compact(f, st.dd, fill_ints(n, -1));
+        if ir_validate(cand) is [int] then cand else f
+    }
+}

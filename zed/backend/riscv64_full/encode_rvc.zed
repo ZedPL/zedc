@@ -1,0 +1,458 @@
+//! Pure-Zed RISC-V 64 (`riscv64_full`) 16-bit RVC compressed instruction encoder & post-encode 32->16 stream
+//! compressor (`PortCaps = []`).
+//!
+//! Implements bit-exact RV64DC 16-bit encoders (`c.addi`, `c.addi16sp`, `c.addi4spn`, `c.li`, `c.lui`,
+//! `c.mv`, `c.add`, `c.sub`, `c.and`, `c.or`, `c.xor`, `c.slli`, `c.srli`, `c.srai`, `c.ldsp`/`c.sdsp`,
+//! `c.ld`/`c.sd`, `c.fldsp`/`c.fsdsp`, `c.fld`/`c.fsd`, `c.beqz`, `c.bnez`, `c.j`, `c.jr`, `c.jalr`, `c.ret`)
+//! and a fixed-point 32->16 compressor with exact B-type/J-type displacement remapping and relocation-safe
+//! pin guards (never compressing reloc-pinned instructions or `auipc`/`jalr` call pairs).
+
+/// RV64C quadrants (`op[1:0]`), RV64I/D 7-bit opcodes, and canonical `c.ret` (`c.jr x1`).
+RVC_Q = { #q0 -> 0, #q1 -> 1, #q2 -> 2 };
+
+RV32_OPC = {
+    #load -> 0x03,
+    #loadFp -> 0x07,
+    #opImm -> 0x13,
+    #auipc -> 0x17,
+    #store -> 0x23,
+    #storeFp -> 0x27,
+    #op -> 0x33,
+    #lui -> 0x37,
+    #br -> 0x63,
+    #jalr -> 0x67,
+    #jal -> 0x6F,
+};
+
+RVC_RET = 0x8082;
+
+/// Summary statistics for a post-encode RVC compression pass.
+struct RvcCompressStats {
+    total_insts: int,
+    compressed_insts: int,
+    pinned_skipped: int,
+    orig_bytes: int,
+    out_bytes: int,
+}
+
+/// Result of `rvc_compress_stream`: mixed 16/32-bit LE bytes, `old_idx -> new_byte_off` table,
+/// per-instruction emitted widths (`2` or `4`), and summary statistics.
+struct RvcCompressResult { bytes: [int], offsets: [int], widths: [int], stats: RvcCompressStats }
+
+local ub(w: int, sh: int, m: int) -> int = bitAnd(shr(w, sh), m);
+
+local sext(u: int, b: int) -> int = if u >= shl(1, b - 1) then u - shl(1, b) else u;
+
+local ok_r(r: int) -> bool = r >= 0 && r <= 31;
+
+local ok_nz(r: int) -> bool = r >= 1 && r <= 31;
+
+local ok_c(r: int) -> bool = r >= 8 && r <= 15;
+
+local gi(xs: [int], i: int, def: int) -> int = xs[i] else #outOfBounds -> def;
+
+local enc_ci6(f3: int, rd: int, im6: int, q: int) -> int {
+    u = bitAnd(im6, 63);
+    bitOr(bitOr(shl(f3, 13), shl(ub(u, 5, 1), 12)), bitOr(bitOr(shl(rd, 7), shl(bitAnd(u, 31), 2)), q))
+}
+
+local enc_ca(f2: int, rd: int, rs2: int) -> int = if !ok_c(rd) || !ok_c(rs2) { -1 } else {
+    bitOr(bitOr(shl(0x23, 10), shl(rd - 8, 7)), bitOr(bitOr(shl(f2, 5), shl(rs2 - 8, 2)), RVC_Q[#q1]))
+};
+
+local enc_cb_sh(f2: int, rd: int, shamt: int) -> int = if !ok_c(rd) || shamt < 1 || shamt > 63 { -1 } else {
+    bitOr(
+        bitOr(bitOr(shl(4, 13), shl(ub(shamt, 5, 1), 12)), shl(f2, 10)),
+        bitOr(bitOr(shl(rd - 8, 7), shl(bitAnd(shamt, 31), 2)), RVC_Q[#q1]),
+    )
+};
+
+local enc_cl_cs(f3: int, r: int, rs1: int, uimm: int) -> int = if !ok_c(r)
+    || !ok_c(rs1)
+    || uimm < 0
+    || uimm > 248
+    || bitAnd(uimm, 7) != 0 { -1 } else {
+    bitOr(
+        bitOr(shl(f3, 13), shl(ub(uimm, 3, 7), 10)),
+        bitOr(bitOr(shl(rs1 - 8, 7), shl(ub(uimm, 6, 3), 5)), shl(r - 8, 2)),
+    )
+};
+
+local enc_sp_ld(f3: int, rd: int, uimm: int) -> int {
+    bitOr(
+        bitOr(shl(f3, 13), shl(ub(uimm, 5, 1), 12)),
+        bitOr(bitOr(shl(rd, 7), shl(ub(uimm, 3, 3), 5)), bitOr(shl(ub(uimm, 6, 7), 2), RVC_Q[#q2])),
+    )
+}
+
+local enc_sp_sd(f3: int, rs2: int, uimm: int) -> int = if !ok_r(rs2)
+    || uimm < 0
+    || uimm > 504
+    || bitAnd(uimm, 7) != 0 { -1 } else {
+    bitOr(
+        bitOr(shl(f3, 13), shl(ub(uimm, 3, 7), 10)),
+        bitOr(bitOr(shl(ub(uimm, 6, 7), 7), shl(rs2, 2)), RVC_Q[#q2]),
+    )
+};
+
+local enc_cb_br(f3: int, rs1: int, off: int) -> int = if !ok_c(rs1)
+    || off < -256
+    || off > 254
+    || bitAnd(off, 1) != 0 { -1 } else {
+    u = bitAnd(off, 511);
+    hi = bitOr(bitOr(shl(f3, 13), shl(ub(u, 8, 1), 12)), shl(ub(u, 3, 3), 10));
+    lo = bitOr(
+        bitOr(shl(rs1 - 8, 7), shl(ub(u, 6, 3), 5)),
+        bitOr(bitOr(shl(ub(u, 1, 3), 3), shl(ub(u, 5, 1), 2)), RVC_Q[#q1]),
+    );
+    bitOr(hi, lo)
+};
+
+/// Encodes `c.addi rd, nzimm` (`rd in 1..31`, `nzimm in -32..31`, `nzimm != 0`).
+enc_c_addi(rd: int, nzimm: int) -> int = if !ok_nz(rd) || nzimm < -32 || nzimm > 31 || nzimm == 0 {
+    -1
+} else { enc_ci6(0, rd, nzimm, RVC_Q[#q1]) };
+
+/// Encodes `c.addi16sp sp, nzimm` (`nzimm in -512..496`, `nzimm != 0`, `nzimm % 16 == 0`).
+enc_c_addi16sp(nzimm: int) -> int = if nzimm < -512 || nzimm > 496 || nzimm == 0 || bitAnd(nzimm, 15) != 0 {
+    -1
+} else {
+    u = bitAnd(nzimm, 1023);
+    hi = bitOr(bitOr(shl(3, 13), shl(ub(u, 9, 1), 12)), shl(2, 7));
+    lo = bitOr(
+        bitOr(shl(ub(u, 4, 1), 6), shl(ub(u, 6, 1), 5)),
+        bitOr(bitOr(shl(ub(u, 7, 3), 3), shl(ub(u, 5, 1), 2)), RVC_Q[#q1]),
+    );
+    bitOr(hi, lo)
+};
+
+/// Encodes `c.addi4spn rd', sp, nzuimm` (`rd in 8..15`, `nzuimm in 4..1020`, `nzuimm % 4 == 0`).
+enc_c_addi4spn(rd: int, nzuimm: int) -> int = if !ok_c(rd)
+    || nzuimm < 4
+    || nzuimm > 1020
+    || bitAnd(nzuimm, 3) != 0 { -1 } else {
+    u = bitAnd(nzuimm, 1023);
+    hi = bitOr(shl(ub(u, 4, 3), 11), shl(ub(u, 6, 15), 7));
+    lo = bitOr(bitOr(shl(ub(u, 2, 1), 6), shl(ub(u, 3, 1), 5)), shl(rd - 8, 2));
+    bitOr(hi, lo)
+};
+
+/// Encodes `c.li rd, imm` (`rd in 1..31`, `imm in -32..31`).
+enc_c_li(rd: int, imm: int) -> int = if !ok_nz(rd) || imm < -32 || imm > 31 { -1 } else {
+    enc_ci6(2, rd, imm, RVC_Q[#q1])
+};
+
+/// Encodes `c.lui rd, nzimm6` (`rd in 1..31 && rd != 2`, `nzimm6 in -32..31`, `nzimm6 != 0`).
+enc_c_lui(rd: int, nzimm6: int) -> int = if !ok_nz(rd)
+    || rd == 2
+    || nzimm6 < -32
+    || nzimm6 > 31
+    || nzimm6 == 0 { -1 } else { enc_ci6(3, rd, nzimm6, RVC_Q[#q1]) };
+
+/// Encodes `c.mv rd, rs2` (`rd, rs2 in 1..31`).
+enc_c_mv(rd: int, rs2: int) -> int = if !ok_nz(rd) || !ok_nz(rs2) { -1 } else {
+    bitOr(bitOr(shl(8, 12), shl(rd, 7)), bitOr(shl(rs2, 2), RVC_Q[#q2]))
+};
+
+/// Encodes `c.add rd, rs2` (`rd, rs2 in 1..31`).
+enc_c_add(rd: int, rs2: int) -> int = if !ok_nz(rd) || !ok_nz(rs2) { -1 } else {
+    bitOr(bitOr(shl(9, 12), shl(rd, 7)), bitOr(shl(rs2, 2), RVC_Q[#q2]))
+};
+
+/// Encodes `c.sub`, `c.xor`, `c.or`, `c.and` (`rd, rs2 in 8..15`).
+enc_c_sub(rd: int, rs2: int) -> int = enc_ca(0, rd, rs2);
+
+enc_c_xor(rd: int, rs2: int) -> int = enc_ca(1, rd, rs2);
+
+enc_c_or(rd: int, rs2: int) -> int = enc_ca(2, rd, rs2);
+
+enc_c_and(rd: int, rs2: int) -> int = enc_ca(3, rd, rs2);
+
+/// Encodes `c.slli rd, shamt` (`rd in 1..31`, `shamt in 1..63`).
+enc_c_slli(rd: int, shamt: int) -> int = if !ok_nz(rd) || shamt < 1 || shamt > 63 { -1 } else {
+    enc_ci6(0, rd, shamt, RVC_Q[#q2])
+};
+
+/// Encodes `c.srli rd', shamt` and `c.srai rd', shamt` (`rd in 8..15`, `shamt in 1..63`).
+enc_c_srli(rd: int, shamt: int) -> int = enc_cb_sh(0, rd, shamt);
+
+enc_c_srai(rd: int, shamt: int) -> int = enc_cb_sh(1, rd, shamt);
+
+/// Encodes `c.ldsp rd, uimm(sp)` (`rd in 1..31`, `uimm in 0..504`, `uimm % 8 == 0`).
+enc_c_ldsp(rd: int, uimm: int) -> int = if !ok_nz(rd) || uimm < 0 || uimm > 504 || bitAnd(uimm, 7) != 0 {
+    -1
+} else { enc_sp_ld(3, rd, uimm) };
+
+/// Encodes `c.sdsp rs2, uimm(sp)` (`rs2 in 0..31`, `uimm in 0..504`, `uimm % 8 == 0`).
+enc_c_sdsp(rs2: int, uimm: int) -> int = enc_sp_sd(7, rs2, uimm);
+
+/// Encodes `c.ld rd', uimm(rs1')` and `c.sd rs2', uimm(rs1')` (`regs in 8..15`, `uimm in 0..248`).
+enc_c_ld(rd: int, rs1: int, uimm: int) -> int = enc_cl_cs(3, rd, rs1, uimm);
+
+enc_c_sd(rs2: int, rs1: int, uimm: int) -> int = enc_cl_cs(7, rs2, rs1, uimm);
+
+/// Encodes `c.fldsp fd, uimm(sp)` (`fd in 0..31`, `uimm in 0..504`, `uimm % 8 == 0`).
+enc_c_fldsp(fd: int, uimm: int) -> int = if !ok_r(fd) || uimm < 0 || uimm > 504 || bitAnd(uimm, 7) != 0 {
+    -1
+} else { enc_sp_ld(1, fd, uimm) };
+
+/// Encodes `c.fsdsp fs2, uimm(sp)` (`fs2 in 0..31`, `uimm in 0..504`, `uimm % 8 == 0`).
+enc_c_fsdsp(fs2: int, uimm: int) -> int = enc_sp_sd(6, fs2, uimm);
+
+/// Encodes `c.fld fd', uimm(rs1')` and `c.fsd fs2', uimm(rs1')` (`regs in 8..15`, `uimm in 0..248`).
+enc_c_fld(fd: int, rs1: int, uimm: int) -> int = enc_cl_cs(1, fd, rs1, uimm);
+
+enc_c_fsd(fs2: int, rs1: int, uimm: int) -> int = enc_cl_cs(6, fs2, rs1, uimm);
+
+/// Encodes `c.beqz rs1', off` and `c.bnez rs1', off` (`rs1 in 8..15`, `off in -256..254`, even).
+enc_c_beqz(rs1: int, off: int) -> int = enc_cb_br(6, rs1, off);
+
+enc_c_bnez(rs1: int, off: int) -> int = enc_cb_br(7, rs1, off);
+
+/// Encodes `c.j off` (`off in -2048..2046`, even).
+enc_c_j(off: int) -> int = if off < -2048 || off > 2046 || bitAnd(off, 1) != 0 { -1 } else {
+    u = bitAnd(off, 4095);
+    hi = bitOr(bitOr(shl(5, 13), shl(ub(u, 11, 1), 12)), bitOr(shl(ub(u, 4, 1), 11), shl(ub(u, 8, 3), 9)));
+    mid = bitOr(shl(ub(u, 10, 1), 8), shl(ub(u, 6, 1), 7));
+    lo = bitOr(bitOr(shl(ub(u, 7, 1), 6), shl(ub(u, 1, 7), 3)), bitOr(shl(ub(u, 5, 1), 2), RVC_Q[#q1]));
+    bitOr(bitOr(hi, mid), lo)
+};
+
+/// Encodes `c.jr rs1`, `c.jalr rs1` (`rs1 in 1..31`), and `c.ret` (`c.jr x1 = 0x8082`).
+enc_c_jr(rs1: int) -> int = if !ok_nz(rs1) { -1 } else { bitOr(bitOr(shl(8, 12), shl(rs1, 7)), RVC_Q[#q2]) };
+
+enc_c_jalr(rs1: int) -> int = if !ok_nz(rs1) { -1 } else {
+    bitOr(bitOr(shl(9, 12), shl(rs1, 7)), RVC_Q[#q2])
+};
+
+enc_c_ret() -> int = RVC_RET;
+
+local decode_s_imm(w: int) -> int = sext(bitOr(shl(ub(w, 25, 127), 5), ub(w, 7, 31)), 12);
+
+local decode_b_imm(w: int) -> int {
+    hi = bitOr(shl(ub(w, 31, 1), 12), shl(ub(w, 7, 1), 11));
+    lo = bitOr(shl(ub(w, 25, 63), 5), shl(ub(w, 8, 15), 1));
+    sext(bitOr(hi, lo), 13)
+}
+
+local decode_j_imm(w: int) -> int {
+    hi = bitOr(shl(ub(w, 31, 1), 20), shl(ub(w, 12, 255), 12));
+    lo = bitOr(shl(ub(w, 20, 1), 11), shl(ub(w, 21, 1023), 1));
+    sext(bitOr(hi, lo), 21)
+}
+
+/// Re-encodes a 32-bit B-type branch (`0x63`) or J-type `jal` (`0x6F`) with [new_disp] (`-1` if invalid).
+reencode_rv32_ctrl(w: int, new_disp: int) -> int {
+    opc = bitAnd(w, 127);
+    if opc == RV32_OPC[#br] {
+        if new_disp < -4096 || new_disp > 4094 || bitAnd(new_disp, 1) != 0 { -1 } else {
+            u = bitAnd(new_disp, 8191);
+            keep = bitAnd(w, 0x01FFF07F);
+            hi = bitOr(shl(ub(u, 12, 1), 31), shl(ub(u, 5, 63), 25));
+            lo = bitOr(shl(ub(u, 1, 15), 8), shl(ub(u, 11, 1), 7));
+            bitOr(keep, bitOr(hi, lo))
+        }
+    } else if opc == RV32_OPC[#jal] {
+        if new_disp < -1048576 || new_disp > 1048574 || bitAnd(new_disp, 1) != 0 { -1 } else {
+            u = bitAnd(new_disp, 2097151);
+            keep = bitAnd(w, 0x00000FFF);
+            imm = bitOr(
+                bitOr(shl(ub(u, 20, 1), 19), shl(ub(u, 1, 1023), 9)),
+                bitOr(shl(ub(u, 11, 1), 8), ub(u, 12, 255)),
+            );
+            bitOr(keep, shl(imm, 12))
+        }
+    } else { -1 }
+}
+
+local compress_op_imm(rd: int, f3: int, r1: int, w: int) -> int {
+    im = sext(ub(w, 20, 4095), 12);
+    if f3 == 0 {
+        if rd == 2 && r1 == 2 { enc_c_addi16sp(im) } else if r1 == 2 && ok_c(rd) {
+            enc_c_addi4spn(rd, im)
+        } else if r1 == 0 { enc_c_li(rd, im) } else if im == 0 && rd != r1 { enc_c_mv(rd, r1) } else if rd
+            == r1 { enc_c_addi(rd, im) } else { -1 }
+    } else if f3 == 1 && ub(w, 26, 63) == 0 && rd == r1 { enc_c_slli(rd, ub(w, 20, 63)) } else if f3 == 5
+        && rd == r1 {
+        hi6 = ub(w, 26, 63);
+        sh = ub(w, 20, 63);
+        if hi6 == 0x00 { enc_c_srli(rd, sh) } else if hi6 == 0x10 { enc_c_srai(rd, sh) } else { -1 }
+    } else { -1 }
+}
+
+local compress_op_reg(rd: int, f3: int, r1: int, r2: int, f7: int) -> int = if f7 == 0x00 && f3 == 0 {
+    if r1 == 0 { enc_c_mv(rd, r2) } else if r2 == 0 { enc_c_mv(rd, r1) } else if rd == r1 {
+        enc_c_add(rd, r2)
+    } else if rd == r2 { enc_c_add(rd, r1) } else { -1 }
+} else if f7 == 0x20 && f3 == 0 && rd == r1 { enc_c_sub(rd, r2) } else if f7 == 0x00 && f3 == 4 {
+    if rd == r1 then enc_c_xor(rd, r2) else if rd == r2 then enc_c_xor(rd, r1) else -1
+} else if f7 == 0x00 && f3 == 6 {
+    if rd == r1 then enc_c_or(rd, r2) else if rd == r2 then enc_c_or(rd, r1) else -1
+} else if f7 == 0x00 && f3 == 7 {
+    if rd == r1 then enc_c_and(rd, r2) else if rd == r2 then enc_c_and(rd, r1) else -1
+} else { -1 };
+
+/// Attempts to compress a single non-branch/non-jump 32-bit RV64 instruction [w] (`-1` if ineligible).
+try_compress_rv32(w: int) -> int {
+    (opc, rd, f3, r1, r2, f7) = (
+        bitAnd(w, 127),
+        ub(w, 7, 31),
+        ub(w, 12, 7),
+        ub(w, 15, 31),
+        ub(w, 20, 31),
+        ub(w, 25, 127),
+    );
+    if opc == RV32_OPC[#opImm] { compress_op_imm(rd, f3, r1, w) } else if opc == RV32_OPC[#lui] {
+        enc_c_lui(rd, sext(ub(w, 12, 1048575), 20))
+    } else if opc == RV32_OPC[#op] { compress_op_reg(rd, f3, r1, r2, f7) } else if opc == RV32_OPC[#load]
+        && f3 == 3 {
+        im = sext(ub(w, 20, 4095), 12);
+        if r1 == 2 then enc_c_ldsp(rd, im) else enc_c_ld(rd, r1, im)
+    } else if opc == RV32_OPC[#store] && f3 == 3 {
+        im = decode_s_imm(w);
+        if r1 == 2 then enc_c_sdsp(r2, im) else enc_c_sd(r2, r1, im)
+    } else if opc == RV32_OPC[#loadFp] && f3 == 3 {
+        im = sext(ub(w, 20, 4095), 12);
+        if r1 == 2 then enc_c_fldsp(rd, im) else enc_c_fld(rd, r1, im)
+    } else if opc == RV32_OPC[#storeFp] && f3 == 3 {
+        im = decode_s_imm(w);
+        if r1 == 2 then enc_c_fsdsp(r2, im) else enc_c_fsd(r2, r1, im)
+    } else if opc == RV32_OPC[#jalr] && f3 == 0 && sext(ub(w, 20, 4095), 12) == 0 {
+        if rd == 0 && r1 == 1 { enc_c_ret() } else if rd == 0 { enc_c_jr(r1) } else if rd == 1 {
+            enc_c_jalr(r1)
+        } else { -1 }
+    } else { -1 }
+}
+
+/// Attempts to compress a 32-bit B-type branch or `jal` [w] using remapped displacement [new_disp].
+try_compress_rv32_br(w: int, new_disp: int) -> int {
+    (opc, rd, f3, r1, r2) = (bitAnd(w, 127), ub(w, 7, 31), ub(w, 12, 7), ub(w, 15, 31), ub(w, 20, 31));
+    if opc == RV32_OPC[#br] && (f3 == 0 || f3 == 1) {
+        r = if r2 == 0 then r1 else if r1 == 0 then r2 else -1;
+        if f3 == 0 then enc_c_beqz(r, new_disp) else enc_c_bnez(r, new_disp)
+    } else if opc == RV32_OPC[#jal] && rd == 0 { enc_c_j(new_disp) } else { -1 }
+}
+
+local build_pin_flags(words: [int], pinned: [int]) -> [int] {
+    n = words.len;
+    base = loop i {
+        initial .a: [int] = [];
+        while i < n;
+        auipc_jalr = i > 0
+            && bitAnd(gi(words, i - 1, 0), 127) == RV32_OPC[#auipc]
+            && bitAnd(gi(words, i, 0), 127) == RV32_OPC[#jalr];
+        a*.push(if auipc_jalr then 1 else 0);
+    }.a;
+    loop k {
+        initial .f = base;
+        while k < pinned.len;
+        idx = gi(pinned, k, -1);
+        f' = if idx >= 0 && idx < n then (f.set(idx, 1) else #outOfBounds -> f) else f;
+    }.f
+}
+
+local ctrl_target_idx(w: int, i: int, n: int) -> int {
+    opc = bitAnd(w, 127);
+    if opc == RV32_OPC[#br] {
+        d = decode_b_imm(w);
+        t = i + d div 4;
+        if bitAnd(d, 3) == 0 && t >= 0 && t <= n then t else -1
+    } else if opc == RV32_OPC[#jal] {
+        d = decode_j_imm(w);
+        t = i + d div 4;
+        if bitAnd(d, 3) == 0 && t >= 0 && t <= n then t else -1
+    } else { -1 }
+}
+
+local prefix_offs(widths: [int]) -> [int] {
+    n = widths.len;
+    st = loop i {
+        initial .offs: [int] = [];
+        initial .acc = 0;
+        while i < n;
+        offs*.push(acc);
+        acc' = acc + gi(widths, i, 4);
+    };
+    st.offs.push(st.acc)
+}
+
+local emit_rvc_bytes(words: [int], flags: [int], widths: [int], offs: [int]) -> [int] {
+    n = words.len;
+    loop i {
+        initial .bs: [int] = [];
+        while i < n;
+        w = gi(words, i, 0);
+        wd = gi(widths, i, 4);
+        pin = gi(flags, i, 0) != 0;
+        tgt = ctrl_target_idx(w, i, n);
+        nd = if tgt >= 0 then gi(offs, tgt, 0) - gi(offs, i, 0) else 0;
+        if wd == 2 {
+            hw = if tgt >= 0 then try_compress_rv32_br(w, nd) else try_compress_rv32(w);
+            bs' = bs.push(bitAnd(hw, 255)).push(ub(hw, 8, 255));
+        } else {
+            fw = if !pin && tgt >= 0 {
+                rw = reencode_rv32_ctrl(w, nd);
+                if rw >= 0 then rw else w
+            } else { w };
+            bs' = bs.push(bitAnd(fw, 255)).push(ub(fw, 8, 255)).push(ub(fw, 16, 255)).push(ub(fw, 24, 255));
+        };
+    }.bs
+}
+
+/// Compresses 32-bit RV64 instruction stream [words] into mixed 16/32-bit RVC bytes, remapping internal
+/// branch/jump displacements and preserving all [pinned] indices and `auipc`/`jalr` pairs.
+rvc_compress_stream(words: [int], pinned: [int], enabled: bool) -> RvcCompressResult {
+    n = words.len;
+    flags = build_pin_flags(words, pinned);
+    init_w = loop i {
+        initial .ws: [int] = [];
+        initial .ps = 0;
+        while i < n;
+        w = gi(words, i, 0);
+        pin = gi(flags, i, 0) != 0;
+        c = if enabled && !pin then try_compress_rv32(w) else -1;
+        ws*.push(if c >= 0 then 2 else 4);
+        elig = try_compress_rv32(w) >= 0 || try_compress_rv32_br(w, 0) >= 0;
+        ps' = ps + (if enabled && pin && elig then 1 else 0);
+    };
+    fp = loop it {
+        initial .ws = init_w.ws;
+        initial .changed = enabled;
+        while changed && it < 4;
+        offs = prefix_offs(ws);
+        step = loop i {
+            initial .nw: [int] = [];
+            initial .ch = false;
+            while i < n;
+            cur = gi(ws, i, 4);
+            w = gi(words, i, 0);
+            pin = gi(flags, i, 0) != 0;
+            tgt = if cur == 4 && !pin then ctrl_target_idx(w, i, n) else -1;
+            c = if tgt >= 0 then try_compress_rv32_br(w, gi(offs, tgt, 0) - gi(offs, i, 0)) else -1;
+            nw*.push(if c >= 0 then 2 else cur);
+            ch' = ch || c >= 0;
+        };
+        ws' = step.nw;
+        changed' = step.ch;
+    };
+    offs = prefix_offs(fp.ws);
+    bs = emit_rvc_bytes(words, flags, fp.ws, offs);
+    comp = loop i {
+        initial .cnt = 0;
+        while i < n;
+        cnt' = cnt + (if gi(fp.ws, i, 4) == 2 then 1 else 0);
+    }.cnt;
+    st = RvcCompressStats(
+        total_insts: n,
+        compressed_insts: comp,
+        pinned_skipped: init_w.ps,
+        orig_bytes: n * 4,
+        out_bytes: bs.len,
+    );
+    RvcCompressResult(bytes: bs, offsets: offs, widths: fp.ws, stats: st)
+}
+
+/// Returns code-size reduction percentage in tenths of a percent (`350` == `35.0%`).
+rvc_reduction_pct_x10(st: RvcCompressStats) -> int = if st.orig_bytes <= 0 { 0 } else {
+    (st.orig_bytes - st.out_bytes) * 1000 div st.orig_bytes
+};

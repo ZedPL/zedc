@@ -1,0 +1,479 @@
+//! x86-64 Low-ZIR spill-avoiding rematerialization pass (`zed/backend/x64_full/`).
+//!
+//! Pure module (`PortCaps = []`). Rematerializes call-crossing cheap constants (`IR_CONST_I64`,
+//! `IR_CONST_F64`), RIP-relative/symbol addresses (`IR_RODATA_ADDR`, `IR_SYM_ADDR_PC32`,
+//! `IR_SYM_ADDR_ABS64`), and loop-invariant/call-crossing `lea`-computable values (`IR_ADD`/`IR_SUB`/
+//! `IR_SHL` whose base operands are already live across the use) per call-free block segment before register
+//! allocation. Skips `@cryptosafe` functions and `#secret`-tainted ops verbatim, never touches
+//! `IR_INT_RC_GUARD` / `s1_int_drop` / `s1_rc_drop`, and fails closed via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, fits_i32, gi, si};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_validate.{ir_build_block_map, ir_validate};
+import liveness.{LiveInfo, compute_liveness};
+import lower_bigint.{BI_RELOC, is_checked_int_op};
+import x64_enc_consts.{WIDTH};
+import x64_v2_opt_helpers_ext.{cc_call_barrier_psum};
+
+/// Tunable thresholds and rematerialization kind tags for `x64_spill_remat`.
+local SR_K = {
+    #pressure_thresh -> 4,
+    #max_clones -> 4096,
+    #rk_none -> 0,
+    #rk_cheap_const -> 1,
+    #rk_addr -> 2,
+    #rk_wide_const -> 3,
+    #rk_lea_imm -> 4,
+    #rk_lea_reg -> 5,
+};
+
+/// Summary statistics produced by `x64_spill_remat_ir_stats`.
+struct SpillRematStats {
+    consts_remat: int,
+    addrs_remat: int,
+    leas_remat: int,
+    orig_pruned: int,
+    skipped_cryptosafe: int,
+}
+
+/// Returns a zero-initialized [SpillRematStats] record.
+spill_remat_stats_zero() -> SpillRematStats = SpillRematStats(
+    consts_remat: 0,
+    addrs_remat: 0,
+    leas_remat: 0,
+    orig_pruned: 0,
+    skipped_cryptosafe: 0,
+);
+
+local struct RematPlan {
+    rk: [int],
+    k_op: [int],
+    base0: [int],
+    base1: [int],
+    keep_orig: [int],
+    remat_uses: int,
+}
+
+local struct IrAcc {
+    ops: [int],
+    tys: [int],
+    a0: [int],
+    a1: [int],
+    a2: [int],
+    imm: [int],
+    sec: [int],
+    ca: [int],
+    pd: [int],
+    ps: [int],
+    c_cnt: int,
+    a_cnt: int,
+    l_cnt: int,
+}
+
+local acc_empty() -> IrAcc = IrAcc(
+    ops: [],
+    tys: [],
+    a0: [],
+    a1: [],
+    a2: [],
+    imm: [],
+    sec: [],
+    ca: [],
+    pd: [],
+    ps: [],
+    c_cnt: 0,
+    a_cnt: 0,
+    l_cnt: 0,
+);
+
+local acc_push(a: IrAcc, op: int, ty: int, u0: int, u1: int, u2: int, im: int, sc: int) -> (IrAcc, int) = (
+    a with {
+        ops = a.ops.push(op),
+        tys = a.tys.push(ty),
+        a0 = a.a0.push(u0),
+        a1 = a.a1.push(u1),
+        a2 = a.a2.push(u2),
+        imm = a.imm.push(im),
+        sec = a.sec.push(sc),
+    },
+    a.ops.len,
+);
+
+local is_clean_c32(fn: IrFunc, taint: [int], wiped: [int], v: int) -> bool = v >= 0
+    && v < fn.ops.len
+    && gi(fn.ops, v, -1) == IR[#const_i64]
+    && fits_i32(gi(fn.imm, v, 0))
+    && gi(taint, v, 1) == 0
+    && gi(wiped, v, 0) == 0;
+
+/// Returns `true` iff operand [slot] (`0` for `a0`, `1` for `a1`) of [i] folds an `i32` immediate in x64.
+local is_imm_fold_slot(fn: IrFunc, i: int, slot: int, imm_v: int) -> bool {
+    if !fits_i32(imm_v) { false } else {
+        (op, u2) = (gi(fn.ops, i, -1), gi(fn.a2, i, -1));
+        is_chk = gi(fn.imm, i, 0) == BI_RELOC[#ir_int_checked] && is_checked_int_op(op);
+        if !is_chk && op == IR[#cmp] {
+            sw = u2 >= 2 && u2 <= 7 || u2 >= 12 && u2 <= 15;
+            slot == 1 || slot == 0 && sw
+        } else if !is_chk && (op == IR[#add] || op == IR[#xor] || op == IR[#and]) {
+            slot == 0 || slot == 1
+        } else if !is_chk && op == IR[#sub] { slot == 1 } else if !is_chk
+            && (op == IR[#shl] || op == IR[#shr] || op == IR[#sar]) {
+            slot == 1 && imm_v >= 0 && imm_v <= WIDTH[#shift_mask_64]
+        } else { op == IR[#store_i64] && slot == 1 && imm_v == 0 }
+    }
+}
+
+/// Scans `IR_WIPE` operands and counts non-constant `i64` vregs crossing calls.
+local scan_wiped_and_pressure(fn: IrFunc, live: LiveInfo) -> ([int], int) {
+    n = fn.ops.len;
+    st = loop i {
+        initial .wp = fill_ints(n, 0);
+        initial .cg = 0;
+        while i < n;
+        op = gi(fn.ops, i, -1);
+        wp' = if op == IR[#wipe] {
+            u0 = gi(fn.a0, i, -1);
+            if u0 >= 0 && u0 < n then si(wp, u0, 1) else wp
+        } else { wp };
+        is_c = op == IR[#const_i64]
+            || op == IR[#const_f64]
+            || op == IR[#rodata_addr]
+            || op == IR[#sym_addr_pc32]
+            || op == IR[#sym_addr_abs64];
+        cg' = cg
+            + if !is_c && gi(fn.types, i, 0) == TY[#i64] && gi(live.crosses_call, i, 0) != 0 { 1 } else { 0 };
+    };
+    (st.wp, st.cg)
+}
+
+/// Classifies rematerializable call-crossing constants, addresses, and `lea` ops.
+local classify_remat_ops(fn: IrFunc, taint: [int], wiped: [int], live: LiveInfo, high_p: bool) -> (
+    [int],
+    [int],
+    [int],
+    [int],
+) {
+    n = fn.ops.len;
+    rk0 = loop i {
+        initial .rk = fill_ints(n, SR_K[#rk_none]);
+        while i < n;
+        if gi(taint, i, 1) == 0 && gi(wiped, i, 0) == 0 && gi(live.crosses_call, i, 0) != 0 {
+            (op, im) = (gi(fn.ops, i, -1), gi(fn.imm, i, 0));
+            k = if op == IR[#const_i64] && fits_i32(im) || op == IR[#const_f64] && im == 0 {
+                SR_K[#rk_cheap_const]
+            } else if op == IR[#rodata_addr] || op == IR[#sym_addr_pc32] || op == IR[#sym_addr_abs64] {
+                SR_K[#rk_addr]
+            } else if high_p && (op == IR[#const_i64] || op == IR[#const_f64]) { SR_K[#rk_wide_const] } else {
+                SR_K[#rk_none]
+            };
+            rk' = if k != SR_K[#rk_none] then si(rk, i, k) else rk;
+        };
+    }.rk;
+    if !high_p { (rk0, fill_ints(n, -1), fill_ints(n, -1), fill_ints(n, -1)) } else {
+        st = loop i {
+            initial .rk = rk0;
+            initial .ko = fill_ints(n, -1);
+            initial .b0 = fill_ints(n, -1);
+            initial .b1 = fill_ints(n, -1);
+            while i < n;
+            op = gi(fn.ops, i, -1);
+            ok = gi(rk, i, 0) == 0
+                && gi(taint, i, 1) == 0
+                && gi(wiped, i, 0) == 0
+                && gi(live.crosses_call, i, 0) != 0
+                && gi(fn.types, i, -1) == TY[#i64]
+                && gi(fn.imm, i, 0) == 0;
+            if ok && (op == IR[#add] || op == IR[#sub] || op == IR[#shl]) {
+                (u0, u1) = (gi(fn.a0, i, -1), gi(fn.a1, i, -1));
+                c0 = is_clean_c32(fn, taint, wiped, u0);
+                c1 = is_clean_c32(fn, taint, wiped, u1);
+                r0_ok = u0 >= 0 && gi(rk, u0, 1) == 0 && gi(fn.ops, u0, -1) != IR[#const_i64];
+                r1_ok = u1 >= 0 && gi(rk, u1, 1) == 0 && gi(fn.ops, u1, -1) != IR[#const_i64];
+                if op == IR[#add] && c1 && r0_ok {
+                    (rk', ko', b0') = (si(rk, i, SR_K[#rk_lea_imm]), si(ko, i, u1), si(b0, i, u0));
+                } else if op == IR[#add] && c0 && r1_ok {
+                    (rk', ko', b0') = (si(rk, i, SR_K[#rk_lea_imm]), si(ko, i, u0), si(b0, i, u1));
+                } else if op == IR[#sub] && c1 && r0_ok && fits_i32(0 - gi(fn.imm, u1, 0)) {
+                    (rk', ko', b0') = (si(rk, i, SR_K[#rk_lea_imm]), si(ko, i, u1), si(b0, i, u0));
+                } else if op == IR[#shl] && c1 && r0_ok && gi(fn.imm, u1, 0) >= 1 && gi(fn.imm, u1, 0) <= 3 {
+                    (rk', ko', b0') = (si(rk, i, SR_K[#rk_lea_imm]), si(ko, i, u1), si(b0, i, u0));
+                } else if op == IR[#add] && r0_ok && r1_ok {
+                    (rk', b0', b1') = (si(rk, i, SR_K[#rk_lea_reg]), si(b0, i, u0), si(b1, i, u1));
+                };
+            };
+        };
+        (st.rk, st.ko, st.b0, st.b1)
+    }
+}
+
+/// Returns `true` iff use of [v] at instruction [i] (in block [b]) should be rematerialized.
+local can_remat_use(
+    vblk: [int],
+    csum: [int],
+    live: LiveInfo,
+    rk: [int],
+    b0: [int],
+    b1: [int],
+    v: int,
+    i: int,
+    b: int,
+) -> bool {
+    k = if v >= 0 && v < rk.len then gi(rk, v, 0) else 0;
+    if k == 0 { false } else if gi(vblk, v, -1) == b && gi(csum, i, 0) == gi(csum, v + 1, 0) {
+        false
+    } else if k == SR_K[#rk_lea_imm] { gi(live.end_pos, gi(b0, v, -1), -1) >= i } else if k
+        == SR_K[#rk_lea_reg] {
+        gi(live.end_pos, gi(b0, v, -1), -1) >= i && gi(live.end_pos, gi(b1, v, -1), -1) >= i
+    } else { true }
+}
+
+local mark_use(
+    vblk: [int],
+    csum: [int],
+    live: LiveInfo,
+    rk: [int],
+    b0: [int],
+    b1: [int],
+    ko: [int],
+    rc: int,
+    v: int,
+    i: int,
+    b: int,
+) -> ([int], int) = if v < 0 || v >= rk.len || gi(rk, v, 0) == 0 { (ko, rc) } else if rc < SR_K[#max_clones]
+    && can_remat_use(vblk, csum, live, rk, b0, b1, v, i, b) { (ko, rc + 1) } else { (si(ko, v, 1), rc) };
+
+/// Plans which rematerializable original defs must be kept and counts rematerializable uses.
+local plan_remat(fn: IrFunc, vblk: [int], csum: [int], taint: [int], live: LiveInfo) -> RematPlan {
+    n = fn.ops.len;
+    (wiped, cross_g) = scan_wiped_and_pressure(fn, live);
+    (rk, k_op, b0, b1) = classify_remat_ops(fn, taint, wiped, live, cross_g > SR_K[#pressure_thresh]);
+    st = loop i {
+        initial .ko = fill_ints(n, 0);
+        initial .rc = 0;
+        while i < n;
+        (op, b) = (gi(fn.ops, i, -1), gi(vblk, i, 0));
+        (u0, u1, u2) = (gi(fn.a0, i, -1), gi(fn.a1, i, -1), gi(fn.a2, i, -1));
+        (k1, r1) = if ir_uses_a0(op) then mark_use(vblk, csum, live, rk, b0, b1, ko, rc, u0, i, b) else (
+            ko,
+            rc,
+        );
+        (k2, r2) = if ir_uses_a1(op) then mark_use(vblk, csum, live, rk, b0, b1, k1, r1, u1, i, b) else (
+            k1,
+            r1,
+        );
+        (k3, r3) = if ir_uses_a2(op) then mark_use(vblk, csum, live, rk, b0, b1, k2, r2, u2, i, b) else (
+            k2,
+            r2,
+        );
+        has_sl = ir_uses_call_args(op) || op == IR[#jmp];
+        arr = if op == IR[#jmp] then fn.phi_srcs else fn.call_args;
+        sl = loop m {
+            initial .kk = k3;
+            initial .rr = r3;
+            while has_sl && m < u2;
+            (kk', rr') = mark_use(vblk, csum, live, rk, b0, b1, kk, rr, gi(arr, u1 + m, -1), i, b);
+        };
+        (ko', rc') = (sl.kk, sl.rr);
+    };
+    RematPlan(rk:, k_op:, base0: b0, base1: b1, keep_orig: st.ko, remat_uses: st.rc)
+}
+
+/// Emits or retrieves a rematerialized operand for [v] at instruction [i] in block [b].
+local resolve_op(
+    fn: IrFunc,
+    pl: RematPlan,
+    vblk: [int],
+    csum: [int],
+    live: LiveInfo,
+    o2n: [int],
+    acc: IrAcc,
+    seg: Map(int, int),
+    rem_budget: int,
+    v: int,
+    i: int,
+    b: int,
+    slot: int,
+) -> (IrAcc, Map(int, int), int, int) {
+    if rem_budget <= 0 || !can_remat_use(vblk, csum, live, pl.rk, pl.base0, pl.base1, v, i, b) {
+        (acc, seg, rem_budget, gi(o2n, v, -1))
+    } else {
+        k = gi(pl.rk, v, 0);
+        im = gi(fn.imm, v, 0);
+        if k == SR_K[#rk_cheap_const]
+            && gi(fn.ops, v, -1) == IR[#const_i64]
+            && slot >= 0
+            && is_imm_fold_slot(fn, i, slot, im) {
+            (a1, id) = acc_push(acc, IR[#const_i64], TY[#i64], 0, 0, 0, im, 0);
+            (a1 with { c_cnt = a1.c_cnt + 1 }, seg, rem_budget - 1, id)
+        } else {
+            hit = seg.get(v) else #notFound -> @sentinel -1;
+            if hit >= 0 { (acc, seg, rem_budget - 1, hit) } else if k == SR_K[#rk_lea_imm] {
+                kv = gi(pl.k_op, v, -1);
+                bv = gi(o2n, gi(pl.base0, v, -1), -1);
+                (a1, kid) = acc_push(acc, IR[#const_i64], TY[#i64], 0, 0, 0, gi(fn.imm, kv, 0), 0);
+                (a2, lid) = acc_push(a1, gi(fn.ops, v, 0), TY[#i64], bv, kid, 0, 0, 0);
+                (a2 with { l_cnt = a2.l_cnt + 1 }, seg.set(v, lid), rem_budget - 1, lid)
+            } else if k == SR_K[#rk_lea_reg] {
+                bv0 = gi(o2n, gi(pl.base0, v, -1), -1);
+                bv1 = gi(o2n, gi(pl.base1, v, -1), -1);
+                (a1, lid) = acc_push(acc, IR[#add], TY[#i64], bv0, bv1, 0, 0, 0);
+                (a1 with { l_cnt = a1.l_cnt + 1 }, seg.set(v, lid), rem_budget - 1, lid)
+            } else {
+                (a1, id) = acc_push(acc, gi(fn.ops, v, 0), gi(fn.types, v, 0), 0, 0, 0, im, 0);
+                a2 = if k == SR_K[#rk_addr] { a1 with { a_cnt = a1.a_cnt + 1 } } else {
+                    a1 with { c_cnt = a1.c_cnt + 1 }
+                };
+                (a2, seg.set(v, id), rem_budget - 1, id)
+            }
+        }
+    }
+}
+
+/// Rewrites one non-pruned instruction [i] in block [b], rematerializing eligible operands.
+local rewrite_inst(
+    fn: IrFunc,
+    pl: RematPlan,
+    vblk: [int],
+    csum: [int],
+    live: LiveInfo,
+    o2n: [int],
+    acc0: IrAcc,
+    seg0: Map(int, int),
+    bud0: int,
+    i: int,
+    b: int,
+) -> (IrAcc, Map(int, int), int, int) {
+    (op, ty, im, sc) = (gi(fn.ops, i, 0), gi(fn.types, i, 0), gi(fn.imm, i, 0), gi(fn.secret, i, 0));
+    (u0, u1, u2) = (gi(fn.a0, i, 0), gi(fn.a1, i, 0), gi(fn.a2, i, 0));
+    (a1, s1, b1, r0) = if ir_uses_a0(op) {
+        resolve_op(fn, pl, vblk, csum, live, o2n, acc0, seg0, bud0, u0, i, b, 0)
+    } else { (acc0, seg0, bud0, u0) };
+    (a2, s2, b2, r1) = if ir_uses_a1(op) {
+        resolve_op(fn, pl, vblk, csum, live, o2n, a1, s1, b1, u1, i, b, 1)
+    } else { (a1, s1, b1, u1) };
+    (a3, s3, b3, r2) = if ir_uses_a2(op) {
+        resolve_op(fn, pl, vblk, csum, live, o2n, a2, s2, b2, u2, i, b, -1)
+    } else { (a2, s2, b2, u2) };
+    if op == IR[#jmp] {
+        ps0 = a3.ps.len;
+        lp = loop m {
+            initial .ac = a3;
+            initial .sg = s3;
+            initial .bd = b3;
+            while m < u2;
+            (dv, sv) = (gi(fn.phi_dsts, u1 + m, -1), gi(fn.phi_srcs, u1 + m, -1));
+            (na, ns, nb, rsv) = resolve_op(fn, pl, vblk, csum, live, o2n, ac, sg, bd, sv, i, b, -1);
+            (ac', sg', bd') = (na with { pd = na.pd.push(dv), ps = na.ps.push(rsv) }, ns, nb);
+        };
+        (af, nid) = acc_push(lp.ac, op, ty, r0, if u2 > 0 then ps0 else 0, u2, im, sc);
+        (af, lp.sg, lp.bd, nid)
+    } else if ir_uses_call_args(op) {
+        cs0 = a3.ca.len;
+        lp = loop m {
+            initial .ac = a3;
+            initial .sg = s3;
+            initial .bd = b3;
+            while m < u2;
+            av = gi(fn.call_args, u1 + m, -1);
+            (na, ns, nb, rav) = resolve_op(fn, pl, vblk, csum, live, o2n, ac, sg, bd, av, i, b, -1);
+            (ac', sg', bd') = (na with { ca = na.ca.push(rav) }, ns, nb);
+        };
+        (af, nid) = acc_push(lp.ac, op, ty, r0, if u2 > 0 then cs0 else 0, u2, im, sc);
+        (af, lp.sg, lp.bd, nid)
+    } else {
+        (af, nid) = acc_push(a3, op, ty, r0, r1, r2, im, sc);
+        (af, s3, b3, nid)
+    }
+}
+
+/// Applies [pl] across all blocks of [fn], pruning 0-use original rematerialized defs.
+local apply_remat_plan(fn: IrFunc, pl: RematPlan, vblk: [int], csum: [int], live: LiveInfo) -> (
+    IrFunc,
+    SpillRematStats,
+) {
+    n = fn.ops.len;
+    st = loop b {
+        initial .acc = acc_empty();
+        initial .o2n = fill_ints(n, -1);
+        initial .bs: [int] = [];
+        initial .bl: [int] = [];
+        initial .bud = SR_K[#max_clones];
+        initial .pruned = 0;
+        while b < fn.num_blocks;
+        (obs, obl, nbs) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0), acc.ops.len);
+        blk = loop k {
+            initial .ac = acc;
+            initial .mp = o2n;
+            initial .sg: Map(int, int) = Map();
+            initial .bd = bud;
+            initial .pr = pruned;
+            while k < obl;
+            i = obs + k;
+            if gi(pl.rk, i, 0) != 0 && gi(pl.keep_orig, i, 1) == 0 {
+                pr' = pr + 1;
+            } else {
+                (na, ns, nb, nid) = rewrite_inst(fn, pl, vblk, csum, live, mp, ac, sg, bd, i, b);
+                ns2 = if gi(csum, i + 1, 0) != gi(csum, i, 0) then Map() else ns;
+                (ac', mp', sg', bd') = (na, si(mp, i, nid), ns2, nb);
+            };
+        };
+        (acc', o2n', bud', pruned') = (blk.ac, blk.mp, blk.bd, blk.pr);
+        (bs', bl') = (bs.push(nbs), bl.push(blk.ac.ops.len - nbs));
+    };
+    pd_mapped = for d in st.acc.pd { gi(st.o2n, d, -1) };
+    cand = IrFunc(
+        cryptosafe: fn.cryptosafe,
+        host_features: fn.host_features,
+        num_blocks: fn.num_blocks,
+        block_start: st.bs,
+        block_len: st.bl,
+        ops: st.acc.ops,
+        types: st.acc.tys,
+        a0: st.acc.a0,
+        a1: st.acc.a1,
+        a2: st.acc.a2,
+        imm: st.acc.imm,
+        secret: st.acc.sec,
+        call_args: st.acc.ca,
+        phi_dsts: pd_mapped,
+        phi_srcs: st.acc.ps,
+    );
+    stats = SpillRematStats(
+        consts_remat: st.acc.c_cnt,
+        addrs_remat: st.acc.a_cnt,
+        leas_remat: st.acc.l_cnt,
+        orig_pruned: st.pruned,
+        skipped_cryptosafe: 0,
+    );
+    (cand, stats)
+}
+
+/// Runs fail-closed x64 Low-ZIR spill-avoiding rematerialization, returning `(optimized_fn, stats)`.
+x64_spill_remat_ir_stats(fn: IrFunc) -> (IrFunc, SpillRematStats) {
+    z = spill_remat_stats_zero();
+    if fn.cryptosafe { (fn, z with { skipped_cryptosafe = 1 }) } else if fn.ops.len == 0 { (fn, z) } else {
+        match ir_validate(fn) {
+            (taint is [int]) -> match ir_build_block_map(fn) {
+                #invalidIr -> (fn, z),
+                vblk -> {
+                    live = compute_liveness(fn, vblk);
+                    csum = cc_call_barrier_psum(fn);
+                    pl = plan_remat(fn, vblk, csum, taint, live);
+                    if pl.remat_uses == 0 { (fn, z) } else {
+                        (cand, stats) = apply_remat_plan(fn, pl, vblk, csum, live);
+                        if ir_validate(cand) is [int] then (cand, stats) else (fn, z)
+                    }
+                },
+            },
+            _ -> (fn, z),
+        }
+    }
+}
+
+/// Fail-closed x64 Low-ZIR spill-avoiding rematerialization pass for `pipeline_opt_stages.zed`.
+x64_spill_remat_ir(fn: IrFunc) -> IrFunc {
+    (r, _) = x64_spill_remat_ir_stats(fn);
+    r
+}

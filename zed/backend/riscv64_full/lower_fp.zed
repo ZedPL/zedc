@@ -1,0 +1,403 @@
+//! Pure-Zed RISC-V 64 (`riscv64_full`) direct 3-operand RV64D floating-point lowering (`PortCaps = []`).
+//!
+//! Lowers canonical Low-ZIR `f64` ops directly onto allocated physical FPRs (`f0..f31`) with zero
+//! scratch-register bouncing: `fadd.d`, `fsub.d`, `fmul.d`, `fdiv.d`, `fsqrt.d`, `fmadd.d` (explicit
+//! `IR[#fma]` only — strict IEEE-754 non-contraction), `feq.d`/`flt.d`/`fle.d`, `fcvt.l.d`/`fcvt.d.l`,
+//! `fmv.x.d`/`fmv.d.x`, 1-insn `+0.0` via `fmv.d.x rd, zero`, and `±imm12` `fld`/`fsd` displacement folding.
+
+PortCaps = [];
+
+import riscv64_full.lower_ops.{
+    RV_CC,
+    RV_IR,
+    RV_LOWER_FEAT,
+    RV_SCRATCH,
+    RvLowerErr,
+    RvLowerRes,
+    RvRegPlan,
+    alloc_reg,
+    enc_i,
+    enc_r,
+    enc_r4,
+    enc_s,
+    fits_imm12,
+    gi,
+    gpr_or_load,
+    has_feat,
+    lower_const_i64,
+    lower_zba_scaled_addr,
+    rv_store_gpr_spill,
+};
+
+/// Major RV64D opcodes, rounding modes, and `funct7` selectors.
+local FP_OPC = {
+    #load_fp -> 0x07,
+    #store_fp -> 0x27,
+    #madd -> 0x43,
+    #op_fp -> 0x53,
+    #op_imm -> 0x13,
+    #op -> 0x33,
+};
+
+local FP_RM = { #rtz -> 1, #dyn -> 7 };
+
+local FP_F7 = {
+    #fadd_d -> 0x01,
+    #fsub_d -> 0x05,
+    #fmul_d -> 0x09,
+    #fdiv_d -> 0x0D,
+    #fsgnj_d -> 0x11,
+    #fsqrt_d -> 0x2D,
+    #fcmp_d -> 0x51,
+    #fcvt_l_d -> 0x61,
+    #fcvt_d_l -> 0x69,
+    #fmv_x_d -> 0x71,
+    #fmv_d_x -> 0x79,
+};
+
+/// Compact instruction record for lowering a sequence of RV64D FP IR operations.
+struct RvFpIrInst { op: int, dst_v: int, u0: int, u1: int, u2: int, imm: int }
+
+/// Encodes `fadd.d fd, fs1, fs2, dyn`.
+enc_fadd_d(fd: int, fs1: int, fs2: int) -> int = enc_r(
+    FP_OPC[#op_fp],
+    fd,
+    FP_RM[#dyn],
+    fs1,
+    fs2,
+    FP_F7[#fadd_d],
+);
+
+/// Encodes `fsub.d fd, fs1, fs2, dyn`.
+enc_fsub_d(fd: int, fs1: int, fs2: int) -> int = enc_r(
+    FP_OPC[#op_fp],
+    fd,
+    FP_RM[#dyn],
+    fs1,
+    fs2,
+    FP_F7[#fsub_d],
+);
+
+/// Encodes `fmul.d fd, fs1, fs2, dyn`.
+enc_fmul_d(fd: int, fs1: int, fs2: int) -> int = enc_r(
+    FP_OPC[#op_fp],
+    fd,
+    FP_RM[#dyn],
+    fs1,
+    fs2,
+    FP_F7[#fmul_d],
+);
+
+/// Encodes `fdiv.d fd, fs1, fs2, dyn`.
+enc_fdiv_d(fd: int, fs1: int, fs2: int) -> int = enc_r(
+    FP_OPC[#op_fp],
+    fd,
+    FP_RM[#dyn],
+    fs1,
+    fs2,
+    FP_F7[#fdiv_d],
+);
+
+/// Encodes `fsqrt.d fd, fs1, dyn` (1-instruction `errno`-free IEEE-754 square root).
+enc_fsqrt_d(fd: int, fs1: int) -> int = enc_r(FP_OPC[#op_fp], fd, FP_RM[#dyn], fs1, 0, FP_F7[#fsqrt_d]);
+
+/// Encodes `fmadd.d fd, fs1, fs2, fs3, dyn` (`fd = fs1 * fs2 + fs3`, `fmt = 01` double).
+enc_fmadd_d(fd: int, fs1: int, fs2: int, fs3: int) -> int = enc_r4(
+    FP_OPC[#madd],
+    fd,
+    FP_RM[#dyn],
+    fs1,
+    fs2,
+    1,
+    fs3,
+);
+
+/// Encodes `feq.d rd, fs1, fs2`.
+enc_feq_d(rd: int, fs1: int, fs2: int) -> int = enc_r(FP_OPC[#op_fp], rd, 2, fs1, fs2, FP_F7[#fcmp_d]);
+
+/// Encodes `flt.d rd, fs1, fs2`.
+enc_flt_d(rd: int, fs1: int, fs2: int) -> int = enc_r(FP_OPC[#op_fp], rd, 1, fs1, fs2, FP_F7[#fcmp_d]);
+
+/// Encodes `fle.d rd, fs1, fs2`.
+enc_fle_d(rd: int, fs1: int, fs2: int) -> int = enc_r(FP_OPC[#op_fp], rd, 0, fs1, fs2, FP_F7[#fcmp_d]);
+
+/// Encodes `fcvt.l.d rd, fs1, rtz` (signed 64-bit integer truncation toward zero).
+enc_fcvt_l_d(rd: int, fs1: int) -> int = enc_r(FP_OPC[#op_fp], rd, FP_RM[#rtz], fs1, 2, FP_F7[#fcvt_l_d]);
+
+/// Encodes `fcvt.d.l fd, rs1, dyn` (signed 64-bit integer to `f64`).
+enc_fcvt_d_l(fd: int, rs1: int) -> int = enc_r(FP_OPC[#op_fp], fd, FP_RM[#dyn], rs1, 2, FP_F7[#fcvt_d_l]);
+
+/// Encodes `fmv.x.d rd, fs1` (raw IEEE-754 bitcast `f64 -> i64`).
+enc_fmv_x_d(rd: int, fs1: int) -> int = enc_r(FP_OPC[#op_fp], rd, 0, fs1, 0, FP_F7[#fmv_x_d]);
+
+/// Encodes `fmv.d.x fd, rs1` (raw IEEE-754 bitcast `i64 -> f64`; `rs1 = 0` yields fast `+0.0`).
+enc_fmv_d_x(fd: int, rs1: int) -> int = enc_r(FP_OPC[#op_fp], fd, 0, rs1, 0, FP_F7[#fmv_d_x]);
+
+/// Encodes `fld fd, imm12(rs1)` (64-bit FP load with signed 12-bit displacement).
+enc_fld(fd: int, rs1: int, imm12: int) -> int = enc_i(FP_OPC[#load_fp], fd, 3, rs1, imm12);
+
+/// Encodes `fsd fs2, imm12(rs1)` (64-bit FP store with signed 12-bit displacement).
+enc_fsd(rs1: int, fs2: int, imm12: int) -> int = enc_s(FP_OPC[#store_fp], 3, rs1, fs2, imm12);
+
+/// Emits FPR spill load `fld fd, off(sp)` (large-frame safe when `off >= 2048`).
+rv_load_fpr_spill(ws: [int], ra: RvRegPlan, vid: int, fd: int) -> [int] {
+    off = gi(ra.vreg_spill, vid, 0);
+    if fits_imm12(off) { ws.push(enc_fld(fd, RV_SCRATCH[#sp], off)) } else {
+        t = RV_SCRATCH[#t5];
+        w1 = lower_const_i64(ws, t, off);
+        w2 = w1.push(enc_r(FP_OPC[#op], t, 0, RV_SCRATCH[#sp], t, 0));
+        w2.push(enc_fld(fd, t, 0))
+    }
+}
+
+/// Emits FPR spill store `fsd fs, off(sp)` (large-frame safe when `off >= 2048`).
+rv_store_fpr_spill(ws: [int], ra: RvRegPlan, vid: int, fs: int) -> [int] {
+    off = gi(ra.vreg_spill, vid, 0);
+    if fits_imm12(off) { ws.push(enc_fsd(RV_SCRATCH[#sp], fs, off)) } else {
+        t = RV_SCRATCH[#t5];
+        w1 = lower_const_i64(ws, t, off);
+        w2 = w1.push(enc_r(FP_OPC[#op], t, 0, RV_SCRATCH[#sp], t, 0));
+        w2.push(enc_fsd(t, fs, 0))
+    }
+}
+
+/// Returns `(ws, phys_fpr)` using [vid]'s resident FPR directly (zero moves!), else reloading into [tmp].
+fpr_or_load(ws: [int], ra: RvRegPlan, vid: int, tmp: int) -> ([int], int) {
+    r = alloc_reg(ra, vid);
+    if r >= 0 then (ws, r) else (rv_load_fpr_spill(ws, ra, vid, tmp), tmp)
+}
+
+/// Lowers direct 3-operand RV64D binary FP op (`fadd.d`/`fsub.d`/`fmul.d`/`fdiv.d`) with ZERO scratch
+/// bouncing when operands are register-resident.
+lower_fp_binop(ws: [int], ra: RvRegPlan, feats: int, op: int, dst_v: int, u0: int, u1: int) -> RvLowerRes {
+    if !has_feat(feats, RV_LOWER_FEAT[#rv64d]) { #unsupportedFeature } else {
+        rd = alloc_reg(ra, dst_v);
+        fd = if rd >= 0 then rd else RV_SCRATCH[#ft10];
+        (w0, f0) = fpr_or_load(ws, ra, u0, RV_SCRATCH[#ft10]);
+        (w1, f1) = fpr_or_load(w0, ra, u1, RV_SCRATCH[#ft11]);
+        word = if op == RV_IR[#fadd] { enc_fadd_d(fd, f0, f1) } else if op == RV_IR[#fsub] {
+            enc_fsub_d(fd, f0, f1)
+        } else if op == RV_IR[#fmul] { enc_fmul_d(fd, f0, f1) } else if op == RV_IR[#fdiv] {
+            enc_fdiv_d(fd, f0, f1)
+        } else { -1 };
+        if word < 0 { #unsupportedOp } else {
+            w2 = w1.push(word);
+            if rd >= 0 then w2 else rv_store_fpr_spill(w2, ra, dst_v, fd)
+        }
+    }
+}
+
+/// Lowers `IR[#fsqrt]` into 1-instruction `errno`-free `fsqrt.d fd, fs1`.
+lower_fp_sqrt(ws: [int], ra: RvRegPlan, feats: int, dst_v: int, src_v: int) -> RvLowerRes {
+    if !has_feat(feats, RV_LOWER_FEAT[#rv64d]) { #unsupportedFeature } else {
+        rd = alloc_reg(ra, dst_v);
+        fd = if rd >= 0 then rd else RV_SCRATCH[#ft10];
+        (w0, f0) = fpr_or_load(ws, ra, src_v, RV_SCRATCH[#ft10]);
+        w1 = w0.push(enc_fsqrt_d(fd, f0));
+        if rd >= 0 then w1 else rv_store_fpr_spill(w1, ra, dst_v, fd)
+    }
+}
+
+/// Lowers explicit `IR[#fma]` (`u0 * u1 + u2`) into `fmadd.d fd, fs1, fs2, fs3` (strict non-contraction:
+/// NEVER invoked implicitly for separate `fmul` + `fadd`).
+lower_fp_fma(ws: [int], ra: RvRegPlan, feats: int, dst_v: int, u0: int, u1: int, u2: int) -> RvLowerRes {
+    if !has_feat(feats, RV_LOWER_FEAT[#rv64d]) { #unsupportedFeature } else {
+        rd = alloc_reg(ra, dst_v);
+        fd = if rd >= 0 then rd else RV_SCRATCH[#ft10];
+        (w0, f0) = fpr_or_load(ws, ra, u0, RV_SCRATCH[#ft10]);
+        (w1, f1) = fpr_or_load(w0, ra, u1, RV_SCRATCH[#ft11]);
+        r2 = alloc_reg(ra, u2);
+        if r2 >= 0 {
+            w2 = w1.push(enc_fmadd_d(fd, f0, f1, r2));
+            if rd >= 0 then w2 else rv_store_fpr_spill(w2, ra, dst_v, fd)
+        } else if rd >= 0 && rd != f0 && rd != f1 {
+            w2 = rv_load_fpr_spill(w1, ra, u2, rd);
+            w2.push(enc_fmadd_d(rd, f0, f1, rd))
+        } else {
+            t2 = if f0 != RV_SCRATCH[#ft10] { RV_SCRATCH[#ft10] } else if f1 != RV_SCRATCH[#ft11] {
+                RV_SCRATCH[#ft11]
+            } else { 29 };
+            w2 = rv_load_fpr_spill(w1, ra, u2, t2);
+            w3 = w2.push(enc_fmadd_d(fd, f0, f1, t2));
+            if rd >= 0 then w3 else rv_store_fpr_spill(w3, ra, dst_v, fd)
+        }
+    }
+}
+
+/// Lowers IEEE-754 `IR[#fcmp]` (`feq.d`/`flt.d`/`fle.d`, operand-swapped `fgt.d`/`fge.d`, and NaN-safe
+/// `fne.d` via `feq.d + xori 1`) directly into destination GPR [dst_v].
+lower_fp_cmp(ws: [int], ra: RvRegPlan, feats: int, cc: int, dst_v: int, u0: int, u1: int) -> RvLowerRes {
+    if !has_feat(feats, RV_LOWER_FEAT[#rv64d]) { #unsupportedFeature } else {
+        rd = alloc_reg(ra, dst_v);
+        d = if rd >= 0 then rd else RV_SCRATCH[#t5];
+        (w0, f0) = fpr_or_load(ws, ra, u0, RV_SCRATCH[#ft10]);
+        (w1, f1) = fpr_or_load(w0, ra, u1, RV_SCRATCH[#ft11]);
+        w2 = if cc == RV_CC[#e] { w1.push(enc_feq_d(d, f0, f1)) } else if cc == RV_CC[#ne] {
+            w1.push(enc_feq_d(d, f0, f1)).push(enc_i(FP_OPC[#op_imm], d, 4, d, 1))
+        } else if cc == RV_CC[#l] { w1.push(enc_flt_d(d, f0, f1)) } else if cc == RV_CC[#le] {
+            w1.push(enc_fle_d(d, f0, f1))
+        } else if cc == RV_CC[#g] { w1.push(enc_flt_d(d, f1, f0)) } else if cc == RV_CC[#ge] {
+            w1.push(enc_fle_d(d, f1, f0))
+        } else { [] };
+        if w2.len == 0 { #unsupportedOp } else if rd >= 0 { w2 } else {
+            rv_store_gpr_spill(w2, ra, dst_v, d, RV_SCRATCH[#t6])
+        }
+    }
+}
+
+/// Lowers `IR[#f2i]` (`fcvt.l.d`, RTZ), `IR[#i2f]` (`fcvt.d.l`, DYN), `IR[#f64_to_bits]` (`fmv.x.d`), and
+/// `IR[#f64_from_bits]` (`fmv.d.x`) directly between allocated GPRs and FPRs.
+lower_fp_cvt_or_mv(ws: [int], ra: RvRegPlan, feats: int, op: int, dst_v: int, src_v: int) -> RvLowerRes {
+    if !has_feat(feats, RV_LOWER_FEAT[#rv64d]) { #unsupportedFeature } else if op == RV_IR[#f2i]
+        || op == RV_IR[#f64_to_bits] {
+        rd = alloc_reg(ra, dst_v);
+        d = if rd >= 0 then rd else RV_SCRATCH[#t5];
+        (w0, fs) = fpr_or_load(ws, ra, src_v, RV_SCRATCH[#ft10]);
+        word = if op == RV_IR[#f2i] then enc_fcvt_l_d(d, fs) else enc_fmv_x_d(d, fs);
+        w1 = w0.push(word);
+        if rd >= 0 then w1 else rv_store_gpr_spill(w1, ra, dst_v, d, RV_SCRATCH[#t6])
+    } else if op == RV_IR[#i2f] || op == RV_IR[#f64_from_bits] {
+        rd = alloc_reg(ra, dst_v);
+        fd = if rd >= 0 then rd else RV_SCRATCH[#ft10];
+        (w0, rs) = gpr_or_load(ws, ra, src_v, RV_SCRATCH[#t5]);
+        word = if op == RV_IR[#i2f] then enc_fcvt_d_l(fd, rs) else enc_fmv_d_x(fd, rs);
+        w1 = w0.push(word);
+        if rd >= 0 then w1 else rv_store_fpr_spill(w1, ra, dst_v, fd)
+    } else { #unsupportedOp }
+}
+
+/// Materializes an IEEE-754 `f64` constant from its 64-bit raw bit pattern [bits]:
+/// - `+0.0` (`bits == 0`): 1-instruction `fmv.d.x fd, zero` (zero `.rodata` load!).
+/// - Power-of-2 constants (`low 52 bits == 0`, incl. `-0.0`, `±1.0`, `±2.0`, `±0.5`):
+///   `addi + slli 52 + fmv.d.x`.
+/// - General constants: 64-bit integer synthesis into `t5` + `fmv.d.x fd, t5`.
+lower_fp_const_bits(ws: [int], ra: RvRegPlan, feats: int, dst_v: int, bits: int) -> RvLowerRes {
+    if !has_feat(feats, RV_LOWER_FEAT[#rv64d]) { #unsupportedFeature } else {
+        rd = alloc_reg(ra, dst_v);
+        fd = if rd >= 0 then rd else RV_SCRATCH[#ft10];
+        lo52_mask = shl(1, 52) - 1;
+        w1 = if bits == 0 { ws.push(enc_fmv_d_x(fd, RV_SCRATCH[#zero])) } else if bitAnd(bits, lo52_mask)
+            == 0 {
+            t = RV_SCRATCH[#t5];
+            top12 = bitAnd(shr(bits, 52), 4095);
+            imm12 = if top12 >= 2048 then top12 - 4096 else top12;
+            ws
+                .push(enc_i(FP_OPC[#op_imm], t, 0, RV_SCRATCH[#zero], imm12))
+                .push(enc_i(FP_OPC[#op_imm], t, 1, t, 52))
+                .push(enc_fmv_d_x(fd, t))
+        } else {
+            t = RV_SCRATCH[#t5];
+            lower_const_i64(ws, t, bits).push(enc_fmv_d_x(fd, t))
+        };
+        if rd >= 0 then w1 else rv_store_fpr_spill(w1, ra, dst_v, fd)
+    }
+}
+
+/// Lowers `IR[#load_f64]` with `±imm12` displacement folding (`fld fd, disp(base)`), or materializes
+/// out-of-range displacements via `t5`.
+lower_fp_load(ws: [int], ra: RvRegPlan, feats: int, dst_v: int, base_v: int, disp: int) -> RvLowerRes {
+    if !has_feat(feats, RV_LOWER_FEAT[#rv64d]) { #unsupportedFeature } else {
+        rd = alloc_reg(ra, dst_v);
+        fd = if rd >= 0 then rd else RV_SCRATCH[#ft10];
+        (w0, rb) = gpr_or_load(ws, ra, base_v, RV_SCRATCH[#t5]);
+        w1 = if fits_imm12(disp) { w0.push(enc_fld(fd, rb, disp)) } else {
+            t = RV_SCRATCH[#t6];
+            lower_const_i64(w0, t, disp).push(enc_r(FP_OPC[#op], t, 0, rb, t, 0)).push(enc_fld(fd, t, 0))
+        };
+        if rd >= 0 then w1 else rv_store_fpr_spill(w1, ra, dst_v, fd)
+    }
+}
+
+/// Lowers `IR[#store_f64]` with `±imm12` displacement folding (`fsd fs, disp(base)`), or materializes
+/// out-of-range displacements via `t6`.
+lower_fp_store(ws: [int], ra: RvRegPlan, feats: int, base_v: int, val_v: int, disp: int) -> RvLowerRes {
+    if !has_feat(feats, RV_LOWER_FEAT[#rv64d]) { #unsupportedFeature } else {
+        (w0, rb) = gpr_or_load(ws, ra, base_v, RV_SCRATCH[#t5]);
+        (w1, fv) = fpr_or_load(w0, ra, val_v, RV_SCRATCH[#ft10]);
+        if fits_imm12(disp) { w1.push(enc_fsd(rb, fv, disp)) } else {
+            t = RV_SCRATCH[#t6];
+            lower_const_i64(w1, t, disp).push(enc_r(FP_OPC[#op], t, 0, rb, t, 0)).push(enc_fsd(t, fv, 0))
+        }
+    }
+}
+
+/// Lowers scaled flat-array `f64` load `dst = *(f64*)(base + idx * 8 + disp12)` via `sh3add + fld`.
+lower_fp_load_scaled(
+    ws: [int],
+    ra: RvRegPlan,
+    feats: int,
+    dst_v: int,
+    base_v: int,
+    idx_v: int,
+    disp: int,
+) -> RvLowerRes {
+    if !has_feat(feats, RV_LOWER_FEAT[#rv64d]) { #unsupportedFeature } else {
+        (w0, rb) = gpr_or_load(ws, ra, base_v, RV_SCRATCH[#t5]);
+        (w1, ri) = gpr_or_load(w0, ra, idx_v, RV_SCRATCH[#t6]);
+        rd = alloc_reg(ra, dst_v);
+        fd = if rd >= 0 then rd else RV_SCRATCH[#ft10];
+        addr_r = RV_SCRATCH[#t6];
+        match lower_zba_scaled_addr(w1, feats, addr_r, rb, ri, 3) {
+            (e is RvLowerErr) -> e,
+            (w2 is [int]) -> {
+                w3 = if fits_imm12(disp) { w2.push(enc_fld(fd, addr_r, disp)) } else {
+                    lower_const_i64(w2, RV_SCRATCH[#t5], disp)
+                        .push(enc_r(FP_OPC[#op], addr_r, 0, addr_r, RV_SCRATCH[#t5], 0))
+                        .push(enc_fld(fd, addr_r, 0))
+                };
+                if rd >= 0 then w3 else rv_store_fpr_spill(w3, ra, dst_v, fd)
+            },
+        }
+    }
+}
+
+/// Lowers one [RvFpIrInst] strictly without `fmul + fadd` FMA contraction (`fmadd.d` only on `IR[#fma]`).
+lower_fp_inst(ws: [int], ra: RvRegPlan, feats: int, ins: RvFpIrInst) -> RvLowerRes = if ins.op == RV_IR[#fadd]
+    || ins.op == RV_IR[#fsub]
+    || ins.op == RV_IR[#fmul]
+    || ins.op == RV_IR[#fdiv] {
+    lower_fp_binop(ws, ra, feats, ins.op, ins.dst_v, ins.u0, ins.u1)
+} else if ins.op == RV_IR[#fsqrt] { lower_fp_sqrt(ws, ra, feats, ins.dst_v, ins.u0) } else if ins.op
+    == RV_IR[#fma] { lower_fp_fma(ws, ra, feats, ins.dst_v, ins.u0, ins.u1, ins.u2) } else if ins.op
+    == RV_IR[#fcmp] { lower_fp_cmp(ws, ra, feats, ins.imm, ins.dst_v, ins.u0, ins.u1) } else if ins.op
+    == RV_IR[#f2i]
+    || ins.op == RV_IR[#i2f]
+    || ins.op == RV_IR[#f64_to_bits]
+    || ins.op == RV_IR[#f64_from_bits] {
+    lower_fp_cvt_or_mv(ws, ra, feats, ins.op, ins.dst_v, ins.u0)
+} else if ins.op == RV_IR[#const_f64] {
+    lower_fp_const_bits(ws, ra, feats, ins.dst_v, ins.imm)
+} else if ins.op == RV_IR[#load_f64] {
+    lower_fp_load(ws, ra, feats, ins.dst_v, ins.u0, ins.imm)
+} else if ins.op == RV_IR[#store_f64] { lower_fp_store(ws, ra, feats, ins.u0, ins.u1, ins.imm) } else {
+    #unsupportedOp
+};
+
+/// Lowers a sequence of [RvFpIrInst] strictly instruction-by-instruction (never contracting `fmul + fadd`).
+lower_fp_seq(ra: RvRegPlan, feats: int, insts: [RvFpIrInst]) -> RvLowerRes = loop i {
+    initial .acc: RvLowerRes = [];
+    while i < insts.len;
+    ins = insts[i] else #outOfBounds -> RvFpIrInst(op: -1, dst_v: 0, u0: 0, u1: 0, u2: 0, imm: 0);
+    acc' = match acc { (e is RvLowerErr) -> e, (ws is [int]) -> lower_fp_inst(ws, ra, feats, ins) };
+}.acc;
+
+/// Returns `true` iff any word in [ws] is an `FMADD.D` (`opcode = 0x43`) instruction.
+stream_has_fmadd(ws: [int]) -> bool = loop i {
+    initial .found = false;
+    while i < ws.len && !found;
+    found' = bitAnd(gi(ws, i, 0), 127) == FP_OPC[#madd];
+}.found;
+
+/// Counts `fmv.d fd, fs` (`fsgnj.d fd, fs, fs` with `funct7 = 0x11, funct3 = 0, rs1 == rs2`) in [ws].
+count_redundant_fmv(ws: [int]) -> int = loop i {
+    initial .cnt = 0;
+    while i < ws.len;
+    w = gi(ws, i, 0);
+    opc = bitAnd(w, 127);
+    f3 = bitAnd(shr(w, 12), 7);
+    rs1 = bitAnd(shr(w, 15), 31);
+    rs2 = bitAnd(shr(w, 20), 31);
+    f7 = bitAnd(shr(w, 25), 127);
+    is_fmv = opc == FP_OPC[#op_fp] && f7 == FP_F7[#fsgnj_d] && f3 == 0 && rs1 == rs2;
+    cnt' = if is_fmv then cnt + 1 else cnt;
+}.cnt;

@@ -1,0 +1,357 @@
+//! Standalone Wave O28 constant literal array promotion pass (`PortCaps = []`).
+//!
+//! Pure module (`PortCaps = []`). Promotes immutable compile-time constant literal arrays `[c0, c1, ...]`
+//! (`s1_heap_alloc` + constant `IR_STORE_I64` + `s1_arr_from_words_rc(..., 0)`) via two fail-closed tiers:
+//! 1. **Tier 1 (Direct Scalar/LUT Folding & Full Elimination)**: Folds `s1_arr_len`, `load_i64(arr, 0)`,
+//!    constant-index `s1_arr_get*`, uniform unchecked loads, and small (`<= 8`) unchecked dynamic loads into
+//!    `IR_CONST_I64` / branchless `IR_SELECT` chains. When all non-RC uses are eliminated, deletes
+//!    `s1_rc_dup`/`s1_rc_drop`, `s1_arr_from_words_rc`, stores, and `s1_heap_alloc` (zero heap traffic).
+//! 2. **Tier 2 (Immortal `s1_const_cache` Promotion, `RC = -1`)**: Promotes escaping or dynamically-indexed
+//!    immutable constant literal arrays into a lazy-initialized `s1_const_cache_get`/`s1_const_cache_put`
+//!    immortal (`RC = -1`) slot (`< 256`), giving zero heap allocation per subsequent call and exposing exact
+//!    length/value bounds to `ir_opt_arr_licm_ext` and loop hoisting to `ir_opt_licm_arr_const`.
+//!
+//! Skips `@cryptosafe` functions verbatim, never treats `s1_int_drop` or `IR_INT_RC_GUARD` as read-only, and
+//! validates every rewrite fail-closed via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_build_block_map, ir_validate};
+import stage1_driver.ir_opt_const_arr_rodata_helpers.{
+    CAR_K,
+    ConstArrMatch,
+    ConstArrUses,
+    car_analyze_uses,
+    car_emit_call,
+    car_emit_jmp_phi,
+    car_emit_op,
+    car_emit_select_lut,
+    car_find_ext_sym,
+    car_match_const_arr,
+    car_max_const_cache_slot,
+};
+import stage1_driver.ir_opt_pipeline_ext.{ir_remap_inst};
+import stage1_driver.lower_frames.{ExtPool};
+
+/// Constructs an empty `IrFunc` preserving `cryptosafe` and `host_features` from [f].
+local car_empty_ir(f: IrFunc) -> IrFunc = IrFunc(
+    cryptosafe: f.cryptosafe,
+    host_features: f.host_features,
+    num_blocks: 0,
+    block_start: [],
+    block_len: [],
+    ops: [],
+    types: [],
+    a0: [],
+    a1: [],
+    a2: [],
+    imm: [],
+    secret: [],
+    call_args: [],
+    phi_dsts: [],
+    phi_srcs: [],
+);
+
+/// Builds the instruction-deletion bitmap for Tier-1 folding (`elim_all = true` drops ctor + RC ops).
+local build_del_mask(n: int, m: ConstArrMatch, u: ConstArrUses, elim_all: bool) -> [int] {
+    if !elim_all { fill_ints(n, 0) } else {
+        d0 = si(si(fill_ints(n, 0), m.alloc_i, 1), m.arr_i, 1);
+        d1 = loop k {
+            initial .d = d0;
+            while k < m.store_idxs.len;
+            d' = si(d, gi(m.store_idxs, k, -1), 1);
+        }.d;
+        loop i {
+            initial .d = d1;
+            while i < n;
+            if gi(u.rc_del, i, 0) == 1 {
+                d' = si(d, i, 1);
+            };
+        }.d
+    }
+}
+
+/// Computes the Tier-1 vreg remap table `vm` from old instruction indices to new instruction indices.
+local build_fold_vmap(n: int, del: [int], u: ConstArrUses, arr_len: int) -> [int] {
+    sel_sz = 1 + (arr_len - 1) * 4;
+    loop i {
+        initial .vm = fill_ints(n, -1);
+        initial .cur = 0;
+        while i < n;
+        if gi(del, i, 0) == 1 {
+            vm' = si(vm, i, -1);
+        } else if gi(u.fold_kind, i, 0) == 2 {
+            (vm', cur') = (si(vm, i, cur + sel_sz - 1), cur + sel_sz);
+        } else {
+            (vm', cur') = (si(vm, i, cur), cur + 1);
+        };
+    }.vm
+}
+
+/// Emits one instruction for Tier-1 folding (either skipped, const-folded, select-LUT, or remapped).
+local fold_one_inst(
+    f: IrFunc,
+    a: IrFunc,
+    idx: int,
+    vm: [int],
+    m: ConstArrMatch,
+    u: ConstArrUses,
+    del: [int],
+) -> IrFunc = if gi(del, idx, 0) == 1 { a } else if gi(u.fold_kind, idx, 0) == 1 {
+    car_emit_op(a, IR[#const_i64], 0, 0, 0, gi(u.fold_val, idx, 0))
+} else if gi(u.fold_kind, idx, 0) == 2 {
+    car_emit_select_lut(a, gi(vm, gi(u.fold_val, idx, 0), 0), m.vals)
+} else { ir_remap_inst(f, idx, vm, 0, f.num_blocks, false, a) };
+
+/// Rewrites [f] by folding read-only constant array accesses (and deleting ctor/RC ops if [elim_all]).
+local rewrite_fold_const_arr(f: IrFunc, m: ConstArrMatch, u: ConstArrUses, elim_all: bool) -> (IrFunc, bool) {
+    n = f.ops.len;
+    del = build_del_mask(n, m, u, elim_all);
+    vm = build_fold_vmap(n, del, u, m.len);
+    cand = loop b {
+        initial .acc = car_empty_ir(f);
+        while b < f.num_blocks;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        a2 = loop k {
+            initial .a = acc;
+            while k < bl;
+            a' = fold_one_inst(f, a, bs + k, vm, m, u, del);
+        }.a;
+        acc' = a2 with {
+            num_blocks = a2.num_blocks + 1,
+            block_start = a2.block_start.push(ns),
+            block_len = a2.block_len.push(a2.ops.len - ns),
+        };
+    }.acc;
+    if ir_validate(cand) is [int] then (cand, true) else (f, false)
+}
+
+/// Builds the bitmap of instructions in `m.blk` moved into `B_init` (`alloc_i`, `store_idxs`, `arr_i`).
+local build_move_mask(n: int, m: ConstArrMatch) -> [int] {
+    d0 = si(si(fill_ints(n, 0), m.alloc_i, 1), m.arr_i, 1);
+    loop k {
+        initial .d = d0;
+        while k < m.store_idxs.len;
+        d' = si(d, gi(m.store_idxs, k, -1), 1);
+    }.d
+}
+
+/// Computes the Tier-2 vreg remap table `vm` and merge `IR_BLOCK_PARAM` index `v_res`.
+local build_promote_vmap(f: IrFunc, m: ConstArrMatch, mv: [int]) -> ([int], int) {
+    n = f.ops.len;
+    init_len = 2 * m.len + (if m.arr_argc == 3 then 7 else 6);
+    st = loop i {
+        initial .vm = fill_ints(n, -1);
+        initial .cur = 0;
+        initial .vres = -1;
+        while i < n;
+        if i == m.arr_i {
+            vr = cur + 6 + init_len;
+            (vm', cur', vres') = (si(vm, i, vr), vr + 1, vr);
+        } else if gi(mv, i, 0) == 1 {
+            vm' = si(vm, i, -1);
+        } else {
+            (vm', cur') = (si(vm, i, cur), cur + 1);
+        };
+    };
+    (st.vm, st.vres)
+}
+
+/// Emits the cold `B_init` block constructing [m] once and caching it immortal via `s1_const_cache_put`.
+local emit_const_init_blk(
+    acc0: IrFunc,
+    m: ConstArrMatch,
+    v_slot: int,
+    v_res: int,
+    merge_blk: int,
+    put_sym: int,
+    alloc_sym: int,
+) -> IrFunc {
+    a1 = car_emit_op(acc0, IR[#const_i64], 0, 0, 0, m.len * CAR_K[#wordBytes]);
+    v_bytes = a1.ops.len - 1;
+    (a2, v_buf) = car_emit_call(a1, alloc_sym, [v_bytes]);
+    a3 = loop k {
+        initial .a = a2;
+        while k < m.len;
+        ak = car_emit_op(a, IR[#const_i64], 0, 0, 0, gi(m.vals, k, 0));
+        v_ck = ak.ops.len - 1;
+        a' = car_emit_op(ak, IR[#store_i64], v_buf, v_ck, 0, k * CAR_K[#wordBytes]);
+    }.a;
+    a4 = car_emit_op(a3, IR[#const_i64], 0, 0, 0, m.len);
+    v_len = a4.ops.len - 1;
+    (a5, v_new) = if m.arr_argc == 3 {
+        a4b = car_emit_op(a4, IR[#const_i64], 0, 0, 0, 0);
+        v_erc = a4b.ops.len - 1;
+        car_emit_call(a4b, m.arr_sym, [v_buf, v_len, v_erc])
+    } else { car_emit_call(a4, m.arr_sym, [v_buf, v_len]) };
+    (a6, v_put) = car_emit_call(a5, put_sym, [v_slot, v_new]);
+    car_emit_jmp_phi(a6, merge_blk, v_res, v_put)
+}
+
+/// Emits split blocks `B_pre`, `B_hit`, `B_init`, `B_merge` replacing block `m.blk` in [f].
+local emit_split_const_block(
+    f: IrFunc,
+    acc0: IrFunc,
+    m: ConstArrMatch,
+    mv: [int],
+    vm: [int],
+    v_res: int,
+    slot_id: int,
+    syms: (int, int, int),
+) -> IrFunc {
+    (get_sym, put_sym, alloc_sym) = syms;
+    (blk, bs, bl) = (m.blk, gi(f.block_start, m.blk, 0), gi(f.block_len, m.blk, 0));
+    pre_s = acc0.ops.len;
+    a_pre0 = loop k {
+        initial .a = acc0;
+        while bs + k < m.arr_i;
+        idx = bs + k;
+        a' = if gi(mv, idx, 0) == 0 then ir_remap_inst(f, idx, vm, 3, blk, false, a) else a;
+    }.a;
+    a_pre1 = car_emit_op(a_pre0, IR[#const_i64], 0, 0, 0, slot_id);
+    v_slot = a_pre1.ops.len - 1;
+    (a_pre2, v_hit) = car_emit_call(a_pre1, get_sym, [v_slot]);
+    a_pre3 = car_emit_op(a_pre2, IR[#const_i64], 0, 0, 0, 0);
+    v_zero = a_pre3.ops.len - 1;
+    a_pre4 = car_emit_op(a_pre3, IR[#cmp], v_hit, v_zero, 0, CC[#ne]);
+    v_nz = a_pre4.ops.len - 1;
+    a_pre = car_emit_op(a_pre4, IR[#br_if], v_nz, blk + 1, blk + 2, 0);
+    hit_s = a_pre.ops.len;
+    a_hit = car_emit_jmp_phi(a_pre, blk + 3, v_res, v_hit);
+    init_s = a_hit.ops.len;
+    a_init = emit_const_init_blk(a_hit, m, v_slot, v_res, blk + 3, put_sym, alloc_sym);
+    mrg_s = a_init.ops.len;
+    a_mrg0 = car_emit_op(a_init, IR[#block_param], 0, 0, 0, 0);
+    a_mrg = loop idx {
+        initial .a = a_mrg0;
+        while m.arr_i + 1 + idx < bs + bl;
+        a' = ir_remap_inst(f, m.arr_i + 1 + idx, vm, 3, blk, false, a);
+    }.a;
+    a_mrg with {
+        num_blocks = a_mrg.num_blocks + 4,
+        block_start = a_mrg.block_start.push(pre_s).push(hit_s).push(init_s).push(mrg_s),
+        block_len = a_mrg.block_len
+            .push(hit_s - pre_s)
+            .push(init_s - hit_s)
+            .push(mrg_s - init_s)
+            .push(a_mrg.ops.len - mrg_s),
+    }
+}
+
+/// Promotes [m] into a lazy-initialized immortal `s1_const_cache` diamond (`RC = -1`).
+local rewrite_promote_immortal_cache(f: IrFunc, m: ConstArrMatch, slot_id: int, syms: (int, int, int)) -> (
+    IrFunc,
+    bool,
+) {
+    mv = build_move_mask(f.ops.len, m);
+    (vm, v_res) = build_promote_vmap(f, m, mv);
+    cand = loop b {
+        initial .acc = car_empty_ir(f);
+        while b < f.num_blocks;
+        if b == m.blk {
+            acc' = emit_split_const_block(f, acc, m, mv, vm, v_res, slot_id, syms);
+        } else {
+            (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+            a2 = loop k {
+                initial .a = acc;
+                while k < bl;
+                a' = ir_remap_inst(f, bs + k, vm, 3, m.blk, false, a);
+            }.a;
+            acc' = a2 with {
+                num_blocks = a2.num_blocks + 1,
+                block_start = a2.block_start.push(ns),
+                block_len = a2.block_len.push(a2.ops.len - ns),
+            };
+        };
+    }.acc;
+    if ir_validate(cand) is [int] then (cand, true) else (f, false)
+}
+
+/// Runs one promotion step on [f], returning `(updated_f, changed, next_slot)`.
+local step_const_arr_func(f: IrFunc, fc: int, exts: ExtPool, next_slot: int, syms: (int, int, int)) -> (
+    IrFunc,
+    bool,
+    int,
+) {
+    (get_sym, put_sym, alloc_sym) = syms;
+    match ir_build_block_map(f) {
+        #invalidIr -> (f, false, next_slot),
+        vb -> {
+            st = loop i {
+                initial .out = f;
+                initial .done = false;
+                initial .ns = next_slot;
+                while i < f.ops.len && !done;
+                m = car_match_const_arr(f, vb, exts, fc, i);
+                if m.ok {
+                    u = car_analyze_uses(f, exts, fc, m);
+                    if !u.has_mut && !u.has_other {
+                        (cand, ok) = rewrite_fold_const_arr(f, m, u, true);
+                        if ok {
+                            (out', done') = (cand, true);
+                        };
+                    } else if !u.has_mut && u.fold_cnt > 0 {
+                        (cand, ok) = rewrite_fold_const_arr(f, m, u, false);
+                        if ok {
+                            (out', done') = (cand, true);
+                        };
+                    } else if !u.has_mut
+                        && get_sym >= 0
+                        && put_sym >= 0
+                        && alloc_sym >= 0
+                        && ns < CAR_K[#immCap] {
+                        (cand, ok) = rewrite_promote_immortal_cache(f, m, ns, syms);
+                        if ok {
+                            (out', done', ns') = (cand, true, ns + 1);
+                        };
+                    };
+                };
+            };
+            (st.out, st.done, st.ns)
+        },
+    }
+}
+
+/// Promotes immutable compile-time constant literal arrays in one `IrFunc` [irf]. Skips `@cryptosafe`
+/// functions bit-for-bit verbatim.
+optimize_const_arr_rodata_func(irf: IrFunc, fc: int, exts: ExtPool, next_slot: int) -> (IrFunc, int, int) {
+    if irf.cryptosafe || irf.ops.len == 0 { (irf, 0, next_slot) } else {
+        syms = (
+            car_find_ext_sym(exts, fc, "s1_const_cache_get"),
+            car_find_ext_sym(exts, fc, "s1_const_cache_put"),
+            car_find_ext_sym(exts, fc, "s1_heap_alloc"),
+        );
+        st = loop it {
+            initial .cur = irf;
+            initial .cnt = 0;
+            initial .ns = next_slot;
+            initial .go = true;
+            while it < CAR_K[#maxIters] && go;
+            (nxt, chg, ns2) = step_const_arr_func(cur, fc, exts, ns, syms);
+            if chg {
+                (cur', cnt', ns') = (nxt, cnt + 1, ns2);
+            } else {
+                go' = false;
+            };
+        };
+        (st.cur, st.cnt, st.ns)
+    }
+}
+
+/// Runs the standalone constant literal array promotion pass across all functions in [irs].
+optimize_const_arr_rodata_workspace(irs: [IrFunc], fc: int, exts: ExtPool) -> ([IrFunc], int) {
+    mx = car_max_const_cache_slot(irs, fc, exts);
+    start_slot = if mx + 1 > fc then mx + 1 else fc;
+    st = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = 0;
+        initial .ns = start_slot;
+        while i < irs.len;
+        (f2, c, ns2) = optimize_const_arr_rodata_func(irs[i], fc, exts, ns);
+        (out', tot', ns') = (out.push(f2), tot + c, ns2);
+    };
+    (st.out, st.tot)
+}

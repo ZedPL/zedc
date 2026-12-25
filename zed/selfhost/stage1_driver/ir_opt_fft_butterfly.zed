@@ -1,0 +1,492 @@
+//! Standalone Low-ZIR FFT Butterfly Loop-Versioning & Raw-Pointer Linearization Pass (`PortCaps = []`).
+//! Hoists invariant array/uniqueness flags and affine bounds checks into the preheader in canonical RPO,
+//! cloning a branchless fast-path loop with exact slow-path fallback. Skips `@cryptosafe` verbatim.
+
+PortCaps = [];
+
+import bytes_util.{gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{ir_build_dom_tree};
+import ir_validate.{ir_validate};
+import stage1_driver.ir_opt_fft_butterfly_helpers.{FFT_M, FftBoundReq, FftLoopPlan, fft_plan_loop};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like};
+import stage1_driver.ir_opt_str_bytes_scan.{NatLoop, build_def_blk, find_natural_loops};
+
+/// Summary counters returned by [optimize_fft_butterfly_fn] and [optimize_fft_butterfly_workspace].
+struct FftButterflyStats {
+    loops_analyzed: int,
+    loops_versioned: int,
+    guards_hoisted: int,
+    f64_mem_ops_hoisted: int,
+    fns_skipped_cryptosafe: int,
+}
+
+local mk_st(la: int, lv: int, gh: int, fm: int, cs: int) -> FftButterflyStats = FftButterflyStats(
+    loops_analyzed: la,
+    loops_versioned: lv,
+    guards_hoisted: gh,
+    f64_mem_ops_hoisted: fm,
+    fns_skipped_cryptosafe: cs,
+);
+
+/// Returns a zeroed [FftButterflyStats] record.
+fft_butterfly_stats_zero() -> FftButterflyStats = mk_st(0, 0, 0, 0, 0);
+
+local op(f: IrFunc, i: int) -> int = gi(f.ops, i, -1);
+
+local ga0(f: IrFunc, i: int) -> int = gi(f.a0, i, -1);
+
+local ga1(f: IrFunc, i: int) -> int = gi(f.a1, i, -1);
+
+local ga2(f: IrFunc, i: int) -> int = gi(f.a2, i, -1);
+
+local bs(f: IrFunc, b: int) -> int = gi(f.block_start, b, 0);
+
+local bl(f: IrFunc, b: int) -> int = gi(f.block_len, b, 0);
+
+local pm(p: FftLoopPlan, k: int) -> int = gi(p.meta, k, 0);
+
+local map_blk(b: int, pre: int, ex: int) -> int = if b <= pre then b else if b < ex then b + 5 else b + 6;
+
+local pi(a: IrFunc, o: int, ty: int, x0: int, x1: int, x2: int, w: int, sc: int) -> IrFunc = a with {
+    ops = a.ops.push(o),
+    types = a.types.push(ty),
+    a0 = a.a0.push(x0),
+    a1 = a.a1.push(x1),
+    a2 = a.a2.push(x2),
+    imm = a.imm.push(w),
+    secret = a.secret.push(sc),
+};
+
+local p64(a: IrFunc, o: int, x: int, y: int, z: int, w: int) -> IrFunc = pi(a, o, TY[#i64], x, y, z, w, 0);
+
+local close_blk(a: IrFunc, start: int) -> IrFunc = a with {
+    num_blocks = a.num_blocks + 1,
+    block_start = a.block_start.push(start),
+    block_len = a.block_len.push(a.ops.len - start),
+};
+
+local emit_jmp_phis(a: IrFunc, tgt: int, dsts: [int], srcs: [int]) -> IrFunc {
+    ps = a.phi_dsts.len;
+    a1 = loop k {
+        initial .c = a;
+        while k < dsts.len;
+        c' = c with {
+            phi_dsts = c.phi_dsts.push(gi(dsts, k, 0)),
+            phi_srcs = c.phi_srcs.push(gi(srcs, k, 0)),
+        };
+    }.c;
+    p64(a1, IR[#jmp], tgt, ps, dsts.len, 0)
+}
+
+local is_already_versioned(f: IrFunc, lp: NatLoop) -> bool {
+    pre = lp.preheader;
+    if bl(f, pre) != 1 { false } else {
+        loop b {
+            initial .hit = false;
+            while b < f.num_blocks && !hit;
+            ln = bl(f, b);
+            if ln > 0 {
+                ti = bs(f, b) + ln - 1;
+                if op(f, ti) == IR[#br_if] && ga2(f, ti) == pre {
+                    fp = ga1(f, ti);
+                    if fp >= 0 && fp < f.num_blocks && bl(f, fp) == 1 && op(f, bs(f, fp)) == IR[#jmp] {
+                        hit' = true;
+                    };
+                };
+            };
+        }.hit
+    }
+}
+
+local remap_inst(src: IrFunc, idx: int, vm: [int], pre: int, ex: int, map_pd: bool, acc: IrFunc) -> IrFunc {
+    (oo, u0, u1, u2) = (op(src, idx), ga0(src, idx), ga1(src, idx), ga2(src, idx));
+    m0 = if oo == IR[#jmp] then map_blk(u0, pre, ex) else if ir_uses_a0(oo) && u0 >= 0 then gi(
+        vm,
+        u0,
+        u0,
+    ) else u0;
+    m1 = if oo == IR[#br_if] then map_blk(u1, pre, ex) else if ir_uses_a1(oo) && u1 >= 0 then gi(
+        vm,
+        u1,
+        u1,
+    ) else u1;
+    m2 = if oo == IR[#br_if] then map_blk(u2, pre, ex) else if ir_uses_a2(oo) && u2 >= 0 then gi(
+        vm,
+        u2,
+        u2,
+    ) else u2;
+    if ir_uses_call_args(oo) {
+        cs = acc.call_args.len;
+        a1 = loop k {
+            initial .c = acc;
+            while k < u2;
+            av = gi(src.call_args, u1 + k, 0);
+            c' = c with { call_args = c.call_args.push(gi(vm, av, av)) };
+        }.c;
+        pi(a1, oo, gi(src.types, idx, 0), m0, cs, u2, gi(src.imm, idx, 0), gi(src.secret, idx, 0))
+    } else if oo == IR[#jmp] {
+        ps = acc.phi_dsts.len;
+        a1 = loop k {
+            initial .c = acc;
+            while k < u2;
+            (dv, sv) = (gi(src.phi_dsts, u1 + k, 0), gi(src.phi_srcs, u1 + k, 0));
+            c' = c with {
+                phi_dsts = c.phi_dsts.push(if map_pd then gi(vm, dv, dv) else dv),
+                phi_srcs = c.phi_srcs.push(gi(vm, sv, sv)),
+            };
+        }.c;
+        pi(a1, oo, gi(src.types, idx, 0), m0, ps, u2, gi(src.imm, idx, 0), gi(src.secret, idx, 0))
+    } else { pi(acc, oo, gi(src.types, idx, 0), m0, m1, m2, gi(src.imm, idx, 0), gi(src.secret, idx, 0)) }
+}
+
+local emit_nonneg_guard(a0_ir: IrFunc, r: FftBoundReq, lim: int, c0: int, c1: int, cm: int) -> (IrFunc, int) {
+    (a1, ok1) = if r.b1 >= 0 {
+        vg = a0_ir.ops.len;
+        t = p64(p64(a0_ir, IR[#cmp], r.b1, c0, CC[#ge], 0), IR[#cmp], r.b1, cm, CC[#le], 0);
+        (p64(t, IR[#and], vg, vg + 1, 0, 0), vg + 2)
+    } else { (a0_ir, c1) };
+    (a2, ok2) = if r.b2 >= 0 {
+        vg = a1.ops.len;
+        t = p64(
+            p64(p64(a1, IR[#cmp], r.b2, c0, CC[#ge], 0), IR[#cmp], r.b2, cm, CC[#le], 0),
+            IR[#and],
+            vg,
+            vg + 1,
+            0,
+            0,
+        );
+        (p64(t, IR[#and], ok1, vg + 2, 0, 0), vg + 3)
+    } else { (a1, ok1) };
+    if r.kind == 3 {
+        vs = a2.ops.len;
+        t1 = p64(
+            p64(p64(a2, IR[#cmp], r.sv, c0, CC[#ge], 0), IR[#cmp], r.sv, cm, CC[#le], 0),
+            IR[#and],
+            vs,
+            vs + 1,
+            0,
+            0,
+        );
+        t2 = p64(p64(t1, IR[#cmp], lim, cm, CC[#le], 0), IR[#and], vs + 2, vs + 3, 0, 0);
+        (p64(t2, IR[#and], ok2, vs + 4, 0, 0), vs + 5)
+    } else {
+        vl = a2.ops.len;
+        (p64(p64(a2, IR[#cmp], lim, cm, CC[#le], 0), IR[#and], ok2, vl, 0, 0), vl + 1)
+    }
+}
+
+local emit_one_bound_guard(a0_ir: IrFunc, r: FftBoundReq, lim: int, c0: int, c1: int, cm: int) -> (
+    IrFunc,
+    int,
+) {
+    if r.lv < 0 { emit_nonneg_guard(a0_ir, r, lim, c0, c1, cm) } else {
+        (a1, bv, bok) = if r.b1 == -2 { (a0_ir, c0, c1) } else if r.b2 == -2 {
+            vg = a0_ir.ops.len;
+            (p64(a0_ir, IR[#cmp], r.b1, c0, CC[#ge], 0), r.b1, vg)
+        } else {
+            v0 = a0_ir.ops.len;
+            t1 = p64(p64(a0_ir, IR[#cmp], r.b1, c0, CC[#ge], 0), IR[#cmp], r.b2, c0, CC[#ge], 0);
+            t2 = p64(p64(t1, IR[#cmp], r.b1, r.lv, CC[#le], 0), IR[#sub], r.lv, r.b1, 0, 0);
+            t3 = p64(p64(t2, IR[#cmp], r.b2, v0 + 3, CC[#le], 0), IR[#add], r.b1, r.b2, 0, 0);
+            t4 = p64(p64(t3, IR[#and], v0, v0 + 1, 0, 0), IR[#and], v0 + 2, v0 + 4, 0, 0);
+            (p64(t4, IR[#and], v0 + 6, v0 + 7, 0, 0), v0 + 5, v0 + 8)
+        };
+        if r.kind == 2 {
+            v1 = a1.ops.len;
+            t1 = p64(p64(a1, IR[#cmp], lim, r.lv, CC[#le], 0), IR[#sub], r.lv, lim, 0, 0);
+            t2 = p64(p64(t1, IR[#cmp], bv, v1 + 1, CC[#le], 0), IR[#and], v1, v1 + 2, 0, 0);
+            (p64(t2, IR[#and], bok, v1 + 3, 0, 0), v1 + 4)
+        } else {
+            v1 = a1.ops.len;
+            t1 = p64(p64(a1, IR[#cmp], r.sv, c0, CC[#ge], 0), IR[#cmp], r.sv, cm, CC[#le], 0);
+            t2 = p64(p64(t1, IR[#cmp], lim, cm, CC[#le], 0), IR[#sub], lim, c1, 0, 0);
+            t3 = p64(p64(t2, IR[#mul], v1 + 3, r.sv, 0, 0), IR[#cmp], v1 + 4, r.lv, CC[#l], 0);
+            t4 = p64(p64(t3, IR[#sub], r.lv, c1, 0, 0), IR[#sub], v1 + 6, v1 + 4, 0, 0);
+            t5 = p64(p64(t4, IR[#cmp], bv, v1 + 7, CC[#le], 0), IR[#and], v1, v1 + 1, 0, 0);
+            t6 = p64(p64(t5, IR[#and], v1 + 2, v1 + 5, 0, 0), IR[#and], v1 + 8, bok, 0, 0);
+            t7 = p64(t6, IR[#and], v1 + 9, v1 + 10, 0, 0);
+            (p64(t7, IR[#and], v1 + 11, v1 + 12, 0, 0), v1 + 13)
+        }
+    }
+}
+
+local emit_pre_guard(acc: IrFunc, plan: FftLoopPlan, b_fp: int, b_sp: int) -> IrFunc {
+    (st, iv0, lim) = (acc.ops.len, pm(plan, FFT_M[#iv0]), pm(plan, FFT_M[#lim]));
+    (c0, c1, cm) = (st, st + 1, st + 2);
+    a1 = p64(
+        p64(p64(acc, IR[#const_i64], 0, 0, 0, 0), IR[#const_i64], 0, 0, 0, 1),
+        IR[#const_i64],
+        0,
+        0,
+        0,
+        1073741823,
+    );
+    a2 = p64(
+        p64(p64(a1, IR[#cmp], iv0, c0, CC[#ge], 0), IR[#cmp], lim, iv0, CC[#g], 0),
+        IR[#and],
+        st + 3,
+        st + 4,
+        0,
+        0,
+    );
+    nz_r = loop k {
+        initial .a = a2;
+        initial .ok = st + 5;
+        while k < plan.nz_flags.len;
+        (fv, vc) = (gi(plan.nz_flags, k, 0), a.ops.len);
+        (a', ok') = (p64(p64(a, IR[#cmp], fv, c0, CC[#ne], 0), IR[#and], ok, vc, 0, 0), vc + 1);
+    };
+    bd_r = loop k {
+        initial .a = nz_r.a;
+        initial .ok = nz_r.ok;
+        while k < plan.bounds.len;
+        (a_b, rok) = emit_one_bound_guard(a, plan.bounds[k], lim, c0, c1, cm);
+        (a', ok') = (p64(a_b, IR[#and], ok, rok, 0, 0), a_b.ops.len);
+    };
+    p64(bd_r.a, IR[#br_if], bd_r.ok, b_fp, b_sp, 0)
+}
+
+local emit_fast_core(f: IrFunc, acc0: IrFunc, plan: FftLoopPlan, b_fh: int, b_fb: int, b_fe: int) -> (
+    IrFunc,
+    [int],
+) {
+    (h_st, n_bp) = (bs(f, pm(plan, FFT_M[#hdr])), pm(plan, FFT_M[#nbp]));
+    (fp_st, fbp0) = (acc0.ops.len, acc0.ops.len + 1);
+    fbp_dsts = for k in 0..<n_bp { fbp0 + k };
+    a1 = close_blk(emit_jmp_phis(acc0, b_fh, fbp_dsts, plan.init_srcs), fp_st);
+    fh_st = a1.ops.len;
+    a2 = loop k {
+        initial .a = a1;
+        while k < n_bp;
+        a' = pi(a, IR[#block_param], gi(f.types, h_st + k, TY[#i64]), 0, 0, 0, 0, 0);
+    }.a;
+    f_cmp = a2.ops.len;
+    a3 = close_blk(
+        p64(
+            p64(a2, IR[#cmp], fbp0 + pm(plan, FFT_M[#ivs]), pm(plan, FFT_M[#lim]), pm(plan, FFT_M[#cc]), 0),
+            IR[#br_if],
+            f_cmp,
+            b_fb,
+            b_fe,
+            0,
+        ),
+        fh_st,
+    );
+    fvm0 = loop k {
+        initial .m = for i in 0..<f.ops.len { i };
+        while k < n_bp;
+        m' = si(m, h_st + k, fbp0 + k);
+    }.m;
+    fb_st = a3.ops.len;
+    fb_r = loop k {
+        initial .a = a3;
+        initial .m = fvm0;
+        while k < plan.fast_insts.len;
+        (oi, ni) = (gi(plan.fast_insts, k, 0), a.ops.len);
+        (oo, u0, u1, u2) = (op(f, oi), ga0(f, oi), ga1(f, oi), ga2(f, oi));
+        r0 = if ir_uses_a0(oo) && u0 >= 0 then gi(plan.val_alias, u0, u0) else u0;
+        r1 = if ir_uses_a1(oo) && u1 >= 0 then gi(plan.val_alias, u1, u1) else u1;
+        r2 = if ir_uses_a2(oo) && u2 >= 0 then gi(plan.val_alias, u2, u2) else u2;
+        m0 = if ir_uses_a0(oo) && r0 >= 0 then gi(m, r0, r0) else r0;
+        m1 = if ir_uses_a1(oo) && r1 >= 0 then gi(m, r1, r1) else r1;
+        m2 = if ir_uses_a2(oo) && r2 >= 0 then gi(m, r2, r2) else r2;
+        a' = pi(a, oo, gi(f.types, oi, 0), m0, m1, m2, gi(f.imm, oi, 0), gi(f.secret, oi, 0));
+        m' = si(m, oi, ni);
+    };
+    back_m = for k in 0..<n_bp { gi(fb_r.m, gi(plan.fast_back_srcs, k, 0), 0) };
+    (close_blk(emit_jmp_phis(fb_r.a, b_fh, fbp_dsts, back_m), fb_st), fbp_dsts)
+}
+
+local emit_tail_blocks(
+    f: IrFunc,
+    lp: NatLoop,
+    plan: FftLoopPlan,
+    acc0: IrFunc,
+    vm_in: [int],
+    vm_out: [int],
+    jbp_dsts: [int],
+    orig_hdr_dsts: [int],
+) -> IrFunc {
+    (pre, hdr, ex, n_bp) = (
+        pm(plan, FFT_M[#pre]),
+        pm(plan, FFT_M[#hdr]),
+        pm(plan, FFT_M[#ex]),
+        pm(plan, FFT_M[#nbp]),
+    );
+    h_st = bs(f, hdr);
+    a_mid = loop b {
+        initial .a = acc0;
+        while pre + 1 + b < ex;
+        ob = pre + 1 + b;
+        (ns, b_st, b_ln) = (a.ops.len, bs(f, ob), bl(f, ob));
+        vm = if gi(lp.in_loop, ob, 0) != 0 then vm_in else vm_out;
+        a_b = loop k {
+            initial .c = a;
+            while k < b_ln;
+            idx = b_st + k;
+            if k == b_ln - 1 && ob == hdr {
+                (cv, t1, t2) = (gi(vm, ga0(f, idx), 0), ga1(f, idx), ga2(f, idx));
+                nt1 = if t1 == ex then ex + 5 else map_blk(t1, pre, ex);
+                nt2 = if t2 == ex then ex + 5 else map_blk(t2, pre, ex);
+                c' = p64(c, IR[#br_if], cv, nt1, nt2, 0);
+            } else {
+                c' = remap_inst(f, idx, vm, pre, ex, true, c);
+            };
+        }.c;
+        a' = close_blk(a_b, ns);
+    }.a;
+    a_se = close_blk(emit_jmp_phis(a_mid, ex + 6, jbp_dsts, orig_hdr_dsts), a_mid.ops.len);
+    loop b {
+        initial .a = a_se;
+        while ex + b < f.num_blocks;
+        ob = ex + b;
+        (ns, b_st, b_ln) = (a.ops.len, bs(f, ob), bl(f, ob));
+        a_bp = if ob == ex {
+            loop k {
+                initial .c = a;
+                while k < n_bp;
+                c' = pi(c, IR[#block_param], gi(f.types, h_st + k, TY[#i64]), 0, 0, 0, 0, 0);
+            }.c
+        } else { a };
+        a_b = loop k {
+            initial .c = a_bp;
+            while k < b_ln;
+            c' = remap_inst(f, b_st + k, vm_out, pre, ex, true, c);
+        }.c;
+        a' = close_blk(a_b, ns);
+    }.a
+}
+
+local emit_versioned_loop(f: IrFunc, lp: NatLoop, plan: FftLoopPlan) -> IrFunc {
+    (pre, hdr, ex, n_bp) = (
+        pm(plan, FFT_M[#pre]),
+        pm(plan, FFT_M[#hdr]),
+        pm(plan, FFT_M[#ex]),
+        pm(plan, FFT_M[#nbp]),
+    );
+    (h_st, n, id_vm) = (bs(f, hdr), f.ops.len, for i in 0..<f.ops.len { i });
+    a_pre0 = loop b {
+        initial .a = ir_empty_like(f);
+        while b < pre;
+        (ns, b_st, b_ln) = (a.ops.len, bs(f, b), bl(f, b));
+        a_b = loop k {
+            initial .c = a;
+            while k < b_ln;
+            c' = remap_inst(f, b_st + k, id_vm, pre, ex, false, c);
+        }.c;
+        a' = close_blk(a_b, ns);
+    }.a;
+    pre_phi_end = a_pre0.phi_dsts.len;
+    (p_ns, p_st, p_ln) = (a_pre0.ops.len, bs(f, pre), bl(f, pre));
+    a_pre1 = loop k {
+        initial .c = a_pre0;
+        while k < p_ln - 1;
+        c' = remap_inst(f, p_st + k, id_vm, pre, ex, false, c);
+    }.c;
+    a_pre = close_blk(emit_pre_guard(a_pre1, plan, pre + 1, pre + 5), p_ns);
+    (a_fc, fbp_dsts) = emit_fast_core(f, a_pre, plan, pre + 2, pre + 3, pre + 4);
+    (fe_st, mid_st, ex_st) = (a_fc.ops.len, bs(f, pre + 1), bs(f, ex));
+    delta1 = fe_st + 2 - mid_st;
+    (jbp0, delta2) = (ex_st + delta1 + 1, delta1 + 1 + n_bp);
+    vm_in = for i in 0..<n { if i < mid_st then i else if i < ex_st then i + delta1 else i + delta2 };
+    vm_out = loop k {
+        initial .m = vm_in;
+        while k < n_bp;
+        m' = si(m, h_st + k, jbp0 + k);
+    }.m;
+    (jbp_dsts, orig_hdr_dsts) = (for k in 0..<n_bp { jbp0 + k }, for k in 0..<n_bp { h_st + delta1 + k });
+    a_fe = close_blk(emit_jmp_phis(a_fc, ex + 6, jbp_dsts, fbp_dsts), fe_st);
+    a_sp = close_blk(emit_jmp_phis(a_fe, hdr + 5, orig_hdr_dsts, plan.init_srcs), a_fe.ops.len);
+    a_all = emit_tail_blocks(f, lp, plan, a_sp, vm_in, vm_out, jbp_dsts, orig_hdr_dsts);
+    patched_pd = loop k {
+        initial .pd = a_all.phi_dsts;
+        while k < pre_phi_end;
+        dv = gi(pd, k, 0);
+        pd' = si(pd, k, gi(vm_in, dv, dv));
+    }.pd;
+    a_all with { phi_dsts = patched_pd }
+}
+
+/// Runs FFT butterfly loop-versioning & raw-pointer fast-path linearization on a single [IrFunc]. Skips
+/// `@cryptosafe` functions verbatim and fails closed via `ir_validate`.
+optimize_fft_butterfly_fn(f: IrFunc) -> (IrFunc, FftButterflyStats) {
+    if f.cryptosafe { (f, mk_st(0, 0, 0, 0, 1)) } else if f.num_blocks < 3 || f.ops.len < 8 {
+        (f, fft_butterfly_stats_zero())
+    } else {
+        st = loop rd {
+            initial .cur = f;
+            initial .la = 0;
+            initial .lv = 0;
+            initial .gh = 0;
+            initial .fm = 0;
+            initial .go = true;
+            while rd < 8 && go;
+            match ir_build_dom_tree(cur) {
+                #invalidIr -> {
+                    go' = false;
+                },
+                dom -> {
+                    (loops, db) = (find_natural_loops(cur, dom), build_def_blk(cur));
+                    pick = loop i {
+                        initial .found = false;
+                        initial .cand = cur;
+                        initial .d_la = 0;
+                        initial .d_gh = 0;
+                        initial .d_fm = 0;
+                        while i < loops.len && !found;
+                        lp = loops[i];
+                        if !is_already_versioned(cur, lp) {
+                            d_la' = d_la + 1;
+                            match fft_plan_loop(cur, dom, db, loops, i) {
+                                #none -> {},
+                                plan -> {
+                                    built = emit_versioned_loop(cur, lp, plan);
+                                    if ir_validate(built) is [int] {
+                                        (found', cand', d_gh', d_fm') = (
+                                            true,
+                                            built,
+                                            plan.guards_hoisted,
+                                            plan.f64_mem_ops,
+                                        );
+                                    };
+                                },
+                            };
+                        };
+                    };
+                    la' = la + pick.d_la;
+                    if pick.found {
+                        (cur', lv', gh', fm') = (pick.cand, lv + 1, gh + pick.d_gh, fm + pick.d_fm);
+                    } else {
+                        go' = false;
+                    };
+                },
+            };
+        };
+        (st.cur, mk_st(st.la, st.lv, st.gh, st.fm, 0))
+    }
+}
+
+/// Runs [optimize_fft_butterfly_fn] across every function in [irs], accumulating [FftButterflyStats].
+optimize_fft_butterfly_workspace(irs: [IrFunc]) -> ([IrFunc], FftButterflyStats) {
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .la = 0;
+        initial .lv = 0;
+        initial .gh = 0;
+        initial .fm = 0;
+        initial .cs = 0;
+        while i < irs.len;
+        (f2, st) = optimize_fft_butterfly_fn(irs[i]);
+        (out', la', lv', gh', fm', cs') = (
+            out.push(f2),
+            la + st.loops_analyzed,
+            lv + st.loops_versioned,
+            gh + st.guards_hoisted,
+            fm + st.f64_mem_ops_hoisted,
+            cs + st.fns_skipped_cryptosafe,
+        );
+    };
+    (res.out, mk_st(res.la, res.lv, res.gh, res.fm, res.cs))
+}

@@ -1,0 +1,352 @@
+//! Native Pure-Zed unit, idempotency, strict x64 verification, and adversarial negative-control tests for
+//! `stage1_driver.ir_opt_fft_butterfly` (Wave O28 `w28_opt_fft_butterfly_unroll`).
+//!
+//! Pure module (`PortCaps = []`). Tests positive radix-2 FFT butterfly versioning (strided twiddle + paired
+//! `p = i + k` / `q = p + half` bounds/uniq hoisting), loop-carried `f64` twiddle recurrence (`fft2d_conv`
+//! pattern), idempotency, workspace stats, `ir_validate` + `compile_ir_func_opt` + `verify_machine_code`, and
+//! negative controls (`@cryptosafe` skip, call on fast path, non-unit IV step, and data-dependent interior
+//! branch).
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import inst.{CC, OP};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import mop_checks.{decode_with_pcs};
+import mop_verify.{verify_machine_code};
+import pipeline.{compile_ir_func_opt};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_block_param,
+    irb_close_block,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_finish,
+    irb_new,
+    irb_open_block,
+    irb_param,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+    irb_push_call_args,
+};
+import stage1_driver.ir_opt_fft_butterfly.{
+    fft_butterfly_stats_zero,
+    optimize_fft_butterfly_fn,
+    optimize_fft_butterfly_workspace,
+};
+import x64_abi_consts.{ABI};
+
+local is_valid_ir(fn: IrFunc) -> bool = ir_validate(fn) is [int];
+
+local count_x64_op(code: [int], target: int) -> int = match decode_with_pcs(code) {
+    #decodeError -> -1,
+    ds -> loop k {
+        initial .c = 0;
+        while k < ds.insts.len;
+        c' = if ds.insts[k].op == target then c + 1 else c;
+    }.c,
+};
+
+local verify_x64_strict(fn: IrFunc) -> bool = if !is_valid_ir(fn) { false } else {
+    match compile_ir_func_opt(
+        fn,
+        ABI[#ra_max_callee_gprs],
+        ABI[#ra_max_caller_gprs],
+        ABI[#ra_max_xmms],
+        true,
+    ) {
+        (#invalidIr | #cryptoViolation) -> false,
+        unit -> match verify_machine_code(
+            unit.code,
+            unit.reloc_offs,
+            unit.host_features,
+            unit.cryptosafe,
+            0,
+            0,
+        ) {
+            (#decodeError | #isaViolation | #meetsViolation | #ctViolation) -> false,
+            _rep -> unit.code.len > 0 && count_x64_op(unit.code, OP[#vfmadd213sd]) == 0,
+        },
+    }
+};
+
+local emit_radix2_fast_blk(
+    b7: IrBuilder,
+    p_re: int,
+    v_p: int,
+    v_q: int,
+    c3: int,
+    bp_wr: int,
+    bp_k: int,
+    inject_fast_call: bool,
+) -> (IrBuilder, int) {
+    (b8, _blk_fast) = irb_open_block(b7);
+    (b8, p_sh) = irb_emit(b8, IR[#shl], TY[#i64], v_p, c3, 0, 0, 0);
+    (b8, p_adr) = irb_emit(b8, IR[#add], TY[#i64], p_re, p_sh, 0, 0, 0);
+    (b8, q_sh) = irb_emit(b8, IR[#shl], TY[#i64], v_q, c3, 0, 0, 0);
+    (b8, q_adr) = irb_emit(b8, IR[#add], TY[#i64], p_re, q_sh, 0, 0, 0);
+    (b8, v_ur) = irb_emit(b8, IR[#load_f64], TY[#f64], p_adr, 0, 0, 0, 0);
+    (b8, v_qr) = irb_emit(b8, IR[#load_f64], TY[#f64], q_adr, 0, 0, 0, 0);
+    (b8, v_vr) = irb_emit(b8, IR[#fmul], TY[#f64], v_qr, bp_wr, 0, 0, 0);
+    (b8, v_add) = irb_emit(b8, IR[#fadd], TY[#f64], v_ur, v_vr, 0, 0, 0);
+    (b8, v_sub) = irb_emit(b8, IR[#fsub], TY[#f64], v_ur, v_vr, 0, 0, 0);
+    (b8, _) = irb_emit(b8, IR[#store_f64], TY[#i64], p_adr, v_add, 0, 0, 0);
+    (b8, _) = irb_emit(b8, IR[#store_f64], TY[#i64], q_adr, v_sub, 0, 0, 0);
+    b8 = if inject_fast_call {
+        (b8a, cs, cn) = irb_push_call_args(b8, [bp_k]);
+        (b8b, _) = irb_emit(b8a, IR[#call], TY[#i64], 1, cs, cn, 0, 0);
+        b8b
+    } else { b8 };
+    (b8, j_fast) = irb_emit_jmp_placeholder(b8);
+    (irb_close_block(b8), j_fast)
+}
+
+/// Builds a synthetic radix-2 FFT butterfly loop with guarded `tw[k*step]` read, guarded `re[p]`/`re[q]`
+/// paired reads and writes, slow-path fallback, and loop-carried `uniq` flag.
+local build_radix2_butterfly_fn(iv_step: int, inject_fast_call: bool, cryptosafe: bool) -> IrFunc {
+    b0 = irb_new(cryptosafe);
+    (b0, p_re) = irb_param(b0, 0, 0);
+    (b0, p_len) = irb_param(b0, 1, 0);
+    (b0, p_uniq) = irb_param(b0, 2, 0);
+    (b0, p_tw) = irb_param(b0, 3, 0);
+    (b0, p_twlen) = irb_param(b0, 4, 0);
+    (b0, p_half) = irb_param(b0, 5, 0);
+    (b0, p_i) = irb_param(b0, 6, 0);
+    (b0, p_step) = irb_param(b0, 7, 0);
+    (b0, c0) = irb_const_i64(b0, 0);
+    (b0, c_step) = irb_const_i64(b0, iv_step);
+    (b0, c3) = irb_const_i64(b0, 3);
+    (b0, cf0) = irb_emit(b0, IR[#const_f64], TY[#f64], 0, 0, 0, 0, 0);
+    (b0, j_pre) = irb_emit_jmp_placeholder(b0);
+    b0 = irb_close_block(b0);
+    // Block 1: header (then=2)
+    (b1, blk_hdr) = irb_open_block(b0);
+    (b1, bp_k) = irb_block_param(b1);
+    (b1, bp_u) = irb_block_param(b1);
+    (b1, h_cmp) = irb_emit(b1, IR[#cmp], TY[#i64], bp_k, p_half, CC[#l], 0, 0);
+    (b1, br_hdr) = irb_emit_br_placeholder(b1, h_cmp, 2);
+    b1 = irb_patch_jmp_phi(irb_close_block(b1), j_pre, blk_hdr, [bp_k, bp_u], [c0, p_uniq]);
+    // Block 2: body entry -> tw = k * step; check tw < tw_len (then=3)
+    (b2, _blk_b0) = irb_open_block(b1);
+    (b2, tw_idx) = irb_emit(b2, IR[#mul], TY[#i64], bp_k, p_step, 0, 0, 0);
+    (b2, tw_ok) = irb_emit(b2, IR[#cmp], TY[#i64], tw_idx, p_twlen, CC[#b], 0, 0);
+    (b2, br_tw) = irb_emit_br_placeholder(b2, tw_ok, 3);
+    b2 = irb_close_block(b2);
+    // Block 3: tw fast load
+    (b3, _blk_tw_f) = irb_open_block(b2);
+    (b3, tw_sh) = irb_emit(b3, IR[#shl], TY[#i64], tw_idx, c3, 0, 0, 0);
+    (b3, tw_adr) = irb_emit(b3, IR[#add], TY[#i64], p_tw, tw_sh, 0, 0, 0);
+    (b3, tw_val) = irb_emit(b3, IR[#load_f64], TY[#f64], tw_adr, 0, 0, 0, 0);
+    (b3, j_tw_f) = irb_emit_jmp_placeholder(b3);
+    b3 = irb_close_block(b3);
+    // Block 4: tw slow oob
+    (b4, blk_tw_s) = irb_open_block(b3);
+    (b4, j_tw_s) = irb_emit_jmp_placeholder(b4);
+    b4 = irb_patch_br_else(irb_close_block(b4), br_tw, blk_tw_s);
+    // Block 5: tw merge -> p = i + k, q = p + half; check p < len (then=6)
+    (b5, blk_m1) = irb_open_block(b4);
+    (b5, bp_wr) = irb_emit(b5, IR[#block_param], TY[#f64], 0, 0, 0, 0, 0);
+    (b5, v_p) = irb_emit(b5, IR[#add], TY[#i64], p_i, bp_k, 0, 0, 0);
+    (b5, v_q) = irb_emit(b5, IR[#add], TY[#i64], v_p, p_half, 0, 0, 0);
+    (b5, p_ok) = irb_emit(b5, IR[#cmp], TY[#i64], v_p, p_len, CC[#b], 0, 0);
+    (b5, br_p) = irb_emit_br_placeholder(b5, p_ok, 6);
+    b5 = irb_patch_jmp_phi(irb_close_block(b5), j_tw_f, blk_m1, [bp_wr], [tw_val]);
+    b5 = irb_patch_jmp_phi(b5, j_tw_s, blk_m1, [bp_wr], [cf0]);
+    // Block 6: check q < len (then=7)
+    (b6, _blk_qchk) = irb_open_block(b5);
+    (b6, q_ok) = irb_emit(b6, IR[#cmp], TY[#i64], v_q, p_len, CC[#b], 0, 0);
+    (b6, br_q) = irb_emit_br_placeholder(b6, q_ok, 7);
+    b6 = irb_close_block(b6);
+    // Block 7: check uniq != 0 (then=8)
+    (b7, _blk_uchk) = irb_open_block(b6);
+    (b7, br_u) = irb_emit_br_placeholder(b7, bp_u, 8);
+    b7 = irb_close_block(b7);
+    (b8, j_fast) = emit_radix2_fast_blk(b7, p_re, v_p, v_q, c3, bp_wr, bp_k, inject_fast_call);
+    // Block 9: slow path
+    (b9, blk_slow) = irb_open_block(b8);
+    (b9, j_slow) = irb_emit_jmp_placeholder(b9);
+    b9 = irb_patch_br_else(irb_close_block(b9), br_p, blk_slow);
+    b9 = irb_patch_br_else(irb_patch_br_else(b9, br_q, blk_slow), br_u, blk_slow);
+    // Block 10: latch
+    (b10, blk_lat) = irb_open_block(b9);
+    (b10, bp_u2) = irb_block_param(b10);
+    (b10, k_nxt) = irb_emit(b10, IR[#add], TY[#i64], bp_k, c_step, 0, 0, 0);
+    (b10, j_lat) = irb_emit_jmp_placeholder(b10);
+    b10 = irb_patch_jmp_phi(irb_close_block(b10), j_fast, blk_lat, [bp_u2], [bp_u]);
+    b10 = irb_patch_jmp_phi(b10, j_slow, blk_lat, [bp_u2], [c0]);
+    b10 = irb_patch_jmp_phi(b10, j_lat, blk_hdr, [bp_k, bp_u], [k_nxt, bp_u2]);
+    // Block 11: exit
+    (b11, blk_ex) = irb_open_block(b10);
+    (b11, _) = irb_emit(b11, IR[#ret], TY[#i64], bp_u, 0, 0, 0, 0);
+    irb_finish(irb_patch_br_else(irb_close_block(b11), br_hdr, blk_ex))
+}
+
+/// Builds a synthetic loop with loop-carried `f64` twiddle recurrence (`wr' = wr * wlen_r`, like
+/// `fft2d_conv`).
+local build_recurrence_twiddle_fn() -> IrFunc {
+    b0 = irb_new(false);
+    (b0, p_re) = irb_param(b0, 0, 0);
+    (b0, p_len) = irb_param(b0, 1, 0);
+    (b0, p_uniq) = irb_param(b0, 2, 0);
+    (b0, p_half) = irb_param(b0, 3, 0);
+    (b0, p_wlen) = irb_emit(b0, IR[#param], TY[#f64], 4, 0, 0, 0, 0);
+    (b0, c0) = irb_const_i64(b0, 0);
+    (b0, c1) = irb_const_i64(b0, 1);
+    (b0, c3) = irb_const_i64(b0, 3);
+    (b0, cf1) = irb_emit(b0, IR[#const_f64], TY[#f64], 0, 0, 0, 4607182418800017408, 0);
+    (b0, j_pre) = irb_emit_jmp_placeholder(b0);
+    b0 = irb_close_block(b0);
+    // Block 1: header (then=2)
+    (b1, blk_hdr) = irb_open_block(b0);
+    (b1, bp_k) = irb_block_param(b1);
+    (b1, bp_u) = irb_block_param(b1);
+    (b1, bp_wr) = irb_emit(b1, IR[#block_param], TY[#f64], 0, 0, 0, 0, 0);
+    (b1, h_cmp) = irb_emit(b1, IR[#cmp], TY[#i64], bp_k, p_half, CC[#l], 0, 0);
+    (b1, br_hdr) = irb_emit_br_placeholder(b1, h_cmp, 2);
+    b1 = irb_patch_jmp_phi(irb_close_block(b1), j_pre, blk_hdr, [bp_k, bp_u, bp_wr], [c0, p_uniq, cf1]);
+    // Block 2: bounds check (then=3)
+    (b2, _blk_b0) = irb_open_block(b1);
+    (b2, v_ok) = irb_emit(b2, IR[#cmp], TY[#i64], bp_k, p_len, CC[#b], 0, 0);
+    (b2, br_b) = irb_emit_br_placeholder(b2, v_ok, 3);
+    b2 = irb_close_block(b2);
+    // Block 3: uniq check (then=4)
+    (b3, _blk_u) = irb_open_block(b2);
+    (b3, br_u) = irb_emit_br_placeholder(b3, bp_u, 4);
+    b3 = irb_close_block(b3);
+    // Block 4: fast load/mul/store
+    (b4, _blk_f) = irb_open_block(b3);
+    (b4, sh) = irb_emit(b4, IR[#shl], TY[#i64], bp_k, c3, 0, 0, 0);
+    (b4, adr) = irb_emit(b4, IR[#add], TY[#i64], p_re, sh, 0, 0, 0);
+    (b4, x0) = irb_emit(b4, IR[#load_f64], TY[#f64], adr, 0, 0, 0, 0);
+    (b4, x1) = irb_emit(b4, IR[#fmul], TY[#f64], x0, bp_wr, 0, 0, 0);
+    (b4, _) = irb_emit(b4, IR[#store_f64], TY[#i64], adr, x1, 0, 0, 0);
+    (b4, j_f) = irb_emit_jmp_placeholder(b4);
+    b4 = irb_close_block(b4);
+    // Block 5: slow
+    (b5, blk_s) = irb_open_block(b4);
+    (b5, j_s) = irb_emit_jmp_placeholder(b5);
+    b5 = irb_patch_br_else(irb_patch_br_else(irb_close_block(b5), br_b, blk_s), br_u, blk_s);
+    // Block 6: latch
+    (b6, blk_lat) = irb_open_block(b5);
+    (b6, bp_u2) = irb_block_param(b6);
+    (b6, k_nxt) = irb_emit(b6, IR[#add], TY[#i64], bp_k, c1, 0, 0, 0);
+    (b6, wr_nxt) = irb_emit(b6, IR[#fmul], TY[#f64], bp_wr, p_wlen, 0, 0, 0);
+    (b6, j_lat) = irb_emit_jmp_placeholder(b6);
+    b6 = irb_patch_jmp_phi(irb_close_block(b6), j_f, blk_lat, [bp_u2], [bp_u]);
+    b6 = irb_patch_jmp_phi(b6, j_s, blk_lat, [bp_u2], [c0]);
+    b6 = irb_patch_jmp_phi(b6, j_lat, blk_hdr, [bp_k, bp_u, bp_wr], [k_nxt, bp_u2, wr_nxt]);
+    // Block 7: exit
+    (b7, blk_ex) = irb_open_block(b6);
+    (b7, _) = irb_emit(b7, IR[#ret], TY[#f64], bp_wr, 0, 0, 0, 0);
+    irb_finish(irb_patch_br_else(irb_close_block(b7), br_hdr, blk_ex))
+}
+
+/// Builds a negative-control loop with a data-dependent interior branch (must NOT version).
+local build_data_dep_branch_fn() -> IrFunc {
+    b0 = irb_new(false);
+    (b0, p_re) = irb_param(b0, 0, 0);
+    (b0, p_len) = irb_param(b0, 1, 0);
+    (b0, p_half) = irb_param(b0, 2, 0);
+    (b0, c0) = irb_const_i64(b0, 0);
+    (b0, c1) = irb_const_i64(b0, 1);
+    (b0, c3) = irb_const_i64(b0, 3);
+    (b0, j_pre) = irb_emit_jmp_placeholder(b0);
+    b0 = irb_close_block(b0);
+    (b1, blk_hdr) = irb_open_block(b0);
+    (b1, bp_k) = irb_block_param(b1);
+    (b1, h_cmp) = irb_emit(b1, IR[#cmp], TY[#i64], bp_k, p_half, CC[#l], 0, 0);
+    (b1, br_hdr) = irb_emit_br_placeholder(b1, h_cmp, 2);
+    b1 = irb_patch_jmp_phi(irb_close_block(b1), j_pre, blk_hdr, [bp_k], [c0]);
+    (b2, _blk_b0) = irb_open_block(b1);
+    (b2, sh) = irb_emit(b2, IR[#shl], TY[#i64], bp_k, c3, 0, 0, 0);
+    (b2, adr) = irb_emit(b2, IR[#add], TY[#i64], p_re, sh, 0, 0, 0);
+    (b2, dv) = irb_emit(b2, IR[#load_i64], TY[#i64], adr, 0, 0, 0, 0);
+    (b2, d_ok) = irb_emit(b2, IR[#cmp], TY[#i64], dv, p_len, CC[#b], 0, 0);
+    (b2, br_d) = irb_emit_br_placeholder(b2, d_ok, 3);
+    b2 = irb_close_block(b2);
+    (b3, _blk_t) = irb_open_block(b2);
+    (b3, j_t) = irb_emit_jmp_placeholder(b3);
+    b3 = irb_close_block(b3);
+    (b4, blk_f) = irb_open_block(b3);
+    (b4, j_f) = irb_emit_jmp_placeholder(b4);
+    b4 = irb_patch_br_else(irb_close_block(b4), br_d, blk_f);
+    (b5, blk_lat) = irb_open_block(b4);
+    (b5, k_nxt) = irb_emit(b5, IR[#add], TY[#i64], bp_k, c1, 0, 0, 0);
+    (b5, j_lat) = irb_emit_jmp_placeholder(b5);
+    b5 = irb_patch_jmp_phi(irb_close_block(b5), j_t, blk_lat, [], []);
+    b5 = irb_patch_jmp_phi(b5, j_f, blk_lat, [], []);
+    b5 = irb_patch_jmp_phi(b5, j_lat, blk_hdr, [bp_k], [k_nxt]);
+    (b6, blk_ex) = irb_open_block(b5);
+    (b6, _) = irb_emit(b6, IR[#ret], TY[#i64], bp_k, 0, 0, 0, 0);
+    irb_finish(irb_patch_br_else(irb_close_block(b6), br_hdr, blk_ex))
+}
+
+local has_branchless_f64_body(f: IrFunc) -> bool = loop b {
+    initial .hit = false;
+    while b < f.num_blocks && !hit;
+    (st, ln) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+    if ln >= 6 && gi(f.ops, st + ln - 1, -1) == IR[#jmp] {
+        sc = loop k {
+            initial .fm = 0;
+            initial .calls = 0;
+            while k < ln - 1;
+            oo = gi(f.ops, st + k, -1);
+            fm' = fm + (if oo == IR[#load_f64] || oo == IR[#store_f64] then 1 else 0);
+            calls' = calls + (if oo == IR[#call] || oo == IR[#call_word] then 1 else 0);
+        };
+        hit' = sc.fm >= 4 && sc.calls == 0;
+    };
+}.hit;
+
+main(m: MainArgs) -> int {
+    _ = m;
+    z = fft_butterfly_stats_zero();
+    ok0 = z.loops_analyzed == 0 && z.loops_versioned == 0 && z.fns_skipped_cryptosafe == 0;
+    // 1. Positive radix-2 butterfly firing + strict x64 verification + idempotency
+    f_r2 = build_radix2_butterfly_fn(1, false, false);
+    (f_r2_opt, st_r2) = optimize_fft_butterfly_fn(f_r2);
+    (f_r2_opt2, st_r2_2) = optimize_fft_butterfly_fn(f_r2_opt);
+    ok1 = is_valid_ir(f_r2)
+        && st_r2.loops_versioned == 1
+        && st_r2.guards_hoisted == 4
+        && st_r2.f64_mem_ops_hoisted == 5
+        && has_branchless_f64_body(f_r2_opt)
+        && verify_x64_strict(f_r2_opt)
+        && st_r2_2.loops_versioned == 0
+        && f_r2_opt2.ops.len == f_r2_opt.ops.len;
+    // 2. Positive loop-carried f64 twiddle recurrence (`fft2d_conv` pattern)
+    f_rec = build_recurrence_twiddle_fn();
+    (f_rec_opt, st_rec) = optimize_fft_butterfly_fn(f_rec);
+    ok2 = is_valid_ir(f_rec)
+        && st_rec.loops_versioned == 1
+        && st_rec.guards_hoisted == 2
+        && st_rec.f64_mem_ops_hoisted == 2
+        && verify_x64_strict(f_rec_opt);
+    // 3. Negative controls: @cryptosafe skip, call on fast path, non-unit step, data-dep branch
+    f_cs = build_radix2_butterfly_fn(1, false, true);
+    (f_cs_opt, st_cs) = optimize_fft_butterfly_fn(f_cs);
+    ok_cs = st_cs.fns_skipped_cryptosafe == 1
+        && st_cs.loops_versioned == 0
+        && f_cs_opt.ops.len == f_cs.ops.len;
+    f_call = build_radix2_butterfly_fn(1, true, false);
+    (f_call_opt, st_call) = optimize_fft_butterfly_fn(f_call);
+    ok_call = is_valid_ir(f_call) && st_call.loops_versioned == 0 && f_call_opt.ops.len == f_call.ops.len;
+    f_step2 = build_radix2_butterfly_fn(2, false, false);
+    (f_step2_opt, st_step2) = optimize_fft_butterfly_fn(f_step2);
+    ok_step2 = is_valid_ir(f_step2)
+        && st_step2.loops_versioned == 0
+        && f_step2_opt.ops.len == f_step2.ops.len;
+    f_dd = build_data_dep_branch_fn();
+    (f_dd_opt, st_dd) = optimize_fft_butterfly_fn(f_dd);
+    ok_dd = is_valid_ir(f_dd) && st_dd.loops_versioned == 0 && f_dd_opt.ops.len == f_dd.ops.len;
+    // 4. Workspace runner
+    (ws_out, ws_st) = optimize_fft_butterfly_workspace([f_r2, f_rec, f_cs, f_step2]);
+    ok_ws = ws_out.len == 4
+        && ws_st.loops_versioned == 2
+        && ws_st.fns_skipped_cryptosafe == 1
+        && ws_st.guards_hoisted == 6;
+    if ok0 && ok1 && ok2 && ok_cs && ok_call && ok_step2 && ok_dd && ok_ws { 0 } else { 1 }
+}

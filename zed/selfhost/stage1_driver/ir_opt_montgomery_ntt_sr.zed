@@ -1,0 +1,494 @@
+//! Standalone Low-ZIR Barrett/Montgomery Constant-Modulus Strength Reduction & NTT Fusion (`PortCaps = []`).
+//! 1. Straight-line pow2 `mul -> shl`, nested shift-chain fusion, and proven-bounded Barrett `div`/`mod`.
+//! 2. Guarded 61-bit Barrett `div`/`mod` diamonds (`x <=u X_lim < S1_BI_TAG_VAL`) for 60-bit NTT products.
+//! 3. Branchless modular butterfly diamond -> `IR[#select]` if-conversion. Skips `@cryptosafe` verbatim.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2};
+import ir_validate.{ir_build_block_map, ir_validate};
+import lower_bigint.{BI_RELOC};
+import stage1_driver.ir_opt_montgomery_ntt_sr_helpers.{
+    BarrettPlan,
+    IrBuf,
+    MNT_K,
+    compute_barrett_plan,
+    compute_u61_bounds,
+    emit_barrett_body,
+    emit_guarded_barrett_diamond,
+    floor_log2_pos,
+    ir_buf_build_fn,
+    ir_buf_copy_range,
+    ir_buf_empty,
+    ir_buf_k,
+    ir_buf_push,
+    ir_buf_sel,
+};
+
+/// Summary counters returned by [optimize_montgomery_ntt_sr_fn] and [optimize_montgomery_ntt_sr_workspace].
+struct MontNttSrStats {
+    barrett_straight: int,
+    barrett_guarded: int,
+    pow2_mul_fused: int,
+    shift_chains_fused: int,
+    mod_selects_folded: int,
+    fns_skipped_cryptosafe: int,
+}
+
+/// Returns a zeroed [MontNttSrStats] record.
+mont_ntt_sr_stats_zero() -> MontNttSrStats = MontNttSrStats(
+    barrett_straight: 0,
+    barrett_guarded: 0,
+    pow2_mul_fused: 0,
+    shift_chains_fused: 0,
+    mod_selects_folded: 0,
+    fns_skipped_cryptosafe: 0,
+);
+
+local add_stats(a: MontNttSrStats, b: MontNttSrStats) -> MontNttSrStats = MontNttSrStats(
+    barrett_straight: a.barrett_straight + b.barrett_straight,
+    barrett_guarded: a.barrett_guarded + b.barrett_guarded,
+    pow2_mul_fused: a.pow2_mul_fused + b.pow2_mul_fused,
+    shift_chains_fused: a.shift_chains_fused + b.shift_chains_fused,
+    mod_selects_folded: a.mod_selects_folded + b.mod_selects_folded,
+    fns_skipped_cryptosafe: a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+);
+
+local is_shift_op(op: int) -> bool = op == IR[#shl] || op == IR[#shr] || op == IR[#sar];
+
+/// Rewrites one straight-line instruction [i] for pow2-mul, shift-chain, or proven-bounded Barrett SR.
+local rewrite_straight_one(fn: IrFunc, hi: [int], co: IrBuf, cm: [int], i: int) -> (IrBuf, int, int) {
+    (op, ty, im, sc) = (gi(fn.ops, i, 0), gi(fn.types, i, 0), gi(fn.imm, i, 0), gi(fn.secret, i, 0));
+    (u0, u1, u2) = (gi(fn.a0, i, 0), gi(fn.a1, i, 0), gi(fn.a2, i, 0));
+    r0 = if ir_uses_a0(op) then gi(cm, u0, u0) else u0;
+    r1 = if ir_uses_a1(op) then gi(cm, u1, u1) else u1;
+    r2 = if ir_uses_a2(op) then gi(cm, u2, u2) else u2;
+    if sc == 0 && im == 0 && op == IR[#mul] {
+        (c1, c0) = (gi(fn.ops, u1, -1) == IR[#const_i64], gi(fn.ops, u0, -1) == IR[#const_i64]);
+        kv = if c1 then gi(fn.imm, u1, 0) else if c0 then gi(fn.imm, u0, 0) else 0;
+        xv = if c1 then r0 else r1;
+        if kv >= 2 && bitAnd(kv, kv - 1) == 0 {
+            (o1, ks) = ir_buf_k(co, floor_log2_pos(kv));
+            (o2, nid) = ir_buf_push(o1, IR[#shl], TY[#i64], xv, ks, 0, 0, 0);
+            (o2, nid, 2)
+        } else {
+            (o1, nid) = ir_buf_push(co, op, ty, r0, r1, r2, im, sc);
+            (o1, nid, 0)
+        }
+    } else if sc == 0 && im == 0 && is_shift_op(op) && gi(fn.ops, u1, -1) == IR[#const_i64] {
+        k2 = gi(fn.imm, u1, -1);
+        ok_in = gi(fn.ops, u0, -1) == op
+            && gi(fn.imm, u0, 1) == 0
+            && gi(fn.secret, u0, 1) == 0
+            && gi(fn.ops, gi(fn.a1, u0, -1), -1) == IR[#const_i64];
+        k1 = if ok_in then gi(fn.imm, gi(fn.a1, u0, -1), -1) else -1;
+        if ok_in && k1 >= 0 && k2 >= 0 && k1 + k2 <= 63 {
+            (o1, ks) = ir_buf_k(co, k1 + k2);
+            (o2, nid) = ir_buf_push(o1, op, TY[#i64], gi(cm, gi(fn.a0, u0, 0), 0), ks, 0, 0, 0);
+            (o2, nid, 3)
+        } else {
+            (o1, nid) = ir_buf_push(co, op, ty, r0, r1, r2, im, sc);
+            (o1, nid, 0)
+        }
+    } else if sc == 0
+        && im == 0
+        && (op == IR[#div] || op == IR[#mod])
+        && gi(fn.ops, u1, -1) == IR[#const_i64] {
+        (hx, p) = (gi(hi, u0, -1), compute_barrett_plan(gi(fn.imm, u1, 0)));
+        if p.valid && hx >= 0 && (p.is_pow2 || hx <= p.x2_lim) {
+            (o1, nid) = emit_barrett_body(
+                co,
+                op,
+                r0,
+                p,
+                !p.is_pow2 && hx <= MNT_K[#max_u31],
+                p.is_pow2 || hx <= p.x1_lim,
+            );
+            (o1, nid, 1)
+        } else {
+            (o1, nid) = ir_buf_push(co, op, ty, r0, r1, r2, im, sc);
+            (o1, nid, 0)
+        }
+    } else {
+        (o1, nid) = ir_buf_push(co, op, ty, r0, r1, r2, im, sc);
+        (o1, nid, 0)
+    }
+}
+
+/// Phase A: straight-line Barrett/pow2 `div`/`mod`, pow2 `mul -> shl`, and shift-chain fusion.
+local straight_barrett_and_shift_sr(fn: IrFunc) -> (IrFunc, int, int, int) {
+    hi = compute_u61_bounds(fn);
+    st = loop b {
+        initial .o = ir_buf_empty();
+        initial .nbl: [int] = [];
+        initial .o2n = fill_ints(fn.ops.len, -1);
+        initial .c_bar = 0;
+        initial .c_mul = 0;
+        initial .c_sh = 0;
+        while b < fn.num_blocks;
+        (bs, l, st0) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0), o.ops.len);
+        sub = loop k {
+            initial .co = o;
+            initial .cm = o2n;
+            initial .cb = c_bar;
+            initial .cu = c_mul;
+            initial .cs = c_sh;
+            while k < l;
+            (no, nid, kind) = rewrite_straight_one(fn, hi, co, cm, bs + k);
+            (co', cm') = (no, si(cm, bs + k, nid));
+            cb' = if kind == 1 then cb + 1 else cb;
+            cu' = if kind == 2 then cu + 1 else cu;
+            cs' = if kind == 3 then cs + 1 else cs;
+        };
+        (o', o2n', c_bar', c_mul', c_sh') = (sub.co, sub.cm, sub.cb, sub.cu, sub.cs);
+        nbl*.push(sub.co.ops.len - st0);
+    };
+    if st.c_bar + st.c_mul + st.c_sh == 0 { (fn, 0, 0, 0) } else {
+        opt = ir_buf_build_fn(
+            fn,
+            st.nbl,
+            st.o,
+            for v in fn.call_args { gi(st.o2n, v, -1) },
+            for v in fn.phi_dsts { gi(st.o2n, v, -1) },
+            for v in fn.phi_srcs { gi(st.o2n, v, -1) },
+        );
+        if ir_validate(opt) is [int] then (opt, st.c_bar, st.c_mul, st.c_sh) else (fn, 0, 0, 0)
+    }
+}
+
+/// Splits one constant `div`/`mod` at [ti] in block [tb] into a 4-block 61-bit Barrett diamond.
+local split_one_barrett(fn: IrFunc, tb: int, ti: int, p: BarrettPlan) -> (IrFunc, int, bool) {
+    (n, nb) = (fn.ops.len, fn.num_blocks);
+    st = loop b {
+        initial .o = ir_buf_empty();
+        initial .nbl: [int] = [];
+        initial .o2n = fill_ints(n, -1);
+        initial .pd = fn.phi_dsts;
+        initial .ps = fn.phi_srcs;
+        initial .next_i = n;
+        while b < nb;
+        (bs, bl) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+        if b != tb {
+            st0 = o.ops.len;
+            (o1, m1) = ir_buf_copy_range(fn, o, o2n, bs, bs + bl, tb, 3);
+            (o', o2n') = (o1, m1);
+            nbl*.push(o1.ops.len - st0);
+        } else {
+            pre_st = o.ops.len;
+            (po, pm) = ir_buf_copy_range(fn, o, o2n, bs, ti, tb, 3);
+            (xv, dv) = (gi(pm, gi(fn.a0, ti, 0), 0), gi(pm, gi(fn.a1, ti, 0), 0));
+            (j0, pd1, ps1, f_st, s_st, j_st, bp) = emit_guarded_barrett_diamond(
+                po,
+                fn,
+                ti,
+                xv,
+                dv,
+                tb,
+                pd,
+                ps,
+                p,
+            );
+            (so, sm) = ir_buf_copy_range(fn, j0, si(pm, ti, bp), ti + 1, bs + bl, tb, 3);
+            (o', o2n', pd', ps', next_i') = (so, sm, pd1, ps1, bp + 1);
+            nbl' = nbl.push(f_st - pre_st).push(s_st - f_st).push(j_st - s_st).push(so.ops.len - j_st);
+        };
+    };
+    pd0 = for k in 0..<st.pd.len {
+        if k < fn.phi_dsts.len then gi(st.o2n, gi(st.pd, k, -1), -1) else gi(st.pd, k, -1)
+    };
+    ps0 = for k in 0..<st.ps.len {
+        if k < fn.phi_srcs.len then gi(st.o2n, gi(st.ps, k, -1), -1) else gi(st.ps, k, -1)
+    };
+    opt = ir_buf_build_fn(fn, st.nbl, st.o, for v in fn.call_args { gi(st.o2n, v, -1) }, pd0, ps0);
+    if ir_validate(opt) is [int] then (opt, st.next_i, true) else (fn, fn.ops.len, false)
+}
+
+/// Phase B: guarded 61-bit Barrett strength reduction for remaining constant `div`/`mod` instructions.
+local guarded_barrett_sr(fn: IrFunc) -> (IrFunc, int) {
+    res = loop {
+        initial .cur = fn;
+        initial .scan = 0;
+        initial .sp = 0;
+        while sp < MNT_K[#max_splits] && scan < cur.ops.len;
+        found = loop {
+            initial k = scan;
+            initial .hit = -1;
+            while k < cur.ops.len && hit < 0;
+            (op, im, u1) = (gi(cur.ops, k, -1), gi(cur.imm, k, 0), gi(cur.a1, k, -1));
+            p = if gi(cur.ops, u1, -1) == IR[#const_i64] then compute_barrett_plan(
+                gi(cur.imm, u1, 0),
+            ) else compute_barrett_plan(0);
+            ok = (op == IR[#div] || op == IR[#mod])
+                && (im == 0 || im == BI_RELOC[#ir_int_checked])
+                && gi(cur.secret, k, 0) == 0
+                && p.valid;
+            hit' = if ok then k else -1;
+            k' = k + 1;
+        }.hit;
+        if found < 0 {
+            scan' = cur.ops.len;
+        } else {
+            match ir_build_block_map(cur) {
+                #invalidIr -> {
+                    scan' = cur.ops.len;
+                },
+                vblk -> {
+                    p = compute_barrett_plan(gi(cur.imm, gi(cur.a1, found, 0), 0));
+                    (nxt, nsc, did) = split_one_barrett(cur, gi(vblk, found, 0), found, p);
+                    (cur', scan', sp') = (nxt, nsc, if did then sp + 1 else sp);
+                },
+            };
+        };
+    };
+    (res.cur, res.sp)
+}
+
+/// Computes incoming CFG edge count per block for [fn].
+local block_pred_counts(fn: IrFunc) -> [int] = loop b {
+    initial .p = fill_ints(fn.num_blocks, 0);
+    while b < fn.num_blocks;
+    bl = gi(fn.block_len, b, 0);
+    if bl > 0 {
+        ti = gi(fn.block_start, b, 0) + bl - 1;
+        op = gi(fn.ops, ti, -1);
+        if op == IR[#jmp] {
+            t = gi(fn.a0, ti, -1);
+            if t >= 0 && t < fn.num_blocks {
+                p' = si(p, t, gi(p, t, 0) + 1);
+            };
+        } else if op == IR[#br_if] {
+            (t1, t2) = (gi(fn.a1, ti, -1), gi(fn.a2, ti, -1));
+            p1 = if t1 >= 0 && t1 < fn.num_blocks then si(p, t1, gi(p, t1, 0) + 1) else p;
+            p' = if t2 >= 0 && t2 < fn.num_blocks then si(p1, t2, gi(p1, t2, 0) + 1) else p1;
+        };
+    };
+}.p;
+
+/// Returns `true` iff instruction [i] is a pure non-trapping integer op safe to hoist into `IR[#select]`.
+local is_pure_select_op(fn: IrFunc, hi: [int], i: int) -> bool {
+    (op, im, sc) = (gi(fn.ops, i, -1), gi(fn.imm, i, 0), gi(fn.secret, i, 0));
+    pure_op = op == IR[#const_i64]
+        || op == IR[#add]
+        || op == IR[#sub]
+        || op == IR[#and]
+        || op == IR[#or]
+        || op == IR[#xor]
+        || op == IR[#neg]
+        || op == IR[#shl]
+        || op == IR[#shr]
+        || op == IR[#sar]
+        || op == IR[#cmp]
+        || op == IR[#select];
+    if sc != 0 || !pure_op { false } else if op == IR[#const_i64] || im == 0 { true } else if im
+        == BI_RELOC[#ir_int_checked]
+        && (op == IR[#sub] || op == IR[#add]) {
+        (u0, u1) = (gi(fn.a0, i, -1), gi(fn.a1, i, -1));
+        h0 = gi(hi, u0, -1);
+        if h0 >= 0 && gi(fn.ops, u1, -1) == IR[#const_i64] {
+            c = gi(fn.imm, u1, -1);
+            c >= 0 && c <= MNT_K[#max_u31] && h0 <= MNT_K[#max_u61] - c
+        } else { false }
+    } else { false }
+}
+
+/// Validates one arm [arm_b] of a candidate 2-arm diamond jumping to join with 1 phi value.
+local check_diamond_arm(fn: IrFunc, hi: [int], preds: [int], arm_b: int) -> (bool, int, int, int) {
+    no = (false, -1, -1, -1);
+    if arm_b <= 0 || gi(preds, arm_b, 0) != 1 { no } else {
+        (bs, bl) = (gi(fn.block_start, arm_b, 0), gi(fn.block_len, arm_b, 0));
+        if bl < 1 || bl - 1 > MNT_K[#max_sel_ops] { no } else {
+            ti = bs + bl - 1;
+            if gi(fn.ops, ti, -1) != IR[#jmp] || gi(fn.a2, ti, 0) != 1 { no } else {
+                ok_ops = loop k {
+                    initial .ok = true;
+                    while k < bl - 1 && ok;
+                    ok' = is_pure_select_op(fn, hi, bs + k);
+                }.ok;
+                if !ok_ops { no } else {
+                    pi = gi(fn.a1, ti, -1);
+                    (true, gi(fn.a0, ti, -1), gi(fn.phi_dsts, pi, -1), gi(fn.phi_srcs, pi, -1))
+                }
+            }
+        }
+    }
+}
+
+/// Copies instruction range `[lo..hi)` remapping SSA operands via [m0] and branch targets via [bmap].
+local copy_bmap_slice(fn: IrFunc, o0: IrBuf, m0: [int], bmap: [int], lo: int, hi: int, strip_chk: bool) -> (
+    IrBuf,
+    [int],
+) {
+    st = loop {
+        initial k = lo;
+        initial .co = o0;
+        initial .cm = m0;
+        while k < hi;
+        op = gi(fn.ops, k, 0);
+        (u0, u1, u2) = (gi(fn.a0, k, 0), gi(fn.a1, k, 0), gi(fn.a2, k, 0));
+        r0 = if op == IR[#jmp] then gi(bmap, u0, u0) else if ir_uses_a0(op) then gi(cm, u0, u0) else u0;
+        r1 = if op == IR[#br_if] then gi(bmap, u1, u1) else if ir_uses_a1(op) then gi(cm, u1, u1) else u1;
+        r2 = if op == IR[#br_if] then gi(bmap, u2, u2) else if ir_uses_a2(op) then gi(cm, u2, u2) else u2;
+        im = if strip_chk && op != IR[#const_i64] then 0 else gi(fn.imm, k, 0);
+        (co', id) = ir_buf_push(co, op, gi(fn.types, k, 0), r0, r1, r2, im, gi(fn.secret, k, 0));
+        cm' = si(cm, k, id);
+        k' = k + 1;
+    };
+    (st.co, st.cm)
+}
+
+/// Folds one matched 2-arm diamond `(b0 -> bt/bf -> bj)` into straight-line `IR[#select]` in block [b0].
+local fold_one_diamond(fn: IrFunc, b0: int, bt: int, bf: int, bj: int, bp_j: int, vt: int, vf: int) -> (
+    IrFunc,
+    bool,
+) {
+    (n, nb) = (fn.ops.len, fn.num_blocks);
+    bmap = loop b {
+        initial .bm = fill_ints(nb, -1);
+        initial .nxt = 0;
+        while b < nb;
+        if b != bt && b != bf && b != bj {
+            (bm', nxt') = (si(bm, b, nxt), nxt + 1);
+        };
+    }.bm;
+    st = loop b {
+        initial .o = ir_buf_empty();
+        initial .nbl: [int] = [];
+        initial .o2n = fill_ints(n, -1);
+        while b < nb;
+        if b != bt && b != bf && b != bj {
+            (bs, bl, st0) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0), o.ops.len);
+            if b != b0 {
+                (o1, m1) = copy_bmap_slice(fn, o, o2n, bmap, bs, bs + bl, false);
+                (o', o2n') = (o1, m1);
+                nbl*.push(o1.ops.len - st0);
+            } else {
+                (o1, m1) = copy_bmap_slice(fn, o, o2n, bmap, bs, bs + bl - 1, false);
+                cond_v = gi(m1, gi(fn.a0, bs + bl - 1, 0), 0);
+                (tbs, tbl) = (gi(fn.block_start, bt, 0), gi(fn.block_len, bt, 0));
+                (fbs, fbl) = (gi(fn.block_start, bf, 0), gi(fn.block_len, bf, 0));
+                (jbs, jbl) = (gi(fn.block_start, bj, 0), gi(fn.block_len, bj, 0));
+                (o2, m2) = copy_bmap_slice(fn, o1, m1, bmap, tbs, tbs + tbl - 1, true);
+                (o3, m3) = copy_bmap_slice(fn, o2, m2, bmap, fbs, fbs + fbl - 1, true);
+                (o4, sel_id) = ir_buf_sel(o3, cond_v, gi(m3, vt, vt), gi(m3, vf, vf));
+                (o5, m5) = copy_bmap_slice(fn, o4, si(m3, bp_j, sel_id), bmap, jbs + 1, jbs + jbl, false);
+                (o', o2n') = (o5, m5);
+                nbl*.push(o5.ops.len - st0);
+            };
+        };
+    };
+    opt = ir_buf_build_fn(
+        fn,
+        st.nbl,
+        st.o,
+        for v in fn.call_args { gi(st.o2n, v, -1) },
+        for v in fn.phi_dsts { gi(st.o2n, v, -1) },
+        for v in fn.phi_srcs { gi(st.o2n, v, -1) },
+    );
+    if ir_validate(opt) is [int] then (opt, true) else (fn, false)
+}
+
+/// Finds the first foldable 2-arm modular diamond `(b, bt, bf, bj, bp, vt, vf)` in [cur].
+local find_select_diamond(cur: IrFunc) -> (bool, int, int, int, int, int, int, int) {
+    (hi, preds) = (compute_u61_bounds(cur), block_pred_counts(cur));
+    h = loop b {
+        initial .found = false;
+        initial .hb = -1;
+        initial .hbt = -1;
+        initial .hbf = -1;
+        initial .hbj = -1;
+        initial .hbp = -1;
+        initial .hvt = -1;
+        initial .hvf = -1;
+        while b < cur.num_blocks && !found;
+        bl = gi(cur.block_len, b, 0);
+        ti = if bl > 0 then gi(cur.block_start, b, 0) + bl - 1 else -1;
+        if ti >= 0 && gi(cur.ops, ti, -1) == IR[#br_if] && gi(cur.secret, ti, 0) == 0 {
+            (bt, bf) = (gi(cur.a1, ti, -1), gi(cur.a2, ti, -1));
+            if bt != bf && bt != b && bf != b && bt > 0 && bf > 0 {
+                (okt, j1, bp1, vt) = check_diamond_arm(cur, hi, preds, bt);
+                (okf, j2, bp2, vf) = check_diamond_arm(cur, hi, preds, bf);
+                if okt
+                    && okf
+                    && j1 == j2
+                    && j1 > 0
+                    && j1 != b
+                    && j1 != bt
+                    && j1 != bf
+                    && bp1 == bp2
+                    && gi(preds, j1, 0) == 2 {
+                    (jbs, jbl) = (gi(cur.block_start, j1, 0), gi(cur.block_len, j1, 0));
+                    if jbl >= 2
+                        && gi(cur.ops, jbs, -1) == IR[#block_param]
+                        && bp1 == jbs
+                        && gi(cur.ops, jbs + 1, -1) != IR[#block_param] {
+                        (found', hb', hbt', hbf', hbj', hbp', hvt', hvf') = (
+                            true,
+                            b,
+                            bt,
+                            bf,
+                            j1,
+                            bp1,
+                            vt,
+                            vf,
+                        );
+                    };
+                };
+            };
+        };
+    };
+    (h.found, h.hb, h.hbt, h.hbf, h.hbj, h.hbp, h.hvt, h.hvf)
+}
+
+/// Phase C: folds pure modular butterfly 2-arm diamonds into branchless `IR[#select]`.
+local fold_mod_select_diamonds(fn: IrFunc) -> (IrFunc, int) {
+    res = loop {
+        initial .cur = fn;
+        initial .cnt = 0;
+        initial .go = true;
+        while go && cnt < MNT_K[#max_splits];
+        (ok, b, bt, bf, bj, bp, vt, vf) = find_select_diamond(cur);
+        if !ok {
+            go' = false;
+        } else {
+            (nxt, did) = fold_one_diamond(cur, b, bt, bf, bj, bp, vt, vf);
+            if did {
+                (cur', cnt') = (nxt, cnt + 1);
+            } else {
+                go' = false;
+            };
+        };
+    };
+    (res.cur, res.cnt)
+}
+
+/// Runs Barrett/Montgomery constant-modulus strength reduction & NTT shift/select fusion on [fn].
+optimize_montgomery_ntt_sr_fn(fn: IrFunc) -> (IrFunc, MontNttSrStats) {
+    if fn.cryptosafe { (fn, mont_ntt_sr_stats_zero() with { fns_skipped_cryptosafe = 1 }) } else if fn.ops.len
+        == 0 { (fn, mont_ntt_sr_stats_zero()) } else {
+        (f1, c_bar, c_mul, c_sh) = straight_barrett_and_shift_sr(fn);
+        (f2, c_grd) = guarded_barrett_sr(f1);
+        (f3, c_sel) = fold_mod_select_diamonds(f2);
+        st = MontNttSrStats(
+            barrett_straight: c_bar,
+            barrett_guarded: c_grd,
+            pow2_mul_fused: c_mul,
+            shift_chains_fused: c_sh,
+            mod_selects_folded: c_sel,
+            fns_skipped_cryptosafe: 0,
+        );
+        (f3, st)
+    }
+}
+
+/// Runs [optimize_montgomery_ntt_sr_fn] across all functions in workspace [irs].
+optimize_montgomery_ntt_sr_workspace(irs: [IrFunc]) -> ([IrFunc], MontNttSrStats) {
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = mont_ntt_sr_stats_zero();
+        while i < irs.len;
+        (fi, st) = optimize_montgomery_ntt_sr_fn(irs[i]);
+        (out', tot') = (out.push(fi), add_stats(tot, st));
+    };
+    (res.out, res.tot)
+}

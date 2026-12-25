@@ -1,0 +1,498 @@
+//! Address canonicalization, alias analysis, and counted-loop discovery helpers (`PortCaps = []`) for
+//! `stage1_driver.ir_opt_dead_store_farr`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_dom_dominates};
+import stage1_driver.ir_opt_str_bytes_scan.{NatLoop, ext_sym};
+
+/// Named sentinel, address-kind, allocation-kind, and ABI offset constants.
+FK = {
+    #none -> -1,
+    #const_off -> 0,
+    #idx_off -> 1,
+    #dyn_off -> 2,
+    #slot_bytes -> 8,
+    #elem_shift -> 3,
+    #data_off -> 16,
+    #max_unwrap -> 4,
+    #alloc_none -> 0,
+    #alloc_zero_buf -> 1,
+    #alloc_from_words -> 2,
+    #alloc_fill -> 3,
+};
+
+/// Canonicalized 8-byte flat-array element address (`root + off`, `root + (idx_v << 3) + off`, or dynamic).
+struct FarrAddr { root: int, kind: int, idx_v: int, off: int, is_ro: bool }
+
+/// Allocation and `data_p = load_i64(arr, 16)` provenance tables for a function.
+struct FarrProv { alloc_kind: [int], data_owner: [int] }
+
+/// Summary of a single-entry counted loop `for iv in 0..<limit` for zero-init / overwrite analysis.
+struct CountedLoopInfo {
+    valid: bool,
+    header: int,
+    preheader: int,
+    exit_blk: int,
+    iv: int,
+    limit: int,
+    store_root: int,
+    store_cnt: int,
+    all_zero_stores: bool,
+    only_writes_root: bool,
+    uncond_iv_store: bool,
+    reads_store_root: bool,
+}
+
+/// Returns `true` iff [op] is a 64-bit memory store (`IR_STORE_I64` or `IR_STORE_F64`).
+is_farr_store(op: int) -> bool = op == IR[#store_i64] || op == IR[#store_f64];
+
+/// Returns `true` iff [op] is a 64-bit memory load (`IR_LOAD_I64` or `IR_LOAD_F64`).
+is_farr_load(op: int) -> bool = op == IR[#load_i64] || op == IR[#load_f64];
+
+local is_ro_op(op: int) -> bool = op == IR[#rodata_addr]
+    || op == IR[#rodata_f64]
+    || op == IR[#rodata_lut_load];
+
+local is_c64(f: IrFunc, v: int) -> bool = v >= 0
+    && v < f.ops.len
+    && gi(f.ops, v, FK[#none]) == IR[#const_i64];
+
+local c64_val(f: IrFunc, v: int) -> int = gi(f.imm, v, 0);
+
+/// Returns `true` iff [v] is an exact zero word (`const_i64(0)`, `const_f64(+0.0)`, or bitcast zero).
+is_exact_zero_val(f: IrFunc, v: int) -> bool {
+    op = if v >= 0 && v < f.ops.len then gi(f.ops, v, FK[#none]) else FK[#none];
+    if op == IR[#const_i64] || op == IR[#const_f64] { gi(f.imm, v, 1) == 0 } else if op == IR[#f64_to_bits]
+        || op == IR[#f64_from_bits] {
+        src = gi(f.a0, v, FK[#none]);
+        sop = if src >= 0 && src < f.ops.len then gi(f.ops, src, FK[#none]) else FK[#none];
+        (sop == IR[#const_i64] || sop == IR[#const_f64]) && gi(f.imm, src, 1) == 0
+    } else { false }
+}
+
+local peel_idx_delta(f: IrFunc, iv: int) -> (int, int) {
+    op = if iv >= 0 && iv < f.ops.len then gi(f.ops, iv, FK[#none]) else FK[#none];
+    if op == IR[#add] && gi(f.imm, iv, 0) == 0 {
+        (x, y) = (gi(f.a0, iv, FK[#none]), gi(f.a1, iv, FK[#none]));
+        if is_c64(f, y) { (x, c64_val(f, y)) } else if is_c64(f, x) { (y, c64_val(f, x)) } else { (iv, 0) }
+    } else if op == IR[#sub] && gi(f.imm, iv, 0) == 0 {
+        (x, y) = (gi(f.a0, iv, FK[#none]), gi(f.a1, iv, FK[#none]));
+        if is_c64(f, y) { (x, 0 - c64_val(f, y)) } else { (iv, 0) }
+    } else { (iv, 0) }
+}
+
+local match_scaled_idx(f: IrFunc, v: int) -> (bool, int, int) {
+    op = if v >= 0 && v < f.ops.len then gi(f.ops, v, FK[#none]) else FK[#none];
+    if op == IR[#shl] && gi(f.imm, v, 0) == 0 {
+        (x, y) = (gi(f.a0, v, FK[#none]), gi(f.a1, v, FK[#none]));
+        if is_c64(f, y) && c64_val(f, y) == FK[#elem_shift] {
+            (iv0, d) = peel_idx_delta(f, x);
+            (true, iv0, d * FK[#slot_bytes])
+        } else { (false, FK[#none], 0) }
+    } else if op == IR[#mul] && gi(f.imm, v, 0) == 0 {
+        (x, y) = (gi(f.a0, v, FK[#none]), gi(f.a1, v, FK[#none]));
+        if is_c64(f, y) && c64_val(f, y) == FK[#slot_bytes] {
+            (iv0, d) = peel_idx_delta(f, x);
+            (true, iv0, d * FK[#slot_bytes])
+        } else if is_c64(f, x) && c64_val(f, x) == FK[#slot_bytes] {
+            (iv0, d) = peel_idx_delta(f, y);
+            (true, iv0, d * FK[#slot_bytes])
+        } else { (false, FK[#none], 0) }
+    } else { (false, FK[#none], 0) }
+}
+
+/// Canonicalizes a memory operand `(ptr_v, disp)` into a structured [FarrAddr].
+parse_farr_addr(f: IrFunc, ptr_v: int, disp: int) -> FarrAddr {
+    st = loop step {
+        initial .cur = ptr_v;
+        initial .off = disp;
+        initial .go = true;
+        while step < FK[#max_unwrap] && go;
+        op = if cur >= 0 && cur < f.ops.len then gi(f.ops, cur, FK[#none]) else FK[#none];
+        if op == IR[#add] && gi(f.imm, cur, 0) == 0 {
+            (x, y) = (gi(f.a0, cur, FK[#none]), gi(f.a1, cur, FK[#none]));
+            if is_c64(f, y) {
+                (cur', off') = (x, off + c64_val(f, y));
+            } else if is_c64(f, x) {
+                (cur', off') = (y, off + c64_val(f, x));
+            } else {
+                go' = false;
+            };
+        } else {
+            go' = false;
+        };
+    };
+    cop = if st.cur >= 0 && st.cur < f.ops.len then gi(f.ops, st.cur, FK[#none]) else FK[#none];
+    if cop == IR[#add] && gi(f.imm, st.cur, 0) == 0 {
+        (x, y) = (gi(f.a0, st.cur, FK[#none]), gi(f.a1, st.cur, FK[#none]));
+        (ok_y, iv_y, dy) = match_scaled_idx(f, y);
+        (ok_x, iv_x, dx) = match_scaled_idx(f, x);
+        if ok_y {
+            FarrAddr(
+                root: x,
+                kind: FK[#idx_off],
+                idx_v: iv_y,
+                off: st.off + dy,
+                is_ro: is_ro_op(gi(f.ops, x, -1)),
+            )
+        } else if ok_x {
+            FarrAddr(
+                root: y,
+                kind: FK[#idx_off],
+                idx_v: iv_x,
+                off: st.off + dx,
+                is_ro: is_ro_op(gi(f.ops, y, -1)),
+            )
+        } else {
+            FarrAddr(root: x, kind: FK[#dyn_off], idx_v: y, off: st.off, is_ro: is_ro_op(gi(f.ops, x, -1)))
+        }
+    } else {
+        FarrAddr(root: st.cur, kind: FK[#const_off], idx_v: FK[#none], off: st.off, is_ro: is_ro_op(cop))
+    }
+}
+
+/// Builds fresh-allocation and `data_p = load_i64(arr, 16)` provenance tables for [f].
+build_farr_prov(f: IrFunc, fn_cnt: int, exts: [Utf8String]) -> FarrProv {
+    n = f.ops.len;
+    st = loop i {
+        initial .ak = fill_ints(n, FK[#alloc_none]);
+        initial .ow = fill_ints(n, FK[#none]);
+        while i < n;
+        op = gi(f.ops, i, FK[#none]);
+        if op == IR[#call] {
+            nm = ext_sym(exts, fn_cnt, gi(f.a0, i, FK[#none]));
+            k = if nm == "s1_heap_alloc" { FK[#alloc_zero_buf] } else if nm == "s1_arr_from_words_rc"
+                || nm == "s1_arr_from_words" { FK[#alloc_from_words] } else if nm == "s1_arr_fill"
+                || nm == "s1_arr_repeat_rc"
+                || nm == "s1_arr_repeat" { FK[#alloc_fill] } else { FK[#alloc_none] };
+            ak' = if k != FK[#alloc_none] then si(ak, i, k) else ak;
+        } else if op == IR[#load_i64] && gi(f.imm, i, 0) == FK[#data_off] {
+            ow' = si(ow, i, gi(f.a0, i, FK[#none]));
+        };
+    };
+    FarrProv(alloc_kind: st.ak, data_owner: st.ow)
+}
+
+/// Returns `true` iff [a] and [b] refer to the exact same 8-byte flat-array address.
+addrs_exact_same(a: FarrAddr, b: FarrAddr) -> bool = a.root == b.root
+    && a.kind == b.kind
+    && a.idx_v == b.idx_v
+    && a.off == b.off;
+
+local abs_diff(x: int, y: int) -> int = if x >= y then x - y else y - x;
+
+/// Returns `true` iff 8-byte accesses [a] and [b] are provably disjoint (cannot overlap any byte).
+addrs_provably_disjoint(a: FarrAddr, b: FarrAddr, prov: FarrProv) -> bool {
+    if a.is_ro || b.is_ro { true } else if a.root == b.root {
+        if a.kind == FK[#const_off] && b.kind == FK[#const_off] {
+            abs_diff(a.off, b.off) >= FK[#slot_bytes]
+        } else if a.kind == FK[#idx_off] && b.kind == FK[#idx_off] && a.idx_v == b.idx_v {
+            abs_diff(a.off, b.off) >= FK[#slot_bytes]
+        } else { false }
+    } else {
+        (oa, ob) = (gi(prov.data_owner, a.root, FK[#none]), gi(prov.data_owner, b.root, FK[#none]));
+        if oa == b.root || ob == a.root { true } else {
+            (ra, rb) = (if oa >= 0 then oa else a.root, if ob >= 0 then ob else b.root);
+            ra != rb
+                && gi(prov.alloc_kind, ra, 0) != FK[#alloc_none]
+                && gi(prov.alloc_kind, rb, 0) != FK[#alloc_none]
+        }
+    }
+}
+
+local inst_uses_v(f: IrFunc, i: int, v: int) -> bool {
+    op = gi(f.ops, i, FK[#none]);
+    u = ir_uses_a0(op) && gi(f.a0, i, FK[#none]) == v
+        || ir_uses_a1(op) && gi(f.a1, i, FK[#none]) == v
+        || ir_uses_a2(op) && gi(f.a2, i, FK[#none]) == v;
+    if u { true } else if ir_uses_call_args(op) {
+        (cs, cl) = (gi(f.a1, i, 0), gi(f.a2, i, 0));
+        loop k {
+            initial .h = false;
+            while k < cl && !h;
+            h' = gi(f.call_args, cs + k, FK[#none]) == v;
+        }.h
+    } else if op == IR[#jmp] {
+        (ps, pl) = (gi(f.a1, i, 0), gi(f.a2, i, 0));
+        loop k {
+            initial .h = false;
+            while k < pl && !h;
+            h' = gi(f.phi_srcs, ps + k, FK[#none]) == v;
+        }.h
+    } else { false }
+}
+
+/// Returns `true` iff [v] is used anywhere in [f] at an instruction index strictly greater than [after_idx].
+has_use_after(f: IrFunc, v: int, after_idx: int) -> bool = loop i {
+    initial .hit = false;
+    while i < f.ops.len && !hit;
+    hit' = i > after_idx && inst_uses_v(f, i, v);
+}.hit;
+
+/// Returns `true` iff [v] escapes via a non-header store, return, or any call before [drop_idx].
+root_escapes_before(f: IrFunc, v: int, drop_idx: int) -> bool = loop i {
+    initial .esc = false;
+    while i < drop_idx && !esc;
+    op = gi(f.ops, i, FK[#none]);
+    esc' = (op == IR[#ret] || op == IR[#ret_word] || ir_uses_call_args(op)) && inst_uses_v(f, i, v)
+        || op == IR[#store_i64] && gi(f.a1, i, FK[#none]) == v;
+}.esc;
+
+local find_phi_for(f: IrFunc, ti: int, dst: int) -> int = loop k {
+    initial .v = FK[#none];
+    while k < gi(f.a2, ti, 0) && v < 0;
+    p = gi(f.a1, ti, 0) + k;
+    v' = if gi(f.phi_dsts, p, FK[#none]) == dst then gi(f.phi_srcs, p, FK[#none]) else v;
+}.v;
+
+local blk_term(f: IrFunc, b: int) -> int {
+    ln = gi(f.block_len, b, 0);
+    if ln > 0 then gi(f.block_start, b, 0) + ln - 1 else FK[#none]
+}
+
+local is_pure_loop_op(op: int) -> bool = op == IR[#const_i64]
+    || op == IR[#const_f64]
+    || op == IR[#block_param]
+    || op == IR[#add]
+    || op == IR[#sub]
+    || op == IR[#mul]
+    || op == IR[#shl]
+    || op == IR[#shr]
+    || op == IR[#and]
+    || op == IR[#or]
+    || op == IR[#xor]
+    || op == IR[#cmp]
+    || op == IR[#select]
+    || op == IR[#jmp]
+    || op == IR[#br_if]
+    || op == IR[#f64_to_bits]
+    || op == IR[#f64_from_bits];
+
+local is_iv_step_one(f: IrFunc, step_v: int, iv: int) -> bool {
+    op = if step_v >= 0 && step_v < f.ops.len then gi(f.ops, step_v, FK[#none]) else FK[#none];
+    if op == IR[#add] && gi(f.imm, step_v, 0) == 0 {
+        (x, y) = (gi(f.a0, step_v, FK[#none]), gi(f.a1, step_v, FK[#none]));
+        x == iv && is_c64(f, y) && c64_val(f, y) == 1 || y == iv && is_c64(f, x) && c64_val(f, x) == 1
+    } else { false }
+}
+
+local loop_has_external_use(f: IrFunc, vb: [int], in_l: [int]) -> bool = loop i {
+    initial .bad = false;
+    while i < f.ops.len && !bad;
+    if gi(in_l, gi(vb, i, 0), 0) == 0 {
+        op = gi(f.ops, i, FK[#none]);
+        u0 = ir_uses_a0(op) && gi(in_l, gi(vb, gi(f.a0, i, 0), 0), 0) != 0;
+        u1 = ir_uses_a1(op) && gi(in_l, gi(vb, gi(f.a1, i, 0), 0), 0) != 0;
+        u2 = ir_uses_a2(op) && gi(in_l, gi(vb, gi(f.a2, i, 0), 0), 0) != 0;
+        uc = ir_uses_call_args(op)
+            && loop k {
+                initial .h = false;
+                while k < gi(f.a2, i, 0) && !h;
+                av = gi(f.call_args, gi(f.a1, i, 0) + k, FK[#none]);
+                h' = av >= 0 && gi(in_l, gi(vb, av, 0), 0) != 0;
+            }.h;
+        up = op == IR[#jmp]
+            && loop k {
+                initial .h = false;
+                while k < gi(f.a2, i, 0) && !h;
+                sv = gi(f.phi_srcs, gi(f.a1, i, 0) + k, FK[#none]);
+                h' = sv >= 0 && gi(in_l, gi(vb, sv, 0), 0) != 0;
+            }.h;
+        bad' = u0 || u1 || u2 || uc || up;
+    };
+}.bad;
+
+local invalid_loop_info(lp: NatLoop) -> CountedLoopInfo = CountedLoopInfo(
+    valid: false,
+    header: lp.header,
+    preheader: lp.preheader,
+    exit_blk: FK[#none],
+    iv: FK[#none],
+    limit: FK[#none],
+    store_root: FK[#none],
+    store_cnt: 0,
+    all_zero_stores: false,
+    only_writes_root: false,
+    uncond_iv_store: false,
+    reads_store_root: true,
+);
+
+local any_load_may_alias(lrs: [int], st_root: int, prov: FarrProv) -> bool {
+    st_ad = FarrAddr(root: st_root, kind: FK[#dyn_off], idx_v: FK[#none], off: 0, is_ro: false);
+    loop k {
+        initial .hit = false;
+        while k < lrs.len && !hit;
+        ld_ad = FarrAddr(
+            root: gi(lrs, k, FK[#none]),
+            kind: FK[#dyn_off],
+            idx_v: FK[#none],
+            off: 0,
+            is_ro: false,
+        );
+        hit' = !addrs_provably_disjoint(ld_ad, st_ad, prov);
+    }.hit
+}
+
+local struct ScanSt {
+    root: int,
+    scnt: int,
+    all_z: bool,
+    only_w: bool,
+    uncond_iv: bool,
+    impure: bool,
+    lrs: [int],
+}
+
+local scan_counted_blk(
+    f: IrFunc,
+    vb: [int],
+    dom: DomTree,
+    lp: NatLoop,
+    b: int,
+    iv: int,
+    s0: ScanSt,
+) -> ScanSt {
+    (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+    r2 = loop k {
+        initial .rt = s0.root;
+        initial .sc2 = s0.scnt;
+        initial .az = s0.all_z;
+        initial .ow = s0.only_w;
+        initial .ui = s0.uncond_iv;
+        initial .imp = s0.impure;
+        initial .lr = s0.lrs;
+        while k < bl;
+        i = bs + k;
+        op = gi(f.ops, i, FK[#none]);
+        if gi(f.secret, i, 0) != 0 {
+            (ow', az', ui', imp') = (false, false, false, true);
+        } else if is_farr_store(op) {
+            ad = parse_farr_addr(f, gi(f.a0, i, FK[#none]), gi(f.imm, i, 0));
+            r_out = ad.root >= 0 && gi(lp.in_loop, gi(vb, ad.root, 0), 0) == 0;
+            same_r = r_out && (rt < 0 || rt == ad.root);
+            rt' = if rt < 0 && r_out then ad.root else rt;
+            ow' = ow && same_r;
+            az' = az && same_r && is_exact_zero_val(f, gi(f.a1, i, FK[#none]));
+            sc2' = sc2 + 1;
+            ui' = ui
+                || same_r
+                    && ad.kind == FK[#idx_off]
+                    && ad.idx_v == iv
+                    && ad.off == 0
+                    && ir_dom_dominates(dom, b, lp.latch);
+        } else if is_farr_load(op) {
+            ad = parse_farr_addr(f, gi(f.a0, i, FK[#none]), gi(f.imm, i, 0));
+            ow' = false;
+            lr' = if !ad.is_ro then lr.push(ad.root) else lr;
+        } else if !is_pure_loop_op(op) {
+            (ow', imp') = (false, true);
+        };
+    };
+    ScanSt(
+        root: r2.rt,
+        scnt: r2.sc2,
+        all_z: r2.az,
+        only_w: r2.ow,
+        uncond_iv: r2.ui,
+        impure: r2.imp,
+        lrs: r2.lr,
+    )
+}
+
+local scan_counted_body(
+    f: IrFunc,
+    vb: [int],
+    dom: DomTree,
+    prov: FarrProv,
+    lp: NatLoop,
+    ex_b: int,
+    iv: int,
+    lim: int,
+) -> CountedLoopInfo {
+    init = ScanSt(
+        root: FK[#none],
+        scnt: 0,
+        all_z: true,
+        only_w: !loop_has_external_use(f, vb, lp.in_loop),
+        uncond_iv: false,
+        impure: false,
+        lrs: [],
+    );
+    sc = loop b {
+        initial .st = init;
+        while b < f.num_blocks;
+        if gi(lp.in_loop, b, 0) != 0 {
+            st' = scan_counted_blk(f, vb, dom, lp, b, iv, st);
+        };
+    }.st;
+    rd = sc.impure || sc.root >= 0 && any_load_may_alias(sc.lrs, sc.root, prov);
+    CountedLoopInfo(
+        valid: true,
+        header: lp.header,
+        preheader: lp.preheader,
+        exit_blk: ex_b,
+        iv:,
+        limit: lim,
+        store_root: sc.root,
+        store_cnt: sc.scnt,
+        all_zero_stores: sc.all_z && sc.scnt > 0 && sc.only_w,
+        only_writes_root: sc.only_w && sc.scnt > 0 && sc.root >= 0,
+        uncond_iv_store: sc.uncond_iv && !rd && sc.root >= 0,
+        reads_store_root: rd,
+    )
+}
+
+/// Analyzes natural loop [lp] to check if it is a terminating counted loop `0..<limit` writing a single root.
+analyze_counted_loop(f: IrFunc, vb: [int], dom: DomTree, prov: FarrProv, lp: NatLoop) -> CountedLoopInfo {
+    (hti, pti, lti) = (blk_term(f, lp.header), blk_term(f, lp.preheader), blk_term(f, lp.latch));
+    ok_t = hti >= 0
+        && pti >= 0
+        && lti >= 0
+        && gi(f.ops, hti, -1) == IR[#br_if]
+        && gi(f.ops, pti, -1) == IR[#jmp]
+        && gi(f.ops, lti, -1) == IR[#jmp];
+    if !ok_t { invalid_loop_info(lp) } else {
+        (c_v, t_b, f_b) = (gi(f.a0, hti, FK[#none]), gi(f.a1, hti, FK[#none]), gi(f.a2, hti, FK[#none]));
+        ex_b = if gi(lp.in_loop, t_b, 0) != 0 && gi(lp.in_loop, f_b, 0) == 0 then f_b else FK[#none];
+        ok_c = ex_b >= 0
+            && c_v >= 0
+            && gi(f.ops, c_v, -1) == IR[#cmp]
+            && (gi(f.a2, c_v, -1) == CC[#l] || gi(f.a2, c_v, -1) == CC[#b]);
+        ex_bp = ex_b >= 0
+            && gi(f.block_len, ex_b, 0) > 0
+            && gi(f.ops, gi(f.block_start, ex_b, 0), -1) == IR[#block_param];
+        if !ok_c || ex_bp { invalid_loop_info(lp) } else {
+            (iv, lim) = (gi(f.a0, c_v, FK[#none]), gi(f.a1, c_v, FK[#none]));
+            iv_ok = iv >= 0
+                && gi(f.ops, iv, -1) == IR[#block_param]
+                && gi(vb, iv, -1) == lp.header
+                && is_c64(f, find_phi_for(f, pti, iv))
+                && c64_val(f, find_phi_for(f, pti, iv)) == 0
+                && is_iv_step_one(f, find_phi_for(f, lti, iv), iv)
+                && lim >= 0
+                && gi(lp.in_loop, gi(vb, lim, 0), 0) == 0;
+            if !iv_ok then invalid_loop_info(lp) else scan_counted_body(f, vb, dom, prov, lp, ex_b, iv, lim)
+        }
+    }
+}
+
+/// Checks if every use of [v] outside [in_l] (other than its own def) is dominated by [dom_blk].
+all_outside_uses_dom_by(
+    f: IrFunc,
+    vb: [int],
+    dom: DomTree,
+    in_l: [int],
+    v: int,
+    dom_blk: int,
+) -> bool = loop i {
+    initial .ok = true;
+    while i < f.ops.len && ok;
+    b = gi(vb, i, 0);
+    if i != v && gi(in_l, b, 0) == 0 && inst_uses_v(f, i, v) {
+        ok' = ir_dom_dominates(dom, dom_blk, b);
+    };
+}.ok;

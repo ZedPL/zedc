@@ -1,0 +1,445 @@
+//! Multi-function relocatable ELF64 `.o` emitter (`EM_RISCV = 243`, LP64D `e_flags = 0x4`/`0x5`) and unit
+//! composer for `zed/backend/riscv64_full/` (`PortCaps = []`).
+//!
+//! Emits standard 8-section ELF64 `ET_REL` objects (`.text`, `.rodata`, `.rela.text`, `.symtab`, `.strtab`,
+//! `.shstrtab`, `.note.GNU-stack`) with:
+//! - `e_machine = 243` (`EM_RISCV`) and LP64D `e_flags = 0x4` (RV64G) or `0x5` (RV64GC).
+//! - `R_RISCV_CALL_PLT (19)` for calls and zero `R_RISCV_RELAX (51)` markers.
+//! - Unnamed `STB_LOCAL` `.text` symbols (`st_name = 0`, `st_value = auipc_off`) placed before `sh_info`
+//!   (`first_global`) for every `auipc` site so `R_RISCV_PCREL_LO12_I (24)` / `R_RISCV_PCREL_LO12_S (25)`
+//!   always use `r_addend = 0` (`ld.lld` & GNU `ld` compliant).
+
+import riscv64_full.elf64_rv64_relocs.{
+    RV64_EF,
+    RV64_ELF,
+    RV64_RELOC,
+    RV64_SHN,
+    RV64_SYM_INFO,
+    RV64_SYM_TAG,
+    Rv64Reloc,
+    Rv64UnitImage,
+    align_pad,
+    append_ints,
+    emit_rv64_all_shdrs,
+    emit_rv64_ehdr,
+    emit_rv64_sym,
+    gi,
+    is_pow2_align,
+    push_u16,
+    push_u32,
+    push_u64,
+    push_zeros,
+    read_i64_le,
+    read_u16_le,
+    read_u32_le,
+    rv64_collect_auipc_sites,
+    rv64_find_int,
+    rv64_validate_relocs,
+};
+
+/// RV64 32-bit `nop` (`addi x0, x0, 0`) and 16-bit compressed `c.nop` words.
+local RV64_NOP = { #word32 -> 0x00000013, #half16 -> 0x0001, #byte_max -> 255, #miss -> -1 };
+
+// --- 1. String Table & Multi-Function Unit Composition ---
+
+/// Result of appending one null-terminated symbol name onto `.strtab`.
+struct StrtabAdd { strtab: [int], name_off: int }
+
+/// Appends UTF-8 string [name] plus a trailing NUL byte onto [strtab].
+rv64_strtab_push(strtab: [int], name: Utf8String) -> StrtabAdd {
+    off = strtab.len;
+    out = loop i {
+        initial .b = strtab;
+        while i < name.byte_len;
+        b*.push(name.byte_at(i));
+    }.b;
+    StrtabAdd(strtab: out.push(0), name_off: off)
+}
+
+/// Interns all [names] onto [strtab], returning `(updated_strtab, name_offsets)`.
+rv64_strtab_add_all(strtab: [int], names: [Utf8String]) -> ([int], [int]) {
+    res = loop i {
+        initial .st = strtab;
+        initial .offs: [int] = [];
+        while i < names.len;
+        added = rv64_strtab_push(st, names[i]);
+        st' = added.strtab;
+        offs*.push(added.name_off);
+    };
+    (res.st, res.offs)
+}
+
+/// Merged `.text` section and shifted per-function offsets/relocations across `Rv64UnitImage`s.
+struct Rv64ComposedText { code: [int], fn_offs: [int], fn_lens: [int], relocs: [Rv64Reloc] }
+
+/// Appends [pad_bytes] of architectural RV64 `nop` padding onto [buf].
+local rv64_push_nops(buf: [int], pad_bytes: int) -> [int] {
+    w4 = pad_bytes div 4;
+    b0 = loop i {
+        initial .out = buf;
+        while i < w4;
+        out' = push_u32(out, RV64_NOP[#word32]);
+    }.out;
+    rem = pad_bytes - w4 * 4;
+    if rem == 2 then push_u16(b0, RV64_NOP[#half16]) else push_zeros(b0, rem)
+}
+
+/// Appends [u.relocs] shifted by [base_off] (both `offset` and `auipc_off`) onto [dst].
+local append_shifted_rv64_relocs(dst: [Rv64Reloc], u: Rv64UnitImage, base_off: int) -> [Rv64Reloc] = loop k {
+    initial .out = dst;
+    while k < u.relocs.len;
+    r = u.relocs[k];
+    shifted = Rv64Reloc(
+        offset: base_off + r.offset,
+        kind: r.kind,
+        sym_idx: r.sym_idx,
+        addend: r.addend,
+        auipc_off: if r.auipc_off >= 0 then base_off + r.auipc_off else r.auipc_off,
+    );
+    out*.push(shifted);
+}.out;
+
+/// Composes multiple `Rv64UnitImage`s into one 16-byte-aligned `.text` section with shifted relocs.
+rv64_compose_units(units: [Rv64UnitImage]) -> Rv64ComposedText {
+    res = loop i {
+        initial .code: [int] = [];
+        initial .foffs: [int] = [];
+        initial .flens: [int] = [];
+        initial .rels: [Rv64Reloc] = [];
+        while i < units.len;
+        u = units[i];
+        pad = align_pad(code.len, RV64_ELF[#text_align]);
+        c0 = rv64_push_nops(code, pad);
+        foff = c0.len;
+        code' = append_ints(c0, u.code);
+        foffs*.push(foff);
+        flens*.push(u.code.len);
+        rels' = append_shifted_rv64_relocs(rels, u, foff);
+    };
+    Rv64ComposedText(code: res.code, fn_offs: res.foffs, fn_lens: res.flens, relocs: res.rels)
+}
+
+// --- 2. Input Specification & Fail-Closed Validation ---
+
+/// Complete input specification for emitting a relocatable ELF64 `EM_RISCV` `.o` object file.
+struct Elf64Rv64Input {
+    code: [int],
+    rodata: [int],
+    e_flags: int,
+    rodata_align: int,
+    fn_offs: [int],
+    fn_lens: [int],
+    fn_names: [Utf8String],
+    ext_names: [Utf8String],
+    ro_sym_names: [Utf8String],
+    ro_sym_offs: [int],
+    ro_sym_lens: [int],
+    relocs: [Rv64Reloc],
+}
+
+/// Builds an [Elf64Rv64Input] with default 16-byte `.rodata` alignment.
+mk_rv64_elf_input(
+    code: [int],
+    rodata: [int],
+    e_flags: int,
+    fn_offs: [int],
+    fn_lens: [int],
+    fn_names: [Utf8String],
+    ext_names: [Utf8String],
+    ro_sym_names: [Utf8String],
+    ro_sym_offs: [int],
+    ro_sym_lens: [int],
+    relocs: [Rv64Reloc],
+) -> Elf64Rv64Input = Elf64Rv64Input(
+    code:,
+    rodata:,
+    e_flags:,
+    rodata_align: RV64_ELF[#rodata_align],
+    fn_offs:,
+    fn_lens:,
+    fn_names:,
+    ext_names:,
+    ro_sym_names:,
+    ro_sym_offs:,
+    ro_sym_lens:,
+    relocs:,
+);
+
+/// Validates every byte in [xs] lies in `0..=255`.
+local bytes_valid(xs: [int]) -> bool = loop i {
+    initial .ok = true;
+    while i < xs.len && ok;
+    b = gi(xs, i, RV64_NOP[#miss]);
+    if b < 0 || b > RV64_NOP[#byte_max] {
+        ok' = false;
+    };
+}.ok;
+
+/// Validates all slices, LP64D `e_flags`, `.rodata` alignment, byte values, and relocations.
+local validate_rv64_elf_input(inp: Elf64Rv64Input) -> bool {
+    fn_cnt = inp.fn_offs.len;
+    ro_cnt = inp.ro_sym_names.len;
+    tot_g = fn_cnt + inp.ext_names.len;
+    flags_ok = inp.e_flags == RV64_EF[#float_abi_double] || inp.e_flags == RV64_EF[#lp64d_rvc];
+    lens_ok = fn_cnt == inp.fn_lens.len
+        && fn_cnt == inp.fn_names.len
+        && ro_cnt == inp.ro_sym_offs.len
+        && ro_cnt == inp.ro_sym_lens.len;
+    if !flags_ok
+        || !is_pow2_align(inp.rodata_align)
+        || !lens_ok
+        || !bytes_valid(inp.code)
+        || !bytes_valid(inp.rodata) { false } else {
+        f_ok = loop i {
+            initial .ok = true;
+            while i < fn_cnt && ok;
+            o = gi(inp.fn_offs, i, RV64_NOP[#miss]);
+            l = gi(inp.fn_lens, i, RV64_NOP[#miss]);
+            if o < 0 || l < 0 || o + l > inp.code.len {
+                ok' = false;
+            };
+        }.ok;
+        r_ok = loop i {
+            initial .ok = f_ok;
+            while i < ro_cnt && ok;
+            o = gi(inp.ro_sym_offs, i, RV64_NOP[#miss]);
+            l = gi(inp.ro_sym_lens, i, RV64_NOP[#miss]);
+            if o < 0 || l < 0 || o + l > inp.rodata.len {
+                ok' = false;
+            };
+        }.ok;
+        r_ok && rv64_validate_relocs(inp.relocs, inp.code.len, tot_g)
+    }
+}
+
+// --- 3. `.rela.text` & `.symtab` Emission ---
+
+/// Emits `.rela.text` and `.symtab` (with unnamed local `.text` `auipc` symbols before `sh_info`).
+local emit_rv64_rela_and_syms(
+    b_ro: [int],
+    inp: Elf64Rv64Input,
+    auipc_sites: [int],
+    ro_noffs: [int],
+    fn_noffs: [int],
+    ext_noffs: [int],
+    auipc_sym_base: int,
+    first_global: int,
+) -> [int] {
+    b_rela = loop i {
+        initial .out = b_ro;
+        while i < inp.relocs.len;
+        r = inp.relocs[i];
+        is_lo = r.kind == RV64_RELOC[#pcrel_lo12_i] || r.kind == RV64_RELOC[#pcrel_lo12_s];
+        esym = if is_lo then auipc_sym_base + rv64_find_int(auipc_sites, r.auipc_off) else if r.sym_idx
+            == RV64_SYM_TAG[#rodata_sec] then RV64_ELF[#sym_rodata_sec] else first_global + r.sym_idx;
+        addend = if is_lo then 0 else r.addend;
+        rinfo = esym * RV64_ELF[#u32_radix] + r.kind;
+        out' = push_u64(push_u64(push_u64(out, r.offset), rinfo), addend);
+    }.out;
+    // Sym 0: NULL; Sym 1: local `.rodata` section (`STB_LOCAL | STT_SECTION = 3`, `shndx = 2`).
+    b_s0 = emit_rv64_sym(
+        emit_rv64_sym(b_rela, 0, 0, RV64_SHN[#undef], 0, 0),
+        0,
+        RV64_SYM_INFO[#local_section],
+        RV64_SHN[#rodata],
+        0,
+        0,
+    );
+    b_s1 = loop i {
+        initial .out = b_s0;
+        while i < inp.ro_sym_names.len;
+        out' = emit_rv64_sym(
+            out,
+            gi(ro_noffs, i, 0),
+            RV64_SYM_INFO[#local_object],
+            RV64_SHN[#rodata],
+            gi(inp.ro_sym_offs, i, 0),
+            gi(inp.ro_sym_lens, i, 0),
+        );
+    }.out;
+    // Unnamed STB_LOCAL `.text` symbols (`st_name = 0`, `st_value = auipc_off`) before `first_global`.
+    b_s2 = loop i {
+        initial .out = b_s1;
+        while i < auipc_sites.len;
+        out' = emit_rv64_sym(out, 0, RV64_SYM_INFO[#local_notype], RV64_SHN[#text], gi(auipc_sites, i, 0), 0);
+    }.out;
+    b_s3 = loop i {
+        initial .out = b_s2;
+        while i < inp.fn_offs.len;
+        out' = emit_rv64_sym(
+            out,
+            gi(fn_noffs, i, 0),
+            RV64_SYM_INFO[#global_func],
+            RV64_SHN[#text],
+            gi(inp.fn_offs, i, 0),
+            gi(inp.fn_lens, i, 0),
+        );
+    }.out;
+    loop i {
+        initial .out = b_s3;
+        while i < inp.ext_names.len;
+        out' = emit_rv64_sym(out, gi(ext_noffs, i, 0), RV64_SYM_INFO[#global_notype], RV64_SHN[#undef], 0, 0);
+    }.out
+}
+
+/// Emits a complete linkable relocatable ELF64 `EM_RISCV` (243) `.o` object file.
+elf64_rv64_emit_object(inp: Elf64Rv64Input) -> [int] | #elfError {
+    if !validate_rv64_elf_input(inp) { #elfError } else {
+        auipc_sites = rv64_collect_auipc_sites(inp.relocs);
+        shstr, sh_noffs = rv64_strtab_add_all(
+            [0],
+            [".text", ".rodata", ".rela.text", ".symtab", ".strtab", ".shstrtab", ".note.GNU-stack"],
+        );
+        st1, ro_noffs = rv64_strtab_add_all([0], inp.ro_sym_names);
+        st2, fn_noffs = rv64_strtab_add_all(st1, inp.fn_names);
+        strtab, ext_noffs = rv64_strtab_add_all(st2, inp.ext_names);
+        auipc_sym_base = RV64_ELF[#fixed_local_syms] + inp.ro_sym_names.len;
+        first_global = auipc_sym_base + auipc_sites.len;
+        sym_cnt = first_global + inp.fn_offs.len + inp.ext_names.len;
+        text_off = RV64_ELF[#ehdr_size];
+        text_pad = align_pad(text_off + inp.code.len, inp.rodata_align);
+        ro_off = text_off + inp.code.len + text_pad;
+        ro_pad = align_pad(ro_off + inp.rodata.len, RV64_ELF[#table_align]);
+        rela_off = ro_off + inp.rodata.len + ro_pad;
+        rela_sz = inp.relocs.len * RV64_ELF[#rela_size];
+        sym_off = rela_off + rela_sz;
+        sym_sz = sym_cnt * RV64_ELF[#sym_size];
+        str_off = sym_off + sym_sz;
+        shstr_off = str_off + strtab.len;
+        shdr_pad = align_pad(shstr_off + shstr.len, RV64_ELF[#table_align]);
+        shdr_off = shstr_off + shstr.len + shdr_pad;
+        b_text = push_zeros(append_ints(emit_rv64_ehdr(shdr_off, inp.e_flags), inp.code), text_pad);
+        b_ro = push_zeros(append_ints(b_text, inp.rodata), ro_pad);
+        b_sym = emit_rv64_rela_and_syms(
+            b_ro,
+            inp,
+            auipc_sites,
+            ro_noffs,
+            fn_noffs,
+            ext_noffs,
+            auipc_sym_base,
+            first_global,
+        );
+        b_shstr = push_zeros(append_ints(append_ints(b_sym, strtab), shstr), shdr_pad);
+        emit_rv64_all_shdrs(
+            b_shstr,
+            sh_noffs,
+            text_off,
+            inp.code.len,
+            ro_off,
+            inp.rodata.len,
+            inp.rodata_align,
+            rela_off,
+            rela_sz,
+            sym_off,
+            sym_sz,
+            first_global,
+            str_off,
+            strtab.len,
+            shstr_off,
+            shstr.len,
+        )
+    }
+}
+
+// --- 4. Self-Contained ELF64 `EM_RISCV` Binary Verifier ---
+
+/// Returns `true` iff `.rela.text` contains a `PCREL_HI20` or `GOT_HI20` entry at [target_off].
+local rela_has_hi20_at(buf: [int], rela_off: int, rc_cnt: int, target_off: int) -> bool = loop i {
+    initial .ok = false;
+    while i < rc_cnt && !ok;
+    e = rela_off + i * RV64_ELF[#rela_size];
+    roff = read_i64_le(buf, e);
+    rk = read_u32_le(buf, e + 8);
+    if roff == target_off && (rk == RV64_RELOC[#pcrel_hi20] || rk == RV64_RELOC[#got_hi20]) {
+        ok' = true;
+    };
+}.ok;
+
+/// Verifies `.symtab` local/global `sh_info` ordering and `.rela.text` RISC-V invariants.
+local verify_symtab_and_rela(
+    buf: [int],
+    rela_off: int,
+    rc_cnt: int,
+    sym_off: int,
+    sym_cnt: int,
+    sh_info: int,
+) -> bool {
+    syms_ok = sh_info >= RV64_ELF[#fixed_local_syms]
+        && sh_info <= sym_cnt
+        && loop i {
+            initial .ok = true;
+            while i < sym_cnt && ok;
+            info = gi(buf, sym_off + i * RV64_ELF[#sym_size] + 4, 0);
+            bind = info div 16;
+            if i < sh_info && bind != 0 || i >= sh_info && bind != 1 {
+                ok' = false;
+            };
+        }.ok;
+    syms_ok
+        && loop i {
+            initial .ok = true;
+            while i < rc_cnt && ok;
+            e = rela_off + i * RV64_ELF[#rela_size];
+            rk = read_u32_le(buf, e + 8);
+            rsym = read_u32_le(buf, e + 12);
+            radd = read_i64_le(buf, e + 16);
+            if rk == RV64_RELOC[#relax_forbidden] || rsym >= sym_cnt {
+                ok' = false;
+            } else if rk == RV64_RELOC[#pcrel_lo12_i] || rk == RV64_RELOC[#pcrel_lo12_s] {
+                s = sym_off + rsym * RV64_ELF[#sym_size];
+                s_name = read_u32_le(buf, s);
+                s_info = gi(buf, s + 4, 99);
+                s_shndx = read_u16_le(buf, s + 6);
+                s_val = read_i64_le(buf, s + 8);
+                if radd != 0
+                    || rsym >= sh_info
+                    || s_name != 0
+                    || s_info != RV64_SYM_INFO[#local_notype]
+                    || s_shndx != RV64_SHN[#text]
+                    || !rela_has_hi20_at(buf, rela_off, rc_cnt, s_val) {
+                    ok' = false;
+                };
+            };
+        }.ok
+}
+
+/// Verifies an emitted ELF64 `EM_RISCV` `.o` buffer against magic, `e_flags`, alignment, and relocs.
+verify_rv64_elf64_obj(buf: [int]) -> bool {
+    if buf.len < RV64_ELF[#ehdr_size] + RV64_ELF[#num_sections] * RV64_ELF[#shdr_size] { false } else {
+        ehdr_ok = gi(buf, 0, 0) == RV64_ELF[#mag0]
+            && gi(buf, 1, 0) == RV64_ELF[#mag1]
+            && gi(buf, 2, 0) == RV64_ELF[#mag2]
+            && gi(buf, 3, 0) == RV64_ELF[#mag3]
+            && gi(buf, 4, 0) == RV64_ELF[#class64]
+            && gi(buf, 5, 0) == RV64_ELF[#data2lsb]
+            && read_u16_le(buf, 16) == RV64_ELF[#et_rel]
+            && read_u16_le(buf, 18) == RV64_ELF[#em_riscv]
+            && (read_u32_le(buf, 48) == RV64_EF[#float_abi_double]
+                || read_u32_le(buf, 48) == RV64_EF[#lp64d_rvc]);
+        sh_base = read_i64_le(buf, 40);
+        sh_end = sh_base + RV64_ELF[#num_sections] * RV64_ELF[#shdr_size];
+        if !ehdr_ok || sh_base < RV64_ELF[#ehdr_size] || sh_end > buf.len { false } else {
+            ro_sh = sh_base + RV64_SHN[#rodata] * RV64_ELF[#shdr_size];
+            ro_off = read_i64_le(buf, ro_sh + 24);
+            ro_al = read_i64_le(buf, ro_sh + 48);
+            ro_ok = is_pow2_align(ro_al) && bitAnd(ro_off, ro_al - 1) == 0;
+            rela_sh = sh_base + RV64_SHN[#rela_text] * RV64_ELF[#shdr_size];
+            rela_off = read_i64_le(buf, rela_sh + 24);
+            rela_sz = read_i64_le(buf, rela_sh + 32);
+            sym_sh = sh_base + RV64_SHN[#symtab] * RV64_ELF[#shdr_size];
+            sym_off = read_i64_le(buf, sym_sh + 24);
+            sym_sz = read_i64_le(buf, sym_sh + 32);
+            sh_info = read_u32_le(buf, sym_sh + 44);
+            ro_ok
+                && verify_symtab_and_rela(
+                    buf,
+                    rela_off,
+                    rela_sz div RV64_ELF[#rela_size],
+                    sym_off,
+                    sym_sz div RV64_ELF[#sym_size],
+                    sh_info,
+                )
+        }
+    }
+}

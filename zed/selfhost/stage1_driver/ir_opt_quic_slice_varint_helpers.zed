@@ -1,0 +1,494 @@
+//! Helper analyses and zero-copy slice/offset view elision for `stage1_driver.ir_opt_quic_slice_varint`.
+//!
+//! Pure module (`PortCaps = []`). Provides narrow-range + `{0,1}` + non-BigInt dataflow analysis
+//! (`analyze_narrow_ranges`), power-of-2 predicates, IR emission helpers, and zero-copy slice/offset view
+//! elision (`fold_slice_views_fn`). Skips `@cryptosafe` functions verbatim and fails closed via
+//! `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_validate};
+import lower_bigint.{IR_INT_RC_GUARD};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like};
+import stage1_driver.ir_opt_sccp_eval.{ir_push_mapped_inst};
+
+/// Safe signed 61-bit magnitude limit (`2^61 - 1`), strictly inside `safe_i62` with zero BigInt overlap.
+QV_SAFE_LIM = 2305843009213693951;
+
+local LEN_HI = 1099511627776;
+
+local RO_SLICE_CALLS = "|s1_arr_len|s1_arr_get_unchecked|s1_arr_get_checked|s1_bytes_len|s1_str_len|"
+    ++ "s1_str_byte_len|s1_str_char_len|s1_str_byte_at|s1_str_byte_at_unchecked|s1_str_char_at|"
+    ++ "s1_str_char_at_unchecked|s1_arr_slice|s1_bytes_slice|s1_str_slice|s1_str_slice_cp|s1_rc_dup|";
+
+/// Summary statistics returned by `optimize_quic_slice_varint_fn` and `optimize_quic_slice_varint_workspace`.
+struct QuicSliceVarintStats {
+    slices_elided: int,
+    offset_views_folded: int,
+    varint_ops_folded: int,
+    bit_mul_folded: int,
+    delim_checks_reduced: int,
+    checked_stripped: int,
+    rc_guards_removed: int,
+    fns_skipped_cryptosafe: int,
+}
+
+/// Returns a zeroed [QuicSliceVarintStats] record.
+quic_slice_varint_stats_zero() -> QuicSliceVarintStats = QuicSliceVarintStats(
+    slices_elided: 0,
+    offset_views_folded: 0,
+    varint_ops_folded: 0,
+    bit_mul_folded: 0,
+    delim_checks_reduced: 0,
+    checked_stripped: 0,
+    rc_guards_removed: 0,
+    fns_skipped_cryptosafe: 0,
+);
+
+/// Adds two [QuicSliceVarintStats] records componentwise.
+qv_add_stats(a: QuicSliceVarintStats, b: QuicSliceVarintStats) -> QuicSliceVarintStats = QuicSliceVarintStats(
+    slices_elided: a.slices_elided + b.slices_elided,
+    offset_views_folded: a.offset_views_folded + b.offset_views_folded,
+    varint_ops_folded: a.varint_ops_folded + b.varint_ops_folded,
+    bit_mul_folded: a.bit_mul_folded + b.bit_mul_folded,
+    delim_checks_reduced: a.delim_checks_reduced + b.delim_checks_reduced,
+    checked_stripped: a.checked_stripped + b.checked_stripped,
+    rc_guards_removed: a.rc_guards_removed + b.rc_guards_removed,
+    fns_skipped_cryptosafe: a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+);
+
+/// Per-vreg narrow integer range, non-BigInt proof, and `{0,1}` bit-value lattice.
+struct QRange { nb: [int], has_r: [int], lo: [int], hi: [int], is01: [int] }
+
+/// External symbol name lookup helper for `sym >= fn_cnt`.
+qv_ext_name(ex: [Utf8String], fc: int, sym: int) -> Utf8String = if sym >= fc && sym - fc < ex.len then ex[sym
+    - fc] else "";
+
+/// Returns `true` iff [v] is a positive power of two (`v == 2^k` with `k >= 0`).
+qv_is_pow2_pos(v: int) -> bool = v > 0 && bitAnd(v, v - 1) == 0;
+
+/// Returns `k` (`1..=60`) iff `v == 2^k`, or `-1` otherwise.
+qv_log2_pow2(v: int) -> int = if v < 2 || bitAnd(v, v - 1) != 0 { -1 } else {
+    loop k {
+        initial .x = v;
+        initial .r = 0;
+        while x > 1 && r < 61;
+        (x', r') = (shr(x, 1), r + 1);
+    }.r
+};
+
+/// Returns `true` iff [v] is a `(2^k - 1)` mask with `v >= 0`.
+qv_is_low_mask(v: int) -> bool = v >= 0 && v < QV_SAFE_LIM && bitAnd(v + 1, v) == 0;
+
+local mask_cover(a: int, b: int) -> int {
+    m = bitOr(a, b);
+    if m <= 1 { m } else if m <= 255 { 255 } else if m <= 65535 { 65535 } else if m <= 16777215 {
+        16777215
+    } else if m <= 4294967295 { 4294967295 } else if a + b <= QV_SAFE_LIM { a + b } else { QV_SAFE_LIM }
+}
+
+local in_safe(v: int) -> bool = v >= 0 - QV_SAFE_LIM && v <= QV_SAFE_LIM;
+
+local qmin(a: int, b: int) -> int = if a < b then a else b;
+
+local qmax(a: int, b: int) -> int = if a > b then a else b;
+
+local set_r(r: QRange, i: int, t: (int, int, int, int, int)) -> QRange {
+    (nbv, hrv, lov, hiv, b01) = t;
+    if nbv == 0 { r } else {
+        QRange(
+            nb: si(r.nb, i, nbv),
+            has_r: si(r.has_r, i, hrv),
+            lo: si(r.lo, i, lov),
+            hi: si(r.hi, i, hiv),
+            is01: si(r.is01, i, b01),
+        )
+    }
+}
+
+local eval_ext_range(nm: Utf8String) -> (int, int, int, int, int) = if nm == "s1_str_byte_at"
+    || nm == "s1_str_byte_at_unchecked"
+    || nm == "s1_bytes_get_unchecked" { (1, 1, 0, 255, 0) } else if nm == "s1_arr_len"
+    || nm == "s1_bytes_len"
+    || nm == "s1_str_len"
+    || nm == "s1_str_byte_len"
+    || nm == "s1_str_char_len" { (1, 1, 0, LEN_HI, 0) } else if nm == "s1_str_eq" || nm == "s1_str_contains" {
+    (1, 1, 0, 1, 1)
+} else if nm == "s1_math_ctz" || nm == "s1_math_clz" || nm == "s1_math_popcnt" { (1, 1, 0, 64, 0) } else {
+    (0, 0, 0, 0, 0)
+};
+
+local get_r(r: QRange, u: int) -> (int, int, int, int, int) = (
+    gi(r.nb, u, 0),
+    gi(r.has_r, u, 0),
+    gi(r.lo, u, 0),
+    gi(r.hi, u, 0),
+    gi(r.is01, u, 0),
+);
+
+local eval_bit_range(op: int, r: QRange, u0: int, u1: int) -> (int, int, int, int, int) {
+    (n0, h0, l0, x0, z0) = get_r(r, u0);
+    (n1, h1, l1, x1, z1) = get_r(r, u1);
+    if op == IR[#and] {
+        if h1 == 1 && l1 >= 0 && x1 <= QV_SAFE_LIM {
+            hb = if h0 == 1 && l0 >= 0 then qmin(x0, x1) else x1;
+            (1, 1, 0, hb, if hb <= 1 then 1 else 0)
+        } else if h0 == 1 && l0 >= 0 && x0 <= QV_SAFE_LIM {
+            hb = if h1 == 1 && l1 >= 0 then qmin(x0, x1) else x0;
+            (1, 1, 0, hb, if hb <= 1 then 1 else 0)
+        } else if n0 == 1 && n1 == 1 { (1, 0, 0, 0, if z0 == 1 || z1 == 1 then 1 else 0) } else {
+            (0, 0, 0, 0, 0)
+        }
+    } else if (op == IR[#or] || op == IR[#xor]) && n0 == 1 && n1 == 1 {
+        if h0 == 1 && h1 == 1 && l0 >= 0 && l1 >= 0 && x0 <= QV_SAFE_LIM && x1 <= QV_SAFE_LIM {
+            (1, 1, 0, mask_cover(x0, x1), if z0 == 1 && z1 == 1 then 1 else 0)
+        } else { (1, 0, 0, 0, if z0 == 1 && z1 == 1 then 1 else 0) }
+    } else if (op == IR[#sar] || op == IR[#shr]) && n0 == 1 && h1 == 1 && l1 >= 0 && x1 <= 62 {
+        if h0 == 1 && l0 >= 0 {
+            (nl, nh) = (shr(l0, x1), shr(x0, l1));
+            (1, 1, nl, nh, if nh <= 1 then 1 else 0)
+        } else { (1, 0, 0, 0, 0) }
+    } else if op == IR[#shl] && h0 == 1 && h1 == 1 && l1 >= 0 && x1 <= 61 {
+        lim = shr(QV_SAFE_LIM, x1);
+        if l0 >= 0 - lim && x0 <= lim {
+            nl = if l0 >= 0 then shl(l0, l1) else shl(l0, x1);
+            nh = if x0 >= 0 then shl(x0, x1) else shl(x0, l1);
+            (1, 1, nl, nh, if nl >= 0 && nh <= 1 then 1 else 0)
+        } else { (0, 0, 0, 0, 0) }
+    } else { (0, 0, 0, 0, 0) }
+}
+
+local eval_arith_range(op: int, r: QRange, u0: int, u1: int) -> (int, int, int, int, int) {
+    (n0, h0, l0, x0, z0) = get_r(r, u0);
+    (n1, h1, l1, x1, z1) = get_r(r, u1);
+    if op == IR[#add] && h0 == 1 && h1 == 1 && in_safe(l0 + l1) && in_safe(x0 + x1) {
+        (1, 1, l0 + l1, x0 + x1, if l0 + l1 >= 0 && x0 + x1 <= 1 then 1 else 0)
+    } else if op == IR[#sub] && h0 == 1 && h1 == 1 && in_safe(l0 - x1) && in_safe(x0 - l1) {
+        (1, 1, l0 - x1, x0 - l1, if l0 - x1 >= 0 && x0 - l1 <= 1 then 1 else 0)
+    } else if op == IR[#mul] {
+        if z0 == 1 && n1 == 1 {
+            if h1 == 1 then (1, 1, qmin(0, l1), qmax(0, x1), z1) else (1, 0, 0, 0, 0)
+        } else if z1 == 1 && n0 == 1 {
+            if h0 == 1 then (1, 1, qmin(0, l0), qmax(0, x0), z0) else (1, 0, 0, 0, 0)
+        } else if h0 == 1 && h1 == 1 && l0 >= 0 && l1 >= 0 && x0 <= 1073741824 && x1 <= 1073741824 {
+            (1, 1, l0 * l1, x0 * x1, if x0 * x1 <= 1 then 1 else 0)
+        } else { (0, 0, 0, 0, 0) }
+    } else { (0, 0, 0, 0, 0) }
+}
+
+local eval_phi_range(f: IrFunc, r: QRange, bp: int) -> (int, int, int, int, int) {
+    st = loop k {
+        initial .seen = false;
+        initial .anb = 1;
+        initial .ahr = 1;
+        initial .az = 1;
+        initial .ml = QV_SAFE_LIM;
+        initial .mh = 0 - QV_SAFE_LIM;
+        while k < f.phi_dsts.len;
+        if gi(f.phi_dsts, k, -1) == bp {
+            s = gi(f.phi_srcs, k, -1);
+            if s != bp {
+                (nb_s, hr_s) = (gi(r.nb, s, 0), gi(r.has_r, s, 0));
+                seen' = true;
+                anb' = if nb_s == 1 then anb else 0;
+                ahr' = if hr_s == 1 then ahr else 0;
+                az' = if gi(r.is01, s, 0) == 1 then az else 0;
+                ml' = if hr_s == 1 then qmin(ml, gi(r.lo, s, 0)) else ml;
+                mh' = if hr_s == 1 then qmax(mh, gi(r.hi, s, 0)) else mh;
+            };
+        };
+    };
+    if !st.seen { (0, 0, 0, 0, 0) } else if st.ahr == 1 && st.ml <= st.mh {
+        (st.anb, 1, st.ml, st.mh, st.az)
+    } else { (st.anb, 0, 0, 0, st.az) }
+}
+
+local eval_inst_range(
+    f: IrFunc,
+    fc: int,
+    ex: [Utf8String],
+    r: QRange,
+    p_nb: [int],
+    p_hr: [int],
+    p_lo: [int],
+    p_hi: [int],
+    i: int,
+) -> (int, int, int, int, int) {
+    op = gi(f.ops, i, -1);
+    (u0, u1, u2) = (gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+    if op == IR[#const_i64] {
+        c = gi(f.imm, i, 0);
+        if in_safe(c) then (1, 1, c, c, if c == 0 || c == 1 then 1 else 0) else (0, 0, 0, 0, 0)
+    } else if op == IR[#param] {
+        p = gi(f.imm, i, -1);
+        if p >= 0 && p < p_nb.len && gi(p_nb, p, 0) == 1 {
+            hr = gi(p_hr, p, 0);
+            (lv, hv) = (gi(p_lo, p, 0), gi(p_hi, p, 0));
+            (1, hr, lv, hv, if hr == 1 && lv >= 0 && hv <= 1 then 1 else 0)
+        } else { (0, 0, 0, 0, 0) }
+    } else if op == IR[#cmp] || op == IR[#fcmp] { (1, 1, 0, 1, 1) } else if op == IR[#popcnt]
+        || op == IR[#lzcnt]
+        || op == IR[#tzcnt] { (1, 1, 0, 64, 0) } else if op == IR[#neg] && gi(r.has_r, u0, 0) == 1 {
+        (l0, x0) = (gi(r.lo, u0, 0), gi(r.hi, u0, 0));
+        if in_safe(l0) && in_safe(x0) then (1, 1, 0 - x0, 0 - l0, 0) else (0, 0, 0, 0, 0)
+    } else if op == IR[#select] && gi(r.nb, u1, 0) == 1 && gi(r.nb, u2, 0) == 1 {
+        hr = if gi(r.has_r, u1, 0) == 1 && gi(r.has_r, u2, 0) == 1 then 1 else 0;
+        lv = if hr == 1 then qmin(gi(r.lo, u1, 0), gi(r.lo, u2, 0)) else 0;
+        hv = if hr == 1 then qmax(gi(r.hi, u1, 0), gi(r.hi, u2, 0)) else 0;
+        (1, hr, lv, hv, if gi(r.is01, u1, 0) == 1 && gi(r.is01, u2, 0) == 1 then 1 else 0)
+    } else if op == IR[#call] { eval_ext_range(qv_ext_name(ex, fc, u0)) } else if op == IR[#block_param]
+        && gi(f.types, i, -1) == TY[#i64] { eval_phi_range(f, r, i) } else if op >= IR[#add]
+        && op <= IR[#mul] { eval_arith_range(op, r, u0, u1) } else if op >= IR[#and] && op <= IR[#shr] {
+        eval_bit_range(op, r, u0, u1)
+    } else { (0, 0, 0, 0, 0) }
+}
+
+/// Computes sound per-vreg `(nb, has_r, lo, hi, is01)` facts with optional parameter seeds.
+analyze_narrow_ranges(
+    f: IrFunc,
+    fc: int,
+    ex: [Utf8String],
+    p_nb: [int],
+    p_hr: [int],
+    p_lo: [int],
+    p_hi: [int],
+) -> QRange {
+    n = f.ops.len;
+    r0 = QRange(
+        nb: fill_ints(n, 0),
+        has_r: fill_ints(n, 0),
+        lo: fill_ints(n, 0),
+        hi: fill_ints(n, 0),
+        is01: fill_ints(n, 0),
+    );
+    loop rd {
+        initial .r = r0;
+        while rd < 3;
+        r' = loop i {
+            initial .cur = r;
+            while i < n;
+            cur' = set_r(cur, i, eval_inst_range(f, fc, ex, cur, p_nb, p_hr, p_lo, p_hi, i));
+        }.cur;
+    }.r
+}
+
+/// Appends one scalar instruction to [acc] and returns `(acc_next, new_vreg)`.
+qv_emit_inst(acc: IrFunc, op: int, ty: int, u0: int, u1: int, u2: int, im: int) -> (IrFunc, int) {
+    v = acc.ops.len;
+    a1 = acc with {
+        ops = acc.ops.push(op),
+        types = acc.types.push(ty),
+        a0 = acc.a0.push(u0),
+        a1 = acc.a1.push(u1),
+        a2 = acc.a2.push(u2),
+        imm = acc.imm.push(im),
+        secret = acc.secret.push(0),
+    };
+    (a1, v)
+}
+
+local is_ro_slice_op(f: IrFunc, fc: int, ex: [Utf8String], sl: int, i: int) -> bool {
+    op = gi(f.ops, i, -1);
+    if op == IR[#store_i64]
+        || op == IR[#store_f64]
+        || op == IR[#call_indirect]
+        || op == IR[#tail_call_indirect] { false } else if ir_is_call(op) || op == IR[#tail_call] {
+        if gi(f.imm, i, 0) == IR_INT_RC_GUARD { false } else {
+            nm = qv_ext_name(ex, fc, gi(f.a0, i, -1));
+            self_rc = op == IR[#call]
+                && gi(f.a2, i, 0) == 1
+                && (nm == "s1_rc_drop" || nm == "s1_rc_dup")
+                && gi(f.call_args, gi(f.a1, i, 0), -1) == sl;
+            self_rc || nm.len > 0 && RO_SLICE_CALLS.contains("|" ++ nm ++ "|")
+        }
+    } else { true }
+}
+
+local is_parent_len(f: IrFunc, fc: int, ex: [Utf8String], p: int, v: int, nm_sl: Utf8String) -> bool {
+    op = gi(f.ops, v, -1);
+    if op == IR[#load_i64] && gi(f.a0, v, -1) == p && gi(f.imm, v, -1) == 0 && nm_sl != "s1_str_slice" {
+        true
+    } else if op == IR[#call] && gi(f.a2, v, 0) == 1 && gi(f.call_args, gi(f.a1, v, 0), -1) == p {
+        lnm = qv_ext_name(ex, fc, gi(f.a0, v, -1));
+        nm_sl == "s1_arr_slice" && lnm == "s1_arr_len"
+            || nm_sl == "s1_bytes_slice"
+                && (lnm == "s1_bytes_len" || lnm == "s1_str_len" || lnm == "s1_str_byte_len")
+            || nm_sl == "s1_str_slice" && lnm == "s1_str_char_len"
+    } else { false }
+}
+
+local check_slice_uses(f: IrFunc, fc: int, ex: [Utf8String], vb: [int], i: int, sb: int) -> (
+    bool,
+    [int],
+    int,
+) {
+    chk = loop j {
+        initial .ok = true;
+        initial .ds: [int] = [];
+        initial .last = i;
+        while j < f.ops.len && ok;
+        op = gi(f.ops, j, -1);
+        ud = ir_uses_a0(op) && gi(f.a0, j, -1) == i
+            || ir_uses_a1(op) && gi(f.a1, j, -1) == i
+            || ir_uses_a2(op) && gi(f.a2, j, -1) == i;
+        phi_u = op == IR[#jmp]
+            && loop m {
+                initial .h = false;
+                while m < gi(f.a2, j, 0) && !h;
+                h' = gi(f.phi_srcs, gi(f.a1, j, 0) + m, -1) == i;
+            }.h;
+        if phi_u || ud && !(op == IR[#load_i64] && gi(f.imm, j, -1) == 0) {
+            ok' = false;
+        } else if ir_uses_call_args(op) {
+            hit = loop m {
+                initial .c = 0;
+                while m < gi(f.a2, j, 0);
+                if gi(f.call_args, gi(f.a1, j, 0) + m, -1) == i {
+                    c' = c + 1;
+                };
+            }.c;
+            if hit > 0 {
+                cnm = qv_ext_name(ex, fc, gi(f.a0, j, -1));
+                if gi(vb, j, -1) != sb {
+                    ok' = false;
+                } else if op == IR[#call]
+                    && gi(f.a2, j, 0) == 1
+                    && (cnm == "s1_rc_drop" || cnm == "s1_rc_dup") {
+                    ds' = ds.push(j);
+                } else if cnm.len > 0 && RO_SLICE_CALLS.contains("|" ++ cnm ++ "|") {
+                    last' = qmax(last, j);
+                } else {
+                    ok' = false;
+                };
+            };
+        } else if ud {
+            if gi(vb, j, -1) != sb {
+                ok' = false;
+            } else {
+                last' = qmax(last, j);
+            };
+        };
+    };
+    (chk.ok, chk.ds, chk.last)
+}
+
+local find_ident_slice(f: IrFunc, fc: int, ex: [Utf8String], vb: [int]) -> (int, int, [int]) {
+    n = f.ops.len;
+    match ir_build_dom_tree(f) {
+        #invalidIr -> (-1, -1, []),
+        dom -> {
+            st = loop i {
+                initial .sl = -1;
+                initial .par = -1;
+                initial .drops: [int] = [];
+                while i < n && sl < 0;
+                if gi(f.ops, i, -1) == IR[#call] && gi(f.a2, i, 0) == 3 && gi(f.secret, i, 0) == 0 {
+                    nm = qv_ext_name(ex, fc, gi(f.a0, i, -1));
+                    if nm == "s1_arr_slice" || nm == "s1_bytes_slice" || nm == "s1_str_slice" {
+                        cs = gi(f.a1, i, 0);
+                        (p, lo, hi) = (
+                            gi(f.call_args, cs, -1),
+                            gi(f.call_args, cs + 1, -1),
+                            gi(f.call_args, cs + 2, -1),
+                        );
+                        (pb, sb) = (gi(vb, p, -1), gi(vb, i, -1));
+                        if gi(f.ops, lo, -1) == IR[#const_i64]
+                            && gi(f.imm, lo, -1) == 0
+                            && hi >= 0
+                            && is_parent_len(f, fc, ex, p, hi, nm)
+                            && pb >= 0
+                            && sb >= 0
+                            && ir_dom_dominates(dom, pb, sb) {
+                            (uok, ds, last) = check_slice_uses(f, fc, ex, vb, i, sb);
+                            mut_ok = uok
+                                && loop k {
+                                    initial .safe = true;
+                                    while k < n && safe;
+                                    if k > i && k <= last && !is_ro_slice_op(f, fc, ex, i, k) {
+                                        safe' = false;
+                                    };
+                                }.safe;
+                            if mut_ok {
+                                (sl', par', drops') = (i, p, ds);
+                            };
+                        };
+                    };
+                };
+            };
+            (st.sl, st.par, st.drops)
+        },
+    }
+}
+
+/// Rebuilds [f] omitting instructions marked in [dead] and remapping vreg references via [vm].
+rebuild_with_dead(f: IrFunc, dead: [int], vm: [int]) -> IrFunc {
+    bm = for b in 0..<f.num_blocks { b };
+    loop b {
+        initial .acc = ir_empty_like(f);
+        while b < f.num_blocks;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        a1 = loop k {
+            initial .a = acc;
+            while k < bl;
+            if gi(dead, bs + k, 0) == 0 {
+                a' = ir_push_mapped_inst(f, dead, vm, bm, a, bs + k);
+            };
+        }.a;
+        acc' = a1 with {
+            num_blocks = a1.num_blocks + 1,
+            block_start = a1.block_start.push(ns),
+            block_len = a1.block_len.push(a1.ops.len - ns),
+        };
+    }.acc
+}
+
+/// Elides read-only full-buffer identity slices (`s1_*_slice(p, 0, len(p))` -> `p`) with 0 RC traffic.
+fold_slice_views_fn(f: IrFunc, fc: int, ex: [Utf8String]) -> (IrFunc, int, int) {
+    if f.cryptosafe || f.ops.len <= 0 { (f, 0, 0) } else {
+        res = loop rd {
+            initial .cur = f;
+            initial .elided = 0;
+            initial .rc_rm = 0;
+            initial .go = true;
+            while rd < 8 && go;
+            match ir_build_block_map(cur) {
+                #invalidIr -> {
+                    go' = false;
+                },
+                vb -> {
+                    (sl, par, drops) = find_ident_slice(cur, fc, ex, vb);
+                    if sl < 0 {
+                        go' = false;
+                    } else {
+                        n = cur.ops.len;
+                        dead = loop k {
+                            initial .d = si(fill_ints(n, 0), sl, 1);
+                            while k < drops.len;
+                            d' = si(d, gi(drops, k, -1), 1);
+                        }.d;
+                        vm0 = loop i {
+                            initial .m = fill_ints(n, 0);
+                            initial .nx = 0;
+                            while i < n;
+                            if gi(dead, i, 0) == 1 {
+                                m' = si(m, i, -1);
+                            } else {
+                                (m', nx') = (si(m, i, nx), nx + 1);
+                            };
+                        }.m;
+                        cand = rebuild_with_dead(cur, dead, si(vm0, sl, gi(vm0, par, 0)));
+                        if ir_validate(cand) is [int] {
+                            (cur', elided', rc_rm') = (cand, elided + 1, rc_rm + drops.len);
+                        } else {
+                            go' = false;
+                        };
+                    };
+                },
+            };
+        };
+        (res.cur, res.elided, res.rc_rm)
+    }
+}
