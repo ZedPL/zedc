@@ -560,7 +560,7 @@ static void put_u32_be(ByteBuf *b, uint32_t v) {
 }
 
 static int fmt_hex_slug(uint8_t *dst, const char *pfx, int pfx_len, uint64_t val, int nhex) {
-    static const char HEX[16] = "0123456789abcdef";
+    static const char HEX[] = "0123456789abcdef";
     memcpy(dst, pfx, (size_t)pfx_len);
     for (int i = 0; i < nhex; ++i) {
         int nib = (int)((val >> ((nhex - 1 - i) * 4)) & 15u);

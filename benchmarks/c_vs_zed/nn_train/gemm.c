@@ -87,7 +87,7 @@ static void run_case(int n) {
     double flops = 2.0 * (double)n * (double)n * (double)n;
     double gflops = dt_ns > 0 ? flops / (double)dt_ns : 0.0;
 
-    printf("GEMM N=%d sum=%.17g wsum=%.17g trace=%.17g\n", n, sum, wsum, trace);
+    printf("GEMM N=%d sum=%.12f wsum=%.12f trace=%.12f\n", n, sum, wsum, trace);
     fprintf(stderr, "GEMM N=%d time_ms=%.4f gflops=%.4f\n", n, ms, gflops);
 
     free(a);

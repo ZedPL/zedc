@@ -86,7 +86,7 @@ static int append_dec(uint8_t *buf, int pos, int cap, uint32_t v, int width) {
 }
 
 static int append_hex4(uint8_t *buf, int pos, int cap, uint32_t v) {
-    static const char HEX[16] = "0123456789abcdef";
+    static const char HEX[] = "0123456789abcdef";
     for (int i = 3; i >= 0 && pos < cap; i--) {
         buf[pos++] = (uint8_t)HEX[(v >> (i * 4)) & 15U];
     }
