@@ -1,0 +1,320 @@
+//! Multi-function ZIR-to-`WasmBridgeModule` lowering supporting direct inter-function calls (`#apply`),
+//! interned export names, linear memory reservation for WASI, and fail-closed validation (`PortCaps = []`).
+
+PortCaps = [];
+
+import codegen.pure_zed_bridge.{WasmBridgeFunc, WasmBridgeModule};
+import codegen.s1_core.str_util.{fmt_int};
+import codegen.s3_core.zir_nav.{s3_func_at, s3_node_at, s3_node_ins, s3_node_outs, s3_region_at};
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+import zir.ir.{ZirModule, zir_const_val};
+import zir.ir_ids.{FuncId};
+import zir.ir_ops.{PrimOp};
+
+/// Bridge opcodes and `i64` valtype matching `zedc_full.target_emit_wasi`.
+local WZ_K = {
+    #i64Const -> 2,
+    #localGet -> 4,
+    #localSet -> 5,
+    #i64Add -> 10,
+    #i64Sub -> 11,
+    #i64Mul -> 12,
+    #i64And -> 15,
+    #i64Or -> 16,
+    #i64Xor -> 17,
+    #call -> 63,
+    #valI64 -> 126,
+};
+
+/// Accumulator state for lowering one ZIR function into `WasmBridgeFunc`.
+local struct WasmLowerAcc {
+    ops: [int],
+    a0: [int],
+    a1: [int],
+    lmap: Map(int, int),
+    next_loc: int,
+    ltys: [int],
+    err: Utf8String,
+}
+
+/// Maps a scalar integer binary ZIR [PrimOp] to its Wasm bridge opcode (`-1` if unsupported).
+local wasm_prim_op(op: PrimOp) -> int = match op {
+    #add -> WZ_K[#i64Add],
+    #sub -> WZ_K[#i64Sub],
+    #mul -> WZ_K[#i64Mul],
+    #bitAnd -> WZ_K[#i64And],
+    #bitOr -> WZ_K[#i64Or],
+    #bitXor -> WZ_K[#i64Xor],
+    _ -> -1,
+};
+
+/// Resolves [n] SSA operand IDs from [ins] through [lmap], failing closed on missing values.
+local resolve_wasm_ins(lmap: Map(int, int), ins: [int], n: int) -> #ok([int]) | #err(Utf8String) = if ins.len
+    < n { #err("wasm bridge: missing operand(s) in ZIR node") } else {
+    st = loop k {
+        initial .out: [int] = [];
+        initial .miss = false;
+        while k < n && !miss;
+        match lmap.get(ins[k]) {
+            #notFound -> {
+                miss' = true;
+            },
+            loc -> {
+                out*.push(loc);
+            },
+        };
+    };
+    if st.miss then #err("wasm bridge: unresolved SSA operand") else #ok(st.out)
+};
+
+/// Appends one op triple `(op, arg0, arg1)` onto [acc].
+local push_wop(acc: WasmLowerAcc, op: int, u0: int, u1: int) -> WasmLowerAcc = acc with {
+    ops = acc.ops.push(op),
+    a0 = acc.a0.push(u0),
+    a1 = acc.a1.push(u1),
+};
+
+/// Allocates a fresh `i64` local storing the top of stack and binds [out_vid].
+local store_wres(acc: WasmLowerAcc, out_vid: int) -> WasmLowerAcc {
+    loc = acc.next_loc;
+    lmap2 = if out_vid >= 0 then acc.lmap.set(out_vid, loc) else acc.lmap;
+    push_wop(acc, WZ_K[#localSet], loc, 0) with {
+        lmap = lmap2,
+        next_loc = loc + 1,
+        ltys = acc.ltys.push(WZ_K[#valI64]),
+    }
+}
+
+/// Lowers one ZIR node [nid] onto [acc] fail-closed.
+local lower_wasm_node(zir: ZirModule, acc: WasmLowerAcc, nid: int) -> WasmLowerAcc {
+    nd = s3_node_at(zir, nid);
+    ins = s3_node_ins(zir, nid);
+    outs = s3_node_outs(zir, nid);
+    out_vid = if outs.len > 0 then outs[0] else -1;
+    match nd.kind {
+        #constVal(cid) -> match zir_const_val(zir, cid) {
+            #some(#int(k)) -> store_wres(push_wop(acc, WZ_K[#i64Const], k, 0), out_vid),
+            _ -> acc with { err = "unsupported constant for wasm bridge" },
+        },
+        #prim(op) -> {
+            wop = wasm_prim_op(op);
+            if wop < 0 { acc with { err = "unsupported prim for wasm bridge" } } else {
+                match resolve_wasm_ins(acc.lmap, ins, 2) {
+                    #err(m) -> acc with { err = m },
+                    #ok(vs) -> store_wres(
+                        push_wop(
+                            push_wop(push_wop(acc, WZ_K[#localGet], vs[0], 0), WZ_K[#localGet], vs[1], 0),
+                            wop,
+                            0,
+                            0,
+                        ),
+                        out_vid,
+                    ),
+                }
+            }
+        },
+        #apply(tgt) -> match tgt {
+            #direct(callee) -> if callee < 0 || callee >= zir.funcs.len {
+                acc with { err = "wasm bridge: direct call target out of bounds" }
+            } else {
+                c_reg = s3_region_at(zir, s3_func_at(zir, callee).body);
+                if ins.len != c_reg.params.len {
+                    acc with { err = "wasm bridge: direct call arity mismatch" }
+                } else {
+                    match resolve_wasm_ins(acc.lmap, ins, ins.len) {
+                        #err(m) -> acc with { err = m },
+                        #ok(args) -> {
+                            a_pushed = loop k {
+                                initial .cur = acc;
+                                while k < args.len;
+                                cur' = push_wop(cur, WZ_K[#localGet], args[k], 0);
+                            }.cur;
+                            store_wres(push_wop(a_pushed, WZ_K[#call], callee, 0), out_vid)
+                        },
+                    }
+                }
+            },
+            _ -> acc with { err = "unsupported apply target for wasm bridge" },
+        },
+        _ -> acc with { err = "unsupported node kind for wasm bridge" },
+    }
+}
+
+/// Lowers one ZIR function [fid] into a [WasmBridgeFunc] named [exp_name].
+local lower_one_wasm_func(zir: ZirModule, fid: FuncId, exp_name: Utf8String) -> #ok(WasmBridgeFunc)
+    | #err(Utf8String) {
+    reg = s3_region_at(zir, s3_func_at(zir, fid).body);
+    ptys = for _i in 0..<reg.params.len { WZ_K[#valI64] };
+    seed = loop i {
+        initial .m: Map(int, int) = Map();
+        while i < reg.params.len;
+        m*.set(reg.params[i], i);
+    }.m;
+    st = loop ni {
+        initial .acc = WasmLowerAcc(
+            ops: [],
+            a0: [],
+            a1: [],
+            lmap: seed,
+            next_loc: reg.params.len,
+            ltys: [],
+            err: "",
+        );
+        while ni < reg.nodes.len && acc.err == "";
+        acc' = lower_wasm_node(zir, acc, reg.nodes[ni]);
+    }.acc;
+    if st.err != "" { #err(st.err) } else if reg.results.len == 0 {
+        #err("wasm bridge: function has no return value")
+    } else {
+        match st.lmap.get(reg.results[0]) {
+            #notFound -> #err("wasm bridge: unresolved return value"),
+            rloc -> #ok(
+                WasmBridgeFunc(
+                    export_name: exp_name,
+                    param_types: ptys,
+                    ret_type: WZ_K[#valI64],
+                    local_types: st.ltys,
+                    ops: st.ops.push(WZ_K[#localGet]),
+                    arg0: st.a0.push(rloc),
+                    arg1: st.a1.push(0),
+                ),
+            ),
+        }
+    }
+}
+
+/// Decodes an unsigned LEB128 integer at [pos] in [bs], returning `(value, next_pos)` or `(-1, -1)`.
+local rd_uleb(bs: [int], pos: int, end: int) -> (int, int) {
+    r = loop k {
+        initial .p = pos;
+        initial .acc = 0;
+        initial .sh = 0;
+        initial .done = false;
+        initial .bad = false;
+        while !done && !bad && k < 5;
+        if p < 0 || p >= end {
+            bad' = true;
+        } else {
+            b = bs[p];
+            acc' = bitOr(acc, shl(bitAnd(b, 127), sh));
+            p' = p + 1;
+            sh' = sh + 7;
+            if bitAnd(b, 128) == 0 {
+                done' = true;
+            };
+        };
+    };
+    if r.done && !r.bad then (r.acc, r.p) else (-1, -1)
+}
+
+/// Returns `true` iff byte slice `bs[lo..lo+len)` equals ASCII string [want].
+local slice_eq_ascii(bs: [int], lo: int, len: int, want: Utf8String) -> bool = len == want.byte_len
+    && lo >= 0
+    && lo + len <= bs.len
+    && loop i {
+        initial .eq = true;
+        while i < len && eq;
+        eq' = bs[lo + i] == want.byte_at(i);
+    }.eq;
+
+/// Verifies that the Export section (`id = 7`) of a validated Wasm32 binary [bs] exports BOTH function
+/// `"_start"` (`kind = 0`) and linear `"memory"` (`kind = 2`).
+wasi_has_start_and_memory_exports(bs: [int]) -> bool {
+    if bs.len < 8 { false } else {
+        s = loop {
+            initial .pos = 8;
+            initial .has_start = false;
+            initial .has_mem = false;
+            initial .ok = true;
+            while pos < bs.len && ok;
+            sid = bs[pos];
+            (slen, s0) = rd_uleb(bs, pos + 1, bs.len);
+            if slen < 0 || s0 + slen > bs.len {
+                ok' = false;
+            } else {
+                end = s0 + slen;
+                if sid == 7 {
+                    (cnt, p0) = rd_uleb(bs, s0, end);
+                    if cnt < 0 {
+                        ok' = false;
+                    } else {
+                        es = loop i {
+                            initial .p = p0;
+                            initial .hs = has_start;
+                            initial .hm = has_mem;
+                            initial .eok = true;
+                            while i < cnt && eok;
+                            (nlen, n0) = rd_uleb(bs, p, end);
+                            if nlen < 0 || n0 + nlen + 1 > end {
+                                eok' = false;
+                            } else {
+                                kind = bs[n0 + nlen];
+                                (_, p_nxt) = rd_uleb(bs, n0 + nlen + 1, end);
+                                if p_nxt < 0 {
+                                    eok' = false;
+                                } else {
+                                    if kind == 0 && slice_eq_ascii(bs, n0, nlen, "_start") {
+                                        hs' = true;
+                                    };
+                                    if kind == 2 && slice_eq_ascii(bs, n0, nlen, "memory") {
+                                        hm' = true;
+                                    };
+                                    p' = p_nxt;
+                                };
+                            };
+                        };
+                        (has_start', has_mem', ok') = (es.hs, es.hm, es.eok);
+                    };
+                };
+                pos' = end;
+            };
+        };
+        s.ok && s.has_start && s.has_mem
+    }
+}
+
+/// Lowers ALL functions in [zir] into a multi-function [WasmBridgeModule], preserving interned helper names,
+/// supporting direct `#apply` calls, and reserving linear memory for WASI modules.
+lower_zir_module_to_wasm_bridge(
+    zir: ZirModule,
+    interner: StringInterner,
+    entry_fid: FuncId,
+    export_name: Utf8String,
+    is_wasi: bool,
+    is_cryptosafe: bool,
+) -> #ok(WasmBridgeModule) | #err(Utf8String) = if entry_fid < 0 || entry_fid >= zir.funcs.len {
+    #err("invalid FuncId")
+} else {
+    e_nm = if export_name == "" then "main" else export_name;
+    st = loop i {
+        initial .fns: [WasmBridgeFunc] = [];
+        initial .used: Map(Utf8String, bool) = Map().set(e_nm, true).set("_start", true).set("memory", true);
+        initial .err = "";
+        while i < zir.funcs.len && err == "";
+        nm = if i == entry_fid { e_nm } else {
+            raw = interner_resolve_or_empty(interner, s3_func_at(zir, i).name);
+            if raw != "" && !used.contains(raw) then raw else "zed_fn_" ++ fmt_int(i)
+        };
+        match lower_one_wasm_func(zir, i, nm) {
+            #err(m) -> {
+                err' = m;
+            },
+            #ok(wf) -> {
+                fns*.push(wf);
+                used' = used.set(nm, true);
+            },
+        };
+    };
+    if st.err != "" { #err(st.err) } else {
+        #ok(
+            WasmBridgeModule(
+                funcs: st.fns,
+                use_gc: false,
+                mem_pages: if is_wasi then 1 else 0,
+                data_bytes: [],
+                br_tables: [],
+                is_cryptosafe:,
+            ),
+        )
+    }
+};

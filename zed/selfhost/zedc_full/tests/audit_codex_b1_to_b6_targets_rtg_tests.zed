@@ -1,0 +1,463 @@
+//! Strict Red-Then-Green regression suite closing CODEX_AUDIT findings B1–B6 (`PortCaps = []`):
+//! - B1: Two distinct Linux programs (`42` vs `7`) produce distinct linked executables (x64, arm64, rv64).
+//! - B2: ELF/Mach-O/COFF `.o` outputs export real symbols & sections; stubs & invalid pairs fail closed.
+//! - B3: AArch64 encodes `-1`, `65536`, `0x1234_5678_9ABC_DEF0` across 64 bits, respects live regs, fails on
+//!   unknown opcodes/empty bodies/missing operands.
+//! - B4: Invalid sections/objects/Wasm payloads fail closed; zero WASI fallthrough; `.rodata` control passes.
+//! - B5: `riscv64-linux` routes to RV64 (`EM_RISCV = 243`, `ET_REL` + `.symtab`), not MCU/RV32; HDL/MCU
+//!   return `#targetUnavailable`.
+//! - B6: `wasm32-wasip1`/`wasm32-wasi` emit multi-function WASI modules (`_start` + `memory` + `proc_exit`).
+
+PortCaps = [];
+
+import codegen.pure_zed_bridge.{WasmBridgeFunc, WasmBridgeModule};
+import intern.interner.{StringInterner, interner_intern, interner_new};
+import sections.{ModuleValidation, validate_core_module};
+import span.types.{span_synthetic};
+import unit_image.{UI_RELOC, UI_SEC};
+import wasip1.{validate_wasip1_module};
+import zir.builder as zb;
+import zir.builder_emit as ze;
+import zir.facts.{edge_fact_typed};
+import zir.ir.{ZirModule};
+import zir.rc_insert.{plan_module_rc};
+import zedc_full.target_container_audit as tca;
+import zedc_full.target_dispatch as td;
+import zedc_full.target_emit as te;
+import zedc_full.target_emit_obj as to;
+import zedc_full.target_emit_wasi as tw;
+import zedc_full.target_types as tt;
+import zedc_full.tests.audit_e1_e19_helpers.{mk_a64, mk_x64};
+
+local gb(bs: [int], off: int) -> int = if off >= 0 && off < bs.len then bs[off] else 0;
+
+local u16(bs: [int], off: int) -> int = gb(bs, off) + shl(gb(bs, off + 1), 8);
+
+local u32(bs: [int], off: int) -> int = u16(bs, off) + shl(u16(bs, off + 2), 16);
+
+local u64(bs: [int], off: int) -> int = u32(bs, off) + shl(u32(bs, off + 4), 32);
+
+local bstr(s: Utf8String) -> [int] = tw.buf_str_bytes(s);
+
+local bytes_eq(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .eq = true;
+        while i < a.len && eq;
+        eq' = gb(a, i) == gb(b, i);
+    }.eq;
+
+local has_sub(hay: [int], ndl: [int]) -> bool = ndl.len > 0
+    && loop i {
+        initial .hit = false;
+        while i + ndl.len <= hay.len && !hit;
+        hit' = loop j {
+            initial .ok = true;
+            while j < ndl.len && ok;
+            ok' = gb(hay, i + j) == gb(ndl, j);
+        }.ok;
+    }.hit;
+
+local has_str(hay: [int], s: Utf8String) -> bool = has_sub(hay, bstr(s));
+
+local mk_wfn(nm: Utf8String, ops: [int], arg0: [int]) -> WasmBridgeFunc = WasmBridgeFunc(
+    export_name: nm,
+    param_types: [],
+    ret_type: 126,
+    local_types: [],
+    ops:,
+    arg0:,
+    arg1: [0],
+);
+
+local patch_at(bs: [int], off: int, rep: [int]) -> [int] = for i in 0..<bs.len {
+    if i >= off && i < off + rep.len then rep[i - off] else bs[i]
+};
+
+local elf_sec(elf: [int], idx: int) -> [int] = if elf.len < 64 { [] } else {
+    base = u64(elf, 40) + idx * u16(elf, 58);
+    if idx < 0 || idx >= u16(elf, 60) || base + 64 > elf.len { [] } else {
+        off = u64(elf, base + 24);
+        sz = u64(elf, base + 32);
+        if off < 0 || sz <= 0 || off + sz > elf.len then [] else elf.slice(off, off + sz)
+    }
+};
+
+local elf_has_symtab(elf: [int]) -> bool = loop i {
+    initial .found = false;
+    while i < u16(elf, 60) && !found;
+    base = u64(elf, 40) + i * u16(elf, 58);
+    if u32(elf, base + 4) == 2 && u64(elf, base + 32) >= 48 && u64(elf, base + 56) == 24 {
+        found' = true;
+    };
+}.found;
+
+local b_fn(b: zb.ModuleBuilder, raw: int, nparams: int) -> (zb.ModuleBuilder, int, int, [int]) {
+    ps = for _i in 0..<nparams { zb.param_spec_typed(#none, #int) };
+    match zb.builder_begin_function(b, { raw: }, ps, true, span_synthetic()) {
+        #err(_) -> @sentinel ((b, 0, 0, [])),
+        ok -> ok,
+    }
+}
+
+local b_k(b: zb.ModuleBuilder, reg: int, k: int) -> (zb.ModuleBuilder, int) = match ze.builder_emit_const(
+    b,
+    reg,
+    #int(k),
+    edge_fact_typed(#int),
+    span_synthetic(),
+) {
+    #err(_) -> (b, 0),
+    (bn, _, v) -> (bn, v),
+};
+
+local b_ret(b: zb.ModuleBuilder, reg: int, rs: [int]) -> zb.ModuleBuilder {
+    match zb.builder_set_region_results(b, reg, rs) { #err(_) -> @sentinel b, bn -> bn }
+}
+
+/// Builds a standalone `main() -> int = k;` ZIR module.
+local mk_const_zir(k: int) -> (ZirModule, StringInterner) {
+    (it, sm) = interner_intern(interner_new(), "main");
+    (b1, fid, body, _) = b_fn(zb.builder_new(), sm.raw, 0);
+    (b2, c0) = b_k(b1, body, k);
+    (zb.builder_finish(zb.builder_set_entry(b_ret(b2, body, [c0]), fid)), it)
+}
+
+/// Builds a multi-function ZIR module: `helper(a, b) = a + b; main() = helper(40, 2);`.
+local mk_multifn_zir() -> (ZirModule, StringInterner) {
+    ef = edge_fact_typed(#int);
+    sp = span_synthetic();
+    (it1, sh) = interner_intern(interner_new(), "helper");
+    (it2, sm) = interner_intern(it1, "main");
+    (b1, hf, hb, hps) = b_fn(zb.builder_new(), sh.raw, 2);
+    (b2, sum) = match ze.builder_emit_prim(b1, hb, #add, [hps[0], hps[1]], ef, sp) {
+        #err(_) -> (b1, 0),
+        (bn, _, v) -> (bn, v),
+    };
+    (b4, mf, mb, _) = b_fn(b_ret(b2, hb, [sum]), sm.raw, 0);
+    (b5, c40) = b_k(b4, mb, 40);
+    (b6, c2) = b_k(b5, mb, 2);
+    (b7, outs) = match ze.builder_emit_apply(b6, mb, #direct(hf), [c40, c2], [ef], sp) {
+        #err(_) -> (b6, []),
+        (bn, _, os) -> (bn, os),
+    };
+    (zb.builder_finish(zb.builder_set_entry(b_ret(b7, mb, outs), mf)), it2)
+}
+
+/// Builds a 3-section ELF64 stub lacking `.symtab`/`.strtab` (B2 negative control).
+local mk_stub_elf3(em: int, code: [int]) -> [int] {
+    shstr = tw.buf_str_bytes("\u{0000}.text\u{0000}.shstrtab\u{0000}");
+    so = 64 + code.len;
+    pad = (8 - (so + shstr.len) mod 8) mod 8;
+    shoff = so + shstr.len + pad;
+    id = tw.buf_zeros([127, 69, 76, 70, 2, 1, 1], 9);
+    h1 = tw.buf_u32_le(tw.buf_u16s_le(id, [1, em]), 1);
+    hdr = tw.buf_u16s_le(tw.buf_u32_le(tw.buf_u64s_le(h1, [0, 0, shoff]), 0), [64, 0, 0, 64, 3, 2]);
+    body = tw.buf_zeros(tw.buf_append_all(tw.buf_append_all(hdr, code), shstr), pad);
+    s0 = tw.buf_zeros(body, 64);
+    s1 = tw.buf_u64s_le(
+        tw.buf_u32s_le(tw.buf_u64s_le(tw.buf_u32s_le(s0, [1, 1]), [6, 0, 64, code.len]), [0, 0]),
+        [16, 0],
+    );
+    tw.buf_u64s_le(
+        tw.buf_u32s_le(tw.buf_u64s_le(tw.buf_u32s_le(s1, [7, 3]), [0, 0, so, shstr.len]), [0, 0]),
+        [1, 0],
+    )
+}
+
+local to_i64(v: int) -> int {
+    u = bitAnd(v, shl(1, 64) - 1);
+    if u >= shl(1, 63) then u - shl(1, 64) else u
+}
+
+/// Simulates AArch64 `MOVZ`/`MOVK`/`ADD`/`SUB`/`MUL`/`AND`/`ORR`/`EOR`/`MOV`/`RET` on `X0..X16`.
+local sim_a64_regs(code: [int]) -> (bool, [int]) {
+    init_r = for _k in 0..<17 { 0 };
+    st = loop step {
+        initial .pc = 0;
+        initial .regs = init_r;
+        initial .ok = true;
+        initial .done = false;
+        while pc + 4 <= code.len && ok && !done && step < 128;
+        w = u32(code, pc);
+        (rd, rn, rm, top8) = (bitAnd(w, 31), bitAnd(shr(w, 5), 31), bitAnd(shr(w, 16), 31), shr(w, 24));
+        if w == 0xD65F03C0 {
+            done' = true;
+        } else if (top8 == 0xD2 || top8 == 0xF2) && rd < 17 {
+            sh = bitAnd(shr(w, 21), 3) * 16;
+            imm16 = bitAnd(shr(w, 5), 0xFFFF);
+            nv = to_i64(
+                if top8 == 0xD2 { shl(imm16, sh) } else {
+                    bitOr(bitAnd(regs[rd], bitNot(shl(0xFFFF, sh))), shl(imm16, sh))
+                },
+            );
+            regs' = for j in 0..<regs.len { if j == rd then nv else regs[j] };
+            pc' = pc + 4;
+        } else if rd < 17 && rm < 17 && (rn < 17 || rn == 31) {
+            lhs = if rn == 31 then 0 else regs[rn];
+            rhs = regs[rm];
+            m = bitAnd(w, 0xFFE0FC00);
+            nv = to_i64(
+                if m == 0x8B000000 { lhs + rhs } else if m == 0xCB000000 { lhs - rhs } else if m
+                    == 0x9B007C00 { lhs * rhs } else if m == 0x8A000000 { bitAnd(lhs, rhs) } else if m
+                    == 0xAA000000 { bitOr(lhs, rhs) } else if m == 0xCA000000 { bitXor(lhs, rhs) } else {
+                    ok' = false;
+                    0
+                },
+            );
+            regs' = for j in 0..<regs.len { if j == rd then nv else regs[j] };
+            pc' = pc + 4;
+        } else {
+            ok' = false;
+        };
+    };
+    (st.ok && (st.done || st.pc == code.len), st.regs)
+}
+
+/// B1: Two distinct Linux programs (`42` vs `7`) produce distinct linked executables on x64 and arm64.
+local test_b1_linux_linked_distinct() -> bool {
+    (z42, it42) = mk_const_zir(42);
+    (z7, it7) = mk_const_zir(7);
+    opts = td.target_emit_options_default("main");
+    match (plan_module_rc(z42), plan_module_rc(z7)) {
+        (#ok(rc42), #ok(rc7)) -> match (
+            td.emit_target_artifact(z42, rc42, it42, #x64LinuxElf, #linkedExecutable, opts),
+            td.emit_target_artifact(z7, rc7, it7, #x64LinuxElf, #linkedExecutable, opts),
+            td.emit_target_artifact(z42, rc42, it42, #arm64LinuxElf, #linkedExecutable, opts),
+            td.emit_target_artifact(z7, rc7, it7, #arm64LinuxElf, #linkedExecutable, opts),
+        ) {
+            (#ok(x42), #ok(x7), #ok(a42), #ok(a7)) -> {
+                (tx42, tx7) = (elf_sec(x42.bytes, 1), elf_sec(x7.bytes, 1));
+                (ta42, ta7) = (elf_sec(a42.bytes, 1), elf_sec(a7.bytes, 1));
+                rel = td.NativeSectionReloc(
+                    off: 3,
+                    kind: UI_RELOC[#x64Pc32],
+                    target_sec: UI_SEC[#rodata],
+                    addend: -4,
+                );
+                img = td.NativeLinkImage(
+                    code: [72, 141, 5, 0, 0, 0, 0, 184, 42, 0, 0, 0, 195],
+                    rodata: tw.buf_str_bytes("ok42"),
+                    data: [1, 2, 3, 4],
+                    relocs: [rel],
+                    entry_name: "main",
+                );
+                !bytes_eq(tx42, tx7)
+                    && !bytes_eq(ta42, ta7)
+                    && x42.blake3_hex != x7.blake3_hex
+                    && a42.blake3_hex != a7.blake3_hex
+                    && has_sub(tx42, tw.buf_u64_le([72, 191], 42))
+                    && has_sub(tx7, tw.buf_u64_le([72, 191], 7))
+                    && u32(ta42, 16) == 0xD2800540
+                    && u32(ta7, 16) == 0xD28000E0
+                    && td.link_native_image(#x64LinuxElf, img, true) is #ok(_)
+                    && td.link_target_artifact(#x64LinuxElf, [], 0, true) is #err(#linkFailed(_))
+            },
+            _ -> false,
+        },
+        _ -> false,
+    }
+}
+
+/// B2: Complete relocatable ELF/Mach-O/COFF objects with symbols & sections; fail-closed stubs & combos.
+local test_b2_relocatable_objects_and_combos() -> bool {
+    (z42, it42) = mk_const_zir(42);
+    opts = td.target_emit_options_default("zed_main");
+    match plan_module_rc(z42) {
+        #err(_) -> false,
+        #ok(rc) -> match (
+            td.emit_target_artifact(z42, rc, it42, #x64LinuxElf, #objectBytes, opts),
+            td.emit_target_artifact(z42, rc, it42, #arm64LinuxElf, #objectBytes, opts),
+            td.emit_target_artifact(z42, rc, it42, #x64MacosMacho, #objectBytes, opts),
+            td.emit_target_artifact(z42, rc, it42, #arm64MacosMacho, #objectBytes, opts),
+            td.emit_target_artifact(z42, rc, it42, #x64WindowsPe, #objectBytes, opts),
+            td.emit_target_artifact(z42, rc, it42, #arm64WindowsPe, #objectBytes, opts),
+        ) {
+            (#ok(ex), #ok(ea), #ok(mx), #ok(ma), #ok(wx), #ok(wa)) -> {
+                coff_zero = patch_at(wx.bytes, 12, tw.buf_u32_le([], 0));
+                m_nosym = patch_at(patch_at(ma.bytes, 16, tw.buf_u32_le([], 1)), 20, tw.buf_u32_le([], 152));
+                elf_has_symtab(ex.bytes)
+                    && elf_has_symtab(ea.bytes)
+                    && has_str(ex.bytes, "zed_main")
+                    && has_str(ea.bytes, "zed_main")
+                    && u32(mx.bytes, 12) == 1
+                    && u32(mx.bytes, 16) == 2
+                    && has_str(mx.bytes, "_zed_main")
+                    && u32(ma.bytes, 12) == 1
+                    && u32(ma.bytes, 16) == 2
+                    && has_str(ma.bytes, "_zed_main")
+                    && u16(wx.bytes, 0) == 34404
+                    && u16(wx.bytes, 16) == 0
+                    && u32(wx.bytes, 12) == 1
+                    && has_str(wx.bytes, "zed_main")
+                    && u16(wa.bytes, 0) == 43620
+                    && u16(wa.bytes, 16) == 0
+                    && u32(wa.bytes, 12) == 1
+                    && tca.verify_object_bytes(#x64LinuxElf, mk_stub_elf3(62, [195])) is #err(
+                        #verifyFailed(_),
+                    )
+                    && tca.audit_coff_obj(coff_zero, 34404) is #err(_)
+                    && tca.audit_macho64_obj(m_nosym, 16777228) is #err(_)
+                    && tt.validate_target_artifact_combo(#wasm32Standalone, #linkedExecutable) is #err(
+                        #unsupportedCombination(_, _),
+                    )
+                    && tt.validate_target_artifact_combo(#gpuCuda, #linkedExecutable) is #err(
+                        #unsupportedCombination(_, _),
+                    )
+                    && tt.validate_target_artifact_combo(#x64LinuxElf, #wasmBinary) is #err(
+                        #unsupportedCombination(_, _),
+                    )
+            },
+            _ -> false,
+        },
+    }
+}
+
+/// B3: Full 64-bit AArch64 constants (`-1`, `65536`, `0x1234_5678_9ABC_DEF0`), live regs, fail-closed ops.
+local test_b3_wide_constants_regs_and_fail_closed() -> bool {
+    chk_k = (k: int) -> match te.encode_arm64_ir_checked(mk_a64([0, 50], [0, 0], [0, -1], [k, 0])) {
+        #ok(bs) -> {
+            (ok, rs) = sim_a64_regs(bs);
+            ok && rs[0] == k
+        },
+        #err(_) -> false,
+    };
+    live_ok = match te.encode_arm64_ir_checked(
+        mk_a64([0, 0, 0, 6, 5, 50], [0, 0, 0, 2, 3, 4], [0, 0, 0, 1, 0, -1], [100, 30, 72, 0, 0, 0]),
+    ) {
+        #ok(bs) -> {
+            (ok, rs) = sim_a64_regs(bs);
+            ok && rs[0] == 142 && rs[1] == 30 && rs[2] == 72 && rs[3] == 42 && rs[4] == 142
+        },
+        #err(_) -> false,
+    };
+    fail_ok = te.encode_arm64_ir_checked(mk_a64([99], [0], [0], [0])) is #err(_)
+        && te.encode_x64_ir_checked(mk_x64([99], [0], [0], [0])) is #err(_)
+        && te.encode_arm64_ir_checked(mk_a64([], [], [], [])) is #err(_)
+        && te.encode_x64_ir_checked(mk_x64([], [], [], [])) is #err(_)
+        && te.encode_arm64_ir_checked(mk_a64([0, 0, 5, 50], [0, 0], [0, 0], [1, 2, 0, 0])) is #err(_)
+        && te.encode_x64_ir_checked(mk_x64([0, 0, 4, 44], [0, 0], [0, 0], [1, 2, 0, 0])) is #err(_);
+    chk_k(-1) && chk_k(65536) && chk_k(0x123456789ABCDEF0) && chk_k(-0x123456789ABCDEF0) && live_ok && fail_ok
+}
+
+/// B4: Invalid sections/objects/Wasm payloads fail closed; zero WASI fallthrough; `.rodata` control passes.
+local test_b4_fail_closed_validation() -> bool {
+    xc = [184, 7, 0, 0, 0, 195];
+    ox = to.emit_reloc_elf64_obj(62, xc);
+    bad_sec = patch_at(ox, u64(ox, 40) + 96, tw.buf_u64_le([], ox.len + 8192));
+    wh = [0, 97, 115, 109, 1, 0, 0, 0];
+    bad_wasm = [0, 97, 115, 109, 1, 0, 0, 0, 99, 5, 1, 2, 3];
+    dbg_img = td.NativeLinkImage(
+        code: xc,
+        rodata: tw.buf_str_bytes("ok:.debug_info\u{0000}"),
+        data: [],
+        relocs: [],
+        entry_name: "main",
+    );
+    ro_ok = match td.link_native_image(#x64LinuxElf, dbg_img, true) {
+        #ok(ex) -> td.audit_elf64_sections_and_dwarf(ex, 62, true) is #ok,
+        #err(_) -> false,
+    };
+    rv_exec_ok = match td.link_cross_executable_for_slug("riscv64-linux", [79, 75], [], 0) {
+        #ok(erv) -> tca.verify_object_bytes(#riscv64LinuxElf, erv) is #err(#verifyFailed(_)),
+        #err(_) -> false,
+    };
+    ro_ok
+        && rv_exec_ok
+        && td.verify_container_bytes(#x64LinuxElf, bad_sec, bad_sec, true) is #err(#verifyFailed(_))
+        && td.verify_container_bytes(#x64LinuxElf, wh, wh, false) is #err(#verifyFailed(_))
+        && td.verify_container_bytes(#gpuCuda, [], wh, false) is #err(#unsupportedCombination(_, _))
+        && tca.verify_object_bytes(#wasm32Wasi, bad_wasm) is #err(#verifyFailed(_))
+        && tca.verify_linked_bytes(#wasm32Wasi, bad_wasm, true) is #err(#linkFailed(_))
+}
+
+/// B5: `riscv64-linux` routes to RV64 (`EM_RISCV = 243`, `.symtab`), NOT MCU/RV32; HDL/MCU unavailable.
+local test_b5_riscv64_real_emitter_and_hw_honesty() -> bool {
+    (z42, it42) = mk_const_zir(42);
+    (z7, it7) = mk_const_zir(7);
+    (zm, itm) = mk_multifn_zir();
+    opts = td.target_emit_options_default("zed_main");
+    (d_rv, d_hdl, d_mcu) = (
+        tt.target_descriptor(#riscv64LinuxElf),
+        tt.target_descriptor(#hdlSystemVerilog),
+        tt.target_descriptor(#mcuRv32imac),
+    );
+    match (plan_module_rc(z42), plan_module_rc(z7), plan_module_rc(zm)) {
+        (#ok(rc42), #ok(rc7), #ok(rcm)) -> match (
+            td.emit_target_artifact(zm, rcm, itm, #riscv64LinuxElf, #objectBytes, opts),
+            td.emit_target_artifact(z42, rc42, it42, #riscv64LinuxElf, #linkedExecutable, opts),
+            td.emit_target_artifact(z7, rc7, it7, #riscv64LinuxElf, #linkedExecutable, opts),
+        ) {
+            (#ok(obj), #ok(ex42), #ok(ex7)) -> d_rv.backend is #riscv64Full
+                && d_rv.available
+                && d_rv.container == "elf64"
+                && !d_hdl.available
+                && !d_mcu.available
+                && u16(obj.bytes, 16) == 1
+                && u16(obj.bytes, 18) == 243
+                && bitAnd(u32(obj.bytes, 48), 4) != 0
+                && elf_has_symtab(obj.bytes)
+                && has_str(obj.bytes, "zed_main")
+                && has_str(obj.bytes, "helper")
+                && u16(ex42.bytes, 16) == 2
+                && u16(ex42.bytes, 18) == 243
+                && u16(ex7.bytes, 18) == 243
+                && !bytes_eq(elf_sec(ex42.bytes, 1), elf_sec(ex7.bytes, 1))
+                && td.emit_target_artifact(z42, rc42, it42, #hdlSystemVerilog, #hdlSource, opts) is #err(
+                    #targetUnavailable(_),
+                )
+                && td.emit_target_artifact(z42, rc42, it42, #mcuRv32imac, #mcuImage, opts) is #err(
+                    #targetUnavailable(_),
+                )
+                && has_str(bstr(tt.format_target_dispatch_error(#targetUnavailable("stub"))), "unavailable"),
+            _ -> false,
+        },
+        _ -> false,
+    }
+}
+
+/// B6: `wasm32-wasip1`/`wasm32-wasi` emit multi-function WASI modules (`_start`+`memory`+`proc_exit`).
+local test_b6_wasi_multifunc_and_normalization() -> bool {
+    p_ok = tt.parse_full_target("wasm32-wasi") is #ok(#wasm32Wasi)
+        && tt.parse_full_target("wasm32-wasip1") is #ok(#wasm32Wasi)
+        && tt.target_slug(#wasm32Wasi) == "wasm32-wasi";
+    (zm, itm) = mk_multifn_zir();
+    opts = td.target_emit_options_default("main");
+    em_ok = match plan_module_rc(zm) {
+        #err(_) -> false,
+        #ok(rcm) -> match (
+            td.emit_target_artifact(zm, rcm, itm, #wasm32Wasi, #wasmBinary, opts),
+            td.emit_target_artifact(zm, rcm, itm, #wasm32Wasi, #linkedExecutable, opts),
+        ) {
+            (#ok(wb), #ok(wl)) -> validate_core_module(wb.bytes) is ModuleValidation
+                && validate_wasip1_module(wb.bytes) is ModuleValidation
+                && validate_wasip1_module(wl.bytes) is ModuleValidation
+                && has_str(wb.bytes, "wasi_snapshot_preview1")
+                && has_str(wb.bytes, "proc_exit")
+                && has_str(wb.bytes, "_start")
+                && has_str(wb.bytes, "memory")
+                && has_str(wb.bytes, "helper")
+                && has_str(wb.bytes, "main"),
+            _ -> false,
+        },
+    };
+    dup_f = mk_wfn("dup", [2], [1]);
+    dup_wm = WasmBridgeModule(
+        funcs: [dup_f, dup_f],
+        use_gc: false,
+        mem_pages: 1,
+        data_bytes: [],
+        br_tables: [],
+        is_cryptosafe: false,
+    );
+    neg_ok = tw.encode_wasm_func_body_checked(mk_wfn("bad", [99], [0]), 0, 1) is #err(_)
+        && tw.emit_wasi_p1_binary_checked(dup_wm, 0) is #err(_)
+        && has_str(bstr(tt.render_targets_catalog(true)), "\"slug\":\"wasm32-wasi\"");
+    p_ok && em_ok && neg_ok
+}
+
+main() -> int = (if test_b1_linux_linked_distinct() then 0 else 1)
+    + (if test_b2_relocatable_objects_and_combos() then 0 else 2)
+    + (if test_b3_wide_constants_regs_and_fail_closed() then 0 else 4)
+    + (if test_b4_fail_closed_validation() then 0 else 8)
+    + (if test_b5_riscv64_real_emitter_and_hw_honesty() then 0 else 16)
+    + (if test_b6_wasi_multifunc_and_normalization() then 0 else 32);
