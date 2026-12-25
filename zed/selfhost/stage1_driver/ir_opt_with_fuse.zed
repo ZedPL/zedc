@@ -5,25 +5,22 @@ PortCaps = [];
 
 import bytes_util.{fill_ints, gi, si};
 import ir.{IR, IrFunc, TY};
-import ir_validate.{ir_build_block_map, ir_validate};
-import stage1_driver.ir_opt_field_steal_helpers.{fs_emit_raw, fs_is_non_box_def, fs_is_rc_on};
-import stage1_driver.ir_opt_fip_reuse.{sroa_can_reach_exit_avoid, sroa_steal_at_dup};
+import ir_validate.{ir_validate};
+import lower_bigint.{IR_RC_DROP_INLINE};
+import stage1_driver.ir_opt_field_steal_helpers.{fs_emit_raw};
 import stage1_driver.ir_opt_rc_coalesce.{
-    rc_arg0,
-    rc_bfs_succs_avoiding,
     rc_clear_ops,
     rc_count_uses,
     rc_ext_name,
     rc_find_ext_sym,
-    rc_has_uncounted_alias,
     rc_inst_uses_vreg,
-    rc_is_live_out,
     rc_push_inst,
 };
+import stage1_driver.ir_opt_with_fuse_ext.{sroa_run_nonadj_steals_impl, with_fuse_collapse_unique_diamonds};
 
-local WF_K = { #wb -> 8, #arity -> 4, #max_fp -> 268435455, #steal_max_fp -> 47 };
+local WF_K = { #wb -> 8, #arity -> 4, #max_fp -> 268435455 };
 
-local ACT = { #keep -> 0, #dead -> 1, #reparent -> 2, #store -> 3 };
+local ACT = { #keep -> 0, #dead -> 1, #reparent -> 2, #store -> 3, #rc_store -> 4, #drop_val -> 5 };
 
 /// Summary counters returned by [optimize_with_fuse_fn] and [optimize_with_fuse_workspace].
 struct WithFuseStats { dead_stores_elided: int, stores_fused: int, fns_skipped_cryptosafe: int }
@@ -92,6 +89,8 @@ local struct ChSt {
     sm: [int],
 }
 
+local struct ScanSt { pl: FusePlan, st: ChSt, tk: [int], wr: [int] }
+
 local is_fresh_non_rc(f: IrFunc, fc: int, en: [Utf8String], ptr: int, nw: int, fp: int) -> bool {
     (cs, cl) = (gi(f.a1, ptr, -1), gi(f.a2, ptr, 0));
     ok = ptr >= 0
@@ -113,6 +112,40 @@ local is_fresh_non_rc(f: IrFunc, fc: int, en: [Utf8String], ptr: int, nw: int, f
     }
 }
 
+local is_fresh_rc_slot(f: IrFunc, fc: int, en: [Utf8String], ptr: int, nw: int, fp: int) -> bool {
+    (cs, cl) = (gi(f.a1, ptr, -1), gi(f.a2, ptr, 0));
+    ok = ptr >= 0
+        && ptr < f.ops.len
+        && gi(f.ops, ptr, -1) == IR[#call]
+        && cs >= 0
+        && cs + cl <= f.call_args.len;
+    if !ok || fp < 0 || fp >= 48 { false } else {
+        nm = rc_ext_name(en, fc, gi(f.a0, ptr, -1));
+        (ok_n, anw) = if cl >= 1 then c64(f, gi(f.call_args, cs, -1)) else (false, 0);
+        if nm == "s1_box_alloc" && cl == 2 {
+            (ok_m, rcm) = c64(f, gi(f.call_args, cs + 1, -1));
+            ok_n && anw == nw && ok_m && bitAnd(shr(rcm, fp), 1) == 1
+        } else if nm == "s1_box_alloc_rc" && cl == 3 {
+            (ok_m, pm) = c64(f, gi(f.call_args, cs + 1, -1));
+            ok_n && anw == nw && ok_m && bitAnd(shr(pm, fp), 1) == 1
+        } else { false }
+    }
+}
+
+local is_take_call(f: IrFunc, tk_s: int, idx: int) -> (bool, int, int) {
+    cs = gi(f.a1, idx, -1);
+    ok = tk_s >= 0
+        && gi(f.ops, idx, -1) == IR[#call]
+        && gi(f.a0, idx, -1) == tk_s
+        && gi(f.a2, idx, 0) == 2
+        && cs >= 0
+        && cs + 2 <= f.call_args.len;
+    if !ok { (false, -1, -1) } else {
+        (ok_fp, fp) = c64(f, gi(f.call_args, cs + 1, -1));
+        if ok_fp && fp >= 0 && fp < 62 then (true, gi(f.call_args, cs, -1), fp) else (false, -1, -1)
+    }
+}
+
 local set_hd(st: ChSt, i: int, nw: int, src: int, fp: int, val: int, orig: int, sm: int) -> ChSt = st with {
     rt = si(st.rt, i, i),
     nw = si(st.nw, i, nw),
@@ -124,84 +157,174 @@ local set_hd(st: ChSt, i: int, nw: int, src: int, fp: int, val: int, orig: int, 
     sm = si(st.sm, i, sm),
 };
 
+local set_fused_tail(st: ChSt, idx: int, rt: int, nw: int, orig_p: int, nsm: int) -> ChSt = st with {
+    rt = si(st.rt, idx, rt),
+    nw = si(st.nw, idx, nw),
+    lv = si(st.lv, idx, 0),
+    orig = si(st.orig, idx, orig_p),
+    sm = si(st.sm, idx, nsm),
+};
+
+local step_box_set(
+    f: IrFunc,
+    fc: int,
+    en: [Utf8String],
+    drp_s: int,
+    uses: [int],
+    bs: int,
+    idx: int,
+    is_sc: bool,
+    sc: ScanSt,
+) -> ScanSt {
+    cs = gi(f.a1, idx, 0);
+    (a_src, a_val) = (gi(f.call_args, cs, -1), gi(f.call_args, cs + 3, -1));
+    (ok_nw, nw) = c64(f, gi(f.call_args, cs + 1, -1));
+    (ok_fp, fp) = c64(f, gi(f.call_args, cs + 2, -1));
+    if !ok_nw || nw <= 0 || !ok_fp || fp < 0 || fp >= nw { sc } else {
+        (pl, st, tk, wr) = (sc.pl, sc.st, sc.tk, sc.wr);
+        in_ch = a_src >= bs
+            && a_src < idx
+            && gi(st.rt, a_src, -1) >= 0
+            && gi(st.nw, a_src, -1) == nw
+            && gi(uses, a_src, 0) == 1;
+        ps = gi(st.lv, a_src, 0) == 1 && gi(st.fp, a_src, -1) == fp;
+        esrc = gi(st.src, a_src, -1);
+        vsc = is_known_scalar(f, fc, en, a_val);
+        orig_p = if in_ch then gi(st.orig, a_src, a_src) else a_src;
+        psm = if in_ch then gi(st.sm, a_src, 0) else 0;
+        fb = if fp < 62 then shl(1, fp) else 0;
+        nsm = if fb != 0 && vsc then bitOr(psm, fb) else bitAnd(psm, bitXor(-1, fb));
+        a123 = gi(f.call_args, cs + 1, -1) == esrc || gi(f.call_args, cs + 2, -1) == esrc || a_val == esrc;
+        fr_rc = is_fresh_rc_slot(f, fc, en, orig_p, nw, fp);
+        rc_slot = drp_s >= 0 && fb != 0 && (bitAnd(gi(tk, orig_p, 0), fb) != 0 || fr_rc);
+        no_mid = !used_rng(f, a_src + 1, idx, esrc) && !a123;
+        can_dse = in_ch && ps && is_known_scalar(f, fc, en, gi(st.val, a_src, -1)) && no_mid;
+        can_rc_dse = in_ch && ps && rc_slot && no_mid;
+        sok = is_sc || is_fresh_non_rc(f, fc, en, orig_p, nw, fp) || fb != 0 && bitAnd(psm, fb) != 0;
+        zero_rc = fr_rc && fb != 0 && bitAnd(gi(wr, orig_p, 0), fb) == 0;
+        wr2 = if orig_p >= 0 && orig_p < wr.len && fb != 0 {
+            si(wr, orig_p, bitOr(gi(wr, orig_p, 0), fb))
+        } else { wr };
+        rt = gi(st.rt, a_src, -1);
+        can_store = in_ch && !ps && fp <= WF_K[#max_fp] && (vsc && sok || rc_slot && zero_rc);
+        can_rc_store = in_ch && !ps && fp <= WF_K[#max_fp] && rc_slot && a_val != rt;
+        if can_dse {
+            pl2 = pl with {
+                act = si(si(pl.act, a_src, ACT[#dead]), idx, ACT[#reparent]),
+                nsrc = si(pl.nsrc, idx, esrc),
+                de = pl.de + 1,
+            };
+            ScanSt(pl: pl2, st: set_hd(st, idx, nw, esrc, fp, a_val, orig_p, nsm), tk:, wr: wr2)
+        } else if can_rc_dse {
+            pl2 = pl with {
+                act = si(si(pl.act, a_src, ACT[#drop_val]), idx, ACT[#reparent]),
+                nsrc = si(pl.nsrc, idx, esrc),
+                sval = si(pl.sval, a_src, gi(st.val, a_src, -1)),
+                de = pl.de + 1,
+            };
+            ScanSt(pl: pl2, st: set_hd(st, idx, nw, esrc, fp, a_val, orig_p, nsm), tk:, wr: wr2)
+        } else if can_store || can_rc_store {
+            kind = if can_store then ACT[#store] else ACT[#rc_store];
+            pl2 = pl with {
+                act = si(pl.act, idx, kind),
+                srt = si(pl.srt, idx, rt),
+                sval = si(pl.sval, idx, a_val),
+                sdisp = si(pl.sdisp, idx, fp * WF_K[#wb]),
+                sf = pl.sf + 1,
+            };
+            ScanSt(pl: pl2, st: set_fused_tail(st, idx, rt, nw, orig_p, nsm), tk:, wr: wr2)
+        } else { ScanSt(pl:, st: set_hd(st, idx, nw, a_src, fp, a_val, orig_p, nsm), tk:, wr: wr2) }
+    }
+}
+
 local scan_block(
     f: IrFunc,
     fc: int,
     en: [Utf8String],
-    syms: (int, int),
+    syms: (int, int, int, int),
     uses: [int],
     b: int,
     p0: FusePlan,
     s0: ChSt,
 ) -> (FusePlan, ChSt) {
-    (bs_s, sc_s) = syms;
+    (bs_s, sc_s, tk_s, drp_s) = syms;
     (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
     res = loop k {
-        initial .pl = p0;
-        initial .st = s0;
+        initial .sc = ScanSt(pl: p0, st: s0, tk: fill_ints(f.ops.len, 0), wr: fill_ints(f.ops.len, 0));
         while k < bl;
         idx = bs + k;
-        is_sc = is_bs_call(f, sc_s, idx);
-        if is_bs_call(f, bs_s, idx) || is_sc {
-            cs = gi(f.a1, idx, 0);
-            (a_src, a_val) = (gi(f.call_args, cs, -1), gi(f.call_args, cs + 3, -1));
-            (ok_nw, nw) = c64(f, gi(f.call_args, cs + 1, -1));
-            (ok_fp, fp) = c64(f, gi(f.call_args, cs + 2, -1));
-            if ok_nw && nw > 0 && ok_fp && fp >= 0 && fp < nw {
-                in_ch = a_src >= bs
-                    && a_src < idx
-                    && gi(st.rt, a_src, -1) >= 0
-                    && gi(st.nw, a_src, -1) == nw
-                    && gi(uses, a_src, 0) == 1;
-                ps = gi(st.lv, a_src, 0) == 1 && gi(st.fp, a_src, -1) == fp;
-                esrc = gi(st.src, a_src, -1);
-                vsc = is_known_scalar(f, fc, en, a_val);
-                orig_p = if in_ch then gi(st.orig, a_src, a_src) else a_src;
-                psm = if in_ch then gi(st.sm, a_src, 0) else 0;
-                fb = if fp < 62 then shl(1, fp) else 0;
-                nsm = if fb != 0 && vsc then bitOr(psm, fb) else bitAnd(psm, bitXor(-1, fb));
-                a123 = gi(f.call_args, cs + 1, -1) == esrc
-                    || gi(f.call_args, cs + 2, -1) == esrc
-                    || a_val == esrc;
-                can_dse = in_ch
-                    && ps
-                    && is_known_scalar(f, fc, en, gi(st.val, a_src, -1))
-                    && !used_rng(f, a_src + 1, idx, esrc)
-                    && !a123;
-                sok = is_sc || is_fresh_non_rc(f, fc, en, orig_p, nw, fp) || fb != 0 && bitAnd(psm, fb) != 0;
-                if can_dse {
-                    pl' = pl with {
-                        act = si(si(pl.act, a_src, ACT[#dead]), idx, ACT[#reparent]),
-                        nsrc = si(pl.nsrc, idx, esrc),
-                        de = pl.de + 1,
-                    };
-                    st' = set_hd(st, idx, nw, esrc, fp, a_val, orig_p, nsm);
-                } else if in_ch && !ps && fp <= WF_K[#max_fp] && vsc && sok {
-                    rt = gi(st.rt, a_src, -1);
-                    pl' = pl with {
-                        act = si(pl.act, idx, ACT[#store]),
-                        srt = si(pl.srt, idx, rt),
-                        sval = si(pl.sval, idx, a_val),
-                        sdisp = si(pl.sdisp, idx, fp * WF_K[#wb]),
-                        sf = pl.sf + 1,
-                    };
-                    st' = st with {
-                        rt = si(st.rt, idx, rt),
-                        nw = si(st.nw, idx, nw),
-                        lv = si(st.lv, idx, 0),
-                        orig = si(st.orig, idx, orig_p),
-                        sm = si(st.sm, idx, nsm),
-                    };
-                } else {
-                    st' = set_hd(st, idx, nw, a_src, fp, a_val, orig_p, nsm);
-                };
+        (is_tk, tk_p, tk_fp) = is_take_call(f, tk_s, idx);
+        op_i = gi(f.ops, idx, -1);
+        if is_tk && tk_p >= 0 && tk_p < sc.tk.len {
+            sc' = sc with { tk = si(sc.tk, tk_p, bitOr(gi(sc.tk, tk_p, 0), shl(1, tk_fp))) };
+        } else if op_i == IR[#store_i64] || op_i == IR[#store_f64] {
+            (sp, sd) = (gi(f.a0, idx, -1), gi(f.imm, idx, -1));
+            sfp = sd div WF_K[#wb];
+            if sp >= 0 && sp < sc.wr.len && sd >= 0 && sfp * WF_K[#wb] == sd && sfp < 62 {
+                sc' = sc with { wr = si(sc.wr, sp, bitOr(gi(sc.wr, sp, 0), shl(1, sfp))) };
+            };
+        } else {
+            is_sc = is_bs_call(f, sc_s, idx);
+            if is_bs_call(f, bs_s, idx) || is_sc {
+                sc' = step_box_set(f, fc, en, drp_s, uses, bs, idx, is_sc, sc);
             };
         };
-    };
+    }.sc;
     (res.pl, res.st)
 }
 
-local rewrite_ir_func(f: IrFunc, pl: FusePlan) -> IrFunc {
+local emit_rewritten_inst(f: IrFunc, pl: FusePlan, vm: [int], drp_s: int, c: IrFunc, idx: int) -> IrFunc {
+    act = gi(pl.act, idx, 0);
+    if act == ACT[#dead] { c } else if act == ACT[#drop_val] {
+        ca_s = c.call_args.len;
+        dv = gi(vm, gi(pl.sval, idx, 0), 0);
+        (c1, _) = fs_emit_raw(
+            c with { call_args = c.call_args.push(dv) },
+            IR[#call],
+            drp_s,
+            ca_s,
+            1,
+            IR_RC_DROP_INLINE,
+        );
+        c1
+    } else if act == ACT[#reparent] {
+        (cs, ca_s) = (gi(f.a1, idx, 0), c.call_args.len);
+        ca2 = c.call_args
+            .push(gi(vm, gi(pl.nsrc, idx, 0), 0))
+            .push(gi(vm, gi(f.call_args, cs + 1, 0), 0))
+            .push(gi(vm, gi(f.call_args, cs + 2, 0), 0))
+            .push(gi(vm, gi(f.call_args, cs + 3, 0), 0));
+        (c1, _) = fs_emit_raw(
+            c with { call_args = ca2 },
+            IR[#call],
+            gi(f.a0, idx, 0),
+            ca_s,
+            WF_K[#arity],
+            gi(f.imm, idx, 0),
+        );
+        c1 with { secret = si(c1.secret, c1.ops.len - 1, gi(f.secret, idx, 0)) }
+    } else if act == ACT[#store] {
+        (rb, rv) = (gi(vm, gi(pl.srt, idx, 0), 0), gi(vm, gi(pl.sval, idx, 0), 0));
+        (c1, _) = fs_emit_raw(c, IR[#store_i64], rb, rv, 0, gi(pl.sdisp, idx, 0));
+        c1 with { secret = si(c1.secret, c1.ops.len - 1, gi(f.secret, idx, 0)) }
+    } else if act == ACT[#rc_store] {
+        (rb, rv, dp) = (gi(vm, gi(pl.srt, idx, 0), 0), gi(vm, gi(pl.sval, idx, 0), 0), gi(pl.sdisp, idx, 0));
+        (c1, old_v) = fs_emit_raw(c, IR[#load_i64], rb, 0, 0, dp);
+        (c2, _) = fs_emit_raw(c1, IR[#store_i64], rb, rv, 0, dp);
+        ca_s = c2.call_args.len;
+        (c3, _) = fs_emit_raw(
+            c2 with { call_args = c2.call_args.push(old_v) },
+            IR[#call],
+            drp_s,
+            ca_s,
+            1,
+            IR_RC_DROP_INLINE,
+        );
+        c3
+    } else { rc_push_inst(f, vm, c, idx) }
+}
+
+local rewrite_ir_func(f: IrFunc, pl: FusePlan, drp_s: int) -> IrFunc {
     (n, nb) = (f.ops.len, f.num_blocks);
     comp = loop b {
         initial .ni = fill_ints(n, -1);
@@ -214,7 +337,10 @@ local rewrite_ir_func(f: IrFunc, pl: FusePlan) -> IrFunc {
             initial .m = ni;
             initial .p = pos;
             while k < obl;
-            if gi(pl.act, obs + k, 0) != ACT[#dead] {
+            act = gi(pl.act, obs + k, 0);
+            if act == ACT[#rc_store] {
+                (m', p') = (si(m, obs + k, p), p + 3);
+            } else if act != ACT[#dead] {
                 (m', p') = (si(m, obs + k, p), p + 1);
             };
         };
@@ -222,8 +348,9 @@ local rewrite_ir_func(f: IrFunc, pl: FusePlan) -> IrFunc {
     };
     vm = for i in 0..<n {
         act = gi(pl.act, i, 0);
-        if act == ACT[#store] then gi(comp.ni, gi(pl.srt, i, -1), -1) else if act
-            == ACT[#dead] then -1 else gi(comp.ni, i, -1)
+        if act == ACT[#store] || act == ACT[#rc_store] then gi(comp.ni, gi(pl.srt, i, -1), -1) else if act
+            == ACT[#dead]
+            || act == ACT[#drop_val] then -1 else gi(comp.ni, i, -1)
     };
     loop b {
         initial .acc = rc_clear_ops(f) with { block_start = comp.nbs, block_len = comp.nbl };
@@ -232,58 +359,35 @@ local rewrite_ir_func(f: IrFunc, pl: FusePlan) -> IrFunc {
         acc' = loop k {
             initial .c = acc;
             while k < obl;
-            (idx, act) = (obs + k, gi(pl.act, obs + k, 0));
-            c' = if act == ACT[#dead] { c } else if act == ACT[#reparent] {
-                (cs, ca_s) = (gi(f.a1, idx, 0), c.call_args.len);
-                ca2 = c.call_args
-                    .push(gi(vm, gi(pl.nsrc, idx, 0), 0))
-                    .push(gi(vm, gi(f.call_args, cs + 1, 0), 0))
-                    .push(gi(vm, gi(f.call_args, cs + 2, 0), 0))
-                    .push(gi(vm, gi(f.call_args, cs + 3, 0), 0));
-                (c1, _) = fs_emit_raw(
-                    c with { call_args = ca2 },
-                    IR[#call],
-                    gi(f.a0, idx, 0),
-                    ca_s,
-                    WF_K[#arity],
-                    gi(f.imm, idx, 0),
-                );
-                c1 with { secret = si(c1.secret, c1.ops.len - 1, gi(f.secret, idx, 0)) }
-            } else if act == ACT[#store] {
-                (rb, rv) = (gi(vm, gi(pl.srt, idx, 0), 0), gi(vm, gi(pl.sval, idx, 0), 0));
-                (c1, _) = fs_emit_raw(c, IR[#store_i64], rb, rv, 0, gi(pl.sdisp, idx, 0));
-                c1 with { secret = si(c1.secret, c1.ops.len - 1, gi(f.secret, idx, 0)) }
-            } else { rc_push_inst(f, vm, c, idx) };
+            c' = emit_rewritten_inst(f, pl, vm, drp_s, c, obs + k);
         }.c;
     }.acc
 }
 
-/// Runs the fail-closed multi-field `with` (`s1_box_set`) chain fusion pass on one `IrFunc` [irf].
+/// Runs the fail-closed multi-field `with` (`s1_box_set`) chain fusion & unique-diamond collapse pass.
 optimize_with_fuse_fn(irf: IrFunc, fn_cnt: int, ext_names: [Utf8String]) -> (IrFunc, WithFuseStats) {
     if irf.cryptosafe { (irf, mk_s(0, 0, 1)) } else if irf.ops.len == 0 || irf.num_blocks <= 0 {
         (irf, mk_s(0, 0, 0))
     } else {
         bs_s = rc_find_ext_sym(ext_names, fn_cnt, "s1_box_set");
         sc_s = rc_find_ext_sym(ext_names, fn_cnt, "s1_box_set_scalar");
+        tk_s = rc_find_ext_sym(ext_names, fn_cnt, "s1_box_take_field");
+        drp_s = rc_find_ext_sym(ext_names, fn_cnt, "s1_rc_drop");
         if bs_s < 0 && sc_s < 0 { (irf, mk_s(0, 0, 0)) } else {
-            (n, uses, z, z0) = (
-                irf.ops.len,
-                rc_count_uses(irf),
-                fill_ints(irf.ops.len, -1),
-                fill_ints(irf.ops.len, 0),
-            );
+            (f0, df) = with_fuse_collapse_unique_diamonds(irf, fn_cnt, ext_names);
+            (uses, z, z0) = (rc_count_uses(f0), fill_ints(f0.ops.len, -1), fill_ints(f0.ops.len, 0));
             res = loop b {
                 initial .pl = FusePlan(act: z0, nsrc: z, srt: z, sval: z, sdisp: z0, de: 0, sf: 0);
                 initial .st = ChSt(rt: z, nw: z, lv: z0, src: z, fp: z, val: z, orig: z, sm: z0);
-                while b < irf.num_blocks;
-                (pl', st') = scan_block(irf, fn_cnt, ext_names, (bs_s, sc_s), uses, b, pl, st);
+                while b < f0.num_blocks;
+                (pl', st') = scan_block(f0, fn_cnt, ext_names, (bs_s, sc_s, tk_s, drp_s), uses, b, pl, st);
             };
-            if res.pl.de == 0 && res.pl.sf == 0 { (irf, mk_s(0, 0, 0)) } else {
-                cand = rewrite_ir_func(irf, res.pl);
-                if ir_validate(cand) is [int] then (cand, mk_s(res.pl.de, res.pl.sf, 0)) else (
-                    irf,
-                    mk_s(0, 0, 0),
-                )
+            if res.pl.de == 0 && res.pl.sf == 0 { (f0, mk_s(0, df, 0)) } else {
+                cand = rewrite_ir_func(f0, res.pl, drp_s);
+                if ir_validate(cand) is [int] {
+                    (f2, df2) = with_fuse_collapse_unique_diamonds(cand, fn_cnt, ext_names);
+                    (f2, mk_s(res.pl.de, df + res.pl.sf + df2, 0))
+                } else { (f0, mk_s(0, df, 0)) }
             }
         }
     }
@@ -311,166 +415,10 @@ optimize_with_fuse_workspace(irs: [IrFunc], fn_cnt: int, ext_names: [Utf8String]
     (res.out, res.t)
 }
 
-local scan_steal_rng(
-    f: IrFunc,
-    drp: int,
-    dup: int,
-    us: [int],
-    b: int,
-    lo: int,
-    hi: int,
-    ba: int,
-    db0: int,
-    off: int,
-    ld: int,
-) -> (bool, bool) {
-    r = loop j {
-        initial .ok = true;
-        initial .dr = false;
-        while lo + j < hi && ok;
-        (ci, op) = (lo + j, gi(f.ops, lo + j, -1));
-        if fs_is_rc_on(f, ci, dup, ld) {
-            ok' = false;
-        } else if rc_inst_uses_vreg(f, ci, ba) {
-            if fs_is_rc_on(f, ci, drp, ba) && gi(us, ci, 1) == 0 {
-                good = !used_rng(f, ci + 1, hi, ba) && !rc_is_live_out(f, b, ba, db0);
-                (ok', dr') = (good, dr || good);
-            } else {
-                ok' = (op == IR[#load_i64] || op == IR[#load_f64])
-                    && gi(f.a0, ci, -1) == ba
-                    && gi(f.imm, ci, -1) != off
-                    || op == IR[#store_i64]
-                        && gi(f.a0, ci, -1) == ba
-                        && gi(f.a1, ci, -1) != ba
-                        && gi(f.imm, ci, -1) != off;
-            };
-        };
-    };
-    (r.ok, r.dr)
-}
-
-local has_other_live_ld(
-    f: IrFunc,
-    vis: [int],
-    di: int,
-    bend: int,
-    ld: int,
-    ba: int,
-    off: int,
-) -> bool = loop j {
-    initial .bad = false;
-    while j < f.ops.len && !bad;
-    if j != ld && gi(f.ops, j, -1) == IR[#load_i64] && gi(f.a0, j, -1) == ba && gi(f.imm, j, -1) == off {
-        bad' = used_rng(f, di + 1, bend, j)
-            || loop cb {
-                initial .u = false;
-                while cb < f.num_blocks && !u;
-                (cs, cl) = (gi(f.block_start, cb, 0), gi(f.block_len, cb, 0));
-                u' = gi(vis, cb, 0) != 0 && used_rng(f, cs, cs + cl, j);
-            }.u;
-    };
-}.bad;
-
-local can_nonadj_steal(
-    f: IrFunc,
-    en: [Utf8String],
-    fc: int,
-    dup: int,
-    drp: int,
-    vb: [int],
-    us: [int],
-    di: int,
-) -> (bool, int, int, int, int) {
-    b = gi(vb, di, -1);
-    ld = if gi(f.ops, di, -1) == IR[#call]
-        && gi(f.a0, di, -1) == dup
-        && gi(f.a2, di, 0) == 1
-        && gi(us, di, 1) == 0
-        && gi(f.secret, di, 0) == 0 then rc_arg0(f, di) else -1;
-    ba = if ld >= 0
-        && gi(f.ops, ld, -1) == IR[#load_i64]
-        && gi(f.types, ld, -1) == TY[#i64]
-        && gi(f.secret, ld, 0) == 0 then gi(f.a0, ld, -1) else -1;
-    (off, db0) = (gi(f.imm, ld, -1), gi(vb, ba, -1));
-    fp = off div WF_K[#wb];
-    pre = b >= 0
-        && ba >= 0
-        && db0 >= 0
-        && off >= 0
-        && fp * WF_K[#wb] == off
-        && fp < WF_K[#steal_max_fp]
-        && !fs_is_non_box_def(f, en, fc, ba)
-        && !rc_has_uncounted_alias(f, ba);
-    if !pre { (false, -1, -1, -1, 0) } else {
-        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
-        (ok1, dr1) = scan_steal_rng(f, drp, dup, us, b, di + 1, bs + bl, ba, db0, off, ld);
-        if !ok1 { (false, -1, -1, -1, 0) } else {
-            vis = rc_bfs_succs_avoiding(f, b, if gi(f.ops, ba, -1) == IR[#param] then -1 else db0);
-            r2 = loop cb {
-                initial .ok = gi(vis, b, 0) == 0;
-                initial .dr = dr1;
-                initial .dm = if dr1 then si(fill_ints(f.num_blocks, 0), b, 1) else fill_ints(
-                    f.num_blocks,
-                    0,
-                );
-                while cb < f.num_blocks && ok;
-                if gi(vis, cb, 0) != 0 {
-                    (cs, cl) = (gi(f.block_start, cb, 0), gi(f.block_len, cb, 0));
-                    (uok, udr) = scan_steal_rng(f, drp, dup, us, cb, cs, cs + cl, ba, db0, off, ld);
-                    (ok', dr', dm') = (uok, dr || udr, if udr then si(dm, cb, 1) else dm);
-                };
-            };
-            if r2.ok
-                && r2.dr
-                && !sroa_can_reach_exit_avoid(f, b, r2.dm)
-                && !has_other_live_ld(f, vis, di, bs + bl, ld, ba, off) { (true, b, ld, ba, fp) } else {
-                (false, -1, -1, -1, 0)
-            }
-        }
-    }
-}
-
 /// Converts remaining non-adjacent dead-owner `load [ba + fp*8] ... s1_rc_dup(ld)` pairs into inline
 /// `rc == 1` steal diamonds (`S1_KIND_BOX` / `S1_KIND_PAIR`), fail-closed via `ir_validate`.
-sroa_run_nonadj_steals(irf: IrFunc, en: [Utf8String], fc: int) -> (IrFunc, int) {
-    (dup, drp) = (rc_find_ext_sym(en, fc, "s1_rc_dup"), rc_find_ext_sym(en, fc, "s1_rc_drop"));
-    if irf.cryptosafe || irf.ops.len == 0 || dup < 0 || drp < 0 { (irf, 0) } else {
-        st = loop step {
-            initial .cur = irf;
-            initial .cnt = 0;
-            initial .scan = 0;
-            while step < 24 && scan < cur.ops.len;
-            (fdi, fb, fld, fba, ffp) = match ir_build_block_map(cur) {
-                #invalidIr -> (-1, -1, -1, -1, 0),
-                vb -> {
-                    us = rc_count_uses(cur);
-                    r = loop k {
-                        initial .di0 = -1;
-                        initial .b0 = -1;
-                        initial .l0 = -1;
-                        initial .a0 = -1;
-                        initial .p0 = 0;
-                        while scan + k < cur.ops.len && di0 < 0;
-                        di = scan + k;
-                        (ok, b, ld, ba, fp) = can_nonadj_steal(cur, en, fc, dup, drp, vb, us, di);
-                        if ok {
-                            (di0', b0', l0', a0', p0') = (di, b, ld, ba, fp);
-                        };
-                    };
-                    (r.di0, r.b0, r.l0, r.a0, r.p0)
-                },
-            };
-            if fdi < 0 {
-                scan' = cur.ops.len;
-            } else {
-                cand = sroa_steal_at_dup(cur, dup, fb, fdi, fld, fba, ffp);
-                if ir_validate(cand) is [int] {
-                    (cur', cnt', scan') = (cand, cnt + 1, fdi + (if ffp <= 1 then 28 else 21));
-                } else {
-                    scan' = fdi + 1;
-                };
-            };
-        };
-        (st.cur, st.cnt)
-    }
-}
+sroa_run_nonadj_steals(irf: IrFunc, en: [Utf8String], fc: int) -> (IrFunc, int) = sroa_run_nonadj_steals_impl(
+    irf,
+    en,
+    fc,
+);
