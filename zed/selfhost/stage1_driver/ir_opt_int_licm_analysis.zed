@@ -1,0 +1,424 @@
+//! Fail-closed Low-ZIR flat-loop fast-versioning analysis and integer LICM hoistability marking.
+//!
+//! Pure module (`PortCaps = []`). Consumed by `stage1_driver.ir_opt_int_licm` and
+//! `stage1_driver.ir_opt_int_licm_rewrite`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_dom_dominates};
+import ir_validate.{ir_propagate_secret};
+import lower_bigint.{IR_INT_RC_GUARD};
+import stage1_driver.ir_opt_licm_arr_dom.{hits};
+import stage1_driver.ir_opt_licm_scalar.{SpineSite, fv_collect_spine};
+import stage1_driver.ir_opt_mem_licm_helpers.{licm_build_bmap, licm_is_readonly, licm_prederef_max_off};
+
+local HK = { #none -> 0, #const_addr -> 1, #alu -> 2, #load -> 3 };
+
+/// Upper bound (`2^28`) used to guard non-overflowing fast-loop induction and address arithmetic.
+INT_LICM_SAFE_LIM = 268435456;
+
+/// Analyzed plan for versioning a read-only flat-array inner loop into a branch-free unchecked fast loop.
+struct FastPlan {
+    hdr: int,
+    pre: int,
+    lat: int,
+    ex: int,
+    in_lp: [int],
+    iv: int,
+    iv0: int,
+    iv_k: int,
+    iv_sh: int,
+    is_le: bool,
+    bnd: int,
+    co_bps: [int],
+    co_inis: [int],
+    co_stps: [int],
+    fast_ins: [int],
+    sp_al: [int],
+    sites: [SpineSite],
+    live_out: [int],
+}
+
+/// Block-partition and remap layout for fast/slow loop versioning.
+struct VerLayout {
+    ga: [int],
+    sl: [int],
+    gb: [int],
+    bm: [int],
+    b_fpre: int,
+    b_fhdr: int,
+    b_fbody: int,
+    b_fex: int,
+    b_spre: int,
+    b_shdr: int,
+    b_sex: int,
+    b_ej: int,
+}
+
+/// Computes block partitions and old-to-new block indices for versioning [pl] inside a [nb]-block function.
+build_ver_layout(nb: int, pl: FastPlan) -> VerLayout {
+    part = loop b {
+        initial .ga: [int] = [];
+        initial .sl: [int] = [];
+        initial .gb: [int] = [];
+        while b < nb;
+        if b < pl.pre {
+            ga' = ga.push(b);
+        } else if b > pl.pre {
+            if gi(pl.in_lp, b, 0) != 0 {
+                sl' = sl.push(b);
+            } else {
+                gb' = gb.push(b);
+            };
+        };
+    };
+    (b_fpre, b_fhdr, b_fbody, b_fex) = (pl.pre + 1, pl.pre + 2, pl.pre + 3, pl.pre + 4);
+    (b_spre, b_shdr, b_sex, b_ej) = (
+        pl.pre + 5,
+        pl.pre + 6,
+        pl.pre + 6 + part.sl.len,
+        pl.pre + 7 + part.sl.len,
+    );
+    bm0 = loop k {
+        initial .m = fill_ints(nb, 0);
+        while k <= pl.pre;
+        m' = si(m, k, k);
+    }.m;
+    bm1 = loop k {
+        initial .m = bm0;
+        while k < part.sl.len;
+        m' = si(m, gi(part.sl, k, 0), b_shdr + k);
+    }.m;
+    bm = loop k {
+        initial .m = bm1;
+        while k < part.gb.len;
+        m' = si(m, gi(part.gb, k, 0), b_ej + 1 + k);
+    }.m;
+    VerLayout(
+        ga: part.ga,
+        sl: part.sl,
+        gb: part.gb,
+        bm:,
+        b_fpre:,
+        b_fhdr:,
+        b_fbody:,
+        b_fex:,
+        b_spre:,
+        b_shdr:,
+        b_sex:,
+        b_ej:,
+    )
+}
+
+local struct HdrIvInfo { ok: bool, iv: int, iv0: int, iv_k: int, iv_sh: int, bnd: int }
+
+/// Returns the terminator instruction index of basic block [b] in [f].
+int_licm_bti(f: IrFunc, b: int) -> int = gi(f.block_start, b, 0) + gi(f.block_len, b, 0) - 1;
+
+/// Returns the incoming phi source vreg for [dst] along the `IR_JMP` terminator at index [ti], or `-1`.
+int_licm_phi_src(f: IrFunc, ti: int, dst: int) -> int = loop k {
+    initial .v = -1;
+    while dst >= 0 && k < gi(f.a2, ti, 0) && v < 0;
+    p = gi(f.a1, ti, 0) + k;
+    v' = if gi(f.phi_dsts, p, -1) == dst then gi(f.phi_srcs, p, -1) else v;
+}.v;
+
+/// Returns `true` iff vreg [v] is defined outside [in_lp] in a block dominating [pre].
+int_licm_is_inv0(dom: DomTree, vb: [int], pre: int, in_lp: [int], v: int) -> bool {
+    b = gi(vb, v, -1);
+    b >= 0 && b <= pre && gi(in_lp, b, 0) == 0 && ir_dom_dominates(dom, b, pre)
+}
+
+local n_pred(f: IrFunc, t: int) -> int = loop b {
+    initial .c = 0;
+    while b < f.num_blocks && c < 2;
+    c' = c + (if hits(f, b, t) then 1 else 0);
+}.c;
+
+local fast_loop_cfg_ok(
+    f: IrFunc,
+    dom: DomTree,
+    hdr: int,
+    pre: int,
+    in_lp: [int],
+    body_e: int,
+    ex: int,
+) -> bool = gi(in_lp, body_e, 0) != 0
+    && gi(in_lp, ex, 0) == 0
+    && ex > pre
+    && n_pred(f, ex) == 1
+    && loop b {
+        initial .ok = true;
+        while b < f.num_blocks && ok;
+        if gi(in_lp, b, 0) != 0 {
+            (ti, o) = (int_licm_bti(f, b), gi(f.ops, int_licm_bti(f, b), -1));
+            bad_e = b != hdr
+                && if o == IR[#jmp] { gi(in_lp, gi(f.a0, ti, -1), 0) == 0 } else if o == IR[#br_if] {
+                    gi(in_lp, gi(f.a1, ti, -1), 0) == 0 || gi(in_lp, gi(f.a2, ti, -1), 0) == 0
+                } else { true };
+            ok' = b > pre && ir_dom_dominates(dom, hdr, b) && !bad_e;
+        };
+    }.ok;
+
+local match_hdr_iv(f: IrFunc, vb: [int], hdr: int, lhs: int) -> (int, int) = if gi(f.ops, lhs, -1)
+    == IR[#block_param]
+    && gi(vb, lhs, -1) == hdr { (lhs, 0) } else if gi(f.ops, lhs, -1) == IR[#add] {
+    (x0, x1) = (gi(f.a0, lhs, -1), gi(f.a1, lhs, -1));
+    if gi(f.ops, x0, -1) == IR[#block_param]
+        && gi(vb, x0, -1) == hdr
+        && gi(f.ops, x1, -1) == IR[#const_i64]
+        && gi(f.imm, x1, 0) >= 0
+        && gi(f.imm, x1, 0) <= 16 { (x0, gi(f.imm, x1, 0)) } else if gi(f.ops, x1, -1) == IR[#block_param]
+        && gi(vb, x1, -1) == hdr
+        && gi(f.ops, x0, -1) == IR[#const_i64]
+        && gi(f.imm, x0, 0) >= 0
+        && gi(f.imm, x0, 0) <= 16 { (x1, gi(f.imm, x0, 0)) } else { (-1, 0) }
+} else { (-1, 0) };
+
+local analyze_hdr_iv(
+    f: IrFunc,
+    dom: DomTree,
+    vb: [int],
+    hdr: int,
+    pre: int,
+    lat: int,
+    in_lp: [int],
+    cmp_h: int,
+) -> HdrIvInfo {
+    (hs, hl) = (gi(f.block_start, hdr, 0), gi(f.block_len, hdr, 0));
+    (lhs, bnd) = (gi(f.a0, cmp_h, -1), gi(f.a1, cmp_h, -1));
+    (iv, iv_k) = match_hdr_iv(f, vb, hdr, lhs);
+    bnd_ok = int_licm_is_inv0(dom, vb, pre, in_lp, bnd)
+        || gi(f.ops, bnd, -1) == IR[#const_i64]
+            && gi(f.imm, bnd, 0) > 0
+            && gi(f.imm, bnd, 0) < INT_LICM_SAFE_LIM;
+    hdr_ok = iv >= 0
+        && bnd_ok
+        && loop k {
+            initial .ok = true;
+            while k + 1 < hl && ok;
+            (i, o) = (hs + k, gi(f.ops, hs + k, -1));
+            rc_a = if o == IR[#call] && gi(f.imm, i, 0) == IR_INT_RC_GUARD then gi(
+                f.call_args,
+                gi(f.a1, i, 0),
+                -1,
+            ) else -1;
+            ok' = gi(f.secret, i, 0) == 0
+                && (o == IR[#block_param]
+                    || o == IR[#const_i64] && gi(f.imm, i, 0) >= 0 && gi(f.imm, i, 0) < INT_LICM_SAFE_LIM
+                    || i == lhs
+                    || i == cmp_h
+                    || rc_a >= 0 && (rc_a == iv || rc_a == lhs || rc_a == bnd));
+        }.ok;
+    (iv0, iv_nx) = if hdr_ok then (
+        int_licm_phi_src(f, int_licm_bti(f, pre), iv),
+        int_licm_phi_src(f, int_licm_bti(f, lat), iv),
+    ) else (-1, -1);
+    sv = if iv_nx >= 0 && gi(f.ops, iv_nx, -1) == IR[#add] {
+        if gi(f.a0, iv_nx, -1) == iv then gi(f.a1, iv_nx, -1) else if gi(f.a1, iv_nx, -1) == iv then gi(
+            f.a0,
+            iv_nx,
+            -1,
+        ) else -1
+    } else { -1 };
+    iv_s = if sv >= 0 && gi(f.ops, sv, -1) == IR[#const_i64] then gi(f.imm, sv, 0) else 0;
+    iv_sh = if iv_s == 1 then 0 else if iv_s == 2 then 1 else if iv_s == 4 then 2 else if iv_s
+        == 8 then 3 else -1;
+    ok = hdr_ok && int_licm_is_inv0(dom, vb, pre, in_lp, iv0) && iv_sh >= 0;
+    HdrIvInfo(ok:, iv:, iv0:, iv_k:, iv_sh:, bnd:)
+}
+
+local collect_co_ivs(
+    f: IrFunc,
+    dom: DomTree,
+    vb: [int],
+    hdr: int,
+    pre: int,
+    lat: int,
+    in_lp: [int],
+    iv: int,
+) -> ([int], [int], [int]) {
+    (hs, hl) = (gi(f.block_start, hdr, 0), gi(f.block_len, hdr, 0));
+    co = loop k {
+        initial .bps: [int] = [];
+        initial .inis: [int] = [];
+        initial .stps: [int] = [];
+        while k < hl && gi(f.ops, hs + k, -1) == IR[#block_param];
+        bp = hs + k;
+        if bp != iv && gi(f.types, bp, -1) == TY[#i64] {
+            (ini, nx) = (
+                int_licm_phi_src(f, int_licm_bti(f, pre), bp),
+                int_licm_phi_src(f, int_licm_bti(f, lat), bp),
+            );
+            cs = if int_licm_is_inv0(dom, vb, pre, in_lp, ini) && nx >= 0 && gi(f.ops, nx, -1) == IR[#add] {
+                if gi(f.a0, nx, -1) == bp then gi(f.a1, nx, -1) else if gi(f.a1, nx, -1) == bp then gi(
+                    f.a0,
+                    nx,
+                    -1,
+                ) else -1
+            } else { -1 };
+            if cs >= 0 && int_licm_is_inv0(dom, vb, pre, in_lp, cs) {
+                (bps', inis', stps') = (bps.push(bp), inis.push(ini), stps.push(cs));
+            };
+        };
+    };
+    (co.bps, co.inis, co.stps)
+}
+
+local collect_live_outs(f: IrFunc, vb: [int], hdr: int, in_lp: [int]) -> (bool, [int]) {
+    lo = loop i {
+        initial .m = fill_ints(f.ops.len, 0);
+        while i < f.ops.len;
+        if gi(in_lp, gi(vb, i, -1), 0) == 0 {
+            (o, u0, u1, u2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+            m1 = if ir_uses_a0(o) && gi(in_lp, gi(vb, u0, -1), 0) != 0 then si(m, u0, 1) else m;
+            m2 = if ir_uses_a1(o) && gi(in_lp, gi(vb, u1, -1), 0) != 0 then si(m1, u1, 1) else m1;
+            m3 = if ir_uses_a2(o) && gi(in_lp, gi(vb, u2, -1), 0) != 0 then si(m2, u2, 1) else m2;
+            m' = if ir_uses_call_args(o) || o == IR[#jmp] {
+                xs = if o == IR[#jmp] then f.phi_srcs else f.call_args;
+                loop k {
+                    initial .x = m3;
+                    while k < u2;
+                    v = gi(xs, u1 + k, -1);
+                    x' = if v >= 0 && gi(in_lp, gi(vb, v, -1), 0) != 0 then si(x, v, 1) else x;
+                }.x
+            } else { m3 };
+        };
+    }.m;
+    lo_r = loop i {
+        initial .xs: [int] = [];
+        initial .ok = true;
+        while i < f.ops.len && ok;
+        if gi(lo, i, 0) != 0 {
+            (xs', ok') = if gi(vb, i, -1) == hdr then (xs.push(i), true) else (xs, false);
+        };
+    };
+    (lo_r.ok, lo_r.xs)
+}
+
+/// Analyzes natural loop `(hdr, pre, lat, in_lp)` in [f] for branch-free read-only fast-loop versioning.
+analyze_fast_loop(f: IrFunc, dom: DomTree, vb: [int], hdr: int, pre: int, lat: int, in_lp: [int]) -> FastPlan
+    | #none {
+    hti = int_licm_bti(f, hdr);
+    if gi(f.ops, hti, -1) != IR[#br_if] {
+        return #none;
+    };
+    (body_e, ex) = (gi(f.a1, hti, -1), gi(f.a2, hti, -1));
+    if !fast_loop_cfg_ok(f, dom, hdr, pre, in_lp, body_e, ex) {
+        return #none;
+    };
+    (sp_ok, fast_ins, sp_al, sites) = fv_collect_spine(f, dom, vb, pre, lat, in_lp, body_e);
+    (hs, cmp_h) = (gi(f.block_start, hdr, 0), gi(f.a0, hti, -1));
+    cc_h = if sp_ok && cmp_h >= hs && cmp_h < hti && gi(f.ops, cmp_h, -1) == IR[#cmp] then gi(
+        f.a2,
+        cmp_h,
+        -1,
+    ) else -1;
+    if cc_h != CC[#l] && cc_h != CC[#le] {
+        return #none;
+    };
+    hi = analyze_hdr_iv(f, dom, vb, hdr, pre, lat, in_lp, cmp_h);
+    if !hi.ok {
+        return #none;
+    };
+    (co_bps, co_inis, co_stps) = collect_co_ivs(f, dom, vb, hdr, pre, lat, in_lp, hi.iv);
+    (lo_ok, live_out) = collect_live_outs(f, vb, hdr, in_lp);
+    if !lo_ok { #none } else {
+        FastPlan(
+            hdr:,
+            pre:,
+            lat:,
+            ex:,
+            in_lp:,
+            iv: hi.iv,
+            iv0: hi.iv0,
+            iv_k: hi.iv_k,
+            iv_sh: hi.iv_sh,
+            is_le: cc_h == CC[#le],
+            bnd: hi.bnd,
+            co_bps:,
+            co_inis:,
+            co_stps:,
+            fast_ins:,
+            sp_al:,
+            sites:,
+            live_out:,
+        )
+    }
+}
+
+local vreg_inv(v: int, n: int, pre: int, in_lp: [int], bmap: [int], dom: DomTree, hoist: [int]) -> bool = if v
+    < 0
+    || v >= n { false } else if gi(hoist, v, 0) != 0 { true } else {
+    vb = gi(bmap, v, -1);
+    vb >= 0 && vb <= pre && gi(in_lp, vb, 0) == 0 && ir_dom_dominates(dom, vb, pre)
+};
+
+local is_safe_const_divisor(irf: IrFunc, dv: int) -> bool {
+    if dv < 0 || dv >= irf.ops.len || gi(irf.ops, dv, -1) != IR[#const_i64] { false } else {
+        d = gi(irf.imm, dv, 0);
+        d != 0 && d != -1
+    }
+}
+
+local hoist_kind(irf: IrFunc, i: int, blk: int, hdr: int, ro: bool, mo: [int]) -> int {
+    (op, im) = (gi(irf.ops, i, -1), gi(irf.imm, i, 0));
+    if op == IR[#const_i64]
+        || op == IR[#rodata_addr]
+        || op == IR[#sym_addr_abs64]
+        || op == IR[#sym_addr_pc32] {
+        return HK[#const_addr];
+    };
+    is_pure_alu = op >= IR[#add] && op <= IR[#mul]
+        || op >= IR[#and] && op <= IR[#select]
+        || op >= IR[#popcnt] && op <= IR[#tzcnt];
+    if is_pure_alu && im == 0 {
+        return HK[#alu];
+    };
+    if blk == hdr
+        && im == 0
+        && (op == IR[#div] || op == IR[#mod])
+        && is_safe_const_divisor(irf, gi(irf.a1, i, -1)) {
+        return HK[#alu];
+    };
+    if ro && op == IR[#load_i64] && (blk == hdr || im >= 0 && im <= gi(mo, gi(irf.a0, i, -1), -1)) {
+        return HK[#load];
+    };
+    HK[#none]
+}
+
+/// Marks loop-invariant integer/address constants, pure unchecked ALU, safe header `div`/`mod`, and read-only
+/// header/pre-deref `IR_LOAD_I64` instructions in [in_lp], returning `(hoist_mask, kind_counts)`.
+mark_hoistable_int(irf: IrFunc, hdr: int, pre: int, in_lp: [int], dom: DomTree) -> ([int], [int]) {
+    (n, bmap, taint) = (irf.ops.len, licm_build_bmap(irf), ir_propagate_secret(irf));
+    ro = licm_is_readonly(irf, bmap, in_lp);
+    mo = if ro then licm_prederef_max_off(irf, dom, bmap, pre, in_lp) else [];
+    res = loop pass {
+        initial .hoist = fill_ints(n, 0);
+        initial .cnt = [0, 0, 0, 0];
+        initial .go = true;
+        while pass < n + 1 && go;
+        st = loop i {
+            initial .h = hoist;
+            initial .cc = cnt;
+            initial .chg = false;
+            while i < n;
+            blk = gi(bmap, i, -1);
+            sec = gi(irf.secret, i, 0) != 0 || gi(taint, i, 0) != 0;
+            if gi(h, i, 0) == 0 && gi(in_lp, blk, 0) == 1 && !sec {
+                (k, op) = (hoist_kind(irf, i, blk, hdr, ro, mo), gi(irf.ops, i, -1));
+                ok0 = !ir_uses_a0(op) || vreg_inv(gi(irf.a0, i, -1), n, pre, in_lp, bmap, dom, h);
+                ok1 = !ir_uses_a1(op) || vreg_inv(gi(irf.a1, i, -1), n, pre, in_lp, bmap, dom, h);
+                ok2 = !ir_uses_a2(op) || vreg_inv(gi(irf.a2, i, -1), n, pre, in_lp, bmap, dom, h);
+                if k != HK[#none] && ok0 && ok1 && ok2 {
+                    (h', cc', chg') = (si(h, i, k), si(cc, k, gi(cc, k, 0) + 1), true);
+                };
+            };
+        };
+        (hoist', cnt', go') = (st.h, st.cc, st.chg);
+    };
+    (res.hoist, res.cnt)
+}

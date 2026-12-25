@@ -1,0 +1,475 @@
+//! Regression & verification suite for loop-carried register allocation & callee-saved priority,
+//! parallel-copy cycle-swap semantics (`par_copy`), EBB store-reload peephole forwarding & aliasing-store
+//! negative controls (`x64_peephole`), `@cryptosafe` skips (`x64_peephole_ext`, `x64_inst_sched`,
+//! `copy_coalesce`), and `mop_verify` certification.
+//!
+//! Runs standalone via `main() -> int` (returns `0` on pass). Pure module (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, gi, si};
+import check_alloc.{AllocCheckReport, check_alloc};
+import copy_coalesce.{compute_fwd_phi_hints, optimize_copy_coalesce_and_remat_full};
+import decode.{decode_inst};
+import encode.{encode_inst_into};
+import inst.{CC, OP, REG, X64Inst, inst_mem, inst_ri, inst_rr, inst_zero, mk_inst};
+import ir.{IR, IrFunc, RegAllocPlan, TY};
+import ir_validate.{ir_build_block_map};
+import isa_tiers.{TIER_BASELINE_MASK};
+import liveness.{compute_liveness};
+import mop_verify.{VerifyReport, verify_machine_code};
+import par_copy.{emit_par_copy, emit_par_copy_pair};
+import pipeline.{CertifiedUnit, compile_and_verify_fn};
+import regalloc.{regalloc_fn};
+import x64_inst_sched.{schedule_x64_block};
+import x64_peephole.{X64PeepOut, x64_peephole_stream};
+import x64_peephole_ext.{x64_peephole_ext_stream};
+
+local K = { #base_val -> 100, #n_locs -> 22, #reg_cnt -> 16, #frame48 -> 48, #frame64 -> 64 };
+
+local is_callee_gpr(r: int) -> bool = r == REG[#rbx] || r >= REG[#r12] && r <= REG[#r15];
+
+local inst_at(xs: [X64Inst], i: int) -> X64Inst = xs[i] else #outOfBounds -> @sentinel inst_zero(OP[#nop]);
+
+local lm(d: int, b: int, o: int) -> X64Inst = inst_mem(OP[#load_mem], d, b, o);
+
+local sm(b: int, s: int, o: int) -> X64Inst = inst_mem(OP[#store_mem], b, s, o);
+
+local enc_seq(insts: [X64Inst]) -> ([int], [int]) {
+    st = loop k {
+        initial .buf: [int] = [];
+        initial .pcs: [int] = [];
+        while k < insts.len;
+        pcs*.push(buf.len);
+        buf' = encode_inst_into(buf, insts[k]) else #invalidInst -> @sentinel buf;
+    };
+    (st.buf, st.pcs.push(st.buf.len))
+}
+
+local dec_all(code: [int]) -> (bool, [X64Inst]) {
+    st = loop {
+        initial off = 0;
+        initial .out: [X64Inst] = [];
+        initial .ok = true;
+        while off < code.len && ok;
+        match decode_inst(code, off) {
+            #decodeError -> {
+                ok' = false;
+            },
+            r -> {
+                out*.push(r.inst);
+                off' = r.next_off;
+            },
+        };
+    };
+    (st.ok, st.out)
+}
+
+local mop_ok(code: [int], relocs: [int]) -> bool = verify_machine_code(
+    code,
+    relocs,
+    TIER_BASELINE_MASK,
+    false,
+    0,
+    0,
+) is VerifyReport;
+
+local bytes_eq(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .eq = true;
+        while i < a.len && eq;
+        eq' = gi(a, i, -1) == gi(b, i, -2);
+    }.eq;
+
+local cnt_op(xs: [X64Inst], op: int) -> int = loop i {
+    initial .c = 0;
+    while i < xs.len;
+    if xs[i].op == op {
+        c' = c + 1;
+    };
+}.c;
+
+local wrap_frame(body: [X64Inst], frame_sz: int) -> [X64Inst] {
+    (bp, sp) = (REG[#rbp], REG[#rsp]);
+    pre = [
+        mk_inst(OP[#push_r], 0, bp, 0, 0, 0, 0, 0),
+        inst_rr(OP[#mov_rr], bp, sp),
+        inst_ri(OP[#sub_ri], sp, frame_sz),
+    ];
+    epi = [
+        inst_ri(OP[#add_ri], sp, frame_sz),
+        mk_inst(OP[#pop_r], bp, 0, 0, 0, 0, 0, 0),
+        inst_zero(OP[#ret]),
+    ];
+    b1 = loop i {
+        initial .out = pre;
+        while i < body.len;
+        out*.push(body[i]);
+    }.out;
+    loop i {
+        initial .out = b1;
+        while i < epi.len;
+        out*.push(epi[i]);
+    }.out
+}
+
+local mk_ir(
+    cs: bool,
+    bs: [int],
+    bl: [int],
+    ops: [int],
+    args: ([int], [int], [int], [int]),
+    aux: ([int], [int], [int]),
+) -> IrFunc {
+    (a0, a1, a2, imm) = args;
+    (ca, pd, ps) = aux;
+    IrFunc(
+        cryptosafe: cs,
+        host_features: TIER_BASELINE_MASK,
+        num_blocks: bs.len,
+        block_start: bs,
+        block_len: bl,
+        ops:,
+        types: fill_ints(ops.len, TY[#i64]),
+        a0:,
+        a1:,
+        a2:,
+        imm:,
+        secret: fill_ints(ops.len, 0),
+        call_args: ca,
+        phi_dsts: pd,
+        phi_srcs: ps,
+    )
+}
+
+/// Builds a 4-block loop with an in-loop call, two hot loop-carried `block_param`s (`9`, `10`), a pre-loop
+/// forward-PHI value (`5 -> 10`), two cold outer values (`6`, `7`) live across the loop, and imm-only `1`.
+local build_call_loop_ir(cs: bool) -> IrFunc = mk_ir(
+    cs,
+    [0, 9, 16, 17],
+    [9, 7, 1, 3],
+    [
+        IR[#param],
+        IR[#param],
+        IR[#param],
+        IR[#const_i64],
+        IR[#const_i64],
+        IR[#add],
+        IR[#add],
+        IR[#add],
+        IR[#jmp],
+        IR[#block_param],
+        IR[#block_param],
+        IR[#call],
+        IR[#add],
+        IR[#add],
+        IR[#cmp],
+        IR[#br_if],
+        IR[#jmp],
+        IR[#add],
+        IR[#add],
+        IR[#ret],
+    ],
+    (
+        [0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 10, 9, 13, 14, 1, 12, 17, 18],
+        [0, 0, 0, 0, 0, 1, 2, 2, 0, 0, 0, 0, 11, 4, 2, 2, 2, 6, 7, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 2, 0, 0, CC[#l], 3, 2, 0, 0, 0],
+        [0, 1, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    ),
+    ([9, 10], [9, 10, 9, 10], [3, 5, 13, 12]),
+);
+
+/// 1. Loop-carried register allocation, callee-saved priority under pressure, `pref_cal` coalescing,
+///    `check_alloc`, `mop_verify`, and `@cryptosafe` guard.
+test_loop_regalloc_callee_priority() -> bool {
+    fn = build_call_loop_ir(false);
+    vblk = ir_build_block_map(fn) else #invalidIr -> @sentinel [];
+    // Tight budget (2 callee-saved GPRs): hot loop-carried `9`, `10` win callee-saved; cold `6`, `7` spill.
+    ra_tight = regalloc_fn(fn, vblk, 2, 4, 4);
+    (r9_t, r10_t) = (gi(ra_tight.vreg_reg, 9, -1), gi(ra_tight.vreg_reg, 10, -1));
+    tight_ok = check_alloc(fn, vblk, regalloc_fn(fn, vblk, 2, 1, 4)) is AllocCheckReport
+        && is_callee_gpr(r9_t)
+        && is_callee_gpr(r10_t)
+        && r9_t != r10_t
+        && gi(ra_tight.vreg_reg, 6, -1) < 0
+        && gi(ra_tight.vreg_spill, 6, -1) >= 0
+        && gi(ra_tight.vreg_reg, 7, -1) < 0
+        && gi(ra_tight.vreg_spill, 7, -1) >= 0
+        && gi(ra_tight.vreg_spill, 4, 0) < 0;
+    // Full budget (5 callee-saved GPRs): `pref_cal` + `fwd_h` coalesces pre-loop `5` directly into `10`.
+    fh = compute_fwd_phi_hints(fn, vblk, compute_liveness(fn, vblk));
+    ra_full = regalloc_fn(fn, vblk, 5, 4, 4);
+    (r5_f, r10_f) = (gi(ra_full.vreg_reg, 5, -1), gi(ra_full.vreg_reg, 10, -1));
+    coal_ok = gi(fh, 10, -1) == 5
+        && is_callee_gpr(r5_f)
+        && r5_f == r10_f
+        && check_alloc(fn, vblk, regalloc_fn(fn, vblk, 5, 1, 4)) is AllocCheckReport
+        && bitAnd(ra_full.callee_count * 8 + ra_full.sub_rsp, 15) == 0;
+    cert_ok = compile_and_verify_fn(fn, 5, 4, 4, 0, 0) is CertifiedUnit
+        && compile_and_verify_fn(fn, 2, 4, 4, 0, 0) is CertifiedUnit;
+    // `@cryptosafe`: forward-PHI hints and `imm_only` elision disabled; allocation remains sound.
+    cs_fn = build_call_loop_ir(true);
+    cs_vb = ir_build_block_map(cs_fn) else #invalidIr -> @sentinel [];
+    cs_fh = compute_fwd_phi_hints(cs_fn, cs_vb, compute_liveness(cs_fn, cs_vb));
+    cs_ra = regalloc_fn(cs_fn, cs_vb, 5, 4, 4);
+    cs_ok = gi(cs_fh, 10, 0) == -1
+        && (gi(cs_ra.vreg_reg, 4, -1) >= 0 || gi(cs_ra.vreg_spill, 4, -1) >= 0)
+        && check_alloc(cs_fn, cs_vb, cs_ra) is AllocCheckReport;
+    tight_ok && coal_ok && cert_ok && cs_ok
+}
+
+/// Converts a frame displacement `-8 * (callee_count + slot + 1)` (`callee_count == 1`) to loc ID `16+slot`.
+local disp_to_loc(disp: int) -> int = if disp <= -16 && bitAnd(-disp, 7) == 0 {
+    K[#reg_cnt] + -disp div 8 - 2
+} else { -1 };
+
+local has_elem(xs: [int], v: int) -> bool = loop i {
+    initial .hit = false;
+    while i < xs.len && !hit;
+    hit' = gi(xs, i, -1) == v;
+}.hit;
+
+/// Decodes, verifies (`mop_verify`), and symbolically executes `emit_par_copy`, asserting exact parallel swap
+/// semantics, zero unrelated clobbers, and instruction count `<= max_insts`.
+local verify_par_copy_sim(ra: RegAllocPlan, dsts: [int], srcs: [int], is_xmm: bool, max_insts: int) -> bool {
+    body = emit_par_copy([], ra, dsts, srcs, is_xmm);
+    (dok, decs) = dec_all(body);
+    (full, _) = enc_seq(wrap_frame(decs, K[#frame64]));
+    init = for loc in 0..<K[#n_locs] { K[#base_val] + loc };
+    sim = loop k {
+        initial .st = init;
+        initial .ok = dok && decs.len <= max_insts && mop_ok(full, []);
+        while k < decs.len && ok;
+        ins = decs[k];
+        (mv_op, ld_op, st_op) = if is_xmm then (OP[#movsd_rr], OP[#movsd_load], OP[#movsd_store]) else (
+            OP[#mov_rr],
+            OP[#load_mem],
+            OP[#store_mem],
+        );
+        if ins.op == mv_op && ins.dst >= 0 && ins.dst < K[#reg_cnt] && ins.src >= 0 && ins.src < K[#reg_cnt] {
+            st' = si(st, ins.dst, gi(st, ins.src, -1));
+        } else if ins.op == ld_op && ins.src == REG[#rbp] {
+            sl = disp_to_loc(ins.disp);
+            (ok', st') = (sl >= K[#reg_cnt] && sl < K[#n_locs], si(st, ins.dst, gi(st, sl, -1)));
+        } else if ins.op == st_op && ins.dst == REG[#rbp] {
+            sl = disp_to_loc(ins.disp);
+            (ok', st') = (sl >= K[#reg_cnt] && sl < K[#n_locs], si(st, sl, gi(st, ins.src, -1)));
+        } else {
+            ok' = false;
+        };
+    };
+    dst_ok = loop j {
+        initial .ok = sim.ok;
+        while j < dsts.len && ok;
+        ok' = gi(sim.st, gi(dsts, j, 0), -1) == K[#base_val] + gi(srcs, j, 0);
+    }.ok;
+    (sc0, sc1) = if is_xmm then (14, 15) else (REG[#r10], REG[#r11]);
+    clob_ok = loop loc {
+        initial .ok = dst_ok;
+        while loc < K[#n_locs] && ok;
+        if loc != sc0 && loc != sc1 && !has_elem(dsts, loc) {
+            ok' = gi(sim.st, loc, -1) == K[#base_val] + loc;
+        };
+    }.ok;
+    clob_ok
+}
+
+/// 2. Parallel-copy cycle swap, alias reuse, cached-src fanout, XMM cycles, and `emit_par_copy_pair`.
+test_par_copy_cycle_swaps() -> bool {
+    ra = RegAllocPlan(
+        vreg_reg: [],
+        vreg_spill: [],
+        callee_regs: [REG[#rbx]],
+        callee_count: 1,
+        spill_slots: 6,
+        max_out_stack: 0,
+        sub_rsp: 56,
+    );
+    (ax, cx, dx, bx, si_r, di, r8) = (
+        REG[#rax],
+        REG[#rcx],
+        REG[#rdx],
+        REG[#rbx],
+        REG[#rsi],
+        REG[#rdi],
+        REG[#r8],
+    );
+    (s0, s1, s2, s3) = (16, 17, 18, 19);
+    g1 = verify_par_copy_sim(ra, [ax, cx], [cx, ax], false, 3);
+    g2 = verify_par_copy_sim(ra, [s0, cx], [cx, s0], false, 3);
+    g3 = verify_par_copy_sim(ra, [r8, s1], [s0, s0], false, 2);
+    g4 = verify_par_copy_sim(ra, [s1, s2], [s0, s0], false, 3);
+    g5 = verify_par_copy_sim(ra, [bx, cx, dx], [cx, dx, bx], false, 4);
+    g6 = verify_par_copy_sim(ra, [s0, s1, cx], [s1, cx, s0], false, 4);
+    g7 = verify_par_copy_sim(ra, [r8, s0, s1, s2], [s0, s1, s2, s0], false, 6);
+    g8 = verify_par_copy_sim(ra, [s1, dx, s2, s3], [s0, cx, s0, s0], false, 5);
+    g9 = verify_par_copy_sim(ra, [ax, cx, dx, si_r, di], [cx, ax, si_r, dx, di], false, 6);
+    x1 = verify_par_copy_sim(ra, [0, 1], [1, 0], true, 3);
+    x2 = verify_par_copy_sim(ra, [0, s0, s1], [s0, s1, 0], true, 4);
+    pair_b = emit_par_copy_pair([], ra, [ax, cx], [cx, ax], [0, 1], [1, 0]);
+    (p_ok, p_ins) = dec_all(pair_b);
+    g1 && g2 && g3 && g4 && g5 && g6 && g7 && g8 && g9 && x1 && x2 && p_ok && p_ins.len == 6
+}
+
+local run_peep_framed(body: [X64Inst], lbl_body_idxs: [int]) -> (bool, X64PeepOut, [X64Inst], [int]) {
+    ins = wrap_frame(body, K[#frame48]);
+    (raw, pcs) = enc_seq(ins);
+    lbls = for bi in lbl_body_idxs { gi(pcs, bi + 3, 0) };
+    rels = loop i {
+        initial .rs: [int] = [];
+        while i < body.len;
+        if body[i].op == OP[#call_rel32] {
+            rs*.push(gi(pcs, i + 3, 0) + 1);
+        };
+    }.rs;
+    po = x64_peephole_stream(raw, lbls, [], [], rels);
+    (dok, decs) = dec_all(po.code);
+    (dok && mop_ok(po.code, po.rel_offs), po, decs, raw)
+}
+
+local peep_no_rw(body: [X64Inst], lbl_body_idxs: [int]) -> bool {
+    (ok, po, _, raw) = run_peep_framed(body, lbl_body_idxs);
+    ok && po.insts_saved == 0 && bytes_eq(po.code, raw)
+}
+
+/// 3. EBB store-reload peephole forwarding, dead frame-store elimination, `jcc` barrier semantics, and
+///    aliasing-store / load / `movaps_store` / label / call negative controls + `mop_verify`.
+test_peephole_store_reload_and_alias_neg() -> bool {
+    (ax, cx, dx, bx, di, bp) = (REG[#rax], REG[#rcx], REG[#rdx], REG[#rbx], REG[#rdi], REG[#rbp]);
+    (r8, r9, r10) = (REG[#r8], REG[#r9], REG[#r10]);
+    // A: EBB `[rbp-8]` forwarding across ALU, alias forwarding after src clobber, XMM forwarding, dead store.
+    (ok1, po1, d1, _) = run_peep_framed(
+        [
+            sm(bp, cx, -8),
+            inst_rr(OP[#add_rr], r8, r9),
+            lm(dx, bp, -8),
+            inst_rr(OP[#mov_rr], r10, cx),
+            inst_ri(OP[#add_ri], cx, 1),
+            lm(ax, bp, -8),
+            sm(bp, r8, -8),
+            inst_mem(OP[#movsd_store], bp, 0, -16),
+            inst_rr(OP[#addsd], 2, 3),
+            inst_mem(OP[#movsd_load], 1, bp, -16),
+        ],
+        [],
+    );
+    pos1 = ok1
+        && po1.insts_saved == 4
+        && cnt_op(d1, OP[#load_mem]) == 0
+        && cnt_op(d1, OP[#movsd_load]) == 0
+        && cnt_op(d1, OP[#store_mem]) == 1;
+    // B: Non-`rbp` adjacent store-reload forwarding (`store [rdi], rax; load rbx, [rdi]` -> `mov rbx, rax`).
+    (ok2, po2, d2, _) = run_peep_framed([sm(di, ax, 0), lm(bx, di, 0)], []);
+    pos2 = ok2 && po2.insts_saved == 1 && cnt_op(d2, OP[#store_mem]) == 1 && cnt_op(d2, OP[#load_mem]) == 0;
+    // C: `jcc` clears dead-store kill (keeps BOTH stores) while keeping fallthrough forwarding.
+    c_body = [
+        sm(bp, cx, -8),
+        inst_rr(OP[#test_rr], ax, ax),
+        mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#ne], 0, 0),
+        lm(dx, bp, -8),
+        sm(bp, r8, -8),
+    ];
+    c_ins = wrap_frame(c_body, K[#frame48]);
+    (_cb0, cpcs) = enc_seq(c_ins);
+    j_disp = gi(cpcs, 8, 0) - gi(cpcs, 6, 0);
+    (ccode, _) = enc_seq(c_ins.set(5, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#ne], j_disp, 0)));
+    cpo = x64_peephole_stream(ccode, [], [], [], []);
+    (cd_ok, cdecs) = dec_all(cpo.code);
+    pos3 = cd_ok
+        && mop_ok(cpo.code, cpo.rel_offs)
+        && cpo.insts_saved == 1
+        && cnt_op(cdecs, OP[#store_mem]) == 2
+        && cnt_op(cdecs, OP[#load_mem]) == 0;
+    // Negative controls: aliasing non-`rbp` store/load, 16B `movaps_store`, label barrier, and `call_rel32`.
+    neg_ok = peep_no_rw([sm(bp, cx, -8), sm(di, r9, 0), lm(dx, bp, -8)], [])
+        && peep_no_rw([sm(bp, cx, -8), sm(di, r9, 0), sm(bp, r8, -8)], [])
+        && peep_no_rw([sm(bp, cx, -8), lm(r9, di, 0), sm(bp, r8, -8)], [])
+        && peep_no_rw([sm(bp, cx, -8), inst_mem(EXT_OP[#movaps_store], bp, 0, -16), lm(dx, bp, -8)], [])
+        && peep_no_rw([sm(bp, cx, -8), lm(dx, bp, -8)], [1])
+        && peep_no_rw([sm(bp, cx, -8), mk_inst(OP[#call_rel32], 0, 0, 0, 0, 0, 0, 0), lm(dx, bp, -8)], []);
+    pos1 && pos2 && pos3 && neg_ok
+}
+
+/// 4. `@cryptosafe` verbatim skips across `x64_peephole_ext`, `x64_inst_sched`, `copy_coalesce`, and
+///    end-to-end `compile_and_verify_fn` (`mop_verify`) certification.
+test_cryptosafe_skip_sched_and_mop_verify() -> bool {
+    (ax, cx, dx, di, si_r, r8, r9) = (
+        REG[#rax],
+        REG[#rcx],
+        REG[#rdx],
+        REG[#rdi],
+        REG[#rsi],
+        REG[#r8],
+        REG[#r9],
+    );
+    // A: `x64_peephole_ext_stream` skips `@cryptosafe` verbatim, rewrites normal code & passes `mop_verify`.
+    ext_ins = [
+        inst_rr(OP[#cmp_rr], di, si_r),
+        mk_inst(OP[#setcc], r8, 0, 0, 0, CC[#l], 0, 0),
+        inst_rr(OP[#movzx_r64_r8], r8, r8),
+        inst_rr(OP[#test_rr], r8, r8),
+        mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#ne], 0, 0),
+        inst_rr(OP[#mov_rr], ax, di),
+        inst_ri(OP[#add_ri], ax, 16),
+        inst_zero(OP[#ret]),
+        inst_ri(OP[#mov_ri32], ax, 1),
+        inst_zero(OP[#ret]),
+    ];
+    (eb, epcs) = enc_seq(ext_ins);
+    lbls = [0, gi(epcs, 8, 0)];
+    fixs = [gi(epcs, 4, 0) + 2];
+    (cs_po, cs_st) = x64_peephole_ext_stream(eb, lbls, fixs, [1], [], true);
+    (ok_po, ok_st) = x64_peephole_ext_stream(eb, lbls, fixs, [1], [], false);
+    ext_ok = cs_st.insts_saved == 0
+        && bytes_eq(cs_po.code, eb)
+        && ok_st.insts_saved == 4
+        && ok_st.tests_elided == 1
+        && ok_st.moves_forwarded == 1
+        && mop_ok(ok_po.code, ok_po.rel_offs);
+    // B: `schedule_x64_block` skips `@cryptosafe` verbatim, hoists loads in normal mode, preserves aliasing.
+    sched_blk = [
+        sm(di, ax, 0),
+        lm(cx, si_r, 0),
+        inst_rr(OP[#add_rr], r8, r9),
+        lm(dx, REG[#rbp], -8),
+        inst_rr(OP[#add_rr], dx, r8),
+    ];
+    (sc_cs, st_cs) = schedule_x64_block(sched_blk, true);
+    (sc_ok, st_ok) = schedule_x64_block(sched_blk, false);
+    (sc_b, _) = enc_seq(wrap_frame(sc_ok, K[#frame48]));
+    sched_ok = st_cs.skipped_cryptosafe == 1
+        && st_cs.insts_reordered == 0
+        && sc_cs.len == sched_blk.len
+        && inst_at(sc_cs, 0).op == OP[#store_mem]
+        && st_ok.insts_reordered > 0
+        && st_ok.loads_hoisted >= 1
+        && mop_ok(sc_b, []);
+    // C: `copy_coalesce` skips `@cryptosafe` verbatim, forwards `x + 0` in normal mode, and end-to-end CT
+    // `compile_and_verify_fn` passes `mop_verify` on a `@cryptosafe` function.
+    cc_norm = mk_ir(
+        false,
+        [0],
+        [4],
+        [IR[#param], IR[#const_i64], IR[#add], IR[#ret]],
+        ([0, 0, 0, 2], [0, 0, 1, 0], [0, 0, 0, 0], [0, 0, 0, 0]),
+        ([], [], []),
+    );
+    cc_cs = cc_norm with { cryptosafe = true };
+    rn = optimize_copy_coalesce_and_remat_full(cc_norm);
+    rc = optimize_copy_coalesce_and_remat_full(cc_cs);
+    cs_cert = compile_and_verify_fn(cc_cs, 5, 4, 4, 0, 0) is CertifiedUnit;
+    cc_ok = rn.stats.copies_forwarded == 1
+        && rc.stats.skipped_cryptosafe == 1
+        && rc.stats.copies_forwarded == 0
+        && cs_cert;
+    ext_ok && sched_ok && cc_ok
+}
+
+/// Runs all 4 test groups; returns `0` on full pass or `1..=4` identifying the first failing suite.
+main() -> int {
+    if !test_loop_regalloc_callee_priority() { 1 } else if !test_par_copy_cycle_swaps() {
+        2
+    } else if !test_peephole_store_reload_and_alias_neg() {
+        3
+    } else if !test_cryptosafe_skip_sched_and_mop_verify() { 4 } else { 0 }
+}

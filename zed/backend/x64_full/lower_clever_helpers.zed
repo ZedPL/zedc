@@ -1,0 +1,411 @@
+//! Helper passes for `lower_clever.zed` and `lower.zed`: BigInt-segment liveness/elision analysis, base+disp
+//! folding, trailing cold BigInt segment emission, `.rodata` lowering, and peephole orchestration
+//! (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, fits_i32, gi, si};
+import clever_opt.{BIT_IDIOM, X64BitIdiom};
+import inst.{OP, REG, inst_mem, mk_inst};
+import ir.{IR, IrFunc, RegAllocPlan, ir_is_call};
+import isa_tiers.{FEAT, isa_has_features};
+import liveness.{call_out_stack_slots, cold_save_fits, is_cold_preserving_call};
+import lower_abi.{
+    X64BiSeg,
+    emit_cold_bi_call,
+    emit_cold_bi_cmp_br,
+    is_bi_chk_body,
+    is_bi_ovf_op,
+    is_bi_rc_guard,
+};
+import lower_bigint.{BI_RELOC, checked_op_sym, is_checked_int_op};
+import lower_ops.{LOWER_OPT_FLAG, emit_const_i64_compact, lower_f64_mem_bitcast_op};
+import lower_ops_direct.{alloc_reg};
+import opt_shrinkwrap_cmov.{X64ShrinkCmovPlan, x64_sw_cmov_lower_int_op};
+import par_copy.{emit1, store_gpr, store_xmm};
+import superopt_peephole_core.{X64SuperoptAna};
+import x64_abi_consts.{ABI};
+import x64_cold_stubs.{LowerSt, fast_emit_rc_dup_inline};
+import x64_enc_consts.{WIDTH};
+import x64_fast_lower.{fast_emit_load_i64, fast_emit_store_i64};
+import x64_fp_lower.{fast_emit_const_f64, fast_lower_f64_direct};
+import x64_peephole.{x64_peephole_stream};
+import x64_peephole_ext.{x64_peephole_ext_stream};
+import x64_shrink_ifconv_helpers.{collect_cold_save_regs_at};
+
+/// Local sentinel and ELF64 relocation constants shared by `lower_clever_helpers`.
+local HELP_K = { #none -> -1, #pc32 -> 2, #plt32 -> 4, #sym_rodata -> -1 };
+
+/// Auxiliary rotate/BMI/bit-test, base+disp folding, and BigInt-segment plan consumed by `lower.zed`.
+struct X64OptAuxPlan {
+    active: bool,
+    hot_skip: [int],
+    idiom_idx: [int],
+    idioms: [X64BitIdiom],
+    mem_base: [int],
+    mem_disp: [int],
+    seg_of: [int],
+    segs: [X64BiSeg],
+}
+
+/// Pass-1 accumulator for BigInt segment resume labels and cold-entry branch fixups.
+struct BiSegRunSt { seg_resume: [int], fix_idx: [int], fix_seg: [int], fix_inst: [int] }
+
+/// Shared read-only context for BigInt-segment liveness and idiom elision checks.
+struct BiAnaCtx {
+    fn: IrFunc,
+    ra: RegAllocPlan,
+    ana: X64SuperoptAna,
+    cp: X64ShrinkCmovPlan,
+    ng: [int],
+    ovf: [int],
+    sof: [int],
+    segs: [X64BiSeg],
+}
+
+/// Builds an empty [BiSegRunSt] sized for [n_segs] straight-line BigInt segments.
+x64_empty_bi_run(n_segs: int) -> BiSegRunSt = BiSegRunSt(
+    seg_resume: fill_ints(n_segs, HELP_K[#none]),
+    fix_idx: [],
+    fix_seg: [],
+    fix_inst: [],
+);
+
+/// Builds an empty Pass-1 [LowerSt] sized for [num_blocks] basic blocks.
+x64_empty_lower_st(num_blocks: int) -> LowerSt = LowerSt(
+    rel_offs: [],
+    rel_kinds: [],
+    rel_syms: [],
+    rel_adds: [],
+    fix_offs: [],
+    fix_blks: [],
+    lbl_offs: [],
+    blk_lbl: fill_ints(num_blocks, HELP_K[#none]),
+    cold: [],
+);
+
+/// Marks up to three optional indices `(x, y, z)` in [a] with value [v].
+x64_mark3(a: [int], x: int, y: int, z: int, v: int) -> [int] {
+    a1 = if x >= 0 then si(a, x, v) else a;
+    a2 = if y >= 0 then si(a1, y, v) else a1;
+    if z >= 0 then si(a2, z, v) else a2
+}
+
+/// Returns `true` iff vreg [v] holds its un-clobbered value at [pos], given [hsk] and candidates
+/// `(ea,eb,ec)`.
+bi_val_avail_at(cx: BiAnaCtx, hsk: [int], v: int, pos: int, ea: int, eb: int, ec: int) -> bool {
+    (fn, ra, ana, cp, sof) = (cx.fn, cx.ra, cx.ana, cx.cp, cx.sof);
+    if v < 0 || v >= fn.ops.len { false } else if gi(ana.const_ok, v, 0) != 0
+        && fits_i32(gi(ana.const_val, v, 0))
+        || gi(ana.live_end, v, -1) >= pos { true } else if v >= pos
+        || gi(ana.vblk, v, -1) != gi(ana.vblk, pos, -2) { false } else {
+        (r, sp) = (alloc_reg(ra, v), gi(ra.vreg_spill, v, -1));
+        if r < 0 && sp < 0 || r == REG[#rax] || r == REG[#rcx] || r == REG[#rdx] { false } else {
+            loop d {
+                initial .ok = true;
+                while v + 1 + d < pos && ok;
+                k = v + 1 + d;
+                sk = gi(cp.skip_inst, k, 0) != 0 || gi(hsk, k, 0) != 0 || k == ea || k == eb || k == ec;
+                if !sk && !(gi(sof, k, -1) >= 0 && is_bi_rc_guard(fn, cp, k)) {
+                    (opk, imk) = (gi(fn.ops, k, -1), gi(fn.imm, k, 0));
+                    inl_dup = opk == IR[#call]
+                        && gi(fn.a2, k, 0) == 1
+                        && imk == BI_RELOC[#ir_rc_dup_inline]
+                        && gi(cp.uses, k, 1) == 0;
+                    fma_c = opk == IR[#fma]
+                        && !isa_has_features(fn.host_features, bitOr(FEAT[#avx], FEAT[#fma]));
+                    chk_clob = imk == BI_RELOC[#ir_int_checked]
+                        && is_checked_int_op(opk)
+                        && (gi(sof, k, -1) < 0 || is_bi_ovf_op(fn, ana, cp, k));
+                    if ir_is_call(opk) && !inl_dup
+                        || fma_c
+                        || chk_clob
+                        || opk == IR[#wipe] && gi(fn.a0, k, -1) == v
+                        || r >= 0 && alloc_reg(ra, k) == r
+                        || r < 0 && sp >= 0 && gi(ra.vreg_spill, k, -1) == sp {
+                        ok' = false;
+                    };
+                };
+            }.ok
+        }
+    }
+}
+
+/// Checks whether intermediate [e] can be safely elided on the hot path inside [sid].
+bi_can_elide_in_seg(
+    cx: BiAnaCtx,
+    hsk: [int],
+    e: int,
+    cons: int,
+    sid: int,
+    xa: int,
+    xb: int,
+    xc: int,
+) -> bool {
+    if e < 0
+        || e >= cons
+        || gi(cx.cp.skip_inst, e, 0) != 0
+        || gi(hsk, e, 0) != 0
+        || gi(cx.ana.vblk, e, -1) != gi(cx.ana.vblk, cons, -2)
+        || gi(cx.ng, e, 99) != 1 { false } else if sid < 0 {
+        gi(cx.sof, e, -1) < 0 && gi(cx.ana.live_end, e, cons + 1) <= cons
+    } else {
+        seg = cx.segs[sid];
+        le = gi(cx.ana.live_end, e, seg.seg_e + 1);
+        if gi(cx.sof, e, -1) != sid || le > seg.seg_e { false } else {
+            loop d {
+                initial .ok = true;
+                while e + 1 + d <= le && ok;
+                m = e + 1 + d;
+                if gi(cx.ovf, m, 0) != 0 && m != xa && m != xb && m != xc && gi(hsk, m, 0) == 0 {
+                    ok' = false;
+                };
+            }.ok
+        }
+    }
+}
+
+/// Computes adjusted non-guard use counts accounting for store-to-load forwarding and elided RC guards.
+x64_build_bi_ng_uses(fn: IrFunc, cp: X64ShrinkCmovPlan, sof: [int]) -> [int] {
+    n = fn.ops.len;
+    loop i {
+        initial .u = cp.uses;
+        while i < n;
+        fv = gi(cp.stl_fwd, i, -1);
+        u1 = if fv >= 0 && fv < n then si(u, fv, gi(u, fv, 0) + 1) else u;
+        u' = if gi(sof, i, -1) >= 0 && is_bi_rc_guard(fn, cp, i) {
+            av = gi(fn.call_args, gi(fn.a1, i, 0), -1);
+            if av >= 0 && av < n then si(u1, av, gi(u1, av, 1) - 1) else u1
+        } else { u1 };
+    }.u
+}
+
+/// Determines which intermediate instructions of a matched [X64BitIdiom] can be safely elided.
+x64_plan_idiom_elide(cx: BiAnaCtx, hsk: [int], i: int, sid: int, id: X64BitIdiom) -> (int, int, int) {
+    (a, b, c, k) = (id.elide_a, id.elide_b, id.elide_c, id.kind);
+    ok = (v: int) -> bi_can_elide_in_seg(cx, hsk, v, i, sid, a, b, c);
+    if k == BIT_IDIOM[#rot32_in] {
+        eb = if ok(b) then b else -1;
+        (if eb >= 0 && ok(a) then a else -1, eb, if ok(c) then c else -1)
+    } else if k == BIT_IDIOM[#rot32_out] || k == BIT_IDIOM[#tzcnt] {
+        ec = if ok(c) then c else -1;
+        eb = if ec >= 0 && ok(b) then b else -1;
+        (if (if k == BIT_IDIOM[#tzcnt] then eb >= 0 else ec >= 0) && ok(a) then a else -1, eb, ec)
+    } else { (if ok(a) then a else -1, if ok(b) then b else -1, -1) }
+}
+
+/// Matches a fold-able `[base + imm32]` address arithmetic `IR_ADD` feeding a memory op at [i].
+x64_match_mem_fold(cx: BiAnaCtx, hsk: [int], i: int, b: int, sid: int) -> (int, int, int) {
+    (fn, ana, cp) = (cx.fn, cx.ana, cx.cp);
+    op = gi(fn.ops, i, -1);
+    is_m = op == IR[#load_i64]
+        && gi(cp.stl_fwd, i, -1) < 0
+        && gi(fn.a2, i, 0) != LOWER_OPT_FLAG[#bounds_guard_8]
+        || op == IR[#store_i64]
+        || op == IR[#load_f64]
+        || op == IR[#store_f64];
+    addr = if is_m then gi(fn.a0, i, -1) else -1;
+    if addr < 0
+        || gi(fn.ops, addr, -1) != IR[#add]
+        || gi(fn.imm, addr, 0) != 0
+        || gi(ana.vblk, addr, -1) != b { (-1, 0, -1) } else {
+        (aa, ab) = (gi(fn.a0, addr, -1), gi(fn.a1, addr, -1));
+        (bv, kv, hc) = if gi(ana.const_ok, ab, 0) != 0 { (aa, gi(ana.const_val, ab, 0), true) } else if gi(
+            ana.const_ok,
+            aa,
+            0,
+        )
+            != 0 { (ab, gi(ana.const_val, aa, 0), true) } else { (-1, 0, false) };
+        nd = gi(fn.imm, i, 0) + kv;
+        el = if hc
+            && fits_i32(nd)
+            && bi_can_elide_in_seg(cx, hsk, addr, i, sid, addr, -1, -1) then addr else -1;
+        if hc
+            && fits_i32(nd)
+            && bi_val_avail_at(cx, hsk, bv, i, el, -1, -1)
+            && (el >= 0 || alloc_reg(cx.ra, bv) >= 0) { (bv, nd, el) } else { (-1, 0, -1) }
+    }
+}
+
+/// Emits one instruction [k] inside a trailing cold BigInt segment replay.
+local emit_seg_cold_inst(
+    buf: [int],
+    st: LowerSt,
+    fn: IrFunc,
+    ra: RegAllocPlan,
+    ana: X64SuperoptAna,
+    cp: X64ShrinkCmovPlan,
+    seg: X64BiSeg,
+    k: int,
+) -> ([int], LowerSt) {
+    (op, u0, u1, u2, im) = (
+        gi(fn.ops, k, -1),
+        gi(fn.a0, k, 0),
+        gi(fn.a1, k, 0),
+        gi(fn.a2, k, 0),
+        gi(fn.imm, k, 0),
+    );
+    if k == seg.seg_e && seg.ends_br {
+        cv = seg.br_cmp;
+        (sg, sx) = collect_cold_save_regs_at(fn, ra, ana.live_end, k, true);
+        (b1, cr, fa, fb) = emit_cold_bi_cmp_br(
+            buf,
+            ra,
+            gi(fn.a0, cv, 0),
+            gi(fn.a1, cv, 0),
+            gi(fn.a2, cv, 0),
+            sg,
+            sx,
+        );
+        (
+            b1,
+            st
+                .add_reloc(cr, HELP_K[#plt32], BI_RELOC[#sym_cmp], ABI[#reloc_pc32_addend])
+                .add_fixup(fa, gi(st.blk_lbl, u1, 0))
+                .add_fixup(fb, gi(st.blk_lbl, u2, 0)),
+        )
+    } else if is_bi_rc_guard(fn, cp, k) || is_bi_chk_body(fn, cp, k) {
+        is_rc = is_bi_rc_guard(fn, cp, k);
+        (sg, sx) = collect_cold_save_regs_at(fn, ra, ana.live_end, k, false);
+        ar = if is_rc || op == IR[#neg] then 1 else if op == IR[#cmp] then 3 else 2;
+        (a0, a1, dv, sym) = if is_rc then (gi(fn.call_args, u1, 0), 0, -1, u0) else (
+            u0,
+            u1,
+            k,
+            checked_op_sym(op),
+        );
+        (b1, cr) = emit_cold_bi_call(
+            buf,
+            ra,
+            a0,
+            a1,
+            ar,
+            if !is_rc && op == IR[#cmp] then u2 else 0,
+            dv,
+            sg,
+            sx,
+        );
+        (b1, st.add_reloc(cr, HELP_K[#plt32], sym, ABI[#reloc_pc32_addend]))
+    } else if gi(cp.skip_inst, k, 0) != 0 || op == IR[#param] || op == IR[#block_param] {
+        (buf, st)
+    } else if op == IR[#const_i64] { (emit_const_i64_compact(buf, ra, k, im), st) } else if op
+        == IR[#const_f64] { (fast_emit_const_f64(buf, ra, k, im), st) } else if op == IR[#load_i64] {
+        (fast_emit_load_i64(buf, ra, k, u0, im), st)
+    } else if op == IR[#store_i64] { (fast_emit_store_i64(buf, ra, ana, u0, u1, im), st) } else if op
+        >= IR[#f64_to_bits]
+        && op <= IR[#store_f64] { (lower_f64_mem_bitcast_op(buf, ra, k, op, u0, u1, im), st) } else if op
+        >= IR[#fadd]
+        && op <= IR[#f2i] { (fast_lower_f64_direct(buf, ra, k, op, u0, u1, u2), st) } else if op == IR[#call]
+        && im == BI_RELOC[#ir_rc_dup_inline] {
+        (b1, j1, j2) = fast_emit_rc_dup_inline(buf, ra, gi(fn.call_args, u1, 0));
+        dl = st.lbl_offs.len;
+        (b1, st.add_lbl(b1.len).add_fixup(j1, dl).add_fixup(j2, dl))
+    } else { (x64_sw_cmov_lower_int_op(buf, fn, ra, ana, true, k, op, u0, u1, u2), st) }
+}
+
+/// Appends trailing cold copies of all straight-line BigInt segments and patches hot-to-cold fixups.
+x64_append_bi_cold_segs(
+    buf_in: [int],
+    st_in: LowerSt,
+    fn: IrFunc,
+    ra: RegAllocPlan,
+    ana: X64SuperoptAna,
+    cp: X64ShrinkCmovPlan,
+    aux: X64OptAuxPlan,
+    run: BiSegRunSt,
+) -> ([int], LowerSt) = if aux.segs.len == 0 { (buf_in, st_in) } else {
+    res = loop sid {
+        initial .buf = buf_in;
+        initial .st = st_in;
+        while sid < aux.segs.len;
+        seg = aux.segs[sid];
+        body = loop d {
+            initial .b = buf;
+            initial .s = st;
+            while seg.seg_s + d <= seg.seg_e;
+            k = seg.seg_s + d;
+            lid = s.lbl_offs.len;
+            pt = loop m {
+                initial .h = false;
+                initial .fb = s.fix_blks;
+                while m < run.fix_idx.len;
+                if gi(run.fix_seg, m, -1) == sid && gi(run.fix_inst, m, -1) == k {
+                    (h', fb') = (true, si(fb, gi(run.fix_idx, m, 0), lid));
+                };
+            };
+            s0 = if pt.h then s.add_lbl(b.len) with { fix_blks = pt.fb } else s;
+            (b', s') = emit_seg_cold_inst(b, s0, fn, ra, ana, cp, seg, k);
+        };
+        (buf', st') = if !seg.ends_br {
+            bj = emit1(body.b, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
+            (bj, body.s.add_fixup(bj.len - WIDTH[#imm32_bytes], gi(run.seg_resume, sid, 0)))
+        } else { (body.b, body.s) };
+    };
+    (res.buf, res.st)
+};
+
+/// Emits a RIP-relative `.rodata` address or `f64` load plus its `R_X86_64_PC32` relocation.
+x64_emit_rodata_op(
+    buf: [int],
+    st: LowerSt,
+    ra: RegAllocPlan,
+    enable_opt: bool,
+    i: int,
+    is_f64: bool,
+    im: int,
+) -> ([int], LowerSt) {
+    rd = gi(ra.vreg_reg, i, HELP_K[#none]);
+    direct = enable_opt && rd >= 0;
+    d_gpr = if direct && !is_f64 then rd else REG[#rax];
+    d_xmm = if direct && is_f64 then rd else ABI[#xmm_scratch0];
+    b1 = emit1(
+        buf,
+        if is_f64 then inst_mem(OP[#movsd_rip], d_xmm, 0, 0) else inst_mem(OP[#lea_rip], d_gpr, 0, 0),
+    );
+    st1 = st.add_reloc(
+        b1.len - WIDTH[#imm32_bytes],
+        HELP_K[#pc32],
+        HELP_K[#sym_rodata],
+        im + ABI[#reloc_pc32_addend],
+    );
+    b2 = if direct { b1 } else if is_f64 { store_xmm(b1, ra, i, ABI[#xmm_scratch0]) } else {
+        store_gpr(b1, ra, i, REG[#rax])
+    };
+    (b2, st1)
+}
+
+/// Returns `true` iff `IR_WORD_HI` at [i] was already stored by an active preserving `IR_COLD_CALL` at `i-1`.
+x64_is_cold_word_hi_done(fn: IrFunc, ra: RegAllocPlan, enable_opt: bool, i: int) -> bool = enable_opt
+    && i > 0
+    && gi(fn.ops, i - 1, HELP_K[#none]) == IR[#call_word]
+    && gi(fn.imm, i - 1, 0) == BI_RELOC[#ir_cold_call]
+    && is_cold_preserving_call(
+        fn,
+        i - 1,
+        IR[#call_word],
+        BI_RELOC[#ir_cold_call],
+        call_out_stack_slots(fn, i - 1),
+    )
+    && cold_save_fits(fn, ra);
+
+/// Runs core and extended x86-64 stream peepholes when optimization is enabled and not `@cryptosafe`.
+x64_run_peephole_passes(
+    enable_opt: bool,
+    cryptosafe: bool,
+    code: [int],
+    lbl_offs: [int],
+    fix_offs: [int],
+    fix_blks: [int],
+    rel_offs: [int],
+) -> ([int], [int], [int], [int], [int]) = if enable_opt && !cryptosafe {
+    po = x64_peephole_stream(code, lbl_offs, fix_offs, fix_blks, rel_offs);
+    (po2, _) = x64_peephole_ext_stream(
+        po.code,
+        po.lbl_offs,
+        po.fix_offs,
+        po.fix_blks,
+        po.rel_offs,
+        cryptosafe,
+    );
+    (po2.code, po2.lbl_offs, po2.fix_offs, po2.fix_blks, po2.rel_offs)
+} else { (code, lbl_offs, fix_offs, fix_blks, rel_offs) };

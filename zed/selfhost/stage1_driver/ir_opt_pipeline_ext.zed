@@ -1,0 +1,489 @@
+//! Extended Wave O4–O7 Low-ZIR pipeline helpers (`PortCaps = []`):
+//! 1. Shared IR remapping helpers (`ir_empty_like`, `ir_push_mapped_slice`, `ir_remap_inst`).
+//! 2. Zero-leak RC-aware & BigInt-safe non-escaping temporary box/pair stack-lifetime elimination
+//!    (`temp_box_elim_fn`, re-exported by `ir_opt_bump_arena`).
+//! 3. O(V + E) 2-core peeled CSR call-graph reachability and bottom-up acyclic topological levels
+//!    (`pgo_csr_reaches`, `pgo_ws_acyclic_levels`, used by `ir_opt_pgo_inline`). Skips `@cryptosafe` verbatim
+//!    and gates every rewrite fail-closed via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_validate.{ir_build_block_map, ir_validate};
+import lower_bigint.{IR_INT_RC_GUARD};
+import stage1_driver.lower_frames.{ExtPool};
+
+local EK = { #small_int -> 1152921504606846976 };
+
+local struct BoxCand { nw: int, pm: int, sv: [int], st: [int] }
+
+local struct BoxPlan {
+    ok: bool,
+    nw: int,
+    pm: int,
+    sv: [int],
+    st: [int],
+    del: [int],
+    lds: [int],
+    lvs: [int],
+    drps: [int],
+    dups: int,
+    seen: bool,
+}
+
+local enm(ex: ExtPool, fc: int, sym: int) -> Utf8String = if sym >= fc
+    && sym - fc < ex.names.len then ex.names[sym - fc] else "";
+
+local sl_has(a: [int], s: int, l: int, tgt: int) -> bool = loop k {
+    initial .h = false;
+    while s >= 0 && k < l && s + k < a.len && !h;
+    h' = gi(a, s + k, -1) == tgt;
+}.h;
+
+local is_used(f: IrFunc, tgt: int) -> bool = loop i {
+    initial .u = false;
+    while i < f.ops.len && !u;
+    (op, u0, u1, u2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+    u' = ir_uses_a0(op) && u0 == tgt
+        || ir_uses_a1(op) && u1 == tgt
+        || ir_uses_a2(op) && u2 == tgt
+        || ir_uses_call_args(op) && sl_has(f.call_args, u1, u2, tgt)
+        || op == IR[#jmp] && sl_has(f.phi_srcs, u1, u2, tgt);
+}.u;
+
+/// Returns an empty [IrFunc] preserving metadata (`cryptosafe`, `host_features`, `rodata`, `syms`).
+ir_empty_like(f: IrFunc) -> IrFunc {
+    z: [int] = [];
+    f1 = f with { num_blocks = 0, block_start = z, block_len = z, ops = z, types = z, a0 = z, a1 = z };
+    f1 with { a2 = z, imm = z, secret = z, call_args = z, phi_dsts = z, phi_srcs = z }
+}
+
+/// Appends mapped slice `[s..s+l)` from [src] via [vm] onto [dst].
+ir_push_mapped_slice(dst: [int], src: [int], vm: [int], s: int, l: int) -> [int] = loop c {
+    initial .o = dst;
+    while c < l;
+    o*.push(gi(vm, gi(src, s + c, 0), 0));
+}.o;
+
+local map_blk(b: int, sb: int, sh: int) -> int = if b <= sb then b else b + sh;
+
+/// Emits instruction [idx] from [src] into [acc], remapping value IDs via [vm] and block IDs by [sh].
+ir_remap_inst(src: IrFunc, idx: int, vm: [int], sh: int, sb: int, is_c: bool, acc: IrFunc) -> IrFunc {
+    (op, u0, u1, u2) = (gi(src.ops, idx, 0), gi(src.a0, idx, 0), gi(src.a1, idx, 0), gi(src.a2, idx, 0));
+    m0 = if ir_uses_a0(op) { gi(vm, u0, u0) } else if op == IR[#jmp] {
+        if is_c then u0 + sh else map_blk(u0, sb, sh)
+    } else { u0 };
+    m1 = if ir_uses_a1(op) { gi(vm, u1, u1) } else if op == IR[#br_if] {
+        if is_c then u1 + sh else map_blk(u1, sb, sh)
+    } else { u1 };
+    m2 = if ir_uses_a2(op) { gi(vm, u2, u2) } else if op == IR[#br_if] {
+        if is_c then u2 + sh else map_blk(u2, sb, sh)
+    } else { u2 };
+    (ca, jm) = (ir_uses_call_args(op), op == IR[#jmp]);
+    a1 = acc with {
+        ops = acc.ops.push(op),
+        types = acc.types.push(gi(src.types, idx, 0)),
+        a0 = acc.a0.push(m0),
+        a1 = acc.a1.push(if ca then acc.call_args.len else if jm then acc.phi_dsts.len else m1),
+        a2 = acc.a2.push(if ca || jm then u2 else m2),
+        imm = acc.imm.push(gi(src.imm, idx, 0)),
+        secret = acc.secret.push(gi(src.secret, idx, 0)),
+    };
+    a1 with {
+        call_args = if ca then ir_push_mapped_slice(
+            a1.call_args,
+            src.call_args,
+            vm,
+            u1,
+            u2,
+        ) else a1.call_args,
+        phi_dsts = if jm then ir_push_mapped_slice(a1.phi_dsts, src.phi_dsts, vm, u1, u2) else a1.phi_dsts,
+        phi_srcs = if jm then ir_push_mapped_slice(a1.phi_srcs, src.phi_srcs, vm, u1, u2) else a1.phi_srcs,
+    }
+}
+
+// --- 1. Zero-Leak RC-Aware & BigInt-Safe Temporary Box/Pair Lifetime Elimination ---
+
+local is_non_bi(f: IrFunc, v: int, ty: int) -> bool = if ty == TY[#f64] { true } else {
+    (op, im) = (gi(f.ops, v, -1), gi(f.imm, v, 0));
+    if op == IR[#const_i64] { im > 0 - EK[#small_int] && im < EK[#small_int] } else {
+        op == IR[#f64_to_bits]
+            || op == IR[#fcmp]
+            || op == IR[#f2i]
+            || im == 0 && (op >= IR[#add] && op <= IR[#select] || op >= IR[#popcnt] && op <= IR[#tzcnt])
+    }
+};
+
+local pair_rc_mask(f: IrFunc, a0: int, rc_enc: int) -> int {
+    if rc_enc >= 0 && rc_enc <= 3 { rc_enc } else if rc_enc >= 4 && gi(f.ops, a0, -1) == IR[#const_i64] {
+        (md, tv) = (bitAnd(rc_enc, 15), gi(f.imm, a0, 0));
+        if md == 4 && rc_enc == 4 { if tv == 0 then 2 else 0 } else if md == 5 && rc_enc == 5 {
+            if tv != 0 then 2 else 0
+        } else if md == 6 { if tv == shr(rc_enc, 4) then 2 else 0 } else { -1 }
+    } else { -1 }
+}
+
+local match_box(f: IrFunc, ex: ExtPool, fc: int, i: int) -> BoxCand {
+    none = BoxCand(nw: 0, pm: 0, sv: [], st: []);
+    if gi(f.ops, i, -1) != IR[#call] || gi(f.secret, i, 0) != 0 { none } else {
+        (nm, cs, cl) = (enm(ex, fc, gi(f.a0, i, -1)), gi(f.a1, i, 0), gi(f.a2, i, 0));
+        a0 = if cl >= 1 then gi(f.call_args, cs, -1) else -1;
+        nw = gi(f.imm, a0, 0);
+        ok_n = a0 >= 0 && gi(f.ops, a0, -1) == IR[#const_i64] && nw >= 1 && nw <= 16;
+        if nm == "s1_box_alloc" && cl == 2 && ok_n {
+            a1 = gi(f.call_args, cs + 1, -1);
+            pm = gi(f.imm, a1, -1);
+            ok_m = a1 >= 0 && gi(f.ops, a1, -1) == IR[#const_i64] && pm >= 0 && pm < shl(1, nw);
+            if ok_m then BoxCand(nw:, pm:, sv: fill_ints(nw, -1), st: fill_ints(nw, -1)) else none
+        } else if nm == "s1_box_alloc_rc" && cl == 3 && ok_n {
+            (a1, a2) = (gi(f.call_args, cs + 1, -1), gi(f.call_args, cs + 2, -1));
+            pm = gi(f.imm, a1, -1);
+            ok_m = a1 >= 0 && gi(f.ops, a1, -1) == IR[#const_i64] && pm >= 0 && pm < shl(1, nw);
+            ok_i = a2 >= 0 && gi(f.ops, a2, -1) == IR[#const_i64] && gi(f.imm, a2, 1) == 0;
+            if ok_m && ok_i then BoxCand(nw:, pm:, sv: fill_ints(nw, -1), st: fill_ints(nw, -1)) else none
+        } else if nm == "zed_s1_alloc" && cl == 1 && ok_n {
+            BoxCand(nw:, pm: 0, sv: fill_ints(nw, -1), st: fill_ints(nw, -1))
+        } else if nm == "s1_box_pair" && cl == 2 || nm == "s1_box_pair_rc" && cl == 3 {
+            w1 = gi(f.call_args, cs + 1, -1);
+            a2 = if cl == 3 then gi(f.call_args, cs + 2, -1) else -1;
+            pm = if cl == 2 { 0 } else if a2 >= 0 && gi(f.ops, a2, -1) == IR[#const_i64] {
+                pair_rc_mask(f, a0, gi(f.imm, a2, -1))
+            } else { -1 };
+            ok_p = a0 >= 0 && w1 >= 0 && a0 != i && w1 != i && pm >= 0;
+            ok_t = ok_p && gi(f.types, a0, TY[#f64]) != TY[#f64] && gi(f.types, w1, TY[#f64]) != TY[#f64];
+            if ok_t then BoxCand(nw: 2, pm:, sv: [a0, w1], st: [TY[#i64], TY[#i64]]) else none
+        } else { none }
+    }
+}
+
+local step_box_use(
+    f: IrFunc,
+    ex: ExtPool,
+    fc: int,
+    vb: [int],
+    i: int,
+    ab: int,
+    j: int,
+    p: BoxPlan,
+) -> BoxPlan {
+    (op, u0, u1, u2) = (gi(f.ops, j, -1), gi(f.a0, j, -1), gi(f.a1, j, -1), gi(f.a2, j, -1));
+    (h0, h12) = (ir_uses_a0(op) && u0 == i, ir_uses_a1(op) && u1 == i || ir_uses_a2(op) && u2 == i);
+    ca = ir_uses_call_args(op) && sl_has(f.call_args, u1, u2, i);
+    ph = op == IR[#jmp] && sl_has(f.phi_srcs, u1, u2, i);
+    if !(h0 || h12 || ca || ph) { p } else if j <= i || h12 || ph || gi(f.secret, j, 0) != 0 {
+        p with { ok = false }
+    } else if (op == IR[#store_i64] || op == IR[#store_f64]) && h0 && !ca {
+        (dp, is_f) = (gi(f.imm, j, -1), op == IR[#store_f64]);
+        k = dp div 8;
+        ok_s = gi(vb, j, -1) == ab && !p.seen && dp >= 0 && k * 8 == dp && k < p.nw && gi(p.sv, k, -1) < 0;
+        if ok_s && u1 >= 0 && u1 != i && (gi(f.types, u1, -1) == TY[#f64]) == is_f {
+            p with {
+                sv = si(p.sv, k, u1),
+                st = si(p.st, k, if is_f then TY[#f64] else TY[#i64]),
+                del = p.del.push(j),
+            }
+        } else { p with { ok = false } }
+    } else if (op == IR[#load_i64] || op == IR[#load_f64]) && h0 && !ca {
+        (dp, is_f) = (gi(f.imm, j, -1), op == IR[#load_f64]);
+        k = dp div 8;
+        v = if dp >= 0 && k * 8 == dp && k < p.nw then gi(p.sv, k, -1) else -1;
+        if v >= 0 && (gi(p.st, k, -1) == TY[#f64]) == is_f && (gi(f.types, j, -1) == TY[#f64]) == is_f {
+            p with {
+                seen = p.seen || gi(vb, j, -1) == ab,
+                lds = p.lds.push(j),
+                lvs = p.lvs.push(v),
+                del = p.del.push(j),
+            }
+        } else { p with { ok = false } }
+    } else if op == IR[#call] && !h0 && ca {
+        (nm, a0) = (enm(ex, fc, u0), gi(f.call_args, u1, -1));
+        if u2 == 1 && a0 == i && !is_used(f, j) && nm == "s1_rc_drop" {
+            p with { seen = p.seen || gi(vb, j, -1) == ab, drps = p.drps.push(j) }
+        } else if u2 == 1 && a0 == i && !is_used(f, j) && nm == "s1_rc_dup" && p.pm == 0 {
+            p with { dups = p.dups + 1, del = p.del.push(j) }
+        } else if u2 == 2 && a0 == i && nm == "s1_box_get" {
+            iv = gi(f.call_args, u1 + 1, -1);
+            k = if iv >= 0 && gi(f.ops, iv, -1) == IR[#const_i64] then gi(f.imm, iv, -1) else -1;
+            v = if k >= 0 && k < p.nw then gi(p.sv, k, -1) else -1;
+            if v >= 0 && gi(p.st, k, -1) == TY[#i64] && gi(f.types, j, TY[#f64]) != TY[#f64] {
+                p with {
+                    seen = p.seen || gi(vb, j, -1) == ab,
+                    lds = p.lds.push(j),
+                    lvs = p.lvs.push(v),
+                    del = p.del.push(j),
+                }
+            } else { p with { ok = false } }
+        } else { p with { ok = false } }
+    } else { p with { ok = false } }
+}
+
+local rej_box() -> BoxPlan {
+    z: [int] = [];
+    BoxPlan(ok: false, nw: 0, pm: 0, sv: z, st: z, del: z, lds: z, lvs: z, drps: z, dups: 0, seen: false)
+}
+
+local plan_box(f: IrFunc, ex: ExtPool, fc: int, vb: [int], i: int, int_drp: int) -> BoxPlan {
+    rej = rej_box();
+    (bd, ab) = (match_box(f, ex, fc, i), gi(vb, i, -1));
+    if bd.nw <= 0 || ab < 0 { rej } else {
+        p0 = rej with { ok = true, nw = bd.nw, pm = bd.pm, sv = bd.sv, st = bd.st, del = [i] };
+        sc = loop j {
+            initial .p = p0;
+            while j < f.ops.len && p.ok;
+            p' = step_box_use(f, ex, fc, vb, i, ab, j, p);
+        }.p;
+        ck = loop k {
+            initial .nb = false;
+            initial .pm_ok = sc.ok;
+            while k < bd.nw && pm_ok;
+            (v, ty, is_rc) = (gi(sc.sv, k, -1), gi(sc.st, k, -1), bitAnd(bd.pm, shl(1, k)) != 0);
+            if is_rc {
+                pm_ok' = v >= 0 && ty == TY[#i64];
+            } else if v >= 0 && !is_non_bi(f, v, ty) {
+                nb' = true;
+            };
+        };
+        ok_f = ck.pm_ok
+            && (bd.pm == 0 && !ck.nb || sc.dups == 0 && sc.drps.len >= 1 && (!ck.nb || int_drp >= 0));
+        if ok_f then sc else rej
+    }
+}
+
+local apply_box(f: IrFunc, pl: BoxPlan, int_drp: int) -> IrFunc {
+    n = f.ops.len;
+    d0 = if pl.drps.len > 0 then gi(pl.drps, 0, 0) else -1;
+    (rc_drp, rc_fl) = if d0 >= 0 then (gi(f.a0, d0, -1), gi(f.imm, d0, 0)) else (-1, 0);
+    ds = loop k {
+        initial .sy: [int] = [];
+        initial .vs: [int] = [];
+        initial .fl: [int] = [];
+        while k < pl.nw;
+        (v, ty, is_rc) = (gi(pl.sv, k, -1), gi(pl.st, k, -1), bitAnd(pl.pm, shl(1, k)) != 0);
+        if is_rc && rc_drp >= 0 {
+            (sy', vs', fl') = (sy.push(rc_drp), vs.push(v), fl.push(rc_fl));
+        } else if !is_rc && v >= 0 && !is_non_bi(f, v, ty) && int_drp >= 0 {
+            (sy', vs', fl') = (sy.push(int_drp), vs.push(v), fl.push(IR_INT_RC_GUARD));
+        };
+    };
+    vm = loop i {
+        initial .m = fill_ints(n, -1);
+        initial .cur = 0;
+        while i < n;
+        is_dl = sl_has(pl.del, 0, pl.del.len, i);
+        is_dp = !is_dl && sl_has(pl.drps, 0, pl.drps.len, i);
+        if is_dp {
+            cur' = cur + ds.sy.len;
+        } else if !is_dl {
+            (m', cur') = (si(m, i, cur), cur + 1);
+        };
+    }.m;
+    vm2 = loop k {
+        initial .m = vm;
+        while k < pl.lds.len;
+        m' = si(m, gi(pl.lds, k, 0), gi(vm, gi(pl.lvs, k, 0), -1));
+    }.m;
+    loop b {
+        initial .acc = ir_empty_like(f);
+        while b < f.num_blocks;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        a2 = loop k {
+            initial .a = acc;
+            while k < bl;
+            idx = bs + k;
+            is_dl = sl_has(pl.del, 0, pl.del.len, idx);
+            is_dp = !is_dl && sl_has(pl.drps, 0, pl.drps.len, idx);
+            if is_dp {
+                a' = loop d {
+                    initial .ea = a;
+                    while d < ds.sy.len;
+                    ea' = ea with {
+                        ops = ea.ops.push(IR[#call]),
+                        types = ea.types.push(TY[#i64]),
+                        a0 = ea.a0.push(gi(ds.sy, d, 0)),
+                        a1 = ea.a1.push(ea.call_args.len),
+                        a2 = ea.a2.push(1),
+                        imm = ea.imm.push(gi(ds.fl, d, 0)),
+                        secret = ea.secret.push(0),
+                        call_args = ea.call_args.push(gi(vm2, gi(ds.vs, d, 0), 0)),
+                    };
+                }.ea;
+            } else if !is_dl {
+                a' = ir_remap_inst(f, idx, vm2, 0, f.num_blocks, false, a);
+            };
+        }.a;
+        acc' = a2 with {
+            num_blocks = a2.num_blocks + 1,
+            block_start = a2.block_start.push(ns),
+            block_len = a2.block_len.push(a2.ops.len - ns),
+        };
+    }.acc
+}
+
+/// Runs zero-leak temporary box/pair lifetime elimination on one [IrFunc], returning
+/// `(opt, allocs, rcs, cs)`.
+temp_box_elim_fn(irf: IrFunc, exts: ExtPool, fn_cnt: int) -> (IrFunc, int, int, int) {
+    if irf.cryptosafe { (irf, 0, 0, 1) } else if irf.ops.len == 0 || irf.num_blocks <= 0 {
+        (irf, 0, 0, 0)
+    } else {
+        int_drp = match exts.by_name.get("s1_int_drop") { #notFound -> -1, idx -> fn_cnt + idx };
+        rej = rej_box();
+        res = loop pass {
+            initial .cur = irf;
+            initial .na = 0;
+            initial .nr = 0;
+            initial .go = true;
+            while pass < 16 && go;
+            match ir_build_block_map(cur) {
+                #invalidIr -> {
+                    go' = false;
+                },
+                vb -> {
+                    hit = loop i {
+                        initial .pl = rej;
+                        while i < cur.ops.len && !pl.ok;
+                        pl' = plan_box(cur, exts, fn_cnt, vb, i, int_drp);
+                    }.pl;
+                    if hit.ok {
+                        cand = apply_box(cur, hit, int_drp);
+                        if ir_validate(cand) is [int] {
+                            (cur', na', nr') = (cand, na + 1, nr + hit.drps.len);
+                        } else {
+                            go' = false;
+                        };
+                    } else {
+                        go' = false;
+                    };
+                },
+            };
+        };
+        (res.cur, res.na, res.nr, 0)
+    }
+}
+
+// --- 2. O(V + E) 2-Core Peeled CSR Call-Graph Reachability & Topological Levels ---
+
+local is_dir_call(op: int) -> bool = op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call];
+
+/// Returns true iff [src] can reach [tgt] inside the 2-core [alive] of CSR graph `(offs, adj)`.
+pgo_csr_reaches(n: int, offs: [int], adj: [int], alive: [int], src: int, tgt: int) -> bool = if gi(
+    alive,
+    src,
+    0,
+)
+    == 0
+    || gi(alive, tgt, 0) == 0 { false } else {
+    loop p {
+        initial .vis = si(fill_ints(n, 0), src, 1);
+        initial .wl = [src];
+        initial .hit = src == tgt;
+        while p < wl.len && !hit;
+        cur = gi(wl, p, -1);
+        (lo, hi) = (gi(offs, cur, 0), gi(offs, cur + 1, 0));
+        st = loop k {
+            initial .v = vis;
+            initial .q = wl;
+            initial .h = false;
+            while lo + k < hi && !h;
+            d = gi(adj, lo + k, -1);
+            if d == tgt {
+                h' = true;
+            } else if gi(alive, d, 0) != 0 && gi(v, d, 1) == 0 {
+                (v', q') = (si(v, d, 1), q.push(d));
+            };
+        };
+        (vis', wl', hit') = (st.v, st.q, st.h);
+    }.hit
+};
+
+local peel_2core(n: int, es: [int], ed: [int]) -> [int] = loop pass {
+    initial .al = fill_ints(n, 1);
+    initial .go = true;
+    while pass < n && go;
+    io = loop k {
+        initial .ho = fill_ints(n, 0);
+        initial .hi = fill_ints(n, 0);
+        while k < es.len;
+        (u, v) = (gi(es, k, 0), gi(ed, k, 0));
+        if gi(al, u, 0) != 0 && gi(al, v, 0) != 0 {
+            (ho', hi') = (si(ho, u, 1), si(hi, v, 1));
+        };
+    };
+    st = loop u {
+        initial .na = al;
+        initial .ch = false;
+        while u < n;
+        if gi(na, u, 0) != 0 && (gi(io.ho, u, 0) == 0 || gi(io.hi, u, 0) == 0) {
+            (na', ch') = (si(na, u, 0), true);
+        };
+    };
+    (al', go') = (st.na, st.ch);
+}.al;
+
+/// Builds workspace call CSR `(offs, adj)`, 2-core mask `alive`, and bottom-up acyclic levels `lvls`.
+pgo_ws_acyclic_levels(irs: [IrFunc]) -> ([int], [int], [int], [int]) {
+    n = irs.len;
+    raw = loop u {
+        initial .es: [int] = [];
+        initial .ed: [int] = [];
+        initial .deg = fill_ints(n + 1, 0);
+        while u < n;
+        fn = irs[u];
+        r = loop i {
+            initial .s = es;
+            initial .d = ed;
+            initial .dg = deg;
+            initial .seen: Map(int, int) = Map();
+            while i < fn.ops.len && !fn.cryptosafe;
+            v = gi(fn.a0, i, -1);
+            if is_dir_call(gi(fn.ops, i, -1))
+                && v >= 0
+                && v < n
+                && v != u
+                && !irs[v].cryptosafe
+                && !seen.contains(v) {
+                (s', d', dg', seen') = (
+                    s.push(u),
+                    d.push(v),
+                    si(dg, u + 1, gi(dg, u + 1, 0) + 1),
+                    seen.set(v, 1),
+                );
+            };
+        };
+        (es', ed', deg') = (r.s, r.d, r.dg);
+    };
+    offs = loop u {
+        initial .o = raw.deg;
+        while u < n;
+        o' = si(o, u + 1, gi(o, u + 1, 0) + gi(o, u, 0));
+    }.o;
+    adj = loop k {
+        initial .a = fill_ints(raw.es.len, -1);
+        initial .cur = for i in 0..<offs.len { gi(offs, i, 0) };
+        while k < raw.es.len;
+        (u, v) = (gi(raw.es, k, 0), gi(raw.ed, k, 0));
+        pos = gi(cur, u, 0);
+        (a', cur') = (si(a, pos, v), si(cur, u, pos + 1));
+    }.a;
+    alive = peel_2core(n, raw.es, raw.ed);
+    acyc = for k in 0..<raw.es.len {
+        if pgo_csr_reaches(n, offs, adj, alive, gi(raw.ed, k, -1), gi(raw.es, k, -1)) then 0 else 1
+    };
+    lvls = loop pass {
+        initial .l = fill_ints(n, 0);
+        initial .go = true;
+        while pass < n && go;
+        st = loop k {
+            initial .ll = l;
+            initial .ch = false;
+            while k < raw.es.len;
+            (u, v) = (gi(raw.es, k, -1), gi(raw.ed, k, -1));
+            nl = gi(ll, v, 0) + 1;
+            if gi(acyc, k, 0) != 0 && gi(ll, u, 0) < nl {
+                (ll', ch') = (si(ll, u, nl), true);
+            };
+        };
+        (l', go') = (st.ll, st.ch);
+    }.l;
+    (offs, adj, alive, lvls)
+}

@@ -1,19 +1,36 @@
 //! Whole-program interprocedural BigInt elimination driver (`PortCaps = []`).
 //!
-//! Skips `@cryptosafe` functions verbatim and fails closed via `ir_validate`.
+//! Chains `ir_opt_int_range` (dominator branch-guard narrowing + `safe_i62` `[int]` Kleene inference) with
+//! returned-box field (`0/8/16`) and `non_bi` (`ak = 2`) array-element Kleene fixed-point propagation,
+//! modular low-63-bit stripping, and reachability-aware BigInt-free cleanup. Skips `@cryptosafe` verbatim.
 
 PortCaps = [];
 
 import bytes_util.{fill_ints, gi, si};
 import ir.{IR, IrFunc};
 import ir_validate.{ir_validate};
-import stage1_driver.ir_opt_bigint_elim_facts.{BI_K, FullRange, RangeState, in_safe_i62, ws_seed_empty};
+import lower_bigint.{IR_INT_RC_GUARD};
+import stage1_driver.ir_opt_bigint_elim_facts.{
+    BI_K,
+    FullRange,
+    RangeState,
+    WsSeed,
+    const_of,
+    eval_ret_box_field,
+    ext_name,
+    in_safe_i62,
+    str_has_prefix,
+};
 import stage1_driver.ir_opt_bigint_elim_rewrite.{
     compact_ir_func,
+    ext_safe_arr_bi,
+    scan_ws_reach_bi,
     strip_and_mark_dead_ext,
     strip_ws_bigint_free_fn,
     workspace_is_bigint_free,
 };
+import stage1_driver.ir_opt_int_range.{optimize_int_checks_workspace};
+import stage1_driver.ir_opt_int_range_guards.{optimize_branch_guards_fn};
 import stage1_driver.ir_opt_int_range_loops.{analyze_int_ranges_ext};
 import stage1_driver.lower_frames.{ExtPool};
 
@@ -28,96 +45,289 @@ struct BigintElimStats {
     ws_bigint_free: bool,
 }
 
-local struct CallJoin { seen: [int], ok: [int], lo: [int], hi: [int], nb: [int] }
+local struct BiJoin {
+    seen: [int],
+    ok: [int],
+    lo: [int],
+    hi: [int],
+    nb: [int],
+    r0: [int],
+    r1: [int],
+    aseen: bool,
+    anb_ok: bool,
+}
 
-/// Returns a zeroed [BigintElimStats] record.
-bigint_elim_stats_zero() -> BigintElimStats = BigintElimStats(
-    fns_analyzed: 0,
-    fns_skipped_cryptosafe: 0,
-    fixed_point_iters: 0,
-    params_proved: 0,
-    checks_stripped: 0,
-    rc_calls_removed: 0,
-    ws_bigint_free: false,
+local struct FldAcc { seen: bool, ok: bool, nb: int, lo: int, hi: int }
+
+local struct RetAcc { r0: FldAcc, r1: FldAcc, b0: FldAcc, b1: FldAcc, b2: FldAcc }
+
+local mk_bs(a: int, s: int, it: int, p: int, st: int, rc: int, wf: bool) -> BigintElimStats = BigintElimStats(
+    fns_analyzed: a,
+    fns_skipped_cryptosafe: s,
+    fixed_point_iters: it,
+    params_proved: p,
+    checks_stripped: st,
+    rc_calls_removed: rc,
+    ws_bigint_free: wf,
 );
 
-local collect_addr_taken(irs: [IrFunc]) -> [int] {
-    fc = irs.len;
-    loop f {
-        initial .a = fill_ints(fc, 0);
-        while f < fc;
-        irf = irs[f];
-        a' = loop i {
-            initial .x = a;
-            while i < irf.ops.len;
-            op = gi(irf.ops, i, -1);
-            sym = gi(irf.imm, i, -1);
-            if (op == IR[#sym_addr_pc32] || op == IR[#sym_addr_abs64]) && sym >= 0 && sym < fc {
-                x' = si(x, sym, 1);
-            };
-        }.x;
-    }.a
-}
+/// Returns a zeroed [BigintElimStats] record.
+bigint_elim_stats_zero() -> BigintElimStats = mk_bs(0, 0, 0, 0, 0, 0, false);
 
-local join_fn_call_args(irf: IrFunc, fc: int, valid: bool, st: FullRange, acc: CallJoin) -> CallJoin {
-    mp = BI_K[#mp];
-    loop i {
-        initial .cj = acc;
-        while i < irf.ops.len;
-        op = gi(irf.ops, i, -1);
-        c = gi(irf.a0, i, -1);
-        if (op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call]) && c >= 0 && c < fc {
-            (cs, cl) = (gi(irf.a1, i, 0), gi(irf.a2, i, 0));
-            pr = loop p {
-                initial .s = cj.seen;
-                initial .o = cj.ok;
-                initial .lo = cj.lo;
-                initial .hi = cj.hi;
-                initial .nb = cj.nb;
-                while p < mp;
-                sl = c * mp + p;
-                if p < cl {
-                    av = gi(irf.call_args, cs + p, -1);
-                    s' = si(s, sl, 1);
-                    if !valid || av < 0 || gi(st.nb, av, 0) == 0 {
-                        nb' = si(nb, sl, 0);
+local collect_reach_elig(irs: [IrFunc], exts: ExtPool) -> ([int], [int], bool) {
+    fc = irs.len;
+    (at, ma, reach) = scan_ws_reach_bi(irs, exts);
+    ec = loop f {
+        initial .c = fill_ints(fc, 0);
+        initial .ao = fc > 1;
+        while f < fc;
+        if gi(reach, f, 0) == 1 {
+            irf = irs[f];
+            inn = loop i {
+                initial .cc = c;
+                initial .a = if irf.cryptosafe then false else ao;
+                while i < irf.ops.len;
+                (op, u0) = (gi(irf.ops, i, -1), gi(irf.a0, i, -1));
+                if op == IR[#call_indirect] || op == IR[#tail_call_indirect] {
+                    a' = false;
+                } else if op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call] {
+                    if u0 >= 0 && u0 < fc {
+                        if u0 != f {
+                            cc' = si(cc, u0, 1);
+                        };
+                    } else if !ext_safe_arr_bi(ext_name(exts, fc, u0)) {
+                        a' = false;
                     };
-                    if valid && av >= 0 && gi(st.known, av, 0) == 1 {
-                        lo' = si(lo, sl, min(gi(lo, sl, BI_K[#safe]), gi(st.lo, av, 0)));
-                        hi' = si(hi, sl, max(gi(hi, sl, 0 - BI_K[#safe]), gi(st.hi, av, 0)));
-                    } else {
-                        o' = si(o, sl, 0);
-                    };
-                } else {
-                    (o', nb') = (si(o, sl, 0), si(nb, sl, 0));
                 };
             };
-            cj' = CallJoin(seen: pr.s, ok: pr.o, lo: pr.lo, hi: pr.hi, nb: pr.nb);
+            (c', ao') = (inn.cc, inn.a);
         };
-    }.cj
+    };
+    elig = for f in 0..<fc {
+        if gi(reach, f, 0) == 1
+            && !irs[f].cryptosafe
+            && gi(at, f, 0) == 0
+            && gi(ec.c, f, 0) == 1
+            && gi(ma, f, 0) == 0 then 1 else 0
+    };
+    ao2 = loop f {
+        initial .ok = ec.ao;
+        while f < fc && ok;
+        if gi(reach, f, 0) == 1 && gi(elig, f, 0) == 0 && gi(ma, f, 0) == 0 {
+            irf = irs[f];
+            ok' = loop i {
+                initial .q = true;
+                while i < irf.ops.len && q;
+                if gi(irf.ops, i, -1) == IR[#load_i64] && gi(irf.ops, gi(irf.a0, i, -1), -1) == IR[#param] {
+                    q' = false;
+                };
+            }.q;
+        };
+    }.ok;
+    (reach, elig, ao2)
 }
 
-local update_param_slots(
-    irs: [IrFunc],
-    at: [int],
-    cj: CallJoin,
-    pk: [int],
-    plo: [int],
-    phi: [int],
-    pnb: [int],
-) -> ([int], [int], [int], [int], bool) {
+local mk_fa(ok: bool) -> FldAcc {
+    s = BI_K[#safe];
+    FldAcc(seen: false, ok:, nb: if ok then 1 else 0, lo: s, hi: 0 - s)
+}
+
+local join_fa(fa: FldAcc, k: int, lo: int, hi: int, nb: int) -> FldAcc = if k == 1 {
+    fa with { seen = true, lo = min(fa.lo, lo), hi = max(fa.hi, hi) }
+} else { fa with { ok = false, nb = if nb == 0 then 0 else fa.nb } };
+
+local store_fa(dst: [int], b: int, fa: FldAcc) -> [int] {
+    g = fa.seen && fa.ok && in_safe_i62(fa.lo, fa.hi);
+    d1 = si(si(dst, b, if g then 1 else 0), b + 1, if g then fa.lo else 0);
+    si(si(d1, b + 2, if g then fa.hi else 0), b + 3, if g || fa.nb == 1 then 1 else 0)
+}
+
+local join_slot(fa: FldAcc, a: [int], b: int) -> FldAcc {
+    join_fa(fa, gi(a, b, 0), gi(a, b + 1, 0), gi(a, b + 2, 0), gi(a, b + 3, 0))
+}
+
+local fold_aw_nb(irf: IrFunc, exts: ExtPool, fc: int, st: FullRange, v: int, sk: bool, j: BiJoin) -> BiJoin {
+    op = gi(irf.ops, v, -1);
+    non_i = op == IR[#f64_to_bits]
+        || op == IR[#rodata_addr]
+        || op == IR[#sym_addr_pc32]
+        || op == IR[#sym_addr_abs64]
+        || op == IR[#call] && ext_name(exts, fc, gi(irf.a0, v, -1)) == "s1_f64_to_bits";
+    if v < 0 || non_i { j } else if gi(st.nb, v, 0) == 1 { j with { aseen = true } } else if sk { j } else {
+        j with { anb_ok = false }
+    }
+}
+
+local fold_ext_nb(
+    irf: IrFunc,
+    exts: ExtPool,
+    fc: int,
+    st: FullRange,
+    nm: Utf8String,
+    u1: int,
+    u2: int,
+    sk: bool,
+    j: BiJoin,
+) -> BiJoin = if nm == "s1_str_bytes" { j with { aseen = true } } else if str_has_prefix(nm, "s1_arr_push")
+    || str_has_prefix(nm, "s1_arr_set")
+    || str_has_prefix(nm, "s1_arr_repeat") {
+    ei = if nm == "s1_arr_push_rc" || nm == "s1_arr_repeat_rc" { 2 } else if nm == "s1_arr_set_checked_rc" {
+        4
+    } else { -1 };
+    (ek, ev) = if ei >= 0 && ei < u2 then const_of(irf, gi(irf.call_args, u1 + ei, -1)) else (false, 0);
+    vi = if str_has_prefix(nm, "s1_arr_set") { 2 } else if str_has_prefix(nm, "s1_arr_repeat") { 0 } else {
+        1
+    };
+    if ek && ev != 0 { j } else {
+        fold_aw_nb(irf, exts, fc, st, if vi < u2 then gi(irf.call_args, u1 + vi, -1) else -1, sk, j)
+    }
+} else if nm == "s1_arr_from_words" || nm == "s1_arr_from_words_rc" {
+    (ek, ev) = if nm == "s1_arr_from_words_rc" && u2 >= 3 then const_of(
+        irf,
+        gi(irf.call_args, u1 + 2, -1),
+    ) else (false, 0);
+    bv = if u2 >= 1 then gi(irf.call_args, u1, -1) else -1;
+    if ek && ev != 0 { j } else {
+        loop s {
+            initial .jj = j;
+            while s < irf.ops.len;
+            if gi(irf.ops, s, -1) == IR[#store_i64] && gi(irf.a0, s, -1) == bv {
+                jj' = fold_aw_nb(irf, exts, fc, st, gi(irf.a1, s, -1), sk, jj);
+            };
+        }.jj
+    }
+} else { j };
+
+local fold_call_args(
+    irf: IrFunc,
+    valid: bool,
+    st: FullRange,
+    u0: int,
+    u1: int,
+    u2: int,
+    j: BiJoin,
+) -> BiJoin {
+    mp = BI_K[#mp];
+    pr = loop p {
+        initial .s = j.seen;
+        initial .o = j.ok;
+        initial .lo = j.lo;
+        initial .hi = j.hi;
+        initial .nb = j.nb;
+        while p < mp;
+        sl = u0 * mp + p;
+        if p < u2 {
+            av = gi(irf.call_args, u1 + p, -1);
+            (s', nb') = (
+                si(s, sl, 1),
+                if !valid || av < 0 || gi(st.nb, av, 0) == 0 then si(nb, sl, 0) else nb,
+            );
+            if valid && av >= 0 && gi(st.known, av, 0) == 1 {
+                (lo', hi') = (
+                    si(lo, sl, min(gi(lo, sl, BI_K[#safe]), gi(st.lo, av, 0))),
+                    si(hi, sl, max(gi(hi, sl, 0 - BI_K[#safe]), gi(st.hi, av, 0))),
+                );
+            } else {
+                o' = si(o, sl, 0);
+            };
+        } else {
+            (o', nb') = (si(o, sl, 0), si(nb, sl, 0));
+        };
+    };
+    j with { seen = pr.s, ok = pr.o, lo = pr.lo, hi = pr.hi, nb = pr.nb }
+}
+
+local join_v(fa: FldAcc, st: FullRange, v: int) -> FldAcc = if v >= 0 {
+    join_fa(fa, gi(st.known, v, 0), gi(st.lo, v, 0), gi(st.hi, v, 0), gi(st.nb, v, 0))
+} else { join_fa(fa, 0, 0, 0, 0) };
+
+local fold_fn_bi(
+    irf: IrFunc,
+    f: int,
+    fc: int,
+    exts: ExtPool,
+    valid: bool,
+    st: FullRange,
+    ws: WsSeed,
+    sk: bool,
+    acc: BiJoin,
+) -> BiJoin {
+    (fa0, bad) = (mk_fa(valid && !irf.cryptosafe), mk_fa(false));
+    bad_r = RetAcc(r0: bad, r1: bad, b0: bad, b1: bad, b2: bad);
+    r = loop i {
+        initial .j = acc;
+        initial .ra = RetAcc(r0: fa0, r1: fa0, b0: fa0, b1: fa0, b2: fa0);
+        while i < irf.ops.len;
+        (op, u0, u1, u2) = (gi(irf.ops, i, -1), gi(irf.a0, i, -1), gi(irf.a1, i, 0), gi(irf.a2, i, 0));
+        if op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call] {
+            if u0 >= 0 && u0 < fc {
+                j' = fold_call_args(irf, valid, st, u0, u1, u2, j);
+                if op == IR[#tail_call] && u0 != f {
+                    bb = fc * 4 + u0 * 12;
+                    ra' = RetAcc(
+                        r0: join_slot(ra.r0, ws.r0, u0 * 4),
+                        r1: join_slot(ra.r1, ws.r1, u0 * 4),
+                        b0: join_slot(ra.b0, ws.r0, bb),
+                        b1: join_slot(ra.b1, ws.r0, bb + 4),
+                        b2: join_slot(ra.b2, ws.r0, bb + 8),
+                    );
+                };
+            } else {
+                if op == IR[#tail_call] {
+                    ra' = bad_r;
+                };
+                j' = fold_ext_nb(irf, exts, fc, st, ext_name(exts, fc, u0), u1, u2, sk, j);
+            };
+        } else if op == IR[#store_i64]
+            && gi(irf.imm, i, -1) == 0
+            && i + 1 < irf.ops.len
+            && gi(irf.ops, i + 1, -1) == IR[#call]
+            && gi(irf.imm, i + 1, 0) == IR_INT_RC_GUARD
+            && ext_name(exts, fc, gi(irf.a0, i + 1, -1)) == "s1_int_drop" {
+            j' = fold_aw_nb(irf, exts, fc, st, u1, sk, j);
+        } else if op == IR[#ret] || op == IR[#ret_word] {
+            r0a = join_v(ra.r0, st, u0);
+            if op == IR[#ret_word] {
+                ra' = RetAcc(r0: r0a, r1: join_v(ra.r1, st, u1), b0: bad, b1: bad, b2: bad);
+            } else {
+                (k0, l0, h0, n0) = eval_ret_box_field(irf, exts, fc, ws, st, u0, 0);
+                (k1, l1, h1, n1) = eval_ret_box_field(irf, exts, fc, ws, st, u0, 8);
+                (k2, l2, h2, n2) = eval_ret_box_field(irf, exts, fc, ws, st, u0, 16);
+                ra' = ra with {
+                    r0 = r0a,
+                    b0 = join_fa(ra.b0, k0, l0, h0, n0),
+                    b1 = join_fa(ra.b1, k1, l1, h1, n1),
+                    b2 = join_fa(ra.b2, k2, l2, h2, n2),
+                };
+            };
+        } else if op == IR[#tail_call_indirect] {
+            ra' = bad_r;
+        };
+    };
+    bb = fc * 4 + f * 12;
+    r0a = store_fa(store_fa(r.j.r0, f * 4, r.ra.r0), bb, r.ra.b0);
+    r0b = store_fa(store_fa(r0a, bb + 4, r.ra.b1), bb + 8, r.ra.b2);
+    r.j with { r0 = r0b, r1 = store_fa(r.j.r1, f * 4, r.ra.r1) }
+}
+
+local upd_params(elig: [int], cj: BiJoin, pk: [int], plo: [int], phi: [int], pnb: [int]) -> (
+    [int],
+    [int],
+    [int],
+    [int],
+    bool,
+) {
     (mp, slots) = (BI_K[#mp], pk.len);
     z_s = fill_ints(slots, 0);
-    upd = loop sl {
+    u = loop sl {
         initial .nk = z_s;
         initial .nl = z_s;
         initial .nh = z_s;
         initial .nnb = z_s;
         initial .did = false;
         while sl < slots;
-        f = sl div mp;
-        el = f > 0 && gi(at, f, 0) == 0 && !irs[f].cryptosafe && gi(cj.seen, sl, 0) == 1;
-        (lv, hv) = (gi(cj.lo, sl, 0), gi(cj.hi, sl, 0));
+        (f, lv, hv) = (sl div mp, gi(cj.lo, sl, 0), gi(cj.hi, sl, 0));
+        el = gi(elig, f, 0) == 1 && gi(cj.seen, sl, 0) == 1;
         gd = el && gi(cj.ok, sl, 0) == 1 && in_safe_i62(lv, hv);
         nb1 = if gd || el && gi(cj.nb, sl, 0) == 1 then 1 else 0;
         (k1, l1, h1) = if gd then (1, lv, hv) else (0, 0, 0);
@@ -126,16 +336,82 @@ local update_param_slots(
             did' = true;
         };
     };
-    (upd.nk, upd.nl, upd.nh, upd.nnb, upd.did)
+    (u.nk, u.nl, u.nh, u.nnb, u.did)
 }
 
-local strip_workspace_fns(irs: [IrFunc], exts: ExtPool, pk: [int], plo: [int], phi: [int], pnb: [int]) -> (
-    [IrFunc],
-    int,
-    int,
-    int,
+local run_box_anb_kleene(irs: [IrFunc], exts: ExtPool, reach: [int], elig: [int], try_anb: bool) -> (
+    [int],
+    [int],
+    [int],
+    [int],
+    WsSeed,
+    bool,
     int,
 ) {
+    (fc, mp) = (irs.len, BI_K[#mp]);
+    (slots, z_s, z_r0, z_r1) = (fc * mp, fill_ints(fc * mp, 0), fill_ints(fc * 16, 0), fill_ints(fc * 4, 0));
+    fix = loop it {
+        initial .pk = z_s;
+        initial .plo = z_s;
+        initial .phi = z_s;
+        initial .pnb = z_s;
+        initial .ws = WsSeed(r0: z_r0, r1: z_r1, ak: if try_anb then 2 else 0, alo: 0, ahi: 0);
+        initial .ver = false;
+        initial .done = false;
+        initial .a_ok = false;
+        initial .iters = 0;
+        while it < 8 && !done;
+        cj0 = BiJoin(
+            seen: z_s,
+            ok: fill_ints(slots, 1),
+            lo: fill_ints(slots, BI_K[#safe]),
+            hi: fill_ints(slots, 0 - BI_K[#safe]),
+            nb: fill_ints(slots, 1),
+            r0: z_r0,
+            r1: z_r1,
+            aseen: false,
+            anb_ok: try_anb,
+        );
+        cj = loop f {
+            initial .acc = cj0;
+            while f < fc;
+            if gi(reach, f, 0) == 1 {
+                b = f * mp;
+                ps = RangeState(
+                    known: pk.slice(b, b + mp),
+                    lo: plo.slice(b, b + mp),
+                    hi: phi.slice(b, b + mp),
+                );
+                (v, st, _) = analyze_int_ranges_ext(irs[f], exts, fc, ps, pnb.slice(b, b + mp), ws);
+                acc' = fold_fn_bi(irs[f], f, fc, exts, v, st, ws, try_anb && !ver, acc);
+            };
+        }.acc;
+        (nk, nl, nh, nnb, did) = upd_params(elig, cj, pk, plo, phi, pnb);
+        rchg = did || cj.r0 != ws.r0 || cj.r1 != ws.r1;
+        ak1 = if try_anb && cj.aseen && cj.anb_ok then 2 else 0;
+        ws1 = WsSeed(r0: cj.r0, r1: cj.r1, ak: ak1, alo: 0, ahi: 0);
+        iters' = it + 1;
+        if ver {
+            (a_ok', done') = (ak1 == 2 && ws.ak == 2 && !rchg, true);
+        } else if !rchg && ak1 == ws.ak {
+            (pk', plo', phi', pnb', ws') = (nk, nl, nh, nnb, ws1);
+            (ver', done') = if try_anb && ak1 == 2 then (true, false) else (false, true);
+        } else {
+            (pk', plo', phi', pnb', ws', ver') = (nk, nl, nh, nnb, ws1, try_anb && it == 6 && ak1 == 2);
+        };
+    };
+    (fix.pk, fix.plo, fix.phi, fix.pnb, fix.ws, fix.a_ok, fix.iters)
+}
+
+local strip_ws_fns(
+    irs: [IrFunc],
+    exts: ExtPool,
+    pk: [int],
+    plo: [int],
+    phi: [int],
+    pnb: [int],
+    ws: WsSeed,
+) -> ([IrFunc], int, int, int, int) {
     (fc, mp) = (irs.len, BI_K[#mp]);
     p1 = loop f {
         initial .out: [IrFunc] = [];
@@ -145,12 +421,10 @@ local strip_workspace_fns(irs: [IrFunc], exts: ExtPool, pk: [int], plo: [int], p
         initial .rc = 0;
         while f < fc;
         irf = irs[f];
-        if irf.cryptosafe {
-            (out', sk') = (out.push(irf), sk + 1);
-        } else {
+        if !irf.cryptosafe {
             b = f * mp;
             ps = RangeState(known: pk.slice(b, b + mp), lo: plo.slice(b, b + mp), hi: phi.slice(b, b + mp));
-            (ok, fr, _) = analyze_int_ranges_ext(irf, exts, fc, ps, pnb.slice(b, b + mp), ws_seed_empty());
+            (ok, fr, _) = analyze_int_ranges_ext(irf, exts, fc, ps, pnb.slice(b, b + mp), ws);
             if !ok {
                 out' = out.push(irf);
             } else {
@@ -158,12 +432,16 @@ local strip_workspace_fns(irs: [IrFunc], exts: ExtPool, pk: [int], plo: [int], p
                 cand = if ds == 0 && dr == 0 { irf } else if dr > 0 {
                     compact_ir_func(irf, nimm, dead)
                 } else { irf with { imm = nimm } };
-                if (ds > 0 || dr > 0) && ir_validate(cand) is [int] {
-                    (out', an', st', rc') = (out.push(cand), an + 1, st + ds, rc + dr);
-                } else {
-                    (out', an') = (out.push(irf), an + 1);
-                };
+                use_c = (ds > 0 || dr > 0) && ir_validate(cand) is [int];
+                (out', an', st', rc') = (
+                    out.push(if use_c then cand else irf),
+                    an + 1,
+                    st + (if use_c then ds else 0),
+                    rc + (if use_c then dr else 0),
+                );
             };
+        } else {
+            (out', sk') = (out.push(irf), sk + 1);
         };
     };
     (p1.out, p1.an, p1.sk, p1.st, p1.rc)
@@ -171,67 +449,42 @@ local strip_workspace_fns(irs: [IrFunc], exts: ExtPool, pk: [int], plo: [int], p
 
 /// Runs whole-program interprocedural BigInt elimination across all `IrFunc`s in [irs].
 optimize_bigint_elim_workspace(irs: [IrFunc], exts: ExtPool) -> ([IrFunc], BigintElimStats) {
-    (fc, mp) = (irs.len, BI_K[#mp]);
+    fc = irs.len;
     if fc == 0 {
         return (irs, bigint_elim_stats_zero());
     };
-    at = collect_addr_taken(irs);
-    slots = fc * mp;
-    z_s = fill_ints(slots, 0);
-    fix = loop it {
-        initial .pk = z_s;
-        initial .plo = z_s;
-        initial .phi = z_s;
-        initial .pnb = z_s;
-        initial .chg = true;
-        initial .iters = 0;
-        while it < 6 && chg;
-        cj0 = CallJoin(
-            seen: z_s,
-            ok: fill_ints(slots, 1),
-            lo: fill_ints(slots, BI_K[#safe]),
-            hi: fill_ints(slots, 0 - BI_K[#safe]),
-            nb: fill_ints(slots, 1),
-        );
-        cj = loop f {
-            initial .acc = cj0;
-            while f < fc;
-            b = f * mp;
-            ps = RangeState(known: pk.slice(b, b + mp), lo: plo.slice(b, b + mp), hi: phi.slice(b, b + mp));
-            (v, st, _) = analyze_int_ranges_ext(irs[f], exts, fc, ps, pnb.slice(b, b + mp), ws_seed_empty());
-            acc' = join_fn_call_args(irs[f], fc, v, st, acc);
-        }.acc;
-        (nk, nl, nh, nnb, did) = update_param_slots(irs, at, cj, pk, plo, phi, pnb);
-        (pk', plo', phi', pnb', chg', iters') = (nk, nl, nh, nnb, did, it + 1);
+    (irs1, st0) = optimize_int_checks_workspace(irs, exts);
+    (reach, elig, aok) = collect_reach_elig(irs1, exts);
+    (pk0, plo0, phi0, pnb0, ws0, ok2, it0) = run_box_anb_kleene(irs1, exts, reach, elig, aok);
+    (pk, plo, phi, pnb, ws, iters) = if !aok || ok2 { (pk0, plo0, phi0, pnb0, ws0, it0) } else {
+        (pk1, plo1, phi1, pnb1, ws1, _, it1) = run_box_anb_kleene(irs1, exts, reach, elig, false);
+        (pk1, plo1, phi1, pnb1, ws1, it0 + it1)
     };
     proved = loop sl {
         initial .c = 0;
-        while sl < slots;
-        c' = c + gi(fix.pk, sl, 0);
+        while sl < pk.len;
+        c' = c + gi(pk, sl, 0);
     }.c;
-    (out1, an, sk, st1, rc1) = strip_workspace_fns(irs, exts, fix.pk, fix.plo, fix.phi, fix.pnb);
-    ws_free = workspace_is_bigint_free(out1, exts, []);
-    (out2, st2, rc2) = if ws_free {
+    (out1, an, sk, st1, rc1) = strip_ws_fns(irs1, exts, pk, plo, phi, pnb, ws);
+    g2 = loop i {
+        initial .out: [IrFunc] = [];
+        initial .st = st0.checks_stripped + st1;
+        initial .rc = st0.rc_calls_removed + rc1;
+        while i < fc;
+        (f1, ds, dr) = optimize_branch_guards_fn(out1[i], exts, fc);
+        (out', st', rc') = (out.push(f1), st + ds, rc + dr);
+    };
+    ws_free = workspace_is_bigint_free(g2.out, exts, reach);
+    (out2, st2, rc2) = if !ws_free { (g2.out, g2.st, g2.rc) } else {
         r = loop f {
             initial .out: [IrFunc] = [];
-            initial .st = st1;
-            initial .rc = rc1;
-            while f < out1.len;
-            (f2, ds, dr) = strip_ws_bigint_free_fn(out1[f], exts, fc);
+            initial .st = g2.st;
+            initial .rc = g2.rc;
+            while f < fc;
+            (f2, ds, dr) = strip_ws_bigint_free_fn(g2.out[f], exts, fc);
             (out', st', rc') = (out.push(f2), st + ds, rc + dr);
         };
         (r.out, r.st, r.rc)
-    } else { (out1, st1, rc1) };
-    (
-        out2,
-        BigintElimStats(
-            fns_analyzed: an,
-            fns_skipped_cryptosafe: sk,
-            fixed_point_iters: fix.iters,
-            params_proved: proved,
-            checks_stripped: st2,
-            rc_calls_removed: rc2,
-            ws_bigint_free: ws_free,
-        ),
-    )
+    };
+    (out2, mk_bs(an, sk, iters, proved, st2, rc2, ws_free))
 }

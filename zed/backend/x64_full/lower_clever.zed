@@ -1,15 +1,36 @@
-//! CFG-level §10.5 analysis and wiring helpers for `zed/backend/x64_full/lower.zed` (`PortCaps = []`).
-//!
-//! Combines early-return shrink-wrapping, 1-arm & 2-target (`x == y` and `x != y`) CFG if-conversion
-//! (delegated to `if_convert.zed`), and straight-line exact-width store-to-load forwarding into a single
-//! `O(B + N)` plan.
+//! CFG-level §10.5 analysis, rotate/BMI/bit-test + base+disp aux planning, and straight-line BigInt guard
+//! deduplication for `zed/backend/x64_full/lower.zed` (`PortCaps = []`).
 
-import bytes_util.{append_ints, fill_ints, gi, si};
-import clever_opt.{OPT_K, x64_analyze_store_to_load};
+PortCaps = [];
+
+import bytes_util.{EXT_OP, append_ints, fill_ints, gi, si};
+import clever_opt.{BIT_IDIOM, OPT_K, X64BitIdiom, x64_analyze_store_to_load, x64_match_bit_idiom};
 import if_convert.{X64IfConvSite, x64_count_val_uses, x64_detect_if_conv_at, x64_lower_if_conv_site};
-import inst.{OP, REG, inst_mem, mk_inst};
+import inst.{OP, REG, inst_mem, inst_rr, mk_inst};
 import ir.{IR, IrFunc, RegAllocPlan};
-import lower_ops.{LOWER_OPT_FLAG, lower_dyn_urem_pow2_op, lower_int_op, lower_signed_bounds_guard_8_op};
+import liveness.{cold_save_fits};
+import lower_abi.{find_bi_segs, is_bi_chk_body, is_bi_ovf_op, is_bi_rc_guard};
+import lower_bigint.{BI_RELOC, lower_checked_alu_no_bi, lower_checked_cmp_no_bi};
+import lower_clever_helpers.{
+    BiAnaCtx,
+    BiSegRunSt,
+    X64OptAuxPlan,
+    bi_val_avail_at,
+    x64_build_bi_ng_uses,
+    x64_mark3,
+    x64_match_mem_fold,
+    x64_plan_idiom_elide,
+};
+import lower_ops.{
+    LOWER_OPT_FLAG,
+    emit_rotl32_fast,
+    emit_u32_mask_shifts,
+    lower_dyn_urem_pow2_op,
+    lower_int_op,
+    lower_signed_bounds_guard_8_op,
+};
+import lower_ops_direct.{alloc_reg, gpr_or_remat, load_or_remat_gpr};
+import opt_shrinkwrap_cmov.{X64ShrinkCmovPlan};
 import par_copy.{emit1, load_gpr, store_gpr};
 import shrink_wrap.{
     X64EarlyReturnPlan,
@@ -18,12 +39,14 @@ import shrink_wrap.{
     x64_empty_early_return_plan,
 };
 import superopt_peephole_core.{X64SuperoptAna, try_lower_x64_superopt_core};
+import x64_abi_consts.{ABI};
+import x64_cold_stubs.{LowerSt, add_opt_fixups, fast_emit_bi_active_guard};
 import x64_enc_consts.{WIDTH};
+import x64_fast_lower.{fast_emit_cmp_flags, fast_emit_jcc_pair};
 
-/// Sentinel and skip-mask constants for CFG if-conversion table lookups.
-local CFG_K = { #none -> -1, #skip_mark -> 1 };
+local CFG_K = { #none -> -1, #skip_mark -> 1, #pc32 -> 2 };
 
-/// Precomputed `O(B + N)` §10.5 optimization plan consumed by `lower.zed`.
+/// Precomputed `O(B + N)` §10.5 optimization plan.
 struct X64CleverPlan {
     early_has: bool,
     early_plan: X64EarlyReturnPlan,
@@ -36,36 +59,24 @@ struct X64CleverPlan {
 
 /// Computes the unified `O(B + N)` §10.5 optimization plan for [fn].
 x64_analyze_clever_plan(fn: IrFunc, vblk: [int], enable_opt: bool) -> X64CleverPlan {
-    nb = fn.num_blocks;
+    (n, nb, sm) = (fn.ops.len, fn.num_blocks, CFG_K[#skip_mark]);
     if !enable_opt {
         X64CleverPlan(
             early_has: false,
             early_plan: x64_empty_early_return_plan(),
-            skip_inst: fill_ints(fn.ops.len, 0),
-            stl_fwd: fill_ints(fn.ops.len, OPT_K[#no_fwd]),
+            skip_inst: fill_ints(n, 0),
+            stl_fwd: fill_ints(n, OPT_K[#no_fwd]),
             skip_blk: fill_ints(nb, 0),
             if_conv_idx: fill_ints(nb, CFG_K[#none]),
             if_sites: [],
         )
     } else {
-        preds = x64_count_block_preds(fn);
-        uses = x64_count_val_uses(fn);
-        sm = CFG_K[#skip_mark];
+        (preds, uses) = (x64_count_block_preds(fn), x64_count_val_uses(fn));
         (eh, ep, si0, sk0) = match x64_detect_early_return_prefix(fn) {
-            #noShrinkWrap -> (
-                false,
-                x64_empty_early_return_plan(),
-                fill_ints(fn.ops.len, 0),
-                fill_ints(nb, 0),
-            ),
-            p -> (
-                true,
-                p,
-                si(fill_ints(fn.ops.len, 0), p.cmp_vreg, sm),
-                si(fill_ints(nb, 0), p.base_blk, sm),
-            ),
+            #noShrinkWrap -> (false, x64_empty_early_return_plan(), fill_ints(n, 0), fill_ints(nb, 0)),
+            p -> (true, p, si(fill_ints(n, 0), p.cmp_vreg, sm), si(fill_ints(nb, 0), p.base_blk, sm)),
         };
-        scan = loop b {
+        sc = loop b {
             initial .sk = sk0;
             initial .ski = si0;
             initial .ic = fill_ints(nb, CFG_K[#none]);
@@ -85,11 +96,11 @@ x64_analyze_clever_plan(fn: IrFunc, vblk: [int], enable_opt: bool) -> X64CleverP
         X64CleverPlan(
             early_has: eh,
             early_plan: ep,
-            skip_inst: scan.ski,
+            skip_inst: sc.ski,
             stl_fwd: x64_analyze_store_to_load(fn, vblk),
-            skip_blk: scan.sk,
-            if_conv_idx: scan.ic,
-            if_sites: scan.sites,
+            skip_blk: sc.sk,
+            if_conv_idx: sc.ic,
+            if_sites: sc.sites,
         )
     }
 }
@@ -116,19 +127,19 @@ x64_emit_if_conv_term(buf: [int], fn: IrFunc, ra: RegAllocPlan, cplan: X64Clever
     sidx = gi(cplan.if_conv_idx, cur_blk, CFG_K[#none]);
     if sidx < 0 || sidx >= cplan.if_sites.len { #notConvertible } else {
         site = cplan.if_sites[sidx];
-        join = site.join_blk;
         match x64_lower_if_conv_site(buf, fn, ra, site) {
             #notConvertible -> #notConvertible,
-            b1 -> if join == x64_next_emitted_blk(cplan.skip_blk, cur_blk) { (b1, false, 0, join) } else {
+            b1 -> if site.join_blk == x64_next_emitted_blk(cplan.skip_blk, cur_blk) {
+                (b1, false, 0, site.join_blk)
+            } else {
                 b2 = emit1(b1, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
-                (b2, true, b2.len - WIDTH[#imm32_bytes], join)
+                (b2, true, b2.len - WIDTH[#imm32_bytes], site.join_blk)
             },
         }
     }
 }
 
-/// Lowers `IR_LOAD_I64`, applying exact-width store-to-load forwarding or optional single-compare bounds
-/// guard.
+/// Lowers `IR_LOAD_I64` with exact-width store-to-load forwarding or optional single-compare bounds guard.
 x64_lower_load_i64(
     buf: [int],
     fn: IrFunc,
@@ -145,12 +156,16 @@ x64_lower_load_i64(
         b0 = if !fn.cryptosafe && u2 == LOWER_OPT_FLAG[#bounds_guard_8] {
             lower_signed_bounds_guard_8_op(buf, ra, u0, u1)
         } else { buf };
-        b1 = emit1(load_gpr(b0, ra, u0, REG[#r10]), inst_mem(OP[#load_mem], REG[#rax], REG[#r10], im));
-        store_gpr(b1, ra, i, REG[#rax])
+        store_gpr(
+            emit1(load_gpr(b0, ra, u0, REG[#r10]), inst_mem(OP[#load_mem], REG[#rax], REG[#r10], im)),
+            ra,
+            i,
+            REG[#rax],
+        )
     }
 }
 
-/// Dispatches one integer ALU op through §10.5 dynamic power-of-2 `urem`, Z3-proved `superopt`, or fallback.
+/// Dispatches one integer ALU op through §10.5 dynamic power-of-2 `urem`, `superopt`, or `lower_int_op`.
 x64_lower_int_opt(
     buf: [int],
     fn: IrFunc,
@@ -162,13 +177,242 @@ x64_lower_int_opt(
     u0: int,
     u1: int,
     u2: int,
-) -> [int] {
-    if enable_opt && !fn.cryptosafe && op == IR[#mod] && gi(fn.imm, i, 0) == LOWER_OPT_FLAG[#urem_dyn_pow2] {
-        lower_dyn_urem_pow2_op(buf, ra, i, u0, u1)
-    } else if !enable_opt { lower_int_op(buf, ra, i, op, u0, u1, u2) } else {
-        match try_lower_x64_superopt_core([], fn, ra, ana, i, op, u0, u1, u2) {
-            #noMatch -> lower_int_op(buf, ra, i, op, u0, u1, u2),
-            opt_buf -> append_ints(buf, opt_buf),
-        }
+) -> [int] = if enable_opt
+    && !fn.cryptosafe
+    && op == IR[#mod]
+    && gi(fn.imm, i, 0) == LOWER_OPT_FLAG[#urem_dyn_pow2] {
+    lower_dyn_urem_pow2_op(buf, ra, i, u0, u1)
+} else if !enable_opt { lower_int_op(buf, ra, i, op, u0, u1, u2) } else {
+    match try_lower_x64_superopt_core([], fn, ra, ana, i, op, u0, u1, u2) {
+        #noMatch -> lower_int_op(buf, ra, i, op, u0, u1, u2),
+        opt_buf -> append_ints(buf, opt_buf),
     }
+};
+
+// --- Straight-Line BigInt Segment Deduplication, Rotate/BMI Idioms, & Base+Disp Folding ---
+
+/// Emits `test sx, sy` flags for a `#bit_test` [X64BitIdiom], returning `(buf, cc)`.
+x64_emit_bit_test_flags(buf: [int], ra: RegAllocPlan, cok: [int], cval: [int], id: X64BitIdiom) -> (
+    [int],
+    int,
+) {
+    (b0, sx) = gpr_or_remat(buf, ra, cok, cval, id.x, REG[#r10]);
+    (b1, sy) = if id.y == id.x then (b0, sx) else gpr_or_remat(b0, ra, cok, cval, id.y, REG[#r11]);
+    (emit1(b1, inst_rr(OP[#test_rr], sx, sy)), id.rot_k)
+}
+
+/// Emits direct-register code for a validated [X64BitIdiom] into vreg [i].
+x64_emit_bit_idiom(
+    buf: [int],
+    fn: IrFunc,
+    ra: RegAllocPlan,
+    cok: [int],
+    cval: [int],
+    i: int,
+    id: X64BitIdiom,
+) -> [int] {
+    (rd, k) = (alloc_reg(ra, i), id.kind);
+    d = if rd >= 0 then rd else REG[#rax];
+    b_res = if k == BIT_IDIOM[#rot32_in] || k == BIT_IDIOM[#rot32_out] {
+        (b0, sx) = gpr_or_remat(buf, ra, cok, cval, id.x, REG[#r11]);
+        match emit_rotl32_fast(
+            b0,
+            fn.host_features,
+            d,
+            sx,
+            id.rot_k,
+            id.is_sar,
+            id.x_u32,
+            k == BIT_IDIOM[#rot32_out],
+        ) {
+            #invalidReg -> b0,
+            b1 -> b1,
+        }
+    } else if k == BIT_IDIOM[#bit_test] {
+        (b1, cc) = x64_emit_bit_test_flags(buf, ra, cok, cval, id);
+        emit1(emit1(b1, mk_inst(OP[#setcc], d, 0, 0, 0, cc, 0, 0)), inst_rr(OP[#movzx_r64_r8], d, d))
+    } else if k == BIT_IDIOM[#u32_mask] {
+        emit_u32_mask_shifts(load_or_remat_gpr(buf, ra, cok, cval, id.x, d), d)
+    } else {
+        (b0, sx) = gpr_or_remat(buf, ra, cok, cval, id.x, REG[#r10]);
+        if k == BIT_IDIOM[#ror64] {
+            emit1(b0, mk_inst(EXT_OP[#bmi_rorx], d, sx, 0, 0, 0, 0, id.rot_k))
+        } else if k == BIT_IDIOM[#andn] {
+            (b1, sy) = gpr_or_remat(b0, ra, cok, cval, id.y, REG[#r11]);
+            emit1(b1, mk_inst(EXT_OP[#bmi_andn], d, sx, sy, 0, 0, 0, 0))
+        } else if k == BIT_IDIOM[#tzcnt] { emit1(b0, inst_rr(OP[#tzcnt], d, sx)) } else {
+            mop = if k == BIT_IDIOM[#blsr] then EXT_OP[#bmi_blsr] else if k
+                == BIT_IDIOM[#blsi] then EXT_OP[#bmi_blsi] else EXT_OP[#bmi_blsmsk];
+            emit1(b0, inst_rr(mop, d, sx))
+        }
+    };
+    if rd >= 0 then b_res else store_gpr(b_res, ra, i, REG[#rax])
+}
+
+/// Computes the auxiliary rotate/BMI/bit-test, base+disp folding, and BigInt-segment plan for [fn].
+x64_analyze_opt_aux(
+    fn: IrFunc,
+    vblk: [int],
+    ra: RegAllocPlan,
+    ana: X64SuperoptAna,
+    cp: X64ShrinkCmovPlan,
+    frameless: bool,
+    enable_opt: bool,
+) -> X64OptAuxPlan {
+    n = fn.ops.len;
+    if !enable_opt || fn.cryptosafe {
+        X64OptAuxPlan(
+            active: false,
+            hot_skip: fill_ints(n, 0),
+            idiom_idx: fill_ints(n, -1),
+            idioms: [],
+            mem_base: fill_ints(n, -1),
+            mem_disp: fill_ints(n, 0),
+            seg_of: fill_ints(n, -1),
+            segs: [],
+        )
+    } else {
+        (sof, segs) = if !frameless && cold_save_fits(fn, ra) then find_bi_segs(fn, cp) else (
+            fill_ints(n, -1),
+            [],
+        );
+        ng0 = x64_build_bi_ng_uses(fn, cp, sof);
+        ovf0 = for i in 0..<n { if gi(sof, i, -1) >= 0 && is_bi_ovf_op(fn, ana, cp, i) then 1 else 0 };
+        sc = loop i {
+            initial .hsk = fill_ints(n, 0);
+            initial .ovf = ovf0;
+            initial .iidx = fill_ints(n, -1);
+            initial .ids: [X64BitIdiom] = [];
+            initial .mbase = fill_ints(n, -1);
+            initial .mdisp = fill_ints(n, 0);
+            while i < n;
+            b = gi(vblk, i, 0);
+            (fc, ti) = (gi(cp.fused_cmp, b, -1), gi(fn.block_start, b, 0) + gi(fn.block_len, b, 0) - 1);
+            is_fc = i == fc;
+            if gi(cp.skip_blk, b, 0) == 0 && (gi(cp.skip_inst, i, 0) == 0 || is_fc) {
+                cx = BiAnaCtx(fn:, ra:, ana:, cp:, ng: ng0, ovf:, sof:, segs:);
+                sid = gi(sof, if is_fc then ti else i, -1);
+                id = x64_match_bit_idiom(fn, ra, ana.const_ok, ana.const_val, i, sid >= 0);
+                if id.kind != BIT_IDIOM[#none] && (!is_fc || id.kind == BIT_IDIOM[#bit_test]) {
+                    (ea, eb, ec) = x64_plan_idiom_elide(cx, hsk, i, sid, id);
+                    up = if is_fc then ti else i;
+                    if bi_val_avail_at(cx, hsk, id.x, up, ea, eb, ec)
+                        && (id.y < 0 || bi_val_avail_at(cx, hsk, id.y, up, ea, eb, ec)) {
+                        iidx' = si(iidx, i, ids.len);
+                        ids*.push(id);
+                        (hsk', ovf') = (x64_mark3(hsk, ea, eb, ec, 1), x64_mark3(ovf, ea, eb, ec, 0));
+                    };
+                } else if !is_fc {
+                    (bv, nd, el) = x64_match_mem_fold(cx, hsk, i, b, sid);
+                    if bv >= 0 {
+                        (mbase', mdisp') = (si(mbase, i, bv), si(mdisp, i, nd));
+                        if el >= 0 {
+                            hsk' = si(hsk, el, 1);
+                        };
+                    };
+                };
+            };
+        };
+        X64OptAuxPlan(
+            active: true,
+            hot_skip: sc.hsk,
+            idiom_idx: sc.iidx,
+            idioms: sc.ids,
+            mem_base: sc.mbase,
+            mem_disp: sc.mdisp,
+            seg_of: sof,
+            segs:,
+        )
+    }
+}
+
+local push_seg_fix(st: LowerSt, run: BiSegRunSt, off: int, sid: int, inst: int) -> (
+    LowerSt,
+    BiSegRunSt,
+) = if off < 0 { (st, run) } else {
+    (
+        st.add_fixup(off, 0),
+        run with {
+            fix_idx = run.fix_idx.push(st.fix_offs.len),
+            fix_seg = run.fix_seg.push(sid),
+            fix_inst = run.fix_inst.push(inst),
+        },
+    )
+};
+
+/// Emits one deduplicated `g_s1_bigint_active` entry guard before segment [sid] starts at [seg_s].
+x64_emit_seg_entry(buf: [int], st: LowerSt, run: BiSegRunSt, sid: int, seg_s: int) -> (
+    [int],
+    LowerSt,
+    BiSegRunSt,
+) {
+    (b1, r_off, j_bi) = fast_emit_bi_active_guard(buf);
+    (st1, r1) = push_seg_fix(
+        st.add_reloc(r_off, CFG_K[#pc32], BI_RELOC[#sym_active], ABI[#reloc_pc32_addend]),
+        run,
+        j_bi,
+        sid,
+        seg_s,
+    );
+    (b1, st1, r1)
+}
+
+/// Lowers one hot-path BigInt-guarded op inside segment [sid] (zero `g_s1_bigint_active` checks).
+x64_lower_seg_guard_hot(
+    buf: [int],
+    st: LowerSt,
+    run: BiSegRunSt,
+    fn: IrFunc,
+    ra: RegAllocPlan,
+    ana: X64SuperoptAna,
+    cp: X64ShrinkCmovPlan,
+    aux: X64OptAuxPlan,
+    sid: int,
+    i: int,
+    nxt: int,
+) -> ([int], LowerSt, BiSegRunSt, bool) {
+    (seg, op) = (aux.segs[sid], gi(fn.ops, i, -1));
+    if is_bi_rc_guard(fn, cp, i) { (buf, st, run, true) } else if i == seg.seg_e && seg.ends_br {
+        (cv, ii) = (seg.br_cmp, gi(aux.idiom_idx, seg.br_cmp, -1));
+        (b_c, ecc) = if ii >= 0 && aux.idioms[ii].kind == BIT_IDIOM[#bit_test] {
+            x64_emit_bit_test_flags(buf, ra, ana.const_ok, ana.const_val, aux.idioms[ii])
+        } else { fast_emit_cmp_flags(buf, ra, ana, gi(fn.a0, cv, 0), gi(fn.a1, cv, 0), gi(fn.a2, cv, 0)) };
+        (b_j, fa, ta, fb, tb) = fast_emit_jcc_pair(b_c, ecc, gi(fn.a1, i, 0), gi(fn.a2, i, 0), nxt);
+        (b_j, add_opt_fixups(st, fa, ta, fb, tb), run, true)
+    } else if is_bi_chk_body(fn, cp, i) {
+        ii = gi(aux.idiom_idx, i, -1);
+        if ii >= 0 {
+            (x64_emit_bit_idiom(buf, fn, ra, ana.const_ok, ana.const_val, i, aux.idioms[ii]), st, run, true)
+        } else if op == IR[#cmp] {
+            (
+                lower_checked_cmp_no_bi(
+                    buf,
+                    ra,
+                    ana.const_ok,
+                    ana.const_val,
+                    i,
+                    gi(fn.a0, i, 0),
+                    gi(fn.a1, i, 0),
+                    gi(fn.a2, i, 0),
+                ),
+                st,
+                run,
+                true,
+            )
+        } else {
+            (b1, fa, fb, _, _) = lower_checked_alu_no_bi(
+                buf,
+                ra,
+                ana.const_ok,
+                ana.const_val,
+                i,
+                op,
+                gi(fn.a0, i, 0),
+                gi(fn.a1, i, 0),
+            );
+            (st1, r1) = push_seg_fix(st, run, fa, sid, i);
+            (st2, r2) = push_seg_fix(st1, r1, fb, sid, i);
+            (b1, st2, r2, true)
+        }
+    } else { (buf, st, run, false) }
 }

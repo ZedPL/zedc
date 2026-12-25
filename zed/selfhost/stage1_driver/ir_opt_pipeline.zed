@@ -1,20 +1,25 @@
 //! Wave O4–O7 unified fail-closed Low-ZIR optimization pipeline for `zed/selfhost/stage1_driver/`.
 //!
 //! Pure module (`PortCaps = []`). Chains interprocedural RC borrow analysis, closure/indirect-call
-//! devirtualization, 3-round inlining + local scalar folding, CFG simplification, Wegman-Zadeck SCCP,
-//! dominator correlated-branch elimination, phi-web simplification, multi-field `with` fusion, Beyond-Perceus
-//! escape-SROA, dead-owner linear field stealing, RC dup/drop coalescing, whole-program interprocedural
-//! BigInt elimination + seeded integer range/IV stripping, loop-carried flat-array uniqueness hoisting,
-//! array/string/bytes LICM + BCE, `f64` memory fusion, integer/FP/scalar LICM, DSE + accumulator store
-//! sinking, dominator GVN + CSE/RLE, IV strength reduction, 4x counted-loop unrolling, self-TCO, cold-block
-//! fallback call marking, and static hot/cold reducible-RPO block layout. Every pass skips `@cryptosafe`
-//! functions verbatim and fails closed via `ir_validate`.
+//! devirtualization, non-recursive tail-wrapper normalization, 3-round small inlining + PGO/hot-loop/
+//! const-arg/RC-bonus inlining, CFG/SCCP/correlated-branch/phi simplification, multi-field `with` fusion,
+//! Beyond-Perceus escape-SROA + zero-leak temporary box/pair lifetime elimination + zero-RC borrowed
+//! array/bytes/str slice rewriting, dead-owner linear field stealing, RC dup/drop coalescing, whole-program
+//! interprocedural BigInt elimination + seeded integer range/IV stripping, loop-carried flat-array uniqueness
+//! hoisting, array/string/bytes LICM + BCE, `f64` memory fusion, integer/FP/scalar LICM, DSE + accumulator
+//! store sinking, dominator GVN + CSE/RLE, IV strength reduction, 4x counted-loop unrolling, self-TCO,
+//! post-unroll cleanup + GVN, cold-block fallback call marking, and static hot/cold reducible-RPO block
+//! layout. Every pass skips `@cryptosafe` functions verbatim and fails closed via `ir_validate`.
 
 PortCaps = [];
 
-import ir.{IrFunc};
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_build_block_map, ir_validate};
 import stage1_driver.ir_opt_arr_uniq.{optimize_arr_uniq_workspace};
 import stage1_driver.ir_opt_bigint_elim.{optimize_bigint_elim_workspace};
+import stage1_driver.ir_opt_borrow_slice.{optimize_borrow_slice_workspace};
+import stage1_driver.ir_opt_bump_arena.{optimize_temp_box_elim_workspace};
 import stage1_driver.ir_opt_cfg_simplify.{optimize_cfg_simplify_workspace};
 import stage1_driver.ir_opt_cold_calls.{optimize_cold_calls_workspace};
 import stage1_driver.ir_opt_cold_layout.{optimize_cold_layout_workspace};
@@ -33,43 +38,354 @@ import stage1_driver.ir_opt_licm_arr.{optimize_arr_licm_workspace};
 import stage1_driver.ir_opt_licm_scalar.{optimize_licm_scalar_workspace};
 import stage1_driver.ir_opt_loop_tco.{optimize_loop_tco_workspace};
 import stage1_driver.ir_opt_loop_unroll.{optimize_loop_unroll4_workspace};
+import stage1_driver.ir_opt_pgo_inline.{
+    InlineBudgetConfig,
+    InlinePlanEntry,
+    plan_workspace_inlines_with_exts,
+};
 import stage1_driver.ir_opt_phi_simplify.{optimize_phi_simplify_workspace};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like, ir_push_mapped_slice, ir_remap_inst};
 import stage1_driver.ir_opt_rc_coalesce.{optimize_rc_coalesce_workspace};
+import stage1_driver.ir_opt_scalar.{optimize_ir_func};
 import stage1_driver.ir_opt_sccp.{optimize_sccp_workspace};
 import stage1_driver.ir_opt_store_sink.{optimize_store_sink_workspace};
 import stage1_driver.ir_opt_str_bytes.{optimize_str_bytes_workspace};
 import stage1_driver.ir_opt_with_fuse.{optimize_with_fuse_workspace};
 import stage1_driver.lower_frames.{ExtPool};
+import stage1_driver.pgo_driver.{WorkspacePgoProfile};
 import stage1_driver.rc_borrow_analyze.{rc_borrow_analyze_workspace};
 import stage1_driver.types.{FnSig};
 
 /// Maximum loop-body instruction count eligible for 4x counted-loop unrolling.
 local UNROLL_MAX_BODY_OPS = 24;
 
-/// Phase 1: Interprocedural RC borrow analysis, devirtualization, inlining, CFG/SCCP/correlated-branch/phi
-/// simplification, `with` fusion, escape-SROA, dead-owner field stealing, RC coalescing, and whole-program
-/// interprocedural BigInt elimination.
+local PL = { #wrap_ops -> 80, #wrap_blks -> 10, #max_caller_ops -> 5120 };
+
+local uniform_ret_ty(g: IrFunc) -> int {
+    st = loop i {
+        initial .rt = -2;
+        while i < g.ops.len && rt != -1;
+        op = gi(g.ops, i, -1);
+        if op == IR[#ret_word] || op == IR[#tail_call] || op == IR[#tail_call_indirect] {
+            rt' = -1;
+        } else if op == IR[#ret] {
+            t = gi(g.types, gi(g.a0, i, -1), -1);
+            rt' = if t != TY[#i64] && t != TY[#f64] { -1 } else if rt == -2 || rt == t { t } else { -1 };
+        };
+    }.rt;
+    if st >= 0 then st else -1
+}
+
+local norm_tail_fn(f: IrFunc, f_idx: int, ret_tys: [int]) -> IrFunc {
+    n = f.ops.len;
+    if f.cryptosafe || n <= 0 || n > PL[#wrap_ops] || f.num_blocks > PL[#wrap_blks] { f } else {
+        sc = loop i {
+            initial .tc = fill_ints(n, -1);
+            initial .cnt = 0;
+            while i < n;
+            if gi(f.ops, i, -1) == IR[#tail_call] && gi(f.imm, i, 0) == 0 {
+                sym = gi(f.a0, i, -1);
+                rt = if sym >= 0 && sym < ret_tys.len && sym != f_idx then gi(ret_tys, sym, -1) else -1;
+                if rt >= 0 {
+                    (tc', cnt') = (si(tc, i, rt), cnt + 1);
+                };
+            };
+        };
+        if sc.cnt == 0 { f } else {
+            vm = loop i {
+                initial .m = fill_ints(n, 0);
+                initial .cur = 0;
+                while i < n;
+                (m', cur') = (si(m, i, cur), cur + (if gi(sc.tc, i, -1) >= 0 then 2 else 1));
+            }.m;
+            cand = loop b {
+                initial .acc = ir_empty_like(f);
+                while b < f.num_blocks;
+                (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+                a2 = loop k {
+                    initial .a = acc;
+                    while k < bl;
+                    idx = bs + k;
+                    rt = gi(sc.tc, idx, -1);
+                    if rt >= 0 {
+                        (u0, u1, u2) = (gi(f.a0, idx, 0), gi(f.a1, idx, 0), gi(f.a2, idx, 0));
+                        cv = a.ops.len;
+                        a' = a with {
+                            ops = a.ops.push(IR[#call]).push(IR[#ret]),
+                            types = a.types.push(rt).push(TY[#i64]),
+                            a0 = a.a0.push(u0).push(cv),
+                            a1 = a.a1.push(a.call_args.len).push(0),
+                            a2 = a.a2.push(u2).push(0),
+                            imm = a.imm.push(0).push(0),
+                            secret = a.secret.push(0).push(0),
+                            call_args = ir_push_mapped_slice(a.call_args, f.call_args, vm, u1, u2),
+                        };
+                    } else {
+                        a' = ir_remap_inst(f, idx, vm, 0, f.num_blocks, false, a);
+                    };
+                }.a;
+                acc' = a2 with {
+                    num_blocks = a2.num_blocks + 1,
+                    block_start = a2.block_start.push(ns),
+                    block_len = a2.block_len.push(a2.ops.len - ns),
+                };
+            }.acc;
+            if ir_validate(cand) is [int] then cand else f
+        }
+    }
+}
+
+/// Normalizes small non-recursive `IR_TAIL_CALL` wrappers to `IR_CALL + IR_RET` so they inline cleanly.
+normalize_tail_wrappers_workspace(irs: [IrFunc]) -> [IrFunc] {
+    ret_tys = for i in 0..<irs.len { if irs[i].cryptosafe then -1 else uniform_ret_ty(irs[i]) };
+    for i in 0..<irs.len { norm_tail_fn(irs[i], i, ret_tys) }
+}
+
+local param_cnt(g: IrFunc) -> int = loop k {
+    initial .c = 0;
+    while k < gi(g.block_len, 0, 0) && gi(g.ops, k, -1) == IR[#param];
+    c' = c + 1;
+}.c;
+
+local emit_raw(
+    a: IrFunc,
+    op: int,
+    ty: int,
+    x0: int,
+    x1: int,
+    x2: int,
+    pd: int,
+    ps: int,
+    hp: bool,
+) -> IrFunc = a with {
+    ops = a.ops.push(op),
+    types = a.types.push(ty),
+    a0 = a.a0.push(x0),
+    a1 = a.a1.push(x1),
+    a2 = a.a2.push(x2),
+    imm = a.imm.push(0),
+    secret = a.secret.push(0),
+    phi_dsts = if hp then a.phi_dsts.push(pd) else a.phi_dsts,
+    phi_srcs = if hp then a.phi_srcs.push(ps) else a.phi_srcs,
+};
+
+local map_arg(f: IrFunc, ast: int, k: int, ci: int, delta: int) -> int {
+    av = gi(f.call_args, ast + k, 0);
+    if av < ci then av else av + delta
+}
+
+local inline_1blk(f: IrFunc, cb: int, ci: int, g: IrFunc) -> IrFunc {
+    (p, ast, bend) = (param_cnt(g), gi(f.a1, ci, 0), g.ops.len - 1);
+    delta = bend - p - 1;
+    gv = for k in 0..<g.ops.len { if k < p then map_arg(f, ast, k, ci, delta) else ci + (k - p) };
+    rv = gi(gv, gi(g.a0, bend, 0), 0);
+    fv = for v in 0..<f.ops.len { if v < ci then v else if v == ci then rv else v + delta };
+    a1 = loop i {
+        initial .a = ir_empty_like(f);
+        while i < ci;
+        a' = ir_remap_inst(f, i, fv, 0, f.num_blocks, false, a);
+    }.a;
+    a2 = loop k {
+        initial .a = a1;
+        while p + k < bend;
+        a' = ir_remap_inst(g, p + k, gv, 0, 0, true, a);
+    }.a;
+    a3 = loop i {
+        initial .a = a2;
+        while ci + 1 + i < f.ops.len;
+        a' = ir_remap_inst(f, ci + 1 + i, fv, 0, f.num_blocks, false, a);
+    }.a;
+    bs = for b in 0..<f.num_blocks { gi(f.block_start, b, 0) + (if b <= cb then 0 else delta) };
+    bl = for b in 0..<f.num_blocks { gi(f.block_len, b, 0) + (if b == cb then delta else 0) };
+    a3 with { num_blocks = f.num_blocks, block_start = bs, block_len = bl }
+}
+
+local inline_mblk(f: IrFunc, cb: int, ci: int, g: IrFunc) -> IrFunc {
+    (kb, p, ast) = (g.num_blocks, param_cnt(g), gi(f.a1, ci, 0));
+    m = if loop i {
+        initial .h = false;
+        while i < g.ops.len && !h;
+        op = gi(g.ops, i, -1);
+        h' = op == IR[#jmp] && gi(g.a0, i, -1) == 0
+            || op == IR[#br_if] && (gi(g.a1, i, -1) == 0 || gi(g.a2, i, -1) == 0);
+    }.h then 1 else 0;
+    (cont_b, cont_bp, delta) = (cb + kb + m, ci + m + g.ops.len - p, g.ops.len - p + m);
+    gv = for k in 0..<g.ops.len { if k < p then map_arg(f, ast, k, ci, delta) else ci + m + (k - p) };
+    fv = for v in 0..<f.ops.len { if v < ci then v else if v == ci then cont_bp else v + delta };
+    a1 = loop i {
+        initial .a = ir_empty_like(f);
+        while i < ci;
+        a' = ir_remap_inst(f, i, fv, kb + m, cb, false, a);
+    }.a;
+    a2 = if m == 1 then emit_raw(a1, IR[#jmp], TY[#i64], cb + 1, a1.phi_dsts.len, 0, 0, 0, false) else a1;
+    a3 = loop k {
+        initial .a = a2;
+        while p + k < g.ops.len;
+        gi_i = p + k;
+        a' = if gi(g.ops, gi_i, -1) == IR[#ret] {
+            emit_raw(
+                a,
+                IR[#jmp],
+                TY[#i64],
+                cont_b,
+                a.phi_dsts.len,
+                1,
+                cont_bp,
+                gi(gv, gi(g.a0, gi_i, 0), 0),
+                true,
+            )
+        } else { ir_remap_inst(g, gi_i, gv, cb + m, 0, true, a) };
+    }.a;
+    a4 = emit_raw(a3, IR[#block_param], gi(f.types, ci, 0), 0, 0, 0, 0, 0, false);
+    a5 = loop i {
+        initial .a = a4;
+        while ci + 1 + i < f.ops.len;
+        a' = ir_remap_inst(f, ci + 1 + i, fv, kb + m, cb, false, a);
+    }.a;
+    (cbs, cbl, gb0) = (gi(f.block_start, cb, 0), gi(f.block_len, cb, 0), 1 - m);
+    pl = if m == 1 then ci - cbs + 1 else ci - cbs + gi(g.block_len, 0, 0) - p;
+    bm = loop k {
+        initial .bs = for b in 0..<cb { gi(f.block_start, b, 0) }.push(cbs);
+        initial .bl = for b in 0..<cb { gi(f.block_len, b, 0) }.push(pl);
+        while gb0 + k < kb;
+        gb = gb0 + k;
+        (gs, gl) = (gi(g.block_start, gb, 0), gi(g.block_len, gb, 0));
+        (bs', bl') = (
+            bs.push(if gb == 0 then ci + 1 else ci + m + gs - p),
+            bl.push(if gb == 0 then gl - p else gl),
+        );
+    };
+    bf = loop b {
+        initial .bs = bm.bs.push(cont_bp);
+        initial .bl = bm.bl.push(cbs + cbl - ci);
+        while cb + 1 + b < f.num_blocks;
+        ob = cb + 1 + b;
+        (bs', bl') = (bs.push(gi(f.block_start, ob, 0) + delta), bl.push(gi(f.block_len, ob, 0)));
+    };
+    a5 with { num_blocks = f.num_blocks + kb + m, block_start = bf.bs, block_len = bf.bl }
+}
+
+local apply_caller_plan(f0: IrFunc, snap: [IrFunc], entries: [InlinePlanEntry]) -> IrFunc {
+    ord = loop s {
+        initial .es = entries;
+        while s < es.len;
+        es' = loop j {
+            initial .a = es;
+            while j + 1 < a.len;
+            if a[j].call_idx < a[j + 1].call_idx {
+                (x, y) = (a[j], a[j + 1]);
+                a1 = a.set(j, y) else #outOfBounds -> @sentinel a;
+                a' = a1.set(j + 1, x) else #outOfBounds -> @sentinel a1;
+            };
+        }.a;
+    }.es;
+    loop k {
+        initial .cur = f0;
+        while k < ord.len;
+        e = ord[k];
+        (ci, g) = (e.call_idx, snap[e.callee_idx]);
+        ok_c = ci >= 0
+            && ci < cur.ops.len
+            && gi(cur.ops, ci, -1) == IR[#call]
+            && gi(cur.imm, ci, 0) == 0
+            && gi(cur.a0, ci, -1) == e.callee_idx
+            && cur.ops.len + g.ops.len <= PL[#max_caller_ops];
+        if ok_c {
+            match ir_build_block_map(cur) {
+                #invalidIr -> {},
+                vb -> {
+                    cb = gi(vb, ci, -1);
+                    if cb >= 0 {
+                        cand = if g.num_blocks == 1 then inline_1blk(cur, cb, ci, g) else inline_mblk(
+                            cur,
+                            cb,
+                            ci,
+                            g,
+                        );
+                        if ir_validate(cand) is [int] {
+                            cur' = cand;
+                        };
+                    };
+                },
+            };
+        };
+    }.cur
+}
+
+/// Runs PGO/hot-loop/const-arg/RC-elision-guided workspace inlining powered by `ir_opt_pgo_inline`.
+optimize_pgo_inline_workspace(fns: [FnSig], irs: [IrFunc], exts: ExtPool) -> [IrFunc] {
+    if fns.len != irs.len || irs.len == 0 { irs } else {
+        names = for i in 0..<fns.len { fns[i].export_name };
+        prof = WorkspacePgoProfile(funcs: Map(), callgraph: #none, valid_funcs: 0);
+        cfg = InlineBudgetConfig(
+            hot_max_ops: 260,
+            warm_max_ops: 144,
+            cold_max_ops: 0,
+            max_caller_growth_ops: 1600,
+            rc_elision_bonus: 18,
+            const_arg_bonus: 28,
+            loop_depth_multiplier: 2,
+        );
+        loop rd {
+            initial .cur = irs;
+            initial .go = true;
+            while rd < 2 && go;
+            plan = plan_workspace_inlines_with_exts(names, cur, exts.names, prof, cfg);
+            if plan.len == 0 {
+                go' = false;
+            } else {
+                by_u = loop k {
+                    initial .m: Map(int, [InlinePlanEntry]) = Map();
+                    while k < plan.len;
+                    e = plan[k];
+                    prev = match m.get(e.caller_idx) { #notFound -> [], xs -> xs };
+                    m' = m.set(e.caller_idx, prev.push(e));
+                }.m;
+                cur' = for u in 0..<cur.len {
+                    match by_u.get(u) {
+                        #notFound -> cur[u],
+                        es -> optimize_ir_func(apply_caller_plan(cur[u], cur, es), exts, fns.len),
+                    }
+                };
+            };
+        }.cur
+    }
+}
+
+local run_scalar_clean_passes(irs: [IrFunc]) -> [IrFunc] {
+    (s1, _) = optimize_cfg_simplify_workspace(irs);
+    (s2, _) = optimize_sccp_workspace(s1);
+    (s3, _) = optimize_corr_branch_workspace(s2);
+    (s4, _) = optimize_phi_simplify_workspace(s3);
+    s4
+}
+
+/// Phase 1: Interprocedural RC borrow analysis, devirtualization, tail-wrapper normalization, small + PGO
+/// inlining, CFG/SCCP/correlated-branch/phi simplification, `with` fusion, escape-SROA, zero-leak temporary
+/// box/pair elimination, zero-RC borrowed slice rewriting, field stealing, RC coalescing, and BigInt elim.
 local run_early_opt_phases(fns: [FnSig], irs: [IrFunc], exts: ExtPool) -> [IrFunc] {
     fn_cnt = fns.len;
     ext_names = exts.names;
     s1 = rc_borrow_analyze_workspace(fns, irs, exts).irs;
     (s2, _) = optimize_devirt_workspace_with_exts(s1, exts, fn_cnt);
-    s3 = optimize_workspace_irs(fns, s2, exts);
+    s2b = normalize_tail_wrappers_workspace(s2);
+    s3 = optimize_workspace_irs(fns, s2b, exts);
     (s4, _) = optimize_devirt_workspace_with_exts(s3, exts, fn_cnt);
-    (s5, _) = optimize_cfg_simplify_workspace(s4);
-    (s6, _) = optimize_sccp_workspace(s5);
-    (s7, _) = optimize_corr_branch_workspace(s6);
-    (s8, _) = optimize_phi_simplify_workspace(s7);
-    (s9, _) = optimize_with_fuse_workspace(s8, fn_cnt, ext_names);
-    (s10, _) = optimize_escape_sroa_workspace(s9, exts, fn_cnt);
-    s11 = if exts.by_name.contains("s1_box_take_field") {
-        (fs_out, _, _) = optimize_field_steal_workspace(s10, exts, fn_cnt);
+    s5 = run_scalar_clean_passes(s4);
+    s6 = optimize_pgo_inline_workspace(fns, s5, exts);
+    s7 = run_scalar_clean_passes(s6);
+    (s8, _) = optimize_with_fuse_workspace(s7, fn_cnt, ext_names);
+    (s9, _) = optimize_escape_sroa_workspace(s8, exts, fn_cnt);
+    (s9b, _) = optimize_temp_box_elim_workspace(s9, exts, fn_cnt);
+    (s9c, _) = optimize_borrow_slice_workspace(s9b, fn_cnt, ext_names);
+    s10 = if exts.by_name.contains("s1_box_take_field") {
+        (fs_out, _, _) = optimize_field_steal_workspace(s9c, exts, fn_cnt);
         fs_out
-    } else { s10 };
-    (s12, _) = optimize_rc_coalesce_workspace(s11, fn_cnt, ext_names);
-    (s12b, _) = reclaim_and_steal_inline_workspace(s12, ext_names, fn_cnt);
-    (s13, _) = optimize_bigint_elim_workspace(s12b, exts);
-    s13
+    } else { s9c };
+    (s11, _) = optimize_rc_coalesce_workspace(s10, fn_cnt, ext_names);
+    (s11b, _) = reclaim_and_steal_inline_workspace(s11, ext_names, fn_cnt);
+    (s12, _) = optimize_bigint_elim_workspace(s11b, exts);
+    s12
 }
 
 /// Phase 2: Flat-array uniqueness hoisting, array/string/bytes LICM+BCE, `f64` memory fusion,
@@ -91,7 +407,7 @@ local run_loop_mem_opt_phases(fns: [FnSig], irs: [IrFunc], exts: ExtPool) -> [Ir
     s11
 }
 
-/// Phase 3: 4x counted-loop unrolling, self-TCO, post-loop SCCP/phi/correlated-branch/CFG/RC cleanup,
+/// Phase 3: 4x counted-loop unrolling, self-TCO, post-loop SCCP/GVN/phi/correlated-branch/CFG/RC cleanup,
 /// cold-block fallback call marking (`IR_COLD_CALL = 5`), and reducible-RPO hot/cold block layout.
 local run_late_opt_phases(fns: [FnSig], irs: [IrFunc], exts: ExtPool) -> [IrFunc] {
     fn_cnt = fns.len;
@@ -99,7 +415,8 @@ local run_late_opt_phases(fns: [FnSig], irs: [IrFunc], exts: ExtPool) -> [IrFunc
     (s1, _) = optimize_loop_unroll4_workspace(irs, UNROLL_MAX_BODY_OPS);
     (s2, _) = optimize_loop_tco_workspace(s1);
     (s3, _) = optimize_sccp_workspace(s2);
-    (s4, _) = optimize_corr_branch_workspace(s3);
+    (s3b, _) = optimize_gvn_workspace(s3);
+    (s4, _) = optimize_corr_branch_workspace(s3b);
     (s5, _) = optimize_phi_simplify_workspace(s4);
     (s6, _) = optimize_cfg_simplify_workspace(s5);
     (s7, _) = optimize_rc_coalesce_workspace(s6, fn_cnt, ext_names);

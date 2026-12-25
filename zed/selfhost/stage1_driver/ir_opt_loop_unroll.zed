@@ -1,19 +1,37 @@
-//! Pure-Zed Low-ZIR 4x counted-loop unrolling & scalar epilogue (`PortCaps = []`, default `<= 40` ops). Exact
-//! in-order SSA threading, `[base0 + disp + u*stride]` SLP folding, skips `@cryptosafe`, validates IR.
+//! Pure-Zed Low-ZIR smart counted-loop unrolling (`PortCaps = []`, default `<= 40` ops): constant-trip full
+//! unrolling (`1 <= T <= 10`, including fixed-trip direct-call loops), zero-epilogue exact-multiple 4x
+//! unrolling, and general 4x unrolling + scalar epilogue. Exact left-to-right IEEE-754 order (zero FMA),
+//! `[base0 + disp + u*stride]` SLP folding, skips `@cryptosafe` & `#secret` guards, validates IR.
 
 PortCaps = [];
 
-import bytes_util.{append_ints, fill_ints, fits_i32, gi, si};
+import bytes_util.{gi, si};
 import inst.{CC};
-import ir.{IR, IrFunc, TY, ir_is_call, ir_is_term, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
-import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir.{IR, IrFunc, ir_uses_a1};
+import ir_dom.{ir_build_dom_tree, ir_dom_dominates};
 import ir_validate.{ir_build_block_map, ir_validate};
-import stage1_driver.ir_build.{irb_finish, irb_new};
+import stage1_driver.ir_opt_loop_unroll_helpers.{
+    LU_K,
+    LuCfgCtx,
+    LuPlan,
+    lu_bind_bps,
+    lu_build_ctx,
+    lu_c64,
+    lu_dom_pre,
+    lu_empty_ir,
+    lu_extract_slots,
+    lu_ir_close,
+    lu_ir_jmp,
+    lu_ir_p,
+    lu_ir_push,
+    lu_match_guard,
+    lu_plan_unroll,
+    lu_verify_body,
+};
+import stage1_driver.ir_opt_sccp_eval.{ir_push_mapped_inst};
 
 /// Default maximum loop-body instruction count for tight inner-loop 4x unrolling.
 UNROLL4_DEFAULT_MAX_BODY_OPS = 40;
-
-local UK = { #u -> 4, #m4 -> -4, #pa -> 7, #ib -> 5, #ml -> 4, #ms -> 65536, #mm -> 1024 };
 
 /// Summary counters returned by [optimize_loop_unroll4_with_stats] and [optimize_loop_unroll4_workspace].
 struct UnrollStats {
@@ -40,10 +58,6 @@ struct UnrollCandidate {
     back_srcs: [int],
 }
 
-local struct CfgCtx { fn: IrFunc, vblk: [int], dom: DomTree, uses: [int], pcnt: [int], p0: [int], p1: [int] }
-
-local struct UPlan { bp_s: [int], b_d: [int], fm: [int], cs: int }
-
 local op(f: IrFunc, i: int) -> int = gi(f.ops, i, -1);
 
 local a0(f: IrFunc, i: int) -> int = gi(f.a0, i, -1);
@@ -61,155 +75,7 @@ local mk_st(la: int, lu: int, bc: int, cs: int, sk: int) -> UnrollStats = Unroll
 /// Returns a zeroed [UnrollStats] record.
 unroll_stats_zero() -> UnrollStats = mk_st(0, 0, 0, 0, 0);
 
-local ir_push(f: IrFunc, o: int, t: int, x: int, y: int, z: int, w: int, s: int) -> IrFunc = f with {
-    ops = f.ops.push(o),
-    types = f.types.push(t),
-    a0 = f.a0.push(x),
-    a1 = f.a1.push(y),
-    a2 = f.a2.push(z),
-    imm = f.imm.push(w),
-    secret = f.secret.push(s),
-};
-
-local ir_p(f: IrFunc, o: int, x: int, y: int, z: int, w: int) -> IrFunc = ir_push(f, o, 0, x, y, z, w, 0);
-
-local ir_close(f: IrFunc, st: int) -> IrFunc = f with {
-    num_blocks = f.num_blocks + 1,
-    block_start = f.block_start.push(st),
-    block_len = f.block_len.push(f.ops.len - st),
-};
-
-local ir_jmp(f: IrFunc, tgt: int, ds: [int], ss: [int]) -> IrFunc {
-    f2 = f with { phi_dsts = append_ints(f.phi_dsts, ds), phi_srcs = append_ints(f.phi_srcs, ss) };
-    ir_p(f2, IR[#jmp], tgt, f.phi_dsts.len, ds.len, 0)
-}
-
-local au(u: [int], v: int, d: int) -> [int] = if v >= 0 && v < u.len then si(u, v, gi(u, v, 0) + d) else u;
-
-local apply_uses(f: IrFunc, u: [int], i: int, d: int) -> [int] {
-    (o, v0, v1, v2) = (op(f, i), a0(f, i), a1(f, i), gi(f.a2, i, -1));
-    u0 = au(au(u, if ir_uses_a0(o) then v0 else -1, d), if ir_uses_a1(o) then v1 else -1, d);
-    u1 = au(u0, if ir_uses_a2(o) then v2 else -1, d);
-    ca = ir_uses_call_args(o);
-    if !(ca || o == IR[#jmp]) { u1 } else {
-        loop k {
-            initial .c = u1;
-            while k < v2;
-            c' = au(c, gi(if ca then f.call_args else f.phi_srcs, v1 + k, -1), d);
-        }.c
-    }
-}
-
-local add_pred(c: [int], p0: [int], p1: [int], s: int, t: int) -> ([int], [int], [int]) = if t < 0
-    || t >= c.len { (c, p0, p1) } else {
-    k = gi(c, t, 0);
-    (si(c, t, k + 1), if k == 0 then si(p0, t, s) else p0, if k == 1 then si(p1, t, s) else p1)
-};
-
-local build_ctx(f: IrFunc, vblk: [int], dom: DomTree) -> CfgCtx {
-    nb = f.num_blocks;
-    uses = loop i {
-        initial .u = fill_ints(f.ops.len, 0);
-        while i < f.ops.len;
-        u' = apply_uses(f, u, i, 1);
-    }.u;
-    pr = loop b {
-        initial .cnt = fill_ints(nb, 0);
-        initial .p0 = fill_ints(nb, -1);
-        initial .p1 = fill_ints(nb, -1);
-        while b < nb;
-        t = gi(f.block_start, b, 0) + gi(f.block_len, b, 0) - 1;
-        o = if gi(f.block_len, b, 0) > 0 then op(f, t) else -1;
-        (cnt', p0', p1') = if o == IR[#jmp] { add_pred(cnt, p0, p1, b, a0(f, t)) } else if o == IR[#br_if] {
-            (c1, q0, q1) = add_pred(cnt, p0, p1, b, a1(f, t));
-            add_pred(c1, q0, q1, b, gi(f.a2, t, -1))
-        } else { (cnt, p0, p1) };
-    };
-    CfgCtx(fn: f, vblk:, dom:, uses:, pcnt: pr.cnt, p0: pr.p0, p1: pr.p1)
-}
-
-local dom_pre(c: CfgCtx, p: int, v: int) -> bool {
-    vb = gi(c.vblk, v, -1);
-    vb >= 0 && vb <= p && ir_dom_dominates(c.dom, vb, p)
-}
-
-local in_sc(c: CfgCtx, p: int, hs: int, nb: int, bs: int, cur: int, u: int) -> bool = u >= bs && u < cur
-    || u >= hs && u < hs + nb
-    || dom_pre(c, p, u);
-
-local c64(f: IrFunc, v: int) -> (bool, int) = if v >= 0 && op(f, v) == 0 && gi(f.secret, v, 0) == 0 {
-    (true, gi(f.imm, v, 0))
-} else { (false, 0) };
-
-local extract_slots(f: IrFunc, j: int, hdr: int, hs: int, nb: int) -> (bool, [int]) = if op(f, j) != IR[#jmp]
-    || a0(f, j) != hdr
-    || gi(f.a2, j, -1) != nb { (false, []) } else {
-    ps = a1(f, j);
-    r = loop k {
-        initial .srcs = fill_ints(nb, -1);
-        initial .ok = true;
-        while k < nb && ok;
-        sl = gi(f.phi_dsts, ps + k, -1) - hs;
-        bad = sl < 0 || sl >= nb || gi(srcs, sl, -1) >= 0;
-        (ok', srcs') = if bad then (false, srcs) else (true, si(srcs, sl, gi(f.phi_srcs, ps + k, -1)));
-    };
-    (r.ok, r.srcs)
-};
-
-local match_guard(ctx: CfgCtx, pre: int, hdr: int, hs: int, nb: int, body: int) -> (bool, int, int, int) {
-    (f, ci, bi) = (ctx.fn, hs + nb, hs + nb + 1);
-    g0 = op(f, ci) == IR[#cmp] && gi(f.imm, ci, 0) == 0 && gi(ctx.uses, ci, 0) == 1;
-    if !(g0 && op(f, bi) == IR[#br_if] && a0(f, bi) == ci) { (false, -1, -1, -1) } else {
-        (c0, c1, cc, tb, fb) = (a0(f, ci), a1(f, ci), gi(f.a2, ci, -1), a1(f, bi), gi(f.a2, bi, -1));
-        is_n = tb == body && fb != body && fb != pre && fb > hdr;
-        is_i = fb == body && tb != body && tb != pre && tb > hdr;
-        ex = if is_n then fb else if is_i then tb else -1;
-        (iv, bnd) = if is_n && cc == CC[#l] || is_i && cc == CC[#ge] { (c0, c1) } else if is_n && cc == CC[#g]
-            || is_i && cc == CC[#le] { (c1, c0) } else { (-1, -1) };
-        ok = ex >= 0 && iv >= hs && iv < hs + nb && dom_pre(ctx, pre, bnd);
-        if ok && gi(f.types, iv, -1) == 0 && gi(f.types, bnd, -1) == 0 { (true, iv - hs, bnd, ex) } else {
-            (false, -1, -1, -1)
-        }
-    }
-}
-
-local verify_body(ctx: CfgCtx, pre: int, hdr: int, body: int, nb: int, ivs: int, mx: int) -> (bool, [int]) {
-    f = ctx.fn;
-    (hs, bs, bops) = (gi(f.block_start, hdr, 0), gi(f.block_start, body, 0), gi(f.block_len, body, 0) - 1);
-    (j_ok, bsrcs) = if bops < 1 || bops > mx then (false, []) else extract_slots(f, bs + bops, hdr, hs, nb);
-    if !j_ok { (false, []) } else {
-        st = loop k {
-            initial .ok = true;
-            initial .rem = apply_uses(f, ctx.uses, bs + bops, -1);
-            while k < bops && ok;
-            (i, o) = (bs + k, op(f, bs + k));
-            b0 = ir_is_call(o) || ir_is_term(o) || o == 2 || o == 3 || o == IR[#word_hi] || o == IR[#wipe];
-            b1 = b0 || o >= IR[#add] && o <= IR[#cmp] && gi(f.imm, i, 0) != 0;
-            u0 = !ir_uses_a0(o) || in_sc(ctx, pre, hs, nb, bs, i, a0(f, i));
-            u1 = !ir_uses_a1(o) || in_sc(ctx, pre, hs, nb, bs, i, a1(f, i));
-            u2 = !ir_uses_a2(o) || in_sc(ctx, pre, hs, nb, bs, i, gi(f.a2, i, -1));
-            (ok', rem') = if !b1 && u0 && u1 && u2 then (true, apply_uses(f, rem, i, -1)) else (false, rem);
-        };
-        ok1 = loop j {
-            initial .ok = st.ok;
-            while j < nb && ok;
-            ok' = in_sc(ctx, pre, hs, nb, bs, bs + bops, gi(bsrcs, j, -1));
-        }.ok;
-        ok2 = loop k {
-            initial .ok = ok1;
-            while k < bops && ok;
-            ok' = gi(st.rem, bs + k, 0) == 0;
-        }.ok;
-        (iv_bp, nx) = (hs + ivs, gi(bsrcs, ivs, -1));
-        (u0, u1) = (a0(f, nx), a1(f, nx));
-        is1 = u0 == iv_bp && op(f, u1) == 0 && gi(f.imm, u1, 0) == 1
-            || u1 == iv_bp && op(f, u0) == 0 && gi(f.imm, u0, 0) == 1;
-        nx_ok = nx >= bs && nx < bs + bops && op(f, nx) == IR[#add] && gi(f.types, nx, -1) == 0;
-        if ok2 && nx_ok && gi(f.imm, nx, 0) == 0 && is1 then (true, bsrcs) else (false, [])
-    }
-}
-
-local check_hdr_cand(ctx: CfgCtx, hdr: int, max_ops: int) -> UnrollCandidate | #none {
+local check_hdr_cand(ctx: LuCfgCtx, hdr: int, max_ops: int, full: bool) -> (UnrollCandidate | #none, int) {
     (f, q0, q1) = (ctx.fn, gi(ctx.p0, hdr, -1), gi(ctx.p1, hdr, -1));
     (pre, body) = if gi(ctx.pcnt, hdr, 0) != 2 { (-1, -1) } else if q0 < hdr && q1 > hdr {
         (q0, q1)
@@ -222,170 +88,102 @@ local check_hdr_cand(ctx: CfgCtx, hdr: int, max_ops: int) -> UnrollCandidate | #
     }.c;
     d_ok = pre >= 0 && ir_dom_dominates(ctx.dom, pre, hdr) && ir_dom_dominates(ctx.dom, hdr, body);
     if !(d_ok && gi(ctx.pcnt, body, 0) == 1 && gi(ctx.p0, body, -1) == hdr && n_bp >= 1 && hl == n_bp + 2) {
-        return #none;
+        return (#none, 0);
     };
-    (p_ok, inits) = extract_slots(f, gi(f.block_start, pre, 0) + gi(f.block_len, pre, 0) - 1, hdr, hs, n_bp);
+    (p_ok, inits) = lu_extract_slots(
+        f,
+        gi(f.block_start, pre, 0) + gi(f.block_len, pre, 0) - 1,
+        hdr,
+        hs,
+        n_bp,
+    );
     i_ok = loop j {
         initial .ok = p_ok;
         while j < n_bp && ok;
-        ok' = dom_pre(ctx, pre, gi(inits, j, -1));
+        ok' = lu_dom_pre(ctx, pre, gi(inits, j, -1));
     }.ok;
-    (g_ok, ivs, bnd, ex_b) = if i_ok then match_guard(ctx, pre, hdr, hs, n_bp, body) else (false, -1, -1, -1);
-    (b_ok, backs) = if g_ok then verify_body(ctx, pre, hdr, body, n_bp, ivs, max_ops) else (false, []);
-    iv0 = if b_ok then gi(inits, ivs, -1) else -1;
-    if !b_ok || gi(f.types, iv0, -1) != 0 { #none } else {
-        UnrollCandidate(
-            pre:,
-            hdr:,
-            body:,
-            exit_blk: ex_b,
-            n_bp:,
-            iv_slot: ivs,
-            iv_bp: hs + ivs,
-            iv_init: iv0,
-            bound: bnd,
-            body_ops: gi(f.block_len, body, 0) - 1,
-            init_srcs: inits,
-            back_srcs: backs,
+    (g_ok, ivs, bnd, ex_b, is_le) = if i_ok { lu_match_guard(ctx, pre, hdr, hs, n_bp, body, full) } else {
+        (false, -1, -1, -1, false)
+    };
+    (b_ok, backs, stp) = if g_ok { lu_verify_body(ctx, pre, hdr, body, n_bp, ivs, max_ops, full) } else {
+        (false, [], 0)
+    };
+    (iv0, bops) = (if b_ok then gi(inits, ivs, -1) else -1, gi(f.block_len, body, 0) - 1);
+    if !b_ok || gi(f.types, iv0, -1) != 0 {
+        return (#none, 0);
+    };
+    trips = if !full { 0 } else {
+        (k0, v0) = lu_c64(f, iv0);
+        (k1, v1) = lu_c64(f, bnd);
+        lm = LU_K[#lim];
+        diff = v1 - v0 + (if is_le then 1 else 0);
+        if k0 && k1 && v0 >= 0 - lm && v0 <= lm && v1 >= 0 - lm && v1 <= lm && diff > 0 {
+            (diff + stp - 1) div stp
+        } else { 0 }
+    };
+    if full && !(trips >= 1 && trips <= LU_K[#ft] && trips * bops <= LU_K[#fo]) { (#none, 0) } else {
+        (
+            UnrollCandidate(
+                pre:,
+                hdr:,
+                body:,
+                exit_blk: ex_b,
+                n_bp:,
+                iv_slot: ivs,
+                iv_bp: hs + ivs,
+                iv_init: iv0,
+                bound: bnd,
+                body_ops: bops,
+                init_srcs: inits,
+                back_srcs: backs,
+            ),
+            trips,
         )
     }
 }
 
-/// Analyzes [fn] fail-closed for a clean 4-block counted-loop unrolling candidate within [max_body_ops].
-analyze_unroll_candidate(fn: IrFunc, max_body_ops: int) -> UnrollCandidate | #none {
+local find_cand(fn: IrFunc, max_body_ops: int, full: bool) -> (UnrollCandidate | #none, int) {
     bad = fn.cryptosafe || max_body_ops < 1 || fn.num_blocks < 4 || fn.ops.len == 0;
     if bad || !(ir_validate(fn) is [int]) {
-        return #none;
+        return (#none, 0);
     };
     match ir_build_block_map(fn) {
-        #invalidIr -> #none,
+        #invalidIr -> (#none, 0),
         vblk -> match ir_build_dom_tree(fn) {
-            #invalidIr -> #none,
+            #invalidIr -> (#none, 0),
             dom -> {
-                ctx = build_ctx(fn, vblk, dom);
-                loop h {
+                ctx = lu_build_ctx(fn, vblk, dom);
+                r = loop h {
                     initial .found: UnrollCandidate | #none = #none;
+                    initial .tr = 0;
                     while h < fn.num_blocks && found is #none;
-                    found' = if h > 0 then check_hdr_cand(ctx, h, max_body_ops) else #none;
-                }.found
+                    (found', tr') = if h > 0 then check_hdr_cand(ctx, h, max_body_ops, full) else (#none, 0);
+                };
+                (r.found, r.tr)
             },
         },
     }
 }
 
-local lim_m(x: int, m: int) -> bool = x >= 0 - m && x <= m;
-
-local get_aff(hs: int, nb: int, bs: int, bps: [int], bok: [int], bd: [int], v: int) -> (int, int) = if v < 0 {
-    (0, 0)
-} else if v < hs { (1, 0) } else if v < hs + nb {
-    st = gi(bps, v - hs, 0);
-    if st != 0 then (1, st) else (0, 0)
-} else if v >= bs && v < bs + bok.len { (gi(bok, v - bs, 0), gi(bd, v - bs, 0)) } else { (0, 0) };
-
-/// Analyzes constant-stride IVs (`bp' = bp + c`) and `[base0 + disp + u*stride]` memory folding for SLP.
-local plan_unroll(f: IrFunc, c: UnrollCandidate) -> UPlan {
-    (hs, bs, bops, nb) = (gi(f.block_start, c.hdr, 0), gi(f.block_start, c.body, 0), c.body_ops, c.n_bp);
-    bs0 = loop j {
-        initial .st = fill_ints(nb, 0);
-        initial .cs = 0;
-        while j < nb;
-        (bp, nx) = (hs + j, gi(c.back_srcs, j, -1));
-        ok0 = gi(f.types, bp, -1) == 0 && gi(f.secret, bp, 0) == 0 && nx >= bs && nx < bs + bops;
-        (u0, u1) = (a0(f, nx), a1(f, nx));
-        (ok, sv) = if ok0 && op(f, nx) == IR[#add] && gi(f.imm, nx, 0) == 0 && gi(f.secret, nx, 0) == 0 {
-            if u0 == bp then c64(f, u1) else if u1 == bp then c64(f, u0) else (false, 0)
-        } else { (false, 0) };
-        if ok && sv != 0 && lim_m(sv, UK[#ms]) {
-            (st', cs') = (si(st, j, sv), cs + 2);
-        };
-    };
-    aff = loop k {
-        initial .bok = fill_ints(bops, 0);
-        initial .bd = fill_ints(bops, 0);
-        initial .fm = fill_ints(bops, 0);
-        while k < bops;
-        (i, o, w) = (bs + k, op(f, bs + k), gi(f.imm, bs + k, 0));
-        (o0, d0) = get_aff(hs, nb, bs, bs0.st, bok, bd, a0(f, i));
-        (o1, d1) = get_aff(hs, nb, bs, bs0.st, bok, bd, a1(f, i));
-        is_m = o == IR[#load_f64] || o == IR[#store_f64] || o == IR[#load_i64] || o == IR[#store_i64];
-        if is_m && o0 == 1 && d0 != 0 && fits_i32(w) && fits_i32(w + 3 * d0) {
-            (bd', fm') = (si(bd, k, d0), si(fm, k, 1));
-        } else if gi(f.types, i, -1) == 0 && gi(f.secret, i, 0) == 0 && w == 0 {
-            (c0k, cv0) = c64(f, a0(f, i));
-            (c1k, cv1) = c64(f, a1(f, i));
-            m0 = o == IR[#mul] && c1k && o0 == 1 && lim_m(cv1, UK[#mm]) && lim_m(d0, UK[#mm]);
-            m1 = o == IR[#mul] && c0k && o1 == 1 && lim_m(cv0, UK[#mm]) && lim_m(d1, UK[#mm]);
-            sh = o == IR[#shl] && o0 == 1 && c1k && cv1 >= 0 && cv1 <= 6;
-            (ok, dn) = if o == 0 { (true, 0) } else if o == IR[#add] && o0 == 1 && o1 == 1 {
-                (true, d0 + d1)
-            } else if o == IR[#sub] && o0 == 1 && o1 == 1 { (true, d0 - d1) } else if sh {
-                (true, shl(d0, cv1))
-            } else if m0 { (true, d0 * cv1) } else if m1 { (true, d1 * cv0) } else { (false, 0) };
-            if ok && lim_m(dn, UK[#ms]) {
-                (bok', bd') = (si(bok, k, 1), si(bd, k, dn));
-            };
-        };
-    };
-    UPlan(bp_s: bs0.st, b_d: aff.bd, fm: aff.fm, cs: bs0.cs)
+/// Analyzes [fn] fail-closed for a clean 4-block counted-loop unrolling candidate within [max_body_ops].
+analyze_unroll_candidate(fn: IrFunc, max_body_ops: int) -> UnrollCandidate | #none {
+    (c, _) = find_cand(fn, max_body_ops, false);
+    c
 }
 
-local emit_remapped(f: IrFunc, src: IrFunc, idx: int, vmap: [int], bmap: [int]) -> IrFunc {
-    (o, v0, v1, v2) = (op(src, idx), a0(src, idx), a1(src, idx), gi(src.a2, idx, -1));
-    m0 = if ir_uses_a0(o) then gi(vmap, v0, v0) else if o == IR[#jmp] then gi(bmap, v0, v0) else v0;
-    m1 = if ir_uses_a1(o) then gi(vmap, v1, v1) else if o == IR[#br_if] then gi(bmap, v1, v1) else v1;
-    m2 = if ir_uses_a2(o) then gi(vmap, v2, v2) else if o == IR[#br_if] then gi(bmap, v2, v2) else v2;
-    (f2, r1) = if ir_uses_call_args(o) {
-        ca = for k in 0..<v2 { gi(vmap, gi(src.call_args, v1 + k, 0), 0) };
-        (f with { call_args = append_ints(f.call_args, ca) }, f.call_args.len)
-    } else if o == IR[#jmp] {
-        pd = for k in 0..<v2 { gi(vmap, gi(src.phi_dsts, v1 + k, 0), 0) };
-        pv = for k in 0..<v2 { gi(vmap, gi(src.phi_srcs, v1 + k, 0), 0) };
-        f3 = f with { phi_dsts = append_ints(f.phi_dsts, pd), phi_srcs = append_ints(f.phi_srcs, pv) };
-        (f3, f.phi_dsts.len)
-    } else { (f, m1) };
-    ir_push(f2, o, gi(src.types, idx, 0), m0, r1, m2, gi(src.imm, idx, 0), gi(src.secret, idx, 0))
-}
-
-local emit_pre_block(f0: IrFunc, fn: IrFunc, c: UnrollCandidate, vm: [int], bm: [int]) -> (IrFunc, int) {
-    (ps, pl, st) = (gi(fn.block_start, c.pre, 0), gi(fn.block_len, c.pre, 0), f0.ops.len);
-    f1 = loop k {
-        initial .g = f0;
-        while k < pl - 1;
-        g' = emit_remapped(g, fn, ps + k, vm, bm);
-    }.g;
-    (iv0, bnd, b) = (gi(vm, c.iv_init, c.iv_init), gi(vm, c.bound, c.bound), f1.ops.len);
-    f2 = ir_p(ir_p(f1, IR[#cmp], iv0, bnd, CC[#l], 0), IR[#sub], bnd, iv0, 0, 0);
-    f4 = ir_p(ir_p(f2, 0, 0, 0, 0, UK[#m4]), IR[#and], b + 1, b + 2, 0, 0);
-    f6 = ir_p(ir_p(f4, IR[#add], iv0, b + 3, 0, 0), IR[#select], b, b + 4, iv0, 0);
-    f8 = ir_p(ir_p(f6, IR[#cmp], iv0, b + 5, CC[#l], 0), IR[#br_if], b + 6, c.hdr, c.hdr + 3, 0);
-    (ir_close(f8, st), b + 5)
-}
-
-local bind_bps(vm: [int], hs: int, vs: [int]) -> [int] = loop j {
-    initial .m = vm;
-    while j < vs.len;
-    m' = si(m, hs + j, gi(vs, j, 0));
-}.m;
-
-local emit_unroll(f: IrFunc, s: IrFunc, c: UnrollCandidate, vm: [int], lm: int, p: UPlan) -> IrFunc {
-    (hs, bs, u_hs, nb) = (gi(s.block_start, c.hdr, 0), gi(s.block_start, c.body, 0), f.ops.len + 1, c.n_bp);
-    (ubps, tbps) = (for k in 0..<nb { u_hs + k }, for k in 0..<nb { gi(vm, hs, hs) + k });
-    init_m = for k in 0..<nb { gi(vm, gi(c.init_srcs, k, 0), 0) };
-    f2 = loop j {
-        initial .g = ir_close(ir_jmp(f, c.hdr + 1, ubps, init_m), f.ops.len);
-        while j < nb;
-        g' = ir_push(g, IR[#block_param], gi(s.types, hs + j, 0), 0, 0, 0, 0, gi(s.secret, hs + j, 0));
-    }.g;
-    f3 = ir_p(f2, IR[#cmp], u_hs + c.iv_slot, lm, CC[#l], 0);
-    f4 = ir_close(ir_p(f3, IR[#br_if], f2.ops.len, c.hdr + 2, c.hdr + 4, 0), u_hs);
+local emit_4x_body(f: IrFunc, s: IrFunc, c: UnrollCandidate, vm: [int], bps: [int], p: LuPlan) -> (
+    IrFunc,
+    [int],
+) {
+    (hs, bs, nb) = (gi(s.block_start, c.hdr, 0), gi(s.block_start, c.body, 0), c.n_bp);
     unr = loop u {
-        initial .g = f4;
-        initial .vals = ubps;
-        initial .z = bind_bps(vm, hs, ubps);
-        while u < UK[#u];
+        initial .g = f;
+        initial .vals = bps;
+        initial .z = lu_bind_bps(vm, hs, bps);
+        while u < LU_K[#u];
         cl = loop k {
             initial .h = g;
-            initial .m = bind_bps(vm, hs, vals);
+            initial .m = lu_bind_bps(vm, hs, vals);
             initial .zm = z;
             while k < c.body_ops;
             (idx, nv) = (bs + k, h.ops.len);
@@ -393,8 +191,8 @@ local emit_unroll(f: IrFunc, s: IrFunc, c: UnrollCandidate, vm: [int], lm: int, 
                 (o, v0) = (op(s, idx), gi(zm, a0(s, idx), 0));
                 v1 = if ir_uses_a1(o) then gi(m, a1(s, idx), 0) else 0;
                 d = gi(s.imm, idx, 0) + u * gi(p.b_d, k, 0);
-                ir_push(h, o, gi(s.types, idx, 0), v0, v1, 0, d, gi(s.secret, idx, 0))
-            } else { emit_remapped(h, s, idx, m, []) };
+                lu_ir_push(h, o, gi(s.types, idx, 0), v0, v1, 0, d, gi(s.secret, idx, 0))
+            } else { ir_push_mapped_inst(s, [], m, [], h, idx) };
             (m', zm') = (si(m, idx, nv), if u == 0 then si(zm, idx, nv) else zm);
         };
         (g', vals', z') = (cl.h, for k in 0..<nb { gi(cl.m, gi(c.back_srcs, k, 0), 0) }, cl.zm);
@@ -406,32 +204,56 @@ local emit_unroll(f: IrFunc, s: IrFunc, c: UnrollCandidate, vm: [int], lm: int, 
         stp = gi(p.bp_s, j, 0);
         if stp != 0 {
             vc = g.ops.len;
-            g1 = ir_p(g, 0, 0, 0, 0, stp * UK[#u]);
-            (g', vs') = (ir_p(g1, IR[#add], gi(ubps, j, 0), vc, 0, 0), si(vs, j, vc + 1));
+            g1 = lu_ir_p(g, 0, 0, 0, 0, stp * LU_K[#u]);
+            (g', vs') = (lu_ir_p(g1, IR[#add], gi(bps, j, 0), vc, 0, 0), si(vs, j, vc + 1));
         };
     };
-    f5 = ir_close(ir_jmp(fin.g, c.hdr + 1, ubps, fin.vs), f4.ops.len);
-    f6 = ir_close(ir_jmp(f5, c.hdr + UK[#ib], tbps, init_m), f5.ops.len);
-    ir_close(ir_jmp(f6, c.hdr + UK[#ib], tbps, ubps), f6.ops.len)
+    (fin.g, fin.vs)
+}
+
+local emit_pre_block(f0: IrFunc, fn: IrFunc, c: UnrollCandidate, vm: [int], bm: [int]) -> (IrFunc, int) {
+    (ps, pl, st) = (gi(fn.block_start, c.pre, 0), gi(fn.block_len, c.pre, 0), f0.ops.len);
+    f1 = loop k {
+        initial .g = f0;
+        while k < pl - 1;
+        g' = ir_push_mapped_inst(fn, [], vm, bm, g, ps + k);
+    }.g;
+    (iv0, bnd, b) = (gi(vm, c.iv_init, c.iv_init), gi(vm, c.bound, c.bound), f1.ops.len);
+    f2 = lu_ir_p(lu_ir_p(f1, IR[#cmp], iv0, bnd, CC[#l], 0), IR[#sub], bnd, iv0, 0, 0);
+    f4 = lu_ir_p(lu_ir_p(f2, 0, 0, 0, 0, LU_K[#m4]), IR[#and], b + 1, b + 2, 0, 0);
+    f6 = lu_ir_p(lu_ir_p(f4, IR[#add], iv0, b + 3, 0, 0), IR[#select], b, b + 4, iv0, 0);
+    f8 = lu_ir_p(lu_ir_p(f6, IR[#cmp], iv0, b + 5, CC[#l], 0), IR[#br_if], b + 6, c.hdr, c.hdr + 3, 0);
+    (lu_ir_close(f8, st), b + 5)
+}
+
+local emit_unroll(f: IrFunc, s: IrFunc, c: UnrollCandidate, vm: [int], lm: int, p: LuPlan) -> IrFunc {
+    (hs, u_hs, nb) = (gi(s.block_start, c.hdr, 0), f.ops.len + 1, c.n_bp);
+    (ubps, tbps) = (for k in 0..<nb { u_hs + k }, for k in 0..<nb { gi(vm, hs, hs) + k });
+    init_m = for k in 0..<nb { gi(vm, gi(c.init_srcs, k, 0), 0) };
+    f2 = loop j {
+        initial .g = lu_ir_close(lu_ir_jmp(f, c.hdr + 1, ubps, init_m), f.ops.len);
+        while j < nb;
+        g' = lu_ir_push(g, IR[#block_param], gi(s.types, hs + j, 0), 0, 0, 0, 0, gi(s.secret, hs + j, 0));
+    }.g;
+    f3 = lu_ir_p(f2, IR[#cmp], u_hs + c.iv_slot, lm, CC[#l], 0);
+    f4 = lu_ir_close(lu_ir_p(f3, IR[#br_if], f2.ops.len, c.hdr + 2, c.hdr + 4, 0), u_hs);
+    (g4, vs4) = emit_4x_body(f4, s, c, vm, ubps, p);
+    f5 = lu_ir_close(lu_ir_jmp(g4, c.hdr + 1, ubps, vs4), f4.ops.len);
+    f6 = lu_ir_close(lu_ir_jmp(f5, c.hdr + LU_K[#ib], tbps, init_m), f5.ops.len);
+    lu_ir_close(lu_ir_jmp(f6, c.hdr + LU_K[#ib], tbps, ubps), f6.ops.len)
 }
 
 local build_unroll4_ir(fn: IrFunc, c: UnrollCandidate) -> IrFunc {
-    (n, nb, hs, p) = (fn.ops.len, fn.num_blocks, gi(fn.block_start, c.hdr, 0), plan_unroll(fn, c));
+    p = lu_plan_unroll(fn, c.hdr, c.body, c.body_ops, c.n_bp, c.back_srcs);
+    (n, nb, hs) = (fn.ops.len, fn.num_blocks, gi(fn.block_start, c.hdr, 0));
     pe = gi(fn.block_start, c.pre, 0) + gi(fn.block_len, c.pre, 0);
-    dt = UK[#pa] + c.n_bp + UK[#u] * c.body_ops + p.cs + 6;
+    dt = LU_K[#pa] + c.n_bp + LU_K[#u] * c.body_ops + p.cs + 6;
     vmap = for i in 0..<n {
-        if i < pe - 1 then i else if i == pe - 1 then -1 else if i < hs then i + UK[#pa] else i + dt
+        if i < pe - 1 then i else if i == pe - 1 then -1 else if i < hs then i + LU_K[#pa] else i + dt
     };
-    bmap = for b in 0..<nb { if b < c.hdr then b else b + UK[#ib] };
-    z: [int] = [];
-    e = irb_finish(irb_new(fn.cryptosafe)) with {
-        host_features = fn.host_features,
-        num_blocks = 0,
-        block_start = z,
-        block_len = z,
-    };
+    bmap = for b in 0..<nb { if b < c.hdr then b else b + LU_K[#ib] };
     loop b {
-        initial .f = e;
+        initial .f = lu_empty_ir(fn);
         initial .lim = -1;
         while b < nb;
         fa = if b == c.hdr then emit_unroll(f, fn, c, vmap, lim, p) else f;
@@ -442,14 +264,105 @@ local build_unroll4_ir(fn: IrFunc, c: UnrollCandidate) -> IrFunc {
             g2 = loop k {
                 initial .g = fa;
                 while k < bl;
-                g' = emit_remapped(g, fn, bs + k, vmap, bmap);
+                g' = ir_push_mapped_inst(fn, [], vmap, bmap, g, bs + k);
             }.g;
-            f' = ir_close(g2, st);
+            f' = lu_ir_close(g2, st);
         };
     }.f
 }
 
-/// Applies fail-closed 4x counted-loop unrolling (up to 4 inner loops) with scalar epilogue to [fn].
+/// Exact-multiple 4x unrolling (`T >= 8 && T % 4 == 0`) with zero preheader `lim` math and zero epilogue.
+local build_unroll4_exact_ir(fn: IrFunc, c: UnrollCandidate) -> IrFunc {
+    p = lu_plan_unroll(fn, c.hdr, c.body, c.body_ops, c.n_bp, c.back_srcs);
+    (n, nb, hs, bs) = (
+        fn.ops.len,
+        fn.num_blocks,
+        gi(fn.block_start, c.hdr, 0),
+        gi(fn.block_start, c.body, 0),
+    );
+    (be, dt, bps) = (bs + c.body_ops + 1, 3 * c.body_ops + p.cs, for k in 0..<c.n_bp { hs + k });
+    vmap = for i in 0..<n { if i < bs then i else if i < be then -1 else i + dt };
+    loop b {
+        initial .f = lu_empty_ir(fn);
+        while b < nb;
+        if b == c.body {
+            st = f.ops.len;
+            (g4, vs4) = emit_4x_body(f, fn, c, vmap, bps, p);
+            f' = lu_ir_close(lu_ir_jmp(g4, c.hdr, bps, vs4), st);
+        } else {
+            (s0, l0, st) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0), f.ops.len);
+            g2 = loop k {
+                initial .g = f;
+                while k < l0;
+                g' = ir_push_mapped_inst(fn, [], vmap, [], g, s0 + k);
+            }.g;
+            f' = lu_ir_close(g2, st);
+        };
+    }.f
+}
+
+/// Fully unrolls a constant-trip loop (`1 <= trips <= 10`) directly into `pre`, eliminating `hdr` & `body`.
+local build_full_unroll_ir(fn: IrFunc, c: UnrollCandidate, trips: int) -> IrFunc {
+    (n, nb, ps, pl) = (fn.ops.len, fn.num_blocks, gi(fn.block_start, c.pre, 0), gi(fn.block_len, c.pre, 0));
+    (hs, hl, bs, bl) = (
+        gi(fn.block_start, c.hdr, 0),
+        gi(fn.block_len, c.hdr, 0),
+        gi(fn.block_start, c.body, 0),
+        gi(fn.block_len, c.body, 0),
+    );
+    (pe, add_n) = (ps + pl, trips * c.body_ops);
+    vm0 = for i in 0..<n {
+        if i < pe - 1 { i } else if i == pe - 1 { -1 } else if i < hs { i + add_n } else if i < hs + hl {
+            -1
+        } else if i < bs { i + add_n - hl } else if i < bs + bl { -1 } else { i + add_n - hl - bl }
+    };
+    bmap = for b in 0..<nb {
+        if b == c.hdr || b == c.body { -1 } else {
+            b - (if b > c.hdr then 1 else 0) - (if b > c.body then 1 else 0)
+        }
+    };
+    loop b {
+        initial .f = lu_empty_ir(fn);
+        initial .vm = vm0;
+        while b < nb;
+        if b == c.pre {
+            st = f.ops.len;
+            f1 = loop k {
+                initial .g = f;
+                while k < pl - 1;
+                g' = ir_push_mapped_inst(fn, [], vm, bmap, g, ps + k);
+            }.g;
+            unr = loop u {
+                initial .g = f1;
+                initial .vals = for k in 0..<c.n_bp { gi(vm, gi(c.init_srcs, k, 0), 0) };
+                while u < trips;
+                cl = loop k {
+                    initial .h = g;
+                    initial .m = lu_bind_bps(vm, hs, vals);
+                    while k < c.body_ops;
+                    (idx, nv) = (bs + k, h.ops.len);
+                    (h', m') = (ir_push_mapped_inst(fn, [], m, [], h, idx), si(m, idx, nv));
+                };
+                (g', vals') = (cl.h, for k in 0..<c.n_bp { gi(cl.m, gi(c.back_srcs, k, 0), 0) });
+            };
+            (f', vm') = (
+                lu_ir_close(lu_ir_jmp(unr.g, gi(bmap, c.exit_blk, 0), [], []), st),
+                lu_bind_bps(vm, hs, unr.vals),
+            );
+        } else if b != c.hdr && b != c.body {
+            (s0, l0, st) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0), f.ops.len);
+            g2 = loop k {
+                initial .g = f;
+                while k < l0;
+                g' = ir_push_mapped_inst(fn, [], vm, bmap, g, s0 + k);
+            }.g;
+            f' = lu_ir_close(g2, st);
+        };
+    }.f
+}
+
+/// Applies fail-closed smart counted-loop unrolling (full unroll for tiny constant-trip loops, exact-4x
+/// without epilogue, and general 4x + scalar epilogue) up to 4 inner loops in [fn].
 optimize_loop_unroll4_with_stats(fn: IrFunc, max_body_ops: int) -> (IrFunc, UnrollStats) = if fn.cryptosafe {
     (fn, mk_st(0, 0, 0, 1, 0))
 } else {
@@ -458,25 +371,47 @@ optimize_loop_unroll4_with_stats(fn: IrFunc, max_body_ops: int) -> (IrFunc, Unro
         initial .lu = 0;
         initial .bc = 0;
         initial .go = true;
-        while step < UK[#ml] && go;
-        match analyze_unroll_candidate(cur, max_body_ops) {
-            #none -> {
-                go' = false;
-            },
-            cand -> {
-                out = build_unroll4_ir(cur, cand);
+        while step < LU_K[#ml] && go;
+        (fc, tr) = find_cand(cur, max_body_ops, true);
+        match fc {
+            (c is UnrollCandidate) -> {
+                out = build_full_unroll_ir(cur, c, tr);
                 if ir_validate(out) is [int] {
-                    (cur', lu', bc') = (out, lu + 1, bc + cand.body_ops * 4);
+                    (cur', lu', bc') = (out, lu + 1, bc + c.body_ops * tr);
                 } else {
                     go' = false;
                 };
+            },
+            #none -> match analyze_unroll_candidate(cur, max_body_ops) {
+                #none -> {
+                    go' = false;
+                },
+                cand -> {
+                    (k0, v0) = lu_c64(cur, cand.iv_init);
+                    (k1, v1) = lu_c64(cur, cand.bound);
+                    lm = LU_K[#lim];
+                    ex4 = k0
+                        && k1
+                        && v0 >= 0 - lm
+                        && v0 <= lm
+                        && v1 >= 0 - lm
+                        && v1 <= lm
+                        && v1 - v0 >= 8
+                        && (v1 - v0) mod 4 == 0;
+                    out = if ex4 then build_unroll4_exact_ir(cur, cand) else build_unroll4_ir(cur, cand);
+                    if ir_validate(out) is [int] {
+                        (cur', lu', bc') = (out, lu + 1, bc + cand.body_ops * 4);
+                    } else {
+                        go' = false;
+                    };
+                },
             },
         };
     };
     if r.lu > 0 then (r.cur, mk_st(r.lu, r.lu, r.bc, 0, 0)) else (fn, mk_st(1, 0, 0, 0, 1))
 };
 
-/// Applies fail-closed 4x counted-loop unrolling with scalar epilogue to [fn]. Skips `@cryptosafe` verbatim.
+/// Applies fail-closed counted-loop unrolling to [fn]. Skips `@cryptosafe` verbatim.
 optimize_loop_unroll4(fn: IrFunc, max_body_ops: int) -> IrFunc {
     (out, _) = optimize_loop_unroll4_with_stats(fn, max_body_ops);
     out

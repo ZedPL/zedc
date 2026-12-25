@@ -1,0 +1,496 @@
+//! Pure-Zed IR, `x64_full` `mop_verify`, and live runtime regression tests for memory/FP/int/scalar LICM,
+//! read-only flat-array loop hoisting & versioning, and integer address reassociation (`PortCaps = []`).
+//!
+//! Verifies:
+//! 1. Loop-invariant `f64`/int/flat-array load hoisting & address reassociation across `ir_opt_f64_mem`,
+//!    `ir_opt_int_licm`, `ir_opt_fp_licm`, and `ir_opt_licm_scalar` with `ir_validate` + `mop_verify`.
+//! 2. Negative controls: aliasing/mutating stores block invariant hoisting across all 4 passes; strict
+//!    non-associative IEEE-754 `f64` evaluation order is preserved (IR + runtime); `@cryptosafe` functions
+//!    are skipped verbatim across all 4 passes.
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, gi};
+import decode.{decode_stream};
+import inst.{CC};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import lower_bigint.{IR_INT_CHECKED};
+import pipeline.{compile_and_verify_fn};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_block_param,
+    irb_close_block,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_finish,
+    irb_load_i64,
+    irb_new,
+    irb_open_block,
+    irb_param,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+    irb_push_call_args,
+    irb_store_i64,
+};
+import stage1_driver.ir_opt_f64_mem.{optimize_f64_mem_fn, optimize_f64_mem_workspace};
+import stage1_driver.ir_opt_fp_licm.{optimize_fp_licm_fn, optimize_fp_licm_workspace};
+import stage1_driver.ir_opt_int_licm.{optimize_int_licm_fn, optimize_int_licm_workspace};
+import stage1_driver.ir_opt_licm_scalar.{optimize_licm_scalar_fn, optimize_licm_scalar_workspace};
+import stage1_driver.lower_arr_fast.{emit_fast_flat_arr_get_checked};
+import stage1_driver.lower_frames.{Emit, ExtPool, ext_pool_intern, ext_pool_new};
+import x64_abi_consts.{ABI};
+
+local FK = { #f1 -> 4607182418800017408, #f2 -> 4611686018427387904, #oob -> 841998227 };
+
+local is_valid_ir(fn: IrFunc) -> bool = ir_validate(fn) is [int];
+
+local x64_code(fn: IrFunc) -> [int] | #fail = match compile_and_verify_fn(
+    fn,
+    ABI[#ra_max_callee_gprs],
+    ABI[#ra_max_caller_gprs],
+    ABI[#ra_max_xmms],
+    0,
+    0,
+) {
+    (#invalidIr | #cryptoViolation | #decodeError | #isaViolation | #meetsViolation | #ctViolation) -> #fail,
+    cu -> cu.unit.code,
+};
+
+local x64_ok(fn: IrFunc) -> bool = match x64_code(fn) { #fail -> false, _ -> true };
+
+local em(b: IrBuilder, o: int, ty: int, x0: int, x1: int, x2: int, w: int) -> (IrBuilder, int) {
+    irb_emit(b, o, ty, x0, x1, x2, w, 0)
+}
+
+local cf64(b: IrBuilder, bits: int) -> (IrBuilder, int) = em(b, IR[#const_f64], TY[#f64], 0, 0, 0, bits);
+
+local close_loop(
+    b: IrBuilder,
+    l: (int, int, int, int, int),
+    ini: (int, int),
+    nx: (int, int),
+    ty: int,
+) -> IrFunc {
+    (br, j_pre, hdr, iv, acc) = l;
+    (z0, a0) = ini;
+    (iv1, acc1) = nx;
+    (b1, j_bk) = irb_emit_jmp_placeholder(b);
+    (b2, ex) = irb_open_block(b1);
+    (b3, _) = em(b2, IR[#ret], ty, acc, 0, 0, 0);
+    b4 = irb_patch_jmp_phi(irb_patch_br_else(irb_close_block(b3), br, ex), j_pre, hdr, [iv, acc], [z0, a0]);
+    irb_finish(irb_patch_jmp_phi(b4, j_bk, hdr, [iv, acc], [iv1, acc1]))
+}
+
+local count_op_blk(fn: IrFunc, blk: int, target: int) -> int {
+    (s, bl) = (gi(fn.block_start, blk, 0), gi(fn.block_len, blk, 0));
+    loop k {
+        initial .c = 0;
+        while k < bl;
+        c' = c + (if gi(fn.ops, s + k, -1) == target then 1 else 0);
+    }.c
+}
+
+local count_op_all(fn: IrFunc, target: int) -> int = loop i {
+    initial .c = 0;
+    while i < fn.ops.len;
+    c' = c + (if gi(fn.ops, i, -1) == target then 1 else 0);
+}.c;
+
+local ir_exact_eq(a: IrFunc, b: IrFunc) -> bool = a.num_blocks == b.num_blocks
+    && a.ops == b.ops
+    && a.types == b.types
+    && a.a0 == b.a0
+    && a.a1 == b.a1
+    && a.a2 == b.a2
+    && a.imm == b.imm;
+
+local open_hdr(b: IrBuilder, pn: int, acc_ty: int, hp: int, ho: int) -> (
+    IrBuilder,
+    int,
+    int,
+    int,
+    int,
+    int,
+    int,
+) {
+    (b1, j_pre) = irb_emit_jmp_placeholder(b);
+    (b2, hdr) = irb_open_block(b1);
+    (b3, iv) = irb_block_param(b2);
+    (b4, acc) = em(b3, IR[#block_param], acc_ty, 0, 0, 0, 0);
+    (b4b, hld) = if hp >= 0 then irb_load_i64(b4, hp, ho) else (b4, -1);
+    (b5, cmp) = em(b4b, IR[#cmp], TY[#i64], iv, pn, CC[#l], 0);
+    (b6, br) = irb_emit_br_placeholder(b5, cmp, b5.cur_block + 1);
+    (b7, _) = irb_open_block(b6);
+    (b7, j_pre, hdr, iv, acc, br, hld)
+}
+
+/// Builds a loop with pre-deref `p_base[16]`, optional aliasing store (`with_store`), and body
+/// `load_i64(p_base, 8) -> s1_f64_from_bits` added into an `f64` accumulator.
+local build_f64_prederef_loop(cs: bool, with_store: bool) -> (IrFunc, ExtPool) {
+    (ex1, sym_from) = ext_pool_intern(ext_pool_new(), 2, "s1_f64_from_bits");
+    (b0, pn) = irb_param(irb_new(cs), 0, 0);
+    (b1, pb) = irb_param(b0, 1, 0);
+    (b2, pal) = irb_param(b1, 2, 0);
+    (b3, z0) = irb_const_i64(b2, 0);
+    (b4, one) = irb_const_i64(b3, 1);
+    (b5, zf) = cf64(b4, 0);
+    (b6, _) = irb_load_i64(b5, pb, 16);
+    (b13, j_pre, hdr, iv, acc, br, _) = open_hdr(b6, pn, TY[#f64], -1, 0);
+    b14 = if with_store then irb_store_i64(b13, pal, iv, 8) else b13;
+    (b15, raw) = irb_load_i64(b14, pb, 8);
+    (b16, cs0, cl0) = irb_push_call_args(b15, [raw]);
+    (b17, fv) = em(b16, IR[#call], TY[#f64], sym_from, cs0, cl0, 0);
+    (b18, acc1) = em(b17, IR[#fadd], TY[#f64], acc, fv, 0, 0);
+    (b19, iv1) = em(b18, IR[#add], TY[#i64], iv, one, 0, 0);
+    (close_loop(b19, (br, j_pre, hdr, iv, acc), (z0, zf), (iv1, acc1), TY[#f64]), ex1)
+}
+
+/// Builds a counted loop (`0..<n`) reading `arr[iv]` via `emit_fast_flat_arr_get_checked`, optionally with a
+/// mutating `store_i64` in the body.
+local build_flat_arr_loop(cs: bool, with_store: bool) -> (IrFunc, ExtPool) {
+    (b0, pn) = irb_param(irb_new(cs), 0, 0);
+    (b1, parr) = irb_param(b0, 1, 0);
+    (b2, pal) = irb_param(b1, 2, 0);
+    (b3, z0) = irb_const_i64(b2, 0);
+    (b4, one) = irb_const_i64(b3, 1);
+    (b5, oob) = irb_const_i64(b4, FK[#oob]);
+    (b12, j_pre, hdr, iv, acc, br, _) = open_hdr(b5, pn, TY[#i64], -1, 0);
+    b13 = if with_store then irb_store_i64(b12, pal, iv, 0) else b12;
+    (em1, _, elem) = emit_fast_flat_arr_get_checked(
+        2,
+        Emit(b: b13, exts: ext_pool_new()),
+        parr,
+        #f64,
+        iv,
+        oob,
+    );
+    (b14, acc1) = em(em1.b, IR[#add], TY[#i64], acc, elem, 0, 0);
+    (b15, iv1) = em(b14, IR[#add], TY[#i64], iv, one, 0, IR_INT_CHECKED);
+    (close_loop(b15, (br, j_pre, hdr, iv, acc), (z0, z0), (iv1, acc1), TY[#i64]), em1.exts)
+}
+
+/// Builds a loop with pre-deref `p_base[16]`, body `load_i64(p_base, 8)`, reassociable `(inv1 + iv) + inv2`,
+/// and scaled base+offset `p_base + ((inv_off + iv) << 3)` alongside `p_base + (iv << 3)`.
+local build_int_licm_reassoc_loop(cs: bool, with_store: bool) -> IrFunc {
+    (b0, pn) = irb_param(irb_new(cs), 0, 0);
+    (b1, pb) = irb_param(b0, 1, 0);
+    (b2, p1) = irb_param(b1, 2, 0);
+    (b3, p2) = irb_param(b2, 3, 0);
+    (b4, z0) = irb_const_i64(b3, 0);
+    (b5, one) = irb_const_i64(b4, 1);
+    (b6, c3) = irb_const_i64(b5, 3);
+    (b7, _) = irb_load_i64(b6, pb, 16);
+    (b14, j_pre, hdr, iv, acc, br, _) = open_hdr(b7, pn, TY[#i64], -1, 0);
+    b15 = if with_store then irb_store_i64(b14, p2, iv, 8) else b14;
+    (b16, ld8) = irb_load_i64(b15, pb, 8);
+    (b17, t1) = em(b16, IR[#add], TY[#i64], p1, iv, 0, 0);
+    (b18, t2) = em(b17, IR[#add], TY[#i64], t1, p2, 0, 0);
+    (b19, sh0) = em(b18, IR[#shl], TY[#i64], iv, c3, 0, 0);
+    (b20, ptr0) = em(b19, IR[#add], TY[#i64], pb, sh0, 0, 0);
+    (b21, idx1) = em(b20, IR[#add], TY[#i64], iv, p1, 0, 0);
+    (b22, sh1) = em(b21, IR[#shl], TY[#i64], idx1, c3, 0, 0);
+    (b23, ptr1) = em(b22, IR[#add], TY[#i64], pb, sh1, 0, 0);
+    (b24, s0) = em(b23, IR[#add], TY[#i64], ld8, t2, 0, 0);
+    (b25, s1) = em(b24, IR[#add], TY[#i64], ptr0, ptr1, 0, 0);
+    (b26, s2) = em(b25, IR[#add], TY[#i64], s0, s1, 0, 0);
+    (b27, acc1) = em(b26, IR[#add], TY[#i64], acc, s2, 0, 0);
+    (b28, iv1) = em(b27, IR[#add], TY[#i64], iv, one, 0, 0);
+    close_loop(b28, (br, j_pre, hdr, iv, acc), (z0, z0), (iv1, acc1), TY[#i64])
+}
+
+/// Builds a loop with pre-deref `load_f64(pb, 16)`, header `1.0 / sqrt(pd)`, body pre-deref `load_f64(pb, 8)`
+/// and `acc / 2.0`, optionally injecting an aliasing `store_i64` in the body.
+local build_fp_prederef_loop(cs: bool, with_store: bool) -> IrFunc {
+    (b0, pn) = irb_param(irb_new(cs), 0, 0);
+    (b1, pb) = irb_param(b0, 1, 0);
+    (b2, pal) = irb_param(b1, 2, 0);
+    (b3, pd) = em(b2, IR[#param], TY[#f64], 3, 0, 0, 0);
+    (b4, z0) = irb_const_i64(b3, 0);
+    (b5, one) = irb_const_i64(b4, 1);
+    (b6, zf) = cf64(b5, 0);
+    (b7, _) = em(b6, IR[#load_f64], TY[#f64], pb, 0, 0, 16);
+    (b8, j_pre) = irb_emit_jmp_placeholder(b7);
+    (b9, hdr) = irb_open_block(b8);
+    (b10, iv) = irb_block_param(b9);
+    (b11, acc) = em(b10, IR[#block_param], TY[#f64], 0, 0, 0, 0);
+    (b12, c1) = cf64(b11, FK[#f1]);
+    (b13, sq) = em(b12, IR[#fsqrt], TY[#f64], pd, 0, 0, 0);
+    (b14, inv_r) = em(b13, IR[#fdiv], TY[#f64], c1, sq, 0, 0);
+    (b15, cmp) = em(b14, IR[#cmp], TY[#i64], iv, pn, CC[#l], 0);
+    (b16, br) = irb_emit_br_placeholder(b15, cmp, b15.cur_block + 1);
+    (b17, _) = irb_open_block(b16);
+    b18 = if with_store then irb_store_i64(b17, pal, iv, 8) else b17;
+    (b19, ld8) = em(b18, IR[#load_f64], TY[#f64], pb, 0, 0, 8);
+    (b20, c2) = cf64(b19, FK[#f2]);
+    (b21, half) = em(b20, IR[#fdiv], TY[#f64], acc, c2, 0, 0);
+    (b22, s1) = em(b21, IR[#fadd], TY[#f64], half, ld8, 0, 0);
+    (b23, acc1) = em(b22, IR[#fadd], TY[#f64], s1, inv_r, 0, 0);
+    (b24, iv1) = em(b23, IR[#add], TY[#i64], iv, one, 0, 0);
+    close_loop(b24, (br, j_pre, hdr, iv, acc), (z0, zf), (iv1, acc1), TY[#f64])
+}
+
+/// Builds a loop with non-associative `((pa + i2f(iv)) + pb)` where `pa` and `pb` are loop-invariant `f64`s.
+local build_nonassoc_f64_loop() -> IrFunc {
+    (b0, pn) = irb_param(irb_new(false), 0, 0);
+    (b1, pa) = em(b0, IR[#param], TY[#f64], 1, 0, 0, 0);
+    (b2, pb) = em(b1, IR[#param], TY[#f64], 2, 0, 0, 0);
+    (b3, z0) = irb_const_i64(b2, 0);
+    (b4, one) = irb_const_i64(b3, 1);
+    (b5, zf) = cf64(b4, 0);
+    (b12, j_pre, hdr, iv, acc, br, _) = open_hdr(b5, pn, TY[#f64], -1, 0);
+    (b13, ivf) = em(b12, IR[#i2f], TY[#f64], iv, 0, 0, 0);
+    (b14, s1) = em(b13, IR[#fadd], TY[#f64], pa, ivf, 0, 0);
+    (b15, s2) = em(b14, IR[#fadd], TY[#f64], s1, pb, 0, 0);
+    (b16, acc1) = em(b15, IR[#fadd], TY[#f64], acc, s2, 0, 0);
+    (b17, iv1) = em(b16, IR[#add], TY[#i64], iv, one, 0, 0);
+    close_loop(b17, (br, j_pre, hdr, iv, acc), (z0, zf), (iv1, acc1), TY[#f64])
+}
+
+/// Test 1: `ir_opt_f64_mem` fuses `load_i64 + s1_f64_from_bits -> load_f64`, hoists pre-deref `load_f64` and
+/// read-only flat-array header chains into preheader, and passes `ir_validate` + `mop_verify`.
+local test_f64_mem_hoist_pos() -> bool {
+    (ir0, ex0) = build_f64_prederef_loop(false, false);
+    (opt0, st0) = optimize_f64_mem_fn(ir0, ex0, 2);
+    ok_ld = is_valid_ir(opt0)
+        && st0.from_bits_rewritten == 1
+        && st0.loads_fused == 1
+        && count_op_blk(opt0, 0, IR[#load_f64]) == 1
+        && count_op_blk(opt0, 2, IR[#load_f64]) == 0
+        && x64_ok(opt0);
+    (ir1, ex1) = build_flat_arr_loop(false, false);
+    (opt1, _) = optimize_f64_mem_fn(ir1, ex1, 2);
+    ok_arr = is_valid_ir(ir1)
+        && is_valid_ir(opt1)
+        && count_op_all(opt1, IR[#load_i64]) >= 4
+        && opt1.num_blocks > ir1.num_blocks
+        && x64_ok(opt1);
+    ok_ld && ok_arr
+}
+
+/// Test 2: `ir_opt_int_licm` hoists pre-deref `load_i64`, reassociates & hoists invariant integer/scaled
+/// address additions, versions hoisted read-only flat-array loops into unchecked fast loops, and validates.
+local test_int_licm_pos() -> bool {
+    ir0 = build_int_licm_reassoc_loop(false, false);
+    (opt0, st0) = optimize_int_licm_fn(ir0);
+    ok_re = is_valid_ir(opt0)
+        && st0.loads_hoisted == 1
+        && st0.alu_hoisted >= 2
+        && count_op_blk(opt0, 0, IR[#load_i64]) == 2
+        && count_op_blk(opt0, 2, IR[#load_i64]) == 0
+        && x64_ok(opt0);
+    (arr0, ex1) = build_flat_arr_loop(false, false);
+    (arr_h, _) = optimize_f64_mem_fn(arr0, ex1, 2);
+    (arr_v, _) = optimize_int_licm_fn(arr_h);
+    ok_ver = is_valid_ir(arr_v) && arr_v.num_blocks > arr_h.num_blocks && x64_ok(arr_v);
+    ok_re && ok_ver
+}
+
+/// Test 3: `ir_opt_fp_licm` & `ir_opt_licm_scalar` hoist pre-deref `load_f64`/`load_i64`, header
+/// `1.0 / sqrt(d)`, and rewrite `/ 2.0 -> * 0.5`, passing `ir_validate` + `mop_verify`.
+local test_fp_and_scalar_licm_pos() -> bool {
+    fp0 = build_fp_prederef_loop(false, false);
+    (fp1, sf) = optimize_fp_licm_fn(fp0);
+    ok_fp = is_valid_ir(fp1)
+        && sf.div_pow2_rewritten == 1
+        && sf.loads_hoisted == 1
+        && sf.fp_ops_hoisted >= 2
+        && count_op_blk(fp1, 0, IR[#load_f64]) == 2
+        && count_op_blk(fp1, 2, IR[#load_f64]) == 0
+        && x64_ok(fp1);
+    (sc1, ss) = optimize_licm_scalar_fn(fp0);
+    ok_sc = is_valid_ir(sc1)
+        && ss.loads_hoisted == 1
+        && count_op_blk(sc1, 0, IR[#load_f64]) == 2
+        && count_op_blk(sc1, 2, IR[#load_f64]) == 0
+        && x64_ok(sc1);
+    in0 = build_int_licm_reassoc_loop(false, false);
+    (sc2, ss2) = optimize_licm_scalar_fn(in0);
+    ok_sc_i = is_valid_ir(sc2)
+        && ss2.loads_hoisted == 1
+        && count_op_blk(sc2, 2, IR[#load_i64]) == 0
+        && x64_ok(sc2);
+    ok_fp && ok_sc && ok_sc_i
+}
+
+/// Test 4 (Negative Control): Aliasing/mutating stores block invariant load hoisting and flat-array
+/// hoisting/versioning across all 4 passes.
+local test_neg_aliasing_store_blocks_hoist() -> bool {
+    (f64_s, ex0) = build_f64_prederef_loop(false, true);
+    (f64_o, _) = optimize_f64_mem_fn(f64_s, ex0, 2);
+    ok_f64 = is_valid_ir(f64_o)
+        && count_op_blk(f64_o, 0, IR[#load_f64]) == 0
+        && count_op_blk(f64_o, 2, IR[#load_f64]) == 1;
+    (arr_s, ex1) = build_flat_arr_loop(false, true);
+    (arr_o, _) = optimize_f64_mem_fn(arr_s, ex1, 2);
+    (arr_i, _) = optimize_int_licm_fn(arr_o);
+    ok_arr = is_valid_ir(arr_o)
+        && is_valid_ir(arr_i)
+        && arr_o.num_blocks == arr_s.num_blocks
+        && arr_i.num_blocks == arr_s.num_blocks;
+    int_s = build_int_licm_reassoc_loop(false, true);
+    (int_o, si_s) = optimize_int_licm_fn(int_s);
+    ok_int = is_valid_ir(int_o) && si_s.loads_hoisted == 0 && count_op_blk(int_o, 2, IR[#load_i64]) == 1;
+    fp_s = build_fp_prederef_loop(false, true);
+    (fp_o, sf_s) = optimize_fp_licm_fn(fp_s);
+    (sc_o, ss_s) = optimize_licm_scalar_fn(fp_s);
+    ok_fp = is_valid_ir(fp_o) && sf_s.loads_hoisted == 0 && count_op_blk(fp_o, 2, IR[#load_f64]) == 1;
+    ok_sc = is_valid_ir(sc_o) && ss_s.loads_hoisted == 0 && count_op_blk(sc_o, 2, IR[#load_f64]) == 1;
+    ok_f64 && ok_arr && ok_int && ok_fp && ok_sc
+}
+
+/// Test 5 (Negative Control): Strict IEEE-754 non-associative `f64` evaluation order is preserved in IR
+/// across all 4 passes and at live runtime (`(1e16 + 1.0) + (-1e16) == 0.0 != 1.0`).
+local test_neg_strict_f64_order() -> bool {
+    ir0 = build_nonassoc_f64_loop();
+    (o1, _) = optimize_f64_mem_fn(ir0, ext_pool_new(), 2);
+    (o2, _) = optimize_int_licm_fn(o1);
+    (o3, sf) = optimize_fp_licm_fn(o2);
+    (o4, ss) = optimize_licm_scalar_fn(o3);
+    ir_ok = is_valid_ir(o4)
+        && sf.fp_ops_hoisted == 0
+        && ss.alu_hoisted == 0
+        && count_op_blk(o4, 0, IR[#fadd]) == 0
+        && count_op_blk(o4, 2, IR[#fadd]) == 3
+        && x64_ok(o4);
+    (big, neg_big) = (10000000000000000.0, 0.0 - 10000000000000000.0);
+    rt_l = loop i {
+        initial .s = 0.0;
+        while i < 8;
+        s' = s + (big + 1.0 + neg_big);
+    }.s;
+    rt_r = loop i {
+        initial .s = 0.0;
+        while i < 8;
+        s' = s + (big + neg_big + 1.0);
+    }.s;
+    ir_ok && rt_l == 0.0 && rt_r == 8.0
+}
+
+local cs_ok(ws: [IrFunc], orig: IrFunc, sk: int) -> bool = sk == 1
+    && ir_exact_eq(ws[0], orig)
+    && is_valid_ir(ws[0]);
+
+/// Test 6 (Negative Control): `@cryptosafe` functions are skipped verbatim across all 4 workspace passes.
+local test_neg_cryptosafe_skipped() -> bool {
+    (cs_f64, ex0) = build_f64_prederef_loop(true, false);
+    (cs_int, cs_fp) = (build_int_licm_reassoc_loop(true, false), build_fp_prederef_loop(true, false));
+    (w1, s1) = optimize_f64_mem_workspace([cs_f64], ex0, 2);
+    (w2, s2) = optimize_int_licm_workspace([cs_int]);
+    (w3, s3) = optimize_fp_licm_workspace([cs_fp]);
+    (w4, s4) = optimize_licm_scalar_workspace([cs_fp]);
+    cs_ok(w1, cs_f64, s1.fns_skipped_cryptosafe)
+        && cs_ok(w2, cs_int, s2.fns_skipped_cryptosafe)
+        && cs_ok(w3, cs_fp, s3.fns_skipped_cryptosafe)
+        && cs_ok(w4, cs_fp, s4.fns_skipped_cryptosafe)
+}
+
+local dot_strided_rt(u: [f64], x: [f64], n: int) -> f64 = loop t {
+    initial .s = 0.0;
+    while t < n;
+    s' = s
+        + (u[3 + t * 3] else #outOfBounds -> @sentinel 0.0)
+            * (x[3 + t * 2] else #outOfBounds -> @sentinel 0.0);
+}.s;
+
+local dot4_rt(a: [f64], p: [f64], sr: int, wo: int, k: int) -> f64 = loop {
+    initial .i = 0;
+    initial .s = 0.0;
+    while i + 3 < k && sr + i + 3 < a.len && wo + i + 3 < p.len;
+    (u, q) = (sr + i, wo + i);
+    s' = s + a[u] * p[q] + a[u + 1] * p[q + 1] + a[u + 2] * p[q + 2] + a[u + 3] * p[q + 3];
+    i' = i + 4;
+}.s;
+
+/// Test 7: Live runtime read-only flat-array dot product (unit, strided, 4-way unrolled) and aliased mutation
+/// check (zero RC leaks/traps).
+local test_runtime_ro_and_mut_arrays() -> bool {
+    xs = for i in 0..<64 { 0.25 * f64(i + 1) };
+    ys = for i in 0..<64 { 32.0 - 0.5 * f64(i) };
+    dot = loop i {
+        initial .acc = 0.0;
+        while i < 64;
+        acc' = acc + (xs[i] else #outOfBounds -> @sentinel 0.0) * (ys[i] else #outOfBounds -> @sentinel 0.0);
+    }.acc;
+    sdot = dot_strided_rt(xs, ys, 8);
+    d4 = dot4_rt(xs, ys, 0, 0, 64);
+    mut_sum = loop i {
+        initial .arr = for k in 0..<16 { k + 1 };
+        initial .tot = 0;
+        while i < 16;
+        cur = arr[i] else #outOfBounds -> @sentinel 0;
+        nxt = arr.set(i, cur * 2);
+        (arr', tot') = (nxt, tot + (nxt[i] else #outOfBounds -> @sentinel 0));
+    }.tot;
+    dot == 5720.0 && d4 == 5720.0 && sdot == 751.5 && mut_sum == 272
+}
+
+local has_bad_add3_x64(f: IrFunc) -> bool = match x64_code(f) {
+    #fail -> true,
+    code -> match decode_stream(code) {
+        #decodeError -> true,
+        ins -> loop k {
+            initial .bad = false;
+            while k < ins.len && !bad;
+            it = ins[k];
+            bad' = it.op == EXT_OP[#lea_sib] && it.scale == 0 && it.disp == 8;
+        }.bad,
+    },
+};
+
+/// Test 8 (Red-Then-Green): `mm_nt`/`mv_fwd` 4-way scaled load (`base + ((iv+1)<<3)`) folds offset `+8` into
+/// `load_f64(ptr0, 8)` (never emitting SIB-skip + `add3` hazard) and `s1_rc_dup` blocks `-16` RC hoist.
+local test_red_green_sib_add3_and_rc_neg() -> bool {
+    (b0, pn) = irb_param(irb_new(false), 0, 0);
+    (b1, pb) = irb_param(b0, 1, 0);
+    (b2, z0) = irb_const_i64(b1, 0);
+    (b3, c1) = irb_const_i64(b2, 1);
+    (b4, c3) = irb_const_i64(b3, 3);
+    (b5, zf) = cf64(b4, 0);
+    (b12, j_pre, hdr, iv, acc, br, _) = open_hdr(b5, pn, TY[#f64], -1, 0);
+    (b13, sh0) = em(b12, IR[#shl], TY[#i64], iv, c3, 0, 0);
+    (b14, ptr0) = em(b13, IR[#add], TY[#i64], pb, sh0, 0, 0);
+    (b15, v0) = em(b14, IR[#load_f64], TY[#f64], ptr0, 0, 0, 0);
+    (b16, iv1) = em(b15, IR[#add], TY[#i64], iv, c1, 0, 0);
+    (b17, sh1) = em(b16, IR[#shl], TY[#i64], iv1, c3, 0, 0);
+    (b18, ptr1) = em(b17, IR[#add], TY[#i64], pb, sh1, 0, 0);
+    (b19, v1) = em(b18, IR[#load_f64], TY[#f64], ptr1, 0, 0, 0);
+    (b20, s1) = em(b19, IR[#fadd], TY[#f64], acc, v0, 0, 0);
+    (b21, acc1) = em(b20, IR[#fadd], TY[#f64], s1, v1, 0, 0);
+    (b22, ivn) = em(b21, IR[#add], TY[#i64], iv, c1, 0, 0);
+    ir0 = close_loop(b22, (br, j_pre, hdr, iv, acc), (z0, zf), (ivn, acc1), TY[#f64]);
+    (opt, _) = optimize_int_licm_fn(ir0);
+    has_ld8 = loop i {
+        initial .h = false;
+        while i < opt.ops.len && !h;
+        h' = gi(opt.ops, i, -1) == IR[#load_f64] && gi(opt.imm, i, 0) == 8;
+    }.h;
+    (ex_rc, sym_dup) = ext_pool_intern(ext_pool_new(), 2, "s1_rc_dup");
+    (r0, rn) = irb_param(irb_new(false), 0, 0);
+    (r1, rp) = irb_param(r0, 1, 0);
+    (r2, rz) = irb_const_i64(r1, 0);
+    (r3, r1c) = irb_const_i64(r2, 1);
+    (r11, rjp, rhdr, riv, racc, rbr, rld) = open_hdr(r3, rn, TY[#i64], rp, -16);
+    (r13, rcs, rcl) = irb_push_call_args(r11, [rp]);
+    (r14, _) = em(r13, IR[#call], TY[#i64], sym_dup, rcs, rcl, 0);
+    (r15, ra1) = em(r14, IR[#add], TY[#i64], racc, rld, 0, 0);
+    (r16, ri1) = em(r15, IR[#add], TY[#i64], riv, r1c, 0, 0);
+    rc_ir = close_loop(r16, (rbr, rjp, rhdr, riv, racc), (rz, rz), (ri1, ra1), TY[#i64]);
+    (rc_opt, _) = optimize_f64_mem_fn(rc_ir, ex_rc, 2);
+    rc_ok = is_valid_ir(rc_opt) && count_op_blk(rc_opt, 0, IR[#load_i64]) == 0;
+    is_valid_ir(opt) && has_ld8 && !has_bad_add3_x64(opt) && rc_ok
+}
+
+local b2i(c: bool, bit: int) -> int = if c then 0 else bit;
+
+/// Entry point returning `0` iff all positive, negative-control, and live runtime tests pass.
+main() -> int = b2i(test_f64_mem_hoist_pos(), 1)
+    + b2i(test_int_licm_pos(), 2)
+    + b2i(test_fp_and_scalar_licm_pos(), 4)
+    + b2i(test_neg_aliasing_store_blocks_hoist(), 8)
+    + b2i(test_neg_strict_f64_order(), 16)
+    + b2i(test_neg_cryptosafe_skipped(), 32)
+    + b2i(test_runtime_ro_and_mut_arrays(), 64)
+    + b2i(test_red_green_sib_add3_and_rc_neg(), 128);

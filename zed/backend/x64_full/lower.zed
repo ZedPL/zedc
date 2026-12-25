@@ -5,17 +5,38 @@
 //! Pure module (`PortCaps = []`). Lowers validated `IrFunc` + `RegAllocPlan` into canonical x86-64 machine
 //! bytes and structured relocations (`R_X86_64_64`, `R_X86_64_PC32`, `R_X86_64_PLT32`).
 
-import bytes_util.{append_ints, fill_ints, fits_i32, gi, si};
+PortCaps = [];
+
+import bytes_util.{append_ints, fits_i32, gi, si};
+import clever_opt.{BIT_IDIOM};
 import inst.{OP, REG, inst_mem, inst_ri, inst_rr, inst_zero, mk_inst};
 import ir.{IR, IrFunc, RegAllocPlan, TY, ir_is_term};
 import isa_tiers.{FEAT, isa_has_features};
-import liveness.{call_out_stack_slots, cold_save_fits, is_cold_preserving_call};
-import lower_abi.{emit_prologue_opt, marshal_call_args};
+import lower_abi.{emit_prologue_lean, marshal_call_args};
 import lower_bigint.{BI_RELOC, is_checked_int_op};
+import lower_clever.{
+    x64_analyze_opt_aux,
+    x64_emit_bit_idiom,
+    x64_emit_bit_test_flags,
+    x64_emit_seg_entry,
+    x64_lower_seg_guard_hot,
+};
+import lower_clever_helpers.{
+    BiSegRunSt,
+    X64OptAuxPlan,
+    x64_append_bi_cold_segs,
+    x64_emit_rodata_op,
+    x64_empty_bi_run,
+    x64_empty_lower_st,
+    x64_is_cold_word_hi_done,
+    x64_run_peephole_passes,
+};
 import lower_ops.{
     emit_const_f64,
     emit_const_gpr,
+    emit_const_i64_compact,
     emit_epilogue_teardown_opt,
+    emit_mem_folded_op,
     emit_phi_edge,
     lower_f64_mem_bitcast_op,
     lower_f64_op,
@@ -43,13 +64,14 @@ import superopt_peephole_core.{X64SuperoptAna, analyze_x64_superopt_core};
 import x64_abi_consts.{ABI};
 import x64_cold_stubs.{
     LowerSt,
+    add_opt_fixups,
     append_cold_and_resolve,
     lower_br_if_fast,
     lower_call_fast,
     lower_checked_fast,
 };
 import x64_enc_consts.{WIDTH};
-import x64_fast_lower.{fast_emit_const_i64, fast_emit_store_i64, is_frameless_leaf, try_emit_self_tail_call};
+import x64_fast_lower.{fast_emit_jcc_pair, fast_emit_store_i64, is_frameless_leaf, try_emit_self_tail_call};
 import x64_fp_lower.{
     FmaFusionPlan,
     analyze_fma_fusion,
@@ -57,8 +79,6 @@ import x64_fp_lower.{
     fast_lower_f64_direct,
     fast_lower_vfmadd213sd,
 };
-import x64_peephole.{x64_peephole_stream};
-import x64_peephole_ext.{x64_peephole_ext_stream};
 
 // --- 1. Relocation Kind Constants & Patchable `UnitImage` Struct ---
 
@@ -87,51 +107,7 @@ struct UnitImage {
 
 // --- 2. Memory, `.rodata`, Call, Wipe, & Terminator Lowering ---
 
-/// Emits a RIP-relative `.rodata` address or `f64` load plus its `R_X86_64_PC32` relocation.
-local emit_rodata_op(
-    buf: [int],
-    st: LowerSt,
-    ra: RegAllocPlan,
-    enable_opt: bool,
-    i: int,
-    is_f64: bool,
-    im: int,
-) -> ([int], LowerSt) {
-    rd = gi(ra.vreg_reg, i, LOWER_K[#none]);
-    direct = enable_opt && rd >= 0;
-    d_gpr = if direct && !is_f64 then rd else REG[#rax];
-    d_xmm = if direct && is_f64 then rd else ABI[#xmm_scratch0];
-    b1 = emit1(
-        buf,
-        if is_f64 then inst_mem(OP[#movsd_rip], d_xmm, 0, 0) else inst_mem(OP[#lea_rip], d_gpr, 0, 0),
-    );
-    st1 = st.add_reloc(
-        b1.len - WIDTH[#imm32_bytes],
-        RELOC[#pc32],
-        RELOC[#sym_rodata],
-        im + ABI[#reloc_pc32_addend],
-    );
-    b2 = if direct { b1 } else if is_f64 { store_xmm(b1, ra, i, ABI[#xmm_scratch0]) } else {
-        store_gpr(b1, ra, i, REG[#rax])
-    };
-    (b2, st1)
-}
-
-/// Returns `true` iff `IR_WORD_HI` at [i] was already stored by an active preserving `IR_COLD_CALL` at `i-1`.
-local is_cold_word_hi_done(fn: IrFunc, ra: RegAllocPlan, enable_opt: bool, i: int) -> bool = enable_opt
-    && i > 0
-    && gi(fn.ops, i - 1, LOWER_K[#none]) == IR[#call_word]
-    && gi(fn.imm, i - 1, 0) == BI_RELOC[#ir_cold_call]
-    && is_cold_preserving_call(
-        fn,
-        i - 1,
-        IR[#call_word],
-        BI_RELOC[#ir_cold_call],
-        call_out_stack_slots(fn, i - 1),
-    )
-    && cold_save_fits(fn, ra);
-
-/// Lowers memory, `.rodata`, symbol-address, call, word-hi, and secret-wipe non-terminator instructions.
+/// Emits `lower_mem_call_op` memory/call/wipe instructions.
 local lower_mem_call_op(
     buf: [int],
     st: LowerSt,
@@ -139,14 +115,20 @@ local lower_mem_call_op(
     ra: RegAllocPlan,
     ana: X64SuperoptAna,
     cplan: X64ShrinkCmovPlan,
+    aux: X64OptAuxPlan,
     i: int,
 ) -> ([int], LowerSt) {
-    op = gi(fn.ops, i, 0);
-    u0 = gi(fn.a0, i, 0);
-    u1 = gi(fn.a1, i, 0);
-    u2 = gi(fn.a2, i, 0);
-    im = gi(fn.imm, i, 0);
-    if op == IR[#load_i64] {
+    (op, u0, u1, u2, im) = (
+        gi(fn.ops, i, 0),
+        gi(fn.a0, i, 0),
+        gi(fn.a1, i, 0),
+        gi(fn.a2, i, 0),
+        gi(fn.imm, i, 0),
+    );
+    mb = if aux.active then gi(aux.mem_base, i, LOWER_K[#none]) else LOWER_K[#none];
+    if mb >= 0 {
+        (emit_mem_folded_op(buf, ra, ana.const_ok, ana.const_val, i, op, mb, u1, gi(aux.mem_disp, i, 0)), st)
+    } else if op == IR[#load_i64] {
         (x64_sw_cmov_lower_load_i64(buf, fn, ra, cplan, i, u0, u1, u2, im), st)
     } else if op >= IR[#f64_to_bits] && op <= IR[#store_f64] {
         (lower_f64_mem_bitcast_op(buf, ra, i, op, u0, u1, im), st)
@@ -159,7 +141,7 @@ local lower_mem_call_op(
         };
         (b1, st)
     } else if op == IR[#rodata_addr] || op == IR[#rodata_f64] {
-        emit_rodata_op(buf, st, ra, cplan.enable_opt, i, op == IR[#rodata_f64], im)
+        x64_emit_rodata_op(buf, st, ra, cplan.enable_opt, i, op == IR[#rodata_f64], im)
     } else if op == IR[#rodata_lut_load] {
         b1 = emit1(buf, inst_mem(OP[#lea_rip], REG[#r10], 0, 0));
         st1 = st.add_reloc(
@@ -187,7 +169,7 @@ local lower_mem_call_op(
     } else if op == IR[#call] || op == IR[#call_word] || op == IR[#call_indirect] {
         lower_call_fast(buf, st, fn, ra, cplan, i, op, u0, u1, u2, im)
     } else if op == IR[#word_hi] {
-        if is_cold_word_hi_done(fn, ra, cplan.enable_opt, i) { (buf, st) } else {
+        if x64_is_cold_word_hi_done(fn, ra, cplan.enable_opt, i) { (buf, st) } else {
             (store_gpr(buf, ra, i, REG[#rdx]), st)
         }
     } else if op == IR[#wipe] {
@@ -213,14 +195,12 @@ local lower_term_op(
     ra: RegAllocPlan,
     ana: X64SuperoptAna,
     cplan: X64ShrinkCmovPlan,
+    aux: X64OptAuxPlan,
     frameless: bool,
     i: int,
     cur_blk: int,
 ) -> ([int], LowerSt) {
-    op = gi(fn.ops, i, 0);
-    u0 = gi(fn.a0, i, 0);
-    u1 = gi(fn.a1, i, 0);
-    u2 = gi(fn.a2, i, 0);
+    (op, u0, u1, u2) = (gi(fn.ops, i, 0), gi(fn.a0, i, 0), gi(fn.a1, i, 0), gi(fn.a2, i, 0));
     nxt = x64_sw_cmov_next_blk(cplan.skip_blk, cur_blk);
     if op == IR[#jmp] {
         b1 = emit_phi_edge(buf, fn, ra, u1, u2);
@@ -229,7 +209,20 @@ local lower_term_op(
             (b2, st.add_fixup(b2.len - WIDTH[#imm32_bytes], u0))
         }
     } else if op == IR[#br_if] {
-        lower_br_if_fast(buf, st, fn, ra, ana, cplan, u0, u1, u2, cur_blk, nxt)
+        cv = gi(cplan.fused_cmp, cur_blk, LOWER_K[#none]);
+        ii = if aux.active
+            && cv >= 0
+            && gi(cplan.if_conv_idx, cur_blk, LOWER_K[#none]) < 0
+            && gi(fn.imm, cv, 0) != BI_RELOC[#ir_int_checked] then gi(
+            aux.idiom_idx,
+            cv,
+            LOWER_K[#none],
+        ) else LOWER_K[#none];
+        if ii >= 0 && aux.idioms[ii].kind == BIT_IDIOM[#bit_test] {
+            (b_c, ecc) = x64_emit_bit_test_flags(buf, ra, ana.const_ok, ana.const_val, aux.idioms[ii]);
+            (b_j, fa, ta, fb, tb) = fast_emit_jcc_pair(b_c, ecc, u1, u2, nxt);
+            (b_j, add_opt_fixups(st, fa, ta, fb, tb))
+        } else { lower_br_if_fast(buf, st, fn, ra, ana, cplan, u0, u1, u2, cur_blk, nxt) }
     } else if op == IR[#tail_call] && cplan.enable_opt && gi(fn.imm, i, 0) == BI_RELOC[#ir_tail_self] {
         match try_emit_self_tail_call(buf, fn, ra, u1, u2, cplan.early_has) {
             #noSelfTail -> {
@@ -272,14 +265,18 @@ local lower_one_inst(
     ana: X64SuperoptAna,
     cplan: X64ShrinkCmovPlan,
     fplan: FmaFusionPlan,
+    aux: X64OptAuxPlan,
     frameless: bool,
     enable_opt: bool,
     i: int,
     cur_blk: int,
 ) -> ([int], LowerSt) {
     op = gi(fn.ops, i, 0);
-    if op == IR[#param] || op == IR[#block_param] { (buf, st) } else if op == IR[#const_i64] {
-        b1 = if enable_opt { fast_emit_const_i64(buf, ra, i, gi(fn.imm, i, 0)) } else {
+    ii = if aux.active then gi(aux.idiom_idx, i, LOWER_K[#none]) else LOWER_K[#none];
+    if ii >= 0 {
+        (x64_emit_bit_idiom(buf, fn, ra, ana.const_ok, ana.const_val, i, aux.idioms[ii]), st)
+    } else if op == IR[#param] || op == IR[#block_param] { (buf, st) } else if op == IR[#const_i64] {
+        b1 = if enable_opt { emit_const_i64_compact(buf, ra, i, gi(fn.imm, i, 0)) } else {
             store_gpr(emit_const_gpr(buf, REG[#rax], gi(fn.imm, i, 0)), ra, i, REG[#rax])
         };
         (b1, st)
@@ -332,9 +329,55 @@ local lower_one_inst(
             lower_f64_op(buf, ra, fn.host_features, i, op, gi(fn.a0, i, 0), gi(fn.a1, i, 0), gi(fn.a2, i, 0))
         };
         (b1, st)
-    } else if ir_is_term(op) { lower_term_op(buf, st, fn, ra, ana, cplan, frameless, i, cur_blk) } else {
-        lower_mem_call_op(buf, st, fn, ra, ana, cplan, i)
+    } else if ir_is_term(op) { lower_term_op(buf, st, fn, ra, ana, cplan, aux, frameless, i, cur_blk) } else {
+        lower_mem_call_op(buf, st, fn, ra, ana, cplan, aux, i)
     }
+}
+
+/// Lowers one Pass-1 instruction index [i] with BigInt-segment entry/guard/resume handling.
+local lower_pass1_step(
+    buf: [int],
+    st_b: LowerSt,
+    run: BiSegRunSt,
+    fn: IrFunc,
+    ra: RegAllocPlan,
+    ana: X64SuperoptAna,
+    cplan: X64ShrinkCmovPlan,
+    fplan: FmaFusionPlan,
+    aux: X64OptAuxPlan,
+    frameless: bool,
+    enable_opt: bool,
+    i: int,
+    b: int,
+    b0_ti: int,
+    skip_b: bool,
+) -> ([int], LowerSt, BiSegRunSt) {
+    sid = if aux.active then gi(aux.seg_of, i, LOWER_K[#none]) else LOWER_K[#none];
+    (buf_e, st_e, run_e) = if sid >= 0 && i == aux.segs[sid].seg_s {
+        x64_emit_seg_entry(buf, st_b, run, sid, i)
+    } else { (buf, st_b, run) };
+    skip_i = skip_b
+        || gi(cplan.skip_inst, i, 0) != 0
+        || gi(fplan.skip_mul, i, 0) != 0
+        || aux.active && gi(aux.hot_skip, i, 0) != 0;
+    (bm, sm, rm) = if skip_i { (buf_e, st_e, run_e) } else if cplan.early_has && b == 0 && i == b0_ti {
+        if cplan.early_plan.slow_blk != x64_sw_cmov_next_blk(cplan.skip_blk, 0) {
+            bj = emit1(buf_e, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
+            (bj, st_e.add_fixup(bj.len - WIDTH[#imm32_bytes], cplan.early_plan.slow_blk), run_e)
+        } else { (buf_e, st_e, run_e) }
+    } else {
+        (bg, sg, rg, done) = if sid >= 0 {
+            nxt = x64_sw_cmov_next_blk(cplan.skip_blk, b);
+            x64_lower_seg_guard_hot(buf_e, st_e, run_e, fn, ra, ana, cplan, aux, sid, i, nxt)
+        } else { (buf_e, st_e, run_e, false) };
+        if done { (bg, sg, rg) } else {
+            (b1, s1) = lower_one_inst(bg, sg, fn, ra, ana, cplan, fplan, aux, frameless, enable_opt, i, b);
+            (b1, s1, rg)
+        }
+    };
+    if sid >= 0 && i == aux.segs[sid].seg_e && !aux.segs[sid].ends_br {
+        (bm, sm.add_lbl(bm.len), rm with { seg_resume = si(rm.seg_resume, sid, sm.lbl_offs.len) })
+    } else { (bm, sm, rm) }
 }
 
 /// Internal driver lowering [fn] and [ra] into a Patchable [UnitImage] in 2 passes.
@@ -346,82 +389,53 @@ local lower_plan_mode(fn: IrFunc, vblk: [int], ra: RegAllocPlan, enable_opt: boo
         // via @approx.
         fplan = analyze_fma_fusion(fn, vblk, ra, false);
         frameless = !cplan.early_has && is_frameless_leaf(fn, ra, enable_opt);
-        pro = emit_prologue_opt(fn, ra, frameless);
+        aux = x64_analyze_opt_aux(fn, vblk, ra, ana, cplan, frameless, enable_opt);
+        pro = emit_prologue_lean(fn, ra, frameless, if enable_opt then cplan.uses else []);
         init_buf = if cplan.early_has then append_ints(x64_sw_cmov_emit_early_prefix(cplan), pro) else pro;
         b0_ti = gi(fn.block_start, 0, 0) + gi(fn.block_len, 0, 0) - 1;
-        st0 = LowerSt(
-            rel_offs: [],
-            rel_kinds: [],
-            rel_syms: [],
-            rel_adds: [],
-            fix_offs: [],
-            fix_blks: [],
-            lbl_offs: [],
-            blk_lbl: fill_ints(fn.num_blocks, LOWER_K[#none]),
-            cold: [],
-        );
-        pass1 = loop i {
+        st0 = x64_empty_lower_st(fn.num_blocks);
+        p1 = loop i {
             initial .buf = init_buf;
             initial .st = st0;
+            initial .run = x64_empty_bi_run(aux.segs.len);
             initial cur_blk = LOWER_K[#none];
             while i < fn.ops.len;
             b = gi(vblk, i, 0);
             skip_b = gi(cplan.skip_blk, b, 0) != 0;
             st_b = if !skip_b && b != cur_blk {
-                lid = st.lbl_offs.len;
-                st.add_lbl(buf.len) with { blk_lbl = si(st.blk_lbl, b, lid) }
+                st.add_lbl(buf.len) with { blk_lbl = si(st.blk_lbl, b, st.lbl_offs.len) }
             } else { st };
             cur_blk' = b;
-            skip_i = skip_b || gi(cplan.skip_inst, i, 0) != 0 || gi(fplan.skip_mul, i, 0) != 0;
-            if !skip_i {
-                if cplan.early_has && b == 0 && i == b0_ti {
-                    if cplan.early_plan.slow_blk != x64_sw_cmov_next_blk(cplan.skip_blk, 0) {
-                        b_jmp = emit1(buf, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
-                        buf' = b_jmp;
-                        st' = st_b.add_fixup(b_jmp.len - WIDTH[#imm32_bytes], cplan.early_plan.slow_blk);
-                    } else {
-                        st' = st_b;
-                    };
-                } else {
-                    (buf1, st1) = lower_one_inst(
-                        buf,
-                        st_b,
-                        fn,
-                        ra,
-                        ana,
-                        cplan,
-                        fplan,
-                        frameless,
-                        enable_opt,
-                        i,
-                        b,
-                    );
-                    buf' = buf1;
-                    st' = st1;
-                };
-            } else {
-                st' = st_b;
-            };
+            (b1, s1, r1) = lower_pass1_step(
+                buf,
+                st_b,
+                run,
+                fn,
+                ra,
+                ana,
+                cplan,
+                fplan,
+                aux,
+                frameless,
+                enable_opt,
+                i,
+                b,
+                b0_ti,
+                skip_b,
+            );
+            (buf', st', run') = (b1, s1, r1);
         };
-        (buf_all, st_all) = append_cold_and_resolve(pass1.buf, pass1.st, fn, ra);
-        (p_code, p_lbls, p_fo, p_fb, p_ro) = if enable_opt && !fn.cryptosafe {
-            po = x64_peephole_stream(
-                buf_all,
-                st_all.lbl_offs,
-                st_all.fix_offs,
-                st_all.fix_blks,
-                st_all.rel_offs,
-            );
-            (po2, _) = x64_peephole_ext_stream(
-                po.code,
-                po.lbl_offs,
-                po.fix_offs,
-                po.fix_blks,
-                po.rel_offs,
-                fn.cryptosafe,
-            );
-            (po2.code, po2.lbl_offs, po2.fix_offs, po2.fix_blks, po2.rel_offs)
-        } else { (buf_all, st_all.lbl_offs, st_all.fix_offs, st_all.fix_blks, st_all.rel_offs) };
+        (buf_c, st_c) = append_cold_and_resolve(p1.buf, p1.st, fn, ra);
+        (buf_all, st_all) = x64_append_bi_cold_segs(buf_c, st_c, fn, ra, ana, cplan, aux, p1.run);
+        (p_code, p_lbls, p_fo, p_fb, p_ro) = x64_run_peephole_passes(
+            enable_opt,
+            fn.cryptosafe,
+            buf_all,
+            st_all.lbl_offs,
+            st_all.fix_offs,
+            st_all.fix_blks,
+            st_all.rel_offs,
+        );
         match finalize_branch_fixups(enable_opt, p_code, p_lbls, p_fo, p_fb, p_ro) {
             #invalidIr -> #invalidIr,
             (code, reloc_offs) -> UnitImage(

@@ -1,31 +1,30 @@
-//! Fail-closed Pure-Zed Low-ZIR integer & address-calculation Loop-Invariant Code Motion (LICM) pass for
-//! `zed/selfhost/stage1_driver/`.
+//! Fail-closed Pure-Zed Low-ZIR read-only flat-loop versioning, integer address reassociation & LICM pass.
 //!
-//! Pure module (`PortCaps = []`). Discovers single-preheader (`IR_JMP`, `pre < hdr`), single-backedge natural
-//! loops via `ir_build_dom_tree` in innermost-first reverse-RPO order, hoists loop-invariant `IR_CONST_I64`,
-//! `IR_RODATA_ADDR`, unchecked pure integer ALU (`imm == 0`), header-unconditional `IR_DIV`/`IR_MOD` with
-//! non-zero non-overflowing constant divisors, and read-only header `IR_LOAD_I64` inside store-free,
-//! wipe-free, call-free loops. Skips `@cryptosafe` functions and `#secret`-tainted ops verbatim, and gates
-//! every rewritten `IrFunc` fail-closed via `ir_validate`.
+//! Pure module (`PortCaps = []`). Versions read-only flat-array inner loops into single-block branch-free,
+//! call-free, unchecked fast loops guarded once in the preheader, reassociates invariant additions and
+//! byte-scaled shifted base+offset indexing, and hoists loop-invariant constants, symbols, unchecked integer
+//! ALU, safe header `IR_DIV`/`IR_MOD`, and read-only header/pre-deref `IR_LOAD_I64`. Skips `@cryptosafe` and
+//! `#secret`-tainted ops verbatim, gated fail-closed via `ir_validate`.
 
 PortCaps = [];
 
 import bytes_util.{fill_ints, gi, si};
-import ir.{IR, IrFunc, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir.{IR, IrFunc, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
 import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
 import ir_validate.{ir_propagate_secret, ir_validate};
-
-/// Hoist category tags (`0` = none, `1` = const/addr, `2` = pure integer ALU, `3` = header load).
-local HK = { #none -> 0, #const_addr -> 1, #alu -> 2, #load -> 3 };
+import stage1_driver.ir_opt_int_licm_analysis.{analyze_fast_loop, int_licm_is_inv0, mark_hoistable_int};
+import stage1_driver.ir_opt_int_licm_rewrite.{emit_versioned_loop};
+import stage1_driver.ir_opt_mem_licm_helpers.{
+    ir_compact,
+    licm_apply_hoist,
+    licm_build_bmap,
+    licm_build_edges,
+    licm_collect_nat_loop,
+    licm_find_preheader,
+    licm_has_edge,
+};
 
 /// Summary counters returned by [optimize_int_licm_fn] and [optimize_int_licm_workspace].
-///
-/// ## Fields
-/// - [loops_analyzed]: Single-backedge natural loops analyzed.
-/// - [consts_hoisted]: Loop-invariant `IR_CONST_I64` and `IR_RODATA_ADDR` ops hoisted.
-/// - [alu_hoisted]: Loop-invariant unchecked integer ALU and safe header `IR_DIV`/`IR_MOD` ops hoisted.
-/// - [loads_hoisted]: Read-only header-unconditional `IR_LOAD_I64` ops hoisted.
-/// - [fns_skipped_cryptosafe]: Number of `@cryptosafe` functions left untouched verbatim.
 struct IntLicmStats {
     loops_analyzed: int,
     consts_hoisted: int,
@@ -51,312 +50,344 @@ local add_stats(a: IntLicmStats, b: IntLicmStats) -> IntLicmStats = IntLicmStats
     fns_skipped_cryptosafe: a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
 );
 
-/// Outgoing CFG successor pairs `(s0, s1)` (`-1` when absent) for each basic block.
-local struct CfgEdges { s0: [int], s1: [int] }
-
-local build_edges(irf: IrFunc) -> CfgEdges {
-    nb = irf.num_blocks;
-    st = loop b {
-        initial .s0 = fill_ints(nb, -1);
-        initial .s1 = fill_ints(nb, -1);
-        while b < nb;
-        bl = gi(irf.block_len, b, 0);
-        ti = gi(irf.block_start, b, 0) + bl - 1;
-        op = if bl > 0 then gi(irf.ops, ti, -1) else -1;
-        if op == IR[#jmp] {
-            s0' = si(s0, b, gi(irf.a0, ti, -1));
-        } else if op == IR[#br_if] {
-            (s0', s1') = (si(s0, b, gi(irf.a1, ti, -1)), si(s1, b, gi(irf.a2, ti, -1)));
-        };
+local version_ro_flat_loops(f0: IrFunc) -> (IrFunc, bool) {
+    if f0.cryptosafe || f0.num_blocks < 4 || f0.ops.len == 0 {
+        return (f0, false);
     };
-    CfgEdges(s0: st.s0, s1: st.s1)
-}
-
-local has_edge(e: CfgEdges, p: int, dst: int) -> bool = gi(e.s0, p, -1) == dst || gi(e.s1, p, -1) == dst;
-
-local collect_loop(nb: int, dom: DomTree, e: CfgEdges, hdr: int, tail: int) -> [int] = loop idx {
-    initial .mask = si(si(fill_ints(nb, 0), hdr, 1), tail, 1);
-    initial .wl = if tail == hdr then [] else [tail];
-    while idx < wl.len;
-    cur = gi(wl, idx, -1);
-    st = loop p {
-        initial .m = mask;
-        initial .q = wl;
-        while p < nb;
-        if gi(m, p, 0) == 0 && gi(dom.tin, p, 0) > 0 && has_edge(e, p, cur) {
-            (m', q') = (si(m, p, 1), q.push(p));
-        };
-    };
-    (mask', wl') = (st.m, st.q);
-}.mask;
-
-local find_preheader(irf: IrFunc, dom: DomTree, e: CfgEdges, hdr: int, in_lp: [int]) -> int {
-    nb = irf.num_blocks;
-    f = loop p {
-        initial .cnt = 0;
-        initial .pre = -1;
-        while p < nb;
-        if gi(in_lp, p, 0) == 0 && gi(dom.tin, p, 0) > 0 && has_edge(e, p, hdr) {
-            (cnt', pre') = (cnt + 1, p);
-        };
-    };
-    (pre, pl) = (f.pre, if f.pre >= 0 then gi(irf.block_len, f.pre, 0) else 0);
-    top = if pl > 0 then gi(irf.ops, gi(irf.block_start, pre, 0) + pl - 1, -1) else -1;
-    all_after = loop b {
-        initial .ok = true;
-        while b < nb && ok;
-        if gi(in_lp, b, 0) == 1 && pre >= b {
-            ok' = false;
-        };
-    }.ok;
-    ok = f.cnt == 1
-        && pre >= 0
-        && pre < hdr
-        && top == IR[#jmp]
-        && gi(e.s0, pre, -1) == hdr
-        && ir_dom_dominates(dom, pre, hdr)
-        && all_after;
-    if ok then pre else -1
-}
-
-local is_safe_const_divisor(irf: IrFunc, dv: int) -> bool {
-    if dv < 0 || dv >= irf.ops.len || gi(irf.ops, dv, -1) != IR[#const_i64] { false } else {
-        d = gi(irf.imm, dv, 0);
-        d != 0 && d != -1
-    }
-}
-
-local hoist_kind(irf: IrFunc, i: int, blk: int, hdr: int, ro: bool) -> int {
-    op = gi(irf.ops, i, -1);
-    im = gi(irf.imm, i, 0);
-    if op == IR[#const_i64] || op == IR[#rodata_addr] {
-        return HK[#const_addr];
-    };
-    is_pure_alu = op >= IR[#add] && op <= IR[#mul]
-        || op >= IR[#and] && op <= IR[#select]
-        || op >= IR[#popcnt] && op <= IR[#tzcnt];
-    if is_pure_alu && im == 0 {
-        return HK[#alu];
-    };
-    if blk == hdr
-        && im == 0
-        && (op == IR[#div] || op == IR[#mod])
-        && is_safe_const_divisor(irf, gi(irf.a1, i, -1)) {
-        return HK[#alu];
-    };
-    if ro && blk == hdr && op == IR[#load_i64] {
-        return HK[#load];
-    };
-    HK[#none]
-}
-
-local vreg_inv(v: int, n: int, pre: int, in_lp: [int], bmap: [int], dom: DomTree, hoist: [int]) -> bool = if v
-    < 0
-    || v >= n { false } else if gi(hoist, v, 0) != 0 { true } else {
-    vb = gi(bmap, v, -1);
-    vb >= 0 && vb <= pre && gi(in_lp, vb, 0) == 0 && ir_dom_dominates(dom, vb, pre)
-};
-
-local build_bmap(irf: IrFunc) -> [int] = loop b {
-    initial .bm = fill_ints(irf.ops.len, -1);
-    while b < irf.num_blocks;
-    (s, bl) = (gi(irf.block_start, b, 0), gi(irf.block_len, b, 0));
-    bm' = loop k {
-        initial .m = bm;
-        while k < bl;
-        m' = si(m, s + k, b);
-    }.m;
-}.bm;
-
-local loop_is_readonly(irf: IrFunc, bmap: [int], in_lp: [int]) -> bool = loop i {
-    initial .ok = true;
-    while i < irf.ops.len && ok;
-    op = gi(irf.ops, i, -1);
-    if gi(in_lp, gi(bmap, i, -1), 0) == 1
-        && (op == IR[#store_i64] || op == IR[#store_f64] || op == IR[#wipe] || ir_is_call(op)) {
-        ok' = false;
-    };
-}.ok;
-
-local mark_hoistable(irf: IrFunc, hdr: int, pre: int, in_lp: [int], dom: DomTree) -> ([int], [int]) {
-    n = irf.ops.len;
-    bmap = build_bmap(irf);
-    ro = loop_is_readonly(irf, bmap, in_lp);
-    taint = ir_propagate_secret(irf);
-    res = loop pass {
-        initial .hoist = fill_ints(n, 0);
-        initial .cnt = [0, 0, 0, 0];
+    res = loop rd {
+        initial .cur = f0;
+        initial .done_h = fill_ints(f0.num_blocks, 0);
+        initial .any = false;
         initial .go = true;
-        while pass < n + 1 && go;
-        st = loop i {
-            initial .h = hoist;
-            initial .cc = cnt;
-            initial .chg = false;
-            while i < n;
-            blk = gi(bmap, i, -1);
-            is_sec = gi(irf.secret, i, 0) != 0 || gi(taint, i, 0) != 0;
-            if gi(h, i, 0) == 0 && gi(in_lp, blk, 0) == 1 && !is_sec {
-                (k, op) = (hoist_kind(irf, i, blk, hdr, ro), gi(irf.ops, i, -1));
-                ok0 = !ir_uses_a0(op) || vreg_inv(gi(irf.a0, i, -1), n, pre, in_lp, bmap, dom, h);
-                ok1 = !ir_uses_a1(op) || vreg_inv(gi(irf.a1, i, -1), n, pre, in_lp, bmap, dom, h);
-                ok2 = !ir_uses_a2(op) || vreg_inv(gi(irf.a2, i, -1), n, pre, in_lp, bmap, dom, h);
-                if k != HK[#none] && ok0 && ok1 && ok2 {
-                    (h', cc', chg') = (si(h, i, k), si(cc, k, gi(cc, k, 0) + 1), true);
+        while rd < 4 && go;
+        (nxt, ndh, chg) = match ir_build_dom_tree(cur) {
+            #invalidIr -> (cur, done_h, false),
+            dom -> {
+                (vb, e, nb) = (licm_build_bmap(cur), licm_build_edges(cur), cur.num_blocks);
+                r = loop h {
+                    initial .cf = cur;
+                    initial .dh = done_h;
+                    initial .hit = false;
+                    while h < nb && !hit;
+                    if h > 0 && gi(dom.tin, h, 0) > 0 && gi(dh, h, 0) == 0 {
+                        be = loop t {
+                            initial .c = 0;
+                            initial .l = -1;
+                            while t < nb;
+                            ok = t >= h
+                                && gi(dom.tin, t, 0) > 0
+                                && licm_has_edge(e, t, h)
+                                && ir_dom_dominates(dom, h, t);
+                            (c', l') = if ok then (c + 1, t) else (c, l);
+                        };
+                        if be.c == 1 && gi(e.top, be.l, -1) == IR[#jmp] {
+                            (inl, _) = licm_collect_nat_loop(nb, dom, e, h);
+                            pre = licm_find_preheader(cf, dom, e, h, inl, false);
+                            if pre >= 0 {
+                                match analyze_fast_loop(cf, dom, vb, h, pre, be.l, inl) {
+                                    #none -> {},
+                                    pl -> match emit_versioned_loop(cf, dom, vb, pl) {
+                                        #none -> {},
+                                        (v_ir, bm, b_shdr) -> {
+                                            nd = loop b {
+                                                initial .m = fill_ints(v_ir.num_blocks, 0);
+                                                while b < dh.len;
+                                                m' = if gi(dh, b, 0) != 0 then si(m, gi(bm, b, 0), 1) else m;
+                                            }.m;
+                                            (cf', dh', hit') = (v_ir, si(nd, b_shdr, 1), true);
+                                        },
+                                    },
+                                };
+                            };
+                        };
+                    };
+                };
+                (r.cf, r.dh, r.hit)
+            },
+        };
+        (cur', done_h', any', go') = (nxt, ndh, any || chg, chg);
+    };
+    (res.cur, res.any)
+}
+
+local count_uses(f: IrFunc) -> [int] = loop i {
+    initial .cnt = fill_ints(f.ops.len, 0);
+    while i < f.ops.len;
+    (o, u0, u1, u2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+    c1 = if ir_uses_a0(o) && u0 >= 0 then si(cnt, u0, gi(cnt, u0, 0) + 1) else cnt;
+    c2 = if ir_uses_a1(o) && u1 >= 0 then si(c1, u1, gi(c1, u1, 0) + 1) else c1;
+    c3 = if ir_uses_a2(o) && u2 >= 0 then si(c2, u2, gi(c2, u2, 0) + 1) else c2;
+    cnt' = if ir_uses_call_args(o) || o == IR[#jmp] {
+        xs = if o == IR[#jmp] then f.phi_srcs else f.call_args;
+        loop k {
+            initial .c = c3;
+            while k < u2;
+            v = gi(xs, u1 + k, -1);
+            c' = if v >= 0 then si(c, v, gi(c, v, 0) + 1) else c;
+        }.c
+    } else { c3 };
+}.cnt;
+
+local find_base_shl_ptr(
+    f: IrFunc,
+    bmap: [int],
+    dead: [int],
+    blk: int,
+    limit: int,
+    inv2: int,
+    vr: int,
+) -> int = loop p {
+    initial .hit = -1;
+    while p < limit && hit < 0;
+    if gi(dead, p, 0) == 0
+        && gi(bmap, p, -1) == blk
+        && gi(f.ops, p, -1) == IR[#add]
+        && gi(f.imm, p, 0) == 0
+        && gi(f.secret, p, 0) == 0 {
+        (p0, p1) = (gi(f.a0, p, -1), gi(f.a1, p, -1));
+        sh = if p0 == inv2 then p1 else if p1 == inv2 then p0 else -1;
+        if sh >= 0
+            && gi(f.ops, sh, -1) == IR[#shl]
+            && gi(f.a0, sh, -1) == vr
+            && gi(f.ops, gi(f.a1, sh, -1), -1) == IR[#const_i64]
+            && gi(f.imm, gi(f.a1, sh, -1), 0) == 3 {
+            hit' = p;
+        };
+    };
+}.hit;
+
+local is_const_op(f: IrFunc, v: int) -> bool {
+    o = gi(f.ops, v, -1);
+    o == IR[#const_i64]
+        || (o == IR[#add] || o == IR[#sub] || o == IR[#mul] || o == IR[#shl])
+            && gi(f.ops, gi(f.a0, v, -1), -1) == IR[#const_i64]
+            && gi(f.ops, gi(f.a1, v, -1), -1) == IR[#const_i64]
+}
+
+local try_fold_scaled_mem(f: IrFunc, dead: [int], i: int, ptr: int, delta: int) -> (IrFunc, int) {
+    n = f.ops.len;
+    chk = loop u {
+        initial .ok = true;
+        initial .us: [int] = [];
+        while u < n && ok;
+        if gi(dead, u, 0) == 0 {
+            (o, u0, u1, u2) = (gi(f.ops, u, -1), gi(f.a0, u, -1), gi(f.a1, u, -1), gi(f.a2, u, -1));
+            bad_c = (ir_uses_call_args(o) || o == IR[#jmp])
+                && loop k {
+                    initial .h = false;
+                    while k < u2 && !h;
+                    xs = if o == IR[#jmp] then f.phi_srcs else f.call_args;
+                    h' = gi(xs, u1 + k, -1) == i;
+                }.h;
+            if bad_c || ir_uses_a1(o) && u1 == i || ir_uses_a2(o) && u2 == i {
+                ok' = false;
+            } else if ir_uses_a0(o) && u0 == i {
+                mem = o == IR[#load_i64] || o == IR[#load_f64] || o == IR[#store_i64] || o == IR[#store_f64];
+                ni = gi(f.imm, u, 0) + delta;
+                if mem && ni >= -1000000000 && ni <= 1000000000 {
+                    us' = us.push(u);
+                } else {
+                    ok' = false;
                 };
             };
         };
-        (hoist', cnt', go') = (st.h, st.cc, st.chg);
     };
-    (res.hoist, res.cnt)
-}
-
-local push_slice(dst: [int], src: [int], vmap: [int], s: int, l: int) -> [int] = loop c {
-    initial .out = dst;
-    while c < l;
-    out*.push(gi(vmap, gi(src, s + c, 0), 0));
-}.out;
-
-local push_inst(f: IrFunc, vmap: [int], acc: IrFunc, idx: int) -> IrFunc {
-    op = gi(f.ops, idx, 0);
-    (u0, u1, u2) = (gi(f.a0, idx, 0), gi(f.a1, idx, 0), gi(f.a2, idx, 0));
-    (is_ca, is_j) = (ir_uses_call_args(op), op == IR[#jmp]);
-    m0 = if ir_uses_a0(op) then gi(vmap, u0, u0) else u0;
-    m1 = if is_ca then acc.call_args.len else if is_j then acc.phi_dsts.len else if ir_uses_a1(op) then gi(
-        vmap,
-        u1,
-        u1,
-    ) else u1;
-    m2 = if is_ca || is_j then u2 else if ir_uses_a2(op) then gi(vmap, u2, u2) else u2;
-    acc with {
-        ops = acc.ops.push(op),
-        types = acc.types.push(gi(f.types, idx, 0)),
-        a0 = acc.a0.push(m0),
-        a1 = acc.a1.push(m1),
-        a2 = acc.a2.push(m2),
-        imm = acc.imm.push(gi(f.imm, idx, 0)),
-        secret = acc.secret.push(gi(f.secret, idx, 0)),
-        call_args = if is_ca then push_slice(acc.call_args, f.call_args, vmap, u1, u2) else acc.call_args,
-        phi_dsts = if is_j then push_slice(acc.phi_dsts, f.phi_dsts, vmap, u1, u2) else acc.phi_dsts,
-        phi_srcs = if is_j then push_slice(acc.phi_srcs, f.phi_srcs, vmap, u1, u2) else acc.phi_srcs,
+    if !chk.ok || chk.us.len == 0 { (f, 0) } else {
+        f1 = loop k {
+            initial .cf = f;
+            while k < chk.us.len;
+            u = gi(chk.us, k, 0);
+            cf' = cf with { a0 = si(cf.a0, u, ptr), imm = si(cf.imm, u, gi(cf.imm, u, 0) + delta) };
+        }.cf;
+        (f1, chk.us.len)
     }
 }
 
-local empty_ir(f: IrFunc) -> IrFunc = f with {
-    num_blocks = 0,
-    block_start = [],
-    block_len = [],
-    ops = [],
-    types = [],
-    a0 = [],
-    a1 = [],
-    a2 = [],
-    imm = [],
-    secret = [],
-    call_args = [],
-    phi_dsts = [],
-    phi_srcs = [],
-};
-
-local apply_hoist(irf: IrFunc, pre: int, hoist: [int]) -> IrFunc {
-    (n, nb) = (irf.ops.len, irf.num_blocks);
-    ord = loop b {
-        initial .order: [int] = [];
-        initial .bs = fill_ints(nb, 0);
-        initial .bl = fill_ints(nb, 0);
-        while b < nb;
-        (ns, s, l) = (order.len, gi(irf.block_start, b, 0), gi(irf.block_len, b, 0));
-        o1 = if b == pre && l > 0 {
-            b1 = loop k {
-                initial .o = order;
-                while k < l - 1;
-                o' = o.push(s + k);
-            }.o;
-            b2 = loop i {
-                initial .o = b1;
-                while i < n;
-                o' = if gi(hoist, i, 0) != 0 then o.push(i) else o;
-            }.o;
-            b2.push(s + l - 1)
-        } else {
-            loop k {
-                initial .o = order;
-                while k < l;
-                o' = if gi(hoist, s + k, 0) == 0 then o.push(s + k) else o;
-            }.o
+local try_reassoc_scaled(
+    f: IrFunc,
+    bmap: [int],
+    uses: [int],
+    dead: [int],
+    dom: DomTree,
+    pre: int,
+    in_lp: [int],
+    i: int,
+    blk: int,
+    inv2: int,
+    inn: int,
+) -> (IrFunc, [int], [int], bool) {
+    ok_sh = inv2 >= 0
+        && inn >= 0
+        && gi(dead, inn, 0) == 0
+        && gi(bmap, inn, -1) == blk
+        && gi(uses, inn, 0) == 1
+        && gi(f.ops, inn, -1) == IR[#shl]
+        && gi(f.imm, inn, 0) == 0
+        && gi(f.secret, inn, 0) == 0;
+    if !ok_sh {
+        return (f, dead, uses, false);
+    };
+    (xv, c3) = (gi(f.a0, inn, -1), gi(f.a1, inn, -1));
+    c3_ok = c3 >= 0 && c3 < xv && gi(f.ops, c3, -1) == IR[#const_i64] && gi(f.imm, c3, 0) == 3;
+    x_ok = c3_ok
+        && xv >= 0
+        && gi(dead, xv, 0) == 0
+        && gi(bmap, xv, -1) == blk
+        && gi(uses, xv, 0) == 1
+        && gi(f.ops, xv, -1) == IR[#add]
+        && gi(f.imm, xv, 0) == 0
+        && gi(f.secret, xv, 0) == 0;
+    (x0, x1) = if x_ok then (gi(f.a0, xv, -1), gi(f.a1, xv, -1)) else (-1, -1);
+    (k0, k1) = (int_licm_is_inv0(dom, bmap, pre, in_lp, x0), int_licm_is_inv0(dom, bmap, pre, in_lp, x1));
+    (iv_o, vr) = if k0 && !k1 then (x0, x1) else if k1 && !k0 then (x1, x0) else (-1, -1);
+    ptr = if iv_o >= 0 && iv_o < xv then find_base_shl_ptr(f, bmap, dead, blk, i, inv2, vr) else -1;
+    if ptr < 0 { (f, dead, uses, false) } else if gi(f.ops, iv_o, -1) == IR[#const_i64] {
+        w = gi(f.imm, iv_o, 0);
+        if w < 0 || w >= 1000000 { (f, dead, uses, false) } else {
+            (f1, hits) = try_fold_scaled_mem(f, dead, i, ptr, w * 8);
+            if hits == 0 { (f, dead, uses, false) } else {
+                (f1, si(si(si(dead, inn, 1), xv, 1), i, 1), si(uses, ptr, gi(uses, ptr, 0) + hits), true)
+            }
+        }
+    } else if is_const_op(f, iv_o) { (f, dead, uses, false) } else {
+        f1 = f with {
+            ops = si(f.ops, xv, IR[#shl]),
+            a0 = si(si(f.a0, xv, iv_o), i, ptr),
+            a1 = si(si(f.a1, xv, c3), i, xv),
         };
-        (order', bs', bl') = (o1, si(bs, b, ns), si(bl, b, o1.len - ns));
-    };
-    vmap = loop ni {
-        initial .m = fill_ints(n, -1);
-        while ni < ord.order.len;
-        m' = si(m, gi(ord.order, ni, -1), ni);
-    }.m;
-    loop ni {
-        initial .acc = empty_ir(irf);
-        while ni < ord.order.len;
-        acc' = push_inst(irf, vmap, acc, gi(ord.order, ni, -1));
-    }.acc with {
-        num_blocks = nb,
-        block_start = ord.bs,
-        block_len = ord.bl,
+        (f1, si(dead, inn, 1), si(uses, ptr, gi(uses, ptr, 0) + 1), true)
     }
 }
 
-local run_int_licm(irf: IrFunc, dom: DomTree) -> (IrFunc, int, int, int, int) {
-    (nb, e) = (irf.num_blocks, build_edges(irf));
+local reassoc_loop_adds(f0: IrFunc, pre: int, in_lp: [int], dom: DomTree) -> (IrFunc, bool) {
+    (n, bmap, taint) = (f0.ops.len, licm_build_bmap(f0), ir_propagate_secret(f0));
+    r = loop i {
+        initial .f = f0;
+        initial .uses = count_uses(f0);
+        initial .dead = fill_ints(n, 0);
+        initial .chg = false;
+        while i < n;
+        blk = gi(bmap, i, -1);
+        sec = gi(f.secret, i, 0) != 0 || gi(taint, i, 0) != 0;
+        if gi(dead, i, 0) == 0
+            && gi(in_lp, blk, 0) == 1
+            && !sec
+            && gi(f.ops, i, -1) == IR[#add]
+            && gi(f.imm, i, 0) == 0 {
+            (u0, u1) = (gi(f.a0, i, -1), gi(f.a1, i, -1));
+            (i0, i1) = (
+                int_licm_is_inv0(dom, bmap, pre, in_lp, u0),
+                int_licm_is_inv0(dom, bmap, pre, in_lp, u1),
+            );
+            (inv2, inn) = if i0 && !i1 then (u0, u1) else if i1 && !i0 then (u1, u0) else (-1, -1);
+            if inn >= 0
+                && gi(dead, inn, 0) == 0
+                && gi(in_lp, gi(bmap, inn, -1), 0) == 1
+                && gi(uses, inn, 0) == 1
+                && gi(f.ops, inn, -1) == IR[#add]
+                && gi(f.imm, inn, 0) == 0
+                && gi(f.secret, inn, 0) == 0
+                && gi(taint, inn, 0) == 0 {
+                (a0, a1) = (gi(f.a0, inn, -1), gi(f.a1, inn, -1));
+                (j0, j1) = (
+                    int_licm_is_inv0(dom, bmap, pre, in_lp, a0),
+                    int_licm_is_inv0(dom, bmap, pre, in_lp, a1),
+                );
+                (inv1, var) = if j0 && !j1 then (a0, a1) else if j1 && !j0 then (a1, a0) else (-1, -1);
+                if inv1 >= 0 && inv1 < inn && inv2 < inn {
+                    f' = f with {
+                        a0 = si(si(f.a0, inn, inv1), i, inn),
+                        a1 = si(si(f.a1, inn, inv2), i, var),
+                    };
+                    chg' = true;
+                };
+            } else {
+                (f1, d1, u_n, hit) = try_reassoc_scaled(
+                    f,
+                    bmap,
+                    uses,
+                    dead,
+                    dom,
+                    pre,
+                    in_lp,
+                    i,
+                    blk,
+                    inv2,
+                    inn,
+                );
+                if hit {
+                    (f', dead', uses', chg') = (f1, d1, u_n, true);
+                };
+            };
+        };
+    };
+    if !r.chg { (f0, false) } else {
+        cand = ir_compact(r.f, r.dead, fill_ints(n, -1));
+        if ir_validate(cand) is [int] then (cand, true) else (f0, false)
+    }
+}
+
+local run_int_licm(irf: IrFunc, dom: DomTree) -> (IrFunc, int, int, int, int, bool) {
+    (nb, e) = (irf.num_blocks, licm_build_edges(irf));
     res = loop step {
         initial .cur = irf;
         initial .la = 0;
         initial .ch = 0;
         initial .ah = 0;
         initial .lh = 0;
+        initial .ra = false;
         while step < nb;
         hdr = nb - 1 - step;
         if hdr > 0 && gi(dom.tin, hdr, 0) > 0 {
             be = loop tail {
                 initial .cnt = 0;
-                initial .last = -1;
                 while tail < nb;
-                if tail >= hdr
+                hit = tail >= hdr
                     && gi(dom.tin, tail, 0) > 0
-                    && has_edge(e, tail, hdr)
-                    && ir_dom_dominates(dom, hdr, tail) {
-                    (cnt', last') = (cnt + 1, tail);
-                };
-            };
-            if be.cnt == 1 {
+                    && licm_has_edge(e, tail, hdr)
+                    && ir_dom_dominates(dom, hdr, tail);
+                cnt' = cnt + (if hit then 1 else 0);
+            }.cnt;
+            if be == 1 {
                 la' = la + 1;
-                mask = collect_loop(nb, dom, e, hdr, be.last);
-                pre = find_preheader(cur, dom, e, hdr, mask);
+                (mask, _) = licm_collect_nat_loop(nb, dom, e, hdr);
+                pre = licm_find_preheader(cur, dom, e, hdr, mask, true);
                 if pre >= 0 {
-                    (hoist, hc) = mark_hoistable(cur, hdr, pre, mask, dom);
-                    (dc, da, dl) = (gi(hc, HK[#const_addr], 0), gi(hc, HK[#alu], 0), gi(hc, HK[#load], 0));
-                    if dc + da + dl > 0 {
-                        (cur', ch', ah', lh') = (apply_hoist(cur, pre, hoist), ch + dc, ah + da, lh + dl);
-                    };
+                    (h1, c1) = mark_hoistable_int(cur, hdr, pre, mask, dom);
+                    (dc1, da1, dl1) = (gi(c1, 1, 0), gi(c1, 2, 0), gi(c1, 3, 0));
+                    f1 = if dc1 + da1 + dl1 > 0 then licm_apply_hoist(cur, pre, h1) else cur;
+                    (f2, did_ra) = reassoc_loop_adds(f1, pre, mask, dom);
+                    (h2, c2) = if did_ra then mark_hoistable_int(f2, hdr, pre, mask, dom) else (
+                        [],
+                        [0, 0, 0, 0],
+                    );
+                    (dc2, da2, dl2) = (gi(c2, 1, 0), gi(c2, 2, 0), gi(c2, 3, 0));
+                    f3 = if dc2 + da2 + dl2 > 0 then licm_apply_hoist(f2, pre, h2) else f2;
+                    (cur', ch', ah', lh', ra') = (
+                        f3,
+                        ch + dc1 + dc2,
+                        ah + da1 + da2,
+                        lh + dl1 + dl2,
+                        ra || did_ra,
+                    );
                 };
             };
         };
     };
-    (res.cur, res.la, res.ch, res.ah, res.lh)
+    (res.cur, res.la, res.ch, res.ah, res.lh, res.ra)
 }
 
-/// Runs fail-closed pure integer & address-calculation LICM on a single Low-ZIR [IrFunc].
-///
-/// ## Params
-/// - [irf]: Candidate Low-ZIR `IrFunc`.
-///
-/// ## Returns
-/// Pair `(optimized_ir, stats)`; returns `(irf, zero_stats)` fail-closed if `ir_validate` rejects.
+/// Runs fail-closed read-only flat-loop versioning and integer/address LICM on a single Low-ZIR [IrFunc].
 optimize_int_licm_fn(irf: IrFunc) -> (IrFunc, IntLicmStats) {
     if irf.cryptosafe { (irf, int_licm_stats_zero() with { fns_skipped_cryptosafe = 1 }) } else if irf.ops.len
         == 0
         || irf.num_blocks < 2
         || !(ir_validate(irf) is [int]) { (irf, int_licm_stats_zero()) } else {
-        match ir_build_dom_tree(irf) {
+        (f_v, did_v) = version_ro_flat_loops(irf);
+        match ir_build_dom_tree(f_v) {
             #invalidIr -> (irf, int_licm_stats_zero()),
             dom -> {
-                (f_opt, la, ch, ah, lh) = run_int_licm(irf, dom);
+                (f_opt, la, ch, ah, lh, did_ra) = run_int_licm(f_v, dom);
                 st = IntLicmStats(
                     loops_analyzed: la,
                     consts_hoisted: ch,
@@ -364,21 +395,15 @@ optimize_int_licm_fn(irf: IrFunc) -> (IrFunc, IntLicmStats) {
                     loads_hoisted: lh,
                     fns_skipped_cryptosafe: 0,
                 );
-                if ch + ah + lh == 0 { (irf, st) } else if ir_validate(f_opt) is [int] { (f_opt, st) } else {
-                    (irf, int_licm_stats_zero())
-                }
+                if ch + ah + lh == 0 && !did_v && !did_ra { (irf, st) } else if ir_validate(f_opt) is [int] {
+                    (f_opt, st)
+                } else { (irf, int_licm_stats_zero()) }
             },
         }
     }
 }
 
 /// Runs [optimize_int_licm_fn] across every `IrFunc` in [irs], accumulating aggregate [IntLicmStats].
-///
-/// ## Params
-/// - [irs]: Array of Low-ZIR functions to optimize.
-///
-/// ## Returns
-/// Pair `(optimized_irs, aggregate_stats)`.
 optimize_int_licm_workspace(irs: [IrFunc]) -> ([IrFunc], IntLicmStats) {
     res = loop i {
         initial .out: [IrFunc] = [];
