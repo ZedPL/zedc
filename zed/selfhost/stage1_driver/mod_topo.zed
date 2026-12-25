@@ -1,12 +1,15 @@
 //! Pure import extraction, path splitting/joining utilities, and strictly iterative `O(V + E)` Kahn
-//! topological sort with fail-closed `#importCycle` rejection for `zed/selfhost/stage1_driver/`.
+//! topological sort with shortest-cycle `#importCycle` reporting for `zed/selfhost/stage1_driver/`.
 //!
 //! Pure module (`PortCaps = []`). Contains zero recursion and zero host filesystem I/O.
+
+PortCaps = [];
 
 import bytes_util.{fill_ints, gi, si};
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
 import span.source_file.{utf8_byte_slice};
-import syntax.ast.{AstArena, arena_decl};
+import span.types.{span_int_to_dec};
+import syntax.ast.{AstArena, arena_decl, arena_decl_span};
 import syntax.ast.ids.{DeclId};
 import stage1_driver.const_eval.{unwrap_decl_annots};
 import stage1_driver.manifest_roots.{
@@ -17,119 +20,135 @@ import stage1_driver.manifest_roots.{
 };
 import stage1_driver.types.{CompileErr, err_check, err_import_cycle};
 
-/// ASCII dot byte (`'.'`).
-local ASCII_DOT = 46;
-
-/// ASCII forward-slash byte (`'/'`).
-local ASCII_SLASH = 47;
-
-/// ASCII `'d'` byte in `.zed` extension.
-local ASCII_LOWER_D = 100;
-
-/// ASCII `'e'` byte in `.zed` extension.
-local ASCII_LOWER_E = 101;
-
-/// ASCII `'z'` byte in `.zed` extension.
-local ASCII_LOWER_Z = 122;
-
-/// Byte length of the `".zed"` filename suffix.
-local ZED_EXT_LEN = 4;
-
-/// Reverse offset from end of filename to `'z'` in `".zed"`.
-local ZED_EXT_Z_OFF = 3;
+/// ASCII byte constants and `.zed` extension length.
+local PATH_K = { #lf -> 10, #cr -> 13, #dot -> 46, #slash -> 47, #d -> 100, #e -> 101, #z -> 122, #ext -> 4 };
 
 /// One parsed `import` declaration extracted from a compilation unit.
-///
-/// ## Fields
-/// - [mod_name]: Dot-joined module identifier (e.g. `"math_ops"` or `"sub.math_ops"`).
-/// - [rel_path]: Relative `.zed` path (e.g. `"math_ops.zed"` or `"sub/math_ops.zed"`).
-/// - [is_selective]: `true` for `import foo.{a, b};`, `false` for whole-unit `import foo [as alias];`.
-/// - [alias]: Qualifier alias name when [is_selective] is `false`, else `""`.
-/// - [names]: Imported symbol names when [is_selective] is `true`.
 struct ImportSpec {
     mod_name: Utf8String,
     rel_path: Utf8String,
     is_selective: bool,
     alias: Utf8String,
     names: [Utf8String],
+    import_line: int = 0,
 }
 
-/// Deduplicated directed dependency edge lists `dep -> importer` and in-degrees for Kahn sort.
-local struct DepGraph { in_deg: [int], edge_from: [int], edge_to: [int] }
+/// Deduplicated directed dependency edges (`dep -> importer`) and 1-based import lines.
+local struct DepGraph { in_deg: [int], edge_from: [int], edge_to: [int], edge_line: [int] }
+
+/// CSR adjacency list (`offs`, `dst`, parallel `val`) plus destination in-degrees (`dst_in`).
+local struct CsrGraph { offs: [int], dst: [int], val: [int], dst_in: [int] }
 
 /// Joins path segments [segs] with separator [sep] in single-pass `O(n)` time.
-local join_segs(it: StringInterner, segs: [SymId], sep: Utf8String) -> Utf8String {
-    parts = loop i {
-        initial .ps: [Utf8String] = [];
-        while i < segs.len;
-        seg = match segs[i] { s -> interner_resolve_or_empty(it, s) };
-        ps' = ps.push(seg);
-    }.ps;
-    parts.concat(sep)
-}
+local join_segs(it: StringInterner, segs: [SymId], sep: Utf8String) -> Utf8String = loop i {
+    initial .ps: [Utf8String] = [];
+    while i < segs.len;
+    ps' = ps.push(interner_resolve_or_empty(it, segs[i]));
+}.ps.concat(sep);
+
+/// Computes the 1-based line number of byte offset [off] in [src] (`0` if negative).
+local line_of_byte_offset(src: Utf8String, off: int) -> int = if off < 0 { 0 } else {
+    blen = src.byte_len;
+    loop i {
+        initial .ln = 1;
+        while i < blen && i < off;
+        b = src.byte_at(i);
+        nxt = src.byte_at(i + 1) else #outOfBounds -> @sentinel 0;
+        if b == PATH_K[#lf] || b == PATH_K[#cr] && nxt != PATH_K[#lf] {
+            ln' = ln + 1;
+        };
+    }.ln
+};
+
+/// Resolves the 1-based line number of declaration [inner_id]/[did] against optional source [src_opt].
+local decl_import_line(
+    arena: AstArena,
+    did: DeclId,
+    inner_id: DeclId,
+    src_opt: Utf8String | #none,
+) -> int = match src_opt {
+    #none -> 0,
+    src -> match arena_decl_span(arena, inner_id) {
+        #none -> match arena_decl_span(arena, did) {
+            #none -> 0,
+            sp -> line_of_byte_offset(src, sp.start.raw),
+        },
+        sp -> line_of_byte_offset(src, sp.start.raw),
+    },
+};
 
 /// Sanitizes a dotted module name [name] into an ELF-safe symbol prefix (`'.'` / `'/'` -> `'_'`) in `O(n)`.
-///
-/// ## Params
-/// - [name]: Dotted module identifier.
-///
-/// ## Returns
-/// Sanitized symbol prefix safe for ELF64 `.symtab` names.
 sanitize_mod_prefix(name: Utf8String) -> Utf8String {
     s1 = if name.contains(".") then name.split(".").concat("_") else name;
     if s1.contains("/") then s1.split("/").concat("_") else s1
 }
 
-/// Extracts all top-level [ImportSpec] declarations from [top_decls] for unit [cur_mod] in `O(D)`,
-/// canonicalizing `libzed.<domain>.<mod>` and internal `src.<domain>.<mod>` imports.
-extract_imports_for(
+/// Extracts top-level [ImportSpec] declarations for [cur_mod], recording 1-based lines when [src_opt] is set.
+local extract_imports_with_src(
     cur_mod: Utf8String,
     arena: AstArena,
     it: StringInterner,
     top_decls: [DeclId],
+    src_opt: Utf8String | #none,
 ) -> [ImportSpec] = loop i {
     initial .out: [ImportSpec] = [];
     while i < top_decls.len;
     did = gi(top_decls, i, -1);
     d_raw = arena_decl(arena, did);
-    d_eff = match d_raw {
+    (inner_id, d_eff) = match d_raw {
         #annotated(_) -> {
-            (inner_id, _cs) = unwrap_decl_annots(arena, it, did);
-            arena_decl(arena, inner_id)
+            (iid, _cs) = unwrap_decl_annots(arena, it, did);
+            (iid, arena_decl(arena, iid))
         },
-        _ -> d_raw,
+        _ -> (did, d_raw),
     };
-    nxt = match d_eff {
+    out' = match d_eff {
         #import(imp) -> {
-            raw_name = join_segs(it, imp.path, ".");
-            mname = canonicalize_import_mod(cur_mod, raw_name);
+            mname = canonicalize_import_mod(cur_mod, join_segs(it, imp.path, "."));
             rpath = mod_name_to_rel_path(mname);
-            spec = match imp.kind {
+            ln = decl_import_line(arena, did, inner_id, src_opt);
+            (is_sel, al, nms) = match imp.kind {
                 #selective(sel) -> {
-                    nms = loop k {
-                        initial .ns: [Utf8String] = [];
+                    ns = loop k {
+                        initial .acc: [Utf8String] = [];
                         while k < sel.names.len;
-                        ns' = match sel.names[k] { sym -> ns.push(interner_resolve_or_empty(it, sym)) };
-                    }.ns;
-                    ImportSpec(mod_name: mname, rel_path: rpath, is_selective: true, alias: "", names: nms)
+                        acc' = acc.push(interner_resolve_or_empty(it, sel.names[k]));
+                    }.acc;
+                    (true, "", ns)
                 },
                 #unit(u) -> {
-                    al = match u.alias {
+                    a = match u.alias {
                         #none -> match imp.path[imp.path.len - 1] {
                             #outOfBounds -> mname,
                             s -> interner_resolve_or_empty(it, s),
                         },
                         s -> interner_resolve_or_empty(it, s),
                     };
-                    ImportSpec(mod_name: mname, rel_path: rpath, is_selective: false, alias: al, names: [])
+                    (false, a, [])
                 },
             };
-            out.push(spec)
+            out.push(
+                ImportSpec(
+                    mod_name: mname,
+                    rel_path: rpath,
+                    is_selective: is_sel,
+                    alias: al,
+                    names: nms,
+                    import_line: ln,
+                ),
+            )
         },
         _ -> out,
     };
-    out' = nxt;
 }.out;
+
+/// Extracts all top-level [ImportSpec] declarations from [top_decls] for unit [cur_mod] in `O(D)`.
+extract_imports_for(
+    cur_mod: Utf8String,
+    arena: AstArena,
+    it: StringInterner,
+    top_decls: [DeclId],
+) -> [ImportSpec] = extract_imports_with_src(cur_mod, arena, it, top_decls, #none);
 
 /// Resolves each [ImportSpec] in [imps] for caller [cur_mod] against workspace [sources], preferring
 /// same-package sibling `pkg.<mod>` FIRST before falling back to bare `<mod>`.
@@ -141,23 +160,26 @@ resolve_imports_for_sources(
     initial .out: [ImportSpec] = [];
     while i < imps.len;
     sp = imps[i];
-    resolved = resolve_import_mod_in_sources(cur_mod, sp.mod_name, sources);
-    out' = out.push(sp with { mod_name = resolved, rel_path = mod_name_to_rel_path(resolved) });
+    res = resolve_import_mod_in_sources(cur_mod, sp.mod_name, sources);
+    out' = out.push(sp with { mod_name = res, rel_path = mod_name_to_rel_path(res) });
 }.out;
 
-/// Extracts all top-level [ImportSpec] declarations from [top_decls] for unit [cur_mod] and resolves
-/// same-package sibling precedence against [sources] in `O(D)`.
+/// Extracts all top-level [ImportSpec] declarations from [top_decls] for unit [cur_mod], captures 1-based
+/// import line numbers from [sources], and resolves same-package sibling precedence in `O(D)`.
 extract_imports_in_sources(
     cur_mod: Utf8String,
     arena: AstArena,
     it: StringInterner,
     top_decls: [DeclId],
     sources: Map(Utf8String, Utf8String),
-) -> [ImportSpec] = resolve_imports_for_sources(
-    cur_mod,
-    extract_imports_for(cur_mod, arena, it, top_decls),
-    sources,
-);
+) -> [ImportSpec] {
+    src_opt: Utf8String | #none = match sources.get(cur_mod) { #notFound -> #none, s -> s };
+    resolve_imports_for_sources(
+        cur_mod,
+        extract_imports_with_src(cur_mod, arena, it, top_decls, src_opt),
+        sources,
+    )
+}
 
 /// Extracts all top-level [ImportSpec] declarations from [top_decls] in `O(D)`.
 extract_imports(
@@ -167,49 +189,34 @@ extract_imports(
 ) -> [ImportSpec] = extract_imports_for("", arena, it, top_decls);
 
 /// Splits a filesystem path [path] into `(parent_dir, stem_without_zed)` purely over UTF-8 bytes.
-///
-/// ## Params
-/// - [path]: Input `.zed` file path.
-///
-/// ## Returns
-/// Pair `(dir_prefix, file_stem)` where `dir_prefix` is `""` when no `/` is present.
 split_path_dir_stem(path: Utf8String) -> (Utf8String, Utf8String) {
     blen = path.byte_len;
     last_slash = loop i {
         initial .pos = -1;
         while i < blen;
-        if path.byte_at(i) == ASCII_SLASH {
+        if path.byte_at(i) == PATH_K[#slash] {
             pos' = i;
         };
     }.pos;
-    dir_slice = if last_slash > 0 { utf8_byte_slice(path, 0, last_slash) else #none -> @sentinel "" } else {
-        ""
-    };
-    dir = if last_slash == 0 then "/" else dir_slice;
+    dir = if last_slash == 0 { "/" } else if last_slash > 0 {
+        utf8_byte_slice(path, 0, last_slash) else #none -> @sentinel ""
+    } else { "" };
     fname = utf8_byte_slice(path, last_slash + 1, blen) else #none -> @sentinel path;
     flen = fname.byte_len;
-    has_zed = flen > ZED_EXT_LEN
-        && (fname.byte_at(flen - ZED_EXT_LEN) else #outOfBounds -> @sentinel 0) == ASCII_DOT
-        && (fname.byte_at(flen - ZED_EXT_Z_OFF) else #outOfBounds -> @sentinel 0) == ASCII_LOWER_Z
-        && fname.byte_at(flen - 2) == ASCII_LOWER_E
-        && fname.byte_at(flen - 1) == ASCII_LOWER_D;
-    stem = if has_zed then (utf8_byte_slice(fname, 0, flen - ZED_EXT_LEN)
-        else #none -> @sentinel fname) else fname;
+    ext = PATH_K[#ext];
+    has_zed = flen > ext
+        && (fname.byte_at(flen - ext) else #outOfBounds -> @sentinel 0) == PATH_K[#dot]
+        && (fname.byte_at(flen - 3) else #outOfBounds -> @sentinel 0) == PATH_K[#z]
+        && fname.byte_at(flen - 2) == PATH_K[#e]
+        && fname.byte_at(flen - 1) == PATH_K[#d];
+    stem = if has_zed then (utf8_byte_slice(fname, 0, flen - ext) else #none -> @sentinel fname) else fname;
     (dir, stem)
 }
 
 /// Joins directory prefix [dir] and relative path [rel] with `/`.
-///
-/// ## Params
-/// - [dir]: Directory prefix (empty for current working directory).
-/// - [rel]: Relative file path (e.g. `"math_ops.zed"`).
-///
-/// ## Returns
-/// Joined filesystem path.
 join_dir_rel(dir: Utf8String, rel: Utf8String) -> Utf8String = if dir == "" then rel else dir ++ "/" ++ rel;
 
-/// Resolves import module name [raw_mod] for caller [cur_mod] against unit index map [id_by_name], preferring
-/// same-package sibling `pkg.<mod>` FIRST before falling back to bare `<mod>`.
+/// Resolves import module name [raw_mod] for caller [cur_mod] against unit index map [id_by_name].
 local resolve_dep_in_id_map(cur_mod: Utf8String, raw_mod: Utf8String, id_by_name: Map(Utf8String, int)) -> (
     Utf8String,
     int,
@@ -223,15 +230,27 @@ local resolve_dep_in_id_map(cur_mod: Utf8String, raw_mod: Utf8String, id_by_name
         match id_by_name.get(cand) {
             #notFound -> {},
             did -> {
-                hit_nm' = cand;
-                hit_id' = did;
+                (hit_nm', hit_id') = (cand, did);
             },
         };
     };
     (st.hit_nm, st.hit_id)
 }
 
-/// Builds deduplicated directed edges `dep -> importer` and rejects self-imports / missing modules.
+/// Formats one cycle step `mod (line L)` when `line > 0`, else `mod`.
+local format_cycle_step(name: Utf8String, line: int) -> Utf8String = if line > 0 {
+    name ++ " (line " ++ span_int_to_dec(line) ++ ")"
+} else { name };
+
+/// Formats a direct self-import cycle error message including the import line when available.
+local format_self_cycle(mname: Utf8String, line: int) -> Utf8String = "self-import cycle in module `"
+    ++ mname
+    ++ "`: "
+    ++ format_cycle_step(mname, line)
+    ++ " -> "
+    ++ mname;
+
+/// Builds deduplicated directed edges `dep -> importer` with import lines and rejects self/missing imports.
 local build_dep_graph(
     names: [Utf8String],
     id_by_name: Map(Utf8String, int),
@@ -240,51 +259,42 @@ local build_dep_graph(
     n = names.len;
     st = loop u {
         initial .in_deg = fill_ints(n, 0);
-        initial .edge_from: [int] = [];
-        initial .edge_to: [int] = [];
+        initial .ef: [int] = [];
+        initial .et: [int] = [];
+        initial .el: [int] = [];
         initial .err: CompileErr | #none = #none;
         while u < n && match err { #none -> true, _ -> false };
         uname = if u >= 0 && u < n { names[u] } else { "" };
         empty_imps: [ImportSpec] = [];
         imps = if u >= 0 && u < imports_per_unit.len { imports_per_unit[u] } else { empty_imps };
-        if imps.len == 1 {
-            raw_mname = match imps[0] { sp -> sp.mod_name };
-            (mname, dep_id) = resolve_dep_in_id_map(uname, raw_mname, id_by_name);
-            if dep_id < 0 {
-                err' = err_check("missing imported module `" ++ mname ++ "`");
-            } else if dep_id == u {
-                err' = err_import_cycle("self-import cycle in module `" ++ mname ++ "`");
-            } else {
-                in_deg' = si(in_deg, u, 1);
-                edge_from' = edge_from.push(dep_id);
-                edge_to' = edge_to.push(u);
-            };
-        } else if imps.len > 1 {
+        if imps.len > 0 {
             inner = loop k {
-                initial .seen_dep: Set(int) = Set();
+                initial .seen: Set(int) = Set();
                 initial .deg = 0;
-                initial .ef = edge_from;
-                initial .et = edge_to;
+                initial .f = ef;
+                initial .t = et;
+                initial .l = el;
                 initial .ierr: CompileErr | #none = #none;
                 while k < imps.len && match ierr { #none -> true, _ -> false };
-                raw_mname = match imps[k] { sp -> sp.mod_name };
-                (mname, dep_id) = resolve_dep_in_id_map(uname, raw_mname, id_by_name);
+                sp = imps[k];
+                (mname, dep_id) = resolve_dep_in_id_map(uname, sp.mod_name, id_by_name);
                 if dep_id < 0 {
                     ierr' = err_check("missing imported module `" ++ mname ++ "`");
                 } else if dep_id == u {
-                    ierr' = err_import_cycle("self-import cycle in module `" ++ mname ++ "`");
-                } else if !seen_dep.contains(dep_id) {
-                    seen_dep' = seen_dep.insert(dep_id);
-                    deg' = deg + 1;
-                    ef' = ef.push(dep_id);
-                    et' = et.push(u);
+                    ierr' = err_import_cycle(format_self_cycle(mname, sp.import_line));
+                } else if !seen.contains(dep_id) {
+                    (seen', deg', f', t', l') = (
+                        seen.insert(dep_id),
+                        deg + 1,
+                        f.push(dep_id),
+                        t.push(u),
+                        l.push(sp.import_line),
+                    );
                 };
             };
             match inner.ierr {
                 #none -> {
-                    in_deg' = si(in_deg, u, inner.deg);
-                    edge_from' = inner.ef;
-                    edge_to' = inner.et;
+                    (in_deg', ef', et', el') = (si(in_deg, u, inner.deg), inner.f, inner.t, inner.l);
                 },
                 e -> {
                     err' = e;
@@ -293,21 +303,185 @@ local build_dep_graph(
         };
     };
     match st.err {
-        #none -> DepGraph(in_deg: st.in_deg, edge_from: st.edge_from, edge_to: st.edge_to),
+        #none -> DepGraph(in_deg: st.in_deg, edge_from: st.ef, edge_to: st.et, edge_line: st.el),
         e -> e,
     }
 }
 
+/// Builds CSR adjacency from `(src_arr, dst_arr, val_arr)`, optionally keeping only vertices with `rem > 0`.
+local build_csr(n: int, src_arr: [int], dst_arr: [int], val_arr: [int], rem: [int]) -> CsrGraph {
+    m = src_arr.len;
+    filt = rem.len > 0;
+    meta = loop e {
+        initial .cnt = fill_ints(n + 1, 0);
+        initial .din = fill_ints(n, 0);
+        while e < m;
+        u = gi(src_arr, e, 0);
+        v = gi(dst_arr, e, 0);
+        if !filt || gi(rem, u, 0) > 0 && gi(rem, v, 0) > 0 {
+            cnt' = si(cnt, u + 1, gi(cnt, u + 1, 0) + 1);
+            din' = si(din, v, gi(din, v, 0) + 1);
+        };
+    };
+    offs = loop v {
+        initial .o = meta.cnt;
+        while v < n;
+        o' = si(o, v + 1, gi(o, v + 1, 0) + gi(o, v, 0));
+    }.o;
+    tot = gi(offs, n, 0);
+    filled = loop e {
+        initial .dst = fill_ints(tot, 0);
+        initial .val = fill_ints(tot, 0);
+        initial .cur = offs;
+        while e < m;
+        u = gi(src_arr, e, 0);
+        v = gi(dst_arr, e, 0);
+        if !filt || gi(rem, u, 0) > 0 && gi(rem, v, 0) > 0 {
+            pos = gi(cur, u, 0);
+            dst' = si(dst, pos, v);
+            val' = si(val, pos, gi(val_arr, e, 0));
+            cur' = si(cur, u, pos + 1);
+        };
+    };
+    CsrGraph(offs:, dst: filled.dst, val: filled.val, dst_in: meta.din)
+}
+
+/// Runs iterative Kahn peeling over [adj] starting from zero-[in_deg] active vertices (`active == []` = all).
+local kahn_peel(n: int, adj: CsrGraph, in_deg: [int], active: [int]) -> ([int], [int]) {
+    filt = active.len > 0;
+    q0 = loop v {
+        initial .q: [int] = [];
+        while v < n;
+        if (!filt || gi(active, v, 0) > 0) && gi(in_deg, v, 0) == 0 {
+            q' = q.push(v);
+        };
+    }.q;
+    st = loop {
+        initial .deg = in_deg;
+        initial .q = q0;
+        initial .head = 0;
+        initial .order: [int] = [];
+        while head < q.len;
+        u = gi(q, head, 0);
+        head' = head + 1;
+        order' = order.push(u);
+        lo = gi(adj.offs, u, 0);
+        hi = gi(adj.offs, u + 1, lo);
+        upd = loop k {
+            initial .d = deg;
+            initial .qq = q;
+            while lo + k < hi;
+            v = gi(adj.dst, lo + k, 0);
+            if !filt || gi(active, v, 0) > 0 {
+                nd = gi(d, v, 1) - 1;
+                d' = si(d, v, nd);
+                if nd == 0 {
+                    qq' = qq.push(v);
+                };
+            };
+        };
+        (deg', q') = (upd.d, upd.qq);
+    };
+    (st.order, st.deg)
+}
+
+/// Reconstructs `[start, ..., hit_pred]` and parallel import lines from BFS parent arrays.
+local reconstruct_cycle(n: int, start: int, hit_pred: int, hit_ln: int, par: [int], par_ln: [int]) -> (
+    [int],
+    [int],
+) {
+    rev = loop {
+        initial .cur = hit_pred;
+        initial .eln = hit_ln;
+        initial .rn: [int] = [];
+        initial .rl: [int] = [];
+        while cur != start && cur >= 0 && rn.len < n;
+        (rn', rl', eln', cur') = (rn.push(cur), rl.push(eln), gi(par_ln, cur, 0), gi(par, cur, -1));
+    };
+    rn = rev.rn.push(start);
+    rl = rev.rl.push(rev.eln);
+    out = loop i {
+        initial .ns: [int] = [];
+        initial .ls: [int] = [];
+        while i < rn.len;
+        j = rn.len - 1 - i;
+        (ns', ls') = (ns.push(gi(rn, j, 0)), ls.push(gi(rl, j, 0)));
+    };
+    (out.ns, out.ls)
+}
+
+/// Runs BFS from [start] in [adj]/[core] to find the shortest directed cycle through [start] under [limit].
+local bfs_shortest_cycle_from(n: int, adj: CsrGraph, core: [int], start: int, limit: int) -> ([int], [int]) {
+    st = loop {
+        initial .dist = si(fill_ints(n, -1), start, 0);
+        initial .par = fill_ints(n, -1);
+        initial .par_ln = fill_ints(n, 0);
+        initial .q: [int] = [start];
+        initial .head = 0;
+        initial .hp = -1;
+        initial .hl = 0;
+        while head < q.len && hp < 0;
+        u = gi(q, head, 0);
+        head' = head + 1;
+        du = gi(dist, u, 0);
+        if du + 1 < limit {
+            lo = gi(adj.offs, u, 0);
+            hi = gi(adj.offs, u + 1, lo);
+            step = loop k {
+                initial .d = dist;
+                initial .p = par;
+                initial .pl = par_ln;
+                initial .qq = q;
+                initial .fp = -1;
+                initial .fl = 0;
+                while lo + k < hi && fp < 0;
+                idx = lo + k;
+                v = gi(adj.dst, idx, -1);
+                ln = gi(adj.val, idx, 0);
+                if gi(core, v, 0) > 0 {
+                    if v == start {
+                        (fp', fl') = (u, ln);
+                    } else if du + 2 < limit && gi(d, v, -1) < 0 {
+                        (d', p', pl', qq') = (si(d, v, du + 1), si(p, v, u), si(pl, v, ln), qq.push(v));
+                    };
+                };
+            };
+            (dist', par', par_ln', q', hp', hl') = (step.d, step.p, step.pl, step.qq, step.fp, step.fl);
+        };
+    };
+    if st.hp < 0 then ([], []) else reconstruct_cycle(n, start, st.hp, st.hl, st.par, st.par_ln)
+}
+
+/// Extracts and formats ONLY the shortest directed import cycle `A (line L1) -> B (line L2) -> A`.
+local format_shortest_cycle(names: [Utf8String], graph: DepGraph, rem_deg: [int]) -> Utf8String {
+    n = names.len;
+    adj = build_csr(n, graph.edge_to, graph.edge_from, graph.edge_line, rem_deg);
+    (_, core) = kahn_peel(n, adj, adj.dst_in, rem_deg);
+    best = loop s {
+        initial .blen = n + 1;
+        initial .bnodes: [int] = [];
+        initial .blines: [int] = [];
+        while s < n && blen > 2;
+        if gi(core, s, 0) > 0 {
+            (ns, ls) = bfs_shortest_cycle_from(n, adj, core, s, blen);
+            if ns.len > 0 && ns.len < blen {
+                (blen', bnodes', blines') = (ns.len, ns, ls);
+            };
+        };
+    };
+    if best.bnodes.len == 0 { "cyclic module imports detected" } else {
+        parts = loop i {
+            initial .ps: [Utf8String] = [];
+            while i < best.bnodes.len;
+            ps' = ps.push(format_cycle_step(names[gi(best.bnodes, i, 0)], gi(best.blines, i, 0)));
+        }.ps;
+        first = gi(best.bnodes, 0, 0);
+        "cyclic module imports detected: " ++ parts.push(names[first]).concat(" -> ")
+    }
+}
+
 /// Runs iterative `O(V + E)` Kahn topological sort over [names] (dependencies first), failing closed with
-/// `#importCycle` whenever any cycle exists.
-///
-/// ## Params
-/// - [names]: Module names indexed by `0..<n`.
-/// - [id_by_name]: `O(1)` name-to-index map.
-/// - [imports_per_unit]: Extracted [ImportSpec] list per unit.
-///
-/// ## Returns
-/// Dependency-first topological unit index order, or fail-closed [CompileErr].
+/// `#importCycle` reporting ONLY the shortest actual cycle and each step's import line.
 kahn_topo_sort(
     names: [Utf8String],
     id_by_name: Map(Utf8String, int),
@@ -316,69 +490,8 @@ kahn_topo_sort(
     #err(e) -> #err(e),
     graph -> {
         n = names.len;
-        m = graph.edge_from.len;
-        cnt = loop e {
-            initial .c = fill_ints(n + 1, 0);
-            while e < m;
-            src = gi(graph.edge_from, e, 0);
-            c' = si(c, src + 1, gi(c, src + 1, 0) + 1);
-        }.c;
-        offs = loop v {
-            initial .o = cnt;
-            while v < n;
-            o' = si(o, v + 1, gi(o, v + 1, 0) + gi(o, v, 0));
-        }.o;
-        csr = loop e {
-            initial .t = fill_ints(m, 0);
-            initial .cur = offs;
-            while e < m;
-            src = gi(graph.edge_from, e, 0);
-            pos = gi(cur, src, 0);
-            t' = si(t, pos, gi(graph.edge_to, e, 0));
-            cur' = si(cur, src, pos + 1);
-        }.t;
-        q0 = loop v {
-            initial .q: [int] = [];
-            while v < n;
-            if gi(graph.in_deg, v, 0) == 0 {
-                q' = q.push(v);
-            };
-        }.q;
-        kahn = loop {
-            initial .deg = graph.in_deg;
-            initial .q = q0;
-            initial .head = 0;
-            initial .order: [int] = [];
-            while head < q.len;
-            u = gi(q, head, 0);
-            head' = head + 1;
-            order' = order.push(u);
-            lo = gi(offs, u, 0);
-            hi = gi(offs, u + 1, lo);
-            upd = loop k {
-                initial .d = deg;
-                initial .qq = q;
-                while lo + k < hi;
-                v = gi(csr, lo + k, 0);
-                nd = gi(d, v, 1) - 1;
-                d' = si(d, v, nd);
-                if nd == 0 {
-                    qq' = qq.push(v);
-                };
-            };
-            deg' = upd.d;
-            q' = upd.qq;
-        };
-        if kahn.order.len < n {
-            cyc_parts = loop v {
-                initial .ps: [Utf8String] = [];
-                while v < n;
-                if gi(kahn.deg, v, 0) > 0 {
-                    nm = names[v];
-                    ps' = ps.push(nm);
-                };
-            }.ps;
-            err_import_cycle("cyclic module imports detected: " ++ cyc_parts.concat(" <-> "))
-        } else { kahn.order }
+        csr_g = build_csr(n, graph.edge_from, graph.edge_to, [], []);
+        (order, rem_deg) = kahn_peel(n, csr_g, graph.in_deg, []);
+        if order.len < n then err_import_cycle(format_shortest_cycle(names, graph, rem_deg)) else order
     },
 };
