@@ -99,7 +99,7 @@ A predicate enters either as a **checked coercion** `x.refine(p) : T | #invalid`
 
 **Normative rule:** Every core domain and constraint solver in `zed-domains` runs in provably polynomial time (targeting `O(n log n)`), with **zero wall-clock timeouts, zero empirical iteration budgets, and zero arbitrary size thresholds**.
 
-Whenever a constraint system lies outside the exact tractable fragment, the solver MUST return a deterministic **`DomainRefusal`** (`crates/zed-domains/src/refusal.rs`) carrying a `RefusalKind`, plain-English explanation, and actionable repair hint:
+Whenever a constraint system lies outside the exact tractable fragment, the solver MUST return a deterministic **`DomainRefusal`** (`zed/selfhost/domains/refusal.zed`) carrying a `RefusalKind`, plain-English explanation, and actionable repair hint:
 
 | `RefusalKind` | Structural Condition | Actionable Repair Path |
 |---|---|---|
@@ -126,7 +126,7 @@ Whenever a constraint system lies outside the exact tractable fragment, the solv
    - `τ >= 2`: tests each single multi-class factor's `τ = 1` superset; if none excludes the interval, emits a structural refusal naming the multi-class factors (avoiding NP-complete quadratic residue intersection), with `@exact`, listed set, or `proof { }` in the repair menu.
 4. **Listed-set and equation-root enumeration:** Explicit literal finite sets and integer roots of single-variable polynomial equations (`p(x) == 0`) evaluate terminating written constraints at those exact points (independent of range width). General integer ranges are **never** enumerated unless the declaration explicitly opts into `@exact` branch-and-prune emptiness checking.
 
-### 3.3 Sparse Relational Solvers (`crates/zed-domains`) (Normative)
+### 3.3 Sparse Relational Solvers (`zed/selfhost/domains/`) (Normative)
 
 Linear-integer constraints are partitioned into independent connected components; each component is routed by structure to an exact `O((V + E) log V)` solver:
 

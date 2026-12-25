@@ -2,7 +2,7 @@
 
 [Specification Index](../README.md) › [Part II](README.md) › Lexical Structure
 
-This chapter specifies the exact transformation from a UTF-8 byte sequence to a token stream. It is synchronized with [`../../zed/grammar/lexical.peg`](../../zed/grammar/lexical.peg), [`../../crates/zed-syntax/src/token.rs`](../../crates/zed-syntax/src/token.rs), [`../../crates/zed-syntax/src/error.rs`](../../crates/zed-syntax/src/error.rs), and [`../../crates/zed-syntax/src/lexer/`](../../crates/zed-syntax/src/lexer/mod.rs).
+This chapter specifies the exact transformation from a UTF-8 byte sequence to a token stream. It is synchronized with [`../../zed/grammar/lexical.peg`](../../zed/grammar/lexical.peg), [`../../zed/selfhost/syntax/token.zed`](../../zed/selfhost/syntax/token.zed), [`../../zed/selfhost/syntax/error.zed`](../../zed/selfhost/syntax/error.zed), and [`../../zed/selfhost/syntax/lexer/`](../../zed/selfhost/syntax/lexer.zed).
 
 ---
 
@@ -198,7 +198,7 @@ Because interpolation expands to ordinary `Utf8String(...)` conversion and `++`,
 
 ## 8. Operators and Punctuation Tokens
 
-Multi-character tokens are scanned longest-first matching `Operator` in `lexical.peg` and `scan_punct` in `crates/zed-syntax/src/lexer/mod.rs`:
+Multi-character tokens are scanned longest-first matching `Operator` in `lexical.peg` and `scan_punct` in `zed/selfhost/syntax/lexer.zed`:
 
 | Length | Tokens |
 |---|---|

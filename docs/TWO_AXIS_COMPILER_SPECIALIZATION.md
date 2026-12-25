@@ -4,7 +4,7 @@
 > **Normative References:**
 > - `design/05-compilation-and-runtime/04-codegen-and-targets-part2.md` (§7.7 Two-Axis `S0` Compiler Specialization)
 > - `docs/TODO.md` (§10.0 Two-Axis Compiler Specialization, §14.1–§14.3 Release Matrix & Zero-SDK Cross-Compilation)
-> **Scope:** Pure-Zed self-hosted `zedc` (`zed/selfhost/zedc/**`, `zed/backend/**`, `zed/selfhost/stage/**`, `zed/lib/arch/**`) and bootstrap Rust verification/codegen bridges (`crates/zed-codegen/src/tree_shake_cg.rs`, `crates/zed-codegen/src/obj_emit.rs`, `crates/zed-codegen/src/strategy/target_spec.rs`, `crates/zed-driver/src/pure_zed_be/{cross,audit,fixpoint}.rs`).
+> **Scope:** Pure-Zed self-hosted `zedc` (`zed/selfhost/zedc/**`, `zed/backend/**`, `zed/selfhost/stage/**`, `zed/lib/arch/**`) and pure-Zed codegen/driver verification modules (`zed/selfhost/codegen/tree_shake_cg.zed`, `zed/selfhost/codegen/obj_emit.zed`, `zed/selfhost/codegen/strategy/target_spec.zed`, `zed/selfhost/driver/pure_zed_be/{cross,audit,fixpoint}.zed`).
 
 ---
 
@@ -19,15 +19,15 @@ $$\text{CompilerBuild} = \text{HostSpec} \times \text{CompilerTargetProfile}$$
 1. **Axis 1 (`HostSpec`)** — *Where `zedc` itself executes*: host OS, CPU ISA, ABI, page size, core/thread budget, scheduler model, atomic vs. non-atomic RC, W^X JIT memory policy, hardware PMU support, and host SIMD tier.
 2. **Axis 2 (`CompilerTargetProfile`, referred to as `TargetProfile` in §7.7 / CLI)** — *What `zedc` is compiled to emit and run*: the exact subset of output ISA backends, container linkers, GPU/HDL/MLIR/MCU emitters, and optional CLI subsystems (LSP, MCP, REPL, DWARF, live debug, proof/ABI tools).
 
-Because both records are concrete `S0` constants at the chosen compiler entry point (`zedc build --entry <name> --target <host>`), `S0` partial evaluation (`zed/selfhost/stage/pipeline_pe.zed`) statically folds every host/target dispatch branch and prunes dead match arms (`PePrunedArms`), after which interprocedural tree-shaking (`zed/selfhost/stage/tree_shake.zed` and `crates/zed-codegen/src/tree_shake_cg.rs`) eliminates every unreachable backend, linker, scheduler, and CLI subsystem down to **0 bytes** in the emitted binary.
+Because both records are concrete `S0` constants at the chosen compiler entry point (`zedc build --entry <name> --target <host>`), `S0` partial evaluation (`zed/selfhost/stage/pipeline_pe.zed`) statically folds every host/target dispatch branch and prunes dead match arms (`PePrunedArms`), after which interprocedural tree-shaking (`zed/selfhost/stage/tree_shake.zed` and `zed/selfhost/codegen/tree_shake_cg.zed`) eliminates every unreachable backend, linker, scheduler, and CLI subsystem down to **0 bytes** in the emitted binary.
 
 ### 1.1 Naming Disambiguation: `CompilerTargetProfile` vs. Codegen `TargetProfile`
 
-The repository already defines a per-target *hardware capability* struct named `TargetProfile` in `crates/zed-codegen/src/strategy/targets.rs` (instantiated across 12 `const` profiles in `crates/zed-codegen/src/strategy/profiles.rs` and specialized by `TargetSpec` in `crates/zed-codegen/src/strategy/target_spec.rs`). To avoid symbol collisions across Rust and pure-Zed modules, this specification enforces the following separation:
+The repository already defines a per-target *hardware capability* struct named `TargetProfile` in `zed/selfhost/codegen/strategy/targets.zed` (instantiated across 12 `const` profiles in `zed/selfhost/codegen/strategy/profiles.zed` and specialized by `TargetSpec` in `zed/selfhost/codegen/strategy/target_spec.zed`). To avoid symbol collisions across compiler modules, this specification enforces the following separation:
 
 | Concept | Rust / Pure-Zed Symbol | Owner Module | Responsibility |
 | :--- | :--- | :--- | :--- |
-| **Per-Target Hardware Capability Profile** | `strategy::targets::TargetProfile` | `crates/zed-codegen/src/strategy/{targets,profiles,target_spec}.rs` | Describes *one* hardware target's SIMD width, FPU, scheduler (`HeartbeatWorkStealing` vs. `SerialCooperative`), `tau_fork_us`, and DIT support during lowering. |
+| **Per-Target Hardware Capability Profile** | `strategy::targets::TargetProfile` | `zed/selfhost/codegen/strategy/{targets,profiles,target_spec}.zed` | Describes *one* hardware target's SIMD width, FPU, scheduler (`HeartbeatWorkStealing` vs. `SerialCooperative`), `tau_fork_us`, and DIT support during lowering. |
 | **Compiler Host Specification (Axis 1)** | `HostSpec` | `zed/lib/arch/target.zed` (extending `ArchTarget` + `RuntimeProfile`) | Describes the platform and runtime constraints under which the `zedc` executable itself runs. |
 | **Compiler Build Target Profile (Axis 2)** | `CompilerTargetProfile` (CLI flag `--target-profile`, §7.7 `TargetProfile`) | `zed/selfhost/zedc/zedc_profiles.zed` (new) | Describes the *set* of output targets, container linkers, and optional compiler subsystems compiled into a `zedc` binary. |
 
@@ -35,7 +35,7 @@ The repository already defines a per-target *hardware capability* struct named `
 
 ## 2. Axis 1: `HostSpec` (Where `zedc` Runs)
 
-`HostSpec` builds directly on the existing canonical 7-target platform taxonomy in `zed/lib/arch/target.zed` (`ArchTarget`, `OsKind`, `IsaKind`, `AbiKind`, `RuntimeProfile`, `TargetInfo`, `PeSubsystemMask`) and mirrors the serial-collapse semantics of `crates/zed-codegen/src/strategy/target_spec.rs` (`CoreBudget`, `ThreadSupport`, `HostEnv`, `ParLowering`).
+`HostSpec` builds directly on the existing canonical 7-target platform taxonomy in `zed/lib/arch/target.zed` (`ArchTarget`, `OsKind`, `IsaKind`, `AbiKind`, `RuntimeProfile`, `TargetInfo`, `PeSubsystemMask`) and mirrors the serial-collapse semantics of `zed/selfhost/codegen/strategy/target_spec.zed` (`CoreBudget`, `ThreadSupport`, `HostEnv`, `ParLowering`).
 
 ### 2.1 Pure-Zed `HostSpec` Type Definition
 
@@ -81,7 +81,7 @@ struct HostSpec {
 Every `HostSpec` resolves at `S0` time to a deterministic set of boolean/enum constants that control host runtime lowering:
 
 1. **Scheduler Collapse (`SerialCooperative` vs. `HeartbeatWorkStealing`):**
-   Consistent with `crates/zed-codegen/src/strategy/target_spec.rs` (`TargetSpec::single_core`, `ThreadSupport::Forbidden`, `HostEnv::Freestanding`), the host scheduler collapses to `SerialInline` whenever:
+   Consistent with `zed/selfhost/codegen/strategy/target_spec.zed` (`TargetSpec::single_core`, `ThreadSupport::Forbidden`, `HostEnv::Freestanding`), the host scheduler collapses to `SerialInline` whenever:
    ```zed
    host_is_serial(h: HostSpec) -> bool =
      h.runtime.single_core
@@ -381,12 +381,12 @@ When building `zedc-x86_64-linux-self` via `zedc build --entry main_self --targe
 3. **Stage 3 — Selfhost Interprocedural Residual Tree-Shaking (`zed/selfhost/stage/tree_shake.zed`):**
    - `shake_residual_module` / `shake_deduplicated_residual` traverses the call graph + constant-table references from the specialized `main_self` root in $O(V + E)$ time.
    - Every unreachable function, module, static table, and string literal belonging to excluded backends or subsystems is dropped; `compose_func_remap` compacts function IDs and updates `TreeShakeStats` (`compose_tree_shake_stats`).
-4. **Stage 4 — Codegen Defensive Tree-Shake & Stack/Leaf Preparation (`crates/zed-codegen/src/tree_shake_cg.rs`):**
+4. **Stage 4 — Codegen Defensive Tree-Shake & Stack/Leaf Preparation (`zed/selfhost/codegen/tree_shake_cg.zed`):**
    - `defensive_shake_if_needed` verifies that no dead functions survived post-PE lowering and prunes any newly orphaned helpers after `maybe_inline_leaf_calls` and `contify_module_in_place` inside `run_prepare_module`.
    - `compute_func_stack_guards_and_leaves` runs iterative $O(V + E)$ Tarjan SCC (with `MAX_BOUNDED_ACYCLIC_DEPTH = 16`) over the compacted residual call graph, remapping `share_roots` (`remap_share_roots`), `jit_overrides` (`remap_jit_overrides`), and `backend_bundle` (`remap_backend_bundle_opt`) into the final `PreparedModule`.
 5. **Stage 5 — Linker ICF & Zero-SDK Container Emission (`zed/backend/link/{icf,dispatch}.zed`):**
    - `ui_safe_icf` (`zed/backend/link/icf.zed`) merges identical read-only functions and constant blobs in `UnitImage`.
-   - The host's native container linker (`elf64_link`, `macho64_link`, `pe_coff_link`, or `wasm32_wasi_link`) emits a stripped standalone executable with zero external SDK or libc bloat, verified by `crates/zed-driver/src/pure_zed_be/audit.rs`.
+   - The host's native container linker (`elf64_link`, `macho64_link`, `pe_coff_link`, or `wasm32_wasi_link`) emits a stripped standalone executable with zero external SDK or libc bloat, verified by `zed/selfhost/driver/pure_zed_be/audit.zed`.
 
 ### 4.4 Crucial Soundness Invariant: No Eager Static Registration Tables
 
@@ -401,7 +401,7 @@ For `S0` PE + tree-shaking to achieve 0-byte retention of excluded backends, **n
 
 ### 5.1 Official Release Artifacts (17 Canonical Builds)
 
-Binary size budgets are grounded in `crates/zed-driver/src/pure_zed_be/audit.rs` (`MAX_STANDALONE_AOT_BYTES` for minimal user binaries, stripped ELF64/Mach-O 64/PE32+/Wasm32-WASI container audits) and the measured 66.3 kLOC `zed/backend/**` distribution in §3.1.
+Binary size budgets are grounded in `zed/selfhost/driver/pure_zed_be/audit.zed` (`MAX_STANDALONE_AOT_BYTES` for minimal user binaries, stripped ELF64/Mach-O 64/PE32+/Wasm32-WASI container audits) and the measured 66.3 kLOC `zed/backend/**` distribution in §3.1.
 
 | Artifact Name | Axis 1 (`HostSpec`) | Axis 2 (`CompilerTargetProfile`) | Entry Point | Stripped Target Budget | Expected Reduction vs. `full` |
 | :--- | :--- | :--- | :--- | ---: | ---: |
@@ -425,7 +425,7 @@ Binary size budgets are grounded in `crates/zed-driver/src/pure_zed_be/audit.rs`
 
 ### 5.2 Single-Host Zero-SDK Cross-Build Pipeline
 
-Using `zed/backend/link/dispatch.zed` and `crates/zed-driver/src/pure_zed_be/cross.rs` (`CrossLinkerSession`, `build_cross_target_with_session`, `audit_cross_binary`), a single Linux x86-64 CI host builds and structurally audits all 17 release artifacts with **zero** external cross-compilers, **zero** macOS SDKs, and **zero** Windows SDKs:
+Using `zed/backend/link/dispatch.zed` and `zed/selfhost/driver/pure_zed_be/cross.zed` (`CrossLinkerSession`, `build_cross_target_with_session`, `audit_cross_binary`), a single Linux x86-64 CI host builds and structurally audits all 17 release artifacts with **zero** external cross-compilers, **zero** macOS SDKs, and **zero** Windows SDKs:
 
 ```bash
 # Example single-host matrix build (pure-Zed self-hosted zedc):
@@ -442,7 +442,7 @@ zedc build --entry main_wasm_only --target wasm32-wasi \
   -o dist/zedc-wasm32-wasi-wasm-only.wasm "$ENTRY"
 ```
 
-Every emitted binary passes `audit_cross_binary` (`crates/zed-driver/src/pure_zed_be/audit.rs`):
+Every emitted binary passes `audit_cross_binary` (`zed/selfhost/driver/pure_zed_be/audit.zed`):
 - `audit_elf64`: ELF64 magic, machine (`62` x64 / `183` arm64), `PT_LOAD` bounds & alignment (4 KiB / 64 KiB), executable segment, zero `DT_RPATH`/`DT_RUNPATH`.
 - `audit_macho64`: Mach-O 64 magic `0xFEED_FACF`, CPU type (`0x0100_0007` / `0x0100_000C`), page-aligned `LC_SEGMENT_64`, `LC_MAIN`, `/usr/lib/libSystem.B.dylib`, `LC_DYLD_CHAINED_FIXUPS` leading `_` imports, and valid `LC_CODE_SIGNATURE` CodeDirectory (`0xFADE_0CC0` / `0xFADE_0C02`).
 - `audit_pe32plus`: `MZ` + `PE\0\0`, machine (`0x8664` / `0xAA64`), `0x020B` PE32+, 4 KiB section / 512 B file alignment, `.text`/`.rdata`/`.pdata` and valid Exception/Import directory RVAs.
@@ -460,12 +460,12 @@ For every host $H$ and every canonical test program $P$ targeting $H$:
 
 $$\text{BLAKE3}\bigl(\text{compile}(\texttt{zedc-}H\texttt{-self}, P, H)\bigr) = \text{BLAKE3}\bigl(\text{compile}(\texttt{zedc-}H\texttt{-full}, P, H)\bigr)$$
 
-and identically for SHA-256. Furthermore, `zedc-<host>-self` must satisfy the Stage-2 == Stage-3 deterministic self-hosting fixpoint attestation (`crates/zed-driver/src/pure_zed_be/fixpoint.rs::attest_stage2_stage3_bytes` + `write_fixpoint_attestation_sidecar` + `verify_fixpoint_sidecar` using domain `"zed.bootstrap_fixpoint.v1"`):
+and identically for SHA-256. Furthermore, `zedc-<host>-self` must satisfy the Stage-2 == Stage-3 deterministic self-hosting fixpoint attestation (`zed/selfhost/driver/pure_zed_be/fixpoint.zed::attest_stage2_stage3_bytes` + `write_fixpoint_attestation_sidecar` + `verify_fixpoint_sidecar` using domain `"zed.bootstrap_fixpoint.v1"`):
 - `stage2_self` (compiled by `stage1_full` with `--entry main_self`) compiles `stage3_self` (with `--entry main_self`) and proves `stage2_self == stage3_self` byte-for-byte.
 
 ### 6.2 Invariant 2 — Zero Dead-Backend & Dead-Subsystem Symbols (`BackendSymbolDenylist`)
 
-Extending `COMPILER_SYMBOL_DENYLIST` and `check_standalone_elf` in `crates/zed-codegen/src/obj_emit.rs`, every specialized binary is audited against a profile-specific forbidden symbol & rodata denylist:
+Extending `COMPILER_SYMBOL_DENYLIST` and `check_standalone_elf` in `zed/selfhost/codegen/obj_emit.zed`, every specialized binary is audited against a profile-specific forbidden symbol & rodata denylist:
 
 | Profile | Mandatory Forbidden Symbol / Substring Denylist (0 Matches Required) |
 | :--- | :--- |
@@ -501,5 +501,5 @@ Each phase is scoped to disjoint files so parallel workers can execute and land 
 | **Phase 1 — Axis 1 `HostSpec` Foundation** | `zed/lib/arch/host_spec.zed` (new), `zed/lib/arch/arch_test.zed` | Define `HostSpec`, `HostCoreBudget`, `HostRcMode`, `HostSimdTier`, `host_is_serial`, `host_rc_mode`, and canonical constructors for all 7 hosts; 100% pure-Zed unit tests. |
 | **Phase 2 — Axis 2 `CompilerTargetProfile` & Fail-Closed Diagnostics** | `zed/selfhost/zedc/zedc_profiles.zed` (new), `zed/selfhost/zedc/inspect_commands.zed`, `zed/selfhost/zedc/info_and_test.zed` | Define `TargetEnableSet`, `CompilerSubsystemMask`, `CompilerTargetProfile`, all 9 presets, `#targetNotCompiledIn` / `#subsystemNotCompiledIn` formatters, and `zedc targets` / `zedc info --json` specialization fields. |
 | **Phase 3 — Profile-Guarded Backend & CLI Dispatch** | `zed/backend/link/dispatch.zed`, `zed/selfhost/zedc/zedc_lib.zed`, `zed/selfhost/zedc/zedc_main.zed`, `zed/selfhost/zedc/zedc_entry.zed` | Route `link_for_target_profiled`, ISA lowering, and CLI subcommands through S0-guarded `if profile.*` branches; decouple `zedc_entry_smoke` from production `main_*` roots. |
-| **Phase 4 — Driver `--entry` & `--target-profile` Wiring** | `crates/zed-driver/src/pure_zed_be/{cross,audit,fixpoint}.rs`, `crates/zedc/src/cli_args.rs` | Wire `zedc build --entry <name> --target <host>` into `executable_entry_roots` + `run_unit_specialization` + `defensive_shake_if_needed`; add `BackendSymbolDenylist` checks to `audit_cross_binary`. |
-| **Phase 5 — Release Matrix, Bit-Identity & PMU Verification** | `crates/zed-driver/tests/two_axis_specialization_parity_pmu.rs` (new), `zed/tests/two_axis_specialization_e2e/` (new) | Verify `zedc-<host>-self == zedc-<host>-full` BLAKE3/SHA-256 bit-identity, Stage-2 == Stage-3 fixpoint, 0 forbidden symbols, `#targetNotCompiledIn` negative matrix, binary size budgets, and Core-0 PMU $1\times \to 8\times$ linear scaling. |
+| **Phase 4 — Driver `--entry` & `--target-profile` Wiring** | `zed/selfhost/driver/pure_zed_be/{cross,audit,fixpoint}.zed`, `zed/selfhost/zedc/cli_args.zed` | Wire `zedc build --entry <name> --target <host>` into `executable_entry_roots` + `run_unit_specialization` + `defensive_shake_if_needed`; add `BackendSymbolDenylist` checks to `audit_cross_binary`. |
+| **Phase 5 — Release Matrix, Bit-Identity & PMU Verification** | `zed/selfhost/driver/pure_zed_be/tests/`, `zed/tests/two_axis_specialization_e2e/` | Verify `zedc-<host>-self == zedc-<host>-full` BLAKE3/SHA-256 bit-identity, Stage-2 == Stage-3 fixpoint, 0 forbidden symbols, `#targetNotCompiledIn` negative matrix, binary size budgets, and Core-0 PMU $1\times \to 8\times$ linear scaling. |

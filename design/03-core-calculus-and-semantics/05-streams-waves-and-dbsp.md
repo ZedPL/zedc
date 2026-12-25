@@ -294,7 +294,7 @@ and accepts one signed batch per input port per call (empty batches allowed).
   first-class plan operator, so a single atomic step can update seeds, edges,
   witnesses, and answers together. Reachability carries a payload along each
   edge so derivation witnesses keep data-level identity through cycles.
-- **Runtime handles and C-ABI entrypoints (`crates/zed-rt/`):** Long-lived
+- **Runtime handles and C-ABI entrypoints (`zed/selfhost/rt/`):** Long-lived
   multi-output plans are instantiated as `DbspPlanHandle` values from compiled
   `CompiledDbspPlan` specs (`dbsp_plan.rs`, `dbsp_plan_exec.rs`,
   `dbsp_plan_ops.rs`, `dbsp_plan_spec.rs`) and exposed across the C-ABI in

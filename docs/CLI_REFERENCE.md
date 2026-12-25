@@ -6,15 +6,15 @@ Authoritative reference for the 3-binary **`zedpl`** suite — **`zedc`** (compi
 - **MCP access:** Served directly by `zedc mcp` at resource URI `zed://docs/cli-reference` and MCP prompt `zed-cli`.
 - **Portable Unix-structured paths on Windows:** All Zed path arguments and runtime port paths use Unix `/` separators (`/c/work/app.zed` ↔ `\\?\C:\work\app.zed`, `//server/share/a.zed` ↔ `\\?\UNC\server\share\a.zed`, relative `a/b` ↔ `a\b`; `zed/selfhost/rt/win_path.zed`). Raw `\`, `..` traversal, forbidden Win32 characters, trailing `.`/space, and DOS device names (`CON`, `NUL`, `COM0..9`, `LPT0..9`) fail closed with `#invalidPath`.
 - **Top-level formatting shorthand:** `zedc --format [--check] <PATH>`, `zedc --format=<PATH>`, `zedc --check --format <PATH>`, and `zedc --check --format=<PATH>` are normalized directly to `zedc fmt [--check] <PATH>`.
-- **Internal FFI isolation worker flag:** `zedc --zed-isolate-worker` (`crates/zedc/src/main.rs`) is reserved for internal child-worker spawning of `isolate: true` `@foreign` FFI calls and is not intended for direct user invocation.
+- **Internal FFI isolation worker flag:** `zedc --zed-isolate-worker` (`zed/selfhost/zedc_full/main.zed`) is reserved for internal child-worker spawning of `isolate: true` `@foreign` FFI calls and is not intended for direct user invocation.
 
 ### The 3-Binary `zedpl` Suite
 
 | Binary | Role | Typical Invocations |
 | --- | --- | --- |
 | **`zedc`** | Full compiler, verifier, formatter, test/PMU runner, LSP server, and MCP `2024-11-05` server | `zedc build`, `zedc check`, `zedc run`, `zedc test`, `zedc cover`, `zedc lsp`, `zedc mcp` |
-| **`zedi`** (*"Jedi"*) | Standalone interpreter, JIT script runner, and interactive REPL (`crates/zedc/src/bin/zedi.rs`) | `zedi` (REPL), `zedi -e '<expr>'`, `zedi [--interp] <script.zed> [args...]`, `zedi -` (stdin); flags: `-e`/`--eval`, `--interp`, `--batch`, `--json`, `-h`, `-V` |
-| **`zedsh`** | Interactive and scripting shell (`crates/zedc/src/bin/zedsh.rs`) | `zedsh` (interactive), `zedsh -c '<code...>'`, `zedsh <script.zed> [args...]`; flags: `-c`, `-i`, `-l`/`--login`, `--interp`, `--json`, `-h`, `-V` |
+| **`zedi`** (*"Jedi"*) | Standalone interpreter, JIT script runner, and interactive REPL (`zed/selfhost/zedc_full/multicall.zed`) | `zedi` (REPL), `zedi -e '<expr>'`, `zedi [--interp] <script.zed> [args...]`, `zedi -` (stdin); flags: `-e`/`--eval`, `--interp`, `--batch`, `--json`, `-h`, `-V` |
+| **`zedsh`** | Interactive and scripting shell (`zed/selfhost/zedc_full/multicall.zed`) | `zedsh` (interactive), `zedsh -c '<code...>'`, `zedsh <script.zed> [args...]`; flags: `-c`, `-i`, `-l`/`--login`, `--interp`, `--json`, `-h`, `-V` |
 
 ---
 

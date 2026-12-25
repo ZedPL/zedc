@@ -29,7 +29,7 @@ structure Node where
   hasChildRegions : Bool
   deriving Repr, DecidableEq
 
-/-- KeyPath metadata entry (`ValueKeyPath` in `zed-zir`). -/
+/-- KeyPath metadata entry (`ValueKeyPath` in `zed/selfhost/zir/`). -/
 structure KeyPathMeta where
   value : ValueId
   source : Option ValueId
@@ -44,7 +44,7 @@ def KeyPathMeta.deps (kp : KeyPathMeta) : List ValueId :=
 def KeyPathMeta.allRefs (kp : KeyPathMeta) : List ValueId :=
   kp.value :: kp.deps
 
-/-- Node-indexed remap metadata entry (`NodeRemapInfo` in `zed-zir`). -/
+/-- Node-indexed remap metadata entry (`NodeRemapInfo` in `zed/selfhost/zir/`). -/
 structure RemapInfo where
   node : NodeId
   deriving Repr, DecidableEq
@@ -101,7 +101,7 @@ def keypathDepUses (m : ZirMod) (v : ValueId) : Nat :=
 def useCount (m : ZirMod) (v : ValueId) : Nat :=
   nodeInputUses m v + regionResultUses m v + keypathDepUses m v
 
-/-- Dead-pruning eligibility in `zed-verify::law_replay`: pure node with zero uses of all outputs. -/
+/-- Dead-pruning eligibility in `zed/selfhost/verify/law_replay.zed`: pure node with zero uses of all outputs. -/
 def DeadPrunable (m : ZirMod) (n : Node) : Prop :=
   n ∈ m.liveNodes ∧ n.isPure = true ∧ ∀ ov ∈ n.outputs, useCount m ov = 0
 

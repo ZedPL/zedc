@@ -9,8 +9,8 @@ Every rule in this part is strictly synchronized with the executable grammar fil
 - **Lexical PEG:** [`../../zed/grammar/lexical.peg`](../../zed/grammar/lexical.peg)
 - **Syntactic PEG:** [`../../zed/grammar/syntax.peg`](../../zed/grammar/syntax.peg)
 - **Documentation Fence PEG:** [`../../zed/grammar/notation.peg`](../../zed/grammar/notation.peg)
-- **Lexer Implementation:** [`../../crates/zed-syntax/src/lexer/mod.rs`](../../crates/zed-syntax/src/lexer/mod.rs) and [`../../crates/zed-syntax/src/lexer/literal.rs`](../../crates/zed-syntax/src/lexer/literal.rs)
-- **Formatter Implementation:** [`../../crates/zed-syntax/src/format/mod.rs`](../../crates/zed-syntax/src/format/mod.rs), [`../../crates/zed-syntax/src/format/expr.rs`](../../crates/zed-syntax/src/format/expr.rs), and [`../../crates/zed-syntax/src/format/ty_pat.rs`](../../crates/zed-syntax/src/format/ty_pat.rs)
+- **Lexer Implementation:** [`../../zed/selfhost/syntax/lexer.zed`](../../zed/selfhost/syntax/lexer.zed) and [`../../zed/selfhost/syntax/lexer/literal.zed`](../../zed/selfhost/syntax/lexer/literal.zed)
+- **Formatter Implementation:** [`../../zed/selfhost/syntax/format.zed`](../../zed/selfhost/syntax/format.zed), [`../../zed/selfhost/syntax/format/expr.zed`](../../zed/selfhost/syntax/format/expr.zed), and [`../../zed/selfhost/syntax/format/ty_pat.zed`](../../zed/selfhost/syntax/format/ty_pat.zed)
 
 ## Chapters
 

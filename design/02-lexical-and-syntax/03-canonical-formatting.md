@@ -4,7 +4,7 @@
 
 Zed defines a single canonical surface representation for every AST node. Because Zed's grammar is completely layout-independent ([II.1 §1](01-lexical-structure.md)), formatting never changes program semantics, and compiler diagnostics, repair menus, type printers, and `zedc fmt` all emit the same canonical style.
 
-This chapter is strictly synchronized with [`../../crates/zed-syntax/src/format/mod.rs`](../../crates/zed-syntax/src/format/mod.rs), [`../../crates/zed-syntax/src/format/expr.rs`](../../crates/zed-syntax/src/format/expr.rs), and [`../../crates/zed-syntax/src/format/ty_pat.rs`](../../crates/zed-syntax/src/format/ty_pat.rs).
+This chapter is strictly synchronized with [`../../zed/selfhost/syntax/format.zed`](../../zed/selfhost/syntax/format.zed), [`../../zed/selfhost/syntax/format/expr.zed`](../../zed/selfhost/syntax/format/expr.zed), and [`../../zed/selfhost/syntax/format/ty_pat.zed`](../../zed/selfhost/syntax/format/ty_pat.zed).
 
 ---
 
@@ -32,7 +32,7 @@ Every conforming Zed canonical AST formatter (`format_module`, `format_expr`, `f
 
 ## 2. Numeric Precedence Tables
 
-### 2.1 Expression Precedence (`crates/zed-syntax/src/format/mod.rs`)
+### 2.1 Expression Precedence (`zed/selfhost/syntax/format.zed`)
 
 | Constant | Value | AST Nodes | Child Minimum Precedence `(left, right)` |
 |---|---:|---|---|
@@ -60,7 +60,7 @@ needs_parens = (prec < min_prec) || (in_head && head_unsafe(id))
 
 Whenever `needs_parens` is `true`, `child_head` resets to `false` inside the parentheses, avoiding redundant nested parentheses.
 
-### 2.2 Type Precedence (`crates/zed-syntax/src/format/ty_pat.rs`)
+### 2.2 Type Precedence (`zed/selfhost/syntax/format/ty_pat.zed`)
 
 | Constant | Value | AST Nodes | Child Minimum Precedence Rules |
 |---|---:|---|---|

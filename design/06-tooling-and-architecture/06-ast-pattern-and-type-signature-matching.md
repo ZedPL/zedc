@@ -4,7 +4,7 @@
 
 **Status:** Normative.
 **Surfaces:** LSP custom request `zed/astSearch`, MCP tool `lsp_ast_match`, CLI `zedc query --ast-match` / `--sig-match`.
-**Shared Engine:** `crates/zed-driver/src/ast_match/` (pure-Zed mirror `zed/selfhost/driver/ast_match/`).
+**Shared Engine:** `zed/selfhost/driver/ast_match/`.
 
 This chapter specifies how Zed compiles surface AST search patterns containing metavariable slots (`$` / `${...}`) into typed AST pattern fragments across **every production of [`zed/grammar/syntax.peg`](../../zed/grammar/syntax.peg)** (plus the planned spread and shell grammar extensions in [Part III Ch. 3](../03-core-calculus-and-semantics/03-collections-and-remapping-part2.md) and [Part VI Ch. 5](05-zed-executor-zedsh-and-shell-semantics.md)), enforces **strict uniqueness of introduced `$` symbols**, evaluates **type-signature and semantic constraints** lazily through the incremental LSP session in $`O(N \log N)`$ workspace time, and returns each match as a **JSON map from `$symbol` to a rich location-and-semantics record**.
 
@@ -14,7 +14,7 @@ This chapter specifies how Zed compiles surface AST search patterns containing m
 
 ### 6.1.1 Lexical Status of `$` in [`zed/grammar/lexical.peg`](../../zed/grammar/lexical.peg)
 
-Scanning the entire Zed lexical specification (`zed/grammar/lexical.peg` and `crates/zed-syntax/src/lexer/`):
+Scanning the entire Zed lexical specification (`zed/grammar/lexical.peg` and `zed/selfhost/syntax/lexer/`):
 
 1. **Outside string literals:** `$` (`0x24`) is **completely unused** in Zed source syntax. Identifiers are `[A-Za-z_][A-Za-z0-9_]*'?`, atoms `#name`, annotations `@name`, infix operators `~name~`, backtick commands `` `cmd` ``, spread `...`/`...?`, pipe `|`, and rightward sink `=>`.
 2. **Inside string literals (`"..."`, `"""..."""`):** `${...}` **is** Zed's string interpolation hole (`lexical.peg:25: Hole = '${' HoleText '}'`), and `\$` escapes a literal `$`.
@@ -440,7 +440,7 @@ Every entry in `"matches"` is a **JSON object mapping each unique introduced sym
    - Parameters: `{ pattern?, signature?, kind?, decl_kinds?, slots?, where?, ordered?, root?, globs?, files?, max_files?, max_matches?, include_types?, include_defs? }`.
    - Invalid patterns return JSON-RPC error `-32602` carrying structured diagnostic code (`E_PAT_DUPLICATE_SYMBOL`, `E_PAT_RESERVED_SYMBOL`, `E_PAT_UNBRACED_MODIFIER`, `E_PAT_UNKNOWN_SYMBOL`, `E_PAT_KIND_MISMATCH`, `E_PAT_VARIADIC_NOT_ALLOWED`, `E_PAT_SYNTAX`).
 2. **MCP Tool (`lsp_ast_match`):**
-   - Registered in `crates/zedc/src/mcp_schemas.rs` and dispatched through `McpLspBridge` directly to `zed/astSearch`, inheriting strict `--root` confinement and live unsaved-buffer awareness.
+   - Registered in `zed/selfhost/zedc/mcp_schemas.zed` and dispatched through `McpLspBridge` directly to `zed/astSearch`, inheriting strict `--root` confinement and live unsaved-buffer awareness.
 3. **CLI (`zedc query --ast-match` / `zedc query --sig-match`):**
    - Exposes the exact same engine for shell scripts, CI gates, and `zed_xtask` audits (`--kind`, `--slots-json`, `--where-json`, `--root`, `--glob`, `--max-matches`, `--include-types`, `--json`).
 

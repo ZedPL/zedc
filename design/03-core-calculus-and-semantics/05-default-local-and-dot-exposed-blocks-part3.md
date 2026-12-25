@@ -4,13 +4,13 @@
 
 ## 4. Nested `if..else` Tree Trichotomy, `.x` Lifting, and Union-of-Return-Types Typing
 
-### 4.1 Implementation Architecture in `crates/zed-check/`
+### 4.1 Implementation Architecture in `zed/selfhost/check/`
 
-Across `crates/zed-check/src/infer_ctrl.rs`,
-`crates/zed-check/src/block_check.rs`,
-`crates/zed-check/src/block_check/{analyze,branches,diags,post,prepass,unused_val}.rs`,
-`crates/zed-check/src/elab/block_elab.rs`, and
-`crates/zed-check/src/elab/block_elab/block_norm.rs`, the checker enforces:
+Across `zed/selfhost/check/infer_ctrl.zed`,
+`zed/selfhost/check/block_check.zed`,
+`zed/selfhost/check/block_check/{analyze,branches,diags,post,prepass,unused_val}.zed`,
+`zed/selfhost/check/elab/block_elab.zed`, and
+`zed/selfhost/check/elab/block_elab/block_norm.zed`, the checker enforces:
 
 **Core nested `if..else` & block-form invariants:**
 - **Inductive set-theoretic union $`\bigcup_{i=1}^k T_i`$ of Form 3 leaf return
@@ -353,7 +353,7 @@ implements the identical `DotAssign` specification:
 
 ### 5.3 Canonical Formatter Rules (`zedc --format`)
 
-**Normative.** `format_module` (`crates/zed-syntax/src/format/` and
+**Normative.** `format_module` (`zed/selfhost/syntax/format/` and
 `zed/selfhost/syntax/format/`) **MUST** obey idempotence
 (`format(parse(format(src))) == format(src)`) with these exact canonical rules:
 
@@ -378,7 +378,7 @@ implements the identical `DotAssign` specification:
    omit redundant no-op loop self-assignments (`x' = x;`).
 7. Use a canonical wrap width of **110 columns** (`CANON_LINE_WIDTH = 110`,
    4-space indent `CANON_INDENT_WIDTH = 4`, across both Rust
-   `crates/zed-syntax/src/format/` and pure-Zed `zed/selfhost/syntax/format/`),
+   `zed/selfhost/syntax/format/`),
    and preserve valid `IfStyle` (`if cond then e1 else e2` vs
    `if cond { ... } else { ... }`).
 

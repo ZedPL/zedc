@@ -7,7 +7,7 @@
       scaling fuel breaks `#fuelExhausted` parity (`fuel_loop3(5)` @ `@fuel(3)`)
   (3) Soundness: gating loop-nest/unroll/peel/fusion passes off when
       `staged_has_fuel_bounds` is true preserves exact 4-way
-      (`zed-kernel == Pre-PE JIT == Post-PE JIT == AOT`) `#fuelExhausted` parity.
+      (`zed/selfhost/kernel/ == Pre-PE JIT == Post-PE JIT == AOT`) `#fuelExhausted` parity.
 -/
 namespace ZedVerify.FuelStepAccountingSound
 

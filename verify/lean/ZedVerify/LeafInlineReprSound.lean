@@ -26,7 +26,7 @@
 
 namespace ZedVerify.LeafInlineReprSound
 
-/-- Runtime representation lattice combining `zed-zir::ValueRepr` and `NichedPtr`. -/
+/-- Runtime representation lattice combining `zed/selfhost/zir/` `ValueRepr` and `NichedPtr`. -/
 inductive ValueRepr where
   | mixed
   | unboxedScalar

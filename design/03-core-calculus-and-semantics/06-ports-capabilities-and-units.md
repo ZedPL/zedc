@@ -152,9 +152,9 @@ ownership rule as foreign `with release(f)` handles):
 
 ### Capability-Gated Hardware PMU / Bench Port (`port(Pmu)`)
 
-**Normative.** Pure-Zed scaling benchmarks (`zedc bench` and `zedc test --bench [--require-pmu]`) measure hardware retired-instruction counts and exact `RtHeap` allocation counts through the six capability-gated `port(Pmu)` primitives above (`crates/zed-rt/src/pmu_port.rs`, `crates/zed-check/src/prelude_seed.rs`; manifest aliases `pmu` and `bench` canonicalize to `port(Pmu)` in `crates/zed-resolve/src/manifest.rs::Capability::canonical`):
+**Normative.** Pure-Zed scaling benchmarks (`zedc bench` and `zedc test --bench [--require-pmu]`) measure hardware retired-instruction counts and exact `RtHeap` allocation counts through the six capability-gated `port(Pmu)` primitives above (`zed/selfhost/rt/pmu_port.zed`, `zed/selfhost/check/prelude_seed.zed`; manifest aliases `pmu` and `bench` canonicalize to `port(Pmu)` in `zed/selfhost/resolve/manifest.zed::Capability::canonical`):
 
-1. **Strict purity and `@cryptosafe` isolation:** Every `port(Pmu)` call carries `readsExternal`/`writesExternal` (with `pmu_close` carrying `idempotentWrite: true`) and is **statically rejected** inside `@pure`, `@cryptosafe`, or pure SCCs (`crates/zed-check/src/order_facet/scc_policy.rs`), ensuring user application code never observes ambient microarchitectural counters without an explicit `port(Pmu)` grant.
+1. **Strict purity and `@cryptosafe` isolation:** Every `port(Pmu)` call carries `readsExternal`/`writesExternal` (with `pmu_close` carrying `idempotentWrite: true`) and is **statically rejected** inside `@pure`, `@cryptosafe`, or pure SCCs (`zed/selfhost/check/order_facet/scc_policy.zed`), ensuring user application code never observes ambient microarchitectural counters without an explicit `port(Pmu)` grant.
 2. **Linux `perf_event_open` & fail-closed multiplexing guard:** `pmu_open()` opens a hardware retired-instructions counter (`PERF_TYPE_HARDWARE` / `PERF_COUNT_HW_INSTRUCTIONS`, `exclude_kernel = 1`, `exclude_hv = 1`, `PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING`) behind a generational handle slot owned by `RtContext::pmu` (bounded at `MAX_OPEN_PMU_HANDLES = 64`; all open FDs close automatically on `RtContext` drop). `pmu_stop_read(h)` fails closed with `#pmuMultiplexed` whenever `time_running == 0 || time_running != time_enabled`, and any missing capability, invalid handle, or unsupported host returns `#pmuUnavailable`.
 3. **Deterministic replay & testing:** `ScriptedPmuPlan` provides a deterministic test double feeding exact scripted readings, `#pmuUnavailable`, or `#pmuMultiplexed` outcomes for `zed-kernel`, JIT, and replay verification without requiring kernel PMU permissions.
 
@@ -219,7 +219,7 @@ Every port I/O failure carries `#ioError(op: Utf8String, path: Utf8String, why: 
     symlink-replacement TOCTOU races; fails `#notFound` if missing.
   - Ordered against operations on `path`, paths under `path`, and parent
     `fs::dir` (requiring `@after` or data dependency).
-- **Binary filesystem builtins (`fs.readBytes` / `fs.writeBytes`, `crates/zed-check/src/prelude_seed_ports.rs`, `crates/zed-rt/src/abi_ports.rs`):**
+- **Binary filesystem builtins (`fs.readBytes` / `fs.writeBytes`, `zed/selfhost/check/prelude_seed_ports.zed`, `zed/selfhost/rt/abi_ports.zed`):**
   Alongside UTF-8 `readFile`/`writeFile` and the `fs::bytes[path]` view, the prelude port interface provides `readBytes(path)` / `readFileBytes(path)` (returning `Bytes | #notFound | #permissionDenied | #ioError | #timeout` via `OP_FS_READ_BYTES` / `zed_rt_port_file_read_bytes`) and `writeBytes(path, data)` / `writeFileBytes(path, data)` (returning `() | #permissionDenied | #ioError | #timeout` via `OP_FS_WRITE_BYTES` / `zed_rt_port_file_write_bytes`), enabling lossless ELF, object, archive, and wire-format I/O without UTF-8 transcoding. Both reuse `PortCaps.read_paths` / `PortCaps.write_paths` (`--allow-read` / `--allow-write` on `zedc run`, `port(Files)` in `zed.manifest`), enforce `RtHeap` memory budgets on reads, and preserve 4-way differential parity (`zed-kernel` == JIT == standalone AOT ELF) and `ZEDRLOG3` replay fidelity.
 - **File removal (`fs[path] <- #delete` / `fs::bytes[path] <- #delete`):**
   Removes a regular file or symlink (never its target; clears read-only
@@ -232,7 +232,7 @@ Every port I/O failure carries `#ioError(op: Utf8String, path: Utf8String, why: 
 `writeFile`, `readBytes`, `writeBytes`, `main::files`), manifest entries, and
 compiler diagnostics is **strictly Unix-structured** (`/` separators, never raw
 `\`, never NUL). On Windows hosts, the runtime OS boundary (`zed/selfhost/rt/win_path.zed`,
-mirrored in `crates/zed-rt/src/win_path.rs`) performs deterministic, fail-closed
+in `zed/selfhost/rt/win_path.zed`) performs deterministic, fail-closed
 bidirectional translation between canonical Zed Unix paths and Win32 host paths
 (`unix_to_win32_path`, `win32_to_unix_path`, `unix_to_host_path`, `host_path_to_unix`):
 
@@ -249,7 +249,7 @@ bidirectional translation between canonical Zed Unix paths and Win32 host paths
 
 ## 6.4 `main` Entry Point, Resource Limits, and Signals
 
-**Normative.** Every executable program starts at `main(m: MainArgs) -> int` (where `MainArgs` is a shadowable prelude structural record seeded in `crates/zed-check/src/prelude_seed.rs::make_main_args_type`):
+**Normative.** Every executable program starts at `main(m: MainArgs) -> int` (where `MainArgs` is a shadowable prelude structural record seeded in `zed/selfhost/check/prelude_seed.zed::make_main_args_type`):
 
 <pre><code><b>struct</b> <b>MainArgs</b> {
     args: [<b>Utf8String</b>],
@@ -259,7 +259,7 @@ bidirectional translation between canonical Zed Unix paths and Win32 host paths
     env: <b>Map</b>(<b>Utf8String</b>, <b>Utf8String</b>),
 }</code></pre>
 
-- **CLI arguments & raw UTF-8 stdio (`crates/zed-codegen/src/{obj_emit_main,rt_cli}.rs`, `crates/zed-check/src/elab/block_elab/stdio_push.rs`, `crates/zed-driver/src/oracle_cli.rs`):**
+- **CLI arguments & raw UTF-8 stdio (`zed/selfhost/codegen/{obj_emit_main,rt_cli}.zed`, `zed/selfhost/check/elab/block_elab/stdio_push.zed`, `zed/selfhost/driver/oracle_cli.zed`):**
   - **Live in standalone AOT, JIT, and `zed-kernel`:** `m.args: [Utf8String]` receives POSIX `argc`/`argv` with program name `argv[0]` at `m.args[0]` and user arguments at `m.args[1..]` (every argument is validated as UTF-8 before invoking `main`; null pointers or invalid UTF-8 release partial allocations cleanly and exit with status `2`). `m.stdout <- out;` and `m.stderr <- err;` lower through linear `ZirType::State(port)` `PortOp::Push` calls and write **raw UTF-8 bytes** directly to `stdout`/`stderr` without `str:` wrapper formatting (flushing both streams before process exit).
   - **Seeded / reserved fields:** `m.stdin` (`[Utf8String]`), `m.env` (`Map(Utf8String, Utf8String)`), and the record slots for `m.stdout`/`m.stderr` are seeded with empty defaults in `build_main_args_record` (stdio writes flow through `m.stdout <-` / `m.stderr <-` push ports).
 - **Signature & exit-code mapping (`finish_aot_result`):** `main` may omit its parameter (`main()`) or `-> int`. Returned values map deterministically across `zed-kernel`, JIT, and standalone AOT ELF:

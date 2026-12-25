@@ -197,7 +197,7 @@ quantizeWeights(w: [<b>f32</b>; m, n], seed: <b>u64</b>) -&gt; [BlockNvFp4; m, n
 
 ### 6.1 Fixed-Width, Sub-Byte, and Ternary Integer Family (`IntWidth`)
 
-Zed unifies the complete fixed-width and sub-byte integer spectrum (`crates/zed-num/src/packed_int.rs`, `IntWidth`) directly with its `int[lo..=hi]` refinement lattice: two's-complement signed `i1..=i128` (`int[-2^{N-1}..=2^{N-1}-1]`), unsigned `u1..=u128` (`int[0..=2^N-1]`), and BitNet balanced ternary `t1_58` (`int[-1..=1]`). Exact packed-bit codecs (`pack_i1_bipolar`, `pack_t1_58_2bit`/`pack_t1_58_base3`, `pack_i4_slice`, `pack_sub_byte_signed`/`unsigned`, `xnor_popcount_dot_i1`, `dot_t1_58_2bit`) and lowering metadata (`IntSimdKind`, `TensorCoreMma`, `IntLoweringMode` in `crates/zed-codegen/src/low_float_emit.rs`) select hardware kernels or bit-exact software fallbacks per target:
+Zed unifies the complete fixed-width and sub-byte integer spectrum (`zed/selfhost/num/packed_int.zed`, `IntWidth`) directly with its `int[lo..=hi]` refinement lattice: two's-complement signed `i1..=i128` (`int[-2^{N-1}..=2^{N-1}-1]`), unsigned `u1..=u128` (`int[0..=2^N-1]`), and BitNet balanced ternary `t1_58` (`int[-1..=1]`). Exact packed-bit codecs (`pack_i1_bipolar`, `pack_t1_58_2bit`/`pack_t1_58_base3`, `pack_i4_slice`, `pack_sub_byte_signed`/`unsigned`, `xnor_popcount_dot_i1`, `dot_t1_58_2bit`) and lowering metadata (`IntSimdKind`, `TensorCoreMma`, `IntLoweringMode` in `zed/selfhost/codegen/low_float_emit.zed`) select hardware kernels or bit-exact software fallbacks per target:
 
 | Format | Alphabet | Bits/Elem | Memory vs `f32` | Primary Hardware Kernels (`IntSimdKind` / `TensorCoreMma`) |
 |---|---|---:|---:|---|
@@ -209,7 +209,7 @@ Zed unifies the complete fixed-width and sub-byte integer spectrum (`crates/zed-
 
 ### 6.2 Complete 15-Format Floating-Point and Microscaling Spectrum (`FloatFormat`)
 
-To avoid ambiguous informal naming (`"bf8"`), Zed names every floating-point carrier explicitly by bit layout (`crates/zed-num/src/low_float/spec.rs`, `FloatFormat`, 15 authoritative formats; `bf8` is permitted solely as a documented surface alias for `f8e5m2`). Each format specifies exact `NanPolicy` (`IeeeExpAllOnes`, `AllOnesPayload`, `NegativeZero0x80`, `ScaleAllOnes0xFF`, `None`), `OverflowMode` (`NonSaturate` vs. OCP MX `Saturate`/`satfinite`), and Universal PE lowering mode (`FloatLoweringMode`: `NativeHardware`, `NarrowestHardwareWithRound`, or `SoftwareExactEmulation` in `crates/zed-codegen/src/low_float_emit.rs`):
+To avoid ambiguous informal naming (`"bf8"`), Zed names every floating-point carrier explicitly by bit layout (`zed/selfhost/num/low_float_spec.zed`, `FloatFormat`, 15 authoritative formats; `bf8` is permitted solely as a documented surface alias for `f8e5m2`). Each format specifies exact `NanPolicy` (`IeeeExpAllOnes`, `AllOnesPayload`, `NegativeZero0x80`, `ScaleAllOnes0xFF`, `None`), `OverflowMode` (`NonSaturate` vs. OCP MX `Saturate`/`satfinite`), and Universal PE lowering mode (`FloatLoweringMode`: `NativeHardware`, `NarrowestHardwareWithRound`, or `SoftwareExactEmulation` in `zed/selfhost/codegen/low_float_emit.zed`):
 
 | Canonical Format | Sign / Exp / Mant | Storage Bits | Bias | Normal Range / Max Finite | NaN / Inf Policy | Notes |
 |---|---|---:|---:|---|---|---|
@@ -233,7 +233,7 @@ To avoid ambiguous informal naming (`"bf8"`), Zed names every floating-point car
 
 **Non-core exotic & legacy formats:** Posits (Unum III), Logarithmic Number Systems (LNS), and non-portable x87 80-bit extended (`f80`, superseded by IEEE `f128` for portable high precision) remain outside the 15 canonical portable `FloatFormat` carriers (available only as library / `#hdl` or legacy FFI types).
 
-**Software emulation fallback and cross-target bit-identity (normative):** When a target lacks native hardware instructions for any of the 15 `FloatFormat` carriers (`f128`, `f16`, `bf16`, `tf32`, `fp8`, `fp6`, `fp4`, `e8m0`) or sub-byte integer widths (`i1..i7`, `u1..u7`, `t1_58`), Universal PE (`TargetSpec`) automatically lowers via `NarrowestHardwareWithRound` or `SoftwareExactEmulation` (`crates/zed-codegen/src/low_float_emit.rs`) with exact IEEE / OCP-MX rounding and mixed-precision accumulator promotion (`f32`/`bf16`), guaranteeing bit-identical results across CPU, Wasm, and GPU targets.
+**Software emulation fallback and cross-target bit-identity (normative):** When a target lacks native hardware instructions for any of the 15 `FloatFormat` carriers (`f128`, `f16`, `bf16`, `tf32`, `fp8`, `fp6`, `fp4`, `e8m0`) or sub-byte integer widths (`i1..i7`, `u1..u7`, `t1_58`), Universal PE (`TargetSpec`) automatically lowers via `NarrowestHardwareWithRound` or `SoftwareExactEmulation` (`zed/selfhost/codegen/low_float_emit.zed`) with exact IEEE / OCP-MX rounding and mixed-precision accumulator promotion (`f32`/`bf16`), guaranteeing bit-identical results across CPU, Wasm, and GPU targets.
 
 **Deterministic stochastic rounding (normative):** Every stochastic rounding operation (`rounding: #stochastic(seed:)`) **must** accept an explicit deterministic seed (combined deterministically with element keypath coordinates) so bit-exact replay and multicore/GPU determinism remain invariant across runs. Hardware `cvt.rs` instructions (Blackwell/CDNA4) are emitted only when their seeded PRNG contract matches Zed's deterministic stream definition.
 

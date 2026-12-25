@@ -4,7 +4,7 @@ This chapter defines Zed's small, trusted core calculus: seven primitive
 generators, their elaboration from surface syntax, their typing rules, the
 complete 28-law equational algebra, core metatheory, and the operational
 semantics of the reference evaluator in
-[`crates/zed-kernel`](../../crates/zed-kernel/src/lib.rs).
+[`zed/selfhost/kernel`](../../zed/selfhost/kernel/lib.zed).
 
 ---
 

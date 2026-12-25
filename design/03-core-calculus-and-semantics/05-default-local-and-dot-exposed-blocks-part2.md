@@ -10,7 +10,7 @@
 nested `if..else` trees, `match` arm blocks, `loop` bodies, `for` bodies, and
 braced function, method, and lambda bodies — is classified into exactly one of
 four uniform forms (preserving exact 1-to-1 correspondence with `BlockForm` in
-`crates/zed-check/src/block_check.rs`):
+`zed/selfhost/check/block_check.zed`):
 
 | Form | `BlockForm` Variant | `BranchShape` | Direct Dot-Exposed Bindings (`.x`) | Bare Local Bindings (`y = e`) | Outer-Scope `x' = f(x)` | Bare Return Expr (`e` / `return e;`) | External Result |
 |---|---|---|---|---|---|---|---|
@@ -148,10 +148,10 @@ run_trace(xs: [<b>int</b>]) -&gt; { total: <b>int</b>, last_tag: <b>int</b> } = 
    Form 0, Form 2, and Form 3. In `.out, x' = next_pair(x);`, `.out` is an
    exposed field and `x'` is an outer-state update — valid in Form 2, and
    rejected in Form 3 solely because of `.out` (`E_BLOCK_BARE_WITH_EXPOSED`).
-5. **Lowering parity requirement (`crates/zed-check/`):**
-   Both ZIR lowering (`crates/zed-check/src/elab/lower_gen_branch/deps.rs`,
+5. **Lowering parity requirement (`zed/selfhost/check/`):**
+   Both ZIR lowering (`zed/selfhost/check/elab/lower_gen_branch/deps.zed`,
    `lower_gen_branch.rs`, `lower_gen_tree.rs`) and `zed-kernel` lowering
-   (`crates/zed-check/src/elab/kernel_bridge_flow/gen_loop_tree.rs`) traverse
+   (`zed/selfhost/check/elab/kernel_bridge_flow/gen_loop_tree.zed`) traverse
    `Stmt::Bind { value, .. }`, `return` expressions, and nested Form 2/Form 3
    blocks so primed updates inside the RHS of local/exposed bindings (pattern
    **(b)** above: `bonus = if v > 10 { acc' = ...; ... } else { acc' = ...; ... };`)
@@ -170,7 +170,7 @@ value `x'(t)` from committed earlier frames `<= t - 1`. While legacy
 `analyze_must_assign` checked only a lower bound (`>= 1` writes unless
 `with carryForward`), `DotAssign` enforces exact upper-bound single-mutation
 soundness (`<= 1` write per reachable path) paired with automatic carry-forward
-in `crates/zed-check/src/gen/single_write.rs`.
+in `zed/selfhost/check/gen/single_write.zed`.
 
 **Normative Zero-or-One-Write & Automatic Carry-Forward Invariant:**
 For every `loop` `L` and every loop-bound state variable `x` in scope:

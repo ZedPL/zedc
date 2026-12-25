@@ -22,7 +22,7 @@ static control-flow semantics:
 4. **Nested `if..else` tree branch-shape trichotomy, `.x` lifting, exact
    exposed-field-set agreement, and Form 3 union-of-return-types typing**
    ($`\bigcup_{i=1}^k T_i`$, `E_BRANCH_SHAPE_MISMATCH`,
-   `E_BRANCH_EXPOSED_MISMATCH`) enforced across `crates/zed-check/` and
+   `E_BRANCH_EXPOSED_MISMATCH`) enforced across `zed/selfhost/check/` and
    `zed/selfhost/check/`.
 5. **Unused computed-value warning (`W_UNUSED_VALUE`)** whenever a computed
    binding or value-producing expression has **zero downstream consumers**
@@ -433,7 +433,7 @@ the parser's precomputed bracket-match jump table `find_matching_paren`):
    - When `peek() == TokenKind::Dot && peek_at(1) == TokenKind::LParen`,
      `'.' '('` **ALWAYS** parses as `TupleDestructBind` (`.(a, b) = expr;`).
 4. **Expression-Position Brace Classification (`looks_like_block_in_expr`):**
-   - Because `looks_like_block_in_expr` (`crates/zed-syntax/src/parser/display.rs`)
+   - Because `looks_like_block_in_expr` (`zed/selfhost/syntax/parser/display.zed`)
      jumps over nested `(...)`, `[...]`, and `{...}` in `O(1)` and returns
      `true` on any depth-0 `;`, `=`, or `<-`:
      - `{ .x = 1 }` hits depth-0 `=` → `Block` (Form 2 `{ x: 1 }`).

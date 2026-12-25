@@ -25,7 +25,7 @@ into four invertibility tiers:
   single value.
 - **Implementation status of 4-tier invertibility & Option A backlinks:** The
   static 4-tier `EdgeInvertibility` lattice (`Bijective > Injective >
-  FinitelyInvertible > Backlinked`) is implemented in `crates/zed-check/src/codec.rs`
+  FinitelyInvertible > Backlinked`) is implemented in `zed/selfhost/check/codec.zed`
   and `lower_remap.rs`. Demand-driven runtime Tier 4 (`Backlinked`) secondary
   index materialization and **Option A** (pure collection/graph-scoped backlinks
   with Perceus reader tracking + wave-scoped QSBR reclamation, zero cycle
@@ -36,7 +36,7 @@ into four invertibility tiers:
 - **Auto-total constant map literals (implemented):** Map display literals whose
   keys are statically known singletons (`{ #bic -> 0, #orn -> 1, #eon -> 2 }`)
   automatically synthesize a finite exact domain in the checker
-  (`crates/zed-check/src/coll_ops/map_guarantee.rs`) and `S0` PE without manual
+  (`zed/selfhost/check/coll_ops/map_guarantee.zed`) and `S0` PE without manual
   `guarantee` annotations, dropping `#notFound` on statically in-domain lookups
   and lowering to zero-allocation constant-map lookups. Pointwise one-shot map
   inversion `.inverse()` (`Prim::MapInverse`, surfacing `#collision` on

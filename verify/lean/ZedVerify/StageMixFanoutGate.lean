@@ -1,6 +1,6 @@
 /-
   ZedVerify.StageMixFanoutGate — Machine-checked Lean 4 soundness proofs for
-  `zed-stage` partial-evaluation specialization fan-out & profitability gate
+  `zed/selfhost/stage/` partial-evaluation specialization fan-out & profitability gate
   (`zed/selfhost/stage/mix_spec_call_fanout_gate.zed`):
   * Models `BodyMetrics`, `largeCalleeMinNodes = 12`, `maxLowYieldClones = 2`,
     `bloatFactor = 4`, `isLargeCallee`, `isProfitableSpec`, `isAlwaysAllowedSpec`,

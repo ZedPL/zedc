@@ -2905,7 +2905,7 @@ inductive FloatExpr where
   | fma (a b c : FloatExpr)
   | copysign (x y : FloatExpr)
 
-/-- Reference per-op canonicalizing evaluator (`zed-kernel` / eager NaN canonicalization). -/
+/-- Reference per-op canonicalizing evaluator (`zed/selfhost/kernel/eval.zed` / eager NaN canonicalization). -/
 def evalPerOp (ops : FloatOps) : FloatExpr → IeeeVal
   | .lit v => canonNan v
   | .un op e => canonNan (ops.unOp op (evalPerOp ops e))
@@ -6442,10 +6442,10 @@ end Z3OptPass3
 
 Machine-checked Lean 4 kernel proofs (zero `sorry`, zero `Lean.ofReduceBool` /
 `Lean.trustCompiler`) for:
-- `zed-domains` Congruence tightening (`bit_and` `{0}` annihilation & one-sided
+- `zed/selfhost/domains/congruence.zed` Congruence tightening (`bit_and` `{0}` annihilation & one-sided
   power-of-two zero-bit alignment, `bit_or` `{-1}` annihilation, `min`/`max`
   lattice join soundness).
-- `zed-opt` / `zed-verify` Pass 4 e-graph rules `31..=47` (exact integer,
+- `zed/selfhost/opt/` / `zed/selfhost/verify/` Pass 4 e-graph rules `31..=47` (exact integer,
   min/max absorption, bitwise complement/absorption/cancellation, and
   two's-complement bridges).
 - `x64_full` / `arm64_full` Pass 4 backend superopt peepholes (`x * -3, -5, -9`
@@ -22920,7 +22920,7 @@ end ZedVerify.TarjanStackGuardUnbox
 
 namespace ZedVerify.ParForkScalarElision
 
-/-- Runtime value tags (`zed-rt::tag`). -/
+/-- Runtime value tags (`zed/selfhost/rt/abi_tags.zed`). -/
 def tagInt : Nat := 0
 def tagFloat : Nat := 1
 def tagBool : Nat := 2
@@ -22934,7 +22934,7 @@ structure BoxedWord where
   payload : Int
   deriving DecidableEq, Repr
 
-/-- SSA value representation modeled after `zed-codegen::abi_map::SsaVal`. -/
+/-- SSA value representation modeled after `zed/selfhost/codegen/abi_map.zed` (`SsaVal`). -/
 inductive SsaVal where
   | unboxedI64 (v : Int)
   | unboxedF64 (bits : Int)
@@ -23277,7 +23277,7 @@ end ZedVerify.ParForkScalarElision
 
 /-
   ZedVerify.StageMixFanoutGate — Machine-checked Lean 4 soundness proofs for
-  `zed-stage` partial-evaluation specialization fan-out & profitability gate
+  `zed/selfhost/stage/` partial-evaluation specialization fan-out & profitability gate
   (`zed/selfhost/stage/mix_spec_call_fanout_gate.zed`):
   * Models `BodyMetrics`, `largeCalleeMinNodes = 12`, `maxLowYieldClones = 2`,
     `bloatFactor = 4`, `isLargeCallee`, `isProfitableSpec`, `isAlwaysAllowedSpec`,

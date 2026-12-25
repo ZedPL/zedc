@@ -37,7 +37,7 @@ where the compiler drives every value as far **downward** in cost as it can **fo
 Before unification, `zedc` suffered two systemic architectural disconnects:
 
 1. **Perceus Static Uniqueness Was Computed, Verified — Then Ignored by Codegen:**
-   - `zed-zir` (`AliasClass::Unique`), `zed-opt::reuse` (`static_unique_reuses`), and `zed-verify::find_multi_use_unique_values` computed and checked uniqueness facts, **yet `crates/zed-codegen/src/` never read `AliasClass::Unique`**.
+   - `zed-zir` (`AliasClass::Unique`), `zed-opt::reuse` (`static_unique_reuses`), and `zed-verify::find_multi_use_unique_values` computed and checked uniqueness facts, **yet the initial `zed/selfhost/codegen/` lowering never read `AliasClass::Unique`**.
    - `zed-stage` (`S0` PE) executed strictly *before* `zed-zir::plan_rc`, so `S0` never partially evaluated Perceus checks (`rc == 1`, `TryReuse`, `DismantleTake`, `DropResidual`, `Drop`).
    - `rc_borrow.rs` computed a single **monomorphic** `Borrowed | Owned` signature per function, forcing shared-caller defensive `rc == 1` + CoW slow paths even on hot loops calling with freshly allocated `rc == 1` values.
 2. **Cross-Function Fusion (`cross_fn_fuse/`) Recognized Maps Only to Inline — Then Bailed Out:**

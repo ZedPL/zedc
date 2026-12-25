@@ -145,7 +145,7 @@ store, or self-declared port (ports passed as call arguments need no grant).
   from `main` or library exports). Own-unit `foreign(lib)` entries also
   authorize foreign assertions under `--strict`. Short manifest aliases
   canonicalize deterministically to their `port(...)` forms during grant
-  matching (`crates/zed-resolve/src/manifest.rs::Capability::canonical`):
+  matching (`zed/selfhost/resolve/manifest.zed::Capability::canonical`):
   `fs` → `port(Files)`, `clock` → `port(Clock)`, `rand` → `port(Random)`,
   `proc` → `port(Process)`, `net` → `port(Socket)`, and `pmu` / `bench` →
   `port(Pmu)`.

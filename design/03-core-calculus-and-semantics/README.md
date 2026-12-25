@@ -54,4 +54,4 @@ facts and `@checked` float types, and IR introspection uses `::zir`.
 - **Bibliography & Academic Foundations:**
   [Part VII](../07-references/README.md)
 - **Executable Reference Kernel:**
-  [`crates/zed-kernel/src/lib.rs`](../../crates/zed-kernel/src/lib.rs)
+  [`zed/selfhost/kernel/lib.zed`](../../zed/selfhost/kernel/lib.zed)

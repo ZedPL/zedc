@@ -37,15 +37,15 @@ The boundary between rejections, warnings, and remarks is strictly principled (p
 
 ## 2. Live Workspace Model (`zed-diag`)
 
-Diagnostics are structured first-class artifacts implemented in Layer 0 package `zed/selfhost/diag/` (mirrored by legacy Rust bootstrap crate [`zed-diag`](../../crates/zed-diag/src/model.rs)) and shared across CLI, LSP, and Agent JSON consumers:
+Diagnostics are structured first-class artifacts implemented in Layer 0 package [`zed/selfhost/diag/`](../../zed/selfhost/diag/model.zed) and shared across CLI, LSP, and Agent JSON consumers:
 
 | Type / Function | Module | Role |
 |---|---|---|
-| `DiagDoc` | [`model.rs`](../../crates/zed-diag/src/model.rs) | Complete diagnostic: `code: DiagCode`, `severity: Severity` (`Error` \| `Warning` \| `Note` \| `Remark`), `headline`, `labels: Vec<Label>`, `derivation: Vec<DerivationStep>`, `notes: Vec<String>`, `repairs: Vec<RepairOption>` |
-| `DiagBag` | [`model.rs`](../../crates/zed-diag/src/model.rs) | Deterministic diagnostic collector with sorted, deduplicated emission (`push`, `extend_docs`, `has_errors`, `remark_count`; `has_errors` and warning counts strictly exclude `Severity::Remark`) |
-| `RepairOption`, `RepairSafety`, `TextEdit`, `DiagError` | [`repair.rs`](../../crates/zed-diag/src/repair.rs) | Multi-edit surface repair classified by closed `RepairSafety` semantics and validated in $O(n + e \log e)$ against `FileMismatch`, `InvertedSpan`, `OutOfBounds`, `InvalidCharBoundary`, and `OverlappingEdits` |
-| `render_plain`, `render_ansi` | [`render_text.rs`](../../crates/zed-diag/src/render_text.rs) | UTF-8 scalar-aligned plain/ANSI text renderers (`^` primary, `-` secondary, `MAX_VERBATIM_MULTILINE = 5` elision) |
-| `render_json`, `render_json_batch` | [`render_json.rs`](../../crates/zed-diag/src/render_json.rs) | Zero-dependency deterministic RFC 8259 JSON serializer for LSP and Agent APIs |
+| `DiagDoc` | [`model.zed`](../../zed/selfhost/diag/model.zed) | Complete diagnostic: `code: DiagCode`, `severity: Severity` (`Error` \| `Warning` \| `Note` \| `Remark`), `headline`, `labels: Vec<Label>`, `derivation: Vec<DerivationStep>`, `notes: Vec<String>`, `repairs: Vec<RepairOption>` |
+| `DiagBag` | [`model.zed`](../../zed/selfhost/diag/model.zed) | Deterministic diagnostic collector with sorted, deduplicated emission (`push`, `extend_docs`, `has_errors`, `remark_count`; `has_errors` and warning counts strictly exclude `Severity::Remark`) |
+| `RepairOption`, `RepairSafety`, `TextEdit`, `DiagError` | [`repair.zed`](../../zed/selfhost/diag/repair.zed) | Multi-edit surface repair classified by closed `RepairSafety` semantics and validated in $O(n + e \log e)$ against `FileMismatch`, `InvertedSpan`, `OutOfBounds`, `InvalidCharBoundary`, and `OverlappingEdits` |
+| `render_plain`, `render_ansi` | [`render_text.zed`](../../zed/selfhost/diag/render_text.zed) | UTF-8 scalar-aligned plain/ANSI text renderers (`^` primary, `-` secondary, `MAX_VERBATIM_MULTILINE = 5` elision) |
+| `render_json`, `render_json_batch` | [`render_json.zed`](../../zed/selfhost/diag/render_json.zed) | Zero-dependency deterministic RFC 8259 JSON serializer for LSP and Agent APIs |
 
 ---
 
@@ -89,7 +89,7 @@ A lookup queries the written name's hash, its $\ell$ deletions, and its $\ell - 
 
 ### 3.4 Root-Cause Diagnostic Cascade Suppression (`diag_cascade`)
 
-**Normative:** To prevent one syntax, import, or unresolved-name fault from flooding CLI and LSP output with redundant downstream errors, `zed/selfhost/driver/diag_cascade.zed` (mirrored in `crates/zed-driver/src/diag_cascade.rs`) applies deterministic phased causal suppression across five ordered diagnostic stages:
+**Normative:** To prevent one syntax, import, or unresolved-name fault from flooding CLI and LSP output with redundant downstream errors, `zed/selfhost/driver/diag_cascade.zed` applies deterministic phased causal suppression across five ordered diagnostic stages:
 
 1. **Malformed syntax -> downstream phases:** Syntax roots (`E_SYN_UNEXPECTED_TOKEN`, `E_SYN_UNCLOSED_DELIMITER`, `E_EMPTY_STMT`, `E_SYN_BARE_ELSE`, `E_IF_THEN_MISSING_ELSE`, etc.) suppress secondary resolution, type, and unused-binding cascades inside affected spans.
 2. **Broken imports -> poisoned symbol references:** Failed module/item imports (`E_RES_UNKNOWN_UNIT`, `E_RES_UNKNOWN_ITEM`, `E_RES_PRIVATE`, `E_RES_CYCLE`) register each poisoned imported symbol (`PoisonedImport`), suppressing redundant downstream `E_UNBOUND` / `E_UNKNOWN_TYPE` / `E_RES_UNRESOLVED` errors referencing that same symbol in the same file.
@@ -151,7 +151,7 @@ Every type printed in a diagnostic, hover, obligation report, or hole **must par
 
 ## 6. Categorized Normative Diagnostic Catalog
 
-The tables below consolidate the normative rejection and warning families across Zed's compiler subsystems, specifying required witnesses and closed repair menus. For the live, machine-checked offline catalog of all **`400`** permanent `E_*`/`W_*`/`R_*` diagnostic rule-contract entries (`crates/zed-diag/src/diag_catalog*.rs`), query `zedc explain <CODE>` (or `zedc explain --json <CODE>`).
+The tables below consolidate the normative rejection and warning families across Zed's compiler subsystems, specifying required witnesses and closed repair menus. For the live, machine-checked offline catalog of all **`400`** permanent `E_*`/`W_*`/`R_*` diagnostic rule-contract entries (`zed/selfhost/diag/diag_catalog*.zed`), query `zedc explain <CODE>` (or `zedc explain --json <CODE>`).
 
 ### 6.1 Types, Domains, Literals, Casts, and Operators
 

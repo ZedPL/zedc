@@ -171,7 +171,7 @@ async function withServer(handler, fn) {
   const pkgPs1 = await fs.readFile(path.join(repoRoot, 'packaging/install.ps1'), 'utf8');
   const sitePs1 = await fs.readFile(path.join(repoRoot, 'docs/site/install.ps1'), 'utf8');
   assert.equal(pkgPs1, sitePs1, 'install.ps1 must be byte-identical');
-  assert.ok(pkgPs1.includes('$StageDir') && pkgPs1.includes('$LASTEXITCODE -ne 0'), 'install.ps1 must verify all 3 binaries in StageDir');
+  assert.ok(pkgPs1.includes('$StageDir') && (pkgPs1.includes('$LASTEXITCODE -ne 0') || (pkgPs1.includes('$ExitCode = $LASTEXITCODE') && pkgPs1.includes('$ExitCode -ne 0'))), 'install.ps1 must verify all 3 binaries in StageDir');
 
   // P15: PowerShell PATH update must use CreateSubKey("Environment"), read unexpanded PATH via
   // DoNotExpandEnvironmentNames, compare entries after ExpandEnvironmentVariables, preserve

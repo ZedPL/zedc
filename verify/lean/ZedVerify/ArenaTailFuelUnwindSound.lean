@@ -400,7 +400,7 @@ info: 'ZedVerify.ArenaTailFuelUnwindSound.leaveAllActive_resetCount' depends on 
 
 /-! ### 2. Structured Regions, Tail Calls, `@fuel` Exhaustion & Zero-Leak Soundness -/
 
-/-- Operational transitions over scoped `RegionArena` regions in `zed-codegen`. -/
+/-- Operational transitions over scoped `RegionArena` regions in `zed/selfhost/codegen/`. -/
 inductive RegionStep where
   | enter
   | alloc (alignedBytes : Nat)

@@ -1,7 +1,7 @@
 /-
   Zero-Trust Lean 4 Soundness Proof for Vertical Fusion Certificate Replay
   Ordering, Keypath Source-Use Accounting, Orphan/Alias Rejection, and
-  Keypath Lineage Bijections under Law M1/M5 (`zed-verify::fuse_check::replay_vert`).
+  Keypath Lineage Bijections under Law M1/M5 (`zed/selfhost/verify/fuse_check/replay_vert.zed`).
   Covers Wave 4 Bug #4 (high-consumer `1 + keypath_source_uses`) and Bug #7 (`Range` carrier).
 -/
 namespace ZedVerify.VerticalFusionReplayOrder

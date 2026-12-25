@@ -136,7 +136,7 @@ Tier-3 multi-dimensional recurrence, or `CanonicalTree` `fold`:
 ## 1.8 Reference Evaluator Operational Semantics (Items (a)–(j))
 
 **Normative.** The executable reference evaluator in
-[`crates/zed-kernel`](../../crates/zed-kernel/src/lib.rs) defines the
+[`zed/selfhost/kernel`](../../zed/selfhost/kernel/lib.zed) defines the
 authoritative small-step/iterative operational semantics against which JIT, AOT,
 and optimized backends are differentially tested (`JIT == AOT == kernel`).
 
@@ -164,4 +164,4 @@ and optimized backends are differentially tested (`JIT == AOT == kernel`).
 - Generations, `initial`, `break;` checkpoints, `patch`/`splice`, and `fix` vs `gen`:
   [Chapter 4: Generations, Loops & Recursion](./04-generations-and-recursion.md)
 - Reference implementation:
-  [`crates/zed-kernel/src/lib.rs`](../../crates/zed-kernel/src/lib.rs)
+  [`zed/selfhost/kernel/lib.zed`](../../zed/selfhost/kernel/lib.zed)

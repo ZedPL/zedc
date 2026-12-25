@@ -87,7 +87,7 @@ namespace ZedVerify.OptFallbackDiagnosticPuritySound
     Part 1: Diagnostic Severity Lattice, Policy Flags, `DiagBag`, & Remark Isolation
     ============================================================================ -/
 
-/-- Diagnostic severity levels mirroring `zed-diag` (`Severity::Error | Warning | Note | Remark`). -/
+/-- Diagnostic severity levels mirroring `zed/selfhost/diag/model.zed` (`Severity::Error | Warning | Note | Remark`). -/
 inductive Severity where
   | error
   | warning
@@ -118,7 +118,7 @@ structure Span where
   endByte : Nat
   deriving DecidableEq, Repr
 
-/-- Structured diagnostic item mirroring `DiagDoc` in `zed-diag`. -/
+/-- Structured diagnostic item mirroring `DiagDoc` in `zed/selfhost/diag/model.zed`. -/
 structure DiagItem where
   code : Nat
   severity : Severity

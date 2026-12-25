@@ -20,7 +20,7 @@
 
 namespace ZedVerify.ParForkScalarElision
 
-/-- Runtime value tags (`zed-rt::tag`). -/
+/-- Runtime value tags (`zed/selfhost/rt/abi_tags.zed`). -/
 def tagInt : Nat := 0
 def tagFloat : Nat := 1
 def tagBool : Nat := 2
@@ -34,7 +34,7 @@ structure BoxedWord where
   payload : Int
   deriving DecidableEq, Repr
 
-/-- SSA value representation modeled after `zed-codegen::abi_map::SsaVal`. -/
+/-- SSA value representation modeled after `zed/selfhost/codegen/abi_map.zed` (`SsaVal`). -/
 inductive SsaVal where
   | unboxedI64 (v : Int)
   | unboxedF64 (bits : Int)

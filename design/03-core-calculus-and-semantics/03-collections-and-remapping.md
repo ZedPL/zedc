@@ -468,7 +468,7 @@ random lookup (`O(n)` once) and serves subsequent lookups in `O(1)`/`O(log n)`.
 ### Seven Bounded `Utf8String` Primitives
 
 **Normative.** Alongside the `::` view layers above, the prelude and runtime
-provide **seven bounded, zero-ladder `Utf8String` primitives** (`crates/zed-check/src/coll_str.rs`,
+provide **seven bounded, zero-ladder `Utf8String` primitives** (`zed/selfhost/check/coll_str.zed`,
 `zed/prelude/text.zed`) so character/byte manipulation never requires unbounded
 `int` catch-alls or hand-written character-match ladders:
 
