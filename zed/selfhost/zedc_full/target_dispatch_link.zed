@@ -1,17 +1,14 @@
-//! Real native x86-64/AArch64 SSA machine-code lowering, full-section ELF64/Mach-O/PE32+ `UnitImage` linking,
-//! and strict fail-closed ELF64 section-header / DWARF container validation backing
+//! Fail-closed AArch64 SSA stack-frame machine-code lowering (supporting 9th+ stack parameters and large
+//! split `SP` frames up to 4096 slots) plus full-section ELF64/Mach-O/PE32+ `UnitImage` linking backing
 //! `zedc_full.target_dispatch` (`PortCaps = []`).
 
 PortCaps = [];
 
 import abi_spec.{IsaKind, TargetTriple};
-import codegen.pure_zed_bridge.{Arm64BridgeIrFunc, X64BridgeIrFunc};
+import codegen.pure_zed_bridge.{Arm64BridgeIrFunc};
 import codegen.s1_core.str_util.{fmt_int};
 import dispatch as ld;
 import driver.agent_targets_triples.{ReleaseTargetTriple};
-import driver.pipeline_aot.{verify_aot_hygiene_for_build};
-import driver.pure_zed_be.arm64.{validate_arm64_object_bytes};
-import driver.pure_zed_cross.{audit_cross_binary};
 import link_bytes.{push_u64};
 import link_demos.{words_le};
 import unit_image.{
@@ -28,11 +25,11 @@ import unit_image.{
     ui_set_entry,
     unit_image_new,
 };
-import zedc_full.native_elf_x64.{lower_x64_bridge_to_code};
-import zedc_full.target_emit as te;
+import zedc_full.target_container_audit.{verify_linked_bytes};
+import zedc_full.target_emit_wasi.{buf_u32_le};
 import zedc_full.target_types as tt;
 
-/// AArch64 Low-ZIR opcodes and instruction word constants.
+/// AArch64 Low-ZIR opcodes, instruction encodings, and unsigned 12-bit scaled slot limits.
 local A64_K = {
     #opConst -> 0,
     #opParam -> 2,
@@ -43,16 +40,21 @@ local A64_K = {
     #opOr -> 10,
     #opXor -> 11,
     #opRet -> 50,
-    #subSp -> 0xD10003FF,
-    #addSp -> 0x910003FF,
+    #maxSlotIdx -> 4095,
+    #maxOps -> 4096,
+    #subSpLo -> 0xD10003FF,
+    #subSpHi -> 0xD14003FF,
+    #addSpLo -> 0x910003FF,
+    #addSpHi -> 0x914003FF,
     #strX0Sp -> 0xF90003E0,
+    #strX9Sp -> 0xF90003E9,
     #ldrX0Sp -> 0xF94003E0,
     #ldrX1Sp -> 0xF94003E1,
+    #ldrX9Sp -> 0xF94003E9,
     #movzX0 -> 0xD2800000,
     #movkX0_16 -> 0xF2A00000,
     #movkX0_32 -> 0xF2C00000,
     #movkX0_48 -> 0xF2E00000,
-    #orrX0Xzr -> 0xAA0003E0,
     #addX0X1 -> 0x8B010000,
     #subX0X1 -> 0xCB010000,
     #mulX0X1 -> 0x9B017C00,
@@ -60,24 +62,6 @@ local A64_K = {
     #orrX0X1 -> 0xAA010000,
     #eorX0X1 -> 0xCA010000,
     #ret -> 0xD65F03C0,
-    #nop -> 0xD503201F,
-};
-
-/// ELF64 header and section-header field offsets and constants.
-local ELF_AUDIT = {
-    #hdrSize -> 64,
-    #shdrSize -> 64,
-    #mag0 -> 127,
-    #mag1 -> 69,
-    #mag2 -> 76,
-    #mag3 -> 70,
-    #class64 -> 2,
-    #dataLsb -> 1,
-    #emX86_64 -> 62,
-    #emAarch64 -> 183,
-    #emRiscv -> 243,
-    #shtStrtab -> 3,
-    #shtNobits -> 8,
 };
 
 /// Relocation entry attached to compiled `.text` in [NativeLinkImage].
@@ -92,11 +76,19 @@ struct NativeLinkImage {
     entry_name: Utf8String,
 }
 
-/// Returns `xs[idx]` when in bounds, else fallback [fb].
-local i_at(xs: [int], idx: int, fb: int) -> int = if idx >= 0 && idx < xs.len then xs[idx] else fb;
-
 /// Aligns non-negative [v] up to a multiple of 16 bytes.
 local align16(v: int) -> int = (v + 15) div 16 * 16;
+
+/// Emits AArch64 `sub sp, sp, #imm` (`is_sub = true`) or `add sp, sp, #imm` (`is_sub = false`), splitting
+/// sizes `>= 4096` into shifted `lsl #12` plus plain 12-bit immediate so frames never wrap mod 4096.
+local emit_a64_sp_adjust(buf: [int], is_sub: bool, frame_sz: int) -> ([int], int) {
+    hi = shr(frame_sz, 12);
+    lo = bitAnd(frame_sz, 0xFFF);
+    base_hi = if is_sub then A64_K[#subSpHi] else A64_K[#addSpHi];
+    base_lo = if is_sub then A64_K[#subSpLo] else A64_K[#addSpLo];
+    (b1, c1) = if hi > 0 { (buf_u32_le(buf, bitOr(base_hi, shl(hi, 10))), 1) } else { (buf, 0) };
+    if lo > 0 { (buf_u32_le(b1, bitOr(base_lo, shl(lo, 10))), c1 + 1) } else { (b1, c1) }
+}
 
 /// Emits AArch64 `movz`/`movk` sequence loading signed 64-bit [imm] into `x0`.
 local emit_a64_imm64(buf: [int], imm: int) -> ([int], int) {
@@ -104,12 +96,12 @@ local emit_a64_imm64(buf: [int], imm: int) -> ([int], int) {
     w1 = bitAnd(shr(imm, 16), 0xFFFF);
     w2 = bitAnd(shr(imm, 32), 0xFFFF);
     w3 = bitAnd(shr(imm, 48), 0xFFFF);
-    b0 = te.push_u32_le(buf, bitOr(A64_K[#movzX0], shl(w0, 5)));
-    (b1, c1) = if w1 != 0 { (te.push_u32_le(b0, bitOr(A64_K[#movkX0_16], shl(w1, 5))), 2) } else { (b0, 1) };
-    (b2, c2) = if w2 != 0 { (te.push_u32_le(b1, bitOr(A64_K[#movkX0_32], shl(w2, 5))), c1 + 1) } else {
+    b0 = buf_u32_le(buf, bitOr(A64_K[#movzX0], shl(w0, 5)));
+    (b1, c1) = if w1 != 0 { (buf_u32_le(b0, bitOr(A64_K[#movkX0_16], shl(w1, 5))), 2) } else { (b0, 1) };
+    (b2, c2) = if w2 != 0 { (buf_u32_le(b1, bitOr(A64_K[#movkX0_32], shl(w2, 5))), c1 + 1) } else {
         (b1, c1)
     };
-    if w3 != 0 { (te.push_u32_le(b2, bitOr(A64_K[#movkX0_48], shl(w3, 5))), c2 + 1) } else { (b2, c2) }
+    if w3 != 0 { (buf_u32_le(b2, bitOr(A64_K[#movkX0_48], shl(w3, 5))), c2 + 1) } else { (b2, c2) }
 }
 
 /// Emits AArch64 binary ALU instruction word for `x0 = x0 op x1`.
@@ -118,59 +110,116 @@ local a64_alu_word(op: int) -> int = if op == A64_K[#opAdd] { A64_K[#addX0X1] } 
 } else if op == A64_K[#opMul] { A64_K[#mulX0X1] } else if op == A64_K[#opAnd] { A64_K[#andX0X1] } else if op
     == A64_K[#opOr] { A64_K[#orrX0X1] } else { A64_K[#eorX0X1] };
 
-/// Lowers `X64BridgeIrFunc` into real executable SysV AMD64 SSA machine-code bytes.
-lower_x64_native_code(irf: X64BridgeIrFunc) -> ([int], int) = lower_x64_bridge_to_code(irf, false);
-
-/// Lowers `Arm64BridgeIrFunc` into real executable AArch64 SSA machine-code bytes (SP-relative stack slots,
-/// genuine operand loads, exact ALU instructions, and `x0` return epilogue).
-lower_arm64_native_code(irf: Arm64BridgeIrFunc) -> ([int], int) {
-    n = irf.ops.len;
-    frame_sz = align16(max(1, n) * 8);
-    pro = te.push_u32_le([], bitOr(A64_K[#subSp], shl(bitAnd(frame_sz, 0xFFF), 10)));
-    st = loop i {
-        initial .out = pro;
-        initial .cnt = 1;
-        initial .has_ret = false;
-        while i < n;
-        op = irf.ops[i];
-        imm = i_at(irf.imm, i, 0);
-        a0 = max(0, i_at(irf.a0, i, 0));
-        a1 = max(0, i_at(irf.a1, i, 0));
-        str_i = bitOr(A64_K[#strX0Sp], shl(bitAnd(i, 0xFFF), 10));
-        if op == A64_K[#opConst] {
-            (b_imm, ic) = emit_a64_imm64(out, imm);
-            out' = te.push_u32_le(b_imm, str_i);
-            cnt' = cnt + ic + 1;
-        } else if op == A64_K[#opParam] {
-            pw = if imm >= 0 && imm <= 7 then bitOr(A64_K[#orrX0Xzr], shl(imm, 16)) else A64_K[#movzX0];
-            out' = te.push_u32_le(te.push_u32_le(out, pw), str_i);
-            cnt' = cnt + 2;
-        } else if op == A64_K[#opAdd]
-            || op == A64_K[#opSub]
-            || op == A64_K[#opMul]
-            || op == A64_K[#opAnd]
-            || op == A64_K[#opOr]
-            || op == A64_K[#opXor] {
-            b1 = te.push_u32_le(out, bitOr(A64_K[#ldrX0Sp], shl(bitAnd(a0, 0xFFF), 10)));
-            b2 = te.push_u32_le(b1, bitOr(A64_K[#ldrX1Sp], shl(bitAnd(a1, 0xFFF), 10)));
-            b3 = te.push_u32_le(b2, a64_alu_word(op));
-            out' = te.push_u32_le(b3, str_i);
-            cnt' = cnt + 4;
-        } else if op == A64_K[#opRet] {
-            b1 = te.push_u32_le(out, bitOr(A64_K[#ldrX0Sp], shl(bitAnd(a0, 0xFFF), 10)));
-            b2 = te.push_u32_le(b1, bitOr(A64_K[#addSp], shl(bitAnd(frame_sz, 0xFFF), 10)));
-            out' = te.push_u32_le(b2, A64_K[#ret]);
-            cnt' = cnt + 3;
-            has_ret' = true;
+/// Emits one AArch64 `#opParam` load into stack slot [slot] (`X0..X7` directly, 9th+ via caller stack
+/// `[sp, #frame_sz + 8*(pidx-8)]` through temporary `X9` without clobbering `X0..X7`).
+local emit_a64_param(out: [int], slot: int, pidx: int, frame_sz: int) -> #ok(([int], int))
+    | #err(Utf8String) {
+    if pidx < 0 { #err("arm64 lower: negative parameter index " ++ fmt_int(pidx)) } else if pidx <= 7 {
+        w = bitOr(A64_K[#strX0Sp], bitOr(shl(slot, 10), pidx));
+        #ok((buf_u32_le(out, w), 1))
+    } else {
+        caller_slot = frame_sz div 8 + (pidx - 8);
+        if caller_slot > A64_K[#maxSlotIdx] {
+            #err(
+                "arm64 lower: caller stack parameter offset ("
+                    ++ fmt_int(caller_slot * 8)
+                    ++ " bytes) exceeds 12-bit scaled LDR limit",
+            )
         } else {
-            out' = te.push_u32_le(out, A64_K[#nop]);
-            cnt' = cnt + 1;
+            b1 = buf_u32_le(out, bitOr(A64_K[#ldrX9Sp], shl(caller_slot, 10)));
+            b2 = buf_u32_le(b1, bitOr(A64_K[#strX9Sp], shl(slot, 10)));
+            #ok((b2, 2))
+        }
+    }
+}
+
+/// Lowers one AArch64 op at slot [i] onto [out], returning `(next_bytes, inst_delta, is_ret)` fail-closed.
+local emit_a64_step_op(irf: Arm64BridgeIrFunc, i: int, frame_sz: int, out: [int]) -> #ok(([int], int, bool))
+    | #err(Utf8String) {
+    op = irf.ops[i];
+    str_i = bitOr(A64_K[#strX0Sp], shl(i, 10));
+    if op == A64_K[#opConst] {
+        if i >= irf.imm.len { #err("arm64 lower: missing immediate for const op " ++ fmt_int(i)) } else {
+            (b_imm, ic) = emit_a64_imm64(out, irf.imm[i]);
+            #ok((buf_u32_le(b_imm, str_i), ic + 1, false))
+        }
+    } else if op == A64_K[#opParam] {
+        if i >= irf.imm.len {
+            #err("arm64 lower: missing parameter index for param op " ++ fmt_int(i))
+        } else {
+            match emit_a64_param(out, i, irf.imm[i], frame_sz) {
+                #err(m) -> #err(m),
+                #ok((b_p, pc)) -> #ok((b_p, pc, false)),
+            }
+        }
+    } else if op == A64_K[#opAdd]
+        || op == A64_K[#opSub]
+        || op == A64_K[#opMul]
+        || op == A64_K[#opAnd]
+        || op == A64_K[#opOr]
+        || op == A64_K[#opXor] {
+        if i >= irf.a0.len || i >= irf.a1.len {
+            #err("arm64 lower: missing operand(s) for ALU op " ++ fmt_int(i))
+        } else {
+            a0 = irf.a0[i];
+            a1 = irf.a1[i];
+            if a0 < 0 || a0 >= i || a1 < 0 || a1 >= i {
+                #err("arm64 lower: out-of-range ALU operand slot at op " ++ fmt_int(i))
+            } else {
+                b1 = buf_u32_le(out, bitOr(A64_K[#ldrX0Sp], shl(a0, 10)));
+                b2 = buf_u32_le(b1, bitOr(A64_K[#ldrX1Sp], shl(a1, 10)));
+                b3 = buf_u32_le(b2, a64_alu_word(op));
+                #ok((buf_u32_le(b3, str_i), 4, false))
+            }
+        }
+    } else if op == A64_K[#opRet] {
+        if i >= irf.a0.len { #err("arm64 lower: missing return operand at op " ++ fmt_int(i)) } else {
+            a0 = irf.a0[i];
+            if a0 < 0 || a0 >= i { #err("arm64 lower: invalid return operand slot " ++ fmt_int(a0)) } else {
+                b1 = buf_u32_le(out, bitOr(A64_K[#ldrX0Sp], shl(a0, 10)));
+                (b2, ec) = emit_a64_sp_adjust(b1, false, frame_sz);
+                #ok((buf_u32_le(b2, A64_K[#ret]), ec + 2, true))
+            }
+        }
+    } else { #err("arm64 lower: unsupported opcode " ++ fmt_int(op)) }
+}
+
+/// Lowers `Arm64BridgeIrFunc` into executable AArch64 SSA machine-code bytes fail-closed:
+/// - Loads parameters `0..=7` from `X0..X7` and 9th+ (`pidx >= 8`) from `[sp, #frame + 8*(pidx-8)]` (E13),
+/// - Splits `sub/add sp` across `lsl #12` + low 12 bits for frames `>= 4096` bytes and rejects `> 4096` ops
+///   before slot offsets can overflow (E14),
+/// - Rejects unknown opcodes, missing/out-of-bounds operands, and missing returns (E16).
+lower_arm64_native_code(irf: Arm64BridgeIrFunc) -> #ok(([int], int)) | #err(Utf8String) {
+    n = irf.ops.len;
+    if n == 0 { #err("arm64 lower: empty function body") } else if n > A64_K[#maxOps] {
+        #err(
+            "arm64 lower: "
+                ++ fmt_int(n)
+                ++ " operations exceed maximum encodable 12-bit scaled stack slots (4096)",
+        )
+    } else {
+        frame_sz = align16(n * 8);
+        (pro, pro_cnt) = emit_a64_sp_adjust([], true, frame_sz);
+        st = loop i {
+            initial .out = pro;
+            initial .cnt = pro_cnt;
+            initial .has_ret = false;
+            initial .err = "";
+            while i < n && err == "";
+            match emit_a64_step_op(irf, i, frame_sz, out) {
+                #err(m) -> {
+                    err' = m;
+                },
+                #ok((b2, dc, is_r)) -> {
+                    out' = b2;
+                    cnt' = cnt + dc;
+                    has_ret' = has_ret || is_r;
+                },
+            };
         };
-    };
-    if st.has_ret { (st.out, st.cnt) } else {
-        b1 = te.push_u32_le(st.out, A64_K[#movzX0]);
-        b2 = te.push_u32_le(b1, bitOr(A64_K[#addSp], shl(bitAnd(frame_sz, 0xFFF), 10)));
-        (te.push_u32_le(b2, A64_K[#ret]), st.cnt + 3)
+        if st.err != "" { #err(st.err) } else if !st.has_ret {
+            #err("arm64 lower: function missing return instruction")
+        } else { #ok((st.out, st.cnt)) }
     }
 }
 
@@ -246,8 +295,10 @@ build_native_unit_image(target: tt.FullTarget, code_bytes: [int]) -> UnitImage {
     }
 }
 
-/// Wraps a full [NativeLinkImage] (`.text`, `.rodata`, `.data`, relocations, entry) into a `UnitImage`.
-build_native_unit_with_sections(target: tt.FullTarget, img: NativeLinkImage) -> UnitImage {
+/// Wraps a full [NativeLinkImage] (`.text`, `.rodata`, `.data`, relocations, entry) into a `UnitImage`,
+/// failing closed whenever a relocation references an unknown or absent target section.
+build_native_unit_with_sections(target: tt.FullTarget, img: NativeLinkImage) -> #ok(UnitImage)
+    | #err(Utf8String) {
     u0 = build_native_unit_image(target, img.code);
     ro_idx = u0.atom_sect.len;
     u1 = if img.rodata.len > 0 {
@@ -257,204 +308,26 @@ build_native_unit_with_sections(target: tt.FullTarget, img: NativeLinkImage) -> 
     u2 = if img.data.len > 0 {
         u1.ui_add_atom(".data", UI_SEC[#data], img.data, 8, 0).ui_add_root(d_idx)
     } else { u1 };
-    loop i {
+    st = loop i {
         initial .u = u2;
-        while i < img.relocs.len;
+        initial .err = "";
+        while i < img.relocs.len && err == "";
         r = img.relocs[i];
-        tgt_atom = if r.target_sec == UI_SEC[#rodata] && img.rodata.len > 0 { ro_idx } else if r.target_sec
-            == UI_SEC[#data]
-            && img.data.len > 0 { d_idx } else { 1 };
-        u' = u.ui_add_reloc(1, r.off, r.kind, tgt_atom, UI_TGT[#atom], r.addend);
-    }.u
-}
-
-/// Reads an unsigned little-endian 16-bit integer from [bs] at [off].
-local rd_u16(bs: [int], off: int) -> int = if off >= 0 && off + 1 < bs.len {
-    bs[off] + shl(bs[off + 1], 8)
-} else { 0 };
-
-/// Reads an unsigned little-endian 32-bit integer from [bs] at [off].
-local rd_u32(bs: [int], off: int) -> int = if off >= 0 && off + 3 < bs.len {
-    bs[off] + shl(bs[off + 1], 8) + shl(bs[off + 2], 16) + shl(bs[off + 3], 24)
-} else { 0 };
-
-/// Reads an unsigned little-endian 64-bit integer from [bs] at [off].
-local rd_u64(bs: [int], off: int) -> int = rd_u32(bs, off) + shl(rd_u32(bs, off + 4), 32);
-
-/// Reads a NUL-terminated section name from `.shstrtab` slice `[lo..hi)` at relative offset [rel], failing
-/// closed if unterminated or out of bounds.
-local read_shstr_name(bs: [int], lo: int, hi: int, rel: int) -> #ok(Utf8String) | #err(Utf8String) {
-    start = lo + rel;
-    if rel < 0 || start < lo || start >= hi {
-        #err("ELF64 section header name offset out of `.shstrtab` bounds")
-    } else {
-        fin = loop {
-            initial .p = start;
-            initial .parts: [Utf8String] = [];
-            initial .nul = false;
-            while p < hi && !nul;
-            b = bs[p];
-            if b == 0 {
-                nul' = true;
-            } else {
-                parts*.push(if b is int[0..=127] then from_codepoint(b) else "?");
-                p' = p + 1;
-            };
+        if r.target_sec == UI_SEC[#text] {
+            u' = u.ui_add_reloc(1, r.off, r.kind, 1, UI_TGT[#atom], r.addend);
+        } else if r.target_sec == UI_SEC[#rodata] && img.rodata.len > 0 {
+            u' = u.ui_add_reloc(1, r.off, r.kind, ro_idx, UI_TGT[#atom], r.addend);
+        } else if r.target_sec == UI_SEC[#data] && img.data.len > 0 {
+            u' = u.ui_add_reloc(1, r.off, r.kind, d_idx, UI_TGT[#atom], r.addend);
+        } else {
+            err' = "relocation #"
+                ++ fmt_int(i)
+                ++ " targets unknown or empty section "
+                ++ fmt_int(r.target_sec);
         };
-        if !fin.nul { #err("ELF64 `.shstrtab` section name missing NUL terminator") } else {
-            #ok(fin.parts.concat(""))
-        }
-    }
+    };
+    if st.err != "" then #err(st.err) else #ok(st.u)
 }
-
-/// Returns `true` iff section name [nm] begins with `".debug_"`.
-local is_dwarf_section_name(nm: Utf8String) -> bool = nm.byte_len >= 7
-    && nm.byte_at(0) == 46
-    && nm.byte_at(1) == 100
-    && nm.byte_at(2) == 101
-    && nm.byte_at(3) == 98
-    && nm.byte_at(4) == 117
-    && nm.byte_at(5) == 103
-    && nm.byte_at(6) == 95;
-
-/// Audits an ELF64 image's header, section table bounds, `.shstrtab` integrity, and (when [forbid_dwarf] is
-/// `true`) rejects any `.debug_*` section header name — WITHOUT false-positive raw `.rodata` byte scanning.
-audit_elf64_sections_and_dwarf(bytes: [int], want_machine: int, forbid_dwarf: bool) -> #ok
-    | #err(Utf8String) {
-    hdr_ok = bytes.len >= ELF_AUDIT[#hdrSize]
-        && bytes[0] == ELF_AUDIT[#mag0]
-        && bytes[1] == ELF_AUDIT[#mag1]
-        && bytes[2] == ELF_AUDIT[#mag2]
-        && bytes[3] == ELF_AUDIT[#mag3]
-        && bytes[4] == ELF_AUDIT[#class64]
-        && bytes[5] == ELF_AUDIT[#dataLsb]
-        && (want_machine <= 0 || rd_u16(bytes, 18) == want_machine);
-    if !hdr_ok { #err("invalid ELF64 header or e_machine mismatch") } else {
-        shoff = rd_u64(bytes, 40);
-        shent = rd_u16(bytes, 58);
-        shnum = rd_u16(bytes, 60);
-        shstrndx = rd_u16(bytes, 62);
-        tbl_bytes = shnum * shent;
-        if shnum <= 0
-            || shent < ELF_AUDIT[#shdrSize]
-            || shoff < ELF_AUDIT[#hdrSize]
-            || tbl_bytes < 0
-            || shoff > bytes.len
-            || tbl_bytes > bytes.len - shoff
-            || shstrndx <= 0
-            || shstrndx >= shnum { #err("malformed or out-of-bounds ELF64 section header table") } else {
-            sbase = shoff + shstrndx * shent;
-            stype = rd_u32(bytes, sbase + 4);
-            slo = rd_u64(bytes, sbase + 24);
-            ssz = rd_u64(bytes, sbase + 32);
-            if stype != ELF_AUDIT[#shtStrtab]
-                || slo < 0
-                || ssz <= 0
-                || slo > bytes.len
-                || ssz > bytes.len - slo { #err("invalid ELF64 `.shstrtab` section header") } else {
-                shi = slo + ssz;
-                st = loop i {
-                    initial .err = "";
-                    while i < shnum && err == "";
-                    base = shoff + i * shent;
-                    sh_name = rd_u32(bytes, base);
-                    sh_type = rd_u32(bytes, base + 4);
-                    sh_off = rd_u64(bytes, base + 24);
-                    sh_sz = rd_u64(bytes, base + 32);
-                    bad_rng = sh_type != ELF_AUDIT[#shtNobits]
-                        && sh_sz > 0
-                        && (sh_off < 0 || sh_sz < 0 || sh_off > bytes.len || sh_sz > bytes.len - sh_off);
-                    if bad_rng {
-                        err' = "ELF64 section #" ++ fmt_int(i) ++ " out of file bounds";
-                    } else if i > 0 {
-                        match read_shstr_name(bytes, slo, shi, sh_name) {
-                            #err(m) -> {
-                                err' = m;
-                            },
-                            #ok(nm) -> if forbid_dwarf && is_dwarf_section_name(nm) {
-                                err' = "ELF64 hygiene failure: forbidden DWARF section `" ++ nm ++ "`";
-                            },
-                        };
-                    };
-                };
-                if st.err != "" then #err(st.err) else #ok
-            }
-        }
-    }
-}
-
-/// Validates a Linux ELF64 `(obj, linked)` pair fail-closed for header, section bounds, DWARF strip hygiene,
-/// and standalone AOT symbol hygiene.
-local verify_linux_elf_pair(is_arm64: bool, obj: [int], linked: [int], strip: bool) -> #ok
-    | #err(tt.TargetDispatchError) {
-    em = if is_arm64 then ELF_AUDIT[#emAarch64] else ELF_AUDIT[#emX86_64];
-    a64_ok: #ok | #err(Utf8String) = if is_arm64 {
-        match validate_arm64_object_bytes(obj, #elf64) { #ok(_) -> #ok, #err(m) -> #err(m) }
-    } else { #ok };
-    match a64_ok {
-        #err(m) -> #err(#verifyFailed(m)),
-        #ok -> match audit_elf64_sections_and_dwarf(obj, em, strip) {
-            #err(m) -> #err(#verifyFailed("object ELF64 audit failed: " ++ m)),
-            #ok -> match audit_elf64_sections_and_dwarf(linked, em, strip) {
-                #err(m) -> #err(#verifyFailed("linked ELF64 audit failed: " ++ m)),
-                #ok -> match verify_aot_hygiene_for_build(obj, linked, strip) {
-                    #err(_) -> #err(#verifyFailed("standalone AOT ELF64 hygiene audit failed")),
-                    #ok -> #ok,
-                },
-            },
-        },
-    }
-}
-
-/// Target-specific fail-closed container verifier with ZERO bogus WASI fallthrough on non-WASI targets.
-verify_container_bytes(t: tt.FullTarget, obj: [int], linked: [int], strip: bool) -> #ok
-    | #err(tt.TargetDispatchError) = match t {
-    #x64LinuxElf -> verify_linux_elf_pair(false, obj, linked, strip),
-    #arm64LinuxElf -> verify_linux_elf_pair(true, obj, linked, strip),
-    #riscv64LinuxElf -> match audit_elf64_sections_and_dwarf(obj, ELF_AUDIT[#emRiscv], strip) {
-        #err(m) -> #err(#verifyFailed(m)),
-        #ok -> match audit_elf64_sections_and_dwarf(linked, ELF_AUDIT[#emRiscv], strip) {
-            #err(m) -> #err(#verifyFailed(m)),
-            #ok -> #ok,
-        },
-    },
-    #x64MacosMacho -> match audit_cross_binary(#x86_64Macos, obj) {
-        #err(m) -> #err(#verifyFailed(m)),
-        #ok -> match audit_cross_binary(#x86_64Macos, linked) {
-            #err(m) -> #err(#verifyFailed(m)),
-            #ok -> #ok,
-        },
-    },
-    #arm64MacosMacho -> match validate_arm64_object_bytes(obj, #machO64) {
-        #err(m) -> #err(#verifyFailed(m)),
-        #ok(_) -> match audit_cross_binary(#aarch64Macos, linked) {
-            #err(m) -> #err(#verifyFailed(m)),
-            #ok -> #ok,
-        },
-    },
-    #x64WindowsPe -> match audit_cross_binary(#x86_64Windows, obj) {
-        #err(m) -> #err(#verifyFailed(m)),
-        #ok -> match audit_cross_binary(#x86_64Windows, linked) {
-            #err(m) -> #err(#verifyFailed(m)),
-            #ok -> #ok,
-        },
-    },
-    #arm64WindowsPe -> match audit_cross_binary(#aarch64Windows, obj) {
-        #err(m) -> #err(#verifyFailed(m)),
-        #ok -> match audit_cross_binary(#aarch64Windows, linked) {
-            #err(m) -> #err(#verifyFailed(m)),
-            #ok -> #ok,
-        },
-    },
-    (#wasm32Wasi | #wasm32Standalone) -> match audit_cross_binary(#wasm32Wasi, obj) {
-        #err(m) -> #err(#verifyFailed(m)),
-        #ok -> match audit_cross_binary(#wasm32Wasi, linked) {
-            #err(m) -> #err(#verifyFailed(m)),
-            #ok -> #ok,
-        },
-    },
-    _ -> #err(#unsupportedCombination(tt.target_slug(t), "container-verify")),
-};
 
 /// Maps linkable native/WASI targets to `(ReleaseTargetTriple, TargetTriple)` (`#none` otherwise).
 target_to_link_pair(target: tt.FullTarget) -> (ReleaseTargetTriple, TargetTriple) | #none = match target {
@@ -469,30 +342,22 @@ target_to_link_pair(target: tt.FullTarget) -> (ReleaseTargetTriple, TargetTriple
 };
 
 /// Links a full [NativeLinkImage] (`.text`, `.rodata`, `.data`, relocations, entry) into a standalone
-/// executable and audits all container & section-header invariants fail-closed.
+/// executable and audits the ACTUAL emitted bytes fail-closed (never fabricating a separate `.o`).
 link_native_image(target: tt.FullTarget, img: NativeLinkImage, strip: bool) -> #ok([int])
     | #err(tt.TargetDispatchError) = match target_to_link_pair(target) {
     #none -> #err(#unsupportedCombination(tt.target_slug(target), "link")),
-    (triple, link_tgt) -> if target is #wasm32Wasi {
+    (_triple, link_tgt) -> if target is #wasm32Wasi {
         #err(#unsupportedCombination(tt.target_slug(target), "native-link-image"))
     } else if img.code.len == 0 {
         #err(#linkFailed("native link image has empty `.text` entry payload"))
     } else {
-        unit = build_native_unit_with_sections(target, img);
-        match ld.link_for_target(link_tgt, unit, "org.zedpl.zedc") {
-            #linkError -> #err(#linkFailed("zero-SDK linker failed for " ++ tt.target_slug(target))),
-            linked -> match audit_cross_binary(triple, linked) {
-                #err(msg) -> #err(#linkFailed(msg)),
-                #ok -> {
-                    obj = if target is #x64LinuxElf {
-                        te.emit_reloc_elf64_obj(ELF_AUDIT[#emX86_64], img.code)
-                    } else if target is #arm64LinuxElf {
-                        te.emit_reloc_elf64_obj(ELF_AUDIT[#emAarch64], img.code)
-                    } else { linked };
-                    match verify_container_bytes(target, obj, linked, strip) {
-                        #err(e) -> #err(e),
-                        #ok -> #ok(linked),
-                    }
+        match build_native_unit_with_sections(target, img) {
+            #err(m) -> #err(#linkFailed(m)),
+            #ok(unit) -> match ld.link_for_target(link_tgt, unit, "org.zedpl.zedc") {
+                #linkError -> #err(#linkFailed("zero-SDK linker failed for " ++ tt.target_slug(target))),
+                linked -> match verify_linked_bytes(target, linked, strip) {
+                    #err(e) -> #err(e),
+                    #ok -> #ok(linked),
                 },
             },
         }
