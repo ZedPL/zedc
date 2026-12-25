@@ -1,0 +1,401 @@
+//! Pure-Zed (`PortCaps = []`) Deterministic AdamW Optimizer (`zed/lib/ml/adamw_optimizer.zed`).
+//!
+//! Implements decoupled weight decay (Loshchilov & Hutter, 2019) with exact first- and second-moment bias
+//! correction ([adamw_bias_correction]), optional AMSGrad variance tracking, linear-warmup cosine annealing
+//! learning-rate scheduling ([CosineSchedule], [cosine_lr_at]), overflow-safe Neumaier L2 gradient norm
+//! clipping ([grad_l2_norm], [clip_grad_norm], [clip_grad_value]), and per-group parameter overrides
+//! ([ParamGroup], [adamw_step_group]). Zero ambient IO and zero host `libm` calls.
+
+PortCaps = [];
+
+import math.{abs_f64, neumaier_sum_f64, sin_det_f64, sqrt_newton_f64};
+
+/// Fail-closed error atoms returned by AdamW configuration, schedule, clipping, and step routines.
+type AdamWErr = #invalidConfig
+    | #invalidSchedule
+    | #dimMismatch
+    | #nonFinite
+    | #invalidState
+    | #invalidClipNorm
+    | #invalidStep;
+
+/// Hyperparameters for deterministic AdamW updates.
+///
+/// - [lr]: base learning rate (`>= 0.0`, finite).
+/// - [beta1], [beta2]: exponential decay rates for moments (`0.0 <= beta < 1.0`).
+/// - [eps]: denominator stability constant (`> 0.0`, finite).
+/// - [weight_decay]: decoupled weight decay coefficient (`>= 0.0`, finite).
+/// - [max_grad_norm]: global L2 gradient-norm clip threshold (`0.0` disables clipping).
+/// - [amsgrad]: when `true`, tracks element-wise maximum second moment `v_max`.
+struct AdamWConfig {
+    lr: f64,
+    beta1: f64,
+    beta2: f64,
+    eps: f64,
+    weight_decay: f64,
+    max_grad_norm: f64,
+    amsgrad: bool,
+}
+
+/// Linear-warmup cosine annealing learning-rate schedule.
+///
+/// - [base_lr]: peak learning rate reached at the end of warmup (`>= 0.0`).
+/// - [min_lr]: terminal learning rate floor (`0.0 <= min_lr <= base_lr`).
+/// - [warmup_steps]: number of linear warmup steps (`0 <= warmup_steps <= total_steps`).
+/// - [total_steps]: total scheduled steps (`>= 1`).
+struct CosineSchedule { base_lr: f64, min_lr: f64, warmup_steps: int, total_steps: int }
+
+/// Immutable optimizer state across steps.
+///
+/// Tracks completed [step] count, first-moment [m], second-moment [v], AMSGrad maximum [v_max], and running
+/// powers [beta1_pow] (`beta1^step`) and [beta2_pow] (`beta2^step`) for O(1) bias correction.
+struct AdamWState { step: int, m: [f64], v: [f64], v_max: [f64], beta1_pow: f64, beta2_pow: f64 }
+
+/// Output of [clip_grad_norm]: clipped [grads], pre-clip [global_norm], applied [scale], and [clipped].
+struct ClipResult { grads: [f64], global_norm: f64, scale: f64, clipped: bool }
+
+/// Output of [adamw_step], [adamw_step_scheduled], and [adamw_step_group].
+///
+/// Carries updated [params], next [state], [effective_lr], pre-clip [grad_norm], applied [clip_scale], and L2
+/// [update_norm] (`||params_new - params_old||_2`).
+struct AdamWStepOut {
+    params: [f64],
+    state: AdamWState,
+    effective_lr: f64,
+    grad_norm: f64,
+    clip_scale: f64,
+    update_norm: f64,
+}
+
+/// Parameter group allowing per-group [weight_decay] and [lr_scale] overrides over [params].
+struct ParamGroup { params: [f64], weight_decay: f64, lr_scale: f64 }
+
+local PI = 3.141592653589793;
+
+local HALF_PI = 1.5707963267948966;
+
+local is_fin(x: f64) -> bool = x == x && x - x == 0.0;
+
+local sqrt_pos(x: f64) -> f64 = sqrt_newton_f64(x) else #domainError -> @sentinel 0.0;
+
+local all_fin(xs: [f64]) -> bool = loop i {
+    initial .ok = true;
+    while i < xs.len && ok;
+    ok' = is_fin(xs[i]);
+}.ok;
+
+local all_nonneg_fin(xs: [f64]) -> bool = loop i {
+    initial .ok = true;
+    while i < xs.len && ok;
+    x = xs[i];
+    ok' = is_fin(x) && x >= 0.0;
+}.ok;
+
+local zeros_f64(n: int) -> [f64] = for _i in 0..<n { 0.0 };
+
+local pow_int_f64(base: f64, exp: int) -> f64 = loop {
+    initial .acc = 1.0;
+    initial b = base;
+    initial e = exp;
+    while e > 0;
+    acc' = if bitAnd(e, 1) == 1 { acc * b } else { acc };
+    b' = b * b;
+    e' = shr(e, 1);
+}.acc;
+
+local scaled_l2_norm(xs: [f64]) -> f64 {
+    if xs.len == 0 { 0.0 } else {
+        mx = loop i {
+            initial .m = 0.0;
+            while i < xs.len;
+            a = abs_f64(xs[i]);
+            m' = if a > m { a } else { m };
+        }.m;
+        if mx == 0.0 { 0.0 } else {
+            inv = 1.0 / mx;
+            sqs = for i in 0..<xs.len {
+                r = xs[i] * inv;
+                r * r
+            };
+            mx * sqrt_pos(neumaier_sum_f64(sqs))
+        }
+    }
+}
+
+/// Returns standard AdamW defaults (`lr=1e-3`, `beta1=0.9`, `beta2=0.999`, `eps=1e-8`, `wd=1e-2`).
+adamw_default_config() -> AdamWConfig = AdamWConfig(
+    lr: 0.001,
+    beta1: 0.9,
+    beta2: 0.999,
+    eps: 1e-8,
+    weight_decay: 0.01,
+    max_grad_norm: 0.0,
+    amsgrad: false,
+);
+
+/// Validates [cfg], returning [cfg] when all hyperparameters are finite and in domain or `#invalidConfig`.
+adamw_validate_config(cfg: AdamWConfig) -> AdamWConfig | AdamWErr {
+    ok_lr = is_fin(cfg.lr) && cfg.lr >= 0.0;
+    ok_b1 = is_fin(cfg.beta1) && cfg.beta1 >= 0.0 && cfg.beta1 < 1.0;
+    ok_b2 = is_fin(cfg.beta2) && cfg.beta2 >= 0.0 && cfg.beta2 < 1.0;
+    ok_eps = is_fin(cfg.eps) && cfg.eps > 0.0;
+    ok_wd = is_fin(cfg.weight_decay) && cfg.weight_decay >= 0.0;
+    ok_clip = is_fin(cfg.max_grad_norm) && cfg.max_grad_norm >= 0.0;
+    if ok_lr && ok_b1 && ok_b2 && ok_eps && ok_wd && ok_clip { cfg } else { #invalidConfig }
+}
+
+/// Initializes zeroed [AdamWState] for [num_params] parameters (`num_params >= 0`); fails `#invalidState`.
+adamw_init_state(num_params: int) -> AdamWState | AdamWErr {
+    if num_params < 0 { #invalidState } else {
+        AdamWState(
+            step: 0,
+            m: zeros_f64(num_params),
+            v: zeros_f64(num_params),
+            v_max: zeros_f64(num_params),
+            beta1_pow: 1.0,
+            beta2_pow: 1.0,
+        )
+    }
+}
+
+/// Validates [st] against expected parameter count [num_params]; fails closed with `#invalidState` or
+/// `#dimMismatch`.
+adamw_validate_state(st: AdamWState, num_params: int) -> AdamWState | AdamWErr {
+    if num_params < 0 || st.step < 0 { #invalidState } else if st.m.len != num_params
+        || st.v.len != num_params
+        || st.v_max.len != num_params { #dimMismatch } else {
+        ok_p = is_fin(st.beta1_pow)
+            && is_fin(st.beta2_pow)
+            && st.beta1_pow >= 0.0
+            && st.beta1_pow <= 1.0
+            && st.beta2_pow >= 0.0
+            && st.beta2_pow <= 1.0
+            && (st.step != 0 || st.beta1_pow == 1.0 && st.beta2_pow == 1.0);
+        if ok_p && all_fin(st.m) && all_nonneg_fin(st.v) && all_nonneg_fin(st.v_max) { st } else {
+            #invalidState
+        }
+    }
+}
+
+/// Returns a fresh zeroed [AdamWState] with the same parameter dimension as [st].
+adamw_reset_state(st: AdamWState) -> AdamWState = AdamWState(
+    step: 0,
+    m: zeros_f64(st.m.len),
+    v: zeros_f64(st.m.len),
+    v_max: zeros_f64(st.m.len),
+    beta1_pow: 1.0,
+    beta2_pow: 1.0,
+);
+
+/// Computes bias-correction denominator `1.0 - beta^step` for decay [beta] (`0 <= beta < 1`) and positive
+/// [step] (`step >= 1`). Fails with `#invalidConfig` or `#invalidStep`.
+adamw_bias_correction(beta: f64, step: int) -> f64 | AdamWErr {
+    if !is_fin(beta) || beta < 0.0 || beta >= 1.0 { #invalidConfig } else if step < 1 { #invalidStep } else {
+        1.0 - pow_int_f64(beta, step)
+    }
+}
+
+/// Validates cosine schedule [sched]; fails closed with `#invalidSchedule` on invalid bounds.
+cosine_schedule_validate(sched: CosineSchedule) -> CosineSchedule | AdamWErr {
+    ok_lr = is_fin(sched.base_lr)
+        && is_fin(sched.min_lr)
+        && sched.base_lr >= 0.0
+        && sched.min_lr >= 0.0
+        && sched.min_lr <= sched.base_lr;
+    ok_st = sched.warmup_steps >= 0 && sched.total_steps >= 1 && sched.warmup_steps <= sched.total_steps;
+    if ok_lr && ok_st { sched } else { #invalidSchedule }
+}
+
+/// Evaluates deterministic linear-warmup cosine annealing learning rate for [sched] at 0-based [step].
+///
+/// For `warmup_steps > 0` and `step < warmup_steps`, ramps linearly as `base_lr * (step + 1) / warmup_steps`
+/// so step `0` is non-zero and step `warmup_steps - 1` reaches `base_lr`. For `step >= warmup_steps`, decays
+/// smoothly via `min_lr + 0.5 * (base_lr - min_lr) * (1 + cos(pi * progress))`, clamping at `min_lr` for
+/// `step >= total_steps`.
+cosine_lr_at(sched: CosineSchedule, step: int) -> f64 | AdamWErr {
+    match cosine_schedule_validate(sched) {
+        #invalidSchedule -> #invalidSchedule,
+        _ -> if step < 0 { #invalidStep } else if sched.warmup_steps > 0 && step < sched.warmup_steps {
+            sched.base_lr * f64(step + 1) / f64(sched.warmup_steps)
+        } else if step >= sched.total_steps { sched.min_lr } else {
+            decay = sched.total_steps - sched.warmup_steps;
+            if decay <= 0 { sched.min_lr } else {
+                progress = f64(step - sched.warmup_steps) / f64(decay);
+                c = sin_det_f64(HALF_PI - PI * progress);
+                lr = sched.min_lr + 0.5 * (sched.base_lr - sched.min_lr) * (1.0 + c);
+                if lr < sched.min_lr { sched.min_lr } else if lr > sched.base_lr { sched.base_lr } else { lr }
+            }
+        },
+    }
+}
+
+/// Computes overflow-safe deterministic L2 norm of [grads] using scaling and Neumaier summation.
+///
+/// Returns `0.0` for empty or all-zero vectors; fails closed with `#nonFinite` on NaN or Inf entries.
+grad_l2_norm(grads: [f64]) -> f64 | AdamWErr {
+    if !all_fin(grads) { #nonFinite } else {
+        nrm = scaled_l2_norm(grads);
+        if is_fin(nrm) { nrm } else { #nonFinite }
+    }
+}
+
+/// Clips [grads] in-place by global L2 norm to [max_norm] (`max_norm > 0.0`, finite).
+///
+/// Returns [ClipResult] with `clipped = false` and `scale = 1.0` when `global_norm <= max_norm`.
+clip_grad_norm(grads: [f64], max_norm: f64) -> ClipResult | AdamWErr {
+    if !is_fin(max_norm) || max_norm <= 0.0 { #invalidClipNorm } else {
+        match grad_l2_norm(grads) {
+            #nonFinite -> #nonFinite,
+            #invalidConfig -> #invalidConfig,
+            #invalidSchedule -> #invalidSchedule,
+            #dimMismatch -> #dimMismatch,
+            #invalidState -> #invalidState,
+            #invalidClipNorm -> #invalidClipNorm,
+            #invalidStep -> #invalidStep,
+            nrm -> if nrm > max_norm {
+                sc = max_norm / nrm;
+                clipped = for i in 0..<grads.len { grads[i] * sc };
+                ClipResult(grads: clipped, global_norm: nrm, scale: sc, clipped: true)
+            } else { ClipResult(grads:, global_norm: nrm, scale: 1.0, clipped: false) },
+        }
+    }
+}
+
+/// Clamps every element of [grads] to `[-clip_val, clip_val]` (`clip_val > 0.0`, finite).
+clip_grad_value(grads: [f64], clip_val: f64) -> [f64] | AdamWErr {
+    if !is_fin(clip_val) || clip_val <= 0.0 { #invalidClipNorm } else if !all_fin(grads) { #nonFinite } else {
+        neg = 0.0 - clip_val;
+        for i in 0..<grads.len {
+            g = grads[i];
+            if g > clip_val { clip_val } else if g < neg { neg } else { g }
+        }
+    }
+}
+
+local run_update(
+    params: [f64],
+    grads: [f64],
+    st: AdamWState,
+    cfg: AdamWConfig,
+    gnorm: f64,
+    cscale: f64,
+) -> AdamWStepOut | AdamWErr {
+    b1 = cfg.beta1;
+    b2 = cfg.beta2;
+    om1 = 1.0 - b1;
+    om2 = 1.0 - b2;
+    b1p = st.beta1_pow * b1;
+    b2p = st.beta2_pow * b2;
+    bc1 = 1.0 - b1p;
+    bc2 = 1.0 - b2p;
+    decay_fac = 1.0 - cfg.lr * cfg.weight_decay;
+    lp = loop i {
+        initial .ps: [f64] = [];
+        initial .ms: [f64] = [];
+        initial .vs: [f64] = [];
+        initial .vms: [f64] = [];
+        initial .ds: [f64] = [];
+        initial .ok = true;
+        while i < params.len && ok;
+        g = grads[i] * cscale;
+        mi = b1 * st.m[i] + om1 * g;
+        vi = b2 * st.v[i] + om2 * (g * g);
+        vmi = if cfg.amsgrad { if vi > st.v_max[i] { vi } else { st.v_max[i] } } else { 0.0 };
+        veff = if cfg.amsgrad { vmi } else { vi };
+        mh = mi / bc1;
+        vh = veff / bc2;
+        denom = sqrt_pos(vh) + cfg.eps;
+        p_new = params[i] * decay_fac - cfg.lr * (mh / denom);
+        delta = p_new - params[i];
+        fin = is_fin(mi) && is_fin(vi) && is_fin(vmi) && is_fin(p_new) && is_fin(delta);
+        if fin {
+            ps*.push(p_new);
+            ms*.push(mi);
+            vs*.push(vi);
+            vms*.push(vmi);
+            ds*.push(delta);
+        } else {
+            ok' = false;
+        };
+    };
+    if !lp.ok { #nonFinite } else {
+        unorm = scaled_l2_norm(lp.ds);
+        if !is_fin(unorm) { #nonFinite } else {
+            nxt = AdamWState(
+                step: st.step + 1,
+                m: lp.ms,
+                v: lp.vs,
+                v_max: lp.vms,
+                beta1_pow: b1p,
+                beta2_pow: b2p,
+            );
+            AdamWStepOut(
+                params: lp.ps,
+                state: nxt,
+                effective_lr: cfg.lr,
+                grad_norm: gnorm,
+                clip_scale: cscale,
+                update_norm: unorm,
+            )
+        }
+    }
+}
+
+/// Performs one deterministic AdamW optimization step on [params] with gradients [grads], state [st], and
+/// hyperparameters [cfg].
+///
+/// Applies optional global L2 gradient clipping (`cfg.max_grad_norm > 0.0`), updates moments `m` and `v`
+/// (plus `v_max` when `cfg.amsgrad == true`), applies bias correction `1 - beta^t`, and updates each
+/// parameter with decoupled weight decay `p * (1 - lr * weight_decay) - lr * m_hat / (sqrt(v_hat) + eps)`.
+adamw_step(params: [f64], grads: [f64], st: AdamWState, cfg: AdamWConfig) -> AdamWStepOut | AdamWErr {
+    match adamw_validate_config(cfg) {
+        #invalidConfig -> #invalidConfig,
+        _ -> if params.len != grads.len { #dimMismatch } else {
+            match adamw_validate_state(st, params.len) {
+                #invalidState -> #invalidState,
+                #dimMismatch -> #dimMismatch,
+                _ -> if !all_fin(params) || !all_fin(grads) { #nonFinite } else {
+                    gnorm = scaled_l2_norm(grads);
+                    if !is_fin(gnorm) { #nonFinite } else {
+                        cscale = if cfg.max_grad_norm > 0.0 && gnorm > cfg.max_grad_norm {
+                            cfg.max_grad_norm / gnorm
+                        } else { 1.0 };
+                        run_update(params, grads, st, cfg, gnorm, cscale)
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Performs one AdamW step on [params] and [grads] using the cosine schedule [sched] evaluated at `st.step`.
+adamw_step_scheduled(
+    params: [f64],
+    grads: [f64],
+    st: AdamWState,
+    cfg: AdamWConfig,
+    sched: CosineSchedule,
+) -> AdamWStepOut | AdamWErr {
+    match cosine_lr_at(sched, st.step) {
+        #invalidSchedule -> #invalidSchedule,
+        #invalidStep -> #invalidStep,
+        #invalidConfig -> #invalidConfig,
+        #dimMismatch -> #dimMismatch,
+        #nonFinite -> #nonFinite,
+        #invalidState -> #invalidState,
+        #invalidClipNorm -> #invalidClipNorm,
+        lr -> adamw_step(params, grads, st, cfg with { lr = lr }),
+    }
+}
+
+/// Performs one AdamW step on a [ParamGroup] [grp], overriding [cfg] with `grp.weight_decay` and
+/// `cfg.lr * grp.lr_scale`. Useful for disabling weight decay on biases and normalization parameters.
+adamw_step_group(grp: ParamGroup, grads: [f64], st: AdamWState, cfg: AdamWConfig) -> AdamWStepOut | AdamWErr {
+    ok_g = is_fin(grp.weight_decay) && grp.weight_decay >= 0.0 && is_fin(grp.lr_scale) && grp.lr_scale >= 0.0;
+    if !ok_g { #invalidConfig } else {
+        eff_lr = cfg.lr * grp.lr_scale;
+        if !is_fin(eff_lr) { #invalidConfig } else {
+            adamw_step(grp.params, grads, st, cfg with { lr = eff_lr, weight_decay = grp.weight_decay })
+        }
+    }
+}
