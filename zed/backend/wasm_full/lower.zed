@@ -17,7 +17,7 @@ import lower_bigint.{
     zir_op_is_checked_int,
 };
 import lower_ir.{LowerErr, ZIR_OP, ZirFunc, ZirModule};
-import lower_ops.{lower_one_op};
+import lower_ops.{lower_i64_neg_with_scratch, lower_one_op};
 import lower_validate.{validate_zir_module_strict};
 import sections.{
     emit_code_section,
@@ -32,7 +32,13 @@ import sections.{
     encode_export_entry,
     wasm_core_header,
 };
+import simd128_opt.{WasmPeepholeResult, peephole_wasm_bytecode};
 import superopt_peephole.{superopt_zir_func};
+import wasm_opt_br_table.{WasmBrTableOptResult, optimize_wasm_br_table};
+import wasm_opt_dce_strip.{WasmDceResult, strip_unreachable_wasm_funcs};
+import wasm_opt_simd128_vec.{WasmSimdVecResult, vectorize_wasm_f64x2_loops};
+import wasm_opt_stack_tee.{opt_wasm_stack_tee_func};
+import wasm_simd128_opt.{WasmOptResult, vectorize_wasm_simd128};
 import wasmgc.{emit_zed_std_gc_rec_group};
 
 /// Bare `#atom` control-flow frame discriminant for structured lowering.
@@ -73,6 +79,46 @@ local step_ctrl_frames(frames: [LowerFrame], depth: int, op: int) -> (bool, [Low
     if depth <= 0 { (false, frames, depth) } else { (true, frames, depth - 1) }
 } else { (true, frames, depth) };
 
+/// Returns `true` iff [f] contains any unchecked `i64.neg` requiring a 1-local `0 - x` scratch slot.
+local func_has_unchecked_neg(f: ZirFunc, has_bi_fn: bool) -> bool = loop i {
+    initial .found = false;
+    while i < f.ops.len && !found;
+    op = get_byte(f.ops, i, -1);
+    a1 = get_byte(f.arg1, i, 0);
+    if op == ZIR_OP[#i64Neg] && !(has_bi_fn && zir_op_is_checked_int(op, a1)) {
+        found' = true;
+    };
+}.found;
+
+/// Encodes the Code-body locals header for [f_opt] plus [extra_i64] reserved `i64` scratch locals.
+local emit_zir_func_locals(f_opt: ZirFunc, extra_i64: int) -> [int] {
+    loc_groups = f_opt.local_types.len + (if extra_i64 > 0 then 1 else 0);
+    loc_base = loop i {
+        initial .out = push_uleb_unchecked([], loc_groups);
+        while i < f_opt.local_types.len;
+        out' = push_valtype(out.push(1), get_byte(f_opt.local_types, i, WASM_VAL[#i64]));
+    }.out;
+    if extra_i64 > 0 then push_valtype(loc_base.push(extra_i64), WASM_VAL[#i64]) else loc_base
+}
+
+/// Applies post-lowering `br_table`, SIMD128 (`f64x2`/`i64x2`/`i32x4`), and bytecode peephole passes onto
+/// [instrs], skipping `@cryptosafe` and WasmGC functions verbatim (fail-closed fallback on decode error).
+local optimize_wasm_body_instrs(instrs: [int], use_gc: bool, has_mem: bool, is_cryptosafe: bool) -> [int] {
+    if is_cryptosafe || use_gc { instrs } else {
+        b1 = match optimize_wasm_br_table(instrs, false) {
+            (r is WasmBrTableOptResult) -> r.code,
+            _ -> instrs,
+        };
+        b2 = if !has_mem { b1 } else {
+            match vectorize_wasm_f64x2_loops(b1, true, false) { (r is WasmSimdVecResult) -> r.code, _ -> b1 }
+        };
+        b3 = if !has_mem { b2 } else {
+            match vectorize_wasm_simd128(b2, true, false) { (r is WasmOptResult) -> r.code, _ -> b2 }
+        };
+        match peephole_wasm_bytecode(b3, false) { (r is WasmPeepholeResult) -> r.code, _ -> b3 }
+    }
+}
+
 /// Lowers one `ZirFunc` into a length-prefixed Wasm Code-section body entry.
 local lower_zir_func(
     f: ZirFunc,
@@ -85,19 +131,16 @@ local lower_zir_func(
 ) -> [int] | LowerErr {
     if f.ops.len != f.arg0.len || f.ops.len != f.arg1.len { #wasmInvalidZirOp } else {
         has_bi_fn = !is_cryptosafe && func_has_checked_int(f);
-        f_opt = if has_bi_fn then f else superopt_zir_func(f);
+        f_so = superopt_zir_func(f);
+        f_opt = opt_wasm_stack_tee_func(f_so, is_cryptosafe).func;
         num_locals = f_opt.param_types.len + f_opt.local_types.len;
-        loc_groups = f.local_types.len + (if has_bi_fn then 1 else 0);
-        loc_base = loop i {
-            initial .out = push_uleb_unchecked([], loc_groups);
-            while i < f.local_types.len;
-            out' = push_valtype(out.push(1), get_byte(f.local_types, i, WASM_VAL[#i64]));
-        }.out;
-        loc_hdr = if has_bi_fn {
-            push_valtype(loc_base.push(WASM_BI_CFG[#scratchLocals]), WASM_VAL[#i64])
-        } else { loc_base };
+        extra_i64 = if has_bi_fn { WASM_BI_CFG[#scratchLocals] } else if func_has_unchecked_neg(
+            f_opt,
+            false,
+        ) { 1 } else { 0 };
+        loc_hdr = emit_zir_func_locals(f_opt, extra_i64);
         st = loop i {
-            initial .out = loc_hdr;
+            initial .out: [int] = [];
             initial frames: [LowerFrame] = [];
             initial .depth = 0;
             initial .err: #ok | LowerErr = #ok;
@@ -113,7 +156,7 @@ local lower_zir_func(
                 depth' = nd;
                 step = if has_bi_fn && zir_op_is_checked_int(op, a1) {
                     lower_wasm_checked_int_op(out, op, num_locals)
-                } else {
+                } else if op == ZIR_OP[#i64Neg] { lower_i64_neg_with_scratch(out, num_locals) } else {
                     lower_one_op(
                         out,
                         op,
@@ -141,12 +184,27 @@ local lower_zir_func(
         };
         match st.err {
             #ok -> if st.depth != 0 { #wasmInvalidZirOp } else {
-                encode_code_body(st.out.push(WASM_OP[#end]))
+                opt_ins = optimize_wasm_body_instrs(
+                    st.out.push(WASM_OP[#end]),
+                    use_gc,
+                    has_mem,
+                    is_cryptosafe,
+                );
+                encode_code_body(append_bytes(loc_hdr, opt_ins))
             },
             e -> e,
         }
     }
 }
+
+/// Returns `true` iff at least one function in [funcs] declares a non-empty export name.
+local has_any_export(funcs: [ZirFunc]) -> bool = loop i {
+    initial .found = false;
+    while i < funcs.len && !found;
+    if funcs[i].export_name.byte_len > 0 {
+        found' = true;
+    };
+}.found;
 
 /// Returns `true` iff any function in [funcs] uses `ZIR_CALL_INDIRECT`.
 local has_call_indirect(funcs: [ZirFunc]) -> bool = loop i {
@@ -250,7 +308,13 @@ lower_zir_module(m: ZirModule) -> [int] | LowerErr {
                         sec_tb,
                     );
                     b1 = append_bytes(append_bytes(append_bytes(b0, sec_me), sec_ex), sec_el);
-                    append_bytes(append_bytes(b1, sec_cd), sec_da)
+                    raw = append_bytes(append_bytes(b1, sec_cd), sec_da);
+                    if m.is_cryptosafe || !has_any_export(m.funcs) { raw } else {
+                        match strip_unreachable_wasm_funcs(raw, false) {
+                            (r is WasmDceResult) -> r.wasm,
+                            _ -> raw,
+                        }
+                    }
                 },
                 e -> e,
             },
