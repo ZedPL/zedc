@@ -1,0 +1,626 @@
+//! Deterministic Columnar OLAP Vectorized Hash Join with Cache-Line-Blocked Bloom Filter Pushdown, Late
+//! Materialization, and Multi-Key Grouped Aggregation (`PortCaps = []`).
+//!
+//! Bit-exact Pure-Zed counterpart to `db_vectorized_hash_join_bloom.c`.
+
+local DIM_ROWS: int = 65536;
+
+local JHT_CAP: int = 131072;
+
+local JHT_MASK: int = 131071;
+
+local BLOOM_MASK: int = 4095;
+
+local BLOOM_WORDS: int = 8192;
+
+local VEC_SIZE: int = 2048;
+
+local BATCHES_PER_SCALE: int = 1024;
+
+local GHT_CAP: int = 4096;
+
+local GHT_MASK: int = 4095;
+
+local MAX_GKEYS: int = 2048;
+
+local M31: int = 2147483647;
+
+local M32: int = 4294967295;
+
+local INF_MIN: int = 9000000000000;
+
+/// Split-32 unsigned 64-bit FNV-1a accumulator.
+struct Hash64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// Analytical query predicate and HAVING thresholds.
+struct QuerySpec {
+    day_lo: int = 0,
+    day_hi: int = 0,
+    reg_mask: int = 0,
+    seg_mask: int = 0,
+    tier_mask: int = 0,
+    active_req: int = 0,
+    having_cnt: int = 0,
+    having_rev: int = 0,
+}
+
+/// Dimension columns (SoA layout).
+struct DimTable { reg: [int] = [], seg: [int] = [], tier: [int] = [], act: [int] = [], disc: [int] = [] }
+
+/// Build-side salt-tagged hash table and cache-line-blocked Bloom filter.
+struct JoinBuild {
+    jht_key: [int] = [],
+    jht_salt: [int] = [],
+    jht_row: [int] = [],
+    bloom: [int] = [],
+    built: int = 0,
+    bprobes: int = 0,
+}
+
+/// Per-query execution metrics and FNV-1a digest.
+struct QueryOut {
+    built: int = 0,
+    bprobes: int = 0,
+    scanned: int = 0,
+    sel1: int = 0,
+    bpass: int = 0,
+    brej: int = 0,
+    matched: int = 0,
+    bfp: int = 0,
+    psteps: int = 0,
+    lsaved: int = 0,
+    groups: int = 0,
+    qual: int = 0,
+    tot_qty: int = 0,
+    tot_rev: int = 0,
+    tot_prof: int = 0,
+    top_key: int = -1,
+    top_rev: int = -1,
+    digest: Hash64 = Hash64(),
+}
+
+local gi(a: [int], i: int) -> int = a[i] else #outOfBounds -> @sentinel 0;
+
+local si(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local fill_arr(n: int, v: int) -> [int] = for _i in 0..<n { v };
+
+local mix31(x: int) -> int {
+    a = bitAnd(bitXor(x, shr(x, 7)) * 668265263, M31);
+    b = bitAnd(bitXor(a, shr(a, 13)) * 374761393, M31);
+    bitXor(b, shr(b, 16))
+}
+
+local mix31_2(x: int) -> int {
+    a = bitAnd(bitXor(bitXor(x, 1513909905), shr(x, 9)) * 224682251, M31);
+    b = bitAnd(bitXor(a, shr(a, 11)) * 326648991, M31);
+    bitXor(b, shr(b, 15))
+}
+
+local key_salt(h: int) -> int = 1 + bitAnd(shr(h, 23), 254);
+
+local fnv64_i64(h: Hash64, v: int) -> Hash64 {
+    r = loop k {
+        initial .hi = h.hi;
+        initial .lo = h.lo;
+        while k < 8;
+        x = bitXor(lo, bitAnd(shr(v, k * 8), 255));
+        p = x * 435;
+        nhi = bitAnd(hi * 435 + shr(p, 32) + bitAnd(x, 16777215) * 256, M32);
+        (hi', lo') = (nhi, bitAnd(p, M32));
+    };
+    Hash64(hi: r.hi, lo: r.lo)
+}
+
+local hex_digit(d: int) -> Utf8String = if d == 0 { "0" } else if d == 1 { "1" } else if d == 2 {
+    "2"
+} else if d == 3 { "3" } else if d == 4 { "4" } else if d == 5 { "5" } else if d == 6 { "6" } else if d == 7 {
+    "7"
+} else if d == 8 { "8" } else if d == 9 { "9" } else if d == 10 { "a" } else if d == 11 { "b" } else if d
+    == 12 { "c" } else if d == 13 { "d" } else if d == 14 { "e" } else { "f" };
+
+local fnv64_hex(h: Hash64) -> Utf8String = loop i {
+    initial .out = "";
+    while i < 16;
+    part = if i < 8 { h.hi } else { h.lo };
+    d = bitAnd(shr(part, (7 - bitAnd(i, 7)) * 4), 15);
+    out' = out ++ hex_digit(d);
+}.out;
+
+local parse_pos_int(s: Utf8String, defv: int) -> int {
+    bs = s.bytes();
+    r = loop i {
+        initial .v = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bs[i];
+        valid = b >= 48 && b <= 57 && v <= 100000;
+        v' = if valid { v * 10 + (b - 48) } else { v };
+        ok' = valid;
+    };
+    if r.ok && r.v > 0 && r.v <= 1000000 { r.v } else { defv }
+}
+
+local bloom_insert(bloom: [int], key: int) -> [int] {
+    h1 = mix31(key);
+    h2 = mix31_2(key);
+    base = shl(bitAnd(h1, BLOOM_MASK), 1);
+    m0 = bitOr(shl(1, bitAnd(shr(h1, 12), 31)), shl(1, bitAnd(shr(h1, 17), 31)));
+    m1 = bitOr(shl(1, bitAnd(shr(h2, 6), 31)), shl(1, bitAnd(shr(h2, 14), 31)));
+    b1 = si(bloom, base, bitOr(gi(bloom, base), m0));
+    si(b1, base + 1, bitOr(gi(b1, base + 1), m1))
+}
+
+local bloom_test(bloom: [int], key: int) -> bool {
+    h1 = mix31(key);
+    h2 = mix31_2(key);
+    base = shl(bitAnd(h1, BLOOM_MASK), 1);
+    m0 = bitOr(shl(1, bitAnd(shr(h1, 12), 31)), shl(1, bitAnd(shr(h1, 17), 31)));
+    m1 = bitOr(shl(1, bitAnd(shr(h2, 6), 31)), shl(1, bitAnd(shr(h2, 14), 31)));
+    bitAnd(gi(bloom, base), m0) == m0 && bitAnd(gi(bloom, base + 1), m1) == m1
+}
+
+local init_dim_table() -> DimTable {
+    r = loop i {
+        initial .reg = fill_arr(DIM_ROWS, 0);
+        initial .seg = fill_arr(DIM_ROWS, 0);
+        initial .tier = fill_arr(DIM_ROWS, 0);
+        initial .act = fill_arr(DIM_ROWS, 0);
+        initial .disc = fill_arr(DIM_ROWS, 0);
+        while i < DIM_ROWS;
+        h1 = mix31(i + 104729);
+        h2 = mix31_2(i + 31337);
+        reg' = si(reg, i, bitAnd(h1, 7));
+        seg' = si(seg, i, bitAnd(shr(h1, 3), 3));
+        tier' = si(tier, i, bitAnd(shr(h1, 5), 7));
+        act' = si(act, i, if bitAnd(shr(h1, 8), 3) != 0 { 1 } else { 0 });
+        disc' = si(disc, i, h2 mod 25 * 100);
+    };
+    DimTable(reg: r.reg, seg: r.seg, tier: r.tier, act: r.act, disc: r.disc)
+}
+
+local dim_matches(q: QuerySpec, dim: DimTable, i: int) -> bool {
+    r_ok = bitAnd(shr(q.reg_mask, gi(dim.reg, i)), 1) != 0;
+    s_ok = bitAnd(shr(q.seg_mask, gi(dim.seg, i)), 1) != 0;
+    t_ok = bitAnd(shr(q.tier_mask, gi(dim.tier, i)), 1) != 0;
+    a_ok = q.active_req == 0 || gi(dim.act, i) != 0;
+    r_ok && s_ok && t_ok && a_ok
+}
+
+local find_empty_jht_slot(jht_key: [int], start: int) -> [int] {
+    r = loop _t {
+        initial .slot = start;
+        initial .steps = 1;
+        while gi(jht_key, slot) != 0;
+        slot' = bitAnd(slot + 1, JHT_MASK);
+        steps' = steps + 1;
+    };
+    [r.slot, r.steps]
+}
+
+local build_join_ht_and_bloom(q: QuerySpec, dim: DimTable) -> JoinBuild {
+    r = loop i {
+        initial .jk = fill_arr(JHT_CAP, 0);
+        initial .js = fill_arr(JHT_CAP, 0);
+        initial .jr = fill_arr(JHT_CAP, -1);
+        initial .bl = fill_arr(BLOOM_WORDS, 0);
+        initial .built = 0;
+        initial .bprobes = 0;
+        while i < DIM_ROWS;
+        if dim_matches(q, dim, i) {
+            pk = i + 1;
+            h = mix31(pk);
+            salt = key_salt(h);
+            res = find_empty_jht_slot(jk, bitAnd(h, JHT_MASK));
+            slot = gi(res, 0);
+            jk' = si(jk, slot, pk);
+            js' = si(js, slot, salt);
+            jr' = si(jr, slot, i);
+            bl' = bloom_insert(bl, pk);
+            built' = built + 1;
+            bprobes' = bprobes + gi(res, 1);
+        } else {
+            (jk', js', jr', bl', built', bprobes') = (jk, js, jr, bl, built, bprobes);
+        }
+    };
+    JoinBuild(jht_key: r.jk, jht_salt: r.js, jht_row: r.jr, bloom: r.bl, built: r.built, bprobes: r.bprobes)
+}
+
+local probe_jht(jb: JoinBuild, fk: int) -> [int] {
+    h = mix31(fk);
+    salt = key_salt(h);
+    r = loop _t {
+        initial .slot = bitAnd(h, JHT_MASK);
+        initial .steps = 0;
+        initial .found = -1;
+        initial .done = false;
+        while !done;
+        k = gi(jb.jht_key, slot);
+        if k == 0 {
+            (slot', steps', found', done') = (slot, steps + 1, -1, true);
+        } else if gi(jb.jht_salt, slot) == salt && k == fk {
+            (slot', steps', found', done') = (slot, steps + 1, gi(jb.jht_row, slot), true);
+        } else {
+            (slot', steps', found', done') = (bitAnd(slot + 1, JHT_MASK), steps + 1, -1, false);
+        }
+    };
+    [r.found, r.steps]
+}
+
+local find_ght_slot(g_key: [int], gkey: int) -> int = loop _t {
+    initial .slot = bitAnd(mix31(gkey + 17), GHT_MASK);
+    while gi(g_key, slot) != -1 && gi(g_key, slot) != gkey;
+    slot' = bitAnd(slot + 1, GHT_MASK);
+}.slot;
+
+/// Mutable batch-processing and grouped-aggregation state threaded across batches.
+struct PipeState {
+    f_fk: [int] = [],
+    sel1: [int] = [],
+    sel2: [int] = [],
+    m_fidx: [int] = [],
+    m_drow: [int] = [],
+    g_key: [int] = [],
+    g_cnt: [int] = [],
+    g_qty: [int] = [],
+    g_rev: [int] = [],
+    g_prof: [int] = [],
+    g_min: [int] = [],
+    g_max: [int] = [],
+    scanned: int = 0,
+    sel1_tot: int = 0,
+    bpass: int = 0,
+    brej: int = 0,
+    matched: int = 0,
+    bfp: int = 0,
+    psteps: int = 0,
+    lsaved: int = 0,
+    groups: int = 0,
+}
+
+local stage1_scan_date(qid: int, batch: int, q: QuerySpec, f_fk: [int], sel1: [int]) -> PipeState {
+    base_row = batch * VEC_SIZE + qid * 16777216;
+    r = loop i {
+        initial .fk_arr = f_fk;
+        initial .s1 = sel1;
+        initial .n1 = 0;
+        while i < VEC_SIZE;
+        row_id = base_row + i;
+        h1 = mix31(row_id + 982451653);
+        h2 = mix31_2(row_id + 1299709);
+        day = h1 mod 365;
+        fk = if bitAnd(h2, 3) == 0 { 1 + bitAnd(shr(h2, 2), 4095) } else { 1 + bitAnd(shr(h2, 2), 65535) };
+        fk_arr' = si(fk_arr, i, fk);
+        if day >= q.day_lo && day <= q.day_hi {
+            s1' = si(s1, n1, i);
+            n1' = n1 + 1;
+        } else {
+            (s1', n1') = (s1, n1);
+        }
+    };
+    PipeState(f_fk: r.fk_arr, sel1: r.s1, sel1_tot: r.n1)
+}
+
+local stage2_bloom_filter(jb: JoinBuild, f_fk: [int], sel1: [int], n1: int, sel2: [int]) -> PipeState {
+    r = loop j {
+        initial .s2 = sel2;
+        initial .n2 = 0;
+        while j < n1;
+        idx = gi(sel1, j);
+        if bloom_test(jb.bloom, gi(f_fk, idx)) {
+            s2' = si(s2, n2, idx);
+            n2' = n2 + 1;
+        } else {
+            (s2', n2') = (s2, n2);
+        }
+    };
+    PipeState(sel2: r.s2, bpass: r.n2, brej: n1 - r.n2)
+}
+
+local stage3_join_probe(
+    jb: JoinBuild,
+    f_fk: [int],
+    sel2: [int],
+    n2: int,
+    m_fidx: [int],
+    m_drow: [int],
+) -> PipeState {
+    r = loop j {
+        initial .mf = m_fidx;
+        initial .md = m_drow;
+        initial .nm = 0;
+        initial .bfp = 0;
+        initial .psteps = 0;
+        while j < n2;
+        idx = gi(sel2, j);
+        pr = probe_jht(jb, gi(f_fk, idx));
+        drow = gi(pr, 0);
+        psteps' = psteps + gi(pr, 1);
+        if drow >= 0 {
+            mf' = si(mf, nm, idx);
+            md' = si(md, nm, drow);
+            nm' = nm + 1;
+            bfp' = bfp;
+        } else {
+            (mf', md', nm', bfp') = (mf, md, nm, bfp + 1);
+        }
+    };
+    PipeState(m_fidx: r.mf, m_drow: r.md, matched: r.nm, bfp: r.bfp, psteps: r.psteps)
+}
+
+local stage45_late_mat_agg(qid: int, batch: int, dim: DimTable, st: PipeState, nm: int) -> PipeState {
+    base_row = batch * VEC_SIZE + qid * 16777216;
+    r = loop j {
+        initial .gk = st.g_key;
+        initial .gc = st.g_cnt;
+        initial .gq = st.g_qty;
+        initial .gr = st.g_rev;
+        initial .gp = st.g_prof;
+        initial .gmn = st.g_min;
+        initial .gmx = st.g_max;
+        initial .grps = st.groups;
+        while j < nm;
+        idx = gi(st.m_fidx, j);
+        drow = gi(st.m_drow, j);
+        row_id = base_row + idx;
+        h3 = mix31(row_id + 424242421);
+        h4 = mix31_2(row_id + 777777773);
+        chan = bitAnd(h3, 7);
+        qty = 1 + shr(h3, 3) mod 20;
+        price = 500 + bitAnd(h4, 4095) * 5;
+        cost = price * (10000 - (2500 + shr(h4, 12) mod 3500)) div 10000;
+        net_rev = qty * price * (10000 - gi(dim.disc, drow)) div 10000;
+        prof = net_rev - qty * cost;
+        dim_grp = (gi(dim.reg, drow) * 4 + gi(dim.seg, drow)) * 8 + gi(dim.tier, drow);
+        gkey = dim_grp * 8 + chan;
+        slot = find_ght_slot(gk, gkey);
+        if gi(gk, slot) == -1 {
+            gk' = si(gk, slot, gkey);
+            gc' = si(gc, slot, 1);
+            gq' = si(gq, slot, qty);
+            gr' = si(gr, slot, net_rev);
+            gp' = si(gp, slot, prof);
+            gmn' = si(gmn, slot, net_rev);
+            gmx' = si(gmx, slot, net_rev);
+            grps' = grps + 1;
+        } else {
+            om = gi(gmn, slot);
+            ox = gi(gmx, slot);
+            gk' = gk;
+            gc' = si(gc, slot, gi(gc, slot) + 1);
+            gq' = si(gq, slot, gi(gq, slot) + qty);
+            gr' = si(gr, slot, gi(gr, slot) + net_rev);
+            gp' = si(gp, slot, gi(gp, slot) + prof);
+            gmn' = if net_rev < om { si(gmn, slot, net_rev) } else { gmn };
+            gmx' = if net_rev > ox { si(gmx, slot, net_rev) } else { gmx };
+            grps' = grps;
+        }
+    };
+    PipeState(
+        f_fk: st.f_fk,
+        sel1: st.sel1,
+        sel2: st.sel2,
+        m_fidx: st.m_fidx,
+        m_drow: st.m_drow,
+        g_key: r.gk,
+        g_cnt: r.gc,
+        g_qty: r.gq,
+        g_rev: r.gr,
+        g_prof: r.gp,
+        g_min: r.gmn,
+        g_max: r.gmx,
+        scanned: st.scanned,
+        sel1_tot: st.sel1_tot,
+        bpass: st.bpass,
+        brej: st.brej,
+        matched: st.matched,
+        bfp: st.bfp,
+        psteps: st.psteps,
+        lsaved: st.lsaved,
+        groups: r.grps,
+    )
+}
+
+local run_batches(qid: int, q: QuerySpec, batches: int, dim: DimTable, jb: JoinBuild) -> PipeState {
+    init = PipeState(
+        f_fk: fill_arr(VEC_SIZE, 0),
+        sel1: fill_arr(VEC_SIZE, 0),
+        sel2: fill_arr(VEC_SIZE, 0),
+        m_fidx: fill_arr(VEC_SIZE, 0),
+        m_drow: fill_arr(VEC_SIZE, 0),
+        g_key: fill_arr(GHT_CAP, -1),
+        g_cnt: fill_arr(GHT_CAP, 0),
+        g_qty: fill_arr(GHT_CAP, 0),
+        g_rev: fill_arr(GHT_CAP, 0),
+        g_prof: fill_arr(GHT_CAP, 0),
+        g_min: fill_arr(GHT_CAP, INF_MIN),
+        g_max: fill_arr(GHT_CAP, -INF_MIN),
+    );
+    loop b {
+        initial .st = init;
+        while b < batches;
+        s1 = stage1_scan_date(qid, b, q, st.f_fk, st.sel1);
+        s2 = stage2_bloom_filter(jb, s1.f_fk, s1.sel1, s1.sel1_tot, st.sel2);
+        s3 = stage3_join_probe(jb, s1.f_fk, s2.sel2, s2.bpass, st.m_fidx, st.m_drow);
+        mid = PipeState(
+            f_fk: s1.f_fk,
+            sel1: s1.sel1,
+            sel2: s2.sel2,
+            m_fidx: s3.m_fidx,
+            m_drow: s3.m_drow,
+            g_key: st.g_key,
+            g_cnt: st.g_cnt,
+            g_qty: st.g_qty,
+            g_rev: st.g_rev,
+            g_prof: st.g_prof,
+            g_min: st.g_min,
+            g_max: st.g_max,
+            scanned: st.scanned + VEC_SIZE,
+            sel1_tot: st.sel1_tot + s1.sel1_tot,
+            bpass: st.bpass + s2.bpass,
+            brej: st.brej + s2.brej,
+            matched: st.matched + s3.matched,
+            bfp: st.bfp + s3.bfp,
+            psteps: st.psteps + s3.psteps,
+            lsaved: st.lsaved + (VEC_SIZE - s3.matched),
+            groups: st.groups,
+        );
+        st' = stage45_late_mat_agg(qid, b, dim, mid, s3.matched);
+    }.st
+}
+
+local finalize_groups(q: QuerySpec, jb: JoinBuild, st: PipeState) -> QueryOut {
+    r = loop gk {
+        initial .qual = 0;
+        initial .tqty = 0;
+        initial .trev = 0;
+        initial .tprof = 0;
+        initial .top_k = -1;
+        initial .top_r = -1;
+        initial .h = Hash64();
+        while gk < MAX_GKEYS;
+        slot = find_ght_slot(st.g_key, gk);
+        if gi(st.g_key, slot) == gk {
+            cnt = gi(st.g_cnt, slot);
+            rev = gi(st.g_rev, slot);
+            if cnt >= q.having_cnt && rev >= q.having_rev {
+                qty = gi(st.g_qty, slot);
+                prof = gi(st.g_prof, slot);
+                better = rev > top_r || rev == top_r && gk < top_k;
+                h1 = fnv64_i64(fnv64_i64(fnv64_i64(h, gk), cnt), qty);
+                h2 = fnv64_i64(fnv64_i64(h1, rev), prof);
+                h3 = fnv64_i64(fnv64_i64(h2, gi(st.g_min, slot)), gi(st.g_max, slot));
+                qual' = qual + 1;
+                tqty' = tqty + qty;
+                trev' = trev + rev;
+                tprof' = tprof + prof;
+                top_k' = if better { gk } else { top_k };
+                top_r' = if better { rev } else { top_r };
+                h' = h3;
+            } else {
+                (qual', tqty', trev', tprof', top_k', top_r', h') = (
+                    qual,
+                    tqty,
+                    trev,
+                    tprof,
+                    top_k,
+                    top_r,
+                    h,
+                );
+            }
+        } else {
+            (qual', tqty', trev', tprof', top_k', top_r', h') = (qual, tqty, trev, tprof, top_k, top_r, h);
+        }
+    };
+    QueryOut(
+        built: jb.built,
+        bprobes: jb.bprobes,
+        scanned: st.scanned,
+        sel1: st.sel1_tot,
+        bpass: st.bpass,
+        brej: st.brej,
+        matched: st.matched,
+        bfp: st.bfp,
+        psteps: st.psteps,
+        lsaved: st.lsaved,
+        groups: st.groups,
+        qual: r.qual,
+        tot_qty: r.tqty,
+        tot_rev: r.trev,
+        tot_prof: r.tprof,
+        top_key: r.top_k,
+        top_rev: r.top_r,
+        digest: r.h,
+    )
+}
+
+local query_spec(qi: int) -> QuerySpec = if qi == 0 {
+    QuerySpec(
+        day_lo: 30,
+        day_hi: 180,
+        reg_mask: 21,
+        seg_mask: 5,
+        tier_mask: 119,
+        active_req: 1,
+        having_cnt: 20,
+        having_rev: 500000,
+    )
+} else if qi == 1 {
+    QuerySpec(
+        day_lo: 90,
+        day_hi: 270,
+        reg_mask: 51,
+        seg_mask: 10,
+        tier_mask: 255,
+        active_req: 1,
+        having_cnt: 15,
+        having_rev: 400000,
+    )
+} else {
+    QuerySpec(
+        day_lo: 15,
+        day_hi: 314,
+        reg_mask: 170,
+        seg_mask: 15,
+        tier_mask: 255,
+        active_req: 0,
+        having_cnt: 10,
+        having_rev: 250000,
+    )
+};
+
+local format_qline(
+    qi: int,
+    r: QueryOut,
+) -> Utf8String = "q${qi} built=${r.built} bprobes=${r.bprobes} scanned=${r.scanned} sel1=${r.sel1}"
+    ++ " bpass=${r.bpass} brej=${r.brej} match=${r.matched} bfp=${r.bfp}"
+    ++ " psteps=${r.psteps} lsaved=${r.lsaved} groups=${r.groups} qual=${r.qual}"
+    ++ " top_key=${r.top_key} top_rev=${r.top_rev} fnv64=${fnv64_hex(r.digest)}\n";
+
+/// Entry point for `db_vectorized_hash_join_bloom` (`argv[1]` = scale, default 1).
+main(m: MainArgs) -> int {
+    arg1 = m.args[1] else #outOfBounds -> @sentinel "";
+    scale = if m.args.len > 1 { parse_pos_int(arg1, 1) } else { 1 };
+    batches = BATCHES_PER_SCALE * scale;
+    fact_rows = batches * VEC_SIZE;
+    dim = init_dim_table();
+    hdr = "db_vectorized_hash_join_bloom scale=${scale} dim_rows=${DIM_ROWS}"
+        ++ " batches=${batches} fact_rows=${fact_rows} vec=${VEC_SIZE}\n";
+    r = loop qi {
+        initial .out = hdr;
+        initial .acc = fill_arr(15, 0);
+        initial .grand = Hash64();
+        while qi < 3;
+        q = query_spec(qi);
+        jb = build_join_ht_and_bloom(q, dim);
+        st = run_batches(qi, q, batches, dim, jb);
+        qo = finalize_groups(q, jb, st);
+        out' = out ++ format_qline(qi, qo);
+        acc' = [
+            gi(acc, 0) + qo.built,
+            gi(acc, 1) + qo.bprobes,
+            gi(acc, 2) + qo.scanned,
+            gi(acc, 3) + qo.sel1,
+            gi(acc, 4) + qo.bpass,
+            gi(acc, 5) + qo.brej,
+            gi(acc, 6) + qo.matched,
+            gi(acc, 7) + qo.bfp,
+            gi(acc, 8) + qo.psteps,
+            gi(acc, 9) + qo.lsaved,
+            gi(acc, 10) + qo.groups,
+            gi(acc, 11) + qo.qual,
+            gi(acc, 12) + qo.tot_qty,
+            gi(acc, 13) + qo.tot_rev,
+            gi(acc, 14) + qo.tot_prof,
+        ];
+        g1 = fnv64_i64(fnv64_i64(grand, qo.digest.hi), qo.digest.lo);
+        grand' = fnv64_i64(fnv64_i64(fnv64_i64(g1, qo.matched), qo.bfp), qo.psteps);
+    };
+    a = r.acc;
+    tot = "total built=${gi(a, 0)} bprobes=${gi(a, 1)} scanned=${gi(a, 2)} sel1=${gi(a, 3)}"
+        ++ " bpass=${gi(a, 4)} brej=${gi(a, 5)} match=${gi(a, 6)} bfp=${gi(a, 7)}"
+        ++ " psteps=${gi(a, 8)} lsaved=${gi(a, 9)} groups=${gi(a, 10)} qual=${gi(a, 11)}"
+        ++ " qty=${gi(a, 12)} rev=${gi(a, 13)} prof=${gi(a, 14)} fnv64=${fnv64_hex(r.grand)}\n";
+    m.stdout <- r.out ++ tot;
+    0
+}
