@@ -1,0 +1,444 @@
+//! Pure-Zed (`PortCaps = []`) RFC 6455 WebSocket frame encoder/decoder: canonical 7/16/64-bit payload
+//! lengths, 4-byte XOR masking, strict control-frame rules, RFC 3629 UTF-8 & close-code validation, and
+//! fragmentation reassembly (`zed/lib/net/websocket_rfc6455.zed`).
+
+PortCaps = [];
+
+import net.websocket_rfc6455_helpers.{
+    WS6455_K,
+    ws6455_byte_at,
+    ws6455_decode_ext_len,
+    ws6455_encode_header_bytes,
+    ws6455_read_u16_be,
+    ws6455_utf8_check,
+    ws6455_valid_octets,
+    ws6455_valid_octets_range,
+};
+
+/// RFC 6455 §5.2 WebSocket frame opcodes.
+WS6455_OP = { #continuation -> 0, #text -> 1, #binary -> 2, #close -> 8, #ping -> 9, #pong -> 10 };
+
+/// RFC 6455 §7.4.1 WebSocket close status codes.
+WS6455_CLOSE = {
+    #normal -> 1000,
+    #goingAway -> 1001,
+    #protocolError -> 1002,
+    #unsupportedData -> 1003,
+    #noStatus -> 1005,
+    #abnormal -> 1006,
+    #invalidPayload -> 1007,
+    #policyViolation -> 1008,
+    #messageTooBig -> 1009,
+    #mandatoryExt -> 1010,
+    #internalError -> 1011,
+    #tlsHandshake -> 1015,
+};
+
+/// Fail-closed error atoms for RFC 6455 framing, close payloads, and fragmentation.
+type Ws6455Err = #invalidInput
+    | #unexpectedEof
+    | #outOfBounds
+    | #overflow
+    | #invalidOpcode
+    | #reservedBits
+    | #fragmentedControl
+    | #controlTooLarge
+    | #maskViolation
+    | #nonCanonicalLength
+    | #payloadTooLarge
+    | #invalidCloseCode
+    | #invalidClosePayload
+    | #invalidUtf8
+    | #fragmentationError;
+
+/// Step kind produced by [ws6455_reassembler_feed].
+type Ws6455StepKind = #none | #message | #control;
+
+/// Parsed or outbound RFC 6455 WebSocket frame.
+struct Ws6455Frame {
+    fin: bool = true,
+    rsv: int = 0,
+    opcode: int = 1,
+    masked: bool = false,
+    mask_key: [int] = [],
+    payload: [int] = [],
+}
+
+/// Decoded RFC 6455 frame header metadata prior to payload extraction.
+struct Ws6455Header {
+    fin: bool = true,
+    rsv: int = 0,
+    opcode: int = 1,
+    masked: bool = false,
+    mask_key: [int] = [],
+    payload_offset: int = 0,
+    payload_len: int = 0,
+    next_offset: int = 0,
+}
+
+/// Decoded WebSocket frame paired with the next unread byte offset.
+struct Ws6455Decoded { frame: Ws6455Frame = Ws6455Frame(), next_offset: int = 0 }
+
+/// Decoding policy enforcing RFC 6455 §5.1 masking, extension RSV bits, and payload cap.
+struct Ws6455Policy {
+    require_mask: bool = false,
+    forbid_mask: bool = false,
+    allowed_rsv: int = 0,
+    max_payload: int = 1048576,
+}
+
+/// Decoded RFC 6455 §5.5.1 Close frame payload (`has_code`, 16-bit [code], UTF-8 [reason]).
+struct Ws6455Close { has_code: bool = false, code: int = 1005, reason: [int] = [] }
+
+/// Reassembled RFC 6455 data message (`opcode` is Text or Binary).
+struct Ws6455Message { opcode: int = 1, payload: [int] = [] }
+
+/// Stateful RFC 6455 §5.4 fragmentation reassembler supporting interleaved control frames.
+struct Ws6455FragmentState {
+    in_progress: bool = false,
+    opcode: int = 0,
+    payload: [int] = [],
+    max_message: int = 1048576,
+    validate_utf8: bool = true,
+}
+
+/// Output of feeding one frame into [ws6455_reassembler_feed].
+struct Ws6455Step {
+    state: Ws6455FragmentState = Ws6455FragmentState(),
+    kind: Ws6455StepKind = #none,
+    message: Ws6455Message = Ws6455Message(),
+    control: Ws6455Frame = Ws6455Frame(),
+}
+
+/// Returns `true` iff [policy] has consistent masking, RSV bitmask, and payload cap settings.
+local valid_policy(policy: Ws6455Policy) -> bool = !(policy.require_mask && policy.forbid_mask)
+    && policy.allowed_rsv >= 0
+    && policy.allowed_rsv <= WS6455_K[#rsvMax]
+    && policy.max_payload >= 0;
+
+/// Returns a server-side [Ws6455Policy] requiring masked client frames (RFC 6455 §5.1).
+ws6455_policy_server(max_payload: int) -> Ws6455Policy = Ws6455Policy(
+    require_mask: true,
+    forbid_mask: false,
+    allowed_rsv: 0,
+    max_payload:,
+);
+
+/// Returns a client-side [Ws6455Policy] forbidding masked server frames (RFC 6455 §5.1).
+ws6455_policy_client(max_payload: int) -> Ws6455Policy = Ws6455Policy(
+    require_mask: false,
+    forbid_mask: true,
+    allowed_rsv: 0,
+    max_payload:,
+);
+
+/// Returns `true` iff [opcode] is a valid RFC 6455 control opcode (`8..=10`).
+ws6455_is_control_opcode(opcode: int) -> bool = opcode >= WS6455_OP[#close] && opcode <= WS6455_OP[#pong];
+
+/// Returns `true` iff [opcode] is a non-continuation data opcode (`1` or `2`).
+ws6455_is_data_opcode(opcode: int) -> bool = opcode == WS6455_OP[#text] || opcode == WS6455_OP[#binary];
+
+/// Returns `true` iff [opcode] is a defined RFC 6455 §5.2 opcode (`0..=2` or `8..=10`).
+ws6455_is_valid_opcode(opcode: int) -> bool = opcode == WS6455_OP[#continuation]
+    || ws6455_is_data_opcode(opcode)
+    || ws6455_is_control_opcode(opcode);
+
+/// Returns `true` iff [code] is a valid RFC 6455 §7.4.1/§7.4.2 wire close status code.
+ws6455_is_valid_wire_close_code(code: int) -> bool = code >= 1000 && code <= 1003
+    || code >= 1007 && code <= 1011
+    || code >= 3000 && code <= 4999;
+
+/// Validates that [bytes] is well-formed RFC 3629 UTF-8 (rejects overlongs, surrogates, > U+10FFFF).
+ws6455_is_valid_utf8(bytes: [int]) -> bool = ws6455_utf8_check(bytes);
+
+/// Applies RFC 6455 §5.3 4-byte XOR masking/unmasking to [data] using [mask_key].
+ws6455_xor_mask(data: [int], mask_key: [int]) -> [int] | Ws6455Err {
+    if mask_key.len() != WS6455_K[#maskLen] || !ws6455_valid_octets(mask_key) || !ws6455_valid_octets(data) {
+        #invalidInput
+    } else {
+        for i in 0..<data.len() { bitXor(ws6455_byte_at(data, i), ws6455_byte_at(mask_key, bitAnd(i, 3))) }
+    }
+}
+
+/// Computes the canonical wire header byte length for a frame with [payload_len] and [masked].
+ws6455_header_size(payload_len: int, masked: bool) -> int | Ws6455Err {
+    if payload_len < 0 { #invalidInput } else {
+        base = if payload_len <= WS6455_K[#ctrlMax] { 2 } else if payload_len <= WS6455_K[#u16Max] {
+            WS6455_K[#hdr16]
+        } else { WS6455_K[#hdr64] };
+        base + if masked { WS6455_K[#maskLen] } else { 0 }
+    }
+}
+
+/// Decodes an RFC 6455 §5.5.1 Close frame [payload] into status code and UTF-8 reason bytes.
+ws6455_decode_close_payload(payload: [int]) -> Ws6455Close | Ws6455Err {
+    n = payload.len();
+    if !ws6455_valid_octets(payload) { #invalidInput } else if n == 0 {
+        Ws6455Close(has_code: false, code: WS6455_CLOSE[#noStatus], reason: [])
+    } else if n > WS6455_K[#ctrlMax] { #controlTooLarge } else if n == 1 { #invalidClosePayload } else {
+        code = ws6455_read_u16_be(payload, 0);
+        reason = payload.slice(2, n);
+        if !ws6455_is_valid_wire_close_code(code) { #invalidCloseCode } else if !ws6455_utf8_check(reason) {
+            #invalidUtf8
+        } else { Ws6455Close(has_code: true, code:, reason:) }
+    }
+}
+
+/// Encodes a validated RFC 6455 §5.5.1 Close frame payload from [code] and UTF-8 [reason].
+ws6455_encode_close_payload(code: int, reason: [int]) -> [int] | Ws6455Err {
+    if !ws6455_is_valid_wire_close_code(code) { #invalidCloseCode } else if !ws6455_valid_octets(reason) {
+        #invalidInput
+    } else if reason.len() > WS6455_K[#ctrlMax] - 2 { #controlTooLarge } else if !ws6455_utf8_check(reason) {
+        #invalidUtf8
+    } else { [bitAnd(shr(code, 8), 0xFF), bitAnd(code, 0xFF)].concat(reason) }
+}
+
+/// Maps a Close payload validation result to an integer error tag (`0` means valid).
+local close_err_tag(pl: [int]) -> int = match ws6455_decode_close_payload(pl) {
+    #invalidInput -> 1,
+    #controlTooLarge -> 2,
+    #invalidClosePayload -> 3,
+    #invalidCloseCode -> 4,
+    #invalidUtf8 -> 5,
+    _ -> 0,
+};
+
+/// Converts a non-zero [close_err_tag] back to its exact [Ws6455Err] atom.
+local close_tag_to_err(tag: int) -> Ws6455Err = if tag == 1 { #invalidInput } else if tag == 2 {
+    #controlTooLarge
+} else if tag == 3 { #invalidClosePayload } else if tag == 4 { #invalidCloseCode } else { #invalidUtf8 };
+
+/// Encodes one RFC 6455 WebSocket [frame] into canonical wire bytes, permitting [allowed_rsv] bits.
+ws6455_encode_frame(frame: Ws6455Frame, allowed_rsv: int) -> [int] | Ws6455Err {
+    plen = frame.payload.len();
+    if allowed_rsv < 0 || allowed_rsv > WS6455_K[#rsvMax] || frame.rsv < 0 || frame.rsv > WS6455_K[#rsvMax] {
+        #invalidInput
+    } else if bitAnd(frame.rsv, bitXor(WS6455_K[#rsvMax], allowed_rsv)) != 0 {
+        #reservedBits
+    } else if !ws6455_is_valid_opcode(frame.opcode) { #invalidOpcode } else if ws6455_is_control_opcode(
+        frame.opcode,
+    )
+        && !frame.fin { #fragmentedControl } else if ws6455_is_control_opcode(frame.opcode)
+        && plen > WS6455_K[#ctrlMax] { #controlTooLarge } else if frame.masked
+        && frame.mask_key.len() != WS6455_K[#maskLen]
+        || !frame.masked && frame.mask_key.len() != 0
+        || !ws6455_valid_octets(frame.payload)
+        || frame.masked && !ws6455_valid_octets(frame.mask_key) { #invalidInput } else {
+        ct = if frame.opcode == WS6455_OP[#close] { close_err_tag(frame.payload) } else { 0 };
+        if ct != 0 { close_tag_to_err(ct) } else {
+            hdr = ws6455_encode_header_bytes(frame.fin, frame.rsv, frame.opcode, frame.masked, plen);
+            if !frame.masked { hdr.concat(frame.payload) } else {
+                masked_pl = for i in 0..<plen {
+                    bitXor(ws6455_byte_at(frame.payload, i), ws6455_byte_at(frame.mask_key, bitAnd(i, 3)))
+                };
+                hdr.concat(frame.mask_key).concat(masked_pl)
+            }
+        }
+    }
+}
+
+/// Encodes a validated RFC 6455 Close control frame with [code], UTF-8 [reason], and optional masking.
+ws6455_encode_close_frame(code: int, reason: [int], masked: bool, mask_key: [int]) -> [int] | Ws6455Err {
+    pl = ws6455_encode_close_payload(code, reason);
+    if pl is [int] {
+        ws6455_encode_frame(
+            Ws6455Frame(fin: true, rsv: 0, opcode: WS6455_OP[#close], masked:, mask_key:, payload: pl),
+            0,
+        )
+    } else { pl }
+}
+
+/// Parses and validates an RFC 6455 frame header at [offset] in [wire] under [policy] without copying
+/// payload.
+ws6455_inspect_header(wire: [int], offset: int, policy: Ws6455Policy) -> Ws6455Header | Ws6455Err {
+    if !valid_policy(policy) { #invalidInput } else if offset < 0 || offset > wire.len() {
+        #outOfBounds
+    } else if offset + 2 > wire.len() { #unexpectedEof } else if !ws6455_valid_octets_range(
+        wire,
+        offset,
+        offset + 2,
+    ) { #invalidInput } else {
+        (b0, b1) = (wire[offset], wire[offset + 1]);
+        fin = bitAnd(b0, WS6455_K[#hiBit]) != 0;
+        rsv = shr(bitAnd(b0, WS6455_K[#rsvMask]), 4);
+        op = bitAnd(b0, WS6455_K[#opMask]);
+        masked = bitAnd(b1, WS6455_K[#hiBit]) != 0;
+        len7 = bitAnd(b1, WS6455_K[#len7Mask]);
+        if bitAnd(rsv, bitXor(WS6455_K[#rsvMax], policy.allowed_rsv)) != 0 {
+            #reservedBits
+        } else if !ws6455_is_valid_opcode(op) { #invalidOpcode } else if policy.require_mask && !masked
+            || policy.forbid_mask && masked { #maskViolation } else if ws6455_is_control_opcode(op) && !fin {
+            #fragmentedControl
+        } else if ws6455_is_control_opcode(op) && len7 > WS6455_K[#ctrlMax] { #controlTooLarge } else {
+            (plen, m_off, st) = ws6455_decode_ext_len(wire, offset, len7);
+            if st == 1 { #unexpectedEof } else if st == 2 { #invalidInput } else if st == 3 {
+                #nonCanonicalLength
+            } else if st == 4 { #overflow } else if plen > policy.max_payload { #payloadTooLarge } else {
+                p_off = m_off + if masked { WS6455_K[#maskLen] } else { 0 };
+                if p_off > wire.len() { #unexpectedEof } else if plen > WS6455_K[#safeLenMax] - p_off {
+                    #overflow
+                } else if masked && !ws6455_valid_octets_range(wire, m_off, p_off) { #invalidInput } else {
+                    mk = if masked { wire.slice(m_off, p_off) } else { [] };
+                    Ws6455Header(
+                        fin:,
+                        rsv:,
+                        opcode: op,
+                        masked:,
+                        mask_key: mk,
+                        payload_offset: p_off,
+                        payload_len: plen,
+                        next_offset: p_off + plen,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Decodes one RFC 6455 frame from [wire] at [offset], enforcing [policy] and Close payload rules.
+ws6455_decode_frame(wire: [int], offset: int, policy: Ws6455Policy) -> Ws6455Decoded | Ws6455Err {
+    hdr = ws6455_inspect_header(wire, offset, policy);
+    if hdr is Ws6455Header {
+        if hdr.payload_len > wire.len() - hdr.payload_offset {
+            #unexpectedEof
+        } else if !ws6455_valid_octets_range(wire, hdr.payload_offset, hdr.next_offset) {
+            #invalidInput
+        } else {
+            raw = wire.slice(hdr.payload_offset, hdr.next_offset);
+            pl = if hdr.masked {
+                for i in 0..<hdr.payload_len {
+                    bitXor(ws6455_byte_at(raw, i), ws6455_byte_at(hdr.mask_key, bitAnd(i, 3)))
+                }
+            } else { raw };
+            ct = if hdr.opcode == WS6455_OP[#close] { close_err_tag(pl) } else { 0 };
+            if ct != 0 { close_tag_to_err(ct) } else {
+                Ws6455Decoded(
+                    frame: Ws6455Frame(
+                        fin: hdr.fin,
+                        rsv: hdr.rsv,
+                        opcode: hdr.opcode,
+                        masked: hdr.masked,
+                        mask_key: hdr.mask_key,
+                        payload: pl,
+                    ),
+                    next_offset: hdr.next_offset,
+                )
+            }
+        }
+    } else { hdr }
+}
+
+/// Decodes a contiguous sequence of RFC 6455 frames from [wire] under [policy].
+ws6455_decode_all(wire: [int], policy: Ws6455Policy) -> [Ws6455Frame] | Ws6455Err {
+    if !valid_policy(policy) { #invalidInput } else {
+        n = wire.len();
+        res = loop {
+            initial off = 0;
+            initial .out: [Ws6455Frame] = [];
+            initial .err: Ws6455Err | #ok = #ok;
+            while off < n && err == #ok;
+            d = ws6455_decode_frame(wire, off, policy);
+            (out', off', err') = if d is Ws6455Decoded { (out.push(d.frame), d.next_offset, #ok) } else {
+                (out, n, d)
+            };
+        };
+        if res.err is Ws6455Err { res.err } else { res.out }
+    }
+}
+
+/// Splits a data message ([opcode] Text or Binary) into RFC 6455 §5.4 fragments of at most [chunk_size].
+ws6455_fragment_message(opcode: int, payload: [int], chunk_size: int) -> [Ws6455Frame] | Ws6455Err {
+    if !ws6455_is_data_opcode(opcode) { #invalidOpcode } else if chunk_size < 1
+        || !ws6455_valid_octets(payload) { #invalidInput } else if payload.len() == 0 {
+        [Ws6455Frame(fin: true, rsv: 0, opcode:, payload: [])]
+    } else {
+        n = payload.len();
+        loop {
+            initial off = 0;
+            initial .frames: [Ws6455Frame] = [];
+            while off < n;
+            end = if off + chunk_size < n { off + chunk_size } else { n };
+            op = if off == 0 { opcode } else { WS6455_OP[#continuation] };
+            frames' = frames.push(
+                Ws6455Frame(fin: end == n, rsv: 0, opcode: op, payload: payload.slice(off, end)),
+            );
+            off' = end;
+        }.frames
+    }
+}
+
+/// Creates a fresh RFC 6455 §5.4 fragmentation reassembler bounded by [max_message].
+ws6455_reassembler_new(max_message: int, validate_utf8: bool) -> Ws6455FragmentState | Ws6455Err {
+    if max_message < 0 { #invalidInput } else {
+        Ws6455FragmentState(in_progress: false, opcode: 0, payload: [], max_message:, validate_utf8:)
+    }
+}
+
+/// Feeds one decoded [frame] into [state], enforcing RFC 6455 §5.4 fragmentation and §5.5 control rules.
+ws6455_reassembler_feed(state: Ws6455FragmentState, frame: Ws6455Frame) -> Ws6455Step | Ws6455Err {
+    if state.max_message < 0 || !ws6455_valid_octets(frame.payload) {
+        #invalidInput
+    } else if !ws6455_is_valid_opcode(frame.opcode) { #invalidOpcode } else if ws6455_is_control_opcode(
+        frame.opcode,
+    ) {
+        if !frame.fin { #fragmentedControl } else if frame.payload.len() > WS6455_K[#ctrlMax] {
+            #controlTooLarge
+        } else {
+            ct = if frame.opcode == WS6455_OP[#close] { close_err_tag(frame.payload) } else { 0 };
+            if ct != 0 { close_tag_to_err(ct) } else { Ws6455Step(state:, kind: #control, control: frame) }
+        }
+    } else if frame.opcode == WS6455_OP[#continuation] {
+        if !state.in_progress { #fragmentationError } else if frame.payload.len()
+            > state.max_message - state.payload.len() { #payloadTooLarge } else {
+            combined = state.payload.concat(frame.payload);
+            if frame.fin {
+                if state.opcode == WS6455_OP[#text] && state.validate_utf8 && !ws6455_utf8_check(combined) {
+                    #invalidUtf8
+                } else {
+                    idle = Ws6455FragmentState(
+                        in_progress: false,
+                        opcode: 0,
+                        payload: [],
+                        max_message: state.max_message,
+                        validate_utf8: state.validate_utf8,
+                    );
+                    Ws6455Step(
+                        state: idle,
+                        kind: #message,
+                        message: Ws6455Message(opcode: state.opcode, payload: combined),
+                    )
+                }
+            } else {
+                next_st = Ws6455FragmentState(
+                    in_progress: true,
+                    opcode: state.opcode,
+                    payload: combined,
+                    max_message: state.max_message,
+                    validate_utf8: state.validate_utf8,
+                );
+                Ws6455Step(state: next_st, kind: #none)
+            }
+        }
+    } else if state.in_progress { #fragmentationError } else if frame.payload.len() > state.max_message {
+        #payloadTooLarge
+    } else if frame.fin {
+        if frame.opcode == WS6455_OP[#text] && state.validate_utf8 && !ws6455_utf8_check(frame.payload) {
+            #invalidUtf8
+        } else {
+            Ws6455Step(
+                state:,
+                kind: #message,
+                message: Ws6455Message(opcode: frame.opcode, payload: frame.payload),
+            )
+        }
+    } else {
+        next_st = Ws6455FragmentState(
+            in_progress: true,
+            opcode: frame.opcode,
+            payload: frame.payload,
+            max_message: state.max_message,
+            validate_utf8: state.validate_utf8,
+        );
+        Ws6455Step(state: next_st, kind: #none)
+    }
+}
