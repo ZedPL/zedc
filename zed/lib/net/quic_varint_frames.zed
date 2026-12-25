@@ -1,0 +1,484 @@
+//! Pure-Zed (`PortCaps = []`) RFC 9000 QUIC variable-length integer (1/2/4/8-byte) and transport frame
+//! encoder/decoder (`zed/lib/net/quic_varint_frames.zed`).
+//!
+//! Implements RFC 9000 §16 variable-length integers ([quic_varint_len], [encode_varint],
+//! [encode_varint_width], [decode_varint], [decode_varint_canonical]) and RFC 9000 §19 transport frames:
+//! `ACK` / `ACK_ECN` (`0x02`/`0x03`), `CRYPTO` (`0x06`), `STREAM` (`0x08..=0x0F` with `OFF`/`LEN`/`FIN`
+//! flags), and `MAX_DATA` (`0x10`), plus ACK interval expansion ([ack_frame_ranges]) and multi-frame packet
+//! payload codecs ([encode_frames], [decode_frames]).
+
+PortCaps = [];
+
+/// Maximum value representable in a 1-byte (6-bit) RFC 9000 varint (`2^6 - 1`).
+QUIC_VARINT_MAX_1 = 63;
+
+/// Maximum value representable in a 2-byte (14-bit) RFC 9000 varint (`2^14 - 1`).
+QUIC_VARINT_MAX_2 = 16_383;
+
+/// Maximum value representable in a 4-byte (30-bit) RFC 9000 varint (`2^30 - 1`).
+QUIC_VARINT_MAX_4 = 1_073_741_823;
+
+/// Maximum value representable in an 8-byte (62-bit) RFC 9000 varint (`2^62 - 1`).
+QUIC_VARINT_MAX = 4_611_686_018_427_387_903;
+
+/// RFC 9000 §19 transport frame type identifiers supported by this module.
+QUIC_FRAME_TYPE = {
+    #ack -> 0x02,
+    #ackEcn -> 0x03,
+    #crypto -> 0x06,
+    #streamBase -> 0x08,
+    #streamMax -> 0x0F,
+    #maxData -> 0x10,
+};
+
+/// RFC 9000 §19.8 `STREAM` frame type flag bitmasks (`FIN`, `LEN`, `OFF`).
+QUIC_STREAM_FLAG = { #fin -> 0x01, #len -> 0x02, #off -> 0x04 };
+
+/// Fail-closed error atoms returned by QUIC varint and transport frame codecs.
+type QuicCodecErr = #truncated
+    | #invalidOffset
+    | #varintOverflow
+    | #invalidWidth
+    | #nonCanonicalVarint
+    | #unknownFrameType
+    | #invalidAckRange
+    | #invalidFrame
+    | #trailingBytes;
+
+/// Decoded RFC 9000 variable-length integer with wire [width], [next_off], and [is_canonical] flag.
+struct DecodedVarint { value: int = 0, width: int = 1, next_off: int = 0, is_canonical: bool = true }
+
+/// Additional RFC 9000 §19.3 ACK range pair (`Gap`, `ACK Range Length`).
+struct AckRange { gap: int = 0, range_len: int = 0 }
+
+/// Inclusive acknowledged packet-number interval `[low, high]` expanded from an [AckFrame].
+struct AckPacketRange { low: int = 0, high: int = 0 }
+
+/// RFC 9000 §19.3.2 Explicit Congestion Notification counters carried by `ACK_ECN` (`0x03`) frames.
+struct AckEcnCounts { ect0: int = 0, ect1: int = 0, ecn_ce: int = 0 }
+
+/// RFC 9000 §19.3 `ACK` (`0x02`) or `ACK_ECN` (`0x03`) transport frame.
+struct AckFrame {
+    largest_ack: int = 0,
+    ack_delay: int = 0,
+    first_ack_range: int = 0,
+    ranges: [AckRange] = [],
+    has_ecn: bool = false,
+    ecn: AckEcnCounts = AckEcnCounts(),
+}
+
+/// RFC 9000 §19.6 `CRYPTO` (`0x06`) transport frame carrying cryptographic handshake bytes at [offset].
+struct CryptoFrame { offset: int = 0, data: Bytes = Bytes() }
+
+/// RFC 9000 §19.8 `STREAM` (`0x08..=0x0F`) transport frame with explicit `OFF`, `LEN`, and `FIN` flags.
+struct StreamFrame {
+    stream_id: int = 0,
+    offset: int = 0,
+    has_off: bool = false,
+    has_len: bool = true,
+    fin: bool = false,
+    data: Bytes = Bytes(),
+}
+
+/// RFC 9000 §19.9 `MAX_DATA` (`0x10`) connection-level flow-control frame.
+struct MaxDataFrame { max_data: int = 0 }
+
+/// Supported RFC 9000 QUIC transport frame variants.
+type QuicFrame = #ack(AckFrame) | #crypto(CryptoFrame) | #stream(StreamFrame) | #maxData(MaxDataFrame);
+
+/// Decoded [QuicFrame] paired with the next unread wire offset [next_off].
+struct DecodedFrame { frame: QuicFrame = #maxData(MaxDataFrame()), next_off: int = 0 }
+
+local B = { #u8 -> 0xFF, #v6 -> 0x3F, #p2 -> 0x40, #p4 -> 0x80, #p8 -> 0xC0, #s8 -> 8 };
+
+local join_bytes(chunks: [Bytes]) -> Bytes = if chunks.len == 0 { Bytes() } else {
+    fin = loop _s {
+        initial .cur = chunks;
+        while cur.len > 1;
+        cur' = loop i {
+            initial .nxt: [Bytes] = [];
+            while i * 2 < cur.len;
+            j = i * 2;
+            nxt*.push(if j + 1 < cur.len { cur[j] ++ cur[j + 1] } else { cur[j] });
+        }.nxt;
+    }.cur;
+    if fin.len > 0 { fin[0] } else { Bytes() }
+};
+
+local bytes_of(xs: [int]) -> Bytes = if xs.len == 0 { Bytes() } else {
+    join_bytes(for i in 0..<xs.len { Bytes(bitAnd(xs[i], B[#u8])) })
+};
+
+local is_valid_vi(val: int) -> bool = val >= 0 && val <= QUIC_VARINT_MAX;
+
+local vi_width(val: int) -> int = if val <= QUIC_VARINT_MAX_1 { 1 } else if val <= QUIC_VARINT_MAX_2 {
+    2
+} else if val <= QUIC_VARINT_MAX_4 { 4 } else { 8 };
+
+local enc_vi_w(val: int, w: int) -> Bytes {
+    pfx = if w == 1 { 0 } else if w == 2 { B[#p2] } else if w == 4 { B[#p4] } else { B[#p8] };
+    xs = for i in 0..<w {
+        b = bitAnd(shr(val, (w - 1 - i) * B[#s8]), B[#u8]);
+        if i == 0 { bitOr(pfx, bitAnd(b, B[#v6])) } else { b }
+    };
+    bytes_of(xs)
+}
+
+local enc_vi(val: int) -> Bytes = enc_vi_w(val, vi_width(val));
+
+local read_be(buf: Bytes, off: int, count: int) -> int = loop i {
+    initial .acc = 0;
+    while i < count;
+    acc' = shl(acc, B[#s8]) + buf[off + i];
+}.acc;
+
+local dec_vi_raw(buf: Bytes, off: int) -> (int, int, int, int) {
+    if off < 0 || off > buf.len { (2, 0, 0, off) } else if off == buf.len { (1, 0, 0, off) } else {
+        b0 = buf[off];
+        v0 = bitAnd(b0, B[#v6]);
+        w = if b0 < B[#p2] { 1 } else if b0 < B[#p4] { 2 } else if b0 < B[#p8] { 4 } else { 8 };
+        if buf.len - off < w { (1, 0, 0, off) } else {
+            val = if w == 1 { v0 } else { shl(v0, (w - 1) * B[#s8]) + read_be(buf, off + 1, w - 1) };
+            (0, val, w, off + w)
+        }
+    }
+}
+
+local dec_vi_step(buf: Bytes, off: int, prev_ec: int) -> (int, int, int) {
+    if prev_ec != 0 { (prev_ec, 0, off) } else {
+        (ec, val, _w, nxt) = dec_vi_raw(buf, off);
+        (ec, val, nxt)
+    }
+}
+
+/// Returns the minimum RFC 9000 §16 wire width (`1`, `2`, `4`, or `8` bytes) required for [val].
+quic_varint_len(val: int) -> int | QuicCodecErr = if !is_valid_vi(val) { #varintOverflow } else {
+    vi_width(val)
+};
+
+/// Encodes [val] (`0..=2^62 - 1`) in canonical minimal-width RFC 9000 §16 varint format.
+encode_varint(val: int) -> Bytes | QuicCodecErr = if !is_valid_vi(val) { #varintOverflow } else {
+    enc_vi(val)
+};
+
+/// Encodes [val] using an explicit RFC 9000 §16 wire [width] (`1`, `2`, `4`, or `8` bytes).
+encode_varint_width(val: int, width: int) -> Bytes | QuicCodecErr {
+    if width != 1 && width != 2 && width != 4 && width != 8 { #invalidWidth } else if val < 0 {
+        #varintOverflow
+    } else {
+        cap = if width == 1 { QUIC_VARINT_MAX_1 } else if width == 2 { QUIC_VARINT_MAX_2 } else if width
+            == 4 { QUIC_VARINT_MAX_4 } else { QUIC_VARINT_MAX };
+        if val > cap { #varintOverflow } else { enc_vi_w(val, width) }
+    }
+}
+
+/// Decodes one RFC 9000 §16 variable-length integer at byte offset [off] in [buf].
+decode_varint(buf: Bytes, off: int) -> DecodedVarint | QuicCodecErr {
+    (ec, val, w, nxt) = dec_vi_raw(buf, off);
+    if ec == 2 { #invalidOffset } else if ec == 1 { #truncated } else {
+        DecodedVarint(value: val, width: w, next_off: nxt, is_canonical: w == vi_width(val))
+    }
+}
+
+/// Decodes a varint at [off] in [buf], failing closed with `#nonCanonicalVarint` if overlong.
+decode_varint_canonical(buf: Bytes, off: int) -> DecodedVarint | QuicCodecErr = match decode_varint(
+    buf,
+    off,
+) {
+    (err is QuicCodecErr) -> err,
+    d -> if d.is_canonical { d } else { #nonCanonicalVarint },
+};
+
+/// Convenience constructor for a `STREAM` frame with `has_len = true` and `has_off = offset > 0`.
+stream_frame(stream_id: int, offset: int, data: Bytes, fin: bool) -> StreamFrame = StreamFrame(
+    stream_id:,
+    offset:,
+    has_off: offset > 0,
+    has_len: true,
+    fin:,
+    data:,
+);
+
+/// Expands an [AckFrame] into descending inclusive `[low, high]` packet-number intervals, enforcing RFC 9000
+/// §19.3.1 non-negative packet-number bounds.
+ack_frame_ranges(ack: AckFrame) -> [AckPacketRange] | QuicCodecErr {
+    if !is_valid_vi(ack.largest_ack) || !is_valid_vi(ack.ack_delay) || !is_valid_vi(ack.first_ack_range) {
+        #varintOverflow
+    } else if ack.first_ack_range > ack.largest_ack { #invalidAckRange } else {
+        first_lo = ack.largest_ack - ack.first_ack_range;
+        res = loop i {
+            initial .out: [AckPacketRange] = [AckPacketRange(low: first_lo, high: ack.largest_ack)];
+            initial .smallest = first_lo;
+            initial .err = 0;
+            while err == 0 && i < ack.ranges.len;
+            r = ack.ranges[i];
+            if !is_valid_vi(r.gap) || !is_valid_vi(r.range_len) {
+                err' = 1;
+            } else if smallest < 2 || r.gap > smallest - 2 {
+                err' = 2;
+            } else {
+                hi = smallest - r.gap - 2;
+                if r.range_len > hi {
+                    err' = 2;
+                } else {
+                    lo = hi - r.range_len;
+                    out*.push(AckPacketRange(low: lo, high: hi));
+                    smallest' = lo;
+                }
+            }
+        };
+        if res.err == 1 { #varintOverflow } else if res.err == 2 { #invalidAckRange } else { res.out }
+    }
+}
+
+/// Encodes an RFC 9000 §19.3 `ACK` (`0x02`) or `ACK_ECN` (`0x03`) frame.
+encode_ack_frame(ack: AckFrame) -> Bytes | QuicCodecErr {
+    match ack_frame_ranges(ack) {
+        (err is QuicCodecErr) -> err,
+        _ok -> if ack.has_ecn
+            && (!is_valid_vi(ack.ecn.ect0) || !is_valid_vi(ack.ecn.ect1) || !is_valid_vi(ack.ecn.ecn_ce)) {
+            #varintOverflow
+        } else {
+            ft = if ack.has_ecn { QUIC_FRAME_TYPE[#ackEcn] } else { QUIC_FRAME_TYPE[#ack] };
+            hdr = [
+                enc_vi_w(ft, 1),
+                enc_vi(ack.largest_ack),
+                enc_vi(ack.ack_delay),
+                enc_vi(ack.ranges.len),
+                enc_vi(ack.first_ack_range),
+            ];
+            cs = loop i {
+                initial .acc = hdr;
+                while i < ack.ranges.len;
+                r = ack.ranges[i];
+                acc*.push(enc_vi(r.gap));
+                acc*.push(enc_vi(r.range_len));
+            }.acc;
+            all = if ack.has_ecn {
+                cs.push(enc_vi(ack.ecn.ect0)).push(enc_vi(ack.ecn.ect1)).push(enc_vi(ack.ecn.ecn_ce))
+            } else { cs };
+            join_bytes(all)
+        },
+    }
+}
+
+local decode_ack_body(buf: Bytes, off: int, has_ecn: bool) -> DecodedFrame | QuicCodecErr {
+    (e1, la, o1) = dec_vi_step(buf, off, 0);
+    (e2, ad, o2) = dec_vi_step(buf, o1, e1);
+    (e3, rc, o3) = dec_vi_step(buf, o2, e2);
+    (e4, fr, o4) = dec_vi_step(buf, o3, e3);
+    if e4 != 0 || rc > (buf.len - o4) div 2 { #truncated } else {
+        st = loop i {
+            initial .rs: [AckRange] = [];
+            initial .cur = o4;
+            initial .ec = 0;
+            while ec == 0 && i < rc;
+            (eg, gv, og) = dec_vi_step(buf, cur, 0);
+            (er, rv, or_) = dec_vi_step(buf, og, eg);
+            if er != 0 {
+                ec' = er;
+            } else {
+                rs*.push(AckRange(gap: gv, range_len: rv));
+                cur' = or_;
+            }
+        };
+        if st.ec != 0 { #truncated } else if !has_ecn {
+            ack = AckFrame(largest_ack: la, ack_delay: ad, first_ack_range: fr, ranges: st.rs);
+            match ack_frame_ranges(ack) {
+                (err is QuicCodecErr) -> err,
+                _ok -> DecodedFrame(frame: #ack(ack), next_off: st.cur),
+            }
+        } else {
+            (ee0, ect0, oe0) = dec_vi_step(buf, st.cur, 0);
+            (ee1, ect1, oe1) = dec_vi_step(buf, oe0, ee0);
+            (ee2, ecn_ce, oe2) = dec_vi_step(buf, oe1, ee1);
+            if ee2 != 0 { #truncated } else {
+                ack = AckFrame(
+                    largest_ack: la,
+                    ack_delay: ad,
+                    first_ack_range: fr,
+                    ranges: st.rs,
+                    has_ecn: true,
+                    ecn: AckEcnCounts(ect0:, ect1:, ecn_ce:),
+                );
+                match ack_frame_ranges(ack) {
+                    (err is QuicCodecErr) -> err,
+                    _ok -> DecodedFrame(frame: #ack(ack), next_off: oe2),
+                }
+            }
+        }
+    }
+}
+
+/// Decodes an RFC 9000 §19.3 `ACK` (`0x02`) or `ACK_ECN` (`0x03`) frame starting at [off].
+decode_ack_frame(buf: Bytes, off: int) -> DecodedFrame | QuicCodecErr {
+    (ec, ft, _w, nxt) = dec_vi_raw(buf, off);
+    if ec == 2 { #invalidOffset } else if ec == 1 { #truncated } else if ft == QUIC_FRAME_TYPE[#ack] {
+        decode_ack_body(buf, nxt, false)
+    } else if ft == QUIC_FRAME_TYPE[#ackEcn] { decode_ack_body(buf, nxt, true) } else { #unknownFrameType }
+}
+
+/// Encodes an RFC 9000 §19.6 `CRYPTO` (`0x06`) frame.
+encode_crypto_frame(cf: CryptoFrame) -> Bytes | QuicCodecErr {
+    dlen = cf.data.len;
+    if !is_valid_vi(cf.offset) || !is_valid_vi(dlen) || cf.offset > QUIC_VARINT_MAX - dlen {
+        #varintOverflow
+    } else {
+        hdr = join_bytes([enc_vi_w(QUIC_FRAME_TYPE[#crypto], 1), enc_vi(cf.offset), enc_vi(dlen)]);
+        if dlen == 0 { hdr } else { hdr ++ cf.data }
+    }
+}
+
+local decode_crypto_body(buf: Bytes, off: int) -> DecodedFrame | QuicCodecErr {
+    (e1, co, o1) = dec_vi_step(buf, off, 0);
+    (e2, cl, o2) = dec_vi_step(buf, o1, e1);
+    if e2 != 0 { #truncated } else if co > QUIC_VARINT_MAX - cl { #varintOverflow } else if buf.len - o2
+        < cl { #truncated } else {
+        end = o2 + cl;
+        data = if cl == 0 { Bytes() } else { buf.slice(o2, end) };
+        DecodedFrame(frame: #crypto(CryptoFrame(offset: co, data:)), next_off: end)
+    }
+}
+
+/// Decodes an RFC 9000 §19.6 `CRYPTO` (`0x06`) frame starting at [off].
+decode_crypto_frame(buf: Bytes, off: int) -> DecodedFrame | QuicCodecErr {
+    (ec, ft, _w, nxt) = dec_vi_raw(buf, off);
+    if ec == 2 { #invalidOffset } else if ec == 1 { #truncated } else if ft != QUIC_FRAME_TYPE[#crypto] {
+        #unknownFrameType
+    } else { decode_crypto_body(buf, nxt) }
+}
+
+/// Encodes an RFC 9000 §19.8 `STREAM` (`0x08..=0x0F`) frame.
+encode_stream_frame(sf: StreamFrame) -> Bytes | QuicCodecErr {
+    dlen = sf.data.len;
+    if !is_valid_vi(sf.stream_id)
+        || !is_valid_vi(sf.offset)
+        || !is_valid_vi(dlen)
+        || sf.offset > QUIC_VARINT_MAX - dlen { #varintOverflow } else if sf.offset > 0 && !sf.has_off {
+        #invalidFrame
+    } else {
+        ft = QUIC_FRAME_TYPE[#streamBase]
+            + if sf.has_off { QUIC_STREAM_FLAG[#off] } else { 0 }
+            + if sf.has_len { QUIC_STREAM_FLAG[#len] } else { 0 }
+            + if sf.fin { QUIC_STREAM_FLAG[#fin] } else { 0 };
+        c0 = [enc_vi_w(ft, 1), enc_vi(sf.stream_id)];
+        c1 = if sf.has_off { c0.push(enc_vi(sf.offset)) } else { c0 };
+        c2 = if sf.has_len { c1.push(enc_vi(dlen)) } else { c1 };
+        hdr = join_bytes(c2);
+        if dlen == 0 { hdr } else { hdr ++ sf.data }
+    }
+}
+
+local decode_stream_body(buf: Bytes, off: int, ft: int) -> DecodedFrame | QuicCodecErr {
+    has_off = bitAnd(ft, QUIC_STREAM_FLAG[#off]) != 0;
+    has_len = bitAnd(ft, QUIC_STREAM_FLAG[#len]) != 0;
+    fin = bitAnd(ft, QUIC_STREAM_FLAG[#fin]) != 0;
+    (e1, sid, o1) = dec_vi_step(buf, off, 0);
+    (e2, so, o2) = if has_off { dec_vi_step(buf, o1, e1) } else { (e1, 0, o1) };
+    (e3, sl, o3) = if has_len { dec_vi_step(buf, o2, e2) } else { (e2, buf.len - o2, o2) };
+    if e3 != 0 { #truncated } else if so > QUIC_VARINT_MAX - sl { #varintOverflow } else if buf.len - o3
+        < sl { #truncated } else {
+        end = o3 + sl;
+        data = if sl == 0 { Bytes() } else { buf.slice(o3, end) };
+        sf = StreamFrame(stream_id: sid, offset: so, has_off:, has_len:, fin:, data:);
+        DecodedFrame(frame: #stream(sf), next_off: end)
+    }
+}
+
+/// Decodes an RFC 9000 §19.8 `STREAM` (`0x08..=0x0F`) frame starting at [off].
+decode_stream_frame(buf: Bytes, off: int) -> DecodedFrame | QuicCodecErr {
+    (ec, ft, _w, nxt) = dec_vi_raw(buf, off);
+    if ec == 2 { #invalidOffset } else if ec == 1 { #truncated } else if ft < QUIC_FRAME_TYPE[#streamBase]
+        || ft > QUIC_FRAME_TYPE[#streamMax] { #unknownFrameType } else { decode_stream_body(buf, nxt, ft) }
+}
+
+/// Encodes an RFC 9000 §19.9 `MAX_DATA` (`0x10`) frame.
+encode_max_data_frame(md: MaxDataFrame) -> Bytes | QuicCodecErr = if !is_valid_vi(md.max_data) {
+    #varintOverflow
+} else { enc_vi_w(QUIC_FRAME_TYPE[#maxData], 1) ++ enc_vi(md.max_data) };
+
+local decode_max_data_body(buf: Bytes, off: int) -> DecodedFrame | QuicCodecErr {
+    (ec, mv, nxt) = dec_vi_step(buf, off, 0);
+    if ec != 0 { #truncated } else {
+        DecodedFrame(frame: #maxData(MaxDataFrame(max_data: mv)), next_off: nxt)
+    }
+}
+
+/// Decodes an RFC 9000 §19.9 `MAX_DATA` (`0x10`) frame starting at [off].
+decode_max_data_frame(buf: Bytes, off: int) -> DecodedFrame | QuicCodecErr {
+    (ec, ft, _w, nxt) = dec_vi_raw(buf, off);
+    if ec == 2 { #invalidOffset } else if ec == 1 { #truncated } else if ft != QUIC_FRAME_TYPE[#maxData] {
+        #unknownFrameType
+    } else { decode_max_data_body(buf, nxt) }
+}
+
+/// Encodes any supported [QuicFrame] (`ACK`, `CRYPTO`, `STREAM`, `MAX_DATA`) into wire bytes.
+encode_frame(frame: QuicFrame) -> Bytes | QuicCodecErr = match frame {
+    #ack(a) -> encode_ack_frame(a),
+    #crypto(c) -> encode_crypto_frame(c),
+    #stream(s) -> encode_stream_frame(s),
+    #maxData(m) -> encode_max_data_frame(m),
+};
+
+/// Decodes one supported [QuicFrame] starting at byte offset [off] in [buf].
+decode_frame(buf: Bytes, off: int) -> DecodedFrame | QuicCodecErr {
+    (ec, ft, _w, nxt) = dec_vi_raw(buf, off);
+    if ec == 2 { #invalidOffset } else if ec == 1 { #truncated } else if ft == QUIC_FRAME_TYPE[#ack] {
+        decode_ack_body(buf, nxt, false)
+    } else if ft == QUIC_FRAME_TYPE[#ackEcn] { decode_ack_body(buf, nxt, true) } else if ft
+        == QUIC_FRAME_TYPE[#crypto] { decode_crypto_body(buf, nxt) } else if ft
+        >= QUIC_FRAME_TYPE[#streamBase]
+        && ft <= QUIC_FRAME_TYPE[#streamMax] { decode_stream_body(buf, nxt, ft) } else if ft
+        == QUIC_FRAME_TYPE[#maxData] { decode_max_data_body(buf, nxt) } else { #unknownFrameType }
+}
+
+/// Decodes exactly one [QuicFrame] spanning all of [buf], rejecting extra bytes with `#trailingBytes`.
+decode_frame_exact(buf: Bytes) -> QuicFrame | QuicCodecErr = match decode_frame(buf, 0) {
+    (err is QuicCodecErr) -> err,
+    df -> if df.next_off != buf.len { #trailingBytes } else { df.frame },
+};
+
+/// Encodes a sequence of [QuicFrame] values into a concatenated QUIC packet payload, rejecting any non-final
+/// `STREAM` frame whose `LEN` bit is cleared (`has_len == false`).
+encode_frames(frames: [QuicFrame]) -> Bytes | QuicCodecErr {
+    st = loop i {
+        initial .chunks: [Bytes] = [];
+        initial .err: #ok | QuicCodecErr = #ok;
+        while err == #ok && i < frames.len;
+        f = frames[i];
+        bad_unbounded = match f { #stream(sf) -> !sf.has_len && i + 1 < frames.len, _ -> false };
+        if bad_unbounded {
+            err' = #invalidFrame;
+        } else {
+            match encode_frame(f) {
+                (e is QuicCodecErr) -> {
+                    err' = e;
+                },
+                b -> {
+                    chunks*.push(b);
+                },
+            };
+        };
+    };
+    st.err else #ok -> join_bytes(st.chunks)
+}
+
+/// Decodes a concatenated sequence of supported [QuicFrame] values spanning all of [buf].
+decode_frames(buf: Bytes) -> [QuicFrame] | QuicCodecErr {
+    st = loop _i {
+        initial .out: [QuicFrame] = [];
+        initial .cur = 0;
+        initial .err: #ok | QuicCodecErr = #ok;
+        while err == #ok && cur < buf.len;
+        match decode_frame(buf, cur) {
+            (e is QuicCodecErr) -> {
+                err' = e;
+            },
+            df -> {
+                out*.push(df.frame);
+                cur' = df.next_off;
+            },
+        };
+    };
+    st.err else #ok -> st.out
+}

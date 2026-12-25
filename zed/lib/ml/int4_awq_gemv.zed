@@ -1,0 +1,500 @@
+//! Pure-Zed (`PortCaps = []`) Group-Quantized INT4 AWQ Weight Packing, Dequantization & GEMV Kernel
+//! (`zed/lib/ml/int4_awq_gemv.zed`).
+//!
+//! Implements Activation-aware Weight Quantization (Lin et al., MLSys 2024):
+//! - 8x4-bit unsigned INT4 word packing & unpacking ([awq_pack_u4x8], [awq_unpack_u4x8]) supporting both
+//!   sequential (`[0..7]`) and AutoAWQ interleaved (`[0,2,4,6,1,3,5,7]`) nibble layouts
+//! - Per-channel activation-aware scaling ([awq_compute_act_scales], [awq_search_act_scales])
+//! - Asymmetric group quantization with optional clipping ([awq_quantize_group], [awq_dequantize_group],
+//!   [awq_quantize_matrix], [awq_dequantize_matrix])
+//! - Fused dequantize-on-the-fly matrix-vector GEMV with pre-scaled/pre-summed group activations and Neumaier
+//!   accumulation ([awq_gemv], [awq_gemv_bias], [awq_gemv_residual])
+//! - Quantization fidelity & compression diagnostics ([awq_eval_quant_error])
+
+PortCaps = [];
+
+import math.{abs_f64, exp_det_f64, neumaier_sum_f64, sqrt_newton_f64};
+
+/// Bit width of quantized AWQ weights and zero-points (`4`).
+AWQ_BITS = 4;
+
+/// Number of 4-bit nibbles packed into each 32-bit unsigned word (`8`).
+AWQ_PACK_FACTOR = 8;
+
+/// Minimum unsigned INT4 code (`0`).
+AWQ_QMIN = 0;
+
+/// Maximum unsigned INT4 code (`15`).
+AWQ_QMAX = 15;
+
+/// Default AWQ quantization group size (`128`).
+AWQ_DEFAULT_GROUP_SIZE = 128;
+
+/// AutoAWQ / GEMV interleaved nibble slot mapping within a 32-bit packed word.
+AWQ_ORDER_INTERLEAVED = [0, 2, 4, 6, 1, 3, 5, 7];
+
+/// Fail-closed error atoms returned by AWQ packing, quantization, dequantization, and GEMV routines.
+type AwqErr = #invalidConfig
+    | #invalidShape
+    | #dimMismatch
+    | #nonFinite
+    | #invalidNibble
+    | #invalidPackedWord
+    | #corruptMatrix;
+
+/// Nibble packing order inside each 32-bit `qweight` / `qzeros` word.
+type PackOrder = #sequential | #awqInterleaved;
+
+/// Configuration for group-quantized INT4 AWQ packing and quantization.
+struct AwqConfig { group_size: int, order: PackOrder, zero_point_eps: f64, clip_ratio: f64 }
+
+/// Per-group asymmetric affine quantization parameters (`w_hat = scale * (q - zero_point)`).
+struct AwqGroupParams { scale: f64, zero_point: int }
+
+/// Quantized group output pairing [params] with unpacked INT4 codes [qs] (`0..=15`).
+struct AwqGroupQuant { params: AwqGroupParams, qs: [int] }
+
+/// Packed group-quantized INT4 AWQ weight matrix of shape `(rows, cols)`.
+struct AwqMatrix {
+    rows: int,
+    cols: int,
+    group_size: int,
+    order: PackOrder,
+    qweight: [int],
+    qzeros: [int],
+    scales: [f64],
+    act_scales: [f64],
+}
+
+/// Reconstruction quality and FP16-vs-W4A16 compression statistics returned by [awq_eval_quant_error].
+struct AwqQuantStats { mse: f64, rmse: f64, max_abs_err: f64, rel_l2_err: f64, compression_ratio: f64 }
+
+local AWQ_WORD_MAX = 4294967295;
+
+local is_fin(x: f64) -> bool = x == x && x - x == 0.0;
+
+local all_fin(xs: [f64]) -> bool = loop i {
+    initial .ok = true;
+    while i < xs.len && ok;
+    ok' = is_fin(xs[i]);
+}.ok;
+
+local all_fin_min(xs: [f64], strict: bool) -> bool = loop i {
+    initial .ok = true;
+    while i < xs.len && ok;
+    ok' = is_fin(xs[i]) && if strict { xs[i] > 0.0 } else { xs[i] >= 0.0 };
+}.ok;
+
+local all_words_valid(ws: [int]) -> bool = loop i {
+    initial .ok = true;
+    while i < ws.len && ok;
+    ok' = ws[i] >= 0 && ws[i] <= AWQ_WORD_MAX;
+}.ok;
+
+local sqrt_pos(x: f64) -> f64 = sqrt_newton_f64(x) else #domainError -> @sentinel 0.0;
+
+local ln_pos(x: f64) -> f64 {
+    norm = loop {
+        initial .m = x;
+        initial .e = 0;
+        while m > 1.4142135623730951 || m < 0.7071067811865476;
+        hi = m > 1.4142135623730951;
+        m' = if hi { m * 0.5 } else { m * 2.0 };
+        e' = if hi { e + 1 } else { e - 1 };
+    };
+    y = (norm.m - 1.0) / (norm.m + 1.0);
+    y2 = y * y;
+    p = 1.0 + y2 * (1.0 / 3.0 + y2 * (1.0 / 5.0 + y2 * (1.0 / 7.0 + y2 * (1.0 / 9.0 + y2 / 11.0))));
+    f64(norm.e) * 0.6931471805599453 + 2.0 * y * p
+}
+
+local pow_pos(base: f64, exp: f64) -> f64 = if exp == 0.0 { 1.0 } else if exp == 1.0 { base } else {
+    exp_det_f64(exp * ln_pos(base))
+};
+
+local round_nibble(x: f64) -> int {
+    if !(x == x) || x <= 0.0 { 0 } else if x >= 15.0 { 15 } else {
+        t = x + 0.5;
+        loop {
+            initial .q = 0;
+            while q < 15 && f64(q + 1) <= t;
+            q' = q + 1;
+        }.q
+    }
+}
+
+local order_slot(order: PackOrder, j: int) -> int = match order {
+    #sequential -> j,
+    #awqInterleaved -> AWQ_ORDER_INTERLEAVED[j],
+};
+
+local pack_word_slice(nibbles: [int], off: int, order: PackOrder) -> int = loop j {
+    initial .w = 0;
+    while j < AWQ_PACK_FACTOR;
+    nib = if off + j < nibbles.len { nibbles[off + j] } else { 0 };
+    w' = bitOr(w, shl(bitAnd(nib, AWQ_QMAX), order_slot(order, j) * AWQ_BITS));
+}.w;
+
+local unpack_slot(word: int, order: PackOrder, j: int) -> int = bitAnd(
+    shr(word, order_slot(order, j) * AWQ_BITS),
+    AWQ_QMAX,
+);
+
+/// Returns standard AWQ defaults (`group_size=128`, `#awqInterleaved`, `zero_point_eps=1e-12`,
+/// `clip_ratio=1.0`).
+awq_default_config() -> AwqConfig = AwqConfig(
+    group_size: AWQ_DEFAULT_GROUP_SIZE,
+    order: #awqInterleaved,
+    zero_point_eps: 1e-12,
+    clip_ratio: 1.0,
+);
+
+/// Validates [cfg], returning [cfg] when all parameters are in domain or `#invalidConfig`.
+awq_validate_config(cfg: AwqConfig) -> AwqConfig | AwqErr {
+    ok_gs = cfg.group_size >= AWQ_PACK_FACTOR && cfg.group_size mod AWQ_PACK_FACTOR == 0;
+    ok_eps = is_fin(cfg.zero_point_eps) && cfg.zero_point_eps > 0.0;
+    ok_clip = is_fin(cfg.clip_ratio) && cfg.clip_ratio > 0.0 && cfg.clip_ratio <= 1.0;
+    if ok_gs && ok_eps && ok_clip { cfg } else { #invalidConfig }
+}
+
+/// Validates every dimension, buffer length, scale, and packed word invariant of [mat].
+awq_validate_matrix(mat: AwqMatrix) -> AwqMatrix | AwqErr {
+    ok_gs = mat.group_size >= AWQ_PACK_FACTOR && mat.group_size mod AWQ_PACK_FACTOR == 0;
+    ok_shape = mat.rows >= 1 && mat.cols >= AWQ_PACK_FACTOR && ok_gs && mat.cols mod mat.group_size == 0;
+    if !ok_shape { #invalidShape } else {
+        num_groups = mat.cols div mat.group_size;
+        packed_cols = mat.cols div AWQ_PACK_FACTOR;
+        packed_zcols = (num_groups + AWQ_PACK_FACTOR - 1) div AWQ_PACK_FACTOR;
+        ok_lens = mat.qweight.len == mat.rows * packed_cols
+            && mat.qzeros.len == mat.rows * packed_zcols
+            && mat.scales.len == mat.rows * num_groups
+            && mat.act_scales.len == mat.cols;
+        if !ok_lens { #corruptMatrix } else if !all_words_valid(mat.qweight) || !all_words_valid(mat.qzeros) {
+            #invalidPackedWord
+        } else if !all_fin_min(mat.scales, false) || !all_fin_min(mat.act_scales, true) {
+            #corruptMatrix
+        } else { mat }
+    }
+}
+
+local all_nibbles_valid(qs: [int]) -> bool = loop i {
+    initial .ok = true;
+    while i < qs.len && ok;
+    ok' = qs[i] >= AWQ_QMIN && qs[i] <= AWQ_QMAX;
+}.ok;
+
+/// Packs 8 unsigned INT4 [nibbles] (`0..=15`) into a 32-bit word using layout [order].
+awq_pack_u4x8(nibbles: [int], order: PackOrder) -> int | AwqErr {
+    if nibbles.len != AWQ_PACK_FACTOR { #dimMismatch } else if !all_nibbles_valid(nibbles) {
+        #invalidNibble
+    } else { pack_word_slice(nibbles, 0, order) }
+}
+
+/// Unpacks a 32-bit [word] (`0..=0xFFFFFFFF`) into 8 logical unsigned INT4 nibbles using layout [order].
+awq_unpack_u4x8(word: int, order: PackOrder) -> [int] | AwqErr {
+    if word < 0 || word > AWQ_WORD_MAX { #invalidPackedWord } else {
+        for j in 0..<AWQ_PACK_FACTOR { unpack_slot(word, order, j) }
+    }
+}
+
+local compute_act_scales_raw(act_mag: [f64], alpha: f64) -> [f64] {
+    mean_m = neumaier_sum_f64(act_mag) / f64(act_mag.len);
+    if mean_m <= 1e-12 { for _j in 0..<act_mag.len { 1.0 } } else {
+        floor_m = mean_m * 1e-6;
+        raw = for j in 0..<act_mag.len {
+            m = if act_mag[j] > floor_m { act_mag[j] } else { floor_m };
+            pow_pos(m / mean_m, alpha)
+        };
+        logs = for j in 0..<raw.len { ln_pos(raw[j]) };
+        gmean = exp_det_f64(neumaier_sum_f64(logs) / f64(raw.len));
+        inv_g = if gmean > 0.0 && is_fin(gmean) { 1.0 / gmean } else { 1.0 };
+        for j in 0..<raw.len { raw[j] * inv_g }
+    }
+}
+
+/// Computes per-channel AWQ scaling factors `s_j = (m_j / mean_m)^alpha` normalized to geometric mean `1.0`.
+awq_compute_act_scales(act_mag: [f64], alpha: f64) -> [f64] | AwqErr {
+    if act_mag.len == 0 { #invalidShape } else if !is_fin(alpha) || alpha < 0.0 || alpha > 1.0 {
+        #invalidConfig
+    } else if !all_fin_min(act_mag, false) { #nonFinite } else { compute_act_scales_raw(act_mag, alpha) }
+}
+
+local quantize_group_raw(vals: [f64], off: int, n: int, cfg: AwqConfig) -> AwqGroupQuant {
+    mm = loop k {
+        initial .lo = vals[off];
+        initial .hi = vals[off];
+        while k < n;
+        v = vals[off + k];
+        lo' = if v < lo { v } else { lo };
+        hi' = if v > hi { v } else { hi };
+    };
+    lo = if mm.lo > 0.0 { 0.0 } else { mm.lo } * cfg.clip_ratio;
+    hi = if mm.hi < 0.0 { 0.0 } else { mm.hi } * cfg.clip_ratio;
+    span = hi - lo;
+    if span <= cfg.zero_point_eps {
+        AwqGroupQuant(params: AwqGroupParams(scale: 0.0, zero_point: 0), qs: for _k in 0..<n { 0 })
+    } else {
+        scale = span / 15.0;
+        inv_s = 1.0 / scale;
+        zp = round_nibble((0.0 - lo) * inv_s);
+        zpf = f64(zp);
+        qs = for k in 0..<n { round_nibble(vals[off + k] * inv_s + zpf) };
+        AwqGroupQuant(params: AwqGroupParams(scale:, zero_point: zp), qs:)
+    }
+}
+
+/// Asymmetric INT4 group quantization of [vals] under [cfg], preserving exact `0.0` at `zero_point`.
+awq_quantize_group(vals: [f64], cfg: AwqConfig) -> AwqGroupQuant | AwqErr {
+    match awq_validate_config(cfg) {
+        #invalidConfig -> #invalidConfig,
+        _ -> if vals.len == 0 { #invalidShape } else if !all_fin(vals) { #nonFinite } else {
+            quantize_group_raw(vals, 0, vals.len, cfg)
+        },
+    }
+}
+
+/// Dequantizes INT4 codes [qs] using group [params] via `scale * (f64(q) - f64(zero_point))`.
+awq_dequantize_group(params: AwqGroupParams, qs: [int]) -> [f64] | AwqErr {
+    ok_p = is_fin(params.scale)
+        && params.scale >= 0.0
+        && params.zero_point >= AWQ_QMIN
+        && params.zero_point <= AWQ_QMAX;
+    if !ok_p { #invalidConfig } else if !all_nibbles_valid(qs) { #invalidNibble } else {
+        zpf = f64(params.zero_point);
+        for i in 0..<qs.len { params.scale * (f64(qs[i]) - zpf) }
+    }
+}
+
+local push_packed(dst: [int], nibs: [int], nwords: int, order: PackOrder) -> [int] = loop w {
+    initial .a = dst;
+    while w < nwords;
+    a*.push(pack_word_slice(nibs, w * AWQ_PACK_FACTOR, order));
+}.a;
+
+local quantize_matrix_raw(weights: [f64], rows: int, cols: int, s: [f64], cfg: AwqConfig) -> AwqMatrix {
+    gs = cfg.group_size;
+    ng = cols div gs;
+    pc = cols div AWQ_PACK_FACTOR;
+    pzc = (ng + AWQ_PACK_FACTOR - 1) div AWQ_PACK_FACTOR;
+    res = loop r {
+        initial .qw: [int] = [];
+        initial .qz: [int] = [];
+        initial .sc: [f64] = [];
+        while r < rows;
+        scaled_row = for c in 0..<cols { weights[r * cols + c] * s[c] };
+        rr = loop g {
+            initial .rqs: [int] = [];
+            initial .rzps: [int] = [];
+            initial .rsc: [f64] = [];
+            while g < ng;
+            gq = quantize_group_raw(scaled_row, g * gs, gs, cfg);
+            rsc*.push(gq.params.scale);
+            rzps*.push(gq.params.zero_point);
+            rqs' = loop k {
+                initial .a = rqs;
+                while k < gs;
+                a*.push(gq.qs[k]);
+            }.a;
+        };
+        qw' = push_packed(qw, rr.rqs, pc, cfg.order);
+        qz' = push_packed(qz, rr.rzps, pzc, cfg.order);
+        sc' = loop g {
+            initial .a = sc;
+            while g < ng;
+            a*.push(rr.rsc[g]);
+        }.a;
+    };
+    AwqMatrix(
+        rows:,
+        cols:,
+        group_size: gs,
+        order: cfg.order,
+        qweight: res.qw,
+        qzeros: res.qz,
+        scales: res.sc,
+        act_scales: s,
+    )
+}
+
+/// Group-quantizes and packs row-major `(rows, cols)` [weights] into an [AwqMatrix].
+awq_quantize_matrix(weights: [f64], rows: int, cols: int, act_scales: [f64], cfg: AwqConfig) -> AwqMatrix
+    | AwqErr {
+    match awq_validate_config(cfg) {
+        #invalidConfig -> #invalidConfig,
+        _ -> if rows < 1 || cols < AWQ_PACK_FACTOR || cols mod cfg.group_size != 0 {
+            #invalidShape
+        } else if weights.len != rows * cols { #dimMismatch } else if !all_fin(weights) {
+            #nonFinite
+        } else if act_scales.len != 0 && act_scales.len != cols { #dimMismatch } else if act_scales.len
+            == cols
+            && !all_fin(act_scales) { #nonFinite } else if act_scales.len == cols
+            && !all_fin_min(act_scales, true) { #invalidConfig } else {
+            s = if act_scales.len == 0 { for _c in 0..<cols { 1.0 } } else { act_scales };
+            quantize_matrix_raw(weights, rows, cols, s, cfg)
+        },
+    }
+}
+
+local dequantize_raw(mat: AwqMatrix) -> [f64] {
+    ng = mat.cols div mat.group_size;
+    pc = mat.cols div AWQ_PACK_FACTOR;
+    pzc = (ng + AWQ_PACK_FACTOR - 1) div AWQ_PACK_FACTOR;
+    inv_act = for c in 0..<mat.cols { 1.0 / mat.act_scales[c] };
+    loop r {
+        initial .out: [f64] = [];
+        while r < mat.rows;
+        qw_b = r * pc;
+        qz_b = r * pzc;
+        sc_b = r * ng;
+        out' = loop c {
+            initial .a = out;
+            while c < mat.cols;
+            g = c div mat.group_size;
+            q = unpack_slot(mat.qweight[qw_b + c div AWQ_PACK_FACTOR], mat.order, c mod AWQ_PACK_FACTOR);
+            zp = unpack_slot(mat.qzeros[qz_b + g div AWQ_PACK_FACTOR], mat.order, g mod AWQ_PACK_FACTOR);
+            a*.push(mat.scales[sc_b + g] * (f64(q) - f64(zp)) * inv_act[c]);
+        }.a;
+    }.out
+}
+
+/// Unpacks and dequantizes [mat] back into a flat row-major `(rows * cols)` `f64` weight matrix.
+awq_dequantize_matrix(mat: AwqMatrix) -> [f64] | AwqErr {
+    match awq_validate_matrix(mat) {
+        #invalidShape -> #invalidShape,
+        #corruptMatrix -> #corruptMatrix,
+        #invalidPackedWord -> #invalidPackedWord,
+        _ -> dequantize_raw(mat),
+    }
+}
+
+/// Grid-searches `alpha in [0, 1]` over `grid_steps + 1` points to find AWQ activation scales minimizing
+/// activation-weighted reconstruction error `||(W - W_hat(s)) * diag(act_mag)||_F^2`.
+awq_search_act_scales(
+    weights: [f64],
+    rows: int,
+    cols: int,
+    act_mag: [f64],
+    cfg: AwqConfig,
+    grid_steps: int,
+) -> [f64] | AwqErr {
+    match awq_validate_config(cfg) {
+        #invalidConfig -> #invalidConfig,
+        _ -> if grid_steps < 1 { #invalidConfig } else if rows < 1
+            || cols < AWQ_PACK_FACTOR
+            || cols mod cfg.group_size != 0 { #invalidShape } else if weights.len != rows * cols
+            || act_mag.len != cols { #dimMismatch } else if !all_fin(weights)
+            || !all_fin_min(act_mag, false) { #nonFinite } else {
+            loop step {
+                initial .best_err = 1e308;
+                initial .best_s = for _c in 0..<cols { 1.0 };
+                while step <= grid_steps;
+                cand = compute_act_scales_raw(act_mag, f64(step) / f64(grid_steps));
+                w_hat = dequantize_raw(quantize_matrix_raw(weights, rows, cols, cand, cfg));
+                sq = for i in 0..<weights.len {
+                    d = (weights[i] - w_hat[i]) * act_mag[i mod cols];
+                    d * d
+                };
+                err = neumaier_sum_f64(sq);
+                better = step == 0 || err < best_err;
+                best_err' = if better { err } else { best_err };
+                best_s' = if better { cand } else { best_s };
+            }.best_s
+        },
+    }
+}
+
+local gemv_raw(mat: AwqMatrix, x: [f64]) -> [f64] {
+    ng = mat.cols div mat.group_size;
+    pc = mat.cols div AWQ_PACK_FACTOR;
+    pzc = (ng + AWQ_PACK_FACTOR - 1) div AWQ_PACK_FACTOR;
+    wpg = mat.group_size div AWQ_PACK_FACTOR;
+    x_sc = for c in 0..<mat.cols { x[c] / mat.act_scales[c] };
+    gx_sum = for g in 0..<ng {
+        base = g * mat.group_size;
+        neumaier_sum_f64(for k in 0..<mat.group_size { x_sc[base + k] })
+    };
+    for r in 0..<mat.rows {
+        qw_b = r * pc;
+        qz_b = r * pzc;
+        sc_b = r * ng;
+        contribs = for g in 0..<ng {
+            zp = unpack_slot(mat.qzeros[qz_b + g div AWQ_PACK_FACTOR], mat.order, g mod AWQ_PACK_FACTOR);
+            ws = g * wpg;
+            q_dot = loop w {
+                initial .acc = 0.0;
+                while w < wpg;
+                word = mat.qweight[qw_b + ws + w];
+                cb = (ws + w) * AWQ_PACK_FACTOR;
+                acc' = acc
+                    + loop j {
+                        initial .s = 0.0;
+                        while j < AWQ_PACK_FACTOR;
+                        s' = s + f64(unpack_slot(word, mat.order, j)) * x_sc[cb + j];
+                    }.s;
+            }.acc;
+            mat.scales[sc_b + g] * (q_dot - f64(zp) * gx_sum[g])
+        };
+        neumaier_sum_f64(contribs)
+    }
+}
+
+/// Fused dequantize-on-the-fly INT4 AWQ matrix-vector product `y = W * x`.
+awq_gemv(mat: AwqMatrix, x: [f64]) -> [f64] | AwqErr {
+    match awq_validate_matrix(mat) {
+        #invalidShape -> #invalidShape,
+        #corruptMatrix -> #corruptMatrix,
+        #invalidPackedWord -> #invalidPackedWord,
+        _ -> if x.len != mat.cols { #dimMismatch } else if !all_fin(x) { #nonFinite } else {
+            gemv_raw(mat, x)
+        },
+    }
+}
+
+/// Fused INT4 AWQ scaled projection with residual connection: `y = alpha * (W * x) + residual`.
+awq_gemv_residual(mat: AwqMatrix, x: [f64], residual: [f64], alpha: f64) -> [f64] | AwqErr {
+    match awq_validate_matrix(mat) {
+        #invalidShape -> #invalidShape,
+        #corruptMatrix -> #corruptMatrix,
+        #invalidPackedWord -> #invalidPackedWord,
+        _ -> if x.len != mat.cols || residual.len != mat.rows { #dimMismatch } else if !is_fin(alpha)
+            || !all_fin(x)
+            || !all_fin(residual) { #nonFinite } else {
+            y = gemv_raw(mat, x);
+            for r in 0..<mat.rows { alpha * y[r] + residual[r] }
+        },
+    }
+}
+
+/// Fused INT4 AWQ matrix-vector product with additive bias: `y = W * x + bias`.
+awq_gemv_bias(mat: AwqMatrix, x: [f64], bias: [f64]) -> [f64] | AwqErr = awq_gemv_residual(mat, x, bias, 1.0);
+
+/// Evaluates reconstruction error and FP16-vs-W4A16 compression ratio comparing [orig] against [mat].
+awq_eval_quant_error(orig: [f64], mat: AwqMatrix) -> AwqQuantStats | AwqErr {
+    match awq_validate_matrix(mat) {
+        #invalidShape -> #invalidShape,
+        #corruptMatrix -> #corruptMatrix,
+        #invalidPackedWord -> #invalidPackedWord,
+        _ -> if orig.len != mat.rows * mat.cols { #dimMismatch } else if !all_fin(orig) { #nonFinite } else {
+            w_hat = dequantize_raw(mat);
+            sq_errs = for i in 0..<orig.len { (orig[i] - w_hat[i]) * (orig[i] - w_hat[i]) };
+            sq_orig = for i in 0..<orig.len { orig[i] * orig[i] };
+            mx = loop i {
+                initial .m = 0.0;
+                while i < orig.len;
+                d = abs_f64(orig[i] - w_hat[i]);
+                m' = if d > m { d } else { m };
+            }.m;
+            sum_err = neumaier_sum_f64(sq_errs);
+            sum_ref = neumaier_sum_f64(sq_orig);
+            mse = sum_err / f64(orig.len);
+            rel_l2_err = if sum_ref > 0.0 { sqrt_pos(sum_err) / sqrt_pos(sum_ref) } else { 0.0 };
+            AwqQuantStats(
+                mse:,
+                rmse: sqrt_pos(mse),
+                max_abs_err: mx,
+                rel_l2_err:,
+                compression_ratio: 16.0 / (4.0 + 20.0 / f64(mat.group_size)),
+            )
+        },
+    }
+}
