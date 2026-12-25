@@ -9,7 +9,7 @@
 #   scripts/build_pure_zed_release.sh sync-version --tag <tag> [--version-file <path>]
 #   scripts/build_pure_zed_release.sh bootstrap [--bootstrap-tag <tag>] [--bootstrap-sha256 <hex>] [--allow-latest] [--out <path>]
 #   scripts/build_pure_zed_release.sh build-native --target <id> --tag <tag> [options]
-#   scripts/build_pure_zed_release.sh test-suite --bin-dir <dir> [--runner <cmd>] [--ext <.exe>]
+#   scripts/build_pure_zed_release.sh test-suite --bin-dir <dir> [--runner <cmd>] [--ext <.exe>] [--tag <tag>]
 #   scripts/build_pure_zed_release.sh build-wasi --tag <tag> [--bootstrap-bin <path>] [--bootstrap-tag <tag>] [--bootstrap-sha256 <hex>] [--allow-latest] [--out-dir <dir>]
 set -euo pipefail
 
@@ -88,6 +88,7 @@ cleanup_on_exit() {
     _CLEANUP_WASI_STAGE=""
   fi
 }
+trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap cleanup_on_exit EXIT
@@ -444,6 +445,63 @@ emit_boot_obj() {
   fi
 }
 
+link_or_copy_entry() {
+  local src="$1"
+  local dst="$2"
+  local err=""
+  if err="$(ln -s "$src" "$dst" 2>&1)"; then
+    return 0
+  fi
+  echo "warning: symlink failed (${src} -> ${dst}: ${err}); falling back to cp -R" >&2
+  cp -R "$src" "$dst"
+}
+
+verify_cli_version_output() {
+  local tool_bin="$1"
+  local expected_ver="$2"
+  local runner_cmd="${3:-}"
+  local out=""
+  if [ -n "$runner_cmd" ]; then
+    # shellcheck disable=SC2086
+    out="$(ZED_S1_VERIFY_LIVE_ZERO=1 $runner_cmd "$tool_bin" --version | tr -d '\r\n')"
+  else
+    out="$(ZED_S1_VERIFY_LIVE_ZERO=1 "$tool_bin" --version | tr -d '\r\n')"
+  fi
+  echo "  [version] $(basename "$tool_bin"): ${out}"
+  case "$out" in
+    *" ${expected_ver}"|*" ${expected_ver} "*) return 0 ;;
+    *)
+      die "$(basename "$tool_bin") --version printed '${out}', which does not match expected tag version '${expected_ver}'"
+      ;;
+  esac
+}
+
+verify_multicall_versions() {
+  local bin_dir="$1"
+  local expected_ver="$2"
+  local runner_cmd="${3:-}"
+  local ext="${4:-}"
+  local tool
+  for tool in zedc zedi zedsh; do
+    verify_cli_version_output "${bin_dir}/${tool}${ext}" "$expected_ver" "$runner_cmd"
+  done
+}
+
+infer_expected_ver_from_bin_dir() {
+  local bin_dir="$1"
+  local parent_name tag_cand
+  parent_name="$(basename "$(dirname "$bin_dir")")"
+  case "$parent_name" in
+    zedpl-v*-*-*)
+      tag_cand="${parent_name#zedpl-}"
+      tag_cand="${tag_cand%-*-*}"
+      if [ -n "$tag_cand" ] && printf '%s' "${tag_cand#v}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'; then
+        printf '%s\n' "${tag_cand#v}"
+      fi
+      ;;
+  esac
+}
+
 stage_versioned_source_tree() {
   local tag_name="$1"
   local parent_dir="$2"
@@ -462,27 +520,27 @@ stage_versioned_source_tree() {
   for entry in "$REPO_ROOT/zed"/*; do
     base="$(basename "$entry")"
     [ "$base" = "selfhost" ] && continue
-    ln -s "$entry" "$stage_zed/$base" 2>/dev/null || cp -R "$entry" "$stage_zed/$base"
+    link_or_copy_entry "$entry" "$stage_zed/$base"
   done
   for entry in "$REPO_ROOT/zed/selfhost"/*; do
     base="$(basename "$entry")"
     case "$base" in
       zedc|zedc_full|stage1_driver) continue ;;
     esac
-    ln -s "$entry" "$stage_selfhost/$base" 2>/dev/null || cp -R "$entry" "$stage_selfhost/$base"
+    link_or_copy_entry "$entry" "$stage_selfhost/$base"
   done
   for entry in "$REPO_ROOT/zed/selfhost/zedc_full"/*; do
     base="$(basename "$entry")"
-    ln -s "$entry" "$stage_zedc_full/$base" 2>/dev/null || cp -R "$entry" "$stage_zedc_full/$base"
+    link_or_copy_entry "$entry" "$stage_zedc_full/$base"
   done
   for entry in "$REPO_ROOT/zed/selfhost/stage1_driver"/*; do
     base="$(basename "$entry")"
-    ln -s "$entry" "$stage_s1/$base" 2>/dev/null || cp -R "$entry" "$stage_s1/$base"
+    link_or_copy_entry "$entry" "$stage_s1/$base"
   done
   for entry in "$REPO_ROOT/zed/selfhost/zedc"/*; do
     base="$(basename "$entry")"
     [ "$base" = "version_info.zed" ] && continue
-    ln -s "$entry" "$stage_zedc/$base" 2>/dev/null || cp -R "$entry" "$stage_zedc/$base"
+    link_or_copy_entry "$entry" "$stage_zedc/$base"
   done
   shopt -u nullglob
 
@@ -554,7 +612,8 @@ cmd_build_native() {
 
   [ -n "$target_id" ] || die "--target is required"
   [ -n "$tag_name" ] || die "--tag is required"
-  validate_release_tag "$tag_name" >/dev/null
+  local expected_ver
+  expected_ver="$(validate_release_tag "$tag_name")"
 
   local ext=""
   if is_windows_target "$target_id"; then ext=".exe"; fi
@@ -582,12 +641,12 @@ cmd_build_native() {
   compile_rt_shim_zero_libm "$cc_bin" "$rt_obj"
   compile_mcp_tty_bridge "$cc_bin" "$tty_obj"
 
-  # R5/P16: Stage a symlink-overlay source tree inside build_dir and inject the
-  # validated release version ONLY into the staged copy of version_info.zed so the
-  # tracked repository file is never mutated (safe under SIGKILL & parallel builds).
+  # R5/P16: Register cleanup path BEFORE staging starts, then build a symlink-overlay
+  # source tree inside build_dir and inject the validated release version ONLY into
+  # the staged copy of version_info.zed so tracked repository files are never mutated.
   local staged_src staged_boot_main
+  _CLEANUP_SRC_STAGE="$build_dir/src_stage"
   staged_src="$(stage_versioned_source_tree "$tag_name" "$build_dir")"
-  _CLEANUP_SRC_STAGE="$staged_src"
   staged_boot_main="$staged_src/zed/selfhost/zedc_full/boot_main.zed"
 
   echo "==> Stage 2: compiling boot_main.zed for ${target_id} via bootstrap zedc (${boot_emit_mode})..."
@@ -620,22 +679,36 @@ cmd_build_native() {
 
   cp "$final_bin" "$stage_dir/bin/zedc${ext}"
   install_multicall_links "$stage_dir/bin" "$target_id"
+  if [ "$target_id" = "$(detect_host_target_id)" ]; then
+    if [ "$run_fixpoint" -eq 1 ] || grep -q 'zedc_full\.main' "$BOOT_MAIN"; then
+      echo "==> Verifying staged CLI version matches release tag (${expected_ver})..."
+      verify_multicall_versions "$stage_dir/bin" "$expected_ver" "" "$ext"
+    fi
+  fi
   cp "$REPO_ROOT/LICENSE" "$REPO_ROOT/README.md" "$stage_dir/"
   cp "$stage_dir/bin/zedc${ext}" "$out_dir/${artifact_name}"
   ls -lh "$stage_dir/bin/"
 }
 
 cmd_test_suite() {
-  local bin_dir="" runner="" ext=""
+  local bin_dir="" runner="" ext="" expected_tag=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --bin-dir) bin_dir="$2"; shift 2 ;;
       --runner) runner="$2"; shift 2 ;;
       --ext) ext="$2"; shift 2 ;;
+      --tag|--expected-version) expected_tag="$2"; shift 2 ;;
       *) die "unknown test-suite argument: $1" ;;
     esac
   done
   [ -n "$bin_dir" ] || die "--bin-dir is required"
+
+  local expected_ver=""
+  if [ -n "$expected_tag" ]; then
+    expected_ver="$(validate_release_tag "$expected_tag")"
+  else
+    expected_ver="$(infer_expected_ver_from_bin_dir "$bin_dir")"
+  fi
 
   local bin="$bin_dir/zedc${ext}"
   local zedi="$bin_dir/zedi${ext}"
@@ -705,9 +778,13 @@ cmd_test_suite() {
 
   cd "$REPO_ROOT"
   echo "==> Verifying multicall personas (zedc, zedi, zedsh)..."
-  run_tool "$bin" --version
-  run_tool "$zedi" --version
-  run_tool "$zedsh" --version
+  if [ -n "$expected_ver" ]; then
+    verify_multicall_versions "$bin_dir" "$expected_ver" "$runner" "$ext"
+  else
+    run_tool "$bin" --version
+    run_tool "$zedi" --version
+    run_tool "$zedsh" --version
+  fi
   run_tool "$bin" info --json
   run_tool "$bin" targets
   assert_exact_stdout "zedi -e '20 + 22'" "42" "$zedi" -e '20 + 22'
@@ -850,12 +927,16 @@ cmd_build_wasi() {
     "$wasi_main" -o "$out_wasm"
   wasm-validate "$out_wasm"
 
-  local expected_ver wasi_ver
+  local expected_ver wasi_ver wasi_ver_json
   expected_ver="$(validate_release_tag "$tag_name")"
   wasi_ver="$(wasmtime run "$out_wasm" version | tr -d '\r\n')"
   echo "wasi_ver=$wasi_ver"
-  if ! printf '%s\n' "$wasi_ver" | grep -Fq "zed-wasi ${expected_ver}"; then
+  if [ "$wasi_ver" != "zed-wasi ${expected_ver} (pure-zed wasm32-wasip1)" ]; then
     die "WASI binary printed version '${wasi_ver}' which does not match expected tag version '${expected_ver}'"
+  fi
+  wasi_ver_json="$(wasmtime run "$out_wasm" version --json | tr -d '\r\n')"
+  if ! printf '%s\n' "$wasi_ver_json" | grep -Fq "\"version\":\"${expected_ver}\""; then
+    die "WASI binary JSON version '${wasi_ver_json}' does not match expected tag version '${expected_ver}'"
   fi
 
   # Run cross-OS/ISA syscall tests and WASI smoke execution under wasmtime.
@@ -876,7 +957,7 @@ cmd_build_wasi() {
   test "$wasi_smoke" = "42"
 
   # Run pure-Zed WASI test suite via freshly built host zedc + wasmtime validation.
-  cmd_test_suite --bin-dir "$host_stage/bin"
+  cmd_test_suite --bin-dir "$host_stage/bin" --tag "$tag_name"
 }
 
 cmd_resolve_tag() {
