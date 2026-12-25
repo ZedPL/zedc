@@ -1,0 +1,498 @@
+//! Pure-Zed (`PortCaps = []`) Cascaded Shadow Map (CSM) frustum splits, light-space projection matrices, and
+//! bilinearly weighted 4x4 PCF depth filtering for `vrooom` (`zed/lib/gfx/shadow_pcf_csm.zed`).
+//!
+//! Provides [csm_compute_splits], [csm_frustum_slice_corners], [csm_light_view_matrix],
+//! [csm_ortho_matrix_vk], [csm_build_cascades], [csm_select_cascade], [csm_compute_depth_bias],
+//! [pcf_filter_4x4], and [csm_sample_shadow].
+
+PortCaps = [];
+
+import math.{exp_det_f64, sin_det_f64, sqrt_newton_f64};
+
+/// Maximum supported number of shadow cascades (`8`).
+CSM_MAX_CASCADES = 8;
+
+/// Maximum supported shadow map width or height in texels (`4096`).
+CSM_MAX_MAP_DIM = 4096;
+
+/// Width and height of the PCF filter kernel in texels (`4`, i.e. `4x4 = 16` taps).
+CSM_PCF_KERNEL_SIZE = 4;
+
+/// Numerical tolerance for degenerate vectors and extents (`1e-9`).
+CSM_EPS = 1e-9;
+
+/// Fail-closed error atoms returned by CSM split, matrix, shadow map, and PCF filtering operations.
+type CsmErr = #invalidConfig
+    | #invalidCamera
+    | #invalidLight
+    | #invalidCascade
+    | #invalidMap
+    | #nonFinite
+    | #lengthMismatch
+    | #outOfBounds;
+
+/// Sampling policy for shadow map coordinates outside `[0, 1] x [0, 1]`.
+type BorderMode = #litOutside | #shadowOutside | #clampEdge;
+
+/// 3D Cartesian vector or point in world or light space.
+struct Vec3 { x: f64, y: f64, z: f64 }
+
+/// Row-major `4x4` transformation matrix stored as a 16-element flat array (`m[row * 4 + col]`).
+struct Mat4 { m: [f64] }
+
+/// Perspective camera frustum parameters used to derive cascade slices and corners.
+struct CameraFrustum {
+    eye: Vec3,
+    forward: Vec3,
+    up: Vec3,
+    fov_y_rad: f64,
+    aspect: f64,
+    near_z: f64,
+    far_z: f64,
+}
+
+/// Configuration for CSM cascade partitioning, stabilization, depth biasing, and border handling.
+struct CsmConfig {
+    num_cascades: int,
+    split_lambda: f64,
+    shadow_map_size: int,
+    z_pullback: f64,
+    stabilize_texels: bool,
+    depth_bias: f64,
+    slope_bias: f64,
+    border_mode: BorderMode,
+}
+
+/// View-space depth range `[near_z, far_z]` for a single cascade slice.
+struct CascadeSplit { index: int, near_z: f64, far_z: f64 }
+
+/// Precomputed light-space matrices and orthographic bounds for a single shadow cascade.
+struct CascadeMatrix {
+    index: int,
+    split_near: f64,
+    split_far: f64,
+    light_view: Mat4,
+    light_proj: Mat4,
+    light_view_proj: Mat4,
+    world_units_per_texel: f64,
+    ortho_min: Vec3,
+    ortho_max: Vec3,
+}
+
+/// Single-cascade 2D depth buffer storing normalized Vulkan `[0, 1]` light-space depths.
+struct ShadowMap { width: int, height: int, depth: [f64] }
+
+/// Result of [csm_sample_shadow], including selected cascade, filtered visibility, and shadow UV/depth.
+struct ShadowSample {
+    cascade_index: int,
+    visibility: f64,
+    uv_x: f64,
+    uv_y: f64,
+    depth_ref: f64,
+    in_bounds: bool,
+}
+
+local is_fin(x: f64) -> bool = x == x && x - x == 0.0;
+
+local fin3(a: f64, b: f64, c: f64) -> bool = is_fin(a) && is_fin(b) && is_fin(c);
+
+local in_01(x: f64) -> bool = is_fin(x) && x >= 0.0 && x <= 1.0;
+
+local min_f(a: f64, b: f64) -> f64 = if a < b { a } else { b };
+
+local max_f(a: f64, b: f64) -> f64 = if a > b { a } else { b };
+
+local clamp_f(v: f64, lo: f64, hi: f64) -> f64 = if v < lo { lo } else if v > hi { hi } else { v };
+
+local floor_i(x: f64) -> int = if f64(int(x)) > x { int(x) - 1 } else { int(x) };
+
+local v3_ok(v: Vec3) -> bool = fin3(v.x, v.y, v.z);
+
+local v3_nz(v: Vec3) -> bool = vec3_dot(v, v) > CSM_EPS * CSM_EPS;
+
+local sqrt_f(x: f64) -> f64 = if x <= 0.0 { 0.0 } else {
+    sqrt_newton_f64(x) else #domainError -> @sentinel 0.0
+};
+
+local norm_raw(v: Vec3) -> Vec3 {
+    inv = 1.0 / sqrt_f(vec3_dot(v, v));
+    vec3(v.x * inv, v.y * inv, v.z * inv)
+}
+
+local ok_dim(w: int, h: int) -> bool = w >= 1 && h >= 1 && w <= CSM_MAX_MAP_DIM && h <= CSM_MAX_MAP_DIM;
+
+local smap_ok(s: ShadowMap) -> bool = ok_dim(s.width, s.height) && s.depth.len == s.width * s.height;
+
+local ln_pos(x: f64) -> f64 {
+    r = loop _s {
+        initial .v = x;
+        initial .k = 0;
+        while v > 1.4142135623730951 || v < 0.7071067811865476;
+        (v', k') = if v > 1.4142135623730951 { (v * 0.5, k + 1) } else { (v * 2.0, k - 1) };
+    };
+    t = (r.v - 1.0) / (r.v + 1.0);
+    acc = loop i {
+        initial .s = 0.0;
+        initial .p = t;
+        while i < 10;
+        (s', p') = (s + p / f64(2 * i + 1), p * t * t);
+    }.s;
+    2.0 * acc + f64(r.k) * 0.6931471805599453
+}
+
+local valid_mat4(mat: Mat4) -> bool = if mat.m.len != 16 { false } else {
+    loop i {
+        initial .ok = true;
+        while i < 16 && ok;
+        ok' = is_fin(mat.m[i]);
+    }.ok
+};
+
+local valid_cfg(c: CsmConfig) -> bool {
+    a = c.num_cascades >= 1 && c.num_cascades <= CSM_MAX_CASCADES && ok_dim(c.shadow_map_size, 1);
+    b = in_01(c.split_lambda) && fin3(c.z_pullback, c.depth_bias, c.slope_bias);
+    a && b && c.z_pullback >= 0.0 && c.depth_bias >= 0.0 && c.slope_bias >= 0.0
+}
+
+local valid_cam(cam: CameraFrustum) -> bool {
+    cr = vec3_cross(cam.forward, cam.up);
+    ok1 = v3_ok(cam.eye) && v3_ok(cam.forward) && v3_ok(cam.up);
+    ok2 = ok1 && v3_nz(cam.forward) && v3_nz(cr);
+    ok3 = fin3(cam.fov_y_rad, cam.aspect, cam.near_z) && is_fin(cam.far_z) && cam.aspect > 0.0;
+    ok2 && ok3 && cam.fov_y_rad >= 0.01 && cam.fov_y_rad <= 3.10 && cam.near_z > 0.0 && cam.far_z > cam.near_z
+}
+
+/// Constructs a 3D [Vec3] from Cartesian components `(x, y, z)`.
+vec3(x: f64, y: f64, z: f64) -> Vec3 = Vec3(x:, y:, z:);
+
+/// Computes the Euclidean dot product of [a] and [b].
+vec3_dot(a: Vec3, b: Vec3) -> f64 = a.x * b.x + a.y * b.y + a.z * b.z;
+
+/// Computes the right-handed 3D cross product `a x b`.
+vec3_cross(a: Vec3, b: Vec3) -> Vec3 = vec3(
+    a.y * b.z - a.z * b.y,
+    a.z * b.x - a.x * b.z,
+    a.x * b.y - a.y * b.x,
+);
+
+/// Normalizes [v] to unit length, failing closed with `#nonFinite` or `#invalidLight` if degenerate.
+vec3_normalize(v: Vec3) -> Vec3 | CsmErr = if !v3_ok(v) { #nonFinite } else if !v3_nz(v) {
+    #invalidLight
+} else { norm_raw(v) };
+
+local mat4_mul_raw(a: Mat4, b: Mat4) -> Mat4 = Mat4(
+    m: loop idx {
+        initial .acc = [];
+        while idx < 16;
+        (r, c) = (idx div 4, idx mod 4);
+        s = a.m[r * 4] * b.m[c]
+            + a.m[r * 4 + 1] * b.m[4 + c]
+            + a.m[r * 4 + 2] * b.m[8 + c]
+            + a.m[r * 4 + 3] * b.m[12 + c];
+        acc' = acc.push(s);
+    }.acc,
+);
+
+/// Multiplies two row-major `4x4` matrices `[a] * [b]`, returning `#invalidCascade` on invalid input.
+mat4_mul(a: Mat4, b: Mat4) -> Mat4 | CsmErr = if !valid_mat4(a) || !valid_mat4(b) { #invalidCascade } else {
+    mat4_mul_raw(a, b)
+};
+
+local mat4_xform_raw(m: Mat4, p: Vec3) -> (f64, f64, f64, f64) = (
+    m.m[0] * p.x + m.m[1] * p.y + m.m[2] * p.z + m.m[3],
+    m.m[4] * p.x + m.m[5] * p.y + m.m[6] * p.z + m.m[7],
+    m.m[8] * p.x + m.m[9] * p.y + m.m[10] * p.z + m.m[11],
+    m.m[12] * p.x + m.m[13] * p.y + m.m[14] * p.z + m.m[15],
+);
+
+/// Projects world-space [world_pos] via [vp] into shadow UV `(x, y)` in `[0, 1]^2` and depth `z` in `[0, 1]`.
+project_world_to_shadow_uv(vp: Mat4, world_pos: Vec3) -> Vec3 | CsmErr = if !v3_ok(world_pos) {
+    #nonFinite
+} else if !valid_mat4(vp) { #invalidCascade } else {
+    (cx, cy, cz, cw) = mat4_xform_raw(vp, world_pos);
+    if cw >= 0.0 - CSM_EPS && cw <= CSM_EPS { #invalidCascade } else {
+        vec3(0.5 * (cx / cw) + 0.5, 0.5 * (cy / cw) + 0.5, cz / cw)
+    }
+};
+
+/// Returns the default `vrooom` [CsmConfig] (`4` cascades, `lambda = 0.75`, `1024^2` texel-stabilized maps).
+csm_default_config() -> CsmConfig = CsmConfig(
+    num_cascades: 4,
+    split_lambda: 0.75,
+    shadow_map_size: 1024,
+    z_pullback: 50.0,
+    stabilize_texels: true,
+    depth_bias: 0.0005,
+    slope_bias: 0.002,
+    border_mode: #litOutside,
+);
+
+local compute_splits_raw(near_z: f64, far_z: f64, n: int, lam: f64) -> [CascadeSplit] {
+    (ln_r, span, inv_m) = (ln_pos(far_z / near_z), far_z - near_z, 1.0 / f64(n));
+    loop i {
+        initial .acc = [];
+        initial .prev = near_z;
+        while i < n;
+        nz = if i + 1 == n { far_z } else {
+            p = f64(i + 1) * inv_m;
+            lam * (near_z * exp_det_f64(p * ln_r)) + (1.0 - lam) * (near_z + span * p)
+        };
+        (acc', prev') = (acc.push(CascadeSplit(index: i, near_z: prev, far_z: nz)), nz);
+    }.acc
+}
+
+/// Computes [num_cascades] Practical Split Scheme depth slices between [near_z] and [far_z] with [lambda].
+csm_compute_splits(near_z: f64, far_z: f64, num_cascades: int, lambda: f64) -> [CascadeSplit] | CsmErr {
+    ok = fin3(near_z, far_z, lambda) && near_z > 0.0 && far_z > near_z && in_01(lambda);
+    if !ok || num_cascades < 1 || num_cascades > CSM_MAX_CASCADES { #invalidConfig } else {
+        compute_splits_raw(near_z, far_z, num_cascades, lambda)
+    }
+}
+
+local frustum_corners_raw(cam: CameraFrustum, sn: f64, sf: f64) -> [Vec3] {
+    (fwd, rt) = (norm_raw(cam.forward), norm_raw(vec3_cross(norm_raw(cam.forward), cam.up)));
+    (up, e) = (vec3_cross(rt, fwd), cam.eye);
+    th = sin_det_f64(0.5 * cam.fov_y_rad) / sin_det_f64(0.5 * cam.fov_y_rad + 1.5707963267948966);
+    loop idx {
+        initial .acc = [];
+        while idx < 8;
+        d = if idx < 4 { sn } else { sf };
+        (hh, hw) = (d * th, d * th * cam.aspect);
+        (sx, sy) = (
+            if idx mod 2 == 0 { 0.0 - hw } else { hw },
+            if idx div 2 mod 2 == 0 { 0.0 - hh } else { hh },
+        );
+        px = e.x + fwd.x * d + rt.x * sx + up.x * sy;
+        py = e.y + fwd.y * d + rt.y * sx + up.y * sy;
+        pz = e.z + fwd.z * d + rt.z * sx + up.z * sy;
+        acc' = acc.push(vec3(px, py, pz));
+    }.acc
+}
+
+/// Computes the 8 world-space corners (`BL, BR, TL, TR` near then far) of frustum slice
+/// `[slice_near, slice_far]`.
+csm_frustum_slice_corners(cam: CameraFrustum, slice_near: f64, slice_far: f64) -> [Vec3] | CsmErr {
+    ok = is_fin(slice_near) && is_fin(slice_far) && slice_near > 0.0 && slice_far > slice_near;
+    if !valid_cam(cam) { #invalidCamera } else if !ok { #invalidConfig } else {
+        frustum_corners_raw(cam, slice_near, slice_far)
+    }
+}
+
+local light_view_raw(center: Vec3, light_dir: Vec3) -> Mat4 {
+    fwd = norm_raw(light_dir);
+    up_ref = if fwd.y > 0.99 || fwd.y < -0.99 { vec3(0.0, 0.0, 1.0) } else { vec3(0.0, 1.0, 0.0) };
+    rt = norm_raw(vec3_cross(up_ref, fwd));
+    up = vec3_cross(fwd, rt);
+    (tx, ty, tz) = (0.0 - vec3_dot(rt, center), 0.0 - vec3_dot(up, center), 0.0 - vec3_dot(fwd, center));
+    Mat4(m: [rt.x, rt.y, rt.z, tx, up.x, up.y, up.z, ty, fwd.x, fwd.y, fwd.z, tz, 0.0, 0.0, 0.0, 1.0])
+}
+
+/// Builds a light-space view [Mat4] centered at [center] looking along normalized [light_dir].
+csm_light_view_matrix(center: Vec3, light_dir: Vec3) -> Mat4 | CsmErr {
+    if !v3_ok(center) || !v3_ok(light_dir) { #nonFinite } else if !v3_nz(light_dir) { #invalidLight } else {
+        light_view_raw(center, light_dir)
+    }
+}
+
+local ortho_vk_raw(x0: f64, x1: f64, y0: f64, y1: f64, z0: f64, z1: f64) -> Mat4 {
+    (ix, iy, iz) = (1.0 / (x1 - x0), 1.0 / (y1 - y0), 1.0 / (z1 - z0));
+    (sx, sy, tx, ty, tz) = (2.0 * ix, 2.0 * iy, 0.0 - (x1 + x0) * ix, 0.0 - (y1 + y0) * iy, 0.0 - z0 * iz);
+    Mat4(m: [sx, 0.0, 0.0, tx, 0.0, sy, 0.0, ty, 0.0, 0.0, iz, tz, 0.0, 0.0, 0.0, 1.0])
+}
+
+/// Builds a Vulkan `[0, 1]` depth orthographic projection [Mat4] for
+/// `[min_x..max_x] x [min_y..max_y] x [min_z..max_z]`.
+csm_ortho_matrix_vk(min_x: f64, max_x: f64, min_y: f64, max_y: f64, min_z: f64, max_z: f64) -> Mat4 | CsmErr {
+    ok_s = max_x - min_x > CSM_EPS && max_y - min_y > CSM_EPS && max_z - min_z > CSM_EPS;
+    if !fin3(min_x, max_x, min_y) || !fin3(max_y, min_z, max_z) { #nonFinite } else if !ok_s {
+        #invalidCascade
+    } else { ortho_vk_raw(min_x, max_x, min_y, max_y, min_z, max_z) }
+}
+
+local build_cascade_raw(cam: CameraFrustum, view: Mat4, cfg: CsmConfig, sp: CascadeSplit) -> CascadeMatrix {
+    cs = frustum_corners_raw(cam, sp.near_z, sp.far_z);
+    (fwd, mid) = (norm_raw(cam.forward), 0.5 * (sp.near_z + sp.far_z));
+    ctr = vec3(cam.eye.x + fwd.x * mid, cam.eye.y + fwd.y * mid, cam.eye.z + fwd.z * mid);
+    (lcx, lcy, _, _) = mat4_xform_raw(view, ctr);
+    b = loop i {
+        initial .mn = vec3(1e30, 1e30, 1e30);
+        initial .mx = vec3(-1e30, -1e30, -1e30);
+        initial .r2 = 0.0;
+        while i < 8;
+        (lx, ly, lz, _) = mat4_xform_raw(view, cs[i]);
+        d = vec3(cs[i].x - ctr.x, cs[i].y - ctr.y, cs[i].z - ctr.z);
+        mn' = vec3(min_f(mn.x, lx), min_f(mn.y, ly), min_f(mn.z, lz));
+        mx' = vec3(max_f(mx.x, lx), max_f(mx.y, ly), max_f(mx.z, lz));
+        r2' = max_f(r2, vec3_dot(d, d));
+    };
+    inv_res = 1.0 / f64(cfg.shadow_map_size);
+    (ox0, ox1, oy0, oy1, wupt) = if cfg.stabilize_texels {
+        rad = max_f(sqrt_f(b.r2), CSM_EPS);
+        texel = 2.0 * rad * inv_res;
+        (sx, sy) = (f64(floor_i(lcx / texel)) * texel, f64(floor_i(lcy / texel)) * texel);
+        (sx - rad, sx + rad, sy - rad, sy + rad, texel)
+    } else { (b.mn.x, b.mx.x, b.mn.y, b.mx.y, max_f(b.mx.x - b.mn.x, b.mx.y - b.mn.y) * inv_res) };
+    (oz0, oz1) = (b.mn.z - cfg.z_pullback, b.mx.z);
+    proj = ortho_vk_raw(ox0, ox1, oy0, oy1, oz0, oz1);
+    CascadeMatrix(
+        index: sp.index,
+        split_near: sp.near_z,
+        split_far: sp.far_z,
+        light_view: view,
+        light_proj: proj,
+        light_view_proj: mat4_mul_raw(proj, view),
+        world_units_per_texel: wupt,
+        ortho_min: vec3(ox0, oy0, oz0),
+        ortho_max: vec3(ox1, oy1, oz1),
+    )
+}
+
+/// Builds all shadow [CascadeMatrix] entries for [cam], directional [light_dir], and [cfg].
+csm_build_cascades(cam: CameraFrustum, light_dir: Vec3, cfg: CsmConfig) -> [CascadeMatrix]
+    | CsmErr = if !valid_cfg(cfg) { #invalidConfig } else if !valid_cam(cam) {
+    #invalidCamera
+} else if !v3_ok(light_dir) { #nonFinite } else if !v3_nz(light_dir) { #invalidLight } else {
+    view = light_view_raw(vec3(0.0, 0.0, 0.0), light_dir);
+    splits = compute_splits_raw(cam.near_z, cam.far_z, cfg.num_cascades, cfg.split_lambda);
+    loop i {
+        initial .acc = [];
+        while i < splits.len;
+        acc' = acc.push(build_cascade_raw(cam, view, cfg, splits[i]));
+    }.acc
+};
+
+local select_idx_raw(cs: [CascadeMatrix], d: f64) -> int {
+    r = loop i {
+        initial .f = -1;
+        while i < cs.len && f < 0;
+        f' = if d <= cs[i].split_far { i } else { -1 };
+    }.f;
+    if r < 0 { cs.len - 1 } else { r }
+}
+
+/// Selects the tightest cascade index in [cascades] containing positive [view_depth], or `#outOfBounds`.
+csm_select_cascade(cascades: [CascadeMatrix], view_depth: f64) -> int | CsmErr {
+    if cascades.len == 0 { #invalidCascade } else if !is_fin(view_depth) { #nonFinite } else if view_depth
+        < cascades[0].split_near
+        || view_depth > cascades[cascades.len - 1].split_far { #outOfBounds } else {
+        select_idx_raw(cascades, view_depth)
+    }
+}
+
+/// Creates a [width] by [height] [ShadowMap] cleared to [clear_depth] in `[0, 1]`.
+shadow_map_new(width: int, height: int, clear_depth: f64) -> ShadowMap | CsmErr {
+    if !ok_dim(width, height) { #invalidMap } else if !in_01(clear_depth) { #nonFinite } else {
+        buf = loop i {
+            initial .a = [];
+            while i < width * height;
+            a' = a.push(clear_depth);
+        }.a;
+        ShadowMap(width:, height:, depth: buf)
+    }
+}
+
+/// Wraps row-major [depths] into a validated [width] by [height] [ShadowMap].
+shadow_map_from_depths(width: int, height: int, depths: [f64]) -> ShadowMap | CsmErr {
+    if !ok_dim(width, height) { #invalidMap } else if depths.len != width * height { #lengthMismatch } else {
+        ok_v = loop i {
+            initial .ok = true;
+            while i < depths.len && ok;
+            ok' = in_01(depths[i]);
+        }.ok;
+        if !ok_v { #nonFinite } else { ShadowMap(width:, height:, depth: depths) }
+    }
+}
+
+/// Returns an updated [ShadowMap] with texel `(x, y)` set to [depth] in `[0, 1]`.
+shadow_map_set_texel(smap: ShadowMap, x: int, y: int, depth: f64) -> ShadowMap | CsmErr = if !smap_ok(smap) {
+    #invalidMap
+} else if !in_01(depth) { #nonFinite } else if x < 0 || x >= smap.width || y < 0 || y >= smap.height {
+    #outOfBounds
+} else {
+    idx = y * smap.width + x;
+    next = if idx >= 0 && idx < smap.depth.len {
+        smap.depth.set(idx, depth) else #outOfBounds -> @sentinel smap.depth
+    } else { smap.depth };
+    ShadowMap(width: smap.width, height: smap.height, depth: next)
+};
+
+/// Reads the stored depth value at integer texel `(x, y)` in [smap], or `#outOfBounds`.
+shadow_map_sample_depth(smap: ShadowMap, x: int, y: int) -> f64 | CsmErr = if !smap_ok(smap) {
+    #invalidMap
+} else if x < 0 || x >= smap.width || y < 0 || y >= smap.height { #outOfBounds } else {
+    smap.depth[y * smap.width + x]
+};
+
+/// Computes slope-scaled depth bias `base_bias + slope_bias * (1 - clamp(n_dot_l, 0, 1))`.
+csm_compute_depth_bias(n_dot_l: f64, base_bias: f64, slope_bias: f64) -> f64 | CsmErr = if !fin3(
+    n_dot_l,
+    base_bias,
+    slope_bias,
+) { #nonFinite } else if base_bias < 0.0 || slope_bias < 0.0 { #invalidConfig } else {
+    base_bias + slope_bias * (1.0 - clamp_f(n_dot_l, 0.0, 1.0))
+};
+
+local pcf_4x4_raw(s: ShadowMap, uv_x: f64, uv_y: f64, ref_z: f64, border: BorderMode) -> f64 {
+    (gx, gy) = (uv_x * f64(s.width) - 0.5, uv_y * f64(s.height) - 0.5);
+    (ix, iy) = (floor_i(gx), floor_i(gy));
+    (fx, fy) = (gx - f64(ix), gy - f64(iy));
+    weighted = loop tap {
+        initial .acc = 0.0;
+        while tap < 16;
+        (sx, sy) = (tap mod 4, tap div 4);
+        (tx, ty) = (ix + sx - 1, iy + sy - 1);
+        cx = if tx < 0 { 0 } else if tx >= s.width { s.width - 1 } else { tx };
+        cy = if ty < 0 { 0 } else if ty >= s.height { s.height - 1 } else { ty };
+        v = if tx != cx || ty != cy {
+            match border {
+                #litOutside -> 1.0,
+                #shadowOutside -> 0.0,
+                #clampEdge -> if ref_z <= s.depth[cy * s.width + cx] { 1.0 } else { 0.0 },
+            }
+        } else if ref_z <= s.depth[ty * s.width + tx] { 1.0 } else { 0.0 };
+        wx = if sx == 0 { 1.0 - fx } else if sx == 3 { fx } else { 1.0 };
+        wy = if sy == 0 { 1.0 - fy } else if sy == 3 { fy } else { 1.0 };
+        acc' = acc + wx * wy * v;
+    }.acc;
+    clamp_f(weighted / 9.0, 0.0, 1.0)
+}
+
+/// Evaluates bilinearly weighted `4x4` PCF depth comparison on [smap] at `(uv_x, uv_y)` vs [ref_depth].
+pcf_filter_4x4(smap: ShadowMap, uv_x: f64, uv_y: f64, ref_depth: f64, border: BorderMode) -> f64
+    | CsmErr = if !smap_ok(smap) { #invalidMap } else if !fin3(uv_x, uv_y, ref_depth) { #nonFinite } else {
+    pcf_4x4_raw(smap, uv_x, uv_y, ref_depth, border)
+};
+
+/// Evaluates CSM visibility for [world_pos] at [view_depth] and [n_dot_l] via [cascades] and [maps].
+csm_sample_shadow(
+    cascades: [CascadeMatrix],
+    maps: [ShadowMap],
+    cfg: CsmConfig,
+    world_pos: Vec3,
+    view_depth: f64,
+    n_dot_l: f64,
+) -> ShadowSample | CsmErr {
+    ok_f = v3_ok(world_pos) && is_fin(view_depth) && is_fin(n_dot_l);
+    if !valid_cfg(cfg) { #invalidConfig } else if cascades.len == 0 { #invalidCascade } else if cascades.len
+        != maps.len { #lengthMismatch } else if !ok_f { #nonFinite } else if view_depth
+        < cascades[0].split_near
+        || view_depth > cascades[cascades.len - 1].split_far { #outOfBounds } else {
+        idx = select_idx_raw(cascades, view_depth);
+        (smap, vp) = (maps[idx], cascades[idx].light_view_proj);
+        if !smap_ok(smap) { #invalidMap } else if !valid_mat4(vp) { #invalidCascade } else {
+            (cx, cy, cz, cw) = mat4_xform_raw(vp, world_pos);
+            if cw >= 0.0 - CSM_EPS && cw <= CSM_EPS { #invalidCascade } else {
+                (ux, uy, uz) = (0.5 * (cx / cw) + 0.5, 0.5 * (cy / cw) + 0.5, cz / cw);
+                ref_z = uz - (cfg.depth_bias + cfg.slope_bias * (1.0 - clamp_f(n_dot_l, 0.0, 1.0)));
+                ShadowSample(
+                    cascade_index: idx,
+                    visibility: pcf_4x4_raw(smap, ux, uy, ref_z, cfg.border_mode),
+                    uv_x: ux,
+                    uv_y: uy,
+                    depth_ref: ref_z,
+                    in_bounds: in_01(ux) && in_01(uy) && in_01(ref_z),
+                )
+            }
+        }
+    }
+}

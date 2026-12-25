@@ -1,0 +1,499 @@
+//! Pure-Zed (`PortCaps = []`) Vulkan command buffer ring, recorder, render-pass state machine, pipeline
+//! barrier dependency validator, and redundant-state differ for `vrooom`
+//! (`zed/lib/gfx/command_buffer_ring.zed`).
+//!
+//! Provides N-frame-in-flight ring lifecycle management ([ring_new], [ring_acquire], [ring_commit],
+//! [ring_submit], [ring_signal_fence]), render-pass/subpass state transitions ([cmd_begin_render_pass],
+//! [cmd_next_subpass], [cmd_end_render_pass]), Vulkan stage/access/layout/self-dependency barrier checks
+//! ([validate_barrier], [cmd_pipeline_barrier]), and state-diffing draw/dispatch recording ([state_diff],
+//! [cmd_apply_state], [cmd_bind_pipeline], [cmd_draw], [cmd_draw_indexed], [cmd_dispatch]).
+
+PortCaps = [];
+
+/// Maximum frames-in-flight slot count for [ring_new] (`1..=16`).
+RING_MAX_SLOTS = 16;
+
+/// Vulkan pipeline stage bitmask flags (`STAGE_TOP_OF_PIPE` through `STAGE_ALL_COMMANDS`).
+STAGE_TOP_OF_PIPE = 1;
+
+STAGE_VERTEX_INPUT = 2;
+
+STAGE_VERTEX_SHADER = 4;
+
+STAGE_DEPTH_STENCIL = 8;
+
+STAGE_FRAGMENT_SHADER = 16;
+
+STAGE_COLOR_ATTACHMENT = 32;
+
+STAGE_COMPUTE_SHADER = 64;
+
+STAGE_TRANSFER = 128;
+
+STAGE_BOTTOM_OF_PIPE = 256;
+
+STAGE_HOST = 512;
+
+STAGE_ALL_GRAPHICS = 0x003E;
+
+STAGE_ALL_COMMANDS = 0x03FF;
+
+/// Vulkan memory access bitmask flags (`ACCESS_VERTEX_READ` through `ACCESS_ALL_VALID`).
+ACCESS_VERTEX_READ = 1;
+
+ACCESS_SHADER_READ = 2;
+
+ACCESS_SHADER_WRITE = 4;
+
+ACCESS_COLOR_READ = 8;
+
+ACCESS_COLOR_WRITE = 16;
+
+ACCESS_DEPTH_READ = 32;
+
+ACCESS_DEPTH_WRITE = 64;
+
+ACCESS_TRANSFER_READ = 128;
+
+ACCESS_TRANSFER_WRITE = 256;
+
+ACCESS_HOST_RW = 512;
+
+ACCESS_ALL_VALID = 0x03FF;
+
+/// State-diff bitmask flags returned by [state_diff].
+DIFF_GFX_PIPELINE = 1;
+
+DIFF_COMPUTE_PIPELINE = 2;
+
+DIFF_DESC_SET0 = 4;
+
+DIFF_DESC_SET1 = 8;
+
+DIFF_VERTEX_BUF = 16;
+
+DIFF_INDEX_BUF = 32;
+
+DIFF_VIEWPORT = 64;
+
+DIFF_SCISSOR = 128;
+
+/// Command buffer lifecycle states (`#initial -> #recording -> #executable -> #pending`).
+type CmdState = #initial | #recording | #executable | #pending | #invalid;
+
+/// Vulkan pipeline bind points for [cmd_bind_pipeline].
+type PipelineBindPoint = #graphics | #compute;
+
+/// Vulkan image layouts supported by [BarrierDesc] and [layout_allowed_access].
+type ImageLayout = #undef | #general | #colorAtt | #depthAtt | #shaderRead | #xferSrc | #xferDst | #present;
+
+/// Recorded Vulkan command opcodes stored in [RecordedCmd].
+type CmdOp = #rpBegin | #rpNext | #rpEnd | #pipe | #ds | #buf | #rect | #draw | #drawIdx | #disp | #barrier;
+
+/// Fail-closed error atoms returned by ring, render-pass, state-binding, and barrier operations.
+type CmdErr = #invalidArg
+    | #invalidState
+    | #ringBusy
+    | #staleGeneration
+    | #invalidEpoch
+    | #renderPassActive
+    | #notInRenderPass
+    | #invalidSubpass
+    | #noPipelineBound
+    | #noIndexBuffer
+    | #invalidBarrier
+    | #missingSelfDep
+    | #corruptState;
+
+/// Integer 2D rectangle used for dynamic viewport and scissor state in [BoundState].
+struct Rect2D { x: int = 0, y: int = 0, w: int = 0, h: int = 0 }
+
+/// Compact recorded Vulkan command packet ([op] plus up to 4 integer payload words).
+struct RecordedCmd { op: CmdOp = #draw, a0: int = 0, a1: int = 0, a2: int = 0, a3: int = 0 }
+
+/// Tracked pipeline, descriptor, vertex/index buffer, viewport, and scissor state for diffing.
+struct BoundState {
+    gfx_pipe: int = -1,
+    cmp_pipe: int = -1,
+    ds0: int = -1,
+    ds1: int = -1,
+    vbuf: int = -1,
+    voff: int = 0,
+    ibuf: int = -1,
+    ity: int = 0,
+    vp: Rect2D = Rect2D(),
+    sc: Rect2D = Rect2D(),
+}
+
+/// Render-pass descriptor specifying [pass_id], [subpasses], [color_mask], and [self_dep].
+struct RenderPassDesc { pass_id: int = 0, subpasses: int = 1, color_mask: int = 1, self_dep: int = 0 }
+
+/// Pipeline memory/image barrier descriptor validated by [validate_barrier].
+struct BarrierDesc {
+    src_st: int = 0,
+    dst_st: int = 0,
+    src_acc: int = 0,
+    dst_acc: int = 0,
+    old_lay: ImageLayout = #undef,
+    new_lay: ImageLayout = #undef,
+    img_id: int = -1,
+}
+
+/// Recorded command buffer with lifecycle [state], render-pass tracking, and diffing telemetry.
+struct CmdBuffer {
+    slot_idx: int = 0,
+    generation: int = 0,
+    state: CmdState = #initial,
+    submit_epoch: int = 0,
+    in_rp: bool = false,
+    pass_id: int = -1,
+    subpass: int = -1,
+    subpasses: int = 0,
+    self_dep: int = 0,
+    bound: BoundState = BoundState(),
+    cmds: [RecordedCmd] = [],
+    draws: int = 0,
+    disp: int = 0,
+    barriers: int = 0,
+    binds: int = 0,
+    skips: int = 0,
+}
+
+/// Fixed-capacity ring buffer of frames-in-flight [CmdBuffer] slots synchronized by fence epochs.
+struct CmdRing { slots: [CmdBuffer] = [], head: int = 0, submitted_epoch: int = 0, completed_epoch: int = 0 }
+
+/// Result of [ring_acquire]: updated [ring], acquired [slot_idx], and recording [cmd].
+struct RingAcquireOut { ring: CmdRing = CmdRing(), slot_idx: int = 0, cmd: CmdBuffer = CmdBuffer() }
+
+/// Result of [ring_submit]: updated [ring] and assigned monotonic fence [epoch].
+struct RingSubmitOut { ring: CmdRing = CmdRing(), epoch: int = 0 }
+
+local has_bit(m: int, b: int) -> bool = bitAnd(m, b) != 0;
+
+local bif(c: bool, v: int) -> int = if c { v } else { 0 };
+
+local req(a: Rect2D, b: Rect2D) -> bool = a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h;
+
+local c4(op: CmdOp, a0: int, a1: int, a2: int, a3: int) -> RecordedCmd = RecordedCmd(op:, a0:, a1:, a2:, a3:);
+
+local sk(cb: CmdBuffer) -> CmdBuffer = cb with { skips = cb.skips + 1 };
+
+local eb(cb: CmdBuffer, nb: BoundState, c: RecordedCmd) -> CmdBuffer = cb with {
+    bound = nb,
+    cmds = cb.cmds.push(c),
+    binds = cb.binds + 1,
+};
+
+local spipe(cb: CmdBuffer, cmp: bool, p: int) -> CmdBuffer = if p < 0 { cb } else if !cmp
+    && cb.bound.gfx_pipe == p { sk(cb) } else if !cmp {
+    eb(cb, cb.bound with { gfx_pipe = p }, c4(#pipe, 0, p, 0, 0))
+} else if cb.bound.cmp_pipe == p { sk(cb) } else {
+    eb(cb, cb.bound with { cmp_pipe = p }, c4(#pipe, 1, p, 0, 0))
+};
+
+local sds(cb: CmdBuffer, s: int, id: int) -> CmdBuffer = if id < 0 { cb } else if s == 0
+    && cb.bound.ds0 == id { sk(cb) } else if s == 0 {
+    eb(cb, cb.bound with { ds0 = id }, c4(#ds, 0, id, 0, 0))
+} else if cb.bound.ds1 == id { sk(cb) } else { eb(cb, cb.bound with { ds1 = id }, c4(#ds, 1, id, 0, 0)) };
+
+local sbuf(cb: CmdBuffer, idx: bool, id: int, p: int) -> CmdBuffer = if id < 0 { cb } else if !idx
+    && cb.bound.vbuf == id
+    && cb.bound.voff == p { sk(cb) } else if !idx {
+    eb(cb, cb.bound with { vbuf = id, voff = p }, c4(#buf, 0, id, p, 0))
+} else if cb.bound.ibuf == id && cb.bound.ity == p { sk(cb) } else {
+    eb(cb, cb.bound with { ibuf = id, ity = p }, c4(#buf, 1, id, p, 0))
+};
+
+local srect(cb: CmdBuffer, sc: bool, r: Rect2D) -> CmdBuffer = if r.w <= 0 || r.h <= 0 { cb } else if !sc
+    && req(cb.bound.vp, r) { sk(cb) } else if !sc {
+    eb(cb, cb.bound with { vp = r }, c4(#rect, 0, r.x, r.y, r.w))
+} else if req(cb.bound.sc, r) { sk(cb) } else {
+    eb(cb, cb.bound with { sc = r }, c4(#rect, 1, r.x, r.y, r.w))
+};
+
+local rp_ord(src: int, dst: int) -> bool {
+    st = loop k {
+        initial .hi = 0;
+        initial .lo = 6;
+        while k < 6;
+        b = shl(1, k);
+        (hi', lo') = (if has_bit(src, b) { k } else { hi }, if lo == 6 && has_bit(dst, b) { k } else { lo });
+    };
+    st.lo >= st.hi
+}
+
+local check_barrier(b: BarrierDesc, in_rp: bool, sub: int, sdep: int) -> #ok | CmdErr {
+    s_ok = b.src_st > 0 && b.dst_st > 0 && bitAnd(bitOr(b.src_st, b.dst_st), bitNot(STAGE_ALL_COMMANDS)) == 0;
+    a_ok = b.src_acc >= 0
+        && b.dst_acc >= 0
+        && bitAnd(bitOr(b.src_acc, b.dst_acc), bitNot(ACCESS_ALL_VALID)) == 0;
+    if !s_ok || !a_ok { #invalidBarrier } else if bitAnd(b.src_acc, bitNot(stage_allowed_access(b.src_st)))
+        != 0
+        || bitAnd(b.dst_acc, bitNot(stage_allowed_access(b.dst_st))) != 0 { #invalidBarrier } else if b.img_id
+        >= 0
+        && (b.new_lay == #undef || bitAnd(b.dst_acc, bitNot(layout_allowed_access(b.new_lay))) != 0) {
+        #invalidBarrier
+    } else if !in_rp { #ok } else if sub < 0 || !has_bit(sdep, shl(1, sub)) {
+        #missingSelfDep
+    } else if bitAnd(bitOr(b.src_st, b.dst_st), bitNot(STAGE_ALL_GRAPHICS)) != 0 {
+        #invalidBarrier
+    } else if b.img_id >= 0 && b.old_lay != b.new_lay || !rp_ord(b.src_st, b.dst_st) {
+        #invalidBarrier
+    } else { #ok }
+}
+
+/// Creates a fresh `#initial` [CmdBuffer] tagged with [slot_idx].
+cmd_buffer_new(slot_idx: int) -> CmdBuffer = CmdBuffer(slot_idx:, state: #initial);
+
+/// Computes the `DIFF_*` bitmask of state slots that differ between [cur] and [next].
+state_diff(cur: BoundState, next: BoundState) -> int {
+    vb = cur.vbuf != next.vbuf || cur.voff != next.voff;
+    ib = cur.ibuf != next.ibuf || cur.ity != next.ity;
+    m0 = bitOr(
+        bif(cur.gfx_pipe != next.gfx_pipe, DIFF_GFX_PIPELINE),
+        bif(cur.cmp_pipe != next.cmp_pipe, DIFF_COMPUTE_PIPELINE),
+    );
+    m1 = bitOr(bif(cur.ds0 != next.ds0, DIFF_DESC_SET0), bif(cur.ds1 != next.ds1, DIFF_DESC_SET1));
+    m2 = bitOr(bif(vb, DIFF_VERTEX_BUF), bif(ib, DIFF_INDEX_BUF));
+    m3 = bitOr(bif(!req(cur.vp, next.vp), DIFF_VIEWPORT), bif(!req(cur.sc, next.sc), DIFF_SCISSOR));
+    bitOr(bitOr(m0, m1), bitOr(m2, m3))
+}
+
+/// Transitions [cb] from `#initial` to `#recording`; fails with `#invalidState` otherwise.
+cmd_begin(cb: CmdBuffer) -> CmdBuffer | CmdErr = if cb.state != #initial { #invalidState } else {
+    cb with { state = #recording }
+};
+
+/// Finalizes recording on [cb] into `#executable`; fails if not recording or inside a render pass.
+cmd_end(cb: CmdBuffer) -> CmdBuffer | CmdErr = if cb.state != #recording { #invalidState } else if cb.in_rp {
+    #renderPassActive
+} else { cb with { state = #executable } };
+
+/// Resets a non-pending [CmdBuffer] back to `#initial`, clearing commands, state, and counters.
+cmd_reset(cb: CmdBuffer) -> CmdBuffer | CmdErr = if cb.state == #pending { #invalidState } else {
+    CmdBuffer(slot_idx: cb.slot_idx, generation: cb.generation + 1, state: #initial)
+};
+
+/// Begins a Vulkan render pass described by [rp] on framebuffer [fb_id]; forbids nesting.
+cmd_begin_render_pass(cb: CmdBuffer, rp: RenderPassDesc, fb_id: int) -> CmdBuffer | CmdErr {
+    bad = rp.pass_id < 0 || rp.subpasses < 1 || rp.subpasses > 30 || fb_id < 0;
+    if cb.state != #recording { #invalidState } else if cb.in_rp { #renderPassActive } else if bad {
+        #invalidArg
+    } else {
+        c = c4(#rpBegin, rp.pass_id, fb_id, rp.subpasses, rp.color_mask);
+        cb with {
+            in_rp = true,
+            pass_id = rp.pass_id,
+            subpass = 0,
+            subpasses = rp.subpasses,
+            self_dep = rp.self_dep,
+            cmds = cb.cmds.push(c),
+        }
+    }
+}
+
+/// Advances [cb] to the next subpass inside an active render pass, rejecting subpass overflow.
+cmd_next_subpass(cb: CmdBuffer) -> CmdBuffer | CmdErr = if cb.state != #recording {
+    #invalidState
+} else if !cb.in_rp { #notInRenderPass } else if cb.subpass + 1 >= cb.subpasses { #invalidSubpass } else {
+    nxt = cb.subpass + 1;
+    cb with { subpass = nxt, cmds = cb.cmds.push(c4(#rpNext, cb.pass_id, nxt, 0, 0)) }
+};
+
+/// Ends the active render pass on [cb]; requires reaching the final subpass (`subpasses - 1`).
+cmd_end_render_pass(cb: CmdBuffer) -> CmdBuffer | CmdErr = if cb.state != #recording {
+    #invalidState
+} else if !cb.in_rp { #notInRenderPass } else if cb.subpass != cb.subpasses - 1 { #invalidSubpass } else {
+    c = c4(#rpEnd, cb.pass_id, 0, 0, 0);
+    cb with { in_rp = false, pass_id = -1, subpass = -1, subpasses = 0, self_dep = 0, cmds = cb.cmds.push(c) }
+};
+
+/// Binds a `#graphics` or `#compute` pipeline [pipe_id] with redundant-bind suppression.
+cmd_bind_pipeline(cb: CmdBuffer, bp: PipelineBindPoint, pipe_id: int) -> CmdBuffer | CmdErr = if cb.state
+    != #recording { #invalidState } else if pipe_id < 0 { #invalidArg } else {
+    spipe(cb, bp == #compute, pipe_id)
+};
+
+/// Binds descriptor set [set_id] into [set_slot] (`0` or `1`) with redundant-bind suppression.
+cmd_bind_descriptor_set(cb: CmdBuffer, set_slot: int, set_id: int) -> CmdBuffer | CmdErr = if cb.state
+    != #recording { #invalidState } else if set_slot != 0 && set_slot != 1 || set_id < 0 {
+    #invalidArg
+} else { sds(cb, set_slot, set_id) };
+
+/// Binds vertex buffer [buf_id] at byte [offset] (`>= 0`) with redundant-bind suppression.
+cmd_bind_vertex_buffer(cb: CmdBuffer, buf_id: int, offset: int) -> CmdBuffer | CmdErr = if cb.state
+    != #recording { #invalidState } else if buf_id < 0 || offset < 0 { #invalidArg } else {
+    sbuf(cb, false, buf_id, offset)
+};
+
+/// Binds index buffer [buf_id] with [index_type] (`0` = u16, `1` = u32) and redundant-bind suppression.
+cmd_bind_index_buffer(cb: CmdBuffer, buf_id: int, index_type: int) -> CmdBuffer | CmdErr = if cb.state
+    != #recording { #invalidState } else if buf_id < 0 || index_type != 0 && index_type != 1 {
+    #invalidArg
+} else { sbuf(cb, true, buf_id, index_type) };
+
+/// Sets dynamic viewport rectangle [vp] with redundant-state suppression.
+cmd_set_viewport(cb: CmdBuffer, vp: Rect2D) -> CmdBuffer | CmdErr = if cb.state != #recording {
+    #invalidState
+} else if vp.w <= 0 || vp.h <= 0 { #invalidArg } else { srect(cb, false, vp) };
+
+/// Sets dynamic scissor rectangle [sc] with redundant-state suppression.
+cmd_set_scissor(cb: CmdBuffer, sc: Rect2D) -> CmdBuffer | CmdErr = if cb.state != #recording {
+    #invalidState
+} else if sc.x < 0 || sc.y < 0 || sc.w <= 0 || sc.h <= 0 { #invalidArg } else { srect(cb, true, sc) };
+
+/// Applies all configured (`>= 0` / positive rect) slots of [next] to [cb], emitting only changed bindings.
+cmd_apply_state(cb: CmdBuffer, next: BoundState) -> CmdBuffer | CmdErr {
+    bad = next.vbuf >= 0 && next.voff < 0
+        || next.ibuf >= 0 && next.ity != 0 && next.ity != 1
+        || next.sc.w > 0 && next.sc.h > 0 && (next.sc.x < 0 || next.sc.y < 0);
+    if cb.state != #recording { #invalidState } else if bad { #invalidArg } else {
+        a0 = spipe(spipe(cb, false, next.gfx_pipe), true, next.cmp_pipe);
+        a1 = sds(sds(a0, 0, next.ds0), 1, next.ds1);
+        a2 = sbuf(sbuf(a1, false, next.vbuf, next.voff), true, next.ibuf, next.ity);
+        srect(srect(a2, false, next.vp), true, next.sc)
+    }
+}
+
+/// Records a non-indexed draw inside an active render pass with a bound graphics pipeline.
+cmd_draw(cb: CmdBuffer, vtx: int, inst: int, first_vtx: int) -> CmdBuffer | CmdErr = if cb.state
+    != #recording { #invalidState } else if !cb.in_rp { #notInRenderPass } else if cb.bound.gfx_pipe < 0 {
+    #noPipelineBound
+} else if vtx <= 0 || inst <= 0 || first_vtx < 0 { #invalidArg } else {
+    cb with { cmds = cb.cmds.push(c4(#draw, vtx, inst, first_vtx, 0)), draws = cb.draws + 1 }
+};
+
+/// Records an indexed draw inside an active render pass requiring both graphics pipeline and index buffer.
+cmd_draw_indexed(cb: CmdBuffer, idx: int, inst: int, first_idx: int) -> CmdBuffer | CmdErr = if cb.state
+    != #recording { #invalidState } else if !cb.in_rp { #notInRenderPass } else if cb.bound.gfx_pipe < 0 {
+    #noPipelineBound
+} else if cb.bound.ibuf < 0 { #noIndexBuffer } else if idx <= 0 || inst <= 0 || first_idx < 0 {
+    #invalidArg
+} else { cb with { cmds = cb.cmds.push(c4(#drawIdx, idx, inst, first_idx, 0)), draws = cb.draws + 1 } };
+
+/// Records a compute dispatch outside any render pass with a bound compute pipeline.
+cmd_dispatch(cb: CmdBuffer, gx: int, gy: int, gz: int) -> CmdBuffer | CmdErr = if cb.state != #recording {
+    #invalidState
+} else if cb.in_rp { #renderPassActive } else if cb.bound.cmp_pipe < 0 { #noPipelineBound } else if gx <= 0
+    || gy <= 0
+    || gz <= 0 { #invalidArg } else {
+    cb with { cmds = cb.cmds.push(c4(#disp, gx, gy, gz, 0)), disp = cb.disp + 1 }
+};
+
+/// Returns the union of Vulkan `ACCESS_*` flags legally supported by [stage_mask].
+stage_allowed_access(stage_mask: int) -> int {
+    m = stage_mask;
+    sh = bitOr(bitOr(STAGE_VERTEX_SHADER, STAGE_FRAGMENT_SHADER), STAGE_COMPUTE_SHADER);
+    v0 = bif(has_bit(m, STAGE_VERTEX_INPUT), ACCESS_VERTEX_READ);
+    v1 = bif(bitAnd(m, sh) != 0, bitOr(ACCESS_SHADER_READ, ACCESS_SHADER_WRITE));
+    v2 = bif(has_bit(m, STAGE_COLOR_ATTACHMENT), bitOr(ACCESS_COLOR_READ, ACCESS_COLOR_WRITE));
+    v3 = bif(has_bit(m, STAGE_DEPTH_STENCIL), bitOr(ACCESS_DEPTH_READ, ACCESS_DEPTH_WRITE));
+    v4 = bif(has_bit(m, STAGE_TRANSFER), bitOr(ACCESS_TRANSFER_READ, ACCESS_TRANSFER_WRITE));
+    bitOr(bitOr(bitOr(v0, v1), bitOr(v2, v3)), bitOr(v4, bif(has_bit(m, STAGE_HOST), ACCESS_HOST_RW)))
+}
+
+/// Returns the `ACCESS_*` flags compatible with destination image [layout].
+layout_allowed_access(layout: ImageLayout) -> int = match layout {
+    #general -> ACCESS_ALL_VALID,
+    #colorAtt -> bitOr(ACCESS_COLOR_READ, ACCESS_COLOR_WRITE),
+    #depthAtt -> bitOr(ACCESS_DEPTH_READ, ACCESS_DEPTH_WRITE),
+    #shaderRead -> ACCESS_SHADER_READ,
+    #xferSrc -> ACCESS_TRANSFER_READ,
+    #xferDst -> ACCESS_TRANSFER_WRITE,
+    _ -> 0,
+};
+
+/// Validates Vulkan pipeline barrier [b] against stage/access compatibility, layouts, and render-pass scope.
+validate_barrier(b: BarrierDesc, in_rp: bool, subpass_idx: int, self_dep_mask: int) -> bool
+    | CmdErr = match check_barrier(b, in_rp, subpass_idx, self_dep_mask) { #ok -> true, err -> err };
+
+/// Validates and records a Vulkan pipeline barrier [b] into [cb].
+cmd_pipeline_barrier(cb: CmdBuffer, b: BarrierDesc) -> CmdBuffer | CmdErr = if cb.state != #recording {
+    #invalidState
+} else {
+    match check_barrier(b, cb.in_rp, cb.subpass, cb.self_dep) {
+        #ok -> cb with {
+            cmds = cb.cmds.push(c4(#barrier, b.src_st, b.dst_st, b.img_id, b.dst_acc)),
+            barriers = cb.barriers + 1,
+        },
+        err -> err,
+    }
+};
+
+/// Allocates a new [CmdRing] with [slot_count] frames in flight (`1..=RING_MAX_SLOTS`).
+ring_new(slot_count: int) -> CmdRing | CmdErr = if slot_count < 1 || slot_count > RING_MAX_SLOTS {
+    #invalidArg
+} else { CmdRing(slots: for i in 0..<slot_count { cmd_buffer_new(i) }) };
+
+/// Acquires the next available ring slot, resets it if fence-complete, and transitions it to recording.
+ring_acquire(ring: CmdRing) -> RingAcquireOut | CmdErr {
+    n = ring.slots.len;
+    if n < 1 || ring.head < 0 || ring.head >= n { #corruptState } else {
+        idx = ring.head;
+        cur = ring.slots[idx];
+        avail = cur.state == #initial || cur.state == #pending && cur.submit_epoch <= ring.completed_epoch;
+        if !avail { #ringBusy } else {
+            fresh = CmdBuffer(slot_idx: idx, generation: cur.generation + 1, state: #recording);
+            nr = ring with { slots = ring.slots.set(idx, fresh), head = (idx + 1) mod n };
+            RingAcquireOut(ring: nr, slot_idx: idx, cmd: fresh)
+        }
+    }
+}
+
+/// Commits an updated [CmdBuffer] back into its matching slot in [ring], enforcing generation parity.
+ring_commit(ring: CmdRing, cb: CmdBuffer) -> CmdRing | CmdErr = if cb.slot_idx < 0
+    || cb.slot_idx >= ring.slots.len { #invalidArg } else if ring.slots[cb.slot_idx].generation
+    != cb.generation { #staleGeneration } else { ring with { slots = ring.slots.set(cb.slot_idx, cb) } };
+
+/// Submits an executable [CmdBuffer] at [slot_idx], advancing `submitted_epoch` and marking it pending.
+ring_submit(ring: CmdRing, slot_idx: int) -> RingSubmitOut | CmdErr {
+    if slot_idx < 0 || slot_idx >= ring.slots.len { #invalidArg } else {
+        cb = ring.slots[slot_idx];
+        if cb.state != #executable || cb.in_rp { #invalidState } else {
+            ep = ring.submitted_epoch + 1;
+            pend = cb with { state = #pending, submit_epoch = ep };
+            nr = ring with { slots = ring.slots.set(slot_idx, pend), submitted_epoch = ep };
+            RingSubmitOut(ring: nr, epoch: ep)
+        }
+    }
+}
+
+/// Advances [ring] GPU fence completion monotonically to [epoch], releasing older pending slots.
+ring_signal_fence(ring: CmdRing, epoch: int) -> CmdRing | CmdErr = if epoch < ring.completed_epoch
+    || epoch > ring.submitted_epoch { #invalidEpoch } else { ring with { completed_epoch = epoch } };
+
+/// Counts how many slots in [ring] are currently `#pending` beyond `completed_epoch`.
+ring_in_flight_count(ring: CmdRing) -> int = loop i {
+    initial .cnt = 0;
+    while i < ring.slots.len;
+    s = ring.slots[i];
+    cnt' = if s.state == #pending && s.submit_epoch > ring.completed_epoch { cnt + 1 } else { cnt };
+}.cnt;
+
+/// Verifies internal lifecycle, render-pass, and counter invariants on [cb].
+cmd_verify_invariants(cb: CmdBuffer) -> bool | CmdErr {
+    rp_ok = if cb.in_rp {
+        cb.state == #recording && cb.pass_id >= 0 && cb.subpass >= 0 && cb.subpass < cb.subpasses
+    } else { cb.pass_id == -1 && cb.subpass == -1 };
+    c0 = cb.draws >= 0 && cb.disp >= 0 && cb.barriers >= 0 && cb.binds >= 0 && cb.skips >= 0;
+    if rp_ok && c0 && cb.draws + cb.disp + cb.barriers + cb.binds <= cb.cmds.len { true } else {
+        #corruptState
+    }
+}
+
+/// Verifies ring epoch monotonicity, head bounds, and per-slot invariants across [ring].
+ring_verify_invariants(ring: CmdRing) -> bool | CmdErr {
+    n = ring.slots.len;
+    ok0 = n >= 1 && n <= RING_MAX_SLOTS && ring.head >= 0 && ring.head < n;
+    ok1 = ring.completed_epoch >= 0 && ring.completed_epoch <= ring.submitted_epoch;
+    if !ok0 || !ok1 { #corruptState } else {
+        ok = loop i {
+            initial .good = true;
+            while i < n && good;
+            s = ring.slots[i];
+            inv_ok = match cmd_verify_invariants(s) { true -> true, _ -> false };
+            good' = s.slot_idx == i && s.submit_epoch <= ring.submitted_epoch && inv_ok;
+        }.good;
+        if ok { true } else { #corruptState }
+    }
+}

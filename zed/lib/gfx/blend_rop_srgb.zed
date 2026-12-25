@@ -1,0 +1,500 @@
+//! Pure-Zed (`PortCaps = []`) Vulkan color attachment blend ROP and exact IEC 61966-2-1 linear<->sRGB
+//! conversion tables for vrooom (`zed/lib/gfx/blend_rop_srgb.zed`).
+//!
+//! Implements the full Vulkan `VkPipelineColorBlendAttachmentState` pipeline ([BlendAttachmentState],
+//! [blend_state], [blend_state_preset], [blend_color_attachment], [blend_pixel_rop]): all 5 core blend
+//! equations ([BlendOp]: `#add`, `#subtract`, `#reverseSubtract`, `#min`, `#max`), all 19 standard blend
+//! factors ([BlendFactor], including dual-source `#src1Color`/`#src1Alpha` and `#srcAlphaSaturate`),
+//! per-channel color write masks ([COLOR_WRITE_R], [COLOR_WRITE_G], [COLOR_WRITE_B], [COLOR_WRITE_A],
+//! [apply_write_mask]), exact IEC 61966-2-1 scalar and precomputed lookup tables ([SrgbTables],
+//! [srgb_tables_build], [srgb_u8_to_linear_lut], [linear_to_srgb_u8_lut]), `RGBA8888` UNORM8/sRGB8 packing,
+//! and [ColorTarget] ROP blending.
+
+PortCaps = [];
+
+import math.{exp_det_f64};
+
+/// Red channel write mask bit (`VkColorComponentFlagBits::R`, `1`).
+COLOR_WRITE_R = 1;
+
+/// Green channel write mask bit (`VkColorComponentFlagBits::G`, `2`).
+COLOR_WRITE_G = 2;
+
+/// Blue channel write mask bit (`VkColorComponentFlagBits::B`, `4`).
+COLOR_WRITE_B = 4;
+
+/// Alpha channel write mask bit (`VkColorComponentFlagBits::A`, `8`).
+COLOR_WRITE_A = 8;
+
+/// Convenience RGB write mask (`7`).
+COLOR_WRITE_RGB = 7;
+
+/// Convenience RGBA write mask (`15`).
+COLOR_WRITE_RGBA = 15;
+
+/// Entry count of the exact 8-bit `sRGB u8 -> linear f64` lookup table (`256`).
+SRGB_U8_TABLE_SIZE = 256;
+
+/// Entry count of the 12-bit quantized `linear [0, 1] -> sRGB u8` lookup table (`4096`).
+SRGB_LINEAR_LUT_SIZE = 4096;
+
+/// Maximum 8-bit unsigned normalized channel value (`255`).
+UNORM8_MAX = 255;
+
+/// Maximum supported [ColorTarget] width or height in pixels (`4096`).
+MAX_TARGET_DIM = 4096;
+
+/// Fail-closed error atoms returned by blending, sRGB conversion, packing, and target operations.
+type BlendErr = #nonFinite
+    | #invalidWriteMask
+    | #invalidChannel
+    | #invalidLut
+    | #invalidDimensions
+    | #bufferMismatch
+    | #outOfBounds;
+
+/// Vulkan core color/alpha blend equation (`VkBlendOp`).
+type BlendOp = #add | #subtract | #reverseSubtract | #min | #max;
+
+/// Built-in Vulkan attachment blend presets for [blend_state_preset].
+type BlendPreset = #disabled | #alphaOver | #premultipliedOver | #additive | #dualSourceCoverage;
+
+/// All 19 Vulkan 1.0 color/alpha blend factors (`VkBlendFactor`), including dual-source `src1` factors.
+type BlendFactor = #zero
+    | #one
+    | #srcColor
+    | #oneMinusSrcColor
+    | #dstColor
+    | #oneMinusDstColor
+    | #srcAlpha
+    | #oneMinusSrcAlpha
+    | #dstAlpha
+    | #oneMinusDstAlpha
+    | #constantColor
+    | #oneMinusConstantColor
+    | #constantAlpha
+    | #oneMinusConstantAlpha
+    | #srcAlphaSaturate
+    | #src1Color
+    | #oneMinusSrc1Color
+    | #src1Alpha
+    | #oneMinusSrc1Alpha;
+
+/// Four-channel RGBA color in IEEE-754 `f64` coordinates ([r], [g], [b], [a]).
+struct Rgba { r: f64, g: f64, b: f64, a: f64 }
+
+/// Vulkan `VkPipelineColorBlendAttachmentState` descriptor for a single color attachment.
+struct BlendAttachmentState {
+    blend_enable: bool,
+    src_color: BlendFactor,
+    dst_color: BlendFactor,
+    color_op: BlendOp,
+    src_alpha: BlendFactor,
+    dst_alpha: BlendFactor,
+    alpha_op: BlendOp,
+    write_mask: int,
+}
+
+/// Complete floating-point inputs for [blend_color_attachment]: [src0], [src1], [dst], and [constant].
+struct BlendInput { src0: Rgba, src1: Rgba, dst: Rgba, constant: Rgba }
+
+/// Fragment shader outputs ([src0], [src1]) and pipeline [constant] for packed ROP stages.
+struct BlendFragment { src0: Rgba, src1: Rgba, constant: Rgba }
+
+/// Precomputed exact IEC 61966-2-1 lookup tables: 256-entry [srgb_to_linear] and 4096-entry
+/// [linear_to_srgb_u8].
+struct SrgbTables { srgb_to_linear: [f64], linear_to_srgb_u8: [int] }
+
+/// Row-major packed `RGBA8888` (`R | (G << 8) | (B << 16) | (A << 24)`) color attachment surface.
+struct ColorTarget { width: int, height: int, srgb: bool, pixels: [int] }
+
+local KI = { #sg -> 8, #sb -> 16, #sa -> 24, #lutMax -> 4095, #lnTerms -> 10 };
+
+local KF = {
+    #ln2 -> 0.6931471805599453,
+    #sh -> 0.7071067811865476,
+    #s2 -> 1.4142135623730951,
+    #uMax -> 255.0,
+    #uInv -> 0.00392156862745098,
+    #lMax -> 4095.0,
+    #sLinK -> 0.0031308,
+    #sEncK -> 0.04045,
+    #sSlope -> 12.92,
+    #sOff -> 0.055,
+    #sScale -> 1.055,
+    #sGam -> 2.4,
+    #sInvG -> 0.4166666666666667,
+};
+
+local is_fin(x: f64) -> bool = x == x && x - x == 0.0;
+
+local fin_rgba(c: Rgba) -> bool = is_fin(c.r) && is_fin(c.g) && is_fin(c.b) && is_fin(c.a);
+
+local fin_frag(f: BlendFragment) -> bool = fin_rgba(f.src0) && fin_rgba(f.src1) && fin_rgba(f.constant);
+
+local clamp01(x: f64) -> f64 = if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x };
+
+local u8_ok(u: int) -> bool = u >= 0 && u <= UNORM8_MAX;
+
+local mask_ok(m: int) -> bool = m >= 0 && m <= COLOR_WRITE_RGBA;
+
+local splat4(v: f64) -> Rgba = rgba(v, v, v, v);
+
+local inv4(c: Rgba) -> Rgba = rgba(1.0 - c.r, 1.0 - c.g, 1.0 - c.b, 1.0 - c.a);
+
+local valid_dim(w: int, h: int) -> bool = w > 0 && h > 0 && w <= MAX_TARGET_DIM && h <= MAX_TARGET_DIM;
+
+local lut_ok(lut: SrgbTables) -> bool = lut.srgb_to_linear.len == SRGB_U8_TABLE_SIZE
+    && lut.linear_to_srgb_u8.len == SRGB_LINEAR_LUT_SIZE;
+
+local is_dual_factor(f: BlendFactor) -> bool = match f {
+    #src1Color -> true,
+    #oneMinusSrc1Color -> true,
+    #src1Alpha -> true,
+    #oneMinusSrc1Alpha -> true,
+    _ -> false,
+};
+
+local ln_pos(x: f64) -> f64 {
+    red = loop {
+        initial .m = x;
+        initial .e = 0;
+        while m < KF[#sh] || m > KF[#s2];
+        m' = if m < KF[#sh] { m * 2.0 } else { m * 0.5 };
+        e' = if m < KF[#sh] { e - 1 } else { e + 1 };
+    };
+    t = (red.m - 1.0) / (red.m + 1.0);
+    t2 = t * t;
+    poly = loop step {
+        initial .acc = 0.0;
+        while step < KI[#lnTerms];
+        k = KI[#lnTerms] - 1 - step;
+        acc' = 1.0 / f64(2 * k + 1) + t2 * acc;
+    }.acc;
+    f64(red.e) * KF[#ln2] + 2.0 * t * poly
+}
+
+local srgb_to_lin_raw(s: f64) -> f64 {
+    c = clamp01(s);
+    if c <= KF[#sEncK] { c / KF[#sSlope] } else {
+        exp_det_f64(KF[#sGam] * ln_pos((c + KF[#sOff]) / KF[#sScale]))
+    }
+}
+
+local lin_to_srgb_raw(l: f64) -> f64 {
+    c = clamp01(l);
+    if c <= KF[#sLinK] { c * KF[#sSlope] } else {
+        KF[#sScale] * exp_det_f64(KF[#sInvG] * ln_pos(c)) - KF[#sOff]
+    }
+}
+
+local q_scale(x: f64, scale: f64) -> int = int(clamp01(x) * scale + 0.5);
+
+local pack_raw(r: int, g: int, b: int, a: int) -> int = bitOr(
+    bitOr(r, shl(g, KI[#sg])),
+    bitOr(shl(b, KI[#sb]), shl(a, KI[#sa])),
+);
+
+local factor_rgba_raw(factor: BlendFactor, inp: BlendInput) -> Rgba = match factor {
+    #zero -> splat4(0.0),
+    #one -> splat4(1.0),
+    #srcColor -> inp.src0,
+    #oneMinusSrcColor -> inv4(inp.src0),
+    #dstColor -> inp.dst,
+    #oneMinusDstColor -> inv4(inp.dst),
+    #srcAlpha -> splat4(inp.src0.a),
+    #oneMinusSrcAlpha -> splat4(1.0 - inp.src0.a),
+    #dstAlpha -> splat4(inp.dst.a),
+    #oneMinusDstAlpha -> splat4(1.0 - inp.dst.a),
+    #constantColor -> inp.constant,
+    #oneMinusConstantColor -> inv4(inp.constant),
+    #constantAlpha -> splat4(inp.constant.a),
+    #oneMinusConstantAlpha -> splat4(1.0 - inp.constant.a),
+    #srcAlphaSaturate -> {
+        d = 1.0 - inp.dst.a;
+        f = if inp.src0.a < d { inp.src0.a } else { d };
+        rgba(f, f, f, 1.0)
+    },
+    #src1Color -> inp.src1,
+    #oneMinusSrc1Color -> inv4(inp.src1),
+    #src1Alpha -> splat4(inp.src1.a),
+    #oneMinusSrc1Alpha -> splat4(1.0 - inp.src1.a),
+};
+
+local blend_op_scalar(op: BlendOp, s: f64, d: f64, sf: f64, df: f64) -> f64 = match op {
+    #add -> s * sf + d * df,
+    #subtract -> s * sf - d * df,
+    #reverseSubtract -> d * df - s * sf,
+    #min -> if s < d { s } else { d },
+    #max -> if s > d { s } else { d },
+};
+
+local blend_eval_raw(st: BlendAttachmentState, inp: BlendInput) -> Rgba = if !st.blend_enable {
+    inp.src0
+} else {
+    sf = factor_rgba_raw(st.src_color, inp);
+    df = factor_rgba_raw(st.dst_color, inp);
+    sfa = factor_rgba_raw(st.src_alpha, inp).a;
+    dfa = factor_rgba_raw(st.dst_alpha, inp).a;
+    rgba(
+        blend_op_scalar(st.color_op, inp.src0.r, inp.dst.r, sf.r, df.r),
+        blend_op_scalar(st.color_op, inp.src0.g, inp.dst.g, sf.g, df.g),
+        blend_op_scalar(st.color_op, inp.src0.b, inp.dst.b, sf.b, df.b),
+        blend_op_scalar(st.alpha_op, inp.src0.a, inp.dst.a, sfa, dfa),
+    )
+};
+
+local apply_mask_raw(dst: Rgba, bld: Rgba, m: int) -> Rgba = rgba(
+    if bitAnd(m, COLOR_WRITE_R) != 0 { bld.r } else { dst.r },
+    if bitAnd(m, COLOR_WRITE_G) != 0 { bld.g } else { dst.g },
+    if bitAnd(m, COLOR_WRITE_B) != 0 { bld.b } else { dst.b },
+    if bitAnd(m, COLOR_WRITE_A) != 0 { bld.a } else { dst.a },
+);
+
+local rop_raw(
+    st: BlendAttachmentState,
+    lut: SrgbTables,
+    srgb: bool,
+    frag: BlendFragment,
+    dst_px: int,
+) -> int {
+    (dr, dg, db, da) = unpack_rgba8888(dst_px);
+    dst_lin = if srgb {
+        dec = lut.srgb_to_linear;
+        rgba(dec[dr], dec[dg], dec[db], f64(da) * KF[#uInv])
+    } else { unpack_rgba_unorm8(dst_px) };
+    res = blend_eval_raw(
+        st,
+        BlendInput(src0: frag.src0, src1: frag.src1, dst: dst_lin, constant: frag.constant),
+    );
+    (br, bg, bb) = if srgb {
+        enc = lut.linear_to_srgb_u8;
+        (enc[q_scale(res.r, KF[#lMax])], enc[q_scale(res.g, KF[#lMax])], enc[q_scale(res.b, KF[#lMax])])
+    } else { (q_scale(res.r, KF[#uMax]), q_scale(res.g, KF[#uMax]), q_scale(res.b, KF[#uMax])) };
+    m = st.write_mask;
+    pack_raw(
+        if bitAnd(m, COLOR_WRITE_R) != 0 { br } else { dr },
+        if bitAnd(m, COLOR_WRITE_G) != 0 { bg } else { dg },
+        if bitAnd(m, COLOR_WRITE_B) != 0 { bb } else { db },
+        if bitAnd(m, COLOR_WRITE_A) != 0 { q_scale(res.a, KF[#uMax]) } else { da },
+    )
+}
+
+/// Constructs an [Rgba] color from channels [r], [g], [b], and [a].
+rgba(r: f64, g: f64, b: f64, a: f64) -> Rgba = Rgba(r:, g:, b:, a:);
+
+/// Constructs a validated [BlendAttachmentState], failing with `#invalidWriteMask` outside `0..15`.
+blend_state(
+    en: bool,
+    sc: BlendFactor,
+    dc: BlendFactor,
+    cop: BlendOp,
+    sa: BlendFactor,
+    da: BlendFactor,
+    aop: BlendOp,
+    mask: int,
+) -> BlendAttachmentState | BlendErr = if !mask_ok(mask) { #invalidWriteMask } else {
+    BlendAttachmentState(
+        blend_enable: en,
+        src_color: sc,
+        dst_color: dc,
+        color_op: cop,
+        src_alpha: sa,
+        dst_alpha: da,
+        alpha_op: aop,
+        write_mask: mask,
+    )
+};
+
+/// Returns a standard Vulkan [BlendAttachmentState] for [preset] and [write_mask].
+blend_state_preset(preset: BlendPreset, write_mask: int) -> BlendAttachmentState | BlendErr {
+    (en, sc, dc, sa, da) = match preset {
+        #disabled -> (false, #one, #zero, #one, #zero),
+        #alphaOver -> (true, #srcAlpha, #oneMinusSrcAlpha, #one, #oneMinusSrcAlpha),
+        #premultipliedOver -> (true, #one, #oneMinusSrcAlpha, #one, #oneMinusSrcAlpha),
+        #additive -> (true, #srcAlpha, #one, #one, #one),
+        #dualSourceCoverage -> (true, #one, #oneMinusSrc1Color, #one, #oneMinusSrc1Alpha),
+    };
+    blend_state(en, sc, dc, #add, sa, da, #add, write_mask)
+}
+
+/// Returns `true` iff [state] references any dual-source `src1` [BlendFactor] when blending is enabled.
+blend_uses_dual_source(state: BlendAttachmentState) -> bool = state.blend_enable
+    && (is_dual_factor(state.src_color)
+        || is_dual_factor(state.dst_color)
+        || is_dual_factor(state.src_alpha)
+        || is_dual_factor(state.dst_alpha));
+
+/// Evaluates the exact IEC 61966-2-1 sRGB-to-linear EOTF for [s] (clamped to `[0, 1]`).
+srgb_to_linear_f64(s: f64) -> f64 | BlendErr = if !is_fin(s) { #nonFinite } else { srgb_to_lin_raw(s) };
+
+/// Evaluates the exact IEC 61966-2-1 linear-to-sRGB inverse EOTF for [l] (clamped to `[0, 1]`).
+linear_to_srgb_f64(l: f64) -> f64 | BlendErr = if !is_fin(l) { #nonFinite } else { lin_to_srgb_raw(l) };
+
+/// Converts an 8-bit sRGB channel [u] (`0..255`) to exact linear `f64`, failing with `#invalidChannel`.
+srgb_u8_to_linear(u: int) -> f64 | BlendErr = if !u8_ok(u) { #invalidChannel } else {
+    srgb_to_lin_raw(f64(u) * KF[#uInv])
+};
+
+/// Converts a linear `f64` channel [l] (clamped to `[0, 1]`) to the nearest 8-bit sRGB code (`0..255`).
+linear_to_srgb_u8(l: f64) -> int | BlendErr = if !is_fin(l) { #nonFinite } else {
+    q_scale(lin_to_srgb_raw(l), KF[#uMax])
+};
+
+/// Builds exact precomputed [SrgbTables] (`256`-entry `u8 -> linear` and `4096`-entry `linear -> sRGB u8`).
+srgb_tables_build() -> SrgbTables = SrgbTables(
+    srgb_to_linear: for i in 0..<SRGB_U8_TABLE_SIZE { srgb_to_lin_raw(f64(i) * KF[#uInv]) },
+    linear_to_srgb_u8: for j in 0..<SRGB_LINEAR_LUT_SIZE {
+        q_scale(lin_to_srgb_raw(f64(j) / KF[#lMax]), KF[#uMax])
+    },
+);
+
+/// Verifies [lut] dimensions, monotonicity, boundary values, and exact 256-code round-trip fidelity.
+srgb_tables_verify(lut: SrgbTables) -> bool = if !lut_ok(lut) { false } else {
+    (dec, enc) = (lut.srgb_to_linear, lut.linear_to_srgb_u8);
+    loop i {
+        initial .ok = dec[0] == 0.0 && dec[UNORM8_MAX] == 1.0;
+        while i < SRGB_U8_TABLE_SIZE && ok;
+        v = dec[i];
+        ok' = is_fin(v) && (i == 0 || v > dec[i - 1]) && enc[q_scale(v, KF[#lMax])] == i;
+    }.ok
+        && loop j {
+            initial .ok = enc[0] == 0 && enc[KI[#lutMax]] == UNORM8_MAX;
+            while j < SRGB_LINEAR_LUT_SIZE && ok;
+            u = enc[j];
+            ok' = u8_ok(u) && (j == 0 || u >= enc[j - 1]);
+        }.ok
+};
+
+/// Performs an `O(1)` lookup converting sRGB byte [u] (`0..255`) to linear `f64` using [lut].
+srgb_u8_to_linear_lut(lut: SrgbTables, u: int) -> f64 | BlendErr = if !lut_ok(lut) {
+    #invalidLut
+} else if !u8_ok(u) { #invalidChannel } else { lut.srgb_to_linear[u] };
+
+/// Performs an `O(1)` 12-bit quantized lookup converting linear [l] to sRGB byte (`0..255`) using [lut].
+linear_to_srgb_u8_lut(lut: SrgbTables, l: f64) -> int | BlendErr = if !lut_ok(lut) {
+    #invalidLut
+} else if !is_fin(l) { #nonFinite } else { lut.linear_to_srgb_u8[q_scale(l, KF[#lMax])] };
+
+/// Decodes sRGB [c] RGB channels to linear space while preserving linear alpha (clamped to `[0, 1]`).
+rgba_srgb_to_linear(c: Rgba) -> Rgba | BlendErr = if !fin_rgba(c) { #nonFinite } else {
+    rgba(srgb_to_lin_raw(c.r), srgb_to_lin_raw(c.g), srgb_to_lin_raw(c.b), clamp01(c.a))
+};
+
+/// Encodes linear [c] RGB channels to sRGB while preserving linear alpha (clamped to `[0, 1]`).
+rgba_linear_to_srgb(c: Rgba) -> Rgba | BlendErr = if !fin_rgba(c) { #nonFinite } else {
+    rgba(lin_to_srgb_raw(c.r), lin_to_srgb_raw(c.g), lin_to_srgb_raw(c.b), clamp01(c.a))
+};
+
+/// Packs 8-bit channels [r], [g], [b], [a] (`0..255`) into little-endian `RGBA8888`.
+pack_rgba8888(r: int, g: int, b: int, a: int) -> int | BlendErr = if !u8_ok(r)
+    || !u8_ok(g)
+    || !u8_ok(b)
+    || !u8_ok(a) { #invalidChannel } else { pack_raw(r, g, b, a) };
+
+/// Unpacks a little-endian `RGBA8888` word [packed] into `(r, g, b, a)` bytes in `0..255`.
+unpack_rgba8888(packed: int) -> (int, int, int, int) = (
+    bitAnd(packed, UNORM8_MAX),
+    bitAnd(shr(packed, KI[#sg]), UNORM8_MAX),
+    bitAnd(shr(packed, KI[#sb]), UNORM8_MAX),
+    bitAnd(shr(packed, KI[#sa]), UNORM8_MAX),
+);
+
+/// Quantizes linear [c] (`[0, 1]`) to packed `VK_FORMAT_R8G8B8A8_UNORM`.
+pack_rgba_unorm8(c: Rgba) -> int | BlendErr = if !fin_rgba(c) { #nonFinite } else {
+    pack_raw(
+        q_scale(c.r, KF[#uMax]),
+        q_scale(c.g, KF[#uMax]),
+        q_scale(c.b, KF[#uMax]),
+        q_scale(c.a, KF[#uMax]),
+    )
+};
+
+/// Unpacks a `VK_FORMAT_R8G8B8A8_UNORM` word [packed] into linear [Rgba].
+unpack_rgba_unorm8(packed: int) -> Rgba {
+    (r, g, b, a) = unpack_rgba8888(packed);
+    rgba(f64(r) * KF[#uInv], f64(g) * KF[#uInv], f64(b) * KF[#uInv], f64(a) * KF[#uInv])
+}
+
+/// Encodes linear [c] into `VK_FORMAT_R8G8B8A8_SRGB` using [lut] for RGB and linear UNORM8 for alpha.
+pack_rgba_srgb8(lut: SrgbTables, c: Rgba) -> int | BlendErr = if !lut_ok(lut) {
+    #invalidLut
+} else if !fin_rgba(c) { #nonFinite } else {
+    enc = lut.linear_to_srgb_u8;
+    pack_raw(
+        enc[q_scale(c.r, KF[#lMax])],
+        enc[q_scale(c.g, KF[#lMax])],
+        enc[q_scale(c.b, KF[#lMax])],
+        q_scale(c.a, KF[#uMax]),
+    )
+};
+
+/// Decodes a `VK_FORMAT_R8G8B8A8_SRGB` word [packed] into linear [Rgba] using [lut] for RGB.
+unpack_rgba_srgb8(lut: SrgbTables, packed: int) -> Rgba | BlendErr = if !lut_ok(lut) { #invalidLut } else {
+    (r, g, b, a) = unpack_rgba8888(packed);
+    dec = lut.srgb_to_linear;
+    rgba(dec[r], dec[g], dec[b], f64(a) * KF[#uInv])
+};
+
+/// Evaluates the RGBA `(fr, fg, fb, fa)` blend factor vector for Vulkan [factor] given [inp].
+eval_blend_factor(factor: BlendFactor, inp: BlendInput) -> Rgba | BlendErr = if !fin_rgba(inp.src0)
+    || !fin_rgba(inp.src1)
+    || !fin_rgba(inp.dst)
+    || !fin_rgba(inp.constant) { #nonFinite } else { factor_rgba_raw(factor, inp) };
+
+/// Applies Vulkan color component [write_mask] (`0..15`), selecting [blended] or preserving [dst].
+apply_write_mask(dst: Rgba, blended: Rgba, write_mask: int) -> Rgba | BlendErr = if !mask_ok(write_mask) {
+    #invalidWriteMask
+} else if !fin_rgba(dst) || !fin_rgba(blended) { #nonFinite } else {
+    apply_mask_raw(dst, blended, write_mask)
+};
+
+/// Evaluates the full floating-point Vulkan color attachment blend equation for [state] and [inp].
+blend_color_attachment(state: BlendAttachmentState, inp: BlendInput) -> Rgba | BlendErr = if !mask_ok(
+    state.write_mask,
+) { #invalidWriteMask } else if !fin_rgba(inp.src0)
+    || !fin_rgba(inp.src1)
+    || !fin_rgba(inp.dst)
+    || !fin_rgba(inp.constant) { #nonFinite } else {
+    apply_mask_raw(inp.dst, blend_eval_raw(state, inp), state.write_mask)
+};
+
+/// Executes the Vulkan ROP pixel blend stage against packed `RGBA8888` [dst_packed] (linear UNORM8 or
+/// sRGB8-A8 via [srgb_target] and [lut]), preserving exact unmasked destination bytes.
+blend_pixel_rop(
+    state: BlendAttachmentState,
+    lut: SrgbTables,
+    srgb_target: bool,
+    frag: BlendFragment,
+    dst_packed: int,
+) -> int | BlendErr = if !mask_ok(state.write_mask) { #invalidWriteMask } else if srgb_target
+    && !lut_ok(lut) { #invalidLut } else if !fin_frag(frag) { #nonFinite } else {
+    rop_raw(state, lut, srgb_target, frag, dst_packed)
+};
+
+/// Allocates a `[width] x [height]` [ColorTarget] cleared to packed `RGBA8888` [clear_packed].
+color_target_new(width: int, height: int, srgb: bool, clear_packed: int) -> ColorTarget
+    | BlendErr = if !valid_dim(width, height) { #invalidDimensions } else {
+    ColorTarget(width:, height:, srgb:, pixels: for _ in 0..<width * height { clear_packed })
+};
+
+/// Blends [frag] into [target] at `([x], [y])` using [state] and [lut].
+color_target_blend_pixel(
+    target: ColorTarget,
+    x: int,
+    y: int,
+    state: BlendAttachmentState,
+    lut: SrgbTables,
+    frag: BlendFragment,
+) -> ColorTarget | BlendErr = if !valid_dim(target.width, target.height) {
+    #invalidDimensions
+} else if target.pixels.len != target.width * target.height { #bufferMismatch } else if x < 0
+    || x >= target.width
+    || y < 0
+    || y >= target.height { #outOfBounds } else if !mask_ok(state.write_mask) {
+    #invalidWriteMask
+} else if target.srgb && !lut_ok(lut) { #invalidLut } else if !fin_frag(frag) { #nonFinite } else {
+    idx = y * target.width + x;
+    px = rop_raw(state, lut, target.srgb, frag, target.pixels[idx]);
+    target with { pixels = target.pixels.set(idx, px) }
+};
