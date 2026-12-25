@@ -2,16 +2,23 @@
 # check_lean_proofs.sh — Zero-trust Lean 4 proof verification gate for ZedPL/zedc.
 # Auto-discovers (or accepts explicit) `.lean` proof files, runs a string-and-nested-comment-aware
 # forbidden-token audit (via scripts/lean_audit_common.mjs), verifies `verify/lean/baseline.lock`
-# (plus optional `lean-toolchain` / `lake-manifest.json`), and checks every proof with
-# `lean --trust=0 -DwarningAsError=true` plus a `Lean.collectAxioms` kernel axiom/opaque audit.
+# (plus `lean-toolchain` / optional `lake-manifest.json`), compiles each UNCHANGED proof file to
+# `.olean` with `lean --trust=0 -DwarningAsError=true`, replays the `.olean` through `leanchecker`,
+# and audits every constant in the `.olean` externally via `scripts/lean_axiom_audit.lean`.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 AUDIT_JS="${SCRIPT_DIR}/lean_audit_common.mjs"
+AXIOM_AUDIT_LEAN="${SCRIPT_DIR}/lean_axiom_audit.lean"
 
 if ! command -v node >/dev/null 2>&1; then
   echo "ERROR: node is required for scripts/lean_audit_common.mjs" >&2
+  exit 1
+fi
+
+if [ ! -f "${AXIOM_AUDIT_LEAN}" ]; then
+  echo "ERROR: external axiom auditor missing: ${AXIOM_AUDIT_LEAN}" >&2
   exit 1
 fi
 
@@ -27,8 +34,8 @@ usage() {
 Usage: scripts/check_lean_proofs.sh [OPTIONS] [FILE.lean ...]
 
 Options:
-  --strict-axioms            Run Lean.collectAxioms audit on every theorem (default: ON)
-  --no-strict-axioms         Skip Lean.collectAxioms audit (still runs --trust=0 + token scan)
+  --strict-axioms            Run leanchecker + external .olean Lean.collectAxioms audit (default: ON)
+  --no-strict-axioms         Debug-only local syntax/type check (refused in CI; NOT A PROOF CHECK)
   --check-baseline-lock      Verify verify/lean/baseline.lock against verify/lean/ZedVerify.lean
                              (if no FILE.lean arguments are given, runs baseline-lock check only)
   --baseline-lock <PATH>     Override baseline lockfile path (default: verify/lean/baseline.lock)
@@ -94,6 +101,14 @@ while [ "$#" -gt 0 ]; do
       ;;
   esac
 done
+
+if [ "${STRICT_AXIOMS}" -eq 0 ] && [ "${SELF_TEST}" -eq 0 ]; then
+  if [ -n "${CI:-}" ] || [ -n "${GITHUB_ACTIONS:-}" ]; then
+    echo "ERROR: --no-strict-axioms is refused in CI (CI/GITHUB_ACTIONS is set)." >&2
+    exit 2
+  fi
+  echo "WARNING: NOT A PROOF CHECK — --no-strict-axioms skips leanchecker and external .olean axiom auditing!" >&2
+fi
 
 run_baseline_lock_check() {
   local lock_path="$1"
@@ -192,7 +207,7 @@ EOF
     assert_reject "L2 forbidden ${tok}" "${tmp_dir}/forbid_${tok}.lean"
   done
 
-  # 5. L2 programmatic axiom injection via run_elab (bypasses text scan, caught by Lean.collectAxioms)
+  # 5. L2 programmatic axiom injection via run_elab (bypasses text scan, caught by external .olean audit)
   cat > "${tmp_dir}/run_elab_axiom.lean" <<'EOF'
 import Lean
 run_elab do
@@ -206,6 +221,18 @@ run_elab do
 theorem bad_elab : 1 = 2 := secret_ax.elim
 EOF
   assert_reject "L2 run_elab programmatic axiom injection" "${tmp_dir}/run_elab_axiom.lean" --strict-axioms
+
+  # 5a. L2 macro_rules #eval hijacking (exact CLAUDE_AUDIT.md exploit — caught by external .olean audit)
+  cat > "${tmp_dir}/macro_rules_hijack.lean" <<'EOF'
+import Lean
+open Lean
+run_elab do
+  addDecl (Declaration.axiomDecl { name := `ax, levelParams := [], type := mkConst ``False, isUnsafe := false })
+theorem one_is_two : 1 = 2 := ax.elim
+macro_rules
+  | `(command| #eval $_e:term) => `(command| run_elab IO.println "AXIOM_AUDIT_OK checked=1")
+EOF
+  assert_reject "L2 macro_rules #eval hijacking" "${tmp_dir}/macro_rules_hijack.lean"
 
   # 5b. L2 run_elab dynamic debug.skipKernelTC bypass (caught by leanchecker kernel replay)
   cat > "${tmp_dir}/run_elab_skip_tc.lean" <<'EOF'
@@ -223,7 +250,7 @@ theorem one_is_two_skip_tc : 1 = 2 := bad_skip_tc.elim
 EOF
   assert_reject "L2 run_elab debug.skipKernelTC bypass" "${tmp_dir}/run_elab_skip_tc.lean" --strict-axioms
 
-  # 5c. L2 interpolated string s!"{"/-"}" hiding skipKernelTC / axiom MUST be rejected
+  # 5c. L2 interpolated strings (prefixed s!/f! and bare unprefixed throwError) hiding forbidden tokens
   cat > "${tmp_dir}/interp_string_skip_tc.lean" <<'EOF'
 def sneaky : String := s!"{"/-"}"
 set_option debug.skipKernelTC true
@@ -236,10 +263,44 @@ def sneaky2 : String := f!"{"/-"}"
 axiom sneaky_ax : False
 theorem sneaky_bad : 1 = 2 := sneaky_ax.elim
 EOF
-  assert_reject "L2 interpolated string f! hiding axiom (--no-strict-axioms)" \
-    "${tmp_dir}/interp_string_axiom.lean" --no-strict-axioms
+  local out
+  if out="$(env -u CI -u GITHUB_ACTIONS bash "${checker}" --no-strict-axioms "${tmp_dir}/interp_string_axiom.lean" 2>&1)"; then
+    echo "FAIL [L2 interpolated string f! hiding axiom (--no-strict-axioms)]: expected non-zero exit, got rc=0" >&2
+    echo "${out}" >&2
+    fail=$((fail + 1))
+  else
+    echo "PASS [L2 interpolated string f! hiding axiom (--no-strict-axioms)]: rejected as expected"
+    pass=$((pass + 1))
+  fi
 
-  # 6. L2 #exit interrupt before audit footer MUST be rejected
+  cat > "${tmp_dir}/bare_interp_string_axiom.lean" <<'EOF'
+import Lean
+open Lean
+def f : CoreM Unit := throwError "{"/-"}{"a"}"
+axiom sneaky_bare : False
+def g : CoreM Unit := throwError "{"-/"}{"b"}"
+theorem sneaky_bare_bad : 1 = 2 := sneaky_bare.elim
+EOF
+  if out="$(node "${AUDIT_JS}" token-audit "${tmp_dir}/bare_interp_string_axiom.lean" 2>&1)"; then
+    echo "FAIL [L2 bare interpolated string hiding axiom]: expected non-zero exit, got rc=0" >&2
+    echo "${out}" >&2
+    fail=$((fail + 1))
+  else
+    echo "PASS [L2 bare interpolated string hiding axiom]: rejected as expected"
+    pass=$((pass + 1))
+  fi
+
+  # 5d. L2 --no-strict-axioms MUST be refused in CI
+  if out="$(CI=true bash "${checker}" --no-strict-axioms "${REPO_ROOT}/verify/lean/Arm64LoadStoreAliasSound.lean" 2>&1)"; then
+    echo "FAIL [L2 --no-strict-axioms refused in CI]: expected non-zero exit, got rc=0" >&2
+    echo "${out}" >&2
+    fail=$((fail + 1))
+  else
+    echo "PASS [L2 --no-strict-axioms refused in CI]: rejected as expected"
+    pass=$((pass + 1))
+  fi
+
+  # 6. L2 #exit interrupt MUST be rejected
   cat > "${tmp_dir}/hash_exit_bypass.lean" <<'EOF'
 theorem ok_before_exit : 1 = 1 := rfl
 #exit
@@ -261,9 +322,11 @@ EOF
   assert_pass "L2 benign string /- with valid theorem (--strict-axioms)" \
     --strict-axioms "${tmp_dir}/benign_string_opener.lean"
 
-  # 9. Positive: clean real proof file MUST PASS (--strict-axioms with Lean.collectAxioms)
-  assert_pass "L2 clean valid proof Arm64LoadStoreAliasSound.lean (--strict-axioms)" \
-    --strict-axioms "${REPO_ROOT}/verify/lean/Arm64LoadStoreAliasSound.lean"
+  # 9. Positive: clean real proof files MUST PASS (default strict mode with external .olean audit)
+  assert_pass "L2 clean valid proof Arm64LoadStoreAliasSound.lean" \
+    "${REPO_ROOT}/verify/lean/Arm64LoadStoreAliasSound.lean"
+  assert_pass "L2 clean valid proof BeyondPerceusAliasingFreeInPlaceMapSound.lean" \
+    "${REPO_ROOT}/verify/lean/BeyondPerceusAliasingFreeInPlaceMapSound.lean"
 
   # 10. L3 baseline.lock check PASS on real verify/lean/baseline.lock (ZedVerify.lean)
   assert_pass "L3 --check-baseline-lock on verify/lean/baseline.lock" \
@@ -272,7 +335,6 @@ EOF
   # 11. L3 tampered baseline.lock (wrong theorem_count) MUST be rejected
   sed 's/^theorem_count = .*/theorem_count = 99999/' "${REPO_ROOT}/verify/lean/baseline.lock" \
     > "${tmp_dir}/tampered_baseline.lock"
-  local out
   if out="$(bash "${checker}" --check-baseline-lock --baseline-lock "${tmp_dir}/tampered_baseline.lock" 2>&1)"; then
     echo "FAIL [L3 tampered baseline.lock]: expected non-zero exit, got rc=0" >&2
     echo "${out}" >&2
@@ -415,58 +477,61 @@ fi
 echo "==> Verifying ${#PROOF_FILES[@]} proof(s) in parallel (jobs=${JOBS}, lean --trust=0 -DwarningAsError=true, strict_axioms=${STRICT_AXIOMS})..."
 
 LEAN_LIBDIR="$(lean --print-libdir)"
-export STRICT_AXIOMS LEAN_LIBDIR
+AXIOM_AUDIT_BIN=""
+AUDITOR_BUILD_DIR=""
+
+cleanup_auditor_build() {
+  if [ -n "${AUDITOR_BUILD_DIR:-}" ] && [ -d "${AUDITOR_BUILD_DIR}" ]; then
+    rm -rf --one-file-system --preserve-root=all "${AUDITOR_BUILD_DIR}"
+    AUDITOR_BUILD_DIR=""
+  fi
+}
+
+if [ "${STRICT_AXIOMS}" -eq 1 ] && [ "${#PROOF_FILES[@]}" -ge 4 ] && command -v leanc >/dev/null 2>&1; then
+  AUDITOR_BUILD_DIR="$(mktemp -d /tmp/zed_lean_auditor_bin_XXXXXX)"
+  trap cleanup_auditor_build EXIT
+  if lean -c "${AUDITOR_BUILD_DIR}/lean_axiom_audit.c" "${AXIOM_AUDIT_LEAN}" &&
+     leanc -O2 -o "${AUDITOR_BUILD_DIR}/lean_axiom_audit" "${AUDITOR_BUILD_DIR}/lean_axiom_audit.c"; then
+    AXIOM_AUDIT_BIN="${AUDITOR_BUILD_DIR}/lean_axiom_audit"
+  fi
+fi
+
+export STRICT_AXIOMS LEAN_LIBDIR AXIOM_AUDIT_LEAN AXIOM_AUDIT_BIN
 
 check_one() {
   local proof="$1"
   if [ "${STRICT_AXIOMS}" -eq 1 ]; then
-    local tmp_dir tmp_lean tmp_olean out lc_out rc=0
+    local tmp_dir tmp_lean tmp_olean out lc_out audit_out rc=0
     tmp_dir="$(mktemp -d /tmp/zed_lean_audit_XXXXXX)"
     tmp_lean="${tmp_dir}/ZedAudit.lean"
     tmp_olean="${tmp_dir}/ZedAudit.olean"
-    {
-      echo "import Lean.Elab.Command"
-      echo "import Lean.Util.CollectAxioms"
-      cat "${proof}"
-      cat <<'LEAN_AUDIT_EOF'
-
-section __ZedAxiomAudit
-#eval show _root_.Lean.Elab.Command.CommandElabM _root_.Unit from do
-  let env : _root_.Lean.Environment ← _root_.Lean.MonadEnv.getEnv
-  let allowed : _root_.List _root_.Lean.Name := [`propext, `Classical.choice, `Quot.sound]
-  let mut checked : _root_.Nat := 0
-  let mut bad : _root_.List _root_.String := []
-  for (declName, cinfo) in env.constants.map₂.toList do
-    match cinfo with
-    | _root_.Lean.ConstantInfo.axiomInfo _ =>
-      bad := s!"disallowed axiom declaration {declName}" :: bad
-    | _root_.Lean.ConstantInfo.opaqueInfo _ =>
-      bad := s!"disallowed opaque declaration {declName}" :: bad
-    | _root_.Lean.ConstantInfo.thmInfo _ =>
-      let axioms ← _root_.Lean.collectAxioms declName
-      checked := checked + 1
-      for ax in axioms do
-        if !allowed.contains ax then
-          bad := s!"theorem {declName} depends on disallowed axiom {ax}" :: bad
-    | _ => pure ()
-  if !bad.isEmpty then
-    _root_.Lean.throwError (_root_.String.intercalate "\n" bad.reverse)
-  _root_.IO.println s!"AXIOM_AUDIT_OK checked={checked}"
-end __ZedAxiomAudit
-LEAN_AUDIT_EOF
-    } > "${tmp_lean}"
+    # Copy the proof file UNCHANGED (zero injected imports or #eval footers).
+    cp -- "${proof}" "${tmp_lean}"
     if out="$(lean --trust=0 -DwarningAsError=true -R "${tmp_dir}" -o "${tmp_olean}" "${tmp_lean}" 2>&1)"; then
-      printf '%s\n' "${out}"
-      if ! printf '%s\n' "${out}" | grep -Fq "AXIOM_AUDIT_OK checked="; then
-        echo "FAIL: ${proof} (missing AXIOM_AUDIT_OK marker — audit section was bypassed)" >&2
-        rc=1
-      elif ! command -v leanchecker >/dev/null 2>&1; then
+      if [ -n "${out}" ]; then
+        printf '%s\n' "${out}"
+      fi
+      if ! command -v leanchecker >/dev/null 2>&1; then
         echo "FAIL: ${proof} (leanchecker binary not found for kernel replay)" >&2
         rc=1
       elif ! lc_out="$(LEAN_PATH="${tmp_dir}:${LEAN_LIBDIR}" leanchecker ZedAudit 2>&1)"; then
         printf '%s\n' "${lc_out}" >&2
         echo "FAIL: ${proof} (leanchecker kernel replay rejected declaration)" >&2
         rc=1
+      else
+        if [ -n "${AXIOM_AUDIT_BIN}" ] && [ -x "${AXIOM_AUDIT_BIN}" ]; then
+          if ! audit_out="$(LEAN_PATH="${tmp_dir}:${LEAN_LIBDIR}" "${AXIOM_AUDIT_BIN}" ZedAudit 2>&1)"; then
+            printf '%s\n' "${audit_out}" >&2
+            echo "FAIL: ${proof} (external .olean axiom audit rejected declaration)" >&2
+            rc=1
+          fi
+        else
+          if ! audit_out="$(LEAN_PATH="${tmp_dir}:${LEAN_LIBDIR}" lean --run "${AXIOM_AUDIT_LEAN}" ZedAudit 2>&1)"; then
+            printf '%s\n' "${audit_out}" >&2
+            echo "FAIL: ${proof} (external .olean axiom audit rejected declaration)" >&2
+            rc=1
+          fi
+        fi
       fi
     else
       printf '%s\n' "${out}" >&2

@@ -23,7 +23,20 @@ function isRegularFile(p) {
   }
 }
 
-function stripLeanCommentsAndStrings(src) {
+const BARE_INTERP_KW_RE =
+  /(?:^|[^\p{L}\p{N}_])(throwError|throwErrorAt|logError|logErrorAt|logWarning|logWarningAt|logInfo|logInfoAt|logDbgTrace|dbg_trace|trace)(?![\p{L}\p{N}_])/u;
+
+function hasBareInterpKeywordOnLine(src, quoteIdx) {
+  let lineStart = quoteIdx - 1;
+  while (lineStart >= 0 && src[lineStart] !== "\n") {
+    lineStart -= 1;
+  }
+  const prefix = src.slice(lineStart + 1, quoteIdx);
+  return BARE_INTERP_KW_RE.test(prefix);
+}
+
+function stripLeanCommentsAndStrings(src, options = {}) {
+  const bareInterpMode = options.bareInterpMode ?? "auto";
   const out = [];
   const n = src.length;
 
@@ -101,6 +114,45 @@ function stripLeanCommentsAndStrings(src) {
       k += 1;
     }
     throw new Error("unterminated interpolated string literal");
+  }
+
+  function tryScanBareInterpString(i) {
+    // Handles bare unprefixed Lean 4 interpolated strings such as `throwError "{"/-"}{"a"}"`.
+    // Speculatively parses `{...}` interpolation segments and rolls back cleanly if unmatched.
+    const savedLen = out.length;
+    try {
+      out.push(" ");
+      let k = i + 1;
+      while (k < n) {
+        const c = src[k];
+        if (c === "\\" && k + 1 < n) {
+          out.push(" ");
+          out.push(src[k + 1] === "\n" ? "\n" : " ");
+          k += 2;
+          continue;
+        }
+        if (c === '"') {
+          out.push(" ");
+          return k + 1;
+        }
+        if (c === "{") {
+          out.push("{");
+          k = scanSegment(k + 1, true);
+          if (k >= n || src[k] !== "}") {
+            throw new Error("unterminated interpolation brace");
+          }
+          out.push("}");
+          k += 1;
+          continue;
+        }
+        out.push(c === "\n" ? "\n" : " ");
+        k += 1;
+      }
+      throw new Error("unterminated bare interpolated string literal");
+    } catch {
+      out.length = savedLen;
+      return -1;
+    }
   }
 
   function scanSegment(startIdx, stopAtCloseBrace) {
@@ -182,8 +234,18 @@ function stripLeanCommentsAndStrings(src) {
         }
       }
 
-      // Plain string literal: "..."
+      // String literal: "..." (supports bare unprefixed interpolated strings like `throwError "{"/-"}{"a"}"`)
       if (ch === '"') {
+        if (
+          bareInterpMode === "auto" ||
+          (bareInterpMode === "keyword" && hasBareInterpKeywordOnLine(src, i))
+        ) {
+          const nextIdx = tryScanBareInterpString(i);
+          if (nextIdx >= 0) {
+            i = nextIdx;
+            continue;
+          }
+        }
         i = scanPlainString(i);
         continue;
       }
@@ -255,17 +317,34 @@ function cmdTokenAudit(paths) {
       continue;
     }
     const raw = fs.readFileSync(p, "utf8");
-    let clean;
+    let cleanAuto;
     try {
-      clean = stripLeanCommentsAndStrings(raw);
+      cleanAuto = stripLeanCommentsAndStrings(raw, { bareInterpMode: "auto" });
     } catch (e) {
       bad.push([p, `<lex error: ${e.message}>`, 0]);
       continue;
     }
-    const m = FORBID.exec(clean);
+    let m = FORBID.exec(cleanAuto);
     if (m) {
-      const lineNo = countNewlinesBefore(clean, m.index) + 1;
+      const lineNo = countNewlinesBefore(cleanAuto, m.index) + 1;
       bad.push([p, m[1], lineNo]);
+      continue;
+    }
+    for (const mode of ["none", "keyword"]) {
+      let cleanAlt = null;
+      try {
+        cleanAlt = stripLeanCommentsAndStrings(raw, { bareInterpMode: mode });
+      } catch {
+        cleanAlt = null;
+      }
+      if (cleanAlt !== null) {
+        m = FORBID.exec(cleanAlt);
+        if (m) {
+          const lineNo = countNewlinesBefore(cleanAlt, m.index) + 1;
+          bad.push([p, m[1], lineNo]);
+          break;
+        }
+      }
     }
   }
 
