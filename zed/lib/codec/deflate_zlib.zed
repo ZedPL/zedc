@@ -1,0 +1,497 @@
+//! Pure-Zed (`PortCaps = []`) RFC 1950 zlib and RFC 1951 DEFLATE compressor and decompressor with Adler-32
+//! checksum, LZ77 sliding-window matching, fixed and dynamic canonical Huffman trees, and fail-closed
+//! corruption detection (`zed/lib/codec/deflate_zlib.zed`).
+
+import codec.brotli_huff.{
+    BrotliHuffErr,
+    HuffTable,
+    LzToken,
+    huff_build_from_freqs,
+    huff_build_from_lengths,
+    lz77_encode,
+};
+
+/// Compression mode emitting RFC 1951 uncompressed stored blocks (`BTYPE = 00`).
+DEFLATE_STORED = 0;
+
+/// Compression mode emitting RFC 1951 LZ77 + fixed Huffman blocks (`BTYPE = 01`).
+DEFLATE_FIXED = 1;
+
+/// Compression mode emitting RFC 1951 LZ77 + dynamic Huffman blocks (`BTYPE = 10`).
+DEFLATE_DYNAMIC = 2;
+
+/// Maximum RFC 1951 LZ77 sliding-window distance in bytes (`32768`).
+DZ_MAX_WINDOW = 32768;
+
+/// Maximum RFC 1951 canonical Huffman codeword length in bits (`15`).
+DZ_MAX_CODE_BITS = 15;
+
+/// Fail-closed error union returned by DEFLATE and zlib compression, decompression, and inspection APIs.
+type DeflateErr = #dzInvalidMode(int)
+    | #dzBadZlibHeader
+    | #dzPresetDict
+    | #dzInvalidBlockType
+    | #dzBadStoredLen
+    | #dzInvalidHeader
+    | #dzOversubscribed
+    | #dzIncompleteTree
+    | #dzInvalidTree
+    | #dzInvalidCode
+    | #dzInvalidSymbol(int)
+    | #dzBadDistance(int)
+    | #dzTruncated
+    | #dzTrailingBytes
+    | #dzBadChecksum;
+
+/// Parsed RFC 1950 zlib header and trailer metadata returned by [zlib_inspect].
+struct ZlibInfo { cm: int, cinfo: int, window_size: int, flevel: int, fdict: bool, adler: int }
+
+local type StepErr = #ok | DeflateErr;
+
+local struct BitW { buf: [int], cur: int, nbits: int }
+
+local struct DecRes { out: [int], bp: int }
+
+local struct DynTrees { lit: HuffTable, dist: HuffTable, bp: int }
+
+local CL_ORD = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+local b_at(bs: Bytes, i: int) -> int[0..=255] = bs.get(i) else #outOfBounds -> @sentinel 0;
+
+local gi(xs: [int], i: int) -> int = if i >= 0 && i < xs.len { xs[i] } else { 0 };
+
+local si(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len { xs.set(i, v) } else { xs };
+
+local fill_i(n: int, v: int) -> [int] = loop i {
+    initial .o: [int] = [];
+    while i < n;
+    o*.push(v);
+}.o;
+
+local slice_i(xs: [int], lo: int, hi: int) -> [int] = loop i {
+    initial .o: [int] = [];
+    while lo + i < hi && lo + i < xs.len;
+    o*.push(gi(xs, lo + i));
+}.o;
+
+local trim_n(xs: [int], min_n: int) -> int = loop _k {
+    initial .n = xs.len;
+    while n > min_n && gi(xs, n - 1) == 0;
+    n' = n - 1;
+}.n;
+
+local to_bytes(xs: [int]) -> Bytes = loop i {
+    initial .o = Bytes();
+    while i < xs.len;
+    v = gi(xs, i);
+    o' = o ++ Bytes(if v >= 0 && v <= 255 { v } else { 0 });
+}.o;
+
+local be32(b: Bytes, o: int) -> int = bitOr(
+    shl(b_at(b, o), 24),
+    bitOr(shl(b_at(b, o + 1), 16), bitOr(shl(b_at(b, o + 2), 8), b_at(b, o + 3))),
+);
+
+local len_ex(i: int) -> int = if i < 8 || i == 28 { 0 } else { shr(i - 4, 2) };
+
+local len_base(i: int) -> int = if i < 8 { i + 3 } else if i == 28 { 258 } else {
+    3 + shl(4 + bitAnd(i, 3), shr(i - 4, 2))
+};
+
+local dist_ex(i: int) -> int = if i < 4 { 0 } else { shr(i - 2, 1) };
+
+local dist_base(i: int) -> int = if i < 4 { i + 1 } else { 1 + shl(2 + bitAnd(i, 1), shr(i - 2, 1)) };
+
+local find_idx(val: int, is_len: bool) -> int = loop i {
+    initial .lim = if is_len { 28 } else { 29 };
+    initial .idx = if is_len { 28 } else { 29 };
+    while i < lim && idx == lim;
+    idx' = if val < if is_len { len_base(i + 1) } else { dist_base(i + 1) } { i } else { lim };
+}.idx;
+
+local rbit(d: Bytes, bp: int) -> int = bitAnd(shr(b_at(d, shr(bp, 3)), bitAnd(bp, 7)), 1);
+
+local rbits(d: Bytes, bp: int, n: int) -> int = loop k {
+    initial .v = 0;
+    while k < n;
+    v' = bitOr(v, shl(rbit(d, bp + k), k));
+}.v;
+
+local wbits(w0: BitW, val: int, n: int) -> BitW = loop k {
+    initial .w = w0;
+    while k < n;
+    c1 = bitOr(w.cur, shl(bitAnd(shr(val, k), 1), w.nbits));
+    w' = if w.nbits == 7 { BitW(buf: w.buf.push(c1), cur: 0, nbits: 0) } else {
+        BitW(buf: w.buf, cur: c1, nbits: w.nbits + 1)
+    };
+}.w;
+
+local whuff(w0: BitW, t: HuffTable, sym: int) -> BitW = loop k {
+    initial .w = w0;
+    while k < gi(t.lengths, sym);
+    w' = wbits(w, shr(gi(t.codes, sym), gi(t.lengths, sym) - 1 - k), 1);
+}.w;
+
+local empty_tbl() -> HuffTable = HuffTable(
+    max_bits: 0,
+    lengths: [],
+    codes: [],
+    bl_count: [0],
+    sorted_syms: [],
+    first_code: [0],
+    first_off: [0],
+);
+
+local map_herr(e: BrotliHuffErr) -> DeflateErr = if e == #bhOversubscribed { #dzOversubscribed } else if e
+    == #bhIncompleteTree { #dzIncompleteTree } else { #dzInvalidTree };
+
+local mk_tree(lens: [int], mb: int, allow_empty: bool) -> HuffTable | DeflateErr {
+    r = huff_build_from_lengths(lens, mb);
+    if r is HuffTable { r } else if allow_empty && r == #bhEmptyAlphabet { empty_tbl() } else { map_herr(r) }
+}
+
+local fixed_tbl(is_lit: bool) -> HuffTable {
+    ls = if is_lit {
+        loop i {
+            initial .o: [int] = [];
+            while i < 288;
+            o*.push(if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else { 8 });
+        }.o
+    } else { fill_i(32, 5) };
+    r = huff_build_from_lengths(ls, if is_lit { 9 } else { 5 });
+    if r is HuffTable { r } else { empty_tbl() }
+}
+
+/// Computes the RFC 1950 Adler-32 checksum over [data] as an unsigned 32-bit integer.
+adler32(data: Bytes) -> int {
+    st = loop i {
+        initial .s1 = 1;
+        initial .s2 = 0;
+        while i < data.len;
+        a = (s1 + b_at(data, i)) mod 65521;
+        s1' = a;
+        s2' = (s2 + a) mod 65521;
+    };
+    bitOr(shl(st.s2, 16), st.s1)
+}
+
+local dec_sym(d: Bytes, bp0: int, t: HuffTable) -> (int, int) | DeflateErr {
+    if t.max_bits == 0 { #dzInvalidCode } else {
+        tb = d.len * 8;
+        st = loop k {
+            initial .bp = bp0;
+            initial .code = 0;
+            initial .found = -1;
+            initial .trunc = false;
+            while k < t.max_bits && found == -1 && !trunc;
+            c1 = if bp >= tb { code } else { bitOr(shl(code, 1), rbit(d, bp)) };
+            fc = gi(t.first_code, k + 1);
+            hit = bp < tb && c1 >= fc && c1 < fc + gi(t.bl_count, k + 1);
+            trunc' = bp >= tb;
+            found' = if hit { gi(t.sorted_syms, gi(t.first_off, k + 1) + (c1 - fc)) } else { -1 };
+            code' = c1;
+            bp' = if bp >= tb { bp } else { bp + 1 };
+        };
+        if st.trunc { #dzTruncated } else if st.found == -1 { #dzInvalidCode } else { (st.found, st.bp) }
+    }
+}
+
+local dec_dyn_lens(d: Bytes, bp0: int, cl_t: HuffTable, tot: int) -> DecRes | DeflateErr {
+    tb = d.len * 8;
+    st = loop _s {
+        initial .bp = bp0;
+        initial .lens: [int] = [];
+        initial .err: StepErr = #ok;
+        while lens.len < tot && err is #ok;
+        sr = dec_sym(d, bp, cl_t);
+        if sr is DeflateErr {
+            err' = sr;
+        } else if sr[0] < 16 {
+            lens*.push(sr[0]);
+            bp' = sr[1];
+        } else {
+            eb = if sr[0] == 16 { 2 } else if sr[0] == 17 { 3 } else { 7 };
+            rep = if sr[1] + eb <= tb { if sr[0] == 18 { 11 } else { 3 } + rbits(d, sr[1], eb) } else { 0 };
+            val = if sr[0] == 16 { gi(lens, lens.len - 1) } else { 0 };
+            e1: StepErr = if sr[1] + eb > tb { #dzTruncated } else if sr[0] == 16 && lens.len == 0
+                || lens.len + rep > tot { #dzInvalidCode } else { #ok };
+            err' = e1;
+            lens' = if e1 is #ok { lens ++ fill_i(rep, val) } else { lens };
+            bp' = if e1 is #ok { sr[1] + eb } else { bp };
+        }
+    };
+    if st.err is DeflateErr { st.err } else { DecRes(out: st.lens, bp: st.bp) }
+}
+
+local dec_dyn_trees(d: Bytes, bp0: int) -> DynTrees | DeflateErr {
+    tb = d.len * 8;
+    if bp0 + 14 > tb { #dzTruncated } else {
+        hlit = rbits(d, bp0, 5) + 257;
+        hdist = rbits(d, bp0 + 5, 5) + 1;
+        hclen = rbits(d, bp0 + 10, 4) + 4;
+        if hlit > 286 || hdist > 32 { #dzInvalidHeader } else if bp0 + 14 + hclen * 3 > tb {
+            #dzTruncated
+        } else {
+            cl_ls = loop i {
+                initial .ls = fill_i(19, 0);
+                while i < hclen;
+                ls' = si(ls, gi(CL_ORD, i), rbits(d, bp0 + 14 + i * 3, 3));
+            }.ls;
+            cl_t = mk_tree(cl_ls, 7, false);
+            if cl_t is DeflateErr { cl_t } else {
+                lr = dec_dyn_lens(d, bp0 + 14 + hclen * 3, cl_t, hlit + hdist);
+                if lr is DeflateErr { lr } else if gi(lr.out, 256) == 0 { #dzInvalidTree } else {
+                    lt = mk_tree(slice_i(lr.out, 0, hlit), DZ_MAX_CODE_BITS, false);
+                    dt = mk_tree(slice_i(lr.out, hlit, hlit + hdist), DZ_MAX_CODE_BITS, true);
+                    if lt is DeflateErr { lt } else if dt is DeflateErr { dt } else {
+                        DynTrees(lit: lt, dist: dt, bp: lr.bp)
+                    }
+                }
+            }
+        }
+    }
+}
+
+local dec_stored(d: Bytes, bp0: int, out0: [int]) -> DecRes | DeflateErr {
+    pos = shr(bp0 + 7, 3);
+    if pos + 4 > d.len { #dzTruncated } else {
+        ln = bitOr(b_at(d, pos), shl(b_at(d, pos + 1), 8));
+        nln = bitOr(b_at(d, pos + 2), shl(b_at(d, pos + 3), 8));
+        if bitAnd(bitXor(ln, nln), 65535) != 65535 { #dzBadStoredLen } else if pos + 4 + ln > d.len {
+            #dzTruncated
+        } else {
+            o1 = loop i {
+                initial .o = out0;
+                while i < ln;
+                o*.push(b_at(d, pos + 4 + i));
+            }.o;
+            DecRes(out: o1, bp: (pos + 4 + ln) * 8)
+        }
+    }
+}
+
+local dec_huff_blk(d: Bytes, bp0: int, lt: HuffTable, dt: HuffTable, out0: [int]) -> DecRes | DeflateErr {
+    tb = d.len * 8;
+    st = loop _s {
+        initial .bp = bp0;
+        initial .out = out0;
+        initial .done = false;
+        initial .err: StepErr = #ok;
+        while !done && err is #ok;
+        sr = dec_sym(d, bp, lt);
+        if sr is DeflateErr {
+            err' = sr;
+        } else if sr[0] < 256 {
+            out*.push(sr[0]);
+            bp' = sr[1];
+        } else if sr[0] == 256 {
+            done' = true;
+            bp' = sr[1];
+        } else if sr[0] > 285 {
+            err' = #dzInvalidSymbol(sr[0]);
+        } else {
+            li = sr[0] - 257;
+            leb = len_ex(li);
+            dsr = if sr[1] + leb > tb { #dzTruncated } else { dec_sym(d, sr[1] + leb, dt) };
+            if dsr is DeflateErr {
+                err' = dsr;
+            } else if dsr[0] >= 30 {
+                err' = #dzInvalidSymbol(dsr[0]);
+            } else {
+                mlen = len_base(li) + rbits(d, sr[1], leb);
+                deb = dist_ex(dsr[0]);
+                dist = if dsr[1] + deb <= tb { dist_base(dsr[0]) + rbits(d, dsr[1], deb) } else { 0 };
+                e1: StepErr = if dsr[1] + deb > tb { #dzTruncated } else if dist < 1 || dist > out.len {
+                    #dzBadDistance(dist)
+                } else { #ok };
+                err' = e1;
+                out' = if e1 is #ok {
+                    loop k {
+                        initial .o = out;
+                        while k < mlen;
+                        o*.push(gi(o, o.len - dist));
+                    }.o
+                } else { out };
+                bp' = if e1 is #ok { dsr[1] + deb } else { bp };
+            }
+        }
+    };
+    if st.err is DeflateErr { st.err } else { DecRes(out: st.out, bp: st.bp) }
+}
+
+local inflate_raw(d: Bytes, start_byte: int) -> DecRes | DeflateErr {
+    tb = d.len * 8;
+    st = loop _b {
+        initial .bp = start_byte * 8;
+        initial .out: [int] = [];
+        initial .bfinal = 0;
+        initial .err: StepErr = #ok;
+        while bfinal == 0 && err is #ok;
+        bt = if bp + 3 > tb { 3 } else { rbits(d, bp + 1, 2) };
+        res = if bp + 3 > tb { #dzTruncated } else if bt == 0 { dec_stored(d, bp + 3, out) } else if bt == 1 {
+            dec_huff_blk(d, bp + 3, fixed_tbl(true), fixed_tbl(false), out)
+        } else if bt == 2 {
+            dt = dec_dyn_trees(d, bp + 3);
+            if dt is DeflateErr { dt } else { dec_huff_blk(d, dt.bp, dt.lit, dt.dist, out) }
+        } else { #dzInvalidBlockType };
+        err' = if res is DeflateErr { res } else { #ok };
+        out' = if res is DecRes { res.out } else { out };
+        bp' = if res is DecRes { res.bp } else { bp };
+        bfinal' = if res is DecRes { rbit(d, bp) } else { 0 };
+    };
+    if st.err is DeflateErr { st.err } else { DecRes(out: st.out, bp: shr(st.bp + 7, 3)) }
+}
+
+/// Decompresses a raw RFC 1951 DEFLATE stream [data] supporting stored, fixed, and dynamic Huffman blocks.
+deflate_decompress(data: Bytes) -> Bytes | DeflateErr {
+    r = inflate_raw(data, 0);
+    if r is DeflateErr { r } else if r.bp != data.len { #dzTrailingBytes } else { to_bytes(r.out) }
+}
+
+local enc_stored(d: Bytes) -> Bytes {
+    out = loop _b {
+        initial .p = 0;
+        initial .o: [int] = [];
+        initial .first = true;
+        while first || p < d.len;
+        blk = if d.len - p > 65535 { 65535 } else { d.len - p };
+        nblk = bitAnd(bitXor(blk, 65535), 65535);
+        o1 = o
+            .push(if p + blk >= d.len { 1 } else { 0 })
+            .push(bitAnd(blk, 255))
+            .push(shr(blk, 8))
+            .push(bitAnd(nblk, 255))
+            .push(shr(nblk, 8));
+        o' = loop k {
+            initial .acc = o1;
+            while k < blk;
+            acc*.push(b_at(d, p + k));
+        }.acc;
+        p' = p + blk;
+        first' = false;
+    }.o;
+    to_bytes(out)
+}
+
+local write_tokens(w0: BitW, toks: [LzToken], lt: HuffTable, dt: HuffTable) -> Bytes {
+    w1 = loop i {
+        initial .w = w0;
+        while i < toks.len;
+        tk = toks[i];
+        w' = if !tk.is_match { whuff(w, lt, tk.lit) } else {
+            li = find_idx(tk.length, true);
+            di = find_idx(tk.dist, false);
+            wa = wbits(whuff(w, lt, 257 + li), tk.length - len_base(li), len_ex(li));
+            wbits(whuff(wa, dt, di), tk.dist - dist_base(di), dist_ex(di))
+        };
+    }.w;
+    wf = whuff(w1, lt, 256);
+    to_bytes(if wf.nbits > 0 { wf.buf.push(wf.cur) } else { wf.buf })
+}
+
+local enc_dyn_block(toks: [LzToken]) -> Bytes | DeflateErr {
+    fr = loop i {
+        initial .lf = si(fill_i(286, 0), 256, 1);
+        initial .df = fill_i(30, 0);
+        initial .has_d = false;
+        while i < toks.len;
+        tk = toks[i];
+        lsym = if tk.is_match { 257 + find_idx(tk.length, true) } else { tk.lit };
+        di = if tk.is_match { find_idx(tk.dist, false) } else { 0 };
+        lf' = si(lf, lsym, gi(lf, lsym) + 1);
+        df' = if tk.is_match { si(df, di, gi(df, di) + 1) } else { df };
+        has_d' = has_d || tk.is_match;
+    };
+    lt0 = huff_build_from_freqs(fr.lf, DZ_MAX_CODE_BITS);
+    dt0 = huff_build_from_freqs(if fr.has_d { fr.df } else { si(fr.df, 0, 1) }, DZ_MAX_CODE_BITS);
+    if lt0 is BrotliHuffErr { map_herr(lt0) } else if dt0 is BrotliHuffErr { map_herr(dt0) } else {
+        hlit = trim_n(lt0.lengths, 257);
+        hdist = trim_n(dt0.lengths, 1);
+        all_ls = slice_i(lt0.lengths, 0, hlit) ++ slice_i(dt0.lengths, 0, hdist);
+        cl_fr = loop i {
+            initial .cf = fill_i(19, 0);
+            while i < all_ls.len;
+            cf' = si(cf, gi(all_ls, i), gi(cf, gi(all_ls, i)) + 1);
+        }.cf;
+        ct0 = huff_build_from_freqs(cl_fr, 7);
+        if ct0 is BrotliHuffErr { map_herr(ct0) } else {
+            hclen = loop _k {
+                initial .n = 19;
+                while n > 4 && gi(ct0.lengths, gi(CL_ORD, n - 1)) == 0;
+                n' = n - 1;
+            }.n;
+            hdr = bitOr(5, bitOr(shl(hlit - 257, 3), bitOr(shl(hdist - 1, 8), shl(hclen - 4, 13))));
+            w1 = loop i {
+                initial .w = wbits(BitW(buf: [], cur: 0, nbits: 0), hdr, 17);
+                while i < hclen;
+                w' = wbits(w, gi(ct0.lengths, gi(CL_ORD, i)), 3);
+            }.w;
+            w2 = loop i {
+                initial .w = w1;
+                while i < all_ls.len;
+                w' = whuff(w, ct0, gi(all_ls, i));
+            }.w;
+            write_tokens(w2, toks, lt0, dt0)
+        }
+    }
+}
+
+/// Compresses [data] into a raw RFC 1951 DEFLATE stream using [mode] ([DEFLATE_STORED], [DEFLATE_FIXED], or
+/// [DEFLATE_DYNAMIC]).
+deflate_compress(data: Bytes, mode: int) -> Bytes | DeflateErr {
+    if mode == DEFLATE_STORED { enc_stored(data) } else if mode == DEFLATE_FIXED || mode == DEFLATE_DYNAMIC {
+        tk = lz77_encode(data, DZ_MAX_WINDOW);
+        if tk is BrotliHuffErr { map_herr(tk) } else if mode == DEFLATE_FIXED {
+            write_tokens(wbits(BitW(buf: [], cur: 0, nbits: 0), 3, 3), tk, fixed_tbl(true), fixed_tbl(false))
+        } else { enc_dyn_block(tk) }
+    } else { #dzInvalidMode(mode) }
+}
+
+/// Validates and parses the RFC 1950 zlib header and trailing [adler32] checksum of [data].
+zlib_inspect(data: Bytes) -> ZlibInfo | DeflateErr {
+    if data.len < 6 { #dzTruncated } else {
+        cmf = b_at(data, 0);
+        flg = b_at(data, 1);
+        ci = shr(cmf, 4);
+        if bitAnd(cmf, 15) != 8 || ci > 7 || (cmf * 256 + flg) mod 31 != 0 { #dzBadZlibHeader } else {
+            ZlibInfo(
+                cm: 8,
+                cinfo: ci,
+                window_size: shl(1, ci + 8),
+                flevel: shr(flg, 6),
+                fdict: bitAnd(shr(flg, 5), 1) == 1,
+                adler: be32(data, data.len - 4),
+            )
+        }
+    }
+}
+
+/// Compresses [data] into an RFC 1950 zlib stream (`0x78 0x9C` header + DEFLATE payload + big-endian
+/// [adler32] trailer) using [mode] ([DEFLATE_STORED], [DEFLATE_FIXED], or [DEFLATE_DYNAMIC]).
+zlib_compress(data: Bytes, mode: int) -> Bytes | DeflateErr {
+    raw = deflate_compress(data, mode);
+    if raw is DeflateErr { raw } else {
+        a = adler32(data);
+        Bytes(120)
+            ++ Bytes(156)
+            ++ raw
+            ++ to_bytes(
+                [bitAnd(shr(a, 24), 255), bitAnd(shr(a, 16), 255), bitAnd(shr(a, 8), 255), bitAnd(a, 255)],
+            )
+    }
+}
+
+/// Validates the RFC 1950 zlib header of [data], decompresses the embedded DEFLATE stream, and verifies the
+/// trailing [adler32] checksum.
+zlib_decompress(data: Bytes) -> Bytes | DeflateErr {
+    inf = zlib_inspect(data);
+    if inf is DeflateErr { inf } else if inf.fdict { #dzPresetDict } else {
+        r = inflate_raw(data, 2);
+        if r is DeflateErr { r } else if r.bp + 4 > data.len { #dzTruncated } else if r.bp + 4 < data.len {
+            #dzTrailingBytes
+        } else {
+            out = to_bytes(r.out);
+            if adler32(out) != be32(data, r.bp) { #dzBadChecksum } else { out }
+        }
+    }
+}
