@@ -1,0 +1,455 @@
+//! Module-scoped workspace discovery, indexing, value ops, and import/visibility resolution for
+//! `stage1_driver.test_eval` (`PortCaps = []`, zero recursion, zero `compiler.zed` / `mod_graph.zed` dep).
+//!
+//! Stores top-level functions and simple literal constants keyed by `(module_name, item_name)` so identically
+//! named `local` functions or constants in different modules NEVER collide (D9).
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+import span.types.{span_int_to_dec};
+import syntax.ast.{AstArena, arena_decl, arena_expr};
+import syntax.ast.decl_item.{DeclFunction};
+import syntax.ast.expr_ops.{BinOp, UnaryOp};
+import syntax.ast.ids.{DeclId, ExprId};
+import stage1_driver.const_eval.{unwrap_decl_annots};
+import stage1_driver.mod_topo.{ImportSpec, extract_imports_in_sources, kahn_topo_sort};
+import stage1_driver.parse_decl.{parse_stage1_module};
+import stage1_driver.types.{compile_err_message, parse_int_lit_signed};
+
+/// Runtime value produced by the pure iterative evaluator.
+type EvalVal = #int(int) | #bool(bool) | #unit;
+
+/// Indexed evaluation metadata for one compilation unit (or synthetic test harness unit).
+struct WsEvalUnit {
+    name: Utf8String,
+    parent_mod: Utf8String,
+    it: StringInterner,
+    arena: AstArena,
+    local_names: Set(Utf8String),
+    sel_imports: Map(Utf8String, Utf8String),
+    unit_aliases: Map(Utf8String, Utf8String),
+}
+
+/// Complete multi-module evaluation program with functions and constants keyed by `(module_name, name)`.
+struct WsEvalProgram {
+    units: [WsEvalUnit],
+    unit_by_name: Map(Utf8String, int),
+    fns: Map(Utf8String, DeclFunction),
+    consts: Map(Utf8String, EvalVal),
+}
+
+/// Builds the canonical composite key `(mod_name, item_name)` used in `WsEvalProgram.fns` and `.consts`.
+mod_item_key(mod_name: Utf8String, item_name: Utf8String) -> Utf8String = mod_name ++ "::" ++ item_name;
+
+/// Formats a runtime [EvalVal] into a deterministic string.
+eval_val_to_str(v: EvalVal) -> Utf8String = match v {
+    #int(n) -> span_int_to_dec(n),
+    #bool(b) -> if b then "true" else "false",
+    #unit -> "()",
+};
+
+/// Returns `true` iff two runtime [EvalVal]s are equal.
+eval_val_eq(a: EvalVal, b: EvalVal) -> bool = match a {
+    #int(x) -> match b { #int(y) -> x == y, _ -> false },
+    #bool(x) -> match b { #bool(y) -> x == y, _ -> false },
+    #unit -> match b { #unit -> true, _ -> false },
+};
+
+/// Applies unary operator [op] to [v].
+eval_apply_unary(op: UnaryOp, v: EvalVal) -> EvalVal | #err(Utf8String) = match op {
+    #neg -> match v { #int(n) -> #int(0 - n), _ -> #err("unary `-` expects int") },
+    #not -> match v { #bool(b) -> #bool(!b), _ -> #err("unary `!` expects bool") },
+};
+
+/// Applies binary operator [op] to [lhs] and [rhs] with fail-closed division/modulus checks.
+eval_apply_binary(op: BinOp, lhs: EvalVal, rhs: EvalVal) -> EvalVal | #err(Utf8String) = match op {
+    #eq -> #bool(eval_val_eq(lhs, rhs)),
+    #ne -> #bool(!eval_val_eq(lhs, rhs)),
+    #and -> match (lhs, rhs) { (#bool(a), #bool(b)) -> #bool(a && b), _ -> #err("`&&` expects bool") },
+    #or -> match (lhs, rhs) { (#bool(a), #bool(b)) -> #bool(a || b), _ -> #err("`||` expects bool") },
+    _ -> match (lhs, rhs) {
+        (#int(a), #int(b)) -> match op {
+            #add -> #int(a + b),
+            #sub -> #int(a - b),
+            #mul -> #int(a * b),
+            #div -> if b == 0 then #err("division by zero") else #int(a div b),
+            #intDiv -> if b == 0 then #err("division by zero") else #int(a div b),
+            #mod -> if b == 0 then #err("modulo by zero") else if b < 0 then #err(
+                "modulus must be strictly positive",
+            ) else #int(a mod b),
+            #lt -> #bool(a < b),
+            #le -> #bool(a <= b),
+            #gt -> #bool(a > b),
+            #ge -> #bool(a >= b),
+            _ -> #err("unsupported binary operator in pure evaluator"),
+        },
+        _ -> #err("binary arithmetic/comparison expects int operands"),
+    },
+};
+
+/// Evaluates a simple top-level literal or unary constant expression into [EvalVal], or `#none`.
+eval_simple_const_val(arena: AstArena, it: StringInterner, eid: ExprId) -> EvalVal | #none = match arena_expr(
+    arena,
+    eid,
+) {
+    #int(sym) -> match parse_int_lit_signed(interner_resolve_or_empty(it, sym), false) {
+        #badInt -> #none,
+        n -> #int(n),
+    },
+    #bool(bv) -> #bool(bv),
+    #unary(u) -> match u.op {
+        #neg -> match arena_expr(arena, u.operand) {
+            #int(sym) -> match parse_int_lit_signed(interner_resolve_or_empty(it, sym), true) {
+                #badInt -> #none,
+                n -> #int(n),
+            },
+            _ -> #none,
+        },
+        #not -> match arena_expr(arena, u.operand) { #bool(bv) -> #bool(!bv), _ -> #none },
+    },
+    _ -> #none,
+};
+
+local collect_unit_decls(
+    mod_name: Utf8String,
+    arena: AstArena,
+    it: StringInterner,
+    decls: [DeclId],
+    fns0: Map(Utf8String, DeclFunction),
+    consts0: Map(Utf8String, EvalVal),
+) -> (Map(Utf8String, DeclFunction), Map(Utf8String, EvalVal), Set(Utf8String)) {
+    st = loop i {
+        initial .fns = fns0;
+        initial .consts = consts0;
+        initial .locals: Set(Utf8String) = Set();
+        while i < decls.len;
+        did = decls[i];
+        (inner, _) = unwrap_decl_annots(arena, it, did);
+        (fns', consts', locals') = match arena_decl(arena, inner) {
+            #function(f) -> {
+                nm = interner_resolve_or_empty(it, f.name);
+                nl = if f.is_local then locals.insert(nm) else locals;
+                (fns.set(mod_item_key(mod_name, nm), f), consts, nl)
+            },
+            #bind(b) -> {
+                bname = match b.targets[0] {
+                    #outOfBounds -> "",
+                    t -> match t { #name(sym) -> interner_resolve_or_empty(it, sym), #wild -> "" },
+                };
+                if bname == "" { (fns, consts, locals) } else {
+                    nl = if b.is_local then locals.insert(bname) else locals;
+                    nc = match eval_simple_const_val(arena, it, b.value) {
+                        #none -> consts,
+                        cv -> consts.set(mod_item_key(mod_name, bname), cv),
+                    };
+                    (fns, nc, nl)
+                }
+            },
+            _ -> (fns, consts, locals),
+        };
+    };
+    (st.fns, st.consts, st.locals)
+}
+
+local index_unit_imports(imps: [ImportSpec]) -> (Map(Utf8String, Utf8String), Map(Utf8String, Utf8String)) {
+    st = loop i {
+        initial .sel: Map(Utf8String, Utf8String) = Map();
+        initial .als: Map(Utf8String, Utf8String) = Map();
+        while i < imps.len;
+        sp = imps[i];
+        if !sp.is_selective {
+            als' = als.set(sp.alias, sp.mod_name);
+        } else {
+            sel' = loop k {
+                initial .m = sel;
+                while k < sp.names.len;
+                m' = m.set(sp.names[k], sp.mod_name);
+            }.m;
+        };
+    };
+    (st.sel, st.als)
+}
+
+local struct DiscoveredWs {
+    names: [Utf8String],
+    id_by: Map(Utf8String, int),
+    its: [StringInterner],
+    arenas: [AstArena],
+    decls_l: [[DeclId]],
+    imps_l: [[ImportSpec]],
+}
+
+local discover_ws_sources(sources: Map(Utf8String, Utf8String), entry_name: Utf8String) -> DiscoveredWs
+    | #err(Utf8String) {
+    disc = loop {
+        initial .q: [Utf8String] = [entry_name];
+        initial .queued: Set(Utf8String) = Set().insert(entry_name);
+        initial .head = 0;
+        initial .names: [Utf8String] = [];
+        initial .id_by: Map(Utf8String, int) = Map();
+        initial .its: [StringInterner] = [];
+        initial .arenas: [AstArena] = [];
+        initial .decls_l: [[DeclId]] = [];
+        initial .imps_l: [[ImportSpec]] = [];
+        initial .err = "";
+        while head < q.len && err == "";
+        mn = q[head];
+        head' = head + 1;
+        if !id_by.contains(mn) {
+            match sources.get(mn) {
+                #notFound -> {
+                    err' = "missing module `" ++ mn ++ "`";
+                },
+                src -> match parse_stage1_module(src) {
+                    #err(d) -> {
+                        err' = "[" ++ mn ++ "] " ++ compile_err_message(#err(d));
+                    },
+                    parsed -> {
+                        (it, arena, top_decls) = parsed;
+                        imps = extract_imports_in_sources(mn, arena, it, top_decls, sources);
+                        uid = names.len;
+                        names' = names.push(mn);
+                        id_by' = id_by.set(mn, uid);
+                        its' = its.push(it);
+                        arenas' = arenas.push(arena);
+                        decls_l' = decls_l.push(top_decls);
+                        imps_l' = imps_l.push(imps);
+                        q_st = loop k {
+                            initial .qq = q;
+                            initial .qs = queued;
+                            while k < imps.len;
+                            dep = imps[k].mod_name;
+                            if !qs.contains(dep) {
+                                qq' = qq.push(dep);
+                                qs' = qs.insert(dep);
+                            };
+                        };
+                        q' = q_st.qq;
+                        queued' = q_st.qs;
+                    },
+                },
+            };
+        };
+    };
+    if disc.err != "" { #err(disc.err) } else {
+        DiscoveredWs(
+            names: disc.names,
+            id_by: disc.id_by,
+            its: disc.its,
+            arenas: disc.arenas,
+            decls_l: disc.decls_l,
+            imps_l: disc.imps_l,
+        )
+    }
+}
+
+/// Discovers, parses, topologically sorts, and indexes reachable modules from [sources] starting at
+/// [entry_name] with `(mod_name, item_name)` keys (D9, zero `compiler.zed` dependency).
+build_ws_eval_program_from_sources(
+    sources: Map(Utf8String, Utf8String),
+    entry_name: Utf8String,
+) -> WsEvalProgram | #err(Utf8String) = match discover_ws_sources(sources, entry_name) {
+    #err(e) -> #err(e),
+    disc -> match kahn_topo_sort(disc.names, disc.id_by, disc.imps_l) {
+        #err(d) -> #err(compile_err_message(#err(d))),
+        order -> {
+            st = loop i {
+                initial .units: [WsEvalUnit] = [];
+                initial .ubn: Map(Utf8String, int) = Map();
+                initial .fns: Map(Utf8String, DeclFunction) = Map();
+                initial .consts: Map(Utf8String, EvalVal) = Map();
+                while i < order.len;
+                raw_u = gi(order, i, 0);
+                mn = disc.names[raw_u];
+                ar = disc.arenas[raw_u];
+                it = disc.its[raw_u];
+                ds = disc.decls_l[raw_u];
+                imps = disc.imps_l[raw_u];
+                (nf, nc, nl) = collect_unit_decls(mn, ar, it, ds, fns, consts);
+                (sel, als) = index_unit_imports(imps);
+                eu = WsEvalUnit(
+                    name: mn,
+                    parent_mod: "",
+                    it:,
+                    arena: ar,
+                    local_names: nl,
+                    sel_imports: sel,
+                    unit_aliases: als,
+                );
+                units' = units.push(eu);
+                ubn' = ubn.set(mn, i);
+                fns' = nf;
+                consts' = nc;
+            };
+            WsEvalProgram(units: st.units, unit_by_name: st.ubn, fns: st.fns, consts: st.consts)
+        },
+    },
+};
+
+/// Builds a single-module [WsEvalProgram] for legacy single-file `eval_entry_fn` callers.
+ws_eval_program_from_maps(
+    arena: AstArena,
+    it: StringInterner,
+    fns: Map(Utf8String, DeclFunction),
+    consts: Map(Utf8String, EvalVal),
+) -> WsEvalProgram {
+    kfns = loop i {
+        initial .m: Map(Utf8String, DeclFunction) = Map();
+        initial .ks = fns.keys();
+        while i < ks.len;
+        nm = ks[i];
+        m' = match fns.get(nm) { #notFound -> m, f -> m.set(mod_item_key("", nm), f) };
+    }.m;
+    kconsts = loop i {
+        initial .m: Map(Utf8String, EvalVal) = Map();
+        initial .ks = consts.keys();
+        while i < ks.len;
+        nm = ks[i];
+        m' = match consts.get(nm) { #notFound -> m, cv -> m.set(mod_item_key("", nm), cv) };
+    }.m;
+    u = WsEvalUnit(
+        name: "",
+        parent_mod: "",
+        it:,
+        arena:,
+        local_names: Set(),
+        sel_imports: Map(),
+        unit_aliases: Map(),
+    );
+    WsEvalProgram(units: [u], unit_by_name: Map().set("", 0), fns: kfns, consts: kconsts)
+}
+
+/// Attaches a synthetic test unit [test_mod] delegating lexical scope to [host_mod].
+ws_program_with_test_unit(
+    base: WsEvalProgram,
+    test_mod: Utf8String,
+    host_mod: Utf8String,
+    t_it: StringInterner,
+    t_arena: AstArena,
+    t_decls: [DeclId],
+) -> WsEvalProgram {
+    (nf, nc, nl) = collect_unit_decls(test_mod, t_arena, t_it, t_decls, base.fns, base.consts);
+    uid = base.units.len;
+    tu = WsEvalUnit(
+        name: test_mod,
+        parent_mod: host_mod,
+        it: t_it,
+        arena: t_arena,
+        local_names: nl,
+        sel_imports: Map(),
+        unit_aliases: Map(),
+    );
+    WsEvalProgram(
+        units: base.units.push(tu),
+        unit_by_name: base.unit_by_name.set(test_mod, uid),
+        fns: nf,
+        consts: nc,
+    )
+}
+
+/// Looks up [WsEvalUnit] by module name [mod_name].
+ws_get_unit(prog: WsEvalProgram, mod_name: Utf8String) -> WsEvalUnit
+    | #notFound = match prog.unit_by_name.get(mod_name) {
+    #notFound -> #notFound,
+    uid -> prog.units[uid] else #outOfBounds -> @sentinel #notFound,
+};
+
+local ws_scope_unit(prog: WsEvalProgram, cur_mod: Utf8String) -> WsEvalUnit | #notFound = match ws_get_unit(
+    prog,
+    cur_mod,
+) {
+    #notFound -> #notFound,
+    u -> if u.parent_mod != "" then ws_get_unit(prog, u.parent_mod) else u,
+};
+
+/// Resolves a whole-unit import qualifier [alias] visible from [cur_mod] to its target module name.
+ws_resolve_alias(prog: WsEvalProgram, cur_mod: Utf8String, alias: Utf8String) -> Utf8String
+    | #notFound = match ws_scope_unit(prog, cur_mod) {
+    #notFound -> #notFound,
+    su -> su.unit_aliases.get(alias),
+};
+
+local is_local_in_mod(
+    prog: WsEvalProgram,
+    mod_name: Utf8String,
+    item_name: Utf8String,
+) -> bool = match ws_get_unit(prog, mod_name) { #notFound -> false, u -> u.local_names.contains(item_name) };
+
+/// Resolves constant [nm] (with optional whole-unit qualifier [qual]) from calling module [cur_mod].
+ws_resolve_const(prog: WsEvalProgram, cur_mod: Utf8String, qual: Utf8String, nm: Utf8String) -> EvalVal
+    | #err(Utf8String) = if qual != "" {
+    match ws_resolve_alias(prog, cur_mod, qual) {
+        #notFound -> #err("unknown module alias `" ++ qual ++ "`"),
+        tmod -> if is_local_in_mod(prog, tmod, nm) {
+            #err("cannot access local constant `" ++ nm ++ "` from `" ++ tmod ++ "`")
+        } else {
+            match prog.consts.get(mod_item_key(tmod, nm)) {
+                #notFound -> #err("unbound constant `" ++ qual ++ "." ++ nm ++ "`"),
+                cv -> cv,
+            }
+        },
+    }
+} else {
+    match prog.consts.get(mod_item_key(cur_mod, nm)) {
+        #notFound -> match ws_scope_unit(prog, cur_mod) {
+            #notFound -> #err("unbound identifier `" ++ nm ++ "`"),
+            su -> match prog.consts.get(mod_item_key(su.name, nm)) {
+                #notFound -> match su.sel_imports.get(nm) {
+                    #notFound -> #err("unbound identifier `" ++ nm ++ "`"),
+                    tmod -> if is_local_in_mod(prog, tmod, nm) {
+                        #err("cannot access local constant `" ++ nm ++ "` from `" ++ tmod ++ "`")
+                    } else {
+                        match prog.consts.get(mod_item_key(tmod, nm)) {
+                            #notFound -> #err("unbound imported identifier `" ++ nm ++ "`"),
+                            cv -> cv,
+                        }
+                    },
+                },
+                cv -> cv,
+            },
+        },
+        cv -> cv,
+    }
+};
+
+/// Resolves callee `(qual, fn_nm)` from calling module [cur_mod] into `(target_mod, DeclFunction)`.
+ws_resolve_fn(prog: WsEvalProgram, cur_mod: Utf8String, qual: Utf8String, fn_nm: Utf8String) -> (
+    Utf8String,
+    DeclFunction,
+)
+    | #err(Utf8String) = if qual != "" {
+    match ws_resolve_alias(prog, cur_mod, qual) {
+        #notFound -> #err("unknown module alias `" ++ qual ++ "`"),
+        tmod -> if is_local_in_mod(prog, tmod, fn_nm) {
+            #err("cannot call local function `" ++ fn_nm ++ "` from `" ++ tmod ++ "`")
+        } else {
+            match prog.fns.get(mod_item_key(tmod, fn_nm)) {
+                #notFound -> #err("unknown function `" ++ qual ++ "." ++ fn_nm ++ "`"),
+                df -> (tmod, df),
+            }
+        },
+    }
+} else {
+    match prog.fns.get(mod_item_key(cur_mod, fn_nm)) {
+        #notFound -> match ws_scope_unit(prog, cur_mod) {
+            #notFound -> #err("unknown function `" ++ fn_nm ++ "`"),
+            su -> match prog.fns.get(mod_item_key(su.name, fn_nm)) {
+                #notFound -> match su.sel_imports.get(fn_nm) {
+                    #notFound -> #err("unknown function `" ++ fn_nm ++ "`"),
+                    tmod -> if is_local_in_mod(prog, tmod, fn_nm) {
+                        #err("cannot call local function `" ++ fn_nm ++ "` from `" ++ tmod ++ "`")
+                    } else {
+                        match prog.fns.get(mod_item_key(tmod, fn_nm)) {
+                            #notFound -> #err("unknown imported function `" ++ fn_nm ++ "`"),
+                            df -> (tmod, df),
+                        }
+                    },
+                },
+                df -> (su.name, df),
+            },
+        },
+        df -> (cur_mod, df),
+    }
+};
