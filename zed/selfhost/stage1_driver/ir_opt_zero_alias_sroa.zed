@@ -1,0 +1,332 @@
+//! Zero-Alias Beyond-Perceus Static Uniqueness & Non-Escaping Stack-SROA Pass (`agy21e`, `PortCaps = []`).
+//!
+//! 1. Invariant Borrow-Read Reordering: hoists pure borrow reads before linear updates (`set`/`push`/`with`)
+//!    and cancels redundant `s1_rc_dup`/`s1_rc_drop` pairs without bumping RC to 2.
+//! 2. Static Uniqueness Dataflow (`rc == 1`): proves fresh allocations and linear single-use PHI cycles have
+//!    `rc == 1` on every iteration, folding runtime `rc == 1` branches and pruning dead copy fallbacks.
+//! 3. Non-Escaping Stack-SROA: promotes non-escaping `s1_box_alloc*`/`s1_box_pair*`/small-array records
+//!    (straight-line and loop/diamond PHI-carried) directly into SSA registers with zero alloc/drop overhead.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_validate.{ir_build_block_map, ir_validate};
+import lower_bigint.{IR_INT_CHECKED, IR_INT_RC_GUARD};
+import stage1_driver.ir_opt_rc_coalesce.{
+    rc_clear_ops,
+    rc_count_uses,
+    rc_ext_name,
+    rc_has_uncounted_alias,
+    rc_inst_uses_vreg,
+    rc_is_live_out,
+    rc_push_inst,
+};
+import stage1_driver.ir_opt_zero_alias_sroa_helpers.{
+    zas_is_linear_update,
+    zas_is_non_trap_read,
+    zas_is_ro_call,
+    zas_is_scalar_container,
+    zas_is_scalar_ro,
+    zas_mark,
+};
+import stage1_driver.ir_opt_zero_alias_sroa_rewrite.{zas_run_sroa_pass, zas_run_uniq_pass};
+
+/// Summary counters returned by [optimize_zero_alias_sroa_fn] and [optimize_zero_alias_sroa_workspace].
+struct ZeroAliasSroaStats {
+    uniq_loop_phis_proven: int,
+    rc_branches_elided: int,
+    copy_blocks_pruned: int,
+    dup_drop_pairs_elided: int,
+    borrow_reorders: int,
+    boxes_promoted: int,
+    loads_promoted: int,
+    stores_elided: int,
+    drops_elided: int,
+    fns_skipped_cryptosafe: int,
+}
+
+/// Returns a zeroed [ZeroAliasSroaStats] record.
+zero_alias_sroa_stats_zero() -> ZeroAliasSroaStats = ZeroAliasSroaStats(
+    uniq_loop_phis_proven: 0,
+    rc_branches_elided: 0,
+    copy_blocks_pruned: 0,
+    dup_drop_pairs_elided: 0,
+    borrow_reorders: 0,
+    boxes_promoted: 0,
+    loads_promoted: 0,
+    stores_elided: 0,
+    drops_elided: 0,
+    fns_skipped_cryptosafe: 0,
+);
+
+local add_st(a: ZeroAliasSroaStats, b: ZeroAliasSroaStats) -> ZeroAliasSroaStats = ZeroAliasSroaStats(
+    uniq_loop_phis_proven: a.uniq_loop_phis_proven + b.uniq_loop_phis_proven,
+    rc_branches_elided: a.rc_branches_elided + b.rc_branches_elided,
+    copy_blocks_pruned: a.copy_blocks_pruned + b.copy_blocks_pruned,
+    dup_drop_pairs_elided: a.dup_drop_pairs_elided + b.dup_drop_pairs_elided,
+    borrow_reorders: a.borrow_reorders + b.borrow_reorders,
+    boxes_promoted: a.boxes_promoted + b.boxes_promoted,
+    loads_promoted: a.loads_promoted + b.loads_promoted,
+    stores_elided: a.stores_elided + b.stores_elided,
+    drops_elided: a.drops_elided + b.drops_elided,
+    fns_skipped_cryptosafe: a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+);
+
+local gop(f: IrFunc, i: int) -> int = gi(f.ops, i, -1);
+
+local operands_lt(f: IrFunc, idx: int, lim: int) -> bool {
+    (op, u0, u1, u2) = (gop(f, idx), gi(f.a0, idx, -1), gi(f.a1, idx, -1), gi(f.a2, idx, -1));
+    (!ir_uses_a0(op) || u0 < lim)
+        && (!ir_uses_a1(op) || u1 < lim)
+        && (!ir_uses_a2(op) || u2 < lim)
+        && (!ir_uses_call_args(op)
+            || loop k {
+                initial .ok = true;
+                while k < u2 && ok;
+                ok' = gi(f.call_args, u1 + k, lim) < lim;
+            }.ok)
+}
+
+local read_safe(f: IrFunc, fc: int, en: [Utf8String], r: int, v: int, lim: int) -> bool = gop(f, r)
+    == IR[#load_f64]
+    || gop(f, r) == IR[#call] && zas_is_scalar_ro(rc_ext_name(en, fc, gi(f.a0, r, -1)))
+    || zas_is_scalar_container(f, fc, en, v)
+    || loop j {
+        initial .ok = true;
+        while j < f.ops.len && ok;
+        oj = gop(f, j);
+        ok' = !(rc_inst_uses_vreg(f, j, r) && j >= lim)
+            || oj >= IR[#add] && oj <= IR[#cmp] && gi(f.imm, j, 0) != IR_INT_CHECKED
+            || oj == IR[#i2f]
+            || oj == IR[#f64_from_bits];
+    }.ok;
+
+local borrow_reads_safe(
+    f: IrFunc,
+    fc: int,
+    en: [Utf8String],
+    vb: [int],
+    b: int,
+    be: int,
+    dri: int,
+    upd: int,
+    v: int,
+    pre: [int],
+    post: [int],
+) -> bool {
+    dead_aft = !rc_has_uncounted_alias(f, v)
+        && !rc_is_live_out(f, b, v, gi(vb, v, -1))
+        && !loop j {
+            initial .u = false;
+            while dri + 1 + j < be && !u;
+            u' = rc_inst_uses_vreg(f, dri + 1 + j, v);
+        }.u;
+    loop k {
+        initial .g = dead_aft;
+        while k < pre.len && g;
+        g' = read_safe(f, fc, en, gi(pre, k, -1), v, upd);
+    }.g
+        && loop k {
+            initial .g = true;
+            while k < post.len && g;
+            g' = read_safe(f, fc, en, gi(post, k, -1), v, upd);
+        }.g
+}
+
+local scan_borrow_win(
+    f: IrFunc,
+    fc: int,
+    en: [Utf8String],
+    vb: [int],
+    us: [int],
+    b: int,
+    di: int,
+    v: int,
+) -> (bool, int, int, [int]) {
+    be = gi(f.block_start, b, 0) + gi(f.block_len, b, 0);
+    sc = loop j {
+        initial .ok = true;
+        initial .dri = -1;
+        initial .upd = -1;
+        initial .u_end = -1;
+        initial .pre: [int] = [];
+        initial .post: [int] = [];
+        while di + 1 + j < be - 1 && ok && dri < 0;
+        (ci, op) = (di + 1 + j, gop(f, di + 1 + j));
+        if gi(f.secret, ci, 0) != 0 {
+            ok' = false;
+        } else if op == IR[#call]
+            && gi(f.a2, ci, 0) == 1
+            && gi(us, ci, 1) == 0
+            && rc_ext_name(en, fc, gi(f.a0, ci, -1)) == "s1_rc_drop"
+            && gi(f.call_args, gi(f.a1, ci, 0), -1) == v {
+            dri' = ci;
+        } else if upd >= 0 && ci == u_end && op == IR[#word_hi] && gi(f.a0, ci, -1) == upd {
+            // Keep adjacent `word_hi` paired with `call_word`.
+        } else if rc_inst_uses_vreg(f, ci, v) {
+            (uk, cs, cl) = (zas_is_linear_update(f, fc, en, ci), gi(f.a1, ci, 0), gi(f.a2, ci, 0));
+            arg0 = uk > 0
+                && gi(f.call_args, cs, -1) == v
+                && loop k {
+                    initial .c = 0;
+                    while k < cl;
+                    c' = c + (if gi(f.call_args, cs + k, -1) == v then 1 else 0);
+                }.c
+                    == 1;
+            if upd < 0 && arg0 {
+                (upd', u_end') = (ci, if uk == 2 then ci + 1 else ci);
+            } else if upd < 0 && zas_is_non_trap_read(f, fc, en, ci, v) {
+                pre' = pre.push(ci);
+            } else if upd >= 0 && zas_is_non_trap_read(f, fc, en, ci, v) && operands_lt(f, ci, upd) {
+                post' = post.push(ci);
+            } else {
+                ok' = false;
+            };
+        } else {
+            ok' = op != IR[#store_i64]
+                && op != IR[#store_f64]
+                && op != IR[#wipe]
+                && (!ir_uses_call_args(op)
+                    || (op == IR[#call] || op == IR[#call_word])
+                        && gi(f.imm, ci, 0) != IR_INT_RC_GUARD
+                        && zas_is_ro_call(rc_ext_name(en, fc, gi(f.a0, ci, -1))));
+        };
+    };
+    if !sc.ok || sc.dri < 0 { (false, -1, -1, []) } else if sc.upd < 0 {
+        (true, sc.dri, -1, [])
+    } else if borrow_reads_safe(f, fc, en, vb, b, be, sc.dri, sc.upd, v, sc.pre, sc.post) {
+        (true, sc.dri, sc.upd, sc.post)
+    } else { (false, -1, -1, []) }
+}
+
+local apply_reorder(f: IrFunc, b: int, di: int, dri: int, upd: int, post: [int]) -> IrFunc {
+    (n, pm) = (f.ops.len, zas_mark(fill_ints(f.ops.len, 0), post, 1));
+    ord = loop i {
+        initial .o: [int] = [];
+        while i < n;
+        o' = if i == di || i == dri || gi(pm, i, 0) != 0 { o } else if i == upd {
+            loop k {
+                initial .a = o;
+                while k < post.len;
+                a' = a.push(gi(post, k, 0));
+            }.a.push(i)
+        } else { o.push(i) };
+    }.o;
+    vm = loop k {
+        initial .m = fill_ints(n, -1);
+        while k < ord.len;
+        m' = si(m, gi(ord, k, 0), k);
+    }.m;
+    f1 = loop k {
+        initial .a = rc_clear_ops(f);
+        while k < ord.len;
+        a' = rc_push_inst(f, vm, a, gi(ord, k, 0));
+    }.a;
+    f1 with {
+        block_start = for cb in 0..<f.num_blocks { gi(f.block_start, cb, 0) - (if cb <= b then 0 else 2) },
+        block_len = for cb in 0..<f.num_blocks { gi(f.block_len, cb, 0) - (if cb == b then 2 else 0) },
+    }
+}
+
+/// Stage 1 (Pillar 3): Invariant borrow-read reordering & read-before-consume `dup`/`drop` cancellation.
+local run_borrow_pass(f0: IrFunc, fc: int, en: [Utf8String]) -> (IrFunc, int, int) {
+    res = loop step {
+        initial .cur = f0;
+        initial .pairs = 0;
+        initial .reords = 0;
+        initial .go = true;
+        while step < 24 && go;
+        (vb, us) = (ir_build_block_map(cur), rc_count_uses(cur));
+        if vb is [int] {
+            hit = loop di {
+                initial .fh = false;
+                initial .nf = cur;
+                initial .nr = 0;
+                while di < cur.ops.len && !fh;
+                dup = gop(cur, di) == IR[#call]
+                    && gi(cur.a2, di, 0) == 1
+                    && gi(us, di, 1) == 0
+                    && gi(cur.secret, di, 0) == 0
+                    && rc_ext_name(en, fc, gi(cur.a0, di, -1)) == "s1_rc_dup";
+                (b, v) = (gi(vb, di, -1), if dup then gi(cur.call_args, gi(cur.a1, di, 0), -1) else -1);
+                (ok, dri, upd, post) = if b >= 0 && v >= 0 && gi(cur.secret, v, 0) == 0 then scan_borrow_win(
+                    cur,
+                    fc,
+                    en,
+                    vb,
+                    us,
+                    b,
+                    di,
+                    v,
+                ) else (false, -1, -1, []);
+                cand = if ok then apply_reorder(cur, b, di, dri, upd, post) else cur;
+                (fh', nf', nr') = if ok && ir_validate(cand) is [int] then (true, cand, post.len) else (
+                    fh,
+                    nf,
+                    nr,
+                );
+            };
+            (cur', pairs', reords', go') = if hit.fh then (hit.nf, pairs + 1, reords + hit.nr, true) else (
+                cur,
+                pairs,
+                reords,
+                false,
+            );
+        } else {
+            go' = false;
+        };
+    };
+    (res.cur, res.pairs, res.reords)
+}
+
+/// Runs the fail-closed Zero-Alias Static Uniqueness & Non-Escaping Stack-SROA pass on one [IrFunc].
+optimize_zero_alias_sroa_fn(irf: IrFunc, fn_cnt: int, ext_names: [Utf8String]) -> (
+    IrFunc,
+    ZeroAliasSroaStats,
+) {
+    if irf.cryptosafe {
+        (irf, zero_alias_sroa_stats_zero() with { fns_skipped_cryptosafe = 1 })
+    } else if irf.ops.len == 0 || irf.num_blocks <= 0 || !(ir_validate(irf) is [int]) {
+        (irf, zero_alias_sroa_stats_zero())
+    } else {
+        fp = loop rd {
+            initial .cur = irf;
+            initial .tot = zero_alias_sroa_stats_zero();
+            initial .go = true;
+            while rd < 4 && go;
+            (f1, dp, br) = run_borrow_pass(cur, fn_cnt, ext_names);
+            (f2, lps, rcb, pr) = zas_run_uniq_pass(f1, fn_cnt, ext_names);
+            (f3, bx, ld, st, dr) = zas_run_sroa_pass(f2, fn_cnt, ext_names);
+            d_st = ZeroAliasSroaStats(
+                uniq_loop_phis_proven: if rd == 0 then lps else 0,
+                rc_branches_elided: rcb,
+                copy_blocks_pruned: pr,
+                dup_drop_pairs_elided: dp,
+                borrow_reorders: br,
+                boxes_promoted: bx,
+                loads_promoted: ld,
+                stores_elided: st,
+                drops_elided: dr + dp,
+                fns_skipped_cryptosafe: 0,
+            );
+            (cur', tot', go') = (f3, add_st(tot, d_st), dp + br + rcb + pr + bx > 0);
+        };
+        (fp.cur, fp.tot)
+    }
+}
+
+/// Runs [optimize_zero_alias_sroa_fn] across every `IrFunc` in [irs], aggregating [ZeroAliasSroaStats].
+optimize_zero_alias_sroa_workspace(irs: [IrFunc], fn_cnt: int, ext_names: [Utf8String]) -> (
+    [IrFunc],
+    ZeroAliasSroaStats,
+) {
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = zero_alias_sroa_stats_zero();
+        while i < irs.len;
+        (f1, st) = optimize_zero_alias_sroa_fn(irs[i], fn_cnt, ext_names);
+        (out', tot') = (out.push(f1), add_st(tot, st));
+    };
+    (res.out, res.tot)
+}

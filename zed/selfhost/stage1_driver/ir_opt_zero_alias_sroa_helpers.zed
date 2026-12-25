@@ -1,0 +1,413 @@
+//! Core types, predicates, and Static Uniqueness Dataflow (`rc == 1`) for the Zero-Alias Beyond-Perceus pass
+//! (`stage1_driver.ir_opt_zero_alias_sroa`, `PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, ir_uses_a1, ir_uses_call_args};
+import ir_dom.{DomTree, ir_dom_block_term_targets, ir_dom_dominates};
+import stage1_driver.ir_opt_rc_coalesce.{rc_ext_name, rc_inst_uses_vreg, rc_is_live_out};
+
+/// Bitmask constants for static ownership and non-null facts.
+ZAS_BIT = { #uniq -> 1, #nonnull -> 2, #both -> 3 };
+
+local ZK = { #rc_off -> -16, #rc1 -> 1 };
+
+local FRESH_EXT = "|s1_arr_new|s1_farr_new|s1_map_new|s1_box_alloc|s1_box_alloc_rc|s1_box_alloc_big|"
+    ++ "s1_box_pair|s1_box_pair_rc|s1_box_clone|s1_box_alloc_reuse|zed_s1_alloc|s1_arr_from_words|"
+    ++ "s1_arr_from_words_rc|";
+
+local UPD_CALL = "|s1_arr_set|s1_arr_set_rc|s1_arr_push|s1_arr_push_rc|s1_arr_swap|s1_farr_set|"
+    ++ "s1_farr_push|s1_box_set|s1_box_set_rc|s1_map_set|s1_map_set_rc|s1_map_remove|";
+
+local UPD_WORD = "|s1_arr_set_checked|s1_arr_set_checked_rc|";
+
+local SCALAR_RO = "|s1_arr_len|s1_map_len|s1_str_len|s1_bytes_len|s1_set_len|s1_map_contains|"
+    ++ "s1_arr_contains|s1_arr_eq|";
+
+local NT_EXTRA = "|s1_box_get|s1_arr_get_unchecked|s1_farr_get|";
+
+local RO_EXTRA = "|s1_arr_get|s1_arr_get_checked|s1_box_get_rc_word|s1_map_get|s1_map_index_get|";
+
+/// Shared per-function analysis context.
+struct ZasCtx { f: IrFunc, fc: int, en: [Utf8String], vb: [int], dom: DomTree, us: [int] }
+
+/// Verified single-box non-escaping Stack-SROA promotion plan.
+struct ZasBoxPlan {
+    ok: bool,
+    alloc_i: int,
+    mem: ([int], [int], [int]),
+    rcs: ([int], [int], [int]),
+    fds: ([int], [int], [int]),
+}
+
+/// One incoming `jmp` edge into a non-escaping box PHI (`kind == 1` local box, `2` self-edge).
+struct ZasPhiEdge { kind: int, jmp_i: int, src: int, sv: [int], st: [int], stores: [int] }
+
+/// Verified non-escaping loop/diamond PHI-carried box Stack-SROA promotion plan.
+struct ZasPhiBoxPlan {
+    ok: bool,
+    phi: int,
+    slots: ([int], [int]),
+    lds: ([int], [int]),
+    rcs: ([int], [int]),
+    edges: [ZasPhiEdge],
+    locs: ([int], [int]),
+}
+
+local gop(f: IrFunc, i: int) -> int = gi(f.ops, i, -1);
+
+local in_t(tbl: Utf8String, nm: Utf8String) -> bool = nm.byte_len() > 0 && tbl.contains("|" ++ nm ++ "|");
+
+/// Returns `true` iff vreg [v] is an `IR[#const_i64]` instruction in [f].
+zas_is_c64(f: IrFunc, v: int) -> bool = v >= 0 && v < f.ops.len && gop(f, v) == IR[#const_i64];
+
+local is_c64v(f: IrFunc, v: int, w: int) -> bool = zas_is_c64(f, v) && gi(f.imm, v, w - 1) == w;
+
+/// Counts occurrences of [t] in `arr[s..s+l]`.
+zas_scnt(arr: [int], s: int, l: int, t: int) -> int = if s < 0 || l <= 0 || s + l > arr.len { 0 } else {
+    loop k {
+        initial .c = 0;
+        while k < l;
+        c' = c + (if gi(arr, s + k, -1) == t then 1 else 0);
+    }.c
+};
+
+/// Sets `m[xs[k]] = v` for all `k` in `0..<xs.len`.
+zas_mark(m: [int], xs: [int], v: int) -> [int] = loop k {
+    initial .o = m;
+    while k < xs.len;
+    o' = si(o, gi(xs, k, 0), v);
+}.o;
+
+/// Pure read-only borrow call predicate.
+zas_is_ro_call(nm: Utf8String) -> bool = in_t(SCALAR_RO, nm) || in_t(NT_EXTRA, nm) || in_t(RO_EXTRA, nm);
+
+/// Guaranteed scalar-returning read-only borrow call predicate.
+zas_is_scalar_ro(nm: Utf8String) -> bool = in_t(SCALAR_RO, nm);
+
+/// Returns `true` iff instruction [i] is a non-trapping borrow read of [v].
+zas_is_non_trap_read(f: IrFunc, fc: int, en: [Utf8String], i: int, v: int) -> bool {
+    (op, nm) = (gop(f, i), if gop(f, i) == IR[#call] then rc_ext_name(en, fc, gi(f.a0, i, -1)) else "");
+    gi(f.secret, i, 0) == 0
+        && ((op == IR[#load_i64] || op == IR[#load_f64]) && gi(f.a0, i, -1) == v && gi(f.imm, i, -1) >= 0
+            || op == IR[#call]
+                && gi(f.a2, i, 0) >= 1
+                && gi(f.call_args, gi(f.a1, i, 0), -1) == v
+                && (in_t(SCALAR_RO, nm) || in_t(NT_EXTRA, nm)))
+}
+
+/// Returns `ZAS_BIT[#both]` if [i] freshly allocates a unique `rc == 1` heap value, else `0`.
+zas_is_fresh_alloc(f: IrFunc, fc: int, en: [Utf8String], i: int) -> int = if gop(f, i) != IR[#call]
+    || gi(f.secret, i, 0) != 0 { 0 } else {
+    (cs, cl, nm) = (gi(f.a1, i, 0), gi(f.a2, i, 0), rc_ext_name(en, fc, gi(f.a0, i, -1)));
+    (a0, a1) = (
+        if cl >= 1 then gi(f.call_args, cs, -1) else -1,
+        if cl >= 2 then gi(f.call_args, cs + 1, -1) else -1,
+    );
+    ok = in_t(FRESH_EXT, nm)
+        || (nm == "s1_arr_repeat" || nm == "s1_arr_repeat_rc")
+            && cl >= 2
+            && zas_is_c64(f, a1)
+            && gi(f.imm, a1, 0) > 0
+        || nm == "s1_arr_push_rc"
+            && cl >= 3
+            && a0 >= 0
+            && gop(f, a0) == IR[#call]
+            && rc_ext_name(en, fc, gi(f.a0, a0, -1)) == "s1_arr_empty";
+    if ok then ZAS_BIT[#both] else 0
+};
+
+/// Classifies linear consuming update calls (`1`: `IR_CALL`, `2`: `IR_CALL_WORD` + `IR_WORD_HI`, `0`: none).
+zas_is_linear_update(f: IrFunc, fc: int, en: [Utf8String], i: int) -> int {
+    (op, nm) = (gop(f, i), rc_ext_name(en, fc, gi(f.a0, i, -1)));
+    if gi(f.a2, i, 0) < 1 || gi(f.secret, i, 0) != 0 { 0 } else if op == IR[#call] && in_t(UPD_CALL, nm) {
+        1
+    } else if op == IR[#call_word]
+        && in_t(UPD_WORD, nm)
+        && i + 1 < f.ops.len
+        && gop(f, i + 1) == IR[#word_hi]
+        && gi(f.a0, i + 1, -1) == i { 2 } else { 0 }
+}
+
+/// Returns `true` iff vreg [v] is statically known to be a scalar-only container.
+zas_is_scalar_container(f: IrFunc, fc: int, en: [Utf8String], v: int) -> bool = v >= 0
+    && v < f.ops.len
+    && gop(f, v) == IR[#call]
+    && {
+        (cs, cl, nm) = (gi(f.a1, v, 0), gi(f.a2, v, 0), rc_ext_name(en, fc, gi(f.a0, v, -1)));
+        nm == "s1_farr_new"
+            || nm == "s1_farr_set"
+            || nm == "s1_farr_push"
+            || nm == "s1_box_pair"
+            || nm == "zed_s1_alloc"
+            || nm == "s1_box_alloc" && (cl == 1 || cl == 2 && is_c64v(f, gi(f.call_args, cs + 1, -1), 0))
+            || nm == "s1_box_alloc_rc"
+                && cl == 3
+                && is_c64v(f, gi(f.call_args, cs + 1, -1), 0)
+                && is_c64v(f, gi(f.call_args, cs + 2, -1), 0)
+            || nm == "s1_arr_push_rc" && cl >= 3 && is_c64v(f, gi(f.call_args, cs + 2, -1), 0)
+    };
+
+/// Matches a statically decidable `rc == 1` or `ptr != 0` `br_if` against [facts], returning fast target.
+zas_match_uniq_branch(f: IrFunc, br_i: int, facts: [int]) -> int {
+    cv = if gop(f, br_i) == IR[#br_if] && gi(f.secret, br_i, 0) == 0 then gi(f.a0, br_i, -1) else -1;
+    if cv < 0 || gop(f, cv) != IR[#cmp] || gi(f.secret, cv, 0) != 0 { -1 } else {
+        (x, y, cc, t1, t2) = (
+            gi(f.a0, cv, -1),
+            gi(f.a1, cv, -1),
+            gi(f.a2, cv, -1),
+            gi(f.a1, br_i, -1),
+            gi(f.a2, br_i, -1),
+        );
+        (lx, ly) = (
+            x >= 0 && gop(f, x) == IR[#load_i64] && gi(f.imm, x, 0) == ZK[#rc_off] && gi(f.secret, x, 0) == 0,
+            y >= 0 && gop(f, y) == IR[#load_i64] && gi(f.imm, y, 0) == ZK[#rc_off] && gi(f.secret, y, 0) == 0,
+        );
+        if lx && is_c64v(f, y, ZK[#rc1]) && bitAnd(gi(facts, gi(f.a0, x, -1), 0), ZAS_BIT[#uniq]) != 0 {
+            if cc == CC[#e] || cc == CC[#le] || cc == CC[#be] then t1 else if cc == CC[#ne]
+                || cc == CC[#g]
+                || cc == CC[#a] then t2 else -1
+        } else if ly
+            && is_c64v(f, x, ZK[#rc1])
+            && bitAnd(gi(facts, gi(f.a0, y, -1), 0), ZAS_BIT[#uniq]) != 0 {
+            if cc == CC[#e] || cc == CC[#ge] || cc == CC[#ae] then t1 else if cc == CC[#ne]
+                || cc == CC[#l]
+                || cc == CC[#b] then t2 else -1
+        } else {
+            pv = if is_c64v(f, y, 0) then x else if is_c64v(f, x, 0) then y else -1;
+            if pv >= 0 && gop(f, pv) != IR[#and] && bitAnd(gi(facts, pv, 0), ZAS_BIT[#nonnull]) != 0 {
+                if cc == CC[#ne] then t1 else if cc == CC[#e] then t2 else -1
+            } else { -1 }
+        }
+    }
+}
+
+/// Computes reachable basic blocks from block `0` of [f].
+zas_reachable_blocks(f: IrFunc) -> [int] = if f.num_blocks <= 0 { [] } else {
+    nb = f.num_blocks;
+    loop q {
+        initial .vis = si(fill_ints(nb, 0), 0, 1);
+        initial .wl = [0];
+        while q < wl.len;
+        (_, s0, s1) = ir_dom_block_term_targets(f, gi(wl, q, 0));
+        (v1, w1) = if s0 >= 0 && s0 < nb && gi(vis, s0, 1) == 0 then (si(vis, s0, 1), wl.push(s0)) else (
+            vis,
+            wl,
+        );
+        (vis', wl') = if s1 >= 0 && s1 < nb && gi(v1, s1, 1) == 0 then (si(v1, s1, 1), w1.push(s1)) else (
+            v1,
+            w1,
+        );
+    }.vis
+};
+
+local upd_src(cx: ZasCtx, i: int) -> int = if zas_is_linear_update(cx.f, cx.fc, cx.en, i) == 1 {
+    gi(cx.f.call_args, gi(cx.f.a1, i, 0), -1)
+} else if gop(cx.f, i) == IR[#word_hi] && zas_is_linear_update(cx.f, cx.fc, cx.en, gi(cx.f.a0, i, -1)) == 2 {
+    gi(cx.f.call_args, gi(cx.f.a1, gi(cx.f.a0, i, -1), 0), -1)
+} else { -2 };
+
+local mark_aliases(cx: ZasCtx, reach: [int]) -> [int] {
+    (f, n) = (cx.f, cx.f.ops.len);
+    loop i {
+        initial .a = fill_ints(n, 0);
+        while i < n;
+        op = gop(f, i);
+        if gi(reach, gi(cx.vb, i, -1), 0) != 0 {
+            a' = if op == IR[#store_i64] || op == IR[#store_f64] {
+                (b, v) = (gi(f.a0, i, -1), gi(f.a1, i, -1));
+                a1 = if v >= 0 && v < n then si(a, v, 1) else a;
+                if b >= 0 && b < n && gi(f.imm, i, 0) < 0 then si(a1, b, 1) else a1
+            } else if op == IR[#select] || op >= IR[#add] && op <= IR[#shr] {
+                s = op == IR[#select];
+                (x, y) = (
+                    if s then gi(f.a1, i, -1) else gi(f.a0, i, -1),
+                    if s then gi(f.a2, i, -1) else gi(f.a1, i, -1),
+                );
+                a0 = if s then si(a, i, 1) else a;
+                a1 = if x >= 0 && x < n then si(a0, x, 1) else a0;
+                if (s || ir_uses_a1(op)) && y >= 0 && y < n then si(a1, y, 1) else a1
+            } else if ir_uses_call_args(op) {
+                (sym, cs, cl) = (gi(f.a0, i, -1), gi(f.a1, i, 0), gi(f.a2, i, 0));
+                ind = op == IR[#call_indirect] || op == IR[#tail_call_indirect];
+                nm = if !ind && sym >= cx.fc then rc_ext_name(cx.en, cx.fc, sym) else "";
+                (ro, lin) = (
+                    !ind && sym >= cx.fc && (zas_is_ro_call(nm) || nm == "s1_rc_drop"),
+                    !ind && sym >= cx.fc && zas_is_linear_update(f, cx.fc, cx.en, i) > 0,
+                );
+                loop k {
+                    initial .x = if ind && sym >= 0 && sym < n then si(a, sym, 1) else a;
+                    while k < cl;
+                    av = gi(f.call_args, cs + k, -1);
+                    x' = if av >= 0
+                        && av < n
+                        && (ind
+                            || !ro && (zas_scnt(f.call_args, cs, cl, av) > 1 || !(lin && k == 0))) then si(
+                        x,
+                        av,
+                        1,
+                    ) else x;
+                }.x
+            } else if op == IR[#jmp] {
+                (ps, pl) = (gi(f.a1, i, 0), gi(f.a2, i, 0));
+                loop k {
+                    initial .x = a;
+                    while k < pl;
+                    (d, s) = (gi(f.phi_dsts, ps + k, -1), gi(f.phi_srcs, ps + k, -1));
+                    x' = if !(s >= 0 && s < n && zas_scnt(f.phi_srcs, ps, pl, s) > 1) then x else if d >= 0
+                        && d < n then si(si(x, s, 1), d, 1) else si(x, s, 1);
+                }.x
+            } else { a };
+        };
+    }.a
+}
+
+local check_lin_ok(cx: ZasCtx, reach: [int]) -> [int] {
+    (f, n, al) = (cx.f, cx.f.ops.len, mark_aliases(cx, reach));
+    loop c {
+        initial .ok = for v in 0..<n { if gi(al, v, 1) == 0 && gi(f.secret, v, 0) == 0 then 1 else 0 };
+        while c < n;
+        (cb, op) = (gi(cx.vb, c, -1), gop(f, c));
+        if cb >= 0 && gi(reach, cb, 0) != 0 {
+            if (op == IR[#call] || op == IR[#call_word]) && gi(f.a2, c, 0) >= 1 {
+                (nm, cv, be) = (
+                    rc_ext_name(cx.en, cx.fc, gi(f.a0, c, -1)),
+                    gi(f.call_args, gi(f.a1, c, 0), -1),
+                    gi(f.block_start, cb, 0) + gi(f.block_len, cb, 0),
+                );
+                if cv >= 0
+                    && gi(ok, cv, 0) != 0
+                    && (nm == "s1_rc_drop" || zas_is_linear_update(f, cx.fc, cx.en, c) > 0) {
+                    post = loop j {
+                        initial .u = false;
+                        while c + 1 + j < be && !u;
+                        u' = rc_inst_uses_vreg(f, c + 1 + j, cv);
+                    }.u;
+                    ok' = if post || rc_is_live_out(f, cb, cv, gi(cx.vb, cv, -1)) then si(ok, cv, 0) else ok;
+                };
+            } else if op == IR[#jmp] {
+                (ps, pl) = (gi(f.a1, c, 0), gi(f.a2, c, 0));
+                ok' = loop k {
+                    initial .o = ok;
+                    while k < pl;
+                    sv = gi(f.phi_srcs, ps + k, -1);
+                    o' = if sv >= 0
+                        && gi(o, sv, 0) != 0
+                        && rc_is_live_out(f, cb, sv, gi(cx.vb, sv, -1)) then si(o, sv, 0) else o;
+                }.o;
+            };
+        };
+    }.ok
+}
+
+local prop_edges(cx: ZasCtx, reach: [int], mode: int, lok: [int], fp: [int], init_v: [int]) -> [int] {
+    (f, n) = (cx.f, cx.f.ops.len);
+    loop it {
+        initial .cur = init_v;
+        initial .ch = true;
+        while it < n + 4 && ch;
+        st = loop i {
+            initial .a = cur;
+            initial .d = false;
+            while i < n;
+            if gi(reach, gi(cx.vb, i, -1), 0) != 0 {
+                if gop(f, i) == IR[#jmp] {
+                    (ps, pl) = (gi(f.a1, i, 0), gi(f.a2, i, 0));
+                    ph = loop k {
+                        initial .o = a;
+                        initial .pd = d;
+                        while k < pl;
+                        (dst, src) = (gi(f.phi_dsts, ps + k, -1), gi(f.phi_srcs, ps + k, -1));
+                        if dst >= 0 && dst < n {
+                            (old, nv) = if mode == 0 {
+                                (
+                                    gi(o, dst, 0),
+                                    bitAnd(
+                                        gi(o, dst, 0),
+                                        if src >= 0 && gi(lok, src, 0) != 0 then gi(o, src, 0) else 0,
+                                    ),
+                                )
+                            } else {
+                                (
+                                    gi(o, dst, 0),
+                                    if gi(fp, dst, 0) != 0 && gi(o, src, 0) != 0 then 1 else gi(o, dst, 0),
+                                )
+                            };
+                            (o', pd') = if nv != old then (si(o, dst, nv), true) else (o, pd);
+                        };
+                    };
+                    (a', d') = (ph.o, ph.pd);
+                } else {
+                    (sa, old) = (upd_src(cx, i), gi(a, i, 0));
+                    nv = if mode == 0 {
+                        if sa < -1 then old else if sa >= 0
+                            && gi(lok, sa, 0) != 0
+                            && bitAnd(gi(a, sa, 0), ZAS_BIT[#uniq]) != 0 then old else 0
+                    } else if gi(fp, i, 0) != 0 && sa >= 0 && gi(a, sa, 0) != 0 { 1 } else { old };
+                    (a', d') = if nv != old then (si(a, i, nv), true) else (a, d);
+                };
+            };
+        };
+        (cur', ch') = (st.a, st.d);
+    }.cur
+}
+
+/// Runs fail-closed greatest-fixpoint Static Uniqueness Dataflow (`rc == 1` + linear single-use PHI cycles).
+zas_analyze_static_uniq(cx: ZasCtx) -> ([int], int) {
+    (f, n, reach) = (cx.f, cx.f.ops.len, zas_reachable_blocks(cx.f));
+    lok = check_lin_ok(cx, reach);
+    bp_in = loop i {
+        initial .c = fill_ints(n, 0);
+        while i < n;
+        if gi(reach, gi(cx.vb, i, -1), 0) != 0 && gop(f, i) == IR[#jmp] {
+            (ps, pl) = (gi(f.a1, i, 0), gi(f.a2, i, 0));
+            c' = loop k {
+                initial .o = c;
+                while k < pl;
+                d = gi(f.phi_dsts, ps + k, -1);
+                o' = if d >= 0 && d < n then si(o, d, gi(o, d, 0) + 1) else o;
+            }.o;
+        };
+    }.c;
+    init_f = for i in 0..<n {
+        if gi(reach, gi(cx.vb, i, -1), 0) == 0 || gi(lok, i, 0) == 0 { 0 } else if zas_is_fresh_alloc(
+            f,
+            cx.fc,
+            cx.en,
+            i,
+        )
+            != 0
+            || gop(f, i) == IR[#block_param] && gi(bp_in, i, 0) > 0
+            || zas_is_linear_update(f, cx.fc, cx.en, i) == 1 { ZAS_BIT[#both] } else if gop(f, i)
+            == IR[#word_hi]
+            && zas_is_linear_update(f, cx.fc, cx.en, gi(f.a0, i, -1)) == 2 { ZAS_BIT[#uniq] } else { 0 }
+    };
+    fp = prop_edges(cx, reach, 0, lok, [], init_f);
+    g0 = for i in 0..<n {
+        if gi(reach, gi(cx.vb, i, -1), 0) != 0
+            && gi(fp, i, 0) != 0
+            && zas_is_fresh_alloc(f, cx.fc, cx.en, i) != 0 then 1 else 0
+    };
+    grd = prop_edges(cx, reach, 1, lok, fp, g0);
+    fin = for i in 0..<n { if gi(grd, i, 0) != 0 then gi(fp, i, 0) else 0 };
+    lps = loop i {
+        initial .c = 0;
+        while i < n;
+        hb = gi(cx.vb, i, -1);
+        hit = gop(f, i) == IR[#block_param]
+            && bitAnd(gi(fin, i, 0), ZAS_BIT[#uniq]) != 0
+            && loop b {
+                initial .h = false;
+                while b < f.num_blocks && !h;
+                ti = gi(f.block_start, b, 0) + gi(f.block_len, b, 0) - 1;
+                h' = gi(f.block_len, b, 0) > 0
+                    && gop(f, ti) == IR[#jmp]
+                    && gi(f.a0, ti, -1) == hb
+                    && ir_dom_dominates(cx.dom, hb, b);
+            }.h;
+        c' = c + (if hit then 1 else 0);
+    }.c;
+    (fin, lps)
+}
