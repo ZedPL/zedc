@@ -1,34 +1,246 @@
 //! Loop-condition and branch-condition array bounds-check elision (BCE) proof propagation for
 //! `zed/selfhost/stage1_driver/` (`PortCaps = []`).
 //!
-//! Tracks proven non-negative SSA integer vregs and proven in-bounds `(arr_vreg, idx_vreg)` pairs inside the
-//! lexical environment so valid `arr[i]` reads under `while i < arr.len && ...` or `if i >= 0 && i < arr.len`
-//! lower directly to unchecked loads without spuriously introducing `#outOfBounds` into call arguments or
-//! `match` scrutinees.
+//! Stores proven integer range bounds, `idx < arr.len` length relations, and proven in-bounds
+//! `(arr_ptr, idx_vreg)` pairs inside a dedicated typed [BceFactEnv] record rather than synthetic
+//! string-prefixed variable-map keys, guaranteeing that user variable names can never collide with internal
+//! BCE facts.
 
 PortCaps = [];
 
 import intern.interner.{interner_resolve_or_empty};
-import span.types.{span_int_to_dec};
 import syntax.ast.{arena_expr};
 import syntax.ast.ids.{ExprId};
-import stage1_driver.lower_frames.{LowerRo, LowerVal};
+import stage1_driver.lower_frames.{AggVal, LowerRo, LowerVal};
 import stage1_driver.types.{parse_int_lit_signed};
 
-/// Sentinel key prefix for proven in-bounds `(arr_ptr_vreg, idx_vreg)` entries in `LowerSt.env`.
-local BCE_KEY_PREFIX = "__s1_bce:";
+/// Unnameable empty-string carrier key used solely to attach a packed [BceFactEnv] to `LowerSt.env` across
+/// callers threading `Map(Utf8String, LowerVal)`. No valid Zed identifier can be `""`.
+local BCE_ENV_CARRIER_KEY = "";
 
-/// Sentinel key prefix for proven non-negative `idx_vreg >= 0` entries in `LowerSt.env`.
-local NONNEG_KEY_PREFIX = "__s1_nonneg:";
+/// Header magic tag identifying a packed [BceFactEnv] inside an `#agg(AggVal)` carrier.
+local BCE_PACK_MAGIC = 1531135281;
 
-/// Builds the lexical environment key for proven in-bounds indexing `(arr_ptr, idx_vreg)`.
-local bce_key(arr_ptr: int, idx_vreg: int) -> Utf8String = BCE_KEY_PREFIX
-    ++ span_int_to_dec(arr_ptr)
-    ++ ":"
-    ++ span_int_to_dec(idx_vreg);
+/// Bitmask flag for a present lower bound in packed [BceRangeBound] slots.
+local BCE_FLAG_LO = 1;
 
-/// Builds the lexical environment key for a proven non-negative integer vreg [idx_vreg].
-local nonneg_key(idx_vreg: int) -> Utf8String = NONNEG_KEY_PREFIX ++ span_int_to_dec(idx_vreg);
+/// Bitmask flag for a present upper bound in packed [BceRangeBound] slots.
+local BCE_FLAG_HI = 2;
+
+/// Minimum packed header length (`[magic, range_count, len_count, proved_count]`).
+local BCE_PACK_MIN_SLOTS = 4;
+
+/// Stride per packed [BceRangeBound] record (`[vreg, flags, lo, hi]`).
+local BCE_RANGE_STRIDE = 4;
+
+/// Stride per packed `(arr_ptr, idx_vreg)` pair.
+local BCE_PAIR_STRIDE = 2;
+
+/// Safe signed 64-bit upper/lower limits guarding `c + 1` / `c - 1` strict-inequality adjustments.
+local BCE_SAFE_MAX_INC = 4611686018427387903;
+
+local BCE_SAFE_MIN_DEC = -4611686018427387903;
+
+/// Proven constant integer bounds for one SSA integer vreg (`has_lo => v >= lo`, `has_hi => v <= hi`).
+///
+/// ## Fields
+/// - [has_lo]: `true` when [lo] is a proven inclusive lower bound.
+/// - [lo]: Proven inclusive lower bound when [has_lo] is `true`.
+/// - [has_hi]: `true` when [hi] is a proven inclusive upper bound.
+/// - [hi]: Proven inclusive upper bound when [has_hi] is `true`.
+struct BceRangeBound { has_lo: bool, lo: int, has_hi: bool, hi: int }
+
+/// Proven strict upper-bound length relation `idx_vreg < arr_ptr.len`.
+///
+/// ## Fields
+/// - [arr_ptr]: SSA array pointer vreg ID.
+/// - [idx_vreg]: SSA integer index vreg ID.
+struct BceLenFact { arr_ptr: int, idx_vreg: int }
+
+/// Proven in-bounds array indexing pair `(arr_ptr, idx_vreg)` (`0 <= idx_vreg < arr_ptr.len`).
+///
+/// ## Fields
+/// - [arr_ptr]: SSA array pointer vreg ID.
+/// - [idx_vreg]: SSA integer index vreg ID.
+struct BceIndexProof { arr_ptr: int, idx_vreg: int }
+
+/// Dedicated structured BCE fact environment separating variable range bounds, array-length relations, and
+/// proven in-bounds `(arr_ptr, idx_vreg)` pairs from lexical variable names.
+///
+/// ## Fields
+/// - [ranges]: Proven integer bounds keyed strictly by SSA integer vreg ID (`int`), never variable names.
+/// - [len_facts]: Proven `idx_vreg < arr_ptr.len` relations stored as typed [BceLenFact] records.
+/// - [proved_indices]: Proven in-bounds `(arr_ptr, idx_vreg)` pairs stored as typed [BceIndexProof] records.
+struct BceFactEnv {
+    ranges: Map(int, BceRangeBound),
+    len_facts: [BceLenFact],
+    proved_indices: [BceIndexProof],
+}
+
+/// Creates an empty [BceFactEnv] with no range bounds, length facts, or index proofs.
+bce_fact_env_empty() -> BceFactEnv = BceFactEnv(ranges: Map(), len_facts: [], proved_indices: []);
+
+/// Returns `true` iff SSA integer vreg [vreg] is proven non-negative (`>= 0`) in [facts].
+bce_is_nonneg(facts: BceFactEnv, vreg: int) -> bool = if vreg < 0 { false } else {
+    match facts.ranges.get(vreg) { #notFound -> false, b -> b.has_lo && b.lo >= 0 }
+};
+
+/// Returns `true` iff `idx_vreg < arr_ptr.len` is recorded in [facts].
+bce_facts_has_len_lt(facts: BceFactEnv, arr_ptr: int, idx_vreg: int) -> bool = loop i {
+    initial .hit = false;
+    while i < facts.len_facts.len && !hit;
+    lf = facts.len_facts[i];
+    hit' = lf.arr_ptr == arr_ptr && lf.idx_vreg == idx_vreg;
+}.hit;
+
+/// Returns `true` iff `(arr_ptr, idx_vreg)` is proven in-bounds in [facts].
+bce_facts_is_proved(facts: BceFactEnv, arr_ptr: int, idx_vreg: int) -> bool = loop i {
+    initial .hit = false;
+    while i < facts.proved_indices.len && !hit;
+    pf = facts.proved_indices[i];
+    hit' = pf.arr_ptr == arr_ptr && pf.idx_vreg == idx_vreg;
+}.hit;
+
+/// Appends [BceIndexProof] `(arr_ptr, idx_vreg)` to [proved] if not already present.
+local push_proved_unique(proved: [BceIndexProof], arr_ptr: int, idx_vreg: int) -> [BceIndexProof] {
+    seen = loop i {
+        initial .hit = false;
+        while i < proved.len && !hit;
+        pf = proved[i];
+        hit' = pf.arr_ptr == arr_ptr && pf.idx_vreg == idx_vreg;
+    }.hit;
+    if seen then proved else proved.push(BceIndexProof(arr_ptr:, idx_vreg:))
+}
+
+/// Records proven inclusive lower bound `vreg >= lo` in [facts], promoting matching length facts into
+/// `proved_indices` whenever `vreg` becomes proven non-negative.
+bce_record_lo_bound(facts: BceFactEnv, vreg: int, lo: int) -> BceFactEnv = if vreg < 0 { facts } else {
+    nb = match facts.ranges.get(vreg) {
+        #notFound -> BceRangeBound(has_lo: true, lo:, has_hi: false, hi: 0),
+        prev -> {
+            new_lo = if prev.has_lo && prev.lo > lo then prev.lo else lo;
+            prev with { has_lo = true, lo = new_lo }
+        },
+    };
+    r2 = facts.ranges.set(vreg, nb);
+    p2 = if nb.has_lo && nb.lo >= 0 {
+        loop i {
+            initial .ps = facts.proved_indices;
+            while i < facts.len_facts.len;
+            lf = facts.len_facts[i];
+            ps' = if lf.idx_vreg == vreg then push_proved_unique(ps, lf.arr_ptr, vreg) else ps;
+        }.ps
+    } else { facts.proved_indices };
+    facts with { ranges = r2, proved_indices = p2 }
+};
+
+/// Records proven inclusive upper bound `vreg <= hi` in [facts].
+bce_record_hi_bound(facts: BceFactEnv, vreg: int, hi: int) -> BceFactEnv = if vreg < 0 { facts } else {
+    nb = match facts.ranges.get(vreg) {
+        #notFound -> BceRangeBound(has_lo: false, lo: 0, has_hi: true, hi:),
+        prev -> {
+            new_hi = if prev.has_hi && prev.hi < hi then prev.hi else hi;
+            prev with { has_hi = true, hi = new_hi }
+        },
+    };
+    facts with { ranges = facts.ranges.set(vreg, nb) }
+};
+
+/// Records proven strict length relation `idx_vreg < arr_ptr.len` in [facts], also marking
+/// `(arr_ptr, idx_vreg)` proved in-bounds when `idx_vreg >= 0` is already known.
+bce_record_len_lt(facts: BceFactEnv, arr_ptr: int, idx_vreg: int) -> BceFactEnv = if arr_ptr < 0
+    || idx_vreg < 0 { facts } else {
+    lf2 = if bce_facts_has_len_lt(facts, arr_ptr, idx_vreg) { facts.len_facts } else {
+        facts.len_facts.push(BceLenFact(arr_ptr:, idx_vreg:))
+    };
+    p2 = if bce_is_nonneg(facts, idx_vreg) {
+        push_proved_unique(facts.proved_indices, arr_ptr, idx_vreg)
+    } else { facts.proved_indices };
+    facts with { len_facts = lf2, proved_indices = p2 }
+};
+
+/// Packs [facts] into the unnameable `#agg(AggVal)` carrier slot inside lexical environment [env].
+bce_facts_into_env(env: Map(Utf8String, LowerVal), facts: BceFactEnv) -> Map(Utf8String, LowerVal) {
+    ks = facts.ranges.keys;
+    if ks.len == 0
+        && facts.len_facts.len == 0
+        && facts.proved_indices.len == 0
+        && !env.contains(BCE_ENV_CARRIER_KEY) { env } else {
+        s0 = [BCE_PACK_MAGIC, ks.len];
+        s1 = loop i {
+            initial .sl = s0;
+            while i < ks.len;
+            v = ks[i];
+            b = match facts.ranges.get(v) {
+                #notFound -> BceRangeBound(has_lo: false, lo: 0, has_hi: false, hi: 0),
+                rb -> rb,
+            };
+            fl = (if b.has_lo then BCE_FLAG_LO else 0) + (if b.has_hi then BCE_FLAG_HI else 0);
+            sl' = sl.push(v).push(fl).push(b.lo).push(b.hi);
+        }.sl;
+        s2 = loop i {
+            initial .sl = s1.push(facts.len_facts.len);
+            while i < facts.len_facts.len;
+            lf = facts.len_facts[i];
+            sl' = sl.push(lf.arr_ptr).push(lf.idx_vreg);
+        }.sl;
+        s3 = loop i {
+            initial .sl = s2.push(facts.proved_indices.len);
+            while i < facts.proved_indices.len;
+            pf = facts.proved_indices[i];
+            sl' = sl.push(pf.arr_ptr).push(pf.idx_vreg);
+        }.sl;
+        ag = AggVal(fields: Map(), field_types: Map(), slot_names: [], slots: s3, slot_types: [], ty: #unit);
+        env.set(BCE_ENV_CARRIER_KEY, #agg(ag))
+    }
+}
+
+/// Extracts the structured [BceFactEnv] carried by lexical environment [env], or an empty record.
+bce_facts_from_env(env: Map(Utf8String, LowerVal)) -> BceFactEnv = match env.get(BCE_ENV_CARRIER_KEY) {
+    #agg(ag) -> {
+        sl = ag.slots;
+        if sl.len < BCE_PACK_MIN_SLOTS || sl[0] != BCE_PACK_MAGIC { bce_fact_env_empty() } else {
+            nr = sl[1];
+            r_end = 2 + nr * BCE_RANGE_STRIDE;
+            if nr < 0 || r_end >= sl.len { bce_fact_env_empty() } else {
+                rm = loop i {
+                    initial .m: Map(int, BceRangeBound) = Map();
+                    while i < nr;
+                    off = 2 + i * BCE_RANGE_STRIDE;
+                    fl = sl[off + 1];
+                    has_lo = fl == BCE_FLAG_LO || fl == BCE_FLAG_LO + BCE_FLAG_HI;
+                    has_hi = fl >= BCE_FLAG_HI;
+                    rb = BceRangeBound(has_lo:, lo: sl[off + 2], has_hi:, hi: sl[off + 3]);
+                    m' = m.set(sl[off], rb);
+                }.m;
+                nl = sl[r_end];
+                l_start = r_end + 1;
+                l_end = l_start + nl * BCE_PAIR_STRIDE;
+                if nl < 0 || l_end >= sl.len { bce_fact_env_empty() } else {
+                    lfs = loop i {
+                        initial .out: [BceLenFact] = [];
+                        while i < nl;
+                        off = l_start + i * BCE_PAIR_STRIDE;
+                        out' = out.push(BceLenFact(arr_ptr: sl[off], idx_vreg: sl[off + 1]));
+                    }.out;
+                    np = sl[l_end];
+                    p_start = l_end + 1;
+                    p_end = p_start + np * BCE_PAIR_STRIDE;
+                    if np < 0 || p_end > sl.len { bce_fact_env_empty() } else {
+                        pfs = loop i {
+                            initial .out: [BceIndexProof] = [];
+                            while i < np;
+                            off = p_start + i * BCE_PAIR_STRIDE;
+                            out' = out.push(BceIndexProof(arr_ptr: sl[off], idx_vreg: sl[off + 1]));
+                        }.out;
+                        BceFactEnv(ranges: rm, len_facts: lfs, proved_indices: pfs)
+                    }
+                }
+            }
+        }
+    },
+    _ -> bce_fact_env_empty(),
+};
 
 /// Unwraps `#annotated` wrappers around expression handle [eid].
 local unwrap_ann(ro: LowerRo, eid: ExprId) -> ExprId = loop {
@@ -64,7 +276,10 @@ local name_int_vreg(ro: LowerRo, env: Map(Utf8String, LowerVal), eid: ExprId) ->
     ro.arena,
     unwrap_ann(ro, eid),
 ) {
-    #name(sym) -> match env.get(interner_resolve_or_empty(ro.it, sym)) { #val(v, #int) -> v, _ -> -1 },
+    #name(sym) -> {
+        nm = interner_resolve_or_empty(ro.it, sym);
+        if nm == BCE_ENV_CARRIER_KEY { -1 } else { match env.get(nm) { #val(v, #int) -> v, _ -> -1 } }
+    },
     _ -> -1,
 };
 
@@ -75,9 +290,11 @@ local arr_len_vreg(ro: LowerRo, env: Map(Utf8String, LowerVal), eid: ExprId) -> 
 ) {
     #field(fld) -> if interner_resolve_or_empty(ro.it, fld.field) != "len" { -1 } else {
         match arena_expr(ro.arena, unwrap_ann(ro, fld.receiver)) {
-            #name(asym) -> match env.get(interner_resolve_or_empty(ro.it, asym)) {
-                #arr(aptr, _, _) -> aptr,
-                _ -> -1,
+            #name(asym) -> {
+                nm = interner_resolve_or_empty(ro.it, asym);
+                if nm == BCE_ENV_CARRIER_KEY { -1 } else {
+                    match env.get(nm) { #arr(aptr, _, _) -> aptr, _ -> -1 }
+                }
             },
             _ -> -1,
         }
@@ -101,15 +318,102 @@ local collect_and_conjuncts(ro: LowerRo, cond_eid: ExprId) -> [ExprId] = loop {
     };
 }.out;
 
-/// Records a `loop i` step variable [step_name] (guaranteed `>= 0`) as non-negative in [env].
+/// Applies a single constant-comparison conjunct [ceid] to [facts].
+local apply_range_conjunct(
+    ro: LowerRo,
+    env: Map(Utf8String, LowerVal),
+    facts: BceFactEnv,
+    ceid: ExprId,
+) -> BceFactEnv = match arena_expr(ro.arena, ceid) {
+    #binary(bin) -> {
+        lhs_v = name_int_vreg(ro, env, bin.lhs);
+        rhs_v = name_int_vreg(ro, env, bin.rhs);
+        lhs_c = eval_lit_int(ro, bin.lhs);
+        rhs_c = eval_lit_int(ro, bin.rhs);
+        match bin.op {
+            #ge -> match rhs_c {
+                #none -> match lhs_c { #none -> facts, c -> bce_record_hi_bound(facts, rhs_v, c) },
+                c -> bce_record_lo_bound(facts, lhs_v, c),
+            },
+            #le -> match lhs_c {
+                #none -> match rhs_c { #none -> facts, c -> bce_record_hi_bound(facts, lhs_v, c) },
+                c -> bce_record_lo_bound(facts, rhs_v, c),
+            },
+            #gt -> match rhs_c {
+                #none -> match lhs_c {
+                    #none -> facts,
+                    c -> if c > BCE_SAFE_MIN_DEC then bce_record_hi_bound(facts, rhs_v, c - 1) else facts,
+                },
+                c -> if c < BCE_SAFE_MAX_INC then bce_record_lo_bound(facts, lhs_v, c + 1) else facts,
+            },
+            #lt -> match lhs_c {
+                #none -> match rhs_c {
+                    #none -> facts,
+                    c -> if c > BCE_SAFE_MIN_DEC then bce_record_hi_bound(facts, lhs_v, c - 1) else facts,
+                },
+                c -> if c < BCE_SAFE_MAX_INC then bce_record_lo_bound(facts, rhs_v, c + 1) else facts,
+            },
+            _ -> facts,
+        }
+    },
+    _ -> facts,
+};
+
+/// Records a `loop i` step variable [step_name] (guaranteed `>= 0`) in [facts].
+local record_step_var_facts(
+    env: Map(Utf8String, LowerVal),
+    facts: BceFactEnv,
+    step_name: Utf8String,
+) -> BceFactEnv = if step_name == BCE_ENV_CARRIER_KEY { facts } else {
+    match env.get(step_name) { #val(iv, #int) -> bce_record_lo_bound(facts, iv, 0), _ -> facts }
+};
+
+/// Records a `loop i` step variable [step_name] (guaranteed `>= 0`) into the structured [BceFactEnv] carried
+/// by [env].
 bce_record_step_var(env: Map(Utf8String, LowerVal), step_name: Utf8String) -> Map(
     Utf8String,
     LowerVal,
-) = if step_name == "" { env } else {
-    match env.get(step_name) { #val(iv, #int) -> env.set(nonneg_key(iv), #val(1, #bool)), _ -> env }
+) = if step_name == BCE_ENV_CARRIER_KEY { env } else {
+    f0 = bce_facts_from_env(env);
+    f1 = record_step_var_facts(env, f0, step_name);
+    bce_facts_into_env(env, f1)
 };
 
-/// Propagates non-negative and `idx < arr.len` bounds proofs from condition [cond_eid] into [env].
+/// Propagates range bounds, `idx < arr.len` length facts, and proven in-bounds index pairs from condition
+/// [cond_eid] and optional [step_name] into structured [BceFactEnv] [facts].
+bce_facts_propagate_cond(
+    ro: LowerRo,
+    env: Map(Utf8String, LowerVal),
+    facts: BceFactEnv,
+    cond_eid: ExprId,
+    step_name: Utf8String,
+) -> BceFactEnv {
+    f0 = record_step_var_facts(env, facts, step_name);
+    cs = collect_and_conjuncts(ro, cond_eid);
+    f1 = loop k {
+        initial .cur = f0;
+        while k < cs.len;
+        cur' = apply_range_conjunct(ro, env, cur, cs[k]);
+    }.cur;
+    loop k {
+        initial .cur = f1;
+        while k < cs.len;
+        cur' = match arena_expr(ro.arena, cs[k]) {
+            #binary(bin) -> {
+                (iv, ap) = match bin.op {
+                    #lt -> (name_int_vreg(ro, env, bin.lhs), arr_len_vreg(ro, env, bin.rhs)),
+                    #gt -> (name_int_vreg(ro, env, bin.rhs), arr_len_vreg(ro, env, bin.lhs)),
+                    _ -> (-1, -1),
+                };
+                bce_record_len_lt(cur, ap, iv)
+            },
+            _ -> cur,
+        };
+    }.cur
+}
+
+/// Propagates non-negative and `idx < arr.len` bounds proofs from condition [cond_eid] into the structured
+/// [BceFactEnv] carried by [env].
 ///
 /// ## Params
 /// - [ro]: Read-only lowering context.
@@ -118,61 +422,16 @@ bce_record_step_var(env: Map(Utf8String, LowerVal), step_name: Utf8String) -> Ma
 /// - [step_name]: Enclosing `loop` step variable name (`""` outside a stepped loop).
 ///
 /// ## Returns
-/// Updated lexical environment containing proven non-negative and in-bounds `(arr_ptr, idx_vreg)` markers.
+/// Updated lexical environment carrying the updated structured [BceFactEnv].
 bce_propagate_cond(
     ro: LowerRo,
     env: Map(Utf8String, LowerVal),
     cond_eid: ExprId,
     step_name: Utf8String,
 ) -> Map(Utf8String, LowerVal) {
-    e0 = bce_record_step_var(env, step_name);
-    cs = collect_and_conjuncts(ro, cond_eid);
-    e1 = loop k {
-        initial .cur = e0;
-        while k < cs.len;
-        cur' = match arena_expr(ro.arena, cs[k]) {
-            #binary(bin) -> {
-                nv = match bin.op {
-                    #ge -> match eval_lit_int(ro, bin.rhs) {
-                        #none -> -1,
-                        c -> if c >= 0 then name_int_vreg(ro, cur, bin.lhs) else -1,
-                    },
-                    #le -> match eval_lit_int(ro, bin.lhs) {
-                        #none -> -1,
-                        c -> if c >= 0 then name_int_vreg(ro, cur, bin.rhs) else -1,
-                    },
-                    #gt -> match eval_lit_int(ro, bin.rhs) {
-                        #none -> -1,
-                        c -> if c >= -1 then name_int_vreg(ro, cur, bin.lhs) else -1,
-                    },
-                    #lt -> match eval_lit_int(ro, bin.lhs) {
-                        #none -> -1,
-                        c -> if c >= -1 then name_int_vreg(ro, cur, bin.rhs) else -1,
-                    },
-                    _ -> -1,
-                };
-                if nv >= 0 then cur.set(nonneg_key(nv), #val(1, #bool)) else cur
-            },
-            _ -> cur,
-        };
-    }.cur;
-    loop k {
-        initial .cur = e1;
-        while k < cs.len;
-        cur' = match arena_expr(ro.arena, cs[k]) {
-            #binary(bin) -> {
-                (iv, ap) = match bin.op {
-                    #lt -> (name_int_vreg(ro, cur, bin.lhs), arr_len_vreg(ro, cur, bin.rhs)),
-                    #gt -> (name_int_vreg(ro, cur, bin.rhs), arr_len_vreg(ro, cur, bin.lhs)),
-                    _ -> (-1, -1),
-                };
-                if iv >= 0 && ap >= 0 && cur.contains(nonneg_key(iv)) {
-                    cur.set(bce_key(ap, iv), #val(1, #bool))
-                } else { cur }
-            },
-            _ -> cur,
-        };
-    }.cur
+    f0 = bce_facts_from_env(env);
+    f1 = bce_facts_propagate_cond(ro, env, f0, cond_eid, step_name);
+    bce_facts_into_env(env, f1)
 }
 
 /// Propagates loop-condition bounds proofs when [cond_opt] is present, else records [step_name] non-negative.
@@ -191,6 +450,6 @@ bce_is_val_proved(env: Map(Utf8String, LowerVal), recv: LowerVal, idx_lv: LowerV
     recv,
     idx_lv,
 ) {
-    (#arr(ptr, _, _), #val(iv, #int)) -> env.contains(bce_key(ptr, iv)),
+    (#arr(ptr, _, _), #val(iv, #int)) -> bce_facts_is_proved(bce_facts_from_env(env), ptr, iv),
     _ -> false,
 };
