@@ -1,10 +1,7 @@
 //! Pure end-to-end multi-module `stage1` compiler pipeline (`PortCaps = []`) bridging `zed/selfhost/syntax/`
-//! and `mod_graph` into `zed/backend/x64_full/{ir,pipeline,elf64}.zed` to emit verified Linux x86-64 ELF64
-//! `.o` bytes.
-//!
-//! Pure module (`PortCaps = []`). Exposes [compile_workspace_to_elf64_obj], [check_workspace],
-//! [compile_source_to_elf64_obj], [check_source], [bench_compile_source_elf_len],
-//! [bench_compile_workspace_elf_len], and [stage1_pure_self_check] with zero ambient host capabilities.
+//! and `mod_graph` into x64/ARM64/RV64/Wasm32 emission, static checking, and AST parser warning lints.
+
+PortCaps = [];
 
 import bytes_util.{gi};
 import elf64.{ComposedText, Elf64Input, compose_units, elf64_emit_object};
@@ -34,6 +31,8 @@ import stage1_driver.mod_graph.{WorkspaceEnv, build_workspace_env};
 import stage1_driver.rc_interior_borrow.{ir_verify_no_interior_uaf};
 import stage1_driver.rodata.{RodataPool, rodata_pool_new};
 import stage1_driver.types.{CheckSummary, CompileErr, FnSig, err_backend, err_crypto};
+import syntax.diag.{SyntaxDiag};
+import syntax.parser.block_return_lint.{lint_parser_warnings_parsed, lint_redundant_block_returns_ast};
 
 /// Register-allocator budget and ELF relocation slot constants.
 local COMP_SPEC = { #raMaxCalleeGprs -> 5, #raMaxCallerGprs -> 4, #raMaxXmms -> 13, #relocSlotBytes -> 4 };
@@ -97,11 +96,7 @@ local drain_pending_closures(
                         exts' = out.exts;
                         rd' = out.rd;
                         head' = head + 1;
-                        q' = loop k {
-                            initial .acc = q;
-                            while k < out.closures.len;
-                            acc' = match out.closures[k] { np -> acc.push(np) };
-                        }.acc;
+                        q' = q ++ out.closures;
                     },
                 },
             },
@@ -179,11 +174,7 @@ local lower_workspace_fns(ws0: WorkspaceEnv) -> ([FnSig], [IrFunc], ExtPool, Rod
                         ir_by_sym' = ir_by_sym.set(sig.sym_idx, out.irf);
                         exts' = out.exts;
                         rd' = out.rd;
-                        queue' = loop k {
-                            initial .q = queue;
-                            while k < out.closures.len;
-                            q' = match out.closures[k] { pc -> q.push(pc) };
-                        }.q;
+                        queue' = queue ++ out.closures;
                     },
                 },
             },
@@ -349,71 +340,91 @@ compile_workspace_to_riscv64_elf64_obj(
     entry_name: Utf8String,
 ) -> [int[0..=255]] | CompileErr = compile_workspace_target(sources, entry_name, 3);
 
-/// Parses, topologically orders, typechecks, lowers, and validates Low-ZIR (`ir_validate`) for every module
-/// reachable from [entry_name] in [sources].
-///
-/// ## Params
-/// - [sources]: Map from dotted module name to UTF-8 `.zed` source text.
-/// - [entry_name]: Dotted name of the entry compilation unit.
-///
-/// ## Returns
-/// Populated `CheckSummary` or fail-closed `CompileErr`.
-check_workspace(sources: Map(Utf8String, Utf8String), entry_name: Utf8String) -> CheckSummary
+/// Runs parser AST warnings (`W_REDUNDANT_BLOCK_RETURN` and `W_AMBIGUOUS_NEWLINE_CONTINUATION`) on every
+/// already-parsed unit in [ws] without re-parsing any module source.
+collect_workspace_parser_warnings(
+    ws: WorkspaceEnv,
+    sources: Map(Utf8String, Utf8String),
+) -> [SyntaxDiag] = loop i {
+    initial .out: [SyntaxDiag] = [];
+    while i < ws.units.len;
+    u = ws.units[i];
+    u_ws = match sources.get(u.name) {
+        #notFound -> lint_redundant_block_returns_ast(u.arena, u.top_decls, u.it),
+        src -> lint_parser_warnings_parsed(u.arena, u.top_decls, u.it, src),
+    };
+    out' = out ++ u_ws;
+}.out;
+
+/// Validates Low-ZIR (`ir_validate`) for all lowered functions in [ws] and builds its [CheckSummary].
+local validate_checked_workspace_ir(ws: WorkspaceEnv, all_fns: [FnSig], irs: [IrFunc]) -> CheckSummary
+    | CompileErr {
+    st = loop i {
+        initial .blks = 0;
+        initial .insts = 0;
+        initial .cs = 0;
+        initial .err: CompileErr | #none = #none;
+        while i < irs.len && match err { #none -> true, _ -> false };
+        step = match lookup_fn_sig_checked(all_fns, i, "IR validation") {
+            #err(e) -> (blks, insts, cs, #err(e)),
+            sig -> match irs[i] {
+                irf -> match ir_validate(irf) {
+                    #invalidIr -> (blks, insts, cs, err_backend("invalid Low-ZIR in `" ++ sig.name ++ "`")),
+                    #cryptoViolation -> (
+                        blks,
+                        insts,
+                        cs,
+                        err_crypto("@cryptosafe violation in `" ++ sig.name ++ "`"),
+                    ),
+                    _taint -> (
+                        blks + irf.num_blocks,
+                        insts + irf.ops.len,
+                        cs + (if sig.is_cryptosafe then 1 else 0),
+                        err,
+                    ),
+                },
+            },
+        };
+        (blks', insts', cs', err') = step;
+    };
+    match st.err {
+        #none -> CheckSummary(
+            fn_count: ws.fns.len,
+            struct_count: ws.structs.len,
+            const_count: ws.total_consts,
+            total_blocks: st.blks,
+            total_insts: st.insts,
+            cryptosafe_count: st.cs,
+            has_main: ws.entry_has_main,
+        ),
+        e -> e,
+    }
+}
+
+/// Checks [sources] from [entry_name] and returns `(CheckSummary, parser warnings)` without re-parsing.
+check_workspace_with_warnings(sources: Map(Utf8String, Utf8String), entry_name: Utf8String) -> (
+    CheckSummary,
+    [SyntaxDiag],
+)
     | CompileErr = match build_workspace_env(sources, entry_name) {
     #err(e) -> #err(e),
     ws -> match run_workspace_static_checks(ws) {
         #err(e) -> #err(e),
         #ok -> match lower_workspace_fns(ws) {
             #err(e) -> #err(e),
-            (all_fns, irs, _exts, _rd) -> {
-                val_st = loop i {
-                    initial .blks = 0;
-                    initial .insts = 0;
-                    initial .cs = 0;
-                    initial .err: CompileErr | #none = #none;
-                    while i < irs.len && match err { #none -> true, _ -> false };
-                    step = match lookup_fn_sig_checked(all_fns, i, "IR validation") {
-                        #err(e) -> (blks, insts, cs, #err(e)),
-                        sig -> match irs[i] {
-                            irf -> match ir_validate(irf) {
-                                #invalidIr -> (
-                                    blks,
-                                    insts,
-                                    cs,
-                                    err_backend("invalid Low-ZIR in `" ++ sig.name ++ "`"),
-                                ),
-                                #cryptoViolation -> (
-                                    blks,
-                                    insts,
-                                    cs,
-                                    err_crypto("@cryptosafe violation in `" ++ sig.name ++ "`"),
-                                ),
-                                _taint -> (
-                                    blks + irf.num_blocks,
-                                    insts + irf.ops.len,
-                                    cs + (if sig.is_cryptosafe then 1 else 0),
-                                    err,
-                                ),
-                            },
-                        },
-                    };
-                    (blks', insts', cs', err') = step;
-                };
-                match val_st.err {
-                    #none -> CheckSummary(
-                        fn_count: ws.fns.len,
-                        struct_count: ws.structs.len,
-                        const_count: ws.total_consts,
-                        total_blocks: val_st.blks,
-                        total_insts: val_st.insts,
-                        cryptosafe_count: val_st.cs,
-                        has_main: ws.entry_has_main,
-                    ),
-                    e -> e,
-                }
+            (all_fns, irs, _exts, _rd) -> match validate_checked_workspace_ir(ws, all_fns, irs) {
+                #err(e) -> #err(e),
+                summary -> (summary, collect_workspace_parser_warnings(ws, sources)),
             },
         },
     },
+};
+
+/// Parses, checks, lowers, and validates Low-ZIR for every module reachable from [entry_name] in [sources].
+check_workspace(sources: Map(Utf8String, Utf8String), entry_name: Utf8String) -> CheckSummary
+    | CompileErr = match check_workspace_with_warnings(sources, entry_name) {
+    #err(e) -> #err(e),
+    (summary, _ws) -> summary,
 };
 
 /// Compiles a workspace [sources] from [entry_name] into validated Wasm32/WASI Preview 1 binary bytes.
@@ -440,6 +451,10 @@ compile_source_to_elf64_obj(src: Utf8String) -> [int[0..=255]] | CompileErr = co
     "__main",
 );
 
+/// Checks single module [src] and returns `(CheckSummary, parser warnings)` without re-parsing [src].
+check_source_with_warnings(src: Utf8String) -> (CheckSummary, [SyntaxDiag])
+    | CompileErr = check_workspace_with_warnings(Map().set("__main", src), "__main");
+
 /// Parses, semantically checks, lowers, and validates Low-ZIR (`ir_validate`) for a single module [src].
 check_source(src: Utf8String) -> CheckSummary | CompileErr = check_workspace(
     Map().set("__main", src),
@@ -447,17 +462,7 @@ check_source(src: Utf8String) -> CheckSummary | CompileErr = check_workspace(
 );
 
 /// Maps a `CompileErr` to a distinct negative integer status code for pure benchmark wrappers.
-local err_to_neg_code(err: CompileErr) -> int = match err {
-    #err(d) -> match d.kind {
-        #parse -> COMP_ERR_CODE[#parse],
-        #check -> COMP_ERR_CODE[#check],
-        #lower -> COMP_ERR_CODE[#lower],
-        #backend -> COMP_ERR_CODE[#backend],
-        #crypto -> COMP_ERR_CODE[#crypto],
-        #format -> COMP_ERR_CODE[#format],
-        #importCycle -> COMP_ERR_CODE[#importCycle],
-    },
-};
+local err_to_neg_code(err: CompileErr) -> int = match err { #err(d) -> COMP_ERR_CODE[d.kind] };
 
 /// Pure benchmark helper compiling single module [src] into an ELF64 `.o` and returning its byte length.
 bench_compile_source_elf_len(src: Utf8String) -> int = match compile_source_to_elf64_obj(src) {
