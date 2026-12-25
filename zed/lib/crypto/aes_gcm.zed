@@ -1,21 +1,29 @@
 //! Pure-Zed (`PortCaps = []`) `@cryptosafe(#secret)` FIPS 197 AES-128/AES-256 block cipher and NIST SP
 //! 800-38D `GF(2^128)` GHASH / AES-GCM authenticated encryption (`zed/lib/crypto/aes_gcm.zed`).
 //!
-//! Uses a constant-time Canright tower-field bitsliced AES S-box, SWAR `MixColumns`, and loop-free Karatsuba
-//! `GF(2^128)` multiplication via `crypto.aes_gcm_fast` (zero secret-indexed lookup tables, zero
-//! secret-dependent branches). All public APIs validate lengths and octets (`0..=255`), failing closed with
-//! [AesGcmErr] (`#authFailed` before any plaintext release).
+//! Delegates the constant-time 3-block (48-bit) parallel Boyar-Peralta bitsliced AES engine to
+//! `crypto.aes_gcm_bitslice` and branchless loop-free Karatsuba `GF(2^128)` GHASH + inverse block primitives
+//! to `crypto.aes_gcm_fast` (zero secret-indexed lookup tables, zero secret-dependent branches).
 
 PortCaps = [];
 
+import crypto.aes_gcm_bitslice.{
+    Bs8,
+    M48,
+    ZBS,
+    bs_enc,
+    bs_enc_one,
+    bs_pack_st4,
+    bs_pack_w,
+    bs_sbox,
+    bs_tile3,
+    bs_unpack_b,
+};
 import crypto.aes_gcm_fast.{
     AesSt4,
     GfRev128,
     aes_inv_mix_cols_st4,
     aes_inv_shift_sub_st4,
-    aes_mix_cols_st4,
-    aes_sbox_byte_fast,
-    aes_sub_shift_st4,
     gf128_from_rev,
     gf128_mul_rev,
     gf128_to_rev,
@@ -26,8 +34,6 @@ local type U8 = int[0..=255];
 local type U32 = int[0..=4294967295];
 
 local type I64 = int[-9223372036854775808..=9223372036854775807];
-
-local type Len = int[0..=1099511627776];
 
 /// AES cipher block size in octets (`16`).
 AES_BLOCK_LEN = 16;
@@ -53,9 +59,9 @@ struct AesKey { rounds: int, rkeys: [int] }
 /// Detached ciphertext and 16-byte authentication tag produced by [aes_gcm_seal].
 struct SealedBox { ciphertext: [int] = [], tag: [int] = [] }
 
-local ZERO16 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+local struct GcmCtx { rn: int[10..=14], rkbs: [Bs8], h: GfRev128, j0: AesSt4 }
 
-// --- 1. Constant-Time Helpers & Octet Validation ---
+local Z16 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
 @cryptosafe(#secret)
 local b_at(xs: [I64 with taint(#secret)], i: I64, d: I64) -> I64 = if i >= 0 && i < xs.len() { xs[i] } else {
@@ -65,38 +71,28 @@ local b_at(xs: [I64 with taint(#secret)], i: I64, d: I64) -> I64 = if i >= 0 && 
 @cryptosafe(#secret)
 local u32(v: U32 with taint(#secret)) -> U32 = bitAnd(v, 0xFFFF_FFFF);
 
-@cryptosafe(#secret)
-local sbox(x: U8 with taint(#secret)) -> U8 {
-    r: U8 = aes_sbox_byte_fast(x);
-    r
-}
-
 /// Branchless check that every element in [buf] is a valid unsigned octet (`0..=255`).
 @cryptosafe(#secret)
-valid_octets(buf: [I64 with taint(#secret)]) -> bool {
-    lp = loop i {
-        initial .bad = 0;
-        while i < buf.len();
-        v = b_at(buf, i, -1);
-        bad' = bitOr(bad, bitXor(v, bitAnd(v, 0xFF)));
-    };
-    lp.bad == 0
-}
+valid_octets(buf: [I64 with taint(#secret)]) -> bool = loop i {
+    initial .bad = 0;
+    while i < buf.len();
+    v = b_at(buf, i, -1);
+    bad' = bitOr(bad, bitXor(v, bitAnd(v, 0xFF)));
+}.bad
+    == 0;
 
 /// Compares [a] and [b] in constant time without early exit, returning `1` iff identical else `0`.
 @cryptosafe(#secret)
 ct_eq_bytes(a: [I64 with taint(#secret)], b: [I64 with taint(#secret)]) -> int[0..=1] {
     if a.len() != b.len() { 0 } else {
-        lp = loop i {
+        ld: I64 = loop i {
             initial .diff = 0;
             while i < a.len();
-            av = b_at(a, i, 0);
-            bv = b_at(b, i, 0);
+            (av, bv) = (b_at(a, i, 0), b_at(b, i, 0));
             lo = bitXor(bitAnd(av, 0xFFFF_FFFF), bitAnd(bv, 0xFFFF_FFFF));
             hi = bitXor(bitAnd(shr(av, 32), 0xFFFF_FFFF), bitAnd(shr(bv, 32), 0xFFFF_FFFF));
             diff' = bitOr(diff, bitOr(lo, hi));
-        };
-        ld: I64 = lp.diff;
+        }.diff;
         bitAnd(shr(0x1_0000_0000 - bitAnd(ld, 0xFFFF_FFFF), 32), 1)
     }
 }
@@ -107,16 +103,14 @@ local xor16(a: [U8 with taint(#secret)], b: [U8 with taint(#secret)]) -> [U8] = 
 };
 
 @cryptosafe(#secret)
-local load_be32(buf: [U8 with taint(#secret)], off: Len) -> U32 {
-    b0 = bitAnd(b_at(buf, off, 0), 0xFF);
-    b1 = bitAnd(b_at(buf, off + 1, 0), 0xFF);
-    b2 = bitAnd(b_at(buf, off + 2, 0), 0xFF);
-    b3 = bitAnd(b_at(buf, off + 3, 0), 0xFF);
+local load_be32(buf: [U8 with taint(#secret)], off: I64) -> U32 {
+    (b0, b1) = (bitAnd(b_at(buf, off, 0), 0xFF), bitAnd(b_at(buf, off + 1, 0), 0xFF));
+    (b2, b3) = (bitAnd(b_at(buf, off + 2, 0), 0xFF), bitAnd(b_at(buf, off + 3, 0), 0xFF));
     bitOr(bitOr(shl(b0, 24), shl(b1, 16)), bitOr(shl(b2, 8), b3))
 }
 
 @cryptosafe(#secret)
-local st4_from_block(blk: [U8 with taint(#secret)], off: Len) -> AesSt4 = AesSt4(
+local st4_blk(blk: [U8 with taint(#secret)], off: I64) -> AesSt4 = AesSt4(
     c0: load_be32(blk, off),
     c1: load_be32(blk, off + 4),
     c2: load_be32(blk, off + 8),
@@ -124,83 +118,43 @@ local st4_from_block(blk: [U8 with taint(#secret)], off: Len) -> AesSt4 = AesSt4
 );
 
 @cryptosafe(#secret)
-local st4_to_block(st: AesSt4) -> [U8] {
-    c0 = u32(st.c0);
-    c1 = u32(st.c1);
-    c2 = u32(st.c2);
-    c3 = u32(st.c3);
-    [
-        bitAnd(shr(c0, 24), 0xFF),
-        bitAnd(shr(c0, 16), 0xFF),
-        bitAnd(shr(c0, 8), 0xFF),
-        bitAnd(c0, 0xFF),
-        bitAnd(shr(c1, 24), 0xFF),
-        bitAnd(shr(c1, 16), 0xFF),
-        bitAnd(shr(c1, 8), 0xFF),
-        bitAnd(c1, 0xFF),
-        bitAnd(shr(c2, 24), 0xFF),
-        bitAnd(shr(c2, 16), 0xFF),
-        bitAnd(shr(c2, 8), 0xFF),
-        bitAnd(c2, 0xFF),
-        bitAnd(shr(c3, 24), 0xFF),
-        bitAnd(shr(c3, 16), 0xFF),
-        bitAnd(shr(c3, 8), 0xFF),
-        bitAnd(c3, 0xFF),
-    ]
-}
-
-// --- 2. Constant-Time Bitsliced AES-128/256 Cipher (FIPS 197) ---
-
-@cryptosafe(#secret)
-local xtime(a: U8 with taint(#secret)) -> U8 {
-    hi = 0 - bitAnd(shr(a, 7), 1);
-    bitAnd(bitXor(shl(a, 1), bitAnd(0x1B, hi)), 0xFF)
-}
-
-@cryptosafe(#secret)
-local valid_key_sched(ek: AesKey) -> bool {
-    rn: I64 = ek.rounds;
-    r_ok = rn == 10 || rn == 14;
-    rnb: int[10..=14] = if rn == 14 { 14 } else { 10 };
-    r_ok && ek.rkeys.len() == (rnb + 1) * 16 && valid_octets(ek.rkeys)
+local st4_bytes(st: AesSt4) -> [U8] {
+    ws = [u32(st.c0), u32(st.c1), u32(st.c2), u32(st.c3)];
+    for i in 0..<16 { bitAnd(shr(b_at(ws, shr(i, 2), 0), (3 - bitAnd(i, 3)) * 8), 0xFF) }
 }
 
 @cryptosafe(#secret)
 local expand_key_raw(key: [U8 with taint(#secret)]) -> AesKey {
     nk = if key.len() == 16 { 4 } else { 8 };
     nr = nk + 6;
-    nk_mask = nk - 1;
-    steps = 4 * (nr + 1) - nk;
     lp = loop step {
         initial .w = key;
         initial .rcon: U8 = 1;
-        while step < steps;
+        while step < 4 * (nr + 1) - nk;
         wi = step + nk;
         p = (wi - 1) * 4;
-        t0 = bitAnd(b_at(w, p, 0), 0xFF);
-        t1 = bitAnd(b_at(w, p + 1, 0), 0xFF);
-        t2 = bitAnd(b_at(w, p + 2, 0), 0xFF);
-        t3 = bitAnd(b_at(w, p + 3, 0), 0xFF);
-        rem = bitAnd(wi, nk_mask);
-        is_rot = rem == 0;
-        is_sub = nk == 8 && rem == 4;
-        u0 = if is_rot { bitXor(sbox(t1), rcon) } else if is_sub { sbox(t0) } else { t0 };
-        u1 = if is_rot { sbox(t2) } else if is_sub { sbox(t1) } else { t1 };
-        u2 = if is_rot { sbox(t3) } else if is_sub { sbox(t2) } else { t2 };
-        u3 = if is_rot { sbox(t0) } else if is_sub { sbox(t3) } else { t3 };
+        (t0, t1) = (bitAnd(b_at(w, p, 0), 0xFF), bitAnd(b_at(w, p + 1, 0), 0xFF));
+        (t2, t3v) = (bitAnd(b_at(w, p + 2, 0), 0xFF), bitAnd(b_at(w, p + 3, 0), 0xFF));
+        rem = bitAnd(wi, nk - 1);
+        (is_rot, is_sub) = (rem == 0, nk == 8 && rem == 4);
+        u0 = if is_rot { bitXor(bs_sbox(t1), rcon) } else if is_sub { bs_sbox(t0) } else { t0 };
+        u1 = if is_rot { bs_sbox(t2) } else if is_sub { bs_sbox(t1) } else { t1 };
+        u2 = if is_rot { bs_sbox(t3v) } else if is_sub { bs_sbox(t2) } else { t2 };
+        u3 = if is_rot { bs_sbox(t0) } else if is_sub { bs_sbox(t3v) } else { t3v };
         q = (wi - nk) * 4;
         w' = w
             .push(bitXor(bitAnd(b_at(w, q, 0), 0xFF), u0))
             .push(bitXor(bitAnd(b_at(w, q + 1, 0), 0xFF), u1))
             .push(bitXor(bitAnd(b_at(w, q + 2, 0), 0xFF), u2))
             .push(bitXor(bitAnd(b_at(w, q + 3, 0), 0xFF), u3));
-        rcon' = if is_rot { xtime(rcon) } else { rcon };
+        rcon' = if is_rot {
+            bitAnd(bitXor(shl(rcon, 1), bitAnd(0x1B, 0 - bitAnd(shr(rcon, 7), 1))), 0xFF)
+        } else { rcon };
     };
     AesKey(rounds: nr, rkeys: lp.w)
 }
 
-/// Expands a 16-byte (AES-128) or 32-byte (AES-256) [key] into round keys per FIPS 197 §5.2. Returns
-/// expanded [AesKey], or `#badKeyLen` / `#invalidByte` from [AesGcmErr].
+/// Expands a 16-byte (AES-128) or 32-byte (AES-256) [key] into round keys per FIPS 197 §5.2.
 @cryptosafe(#secret)
 aes_expand_key(key: [U8 with taint(#secret)]) -> AesKey | AesGcmErr {
     kl = key.len();
@@ -210,13 +164,12 @@ aes_expand_key(key: [U8 with taint(#secret)]) -> AesKey | AesGcmErr {
 }
 
 @cryptosafe(#secret)
-local rkeys_to_words(rkeys: [U8 with taint(#secret)]) -> [U32] {
-    nw = shr(rkeys.len(), 2);
-    for i in 0..<nw { load_be32(rkeys, i * 4) }
-}
+local rkeys_bs3(rkeys: [U8 with taint(#secret)], rounds: int[10..=14]) -> [Bs8] = for r in 0..<rounds + 1 {
+    bs_tile3(bs_pack_st4(st4_blk(rkeys, r * 16)))
+};
 
 @cryptosafe(#secret)
-local add_rk_words(st: AesSt4, rkw: [U32 with taint(#secret)], r: int[0..=14]) -> AesSt4 {
+local add_rk_w(st: AesSt4, rkw: [U32 with taint(#secret)], r: int[0..=14]) -> AesSt4 {
     off = r * 4;
     AesSt4(
         c0: bitXor(u32(st.c0), bitAnd(b_at(rkw, off, 0), 0xFFFF_FFFF)),
@@ -226,75 +179,53 @@ local add_rk_words(st: AesSt4, rkw: [U32 with taint(#secret)], r: int[0..=14]) -
     )
 }
 
-@cryptosafe(#secret)
-local encrypt_st4_words(rounds: int[10..=14], rkw: [U32 with taint(#secret)], block: AesSt4) -> AesSt4 {
-    st0 = add_rk_words(block, rkw, 0);
-    mid = loop r {
-        initial .st = st0;
-        while r < rounds - 1;
-        r1: int[0..=14] = if r + 1 is int[0..=14] { r + 1 } else { 1 };
-        st' = add_rk_words(aes_mix_cols_st4(aes_sub_shift_st4(st)), rkw, r1);
-    }.st;
-    add_rk_words(aes_sub_shift_st4(mid), rkw, rounds)
-}
-
-@cryptosafe(#secret)
-local decrypt_st4_words(rounds: int[10..=14], rkw: [U32 with taint(#secret)], block: AesSt4) -> AesSt4 {
-    st0 = add_rk_words(block, rkw, rounds);
-    mid = loop k {
-        initial .st = st0;
-        while k < rounds - 1;
-        r: int[0..=14] = if rounds - 1 - k is int[0..=14] { rounds - 1 - k } else { 1 };
-        st' = aes_inv_mix_cols_st4(add_rk_words(aes_inv_shift_sub_st4(st), rkw, r));
-    }.st;
-    add_rk_words(aes_inv_shift_sub_st4(mid), rkw, 0)
-}
-
-/// Encrypts one 16-byte [block] under expanded [AesKey] [ek] per FIPS 197 §5.1. Returns 16-byte ciphertext
-/// block, or `#badKeyLen`, `#badBlockLen`, or `#invalidByte` from [AesGcmErr].
+/// Encrypts one 16-byte [block] under expanded [AesKey] [ek] per FIPS 197 §5.1.
 @cryptosafe(#secret)
 aes_encrypt_block(ek: AesKey, block: [U8 with taint(#secret)]) -> [U8] | AesGcmErr {
-    if !valid_key_sched(ek) { #badKeyLen } else if block.len() != 16 { #badBlockLen } else if !valid_octets(
-        block,
-    ) { #invalidByte } else {
-        rn: int[10..=14] = if ek.rounds == 14 { 14 } else { 10 };
-        st4_to_block(encrypt_st4_words(rn, rkeys_to_words(ek.rkeys), st4_from_block(block, 0)))
-    }
+    rn: int[10..=14] = if ek.rounds == 14 { 14 } else { 10 };
+    ok_k = (ek.rounds == 10 || ek.rounds == 14) && ek.rkeys.len() == (rn + 1) * 16 && valid_octets(ek.rkeys);
+    if !ok_k { #badKeyLen } else if block.len() != 16 { #badBlockLen } else if !valid_octets(block) {
+        #invalidByte
+    } else { bs_enc_one(rn, rkeys_bs3(ek.rkeys, rn), st4_blk(block, 0)) }
 }
 
-/// Decrypts one 16-byte [block] under expanded [AesKey] [ek] per FIPS 197 §5.3. Returns 16-byte plaintext
-/// block, or `#badKeyLen`, `#badBlockLen`, or `#invalidByte` from [AesGcmErr].
+/// Decrypts one 16-byte [block] under expanded [AesKey] [ek] per FIPS 197 §5.3.
 @cryptosafe(#secret)
 aes_decrypt_block(ek: AesKey, block: [U8 with taint(#secret)]) -> [U8] | AesGcmErr {
-    if !valid_key_sched(ek) { #badKeyLen } else if block.len() != 16 { #badBlockLen } else if !valid_octets(
-        block,
-    ) { #invalidByte } else {
-        rn: int[10..=14] = if ek.rounds == 14 { 14 } else { 10 };
-        st4_to_block(decrypt_st4_words(rn, rkeys_to_words(ek.rkeys), st4_from_block(block, 0)))
+    rn: int[10..=14] = if ek.rounds == 14 { 14 } else { 10 };
+    ok_k = (ek.rounds == 10 || ek.rounds == 14) && ek.rkeys.len() == (rn + 1) * 16 && valid_octets(ek.rkeys);
+    if !ok_k { #badKeyLen } else if block.len() != 16 { #badBlockLen } else if !valid_octets(block) {
+        #invalidByte
+    } else {
+        rkw = for i in 0..<shr(ek.rkeys.len(), 2) { load_be32(ek.rkeys, i * 4) };
+        mid = loop k {
+            initial .st = add_rk_w(st4_blk(block, 0), rkw, rn);
+            while k < rn - 1;
+            r: int[0..=14] = if rn - 1 - k is int[0..=14] { rn - 1 - k } else { 1 };
+            st' = aes_inv_mix_cols_st4(add_rk_w(aes_inv_shift_sub_st4(st), rkw, r));
+        }.st;
+        st4_bytes(add_rk_w(aes_inv_shift_sub_st4(mid), rkw, 0))
     }
 }
 
-// --- 3. Constant-Time GF(2^128) Multiplication & GHASH (NIST SP 800-38D §6.3-§6.4) ---
-
 @cryptosafe(#secret)
-local rev_from_block(blk: [U8 with taint(#secret)], off: Len) -> GfRev128 = gf128_to_rev(
+local rev_blk(blk: [U8 with taint(#secret)], off: I64) -> GfRev128 = gf128_to_rev(
     load_be32(blk, off),
     load_be32(blk, off + 4),
     load_be32(blk, off + 8),
     load_be32(blk, off + 12),
 );
 
-/// Multiplies 16-byte elements [x] and [y] in `GF(2^128)` per NIST SP 800-38D §6.3. Returns 16-byte product,
-/// or `#badBlockLen` / `#invalidByte` from [AesGcmErr].
+/// Multiplies 16-byte elements [x] and [y] in `GF(2^128)` per NIST SP 800-38D §6.3.
 @cryptosafe(#secret)
 gf128_mul(x: [U8 with taint(#secret)], y: [U8 with taint(#secret)]) -> [U8] | AesGcmErr {
     if x.len() != 16 || y.len() != 16 { #badBlockLen } else if !valid_octets(x) || !valid_octets(y) {
         #invalidByte
-    } else { st4_to_block(gf128_from_rev(gf128_mul_rev(rev_from_block(x, 0), rev_from_block(y, 0)))) }
+    } else { st4_bytes(gf128_from_rev(gf128_mul_rev(rev_blk(x, 0), rev_blk(y, 0)))) }
 }
 
 @cryptosafe(#secret)
-local ghash_xor_mul_rev(y: GfRev128, h: GfRev128, b: GfRev128) -> GfRev128 = gf128_mul_rev(
+local gh_step(y: GfRev128, h: GfRev128, b: GfRev128) -> GfRev128 = gf128_mul_rev(
     GfRev128(
         r0: bitXor(u32(y.r0), u32(b.r0)),
         r1: bitXor(u32(y.r1), u32(b.r1)),
@@ -305,83 +236,74 @@ local ghash_xor_mul_rev(y: GfRev128, h: GfRev128, b: GfRev128) -> GfRev128 = gf1
 );
 
 @cryptosafe(#secret)
-local ghash_feed(y0: GfRev128, h: GfRev128, data: [U8 with taint(#secret)]) -> GfRev128 {
-    n_blk = shr(data.len() + 15, 4);
-    loop k {
-        initial .y = y0;
-        while k < n_blk;
-        y' = ghash_xor_mul_rev(y, h, rev_from_block(data, k * 16));
-    }.y
-}
+local gh_feed(y0: GfRev128, h: GfRev128, data: [U8 with taint(#secret)]) -> GfRev128 = loop k {
+    initial .y = y0;
+    while k < shr(data.len() + 15, 4);
+    y' = gh_step(y, h, rev_blk(data, k * 16));
+}.y;
 
 @cryptosafe(#secret)
 local ghash_raw(h: GfRev128, aad: [U8], ct: [U8 with taint(#secret)]) -> [U8] {
-    y1 = ghash_feed(GfRev128(), h, aad);
-    y2 = ghash_feed(y1, h, ct);
-    ab = aad.len() * 8;
-    cb = ct.len() * 8;
-    len_blk = gf128_to_rev(
+    y2 = gh_feed(gh_feed(GfRev128(), h, aad), h, ct);
+    (ab, cb) = (aad.len() * 8, ct.len() * 8);
+    lb = gf128_to_rev(
         bitAnd(shr(ab, 32), 0xFFFF_FFFF),
         bitAnd(ab, 0xFFFF_FFFF),
         bitAnd(shr(cb, 32), 0xFFFF_FFFF),
         bitAnd(cb, 0xFFFF_FFFF),
     );
-    st4_to_block(gf128_from_rev(ghash_xor_mul_rev(y2, h, len_blk)))
+    st4_bytes(gf128_from_rev(gh_step(y2, h, lb)))
 }
 
 /// Computes NIST SP 800-38D §6.4 GHASH over [aad], [ct], and 64-bit big-endian bit lengths using subkey [h].
-/// Returns 16-byte GHASH digest, or `#badBlockLen` / `#invalidByte` from [AesGcmErr].
 @cryptosafe(#secret)
 ghash(h: [U8 with taint(#secret)], aad: [U8], ct: [U8]) -> [U8] | AesGcmErr {
     if h.len() != 16 { #badBlockLen } else if !valid_octets(h) || !valid_octets(aad) || !valid_octets(ct) {
         #invalidByte
-    } else { ghash_raw(rev_from_block(h, 0), aad, ct) }
+    } else { ghash_raw(rev_blk(h, 0), aad, ct) }
 }
 
-// --- 4. AES-GCM Seal & Open (NIST SP 800-38D §7.1-§7.2) ---
+@cryptosafe(#secret)
+local gcm_init(key: [U8 with taint(#secret)], nonce: [U8 with taint(#secret)]) -> GcmCtx {
+    ek = expand_key_raw(key);
+    rn: int[10..=14] = if ek.rounds == 14 { 14 } else { 10 };
+    rkbs = rkeys_bs3(ek.rkeys, rn);
+    h = rev_blk(bs_enc_one(rn, rkbs, st4_blk(Z16, 0)), 0);
+    j0 = if nonce.len() == 12 {
+        AesSt4(c0: load_be32(nonce, 0), c1: load_be32(nonce, 4), c2: load_be32(nonce, 8), c3: 1)
+    } else { st4_blk(ghash_raw(h, [], nonce), 0) };
+    GcmCtx(rn:, rkbs:, h:, j0:)
+}
 
 @cryptosafe(#secret)
-local inc32_st4(cb: AesSt4) -> AesSt4 = AesSt4(
-    c0: cb.c0,
-    c1: cb.c1,
-    c2: cb.c2,
-    c3: bitAnd(u32(cb.c3) + 1, 0xFFFF_FFFF),
-);
-
-@cryptosafe(#secret)
-local compute_j0_st4(h: GfRev128, nonce: [U8 with taint(#secret)]) -> AesSt4 = if nonce.len() == 12 {
-    AesSt4(c0: load_be32(nonce, 0), c1: load_be32(nonce, 4), c2: load_be32(nonce, 8), c3: 1)
-} else { st4_from_block(ghash_raw(h, [], nonce), 0) };
-
-@cryptosafe(#secret)
-local gctr_words(
-    rounds: int[10..=14],
-    rkw: [U32 with taint(#secret)],
-    icb: AesSt4,
-    data: [U8 with taint(#secret)],
-) -> [U8] {
+local gctr_bs3(ctx: GcmCtx, data: [U8 with taint(#secret)]) -> [U8] {
     n = data.len();
-    n_blk = shr(n + 15, 4);
-    loop k {
-        initial .cb = icb;
+    pfx = bs_tile3(
+        bs_pack_w(bs_pack_w(bs_pack_w(ZBS, u32(ctx.j0.c0), 0), u32(ctx.j0.c1), 4), u32(ctx.j0.c2), 8),
+    );
+    loop {
+        initial .off = 0;
+        initial .c3 = bitAnd(u32(ctx.j0.c3) + 1, 0xFFFF_FFFF);
         initial .out: [int] = [];
-        while k < n_blk;
-        ks = st4_to_block(encrypt_st4_words(rounds, rkw, cb));
-        off = k * 16;
-        rem = n - off;
-        take = if rem < 16 { rem } else { 16 };
+        while off < n;
+        st_in = bs_pack_w(
+            bs_pack_w(bs_pack_w(pfx, c3, 12), bitAnd(c3 + 1, 0xFFFF_FFFF), 28),
+            bitAnd(c3 + 2, 0xFFFF_FFFF),
+            44,
+        );
+        ks = bs_enc(ctx.rn, ctx.rkbs, st_in, M48);
+        take = if n - off < 48 { n - off } else { 48 };
         out' = loop j {
             initial .acc = out;
             while j < take;
-            acc' = acc.push(bitXor(bitAnd(b_at(data, off + j, 0), 0xFF), bitAnd(b_at(ks, j, 0), 0xFF)));
+            jj: int[0..=47] = if j is int[0..=47] { j } else { 0 };
+            acc' = acc.push(bitXor(bitAnd(b_at(data, off + j, 0), 0xFF), bs_unpack_b(ks, jj)));
         }.acc;
-        cb' = inc32_st4(cb);
+        (off', c3') = (off + 48, bitAnd(c3 + 3, 0xFFFF_FFFF));
     }.out
 }
 
-/// Encrypts [plaintext] and authenticates [aad] + ciphertext under NIST SP 800-38D AES-128/256-GCM using
-/// 16/32-byte [key] and non-empty [nonce] (12 bytes recommended). Returns [SealedBox] or `#badKeyLen`,
-/// `#badNonceLen`, or `#invalidByte` from [AesGcmErr].
+/// Encrypts [plaintext] and authenticates [aad] + ciphertext under NIST SP 800-38D AES-128/256-GCM.
 @cryptosafe(#secret)
 aes_gcm_seal(
     key: [U8 with taint(#secret)],
@@ -396,22 +318,13 @@ aes_gcm_seal(
         || !valid_octets(nonce)
         || !valid_octets(aad)
         || !valid_octets(plaintext) { #invalidByte } else {
-        ek = expand_key_raw(key);
-        rn: int[10..=14] = if ek.rounds == 14 { 14 } else { 10 };
-        rkw = rkeys_to_words(ek.rkeys);
-        h_st = encrypt_st4_words(rn, rkw, st4_from_block(ZERO16, 0));
-        h = gf128_to_rev(u32(h_st.c0), u32(h_st.c1), u32(h_st.c2), u32(h_st.c3));
-        j0 = compute_j0_st4(h, nonce);
-        ct = gctr_words(rn, rkw, inc32_st4(j0), plaintext);
-        s = ghash_raw(h, aad, ct);
-        tag = xor16(s, st4_to_block(encrypt_st4_words(rn, rkw, j0)));
-        SealedBox(ciphertext: ct, tag:)
+        ctx = gcm_init(key, nonce);
+        ct = gctr_bs3(ctx, plaintext);
+        SealedBox(ciphertext: ct, tag: xor16(ghash_raw(ctx.h, aad, ct), bs_enc_one(ctx.rn, ctx.rkbs, ctx.j0)))
     }
 }
 
-/// Authenticates [aad] + [ciphertext] against 16-byte [tag] in constant time under [key] and [nonce],
-/// decrypting only on exact match (mirrors [aes_gcm_seal]). Returns decrypted plaintext, or `#authFailed`,
-/// `#badKeyLen`, `#badNonceLen`, `#badTagLen`, or `#invalidByte` from [AesGcmErr].
+/// Authenticates [aad] + [ciphertext] against 16-byte [tag] in constant time and decrypts on exact match.
 @cryptosafe(#secret)
 aes_gcm_open(
     key: [U8 with taint(#secret)],
@@ -428,16 +341,8 @@ aes_gcm_open(
         || !valid_octets(aad)
         || !valid_octets(ciphertext)
         || !valid_octets(tag) { #invalidByte } else {
-        ek = expand_key_raw(key);
-        rn: int[10..=14] = if ek.rounds == 14 { 14 } else { 10 };
-        rkw = rkeys_to_words(ek.rkeys);
-        h_st = encrypt_st4_words(rn, rkw, st4_from_block(ZERO16, 0));
-        h = gf128_to_rev(u32(h_st.c0), u32(h_st.c1), u32(h_st.c2), u32(h_st.c3));
-        j0 = compute_j0_st4(h, nonce);
-        s = ghash_raw(h, aad, ciphertext);
-        expect_tag = xor16(s, st4_to_block(encrypt_st4_words(rn, rkw, j0)));
-        if ct_eq_bytes(expect_tag, tag) == 1 { gctr_words(rn, rkw, inc32_st4(j0), ciphertext) } else {
-            #authFailed
-        }
+        ctx = gcm_init(key, nonce);
+        exp = xor16(ghash_raw(ctx.h, aad, ciphertext), bs_enc_one(ctx.rn, ctx.rkbs, ctx.j0));
+        if ct_eq_bytes(exp, tag) == 1 { gctr_bs3(ctx, ciphertext) } else { #authFailed }
     }
 }

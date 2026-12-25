@@ -6,6 +6,7 @@
  */
 
 #include <stdint.h>
+#include <stdlib.h>
 
 #if defined(_WIN32)
 #include <io.h>
@@ -17,12 +18,25 @@
 
 static DWORD g_zed_saved_in_mode = 0;
 static int g_zed_raw_active = 0;
+static int g_zed_atexit_registered = 0;
+
+int64_t s1_tty_leave_raw(void);
+
+static void zed_tty_atexit_restore(void) {
+    (void)s1_tty_leave_raw();
+}
 
 int64_t s1_tty_is_tty(void) {
     return (_isatty(0) && _isatty(2)) ? 1 : 0;
 }
 
 int64_t s1_tty_enter_raw(void) {
+    if (!s1_tty_is_tty()) {
+        return -1;
+    }
+    if (g_zed_raw_active) {
+        return 0;
+    }
     HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
     DWORD mode = 0;
     if (hin == INVALID_HANDLE_VALUE || !GetConsoleMode(hin, &mode)) {
@@ -35,6 +49,10 @@ int64_t s1_tty_enter_raw(void) {
         return -1;
     }
     g_zed_raw_active = 1;
+    if (!g_zed_atexit_registered) {
+        g_zed_atexit_registered = 1;
+        (void)atexit(zed_tty_atexit_restore);
+    }
     return 0;
 }
 
@@ -61,6 +79,9 @@ int64_t s1_tty_read_byte(void) {
 }
 
 int64_t s1_tty_rows(void) {
+    if (!s1_tty_is_tty()) {
+        return 24;
+    }
     HANDLE herr = GetStdHandle(STD_ERROR_HANDLE);
     CONSOLE_SCREEN_BUFFER_INFO info;
     if (herr != INVALID_HANDLE_VALUE && GetConsoleScreenBufferInfo(herr, &info)) {
@@ -77,11 +98,23 @@ int64_t s1_tty_write_stderr(const char *buf, int64_t len) {
         return 0;
     }
     HANDLE herr = GetStdHandle(STD_ERROR_HANDLE);
-    DWORD written = 0;
-    if (herr == INVALID_HANDLE_VALUE || !WriteFile(herr, buf, (DWORD)len, &written, NULL)) {
+    if (herr == INVALID_HANDLE_VALUE) {
         return -1;
     }
-    return (int64_t)written;
+    int64_t off = 0;
+    while (off < len) {
+        int64_t rem = len - off;
+        DWORD chunk = rem > 0x7FFF0000 ? (DWORD)0x7FFF0000 : (DWORD)rem;
+        DWORD written = 0;
+        if (!WriteFile(herr, buf + off, chunk, &written, NULL)) {
+            return -1;
+        }
+        if (written == 0) {
+            break;
+        }
+        off += (int64_t)written;
+    }
+    return off;
 }
 
 #else
@@ -93,12 +126,25 @@ int64_t s1_tty_write_stderr(const char *buf, int64_t len) {
 
 static struct termios g_zed_saved_termios;
 static int g_zed_raw_active = 0;
+static int g_zed_atexit_registered = 0;
+
+int64_t s1_tty_leave_raw(void);
+
+static void zed_tty_atexit_restore(void) {
+    (void)s1_tty_leave_raw();
+}
 
 int64_t s1_tty_is_tty(void) {
     return (isatty(STDIN_FILENO) && isatty(STDERR_FILENO)) ? 1 : 0;
 }
 
 int64_t s1_tty_enter_raw(void) {
+    if (!s1_tty_is_tty()) {
+        return -1;
+    }
+    if (g_zed_raw_active) {
+        return 0;
+    }
     if (tcgetattr(STDIN_FILENO, &g_zed_saved_termios) != 0) {
         return -1;
     }
@@ -107,10 +153,20 @@ int64_t s1_tty_enter_raw(void) {
     raw.c_iflag &= ~(tcflag_t)(IXON | ICRNL);
     raw.c_cc[VMIN] = 1;
     raw.c_cc[VTIME] = 0;
-    if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) != 0) {
+    for (;;) {
+        if (tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0) {
+            break;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
         return -1;
     }
     g_zed_raw_active = 1;
+    if (!g_zed_atexit_registered) {
+        g_zed_atexit_registered = 1;
+        (void)atexit(zed_tty_atexit_restore);
+    }
     return 0;
 }
 
@@ -119,7 +175,15 @@ int64_t s1_tty_leave_raw(void) {
         return 0;
     }
     g_zed_raw_active = 0;
-    return tcsetattr(STDIN_FILENO, TCSANOW, &g_zed_saved_termios) == 0 ? 0 : -1;
+    for (;;) {
+        if (tcsetattr(STDIN_FILENO, TCSANOW, &g_zed_saved_termios) == 0) {
+            return 0;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        return -1;
+    }
 }
 
 int64_t s1_tty_read_byte(void) {
@@ -137,11 +201,22 @@ int64_t s1_tty_read_byte(void) {
 }
 
 int64_t s1_tty_rows(void) {
-    struct winsize ws;
-    if (ioctl(STDERR_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_row > 0) {
-        return (int64_t)ws.ws_row;
+    if (!s1_tty_is_tty()) {
+        return 24;
     }
-    return 24;
+    struct winsize ws;
+    for (;;) {
+        if (ioctl(STDERR_FILENO, TIOCGWINSZ, &ws) == 0) {
+            if (ws.ws_row > 0) {
+                return (int64_t)ws.ws_row;
+            }
+            return 24;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        return 24;
+    }
 }
 
 int64_t s1_tty_write_stderr(const char *buf, int64_t len) {
