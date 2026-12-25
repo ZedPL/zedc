@@ -1,0 +1,498 @@
+//! Mini SSA Compiler Backend: Liveness, Linear-Scan Regalloc with Spill-Slot Reuse, and Peephole Copy/DCE
+//! Cleanup (`PortCaps = [Process, Console]`). Opcodes: 0=NOP 1=CONST 2=PARAM 3=MOV 4=ADD 5=SUB 6=MUL 7=XOR
+//! 8=AND 9=ADDI 10=MULI 11=STORE 12=RET.
+
+PortCaps = [#Process, #Console];
+
+local N_BLOCKS = 8;
+
+local BLK_INS = 8;
+
+local N_INS = 64;
+
+local N_VREGS = 48;
+
+local K_REGS = 6;
+
+local FUNCS_PER_SCALE = 1024;
+
+local M32 = 4294967295;
+
+local M48 = 281474976710655;
+
+/// Split-32 unsigned 64-bit FNV-1a accumulator.
+struct U64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// Cumulative benchmark counters and checksum.
+struct BenchAcc {
+    spills: int = 0,
+    slot_reuses: int = 0,
+    max_slots: int = 0,
+    ops_removed: int = 0,
+    copies_elided: int = 0,
+    peep_folded: int = 0,
+    dce_removed: int = 0,
+    live_ops: int = 0,
+    liveness_iters: int = 0,
+    h: U64 = U64(),
+}
+
+local gi(a: [int], i: int) -> int = a[i] else #outOfBounds -> @sentinel 0;
+
+local si(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local fill(n: int, v: int) -> [int] = for _i in 0..<n { v };
+
+local bhas(m: int, b: int) -> bool = bitAnd(m, shl(1, b)) != 0;
+
+local bset(m: int, b: int) -> int = bitOr(m, shl(1, b));
+
+local bclr(m: int, b: int) -> int = bitAnd(m, bitXor(M48, shl(1, b)));
+
+local lcg(s: int) -> int = bitAnd(bitAnd(s, 2147483647) * 1103515245 + 12345, 2147483647);
+
+local uses_s1(op: int) -> bool = op >= 3 && op <= 12;
+
+local uses_s2(op: int) -> bool = op >= 4 && op <= 8 || op == 12;
+
+local low_bit_reg(mask: int) -> int = loop r {
+    initial .res = -1;
+    while r < K_REGS && res < 0;
+    res' = if bhas(mask, r) { r } else { -1 };
+}.res;
+
+local fnv_u32(h: U64, v: int) -> U64 {
+    r = loop k {
+        initial .hi = h.hi;
+        initial .lo = h.lo;
+        while k < 4;
+        x = bitXor(lo, bitAnd(shr(v, k * 8), 255));
+        p = x * 435;
+        hi' = bitAnd(hi * 435 + shr(p, 32) + bitAnd(x, 16777215) * 256, M32);
+        lo' = bitAnd(p, M32);
+    };
+    U64(hi: r.hi, lo: r.lo)
+}
+
+local fnv_i64(h: U64, v: int) -> U64 = fnv_u32(fnv_u32(h, bitAnd(v, M32)), bitAnd(shr(v, 32), M32));
+
+local fnv_hex(h: U64) -> Utf8String = loop i {
+    initial .out = "";
+    while i < 16;
+    d = bitAnd(shr(if i < 8 { h.hi } else { h.lo }, (7 - bitAnd(i, 7)) * 4), 15);
+    out' = out ++ "0123456789abcdef".slice(d, d + 1);
+}.out;
+
+local pick_vreg(nv: int, pc: int, r: int, wide: bool) -> int {
+    phase_lo = if pc >= 32 && nv > 24 { 22 } else { 0 };
+    lo = if !wide && nv - phase_lo > 12 { nv - 12 } else { phase_lo };
+    v = lo + r mod (nv - lo);
+    if v >= 4 && v mod 9 == 7 { if v - 1 >= lo { v - 1 } else { lo } } else { v }
+}
+
+local gen_alu(kind: int, pc: int, r1: int, r2: int, u1: int, u2: int) -> (int, int, int) = if kind == 0 {
+    if pc == 32 { (2, 2, 0) } else { (1, r1 mod 31, 0) }
+} else if kind == 1 || kind == 2 { (3, u1, -1) } else if kind == 3 {
+    (9, u1, if r2 mod 3 == 0 { 0 } else { r2 mod 15 + 1 })
+} else if kind == 4 {
+    (10, u1, if r2 mod 4 == 0 { 0 } else if r2 mod 4 == 1 { 1 } else { r2 mod 7 + 2 })
+} else if kind == 5 || kind == 10 { (4, u1, u2) } else if kind == 6 || kind == 11 {
+    (5, u1, if r2 mod 5 == 0 { u1 } else { u2 })
+} else if kind == 7 { (6, u1, u2) } else if kind == 8 { (7, u1, if r2 mod 5 == 0 { u1 } else { u2 }) } else {
+    (8, u1, if r2 mod 5 == 0 { u1 } else { u2 })
+};
+
+local gen_func(seed: int) -> ([int], [int]) {
+    eg = loop b {
+        initial .edges = fill(N_BLOCKS * 2, -1);
+        initial .s = seed;
+        while b < N_BLOCKS;
+        sn = lcg(s);
+        rv = bitAnd(shr(sn, 16), 1023);
+        s0 = if b + 1 < N_BLOCKS { b + 1 } else { -1 };
+        s1 = if b == 3 || b == 6 { b - 2 } else if b == 1 && rv mod 2 == 0 { 3 } else if b == 4
+            && rv mod 3 == 0 { 6 } else { -1 };
+        edges' = si(si(edges, b * 2, s0), b * 2 + 1, s1);
+        s' = sn;
+    };
+    r = loop pc {
+        initial .ins = fill(N_INS * 4, 0);
+        initial .s = eg.s;
+        initial .nv = 0;
+        while pc < N_INS;
+        sa = lcg(s);
+        sb = lcg(sa);
+        sc = lcg(sb);
+        (r0, r1, r2) = (bitAnd(shr(sa, 16), 1023), bitAnd(shr(sb, 16), 1023), bitAnd(shr(sc, 16), 1023));
+        def_ok = nv < N_VREGS && (pc mod 4 != 3 || N_INS - 1 - pc <= N_VREGS - nv);
+        (op, dst, a1, a2, nv2) = if pc < 4 {
+            (if pc < 2 { 1 } else { 2 }, nv, if pc < 2 { pc } else { pc - 2 }, 0, nv + 1)
+        } else if pc == N_INS - 1 {
+            (12, -1, pick_vreg(nv, pc, r0, true), pick_vreg(nv, pc, r1, false), nv)
+        } else if def_ok {
+            u1 = pick_vreg(nv, pc, r1, bitAnd(r0, 1) == 0);
+            u2 = pick_vreg(nv, pc, r2, bitAnd(r1, 1) == 0);
+            (op0, x1, x2) = gen_alu(r0 mod 12, pc, r1, r2, u1, u2);
+            (op0, nv, x1, x2, nv + 1)
+        } else { (11, -1, pick_vreg(nv, pc, r1, true), r2 mod 4, nv) };
+        b = pc * 4;
+        ins' = si(si(si(si(ins, b, op), b + 1, dst), b + 2, a1), b + 3, a2);
+        (s', nv') = (sc, nv2);
+    };
+    (eg.edges, r.ins)
+}
+
+local eval_bin(op: int, x: int, y: int) -> int = if op == 4 || op == 9 { bitAnd(x + y, M32) } else if op
+    == 5 { bitAnd(x - y, M32) } else if op == 6 || op == 10 {
+    bitAnd(bitAnd(x, 65535) * bitAnd(y, 65535), M32)
+} else if op == 7 { bitAnd(bitXor(x, y), M32) } else { bitAnd(bitAnd(x, y), M32) };
+
+local fold_op(op: int, s1: int, s2: int, is_c: [int], cval: [int]) -> (int, int, int, int) = if op == 9
+    && s2 == 0 { (3, s1, -1, 1) } else if op == 10 && s2 == 1 { (3, s1, -1, 1) } else if op == 10 && s2 == 0 {
+    (1, 0, 0, 1)
+} else if (op == 5 || op == 7) && s1 == s2 { (1, 0, 0, 1) } else if op == 8 && s1 == s2 {
+    (3, s1, -1, 1)
+} else if (op == 9 || op == 10) && gi(is_c, s1) == 1 { (1, eval_bin(op, gi(cval, s1), s2), 0, 1) } else if op
+    >= 4
+    && op <= 8
+    && gi(is_c, s1) == 1
+    && gi(is_c, s2) == 1 { (1, eval_bin(op, gi(cval, s1), gi(cval, s2)), 0, 1) } else { (op, s1, s2, 0) };
+
+local peephole_pre(ins0: [int]) -> ([int], int) {
+    r = loop pc {
+        initial .ins = ins0;
+        initial .is_c = fill(N_VREGS, 0);
+        initial .cval = fill(N_VREGS, 0);
+        initial .alias = for v in 0..<N_VREGS { v };
+        initial .folded = 0;
+        while pc < N_INS;
+        b = pc * 4;
+        op0 = gi(ins, b);
+        if op0 != 0 {
+            dst = gi(ins, b + 1);
+            s1a = if uses_s1(op0) { gi(alias, gi(ins, b + 2)) } else { gi(ins, b + 2) };
+            s2a = if uses_s2(op0) { gi(alias, gi(ins, b + 3)) } else { gi(ins, b + 3) };
+            (op, s1, s2, f) = fold_op(op0, s1a, s2a, is_c, cval);
+            folded' = folded + f;
+            if dst >= 0 && op == 1 {
+                (is_c', cval') = (si(is_c, dst, 1), si(cval, dst, s1));
+            } else if dst >= 0 && op == 3 {
+                alias' = si(alias, dst, s1);
+                if gi(is_c, s1) == 1 {
+                    (is_c', cval') = (si(is_c, dst, 1), si(cval, dst, gi(cval, s1)));
+                };
+            };
+            ins' = si(si(si(si(ins, b, op), b + 1, dst), b + 2, s1), b + 3, s2);
+        };
+    };
+    (r.ins, r.folded)
+}
+
+local dce_pass(ins0: [int]) -> ([int], int, int, int) {
+    r = loop i {
+        initial .ins = ins0;
+        initial .needed = 0;
+        initial .rem = 0;
+        initial .cop = 0;
+        initial .dce = 0;
+        while i < N_INS;
+        b = (N_INS - 1 - i) * 4;
+        op = gi(ins, b);
+        if op != 0 {
+            (dst, s1, s2) = (gi(ins, b + 1), gi(ins, b + 2), gi(ins, b + 3));
+            if op == 11 {
+                needed' = bset(needed, s1);
+            } else if op == 12 {
+                needed' = bset(bset(needed, s1), s2);
+            } else if dst >= 0 && bhas(needed, dst) {
+                n1 = if uses_s1(op) { bset(needed, s1) } else { needed };
+                needed' = if uses_s2(op) { bset(n1, s2) } else { n1 };
+            } else {
+                ins' = si(si(si(si(ins, b, 0), b + 1, -1), b + 2, 0), b + 3, 0);
+                rem' = rem + 1;
+                cop' = if op == 3 { cop + 1 } else { cop };
+                dce' = if op == 3 { dce } else { dce + 1 };
+            };
+        };
+    };
+    (r.ins, r.rem, r.cop, r.dce)
+}
+
+local block_use_def(ins: [int]) -> ([int], [int]) {
+    r = loop b {
+        initial .use_b = fill(N_BLOCKS, 0);
+        initial .def_b = fill(N_BLOCKS, 0);
+        while b < N_BLOCKS;
+        ud = loop k {
+            initial .u = 0;
+            initial .d = 0;
+            while k < BLK_INS;
+            base = (b * BLK_INS + k) * 4;
+            op = gi(ins, base);
+            if op != 0 {
+                (dst, s1, s2) = (gi(ins, base + 1), gi(ins, base + 2), gi(ins, base + 3));
+                u1 = if uses_s1(op) && !bhas(d, s1) { bset(u, s1) } else { u };
+                u' = if uses_s2(op) && !bhas(d, s2) { bset(u1, s2) } else { u1 };
+                d' = if dst >= 0 { bset(d, dst) } else { d };
+            };
+        };
+        (use_b', def_b') = (si(use_b, b, ud.u), si(def_b, b, ud.d));
+    };
+    (r.use_b, r.def_b)
+}
+
+local ext_iv(iv_s: [int], iv_e: [int], v: int, pos: int) -> ([int], [int]) {
+    (s0, e0) = (gi(iv_s, v), gi(iv_e, v));
+    (if pos < s0 { si(iv_s, v, pos) } else { iv_s }, if pos > e0 { si(iv_e, v, pos) } else { iv_e })
+}
+
+local liveness_intervals(edges: [int], ins: [int]) -> ([int], [int], int) {
+    (use_b, def_b) = block_use_def(ins);
+    fp = loop it {
+        initial .in_b = use_b;
+        initial .out_b = fill(N_BLOCKS, 0);
+        initial .go = true;
+        initial .cnt = 0;
+        while it < 16 && go;
+        st = loop i {
+            initial .ib = in_b;
+            initial .ob = out_b;
+            initial .ch = false;
+            while i < N_BLOCKS;
+            b = N_BLOCKS - 1 - i;
+            (e0, e1) = (gi(edges, b * 2), gi(edges, b * 2 + 1));
+            on = bitOr(if e0 >= 0 { gi(ib, e0) } else { 0 }, if e1 >= 0 { gi(ib, e1) } else { 0 });
+            inn = bitOr(gi(use_b, b), bitAnd(on, bitXor(M48, gi(def_b, b))));
+            if on != gi(ob, b) || inn != gi(ib, b) {
+                (ob', ib', ch') = (si(ob, b, on), si(ib, b, inn), true);
+            };
+        };
+        (in_b', out_b', go', cnt') = (st.ib, st.ob, st.ch, cnt + 1);
+    };
+    iv = loop b {
+        initial .ivs = fill(N_VREGS, N_INS);
+        initial .ive = fill(N_VREGS, -1);
+        while b < N_BLOCKS;
+        (bs, be, ibv, obv) = (b * BLK_INS, b * BLK_INS + BLK_INS - 1, gi(fp.in_b, b), gi(fp.out_b, b));
+        iv1 = loop v {
+            initial .s = ivs;
+            initial .e = ive;
+            while v < N_VREGS;
+            (s1, e1) = if bhas(ibv, v) { ext_iv(s, e, v, bs) } else { (s, e) };
+            (s', e') = if bhas(obv, v) { ext_iv(s1, e1, v, be) } else { (s1, e1) };
+        };
+        iv2 = loop k {
+            initial .s = iv1.s;
+            initial .e = iv1.e;
+            while k < BLK_INS;
+            pc = bs + k;
+            op = gi(ins, pc * 4);
+            if op != 0 {
+                (dst, u1, u2) = (gi(ins, pc * 4 + 1), gi(ins, pc * 4 + 2), gi(ins, pc * 4 + 3));
+                (s1, e1) = if dst >= 0 { ext_iv(s, e, dst, pc) } else { (s, e) };
+                (s2, e2) = if uses_s1(op) { ext_iv(s1, e1, u1, pc) } else { (s1, e1) };
+                (s', e') = if uses_s2(op) { ext_iv(s2, e2, u2, pc) } else { (s2, e2) };
+            };
+        };
+        (ivs', ive') = (iv2.s, iv2.e);
+    };
+    (iv.ivs, iv.ive, fp.cnt)
+}
+
+local sort_intervals(iv_s: [int], iv_e: [int]) -> ([int], int) {
+    r = loop v {
+        initial .ord = fill(N_VREGS, 0);
+        initial .nl = 0;
+        while v < N_VREGS;
+        if gi(iv_e, v) >= gi(iv_s, v) {
+            sh = loop {
+                initial .pos = nl;
+                initial .o = ord;
+                while pos > 0
+                    && (gi(iv_s, gi(o, pos - 1)) > gi(iv_s, v)
+                        || gi(iv_s, gi(o, pos - 1)) == gi(iv_s, v) && gi(iv_e, gi(o, pos - 1)) > gi(iv_e, v));
+                (o', pos') = (si(o, pos, gi(o, pos - 1)), pos - 1);
+            };
+            (ord', nl') = (si(sh.o, sh.pos, v), nl + 1);
+        };
+    };
+    (r.ord, r.nl)
+}
+
+local insert_active(av: [int], ae: [int], na: int, v: int, en: int) -> ([int], [int], int) {
+    sh = loop {
+        initial .pos = na;
+        initial .ov = av;
+        initial .oe = ae;
+        while pos > 0 && (gi(oe, pos - 1) > en || gi(oe, pos - 1) == en && gi(ov, pos - 1) > v);
+        (ov', oe', pos') = (si(ov, pos, gi(ov, pos - 1)), si(oe, pos, gi(oe, pos - 1)), pos - 1);
+    };
+    (si(sh.ov, sh.pos, v), si(sh.oe, sh.pos, en), na + 1)
+}
+
+local alloc_slot(se: [int], ms: int, cur_s: int, sp_e: int) -> ([int], int, int, int) {
+    f = loop s {
+        initial .found = -1;
+        while s < ms && found < 0;
+        found' = if gi(se, s) < cur_s { s } else { -1 };
+    }.found;
+    if f >= 0 { (si(se, f, sp_e), ms, f, 1) } else { (si(se, ms, sp_e), ms + 1, ms, 0) }
+}
+
+local linear_scan(iv_s: [int], iv_e: [int]) -> ([int], int, int, int) {
+    (ord, nl) = sort_intervals(iv_s, iv_e);
+    r = loop i {
+        initial .loc = fill(N_VREGS, -1);
+        initial .av = fill(K_REGS, 0);
+        initial .ae = fill(K_REGS, 0);
+        initial .na = 0;
+        initial .fr = shl(1, K_REGS) - 1;
+        initial .se = fill(N_VREGS, -1);
+        initial .ms = 0;
+        initial .sp = 0;
+        initial .ru = 0;
+        while i < nl;
+        v = gi(ord, i);
+        (st, en) = (gi(iv_s, v), gi(iv_e, v));
+        ex = loop j {
+            initial .k = 0;
+            initial .nv = av;
+            initial .ne = ae;
+            initial .nfr = fr;
+            while j < na;
+            if gi(ae, j) < st {
+                nfr' = bset(nfr, gi(loc, gi(av, j)));
+            } else {
+                (nv', ne', k') = (si(nv, k, gi(av, j)), si(ne, k, gi(ae, j)), k + 1);
+            };
+        };
+        if ex.nfr != 0 {
+            rg = low_bit_reg(ex.nfr);
+            (fr', loc') = (bclr(ex.nfr, rg), si(loc, v, rg));
+            (av', ae', na') = insert_active(ex.nv, ex.ne, ex.k, v, en);
+        } else {
+            sp' = sp + 1;
+            (lv, le) = (gi(ex.nv, ex.k - 1), gi(ex.ne, ex.k - 1));
+            if le > en {
+                rg = gi(loc, lv);
+                (se', ms', sl, dr) = alloc_slot(se, ms, st, le);
+                (ru', loc', fr') = (ru + dr, si(si(loc, lv, K_REGS + sl), v, rg), ex.nfr);
+                (av', ae', na') = insert_active(ex.nv, ex.ne, ex.k - 1, v, en);
+            } else {
+                (se', ms', sl, dr) = alloc_slot(se, ms, st, en);
+                (ru', loc') = (ru + dr, si(loc, v, K_REGS + sl));
+                (av', ae', na', fr') = (ex.nv, ex.ne, ex.k, ex.nfr);
+            };
+        };
+    };
+    (r.loc, r.sp, r.ru, r.ms)
+}
+
+local post_ra_and_hash(ins0: [int], loc: [int], h0: U64) -> (int, int, int, int, U64) {
+    p1 = loop b {
+        initial .ins = ins0;
+        initial .rem = 0;
+        initial .cop = 0;
+        initial .dce = 0;
+        while b < N_BLOCKS;
+        bk = loop k {
+            initial .ii = ins;
+            initial .rm = rem;
+            initial .cp = cop;
+            initial .dc = dce;
+            initial .lspc = -1;
+            initial .lssl = -1;
+            while k < BLK_INS;
+            pc = b * BLK_INS + k;
+            base = pc * 4;
+            op = gi(ii, base);
+            if op != 0 {
+                (dst, s1, s2) = (gi(ii, base + 1), gi(ii, base + 2), gi(ii, base + 3));
+                ldst = if dst >= 0 { gi(loc, dst) } else { -1 };
+                ls1 = if uses_s1(op) { gi(loc, s1) } else { s1 };
+                ls2 = if uses_s2(op) { gi(loc, s2) } else { s2 };
+                if op == 3 && ldst == ls1 {
+                    (ii', rm', cp') = (si(ii, base, 0), rm + 1, cp + 1);
+                } else {
+                    (i2, rm', dc', lspc', lssl') = if op == 11 {
+                        if lspc >= 0 && lssl == ls2 { (si(ii, lspc * 4, 0), rm + 1, dc + 1, pc, ls2) } else {
+                            (ii, rm, dc, pc, ls2)
+                        }
+                    } else { (ii, rm, dc, -1, -1) };
+                    ii' = si(si(si(i2, base + 1, ldst), base + 2, ls1), base + 3, ls2);
+                };
+            };
+        };
+        (ins', rem', cop', dce') = (bk.ii, bk.rm, bk.cp, bk.dc);
+    };
+    p2 = loop pc {
+        initial .h = h0;
+        initial .lv = 0;
+        while pc < N_INS;
+        base = pc * 4;
+        op = gi(p1.ins, base);
+        if op != 0 {
+            lv' = lv + 1;
+            h' = fnv_i64(
+                fnv_i64(fnv_i64(fnv_i64(h, op), gi(p1.ins, base + 1)), gi(p1.ins, base + 2)),
+                gi(p1.ins, base + 3),
+            );
+        };
+    };
+    (p1.rem, p1.cop, p1.dce, p2.lv, p2.h)
+}
+
+local parse_pos_int(s: Utf8String, def_val: int) -> int {
+    bs = s.bytes();
+    r = loop i {
+        initial .acc = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bitAnd(bs[i], 255);
+        d = b >= 48 && b <= 57 && acc <= 1000000;
+        (acc', ok') = (if d { acc * 10 + (b - 48) } else { acc }, d);
+    };
+    if r.ok && r.acc > 0 && r.acc <= 1000000 { r.acc } else { def_val }
+}
+
+local run_bench(scale: int) -> Utf8String {
+    n_funcs = scale * FUNCS_PER_SCALE;
+    r = loop fi {
+        initial .acc = BenchAcc();
+        while fi < n_funcs;
+        (edges, ins0) = gen_func(135792468 + fi * 7919);
+        (ins1, folded) = peephole_pre(ins0);
+        (ins2, d_rem, d_cop, d_dce) = dce_pass(ins1);
+        (iv_s, iv_e, l_it) = liveness_intervals(edges, ins2);
+        (loc, sp, ru, ms0) = linear_scan(iv_s, iv_e);
+        (p_rem, p_cop, p_dce, p_lv, nh) = post_ra_and_hash(ins2, loc, acc.h);
+        acc' = BenchAcc(
+            spills: acc.spills + sp,
+            slot_reuses: acc.slot_reuses + ru,
+            max_slots: if ms0 > acc.max_slots { ms0 } else { acc.max_slots },
+            ops_removed: acc.ops_removed + d_rem + p_rem,
+            copies_elided: acc.copies_elided + d_cop + p_cop,
+            peep_folded: acc.peep_folded + folded,
+            dce_removed: acc.dce_removed + d_dce + p_dce,
+            live_ops: acc.live_ops + p_lv,
+            liveness_iters: acc.liveness_iters + l_it,
+            h: nh,
+        );
+    }.acc;
+    h1 = fnv_i64(fnv_i64(fnv_i64(fnv_i64(r.h, r.spills), r.slot_reuses), r.max_slots), r.ops_removed);
+    hf = fnv_i64(fnv_i64(fnv_i64(fnv_i64(h1, r.copies_elided), r.peep_folded), r.dce_removed), r.live_ops);
+    "compiler_peephole_regalloc scale=${scale} funcs=${n_funcs} regs=${K_REGS} "
+        ++ "vregs=${N_VREGS} ins_per_fn=${N_INS}\n"
+        ++ "regalloc spills=${r.spills} slot_reuses=${r.slot_reuses} max_slots=${r.max_slots} "
+        ++ "liveness_iters=${r.liveness_iters}\n"
+        ++ "cleanup ops_removed=${r.ops_removed} copies_elided=${r.copies_elided} "
+        ++ "peep_folded=${r.peep_folded} dce_removed=${r.dce_removed} live_ops=${r.live_ops} "
+        ++ "fnv64=${fnv_hex(hf)}\n"
+}
+
+/// CLI entrypoint for the mini SSA compiler backend benchmark.
+main(m: MainArgs) -> int {
+    scale = if m.args.len > 1 { parse_pos_int(m.args[1], 1) } else { 1 };
+    m.stdout <- run_bench(scale);
+    0
+}
