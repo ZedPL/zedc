@@ -26,8 +26,8 @@ Global switches apply across `run` / `build` (or top-level invocation) and may b
 | --- | --- | --- | --- |
 | `-h`, `--help` | — | All commands | Print usage help for `zedc` or a subcommand. |
 | `-V`, `--version` | — | Top-level | Print the `zedc` compiler version. |
-| `--target <TARGET>` | `cpu` (default), `wasm`, `gpu`, `cluster`, `hdl`, `c-library`, `mcu`, or 7-target release triple (`x86_64-linux`, `aarch64-linux`, `x86_64-macos`, `aarch64-macos`, `x86_64-windows`, `aarch64-windows`, `wasm32-wasi`, plus standard GNU/musl/Darwin/MSVC aliases) | `build`, `run` | Select compilation target class or zero-external-SDK release cross-compilation triple. |
-| `--backend <BACKEND>` | `cranelift`, `pure-zed`, `mlir-llvm`, `wami` | `build`, `run` | Select the codegen backend (no silent fallback; unsupported pairs fail closed with `TargetBlocker`). |
+| `--target <TARGET>` | `cpu` (default), `wasm`, `gpu`, `cluster`, `hdl`, `c-library`, `mcu`, or 7-target release triple (`x86_64-linux`, `aarch64-linux`, `x86_64-macos`, `aarch64-macos`, `x86_64-windows`, `aarch64-windows`, `wasm32-wasi`, plus standard GNU/musl/Darwin/MSVC aliases) | `build`, `run` | Select compilation target class or zero-LLVM / zero-Xcode / zero-Windows-SDK native cross-compilation triple (built-in pure-Zed ELF64, Mach-O 64 + ad-hoc SHA-256 `LC_CODE_SIGNATURE`, PE32+ + SEH/IAT, and Wasm32 WASI emitters/linkers in `zed/backend/link/`). |
+| `--backend <BACKEND>` | `cranelift`, `pure-zed`, `mlir-llvm`, `wami` | `build`, `run` | Select the codegen backend — `pure-zed` runs the fast self-hosted pure-Zed native compiler with zero LLVM/Xcode/C-toolchain dependencies (no silent fallback; unsupported pairs fail closed with `TargetBlocker`). |
 | `--gpu-backend <DEVICE>` | `cuda`, `spirv` | `build`, `run` (with `--target gpu`) | Select CUDA executable or validated Vulkan SPIR-V shader format. |
 | `--wasi` | flag (default for `--target wasm`, conflicts with `--standalone`) | `build`, `run` | Build/run a WASI Preview 1 command module. |
 | `--standalone` | flag (conflicts with `--wasi`) | `build` (`--target wasm`) | Build a core Wasm module for a browser or custom embedding host. |
@@ -698,7 +698,7 @@ zedc skills [--json] [list | get <TOPIC> [--section <HEADING>]]
 
 ### 7.1 `zedc doc`
 
-Generate API documentation (honoring `@docHidden`), verify `[sym]`/`[param]`/`[field]` cross-links, and execute documentation code fences.
+Generate API documentation (honoring `@docHidden`), verify intra-doc `[symbol]` links (`[param]`, `[field]`, `[Struct.field]`, `[Type]`, `[fn_name]`, `[module.symbol]`, `[#atom]` in `///` and `//!` comments; implemented in `zed/selfhost/lsp/doc_links_parse.zed` and `zed/selfhost/zedc/doc_gen_links.zed`), and execute documentation code fences. Markdown links `[text](url)`, reference links `[text][ref]`, inline code spans `` `[...]` ``, and fenced code blocks are ignored as non-link brackets.
 
 ```text
 zedc doc <FILE> [OPTIONS]
@@ -711,7 +711,7 @@ zedc doc <FILE> [OPTIONS]
 | `--test` | flag | Check cross-links, `{@...}` directives, and compile/execute ```` ```zed ```` doc fences. |
 | `--markdown` | flag | Render Markdown documentation including Trust-Boundary Summary Boxes. |
 | `--document-private` | flag | Include `local` declarations in extracted docs and generated HTML. |
-| `--strict-links` | flag | Fail `--out` site generation on unresolved `[sym]` cross-links or bogus section bullets. |
+| `--strict-links` | flag | Fail `--out` / `--test` on unresolved `[symbol]` cross-links, missing HTML `id="..."` anchors, missing target pages, unsafe `href`s, or bogus section bullets (`#brokenRef`, `#missingAnchor`, `#missingTargetPage`, `#unsafeHref`). |
 | `--no-cache` | flag | Re-execute pure doc tests and refresh cached verdicts. |
 | `--cache-dir <DIR>` | path | Override verdict cache directory. |
 | `--json` | flag | Emit deterministic JSON report. |
@@ -730,14 +730,14 @@ zedc mcp install [--dry-run] [--root <DIR>] [--binary <PATH>] [--json]
 | --- | --- | --- |
 | `--once` | flag | Exit cleanly after processing a single JSON-RPC request. |
 | `--root <DIR>` | directory path | Optional workspace root directory. |
-| `install` | subcommand | Scan standard OS-specific config directories (Linux, macOS, Windows) for installed AI coding agent harnesses and editors, safely upsert the `zed` MCP server entry without clobbering existing settings, print every detected harness directory updated, and prompt you to restart your agent harnesses. |
+| `install` | subcommand | Scan standard OS-specific config directories (Linux, macOS, Windows; implemented in `zed/selfhost/zedc_full/mcp_install.zed`) for **12** AI coding agent harnesses (**Claude Code**, **OpenAI Codex CLI**, **Gemini CLI**, **Google Antigravity**, **Cursor**, **Windsurf**, **Claude Desktop**, **VS Code / GitHub Copilot**, **Zed Editor**, **OpenCode**, **Cline**, **Roo Code**), idempotently upsert the `zed` MCP server entry into JSON or Codex TOML configs without clobbering existing settings, print every detected harness directory updated, and prompt you to restart your agent harnesses. |
 | `install --dry-run` | flag | Preview detected agent harness directories and planned config changes without writing files. |
 | `install --binary <PATH>` | command/path | Override the `zedc` binary path written into harness configs (defaults to `zedc` when on `PATH`). |
 | `install --json` | flag | Emit deterministic JSON summary (`zedc.mcp_install.v1`). |
 
 ### 7.3 `zedc lsp`
 
-Run the stdio Language Server Protocol server with RP-DAG incremental file watching (partitioning static inputs, unchanged dynamic inputs reused in `O(1)`, and changed dynamic inputs seeding minimal reverse-dependency dirty-cone recomputation with `.zedi` early cutoff), diagnostics, hover, goto-definition, references, symbols, trigger-aware completions (`.`, `?`, `:`, `@`, `#`), inlay hints, code actions (`@sentinel`, disjoint domain-atom rewrite, `.where(`), `zed/astSearch`, rename, formatting, semantic tokens, and live comment reflow.
+Run the stdio Language Server Protocol server with RP-DAG incremental file watching (partitioning static inputs, unchanged dynamic inputs reused in `O(1)`, and changed dynamic inputs seeding minimal reverse-dependency dirty-cone recomputation with `.zedi` early cutoff), diagnostics, hover, goto-definition, intra-doc `[symbol]` link hover/definition/`textDocument/documentLink` (`zed/selfhost/lsp/doc_links_*.zed`), references, symbols, trigger-aware completions (`.`, `?`, `:`, `@`, `#`), inlay hints, code actions (`@sentinel`, disjoint domain-atom rewrite, `.where(`), `zed/astSearch`, rename, formatting, semantic tokens, and live comment reflow.
 
 ```text
 zedc lsp [--max-width <N>] [--dot-assign] [--once] [--live-patch]
@@ -819,9 +819,14 @@ zedc --format --check app.zed
 # Strict type/refinement/domain check with warnings denied and JSON diagnostics
 zedc check app.zed --deny-warnings --dot-assign --json
 
-# Build a stripped standalone native ELF (< 1 MB) and audit it
-zedc build app.zed -o app --strip --opt release --deny-warnings --dot-assign
+# Build a stripped standalone native ELF (< 1 MB) via fast pure-Zed compilation and audit it
+zedc build app.zed -o app --backend pure-zed --strip --opt release --deny-warnings --dot-assign
 zedc check-exe ./app app.zed --dot-assign --json
+
+# Zero-LLVM / zero-Xcode native cross-compilation from any OS to macOS, Windows, Linux, or WASI
+zedc build --target aarch64-macos --strip --no-dwarf app.zed -o app-macos
+zedc build --target x86_64-windows --strip --no-dwarf app.zed -o app.exe
+zedc build --target wasm32-wasi --wasi app.zed -o app.wasm
 
 # Run inline tests, mutation testing, and Core-0 hardware-PMU 1x -> 8x benchmarks
 zedc test app.zed --mutate --max-mutants 64 --dot-assign --json
@@ -830,9 +835,11 @@ zedc bench app.zed --require-pmu --size 64 --runs 5 --dot-assign --json
 # Verify ZedDoc cross-links and executable documentation fences
 zedc doc app.zed --test --document-private --strict-links --dot-assign
 
-# Query typed holes, extract compiler-verified specs, and start the stdio MCP server
+# Query typed holes, extract compiler-verified specs, auto-configure AI agents, and run MCP
 zedc query app.zed --holes --dot-assign --json
 zedc spec app.zed --dot-assign --json
+zedc mcp install --dry-run
+zedc mcp install
 zedc mcp --root .
 
 # Run VOPR fault-injection simulation, Quartz critical-path profiling, and OptFallback audit

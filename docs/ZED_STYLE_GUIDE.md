@@ -4,7 +4,7 @@
 > across Zed **packages** (`SyntaxMode::DotAssign`, **4-space** indent, `110`-col `CanonFmt`,
 > `<= 500` LOC/file, `<= 80` LOC/fn). Served as MCP resource `zed://docs/style-guide` and
 > prompt `zed-style-guide` by `zedc mcp` (3-binary `zedpl` suite: `zedc`, `zedi` "Jedi",
-> `zedsh`).
+> `zedsh`; auto-configured across 12 AI coding agent harnesses via `zedc mcp install`).
 > **Companion References:** Normative PEG grammar (`zed://grammar/full`,
 > [`zed/grammar/`](../zed/grammar/)), full CLI switches (`zed://docs/cli-reference`,
 > [`docs/CLI_REFERENCE.md`](./CLI_REFERENCE.md)), tooling sync (`zed://docs/tooling-sync`),
@@ -61,8 +61,11 @@ main() -> int {
 
 ## 2. Dot-Assignment (`x*.method()`), Block Polarity, & Loop Read-Out Forms
 
-1. **Default-local blocks:** Inside `{ ... }`, bare `x = e;` is private; leading `.x = e;`
-   exposes a Form 2 record field. Never write `local x = e;` inside blocks (top-level only).
+1. **Default-local blocks & `.field = val;` dot-setting:** Inside `{ ... }`, bare `x = e;` is
+   private; prefer leading `.field = val;` dot-setting in Form 2 blocks (`{ t = n * 2; .a = t;
+   .b = t + 1; }`), `for` comprehensions (`for i in 0..<n { .idx = i; .sq = i * i; }`), and
+   `loop` frames (`initial .c = ...;` / `.seen' = ...;`) over manual record/tuple plumbing.
+   Never write `local x = e;` inside blocks (top-level only).
 2. **Pure methods + `x*.method()`:** Never look for a `mut` keyword. Write pure methods
    returning `S` (`c*.bump(d);` desugars to `c' = c.bump(d);`) or `(S, R)` (`old = c*.take(d);`
    desugars to `(c', old) = c.take(d);`). Loop `Theta` SROA keeps fields in registers (`0 B`).
@@ -77,28 +80,41 @@ main() -> int {
    per path, and pun matching names (`Counter(n:, step:)`, never `Counter(n: n, step: step)`).
    Never write empty `#none -> {}` / `_ -> {}` arms (`E_DEAD_EFFECTLESS_BLOCK`) — use a
    value-returning `match` (`acc' = match opt { #none -> acc, v -> f(acc, v) };`) or
-   one-armed `if cond { acc' = v; };`. Never combine primed updates (`x' = v;`) with `break;`
+   one-armed `if cond { acc' = v; }`. Never combine primed updates (`x' = v;`) with `break;`
    on the same path (use an explicit `done` flag when the final step must commit). Annotate
    tuple loop accumulators (`initial .acc: (int, int) = (0, 0);`) and avoid nested LHS tuple
    destructuring (`(rest, (a, b)) = ...`) — flatten or use a named struct.
-5. **Functional struct update (`s with { ... }`) & branch symmetry:** Prefer `s with { x = v }`
-   over manual 6+ field reconstructors. Never mix `if c then a` with `else { b }` (`{ b }`
-   parses as a `Set(T)` literal or `E_MIXED_IF_BRANCH_FORM`); inside indented `match` arms or
-   long lines, prefer braced `if c { a } else { b }` to avoid deep `CanonFmt` wrapping.
+5. **Functional struct update (`s with { ... }`), branch symmetry, & clean semicolons:** Prefer
+   `s with { x = v }` over manual 6+ field reconstructors. Never mix `if c then a` with
+   `else { b }` (`{ b }` parses as a `Set(T)` literal or `E_MIXED_IF_BRANCH_FORM`); inside
+   indented `match` arms or long lines, prefer braced `if c { a } else { b }` to avoid deep
+   `CanonFmt` wrapping. Omit unnecessary trailing `;` after non-bound `if` and `for` statements
+   (`if cond { acc' = v; }`, `for x in xs { ... }`; keep `;` on bound `v = if ...;` / `xs = for
+   ...;` bindings), and never write empty `;` statements.
 
-Before (avoid — redundant `x' = x;`, unpunned constructor, manual tuple plumbing):
+Before (avoid — redundant `x' = x;`, trailing `;` on non-bound `if`, manual tuple plumbing):
 ```text
 c_next = Counter(n: c.n + d, step: c.step);
 if keep { c' = c_next; } else { c' = c; };
 ```
 
-After (idiomatic — pure methods, `c*.method()`, Form 3 tail `c'` vs Form 2 `.` frame):
+After (idiomatic — pure methods, `c*.method()`, `.field = val;` in blocks/`for`/`loop`, no `;` after non-bound `if`):
 ```zed
 struct Counter { n: int, step: int }
 
 Counter.bump(d: int) -> Counter = this with { n = this.n + d };
 
 Counter.take(d: int) -> (Counter, int) = (this with { n = this.n + d }, this.n);
+
+/// Form 2 dot-setting in a block and `for` comprehension.
+mk_grid(n: int[0..=16]) {
+    rows = for i in 0..<n {
+        .idx = i;
+        .sq = i * i;
+    };
+    .count = rows.len;
+    .rows = rows;
+}
 
 /// Form 3: private `initial c`, `c*.bump(...)`, trailing `c'` returns final state.
 run_tail(k: int[0..=100]) -> int {
@@ -107,7 +123,7 @@ run_tail(k: int[0..=100]) -> int {
         while i < k;
         if i mod 2 == 0 {
             c*.bump(c.step);
-        };
+        }
         c'
     };
     end_c.n
@@ -125,7 +141,7 @@ run_frame(k: int[0..=100]) -> int {
     r.c.n + r.seen'
 }
 
-main() -> int = run_tail(5) + run_frame(4);
+main() -> int = run_tail(5) + run_frame(4) + mk_grid(3).count;
 ```
 
 ## 3. Declarative Pipelines: `.where(...)` / `.whereMap(...)`, Ranges, & `><` Reductions
@@ -379,17 +395,23 @@ Apply these standards to every durable library, service, compiler, or multi-modu
 | **DRY & Layer Pushdown** | Search `zed/prelude`, `zed/lib`, `libzed.<domain>.<mod>`, and lower rings first. Push reusable logic down instead of copying across siblings. | Code & DAG audit |
 | **Tests & Coverage** | Unit + edge + property + negative-control tests; `>= 95.0%` unrounded R/F/L coverage; 0 failed/ignored tests; 4-way differential parity (`live_objects == 0`). | `zedc test`, `zedc cover`, `llvm-cov` |
 | **`<= O(n log n)` PMU** | `1x -> 8x` hardware-PMU scaling (`ZED_BENCH_REQUIRE_PMU=1`): `<= 9.0x` preferred (`< 10.5x` hard cap) for `O(n)`/`O(n log n)`, `<= 1.5x` `O(1)`, `<= 2.0x` `O(log n)`, plus quadratic negative control. | `zedc bench --require-pmu` |
-| **Markdown Docstrings** | `//!` module header + `///` on every top-level decl (`## Params`, `## Returns`, `## Fails`, `## Invariants`, `## Examples`); checked `[sym]` links; backtick non-link brackets (`[int]`, `xs[i]`). | `zedc doc --test --document-private --strict-links` |
+| **Markdown Docstrings** | `//!` module header + `///` on every top-level decl (`## Params`, `## Returns`, `## Fails`, `## Invariants`, `## Examples`); checked `[symbol]` links (`[param]`, `[field]`, `[Struct.field]`, `[Type]`, `[fn_name]`, `[module.symbol]`, `[#atom]`); backtick non-link brackets (`[int]`, `xs[i]`). | `zedc doc --test --document-private --strict-links` |
+| **Pure-Zed Cross-Builds** | Zero-LLVM, zero-Xcode, zero-Windows-SDK native cross-compilation across all 7 targets (`x86_64`/`aarch64` Linux, macOS, Windows + `wasm32-wasi`) via built-in pure-Zed emitters/linkers (`zed/backend/link/`), plus fast pure-Zed compilation (`--backend pure-zed`, `ZED_COMPILE_JOBS=<N>`). | `zedc build --target <triple> --strip`, `zedc check-exe` |
 | **Capabilities, Paths & Security** | Pure core (`PortCaps = []`), explicit ports from `main(m: MainArgs)`, Unix-structured paths (`/c/work/app.zed`, `//server/share/a.zed`, never raw `\`), nanosecond monotonic clock (`monotonic_ns_fast()` / `Timer`, never wall clock for elapsed timing), pure value-threaded `Random.from_seed(seed)` vs. `Random.system()` / `CryptoRandom` (ChaCha20 DRBG + continuous NIST SP 800-90B RCT/APT `EntropyMonitor`), `with taint(...)` + `@sanitizer`, and `@cryptosafe(#secret)`. | `zedc ports`, `zedc diff` |
 | **Structural AST & Trust Audits** | Run whole-package typed AST & signature audits via `zedc query --ast-match` / MCP `lsp_ast_match`, plus `zedc proof --audit --no-cache`, `zedc kernel-gate`, `zedc cache`, `zedc opt-audit`, and `zedc build --opt-notes [--json]` (`OptFallback` ledger); CLI/LSP apply phased root-cause diagnostic cascade suppression (`diag_cascade.zed`). | `zedc query --ast-match`, `zedc proof --audit`, `zedc opt-audit`, `--opt-notes` |
 
 See the normative docstring specification in
 [`design/06-tooling-and-architecture/01-tooling-and-ide.md#normative-docstring--commenting-standard`](../design/06-tooling-and-architecture/01-tooling-and-ide.md#normative-docstring--commenting-standard)
 for complete ZedDoc rules and executable doc-test fence tags (`zed`, `zed no-run`,
-`zed pseudo`). Note for `zedc doc --test --document-private --strict-links --dot-assign`:
-`[sym]` resolves same-unit decls, params, and fields; backtick imported cross-module types,
-dotted field paths (`` `plan.out_val` ``), and non-link brackets (`` `[int]` ``, `` `xs[i]` ``).
-Place extracted `local` helpers *above* the parent function's `///` docblock, write inline
+`zed pseudo`). Intra-doc `[symbol]` links in `///` and `//!` comments (implemented in
+`zed/selfhost/lsp/doc_links_*.zed` and `zed/selfhost/zedc/doc_gen_links.zed`) resolve
+`[param]`, `[field]`, `[Struct.field]`, `[Type]`, `[fn_name]`, `[module.symbol]`, and
+`[#atom]` for both `zedc doc --test --document-private --strict-links` (including `--out`
+HTML `href`/`id="..."` anchor verification) and live LSP `textDocument/definition`,
+`textDocument/hover`, and `textDocument/documentLink`. Markdown links `[text](url)`,
+reference links `[text][ref]`, inline code spans (`` `[int]` ``, `` `xs[i]` ``,
+`` `plan.out_val` ``), and fenced code blocks are ignored as non-link brackets. Place
+extracted `local` helpers *above* the parent function's `///` docblock, write inline
 `test { expr -> expected, ... }` with comma-separated rows, and return `bool` from `@test` /
 `test_*` functions.
 
@@ -409,4 +431,4 @@ workspace for legacy anti-patterns in seconds. Patterns use conflict-free braced
 | Unannotated `else` swallowers | `'${e} else #${t} -> ${fb}'` *(filter out disjoint `#atom` rewrites & `@sentinel`)* |
 | Shell pipe `with prop: val` | ``'`${cmd}`[${args}] with ${prop:with_opt}: ${val}'`` *(braced `${...}` eliminates `:` conflict)* |
 
-> **Parallel Verification, RP-DAG LSP & Profiling:** Set `ZED_COMPILE_JOBS=<N>` for deterministic `jobs=1 == jobs=N` SHA-256 identical parallel builds (`ds/par_exec` + `driver/par_pipeline`) and `ZED_PROFILE_PHASES=1` for zero-overhead `[zed-prof]` phase wall-time/RSS profiling on `stderr`. `zedc lsp` runs an RP-DAG incremental file watcher (static inputs, unchanged dynamic inputs reused in `O(1)`, changed dynamic inputs seeding minimal dirty-cone recomputation with `.zedi` early cutoff).
+> **Fast Pure-Zed Compilation, RP-DAG LSP, & Agent Setup:** Set `ZED_COMPILE_JOBS=<N>` for deterministic `jobs=1 == jobs=N` SHA-256 identical parallel builds (`ds/par_exec` + `driver/par_pipeline`), use `--backend pure-zed` or `--target <triple>` for fast zero-LLVM/zero-Xcode native compilation across all 7 targets, and set `ZED_PROFILE_PHASES=1` for zero-overhead `[zed-prof]` phase wall-time/RSS profiling on `stderr`. `zedc lsp` runs an RP-DAG incremental file watcher with `[symbol]` intra-doc hover/definition/documentLink navigation, and `zedc mcp install` auto-configures the 20-tool `zed` MCP server across 12 AI coding agent harnesses on Linux, macOS, and Windows.

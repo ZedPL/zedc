@@ -1,6 +1,6 @@
 # Bootstrapping Zed (`zedc`) from Source
 
-This guide documents how to independently reproduce the self-hosted Zed compiler (`zedc`) from the pinned Rust genesis compiler (`stage0`), verify the hermetic bit-identical three-stage fixpoint (`stage2 == stage3`) and Wheeler Diverse Double-Compiling (DDC) equivalence, validate all 7 distribution targets, and verify zero external SDK dependencies.
+This guide documents how to independently reproduce the fast, pure-Zed self-hosted compiler (`zedc`) from the pinned Rust genesis compiler (`stage0`), verify the hermetic bit-identical three-stage fixpoint (`stage2 == stage3`) and Wheeler Diverse Double-Compiling (DDC) equivalence, validate **zero-LLVM / zero-Xcode / zero-Windows-SDK** native cross-compilation across all 7 distribution targets, and verify zero external SDK dependencies.
 
 - **Repository:** <https://github.com/ZedPL/zedc>
 - **Standard Library:** <https://github.com/ZedPL/libzed>
@@ -135,9 +135,9 @@ For the permanent **Trusting-Trust genesis migration plan**, stepping-stone inva
 
 ---
 
-## 5. Verify All 7 Cross-Compilation Targets
+## 5. Verify All 7 Zero-LLVM / Zero-Xcode Cross-Compilation Targets
 
-Zed ships **7 distribution artifacts** spanning 6 native OS/ISA platforms plus portable `wasm32-wasi`:
+Zed ships **7 distribution artifacts** spanning 6 native OS/ISA platforms plus portable `wasm32-wasi` — compiled and linked directly by fast pure-Zed emitters and linkers (`zed/backend/x64_full/`, `zed/backend/arm64_full/`, `zed/backend/link/`) with **zero LLVM, zero Xcode (`ld64`/`codesign`), and zero Windows SDK (`link.exe`)**:
 
 | # | Target ID | Distribution Artifact | ABI Profile | Binary Format | Native CI Runner |
 | --- | --- | --- | --- | --- | --- |
@@ -206,7 +206,7 @@ Selecting `--target <target_id>` constructs a pure `S0` `TargetSpec` containing 
 
 ---
 
-## 6. Verify Zero External SDK Dependencies
+## 6. Verify Zero LLVM, Zero Xcode, & Zero External SDK Dependencies
 
 Self-hosted `zedc` embeds declarative ABI specs (`zed/backend/abi/`), `S0`-selected OS/ISA adapters (`libzed.sys.arch`), and built-in pure-Zed 7-target binary emitters/linkers (`zed/backend/link/`: ELF64, Mach-O 64 with ad-hoc SHA-256 `LC_CODE_SIGNATURE`, PE32+ with synthesized OS DLL import tables and SEH `.pdata`/`.xdata`, and Wasm32 WASI Preview 1).
 
