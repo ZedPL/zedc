@@ -1,0 +1,341 @@
+//! Windows x64 SEH `.pdata` (`RUNTIME_FUNCTION`) and `.xdata` (`UNWIND_INFO`) synthesis for
+//! `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Decodes x86-64 function prologues (`push`, `sub rsp`, `__chkstk` /
+//! `___chkstk_ms`, and `movaps [rsp+disp], xmm6..xmm15`) via `decode.decode_inst` and delegates all
+//! `UNWIND_INFO` / `RUNTIME_FUNCTION` serialization and structural verification directly to
+//! `zed/backend/abi/seh_cfi.zed`.
+
+PortCaps = [];
+
+import abi.seh_cfi.{emit_win64_seh, verify_seh_unwind};
+import abi.spec.{TARGET_ID, abi_spec_for_target};
+import bytes_util.{EXT_OP, append_ints, gi, si};
+import decode.{decode_inst};
+import inst.{OP, REG, X64Inst};
+
+/// Section symbol targets and Win64 SEH architectural bounds for `.pdata` / `.xdata`.
+COFF_SEH = {
+    #sec_sym_text -> 0,
+    #sec_sym_xdata -> 6,
+    #pdata_entry_bytes -> 12,
+    #pdata_end_off -> 4,
+    #pdata_xdata_off -> 8,
+    #prolog_max_bytes -> 255,
+    #stack_slot_mask -> 7,
+    #xmm_first_callee -> 6,
+    #xmm_last_callee -> 15,
+    #xmm_align_mask -> 15,
+    #chkstk_min_bytes -> 4096,
+};
+
+/// Decoded or explicit Win64 SEH prologue metadata for one function in `.text`.
+///
+/// ## Fields
+/// - [fn_off]: Starting byte offset of the function inside `.text`.
+/// - [fn_len]: Unpadded machine-code byte length of the function inside `.text`.
+/// - [prolog_bytes]: Length of the unwindable prologue (`0..=255`, `<= fn_len`).
+/// - [alloc_bytes]: Stack allocation in bytes (`>= 0`, multiple of `8`).
+/// - [alloc_off]: Prologue byte offset immediately after `sub rsp` / `__chkstk` allocation.
+/// - [push_regs]: Ordered non-volatile GPRs pushed in the prologue.
+/// - [push_offs]: Prologue byte offset immediately after each corresponding `push`.
+/// - [xmm_regs]: Ordered non-volatile `xmm6..xmm15` registers saved via `movaps [rsp + disp], xmm`.
+/// - [xmm_stack_offs]: 16-byte-aligned `[rsp + disp]` offsets for each saved XMM register.
+/// - [xmm_prolog_offs]: Prologue byte offset immediately after each corresponding `movaps`.
+struct CoffFnUnwind {
+    fn_off: int,
+    fn_len: int,
+    prolog_bytes: int,
+    alloc_bytes: int,
+    alloc_off: int,
+    push_regs: [int],
+    push_offs: [int],
+    xmm_regs: [int],
+    xmm_stack_offs: [int],
+    xmm_prolog_offs: [int],
+}
+
+/// Synthesized COFF64 `.pdata` + `.xdata` section payloads and `.pdata` `ADDR32NB` relocation metadata.
+///
+/// ## Fields
+/// - [pdata]: Concatenated 12-byte `RUNTIME_FUNCTION` records sorted by ascending `fn_off`.
+/// - [xdata]: Concatenated 4-byte-aligned `UNWIND_INFO` records.
+/// - [pdata_reloc_offs]: Byte offsets inside [pdata] requiring `IMAGE_REL_AMD64_ADDR32NB`.
+/// - [pdata_reloc_syms]: Target COFF section symbol indices (`0` = `.text`, `6` = `.xdata`).
+/// - [entry_count]: Number of emitted `RUNTIME_FUNCTION` entries.
+struct CoffSehTables {
+    pdata: [int],
+    xdata: [int],
+    pdata_reloc_offs: [int],
+    pdata_reloc_syms: [int],
+    entry_count: int,
+}
+
+/// Returns `true` iff [r] is a Win64 non-volatile GPR (`rbx`, `rbp`, `rsi`, `rdi`, `r12..r15`).
+local is_win64_nonvol_gpr(r: int) -> bool = r == REG[#rbx]
+    || r == REG[#rbp]
+    || r == REG[#rsi]
+    || r == REG[#rdi]
+    || r >= REG[#r12] && r <= REG[#r15];
+
+/// Matches `mov eax/rax, imm32; call rel32; sub rsp, rax` (`__chkstk` / `___chkstk_ms`) at [pos].
+///
+/// Returns `(matched, alloc_bytes, next_abs_pos)`.
+local match_chkstk_alloc(code: [int], pos: int, end: int, ins0: X64Inst, next0: int) -> (bool, int, int) {
+    is_mov = (ins0.op == OP[#mov_eax_imm32] || ins0.op == OP[#mov_ri32])
+        && ins0.dst == REG[#rax]
+        && ins0.imm >= COFF_SEH[#chkstk_min_bytes]
+        && bitAnd(ins0.imm, COFF_SEH[#stack_slot_mask]) == 0;
+    if !is_mov || next0 >= end { (false, 0, pos) } else {
+        match decode_inst(code, next0) {
+            #decodeError -> (false, 0, pos),
+            d1 -> if d1.inst.op != OP[#call_rel32] || d1.next_off >= end { (false, 0, pos) } else {
+                match decode_inst(code, d1.next_off) {
+                    #decodeError -> (false, 0, pos),
+                    d2 -> {
+                        ok_sub = d2.inst.op == OP[#sub_rr]
+                            && d2.inst.dst == REG[#rsp]
+                            && d2.inst.src == REG[#rax]
+                            && d2.next_off <= end;
+                        if ok_sub then (true, ins0.imm, d2.next_off) else (false, 0, pos)
+                    },
+                }
+            },
+        }
+    }
+}
+
+/// Mutable state threaded while decoding one Win64 function prologue.
+local struct PrologScanSt {
+    pos: int,
+    phase: int,
+    prolog: int,
+    alloc_b: int,
+    alloc_o: int,
+    p_regs: [int],
+    p_offs: [int],
+    x_regs: [int],
+    x_soffs: [int],
+    x_poffs: [int],
+    done: bool,
+}
+
+/// Steps [st] across one decoded prologue instruction [ins] ending at [next_abs].
+local step_prolog_inst(
+    st: PrologScanSt,
+    code: [int],
+    fn_off: int,
+    lim: int,
+    ins: X64Inst,
+    next_abs: int,
+) -> PrologScanSt {
+    rel_next = next_abs - fn_off;
+    op = ins.op;
+    is_fp_mov = op == OP[#mov_rr] && ins.dst == REG[#rbp] && ins.src == REG[#rsp];
+    if st.phase == 0 && op == OP[#push_r] && is_win64_nonvol_gpr(ins.src) {
+        st with {
+            pos = next_abs,
+            prolog = rel_next,
+            p_regs = st.p_regs.push(ins.src),
+            p_offs = st.p_offs.push(rel_next),
+        }
+    } else if st.phase == 0 && is_fp_mov { st with { pos = next_abs, prolog = rel_next } } else if st.phase
+        == 0
+        && op == OP[#sub_ri]
+        && ins.dst == REG[#rsp]
+        && ins.imm > 0
+        && bitAnd(ins.imm, COFF_SEH[#stack_slot_mask]) == 0 {
+        st with { pos = next_abs, phase = 1, prolog = rel_next, alloc_b = ins.imm, alloc_o = rel_next }
+    } else if st.phase == 0 {
+        (ok_c, ab, chk_end) = match_chkstk_alloc(code, st.pos, lim, ins, next_abs);
+        if ok_c && chk_end - fn_off <= COFF_SEH[#prolog_max_bytes] {
+            rel_c = chk_end - fn_off;
+            st with { pos = chk_end, phase = 1, prolog = rel_c, alloc_b = ab, alloc_o = rel_c }
+        } else { st with { done = true } }
+    } else if st.phase == 1 && is_fp_mov && st.x_regs.len == 0 {
+        st with { pos = next_abs, prolog = rel_next }
+    } else if st.phase == 1
+        && op == EXT_OP[#movaps_store]
+        && ins.dst == REG[#rsp]
+        && ins.src >= COFF_SEH[#xmm_first_callee]
+        && ins.src <= COFF_SEH[#xmm_last_callee]
+        && ins.disp >= 0
+        && bitAnd(ins.disp, COFF_SEH[#xmm_align_mask]) == 0 {
+        st with {
+            pos = next_abs,
+            prolog = rel_next,
+            x_regs = st.x_regs.push(ins.src),
+            x_soffs = st.x_soffs.push(ins.disp),
+            x_poffs = st.x_poffs.push(rel_next),
+        }
+    } else { st with { done = true } }
+}
+
+/// Decodes the prologue of function `[fn_off .. fn_off + fn_len)` in [code] into a [CoffFnUnwind].
+///
+/// ## Params
+/// - [code]: Complete `.text` machine-code byte vector.
+/// - [fn_off]: Starting byte offset of the function in [code].
+/// - [fn_len]: Byte length of the function in [code].
+///
+/// ## Returns
+/// Exact [CoffFnUnwind] metadata suitable for `emit_win64_seh` and `.pdata`/`.xdata` emission.
+coff64_analyze_fn_prologue(code: [int], fn_off: int, fn_len: int) -> CoffFnUnwind {
+    end = fn_off + fn_len;
+    lim = if end <= code.len then end else code.len;
+    max_abs = fn_off + (if fn_len < COFF_SEH[#prolog_max_bytes] then fn_len else COFF_SEH[#prolog_max_bytes]);
+    scan_lim = if max_abs < lim then max_abs else lim;
+    st0 = PrologScanSt(
+        pos: fn_off,
+        phase: 0,
+        prolog: 0,
+        alloc_b: 0,
+        alloc_o: 0,
+        p_regs: [],
+        p_offs: [],
+        x_regs: [],
+        x_soffs: [],
+        x_poffs: [],
+        done: fn_off < 0 || fn_len <= 0 || fn_off >= lim,
+    );
+    fin = loop {
+        initial .st = st0;
+        while !st.done && st.pos < scan_lim;
+        st' = match decode_inst(code, st.pos) {
+            #decodeError -> st with { done = true },
+            d -> if d.next_off > scan_lim { st with { done = true } } else {
+                step_prolog_inst(st, code, fn_off, lim, d.inst, d.next_off)
+            },
+        };
+    }.st;
+    CoffFnUnwind(
+        fn_off:,
+        fn_len:,
+        prolog_bytes: fin.prolog,
+        alloc_bytes: fin.alloc_b,
+        alloc_off: fin.alloc_o,
+        push_regs: fin.p_regs,
+        push_offs: fin.p_offs,
+        xmm_regs: fin.x_regs,
+        xmm_stack_offs: fin.x_soffs,
+        xmm_prolog_offs: fin.x_poffs,
+    )
+}
+
+/// Returns indices `0..<unwinds.len` sorted by ascending `fn_off` (`RUNTIME_FUNCTION` RVA order).
+local sort_unwind_indices(unwinds: [CoffFnUnwind]) -> [int] {
+    n = unwinds.len;
+    loop i {
+        initial .ord: [int] = for k in 0..<n { k };
+        while i < n;
+        cur_idx = gi(ord, i, i);
+        cur_off = unwinds[cur_idx].fn_off;
+        ord' = loop {
+            initial .a = ord;
+            initial j = i;
+            while j > 0 && unwinds[gi(a, j - 1, 0)].fn_off > cur_off;
+            a' = si(si(a, j, gi(a, j - 1, 0)), j - 1, cur_idx);
+            j' = j - 1;
+        }.a;
+    }.ord
+}
+
+/// Synthesizes sorted COFF64 `.pdata` + `.xdata` payloads and `.pdata` `ADDR32NB` relocations via
+/// `zed/backend/abi/seh_cfi.zed` (`emit_win64_seh` + `verify_seh_unwind`).
+///
+/// ## Params
+/// - [unwinds]: Per-function Win64 prologue unwind descriptors.
+///
+/// ## Returns
+/// Populated [CoffSehTables], or `#sehError` fail-closed on malformed unwind invariants.
+coff64_build_seh_tables(unwinds: [CoffFnUnwind]) -> CoffSehTables | #sehError {
+    match abi_spec_for_target(TARGET_ID[#x86_64Windows]) {
+        #invalidTarget -> #sehError,
+        win_spec -> {
+            ord = sort_unwind_indices(unwinds);
+            res = loop k {
+                initial .pd: [int] = [];
+                initial .xd: [int] = [];
+                initial .ro: [int] = [];
+                initial .rs: [int] = [];
+                initial .cnt = 0;
+                initial .ok = true;
+                while k < ord.len && ok;
+                u = unwinds[gi(ord, k, 0)];
+                if u.fn_len > 0 {
+                    bad_u = u.fn_off < 0
+                        || u.prolog_bytes < 0
+                        || u.prolog_bytes > COFF_SEH[#prolog_max_bytes]
+                        || u.prolog_bytes > u.fn_len
+                        || u.alloc_bytes < 0
+                        || bitAnd(u.alloc_bytes, COFF_SEH[#stack_slot_mask]) != 0
+                        || u.push_regs.len != u.push_offs.len
+                        || u.xmm_regs.len != u.xmm_stack_offs.len
+                        || u.xmm_regs.len != u.xmm_prolog_offs.len;
+                    if bad_u {
+                        ok' = false;
+                    } else {
+                        x_off = xd.len;
+                        seh = emit_win64_seh(
+                            u.fn_off,
+                            u.fn_len,
+                            x_off,
+                            u.prolog_bytes,
+                            u.alloc_bytes,
+                            u.push_regs,
+                            u.push_offs,
+                            u.alloc_off,
+                            u.xmm_regs,
+                            u.xmm_stack_offs,
+                            u.xmm_prolog_offs,
+                        );
+                        if !verify_seh_unwind(win_spec, seh, u.fn_len) {
+                            ok' = false;
+                        } else {
+                            p_base = pd.len;
+                            pd' = append_ints(pd, seh.pdata);
+                            xd' = append_ints(xd, seh.xdata);
+                            ro' = ro
+                                .push(p_base)
+                                .push(p_base + COFF_SEH[#pdata_end_off])
+                                .push(p_base + COFF_SEH[#pdata_xdata_off]);
+                            rs' = rs
+                                .push(COFF_SEH[#sec_sym_text])
+                                .push(COFF_SEH[#sec_sym_text])
+                                .push(COFF_SEH[#sec_sym_xdata]);
+                            cnt' = cnt + 1;
+                        };
+                    };
+                };
+            };
+            if !res.ok { #sehError } else {
+                CoffSehTables(
+                    pdata: res.pd,
+                    xdata: res.xd,
+                    pdata_reloc_offs: res.ro,
+                    pdata_reloc_syms: res.rs,
+                    entry_count: res.cnt,
+                )
+            }
+        },
+    }
+}
+
+/// Decodes prologues for all functions `(fn_offs[i], fn_lens[i])` in [code] and builds [CoffSehTables].
+///
+/// ## Params
+/// - [code]: `.text` machine-code bytes.
+/// - [fn_offs]: Starting byte offsets of defined functions in [code].
+/// - [fn_lens]: Unpadded byte lengths of defined functions in [code].
+///
+/// ## Returns
+/// Populated [CoffSehTables], or `#sehError` fail-closed on mismatched arrays or invalid unwind data.
+coff64_build_seh_from_code(code: [int], fn_offs: [int], fn_lens: [int]) -> CoffSehTables
+    | #sehError = if fn_offs.len != fn_lens.len { #sehError } else {
+    unwinds = loop i {
+        initial .out: [CoffFnUnwind] = [];
+        while i < fn_offs.len;
+        out' = out.push(coff64_analyze_fn_prologue(code, gi(fn_offs, i, 0), gi(fn_lens, i, 0)));
+    }.out;
+    coff64_build_seh_tables(unwinds)
+};

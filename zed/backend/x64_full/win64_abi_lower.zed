@@ -1,0 +1,495 @@
+//! Native Win64 (`x86_64-windows`) ABI lowering, frame/register planning, `S1Word` hidden `sret` call
+//! marshaling (all 31 exported `rt_shim.c` `S1Word` functions), and `___chkstk_ms` / `__chkstk` stack-probe
+//! emission for `zed/backend/x64_full/`. Pure module (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, align_pad, fill_ints, fits_i32, gi, si};
+import coff64.{COFF};
+import coff64_pdata.{CoffFnUnwind};
+import inst.{OP, REG, inst_mem, inst_ri, inst_rr, inst_zero, mk_inst};
+import ir.{IR, IrFunc, RegAllocPlan, TY, ir_is_call};
+import ir_validate.{ir_build_block_map, ir_validate};
+import lower.{RELOC, UnitImage};
+import lower_ops.{emit_const_f64, emit_const_gpr};
+import par_copy.{emit1, emit_par_copy_pair, load_gpr, load_xmm, store_gpr, store_xmm, vreg_loc_id};
+import regalloc.{regalloc_fn};
+import x64_abi_consts.{ABI};
+import x64_enc_consts.{WIDTH};
+
+/// Architectural Win64 calling-convention geometry, stack alignment, and `__chkstk` constants.
+WIN64_LOWER = {
+    #shadow_bytes -> 32,
+    #reg_arg_slots -> 4,
+    #slot_bytes -> 8,
+    #align_bytes -> 16,
+    #xmm_first_callee -> 6,
+    #in_stack_arg_rbp -> 48,
+    #chkstk_threshold -> 4096,
+    #none -> -1,
+};
+
+/// Win64 shared positional arg registers (`rcx`/`xmm0`..`r9`/`xmm3`) and non-volatile GPRs / `xmm6..15`.
+WIN64_GPR_ARG_REGS = [REG[#rcx], REG[#rdx], REG[#r8], REG[#r9]];
+
+WIN64_XMM_ARG_REGS = [0, 1, 2, 3];
+
+WIN64_CALLEE_SAVED_GPRS = [REG[#rbx], REG[#rdi], REG[#rsi], REG[#r12], REG[#r13], REG[#r14], REG[#r15]];
+
+WIN64_CALLEE_SAVED_XMMS = [6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+/// All 31 exported `S1Word` (16-byte struct) functions in `rt_shim.c` requiring hidden `sret` in `rcx`.
+WIN64_S1WORD_RT_SYMS = [
+    "s1_box_get_rc_word",
+    "s1_str_byte_at",
+    "s1_str_char_at",
+    "s1_str_from_bytes",
+    "s1_arr_get_checked",
+    "s1_arr_set_checked_rc",
+    "s1_arr_set_checked",
+    "s1_arr_pop_checked",
+    "s1_map_get",
+    "s1_map_index_get",
+    "s1_fs_read_file",
+    "s1_fs_file_exists",
+    "s1_arr_only",
+    "s1_arr_find",
+    "s1_arr_find_last",
+    "s1_arr_find_key",
+    "s1_arr_find_entry",
+    "s1_char32_checked",
+    "s1_arr_reduce",
+    "s1_str_to_int",
+    "s1_str_to_f64",
+    "s1_arr_find_map",
+    "s1_arr_only_pred",
+    "s1_coll_reduce",
+    "s1_wave_advance_checked",
+    "s1_wave_validate_graph_checked",
+    "s1_nested_fix_checked",
+    "s1_any_index",
+    "s1_any_field",
+    "s1_unbox_any_tagged",
+    "s1_rat_div_checked",
+];
+
+/// Returns `true` iff C runtime symbol [name] returns a 16-byte `S1Word` struct (Win64 hidden `rcx` `sret`).
+win64_sym_uses_sret(name: Utf8String) -> bool = WIN64_S1WORD_RT_SYMS.any(s -> s == name);
+
+/// Maps Win64 positional slot `0..=3` to GPR (`rcx..r9`) or XMM (`xmm0..xmm3`), else `-1`.
+win64_gpr_arg_reg(slot: int) -> int = WIN64_GPR_ARG_REGS[slot] else #outOfBounds -> @sentinel -1;
+
+win64_xmm_arg_reg(slot: int) -> int = WIN64_XMM_ARG_REGS[slot] else #outOfBounds -> @sentinel -1;
+
+/// Computed Win64 stack-frame, callee-save, shadow-space, `sret`, and `__chkstk` layout plan.
+struct Win64FramePlan {
+    callee_gprs: [int],
+    callee_xmms: [int],
+    spill_slots: int,
+    has_calls: bool,
+    shadow_bytes: int,
+    out_stack_slots: int,
+    uses_sret_call: bool,
+    sret_rsp_off: int,
+    xmm_rsp_base: int,
+    sub_rsp: int,
+    needs_chkstk: bool,
+    use_mingw_chkstk: bool,
+}
+
+/// Computes a 16-byte-aligned Win64 [Win64FramePlan] with disjoint shadow, arg, `sret`, XMM, and spill areas.
+win64_plan_frame(
+    cg: [int],
+    cx: [int],
+    spills: int,
+    calls: bool,
+    out_stk: int,
+    sret: bool,
+    extra: int,
+    mingw: bool,
+) -> Win64FramePlan {
+    (al, sb) = (WIN64_LOWER[#align_bytes], WIN64_LOWER[#slot_bytes]);
+    eff = calls || sret || out_stk > 0;
+    sh = if eff then WIN64_LOWER[#shadow_bytes] else 0;
+    out_a = sh + out_stk * sb;
+    sret_o = if sret then out_a + align_pad(out_a, al) else WIN64_LOWER[#none];
+    after_s = if sret then sret_o + al else out_a;
+    xmm_b = after_s + align_pad(after_s, al);
+    min_sub = xmm_b + cx.len * al + spills * sb + (if extra > 0 then extra else 0);
+    push_b = cg.len * sb;
+    sub = push_b + min_sub + align_pad(push_b + min_sub, al) - push_b;
+    Win64FramePlan(
+        callee_gprs: cg,
+        callee_xmms: cx,
+        spill_slots: spills,
+        has_calls: eff,
+        shadow_bytes: sh,
+        out_stack_slots: out_stk,
+        uses_sret_call: sret,
+        sret_rsp_off: sret_o,
+        xmm_rsp_base: xmm_b,
+        sub_rsp: sub,
+        needs_chkstk: sub >= WIN64_LOWER[#chkstk_threshold],
+        use_mingw_chkstk: mingw,
+    )
+}
+
+/// Returns `true` iff direct call [op]/[sym_id] targets one of the 31 exported `S1Word` C runtime functions.
+win64_call_sym_uses_sret(op: int, sym_id: int, fn_cnt: int, exts: [Utf8String]) -> bool {
+    eidx = sym_id - fn_cnt;
+    op == IR[#call_word] && eidx >= 0 && eidx < exts.len && win64_sym_uses_sret(exts[eidx])
+}
+
+/// Runs linear-scan allocation and adapts the plan to Win64 callee saves (`rbx, rdi, rsi, r12..r15`,
+/// `xmm6..xmm15`), 32-byte shadow space, shared-slot stack args, and `S1Word` `sret` buffers.
+win64_regalloc_plan(fn: IrFunc, vblk: [int], fn_cnt: int, exts: [Utf8String], extra: int, mingw: bool) -> (
+    RegAllocPlan,
+    Win64FramePlan,
+) {
+    ra0 = regalloc_fn(fn, vblk, ABI[#ra_max_callee_gprs], ABI[#ra_max_caller_gprs], ABI[#ra_max_xmms]);
+    sc = loop i {
+        initial .gm = fill_ints(ABI[#reg_count], 0);
+        initial .xm = fill_ints(ABI[#reg_count], 0);
+        initial .hc = false;
+        initial .ms = 0;
+        initial .hs = false;
+        while i < fn.ops.len;
+        r = gi(ra0.vreg_reg, i, WIN64_LOWER[#none]);
+        if r >= 0 && r < ABI[#reg_count] {
+            is_f = gi(fn.types, i, 0) == TY[#f64];
+            (gm', xm') = (if !is_f then si(gm, r, 1) else gm, if is_f then si(xm, r, 1) else xm);
+        };
+        op = gi(fn.ops, i, 0);
+        if ir_is_call(op) || op == IR[#tail_call] || op == IR[#tail_call_indirect] {
+            sret = win64_call_sym_uses_sret(op, gi(fn.a0, i, 0), fn_cnt, exts);
+            slots = gi(fn.a2, i, 0) + (if sret then 1 else 0);
+            stk = if slots > WIN64_LOWER[#reg_arg_slots] then slots - WIN64_LOWER[#reg_arg_slots] else 0;
+            (hc', hs', ms') = (true, hs || sret, if stk > ms then stk else ms);
+        };
+    };
+    cg = WIN64_CALLEE_SAVED_GPRS.filter(r -> gi(sc.gm, r, 0) != 0);
+    cx = WIN64_CALLEE_SAVED_XMMS.filter(r -> gi(sc.xm, r, 0) != 0);
+    fp = win64_plan_frame(cg, cx, ra0.spill_slots, sc.hc, sc.ms, sc.hs, extra, mingw);
+    ra_w = ra0 with {
+        callee_regs = fp.callee_gprs,
+        callee_count = fp.callee_gprs.len,
+        max_out_stack = fp.out_stack_slots,
+        sub_rsp = fp.sub_rsp,
+    };
+    (ra_w, fp)
+}
+
+/// Emits Win64 stack allocation (`sub rsp, N` for `< 4096`, or
+/// `mov eax, N; call ___chkstk_ms/__chkstk; sub rsp, rax` when `>= 4096`), returning
+/// `(buf, chkstk_reloc_off)`.
+win64_emit_stack_alloc(buf: [int], fp: Win64FramePlan) -> ([int], int) {
+    none = WIN64_LOWER[#none];
+    if fp.sub_rsp <= 0 { (buf, none) } else if !fp.needs_chkstk {
+        (emit1(buf, inst_ri(OP[#sub_ri], REG[#rsp], fp.sub_rsp)), none)
+    } else {
+        b1 = emit1(
+            emit1(buf, inst_ri(OP[#mov_eax_imm32], REG[#rax], fp.sub_rsp)),
+            mk_inst(OP[#call_rel32], 0, 0, 0, 0, 0, 0, 0),
+        );
+        (emit1(b1, inst_rr(OP[#sub_rr], REG[#rsp], REG[#rax])), b1.len - WIDTH[#imm32_bytes])
+    }
+}
+
+/// Marshals incoming Win64 `IR_PARAM` values in block 0 across 4 shared slots + `[rbp + 48]..`.
+local emit_in_params(buf: [int], fn: IrFunc, ra: RegAllocPlan) -> [int] {
+    (b0_len, none) = (gi(fn.block_len, 0, 0), WIN64_LOWER[#none]);
+    pm = loop k {
+        initial .gd: [int] = [];
+        initial .gs: [int] = [];
+        initial .xd: [int] = [];
+        initial .xs: [int] = [];
+        initial .sv: [int] = [];
+        initial .sd: [int] = [];
+        initial slot = 0;
+        while k < b0_len;
+        if gi(fn.ops, k, none) == IR[#param] {
+            has = gi(ra.vreg_reg, k, none) >= 0 || gi(ra.vreg_spill, k, none) >= 0;
+            if has && slot < WIN64_LOWER[#reg_arg_slots] {
+                if gi(fn.types, k, 0) == TY[#f64] {
+                    (xd', xs') = (xd.push(vreg_loc_id(ra, k)), xs.push(win64_xmm_arg_reg(slot)));
+                } else {
+                    (gd', gs') = (gd.push(vreg_loc_id(ra, k)), gs.push(win64_gpr_arg_reg(slot)));
+                };
+            } else if has {
+                d = WIN64_LOWER[#in_stack_arg_rbp]
+                    + (slot - WIN64_LOWER[#reg_arg_slots]) * WIN64_LOWER[#slot_bytes];
+                (sv', sd') = (sv.push(k), sd.push(d));
+            };
+            slot' = slot + 1;
+        };
+    };
+    b1 = emit_par_copy_pair(buf, ra, pm.gd, pm.gs, pm.xd, pm.xs);
+    loop j {
+        initial .b = b1;
+        while j < pm.sv.len;
+        (vid, disp) = (gi(pm.sv, j, 0), gi(pm.sd, j, WIN64_LOWER[#in_stack_arg_rbp]));
+        (r, is_f) = (gi(ra.vreg_reg, vid, none), gi(fn.types, vid, 0) == TY[#f64]);
+        (op_ld, tmp) = if is_f then (OP[#movsd_load], ABI[#xmm_scratch0]) else (OP[#load_mem], REG[#r11]);
+        b2 = emit1(b, inst_mem(op_ld, if r >= 0 then r else tmp, REG[#rbp], disp));
+        b' = if r >= 0 then b2 else if is_f then store_xmm(b2, ra, vid, tmp) else store_gpr(b2, ra, vid, tmp);
+    }.b
+}
+
+/// Emits a canonical Win64 prologue (`push rbp; mov rbp, rsp`, callee GPR pushes, stack alloc / `__chkstk`,
+/// 128-bit `xmm6..xmm15` `movaps` saves, incoming shared-slot params) plus exact [CoffFnUnwind].
+win64_emit_prologue(fn: IrFunc, ra: RegAllocPlan, fp: Win64FramePlan) -> ([int], int, CoffFnUnwind) {
+    b0 = emit1([], mk_inst(OP[#push_r], 0, REG[#rbp], 0, 0, 0, 0, 0));
+    gp = loop k {
+        initial .b = emit1(b0, inst_rr(OP[#mov_rr], REG[#rbp], REG[#rsp]));
+        initial .pr = [REG[#rbp]];
+        initial .po = [b0.len];
+        while k < fp.callee_gprs.len;
+        r = gi(fp.callee_gprs, k, REG[#rbx]);
+        b2 = emit1(b, mk_inst(OP[#push_r], 0, r, 0, 0, 0, 0, 0));
+        (b', pr', po') = (b2, pr.push(r), po.push(b2.len));
+    };
+    (b_al, chk_rel) = win64_emit_stack_alloc(gp.b, fp);
+    xm = loop k {
+        initial .b = b_al;
+        initial .xr: [int] = [];
+        initial .xs: [int] = [];
+        initial .xp: [int] = [];
+        while k < fp.callee_xmms.len;
+        (r, disp) = (
+            gi(fp.callee_xmms, k, WIN64_LOWER[#xmm_first_callee]),
+            fp.xmm_rsp_base + k * WIN64_LOWER[#align_bytes],
+        );
+        b2 = emit1(b, inst_mem(EXT_OP[#movaps_store], REG[#rsp], r, disp));
+        (b', xr', xs', xp') = (b2, xr.push(r), xs.push(disp), xp.push(b2.len));
+    };
+    code = emit_in_params(xm.b, fn, ra);
+    unw = CoffFnUnwind(
+        fn_off: 0,
+        fn_len: code.len,
+        prolog_bytes: xm.b.len,
+        alloc_bytes: fp.sub_rsp,
+        alloc_off: if fp.sub_rsp > 0 then b_al.len else 0,
+        push_regs: gp.pr,
+        push_offs: gp.po,
+        xmm_regs: xm.xr,
+        xmm_stack_offs: xm.xs,
+        xmm_prolog_offs: xm.xp,
+    );
+    (code, chk_rel, unw)
+}
+
+/// Emits a canonical Win64 epilogue restoring `xmm6..xmm15`, releasing stack space, popping callee-saved GPRs
+/// (`rbx, rdi, rsi, r12..r15`) + `rbp`, and executing `ret`.
+win64_emit_epilogue(buf: [int], fp: Win64FramePlan) -> [int] {
+    b0 = loop k {
+        initial .b = buf;
+        while k < fp.callee_xmms.len;
+        r = gi(fp.callee_xmms, k, WIN64_LOWER[#xmm_first_callee]);
+        b' = emit1(
+            b,
+            inst_mem(EXT_OP[#movaps_load], r, REG[#rsp], fp.xmm_rsp_base + k * WIN64_LOWER[#align_bytes]),
+        );
+    }.b;
+    b1 = if fp.sub_rsp > 0 then emit1(b0, inst_ri(OP[#add_ri], REG[#rsp], fp.sub_rsp)) else b0;
+    b2 = loop k {
+        initial .b = b1;
+        while k < fp.callee_gprs.len;
+        r = gi(fp.callee_gprs, fp.callee_gprs.len - 1 - k, REG[#rbx]);
+        b' = emit1(b, mk_inst(OP[#pop_r], r, 0, 0, 0, 0, 0, 0));
+    }.b;
+    emit1(emit1(b2, mk_inst(OP[#pop_r], REG[#rbp], 0, 0, 0, 0, 0, 0)), inst_zero(OP[#ret]))
+}
+
+local store_out_stk(buf: [int], ra: RegAllocPlan, av: int, is_f: bool, off: int) -> [int] {
+    r = gi(ra.vreg_reg, av, WIN64_LOWER[#none]);
+    (op_st, tmp) = if is_f then (OP[#movsd_store], ABI[#xmm_scratch0]) else (OP[#store_mem], REG[#r11]);
+    b0 = if r >= 0 then buf else if is_f then load_xmm(buf, ra, av, tmp) else load_gpr(buf, ra, av, tmp);
+    emit1(b0, inst_mem(op_st, REG[#rsp], if r >= 0 then r else tmp, off))
+}
+
+/// Marshals Win64 call args across 4 shared slots + `[rsp + 32]..`, passes hidden `sret` in `rcx` when
+/// [is_sret] is `true` (shifting explicit args right by 1), emits `call` (indirect iff `fn_ptr_v >= 0`), and
+/// reloads `{rax, rdx}` when [is_sret] is `true`.
+win64_emit_call(
+    buf: [int],
+    fn: IrFunc,
+    ra: RegAllocPlan,
+    fp: Win64FramePlan,
+    a0: int,
+    n: int,
+    sret: bool,
+    fpv: int,
+) -> ([int], int) {
+    (bias, is_ind) = (if sret then 1 else 0, fpv >= 0);
+    m = loop k {
+        initial .b = buf;
+        initial .gd: [int] = [];
+        initial .gs: [int] = [];
+        initial .xd: [int] = [];
+        initial .xs: [int] = [];
+        while k < n;
+        (av, ws) = (gi(fn.call_args, a0 + k, 0), k + bias);
+        is_f = gi(fn.types, av, 0) == TY[#f64];
+        if ws < WIN64_LOWER[#reg_arg_slots] {
+            if is_f {
+                (xd', xs') = (xd.push(win64_xmm_arg_reg(ws)), xs.push(vreg_loc_id(ra, av)));
+            } else {
+                (gd', gs') = (gd.push(win64_gpr_arg_reg(ws)), gs.push(vreg_loc_id(ra, av)));
+            };
+        } else {
+            off = WIN64_LOWER[#shadow_bytes] + (ws - WIN64_LOWER[#reg_arg_slots]) * WIN64_LOWER[#slot_bytes];
+            b' = store_out_stk(b, ra, av, is_f, off);
+        };
+    };
+    (gd2, gs2) = if is_ind then (m.gd.push(REG[#r11]), m.gs.push(vreg_loc_id(ra, fpv))) else (m.gd, m.gs);
+    b_p = emit_par_copy_pair(m.b, ra, gd2, gs2, m.xd, m.xs);
+    b_s = if sret then emit1(b_p, inst_mem(OP[#lea_mem], REG[#rcx], REG[#rsp], fp.sret_rsp_off)) else b_p;
+    (b_c, roff) = if is_ind {
+        (emit1(b_s, mk_inst(OP[#call_reg], 0, REG[#r11], 0, 0, 0, 0, 0)), WIN64_LOWER[#none])
+    } else {
+        bc = emit1(b_s, mk_inst(OP[#call_rel32], 0, 0, 0, 0, 0, 0, 0));
+        (bc, bc.len - WIDTH[#imm32_bytes])
+    };
+    b_out = if sret {
+        b_lo = emit1(b_c, inst_mem(OP[#load_mem], REG[#rax], REG[#rsp], fp.sret_rsp_off));
+        emit1(b_lo, inst_mem(OP[#load_mem], REG[#rdx], REG[#rsp], fp.sret_rsp_off + WIN64_LOWER[#slot_bytes]))
+    } else { b_c };
+    (b_out, roff)
+}
+
+local struct W64Ctx { fn: IrFunc, ra: RegAllocPlan, fp: Win64FramePlan, fn_cnt: int, exts: [Utf8String] }
+
+local struct W64St { buf: [int], ro: [int], rk: [int], rs: [int], ra: [int] }
+
+local push_rel(st: W64St, b: [int], off: int, k: int, sym: int, add: int) -> W64St = W64St(
+    buf: b,
+    ro: st.ro.push(off),
+    rk: st.rk.push(k),
+    rs: st.rs.push(sym),
+    ra: st.ra.push(add),
+);
+
+local emit_w64_addr(st: W64St, ra: RegAllocPlan, i: int, op: int, im: int) -> W64St {
+    is_abs = op == IR[#sym_addr_abs64];
+    b1 = emit1(
+        st.buf,
+        if is_abs then inst_ri(OP[#movabs], REG[#rax], 0) else inst_mem(OP[#lea_rip], REG[#rax], 0, 0),
+    );
+    roff = b1.len - (if is_abs then WIDTH[#imm64_bytes] else WIDTH[#imm32_bytes]);
+    (rk, rs) = (
+        if is_abs then RELOC[#abs64] else RELOC[#pc32],
+        if op == IR[#rodata_addr] then RELOC[#sym_rodata] else im,
+    );
+    add = if is_abs then 0 else (if op == IR[#rodata_addr] then im else 0) + ABI[#reloc_pc32_addend];
+    push_rel(st, store_gpr(b1, ra, i, REG[#rax]), roff, rk, rs, add)
+}
+
+/// Lowers one straight-line instruction [i] of a Win64 function into [st].
+local lower_w64_inst(cx: W64Ctx, st: W64St, i: int) -> W64St {
+    (fn, ra, fp) = (cx.fn, cx.ra, cx.fp);
+    (op, u0, u1, u2, im) = (
+        gi(fn.ops, i, 0),
+        gi(fn.a0, i, 0),
+        gi(fn.a1, i, 0),
+        gi(fn.a2, i, 0),
+        gi(fn.imm, i, 0),
+    );
+    if op == IR[#param] { st } else if op == IR[#const_i64] {
+        st with { buf = store_gpr(emit_const_gpr(st.buf, REG[#rax], im), ra, i, REG[#rax]) }
+    } else if op == IR[#const_f64] { st with { buf = emit_const_f64(st.buf, ra, i, im) } } else if op
+        == IR[#add]
+        || op == IR[#sub]
+        || op == IR[#mul] {
+        mop = if op == IR[#add] then OP[#add_rr] else if op == IR[#sub] then OP[#sub_rr] else OP[#imul_rr];
+        b1 = emit1(
+            load_gpr(load_gpr(st.buf, ra, u0, REG[#rax]), ra, u1, REG[#r11]),
+            inst_rr(mop, REG[#rax], REG[#r11]),
+        );
+        st with { buf = store_gpr(b1, ra, i, REG[#rax]) }
+    } else if op == IR[#fadd] || op == IR[#fsub] || op == IR[#fmul] {
+        mop = if op == IR[#fadd] then OP[#addsd] else if op == IR[#fsub] then OP[#subsd] else OP[#mulsd];
+        b1 = emit1(
+            load_xmm(load_xmm(st.buf, ra, u0, ABI[#xmm_scratch0]), ra, u1, ABI[#xmm_scratch1]),
+            inst_rr(mop, ABI[#xmm_scratch0], ABI[#xmm_scratch1]),
+        );
+        st with { buf = store_xmm(b1, ra, i, ABI[#xmm_scratch0]) }
+    } else if op == IR[#load_i64] {
+        b1 = emit1(load_gpr(st.buf, ra, u0, REG[#r10]), inst_mem(OP[#load_mem], REG[#rax], REG[#r10], im));
+        st with { buf = store_gpr(b1, ra, i, REG[#rax]) }
+    } else if op == IR[#rodata_addr] || op == IR[#sym_addr_abs64] || op == IR[#sym_addr_pc32] {
+        emit_w64_addr(st, ra, i, op, im)
+    } else if ir_is_call(op) {
+        is_ind = op == IR[#call_indirect];
+        sret = !is_ind && win64_call_sym_uses_sret(op, u0, cx.fn_cnt, cx.exts);
+        (b1, coff) = win64_emit_call(
+            st.buf,
+            fn,
+            ra,
+            fp,
+            u1,
+            u2,
+            sret,
+            if is_ind then u0 else WIN64_LOWER[#none],
+        );
+        b2 = if gi(fn.types, i, 0) == TY[#f64] { store_xmm(b1, ra, i, 0) } else {
+            store_gpr(b1, ra, i, REG[#rax])
+        };
+        if coff >= 0 { push_rel(st, b2, coff, RELOC[#plt32], u0, ABI[#reloc_pc32_addend]) } else {
+            st with { buf = b2 }
+        }
+    } else if op == IR[#word_hi] { st with { buf = store_gpr(st.buf, ra, i, REG[#rdx]) } } else if op
+        == IR[#ret] {
+        b1 = if gi(fn.types, u0, 0) == TY[#f64] { load_xmm(st.buf, ra, u0, 0) } else {
+            load_gpr(st.buf, ra, u0, REG[#rax])
+        };
+        st with { buf = win64_emit_epilogue(b1, fp) }
+    } else if op == IR[#ret_word] {
+        st with {
+            buf = win64_emit_epilogue(load_gpr(load_gpr(st.buf, ra, u0, REG[#rax]), ra, u1, REG[#rdx]), fp),
+        }
+    } else { st }
+}
+
+/// Compiles a validated single-block Win64 `IrFunc` into a relocatable `(UnitImage, CoffFnUnwind)` pair.
+win64_compile_fn(fn: IrFunc, fn_cnt: int, exts: [Utf8String], extra: int, mingw: bool) -> (
+    UnitImage,
+    CoffFnUnwind,
+)
+    | #invalidIr = match ir_validate(fn) {
+    (#invalidIr | #cryptoViolation) -> #invalidIr,
+    _ -> if fn.num_blocks != 1 { #invalidIr } else {
+        match ir_build_block_map(fn) {
+            #invalidIr -> #invalidIr,
+            vblk -> {
+                (ra, fp) = win64_regalloc_plan(fn, vblk, fn_cnt, exts, extra, mingw);
+                if !fits_i32(fp.sub_rsp) { #invalidIr } else {
+                    (pbuf, chk, unw0) = win64_emit_prologue(fn, ra, fp);
+                    cs = if mingw then COFF[#sym_chkstk_ms] else COFF[#sym_chkstk];
+                    st_e = W64St(buf: pbuf, ro: [], rk: [], rs: [], ra: []);
+                    st0 = if chk >= 0 then push_rel(st_e, pbuf, chk, RELOC[#plt32], cs, -4) else st_e;
+                    cx = W64Ctx(fn:, ra:, fp:, fn_cnt:, exts:);
+                    fin = loop i {
+                        initial .s = st0;
+                        while i < fn.ops.len;
+                        s' = lower_w64_inst(cx, s, i);
+                    }.s;
+                    (
+                        UnitImage(
+                            code: fin.buf,
+                            reloc_offs: fin.ro,
+                            reloc_kinds: fin.rk,
+                            reloc_syms: fin.rs,
+                            reloc_addends: fin.ra,
+                            callee_count: ra.callee_count,
+                            spill_slots: ra.spill_slots,
+                            sub_rsp: fp.sub_rsp,
+                            cryptosafe: fn.cryptosafe,
+                            host_features: fn.host_features,
+                        ),
+                        unw0 with { fn_len = fin.buf.len },
+                    )
+                }
+            },
+        }
+    },
+};

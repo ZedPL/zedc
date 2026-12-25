@@ -1,0 +1,488 @@
+//! Pure-Zed PE/COFF64 (`IMAGE_FILE_MACHINE_AMD64 = 0x8664`) relocatable `.obj` emitter for
+//! `zed/backend/x64_full/`.
+//!
+//! Emits `.text` (`0x60500020`), `.rdata` (`0x40500040`), `.pdata` (`0x40300040`), and `.xdata`
+//! (`0x40300040`), with COFF 18-byte symbol records (section + aux defs, local `.rdata` symbols, external
+//! functions & undefined externals), 4-byte-prefixed string table for names `> 8` bytes, and exact COFF64
+//! relocations (`IMAGE_REL_AMD64_ADDR64 = 1`, `ADDR32NB = 3`, `REL32 = 4`). Pure module (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{
+    align_pad,
+    append_ints,
+    fits_i32,
+    gi,
+    patch_i32,
+    patch_i64,
+    push_u16,
+    push_u32,
+    push_zeros,
+    read_i32_le,
+    read_i64_le,
+};
+import coff64_pdata.{CoffFnUnwind, CoffSehTables, coff64_build_seh_from_code, coff64_build_seh_tables};
+import elf64.{Elf64Input};
+import lower.{RELOC};
+import lower_bigint.{BI_RELOC, reloc_helper_sym_name};
+import x64_enc_consts.{WIDTH};
+
+/// PE/COFF64 header, section flag, symbol class/type, and `IMAGE_REL_AMD64_*` constants.
+COFF = {
+    #machine_amd64 -> 0x8664,
+    #num_sections -> 4,
+    #hdr_size -> 20,
+    #shdr_size -> 40,
+    #sym_size -> 18,
+    #reloc_size -> 10,
+    #name_inline_max -> 8,
+    #strtab_hdr_size -> 4,
+    #text_align -> 16,
+    #pdata_align -> 4,
+    #sec_undef -> 0,
+    #sec_text -> 1,
+    #sec_rdata -> 2,
+    #sec_pdata -> 3,
+    #sec_xdata -> 4,
+    #sym_text_sec -> 0,
+    #sym_rdata_sec -> 2,
+    #sym_pdata_sec -> 4,
+    #sym_xdata_sec -> 6,
+    #fixed_sec_syms -> 8,
+    #sym_type_null -> 0,
+    #sym_type_func -> 0x20,
+    #sym_class_external -> 2,
+    #sym_class_static -> 3,
+    #scn_text -> 0x60500020,
+    #scn_rdata -> 0x40500040,
+    #scn_pdata -> 0x40300040,
+    #scn_xdata -> 0x40300040,
+    #scn_lnk_nreloc_ovfl -> 0x01000000,
+    #reloc_max_u16 -> 0xFFFF,
+    #rel_addr64 -> 1,
+    #rel_addr32nb -> 3,
+    #rel_rel32 -> 4,
+    #elf_rel32_bias -> 4,
+    #sym_chkstk_ms -> -16,
+    #sym_chkstk -> -17,
+};
+
+local COFF_U8_MAX = 255;
+
+local COFF_MISS = -1;
+
+/// Appends [name] as an 8-byte NUL-padded inline COFF name (caller ensures `name.byte_len <= 8`).
+local push_name_8(buf: [int], name: Utf8String) -> [int] {
+    n = name.byte_len;
+    lim = if n < COFF[#name_inline_max] then n else COFF[#name_inline_max];
+    b1 = loop i {
+        initial .out = buf;
+        while i < lim;
+        out*.push(name.byte_at(i));
+    }.out;
+    push_zeros(b1, COFF[#name_inline_max] - lim)
+}
+
+/// Appends an 18-byte `IMAGE_SYMBOL` record, interning names `> 8` bytes into [strtab].
+local emit_coff_sym(
+    buf: [int],
+    strtab: [int],
+    name: Utf8String,
+    val: int,
+    sec: int,
+    sym_ty: int,
+    cls: int,
+    naux: int,
+) -> ([int], [int]) {
+    (b_nm, st_out) = if name.byte_len <= COFF[#name_inline_max] { (push_name_8(buf, name), strtab) } else {
+        off = strtab.len;
+        st1 = loop i {
+            initial .s = strtab;
+            while i < name.byte_len;
+            s*.push(name.byte_at(i));
+        }.s.push(0);
+        (push_u32(push_u32(buf, 0), off), st1)
+    };
+    b1 = push_u16(push_u16(push_u32(b_nm, val), sec), sym_ty).push(cls).push(naux);
+    (b1, st_out)
+}
+
+/// Appends an 18-byte COFF `AuxSectionDef` record immediately following a section symbol.
+local emit_coff_sec_aux(buf: [int], raw_len: int, rel_cnt: int, sec_num: int) -> [int] {
+    rc16 = if rel_cnt >= COFF[#reloc_max_u16] then COFF[#reloc_max_u16] else rel_cnt;
+    b0 = push_u16(push_u16(push_u32(buf, raw_len), rc16), 0);
+    push_zeros(push_u16(push_u32(b0, 0), sec_num).push(0), 3)
+}
+
+/// Appends a 40-byte `IMAGE_SECTION_HEADER` with automatic `IMAGE_SCN_LNK_NRELOC_OVFL` handling.
+local emit_coff_shdr(
+    buf: [int],
+    name: Utf8String,
+    raw_sz: int,
+    raw_off: int,
+    rel_off: int,
+    rel_cnt: int,
+    flags: int,
+) -> [int] {
+    ovfl = rel_cnt >= COFF[#reloc_max_u16];
+    eff_flags = if ovfl then bitOr(flags, COFF[#scn_lnk_nreloc_ovfl]) else flags;
+    eff_rc = if ovfl then COFF[#reloc_max_u16] else rel_cnt;
+    eff_raw = if raw_sz > 0 then raw_off else 0;
+    eff_rel = if rel_cnt > 0 then rel_off else 0;
+    b0 = push_u32(push_u32(push_u32(push_u32(push_name_8(buf, name), 0), 0), raw_sz), eff_raw);
+    push_u32(push_u16(push_u16(push_u32(push_u32(b0, eff_rel), 0), eff_rc), 0), eff_flags)
+}
+
+/// Appends one 10-byte `IMAGE_RELOCATION` entry (`VirtualAddress`, `SymbolTableIndex`, `Type`).
+local emit_coff_reloc(buf: [int], vaddr: int, sym_idx: int, rtype: int) -> [int] = push_u16(
+    push_u32(push_u32(buf, vaddr), sym_idx),
+    rtype,
+);
+
+/// Returns total encoded byte count of [rel_cnt] COFF relocations (including overflow sentinel if needed).
+local reloc_table_bytes(rel_cnt: int) -> int = if rel_cnt <= 0 { 0 } else if rel_cnt >= COFF[#reloc_max_u16] {
+    (rel_cnt + 1) * COFF[#reloc_size]
+} else { rel_cnt * COFF[#reloc_size] };
+
+/// Validates every byte in [xs] lies in `0..=255`.
+local bytes_u8_valid(xs: [int]) -> bool = loop i {
+    initial .ok = true;
+    while i < xs.len && ok;
+    b = gi(xs, i, COFF_MISS);
+    if b < 0 || b > COFF_U8_MAX {
+        ok' = false;
+    };
+}.ok;
+
+/// Validates all `Elf64Input` slice lengths, byte ranges, symbol ranges, and relocation kinds fail-closed.
+local validate_coff_input(inp: Elf64Input) -> bool {
+    fn_cnt = inp.fn_offs.len;
+    ro_cnt = inp.ro_sym_names.len;
+    rc_cnt = inp.reloc_offs.len;
+    tot_g = fn_cnt + inp.ext_names.len;
+    lens_ok = fn_cnt == inp.fn_lens.len
+        && fn_cnt == inp.fn_names.len
+        && ro_cnt == inp.ro_sym_offs.len
+        && ro_cnt == inp.ro_sym_lens.len
+        && rc_cnt == inp.reloc_kinds.len
+        && rc_cnt == inp.reloc_syms.len
+        && rc_cnt == inp.reloc_addends.len;
+    if !lens_ok || !bytes_u8_valid(inp.code) || !bytes_u8_valid(inp.rodata) { false } else {
+        f_ok = loop i {
+            initial .ok = true;
+            while i < fn_cnt && ok;
+            (o, l) = (gi(inp.fn_offs, i, COFF_MISS), gi(inp.fn_lens, i, COFF_MISS));
+            if o < 0 || l < 0 || o + l > inp.code.len {
+                ok' = false;
+            };
+        }.ok;
+        r_ok = loop i {
+            initial .ok = f_ok;
+            while i < ro_cnt && ok;
+            (o, l) = (gi(inp.ro_sym_offs, i, COFF_MISS), gi(inp.ro_sym_lens, i, COFF_MISS));
+            if o < 0 || l < 0 || o + l > inp.rodata.len {
+                ok' = false;
+            };
+        }.ok;
+        loop i {
+            initial .ok = r_ok;
+            while i < rc_cnt && ok;
+            ro = gi(inp.reloc_offs, i, COFF_MISS);
+            rk = gi(inp.reloc_kinds, i, COFF_MISS);
+            rs = gi(inp.reloc_syms, i, COFF[#sym_chkstk] + COFF_MISS);
+            w = if rk == RELOC[#abs64] then WIDTH[#imm64_bytes] else if rk == RELOC[#pc32]
+                || rk == RELOC[#plt32] then WIDTH[#imm32_bytes] else 0;
+            sym_ok = rs == RELOC[#sym_rodata]
+                || rs <= RELOC[#sym_fma_f64] && rs >= COFF[#sym_chkstk]
+                || rs >= 0 && rs < tot_g;
+            if w == 0 || ro < 0 || ro + w > inp.code.len || !sym_ok {
+                ok' = false;
+            };
+        }.ok
+    }
+}
+
+/// Finds index of [name] in [exts], or `-1` if absent.
+local find_ext(exts: [Utf8String], name: Utf8String) -> int = loop i {
+    initial .found = COFF_MISS;
+    while i < exts.len && found < 0;
+    if exts[i] == name {
+        found' = i;
+    };
+}.found;
+
+/// Resolves negative runtime helper sentinel [sid] (`-2..=-17`) to its Windows COFF symbol name.
+local coff_helper_sym_name(sid: int) -> Utf8String = if sid == RELOC[#sym_fma_f64] {
+    "zed_rt_fma_f64"
+} else if sid == COFF[#sym_chkstk_ms] { "___chkstk_ms" } else if sid == COFF[#sym_chkstk] {
+    "__chkstk"
+} else { reloc_helper_sym_name(sid) };
+
+/// Rewrites one negative sentinel relocation ID [sid] in [inp] to an explicit external symbol [name].
+local materialize_one_coff_helper(inp: Elf64Input, sid: int, name: Utf8String) -> Elf64Input {
+    if !inp.reloc_syms.any(rs -> rs == sid) { inp } else {
+        ex = find_ext(inp.ext_names, name);
+        exts = if ex >= 0 then inp.ext_names else inp.ext_names.push(name);
+        sym_idx = inp.fn_offs.len + (if ex >= 0 then ex else inp.ext_names.len);
+        rs2 = loop i {
+            initial .out: [int] = [];
+            while i < inp.reloc_syms.len;
+            rs = gi(inp.reloc_syms, i, 0);
+            out*.push(if rs == sid then sym_idx else rs);
+        }.out;
+        Elf64Input(
+            code: inp.code,
+            rodata: inp.rodata,
+            fn_offs: inp.fn_offs,
+            fn_lens: inp.fn_lens,
+            fn_names: inp.fn_names,
+            ext_names: exts,
+            ro_sym_names: inp.ro_sym_names,
+            ro_sym_offs: inp.ro_sym_offs,
+            ro_sym_lens: inp.ro_sym_lens,
+            reloc_offs: inp.reloc_offs,
+            reloc_kinds: inp.reloc_kinds,
+            reloc_syms: rs2,
+            reloc_addends: inp.reloc_addends,
+        )
+    }
+}
+
+/// Rewrites all negative sentinel relocations (`-2..=-17`, including `___chkstk_ms` / `__chkstk`).
+local materialize_coff_helpers(inp: Elf64Input) -> Elf64Input = loop k {
+    initial .cur = inp;
+    while RELOC[#sym_fma_f64] - k >= COFF[#sym_chkstk];
+    sid = RELOC[#sym_fma_f64] - k;
+    nm = coff_helper_sym_name(sid);
+    cur' = if nm.byte_len > 0 then materialize_one_coff_helper(cur, sid, nm) else cur;
+}.cur;
+
+/// Patches ELF explicit addends into COFF implicit instruction fields and builds `.text` relocation bytes.
+local patch_text_and_relocs(inp: Elf64Input, first_global: int) -> ([int], [int], bool) {
+    rc = inp.reloc_offs.len;
+    r0 = if rc >= COFF[#reloc_max_u16] then emit_coff_reloc([], rc + 1, 0, 0) else [];
+    res = loop i {
+        initial .code = inp.code;
+        initial .rels = r0;
+        initial .ok = true;
+        while i < rc && ok;
+        roff = gi(inp.reloc_offs, i, 0);
+        rk = gi(inp.reloc_kinds, i, 0);
+        rs = gi(inp.reloc_syms, i, 0);
+        add = gi(inp.reloc_addends, i, 0);
+        csym = if rs == RELOC[#sym_rodata] then COFF[#sym_rdata_sec] else first_global + rs;
+        if rk == RELOC[#abs64] {
+            code' = patch_i64(code, roff, read_i64_le(code, roff) + add);
+            rels' = emit_coff_reloc(rels, roff, csym, COFF[#rel_addr64]);
+        } else {
+            // Convert ELF PC32/PLT32 addend (`-4` for next IP) to COFF REL32 implicit displacement (`0`).
+            val = read_i32_le(code, roff) + add + COFF[#elf_rel32_bias];
+            if !fits_i32(val) {
+                ok' = false;
+            } else {
+                code' = patch_i32(code, roff, val);
+                rels' = emit_coff_reloc(rels, roff, csym, COFF[#rel_rel32]);
+            };
+        };
+    };
+    (res.code, res.rels, res.ok)
+}
+
+/// Builds `.pdata` COFF `IMAGE_REL_AMD64_ADDR32NB` relocation bytes (with overflow sentinel if needed).
+local build_pdata_relocs(seh: CoffSehTables) -> [int] {
+    rc = seh.pdata_reloc_offs.len;
+    r0 = if rc >= COFF[#reloc_max_u16] then emit_coff_reloc([], rc + 1, 0, 0) else [];
+    loop i {
+        initial .out = r0;
+        while i < rc;
+        out' = emit_coff_reloc(
+            out,
+            gi(seh.pdata_reloc_offs, i, 0),
+            gi(seh.pdata_reloc_syms, i, COFF[#sym_text_sec]),
+            COFF[#rel_addr32nb],
+        );
+    }.out
+}
+
+/// Emits the complete COFF symbol table and 4-byte-length-prefixed string table.
+local build_symtab_and_strtab(inp: Elf64Input, seh: CoffSehTables) -> ([int], [int]) {
+    st0 = push_u32([], COFF[#strtab_hdr_size]);
+    (b0, st1) = emit_coff_sym([], st0, ".text", 0, COFF[#sec_text], 0, COFF[#sym_class_static], 1);
+    b1 = emit_coff_sec_aux(b0, inp.code.len, inp.reloc_offs.len, COFF[#sec_text]);
+    (b2, st2) = emit_coff_sym(b1, st1, ".rdata", 0, COFF[#sec_rdata], 0, COFF[#sym_class_static], 1);
+    b3 = emit_coff_sec_aux(b2, inp.rodata.len, 0, COFF[#sec_rdata]);
+    (b4, st3) = emit_coff_sym(b3, st2, ".pdata", 0, COFF[#sec_pdata], 0, COFF[#sym_class_static], 1);
+    b5 = emit_coff_sec_aux(b4, seh.pdata.len, seh.pdata_reloc_offs.len, COFF[#sec_pdata]);
+    (b6, st4) = emit_coff_sym(b5, st3, ".xdata", 0, COFF[#sec_xdata], 0, COFF[#sym_class_static], 1);
+    b7 = emit_coff_sec_aux(b6, seh.xdata.len, 0, COFF[#sec_xdata]);
+    r_ro = loop i {
+        initial .b = b7;
+        initial .st = st4;
+        while i < inp.ro_sym_names.len;
+        (b', st') = emit_coff_sym(
+            b,
+            st,
+            inp.ro_sym_names[i],
+            gi(inp.ro_sym_offs, i, 0),
+            COFF[#sec_rdata],
+            COFF[#sym_type_null],
+            COFF[#sym_class_static],
+            0,
+        );
+    };
+    r_fn = loop i {
+        initial .b = r_ro.b;
+        initial .st = r_ro.st;
+        while i < inp.fn_offs.len;
+        (b', st') = emit_coff_sym(
+            b,
+            st,
+            inp.fn_names[i],
+            gi(inp.fn_offs, i, 0),
+            COFF[#sec_text],
+            COFF[#sym_type_func],
+            COFF[#sym_class_external],
+            0,
+        );
+    };
+    r_ex = loop i {
+        initial .b = r_fn.b;
+        initial .st = r_fn.st;
+        while i < inp.ext_names.len;
+        (b', st') = emit_coff_sym(
+            b,
+            st,
+            inp.ext_names[i],
+            0,
+            COFF[#sec_undef],
+            COFF[#sym_type_null],
+            COFF[#sym_class_external],
+            0,
+        );
+    };
+    (r_ex.b, patch_i32(r_ex.st, 0, r_ex.st.len))
+}
+
+/// Converts a verified byte buffer `[int]` into `[int[0..=255]]` fail-closed.
+local to_u8_bytes(raw: [int]) -> [int[0..=255]] | #coffError {
+    st = loop i {
+        initial .out: [int[0..=255]] = [];
+        initial .ok = true;
+        while i < raw.len && ok;
+        b = gi(raw, i, COFF_MISS);
+        if b >= 0 && b <= COFF_U8_MAX {
+            out' = out.push(b);
+        } else {
+            ok' = false;
+        };
+    };
+    if st.ok then st.out else #coffError
+}
+
+/// Assembles all PE/COFF64 headers, aligned sections, relocations, symbol table, and string table.
+local assemble_coff64(inp: Elf64Input, seh: CoffSehTables) -> [int[0..=255]] | #coffError {
+    first_global = COFF[#fixed_sec_syms] + inp.ro_sym_names.len;
+    (text_code, text_rels, patch_ok) = patch_text_and_relocs(inp, first_global);
+    if !patch_ok { #coffError } else {
+        pdata_rels = build_pdata_relocs(seh);
+        (symtab, strtab) = build_symtab_and_strtab(inp, seh);
+        sym_cnt = first_global + inp.fn_offs.len + inp.ext_names.len;
+        hdr_end = COFF[#hdr_size] + COFF[#num_sections] * COFF[#shdr_size];
+        text_pad0 = align_pad(hdr_end, COFF[#text_align]);
+        text_off = hdr_end + text_pad0;
+        text_rel_off = text_off + text_code.len;
+        after_text = text_rel_off + reloc_table_bytes(inp.reloc_offs.len);
+        rdata_pad = align_pad(after_text, COFF[#text_align]);
+        rdata_off = after_text + rdata_pad;
+        after_rdata = rdata_off + inp.rodata.len;
+        pdata_pad = align_pad(after_rdata, COFF[#pdata_align]);
+        pdata_off = after_rdata + pdata_pad;
+        pdata_rel_off = pdata_off + seh.pdata.len;
+        after_pdata = pdata_rel_off + reloc_table_bytes(seh.pdata_reloc_offs.len);
+        xdata_pad = align_pad(after_pdata, COFF[#pdata_align]);
+        xdata_off = after_pdata + xdata_pad;
+        sym_off = xdata_off + seh.xdata.len;
+        // 20-byte IMAGE_FILE_HEADER (`Machine = 0x8664`, `NumberOfSections = 4`, `OptHdr = 0`).
+        fh = push_u16(
+            push_u16(
+                push_u32(
+                    push_u32(
+                        push_u32(push_u16(push_u16([], COFF[#machine_amd64]), COFF[#num_sections]), 0),
+                        sym_off,
+                    ),
+                    sym_cnt,
+                ),
+                0,
+            ),
+            0,
+        );
+        sh1 = emit_coff_shdr(
+            fh,
+            ".text",
+            text_code.len,
+            text_off,
+            text_rel_off,
+            inp.reloc_offs.len,
+            COFF[#scn_text],
+        );
+        sh2 = emit_coff_shdr(sh1, ".rdata", inp.rodata.len, rdata_off, 0, 0, COFF[#scn_rdata]);
+        sh3 = emit_coff_shdr(
+            sh2,
+            ".pdata",
+            seh.pdata.len,
+            pdata_off,
+            pdata_rel_off,
+            seh.pdata_reloc_offs.len,
+            COFF[#scn_pdata],
+        );
+        sh4 = emit_coff_shdr(sh3, ".xdata", seh.xdata.len, xdata_off, 0, 0, COFF[#scn_xdata]);
+        b1 = append_ints(append_ints(push_zeros(sh4, text_pad0), text_code), text_rels);
+        b2 = append_ints(push_zeros(b1, rdata_pad), inp.rodata);
+        b3 = append_ints(append_ints(push_zeros(b2, pdata_pad), seh.pdata), pdata_rels);
+        b4 = append_ints(push_zeros(b3, xdata_pad), seh.xdata);
+        to_u8_bytes(append_ints(append_ints(b4, symtab), strtab))
+    }
+}
+
+/// Emits a PE/COFF64 `.obj` using caller-supplied per-function SEH unwind descriptors [unwinds].
+///
+/// ## Params
+/// - [inp_raw]: Relocatable input object (`Elf64Input`).
+/// - [unwinds]: Explicit Win64 SEH unwind descriptors matching defined functions.
+///
+/// ## Returns
+/// Complete PE/COFF64 `.obj` bytes, or `#coffError` fail-closed on invalid input or SEH invariants.
+coff64_emit_object_with_unwind(inp_raw: Elf64Input, unwinds: [CoffFnUnwind]) -> [int[0..=255]]
+    | #coffError = if !validate_coff_input(inp_raw) { #coffError } else {
+    inp = materialize_coff_helpers(inp_raw);
+    match coff64_build_seh_tables(unwinds) { #sehError -> #coffError, seh -> assemble_coff64(inp, seh) }
+};
+
+/// Emits a PE/COFF64 `.obj` with automatic prologue decoding for `.pdata` / `.xdata`, fail-closed.
+///
+/// ## Params
+/// - [inp_raw]: Relocatable input object (`Elf64Input`).
+///
+/// ## Returns
+/// Complete PE/COFF64 `.obj` bytes, or `#coffError` fail-closed on invalid input.
+coff64_emit_object_checked(inp_raw: Elf64Input) -> [int[0..=255]] | #coffError = if !validate_coff_input(
+    inp_raw,
+) { #coffError } else {
+    inp = materialize_coff_helpers(inp_raw);
+    match coff64_build_seh_from_code(inp.code, inp.fn_offs, inp.fn_lens) {
+        #sehError -> #coffError,
+        seh -> assemble_coff64(inp, seh),
+    }
+};
+
+/// Emits a linkable PE/COFF64 (`IMAGE_FILE_MACHINE_AMD64 = 0x8664`) relocatable `.obj` file from [inp].
+///
+/// ## Params
+/// - [inp]: Relocatable `Elf64Input` containing `.text`, `.rodata`, functions, externals, and relocations.
+///
+/// ## Returns
+/// Complete PE/COFF64 `.obj` bytes (`[int[0..=255]]`), or empty `[]` on fail-closed validation failure.
+coff64_emit_object(inp: Elf64Input) -> [int[0..=255]] = match coff64_emit_object_checked(inp) {
+    #coffError -> [],
+    bytes -> bytes,
+};
