@@ -4,6 +4,8 @@
 # full pure-Zed test runner (native + riscv64 QEMU), and WASI builder.
 #
 # Usage:
+#   scripts/build_pure_zed_release.sh resolve-tag
+#   scripts/build_pure_zed_release.sh sync-version --tag <tag> [--version-file <path>]
 #   scripts/build_pure_zed_release.sh bootstrap [--bootstrap-tag <tag>] [--bootstrap-sha256 <hex>] [--allow-latest] [--out <path>]
 #   scripts/build_pure_zed_release.sh build-native --target <id> --tag <tag> [options]
 #   scripts/build_pure_zed_release.sh test-suite --bin-dir <dir> [--runner <cmd>] [--ext <.exe>]
@@ -14,12 +16,84 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BOOT_MAIN="$REPO_ROOT/zed/selfhost/zedc_full/boot_main.zed"
 RT_SHIM="$REPO_ROOT/zed/selfhost/stage1_driver/rt_shim.c"
 MCP_TTY_BRIDGE="$REPO_ROOT/zed/selfhost/zedc_full/mcp_tty_bridge.c"
+VERSION_INFO_ZED="$REPO_ROOT/zed/selfhost/zedc/version_info.zed"
 DEFAULT_BOOTSTRAP_TAG="v0.9.0"
+
+_CLEANUP_WASI_STAGE=""
+_VERSION_BACKUP_FILE=""
+_VERSION_BACKUP_TARGET=""
 
 die() {
   echo "error: $*" >&2
   exit 1
 }
+
+validate_release_tag() {
+  local raw_tag="${1:-}"
+  local ver="${raw_tag#v}"
+  if ! printf '%s' "$ver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'; then
+    die "invalid release tag '${raw_tag}' (expected SemVer like v0.9.1 or 0.9.1-rc.1)"
+  fi
+  printf '%s\n' "$ver"
+}
+
+resolve_source_tag() {
+  local ver=""
+  if [ -f "$REPO_ROOT/flake.nix" ]; then
+    ver="$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$REPO_ROOT/flake.nix" | head -n 1)"
+  fi
+  if [ -z "$ver" ] && [ -f "$VERSION_INFO_ZED" ]; then
+    ver="$(sed -n 's/^ZED_TOOL_VERSION:[[:space:]]*Utf8String[[:space:]]*=[[:space:]]*"\([^"]*\)";.*/\1/p' "$VERSION_INFO_ZED" | head -n 1)"
+  fi
+  if [ -n "$ver" ]; then
+    printf 'v%s\n' "${ver#v}"
+  else
+    git -C "$REPO_ROOT" describe --tags --abbrev=0 2>/dev/null || echo "v0.0.0-dev"
+  fi
+}
+
+sync_tool_version() {
+  local tag_name="$1"
+  local target_file="${2:-$VERSION_INFO_ZED}"
+  local ver matches tmp_file
+  ver="$(validate_release_tag "$tag_name")"
+  [ -f "$target_file" ] || die "version source file not found: ${target_file}"
+  matches="$(grep -Ec '^ZED_TOOL_VERSION:[[:space:]]*Utf8String[[:space:]]*=[[:space:]]*"[^"]*";[[:space:]]*$' "$target_file" || true)"
+  if [ "$matches" -ne 1 ]; then
+    die "expected exactly 1 ZED_TOOL_VERSION declaration in ${target_file}, found ${matches}"
+  fi
+  tmp_file="$(mktemp "$(dirname "$target_file")/.version_info.XXXXXX")"
+  awk -v ver="$ver" '
+    /^ZED_TOOL_VERSION:[[:space:]]*Utf8String[[:space:]]*=[[:space:]]*"[^"]*";[[:space:]]*$/ {
+      print "ZED_TOOL_VERSION: Utf8String = \"" ver "\";"
+      next
+    }
+    { print }
+  ' "$target_file" > "$tmp_file"
+  if ! grep -Fxq "ZED_TOOL_VERSION: Utf8String = \"${ver}\";" "$tmp_file"; then
+    rm -f "$tmp_file"
+    die "failed to verify injected ZED_TOOL_VERSION=\"${ver}\" in ${target_file}"
+  fi
+  mv -f "$tmp_file" "$target_file"
+  echo "==> Synced R5 ZED_TOOL_VERSION=\"${ver}\" in ${target_file}" >&2
+}
+
+restore_tool_version() {
+  if [ -n "${_VERSION_BACKUP_FILE:-}" ] && [ -f "${_VERSION_BACKUP_FILE}" ] && [ -n "${_VERSION_BACKUP_TARGET:-}" ]; then
+    mv -f "$_VERSION_BACKUP_FILE" "$_VERSION_BACKUP_TARGET"
+  fi
+  _VERSION_BACKUP_FILE=""
+  _VERSION_BACKUP_TARGET=""
+}
+
+cleanup_on_exit() {
+  restore_tool_version
+  if [ -n "${_CLEANUP_WASI_STAGE:-}" ]; then
+    cleanup_wasi_stage "$_CLEANUP_WASI_STAGE"
+    _CLEANUP_WASI_STAGE=""
+  fi
+}
+trap cleanup_on_exit EXIT INT TERM
 
 sha256_file() {
   local f="$1"
@@ -435,6 +509,7 @@ cmd_build_native() {
 
   [ -n "$target_id" ] || die "--target is required"
   [ -n "$tag_name" ] || die "--tag is required"
+  validate_release_tag "$tag_name" >/dev/null
 
   local ext=""
   if is_windows_target "$target_id"; then ext=".exe"; fi
@@ -462,6 +537,14 @@ cmd_build_native() {
   compile_rt_shim_zero_libm "$cc_bin" "$rt_obj"
   compile_mcp_tty_bridge "$cc_bin" "$tty_obj"
 
+  # R5: Inject validated release version into zed/selfhost/zedc/version_info.zed
+  # before Stage 2/3/4 compilation, and restore the source file immediately after
+  # compilation (and via cleanup_on_exit trap on any failure/signal).
+  _VERSION_BACKUP_FILE="$(mktemp "${TMPDIR:-/tmp}/zed_version_info_backup.XXXXXX")"
+  cp -p "$VERSION_INFO_ZED" "$_VERSION_BACKUP_FILE"
+  _VERSION_BACKUP_TARGET="$VERSION_INFO_ZED"
+  sync_tool_version "$tag_name" "$VERSION_INFO_ZED"
+
   echo "==> Stage 2: compiling boot_main.zed for ${target_id} via bootstrap zedc (${boot_emit_mode})..."
   emit_boot_obj "$bootstrap_bin" "$target_id" "$build_dir/s2.o" 0 "$boot_emit_mode"
   link_stage_binary "$cc_bin" "$target_id" "$entry_c" "$rt_obj" "$tty_obj" "$build_dir/s2.o" "$build_dir/s2_zedc${ext}"
@@ -486,6 +569,8 @@ cmd_build_native() {
     echo "FIXPOINT_OK sha256(s3.o)==sha256(s4.o)=${sha_s3}"
     final_bin="$build_dir/s3_zedc${ext}"
   fi
+
+  restore_tool_version
 
   cp "$final_bin" "$stage_dir/bin/zedc${ext}"
   install_multicall_links "$stage_dir/bin" "$target_id"
@@ -687,8 +772,7 @@ cmd_build_wasi() {
   mkdir -p "$REPO_ROOT/dist" "$out_dir"
   local stage_dir
   stage_dir="$(mktemp -d "$REPO_ROOT/dist/wasi_stage.XXXXXX")"
-  # shellcheck disable=SC2064
-  trap "cleanup_wasi_stage $(printf %q "$stage_dir")" EXIT INT TERM
+  _CLEANUP_WASI_STAGE="$stage_dir"
 
   local host_tgt host_stage host_out host_zedc
   host_tgt="$(detect_host_target_id)"
@@ -752,10 +836,30 @@ cmd_build_wasi() {
   cmd_test_suite --bin-dir "$host_stage/bin"
 }
 
+cmd_resolve_tag() {
+  [ $# -eq 0 ] || die "resolve-tag accepts no arguments"
+  resolve_source_tag
+}
+
+cmd_sync_version() {
+  local tag_name="" version_file="$VERSION_INFO_ZED"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --tag) tag_name="$2"; shift 2 ;;
+      --version-file) version_file="$2"; shift 2 ;;
+      *) die "unknown sync-version argument: $1" ;;
+    esac
+  done
+  [ -n "$tag_name" ] || die "--tag is required"
+  sync_tool_version "$tag_name" "$version_file"
+}
+
 SUBCMD="${1:-}"
-[ -n "$SUBCMD" ] || die "expected subcommand: bootstrap | build-native | test-suite | build-wasi"
+[ -n "$SUBCMD" ] || die "expected subcommand: resolve-tag | sync-version | bootstrap | build-native | test-suite | build-wasi"
 shift
 case "$SUBCMD" in
+  resolve-tag) cmd_resolve_tag "$@" ;;
+  sync-version) cmd_sync_version "$@" ;;
   bootstrap) cmd_bootstrap "$@" ;;
   build-native) cmd_build_native "$@" ;;
   test-suite) cmd_test_suite "$@" ;;

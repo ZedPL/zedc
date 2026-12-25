@@ -73,12 +73,18 @@ function parseYamlViaPython(filePath) {
   const notesStepIdx = firstJobSteps.findIndex((s) => (s.run || "").includes("docs/RELEASE_NOTES_${TAG_NAME}.md"));
   assert.ok(notesStepIdx > 0 && notesStepIdx <= 2, "P14: first job must check docs/RELEASE_NOTES_${TAG_NAME}.md early");
 
-  // P1: package_channels packs dist-npm into .tgz, smoke-tests, uploads dist-npm-tarballs/
+  // P1 & P14: package_channels delegates npm pack + smoke test to reusable script, uploads dist-npm-tarballs/
   const pkgSteps = releaseYaml.jobs.package_channels.steps;
-  assert.ok(pkgSteps.some((s) => (s.run || "").includes("npm pack --pack-destination")), "P1: must pack npm packages via npm pack");
+  const packScriptPath = path.join(repoRoot, "packaging/npm/pack_and_smoke_test_npm.sh");
+  const packScriptText = await fsp.readFile(packScriptPath, "utf8");
   assert.ok(
-    pkgSteps.some((s) => (s.run || "").includes("node_modules/.bin/zedc") && (s.run || "").includes("--version")),
-    "P1: must include pre-publish smoke test running zedc --version from installed .tgz",
+    pkgSteps.some((s) => (s.run || "").includes("packaging/npm/pack_and_smoke_test_npm.sh")),
+    "P1/P14: package_channels must delegate npm packing & smoke testing to packaging/npm/pack_and_smoke_test_npm.sh",
+  );
+  assert.ok(packScriptText.includes("npm pack --pack-destination"), "P1: pack script must pack npm packages via npm pack");
+  assert.ok(
+    packScriptText.includes("node_modules/.bin/zedc") && packScriptText.includes("--version"),
+    "P1: pack script must include pre-publish smoke test running zedc --version from installed .tgz",
   );
   const uploadStep = pkgSteps.find((s) => (s.uses || "").startsWith("actions/upload-artifact"));
   assert.ok(uploadStep && uploadStep.with.path.includes("dist-npm-tarballs/"), "P1: must upload dist-npm-tarballs/");
@@ -90,10 +96,16 @@ function parseYamlViaPython(filePath) {
     "P2: publish_omarchy must have permissions: contents: write",
   );
 
-  // P9: publish_npm idempotent via npm view; publish_pypi sets skip-existing: true
+  // P9 & P14: publish_npm delegates idempotent tarball publishing to reusable script; publish_pypi sets skip-existing: true
   const npmPubRun = releaseYaml.jobs.publish_npm.steps.map((s) => s.run || "").join("\n");
-  assert.ok(npmPubRun.includes('npm view "${pkg}@${ver}" version'), "P9: publish_npm must check npm view before publishing");
-  assert.ok(npmPubRun.includes("bundle/dist-npm-tarballs/platforms/*.tgz"), "P1: publish_npm must publish packed .tgz tarballs");
+  const pubScriptPath = path.join(repoRoot, "packaging/npm/publish_npm_tarballs.sh");
+  const pubScriptText = await fsp.readFile(pubScriptPath, "utf8");
+  assert.ok(
+    npmPubRun.includes("packaging/npm/publish_npm_tarballs.sh bundle/dist-npm-tarballs"),
+    "P1/P14: publish_npm must delegate to packaging/npm/publish_npm_tarballs.sh on packed tarballs",
+  );
+  assert.ok(pubScriptText.includes('npm view "${pkg}@${ver}" version'), "P9: publish script must check npm view before publishing");
+  assert.ok(pubScriptText.includes("${TARBALLS_DIR}/platforms"), "P1: publish script must publish packed platform .tgz tarballs");
 
   const pypiStep = releaseYaml.jobs.publish_pypi.steps.find((s) => (s.uses || "").startsWith("pypa/gh-action-pypi-publish"));
   assert.equal(pypiStep?.with?.["skip-existing"], true, "P9: publish_pypi must set skip-existing: true");

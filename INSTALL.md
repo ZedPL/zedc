@@ -115,6 +115,26 @@ zedc --version && zedi --version && zedsh --version
 zedc targets
 ```
 
+### Verify Checksums & SLSA Build Provenance
+
+Every official release publishes `SHA256SUMS.txt` alongside cryptographic SLSA build provenance attestations bound to the `ZedPL/zedc` GitHub Actions release workflow. In addition to checking SHA-256 digests, verify the downloaded archive or binary independently with the GitHub CLI (`gh attestation verify`):
+
+```bash
+# 1. Verify SHA-256 integrity against SHA256SUMS.txt (Linux / macOS)
+sha256sum -c --ignore-missing SHA256SUMS.txt
+# macOS alternative: shasum -a 256 -c --ignore-missing SHA256SUMS.txt
+
+# 2. Verify cryptographic SLSA build provenance attestation
+gh attestation verify zedpl-v0.9.0-x86_64-linux.tar.xz --repo ZedPL/zedc
+```
+
+On Windows (PowerShell):
+
+```powershell
+Get-FileHash .\zedpl-v0.9.0-x86_64-windows.zip -Algorithm SHA256
+gh attestation verify .\zedpl-v0.9.0-x86_64-windows.zip --repo ZedPL/zedc
+```
+
 ---
 
 ## Editor Extensions & Syntax Highlighting

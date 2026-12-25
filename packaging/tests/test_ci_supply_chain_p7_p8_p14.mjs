@@ -1,0 +1,633 @@
+#!/usr/bin/env node
+// Empirical verification suite for CI Supply-Chain, Triggers, Deduplication,
+// Attestation Guidance, Node 24 Migration, and R5 Version Injection:
+// CLAUDE_AUDIT.md P7, P8, P12, P14, and R5.
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fsp from "node:fs/promises";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { execFileSync, spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+
+function runCmd(cmd, args, opts = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, args, {
+      cwd: opts.cwd,
+      env: opts.env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d) => { stdout += d.toString(); });
+    child.stderr.on("data", (d) => { stderr += d.toString(); });
+    child.on("error", reject);
+    child.on("close", (status, signal) => resolve({ status, signal, stdout, stderr }));
+  });
+}
+
+function sha256Hex(buf) {
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}
+
+async function withServer(handler, fn) {
+  const server = http.createServer(handler);
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    return await fn(baseUrl);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+}
+
+function parseYamlViaPython(filePath) {
+  const out = execFileSync(
+    "python3",
+    [
+      "-c",
+      "import json, sys, yaml; print(json.dumps(yaml.safe_load(open(sys.argv[1], encoding='utf-8'))))",
+      filePath,
+    ],
+    { encoding: "utf8" },
+  );
+  return JSON.parse(out);
+}
+
+// ============================================================================
+// 1. P7: Every .github/workflows/*.yml parses as valid YAML, pins ALL external
+//    actions to 40-char commit SHAs, enables Node 24, and bans @latest / pipes
+// ============================================================================
+const workflowsDir = path.join(repoRoot, ".github/workflows");
+const workflowFiles = (await fsp.readdir(workflowsDir))
+  .filter((f) => f.endsWith(".yml") || f.endsWith(".yaml"))
+  .sort();
+
+const expectedWorkflows = [
+  "ci.yml",
+  "cross-os-isa-syscalls.yml",
+  "deploy-docs-firebase.yml",
+  "firebase-hosting-pull-request.yml",
+  "publish-single-channel.yml",
+  "publish-vscode-extension.yml",
+  "release.yml",
+];
+for (const wf of expectedWorkflows) {
+  assert.ok(workflowFiles.includes(wf), `missing expected workflow: ${wf}`);
+}
+
+const parsedWorkflows = new Map();
+const rawWorkflows = new Map();
+
+const pinnedActionRe = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}$/;
+
+for (const wfFile of workflowFiles) {
+  const fullPath = path.join(workflowsDir, wfFile);
+  const raw = await fsp.readFile(fullPath, "utf8");
+  const doc = parseYamlViaPython(fullPath);
+  assert.ok(doc && typeof doc === "object" && doc.jobs, `invalid workflow YAML structure: ${wfFile}`);
+  parsedWorkflows.set(wfFile, doc);
+  rawWorkflows.set(wfFile, raw);
+
+  // Node 24 enforcement on every workflow
+  assert.equal(
+    String(doc.env?.FORCE_JAVASCRIPT_ACTIONS_TO_NODE24 ?? ""),
+    "true",
+    `P7/Node24: ${wfFile} must set env.FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"`,
+  );
+
+  // Zero @latest npm tool installs
+  assert.ok(
+    !/@latest\b/.test(raw),
+    `P7: ${wfFile} must not reference @latest packages`,
+  );
+  assert.ok(
+    !/npm\s+install\s+-g\s+npm@12(?:\s|$)/.test(raw),
+    `P7: ${wfFile} must not install floating npm@12`,
+  );
+  assert.ok(
+    !/pip3?\s+install[^\n]*\bcopr-cli(?:\s|$)/.test(raw),
+    `P7: ${wfFile} must pin exact copr-cli==version`,
+  );
+  assert.ok(
+    !/curl[^\n]*(?:nfpm|wasmtime)[^\n]*\|/.test(raw.replace(/\\\n/g, " ")),
+    `P7: ${wfFile} must not pipe unverified nfpm/wasmtime downloads directly into tar`,
+  );
+
+  for (const [jobName, job] of Object.entries(doc.jobs)) {
+    if (typeof job.uses === "string" && !job.uses.startsWith("./")) {
+      assert.match(
+        job.uses,
+        pinnedActionRe,
+        `P7: ${wfFile} job ${jobName} uses unpinned action: ${job.uses}`,
+      );
+    }
+    for (const step of job.steps || []) {
+      if (typeof step.uses === "string" && !step.uses.startsWith("./")) {
+        assert.match(
+          step.uses,
+          pinnedActionRe,
+          `P7: ${wfFile} job ${jobName} step uses unpinned action: ${step.uses}`,
+        );
+        if (step.uses.startsWith("actions/setup-node@")) {
+          assert.equal(
+            String(step.with?.["node-version"] ?? ""),
+            "24",
+            `P7/Node24: ${wfFile} job ${jobName} setup-node must use node-version: "24"`,
+          );
+        }
+      }
+    }
+  }
+}
+console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${workflowFiles.length} workflows`);
+
+// ============================================================================
+// 2. P7: Lockfile-pinned @vscode/vsce & ovsx + empirical install_pinned_tool.sh
+//    checksum verification (valid succeeds, tampered fails closed)
+// ============================================================================
+{
+  const toolsDir = path.join(repoRoot, "packaging/vscode-publish-tools");
+  const pkgJson = JSON.parse(await fsp.readFile(path.join(toolsDir, "package.json"), "utf8"));
+  const lockJson = JSON.parse(await fsp.readFile(path.join(toolsDir, "package-lock.json"), "utf8"));
+
+  const exactSemver = /^\d+\.\d+\.\d+$/;
+  assert.match(pkgJson.devDependencies["@vscode/vsce"] || "", exactSemver, "P7: @vscode/vsce must be exact semver");
+  assert.match(pkgJson.devDependencies.ovsx || "", exactSemver, "P7: ovsx must be exact semver");
+  assert.equal(
+    lockJson.packages?.["node_modules/@vscode/vsce"]?.version,
+    pkgJson.devDependencies["@vscode/vsce"],
+    "P7: package-lock.json must lock exact @vscode/vsce version",
+  );
+  assert.equal(
+    lockJson.packages?.["node_modules/ovsx"]?.version,
+    pkgJson.devDependencies.ovsx,
+    "P7: package-lock.json must lock exact ovsx version",
+  );
+  assert.ok(
+    (lockJson.packages?.["node_modules/@vscode/vsce"]?.integrity || "").startsWith("sha512-"),
+    "P7: package-lock.json must record sha512 integrity for @vscode/vsce",
+  );
+  assert.ok(
+    (lockJson.packages?.["node_modules/ovsx"]?.integrity || "").startsWith("sha512-"),
+    "P7: package-lock.json must record sha512 integrity for ovsx",
+  );
+
+  const vscodeRaw = rawWorkflows.get("publish-vscode-extension.yml");
+  assert.ok(
+    vscodeRaw.includes("npm --prefix packaging/vscode-publish-tools ci --ignore-scripts"),
+    "P7: publish-vscode-extension.yml must install vsce/ovsx via lockfile npm ci --ignore-scripts",
+  );
+  assert.ok(
+    vscodeRaw.includes("zed/selfhost/zedc/version_info.zed") && vscodeRaw.includes("ZED_TOOL_VERSION"),
+    "R5: publish-vscode-extension.yml must read ZED_TOOL_VERSION from version_info.zed",
+  );
+
+  // Empirical HTTP test of packaging/scripts/install_pinned_tool.sh for nfpm + wasmtime
+  const installerScript = path.join(repoRoot, "packaging/scripts/install_pinned_tool.sh");
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "zed-p7-tool-"));
+  try {
+    const nfpmSrc = path.join(tmpDir, "nfpm_src");
+    await fsp.mkdir(nfpmSrc, { recursive: true });
+    await fsp.writeFile(path.join(nfpmSrc, "nfpm"), '#!/usr/bin/env sh\necho "nfpm 2.41.1-mock"\n', { mode: 0o755 });
+    const nfpmTgzPath = path.join(tmpDir, "nfpm_2.41.1_Linux_x86_64.tar.gz");
+    execFileSync("tar", ["-czf", nfpmTgzPath, "-C", nfpmSrc, "nfpm"]);
+    const nfpmBytes = await fsp.readFile(nfpmTgzPath);
+    const nfpmSha = sha256Hex(nfpmBytes);
+
+    const wasmSrc = path.join(tmpDir, "wasm_src/wasmtime-v50.0.1-x86_64-linux");
+    await fsp.mkdir(wasmSrc, { recursive: true });
+    await fsp.writeFile(path.join(wasmSrc, "wasmtime"), '#!/usr/bin/env sh\necho "wasmtime 50.0.1-mock"\n', { mode: 0o755 });
+    const wasmTxzPath = path.join(tmpDir, "wasmtime-v50.0.1-x86_64-linux.tar.xz");
+    execFileSync("tar", ["-cJf", wasmTxzPath, "-C", path.join(tmpDir, "wasm_src"), "wasmtime-v50.0.1-x86_64-linux"]);
+    const wasmBytes = await fsp.readFile(wasmTxzPath);
+    const wasmSha = sha256Hex(wasmBytes);
+
+    const tamperedNfpm = Buffer.from(nfpmBytes);
+    tamperedNfpm[tamperedNfpm.length - 1] ^= 0xff;
+
+    await withServer((req, res) => {
+      if (req.url === "/good/nfpm_2.41.1_Linux_x86_64.tar.gz") {
+        res.writeHead(200);
+        res.end(nfpmBytes);
+      } else if (req.url === "/bad/nfpm_2.41.1_Linux_x86_64.tar.gz") {
+        res.writeHead(200);
+        res.end(tamperedNfpm);
+      } else if (req.url === "/good/wasmtime-v50.0.1-x86_64-linux.tar.xz") {
+        res.writeHead(200);
+        res.end(wasmBytes);
+      } else {
+        res.writeHead(404);
+        res.end("not found");
+      }
+    }, async (baseUrl) => {
+      const okOut = path.join(tmpDir, "ok_bin");
+      const rNfpm = await runCmd("bash", [
+        installerScript,
+        "nfpm",
+        "--out-dir", okOut,
+        "--version", "2.41.1",
+        "--sha256", nfpmSha,
+        "--base-url", `${baseUrl}/good`,
+      ]);
+      assert.equal(rNfpm.status, 0, `nfpm install failed: ${rNfpm.stderr}`);
+      assert.equal(execFileSync(path.join(okOut, "nfpm"), [], { encoding: "utf8" }).trim(), "nfpm 2.41.1-mock");
+
+      const rWasm = await runCmd("bash", [
+        installerScript,
+        "wasmtime",
+        "--out-dir", okOut,
+        "--version", "v50.0.1",
+        "--sha256", wasmSha,
+        "--base-url", `${baseUrl}/good`,
+      ]);
+      assert.equal(rWasm.status, 0, `wasmtime install failed: ${rWasm.stderr}`);
+      assert.equal(execFileSync(path.join(okOut, "wasmtime"), [], { encoding: "utf8" }).trim(), "wasmtime 50.0.1-mock");
+
+      // Tampered tarball MUST fail closed and leave badOut empty
+      const badOut = path.join(tmpDir, "bad_bin");
+      const rBad = await runCmd("bash", [
+        installerScript,
+        "nfpm",
+        "--out-dir", badOut,
+        "--version", "2.41.1",
+        "--sha256", nfpmSha,
+        "--base-url", `${baseUrl}/bad`,
+      ]);
+      assert.notEqual(rBad.status, 0, "P7: tampered nfpm archive must be rejected");
+      assert.ok(rBad.stderr.includes("SHA-256 mismatch"), `expected SHA-256 mismatch diagnostic, got: ${rBad.stderr}`);
+      await assert.rejects(() => fsp.access(path.join(badOut, "nfpm")), "tampered nfpm must never be installed");
+
+      // Custom version without --sha256 MUST fail closed
+      const rNoSha = await runCmd("bash", [installerScript, "nfpm", "--out-dir", badOut, "--version", "9.9.9"]);
+      assert.notEqual(rNoSha.status, 0, "P7: custom tool version without --sha256 must fail closed");
+    });
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+  console.log("PASS: P7 lockfile-pinned vsce/ovsx & SHA-256 verified nfpm/wasmtime installer");
+}
+
+// ============================================================================
+// 3. P8: CI path filters & trigger coverage across ci.yml,
+//    cross-os-isa-syscalls.yml, and docs deploy workflows
+// ============================================================================
+{
+  const ciYaml = parsedWorkflows.get("ci.yml");
+  const ciOn = ciYaml.on || ciYaml.true;
+  assert.ok(ciOn?.push?.branches?.includes("main"), "P8: ci.yml must trigger on push to main");
+  assert.ok("pull_request" in ciOn, "P8: ci.yml must trigger on pull_request");
+  assert.equal(ciOn?.push?.paths, undefined, "P8: ci.yml must not filter out verify/lean, packaging, scripts, or backends on push");
+  assert.equal(ciOn?.pull_request?.paths, undefined, "P8: ci.yml must not filter out verify/lean, packaging, scripts, or backends on PR");
+  assert.ok(ciYaml.jobs["pure-zed-bootstrap"], "P8: ci.yml must run pure-zed-bootstrap");
+  assert.ok(ciYaml.jobs.lean, "P8: ci.yml must run lean proofs");
+  assert.ok(ciYaml.jobs["packaging-and-scripts"], "P8: ci.yml must run packaging-and-scripts verification");
+  assert.ok(!rawWorkflows.get("ci.yml").includes("v0.9.1"), "P8: ci.yml must not hardcode v0.9.1");
+  assert.ok(rawWorkflows.get("ci.yml").includes("scripts/build_pure_zed_release.sh resolve-tag"), "P8: ci.yml must use resolve-tag");
+
+  const crossYaml = parsedWorkflows.get("cross-os-isa-syscalls.yml");
+  const crossOn = crossYaml.on || crossYaml.true;
+  for (const trigger of [crossOn.pull_request, crossOn.push]) {
+    const paths = trigger?.paths || [];
+    for (const requiredPath of [
+      "zed/backend/**",
+      "zed/selfhost/stage1_driver/**",
+      "zed/selfhost/stage1_driver/rt_shim.c",
+      "zed/selfhost/zedc_full/mcp_tty_bridge.c",
+      "scripts/build_pure_zed_release.sh",
+    ]) {
+      assert.ok(paths.includes(requiredPath), `P8: cross-os-isa-syscalls.yml trigger missing path ${requiredPath}`);
+    }
+  }
+  const crossRaw = rawWorkflows.get("cross-os-isa-syscalls.yml");
+  assert.ok(!crossRaw.includes("sed -n"), "P8: cross-os-isa-syscalls.yml must not duplicate inline flake.nix sed parsing");
+  assert.equal(
+    (crossRaw.match(/scripts\/build_pure_zed_release\.sh resolve-tag/g) || []).length,
+    3,
+    "P8: all 3 cross-os-isa-syscalls.yml jobs must use resolve-tag",
+  );
+
+  for (const docsWf of ["deploy-docs-firebase.yml", "firebase-hosting-pull-request.yml"]) {
+    const dYaml = parsedWorkflows.get(docsWf);
+    const dOn = dYaml.on || dYaml.true;
+    const dPaths = (dOn.push || dOn.pull_request)?.paths || [];
+    assert.ok(dPaths.includes("docs/site/**"), `P8: ${docsWf} must trigger on docs/site/**`);
+    assert.ok(dPaths.includes("packaging/install.*"), `P8: ${docsWf} must trigger on packaging/install.*`);
+    assert.ok(dPaths.includes("scripts/update_docs_site_release.sh"), `P8: ${docsWf} must trigger on scripts/update_docs_site_release.sh`);
+  }
+  console.log("PASS: P8 CI path filters, trigger coverage, and dynamic tag resolution");
+}
+
+// ============================================================================
+// 4. P12 & P14: Workflow deduplication (Arch/Omarchy & npm), attestation docs,
+//    and empirical execution of reusable packaging scripts
+// ============================================================================
+{
+  for (const wf of ["release.yml", "publish-single-channel.yml"]) {
+    const raw = rawWorkflows.get(wf);
+    assert.ok(raw.includes("packaging/omarchy/build_arch_packages.sh"), `P14: ${wf} must delegate Arch build to build_arch_packages.sh`);
+    assert.ok(raw.includes("packaging/omarchy/sync_omarchy_repo.sh"), `P14: ${wf} must delegate Omarchy sync to sync_omarchy_repo.sh`);
+    assert.ok(raw.includes("packaging/npm/pack_and_smoke_test_npm.sh"), `P14: ${wf} must delegate npm pack+smoke to pack_and_smoke_test_npm.sh`);
+    assert.ok(raw.includes("packaging/npm/publish_npm_tarballs.sh"), `P14: ${wf} must delegate npm publish to publish_npm_tarballs.sh`);
+    assert.ok(!raw.includes("archlinux:latest"), `P14: ${wf} must not inline duplicated archlinux:latest docker script`);
+    assert.ok(!raw.includes("pkgname = zedpl-bin"), `P14: ${wf} must not inline duplicated .PKGINFO builder`);
+    assert.ok(!raw.includes("publish_if_missing()"), `P14: ${wf} must not inline duplicated npm publish_if_missing`);
+  }
+
+  // P12: SLSA attestation & SHA-256 verification guidance in INSTALL.md & release.yml
+  const installMd = await fsp.readFile(path.join(repoRoot, "INSTALL.md"), "utf8");
+  assert.ok(installMd.includes("gh attestation verify"), "P12: INSTALL.md must document gh attestation verify");
+  assert.ok(installMd.includes("sha256sum -c"), "P12: INSTALL.md must document sha256sum verification");
+  const releaseRaw = rawWorkflows.get("release.yml");
+  assert.ok(releaseRaw.includes("gh attestation verify"), "P12: release.yml release notes must include gh attestation verify guidance");
+  assert.ok(releaseRaw.includes("sha256sum -c"), "P12: release.yml release notes must include sha256sum verification guidance");
+
+  // P14: AUR and Omarchy install hooks stay byte-identical and PKGBUILD uses multicall symlinks
+  const aurInstall = await fsp.readFile(path.join(repoRoot, "packaging/aur/zedpl-bin.install"), "utf8");
+  const omarchyInstall = await fsp.readFile(path.join(repoRoot, "packaging/omarchy/zedpl-bin.install"), "utf8");
+  assert.equal(aurInstall, omarchyInstall, "P14: aur and omarchy zedpl-bin.install must stay identical");
+  for (const rel of ["packaging/aur/PKGBUILD.tmpl", "packaging/omarchy/PKGBUILD.tmpl"]) {
+    const txt = await fsp.readFile(path.join(repoRoot, rel), "utf8");
+    assert.ok(txt.includes('ln -sf zedc "${pkgdir}/usr/bin/zedi"'), `P14: ${rel} must symlink zedi -> zedc`);
+    assert.ok(txt.includes('ln -sf zedc "${pkgdir}/usr/bin/zedsh"'), `P14: ${rel} must symlink zedsh -> zedc`);
+  }
+
+  // Empirical end-to-end test of reusable npm pack/smoke/publish + Arch local build + Chocolatey ARM64 render
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "zed-p14-reusable-"));
+  try {
+    const extracted = path.join(tmpDir, "bundle/extracted");
+    for (const p of [
+      { dir: "x86_64-linux", ext: "" },
+      { dir: "aarch64-linux", ext: "" },
+      { dir: "x86_64-macos", ext: "" },
+      { dir: "aarch64-macos", ext: "" },
+      { dir: "x86_64-windows", ext: ".exe" },
+      { dir: "aarch64-windows", ext: ".exe" },
+    ]) {
+      const binDir = path.join(extracted, p.dir, "bin");
+      await fsp.mkdir(binDir, { recursive: true });
+      for (const name of ["zedc", "zedi", "zedsh"]) {
+        const body = p.ext ? "MZ_MOCK" : `#!/usr/bin/env sh\necho "${name} 0.9.1"\n`;
+        await fsp.writeFile(path.join(binDir, `${name}${p.ext}`), body, { mode: 0o755 });
+      }
+    }
+
+    // Test packaging/npm/pack_and_smoke_test_npm.sh
+    const outNpm = path.join(tmpDir, "dist-npm");
+    const outTgz = path.join(tmpDir, "dist-npm-tarballs");
+    const rPack = await runCmd("bash", [
+      path.join(repoRoot, "packaging/npm/pack_and_smoke_test_npm.sh"),
+      "v0.9.1",
+      extracted,
+      outNpm,
+      outTgz,
+    ]);
+    assert.equal(rPack.status, 0, `pack_and_smoke_test_npm.sh failed: ${rPack.stderr}`);
+    assert.ok(rPack.stdout.includes("zedc 0.9.1"), "pack_and_smoke_test_npm.sh must run zedc --version");
+
+    // Test packaging/npm/publish_npm_tarballs.sh --dry-run (OIDC & staged modes, platforms before cli)
+    const rPubOidc = await runCmd("bash", [
+      path.join(repoRoot, "packaging/npm/publish_npm_tarballs.sh"),
+      outTgz,
+      "--dry-run",
+    ], { env: { ...process.env, NODE_AUTH_TOKEN: "" } });
+    assert.equal(rPubOidc.status, 0, `publish_npm_tarballs.sh OIDC dry-run failed: ${rPubOidc.stderr}`);
+    const oidcLines = rPubOidc.stdout.trim().split("\n");
+    assert.equal(oidcLines.length, 7, "expected 6 platform packages + 1 cli package");
+    assert.ok(oidcLines[6].includes("@zedpl/cli@0.9.1"), "@zedpl/cli must publish last after platform packages");
+    assert.ok(oidcLines.every((l) => l.includes("mode=publish")), "OIDC dry-run must use mode=publish");
+
+    const rPubStage = await runCmd("bash", [
+      path.join(repoRoot, "packaging/npm/publish_npm_tarballs.sh"),
+      outTgz,
+      "--dry-run",
+    ], { env: { ...process.env, NODE_AUTH_TOKEN: "dummy-token" } });
+    assert.equal(rPubStage.status, 0, `publish_npm_tarballs.sh stage dry-run failed: ${rPubStage.stderr}`);
+    assert.ok(rPubStage.stdout.includes("mode=stage"), "token dry-run must use mode=stage");
+
+    // Render manifests (verifies Chocolatey ARM64 + Omarchy install hook)
+    const sumsPath = path.join(tmpDir, "SHA256SUMS.txt");
+    const h = "a".repeat(64);
+    const hArm = "b".repeat(64);
+    await fsp.writeFile(
+      sumsPath,
+      [
+        `${h}  zedpl-v0.9.1-x86_64-linux.tar.xz`,
+        `${h}  zedpl-v0.9.1-aarch64-linux.tar.xz`,
+        `${h}  zedpl-v0.9.1-x86_64-macos.tar.xz`,
+        `${h}  zedpl-v0.9.1-aarch64-macos.tar.xz`,
+        `${h}  zedpl-v0.9.1-x86_64-windows.zip`,
+        `${hArm}  zedpl-v0.9.1-aarch64-windows.zip`,
+      ].join("\n") + "\n",
+    );
+    const distChannels = path.join(tmpDir, "bundle/dist-channels");
+    execFileSync("node", [path.join(repoRoot, "packaging/render_channel_manifests.mjs"), "v0.9.1", sumsPath, distChannels, "deadbeef"], {
+      cwd: repoRoot,
+      stdio: "pipe",
+    });
+    const chocoPs1 = await fsp.readFile(path.join(distChannels, "chocolatey/tools/chocolateyinstall.ps1"), "utf8");
+    assert.ok(chocoPs1.includes("aarch64-windows.zip") && chocoPs1.includes(hArm), "P14: Chocolatey installer must support Windows ARM64");
+    assert.ok(!chocoPs1.includes("__SHA256_"), "P14: rendered Chocolatey installer must have no unexpanded placeholders");
+
+    // Empirical local Arch package build test
+    const outArch = path.join(tmpDir, "dist-arch");
+    const rArch = await runCmd("bash", [
+      path.join(repoRoot, "packaging/omarchy/build_arch_packages.sh"),
+      "--mode", "local",
+      "--tag", "v0.9.1",
+      "--bundle-dir", path.join(tmpDir, "bundle"),
+      "--out-dir", outArch,
+      "--license", path.join(repoRoot, "LICENSE"),
+    ]);
+    assert.equal(rArch.status, 0, `build_arch_packages.sh --mode local failed: ${rArch.stderr}`);
+    for (const arch of ["x86_64", "aarch64"]) {
+      const pkgFile = path.join(outArch, arch, `zedpl-bin-0.9.1-1-${arch}.pkg.tar.zst`);
+      const listing = execFileSync("tar", ["--zstd", "-tvf", pkgFile], { encoding: "utf8" });
+      assert.ok(listing.includes("usr/bin/zedc"), `Arch ${arch} pkg missing usr/bin/zedc`);
+      assert.ok(listing.includes("usr/bin/zedi -> zedc"), `P14: Arch ${arch} pkg must symlink zedi -> zedc`);
+      assert.ok(listing.includes("usr/bin/zedsh -> zedc"), `P14: Arch ${arch} pkg must symlink zedsh -> zedc`);
+      const pkginfo = execFileSync("tar", ["--zstd", "-xOf", pkgFile, ".PKGINFO"], { encoding: "utf8" });
+      assert.ok(pkginfo.includes("pkgver = 0.9.1-1"), `Arch ${arch} .PKGINFO wrong pkgver`);
+      assert.ok(pkginfo.includes(`arch = ${arch}`), `Arch ${arch} .PKGINFO wrong arch`);
+    }
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+  console.log("PASS: P12 attestation guidance & P14 deduplicated npm/Arch/Chocolatey scripts");
+}
+
+// ============================================================================
+// 5. R5: scripts/build_pure_zed_release.sh syntax, resolve-tag, sync-version,
+//    and end-to-end build-native version injection + automatic restoration
+// ============================================================================
+{
+  const bashScripts = [
+    "scripts/build_pure_zed_release.sh",
+    "packaging/scripts/install_pinned_tool.sh",
+    "packaging/npm/pack_and_smoke_test_npm.sh",
+    "packaging/npm/publish_npm_tarballs.sh",
+    "packaging/omarchy/build_arch_packages.sh",
+    "packaging/omarchy/sync_omarchy_repo.sh",
+  ];
+  for (const rel of bashScripts) {
+    execFileSync("bash", ["-n", path.join(repoRoot, rel)], { stdio: "pipe" });
+  }
+  for (const rel of [
+    "packaging/install.sh",
+    "packaging/mise-asdf/bin/install",
+    "packaging/mise-asdf/bin/list-all",
+    "packaging/scripts/postinstall.sh",
+    "packaging/scripts/preremove.sh",
+  ]) {
+    execFileSync("sh", ["-n", path.join(repoRoot, rel)], { stdio: "pipe" });
+  }
+
+  const buildScript = path.join(repoRoot, "scripts/build_pure_zed_release.sh");
+  const resolvedTag = execFileSync("bash", [buildScript, "resolve-tag"], { encoding: "utf8" }).trim();
+  assert.match(resolvedTag, /^v\d+\.\d+\.\d+/, `expected valid SemVer tag from resolve-tag, got: ${resolvedTag}`);
+
+  const realVersionInfoPath = path.join(repoRoot, "zed/selfhost/zedc/version_info.zed");
+  const realVersionInfoBefore = await fsp.readFile(realVersionInfoPath, "utf8");
+
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "zed-r5-ver-"));
+  try {
+    // 5a. Direct sync-version positive & negative tests on a temp copy
+    const copyPath = path.join(tmpDir, "version_info.zed");
+    await fsp.writeFile(copyPath, realVersionInfoBefore, "utf8");
+
+    const rSync1 = await runCmd("bash", [buildScript, "sync-version", "--tag", "v0.9.1", "--version-file", copyPath]);
+    assert.equal(rSync1.status, 0, `R5 sync-version v0.9.1 failed: ${rSync1.stderr}`);
+    const after1 = await fsp.readFile(copyPath, "utf8");
+    assert.ok(after1.includes('ZED_TOOL_VERSION: Utf8String = "0.9.1";'), "R5: expected 0.9.1 in synced version_info.zed");
+    assert.ok(!after1.includes('"0.9.0"'), "R5: stale 0.9.0 must be replaced");
+    assert.ok(after1.includes("PortCaps = [];"), "R5: surrounding source must stay intact");
+
+    const rSyncPre = await runCmd("bash", [buildScript, "sync-version", "--tag", "0.9.2-rc.1", "--version-file", copyPath]);
+    assert.equal(rSyncPre.status, 0, `R5 sync-version pre-release failed: ${rSyncPre.stderr}`);
+    assert.ok(
+      (await fsp.readFile(copyPath, "utf8")).includes('ZED_TOOL_VERSION: Utf8String = "0.9.2-rc.1";'),
+      "R5: pre-release SemVer must sync cleanly",
+    );
+
+    // Negative: malformed / injection tags must fail closed and leave file untouched
+    const snapBeforeBad = await fsp.readFile(copyPath, "utf8");
+    for (const badTag of ["", "latest", 'v0.9.1"; rm -rf /', "v0.9"]) {
+      const rBad = await runCmd("bash", [buildScript, "sync-version", "--tag", badTag, "--version-file", copyPath]);
+      assert.notEqual(rBad.status, 0, `R5: invalid tag ${JSON.stringify(badTag)} must fail closed`);
+    }
+    assert.equal(await fsp.readFile(copyPath, "utf8"), snapBeforeBad, "R5: file must be untouched after rejected tags");
+
+    // Negative: missing ZED_TOOL_VERSION declaration must fail closed
+    const badFile = path.join(tmpDir, "missing_const.zed");
+    await fsp.writeFile(badFile, "PortCaps = [];\n", "utf8");
+    const rMissing = await runCmd("bash", [buildScript, "sync-version", "--tag", "v0.9.1", "--version-file", badFile]);
+    assert.notEqual(rMissing.status, 0, "R5: file missing ZED_TOOL_VERSION must fail closed");
+
+    // 5b. End-to-end sandboxed build-native test proving build-native injects
+    //     ZED_TOOL_VERSION BEFORE compiling boot_main.zed and restores the original
+    //     version_info.zed on BOTH success and failure!
+    const fakeRepo = path.join(tmpDir, "fake_repo");
+    await fsp.mkdir(path.join(fakeRepo, "scripts"), { recursive: true });
+    await fsp.mkdir(path.join(fakeRepo, "zed/selfhost/zedc"), { recursive: true });
+    await fsp.mkdir(path.join(fakeRepo, "zed/selfhost/zedc_full"), { recursive: true });
+    await fsp.mkdir(path.join(fakeRepo, "zed/selfhost/stage1_driver"), { recursive: true });
+    await fsp.copyFile(buildScript, path.join(fakeRepo, "scripts/build_pure_zed_release.sh"));
+    await fsp.chmod(path.join(fakeRepo, "scripts/build_pure_zed_release.sh"), 0o755);
+    await fsp.writeFile(path.join(fakeRepo, "LICENSE"), "MIT\n");
+    await fsp.writeFile(path.join(fakeRepo, "README.md"), "# mock\n");
+    await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/zedc/version_info.zed"), realVersionInfoBefore, "utf8");
+    await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/zedc_full/boot_main.zed"), "main() -> int = 0;\n");
+    await fsp.writeFile(
+      path.join(fakeRepo, "zed/selfhost/stage1_driver/rt_shim.c"),
+      "void s1_init_argv(int argc, char **argv) { (void)argc; (void)argv; }\n",
+    );
+    await fsp.writeFile(
+      path.join(fakeRepo, "zed/selfhost/zedc_full/mcp_tty_bridge.c"),
+      "int mcp_tty_stub(void) { return 0; }\n",
+    );
+
+    const observedFile = path.join(tmpDir, "observed_version_info.zed");
+    const mockBoot = path.join(tmpDir, "mock_boot_zedc");
+    await fsp.writeFile(
+      mockBoot,
+      [
+        "#!/usr/bin/env bash",
+        "set -euo pipefail",
+        'if [ "${1:-}" = "emit-obj" ]; then',
+        '  shift',
+        '  if [ "${1:-}" = "--target" ]; then shift 2; fi',
+        '  src="$1"; out="$2"',
+        '  if [[ "$src" == *boot_main.zed ]]; then',
+        `    cp "${path.join(fakeRepo, "zed/selfhost/zedc/version_info.zed")}" "${observedFile}"`,
+        '    if [ "${MOCK_BOOT_FAIL:-0}" = "1" ]; then exit 42; fi',
+        "  fi",
+        '  c_tmp="$(mktemp --suffix=.c)"',
+        '  printf "#include <stdint.h>\\nint64_t zed_main(int64_t m) { (void)m; return 0; }\\n" > "$c_tmp"',
+        '  cc -c "$c_tmp" -o "$out"',
+        '  rm -f "$c_tmp"',
+        "  exit 0",
+        "fi",
+        'echo "mock-boot 0.9.0"',
+        "",
+      ].join("\n"),
+      { mode: 0o755 },
+    );
+
+    const fakeCc = path.join(tmpDir, "mock_cc");
+    await fsp.writeFile(
+      fakeCc,
+      '#!/usr/bin/env bash\nexec cc "$@"\n',
+      { mode: 0o755 },
+    );
+
+    // Success case: during emit-obj of boot_main.zed, version_info.zed MUST contain "0.9.1";
+    // after build-native completes, version_info.zed MUST be restored to realVersionInfoBefore!
+    const rBuildOk = await runCmd("bash", [
+      path.join(fakeRepo, "scripts/build_pure_zed_release.sh"),
+      "build-native",
+      "--target", "x86_64-linux",
+      "--tag", "v0.9.1",
+      "--bootstrap-bin", mockBoot,
+      "--cc", fakeCc,
+      "--out-dir", path.join(tmpDir, "out_ok"),
+      "--stage-dir", path.join(tmpDir, "stage_ok"),
+    ]);
+    assert.equal(rBuildOk.status, 0, `R5 sandbox build-native failed: ${rBuildOk.stderr}`);
+    const observed = await fsp.readFile(observedFile, "utf8");
+    assert.ok(
+      observed.includes('ZED_TOOL_VERSION: Utf8String = "0.9.1";'),
+      `R5: compiler must see injected 0.9.1 during build-native, got:\n${observed}`,
+    );
+    const restoredAfterOk = await fsp.readFile(path.join(fakeRepo, "zed/selfhost/zedc/version_info.zed"), "utf8");
+    assert.equal(restoredAfterOk, realVersionInfoBefore, "R5: version_info.zed must be restored after successful build-native");
+
+    // Failure case: if emit-obj fails mid-build, EXIT trap MUST STILL restore version_info.zed!
+    const rBuildFail = await runCmd("bash", [
+      path.join(fakeRepo, "scripts/build_pure_zed_release.sh"),
+      "build-native",
+      "--target", "x86_64-linux",
+      "--tag", "v0.9.99",
+      "--bootstrap-bin", mockBoot,
+      "--cc", fakeCc,
+      "--out-dir", path.join(tmpDir, "out_fail"),
+      "--stage-dir", path.join(tmpDir, "stage_fail"),
+    ], { env: { ...process.env, MOCK_BOOT_FAIL: "1" } });
+    assert.notEqual(rBuildFail.status, 0, "expected sandbox failure build to exit non-zero");
+    const observedFail = await fsp.readFile(observedFile, "utf8");
+    assert.ok(observedFail.includes('ZED_TOOL_VERSION: Utf8String = "0.9.99";'), "R5: expected 0.9.99 injected before failure");
+    const restoredAfterFail = await fsp.readFile(path.join(fakeRepo, "zed/selfhost/zedc/version_info.zed"), "utf8");
+    assert.equal(restoredAfterFail, realVersionInfoBefore, "R5: version_info.zed must be restored even when build-native fails");
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+
+  // Real repo version_info.zed was never touched
+  assert.equal(await fsp.readFile(realVersionInfoPath, "utf8"), realVersionInfoBefore);
+  console.log("PASS: R5 shell syntax, resolve-tag, sync-version, and build-native injection/restore");
+}
+
+console.log("ALL_CI_SUPPLY_CHAIN_P7_P8_P14_TESTS_PASSED");
