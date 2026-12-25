@@ -1,0 +1,357 @@
+//! Verified `rt_shim.c` ABI layout constants, canonical fast-path hot/cold split builders, and encoding
+//! helpers for `x64_v11_inline_rc_farr.zed` (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, append_ints, fits_i8};
+import encode.{encode_branch_short_into, encode_inst_into};
+import inst.{CC, OP, REG, X64Inst, inst_mem, inst_ri, inst_rr, mk_inst};
+import x64_enc_consts.{WIDTH};
+
+/// Exact memory layout & bitmask constants verified verbatim against `zed/selfhost/stage1_driver/rt_shim.c`:
+/// - `S1RcHdr` (`rc`, `meta`) at `p - 16` / `p - 8` (`rt_shim.c:282-294`)
+/// - `S1_RC_IMMORTAL == UINT64_MAX == -1` (`rt_shim.c:234`), `s1_is_unique`: `rc == 1` (`rt_shim.c:305-307`)
+/// - `S1_KIND_ARR == 1`, `elem_rc` bit `8`, `S1_ARR_META_WIDE_TRIE == 4096`,
+///   `S1_ARR_META_SHARED_COW == 8192`, `S1_ARR_META_FLAT == 16384`, exact scalar flat meta `0x4001 == 16385`
+///   (`rt_shim.c:242-248,392,4978,5973`)
+/// - `S1StrictHdr` (`magic = 0x5A45445254303031`, `payload_bytes`) at `p - 32` / `p - 24`
+///   (`rt_shim.c:696-705`)
+/// - `S1Arr` (`len` +0, `u.f.cap` +8, `u.f.data` +16, `sizeof == 24`) (`rt_shim.c:815-823,12848`)
+S1_ABI = {
+    #rc_off -> -16,
+    #meta_off -> -8,
+    #strict_magic_off -> -32,
+    #strict_size_off -> -24,
+    #rc_immortal -> -1,
+    #rc_unique -> 1,
+    #kind_mask -> 7,
+    #kind_arr -> 1,
+    #elem_rc_bit -> 8,
+    #wtrie_meta_bit -> 4096,
+    #shared_cow_meta_bit -> 8192,
+    #flat_meta_bit -> 16384,
+    #flat_scalar_meta -> 16385,
+    #flat_rc_meta -> 16393,
+    #arr_len_off -> 0,
+    #arr_cap_off -> 8,
+    #arr_data_off -> 16,
+    #arr_elem_shift -> 3,
+    #strict_magic -> 6504680357197000753,
+};
+
+/// Rewritable runtime call target classifications for `x64_v11_inline_rc_farr_unit`.
+INLINE_CALL_KIND = {
+    #none -> 0,
+    #rc_dup -> 1,
+    #rc_drop -> 2,
+    #farr_get_i64 -> 3,
+    #farr_get_checked -> 4,
+    #farr_set_i64 -> 5,
+    #farr_set_checked -> 6,
+    #farr_len -> 7,
+    #rejected_elem_rc -> -1,
+};
+
+/// Result of emitting a standalone self-contained inline fast-path x86-64 snippet.
+struct InlineFastEmit { code: [int], reloc_offs: [int], hot_bytes: int, cold_bytes: int, has_cold_call: bool }
+
+/// Hot-body / out-of-line cold-stub split emitted when rewriting `call rel32` in a function stream.
+struct InlineSplitEmit {
+    hot: [int],
+    cold_jccs: [int],
+    cold: [int],
+    cold_call_rel: int,
+    cold_jmp_done: int,
+    has_cold: bool,
+}
+
+/// Configuration flags gating `x64_v11_inline_rc_farr_unit_cfg`.
+struct InlineRcFarrCfg { hot_loops_only: bool, strict_rt: bool }
+
+/// Per-pass rewrite counters reported by `x64_v11_inline_rc_farr_unit` and `x64_v11_inline_rc_farr_unit_cfg`.
+struct InlineRcFarrStats {
+    rc_dup_inlined: int,
+    rc_drop_inlined: int,
+    farr_get_inlined: int,
+    farr_set_inlined: int,
+    farr_len_inlined: int,
+    cold_stubs_emitted: int,
+    calls_skipped_cold: int,
+    calls_skipped_elem_rc: int,
+}
+
+/// Returns zero-initialized V22 inline RC / flat-array rewrite statistics.
+inline_rc_farr_stats_zero() -> InlineRcFarrStats = InlineRcFarrStats(
+    rc_dup_inlined: 0,
+    rc_drop_inlined: 0,
+    farr_get_inlined: 0,
+    farr_set_inlined: 0,
+    farr_len_inlined: 0,
+    cold_stubs_emitted: 0,
+    calls_skipped_cold: 0,
+    calls_skipped_elem_rc: 0,
+);
+
+/// Returns default configuration (`hot_loops_only = true`, `strict_rt = false`).
+inline_rc_farr_default_cfg() -> InlineRcFarrCfg = InlineRcFarrCfg(hot_loops_only: true, strict_rt: false);
+
+/// Returns `true` iff GPR [r] is a valid non-frame-pointer register (`0..=15`, `!= rsp`, `!= rbp`).
+v22_reg_ok(r: int) -> bool = r >= 0 && r <= 15 && r != REG[#rsp] && r != REG[#rbp];
+
+/// Encodes one canonical [X64Inst] into a fresh byte array, returning `[]` on `#invalidInst`.
+v22_enc1(inst: X64Inst) -> [int] = encode_inst_into([], inst) else #invalidInst -> @sentinel [];
+
+/// Appends a sequence of canonical `X64Inst`s onto [buf].
+v22_enc_seq(buf: [int], xs: [X64Inst]) -> [int] = loop k {
+    initial .out = buf;
+    while k < xs.len;
+    out' = encode_inst_into(out, xs[k]) else #invalidInst -> @sentinel out;
+}.out;
+
+/// Encodes a forward `jcc` jumping over [skip_bytes] using canonical 2-byte `rel8` when in range.
+v22_enc_jcc_fwd(cc: int, skip_bytes: int) -> [int] {
+    ins = mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, cc, skip_bytes, 0);
+    if fits_i8(skip_bytes) { encode_branch_short_into([], ins) else #invalidInst -> @sentinel [] } else {
+        v22_enc1(ins)
+    }
+}
+
+/// Encodes a forward `jmp` jumping over [skip_bytes] using canonical 2-byte `rel8` when in range.
+v22_enc_jmp_fwd(skip_bytes: int) -> [int] {
+    ins = mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, skip_bytes, 0);
+    if fits_i8(skip_bytes) { encode_branch_short_into([], ins) else #invalidInst -> @sentinel [] } else {
+        v22_enc1(ins)
+    }
+}
+
+/// Appends a `jcc rel32` placeholder targeting `.cold`, returning `(buf, patch_off)`.
+local push_jcc_cold(buf: [int], cc: int) -> ([int], int) {
+    b1 = append_ints(buf, v22_enc1(mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, cc, 0, 0)));
+    (b1, b1.len - WIDTH[#imm32_bytes])
+}
+
+/// Builds the 24-byte call-free inline `s1_rc_dup` fast path for `(ptr_reg, tmp_reg)`:
+/// `test ptr, ptr; je .done; mov tmp, [ptr-16]; test tmp, tmp; jle .done;`
+/// `add tmp, 1; jo .done; mov [ptr-16], tmp`.
+v22_build_rc_dup_bytes(ptr_reg: int, tmp_reg: int) -> [int] {
+    m_st = v22_enc1(inst_mem(OP[#store_mem], ptr_reg, tmp_reg, S1_ABI[#rc_off]));
+    j_ov = v22_enc_jcc_fwd(CC[#o], m_st.len);
+    t2 = append_ints(append_ints(v22_enc1(inst_ri(OP[#add_ri], tmp_reg, 1)), j_ov), m_st);
+    j_le = v22_enc_jcc_fwd(CC[#le], t2.len);
+    t1_head = v22_enc_seq(
+        [],
+        [inst_mem(OP[#load_mem], tmp_reg, ptr_reg, S1_ABI[#rc_off]), inst_rr(OP[#test_rr], tmp_reg, tmp_reg)],
+    );
+    t1 = append_ints(append_ints(t1_head, j_le), t2);
+    j_z = v22_enc_jcc_fwd(CC[#e], t1.len);
+    append_ints(append_ints(v22_enc1(inst_rr(OP[#test_rr], ptr_reg, ptr_reg)), j_z), t1)
+}
+
+/// Builds cold `s1_rc_drop` call prefix + `call rel32` (marshaling `ptr_reg -> rdi` when needed).
+v22_build_rc_drop_cold_body(ptr_reg: int) -> ([int], int) {
+    pre = if ptr_reg == REG[#rdi] then [] else v22_enc1(inst_rr(OP[#mov_rr], REG[#rdi], ptr_reg));
+    c_ins = v22_enc1(mk_inst(OP[#call_rel32], 0, 0, 0, 0, 0, 0, 0));
+    (append_ints(pre, c_ins), pre.len + 1)
+}
+
+/// Builds hot/cold split for `s1_rc_drop` (`sub tmp, 1; jbe .cold; jl .done; mov [ptr-16], tmp`).
+v22_build_rc_drop_split(ptr_reg: int, tmp_reg: int) -> InlineSplitEmit {
+    m_st = v22_enc1(inst_mem(OP[#store_mem], ptr_reg, tmp_reg, S1_ABI[#rc_off]));
+    j_imm = v22_enc_jcc_fwd(CC[#l], m_st.len);
+    mid = v22_enc_seq(
+        [],
+        [inst_mem(OP[#load_mem], tmp_reg, ptr_reg, S1_ABI[#rc_off]), inst_ri(OP[#sub_ri], tmp_reg, 1)],
+    );
+    (mid_jc, j_cold_off) = push_jcc_cold(mid, CC[#be]);
+    t1 = append_ints(append_ints(mid_jc, j_imm), m_st);
+    p_test = v22_enc1(inst_rr(OP[#test_rr], ptr_reg, ptr_reg));
+    j_z = v22_enc_jcc_fwd(CC[#e], t1.len);
+    hot = append_ints(append_ints(p_test, j_z), t1);
+    (c_body, c_rel) = v22_build_rc_drop_cold_body(ptr_reg);
+    c_jmp = v22_enc1(mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
+    InlineSplitEmit(
+        hot:,
+        cold_jccs: [p_test.len + j_z.len + j_cold_off],
+        cold: append_ints(c_body, c_jmp),
+        cold_call_rel: c_rel,
+        cold_jmp_done: c_body.len + 1,
+        has_cold: true,
+    )
+}
+
+/// Builds cold call body for `s1_arr_get*`, marshaling `(arr_reg, idx_reg) -> (rdi, rsi)` and return reg.
+v22_build_farr_get_cold_body(arr_reg: int, idx_reg: int, dst_reg: int, tmp_reg: int, checked_word: bool) -> (
+    [int],
+    int,
+) {
+    pre = if arr_reg == REG[#rdi] && idx_reg == REG[#rsi] { [] } else if arr_reg == REG[#rsi] {
+        b0 = v22_enc1(inst_rr(OP[#mov_rr], tmp_reg, arr_reg));
+        b1 = if idx_reg == REG[#rsi] then b0 else append_ints(
+            b0,
+            v22_enc1(inst_rr(OP[#mov_rr], REG[#rsi], idx_reg)),
+        );
+        append_ints(b1, v22_enc1(inst_rr(OP[#mov_rr], REG[#rdi], tmp_reg)))
+    } else if idx_reg == REG[#rdi] {
+        v22_enc_seq([], [inst_rr(OP[#mov_rr], REG[#rsi], idx_reg), inst_rr(OP[#mov_rr], REG[#rdi], arr_reg)])
+    } else {
+        b0 = if arr_reg == REG[#rdi] then [] else v22_enc1(inst_rr(OP[#mov_rr], REG[#rdi], arr_reg));
+        if idx_reg == REG[#rsi] then b0 else append_ints(
+            b0,
+            v22_enc1(inst_rr(OP[#mov_rr], REG[#rsi], idx_reg)),
+        )
+    };
+    c_ins = v22_enc1(mk_inst(OP[#call_rel32], 0, 0, 0, 0, 0, 0, 0));
+    ret_r = if checked_word then REG[#rdx] else REG[#rax];
+    post = if dst_reg == ret_r then [] else v22_enc1(inst_rr(OP[#mov_rr], dst_reg, ret_r));
+    (append_ints(append_ints(pre, c_ins), post), pre.len + 1)
+}
+
+/// Builds hot/cold split for flat-array scalar `get(arr, idx)` (`checked_word` emits `S1Word (0, val)`).
+v22_build_farr_get_split(
+    arr_reg: int,
+    idx_reg: int,
+    dst_reg: int,
+    tmp_reg: int,
+    checked_word: bool,
+) -> InlineSplitEmit {
+    (b1, j1) = push_jcc_cold(v22_enc1(inst_rr(OP[#test_rr], arr_reg, arr_reg)), CC[#e]);
+    b2 = v22_enc_seq(
+        b1,
+        [
+            inst_mem(OP[#load_mem], tmp_reg, arr_reg, S1_ABI[#meta_off]),
+            inst_ri(OP[#cmp_ri], tmp_reg, S1_ABI[#flat_scalar_meta]),
+        ],
+    );
+    (b3, j2) = push_jcc_cold(b2, CC[#ne]);
+    b4 = v22_enc_seq(
+        b3,
+        [
+            inst_mem(OP[#load_mem], tmp_reg, arr_reg, S1_ABI[#arr_len_off]),
+            inst_rr(OP[#cmp_rr], idx_reg, tmp_reg),
+        ],
+    );
+    (b5, j3) = push_jcc_cold(b4, CC[#ae]);
+    b6 = v22_enc_seq(
+        b5,
+        [
+            inst_mem(OP[#load_mem], tmp_reg, arr_reg, S1_ABI[#arr_data_off]),
+            mk_inst(OP[#load_sib], dst_reg, tmp_reg, idx_reg, S1_ABI[#arr_elem_shift], 0, 0, 0),
+        ],
+    );
+    hot = if checked_word then append_ints(
+        b6,
+        v22_enc1(inst_rr(EXT_OP[#xor32_rr], REG[#rax], REG[#rax])),
+    ) else b6;
+    (c_body, c_rel) = v22_build_farr_get_cold_body(arr_reg, idx_reg, dst_reg, tmp_reg, checked_word);
+    c_jmp = v22_enc1(mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
+    InlineSplitEmit(
+        hot:,
+        cold_jccs: [j1, j2, j3],
+        cold: append_ints(c_body, c_jmp),
+        cold_call_rel: c_rel,
+        cold_jmp_done: c_body.len + 1,
+        has_cold: true,
+    )
+}
+
+/// Builds hot/cold split for scalar `elem_rc == 0` flat-array `rc == 1` in-place `set(arr, idx, val)`.
+v22_build_farr_set_split(
+    arr_reg: int,
+    idx_reg: int,
+    val_reg: int,
+    tmp_reg: int,
+    checked_word: bool,
+) -> InlineSplitEmit {
+    (b1, j1) = push_jcc_cold(v22_enc1(inst_rr(OP[#test_rr], arr_reg, arr_reg)), CC[#e]);
+    b2 = v22_enc_seq(
+        b1,
+        [
+            inst_mem(OP[#load_mem], tmp_reg, arr_reg, S1_ABI[#meta_off]),
+            inst_ri(OP[#cmp_ri], tmp_reg, S1_ABI[#flat_scalar_meta]),
+        ],
+    );
+    (b3, j2) = push_jcc_cold(b2, CC[#ne]);
+    b4 = v22_enc_seq(
+        b3,
+        [
+            inst_mem(OP[#load_mem], tmp_reg, arr_reg, S1_ABI[#rc_off]),
+            inst_ri(OP[#cmp_ri], tmp_reg, S1_ABI[#rc_unique]),
+        ],
+    );
+    (b5, j3) = push_jcc_cold(b4, CC[#ne]);
+    b6 = v22_enc_seq(
+        b5,
+        [
+            inst_mem(OP[#load_mem], tmp_reg, arr_reg, S1_ABI[#arr_len_off]),
+            inst_rr(OP[#cmp_rr], idx_reg, tmp_reg),
+        ],
+    );
+    (b7, j4) = push_jcc_cold(b6, CC[#ae]);
+    b8 = v22_enc_seq(
+        b7,
+        [
+            inst_mem(OP[#load_mem], tmp_reg, arr_reg, S1_ABI[#arr_data_off]),
+            mk_inst(EXT_OP[#lea_sib], tmp_reg, tmp_reg, idx_reg, S1_ABI[#arr_elem_shift], 0, 0, 0),
+            inst_mem(OP[#store_mem], tmp_reg, val_reg, 0),
+        ],
+    );
+    hot = if checked_word {
+        v22_enc_seq(
+            b8,
+            [inst_rr(EXT_OP[#xor32_rr], REG[#rax], REG[#rax]), inst_rr(OP[#mov_rr], REG[#rdx], arr_reg)],
+        )
+    } else { append_ints(b8, v22_enc1(inst_rr(OP[#mov_rr], REG[#rax], arr_reg))) };
+    c_call = v22_enc1(mk_inst(OP[#call_rel32], 0, 0, 0, 0, 0, 0, 0));
+    c_jmp = v22_enc1(mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
+    InlineSplitEmit(
+        hot:,
+        cold_jccs: [j1, j2, j3, j4],
+        cold: append_ints(c_call, c_jmp),
+        cold_call_rel: 1,
+        cold_jmp_done: c_call.len + 1,
+        has_cold: true,
+    )
+}
+
+/// Builds the 10-byte call-free inline `s1_arr_len(arr)` fast path (`arr == 0 ? 0 : [arr + 0]`).
+v22_build_farr_len_bytes(arr_reg: int, dst_reg: int) -> [int] {
+    m_ld = v22_enc1(inst_mem(OP[#load_mem], dst_reg, arr_reg, S1_ABI[#arr_len_off]));
+    j_z = v22_enc_jcc_fwd(CC[#e], m_ld.len);
+    head = if dst_reg == arr_reg { v22_enc1(inst_rr(OP[#test_rr], arr_reg, arr_reg)) } else {
+        v22_enc_seq(
+            [],
+            [inst_rr(EXT_OP[#xor32_rr], dst_reg, dst_reg), inst_rr(OP[#test_rr], arr_reg, arr_reg)],
+        )
+    };
+    append_ints(append_ints(head, j_z), m_ld)
+}
+
+/// Builds the hot/cold split for a classified `INLINE_CALL_KIND` SysV runtime call.
+v22_split_for_kind(kind: int) -> InlineSplitEmit = if kind == INLINE_CALL_KIND[#rc_dup] {
+    InlineSplitEmit(
+        hot: v22_build_rc_dup_bytes(REG[#rdi], REG[#r10]),
+        cold_jccs: [],
+        cold: [],
+        cold_call_rel: -1,
+        cold_jmp_done: -1,
+        has_cold: false,
+    )
+} else if kind == INLINE_CALL_KIND[#rc_drop] { v22_build_rc_drop_split(REG[#rdi], REG[#r10]) } else if kind
+    == INLINE_CALL_KIND[#farr_get_i64] {
+    v22_build_farr_get_split(REG[#rdi], REG[#rsi], REG[#rax], REG[#r10], false)
+} else if kind == INLINE_CALL_KIND[#farr_get_checked] {
+    v22_build_farr_get_split(REG[#rdi], REG[#rsi], REG[#rdx], REG[#r10], true)
+} else if kind == INLINE_CALL_KIND[#farr_set_i64] {
+    v22_build_farr_set_split(REG[#rdi], REG[#rsi], REG[#rdx], REG[#r10], false)
+} else if kind == INLINE_CALL_KIND[#farr_set_checked] {
+    v22_build_farr_set_split(REG[#rdi], REG[#rsi], REG[#rdx], REG[#r10], true)
+} else {
+    InlineSplitEmit(
+        hot: v22_build_farr_len_bytes(REG[#rdi], REG[#rax]),
+        cold_jccs: [],
+        cold: [],
+        cold_call_rel: -1,
+        cold_jmp_done: -1,
+        has_cold: false,
+    )
+};
