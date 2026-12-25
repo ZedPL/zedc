@@ -1,0 +1,713 @@
+//! Deterministic LSM-Tree Storage Engine with MVCC, Bloom Filters, 4-Way K-Merge Compaction, and
+//! Range-Tombstone Point/Scan Queries (`PortCaps = []`).
+//!
+//! Self-contained flat-arena LSM engine: MemTable ingestion with heapsort flush to L0 SSTables, per-SSTable
+//! fence pointers and Kirsch-Mitzenmacher Bloom filters, 4-way k-merge compaction (L0 -> L1 -> L2) with MVCC
+//! snapshot-bucket GC and range-tombstone GC, plus multi-snapshot point lookups and multi-way merge range
+//! scans with FNV-1a 64-bit checksums.
+
+PortCaps = [];
+
+local MEM_CAP: int = 512;
+
+local MAX_SST: int = 64;
+
+local POOL_CAP: int = 131072;
+
+local BLOOM_WORDS: int = 128;
+
+local BLOOM_BITS: int = 3840;
+
+local BLOOM_K: int = 5;
+
+local MAX_RT: int = 256;
+
+local MAX_SNAPS: int = 4;
+
+local MAX_MERGE: int = 32;
+
+local KEY_SPACE: int = 8192;
+
+local N_WRITES: int = 16500;
+
+local N_LOOKUPS: int = 65536;
+
+local N_SCANS: int = 1024;
+
+local BASE_ROUNDS: int = 4;
+
+local KIND_PUT: int = 1;
+
+local KIND_DEL: int = 2;
+
+local U32_MASK: int = 4294967295;
+
+local LCG_MASK: int = 2147483647;
+
+/// Split-limb 64-bit FNV-1a digest state.
+struct Hash64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// Flat-arena LSM-tree storage engine with MemTable, SSTables, Bloom filters, and MVCC state.
+struct Lsm {
+    mem_k: [int] = [],
+    mem_seq: [int] = [],
+    mem_kind: [int] = [],
+    mem_val: [int] = [],
+    sst_live: [int] = [],
+    sst_lvl: [int] = [],
+    sst_off: [int] = [],
+    sst_len: [int] = [],
+    sst_min: [int] = [],
+    sst_max: [int] = [],
+    pool_k: [int] = [],
+    pool_seq: [int] = [],
+    pool_kind: [int] = [],
+    pool_val: [int] = [],
+    bloom: [int] = [],
+    rt_lo: [int] = [],
+    rt_hi: [int] = [],
+    rt_seq: [int] = [],
+    snaps: [int] = [],
+    st: [int] = [],
+}
+
+/// Point lookup result with Bloom filter and range-tombstone telemetry.
+struct GetRes {
+    found: int = 0,
+    val: int = 0,
+    probes: int = 0,
+    rejects: int = 0,
+    fp: int = 0,
+    rt_masked: int = 0,
+}
+
+/// Multi-way range scan aggregate and strict order verification result.
+struct ScanRes { cnt: int = 0, vsum: int = 0, order_ok: int = 1, h: Hash64 = Hash64() }
+
+local gi(a: [int], i: int) -> int = if i >= 0 && i < a.len { a[i] } else { 0 };
+
+local si(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local zeros_i(n: int) -> [int] = for _i in 0..<n { 0 };
+
+local lcg_next(s: int) -> int = bitAnd(s * 1103515245 + 12345, LCG_MASK);
+
+local fnv64_i64(h: Hash64, v: int) -> Hash64 {
+    r = loop k {
+        initial .hi = h.hi;
+        initial .lo = h.lo;
+        while k < 8;
+        x = bitXor(lo, bitAnd(shr(v, k * 8), 255));
+        p = x * 435;
+        nhi = bitAnd(hi * 435 + bitAnd(x, 16777215) * 256 + shr(p, 32), U32_MASK);
+        (hi', lo') = (nhi, bitAnd(p, U32_MASK));
+    };
+    Hash64(hi: r.hi, lo: r.lo)
+}
+
+local fnv64_hex(h: Hash64) -> Utf8String = loop i {
+    initial .out = "";
+    while i < 16;
+    d = bitAnd(shr(if i < 8 { h.hi } else { h.lo }, (7 - bitAnd(i, 7)) * 4), 15);
+    out' = out ++ "0123456789abcdef".slice(d, d + 1);
+}.out;
+
+local parse_scale(s: Utf8String) -> int {
+    bs = s.bytes();
+    r = loop i {
+        initial .acc = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bitAnd(bs[i], 255);
+        valid = b >= 48 && b <= 57 && acc <= 100000;
+        (ok', acc') = (valid, if valid { acc * 10 + (b - 48) } else { acc });
+    };
+    if r.ok && r.acc > 0 && r.acc <= 100000 { r.acc } else { 1 }
+}
+
+local mix32(x: int) -> int {
+    u = bitAnd(x, U32_MASK);
+    x1 = bitAnd(bitXor(u, shr(u, 16)) * 73244475, U32_MASK);
+    x2 = bitAnd(bitXor(x1, shr(x1, 16)) * 73244475, U32_MASK);
+    bitAnd(bitXor(x2, shr(x2, 16)), U32_MASK)
+}
+
+local bloom_add(bloom0: [int], sid: int, key: int) -> [int] {
+    h1 = mix32(key + 1);
+    h2 = bitOr(mix32(bitXor(key, 1659022364)), 1);
+    base = sid * BLOOM_WORDS;
+    loop j {
+        initial .bloom = bloom0;
+        while j < BLOOM_K;
+        pos = bitAnd(h1 + j * h2, U32_MASK) mod BLOOM_BITS;
+        idx = base + pos / 30;
+        bloom' = si(bloom, idx, bitOr(gi(bloom, idx), shl(1, pos mod 30)));
+    }.bloom
+}
+
+local bloom_test(bloom: [int], sid: int, key: int) -> int {
+    h1 = mix32(key + 1);
+    h2 = bitOr(mix32(bitXor(key, 1659022364)), 1);
+    base = sid * BLOOM_WORDS;
+    loop j {
+        initial .hit = 1;
+        while j < BLOOM_K && hit == 1;
+        pos = bitAnd(h1 + j * h2, U32_MASK) mod BLOOM_BITS;
+        idx = base + pos / 30;
+        hit' = if bitAnd(gi(bloom, idx), shl(1, pos mod 30)) == 0 { 0 } else { 1 };
+    }.hit
+}
+
+local entry_gt(k1: int, s1: int, k2: int, s2: int) -> bool = k1 > k2 || k1 == k2 && s1 < s2;
+
+local entry_lt(k1: int, s1: int, k2: int, s2: int) -> bool = k1 < k2 || k1 == k2 && s1 > s2;
+
+local mem_sift_down(mk0: [int], ms0: [int], md0: [int], mv0: [int], root: int, end: int) -> (
+    [int],
+    [int],
+    [int],
+    [int],
+) {
+    r = loop _i {
+        initial .mk = mk0;
+        initial .ms = ms0;
+        initial .md = md0;
+        initial .mv = mv0;
+        initial .cur = root;
+        initial .done = 0;
+        while done == 0 && cur * 2 + 1 < end;
+        left = cur * 2 + 1;
+        right = left + 1;
+        b1 = if entry_gt(gi(mk, left), gi(ms, left), gi(mk, cur), gi(ms, cur)) { left } else { cur };
+        best = if right < end && entry_gt(gi(mk, right), gi(ms, right), gi(mk, b1), gi(ms, b1)) {
+            right
+        } else { b1 };
+        (mk', ms', md', mv', cur', done') = if best == cur { (mk, ms, md, mv, cur, 1) } else {
+            (
+                si(si(mk, cur, gi(mk, best)), best, gi(mk, cur)),
+                si(si(ms, cur, gi(ms, best)), best, gi(ms, cur)),
+                si(si(md, cur, gi(md, best)), best, gi(md, cur)),
+                si(si(mv, cur, gi(mv, best)), best, gi(mv, cur)),
+                best,
+                0,
+            )
+        };
+    };
+    (r.mk, r.ms, r.md, r.mv)
+}
+
+local mem_sort(e: Lsm, n: int) -> Lsm = if n <= 1 { e } else {
+    h1 = loop _i {
+        initial .mk = e.mem_k;
+        initial .ms = e.mem_seq;
+        initial .md = e.mem_kind;
+        initial .mv = e.mem_val;
+        initial .start = n / 2 - 1;
+        while start >= 0;
+        (nmk, nms, nmd, nmv) = mem_sift_down(mk, ms, md, mv, start, n);
+        (mk', ms', md', mv', start') = (nmk, nms, nmd, nmv, start - 1);
+    };
+    h2 = loop _i {
+        initial .mk = h1.mk;
+        initial .ms = h1.ms;
+        initial .md = h1.md;
+        initial .mv = h1.mv;
+        initial .end = n - 1;
+        while end > 0;
+        smk = si(si(mk, 0, gi(mk, end)), end, gi(mk, 0));
+        sms = si(si(ms, 0, gi(ms, end)), end, gi(ms, 0));
+        smd = si(si(md, 0, gi(md, end)), end, gi(md, 0));
+        smv = si(si(mv, 0, gi(mv, end)), end, gi(mv, 0));
+        (nmk, nms, nmd, nmv) = mem_sift_down(smk, sms, smd, smv, 0, end);
+        (mk', ms', md', mv', end') = (nmk, nms, nmd, nmv, end - 1);
+    };
+    e with { mem_k = h2.mk, mem_seq = h2.ms, mem_kind = h2.md, mem_val = h2.mv }
+};
+
+local snap_bucket(snaps: [int], n_snaps: int, seq: int) -> int = loop _i {
+    initial .b = 0;
+    while b < n_snaps && seq > gi(snaps, b);
+    b' = b + 1;
+}.b;
+
+local rt_max_seq(e: Lsm, key: int, snap_ts: int) -> int {
+    n_rt = gi(e.st, 4);
+    loop i {
+        initial .best = 0;
+        while i < n_rt;
+        s = gi(e.rt_seq, i);
+        best' = if s <= snap_ts && s > best && gi(e.rt_lo, i) <= key && key < gi(e.rt_hi, i) { s } else {
+            best
+        };
+    }.best
+}
+
+local rt_covered_same_bucket(e: Lsm, key: int, seq: int, b: int) -> bool {
+    n_rt = gi(e.st, 4);
+    n_snaps = gi(e.st, 5);
+    loop i {
+        initial .hit = false;
+        while i < n_rt && !hit;
+        s = gi(e.rt_seq, i);
+        hit' = s > seq
+            && gi(e.rt_lo, i) <= key
+            && key < gi(e.rt_hi, i)
+            && snap_bucket(e.snaps, n_snaps, s) == b;
+    }.hit
+}
+
+local lower_bound_k(arr: [int], lo: int, hi: int, key: int) -> int = loop _i {
+    initial .l = lo;
+    initial .r = hi;
+    while l < r;
+    m = l + (r - l) / 2;
+    (l', r') = if gi(arr, m) < key { (m + 1, r) } else { (l, m) };
+}.l;
+
+local pick_4way_win(
+    pk: [int],
+    ps: [int],
+    p0: int,
+    e0: int,
+    p1: int,
+    e1: int,
+    p2: int,
+    e2: int,
+    p3: int,
+    e3: int,
+) -> int {
+    (w0, k0, s0) = if p0 < e0 { (0, gi(pk, p0), gi(ps, p0)) } else { (-1, 0, 0) };
+    (w1, k1, s1) = if p1 < e1 && (w0 < 0 || entry_lt(gi(pk, p1), gi(ps, p1), k0, s0)) {
+        (1, gi(pk, p1), gi(ps, p1))
+    } else { (w0, k0, s0) };
+    (w2, k2, s2) = if p2 < e2 && (w1 < 0 || entry_lt(gi(pk, p2), gi(ps, p2), k1, s1)) {
+        (2, gi(pk, p2), gi(ps, p2))
+    } else { (w1, k1, s1) };
+    if p3 < e3 && (w2 < 0 || entry_lt(gi(pk, p3), gi(ps, p3), k2, s2)) { 3 } else { w2 }
+}
+
+local compact_level(e: Lsm, src_lvl: int) -> Lsm {
+    n_sst = gi(e.st, 2);
+    f = loop i {
+        initial .s0 = -1;
+        initial .s1 = -1;
+        initial .s2 = -1;
+        initial .s3 = -1;
+        initial .cnt = 0;
+        while i < n_sst && cnt < 4;
+        hit = gi(e.sst_live, i) == 1 && gi(e.sst_lvl, i) == src_lvl;
+        (s0', s1', s2', s3', cnt') = if !hit { (s0, s1, s2, s3, cnt) } else if cnt == 0 {
+            (i, s1, s2, s3, 1)
+        } else if cnt == 1 { (s0, i, s2, s3, 2) } else if cnt == 2 { (s0, s1, i, s3, 3) } else {
+            (s0, s1, s2, i, 4)
+        };
+    };
+    if f.cnt < 4 { e } else {
+        out_sid = gi(e.st, 2);
+        out_off = gi(e.st, 3);
+        n_snaps = gi(e.st, 5);
+        m = loop _i {
+            initial .p0 = gi(e.sst_off, f.s0);
+            initial .e0 = gi(e.sst_off, f.s0) + gi(e.sst_len, f.s0);
+            initial .p1 = gi(e.sst_off, f.s1);
+            initial .e1 = gi(e.sst_off, f.s1) + gi(e.sst_len, f.s1);
+            initial .p2 = gi(e.sst_off, f.s2);
+            initial .e2 = gi(e.sst_off, f.s2) + gi(e.sst_len, f.s2);
+            initial .p3 = gi(e.sst_off, f.s3);
+            initial .e3 = gi(e.sst_off, f.s3) + gi(e.sst_len, f.s3);
+            initial .pk = e.pool_k;
+            initial .ps = e.pool_seq;
+            initial .pd = e.pool_kind;
+            initial .pv = e.pool_val;
+            initial .bl = e.bloom;
+            initial .out_pos = out_off;
+            initial .has_prev = 0;
+            initial .prev_k = 0;
+            initial .prev_b = -1;
+            initial .gv = 0;
+            initial .gr = 0;
+            while p0 < e0 || p1 < e1 || p2 < e2 || p3 < e3;
+            win = pick_4way_win(pk, ps, p0, e0, p1, e1, p2, e2, p3, e3);
+            idx = if win == 0 { p0 } else if win == 1 { p1 } else if win == 2 { p2 } else { p3 };
+            (p0', p1', p2', p3') = (
+                if win == 0 { p0 + 1 } else { p0 },
+                if win == 1 { p1 + 1 } else { p1 },
+                if win == 2 { p2 + 1 } else { p2 },
+                if win == 3 { p3 + 1 } else { p3 },
+            );
+            k = gi(pk, idx);
+            s = gi(ps, idx);
+            kd = gi(pd, idx);
+            v = gi(pv, idx);
+            b = snap_bucket(e.snaps, n_snaps, s);
+            (pk', ps', pd', pv', bl', out_pos', has_prev', prev_k', prev_b', gv', gr') = if has_prev == 1
+                && k == prev_k
+                && b == prev_b {
+                (pk, ps, pd, pv, bl, out_pos, has_prev, prev_k, prev_b, gv + 1, gr)
+            } else if rt_covered_same_bucket(e, k, s, b) {
+                (pk, ps, pd, pv, bl, out_pos, has_prev, prev_k, prev_b, gv, gr + 1)
+            } else {
+                (
+                    si(pk, out_pos, k),
+                    si(ps, out_pos, s),
+                    si(pd, out_pos, kd),
+                    si(pv, out_pos, v),
+                    bloom_add(bl, out_sid, k),
+                    out_pos + 1,
+                    1,
+                    k,
+                    b,
+                    gv,
+                    gr,
+                )
+            };
+        };
+        slive0 = si(si(si(si(e.sst_live, f.s0, 0), f.s1, 0), f.s2, 0), f.s3, 0);
+        out_len = m.out_pos - out_off;
+        cslot = if src_lvl == 0 { 7 } else { 8 };
+        st0 = si(si(si(e.st, 9, gi(e.st, 9) + m.gv), 10, gi(e.st, 10) + m.gr), cslot, gi(e.st, cslot) + 1);
+        if out_len > 0 {
+            e with {
+                sst_live = si(slive0, out_sid, 1),
+                sst_lvl = si(e.sst_lvl, out_sid, src_lvl + 1),
+                sst_off = si(e.sst_off, out_sid, out_off),
+                sst_len = si(e.sst_len, out_sid, out_len),
+                sst_min = si(e.sst_min, out_sid, gi(m.pk, out_off)),
+                sst_max = si(e.sst_max, out_sid, gi(m.pk, m.out_pos - 1)),
+                pool_k = m.pk,
+                pool_seq = m.ps,
+                pool_kind = m.pd,
+                pool_val = m.pv,
+                bloom = m.bl,
+                st = si(si(st0, 2, out_sid + 1), 3, m.out_pos),
+            }
+        } else {
+            e with {
+                sst_live = slive0,
+                pool_k = m.pk,
+                pool_seq = m.ps,
+                pool_kind = m.pd,
+                pool_val = m.pv,
+                bloom = m.bl,
+                st = st0,
+            }
+        }
+    }
+}
+
+local flush_memtable(e0: Lsm) -> Lsm {
+    n = gi(e0.st, 0);
+    if n <= 0 { e0 } else {
+        e = mem_sort(e0, n);
+        sid = gi(e.st, 2);
+        off = gi(e.st, 3);
+        cp = loop i {
+            initial .pk = e.pool_k;
+            initial .ps = e.pool_seq;
+            initial .pd = e.pool_kind;
+            initial .pv = e.pool_val;
+            initial .bl = e.bloom;
+            while i < n;
+            k = gi(e.mem_k, i);
+            (pk', ps', pd', pv', bl') = (
+                si(pk, off + i, k),
+                si(ps, off + i, gi(e.mem_seq, i)),
+                si(pd, off + i, gi(e.mem_kind, i)),
+                si(pv, off + i, gi(e.mem_val, i)),
+                bloom_add(bl, sid, k),
+            );
+        };
+        st1 = si(si(si(si(e.st, 0, 0), 2, sid + 1), 3, off + n), 6, gi(e.st, 6) + 1);
+        e1 = e with {
+            sst_live = si(e.sst_live, sid, 1),
+            sst_lvl = si(e.sst_lvl, sid, 0),
+            sst_off = si(e.sst_off, sid, off),
+            sst_len = si(e.sst_len, sid, n),
+            sst_min = si(e.sst_min, sid, gi(cp.pk, off)),
+            sst_max = si(e.sst_max, sid, gi(cp.pk, off + n - 1)),
+            pool_k = cp.pk,
+            pool_seq = cp.ps,
+            pool_kind = cp.pd,
+            pool_val = cp.pv,
+            bloom = cp.bl,
+            st = st1,
+        };
+        compact_level(compact_level(e1, 0), 1)
+    }
+}
+
+local lsm_get(e: Lsm, key: int, snap_ts: int) -> GetRes {
+    mem_len = gi(e.st, 0);
+    mp0 = lower_bound_k(e.mem_k, 0, mem_len, key);
+    mp = loop _i {
+        initial .p = mp0;
+        while p < mem_len && gi(e.mem_k, p) == key && gi(e.mem_seq, p) > snap_ts;
+        p' = p + 1;
+    }.p;
+    (bs0, bk0, bv0) = if mp < mem_len && gi(e.mem_k, mp) == key {
+        (gi(e.mem_seq, mp), gi(e.mem_kind, mp), gi(e.mem_val, mp))
+    } else { (0, 0, 0) };
+    n_sst = gi(e.st, 2);
+    q = loop _i {
+        initial .sid = n_sst - 1;
+        initial .bseq = bs0;
+        initial .bkd = bk0;
+        initial .bval = bv0;
+        initial .probes = 0;
+        initial .rejects = 0;
+        initial .fp = 0;
+        while sid >= 0;
+        in_rng = gi(e.sst_live, sid) == 1 && key >= gi(e.sst_min, sid) && key <= gi(e.sst_max, sid);
+        (bseq', bkd', bval', probes', rejects', fp') = if !in_rng {
+            (bseq, bkd, bval, probes, rejects, fp)
+        } else if bloom_test(e.bloom, sid, key) == 0 { (bseq, bkd, bval, probes + 1, rejects + 1, fp) } else {
+            off = gi(e.sst_off, sid);
+            end = off + gi(e.sst_len, sid);
+            p0 = lower_bound_k(e.pool_k, off, end, key);
+            if p0 >= end || gi(e.pool_k, p0) != key { (bseq, bkd, bval, probes + 1, rejects, fp + 1) } else {
+                p1 = loop _j {
+                    initial .p = p0;
+                    while p < end && gi(e.pool_k, p) == key && gi(e.pool_seq, p) > snap_ts;
+                    p' = p + 1;
+                }.p;
+                if p1 < end && gi(e.pool_k, p1) == key && gi(e.pool_seq, p1) > bseq {
+                    (gi(e.pool_seq, p1), gi(e.pool_kind, p1), gi(e.pool_val, p1), probes + 1, rejects, fp)
+                } else { (bseq, bkd, bval, probes + 1, rejects, fp) }
+            }
+        };
+        sid' = sid - 1;
+    };
+    if q.bseq > 0 && q.bkd == KIND_PUT {
+        if rt_max_seq(e, key, snap_ts) > q.bseq {
+            GetRes(found: 0, val: 0, probes: q.probes, rejects: q.rejects, fp: q.fp, rt_masked: 1)
+        } else { GetRes(found: 1, val: q.bval, probes: q.probes, rejects: q.rejects, fp: q.fp, rt_masked: 0) }
+    } else { GetRes(found: 0, val: 0, probes: q.probes, rejects: q.rejects, fp: q.fp, rt_masked: 0) }
+}
+
+local lsm_scan(e: Lsm, lo: int, hi: int, snap_ts: int, h0: Hash64) -> ScanRes {
+    mem_len = gi(e.st, 0);
+    mp = if mem_len > 0 { lower_bound_k(e.mem_k, 0, mem_len, lo) } else { mem_len };
+    has_m = mem_len > 0 && mp < mem_len && gi(e.mem_k, mp) < hi;
+    cur0 = if has_m { si(zeros_i(MAX_MERGE), 0, mp) } else { zeros_i(MAX_MERGE) };
+    end0 = if has_m { si(zeros_i(MAX_MERGE), 0, mem_len) } else { zeros_i(MAX_MERGE) };
+    src0 = zeros_i(MAX_MERGE);
+    nc0 = if has_m { 1 } else { 0 };
+    n_sst = gi(e.st, 2);
+    init = loop sid {
+        initial .cur = cur0;
+        initial .end = end0;
+        initial .src = src0;
+        initial .nc = nc0;
+        while sid < n_sst && nc < MAX_MERGE;
+        ov = gi(e.sst_live, sid) == 1 && gi(e.sst_max, sid) >= lo && gi(e.sst_min, sid) < hi;
+        (cur', end', src', nc') = if !ov { (cur, end, src, nc) } else {
+            off = gi(e.sst_off, sid);
+            eend = off + gi(e.sst_len, sid);
+            p = lower_bound_k(e.pool_k, off, eend, lo);
+            if p < eend && gi(e.pool_k, p) < hi {
+                (si(cur, nc, p), si(end, nc, eend), si(src, nc, 1), nc + 1)
+            } else { (cur, end, src, nc) }
+        };
+    };
+    r = loop _step {
+        initial .cur = init.cur;
+        initial .cnt = 0;
+        initial .vsum = 0;
+        initial .ok = 1;
+        initial .h = h0;
+        initial .has_seen = 0;
+        initial .seen_k = 0;
+        initial .has_out = 0;
+        initial .prev_out = 0;
+        initial .done = 0;
+        while done == 0;
+        w = loop c {
+            initial .win = -1;
+            initial .wk = 0;
+            initial .ws = 0;
+            while c < init.nc;
+            p = gi(cur, c);
+            (win', wk', ws') = if p >= gi(init.end, c) { (win, wk, ws) } else {
+                is_m = gi(init.src, c) == 0;
+                ck = if is_m { gi(e.mem_k, p) } else { gi(e.pool_k, p) };
+                if ck >= hi { (win, wk, ws) } else {
+                    cs = if is_m { gi(e.mem_seq, p) } else { gi(e.pool_seq, p) };
+                    if win < 0 || entry_lt(ck, cs, wk, ws) { (c, ck, cs) } else { (win, wk, ws) }
+                }
+            };
+        };
+        (cur', cnt', vsum', ok', h', has_seen', seen_k', has_out', prev_out', done') = if w.win < 0 {
+            (cur, cnt, vsum, ok, h, has_seen, seen_k, has_out, prev_out, 1)
+        } else {
+            p = gi(cur, w.win);
+            ncur = si(cur, w.win, p + 1);
+            is_m = gi(init.src, w.win) == 0;
+            kd = if is_m { gi(e.mem_kind, p) } else { gi(e.pool_kind, p) };
+            v = if is_m { gi(e.mem_val, p) } else { gi(e.pool_val, p) };
+            if w.ws <= snap_ts && (has_seen == 0 || w.wk != seen_k) {
+                if kd == KIND_PUT && rt_max_seq(e, w.wk, snap_ts) <= w.ws {
+                    nok = if has_out == 1 && w.wk <= prev_out { 0 } else { ok };
+                    nh = fnv64_i64(fnv64_i64(h, w.wk), v);
+                    (ncur, cnt + 1, vsum + v, nok, nh, 1, w.wk, 1, w.wk, 0)
+                } else { (ncur, cnt, vsum, ok, h, 1, w.wk, has_out, prev_out, 0) }
+            } else { (ncur, cnt, vsum, ok, h, has_seen, seen_k, has_out, prev_out, 0) }
+        };
+    };
+    ScanRes(cnt: r.cnt, vsum: r.vsum, order_ok: r.ok, h: r.h)
+}
+
+local lsm_init() -> Lsm = Lsm(
+    mem_k: zeros_i(MEM_CAP),
+    mem_seq: zeros_i(MEM_CAP),
+    mem_kind: zeros_i(MEM_CAP),
+    mem_val: zeros_i(MEM_CAP),
+    sst_live: zeros_i(MAX_SST),
+    sst_lvl: zeros_i(MAX_SST),
+    sst_off: zeros_i(MAX_SST),
+    sst_len: zeros_i(MAX_SST),
+    sst_min: zeros_i(MAX_SST),
+    sst_max: zeros_i(MAX_SST),
+    pool_k: zeros_i(POOL_CAP),
+    pool_seq: zeros_i(POOL_CAP),
+    pool_kind: zeros_i(POOL_CAP),
+    pool_val: zeros_i(POOL_CAP),
+    bloom: zeros_i(MAX_SST * BLOOM_WORDS),
+    rt_lo: zeros_i(MAX_RT),
+    rt_hi: zeros_i(MAX_RT),
+    rt_seq: zeros_i(MAX_RT),
+    snaps: zeros_i(MAX_SNAPS),
+    st: zeros_i(20),
+);
+
+local run_writes(round_idx: int) -> (Lsm, int) {
+    wr = loop w {
+        initial .e = lsm_init();
+        initial .sd = 135792461 + round_idx * 999983;
+        while w < N_WRITES;
+        sd1 = lcg_next(sd);
+        sd2 = lcg_next(sd1);
+        seq = gi(e.st, 1) + 1;
+        e1 = if bitAnd(w, 127) == 127 && gi(e.st, 4) < MAX_RT {
+            lo = shr(sd1, 7) mod (KEY_SPACE - 64);
+            width = 12 + bitAnd(shr(sd2, 7), 31);
+            ri = gi(e.st, 4);
+            e with {
+                rt_lo = si(e.rt_lo, ri, lo),
+                rt_hi = si(e.rt_hi, ri, lo + width),
+                rt_seq = si(e.rt_seq, ri, seq),
+                st = si(si(e.st, 1, seq), 4, ri + 1),
+            }
+        } else {
+            key = if bitAnd(w, 3) == 0 { shr(sd1, 7) mod 1024 } else { shr(sd1, 7) mod KEY_SPACE };
+            is_del = shr(sd2, 7) mod 100 < 16;
+            val = if is_del { 0 } else { bitAnd(shr(sd2, 9), 1048575) + 1 };
+            m = gi(e.st, 0);
+            st_a = si(
+                si(si(e.st, 1, seq), 0, m + 1),
+                19,
+                if is_del { gi(e.st, 19) } else { gi(e.st, 19) + 1 },
+            );
+            em = e with {
+                mem_k = si(e.mem_k, m, key),
+                mem_seq = si(e.mem_seq, m, seq),
+                mem_kind = si(e.mem_kind, m, if is_del { KIND_DEL } else { KIND_PUT }),
+                mem_val = si(e.mem_val, m, val),
+                st = st_a,
+            };
+            if m + 1 >= MEM_CAP { flush_memtable(em) } else { em }
+        };
+        is_snap = w == 4124 || w == 8249 || w == 12374 || w == N_WRITES - 1;
+        e2 = if is_snap && gi(e1.st, 5) < MAX_SNAPS {
+            ns = gi(e1.st, 5);
+            e1 with { snaps = si(e1.snaps, ns, seq), st = si(e1.st, 5, ns + 1) }
+        } else { e1 };
+        (e', sd') = (e2, sd2);
+    };
+    (mem_sort(wr.e, gi(wr.e.st, 0)), wr.sd)
+}
+
+local run_round(round_idx: int, tot0: [int], h0: Hash64) -> ([int], Hash64) {
+    (e, sd0) = run_writes(round_idx);
+    lq = loop q {
+        initial .sd = sd0;
+        initial .probes = 0;
+        initial .rejects = 0;
+        initial .fp = 0;
+        initial .hits = 0;
+        initial .miss = 0;
+        initial .rtm = 0;
+        initial .lsum = 0;
+        initial .h = h0;
+        while q < N_LOOKUPS;
+        nsd = lcg_next(sd);
+        key = if bitAnd(q, 3) == 3 { KEY_SPACE + shr(nsd, 7) mod 4096 } else { shr(nsd, 7) mod KEY_SPACE };
+        gr = lsm_get(e, key, gi(e.snaps, bitAnd(q, 3)));
+        (sd', probes', rejects', fp', hits', miss', rtm', lsum', h') = (
+            nsd,
+            probes + gr.probes,
+            rejects + gr.rejects,
+            fp + gr.fp,
+            if gr.found == 1 { hits + 1 } else { hits },
+            if gr.found == 1 { miss } else { miss + 1 },
+            rtm + gr.rt_masked,
+            if gr.found == 1 { lsum + gr.val } else { lsum },
+            if gr.found == 1 { fnv64_i64(h, gr.val) } else { h },
+        );
+    };
+    sc = loop s {
+        initial .sd = lq.sd;
+        initial .scnt = 0;
+        initial .ssum = 0;
+        initial .ok = 1;
+        initial .h = lq.h;
+        while s < N_SCANS;
+        sd1 = lcg_next(sd);
+        sd2 = lcg_next(sd1);
+        lo = shr(sd1, 7) mod (KEY_SPACE - 128);
+        width = 24 + bitAnd(shr(sd2, 7), 63);
+        sr = lsm_scan(e, lo, lo + width, gi(e.snaps, bitAnd(s, 3)), h);
+        (sd', scnt', ssum', ok', h') = (
+            sd2,
+            scnt + sr.cnt,
+            ssum + sr.vsum,
+            if sr.order_ok == 0 { 0 } else { ok },
+            sr.h,
+        );
+    };
+    st1 = si(si(si(si(e.st, 11, lq.probes), 12, lq.rejects), 13, lq.fp), 14, lq.hits);
+    stf = si(si(si(si(st1, 15, lq.miss), 16, lq.rtm), 17, sc.scnt), 18, sc.ok);
+    h2 = fnv64_i64(fnv64_i64(sc.h, lq.lsum), sc.ssum);
+    fin = loop i {
+        initial .h = h2;
+        initial .tot = tot0;
+        while i < 20;
+        v = gi(stf, i);
+        (h', tot') = (fnv64_i64(h, v), si(tot, i, gi(tot, i) + v));
+    };
+    tot1 = si(si(fin.tot, 20, gi(fin.tot, 20) + lq.lsum), 21, gi(fin.tot, 21) + sc.ssum);
+    (tot1, fin.h)
+}
+
+/// CLI entrypoint for the LSM-tree MVCC/Bloom/Compaction benchmark.
+main(m: MainArgs) -> int {
+    scale = if m.args.len > 1 { parse_scale(m.args[1]) } else { 1 };
+    rounds = scale * BASE_ROUNDS;
+    agg = loop r {
+        initial .tot = zeros_i(22);
+        initial .h = Hash64();
+        while r < rounds;
+        (tot', h') = run_round(r, tot, h);
+    };
+    t = agg.tot;
+    ok = if gi(t, 18) == rounds { 1 } else { 0 };
+    m.stdout <- "db_lsm_bloom_compaction_mvcc scale=${scale} rounds=${rounds}"
+        ++ " writes=${rounds * N_WRITES} lookups=${rounds * N_LOOKUPS}"
+        ++ " scans=${rounds * N_SCANS}\n"
+        ++ "storage flushes=${gi(t, 6)} comp_l0_l1=${gi(t, 7)} comp_l1_l2=${gi(t, 8)}"
+        ++ " gc_ver=${gi(t, 9)} gc_rt=${gi(t, 10)} rt=${gi(t, 4)}\n"
+        ++ "bloom probes=${gi(t, 11)} rejects=${gi(t, 12)} fp=${gi(t, 13)}\n"
+        ++ "queries pt_hits=${gi(t, 14)} pt_miss=${gi(t, 15)} pt_rt_masked=${gi(t, 16)}"
+        ++ " scan_keys=${gi(t, 17)} order_ok=${ok}\n"
+        ++ "verify lookup_sum=${gi(t, 20)} scan_sum=${gi(t, 21)} fnv64=${fnv64_hex(agg.h)}\n";
+    0
+}
