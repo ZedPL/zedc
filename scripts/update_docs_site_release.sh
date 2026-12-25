@@ -1,25 +1,25 @@
 #!/usr/bin/env bash
 # Channel 16 automated docs site updater for post-Rust pure-Zed releases.
-# Updates BOTH:
+# Updates BOTH atomically (staging everything into temporary destinations and validating
+# ABI + indexes + relative links/anchors + installer parity BEFORE swapping):
 #   1. The interactive browser playground WASM (`docs/site/wasm/zed_playground.wasm` and
 #      the freshly released `docs/site/wasm/zedc-wasm32-wasi.wasm`), AND
-#   2. Compiled HTML API docs (`docs/site/api/`) generated via `zedc doc --out` into a
-#      temporary staging directory and validated (indexes + relative links/anchors) before
-#      an atomic swap.
+#   2. Compiled HTML API docs (`docs/site/api/`) generated via `scripts/build_api_docs.sh`
+#      (or a compatible `zedc doc --out` producer) into a temporary staging directory.
 # Also verifies `docs/site/install.{sh,ps1}` remain byte-identical to `packaging/` and
 # runs the full `docs/site` `npm test` verification suite.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SITE_DIR="$REPO_ROOT/docs/site"
-API_DIR="$SITE_DIR/api"
-WASM_DIR="$SITE_DIR/wasm"
+BUILD_API_DOCS_SCRIPT="${ZED_BUILD_API_DOCS_SCRIPT:-$REPO_ROOT/scripts/build_api_docs.sh}"
 
 TAG_NAME=""
 ZEDC_BIN=""
 WASI_WASM=""
 PLAYGROUND_WASM=""
 LIBZED_DIR="${ZED_LIBZED_DIR:-$REPO_ROOT/../libzed}"
+DOC_GENERATOR="auto"
 SKIP_NPM_TEST=0
 
 die() {
@@ -29,16 +29,33 @@ die() {
 
 API_STAGE=""
 API_OLD=""
-WASM_TMP=""
+WASI_WASM_STAGE=""
+WASI_WASM_OLD=""
+PG_WASM_STAGE=""
+PG_WASM_OLD=""
+DOC_ERR_LOG=""
+
 cleanup() {
-  if [ -n "$WASM_TMP" ] && [ -e "$WASM_TMP" ]; then
-    rm -f "$WASM_TMP"
+  if [ -n "$DOC_ERR_LOG" ] && [ -e "$DOC_ERR_LOG" ]; then
+    rm -f "$DOC_ERR_LOG"
+  fi
+  if [ -n "$WASI_WASM_STAGE" ] && [ -e "$WASI_WASM_STAGE" ]; then
+    rm -f "$WASI_WASM_STAGE"
+  fi
+  if [ -n "$PG_WASM_STAGE" ] && [ -e "$PG_WASM_STAGE" ]; then
+    rm -f "$PG_WASM_STAGE"
   fi
   if [ -n "$API_STAGE" ] && [ -d "$API_STAGE" ]; then
     rm -rf "$API_STAGE"
   fi
   if [ -n "$API_OLD" ] && [ -d "$API_OLD" ] && [ ! -d "$API_DIR" ]; then
     mv "$API_OLD" "$API_DIR" 2>/dev/null || true
+  fi
+  if [ -n "$WASI_WASM_OLD" ] && [ -f "$WASI_WASM_OLD" ] && [ ! -f "$WASM_DIR/zedc-wasm32-wasi.wasm" ]; then
+    mv "$WASI_WASM_OLD" "$WASM_DIR/zedc-wasm32-wasi.wasm" 2>/dev/null || true
+  fi
+  if [ -n "$PG_WASM_OLD" ] && [ -f "$PG_WASM_OLD" ] && [ ! -f "$WASM_DIR/zed_playground.wasm" ]; then
+    mv "$PG_WASM_OLD" "$WASM_DIR/zed_playground.wasm" 2>/dev/null || true
   fi
 }
 trap 'exit 129' HUP
@@ -53,33 +70,34 @@ while [ $# -gt 0 ]; do
     --wasi-wasm) WASI_WASM="$2"; shift 2 ;;
     --playground-wasm) PLAYGROUND_WASM="$2"; shift 2 ;;
     --libzed-dir) LIBZED_DIR="$2"; shift 2 ;;
+    --site-dir) SITE_DIR="$2"; shift 2 ;;
+    --doc-generator) DOC_GENERATOR="$2"; shift 2 ;;
     --skip-npm-test) SKIP_NPM_TEST=1; shift 1 ;;
     *) die "unknown argument: $1" ;;
   esac
 done
 
+case "$DOC_GENERATOR" in
+  auto|build-api-docs|zedc-doc) ;;
+  *) die "unknown --doc-generator value: $DOC_GENERATOR (expected auto|build-api-docs|zedc-doc)" ;;
+esac
+
 [ -n "$TAG_NAME" ] || die "--tag is required (e.g. v0.9.1)"
+[ -d "$SITE_DIR" ] || die "site directory not found: $SITE_DIR"
 
+API_DIR="$SITE_DIR/api"
+WASM_DIR="$SITE_DIR/wasm"
 mkdir -p "$WASM_DIR"
-
-# 1. Update playground WASM artifacts (zero-Rust pure-Zed primary path).
-if [ -n "$WASI_WASM" ]; then
-  [ -f "$WASI_WASM" ] || die "WASI WASM not found: $WASI_WASM"
-  if command -v wasm-validate >/dev/null 2>&1; then
-    wasm-validate "$WASI_WASM"
-  fi
-  WASM_TMP="$(mktemp "$WASM_DIR/.zedc-wasm32-wasi.XXXXXX")"
-  cp "$WASI_WASM" "$WASM_TMP"
-  mv -f "$WASM_TMP" "$WASM_DIR/zedc-wasm32-wasi.wasm"
-  WASM_TMP=""
-  echo "==> Staged freshly built WASI compiler at $WASM_DIR/zedc-wasm32-wasi.wasm"
-fi
 
 # Shared D1 validator imported directly from docs/site/runtime/playground_wasm.js:
 # verifies memory + all 5 function exports (alloc, dealloc, eval_zed, check_zed, format_zed)
 # with exact export kinds, instantiates, and runs format + check + evaluate smoke tests.
 check_playground_abi() {
   local wasm_path="$1"
+  local bridge_js="$SITE_DIR/runtime/playground_wasm.js"
+  if [ ! -f "$bridge_js" ]; then
+    bridge_js="$REPO_ROOT/docs/site/runtime/playground_wasm.js"
+  fi
   node --input-type=module -e '
     import path from "node:path";
     import { pathToFileURL } from "node:url";
@@ -88,7 +106,7 @@ check_playground_abi() {
     const bridgePath = path.resolve(process.argv[2]);
     const { validatePlaygroundWasmArtifact } = await import(pathToFileURL(bridgePath).href);
     await validatePlaygroundWasmArtifact(pathToFileURL(wasmPath));
-  ' "$wasm_path" "$SITE_DIR/runtime/playground_wasm.js"
+  ' "$wasm_path" "$bridge_js"
 }
 
 # D2 validator: checks required API indexes, verifies every relative href/src and local #anchor,
@@ -109,7 +127,9 @@ validate_staged_api_docs() {
 
     const requiredIndexes = mode === "staged"
       ? ["index.html", "prelude/index.html", "stdlib/index.html"]
-      : ["index.html"];
+      : mode === "build_api_docs"
+        ? ["index.html", "style.css"]
+        : ["index.html"];
     if (mode === "staged" && hasLibzed) requiredIndexes.push("libzed/index.html");
     const errors = [];
     for (const rel of requiredIndexes) {
@@ -162,8 +182,8 @@ validate_staged_api_docs() {
         errors.push("index.html: missing ./libzed/index.html link");
       }
     }
-    if (mode === "existing" && totalSymLinks === 0) {
-      errors.push("existing docs/site/api/ contains 0 clickable [symbol] doc-sym-link hyperlinks");
+    if ((mode === "existing" || mode === "build_api_docs") && totalSymLinks === 0) {
+      errors.push(`${mode} docs/site/api/ contains 0 clickable [symbol] doc-sym-link hyperlinks`);
     }
 
     for (const [file, refs] of refsByFile.entries()) {
@@ -223,29 +243,60 @@ validate_staged_api_docs() {
   ' "$stage_dir" "$SITE_DIR" "$has_libzed" "$mode"
 }
 
+run_build_api_docs_staged() {
+  local stage_dir="$1"
+  [ -x "$BUILD_API_DOCS_SCRIPT" ] || die "API docs generator script is not executable: $BUILD_API_DOCS_SCRIPT"
+  echo "==> Generating HTML API docs via $BUILD_API_DOCS_SCRIPT into $stage_dir..."
+  "$BUILD_API_DOCS_SCRIPT" --strict-links --zedc-bin "$ZEDC_BIN" --out "$stage_dir"
+  echo "==> Validating build_api_docs.sh staged API indexes and relative links..."
+  validate_staged_api_docs "$stage_dir" 0 "build_api_docs" \
+    || die "staged API docs from $BUILD_API_DOCS_SCRIPT failed validation; existing $API_DIR untouched"
+}
+
+# 1. Stage & validate WASM artifacts into temp files (NEVER overwriting live files yet!).
+if [ -n "$WASI_WASM" ]; then
+  [ -f "$WASI_WASM" ] || die "WASI WASM not found: $WASI_WASM"
+  if command -v wasm-validate >/dev/null 2>&1; then
+    wasm-validate "$WASI_WASM"
+  fi
+  WASI_WASM_STAGE="$(mktemp "$WASM_DIR/.zedc-wasm32-wasi.XXXXXX")"
+  cp "$WASI_WASM" "$WASI_WASM_STAGE"
+  chmod 0644 "$WASI_WASM_STAGE"
+  echo "==> Validated & staged WASI compiler candidate (awaiting atomic commit)"
+fi
+
 if [ -n "$PLAYGROUND_WASM" ]; then
   [ -f "$PLAYGROUND_WASM" ] || die "playground WASM not found: $PLAYGROUND_WASM"
   check_playground_abi "$PLAYGROUND_WASM" || die "$PLAYGROUND_WASM failed playground ABI/round-trip validation"
-  WASM_TMP="$(mktemp "$WASM_DIR/.zed_playground.XXXXXX")"
-  cp "$PLAYGROUND_WASM" "$WASM_TMP"
-  mv -f "$WASM_TMP" "$WASM_DIR/zed_playground.wasm"
-  WASM_TMP=""
-  echo "==> Updated $WASM_DIR/zed_playground.wasm from --playground-wasm"
+  PG_WASM_STAGE="$(mktemp "$WASM_DIR/.zed_playground.XXXXXX")"
+  cp "$PLAYGROUND_WASM" "$PG_WASM_STAGE"
+  chmod 0644 "$PG_WASM_STAGE"
+  echo "==> Validated & staged playground WASM candidate from --playground-wasm (awaiting atomic commit)"
 elif [ -n "$WASI_WASM" ] && check_playground_abi "$WASI_WASM" 2>/dev/null; then
-  WASM_TMP="$(mktemp "$WASM_DIR/.zed_playground.XXXXXX")"
-  cp "$WASI_WASM" "$WASM_TMP"
-  mv -f "$WASM_TMP" "$WASM_DIR/zed_playground.wasm"
-  WASM_TMP=""
-  echo "==> Updated $WASM_DIR/zed_playground.wasm from unified pure-Zed WASM"
+  PG_WASM_STAGE="$(mktemp "$WASM_DIR/.zed_playground.XXXXXX")"
+  cp "$WASI_WASM" "$PG_WASM_STAGE"
+  chmod 0644 "$PG_WASM_STAGE"
+  echo "==> Validated & staged playground WASM candidate from unified pure-Zed WASM (awaiting atomic commit)"
 elif [ -n "$ZEDC_BIN" ] && [ -x "$ZEDC_BIN" ] && [ -f "$WASM_DIR/playground_main.zed" ]; then
-  echo "==> Building pure-Zed playground WASM via $ZEDC_BIN..."
-  WASM_TMP="$(mktemp "$WASM_DIR/.zed_playground.XXXXXX")"
-  ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" build --target wasm32-standalone --dot-assign \
-    "$WASM_DIR/playground_main.zed" -o "$WASM_TMP"
-  check_playground_abi "$WASM_TMP" \
-    || die "built zed_playground.wasm failed playground ABI/round-trip validation"
-  mv -f "$WASM_TMP" "$WASM_DIR/zed_playground.wasm"
-  WASM_TMP=""
+  echo "==> Building pure-Zed playground WASM via $ZEDC_BIN into temporary staging file..."
+  PG_WASM_STAGE="$(mktemp "$WASM_DIR/.zed_playground.XXXXXX")"
+  if ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" build --target wasm32-standalone --dot-assign \
+    "$WASM_DIR/playground_main.zed" -o "$PG_WASM_STAGE" \
+    && check_playground_abi "$PG_WASM_STAGE" 2>/dev/null; then
+    chmod 0644 "$PG_WASM_STAGE"
+    echo "==> Built & verified playground WASM via --target wasm32-standalone (awaiting atomic commit)"
+  else
+    echo "==> Retrying playground WASM build via compatible --target wasm32-wasi..."
+    rm -f "$PG_WASM_STAGE"
+    PG_WASM_STAGE="$(mktemp "$WASM_DIR/.zed_playground.XXXXXX")"
+    ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" build --target wasm32-wasi --dot-assign \
+      "$WASM_DIR/playground_main.zed" -o "$PG_WASM_STAGE" \
+      || die "failed to build playground WASM with wasm32-standalone or wasm32-wasi; existing site untouched"
+    check_playground_abi "$PG_WASM_STAGE" \
+      || die "built zed_playground.wasm failed playground ABI/round-trip validation; existing site untouched"
+    chmod 0644 "$PG_WASM_STAGE"
+    echo "==> Built & verified playground WASM via --target wasm32-wasi (awaiting atomic commit)"
+  fi
 else
   [ -f "$WASM_DIR/zed_playground.wasm" ] || die "missing $WASM_DIR/zed_playground.wasm"
   check_playground_abi "$WASM_DIR/zed_playground.wasm" \
@@ -253,42 +304,49 @@ else
   echo "==> Verified existing $WASM_DIR/zed_playground.wasm (memory + 5-fn ABI + eval/check/format ok, zero-Rust mode)"
 fi
 
-# 2. Generate compiled HTML API docs (`docs/site/api/`) into a staging dir before atomic swap.
+# 2. Generate & validate compiled HTML API docs into a staging dir (NEVER deleting live $API_DIR first!).
 if [ -n "$ZEDC_BIN" ]; then
   [ -x "$ZEDC_BIN" ] || die "zedc binary is not executable: $ZEDC_BIN"
   API_STAGE="$(mktemp -d "$SITE_DIR/.api-stage.XXXXXX")"
-  mkdir -p "$API_STAGE/prelude" "$API_STAGE/stdlib"
+  chmod 0755 "$API_STAGE"
 
-  echo "==> Generating Zed prelude HTML API docs ($API_STAGE/prelude)..."
-  ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" doc --dot-assign --out "$API_STAGE/prelude" "$REPO_ROOT/zed/prelude"
-
-  echo "==> Generating Zed stdlib HTML API docs ($API_STAGE/stdlib)..."
-  ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" doc --dot-assign --out "$API_STAGE/stdlib" "$REPO_ROOT/zed/lib"
-
-  LIBZED_API_LINK=""
-  HAS_LIBZED=0
-  if [ -d "$LIBZED_DIR/src" ]; then
-    mkdir -p "$API_STAGE/libzed"
-    echo "==> Generating libzed HTML API docs ($API_STAGE/libzed)..."
-    ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" doc --dot-assign --out "$API_STAGE/libzed" "$LIBZED_DIR/src"
-    LIBZED_API_LINK='      <li><a href="./libzed/index.html">libzed Standard &amp; ML Library</a></li>'
-    HAS_LIBZED=1
-  elif [ -d "$LIBZED_DIR" ]; then
-    mkdir -p "$API_STAGE/libzed"
-    echo "==> Generating libzed HTML API docs ($API_STAGE/libzed)..."
-    ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" doc --dot-assign --out "$API_STAGE/libzed" "$LIBZED_DIR"
-    LIBZED_API_LINK='      <li><a href="./libzed/index.html">libzed Standard &amp; ML Library</a></li>'
-    HAS_LIBZED=1
+  if [ "$DOC_GENERATOR" = "build-api-docs" ]; then
+    run_build_api_docs_staged "$API_STAGE"
   else
-    echo "==> Note: libzed directory not found at $LIBZED_DIR; skipping libzed API docs."
-  fi
+    mkdir -p "$API_STAGE/prelude" "$API_STAGE/stdlib"
+    DOC_ERR_LOG="$(mktemp "${TMPDIR:-/tmp}/.zed_doc_err.XXXXXX")"
+    echo "==> Generating Zed prelude HTML API docs ($API_STAGE/prelude)..."
+    if ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" doc --dot-assign --out "$API_STAGE/prelude" "$REPO_ROOT/zed/prelude" 2>"$DOC_ERR_LOG"; then
+      rm -f "$DOC_ERR_LOG"
+      DOC_ERR_LOG=""
 
-  if [ ! -f "$API_STAGE/index.html" ]; then
-    SAFE_TAG="${TAG_NAME//&/&amp;}"
-    SAFE_TAG="${SAFE_TAG//</&lt;}"
-    SAFE_TAG="${SAFE_TAG//>/&gt;}"
-    SAFE_TAG="${SAFE_TAG//\"/&quot;}"
-    cat > "$API_STAGE/index.html" <<EOF
+      echo "==> Generating Zed stdlib HTML API docs ($API_STAGE/stdlib)..."
+      ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" doc --dot-assign --out "$API_STAGE/stdlib" "$REPO_ROOT/zed/lib"
+
+      LIBZED_API_LINK=""
+      HAS_LIBZED=0
+      if [ -d "$LIBZED_DIR/src" ]; then
+        mkdir -p "$API_STAGE/libzed"
+        echo "==> Generating libzed HTML API docs ($API_STAGE/libzed)..."
+        ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" doc --dot-assign --out "$API_STAGE/libzed" "$LIBZED_DIR/src"
+        LIBZED_API_LINK='      <li><a href="./libzed/index.html">libzed Standard &amp; ML Library</a></li>'
+        HAS_LIBZED=1
+      elif [ -d "$LIBZED_DIR" ]; then
+        mkdir -p "$API_STAGE/libzed"
+        echo "==> Generating libzed HTML API docs ($API_STAGE/libzed)..."
+        ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" doc --dot-assign --out "$API_STAGE/libzed" "$LIBZED_DIR"
+        LIBZED_API_LINK='      <li><a href="./libzed/index.html">libzed Standard &amp; ML Library</a></li>'
+        HAS_LIBZED=1
+      else
+        echo "==> Note: libzed directory not found at $LIBZED_DIR; skipping libzed API docs."
+      fi
+
+      if [ ! -f "$API_STAGE/index.html" ]; then
+        SAFE_TAG="${TAG_NAME//&/&amp;}"
+        SAFE_TAG="${SAFE_TAG//</&lt;}"
+        SAFE_TAG="${SAFE_TAG//>/&gt;}"
+        SAFE_TAG="${SAFE_TAG//\"/&quot;}"
+        cat > "$API_STAGE/index.html" <<EOF
 <!doctype html>
 <html lang="en">
   <head>
@@ -311,42 +369,112 @@ ${LIBZED_API_LINK}
   </body>
 </html>
 EOF
-  fi
+      fi
 
-  echo "==> Validating staged API indexes and relative links before atomic swap..."
-  validate_staged_api_docs "$API_STAGE" "$HAS_LIBZED" "staged" \
-    || die "staged API docs failed index/link validation; existing $API_DIR untouched"
-
-  if [ -d "$API_DIR" ]; then
-    API_OLD="$SITE_DIR/.api-old.$$.${RANDOM:-0}"
-    rm -rf "$API_OLD"
-    mv "$API_DIR" "$API_OLD"
-    if ! mv "$API_STAGE" "$API_DIR"; then
-      mv "$API_OLD" "$API_DIR" || true
-      die "failed to swap staged API docs into $API_DIR"
+      echo "==> Validating staged API indexes and relative links before atomic swap..."
+      validate_staged_api_docs "$API_STAGE" "$HAS_LIBZED" "staged" \
+        || die "staged API docs failed index/link validation; existing $API_DIR untouched"
+    else
+      doc_err_text="$(cat "$DOC_ERR_LOG" 2>/dev/null || true)"
+      rm -f "$DOC_ERR_LOG"
+      DOC_ERR_LOG=""
+      if [ "$DOC_GENERATOR" = "auto" ] && printf '%s\n' "$doc_err_text" | grep -Eqi \
+        'unknown flag.*--out|unrecognized subcommand|unknown subcommand|usage: stage1|unexpected extra argument|is a directory|not a file'; then
+        echo "==> $ZEDC_BIN does not accept 'doc --out <dir>'; delegating to $BUILD_API_DOCS_SCRIPT..."
+        rm -rf "$API_STAGE/prelude" "$API_STAGE/stdlib"
+        run_build_api_docs_staged "$API_STAGE"
+      else
+        [ -n "$doc_err_text" ] && printf '%s\n' "$doc_err_text" >&2
+        die "zedc doc generation failed; existing $API_DIR and $WASM_DIR untouched"
+      fi
     fi
-    API_STAGE=""
-    rm -rf "$API_OLD"
-    API_OLD=""
-  else
-    mv "$API_STAGE" "$API_DIR"
-    API_STAGE=""
   fi
-  ls -la "$API_DIR"
 else
   echo "==> --zedc-bin not provided; verifying existing $API_DIR..."
   validate_staged_api_docs "$API_DIR" 0 "existing" \
     || die "existing $API_DIR failed link/hygiene validation"
 fi
 
-# 3. Verify installer byte-identity contract (`docs/site/install.*` == `packaging/install.*`).
-echo "==> Verifying docs/site/install.{sh,ps1} byte-identity with packaging/..."
+# 3. Verify installer byte-identity contract (`docs/site/install.*` == `packaging/install.*`) BEFORE swapping.
+echo "==> Verifying $SITE_DIR/install.{sh,ps1} byte-identity with packaging/..."
 cmp -s "$REPO_ROOT/packaging/install.sh" "$SITE_DIR/install.sh" \
   || { diff -u "$REPO_ROOT/packaging/install.sh" "$SITE_DIR/install.sh"; exit 1; }
 cmp -s "$REPO_ROOT/packaging/install.ps1" "$SITE_DIR/install.ps1" \
   || { diff -u "$REPO_ROOT/packaging/install.ps1" "$SITE_DIR/install.ps1"; exit 1; }
 
-# 4. Run full docs site test suite.
+# 4. Atomic commit phase: all staged WASM + API docs passed validation; swap cleanly with rollback on error.
+if [ -n "$API_STAGE" ]; then
+  if [ -d "$API_DIR" ]; then
+    API_OLD="$SITE_DIR/.api-old.$$.${RANDOM:-0}"
+    rm -rf "$API_OLD"
+    mv "$API_DIR" "$API_OLD"
+    if ! mv "$API_STAGE" "$API_DIR"; then
+      mv "$API_OLD" "$API_DIR" 2>/dev/null || true
+      API_OLD=""
+      die "failed to swap staged API docs into $API_DIR"
+    fi
+    API_STAGE=""
+  else
+    mv "$API_STAGE" "$API_DIR"
+    API_STAGE=""
+  fi
+fi
+
+if [ -n "$WASI_WASM_STAGE" ]; then
+  if [ -f "$WASM_DIR/zedc-wasm32-wasi.wasm" ]; then
+    WASI_WASM_OLD="$WASM_DIR/.zedc-wasm32-wasi.old.$$.${RANDOM:-0}"
+    cp -p "$WASM_DIR/zedc-wasm32-wasi.wasm" "$WASI_WASM_OLD"
+  fi
+  if ! mv -f "$WASI_WASM_STAGE" "$WASM_DIR/zedc-wasm32-wasi.wasm"; then
+    if [ -n "$API_OLD" ] && [ -d "$API_OLD" ]; then
+      rm -rf "$API_DIR"
+      mv "$API_OLD" "$API_DIR" 2>/dev/null || true
+      API_OLD=""
+    fi
+    die "failed to commit staged WASI WASM into $WASM_DIR/zedc-wasm32-wasi.wasm"
+  fi
+  WASI_WASM_STAGE=""
+  echo "==> Committed freshly built WASI compiler at $WASM_DIR/zedc-wasm32-wasi.wasm"
+fi
+
+if [ -n "$PG_WASM_STAGE" ]; then
+  if [ -f "$WASM_DIR/zed_playground.wasm" ]; then
+    PG_WASM_OLD="$WASM_DIR/.zed_playground.old.$$.${RANDOM:-0}"
+    cp -p "$WASM_DIR/zed_playground.wasm" "$PG_WASM_OLD"
+  fi
+  if ! mv -f "$PG_WASM_STAGE" "$WASM_DIR/zed_playground.wasm"; then
+    if [ -n "$WASI_WASM_OLD" ] && [ -f "$WASI_WASM_OLD" ]; then
+      mv -f "$WASI_WASM_OLD" "$WASM_DIR/zedc-wasm32-wasi.wasm" 2>/dev/null || true
+      WASI_WASM_OLD=""
+    fi
+    if [ -n "$API_OLD" ] && [ -d "$API_OLD" ]; then
+      rm -rf "$API_DIR"
+      mv "$API_OLD" "$API_DIR" 2>/dev/null || true
+      API_OLD=""
+    fi
+    die "failed to commit staged playground WASM into $WASM_DIR/zed_playground.wasm"
+  fi
+  PG_WASM_STAGE=""
+  echo "==> Committed validated playground WASM at $WASM_DIR/zed_playground.wasm"
+fi
+
+# Commit succeeded: remove rollback backups.
+if [ -n "$API_OLD" ] && [ -d "$API_OLD" ]; then
+  rm -rf "$API_OLD"
+  API_OLD=""
+fi
+if [ -n "$WASI_WASM_OLD" ] && [ -f "$WASI_WASM_OLD" ]; then
+  rm -f "$WASI_WASM_OLD"
+  WASI_WASM_OLD=""
+fi
+if [ -n "$PG_WASM_OLD" ] && [ -f "$PG_WASM_OLD" ]; then
+  rm -f "$PG_WASM_OLD"
+  PG_WASM_OLD=""
+fi
+
+[ -d "$API_DIR" ] && ls -la "$API_DIR" | head -n 20
+
+# 5. Run full docs site test suite.
 if [ "$SKIP_NPM_TEST" -eq 0 ]; then
   echo "==> Running docs/site npm test..."
   (cd "$SITE_DIR" && npm test)

@@ -9,7 +9,8 @@
 #   scripts/build_pure_zed_release.sh sync-version --tag <tag> [--version-file <path>]
 #   scripts/build_pure_zed_release.sh bootstrap [--bootstrap-tag <tag>] [--bootstrap-sha256 <hex>] [--allow-latest] [--out <path>]
 #   scripts/build_pure_zed_release.sh build-native --target <id> --tag <tag> [options]
-#   scripts/build_pure_zed_release.sh test-suite --bin-dir <dir> [--runner <cmd>] [--ext <.exe>] [--tag <tag>]
+#   scripts/build_pure_zed_release.sh test-manifest [--out <path>] [--json]
+#   scripts/build_pure_zed_release.sh test-suite --bin-dir <dir> [--runner <cmd>] [--ext <.exe>] [--tag <tag>] [--manifest-out <path>]
 #   scripts/build_pure_zed_release.sh build-wasi --tag <tag> [--bootstrap-bin <path>] [--bootstrap-tag <tag>] [--bootstrap-sha256 <hex>] [--allow-latest] [--out-dir <dir>]
 set -euo pipefail
 
@@ -690,14 +691,289 @@ cmd_build_native() {
   ls -lh "$stage_dir/bin/"
 }
 
+# Q1 curated release smoke suite selection (single source of truth shared by
+# `test-manifest` and `test-suite` so discovered-vs-executed accounting never drifts).
+RELEASE_CORE_CHECK_ONLY=(
+  zed/backend/abi/spec.zed
+  zed/selfhost/span/types.zed
+)
+RELEASE_CORE_CHECK_AND_TEST=(
+  zed/lib/arch/arch_test.zed
+  zed/tests/cross_os_isa/syscalls_and_intrinsics_test.zed
+  zed/selfhost/rt/tests/win_path_tests.zed
+  zed/lib/lattices/tests/calm_lattices_tests.zed
+  zed/selfhost/stage1_driver/tests/riscv64_emit_obj_tests.zed
+)
+RELEASE_SMOKE_LANG_DIRS=(
+  zed/tests/syntax
+  zed/tests/types_domains
+  zed/tests/loops_gen
+  zed/tests/parallel_rc
+  zed/tests/stage_pe
+  zed/tests/ad_calculus
+  zed/tests/effects_caps
+  zed/tests/effects_caps/granted_ports
+  zed/tests/bench_pmu
+  zed/tests/bench_pmu/port_harness
+  zed/tests
+)
+RELEASE_SMOKE_SELFHOST_DIRS=(
+  zed/tests/selfhost_suite
+  zed/tests/selfhost_suite_part2
+  zed/tests/selfhost_suite_part3
+  zed/tests/selfhost_suite_part4
+  zed/tests/selfhost_suite_part5
+  zed/tests/selfhost_suite_part6
+  zed/tests/selfhost_suite_part7
+  zed/tests/selfhost_suite_part8
+  zed/tests/selfhost_suite_part9
+  zed/tests/selfhost_suite_part10
+  zed/tests/selfhost_suite_part11
+  zed/tests/selfhost_suite_part12
+  zed/tests/selfhost_suite_part13
+  zed/tests/selfhost_suite_part14
+  zed/tests/selfhost_suite_part15
+  zed/tests/selfhost_bench_suite
+  zed/tests/pure_zed_gap_closure
+  zed/tests/pure_zed_pre_retire_parity
+)
+
+# Q2 fail-closed guard: asserts test output never reports 0 executed tests.
+assert_nonzero_test_output() {
+  local suite="$1"
+  local out="$2"
+  if printf '%s\n' "$out" | grep -Eqi \
+    '\(0[[:space:]]+tests?\)|\b0[[:space:]]+passed\b|\btotal_tests"?[[:space:]]*[:=][[:space:]]*0\b|\btests_run"?[[:space:]]*[:=][[:space:]]*0\b|\bexecuted[[:space:]]*[:=][[:space:]]*0\b|no tests (found|discovered|ran|executed)'; then
+    die "Q2 fail-closed violation: test command reported 0 executed tests for ${suite}"
+  fi
+}
+
+# Emits the deterministic sorted list of files checked+tested by the curated release smoke suite.
+collect_curated_smoke_tested_files() {
+  local f dir cnt
+  (
+    cd "$REPO_ROOT"
+    [ "${#RELEASE_CORE_CHECK_AND_TEST[@]}" -gt 0 ] || die "Q2: RELEASE_CORE_CHECK_AND_TEST is empty"
+    for f in "${RELEASE_CORE_CHECK_AND_TEST[@]}"; do
+      [ -f "$f" ] || die "Q1: required curated smoke test missing: $f"
+      printf '%s\n' "$f"
+    done
+    [ "${#RELEASE_SMOKE_LANG_DIRS[@]}" -gt 0 ] || die "Q2: RELEASE_SMOKE_LANG_DIRS is empty"
+    for dir in "${RELEASE_SMOKE_LANG_DIRS[@]}"; do
+      [ -d "$dir" ] || die "Q1: required smoke suite directory missing: $dir"
+      cnt=0
+      while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        printf '%s\n' "$f"
+        cnt=$((cnt + 1))
+      done < <(find "$dir" -maxdepth 1 -type f -name '*.zed' | LC_ALL=C sort)
+      [ "$cnt" -gt 0 ] || die "Q2: smoke suite directory matched 0 files: $dir"
+    done
+    [ -d "zed/tests/diagnostics" ] || die "Q1: required diagnostics directory missing: zed/tests/diagnostics"
+    cnt=0
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      printf '%s\n' "$f"
+      cnt=$((cnt + 1))
+    done < <(find "zed/tests/diagnostics" -maxdepth 1 -type f -name 'repaired_*.zed' | LC_ALL=C sort)
+    [ "$cnt" -gt 0 ] || die "Q2: zed/tests/diagnostics (repaired_*.zed) matched 0 files"
+    [ "${#RELEASE_SMOKE_SELFHOST_DIRS[@]}" -gt 0 ] || die "Q2: RELEASE_SMOKE_SELFHOST_DIRS is empty"
+    for dir in "${RELEASE_SMOKE_SELFHOST_DIRS[@]}"; do
+      [ -d "$dir" ] || die "Q1: required selfhost smoke directory missing: $dir"
+      cnt=0
+      while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        printf '%s\n' "$f"
+        cnt=$((cnt + 1))
+      done < <(find "$dir" -maxdepth 1 -type f -name '*.zed' | LC_ALL=C sort)
+      [ "$cnt" -gt 0 ] || die "Q2: selfhost smoke directory matched 0 files: $dir"
+    done
+  ) | LC_ALL=C sort -u
+}
+
+# Emits the deterministic sorted list of discovered check-only files verified during release smoke runs.
+collect_discovered_check_only_files() {
+  local f cnt
+  (
+    cd "$REPO_ROOT"
+    [ "${#RELEASE_CORE_CHECK_ONLY[@]}" -gt 0 ] || die "Q2: RELEASE_CORE_CHECK_ONLY is empty"
+    for f in "${RELEASE_CORE_CHECK_ONLY[@]}"; do
+      [ -f "$f" ] || die "Q1: required core check-only file missing: $f"
+      printf '%s\n' "$f"
+    done
+    for spec in \
+      "zed/selfhost:*/tests/*_rtg_tests.zed" \
+      "zed/backend:*/tests/*_rtg_tests.zed" \
+      "zed/lib:*/tests/*_tests.zed"; do
+      local root="${spec%%:*}"
+      local pat="${spec#*:}"
+      [ -d "$root" ] || die "Q1: required discovery root missing: $root"
+      cnt=0
+      while IFS= read -r f; do
+        [ -n "$f" ] || continue
+        printf '%s\n' "$f"
+        cnt=$((cnt + 1))
+      done < <(find "$root" -path "$pat" -type f | LC_ALL=C sort)
+      [ "$cnt" -gt 0 ] || die "Q2: discovery pattern ${root} (${pat}) matched 0 files"
+    done
+    [ -d "zed/corpus" ] || die "Q1: required corpus directory missing: zed/corpus"
+    cnt=0
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      printf '%s\n' "$f"
+      cnt=$((cnt + 1))
+    done < <(
+      {
+        find zed/corpus -maxdepth 1 -type f -name '*.zed'
+        find zed/corpus -mindepth 2 -maxdepth 2 -type f -name 'main.zed'
+      } | LC_ALL=C sort
+    )
+    [ "$cnt" -gt 0 ] || die "Q2: zed/corpus discovery matched 0 files"
+  ) | LC_ALL=C sort -u
+}
+
+# Q1 deterministic discovered-vs-executed release test manifest generator.
+# Fails closed if any expected suite root is empty or required direct targets are missing.
+generate_release_test_manifest() {
+  local out_path="${1:-}"
+  local json_mode="${2:-0}"
+  local tmp_dir
+  tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/zed_test_manifest.XXXXXX")"
+
+  local smoke_list="$tmp_dir/smoke_tested.txt"
+  local check_raw="$tmp_dir/check_raw.txt"
+  local check_only="$tmp_dir/check_only.txt"
+  local compile_fail="$tmp_dir/compile_fail.txt"
+  collect_curated_smoke_tested_files > "$smoke_list"
+  collect_discovered_check_only_files > "$check_raw"
+  LC_ALL=C comm -23 "$check_raw" "$smoke_list" > "$check_only"
+
+  # Verify Q1 direct inclusions are present in the executed curated smoke manifest.
+  local req_target
+  for req_target in \
+    zed/lib/lattices/tests/calm_lattices_tests.zed \
+    zed/selfhost/stage1_driver/tests/riscv64_emit_obj_tests.zed; do
+    if ! grep -Fxq "$req_target" "$smoke_list"; then
+      rm -rf "$tmp_dir"
+      die "Q1 manifest violation: required direct target missing from curated smoke set: $req_target"
+    fi
+  done
+
+  (
+    cd "$REPO_ROOT"
+    {
+      find zed/tests -type f -path '*/reject/*.zed' 2>/dev/null || true
+      [ -d zed/tests/diagnostics ] && find zed/tests/diagnostics -type f -name '*.zed' ! -name 'repaired_*.zed' || true
+    } | LC_ALL=C sort -u
+  ) > "$compile_fail"
+
+  local pkg root cand_file pkg_smoke pkg_chk pkg_cf pkg_def
+  local tot_disc=0 tot_smoke=0 tot_chk=0 tot_cf=0 tot_def=0
+  local rows_txt="" rows_json=""
+
+  for pkg in tests selfhost backend lib corpus; do
+    root="zed/${pkg}"
+    [ -d "$REPO_ROOT/$root" ] || { rm -rf "$tmp_dir"; die "Q1: missing test root $root"; }
+    cand_file="$tmp_dir/cand_${pkg}.txt"
+    (
+      cd "$REPO_ROOT"
+      case "$pkg" in
+        tests)
+          find zed/tests -type f -name '*.zed' | LC_ALL=C sort -u
+          ;;
+        corpus)
+          {
+            find zed/corpus -maxdepth 1 -type f -name '*.zed'
+            find zed/corpus -mindepth 2 -maxdepth 2 -type f -name 'main.zed'
+          } | LC_ALL=C sort -u
+          ;;
+        *)
+          find "$root" -type f \( -path '*/tests/*.zed' -o -name '*_test.zed' -o -name '*_tests.zed' -o -name 'tests.zed' \) | LC_ALL=C sort -u
+          ;;
+      esac
+    ) > "$cand_file"
+
+    local n_disc n_smoke n_chk n_cf n_def
+    n_disc="$(wc -l < "$cand_file" | tr -d ' ')"
+    [ "$n_disc" -gt 0 ] || { rm -rf "$tmp_dir"; die "Q2: discovered 0 candidate test files under $root"; }
+
+    pkg_smoke="$tmp_dir/smoke_${pkg}.txt"
+    pkg_chk="$tmp_dir/chk_${pkg}.txt"
+    pkg_cf="$tmp_dir/cf_${pkg}.txt"
+    pkg_def="$tmp_dir/def_${pkg}.txt"
+    LC_ALL=C comm -12 "$cand_file" "$smoke_list" > "$pkg_smoke"
+    LC_ALL=C comm -12 "$cand_file" "$check_only" > "$pkg_chk"
+    LC_ALL=C comm -12 "$cand_file" "$compile_fail" > "$pkg_cf"
+    cat "$pkg_smoke" "$pkg_chk" "$pkg_cf" | LC_ALL=C sort -u > "$tmp_dir/covered_${pkg}.txt"
+    LC_ALL=C comm -23 "$cand_file" "$tmp_dir/covered_${pkg}.txt" > "$pkg_def"
+
+    n_smoke="$(wc -l < "$pkg_smoke" | tr -d ' ')"
+    n_chk="$(wc -l < "$pkg_chk" | tr -d ' ')"
+    n_cf="$(wc -l < "$pkg_cf" | tr -d ' ')"
+    n_def="$(wc -l < "$pkg_def" | tr -d ' ')"
+
+    tot_disc=$((tot_disc + n_disc))
+    tot_smoke=$((tot_smoke + n_smoke))
+    tot_chk=$((tot_chk + n_chk))
+    tot_cf=$((tot_cf + n_cf))
+    tot_def=$((tot_def + n_def))
+
+    rows_txt="${rows_txt}$(printf '  %-10s discovered=%-4d smoke_executed=%-4d discovered_checked=%-4d compile_fail=%-3d deferred_full_harness=%-4d\n' "$root" "$n_disc" "$n_smoke" "$n_chk" "$n_cf" "$n_def")"$'\n'
+    local jrow
+    jrow="$(printf '{"package":"%s","discovered":%d,"smoke_executed":%d,"discovered_checked":%d,"compile_fail_fixtures":%d,"deferred_full_harness":%d}' "$root" "$n_disc" "$n_smoke" "$n_chk" "$n_cf" "$n_def")"
+    if [ -n "$rows_json" ]; then rows_json="${rows_json},${jrow}"; else rows_json="$jrow"; fi
+  done
+
+  [ "$tot_smoke" -gt 0 ] || { rm -rf "$tmp_dir"; die "Q2: curated release smoke manifest has 0 executed files"; }
+  [ "$tot_chk" -gt 0 ] || { rm -rf "$tmp_dir"; die "Q2: release manifest has 0 discovered check-only files"; }
+
+  local smoke_total_all check_only_total_all
+  smoke_total_all="$(wc -l < "$smoke_list" | tr -d ' ')"
+  check_only_total_all="$(wc -l < "$check_only" | tr -d ' ')"
+
+  local rendered=""
+  if [ "$json_mode" -eq 1 ]; then
+    local smoke_json_arr
+    smoke_json_arr="$(awk 'BEGIN{printf "["} NR>1{printf ","} {gsub(/\\/,"\\\\"); gsub(/"/,"\\\""); printf "\"%s\"", $0} END{printf "]"}' "$smoke_list")"
+    rendered="$(printf '{"schema":"zed.release_test_manifest.v1","suite_kind":"curated-release-smoke","full_harness_owner":"scripts/check_all_test_suites.sh","exclusions":[{"category":"compile_fail_fixtures","owner":"diagnostics-suite","reason":"expected-diagnostic compile-fail fixtures under zed/tests/reject and zed/tests/diagnostics"},{"category":"deferred_full_harness","owner":"scripts/check_all_test_suites.sh","reason":"outside curated release smoke subset; executed by full discovery harness"}],"totals":{"discovered_candidates":%d,"smoke_executed":%d,"smoke_executed_unique":%d,"discovered_checked":%d,"discovered_checked_unique":%d,"compile_fail_fixtures":%d,"deferred_full_harness":%d},"packages":[%s],"smoke_executed_files":%s}\n' \
+      "$tot_disc" "$tot_smoke" "$smoke_total_all" "$tot_chk" "$check_only_total_all" "$tot_cf" "$tot_def" "$rows_json" "$smoke_json_arr")"
+  else
+    rendered="==> Curated Release Smoke Test Manifest (Q1 discovered-vs-executed accounting)"$'\n'
+    rendered="${rendered}${rows_txt}"
+    rendered="${rendered}$(printf '  TOTAL      discovered=%-4d smoke_executed=%-4d discovered_checked=%-4d compile_fail=%-3d deferred_full_harness=%-4d\n' "$tot_disc" "$tot_smoke" "$tot_chk" "$tot_cf" "$tot_def")"$'\n'
+    rendered="${rendered}  NOTE: Curated release smoke subset (owner for deferred_full_harness: scripts/check_all_test_suites.sh; compile_fail: diagnostics-suite)."
+  fi
+
+  rm -rf "$tmp_dir"
+  if [ -n "$out_path" ]; then
+    mkdir -p "$(dirname "$out_path")"
+    printf '%s\n' "$rendered" > "$out_path"
+  else
+    printf '%s\n' "$rendered"
+  fi
+}
+
+cmd_test_manifest() {
+  local out_path="" json_mode=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --out) out_path="$2"; shift 2 ;;
+      --json) json_mode=1; shift 1 ;;
+      *) die "unknown test-manifest argument: $1" ;;
+    esac
+  done
+  generate_release_test_manifest "$out_path" "$json_mode"
+}
+
 cmd_test_suite() {
-  local bin_dir="" runner="" ext="" expected_tag=""
+  local bin_dir="" runner="" ext="" expected_tag="" manifest_out=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --bin-dir) bin_dir="$2"; shift 2 ;;
       --runner) runner="$2"; shift 2 ;;
       --ext) ext="$2"; shift 2 ;;
       --tag|--expected-version) expected_tag="$2"; shift 2 ;;
+      --manifest-out) manifest_out="$2"; shift 2 ;;
       *) die "unknown test-suite argument: $1" ;;
     esac
   done
@@ -728,6 +1004,23 @@ cmd_test_suite() {
     fi
   }
 
+  local total_test_invocations=0
+
+  run_nonzero_test_file() {
+    local suite="$1"
+    local test_out rc
+    set +e
+    test_out="$(run_tool "$bin" test --no-cache --dot-assign "$suite" 2>&1)"
+    rc=$?
+    set -e
+    printf '%s\n' "$test_out"
+    if [ "$rc" -ne 0 ]; then
+      die "Q2: test execution failed for ${suite} (exit ${rc})"
+    fi
+    assert_nonzero_test_output "$suite" "$test_out"
+    total_test_invocations=$((total_test_invocations + 1))
+  }
+
   assert_exact_stdout() {
     local label="$1"
     local expected="$2"
@@ -745,17 +1038,17 @@ cmd_test_suite() {
   run_suite_dir_check_and_test() {
     local dir="$1"
     local pattern="${2:-*.zed}"
-    [ -d "$dir" ] || die "expected test suite directory is missing: $dir"
+    [ -d "$dir" ] || die "expected curated smoke suite directory is missing: $dir"
     local count=0
     local suite
     while IFS= read -r suite; do
       [ -n "$suite" ] || continue
       run_tool "$bin" check --deny-warnings --dot-assign "$suite"
-      run_tool "$bin" test --no-cache --dot-assign "$suite"
+      run_nonzero_test_file "$suite"
       count=$((count + 1))
-    done < <(find "$dir" -maxdepth 1 -type f -name "$pattern" | sort)
-    [ "$count" -gt 0 ] || die "expected test suite directory ran 0 files: ${dir} (${pattern})"
-    echo "  [suite] ${dir} (${pattern}): ${count} files checked+tested"
+    done < <(find "$dir" -maxdepth 1 -type f -name "$pattern" | LC_ALL=C sort)
+    [ "$count" -gt 0 ] || die "Q2 fail-closed: curated smoke suite directory ran 0 files: ${dir} (${pattern})"
+    echo "  [smoke-suite] ${dir} (${pattern}): ${count} files checked+tested"
     total_suite_files=$((total_suite_files + count))
   }
 
@@ -770,9 +1063,9 @@ cmd_test_suite() {
       [ -n "$target" ] || continue
       run_tool "$bin" check --deny-warnings --dot-assign "$target"
       count=$((count + 1))
-    done < <(find "$root_dir" "$@" -type f | sort)
-    [ "$count" -gt 0 ] || die "discovered check suite '${label}' ran 0 files under ${root_dir}"
-    echo "  [discover] ${label}: ${count} files checked"
+    done < <(find "$root_dir" "$@" -type f | LC_ALL=C sort)
+    [ "$count" -gt 0 ] || die "Q2 fail-closed: discovered check loop '${label}' ran 0 files under ${root_dir}"
+    echo "  [discover-check] ${label}: ${count} files checked"
     total_discovered_files=$((total_discovered_files + count))
   }
 
@@ -790,68 +1083,49 @@ cmd_test_suite() {
   assert_exact_stdout "zedi -e '20 + 22'" "42" "$zedi" -e '20 + 22'
   assert_exact_stdout "zedsh -c '6 * 7'" "42" "$zedsh" -c '6 * 7'
 
-  echo "==> Running core ABI, arch, and cross-OS/ISA syscall suites..."
+  # Q1: Generate and verify deterministic discovered-vs-executed manifest upfront.
+  generate_release_test_manifest "" 0
+  if [ -n "$manifest_out" ]; then
+    generate_release_test_manifest "$manifest_out" 1
+    echo "  [manifest] wrote JSON release test manifest to ${manifest_out}"
+  fi
+
+  echo "==> Running curated release smoke core ABI, arch, lattices, RV64, and syscall targets..."
   local core_check_only=0
   local core_check_and_test=0
   local core_f
-  for core_f in zed/backend/abi/spec.zed zed/selfhost/span/types.zed; do
+  for core_f in "${RELEASE_CORE_CHECK_ONLY[@]}"; do
     [ -f "$core_f" ] || die "expected core check file missing: $core_f"
     run_tool "$bin" check --deny-warnings --dot-assign "$core_f"
     core_check_only=$((core_check_only + 1))
   done
-  for core_f in \
-    zed/lib/arch/arch_test.zed \
-    zed/tests/cross_os_isa/syscalls_and_intrinsics_test.zed \
-    zed/selfhost/rt/tests/win_path_tests.zed; do
-    [ -f "$core_f" ] || die "expected core test file missing: $core_f"
+  [ "$core_check_only" -gt 0 ] || die "Q2 fail-closed: core check-only loop ran 0 files"
+  for core_f in "${RELEASE_CORE_CHECK_AND_TEST[@]}"; do
+    [ -f "$core_f" ] || die "expected curated smoke test file missing: $core_f"
     run_tool "$bin" check --deny-warnings --dot-assign "$core_f"
-    run_tool "$bin" test --no-cache --dot-assign "$core_f"
+    run_nonzero_test_file "$core_f"
     core_check_and_test=$((core_check_and_test + 1))
   done
-  echo "  [core] ${core_check_only} check-only + ${core_check_and_test} checked+tested"
+  [ "$core_check_and_test" -gt 0 ] || die "Q2 fail-closed: core check+test loop ran 0 files"
+  echo "  [smoke-core] ${core_check_only} check-only + ${core_check_and_test} checked+tested"
 
-  echo "==> Running full pure-Zed language and selfhost test suites..."
-  local suite_dir
-  for suite_dir in \
-    zed/tests/syntax \
-    zed/tests/types_domains \
-    zed/tests/loops_gen \
-    zed/tests/parallel_rc \
-    zed/tests/stage_pe \
-    zed/tests/ad_calculus \
-    zed/tests/effects_caps \
-    zed/tests/effects_caps/granted_ports \
-    zed/tests/bench_pmu \
-    zed/tests/bench_pmu/port_harness \
-    zed/tests; do
+  echo "==> Running curated release smoke language and selfhost suites..."
+  local suite_dir lang_dirs_run=0
+  for suite_dir in "${RELEASE_SMOKE_LANG_DIRS[@]}"; do
     run_suite_dir_check_and_test "$suite_dir" "*.zed"
+    lang_dirs_run=$((lang_dirs_run + 1))
   done
+  [ "$lang_dirs_run" -gt 0 ] || die "Q2 fail-closed: language smoke loop ran 0 directories"
   run_suite_dir_check_and_test "zed/tests/diagnostics" "repaired_*.zed"
 
-  local selfhost_dir
-  for selfhost_dir in \
-    zed/tests/selfhost_suite \
-    zed/tests/selfhost_suite_part2 \
-    zed/tests/selfhost_suite_part3 \
-    zed/tests/selfhost_suite_part4 \
-    zed/tests/selfhost_suite_part5 \
-    zed/tests/selfhost_suite_part6 \
-    zed/tests/selfhost_suite_part7 \
-    zed/tests/selfhost_suite_part8 \
-    zed/tests/selfhost_suite_part9 \
-    zed/tests/selfhost_suite_part10 \
-    zed/tests/selfhost_suite_part11 \
-    zed/tests/selfhost_suite_part12 \
-    zed/tests/selfhost_suite_part13 \
-    zed/tests/selfhost_suite_part14 \
-    zed/tests/selfhost_suite_part15 \
-    zed/tests/selfhost_bench_suite \
-    zed/tests/pure_zed_gap_closure \
-    zed/tests/pure_zed_pre_retire_parity; do
+  local selfhost_dir selfhost_dirs_run=0
+  for selfhost_dir in "${RELEASE_SMOKE_SELFHOST_DIRS[@]}"; do
     run_suite_dir_check_and_test "$selfhost_dir" "*.zed"
+    selfhost_dirs_run=$((selfhost_dirs_run + 1))
   done
+  [ "$selfhost_dirs_run" -gt 0 ] || die "Q2 fail-closed: selfhost smoke loop ran 0 directories"
 
-  echo "==> Running discovered RTG, stdlib, and falsification corpus check suites..."
+  echo "==> Running discovered RTG, stdlib, and corpus check-only suites..."
   run_discovered_check_targets "selfhost RTG tests" "zed/selfhost" -path '*/tests/*_rtg_tests.zed'
   run_discovered_check_targets "backend RTG tests" "zed/backend" -path '*/tests/*_rtg_tests.zed'
   run_discovered_check_targets "stdlib tests (zed/lib)" "zed/lib" -path '*/tests/*_tests.zed'
@@ -867,13 +1141,17 @@ cmd_test_suite() {
     {
       find zed/corpus -maxdepth 1 -type f -name '*.zed'
       find zed/corpus -mindepth 2 -maxdepth 2 -type f -name 'main.zed'
-    } | sort
+    } | LC_ALL=C sort
   )
-  [ "$corpus_count" -gt 0 ] || die "discovered check suite 'zed/corpus' ran 0 files"
-  echo "  [discover] zed/corpus entrypoints: ${corpus_count} files checked"
+  [ "$corpus_count" -gt 0 ] || die "Q2 fail-closed: discovered check loop 'zed/corpus' ran 0 files"
+  echo "  [discover-check] zed/corpus entrypoints: ${corpus_count} files checked"
   total_discovered_files=$((total_discovered_files + corpus_count))
 
-  echo "==> Full pure-Zed test suite passed! (suite_files=${total_suite_files}, discovered_checks=${total_discovered_files}, core_checks=$((core_check_only + core_check_and_test)))"
+  [ "$total_suite_files" -gt 0 ] || die "Q2 fail-closed: total curated smoke suite files executed == 0"
+  [ "$total_test_invocations" -gt 0 ] || die "Q2 fail-closed: total test invocations executed == 0"
+  [ "$total_discovered_files" -gt 0 ] || die "Q2 fail-closed: total discovered check-only files == 0"
+
+  echo "==> Curated release smoke suite passed! (smoke_tested_files=$((total_suite_files + core_check_and_test)), test_invocations=${total_test_invocations}, discovered_checks=${total_discovered_files}, core_check_only=${core_check_only}; full repo harness: scripts/check_all_test_suites.sh)"
 }
 
 cmd_build_wasi() {
@@ -939,11 +1217,18 @@ cmd_build_wasi() {
     die "WASI binary JSON version '${wasi_ver_json}' does not match expected tag version '${expected_ver}'"
   fi
 
-  # Run cross-OS/ISA syscall tests and WASI smoke execution under wasmtime.
-  ZED_S1_VERIFY_LIVE_ZERO=1 "$host_zedc" check --deny-warnings --dot-assign zed/tests/cross_os_isa/syscalls_and_intrinsics_test.zed
-  ZED_S1_VERIFY_LIVE_ZERO=1 "$host_zedc" test --no-cache --dot-assign zed/tests/cross_os_isa/syscalls_and_intrinsics_test.zed
-  ZED_S1_VERIFY_LIVE_ZERO=1 "$host_zedc" check --deny-warnings --dot-assign zed/lib/arch/arch_test.zed
-  ZED_S1_VERIFY_LIVE_ZERO=1 "$host_zedc" test --no-cache --dot-assign zed/lib/arch/arch_test.zed
+  # Run cross-OS/ISA syscall tests and WASI smoke execution under wasmtime (Q2 fail-closed on 0 tests).
+  local wasi_test_f wasi_test_out wasi_test_cnt=0
+  for wasi_test_f in \
+    zed/tests/cross_os_isa/syscalls_and_intrinsics_test.zed \
+    zed/lib/arch/arch_test.zed; do
+    ZED_S1_VERIFY_LIVE_ZERO=1 "$host_zedc" check --deny-warnings --dot-assign "$wasi_test_f"
+    wasi_test_out="$(ZED_S1_VERIFY_LIVE_ZERO=1 "$host_zedc" test --no-cache --dot-assign "$wasi_test_f" 2>&1)"
+    printf '%s\n' "$wasi_test_out"
+    assert_nonzero_test_output "$wasi_test_f" "$wasi_test_out"
+    wasi_test_cnt=$((wasi_test_cnt + 1))
+  done
+  [ "$wasi_test_cnt" -gt 0 ] || die "Q2 fail-closed: WASI pre-smoke test loop ran 0 files"
 
   local wasi_smoke_zed="$stage_dir/wasi_smoke.zed"
   local wasi_smoke_wasm="$stage_dir/wasi_smoke.wasm"
@@ -1004,7 +1289,7 @@ cmd_sync_version() {
 }
 
 SUBCMD="${1:-}"
-[ -n "$SUBCMD" ] || die "expected subcommand: resolve-tag | check-version-sync | sync-version | bootstrap | build-native | test-suite | build-wasi"
+[ -n "$SUBCMD" ] || die "expected subcommand: resolve-tag | check-version-sync | sync-version | bootstrap | build-native | test-manifest | test-suite | build-wasi"
 shift
 case "$SUBCMD" in
   resolve-tag) cmd_resolve_tag "$@" ;;
@@ -1012,6 +1297,7 @@ case "$SUBCMD" in
   sync-version) cmd_sync_version "$@" ;;
   bootstrap) cmd_bootstrap "$@" ;;
   build-native) cmd_build_native "$@" ;;
+  test-manifest) cmd_test_manifest "$@" ;;
   test-suite) cmd_test_suite "$@" ;;
   build-wasi) cmd_build_wasi "$@" ;;
   *) die "unknown subcommand: $SUBCMD" ;;
