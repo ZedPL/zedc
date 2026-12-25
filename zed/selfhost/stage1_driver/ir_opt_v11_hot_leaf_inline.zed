@@ -1,0 +1,427 @@
+//! Standalone `v22` Weapon #13: Loop-Body Hot-Leaf Function Inliner & Direct Closure Devirtualizer
+//! (`PortCaps = []`, `agy24j`).
+//!
+//! Pure plug-in module implementing two strictly linear `O(I + B + E)` fail-closed passes (every rewritten
+//! function is validated via `ir_validate` and `@cryptosafe` callers/callees are skipped verbatim):
+//! - Pass A (`inline_hot_leaf_calls_ws`): inlines small non-recursive single-block leaf functions (`<= 28`
+//!   ops, ending in `IR[#ret]`, no calls or `IR[#wipe]`) prioritizing natural loop bodies (found via
+//!   `ir_cfg_preds.{build_cfg_preds, cfg_find_multi_latch_loops}`) plus bounded non-loop sites up to `+128`
+//!   ops/caller in a single linear batch splice.
+//! - Pass B (`devirt_known_closures_ws` / `devirt_known_closures_ws_exts`): tracks `IR[#sym_addr_abs64]`,
+//!   `IR[#sym_addr_pc32]`, uniform `select`/`block_param`, and closure-struct slot-0 stores flowing into
+//!   `IR[#call_indirect]` / `IR[#tail_call_indirect]`, rewriting them to direct `IR[#call]` /
+//!   `IR[#tail_call]` so Pass A immediately inlines devirtualized lambdas inside hot loops.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, ir_is_call};
+import ir_cfg_preds.{CfgPreds, build_cfg_preds, cfg_pred_count};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_inst_dominates};
+import ir_validate.{ir_build_block_map, ir_validate};
+import stage1_driver.ir_opt_v11_hot_leaf_inline_helpers.{
+    V11DevirtSyms,
+    V11FnMeta,
+    V11LeafInfo,
+    V11SlotScan,
+    v11_hli_analyze_leaves,
+    v11_hli_batch_splice,
+    v11_hli_collect_fn_meta,
+    v11_hli_devirt_sig_matches,
+    v11_hli_empty_devirt_syms,
+    v11_hli_is_pair_call,
+    v11_hli_is_ro_call,
+    v11_hli_loop_block_mask,
+    v11_hli_match_slot0_load,
+    v11_hli_resolve_devirt_syms,
+    v11_hli_scan_slots,
+    v11_hli_site_matches,
+};
+import stage1_driver.lower_frames.{ExtPool};
+
+local HLI_CFG = { #max_caller_growth -> 128, #max_dv_rounds -> 6, #bot -> -1, #top -> -2, #word -> 8 };
+
+/// Telemetry counters returned by [inline_hot_leaf_calls_ws], [devirt_known_closures_ws], and
+/// [hot_leaf_inline_and_devirt_ws].
+struct V11HotLeafInlineStats {
+    leaf_calls_inlined: int,
+    closures_devirted: int,
+    fns_skipped_cryptosafe: int,
+    fns_reverted_validate: int,
+}
+
+/// Returns a zero-initialized [V11HotLeafInlineStats].
+v11_hot_leaf_stats_zero() -> V11HotLeafInlineStats = V11HotLeafInlineStats(
+    leaf_calls_inlined: 0,
+    closures_devirted: 0,
+    fns_skipped_cryptosafe: 0,
+    fns_reverted_validate: 0,
+);
+
+// --- Pass A: Single-Block Hot-Leaf Function Inliner (`inline_hot_leaf_calls_ws`) ---
+
+local has_leaf_cand(f: IrFunc, f_idx: int, elig: [int]) -> bool = loop i {
+    initial .hit = false;
+    while i < f.ops.len && !hit;
+    if gi(f.ops, i, -1) == IR[#call] && gi(f.imm, i, 0) == 0 {
+        sym = gi(f.a0, i, -1);
+        if sym >= 0 && sym < elig.len && sym != f_idx && gi(elig, sym, 0) == 1 {
+            hit' = true;
+        };
+    };
+}.hit;
+
+local select_sites_phase(
+    f: IrFunc,
+    f_idx: int,
+    irs: [IrFunc],
+    info: V11LeafInfo,
+    vblk: [int],
+    in_lp: [int],
+    want_loop: bool,
+    mark0: [int],
+    used0: int,
+    cnt0: int,
+) -> ([int], int, int) {
+    r = loop i {
+        initial .mk = mark0;
+        initial .used = used0;
+        initial .cnt = cnt0;
+        while i < f.ops.len;
+        if gi(mk, i, 0) == 0 && gi(f.ops, i, -1) == IR[#call] && gi(f.imm, i, 0) == 0 {
+            if (gi(in_lp, gi(vblk, i, -1), 0) != 0) == want_loop {
+                sym = gi(f.a0, i, -1);
+                if sym >= 0 && sym < irs.len && sym != f_idx && gi(info.elig, sym, 0) == 1 {
+                    delta = gi(info.body_ops, sym, 0) - 1;
+                    cost = if delta > 0 then delta else 0;
+                    if used + cost <= HLI_CFG[#max_caller_growth]
+                        && v11_hli_site_matches(
+                            f,
+                            irs[sym],
+                            i,
+                            gi(info.param_cnt, sym, -1),
+                            gi(info.ret_f64, sym, 0),
+                        ) {
+                        (mk', used', cnt') = (si(mk, i, 1), used + cost, cnt + 1);
+                    };
+                };
+            };
+        };
+    };
+    (r.mk, r.used, r.cnt)
+}
+
+local inline_caller_fn(f: IrFunc, f_idx: int, irs: [IrFunc], info: V11LeafInfo) -> (IrFunc, int, int) {
+    if f.ops.len == 0 || f.num_blocks <= 0 || !has_leaf_cand(f, f_idx, info.elig) { (f, 0, 0) } else {
+        match (ir_build_block_map(f), ir_build_dom_tree(f)) {
+            ((vblk is [int]), (dom is DomTree)) -> {
+                in_lp = v11_hli_loop_block_mask(f, dom);
+                z = fill_ints(f.ops.len, 0);
+                (m1, u1, c1) = select_sites_phase(f, f_idx, irs, info, vblk, in_lp, true, z, 0, 0);
+                (m2, _u2, c2) = select_sites_phase(f, f_idx, irs, info, vblk, in_lp, false, m1, u1, c1);
+                if c2 == 0 { (f, 0, 0) } else {
+                    cand = v11_hli_batch_splice(f, irs, info, m2);
+                    if ir_validate(cand) is [int] then (cand, c2, 0) else (f, 0, 1)
+                }
+            },
+            _ -> (f, 0, 0),
+        }
+    }
+}
+
+/// Pass A: Inlines small non-recursive single-block leaf functions (`<= 28` ops, ending in `IR[#ret]`, no
+/// calls or `IR[#wipe]`) into hot loop bodies and bounded non-loop sites (`<= +128` ops/caller) across [irs]
+/// in strict `O(I + B + E)`, skipping `@cryptosafe` callers & callees and gating with `ir_validate`.
+inline_hot_leaf_calls_ws(irs: [IrFunc]) -> ([IrFunc], V11HotLeafInlineStats) {
+    info = v11_hli_analyze_leaves(irs);
+    r = loop u {
+        initial .out: [IrFunc] = [];
+        initial .inl = 0;
+        initial .sk = 0;
+        initial .rev = 0;
+        while u < irs.len;
+        f = irs[u];
+        if f.cryptosafe {
+            out*.push(f);
+            sk' = sk + 1;
+        } else {
+            (nf, ci, cr) = inline_caller_fn(f, u, irs, info);
+            out*.push(nf);
+            (inl', rev') = (inl + ci, rev + cr);
+        };
+    };
+    (
+        r.out,
+        V11HotLeafInlineStats(
+            leaf_calls_inlined: r.inl,
+            closures_devirted: 0,
+            fns_skipped_cryptosafe: r.sk,
+            fns_reverted_validate: r.rev,
+        ),
+    )
+}
+
+// --- Pass B: Direct Closure / Indirect-Call Devirtualizer (`devirt_known_closures_ws`) ---
+
+local join_sym(a: int, b: int) -> int = if a == HLI_CFG[#top] || b == HLI_CFG[#top] {
+    HLI_CFG[#top]
+} else if a == HLI_CFG[#bot] { b } else if b == HLI_CFG[#bot] { a } else if a == b { a } else {
+    HLI_CFG[#top]
+};
+
+local has_indirect_call(f: IrFunc) -> bool = loop i {
+    initial .hit = false;
+    while i < f.ops.len && !hit;
+    op = gi(f.ops, i, -1);
+    hit' = op == IR[#call_indirect] || op == IR[#tail_call_indirect];
+}.hit;
+
+local resolve_load_sym(
+    f: IrFunc,
+    vblk: [int],
+    dom: DomTree,
+    scan: V11SlotScan,
+    vsym: [int],
+    loc_ep: [int],
+    loc_val: [int],
+    ep: int,
+    idx: int,
+    bx: int,
+) -> int = if bx < 0 || bx >= f.ops.len { HLI_CFG[#top] } else if gi(loc_ep, bx, 0) == ep {
+    sv = gi(loc_val, bx, -1);
+    if sv >= 0 && sv < vsym.len then gi(vsym, sv, HLI_CFG[#top]) else HLI_CFG[#top]
+} else if gi(scan.is_box, bx, 0) == 1 && gi(scan.esc, bx, 1) == 0 && gi(scan.s0_cnt, bx, 0) == 1 {
+    (di, vi) = (gi(scan.s0_idx, bx, -1), gi(scan.s0_val, bx, -1));
+    if di >= 0 && vi >= 0 && ir_dom_inst_dominates(dom, vblk, di, idx) { gi(vsym, vi, HLI_CFG[#top]) } else {
+        HLI_CFG[#top]
+    }
+} else { HLI_CFG[#top] };
+
+local step_phi_edges(f: IrFunc, vsym0: [int]) -> ([int], bool) {
+    n = f.ops.len;
+    acc = loop i {
+        initial .pa = fill_ints(n, HLI_CFG[#bot]);
+        initial .pc = fill_ints(n, 0);
+        while i < n;
+        if gi(f.ops, i, -1) == IR[#jmp] {
+            (ps, pl) = (gi(f.a1, i, 0), gi(f.a2, i, 0));
+            inner = loop k {
+                initial .a = pa;
+                initial .c = pc;
+                while k < pl;
+                (dv, sv) = (gi(f.phi_dsts, ps + k, -1), gi(f.phi_srcs, ps + k, -1));
+                if dv >= 0 && dv < n && sv >= 0 && sv < n && sv != dv {
+                    jn = join_sym(gi(a, dv, HLI_CFG[#bot]), gi(vsym0, sv, HLI_CFG[#top]));
+                    (a', c') = (si(a, dv, jn), si(c, dv, gi(c, dv, 0) + 1));
+                };
+            };
+            (pa', pc') = (inner.a, inner.c);
+        };
+    };
+    upd = loop i {
+        initial .vs = vsym0;
+        initial .ch = false;
+        while i < n;
+        if gi(f.ops, i, -1) == IR[#block_param] {
+            nv = if gi(acc.pc, i, 0) == 0 then HLI_CFG[#top] else gi(acc.pa, i, HLI_CFG[#bot]);
+            if nv != gi(vs, i, HLI_CFG[#top]) {
+                (vs', ch') = (si(vs, i, nv), true);
+            };
+        };
+    };
+    (upd.vs, upd.ch)
+}
+
+local devirt_round_scan(
+    f: IrFunc,
+    vblk: [int],
+    dom: DomTree,
+    cp: CfgPreds,
+    syms: V11DevirtSyms,
+    meta: V11FnMeta,
+    scan: V11SlotScan,
+    vsym0: [int],
+) -> ([int], bool) {
+    (n, fn_cnt) = (f.ops.len, meta.is_cs.len);
+    fw = loop b {
+        initial .vs = vsym0;
+        initial .lep = fill_ints(n, 0);
+        initial .lval = fill_ints(n, -1);
+        initial .ep = 1;
+        initial .lbx = -1;
+        initial .ch = false;
+        while b < f.num_blocks;
+        fall = b == 0 || cfg_pred_count(cp, b) == 1 && gi(cp.preds, gi(cp.off, b, 0), -1) == b - 1;
+        (ep0, lbx0) = if fall then (ep, lbx) else (ep + 1, -1);
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        bk = loop k {
+            initial .cv = vs;
+            initial .ce = lep;
+            initial .cl = lval;
+            initial .cep = ep0;
+            initial .clb = lbx0;
+            initial .cch = ch;
+            while k < bl;
+            idx = bs + k;
+            (op, u0, u1, im) = (gi(f.ops, idx, -1), gi(f.a0, idx, -1), gi(f.a1, idx, -1), gi(f.imm, idx, 0));
+            ld_bx = v11_hli_match_slot0_load(f, syms, idx);
+            if op == IR[#sym_addr_pc32] || op == IR[#sym_addr_abs64] {
+                nv = if im >= 0 && im < fn_cnt && gi(meta.is_cs, im, 1) == 0 then im else HLI_CFG[#top];
+                if nv != gi(cv, idx, HLI_CFG[#top]) {
+                    (cv', cch') = (si(cv, idx, nv), true);
+                };
+            } else if op == IR[#select] {
+                nv = join_sym(gi(cv, u1, HLI_CFG[#top]), gi(cv, gi(f.a2, idx, -1), HLI_CFG[#top]));
+                if nv != gi(cv, idx, HLI_CFG[#top]) {
+                    (cv', cch') = (si(cv, idx, nv), true);
+                };
+            } else if ld_bx >= 0 {
+                nv = resolve_load_sym(f, vblk, dom, scan, cv, ce, cl, cep, idx, ld_bx);
+                if nv != gi(cv, idx, HLI_CFG[#top]) {
+                    (cv', cch') = (si(cv, idx, nv), true);
+                };
+            } else if op == IR[#store_i64] && im == 0 && u0 >= 0 && u0 < n {
+                nep = cep + 1;
+                (ce', cl', cep', clb') = (si(ce, u0, nep), si(cl, u0, u1), nep, u0);
+            } else if v11_hli_is_pair_call(f, syms, idx) {
+                nep = cep + 1;
+                (ce', cl', cep', clb') = (si(ce, idx, nep), si(cl, idx, gi(f.call_args, u1, -1)), nep, idx);
+            } else if op == IR[#store_i64] || op == IR[#store_f64] {
+                nep = cep + 1;
+                keep = u0 == clb
+                    && (im >= HLI_CFG[#word] || im <= 0 - HLI_CFG[#word])
+                    && clb >= 0
+                    && gi(ce, clb, 0) == cep;
+                (ce', cep', clb') = if keep then (si(ce, clb, nep), nep, clb) else (ce, nep, -1);
+            } else if op == IR[#wipe] || ir_is_call(op) && !v11_hli_is_ro_call(f, syms, idx) {
+                (cep', clb') = (cep + 1, -1);
+            };
+        };
+        (vs', lep', lval', ep', lbx', ch') = (bk.cv, bk.ce, bk.cl, bk.cep, bk.clb, bk.cch);
+    };
+    (vs2, ph_ch) = step_phi_edges(f, fw.vs);
+    (vs2, fw.ch || ph_ch)
+}
+
+local apply_devirt_rewrites(f: IrFunc, irs: [IrFunc], meta: V11FnMeta, vs: [int]) -> (IrFunc, int, int) {
+    rw = loop i {
+        initial .ops = f.ops;
+        initial .a0 = f.a0;
+        initial .imm = f.imm;
+        initial .cnt = 0;
+        while i < f.ops.len;
+        op = gi(f.ops, i, -1);
+        if op == IR[#call_indirect] || op == IR[#tail_call_indirect] {
+            sym = gi(vs, gi(f.a0, i, -1), HLI_CFG[#top]);
+            if sym >= 0
+                && sym < irs.len
+                && gi(meta.is_cs, sym, 1) == 0
+                && v11_hli_devirt_sig_matches(f, irs[sym], meta, sym, i) {
+                nop = if op == IR[#call_indirect] then IR[#call] else IR[#tail_call];
+                (ops', a0', imm', cnt') = (si(ops, i, nop), si(a0, i, sym), si(imm, i, 0), cnt + 1);
+            };
+        };
+    };
+    if rw.cnt == 0 { (f, 0, 0) } else {
+        cand = f with { ops = rw.ops, a0 = rw.a0, imm = rw.imm };
+        if ir_validate(cand) is [int] then (cand, rw.cnt, 0) else (f, 0, 1)
+    }
+}
+
+local devirt_one_fn(f: IrFunc, irs: [IrFunc], syms: V11DevirtSyms, meta: V11FnMeta) -> (IrFunc, int, int) {
+    if f.ops.len == 0 || f.num_blocks <= 0 || !has_indirect_call(f) { (f, 0, 0) } else {
+        match (ir_build_block_map(f), ir_build_dom_tree(f)) {
+            ((vblk is [int]), (dom is DomTree)) -> {
+                cp = build_cfg_preds(f);
+                scan = v11_hli_scan_slots(f, syms, irs.len);
+                init_v = for i in 0..<f.ops.len {
+                    if gi(f.ops, i, -1) == IR[#block_param] then HLI_CFG[#bot] else HLI_CFG[#top]
+                };
+                fp = loop rd {
+                    initial .vs = init_v;
+                    initial .go = true;
+                    while rd < HLI_CFG[#max_dv_rounds] && go;
+                    (nvs, ch) = devirt_round_scan(f, vblk, dom, cp, syms, meta, scan, vs);
+                    (vs', go') = (nvs, ch);
+                };
+                if fp.go then (f, 0, 0) else apply_devirt_rewrites(f, irs, meta, fp.vs)
+            },
+            _ -> (f, 0, 0),
+        }
+    }
+}
+
+local devirt_ws_impl(irs: [IrFunc], syms: V11DevirtSyms) -> ([IrFunc], V11HotLeafInlineStats) {
+    meta = v11_hli_collect_fn_meta(irs);
+    r = loop u {
+        initial .out: [IrFunc] = [];
+        initial .dv = 0;
+        initial .sk = 0;
+        initial .rev = 0;
+        while u < irs.len;
+        f = irs[u];
+        if f.cryptosafe {
+            out*.push(f);
+            sk' = sk + 1;
+        } else {
+            (nf, cd, cr) = devirt_one_fn(f, irs, syms, meta);
+            out*.push(nf);
+            (dv', rev') = (dv + cd, rev + cr);
+        };
+    };
+    (
+        r.out,
+        V11HotLeafInlineStats(
+            leaf_calls_inlined: 0,
+            closures_devirted: r.dv,
+            fns_skipped_cryptosafe: r.sk,
+            fns_reverted_validate: r.rev,
+        ),
+    )
+}
+
+/// Pass B (`ExtPool`-aware): Devirtualizes known `IR[#sym_addr_*]` and closure slot-0 (`store_i64` /
+/// `s1_box_pair*` / `s1_box_get`) indirect calls to direct `IR[#call]` / `IR[#tail_call]` across [irs] in
+/// strict `O(I + B + E)`, skipping `@cryptosafe` callers & callees and gating fail-closed with `ir_validate`.
+devirt_known_closures_ws_exts(irs: [IrFunc], exts: ExtPool) -> (
+    [IrFunc],
+    V11HotLeafInlineStats,
+) = devirt_ws_impl(irs, v11_hli_resolve_devirt_syms(exts, irs.len));
+
+/// Pass B (standalone): Devirtualizes known `IR[#sym_addr_*]` and local closure-struct slot-0 indirect calls
+/// to direct `IR[#call]` / `IR[#tail_call]` across [irs] in strict `O(I + B + E)`, skipping `@cryptosafe`
+/// callers & callees and gating fail-closed with `ir_validate`.
+devirt_known_closures_ws(irs: [IrFunc]) -> ([IrFunc], V11HotLeafInlineStats) = devirt_ws_impl(
+    irs,
+    v11_hli_empty_devirt_syms(),
+);
+
+// --- Combined Pass B -> Pass A Workspace Entrypoints ---
+
+local run_devirt_then_inline(irs: [IrFunc], syms: V11DevirtSyms) -> ([IrFunc], V11HotLeafInlineStats) {
+    (irs1, s1) = devirt_ws_impl(irs, syms);
+    (irs2, s2) = inline_hot_leaf_calls_ws(irs1);
+    (
+        irs2,
+        V11HotLeafInlineStats(
+            leaf_calls_inlined: s2.leaf_calls_inlined,
+            closures_devirted: s1.closures_devirted,
+            fns_skipped_cryptosafe: s1.fns_skipped_cryptosafe,
+            fns_reverted_validate: s1.fns_reverted_validate + s2.fns_reverted_validate,
+        ),
+    )
+}
+
+/// Runs Pass B (`ExtPool`-aware closure devirtualization) immediately followed by Pass A (hot-leaf inlining)
+/// across [irs] so devirtualized lambdas are inlined right into loop bodies in the same pass.
+hot_leaf_inline_and_devirt_ws_exts(irs: [IrFunc], exts: ExtPool) -> (
+    [IrFunc],
+    V11HotLeafInlineStats,
+) = run_devirt_then_inline(irs, v11_hli_resolve_devirt_syms(exts, irs.len));
+
+/// Runs Pass B (standalone closure devirtualization) immediately followed by Pass A (hot-leaf inlining)
+/// across [irs] so devirtualized lambdas are inlined right into loop bodies in the same pass.
+hot_leaf_inline_and_devirt_ws(irs: [IrFunc]) -> ([IrFunc], V11HotLeafInlineStats) = run_devirt_then_inline(
+    irs,
+    v11_hli_empty_devirt_syms(),
+);
