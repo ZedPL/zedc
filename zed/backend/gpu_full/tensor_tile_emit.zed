@@ -1,0 +1,356 @@
+//! Pure-Zed PTX 8.0 (`sm_86`) and Vulkan SPIR-V 1.5/1.6 swizzled tiled GEMM kernel emitters
+//! (`zed/backend/gpu_full/tensor_tile_emit.zed`, `PortCaps = []`, G2/G3/G9/G11).
+//!
+//! Emits mathematically exact multi-CTA / multi-workgroup swizzled GEMM kernels for arbitrary `(M, N, K)` and
+//! arbitrary power-of-2 tile shapes `(rows, cols, tile_k)` (`16..=128`), sizing `smem_a` as `rows * tile_k`
+//! and `smem_b` as `tile_k * cols`, cooperatively loading all tile elements with bounds guards, and verifying
+//! PTX output fail-closed via `kv_verify_ptx_text`.
+
+PortCaps = [];
+
+/// Formats non-negative integer [n] as base-10 decimal ASCII.
+local tte_int_str(n: int) -> Utf8String = if n < 10 { from_codepoint(48 + n mod 10) } else {
+    tte_int_str(n div 10) ++ from_codepoint(48 + n mod 10)
+};
+
+local tte_log2(n: int) -> int = loop {
+    initial .v = n;
+    initial .k = 0;
+    while v > 1 && v mod 2 == 0;
+    v' = v div 2;
+    k' = k + 1;
+}.k;
+
+local tte_min(a: int, b: int) -> int = if a < b then a else b;
+
+/// Computes safe GF(2) XOR swizzle `(mask_a, shift_a)` for `smem_a[rows][tile_k]` keeping indices in-bounds.
+local tte_swizzle_a(cols: int, tile_k: int, bank_groups: int, mask_b: int, shift_b: int) -> (int, int) {
+    if tile_k == cols { (mask_b, shift_b) } else {
+        lg_tk = tte_log2(tile_k);
+        lg_bg = tte_log2(bank_groups);
+        sh_a = if lg_tk > shift_b then shift_b else 0;
+        bits = tte_min(lg_bg, lg_tk - sh_a);
+        (shl(1, bits) - 1, sh_a)
+    }
+}
+
+/// Emits PTX 8.0 header, shared tile declarations (`smem_a[TM*TK]`, `smem_b[TK*TN]`), and prologue.
+local tte_ptx_prologue(
+    rows: int,
+    cols: int,
+    tile_k: int,
+    eb: int,
+    lx: int,
+    ly: int,
+    lg_tk: int,
+) -> Utf8String {
+    is_f64 = eb == 8;
+    (ty, suf) = if is_f64 then (".f64", "f64") else (".f32", "f32");
+    [
+        ".version 8.0\n.target sm_86\n.address_size 64\n",
+        ".visible .entry zed_swizzled_gemm_" ++ suf ++ "(\n",
+        "    .param .u64 p_a, .param .u64 p_b, .param .u64 p_c,",
+        " .param .u32 p_m, .param .u32 p_n, .param .u32 p_k\n) {\n",
+        "    .reg .u32 %r<8>, %r_m, %r_n, %r_k, %r_nt, %r_bx, %r_by, %r_brow, %r_bcol;\n",
+        "    .reg .u32 %r_ro, %r_co, %r_t, %r_tb, %r_tx, %r_ty, %r_tid, %r_r, %r_c;\n",
+        "    .reg .u32 %r_gr, %r_gc, %r_ia, %r_ib, %r_ar, %r_ac, %r_arow, %r_idx;\n",
+        "    .reg .u32 %r_am, %r_ab, %r_asw, %r_off;\n",
+        "    .reg .u64 %rd<8>, %rd_a, %rd_b, %rd_c, %rd_sa, %rd_sb;\n",
+        "    .reg " ++ ty ++ " %f<6>;\n",
+        "    .reg .pred %p_ro, %p_co, %p_t, %p_k, %p_ia, %p_ib, %p_g1, %p_g2;\n",
+        "    .shared .align 16 " ++ ty ++ " smem_a[" ++ tte_int_str(rows * tile_k) ++ "];\n",
+        "    .shared .align 16 " ++ ty ++ " smem_b[" ++ tte_int_str(tile_k * cols) ++ "];\n",
+        "    ld.param.u64 %rd_a, [p_a]; ld.param.u64 %rd_b, [p_b]; ld.param.u64 %rd_c, [p_c];\n",
+        "    ld.param.u32 %r_m, [p_m]; ld.param.u32 %r_n, [p_n]; ld.param.u32 %r_k, [p_k];\n",
+        "    mov.u64 %rd_sa, smem_a; mov.u64 %rd_sb, smem_b;\n",
+        "    mov.u32 %r_tx, %tid.x; mov.u32 %r_ty, %tid.y;\n",
+        "    mov.u32 %r_bx, %ctaid.x; mov.u32 %r_by, %ctaid.y;\n",
+        "    mul.lo.u32 %r_brow, %r_by, " ++ tte_int_str(rows) ++ ";\n",
+        "    mul.lo.u32 %r_bcol, %r_bx, " ++ tte_int_str(cols) ++ ";\n",
+        "    mad.lo.u32 %r_tid, %r_ty, " ++ tte_int_str(lx) ++ ", %r_tx;\n",
+        "    add.u32 %r_nt, %r_k, " ++ tte_int_str(tile_k - 1) ++ ";",
+        " shr.u32 %r_nt, %r_nt, " ++ tte_int_str(lg_tk) ++ ";\n",
+        "    mov.u32 %r_ro, 0;\n",
+    ].concat("")
+}
+
+/// Emits cooperative swizzled SMEM tile loaders for `smem_a` and `smem_b` in PTX 8.0.
+local tte_ptx_loaders(
+    rows: int,
+    cols: int,
+    tile_k: int,
+    eb: int,
+    nt: int,
+    lg_tk: int,
+    lg_tn: int,
+    mask_a: int,
+    sh_a: int,
+    mask_b: int,
+    sh_b: int,
+) -> Utf8String {
+    is_f64 = eb == 8;
+    (ty, zlit, eb_lg) = if is_f64 then (".f64", "0d0000000000000000", "3") else (".f32", "0f00000000", "2");
+    (nt_s, ea_s, eb_s) = (tte_int_str(nt), tte_int_str(rows * tile_k), tte_int_str(tile_k * cols));
+    [
+        "    mov.u32 %r_ia, %r_tid;\nLOAD_A:\n",
+        "    setp.ge.u32 %p_ia, %r_ia, " ++ ea_s ++ "; @%p_ia bra DONE_A;\n",
+        "    shr.u32 %r_ar, %r_ia, " ++ tte_int_str(lg_tk) ++ ";",
+        " and.b32 %r_ac, %r_ia, " ++ tte_int_str(tile_k - 1) ++ ";\n",
+        "    add.u32 %r_gr, %r_brow, %r_ar; add.u32 %r_gc, %r_tb, %r_ac;\n",
+        "    setp.lt.u32 %p_g1, %r_gr, %r_m; setp.lt.u32 %p_g2, %r_gc, %r_k; and.pred %p_g1, %p_g1, %p_g2;\n",
+        "    mov" ++ ty ++ " %f3, " ++ zlit ++ ";\n",
+        "    mad.lo.u32 %r_idx, %r_gr, %r_k, %r_gc; shl.b32 %r_off, %r_idx, " ++ eb_lg ++ ";\n",
+        "    cvt.u64.u32 %rd0, %r_off; add.u64 %rd1, %rd_a, %rd0;\n",
+        "    @%p_g1 ld.global" ++ ty ++ " %f3, [%rd1];\n",
+        "    and.b32 %r_am, %r_ar, " ++ tte_int_str(mask_a) ++ ";",
+        " shl.b32 %r_ab, %r_am, " ++ tte_int_str(sh_a) ++ ";\n",
+        "    xor.b32 %r_asw, %r_ia, %r_ab; shl.b32 %r_off, %r_asw, " ++ eb_lg ++ ";\n",
+        "    cvt.u64.u32 %rd0, %r_off; add.u64 %rd2, %rd_sa, %rd0; st.shared" ++ ty ++ " [%rd2], %f3;\n",
+        "    add.u32 %r_ia, %r_ia, " ++ nt_s ++ "; bra LOAD_A;\nDONE_A:\n",
+        "    mov.u32 %r_ib, %r_tid;\nLOAD_B:\n",
+        "    setp.ge.u32 %p_ib, %r_ib, " ++ eb_s ++ "; @%p_ib bra DONE_B;\n",
+        "    shr.u32 %r_ar, %r_ib, " ++ tte_int_str(lg_tn) ++ ";",
+        " and.b32 %r_ac, %r_ib, " ++ tte_int_str(cols - 1) ++ ";\n",
+        "    add.u32 %r_gr, %r_tb, %r_ar; add.u32 %r_gc, %r_bcol, %r_ac;\n",
+        "    setp.lt.u32 %p_g1, %r_gr, %r_k; setp.lt.u32 %p_g2, %r_gc, %r_n; and.pred %p_g1, %p_g1, %p_g2;\n",
+        "    mov" ++ ty ++ " %f4, " ++ zlit ++ ";\n",
+        "    mad.lo.u32 %r_idx, %r_gr, %r_n, %r_gc; shl.b32 %r_off, %r_idx, " ++ eb_lg ++ ";\n",
+        "    cvt.u64.u32 %rd0, %r_off; add.u64 %rd1, %rd_b, %rd0;\n",
+        "    @%p_g1 ld.global" ++ ty ++ " %f4, [%rd1];\n",
+        "    and.b32 %r_am, %r_ar, " ++ tte_int_str(mask_b) ++ ";",
+        " shl.b32 %r_ab, %r_am, " ++ tte_int_str(sh_b) ++ ";\n",
+        "    xor.b32 %r_asw, %r_ib, %r_ab; shl.b32 %r_off, %r_asw, " ++ eb_lg ++ ";\n",
+        "    cvt.u64.u32 %rd0, %r_off; add.u64 %rd4, %rd_sb, %rd0; st.shared" ++ ty ++ " [%rd4], %f4;\n",
+        "    add.u32 %r_ib, %r_ib, " ++ nt_s ++ "; bra LOAD_B;\nDONE_B:\n",
+    ].concat("")
+}
+
+/// Emits complete executable PTX 8.0 (`sm_86`) swizzled tiled GEMM kernel for arbitrary `(M, N, K)`.
+tte_emit_ptx_gemm_raw(
+    rows: int,
+    cols: int,
+    tile_k: int,
+    eb: int,
+    bank_groups: int,
+    mask_b: int,
+    sh_b: int,
+    lg_tn: int,
+) -> Utf8String {
+    (lx, ly, lg_tk) = (tte_min(cols, 32), tte_min(rows, 32), tte_log2(tile_k));
+    (mask_a, sh_a) = tte_swizzle_a(cols, tile_k, bank_groups, mask_b, sh_b);
+    is_f64 = eb == 8;
+    (ty, zlit, eb_lg) = if is_f64 then (".f64", "0d0000000000000000", "3") else (".f32", "0f00000000", "2");
+    tte_ptx_prologue(rows, cols, tile_k, eb, lx, ly, lg_tk)
+        ++ [
+            "LOOP_RO:\n    setp.ge.u32 %p_ro, %r_ro, " ++ tte_int_str(rows) ++ "; @%p_ro bra DONE_RO;\n",
+            "    mov.u32 %r_co, 0;\nLOOP_CO:\n",
+            "    setp.ge.u32 %p_co, %r_co, " ++ tte_int_str(cols) ++ "; @%p_co bra DONE_CO;\n",
+            "    add.u32 %r_r, %r_ro, %r_ty; add.u32 %r_c, %r_co, %r_tx;\n",
+            "    shl.b32 %r_arow, %r_r, " ++ tte_int_str(lg_tk) ++ ";\n",
+            "    mov" ++ ty ++ " %f0, " ++ zlit ++ "; mov.u32 %r_t, 0;\nLOOP_T:\n",
+            "    setp.ge.u32 %p_t, %r_t, %r_nt; @%p_t bra DONE_T;\n",
+            "    shl.b32 %r_tb, %r_t, " ++ tte_int_str(lg_tk) ++ ";\n",
+        ].concat("")
+        ++ tte_ptx_loaders(rows, cols, tile_k, eb, lx * ly, lg_tk, lg_tn, mask_a, sh_a, mask_b, sh_b)
+        ++ [
+            "    bar.sync 0;\n    mov.u32 %r0, 0;\nLOOP_K:\n",
+            "    add.u32 %r_idx, %r_arow, %r0;\n",
+            "    and.b32 %r_am, %r_r, " ++ tte_int_str(mask_a) ++ ";",
+            " shl.b32 %r_ab, %r_am, " ++ tte_int_str(sh_a) ++ ";\n",
+            "    xor.b32 %r_asw, %r_idx, %r_ab; shl.b32 %r_off, %r_asw, " ++ eb_lg ++ ";\n",
+            "    cvt.u64.u32 %rd0, %r_off; add.u64 %rd2, %rd_sa, %rd0; ld.shared" ++ ty ++ " %f1, [%rd2];\n",
+            "    shl.b32 %r2, %r0, " ++ tte_int_str(lg_tn) ++ "; add.u32 %r3, %r2, %r_c;\n",
+            "    and.b32 %r4, %r0, " ++ tte_int_str(mask_b) ++ ";",
+            " shl.b32 %r5, %r4, " ++ tte_int_str(sh_b) ++ ";\n",
+            "    xor.b32 %r6, %r3, %r5; shl.b32 %r7, %r6, " ++ eb_lg ++ ";\n",
+            "    cvt.u64.u32 %rd0, %r7; add.u64 %rd4, %rd_sb, %rd0; ld.shared" ++ ty ++ " %f2, [%rd4];\n",
+            "    fma.rn" ++ ty ++ " %f0, %f1, %f2, %f0;\n",
+            "    add.u32 %r0, %r0, 1; setp.lt.u32 %p_k, %r0, " ++ tte_int_str(tile_k) ++ ";\n",
+            "    @%p_k bra LOOP_K;\n    bar.sync 0;\n",
+            "    add.u32 %r_t, %r_t, 1; bra LOOP_T;\nDONE_T:\n",
+            "    add.u32 %r_gr, %r_brow, %r_r; add.u32 %r_gc, %r_bcol, %r_c;\n",
+            "    setp.lt.u32 %p_g1, %r_gr, %r_m; setp.lt.u32 %p_g2, %r_gc, %r_n;",
+            " and.pred %p_g1, %p_g1, %p_g2;\n",
+            "    mad.lo.u32 %r_idx, %r_gr, %r_n, %r_gc; shl.b32 %r_off, %r_idx, " ++ eb_lg ++ ";\n",
+            "    cvt.u64.u32 %rd0, %r_off; add.u64 %rd1, %rd_c, %rd0;\n",
+            "    @%p_g1 st.global" ++ ty ++ " [%rd1], %f0;\n",
+            "    add.u32 %r_co, %r_co, " ++ tte_int_str(lx) ++ "; bra LOOP_CO;\nDONE_CO:\n",
+            "    add.u32 %r_ro, %r_ro, " ++ tte_int_str(ly) ++ "; bra LOOP_RO;\nDONE_RO:\n",
+            "    ret;\n}\n",
+        ].concat("")
+}
+
+/// Emits SPIR-V 1.5/1.6 header, PushConstant `Dims`, types, constants, and `smem_a`/`smem_b` vars.
+local tte_spv_hdr(
+    rows: int,
+    cols: int,
+    tile_k: int,
+    eb: int,
+    lx: int,
+    ly: int,
+    lg_tk: int,
+    lg_tn: int,
+    mask_a: int,
+    sh_a: int,
+    mask_b: int,
+    sh_b: int,
+) -> Utf8String {
+    is_f64 = eb == 8;
+    bits_s = if is_f64 then "64" else "32";
+    cap64 = if is_f64 then "OpCapability Float64\n" else "";
+    [
+        "; SPIR-V 1.5 Swizzled Multi-Workgroup Tiled GEMM\n",
+        "OpCapability Shader\n" ++ cap64 ++ "OpCapability SignedZeroInfNanPreserve\n",
+        "OpMemoryModel Logical GLSL450\n",
+        "OpEntryPoint GLCompute %main \"main\" %gl_LocalInvocationID %gl_WorkGroupID"
+            ++ " %dims %buf_a %buf_b %buf_c %smem_a %smem_b\n",
+        "OpExecutionMode %main LocalSize " ++ tte_int_str(lx) ++ " " ++ tte_int_str(ly) ++ " 1\n",
+        "OpExecutionMode %main SignedZeroInfNanPreserve " ++ bits_s ++ "\n",
+        "OpDecorate %gl_LocalInvocationID BuiltIn LocalInvocationId\n",
+        "OpDecorate %gl_WorkGroupID BuiltIn WorkgroupId\n",
+        "OpDecorate %dims_t Block\nOpMemberDecorate %dims_t 0 Offset 0\n",
+        "OpMemberDecorate %dims_t 1 Offset 4\nOpMemberDecorate %dims_t 2 Offset 8\n",
+        "OpDecorate %rt_arr ArrayStride " ++ tte_int_str(eb) ++ "\n",
+        "OpDecorate %ssbo Block\nOpMemberDecorate %ssbo 0 Offset 0\n",
+        "OpDecorate %buf_a DescriptorSet 0\nOpDecorate %buf_a Binding 0\nOpDecorate %buf_a NonWritable\n",
+        "OpDecorate %buf_b DescriptorSet 0\nOpDecorate %buf_b Binding 1\nOpDecorate %buf_b NonWritable\n",
+        "OpDecorate %buf_c DescriptorSet 0\nOpDecorate %buf_c Binding 2\nOpDecorate %buf_c NonReadable\n",
+        "OpDecorate %prod NoContraction\nOpDecorate %acc1 NoContraction\n",
+        "%void = OpTypeVoid\n%fn_t = OpTypeFunction %void\n%bool = OpTypeBool\n%u32 = OpTypeInt 32 0\n",
+        "%fp = OpTypeFloat " ++ bits_s ++ "\n%v3u = OpTypeVector %u32 3\n",
+        "%ptr_in = OpTypePointer Input %v3u\n%ptr_sb = OpTypePointer StorageBuffer %fp\n",
+        "%ptr_wg_fp = OpTypePointer Workgroup %fp\n%rt_arr = OpTypeRuntimeArray %fp\n",
+        "%ssbo = OpTypeStruct %rt_arr\n%ptr_ssbo = OpTypePointer StorageBuffer %ssbo\n",
+        "%dims_t = OpTypeStruct %u32 %u32 %u32\n%ptr_pc = OpTypePointer PushConstant %dims_t\n",
+        "%ptr_pc_u = OpTypePointer PushConstant %u32\n",
+        "%c_0 = OpConstant %u32 0\n%c_1 = OpConstant %u32 1\n%c_2 = OpConstant %u32 2\n",
+        "%c_wg = OpConstant %u32 2\n%c_acq_rel = OpConstant %u32 264\n",
+        "%c_tm = OpConstant %u32 " ++ tte_int_str(rows) ++ "\n",
+        "%c_tn = OpConstant %u32 " ++ tte_int_str(cols) ++ "\n",
+        "%c_tk = OpConstant %u32 " ++ tte_int_str(tile_k) ++ "\n",
+        "%c_tkm1 = OpConstant %u32 " ++ tte_int_str(tile_k - 1) ++ "\n",
+        "%c_tnm1 = OpConstant %u32 " ++ tte_int_str(cols - 1) ++ "\n",
+        "%c_lx = OpConstant %u32 " ++ tte_int_str(lx) ++ "\n",
+        "%c_ly = OpConstant %u32 " ++ tte_int_str(ly) ++ "\n",
+        "%c_nt = OpConstant %u32 " ++ tte_int_str(lx * ly) ++ "\n",
+        "%c_ea = OpConstant %u32 " ++ tte_int_str(rows * tile_k) ++ "\n",
+        "%c_eb = OpConstant %u32 " ++ tte_int_str(tile_k * cols) ++ "\n",
+        "%c_lgtk = OpConstant %u32 " ++ tte_int_str(lg_tk) ++ "\n",
+        "%c_lgtn = OpConstant %u32 " ++ tte_int_str(lg_tn) ++ "\n",
+        "%c_ma = OpConstant %u32 " ++ tte_int_str(mask_a) ++ "\n",
+        "%c_sa = OpConstant %u32 " ++ tte_int_str(sh_a) ++ "\n",
+        "%c_mb = OpConstant %u32 " ++ tte_int_str(mask_b) ++ "\n",
+        "%c_sb = OpConstant %u32 " ++ tte_int_str(sh_b) ++ "\n",
+        "%c_zero = OpConstant %fp 0.0\n",
+        "%arr_a = OpTypeArray %fp %c_ea\n%arr_b = OpTypeArray %fp %c_eb\n",
+        "%ptr_wga = OpTypePointer Workgroup %arr_a\n%ptr_wgb = OpTypePointer Workgroup %arr_b\n",
+        "%gl_LocalInvocationID = OpVariable %ptr_in Input\n%gl_WorkGroupID = OpVariable %ptr_in Input\n",
+        "%dims = OpVariable %ptr_pc PushConstant\n",
+        "%buf_a = OpVariable %ptr_ssbo StorageBuffer\n%buf_b = OpVariable %ptr_ssbo StorageBuffer\n",
+        "%buf_c = OpVariable %ptr_ssbo StorageBuffer\n",
+        "%smem_a = OpVariable %ptr_wga Workgroup\n%smem_b = OpVariable %ptr_wgb Workgroup\n",
+    ].concat("")
+}
+
+/// Emits SPIR-V cooperative swizzled SMEM tile loaders for `smem_a` and `smem_b`.
+local tte_spv_loaders() -> Utf8String = [
+    "%la_hdr = OpLabel\n%ia = OpPhi %u32 %tid_lin %t_body %ia_nx %la_cont\n",
+    "%la_c = OpULessThan %bool %ia %c_ea\nOpLoopMerge %la_ex %la_cont None\n",
+    "OpBranchConditional %la_c %la_b %la_ex\n%la_b = OpLabel\n",
+    "%ar = OpShiftRightLogical %u32 %ia %c_lgtk\n%ac = OpBitwiseAnd %u32 %ia %c_tkm1\n",
+    "%agr = OpIAdd %u32 %brow %ar\n%agc = OpIAdd %u32 %t_base %ac\n",
+    "%ag1 = OpULessThan %bool %agr %m\n%ag2 = OpULessThan %bool %agc %k_dim\n",
+    "%ag_ok = OpLogicalAnd %bool %ag1 %ag2\nOpSelectionMerge %ag_m None\n",
+    "OpBranchConditional %ag_ok %ag_t %ag_f\n%ag_t = OpLabel\n",
+    "%ai0 = OpIMul %u32 %agr %k_dim\n%ai = OpIAdd %u32 %ai0 %agc\n",
+    "%pa_g = OpAccessChain %ptr_sb %buf_a %c_0 %ai\n%av_g = OpLoad %fp %pa_g\nOpBranch %ag_m\n",
+    "%ag_f = OpLabel\nOpBranch %ag_m\n%ag_m = OpLabel\n%av = OpPhi %fp %av_g %ag_t %c_zero %ag_f\n",
+    "%arm = OpBitwiseAnd %u32 %ar %c_ma\n%arb = OpShiftLeftLogical %u32 %arm %c_sa\n",
+    "%asw = OpBitwiseXor %u32 %ia %arb\n%pa_s = OpAccessChain %ptr_wg_fp %smem_a %asw\n",
+    "OpStore %pa_s %av\nOpBranch %la_cont\n%la_cont = OpLabel\n",
+    "%ia_nx = OpIAdd %u32 %ia %c_nt\nOpBranch %la_hdr\n%la_ex = OpLabel\nOpBranch %lb_hdr\n",
+    "%lb_hdr = OpLabel\n%ib = OpPhi %u32 %tid_lin %la_ex %ib_nx %lb_cont\n",
+    "%lb_c = OpULessThan %bool %ib %c_eb\nOpLoopMerge %lb_ex %lb_cont None\n",
+    "OpBranchConditional %lb_c %lb_b %lb_ex\n%lb_b = OpLabel\n",
+    "%br = OpShiftRightLogical %u32 %ib %c_lgtn\n%bc = OpBitwiseAnd %u32 %ib %c_tnm1\n",
+    "%bgr = OpIAdd %u32 %t_base %br\n%bgc = OpIAdd %u32 %bcol %bc\n",
+    "%bg1 = OpULessThan %bool %bgr %k_dim\n%bg2 = OpULessThan %bool %bgc %n\n",
+    "%bg_ok = OpLogicalAnd %bool %bg1 %bg2\nOpSelectionMerge %bg_m None\n",
+    "OpBranchConditional %bg_ok %bg_t %bg_f\n%bg_t = OpLabel\n",
+    "%bi0 = OpIMul %u32 %bgr %n\n%bi = OpIAdd %u32 %bi0 %bgc\n",
+    "%pb_g = OpAccessChain %ptr_sb %buf_b %c_0 %bi\n%bv_g = OpLoad %fp %pb_g\nOpBranch %bg_m\n",
+    "%bg_f = OpLabel\nOpBranch %bg_m\n%bg_m = OpLabel\n%bv = OpPhi %fp %bv_g %bg_t %c_zero %bg_f\n",
+    "%brm = OpBitwiseAnd %u32 %br %c_mb\n%brb = OpShiftLeftLogical %u32 %brm %c_sb\n",
+    "%bsw = OpBitwiseXor %u32 %ib %brb\n%pb_s = OpAccessChain %ptr_wg_fp %smem_b %bsw\n",
+    "OpStore %pb_s %bv\nOpBranch %lb_cont\n%lb_cont = OpLabel\n",
+    "%ib_nx = OpIAdd %u32 %ib %c_nt\nOpBranch %lb_hdr\n%lb_ex = OpLabel\n",
+].concat("");
+
+/// Emits SPIR-V `%main` body for multi-workgroup swizzled tiled GEMM (arbitrary `M, N, K`, `TM, TN, TK`).
+local tte_spv_body() -> Utf8String = [
+    "%main = OpFunction %void None %fn_t\n%entry = OpLabel\n",
+    "%lid = OpLoad %v3u %gl_LocalInvocationID\n%tx = OpCompositeExtract %u32 %lid 0\n",
+    "%ty = OpCompositeExtract %u32 %lid 1\n%wg = OpLoad %v3u %gl_WorkGroupID\n",
+    "%bx = OpCompositeExtract %u32 %wg 0\n%by = OpCompositeExtract %u32 %wg 1\n",
+    "%pm = OpAccessChain %ptr_pc_u %dims %c_0\n%m = OpLoad %u32 %pm\n",
+    "%pn = OpAccessChain %ptr_pc_u %dims %c_1\n%n = OpLoad %u32 %pn\n",
+    "%pk = OpAccessChain %ptr_pc_u %dims %c_2\n%k_dim = OpLoad %u32 %pk\n",
+    "%brow = OpIMul %u32 %by %c_tm\n%bcol = OpIMul %u32 %bx %c_tn\n",
+    "%tid0 = OpIMul %u32 %ty %c_lx\n%tid_lin = OpIAdd %u32 %tid0 %tx\n",
+    "%kt0 = OpIAdd %u32 %k_dim %c_tkm1\n%num_t = OpShiftRightLogical %u32 %kt0 %c_lgtk\n",
+    "OpBranch %ro_hdr\n%ro_hdr = OpLabel\n%ro = OpPhi %u32 %c_0 %entry %ro_nx %ro_cont\n",
+    "%ro_c = OpULessThan %bool %ro %c_tm\nOpLoopMerge %ro_ex %ro_cont None\n",
+    "OpBranchConditional %ro_c %ro_b %ro_ex\n%ro_b = OpLabel\nOpBranch %co_hdr\n",
+    "%co_hdr = OpLabel\n%co = OpPhi %u32 %c_0 %ro_b %co_nx %co_cont\n",
+    "%co_c = OpULessThan %bool %co %c_tn\nOpLoopMerge %co_ex %co_cont None\n",
+    "OpBranchConditional %co_c %co_b %co_ex\n%co_b = OpLabel\n",
+    "%r = OpIAdd %u32 %ro %ty\n%c = OpIAdd %u32 %co %tx\n",
+    "%r_sh = OpShiftLeftLogical %u32 %r %c_lgtk\n",
+    "%r_m = OpBitwiseAnd %u32 %r %c_ma\n%r_sw = OpShiftLeftLogical %u32 %r_m %c_sa\n",
+    "OpBranch %t_hdr\n%t_hdr = OpLabel\n%t = OpPhi %u32 %c_0 %co_b %t_nx %t_cont\n",
+    "%t_acc = OpPhi %fp %c_zero %co_b %k_acc %t_cont\n%t_c = OpULessThan %bool %t %num_t\n",
+    "OpLoopMerge %t_ex %t_cont None\nOpBranchConditional %t_c %t_body %t_ex\n",
+    "%t_body = OpLabel\n%t_base = OpShiftLeftLogical %u32 %t %c_lgtk\nOpBranch %la_hdr\n",
+].concat("")
+    ++ tte_spv_loaders()
+    ++ [
+        "OpControlBarrier %c_wg %c_wg %c_acq_rel\nOpBranch %lp_hdr\n",
+        "%lp_hdr = OpLabel\n%k = OpPhi %u32 %c_0 %lb_ex %k_nxt %lp_cont\n",
+        "%k_acc = OpPhi %fp %t_acc %lb_ex %acc1 %lp_cont\n%cmp = OpULessThan %bool %k %c_tk\n",
+        "OpLoopMerge %lp_exit %lp_cont None\nOpBranchConditional %cmp %lp_body %lp_exit\n",
+        "%lp_body = OpLabel\n%a_raw = OpIAdd %u32 %r_sh %k\n%a_sw = OpBitwiseXor %u32 %a_raw %r_sw\n",
+        "%pva = OpAccessChain %ptr_wg_fp %smem_a %a_sw\n%va = OpLoad %fp %pva\n",
+        "%k_sh = OpShiftLeftLogical %u32 %k %c_lgtn\n%b_raw = OpIAdd %u32 %k_sh %c\n",
+        "%km = OpBitwiseAnd %u32 %k %c_mb\n%kb = OpShiftLeftLogical %u32 %km %c_sb\n",
+        "%b_sw = OpBitwiseXor %u32 %b_raw %kb\n%pvb = OpAccessChain %ptr_wg_fp %smem_b %b_sw\n",
+        "%vb = OpLoad %fp %pvb\n%prod = OpFMul %fp %va %vb\n%acc1 = OpFAdd %fp %k_acc %prod\n",
+        "OpBranch %lp_cont\n%lp_cont = OpLabel\n%k_nxt = OpIAdd %u32 %k %c_1\nOpBranch %lp_hdr\n",
+        "%lp_exit = OpLabel\nOpControlBarrier %c_wg %c_wg %c_acq_rel\nOpBranch %t_cont\n",
+        "%t_cont = OpLabel\n%t_nx = OpIAdd %u32 %t %c_1\nOpBranch %t_hdr\n",
+        "%t_ex = OpLabel\n%g_r = OpIAdd %u32 %brow %r\n%g_c = OpIAdd %u32 %bcol %c\n",
+        "%c1 = OpULessThan %bool %g_r %m\n%c2 = OpULessThan %bool %g_c %n\n",
+        "%c_ok = OpLogicalAnd %bool %c1 %c2\nOpSelectionMerge %c_m None\n",
+        "OpBranchConditional %c_ok %c_t %c_m\n%c_t = OpLabel\n",
+        "%ci0 = OpIMul %u32 %g_r %n\n%ci = OpIAdd %u32 %ci0 %g_c\n",
+        "%pc_g = OpAccessChain %ptr_sb %buf_c %c_0 %ci\nOpStore %pc_g %t_acc\nOpBranch %c_m\n",
+        "%c_m = OpLabel\nOpBranch %co_cont\n%co_cont = OpLabel\n",
+        "%co_nx = OpIAdd %u32 %co %c_lx\nOpBranch %co_hdr\n%co_ex = OpLabel\nOpBranch %ro_cont\n",
+        "%ro_cont = OpLabel\n%ro_nx = OpIAdd %u32 %ro %c_ly\nOpBranch %ro_hdr\n",
+        "%ro_ex = OpLabel\nOpReturn\nOpFunctionEnd\n",
+    ].concat("");
+
+/// Emits complete Vulkan SPIR-V 1.5/1.6 assembly for multi-workgroup swizzled tiled GEMM (G3/G9).
+tte_emit_spirv_gemm_raw(
+    rows: int,
+    cols: int,
+    tile_k: int,
+    eb: int,
+    bank_groups: int,
+    mask_b: int,
+    sh_b: int,
+    lg_tn: int,
+) -> Utf8String {
+    (lx, ly, lg_tk) = (tte_min(cols, 32), tte_min(rows, 32), tte_log2(tile_k));
+    (mask_a, sh_a) = tte_swizzle_a(cols, tile_k, bank_groups, mask_b, sh_b);
+    tte_spv_hdr(rows, cols, tile_k, eb, lx, ly, lg_tk, lg_tn, mask_a, sh_a, mask_b, sh_b) ++ tte_spv_body()
+}

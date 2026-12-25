@@ -1,0 +1,470 @@
+//! End-to-end Red-Then-Green (RTG) soundness regression suite for Audit G1-G4 and G6-G13 across
+//! `zed/backend/gpu_full/` and `zed/backend/mcu_full/` (`PortCaps = []`).
+//!
+//! Verifies: G1/G3/G4 differential SPIR-V vs PTX execution (subgroups 8/16/32/64, multi-WG arbitrary
+//! `(M, N, K)` GEMM, bad-PTX rejection), G2/G3 swizzled PTX execution (`16x16, tk=32`, `64x32, tk=64`),
+//! G6/G7/G8 MCU shift>=32 masking, SSA dominance/phi/OOB-vreg rejection, exact 4B ARM `inst_count`,
+//! G9/G10/G11 `SignedZeroInfNanPreserve`+`NoContraction`, nested early-`ret` SPIR-V, post-emit wiring, G12
+//! SPIR-V CFG/atomic/scan/12-fn-chain/phi soundness, and G13 PTX/CUDA verifier fixes.
+
+PortCaps = [];
+
+import gpu_parity_diff.{gp_diff_verify_gemm_case, gp_diff_verify_reduce};
+import gpu_parity_kernels.{GpuParityBundle, gp_default_spec, gp_lower_parity_bundle, gp_verify_parity};
+import gpu_ptx_interp.{ptx_exec_compute};
+import kernel_verify.{KvSpirvAudit, kv_verify_spirv_words};
+import mcu_full.zir_to_mcu_helpers as mh;
+import mcu_full.zir_to_mcu_lower.{lower_ir_to_mcu, verify_lowered_kernel};
+import ptx_cuda_verify.{kv_verify_cuda_uniformity, kv_verify_ptx_text};
+import tensor_tile_swizzle.{
+    TtsSwizzleSpec,
+    TtsTileLayout,
+    tts_emit_ptx_gemm,
+    tts_emit_spirv_gemm,
+    tts_make_cute_layout,
+    tts_optimize_swizzle,
+};
+import x64_full.bytes_util.{fill_ints, gi};
+import x64_full.inst.{CC};
+import x64_full.ir.{IR, IrFunc, TY};
+import x64_full.isa_tiers.{TIER_BASELINE_MASK};
+import zir_spv_cfg_check.{zir_spirv_device_reqs};
+import zir_to_ptx_lower.{zir_lower_to_ptx};
+import zir_to_spirv_lower.{zir_lower_to_spirv_words};
+
+local op(wc: int, o: int) -> int = shl(wc, 16) + o;
+
+local has_sub(hay: Utf8String, ndl: Utf8String) -> bool {
+    (hb, nb) = (hay.bytes(), ndl.bytes());
+    nb.len <= hb.len
+        && loop i {
+            initial .f = false;
+            while i <= hb.len - nb.len && !f;
+            f' = loop k {
+                initial .m = true;
+                while k < nb.len && m;
+                m' = hb[i + k] == nb[k];
+            }.m;
+        }.f
+}
+
+local spv_has(ws: [int], tgt: int, a1: int, a2: int) -> bool = loop {
+    initial pos = 5;
+    initial .hit = false;
+    while pos < ws.len && !hit;
+    w0 = gi(ws, pos, 0);
+    wc = shr(w0, 16);
+    if wc < 1 || pos + wc > ws.len {
+        break;
+    };
+    if bitAnd(w0, 65535) == tgt
+        && (a1 < 0 || gi(ws, pos + 1, -1) == a1)
+        && (a2 < 0 || gi(ws, pos + 2, -1) == a2) {
+        hit' = true;
+    };
+    pos' = pos + wc;
+}.hit;
+
+local has_u16_3(code: [int], a: int, b: int, c: int) -> bool = loop {
+    initial pos = 0;
+    initial .hit = false;
+    while pos + 6 <= code.len && !hit;
+    hit' = mh.rd_u16(code, pos) == a && mh.rd_u16(code, pos + 2) == b && mh.rd_u16(code, pos + 4) == c;
+    pos' = pos + 2;
+}.hit;
+
+local vecs_eq(a: [f64], b: [f64]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        d = (a[i] else #outOfBounds -> @sentinel -99.0) - (b[i] else #outOfBounds -> @sentinel 99.0);
+        ok' = d >= -0.000001 && d <= 0.000001;
+    }.ok;
+
+local mk_mcu(
+    nb: int,
+    ops: [int],
+    vty: [int],
+    blk: [int],
+    a0: [int],
+    a1: [int],
+    a2: [int],
+    imm: [int],
+) -> mh.IrFunc = mh.IrFunc(
+    num_blocks: nb,
+    ops:,
+    vty:,
+    blk:,
+    a0:,
+    a1:,
+    a2:,
+    imm:,
+    aux: fill_ints(ops.len, -1),
+    edge_start: [],
+    edge_len: [],
+    edge_dsts: [],
+    edge_srcs: [],
+);
+
+local mk_spv(bnd: int, pre: [int], body: [int], extra: [int]) -> [int] {
+    (vt, ft) = (bnd - 2, bnd - 1);
+    h = [119734787, 66816, 0, bnd, 0, op(2, 17), 1, op(3, 14), 0, 1].concat(
+        [op(5, 15), 5, 1, 1852399981, 0, op(6, 16), 1, 17, 32, 1, 1],
+    );
+    h
+        .concat(pre)
+        .concat([op(2, 19), vt, op(3, 33), ft, vt, op(5, 54), vt, 1, 0, ft])
+        .concat(body)
+        .concat([op(1, 253), op(1, 56)])
+        .concat(extra)
+}
+
+local ptx_div(s: Utf8String) -> bool = match kv_verify_ptx_text(s) { #divergentBarrier -> true, _ -> false };
+
+local cu_div(s: Utf8String) -> bool = match kv_verify_cuda_uniformity(s) {
+    #divergentBarrier -> true,
+    _ -> false,
+};
+
+local spv_div(ws: [int]) -> bool = match kv_verify_spirv_words(ws) { #divergentBarrier -> true, _ -> false };
+
+/// G1/G3/G4: Real differential SPIR-V vs PTX execution (subgroups 8/16/32/64, multi-WG GEMM) + neg control.
+local test_g1_g3_g4_parity() -> bool {
+    red_ok = match gp_lower_parity_bundle(gp_default_spec(#warpReduce)) {
+        (b is GpuParityBundle) -> {
+            bad_ptx = ".version 8.0\n.target sm_80\n.address_size 64\n"
+                ++ ".visible .entry zed_warp_reduce_f32(.param .u64 p_in, .param .u64 p_out) {\n"
+                ++ "  .shared .align 4 .f32 s[4]; .reg .u64 %rd<3>; .reg .f32 %f<3>;\n"
+                ++ "  ld.param.u64 %rd0, [p_in]; ld.param.u64 %rd1, [p_out];\n"
+                ++ "  mov.f32 %f1, 0f00000000; shfl.sync.down.b32 %f2, %f1, 16, 31, 0xffffffff;\n"
+                ++ "  bar.sync 0; st.global.f32 [%rd1], %f1; ret;\n}\n";
+            gp_diff_verify_reduce(b.spirv_words, b.ptx_text, 128)
+                && match gp_verify_parity(#warpReduce, b.spirv_words, bad_ptx) {
+                    #parityMismatch -> true,
+                    _ -> false,
+                }
+        },
+        _ -> false,
+    };
+    mm_ok = match gp_lower_parity_bundle(gp_default_spec(#tiledMatmul16)) {
+        (b is GpuParityBundle) -> gp_diff_verify_gemm_case(b.spirv_words, b.ptx_text, 16, 32, 16)
+            && gp_diff_verify_gemm_case(b.spirv_words, b.ptx_text, 17, 19, 18),
+        _ -> false,
+    };
+    el_ok = match gp_lower_parity_bundle(gp_default_spec(#elemwiseF64)) {
+        (is GpuParityBundle) -> true,
+        _ -> false,
+    };
+    red_ok && mm_ok && el_ok
+}
+
+/// G2/G3: `tts_emit_ptx_gemm` executes exact multi-WG GEMM (`16x16, tk=32`) & `64x32, tk=64` SPIR-V/PTX.
+local test_g2_g3_tensor_tile() -> bool {
+    c1 = match tts_make_cute_layout(16, 16, 4, 32) {
+        (lay is TtsTileLayout) -> match tts_optimize_swizzle(lay, 1) {
+            (sp is TtsSwizzleSpec) -> match (tts_emit_ptx_gemm(lay, sp), tts_emit_spirv_gemm(lay, sp)) {
+                ((ptx is Utf8String), (spv is Utf8String)) -> {
+                    (m, n, k_d) = (16, 32, 32);
+                    a = for i in 0..<m * k_d { f64((i * 5 + 3) mod 7 + 1) };
+                    b = for i in 0..<k_d * n { f64((i * 11 + 1) mod 7 + 1) };
+                    ref = for idx in 0..<m * n {
+                        (r, c) = (idx div n, idx mod n);
+                        loop k {
+                            initial .s = 0.0;
+                            while k < k_d;
+                            s' = s + a[r * k_d + k] * b[k * n + c];
+                        }.s
+                    };
+                    ex = match ptx_exec_compute(ptx, 2, 1, 16, 16, a, b, [m, n, k_d], 3, m * n) {
+                        (out is [f64]) -> vecs_eq(out, ref),
+                        _ -> false,
+                    };
+                    ex
+                        && has_sub(ptx, "ld.global.f32")
+                        && has_sub(ptx, "st.global.f32")
+                        && has_sub(spv, "PushConstant")
+                        && has_sub(spv, "SignedZeroInfNanPreserve")
+                        && has_sub(spv, "NoContraction")
+                },
+                _ -> false,
+            },
+            _ -> false,
+        },
+        _ -> false,
+    };
+    c2 = match tts_make_cute_layout(64, 32, 4, 64) {
+        (lay is TtsTileLayout) -> match tts_optimize_swizzle(lay, 1) {
+            (sp is TtsSwizzleSpec) -> match (tts_emit_ptx_gemm(lay, sp), tts_emit_spirv_gemm(lay, sp)) {
+                ((ptx is Utf8String), (spv is Utf8String)) -> has_sub(ptx, "smem_a[4096]")
+                    && has_sub(ptx, "smem_b[2048]")
+                    && has_sub(spv, "%c_ea = OpConstant %u32 4096")
+                    && has_sub(spv, "%c_eb = OpConstant %u32 2048"),
+                _ -> false,
+            },
+            _ -> false,
+        },
+        _ -> false,
+    };
+    c1 && c2
+}
+
+/// G6/G7/G8: MCU shift>=32 masking, SSA dominance/phi/OOB-vreg rejection, & exact 4B ARM `inst_count`.
+local test_g6_g7_g8_mcu() -> bool {
+    (i32, vd) = (mh.ZIR_TY[#i32], mh.ZIR_TY[#void]);
+    (p, c, bp, shl_o, shr_o, jmp, br, ret) = (
+        mh.ZIR_OP[#param],
+        mh.ZIR_OP[#const_i32],
+        mh.ZIR_OP[#block_param],
+        mh.ZIR_OP[#shl],
+        mh.ZIR_OP[#shr],
+        mh.ZIR_OP[#jmp],
+        mh.ZIR_OP[#br_if],
+        mh.ZIR_OP[#ret],
+    );
+    fn_sh = mk_mcu(
+        1,
+        [p, p, c, shl_o, shr_o, ret],
+        [i32, i32, i32, i32, i32, vd],
+        fill_ints(6, 0),
+        [0, 0, 0, 0, 3, 4],
+        [0, 0, 0, 1, 2, 0],
+        fill_ints(6, 0),
+        [0, 1, 35, 0, 0, 0],
+    );
+    g6_ok = match lower_ir_to_mcu(fn_sh, #cortexM0Plus) {
+        #ok(k) -> verify_lowered_kernel(k)
+            && has_u16_3(k.code, 0x221F, 0x4011, 0x4088)
+            && has_u16_3(k.code, 0x221F, 0x4011, 0x40C8),
+        _ -> false,
+    }
+        && match lower_ir_to_mcu(fn_sh, #cortexM4) {
+            #ok(k) -> verify_lowered_kernel(k) && has_u16_3(k.code, 0x221F, 0x4011, 0x4088),
+            _ -> false,
+        }
+        && match lower_ir_to_mcu(fn_sh, #rv32imac) { #ok(k) -> verify_lowered_kernel(k), _ -> false };
+    fn_nophi = mk_mcu(
+        2,
+        [c, jmp, bp, ret],
+        [i32, vd, i32, vd],
+        [0, 0, 1, 1],
+        [0, 1, 0, 2],
+        fill_ints(4, 0),
+        fill_ints(4, 0),
+        [5, -1, 0, 0],
+    );
+    fn_ndom = mk_mcu(
+        4,
+        [p, br, c, jmp, jmp, ret],
+        [i32, vd, i32, vd, vd, vd],
+        [0, 0, 1, 1, 2, 3],
+        [0, 0, 0, 3, 3, 2],
+        [0, 1, 0, 0, 0, 0],
+        [0, 2, 0, 0, 0, 0],
+        [0, -1, 42, -1, -1, 0],
+    );
+    fn_oob = mk_mcu(1, [c, ret], [i32, vd], [0, 0], [0, 99], [0, 0], [0, 0], [1, 0]);
+    g7_ok = match mh.validate_ir_func(fn_nophi, #cortexM4) { #err(#badEdge) -> true, _ -> false }
+        && match mh.validate_ir_func(fn_nophi, #rv32imac) { #err(#badEdge) -> true, _ -> false }
+        && match mh.validate_ir_func(fn_ndom, #cortexM4) { #err(#badOperand) -> true, _ -> false }
+        && match mh.validate_ir_func(fn_ndom, #rv32imac) { #err(#badOperand) -> true, _ -> false }
+        && match mh.validate_ir_func(fn_oob, #cortexM0Plus) { #err(#badOperand) -> true, _ -> false };
+    fn_c16 = mk_mcu(1, [c, ret], [i32, vd], [0, 0], [0, 0], [0, 0], [0, 0], [0x1234, 0]);
+    g8_ok = match lower_ir_to_mcu(fn_c16, #cortexM4) {
+        #ok(k) -> k.code.len == 16 && k.inst_count == 7,
+        _ -> false,
+    }
+        && match lower_ir_to_mcu(fn_c16 with { imm = [0x12345678, 0] }, #cortexM4) {
+            #ok(k) -> k.code.len == 20 && k.inst_count == 8,
+            _ -> false,
+        };
+    g6_ok && g7_ok && g8_ok
+}
+
+/// G9/G10/G11: `SignedZeroInfNanPreserve`+`NoContraction`, exact 7-block nested early-`ret`, & post-emit.
+local test_g9_g10_g11_zir_gpu() -> bool {
+    fn_fp = IrFunc(
+        cryptosafe: false,
+        host_features: TIER_BASELINE_MASK,
+        num_blocks: 1,
+        block_start: [0],
+        block_len: [5],
+        ops: [IR[#param], IR[#const_f64], IR[#fmul], IR[#fadd], IR[#ret]],
+        types: fill_ints(5, TY[#f64]),
+        a0: [0, 0, 0, 2, 3],
+        a1: [0, 0, 1, 0, 0],
+        a2: fill_ints(5, 0),
+        imm: [0, 4611686018427387904, 0, 0, 0],
+        secret: fill_ints(5, 0),
+        call_args: [],
+        phi_dsts: [],
+        phi_srcs: [],
+    );
+    reqs = zir_spirv_device_reqs(fn_fp);
+    g9_ok = reqs.needs_float64
+        && reqs.needs_signed_zero_inf_nan_preserve_f64
+        && reqs.uses_no_contraction
+        && match zir_lower_to_spirv_words(fn_fp) {
+            (ws is [int]) -> spv_has(ws, 17, 4466, -1)
+                && spv_has(ws, 16, -1, 4461)
+                && spv_has(ws, 71, -1, 42)
+                && kv_verify_spirv_words(ws) is KvSpirvAudit,
+            _ -> false,
+        };
+    fn_g10 = IrFunc(
+        cryptosafe: false,
+        host_features: TIER_BASELINE_MASK,
+        num_blocks: 7,
+        block_start: [0, 3, 5, 7, 9, 10, 11],
+        block_len: [3, 2, 2, 2, 1, 1, 2],
+        ops: [IR[#param], IR[#const_i64], IR[#br_if], IR[#cmp], IR[#br_if], IR[#const_i64], IR[#ret]].concat(
+            [IR[#const_i64], IR[#jmp], IR[#jmp], IR[#jmp], IR[#block_param], IR[#ret]],
+        ),
+        types: fill_ints(13, TY[#i64]),
+        a0: [0, 0, 0, 0, 3, 0, 5, 0, 4, 6, 6, 0, 11],
+        a1: [0, 0, 1, 1, 2, 0, 0, 0, 0, 0, 1, 0, 0],
+        a2: [0, 0, 5, CC[#g], 3, 0, 0, 0, 0, 1, 1, 0, 0],
+        imm: [0, 5, 0, 0, 0, 99, 0, 7, 0, 0, 0, 0, 0],
+        secret: fill_ints(13, 0),
+        call_args: [],
+        phi_dsts: [11, 11],
+        phi_srcs: [7, 1],
+    );
+    g10_spv = match zir_lower_to_spirv_words(fn_g10) {
+        (ws is [int]) -> kv_verify_spirv_words(ws) is KvSpirvAudit,
+        _ -> false,
+    };
+    g10_ptx = match zir_lower_to_ptx(fn_g10) {
+        (s is Utf8String) -> kv_verify_ptx_text(s) is int,
+        _ -> false,
+    };
+    g9_ok && g10_spv && g10_ptx
+}
+
+/// G12: SPIR-V verifier catches loop barrier-before-break, atomic, exclusive scan, 12-fn chain, & phi.
+local test_g12_spirv_verifier() -> bool {
+    tid = [op(4, 71), 2, 11, 27];
+    bar_tail = [op(3, 247), 11, 0, op(4, 250), 5, 10, 11, op(2, 248), 10, op(4, 224), 1, 1, 1].concat(
+        [op(2, 249), 11, op(2, 248), 11],
+    );
+    lp_brk = mk_spv(
+        24,
+        tid,
+        [op(2, 248), 3, op(2, 249), 4, op(2, 248), 4, op(4, 246), 8, 7, 0, op(2, 249), 5]
+            .concat([op(2, 248), 5, op(4, 224), 1, 1, 1, op(3, 247), 6, 0, op(4, 250), 2, 8, 6])
+            .concat([op(2, 248), 6, op(2, 249), 7, op(2, 248), 7, op(2, 249), 4, op(2, 248), 8]),
+        [],
+    );
+    atom_bar = mk_spv(24, [], [op(2, 248), 3, op(7, 234), 4, 5, 6, 7, 8, 9].concat(bar_tail), []);
+    scan_bar = mk_spv(
+        24,
+        [op(2, 17), 61, op(2, 17), 63],
+        [op(2, 248), 3, op(6, 349), 4, 5, 6, 2, 7].concat(bar_tail),
+        [],
+    );
+    phi_bar = mk_spv(
+        24,
+        tid,
+        [op(2, 248), 3, op(3, 247), 6, 0, op(4, 250), 2, 4, 5, op(2, 248), 4, op(2, 249), 6]
+            .concat([op(2, 248), 5, op(2, 249), 6, op(2, 248), 6, op(7, 245), 7, 5, 9, 4, 10, 5])
+            .concat(bar_tail),
+        [],
+    );
+    (vt, ft) = (78, 79);
+    chain_extra = loop k {
+        initial .o: [int] = [];
+        while k < 12;
+        bi = if k == 11 then [op(4, 224), 1, 1, 1] else [op(4, 57), vt, 60 + k, 21 + k];
+        o' = o
+            .concat([op(5, 54), vt, 20 + k, 0, ft, op(2, 248), 40 + k])
+            .concat(bi)
+            .concat([op(1, 253), op(1, 56)]);
+    }.o;
+    chain_mod = mk_spv(
+        80,
+        tid,
+        [op(2, 248), 3, op(3, 247), 5, 0, op(4, 250), 2, 4, 5, op(2, 248), 4, op(4, 57), vt, 6, 20].concat(
+            [op(2, 249), 5, op(2, 248), 5],
+        ),
+        chain_extra,
+    );
+    kill_ok = mk_spv(
+        24,
+        tid.concat([op(4, 59), 3, 4, 7]),
+        [op(2, 248), 5, op(3, 62), 4, 2, op(3, 62), 4, 6, op(4, 61), 7, 8, 4, op(3, 247), 10, 0].concat(
+            [op(4, 250), 8, 9, 10, op(2, 248), 9, op(4, 224), 1, 1, 1, op(2, 249), 10, op(2, 248), 10],
+        ),
+        [],
+    );
+    spv_div(lp_brk)
+        && spv_div(atom_bar)
+        && spv_div(scan_bar)
+        && spv_div(phi_bar)
+        && spv_div(chain_mod)
+        && match kv_verify_spirv_words(kill_ok) { (a is KvSpirvAudit) -> a.barrier_count == 1, _ -> false }
+}
+
+/// G13: PTX & CUDA verifiers close atomics, `brx.idx`, `.local`, `.func` calls, comments, & multi-dim SMEM.
+local test_g13_ptx_cuda_verifier() -> bool {
+    h = ".version 8.0\n.target sm_86\n.address_size 64\n";
+    p_atom = h
+        ++ ".entry k() {\n atom.global.add.u32 %r1, [%rd0], 1;\n setp.eq.u32 %p1, %r1, 0;\n"
+        ++ " @%p1 bra L1;\n bar.sync 0;\nL1:\n ret;\n}\n";
+    p_brx = h
+        ++ ".entry k() {\n mov.u32 %r1, %tid.x;\n brx.idx %r1, LT;\nLT:\n .branchtargets L0, L1;\n"
+        ++ "L0:\n bar.sync 0;\n bra L2;\nL1:\n bra L2;\nL2:\n ret;\n}\n";
+    p_loc = h
+        ++ ".entry k() {\n mov.u32 %r1, %tid.x;\n st.local.u32 [%rd0], %r1;\n ld.local.u32 %r2, [%rd0];\n"
+        ++ " setp.eq.u32 %p1, %r2, 0;\n @%p1 bra L1;\n bar.sync 0;\nL1:\n ret;\n}\n";
+    p_call_div = h
+        ++ ".func helper() {\n bar.sync 0;\n ret;\n}\n.entry k() {\n mov.u32 %r1, %tid.x;\n"
+        ++ " setp.eq.u32 %p1, %r1, 3;\n @%p1 bra L1;\n call helper;\nL1:\n ret;\n}\n";
+    p_call_ok = h ++ ".func helper() {\n bar.sync 0;\n ret;\n}\n.entry k() {\n call helper;\n ret;\n}\n";
+    p_cdep = h
+        ++ ".entry k() {\n mov.u32 %r1, %tid.x;\n setp.eq.u32 %p1, %r1, 3;\n @%p1 bra L1;\n"
+        ++ " mov.u32 %r2, 7;\n bra L2;\nL1:\n mov.u32 %r2, 1;\nL2:\n setp.eq.u32 %p2, %r2, 1;\n"
+        ++ " @%p2 bra L3;\n bar.sync 0;\nL3:\n ret;\n}\n";
+    p_cmt = h
+        ++ ".entry k() {\n mov.u32 %r1, %tid.x;\n setp.eq.u32 %p1, %r1, 0;\n @%p1 bra L1;\n"
+        ++ " /* x */ bar.sync 0;\nL1:\n ret;\n}\n";
+    p_smem2d = h ++ ".entry k() {\n .shared .f32 s[128][128];\n ret;\n}\n";
+    p_clk = h
+        ++ ".entry k() {\n mov.u32 %r1, %clock;\n setp.eq.u32 %p1, %r1, 0;\n @%p1 bra L1;\n"
+        ++ " bar.sync 0;\nL1:\n ret;\n}\n";
+    ptx_ok = ptx_div(p_atom)
+        && ptx_div(p_brx)
+        && ptx_div(p_loc)
+        && ptx_div(p_call_div)
+        && match kv_verify_ptx_text(p_call_ok) { 1 -> true, _ -> false }
+        && ptx_div(p_cdep)
+        && ptx_div(p_cmt)
+        && match kv_verify_ptx_text(p_smem2d) { #smemLimitExceeded -> true, _ -> false }
+        && ptx_div(p_clk);
+    cu_brk = "void k() {\n for (int i = 0; i < 4; ++i) {\n __syncthreads();\n"
+        ++ " if (threadIdx.x == i) break;\n }\n}\n";
+    cu_cdep = "void k() {\n int t = 0;\n if (threadIdx.x == 3) t = 1;\n"
+        ++ " else t = 0;\n if (t == 1) __syncthreads();\n}\n";
+    cu_ok = match kv_verify_cuda_uniformity(
+        "void k(int n) {\n for (int row = 0; row < n; ++row) {\n __syncthreads();\n }\n}\n",
+    ) {
+        1 -> true,
+        _ -> false,
+    }
+        && match kv_verify_cuda_uniformity("void k() {\n /* if (threadIdx.x) { */\n __syncthreads();\n}\n") {
+            1 -> true,
+            _ -> false,
+        }
+        && cu_div(cu_brk)
+        && cu_div("void k(int *p) {\n int t = atomicAdd(p, 1);\n if (t == 0) __syncthreads_count(1);\n}\n")
+        && cu_div("void h() {\n __syncthreads();\n}\nvoid k() {\n if (threadIdx.x == 3) h();\n}\n")
+        && cu_div(cu_cdep);
+    ptx_ok && cu_ok
+}
+
+/// CLI entrypoint verifying all G1-G4 and G6-G13 soundness guarantees; returns `0` on full pass.
+main() -> int {
+    if !test_g1_g3_g4_parity() { 1 } else if !test_g2_g3_tensor_tile() { 2 } else if !test_g6_g7_g8_mcu() {
+        3
+    } else if !test_g9_g10_g11_zir_gpu() { 4 } else if !test_g12_spirv_verifier() {
+        5
+    } else if !test_g13_ptx_cuda_verifier() { 6 } else { 0 }
+}

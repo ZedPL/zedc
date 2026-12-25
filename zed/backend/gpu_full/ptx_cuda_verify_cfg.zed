@@ -1,0 +1,494 @@
+//! `O(B + E)` PTX CFG post-dominator + control-dependent taint + `.func` interprocedural barrier scanner and
+//! CUDA helper-function/taint analyzer (`zed/backend/gpu_full/ptx_cuda_verify_cfg.zed`, `PortCaps = []`,
+//! G13).
+
+PortCaps = [];
+
+import kernel_verify_pdom.{cfg_compute_ipdom};
+import ptx_cuda_verify_helpers.{
+    PtxBlock,
+    PtxBrxTbl,
+    PtxInsn,
+    pcv_bytes,
+    pcv_find_eol,
+    pcv_find_slice,
+    pcv_get,
+    pcv_has,
+    pcv_has_ident,
+    pcv_hash_lbl,
+    pcv_is_c_ident,
+    pcv_match_at,
+    pcv_scan_c_ident,
+    pcv_scan_lbl,
+    pcv_skip_ws,
+};
+
+local PCVC = {
+    #ch_tab -> 9,
+    #ch_sp -> 32,
+    #ch_bang -> 33,
+    #ch_pct -> 37,
+    #ch_amp -> 38,
+    #ch_lparen -> 40,
+    #ch_rparen -> 41,
+    #ch_star -> 42,
+    #ch_plus -> 43,
+    #ch_comma -> 44,
+    #ch_minus -> 45,
+    #ch_slash -> 47,
+    #ch_semi -> 59,
+    #ch_lt -> 60,
+    #ch_eq -> 61,
+    #ch_gt -> 62,
+    #ch_caret -> 94,
+    #ch_lbrace -> 123,
+    #ch_pipe -> 124,
+    #ch_rbrace -> 125,
+    #term_bra -> 1,
+    #term_cond_bra -> 2,
+    #term_ret -> 3,
+    #term_cond_ret -> 4,
+    #term_brx -> 5,
+};
+
+local pcv_map_on(m: Map(int, int), h: int) -> bool = h != 0 && m.contains(h) && m[h] != 0;
+
+local pcv_mark_dsts(m: Map(int, int), dsts: [int]) -> (Map(int, int), bool) {
+    st = loop j {
+        initial .mm = m;
+        initial .cc = false;
+        while j < dsts.len;
+        dh = dsts[j];
+        if !pcv_map_on(mm, dh) {
+            mm' = mm.set(dh, 1);
+            cc' = true;
+        };
+    };
+    (st.mm, st.cc)
+}
+
+local pcv_any_tainted(m: Map(int, int), srcs: [int]) -> bool = loop j {
+    initial .hit = false;
+    while j < srcs.len && !hit;
+    hit' = pcv_map_on(m, srcs[j]);
+}.hit;
+
+/// Returns `true` when CUDA slice `bs[lo..<hi]` reads a thread-divergent built-in, atomic, or tainted var.
+pcv_cuda_line_has_div(bs: [int], lo: int, hi: int, div_vars: Map(int, int)) -> bool {
+    builtins = [
+        "threadIdx",
+        "laneid",
+        "warpid",
+        "atomicAdd",
+        "atomicSub",
+        "atomicExch",
+        "atomicMin",
+        "atomicMax",
+        "atomicInc",
+        "atomicDec",
+        "atomicCAS",
+        "atomicAnd",
+        "atomicOr",
+        "atomicXor",
+        "clock",
+        "clock64",
+    ];
+    has_bi = loop i {
+        initial .hit = false;
+        while i < builtins.len && !hit;
+        hit' = pcv_has_ident(bs, lo, hi, pcv_bytes(builtins[i]));
+    }.hit;
+    if has_bi { true } else {
+        loop {
+            initial p = lo;
+            initial .hit = false;
+            while p < hi && !hit;
+            if pcv_is_c_ident(pcv_get(bs, p, 0)) {
+                q = pcv_scan_c_ident(bs, p, hi);
+                h = pcv_hash_lbl(bs, p, q);
+                hit' = div_vars.contains(h) && div_vars[h] != 0;
+                p' = q;
+            } else {
+                p' = p + 1;
+            };
+        }.hit
+    }
+}
+
+/// Propagates CUDA local variable alias & control-dependent taint across statements on `bs[lo..<hi]`.
+pcv_cuda_step_assign(bs: [int], lo: int, hi: int, div_vars: Map(int, int), in_div: bool) -> Map(
+    int,
+    int,
+) = loop {
+    initial p = lo;
+    initial .dv = div_vars;
+    while p < hi;
+    semi = loop {
+        initial .q = p;
+        while q < hi && pcv_get(bs, q, 0) != PCVC[#ch_semi];
+        q' = q + 1;
+    }.q;
+    eq = loop {
+        initial k = p;
+        initial .pos = -1;
+        while k < semi && pos < 0;
+        if pcv_get(bs, k, 0) == PCVC[#ch_eq] {
+            pr = if k > p then pcv_get(bs, k - 1, 0) else 0;
+            nx = if k + 1 < semi then pcv_get(bs, k + 1, 0) else 0;
+            if nx != PCVC[#ch_eq]
+                && pr != PCVC[#ch_eq]
+                && pr != PCVC[#ch_bang]
+                && pr != PCVC[#ch_lt]
+                && pr != PCVC[#ch_gt] {
+                pos' = k;
+            };
+        };
+        k' = k + 1;
+    }.pos;
+    if eq > p {
+        pr = pcv_get(bs, eq - 1, 0);
+        is_comp = pr == PCVC[#ch_plus]
+            || pr == PCVC[#ch_minus]
+            || pr == PCVC[#ch_star]
+            || pr == PCVC[#ch_slash]
+            || pr == PCVC[#ch_pct]
+            || pr == PCVC[#ch_amp]
+            || pr == PCVC[#ch_pipe]
+            || pr == PCVC[#ch_caret];
+        lhs_end = loop {
+            initial .k = if is_comp then eq - 1 else eq;
+            while k > p && (pcv_get(bs, k - 1, 0) == PCVC[#ch_sp] || pcv_get(bs, k - 1, 0) == PCVC[#ch_tab]);
+            k' = k - 1;
+        }.k;
+        lhs_beg = loop {
+            initial .k = lhs_end;
+            while k > p && pcv_is_c_ident(pcv_get(bs, k - 1, 0));
+            k' = k - 1;
+        }.k;
+        if lhs_beg < lhs_end {
+            lh = pcv_hash_lbl(bs, lhs_beg, lhs_end);
+            dv' = if in_div || pcv_cuda_line_has_div(bs, eq + 1, semi, dv) {
+                dv.set(lh, 1)
+            } else if !is_comp { dv.set(lh, 0) } else { dv };
+        };
+    };
+    p' = if semi < hi then semi + 1 else hi;
+}.dv;
+
+/// Extracts callee identifier hash from a PTX `call` / `call.uni` statement starting at [op0].
+pcv_parse_call_callee(bs: [int], op0: int, hi: int) -> int {
+    q0 = op0 + 4;
+    q1 = if pcv_match_at(bs, q0, hi, pcv_bytes(".uni")) then q0 + 4 else q0;
+    p0 = pcv_skip_ws(bs, q1, hi);
+    p1 = if p0 < hi && pcv_get(bs, p0, 0) == PCVC[#ch_lparen] {
+        rp = loop {
+            initial .k = p0 + 1;
+            while k < hi && pcv_get(bs, k, 0) != PCVC[#ch_rparen];
+            k' = k + 1;
+        }.k;
+        p_a = pcv_skip_ws(bs, rp + 1, hi);
+        if p_a < hi && pcv_get(bs, p_a, 0) == PCVC[#ch_comma] then pcv_skip_ws(bs, p_a + 1, hi) else p_a
+    } else { p0 };
+    if p1 >= hi { 0 } else { pcv_hash_lbl(bs, p1, pcv_scan_lbl(bs, p1, hi)) }
+}
+
+local pcv_parse_func_name(bs: [int], lo: int, hi: int) -> int {
+    fp = pcv_find_slice(bs, lo, hi, pcv_bytes(".func"));
+    if fp < 0 { 0 } else {
+        p0 = pcv_skip_ws(bs, fp + 5, hi);
+        p1 = if p0 < hi && pcv_get(bs, p0, 0) == PCVC[#ch_lparen] {
+            rp = loop {
+                initial .k = p0 + 1;
+                while k < hi && pcv_get(bs, k, 0) != PCVC[#ch_rparen];
+                k' = k + 1;
+            }.k;
+            pcv_skip_ws(bs, rp + 1, hi)
+        } else { p0 };
+        if p1 >= hi { 0 } else { pcv_hash_lbl(bs, p1, pcv_scan_lbl(bs, p1, hi)) }
+    }
+}
+
+/// Scans all PTX `.func` definitions in comment-stripped [bs] for transitive `bar.sync` counts (G13).
+pcv_scan_ptx_func_bars(bs: [int]) -> Map(int, int) {
+    n = bs.len;
+    st = loop {
+        initial pos = 0;
+        initial bd = 0;
+        initial pend = 0;
+        initial cur_fn = 0;
+        initial .fb: Map(int, int) = Map();
+        initial .ce_c: [int] = [];
+        initial .ce_t: [int] = [];
+        while pos < n;
+        eol = pcv_find_eol(bs, pos, n);
+        p0 = pcv_skip_ws(bs, pos, eol);
+        has_fn = bd == 0
+            && (pcv_has(bs, p0, eol, pcv_bytes(".func ")) || pcv_has(bs, p0, eol, pcv_bytes(".func\t")));
+        pn = if has_fn then pcv_parse_func_name(bs, p0, eol) else pend;
+        has_ob = pcv_has(bs, p0, eol, [PCVC[#ch_lbrace]]);
+        has_cb = pcv_has(bs, p0, eol, [PCVC[#ch_rbrace]]);
+        fn_now = if bd == 0 && has_ob && pn != 0 then pn else cur_fn;
+        nbd = bd + (if has_ob then 1 else 0) - (if has_cb && bd > 0 then 1 else 0);
+        if fn_now != 0 && (has_ob || bd > 0) {
+            if pcv_has_ident(bs, p0, eol, pcv_bytes("bar")) && pcv_has(bs, p0, eol, pcv_bytes("bar.sync"))
+                || pcv_has(bs, p0, eol, pcv_bytes("barrier.sync")) {
+                old = if fb.contains(fn_now) then fb[fn_now] else 0;
+                fb' = fb.set(fn_now, old + 1);
+            };
+            cp = pcv_find_slice(bs, p0, eol, pcv_bytes("call"));
+            if cp >= 0 {
+                ch = pcv_parse_call_callee(bs, cp, eol);
+                if ch != 0 {
+                    (ce_c', ce_t') = (ce_c.push(fn_now), ce_t.push(ch));
+                };
+            };
+        };
+        cur_fn' = if nbd <= 0 then 0 else fn_now;
+        pend' = if has_ob || pcv_has(bs, p0, eol, [PCVC[#ch_semi]]) && bd == 0 then 0 else pn;
+        bd' = if nbd < 0 then 0 else nbd;
+        pos' = if eol < n then eol + 1 else n;
+    };
+    loop it {
+        initial .fb = st.fb;
+        initial .chg = true;
+        while it < st.ce_c.len + 2 && chg;
+        r = loop k {
+            initial .m = fb;
+            initial .c = false;
+            while k < st.ce_c.len;
+            (ca, cb) = (st.ce_c[k], st.ce_t[k]);
+            tb = if m.contains(cb) then m[cb] else 0;
+            if tb > 0 && (!m.contains(ca) || m[ca] == 0) {
+                (m', c') = (m.set(ca, tb), true);
+            };
+        };
+        (fb', chg') = (r.m, r.c);
+    }.fb
+}
+
+/// Scans comment-stripped CUDA source [bs] for helper function hashes containing `__syncthreads*` (G13).
+pcv_scan_cuda_sync_fns(bs: [int]) -> Map(int, int) {
+    n = bs.len;
+    loop {
+        initial pos = 0;
+        initial depth = 0;
+        initial cur_fn = 0;
+        initial .sf: Map(int, int) = Map();
+        while pos < n;
+        eol = pcv_find_eol(bs, pos, n);
+        has_ob = pcv_has(bs, pos, eol, [PCVC[#ch_lbrace]]);
+        d_delta = loop k {
+            initial .d = 0;
+            while pos + k < eol;
+            c = pcv_get(bs, pos + k, 0);
+            d' = d + (if c == PCVC[#ch_lbrace] then 1 else if c == PCVC[#ch_rbrace] then -1 else 0);
+        }.d;
+        fn_now = if depth == 0 && has_ob {
+            lp = pcv_find_slice(bs, pos, eol, [PCVC[#ch_lparen]]);
+            if lp > pos {
+                ne = loop {
+                    initial .k = lp;
+                    while k > pos && !pcv_is_c_ident(pcv_get(bs, k - 1, 0));
+                    k' = k - 1;
+                }.k;
+                nb = loop {
+                    initial .k = ne;
+                    while k > pos && pcv_is_c_ident(pcv_get(bs, k - 1, 0));
+                    k' = k - 1;
+                }.k;
+                if nb < ne then pcv_hash_lbl(bs, nb, ne) else 0
+            } else { 0 }
+        } else { cur_fn };
+        has_s = pcv_has_ident(bs, pos, eol, pcv_bytes("__syncthreads"))
+            || pcv_has_ident(bs, pos, eol, pcv_bytes("__syncthreads_count"))
+            || pcv_has_ident(bs, pos, eol, pcv_bytes("__syncthreads_and"))
+            || pcv_has_ident(bs, pos, eol, pcv_bytes("__syncthreads_or"));
+        if fn_now != 0 && has_s {
+            sf' = sf.set(fn_now, 1);
+        };
+        nd = depth + d_delta;
+        depth' = if nd < 0 then 0 else nd;
+        cur_fn' = if depth' == 0 then 0 else fn_now;
+        pos' = if eol < n then eol + 1 else n;
+    }.sf
+}
+
+local pcv_find_brx(tbl: PtxBrxTbl, key_h: int) -> (int, int) {
+    r = loop i {
+        initial .off = -1;
+        initial .ln = 0;
+        while i < tbl.keys.len && off < 0;
+        if tbl.keys[i] == key_h {
+            (off', ln') = (tbl.offs[i], tbl.lens[i]);
+        };
+    };
+    (r.off, r.ln)
+}
+
+local pcv_mark_div_blocks(
+    n: int,
+    s_off: [int],
+    s_len: [int],
+    succs: [int],
+    d: int,
+    stop: int,
+    div_b: [int],
+) -> ([int], bool) {
+    (so, sl) = (pcv_get(s_off, d, 0), pcv_get(s_len, d, 0));
+    seed = loop k {
+        initial .q: [int] = [];
+        initial .vis = for _ in 0..=n { 0 };
+        while k < sl;
+        s = pcv_get(succs, so + k, n);
+        if s >= 0 && s < n && s != stop && pcv_get(vis, s, 1) == 0 {
+            (q', vis') = (q.push(s), vis.set(s, 1));
+        };
+    };
+    res = loop {
+        initial q = seed.q;
+        initial head = 0;
+        initial vis = seed.vis;
+        initial .db = div_b;
+        initial .chg = false;
+        while head < q.len;
+        u = q[head];
+        head' = head + 1;
+        if pcv_get(db, u, 0) == 0 {
+            (db', chg') = (db.set(u, 1), true);
+        };
+        (uso, usl) = (pcv_get(s_off, u, 0), pcv_get(s_len, u, 0));
+        step = loop k {
+            initial .nq = q;
+            initial .nv = vis;
+            while k < usl;
+            s = pcv_get(succs, uso + k, n);
+            if s >= 0 && s < n && s != stop && pcv_get(nv, s, 1) == 0 {
+                (nq', nv') = (nq.push(s), nv.set(s, 1));
+            };
+        };
+        (q', vis') = (step.nq, step.nv);
+    };
+    (res.db, res.chg)
+}
+
+local pcv_build_ptx_cfg(blocks: [PtxBlock], lbl_to_bb: Map(int, int), brx: PtxBrxTbl) -> (
+    [int],
+    [int],
+    [int],
+    [int],
+) {
+    n = blocks.len;
+    st = loop i {
+        initial .so: [int] = [];
+        initial .sl: [int] = [];
+        initial .ss: [int] = [];
+        initial .ub: [int] = [];
+        while i < n;
+        bk = blocks[i];
+        tk = bk.term_kind;
+        tgt = if bk.term_tgt_h != 0 && lbl_to_bb.contains(bk.term_tgt_h) then lbl_to_bb[bk.term_tgt_h] else n;
+        (outs, is_unk) = if tk == PCVC[#term_bra] { ([tgt], 0) } else if tk == PCVC[#term_cond_bra] {
+            ([i + 1, tgt], 0)
+        } else if tk == PCVC[#term_ret] { ([n], 0) } else if tk == PCVC[#term_cond_ret] {
+            ([i + 1, n], 0)
+        } else if tk == PCVC[#term_brx] {
+            (bo, bl) = pcv_find_brx(brx, bk.term_tgt_h);
+            if bo >= 0 && bl > 0 {
+                ts = for k in 0..<bl {
+                    th = pcv_get(brx.tgts, bo + k, 0);
+                    if th != 0 && lbl_to_bb.contains(th) then lbl_to_bb[th] else n
+                };
+                (ts, 0)
+            } else { ([n], 1) }
+        } else { ([i + 1], 0) };
+        (so', sl', ss', ub') = (so.push(ss.len), sl.push(outs.len), ss.concat(outs), ub.push(is_unk));
+    };
+    (st.so, st.sl, st.ss, st.ub)
+}
+
+/// Checks whether every barrier block and guard predicate in [blocks] is uniform under `(dr, db)`.
+local pcv_ptx_bars_ok(
+    blocks: [PtxBlock],
+    dr: Map(int, int),
+    def_r: Map(int, int),
+    db: [int],
+    saw_tid: bool,
+) -> bool = loop i {
+    initial .ok = true;
+    while i < blocks.len && ok;
+    bk = blocks[i];
+    if bk.has_bar {
+        g_bad = loop j {
+            initial .b = false;
+            while j < bk.bar_guards.len && !b;
+            gh = bk.bar_guards[j];
+            b' = gh != 0 && (pcv_map_on(dr, gh) || !pcv_map_on(def_r, gh) && saw_tid);
+        }.b;
+        if pcv_get(db, i, 0) != 0 || g_bad {
+            ok' = false;
+        };
+    };
+}.ok;
+
+/// Verifies PTX `.entry` barrier uniformity via `O(B + E)` CHK post-dominators + control-dependent fixpoint.
+pcv_ptx_verify_entry(
+    insns: [PtxInsn],
+    blocks: [PtxBlock],
+    lbl_to_bb: Map(int, int),
+    brx: PtxBrxTbl,
+    saw_tid: bool,
+) -> bool {
+    n = blocks.len;
+    if n == 0 { true } else {
+        (s_off, s_len, succs, unk_brx) = pcv_build_ptx_cfg(blocks, lbl_to_bb, brx);
+        ipdom = cfg_compute_ipdom(n, s_off, s_len, succs);
+        def_r = loop i {
+            initial .dp: Map(int, int) = Map();
+            while i < insns.len;
+            (dp2, _) = pcv_mark_dsts(dp, insns[i].dsts);
+            dp' = dp2;
+        }.dp;
+        fp = loop it {
+            initial .dr: Map(int, int) = Map();
+            initial .db = for _ in 0..<n { 0 };
+            initial .ex = for _ in 0..<n { 0 };
+            initial .again = true;
+            while it < insns.len + n + 64 && again;
+            s1 = loop i {
+                initial .m = dr;
+                initial .c = false;
+                while i < insns.len;
+                ins = insns[i];
+                if ins.has_tid
+                    || pcv_map_on(m, ins.guard_h)
+                    || pcv_any_tainted(m, ins.srcs)
+                    || pcv_get(db, ins.bb, 0) != 0 {
+                    (m2, c2) = pcv_mark_dsts(m, ins.dsts);
+                    (m', c') = (m2, c || c2);
+                };
+            };
+            s2 = loop d {
+                initial .b = db;
+                initial .e = ex;
+                initial .c = s1.c;
+                while d < n;
+                bk = blocks[d];
+                tk = bk.term_kind;
+                is_c = tk == PCVC[#term_cond_bra] || tk == PCVC[#term_cond_ret] || tk == PCVC[#term_brx];
+                if is_c && pcv_get(e, d, 0) == 0 {
+                    (ph, gh) = (bk.term_pred, bk.term_guard);
+                    p_div = ph != 0 && (pcv_map_on(s1.m, ph) || !pcv_map_on(def_r, ph) && saw_tid)
+                        || gh != 0 && (pcv_map_on(s1.m, gh) || !pcv_map_on(def_r, gh) && saw_tid);
+                    if p_div {
+                        (b2, c2) = if pcv_get(unk_brx, d, 0) != 0 { (for _ in 0..<n { 1 }, true) } else {
+                            pcv_mark_div_blocks(n, s_off, s_len, succs, d, pcv_get(ipdom, d, n), b)
+                        };
+                        (b', e', c') = (b2, e.set(d, 1), c || c2 || true);
+                    };
+                };
+            };
+            (dr', db', ex', again') = (s1.m, s2.b, s2.e, s2.c);
+        };
+        !fp.again && pcv_ptx_bars_ok(blocks, fp.dr, def_r, fp.db, saw_tid)
+    }
+}
