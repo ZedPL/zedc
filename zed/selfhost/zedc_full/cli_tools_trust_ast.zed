@@ -1,0 +1,497 @@
+//! Trust-evidence collection, scoped call-graph resolution, manifest grant parsing, and atomic cache-GC
+//! persistence backing `zedc_full.cli_tools_trust` (`PortCaps = []`, zero `workspace_loader` imports).
+
+PortCaps = [];
+
+import driver.global_cache.lru_index.{LruIndex, lru_parse_index, lru_serialize_index};
+import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
+import span.types.{file_id_new};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+import syntax.ast.decl_annot.{Annot, BindTarget};
+import syntax.ast.expr.{Expr};
+import syntax.ast.expr_ops.{Param};
+import syntax.ast.ids.{DeclId, ExprId};
+import syntax.parser.{parse_module_with_mode};
+import verify.proof_audit.trust_closure as tc;
+import zedc_full.cli_tools_trust_walk.{
+    arg_prop,
+    arg_txt,
+    combine_spec_prop,
+    push_expr_children,
+    push_param_defaults,
+};
+import zedc_full.path_manifest.{canonicalize_import_mod};
+import zedc_full.target_emit_wasi.{buf_str_bytes};
+
+/// Collected trust annotations attached to one function or declaration.
+struct TrustEvidence {
+    prop: tc.PreSpecProp,
+    assumes: [tc.AssumeAxiom],
+    foreigns: [tc.ForeignBoundary],
+    caps: [tc.CapabilityGrant],
+    waivers: [tc.UnverifiedWaiver],
+}
+
+/// Extracted raw call-graph and annotation record for one top-level function or signature.
+struct RawFnTrust {
+    mod_name: Utf8String,
+    bare: Utf8String,
+    qual: Utf8String,
+    ev: TrustEvidence,
+    callees: [Utf8String],
+    local_defs: Set(Utf8String),
+}
+
+/// Extracted functions and qualified struct constructor names for one parsed module.
+struct ModuleTrustExtract { funcs: [RawFnTrust], struct_quals: [Utf8String] }
+
+/// Pure core Zed builtin call names that do not represent external user-module dependencies.
+local PURE_BUILTINS = {
+    "min",
+    "max",
+    "abs",
+    "len",
+    "assert",
+    "assert_eq",
+    "bitAnd",
+    "bitOr",
+    "bitXor",
+    "shl",
+    "shr",
+    "Map",
+    "Set",
+    "Bytes",
+    "from_codepoint",
+    "str_from_bytes",
+    "int",
+    "f64",
+    "f32",
+    "i64",
+    "i32",
+    "u8",
+    "u32",
+    "u64",
+    "bool",
+    "str",
+};
+
+/// Returns `true` iff [name] is a pure core Zed builtin.
+local is_known_pure_builtin(name: Utf8String) -> bool = PURE_BUILTINS.contains(name);
+
+/// Applies every trust annotation in [annots] onto [ev0], preserving all `@ensure`/`@require`/`@spec` clauses
+/// and collecting `@assume`, `@foreign`, `@cap`, and `@waive` obligations.
+local apply_annots(
+    a: AstArena,
+    annots: [Annot],
+    it: StringInterner,
+    sym: Utf8String,
+    ev0: TrustEvidence,
+) -> TrustEvidence = loop i {
+    initial .ev = ev0;
+    while i < annots.len;
+    an = annots[i];
+    nm = interner_resolve_or_empty(it, an.name);
+    a0 = arg_txt(a, an.args, 0, it);
+    a1 = arg_txt(a, an.args, 1, it);
+    two = an.args.len >= 2;
+    ev' = if (nm == "ensure" || nm == "require" || nm == "invariant" || nm == "spec") && an.args.len > 0 {
+        ev with { prop = combine_spec_prop(ev.prop, arg_prop(a, an.args, 0, it)) }
+    } else if nm == "assume" {
+        aid = if two then a0 else "assume_" ++ "{i}";
+        ap = arg_prop(a, an.args, if two then 1 else 0, it);
+        ev with { assumes = ev.assumes.push(tc.AssumeAxiom(symbol: sym, axiom_id: aid, prop: ap)) }
+    } else if nm == "foreign" {
+        lb = if two then a0 else "ffi";
+        cs = if two then a1 else a0;
+        ev with {
+            foreigns = ev.foreigns.push(
+                tc.ForeignBoundary(symbol: sym, lib_name: lb, c_symbol: cs, commutes_all: false),
+            ),
+        }
+    } else if nm == "cap" || nm == "capability" || nm == "grant" || nm == "requires_cap" {
+        sc = if two then a1 else sym;
+        ev with { caps = ev.caps.push(tc.CapabilityGrant(symbol: sym, manifest_cap: a0, scope: sc)) }
+    } else if nm == "waive" || nm == "waiver" || nm == "unverified" {
+        wid = if an.args.len >= 1 then a0 else "waiver_" ++ "{i}";
+        rsn = if two then a1 else "unverified";
+        ev with { waivers = ev.waivers.push(tc.UnverifiedWaiver(symbol: sym, waiver_id: wid, reason: rsn)) }
+    } else { ev };
+}.ev;
+
+/// Resolves qualified `alias.member` target when [recv] names an imported module alias in [aliases].
+local qual_tgt(
+    a: AstArena,
+    recv: ExprId,
+    mem: Utf8String,
+    it: StringInterner,
+    aliases: Map(Utf8String, Utf8String),
+) -> Utf8String = match arena_expr(a, recv) {
+    #name(rs) -> match aliases.get(interner_resolve_or_empty(it, rs)) {
+        #notFound -> "",
+        tm -> tm ++ "::" ++ mem,
+    },
+    _ -> "",
+};
+
+/// Records bound local variable names introduced by [targets] into [defs].
+local insert_bind_names(defs: Set(Utf8String), targets: [BindTarget], it: StringInterner) -> Set(
+    Utf8String,
+) = loop j {
+    initial .s = defs;
+    while j < targets.len;
+    s' = match targets[j] { #name(sym) -> s.insert(interner_resolve_or_empty(it, sym)), #wild -> s };
+}.s;
+
+/// Records local variable and parameter names introduced directly by [ex] into [defs].
+local collect_expr_local_defs(
+    a: AstArena,
+    ex: Expr | #none,
+    it: StringInterner,
+    defs: Set(Utf8String),
+) -> Set(Utf8String) = match ex {
+    #lambda(lam) -> loop j {
+        initial .s = defs;
+        while j < lam.params.len;
+        s' = s.insert(interner_resolve_or_empty(it, lam.params[j].name));
+    }.s,
+    #block(blk) -> loop j {
+        initial .s = defs;
+        while j < blk.stmts.len;
+        s' = match arena_stmt(a, blk.stmts[j]) { #bind(sb) -> insert_bind_names(s, sb.targets, it), _ -> s };
+    }.s,
+    #for(ef) -> loop j {
+        initial .s = defs;
+        while j < ef.gens.len;
+        s' = insert_bind_names(s, ef.gens[j].binders, it);
+    }.s,
+    _ -> defs,
+};
+
+/// Extracts the direct or qualified callee name from call-form expression [ex], or `""` otherwise.
+local extract_callee_target(
+    a: AstArena,
+    ex: Expr | #none,
+    it: StringInterner,
+    aliases: Map(Utf8String, Utf8String),
+    selective: Map(Utf8String, Utf8String),
+) -> Utf8String = match ex {
+    #call(c) -> match arena_expr(a, c.callee) {
+        #name(s) -> {
+            nm = interner_resolve_or_empty(it, s);
+            selective.get(nm) else #notFound -> nm
+        },
+        #field(ef) -> qual_tgt(a, ef.receiver, interner_resolve_or_empty(it, ef.field), it, aliases),
+        _ -> "",
+    },
+    #infixCall(ic) -> {
+        nm = interner_resolve_or_empty(it, ic.op);
+        selective.get(nm) else #notFound -> nm
+    },
+    #methodCall(mc) -> qual_tgt(a, mc.receiver, interner_resolve_or_empty(it, mc.method), it, aliases),
+    #mutMethodCall(mmc) -> qual_tgt(a, mmc.receiver, interner_resolve_or_empty(it, mmc.method), it, aliases),
+    _ -> "",
+};
+
+/// Exhaustively traverses function body [root_eid] collecting every reachable callee, local binding, and
+/// nested expression trust annotation.
+local collect_body_evidence(
+    a: AstArena,
+    root_eid: ExprId,
+    params: [Param],
+    it: StringInterner,
+    sym: Utf8String,
+    aliases: Map(Utf8String, Utf8String),
+    selective: Map(Utf8String, Utf8String),
+    mod_structs: Set(Utf8String),
+    ev0: TrustEvidence,
+) -> ([Utf8String], TrustEvidence, Set(Utf8String)) {
+    init_defs = loop k {
+        initial .s = mod_structs;
+        while k < params.len;
+        s' = s.insert(interner_resolve_or_empty(it, params[k].name));
+    }.s;
+    init_work = push_param_defaults([root_eid], params);
+    st = loop {
+        initial .work: [int] = init_work;
+        initial .out: [Utf8String] = [];
+        initial .seen: Set(Utf8String) = Set();
+        initial .defs = init_defs;
+        initial .ev = ev0;
+        while work.len > 0;
+        (w0, eid) = match work.pop() { (r, e) -> (r, e) };
+        ex = arena_expr(a, eid);
+        tgt = extract_callee_target(a, ex, it, aliases, selective);
+        ev' = match ex { #annotated(an) -> apply_annots(a, an.annots, it, sym, ev), _ -> ev };
+        defs' = collect_expr_local_defs(a, ex, it, defs);
+        work' = push_expr_children(a, w0, ex);
+        out' = if tgt != "" && !seen.contains(tgt) then out.push(tgt) else out;
+        seen' = if tgt != "" then seen.insert(tgt) else seen;
+    };
+    (st.out, st.ev, st.defs)
+}
+
+/// Unwraps stacked `#annotated` wrappers around declaration [did], returning `(all_annots, inner_did)`.
+local unwrap_decl_annots(a: AstArena, did: DeclId) -> ([Annot], DeclId) {
+    st = loop {
+        initial .cur = did;
+        initial .anns: [Annot] = [];
+        initial .stop = false;
+        while !stop;
+        match arena_decl(a, cur) {
+            #annotated(an) -> {
+                anns' = anns.concat(an.annots);
+                cur' = an.decl;
+            },
+            _ -> {
+                stop' = true;
+            },
+        };
+    };
+    (st.anns, st.cur)
+}
+
+/// Collects imports and declared structs for module [mod_name].
+local collect_module_imports_and_structs(
+    mod_name: Utf8String,
+    a: AstArena,
+    top_decls: [DeclId],
+    it: StringInterner,
+) = loop i {
+    initial .aliases: Map(Utf8String, Utf8String) = Map();
+    initial .selective: Map(Utf8String, Utf8String) = Map();
+    initial .structs: Set(Utf8String) = Set();
+    initial .struct_quals: [Utf8String] = [];
+    while i < top_decls.len;
+    (_, inner_d) = unwrap_decl_annots(a, top_decls[i]);
+    match arena_decl(a, inner_d) {
+        #struct(ds) -> {
+            snm = interner_resolve_or_empty(it, ds.name);
+            structs' = structs.insert(snm);
+            struct_quals*.push(mod_name ++ "::" ++ snm);
+        },
+        #import(di) -> if di.path.len > 0 {
+            raw_mp = loop k {
+                initial .acc = "";
+                while k < di.path.len;
+                seg = interner_resolve_or_empty(it, di.path[k]);
+                acc' = if k == 0 then seg else acc ++ "." ++ seg;
+            }.acc;
+            mp = canonicalize_import_mod(mod_name, raw_mp);
+            last = interner_resolve_or_empty(it, di.path[di.path.len - 1]);
+            match di.kind {
+                #unit(u) -> {
+                    aliases' = aliases.set(
+                        match u.alias { #none -> last, s -> interner_resolve_or_empty(it, s) },
+                        mp,
+                    );
+                },
+                #selective(s) -> {
+                    selective' = loop k {
+                        initial .m = selective;
+                        while k < s.names.len;
+                        nm = interner_resolve_or_empty(it, s.names[k]);
+                        m' = m.set(nm, mp ++ "::" ++ nm);
+                    }.m;
+                },
+            };
+        },
+        _ -> {},
+    };
+};
+
+/// Collects all top-level function, signature, and struct trust records from parsed module [mod_name].
+collect_module_trust_recs(
+    mod_name: Utf8String,
+    a: AstArena,
+    top_decls: [DeclId],
+    it: StringInterner,
+) -> ModuleTrustExtract {
+    imp = collect_module_imports_and_structs(mod_name, a, top_decls, it);
+    funcs = loop i {
+        initial .out: [RawFnTrust] = [];
+        while i < top_decls.len;
+        (anns, inner) = unwrap_decl_annots(a, top_decls[i]);
+        (bare, body_opt, params): (Utf8String, ExprId | #none, [Param]) = match arena_decl(a, inner) {
+            #function(df) -> (interner_resolve_or_empty(it, df.name), df.body, df.params),
+            #signature(ds) -> (interner_resolve_or_empty(it, ds.name), #none, []),
+            _ -> ("", #none, []),
+        };
+        if bare != "" {
+            qual = mod_name ++ "::" ++ bare;
+            ev0 = apply_annots(
+                a,
+                anns,
+                it,
+                qual,
+                TrustEvidence(prop: #propTrue, assumes: [], foreigns: [], caps: [], waivers: []),
+            );
+            (cs, ev1, ldefs) = match body_opt {
+                #none -> ([], ev0, imp.structs),
+                bid -> collect_body_evidence(
+                    a,
+                    bid,
+                    params,
+                    it,
+                    qual,
+                    imp.aliases,
+                    imp.selective,
+                    imp.structs,
+                    ev0,
+                ),
+            };
+            out*.push(RawFnTrust(mod_name:, bare:, qual:, ev: ev1, callees: cs, local_defs: ldefs));
+        };
+    }.out;
+    ModuleTrustExtract(funcs:, struct_quals: imp.struct_quals)
+}
+
+/// Resolves raw call edges using module scope and explicit imports only, reporting unresolved callees
+/// honestly as `unknown(<name>)` and setting `dirty_cone_cached = false`.
+resolve_trust_graph_nodes(recs: [RawFnTrust], struct_quals: [Utf8String]) -> #ok([tc.SymbolNode])
+    | #err(Utf8String) {
+    known = loop i {
+        initial .s: Set(Utf8String) = Set();
+        while i < recs.len;
+        s' = s.insert(recs[i].qual);
+    }.s;
+    known_structs = loop i {
+        initial .s: Set(Utf8String) = Set();
+        while i < struct_quals.len;
+        s' = s.insert(struct_quals[i]);
+    }.s;
+    nodes = loop i {
+        initial .ns: [tc.SymbolNode] = [];
+        while i < recs.len;
+        r = recs[i];
+        cs = loop k {
+            initial .out: [Utf8String] = [];
+            while k < r.callees.len;
+            rc = r.callees[k];
+            if rc.contains("::") {
+                if !known_structs.contains(rc) {
+                    out*.push(rc);
+                };
+            } else if known.contains(r.mod_name ++ "::" ++ rc) {
+                out*.push(r.mod_name ++ "::" ++ rc);
+            } else if !r.local_defs.contains(rc) && !is_known_pure_builtin(rc) {
+                out*.push("unknown(" ++ rc ++ ")");
+            };
+        }.out;
+        ns*.push(
+            tc.make_verified_node(
+                r.qual,
+                r.ev.prop,
+                cs,
+                r.ev.assumes,
+                r.ev.foreigns,
+                r.ev.caps,
+                r.ev.waivers,
+                false,
+            ),
+        );
+    }.ns;
+    #ok(nodes)
+}
+
+/// Parses `grants = [...]` and `capabilities = [...]` entries from `zed.manifest` text [txt].
+parse_manifest_grants(txt: Utf8String) -> [Utf8String] {
+    ls = txt.split("\n");
+    loop i {
+        initial .gs: [Utf8String] = [];
+        while i < ls.len;
+        ln = ls[i].trim();
+        if ln.starts_with("grants") || ln.starts_with("capabilities") {
+            ps = ln.split("\"");
+            gs' = loop j {
+                initial .a = gs;
+                while j < ps.len;
+                a' = if j mod 2 == 1 && ps[j] != "" then a.push(ps[j]) else a;
+            }.a;
+        };
+    }.gs
+}
+
+/// Parses every module in `(compile_order, sources_by_mod)` and builds a verified `tc.TrustGraph`.
+build_trust_graph_from_sources(
+    compile_order: [Utf8String],
+    sources_by_mod: Map(Utf8String, Utf8String),
+    manifest_grants: [Utf8String],
+) -> #ok(tc.TrustGraph) | #err(Utf8String) {
+    pst = loop i {
+        initial .recs: [RawFnTrust] = [];
+        initial .squals: [Utf8String] = [];
+        initial .err = "";
+        while i < compile_order.len && err == "";
+        m = compile_order[i];
+        match sources_by_mod.get(m) {
+            #notFound -> {
+                err' = "missing module source `" ++ m ++ "`";
+            },
+            src -> {
+                (it1, parsed) = parse_module_with_mode(file_id_new(i), src, interner_new(), #dotAssign);
+                if parsed.errors.len > 0 {
+                    err' = "parse error in `" ++ m ++ "`";
+                } else {
+                    ext = collect_module_trust_recs(m, parsed.arena, parsed.top_decls, it1);
+                    recs' = recs ++ ext.funcs;
+                    squals' = squals ++ ext.struct_quals;
+                };
+            },
+        };
+    };
+    if pst.err != "" { #err(pst.err) } else {
+        match resolve_trust_graph_nodes(pst.recs, pst.squals) {
+            #err(e) -> #err(e),
+            #ok(nodes) -> #ok(tc.TrustGraph(nodes:, manifest_grants:)),
+        }
+    }
+}
+
+/// Atomically persists an updated LRU cache index via `.tmp` write + atomic rename, then deletes every
+/// evicted artifact file (failing closed before modifying disk on any unsafe relative path).
+persist_cache_gc_ops(
+    exists_fn: Utf8String -> bool,
+    write_fn: (Utf8String, [int]) -> #ok | #err(Utf8String),
+    rename_fn: (Utf8String, Utf8String) -> #ok | #err(Utf8String),
+    remove_fn: Utf8String -> #ok | #err(Utf8String),
+    next_idx: LruIndex,
+    evicted: [Utf8String],
+) -> #ok | #err(Utf8String) {
+    bad_path = loop i {
+        initial .err = "";
+        while i < evicted.len && err == "";
+        rel = evicted[i];
+        if rel.byte_len == 0 || rel.byte_at(0) == 47 || rel.byte_at(0) == 92 || rel.contains("..") {
+            err' = "unsafe cache path `" ++ rel ++ "`";
+        };
+    }.err;
+    if bad_path != "" {
+        return #err(bad_path);
+    };
+    ser = lru_serialize_index(next_idx);
+    if lru_parse_index(ser) is #err(_) {
+        return #err("cache index roundtrip failed");
+    };
+    tmp_p = ".zed-cache/index.txt.tmp";
+    idx_p = ".zed-cache/index.txt";
+    match write_fn(tmp_p, buf_str_bytes(ser)) {
+        #err(e) -> #err("cache stage write failed: " ++ e),
+        #ok -> match rename_fn(tmp_p, idx_p) {
+            #err(e) -> match remove_fn(tmp_p) {
+                #ok -> #err("cache atomic rename failed: " ++ e),
+                #err(_) -> #err("cache atomic rename failed: " ++ e),
+            },
+            #ok -> loop i {
+                initial .res: #ok | #err(Utf8String) = #ok;
+                while i < evicted.len && res is #ok;
+                full_p = ".zed-cache/" ++ evicted[i];
+                if exists_fn(full_p) {
+                    res' = match remove_fn(full_p) {
+                        #ok -> #ok,
+                        #err(e) -> #err("evict remove failed: " ++ e),
+                    };
+                };
+            }.res,
+        },
+    }
+}

@@ -1,0 +1,462 @@
+//! Lean Strict Red-Then-Green regression suite for `zed/selfhost/zedc_full/` audit bugs E20
+//! (`native_zir_x64`/`native_elf_x64`/`native_build*`), E21 (`cli_tools_trust*`), and E22 (`ws_eval*`)
+//! (`PortCaps = []`, zero `full_pipeline`/`workspace_loader`/`main.zed` imports).
+
+PortCaps = [];
+
+import codegen.pure_zed_bridge.{X64BridgeIrFunc};
+import driver.global_cache.lru_index.{CacheEntry, lru_index_new, lru_insert, lru_serialize_index};
+import intern.interner.{sym_id};
+import span.types.{span_synthetic};
+import verify.proof_audit.audit_report.{classify_trust_tier, trust_tier_label};
+import verify.proof_audit.trust_closure.{audit_symbol_no_cache, resolve_audit_symbol};
+import zedc.core.text.{str_contains};
+import zedc_full.cli_tools_trust_ast.{build_trust_graph_from_sources, persist_cache_gc_ops};
+import zedc_full.native_build_verify_obj.{
+    compute_source_snapshot_digest,
+    format_native_build_json,
+    has_dwarf_section_in_elf64,
+};
+import zedc_full.native_elf_x64.{
+    NativeX64Unit,
+    build_native_unit_from_val,
+    encode_x64_leaf_const,
+    link_x64_static_elf64,
+    lower_x64_bridge_to_code,
+};
+import zedc_full.native_zir_x64.{lower_zir_module_to_x64};
+import zedc_full.target_emit_wasi.{
+    buf_append_all,
+    buf_str_bytes,
+    buf_u16s_le,
+    buf_u32s_le,
+    buf_u64s_le,
+    buf_zeros,
+};
+import zedc_full.ws_eval_run.{eval_single_source_main};
+import zir.facts.{ZirType, edge_fact_typed};
+import zir.ir.{FuncDef, Node, Region, ValueDef, ZirModule, zir_module_new};
+import zir.ir_ops.{ConstVal, PrimOp, id_span_empty, id_span_new};
+
+/// Returns `true` iff [code] contains x86-64 `jo rel32` (`0F 80`) and trap tail (`0F 05 0F 0B`).
+local has_jo_and_trap(code: [int]) -> bool {
+    has_jo = loop i {
+        initial .ok = false;
+        while i + 1 < code.len && !ok;
+        ok' = code[i] == 15 && code[i + 1] == 128;
+    }.ok;
+    has_trap = loop i {
+        initial .ok = false;
+        while i + 3 < code.len && !ok;
+        ok' = code[i] == 15 && code[i + 1] == 5 && code[i + 2] == 15 && code[i + 3] == 11;
+    }.ok;
+    has_jo && has_trap
+}
+
+/// Builds a minimal single-function `ZirModule` for direct `lower_zir_module_to_x64` checks.
+local mk_zir(
+    params: [int],
+    nodes: [Node],
+    consts: [ConstVal],
+    vpool: [int],
+    results: [int],
+    ret_ty: ZirType,
+) -> ZirModule {
+    sp = span_synthetic();
+    reg0 = Region(kind: #function, params:, nodes: for i in 0..<nodes.len { i }, results:);
+    n_vals = max(10, params.len + nodes.len + 4);
+    vals = for i in 0..<n_vals { ValueDef(region: 0, origin: #regionParam(0, i), name: #none) };
+    facts = for i in 0..<n_vals {
+        edge_fact_typed(if results.len > 0 && i == results[0] then ret_ty else #int)
+    };
+    f0 = FuncDef(name: sym_id(0), body: 0, exported: true, span: sp);
+    zir_module_new() with {
+        entry = #some(0),
+        regions = [reg0],
+        nodes = nodes,
+        node_spans = for _i in 0..<nodes.len { sp },
+        values = vals,
+        edge_facts = facts,
+        funcs = [f0],
+        consts = consts,
+        value_pool = vpool,
+    }
+}
+
+/// Builds a binary `PrimOp` ZIR module computing `a op b`.
+local mk_bin_zir(op: PrimOp, a: int, b: int) -> ZirModule {
+    n0 = Node(region: 0, kind: #constVal(0), inputs: id_span_empty(), outputs: id_span_new(0, 1));
+    n1 = Node(region: 0, kind: #constVal(1), inputs: id_span_empty(), outputs: id_span_new(1, 1));
+    n2 = Node(region: 0, kind: #prim(op), inputs: id_span_new(0, 2), outputs: id_span_new(2, 1));
+    mk_zir([], [n0, n1, n2], [#int(a), #int(b)], [0, 1, 2], [2], #int)
+}
+
+/// Builds a unary `PrimOp` ZIR module computing `op a`.
+local mk_un_zir(op: PrimOp, a: int) -> ZirModule {
+    n0 = Node(region: 0, kind: #constVal(0), inputs: id_span_empty(), outputs: id_span_new(0, 1));
+    n1 = Node(region: 0, kind: #prim(op), inputs: id_span_new(0, 1), outputs: id_span_new(1, 1));
+    mk_zir([], [n0, n1], [#int(a)], [0, 1], [1], #int)
+}
+
+/// Builds a single-block `X64BridgeIrFunc` from `(ops, a0, a1, imm)`.
+local mk_bridge(ops: [int], a0: [int], a1: [int], imm: [int]) -> X64BridgeIrFunc = X64BridgeIrFunc(
+    cryptosafe: false,
+    host_features: 0,
+    num_blocks: 1,
+    block_start: [0],
+    block_len: [ops.len],
+    ops:,
+    types: [],
+    a0:,
+    a1:,
+    a2: [],
+    imm:,
+    secret: [],
+    call_args: [],
+    phi_dsts: [],
+    phi_srcs: [],
+);
+
+/// Builds a minimal 3-section ELF64 image whose section #1 is named [sec_name].
+local mk_named_sec_elf(sec_name: Utf8String) -> [int] {
+    shstr = buf_str_bytes("\u{0000}" ++ sec_name ++ "\u{0000}.shstrtab\u{0000}");
+    shstr_name_off = 2 + sec_name.byte_len;
+    so = 68;
+    pad = (8 - (so + shstr.len) mod 8) mod 8;
+    shoff = so + shstr.len + pad;
+    h1 = buf_u32s_le(buf_u16s_le(buf_zeros([127, 69, 76, 70, 2, 1, 1], 9), [1, 62]), [1]);
+    hdr = buf_u16s_le(buf_u32s_le(buf_u64s_le(h1, [0, 0, shoff]), [0]), [64, 0, 0, 64, 3, 2]);
+    body = buf_zeros(buf_append_all(buf_append_all(hdr, [1, 2, 3, 4]), shstr), pad);
+    s0 = buf_zeros(body, 64);
+    s1 = buf_u64s_le(buf_u32s_le(buf_u64s_le(buf_u32s_le(s0, [1, 1]), [6, 0, 64, 4]), [0, 0]), [16, 0]);
+    buf_u64s_le(
+        buf_u32s_le(buf_u64s_le(buf_u32s_le(s1, [shstr_name_off, 3]), [0, 0, so, shstr.len]), [0, 0]),
+        [1, 0],
+    )
+}
+
+/// E20: 64-bit constant rejection (`2^70`), `jo` overflow guards (`add`/`sub`/`imul`/`neg`), fail-closed
+/// slots/params/opcodes/ret, ELF section-name DWARF check (accepting `.rodata` `".debug_"`), JSON escaping.
+local test_e20_native_x64() -> bool {
+    i64_max = 9223372036854775807;
+    i64_min = -9223372036854775807 - 1;
+    pow70 = 1180591620717411303424;
+    n_k0 = Node(region: 0, kind: #constVal(0), inputs: id_span_empty(), outputs: id_span_new(0, 1));
+    const_ok = lower_zir_module_to_x64(mk_zir([], [n_k0], [#int(pow70)], [0], [0], #int), 0) is #err(_)
+        && lower_zir_module_to_x64(mk_zir([], [n_k0], [#int(0 - pow70)], [0], [0], #int), 0) is #err(_)
+        && lower_zir_module_to_x64(mk_zir([], [n_k0], [#int(i64_max + 1)], [0], [0], #int), 0) is #err(_)
+        && lower_zir_module_to_x64(mk_zir([], [n_k0], [#int(i64_min - 1)], [0], [0], #int), 0) is #err(_)
+        && lower_zir_module_to_x64(mk_zir([], [n_k0], [#int(i64_max)], [0], [0], #int), 0) is #ok(_)
+        && lower_zir_module_to_x64(mk_zir([], [n_k0], [#int(i64_min)], [0], [0], #int), 0) is #ok(_)
+        && encode_x64_leaf_const(pow70) is #err(_)
+        && encode_x64_leaf_const(i64_min - 1) is #err(_)
+        && encode_x64_leaf_const(i64_min) is #ok(_)
+        && build_native_unit_from_val(#vInt(pow70)) is #err(_);
+    jo_ok = match (
+        lower_zir_module_to_x64(mk_bin_zir(#add, i64_max, 1), 0),
+        lower_zir_module_to_x64(mk_bin_zir(#sub, i64_min, 1), 0),
+        lower_zir_module_to_x64(mk_bin_zir(#mul, 4294967296, 4294967296), 0),
+        lower_zir_module_to_x64(mk_un_zir(#neg, i64_min), 0),
+    ) {
+        (#ok(ua), #ok(us), #ok(um), #ok(un)) -> has_jo_and_trap(ua.code)
+            && has_jo_and_trap(us.code)
+            && has_jo_and_trap(um.code)
+            && has_jo_and_trap(un.code),
+        _ -> false,
+    };
+    ovf_br = mk_bridge([0, 0, 4, 44], [0, 0, 0, 2], [0, 0, 1, 0], [i64_max, 1, 0, 0]);
+    mul_br = mk_bridge([0, 0, 6, 44], [0, 0, 0, 2], [0, 0, 1, 0], [4294967296, 4294967296, 0, 0]);
+    p5_ok = lower_x64_bridge_to_code(mk_bridge([2, 44], [0, 0], [0, 0], [5, 0]), false) is #ok(_);
+    n_bad_sl = Node(region: 0, kind: #prim(#add), inputs: id_span_new(0, 2), outputs: id_span_new(2, 1));
+    n_bad_lp = Node(region: 0, kind: #loadParam(2), inputs: id_span_empty(), outputs: id_span_new(0, 1));
+    fc_ok = lower_x64_bridge_to_code(ovf_br, true) is #err(_)
+        && lower_x64_bridge_to_code(mul_br, true) is #err(_)
+        && match lower_x64_bridge_to_code(ovf_br, false) {
+            #ok((c, _)) -> has_jo_and_trap(c),
+            #err(_) -> false,
+        }
+        && lower_x64_bridge_to_code(mk_bridge([0, 44], [0, 0], [0, 0], [pow70, 0]), false) is #err(_)
+        && lower_x64_bridge_to_code(mk_bridge([2, 44], [0, 0], [0, 0], [6, 0]), false) is #err(_)
+        && lower_x64_bridge_to_code(mk_bridge([99, 44], [0, 0], [0, 0], [0, 0]), false) is #err(_)
+        && lower_x64_bridge_to_code(mk_bridge([0], [0], [0], [7]), false) is #err(_)
+        && lower_zir_module_to_x64(mk_zir([], [n_bad_sl], [], [5, 6, 7], [7], #int), 0) is #err(_)
+        && lower_zir_module_to_x64(mk_zir([0], [n_bad_lp], [], [1], [1], #int), 0) is #err(_)
+        && lower_zir_module_to_x64(mk_zir([], [n_k0], [#int(1)], [0], [0], #unknown), 0) is #err(_)
+        && p5_ok;
+    u_str = NativeX64Unit(
+        code: [49, 192, 195],
+        rodata: buf_str_bytes("user string .debug_info\n"),
+        ret_kind: #retStr,
+        inst_count: 2,
+    );
+    exe_str = link_x64_static_elf64(u_str, #outPrint);
+    dwarf_ok = match (
+        has_dwarf_section_in_elf64(exe_str),
+        has_dwarf_section_in_elf64(mk_named_sec_elf(".debug_info")),
+        has_dwarf_section_in_elf64(mk_named_sec_elf(".zdebug_abbrev")),
+    ) {
+        (#ok(false), #ok(true), #ok(true)) -> true,
+        _ -> false,
+    };
+    js = format_native_build_json(
+        "weird\"file\\name.zed",
+        1,
+        10,
+        2,
+        1,
+        0,
+        true,
+        true,
+        false,
+        0,
+        0,
+        2,
+        64,
+        "aa",
+        "bb",
+        "cc",
+        true,
+    );
+    d_miss = compute_source_snapshot_digest("m", ["m"], Map());
+    d_empty = compute_source_snapshot_digest("m", ["m"], Map().set("m", ""));
+    hyg_ok = dwarf_ok && str_contains(js, "\"file\":\"weird\\\"file\\\\name.zed\"") && d_miss != d_empty;
+    const_ok && jo_ok && fc_ok && hyg_ok
+}
+
+/// E21: Exhaustive AST traversal across all 6 required + extended constructs, honest unresolved callees,
+/// `dirty_cone_bypassed == 0`, accurate `expr_txt` operators, multi-`@ensure` preservation, atomic cache GC.
+local test_e21_proof_audit_and_cache_gc() -> int {
+    main_src = "@assume(\"axiom_one\", true)\n"
+        ++ "trusted() -> int = 1;\n"
+        ++ "@assume(\"axiom_infix\", true)\n"
+        ++ "tadd(a: int, b: int) -> int = a + b;\n"
+        ++ "f_direct() -> int = trusted();\n"
+        ++ "f_loop() -> int = loop i { initial .s = 0; while i < 1; s' = s + trusted(); }.s;\n"
+        ++ "f_array() -> [int] = [trusted()];\n"
+        ++ "f_unary() -> int = -trusted();\n"
+        ++ "f_tuple() -> (int, int) = (trusted(), 2);\n"
+        ++ "f_lambda() -> (int -> int) = _x -> trusted();\n"
+        ++ "f_guard(n: int) -> int = match n { x where x > trusted() -> 1, _ -> 2 };\n"
+        ++ "f_for() -> [int] = for i in 0..<trusted() { i };\n"
+        ++ "f_else(xs: [int]) -> int = xs[0] else #outOfBounds -> trusted();\n"
+        ++ "f_rec() -> { a: int } = { a: trusted() };\n"
+        ++ "f_with(r: { a: int }) -> { a: int } = r with { a = trusted() };\n"
+        ++ "f_interp() -> Utf8String = \"v=$"
+        ++ "\u{007B}trusted()\u{007D}"
+        ++ "\";\n"
+        ++ "f_is() -> bool = trusted() is int;\n"
+        ++ "f_infix() -> int = 1 ~tadd~ 2;\n"
+        ++ "f_ret() -> int { return trusted(); }\n"
+        ++ "f_unknown() -> int = mystery_callee(1);\n"
+        ++ "f_builtin(a: int, b: int) -> int = min(a, b);\n"
+        ++ "@require(x > 0)\n"
+        ++ "@ensure(x != 99)\n"
+        ++ "@spec(x <= 100)\n"
+        ++ "f_specs(x: int) -> int = x;\n";
+    sources = Map()
+        .set("main", main_src)
+        .set("other1", "min(a: int, b: int) -> int = a;\n")
+        .set("other2", "min(a: int, b: int) -> int = b;\n");
+    g_code = match build_trust_graph_from_sources(["other1", "other2", "main"], sources, []) {
+        #err(_) -> 1,
+        #ok(g) -> {
+            targets = [
+                "f_direct",
+                "f_loop",
+                "f_array",
+                "f_unary",
+                "f_tuple",
+                "f_lambda",
+                "f_guard",
+                "f_for",
+                "f_else",
+                "f_rec",
+                "f_with",
+                "f_interp",
+                "f_is",
+                "f_infix",
+                "f_ret",
+            ];
+            bad_t = loop i {
+                initial .bad = 0;
+                while i < targets.len && bad == 0;
+                ok = match resolve_audit_symbol(g, targets[i]) {
+                    #err(_) -> false,
+                    #ok(sym) -> match audit_symbol_no_cache(g, sym) {
+                        #err(_) -> false,
+                        #ok(cl) -> trust_tier_label(classify_trust_tier(cl)) == "assumed_axiom"
+                            && cl.visited_symbols.len == 2
+                            && cl.dirty_cone_bypassed == 0
+                            && cl.assumes.len == 1,
+                    },
+                };
+                if !ok {
+                    bad' = 10 + i;
+                };
+            }.bad;
+            if bad_t != 0 { bad_t } else if !match audit_symbol_no_cache(g, "main::f_unknown") {
+                #err(#missingCalleeSymbol(_, callee)) -> callee == "unknown(mystery_callee)",
+                _ -> false,
+            } { 30 } else if !match audit_symbol_no_cache(g, "main::f_builtin") {
+                #ok(cl) -> trust_tier_label(classify_trust_tier(cl)) == "pure_proved"
+                    && cl.visited_symbols.len == 1
+                    && cl.dirty_cone_bypassed == 0,
+                #err(_) -> false,
+            } { 31 } else if !match audit_symbol_no_cache(g, "main::f_specs") {
+                #ok(cl) -> str_contains(cl.root_pre_spec_zir, "x > 0")
+                    && str_contains(cl.root_pre_spec_zir, "x != 99")
+                    && str_contains(cl.root_pre_spec_zir, "x <= 100")
+                    && !str_contains(cl.root_pre_spec_zir, "x && 0"),
+                #err(_) -> false,
+            } { 32 } else { 0 }
+        },
+    };
+    e1 = CacheEntry(
+        key: "k1",
+        artifact_rel_path: "a1.zedi",
+        size_bytes: 50,
+        last_used_tick: 1,
+        export_sig_hash: "s1",
+        compiler_version: "0.9",
+    );
+    (idx1, _) = lru_insert(lru_index_new(200), e1);
+    want_bytes = buf_str_bytes(lru_serialize_index(idx1));
+    gc_ok = persist_cache_gc_ops(
+        p -> p == ".zed-cache/old.zedi",
+        (p, bs) -> if p == ".zed-cache/index.txt.tmp" && bs.len == want_bytes.len { #ok } else {
+            #err("bad write")
+        },
+        (s, d) -> if s == ".zed-cache/index.txt.tmp" && d == ".zed-cache/index.txt" { #ok } else {
+            #err("bad ren")
+        },
+        p -> if p == ".zed-cache/old.zedi" then #ok else #err("bad rm"),
+        idx1,
+        ["old.zedi"],
+    ) is #ok
+        && persist_cache_gc_ops(
+            _p -> true,
+            (_p, _bs) -> #err("must not write on unsafe path"),
+            (_s, _d) -> #ok,
+            _p -> #ok,
+            idx1,
+            ["../escape.zedi"],
+        ) is #err(_)
+        && persist_cache_gc_ops(
+            _p -> true,
+            (_p, _bs) -> #ok,
+            (_s, _d) -> #err("rename boom"),
+            p -> if p == ".zed-cache/index.txt.tmp" then #ok else #err("must clean tmp"),
+            idx1,
+            ["old.zedi"],
+        ) is #err(_);
+    if g_code != 0 then g_code else if !gc_ok then 33 else 0
+}
+
+/// Evaluates standalone source [src] via lean `ws_eval_run` and checks exact integer result [want].
+local eval_int_eq(src: Utf8String, want: int) -> bool = match eval_single_source_main(src) {
+    #ok(#vInt(v)) -> v == want,
+    _ -> false,
+};
+
+/// E22: Verifies ALL 9 rows of the `CLAUDE_AUDIT.md` E22 table plus unsupported-pattern `#err` and
+/// record/tuple failure propagation without breaking plain `#vAtom` values.
+local test_e22_ws_eval() -> int {
+    r1 = eval_int_eq(
+        "f(n: int) -> int = match n { x where x > 10 -> 1, _ -> 2 };\n"
+            ++ "main() -> int = f(3) * 10 + f(30);\n",
+        21,
+    );
+    r2 = eval_int_eq(
+        "f(n: int) -> int = match n { (0..=9) -> 1, _ -> 2 };\n" ++ "main() -> int = f(3) * 10 + f(30);\n",
+        12,
+    );
+    r3 = eval_int_eq(
+        "f(n: int) -> int = match n { (0..=9) -> 1, (10..<20) -> 2, _ -> 3 };\n"
+            ++ "main() -> int = f(3) * 100 + f(15) * 10 + f(30);\n",
+        123,
+    );
+    r4 = eval_int_eq(
+        "main() -> int = loop i {\n"
+            ++ "    initial a = 0;\n"
+            ++ "    initial b = 1;\n"
+            ++ "    while i < 10;\n"
+            ++ "    (a', b') = (b, a + b);\n"
+            ++ "}.a;\n",
+        55,
+    );
+    r5 = eval_int_eq(
+        "main() -> int = loop i {\n"
+            ++ "    initial c = 0;\n"
+            ++ "    while i < 10;\n"
+            ++ "    if i mod 2 == 0 { c' = c + 1; };\n"
+            ++ "}.c;\n",
+        5,
+    );
+    r6 = eval_int_eq(
+        "main() -> int = loop i {\n"
+            ++ "    initial s = 0;\n"
+            ++ "    while i <= 10;\n"
+            ++ "    match i mod 2 { 0 -> { s' = s + i; }, _ -> { s' = s + i; } };\n"
+            ++ "}.s;\n",
+        55,
+    );
+    r7 = eval_int_eq("min(a: int, b: int) -> int = a * 100 + b;\nmain() -> int = min(3, 4);\n", 304);
+    r8 = eval_int_eq("main() -> int = (for i in 0..<3, j in 0..<4 { i + j }).len;\n", 12);
+    r9 = eval_int_eq(
+        "struct P { a: int, b: int }\n"
+            ++ "main() -> int {\n"
+            ++ "    xs = [1, 2];\n"
+            ++ "    p = P(a: xs[9], b: 3) else #outOfBounds -> P(a: 0, b: 40);\n"
+            ++ "    p.b\n"
+            ++ "}\n",
+        40,
+    );
+    rec_fail = eval_int_eq(
+        "main() -> int {\n"
+            ++ "    xs = [1, 2];\n"
+            ++ "    r = { a: xs[9], b: 3 } else #outOfBounds -> ({ a: 0, b: 40 });\n"
+            ++ "    r.b\n"
+            ++ "}\n",
+        40,
+    );
+    tup_fail = eval_int_eq(
+        "main() -> int {\n"
+            ++ "    xs = [1, 2];\n"
+            ++ "    (a, b) = (xs[9], 3) else #outOfBounds -> (0, 40);\n"
+            ++ "    a + b\n"
+            ++ "}\n",
+        40,
+    );
+    dep_for = eval_int_eq("main() -> int = (for i in 0..<4, j in 0..<i { i * 10 + j }).len;\n", 6);
+    plain_atom = eval_int_eq("main() -> int = match (2, #ok) { (2, #ok) -> 10, _ -> 0 };\n", 10);
+    bad_pat = match eval_single_source_main(
+        "main() -> int {\n    r = { a: 1 };\n    match r { { a: x } -> x, _ -> 0 }\n}\n",
+    ) {
+        #err(m) -> str_contains(m, "unsupported"),
+        #ok(_) -> false,
+    };
+    checks = [r1, r2, r3, r4, r5, r6, r7, r8, r9, rec_fail, tup_fail, dep_for, plain_atom, bad_pat];
+    loop i {
+        initial .bad = 0;
+        while i < checks.len && bad == 0;
+        if !checks[i] {
+            bad' = i + 1;
+        };
+    }.bad
+}
+
+/// Runs all E20, E21, and E22 RTG checks (`0` on complete pass).
+main() -> int {
+    if !test_e20_native_x64() {
+        return 1;
+    };
+    e21 = test_e21_proof_audit_and_cache_gc();
+    if e21 != 0 {
+        return 100 + e21;
+    };
+    e22 = test_e22_ws_eval();
+    if e22 != 0 {
+        return 200 + e22;
+    };
+    0
+}
