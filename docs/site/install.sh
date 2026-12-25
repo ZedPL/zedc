@@ -146,10 +146,25 @@ main() {
   STAGE_DIR=""
 
   say "Installed zedc, zedi, and zedsh to ${INSTALL_DIR}"
-  case ":${PATH}:" in
-    *":${INSTALL_DIR}:"*) ;;
-    *) say "Add ${INSTALL_DIR} to your PATH: export PATH=\"${INSTALL_DIR}:\$PATH\"" ;;
-  esac
+  NORM_INSTALL_DIR="${INSTALL_DIR%/}"
+  [ -n "$NORM_INSTALL_DIR" ] || NORM_INSTALL_DIR="/"
+  IN_PATH=0
+  OLD_IFS="$IFS"
+  set -f
+  IFS=":"
+  for entry in ${PATH:-}; do
+    norm_entry="${entry%/}"
+    [ -n "$norm_entry" ] || norm_entry="/"
+    if [ "$norm_entry" = "$NORM_INSTALL_DIR" ]; then
+      IN_PATH=1
+      break
+    fi
+  done
+  IFS="$OLD_IFS"
+  set +f
+  if [ "$IN_PATH" -eq 0 ]; then
+    say "Add ${INSTALL_DIR} to your PATH: export PATH=\"${INSTALL_DIR}:\$PATH\""
+  fi
   printf '%s\n' "$ZEDC_VER_OUT"
 }
 

@@ -87,29 +87,59 @@ try {
   Remove-Item -Path $StageDir -Recurse -Force -ErrorAction SilentlyContinue
   $StageDir = $null
 
-  $EnvKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+  $EnvKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Environment")
   try {
-    $UserPath = if ($EnvKey) {
-      $EnvKey.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    $HasPathValue = $EnvKey.GetValueNames() -contains "Path"
+    $UserPath = if ($HasPathValue) {
+      [string]$EnvKey.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
     } else {
       ""
     }
-    $NormalizedInstallDir = $InstallDir.TrimEnd('\', '/')
+    $NormalizedInstallDir = $InstallDir.Trim().TrimEnd('\', '/')
+    $ExpandedInstallDir = [Environment]::ExpandEnvironmentVariables($InstallDir).Trim().TrimEnd('\', '/')
     $PathEntries = @()
     if ($UserPath) {
-      $PathEntries = $UserPath -split ';' | Where-Object { $_ -ne "" } | ForEach-Object { $_.Trim().TrimEnd('\', '/') }
+      $PathEntries = $UserPath -split ';' | Where-Object { $_.Trim() -ne "" }
     }
     $AlreadyInPath = $false
-    foreach ($Entry in $PathEntries) {
-      if ([string]::Equals($Entry, $NormalizedInstallDir, [System.StringComparison]::OrdinalIgnoreCase)) {
+    foreach ($RawEntry in $PathEntries) {
+      $TrimmedEntry = $RawEntry.Trim().TrimEnd('\', '/')
+      $ExpandedEntry = [Environment]::ExpandEnvironmentVariables($RawEntry).Trim().TrimEnd('\', '/')
+      if (
+        [string]::Equals($TrimmedEntry, $NormalizedInstallDir, [System.StringComparison]::OrdinalIgnoreCase) -or
+        [string]::Equals($ExpandedEntry, $ExpandedInstallDir, [System.StringComparison]::OrdinalIgnoreCase)
+      ) {
         $AlreadyInPath = $true
         break
       }
     }
+    $ExistingKind = if ($HasPathValue) {
+      $EnvKey.GetValueKind("Path")
+    } else {
+      [Microsoft.Win32.RegistryValueKind]::ExpandString
+    }
+    $NeedsExpandRepair = $HasPathValue -and
+      ($ExistingKind -ne [Microsoft.Win32.RegistryValueKind]::ExpandString) -and
+      ($UserPath -match '%[^%]+%')
     if (-not $AlreadyInPath) {
       $NewPath = if ($UserPath) { "$UserPath;$InstallDir" } else { $InstallDir }
-      [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
+      $WriteKind = if ($ExistingKind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString -or $NewPath -match '%[^%]+%') {
+        [Microsoft.Win32.RegistryValueKind]::ExpandString
+      } else {
+        $ExistingKind
+      }
+      $EnvKey.SetValue("Path", $NewPath, $WriteKind)
+      # Broadcast WM_SETTINGCHANGE without rewriting Path as REG_SZ via SetEnvironmentVariable.
+      $NotifyVar = "ZEDPL_ENV_NOTIFY_" + [System.Guid]::NewGuid().ToString("N")
+      [Environment]::SetEnvironmentVariable($NotifyVar, "1", "User")
+      [Environment]::SetEnvironmentVariable($NotifyVar, $null, "User")
       Write-Host "Added $InstallDir to your User PATH (restart terminal to take effect)."
+    } elseif ($NeedsExpandRepair) {
+      $EnvKey.SetValue("Path", $UserPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+      $NotifyVar = "ZEDPL_ENV_NOTIFY_" + [System.Guid]::NewGuid().ToString("N")
+      [Environment]::SetEnvironmentVariable($NotifyVar, "1", "User")
+      [Environment]::SetEnvironmentVariable($NotifyVar, $null, "User")
+      Write-Host "Repaired User PATH registry type to REG_EXPAND_SZ."
     }
   } finally {
     if ($EnvKey) { $EnvKey.Dispose() }

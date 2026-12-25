@@ -4,7 +4,8 @@
 #   1. The interactive browser playground WASM (`docs/site/wasm/zed_playground.wasm` and
 #      the freshly released `docs/site/wasm/zedc-wasm32-wasi.wasm`), AND
 #   2. Compiled HTML API docs (`docs/site/api/`) generated via `zedc doc --out` into a
-#      temporary staging directory before an atomic swap.
+#      temporary staging directory and validated (indexes + relative links/anchors) before
+#      an atomic swap.
 # Also verifies `docs/site/install.{sh,ps1}` remain byte-identical to `packaging/` and
 # runs the full `docs/site` `npm test` verification suite.
 set -euo pipefail
@@ -71,53 +72,125 @@ if [ -n "$WASI_WASM" ]; then
   echo "==> Staged freshly built WASI compiler at $WASM_DIR/zedc-wasm32-wasi.wasm"
 fi
 
+# Shared D1 validator imported directly from docs/site/runtime/playground_wasm.js:
+# verifies memory + all 5 function exports (alloc, dealloc, eval_zed, check_zed, format_zed)
+# with exact export kinds, instantiates, and runs format + check + evaluate smoke tests.
 check_playground_abi() {
   local wasm_path="$1"
   node --input-type=module -e '
-    import fs from "node:fs";
     import path from "node:path";
     import { pathToFileURL } from "node:url";
 
     const wasmPath = path.resolve(process.argv[1]);
     const bridgePath = path.resolve(process.argv[2]);
-    const bytes = fs.readFileSync(wasmPath);
-    const mod = new WebAssembly.Module(bytes);
-    const exportsMap = new Map(
-      WebAssembly.Module.exports(mod).map((e) => [e.name, e.kind]),
-    );
-    const requiredFns = ["alloc", "dealloc", "eval_zed", "check_zed", "format_zed"];
-    for (const fn of requiredFns) {
-      if (exportsMap.get(fn) !== "function") {
-        console.error(`Missing or non-function WASM export: ${fn}`);
-        process.exit(1);
+    const { validatePlaygroundWasmArtifact } = await import(pathToFileURL(bridgePath).href);
+    await validatePlaygroundWasmArtifact(pathToFileURL(wasmPath));
+  ' "$wasm_path" "$SITE_DIR/runtime/playground_wasm.js"
+}
+
+# D2 validator: checks required staged indexes and verifies every relative href/src and
+# local #anchor across all staged HTML files before atomically replacing docs/site/api/.
+validate_staged_api_docs() {
+  local stage_dir="$1"
+  local has_libzed="$2"
+  node --input-type=module -e '
+    import fs from "node:fs";
+    import path from "node:path";
+
+    const stageDir = path.resolve(process.argv[1]);
+    const siteDir = path.resolve(process.argv[2]);
+    const hasLibzed = process.argv[3] === "1";
+
+    const requiredIndexes = ["index.html", "prelude/index.html", "stdlib/index.html"];
+    if (hasLibzed) requiredIndexes.push("libzed/index.html");
+    const errors = [];
+    for (const rel of requiredIndexes) {
+      const full = path.join(stageDir, rel);
+      if (!fs.existsSync(full) || fs.statSync(full).size === 0) {
+        errors.push(`staged API index missing or empty: ${rel}`);
       }
     }
-    if (exportsMap.get("memory") !== "memory") {
-      console.error("Missing or non-memory WASM export: memory");
-      process.exit(1);
+
+    const htmlFiles = [];
+    const walk = (dir) => {
+      for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, ent.name);
+        if (ent.isDirectory()) walk(full);
+        else if (ent.name.endsWith(".html")) htmlFiles.push(full);
+      }
+    };
+    walk(stageDir);
+
+    const idsByFile = new Map();
+    const refsByFile = new Map();
+    const idRe = /\bid\s*=\s*"([^"]+)"/gi;
+    const refRe = /<(?:a|link|script|img)\b[^>]*(?:\bhref|\bsrc)\s*=\s*"([^"]*)"/gi;
+
+    for (const file of htmlFiles) {
+      const txt = fs.readFileSync(file, "utf8");
+      const ids = new Set();
+      for (const m of txt.matchAll(idRe)) ids.add(m[1]);
+      idsByFile.set(file, ids);
+      const refs = [];
+      for (const m of txt.matchAll(refRe)) refs.push(m[1]);
+      refsByFile.set(file, refs);
     }
 
-    const { loadPlaygroundCompiler } = await import(pathToFileURL(bridgePath).href);
-    const compiler = await loadPlaygroundCompiler(pathToFileURL(wasmPath));
-
-    const formatted = compiler.format("main()->int=1+2;");
-    if (!formatted || formatted.ok !== true || typeof formatted.formatted !== "string" || !formatted.formatted.includes("main() -> int = 1 + 2;")) {
-      console.error("Playground WASM format_zed round-trip failed:", JSON.stringify(formatted));
-      process.exit(1);
+    for (const [file, refs] of refsByFile.entries()) {
+      const relSrc = path.relative(stageDir, file).split(path.sep).join("/");
+      const fileDir = path.dirname(file);
+      for (const rawRef of refs) {
+        const low = rawRef.trim().toLowerCase();
+        if (!low) {
+          errors.push(`${relSrc}: empty href/src attribute`);
+          continue;
+        }
+        if (low.startsWith("javascript:") || low.startsWith("data:")) {
+          errors.push(`${relSrc}: unsafe URI scheme in ${rawRef}`);
+          continue;
+        }
+        if (low.startsWith("http://") || low.startsWith("https://") || low.startsWith("mailto:")) {
+          continue;
+        }
+        const hashIdx = rawRef.indexOf("#");
+        const pathPart = hashIdx >= 0 ? rawRef.slice(0, hashIdx) : rawRef;
+        const fragPart = hashIdx >= 0 ? rawRef.slice(hashIdx + 1) : "";
+        if (!pathPart) {
+          if (fragPart && !idsByFile.get(file).has(fragPart)) {
+            errors.push(`${relSrc}: broken same-page anchor #${fragPart}`);
+          }
+          continue;
+        }
+        let target = path.resolve(fileDir, pathPart);
+        const relToStage = path.relative(stageDir, target);
+        if (relToStage.startsWith("..")) {
+          // Links escaping docs/site/api/ (e.g. ../styles.css, ../index.html) resolve against docs/site/.
+          const postSwapDir = path.join(siteDir, "api", path.relative(stageDir, fileDir));
+          target = path.resolve(postSwapDir, pathPart);
+        }
+        if (!fs.existsSync(target)) {
+          errors.push(`${relSrc}: broken relative link ${rawRef} (missing ${target})`);
+          continue;
+        }
+        if (fragPart && target.endsWith(".html")) {
+          let targetIds = idsByFile.get(target);
+          if (!targetIds) {
+            targetIds = new Set();
+            for (const m of fs.readFileSync(target, "utf8").matchAll(idRe)) targetIds.add(m[1]);
+            idsByFile.set(target, targetIds);
+          }
+          if (!targetIds.has(fragPart)) {
+            errors.push(`${relSrc}: broken cross-page anchor ${rawRef}`);
+          }
+        }
+      }
     }
 
-    const checked = compiler.check(formatted.formatted);
-    if (!checked || checked.ok !== true || !Array.isArray(checked.diagnostics) || checked.diagnostics.length !== 0) {
-      console.error("Playground WASM check_zed round-trip failed:", JSON.stringify(checked));
+    if (errors.length > 0) {
+      for (const e of errors.slice(0, 40)) console.error(`API_STAGE_VALIDATION_FAIL: ${e}`);
       process.exit(1);
     }
-
-    const evaluated = compiler.evaluate(formatted.formatted);
-    if (!evaluated || evaluated.ok !== true || evaluated.value !== "3") {
-      console.error("Playground WASM eval_zed round-trip failed:", JSON.stringify(evaluated));
-      process.exit(1);
-    }
-  ' "$wasm_path" "$SITE_DIR/runtime/playground_wasm.js"
+  ' "$stage_dir" "$SITE_DIR" "$has_libzed"
 }
 
 if [ -n "$PLAYGROUND_WASM" ]; then
@@ -137,7 +210,7 @@ elif [ -n "$WASI_WASM" ] && check_playground_abi "$WASI_WASM" 2>/dev/null; then
 elif [ -n "$ZEDC_BIN" ] && [ -x "$ZEDC_BIN" ] && [ -f "$WASM_DIR/playground_main.zed" ]; then
   echo "==> Building pure-Zed playground WASM via $ZEDC_BIN..."
   WASM_TMP="$(mktemp "$WASM_DIR/.zed_playground.XXXXXX")"
-  ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" build --target wasm32-unknown-unknown --dot-assign \
+  ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" build --target wasm32-standalone --dot-assign \
     "$WASM_DIR/playground_main.zed" -o "$WASM_TMP"
   check_playground_abi "$WASM_TMP" \
     || die "built zed_playground.wasm failed playground ABI/round-trip validation"
@@ -147,7 +220,7 @@ else
   [ -f "$WASM_DIR/zed_playground.wasm" ] || die "missing $WASM_DIR/zed_playground.wasm"
   check_playground_abi "$WASM_DIR/zed_playground.wasm" \
     || die "existing $WASM_DIR/zed_playground.wasm failed ABI/round-trip validation"
-  echo "==> Verified existing $WASM_DIR/zed_playground.wasm (5-export ABI + eval/check/format ok, zero-Rust mode)"
+  echo "==> Verified existing $WASM_DIR/zed_playground.wasm (memory + 5-fn ABI + eval/check/format ok, zero-Rust mode)"
 fi
 
 # 2. Generate compiled HTML API docs (`docs/site/api/`) into a staging dir before atomic swap.
@@ -163,16 +236,19 @@ if [ -n "$ZEDC_BIN" ]; then
   ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" doc --dot-assign --out "$API_STAGE/stdlib" "$REPO_ROOT/zed/lib"
 
   LIBZED_API_LINK=""
+  HAS_LIBZED=0
   if [ -d "$LIBZED_DIR/src" ]; then
     mkdir -p "$API_STAGE/libzed"
     echo "==> Generating libzed HTML API docs ($API_STAGE/libzed)..."
     ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" doc --dot-assign --out "$API_STAGE/libzed" "$LIBZED_DIR/src"
     LIBZED_API_LINK='      <li><a href="./libzed/index.html">libzed Standard &amp; ML Library</a></li>'
+    HAS_LIBZED=1
   elif [ -d "$LIBZED_DIR" ]; then
     mkdir -p "$API_STAGE/libzed"
     echo "==> Generating libzed HTML API docs ($API_STAGE/libzed)..."
     ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" doc --dot-assign --out "$API_STAGE/libzed" "$LIBZED_DIR"
     LIBZED_API_LINK='      <li><a href="./libzed/index.html">libzed Standard &amp; ML Library</a></li>'
+    HAS_LIBZED=1
   else
     echo "==> Note: libzed directory not found at $LIBZED_DIR; skipping libzed API docs."
   fi
@@ -203,12 +279,12 @@ ${LIBZED_API_LINK}
 EOF
   fi
 
-  [ -s "$API_STAGE/index.html" ] || die "staged API index.html missing or empty"
-  [ -s "$API_STAGE/prelude/index.html" ] || die "staged prelude API index.html missing or empty"
-  [ -s "$API_STAGE/stdlib/index.html" ] || die "staged stdlib API index.html missing or empty"
+  echo "==> Validating staged API indexes and relative links before atomic swap..."
+  validate_staged_api_docs "$API_STAGE" "$HAS_LIBZED" \
+    || die "staged API docs failed index/link validation; existing $API_DIR untouched"
 
   if [ -d "$API_DIR" ]; then
-    API_OLD="$SITE_DIR/.api-old.$$"
+    API_OLD="$SITE_DIR/.api-old.$$.${RANDOM:-0}"
     rm -rf "$API_OLD"
     mv "$API_DIR" "$API_OLD"
     if ! mv "$API_STAGE" "$API_DIR"; then
@@ -229,8 +305,10 @@ fi
 
 # 3. Verify installer byte-identity contract (`docs/site/install.*` == `packaging/install.*`).
 echo "==> Verifying docs/site/install.{sh,ps1} byte-identity with packaging/..."
-diff -u "$REPO_ROOT/packaging/install.sh" "$SITE_DIR/install.sh"
-diff -u "$REPO_ROOT/packaging/install.ps1" "$SITE_DIR/install.ps1"
+cmp -s "$REPO_ROOT/packaging/install.sh" "$SITE_DIR/install.sh" \
+  || { diff -u "$REPO_ROOT/packaging/install.sh" "$SITE_DIR/install.sh"; exit 1; }
+cmp -s "$REPO_ROOT/packaging/install.ps1" "$SITE_DIR/install.ps1" \
+  || { diff -u "$REPO_ROOT/packaging/install.ps1" "$SITE_DIR/install.ps1"; exit 1; }
 
 # 4. Run full docs site test suite.
 if [ "$SKIP_NPM_TEST" -eq 0 ]; then

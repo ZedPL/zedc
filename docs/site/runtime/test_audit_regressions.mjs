@@ -4,9 +4,18 @@ import { highlightZed } from '../highlight.js';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
-import { loadPlaygroundCompiler } from './playground_wasm.js';
+import {
+  REQUIRED_PLAYGROUND_EXPORTS,
+  loadPlaygroundCompiler,
+  validatePlaygroundWasmArtifact,
+  validatePlaygroundWasmModule,
+} from './playground_wasm.js';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const siteRoot = path.resolve(here, '..');
+const repoRoot = path.resolve(here, '../../..');
 import {
   decodeZedStringLiteral,
   encodeZedStringLiteral,
@@ -282,32 +291,59 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
   assert.equal(startEditCalled, false, 'readOnly unfolded view must not start inline editing on click or focus');
 }
 
-// 6. Design spec hygiene: every design chapter <= 500 LOC and synced to 393 diag rules.
+// 6. D1: Shared playground WASM validator checks memory + all 5 functions with exact kinds
+//    and performs a format + check + evaluate round-trip (design-doc hygiene runs separately
+//    in runtime/test_design_hygiene.mjs so JS/widget regressions never die early on doc length).
 {
-  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../../..');
-  const designRoot = path.join(repoRoot, 'design');
-  const walkMd = async (dir) => {
-    const out = [];
-    for (const ent of await fs.readdir(dir, { withFileTypes: true })) {
-      const full = path.join(dir, ent.name);
-      if (ent.isDirectory()) out.push(...await walkMd(full));
-      else if (ent.name.endsWith('.md')) out.push(full);
-    }
-    return out;
-  };
-  const mdFiles = await walkMd(designRoot);
-  assert.ok(mdFiles.length >= 44, 'expected design markdown files');
-  for (const f of mdFiles) {
-    const rel = path.relative(repoRoot, f);
-    const txt = await fs.readFile(f, 'utf8');
-    const loc = txt.split('\n').length - (txt.endsWith('\n') ? 1 : 0);
-    if (rel !== 'design/ZED_AUTHORING_PROMPT.md') {
-      assert.ok(loc <= 500, `${rel} exceeds 500 LOC (${loc})`);
-    }
-    assert.ok(
-      !/\b(?:386|387)\s+(?:offline\s+)?(?:diagnostic|rule|cataloged)/i.test(txt),
-      `${rel} has stale diagnostic count (expected 393)`,
+  const realWasmUrl = pathToFileURL(path.join(siteRoot, 'wasm/zed_playground.wasm'));
+  const summary = await validatePlaygroundWasmArtifact(realWasmUrl);
+  assert.equal(summary.ok, true);
+  assert.deepEqual(summary.exports, Object.keys(REQUIRED_PLAYGROUND_EXPORTS));
+  assert.equal(summary.value, '3');
+
+  // Negative D1 check: exporting eval_zed as a global (wrong export kind) must fail closed.
+  const sec = (id, payload) => [id, payload.length, ...payload];
+  const str = (s) => [s.length, ...Array.from(s, (c) => c.charCodeAt(0))];
+  const typeSec = sec(1, [
+    3,
+    0x60, 1, 0x7f, 1, 0x7f,
+    0x60, 2, 0x7f, 0x7f, 0,
+    0x60, 2, 0x7f, 0x7f, 1, 0x7e,
+  ]);
+  const funcSec = sec(3, [4, 0, 1, 2, 2]);
+  const memSec = sec(5, [1, 0, 1]);
+  const globSec = sec(6, [1, 0x7f, 0, 0x41, 0, 0x0b]);
+  const wrongKindExpSec = sec(7, [
+    6,
+    ...str('memory'), 0x02, 0,
+    ...str('alloc'), 0x00, 0,
+    ...str('dealloc'), 0x00, 1,
+    ...str('eval_zed'), 0x03, 0, // WRONG KIND: global (0x03) instead of function (0x00)
+    ...str('check_zed'), 0x00, 2,
+    ...str('format_zed'), 0x00, 3,
+  ]);
+  const b0 = [0, 0x41, 0, 0x0b];
+  const b1 = [0, 0x0b];
+  const b2 = [0, 0x42, 0, 0x0b];
+  const codeSec = sec(10, [4, b0.length, ...b0, b1.length, ...b1, b2.length, ...b2, b2.length, ...b2]);
+  const wrongKindBytes = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...typeSec, ...funcSec, ...memSec, ...globSec, ...wrongKindExpSec, ...codeSec,
+  ]);
+  const wrongKindMod = new WebAssembly.Module(wrongKindBytes);
+  assert.throws(
+    () => validatePlaygroundWasmModule(wrongKindMod),
+    /Invalid zed_playground\.wasm ABI exports.*"eval_zed" expected function, got global/,
+  );
+  const tmpWrongKind = path.join(os.tmpdir(), `zed_pg_wrong_kind_${process.pid}.wasm`);
+  await fs.writeFile(tmpWrongKind, wrongKindBytes);
+  try {
+    await assert.rejects(
+      () => validatePlaygroundWasmArtifact(pathToFileURL(tmpWrongKind)),
+      /Invalid zed_playground\.wasm ABI exports/,
     );
+  } finally {
+    await fs.rm(tmpWrongKind, { force: true });
   }
 }
 
@@ -340,7 +376,6 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
 
 // 8. benchmarks.html and landing.js static security & eager-loading checks.
 {
-  const siteRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
   const benchHtml = await fs.readFile(path.join(siteRoot, 'benchmarks.html'), 'utf8');
   assert.ok(
     !/<img[^>]*id="lightbox-img"[^>]*\bsrc=""/i.test(benchHtml),
@@ -698,7 +733,6 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
 
 // 16. W9: firebase.json must include a WASM- and Worker-compatible CSP header.
 {
-  const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../../..');
   const firebaseCfg = JSON.parse(await fs.readFile(path.join(repoRoot, 'firebase.json'), 'utf8'));
   const wildcardBlock = (firebaseCfg.hosting?.headers || []).find((h) => h.source === '**');
   assert.ok(wildcardBlock, 'firebase.json must have a "**" headers block');

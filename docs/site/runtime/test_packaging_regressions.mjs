@@ -6,6 +6,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 function runCmd(cmd, args, opts = {}) {
   return new Promise((resolve, reject) => {
@@ -19,7 +20,7 @@ function runCmd(cmd, args, opts = {}) {
   });
 }
 
-const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../../..');
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 
 function sha256Hex(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
@@ -172,6 +173,29 @@ async function withServer(handler, fn) {
   assert.equal(pkgPs1, sitePs1, 'install.ps1 must be byte-identical');
   assert.ok(pkgPs1.includes('$StageDir') && pkgPs1.includes('$LASTEXITCODE -ne 0'), 'install.ps1 must verify all 3 binaries in StageDir');
 
+  // P15: PowerShell PATH update must use CreateSubKey("Environment"), read unexpanded PATH via
+  // DoNotExpandEnvironmentNames, compare entries after ExpandEnvironmentVariables, preserve
+  // REG_EXPAND_SZ via $EnvKey.SetValue("Path", ..., $WriteKind) (NEVER SetEnvironmentVariable("Path", ...)),
+  // and broadcast via a transient dummy User env var.
+  assert.ok(pkgPs1.includes('CreateSubKey("Environment")'), 'P15: install.ps1 must use CreateSubKey("Environment")');
+  assert.ok(!pkgPs1.includes('OpenSubKey("Environment"'), 'P15: install.ps1 must not use OpenSubKey("Environment")');
+  assert.ok(pkgPs1.includes('DoNotExpandEnvironmentNames'), 'P15: install.ps1 must read PATH with DoNotExpandEnvironmentNames');
+  assert.ok(pkgPs1.includes('ExpandEnvironmentVariables'), 'P15: install.ps1 must compare expanded PATH entries');
+  assert.ok(
+    pkgPs1.includes('$EnvKey.SetValue("Path", $NewPath, $WriteKind)') &&
+      pkgPs1.includes('[Microsoft.Win32.RegistryValueKind]::ExpandString'),
+    'P15: install.ps1 must preserve REG_EXPAND_SZ when writing Path',
+  );
+  assert.ok(
+    !/SetEnvironmentVariable\(\s*"Path"/i.test(pkgPs1),
+    'P15: install.ps1 must NEVER write Path via SetEnvironmentVariable (downgrades REG_EXPAND_SZ to REG_SZ)',
+  );
+  assert.ok(
+    pkgPs1.includes('ZEDPL_ENV_NOTIFY_') &&
+      pkgPs1.includes('[Environment]::SetEnvironmentVariable($NotifyVar, $null, "User")'),
+    'P15: install.ps1 must broadcast WM_SETTINGCHANGE via transient dummy variable',
+  );
+
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'zed-pk3-'));
   try {
     const osName = process.platform === 'darwin' ? 'macos' : 'linux';
@@ -251,27 +275,137 @@ async function withServer(handler, fn) {
   }
 }
 
-// 5. D2: update_docs_site_release.sh must build API docs in temp dir and leave
-//    existing docs/site/api untouched if zedc doc fails mid-run.
+// 5. D1 & D2: update_docs_site_release.sh must use valid wasm32-standalone target,
+//    reject incomplete candidate WASM before promoting, build API docs in temp dir,
+//    validate indexes + relative links before atomic swap, and leave existing
+//    docs/site/api and zed_playground.wasm untouched on any failure.
 {
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'zed-d2-'));
+  const updateScriptPath = path.join(repoRoot, 'scripts/update_docs_site_release.sh');
+  const updateScriptSrc = await fs.readFile(updateScriptPath, 'utf8');
+  assert.ok(
+    !updateScriptSrc.includes('wasm32-unknown-unknown'),
+    'D2: update_docs_site_release.sh must not use stale wasm32-unknown-unknown target',
+  );
+  assert.ok(
+    updateScriptSrc.includes('--target wasm32-standalone'),
+    'D2: update_docs_site_release.sh must target wasm32-standalone',
+  );
+  assert.ok(
+    updateScriptSrc.includes('validatePlaygroundWasmArtifact'),
+    'D1: update_docs_site_release.sh must invoke shared validatePlaygroundWasmArtifact validator',
+  );
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'zed-d1-d2-'));
   try {
-    const fakeZedc = path.join(tmpDir, 'fake_zedc');
-    // Fails on the second invocation (stdlib) after creating prelude/index.html
-    await fs.writeFile(
-      fakeZedc,
-      '#!/usr/bin/env sh\nset -eu\nout=""\nprev=""\nfor a in "$@"; do\n  if [ "$prev" = "--out" ]; then out="$a"; fi\n  prev="$a"\ndone\ncase "$out" in\n  */prelude) mkdir -p "$out"; echo "ok" > "$out/index.html" ;;\n  *) exit 1 ;;\nesac\n',
-      { mode: 0o755 },
-    );
-    const apiIndexBefore = await fs.readFile(path.join(repoRoot, 'docs/site/api/index.html'), 'utf8');
-    const res = await runCmd(
-      path.join(repoRoot, 'scripts/update_docs_site_release.sh'),
-      ['--tag', 'v0.9.1', '--zedc-bin', fakeZedc, '--skip-npm-test'],
+    const realWasmPath = path.join(repoRoot, 'docs/site/wasm/zed_playground.wasm');
+    const realWasmBefore = await fs.readFile(realWasmPath);
+    const apiIndexPath = path.join(repoRoot, 'docs/site/api/index.html');
+    const apiIndexBefore = await fs.readFile(apiIndexPath, 'utf8');
+
+    // D1 negative: candidate missing format_zed must fail before promoting zed_playground.wasm.
+    const sec = (id, payload) => [id, payload.length, ...payload];
+    const str = (s) => [s.length, ...Array.from(s, (c) => c.charCodeAt(0))];
+    const badWasmBytes = new Uint8Array([
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+      ...sec(1, [3, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 2, 0x7f, 0x7f, 0, 0x60, 2, 0x7f, 0x7f, 1, 0x7e]),
+      ...sec(3, [4, 0, 1, 2, 2]),
+      ...sec(5, [1, 0, 1]),
+      ...sec(7, [
+        5,
+        ...str('memory'), 0x02, 0,
+        ...str('alloc'), 0x00, 0,
+        ...str('dealloc'), 0x00, 1,
+        ...str('eval_zed'), 0x00, 2,
+        ...str('check_zed'), 0x00, 3,
+      ]),
+      ...sec(10, [4, 4, 0, 0x41, 0, 0x0b, 2, 0, 0x0b, 4, 0, 0x42, 0, 0x0b, 4, 0, 0x42, 0, 0x0b]),
+    ]);
+    const badWasmPath = path.join(tmpDir, 'bad_missing_format.wasm');
+    await fs.writeFile(badWasmPath, badWasmBytes);
+    const badWasmRes = await runCmd(
+      updateScriptPath,
+      ['--tag', 'v0.9.1', '--playground-wasm', badWasmPath, '--skip-npm-test'],
       { encoding: 'utf8' },
     );
-    assert.notEqual(res.status, 0, 'update_docs_site_release.sh must fail when zedc doc fails');
-    const apiIndexAfter = await fs.readFile(path.join(repoRoot, 'docs/site/api/index.html'), 'utf8');
-    assert.equal(apiIndexAfter, apiIndexBefore, 'existing docs/site/api/index.html must remain untouched on failure');
+    assert.notEqual(badWasmRes.status, 0, 'D1: update_docs_site_release.sh must reject incomplete candidate WASM');
+    const realWasmAfter = await fs.readFile(realWasmPath);
+    assert.equal(Buffer.compare(realWasmAfter, realWasmBefore), 0, 'D1: existing zed_playground.wasm must remain untouched');
+
+    // D2a: Fails on second zedc doc invocation (stdlib) after creating staged prelude/index.html.
+    const logPath = path.join(tmpDir, 'zedc_invocations.log');
+    const fakeZedc = path.join(tmpDir, 'fake_zedc');
+    await fs.writeFile(
+      fakeZedc,
+      [
+        '#!/usr/bin/env sh',
+        'set -eu',
+        `printf '%s\\n' "$*" >> "${logPath}"`,
+        'out=""',
+        'prev=""',
+        'for a in "$@"; do',
+        '  if [ "$prev" = "--out" ]; then out="$a"; fi',
+        '  prev="$a"',
+        'done',
+        'case "$out" in',
+        '  */prelude) mkdir -p "$out"; printf "<html><body>ok</body></html>\\n" > "$out/index.html" ;;',
+        '  *) exit 1 ;;',
+        'esac',
+        '',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+    const resFail = await runCmd(
+      updateScriptPath,
+      ['--tag', 'v0.9.1', '--playground-wasm', realWasmPath, '--zedc-bin', fakeZedc, '--skip-npm-test'],
+      { encoding: 'utf8' },
+    );
+    assert.notEqual(resFail.status, 0, 'D2a: update_docs_site_release.sh must fail when zedc doc fails');
+    const calls = (await fs.readFile(logPath, 'utf8')).trim().split('\n');
+    assert.ok(calls.some((c) => c.includes('/prelude')), 'D2a: prelude doc generation must have executed');
+    assert.ok(calls.some((c) => c.includes('/stdlib')), 'D2a: stdlib doc generation must have executed and failed');
+    const apiIndexAfterFail = await fs.readFile(apiIndexPath, 'utf8');
+    assert.equal(apiIndexAfterFail, apiIndexBefore, 'D2a: existing docs/site/api/index.html must remain untouched on failure');
+
+    // D2b: Both prelude and stdlib succeed, but stdlib/index.html has a broken relative link;
+    //      pre-swap validator MUST reject it and leave existing docs/site/api untouched!
+    const fakeBrokenLinkZedc = path.join(tmpDir, 'fake_broken_link_zedc');
+    await fs.writeFile(
+      fakeBrokenLinkZedc,
+      [
+        '#!/usr/bin/env sh',
+        'set -eu',
+        'out=""',
+        'prev=""',
+        'for a in "$@"; do',
+        '  if [ "$prev" = "--out" ]; then out="$a"; fi',
+        '  prev="$a"',
+        'done',
+        'mkdir -p "$out"',
+        'case "$out" in',
+        '  */prelude) printf "<html><body><a href=\\"../index.html\\">Home</a></body></html>\\n" > "$out/index.html" ;;',
+        '  */stdlib)  printf "<html><body><a href=\\"./does_not_exist.html\\">Broken</a></body></html>\\n" > "$out/index.html" ;;',
+        '  *)         printf "<html><body>ok</body></html>\\n" > "$out/index.html" ;;',
+        'esac',
+        '',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+    const resBrokenLink = await runCmd(
+      updateScriptPath,
+      ['--tag', 'v0.9.1', '--playground-wasm', realWasmPath, '--zedc-bin', fakeBrokenLinkZedc, '--skip-npm-test'],
+      { encoding: 'utf8' },
+    );
+    assert.notEqual(resBrokenLink.status, 0, 'D2b: pre-swap link validator must reject broken relative href');
+    assert.ok(
+      resBrokenLink.stderr.includes('broken relative link') || resBrokenLink.stderr.includes('failed index/link validation'),
+      `D2b: expected broken link diagnostic, got: ${resBrokenLink.stderr}`,
+    );
+    const apiIndexAfterLinkFail = await fs.readFile(apiIndexPath, 'utf8');
+    assert.equal(apiIndexAfterLinkFail, apiIndexBefore, 'D2b: existing docs/site/api must survive broken-link validation failure');
+
+    // Confirm no leftover temporary .api-stage.* directories remain in docs/site
+    const siteEntries = await fs.readdir(path.join(repoRoot, 'docs/site'));
+    assert.ok(!siteEntries.some((e) => e.startsWith('.api-stage.')), 'D2: temporary .api-stage.* directory must be cleaned up');
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

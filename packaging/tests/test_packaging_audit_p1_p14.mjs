@@ -9,8 +9,9 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
-const repoRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../..");
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
 function runCmd(cmd, args, opts = {}) {
   return new Promise((resolve, reject) => {
@@ -389,7 +390,11 @@ function parseYamlViaPython(filePath) {
   assert.equal(pkgPs1, sitePs1, "P13: packaging/install.ps1 and docs/site/install.ps1 must be byte-identical");
   assert.ok(pkgPs1.includes('$Version.StartsWith("v")'), "P13: install.ps1 must normalize missing v prefix");
   assert.ok(!pkgPs1.includes('-notlike "*$InstallDir*"'), "P13: install.ps1 must not use substring -notlike PATH check");
-  assert.ok(pkgPs1.includes("DoNotExpandEnvironmentNames"), "P13: install.ps1 must read User PATH with DoNotExpandEnvironmentNames");
+  assert.ok(pkgPs1.includes("DoNotExpandEnvironmentNames"), "P13/P15: install.ps1 must read User PATH with DoNotExpandEnvironmentNames");
+  assert.ok(pkgPs1.includes('CreateSubKey("Environment")'), "P15: install.ps1 must use CreateSubKey(\"Environment\")");
+  assert.ok(pkgPs1.includes("ExpandEnvironmentVariables"), "P15: install.ps1 must expand variables when comparing PATH entries");
+  assert.ok(pkgPs1.includes('$EnvKey.SetValue("Path", $NewPath, $WriteKind)'), "P15: install.ps1 must write Path via RegistryKey.SetValue preserving ExpandString");
+  assert.ok(!/SetEnvironmentVariable\(\s*"Path"/i.test(pkgPs1), "P15: install.ps1 must not call SetEnvironmentVariable(\"Path\", ...)");
   assert.ok(pkgPs1.includes("-split ';'"), "P13: install.ps1 must split PATH on ';'");
   assert.ok(pkgPs1.includes("$LASTEXITCODE -ne 0"), "P13: install.ps1 must check native $LASTEXITCODE");
 

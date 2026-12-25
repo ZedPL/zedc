@@ -4,6 +4,15 @@
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+export const REQUIRED_PLAYGROUND_EXPORTS = Object.freeze({
+  memory: 'memory',
+  alloc: 'function',
+  dealloc: 'function',
+  eval_zed: 'function',
+  check_zed: 'function',
+  format_zed: 'function',
+});
+
 let cachedInstancePromise = null;
 
 async function fetchWasmBytes(wasmUrl) {
@@ -18,6 +27,35 @@ async function fetchWasmBytes(wasmUrl) {
   return resp.arrayBuffer();
 }
 
+export function validatePlaygroundWasmModule(mod) {
+  if (!(mod instanceof WebAssembly.Module)) {
+    throw new Error('Invalid zed_playground.wasm ABI exports: expected WebAssembly.Module');
+  }
+  const exportsMap = new Map(
+    WebAssembly.Module.exports(mod).map((e) => [e.name, e.kind]),
+  );
+  for (const [name, expectedKind] of Object.entries(REQUIRED_PLAYGROUND_EXPORTS)) {
+    const actualKind = exportsMap.get(name);
+    if (actualKind !== expectedKind) {
+      throw new Error(
+        `Invalid zed_playground.wasm ABI exports: "${name}" expected ${expectedKind}, got ${actualKind ?? 'missing'}`,
+      );
+    }
+  }
+  return exportsMap;
+}
+
+export function validatePlaygroundInstanceExports(exports) {
+  if (!exports || !(exports.memory instanceof WebAssembly.Memory)) {
+    throw new Error('Invalid zed_playground.wasm ABI exports: missing WebAssembly.Memory "memory"');
+  }
+  for (const [name, expectedKind] of Object.entries(REQUIRED_PLAYGROUND_EXPORTS)) {
+    if (expectedKind === 'function' && typeof exports[name] !== 'function') {
+      throw new Error(`Invalid zed_playground.wasm ABI exports: missing function "${name}"`);
+    }
+  }
+}
+
 export async function loadPlaygroundCompiler(customUrl) {
   if (!customUrl && cachedInstancePromise) {
     return cachedInstancePromise;
@@ -25,18 +63,11 @@ export async function loadPlaygroundCompiler(customUrl) {
   const url = customUrl || new URL('../wasm/zed_playground.wasm', import.meta.url);
   const promise = (async () => {
     const bytes = await fetchWasmBytes(url);
-    const { instance } = await WebAssembly.instantiate(bytes);
+    const mod = await WebAssembly.compile(bytes);
+    validatePlaygroundWasmModule(mod);
+    const instance = await WebAssembly.instantiate(mod);
     const exports = instance.exports;
-    if (
-      typeof exports.alloc !== 'function' ||
-      typeof exports.dealloc !== 'function' ||
-      typeof exports.eval_zed !== 'function' ||
-      typeof exports.check_zed !== 'function' ||
-      typeof exports.format_zed !== 'function' ||
-      !(exports.memory instanceof WebAssembly.Memory)
-    ) {
-      throw new Error('Invalid zed_playground.wasm ABI exports');
-    }
+    validatePlaygroundInstanceExports(exports);
 
     function invoke(fnName, source) {
       const fn = exports[fnName];
@@ -86,6 +117,47 @@ export async function loadPlaygroundCompiler(customUrl) {
     cachedInstancePromise = promise;
   }
   return promise;
+}
+
+/**
+ * Shared D1 artifact validator: verifies all 6 required ABI exports (`memory` +
+ * `alloc`, `dealloc`, `eval_zed`, `check_zed`, `format_zed`) with exact export
+ * kinds, instantiates the module, and runs a format + check + evaluate smoke
+ * round-trip before promoting any candidate `.wasm`.
+ */
+export async function validatePlaygroundWasmArtifact(customUrl) {
+  const compiler = await loadPlaygroundCompiler(customUrl);
+  const formatted = compiler.format('main()->int=1+2;');
+  if (
+    !formatted ||
+    formatted.ok !== true ||
+    typeof formatted.formatted !== 'string' ||
+    !formatted.formatted.includes('main() -> int = 1 + 2;')
+  ) {
+    throw new Error(`Playground WASM format_zed round-trip failed: ${JSON.stringify(formatted)}`);
+  }
+
+  const checked = compiler.check(formatted.formatted);
+  if (!checked || checked.ok !== true || !Array.isArray(checked.diagnostics) || checked.diagnostics.length !== 0) {
+    throw new Error(`Playground WASM check_zed round-trip failed: ${JSON.stringify(checked)}`);
+  }
+
+  const evaluated = compiler.evaluate(formatted.formatted);
+  if (!evaluated || evaluated.ok !== true || evaluated.value !== '3') {
+    throw new Error(`Playground WASM eval_zed round-trip failed: ${JSON.stringify(evaluated)}`);
+  }
+
+  const badChecked = compiler.check('x = 1 + "oops";');
+  if (!badChecked || badChecked.ok !== false || !Array.isArray(badChecked.diagnostics) || badChecked.diagnostics.length === 0) {
+    throw new Error(`Playground WASM check_zed negative check failed: ${JSON.stringify(badChecked)}`);
+  }
+
+  return {
+    ok: true,
+    exports: Object.keys(REQUIRED_PLAYGROUND_EXPORTS),
+    formatted: formatted.formatted,
+    value: evaluated.value,
+  };
 }
 
 /**
