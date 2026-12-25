@@ -1,0 +1,478 @@
+//! Rank #8 branchless `fabs` / `fmin` / `fmax` recognition on proven non-NaN finite `f64` for
+//! `stage1_driver.ir_opt_v11_sdf_chess_gpt_crush` (`PortCaps = []`).
+//!
+//! Recognizes diamond CFG patterns `if x < 0.0 then -x else x` and `if a < b then a else b` /
+//! `if a > b then a else b` (plus `lower_num_fast`'s `or(fcmp, fcmp(a, a, CC_P))` idiom) on proven non-NaN
+//! operands (finite constants, `i2f`, `sqrt` of non-negative, `max(x, 0.0)`, dominating ordered `fcmp`
+//! guards) and rewrites them to branchless Low-ZIR (`and` sign-bit mask / `IR[#select]`), skipping
+//! `@cryptosafe` functions and NaN-ambiguous operands verbatim.
+
+PortCaps = [];
+
+import bytes_util.{append_ints, fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_validate};
+import stage1_driver.ir_opt_mem_licm_helpers.{ir_compact};
+import stage1_driver.ir_opt_v10_hotspot_crush_helpers.{hc_blk_term, hc_build_preds, hc_const_i64};
+import x64_fp_lower.{fp_compute_use_counts};
+
+local F64_K = {
+    #abs_mask -> 9223372036854775807,
+    #neg_zero -> -9223372036854775808,
+    #mant_mask -> 4503599627370495,
+    #exp_max -> 2047,
+};
+
+local struct V11F64Site { kind: int, p: int, ec: int, bs: [int], ir: bool, fj: bool, vs: [int] }
+
+local no_site() -> V11F64Site = V11F64Site(
+    kind: 0,
+    p: -1,
+    ec: -1,
+    bs: [-1, -1, -1],
+    ir: false,
+    fj: false,
+    vs: [-1, -1, -1, -1],
+);
+
+local is_ord_cc(cc: int) -> bool = cc == CC[#e]
+    || cc == CC[#l]
+    || cc == CC[#le]
+    || cc == CC[#g]
+    || cc == CC[#ge]
+    || cc == CC[#b]
+    || cc == CC[#be]
+    || cc == CC[#a]
+    || cc == CC[#ae]
+    || cc == CC[#np];
+
+local struct IrAcc { ops: [int], tys: [int], a0: [int], a1: [int], a2: [int], imm: [int], sec: [int] }
+
+local struct F64State { o: IrAcc, o2n: [int], ca: [int], rpd: [int], rps: [int], pnew: [int] }
+
+local bits_cls(bits: int) -> (int, int, int) {
+    ab = bitAnd(bits, F64_K[#abs_mask]);
+    (exp, frac) = (shr(ab, 52), bitAnd(ab, F64_K[#mant_mask]));
+    nn = if exp == F64_K[#exp_max] && frac != 0 then 0 else 1;
+    fi = if exp < F64_K[#exp_max] then 1 else 0;
+    ng = if nn == 1 && (bits >= 0 || bits == F64_K[#neg_zero]) then 1 else 0;
+    (nn, fi, ng)
+}
+
+local is_f0(f: IrFunc, v: int) -> bool = v >= 0
+    && gi(f.ops, v, -1) == IR[#const_f64]
+    && (gi(f.imm, v, 1) == 0 || gi(f.imm, v, 1) == F64_K[#neg_zero]);
+
+local is_fneg(f: IrFunc, v: int, x: int) -> bool = v >= 0
+    && gi(f.ops, v, -1) == IR[#fsub]
+    && is_f0(f, gi(f.a0, v, -1))
+    && gi(f.a1, v, -1) == x;
+
+local eval_fbits_facts(f: IrFunc, u0: int, nn: [int], fi: [int], ng: [int]) -> (int, int, int) {
+    bo = gi(f.ops, u0, -1);
+    if bo == IR[#const_i64] { bits_cls(gi(f.imm, u0, 0)) } else if bo == IR[#f64_to_bits] {
+        sx = gi(f.a0, u0, -1);
+        (gi(nn, sx, 0), gi(fi, sx, 0), gi(ng, sx, 0))
+    } else if bo == IR[#and] {
+        (a0, a1) = (gi(f.a0, u0, -1), gi(f.a1, u0, -1));
+        (k0, c0) = hc_const_i64(f, a0);
+        (k1, c1) = hc_const_i64(f, a1);
+        bx = if k1 && c1 == F64_K[#abs_mask] then a0 else if k0 && c0 == F64_K[#abs_mask] then a1 else -1;
+        sx = if bx >= 0 && gi(f.ops, bx, -1) == IR[#f64_to_bits] then gi(f.a0, bx, -1) else -1;
+        if sx >= 0 && gi(nn, sx, 0) == 1 then (1, gi(fi, sx, 0), 1) else (0, 0, 0)
+    } else if bo == IR[#select] {
+        (s1, s2) = (gi(f.a1, u0, -1), gi(f.a2, u0, -1));
+        x1 = if s1 >= 0 && gi(f.ops, s1, -1) == IR[#f64_to_bits] then gi(f.a0, s1, -1) else -1;
+        x2 = if s2 >= 0 && gi(f.ops, s2, -1) == IR[#f64_to_bits] then gi(f.a0, s2, -1) else -1;
+        if x1 >= 0 && x2 >= 0 && gi(nn, x1, 0) == 1 && gi(nn, x2, 0) == 1 {
+            (cs, cc) = (gi(f.a0, u0, -1), gi(f.a2, gi(f.a0, u0, -1), -1));
+            (ca, cb) = (gi(f.a0, cs, -1), gi(f.a1, cs, -1));
+            gt = cc == CC[#g] || cc == CC[#ge] || cc == CC[#a] || cc == CC[#ae];
+            lt = cc == CC[#l] || cc == CC[#le] || cc == CC[#b] || cc == CC[#be];
+            m0 = gi(f.ops, cs, -1) == IR[#fcmp]
+                && (is_f0(f, x2) && ca == x1 && cb == x2 && gt
+                    || is_f0(f, x1) && ca == x2 && cb == x1 && lt
+                    || is_f0(f, x2) && ca == x2 && cb == x1 && lt);
+            ng_s = if m0 || gi(ng, x1, 0) == 1 && gi(ng, x2, 0) == 1 then 1 else 0;
+            (1, gi(fi, x1, 0) * gi(fi, x2, 0), ng_s)
+        } else { (0, 0, 0) }
+    } else { (0, 0, 0) }
+}
+
+local eval_f64_facts(f: IrFunc, i: int, nn: [int], fi: [int], ng: [int]) -> (int, int, int) {
+    (o, u0, u1) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1));
+    if o == IR[#const_f64] { bits_cls(gi(f.imm, i, 0)) } else if o == IR[#i2f] {
+        (k0, c0) = hc_const_i64(f, u0);
+        (1, 1, if k0 && c0 >= 0 then 1 else 0)
+    } else if o == IR[#fsqrt] && gi(nn, u0, 0) == 1 && gi(ng, u0, 0) == 1 { (1, gi(fi, u0, 0), 1) } else if o
+        == IR[#fsub]
+        && is_f0(f, u0) { (gi(nn, u1, 0), gi(fi, u1, 0), 0) } else if o == IR[#fadd] {
+        bf = gi(fi, u0, 0) == 1 && gi(fi, u1, 0) == 1;
+        bg = gi(nn, u0, 0) == 1 && gi(nn, u1, 0) == 1 && gi(ng, u0, 0) == 1 && gi(ng, u1, 0) == 1;
+        (if bf || bg then 1 else 0, 0, if bg then 1 else 0)
+    } else if o == IR[#fsub] && gi(fi, u0, 0) == 1 && gi(fi, u1, 0) == 1 { (1, 0, 0) } else if o
+        == IR[#fmul] {
+        if u0 == u1 && gi(nn, u0, 0) == 1 { (1, 0, 1) } else if gi(fi, u0, 0) == 1 && gi(fi, u1, 0) == 1 {
+            (1, 0, gi(ng, u0, 0) * gi(ng, u1, 0))
+        } else { (0, 0, 0) }
+    } else if o == IR[#fdiv] && gi(fi, u0, 0) == 1 && gi(f.ops, u1, -1) == IR[#const_f64] {
+        (cn, cf, cg) = bits_cls(gi(f.imm, u1, 0));
+        if cn == 1 && cf == 1 && !is_f0(f, u1) then (1, 0, gi(ng, u0, 0) * cg) else (0, 0, 0)
+    } else if o == IR[#f64_from_bits] { eval_fbits_facts(f, u0, nn, fi, ng) } else if o == IR[#block_param] {
+        pr = loop k {
+            initial .cnt = 0;
+            initial .rn = 1;
+            initial .rf = 1;
+            initial .rg = 1;
+            while k < f.phi_dsts.len;
+            if gi(f.phi_dsts, k, -1) == i {
+                sv = gi(f.phi_srcs, k, -1);
+                (cnt', rn', rf', rg') = (cnt + 1, rn * gi(nn, sv, 0), rf * gi(fi, sv, 0), rg * gi(ng, sv, 0));
+            };
+        };
+        if pr.cnt > 0 then (pr.rn, pr.rf, pr.rg) else (0, 0, 0)
+    } else { (0, 0, 0) }
+}
+
+local analyze_f64_nonnan(f: IrFunc) -> [int] {
+    n = f.ops.len;
+    loop pass {
+        initial .nn = fill_ints(n, 0);
+        initial .fi = fill_ints(n, 0);
+        initial .ng = fill_ints(n, 0);
+        initial .go = true;
+        while pass < 6 && go;
+        st = loop i {
+            initial .a = nn;
+            initial .b = fi;
+            initial .c = ng;
+            initial .ch = false;
+            while i < n;
+            if gi(f.types, i, -1) == TY[#f64] {
+                (n1, f1, g1) = eval_f64_facts(f, i, a, b, c);
+                if n1 > gi(a, i, 0) || f1 > gi(b, i, 0) || g1 > gi(c, i, 0) {
+                    (a', b', c', ch') = (
+                        si(a, i, max(gi(a, i, 0), n1)),
+                        si(b, i, max(gi(b, i, 0), f1)),
+                        si(c, i, max(gi(c, i, 0), g1)),
+                        true,
+                    );
+                };
+            };
+        };
+        (nn', fi', ng', go') = (st.a, st.b, st.c, st.ch);
+    }.nn
+}
+
+local is_nn_at(f: IrFunc, dom: DomTree, preds: [int], nn: [int], blk: int, v: int) -> bool = if gi(nn, v, 0)
+    == 1 { true } else {
+    loop b {
+        initial .ok = false;
+        while b < f.num_blocks && !ok;
+        ti = hc_blk_term(f, b);
+        if ti >= 0 && gi(f.ops, ti, -1) == IR[#br_if] {
+            (cv, tb) = (gi(f.a0, ti, -1), gi(f.a1, ti, -1));
+            if cv >= 0
+                && gi(f.ops, cv, -1) == IR[#fcmp]
+                && gi(preds, tb, 0) == 1
+                && ir_dom_dominates(dom, tb, blk) {
+                ok' = is_ord_cc(gi(f.a2, cv, -1)) && (gi(f.a0, cv, -1) == v || gi(f.a1, cv, -1) == v);
+            };
+        };
+    }.ok
+};
+
+local peel_nan_or(f: IrFunc, cv: int) -> int = if gi(f.ops, cv, -1) == IR[#or] {
+    (u0, u1) = (gi(f.a0, cv, -1), gi(f.a1, cv, -1));
+    p1 = u1 >= 0
+        && gi(f.ops, u1, -1) == IR[#fcmp]
+        && gi(f.a2, u1, -1) == CC[#p]
+        && gi(f.a0, u1, -1) == gi(f.a1, u1, -1);
+    p0 = u0 >= 0
+        && gi(f.ops, u0, -1) == IR[#fcmp]
+        && gi(f.a2, u0, -1) == CC[#p]
+        && gi(f.a0, u0, -1) == gi(f.a1, u0, -1);
+    if p1 && u0 >= 0 && gi(f.ops, u0, -1) == IR[#fcmp] { u0 } else if p0
+        && u1 >= 0
+        && gi(f.ops, u1, -1) == IR[#fcmp] { u1 } else { cv }
+} else { cv };
+
+local arm_neg_ok(f: IrFunc, blk: int, val: int, x: int) -> bool {
+    (st, ln) = (gi(f.block_start, blk, 0), gi(f.block_len, blk, 0));
+    ln == 1
+        || ln == 2 && is_fneg(f, st, x) && val == st
+        || ln == 3 && is_f0(f, st) && is_fneg(f, st + 1, x) && val == st + 1
+}
+
+local match_diamond_arms(f: IrFunc, tb: int, eb: int) -> (bool, int, int, int, int) {
+    (tti, eti) = (hc_blk_term(f, tb), hc_blk_term(f, eb));
+    (top_t, top_e) = (gi(f.ops, tti, -1), gi(f.ops, eti, -1));
+    if top_t == IR[#ret] && top_e == IR[#ret] {
+        (true, -1, -1, gi(f.a0, tti, -1), gi(f.a0, eti, -1))
+    } else if top_t == IR[#jmp]
+        && top_e == IR[#jmp]
+        && gi(f.a0, tti, -1) == gi(f.a0, eti, -1)
+        && gi(f.a2, tti, 0) == 1
+        && gi(f.a2, eti, 0) == 1 {
+        (pt, pe) = (gi(f.a1, tti, 0), gi(f.a1, eti, 0));
+        d0 = gi(f.phi_dsts, pt, -1);
+        if d0 == gi(f.phi_dsts, pe, -1) {
+            (false, gi(f.a0, tti, -1), d0, gi(f.phi_srcs, pt, -1), gi(f.phi_srcs, pe, -1))
+        } else { (false, -1, -1, -1, -1) }
+    } else { (false, -1, -1, -1, -1) }
+}
+
+local find_f64_diamond(f: IrFunc, dom: DomTree, preds: [int], nn: [int], p: int) -> V11F64Site {
+    ti = hc_blk_term(f, p);
+    if ti < 0 || gi(f.ops, ti, -1) != IR[#br_if] || gi(f.secret, ti, 0) != 0 {
+        return no_site();
+    };
+    (cond, tb, eb) = (gi(f.a0, ti, -1), gi(f.a1, ti, -1), gi(f.a2, ti, -1));
+    if tb <= p || eb <= p || tb == eb || gi(preds, tb, 0) != 1 || gi(preds, eb, 0) != 1 {
+        return no_site();
+    };
+    (is_ret, join, bp, tv, ev) = match_diamond_arms(f, tb, eb);
+    ec = peel_nan_or(f, cond);
+    if tv < 0
+        || ev < 0
+        || gi(f.types, tv, -1) != TY[#f64]
+        || gi(f.types, ev, -1) != TY[#f64]
+        || ec < 0
+        || gi(f.ops, ec, -1) != IR[#fcmp]
+        || gi(f.secret, ec, 0) != 0 {
+        return no_site();
+    };
+    (a, b, cc) = (gi(f.a0, ec, -1), gi(f.a1, ec, -1), gi(f.a2, ec, -1));
+    is_lt = cc == CC[#l] || cc == CC[#le] || cc == CC[#b] || cc == CC[#be];
+    is_gt = cc == CC[#g] || cc == CC[#ge] || cc == CC[#a] || cc == CC[#ae];
+    if !is_lt && !is_gt || gi(f.secret, a, 0) != 0 || gi(f.secret, b, 0) != 0 {
+        return no_site();
+    };
+    fj = !is_ret
+        && join > p
+        && gi(preds, join, 0) == 2
+        && gi(f.ops, gi(f.block_start, join, 0), -1) == IR[#block_param]
+        && (gi(f.block_len, join, 0) < 2
+            || gi(f.ops, gi(f.block_start, join, 0) + 1, -1) != IR[#block_param]);
+    (xa, neg_t) = if is_f0(f, b) && is_lt { (a, true) } else if is_f0(f, a) && is_gt {
+        (b, true)
+    } else if is_f0(f, b) && is_gt { (a, false) } else if is_f0(f, a) && is_lt { (b, false) } else {
+        (-1, false)
+    };
+    abs_ok = xa >= 0
+        && ec == cond
+        && is_nn_at(f, dom, preds, nn, p, xa)
+        && (if neg_t then is_fneg(f, tv, xa)
+            && ev == xa
+            && arm_neg_ok(f, tb, tv, xa)
+            && gi(f.block_len, eb, 0) == 1 else is_fneg(f, ev, xa)
+            && tv == xa
+            && gi(f.block_len, tb, 0) == 1
+            && arm_neg_ok(f, eb, ev, xa));
+    if abs_ok {
+        V11F64Site(kind: 1, p:, ec:, bs: [tb, eb, join], ir: is_ret, fj:, vs: [bp, xa, tv, ev])
+    } else if is_nn_at(f, dom, preds, nn, p, a)
+        && is_nn_at(f, dom, preds, nn, p, b)
+        && gi(f.block_len, tb, 0) == 1
+        && gi(f.block_len, eb, 0) == 1
+        && (tv == a && ev == b || tv == b && ev == a) {
+        V11F64Site(kind: 2, p:, ec:, bs: [tb, eb, join], ir: is_ret, fj:, vs: [bp, -1, tv, ev])
+    } else { no_site() }
+}
+
+local push_a(a: IrAcc, o: int, ty: int, u0: int, u1: int, u2: int, im: int, sc: int) -> (IrAcc, int) = (
+    IrAcc(
+        ops: a.ops.push(o),
+        tys: a.tys.push(ty),
+        a0: a.a0.push(u0),
+        a1: a.a1.push(u1),
+        a2: a.a2.push(u2),
+        imm: a.imm.push(im),
+        sec: a.sec.push(sc),
+    ),
+    a.ops.len,
+);
+
+local copy_range(f: IrFunc, bm: [int], st0: F64State, lo: int, hi: int) -> F64State = loop {
+    initial k = lo;
+    initial .st = st0;
+    while k < hi;
+    (o, u0, u1, u2) = (gi(f.ops, k, 0), gi(f.a0, k, 0), gi(f.a1, k, 0), gi(f.a2, k, 0));
+    r0 = if o == IR[#jmp] then gi(bm, u0, u0) else if ir_uses_a0(o) then gi(st.o2n, u0, u0) else u0;
+    (r1, ca1, rpd1, rps1, pn1) = if o == IR[#br_if] {
+        (gi(bm, u1, u1), st.ca, st.rpd, st.rps, st.pnew)
+    } else if ir_uses_call_args(o) {
+        (st.ca.len, append_ints(st.ca, f.call_args.slice(u1, u1 + u2)), st.rpd, st.rps, st.pnew)
+    } else if o == IR[#jmp] {
+        (
+            st.rpd.len,
+            st.ca,
+            append_ints(st.rpd, f.phi_dsts.slice(u1, u1 + u2)),
+            append_ints(st.rps, f.phi_srcs.slice(u1, u1 + u2)),
+            append_ints(st.pnew, fill_ints(u2, 0)),
+        )
+    } else if ir_uses_a1(o) { (gi(st.o2n, u1, u1), st.ca, st.rpd, st.rps, st.pnew) } else {
+        (u1, st.ca, st.rpd, st.rps, st.pnew)
+    };
+    r2 = if o == IR[#br_if] then gi(bm, u2, u2) else if ir_uses_a2(o) then gi(st.o2n, u2, u2) else u2;
+    (o1, nid) = push_a(st.o, o, gi(f.types, k, 0), r0, r1, r2, gi(f.imm, k, 0), gi(f.secret, k, 0));
+    st' = F64State(o: o1, o2n: si(st.o2n, k, nid), ca: ca1, rpd: rpd1, rps: rps1, pnew: pn1);
+    k' = k + 1;
+}.st;
+
+local emit_f64_parent(f: IrFunc, bm: [int], site: V11F64Site, st0: F64State) -> F64State {
+    (pst, pln) = (gi(f.block_start, site.p, 0), gi(f.block_len, site.p, 0));
+    (bp, sx, tv, ev, join) = (site.vs[0], site.vs[1], site.vs[2], site.vs[3], site.bs[2]);
+    st1 = copy_range(f, bm, st0, pst, pst + pln - 1);
+    (o_res, rv) = if site.kind == 1 {
+        (o1, bx) = push_a(st1.o, IR[#f64_to_bits], TY[#i64], gi(st1.o2n, sx, sx), 0, 0, 0, 0);
+        (o2, mk) = push_a(o1, IR[#const_i64], TY[#i64], 0, 0, 0, F64_K[#abs_mask], 0);
+        (o3, ab) = push_a(o2, IR[#and], TY[#i64], bx, mk, 0, 0, 0);
+        push_a(o3, IR[#f64_from_bits], TY[#f64], ab, 0, 0, 0, 0)
+    } else {
+        (cn, tn, en) = (gi(st1.o2n, site.ec, 0), gi(st1.o2n, tv, 0), gi(st1.o2n, ev, 0));
+        (o1, bt) = push_a(st1.o, IR[#f64_to_bits], TY[#i64], tn, 0, 0, 0, 0);
+        (o2, be) = push_a(o1, IR[#f64_to_bits], TY[#i64], en, 0, 0, 0, 0);
+        (o3, sb) = push_a(o2, IR[#select], TY[#i64], cn, bt, be, 0, 0);
+        push_a(o3, IR[#f64_from_bits], TY[#f64], sb, 0, 0, 0, 0)
+    };
+    if site.ir { st1 with { o = push_a(o_res, IR[#ret], TY[#i64], rv, 0, 0, 0, 0)[0] } } else if site.fj {
+        (jst, jln) = (gi(f.block_start, join, 0), gi(f.block_len, join, 0));
+        copy_range(f, bm, st1 with { o = o_res, o2n = si(st1.o2n, bp, rv) }, jst + 1, jst + jln)
+    } else {
+        st1 with {
+            o = push_a(o_res, IR[#jmp], TY[#i64], gi(bm, join, 0), st1.rpd.len, 1, 0, 0)[0],
+            rpd = st1.rpd.push(bp),
+            rps = st1.rps.push(rv),
+            pnew = st1.pnew.push(1),
+        }
+    }
+}
+
+local rewrite_f64_diamond(f: IrFunc, site: V11F64Site) -> (IrFunc, bool) {
+    nb = f.num_blocks;
+    (tb, eb, join) = (site.bs[0], site.bs[1], site.bs[2]);
+    bm = loop b {
+        initial .m = fill_ints(nb, -1);
+        initial .cur = 0;
+        while b < nb;
+        if !(b == tb || b == eb || site.fj && b == join) {
+            (m', cur') = (si(m, b, cur), cur + 1);
+        };
+    }.m;
+    st0 = F64State(
+        o: IrAcc(ops: [], tys: [], a0: [], a1: [], a2: [], imm: [], sec: []),
+        o2n: fill_ints(f.ops.len, -1),
+        ca: [],
+        rpd: [],
+        rps: [],
+        pnew: [],
+    );
+    fin = loop b {
+        initial .st = st0;
+        initial .nbl: [int] = [];
+        while b < nb;
+        if gi(bm, b, -1) >= 0 {
+            s0 = st.o.ops.len;
+            ns = if b == site.p { emit_f64_parent(f, bm, site, st) } else {
+                copy_range(
+                    f,
+                    bm,
+                    st,
+                    gi(f.block_start, b, 0),
+                    gi(f.block_start, b, 0) + gi(f.block_len, b, 0),
+                )
+            };
+            (st', nbl') = (ns, nbl.push(ns.o.ops.len - s0));
+        };
+    };
+    bst = loop b {
+        initial .out: [int] = [];
+        initial .c = 0;
+        while b < fin.nbl.len;
+        (out', c') = (out.push(c), c + gi(fin.nbl, b, 0));
+    }.out;
+    o = fin.st.o;
+    cand = IrFunc(
+        cryptosafe: f.cryptosafe,
+        host_features: f.host_features,
+        num_blocks: fin.nbl.len,
+        block_start: bst,
+        block_len: fin.nbl,
+        ops: o.ops,
+        types: o.tys,
+        a0: o.a0,
+        a1: o.a1,
+        a2: o.a2,
+        imm: o.imm,
+        secret: o.sec,
+        call_args: for v in fin.st.ca { gi(fin.st.o2n, v, -1) },
+        phi_dsts: for v in fin.st.rpd { gi(fin.st.o2n, v, -1) },
+        phi_srcs: for k in 0..<fin.st.rps.len {
+            rv = gi(fin.st.rps, k, -1);
+            if gi(fin.st.pnew, k, 0) != 0 then rv else gi(fin.st.o2n, rv, -1)
+        },
+    );
+    if ir_validate(cand) is [int] then (cand, true) else (f, false)
+}
+
+local dce_f64_dead(f0: IrFunc) -> IrFunc = loop rd {
+    initial .cur = f0;
+    initial .go = true;
+    while rd < 4 && go;
+    (u, n) = (fp_compute_use_counts(cur), cur.ops.len);
+    st = loop i {
+        initial .d = fill_ints(n, 0);
+        initial .any = false;
+        while i < n;
+        o = gi(cur.ops, i, -1);
+        pure_d = o == IR[#fcmp]
+            || o == IR[#or] && gi(cur.imm, i, 0) == 0
+            || o == IR[#fsub]
+            || o == IR[#const_f64];
+        if pure_d && gi(u, i, 1) == 0 && gi(cur.secret, i, 0) == 0 {
+            (d', any') = (si(d, i, 1), true);
+        };
+    };
+    if !st.any {
+        go' = false;
+    } else {
+        cand = ir_compact(cur, st.d, fill_ints(n, -1));
+        (cur', go') = if ir_validate(cand) is [int] then (cand, true) else (cur, false);
+    };
+}.cur;
+
+/// Rank #8 implementation: folds proven non-NaN `fabs`/`fmin`/`fmax` diamonds into branchless Low-ZIR.
+v11_branchless_f64_abs_minmax_impl(irf: IrFunc) -> (IrFunc, int) {
+    if irf.cryptosafe || irf.ops.len == 0 || irf.num_blocks < 2 {
+        return (irf, 0);
+    };
+    res = loop step {
+        initial .cur = irf;
+        initial .cnt = 0;
+        initial .go = true;
+        while step < 32 && go && cur.num_blocks >= 2;
+        (cur', cnt', go') = match ir_build_dom_tree(cur) {
+            #invalidIr -> (cur, cnt, false),
+            dom -> {
+                (preds, _) = hc_build_preds(cur);
+                nn = analyze_f64_nonnan(cur);
+                hit = loop p {
+                    initial .s = find_f64_diamond(cur, dom, preds, nn, 0);
+                    while p + 1 < cur.num_blocks && s.kind == 0;
+                    s' = find_f64_diamond(cur, dom, preds, nn, p + 1);
+                }.s;
+                if hit.kind == 0 { (cur, cnt, false) } else {
+                    (nxt, ok) = rewrite_f64_diamond(cur, hit);
+                    if ok then (nxt, cnt + 1, true) else (cur, cnt, false)
+                }
+            },
+        };
+    };
+    if res.cnt == 0 { (irf, 0) } else {
+        fin = dce_f64_dead(res.cur);
+        if ir_validate(fin) is [int] then (fin, res.cnt) else (res.cur, res.cnt)
+    }
+}
