@@ -31,9 +31,9 @@ fetch_file() {
 
 ZED_TMPDIR=""
 STAGE_DIR=""
-cleanup() {
-  [ -n "$STAGE_DIR" ] && rm -rf "$STAGE_DIR"
-  [ -n "$ZED_TMPDIR" ] && rm -rf "$ZED_TMPDIR"
+cleanup_on_exit() {
+  [ -n "$STAGE_DIR" ] && rm -rf "$STAGE_DIR" || true
+  [ -n "$ZED_TMPDIR" ] && rm -rf "$ZED_TMPDIR" || true
 }
 
 main() {
@@ -62,11 +62,13 @@ main() {
 
   TARGET="${ARCH_TAG}-${OS_TAG}"
 
-  ZED_TMPDIR="$(mktemp -d)"
+  ZED_TMPDIR=""
   STAGE_DIR=""
+  trap 'exit 129' HUP
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  trap cleanup EXIT
+  trap cleanup_on_exit EXIT
+  ZED_TMPDIR="$(mktemp -d)"
 
   if [ "$VERSION" = "latest" ]; then
     API_URL="${ZED_RELEASES_API_URL:-https://api.github.com/repos/${REPO}/releases/latest}"
