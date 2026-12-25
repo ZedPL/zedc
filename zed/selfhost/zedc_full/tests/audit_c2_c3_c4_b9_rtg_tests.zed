@@ -1,0 +1,271 @@
+//! RED-THEN-GREEN audit tests for C2/B9 (`native_build`), C3 (`cli_tools_trust`, `trust_closure`,
+//! `trust_and_cache_dispatch`), and C4 (atomic persisted cache GC) (`PortCaps = []`).
+
+PortCaps = [];
+
+import driver.global_cache.lru_index.{CacheEntry, lru_index_new, lru_insert, lru_serialize_index};
+import verify.proof_audit.trust_closure.{TrustGraph, audit_symbol_no_cache, make_verified_node};
+import zedc.cli_tools_wire.subcmd_types.{CachePayload, ProofAuditPayload, ToolFlags};
+import zedc.cli_tools_wire.trust_and_cache_dispatch.{dispatch_cache_gc_stateful, dispatch_proof_audit};
+import zedc.core.text.{str_contains};
+import zedc_full.cli_parse.{BuildCliOpts};
+import zedc_full.cli_tools_trust.{run_cache_cli, run_proof_cli};
+import zedc_full.native_build.{build_workspace_artifact, compile_native_x64_workspace};
+import zedc_full.target_emit.{str_to_byte_ints};
+import zedc_full.workspace_loader.{
+    fs_bridge_from_map,
+    fs_bridge_with_writer,
+    full_package_config_default,
+    load_full_workspace,
+};
+
+/// Returns `true` iff byte arrays [a] and [b] are bit-for-bit identical.
+local bytes_eq(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        ok' = a[i] == b[i];
+    }.ok;
+
+/// Builds default `BuildCliOpts` for Linux x86-64 native builds in tests.
+local x64_opts(in_path: Utf8String) -> BuildCliOpts = BuildCliOpts(
+    in_path:,
+    out_path: "out.elf",
+    target: #x64LinuxElf,
+    opt_level: #meOff,
+    strip: true,
+    json: true,
+);
+
+/// C2: Verified x86-64 executable build binds the ACTUAL verified `.o` bytes and immutable source snapshot
+/// digest into its telemetry report, and changes deterministically when source changes.
+test_c2_verified_obj_binding_and_snapshot_digest() -> bool {
+    files1 = Map()
+        .set("/c2/zed.manifest", "version = \"0.1.0\";\n")
+        .set("/c2/main.zed", "main() -> int = 19 + 23;\n");
+    files2 = Map()
+        .set("/c2/zed.manifest", "version = \"0.1.0\";\n")
+        .set("/c2/main.zed", "main() -> int = 20 + 23;\n");
+    r1 = load_full_workspace("/c2/main.zed", fs_bridge_from_map(files1), full_package_config_default());
+    r2 = load_full_workspace("/c2/main.zed", fs_bridge_from_map(files2), full_package_config_default());
+    match (r1, r2) {
+        (#ok(ws1), #ok(ws2)) -> {
+            opts = x64_opts("/c2/main.zed");
+            obj1 = compile_native_x64_workspace(ws1, opts, #objectBytes);
+            exe1 = compile_native_x64_workspace(ws1, opts, #linkedExecutable);
+            exe2 = compile_native_x64_workspace(ws2, opts, #linkedExecutable);
+            match (obj1, exe1, exe2) {
+                (#ok(o1), #ok(e1), #ok(e2)) -> {
+                    want_obj_tag = "\"verified_obj_blake3\":\"" ++ o1.blake3_hex ++ "\"";
+                    str_contains(e1.telemetry_json, want_obj_tag)
+                        && str_contains(e1.telemetry_json, "\"source_snapshot_blake3\":\"")
+                        && str_contains(o1.telemetry_json, want_obj_tag)
+                        && e1.blake3_hex != e2.blake3_hex
+                        && e1.telemetry_json != e2.telemetry_json
+                },
+                _ -> false,
+            }
+        },
+        _ -> false,
+    }
+}
+
+/// B9: Lowering/elaboration failures MUST fail closed on both Linux x86-64 and cross targets, NEVER
+/// synthesizing a constant-returning `main`.
+test_b9_no_const_main_synthesis_on_elab_or_lower_err() -> bool {
+    files = Map()
+        .set("/b9/zed.manifest", "version = \"0.1.0\";\n")
+        .set("/b9/arith.zed", "add2(x: int) -> int = x + 2;\n")
+        .set(
+            "/b9/loop_app.zed",
+            "import arith.{add2};\n"
+                ++ "struct Acc { s: int }\n"
+                ++ "main() -> int {\n"
+                ++ "    tot = loop i { initial .s = 0; while i < 4; s' = s + add2(i); }.s;\n"
+                ++ "    Acc(s: tot).s\n"
+                ++ "}\n",
+        )
+        .set("/b9/str_main.zed", "greet() -> Utf8String = \"zed\";\nmain() -> Utf8String = greet();\n");
+    fs = fs_bridge_from_map(files);
+    w_loop = load_full_workspace("/b9/loop_app.zed", fs, full_package_config_default());
+    w_str = load_full_workspace("/b9/str_main.zed", fs, full_package_config_default());
+    match (w_loop, w_str) {
+        (#ok(wsl), #ok(wss)) -> {
+            x64_loop = build_workspace_artifact(wsl, x64_opts("/b9/loop_app.zed"), #linkedExecutable);
+            wasm_loop = build_workspace_artifact(
+                wsl,
+                x64_opts("/b9/loop_app.zed") with { target = #wasm32Standalone },
+                #wasmBinary,
+            );
+            x64_str = build_workspace_artifact(wss, x64_opts("/b9/str_main.zed"), #linkedExecutable);
+            x64_loop is #err(_) && wasm_loop is #err(_) && x64_str is #err(_)
+        },
+        _ -> false,
+    }
+}
+
+/// C3 (fail-closed): Proof audit rejects unreadable/missing workspaces, missing symbols, duplicate nodes, and
+/// ambiguous unqualified symbols while accepting explicit qualified symbols.
+test_c3_proof_audit_rejects_unreadable_missing_ambiguous() -> bool {
+    files = Map()
+        .set("zed.manifest", "version = \"0.1.0\";\n")
+        .set("a.zed", "helper() -> int = 1;\n")
+        .set("b.zed", "helper() -> int = 2;\n")
+        .set("main.zed", "import a;\nimport b;\nmain() -> int = a.helper() + b.helper();\n")
+        .set("bad.zed", "broken( -> ;\n");
+    fs = fs_bridge_from_map(files);
+    fs_empty = fs_bridge_from_map(Map());
+    r_empty = run_proof_cli(["zedc_full", "proof", "--audit", "orphan", "--no-cache"], fs_empty);
+    r_bad = run_proof_cli(["zedc_full", "proof", "--audit", "x", "--file", "bad.zed"], fs);
+    r_miss = run_proof_cli(["zedc_full", "proof", "--audit", "no_such", "--file", "main.zed"], fs);
+    r_ambig = run_proof_cli(["zedc_full", "proof", "--audit", "helper", "--file", "main.zed"], fs);
+    r_qual = run_proof_cli(["zedc_full", "proof", "--audit", "a::helper", "--file", "main.zed"], fs);
+    // Direct TrustGraph duplicate-node & ambiguous-unqualified checks.
+    na = make_verified_node("a::dup_fn", #propTrue, [], [], [], [], [], false);
+    nb = make_verified_node("b::dup_fn", #propTrue, [], [], [], [], [], false);
+    g_ambig = TrustGraph(nodes: [na, nb], manifest_grants: []);
+    g_dup = TrustGraph(nodes: [na, na], manifest_grants: []);
+    d_ambig = dispatch_proof_audit(ToolFlags(target: "dup_fn"), ProofAuditPayload(graph: g_ambig));
+    d_qual = dispatch_proof_audit(ToolFlags(target: "a::dup_fn"), ProofAuditPayload(graph: g_ambig));
+    dup_err = audit_symbol_no_cache(g_dup, "a::dup_fn");
+    r_empty.exit_code == 1
+        && r_bad.exit_code == 1
+        && r_miss.exit_code == 1
+        && r_ambig.exit_code == 1
+        && r_qual.exit_code == 0
+        && d_ambig.exit_code == 1
+        && d_qual.exit_code == 0
+        && dup_err is #err(_)
+}
+
+/// C3 (real evidence): Proof audit consumes qualified call edges (`lf.fn()`), real `PreSpecProp` contracts,
+/// `@assume` axioms, `zed.manifest` capability grants, and `@waive` obligations.
+test_c3_proof_audit_qualified_edges_and_real_evidence() -> bool {
+    files = Map()
+        .set("zed.manifest", "version = \"0.1.0\";\ngrants = [\"port(Files)\"];\n")
+        .set(
+            "leaf.zed",
+            "@assume(\"ax_pos\", x <= 100)\n"
+                ++ "assumed_fn(x: int) -> int = x + 1;\n"
+                ++ "@cap(\"port(Files)\", \"read_cfg\")\n"
+                ++ "read_cfg() -> int = 1;\n"
+                ++ "@cap(\"port(Net)\", \"ungranted\")\n"
+                ++ "bad_net() -> int = 2;\n"
+                ++ "@waive(\"W-01\", \"legacy_unchecked\")\n"
+                ++ "waived_fn() -> int = 3;\n",
+        )
+        .set(
+            "main.zed",
+            "import leaf as lf;\n"
+                ++ "@ensure(x == x)\n"
+                ++ "pure_entry(x: int) -> int = x;\n"
+                ++ "use_assume() -> int = lf.assumed_fn(1);\n"
+                ++ "use_cap() -> int = lf.read_cfg();\n"
+                ++ "use_bad_cap() -> int = lf.bad_net();\n"
+                ++ "use_waiver() -> int = lf.waived_fn();\n"
+                ++ "main() -> int = pure_entry(1);\n",
+        );
+    fs = fs_bridge_from_map(files);
+    r_pure = run_proof_cli(["zedc_full", "proof", "--audit", "pure_entry", "--json", "main.zed"], fs);
+    r_ax = run_proof_cli(["zedc_full", "proof", "--audit", "use_assume", "--json", "main.zed"], fs);
+    r_ax_s = run_proof_cli(["zedc_full", "proof", "--audit", "use_assume", "--strict", "main.zed"], fs);
+    r_cap = run_proof_cli(["zedc_full", "proof", "--audit", "use_cap", "--json", "main.zed"], fs);
+    r_bad = run_proof_cli(["zedc_full", "proof", "--audit", "use_bad_cap", "--json", "main.zed"], fs);
+    r_waiv = run_proof_cli(["zedc_full", "proof", "--audit", "use_waiver", "--json", "main.zed"], fs);
+    r_pure.exit_code == 0
+        && str_contains(r_pure.stdout, "(x == x)")
+        && r_ax.exit_code == 0
+        && str_contains(r_ax.stdout, "assumed_axiom")
+        && str_contains(r_ax.stdout, "ax_pos")
+        && str_contains(r_ax.stdout, "leaf::assumed_fn")
+        && r_ax_s.exit_code == 1
+        && r_cap.exit_code == 0
+        && str_contains(r_cap.stdout, "capability_granted")
+        && str_contains(r_cap.stdout, "port(Files)")
+        && r_bad.exit_code == 1
+        && r_waiv.exit_code == 1
+        && str_contains(r_waiv.stdout, "unverified_waiver")
+}
+
+/// C4: `cache gc` computes evicted artifact paths and atomically persists the staged/committed index and
+/// artifact evictions via `FsBridge.write_bin`, failing closed on write errors or corrupt index.
+test_c4_cache_gc_atomic_persistence_and_evictions() -> bool {
+    e1 = CacheEntry(
+        key: "k1",
+        artifact_rel_path: "a1.zedi",
+        size_bytes: 50,
+        last_used_tick: 1,
+        export_sig_hash: "s1",
+        compiler_version: "0.9",
+    );
+    e2 = e1 with { key = "k2", artifact_rel_path = "a2.zedi", last_used_tick = 2 };
+    e3 = e1 with { key = "k3", artifact_rel_path = "a3.zedi", last_used_tick = 3 };
+    (i1, _) = lru_insert(lru_index_new(200), e1);
+    (i2, _) = lru_insert(i1, e2);
+    (i3, _) = lru_insert(i2, e3);
+    idx_txt = lru_serialize_index(i3);
+    (exp_idx, gc_rep) = dispatch_cache_gc_stateful(
+        ToolFlags(max_bytes: 60),
+        CachePayload(index: i3, artifacts: Map()),
+    );
+    exp_bytes = str_to_byte_ints(lru_serialize_index(exp_idx));
+    base_files = Map()
+        .set(".zed-cache/index.txt", idx_txt)
+        .set(".zed-cache/a1.zedi", "payload1")
+        .set(".zed-cache/a2.zedi", "payload2")
+        .set(".zed-cache/a3.zedi", "payload3");
+    // Validating writer ensures exact staged+committed index bytes and empty eviction writes for a1/a2.
+    fs_ok = fs_bridge_with_writer(
+        base_files,
+        (p, bs) -> if p == ".zed-cache/index.txt.tmp" || p == ".zed-cache/index.txt" {
+            if bytes_eq(bs, exp_bytes) then #ok else #err("unexpected index bytes")
+        } else if p == ".zed-cache/a1.zedi" || p == ".zed-cache/a2.zedi" {
+            if bs.len == 0 then #ok else #err("evicted artifact not cleared")
+        } else { #err("unexpected write path: " ++ p) },
+    );
+    fs_fail_stage = fs_bridge_with_writer(
+        base_files,
+        (p, _bs) -> if p == ".zed-cache/index.txt.tmp" then #err("disk full") else #ok,
+    );
+    fs_fail_commit = fs_bridge_with_writer(
+        base_files,
+        (p, _bs) -> if p == ".zed-cache/index.txt" then #err("commit failed") else #ok,
+    );
+    fs_fail_evict = fs_bridge_with_writer(
+        base_files,
+        (p, _bs) -> if p == ".zed-cache/a1.zedi" then #err("evict failed") else #ok,
+    );
+    fs_corrupt = fs_bridge_from_map(Map().set(".zed-cache/index.txt", "CORRUPT_HEADER\n"));
+    r_ok = run_cache_cli(["zedc_full", "cache", "gc", "--max-bytes", "60", "--json"], fs_ok);
+    r_stg = run_cache_cli(["zedc_full", "cache", "gc", "--max-bytes", "60"], fs_fail_stage);
+    r_cmt = run_cache_cli(["zedc_full", "cache", "gc", "--max-bytes", "60"], fs_fail_commit);
+    r_evt = run_cache_cli(["zedc_full", "cache", "gc", "--max-bytes", "60"], fs_fail_evict);
+    r_cor = run_cache_cli(["zedc_full", "cache", "gc", "--max-bytes", "60"], fs_corrupt);
+    gc_rep.exit_code == 0
+        && str_contains(gc_rep.json_payload, "\"evicted_paths\":[\"a1.zedi\",\"a2.zedi\"]")
+        && r_ok.exit_code == 0
+        && str_contains(r_ok.stdout, "\"evicted_count\":2")
+        && r_stg.exit_code == 1
+        && r_cmt.exit_code == 1
+        && r_evt.exit_code == 1
+        && r_cor.exit_code == 1
+}
+
+main() -> int {
+    if !test_c2_verified_obj_binding_and_snapshot_digest() {
+        return 1;
+    };
+    if !test_b9_no_const_main_synthesis_on_elab_or_lower_err() {
+        return 2;
+    };
+    if !test_c3_proof_audit_rejects_unreadable_missing_ambiguous() {
+        return 3;
+    };
+    if !test_c3_proof_audit_qualified_edges_and_real_evidence() {
+        return 4;
+    };
+    if !test_c4_cache_gc_atomic_persistence_and_evictions() {
+        return 5;
+    };
+    0
+}
