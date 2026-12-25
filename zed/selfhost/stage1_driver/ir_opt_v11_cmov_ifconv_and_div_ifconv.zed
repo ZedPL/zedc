@@ -1,0 +1,460 @@
+//! Pure-arithmetic diamond & triangle CFG if-conversion to branchless `IR[#select]` with pre-branch
+//! duplicate-arithmetic CSE hoisting (`PortCaps = []`, `ir_validate` gated).
+//!
+//! Targets the empirical `36.12x` branch-miss explosion in `dilithium_ntt` (`add_q`, `sub_q`, `mont_mul`)
+//! plus general `min`/`max`/`clamp`/`abs`/piece-value diamonds & triangles (`1..2` join `block_param`s, `ret`
+//! diamonds/triangles, and `0`-phi direct triangles). Skips `@cryptosafe` functions verbatim and strictly
+//! rejects memory, call, `div`/`mod`, trap, `#secret`, or checked-overflow (`imm != 0`) arms.
+
+PortCaps = [];
+
+import bytes_util.{append_ints, fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_validate.{ir_validate};
+import stage1_driver.ir_opt_v11_cmov_ifconv_and_div_helpers.{
+    V11IfConvStats,
+    V11IrBuf,
+    V11_CD_K,
+    v11_bp_counts,
+    v11_buf_build_fn,
+    v11_buf_emit_select,
+    v11_buf_empty,
+    v11_buf_push,
+    v11_find_cse_in_range,
+    v11_ifconv_stats_add,
+    v11_ifconv_stats_zero,
+    v11_is_pure_ifconv_op,
+    v11_pred_counts,
+};
+
+/// Site kind tags: `0=none`, `1=join_diamond_or_es_tri`, `2=ret_diamond_or_tri`, `3=direct_tri`.
+local SK = { #none -> 0, #join -> 1, #ret -> 2, #direct_tri -> 3 };
+
+/// Matched if-conversion site rooted at predecessor block [p].
+local struct IfConvSite {
+    kind: int,
+    is_tri: bool,
+    p: int,
+    cond: int,
+    tb: int,
+    eb: int,
+    join: int,
+    fuse_join: bool,
+    n_phi: int,
+    d0: int,
+    t0: int,
+    e0: int,
+    d1: int,
+    t1: int,
+    e1: int,
+}
+
+/// Flat rebuild state carried across basic blocks during one if-conversion rewrite.
+local struct RebuildSt {
+    buf: V11IrBuf,
+    o2n: [int],
+    ca: [int],
+    rpd: [int],
+    rps: [int],
+    pnew: [int],
+    entry_end: int,
+    dup_cse: int,
+    sels: int,
+}
+
+local empty_site() -> IfConvSite = IfConvSite(
+    kind: SK[#none],
+    is_tri: false,
+    p: -1,
+    cond: -1,
+    tb: -1,
+    eb: -1,
+    join: -1,
+    fuse_join: false,
+    n_phi: 0,
+    d0: -1,
+    t0: -1,
+    e0: -1,
+    d1: -1,
+    t1: -1,
+    e1: -1,
+);
+
+/// Verifies every non-terminator instruction in arm block [blk] is pure, non-trapping, and `<= 4` ops.
+local arm_pure_ok(f: IrFunc, blk: int) -> bool {
+    (bs, bl) = (gi(f.block_start, blk, 0), gi(f.block_len, blk, 0));
+    arm_n = bl - 1;
+    if bl < 1 || arm_n > V11_CD_K[#max_arm_ops] { false } else {
+        loop k {
+            initial .ok = true;
+            while k < arm_n && ok;
+            ok' = v11_is_pure_ifconv_op(f, bs + k);
+        }.ok
+    }
+}
+
+local match_join_phis(f: IrFunc, tti: int, eti: int) -> (bool, int, int, int, int, int, int, int) {
+    no = (false, 0, -1, -1, -1, -1, -1, -1);
+    (pt, pl_t, pe, pl_e) = (gi(f.a1, tti, 0), gi(f.a2, tti, 0), gi(f.a1, eti, 0), gi(f.a2, eti, 0));
+    if pl_t != pl_e || pl_t < 1 || pl_t > 2 { no } else if pl_t == 1 {
+        (dt, de) = (gi(f.phi_dsts, pt, -1), gi(f.phi_dsts, pe, -1));
+        (st, se) = (gi(f.phi_srcs, pt, -1), gi(f.phi_srcs, pe, -1));
+        ty = gi(f.types, dt, -1);
+        ok = dt == de
+            && dt >= 0
+            && st >= 0
+            && se >= 0
+            && (ty == TY[#i64] || ty == TY[#f64])
+            && gi(f.types, st, -1) == ty
+            && gi(f.types, se, -1) == ty
+            && gi(f.secret, dt, 0) == 0
+            && gi(f.secret, st, 0) == 0
+            && gi(f.secret, se, 0) == 0;
+        if ok then (true, 1, dt, st, se, -1, -1, -1) else no
+    } else {
+        (dt0, dt1) = (gi(f.phi_dsts, pt, -1), gi(f.phi_dsts, pt + 1, -1));
+        (de0, de1) = (gi(f.phi_dsts, pe, -1), gi(f.phi_dsts, pe + 1, -1));
+        same = dt0 == de0 && dt1 == de1;
+        swap = dt0 == de1 && dt1 == de0;
+        if dt0 == dt1 || !(same || swap) { no } else {
+            (st0, st1) = (gi(f.phi_srcs, pt, -1), gi(f.phi_srcs, pt + 1, -1));
+            se0 = if same then gi(f.phi_srcs, pe, -1) else gi(f.phi_srcs, pe + 1, -1);
+            se1 = if same then gi(f.phi_srcs, pe + 1, -1) else gi(f.phi_srcs, pe, -1);
+            (ty0, ty1) = (gi(f.types, dt0, -1), gi(f.types, dt1, -1));
+            ok0 = (ty0 == TY[#i64] || ty0 == TY[#f64])
+                && gi(f.types, st0, -1) == ty0
+                && gi(f.types, se0, -1) == ty0
+                && gi(f.secret, dt0, 0) == 0
+                && gi(f.secret, st0, 0) == 0
+                && gi(f.secret, se0, 0) == 0;
+            ok1 = (ty1 == TY[#i64] || ty1 == TY[#f64])
+                && gi(f.types, st1, -1) == ty1
+                && gi(f.types, se1, -1) == ty1
+                && gi(f.secret, dt1, 0) == 0
+                && gi(f.secret, st1, 0) == 0
+                && gi(f.secret, se1, 0) == 0;
+            if ok0 && ok1 then (true, 2, dt0, st0, se0, dt1, st1, se1) else no
+        }
+    }
+}
+
+/// Matches 2-arm join diamonds, edge-split triangles, and `ret` diamonds/triangles rooted at [p].
+local match_two_arm_site(
+    f: IrFunc,
+    preds: [int],
+    bps: [int],
+    p: int,
+    cond: int,
+    tb: int,
+    eb: int,
+) -> IfConvSite {
+    (t_ln, e_ln) = (gi(f.block_len, tb, 0), gi(f.block_len, eb, 0));
+    (tti, eti) = (gi(f.block_start, tb, 0) + t_ln - 1, gi(f.block_start, eb, 0) + e_ln - 1);
+    (top, eop) = (gi(f.ops, tti, -1), gi(f.ops, eti, -1));
+    is_es_tri = t_ln == 1 && e_ln > 1 || e_ln == 1 && t_ln > 1;
+    if top == IR[#jmp] && eop == IR[#jmp] && gi(f.a0, tti, -1) == gi(f.a0, eti, -1) {
+        join = gi(f.a0, tti, -1);
+        if join > 0 && join != p && join != tb && join != eb {
+            (ok, np, d0, t0, e0, d1, t1, e1) = match_join_phis(f, tti, eti);
+            if ok {
+                fj = join > p && gi(preds, join, 0) == 2 && gi(bps, join, 0) == np;
+                return IfConvSite(
+                    kind: SK[#join],
+                    is_tri: is_es_tri,
+                    p:,
+                    cond:,
+                    tb:,
+                    eb:,
+                    join:,
+                    fuse_join: fj,
+                    n_phi: np,
+                    d0:,
+                    t0:,
+                    e0:,
+                    d1:,
+                    t1:,
+                    e1:,
+                );
+            };
+        };
+    } else if top == IR[#ret] && eop == IR[#ret] {
+        (vt, ve) = (gi(f.a0, tti, -1), gi(f.a0, eti, -1));
+        ty = gi(f.types, vt, -1);
+        if vt >= 0
+            && ve >= 0
+            && (ty == TY[#i64] || ty == TY[#f64])
+            && gi(f.types, ve, -1) == ty
+            && gi(f.secret, vt, 0) == 0
+            && gi(f.secret, ve, 0) == 0 {
+            return IfConvSite(
+                kind: SK[#ret],
+                is_tri: is_es_tri,
+                p:,
+                cond:,
+                tb:,
+                eb:,
+                join: -1,
+                fuse_join: false,
+                n_phi: 1,
+                d0: -1,
+                t0: vt,
+                e0: ve,
+                d1: -1,
+                t1: -1,
+                e1: -1,
+            );
+        };
+    };
+    empty_site()
+}
+
+/// Matches a direct `0`-phi triangle (`p -> arm -> join` and `p -> join` directly).
+local match_direct_tri(
+    f: IrFunc,
+    preds: [int],
+    bps: [int],
+    p: int,
+    cond: int,
+    arm: int,
+    join: int,
+) -> IfConvSite {
+    ti = gi(f.block_start, arm, 0) + gi(f.block_len, arm, 0) - 1;
+    ok = gi(preds, arm, 0) == 1
+        && gi(f.ops, ti, -1) == IR[#jmp]
+        && gi(f.a0, ti, -1) == join
+        && gi(f.a2, ti, 0) == 0
+        && gi(bps, join, 0) == 0
+        && arm_pure_ok(f, arm);
+    if !ok { empty_site() } else {
+        IfConvSite(
+            kind: SK[#direct_tri],
+            is_tri: true,
+            p:,
+            cond:,
+            tb: arm,
+            eb: -1,
+            join:,
+            fuse_join: join > p && gi(preds, join, 0) == 2,
+            n_phi: 0,
+            d0: -1,
+            t0: -1,
+            e0: -1,
+            d1: -1,
+            t1: -1,
+            e1: -1,
+        )
+    }
+}
+
+/// Checks if block [p] roots a convertible diamond, edge-split triangle, return-diamond, or direct triangle.
+local find_site_at(f: IrFunc, preds: [int], bps: [int], p: int) -> IfConvSite {
+    (ps, pl) = (gi(f.block_start, p, 0), gi(f.block_len, p, 0));
+    ti = ps + pl - 1;
+    if pl < 1 || gi(f.ops, ti, -1) != IR[#br_if] || gi(f.secret, ti, 0) != 0 {
+        return empty_site();
+    };
+    (cond, tb, eb) = (gi(f.a0, ti, -1), gi(f.a1, ti, -1), gi(f.a2, ti, -1));
+    if cond < 0 || gi(f.secret, cond, 0) != 0 || tb <= 0 || eb <= 0 || tb == eb || tb == p || eb == p {
+        return empty_site();
+    };
+    if gi(preds, tb, 0) == 1 && gi(preds, eb, 0) == 1 && arm_pure_ok(f, tb) && arm_pure_ok(f, eb) {
+        s = match_two_arm_site(f, preds, bps, p, cond, tb, eb);
+        if s.kind != SK[#none] {
+            return s;
+        };
+    };
+    dt = match_direct_tri(f, preds, bps, p, cond, tb, eb);
+    if dt.kind != SK[#none] then dt else match_direct_tri(f, preds, bps, p, cond, eb, tb)
+}
+
+local copy_slice(f: IrFunc, bm: [int], st0: RebuildSt, lo: int, hi: int) -> RebuildSt = loop {
+    initial k = lo;
+    initial .st = st0;
+    while k < hi;
+    (op, u0, u1, u2) = (gi(f.ops, k, 0), gi(f.a0, k, 0), gi(f.a1, k, 0), gi(f.a2, k, 0));
+    r0 = if op == IR[#jmp] then gi(bm, u0, u0) else if ir_uses_a0(op) then gi(st.o2n, u0, u0) else u0;
+    (r1, ca1, rpd1, rps1, pn1) = if op == IR[#br_if] {
+        (gi(bm, u1, u1), st.ca, st.rpd, st.rps, st.pnew)
+    } else if ir_uses_call_args(op) {
+        (st.ca.len, append_ints(st.ca, f.call_args.slice(u1, u1 + u2)), st.rpd, st.rps, st.pnew)
+    } else if op == IR[#jmp] {
+        (
+            st.rpd.len,
+            st.ca,
+            append_ints(st.rpd, f.phi_dsts.slice(u1, u1 + u2)),
+            append_ints(st.rps, f.phi_srcs.slice(u1, u1 + u2)),
+            append_ints(st.pnew, fill_ints(u2, 0)),
+        )
+    } else if ir_uses_a1(op) { (gi(st.o2n, u1, u1), st.ca, st.rpd, st.rps, st.pnew) } else {
+        (u1, st.ca, st.rpd, st.rps, st.pnew)
+    };
+    r2 = if op == IR[#br_if] then gi(bm, u2, u2) else if ir_uses_a2(op) then gi(st.o2n, u2, u2) else u2;
+    (b1, nid) = v11_buf_push(st.buf, op, gi(f.types, k, 0), r0, r1, r2, gi(f.imm, k, 0), gi(f.secret, k, 0));
+    st' = st with { buf = b1, o2n = si(st.o2n, k, nid), ca = ca1, rpd = rpd1, rps = rps1, pnew = pn1 };
+    k' = k + 1;
+}.st;
+
+/// Hoists pure arm range `[lo..hi)` into `pred`, CSE-ing duplicate pure arithmetic against both `pred`
+/// (`pred_start..cur`) and entry block `0` (`0..entry_end`).
+local hoist_arm_with_cse(f: IrFunc, st0: RebuildSt, pred_start: int, lo: int, hi: int) -> RebuildSt = loop {
+    initial k = lo;
+    initial .st = st0;
+    while k < hi;
+    (op, ty, im) = (gi(f.ops, k, 0), gi(f.types, k, 0), gi(f.imm, k, 0));
+    (u0, u1, u2) = (gi(f.a0, k, 0), gi(f.a1, k, 0), gi(f.a2, k, 0));
+    r0 = if ir_uses_a0(op) then gi(st.o2n, u0, u0) else u0;
+    r1 = if ir_uses_a1(op) then gi(st.o2n, u1, u1) else u1;
+    r2 = if ir_uses_a2(op) then gi(st.o2n, u2, u2) else u2;
+    m_pred = v11_find_cse_in_range(st.buf, pred_start, st.buf.ops.len, op, ty, r0, r1, r2, im);
+    hit = if m_pred >= 0 { m_pred } else if pred_start > 0 && st.entry_end > 0 {
+        v11_find_cse_in_range(st.buf, 0, st.entry_end, op, ty, r0, r1, r2, im)
+    } else { -1 };
+    if hit >= 0 {
+        is_arith = op != IR[#const_i64] && op != IR[#const_f64];
+        st' = st with { o2n = si(st.o2n, k, hit), dup_cse = st.dup_cse + (if is_arith then 1 else 0) };
+    } else {
+        (b1, nid) = v11_buf_push(st.buf, op, ty, r0, r1, r2, im, 0);
+        st' = st with { buf = b1, o2n = si(st.o2n, k, nid) };
+    };
+    k' = k + 1;
+}.st;
+
+local emit_converted_parent(f: IrFunc, bm: [int], s: IfConvSite, st0: RebuildSt) -> RebuildSt {
+    (pst, pln, pred_out0) = (gi(f.block_start, s.p, 0), gi(f.block_len, s.p, 0), st0.buf.ops.len);
+    st1 = copy_slice(f, bm, st0, pst, pst + pln - 1);
+    if s.kind == SK[#direct_tri] {
+        if s.fuse_join {
+            (jst, jln) = (gi(f.block_start, s.join, 0), gi(f.block_len, s.join, 0));
+            copy_slice(f, bm, st1, jst, jst + jln)
+        } else {
+            (b1, _) = v11_buf_push(st1.buf, IR[#jmp], TY[#i64], gi(bm, s.join, 0), st1.rpd.len, 0, 0, 0);
+            st1 with { buf = b1 }
+        }
+    } else {
+        (ts, tl) = (gi(f.block_start, s.tb, 0), gi(f.block_len, s.tb, 0));
+        (es, el) = (gi(f.block_start, s.eb, 0), gi(f.block_len, s.eb, 0));
+        st2 = hoist_arm_with_cse(f, st1, pred_out0, ts, ts + tl - 1);
+        st3 = hoist_arm_with_cse(f, st2, pred_out0, es, es + el - 1);
+        cond_n = gi(st3.o2n, s.cond, s.cond);
+        (t0_n, e0_n) = (gi(st3.o2n, s.t0, s.t0), gi(st3.o2n, s.e0, s.e0));
+        ty0 = if s.d0 >= 0 then gi(f.types, s.d0, TY[#i64]) else gi(f.types, s.t0, TY[#i64]);
+        (b1, v0, sc0) = v11_buf_emit_select(st3.buf, ty0, cond_n, t0_n, e0_n);
+        if s.kind == SK[#ret] {
+            (b2, _) = v11_buf_push(b1, IR[#ret], TY[#i64], v0, 0, 0, 0, 0);
+            st3 with { buf = b2, sels = st3.sels + sc0 }
+        } else {
+            (b2, v1, sc1) = if s.n_phi == 2 {
+                v11_buf_emit_select(
+                    b1,
+                    gi(f.types, s.d1, TY[#i64]),
+                    cond_n,
+                    gi(st3.o2n, s.t1, s.t1),
+                    gi(st3.o2n, s.e1, s.e1),
+                )
+            } else { (b1, -1, 0) };
+            st4 = st3 with { buf = b2, sels = st3.sels + sc0 + sc1 };
+            if s.fuse_join {
+                m1 = si(st4.o2n, s.d0, v0);
+                m2 = if s.n_phi == 2 then si(m1, s.d1, v1) else m1;
+                (jst, jln) = (gi(f.block_start, s.join, 0), gi(f.block_len, s.join, 0));
+                copy_slice(f, bm, st4 with { o2n = m2 }, jst + s.n_phi, jst + jln)
+            } else {
+                ps0 = st4.rpd.len;
+                rpd1 = if s.n_phi == 2 then st4.rpd.push(s.d0).push(s.d1) else st4.rpd.push(s.d0);
+                rps1 = if s.n_phi == 2 then st4.rps.push(v0).push(v1) else st4.rps.push(v0);
+                pn1 = if s.n_phi == 2 then st4.pnew.push(1).push(1) else st4.pnew.push(1);
+                (b3, _) = v11_buf_push(st4.buf, IR[#jmp], TY[#i64], gi(bm, s.join, 0), ps0, s.n_phi, 0, 0);
+                st4 with { buf = b3, rpd = rpd1, rps = rps1, pnew = pn1 }
+            }
+        }
+    }
+}
+
+/// Applies one matched [IfConvSite] rewrite to [f] and gates the result fail-closed via `ir_validate`.
+local apply_site(f: IrFunc, s: IfConvSite) -> (IrFunc, bool, V11IfConvStats) {
+    nb = f.num_blocks;
+    bm = loop b {
+        initial .m = fill_ints(nb, -1);
+        initial .cur = 0;
+        while b < nb;
+        drop = b == s.tb || s.eb >= 0 && b == s.eb || s.fuse_join && b == s.join;
+        if !drop {
+            (m', cur') = (si(m, b, cur), cur + 1);
+        };
+    }.m;
+    st0 = RebuildSt(
+        buf: v11_buf_empty(),
+        o2n: fill_ints(f.ops.len, -1),
+        ca: [],
+        rpd: [],
+        rps: [],
+        pnew: [],
+        entry_end: 0,
+        dup_cse: 0,
+        sels: 0,
+    );
+    fin = loop b {
+        initial .st = st0;
+        initial .nbl: [int] = [];
+        while b < nb;
+        if gi(bm, b, -1) >= 0 {
+            s0 = st.buf.ops.len;
+            ns = if b == s.p { emit_converted_parent(f, bm, s, st) } else {
+                (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+                copy_slice(f, bm, st, bs, bs + bl)
+            };
+            ns2 = if b == 0 then ns with { entry_end = max(0, ns.buf.ops.len - 1) } else ns;
+            (st', nbl') = (ns2, nbl.push(ns2.buf.ops.len - s0));
+        };
+    };
+    ca = for v in fin.st.ca { gi(fin.st.o2n, v, -1) };
+    pd = for v in fin.st.rpd { gi(fin.st.o2n, v, -1) };
+    ps = for k in 0..<fin.st.rps.len {
+        rv = gi(fin.st.rps, k, -1);
+        if gi(fin.st.pnew, k, 0) != 0 then rv else gi(fin.st.o2n, rv, -1)
+    };
+    cand = v11_buf_build_fn(f, fin.nbl, fin.st.buf, ca, pd, ps);
+    if ir_validate(cand) is [int] {
+        st = V11IfConvStats(
+            diamonds_converted: if s.is_tri then 0 else 1,
+            triangles_converted: if s.is_tri then 1 else 0,
+            dup_exprs_hoisted: fin.st.dup_cse,
+            selects_emitted: fin.st.sels,
+            blocks_pruned: nb - cand.num_blocks,
+            skipped_cryptosafe: 0,
+        );
+        (cand, true, st)
+    } else { (f, false, v11_ifconv_stats_zero()) }
+}
+
+/// Pass 1 implementation: iteratively converts pure-arithmetic diamonds & triangles into `IR[#select]`.
+v11_cmov_ifconv_ir_impl(irf: IrFunc) -> (IrFunc, V11IfConvStats) {
+    if irf.cryptosafe { (irf, v11_ifconv_stats_zero() with { skipped_cryptosafe = 1 }) } else if irf.ops.len
+        == 0
+        || irf.num_blocks < 2 { (irf, v11_ifconv_stats_zero()) } else {
+        res = loop step {
+            initial .cur = irf;
+            initial .tot = v11_ifconv_stats_zero();
+            initial .start_p = 0;
+            initial .go = true;
+            while step < V11_CD_K[#max_ifconv_steps] && go && cur.num_blocks >= 2;
+            (preds, bps) = (v11_pred_counts(cur), v11_bp_counts(cur));
+            hit = loop k {
+                initial .s = empty_site();
+                while start_p + k < cur.num_blocks && s.kind == SK[#none];
+                s' = find_site_at(cur, preds, bps, start_p + k);
+            }.s;
+            if hit.kind == SK[#none] {
+                go' = false;
+            } else {
+                (nxt, ok, st1) = apply_site(cur, hit);
+                if ok {
+                    (cur', tot', start_p') = (nxt, v11_ifconv_stats_add(tot, st1), 0);
+                } else {
+                    start_p' = hit.p + 1;
+                };
+            };
+        };
+        (res.cur, res.tot)
+    }
+}

@@ -1,0 +1,322 @@
+//! Standalone `v22` Branch-Miss & `idiv` Crusher (`PortCaps = []`, `ir_validate` gated).
+//!
+//! Exports 2 fail-closed Low-ZIR optimization passes (plus combined single-function & workspace drivers):
+//! 1. `v11_cmov_ifconv_ir`: Pure-arithmetic diamond & triangle CFG if-conversion to `IR[#select]` (`cmovcc` /
+//!    `csel`) with pre-branch duplicate-arithmetic CSE hoisting (targeting the empirical `36.12x` branch-miss
+//!    explosion in `dilithium_ntt` butterflies and general branchless `min`/`max`/ `clamp`/`abs`/piece
+//!    selection).
+//! 2. `v11_const_divmod_crush`: Strength-reduction of constant integer `IR[#div]` / `IR[#mod]` (`idiv`):
+//!    - Power-of-2 `K = 2^k` (`1 <= k <= 62`): `shr`/`and` for proven non-negative dividends, and exact
+//!      signed-bias truncated `sar`/`add`/`sub` matching x86-64 `cqo; idiv` semantics for general signed
+//!      unchecked `i64` dividends.
+//!    - Positive non-power-of-2 `K >= 3` (`3, 5, 7, 10, 100, 1000, 8380417`, ...) on proven bounded
+//!      non-negative dividends (`0 <= x <= bound`): exact signed-`i64`-safe Granlund-Montgomery
+//!      multiply-shift `q = (x * M) >> S` and `r = x - q * K`.
+//!
+//! Skips `@cryptosafe` functions verbatim and fails closed on every safety check.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2};
+import ir_dom.{DomTree, ir_build_dom_tree};
+import ir_validate.{ir_build_block_map, ir_validate};
+import lower_bigint.{IR_INT_CHECKED};
+import stage1_driver.ir_opt_v11_cmov_ifconv_and_div_helpers.{
+    V11CmovDivStats,
+    V11DivModStats,
+    V11IfConvStats,
+    V11IrBuf,
+    v11_buf_bin,
+    v11_buf_build_fn,
+    v11_buf_empty,
+    v11_buf_k,
+    v11_buf_push,
+    v11_cmov_div_stats_add,
+    v11_cmov_div_stats_zero,
+    v11_divmod_stats_zero,
+    v11_pred_counts,
+};
+import stage1_driver.ir_opt_v11_cmov_ifconv_and_div_ifconv.{v11_cmov_ifconv_ir_impl};
+import stage1_driver.ir_opt_v11_cmov_ifconv_and_div_range.{
+    V11Guard,
+    V11RangeInfo,
+    v11_analyze_ranges,
+    v11_compute_magic_nonneg,
+    v11_pow2_shift,
+    v11_query_range,
+};
+
+/// Rewrite kind tags for `v11_const_divmod_crush`.
+local RK = {
+    #none -> 0,
+    #alias_x -> 1,
+    #zero -> 2,
+    #p2_udiv -> 3,
+    #p2_umod -> 4,
+    #p2_sdiv -> 5,
+    #p2_smod -> 6,
+    #mg_udiv -> 7,
+    #mg_umod -> 8,
+};
+
+local struct DivPlan {
+    kinds: [int],
+    p_k: [int],
+    p_pre: [int],
+    p_mult: [int],
+    p_post: [int],
+    st: V11DivModStats,
+}
+
+local classify_divmod(op: int, im: int, d: int, hlo: bool, hhi: bool, lo: int, hi: int, nb: bool) -> (
+    int,
+    int,
+    int,
+    int,
+) {
+    is_div = op == IR[#div];
+    if im == IR_INT_CHECKED && !nb { (RK[#none], 0, 0, 0) } else if d == 1 {
+        if is_div then (RK[#alias_x], 0, 0, 0) else (RK[#zero], 0, 0, 0)
+    } else if hlo && hhi && lo >= 0 && hi < d {
+        if is_div then (RK[#zero], 0, 0, 0) else (RK[#alias_x], 0, 0, 0)
+    } else {
+        pk = v11_pow2_shift(d);
+        if pk >= 1 {
+            if hlo && lo >= 0 {
+                if is_div then (RK[#p2_udiv], 0, 0, pk) else (RK[#p2_umod], 0, d - 1, pk)
+            } else { if is_div then (RK[#p2_sdiv], 0, d, pk) else (RK[#p2_smod], 0, d, pk) }
+        } else if hlo && hhi && lo >= 0 && hi >= 0 {
+            (ok, pre, m, post) = v11_compute_magic_nonneg(d, hi);
+            if ok { (if is_div then RK[#mg_udiv] else RK[#mg_umod], pre, m, post) } else {
+                (RK[#none], 0, 0, 0)
+            }
+        } else { (RK[#none], 0, 0, 0) }
+    }
+}
+
+local plan_divmod(f: IrFunc, dom: DomTree, vblk: [int], rng: V11RangeInfo, gs: [V11Guard]) -> DivPlan {
+    n = f.ops.len;
+    z = fill_ints(n, 0);
+    r = loop i {
+        initial .ks = z;
+        initial .dk = z;
+        initial .ps = z;
+        initial .ms = z;
+        initial .shs = z;
+        initial .p2u = 0;
+        initial .p2s = 0;
+        initial .mg = 0;
+        initial .tr = 0;
+        while i < n;
+        (op, im, sc) = (gi(f.ops, i, -1), gi(f.imm, i, 0), gi(f.secret, i, 0));
+        if sc == 0
+            && (op == IR[#div] || op == IR[#mod])
+            && gi(f.types, i, -1) == TY[#i64]
+            && (im == 0 || im == IR_INT_CHECKED) {
+            (u0, u1) = (gi(f.a0, i, -1), gi(f.a1, i, -1));
+            b = gi(vblk, i, -1);
+            c_ok = u1 >= 0 && u1 < n && gi(f.ops, u1, -1) == IR[#const_i64] && gi(f.secret, u1, 0) == 0;
+            d = if c_ok then gi(f.imm, u1, 0) else 0;
+            if c_ok && d >= 1 && b >= 0 && u0 >= 0 && u0 < n && gi(f.secret, u0, 0) == 0 {
+                (hlo, hhi, lo, hi, nb) = v11_query_range(f, dom, rng, gs, b, u0);
+                (k, pre, m, post) = classify_divmod(op, im, d, hlo, hhi, lo, hi, nb);
+                if k != RK[#none] {
+                    (ks', dk', ps', ms', shs') = (
+                        si(ks, i, k),
+                        si(dk, i, d),
+                        si(ps, i, pre),
+                        si(ms, i, m),
+                        si(shs, i, post),
+                    );
+                    if k == RK[#p2_udiv] || k == RK[#p2_umod] {
+                        p2u' = p2u + 1;
+                    } else if k == RK[#p2_sdiv] || k == RK[#p2_smod] {
+                        p2s' = p2s + 1;
+                    } else if k == RK[#mg_udiv] || k == RK[#mg_umod] {
+                        mg' = mg + 1;
+                    } else {
+                        tr' = tr + 1;
+                    };
+                };
+            };
+        };
+    };
+    DivPlan(
+        kinds: r.ks,
+        p_k: r.dk,
+        p_pre: r.ps,
+        p_mult: r.ms,
+        p_post: r.shs,
+        st: V11DivModStats(
+            pow2_nonneg_folded: r.p2u,
+            pow2_signed_folded: r.p2s,
+            magic_nonneg_folded: r.mg,
+            trivial_folded: r.tr,
+            skipped_cryptosafe: 0,
+        ),
+    )
+}
+
+/// Emits signed-bias truncated `x div 2^k` / `x mod 2^k` matching x86-64 `cqo; idiv` for all `i64`.
+local emit_p2_signed(b: V11IrBuf, k_kind: int, x: int, d: int, pk: int) -> (V11IrBuf, int) {
+    (b1, c63) = v11_buf_k(b, 63);
+    (b3, bias) = if pk == 1 { v11_buf_bin(b1, IR[#shr], x, c63) } else {
+        (b2a, sgn) = v11_buf_bin(b1, IR[#sar], x, c63);
+        (b2b, csh) = v11_buf_k(b2a, 64 - pk);
+        v11_buf_bin(b2b, IR[#shr], sgn, csh)
+    };
+    (b4, adj) = v11_buf_bin(b3, IR[#add], x, bias);
+    if k_kind == RK[#p2_sdiv] {
+        (b5, ck) = v11_buf_k(b4, pk);
+        v11_buf_bin(b5, IR[#sar], adj, ck)
+    } else {
+        (b5, cm) = v11_buf_k(b4, 0 - d);
+        (b6, rnd) = v11_buf_bin(b5, IR[#and], adj, cm);
+        v11_buf_bin(b6, IR[#sub], x, rnd)
+    }
+}
+
+/// Emits one strength-reduced constant `div`/`mod` sequence and returns `(updated_buf, result_vreg)`.
+local emit_divmod_one(b: V11IrBuf, k: int, x: int, dv: int, d: int, pre: int, m: int, post: int) -> (
+    V11IrBuf,
+    int,
+) = if k == RK[#alias_x] { (b, x) } else if k == RK[#zero] { v11_buf_k(b, 0) } else if k == RK[#p2_udiv] {
+    (b1, ck) = v11_buf_k(b, post);
+    v11_buf_bin(b1, IR[#shr], x, ck)
+} else if k == RK[#p2_umod] {
+    (b1, cm) = v11_buf_k(b, m);
+    v11_buf_bin(b1, IR[#and], x, cm)
+} else if k == RK[#p2_sdiv] || k == RK[#p2_smod] { emit_p2_signed(b, k, x, d, post) } else {
+    (b1, x1) = if pre > 0 {
+        (ba, cp) = v11_buf_k(b, pre);
+        v11_buf_bin(ba, IR[#shr], x, cp)
+    } else { (b, x) };
+    (b2, cm) = v11_buf_k(b1, m);
+    (b3, pr) = v11_buf_bin(b2, IR[#mul], x1, cm);
+    (b4, cs) = v11_buf_k(b3, post);
+    (b5, q) = v11_buf_bin(b4, IR[#shr], pr, cs);
+    if k == RK[#mg_udiv] { (b5, q) } else {
+        (b6, qd) = v11_buf_bin(b5, IR[#mul], q, dv);
+        v11_buf_bin(b6, IR[#sub], x, qd)
+    }
+};
+
+local rewrite_divmod(f: IrFunc, pl: DivPlan) -> (IrFunc, bool) {
+    n = f.ops.len;
+    fin = loop b {
+        initial .buf = v11_buf_empty();
+        initial .o2n = fill_ints(n, -1);
+        initial .nbl: [int] = [];
+        while b < f.num_blocks;
+        (bs, bl, s0) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), buf.ops.len);
+        sub = loop k {
+            initial .cb = buf;
+            initial .cm = o2n;
+            while k < bl;
+            idx = bs + k;
+            kind = gi(pl.kinds, idx, RK[#none]);
+            if kind == RK[#none] {
+                (op, u0, u1, u2) = (gi(f.ops, idx, 0), gi(f.a0, idx, 0), gi(f.a1, idx, 0), gi(f.a2, idx, 0));
+                r0 = if ir_uses_a0(op) then gi(cm, u0, u0) else u0;
+                r1 = if ir_uses_a1(op) then gi(cm, u1, u1) else u1;
+                r2 = if ir_uses_a2(op) then gi(cm, u2, u2) else u2;
+                (nb1, nid) = v11_buf_push(
+                    cb,
+                    op,
+                    gi(f.types, idx, 0),
+                    r0,
+                    r1,
+                    r2,
+                    gi(f.imm, idx, 0),
+                    gi(f.secret, idx, 0),
+                );
+                (cb', cm') = (nb1, si(cm, idx, nid));
+            } else {
+                xv = gi(cm, gi(f.a0, idx, 0), 0);
+                dv = gi(cm, gi(f.a1, idx, 0), 0);
+                (nb1, res_v) = emit_divmod_one(
+                    cb,
+                    kind,
+                    xv,
+                    dv,
+                    gi(pl.p_k, idx, 0),
+                    gi(pl.p_pre, idx, 0),
+                    gi(pl.p_mult, idx, 0),
+                    gi(pl.p_post, idx, 0),
+                );
+                (cb', cm') = (nb1, si(cm, idx, res_v));
+            };
+        };
+        (buf', o2n', nbl') = (sub.cb, sub.cm, nbl.push(sub.cb.ops.len - s0));
+    };
+    ca = for v in f.call_args { gi(fin.o2n, v, -1) };
+    pd = for v in f.phi_dsts { gi(fin.o2n, v, -1) };
+    ps = for v in f.phi_srcs { gi(fin.o2n, v, -1) };
+    cand = v11_buf_build_fn(f, fin.nbl, fin.buf, ca, pd, ps);
+    if ir_validate(cand) is [int] then (cand, true) else (f, false)
+}
+
+// --- Public Standalone `v22` Pass Entry Points ---
+
+/// Pass 1: Pure-arithmetic diamond & triangle CFG if-conversion to `IR[#select]` with pre-branch
+/// duplicate-arithmetic CSE hoisting. Skips `@cryptosafe` functions verbatim; fails closed via `ir_validate`.
+v11_cmov_ifconv_ir(irf: IrFunc) -> (IrFunc, V11IfConvStats) = v11_cmov_ifconv_ir_impl(irf);
+
+/// Pass 2: Strength-reduction of constant integer `IR[#div]` / `IR[#mod]` (`2^k` unsigned/signed-bias and
+/// proven-bounded non-negative Granlund-Montgomery multiply-shift). Skips `@cryptosafe` verbatim.
+v11_const_divmod_crush(irf: IrFunc) -> (IrFunc, V11DivModStats) {
+    if irf.cryptosafe { (irf, v11_divmod_stats_zero() with { skipped_cryptosafe = 1 }) } else if irf.ops.len
+        == 0
+        || irf.num_blocks <= 0 { (irf, v11_divmod_stats_zero()) } else {
+        match (ir_build_block_map(irf), ir_build_dom_tree(irf)) {
+            ((vblk is [int]), (dom is DomTree)) -> {
+                preds = v11_pred_counts(irf);
+                (rng, gs) = v11_analyze_ranges(irf, preds);
+                pl = plan_divmod(irf, dom, vblk, rng, gs);
+                tot = pl.st.pow2_nonneg_folded
+                    + pl.st.pow2_signed_folded
+                    + pl.st.magic_nonneg_folded
+                    + pl.st.trivial_folded;
+                if tot == 0 { (irf, v11_divmod_stats_zero()) } else {
+                    (out, ok) = rewrite_divmod(irf, pl);
+                    if ok then (out, pl.st) else (irf, v11_divmod_stats_zero())
+                }
+            },
+            _ -> (irf, v11_divmod_stats_zero()),
+        }
+    }
+}
+
+/// Runs `v11_cmov_ifconv_ir` followed by `v11_const_divmod_crush` on one `IrFunc`, gated by `ir_validate`.
+v11_cmov_ifconv_and_div_fn(irf: IrFunc) -> (IrFunc, V11CmovDivStats) {
+    if irf.cryptosafe {
+        z = v11_cmov_div_stats_zero();
+        (
+            irf,
+            V11CmovDivStats(
+                ifconv: z.ifconv with { skipped_cryptosafe = 1 },
+                divmod: z.divmod with { skipped_cryptosafe = 1 },
+            ),
+        )
+    } else {
+        (f1, s1) = v11_cmov_ifconv_ir(irf);
+        (f2, s2) = v11_const_divmod_crush(f1);
+        if ir_validate(f2) is [int] then (f2, V11CmovDivStats(ifconv: s1, divmod: s2)) else (
+            irf,
+            v11_cmov_div_stats_zero(),
+        )
+    }
+}
+
+/// Runs [v11_cmov_ifconv_and_div_fn] across every `IrFunc` in [irs], accumulating [V11CmovDivStats].
+v11_cmov_ifconv_and_div_workspace(irs: [IrFunc]) -> ([IrFunc], V11CmovDivStats) {
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = v11_cmov_div_stats_zero();
+        while i < irs.len;
+        (f1, st) = v11_cmov_ifconv_and_div_fn(irs[i]);
+        (out', tot') = (out.push(f1), v11_cmov_div_stats_add(tot, st));
+    };
+    (res.out, res.tot)
+}
