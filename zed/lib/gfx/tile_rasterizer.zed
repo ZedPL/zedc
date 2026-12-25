@@ -1,0 +1,497 @@
+//! Pure-Zed (`PortCaps = []`) deterministic tile-binned 2D/3D triangle rasterizer with Z-buffer and exact
+//! fixed-point edge functions (`zed/lib/gfx/tile_rasterizer.zed`).
+//!
+//! Provides 28.4 subpixel Pineda edge functions ([edge_fn]) with top-left fill rules ([is_top_left_edge]),
+//! conservative accept-corner tile binning ([bin_triangles]), row-major per-tile incremental rasterization
+//! ([render_scene]) with face culling ([CullMode]), Z-buffer testing ([DepthFunc]), flat or
+//! perspective-correct Gouraud shading ([ShadeMode]), and deterministic checksums ([fb_checksum]).
+
+PortCaps = [];
+
+/// Subpixel units per pixel (`16`, i.e. 28.4 fixed-point screen coordinates).
+SUBPIXEL_SCALE = 16;
+
+/// Half-pixel center offset in subpixel units (`8`, sampling pixel center `(x + 0.5, y + 0.5)`).
+SUBPIXEL_HALF = 8;
+
+/// Default square tile dimension in pixels (`16`).
+DEFAULT_TILE_SIZE = 16;
+
+/// Maximum supported square tile dimension in pixels (`64`).
+MAX_TILE_SIZE = 64;
+
+/// Maximum supported framebuffer width or height in pixels (`4096`).
+MAX_DIM = 4096;
+
+/// Fail-closed error atoms returned by framebuffer, binning, and rasterization operations.
+type RasterErr = #invalidDimensions | #invalidTileSize | #outOfBounds | #nonFinite | #corruptFramebuffer;
+
+/// Triangle face culling policy based on screen-space signed area (`area2`).
+type CullMode = #cullNone | #cullBack | #cullFront;
+
+/// Depth-buffer comparison function against the stored Z sample.
+type DepthFunc = #depthLess | #depthLessEq | #depthAlways;
+
+/// Fragment color shading mode: constant `v0` color or perspective-correct barycentric interpolation.
+type ShadeMode = #shadeFlat | #shadeSmooth;
+
+/// Screen-space 2D/3D vertex with depth [z], reciprocal clip W [inv_w], and RGB color in `[0, 1]`.
+struct Vertex { x: f64, y: f64, z: f64, inv_w: f64, r: f64, g: f64, b: f64 }
+
+/// Triangle primitive defined by three ordered vertices ([v0], [v1], [v2]).
+struct Triangle { v0: Vertex, v1: Vertex, v2: Vertex }
+
+/// Configuration for [render_scene]: [tile_size], [cull], [depth], and [shade].
+struct RasterConfig { tile_size: int, cull: CullMode, depth: DepthFunc, shade: ShadeMode }
+
+/// Row-major RGBA8888 [color] and [depth] Z-buffer of size `[width] * [height]`.
+struct Framebuffer { width: int, height: int, color: [int], depth: [f64] }
+
+/// Result of [bin_triangles], exposing tile grid counts, active/culled counts, and per-tile index bins.
+struct TileBinning {
+    tiles_x: int,
+    tiles_y: int,
+    active_tris: int,
+    culled_tris: int,
+    binned_entries: int,
+    tile_bins: [[int]],
+}
+
+/// Execution telemetry returned alongside the rendered framebuffer in [RenderResult].
+struct RasterStats {
+    triangles_submitted: int,
+    triangles_active: int,
+    triangles_culled: int,
+    tiles_touched: int,
+    binned_entries: int,
+    pixels_written: int,
+    depth_rejected: int,
+}
+
+/// Output of [render_scene], pairing the updated [fb] with deterministic [stats].
+struct RenderResult { fb: Framebuffer, stats: RasterStats }
+
+local struct SetupTri {
+    src_idx: int,
+    pts: (int, int, int, int, int, int),
+    inv_area: f64,
+    bias: (int, int, int),
+    bbox: (int, int, int, int),
+    tri: Triangle,
+    flat_rgba: int,
+}
+
+local struct TileAcc { color: [int], depth: [f64], written: int, rejected: int }
+
+local C = {
+    #ch -> 255,
+    #sr -> 24,
+    #sg -> 16,
+    #sb -> 8,
+    #fi -> 2166136261,
+    #fp -> 16777619,
+    #hm -> 0x7FFFFFFF,
+    #mc -> 65536,
+    #lm -> 0xFFFF,
+};
+
+local is_fin(x: f64) -> bool = x == x && x - x == 0.0;
+
+local valid_dim(w: int, h: int) -> bool = w > 0 && h > 0 && w <= MAX_DIM && h <= MAX_DIM;
+
+local clamp_i(v: int, lo: int, hi: int) -> int = if v < lo { lo } else if v > hi { hi } else { v };
+
+local min_i(a: int, b: int) -> int = if a < b { a } else { b };
+
+local max_i(a: int, b: int) -> int = if a > b { a } else { b };
+
+local f01_to_u8(v: f64) -> int = clamp_i(
+    int(if v < 0.0 { 0.0 } else if v > 1.0 { 1.0 } else { v } * f64(C[#ch]) + 0.5),
+    0,
+    C[#ch],
+);
+
+local floor_div_pos(a: int, b: int) -> int = if a >= 0 { a div b } else { -((-a + b - 1) div b) };
+
+local to_sub(v: f64) -> int = if v >= 0.0 { int(v * f64(SUBPIXEL_SCALE) + 0.5) } else {
+    int(v * f64(SUBPIXEL_SCALE) - 0.5)
+};
+
+local valid_v(v: Vertex) -> bool {
+    lim = f64(C[#mc]);
+    ok_xy = is_fin(v.x) && v.x >= -lim && v.x <= lim && is_fin(v.y) && v.y >= -lim && v.y <= lim;
+    ok_xy && is_fin(v.z) && is_fin(v.inv_w) && v.inv_w > 0.0 && is_fin(v.r) && is_fin(v.g) && is_fin(v.b)
+}
+
+local all_tris_valid(tris: [Triangle]) -> bool = loop i {
+    initial .ok = true;
+    while i < tris.len && ok;
+    t = tris[i];
+    ok' = valid_v(t.v0) && valid_v(t.v1) && valid_v(t.v2);
+}.ok;
+
+local hash_step(h: int, v: int) -> int = bitAnd(bitXor(h, bitAnd(v, C[#hm])) * C[#fp], C[#hm]);
+
+/// Packs 8-bit channels ([r], [g], [b], [a]), clamped to `0..=255`, into an `RGBA8888` integer.
+pack_rgba(r: int, g: int, b: int, a: int) -> int {
+    (rc, gc) = (clamp_i(r, 0, C[#ch]), clamp_i(g, 0, C[#ch]));
+    (bc, ac) = (clamp_i(b, 0, C[#ch]), clamp_i(a, 0, C[#ch]));
+    bitOr(bitOr(shl(rc, C[#sr]), shl(gc, C[#sg])), bitOr(shl(bc, C[#sb]), ac))
+}
+
+/// Extracts the red channel (`0..=255`) from a packed `RGBA8888` [rgba] integer.
+unpack_r(rgba: int) -> int = bitAnd(shr(rgba, C[#sr]), C[#ch]);
+
+/// Extracts the green channel (`0..=255`) from a packed `RGBA8888` [rgba] integer.
+unpack_g(rgba: int) -> int = bitAnd(shr(rgba, C[#sg]), C[#ch]);
+
+/// Extracts the blue channel (`0..=255`) from a packed `RGBA8888` [rgba] integer.
+unpack_b(rgba: int) -> int = bitAnd(shr(rgba, C[#sb]), C[#ch]);
+
+/// Extracts the alpha channel (`0..=255`) from a packed `RGBA8888` [rgba] integer.
+unpack_a(rgba: int) -> int = bitAnd(rgba, C[#ch]);
+
+/// Constructs an orthographic 2D [Vertex] at ([x], [y], [z]) with `inv_w = 1.0` from packed [rgba].
+vertex_2d(x: f64, y: f64, z: f64, rgba: int) -> Vertex = Vertex(
+    x:,
+    y:,
+    z:,
+    inv_w: 1.0,
+    r: f64(unpack_r(rgba)) / f64(C[#ch]),
+    g: f64(unpack_g(rgba)) / f64(C[#ch]),
+    b: f64(unpack_b(rgba)) / f64(C[#ch]),
+);
+
+/// Maps a [Vertex] whose `(x, y, z)` are in normalized device coordinates `[-1, 1]` onto a
+/// `[width] x [height]` Y-down viewport with depth in `[0.0, 1.0]`, preserving `inv_w` and RGB.
+ndc_to_screen(v: Vertex, width: int, height: int) -> Vertex = v with {
+    x = (v.x + 1.0) * 0.5 * f64(width),
+    y = (1.0 - v.y) * 0.5 * f64(height),
+    z = (v.z + 1.0) * 0.5,
+};
+
+/// Returns the default [RasterConfig]: `16x16` tiles, `#cullBack`, `#depthLess`, and `#shadeSmooth`.
+default_config() -> RasterConfig = RasterConfig(
+    tile_size: DEFAULT_TILE_SIZE,
+    cull: #cullBack,
+    depth: #depthLess,
+    shade: #shadeSmooth,
+);
+
+/// Evaluates the exact integer half-space edge function for directed edge `([ax], [ay]) -> ([bx], [by])` at
+/// sample point `([px], [py])`.
+edge_fn(ax: int, ay: int, bx: int, by: int, px: int, py: int) -> int = (px - ax) * (by - ay)
+    - (py - ay) * (bx - ax);
+
+/// Returns `true` iff directed edge `([ax], [ay]) -> ([bx], [by])` is a top or left edge in Y-down space for
+/// a positively oriented (`area2 > 0`) triangle.
+is_top_left_edge(ax: int, ay: int, bx: int, by: int) -> bool = ay == by && bx < ax || by > ay;
+
+/// Allocates a `[width] x [height]` [Framebuffer] cleared to [clear_rgba] and [clear_z].
+fb_new(width: int, height: int, clear_rgba: int, clear_z: f64) -> Framebuffer | RasterErr = if !valid_dim(
+    width,
+    height,
+) { #invalidDimensions } else if !is_fin(clear_z) { #nonFinite } else {
+    n = width * height;
+    Framebuffer(width:, height:, color: for _ in 0..<n { clear_rgba }, depth: for _ in 0..<n { clear_z })
+};
+
+/// Verifies [fb] dimensions, buffer lengths, and depth finiteness.
+verify_framebuffer(fb: Framebuffer) -> bool = if !valid_dim(fb.width, fb.height) { false } else {
+    n = fb.width * fb.height;
+    fb.color.len == n
+        && fb.depth.len == n
+        && loop i {
+            initial .ok = true;
+            while i < n && ok;
+            ok' = is_fin(fb.depth[i]);
+        }.ok
+};
+
+/// Clears all pixels and depths of [fb] to [clear_rgba] and [clear_z].
+fb_clear(fb: Framebuffer, clear_rgba: int, clear_z: f64) -> Framebuffer | RasterErr = if !verify_framebuffer(
+    fb,
+) { #corruptFramebuffer } else if !is_fin(clear_z) { #nonFinite } else {
+    fb_new(fb.width, fb.height, clear_rgba, clear_z)
+};
+
+/// Returns the packed `RGBA8888` pixel at `([x], [y])` in [fb], or `#outOfBounds` / `#corruptFramebuffer`.
+fb_get_pixel(fb: Framebuffer, x: int, y: int) -> int | RasterErr = if !verify_framebuffer(fb) {
+    #corruptFramebuffer
+} else if x < 0 || x >= fb.width || y < 0 || y >= fb.height { #outOfBounds } else {
+    fb.color[y * fb.width + x]
+};
+
+/// Returns the Z-buffer depth at `([x], [y])` in [fb], or `#outOfBounds` / `#corruptFramebuffer`.
+fb_get_depth(fb: Framebuffer, x: int, y: int) -> f64 | RasterErr = if !verify_framebuffer(fb) {
+    #corruptFramebuffer
+} else if x < 0 || x >= fb.width || y < 0 || y >= fb.height { #outOfBounds } else {
+    fb.depth[y * fb.width + x]
+};
+
+/// Computes a deterministic 31-bit FNV-1a checksum over [fb] dimensions and all `RGBA8888` pixels.
+fb_checksum(fb: Framebuffer) -> int = loop i {
+    initial .h = hash_step(hash_step(C[#fi], fb.width), fb.height);
+    while i < fb.color.len;
+    p = fb.color[i];
+    h' = hash_step(hash_step(h, shr(p, C[#sg])), bitAnd(p, C[#lm]));
+}.h;
+
+local setup_triangle(src_idx: int, tri: Triangle, width: int, height: int, cull: CullMode) -> SetupTri
+    | #culled {
+    (ax0, ay0) = (to_sub(tri.v0.x), to_sub(tri.v0.y));
+    (ax1, ay1) = (to_sub(tri.v1.x), to_sub(tri.v1.y));
+    (ax2, ay2) = (to_sub(tri.v2.x), to_sub(tri.v2.y));
+    raw_area = edge_fn(ax0, ay0, ax1, ay1, ax2, ay2);
+    drop = raw_area == 0
+        || match cull { #cullBack -> raw_area < 0, #cullFront -> raw_area > 0, #cullNone -> false };
+    if drop { #culled } else {
+        flip = raw_area < 0;
+        ot = if flip { Triangle(v0: tri.v0, v1: tri.v2, v2: tri.v1) } else { tri };
+        (x0, y0) = (ax0, ay0);
+        (x1, y1) = if flip { (ax2, ay2) } else { (ax1, ay1) };
+        (x2, y2) = if flip { (ax1, ay1) } else { (ax2, ay2) };
+        (min_sx, max_sx) = (min_i(x0, min_i(x1, x2)), max_i(x0, max_i(x1, x2)));
+        (min_sy, max_sy) = (min_i(y0, min_i(y1, y2)), max_i(y0, max_i(y1, y2)));
+        (lim_x, lim_y) = (
+            (width - 1) * SUBPIXEL_SCALE + SUBPIXEL_HALF,
+            (height - 1) * SUBPIXEL_SCALE + SUBPIXEL_HALF,
+        );
+        if max_sx < SUBPIXEL_HALF || max_sy < SUBPIXEL_HALF || min_sx > lim_x || min_sy > lim_y {
+            #culled
+        } else {
+            bias = (
+                if is_top_left_edge(x1, y1, x2, y2) { 0 } else { -1 },
+                if is_top_left_edge(x2, y2, x0, y0) { 0 } else { -1 },
+                if is_top_left_edge(x0, y0, x1, y1) { 0 } else { -1 },
+            );
+            bbox = (
+                clamp_i(floor_div_pos(min_sx, SUBPIXEL_SCALE), 0, width - 1),
+                clamp_i(floor_div_pos(max_sx, SUBPIXEL_SCALE), 0, width - 1),
+                clamp_i(floor_div_pos(min_sy, SUBPIXEL_SCALE), 0, height - 1),
+                clamp_i(floor_div_pos(max_sy, SUBPIXEL_SCALE), 0, height - 1),
+            );
+            flat_rgba = pack_rgba(f01_to_u8(ot.v0.r), f01_to_u8(ot.v0.g), f01_to_u8(ot.v0.b), C[#ch]);
+            inv_area = 1.0 / f64(if flip { -raw_area } else { raw_area });
+            SetupTri(src_idx:, pts: (x0, y0, x1, y1, x2, y2), inv_area:, bias:, bbox:, tri: ot, flat_rgba:)
+        }
+    }
+}
+
+local tile_overlaps_tri(st: SetupTri, px0: int, px1: int, py0: int, py1: int) -> bool {
+    (sx0, sx1) = (px0 * SUBPIXEL_SCALE + SUBPIXEL_HALF, px1 * SUBPIXEL_SCALE + SUBPIXEL_HALF);
+    (sy0, sy1) = (py0 * SUBPIXEL_SCALE + SUBPIXEL_HALF, py1 * SUBPIXEL_SCALE + SUBPIXEL_HALF);
+    (x0, y0, x1, y1, x2, y2) = st.pts;
+    (b0, b1, b2) = st.bias;
+    e0 = edge_fn(x1, y1, x2, y2, if y2 - y1 >= 0 { sx1 } else { sx0 }, if x2 - x1 <= 0 { sy1 } else { sy0 });
+    e1 = edge_fn(x2, y2, x0, y0, if y0 - y2 >= 0 { sx1 } else { sx0 }, if x0 - x2 <= 0 { sy1 } else { sy0 });
+    e2 = edge_fn(x0, y0, x1, y1, if y1 - y0 >= 0 { sx1 } else { sx0 }, if x1 - x0 <= 0 { sy1 } else { sy0 });
+    e0 + b0 >= 0 && e1 + b1 >= 0 && e2 + b2 >= 0
+}
+
+local build_setup_and_bins(dim: (int, int, int), cull: CullMode, tris: [Triangle]) -> (
+    [SetupTri],
+    [[int]],
+    TileBinning,
+) {
+    (width, height, ts) = dim;
+    (tx_cnt, ty_cnt) = ((width + ts - 1) div ts, (height + ts - 1) div ts);
+    setup_lp = loop i {
+        initial .st_list: [SetupTri] = [];
+        initial .culled = 0;
+        while i < tris.len;
+        match setup_triangle(i, tris[i], width, height, cull) {
+            #culled -> {
+                culled' = culled + 1;
+            },
+            st -> {
+                st_list*.push(st);
+            },
+        };
+    };
+    init_bins: [[int]] = for _ in 0..<tx_cnt * ty_cnt { [] };
+    bin_lp = loop ti {
+        initial .bins = init_bins;
+        initial .refs = 0;
+        while ti < setup_lp.st_list.len;
+        st = setup_lp.st_list[ti];
+        (min_px, max_px, min_py, max_py) = st.bbox;
+        (tx0, tx1, ty0, ty1) = (min_px div ts, max_px div ts, min_py div ts, max_py div ts);
+        ty_lp = loop dy {
+            initial .b1 = bins;
+            initial .r1 = refs;
+            while ty0 + dy <= ty1;
+            ty = ty0 + dy;
+            (py0, py1) = (ty * ts, min_i((ty + 1) * ts, height) - 1);
+            tx_lp = loop dx {
+                initial .b2 = b1;
+                initial .r2 = r1;
+                while tx0 + dx <= tx1;
+                tx = tx0 + dx;
+                tidx = ty * tx_cnt + tx;
+                if tidx >= 0
+                    && tidx < b2.len
+                    && tile_overlaps_tri(st, tx * ts, min_i((tx + 1) * ts, width) - 1, py0, py1) {
+                    (b2', r2') = (b2.set(tidx, b2[tidx].push(ti)), r2 + 1);
+                };
+            };
+            (b1', r1') = (tx_lp.b2, tx_lp.r2);
+        };
+        (bins', refs') = (ty_lp.b1, ty_lp.r1);
+    };
+    src_bins = for bi in 0..<bin_lp.bins.len {
+        for j in 0..<bin_lp.bins[bi].len { setup_lp.st_list[bin_lp.bins[bi][j]].src_idx }
+    };
+    (
+        setup_lp.st_list,
+        bin_lp.bins,
+        TileBinning(
+            tiles_x: tx_cnt,
+            tiles_y: ty_cnt,
+            active_tris: setup_lp.st_list.len,
+            culled_tris: setup_lp.culled,
+            binned_entries: bin_lp.refs,
+            tile_bins: src_bins,
+        ),
+    )
+}
+
+/// Runs triangle setup, culling, and conservative accept-corner tile binning for [tris] over a
+/// `[width] x [height]` viewport partitioned into `[tile_size] x [tile_size]` tiles.
+bin_triangles(width: int, height: int, tile_size: int, cull: CullMode, tris: [Triangle]) -> TileBinning
+    | RasterErr = if !valid_dim(width, height) { #invalidDimensions } else if tile_size <= 0
+    || tile_size > MAX_TILE_SIZE { #invalidTileSize } else if !all_tris_valid(tris) { #nonFinite } else {
+    (_, _, binning) = build_setup_and_bins((width, height, tile_size), cull, tris);
+    binning
+};
+
+local shade_pixel(st: SetupTri, e0: int, e1: int, e2: int, shade: ShadeMode) -> int = match shade {
+    #shadeFlat -> st.flat_rgba,
+    #shadeSmooth -> {
+        (v0, v1, v2) = (st.tri.v0, st.tri.v1, st.tri.v2);
+        (pw0, pw1, pw2) = (
+            f64(e0) * st.inv_area * v0.inv_w,
+            f64(e1) * st.inv_area * v1.inv_w,
+            f64(e2) * st.inv_area * v2.inv_w,
+        );
+        wsum = pw0 + pw1 + pw2;
+        if wsum > 0.0 {
+            inv_s = 1.0 / wsum;
+            rr = (pw0 * v0.r + pw1 * v1.r + pw2 * v2.r) * inv_s;
+            gg = (pw0 * v0.g + pw1 * v1.g + pw2 * v2.g) * inv_s;
+            bb = (pw0 * v0.b + pw1 * v1.b + pw2 * v2.b) * inv_s;
+            pack_rgba(f01_to_u8(rr), f01_to_u8(gg), f01_to_u8(bb), C[#ch])
+        } else { st.flat_rgba }
+    },
+};
+
+local raster_tri_in_rect(
+    acc: TileAcc,
+    width: int,
+    st: SetupTri,
+    cfg: RasterConfig,
+    rect: (int, int, int, int),
+) -> TileAcc {
+    (rx0, rx1, ry0, ry1) = rect;
+    (x0, y0, x1, y1, x2, y2) = st.pts;
+    (b0, b1, b2) = st.bias;
+    (sx0, sy0) = (rx0 * SUBPIXEL_SCALE + SUBPIXEL_HALF, ry0 * SUBPIXEL_SCALE + SUBPIXEL_HALF);
+    (dx0, dy0) = ((y2 - y1) * SUBPIXEL_SCALE, (x1 - x2) * SUBPIXEL_SCALE);
+    (dx1, dy1) = ((y0 - y2) * SUBPIXEL_SCALE, (x2 - x0) * SUBPIXEL_SCALE);
+    (dx2, dy2) = ((y1 - y0) * SUBPIXEL_SCALE, (x0 - x1) * SUBPIXEL_SCALE);
+    y_lp = loop dy {
+        initial .col = acc.color;
+        initial .dep = acc.depth;
+        initial .wr = acc.written;
+        initial .rj = acc.rejected;
+        initial .re0 = edge_fn(x1, y1, x2, y2, sx0, sy0);
+        initial .re1 = edge_fn(x2, y2, x0, y0, sx0, sy0);
+        initial .re2 = edge_fn(x0, y0, x1, y1, sx0, sy0);
+        while ry0 + dy <= ry1;
+        row_base = (ry0 + dy) * width;
+        x_lp = loop dx {
+            initial .c1 = col;
+            initial .d1 = dep;
+            initial .w1 = wr;
+            initial .j1 = rj;
+            initial .e0 = re0;
+            initial .e1 = re1;
+            initial .e2 = re2;
+            while rx0 + dx <= rx1;
+            if e0 + b0 >= 0 && e1 + b1 >= 0 && e2 + b2 >= 0 {
+                idx = row_base + rx0 + dx;
+                if idx >= 0 && idx < c1.len && idx < d1.len {
+                    z = (f64(e0) * st.tri.v0.z + f64(e1) * st.tri.v1.z + f64(e2) * st.tri.v2.z) * st.inv_area;
+                    pass = match cfg.depth {
+                        #depthLess -> z < d1[idx],
+                        #depthLessEq -> z <= d1[idx],
+                        #depthAlways -> true,
+                    };
+                    if pass {
+                        (c1', d1', w1') = (
+                            c1.set(idx, shade_pixel(st, e0, e1, e2, cfg.shade)),
+                            d1.set(idx, z),
+                            w1 + 1,
+                        );
+                    } else {
+                        j1' = j1 + 1;
+                    };
+                };
+            };
+            (e0', e1', e2') = (e0 + dx0, e1 + dx1, e2 + dx2);
+        };
+        (col', dep', wr', rj') = (x_lp.c1, x_lp.d1, x_lp.w1, x_lp.j1);
+        (re0', re1', re2') = (re0 + dy0, re1 + dy1, re2 + dy2);
+    };
+    TileAcc(color: y_lp.col, depth: y_lp.dep, written: y_lp.wr, rejected: y_lp.rj)
+}
+
+/// Renders [tris] into [fb] using deterministic tile binning and incremental fixed-point edge-function
+/// rasterization configured by [cfg], returning the updated framebuffer and [RasterStats].
+render_scene(fb: Framebuffer, tris: [Triangle], cfg: RasterConfig) -> RenderResult
+    | RasterErr = if !verify_framebuffer(fb) { #corruptFramebuffer } else if cfg.tile_size <= 0
+    || cfg.tile_size > MAX_TILE_SIZE { #invalidTileSize } else if !all_tris_valid(tris) { #nonFinite } else {
+    (st_list, raw_bins, binning) = build_setup_and_bins((fb.width, fb.height, cfg.tile_size), cfg.cull, tris);
+    (ts, tx_cnt) = (cfg.tile_size, binning.tiles_x);
+    lp = loop tidx {
+        initial .acc = TileAcc(color: fb.color, depth: fb.depth, written: 0, rejected: 0);
+        initial .touched = 0;
+        while tidx < raw_bins.len;
+        bin = raw_bins[tidx];
+        if bin.len > 0 {
+            (tx0, ty0) = (tidx mod tx_cnt * ts, tidx div tx_cnt * ts);
+            (tx1, ty1) = (min_i(tx0 + ts, fb.width) - 1, min_i(ty0 + ts, fb.height) - 1);
+            acc' = loop bi {
+                initial .a = acc;
+                while bi < bin.len;
+                st_i = bin[bi];
+                if st_i >= 0 && st_i < st_list.len {
+                    st = st_list[st_i];
+                    (min_px, max_px, min_py, max_py) = st.bbox;
+                    (rx0, rx1, ry0, ry1) = (
+                        max_i(tx0, min_px),
+                        min_i(tx1, max_px),
+                        max_i(ty0, min_py),
+                        min_i(ty1, max_py),
+                    );
+                    if rx0 <= rx1 && ry0 <= ry1 {
+                        a' = raster_tri_in_rect(a, fb.width, st, cfg, (rx0, rx1, ry0, ry1));
+                    };
+                };
+            }.a;
+            touched' = touched + 1;
+        };
+    };
+    RenderResult(
+        fb: Framebuffer(width: fb.width, height: fb.height, color: lp.acc.color, depth: lp.acc.depth),
+        stats: RasterStats(
+            triangles_submitted: tris.len,
+            triangles_active: binning.active_tris,
+            triangles_culled: binning.culled_tris,
+            tiles_touched: lp.touched,
+            binned_entries: binning.binned_entries,
+            pixels_written: lp.acc.written,
+            depth_rejected: lp.acc.rejected,
+        ),
+    )
+};
