@@ -1,9 +1,9 @@
-//! Pure-Zed multi-module workspace loader, `zed.manifest` root resolver, and binary artifact emitter for
-//! `zed/selfhost/zedc_full/` (`PortCaps = []`).
+//! Pure-Zed multi-module workspace loader, `zed.manifest`/`zed.toml` root resolver, and binary artifact
+//! emitter for `zed/selfhost/zedc_full/` (`PortCaps = []`).
 //!
-//! Reuses `zedc_full.path_manifest`, `driver.workspace_loader`, `resolve.units`, `resolve.export_hash`, and
-//! `syntax.parser` to load transitive `.zed` closures into `Map(Utf8String, Utf8String)` for `zedc_main_run`
-//! and `full_pipeline` compilation.
+//! Reuses `zedc_full.path_manifest`, `zedc_full.workspace_loader_pkg`, `driver.workspace_loader`,
+//! `resolve.units`, `resolve.export_hash`, and `syntax.parser` to load transitive package-scoped `.zed`
+//! closures into `Map(Utf8String, Utf8String)` for `zedc_main_run` and `full_pipeline` compilation.
 
 import driver.pin_ops.{UnitImportPinSite};
 import driver.workspace_loader.{LoadedUnit, PackageConfig, load_virtual_workspace, package_config_default};
@@ -11,6 +11,7 @@ import intern.interner.{StringInterner, interner_new};
 import resolve.deps.intern as res_intern;
 import resolve.deps.mini_parse.{parse_top_header_module};
 import resolve.export_hash.{compute_unit_export_address};
+import resolve.model.{UnitId};
 import resolve.units.{
     UnitGraph,
     unit_graph_add_import,
@@ -22,16 +23,25 @@ import span.source_file.{utf8_byte_slice};
 import span.types.{file_id_new};
 import syntax.error.{syntax_error_display};
 import syntax.parser.{parse_module_with_mode};
-import zedc_full.path_manifest.{normalize_fs_path, parse_manifest_dep_roots};
+import zedc_full.path_manifest.{canonicalize_import_mod, normalize_fs_path, parse_manifest_dep_roots};
 import zedc_full.workspace_loader_pins.{
+    ParsedImport,
     build_import_spec,
     extract_syntax_imports,
     intern_res_segs,
-    read_manifest_and_pins,
-    resolve_mod_target,
     verify_inline_pins_strict,
     wl_join_path,
     wl_join_segs,
+};
+import zedc_full.workspace_loader_pkg.{
+    assign_scoped_mod_name,
+    collect_import_raw_spans,
+    has_pkg_manifest,
+    load_pkg_dep_roots,
+    pkg_scope_key,
+    read_root_manifest_and_pins,
+    resolve_pkg_scoped_target,
+    rewrite_module_import_paths,
 };
 import zedc_full.workspace_types as wt;
 
@@ -96,8 +106,8 @@ local split_dir_and_stem(raw: Utf8String) -> (Utf8String, Utf8String) {
     }
 }
 
-/// Walks ancestors of [start_dir] locating the nearest `zed.manifest` root and computing the dotted module
-/// name relative to it.
+/// Walks ancestors of [start_dir] locating the nearest `zed.manifest`/`zed.toml` root and computing the
+/// dotted module name relative to it.
 local find_manifest_root_and_mod(start_dir: Utf8String, stem: Utf8String, fs: FsBridge) -> (
     Utf8String,
     Utf8String,
@@ -109,7 +119,7 @@ local find_manifest_root_and_mod(start_dir: Utf8String, stem: Utf8String, fs: Fs
         initial .found = false;
         initial .done = false;
         while !done && !found;
-        if wt.fs_exists(fs, wl_join_path(cur, "zed.manifest")) {
+        if has_pkg_manifest(cur, fs) {
             found' = true;
         } else if cur == "." || cur == "/" || cur == "" {
             done' = true;
@@ -139,7 +149,7 @@ local find_sibling_libzed(base_dir: Utf8String, fs: FsBridge) -> Utf8String = lo
     initial .done = false;
     while !done && hit == "";
     cand = wl_join_path(cur, "libzed");
-    if wt.fs_exists(fs, wl_join_path(cand, "zed.manifest")) {
+    if has_pkg_manifest(cand, fs) {
         hit' = cand;
     } else if cur == "." || cur == "/" || cur == "" {
         done' = true;
@@ -149,11 +159,15 @@ local find_sibling_libzed(base_dir: Utf8String, fs: FsBridge) -> Utf8String = lo
     };
 }.hit;
 
-/// Accumulator state for iterative BFS transitive multi-module workspace discovery.
+/// Accumulator state for iterative BFS transitive package-scoped multi-module workspace discovery.
 local struct BfsAcc {
     queue: [(Utf8String, Utf8String, Utf8String, bool)],
     files: Map(Utf8String, Utf8String),
     srcs: Map(Utf8String, Utf8String),
+    scope_to_mod: Map(Utf8String, Utf8String),
+    used_mods: Set(Utf8String),
+    pkg_ids: Map(Utf8String, int),
+    pkg_deps: Map(Utf8String, Map(Utf8String, Utf8String)),
     units: [LoadedUnit],
     known: Set(Utf8String),
     avail: [Utf8String],
@@ -163,8 +177,86 @@ local struct BfsAcc {
     err: WorkspaceLoadError | #none,
 }
 
-/// Processes one parsed unit inside BFS closure, recording its `LoadedUnit`, `UnitGraph` edges, and newly
-/// discovered imports.
+/// Result of wiring one unit's package-scoped imports into the `UnitGraph` and BFS queue.
+local struct WiredImports {
+    g: UnitGraph,
+    r: res_intern.StringInterner,
+    sites: [UnitImportPinSite],
+    q: [(Utf8String, Utf8String, Utf8String, bool)],
+    s2m: Map(Utf8String, Utf8String),
+    um: Set(Utf8String),
+    pids: Map(Utf8String, int),
+    edits: [(int, int, Utf8String, Utf8String)],
+}
+
+/// Resolves and wires all imports of [mname] in [pkg_root] into `UnitGraph`, BFS queue, and rewrite edits.
+local wire_unit_imports(
+    acc: BfsAcc,
+    g1: UnitGraph,
+    rit2: res_intern.StringInterner,
+    uid: UnitId,
+    mname: Utf8String,
+    pkg_root: Utf8String,
+    is_dep: bool,
+    base_dir: Utf8String,
+    cur_dep_roots: Map(Utf8String, Utf8String),
+    libzed_root: Utf8String,
+    imps: [ParsedImport],
+    raw_spans: [(int, int, Utf8String)],
+    fs: FsBridge,
+) -> WiredImports {
+    w = loop k {
+        initial .g = g1;
+        initial .r = rit2;
+        initial .sites: [UnitImportPinSite] = [];
+        initial .q = acc.queue;
+        initial .s2m = acc.scope_to_mod;
+        initial .um = acc.used_mods;
+        initial .pids = acc.pkg_ids;
+        initial .edits: [(int, int, Utf8String, Utf8String)] = [];
+        while k < imps.len;
+        imp = imps[k];
+        (tp, tr, td) = resolve_pkg_scoped_target(
+            pkg_root,
+            is_dep,
+            cur_dep_roots,
+            libzed_root,
+            imp.dotted,
+            fs,
+        );
+        (tmod, s2m1, um1, pids1, is_new) = assign_scoped_mod_name(
+            s2m,
+            um,
+            pids,
+            base_dir,
+            tr,
+            td,
+            tp,
+            imp.dotted,
+            fs,
+        );
+        (r1, spec) = build_import_spec(r, imp with { dotted = tmod });
+        g' = unit_graph_add_import(g, uid, spec);
+        r' = r1;
+        s2m' = s2m1;
+        um' = um1;
+        pids' = pids1;
+        sites*.push(UnitImportPinSite(dotted: tmod, span: imp.span, pin_literal: imp.pin_literal));
+        if is_new && tmod != mname {
+            q*.push((tmod, tp, tr, td));
+        };
+        if k < raw_spans.len {
+            (ds, de, raw_m) = raw_spans[k];
+            if tmod != canonicalize_import_mod(mname, raw_m) {
+                edits*.push((ds, de, raw_m, tmod));
+            };
+        };
+    };
+    WiredImports(g: w.g, r: w.r, sites: w.sites, q: w.q, s2m: w.s2m, um: w.um, pids: w.pids, edits: w.edits)
+}
+
+/// Processes one parsed unit inside BFS closure, recording its package-scoped `LoadedUnit`, `UnitGraph`
+/// edges, rewritten import paths (only when disambiguating shadowed modules), and newly discovered imports.
 local step_loaded_unit(
     acc: BfsAcc,
     mname: Utf8String,
@@ -173,7 +265,7 @@ local step_loaded_unit(
     is_dep: bool,
     text: Utf8String,
     base_dir: Utf8String,
-    dep_roots: Map(Utf8String, Utf8String),
+    cur_dep_roots: Map(Utf8String, Utf8String),
     libzed_root: Utf8String,
     fs: FsBridge,
 ) -> BfsAcc {
@@ -183,42 +275,35 @@ local step_loaded_unit(
         acc with { it = it1, err = #parseErr(mname, syntax_error_display(parsed.errors[0])) }
     } else {
         imps = extract_syntax_imports(mname, parsed.arena, parsed.top_decls, it1);
+        raw_spans = collect_import_raw_spans(parsed.arena, parsed.top_decls, it1);
         (rit1, hdr_out) = parse_top_header_module(fid, text, acc.rit);
         exp_addr = compute_unit_export_address(hdr_out.arena, hdr_out.top_decls, rit1);
         segs = mname.split(".");
         (rit2, sym_segs) = intern_res_segs(rit1, segs);
         (g1, uid) = unit_graph_add_unit(acc.graph, sym_segs);
-        wired = loop k {
-            initial .g = g1;
-            initial .r = rit2;
-            initial .sites: [UnitImportPinSite] = [];
-            initial .q = acc.queue;
-            while k < imps.len;
-            imp = imps[k];
-            (r1, spec) = build_import_spec(r, imp);
-            g' = unit_graph_add_import(g, uid, spec);
-            r' = r1;
-            sites*.push(UnitImportPinSite(dotted: imp.dotted, span: imp.span, pin_literal: imp.pin_literal));
-            if !acc.srcs.contains(imp.dotted) && imp.dotted != mname {
-                (tp, tr, td) = resolve_mod_target(
-                    base_dir,
-                    pkg_root,
-                    is_dep,
-                    dep_roots,
-                    libzed_root,
-                    imp.dotted,
-                    fs,
-                );
-                q*.push((imp.dotted, tp, tr, td));
-            };
-        };
+        wired = wire_unit_imports(
+            acc,
+            g1,
+            rit2,
+            uid,
+            mname,
+            pkg_root,
+            is_dep,
+            base_dir,
+            cur_dep_roots,
+            libzed_root,
+            imps,
+            raw_spans,
+            fs,
+        );
+        eff_text = rewrite_module_import_paths(text, wired.edits);
         lu = LoadedUnit(
             id: uid,
             path: segs,
             dotted: mname,
             file_id: fid,
             disk_path: fpath,
-            source: text,
+            source: eff_text,
             package_root: pkg_root,
             is_dependency: is_dep,
             is_prelude: false,
@@ -229,7 +314,10 @@ local step_loaded_unit(
         acc with {
             queue = wired.q,
             files = acc.files.set(fpath, text),
-            srcs = acc.srcs.set(mname, text),
+            srcs = acc.srcs.set(mname, eff_text),
+            scope_to_mod = wired.s2m,
+            used_mods = wired.um,
+            pkg_ids = wired.pids,
             units = acc.units.push(lu),
             known = acc.known.insert(fpath),
             avail = acc.avail.push(mname),
@@ -299,8 +387,8 @@ local finalize_workspace(
     e -> #err(e),
 };
 
-/// Loads [entry_path] and all transitively imported `.zed` units across `zed.manifest` `[dependencies]` roots
-/// and sibling `libzed/zed.manifest` into a [LoadedFullWorkspace].
+/// Loads [entry_path] and all transitively imported `.zed` units across per-package `zed.manifest`/`zed.toml`
+/// `[dependencies]` roots and sibling `libzed` into a package-scoped [LoadedFullWorkspace].
 load_full_workspace(entry_path: Utf8String, fs: FsBridge, cfg: PackageConfig) -> #ok(LoadedFullWorkspace)
     | #err(WorkspaceLoadError) {
     norm_entry = normalize_fs_path(entry_path);
@@ -309,7 +397,7 @@ load_full_workspace(entry_path: Utf8String, fs: FsBridge, cfg: PackageConfig) ->
     } else { norm_entry };
     (raw_dir, raw_stem) = split_dir_and_stem(norm_entry);
     (base_dir, entry_mod, has_manifest) = find_manifest_root_and_mod(raw_dir, raw_stem, fs);
-    match read_manifest_and_pins(base_dir, has_manifest, fs) {
+    match read_root_manifest_and_pins(base_dir, has_manifest, fs) {
         #err(e) -> #err(e),
         #ok((m_opt, pins_opt)) -> {
             dep_roots = match m_opt { #none -> Map(), #some(mt) -> parse_manifest_dep_roots(base_dir, mt) };
@@ -317,10 +405,16 @@ load_full_workspace(entry_path: Utf8String, fs: FsBridge, cfg: PackageConfig) ->
             libzed_root = if dep_roots.contains(lz_key) { dep_roots.get(lz_key) } else {
                 find_sibling_libzed(base_dir, fs)
             };
+            norm_base = normalize_fs_path(base_dir);
+            root_skey = pkg_scope_key(base_dir, eff_entry);
             init_acc = BfsAcc(
                 queue: [(entry_mod, eff_entry, base_dir, false)],
                 files: Map(),
                 srcs: Map(),
+                scope_to_mod: Map().set(root_skey, entry_mod),
+                used_mods: Set().insert(entry_mod),
+                pkg_ids: Map().set(norm_base, 0),
+                pkg_deps: Map().set(norm_base, dep_roots),
                 units: [],
                 known: Set(),
                 avail: [],
@@ -334,20 +428,23 @@ load_full_workspace(entry_path: Utf8String, fs: FsBridge, cfg: PackageConfig) ->
                 while idx < a.queue.len && a.err is #none;
                 (mname, fpath, pkg_root, is_dep) = a.queue[idx];
                 a' = if a.srcs.contains(mname) { a } else {
-                    match wt.fs_read(fs, fpath) {
-                        #err(msg) -> a with { err = #ioErr(msg) },
-                        #ok(text) -> step_loaded_unit(
-                            a,
-                            mname,
-                            fpath,
-                            pkg_root,
-                            is_dep,
-                            text,
-                            base_dir,
-                            dep_roots,
-                            libzed_root,
-                            fs,
-                        ),
+                    match load_pkg_dep_roots(pkg_root, a.pkg_deps, fs) {
+                        #err(e) -> a with { err = e },
+                        #ok((pdeps1, cur_deps)) -> match wt.fs_read(fs, fpath) {
+                            #err(msg) -> a with { pkg_deps = pdeps1, err = #ioErr(msg) },
+                            #ok(text) -> step_loaded_unit(
+                                a with { pkg_deps = pdeps1 },
+                                mname,
+                                fpath,
+                                pkg_root,
+                                is_dep,
+                                text,
+                                base_dir,
+                                cur_deps,
+                                libzed_root,
+                                fs,
+                            ),
+                        },
                     }
                 };
             }.a;
