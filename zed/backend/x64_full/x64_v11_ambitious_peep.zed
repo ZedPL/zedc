@@ -1,0 +1,387 @@
+//! Standalone post-regalloc x86-64 peephole & hot-loop cleanup (`PortCaps = []`) targeting the top 4
+//! empirically observed hot-loop wastes across our 5 ambitious C99-vs-Zed benchmarks:
+//! 1. Short-window `[rbp-disp]` spill-reload bypass, producer retargeting & cross-domain STLF,
+//! 2. Cross-domain GPR <-> XMM <-> memory load/store/xfer fusion & round-trip cancellation,
+//! 3. Path-sensitive EBB known-zero / non-zero / constant `test`/`cmp`+`jcc` folding, and
+//! 4. `setcc+movzx+[xor/mov]+test+cmovcc` fusion & `*2/*3/*5/*9/pow2` `imul` -> `lea_sib`/`shl`. Skips
+//!    `@cryptosafe` verbatim; preserves exact `RFLAGS`, branch target labels, fixups, and relocations.
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, gi, si};
+import inst.{OP, X64Inst, inst_mem, inst_rr, inst_zero};
+import lower.{UnitImage};
+import x64_peephole.{X64PeepOut, peep_build_pin_info, peep_decode_with_pcs};
+import x64_v11_ambitious_peep_helpers.{
+    V11Ctx,
+    V11_K,
+    v11_hop,
+    v11_is_bar,
+    v11_neg8,
+    v11_pass_br_cmov_lea,
+    v11_reenc,
+    v11_rhit,
+};
+import x64_v2_opt_helpers.{
+    V2_K,
+    v2_check_frame_and_reads,
+    v2_compute_cfg_live_33,
+    v2_get_x,
+    v2_is_fp,
+    v2_rbit,
+    v2_si_x,
+    v2_xbit,
+};
+
+/// Per-rule rewrite counts reported by `x64_v11_ambitious_peep_stream` and `x64_v11_ambitious_peep_unit`.
+struct X64V11PeepStats {
+    spills_bypassed: int,
+    xdomain_fused: int,
+    branches_folded: int,
+    cmov_lea_fused: int,
+    insts_saved: int,
+}
+
+local struct Byp { kp: [int], o: [X64Inst], md: [int], ps: [int], dty: int, b: int, x: int, s: int }
+
+local mk_st(a: int, b: int, c: int, d: int, e: int) -> X64V11PeepStats = X64V11PeepStats(
+    spills_bypassed: a,
+    xdomain_fused: b,
+    branches_folded: c,
+    cmov_lea_fused: d,
+    insts_saved: e,
+);
+
+/// Returns zero-initialized V11 ambitious peephole statistics.
+x64_v11_peep_stats_zero() -> X64V11PeepStats = mk_st(0, 0, 0, 0, 0);
+
+// --- 1. Rule 1: Short-Window `[rbp-disp]` Spill-Reload Bypass, Retargeting & Cross-Domain STLF ---
+
+local slot_dead(cx: V11Ctx, rd: Map(int, int), j: int, d: int) -> (bool, int) = if (rd.get(d)
+    else #notFound -> @sentinel 2)
+    == 1 { (true, -1) } else {
+    sc = loop {
+        initial i = j + 1;
+        initial .dn = false;
+        initial .dd = false;
+        initial .ki = -1;
+        while i < cx.ds.insts.len && !dn;
+        (ins, op) = (cx.ds.insts[i], cx.ds.insts[i].op);
+        ld = (op == OP[#load_mem] || op == OP[#movsd_load]) && v11_neg8(ins.src, ins.disp) && ins.disp == d;
+        if gi(cx.pi.is_lbl, i, 0) != 0 || v11_is_bar(op) || op >= EXT_OP[#movaps_load] || ld {
+            dn' = true;
+        } else if v11_hop(V11_K[#st], 1048576, op) && v11_neg8(ins.dst, ins.disp) && ins.disp == d {
+            (dd', ki', dn') = (true, i, true);
+        };
+        i' = i + 1;
+    };
+    (sc.dd, sc.ki)
+};
+
+local find_byp(cx: V11Ctx, b: Byp, k: int, d: int, rs: int, ixs: bool) -> (int, bool, bool, bool) {
+    sc = loop s {
+        initial .hit = -1;
+        initial .xl = false;
+        initial .sf = false;
+        initial .df = false;
+        initial .stop = false;
+        while s < 12 && k + 1 + s < b.o.len && hit < 0 && !stop;
+        j = k + 1 + s;
+        if gi(cx.pi.is_lbl, j, 0) != 0 {
+            stop' = true;
+        } else if gi(b.kp, j, 0) != 0 {
+            (ins, op) = (v2_get_x(b.o, j), v2_get_x(b.o, j).op);
+            ld = (op == OP[#load_mem] || op == OP[#movsd_load])
+                && v11_neg8(ins.src, ins.disp)
+                && ins.disp == d;
+            sw = v11_hop(V11_K[#st], 1048576, op)
+                && v11_neg8(ins.dst, ins.disp)
+                && (ins.disp == d || op == EXT_OP[#movaps_store]);
+            if v11_is_bar(op) || sw || op == EXT_OP[#movaps_load] {
+                stop' = true;
+            } else if ld && gi(cx.pi.pinned, j, 0) == 0 && (op == OP[#movsd_load] || !v2_is_fp(ins.dst)) {
+                ixl = op == OP[#movsd_load];
+                ck = loop t {
+                    initial .so = true;
+                    initial .do = true;
+                    while k + 1 + t < j;
+                    if gi(b.kp, k + 1 + t, 0) != 0 {
+                        ti = v2_get_x(b.o, k + 1 + t);
+                        (so', do') = (
+                            so && !v11_rhit(ti, rs, ixs, true),
+                            do && !v11_rhit(ti, ins.dst, ixl, ixs == ixl && ins.dst == rs),
+                        );
+                    };
+                };
+                (hit', xl', sf', df', stop') = (j, ixl, ck.so, ck.do, true);
+            } else if ld {
+                stop' = true;
+            };
+        };
+    };
+    (sc.hit, sc.xl, sc.sf, sc.df)
+}
+
+local step_byp(cx: V11Ctx, rdc: Map(int, int), b0: Byp, k: int) -> Byp {
+    b = if gi(cx.pi.is_lbl, k, 0) != 0 then b0 with { dty = 0 } else b0;
+    (ins, op) = (v2_get_x(b.o, k), v2_get_x(b.o, k).op);
+    (ig, ix) = (op == OP[#store_mem] && !v2_is_fp(ins.src), op == OP[#movsd_store]);
+    ok0 = gi(b.kp, k, 0) != 0 && gi(cx.pi.pinned, k, 0) == 0 && gi(b.ps, k, 0) == 0 && (ig || ix);
+    (j, xl, sf, df) = if ok0 && v11_neg8(ins.dst, ins.disp) then find_byp(
+        cx,
+        b,
+        k,
+        ins.disp,
+        ins.src,
+        ix,
+    ) else (-1, false, false, false);
+    if j < 0 { b } else {
+        (rd, same) = (v2_get_x(b.o, j).dst, ix == xl);
+        (db, sb) = (
+            if xl then v2_xbit(rd) else v2_rbit(rd),
+            if ix then v2_xbit(ins.src) else v2_rbit(ins.src),
+        );
+        (sd, ki) = slot_dead(cx, rdc, j, ins.disp);
+        b1 = if ki >= 0 then b with { ps = si(b.ps, ki, 1) } else b;
+        mop = if same { if ix then OP[#movsd_rr] else OP[#mov_rr] } else if xl { OP[#movq_xmm_gpr] } else {
+            OP[#movq_gpr_xmm]
+        };
+        (db_i, dx_i) = (if same then 1 else 0, if same then 0 else 1);
+        if sf && (same && rd == ins.src || !same || !sd) {
+            (ej, ek) = (same && rd == ins.src, sd && (same && rd == ins.src || !same));
+            k1 = if ej then si(b1.kp, j, 0) else b1.kp;
+            (k2, o2, m2) = (
+                if ek then si(k1, k, 0) else k1,
+                if ej then b1.o else v2_si_x(b1.o, j, inst_rr(mop, rd, ins.src)),
+                if ej then b1.md else si(b1.md, j, 1),
+            );
+            b1 with {
+                kp = k2,
+                o = o2,
+                md = m2,
+                b = b1.b + db_i,
+                x = b1.x + dx_i,
+                s = b1.s + (if ej then 1 else 0) + (if ek then 1 else 0),
+            }
+        } else if df && sd && bitAnd(b1.dty, db) == 0 {
+            p = v2_get_x(b1.o, k - 1);
+            pp = same
+                && p.dst == ins.src
+                && (if ix then v11_hop(V11_K[#px], 0, p.op) else v11_hop(V11_K[#pg], 1024, p.op));
+            pk = pp
+                && k > 0
+                && gi(b1.kp, k - 1, 0) != 0
+                && gi(b1.md, k - 1, 0) == 0
+                && gi(cx.pi.is_lbl, k, 0) == 0
+                && gi(cx.pi.pinned, k - 1, 0) == 0
+                && bitAnd(gi(cx.cl.la, k, V2_K[#all33]), sb) == 0;
+            sm = pk && (p.op == OP[#mov_rr] || p.op == OP[#movsd_rr]) && p.src == rd;
+            k1 = if pk then si(si(b1.kp, k, 0), j, 0) else si(b1.kp, j, 0);
+            (ti, ni) = (
+                if pk then k - 1 else k,
+                if pk then p with { dst = rd } else inst_rr(mop, rd, ins.src),
+            );
+            (k2, o2, m2) = (
+                if sm then si(k1, k - 1, 0) else k1,
+                if sm then b1.o else v2_si_x(b1.o, ti, ni),
+                if sm then b1.md else si(b1.md, ti, 1),
+            );
+            b1 with {
+                kp = k2,
+                o = o2,
+                md = m2,
+                dty = bitOr(b1.dty, db),
+                b = b1.b + db_i,
+                x = b1.x + dx_i,
+                s = b1.s + (if sm then 3 else if pk then 2 else 1),
+            }
+        } else { b }
+    }
+}
+
+local pass_spill_bypass(cx: V11Ctx) -> (X64PeepOut, int, int, int) {
+    (ok_f, _) = v2_check_frame_and_reads(cx.ds.insts);
+    if !ok_f || !cx.cl.ok { (cx.u, 0, 0, 0) } else {
+        m = cx.ds.insts.len;
+        rdc = loop k {
+            initial .mp: Map(int, int) = Map();
+            while k < m;
+            (ins, op) = (cx.ds.insts[k], cx.ds.insts[k].op);
+            if (op == OP[#load_mem] || op == OP[#movsd_load]) && v11_neg8(ins.src, ins.disp) {
+                mp' = mp.set(ins.disp, (mp.get(ins.disp) else #notFound -> @sentinel 0) + 1);
+            } else if op >= EXT_OP[#movaps_load]
+                && v11_neg8(if op == EXT_OP[#movaps_load] then ins.src else ins.dst, ins.disp) {
+                mp' = mp.set(ins.disp, 2).set(ins.disp + 8, 2);
+            };
+        }.mp;
+        b0 = Byp(
+            kp: fill_ints(m, 1),
+            o: cx.ds.insts,
+            md: fill_ints(m, 0),
+            ps: fill_ints(m, 0),
+            dty: 0,
+            b: 0,
+            x: 0,
+            s: 0,
+        );
+        r = loop k {
+            initial .b = b0;
+            while k < m;
+            b' = step_byp(cx, rdc, b, k);
+        }.b;
+        v11_reenc(cx, r.kp, r.o, fill_ints(cx.u.fix_blks.len, 0), r.b, r.x, r.s)
+    }
+}
+
+// --- 2. Rule 2: Cross-Domain GPR <-> XMM <-> Memory Fusion & Round-Trip Cancellation ---
+
+local try_xdom(cx: V11Ctx, out: [X64Inst], kp: [int], ok_f: bool, k: int) -> (int, X64Inst, bool) {
+    (cur, nop) = (v2_get_x(out, k), inst_zero(OP[#nop]));
+    o0 = cur.op;
+    kd = if o0 == OP[#load_mem] && !v2_is_fp(cur.dst) then 1 else if o0 == OP[#movsd_load] then 2 else if o0
+        == OP[#movq_gpr_xmm]
+        && !v2_is_fp(cur.dst) then 3 else if o0 == OP[#movq_xmm_gpr] && !v2_is_fp(cur.src) then 4 else 0;
+    if kd == 0 { (-1, nop, false) } else {
+        (tr, tx, sr, sx) = (cur.dst, kd == 2 || kd == 4, cur.src, kd == 3);
+        loc = (kd == 1 || kd == 2) && ok_f && v11_neg8(cur.src, cur.disp);
+        sc = loop s {
+            initial .hit = -1;
+            initial .rep = nop;
+            initial .dj = false;
+            initial .stop = false;
+            while s < 6 && k + 1 + s < out.len && hit < 0 && !stop;
+            j = k + 1 + s;
+            if gi(cx.pi.is_lbl, j, 0) != 0 {
+                stop' = true;
+            } else if gi(kp, j, 0) != 0 {
+                (ji, o1) = (v2_get_x(out, j), v2_get_x(out, j).op);
+                tb = if tx then v2_xbit(tr) else v2_rbit(tr);
+                can = gi(cx.pi.pinned, j, 0) == 0
+                    && bitAnd(gi(cx.cl.la, j, V2_K[#all33]), tb) == 0
+                    && ji.src == tr;
+                rp1 = if !can then nop else if kd == 1 && o1 == OP[#movq_xmm_gpr] then inst_mem(
+                    OP[#movsd_load],
+                    ji.dst,
+                    sr,
+                    cur.disp,
+                ) else if kd == 2 && o1 == OP[#movq_gpr_xmm] && !v2_is_fp(ji.dst) then inst_mem(
+                    OP[#load_mem],
+                    ji.dst,
+                    sr,
+                    cur.disp,
+                ) else if kd == 3 && o1 == OP[#store_mem] && ji.dst != tr then inst_mem(
+                    OP[#movsd_store],
+                    ji.dst,
+                    sr,
+                    ji.disp,
+                ) else if kd == 4 && o1 == OP[#movsd_store] then inst_mem(
+                    OP[#store_mem],
+                    ji.dst,
+                    sr,
+                    ji.disp,
+                ) else if kd == 3 && o1 == OP[#movq_xmm_gpr] then inst_rr(
+                    OP[#movsd_rr],
+                    ji.dst,
+                    sr,
+                ) else if kd == 4 && o1 == OP[#movq_gpr_xmm] && !v2_is_fp(ji.dst) then inst_rr(
+                    OP[#mov_rr],
+                    ji.dst,
+                    sr,
+                ) else nop;
+                dj1 = (rp1.op == OP[#mov_rr] || rp1.op == OP[#movsd_rr]) && ji.dst == sr;
+                mb = (kd == 1 || kd == 2)
+                    && v11_hop(V11_K[#st], 1048576, o1)
+                    && (!loc
+                        || !v11_neg8(ji.dst, ji.disp)
+                        || ji.disp == cur.disp
+                        || o1 == EXT_OP[#movaps_store]);
+                if rp1.op != OP[#nop] {
+                    (hit', rep', dj', stop') = (j, rp1, dj1, true);
+                } else if v11_is_bar(o1) || v11_rhit(ji, tr, tx, false) || v11_rhit(ji, sr, sx, true) || mb {
+                    stop' = true;
+                };
+            };
+        };
+        (sc.hit, sc.rep, sc.dj)
+    }
+}
+
+local pass_xdomain(cx: V11Ctx) -> (X64PeepOut, int, int, int) {
+    if !cx.cl.ok { (cx.u, 0, 0, 0) } else {
+        (ok_f, _) = v2_check_frame_and_reads(cx.ds.insts);
+        m = cx.ds.insts.len;
+        p = loop k {
+            initial .kp = fill_ints(m, 1);
+            initial .o = cx.ds.insts;
+            initial .used = fill_ints(m, 0);
+            initial .xf = 0;
+            initial .sav = 0;
+            while k < m;
+            if gi(kp, k, 0) != 0 && gi(cx.pi.pinned, k, 0) == 0 && gi(used, k, 0) == 0 {
+                (hj, rep, dj) = try_xdom(cx, o, kp, ok_f, k);
+                if hj >= 0 {
+                    k1 = si(kp, k, 0);
+                    (kp', o') = (if dj then si(k1, hj, 0) else k1, if dj then o else v2_si_x(o, hj, rep));
+                    (used', xf', sav') = (si(used, hj, 1), xf + 1, sav + (if dj then 2 else 1));
+                };
+            };
+        };
+        v11_reenc(cx, p.kp, p.o, fill_ints(cx.u.fix_blks.len, 0), p.xf, 0, p.sav)
+    }
+}
+
+// --- 3. Top-Level Stream & UnitImage Plug-In Entrypoints ---
+
+local run_v11_sub(u: X64PeepOut, mode: int) -> (X64PeepOut, int, int, int) {
+    ds = peep_decode_with_pcs(u.code);
+    if !ds.ok { (u, 0, 0, 0) } else {
+        pi = peep_build_pin_info(ds, u.lbl_offs, u.fix_offs, u.rel_offs);
+        if !pi.ok { (u, 0, 0, 0) } else {
+            cx = V11Ctx(ds:, pi:, cl: v2_compute_cfg_live_33(ds, pi, u), u:);
+            if mode == 0 then pass_xdomain(cx) else if mode == 1 then pass_spill_bypass(
+                cx,
+            ) else v11_pass_br_cmov_lea(cx)
+        }
+    }
+}
+
+/// Runs V11 ambitious post-regalloc x86-64 peephole passes (Rules 1–4) on pre-relaxation bytes [code].
+/// Skips `@cryptosafe` functions verbatim and fails closed on any decode, pinning, or re-encode error.
+x64_v11_ambitious_peep_stream(
+    code: [int],
+    lbl_offs: [int],
+    fix_offs: [int],
+    fix_blks: [int],
+    rel_offs: [int],
+    is_cryptosafe: bool,
+) -> (X64PeepOut, X64V11PeepStats) {
+    unch = X64PeepOut(code:, lbl_offs:, fix_offs:, fix_blks:, rel_offs:, insts_saved: 0);
+    if is_cryptosafe || code.len == 0 { (unch, x64_v11_peep_stats_zero()) } else {
+        r = loop rd {
+            initial .po = unch;
+            initial .st = x64_v11_peep_stats_zero();
+            initial go = true;
+            while rd < 2 && go;
+            (p1, x1, _, s1) = run_v11_sub(po, 0);
+            (p2, b2, x2, s2) = run_v11_sub(p1, 1);
+            (p3, f3, c3, s3) = run_v11_sub(p2, 2);
+            (po', go') = (p3, x1 + b2 + x2 + f3 + c3 > 0);
+            st' = mk_st(
+                st.spills_bypassed + b2,
+                st.xdomain_fused + x1 + x2,
+                st.branches_folded + f3,
+                st.cmov_lea_fused + c3,
+                st.insts_saved + s1 + s2 + s3,
+            );
+        };
+        (r.po with { insts_saved = r.st.insts_saved }, r.st)
+    }
+}
+
+/// Plug-in `UnitImage` entrypoint for V11 ambitious post-regalloc peephole passes; skips `@cryptosafe`.
+x64_v11_ambitious_peep_unit(unit: UnitImage) -> (UnitImage, X64V11PeepStats) {
+    if unit.cryptosafe || unit.code.len == 0 { (unit, x64_v11_peep_stats_zero()) } else {
+        (po, st) = x64_v11_ambitious_peep_stream(unit.code, [], [], [], unit.reloc_offs, false);
+        (unit with { code = po.code, reloc_offs = po.rel_offs }, st)
+    }
+}
