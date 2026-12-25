@@ -1,0 +1,404 @@
+//! Named/punned call-argument slot planning, default-parameter evaluation, and overload resolution
+//! (`CLAUDE_AUDIT.md` `S27`, `PortCaps = []`) for `zed/selfhost/stage1_driver/lower_call.zed`.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import intern.interner.{interner_resolve_or_empty};
+import syntax.ast.{arena_decl, arena_expr};
+import syntax.ast.expr_ops.{CallArg, Param};
+import syntax.ast.ids.{ExprId};
+import stage1_driver.call_arg_reorder.{
+    ArgMapPlan,
+    arg_to_param_index,
+    plan_call_arg_slots,
+    plan_method_call_arg_slots,
+};
+import stage1_driver.const_map.{resolve_const_map_index_key};
+import stage1_driver.ir_build.{irb_const_i64};
+import stage1_driver.ir_build_ext.{irb_const_f64};
+import stage1_driver.lower_box.{
+    coerce_and_box_word,
+    coerce_val_to_type,
+    emit_rt_call,
+    lookup_struct_layout,
+    s1_struct_is_scalarized,
+    unbox_word_to_val,
+    val_type_of,
+};
+import stage1_driver.lower_builtins_ext.{coerce_f64_vreg};
+import stage1_driver.lower_call_typecheck.{
+    check_call_arg_sound,
+    s1_types_coerce_compat,
+    s1_types_sound_compat,
+};
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal};
+import stage1_driver.lower_util.{flatten_lower_val};
+import stage1_driver.parse_f64.{parse_f64_lit_bits};
+import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_type_describe, s1_type_is_tagged};
+import stage1_driver.types.{CompileErr, FnSig, ModuleEnv, err_check, err_lower, parse_int_lit_signed};
+
+/// Marshaled flat IR call-argument registers paired with updated [Emit].
+struct MarshalRes { em: Emit, flat: [int] }
+
+/// Overload resolution score awarded for an exact parameter-type match.
+local OVL_EXACT_SCORE = 2;
+
+/// Overload resolution score awarded for a sound or coercible parameter-type match.
+local OVL_ASSIGN_SCORE = 1;
+
+/// Maximum expression nesting depth for folding constant integer default parameter expressions.
+local DEF_INT_MAX_DEPTH = 8;
+
+/// Extracts written call-site argument labels (`""` for positional, parameter name for named/punned).
+extract_call_arg_labels(ro: LowerRo, args: [CallArg]) -> [Utf8String] = loop k {
+    initial .out: [Utf8String] = [];
+    while k < args.len;
+    lbl = match args[k].label { #none -> "", lsym -> interner_resolve_or_empty(ro.it, lsym) };
+    out' = out.push(lbl);
+}.out;
+
+/// Returns parameter names aligned to `sig.arity`, padding with `""` if shorter than `sig.arity`.
+local sig_param_names(sig: FnSig) -> [Utf8String] = if sig.param_names.len == sig.arity {
+    sig.param_names
+} else {
+    loop k {
+        initial .out: [Utf8String] = [];
+        while k < sig.arity;
+        nm = if k < sig.param_names.len then sig.param_names[k] else "";
+        out' = out.push(nm);
+    }.out
+};
+
+/// Returns `(decl_params, slot_offset)` when [sig] belongs to the active compilation unit [ro.unit_idx].
+local sig_decl_params(ro: LowerRo, sig: FnSig) -> ([Param], int) = if sig.unit_idx != ro.unit_idx
+    || sig.decl_id < 0 { ([], 0) } else {
+    match arena_decl(ro.arena, sig.decl_id) {
+        #function(f) -> (f.params, 0),
+        #method(md) -> (md.params, 1),
+        _ -> ([], 0),
+    }
+};
+
+/// Returns per-slot default availability flags of length `sig.arity` for [sig].
+sig_has_default_flags(ro: LowerRo, sig: FnSig) -> [bool] {
+    (params, off) = sig_decl_params(ro, sig);
+    loop p {
+        initial .out: [bool] = [];
+        while p < sig.arity;
+        has = p >= off && p - off < params.len && !(params[p - off].default is #none);
+        out' = out.push(has);
+    }.out
+}
+
+/// Emits a zero fallback default value of type [pty].
+local eval_default_zero(em: Emit, pty: S1Type) -> (Emit, LowerVal) {
+    (b1, zv) = irb_const_i64(em.b, 0);
+    (Emit(b: b1, exts: em.exts), #val(zv, pty))
+}
+
+/// Folds a static signed 64-bit integer default expression (`int`, `-x`, const name/map-index, simple binop).
+local eval_static_default_int(ro: LowerRo, eid: ExprId, depth: int) -> (bool, int) = if depth <= 0 {
+    (false, 0)
+} else {
+    match arena_expr(ro.arena, eid) {
+        #int(sym) -> match parse_int_lit_signed(interner_resolve_or_empty(ro.it, sym), false) {
+            #badInt -> (false, 0),
+            v -> (true, v),
+        },
+        #unary(u) -> if u.op is #neg {
+            match arena_expr(ro.arena, u.operand) {
+                #int(sym) -> match parse_int_lit_signed(interner_resolve_or_empty(ro.it, sym), true) {
+                    #badInt -> (false, 0),
+                    v -> (true, v),
+                },
+                _ -> {
+                    (ok, v) = eval_static_default_int(ro, u.operand, depth - 1);
+                    if ok then (true, 0 - v) else (false, 0)
+                },
+            }
+        } else { (false, 0) },
+        #name(sym) -> match ro.mod_env.consts.get(interner_resolve_or_empty(ro.it, sym)) {
+            #notFound -> (false, 0),
+            cv -> (true, cv),
+        },
+        #index(ix) -> {
+            me = ro.mod_env;
+            fk = resolve_const_map_index_key(
+                ro.arena,
+                ro.it,
+                me.consts,
+                me.str_consts,
+                me.f64_consts,
+                false,
+                ix.receiver,
+                ix.index,
+            );
+            if fk == "" { (false, 0) } else {
+                match me.consts.get(fk) { #notFound -> (false, 0), cv -> (true, cv) }
+            }
+        },
+        #annotated(an) -> eval_static_default_int(ro, an.expr, depth - 1),
+        #binary(b) -> {
+            (lok, lv) = eval_static_default_int(ro, b.lhs, depth - 1);
+            (rok, rv) = eval_static_default_int(ro, b.rhs, depth - 1);
+            if !lok || !rok { (false, 0) } else {
+                match b.op {
+                    #add -> (true, lv + rv),
+                    #sub -> (true, lv - rv),
+                    #mul -> (true, lv * rv),
+                    #intDiv -> if rv != 0 then (true, lv div rv) else (false, 0),
+                    #mod -> if rv != 0 then (true, lv mod rv) else (false, 0),
+                    _ -> (false, 0),
+                }
+            }
+        },
+        _ -> (false, 0),
+    }
+};
+
+/// Emits a negated float literal default value (`-1.5`) when [operand] is `#float`.
+local eval_neg_float_default(ro: LowerRo, em: Emit, operand: ExprId, pty: S1Type) -> (
+    Emit,
+    LowerVal,
+) = match arena_expr(ro.arena, operand) {
+    #float(sym) -> {
+        bits = parse_f64_lit_bits("-" ++ interner_resolve_or_empty(ro.it, sym)) else #badFloat -> @sentinel 0;
+        (b1, v) = irb_const_f64(em.b, bits);
+        (Emit(b: b1, exts: em.exts), #val(v, #f64))
+    },
+    _ -> eval_default_zero(em, pty),
+};
+
+/// Evaluates a callee default parameter expression [eid] of expected type [pty] into a lowered [LowerVal].
+local eval_default_expr(ro: LowerRo, em: Emit, eid: ExprId, pty: S1Type) -> (
+    Emit,
+    LowerVal,
+) = match arena_expr(ro.arena, eid) {
+    #int(sym) -> {
+        iv = parse_int_lit_signed(interner_resolve_or_empty(ro.it, sym), false) else #badInt -> @sentinel 0;
+        (b1, v) = irb_const_i64(em.b, iv);
+        (Emit(b: b1, exts: em.exts), #val(v, #int))
+    },
+    #bool(flag) -> {
+        (b1, v) = irb_const_i64(em.b, if flag then 1 else 0);
+        (Emit(b: b1, exts: em.exts), #val(v, #bool))
+    },
+    #float(sym) -> {
+        bits = parse_f64_lit_bits(interner_resolve_or_empty(ro.it, sym)) else #badFloat -> @sentinel 0;
+        (b1, v) = irb_const_f64(em.b, bits);
+        (Emit(b: b1, exts: em.exts), #val(v, #f64))
+    },
+    #atom(sym) -> {
+        anm = interner_resolve_or_empty(ro.it, sym);
+        (b1, tv) = irb_const_i64(em.b, atom_tag_id(anm));
+        (b2, zv) = irb_const_i64(b1, 0);
+        (Emit(b: b2, exts: em.exts), #tagged(tv, zv, #atom(anm)))
+    },
+    #array(es) -> if es.len == 0 {
+        ety = match pty { #array(e) -> e, _ -> #any };
+        (em1, ptr) = emit_rt_call(ro.mod_env.fns.len, em, "s1_arr_empty", []);
+        (em1, #arr(ptr, ety, 0))
+    } else { eval_default_zero(em, pty) },
+    #unary(u) -> if u.op is #neg {
+        (ok, iv) = eval_static_default_int(ro, eid, DEF_INT_MAX_DEPTH);
+        if ok {
+            (b1, v) = irb_const_i64(em.b, iv);
+            (Emit(b: b1, exts: em.exts), #val(v, #int))
+        } else { eval_neg_float_default(ro, em, u.operand, pty) }
+    } else { eval_default_zero(em, pty) },
+    #name(sym) -> {
+        nm = interner_resolve_or_empty(ro.it, sym);
+        match ro.mod_env.consts.get(nm) {
+            #notFound -> match ro.mod_env.f64_consts.get(nm) {
+                #notFound -> eval_default_zero(em, pty),
+                ftxt -> {
+                    bits = parse_f64_lit_bits(ftxt) else #badFloat -> @sentinel 0;
+                    (b1, v) = irb_const_f64(em.b, bits);
+                    (Emit(b: b1, exts: em.exts), #val(v, #f64))
+                },
+            },
+            cv -> {
+                (b1, v) = irb_const_i64(em.b, cv);
+                (Emit(b: b1, exts: em.exts), #val(v, #int))
+            },
+        }
+    },
+    #annotated(an) -> eval_default_expr(ro, em, an.expr, pty),
+    _ -> {
+        (ok, iv) = eval_static_default_int(ro, eid, DEF_INT_MAX_DEPTH);
+        if ok {
+            (b1, v) = irb_const_i64(em.b, iv);
+            (Emit(b: b1, exts: em.exts), #val(v, #int))
+        } else { eval_default_zero(em, pty) }
+    },
+};
+
+/// Evaluates the default expression for formal parameter slot [slot] of [sig] after explicit written args.
+local eval_sig_default_slot(ro: LowerRo, em: Emit, sig: FnSig, slot: int) -> (Emit, LowerVal) {
+    (params, off) = sig_decl_params(ro, sig);
+    pty = if slot >= 0 && slot < sig.param_types.len then sig.param_types[slot] else #any;
+    if slot >= off && slot - off < params.len {
+        match params[slot - off].default {
+            #none -> eval_default_zero(em, pty),
+            deid -> eval_default_expr(ro, em, deid, pty),
+        }
+    } else { eval_default_zero(em, pty) }
+}
+
+/// Validates call-site [args] via [plan_call_arg_slots] / [plan_method_call_arg_slots], permutes already
+/// evaluated written-order [avs] into formal parameter order (`0..sig.arity-1`), and evaluates omitted
+/// default parameter slots after explicit written arguments.
+reorder_and_fill_call_args(
+    ro: LowerRo,
+    em: Emit,
+    sig: FnSig,
+    args: [CallArg],
+    avs: [LowerVal],
+    is_method: bool,
+) -> (Emit, [LowerVal]) | CompileErr {
+    pnames = sig_param_names(sig);
+    hdefs = sig_has_default_flags(ro, sig);
+    labels = extract_call_arg_labels(ro, args);
+    plan_res = if is_method { plan_method_call_arg_slots(pnames, hdefs, labels) } else {
+        plan_call_arg_slots(pnames, hdefs, labels)
+    };
+    match plan_res {
+        #err(msg) -> err_check(msg),
+        plan -> if !plan.needs_reorder && plan.default_count == 0 && avs.len == plan.slot_from_arg.len {
+            (em, avs)
+        } else {
+            res = loop p {
+                initial .cur = em;
+                initial .out: [LowerVal] = [];
+                while p < plan.slot_from_arg.len;
+                src = plan.slot_from_arg[p];
+                if src >= 0 && src < avs.len {
+                    out' = out.push(avs[src]);
+                } else {
+                    (em1, dv) = eval_sig_default_slot(ro, cur, sig, p);
+                    (cur', out') = (em1, out.push(dv));
+                };
+            };
+            (res.cur, res.out)
+        },
+    }
+}
+
+/// Scores candidate overload [fs] against written-order [avs] mapped through validated [plan].
+local score_overload_plan(me: ModuleEnv, fs: FnSig, avs: [LowerVal], plan: ArgMapPlan) -> int {
+    st = loop i {
+        initial .sc = 0;
+        while i < avs.len && sc >= 0;
+        slot = arg_to_param_index(plan, i);
+        if slot < 0 {
+            sc' = -1;
+        } else {
+            got = val_type_of(avs[i]);
+            want = if slot < fs.param_types.len then fs.param_types[slot] else #any;
+            if s1_types_sound_compat(me, got, want) {
+                exact = s1_type_describe(got) == s1_type_describe(want);
+                sc' = sc + (if exact then OVL_EXACT_SCORE else OVL_ASSIGN_SCORE);
+            } else if s1_types_coerce_compat(me, got, want) {
+                sc' = sc + OVL_ASSIGN_SCORE;
+            } else {
+                sc' = -1;
+            };
+        };
+    };
+    if st.sc < 0 then -1 else st.sc * 2 + (if plan.default_count == 0 then 1 else 0)
+}
+
+/// Resolves the best-matching overload of [cname] in [ro.mod_env] taking named/punned labels and defaults
+/// into account via [plan_call_arg_slots] / [plan_method_call_arg_slots].
+resolve_fn_overload_args(
+    ro: LowerRo,
+    cname: Utf8String,
+    args: [CallArg],
+    avs: [LowerVal],
+    is_method: bool,
+) -> int | #notFound {
+    me = ro.mod_env;
+    match me.fn_overloads.get(cname) {
+        #notFound -> match me.fn_by_name.get(cname) { #notFound -> #notFound, fidx -> fidx },
+        ovs -> if ovs.len == 0 { #notFound } else if ovs.len == 1 { gi(ovs, 0, 0) } else {
+            labels = extract_call_arg_labels(ro, args);
+            st = loop i {
+                initial .best = -1;
+                initial .best_sc = -1;
+                while i < ovs.len;
+                fidx = gi(ovs, i, -1);
+                if fidx >= 0 && fidx < me.fns.len {
+                    fs = me.fns[fidx];
+                    pnames = sig_param_names(fs);
+                    hdefs = sig_has_default_flags(ro, fs);
+                    pr = if is_method { plan_method_call_arg_slots(pnames, hdefs, labels) } else {
+                        plan_call_arg_slots(pnames, hdefs, labels)
+                    };
+                    sc = match pr { #err(_) -> -1, plan -> score_overload_plan(me, fs, avs, plan) };
+                    if sc > best_sc {
+                        (best', best_sc') = (fidx, sc);
+                    };
+                };
+            };
+            if st.best >= 0 then st.best else gi(ovs, 0, 0)
+        },
+    }
+}
+
+/// Marshals one checked call argument [raw_lv] of expected [wt] into flat IR registers.
+local marshal_one_arg(me: ModuleEnv, em: Emit, callee: Utf8String, k: int, raw_lv: LowerVal, wt: S1Type) -> (
+    Emit,
+    [int],
+)
+    | CompileErr = match check_call_arg_sound(me, callee, k, val_type_of(raw_lv), wt) {
+    #err(e) -> #err(e),
+    #ok -> {
+        (em0, lv) = match raw_lv {
+            #tagged(_, pv, #union(_)) -> if !s1_type_is_tagged(wt) then unbox_word_to_val(
+                me,
+                em,
+                pv,
+                wt,
+            ) else (em, raw_lv),
+            _ -> (em, raw_lv),
+        };
+        if s1_type_is_tagged(wt) {
+            match coerce_val_to_type(me, em0, lv, wt) {
+                #err(e) -> #err(e),
+                (e1, #tagged(tv, pv, _)) -> (e1, [tv, pv]),
+                _ -> err_lower("internal tagged arg coercion error"),
+            }
+        } else if match wt {
+            #struct(sn) -> s1_struct_is_scalarized(lookup_struct_layout(me, sn)),
+            _ -> false,
+        } {
+            match coerce_val_to_type(me, em0, lv, wt) {
+                #err(e) -> #err(e),
+                (e1, cv) -> (e1, flatten_lower_val(cv)),
+            }
+        } else if wt is #f64 {
+            match coerce_f64_vreg(me.fns.len, em0, lv, "call argument") {
+                #err(e) -> #err(e),
+                (e1, fv) -> (e1, [fv]),
+            }
+        } else { match coerce_and_box_word(me, em0, lv, wt) { #err(e) -> #err(e), (e1, w) -> (e1, [w]) } }
+    },
+};
+
+/// Marshals checked call arguments into flat IR virtual registers.
+marshal_checked_args(mod_env: ModuleEnv, em: Emit, sig: FnSig, avs: [LowerVal]) -> MarshalRes
+    | CompileErr = if avs.len != sig.arity { err_check("wrong arity calling `" ++ sig.name ++ "`") } else {
+    res = loop k {
+        initial .cur = em;
+        initial .flat: [int] = [];
+        initial .err: CompileErr | #none = #none;
+        while k < avs.len && err is #none;
+        wt = if k < sig.param_types.len then sig.param_types[k] else #any;
+        (cur', flat', err') = match marshal_one_arg(mod_env, cur, sig.name, k, avs[k], wt) {
+            #err(e) -> (cur, flat, #err(e)),
+            (em1, vs) -> (em1, flat ++ vs, err),
+        };
+    };
+    match res.err { #none -> MarshalRes(em: res.cur, flat: res.flat), e -> e }
+};
