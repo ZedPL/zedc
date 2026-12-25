@@ -10737,7 +10737,8 @@ static int64_t s1_zset_insert_kv_pair(int64_t z_ptr, int64_t k, int64_t v, int64
 static int64_t s1_window_buckets_finish(
     int64_t *bstarts,
     int64_t *bzsets,
-    int64_t blen
+    int64_t blen,
+    int64_t wsize
 ) {
     for (int64_t i = 0; i < blen; ++i) {
         for (int64_t j = i + 1; j < blen; ++j) {
@@ -10749,8 +10750,14 @@ static int64_t s1_window_buckets_finish(
     }
     int64_t out = s1_arr_empty();
     for (int64_t i = 0; i < blen; ++i) {
-        int64_t pr = s1_box_pair_rc(bstarts[i], bzsets[i], S1_PAIR_W1_RC);
-        out = s1_arr_push_rc(out, pr, 1);
+        if (bzsets[i] == 0) continue;
+        int64_t bend = (wsize > 0 && bstarts[i] > INT64_MAX - wsize) ? INT64_MAX : (bstarts[i] + wsize);
+        int64_t tup = s1_box_alloc(3, 1LL << 2);
+        int64_t *ws = (int64_t *)(uintptr_t)tup;
+        ws[0] = bstarts[i];
+        ws[1] = bend;
+        ws[2] = bzsets[i];
+        out = s1_arr_push_rc(out, tup, 1);
     }
     free(bstarts);
     free(bzsets);
@@ -10798,17 +10805,23 @@ int64_t s1_arr_window_late(int64_t arr_ptr, int64_t wsize, int64_t lateness) {
     if (s1_arr_is_event4_stream(a)) {
         int64_t *bstarts = NULL, *bzsets = NULL, blen = 0, bcap = 0;
         int64_t max_ts = INT64_MIN;
+        int has_max = 0;
         for (int64_t i = 0; i < a->len; ++i) {
             int64_t ev = s1_arr_at(a, i);
             if (!s1_is_heap_ptr(ev)) continue;
             const int64_t *ws = (const int64_t *)(uintptr_t)ev;
             int64_t ts = ws[0];
-            if (max_ts != INT64_MIN && lateness >= 0 && ts < max_ts - lateness) continue;
-            if (ts > max_ts) max_ts = ts;
             int64_t bstart = s1_floor_div_i64(ts, wsize) * wsize;
+            int64_t bend = (wsize > 0 && bstart > INT64_MAX - wsize) ? INT64_MAX : (bstart + wsize);
+            if (has_max && lateness >= 0) {
+                int64_t wm = (max_ts < INT64_MIN + lateness) ? INT64_MIN : (max_ts - lateness);
+                if (bend <= wm) continue;
+            }
+            if (!has_max || ts > max_ts) { max_ts = ts; has_max = 1; }
+            if (ws[3] == 0) continue;
             s1_window_bucket_add(&bstarts, &bzsets, &blen, &bcap, bstart, ws[1], ws[2], ws[3]);
         }
-        return s1_window_buckets_finish(bstarts, bzsets, blen);
+        return s1_window_buckets_finish(bstarts, bzsets, blen, wsize);
     }
     int64_t out = s1_arr_empty();
     for (int64_t i = 0; i < a->len; i += wsize) {
@@ -10835,6 +10848,7 @@ int64_t s1_arr_sliding_window_step(int64_t arr_ptr, int64_t wsize, int64_t slide
             int64_t ev = s1_arr_at(a, i);
             if (!s1_is_heap_ptr(ev)) continue;
             const int64_t *ws = (const int64_t *)(uintptr_t)ev;
+            if (ws[3] == 0) continue;
             int64_t ts = ws[0];
             int64_t first_idx = s1_floor_div_i64(ts - wsize + 1, slide);
             int64_t last_idx = s1_floor_div_i64(ts, slide);
@@ -10845,7 +10859,7 @@ int64_t s1_arr_sliding_window_step(int64_t arr_ptr, int64_t wsize, int64_t slide
                 }
             }
         }
-        return s1_window_buckets_finish(bstarts, bzsets, blen);
+        return s1_window_buckets_finish(bstarts, bzsets, blen, wsize);
     }
     if (wsize > a->len) return s1_arr_empty();
     int64_t out = s1_arr_empty();
