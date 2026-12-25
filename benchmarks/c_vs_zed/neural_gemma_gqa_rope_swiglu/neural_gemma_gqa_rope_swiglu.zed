@@ -1,0 +1,455 @@
+//! Gemma-Style Transformer Forward Pass Benchmark (`PortCaps = []`).
+//!
+//! 4-layer Gemma-2-style causal Transformer with sqrt(d_model) embedding scaling, zero-centered Gemma RMSNorm
+//! (1 + w) pre/post attention and pre/post FFN, Grouped-Query Attention (8 Q heads, 2 KV heads, head_dim=8)
+//! with RoPE rotary position embeddings and attention logit soft-capping (cap=50), SwiGLU FFN (d_model=64,
+//! d_ff=192), and tied LM head with final logit soft-capping (cap=30).
+
+local N_LAYERS = 4;
+
+local SEQ_LEN = 32;
+
+local D_MODEL = 64;
+
+local N_Q_HEADS = 8;
+
+local N_KV_HEADS = 2;
+
+local HEAD_DIM = 8;
+
+local HALF_HD = 4;
+
+local KV_DIM = 16;
+
+local D_FF = 192;
+
+local VOCAB = 128;
+
+local LAYER_STRIDE = 47360;
+
+local RMS_EPS = 1.0e-6;
+
+local ATTN_CAP = 50.0;
+
+local LOGIT_CAP = 30.0;
+
+struct U64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+local gf(a: [f64], i: int) -> f64 = a[i] else #outOfBounds -> @sentinel 0.0;
+
+local sf(a: [f64], i: int, v: f64) -> [f64] = a.set(i, v) else #outOfBounds -> [];
+
+local gi(a: [int], i: int) -> int = a[i] else #outOfBounds -> @sentinel 0;
+
+local si(a: [int], i: int, v: int) -> [int] = a.set(i, v) else #outOfBounds -> [];
+
+local qr(x: f64, sc: f64) -> int = int(if x * sc >= 0.0 { x * sc + 0.5 } else { x * sc - 0.5 })
+    else #notFinite -> @sentinel 0;
+
+local lcg_next(s: int) -> int = bitAnd(s * 1664525 + 1013904223, 4294967295);
+
+local lcg_unit(s: int) -> f64 = f64(shr(s, 8)) / 16777216.0 * 2.0 - 1.0;
+
+local fnv_u32(h0: U64, v: int) -> U64 = loop k {
+    initial .h = h0;
+    while k < 4;
+    xlo = bitXor(h.lo, bitAnd(shr(v, k * 8), 255));
+    plo = xlo * 435;
+    nhi = bitAnd(h.hi * 435 + bitAnd(xlo, 16777215) * 256 + shr(plo, 32), 4294967295);
+    h' = U64(hi: nhi, lo: bitAnd(plo, 4294967295));
+}.h;
+
+local fnv_f64(h: U64, x: f64) -> U64 {
+    (whi, wlo) = if x == 0.0 { (0, 0) } else {
+        rg = loop {
+            initial .m = if x < 0.0 { 0.0 - x } else { x };
+            initial .e = 1023;
+            while m >= 2.0 && e < 2046 || m > 0.0 && m < 1.0 && e > 0;
+            up = m >= 2.0;
+            (m', e') = (if up { m * 0.5 } else { m * 2.0 }, if up { e + 1 } else { e - 1 });
+        };
+        t = if rg.e > 0 { rg.m - 1.0 } else { rg.m * 0.5 } * 1048576.0;
+        ti = int(t) else #notFinite -> @sentinel 0;
+        (mhi, sb) = (bitAnd(ti, 1048575), if x < 0.0 { 2147483648 } else { 0 });
+        lo_i = int((t - f64(mhi)) * 4294967296.0) else #notFinite -> @sentinel 0;
+        (sb + rg.e * 1048576 + mhi, bitAnd(lo_i, 4294967295))
+    };
+    fnv_u32(fnv_u32(h, wlo), whi)
+}
+
+local fnv_hex(h: U64) -> Utf8String = for k in 0..<16 {
+    d = bitAnd(shr(if k < 8 { h.hi } else { h.lo }, (7 - k mod 8) * 4), 15);
+    "0123456789abcdef".slice(d, d + 1)
+}.concat("");
+
+local poly_exp(x: f64) -> f64 = if x < -40.0 { 0.0 } else if x > 40.0 { 2.35385266837019985e17 } else {
+    k = qr(x, 1.442695040888963407359924681001892137);
+    r = x - f64(k) * 0.693147180559945309417232121458176568;
+    p3 = 1.0 + r * (1.0 / 6.0) * (1.0 + r * (1.0 / 7.0) * (1.0 + r * (1.0 / 8.0) * (1.0 + r * (1.0 / 9.0))));
+    p6 = 1.0 + r * (1.0 / 3.0) * (1.0 + r * (1.0 / 4.0) * (1.0 + r * (1.0 / 5.0) * p3));
+    (n, f) = (if k < 0 { 0 - k } else { k }, if k < 0 { 0.5 } else { 2.0 });
+    loop i {
+        initial .p = 1.0 + r * (1.0 + r * 0.5 * p6);
+        while i < n;
+        p' = p * f;
+    }.p
+};
+
+local poly_tanh(x: f64) -> f64 = if x > 20.0 { 1.0 } else if x < -20.0 { -1.0 } else if x >= 0.0 {
+    e = poly_exp(0.0 - 2.0 * x);
+    (1.0 - e) / (1.0 + e)
+} else {
+    e = poly_exp(2.0 * x);
+    (e - 1.0) / (e + 1.0)
+};
+
+local poly_log(x: f64) -> f64 {
+    rg = loop {
+        initial .m = x;
+        initial .k = 0;
+        while m > 1.4142135623730951 || m < 0.7071067811865476;
+        hi = m > 1.4142135623730951;
+        (m', k') = (if hi { m * 0.5 } else { m * 2.0 }, if hi { k + 1 } else { k - 1 });
+    };
+    t = (rg.m - 1.0) / (rg.m + 1.0);
+    t2 = t * t;
+    q = 1.0 / 5.0 + t2 * (1.0 / 7.0 + t2 * (1.0 / 9.0 + t2 * (1.0 / 11.0)));
+    2.0 * t * (1.0 + t2 * (1.0 / 3.0 + t2 * q)) + f64(rg.k) * 0.693147180559945309417232121458176568
+}
+
+local fast_sincos(theta: f64) -> (f64, f64) {
+    k = qr(theta, 0.63661977236758134308);
+    r = theta - f64(k) * 1.57079632673412561417 - f64(k) * 6.07710050650619224932e-11;
+    r2 = r * r;
+    sr_hi = 1.0 / 362880.0 + r2 * (-1.0 / 39916800.0 + r2 * (1.0 / 6227020800.0));
+    sr = r * (1.0 + r2 * (-1.0 / 6.0 + r2 * (1.0 / 120.0 + r2 * (-1.0 / 5040.0 + r2 * sr_hi))));
+    cr_hi = 1.0 / 40320.0 + r2 * (-1.0 / 3628800.0 + r2 * (1.0 / 479001600.0));
+    cr = 1.0 + r2 * (-0.5 + r2 * (1.0 / 24.0 + r2 * (-1.0 / 720.0 + r2 * cr_hi)));
+    q = bitAnd(k, 3);
+    if q == 0 { (cr, sr) } else if q == 1 { (0.0 - sr, cr) } else if q == 2 { (0.0 - cr, 0.0 - sr) } else {
+        (sr, 0.0 - cr)
+    }
+}
+
+local silu(g: f64) -> f64 = if g < -40.0 { 0.0 } else if g > 40.0 { g } else {
+    g / (1.0 + poly_exp(0.0 - g))
+};
+
+local dot_slice(a: [f64], a0: int, b: [f64], b0: int, n: int) -> f64 = loop k {
+    initial .acc = 0.0;
+    while k < n;
+    acc' = acc + gf(a, a0 + k) * gf(b, b0 + k);
+}.acc;
+
+local init_params() -> [f64] {
+    e0 = loop i {
+        initial .p = for _k in 0..<197696 { 0.0 };
+        initial .rng = 20261224;
+        while i < 8192;
+        nr = lcg_next(rng);
+        (p', rng') = (sf(p, i, lcg_unit(nr) * 0.08), nr);
+    };
+    ly = loop l {
+        initial .p = e0.p;
+        initial .rng = e0.rng;
+        while l < N_LAYERS;
+        lo = 8192 + l * LAYER_STRIDE;
+        ri = loop i {
+            initial .pp = p;
+            initial .rr = rng;
+            while i < LAYER_STRIDE;
+            nr = lcg_next(rr);
+            sc = if i < 64 || i >= 10304 && i < 10432 || i >= 47296 { 0.05 } else if i >= 10432 {
+                0.07
+            } else { 0.09 };
+            (pp', rr') = (sf(pp, lo + i, lcg_unit(nr) * sc), nr);
+        };
+        (p', rng') = (ri.pp, ri.rr);
+    };
+    loop i {
+        initial .p = ly.p;
+        initial .rng = ly.rng;
+        while i < D_MODEL;
+        nr = lcg_next(rng);
+        (p', rng') = (sf(p, 197632 + i, lcg_unit(nr) * 0.05), nr);
+    }.p
+}
+
+local init_rope() -> ([f64], [f64]) {
+    r = loop idx {
+        initial .ct = for _k in 0..<128 { 0.0 };
+        initial .st = for _k in 0..<128 { 0.0 };
+        while idx < 128;
+        (t, j) = (idx div HALF_HD, idx mod HALF_HD);
+        inv_freq = poly_exp(0.0 - 9.21034037197618273607 * f64(2 * j) / f64(HEAD_DIM));
+        (c, s) = fast_sincos(f64(t) * inv_freq);
+        (ct', st') = (sf(ct, idx, c), sf(st, idx, s));
+    };
+    (r.ct, r.st)
+}
+
+local gemma_rmsnorm_seq(ws0: [f64], p: [f64], in_off: int, w_off: int, out_off: int) -> [f64] = loop t {
+    initial .ws = ws0;
+    while t < SEQ_LEN;
+    (io, oo) = (in_off + t * D_MODEL, out_off + t * D_MODEL);
+    ss = loop d {
+        initial .acc = 0.0;
+        while d < D_MODEL;
+        v = gf(ws, io + d);
+        acc' = acc + v * v;
+    }.acc;
+    inv = 1.0 / sqrt(ss * (1.0 / f64(D_MODEL)) + RMS_EPS);
+    ws' = loop d {
+        initial .w = ws;
+        while d < D_MODEL;
+        w' = sf(w, oo + d, gf(w, io + d) * inv * (1.0 + gf(p, w_off + d)));
+    }.w;
+}.ws;
+
+local gemma_rmsnorm_res(ws0: [f64], p: [f64], proj_off: int, w_off: int, x_off: int) -> [f64] = loop t {
+    initial .ws = ws0;
+    while t < SEQ_LEN;
+    (po, xo) = (proj_off + t * D_MODEL, x_off + t * D_MODEL);
+    ss = loop d {
+        initial .acc = 0.0;
+        while d < D_MODEL;
+        v = gf(ws, po + d);
+        acc' = acc + v * v;
+    }.acc;
+    inv = 1.0 / sqrt(ss * (1.0 / f64(D_MODEL)) + RMS_EPS);
+    ws' = loop d {
+        initial .w = ws;
+        while d < D_MODEL;
+        w' = sf(w, xo + d, gf(w, xo + d) + gf(w, po + d) * inv * (1.0 + gf(p, w_off + d)));
+    }.w;
+}.ws;
+
+local linear_seq(
+    ws0: [f64],
+    p: [f64],
+    in_off: int,
+    w_off: int,
+    out_off: int,
+    in_d: int,
+    out_d: int,
+) -> [f64] = loop t {
+    initial .ws = ws0;
+    while t < SEQ_LEN;
+    (io, oo) = (in_off + t * in_d, out_off + t * out_d);
+    ws' = loop o {
+        initial .w = ws;
+        while o < out_d;
+        w' = sf(w, oo + o, dot_slice(w, io, p, w_off + o * in_d, in_d));
+    }.w;
+}.ws;
+
+local apply_rope_head(ws0: [f64], cos_tab: [f64], sin_tab: [f64], ho: int, ro: int) -> [f64] = loop j {
+    initial .w = ws0;
+    while j < HALF_HD;
+    (c, s) = (gf(cos_tab, ro + j), gf(sin_tab, ro + j));
+    (u, v) = (gf(w, ho + j), gf(w, ho + HALF_HD + j));
+    w' = sf(sf(w, ho + j, u * c - v * s), ho + HALF_HD + j, v * c + u * s);
+}.w;
+
+local apply_rope_seq(ws0: [f64], cos_tab: [f64], sin_tab: [f64], base_off: int, n_heads: int) -> [f64] {
+    stride = n_heads * HEAD_DIM;
+    loop t {
+        initial .ws = ws0;
+        while t < SEQ_LEN;
+        ro = t * HALF_HD;
+        ws' = loop h {
+            initial .w = ws;
+            while h < n_heads;
+            w' = apply_rope_head(w, cos_tab, sin_tab, base_off + t * stride + h * HEAD_DIM, ro);
+        }.w;
+    }.ws
+}
+
+local gqa_head_step(ws0: [f64], t: int, hq: int, inv_sqrt_hd: f64) -> [f64] {
+    hkv = hq div 4;
+    qo = 4096 + t * D_MODEL + hq * HEAD_DIM;
+    sc = loop u {
+        initial .w = ws0;
+        initial .mx = -1.0e30;
+        while u <= t;
+        ko = 6144 + u * KV_DIM + hkv * HEAD_DIM;
+        raw = dot_slice(w, qo, w, ko, HEAD_DIM) * inv_sqrt_hd;
+        val = ATTN_CAP * poly_tanh(raw * (1.0 / ATTN_CAP));
+        (w', mx') = (sf(w, 11264 + u, val), if val > mx { val } else { mx });
+    };
+    ex = loop u {
+        initial .w = sc.w;
+        initial .se = 0.0;
+        while u <= t;
+        e = poly_exp(gf(w, 11264 + u) - sc.mx);
+        (w', se') = (sf(w, 11264 + u, e), se + e);
+    };
+    inv_e = 1.0 / ex.se;
+    ao = 7168 + t * D_MODEL + hq * HEAD_DIM;
+    wz = loop d {
+        initial .w = ex.w;
+        while d < HEAD_DIM;
+        w' = sf(w, ao + d, 0.0);
+    }.w;
+    loop u {
+        initial .w = wz;
+        while u <= t;
+        pr = gf(w, 11264 + u) * inv_e;
+        vo = 6656 + u * KV_DIM + hkv * HEAD_DIM;
+        w' = loop d {
+            initial .wd = w;
+            while d < HEAD_DIM;
+            wd' = sf(wd, ao + d, gf(wd, ao + d) + pr * gf(wd, vo + d));
+        }.wd;
+    }.w
+}
+
+local gqa_causal_attn(ws0: [f64], inv_sqrt_hd: f64) -> [f64] = loop t {
+    initial .ws = ws0;
+    while t < SEQ_LEN;
+    ws' = loop hq {
+        initial .w = ws;
+        while hq < N_Q_HEADS;
+        w' = gqa_head_step(w, t, hq, inv_sqrt_hd);
+    }.w;
+}.ws;
+
+local swiglu_ffn_seq(ws0: [f64], p: [f64], lo: int) -> [f64] = loop t {
+    initial .ws = ws0;
+    while t < SEQ_LEN;
+    xo = 2048 + t * D_MODEL;
+    w1 = loop j {
+        initial .w = ws;
+        while j < D_FF;
+        g = dot_slice(w, xo, p, lo + 10432 + j * D_MODEL, D_MODEL);
+        u = dot_slice(w, xo, p, lo + 22720 + j * D_MODEL, D_MODEL);
+        w' = sf(w, 11296 + j, silu(g) * u);
+    }.w;
+    po = 9216 + t * D_MODEL;
+    ws' = loop o {
+        initial .w = w1;
+        while o < D_MODEL;
+        w' = sf(w, po + o, dot_slice(w, 11296, p, lo + 35008 + o * D_FF, D_FF));
+    }.w;
+}.ws;
+
+local run_layer(ws0: [f64], p: [f64], cos_tab: [f64], sin_tab: [f64], l: int, inv_sqrt_hd: f64) -> [f64] {
+    lo = 8192 + l * LAYER_STRIDE;
+    w1 = gemma_rmsnorm_seq(ws0, p, 0, lo, 2048);
+    w2 = linear_seq(w1, p, 2048, lo + 64, 4096, D_MODEL, D_MODEL);
+    w3 = linear_seq(w2, p, 2048, lo + 4160, 6144, D_MODEL, KV_DIM);
+    w4 = linear_seq(w3, p, 2048, lo + 5184, 6656, D_MODEL, KV_DIM);
+    w5 = apply_rope_seq(w4, cos_tab, sin_tab, 4096, N_Q_HEADS);
+    w6 = apply_rope_seq(w5, cos_tab, sin_tab, 6144, N_KV_HEADS);
+    w7 = gqa_causal_attn(w6, inv_sqrt_hd);
+    w8 = linear_seq(w7, p, 7168, lo + 6208, 9216, D_MODEL, D_MODEL);
+    w9 = gemma_rmsnorm_res(w8, p, 9216, lo + 10304, 0);
+    w10 = gemma_rmsnorm_seq(w9, p, 0, lo + 10368, 2048);
+    w11 = swiglu_ffn_seq(w10, p, lo);
+    gemma_rmsnorm_res(w11, p, 9216, lo + 47296, 0)
+}
+
+local eval_lm_head(ws0: [f64], p: [f64], toks: [int], nll0: f64, top0: f64, tsum0: int, hlog0: U64) -> (
+    [f64],
+    f64,
+    f64,
+    int,
+    U64,
+) {
+    r = loop t {
+        initial .ws = ws0;
+        initial .sn = nll0;
+        initial .st = top0;
+        initial .ts = tsum0;
+        initial .hl = hlog0;
+        while t < SEQ_LEN;
+        xo = 2048 + t * D_MODEL;
+        lg = loop v {
+            initial .w = ws;
+            initial .mx = -1.0e30;
+            initial .bv = 0;
+            while v < VOCAB;
+            raw = dot_slice(w, xo, p, v * D_MODEL, D_MODEL);
+            val = LOGIT_CAP * poly_tanh(raw * (1.0 / LOGIT_CAP));
+            (w', mx', bv') = if val > mx { (sf(w, 11488 + v, val), val, v) } else {
+                (sf(w, 11488 + v, val), mx, bv)
+            };
+        };
+        se = loop v {
+            initial .acc = 0.0;
+            while v < VOCAB;
+            acc' = acc + poly_exp(gf(lg.w, 11488 + v) - lg.mx);
+        }.acc;
+        tgt = gi(toks, (t + 1) mod SEQ_LEN);
+        nll = 0.0 - (gf(lg.w, 11488 + tgt) - lg.mx - poly_log(se));
+        hl1 = fnv_f64(fnv_f64(hl, gf(lg.w, 11488 + lg.bv)), nll);
+        (ws', sn', st', ts', hl') = (lg.w, sn + nll, st + lg.mx, ts + lg.bv, hl1);
+    };
+    (r.ws, r.sn, r.st, r.ts, r.hl)
+}
+
+local run_bench(scale: int) -> Utf8String {
+    (n_seqs, p) = (scale * 4, init_params());
+    (cos_tab, sin_tab) = init_rope();
+    (emb_scale, inv_sqrt_hd) = (sqrt(f64(D_MODEL)), 1.0 / sqrt(f64(HEAD_DIM)));
+    res = loop s {
+        initial .ws = for _k in 0..<11616 { 0.0 };
+        initial .toks = for _k in 0..<SEQ_LEN { 0 };
+        initial .rng = 31415926;
+        initial .sn = 0.0;
+        initial .st = 0.0;
+        initial .ts = 0;
+        initial .hh = U64();
+        initial .hl = U64();
+        while s < n_seqs;
+        emb = loop t {
+            initial .w = ws;
+            initial .tk = toks;
+            initial .rr = rng;
+            while t < SEQ_LEN;
+            nr = lcg_next(rr);
+            tok = bitAnd(shr(nr, 16), VOCAB - 1);
+            (eo, xo) = (tok * D_MODEL, t * D_MODEL);
+            w1 = loop d {
+                initial .wd = w;
+                while d < D_MODEL;
+                wd' = sf(wd, xo + d, gf(p, eo + d) * emb_scale);
+            }.wd;
+            (w', tk', rr') = (w1, si(tk, t, tok), nr);
+        };
+        w_ly = loop l {
+            initial .w = emb.w;
+            while l < N_LAYERS;
+            w' = run_layer(w, p, cos_tab, sin_tab, l, inv_sqrt_hd);
+        }.w;
+        w_fn = gemma_rmsnorm_seq(w_ly, p, 0, 197632, 2048);
+        hh1 = loop i {
+            initial .h = hh;
+            while i < 2048;
+            h' = fnv_f64(h, gf(w_fn, 2048 + i));
+        }.h;
+        (w_out, sn1, st1, ts1, hl1) = eval_lm_head(w_fn, p, emb.tk, sn, st, ts, hl);
+        (ws', toks', rng', sn', st', ts', hh', hl') = (w_out, emb.tk, emb.rr, sn1, st1, ts1, hh1, hl1);
+    };
+    total_toks = n_seqs * SEQ_LEN;
+    avg_nll = res.sn / f64(total_toks);
+    avg_top = res.st / f64(total_toks);
+    "neural_gemma_gqa_rope_swiglu scale=${scale} seqs=${n_seqs} layers=${N_LAYERS} seq=${SEQ_LEN}"
+        ++ " d=${D_MODEL} qh=${N_Q_HEADS} kvh=${N_KV_HEADS} hd=${HEAD_DIM} dff=${D_FF} vocab=${VOCAB}\n"
+        ++ "metrics tokens=${total_toks} tok_sum=${res.ts} avg_nll_e6=${qr(avg_nll, 1.0e6)}"
+        ++ " avg_top_logit_e6=${qr(avg_top, 1.0e6)}\n"
+        ++ "checksum hid_fnv64=${fnv_hex(res.hh)} logit_fnv64=${fnv_hex(res.hl)}\n"
+}
+
+/// CLI entrypoint for the Gemma-style GQA + RoPE + RMSNorm + SwiGLU forward pass benchmark.
+main(m: MainArgs) -> int {
+    bs = if m.args.len > 1 { m.args[1].bytes() } else { [] };
+    v = loop i {
+        initial .acc = 0;
+        while i < bs.len && acc >= 0;
+        b = bs[i];
+        acc' = if b >= 48 && b <= 57 && acc <= 1000000 { acc * 10 + (b - 48) } else { -1 };
+    }.acc;
+    m.stdout <- run_bench(if bs.len > 0 && v > 0 { v } else { 1 });
+    0
+}

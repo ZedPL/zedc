@@ -1,0 +1,491 @@
+//! Pure-Zed (`PortCaps = []`) Hierarchical-Z (Hi-Z) min/max depth pyramid builder and conservative tile/AABB
+//! occlusion culler (`zed/lib/gfx/depth_hi_z_pyramid.zed`).
+//!
+//! Provides exact ceil-halving NPOT-safe min/max mip-pyramid construction ([hiz_build],
+//! [hiz_build_with_config]) for both standard-Z and reverse-Z depth buffers ([DepthOrder]), incremental
+//! rectangular depth updates ([hiz_update_rect]), `O(1)` `<= 2x2` mip selection ([hiz_select_mip]) and
+//! conservative depth-bound queries ([hiz_query_rect_bounds]), single and batched conservative occlusion
+//! culling ([hiz_cull_aabb], [hiz_cull_tile], [hiz_cull_batch]), and full structural/mathematical invariant
+//! verification ([hiz_verify_invariants]).
+
+PortCaps = [];
+
+/// Maximum supported base depth-buffer width or height in pixels (`4096`).
+HIZ_MAX_DIM = 4096;
+
+/// Default conservative depth comparison bias (`1e-6`).
+HIZ_DEFAULT_DEPTH_BIAS = 1e-6;
+
+/// Maximum texel taps per axis for single-level Hi-Z lookup (`2`, i.e. at most `2x2 = 4` taps).
+HIZ_MAX_AXIS_TAPS = 2;
+
+/// Depth ordering convention: `#standardZ` (`0` near, `1` far) or `#reverseZ` (`1` near, `0` far).
+type DepthOrder = #standardZ | #reverseZ;
+
+/// Conservative visibility classification returned by occlusion queries.
+type CullStatus = #visible | #occluded | #outsideViewport;
+
+/// Fail-closed error atoms returned by pyramid construction, updates, queries, and verification.
+type HiZErr = #invalidDimensions
+    | #lengthMismatch
+    | #nonFinite
+    | #invalidConfig
+    | #invalidLevel
+    | #outOfBounds
+    | #invalidBox
+    | #corruptPyramid;
+
+/// Configuration for Hi-Z pyramid construction and conservative occlusion testing.
+struct HiZConfig { order: DepthOrder, depth_bias: f64, near_clip_z: f64, far_clip_z: f64 }
+
+/// Metadata for a single mip level packed inside [HiZPyramid].
+struct MipLevel { width: int, height: int, offset: int }
+
+/// Immutable flat-packed min/max Hierarchical-Z depth pyramid from full resolution (`level 0`) to `1x1`.
+struct HiZPyramid {
+    width: int,
+    height: int,
+    config: HiZConfig,
+    levels: [MipLevel],
+    min_z: [f64],
+    max_z: [f64],
+}
+
+/// Screen-space axis-aligned bounding box with pixel-space X/Y (`[0, width] x [0, height]`) and depth Z.
+struct ScreenAabb { min_x: f64, min_y: f64, max_x: f64, max_y: f64, min_z: f64, max_z: f64 }
+
+/// Inclusive integer pixel rectangle `[min_x..=max_x] x [min_y..=max_y]`.
+struct TileRect { min_x: int, min_y: int, max_x: int, max_y: int }
+
+/// Detailed outcome of a single conservative Hi-Z occlusion query.
+struct CullResult { status: CullStatus, mip_level: int, samples_tested: int, occluder_z: f64, query_z: f64 }
+
+/// Aggregate telemetry returned by [hiz_cull_batch].
+struct BatchCullStats { total: int, visible: int, occluded: int, outside: int, total_samples: int }
+
+/// Batched conservative culling output pairing per-box [statuses] with aggregate [stats].
+struct BatchCullResult { statuses: [CullStatus], stats: BatchCullStats }
+
+/// Structural summary returned by [hiz_verify_invariants] on a valid pyramid.
+struct PyramidStats {
+    width: int,
+    height: int,
+    num_levels: int,
+    total_texels: int,
+    root_min_z: f64,
+    root_max_z: f64,
+}
+
+local is_fin(x: f64) -> bool = x == x && x - x == 0.0;
+
+local min_f(a: f64, b: f64) -> f64 = if a < b { a } else { b };
+
+local max_f(a: f64, b: f64) -> f64 = if a > b { a } else { b };
+
+local min_i(a: int, b: int) -> int = if a < b { a } else { b };
+
+local max_i(a: int, b: int) -> int = if a > b { a } else { b };
+
+local clamp_i(v: int, lo: int, hi: int) -> int = if v < lo { lo } else if v > hi { hi } else { v };
+
+local clamp_f(v: f64, lo: f64, hi: f64) -> f64 = if v < lo { lo } else if v > hi { hi } else { v };
+
+local ceil_nn(x: f64) -> int {
+    i = int(x);
+    if f64(i) < x { i + 1 } else { i }
+}
+
+local valid_dim(w: int, h: int) -> bool = w > 0 && h > 0 && w <= HIZ_MAX_DIM && h <= HIZ_MAX_DIM;
+
+local rect_in(w: int, h: int, r: TileRect) -> bool = r.min_x >= 0
+    && r.min_y >= 0
+    && r.max_x < w
+    && r.max_y < h
+    && r.min_x <= r.max_x
+    && r.min_y <= r.max_y;
+
+local valid_cfg(c: HiZConfig) -> bool {
+    ok_f = is_fin(c.depth_bias) && c.depth_bias >= 0.0 && is_fin(c.near_clip_z) && is_fin(c.far_clip_z);
+    ok_o = match c.order {
+        #standardZ -> c.near_clip_z < c.far_clip_z,
+        #reverseZ -> c.near_clip_z > c.far_clip_z,
+    };
+    ok_f && ok_o
+}
+
+local valid_box(b: ScreenAabb) -> bool = is_fin(b.min_x)
+    && is_fin(b.min_y)
+    && is_fin(b.max_x)
+    && is_fin(b.max_y)
+    && is_fin(b.min_z)
+    && is_fin(b.max_z)
+    && b.min_x <= b.max_x
+    && b.min_y <= b.max_y
+    && b.min_z <= b.max_z;
+
+local build_mip_layout(w: int, h: int) -> ([MipLevel], int) {
+    st = loop _step {
+        initial .lvls = [];
+        initial .cw = w;
+        initial .ch = h;
+        initial .off = 0;
+        initial .done = false;
+        while !done;
+        lvls' = lvls.push(MipLevel(width: cw, height: ch, offset: off));
+        (off', done') = (off + cw * ch, cw == 1 && ch == 1);
+        (cw', ch') = (if cw > 1 { (cw + 1) div 2 } else { 1 }, if ch > 1 { (ch + 1) div 2 } else { 1 });
+    };
+    (st.lvls, st.off)
+}
+
+local check_layout(pyr: HiZPyramid) -> bool = if !valid_dim(pyr.width, pyr.height) || !valid_cfg(pyr.config) {
+    false
+} else {
+    (exp_lvls, exp_tot) = build_mip_layout(pyr.width, pyr.height);
+    if pyr.levels.len != exp_lvls.len || pyr.min_z.len != exp_tot || pyr.max_z.len != exp_tot { false } else {
+        loop i {
+            initial .ok = true;
+            while i < exp_lvls.len && ok;
+            (a, b) = (pyr.levels[i], exp_lvls[i]);
+            ok' = a.width == b.width && a.height == b.height && a.offset == b.offset;
+        }.ok
+    }
+};
+
+local child_bounds(mn: [f64], mx: [f64], prev: MipLevel, x: int, y: int) -> (f64, f64) {
+    (x0, x1) = (x * 2, min_i(x * 2 + 1, prev.width - 1));
+    (y0, y1) = (y * 2, min_i(y * 2 + 1, prev.height - 1));
+    (i00, i10) = (prev.offset + y0 * prev.width + x0, prev.offset + y0 * prev.width + x1);
+    (i01, i11) = (prev.offset + y1 * prev.width + x0, prev.offset + y1 * prev.width + x1);
+    (
+        min_f(min_f(mn[i00], mn[i10]), min_f(mn[i01], mn[i11])),
+        max_f(max_f(mx[i00], mx[i10]), max_f(mx[i01], mx[i11])),
+    )
+}
+
+local reduce_band(mn: [f64], mx: [f64], prev: MipLevel, cur: MipLevel, b: TileRect) -> ([f64], [f64]) {
+    (uw, uh) = (b.max_x - b.min_x + 1, b.max_y - b.min_y + 1);
+    st = loop k {
+        initial .smn = mn;
+        initial .smx = mx;
+        while k < uw * uh;
+        (tx, ty) = (b.min_x + k mod uw, b.min_y + k div uw);
+        (lo, hi) = child_bounds(smn, smx, prev, tx, ty);
+        idx = cur.offset + ty * cur.width + tx;
+        (smn', smx') = (smn.set(idx, lo), smx.set(idx, hi));
+    };
+    (st.smn, st.smx)
+}
+
+local select_mip_raw(n_lvls: int, r: TileRect) -> int = loop lv {
+    initial .chosen = n_lvls - 1;
+    initial .found = false;
+    while lv < n_lvls && !found;
+    if shr(r.max_x, lv) - shr(r.min_x, lv) < HIZ_MAX_AXIS_TAPS
+        && shr(r.max_y, lv) - shr(r.min_y, lv) < HIZ_MAX_AXIS_TAPS {
+        (chosen', found') = (lv, true);
+    };
+}.chosen;
+
+local eval_mip_rect(pyr: HiZPyramid, lv: int, r: TileRect) -> (f64, f64, int) {
+    ml = pyr.levels[lv];
+    (tx0, tx1) = (clamp_i(shr(r.min_x, lv), 0, ml.width - 1), clamp_i(shr(r.max_x, lv), 0, ml.width - 1));
+    (ty0, ty1) = (clamp_i(shr(r.min_y, lv), 0, ml.height - 1), clamp_i(shr(r.max_y, lv), 0, ml.height - 1));
+    (nx, taps) = (tx1 - tx0 + 1, (tx1 - tx0 + 1) * (ty1 - ty0 + 1));
+    i0 = ml.offset + ty0 * ml.width + tx0;
+    st = loop k {
+        initial .lo = pyr.min_z[i0];
+        initial .hi = pyr.max_z[i0];
+        while k < taps;
+        idx = ml.offset + (ty0 + k div nx) * ml.width + (tx0 + k mod nx);
+        (lo', hi') = (min_f(lo, pyr.min_z[idx]), max_f(hi, pyr.max_z[idx]));
+    };
+    (st.lo, st.hi, taps)
+}
+
+local mk_res(st: CullStatus, lv: int, taps: int, occ: f64, qz: f64) -> CullResult = CullResult(
+    status: st,
+    mip_level: lv,
+    samples_tested: taps,
+    occluder_z: occ,
+    query_z: qz,
+);
+
+local cull_px(pyr: HiZPyramid, r: TileRect, near_z: f64) -> CullResult {
+    cfg = pyr.config;
+    cross_near = match cfg.order {
+        #standardZ -> near_z <= cfg.near_clip_z,
+        #reverseZ -> near_z >= cfg.near_clip_z,
+    };
+    if cross_near { mk_res(#visible, 0, 0, cfg.near_clip_z, near_z) } else {
+        lv = select_mip_raw(pyr.levels.len, r);
+        (r_min, r_max, taps) = eval_mip_rect(pyr, lv, r);
+        (occ_z, is_occ) = match cfg.order {
+            #standardZ -> (r_max, near_z > r_max + cfg.depth_bias),
+            #reverseZ -> (r_min, near_z < r_min - cfg.depth_bias),
+        };
+        mk_res(if is_occ { #occluded } else { #visible }, lv, taps, occ_z, near_z)
+    }
+}
+
+local cull_aabb_ok(pyr: HiZPyramid, b: ScreenAabb) -> CullResult {
+    (wf, hf) = (f64(pyr.width), f64(pyr.height));
+    near_z = match pyr.config.order { #standardZ -> b.min_z, #reverseZ -> b.max_z };
+    if b.max_x <= 0.0 || b.min_x >= wf || b.max_y <= 0.0 || b.min_y >= hf {
+        mk_res(#outsideViewport, 0, 0, pyr.config.far_clip_z, near_z)
+    } else {
+        (cx0, cx1) = (clamp_f(b.min_x, 0.0, wf), clamp_f(b.max_x, 0.0, wf));
+        (cy0, cy1) = (clamp_f(b.min_y, 0.0, hf), clamp_f(b.max_y, 0.0, hf));
+        (x0, y0) = (clamp_i(int(cx0), 0, pyr.width - 1), clamp_i(int(cy0), 0, pyr.height - 1));
+        (x1, y1) = (
+            max_i(x0, clamp_i(ceil_nn(cx1) - 1, 0, pyr.width - 1)),
+            max_i(y0, clamp_i(ceil_nn(cy1) - 1, 0, pyr.height - 1)),
+        );
+        cull_px(pyr, TileRect(min_x: x0, min_y: y0, max_x: x1, max_y: y1), near_z)
+    }
+}
+
+/// Returns the default standard-Z [HiZConfig] (`#standardZ`, `depth_bias = 1e-6`, `near = 0.0`, `far = 1.0`).
+hiz_default_config() -> HiZConfig = HiZConfig(
+    order: #standardZ,
+    depth_bias: HIZ_DEFAULT_DEPTH_BIAS,
+    near_clip_z: 0.0,
+    far_clip_z: 1.0,
+);
+
+/// Returns a reverse-Z [HiZConfig] (`#reverseZ`, `depth_bias = 1e-6`, `near = 1.0`, `far = 0.0`).
+hiz_reverse_z_config() -> HiZConfig = HiZConfig(
+    order: #reverseZ,
+    depth_bias: HIZ_DEFAULT_DEPTH_BIAS,
+    near_clip_z: 1.0,
+    far_clip_z: 0.0,
+);
+
+/// Constructs a screen-space [ScreenAabb] from pixel bounds and depth interval `[min_z, max_z]`.
+screen_aabb(min_x: f64, min_y: f64, max_x: f64, max_y: f64, min_z: f64, max_z: f64) -> ScreenAabb {
+    ScreenAabb(min_x:, min_y:, max_x:, max_y:, min_z:, max_z:)
+}
+
+/// Constructs an inclusive integer pixel rectangle [TileRect].
+tile_rect(min_x: int, min_y: int, max_x: int, max_y: int) -> TileRect {
+    TileRect(min_x:, min_y:, max_x:, max_y:)
+}
+
+/// Projects an NDC XY bounding box (`[-1, 1]` Y-up) in [ndc] onto a Y-down `[width] x [height]` pixel
+/// viewport while preserving `[min_z, max_z]`, failing closed on invalid dimensions or bounds.
+ndc_aabb_to_screen(ndc: ScreenAabb, width: int, height: int) -> ScreenAabb | HiZErr {
+    if !valid_dim(width, height) { #invalidDimensions } else if !valid_box(ndc) { #invalidBox } else {
+        (wf, hf) = (f64(width), f64(height));
+        ScreenAabb(
+            min_x: (ndc.min_x + 1.0) * 0.5 * wf,
+            min_y: (1.0 - ndc.max_y) * 0.5 * hf,
+            max_x: (ndc.max_x + 1.0) * 0.5 * wf,
+            max_y: (1.0 - ndc.min_y) * 0.5 * hf,
+            min_z: ndc.min_z,
+            max_z: ndc.max_z,
+        )
+    }
+}
+
+/// Builds a [HiZPyramid] from a row-major `[width] x [height]` [depth] buffer using [hiz_default_config].
+hiz_build(width: int, height: int, depth: [f64]) -> HiZPyramid | HiZErr {
+    hiz_build_with_config(width, height, depth, hiz_default_config())
+}
+
+/// Builds a [HiZPyramid] from a row-major `[width] x [height]` [depth] buffer with explicit [config].
+hiz_build_with_config(width: int, height: int, depth: [f64], config: HiZConfig) -> HiZPyramid | HiZErr {
+    if !valid_dim(width, height) { #invalidDimensions } else if !valid_cfg(config) {
+        #invalidConfig
+    } else if depth.len != width * height { #lengthMismatch } else {
+        all_fin = loop i {
+            initial .ok = true;
+            while i < depth.len && ok;
+            ok' = is_fin(depth[i]);
+        }.ok;
+        if !all_fin { #nonFinite } else {
+            (levels, total) = build_mip_layout(width, height);
+            base_n = width * height;
+            init_z = for i in 0..<total { if i < base_n { depth[i] } else { 0.0 } };
+            built = loop lv {
+                initial .mn = init_z;
+                initial .mx = init_z;
+                while lv + 1 < levels.len;
+                cur = levels[lv + 1];
+                band = TileRect(min_x: 0, min_y: 0, max_x: cur.width - 1, max_y: cur.height - 1);
+                (mn', mx') = reduce_band(mn, mx, levels[lv], cur, band);
+            };
+            HiZPyramid(width:, height:, config:, levels:, min_z: built.mn, max_z: built.mx)
+        }
+    }
+}
+
+/// Updates all pixels in inclusive [rect] to [new_depth] and incrementally recomputes affected mip ancestors.
+hiz_update_rect(pyr: HiZPyramid, rect: TileRect, new_depth: f64) -> HiZPyramid | HiZErr {
+    if !check_layout(pyr) { #corruptPyramid } else if !is_fin(new_depth) { #nonFinite } else if !rect_in(
+        pyr.width,
+        pyr.height,
+        rect,
+    ) { #outOfBounds } else {
+        (rw, rh) = (rect.max_x - rect.min_x + 1, rect.max_y - rect.min_y + 1);
+        base_u = loop k {
+            initial .mn = pyr.min_z;
+            initial .mx = pyr.max_z;
+            while k < rw * rh;
+            idx = (rect.min_y + k div rw) * pyr.width + (rect.min_x + k mod rw);
+            (mn', mx') = (mn.set(idx, new_depth), mx.set(idx, new_depth));
+        };
+        prop = loop lv {
+            initial .mn = base_u.mn;
+            initial .mx = base_u.mx;
+            initial .b = rect;
+            while lv + 1 < pyr.levels.len;
+            nb = TileRect(
+                min_x: b.min_x div 2,
+                min_y: b.min_y div 2,
+                max_x: b.max_x div 2,
+                max_y: b.max_y div 2,
+            );
+            (mn', mx') = reduce_band(mn, mx, pyr.levels[lv], pyr.levels[lv + 1], nb);
+            b' = nb;
+        };
+        pyr with { min_z = prop.mn, max_z = prop.mx }
+    }
+}
+
+/// Samples the `(min_z, max_z)` depth pair at texel `([x], [y])` in mip [level] of [pyr].
+hiz_sample_mip(pyr: HiZPyramid, level: int, x: int, y: int) -> (f64, f64) | HiZErr {
+    if !check_layout(pyr) { #corruptPyramid } else if level < 0 || level >= pyr.levels.len {
+        #invalidLevel
+    } else {
+        ml = pyr.levels[level];
+        if x < 0 || y < 0 || x >= ml.width || y >= ml.height { #outOfBounds } else {
+            idx = ml.offset + y * ml.width + x;
+            (pyr.min_z[idx], pyr.max_z[idx])
+        }
+    }
+}
+
+/// Selects the coarsest mip level in [pyr] where inclusive pixel rectangle [rect] spans at most a `2x2` texel
+/// footprint.
+hiz_select_mip(pyr: HiZPyramid, rect: TileRect) -> int | HiZErr {
+    if !check_layout(pyr) { #corruptPyramid } else if !rect_in(pyr.width, pyr.height, rect) {
+        #outOfBounds
+    } else { select_mip_raw(pyr.levels.len, rect) }
+}
+
+/// Returns conservative `(min_z, max_z)` depth bounds over inclusive pixel rectangle [rect] using at most 4
+/// taps.
+hiz_query_rect_bounds(pyr: HiZPyramid, rect: TileRect) -> (f64, f64) | HiZErr {
+    if !check_layout(pyr) { #corruptPyramid } else if !rect_in(pyr.width, pyr.height, rect) {
+        #outOfBounds
+    } else {
+        lv = select_mip_raw(pyr.levels.len, rect);
+        (lo, hi, _taps) = eval_mip_rect(pyr, lv, rect);
+        (lo, hi)
+    }
+}
+
+/// Conservatively tests a screen-space [box2] against [pyr] in `O(1)` (`<= 4` texel taps).
+hiz_cull_aabb(pyr: HiZPyramid, box2: ScreenAabb) -> CullResult | HiZErr {
+    if !check_layout(pyr) { #corruptPyramid } else if !valid_box(box2) { #invalidBox } else {
+        cull_aabb_ok(pyr, box2)
+    }
+}
+
+/// Conservatively tests an inclusive integer pixel tile [rect] at object [nearest_z] against [pyr].
+hiz_cull_tile(pyr: HiZPyramid, rect: TileRect, nearest_z: f64) -> CullResult | HiZErr {
+    if !check_layout(pyr) { #corruptPyramid } else if !is_fin(nearest_z) { #nonFinite } else if rect.min_x
+        > rect.max_x
+        || rect.min_y > rect.max_y { #invalidBox } else if rect.max_x < 0
+        || rect.min_x >= pyr.width
+        || rect.max_y < 0
+        || rect.min_y >= pyr.height {
+        mk_res(#outsideViewport, 0, 0, pyr.config.far_clip_z, nearest_z)
+    } else {
+        cl = TileRect(
+            min_x: clamp_i(rect.min_x, 0, pyr.width - 1),
+            min_y: clamp_i(rect.min_y, 0, pyr.height - 1),
+            max_x: clamp_i(rect.max_x, 0, pyr.width - 1),
+            max_y: clamp_i(rect.max_y, 0, pyr.height - 1),
+        );
+        cull_px(pyr, cl, nearest_z)
+    }
+}
+
+/// Batch-culls an array of screen-space [boxes] against [pyr], failing closed on any invalid box.
+hiz_cull_batch(pyr: HiZPyramid, boxes: [ScreenAabb]) -> BatchCullResult | HiZErr {
+    if !check_layout(pyr) { #corruptPyramid } else {
+        st = loop i {
+            initial .ok = true;
+            initial .sts = [];
+            initial .vis = 0;
+            initial .occ = 0;
+            initial .out = 0;
+            initial .taps = 0;
+            while i < boxes.len && ok;
+            b = boxes[i];
+            if !valid_box(b) {
+                ok' = false;
+            } else {
+                res = cull_aabb_ok(pyr, b);
+                sts' = sts.push(res.status);
+                taps' = taps + res.samples_tested;
+                vis' = if res.status == #visible { vis + 1 } else { vis };
+                occ' = if res.status == #occluded { occ + 1 } else { occ };
+                out' = if res.status == #outsideViewport { out + 1 } else { out };
+            };
+        };
+        if !st.ok { #invalidBox } else {
+            BatchCullResult(
+                statuses: st.sts,
+                stats: BatchCullStats(
+                    total: boxes.len,
+                    visible: st.vis,
+                    occluded: st.occ,
+                    outside: st.out,
+                    total_samples: st.taps,
+                ),
+            )
+        }
+    }
+}
+
+/// Verifies mip layout, finiteness, level-0 identity, and exact parent-child min/max invariants of [pyr].
+hiz_verify_invariants(pyr: HiZPyramid) -> PyramidStats | HiZErr {
+    if !check_layout(pyr) { #corruptPyramid } else {
+        base_n = pyr.width * pyr.height;
+        l0_ok = loop i {
+            initial .ok = true;
+            while i < base_n && ok;
+            (a, b) = (pyr.min_z[i], pyr.max_z[i]);
+            ok' = is_fin(a) && is_fin(b) && a == b;
+        }.ok;
+        if !l0_ok { #corruptPyramid } else {
+            hi_ok = loop lv {
+                initial .ok = true;
+                while lv + 1 < pyr.levels.len && ok;
+                (prev, cur) = (pyr.levels[lv], pyr.levels[lv + 1]);
+                n = cur.width * cur.height;
+                ok' = loop k {
+                    initial .lok = true;
+                    while k < n && lok;
+                    (elo, ehi) = child_bounds(pyr.min_z, pyr.max_z, prev, k mod cur.width, k div cur.width);
+                    idx = cur.offset + k;
+                    (lo, hi) = (pyr.min_z[idx], pyr.max_z[idx]);
+                    lok' = is_fin(lo) && is_fin(hi) && lo <= hi && lo == elo && hi == ehi;
+                }.lok;
+            }.ok;
+            if !hi_ok { #corruptPyramid } else {
+                root = pyr.levels[pyr.levels.len - 1];
+                PyramidStats(
+                    width: pyr.width,
+                    height: pyr.height,
+                    num_levels: pyr.levels.len,
+                    total_texels: pyr.min_z.len,
+                    root_min_z: pyr.min_z[root.offset],
+                    root_max_z: pyr.max_z[root.offset],
+                )
+            }
+        }
+    }
+}
