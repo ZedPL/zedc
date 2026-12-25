@@ -1,0 +1,253 @@
+//! Sound tagged-union field projection with strict `E_UNKNOWN_FIELD` rejection and tag-dispatched per-layout
+//! loads for `zed/selfhost/stage1_driver/` (`PortCaps = []`).
+//!
+//! Rejects `x.field` on any concrete union unless EVERY member defines `field`; when all members define
+//! `field` (even at different struct offsets or with distinct field types), emits tag-dispatched per-layout
+//! loads with exact Perceus RC metadata.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import inst.{CC_E};
+import ir.{IR_CMP, TY_I64};
+import stage1_driver.ir_build.{
+    irb_block_param,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_open_block,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+};
+import stage1_driver.lower_box.{
+    coerce_and_box_word,
+    lookup_struct_layout,
+    promote_to_tagged_box_for,
+    s1_struct_is_scalarized,
+    unbox_word_to_val,
+};
+import stage1_driver.lower_builtins_ext.{try_lower_any_field};
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal};
+import stage1_driver.lower_union.{s1_find_field_pos, s1_non_atom_tag_id, s1_union_multi_non_atom};
+import stage1_driver.rc_lower.{emit_load_typed_word, emit_mark_tagged_ty, emit_mark_word_ty};
+import stage1_driver.rc_meta.{RC_LAYOUT};
+import stage1_driver.record_canon.{s1_word_repr_eq};
+import stage1_driver.s1_types.{S1Type, s1_type_is_tagged, s1_union_members_env, s1_union_merge};
+import stage1_driver.types.{CompileErr, ModuleEnv, err_check};
+
+/// Per-member layout entry for a validated union field projection.
+local struct UnionFieldEntry { tag_id: int, is_direct_word: bool, fpos: int, ft: S1Type }
+
+/// Resolves field [fnm] on a single union member [mt], or `#missing` if [mt] does not define [fnm].
+local resolve_member_field(me: ModuleEnv, mt: S1Type, fnm: Utf8String, multi_na: bool) -> UnionFieldEntry
+    | #missing {
+    tid = if multi_na then s1_non_atom_tag_id(mt) else 0;
+    match mt {
+        #struct(sname) -> {
+            sl = lookup_struct_layout(me, sname);
+            match sl.field_index.get(fnm) {
+                #notFound -> #missing,
+                fp -> {
+                    ft = if fp >= 0 && fp < sl.field_types.len { sl.field_types[fp] } else { #any };
+                    dw = sl.fields.len == 1 && s1_struct_is_scalarized(sl);
+                    UnionFieldEntry(tag_id: tid, is_direct_word: dw, fpos: fp, ft:)
+                },
+            }
+        },
+        #record(fns, ftys) -> {
+            fp = s1_find_field_pos(fns, fnm);
+            if fp < 0 { #missing } else {
+                ft = if fp < ftys.len { ftys[fp] } else { #any };
+                UnionFieldEntry(tag_id: tid, is_direct_word: false, fpos: fp, ft:)
+            }
+        },
+        _ -> #missing,
+    }
+}
+
+/// Loads one union member's field word from payload [ptr] according to [ent].
+local load_entry_word(me: ModuleEnv, em: Emit, ptr: int, ent: UnionFieldEntry) -> (
+    Emit,
+    int,
+) = if ent.is_direct_word { (em, ptr) } else {
+    (b1, wv) = emit_load_typed_word(me, em.b, ptr, ent.fpos * RC_LAYOUT[#wordBytes], ent.ft);
+    (Emit(b: b1, exts: em.exts), wv)
+};
+
+/// Emits a tag-dispatched per-layout load chain returning a non-tagged [out_ty] value.
+local emit_dispatch_word(
+    me: ModuleEnv,
+    em: Emit,
+    tv: int,
+    ptr: int,
+    entries: [UnionFieldEntry],
+    out_ty: S1Type,
+) -> (Emit, LowerVal) | CompileErr {
+    st = loop k {
+        initial .cur = em;
+        initial .jmps: [int] = [];
+        initial .vals: [int] = [];
+        initial .err: CompileErr | #none = #none;
+        while k < entries.len && err is #none;
+        ent = entries[k];
+        is_last = k + 1 == entries.len;
+        (em_arm, br_k) = if is_last { (cur, -1) } else {
+            (b1, tc) = irb_const_i64(cur.b, ent.tag_id);
+            (b2, eq) = irb_emit(b1, IR_CMP, TY_I64, tv, tc, CC_E, 0, 0);
+            (b3, bi) = irb_emit_br_placeholder(b2, eq, b2.block_start.len);
+            (b4, _ab) = irb_open_block(b3);
+            (Emit(b: b4, exts: cur.exts), bi)
+        };
+        (em_ld, raw_w) = load_entry_word(me, em_arm, ptr, ent);
+        coerced = if s1_word_repr_eq(ent.ft, out_ty) { (em_ld, raw_w) } else {
+            (em_u, lv_u) = unbox_word_to_val(me, em_ld, raw_w, ent.ft);
+            coerce_and_box_word(me, em_u, lv_u, out_ty)
+        };
+        (cur', jmps', vals', err') = match coerced {
+            #err(e) -> (cur, jmps, vals, #err(e)),
+            (em_c, wk) -> {
+                (bj, ji) = irb_emit_jmp_placeholder(em_c.b);
+                b_next = if is_last { bj } else {
+                    (bn, _nb) = irb_open_block(irb_patch_br_else(bj, br_k, bj.block_start.len));
+                    bn
+                };
+                (Emit(b: b_next, exts: em_c.exts), jmps.push(ji), vals.push(wk), err)
+            },
+        };
+    };
+    match st.err {
+        #err(e) -> #err(e),
+        #none -> {
+            (b_jn, jblk) = irb_open_block(st.cur.b);
+            (b_p, p_w) = irb_block_param(b_jn);
+            b_mk = emit_mark_word_ty(me, b_p, p_w, out_ty);
+            b_fin = loop k {
+                initial .cb = b_mk;
+                while k < st.jmps.len;
+                cb' = irb_patch_jmp_phi(cb, gi(st.jmps, k, -1), jblk, [p_w], [gi(st.vals, k, 0)]);
+            }.cb;
+            unbox_word_to_val(me, Emit(b: b_fin, exts: st.cur.exts), p_w, out_ty)
+        },
+    }
+}
+
+/// Emits a tag-dispatched per-layout load chain returning a tagged [out_ty] union value.
+local emit_dispatch_tagged(
+    me: ModuleEnv,
+    em: Emit,
+    tv: int,
+    ptr: int,
+    entries: [UnionFieldEntry],
+    out_ty: S1Type,
+) -> (Emit, LowerVal) | CompileErr {
+    st = loop k {
+        initial .cur = em;
+        initial .jmps: [int] = [];
+        initial .tvs: [int] = [];
+        initial .pvs: [int] = [];
+        initial .err: CompileErr | #none = #none;
+        while k < entries.len && err is #none;
+        ent = entries[k];
+        is_last = k + 1 == entries.len;
+        (em_arm, br_k) = if is_last { (cur, -1) } else {
+            (b1, tc) = irb_const_i64(cur.b, ent.tag_id);
+            (b2, eq) = irb_emit(b1, IR_CMP, TY_I64, tv, tc, CC_E, 0, 0);
+            (b3, bi) = irb_emit_br_placeholder(b2, eq, b2.block_start.len);
+            (b4, _ab) = irb_open_block(b3);
+            (Emit(b: b4, exts: cur.exts), bi)
+        };
+        (em_ld, raw_w) = load_entry_word(me, em_arm, ptr, ent);
+        (em_u, lv_u) = unbox_word_to_val(me, em_ld, raw_w, ent.ft);
+        (cur', jmps', tvs', pvs', err') = match promote_to_tagged_box_for(me, em_u, lv_u, out_ty) {
+            #err(e) -> (cur, jmps, tvs, pvs, #err(e)),
+            (em_p, rtv, rpv, _t) -> {
+                (bj, ji) = irb_emit_jmp_placeholder(em_p.b);
+                b_next = if is_last { bj } else {
+                    (bn, _nb) = irb_open_block(irb_patch_br_else(bj, br_k, bj.block_start.len));
+                    bn
+                };
+                (Emit(b: b_next, exts: em_p.exts), jmps.push(ji), tvs.push(rtv), pvs.push(rpv), err)
+            },
+        };
+    };
+    match st.err {
+        #err(e) -> #err(e),
+        #none -> {
+            (b_jn, jblk) = irb_open_block(st.cur.b);
+            (b_t, p_tv) = irb_block_param(b_jn);
+            (b_p, p_pv) = irb_block_param(b_t);
+            b_mk = emit_mark_tagged_ty(me, b_p, p_tv, p_pv, out_ty);
+            b_fin = loop k {
+                initial .cb = b_mk;
+                while k < st.jmps.len;
+                cb' = irb_patch_jmp_phi(
+                    cb,
+                    gi(st.jmps, k, -1),
+                    jblk,
+                    [p_tv, p_pv],
+                    [gi(st.tvs, k, 0), gi(st.pvs, k, 0)],
+                );
+            }.cb;
+            (Emit(b: b_fin, exts: st.cur.exts), #tagged(p_tv, p_pv, out_ty))
+        },
+    }
+}
+
+/// Projects field [fnm] from a tagged union `#tagged(tv, ptr, ty)`.
+///
+/// Rejects with `E_UNKNOWN_FIELD` unless every member of [ty] defines [fnm]. When every member defines [fnm],
+/// emits a direct load if all layouts agree or a tag-dispatched per-layout load chain otherwise.
+lower_tagged_union_field(ro: LowerRo, em: Emit, tv: int, ptr: int, ty: S1Type, fnm: Utf8String) -> (
+    Emit,
+    LowerVal,
+)
+    | #tryPropMethod(Utf8String, Utf8String)
+    | CompileErr {
+    me = ro.mod_env;
+    prop_alias = match ty {
+        #alias(anm) -> if me.methods.contains(anm ++ "." ++ fnm) then anm else "",
+        _ -> "",
+    };
+    if prop_alias != "" { #tryPropMethod(prop_alias, fnm) } else {
+        ms = s1_union_members_env(me.aliases, ty);
+        has_any = ms.len == 0
+            || loop k {
+                initial .yes = false;
+                while k < ms.len && !yes;
+                yes' = ms[k] is #any;
+            }.yes;
+        if has_any { try_lower_any_field(me.fns.len, em, ptr, fnm) } else {
+            multi_na = s1_union_multi_non_atom(me.aliases, ty);
+            scan = loop k {
+                initial .ents: [UnionFieldEntry] = [];
+                initial .out_ty: S1Type = #any;
+                initial .all_ok = true;
+                initial .same_layout = true;
+                while k < ms.len && all_ok;
+                match resolve_member_field(me, ms[k], fnm, multi_na) {
+                    #missing -> {
+                        all_ok' = false;
+                    },
+                    ent -> {
+                        out_ty' = if k == 0 then ent.ft else s1_union_merge(out_ty, ent.ft);
+                        same_layout' = same_layout
+                            && (k == 0
+                                || ent.fpos == ents[0].fpos
+                                    && ent.is_direct_word == ents[0].is_direct_word
+                                    && s1_word_repr_eq(ent.ft, ents[0].ft));
+                        ents' = ents.push(ent);
+                    },
+                };
+            };
+            if !scan.all_ok || scan.ents.len == 0 {
+                err_check("E_UNKNOWN_FIELD: unknown field `" ++ fnm ++ "` on union")
+            } else if scan.same_layout && !s1_type_is_tagged(scan.out_ty) {
+                (em1, wv) = load_entry_word(me, em, ptr, scan.ents[0]);
+                unbox_word_to_val(me, em1, wv, scan.out_ty)
+            } else if s1_type_is_tagged(scan.out_ty) {
+                emit_dispatch_tagged(me, em, tv, ptr, scan.ents, scan.out_ty)
+            } else { emit_dispatch_word(me, em, tv, ptr, scan.ents, scan.out_ty) }
+        }
+    }
+}
