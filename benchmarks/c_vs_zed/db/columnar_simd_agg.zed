@@ -1,0 +1,566 @@
+//! Columnar OLAP Engine Benchmark: Vectorized Predicate Filter + Dictionary-Encoded Robin-Hood Hash Group-By
+//! Aggregation (`PortCaps = []`).
+//!
+//! Processes 262,144 columnar rows across 8 parameterized OLAP passes (each pass evaluating 3 rolling
+//! predicate windows into a single 1024-group Robin-Hood hash table):
+//!   1. Vectorized 1024-row batch predicate filter producing a dense selection vector.
+//!   2. Dictionary key decoding (1024 distinct 31-bit canonical group keys) and vectorized net-revenue /
+//!      taxed-charge projection.
+//!   3. Robin-Hood open-addressing hash group-by aggregation (COUNT / SUM / MIN / MAX) in a 2048-slot table
+//!      (50% load factor) with PSL tracking and exact invariant checks.
+//!   4. Deterministic 64-bit FNV-1a checksum over pass aggregates and hash-table state.
+
+PortCaps = [];
+
+local N_ROWS: int = 262144;
+
+local N_DICT: int = 1024;
+
+local N_PASSES: int = 8;
+
+local N_WINDOWS: int = 3;
+
+local VEC_SIZE: int = 1024;
+
+local HT_CAP: int = 2048;
+
+local HT_MASK: int = 2047;
+
+local U32_MASK: int = 4294967295;
+
+local U31_MASK: int = 2147483647;
+
+local U24_MASK: int = 16777215;
+
+local BYTE_MASK: int = 255;
+
+local INIT_SEED: int = 1369961417;
+
+local INF_MAX: int = 9000000000000000000;
+
+local INF_MIN: int = -9000000000000000000;
+
+local FNV_HI_INIT: int = 3421674724;
+
+local FNV_LO_INIT: int = 2216829733;
+
+local FNV_PRIME_LO: int = 435;
+
+/// Split-32 unsigned 64-bit FNV-1a checksum accumulator.
+struct Fnv64 { hi: int = FNV_HI_INIT, lo: int = FNV_LO_INIT }
+
+/// Structure-of-arrays columnar table with 1024-entry group dictionary.
+struct ColumnTable {
+    dict_key: [int] = [],
+    dict_code: [int] = [],
+    ts: [int] = [],
+    flag: [int] = [],
+    qty: [int] = [],
+    price: [int] = [],
+    disc: [int] = [],
+}
+
+/// Robin-Hood open-addressing hash table (SoA layout for Perceus in-place updates).
+struct RobinHoodHt {
+    key: [int] = [],
+    psl: [int] = [],
+    cnt: [int] = [],
+    sum_qty: [int] = [],
+    sum_rev: [int] = [],
+    mn: [int] = [],
+    mx: [int] = [],
+    groups: int = 0,
+    probes: int = 0,
+    swaps: int = 0,
+    max_psl: int = 0,
+}
+
+/// Vectorized batch filter + decode output buffers.
+struct BatchBuf {
+    sel: [int] = [],
+    bkey: [int] = [],
+    bqty: [int] = [],
+    bval: [int] = [],
+    n_sel: int = 0,
+    qty_ref: int = 0,
+    sum_ref: int = 0,
+    min_ref: int = INF_MAX,
+    max_ref: int = INF_MIN,
+}
+
+/// Aggregated metrics and checksum returned by one OLAP pass.
+struct PassResult {
+    matched: int = 0,
+    groups: int = 0,
+    sum_qty: int = 0,
+    sum_rev: int = 0,
+    min_rev: int = INF_MAX,
+    max_rev: int = INF_MIN,
+    probes: int = 0,
+    swaps: int = 0,
+    max_psl: int = 0,
+    verify_ok: int = 0,
+    hash: Fnv64 = Fnv64(),
+}
+
+local gi(a: [int], i: int) -> int = if i >= 0 && i < a.len { a[i] } else { 0 };
+
+local si(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local fill_i(n: int, v: int) -> [int] = for _i in 0..<n { v };
+
+local xorshift32(s0: int) -> int {
+    s1 = bitAnd(bitXor(s0, bitAnd(shl(s0, 13), U32_MASK)), U32_MASK);
+    s2 = bitXor(s1, shr(s1, 17));
+    bitAnd(bitXor(s2, bitAnd(shl(s2, 5), U32_MASK)), U32_MASK)
+}
+
+local mix_key(k: int) -> int {
+    x0 = bitAnd(k, U31_MASK);
+    x1 = bitAnd(bitXor(x0, shr(x0, 16)) * 668265263, U31_MASK);
+    x2 = bitAnd(bitXor(x1, shr(x1, 13)) * 374761393, U31_MASK);
+    bitAnd(bitXor(x2, shr(x2, 15)), U31_MASK)
+}
+
+local fnv_u32(h: Fnv64, v: int) -> Fnv64 {
+    r = loop k {
+        initial .hi = h.hi;
+        initial .lo = h.lo;
+        while k < 4;
+        x = bitXor(lo, bitAnd(shr(v, k * 8), BYTE_MASK));
+        p = x * FNV_PRIME_LO;
+        hi' = bitAnd(hi * FNV_PRIME_LO + shr(p, 32) + bitAnd(x, U24_MASK) * 256, U32_MASK);
+        lo' = bitAnd(p, U32_MASK);
+    };
+    Fnv64(hi: r.hi, lo: r.lo)
+}
+
+local fnv_i64(h: Fnv64, v: int) -> Fnv64 = fnv_u32(
+    fnv_u32(h, bitAnd(v, U32_MASK)),
+    bitAnd(shr(v, 32), U32_MASK),
+);
+
+local fnv_hex(h: Fnv64) -> Utf8String = loop i {
+    initial .out = "";
+    while i < 16;
+    d = bitAnd(shr(if i < 8 { h.hi } else { h.lo }, (7 - bitAnd(i, 7)) * 4), 15);
+    out' = out ++ "0123456789abcdef".slice(d, d + 1);
+}.out;
+
+local init_table() -> ColumnTable {
+    dkeys = for d in 0..<N_DICT {
+        region = bitAnd(shr(d, 6), 15);
+        cat = bitAnd(shr(d, 2), 15);
+        bucket = bitAnd(d, 3);
+        bitOr(bitOr(shl(region + 1, 16), shl(cat + 1, 8)), bitOr(bucket + 1, shl(d, 21)))
+    };
+    r = loop i {
+        initial .s = INIT_SEED;
+        initial .dcode = fill_i(N_ROWS, 0);
+        initial .ts = fill_i(N_ROWS, 0);
+        initial .flag = fill_i(N_ROWS, 0);
+        initial .qty = fill_i(N_ROWS, 0);
+        initial .price = fill_i(N_ROWS, 0);
+        initial .disc = fill_i(N_ROWS, 0);
+        while i < N_ROWS;
+        s1 = xorshift32(s);
+        code = bitAnd(s1, 1023);
+        s2 = xorshift32(s1);
+        tsv = s2 mod 3650;
+        s3 = xorshift32(s2);
+        flv = bitAnd(s3, 15);
+        s4 = xorshift32(s3);
+        qtv = bitAnd(s4, 63) + 1;
+        s5 = xorshift32(s4);
+        prv = 100 + s5 mod 9901;
+        s6 = xorshift32(s5);
+        dsv = s6 mod 2501;
+        s' = s6;
+        dcode' = si(dcode, i, code);
+        ts' = si(ts, i, tsv);
+        flag' = si(flag, i, flv);
+        qty' = si(qty, i, qtv);
+        price' = si(price, i, prv);
+        disc' = si(disc, i, dsv);
+    };
+    ColumnTable(
+        dict_key: dkeys,
+        dict_code: r.dcode,
+        ts: r.ts,
+        flag: r.flag,
+        qty: r.qty,
+        price: r.price,
+        disc: r.disc,
+    )
+}
+
+local filter_and_decode_batch(
+    t: ColumnTable,
+    base: int,
+    end: int,
+    lo_ts: int,
+    hi_ts: int,
+    min_qty: int,
+    max_price: int,
+    req_mask: int,
+    rev_scale: int,
+    win_bias: int,
+    sel0: [int],
+    bkey0: [int],
+    bqty0: [int],
+    bval0: [int],
+    qty_ref0: int,
+    sum_ref0: int,
+    min_ref0: int,
+    max_ref0: int,
+) -> BatchBuf {
+    fl = loop {
+        initial .r = base;
+        initial .sel = sel0;
+        initial .n_sel = 0;
+        while r < end;
+        tv = gi(t.ts, r);
+        fv = gi(t.flag, r);
+        qv = gi(t.qty, r);
+        pv = gi(t.price, r);
+        ok = tv >= lo_ts && tv <= hi_ts && bitAnd(fv, req_mask) != 0 && qv >= min_qty && pv <= max_price;
+        sel' = if ok { si(sel, n_sel, r) } else { sel };
+        n_sel' = if ok { n_sel + 1 } else { n_sel };
+        r' = r + 1;
+    };
+    dc = loop m {
+        initial .bkey = bkey0;
+        initial .bqty = bqty0;
+        initial .bval = bval0;
+        initial .qty_ref = qty_ref0;
+        initial .sum_ref = sum_ref0;
+        initial .min_ref = min_ref0;
+        initial .max_ref = max_ref0;
+        while m < fl.n_sel;
+        row = gi(fl.sel, m);
+        code = gi(t.dict_code, row);
+        gkey = gi(t.dict_key, code);
+        qv = gi(t.qty, row);
+        gross = qv * gi(t.price, row);
+        net = gross * (10000 - gi(t.disc, row)) / 10000;
+        val = net * rev_scale + gi(t.flag, row) * 17 + win_bias;
+        bkey' = si(bkey, m, gkey);
+        bqty' = si(bqty, m, qv);
+        bval' = si(bval, m, val);
+        qty_ref' = qty_ref + qv;
+        sum_ref' = sum_ref + val;
+        min_ref' = if val < min_ref { val } else { min_ref };
+        max_ref' = if val > max_ref { val } else { max_ref };
+    };
+    BatchBuf(
+        sel: fl.sel,
+        bkey: dc.bkey,
+        bqty: dc.bqty,
+        bval: dc.bval,
+        n_sel: fl.n_sel,
+        qty_ref: dc.qty_ref,
+        sum_ref: dc.sum_ref,
+        min_ref: dc.min_ref,
+        max_ref: dc.max_ref,
+    )
+}
+
+local agg_batch_robin_hood(
+    ht0: RobinHoodHt,
+    bkey: [int],
+    bqty: [int],
+    bval: [int],
+    n_sel: int,
+    pass_salt: int,
+) -> RobinHoodHt {
+    res = loop m {
+        initial .hk = ht0.key;
+        initial .hp = ht0.psl;
+        initial .hc = ht0.cnt;
+        initial .hq = ht0.sum_qty;
+        initial .hs = ht0.sum_rev;
+        initial .hmn = ht0.mn;
+        initial .hmx = ht0.mx;
+        initial .groups = ht0.groups;
+        initial .probes = ht0.probes;
+        initial .swaps = ht0.swaps;
+        initial .max_psl = ht0.max_psl;
+        while m < n_sel;
+        k0 = gi(bkey, m);
+        q0 = gi(bqty, m);
+        v0 = gi(bval, m);
+        s0 = bitAnd(mix_key(bitXor(k0, pass_salt)), HT_MASK);
+        pr = loop {
+            initial .k = hk;
+            initial .p = hp;
+            initial .c = hc;
+            initial .sq = hq;
+            initial .sm = hs;
+            initial .mn = hmn;
+            initial .mx = hmx;
+            initial .gr = groups;
+            initial .pb = probes;
+            initial .sw = swaps;
+            initial .mp = max_psl;
+            initial .slot = s0;
+            initial .ck = k0;
+            initial .cp = 1;
+            initial .cc = 1;
+            initial .cq = q0;
+            initial .cs = v0;
+            initial .cmn = v0;
+            initial .cmx = v0;
+            initial .steal = 0;
+            initial .done = false;
+            while !done;
+            pb' = pb + 1;
+            mp' = if cp > mp { cp } else { mp };
+            sp = gi(p, slot);
+            sk = gi(k, slot);
+            is_emp = sp == 0;
+            is_hit = !is_emp && steal == 0 && sk == ck;
+            is_steal = !is_emp && !is_hit && cp > sp;
+            old_c = gi(c, slot);
+            old_q = gi(sq, slot);
+            old_sm = gi(sm, slot);
+            old_mn = gi(mn, slot);
+            old_mx = gi(mx, slot);
+            k' = if is_emp || is_steal { si(k, slot, ck) } else { k };
+            p' = if is_emp || is_steal { si(p, slot, cp) } else { p };
+            c' = if is_emp || is_steal { si(c, slot, cc) } else if is_hit { si(c, slot, old_c + cc) } else {
+                c
+            };
+            sq' = if is_emp || is_steal { si(sq, slot, cq) } else if is_hit {
+                si(sq, slot, old_q + cq)
+            } else { sq };
+            sm' = if is_emp || is_steal { si(sm, slot, cs) } else if is_hit {
+                si(sm, slot, old_sm + cs)
+            } else { sm };
+            mn' = if is_emp || is_steal { si(mn, slot, cmn) } else if is_hit && cmn < old_mn {
+                si(mn, slot, cmn)
+            } else { mn };
+            mx' = if is_emp || is_steal { si(mx, slot, cmx) } else if is_hit && cmx > old_mx {
+                si(mx, slot, cmx)
+            } else { mx };
+            gr' = if is_emp { gr + 1 } else { gr };
+            sw' = if is_steal { sw + 1 } else { sw };
+            ck' = if is_steal { sk } else { ck };
+            cp' = if is_steal { sp + 1 } else { cp + 1 };
+            cc' = if is_steal { old_c } else { cc };
+            cq' = if is_steal { old_q } else { cq };
+            cs' = if is_steal { old_sm } else { cs };
+            cmn' = if is_steal { old_mn } else { cmn };
+            cmx' = if is_steal { old_mx } else { cmx };
+            steal' = if is_steal { 1 } else { steal };
+            slot' = if is_emp || is_hit { slot } else { bitAnd(slot + 1, HT_MASK) };
+            done' = is_emp || is_hit;
+        };
+        hk' = pr.k;
+        hp' = pr.p;
+        hc' = pr.c;
+        hq' = pr.sq;
+        hs' = pr.sm;
+        hmn' = pr.mn;
+        hmx' = pr.mx;
+        groups' = pr.gr;
+        probes' = pr.pb;
+        swaps' = pr.sw;
+        max_psl' = pr.mp;
+    };
+    RobinHoodHt(
+        key: res.hk,
+        psl: res.hp,
+        cnt: res.hc,
+        sum_qty: res.hq,
+        sum_rev: res.hs,
+        mn: res.hmn,
+        mx: res.hmx,
+        groups: res.groups,
+        probes: res.probes,
+        swaps: res.swaps,
+        max_psl: res.max_psl,
+    )
+}
+
+local run_pass(t: ColumnTable, pass: int, h_in: Fnv64) -> PassResult {
+    pass_salt = bitAnd((pass + 1) * 668265263, U31_MASK);
+    ht0 = RobinHoodHt(
+        key: fill_i(HT_CAP, 0),
+        psl: fill_i(HT_CAP, 0),
+        cnt: fill_i(HT_CAP, 0),
+        sum_qty: fill_i(HT_CAP, 0),
+        sum_rev: fill_i(HT_CAP, 0),
+        mn: fill_i(HT_CAP, 0),
+        mx: fill_i(HT_CAP, 0),
+    );
+    wl = loop w {
+        initial .w_ht = ht0;
+        initial .w_sel = fill_i(VEC_SIZE, 0);
+        initial .w_bkey = fill_i(VEC_SIZE, 0);
+        initial .w_bqty = fill_i(VEC_SIZE, 0);
+        initial .w_bval = fill_i(VEC_SIZE, 0);
+        initial .w_matched = 0;
+        initial .w_qty_ref = 0;
+        initial .w_sum_ref = 0;
+        initial .w_min_ref = INF_MAX;
+        initial .w_max_ref = INF_MIN;
+        while w < N_WINDOWS;
+        pw = pass + w;
+        lo_ts = 60 + pass * 45 + w * 95;
+        hi_ts = lo_ts + 2950;
+        min_qty = 2 + bitAnd(pw, 3) * 2;
+        max_price = 9800 - bitAnd(pw, 3) * 160;
+        req_mask = 7 + bitAnd(pw, 1) * 4;
+        rev_scale = 1 + bitAnd(pw, 3);
+        win_bias = w * 31;
+        lp = loop {
+            initial .base = 0;
+            initial .ht = w_ht;
+            initial .sel = w_sel;
+            initial .bkey = w_bkey;
+            initial .bqty = w_bqty;
+            initial .bval = w_bval;
+            initial .matched = w_matched;
+            initial .qty_ref = w_qty_ref;
+            initial .sum_ref = w_sum_ref;
+            initial .min_ref = w_min_ref;
+            initial .max_ref = w_max_ref;
+            while base < N_ROWS;
+            end = if base + VEC_SIZE > N_ROWS { N_ROWS } else { base + VEC_SIZE };
+            bb = filter_and_decode_batch(
+                t,
+                base,
+                end,
+                lo_ts,
+                hi_ts,
+                min_qty,
+                max_price,
+                req_mask,
+                rev_scale,
+                win_bias,
+                sel,
+                bkey,
+                bqty,
+                bval,
+                qty_ref,
+                sum_ref,
+                min_ref,
+                max_ref,
+            );
+            ht' = if bb.n_sel > 0 {
+                agg_batch_robin_hood(ht, bb.bkey, bb.bqty, bb.bval, bb.n_sel, pass_salt)
+            } else { ht };
+            sel' = bb.sel;
+            bkey' = bb.bkey;
+            bqty' = bb.bqty;
+            bval' = bb.bval;
+            matched' = matched + bb.n_sel;
+            qty_ref' = bb.qty_ref;
+            sum_ref' = bb.sum_ref;
+            min_ref' = bb.min_ref;
+            max_ref' = bb.max_ref;
+            base' = base + VEC_SIZE;
+        };
+        w_ht' = lp.ht;
+        w_sel' = lp.sel;
+        w_bkey' = lp.bkey;
+        w_bqty' = lp.bqty;
+        w_bval' = lp.bval;
+        w_matched' = lp.matched;
+        w_qty_ref' = lp.qty_ref;
+        w_sum_ref' = lp.sum_ref;
+        w_min_ref' = lp.min_ref;
+        w_max_ref' = lp.max_ref;
+    };
+    ht = wl.w_ht;
+    sc = loop s {
+        initial .sg = 0;
+        initial .scnt = 0;
+        initial .sqty = 0;
+        initial .ssum = 0;
+        initial .smin = INF_MAX;
+        initial .smax = INF_MIN;
+        initial .h = h_in;
+        while s < HT_CAP;
+        sp = gi(ht.psl, s);
+        occ = sp != 0;
+        sv_qty = gi(ht.sum_qty, s);
+        sv_sum = gi(ht.sum_rev, s);
+        sv_mn = gi(ht.mn, s);
+        sv_mx = gi(ht.mx, s);
+        sg' = if occ { sg + 1 } else { sg };
+        scnt' = if occ { scnt + gi(ht.cnt, s) } else { scnt };
+        sqty' = if occ { sqty + sv_qty } else { sqty };
+        ssum' = if occ { ssum + sv_sum } else { ssum };
+        smin' = if occ && sv_mn < smin { sv_mn } else { smin };
+        smax' = if occ && sv_mx > smax { sv_mx } else { smax };
+        h' = if occ {
+            ha = fnv_i64(fnv_i64(fnv_i64(fnv_i64(h, s), gi(ht.key, s)), sp), gi(ht.cnt, s));
+            fnv_i64(fnv_i64(fnv_i64(fnv_i64(ha, sv_qty), sv_sum), sv_mn), sv_mx)
+        } else { h };
+    };
+    ok = if sc.sg == ht.groups
+        && sc.scnt == wl.w_matched
+        && sc.sqty == wl.w_qty_ref
+        && sc.ssum == wl.w_sum_ref
+        && sc.smin == wl.w_min_ref
+        && sc.smax == wl.w_max_ref { 1 } else { 0 };
+    h1 = fnv_i64(fnv_i64(fnv_i64(fnv_i64(sc.h, wl.w_matched), ht.groups), sc.sqty), sc.ssum);
+    h2 = fnv_i64(fnv_i64(fnv_i64(fnv_i64(fnv_i64(h1, sc.smin), sc.smax), ht.probes), ht.swaps), ht.max_psl);
+    PassResult(
+        matched: wl.w_matched,
+        groups: ht.groups,
+        sum_qty: sc.sqty,
+        sum_rev: sc.ssum,
+        min_rev: sc.smin,
+        max_rev: sc.smax,
+        probes: ht.probes,
+        swaps: ht.swaps,
+        max_psl: ht.max_psl,
+        verify_ok: ok,
+        hash: h2,
+    )
+}
+
+local run_bench() -> (Utf8String, int) {
+    t = init_table();
+    agg = loop p {
+        initial .tot_matched = 0;
+        initial .tot_groups = 0;
+        initial .tot_sum_qty = 0;
+        initial .tot_sum_rev = 0;
+        initial .global_min_rev = INF_MAX;
+        initial .global_max_rev = INF_MIN;
+        initial .tot_probes = 0;
+        initial .tot_swaps = 0;
+        initial .global_max_psl = 0;
+        initial .verify_ok = 0;
+        initial .h = Fnv64();
+        while p < N_PASSES;
+        pr = run_pass(t, p, h);
+        tot_matched' = tot_matched + pr.matched;
+        tot_groups' = tot_groups + pr.groups;
+        tot_sum_qty' = tot_sum_qty + pr.sum_qty;
+        tot_sum_rev' = tot_sum_rev + pr.sum_rev;
+        global_min_rev' = if pr.min_rev < global_min_rev { pr.min_rev } else { global_min_rev };
+        global_max_rev' = if pr.max_rev > global_max_rev { pr.max_rev } else { global_max_rev };
+        tot_probes' = tot_probes + pr.probes;
+        tot_swaps' = tot_swaps + pr.swaps;
+        global_max_psl' = if pr.max_psl > global_max_psl { pr.max_psl } else { global_max_psl };
+        verify_ok' = verify_ok + pr.verify_ok;
+        h' = pr.hash;
+    };
+    line = "columnar_simd_agg rows=${N_ROWS} passes=${N_PASSES} dict=${N_DICT} "
+        ++ "matched=${agg.tot_matched} groups=${agg.tot_groups} sum_qty=${agg.tot_sum_qty} "
+        ++ "sum_rev=${agg.tot_sum_rev} min_rev=${agg.global_min_rev} max_rev=${agg.global_max_rev} "
+        ++ "probes=${agg.tot_probes} swaps=${agg.tot_swaps} max_psl=${agg.global_max_psl} "
+        ++ "verify=${agg.verify_ok}/${N_PASSES} fnv64=${fnv_hex(agg.h)}\n";
+    (line, if agg.verify_ok == N_PASSES { 0 } else { 1 })
+}
+
+/// CLI entrypoint for the columnar OLAP predicate filter and Robin-Hood hash aggregation benchmark.
+main(m: MainArgs) -> int {
+    (line, rc) = run_bench();
+    m.stdout <- line;
+    rc
+}
