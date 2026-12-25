@@ -1,0 +1,426 @@
+//! Import extraction, nested module path resolution, fail-closed manifest/pins reading, and strict inline
+//! `@hash` pin verification helpers for `zedc_full.workspace_loader` (`PortCaps = []`).
+
+import diag.bag.{diag_bag_push, diag_bag_sort_and_dedup};
+import driver.pin_ops.{UnitPinMeta, verify_unit_inline_pins};
+import driver.workspace_diags.{pin_mismatch_to_doc};
+import driver.workspace_loader.{LoadedWorkspace};
+import hash.digest.{Digest};
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+import resolve.deps.intern as res_intern;
+import resolve.pins_model.{PinMismatch};
+import resolve.unit_exports.{ImportItem, ImportSpec, ImportTarget};
+import span.source_file.{utf8_byte_slice};
+import span.types.{Span, span_synthetic};
+import syntax.ast.{AstArena, arena_decl, arena_decl_span};
+import syntax.ast.ids.{DeclId};
+import zedc_full.path_manifest.{
+    canonicalize_import_mod,
+    join_and_norm_path,
+    mod_name_to_rel_path,
+    normalize_fs_path,
+};
+import zedc_full.workspace_types as wt;
+
+PortCaps = [];
+
+/// ASCII byte constants for fail-closed `zed.manifest` syntax validation.
+local MF_K = {
+    #tab -> 9,
+    #cr -> 13,
+    #space -> 32,
+    #dquote -> 34,
+    #hash -> 35,
+    #slash -> 47,
+    #eq -> 61,
+    #lbracket -> 91,
+    #bslash -> 92,
+    #rbracket -> 93,
+    #lbrace -> 123,
+    #rbrace -> 125,
+};
+
+/// Parsed import site carrying canonical module name, span, selector kind, and optional `@hash` literal.
+struct ParsedImport {
+    dotted: Utf8String,
+    span: Span,
+    is_selective: bool,
+    sel_names: [Utf8String],
+    unit_alias: Utf8String | #none,
+    pin_literal: Utf8String | #none,
+}
+
+/// Joins non-empty path or module segments [xs] with separator [sep].
+wl_join_segs(xs: [Utf8String], sep: Utf8String) -> Utf8String = loop i {
+    initial .out = "";
+    while i < xs.len;
+    out' = if i == 0 then xs[i] else out ++ sep ++ xs[i];
+}.out;
+
+/// Joins [base_dir] and [rel] while preventing `"/" ++ "/" ++ rel` from turning POSIX root paths into UNC.
+wl_join_path(base_dir: Utf8String, rel: Utf8String) -> Utf8String {
+    nb = normalize_fs_path(base_dir);
+    if nb == "/" && rel.byte_len > 0 && rel.byte_at(0) != MF_K[#slash] {
+        normalize_fs_path("/" ++ rel)
+    } else { join_and_norm_path(base_dir, rel) }
+}
+
+/// Probes `<root>/<segs>.zed` then `<root>/<segs>/lib.zed` (or `<root>/lib.zed` when empty).
+local probe_mod_under_root(root: Utf8String, segs: [Utf8String], fs: wt.FsBridge) -> Utf8String | #none {
+    if segs.len == 0 {
+        p = wl_join_path(root, "lib.zed");
+        if wt.fs_exists(fs, p) then p else #none
+    } else {
+        rel_dir = wl_join_segs(segs, "/");
+        p_file = wl_join_path(root, rel_dir ++ ".zed");
+        if wt.fs_exists(fs, p_file) { p_file } else {
+            p_lib = wl_join_path(wl_join_path(root, rel_dir), "lib.zed");
+            if wt.fs_exists(fs, p_lib) then p_lib else #none
+        }
+    }
+}
+
+/// Returns all segments of [segs] after index `0`.
+local tail_segs(segs: [Utf8String]) -> [Utf8String] = loop k {
+    initial .out: [Utf8String] = [];
+    while k < segs.len - 1;
+    out*.push(segs[k + 1]);
+}.out;
+
+/// Resolves canonical dotted module [mod_name] to `(disk_path, package_root, is_dependency)` using
+/// [dep_roots], [libzed_root], the importer's `(cur_pkg_root, cur_is_dep)`, and [base_dir], deriving both
+/// `a/b.zed` and `a/b/lib.zed` from normalized segments (never literal `a.b/lib.zed`).
+resolve_mod_target(
+    base_dir: Utf8String,
+    cur_pkg_root: Utf8String,
+    cur_is_dep: bool,
+    dep_roots: Map(Utf8String, Utf8String),
+    libzed_root: Utf8String,
+    mod_name: Utf8String,
+    fs: wt.FsBridge,
+) -> (Utf8String, Utf8String, bool) {
+    segs = mod_name.split(".");
+    pkg = if segs.len > 0 then segs[0] else mod_name;
+    rest = tail_segs(segs);
+    if dep_roots.contains(pkg) {
+        root = dep_roots.get(pkg);
+        p = match probe_mod_under_root(root, rest, fs) {
+            #none -> match probe_mod_under_root(root, segs, fs) {
+                #none -> wl_join_path(
+                    root,
+                    if rest.len == 0 then "lib.zed" else wl_join_segs(rest, "/") ++ ".zed",
+                ),
+                hit2 -> hit2,
+            },
+            hit1 -> hit1,
+        };
+        (p, root, true)
+    } else if pkg == "libzed" && libzed_root != "" {
+        p = match probe_mod_under_root(libzed_root, rest, fs) {
+            #none -> wl_join_path(
+                libzed_root,
+                if rest.len == 0 then "lib.zed" else wl_join_segs(rest, "/") ++ ".zed",
+            ),
+            hit -> hit,
+        };
+        (p, libzed_root, true)
+    } else if cur_is_dep && cur_pkg_root != base_dir {
+        match probe_mod_under_root(cur_pkg_root, segs, fs) {
+            #none -> match probe_mod_under_root(base_dir, segs, fs) {
+                #none -> (wl_join_path(cur_pkg_root, mod_name_to_rel_path(mod_name)), cur_pkg_root, true),
+                hit_b -> (hit_b, base_dir, false),
+            },
+            hit_d -> (hit_d, cur_pkg_root, true),
+        }
+    } else {
+        p = match probe_mod_under_root(base_dir, segs, fs) {
+            #none -> wl_join_path(base_dir, mod_name_to_rel_path(mod_name)),
+            hit -> hit,
+        };
+        (p, base_dir, false)
+    }
+}
+
+/// Extracts [ParsedImport] records for all top-level `import` declarations in [arena].
+extract_syntax_imports(
+    cur_mod: Utf8String,
+    arena: AstArena,
+    top_decls: [DeclId],
+    it: StringInterner,
+) -> [ParsedImport] = loop i {
+    initial .out: [ParsedImport] = [];
+    while i < top_decls.len;
+    raw_did = top_decls[i];
+    did = loop {
+        initial .cur = raw_did;
+        initial .stop = false;
+        while !stop;
+        match arena_decl(arena, cur) {
+            #annotated(a) -> {
+                cur' = a.decl;
+            },
+            _ -> {
+                stop' = true;
+            },
+        };
+    }.cur;
+    out' = match arena_decl(arena, did) {
+        #import(di) -> {
+            ps = loop j {
+                initial .acc: [Utf8String] = [];
+                while j < di.path.len;
+                acc*.push(interner_resolve_or_empty(it, di.path[j]));
+            }.acc;
+            sp = match arena_decl_span(arena, raw_did) { #none -> @sentinel span_synthetic(), s -> s };
+            pin_lit: Utf8String | #none = match di.pin {
+                #none -> #none,
+                psym -> interner_resolve_or_empty(it, psym),
+            };
+            (is_sel, snames, ualias) = match di.kind {
+                #unit(u) -> {
+                    al: Utf8String | #none = match u.alias {
+                        #none -> #none,
+                        a -> interner_resolve_or_empty(it, a),
+                    };
+                    (false, [], al)
+                },
+                #selective(sel) -> {
+                    ns = loop j {
+                        initial .acc: [Utf8String] = [];
+                        while j < sel.names.len;
+                        acc*.push(interner_resolve_or_empty(it, sel.names[j]));
+                    }.acc;
+                    (true, ns, #none)
+                },
+            };
+            out.push(
+                ParsedImport(
+                    dotted: canonicalize_import_mod(cur_mod, wl_join_segs(ps, ".")),
+                    span: sp,
+                    is_selective: is_sel,
+                    sel_names: snames,
+                    unit_alias: ualias,
+                    pin_literal: pin_lit,
+                ),
+            )
+        },
+        _ -> out,
+    };
+}.out;
+
+/// Interns dotted segments into `resolve.deps.intern` `[SymId]` handles for `UnitGraph`.
+intern_res_segs(rit0: res_intern.StringInterner, segs: [Utf8String]) -> (
+    res_intern.StringInterner,
+    [res_intern.SymId],
+) {
+    st = loop i {
+        initial .rit = rit0;
+        initial .out: [res_intern.SymId] = [];
+        while i < segs.len;
+        (r1, sid) = res_intern.interner_intern(rit, segs[i]);
+        rit' = r1;
+        out*.push(sid);
+    };
+    (st.rit, st.out)
+}
+
+/// Converts [imp] into a `resolve.unit_exports.ImportSpec` carrying real target and `@hash` pin handles.
+build_import_spec(rit0: res_intern.StringInterner, imp: ParsedImport) -> (
+    res_intern.StringInterner,
+    ImportSpec,
+) {
+    (r1, isyms) = intern_res_segs(rit0, imp.dotted.split("."));
+    (r2, target): (res_intern.StringInterner, ImportTarget) = if imp.is_selective {
+        (rn, syms) = intern_res_segs(r1, imp.sel_names);
+        items = loop j {
+            initial .acc: [ImportItem] = [];
+            while j < syms.len;
+            acc*.push(ImportItem(original: syms[j], local_name: syms[j], span: imp.span));
+        }.acc;
+        (rn, #impSelective(items))
+    } else {
+        match imp.unit_alias {
+            #none -> (r1, #impUnit(-1)),
+            al -> {
+                (rn, asym) = res_intern.interner_intern(r1, al);
+                (rn, #impUnit(asym.raw))
+            },
+        }
+    };
+    (r3, pin_raw) = match imp.pin_literal {
+        #none -> (r2, -1),
+        pl -> {
+            (rn, psym) = res_intern.interner_intern(r2, pl);
+            (rn, psym.raw)
+        },
+    };
+    (r3, ImportSpec(path: isyms, target:, pin: pin_raw, span: imp.span))
+}
+
+/// Strictly verifies inline `@hash("...")` pins across [lws.units] when no `zed.pins` lockfile exists.
+verify_inline_pins_strict(lws: LoadedWorkspace) -> LoadedWorkspace {
+    hbu = loop i {
+        initial .m: Map(Utf8String, Digest) = Map();
+        while i < lws.units.len;
+        u = lws.units[i];
+        m*.set(u.dotted, u.export_address);
+    }.m;
+    st = loop i {
+        initial .mms: [PinMismatch] = [];
+        initial .bag = lws.diagnostics;
+        while i < lws.units.len;
+        u = lws.units[i];
+        meta = UnitPinMeta(
+            dotted: u.dotted,
+            file_id: u.file_id,
+            source: u.source,
+            imports: u.imports,
+            export_address: u.export_address,
+            is_prelude: u.is_prelude,
+        );
+        (um, ud) = verify_unit_inline_pins(meta, hbu, Set(), true);
+        mms' = loop j {
+            initial .a = mms;
+            while j < um.len;
+            a*.push(um[j]);
+        }.a;
+        b1 = loop j {
+            initial .b = bag;
+            while j < ud.len;
+            b' = diag_bag_push(b, ud[j]);
+        }.b;
+        bag' = loop j {
+            initial .b = b1;
+            while j < um.len;
+            b' = diag_bag_push(b, pin_mismatch_to_doc(um[j]));
+        }.b;
+    };
+    lws with { pin_mismatches = st.mms, diagnostics = diag_bag_sort_and_dedup(st.bag) }
+}
+
+/// Slices UTF-8 byte range `[lo..hi)` of [s], returning `""` on out-of-range bounds.
+local mf_slice(s: Utf8String, lo: int, hi: int) -> Utf8String = utf8_byte_slice(s, lo, hi)
+    else #none -> @sentinel "";
+
+/// Trims horizontal ASCII whitespace from [s].
+local mf_trim(s: Utf8String) -> Utf8String {
+    n = s.byte_len;
+    lo = loop {
+        initial .i = 0;
+        while i < n
+            && (s.byte_at(i) == MF_K[#space] || s.byte_at(i) == MF_K[#tab] || s.byte_at(i) == MF_K[#cr]);
+        i' = i + 1;
+    }.i;
+    hi = loop {
+        initial .j = n;
+        while j > lo
+            && {
+                b = s.byte_at(j - 1) else #outOfBounds -> @sentinel 0;
+                b == MF_K[#space] || b == MF_K[#tab] || b == MF_K[#cr]
+            };
+        j' = j - 1;
+    }.j;
+    mf_slice(s, lo, hi)
+}
+
+/// Scans one manifest [line], returning `(stripped_trimmed_line, has_unclosed_quote)`.
+local scan_manifest_line(line: Utf8String) -> (Utf8String, bool) {
+    n = line.byte_len;
+    st = loop {
+        initial i = 0;
+        initial .in_q = false;
+        initial .stop = n;
+        while i < n && stop == n;
+        b = line.byte_at(i);
+        if in_q && b == MF_K[#bslash] && i + 1 < n {
+            i' = i + 2;
+        } else if b == MF_K[#dquote] {
+            in_q' = !in_q;
+            i' = i + 1;
+        } else if !in_q
+            && (b == MF_K[#hash] || b == MF_K[#slash] && i + 1 < n && line.byte_at(i + 1) == MF_K[#slash]) {
+            stop' = i;
+        } else {
+            i' = i + 1;
+        };
+    };
+    (mf_trim(mf_slice(line, 0, st.stop)), st.in_q)
+}
+
+/// Validates [manifest_text] fail-closed, rejecting NUL bytes, unclosed quotes, broken section headers, and
+/// malformed non-assignment lines while accepting Zed `key = "val";` and `[dependencies]` entries.
+local validate_manifest_text(manifest_text: Utf8String) -> #ok | #err(Utf8String) {
+    has_nul = loop i {
+        initial .bad = false;
+        while i < manifest_text.byte_len && !bad;
+        if manifest_text.byte_at(i) == 0 {
+            bad' = true;
+        };
+    }.bad;
+    if has_nul { #err("manifest contains NUL byte") } else {
+        lines = manifest_text.split("\n");
+        res = loop k {
+            initial .err = "";
+            initial in_deps = false;
+            while k < lines.len && err == "";
+            (line, unclosed) = scan_manifest_line(lines[k]);
+            if unclosed {
+                err' = "unterminated string literal in zed.manifest";
+            } else if line.byte_len > 0 {
+                if line.byte_at(0) == MF_K[#lbracket] {
+                    if line.byte_len < 3 || line.byte_at(line.byte_len - 1) != MF_K[#rbracket] {
+                        err' = "malformed section header in zed.manifest";
+                    } else {
+                        in_deps' = line == "[dependencies]";
+                    };
+                } else {
+                    eq_pos = loop j {
+                        initial .hit = -1;
+                        while j < line.byte_len && hit < 0;
+                        if line.byte_at(j) == MF_K[#eq] {
+                            hit' = j;
+                        };
+                    }.hit;
+                    if eq_pos <= 0 {
+                        err' = "invalid manifest entry `" ++ line ++ "`";
+                    } else {
+                        lhs = mf_trim(mf_slice(line, 0, eq_pos));
+                        rhs = mf_trim(mf_slice(line, eq_pos + 1, line.byte_len));
+                        if lhs == "" || rhs == "" {
+                            err' = "empty key or value in zed.manifest";
+                        } else if in_deps
+                            && rhs.byte_at(0) == MF_K[#lbrace]
+                            && (rhs.byte_len < 2 || rhs.byte_at(rhs.byte_len - 1) != MF_K[#rbrace]) {
+                            err' = "malformed dependency table in zed.manifest";
+                        };
+                    };
+                };
+            };
+        }.err;
+        if res == "" then #ok else #err(res)
+    }
+}
+
+/// Reads and validates optional `zed.manifest` and `zed.pins` under [base_dir], failing closed on unreadable
+/// or corrupt manifests.
+read_manifest_and_pins(base_dir: Utf8String, has_manifest: bool, fs: wt.FsBridge) -> #ok(
+    (#none | #some(Utf8String), #none | #some(Utf8String)),
+)
+    | #err(wt.WorkspaceLoadError) = if !has_manifest { #ok((#none, #none)) } else {
+    mpath = wl_join_path(base_dir, "zed.manifest");
+    match wt.fs_read(fs, mpath) {
+        #err(msg) -> #err(#ioErr("failed to read manifest `" ++ mpath ++ "`: " ++ msg)),
+        #ok(mt) -> match validate_manifest_text(mt) {
+            #err(pmsg) -> #err(#parseErr("zed.manifest", pmsg)),
+            #ok -> {
+                ppath = wl_join_path(base_dir, "zed.pins");
+                if wt.fs_exists(fs, ppath) {
+                    match wt.fs_read(fs, ppath) {
+                        #err(msg) -> #err(#ioErr("failed to read pins `" ++ ppath ++ "`: " ++ msg)),
+                        #ok(pt) -> #ok((#some(mt), #some(pt))),
+                    }
+                } else { #ok((#some(mt), #none)) }
+            },
+        },
+    }
+};

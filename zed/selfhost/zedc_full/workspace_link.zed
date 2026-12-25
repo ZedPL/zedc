@@ -1,19 +1,38 @@
-//! Multi-module workspace validator and topological source linker for `zedc_full.full_pipeline`
-//! (`PortCaps = []`).
+//! Multi-module workspace validator and scope-isolating topological source linker for
+//! `zedc_full.full_pipeline` (`PortCaps = []`).
 //!
-//! Validates every module in `ws.compile_order` (lexing, parsing, and selective import export checks) and
-//! strips `#import` declarations so multi-module workspaces typecheck cleanly across sibling module calls.
+//! Validates every module in `ws.compile_order`, alpha-renames module-scoped declarations so `local` helpers
+//! never collide across modules, enforces selective imports so unimported public names are never leaked,
+//! resolves qualified alias calls (`alias.fn`, `sub.m.fn`) while respecting local shadowing, and preserves
+//! byte-exact original per-module source spans for all diagnostics.
 
-import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
-import span.source_file.{utf8_byte_slice};
-import span.types.{file_id_new};
+import diag.text_util.{diag_int_dec};
+import intern.interner.{StringInterner, SymId, interner_new, interner_resolve_or_empty};
+import span.types.{FileId, file_id_new};
 import syntax.ast.{AstArena, arena_decl, arena_decl_span};
 import syntax.ast.ids.{DeclId};
 import syntax.error.{syntax_error_display};
 import syntax.lexer.{lex_recovering};
 import syntax.parser.{parse_module_with_mode};
 import zedc_full.path_manifest.{canonicalize_import_mod};
+import zedc_full.workspace_link_scope.{ModScopeCtx, wl_join_dot, wl_unwrap_decl};
+import zedc_full.workspace_link_spans as wls;
+import zedc_full.workspace_link_walk.{rewrite_module_source};
 import zedc_full.workspace_loader.{LoadedFullWorkspace};
+
+PortCaps = [];
+
+/// Re-exported edit-delta mapping entry.
+type SpanDelta = wls.SpanDelta;
+
+/// Re-exported per-module origin span table.
+type LinkedModuleMap = wls.LinkedModuleMap;
+
+/// Re-exported recovered original source location.
+type OrigSourceSpan = wls.OrigSourceSpan;
+
+/// Re-exported linked workspace source with exact per-module origin span maps.
+type LinkedWorkspace = wls.LinkedWorkspace;
 
 /// Structured multi-module validation failure tagged by frontend stage.
 type WorkspaceLinkErr = #wlWorkspace(Utf8String)
@@ -21,142 +40,303 @@ type WorkspaceLinkErr = #wlWorkspace(Utf8String)
     | #wlParse(Utf8String)
     | #wlResolve(int, Utf8String);
 
-/// Unwraps `#annotated` wrappers around [raw_did] in [arena].
-local unwrap_decl(arena: AstArena, raw_did: DeclId) -> DeclId = loop {
-    initial .cur = raw_did;
-    initial .done = false;
-    while !done;
-    match arena_decl(arena, cur) {
-        #annotated(a) -> {
-            cur' = a.decl;
-        },
-        _ -> {
-            done' = true;
-        },
-    };
-}.cur;
+/// Maps linked byte span `[linked_start..linked_end)` in [lw] back to its original module location.
+map_linked_span_to_origin(lw: LinkedWorkspace, linked_start: int, linked_end: int) -> OrigSourceSpan
+    | #none = wls.map_linked_span_to_origin(lw, linked_start, linked_end);
 
-/// Joins [xs] with `.` without an unreachable empty-array branch.
-local join_dot(xs: [Utf8String]) -> Utf8String = loop i {
-    initial .out = "";
-    while i < xs.len;
-    out' = if i == 0 then xs[i] else out ++ "." ++ xs[i];
-}.out;
+/// Formats an [OrigSourceSpan] as `<disk_path>:<line>:<col> (bytes <start>..<end>)`.
+format_orig_span(orig: OrigSourceSpan) -> Utf8String = wls.format_orig_span(orig);
 
-/// Collects public (non-`local`) exported declaration names from one parsed module.
-local collect_public_exports(arena: AstArena, top_decls: [DeclId], it: StringInterner) -> Set(Utf8String) {
-    loop i {
-        initial .ex: Set(Utf8String) = Set();
-        while i < top_decls.len;
-        did = unwrap_decl(arena, top_decls[i]);
-        ex' = match arena_decl(arena, did) {
-            #function(df) -> if df.is_local then ex else ex.insert(interner_resolve_or_empty(it, df.name)),
-            #struct(ds) -> if ds.is_local then ex else ex.insert(interner_resolve_or_empty(it, ds.name)),
-            #typeAlias(dt) -> if dt.is_local then ex else ex.insert(interner_resolve_or_empty(it, dt.name)),
-            #bind(db) -> if db.is_local { ex } else {
-                loop t {
-                    initial .e = ex;
-                    while t < db.targets.len;
-                    e' = match db.targets[t] {
-                        #name(sym) -> e.insert(interner_resolve_or_empty(it, sym)),
-                        #wild -> e,
-                    };
-                }.e
-            },
-            _ -> ex,
-        };
-    }.ex
+/// Inserts one declared top-level item [nm] into `(own, pub_ex)` using module prefix [pfx].
+local record_top_decl(
+    own: Map(Utf8String, Utf8String),
+    pub_ex: Map(Utf8String, Utf8String),
+    pfx: Utf8String,
+    is_entry: bool,
+    is_local: bool,
+    nm: Utf8String,
+) -> (Map(Utf8String, Utf8String), Map(Utf8String, Utf8String)) {
+    linked = if !is_entry || is_local then pfx ++ nm else nm;
+    (own.set(nm, linked), if is_local then pub_ex else pub_ex.set(nm, linked))
 }
 
-/// Validates all `#import` declarations in module [mname] against [pub_exports] and collects their byte spans
-/// `(start, end)` for erasure.
-local check_and_collect_imports(
-    mname: Utf8String,
+/// Extracts `(name_sym, is_local)` for single-named top-level declarations, or `#none`.
+local decl_single_name_local(arena: AstArena, did: DeclId) -> (SymId, bool) | #none = match arena_decl(
+    arena,
+    did,
+) {
+    #function(d) -> (d.name, d.is_local),
+    #struct(d) -> (d.name, d.is_local),
+    #typeAlias(d) -> (d.name, d.is_local),
+    #interface(d) -> (d.name, d.is_local),
+    #law(d) -> (d.name, d.is_local),
+    #proof(d) -> match d.name { #none -> #none, ns -> (ns, d.is_local) },
+    #indexedDef(d) -> (d.name, d.is_local),
+    #signature(d) -> (d.name, d.is_local),
+    _ -> #none,
+};
+
+/// Collects `(own_rename_map, public_export_map)` for one parsed module.
+///
+/// Non-entry modules qualify ALL top-level declarations (`local` and public) under `zm<mod_idx>__<name>` so
+/// unimported public names never leak into other modules. The entry module qualifies its `local` declarations
+/// while preserving public entrypoints (such as `main`).
+local collect_module_decl_maps(
+    mod_idx: int,
+    is_entry: bool,
     arena: AstArena,
     top_decls: [DeclId],
     it: StringInterner,
-    pub_exports: Map(Utf8String, Set(Utf8String)),
+) -> (Map(Utf8String, Utf8String), Map(Utf8String, Utf8String)) {
+    pfx = "zm" ++ diag_int_dec(mod_idx) ++ "__";
+    st = loop i {
+        initial .own: Map(Utf8String, Utf8String) = Map();
+        initial .pub_ex: Map(Utf8String, Utf8String) = Map();
+        while i < top_decls.len;
+        did = wl_unwrap_decl(arena, top_decls[i]);
+        (own', pub_ex') = match decl_single_name_local(arena, did) {
+            (ns, is_loc) -> record_top_decl(
+                own,
+                pub_ex,
+                pfx,
+                is_entry,
+                is_loc,
+                interner_resolve_or_empty(it, ns),
+            ),
+            #none -> match arena_decl(arena, did) {
+                #bind(db) -> loop t {
+                    initial .o = own;
+                    initial .p = pub_ex;
+                    while t < db.targets.len;
+                    (o', p') = match db.targets[t] {
+                        #name(sym) -> record_top_decl(
+                            o,
+                            p,
+                            pfx,
+                            is_entry,
+                            db.is_local,
+                            interner_resolve_or_empty(it, sym),
+                        ),
+                        #wild -> (o, p),
+                    };
+                },
+                _ -> (own, pub_ex),
+            },
+        };
+    };
+    (st.own, st.pub_ex)
+}
+
+/// Resolves selective import symbols [names] from [tmod] against [pub_exports], failing closed on missing,
+/// private, or ambiguous duplicate imports and tagging errors with original [loc].
+local resolve_selective_names(
+    loc: Utf8String,
+    tmod: Utf8String,
+    names: [SymId],
+    it: StringInterner,
+    pub_exports: Map(Utf8String, Map(Utf8String, Utf8String)),
+    sel_map: Map(Utf8String, Utf8String),
+) -> (Map(Utf8String, Utf8String), Utf8String) {
+    empty_m: Map(Utf8String, Utf8String) = Map();
+    ex: Map(Utf8String, Utf8String) = pub_exports.get(tmod) else #notFound -> @sentinel empty_m;
+    res = loop k {
+        initial .sm = sel_map;
+        initial .e = "";
+        while k < names.len && e == "";
+        sn = interner_resolve_or_empty(it, names[k]);
+        match ex.get(sn) {
+            #notFound -> {
+                e' = "unresolved imported symbol `" ++ sn ++ "` from `" ++ tmod ++ "` at " ++ loc;
+            },
+            linked -> if sm.contains(sn) && sm[sn] != linked {
+                e' = "ambiguous imported symbol `" ++ sn ++ "` from `" ++ tmod ++ "` at " ++ loc;
+            } else {
+                sm' = sm.set(sn, linked);
+            },
+        };
+    };
+    (res.sm, res.e)
+}
+
+/// Validates all `#import` declarations in module [mname] against [pub_exports], returning
+/// `(erased_spans, selective_renames, unit_aliases)`.
+local check_and_collect_imports(
+    mname: Utf8String,
+    disk_path: Utf8String,
+    src: Utf8String,
+    arena: AstArena,
+    top_decls: [DeclId],
+    it: StringInterner,
+    pub_exports: Map(Utf8String, Map(Utf8String, Utf8String)),
     sources_by_mod: Map(Utf8String, Utf8String),
-) -> #ok([(int, int)]) | #err(WorkspaceLinkErr) {
+) -> #ok(([(int, int)], Map(Utf8String, Utf8String), Map(Utf8String, Utf8String))) | #err(WorkspaceLinkErr) {
     st = loop i {
         initial .spans: [(int, int)] = [];
+        initial .sel_map: Map(Utf8String, Utf8String) = Map();
+        initial .aliases: Map(Utf8String, Utf8String) = Map();
         initial .err = "";
         while i < top_decls.len && err == "";
         raw_did = top_decls[i];
-        did = unwrap_decl(arena, raw_did);
-        (spans', err') = match arena_decl(arena, did) {
+        did = wl_unwrap_decl(arena, raw_did);
+        (spans', sel_map', aliases', err') = match arena_decl(arena, did) {
             #import(di) -> {
                 ps = loop j {
                     initial .acc: [Utf8String] = [];
                     while j < di.path.len;
                     acc*.push(interner_resolve_or_empty(it, di.path[j]));
                 }.acc;
-                tmod = canonicalize_import_mod(mname, join_dot(ps));
+                raw_mod = wl_join_dot(ps);
+                tmod = canonicalize_import_mod(mname, raw_mod);
+                (sp_s, sp_e) = match arena_decl_span(arena, raw_did) {
+                    #none -> (0, 0),
+                    sp -> (sp.start.raw, sp.end.raw),
+                };
+                loc = wls.format_raw_span(disk_path, src, sp_s, sp_e);
                 if !sources_by_mod.contains(tmod) {
-                    (spans, "unresolved import module `" ++ tmod ++ "` in `" ++ mname ++ "`")
+                    (spans, sel_map, aliases, "unresolved import module `" ++ tmod ++ "` at " ++ loc)
                 } else {
-                    new_err = match di.kind {
-                        #unit(_) -> err,
+                    (sm2, al2, ie) = match di.kind {
+                        #unit(u) -> {
+                            al_next = match u.alias {
+                                #none -> {
+                                    last = if ps.len > 0 then ps[ps.len - 1] else raw_mod;
+                                    aliases.set(last, tmod).set(raw_mod, tmod).set(tmod, tmod)
+                                },
+                                a -> aliases.set(interner_resolve_or_empty(it, a), tmod),
+                            };
+                            (sel_map, al_next, "")
+                        },
                         #selective(sel) -> {
-                            empty_s: Set(Utf8String) = Set();
-                            ex: Set(Utf8String) = pub_exports.get(tmod) else #notFound -> @sentinel empty_s;
-                            loop k {
-                                initial .ie = "";
-                                while k < sel.names.len && ie == "";
-                                sn = interner_resolve_or_empty(it, sel.names[k]);
-                                if !ex.contains(sn) {
-                                    ie' = "unresolved imported symbol `"
-                                        ++ sn
-                                        ++ "` from `"
-                                        ++ tmod
-                                        ++ "` in `"
-                                        ++ mname
-                                        ++ "`";
-                                };
-                            }.ie
+                            (sm_next, se) = resolve_selective_names(
+                                loc,
+                                tmod,
+                                sel.names,
+                                it,
+                                pub_exports,
+                                sel_map,
+                            );
+                            (sm_next, aliases, se)
                         },
                     };
-                    new_spans = match arena_decl_span(arena, raw_did) {
-                        #none -> spans,
-                        sp -> spans.push((sp.start.raw, sp.end.raw)),
-                    };
-                    (new_spans, new_err)
+                    new_spans = if sp_e > sp_s then spans.push((sp_s, sp_e)) else spans;
+                    (new_spans, sm2, al2, ie)
                 }
             },
-            _ -> (spans, err),
+            _ -> (spans, sel_map, aliases, err),
         };
     };
-    if st.err != "" then #err(#wlResolve(1, st.err)) else #ok(st.spans)
+    if st.err != "" then #err(#wlResolve(1, st.err)) else #ok((st.spans, st.sel_map, st.aliases))
 }
 
-/// Returns the UTF-8 byte slice `[lo..hi)` of [s], falling back to `""` on an out-of-range boundary.
-local link_slice(s: Utf8String, lo: int, hi: int) -> Utf8String = utf8_byte_slice(s, lo, hi)
-    else #none -> @sentinel "";
+/// Merges [own] over [sel] so a module's own declarations take precedence over selective imports.
+local merge_rename_maps(sel: Map(Utf8String, Utf8String), own: Map(Utf8String, Utf8String)) -> Map(
+    Utf8String,
+    Utf8String,
+) {
+    ks = own.keys();
+    loop i {
+        initial .m = sel;
+        while i < ks.len;
+        k = ks[i];
+        m*.set(k, own[k]);
+    }.m
+}
 
-/// Erases sorted non-overlapping byte ranges [spans] from [src], replacing each with a newline.
-local erase_import_spans(src: Utf8String, spans: [(int, int)]) -> Utf8String = if spans.len == 0 {
-    src
-} else {
-    st = loop i {
-        initial .pos = 0;
-        initial .out = "";
-        while i < spans.len;
-        (s0, e0) = spans[i];
-        out' = out ++ link_slice(src, pos, s0) ++ "\n";
-        pos' = e0;
-    };
-    st.out ++ link_slice(src, st.pos, src.byte_len)
-};
+/// Removes any unit alias shadowed by a top-level declaration in [own].
+local filter_unshadowed_aliases(
+    aliases: Map(Utf8String, Utf8String),
+    own: Map(Utf8String, Utf8String),
+) -> Map(Utf8String, Utf8String) {
+    ks = aliases.keys();
+    loop i {
+        initial .m: Map(Utf8String, Utf8String) = Map();
+        while i < ks.len;
+        k = ks[i];
+        if !own.contains(k) {
+            m*.set(k, aliases[k]);
+        };
+    }.m
+}
 
-/// Validates ALL modules in `ws.compile_order` (lexing, parsing, and selective import target resolution) and
-/// links their import-stripped sources in dependency-first topological order for whole-workspace checking.
-link_workspace_for_check(ws: LoadedFullWorkspace) -> #ok(Utf8String) | #err(WorkspaceLinkErr) {
+/// Indexes `(disk_path, file_id)` by dotted module name from [ws.loaded_ws.units].
+local index_unit_origins(ws: LoadedFullWorkspace) -> Map(Utf8String, (Utf8String, FileId)) {
+    us = ws.loaded_ws.units;
+    loop i {
+        initial .m: Map(Utf8String, (Utf8String, FileId)) = Map();
+        while i < us.len;
+        u = us[i];
+        m*.set(u.dotted, (u.disk_path, u.file_id));
+    }.m
+}
+
+/// Validates and rewrites one module [mname] at index [idx], returning `(pub_map, rewritten, deltas)`.
+local link_one_module(
+    idx: int,
+    mname: Utf8String,
+    disk_path: Utf8String,
+    fid: FileId,
+    is_entry: bool,
+    src: Utf8String,
+    exports: Map(Utf8String, Map(Utf8String, Utf8String)),
+    sources_by_mod: Map(Utf8String, Utf8String),
+) -> #ok((Map(Utf8String, Utf8String), Utf8String, [SpanDelta])) | #err(WorkspaceLinkErr) {
+    (it1, lexed) = lex_recovering(fid, src, interner_new());
+    if lexed.errors.len > 0 {
+        e0 = lexed.errors[0];
+        loc = wls.format_raw_span(disk_path, src, e0.span.start.raw, e0.span.end.raw);
+        #err(#wlLex(loc ++ ": " ++ syntax_error_display(e0)))
+    } else {
+        (it2, parsed) = parse_module_with_mode(fid, src, it1, #dotAssign);
+        if parsed.errors.len > 0 {
+            e0 = parsed.errors[0];
+            loc = wls.format_raw_span(disk_path, src, e0.span.start.raw, e0.span.end.raw);
+            #err(#wlParse(loc ++ ": " ++ syntax_error_display(e0)))
+        } else {
+            (own_map, pub_map) = collect_module_decl_maps(idx, is_entry, parsed.arena, parsed.top_decls, it2);
+            match check_and_collect_imports(
+                mname,
+                disk_path,
+                src,
+                parsed.arena,
+                parsed.top_decls,
+                it2,
+                exports,
+                sources_by_mod,
+            ) {
+                #err(e) -> #err(e),
+                #ok((imp_spans, sel_map, aliases)) -> {
+                    ctx = ModScopeCtx(
+                        mname:,
+                        disk_path:,
+                        orig_src: src,
+                        arena: parsed.arena,
+                        it: it2,
+                        tokens: lexed.tokens,
+                        rename_map: merge_rename_maps(sel_map, own_map),
+                        unit_aliases: filter_unshadowed_aliases(aliases, own_map),
+                        pub_exports: exports,
+                    );
+                    match rewrite_module_source(ctx, src, parsed.top_decls, imp_spans) {
+                        #err(rmsg) -> #err(#wlResolve(1, rmsg)),
+                        #ok((rewritten, deltas)) -> #ok((pub_map, rewritten, deltas)),
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Validates ALL modules in `ws.compile_order`, isolates per-module scopes, and returns a [LinkedWorkspace]
+/// preserving exact original source span mappings for every module.
+link_workspace_with_spans(ws: LoadedFullWorkspace) -> #ok(LinkedWorkspace) | #err(WorkspaceLinkErr) {
     if !ws.sources_by_mod.contains(ws.entry_mod) {
         #err(#wlWorkspace("entry module `" ++ ws.entry_mod ++ "` missing from workspace"))
     } else {
+        origins = index_unit_origins(ws);
         st = loop i {
-            initial .exports: Map(Utf8String, Set(Utf8String)) = Map();
-            initial .parts: [Utf8String] = [];
+            initial .exports: Map(Utf8String, Map(Utf8String, Utf8String)) = Map();
+            initial .out = "";
+            initial .mods: [LinkedModuleMap] = [];
             initial .err: WorkspaceLinkErr | #none = #none;
             while i < ws.compile_order.len && err is #none;
             mname = ws.compile_order[i];
@@ -165,47 +345,52 @@ link_workspace_for_check(ws: LoadedFullWorkspace) -> #ok(Utf8String) | #err(Work
                     err' = #wlWorkspace("module `" ++ mname ++ "` missing from workspace");
                 },
                 src -> {
-                    fid = file_id_new(i);
-                    (it1, lexed) = lex_recovering(fid, src, interner_new());
-                    if lexed.errors.len > 0 {
-                        err' = #wlLex(syntax_error_display(lexed.errors[0]));
-                    } else {
-                        (it2, parsed) = parse_module_with_mode(fid, src, it1, #dotAssign);
-                        if parsed.errors.len > 0 {
-                            err' = #wlParse(syntax_error_display(parsed.errors[0]));
-                        } else {
-                            (exports', parts', err') = match check_and_collect_imports(
-                                mname,
-                                parsed.arena,
-                                parsed.top_decls,
-                                it2,
-                                exports,
-                                ws.sources_by_mod,
-                            ) {
-                                #err(e) -> (exports, parts, e),
-                                #ok(imp_spans) -> (
-                                    exports.set(
-                                        mname,
-                                        collect_public_exports(parsed.arena, parsed.top_decls, it2),
-                                    ),
-                                    parts.push(erase_import_spans(src, imp_spans)),
-                                    err,
+                    (disk_path, fid) = match origins.get(mname) {
+                        #notFound -> (mname, file_id_new(i)),
+                        pair -> pair,
+                    };
+                    match link_one_module(
+                        i,
+                        mname,
+                        disk_path,
+                        fid,
+                        mname == ws.entry_mod,
+                        src,
+                        exports,
+                        ws.sources_by_mod,
+                    ) {
+                        #err(e) -> {
+                            err' = e;
+                        },
+                        #ok((pub_map, rewritten, deltas)) -> {
+                            l_start = if i == 0 then 0 else out.byte_len + 1;
+                            l_end = l_start + rewritten.byte_len;
+                            out' = if i == 0 then rewritten else out ++ "\n" ++ rewritten;
+                            exports' = exports.set(mname, pub_map);
+                            mods*.push(
+                                LinkedModuleMap(
+                                    mod_name: mname,
+                                    disk_path:,
+                                    file_id: fid,
+                                    linked_start: l_start,
+                                    linked_end: l_end,
+                                    orig_source: src,
+                                    edits: deltas,
                                 ),
-                            };
-                        };
+                            );
+                        },
                     };
                 },
             };
         };
-        match st.err {
-            #none -> #ok(
-                loop i {
-                    initial .out = "";
-                    while i < st.parts.len;
-                    out' = if i == 0 then st.parts[i] else out ++ "\n" ++ st.parts[i];
-                }.out,
-            ),
-            e -> #err(e),
-        }
+        match st.err { #none -> #ok(LinkedWorkspace(linked_source: st.out, modules: st.mods)), e -> #err(e) }
     }
 }
+
+/// Validates ALL modules in `ws.compile_order` and links their scope-isolated sources in dependency-first
+/// topological order for whole-workspace checking.
+link_workspace_for_check(ws: LoadedFullWorkspace) -> #ok(Utf8String)
+    | #err(WorkspaceLinkErr) = match link_workspace_with_spans(ws) {
+    #err(e) -> #err(e),
+    #ok(lw) -> #ok(lw.linked_source),
+};
