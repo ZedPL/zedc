@@ -1,7 +1,34 @@
 # ZedPL Universal Installer for Windows (https://zedpl.org/install.ps1)
-# Installs zedc.exe, zedi.exe, and zedsh.exe with mandatory SHA-256 verification
-# and pre-switch verification of all three binaries before atomic activation.
+# Installs zedc.exe, zedi.exe, and zedsh.exe with mandatory SHA-256 verification,
+# preflight check of all three binaries, exit-code verification on --version before swap,
+# rollback-safe activation, and exact normalized User PATH entry matching.
 $ErrorActionPreference = "Stop"
+
+function Normalize-PathEntry {
+  param([string]$PathValue)
+  if ([string]::IsNullOrWhiteSpace($PathValue)) { return "" }
+  $Cleaned = $PathValue.Trim().Trim('"').Trim().Replace('/', '\')
+  if ([string]::IsNullOrWhiteSpace($Cleaned)) { return "" }
+  $IsUnc = $Cleaned.StartsWith('\\')
+  $Body = if ($IsUnc) { $Cleaned.Substring(2) } else { $Cleaned }
+  while ($Body.Contains('\\')) {
+    $Body = $Body.Replace('\\', '\')
+  }
+  $Cleaned = if ($IsUnc) { '\\' + $Body } else { $Body }
+  if ($Cleaned -notmatch '%[^%]+%') {
+    try {
+      if ([System.IO.Path]::IsPathRooted($Cleaned)) {
+        $Cleaned = [System.IO.Path]::GetFullPath($Cleaned)
+      }
+    } catch {
+      # Keep syntactically normalized entry if host path APIs reject non-canonical forms.
+    }
+  }
+  if ($Cleaned.Length -gt 3 -or ($Cleaned.Length -eq 3 -and $Cleaned[1] -ne ':')) {
+    $Cleaned = $Cleaned.TrimEnd('\')
+  }
+  return $Cleaned
+}
 
 $Repo = "ZedPL/zedc"
 $Version = if ($env:ZED_VERSION) { $env:ZED_VERSION } else { "latest" }
@@ -39,7 +66,7 @@ try {
   Invoke-WebRequest -Uri "$BaseUrl/$Archive" -OutFile $ArchivePath
   Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath
 
-  $ExpectedLine = Get-Content $SumsPath | Where-Object { $_ -match "\s+\*?$([regex]::Escape($Archive))$" } | Select-Object -First 1
+  $ExpectedLine = Get-Content $SumsPath | Where-Object { $_ -match "^[0-9a-fA-F]{64}\s+\*?$([regex]::Escape($Archive))$" } | Select-Object -First 1
   if (-not $ExpectedLine) { throw "Checksum entry for $Archive missing from SHA256SUMS.txt." }
   $Expected = ($ExpectedLine.Trim() -split "\s+")[0].ToLowerInvariant()
   $Actual = (Get-FileHash -Path $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -51,6 +78,7 @@ try {
   $ExtractDir = Join-Path $TmpDir "extract"
   Expand-Archive -Path $ArchivePath -DestinationPath $ExtractDir -Force
 
+  # Preflight all three binaries in the extracted archive before touching $InstallDir.
   $Bins = @("zedc.exe", "zedi.exe", "zedsh.exe")
   $SrcBinDir = Join-Path $ExtractDir "zedpl-$Version-$Target\bin"
   foreach ($Bin in $Bins) {
@@ -62,28 +90,58 @@ try {
 
   New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
   $StageDir = Join-Path $InstallDir (".zedpl-stage-" + [System.Guid]::NewGuid().ToString("N"))
+  $BackupDir = Join-Path $StageDir "backup"
   New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
+  New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null
 
   foreach ($Bin in $Bins) {
     Copy-Item -Path (Join-Path $SrcBinDir $Bin) -Destination (Join-Path $StageDir $Bin) -Force
   }
 
+  # Verify --version exit code on every staged binary before swapping into $InstallDir.
   $ZedcVerOut = $null
   foreach ($Bin in $Bins) {
     $StagedBin = Join-Path $StageDir $Bin
-    $global:LASTEXITCODE = 0
+    $global:LASTEXITCODE = $null
     $VerOut = & $StagedBin --version 2>&1
-    if ($LASTEXITCODE -ne 0) {
-      throw "Pre-install verification failed for $Bin --version (exit $LASTEXITCODE); active installation untouched."
+    $ExitCode = $LASTEXITCODE
+    if ($null -eq $ExitCode -or $ExitCode -ne 0) {
+      throw "Pre-install verification failed for $Bin --version (exit $ExitCode); active installation untouched."
     }
     if ($Bin -eq "zedc.exe") {
       $ZedcVerOut = $VerOut
     }
   }
 
-  foreach ($Bin in $Bins) {
-    Move-Item -Path (Join-Path $StageDir $Bin) -Destination (Join-Path $InstallDir $Bin) -Force
+  # Rollback-safe swap: back up existing binaries first, then move staged binaries into place.
+  $BackedUp = @()
+  try {
+    foreach ($Bin in $Bins) {
+      $Dest = Join-Path $InstallDir $Bin
+      if (Test-Path -Path $Dest -PathType Leaf) {
+        Move-Item -Path $Dest -Destination (Join-Path $BackupDir $Bin) -Force
+        $BackedUp += $Bin
+      }
+    }
+    foreach ($Bin in $Bins) {
+      Move-Item -Path (Join-Path $StageDir $Bin) -Destination (Join-Path $InstallDir $Bin) -Force
+    }
+  } catch {
+    foreach ($Bin in $Bins) {
+      $Dest = Join-Path $InstallDir $Bin
+      if (Test-Path -Path $Dest -PathType Leaf) {
+        Remove-Item -Path $Dest -Force -ErrorAction SilentlyContinue
+      }
+    }
+    foreach ($Bin in $BackedUp) {
+      $BackupPath = Join-Path $BackupDir $Bin
+      if (Test-Path -Path $BackupPath -PathType Leaf) {
+        Move-Item -Path $BackupPath -Destination (Join-Path $InstallDir $Bin) -Force -ErrorAction SilentlyContinue
+      }
+    }
+    throw
   }
+
   Remove-Item -Path $StageDir -Recurse -Force -ErrorAction SilentlyContinue
   $StageDir = $null
 
@@ -95,19 +153,19 @@ try {
     } else {
       ""
     }
-    $NormalizedInstallDir = $InstallDir.Trim().Trim('"').Trim().Replace('/', '\').TrimEnd('\')
-    $ExpandedInstallDir = [Environment]::ExpandEnvironmentVariables($InstallDir).Trim().Trim('"').Trim().Replace('/', '\').TrimEnd('\')
+    $NormalizedInstallDir = Normalize-PathEntry $InstallDir
+    $ExpandedInstallDir = Normalize-PathEntry ([Environment]::ExpandEnvironmentVariables($InstallDir))
     $PathEntries = @()
     if ($UserPath) {
-      $PathEntries = $UserPath -split ';' | Where-Object { $_.Trim() -ne "" }
+      $PathEntries = $UserPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
     }
     $AlreadyInPath = $false
     foreach ($RawEntry in $PathEntries) {
-      $TrimmedEntry = $RawEntry.Trim().Trim('"').Trim().Replace('/', '\').TrimEnd('\')
-      $ExpandedEntry = [Environment]::ExpandEnvironmentVariables($RawEntry).Trim().Trim('"').Trim().Replace('/', '\').TrimEnd('\')
+      $NormalizedEntry = Normalize-PathEntry $RawEntry
+      $ExpandedEntry = Normalize-PathEntry ([Environment]::ExpandEnvironmentVariables($RawEntry))
       if (
-        [string]::Equals($TrimmedEntry, $NormalizedInstallDir, [System.StringComparison]::OrdinalIgnoreCase) -or
-        [string]::Equals($ExpandedEntry, $ExpandedInstallDir, [System.StringComparison]::OrdinalIgnoreCase)
+        ($NormalizedEntry -and [string]::Equals($NormalizedEntry, $NormalizedInstallDir, [System.StringComparison]::OrdinalIgnoreCase)) -or
+        ($ExpandedEntry -and [string]::Equals($ExpandedEntry, $ExpandedInstallDir, [System.StringComparison]::OrdinalIgnoreCase))
       ) {
         $AlreadyInPath = $true
         break
@@ -122,7 +180,8 @@ try {
       ($ExistingKind -ne [Microsoft.Win32.RegistryValueKind]::ExpandString) -and
       ($UserPath -match '%[^%]+%')
     if (-not $AlreadyInPath) {
-      $NewPath = if ($UserPath) { "$UserPath;$InstallDir" } else { $InstallDir }
+      $TrimmedUserPath = $UserPath.TrimEnd(';')
+      $NewPath = if ($TrimmedUserPath) { "$TrimmedUserPath;$InstallDir" } else { $InstallDir }
       $WriteKind = if ($ExistingKind -eq [Microsoft.Win32.RegistryValueKind]::ExpandString -or $NewPath -match '%[^%]+%') {
         [Microsoft.Win32.RegistryValueKind]::ExpandString
       } else {
