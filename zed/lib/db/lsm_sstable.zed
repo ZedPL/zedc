@@ -1,0 +1,497 @@
+//! Pure-Zed (`PortCaps = []`) in-memory LSM SSTable: prefix blocks, index search, CRC-32, merge, compaction.
+
+PortCaps = [];
+
+/// Default target data-block size in bytes (`4096`).
+SST_DEFAULT_BLOCK_SIZE = 4096;
+
+/// Default prefix-compression restart interval (`16` keys per restart point).
+SST_DEFAULT_RESTART_INTERVAL = 16;
+
+/// Fail-closed error atoms returned by SSTable writers, readers, verifiers, merge iterators, and compaction.
+type SstErr = #invalidConfig
+    | #unsortedKeys
+    | #invalidSeq
+    | #corruptBlock
+    | #badChecksum
+    | #notFound
+    | #corruptTable;
+
+/// Configuration for [SstWriter] and [sst_compact]: target [block_size] (`>= 16`) and [restart_interval].
+struct SstConfig { block_size: int, restart_interval: int }
+
+/// Logical LSM record pairing sorted [key], payload [val], monotonic sequence [seq], and [tombstone] flag.
+struct SstEntry { key: Bytes, val: Bytes, seq: int, tombstone: bool }
+
+/// Binary-search index entry for one encoded data block in an [SstTable].
+struct SstIndexEntry { last_key: Bytes, byte_len: int, entry_count: int, crc32: int }
+
+/// Immutable in-memory SSTable holding checksummed [blocks], sorted [index], [index_crc], and counters.
+struct SstTable {
+    blocks: [Bytes],
+    index: [SstIndexEntry],
+    index_crc: int,
+    entry_count: int,
+    tombstone_count: int,
+}
+
+/// Incremental streaming SSTable writer accumulating sorted [SstEntry] records into checksummed blocks.
+struct SstWriter {
+    blocks: [Bytes],
+    index: [SstIndexEntry],
+    cur: [SstEntry],
+    cur_bytes: int,
+    entry_count: int,
+    tombstone_count: int,
+    config: SstConfig,
+}
+
+/// Active per-table cursor inside [SstMergeIter] holding decoded entries for one block at a time.
+struct SstMergeCursor { table_idx: int, block_idx: int, entry_idx: int, block_entries: [SstEntry] }
+
+/// Streaming k-way merge iterator over multiple [SstTable] instances ordered newest-first for ties.
+struct SstMergeIter { tables: [SstTable], cursors: [SstMergeCursor], drop_tombstones: bool }
+
+/// Single step yielded by [sst_merge_next], pairing the winning [entry] with the advanced [iter].
+struct SstMergeStep { entry: SstEntry, iter: SstMergeIter }
+
+/// Output of [sst_compact]: compacted [table], [input_entries], [shadowed_dropped], and [tombstones_dropped].
+struct SstCompactResult {
+    table: SstTable,
+    input_entries: int,
+    shadowed_dropped: int,
+    tombstones_dropped: int,
+}
+
+local b_at(bs: Bytes, i: int) -> int[0..=255] = bs.get(i) else #outOfBounds -> @sentinel 0;
+
+local b8(v: int) -> Bytes = Bytes(bitAnd(v, 255));
+
+local p32(v: int) -> Bytes = b8(v) ++ b8(shr(v, 8)) ++ b8(shr(v, 16)) ++ b8(shr(v, 24));
+
+local le32(b: Bytes, o: int) -> int {
+    bitOr(bitOr(b_at(b, o), shl(b_at(b, o + 1), 8)), bitOr(shl(b_at(b, o + 2), 16), shl(b_at(b, o + 3), 24)))
+}
+
+local e_err(ec: int) -> SstErr = if ec == 1 { #badChecksum } else if ec == 2 { #corruptBlock } else if ec
+    == 3 { #corruptTable } else if ec == 4 { #invalidSeq } else if ec == 5 { #unsortedKeys } else if ec == 6 {
+    #notFound
+} else { #invalidConfig };
+
+/// Compares [a] and [b] lexicographically as unsigned bytes, returning `-1`, `0`, or `1`.
+sst_cmp_bytes(a: Bytes, b: Bytes) -> int {
+    d = loop i {
+        initial .r = 0;
+        while i < a.len && i < b.len && r == 0;
+        r' = if b_at(a, i) < b_at(b, i) { -1 } else if b_at(a, i) > b_at(b, i) { 1 } else { 0 };
+    }.r;
+    if d != 0 { d } else if a.len < b.len { -1 } else if a.len > b.len { 1 } else { 0 }
+}
+
+/// Computes the standard IEEE 802.3 CRC-32 checksum over [data] as an unsigned 32-bit integer.
+sst_crc32(data: Bytes) -> int {
+    crc = loop i {
+        initial .c = 0xFFFF_FFFF;
+        while i < data.len;
+        c' = loop _b {
+            initial .v = bitXor(c, b_at(data, i));
+            while _b < 8;
+            v' = if bitAnd(v, 1) != 0 { bitXor(shr(v, 1), 0xEDB8_8320) } else { shr(v, 1) };
+        }.v;
+    }.c;
+    bitXor(crc, 0xFFFF_FFFF)
+}
+
+local idx_crc(idx: [SstIndexEntry]) -> int {
+    raw = loop i {
+        initial .o = Bytes();
+        while i < idx.len;
+        e = idx[i];
+        o' = o ++ p32(e.last_key.len) ++ e.last_key ++ p32(e.byte_len) ++ p32(e.entry_count) ++ p32(e.crc32);
+    }.o;
+    sst_crc32(raw)
+}
+
+local parse_meta(b: Bytes) -> (int, int, int) {
+    n = b.len;
+    if n < 12 { (0, 0, 2) } else if sst_crc32(b.slice(0, n - 4)) != le32(b, n - 4) { (0, 0, 1) } else {
+        nr = le32(b, n - 8);
+        roff = n - 8 - nr * 4;
+        g = nr >= 1
+            && roff > 0
+            && loop i {
+                initial .ok = true;
+                initial .p = -1;
+                while i < nr && ok;
+                r = le32(b, roff + i * 4);
+                ok' = (i == 0 && r == 0 || i > 0 && r > p) && r < roff;
+                p' = r;
+            }.ok;
+        if g { (roff, nr, 0) } else { (0, 0, 2) }
+    }
+}
+
+local dec_one(bs: Bytes, o: int, lim: int, prev: Bytes) -> (SstEntry, int, bool) {
+    e0 = SstEntry(key: Bytes(), val: Bytes(), seq: 0, tombstone: false);
+    if o + 21 > lim { (e0, o, false) } else {
+        sh = le32(bs, o);
+        un = le32(bs, o + 4);
+        sq = bitOr(le32(bs, o + 12), shl(le32(bs, o + 16), 32));
+        kd = b_at(bs, o + 20);
+        ve = o + 21 + un + le32(bs, o + 8);
+        if sh > prev.len || sq < 0 || kd > 1 || ve > lim { (e0, o, false) } else {
+            k = prev.slice(0, sh) ++ bs.slice(o + 21, o + 21 + un);
+            v = bs.slice(o + 21 + un, ve);
+            (SstEntry(key: k, val: v, seq: sq, tombstone: kd == 1), ve, true)
+        }
+    }
+}
+
+local enc_blk(es: [SstEntry], ri: int) -> Bytes {
+    st = loop i {
+        initial .buf = Bytes();
+        initial .rs = Bytes();
+        initial .prev = Bytes();
+        while i < es.len;
+        e = es[i];
+        is_r = i mod ri == 0;
+        rs' = if is_r { rs ++ p32(buf.len) } else { rs };
+        sh = if is_r { 0 } else {
+            loop j {
+                initial .n = 0;
+                while j < prev.len && j < e.key.len && b_at(prev, j) == b_at(e.key, j);
+                n' = j + 1;
+            }.n
+        };
+        h = p32(sh) ++ p32(e.key.len - sh) ++ p32(e.val.len) ++ p32(e.seq) ++ p32(shr(e.seq, 32));
+        buf' = buf ++ h ++ Bytes(if e.tombstone { 1 } else { 0 }) ++ e.key.slice(sh, e.key.len) ++ e.val;
+        prev' = e.key;
+    };
+    pay = st.buf ++ st.rs ++ p32(shr(st.rs.len, 2));
+    pay ++ p32(sst_crc32(pay))
+}
+
+/// Encodes non-empty sorted [entries] into a prefix-compressed, restart-indexed, CRC-32 [Bytes] block.
+sst_block_encode(entries: [SstEntry], restart_interval: int) -> Bytes | SstErr = if restart_interval < 1 {
+    #invalidConfig
+} else if entries.len == 0 { #corruptBlock } else {
+    ec = loop i {
+        initial .e = 0;
+        while i < entries.len && e == 0;
+        e' = if entries[i].seq < 0 { 4 } else if i > 0
+            && sst_cmp_bytes(entries[i - 1].key, entries[i].key) >= 0 { 5 } else { 0 };
+    }.e;
+    if ec != 0 { e_err(ec) } else { enc_blk(entries, restart_interval) }
+};
+
+/// Verifies [block]'s trailing IEEE 802.3 CRC-32 checksum and restart-table framing.
+sst_verify_block(block: Bytes) -> bool {
+    (_d, _n, err) = parse_meta(block);
+    err == 0
+}
+
+local dec_blk(block: Bytes) -> ([SstEntry], int, int) {
+    (dend, _nr, err) = parse_meta(block);
+    if err != 0 { ([], 0, err) } else {
+        st = loop _k {
+            initial .off = 0;
+            initial .prev = Bytes();
+            initial .out: [SstEntry] = [];
+            initial .nt = 0;
+            initial .bad = false;
+            while off < dend && !bad;
+            (ent, nxt, ok) = dec_one(block, off, dend, prev);
+            g = ok && (out.len == 0 || sst_cmp_bytes(prev, ent.key) < 0);
+            bad' = !g;
+            out' = if g { out.push(ent) } else { out };
+            nt' = if g && ent.tombstone { nt + 1 } else { nt };
+            prev' = ent.key;
+            off' = nxt;
+        };
+        if st.bad || st.out.len == 0 { ([], 0, 2) } else { (st.out, st.nt, 0) }
+    }
+}
+
+/// Decodes all entries in checksummed [block], verifying CRC-32, restart offsets, and strict key ordering.
+sst_block_decode(block: Bytes) -> [SstEntry] | SstErr {
+    (ents, _nt, err) = dec_blk(block);
+    if err != 0 { e_err(err) } else { ents }
+}
+
+/// Looks up [key] inside checksummed [block] using binary search over restart points plus bounded scan.
+sst_block_get(block: Bytes, key: Bytes) -> SstEntry | SstErr {
+    (dend, nr, err) = parse_meta(block);
+    if err != 0 { e_err(err) } else {
+        bs = loop _k {
+            initial .lo = 0;
+            initial .hi = nr - 1;
+            initial .bad = false;
+            while lo < hi && !bad;
+            mid = lo + shr(hi - lo + 1, 1);
+            (em, _nm, okm) = dec_one(block, le32(block, dend + mid * 4), dend, Bytes());
+            bad' = !okm;
+            le = okm && sst_cmp_bytes(em.key, key) <= 0;
+            lo' = if le { mid } else { lo };
+            hi' = if okm && !le { mid - 1 } else { hi };
+        };
+        s0 = le32(block, dend + bs.lo * 4);
+        s1 = if bs.lo + 1 < nr { le32(block, dend + (bs.lo + 1) * 4) } else { dend };
+        loop _k {
+            initial .off = s0;
+            initial .prev = Bytes();
+            initial .res: SstEntry | SstErr = if bs.bad { #corruptBlock } else { #notFound };
+            initial .done = bs.bad;
+            while off < s1 && !done;
+            (d, nxt, ok) = dec_one(block, off, s1, prev);
+            bad = !ok || off > s0 && sst_cmp_bytes(prev, d.key) >= 0;
+            c = if bad { 0 } else { sst_cmp_bytes(d.key, key) };
+            res' = if bad { #corruptBlock } else if c == 0 { d } else { res };
+            done' = bad || c >= 0;
+            prev' = d.key;
+            off' = nxt;
+        }.res
+    }
+}
+
+local flush_w(w: SstWriter) -> SstWriter = if w.cur.len == 0 { w } else {
+    blk = enc_blk(w.cur, w.config.restart_interval);
+    lk = w.cur[w.cur.len - 1].key;
+    c = le32(blk, blk.len - 4);
+    ie = SstIndexEntry(last_key: lk, byte_len: blk.len, entry_count: w.cur.len, crc32: c);
+    w with { blocks = w.blocks.push(blk), index = w.index.push(ie), cur = [], cur_bytes = 0 }
+};
+
+local new_w(c: SstConfig) -> SstWriter {
+    SstWriter(blocks: [], index: [], cur: [], cur_bytes: 0, entry_count: 0, tombstone_count: 0, config: c)
+}
+
+local w_add(w: SstWriter, e: SstEntry) -> SstWriter {
+    est = w.cur_bytes + e.key.len + e.val.len + 21;
+    n = w.entry_count + 1;
+    tc = w.tombstone_count + if e.tombstone { 1 } else { 0 };
+    w1 = w with { cur = w.cur.push(e), cur_bytes = est, entry_count = n, tombstone_count = tc };
+    if est >= w.config.block_size { flush_w(w1) } else { w1 }
+}
+
+/// Creates a streaming [SstWriter] with [cfg]. Fails closed with `#invalidConfig` on invalid limits.
+sst_writer_new(cfg: SstConfig) -> SstWriter | SstErr {
+    if cfg.block_size < 16 || cfg.restart_interval < 1 { #invalidConfig } else { new_w(cfg) }
+}
+
+/// Appends sorted [SstEntry] [e] to [w], flushing the active data block once it reaches `config.block_size`.
+sst_writer_add(w: SstWriter, e: SstEntry) -> SstWriter | SstErr {
+    lk = if w.cur.len > 0 { w.cur[w.cur.len - 1].key } else if w.index.len > 0 {
+        w.index[w.index.len - 1].last_key
+    } else { Bytes() };
+    uns = w.entry_count > 0 && sst_cmp_bytes(lk, e.key) >= 0;
+    if e.seq < 0 { #invalidSeq } else if uns { #unsortedKeys } else { w_add(w, e) }
+}
+
+/// Flushes any pending entries in [w] and returns the immutable checksummed [SstTable].
+sst_writer_finish(w: SstWriter) -> SstTable {
+    wf = flush_w(w);
+    b = wf.blocks;
+    x = wf.index;
+    n = wf.entry_count;
+    t = wf.tombstone_count;
+    SstTable(blocks: b, index: x, index_crc: idx_crc(x), entry_count: n, tombstone_count: t)
+}
+
+/// Builds an immutable [SstTable] in one shot from strictly sorted [entries] and [cfg].
+sst_build(entries: [SstEntry], cfg: SstConfig) -> SstTable | SstErr = if cfg.block_size < 16
+    || cfg.restart_interval < 1 { #invalidConfig } else {
+    st = loop i {
+        initial .w = new_w(cfg);
+        initial .ec = 0;
+        while i < entries.len && ec == 0;
+        e = entries[i];
+        uns = i > 0 && sst_cmp_bytes(entries[i - 1].key, e.key) >= 0;
+        ec' = if e.seq < 0 { 4 } else if uns { 5 } else { 0 };
+        w' = if ec' == 0 { w_add(w, e) } else { w };
+    };
+    if st.ec != 0 { e_err(st.ec) } else { sst_writer_finish(st.w) }
+};
+
+local hdr_ok(t: SstTable) -> bool {
+    ok = t.blocks.len == t.index.len && t.entry_count >= 0 && t.tombstone_count >= 0;
+    ok && t.tombstone_count <= t.entry_count && t.index_crc == idx_crc(t.index)
+}
+
+local dec_tbl_blk(t: SstTable, bi: int) -> ([SstEntry], int, int) {
+    b = t.blocks[bi];
+    ie = t.index[bi];
+    bad = b.len != ie.byte_len || b.len < 12;
+    if bad { ([], 0, 3) } else if le32(b, b.len - 4) != ie.crc32 { ([], 0, 1) } else { dec_blk(b) }
+}
+
+/// Binary-searches [tbl.index] for the first block with `last_key >= key`, returning `-1` if none exists.
+sst_find_block(tbl: SstTable, key: Bytes) -> int = if tbl.index.len == 0
+    || sst_cmp_bytes(tbl.index[tbl.index.len - 1].last_key, key) < 0 { -1 } else {
+    loop _k {
+        initial .lo = 0;
+        initial .hi = tbl.index.len - 1;
+        while lo < hi;
+        mid = lo + shr(hi - lo, 1);
+        ge = sst_cmp_bytes(tbl.index[mid].last_key, key) >= 0;
+        hi' = if ge { mid } else { hi };
+        lo' = if ge { lo } else { mid + 1 };
+    }.lo
+};
+
+/// Performs a binary-search point lookup for [key] in [tbl], returning the raw [SstEntry] or an error.
+sst_get(tbl: SstTable, key: Bytes) -> SstEntry | SstErr = if !hdr_ok(tbl) { #corruptTable } else {
+    bi = sst_find_block(tbl, key);
+    if bi < 0 { #notFound } else {
+        b = tbl.blocks[bi];
+        ie = tbl.index[bi];
+        bad_l = b.len != ie.byte_len || b.len < 12;
+        if bad_l { #corruptTable } else if le32(b, b.len - 4) != ie.crc32 { #badChecksum } else {
+            sst_block_get(b, key)
+        }
+    }
+};
+
+/// Range-scans `[start_key, end_key)` in [tbl] (an empty [end_key] is unbounded), verifying touched blocks.
+sst_range_scan(tbl: SstTable, start_key: Bytes, end_key: Bytes, include_tombstones: bool) -> [SstEntry]
+    | SstErr = if !hdr_ok(tbl) { #corruptTable } else if end_key.len > 0
+    && sst_cmp_bytes(start_key, end_key) >= 0 { [] } else {
+    b0 = sst_find_block(tbl, start_key);
+    st = loop i {
+        initial .out: [SstEntry] = [];
+        initial .ec = 0;
+        initial .done = false;
+        while b0 >= 0 && b0 + i < tbl.blocks.len && ec == 0 && !done;
+        (ents, _nt, err) = dec_tbl_blk(tbl, b0 + i);
+        sc = loop j {
+            initial .acc = out;
+            initial .stop = false;
+            while err == 0 && j < ents.len && !stop;
+            e = ents[j];
+            stop' = end_key.len > 0 && sst_cmp_bytes(e.key, end_key) >= 0;
+            keep = !stop' && sst_cmp_bytes(e.key, start_key) >= 0 && (include_tombstones || !e.tombstone);
+            acc' = if keep { acc.push(e) } else { acc };
+        };
+        ec' = err;
+        out' = sc.acc;
+        done' = sc.stop;
+    };
+    if st.ec != 0 { e_err(st.ec) } else { st.out }
+};
+
+/// Verifies [tbl]'s index CRC, every block's CRC-32, global key monotonicity, and entry/tombstone totals.
+sst_verify_table(tbl: SstTable) -> bool | SstErr = if !hdr_ok(tbl) { #corruptTable } else {
+    st = loop i {
+        initial .prev = Bytes();
+        initial .ne = 0;
+        initial .nt = 0;
+        initial .ec = 0;
+        while i < tbl.blocks.len && ec == 0;
+        ie = tbl.index[i];
+        (es, bnt, er) = dec_tbl_blk(tbl, i);
+        kbad = er == 0 && (es.len != ie.entry_count || sst_cmp_bytes(es[es.len - 1].key, ie.last_key) != 0);
+        bm = kbad || er == 0 && i > 0 && sst_cmp_bytes(prev, es[0].key) >= 0;
+        ec' = if er != 0 { er } else if bm { 3 } else { 0 };
+        prev' = if ec' == 0 { es[es.len - 1].key } else { prev };
+        ne' = ne + es.len;
+        nt' = nt + bnt;
+    };
+    bad_n = st.ne != tbl.entry_count || st.nt != tbl.tombstone_count;
+    if st.ec != 0 { e_err(st.ec) } else if bad_n { #corruptTable } else { true }
+};
+
+local merge_init(tables: [SstTable]) -> ([SstMergeCursor], int, int) {
+    st = loop i {
+        initial .cs: [SstMergeCursor] = [];
+        initial .tot = 0;
+        initial .ec = 0;
+        while i < tables.len && ec == 0;
+        t = tables[i];
+        (es, _nt, er) = if !hdr_ok(t) { ([], 0, 3) } else if t.blocks.len > 0 { dec_tbl_blk(t, 0) } else {
+            ([], 0, 0)
+        };
+        ec' = er;
+        tot' = tot + t.entry_count;
+        c = SstMergeCursor(table_idx: i, block_idx: 0, entry_idx: 0, block_entries: es);
+        cs' = if er == 0 && es.len > 0 { cs.push(c) } else { cs };
+    };
+    (st.cs, st.tot, st.ec)
+}
+
+/// Initializes a k-way [SstMergeIter] across [tables] (higher `seq` wins; on ties, earlier table index wins).
+sst_merge_new(tables: [SstTable], drop_tombstones: bool) -> SstMergeIter | SstErr {
+    (cs, _tot, ec) = merge_init(tables);
+    if ec != 0 { e_err(ec) } else { SstMergeIter(tables:, cursors: cs, drop_tombstones:) }
+}
+
+local merge_step(tables: [SstTable], cs: [SstMergeCursor]) -> (SstEntry, [SstMergeCursor], int) {
+    mk = loop i {
+        initial .m = cs[0].block_entries[cs[0].entry_idx].key;
+        while i < cs.len;
+        k = cs[i].block_entries[cs[i].entry_idx].key;
+        m' = if sst_cmp_bytes(k, m) < 0 { k } else { m };
+    }.m;
+    st = loop i {
+        initial .w = cs[0].block_entries[cs[0].entry_idx];
+        initial .wt = -1;
+        initial .nxt: [SstMergeCursor] = [];
+        initial .ec = 0;
+        while i < cs.len && ec == 0;
+        c = cs[i];
+        e = c.block_entries[c.entry_idx];
+        ti = c.table_idx;
+        bi = c.block_idx + 1;
+        ei = c.entry_idx + 1;
+        hit = sst_cmp_bytes(e.key, mk) == 0;
+        bet = hit && (wt < 0 || e.seq > w.seq || e.seq == w.seq && ti < wt);
+        w' = if bet { e } else { w };
+        wt' = if bet { ti } else { wt };
+        nb = hit && ei >= c.block_entries.len && bi < tables[ti].blocks.len;
+        (es, _nt, er) = if nb { dec_tbl_blk(tables[ti], bi) } else { ([], 0, 0) };
+        ec' = er;
+        nc = SstMergeCursor(table_idx: ti, block_idx: bi, entry_idx: 0, block_entries: es);
+        nxt' = if !hit { nxt.push(c) } else if ei < c.block_entries.len {
+            nxt.push(c with { entry_idx = ei })
+        } else if nb && er == 0 { nxt.push(nc) } else { nxt };
+    };
+    (st.w, st.nxt, st.ec)
+}
+
+/// Yields the next winning [SstEntry] and advanced [SstMergeIter], returning `#notFound` when exhausted.
+sst_merge_next(it: SstMergeIter) -> SstMergeStep | SstErr = loop _k {
+    initial .cs = it.cursors;
+    initial .res: SstMergeStep | SstErr = #notFound;
+    initial .done = false;
+    while cs.len > 0 && !done;
+    (w, ncs, ec) = merge_step(it.tables, cs);
+    skip = ec == 0 && it.drop_tombstones && w.tombstone;
+    nxt = it with { cursors = ncs };
+    res' = if ec != 0 { e_err(ec) } else if skip { res } else { SstMergeStep(entry: w, iter: nxt) };
+    cs' = ncs;
+    done' = !skip;
+}.res;
+
+/// Compacts [tables] into one [SstTable] with [cfg], deduplicating keys and optionally purging tombstones.
+sst_compact(tables: [SstTable], cfg: SstConfig, drop_tombstones: bool) -> SstCompactResult
+    | SstErr = if cfg.block_size < 16 || cfg.restart_interval < 1 { #invalidConfig } else {
+    (cs0, in_e, ec0) = merge_init(tables);
+    if ec0 != 0 { e_err(ec0) } else {
+        st = loop _k {
+            initial .cs = cs0;
+            initial .w = new_w(cfg);
+            initial .td = 0;
+            initial .ec = 0;
+            while cs.len > 0 && ec == 0;
+            (e, ncs, er) = merge_step(tables, cs);
+            dr = er == 0 && drop_tombstones && e.tombstone;
+            ec' = er;
+            td' = if dr { td + 1 } else { td };
+            w' = if er == 0 && !dr { w_add(w, e) } else { w };
+            cs' = ncs;
+        };
+        if st.ec != 0 { e_err(st.ec) } else {
+            t = sst_writer_finish(st.w);
+            sh = in_e - t.entry_count - st.td;
+            SstCompactResult(table: t, input_entries: in_e, shadowed_dropped: sh, tombstones_dropped: st.td)
+        }
+    }
+};
