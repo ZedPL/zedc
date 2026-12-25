@@ -1,0 +1,459 @@
+//! Pure `O(I + B + E)` analysis, cycle-free callgraph, batch-splice, and affine constant-stride pointer chain
+//! helpers for `stage1_driver.ir_opt_v11_pgo_inline_sr` (`PortCaps = []`, `w39_opt_pgo_inline_sr`).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_is_call, ir_is_term, ir_op_valid, ir_produces_val};
+import ir_cfg_preds.{CfgPreds, build_cfg_preds, cfg_find_multi_latch_loops};
+import ir_dom.{DomTree, ir_dom_dominates};
+import lower_bigint.{IR_INT_CHECKED, IR_INT_RC_GUARD, IR_RC_DROP_INLINE, IR_RC_DUP_INLINE};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like, ir_remap_inst, pgo_ws_acyclic_levels};
+
+local K = { #max_callee_ops -> 48, #word_bytes -> 8, #word_shift -> 3, #max_stride_abs -> 1048576 };
+
+/// Precomputed workspace-wide hot-callee eligibility and cycle-freedom table (`O(N_total)`).
+struct V11PgoCalleeInfo {
+    elig: [int],
+    in_cycle: [int],
+    has_rc_unsafe: [int],
+    param_cnt: [int],
+    body_ops: [int],
+    ret_f64: [int],
+}
+
+/// Matched basic induction variable `bp` in a strict natural loop with constant non-zero step.
+struct V11ConstIv { bp: int, init: int, next: int, step_val: int }
+
+/// Matched affine constant-stride byte-pointer chain `base + (i * stride + off) * 8`.
+struct V11PtrChain {
+    target: int,
+    iv_idx: int,
+    base: int,
+    stride: int,
+    off: int,
+    byte_step: int,
+    drop_ops: [int],
+}
+
+/// Returns `true` iff instruction [op] is forbidden inside an inlined single-block hot callee.
+local callee_op_forbidden(op: int) -> bool = !ir_op_valid(op)
+    || ir_is_term(op)
+    || ir_is_call(op)
+    || op == IR[#block_param]
+    || op == IR[#word_hi]
+    || op == IR[#wipe];
+
+/// Returns `true` iff [g] has well-formed single-block parallel arrays within `K[#max_callee_ops]`.
+local callee_arrays_ok(g: IrFunc, n: int) -> bool = g.num_blocks == 1
+    && n >= 2
+    && n <= K[#max_callee_ops]
+    && g.block_start.len == 1
+    && g.block_len.len == 1
+    && gi(g.block_start, 0, -1) == 0
+    && gi(g.block_len, 0, -1) == n
+    && g.types.len == n
+    && g.a0.len == n
+    && g.a1.len == n
+    && g.a2.len == n
+    && g.imm.len == n
+    && g.secret.len == n;
+
+/// Returns `true` iff instruction [i] in [g] carries BigInt/Perceus RC guard or secret taint.
+local is_rc_or_secret_inst(g: IrFunc, i: int) -> bool {
+    op = gi(g.ops, i, -1);
+    im = gi(g.imm, i, 0);
+    gi(g.secret, i, 0) != 0
+        || op == IR[#call] && (im == IR_INT_RC_GUARD || im == IR_RC_DUP_INLINE || im == IR_RC_DROP_INLINE)
+        || (op == IR[#add] || op == IR[#sub] || op == IR[#mul]) && im == IR_INT_CHECKED
+}
+
+/// Classifies one callee [g] at workspace index [uid] given 2-core [alive] in `O(min(|g|, 48))`.
+local classify_callee(g: IrFunc, uid: int, alive: [int]) -> (int, int, int, int, int, int) {
+    n = g.ops.len;
+    self_rec = loop i {
+        initial .h = false;
+        while i < n && !h;
+        h' = ir_is_call(gi(g.ops, i, -1)) && gi(g.a0, i, -1) == uid;
+    }.h;
+    cyc = if self_rec || gi(alive, uid, 0) != 0 then 1 else 0;
+    if g.cryptosafe || cyc == 1 || !callee_arrays_ok(g, n) || gi(g.ops, n - 1, -1) != IR[#ret] {
+        (0, cyc, 0, -1, 0, 0)
+    } else {
+        rv = gi(g.a0, n - 1, -1);
+        if rv < 0 || rv >= n - 1 || !ir_produces_val(gi(g.ops, rv, -1)) { (0, 0, 0, -1, 0, 0) } else {
+            st = loop i {
+                initial .ok = true;
+                initial .rcu = 0;
+                initial .pc = 0;
+                initial .body = false;
+                while i + 1 < n && ok;
+                op = gi(g.ops, i, -1);
+                if is_rc_or_secret_inst(g, i) {
+                    (ok', rcu') = (false, 1);
+                } else if op == IR[#param] {
+                    if body || gi(g.imm, i, -1) != i {
+                        ok' = false;
+                    } else {
+                        pc' = pc + 1;
+                    };
+                } else if callee_op_forbidden(op) {
+                    ok' = false;
+                } else {
+                    body' = true;
+                };
+            };
+            if !st.ok { (0, 0, st.rcu, -1, 0, 0) } else {
+                rf = if gi(g.types, rv, 0) == TY[#f64] then 1 else 0;
+                (1, 0, 0, st.pc, n - 1 - st.pc, rf)
+            }
+        }
+    }
+}
+
+/// Precomputes workspace-wide cycle-free hot-callee eligibility across [irs] in strict `O(N_total)`.
+v11_pis_analyze_callees(irs: [IrFunc]) -> V11PgoCalleeInfo {
+    (_offs, _adj, alive, _lvls, _fans) = pgo_ws_acyclic_levels(irs);
+    r = loop u {
+        initial .el: [int] = [];
+        initial .cy: [int] = [];
+        initial .ru: [int] = [];
+        initial .pc: [int] = [];
+        initial .bo: [int] = [];
+        initial .rf: [int] = [];
+        while u < irs.len;
+        (e, c, ru0, p, b, f) = classify_callee(irs[u], u, alive);
+        el*.push(e);
+        cy*.push(c);
+        ru*.push(ru0);
+        pc*.push(p);
+        bo*.push(b);
+        rf*.push(f);
+    };
+    V11PgoCalleeInfo(
+        elig: r.el,
+        in_cycle: r.cy,
+        has_rc_unsafe: r.ru,
+        param_cnt: r.pc,
+        body_ops: r.bo,
+        ret_f64: r.rf,
+    )
+}
+
+/// Marks blocks belonging to backedge `[lat] -> [hdr]` using CSR predecessors [cp] in `O(B + E)`.
+local mark_backedge_body(cp: CfgPreds, dom: DomTree, hdr: int, lat: int, m0: [int]) -> [int] {
+    m1 = si(si(m0, hdr, 1), lat, 1);
+    wl0 = if lat == hdr then [] else [lat];
+    loop s {
+        initial .m = m1;
+        initial .wl = wl0;
+        while wl.len > 0;
+        cur = gi(wl, wl.len - 1, -1);
+        (cst, cen) = (gi(cp.off, cur, 0), gi(cp.off, cur + 1, 0));
+        st = loop k {
+            initial .a = m;
+            initial .w = wl.slice(0, wl.len - 1);
+            while k < cen - cst;
+            p = gi(cp.preds, cst + k, -1);
+            if p >= 0 && gi(a, p, 0) == 0 && ir_dom_dominates(dom, hdr, p) {
+                (a', w') = (si(a, p, 1), w.push(p));
+            };
+        };
+        (m', wl') = (st.a, st.w);
+    }.m
+}
+
+/// Builds a per-block natural-loop membership mask (`1` iff in a natural loop) in `O(B + E)`.
+v11_pis_loop_block_mask(f: IrFunc, dom: DomTree) -> [int] {
+    nb = f.num_blocks;
+    if nb <= 1 { fill_ints(if nb > 0 then nb else 0, 0) } else {
+        lps = cfg_find_multi_latch_loops(f, dom);
+        m0 = loop li {
+            initial .m = fill_ints(nb, 0);
+            while li < lps.len;
+            in_lp = lps[li].in_lp;
+            m' = loop b {
+                initial .a = m;
+                while b < nb;
+                a' = if gi(in_lp, b, 0) != 0 then si(a, b, 1) else a;
+            }.a;
+        }.m;
+        cp = build_cfg_preds(f);
+        loop h {
+            initial .m = m0;
+            while h < nb;
+            (hst, hen) = (gi(cp.off, h, 0), gi(cp.off, h + 1, 0));
+            m' = loop k {
+                initial .a = m;
+                while k < hen - hst;
+                p = gi(cp.preds, hst + k, -1);
+                a' = if p >= 0 && gi(a, p, 0) == 0 && ir_dom_dominates(dom, h, p) {
+                    mark_backedge_body(cp, dom, h, p, a)
+                } else { a };
+            }.a;
+        }.m
+    }
+}
+
+/// Checks whether call site [ci] in [f] matches callee [g]'s parameter count, GPR/XMM types, return class,
+/// non-secret args, and host ISA features in `O(pc)`.
+v11_pis_site_matches(f: IrFunc, g: IrFunc, ci: int, pc: int, ret_f64: int) -> bool {
+    (astart, alen) = (gi(f.a1, ci, 0), gi(f.a2, ci, 0));
+    feat_ok = bitAnd(f.host_features, g.host_features) == g.host_features;
+    ret_ok = (gi(f.types, ci, 0) == TY[#f64]) == (ret_f64 == 1) && gi(f.secret, ci, 0) == 0;
+    if !feat_ok || !ret_ok || pc < 0 || alen != pc || astart < 0 || astart + alen > f.call_args.len {
+        false
+    } else {
+        loop k {
+            initial .ok = true;
+            while k < pc && ok;
+            av = gi(f.call_args, astart + k, -1);
+            if av < 0
+                || av >= ci
+                || gi(f.secret, av, 0) != 0
+                || (gi(f.types, av, 0) == TY[#f64]) != (gi(g.types, k, 0) == TY[#f64]) {
+                ok' = false;
+            };
+        }.ok
+    }
+}
+
+/// Computes `(fv, site_base)` vreg remapping arrays for single-pass batch inlining in `O(I)`.
+local compute_batch_maps(f: IrFunc, irs: [IrFunc], info: V11PgoCalleeInfo, mark: [int]) -> ([int], [int]) {
+    n = f.ops.len;
+    r = loop i {
+        initial .fv = fill_ints(n, -1);
+        initial .sb = fill_ints(n, -1);
+        initial .cur = 0;
+        while i < n;
+        if gi(mark, i, 0) == 0 {
+            (fv', cur') = (si(fv, i, cur), cur + 1);
+        } else {
+            sym = gi(f.a0, i, -1);
+            g = irs[sym];
+            pc = gi(info.param_cnt, sym, 0);
+            body_end = g.ops.len - 1;
+            rv = gi(g.a0, body_end, 0);
+            astart = gi(f.a1, i, 0);
+            out_rv = if rv < pc { gi(fv, gi(f.call_args, astart + rv, 0), 0) } else { cur + (rv - pc) };
+            (fv', sb', cur') = (si(fv, i, out_rv), si(sb, i, cur), cur + (body_end - pc));
+        };
+    };
+    (r.fv, r.sb)
+}
+
+/// Emits one inlined single-block callee [g] at call site [ci] into [acc] in `O(|g|)`.
+local emit_inlined_callee(
+    f: IrFunc,
+    ci: int,
+    g: IrFunc,
+    pc: int,
+    base: int,
+    fv: [int],
+    acc: IrFunc,
+) -> IrFunc {
+    astart = gi(f.a1, ci, 0);
+    body_end = g.ops.len - 1;
+    gv = loop k {
+        initial .m: [int] = [];
+        while k < body_end;
+        m*.push(if k < pc then gi(fv, gi(f.call_args, astart + k, 0), 0) else base + (k - pc));
+    }.m;
+    loop k {
+        initial .a = acc;
+        while pc + k < body_end;
+        a' = ir_remap_inst(g, pc + k, gv, 0, 0, true, a);
+    }.a
+}
+
+/// Splices ALL marked single-block call sites (`mark[i] == 1`) in [f] in ONE linear `O(I + growth)` rebuild,
+/// preserving block count and all CFG targets.
+v11_pis_batch_splice(f: IrFunc, irs: [IrFunc], info: V11PgoCalleeInfo, mark: [int]) -> IrFunc {
+    (fv, sb) = compute_batch_maps(f, irs, info, mark);
+    nb = f.num_blocks;
+    res = loop b {
+        initial .acc = ir_empty_like(f);
+        initial .bs: [int] = [];
+        initial .bl: [int] = [];
+        while b < nb;
+        (obs, obl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        a2 = loop k {
+            initial .a = acc;
+            while k < obl;
+            idx = obs + k;
+            if gi(mark, idx, 0) == 0 {
+                a' = ir_remap_inst(f, idx, fv, 0, nb, false, a);
+            } else {
+                sym = gi(f.a0, idx, -1);
+                a' = emit_inlined_callee(f, idx, irs[sym], gi(info.param_cnt, sym, 0), gi(sb, idx, 0), fv, a);
+            };
+        }.a;
+        (acc', bs', bl') = (a2, bs.push(ns), bl.push(a2.ops.len - ns));
+    };
+    res.acc with { num_blocks = nb, block_start = res.bs, block_len = res.bl }
+}
+
+/// Returns `true` iff vreg [v] is loop-invariant with respect to preheader [pre] and header [hdr].
+v11_pis_is_inv(v: int, vblk: [int], pre: int, hdr: int, dom: DomTree) -> bool = v >= 0
+    && {
+        vb = gi(vblk, v, -1);
+        vb >= 0 && vb <= pre && vb < hdr && ir_dom_dominates(dom, vb, pre)
+    };
+
+/// Returns `true` iff [v] is a plain unchecked `i64` arithmetic op (never `IR_INT_CHECKED` or secret).
+v11_pis_plain_i64_op(f: IrFunc, v: int, want_op: int) -> bool = v >= 0
+    && gi(f.ops, v, -1) == want_op
+    && gi(f.types, v, -1) == TY[#i64]
+    && gi(f.imm, v, -1) == 0
+    && gi(f.secret, v, 0) == 0;
+
+/// Returns `true` iff [v] is a `IR[#const_i64]` equal to [want].
+local is_const_eq(f: IrFunc, v: int, want: int) -> bool = v >= 0
+    && gi(f.ops, v, -1) == IR[#const_i64]
+    && gi(f.imm, v, want + 1) == want
+    && gi(f.secret, v, 0) == 0;
+
+/// Returns `(true, cval)` iff [v] is a non-zero `IR[#const_i64]` within safe stride bounds.
+local const_stride_val(f: IrFunc, v: int) -> (bool, int) {
+    if v >= 0 && gi(f.ops, v, -1) == IR[#const_i64] && gi(f.secret, v, 0) == 0 {
+        c = gi(f.imm, v, 0);
+        if c != 0 && c >= 0 - K[#max_stride_abs] && c <= K[#max_stride_abs] { (true, c) } else { (false, 0) }
+    } else { (false, 0) }
+}
+
+/// Finds basic IV index in [ivs] matching vreg [v], or `-1`.
+local iv_idx_of(ivs: [V11ConstIv], v: int) -> int = loop k {
+    initial .r = -1;
+    while k < ivs.len && r < 0;
+    r' = if ivs[k].bp == v then k else r;
+}.r;
+
+/// Matches `i * stride` (constant non-zero `stride`) or plain `i` (`stride = 1`), returning
+/// `(iv_idx, stride, drop_mul_vreg_or_-1, rejected_rc_flag)`.
+local match_iv_mul(f: IrFunc, v: int, ivs: [V11ConstIv], mask: [int], vblk: [int], uses: [int]) -> (
+    int,
+    int,
+    int,
+    int,
+) {
+    direct = iv_idx_of(ivs, v);
+    if direct >= 0 { (direct, 1, -1, 0) } else if v < 0 || gi(mask, gi(vblk, v, -1), 0) == 0 {
+        (-1, 0, -1, 0)
+    } else if gi(f.ops, v, -1) == IR[#mul] && gi(f.imm, v, 0) == IR_INT_CHECKED {
+        (-1, 0, -1, 1)
+    } else if v11_pis_plain_i64_op(f, v, IR[#mul]) && gi(uses, v, 0) == 1 {
+        (x0, x1) = (gi(f.a0, v, -1), gi(f.a1, v, -1));
+        (i0, i1) = (iv_idx_of(ivs, x0), iv_idx_of(ivs, x1));
+        (ok1, c1) = const_stride_val(f, x1);
+        (ok0, c0) = const_stride_val(f, x0);
+        if i0 >= 0 && ok1 { (i0, c1, v, 0) } else if i1 >= 0 && ok0 { (i1, c0, v, 0) } else { (-1, 0, -1, 0) }
+    } else { (-1, 0, -1, 0) }
+}
+
+/// Matches `(i * stride + off)` or `(i * stride)`, returning `(iv_idx, stride, off_or_-1, drops, rc_rej)`.
+local match_affine_idx(
+    f: IrFunc,
+    v: int,
+    ivs: [V11ConstIv],
+    mask: [int],
+    vblk: [int],
+    uses: [int],
+    ph: (int, int),
+    dom: DomTree,
+) -> (int, int, int, [int], int) {
+    (iv0, st0, dm0, rc0) = match_iv_mul(f, v, ivs, mask, vblk, uses);
+    if iv0 >= 0 {
+        dr0: [int] = if dm0 >= 0 then [dm0] else [];
+        (iv0, st0, -1, dr0, 0)
+    } else if rc0 != 0 { (-1, 0, -1, [], 1) } else if v < 0 || gi(mask, gi(vblk, v, -1), 0) == 0 {
+        (-1, 0, -1, [], 0)
+    } else if gi(f.ops, v, -1) == IR[#add] && gi(f.imm, v, 0) == IR_INT_CHECKED {
+        (-1, 0, -1, [], 1)
+    } else if v11_pis_plain_i64_op(f, v, IR[#add]) && gi(uses, v, 0) == 1 {
+        (pre, hdr) = ph;
+        (x0, x1) = (gi(f.a0, v, -1), gi(f.a1, v, -1));
+        (ia, sa, da, rca) = if v11_pis_is_inv(x1, vblk, pre, hdr, dom) && gi(f.secret, x1, 0) == 0 {
+            match_iv_mul(f, x0, ivs, mask, vblk, uses)
+        } else { (-1, 0, -1, 0) };
+        if ia >= 0 {
+            dr1 = if da >= 0 then [da, v] else [v];
+            (ia, sa, x1, dr1, 0)
+        } else {
+            (ib, sb, db, rcb) = if v11_pis_is_inv(x0, vblk, pre, hdr, dom) && gi(f.secret, x0, 0) == 0 {
+                match_iv_mul(f, x1, ivs, mask, vblk, uses)
+            } else { (-1, 0, -1, 0) };
+            if ib >= 0 {
+                dr2 = if db >= 0 then [db, v] else [v];
+                (ib, sb, x0, dr2, 0)
+            } else { (-1, 0, -1, [], if rca != 0 || rcb != 0 then 1 else 0) }
+        }
+    } else { (-1, 0, -1, [], 0) }
+}
+
+/// Extracts inner index vreg from `x << 3` or `x * 8` inside the loop with single use; returns
+/// `(inner_vreg_or_-1, rc_rejected_flag)`.
+local match_scale8(f: IrFunc, v: int, mask: [int], vblk: [int], uses: [int]) -> (int, int) {
+    if v < 0 || gi(mask, gi(vblk, v, -1), 0) == 0 { (-1, 0) } else if gi(f.ops, v, -1) == IR[#mul]
+        && gi(f.imm, v, 0) == IR_INT_CHECKED { (-1, 1) } else if gi(uses, v, 0) != 1 {
+        (-1, 0)
+    } else if v11_pis_plain_i64_op(f, v, IR[#shl]) && is_const_eq(f, gi(f.a1, v, -1), K[#word_shift]) {
+        (gi(f.a0, v, -1), 0)
+    } else if v11_pis_plain_i64_op(f, v, IR[#mul]) {
+        (x0, x1) = (gi(f.a0, v, -1), gi(f.a1, v, -1));
+        if is_const_eq(f, x1, K[#word_bytes]) { (x0, 0) } else if is_const_eq(f, x0, K[#word_bytes]) {
+            (x1, 0)
+        } else { (-1, 0) }
+    } else { (-1, 0) }
+}
+
+/// Attempts to match instruction [u] as `base + (i * stride + off) * 8` (via `shl 3` or `mul 8`) inside a
+/// strict natural loop. Returns `(V11PtrChain, rc_rejected_flag)` with `target = -1` on mismatch.
+v11_pis_match_ptr_chain(
+    f: IrFunc,
+    u: int,
+    ivs: [V11ConstIv],
+    mask: [int],
+    vblk: [int],
+    uses: [int],
+    ph: (int, int),
+    dom: DomTree,
+) -> (V11PtrChain, int) {
+    empty = V11PtrChain(target: -1, iv_idx: -1, base: -1, stride: 0, off: -1, byte_step: 0, drop_ops: []);
+    if u < 0 || gi(mask, gi(vblk, u, -1), 0) == 0 { (empty, 0) } else if gi(f.ops, u, -1) == IR[#add]
+        && gi(f.imm, u, 0) == IR_INT_CHECKED { (empty, 1) } else if !v11_pis_plain_i64_op(f, u, IR[#add]) {
+        (empty, 0)
+    } else {
+        (pre, hdr) = ph;
+        (x0, x1) = (gi(f.a0, u, -1), gi(f.a1, u, -1));
+        (b_inv0, b_inv1) = (
+            v11_pis_is_inv(x0, vblk, pre, hdr, dom) && gi(f.secret, x0, 0) == 0,
+            v11_pis_is_inv(x1, vblk, pre, hdr, dom) && gi(f.secret, x1, 0) == 0,
+        );
+        (base, sc_v) = if b_inv0 && !b_inv1 { (x0, x1) } else if b_inv1 && !b_inv0 { (x1, x0) } else {
+            (-1, -1)
+        };
+        if base < 0 { (empty, 0) } else {
+            (inner, rc_s) = match_scale8(f, sc_v, mask, vblk, uses);
+            if inner < 0 { (empty, rc_s) } else {
+                (ivi, stride, off, dr, rc_a) = match_affine_idx(f, inner, ivs, mask, vblk, uses, ph, dom);
+                if ivi < 0 { (empty, rc_a) } else {
+                    bs = ivs[ivi].step_val * stride * K[#word_bytes];
+                    if bs == 0 { (empty, 0) } else {
+                        (
+                            V11PtrChain(
+                                target: u,
+                                iv_idx: ivi,
+                                base:,
+                                stride:,
+                                off:,
+                                byte_step: bs,
+                                drop_ops: dr.push(sc_v).push(u),
+                            ),
+                            0,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}

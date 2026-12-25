@@ -1,0 +1,490 @@
+//! Standalone `v23` Super-Optimization Pass: PMU-Guided Hot-Callee Inliner & Constant-Stride Pointer Strength
+//! Reduction (`PortCaps = []`, `w39_opt_pgo_inline_sr`).
+//!
+//! Pure plug-in module implementing two strictly linear `O(I + B + E)` fail-closed passes (every rewritten
+//! function is gated by `ir_validate` and `@cryptosafe` callers/callees are skipped verbatim):
+//! - Pass A (`pgo_inline_hot_callees_ws`): inlines small/medium (`<= 48` ops) cycle-free, RC-safe hot callees
+//!   inside natural inner loops guided by PMU [hot_weights] up to `+192` ops/caller.
+//! - Pass B (`const_stride_ptr_sr_fn` / `const_stride_ptr_sr_ws`): strength-reduces affine byte-pointer
+//!   chains `base + (i * stride + off) * 8` into running byte-pointer IVs incremented by `stride * 8` per
+//!   iteration, preserving BigInt/Perceus RC invariants (`IR_INT_CHECKED` & `S28` drop safety).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY};
+import ir_dom.{DomTree, ir_build_dom_tree};
+import ir_validate.{ir_build_block_map, ir_validate};
+import lower_bigint.{IR_INT_CHECKED, IR_INT_RC_GUARD, IR_RC_DROP_INLINE, IR_RC_DUP_INLINE};
+import stage1_driver.ir_build.{IrBuilder, irb_close_block, irb_emit, irb_finish, irb_new, irb_open_block};
+import stage1_driver.ir_opt_str_bytes_scan.{find_strict_loop};
+import stage1_driver.ir_opt_v11_pgo_inline_sr_helpers.{
+    V11ConstIv,
+    V11PgoCalleeInfo,
+    V11PtrChain,
+    v11_pis_analyze_callees,
+    v11_pis_batch_splice,
+    v11_pis_is_inv,
+    v11_pis_loop_block_mask,
+    v11_pis_match_ptr_chain,
+    v11_pis_plain_i64_op,
+    v11_pis_site_matches,
+};
+import stage1_driver.ir_opt_v3_ivsr_slp_ext.{ivsr_loop_pressure, ivsr_use_counts};
+import stage1_driver.ir_opt_v3_ivsr_slp_ext2.{ivsr_copy_inst, ivsr_patch_jmps, ivsr_phi_src};
+
+local CFG = {
+    #max_caller_growth -> 192,
+    #max_ptr_ivs -> 4,
+    #rp_phi -> 12,
+    #rp_li -> 18,
+    #rp_tot -> 24,
+    #word_shift -> 3,
+};
+
+/// Telemetry counters returned by [pgo_inline_hot_callees_ws], [const_stride_ptr_sr_fn],
+/// [const_stride_ptr_sr_ws], and [pgo_inline_and_ptr_sr_ws].
+struct V11PgoInlineSrStats {
+    calls_inlined: int,
+    ptrs_strength_reduced: int,
+    loops_transformed: int,
+    fns_skipped_cryptosafe: int,
+    fns_reverted_validate: int,
+    sites_rejected_cycle: int,
+    sites_rejected_bigint_rc: int,
+}
+
+/// Returns a zero-initialized [V11PgoInlineSrStats].
+v11_pgo_inline_sr_stats_zero() -> V11PgoInlineSrStats = V11PgoInlineSrStats(
+    calls_inlined: 0,
+    ptrs_strength_reduced: 0,
+    loops_transformed: 0,
+    fns_skipped_cryptosafe: 0,
+    fns_reverted_validate: 0,
+    sites_rejected_cycle: 0,
+    sites_rejected_bigint_rc: 0,
+);
+
+/// Combines two [V11PgoInlineSrStats] records additively.
+local add_stats(a: V11PgoInlineSrStats, b: V11PgoInlineSrStats) -> V11PgoInlineSrStats = V11PgoInlineSrStats(
+    calls_inlined: a.calls_inlined + b.calls_inlined,
+    ptrs_strength_reduced: a.ptrs_strength_reduced + b.ptrs_strength_reduced,
+    loops_transformed: a.loops_transformed + b.loops_transformed,
+    fns_skipped_cryptosafe: a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+    fns_reverted_validate: a.fns_reverted_validate + b.fns_reverted_validate,
+    sites_rejected_cycle: a.sites_rejected_cycle + b.sites_rejected_cycle,
+    sites_rejected_bigint_rc: a.sites_rejected_bigint_rc + b.sites_rejected_bigint_rc,
+);
+
+/// Emits a plain unchecked `TY[#i64]` instruction into [b].
+local em_i64(b: IrBuilder, op: int, x: int, y: int) -> (IrBuilder, int) = irb_emit(
+    b,
+    op,
+    TY[#i64],
+    x,
+    y,
+    0,
+    0,
+    0,
+);
+
+/// Emits a `TY[#i64]` constant [val] into [b].
+local em_c64(b: IrBuilder, val: int) -> (IrBuilder, int) = irb_emit(
+    b,
+    IR[#const_i64],
+    TY[#i64],
+    0,
+    0,
+    0,
+    val,
+    0,
+);
+
+/// Returns the terminating instruction index of block [blk] in [f].
+local blk_term(f: IrFunc, blk: int) -> int = gi(f.block_start, blk, 0) + gi(f.block_len, blk, 0) - 1;
+
+/// Returns `true` iff instruction [i] is a direct call carrying an RC/BigInt guard immediate.
+local is_rc_call_imm(im: int) -> bool = im == IR_RC_DUP_INLINE
+    || im == IR_RC_DROP_INLINE
+    || im == IR_INT_RC_GUARD;
+
+// --- Pass A: PMU-Guided Hot-Callee Inner-Loop Inliner ---
+
+/// Selects cycle-free, RC-safe hot inner-loop call sites in [f] up to `CFG[#max_caller_growth]`.
+local select_hot_loop_sites(
+    f: IrFunc,
+    f_idx: int,
+    irs: [IrFunc],
+    info: V11PgoCalleeInfo,
+    vblk: [int],
+    in_lp: [int],
+) -> ([int], int, int, int) {
+    r = loop i {
+        initial .mk = fill_ints(f.ops.len, 0);
+        initial .used = 0;
+        initial .cnt = 0;
+        initial .cyc_rej = 0;
+        initial .rc_rej = 0;
+        while i < f.ops.len;
+        if gi(f.ops, i, -1) == IR[#call] && gi(in_lp, gi(vblk, i, -1), 0) != 0 {
+            im = gi(f.imm, i, 0);
+            sym = gi(f.a0, i, -1);
+            if is_rc_call_imm(im) {
+                rc_rej' = rc_rej + 1;
+            } else if im == 0 && sym >= 0 && sym < irs.len {
+                if sym == f_idx || gi(info.in_cycle, sym, 0) != 0 {
+                    cyc_rej' = cyc_rej + 1;
+                } else if gi(info.has_rc_unsafe, sym, 0) != 0 {
+                    rc_rej' = rc_rej + 1;
+                } else if gi(info.elig, sym, 0) == 1 {
+                    delta = gi(info.body_ops, sym, 0) - 1;
+                    cost = if delta > 0 then delta else 0;
+                    if used + cost <= CFG[#max_caller_growth]
+                        && v11_pis_site_matches(
+                            f,
+                            irs[sym],
+                            i,
+                            gi(info.param_cnt, sym, -1),
+                            gi(info.ret_f64, sym, 0),
+                        ) {
+                        (mk', used', cnt') = (si(mk, i, 1), used + cost, cnt + 1);
+                    };
+                };
+            };
+        };
+    };
+    (r.mk, r.cnt, r.cyc_rej, r.rc_rej)
+}
+
+/// Attempts Pass A hot-callee inner-loop inlining on one caller [f] at workspace index [f_idx].
+local inline_one_caller(f: IrFunc, f_idx: int, irs: [IrFunc], info: V11PgoCalleeInfo, hot_w: int) -> (
+    IrFunc,
+    int,
+    int,
+    int,
+    int,
+) {
+    if f.ops.len == 0 || f.num_blocks <= 0 || hot_w <= 0 || !(ir_validate(f) is [int]) {
+        (f, 0, 0, 0, 0)
+    } else {
+        match (ir_build_block_map(f), ir_build_dom_tree(f)) {
+            ((vblk is [int]), (dom is DomTree)) -> {
+                in_lp = v11_pis_loop_block_mask(f, dom);
+                (mk, cnt, cyc_r, rc_r) = select_hot_loop_sites(f, f_idx, irs, info, vblk, in_lp);
+                if cnt == 0 { (f, 0, 0, cyc_r, rc_r) } else {
+                    cand = v11_pis_batch_splice(f, irs, info, mk);
+                    if ir_validate(cand) is [int] { (cand, cnt, 0, cyc_r, rc_r) } else {
+                        (f, 0, 1, cyc_r, rc_r)
+                    }
+                }
+            },
+            _ -> (f, 0, 0, 0, 0),
+        }
+    }
+}
+
+/// Pass A: Inlines small/medium (`<= 48` ops) cycle-free, RC-safe hot callees inside natural inner loops
+/// across [irs], guided by per-function PMU [hot_weights] (empty defaults to weight `1` for all functions).
+pgo_inline_hot_callees_ws(irs: [IrFunc], hot_weights: [int]) -> ([IrFunc], V11PgoInlineSrStats) {
+    info = v11_pis_analyze_callees(irs);
+    r = loop u {
+        initial .out: [IrFunc] = [];
+        initial .inl = 0;
+        initial .sk = 0;
+        initial .rev = 0;
+        initial .cyc = 0;
+        initial .rcr = 0;
+        while u < irs.len;
+        f = irs[u];
+        if f.cryptosafe {
+            out*.push(f);
+            sk' = sk + 1;
+        } else {
+            hw = if hot_weights.len == 0 then 1 else gi(hot_weights, u, 0);
+            (nf, ci, cr, cy, rr) = inline_one_caller(f, u, irs, info, hw);
+            out*.push(nf);
+            (inl', rev', cyc', rcr') = (inl + ci, rev + cr, cyc + cy, rcr + rr);
+        };
+    };
+    (
+        r.out,
+        V11PgoInlineSrStats(
+            calls_inlined: r.inl,
+            ptrs_strength_reduced: 0,
+            loops_transformed: 0,
+            fns_skipped_cryptosafe: r.sk,
+            fns_reverted_validate: r.rev,
+            sites_rejected_cycle: r.cyc,
+            sites_rejected_bigint_rc: r.rcr,
+        ),
+    )
+}
+
+// --- Pass B: Constant-Stride Byte-Pointer Strength Reduction ---
+
+/// Finds constant non-zero step basic IVs in strict natural loop `(pre, hdr, latch)` of [f].
+local find_const_ivs(f: IrFunc, pre: int, hdr: int, latch: int, vblk: [int], dom: DomTree) -> (
+    [V11ConstIv],
+    int,
+) {
+    (pj, lj, hs, hl) = (
+        blk_term(f, pre),
+        blk_term(f, latch),
+        gi(f.block_start, hdr, 0),
+        gi(f.block_len, hdr, 0),
+    );
+    r = loop k {
+        initial .ivs: [V11ConstIv] = [];
+        initial .rc_r = 0;
+        while k < hl;
+        i = hs + k;
+        if gi(f.ops, i, -1) == IR[#block_param] && gi(f.types, i, -1) == TY[#i64] && gi(f.secret, i, 0) == 0 {
+            (ini, nxt) = (ivsr_phi_src(f, pj, i), ivsr_phi_src(f, lj, i));
+            nop = if nxt >= 0 then gi(f.ops, nxt, -1) else -1;
+            if (nop == IR[#add] || nop == IR[#sub]) && gi(f.imm, nxt, 0) == IR_INT_CHECKED {
+                rc_r' = rc_r + 1;
+            } else if v11_pis_is_inv(ini, vblk, pre, hdr, dom)
+                && (v11_pis_plain_i64_op(f, nxt, IR[#add]) || v11_pis_plain_i64_op(f, nxt, IR[#sub])) {
+                (x0, x1, neg) = (gi(f.a0, nxt, -1), gi(f.a1, nxt, -1), nop == IR[#sub]);
+                sv = if neg { if x0 == i then x1 else -1 } else if x0 == i { x1 } else if x1 == i {
+                    x0
+                } else { -1 };
+                if sv >= 0 && gi(f.ops, sv, -1) == IR[#const_i64] && gi(f.secret, sv, 0) == 0 {
+                    c = gi(f.imm, sv, 0);
+                    sval = if neg then 0 - c else c;
+                    if sval != 0 {
+                        ivs' = ivs.push(V11ConstIv(bp: i, init: ini, next: nxt, step_val: sval));
+                    };
+                };
+            };
+        };
+    };
+    (r.ivs, r.rc_r)
+}
+
+/// Returns `true` iff any vreg in [drops] is already marked in [used_drop].
+local overlaps_drop(used_drop: [int], drops: [int]) -> bool = loop k {
+    initial .h = false;
+    while k < drops.len && !h;
+    h' = gi(used_drop, gi(drops, k, -1), 0) != 0;
+}.h;
+
+/// Marks every vreg in [drops] as `1` in [used_drop].
+local mark_drops(used_drop: [int], drops: [int]) -> [int] = loop k {
+    initial .m = used_drop;
+    while k < drops.len;
+    v = gi(drops, k, -1);
+    m' = if v >= 0 && v < m.len then si(m, v, 1) else m;
+}.m;
+
+/// Collects up to `CFG[#max_ptr_ivs]` disjoint affine byte-pointer chains in one loop in `O(I)`.
+local collect_ptr_chains(
+    f: IrFunc,
+    ivs: [V11ConstIv],
+    mask: [int],
+    vblk: [int],
+    ph: (int, int),
+    dom: DomTree,
+) -> ([V11PtrChain], [int], int) {
+    uses = ivsr_use_counts(f);
+    r = loop u {
+        initial .cs: [V11PtrChain] = [];
+        initial .dr = fill_ints(f.ops.len, 0);
+        initial .rc_r = 0;
+        while u < f.ops.len && cs.len < CFG[#max_ptr_ivs];
+        if gi(dr, u, 0) == 0 {
+            (ch, rc_f) = v11_pis_match_ptr_chain(f, u, ivs, mask, vblk, uses, ph, dom);
+            if ch.target >= 0 && !overlaps_drop(dr, ch.drop_ops) {
+                (cs', dr') = (cs.push(ch), mark_drops(dr, ch.drop_ops));
+            } else if rc_f != 0 {
+                rc_r' = rc_r + 1;
+            };
+        };
+    };
+    (r.cs, r.dr, r.rc_r)
+}
+
+/// Emits preheader initialization `base + (init * stride + off) * 8` and `const_i64(byte_step)` for each
+/// matched chain [cs], returning `(builder, ptr_inits, byte_steps)`.
+local emit_ptr_preheader(b0: IrBuilder, vm: [int], cs: [V11PtrChain], ivs: [V11ConstIv]) -> (
+    IrBuilder,
+    [int],
+    [int],
+) {
+    st = loop c {
+        initial .b = b0;
+        initial .inits: [int] = [];
+        initial .steps: [int] = [];
+        while c < cs.len;
+        ch = cs[c];
+        iv_i = gi(vm, ivs[ch.iv_idx].init, 0);
+        (b1, v1) = if ch.stride == 1 { (b, iv_i) } else {
+            (ba, cs_v) = em_c64(b, ch.stride);
+            em_i64(ba, IR[#mul], iv_i, cs_v)
+        };
+        (b2, v2) = if ch.off >= 0 { em_i64(b1, IR[#add], v1, gi(vm, ch.off, 0)) } else { (b1, v1) };
+        (b3, sh3) = em_c64(b2, CFG[#word_shift]);
+        (b4, v3) = em_i64(b3, IR[#shl], v2, sh3);
+        (b5, p_ini) = em_i64(b4, IR[#add], gi(vm, ch.base, 0), v3);
+        (b6, bs_v) = em_c64(b5, ch.byte_step);
+        (b', inits', steps') = (b6, inits.push(p_ini), steps.push(bs_v));
+    };
+    (st.b, st.inits, st.steps)
+}
+
+/// Rewrites strict natural loop `(pre, hdr, latch)` in [f] to replace each matched affine pointer chain [cs]
+/// with a running byte-pointer IV incremented by `stride * 8` per iteration.
+local rewrite_ptr_loop(
+    f: IrFunc,
+    pre: int,
+    hdr: int,
+    latch: int,
+    ivs: [V11ConstIv],
+    cs: [V11PtrChain],
+    drop: [int],
+) -> IrFunc {
+    z: [int] = [];
+    dbp = fill_ints(f.ops.len, 0);
+    st = loop blk {
+        initial .b = irb_new(f.cryptosafe) with { host_features = f.host_features };
+        initial .vm = fill_ints(f.ops.len, -1);
+        initial .pbps = z;
+        initial .pinis = z;
+        initial .pnxts = z;
+        initial .psteps = z;
+        while blk < f.num_blocks;
+        (b_cur, _) = if blk == 0 then (b, 0) else irb_open_block(b);
+        (os, ol) = (gi(f.block_start, blk, 0), gi(f.block_len, blk, 0));
+        sb = loop k {
+            initial .bb = b_cur;
+            initial .v = vm;
+            initial .bps = pbps;
+            initial .inis = pinis;
+            initial .nxts = pnxts;
+            initial .stps = psteps;
+            initial .bpd = false;
+            while k < ol;
+            (oi, last) = (os + k, k == ol - 1);
+            do_bp = blk == hdr && !bpd && gi(f.ops, oi, -1) != IR[#block_param];
+            rb = loop c {
+                initial .ea = bb;
+                initial .vv = v;
+                initial .bs = bps;
+                while do_bp && c < cs.len;
+                (ea1, bi) = em_i64(ea, IR[#block_param], 0, 0);
+                (ea', vv', bs') = (ea1, si(vv, cs[c].target, bi), bs.push(bi));
+            };
+            (b2, i1, s1) = if blk == pre && last { emit_ptr_preheader(rb.ea, rb.vv, cs, ivs) } else {
+                (rb.ea, inis, stps)
+            };
+            rl = loop c {
+                initial .ea = b2;
+                initial .nx = nxts;
+                while blk == latch && last && c < rb.bs.len;
+                (ea1, ni) = em_i64(ea, IR[#add], gi(rb.bs, c, 0), gi(s1, c, 0));
+                (ea', nx') = (ea1, nx.push(ni));
+            };
+            (bb', v') = if gi(drop, oi, 0) == 1 then (rl.ea, rb.vv) else ivsr_copy_inst(rl.ea, rb.vv, f, oi);
+            (bps', inis', nxts', stps', bpd') = (rb.bs, i1, rl.nx, s1, bpd || do_bp);
+        };
+        (b', vm', pbps', pinis', pnxts', psteps') = (
+            irb_close_block(sb.bb),
+            sb.v,
+            sb.bps,
+            sb.inis,
+            sb.nxts,
+            sb.stps,
+        );
+    };
+    irb_finish(ivsr_patch_jmps(st.b, f, st.vm, (pre, latch), (st.pbps, st.pinis, st.pnxts, dbp)))
+}
+
+/// Pass B: Strength-reduces affine constant-stride byte-pointer chains `base + (i * stride + off) * 8` in
+/// strict natural loops of [irf] into running byte-pointer IVs incremented by `stride * 8` per iteration.
+const_stride_ptr_sr_fn(irf: IrFunc) -> (IrFunc, V11PgoInlineSrStats) {
+    if irf.cryptosafe {
+        return (irf, v11_pgo_inline_sr_stats_zero() with { fns_skipped_cryptosafe = 1 });
+    };
+    if irf.num_blocks < 2 || irf.ops.len == 0 || !(ir_validate(irf) is [int]) {
+        return (irf, v11_pgo_inline_sr_stats_zero());
+    };
+    res = loop hdr {
+        initial .cur = irf;
+        initial .ptrs = 0;
+        initial .lps = 0;
+        initial .rev = 0;
+        initial .rcr = 0;
+        while hdr < cur.num_blocks;
+        match (ir_build_dom_tree(cur), ir_build_block_map(cur)) {
+            ((dom is DomTree), (vblk is [int])) -> {
+                nl = find_strict_loop(cur, dom, hdr);
+                (ph, li) = if nl.header >= 0 then ivsr_loop_pressure(
+                    cur,
+                    nl.in_loop,
+                    vblk,
+                    nl.header,
+                    CFG[#rp_li],
+                ) else (99, 0);
+                if nl.header >= 0 && ph <= CFG[#rp_phi] && li <= CFG[#rp_li] && ph + li <= CFG[#rp_tot] {
+                    (ivs, rc1) = find_const_ivs(cur, nl.preheader, nl.header, nl.latch, vblk, dom);
+                    (cs, dr, rc2) = if ivs.len > 0 {
+                        collect_ptr_chains(cur, ivs, nl.in_loop, vblk, (nl.preheader, nl.header), dom)
+                    } else { ([], [], 0) };
+                    rcr' = rcr + rc1 + rc2;
+                    if cs.len > 0 {
+                        nxt = rewrite_ptr_loop(cur, nl.preheader, nl.header, nl.latch, ivs, cs, dr);
+                        if ir_validate(nxt) is [int] {
+                            (cur', ptrs', lps') = (nxt, ptrs + cs.len, lps + 1);
+                        } else {
+                            rev' = rev + 1;
+                        };
+                    };
+                };
+            },
+            _ -> {},
+        };
+    };
+    (
+        res.cur,
+        V11PgoInlineSrStats(
+            calls_inlined: 0,
+            ptrs_strength_reduced: res.ptrs,
+            loops_transformed: res.lps,
+            fns_skipped_cryptosafe: 0,
+            fns_reverted_validate: res.rev,
+            sites_rejected_cycle: 0,
+            sites_rejected_bigint_rc: res.rcr,
+        ),
+    )
+}
+
+/// Applies [const_stride_ptr_sr_fn] to every function in [irs] and aggregates statistics.
+const_stride_ptr_sr_ws(irs: [IrFunc]) -> ([IrFunc], V11PgoInlineSrStats) {
+    r = loop u {
+        initial .out: [IrFunc] = [];
+        initial .st = v11_pgo_inline_sr_stats_zero();
+        while u < irs.len;
+        (nf, s1) = const_stride_ptr_sr_fn(irs[u]);
+        (out', st') = (out.push(nf), add_stats(st, s1));
+    };
+    (r.out, r.st)
+}
+
+/// Runs Pass A (PMU-guided hot-callee inner-loop inliner) immediately followed by Pass B (constant-stride
+/// byte-pointer strength reduction) across [irs], exposing inlined affine pointer math to IV reduction.
+pgo_inline_and_ptr_sr_ws(irs: [IrFunc], hot_weights: [int]) -> ([IrFunc], V11PgoInlineSrStats) {
+    (irs1, s1) = pgo_inline_hot_callees_ws(irs, hot_weights);
+    (irs2, s2) = const_stride_ptr_sr_ws(irs1);
+    (
+        irs2,
+        V11PgoInlineSrStats(
+            calls_inlined: s1.calls_inlined,
+            ptrs_strength_reduced: s2.ptrs_strength_reduced,
+            loops_transformed: s2.loops_transformed,
+            fns_skipped_cryptosafe: s1.fns_skipped_cryptosafe,
+            fns_reverted_validate: s1.fns_reverted_validate + s2.fns_reverted_validate,
+            sites_rejected_cycle: s1.sites_rejected_cycle,
+            sites_rejected_bigint_rc: s1.sites_rejected_bigint_rc + s2.sites_rejected_bigint_rc,
+        ),
+    )
+}

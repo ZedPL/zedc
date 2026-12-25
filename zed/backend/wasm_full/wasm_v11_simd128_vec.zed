@@ -1,0 +1,444 @@
+//! Standalone `O(N)` WebAssembly SIMD128 (`v128.load`, `f64x2.{add,sub,mul}`, `i64x2.add`) 2-wide loop
+//! vectorizer with scalar remainder tail + `local.set; local.get -> local.tee` fusion (`PortCaps = []`).
+//!
+//! Safety invariants:
+//! 1. Skips `@cryptosafe` functions verbatim (`skipped_cryptosafe: true`, zero rewrites).
+//! 2. BigInt & Perceus RC safe (`S28`): refuses `i64x2.add` vectorization unless `i64_small_range_proven`
+//!    (proven small-int / `g_s1_fast_ptr_floor`-guarded), never hoists `drop` past `select`/block boundaries.
+//! 3. Fail-closed encoding (`#invalidInst` reverts cleanly, zero sentinel values, symbolic
+//!    `WASM_OP`/`SIMD_OP`).
+//! 4. Strict `O(N)` linear passes preserving exact Wasm 2.0 + SIMD128 stack typing and trap semantics.
+
+PortCaps = [];
+
+import leb128.{append_bytes};
+import wasm_full.consts.{WASM_ALIGN, WASM_OP, WASM_VAL};
+import wasm_v11_simd128_vec_helpers.{
+    V11Inst,
+    V11LoopMatch,
+    V11_VEC_CFG,
+    WasmV11DecErr,
+    WasmV11SimdErr,
+    WasmV11SimdOp,
+    build_v11_scalar_loop_raw,
+    clamp_align_v11,
+    clamp_u_v11,
+    copy_v11_bytes,
+    decode_v11_stream,
+    emit_v11_alias_guard,
+    emit_v11_local,
+    emit_v11_simd_op,
+    emit_v11_v128_load,
+    emit_v11_v128_store,
+    inst_at,
+    simd_sub_v11,
+};
+
+/// Audit counters and safety flags returned by `wasm_v11_simd128_opt_body`.
+struct WasmV11VecStats {
+    loops_vectorized: int,
+    f64x2_add_loops: int,
+    f64x2_sub_loops: int,
+    f64x2_mul_loops: int,
+    i64x2_add_loops: int,
+    scalar_tails_emitted: int,
+    alias_guards_emitted: int,
+    local_tee_fused: int,
+    bytes_saved_tee: int,
+    skipped_cryptosafe: bool,
+    skipped_bigint_unguarded: int,
+    strict_ieee754: bool,
+}
+
+/// Output of `wasm_v11_simd128_opt_body`: transformed Wasm bytecode plus audit [WasmV11VecStats].
+struct WasmV11VecResult { code: [int], stats: WasmV11VecStats }
+
+/// Returns zero-initialized [WasmV11VecStats] with [skipped_cs] recorded.
+wasm_v11_vec_stats_zero(skipped_cs: bool) -> WasmV11VecStats = WasmV11VecStats(
+    loops_vectorized: 0,
+    f64x2_add_loops: 0,
+    f64x2_sub_loops: 0,
+    f64x2_mul_loops: 0,
+    i64x2_add_loops: 0,
+    scalar_tails_emitted: 0,
+    alias_guards_emitted: 0,
+    local_tee_fused: 0,
+    bytes_saved_tee: 0,
+    skipped_cryptosafe: skipped_cs,
+    skipped_bigint_unguarded: 0,
+    strict_ieee754: true,
+);
+
+/// Builds a no-op [WasmV11VecResult] preserving [code] verbatim.
+local mk_noop_v11(code: [int], skipped_cs: bool) -> WasmV11VecResult = WasmV11VecResult(
+    code:,
+    stats: wasm_v11_vec_stats_zero(skipped_cs),
+);
+
+/// Returns `true` iff [ins] is `local.get loc`.
+local is_lget(ins: V11Inst, loc: int) -> bool = ins.op == WASM_OP[#localGet] && ins.imm0 == loc;
+
+/// Returns `true` iff [ins] is `i32.const val`.
+local is_i32c(ins: V11Inst, val: int) -> bool = ins.op == WASM_OP[#i32Const] && ins.imm0 == val;
+
+/// Returns `true` iff `(dst, d_off)` and `(src, s_off)` have no static 16-byte loop-carried overlap.
+local static_alias_safe(dst: int, d_off: int, src: int, s_off: int) -> bool {
+    diff = if d_off >= s_off then d_off - s_off else s_off - d_off;
+    dst != src || d_off == s_off || diff >= V11_VEC_CFG[#v128B]
+}
+
+/// Classifies a `(load_a, load_b, arith, store)` opcode quadruple into a supported 2-wide SIMD128 op.
+local classify_v11_op(ld_a: int, ld_b: int, ar: int, st: int) -> WasmV11SimdOp | #none {
+    is_f64 = ld_a == WASM_OP[#f64Load] && ld_b == WASM_OP[#f64Load] && st == WASM_OP[#f64Store];
+    is_i64 = ld_a == WASM_OP[#i64Load] && ld_b == WASM_OP[#i64Load] && st == WASM_OP[#i64Store];
+    if is_f64 && ar == WASM_OP[#f64Add] { #f64x2Add } else if is_f64 && ar == WASM_OP[#f64Sub] {
+        #f64x2Sub
+    } else if is_f64 && ar == WASM_OP[#f64Mul] { #f64x2Mul } else if is_i64 && ar == WASM_OP[#i64Add] {
+        #i64x2Add
+    } else { #none }
+}
+
+/// Verifies header, offset-shift, effective-address, step, and local disjointness for a 30-inst counted loop.
+local check_v11_skeleton(insts: [V11Inst], i: int) -> bool {
+    idx = insts[i + 2].imm0;
+    n = insts[i + 3].imm0;
+    off = insts[i + 9].imm0;
+    dst = insts[i + 10].imm0;
+    a = insts[i + 13].imm0;
+    b = insts[i + 17].imm0;
+    hdr_ok = insts[i].op == WASM_OP[#block]
+        && insts[i].imm0 == WASM_VAL[#blockVoid]
+        && insts[i + 1].op == WASM_OP[#loop]
+        && insts[i + 1].imm0 == WASM_VAL[#blockVoid]
+        && insts[i + 2].op == WASM_OP[#localGet]
+        && insts[i + 3].op == WASM_OP[#localGet]
+        && (insts[i + 4].op == WASM_OP[#i32GeS] || insts[i + 4].op == WASM_OP[#i32GeU])
+        && insts[i + 5].op == WASM_OP[#brIf]
+        && insts[i + 5].imm0 == V11_VEC_CFG[#one];
+    off_ok = is_lget(insts[i + 6], idx)
+        && is_i32c(insts[i + 7], V11_VEC_CFG[#elemShift])
+        && insts[i + 8].op == WASM_OP[#i32Shl]
+        && insts[i + 9].op == WASM_OP[#localSet];
+    ea_ok = insts[i + 10].op == WASM_OP[#localGet]
+        && is_lget(insts[i + 11], off)
+        && insts[i + 12].op == WASM_OP[#i32Add]
+        && insts[i + 13].op == WASM_OP[#localGet]
+        && is_lget(insts[i + 14], off)
+        && insts[i + 15].op == WASM_OP[#i32Add]
+        && insts[i + 17].op == WASM_OP[#localGet]
+        && is_lget(insts[i + 18], off)
+        && insts[i + 19].op == WASM_OP[#i32Add];
+    step_ok = is_lget(insts[i + 23], idx)
+        && is_i32c(insts[i + 24], V11_VEC_CFG[#one])
+        && insts[i + 25].op == WASM_OP[#i32Add]
+        && insts[i + 26].op == WASM_OP[#localSet]
+        && insts[i + 26].imm0 == idx
+        && insts[i + 27].op == WASM_OP[#br]
+        && insts[i + 27].imm0 == V11_VEC_CFG[#zero]
+        && insts[i + 28].op == WASM_OP[#end]
+        && insts[i + 29].op == WASM_OP[#end];
+    disj_ok = idx != n
+        && idx != off
+        && n != off
+        && off != dst
+        && off != a
+        && off != b
+        && idx != dst
+        && idx != a
+        && idx != b;
+    hdr_ok && off_ok && ea_ok && step_ok && disj_ok
+}
+
+/// Attempts to match a canonical 30-inst counted 8-byte scalar loop at `insts[i]`. Returns `#bigintSkip` when
+/// an `i64x2.add` loop lacks `i64_small_range_proven` (`S28` BigInt/RC guard).
+local match_v11_loop(insts: [V11Inst], i: int, i64_small_range_proven: bool) -> V11LoopMatch
+    | #bigintSkip
+    | #none = if i + V11_VEC_CFG[#loopInsts] > insts.len || !check_v11_skeleton(insts, i) { #none } else {
+    ld_a = insts[i + 16];
+    ld_b = insts[i + 20];
+    ar = insts[i + 21];
+    st = insts[i + 22];
+    match classify_v11_op(ld_a.op, ld_b.op, ar.op, st.op) {
+        #none -> #none,
+        kind -> {
+            dst = insts[i + 10].imm0;
+            a = insts[i + 13].imm0;
+            b = insts[i + 17].imm0;
+            al_ok = ld_a.imm0 <= WASM_ALIGN[#a8]
+                && ld_b.imm0 <= WASM_ALIGN[#a8]
+                && st.imm0 <= WASM_ALIGN[#a8];
+            ov_ok = static_alias_safe(dst, st.imm1, a, ld_a.imm1)
+                && static_alias_safe(dst, st.imm1, b, ld_b.imm1);
+            if !al_ok || !ov_ok { #none } else if kind is #i64x2Add && !i64_small_range_proven {
+                #bigintSkip
+            } else {
+                V11LoopMatch(
+                    kind:,
+                    idx_loc: insts[i + 2].imm0,
+                    n_loc: insts[i + 3].imm0,
+                    off_loc: insts[i + 9].imm0,
+                    dst_loc: dst,
+                    a_loc: a,
+                    b_loc: b,
+                    d_al: st.imm0,
+                    d_off: st.imm1,
+                    a_al: ld_a.imm0,
+                    a_off: ld_a.imm1,
+                    b_al: ld_b.imm0,
+                    b_off: ld_b.imm1,
+                    is_unsigned: insts[i + 4].op == WASM_OP[#i32GeU],
+                    end_idx: i + V11_VEC_CFG[#loopInsts],
+                )
+            }
+        },
+    }
+};
+
+/// Emits the 2-wide SIMD128 vector loop (overflow-free `n - idx < 2` guard + optional runtime alias guards)
+/// followed by the exact original scalar loop verbatim as the 0-or-1-element scalar remainder.
+local emit_v11_vec_loop(
+    out: [int],
+    src: [int],
+    insts: [V11Inst],
+    i: int,
+    lm: V11LoopMatch,
+    emit_alias_guard: bool,
+) -> ([int], int) {
+    ge_op = if lm.is_unsigned then WASM_OP[#i32GeU] else WASM_OP[#i32GeS];
+    lt_op = if lm.is_unsigned then WASM_OP[#i32LtU] else WASM_OP[#i32LtS];
+    need_a = emit_alias_guard && lm.dst_loc != lm.a_loc;
+    need_b = emit_alias_guard && lm.dst_loc != lm.b_loc && (lm.b_loc != lm.a_loc || lm.b_off != lm.a_off);
+    g_cnt = (if need_a then 1 else 0) + (if need_b then 1 else 0);
+    b0 = append_bytes(out, [WASM_OP[#block], WASM_VAL[#blockVoid]]);
+    b1 = if need_a then emit_v11_alias_guard(b0, lm.dst_loc, lm.d_off, lm.a_loc, lm.a_off) else b0;
+    b2 = if need_b then emit_v11_alias_guard(b1, lm.dst_loc, lm.d_off, lm.b_loc, lm.b_off) else b1;
+    b3 = append_bytes(b2, [WASM_OP[#loop], WASM_VAL[#blockVoid]]);
+    b4 = emit_v11_local(emit_v11_local(b3, WASM_OP[#localGet], lm.idx_loc), WASM_OP[#localGet], lm.n_loc);
+    b5 = append_bytes(b4, [ge_op, WASM_OP[#brIf], V11_VEC_CFG[#one]]);
+    b6 = emit_v11_local(emit_v11_local(b5, WASM_OP[#localGet], lm.n_loc), WASM_OP[#localGet], lm.idx_loc);
+    b7 = append_bytes(
+        b6,
+        [
+            WASM_OP[#i32Sub],
+            WASM_OP[#i32Const],
+            V11_VEC_CFG[#vecStep],
+            lt_op,
+            WASM_OP[#brIf],
+            V11_VEC_CFG[#one],
+        ],
+    );
+    b8 = emit_v11_local(
+        append_bytes(
+            emit_v11_local(b7, WASM_OP[#localGet], lm.idx_loc),
+            [WASM_OP[#i32Const], V11_VEC_CFG[#elemShift], WASM_OP[#i32Shl]],
+        ),
+        WASM_OP[#localSet],
+        lm.off_loc,
+    );
+    b9 = emit_v11_local(
+        emit_v11_local(b8, WASM_OP[#localGet], lm.dst_loc),
+        WASM_OP[#localGet],
+        lm.off_loc,
+    ).push(WASM_OP[#i32Add]);
+    b10 = emit_v11_v128_load(
+        emit_v11_local(emit_v11_local(b9, WASM_OP[#localGet], lm.a_loc), WASM_OP[#localGet], lm.off_loc).push(
+            WASM_OP[#i32Add],
+        ),
+        clamp_align_v11(lm.a_al),
+        clamp_u_v11(lm.a_off),
+    );
+    b11 = emit_v11_v128_load(
+        emit_v11_local(
+            emit_v11_local(b10, WASM_OP[#localGet], lm.b_loc),
+            WASM_OP[#localGet],
+            lm.off_loc,
+        ).push(WASM_OP[#i32Add]),
+        clamp_align_v11(lm.b_al),
+        clamp_u_v11(lm.b_off),
+    );
+    b12 = emit_v11_v128_store(
+        emit_v11_simd_op(b11, simd_sub_v11(lm.kind)),
+        clamp_align_v11(lm.d_al),
+        clamp_u_v11(lm.d_off),
+    );
+    b13 = emit_v11_local(
+        append_bytes(
+            emit_v11_local(b12, WASM_OP[#localGet], lm.idx_loc),
+            [WASM_OP[#i32Const], V11_VEC_CFG[#vecStep], WASM_OP[#i32Add]],
+        ),
+        WASM_OP[#localSet],
+        lm.idx_loc,
+    );
+    b14 = append_bytes(b13, [WASM_OP[#br], V11_VEC_CFG[#zero], WASM_OP[#end], WASM_OP[#end]]);
+    (copy_v11_bytes(b14, src, insts[i].s, insts[lm.end_idx - V11_VEC_CFG[#one]].e), g_cnt)
+}
+
+/// Linear `O(N)` pass vectorizing every eligible counted 8-byte scalar loop in [insts].
+local run_v11_vec_pass(
+    src: [int],
+    insts: [V11Inst],
+    emit_alias_guard: bool,
+    i64_small_range_proven: bool,
+) -> WasmV11VecResult {
+    st = loop {
+        initial i = 0;
+        initial .out: [int] = [];
+        initial .tot = 0;
+        initial .fa = 0;
+        initial .fs = 0;
+        initial .fm = 0;
+        initial .ia = 0;
+        initial .guards = 0;
+        initial .bi_skip = 0;
+        while i < insts.len;
+        match match_v11_loop(insts, i, i64_small_range_proven) {
+            #none -> {
+                out' = copy_v11_bytes(out, src, insts[i].s, insts[i].e);
+                i' = i + 1;
+            },
+            #bigintSkip -> {
+                out' = copy_v11_bytes(out, src, insts[i].s, insts[i].e);
+                bi_skip' = bi_skip + 1;
+                i' = i + 1;
+            },
+            lm -> {
+                (nout, gc) = emit_v11_vec_loop(out, src, insts, i, lm, emit_alias_guard);
+                out' = nout;
+                tot' = tot + 1;
+                fa' = fa + (if lm.kind is #f64x2Add then 1 else 0);
+                fs' = fs + (if lm.kind is #f64x2Sub then 1 else 0);
+                fm' = fm + (if lm.kind is #f64x2Mul then 1 else 0);
+                ia' = ia + (if lm.kind is #i64x2Add then 1 else 0);
+                guards' = guards + gc;
+                i' = lm.end_idx;
+            },
+        };
+    };
+    WasmV11VecResult(
+        code: st.out,
+        stats: WasmV11VecStats(
+            loops_vectorized: st.tot,
+            f64x2_add_loops: st.fa,
+            f64x2_sub_loops: st.fs,
+            f64x2_mul_loops: st.fm,
+            i64x2_add_loops: st.ia,
+            scalar_tails_emitted: st.tot,
+            alias_guards_emitted: st.guards,
+            local_tee_fused: 0,
+            bytes_saved_tee: 0,
+            skipped_cryptosafe: false,
+            skipped_bigint_unguarded: st.bi_skip,
+            strict_ieee754: true,
+        ),
+    )
+}
+
+/// Linear `O(N)` `local.set $x; local.get $x -> local.tee $x` fusion pass over [src]/[insts]. Preserves exact
+/// Wasm stack typing, trap semantics, and `S28` drop/select barriers.
+local run_v11_tee_pass(src: [int], insts: [V11Inst]) -> ([int], int, int) {
+    st = loop {
+        initial i = 0;
+        initial .out: [int] = [];
+        initial .fused = 0;
+        while i < insts.len;
+        cur = inst_at(insts, i);
+        nxt = inst_at(insts, i + 1);
+        match (cur, nxt) {
+            ((a is V11Inst), (b is V11Inst)) -> if a.op == WASM_OP[#localSet]
+                && b.op == WASM_OP[#localGet]
+                && a.imm0 == b.imm0 {
+                out' = emit_v11_local(out, WASM_OP[#localTee], a.imm0);
+                fused' = fused + 1;
+                i' = i + 2;
+            } else {
+                out' = copy_v11_bytes(out, src, a.s, a.e);
+                i' = i + 1;
+            },
+            ((a is V11Inst), _) -> {
+                out' = copy_v11_bytes(out, src, a.s, a.e);
+                i' = i + 1;
+            },
+            _ -> {
+                i' = insts.len;
+            },
+        };
+    };
+    saved = if src.len >= st.out.len then src.len - st.out.len else 0;
+    (st.out, st.fused, saved)
+}
+
+/// Runs 2-wide Wasm SIMD128 (`v128.load`, `f64x2.{add,sub,mul}`, `i64x2.add`) loop vectorization with scalar
+/// remainder + `local.set; local.get -> local.tee` fusion over [code]. Skips `@cryptosafe` verbatim and fails
+/// closed with `#invalidInst` on malformed bytecode.
+wasm_v11_simd128_opt_body(
+    code: [int],
+    simd128_enabled: bool,
+    cryptosafe: bool,
+    emit_alias_guard: bool,
+    i64_small_range_proven: bool,
+) -> WasmV11VecResult | WasmV11SimdErr = if cryptosafe { mk_noop_v11(code, true) } else {
+    match decode_v11_stream(code) {
+        (e is WasmV11DecErr) -> e,
+        ins0 -> {
+            v_res = if simd128_enabled then run_v11_vec_pass(
+                code,
+                ins0,
+                emit_alias_guard,
+                i64_small_range_proven,
+            ) else mk_noop_v11(code, false);
+            match decode_v11_stream(v_res.code) {
+                (e is WasmV11DecErr) -> e,
+                ins1 -> {
+                    (t_code, t_cnt, t_saved) = run_v11_tee_pass(v_res.code, ins1);
+                    match decode_v11_stream(t_code) {
+                        (e is WasmV11DecErr) -> e,
+                        _ -> WasmV11VecResult(
+                            code: t_code,
+                            stats: v_res.stats with { local_tee_fused = t_cnt, bytes_saved_tee = t_saved },
+                        ),
+                    }
+                },
+            }
+        },
+    }
+};
+
+/// Fail-closed revert wrapper around `wasm_v11_simd128_opt_body`: any `#invalidInst` or error reverts cleanly
+/// to [code] verbatim with zero rewrites.
+wasm_v11_simd128_opt_body_safe(
+    code: [int],
+    simd128_enabled: bool,
+    cryptosafe: bool,
+    emit_alias_guard: bool,
+    i64_small_range_proven: bool,
+) -> WasmV11VecResult = match wasm_v11_simd128_opt_body(
+    code,
+    simd128_enabled,
+    cryptosafe,
+    emit_alias_guard,
+    i64_small_range_proven,
+) {
+    (r is WasmV11VecResult) -> r,
+    _ -> mk_noop_v11(code, cryptosafe),
+};
+
+/// Builds a canonical counted 8-byte scalar loop body `(dst=0, a=1, b=2, n=3, idx=4, off=5)` ending in `end`.
+wasm_v11_build_scalar_loop(kind: WasmV11SimdOp, is_unsigned: bool) -> [int] = build_v11_scalar_loop_raw(
+    kind,
+    is_unsigned,
+);
+
+/// Checked standalone SIMD128 loop emitter rejecting `@cryptosafe` and unguarded BigInt `i64` fail-closed.
+wasm_v11_emit_checked_vec_loop(
+    kind: WasmV11SimdOp,
+    emit_alias_guard: bool,
+    i64_small_range_proven: bool,
+    cryptosafe: bool,
+) -> [int] | WasmV11SimdErr = if cryptosafe { #cryptosafeViolation } else if kind is #i64x2Add
+    && !i64_small_range_proven { #bigintUnguarded } else {
+    scalar = wasm_v11_build_scalar_loop(kind, false);
+    match wasm_v11_simd128_opt_body(scalar, true, false, emit_alias_guard, i64_small_range_proven) {
+        (e is WasmV11SimdErr) -> e,
+        r -> r.code,
+    }
+};
