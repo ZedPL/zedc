@@ -1,0 +1,499 @@
+//! 2D Diffusion UNet Residual Block + Deterministic DDIM Denoising Sampler Step (Pure Zed, `PortCaps = []`).
+//!
+//! Runs a multi-scale 2D Diffusion UNet (Encoder ResBlock -> 2x2 Stride-2 Downsample -> Bottleneck ResBlock
+//! -> 2x Nearest Upsample + Skip Concat -> Decoder ResBlock -> GroupNorm + SiLU + Conv3x3 Head) with
+//! sinusoidal timestep MLP conditioning and deterministic DDIM (eta = 0) denoising steps, bit-exact with C99.
+
+local PI_VAL = 3.141592653589793;
+
+local TWO_PI = 6.283185307179586;
+
+local HALF_PI = 1.5707963267948966;
+
+local HEX_CH: [Utf8String] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+
+// Dims: C0=8 C1=16 CCAT=24 H=W=16 (down 8x8) G=4 T=1000. Flat act (24592 f64): XT=0 EPS=2048 X0P=4096
+// SKIP0=6144 BUFA=8192 BUFB=14336 BUFC=20480 TEMB=24576. Flat w (10616 f64): WIN=0/576 R0=584 DN=1784/2296
+// R1=2312 R2=7016 OUT=9600/9608/9616/10192 TW1=10200 TB1=10328 TW2=10344 TB2=10600
+
+local f64_to_int(x: f64) -> int = int(x) else #notFinite -> @sentinel 0;
+
+local round_i64(x: f64) -> int = f64_to_int(if x >= 0.0 { x + 0.5 } else { x - 0.5 });
+
+local fabs_d(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
+
+local clamp_d(x: f64, lo: f64, hi: f64) -> f64 = if x < lo { lo } else if x > hi { hi } else { x };
+
+local lcg_next(s: int) -> int = bitAnd(bitAnd(s, 2147483647) * 1103515245 + 12345, 2147483647);
+
+local at_f(a: [f64], i: int) -> f64 = a[i] else #outOfBounds -> @sentinel 0.0;
+
+local set_f(a: [f64], i: int, v: f64) -> [f64] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local fast_exp(x: f64) -> f64 = if x < -300.0 { 0.0 } else if x > 300.0 { 1.0e130 } else {
+    k = round_i64(x * 1.4426950408889634);
+    r = x - f64(k) * (2977044471.0 / 4294967296.0) - f64(k) * 1.9082149292705877e-10;
+    p1 = 1.0 / 362880.0 + r * (1.0 / 3628800.0 + r * (1.0 / 39916800.0 + r * (1.0 / 479001600.0)));
+    p2 = 1.0 / 120.0 + r * (1.0 / 720.0 + r * (1.0 / 5040.0 + r * (1.0 / 40320.0 + r * p1)));
+    p = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * p2))));
+    sc = loop {
+        initial .e = if k >= 0 { k } else { 0 - k };
+        initial .base = if k >= 0 { 2.0 } else { 0.5 };
+        initial .acc = 1.0;
+        while e > 0;
+        acc' = if bitAnd(e, 1) != 0 { acc * base } else { acc };
+        ne = shr(e, 1);
+        e' = ne;
+        base' = if ne > 0 { base * base } else { base };
+    }.acc;
+    p * sc
+};
+
+local fast_sin(x: f64) -> f64 {
+    r1 = loop {
+        initial .v = x;
+        while v > PI_VAL;
+        v' = v - TWO_PI;
+    }.v;
+    r2 = loop {
+        initial .v = r1;
+        while v < 0.0 - PI_VAL;
+        v' = v + TWO_PI;
+    }.v;
+    a = if r2 > HALF_PI { PI_VAL - r2 } else if r2 < 0.0 - HALF_PI { 0.0 - PI_VAL - r2 } else { r2 };
+    a2 = a * a;
+    t1 = 1.0 - a2 * (1.0 / 110.0);
+    t2 = 1.0 - a2 * (1.0 / 72.0) * t1;
+    t3 = 1.0 - a2 * (1.0 / 42.0) * t2;
+    t4 = 1.0 - a2 * (1.0 / 20.0) * t3;
+    a * (1.0 - a2 * (1.0 / 6.0) * t4)
+}
+
+local silu(x: f64) -> f64 = x / (1.0 + fast_exp(0.0 - x));
+
+local fnv64_range(hh: int, hl: int, a: [f64], off: int, len: int) -> (int, int) {
+    r = loop i {
+        initial .hi = hh;
+        initial .lo = hl;
+        while i < len && off >= 0 && off + i < a.len;
+        x = a[off + i];
+        ax = fabs_d(x);
+        small = ax < 0.0009765625 && ax > 0.0;
+        dn = loop {
+            initial .m = if small { ax * 1024.0 } else { ax };
+            initial .e = if small { 1013 } else { 1023 };
+            while m >= 2.0 && e < 2046;
+            m' = m * 0.5;
+            e' = e + 1;
+        };
+        up = loop {
+            initial .m = dn.m;
+            initial .e = dn.e;
+            while m > 0.0 && m < 1.0 && e > 0;
+            m' = m * 2.0;
+            e' = e - 1;
+        };
+        t = if up.e > 0 { up.m - 1.0 } else { up.m * 0.5 } * 1048576.0;
+        mhi = bitAnd(f64_to_int(t), 1048575);
+        whi = if x == 0.0 { 0 } else { if x < 0.0 { 2147483648 } else { 0 } + up.e * 1048576 + mhi };
+        wlo = if x == 0.0 { 0 } else { bitAnd(f64_to_int((t - f64(mhi)) * 4294967296.0), 4294967295) };
+        xlo = bitXor(lo, wlo);
+        plo = xlo * 435;
+        hi' = bitAnd(bitXor(hi, whi) * 435 + bitAnd(xlo, 16777215) * 256 + shr(plo, 32), 4294967295);
+        lo' = bitAnd(plo, 4294967295);
+    };
+    (r.hi, r.lo)
+}
+
+local u32_hex(v: int) -> Utf8String = loop k {
+    initial .s = "";
+    while k < 8;
+    ch = HEX_CH[bitAnd(shr(v, (7 - k) * 4), 15)] else #outOfBounds -> @sentinel "0";
+    s' = s ++ ch;
+}.s;
+
+local l2_norm(a: [f64], off: int, len: int) -> f64 = sqrt(
+    loop i {
+        initial .acc = 0.0;
+        while i < len && off + i < a.len;
+        v = a[off + i];
+        acc' = acc + v * v;
+    }.acc,
+);
+
+local fill_range(a0: [f64], off: int, len: int, seed: int, sc: f64, bias: f64) -> ([f64], int) {
+    r = loop i {
+        initial .a = a0;
+        initial .s = seed;
+        while i < len && off + i < a.len;
+        ns = lcg_next(s);
+        s' = ns;
+        a' = a.set(off + i, bias + f64(ns mod 2001 - 1000) * 0.001 * sc);
+    };
+    (r.a, r.s)
+}
+
+local init_weights() -> [f64] {
+    w0 = for _i in 0..<10616 { 0.0 };
+    (w1, s1) = fill_range(w0, 0, 10616, 20261224, 0.08, 0.0);
+    (w2, s2) = fill_range(w1, 584, 8, s1, 0.05, 1.0);
+    (w3, s3) = fill_range(w2, 1184, 8, s2, 0.05, 1.0);
+    (w4, s4) = fill_range(w3, 2312, 16, s3, 0.05, 1.0);
+    (w5, s5) = fill_range(w4, 4664, 16, s4, 0.05, 1.0);
+    (w6, s6) = fill_range(w5, 7016, 24, s5, 0.05, 1.0);
+    (w7, s7) = fill_range(w6, 8800, 8, s6, 0.05, 1.0);
+    (w8, _s8) = fill_range(w7, 9600, 8, s7, 0.05, 1.0);
+    w8
+}
+
+local init_alphas_bar() -> [f64] {
+    ab0 = set_f(for _i in 0..<1001 { 0.0 }, 0, 1.0);
+    loop k {
+        initial .ab = ab0;
+        initial .prod = 1.0;
+        while k < 1000;
+        beta = 0.00085 + (0.012 - 0.00085) * (f64(k) / 999.0);
+        np = prod * (1.0 - beta);
+        prod' = np;
+        ab' = set_f(ab, k + 1, np);
+    }.ab
+}
+
+local compute_temb(act0: [f64], w: [f64], t: int) -> [f64] {
+    tf = f64(t) * 0.001;
+    feat = loop k {
+        initial .f = for _i in 0..<8 { 0.0 };
+        while k < 4;
+        ang = tf * (1.0 + f64(k) * 2.5) * PI_VAL;
+        f1 = set_f(f, 2 * k, fast_sin(ang));
+        f' = set_f(f1, 2 * k + 1, fast_sin(ang + HALF_PI));
+    }.f;
+    h1 = loop j {
+        initial .h = for _i in 0..<16 { 0.0 };
+        while j < 16;
+        acc = loop k {
+            initial .a = at_f(w, 10328 + j);
+            while k < 8;
+            a' = a + at_f(feat, k) * at_f(w, 10200 + j * 8 + k);
+        }.a;
+        h' = set_f(h, j, silu(acc));
+    }.h;
+    loop j {
+        initial .act = act0;
+        while j < 16;
+        acc = loop k {
+            initial .a = at_f(w, 10600 + j);
+            while k < 16;
+            a' = a + at_f(h1, k) * at_f(w, 10344 + j * 16 + k);
+        }.a;
+        act' = set_f(act, 24576 + j, acc);
+    }.act
+}
+
+local gn_silu(act0: [f64], w: [f64], io: int, oo: int, c: int, sz: int, go: int, bo: int) -> [f64] {
+    hw = sz * sz;
+    cpg = c / 4;
+    inv_ng = 1.0 / f64(cpg * hw);
+    loop g {
+        initial .act = act0;
+        while g < 4;
+        c0 = g * cpg;
+        gsum = loop ci {
+            initial .s = 0.0;
+            while ci < cpg;
+            base = io + (c0 + ci) * hw;
+            s' = loop p {
+                initial .ps = s;
+                while p < hw;
+                ps' = ps + at_f(act, base + p);
+            }.ps;
+        }.s;
+        mean = gsum * inv_ng;
+        vsum = loop ci {
+            initial .s = 0.0;
+            while ci < cpg;
+            base = io + (c0 + ci) * hw;
+            s' = loop p {
+                initial .ps = s;
+                while p < hw;
+                d = at_f(act, base + p) - mean;
+                ps' = ps + d * d;
+            }.ps;
+        }.s;
+        inv_std = 1.0 / sqrt(vsum * inv_ng + 1.0e-5);
+        act' = loop ci {
+            initial .a1 = act;
+            while ci < cpg;
+            ch = c0 + ci;
+            gam = at_f(w, go + ch);
+            bet = at_f(w, bo + ch);
+            ib = io + ch * hw;
+            ob = oo + ch * hw;
+            a1' = loop p {
+                initial .a2 = a1;
+                while p < hw;
+                a2' = set_f(a2, ob + p, silu((at_f(a2, ib + p) - mean) * inv_std * gam + bet));
+            }.a2;
+        }.a1;
+    }.act
+}
+
+local conv3x3_px(
+    act: [f64],
+    w: [f64],
+    io: int,
+    ic_n: int,
+    oc: int,
+    sz: int,
+    y: int,
+    x: int,
+    wo: int,
+    bb: f64,
+) -> f64 = loop ic {
+    initial .acc = bb;
+    while ic < ic_n;
+    wb = wo + (oc * ic_n + ic) * 9;
+    ib = io + ic * sz * sz;
+    acc' = loop ky {
+        initial .ay = acc;
+        while ky < 3;
+        iy = y + ky - 1;
+        ay' = if iy >= 0 && iy < sz {
+            loop kx {
+                initial .ax = ay;
+                while kx < 3;
+                ix = x + kx - 1;
+                ax' = if ix >= 0 && ix < sz {
+                    ax + at_f(act, ib + iy * sz + ix) * at_f(w, wb + ky * 3 + kx)
+                } else { ax };
+            }.ax
+        } else { ay };
+    }.ay;
+}.acc;
+
+local conv3x3(
+    act0: [f64],
+    w: [f64],
+    io: int,
+    oo: int,
+    ic_n: int,
+    oc_n: int,
+    sz: int,
+    wo: int,
+    bo: int,
+    add_t: bool,
+) -> [f64] = loop oc {
+    initial .act = act0;
+    while oc < oc_n;
+    bb = at_f(w, bo + oc) + if add_t { at_f(act, 24576 + oc) } else { 0.0 };
+    act' = loop y {
+        initial .a1 = act;
+        while y < sz;
+        a1' = loop x {
+            initial .a2 = a1;
+            while x < sz;
+            v = conv3x3_px(a2, w, io, ic_n, oc, sz, y, x, wo, bb);
+            a2' = set_f(a2, oo + oc * sz * sz + y * sz + x, v);
+        }.a2;
+    }.a1;
+}.act;
+
+local add_res(
+    act0: [f64],
+    w: [f64],
+    io: int,
+    oo: int,
+    ic_n: int,
+    oc_n: int,
+    hw: int,
+    swo: int,
+    sbo: int,
+    has_sc: bool,
+) -> [f64] = if !has_sc {
+    n = oc_n * hw;
+    loop i {
+        initial .act = act0;
+        while i < n;
+        act' = set_f(act, oo + i, at_f(act, oo + i) + at_f(act, io + i));
+    }.act
+} else {
+    loop oc {
+        initial .act = act0;
+        while oc < oc_n;
+        bv = at_f(w, sbo + oc);
+        act' = loop p {
+            initial .a1 = act;
+            while p < hw;
+            acc = loop ic {
+                initial .s = bv;
+                while ic < ic_n;
+                s' = s + at_f(a1, io + ic * hw + p) * at_f(w, swo + oc * ic_n + ic);
+            }.s;
+            a1' = set_f(a1, oo + oc * hw + p, at_f(a1, oo + oc * hw + p) + acc);
+        }.a1;
+    }.act
+};
+
+local resblock(
+    act0: [f64],
+    w: [f64],
+    io: int,
+    oo: int,
+    t1: int,
+    t2: int,
+    ic_n: int,
+    oc_n: int,
+    sz: int,
+    bw: int,
+    has_sc: bool,
+) -> [f64] {
+    b1 = bw + ic_n;
+    w1 = b1 + ic_n;
+    cb1 = w1 + oc_n * ic_n * 9;
+    g2 = cb1 + oc_n;
+    b2 = g2 + oc_n;
+    w2 = b2 + oc_n;
+    cb2 = w2 + oc_n * oc_n * 9;
+    sw = cb2 + oc_n;
+    sb = sw + oc_n * ic_n;
+    a1 = gn_silu(act0, w, io, t1, ic_n, sz, bw, b1);
+    a2 = conv3x3(a1, w, t1, t2, ic_n, oc_n, sz, w1, cb1, true);
+    a3 = gn_silu(a2, w, t2, t1, oc_n, sz, g2, b2);
+    a4 = conv3x3(a3, w, t1, oo, oc_n, oc_n, sz, w2, cb2, false);
+    add_res(a4, w, io, oo, ic_n, oc_n, sz * sz, sw, sb, has_sc)
+}
+
+local downsample_2x(act0: [f64], w: [f64], io: int, oo: int) -> [f64] = loop oc {
+    initial .act = act0;
+    while oc < 16;
+    bv = at_f(w, 2296 + oc);
+    act' = loop y {
+        initial .a1 = act;
+        while y < 8;
+        a1' = loop x {
+            initial .a2 = a1;
+            while x < 8;
+            v = loop ic {
+                initial .acc = bv;
+                while ic < 8;
+                wb = 1784 + (oc * 8 + ic) * 4;
+                ib = io + ic * 256;
+                p0 = acc + at_f(a2, ib + 2 * y * 16 + 2 * x) * at_f(w, wb);
+                p1 = p0 + at_f(a2, ib + 2 * y * 16 + 2 * x + 1) * at_f(w, wb + 1);
+                p2 = p1 + at_f(a2, ib + (2 * y + 1) * 16 + 2 * x) * at_f(w, wb + 2);
+                acc' = p2 + at_f(a2, ib + (2 * y + 1) * 16 + 2 * x + 1) * at_f(w, wb + 3);
+            }.acc;
+            a2' = set_f(a2, oo + oc * 64 + y * 8 + x, v);
+        }.a2;
+    }.a1;
+}.act;
+
+local upsample_concat(act0: [f64], up_in: int, skip_in: int, oo: int) -> [f64] {
+    a_up = loop c {
+        initial .act = act0;
+        while c < 16;
+        act' = loop y {
+            initial .a1 = act;
+            while y < 16;
+            sy = y / 2;
+            a1' = loop x {
+                initial .a2 = a1;
+                while x < 16;
+                v = at_f(a2, up_in + c * 64 + sy * 8 + x / 2);
+                a2' = set_f(a2, oo + c * 256 + y * 16 + x, v);
+            }.a2;
+        }.a1;
+    }.act;
+    loop i {
+        initial .act = a_up;
+        while i < 2048;
+        act' = set_f(act, oo + 4096 + i, at_f(act, skip_in + i));
+    }.act
+}
+
+local unet_forward(act0: [f64], w: [f64], t: int) -> [f64] {
+    a1 = compute_temb(act0, w, t);
+    a2 = conv3x3(a1, w, 0, 14336, 8, 8, 16, 0, 576, false);
+    a3 = resblock(a2, w, 14336, 6144, 8192, 20480, 8, 8, 16, 584, false);
+    a4 = downsample_2x(a3, w, 6144, 14336);
+    a5 = resblock(a4, w, 14336, 20480, 8192, 10240, 16, 16, 8, 2312, false);
+    a6 = upsample_concat(a5, 20480, 6144, 8192);
+    a7 = resblock(a6, w, 8192, 20480, 14336, 22528, 24, 8, 16, 7016, true);
+    a8 = gn_silu(a7, w, 20480, 14336, 8, 16, 9600, 9608);
+    conv3x3(a8, w, 14336, 2048, 8, 8, 16, 9616, 10192, false)
+}
+
+local ddim_step(act0: [f64], ab_t: f64, ab_prev: f64) -> [f64] {
+    sq_at = sqrt(ab_t);
+    sq_1mat = sqrt(1.0 - ab_t);
+    sq_ap = sqrt(ab_prev);
+    sq_1map = sqrt(1.0 - ab_prev);
+    inv_sq_at = 1.0 / sq_at;
+    loop i {
+        initial .act = act0;
+        while i < 2048;
+        xt = at_f(act, i);
+        eps = at_f(act, 2048 + i);
+        x0 = clamp_d((xt - sq_1mat * eps) * inv_sq_at, -3.0, 3.0);
+        a1 = set_f(act, 4096 + i, x0);
+        act' = set_f(a1, i, sq_ap * x0 + sq_1map * eps);
+    }.act
+}
+
+local parse_pos_int(s: Utf8String, def_val: int) -> int {
+    bs = s.bytes();
+    r = loop i {
+        initial .acc = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bs[i];
+        d = b >= 48 && b <= 57 && acc <= 100000;
+        acc' = if d { acc * 10 + (b - 48) } else { acc };
+        ok' = d;
+    };
+    if r.ok && r.acc > 0 && r.acc <= 1000000 { r.acc } else { def_val }
+}
+
+/// CLI entrypoint for the 2D Diffusion UNet Residual Block + DDIM Denoising Sampler Step benchmark.
+main(m: MainArgs) -> int {
+    scale = if m.args.len > 1 { parse_pos_int(m.args[1], 1) } else { 1 };
+    steps = 4 * scale;
+    w = init_weights();
+    ab = init_alphas_bar();
+    (act_init, _s0) = fill_range(for _i in 0..<24592 { 0.0 }, 0, 2048, 99173, 1.0, 0.0);
+    dt = 1000 / steps;
+    res = loop s {
+        initial .act = act_init;
+        initial .eps_l2 = 0.0;
+        initial .x0_l2 = 0.0;
+        initial .rb = 0;
+        while s < steps;
+        t = 1000 - s * dt;
+        t_prev = if t - dt < 0 { 0 } else { t - dt };
+        a1 = unet_forward(act, w, t);
+        a2 = ddim_step(a1, at_f(ab, t), at_f(ab, t_prev));
+        act' = a2;
+        eps_l2' = eps_l2 + l2_norm(a2, 2048, 2048);
+        x0_l2' = x0_l2 + l2_norm(a2, 4096, 2048);
+        rb' = rb + 3;
+    };
+    xt_l2 = l2_norm(res.act, 0, 2048);
+    st = loop i {
+        initial .sum = 0.0;
+        initial .mx = 0.0;
+        while i < 2048;
+        v = at_f(res.act, i);
+        av = fabs_d(v);
+        sum' = sum + v;
+        mx' = if av > mx { av } else { mx };
+    };
+    (h1, l1) = fnv64_range(3421674724, 2216829733, res.act, 0, 2048);
+    (h2, l2) = fnv64_range(h1, l1, res.act, 2048, 2048);
+    (h3, l3) = fnv64_range(h2, l2, res.act, 4096, 2048);
+    m.stdout <- "ml_diffusion_unet_step scale=${scale} steps=${steps} resblocks=${res.rb}"
+        ++ " C0=8 C1=16 H=16 W=16 G=4\n"
+        ++ "ddim eps_l2_e6=${round_i64(res.eps_l2 * 1.0e6)} x0_l2_e6=${round_i64(res.x0_l2 * 1.0e6)}"
+        ++ " xt_l2_e6=${round_i64(xt_l2 * 1.0e6)} xt_mean_e6=${round_i64(st.sum / 2048.0 * 1.0e6)}"
+        ++ " xt_max_e6=${round_i64(st.mx * 1.0e6)} fnv64=${u32_hex(h3) ++ u32_hex(l3)}\n";
+    0
+}
