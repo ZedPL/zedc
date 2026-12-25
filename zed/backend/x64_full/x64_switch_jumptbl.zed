@@ -1,0 +1,462 @@
+//! Wave O28 fail-closed Low-ZIR 64-bit bitset membership collapse (`sub+cmp+shr/and`), O(1) bit-packed
+//! register LUT, and balanced binary-search switch dispatch pass (`zed/backend/x64_full/`).
+//!
+//! Pure module (`PortCaps = []`). Skips `@cryptosafe` functions verbatim, preserves `#secret` taint and
+//! Perceus RC/BigInt safety invariants, and fails closed via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, fits_i32, gi, si};
+import if_convert.{x64_count_val_uses};
+import inst.{CC};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import lower_bigint.{BI_RELOC};
+import x64_switch_jumptbl_helpers.{
+    JTBL_K,
+    JTBL_MODE,
+    JTBL_ND,
+    JtblChain,
+    JtblNode,
+    jtbl_all_same_tgt,
+    jtbl_build_bitmask,
+    jtbl_build_sparse_tree,
+    jtbl_build_tree_fallback,
+    jtbl_mk_cmp,
+    jtbl_mk_nd,
+    jtbl_put_nd,
+    jtbl_rebuild_ir,
+    jtbl_try_packed_lut,
+};
+
+local SJ_K = { #min_bitset -> 3, #min_switch -> 4 };
+
+/// Summary counters returned by [optimize_switch_jumptbl_fn] and [optimize_switch_jumptbl_workspace].
+struct SwitchJumptblStats {
+    chains_rewritten: int,
+    bitsets_emitted: int,
+    luts_emitted: int,
+    trees_emitted: int,
+    cases_dispatched: int,
+    fns_skipped_cryptosafe: int,
+}
+
+local mk_st(cr: int, bs: int, lt: int, tr: int, cd: int, sk: int) -> SwitchJumptblStats = SwitchJumptblStats(
+    chains_rewritten: cr,
+    bitsets_emitted: bs,
+    luts_emitted: lt,
+    trees_emitted: tr,
+    cases_dispatched: cd,
+    fns_skipped_cryptosafe: sk,
+);
+
+/// Returns a zeroed [SwitchJumptblStats] record.
+switch_jumptbl_stats_zero() -> SwitchJumptblStats = mk_st(0, 0, 0, 0, 0, 0);
+
+local struct EqArm { ok: bool, scrut: int, key: int, ki: int, tb: int, fb: int, drop: int, im: int }
+
+local inc_v(a: [int], i: int, lim: int) -> [int] = if i >= 0 && i < lim { si(a, i, gi(a, i, 0) + 1) } else {
+    a
+};
+
+local compute_pred_counts(irf: IrFunc) -> [int] {
+    (nb, n) = (irf.num_blocks, irf.ops.len);
+    loop b {
+        initial .p = if nb > 0 then si(fill_ints(nb, 0), 0, 1) else [];
+        while b < nb;
+        (bs, bl) = (gi(irf.block_start, b, 0), gi(irf.block_len, b, 0));
+        if bl > 0 && bs >= 0 && bs + bl <= n {
+            (ti, op) = (bs + bl - 1, gi(irf.ops, bs + bl - 1, -1));
+            p' = if op == IR[#jmp] then inc_v(p, gi(irf.a0, ti, -1), nb) else if op == IR[#br_if] then inc_v(
+                inc_v(p, gi(irf.a1, ti, -1), nb),
+                gi(irf.a2, ti, -1),
+                nb,
+            ) else p;
+        };
+    }.p
+}
+
+local match_eq_arm(irf: IrFunc, uses: [int], b: int, pure: bool) -> EqArm {
+    no = EqArm(ok: false, scrut: -1, key: 0, ki: -1, tb: -1, fb: -1, drop: 0, im: 0);
+    (nb, n, bs, bl) = (irf.num_blocks, irf.ops.len, gi(irf.block_start, b, 0), gi(irf.block_len, b, 0));
+    if bl < 2 || bs < 0 || bs + bl > n { no } else {
+        (ti, ci) = (bs + bl - 1, bs + bl - 2);
+        (tb, fb, cim, cc) = (gi(irf.a1, ti, -1), gi(irf.a2, ti, -1), gi(irf.imm, ci, 1), gi(irf.a2, ci, -1));
+        ok0 = gi(irf.ops, ti, -1) == IR[#br_if]
+            && gi(irf.a0, ti, -1) == ci
+            && tb >= 0
+            && tb < nb
+            && fb >= 0
+            && fb < nb
+            && tb != fb
+            && gi(irf.ops, ci, -1) == IR[#cmp]
+            && (cim == 0 || cim == BI_RELOC[#ir_int_checked])
+            && (cc == CC[#e] || cc == CC[#ne])
+            && gi(irf.secret, ci, 0) == 0
+            && gi(irf.secret, ti, 0) == 0
+            && gi(uses, ci, 0) == 1;
+        if !ok0 { no } else {
+            (u0, u1) = (gi(irf.a0, ci, -1), gi(irf.a1, ci, -1));
+            c0 = u0 >= 0 && gi(irf.ops, u0, -1) == IR[#const_i64];
+            c1 = u1 >= 0 && gi(irf.ops, u1, -1) == IR[#const_i64];
+            i_ok = u0 >= 0
+                && u1 >= 0
+                && gi(irf.types, u0, -1) == TY[#i64]
+                && gi(irf.types, u1, -1) == TY[#i64]
+                && gi(irf.secret, u0, 0) == 0
+                && gi(irf.secret, u1, 0) == 0;
+            if !i_ok || c0 == c1 { no } else {
+                (scrut, ki) = if c1 then (u0, u1) else (u1, u0);
+                drop = if ki == ci - 1 && ki >= bs && gi(uses, ki, 0) == 1 then 3 else 2;
+                (etb, efb) = if cc == CC[#e] then (tb, fb) else (fb, tb);
+                pok = !pure
+                    || loop k {
+                        initial .g = true;
+                        while k < bl - 2 && g;
+                        g' = gi(irf.ops, bs + k, -1) == IR[#const_i64] && gi(irf.secret, bs + k, 0) == 0;
+                    }.g;
+                if !pok { no } else {
+                    EqArm(ok: true, scrut:, key: gi(irf.imm, ki, 0), ki:, tb: etb, fb: efb, drop:, im: cim)
+                }
+            }
+        }
+    }
+}
+
+local trampoline_target(irf: IrFunc, preds: [int], b: int) -> int {
+    (bs, bl) = (gi(irf.block_start, b, 0), gi(irf.block_len, b, 0));
+    if b > 0 && bl == 1 && gi(preds, b, 0) == 1 && bs >= 0 && bs < irf.ops.len {
+        if gi(irf.ops, bs, -1) == IR[#jmp] && gi(irf.a2, bs, 1) == 0 && gi(irf.secret, bs, 0) == 0 {
+            gi(irf.a0, bs, -1)
+        } else { -1 }
+    } else { -1 }
+}
+
+local sort_cases(keys: [int], tgts: [int]) -> ([int], [int]) {
+    n = keys.len;
+    st = loop {
+        initial .ak = keys;
+        initial .at = tgts;
+        initial .w = 1;
+        while w < n;
+        pass = loop {
+            initial .bk = fill_ints(n, 0);
+            initial .bt = fill_ints(n, 0);
+            initial .lo = 0;
+            while lo < n;
+            mid = if lo + w < n then lo + w else n;
+            hi = if lo + w * 2 < n then lo + w * 2 else n;
+            mg = loop {
+                initial .i = lo;
+                initial .j = mid;
+                initial .k = lo;
+                initial .ok = bk;
+                initial .ot = bt;
+                while k < hi;
+                tl = i < mid && (j >= hi || gi(ak, i, 0) <= gi(ak, j, 0));
+                s = if tl then i else j;
+                (ok', ot') = (si(ok, k, gi(ak, s, 0)), si(ot, k, gi(at, s, 0)));
+                (i', j', k') = (i + (if tl then 1 else 0), j + (if tl then 0 else 1), k + 1);
+            };
+            (bk', bt', lo') = (mg.ok, mg.ot, lo + w * 2);
+        };
+        (ak', at', w') = (pass.bk, pass.bt, w * 2);
+    };
+    (st.ak, st.at)
+}
+
+local find_hot_cluster(sks: [int], sts: [int]) -> (int, [int], [int], [int]) {
+    lim = JTBL_K[#dense_lim];
+    best = loop i {
+        initial .bt = -1;
+        initial .bc = 2;
+        while i < sts.len;
+        t = gi(sts, i, -1);
+        c = loop j {
+            initial .cnt = 0;
+            initial .kmin = 0;
+            initial .kmax = 0;
+            while j < sts.len;
+            if gi(sts, j, -2) == t {
+                kj = gi(sks, j, 0);
+                (kmin', kmax') = if cnt == 0 then (kj, kj) else (kmin, kj);
+                cnt' = cnt + 1;
+            };
+        };
+        if c.cnt > bc
+            && c.kmin >= 0 - lim
+            && c.kmax <= lim
+            && c.kmax - c.kmin <= JTBL_K[#max_bit]
+            && fits_i32(c.kmin) {
+            (bt', bc') = (t, c.cnt);
+        };
+    }.bt;
+    if best < 0 { (-1, [], [], []) } else {
+        sp = loop i {
+            initial .hk: [int] = [];
+            initial .rk: [int] = [];
+            initial .rt: [int] = [];
+            while i < sks.len;
+            if gi(sts, i, -1) == best {
+                hk*.push(gi(sks, i, 0));
+            } else {
+                rk*.push(gi(sks, i, 0));
+                rt*.push(gi(sts, i, 0));
+            };
+        };
+        (best, sp.hk, sp.rk, sp.rt)
+    }
+}
+
+local plan_chain(irf: IrFunc, sks: [int], sts: [int], def_b: int, cim: int) -> ([JtblNode], bool, int, int) {
+    (n, k0, kn, lim) = (sks.len, gi(sks, 0, 0), gi(sks, sks.len - 1, 0), JTBL_K[#dense_lim]);
+    in_lim = k0 >= 0 - lim && kn <= lim && fits_i32(k0);
+    if cim == 0 && in_lim && jtbl_all_same_tgt(sts, 0, n) {
+        tgt = gi(sts, 0, def_b);
+        if kn - k0 == n - 1 {
+            ([jtbl_mk_cmp(n, CC[#b], k0 != 0, false, tgt, false, def_b)], k0 != 0, k0, JTBL_MODE[#bitset])
+        } else if kn - k0 <= JTBL_K[#max_bit] {
+            zsub = k0 >= 0 && kn <= JTBL_K[#max_bit];
+            (base, hi_b, use_sub) = if zsub then (0, kn, false) else (k0, kn - k0, true);
+            n0 = jtbl_mk_cmp(hi_b, CC[#be], use_sub, true, 1, false, def_b);
+            n1 = jtbl_mk_nd(
+                JTBL_ND[#bitset],
+                jtbl_build_bitmask(sks, base),
+                0,
+                use_sub,
+                false,
+                tgt,
+                false,
+                def_b,
+            );
+            ([n0, n1], use_sub, base, JTBL_MODE[#bitset])
+        } else if n >= SJ_K[#min_switch] { jtbl_build_tree_fallback(sks, sts, def_b, cim) } else {
+            ([], false, 0, JTBL_MODE[#none])
+        }
+    } else if n < SJ_K[#min_switch] { ([], false, 0, JTBL_MODE[#none]) } else if cim == 0 {
+        (lok, lns, lsub, llo) = jtbl_try_packed_lut(irf, sks, sts, def_b);
+        if lok { (lns, lsub, llo, JTBL_MODE[#lut]) } else {
+            (ht, hk, rk, rt) = find_hot_cluster(sks, sts);
+            if ht >= 0 && rk.len > 0 {
+                (h0, hn) = (gi(hk, 0, 0), gi(hk, hk.len - 1, 0));
+                zsub = h0 >= 0 && hn <= JTBL_K[#max_bit];
+                (base, hi_b, use_sub) = if zsub then (0, hn, false) else (h0, hn - h0, true);
+                if hn - h0 == hk.len - 1 {
+                    (tns, ri) = jtbl_build_sparse_tree(
+                        [jtbl_mk_cmp(hk.len, CC[#b], h0 != 0, false, ht, true, 1)],
+                        rk,
+                        rt,
+                        def_b,
+                        0,
+                        rk.len,
+                        false,
+                    );
+                    (ns1, _) = jtbl_put_nd(tns, 0, jtbl_mk_cmp(hk.len, CC[#b], h0 != 0, false, ht, true, ri));
+                    (ns1, h0 != 0, h0, JTBL_MODE[#bitset_tree])
+                } else {
+                    bm = jtbl_build_bitmask(hk, base);
+                    seed = [
+                        jtbl_mk_cmp(hi_b, CC[#be], use_sub, true, 1, true, 2),
+                        jtbl_mk_nd(JTBL_ND[#bitset], bm, 0, use_sub, false, ht, true, 2),
+                    ];
+                    (tns, ri) = jtbl_build_sparse_tree(seed, rk, rt, def_b, 0, rk.len, false);
+                    (ns1, _) = jtbl_put_nd(tns, 0, jtbl_mk_cmp(hi_b, CC[#be], use_sub, true, 1, true, ri));
+                    (ns2, _) = jtbl_put_nd(
+                        ns1,
+                        1,
+                        jtbl_mk_nd(JTBL_ND[#bitset], bm, 0, use_sub, false, ht, true, ri),
+                    );
+                    (ns2, use_sub, base, JTBL_MODE[#bitset_tree])
+                }
+            } else { jtbl_build_tree_fallback(sks, sts, def_b, cim) }
+        }
+    } else { jtbl_build_tree_fallback(sks, sts, def_b, cim) }
+}
+
+local walk_chain(irf: IrFunc, uses: [int], preds: [int], clm: [int], b: int, m0: EqArm) -> (
+    bool,
+    [int],
+    [int],
+    [int],
+    [int],
+    int,
+    int,
+) {
+    nb = irf.num_blocks;
+    wk = loop {
+        initial .cblks = [b];
+        initial .keys = [m0.key];
+        initial .tgts = [m0.tb];
+        initial .hoist: [int] = [];
+        initial .cur = m0.fb;
+        initial .cim = m0.im;
+        initial .sb = Map().set(b, 1);
+        initial .sk = Map().set(m0.key, 1);
+        initial .dup = false;
+        initial .go = true;
+        while go
+            && cur >= 0
+            && cur < nb
+            && gi(clm, cur, 0) == 0
+            && !sb.contains(cur)
+            && gi(preds, cur, 0) == 1;
+        tt = trampoline_target(irf, preds, cur);
+        if tt >= 0 && tt < nb && !sb.contains(tt) && gi(clm, tt, 0) == 0 && gi(preds, tt, 0) == 1 {
+            cblks*.push(cur);
+            sb*.set(cur, 1);
+            cur' = tt;
+        } else {
+            mi = match_eq_arm(irf, uses, cur, true);
+            if !mi.ok || mi.scrut != m0.scrut {
+                go' = false;
+            } else if sk.contains(mi.key) {
+                (dup', go') = (true, false);
+            } else {
+                cblks*.push(cur);
+                keys*.push(mi.key);
+                tgts*.push(mi.tb);
+                (cbs, cbl) = (gi(irf.block_start, cur, 0), gi(irf.block_len, cur, 0));
+                hoist' = loop k {
+                    initial .h = hoist;
+                    while k < cbl - 2;
+                    ix = cbs + k;
+                    if gi(uses, ix, 0) > (if ix == mi.ki then 1 else 0) {
+                        h*.push(ix);
+                    };
+                }.h;
+                sb*.set(cur, 1);
+                sk*.set(mi.key, 1);
+                cim' = if cim != 0 || mi.im != 0 then BI_RELOC[#ir_int_checked] else 0;
+                cur' = mi.fb;
+            };
+        };
+    };
+    (!wk.dup && wk.keys.len >= SJ_K[#min_bitset], wk.cblks, wk.keys, wk.tgts, wk.hoist, wk.cur, wk.cim)
+}
+
+local prune_lut_arms(preds: [int], clm: [int], rem: [int], head: int, def_b: int, sts: [int]) -> (
+    [int],
+    [int],
+) {
+    nb = preds.len;
+    refs = loop i {
+        initial .r = fill_ints(nb, 0);
+        while i < sts.len;
+        r' = inc_v(r, gi(sts, i, -1), nb);
+    }.r;
+    st = loop i {
+        initial .c = clm;
+        initial .rm = rem;
+        while i < sts.len;
+        tb = gi(sts, i, -1);
+        if tb > 0 && tb != head && tb != def_b && gi(c, tb, 0) == 0 && gi(preds, tb, 0) == gi(refs, tb, -1) {
+            (c', rm') = (si(c, tb, 1), si(rm, tb, 1));
+        };
+    };
+    (st.c, st.rm)
+}
+
+local detect_chains(irf: IrFunc, uses: [int], preds: [int]) -> ([JtblChain], [int], [int]) {
+    nb = irf.num_blocks;
+    res = loop b {
+        initial .chains: [JtblChain] = [];
+        initial .hmap = fill_ints(nb, -1);
+        initial .rem = fill_ints(nb, 0);
+        initial .clm = fill_ints(nb, 0);
+        while b < nb;
+        if gi(clm, b, 0) == 0 {
+            m0 = match_eq_arm(irf, uses, b, false);
+            if m0.ok {
+                (ok, cblks, keys, tgts, hoist, def_b, cim) = walk_chain(irf, uses, preds, clm, b, m0);
+                if ok {
+                    (sks, sts) = sort_cases(keys, tgts);
+                    (nodes, dsub, dlo, mode) = plan_chain(irf, sks, sts, def_b, cim);
+                    if mode != JTBL_MODE[#none] && nodes.len > 0 {
+                        hmap' = si(hmap, b, chains.len);
+                        chains*.push(
+                            JtblChain(
+                                head: b,
+                                scrut: m0.scrut,
+                                drop: m0.drop,
+                                ncases: sks.len,
+                                cmp_imm: cim,
+                                dsub:,
+                                dlo:,
+                                mode:,
+                                hoist:,
+                                nodes:,
+                            ),
+                        );
+                        mk = loop k {
+                            initial .c = clm;
+                            initial .r = rem;
+                            while k < cblks.len;
+                            cb = gi(cblks, k, 0);
+                            (c', r') = (si(c, cb, 1), if k > 0 then si(r, cb, 1) else r);
+                        };
+                        (clm', rem') = if mode == JTBL_MODE[#lut] {
+                            prune_lut_arms(preds, mk.c, mk.r, b, def_b, sts)
+                        } else { (mk.c, mk.r) };
+                    };
+                };
+            };
+        };
+    };
+    (res.chains, res.hmap, res.rem)
+}
+
+local tally_chains(chains: [JtblChain]) -> SwitchJumptblStats {
+    t = loop i {
+        initial .bs = 0;
+        initial .lt = 0;
+        initial .tr = 0;
+        initial .cd = 0;
+        while i < chains.len;
+        m = chains[i].mode;
+        is_bs = m == JTBL_MODE[#bitset] || m == JTBL_MODE[#bitset_tree];
+        is_tr = m == JTBL_MODE[#dense_tree] || m == JTBL_MODE[#sparse_tree] || m == JTBL_MODE[#bitset_tree];
+        (bs', lt', tr', cd') = (
+            bs + (if is_bs then 1 else 0),
+            lt + (if m == JTBL_MODE[#lut] then 1 else 0),
+            tr + (if is_tr then 1 else 0),
+            cd + chains[i].ncases,
+        );
+    };
+    mk_st(chains.len, t.bs, t.lt, t.tr, t.cd, 0)
+}
+
+/// Rewrites eligible linear integer/enum/byte switch chains in [irf] using 64-bit bitsets, O(1) bit-packed
+/// register LUTs, and balanced binary-search trees.
+optimize_switch_jumptbl_fn(irf: IrFunc) -> (IrFunc, SwitchJumptblStats) {
+    if irf.cryptosafe { (irf, mk_st(0, 0, 0, 0, 0, 1)) } else if irf.ops.len == 0 || irf.num_blocks <= 0 {
+        (irf, switch_jumptbl_stats_zero())
+    } else {
+        (chains, hmap, rem) = detect_chains(irf, x64_count_val_uses(irf), compute_pred_counts(irf));
+        if chains.len == 0 { (irf, switch_jumptbl_stats_zero()) } else {
+            opt = jtbl_rebuild_ir(irf, chains, hmap, rem);
+            if ir_validate(opt) is [int] { (opt, tally_chains(chains)) } else {
+                (irf, switch_jumptbl_stats_zero())
+            }
+        }
+    }
+}
+
+/// Runs [optimize_switch_jumptbl_fn] across every `IrFunc` in [irs], aggregating [SwitchJumptblStats].
+optimize_switch_jumptbl_workspace(irs: [IrFunc]) -> ([IrFunc], SwitchJumptblStats) {
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = switch_jumptbl_stats_zero();
+        while i < irs.len;
+        (opt_fn, st) = optimize_switch_jumptbl_fn(irs[i]);
+        out*.push(opt_fn);
+        tot' = mk_st(
+            tot.chains_rewritten + st.chains_rewritten,
+            tot.bitsets_emitted + st.bitsets_emitted,
+            tot.luts_emitted + st.luts_emitted,
+            tot.trees_emitted + st.trees_emitted,
+            tot.cases_dispatched + st.cases_dispatched,
+            tot.fns_skipped_cryptosafe + st.fns_skipped_cryptosafe,
+        );
+    };
+    (res.out, res.tot)
+}

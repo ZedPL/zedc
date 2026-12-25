@@ -1,0 +1,500 @@
+//! Pure immutable map/array lookup CSE, load-forwarding, disjoint-index RAW COW-clone elimination, and
+//! unique-RC (`rc == 1`) map/array update fusion pass (`PortCaps = []`).
+//!
+//! Skips `@cryptosafe` functions verbatim, strictly treats `IR_INT_RC_GUARD` and `s1_int_drop` as
+//! non-read-only, never hoists `s1_rc_drop` above array loads/stores, and fails closed via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_validate};
+import lower_bigint.{IR_INT_RC_GUARD};
+import span.types.{span_int_to_dec};
+import stage1_driver.ir_opt_map_direct_idx_helpers.{
+    GetDiamond,
+    MapDirectIdxStats,
+    SetDiamond,
+    map_direct_idx_stats_zero,
+    mdi_build_blk_mut,
+    mdi_build_rc_marks,
+    mdi_canon_key,
+    mdi_check_disjoint_plan,
+    mdi_find_set_diamond,
+    mdi_inst_mutates,
+    mdi_match_get_diamond,
+    mdi_nop_ops,
+    mdi_path_clean,
+    mdi_postdom_ok,
+    mdi_stats_add,
+};
+import stage1_driver.ir_opt_rc_coalesce.{rc_count_uses, rc_ext_name};
+
+local gop(f: IrFunc, i: int) -> int = gi(f.ops, i, -1);
+
+local rw_v(ok: bool, v: int, a: int, ov: int) -> int = if ok && v == a then ov else v;
+
+local apply_vmap(f: IrFunc, vmap: [int]) -> IrFunc {
+    n = f.ops.len;
+    a0n = for i in 0..<n { if ir_uses_a0(gop(f, i)) then gi(vmap, gi(f.a0, i, 0), 0) else gi(f.a0, i, 0) };
+    a1n = for i in 0..<n { if ir_uses_a1(gop(f, i)) then gi(vmap, gi(f.a1, i, 0), 0) else gi(f.a1, i, 0) };
+    a2n = for i in 0..<n { if ir_uses_a2(gop(f, i)) then gi(vmap, gi(f.a2, i, 0), 0) else gi(f.a2, i, 0) };
+    can = for k in 0..<f.call_args.len { gi(vmap, gi(f.call_args, k, 0), gi(f.call_args, k, 0)) };
+    psn = for k in 0..<f.phi_srcs.len { gi(vmap, gi(f.phi_srcs, k, 0), gi(f.phi_srcs, k, 0)) };
+    f with { a0 = a0n, a1 = a1n, a2 = a2n, call_args = can, phi_srcs = psn }
+}
+
+local rewrite_post_arr(
+    f: IrFunc,
+    dom: DomTree,
+    vblk: [int],
+    sd: SetDiamond,
+    r_b: int,
+    r_i: int,
+    d_i: int,
+) -> IrFunc {
+    (a, ov, ob, n) = (sd.arr, sd.out_v, sd.out_b, f.ops.len);
+    in_p = for i in 0..<n {
+        ib = gi(vblk, i, -1);
+        if i != r_i
+            && ib >= 0
+            && ir_dom_dominates(dom, ob, ib)
+            && (ib != ob || i > ov)
+            && (ib != r_b || i < r_i) then 1 else 0
+    };
+    a0n = for i in 0..<n { rw_v(gi(in_p, i, 0) != 0 && ir_uses_a0(gop(f, i)), gi(f.a0, i, 0), a, ov) };
+    a1n = for i in 0..<n { rw_v(gi(in_p, i, 0) != 0 && ir_uses_a1(gop(f, i)), gi(f.a1, i, 0), a, ov) };
+    a2n = for i in 0..<n { rw_v(gi(in_p, i, 0) != 0 && ir_uses_a2(gop(f, i)), gi(f.a2, i, 0), a, ov) };
+    can = loop i {
+        initial .ca = f.call_args;
+        while i < n;
+        if gi(in_p, i, 0) != 0 && ir_uses_call_args(gop(f, i)) {
+            (ast, aln) = (gi(f.a1, i, 0), gi(f.a2, i, 0));
+            ca' = loop k {
+                initial .c = ca;
+                while k < aln;
+                c' = if gi(c, ast + k, -1) == a then si(c, ast + k, ov) else c;
+            }.c;
+        };
+    }.ca;
+    clr = si(si(fill_ints(n, 0), d_i, 1), r_i, 1);
+    mdi_nop_ops(f with { a0 = a0n, a1 = a1n, a2 = a2n, call_args = can }, clr)
+}
+
+local find_disjoint_raw_step(f: IrFunc, dom: DomTree, vblk: [int], ex: [Utf8String], fc: int) -> (
+    IrFunc,
+    bool,
+) {
+    res = loop d_i {
+        initial .out = f;
+        initial .hit = false;
+        while d_i < f.ops.len && !hit;
+        if gop(f, d_i) == IR[#call]
+            && gi(f.a2, d_i, 0) >= 1
+            && rc_ext_name(ex, fc, gi(f.a0, d_i, -1)) == "s1_rc_dup" {
+            (a, d_b) = (gi(f.call_args, gi(f.a1, d_i, 0), -1), gi(vblk, d_i, -1));
+            if a >= 0 && d_b >= 0 {
+                cand = loop r_i {
+                    initial .rf = f;
+                    initial .ok = false;
+                    while r_i < f.ops.len && !ok;
+                    if r_i != d_i
+                        && gop(f, r_i) == IR[#call]
+                        && gi(f.a2, r_i, 0) >= 1
+                        && rc_ext_name(ex, fc, gi(f.a0, r_i, -1)) == "s1_rc_drop"
+                        && gi(f.call_args, gi(f.a1, r_i, 0), -1) == a {
+                        r_b = gi(vblk, r_i, -1);
+                        if r_b >= 0
+                            && ir_dom_dominates(dom, d_b, r_b)
+                            && (r_b != d_b || r_i > d_i)
+                            && mdi_postdom_ok(f, d_b, r_b) {
+                            match mdi_find_set_diamond(f, dom, vblk, ex, fc, a, d_b, r_b) {
+                                #none -> {},
+                                sd -> if mdi_check_disjoint_plan(
+                                    f,
+                                    dom,
+                                    vblk,
+                                    ex,
+                                    fc,
+                                    sd,
+                                    d_b,
+                                    d_i,
+                                    r_b,
+                                    r_i,
+                                ) {
+                                    rw = rewrite_post_arr(f, dom, vblk, sd, r_b, r_i, d_i);
+                                    if ir_validate(rw) is [int] {
+                                        (rf', ok') = (rw, true);
+                                    };
+                                },
+                            };
+                        };
+                    };
+                };
+                if cand.ok {
+                    (out', hit') = (cand.rf, true);
+                };
+            };
+        };
+    };
+    (res.out, res.hit)
+}
+
+local run_disjoint_raw_opt(f0: IrFunc, ex: [Utf8String], fc: int) -> (IrFunc, int, int) {
+    r = loop rd {
+        initial .f = f0;
+        initial .cnt = 0;
+        initial .go = true;
+        while rd < 8 && go;
+        (nf, ok) = match ir_build_dom_tree(f) {
+            #invalidIr -> (f, false),
+            dom -> match ir_build_block_map(f) {
+                #invalidIr -> (f, false),
+                vblk -> find_disjoint_raw_step(f, dom, vblk, ex, fc),
+            },
+        };
+        (f', cnt', go') = if ok then (nf, cnt + 1, true) else (f, cnt, false);
+    };
+    (r.f, r.cnt, r.cnt)
+}
+
+local struct MapSetDef { m0: int, k_key: Utf8String, kk_key: Utf8String, val: int, vrc: int, def_b: int }
+
+local struct CseCtx {
+    f: IrFunc,
+    dom: DomTree,
+    vblk: [int],
+    bw: [int],
+    rc_m: [int],
+    uses: [int],
+    ex: [Utf8String],
+    fc: int,
+}
+
+local struct CseSt {
+    f: IrFunc,
+    vm: [int],
+    clr: [int],
+    seen: Map(Utf8String, [int]),
+    mdef: Map(int, MapSetDef),
+    cse: int,
+    fwd: int,
+    fus: int,
+}
+
+local lookup_dom_clean(cx: CseCtx, cs: [int], cur_b: int, cur_i: int) -> int = loop k {
+    initial .hit = -1;
+    while k < cs.len && hit < 0;
+    c = gi(cs, k, -1);
+    cb = gi(cx.vblk, c, -1);
+    ok = c >= 0
+        && cb >= 0
+        && (cb == cur_b && c < cur_i || cb != cur_b && ir_dom_dominates(cx.dom, cb, cur_b))
+        && mdi_path_clean(cx.f, cb, cur_b, cx.bw);
+    hit' = if ok then c else hit;
+}.hit;
+
+local call_cse_key(cx: CseCtx, i: int) -> Utf8String {
+    (f, op) = (cx.f, gop(cx.f, i));
+    if !ir_is_call(op) || gi(f.imm, i, 0) == IR_INT_RC_GUARD { "" } else {
+        (nm, ast, aln) = (rc_ext_name(cx.ex, cx.fc, gi(f.a0, i, -1)), gi(f.a1, i, 0), gi(f.a2, i, 0));
+        c0 = span_int_to_dec(gi(f.call_args, ast, -1));
+        if op == IR[#call] && nm == "s1_map_len" && aln == 1 { "ml:" ++ c0 } else if op == IR[#call]
+            && nm == "s1_arr_len"
+            && aln == 1 { "al:" ++ c0 } else if op == IR[#call] && nm == "s1_map_contains" && aln == 3 {
+            "mc:"
+                ++ c0
+                ++ ":"
+                ++ mdi_canon_key(f, gi(f.call_args, ast + 1, -1))
+                ++ ":"
+                ++ mdi_canon_key(f, gi(f.call_args, ast + 2, -1))
+        } else if op == IR[#call] && nm == "s1_arr_get_unchecked" && aln == 2 && gi(cx.rc_m, i, 1) == 0 {
+            "agu:" ++ c0 ++ ":" ++ mdi_canon_key(f, gi(f.call_args, ast + 1, -1))
+        } else if op == IR[#call_word]
+            && (nm == "s1_map_get" && aln == 4 || nm == "s1_map_index_get" && aln == 5)
+            && i + 1 < f.ops.len
+            && gop(f, i + 1) == IR[#word_hi]
+            && gi(cx.rc_m, i, 1) == 0
+            && gi(cx.rc_m, i + 1, 1) == 0 {
+            k = mdi_canon_key(f, gi(f.call_args, ast + 1, -1));
+            kk = mdi_canon_key(f, gi(f.call_args, ast + 2, -1));
+            t = mdi_canon_key(f, gi(f.call_args, ast + aln - 1, -1));
+            d = if aln == 5 then mdi_canon_key(f, gi(f.call_args, ast + 3, -1)) else "";
+            nm ++ ":" ++ c0 ++ ":" ++ k ++ ":" ++ kk ++ ":" ++ d ++ ":" ++ t
+        } else { "" }
+    }
+}
+
+local mdef_ok(cx: CseCtx, pd: MapSetDef, b: int, k: Utf8String, kk: Utf8String) -> bool = pd.k_key == k
+    && pd.kk_key == kk
+    && (pd.def_b == b || ir_dom_dominates(cx.dom, pd.def_b, b))
+    && mdi_path_clean(cx.f, pd.def_b, b, cx.bw);
+
+local set_const_inst(st: CseSt, i: int, imm_v: int) -> CseSt = st with {
+    f = st.f with {
+        ops = si(st.f.ops, i, IR[#const_i64]),
+        a0 = si(st.f.a0, i, 0),
+        a1 = si(st.f.a1, i, 0),
+        a2 = si(st.f.a2, i, 0),
+        imm = si(st.f.imm, i, imm_v),
+    },
+};
+
+local handle_map_set(cx: CseCtx, st: CseSt, b: int, i: int, ast: int, aln: int) -> (CseSt, bool) {
+    f = cx.f;
+    (m0, k_v, v_v) = (gi(f.call_args, ast, -1), gi(f.call_args, ast + 1, -1), gi(f.call_args, ast + 2, -1));
+    (kk, kk_k) = (mdi_canon_key(f, k_v), mdi_canon_key(f, gi(f.call_args, ast + 3, -1)));
+    a4 = gi(f.call_args, ast + 4, -1);
+    vrc = if aln == 5 && gop(f, a4) == IR[#const_i64] then gi(f.imm, a4, 1) else if aln == 4 then 0 else 1;
+    fused = match st.mdef.get(m0) {
+        #notFound -> (st, false),
+        pd -> if pd.def_b == b
+            && gi(cx.uses, m0, 2) == 1
+            && pd.k_key == kk
+            && pd.kk_key == kk_k
+            && pd.vrc == 0
+            && vrc == 0
+            && gi(cx.rc_m, pd.val, 1) == 0
+            && gi(cx.rc_m, k_v, 1) == 0 {
+            md = MapSetDef(m0: pd.m0, k_key: kk, kk_key: kk_k, val: v_v, vrc:, def_b: b);
+            (
+                st with {
+                    f = st.f with { call_args = si(st.f.call_args, ast, pd.m0) },
+                    clr = si(st.clr, m0, 1),
+                    mdef = st.mdef.set(i, md),
+                    fus = st.fus + 1,
+                },
+                true,
+            )
+        } else { (st, false) },
+    };
+    if fused[1] { fused } else {
+        md = MapSetDef(m0:, k_key: kk, kk_key: kk_k, val: v_v, vrc:, def_b: b);
+        (st with { mdef = st.mdef.set(i, md) }, false)
+    }
+}
+
+local map_args(f: IrFunc, ast: int) -> (int, Utf8String, Utf8String) = (
+    gi(f.call_args, ast, -1),
+    mdi_canon_key(f, gi(f.call_args, ast + 1, -1)),
+    mdi_canon_key(f, gi(f.call_args, ast + 2, -1)),
+);
+
+local try_map_fwd_or_fuse(cx: CseCtx, st: CseSt, b: int, i: int) -> (CseSt, bool) {
+    (f, op) = (cx.f, gop(cx.f, i));
+    nm = if ir_is_call(op) && gi(f.imm, i, 0) != IR_INT_RC_GUARD then rc_ext_name(
+        cx.ex,
+        cx.fc,
+        gi(f.a0, i, -1),
+    ) else "";
+    (ast, aln) = (gi(f.a1, i, 0), gi(f.a2, i, 0));
+    if op == IR[#call] && (nm == "s1_map_set" && aln == 4 || nm == "s1_map_set_rc" && aln == 5) {
+        handle_map_set(cx, st, b, i, ast, aln)
+    } else if op == IR[#call] && nm == "s1_map_contains" && aln == 3 {
+        (m, k, kk) = map_args(f, ast);
+        match st.mdef.get(m) {
+            #notFound -> (st, false),
+            pd -> if mdef_ok(cx, pd, b, k, kk) {
+                (set_const_inst(st, i, 1) with { fwd = st.fwd + 1 }, true)
+            } else { (st, false) },
+        }
+    } else if op == IR[#call_word]
+        && (nm == "s1_map_get" && aln == 4 || nm == "s1_map_index_get" && aln == 5)
+        && i + 1 < f.ops.len
+        && gop(f, i + 1) == IR[#word_hi]
+        && gi(cx.rc_m, i, 1) == 0
+        && gi(cx.rc_m, i + 1, 1) == 0 {
+        (m, k, kk) = map_args(f, ast);
+        match st.mdef.get(m) {
+            #notFound -> (st, false),
+            pd -> if pd.vrc == 0
+                && mdef_ok(cx, pd, b, k, kk)
+                && gi(cx.rc_m, pd.val, 1) == 0
+                && gi(f.types, pd.val, -1) == gi(f.types, i + 1, -2) {
+                s2 = set_const_inst(st, i, 0) with {
+                    vm = si(st.vm, i + 1, pd.val),
+                    clr = si(st.clr, i + 1, 1),
+                    fwd = st.fwd + 1,
+                };
+                (s2, true)
+            } else { (st, false) },
+        }
+    } else { (st, false) }
+}
+
+local step_cse_block(cx: CseCtx, st0: CseSt, b: int) -> CseSt {
+    (f0, bst, bln) = (cx.f, gi(cx.f.block_start, b, 0), gi(cx.f.block_len, b, 0));
+    loop k {
+        initial .s = st0;
+        initial .mem: Map(int, int) = Map();
+        while k < bln;
+        i = bst + k;
+        op = gop(f0, i);
+        if op == IR[#store_i64] && gi(f0.imm, i, -1) == 0 {
+            (ad, vv) = (gi(f0.a0, i, -1), gi(f0.a1, i, -1));
+            mem' = if ad >= 0 && vv >= 0 && gi(cx.rc_m, vv, 1) == 0 then Map().set(ad, vv) else Map();
+        } else if op == IR[#load_i64] && gi(f0.imm, i, -1) == 0 && gi(cx.rc_m, i, 1) == 0 {
+            ad = gi(f0.a0, i, -1);
+            match mem.get(ad) {
+                #notFound -> {
+                    mem' = if ad >= 0 then mem.set(ad, i) else mem;
+                },
+                prev -> if gi(f0.types, prev, -1) == gi(f0.types, i, -2) {
+                    s' = s with {
+                        vm = si(s.vm, i, gi(s.vm, prev, prev)),
+                        clr = si(s.clr, i, 1),
+                        fwd = s.fwd + 1,
+                    };
+                },
+            };
+        } else {
+            if mdi_inst_mutates(f0, cx.ex, cx.fc, i) {
+                mem' = Map();
+            };
+            (s1, did) = try_map_fwd_or_fuse(cx, s, b, i);
+            if did {
+                s' = s1;
+            } else {
+                key = call_cse_key(cx, i);
+                if key != "" {
+                    prevs = match s1.seen.get(key) { #notFound -> [], xs -> xs };
+                    hit = lookup_dom_clean(cx, prevs, b, i);
+                    if hit >= 0 {
+                        (vm1, clr1) = (si(s1.vm, i, gi(s1.vm, hit, hit)), si(s1.clr, i, 1));
+                        (vm2, clr2) = if op == IR[#call_word] {
+                            (si(vm1, i + 1, gi(s1.vm, hit + 1, hit + 1)), si(clr1, i + 1, 1))
+                        } else { (vm1, clr1) };
+                        s' = s1 with { vm = vm2, clr = clr2, cse = s1.cse + 1 };
+                    } else {
+                        s' = s1 with { seen = s1.seen.set(key, prevs.push(i)) };
+                    };
+                } else {
+                    s' = s1;
+                };
+            };
+        };
+    }.s
+}
+
+local run_map_arr_cse_fwd(f0: IrFunc, ex: [Utf8String], fc: int) -> (IrFunc, int, int, int) {
+    match ir_build_dom_tree(f0) {
+        #invalidIr -> (f0, 0, 0, 0),
+        dom -> match ir_build_block_map(f0) {
+            #invalidIr -> (f0, 0, 0, 0),
+            vblk -> {
+                n = f0.ops.len;
+                cx = CseCtx(
+                    f: f0,
+                    dom:,
+                    vblk:,
+                    bw: mdi_build_blk_mut(f0, ex, fc),
+                    rc_m: mdi_build_rc_marks(f0, ex, fc),
+                    uses: rc_count_uses(f0),
+                    ex:,
+                    fc:,
+                );
+                init_st = CseSt(
+                    f: f0,
+                    vm: for i in 0..<n { i },
+                    clr: fill_ints(n, 0),
+                    seen: Map(),
+                    mdef: Map(),
+                    cse: 0,
+                    fwd: 0,
+                    fus: 0,
+                );
+                fin = loop b {
+                    initial .st = init_st;
+                    while b < f0.num_blocks;
+                    st' = step_cse_block(cx, st, b);
+                }.st;
+                if fin.cse == 0 && fin.fwd == 0 && fin.fus == 0 { (f0, 0, 0, 0) } else {
+                    cand = mdi_nop_ops(apply_vmap(fin.f, fin.vm), fin.clr);
+                    if ir_validate(cand) is [int] then (cand, fin.cse, fin.fwd, fin.fus) else (f0, 0, 0, 0)
+                }
+            },
+        },
+    }
+}
+
+local run_flat_get_diamond_cse(f0: IrFunc, ex: [Utf8String], fc: int) -> (IrFunc, int) {
+    match ir_build_dom_tree(f0) {
+        #invalidIr -> (f0, 0),
+        dom -> {
+            (rc_m, bw) = (mdi_build_rc_marks(f0, ex, fc), mdi_build_blk_mut(f0, ex, fc));
+            gds = loop b {
+                initial .gs: [GetDiamond] = [];
+                while b < f0.num_blocks;
+                gs' = match mdi_match_get_diamond(f0, ex, fc, b) { #none -> gs, gd -> gs.push(gd) };
+            }.gs;
+            if gds.len < 2 { (f0, 0) } else {
+                res = loop j {
+                    initial .vm = for i in 0..<f0.ops.len { i };
+                    initial .cnt = 0;
+                    while j < gds.len;
+                    d2 = gds[j];
+                    if gi(rc_m, d2.out_v, 1) == 0 {
+                        (k2, f2) = (mdi_canon_key(f0, d2.idx_v), mdi_canon_key(f0, d2.dflt_v));
+                        hit = loop i {
+                            initial .h = -1;
+                            while i < j && h < 0;
+                            d1 = gds[i];
+                            ok = d1.arr == d2.arr
+                                && d1.out_v != d2.out_v
+                                && gi(f0.types, d1.out_v, -1) == gi(f0.types, d2.out_v, -2)
+                                && mdi_canon_key(f0, d1.idx_v) == k2
+                                && mdi_canon_key(f0, d1.dflt_v) == f2
+                                && ir_dom_dominates(dom, d1.mg_b, d2.nz_b)
+                                && (d1.mg_b != d2.nz_b || d1.out_v < gi(f0.block_start, d2.nz_b, 0))
+                                && mdi_path_clean(f0, d1.mg_b, d2.nz_b, bw);
+                            h' = if ok then gi(vm, d1.out_v, d1.out_v) else h;
+                        }.h;
+                        if hit >= 0 {
+                            (vm', cnt') = (si(vm, d2.out_v, hit), cnt + 1);
+                        };
+                    };
+                };
+                if res.cnt == 0 { (f0, 0) } else {
+                    cand = apply_vmap(f0, res.vm);
+                    if ir_validate(cand) is [int] then (cand, res.cnt) else (f0, 0)
+                }
+            }
+        },
+    }
+}
+
+/// Runs pure immutable map/array lookup CSE, load-forwarding, disjoint-index RAW COW-clone elimination, and
+/// unique-RC map/array update fusion on a single [IrFunc]. Skips `@cryptosafe` functions verbatim.
+optimize_map_direct_idx_fn(f: IrFunc, fn_cnt: int, ext_names: [Utf8String]) -> (IrFunc, MapDirectIdxStats) {
+    if f.cryptosafe || f.ops.len == 0 {
+        (f, map_direct_idx_stats_zero() with { fns_skipped_cryptosafe = if f.cryptosafe then 1 else 0 })
+    } else {
+        (f1, raw_fwd, cow_el) = run_disjoint_raw_opt(f, ext_names, fn_cnt);
+        (f2, cse1, fwd1, fus1) = run_map_arr_cse_fwd(f1, ext_names, fn_cnt);
+        (f3, cse2) = run_flat_get_diamond_cse(f2, ext_names, fn_cnt);
+        st = MapDirectIdxStats(
+            map_arr_cse_elided: cse1 + cse2,
+            load_fwd_elided: raw_fwd + fwd1,
+            rc_cow_eliminated: cow_el,
+            uniq_updates_fused: fus1,
+            fns_skipped_cryptosafe: 0,
+        );
+        (f3, st)
+    }
+}
+
+/// Runs `optimize_map_direct_idx_fn` across every function in [irs], accumulating [MapDirectIdxStats].
+optimize_map_direct_idx_workspace(irs: [IrFunc], fn_cnt: int, ext_names: [Utf8String]) -> (
+    [IrFunc],
+    MapDirectIdxStats,
+) {
+    r = loop i {
+        initial .out: [IrFunc] = [];
+        initial .st = map_direct_idx_stats_zero();
+        while i < irs.len;
+        (f2, s2) = optimize_map_direct_idx_fn(irs[i], fn_cnt, ext_names);
+        (out', st') = (out.push(f2), mdi_stats_add(st, s2));
+    };
+    (r.out, r.st)
+}

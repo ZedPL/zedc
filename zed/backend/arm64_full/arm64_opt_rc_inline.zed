@@ -1,0 +1,367 @@
+//! Inline `LDR`/`ADD`/`SUBS`/`CBZ` Perceus RC fast-path lowering and static `UNIQ=1` RC/COW elision for
+//! `zed/backend/arm64_full/` (`PortCaps = []`).
+//!
+//! Lowers non-`@cryptosafe` Perceus operations directly into compact AArch64 instruction sequences:
+//! - `RC_INC` fast path: optional `CBZ ptr, L_done`; `LDR`/`LDUR x16, [ptr, #off]`; `ADD x16, x16, #1`;
+//!   optional immortal `CBZ x16, L_done`; `STR`/`STUR x16, [ptr, #off]` (`0` calls, `0` caller-save spills).
+//! - `RC_DEC` fast path: optional `CBZ ptr, L_done`; `LDR`/`LDUR x16, [ptr, #off]`; `SUBS x16, x16, #1`;
+//!   `CBZ x16, L_slow` (or `B.LS L_slow` + `B.MI L_done` for `S1_RC_IMMORTAL` + `ZED_RT_STRICT=1` parity);
+//!   `STR`/`STUR x16, [ptr, #off]`; `B L_done`; `L_slow: [MOV x0, ptr]; BL zed_rt_rc_dec`.
+//! - Static `UNIQ=1` drop elision: `0` `LDR`/`SUBS`/`CBZ`/`STR`, direct `BL zed_rt_drop_unique`.
+//! - Static `UNIQ=1` CoW elision: `0` instructions (`0` `LDR`, `0` `SUBS`, `0` `CBZ`, `0` `BL cow_clone`).
+//! - Derived interior-pointer UAF guard: never hoists a drop above any derived interior load.
+//! - `@cryptosafe` gate: skips all inline fast-path branching and elision verbatim.
+
+PortCaps = [];
+
+import arm64_opt_rc_inline_helpers.{
+    Arm64RcInlineErr,
+    RC_INL_ACT,
+    RC_INL_LIM,
+    RC_INL_SYM,
+    arm64_can_hoist_drop,
+    arm64_rc_born_uniq,
+    arm64_rc_first_escape,
+    arm64_rc_has_derived_load_after,
+    arm64_rc_nonnull_at,
+    rc_push_bl_reloc,
+    rc_emit_hdr_ld,
+    rc_emit_hdr_st,
+    rc_emit_mov,
+    rc_ok_hdr_off,
+    rc_ok_ptr_reg,
+    rc_push_w,
+};
+import consts.{A64_ENC, A64_OP, A64_REG};
+import ir.{IrFunc, RT_SYM};
+import ir_consts.{IR_OP, IR_RC};
+import isa_tiers.{A64_COND_CODE, fill_i, gi, set_i};
+import lower_step.{RelocBuf};
+
+// --- 1. Output & IR Plan Structures ---
+
+/// Emitted AArch64 words, `CALL26` relocations, and inline RC / `UNIQ=1` elision telemetry.
+struct Arm64RcInlineOut {
+    words: [int],
+    relocs: RelocBuf,
+    rc_inc_inlined: int,
+    rc_dec_inlined: int,
+    uniq_drop_elided: int,
+    uniq_cow_elided: int,
+    pair_rc_elided: int,
+    nonnull_checks_elided: int,
+    slow_calls_emitted: int,
+    skipped_cs: bool,
+}
+
+/// Per-function IR analysis plan for inline RC fast paths, static `UNIQ=1` elision, and UAF hazard counts.
+struct Arm64RcSitePlan {
+    actions: [int],
+    nonnull_flags: [int],
+    uniq_flags: [int],
+    uaf_hazards: int,
+    rc_inc_inlined: int,
+    rc_dec_inlined: int,
+    uniq_drops: int,
+    pair_elisions: int,
+    skipped_cs: bool,
+}
+
+/// Branch skip word counts for inline `RC_INC` / `RC_DEC` / CoW codegen.
+local SKIP_W = {
+    #inc_base -> 3,
+    #inc_immortal_skip -> 2,
+    #dec_cbz_to_slow -> 3,
+    #dec_bls_to_slow -> 4,
+    #dec_bmi_base -> 3,
+    #dec_base_std -> 6,
+    #dec_base_imm -> 7,
+    #dec_b_base -> 1,
+    #cow_slow_x0 -> 1,
+    #cow_slow_other -> 3,
+    #call_x0 -> 1,
+    #call_other -> 2,
+};
+
+// --- 2. Constructors ---
+
+/// Creates an empty [Arm64RcInlineOut] with zero emitted words, relocations, and counters.
+arm64_rc_inline_empty() -> Arm64RcInlineOut = Arm64RcInlineOut(
+    words: [],
+    relocs: RelocBuf(off: [], knd: [], sym: [], add: [], poff: [], pbl: []),
+    rc_inc_inlined: 0,
+    rc_dec_inlined: 0,
+    uniq_drop_elided: 0,
+    uniq_cow_elided: 0,
+    pair_rc_elided: 0,
+    nonnull_checks_elided: 0,
+    slow_calls_emitted: 0,
+    skipped_cs: false,
+);
+
+/// Creates a conservative no-op [Arm64RcSitePlan] of length [n] (used for `@cryptosafe` verbatim skip).
+local empty_site_plan(n: int, skipped_cs: bool) -> Arm64RcSitePlan = Arm64RcSitePlan(
+    actions: fill_i(n, RC_INL_ACT[#keep_call]),
+    nonnull_flags: fill_i(n, 0),
+    uniq_flags: fill_i(n, 0),
+    uaf_hazards: 0,
+    rc_inc_inlined: 0,
+    rc_dec_inlined: 0,
+    uniq_drops: 0,
+    pair_elisions: 0,
+    skipped_cs:,
+);
+
+// --- 3. Inline `LDR`/`ADD`/`SUBS`/`CBZ` Perceus RC & `UNIQ=1` CoW Emitters ---
+
+/// Emits a conservative runtime `BL` helper call (`[MOV x0, ptr_reg]; BL sym`).
+local emit_conservative_rc_call(
+    o: Arm64RcInlineOut,
+    ptr_reg: int,
+    sym: int,
+    mark_cs: bool,
+    add_uniq: int,
+) -> Arm64RcInlineOut {
+    w0 = if ptr_reg == A64_REG[#x0] { o.words } else {
+        rc_push_w(o.words, A64_OP[#orr_reg], A64_REG[#x0], A64_REG[#zr], ptr_reg, 0, 0)
+    };
+    bl_off = w0.len * A64_ENC[#insn_bytes];
+    w1 = rc_push_w(w0, A64_OP[#bl], 0, 0, 0, 0, 0);
+    rb1 = rc_push_bl_reloc(o.relocs, bl_off, sym);
+    Arm64RcInlineOut(
+        words: w1,
+        relocs: rb1,
+        rc_inc_inlined: o.rc_inc_inlined,
+        rc_dec_inlined: o.rc_dec_inlined,
+        uniq_drop_elided: o.uniq_drop_elided + add_uniq,
+        uniq_cow_elided: o.uniq_cow_elided,
+        pair_rc_elided: o.pair_rc_elided,
+        nonnull_checks_elided: o.nonnull_checks_elided,
+        slow_calls_emitted: o.slow_calls_emitted + 1,
+        skipped_cs: o.skipped_cs || mark_cs,
+    )
+}
+
+/// Lowers `RC_INC(ptr_reg)` to an inline `LDR`/`ADD`/`CBZ`/`STR` fast path on AArch64.
+///
+/// Skips inline branching verbatim when [in_crypto] is `true`, emitting a conservative `BL zed_rt_rc_inc`.
+emit_arm64_rc_inc_fast(
+    o: Arm64RcInlineOut,
+    ptr_reg: int,
+    rc_off: int,
+    nonnull: bool,
+    immortal_safe: bool,
+    in_crypto: bool,
+) -> Arm64RcInlineOut | Arm64RcInlineErr {
+    if !rc_ok_ptr_reg(ptr_reg) { #invalidReg } else if !rc_ok_hdr_off(rc_off) {
+        #invalidOffset
+    } else if in_crypto { emit_conservative_rc_call(o, ptr_reg, RT_SYM[#rc_inc], true, 0) } else {
+        ib = A64_ENC[#insn_bytes];
+        skip_null = (SKIP_W[#inc_base] + (if immortal_safe then 1 else 0) + 1) * ib;
+        w0 = if nonnull { o.words } else { rc_push_w(o.words, A64_OP[#cbz], ptr_reg, 0, 0, skip_null, 0) };
+        w1 = rc_emit_hdr_ld(w0, A64_REG[#x16], ptr_reg, rc_off);
+        w2 = rc_push_w(w1, A64_OP[#add_imm], A64_REG[#x16], A64_REG[#x16], 0, RC_INL_LIM[#rc_step], 0);
+        w3 = if immortal_safe {
+            rc_push_w(w2, A64_OP[#cbz], A64_REG[#x16], 0, 0, SKIP_W[#inc_immortal_skip] * ib, 0)
+        } else { w2 };
+        w4 = rc_emit_hdr_st(w3, A64_REG[#x16], ptr_reg, rc_off);
+        o with {
+            words = w4,
+            rc_inc_inlined = o.rc_inc_inlined + 1,
+            nonnull_checks_elided = o.nonnull_checks_elided + (if nonnull then 1 else 0),
+        }
+    }
+}
+
+/// Emits the inline `LDR`/`SUBS`/`CBZ` (or strict-immortal `B.LS`/`B.MI`) fast path for `RC_DEC`.
+local emit_rc_dec_dynamic_fast(
+    o: Arm64RcInlineOut,
+    ptr_reg: int,
+    rc_off: int,
+    nonnull: bool,
+    immortal_safe: bool,
+) -> Arm64RcInlineOut {
+    ib = A64_ENC[#insn_bytes];
+    slow_w = if ptr_reg == A64_REG[#x0] then SKIP_W[#call_x0] else SKIP_W[#call_other];
+    null_skip = ((if immortal_safe then SKIP_W[#dec_base_imm] else SKIP_W[#dec_base_std]) + slow_w) * ib;
+    w0 = if nonnull { o.words } else { rc_push_w(o.words, A64_OP[#cbz], ptr_reg, 0, 0, null_skip, 0) };
+    w1 = rc_emit_hdr_ld(w0, A64_REG[#x16], ptr_reg, rc_off);
+    w2 = rc_push_w(w1, A64_OP[#subs_imm], A64_REG[#x16], A64_REG[#x16], 0, RC_INL_LIM[#rc_step], 0);
+    w3 = if immortal_safe {
+        wa = rc_push_w(w2, A64_OP[#b_cond], 0, 0, 0, SKIP_W[#dec_bls_to_slow] * ib, A64_COND_CODE[#ls]);
+        rc_push_w(wa, A64_OP[#b_cond], 0, 0, 0, (SKIP_W[#dec_bmi_base] + slow_w) * ib, A64_COND_CODE[#mi])
+    } else { rc_push_w(w2, A64_OP[#cbz], A64_REG[#x16], 0, 0, SKIP_W[#dec_cbz_to_slow] * ib, 0) };
+    w4 = rc_emit_hdr_st(w3, A64_REG[#x16], ptr_reg, rc_off);
+    w5 = rc_push_w(w4, A64_OP[#b], 0, 0, 0, (SKIP_W[#dec_b_base] + slow_w) * ib, 0);
+    w6 = rc_emit_mov(w5, A64_REG[#x0], ptr_reg);
+    rb1 = rc_push_bl_reloc(o.relocs, w6.len * ib, RT_SYM[#rc_dec]);
+    w7 = rc_push_w(w6, A64_OP[#bl], 0, 0, 0, 0, 0);
+    o with {
+        words = w7,
+        relocs = rb1,
+        rc_dec_inlined = o.rc_dec_inlined + 1,
+        nonnull_checks_elided = o.nonnull_checks_elided + (if nonnull then 1 else 0),
+        slow_calls_emitted = o.slow_calls_emitted + 1,
+    }
+}
+
+/// Lowers `RC_DEC(ptr_reg)` using static `UNIQ=1` elision (`BL zed_rt_drop_unique`) or an inline
+/// `LDR`/`SUBS`/`CBZ` fast path with cold `BL zed_rt_rc_dec`.
+///
+/// Skips all optimization verbatim when [in_crypto] is `true`.
+emit_arm64_rc_dec_fast(
+    o: Arm64RcInlineOut,
+    ptr_reg: int,
+    rc_off: int,
+    nonnull: bool,
+    immortal_safe: bool,
+    is_uniq: bool,
+    in_crypto: bool,
+) -> Arm64RcInlineOut | Arm64RcInlineErr {
+    if !rc_ok_ptr_reg(ptr_reg) { #invalidReg } else if !rc_ok_hdr_off(rc_off) {
+        #invalidOffset
+    } else if in_crypto { emit_conservative_rc_call(o, ptr_reg, RT_SYM[#rc_dec], true, 0) } else if is_uniq {
+        emit_conservative_rc_call(o, ptr_reg, RC_INL_SYM[#drop_unique], false, 1)
+    } else { emit_rc_dec_dynamic_fast(o, ptr_reg, rc_off, nonnull, immortal_safe) }
+}
+
+/// Emits the dynamic CoW uniqueness check (`LDR`/`SUBS #1`/`CBZ L_done` + `BL zed_rt_cow_clone`).
+local emit_cow_dynamic_fast(
+    o: Arm64RcInlineOut,
+    ptr_reg: int,
+    rc_off: int,
+    in_crypto: bool,
+) -> Arm64RcInlineOut {
+    ib = A64_ENC[#insn_bytes];
+    slow_w = if ptr_reg == A64_REG[#x0] then SKIP_W[#cow_slow_x0] else SKIP_W[#cow_slow_other];
+    w1 = rc_emit_hdr_ld(o.words, A64_REG[#x16], ptr_reg, rc_off);
+    w2 = rc_push_w(w1, A64_OP[#subs_imm], A64_REG[#x16], A64_REG[#x16], 0, RC_INL_LIM[#rc_step], 0);
+    w3 = rc_push_w(w2, A64_OP[#cbz], A64_REG[#x16], 0, 0, (1 + slow_w) * ib, 0);
+    w4 = rc_emit_mov(w3, A64_REG[#x0], ptr_reg);
+    rb1 = rc_push_bl_reloc(o.relocs, w4.len * ib, RC_INL_SYM[#cow_clone]);
+    w5 = rc_push_w(w4, A64_OP[#bl], 0, 0, 0, 0, 0);
+    w6 = rc_emit_mov(w5, ptr_reg, A64_REG[#x0]);
+    o with {
+        words = w6,
+        relocs = rb1,
+        slow_calls_emitted = o.slow_calls_emitted + 1,
+        skipped_cs = o.skipped_cs || in_crypto,
+    }
+}
+
+/// Lowers a CoW uniqueness check: elides to `0` instructions when `!in_crypto && is_uniq`, otherwise emits
+/// `LDR`/`SUBS #1`/`CBZ L_done` + `BL zed_rt_cow_clone`.
+emit_arm64_cow_elide_or_fast(
+    o: Arm64RcInlineOut,
+    ptr_reg: int,
+    rc_off: int,
+    is_uniq: bool,
+    in_crypto: bool,
+) -> Arm64RcInlineOut | Arm64RcInlineErr {
+    if !rc_ok_ptr_reg(ptr_reg) { #invalidReg } else if !rc_ok_hdr_off(rc_off) {
+        #invalidOffset
+    } else if !in_crypto && is_uniq { o with { uniq_cow_elided = o.uniq_cow_elided + 1 } } else {
+        emit_cow_dynamic_fast(o, ptr_reg, rc_off, in_crypto)
+    }
+}
+
+// --- 4. IR-Level Planner & Drop-Hoist Safety Verifier ---
+
+/// Searches forward in the same basic block for a matching redundant `IR_RC[#dec]` for `IR_RC[#inc]` at
+/// [inc_idx] with no intervening call, store, terminator, or RC op on [ptr_v].
+local find_elidable_pair_dec(fn: IrFunc, inc_idx: int, ptr_v: int) -> int {
+    n = fn.ops.len;
+    b_inc = gi(fn.blk, inc_idx, -1);
+    loop d {
+        initial .hit = RC_INL_LIM[#none];
+        initial .stop = false;
+        while inc_idx + 1 + d < n && !stop;
+        k = inc_idx + 1 + d;
+        op = gi(fn.ops, k, -1);
+        im = gi(fn.imm, k, -1);
+        if gi(fn.blk, k, -2) != b_inc {
+            stop' = true;
+        } else if op == IR_OP[#rc_op] && im == IR_RC[#dec] && gi(fn.a0, k, -1) == ptr_v {
+            hit' = k;
+            stop' = true;
+        } else if op == IR_OP[#store_off]
+            || op == IR_OP[#call_direct]
+            || op == IR_OP[#call_indirect]
+            || op == IR_OP[#tail_call_direct]
+            || op == IR_OP[#tail_call_indirect]
+            || op == IR_OP[#rc_op]
+            || op >= IR_OP[#jmp] {
+            stop' = true;
+        };
+    }.hit
+}
+
+/// Plans inline RC fast paths, paired `rc_inc`+`rc_dec` elision, and static `UNIQ=1` drop specialization over
+/// [fn], failing closed on derived interior-load UAF hazards and skipping `@cryptosafe` verbatim.
+arm64_plan_rc_inline(fn: IrFunc, param_uniq: [int], param_nonnull: [int]) -> Arm64RcSitePlan {
+    n = fn.ops.len;
+    if fn.cryptosafe { empty_site_plan(n, true) } else {
+        esc = arm64_rc_first_escape(fn);
+        loop i {
+            initial .pl = empty_site_plan(n, false);
+            while i < n;
+            op = gi(fn.ops, i, -1);
+            im = gi(fn.imm, i, -1);
+            if op == IR_OP[#rc_op] && gi(pl.actions, i, RC_INL_ACT[#keep_call]) == RC_INL_ACT[#keep_call] {
+                pv = gi(fn.a0, i, -1);
+                nn = arm64_rc_nonnull_at(fn, pv, i, param_nonnull);
+                nn_b = if nn then 1 else 0;
+                if im == IR_RC[#inc] {
+                    dec_k = find_elidable_pair_dec(fn, i, pv);
+                    if dec_k >= 0 {
+                        a1 = set_i(
+                            set_i(pl.actions, i, RC_INL_ACT[#elide_pair]),
+                            dec_k,
+                            RC_INL_ACT[#elide_pair],
+                        );
+                        pl' = pl with {
+                            actions = a1,
+                            nonnull_flags = set_i(pl.nonnull_flags, i, nn_b),
+                            pair_elisions = pl.pair_elisions + 1,
+                        };
+                    } else {
+                        pl' = pl with {
+                            actions = set_i(pl.actions, i, RC_INL_ACT[#inline_inc]),
+                            nonnull_flags = set_i(pl.nonnull_flags, i, nn_b),
+                            rc_inc_inlined = pl.rc_inc_inlined + 1,
+                        };
+                    };
+                } else if im == IR_RC[#dec] {
+                    haz = arm64_rc_has_derived_load_after(fn, pv, i);
+                    uniq = !haz && arm64_rc_born_uniq(fn, pv, param_uniq) && i < gi(esc, pv, 0);
+                    act = if uniq then RC_INL_ACT[#elide_uniq_drop] else RC_INL_ACT[#inline_dec];
+                    pl' = pl with {
+                        actions = set_i(pl.actions, i, act),
+                        nonnull_flags = set_i(pl.nonnull_flags, i, nn_b),
+                        uniq_flags = set_i(pl.uniq_flags, i, if uniq then 1 else 0),
+                        uaf_hazards = pl.uaf_hazards + (if haz then 1 else 0),
+                        uniq_drops = pl.uniq_drops + (if uniq then 1 else 0),
+                        rc_dec_inlined = pl.rc_dec_inlined + (if uniq then 0 else 1),
+                    };
+                };
+            };
+        }.pl
+    }
+}
+
+/// Fail-closed verifier for hoisting `IR_RC[#dec]` at [drop_idx] to [target_idx]: rejects `@cryptosafe` with
+/// `#cryptosafeForbidden` and any crossing over a derived interior load with `#uafDropBeforeDerivedLoad`.
+arm64_verify_drop_hoist(fn: IrFunc, drop_idx: int, target_idx: int) -> bool | Arm64RcInlineErr {
+    n = fn.ops.len;
+    if fn.cryptosafe { #cryptosafeForbidden } else if drop_idx < 0
+        || drop_idx >= n
+        || target_idx < 0
+        || target_idx > drop_idx
+        || gi(fn.ops, drop_idx, -1) != IR_OP[#rc_op]
+        || gi(fn.imm, drop_idx, -1) != IR_RC[#dec]
+        || gi(fn.blk, target_idx, -1) != gi(fn.blk, drop_idx, -2) { false } else if arm64_can_hoist_drop(
+        fn,
+        drop_idx,
+        target_idx,
+    ) { true } else { #uafDropBeforeDerivedLoad }
+}

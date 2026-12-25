@@ -1,0 +1,293 @@
+//! Analysis and AArch64 encoding helpers for `arm64_opt_rc_inline.zed` (`PortCaps = []`).
+//!
+//! Provides `$O(N)` static `UNIQ=1` escape tracking, non-null dominance checks, transitive derived
+//! interior-pointer tracking (preventing UAF drop hoisting above derived interior loads), and
+//! `LDR`/`LDUR`/`STR`/`STUR`/`BL` emission helpers for `zed/backend/arm64_full/`.
+
+PortCaps = [];
+
+import consts.{A64_ENC, A64_OP, A64_REG};
+import encode.{encode_inst, mk_inst};
+import ir.{IrFunc};
+import ir_consts.{IR_OP, IR_RC, VTY};
+import isa_tiers.{fill_i, gi, set_i};
+import lower_step.{RelocBuf, reloc_call26};
+
+// --- 1. Shared Action, Limit, and Error Constants ---
+
+/// Per-site RC inline/elision planner action discriminants (`0..=5`, bijective).
+RC_INL_ACT = {
+    #keep_call <-> 0,
+    #inline_inc <-> 1,
+    #inline_dec <-> 2,
+    #elide_uniq_drop <-> 3,
+    #elide_pair <-> 4,
+    #elide_cow <-> 5,
+};
+
+/// Architectural bounds and header-offset constants for AArch64 inline RC fast paths.
+RC_INL_LIM = {
+    #rc_step -> 1,
+    #hdr_off_zero -> 0,
+    #hdr_off_s1 -> -16,
+    #max_uoff -> 32760,
+    #ldur_min -> -256,
+    #ldur_max -> 255,
+    #align8 -> 8,
+    #max_gpr -> 28,
+    #none -> -1,
+    #max_der_iters -> 4,
+};
+
+/// Canonical AArch64 UMP Perceus runtime symbol IDs (`drop_unique=1020`, `cow_clone=1022`).
+RC_INL_SYM = { #drop_unique <-> 1020, #cow_clone <-> 1022 };
+
+/// Fail-closed error reasons for inline RC emission and drop-hoist verification.
+type Arm64RcInlineErr = #invalidReg | #invalidOffset | #cryptosafeForbidden | #uafDropBeforeDerivedLoad;
+
+// --- 2. Operand Validation & Low-Level AArch64 Emission Helpers ---
+
+/// Returns `true` iff [r] is a valid non-scratch GPR (`x0..=x28`, excluding `x16`/`x17`).
+rc_ok_ptr_reg(r: int) -> bool = r >= 0
+    && r <= RC_INL_LIM[#max_gpr]
+    && r != A64_REG[#x16]
+    && r != A64_REG[#x17];
+
+/// Returns `true` iff [off] is encodable via `LDR`/`STR` unsigned offset or `LDUR`/`STUR` signed 9-bit.
+rc_ok_hdr_off(off: int) -> bool = off >= 0 && off <= RC_INL_LIM[#max_uoff] && off mod RC_INL_LIM[#align8] == 0
+    || off >= RC_INL_LIM[#ldur_min] && off <= RC_INL_LIM[#ldur_max];
+
+/// Encodes and appends one AArch64 instruction word to [ws].
+rc_push_w(ws: [int], op: int, rd: int, rn: int, rm: int, imm: int, cond: int) -> [int] {
+    ws.push(encode_inst(mk_inst(op, rd, rn, rm, 0, imm, cond, 0)))
+}
+
+/// Emits `LDR`/`LDUR rt, [rn, #off]` choosing unsigned scaled offset when aligned and non-negative.
+rc_emit_hdr_ld(ws: [int], rt: int, rn: int, off: int) -> [int] {
+    op = if off >= 0 && off mod RC_INL_LIM[#align8] == 0 then A64_OP[#ldr_uoff] else A64_OP[#ldur];
+    rc_push_w(ws, op, rt, rn, 0, off, 0)
+}
+
+/// Emits `STR`/`STUR rt, [rn, #off]` choosing unsigned scaled offset when aligned and non-negative.
+rc_emit_hdr_st(ws: [int], rt: int, rn: int, off: int) -> [int] {
+    op = if off >= 0 && off mod RC_INL_LIM[#align8] == 0 then A64_OP[#str_uoff] else A64_OP[#stur];
+    rc_push_w(ws, op, rt, rn, 0, off, 0)
+}
+
+/// Emits `MOV rd, rm` (`ORR rd, xzr, rm`) unless `rd == rm`.
+rc_emit_mov(ws: [int], rd: int, rm: int) -> [int] = if rd == rm { ws } else {
+    rc_push_w(ws, A64_OP[#orr_reg], rd, A64_REG[#zr], rm, 0, 0)
+};
+
+/// Appends a `CALL26` relocation record at byte offset [off] targeting logical runtime symbol [sym].
+rc_push_bl_reloc(rb: RelocBuf, off: int, sym: int) -> RelocBuf = rb with {
+    off = rb.off.push(off),
+    knd = rb.knd.push(reloc_call26()),
+    sym = rb.sym.push(sym),
+    add = rb.add.push(0),
+    poff = rb.poff.push(off),
+    pbl = rb.pbl.push(1),
+};
+
+// --- 3. Derived Interior-Pointer & Drop-Hoist UAF Safety Analysis ---
+
+/// Returns `true` iff instruction [i] derives an interior or borrowed pointer from a vreg marked in [dm].
+local inst_derives_from(fn: IrFunc, dm: [int], i: int) -> bool {
+    op = gi(fn.ops, i, -1);
+    u0 = gi(fn.a0, i, -1);
+    u1 = gi(fn.a1, i, -1);
+    u2 = gi(fn.a2, i, -1);
+    if op == IR_OP[#add] || op == IR_OP[#sub] { gi(dm, u0, 0) != 0 || gi(dm, u1, 0) != 0 } else if op
+        == IR_OP[#select] { gi(dm, u1, 0) != 0 || gi(dm, u2, 0) != 0 } else if op == IR_OP[#load_off]
+        || op == IR_OP[#load_idx] { gi(fn.vty, i, -1) == VTY[#ptr] && gi(dm, u0, 0) != 0 } else { false }
+}
+
+/// Propagates derived-pointer marks across instructions and phi edges once.
+local derived_step_once(fn: IrFunc, dm: [int]) -> ([int], bool) {
+    n = fn.ops.len;
+    s1 = loop i {
+        initial .m = dm;
+        initial .chg = false;
+        while i < n;
+        if gi(m, i, 0) == 0 && inst_derives_from(fn, m, i) {
+            m' = set_i(m, i, 1);
+            chg' = true;
+        };
+    };
+    s2 = loop k {
+        initial .m = s1.m;
+        initial .chg = s1.chg;
+        while k < fn.edge_dsts.len;
+        dst = gi(fn.edge_dsts, k, -1);
+        src = gi(fn.edge_srcs, k, -1);
+        if dst >= 0 && dst < n && gi(m, dst, 0) == 0 && gi(m, src, 0) != 0 {
+            m' = set_i(m, dst, 1);
+            chg' = true;
+        };
+    };
+    (s2.m, s2.chg)
+}
+
+/// Computes the transitive set of vregs derived from pointer [root_v] (including interior arithmetic,
+/// `select`, borrowed pointer loads, and phi merges).
+arm64_rc_derived_mask(fn: IrFunc, root_v: int) -> [int] {
+    n = fn.ops.len;
+    if root_v < 0 || root_v >= n { fill_i(n, 0) } else {
+        m0 = set_i(fill_i(n, 0), root_v, 1);
+        loop it {
+            initial .m = m0;
+            initial .go = true;
+            while it < RC_INL_LIM[#max_der_iters] && go;
+            (m1, chg) = derived_step_once(fn, m);
+            m' = m1;
+            go' = chg;
+        }.m
+    }
+}
+
+/// Returns `true` iff instruction [i] performs a memory load/store or call reading any vreg in [dm].
+local inst_reads_derived_mem_or_call(fn: IrFunc, dm: [int], i: int) -> bool {
+    op = gi(fn.ops, i, -1);
+    u0 = gi(fn.a0, i, -1);
+    u1 = gi(fn.a1, i, -1);
+    u2 = gi(fn.a2, i, -1);
+    if op == IR_OP[#load_off] || op == IR_OP[#load_idx] { gi(dm, u0, 0) != 0 } else if op
+        == IR_OP[#store_off] { gi(dm, u0, 0) != 0 || gi(dm, u1, 0) != 0 } else if op == IR_OP[#call_direct]
+        || op == IR_OP[#call_indirect]
+        || op == IR_OP[#tail_call_direct]
+        || op == IR_OP[#tail_call_indirect] {
+        callee_hit = (op == IR_OP[#call_indirect] || op == IR_OP[#tail_call_indirect]) && gi(dm, u0, 0) != 0;
+        arg_hit = loop k {
+            initial .hit = false;
+            while k < u1 && !hit;
+            av = gi(fn.call_args, u2 + k, -1);
+            hit' = gi(dm, av, 0) != 0;
+        }.hit;
+        callee_hit || arg_hit
+    } else if op == IR_OP[#rc_op] {
+        im = gi(fn.imm, i, -1);
+        im != IR_RC[#alloc] && (gi(dm, u0, 0) != 0 || im == IR_RC[#closure_new] && gi(dm, u1, 0) != 0)
+    } else { false }
+}
+
+/// Returns `true` iff any memory load/store or call reading [ptr_v] or a derived interior pointer executes
+/// after [after_idx] in the same block, or anywhere in another block (fail-closed).
+arm64_rc_has_derived_load_after(fn: IrFunc, ptr_v: int, after_idx: int) -> bool {
+    n = fn.ops.len;
+    if ptr_v < 0 || ptr_v >= n || after_idx < 0 || after_idx >= n { true } else {
+        dm = arm64_rc_derived_mask(fn, ptr_v);
+        b_site = gi(fn.blk, after_idx, -1);
+        loop i {
+            initial .haz = false;
+            while i < n && !haz;
+            bi = gi(fn.blk, i, -2);
+            in_scope = bi == b_site && i > after_idx || bi != b_site;
+            if in_scope && inst_reads_derived_mem_or_call(fn, dm, i) {
+                haz' = true;
+            };
+        }.haz
+    }
+}
+
+/// Returns `true` iff hoisting `IR_RC[#dec]` at [drop_idx] upward to [target_idx] is proven UAF-safe (never
+/// crossing any load/store/call on the dropped pointer or any transitively derived interior pointer).
+arm64_can_hoist_drop(fn: IrFunc, drop_idx: int, target_idx: int) -> bool {
+    n = fn.ops.len;
+    if fn.cryptosafe
+        || drop_idx < 0
+        || drop_idx >= n
+        || target_idx < 0
+        || target_idx > drop_idx
+        || gi(fn.ops, drop_idx, -1) != IR_OP[#rc_op]
+        || gi(fn.imm, drop_idx, -1) != IR_RC[#dec]
+        || gi(fn.blk, target_idx, -1) != gi(fn.blk, drop_idx, -2) { false } else {
+        ptr_v = gi(fn.a0, drop_idx, -1);
+        dm = arm64_rc_derived_mask(fn, ptr_v);
+        loop k {
+            initial .ok = true;
+            while target_idx + k < drop_idx && ok;
+            idx = target_idx + k;
+            op = gi(fn.ops, idx, -1);
+            if op >= IR_OP[#jmp]
+                || inst_reads_derived_mem_or_call(fn, dm, idx)
+                || inst_derives_from(fn, dm, idx) {
+                ok' = false;
+            };
+        }.ok
+    }
+}
+
+// --- 4. Static `UNIQ=1` Escape & Non-Null Dominance Analysis ---
+
+/// Updates [esc] at index [v] to `min(esc[v], pos)` when `0 <= v < n`.
+local mark_esc(esc: [int], v: int, pos: int) -> [int] = if v >= 0 && v < esc.len && pos < gi(esc, v, pos) {
+    set_i(esc, v, pos)
+} else { esc };
+
+/// Computes the earliest instruction index where each vreg escapes or aliases (`fn.ops.len` if never, `0` if
+/// merged through any phi edge).
+arm64_rc_first_escape(fn: IrFunc) -> [int] {
+    n = fn.ops.len;
+    e0 = loop k {
+        initial .e = fill_i(n, n);
+        while k < fn.edge_srcs.len;
+        e' = mark_esc(e, gi(fn.edge_srcs, k, -1), 0);
+    }.e;
+    loop i {
+        initial .e = e0;
+        while i < n;
+        op = gi(fn.ops, i, -1);
+        u0 = gi(fn.a0, i, -1);
+        u1 = gi(fn.a1, i, -1);
+        u2 = gi(fn.a2, i, -1);
+        im = gi(fn.imm, i, -1);
+        if op == IR_OP[#store_off] {
+            e' = mark_esc(e, u1, i);
+        } else if op == IR_OP[#rc_op] && im == IR_RC[#inc] {
+            e' = mark_esc(e, u0, i);
+        } else if op == IR_OP[#rc_op] && im == IR_RC[#closure_new] {
+            e' = mark_esc(mark_esc(e, u0, i), u1, i);
+        } else if op == IR_OP[#call_direct]
+            || op == IR_OP[#call_indirect]
+            || op == IR_OP[#tail_call_direct]
+            || op == IR_OP[#tail_call_indirect] {
+            e' = loop k {
+                initial .ec = e;
+                while k < u1;
+                ec' = mark_esc(ec, gi(fn.call_args, u2 + k, -1), i);
+            }.ec;
+        };
+    }.e
+}
+
+/// Returns `true` iff [ptr_v] is statically born `UNIQ=1` (fresh alloc/closure or owned param).
+arm64_rc_born_uniq(fn: IrFunc, ptr_v: int, param_uniq: [int]) -> bool {
+    op = gi(fn.ops, ptr_v, -1);
+    im = gi(fn.imm, ptr_v, -1);
+    if op == IR_OP[#rc_op] { im == IR_RC[#alloc] || im == IR_RC[#closure_new] } else if op == IR_OP[#param] {
+        gi(param_uniq, im, 0) != 0
+    } else { false }
+}
+
+/// Returns `true` iff [ptr_v] is proven non-null at [site_idx] via alloc/closure, param hint, or dominating
+/// same-block dereference.
+arm64_rc_nonnull_at(fn: IrFunc, ptr_v: int, site_idx: int, param_nonnull: [int]) -> bool {
+    op_p = gi(fn.ops, ptr_v, -1);
+    im_p = gi(fn.imm, ptr_v, -1);
+    if op_p == IR_OP[#rc_op] && (im_p == IR_RC[#alloc] || im_p == IR_RC[#closure_new]) { true } else if op_p
+        == IR_OP[#param]
+        && gi(param_nonnull, im_p, 0) != 0 { true } else {
+        b_site = gi(fn.blk, site_idx, -1);
+        loop i {
+            initial .nn = false;
+            while i < site_idx && !nn;
+            if gi(fn.blk, i, -2) == b_site {
+                op = gi(fn.ops, i, -1);
+                if (op == IR_OP[#load_off] || op == IR_OP[#store_off] || op == IR_OP[#load_idx])
+                    && gi(fn.a0, i, -1) == ptr_v {
+                    nn' = true;
+                };
+            };
+        }.nn
+    }
+}

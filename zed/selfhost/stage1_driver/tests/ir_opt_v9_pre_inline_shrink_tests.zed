@@ -1,0 +1,367 @@
+//! Red-then-green unit, negative-control, and `@cryptosafe` tests for
+//! `stage1_driver.ir_opt_v9_pre_inline_shrink` (`PortCaps = []`).
+//!
+//! Verifies:
+//! 1. RED-then-GREEN `mont_mul`-style helper (>160 ops with standalone `IR_INT_RC_GUARD` `s1_int_drop` on
+//!    `safe_i62` limbs -> fails to inline in `ir_opt_inline` alone; drops below `MAX_CALLEE_OPS = 160` and
+//!    `MAX_TINY_OPS = 80` after `pre_inline_shrink_workspace` and inlines cleanly!).
+//! 2. `st_le32`-style counted-loop helper (`i < 4`, `bitAnd(shr(v, i * 8), 255)`) shrinking into tiny tier
+//!    (`<= 80` ops) and inlining.
+//! 3. `byte_matches`-style SESE multi-block RC cancellation + `safe_i62` strip + CFG block merge.
+//! 4. `add_state`-style dead RC + `safe_i62` + post-strip pure DCE shrink.
+//! 5. Negative controls: `@cryptosafe` verbatim preservation, unbounded BigInt `IR_INT_CHECKED` +
+//!    `s1_int_drop` retention, live unpaired `s1_rc_drop(arr)` retention, `max_cand_ops` cap skip, and
+//!    invalid-IR fail-closed handling.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import lower_bigint.{IR_INT_CHECKED, IR_INT_RC_GUARD, IR_RC_DROP_INLINE, IR_RC_DUP_INLINE, is_checked_int_op};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_block_param,
+    irb_close_block,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_finish,
+    irb_new,
+    irb_open_block,
+    irb_param,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+    irb_push_call_args,
+};
+import stage1_driver.ir_opt_inline.{optimize_workspace_irs};
+import stage1_driver.ir_opt_v9_pre_inline_shrink.{
+    PRE_INLINE_CALLEE_OPS,
+    PRE_INLINE_TINY_OPS,
+    PreInlineShrinkConfig,
+    optimize_workspace_pre_inline_and_inline,
+    pre_inline_shrink_config_default,
+    pre_inline_shrink_fn,
+    pre_inline_shrink_fn_with_cfg,
+};
+import stage1_driver.lower_frames.{ExtPool, ext_pool_intern, ext_pool_new};
+import stage1_driver.types.{FnSig, empty_fn_sig};
+
+local TK = { #u32 -> 4294967295, #u16 -> 65535, #u8 -> 255, #sh8 -> 8, #lim4 -> 4, #c1 -> 1 };
+
+local ir_valid_ok(f: IrFunc) -> bool = ir_validate(f) is [int];
+
+local count_op(f: IrFunc, target: int) -> int = loop i {
+    initial .cnt = 0;
+    while i < f.ops.len;
+    if gi(f.ops, i, -1) == target {
+        cnt' = cnt + 1;
+    };
+}.cnt;
+
+local count_checked(f: IrFunc) -> int = loop i {
+    initial .cnt = 0;
+    while i < f.ops.len;
+    if gi(f.imm, i, 0) == IR_INT_CHECKED && is_checked_int_op(gi(f.ops, i, -1)) {
+        cnt' = cnt + 1;
+    };
+}.cnt;
+
+local count_rc_guard_calls(f: IrFunc) -> int = loop i {
+    initial .cnt = 0;
+    while i < f.ops.len;
+    if gi(f.ops, i, -1) == IR[#call] && gi(f.imm, i, 0) == IR_INT_RC_GUARD {
+        cnt' = cnt + 1;
+    };
+}.cnt;
+
+local count_inline_rc_calls(f: IrFunc) -> int = loop i {
+    initial .cnt = 0;
+    while i < f.ops.len;
+    im = gi(f.imm, i, 0);
+    if gi(f.ops, i, -1) == IR[#call] && (im == IR_RC_DUP_INLINE || im == IR_RC_DROP_INLINE) {
+        cnt' = cnt + 1;
+    };
+}.cnt;
+
+local dummy_sigs(n: int) -> [FnSig] = loop i {
+    initial .out: [FnSig] = [];
+    while i < n;
+    out*.push(empty_fn_sig());
+}.out;
+
+local make_rc_pool(fn_cnt: int) -> (ExtPool, int, int, int, int) {
+    (e1, s_idup) = ext_pool_intern(ext_pool_new(), fn_cnt, "s1_int_dup");
+    (e2, s_idrp) = ext_pool_intern(e1, fn_cnt, "s1_int_drop");
+    (e3, s_rdup) = ext_pool_intern(e2, fn_cnt, "s1_rc_dup");
+    (e4, s_rdrp) = ext_pool_intern(e3, fn_cnt, "s1_rc_drop");
+    (e4, s_idup, s_idrp, s_rdup, s_rdrp)
+}
+
+local emit_rc1(b: IrBuilder, sym: int, v: int, flag: int) -> IrBuilder {
+    (b1, cs, cl) = irb_push_call_args(b, [v]);
+    (b2, _) = irb_emit(b1, IR[#call], TY[#i64], sym, cs, cl, flag, 0);
+    b2
+}
+
+/// Builds a `mont_mul`-style helper (>160 ops before shrink) with 16-bit masked limb arithmetic,
+/// `IR_INT_CHECKED` flags, and standalone `IR_INT_RC_GUARD` `s1_int_drop` calls on owned `safe_i62`
+/// intermediates (which `ir_opt_scalar` alone cannot eliminate without `safe_i62` range analysis).
+local build_mont_mul_helper(s_idrp: int, rounds: int, cs: bool) -> IrFunc {
+    (b0, pa) = irb_param(irb_new(cs), 0, 0);
+    (b1, pb) = irb_param(b0, 1, 0);
+    (b2, m16) = irb_const_i64(b1, TK[#u16]);
+    (b3, la) = irb_emit(b2, IR[#and], TY[#i64], pa, m16, 0, 0, 0);
+    (b4, lb) = irb_emit(b3, IR[#and], TY[#i64], pb, m16, 0, 0, 0);
+    lp = loop k {
+        initial .b = b4;
+        initial .acc = la;
+        while k < rounds;
+        (ba, prod) = irb_emit(b, IR[#mul], TY[#i64], acc, lb, 0, IR_INT_CHECKED, 0);
+        (bb, red) = irb_emit(ba, IR[#and], TY[#i64], prod, m16, 0, 0, 0);
+        (bc, sum) = irb_emit(bb, IR[#add], TY[#i64], red, la, 0, IR_INT_CHECKED, 0);
+        bd = emit_rc1(bc, s_idrp, prod, IR_INT_RC_GUARD);
+        be = emit_rc1(bd, s_idrp, red, IR_INT_RC_GUARD);
+        bf = emit_rc1(be, s_idrp, acc, IR_INT_RC_GUARD);
+        bg = emit_rc1(bf, s_idrp, la, IR_INT_RC_GUARD);
+        (b', acc') = (bg, sum);
+    };
+    (bf, _) = irb_emit(lp.b, IR[#ret], TY[#i64], lp.acc, 0, 0, 0, 0);
+    irb_finish(irb_close_block(bf))
+}
+
+local build_caller2(callee_sym: int) -> IrFunc {
+    (b0, px) = irb_param(irb_new(false), 0, 0);
+    (b1, py) = irb_param(b0, 1, 0);
+    (b2, cs, cl) = irb_push_call_args(b1, [px, py]);
+    (b3, rv) = irb_emit(b2, IR[#call], TY[#i64], callee_sym, cs, cl, 0, 0);
+    (b4, _) = irb_emit(b3, IR[#ret], TY[#i64], rv, 0, 0, 0, 0);
+    irb_finish(irb_close_block(b4))
+}
+
+/// Test 1 (RED-then-GREEN): `mont_mul`-style helper starts at >160 ops so `ir_opt_inline` alone leaves
+/// `IR_CALL` un-inlined (RED); running `pre_inline_shrink_workspace` before `ir_opt_inline` shrinks it below
+/// `MAX_CALLEE_OPS = 160` and inlines it cleanly (GREEN).
+test_red_then_green_mont_mul_unlock() -> bool {
+    (ex, _, s_idrp, _, _) = make_rc_pool(2);
+    helper = build_mont_mul_helper(s_idrp, 24, false);
+    caller = build_caller2(0);
+    sigs = dummy_sigs(2);
+    red_ws = optimize_workspace_irs(sigs, [helper, caller], ex);
+    red_ok = helper.ops.len > PRE_INLINE_CALLEE_OPS && count_op(red_ws[1], IR[#call]) == 1;
+    (green_ws, stats) = optimize_workspace_pre_inline_and_inline(sigs, [helper, caller], ex);
+    green_ok = ir_valid_ok(green_ws[0])
+        && ir_valid_ok(green_ws[1])
+        && stats.fns_unlocked_inline >= 1
+        && stats.fns_unlocked_tiny >= 1
+        && stats.checks_stripped > 0
+        && stats.rc_calls_removed > 0
+        && stats.ops_removed > 0
+        && green_ws[0].ops.len <= PRE_INLINE_TINY_OPS
+        && count_op(green_ws[1], IR[#call]) == 0;
+    red_ok && green_ok
+}
+
+/// Builds a `st_le32`-style counted loop `i = 0; while i < 4` with `safe_i62` byte shifts and dead RC.
+local build_st_le32_helper(s_idup: int, s_idrp: int, s_rdup: int, s_rdrp: int) -> IrFunc {
+    (b0, pv) = irb_param(irb_new(false), 0, 0);
+    (b1, pbuf) = irb_param(b0, 1, 0);
+    (b2, c0) = irb_const_i64(b1, 0);
+    (b3, c1) = irb_const_i64(b2, TK[#c1]);
+    (b4, c4) = irb_const_i64(b3, TK[#lim4]);
+    (b5, c8) = irb_const_i64(b4, TK[#sh8]);
+    (b6, c255) = irb_const_i64(b5, TK[#u8]);
+    (b7, j_ent) = irb_emit_jmp_placeholder(b6);
+    (b8, hdr_b) = irb_open_block(b7);
+    (b9, phi_i) = irb_block_param(b8);
+    (b10, phi_acc) = irb_block_param(b9);
+    (b11, cmp_i) = irb_emit(b10, IR[#cmp], TY[#i64], phi_i, c4, CC[#l], IR_INT_CHECKED, 0);
+    (b12, br_idx) = irb_emit_br_placeholder(b11, cmp_i, hdr_b + 1);
+    (b13, body_b) = irb_open_block(b12);
+    (b14, sh) = irb_emit(b13, IR[#mul], TY[#i64], phi_i, c8, 0, IR_INT_CHECKED, 0);
+    (b15, sv) = irb_emit(b14, IR[#shr], TY[#i64], pv, sh, 0, 0, 0);
+    (b16, byt) = irb_emit(b15, IR[#and], TY[#i64], sv, c255, 0, 0, 0);
+    (b17, nacc) = irb_emit(b16, IR[#add], TY[#i64], phi_acc, byt, 0, IR_INT_CHECKED, 0);
+    (b18, ni) = irb_emit(b17, IR[#add], TY[#i64], phi_i, c1, 0, IR_INT_CHECKED, 0);
+    b19 = loop k {
+        initial .b = b18;
+        while k < 16;
+        b1a = emit_rc1(b, s_idup, phi_i, IR_INT_RC_GUARD);
+        b1b = emit_rc1(b1a, s_idrp, byt, IR_INT_RC_GUARD);
+        b1c = emit_rc1(b1b, s_rdup, pbuf, IR_RC_DUP_INLINE);
+        b' = emit_rc1(b1c, s_rdrp, pbuf, IR_RC_DROP_INLINE);
+    }.b;
+    (b20, j_back) = irb_emit_jmp_placeholder(b19);
+    (b21, exit_b) = irb_open_block(b20);
+    (b22, _) = irb_emit(b21, IR[#ret], TY[#i64], phi_acc, 0, 0, 0, 0);
+    b23 = irb_close_block(b22);
+    b24 = irb_patch_jmp_phi(b23, j_ent, hdr_b, [phi_i, phi_acc], [c0, c0]);
+    b25 = irb_patch_jmp_phi(b24, j_back, hdr_b, [phi_i, phi_acc], [ni, nacc]);
+    b26 = irb_patch_br_else(b25 with { a1 = si(b25.a1, br_idx, body_b) }, br_idx, exit_b);
+    irb_finish(b26)
+}
+
+/// Test 2: `st_le32`-style counted loop starts >80 ops (above tiny tier), shrinks to <=80 ops, and inlines.
+test_st_le32_counted_loop_shrink_and_inline() -> bool {
+    (ex, s_idup, s_idrp, s_rdup, s_rdrp) = make_rc_pool(2);
+    helper = build_st_le32_helper(s_idup, s_idrp, s_rdup, s_rdrp);
+    caller = build_caller2(0);
+    (shrunk, st) = pre_inline_shrink_fn(helper, ex, 2);
+    (ws, ws_st) = optimize_workspace_pre_inline_and_inline(dummy_sigs(2), [helper, caller], ex);
+    helper.ops.len > PRE_INLINE_TINY_OPS
+        && ir_valid_ok(shrunk)
+        && shrunk.ops.len <= PRE_INLINE_TINY_OPS
+        && st.fns_unlocked_tiny == 1
+        && st.rc_calls_removed >= 64
+        && ws_st.fns_shrunk >= 1
+        && ir_valid_ok(ws[1])
+        && count_op(ws[1], IR[#call]) == 0
+}
+
+/// Test 3: `byte_matches`-style multi-block SESE RC dup/drop cancellation + `safe_i62` strip + CFG merge.
+test_byte_matches_sese_rc_and_cfg_shrink() -> bool {
+    (ex, s_idup, s_idrp, s_rdup, s_rdrp) = make_rc_pool(1);
+    (b0, pnfa) = irb_param(irb_new(false), 0, 0);
+    (b1, pc) = irb_param(b0, 1, 0);
+    (b2, c0) = irb_const_i64(b1, 0);
+    (b3, c1) = irb_const_i64(b2, TK[#c1]);
+    (b4, c255) = irb_const_i64(b3, TK[#u8]);
+    (b5, mc) = irb_emit(b4, IR[#and], TY[#i64], pc, c255, 0, 0, 0);
+    (b6, cmp0) = irb_emit(b5, IR[#cmp], TY[#i64], mc, c0, CC[#ne], IR_INT_CHECKED, 0);
+    b7 = emit_rc1(b6, s_rdup, pnfa, IR_RC_DUP_INLINE);
+    (b8, br_idx) = irb_emit_br_placeholder(b7, cmp0, 1);
+    (b9, t_b) = irb_open_block(b8);
+    (b10, tv) = irb_emit(b9, IR[#and], TY[#i64], mc, c1, 0, 0, 0);
+    b11 = emit_rc1(b10, s_idup, tv, IR_INT_RC_GUARD);
+    b12 = emit_rc1(b11, s_idrp, tv, IR_INT_RC_GUARD);
+    (b13, j_t) = irb_emit_jmp_placeholder(b12);
+    (b14, f_b) = irb_open_block(b13);
+    (b15, j_f) = irb_emit_jmp_placeholder(b14);
+    (b16, m_b) = irb_open_block(b15);
+    (b17, phi_r) = irb_block_param(b16);
+    b18 = emit_rc1(b17, s_rdrp, pnfa, IR_RC_DROP_INLINE);
+    (b19, j_triv) = irb_emit_jmp_placeholder(b18);
+    (b20, ret_b) = irb_open_block(b19);
+    (b21, _) = irb_emit(b20, IR[#ret], TY[#i64], phi_r, 0, 0, 0, 0);
+    b22 = irb_close_block(b21);
+    b23 = irb_patch_br_else(b22 with { a1 = si(b22.a1, br_idx, t_b) }, br_idx, f_b);
+    b24 = irb_patch_jmp_phi(b23, j_t, m_b, [phi_r], [tv]);
+    b25 = irb_patch_jmp_phi(b24, j_f, m_b, [phi_r], [c0]);
+    b26 = irb_patch_jmp_phi(b25, j_triv, ret_b, [], []);
+    f0 = irb_finish(b26);
+    (f1, st) = pre_inline_shrink_fn(f0, ex, 1);
+    ir_valid_ok(f1)
+        && f1.ops.len < f0.ops.len
+        && f1.num_blocks < f0.num_blocks
+        && count_rc_guard_calls(f1) == 0
+        && count_inline_rc_calls(f1) == 0
+        && st.rc_calls_removed >= 4
+        && st.blks_removed >= 1
+}
+
+/// Test 4: `add_state`-style dead pure ops exposed after `safe_i62` stripping + dead RC cleanup.
+test_add_state_post_strip_dce_shrink() -> bool {
+    (ex, s_idup, s_idrp, s_rdup, s_rdrp) = make_rc_pool(1);
+    (b0, px) = irb_param(irb_new(false), 0, 0);
+    (b1, pbuf) = irb_param(b0, 1, 0);
+    (b2, m8) = irb_const_i64(b1, TK[#u8]);
+    (b3, c1) = irb_const_i64(b2, TK[#c1]);
+    (b4, mx) = irb_emit(b3, IR[#and], TY[#i64], px, m8, 0, 0, 0);
+    (b5, dead_add) = irb_emit(b4, IR[#add], TY[#i64], mx, c1, 0, IR_INT_CHECKED, 0);
+    b6 = emit_rc1(b5, s_idup, dead_add, IR_INT_RC_GUARD);
+    b7 = emit_rc1(b6, s_idrp, dead_add, IR_INT_RC_GUARD);
+    b8 = emit_rc1(b7, s_rdup, pbuf, IR_RC_DUP_INLINE);
+    b9 = emit_rc1(b8, s_rdrp, pbuf, IR_RC_DROP_INLINE);
+    (b10, live_add) = irb_emit(b9, IR[#add], TY[#i64], mx, c1, 0, IR_INT_CHECKED, 0);
+    (b11, _) = irb_emit(b10, IR[#ret], TY[#i64], live_add, 0, 0, 0, 0);
+    f0 = irb_finish(irb_close_block(b11));
+    (f1, st) = pre_inline_shrink_fn(f0, ex, 1);
+    ir_valid_ok(f1)
+        && f1.ops.len < f0.ops.len
+        && count_checked(f1) == 0
+        && count_rc_guard_calls(f1) == 0
+        && count_inline_rc_calls(f1) == 0
+        && count_op(f1, IR[#add]) == 1
+        && st.checks_stripped == 2
+        && st.rc_calls_removed == 4
+}
+
+/// Test 5 (Negative Control): `@cryptosafe` functions are skipped 100% verbatim.
+test_negative_cryptosafe_preserved_verbatim() -> bool {
+    (ex, _, s_idrp, _, _) = make_rc_pool(1);
+    f0 = build_mont_mul_helper(s_idrp, 4, true);
+    (f1, st) = pre_inline_shrink_fn(f0, ex, 1);
+    f1.cryptosafe
+        && f1.ops == f0.ops
+        && f1.imm == f0.imm
+        && f1.num_blocks == f0.num_blocks
+        && st.fns_skipped_cryptosafe == 1
+        && st.fns_shrunk == 0
+        && st.ops_removed == 0
+        && st.checks_stripped == 0
+        && st.rc_calls_removed == 0
+}
+
+/// Test 6 (Negative Control): Unbounded BigInt `IR_INT_CHECKED` + `s1_int_drop`, and live unpaired
+/// `s1_rc_drop(arr)` are NEVER removed.
+test_negative_unbounded_bigint_and_live_arr_drop() -> bool {
+    (ex, _, s_idrp, _, s_rdrp) = make_rc_pool(1);
+    (b0, pa) = irb_param(irb_new(false), 0, 0);
+    (b1, pb) = irb_param(b0, 1, 0);
+    (b2, parr) = irb_param(b1, 2, 0);
+    (b3, sum) = irb_emit(b2, IR[#add], TY[#i64], pa, pb, 0, IR_INT_CHECKED, 0);
+    b4 = emit_rc1(b3, s_idrp, sum, IR_INT_RC_GUARD);
+    b5 = emit_rc1(b4, s_rdrp, parr, IR_RC_DROP_INLINE);
+    (b6, _) = irb_emit(b5, IR[#ret], TY[#i64], sum, 0, 0, 0, 0);
+    f0 = irb_finish(irb_close_block(b6));
+    (f1, st) = pre_inline_shrink_fn(f0, ex, 1);
+    ir_valid_ok(f1)
+        && count_checked(f1) == 1
+        && count_rc_guard_calls(f1) == 1
+        && count_inline_rc_calls(f1) == 1
+        && st.checks_stripped == 0
+        && st.rc_calls_removed == 0
+}
+
+/// Test 7 (Negative Control): Oversized caller skips cleanly under `max_cand_ops`, and invalid IR fails
+/// closed without mutating or crashing.
+test_negative_large_cap_and_invalid_ir_fail_closed() -> bool {
+    (ex, _, s_idrp, _, _) = make_rc_pool(1);
+    f0 = build_mont_mul_helper(s_idrp, 4, false);
+    small_cfg = pre_inline_shrink_config_default() with { max_cand_ops = 8 };
+    (f1, st1) = pre_inline_shrink_fn_with_cfg(f0, ex, 1, small_cfg);
+    bad_fn = IrFunc(
+        cryptosafe: false,
+        host_features: 0,
+        num_blocks: 1,
+        block_start: [0],
+        block_len: [2],
+        ops: [IR[#add], IR[#ret]],
+        types: fill_ints(2, TY[#i64]),
+        a0: [99, 0],
+        a1: [99, 0],
+        a2: [0, 0],
+        imm: [IR_INT_CHECKED, 0],
+        secret: [0, 0],
+        call_args: [],
+        phi_dsts: [],
+        phi_srcs: [],
+    );
+    (bad_out, st2) = pre_inline_shrink_fn(bad_fn, ex, 1);
+    f1.ops == f0.ops
+        && st1.fns_skipped_large == 1
+        && st1.fns_shrunk == 0
+        && bad_out.ops == bad_fn.ops
+        && st2.fns_shrunk == 0
+}
+
+/// Native test runner returning `0` when all 7 red-then-green & negative-control tests pass.
+main() -> int = (if test_red_then_green_mont_mul_unlock() then 0 else 1)
+    + (if test_st_le32_counted_loop_shrink_and_inline() then 0 else 2)
+    + (if test_byte_matches_sese_rc_and_cfg_shrink() then 0 else 4)
+    + (if test_add_state_post_strip_dce_shrink() then 0 else 8)
+    + (if test_negative_cryptosafe_preserved_verbatim() then 0 else 16)
+    + (if test_negative_unbounded_bigint_and_live_arr_drop() then 0 else 32)
+    + (if test_negative_large_cap_and_invalid_ir_fail_closed() then 0 else 64);

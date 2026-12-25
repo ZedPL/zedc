@@ -1,0 +1,478 @@
+//! Low-ZIR dispatch node types, balanced binary-search tree builders, and IR rebuild helpers for
+//! `x64_switch_jumptbl.zed` (`zed/backend/x64_full/`).
+//!
+//! Pure module (`PortCaps = []`). Emits validated Low-ZIR (`ir_validate`) with zero `.rodata` mutations,
+//! strict `i64` overflow guards (`span <= 62`), and exact SSA/phi/block remapping.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, fits_i32, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+
+/// Node kind tags for [JtblNode].
+JTBL_ND = { #cmp_br -> 0, #bitset -> 1, #lut_ret -> 2, #lut_jmp -> 3 };
+
+/// Dispatch plan mode tags for [JtblChain].
+JTBL_MODE = { #none -> 0, #bitset -> 1, #lut -> 2, #dense_tree -> 3, #sparse_tree -> 4, #bitset_tree -> 5 };
+
+/// Shared integer limits for bitset/LUT/dense switch planning.
+JTBL_K = { #dense_lim -> 1048576, #max_bit -> 62 };
+
+/// One dispatch basic-block node emitted by `x64_switch_jumptbl`.
+struct JtblNode { kind: int, key: int, aux: int, use_sub: bool, tn: bool, tt: int, fn_: bool, ft: int }
+
+/// Planned switch rewrite attached to head block [head] of an `IrFunc`.
+struct JtblChain {
+    head: int,
+    scrut: int,
+    drop: int,
+    ncases: int,
+    cmp_imm: int,
+    dsub: bool,
+    dlo: int,
+    mode: int,
+    hoist: [int],
+    nodes: [JtblNode],
+}
+
+local struct JtblAcc {
+    bs: [int],
+    bl: [int],
+    ops: [int],
+    tys: [int],
+    a0: [int],
+    a1: [int],
+    a2: [int],
+    imm: [int],
+    sec: [int],
+    ca: [int],
+    pd: [int],
+    ps: [int],
+}
+
+/// Constructs a generic [JtblNode].
+jtbl_mk_nd(
+    kind: int,
+    key: int,
+    aux: int,
+    use_sub: bool,
+    tn: bool,
+    tt: int,
+    fn_: bool,
+    ft: int,
+) -> JtblNode = JtblNode(kind:, key:, aux:, use_sub:, tn:, tt:, fn_:, ft:);
+
+/// Constructs a comparison-branch [JtblNode].
+jtbl_mk_cmp(key: int, cc: int, use_sub: bool, tn: bool, tt: int, fn_: bool, ft: int) -> JtblNode = jtbl_mk_nd(
+    JTBL_ND[#cmp_br],
+    key,
+    cc,
+    use_sub,
+    tn,
+    tt,
+    fn_,
+    ft,
+);
+
+/// Updates node index [i] inside [ns] and returns `(ns', i)`.
+jtbl_put_nd(ns: [JtblNode], i: int, nd: JtblNode) -> ([JtblNode], int) = (
+    ns.set(i, nd) else #outOfBounds -> @sentinel ns,
+    i,
+);
+
+/// Returns exact Low-ZIR instruction count emitted for [nd].
+jtbl_node_inst_count(nd: JtblNode) -> int = if nd.kind == JTBL_ND[#cmp_br] { 3 } else if nd.kind
+    == JTBL_ND[#bitset] { 7 } else if nd.aux <= 1 { 5 } else { 7 };
+
+/// Returns `true` iff every entry in `tgts[lo..hi)` equals `tgts[lo]`.
+jtbl_all_same_tgt(tgts: [int], lo: int, hi: int) -> bool {
+    t0 = gi(tgts, lo, -1);
+    loop k {
+        initial .g = true;
+        while lo + k < hi && g;
+        g' = gi(tgts, lo + k, -2) == t0;
+    }.g
+}
+
+/// Computes `2^b` for `0 <= b <= 62` without signed `i64` overflow.
+jtbl_pow2_u62(b: int) -> int = loop k {
+    initial .v = 1;
+    while k < b;
+    v' = v * 2;
+}.v;
+
+/// Builds a 62-bit membership bitmask for [keys] relative to [base].
+jtbl_build_bitmask(keys: [int], base: int) -> int = loop i {
+    initial .m = 0;
+    while i < keys.len;
+    m' = bitOr(m, jtbl_pow2_u62(gi(keys, i, base) - base));
+}.m;
+
+local width_shift(w: int) -> int = if w == 2 then 1 else if w == 4 then 2 else if w == 8 then 3 else if w
+    == 16 then 4 else 0;
+
+local pick_lut_width(max_v: int, span: int) -> int {
+    ws = [1, 2, 4, 8, 10, 12, 16];
+    loop i {
+        initial .res = 0;
+        while i < ws.len && res == 0;
+        w = gi(ws, i, 0);
+        if span * w <= JTBL_K[#max_bit] && max_v < jtbl_pow2_u62(w) {
+            res' = w;
+        };
+    }.res
+}
+
+local match_const_arm(irf: IrFunc, b: int) -> (int, int, int, int) {
+    (bs, bl) = (gi(irf.block_start, b, 0), gi(irf.block_len, b, 0));
+    if bl != 2 || bs < 0 || bs + 2 > irf.ops.len { (0, 0, -1, -1) } else if gi(irf.ops, bs, -1)
+        != IR[#const_i64]
+        || gi(irf.secret, bs, 0) != 0 { (0, 0, -1, -1) } else {
+        (v, top) = (gi(irf.imm, bs, 0), gi(irf.ops, bs + 1, -1));
+        if v < 0 || gi(irf.secret, bs + 1, 0) != 0 { (0, 0, -1, -1) } else if top == IR[#ret]
+            && gi(irf.a0, bs + 1, -1) == bs { (JTBL_ND[#lut_ret], v, -1, -1) } else if top == IR[#jmp]
+            && gi(irf.a2, bs + 1, 0) == 1 {
+            pi = gi(irf.a1, bs + 1, -1);
+            if pi >= 0 && pi < irf.phi_srcs.len && gi(irf.phi_srcs, pi, -1) == bs {
+                (JTBL_ND[#lut_jmp], v, gi(irf.a0, bs + 1, -1), gi(irf.phi_dsts, pi, -1))
+            } else { (0, 0, -1, -1) }
+        } else { (0, 0, -1, -1) }
+    }
+}
+
+/// Attempts O(1) branchless 64-bit bit-packed register LUT planning.
+jtbl_try_packed_lut(irf: IrFunc, sks: [int], sts: [int], def_b: int) -> (bool, [JtblNode], bool, int) {
+    (n, k0, kn, lim) = (sks.len, gi(sks, 0, 0), gi(sks, sks.len - 1, 0), JTBL_K[#dense_lim]);
+    span = if k0 >= 0 - lim && kn <= lim then kn - k0 + 1 else 0;
+    if n < 4 || span < 4 || span > JTBL_K[#max_bit] || !fits_i32(k0) { (false, [], false, 0) } else {
+        has_gaps = span > n;
+        (dk, dv, djb, dpd) = if has_gaps then match_const_arm(irf, def_b) else (0, 0, -1, -1);
+        if has_gaps && dk == 0 { (false, [], false, 0) } else {
+            sc = loop i {
+                initial .ok = true;
+                initial .ak = if has_gaps then dk else 0;
+                initial .jb = if has_gaps then djb else -1;
+                initial .pd = if has_gaps then dpd else -1;
+                initial .mv = if has_gaps then dv else 0;
+                initial .vals = fill_ints(span, if has_gaps then dv else 0);
+                while i < n && ok;
+                (k, v, j, p) = match_const_arm(irf, gi(sts, i, -1));
+                same = k != 0 && (ak == 0 || k == ak && j == jb && p == pd);
+                if !same {
+                    ok' = false;
+                } else {
+                    (ak', jb', pd') = (k, j, p);
+                    mv' = if v > mv then v else mv;
+                    vals' = si(vals, gi(sks, i, k0) - k0, v);
+                };
+            };
+            w = if sc.ok && sc.ak != 0 then pick_lut_width(sc.mv, span) else 0;
+            if w == 0 { (false, [], false, 0) } else {
+                lut = loop j {
+                    initial .acc = 0;
+                    while j < span;
+                    acc' = bitOr(acc, gi(sc.vals, j, 0) * jtbl_pow2_u62(j * w));
+                }.acc;
+                use_sub = k0 != 0;
+                n0 = jtbl_mk_cmp(span, CC[#b], use_sub, true, 1, false, def_b);
+                n1 = jtbl_mk_nd(sc.ak, lut, w, use_sub, false, sc.jb, false, sc.pd);
+                (true, [n0, n1], use_sub, k0)
+            }
+        }
+    }
+}
+
+/// Builds balanced dense inner binary-search nodes over `0..<n` using `CC[#l]`.
+jtbl_build_dense_inner(ns: [JtblNode], tgts: [int], lo: int, hi: int, use_sub: bool) -> ([JtblNode], int) {
+    (n, idx) = (hi - lo, ns.len);
+    n0 = ns.push(jtbl_mk_cmp(0, CC[#l], use_sub, false, gi(tgts, lo, 0), false, gi(tgts, lo, 0)));
+    if n == 2 {
+        jtbl_put_nd(
+            n0,
+            idx,
+            jtbl_mk_cmp(lo + 1, CC[#l], use_sub, false, gi(tgts, lo, 0), false, gi(tgts, lo + 1, 0)),
+        )
+    } else {
+        mid = lo + n div 2;
+        (n1, ln, li) = if mid - lo == 1 || jtbl_all_same_tgt(tgts, lo, mid) {
+            (n0, false, gi(tgts, lo, 0))
+        } else {
+            (na, lx) = jtbl_build_dense_inner(n0, tgts, lo, mid, use_sub);
+            (na, true, lx)
+        };
+        (n2, rn, ri) = if hi - mid == 1 || jtbl_all_same_tgt(tgts, mid, hi) {
+            (n1, false, gi(tgts, mid, 0))
+        } else {
+            (nb, rx) = jtbl_build_dense_inner(n1, tgts, mid, hi, use_sub);
+            (nb, true, rx)
+        };
+        jtbl_put_nd(n2, idx, jtbl_mk_cmp(mid, CC[#l], use_sub, ln, li, rn, ri))
+    }
+}
+
+/// Builds balanced sparse binary-search nodes over sorted `(keys, tgts)` in `[lo..hi)`.
+jtbl_build_sparse_tree(
+    ns: [JtblNode],
+    keys: [int],
+    tgts: [int],
+    def_b: int,
+    lo: int,
+    hi: int,
+    lo_k: bool,
+) -> ([JtblNode], int) {
+    (n, idx, lim) = (hi - lo, ns.len, JTBL_K[#dense_lim]);
+    n0 = ns.push(jtbl_mk_cmp(0, CC[#e], false, false, def_b, false, def_b));
+    (k_lo, k_hi) = (gi(keys, lo, 0), gi(keys, hi - 1, 0));
+    contig = n >= 2 && k_lo >= 0 - lim && k_hi <= lim && k_hi - k_lo == n - 1;
+    if n <= 1 {
+        jtbl_put_nd(n0, idx, jtbl_mk_cmp(k_lo, CC[#e], false, false, gi(tgts, lo, def_b), false, def_b))
+    } else if contig && lo_k && jtbl_all_same_tgt(tgts, lo, hi) {
+        jtbl_put_nd(n0, idx, jtbl_mk_cmp(k_hi, CC[#le], false, false, gi(tgts, lo, def_b), false, def_b))
+    } else if n == 2 {
+        (n1, ri) = jtbl_build_sparse_tree(n0, keys, tgts, def_b, lo + 1, hi, false);
+        jtbl_put_nd(n1, idx, jtbl_mk_cmp(k_lo, CC[#e], false, false, gi(tgts, lo, def_b), true, ri))
+    } else {
+        mid = lo + n div 2;
+        (n1, li) = jtbl_build_sparse_tree(n0, keys, tgts, def_b, lo, mid, lo_k);
+        (n2, ri) = jtbl_build_sparse_tree(n1, keys, tgts, def_b, mid, hi, true);
+        jtbl_put_nd(n2, idx, jtbl_mk_cmp(gi(keys, mid, 0), CC[#l], false, true, li, true, ri))
+    }
+}
+
+/// Plans dense range-guarded or sparse balanced binary-search tree for sorted `(sks, sts)`.
+jtbl_build_tree_fallback(sks: [int], sts: [int], def_b: int, cim: int) -> ([JtblNode], bool, int, int) {
+    (n, k0, kn, lim) = (sks.len, gi(sks, 0, 0), gi(sks, sks.len - 1, 0), JTBL_K[#dense_lim]);
+    if cim == 0 && k0 >= 0 - lim && kn <= lim && fits_i32(k0) && kn - k0 == n - 1 {
+        use_sub = k0 != 0;
+        (tns, _) = jtbl_build_dense_inner(
+            [jtbl_mk_cmp(n, CC[#b], use_sub, true, 1, false, def_b)],
+            sts,
+            0,
+            n,
+            use_sub,
+        );
+        (tns, use_sub, k0, JTBL_MODE[#dense_tree])
+    } else {
+        (tns, _) = jtbl_build_sparse_tree([], sks, sts, def_b, 0, n, false);
+        (tns, false, 0, JTBL_MODE[#sparse_tree])
+    }
+}
+
+local push_op(a: JtblAcc, op: int, ty: int, u0: int, u1: int, u2: int, im: int, sc: int) -> JtblAcc = a with {
+    ops = a.ops.push(op),
+    tys = a.tys.push(ty),
+    a0 = a.a0.push(u0),
+    a1 = a.a1.push(u1),
+    a2 = a.a2.push(u2),
+    imm = a.imm.push(im),
+    sec = a.sec.push(sc),
+};
+
+local build_remap(irf: IrFunc, chains: [JtblChain], hmap: [int], rem: [int]) -> ([int], [int]) {
+    st = loop b {
+        initial .bm = fill_ints(irf.num_blocks, -1);
+        initial .im = fill_ints(irf.ops.len, -1);
+        initial .nb_i = 0;
+        initial .ni = 0;
+        while b < irf.num_blocks;
+        if gi(rem, b, 0) == 0 {
+            (bs, bl, ci) = (gi(irf.block_start, b, 0), gi(irf.block_len, b, 0), gi(hmap, b, -1));
+            bm' = si(bm, b, nb_i);
+            keep = if ci >= 0 then bl - chains[ci].drop else bl;
+            im1 = loop k {
+                initial .m = im;
+                while k < keep;
+                m' = si(m, bs + k, ni + k);
+            }.m;
+            im' = if ci >= 0 {
+                hs = chains[ci].hoist;
+                loop j {
+                    initial .m = im1;
+                    while j < hs.len;
+                    m' = si(m, gi(hs, j, 0), ni + keep + j);
+                }.m
+            } else { im1 };
+            (add_b, add_i) = if ci >= 0 {
+                ch = chains[ci];
+                nd_ins = loop k {
+                    initial .s = 0;
+                    while k < ch.nodes.len;
+                    s' = s + jtbl_node_inst_count(ch.nodes[k]);
+                }.s;
+                (ch.nodes.len, keep + ch.hoist.len + (if ch.dsub then 2 else 0) + nd_ins)
+            } else { (1, keep) };
+            (nb_i', ni') = (nb_i + add_b, ni + add_i);
+        };
+    };
+    (st.bm, st.im)
+}
+
+local emit_inst(a: JtblAcc, irf: IrFunc, bm: [int], im: [int], idx: int) -> JtblAcc {
+    (op, r0, r1, r2) = (gi(irf.ops, idx, 0), gi(irf.a0, idx, 0), gi(irf.a1, idx, 0), gi(irf.a2, idx, 0));
+    uses_ca = ir_uses_call_args(op);
+    u0 = if op == IR[#jmp] then gi(bm, r0, r0) else if ir_uses_a0(op) then gi(im, r0, r0) else r0;
+    u1 = if op == IR[#br_if] { gi(bm, r1, r1) } else if op == IR[#jmp] { a.pd.len } else if uses_ca {
+        a.ca.len
+    } else if ir_uses_a1(op) { gi(im, r1, r1) } else { r1 };
+    u2 = if op == IR[#br_if] then gi(bm, r2, r2) else if ir_uses_a2(op) then gi(im, r2, r2) else r2;
+    a1 = if op == IR[#jmp] && r2 > 0 {
+        ph = loop k {
+            initial .d = a.pd;
+            initial .s = a.ps;
+            while k < r2;
+            d*.push(gi(im, gi(irf.phi_dsts, r1 + k, -1), -1));
+            s*.push(gi(im, gi(irf.phi_srcs, r1 + k, -1), -1));
+        };
+        a with { pd = ph.d, ps = ph.s }
+    } else if uses_ca && r2 > 0 {
+        ca1 = loop k {
+            initial .c = a.ca;
+            while k < r2;
+            c*.push(gi(im, gi(irf.call_args, r1 + k, -1), -1));
+        }.c;
+        a with { ca = ca1 }
+    } else { a };
+    push_op(a1, op, gi(irf.types, idx, TY[#i64]), u0, u1, u2, gi(irf.imm, idx, 0), gi(irf.secret, idx, 0))
+}
+
+local emit_lut_node(a: JtblAcc, bm: [int], im: [int], sv: int, nd: JtblNode) -> JtblAcc {
+    (w, sh_s) = (nd.aux, width_shift(nd.aux));
+    (a0, sh_v) = if w <= 1 { (a, sv) } else if sh_s > 0 {
+        ks = a.ops.len;
+        aa = push_op(a, IR[#const_i64], TY[#i64], 0, 0, 0, sh_s, 0);
+        (push_op(aa, IR[#shl], TY[#i64], sv, ks, 0, 0, 0), ks + 1)
+    } else {
+        kw = a.ops.len;
+        aa = push_op(a, IR[#const_i64], TY[#i64], 0, 0, 0, w, 0);
+        (push_op(aa, IR[#mul], TY[#i64], sv, kw, 0, 0, 0), kw + 1)
+    };
+    kl = a0.ops.len;
+    a1 = push_op(a0, IR[#const_i64], TY[#i64], 0, 0, 0, nd.key, 0);
+    a2 = push_op(a1, IR[#shr], TY[#i64], kl, sh_v, 0, 0, 0);
+    a3 = push_op(a2, IR[#const_i64], TY[#i64], 0, 0, 0, jtbl_pow2_u62(w) - 1, 0);
+    a4 = push_op(a3, IR[#and], TY[#i64], kl + 1, kl + 2, 0, 0, 0);
+    res_v = kl + 3;
+    if nd.kind == JTBL_ND[#lut_ret] { push_op(a4, IR[#ret], TY[#i64], res_v, 0, 0, 0, 0) } else {
+        p_st = a4.pd.len;
+        a5 = a4 with { pd = a4.pd.push(gi(im, nd.ft, -1)), ps = a4.ps.push(res_v) };
+        push_op(a5, IR[#jmp], TY[#i64], gi(bm, nd.tt, nd.tt), p_st, 1, 0, 0)
+    }
+}
+
+local emit_node(
+    a: JtblAcc,
+    bm: [int],
+    im: [int],
+    base_b: int,
+    sv_raw: int,
+    sv_sub: int,
+    cmp_imm: int,
+    nd: JtblNode,
+) -> JtblAcc {
+    sv = if nd.use_sub then sv_sub else sv_raw;
+    if nd.kind == JTBL_ND[#cmp_br] {
+        (ki, tb, fb) = (
+            a.ops.len,
+            if nd.tn then base_b + nd.tt else gi(bm, nd.tt, nd.tt),
+            if nd.fn_ then base_b + nd.ft else gi(bm, nd.ft, nd.ft),
+        );
+        a1 = push_op(a, IR[#const_i64], TY[#i64], 0, 0, 0, nd.key, 0);
+        a2 = push_op(a1, IR[#cmp], TY[#i64], sv, ki, nd.aux, cmp_imm, 0);
+        push_op(a2, IR[#br_if], TY[#i64], ki + 1, tb, fb, 0, 0)
+    } else if nd.kind == JTBL_ND[#bitset] {
+        (km, tb, fb) = (
+            a.ops.len,
+            if nd.tn then base_b + nd.tt else gi(bm, nd.tt, nd.tt),
+            if nd.fn_ then base_b + nd.ft else gi(bm, nd.ft, nd.ft),
+        );
+        a1 = push_op(a, IR[#const_i64], TY[#i64], 0, 0, 0, nd.key, 0);
+        a2 = push_op(a1, IR[#shr], TY[#i64], km, sv, 0, 0, 0);
+        a3 = push_op(a2, IR[#const_i64], TY[#i64], 0, 0, 0, 1, 0);
+        a4 = push_op(a3, IR[#and], TY[#i64], km + 1, km + 2, 0, 0, 0);
+        a5 = push_op(a4, IR[#const_i64], TY[#i64], 0, 0, 0, 0, 0);
+        a6 = push_op(a5, IR[#cmp], TY[#i64], km + 3, km + 4, CC[#ne], 0, 0);
+        push_op(a6, IR[#br_if], TY[#i64], km + 5, tb, fb, 0, 0)
+    } else { emit_lut_node(a, bm, im, sv, nd) }
+}
+
+local emit_chain_blks(acc: JtblAcc, irf: IrFunc, bm: [int], im: [int], ch: JtblChain, b: int) -> JtblAcc {
+    (bs, bl, st0, base_b) = (gi(irf.block_start, b, 0), gi(irf.block_len, b, 0), acc.ops.len, gi(bm, b, 0));
+    p0 = loop k {
+        initial .a = acc;
+        while k < bl - ch.drop;
+        a' = emit_inst(a, irf, bm, im, bs + k);
+    }.a;
+    p1 = loop j {
+        initial .a = p0;
+        while j < ch.hoist.len;
+        a' = push_op(a, IR[#const_i64], TY[#i64], 0, 0, 0, gi(irf.imm, gi(ch.hoist, j, 0), 0), 0);
+    }.a;
+    sv_raw = gi(im, ch.scrut, ch.scrut);
+    (p2, sv_sub) = if ch.dsub {
+        ki = p1.ops.len;
+        a1 = push_op(p1, IR[#const_i64], TY[#i64], 0, 0, 0, ch.dlo, 0);
+        (push_op(a1, IR[#sub], TY[#i64], sv_raw, ki, 0, 0, 0), ki + 1)
+    } else { (p1, sv_raw) };
+    h0 = emit_node(p2, bm, im, base_b, sv_raw, sv_sub, ch.cmp_imm, ch.nodes[0]);
+    ah = h0 with { bs = h0.bs.push(st0), bl = h0.bl.push(h0.ops.len - st0) };
+    loop k {
+        initial .a = ah;
+        while k < ch.nodes.len;
+        if k > 0 {
+            sk = a.ops.len;
+            ak = emit_node(a, bm, im, base_b, sv_raw, sv_sub, ch.cmp_imm, ch.nodes[k]);
+            a' = ak with { bs = ak.bs.push(sk), bl = ak.bl.push(ak.ops.len - sk) };
+        };
+    }.a
+}
+
+/// Rebuilds [irf] replacing every detected switch chain in [chains] with its planned dispatch CFG.
+jtbl_rebuild_ir(irf: IrFunc, chains: [JtblChain], hmap: [int], rem: [int]) -> IrFunc {
+    (bm, im) = build_remap(irf, chains, hmap, rem);
+    z = JtblAcc(
+        bs: [],
+        bl: [],
+        ops: [],
+        tys: [],
+        a0: [],
+        a1: [],
+        a2: [],
+        imm: [],
+        sec: [],
+        ca: [],
+        pd: [],
+        ps: [],
+    );
+    fin = loop b {
+        initial .acc = z;
+        while b < irf.num_blocks;
+        if gi(rem, b, 0) == 0 {
+            ci = gi(hmap, b, -1);
+            acc' = if ci >= 0 { emit_chain_blks(acc, irf, bm, im, chains[ci], b) } else {
+                (bs, bl, st0) = (gi(irf.block_start, b, 0), gi(irf.block_len, b, 0), acc.ops.len);
+                ba = loop k {
+                    initial .a = acc;
+                    while k < bl;
+                    a' = emit_inst(a, irf, bm, im, bs + k);
+                }.a;
+                ba with { bs = ba.bs.push(st0), bl = ba.bl.push(bl) }
+            };
+        };
+    }.acc;
+    irf with {
+        num_blocks = fin.bs.len,
+        block_start = fin.bs,
+        block_len = fin.bl,
+        ops = fin.ops,
+        types = fin.tys,
+        a0 = fin.a0,
+        a1 = fin.a1,
+        a2 = fin.a2,
+        imm = fin.imm,
+        secret = fin.sec,
+        call_args = fin.ca,
+        phi_dsts = fin.pd,
+        phi_srcs = fin.ps,
+    }
+}

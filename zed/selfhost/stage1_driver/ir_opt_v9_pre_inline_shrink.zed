@@ -1,0 +1,276 @@
+//! Wave O29 fast intra-procedural `safe_i62` + dead RC pre-inline shrink pass (`PortCaps = []`).
+//!
+//! Runs strictly intra-procedurally BEFORE `ir_opt_inline` (`optimize_workspace_irs`) so small helpers
+//! (`mont_mul`, `add_state`, `byte_matches`, `st_le32`) shed proved-safe `IR_INT_CHECKED` flags, dead
+//! `IR_INT_RC_GUARD` (`s1_int_dup`/`s1_int_drop`) calls, balanced local/CFG/SESE RC dup/drop pairs,
+//! newly-exposed dead pure ops, and trivial jump blocks, dropping below the cross-target (x64/ARM64/WASM)
+//! inline cost thresholds (`MAX_TINY_NONLEAF_OPS = 48`, `MAX_TINY_OPS = 80`, `MAX_CALLEE_OPS = 160`). Skips
+//! `@cryptosafe` functions verbatim and fails closed via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import ir.{IR, IrFunc};
+import ir_validate.{ir_validate};
+import lower_bigint.{IR_INT_CHECKED, IR_INT_RC_GUARD, IR_RC_DROP_INLINE, IR_RC_DUP_INLINE, is_checked_int_op};
+import stage1_driver.ir_opt_cfg_simplify.{optimize_cfg_simplify_fn};
+import stage1_driver.ir_opt_inline.{optimize_workspace_irs};
+import stage1_driver.ir_opt_int_range.{optimize_int_checks_fn_at};
+import stage1_driver.ir_opt_pgo_v2_helpers.{optimize_sese_rc_cancel_fn};
+import stage1_driver.ir_opt_rc_coalesce.{optimize_rc_coalesce_fn};
+import stage1_driver.ir_opt_scalar.{optimize_ir_func};
+import stage1_driver.lower_frames.{ExtPool};
+import stage1_driver.types.{FnSig};
+
+/// Inline-threshold and pre-shrink candidate constants aligned with `ir_opt_inline.zed`.
+PRE_INLINE_MAX_CAND_OPS = 512;
+
+/// Maximum basic-block count eligible for fast pre-inline shrink.
+PRE_INLINE_MAX_CAND_BLKS = 48;
+
+/// Non-leaf tiny callee cap matching `ir_opt_inline.MAX_TINY_NONLEAF_OPS`.
+PRE_INLINE_TINY_NONLEAF_OPS = 48;
+
+/// Leaf tiny callee cap matching `ir_opt_inline.MAX_TINY_OPS`.
+PRE_INLINE_TINY_OPS = 80;
+
+/// Standard callee op cap matching `ir_opt_inline.MAX_CALLEE_OPS`.
+PRE_INLINE_CALLEE_OPS = 160;
+
+/// Standard callee block cap matching `ir_opt_inline.MAX_CALLEE_BLKS`.
+PRE_INLINE_CALLEE_BLKS = 18;
+
+/// Tunable configuration for fast intra-procedural pre-inline shrinking.
+struct PreInlineShrinkConfig {
+    max_cand_ops: int,
+    max_cand_blks: int,
+    enable_cfg_simplify: bool,
+    max_rounds: int,
+}
+
+/// Summary counters returned by [pre_inline_shrink_fn] and [pre_inline_shrink_workspace].
+struct PreInlineShrinkStats {
+    fns_scanned: int,
+    fns_shrunk: int,
+    fns_skipped_cryptosafe: int,
+    fns_skipped_large: int,
+    fns_unlocked_inline: int,
+    fns_unlocked_tiny: int,
+    ops_removed: int,
+    blks_removed: int,
+    checks_stripped: int,
+    rc_calls_removed: int,
+}
+
+local struct ShrinkSignals {
+    has_checked: bool,
+    has_int_rc: bool,
+    has_any_rc: bool,
+    checked_cnt: int,
+    rc_cnt: int,
+}
+
+/// Returns the default [PreInlineShrinkConfig] targeting small-to-medium callee candidates.
+pre_inline_shrink_config_default() -> PreInlineShrinkConfig = PreInlineShrinkConfig(
+    max_cand_ops: PRE_INLINE_MAX_CAND_OPS,
+    max_cand_blks: PRE_INLINE_MAX_CAND_BLKS,
+    enable_cfg_simplify: true,
+    max_rounds: 2,
+);
+
+/// Returns a zeroed [PreInlineShrinkStats] record.
+pre_inline_shrink_stats_zero() -> PreInlineShrinkStats = PreInlineShrinkStats(
+    fns_scanned: 0,
+    fns_shrunk: 0,
+    fns_skipped_cryptosafe: 0,
+    fns_skipped_large: 0,
+    fns_unlocked_inline: 0,
+    fns_unlocked_tiny: 0,
+    ops_removed: 0,
+    blks_removed: 0,
+    checks_stripped: 0,
+    rc_calls_removed: 0,
+);
+
+local add_stats(
+    a: PreInlineShrinkStats,
+    b: PreInlineShrinkStats,
+) -> PreInlineShrinkStats = PreInlineShrinkStats(
+    fns_scanned: a.fns_scanned + b.fns_scanned,
+    fns_shrunk: a.fns_shrunk + b.fns_shrunk,
+    fns_skipped_cryptosafe: a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+    fns_skipped_large: a.fns_skipped_large + b.fns_skipped_large,
+    fns_unlocked_inline: a.fns_unlocked_inline + b.fns_unlocked_inline,
+    fns_unlocked_tiny: a.fns_unlocked_tiny + b.fns_unlocked_tiny,
+    ops_removed: a.ops_removed + b.ops_removed,
+    blks_removed: a.blks_removed + b.blks_removed,
+    checks_stripped: a.checks_stripped + b.checks_stripped,
+    rc_calls_removed: a.rc_calls_removed + b.rc_calls_removed,
+);
+
+local ext_name_at(exts: ExtPool, fn_count: int, sym: int) -> Utf8String {
+    idx = sym - fn_count;
+    if idx >= 0 && idx < exts.names.len then exts.names[idx] else ""
+}
+
+local is_int_rc_name(nm: Utf8String) -> bool = nm == "s1_int_dup" || nm == "s1_int_drop";
+
+local is_heap_rc_name(nm: Utf8String) -> bool = nm == "s1_rc_dup" || nm == "s1_rc_drop";
+
+/// Linear `O(n)` pre-scan classifying checked-int flags and RC calls in [irf].
+local scan_shrink_signals(irf: IrFunc, exts: ExtPool, fn_count: int) -> ShrinkSignals {
+    st = loop i {
+        initial .chk = 0;
+        initial .irc = 0;
+        initial .hrc = 0;
+        while i < irf.ops.len;
+        (op, im) = (gi(irf.ops, i, -1), gi(irf.imm, i, 0));
+        if im == IR_INT_CHECKED && is_checked_int_op(op) {
+            chk' = chk + 1;
+        } else if op == IR[#call] && gi(irf.a2, i, 0) == 1 {
+            nm = ext_name_at(exts, fn_count, gi(irf.a0, i, -1));
+            if im == IR_INT_RC_GUARD || is_int_rc_name(nm) {
+                irc' = irc + 1;
+            } else if im == IR_RC_DUP_INLINE || im == IR_RC_DROP_INLINE || is_heap_rc_name(nm) {
+                hrc' = hrc + 1;
+            };
+        };
+    };
+    ShrinkSignals(
+        has_checked: st.chk > 0,
+        has_int_rc: st.irc > 0,
+        has_any_rc: st.irc + st.hrc > 0,
+        checked_cnt: st.chk,
+        rc_cnt: st.irc + st.hrc,
+    )
+}
+
+/// Fail-closed monotone acceptance guard: accepts [cand] only when valid and non-expanding.
+local accept_shrink(prev: IrFunc, cand: IrFunc) -> IrFunc = if cand.ops.len <= prev.ops.len
+    && cand.num_blocks <= prev.num_blocks
+    && ir_validate(cand) is [int] then cand else prev;
+
+local within_inline_cap(irf: IrFunc) -> bool = irf.ops.len > 0
+    && irf.num_blocks > 0
+    && irf.ops.len <= PRE_INLINE_CALLEE_OPS
+    && irf.num_blocks <= PRE_INLINE_CALLEE_BLKS;
+
+local within_tiny_cap(irf: IrFunc) -> bool = irf.ops.len > 0
+    && irf.num_blocks > 0
+    && irf.ops.len <= PRE_INLINE_TINY_OPS;
+
+/// Runs one intra-procedural shrink round: `safe_i62` check/RC strip -> dead RC coalesce + SESE cancel ->
+/// scalar fold/DCE -> optional CFG block merge.
+local run_shrink_round(f0: IrFunc, exts: ExtPool, fn_count: int, cfg: PreInlineShrinkConfig) -> IrFunc {
+    sig0 = scan_shrink_signals(f0, exts, fn_count);
+    f1 = if sig0.has_checked || sig0.has_int_rc {
+        (ir_chk, _) = optimize_int_checks_fn_at(f0, exts, fn_count);
+        accept_shrink(f0, ir_chk)
+    } else { f0 };
+    sig1 = scan_shrink_signals(f1, exts, fn_count);
+    f2 = if sig1.has_any_rc {
+        (ir_rc, _) = optimize_rc_coalesce_fn(f1, fn_count, exts.names);
+        f1b = accept_shrink(f1, ir_rc);
+        (ir_sese, _) = optimize_sese_rc_cancel_fn(f1b, fn_count, exts.names);
+        accept_shrink(f1b, ir_sese)
+    } else { f1 };
+    f3 = accept_shrink(f2, optimize_ir_func(f2, exts, fn_count));
+    if cfg.enable_cfg_simplify && f3.num_blocks > 1 {
+        (ir_cfg, _) = optimize_cfg_simplify_fn(f3);
+        accept_shrink(f3, ir_cfg)
+    } else { f3 }
+}
+
+local build_fn_stats(
+    before: IrFunc,
+    after: IrFunc,
+    sig_before: ShrinkSignals,
+    sig_after: ShrinkSignals,
+) -> PreInlineShrinkStats {
+    ops_drop = max(0, before.ops.len - after.ops.len);
+    blks_drop = max(0, before.num_blocks - after.num_blocks);
+    chk_drop = max(0, sig_before.checked_cnt - sig_after.checked_cnt);
+    rc_drop = max(0, sig_before.rc_cnt - sig_after.rc_cnt);
+    shrunk = ops_drop > 0 || blks_drop > 0 || chk_drop > 0 || rc_drop > 0;
+    unl_in = if !within_inline_cap(before) && within_inline_cap(after) then 1 else 0;
+    unl_tn = if !within_tiny_cap(before) && within_tiny_cap(after) then 1 else 0;
+    PreInlineShrinkStats(
+        fns_scanned: 1,
+        fns_shrunk: if shrunk then 1 else 0,
+        fns_skipped_cryptosafe: 0,
+        fns_skipped_large: 0,
+        fns_unlocked_inline: unl_in,
+        fns_unlocked_tiny: unl_tn,
+        ops_removed: ops_drop,
+        blks_removed: blks_drop,
+        checks_stripped: chk_drop,
+        rc_calls_removed: rc_drop,
+    )
+}
+
+/// Runs fast intra-procedural `safe_i62` + dead RC pre-inline shrink on [irf] under [cfg]. Preserves
+/// `@cryptosafe` functions verbatim and fails closed on invalid IR.
+pre_inline_shrink_fn_with_cfg(irf: IrFunc, exts: ExtPool, fn_count: int, cfg: PreInlineShrinkConfig) -> (
+    IrFunc,
+    PreInlineShrinkStats,
+) {
+    z = pre_inline_shrink_stats_zero();
+    if irf.cryptosafe { (irf, z with { fns_skipped_cryptosafe = 1 }) } else if irf.ops.len <= 0
+        || irf.num_blocks <= 0 { (irf, z with { fns_scanned = 1 }) } else if irf.ops.len > cfg.max_cand_ops
+        || irf.num_blocks > cfg.max_cand_blks {
+        (irf, z with { fns_skipped_large = 1 })
+    } else if !(ir_validate(irf) is [int]) { (irf, z with { fns_scanned = 1 }) } else {
+        sig0 = scan_shrink_signals(irf, exts, fn_count);
+        rounds = max(1, min(cfg.max_rounds, 3));
+        fin = loop rd {
+            initial .cur = irf;
+            initial .go = true;
+            while rd < rounds && go;
+            nxt = run_shrink_round(cur, exts, fn_count, cfg);
+            changed = nxt.ops.len < cur.ops.len
+                || nxt.num_blocks < cur.num_blocks
+                || scan_shrink_signals(nxt, exts, fn_count).checked_cnt
+                    < scan_shrink_signals(cur, exts, fn_count).checked_cnt;
+            (cur', go') = (nxt, changed);
+        }.cur;
+        sig1 = scan_shrink_signals(fin, exts, fn_count);
+        (fin, build_fn_stats(irf, fin, sig0, sig1))
+    }
+}
+
+/// Runs fast intra-procedural `safe_i62` + dead RC pre-inline shrink on [irf] with default config.
+pre_inline_shrink_fn(irf: IrFunc, exts: ExtPool, fn_count: int) -> (
+    IrFunc,
+    PreInlineShrinkStats,
+) = pre_inline_shrink_fn_with_cfg(irf, exts, fn_count, pre_inline_shrink_config_default());
+
+/// Runs [pre_inline_shrink_fn_with_cfg] across every `IrFunc` in [irs], aggregating [PreInlineShrinkStats].
+pre_inline_shrink_workspace_with_cfg(irs: [IrFunc], exts: ExtPool, cfg: PreInlineShrinkConfig) -> (
+    [IrFunc],
+    PreInlineShrinkStats,
+) {
+    fc = irs.len;
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .st = pre_inline_shrink_stats_zero();
+        while i < fc;
+        (f1, s1) = pre_inline_shrink_fn_with_cfg(irs[i], exts, fc, cfg);
+        (out', st') = (out.push(f1), add_stats(st, s1));
+    };
+    (res.out, res.st)
+}
+
+/// Runs [pre_inline_shrink_fn] across every `IrFunc` in [irs] with default configuration.
+pre_inline_shrink_workspace(irs: [IrFunc], exts: ExtPool) -> (
+    [IrFunc],
+    PreInlineShrinkStats,
+) = pre_inline_shrink_workspace_with_cfg(irs, exts, pre_inline_shrink_config_default());
+
+/// Runs fast pre-inline shrink immediately BEFORE `ir_opt_inline` (`optimize_workspace_irs`).
+optimize_workspace_pre_inline_and_inline(fns: [FnSig], irs: [IrFunc], exts: ExtPool) -> (
+    [IrFunc],
+    PreInlineShrinkStats,
+) {
+    (shrunk, stats) = pre_inline_shrink_workspace(irs, exts);
+    (optimize_workspace_irs(fns, shrunk, exts), stats)
+}

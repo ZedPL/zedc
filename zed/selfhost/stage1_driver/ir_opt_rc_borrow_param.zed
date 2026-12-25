@@ -1,0 +1,422 @@
+//! Interprocedural read-only borrowed-parameter analysis and caller-dup / callee-drop elision pass for
+//! `zed/selfhost/stage1_driver/` (`PortCaps = []`).
+//!
+//! Computes a greatest-fixed-point bitmask of strictly read-only, non-escaping, non-mutated,
+//! exactly-once-dropped RC pointer parameters across the workspace, elides matched caller `s1_rc_dup` +
+//! callee `s1_rc_drop` pairs across safe read-only call-argument evaluation windows, skips `@cryptosafe`
+//! functions verbatim (and keeps callees of `@cryptosafe` functions ABI-unchanged), and fails closed
+//! atomically via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_validate.{ir_validate};
+import lower_bigint.{IR_INT_RC_GUARD, IR_RC_DROP_INLINE};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_close_block,
+    irb_emit,
+    irb_emit_jmp_placeholder,
+    irb_finish,
+    irb_new,
+    irb_open_block,
+    irb_patch_jmp_phi,
+    irb_push_call_args,
+};
+import stage1_driver.ir_opt_rc_borrow_param_helpers.{
+    RC_BP_MAX_PARAMS,
+    RcBorrowParamStats,
+    RcBpRewritePlan,
+    rc_borrow_param_stats_zero,
+    rc_bp_clr_bit,
+    rc_bp_collect_excluded,
+    rc_bp_drop_arg,
+    rc_bp_dropped_once,
+    rc_bp_dup_arg,
+    rc_bp_find_ext,
+    rc_bp_find_prev_dup,
+    rc_bp_has_bit,
+    rc_bp_is_disq_rt,
+    rc_bp_popcount,
+};
+import stage1_driver.ir_opt_rc_coalesce_cfg.{cfg_ext_name};
+import stage1_driver.lower_frames.{ExtPool};
+import stage1_driver.rc_meta.{rt_call_rc_sig};
+import stage1_driver.types.{FnSig};
+
+local init_borrow_mask(
+    sig: FnSig,
+    irf: IrFunc,
+    excluded: Set(int),
+    drop_sym: int,
+    fn_cnt: int,
+    exts: ExtPool,
+) -> int {
+    if sig.is_foreign
+        || sig.is_cryptosafe
+        || irf.cryptosafe
+        || sig.name == "main"
+        || sig.export_name == "main"
+        || sig.export_name == "zed_main"
+        || excluded.contains(sig.sym_idx)
+        || !(ir_validate(irf) is [int]) { 0 } else {
+        loop i {
+            initial .mask = 0;
+            while i < irf.ops.len;
+            p = gi(irf.imm, i, -1);
+            if gi(irf.ops, i, -1) == IR[#param]
+                && p >= 0
+                && p < RC_BP_MAX_PARAMS
+                && gi(irf.secret, i, 0) == 0
+                && rc_bp_dropped_once(irf, i, drop_sym, fn_cnt, exts) {
+                mask' = bitOr(mask, shl(1, p));
+            };
+        }.mask
+    }
+}
+
+local args_force_own(
+    irf: IrFunc,
+    cs: int,
+    cl: int,
+    pv: int,
+    mask: int,
+    inv: bool,
+    all: bool,
+) -> bool = loop k {
+    initial .bad = false;
+    while k < cl && !bad;
+    if gi(irf.call_args, cs + k, -1) == pv
+        && (all || (if inv then !rc_bp_has_bit(mask, k) else rc_bp_has_bit(mask, k))) {
+        bad' = true;
+    };
+}.bad;
+
+local inst_forces_owned(
+    irf: IrFunc,
+    i: int,
+    pv: int,
+    fn_cnt: int,
+    exts: ExtPool,
+    bmasks: [int],
+    dup_sym: int,
+    drop_sym: int,
+) -> bool {
+    (op, a0, a1, a2) = (gi(irf.ops, i, -1), gi(irf.a0, i, -1), gi(irf.a1, i, -1), gi(irf.a2, i, -1));
+    if op == IR[#ret] { a0 == pv } else if op == IR[#ret_word] { a0 == pv || a1 == pv } else if op
+        == IR[#store_i64]
+        || op == IR[#store_f64] { a0 == pv || a1 == pv } else if op == IR[#wipe] { a0 == pv } else if op
+        == IR[#select] { a0 == pv || a1 == pv || a2 == pv } else if op >= IR[#add] && op <= IR[#shr] {
+        a0 == pv || a1 == pv
+    } else if op == IR[#jmp] {
+        loop k {
+            initial .hit = false;
+            while k < a2 && !hit;
+            if gi(irf.phi_srcs, a1 + k, -1) == pv {
+                hit' = true;
+            };
+        }.hit
+    } else if op == IR[#call_indirect] || op == IR[#tail_call_indirect] {
+        a0 == pv || args_force_own(irf, a1, a2, pv, 0, false, true)
+    } else if op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call] {
+        if rc_bp_drop_arg(irf, i, drop_sym, fn_cnt, exts) == pv
+            || rc_bp_dup_arg(irf, i, dup_sym, fn_cnt, exts) == pv { false } else if gi(irf.imm, i, 0)
+            == IR_INT_RC_GUARD
+            || gi(irf.secret, i, 0) != 0 { args_force_own(irf, a1, a2, pv, 0, false, true) } else if a0 >= 0
+            && a0 < fn_cnt { args_force_own(irf, a1, a2, pv, gi(bmasks, a0, 0), true, false) } else if a0
+            >= fn_cnt {
+            nm = cfg_ext_name(exts.names, fn_cnt, a0);
+            args_force_own(irf, a1, a2, pv, rt_call_rc_sig(nm).owned_mask, false, rc_bp_is_disq_rt(nm))
+        } else { false }
+    } else { false }
+}
+
+local refine_fn_mask(
+    irf: IrFunc,
+    fn_cnt: int,
+    exts: ExtPool,
+    bmasks: [int],
+    cur_mask: int,
+    dup_sym: int,
+    drop_sym: int,
+) -> int = if cur_mask == 0 { 0 } else {
+    loop i {
+        initial .m = cur_mask;
+        while i < irf.ops.len && m != 0;
+        p = gi(irf.imm, i, -1);
+        if gi(irf.ops, i, -1) == IR[#param] && rc_bp_has_bit(m, p) {
+            if loop j {
+                initial .hit = false;
+                while j < irf.ops.len && !hit;
+                if inst_forces_owned(irf, j, i, fn_cnt, exts, bmasks, dup_sym, drop_sym) {
+                    hit' = true;
+                };
+            }.hit {
+                m' = rc_bp_clr_bit(m, p);
+            };
+        };
+    }.m
+};
+
+local enforce_tail_calls(irs: [IrFunc], fn_cnt: int, bmasks0: [int]) -> ([int], bool) {
+    st = loop f {
+        initial .bm = bmasks0;
+        initial .ch = false;
+        while f < irs.len;
+        irf = irs[f];
+        fm = gi(bm, f, 0);
+        step = loop i {
+            initial .bm2 = bm;
+            initial .ch2 = ch;
+            while i < irf.ops.len;
+            g = if gi(irf.ops, i, -1) == IR[#tail_call] then gi(irf.a0, i, -1) else -1;
+            gm = if g >= 0 && g < fn_cnt then gi(bm2, g, 0) else 0;
+            if gm != 0 {
+                ngm = loop k {
+                    initial .m = gm;
+                    while k < gi(irf.a2, i, 0);
+                    u = gi(irf.call_args, gi(irf.a1, i, 0) + k, -1);
+                    uop = if u >= 0 then gi(irf.ops, u, -1) else -1;
+                    if rc_bp_has_bit(m, k)
+                        && uop != IR[#rodata_addr]
+                        && !(uop == IR[#param] && rc_bp_has_bit(fm, gi(irf.imm, u, -1))) {
+                        m' = rc_bp_clr_bit(m, k);
+                    };
+                }.m;
+                if ngm != gm {
+                    bm2' = si(bm2, g, ngm);
+                    ch2' = true;
+                };
+            };
+        };
+        bm' = step.bm2;
+        ch' = step.ch2;
+    };
+    (st.bm, st.ch)
+}
+
+/// Computes greatest-fixed-point read-only borrowed-parameter bitmasks across [fns]/[irs].
+rc_borrow_param_infer_masks(fns: [FnSig], irs: [IrFunc], exts: ExtPool) -> [int] {
+    fn_cnt = fns.len;
+    dup_sym = rc_bp_find_ext(exts, fn_cnt, "s1_rc_dup");
+    drop_sym = rc_bp_find_ext(exts, fn_cnt, "s1_rc_drop");
+    excluded = rc_bp_collect_excluded(fns, irs);
+    loop {
+        initial .bm = for f in 0..<fn_cnt {
+            if f < irs.len then init_borrow_mask(fns[f], irs[f], excluded, drop_sym, fn_cnt, exts) else 0
+        };
+        initial changed = true;
+        while changed;
+        r1 = loop f {
+            initial .cur = bm;
+            initial .ch = false;
+            while f < fn_cnt && f < irs.len;
+            old_m = gi(cur, f, 0);
+            new_m = refine_fn_mask(irs[f], fn_cnt, exts, cur, old_m, dup_sym, drop_sym);
+            if new_m != old_m {
+                cur' = si(cur, f, new_m);
+                ch' = true;
+            };
+        };
+        (bm2, ch2) = enforce_tail_calls(irs, fn_cnt, r1.cur);
+        bm' = bm2;
+        changed' = r1.ch || ch2;
+    }.bm
+}
+
+local plan_fn_rewrite(
+    irf: IrFunc,
+    fn_cnt: int,
+    exts: ExtPool,
+    bmasks: [int],
+    f_mask: int,
+    dup_sym: int,
+    drop_sym: int,
+) -> RcBpRewritePlan {
+    bp = loop i {
+        initial .s: Set(int) = Set();
+        while i < irf.ops.len;
+        if gi(irf.ops, i, -1) == IR[#param] && rc_bp_has_bit(f_mask, gi(irf.imm, i, -1)) {
+            s*.insert(i);
+        };
+    }.s;
+    st = loop idx {
+        initial blk = 0;
+        initial .sd: Set(int) = Set();
+        initial .su: Set(int) = Set();
+        initial .pd: Map(int, [int]) = Map();
+        initial .ni = 0;
+        while idx < irf.ops.len;
+        nb = if blk + 1 < irf.num_blocks && idx >= gi(irf.block_start, blk + 1, irf.ops.len) {
+            blk + 1
+        } else { blk };
+        bs = gi(irf.block_start, nb, 0);
+        be = bs + gi(irf.block_len, nb, 0);
+        op = gi(irf.ops, idx, -1);
+        da = rc_bp_drop_arg(irf, idx, drop_sym, fn_cnt, exts);
+        if da >= 0 && bp.contains(da) {
+            sd*.insert(idx);
+        } else if op == IR[#call] || op == IR[#call_word] {
+            g = gi(irf.a0, idx, -1);
+            gm = if g >= 0 && g < fn_cnt then gi(bmasks, g, 0) else 0;
+            if gm != 0 {
+                anc = if op == IR[#call_word] && idx + 1 < be && gi(irf.ops, idx + 1, -1) == IR[#word_hi] {
+                    idx + 1
+                } else { idx };
+                ca = loop k {
+                    initial .su2 = su;
+                    initial .ins: [int] = [];
+                    while k < gi(irf.a2, idx, 0);
+                    if rc_bp_has_bit(gm, k) {
+                        u = gi(irf.call_args, gi(irf.a1, idx, 0) + k, -1);
+                        di = rc_bp_find_prev_dup(irf, bs, idx, dup_sym, u, su2, fn_cnt, exts);
+                        if di >= 0 {
+                            su2*.insert(di);
+                        } else if u >= 0 && gi(irf.ops, u, -1) != IR[#rodata_addr] && drop_sym >= 0 {
+                            ins*.push(u);
+                        };
+                    };
+                };
+                su' = ca.su2;
+                if ca.ins.len > 0 {
+                    pd*.set(anc, ca.ins);
+                    ni' = ni + ca.ins.len;
+                };
+            };
+        };
+        blk' = nb;
+    };
+    RcBpRewritePlan(strip_drops: st.sd, strip_dups: st.su, post_drops: st.pd, n_ins: st.ni)
+}
+
+local emit_remapped_inst(irf: IrFunc, b: IrBuilder, vm: [int], idx: int) -> (IrBuilder, int) {
+    (op, u0, u1, u2) = (gi(irf.ops, idx, 0), gi(irf.a0, idx, 0), gi(irf.a1, idx, 0), gi(irf.a2, idx, 0));
+    if op == IR[#jmp] {
+        ph = loop k {
+            initial .ds: [int] = [];
+            initial .ss: [int] = [];
+            while k < u2;
+            ds*.push(gi(irf.phi_dsts, u1 + k, 0));
+            ss*.push(gi(vm, gi(irf.phi_srcs, u1 + k, 0), 0));
+        };
+        (b1, jidx) = irb_emit_jmp_placeholder(b);
+        (irb_patch_jmp_phi(b1, jidx, u0, ph.ds, ph.ss), jidx)
+    } else if ir_uses_call_args(op) {
+        rargs = for k in 0..<u2 { gi(vm, gi(irf.call_args, u1 + k, 0), 0) };
+        (ba, ncs, ncl) = irb_push_call_args(b, rargs);
+        m0 = if op == IR[#call_indirect] || op == IR[#tail_call_indirect] then gi(vm, u0, 0) else u0;
+        irb_emit(
+            ba,
+            op,
+            gi(irf.types, idx, TY[#i64]),
+            m0,
+            ncs,
+            ncl,
+            gi(irf.imm, idx, 0),
+            gi(irf.secret, idx, 0),
+        )
+    } else {
+        m0 = if ir_uses_a0(op) then gi(vm, u0, u0) else u0;
+        m1 = if ir_uses_a1(op) then gi(vm, u1, u1) else u1;
+        m2 = if ir_uses_a2(op) then gi(vm, u2, u2) else u2;
+        irb_emit(b, op, gi(irf.types, idx, TY[#i64]), m0, m1, m2, gi(irf.imm, idx, 0), gi(irf.secret, idx, 0))
+    }
+}
+
+local apply_rewrite(irf: IrFunc, plan: RcBpRewritePlan, drop_sym: int) -> IrFunc {
+    st = loop blk {
+        initial .nb: IrBuilder = irb_new(irf.cryptosafe);
+        initial .vm = fill_ints(irf.ops.len, -1);
+        while blk < irf.num_blocks;
+        (nb0, _) = if blk == 0 then (nb, 0) else irb_open_block(nb);
+        (bs, bl) = (gi(irf.block_start, blk, 0), gi(irf.block_len, blk, 0));
+        b_st = loop j {
+            initial .b = nb0;
+            initial .m = vm;
+            while j < bl;
+            idx = bs + j;
+            (b1, nv) = if plan.strip_drops.contains(idx) || plan.strip_dups.contains(idx) { (b, -1) } else {
+                emit_remapped_inst(irf, b, m, idx)
+            };
+            b2 = match plan.post_drops.get(idx) {
+                #notFound -> b1,
+                ins_vs -> loop k {
+                    initial .bx = b1;
+                    while k < ins_vs.len;
+                    (ba, cs, cl) = irb_push_call_args(bx, [gi(m, gi(ins_vs, k, 0), 0)]);
+                    (bb, _) = irb_emit(ba, IR[#call], TY[#i64], drop_sym, cs, cl, IR_RC_DROP_INLINE, 0);
+                    bx' = bb;
+                }.bx,
+            };
+            b' = if j == bl - 1 && gi(irf.ops, idx, -1) != IR[#jmp] then irb_close_block(b2) else b2;
+            m' = if nv >= 0 then si(m, idx, nv) else m;
+        };
+        (nb', vm') = (b_st.b, b_st.m);
+    };
+    irb_finish(
+        st.nb with {
+            phi_dsts = for k in 0..<st.nb.phi_dsts.len {
+                od = gi(st.nb.phi_dsts, k, 0);
+                gi(st.vm, od, od)
+            },
+        },
+    ) with {
+        host_features = irf.host_features,
+    }
+}
+
+/// Runs interprocedural read-only borrowed-parameter analysis and elides caller `dup` + callee `drop` pairs.
+optimize_rc_borrow_param_workspace(fns: [FnSig], irs: [IrFunc], exts: ExtPool) -> (
+    [IrFunc],
+    RcBorrowParamStats,
+) {
+    fn_cnt = fns.len;
+    if fn_cnt != irs.len || fn_cnt == 0 { (irs, rc_borrow_param_stats_zero()) } else {
+        dup_sym = rc_bp_find_ext(exts, fn_cnt, "s1_rc_dup");
+        drop_sym = rc_bp_find_ext(exts, fn_cnt, "s1_rc_drop");
+        bmasks = rc_borrow_param_infer_masks(fns, irs, exts);
+        st = loop f {
+            initial .out: [IrFunc] = [];
+            initial .bp_cnt = 0;
+            initial .t_dups = 0;
+            initial .t_drops = 0;
+            initial .t_ins = 0;
+            initial .sk_cs = 0;
+            initial .all_ok = true;
+            while f < irs.len;
+            is_cs = fns[f].is_cryptosafe || irs[f].cryptosafe;
+            if is_cs {
+                out*.push(irs[f]);
+                sk_cs' = sk_cs + 1;
+            } else {
+                fm = gi(bmasks, f, 0);
+                plan = plan_fn_rewrite(irs[f], fn_cnt, exts, bmasks, fm, dup_sym, drop_sym);
+                changed = plan.n_ins > 0 || plan.strip_drops.len > 0 || plan.strip_dups.len > 0;
+                cand = if changed then apply_rewrite(irs[f], plan, drop_sym) else irs[f];
+                if changed && !(ir_validate(cand) is [int]) {
+                    all_ok' = false;
+                };
+                out*.push(cand);
+                bp_cnt' = bp_cnt + rc_bp_popcount(fm);
+                t_dups' = t_dups + plan.strip_dups.len;
+                t_drops' = t_drops + plan.strip_drops.len;
+                t_ins' = t_ins + plan.n_ins;
+            };
+        };
+        if !st.all_ok {
+            (irs, rc_borrow_param_stats_zero() with { fns_skipped_cryptosafe = st.sk_cs })
+        } else {
+            (
+                st.out,
+                RcBorrowParamStats(
+                    borrowed_params: st.bp_cnt,
+                    dups_elided: st.t_dups,
+                    drops_elided: st.t_drops,
+                    post_drops_inserted: st.t_ins,
+                    fns_skipped_cryptosafe: st.sk_cs,
+                ),
+            )
+        }
+    }
+}

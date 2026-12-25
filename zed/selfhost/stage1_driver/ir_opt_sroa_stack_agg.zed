@@ -1,0 +1,497 @@
+//! Zero-Aliasing SROA Stack-Aggregate Scalarization Pass (`w28_opt_sroa_stack_agg`, `PortCaps = []`).
+//! Scalarizes non-escaping `s1_box_alloc*`/`s1_box_pair*` across loop PHIs & `if`/`match` diamonds,
+//! eliminating balanced `s1_rc_dup`/`s1_rc_drop`. Skips `@cryptosafe` verbatim; gates via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY};
+import ir_dom.{DomTree, ir_build_dom_tree};
+import ir_validate.{ir_build_block_map, ir_validate};
+import lower_bigint.{IR_INT_RC_GUARD, IR_RC_DROP_INLINE, IR_RC_DUP_INLINE};
+import stage1_driver.ir_opt_field_steal_helpers.{fs_emit_raw, fs_is_rc_on};
+import stage1_driver.ir_opt_rc_coalesce.{rc_clear_ops, rc_count_uses, rc_inst_uses_vreg, rc_push_inst};
+import stage1_driver.ir_opt_sroa_fip_v2_ext.{sroa_idx_of};
+import stage1_driver.ir_opt_sroa_phi_analyze.{sroa_match_phi_load};
+import stage1_driver.ir_opt_sroa_stack_agg_helpers.{
+    AggPhiEdge,
+    AggPhiPlan,
+    StackAggStats,
+    sa_check_phi_slots,
+    sa_collect_agg_edges,
+    sa_collect_agg_phis,
+    sa_empty_phi_plan,
+    sa_mark_m,
+    sa_push_all,
+    sa_rc_syms,
+    sa_slot_needs_idrop,
+    sa_stats_add,
+    sa_stats_zero,
+    sa_verify_rc_balance,
+};
+import stage1_driver.lower_frames.{ExtPool};
+
+/// Returns a zeroed [StackAggStats] record.
+sroa_stack_agg_stats_zero() -> StackAggStats = sa_stats_zero();
+
+local count_nz(xs: [int]) -> int = loop k {
+    initial .c = 0;
+    while k < xs.len;
+    c' = c + (if gi(xs, k, 0) != 0 then 1 else 0);
+}.c;
+
+local emit_rc_call(a: IrFunc, sym: int, arg: int, hint: int) -> IrFunc {
+    (a1, _) = fs_emit_raw(
+        a with { call_args = a.call_args.push(arg) },
+        IR[#call],
+        sym,
+        a.call_args.len,
+        1,
+        hint,
+    );
+    a1
+}
+
+local emit_slot_drops(a0: IrFunc, dk: [int], vs: [int], base: int, s_rd: int, s_id: int) -> IrFunc = loop r {
+    initial .a = a0;
+    while r < dk.len;
+    d = gi(dk, r, 0);
+    if d != 0 {
+        (sym, hint) = if d == 1 then (s_rd, IR_RC_DROP_INLINE) else (s_id, IR_INT_RC_GUARD);
+        a' = emit_rc_call(a, sym, gi(vs, base + r, -1), hint);
+    };
+}.a;
+
+local jmp_xfer_ok(f: IrFunc, phis: [int], p: int, j: int) -> bool = if gi(f.ops, j, -1) != IR[#jmp] {
+    false
+} else {
+    (ps, pl) = (gi(f.a1, j, 0), gi(f.a2, j, 0));
+    r = loop k {
+        initial .cnt = 0;
+        initial .ok = true;
+        while k < pl && ok;
+        if gi(f.phi_srcs, ps + k, -1) == p {
+            if sroa_idx_of(phis, gi(f.phi_dsts, ps + k, -1)) >= 0 {
+                cnt' = cnt + 1;
+            } else {
+                ok' = false;
+            };
+        };
+    };
+    r.ok && r.cnt == 1
+};
+
+local scan_one_phi_uses(
+    f: IrFunc,
+    en: [Utf8String],
+    fc: int,
+    us: [int],
+    phis: [int],
+    g: int,
+    nw: int,
+    syms: (int, int, int, int),
+    acc: ([int], [int], [int], [int], [int]),
+) -> (bool, ([int], [int], [int], [int], [int]), ([int], [int], [int])) {
+    (s_rdup, s_rdrop, _, _) = syms;
+    (su0, sty0, lds0, ldg0, lsl0) = acc;
+    p = gi(phis, g, -1);
+    r = loop i {
+        initial .ok = true;
+        initial .su = su0;
+        initial .sty = sty0;
+        initial .lds = lds0;
+        initial .ldg = ldg0;
+        initial .lsl = lsl0;
+        initial .du: [int] = [];
+        initial .dr: [int] = [];
+        initial .xf: [int] = [];
+        while i < f.ops.len && ok;
+        if rc_inst_uses_vreg(f, i, p) {
+            (is_ld, sl, ty) = sroa_match_phi_load(f, en, fc, p, nw, i);
+            if is_ld && (gi(su, sl, 0) == 0 || gi(sty, sl, -1) == ty) {
+                (su', sty', lds', ldg', lsl') = (
+                    si(su, sl, gi(su, sl, 0) + 1),
+                    si(sty, sl, ty),
+                    lds.push(i),
+                    ldg.push(g),
+                    lsl.push(sl),
+                );
+            } else if s_rdrop >= 0
+                && fs_is_rc_on(f, i, s_rdrop, p)
+                && gi(us, i, 1) == 0
+                && gi(f.secret, i, 0) == 0 {
+                dr' = dr.push(i);
+            } else if s_rdup >= 0
+                && fs_is_rc_on(f, i, s_rdup, p)
+                && gi(us, i, 1) == 0
+                && gi(f.secret, i, 0) == 0 {
+                du' = du.push(i);
+            } else if jmp_xfer_ok(f, phis, p, i) {
+                xf' = xf.push(i);
+            } else {
+                ok' = false;
+            };
+        };
+    };
+    (r.ok, (r.su, r.sty, r.lds, r.ldg, r.lsl), (r.du, r.dr, r.xf))
+}
+
+local scan_phi_grp_uses(
+    f: IrFunc,
+    en: [Utf8String],
+    fc: int,
+    vb: [int],
+    dom: DomTree,
+    us: [int],
+    phis: [int],
+    nw: int,
+    syms: (int, int, int, int),
+) -> (bool, bool, ([int], [int], [int], [int], [int]), ([int], [int], [int], [int])) {
+    e: [int] = [];
+    sc = loop g {
+        initial .ok = true;
+        initial .bal = true;
+        initial .acc = (fill_ints(nw, 0), fill_ints(nw, -1), e, e, e);
+        initial .dups = e;
+        initial .drops = e;
+        initial .fin_d = e;
+        initial .fin_g = e;
+        while g < phis.len && ok;
+        p = gi(phis, g, -1);
+        (gok, acc1, rc1) = scan_one_phi_uses(f, en, fc, us, phis, g, nw, syms, acc);
+        (gdu, gdr, gxf) = rc1;
+        (bok, gf) = if gok then sa_verify_rc_balance(f, dom, p, gi(vb, p, -1), gdu, gdr, gxf) else (
+            false,
+            [],
+        );
+        fg2 = sa_push_all(fin_g, fill_ints(gf.len, g));
+        (ok', bal', acc', dups', drops', fin_d', fin_g') = (
+            gok,
+            bal && bok,
+            acc1,
+            sa_push_all(dups, gdu),
+            sa_push_all(drops, gdr),
+            sa_push_all(fin_d, gf),
+            fg2,
+        );
+    };
+    (sc.ok, sc.bal, sc.acc, (sc.dups, sc.drops, sc.fin_d, sc.fin_g))
+}
+
+local analyze_agg_phi_group(
+    f: IrFunc,
+    en: [Utf8String],
+    fc: int,
+    vb: [int],
+    dom: DomTree,
+    us: [int],
+    seed: int,
+) -> AggPhiPlan {
+    (gok, phis) = sa_collect_agg_phis(f, vb, seed);
+    syms = sa_rc_syms(en, fc);
+    (_, s_rdrop, _, _) = syms;
+    if !gok || s_rdrop < 0 { sa_empty_phi_plan() } else {
+        (eok, nw, pm, all_loc, edges, lbx, lst) = sa_collect_agg_edges(f, en, fc, vb, dom, us, phis);
+        if !eok { sa_empty_phi_plan() } else {
+            (sok, bal, u_acc, r_acc) = scan_phi_grp_uses(f, en, fc, vb, dom, us, phis, nw, syms);
+            (su, sty, lds, ld_g, lsl) = u_acc;
+            (dups, drops, fd, fg) = r_acc;
+            (cok, any_im, ord, def_k) = if sok then sa_check_phi_slots(
+                f,
+                edges,
+                all_loc,
+                nw,
+                pm,
+                syms,
+                su,
+                sty,
+            ) else (false, false, [], []);
+            pure_loc = all_loc && pm == 0 && !any_im;
+            if !cok || !(pure_loc || bal) then sa_empty_phi_plan() else AggPhiPlan(
+                ok: true,
+                phis:,
+                meta: (nw, pm),
+                syms:,
+                slots: (su, sty, ord, def_k),
+                lds: (lds, ld_g, lsl),
+                rcs: (dups, drops, if pure_loc then [] else fd, if pure_loc then [] else fg),
+                edges:,
+                locs: (lbx, lst),
+            )
+        }
+    }
+}
+
+local emit_edge_prep(f: IrFunc, vm: [int], a0: IrFunc, pl: AggPhiPlan, ed: AggPhiEdge) -> (IrFunc, [int]) {
+    (nw, pm) = pl.meta;
+    (su, sty, ord, def_k) = pl.slots;
+    (s_rdup, s_rdrop, s_idup, s_idrop) = pl.syms;
+    (_, ek, _, _, esrc) = ed.em;
+    (_, _, eim, eba) = ed.bm;
+    if ek == 1 {
+        a1 = loop sl {
+            initial .a = a0;
+            while sl < nw;
+            if gi(su, sl, 0) == 0 {
+                is_rc = bitAnd(shr(pm, sl), 1) != 0;
+                is_im = sa_slot_needs_idrop(f, pm, eim, eba, ed.sv, ed.st, s_idrop, sl);
+                if is_rc || is_im {
+                    (sym, hint) = if is_rc then (s_rdrop, IR_RC_DROP_INLINE) else (s_idrop, IR_INT_RC_GUARD);
+                    a' = emit_rc_call(a, sym, gi(vm, gi(ed.sv, sl, -1), -1), hint);
+                };
+            };
+        }.a;
+        (a1, for r in 0..<ord.len { gi(vm, gi(ed.sv, gi(ord, r, 0), -1), -1) })
+    } else {
+        ms = gi(vm, esrc, -1);
+        r = loop k {
+            initial .a = a0;
+            initial .vs: [int] = [];
+            while k < ord.len;
+            (sl, ty, dk) = (gi(ord, k, 0), gi(sty, gi(ord, k, 0), TY[#i64]), gi(def_k, k, 0));
+            (a1, lv) = fs_emit_raw(
+                a,
+                if ty == TY[#f64] then IR[#load_f64] else IR[#load_i64],
+                ms,
+                0,
+                0,
+                sl * 8,
+            );
+            a2 = a1 with { types = si(a1.types, lv, ty) };
+            a' = if dk != 0 {
+                (sym, hint) = if dk == 1 then (s_rdup, IR_RC_DUP_INLINE) else (s_idup, IR_INT_RC_GUARD);
+                emit_rc_call(a2, sym, lv, hint)
+            } else { a2 };
+            vs' = vs.push(lv);
+        };
+        (emit_rc_call(r.a, s_rdrop, ms, IR_RC_DROP_INLINE), r.vs)
+    }
+}
+
+local plan_agg_phi_vmap(f: IrFunc, pl: AggPhiPlan, dead: [int], fin_g: [int], jmp_c: [int]) -> (
+    [int],
+    [int],
+) {
+    (nw, pm) = pl.meta;
+    (su, _, ord, def_k) = pl.slots;
+    (lds, ld_g, lsl) = pl.lds;
+    (_, _, _, s_id) = pl.syms;
+    (n, k_ord, nd_em) = (f.ops.len, ord.len, count_nz(def_k));
+    p = loop i {
+        initial .vm = fill_ints(n, -1);
+        initial .bps = fill_ints(pl.phis.len * k_ord, -1);
+        initial .c = 0;
+        while i < n;
+        pg = sroa_idx_of(pl.phis, i);
+        if pg >= 0 {
+            b2 = loop r {
+                initial .b = bps;
+                while r < k_ord;
+                b' = si(b, pg * k_ord + r, c + r);
+            }.b;
+            (bps', c') = (b2, c + k_ord);
+        } else if gi(fin_g, i, -1) >= 0 {
+            c' = c + nd_em;
+        } else if gi(dead, i, 0) != 0 {
+            c' = c;
+        } else if gi(jmp_c, i, 0) > 0 {
+            ex = loop e {
+                initial .ec = 0;
+                while e < pl.edges.len;
+                ed = pl.edges[e];
+                (_, ek, _, ji, _) = ed.em;
+                (_, _, eim, eba) = ed.bm;
+                if ji == i {
+                    ec' = ec
+                        + if ek == 2 { 0 } else if ek == 1 {
+                            loop sl {
+                                initial .sc = 0;
+                                while sl < nw;
+                                need = gi(su, sl, 0) == 0
+                                    && (bitAnd(shr(pm, sl), 1) != 0
+                                        || sa_slot_needs_idrop(f, pm, eim, eba, ed.sv, ed.st, s_id, sl));
+                                sc' = sc + (if need then 1 else 0);
+                            }.sc
+                        } else { 1 + k_ord + nd_em };
+                };
+            }.ec;
+            (vm', c') = (si(vm, i, c + ex), c + ex + 1);
+        } else {
+            (vm', c') = (si(vm, i, c), c + 1);
+        };
+    };
+    vm = loop r {
+        initial .m = p.vm;
+        while r < lds.len;
+        m' = si(m, gi(lds, r, 0), gi(p.bps, gi(ld_g, r, 0) * k_ord + sroa_idx_of(ord, gi(lsl, r, 0)), -1));
+    }.m;
+    (vm, p.bps)
+}
+
+local emit_agg_jmp(f: IrFunc, vm: [int], bps: [int], pl: AggPhiPlan, a: IrFunc, idx: int) -> IrFunc {
+    (_, _, ord, _) = pl.slots;
+    (k_ord, ps, pl0, nps) = (ord.len, gi(f.a1, idx, 0), gi(f.a2, idx, 0), a.phi_dsts.len);
+    kp = loop q {
+        initial .ds = a.phi_dsts;
+        initial .ss = a.phi_srcs;
+        while q < pl0;
+        od = gi(f.phi_dsts, ps + q, -1);
+        if sroa_idx_of(pl.phis, od) < 0 {
+            (ds', ss') = (ds.push(gi(vm, od, -1)), ss.push(gi(vm, gi(f.phi_srcs, ps + q, -1), -1)));
+        };
+    };
+    er = loop e {
+        initial .ca = a with { phi_dsts = kp.ds, phi_srcs = kp.ss };
+        while e < pl.edges.len;
+        ed = pl.edges[e];
+        (dg, ek, sg, ji, _) = ed.em;
+        if ji == idx {
+            (ca1, vs) = if ek == 2 then (
+                ca,
+                for r in 0..<k_ord { gi(bps, sg * k_ord + r, -1) },
+            ) else emit_edge_prep(f, vm, ca, pl, ed);
+            ap = loop r {
+                initial .ds = ca1.phi_dsts;
+                initial .ss = ca1.phi_srcs;
+                while r < k_ord;
+                (ds', ss') = (ds.push(gi(bps, dg * k_ord + r, -1)), ss.push(gi(vs, r, -1)));
+            };
+            ca' = ca1 with { phi_dsts = ap.ds, phi_srcs = ap.ss };
+        };
+    }.ca;
+    nl_p = er.phi_dsts.len - nps;
+    (aj, _) = fs_emit_raw(
+        er,
+        IR[#jmp],
+        gi(f.a0, idx, 0),
+        if nl_p > 0 then nps else 0,
+        nl_p,
+        gi(f.imm, idx, 0),
+    );
+    aj with { secret = si(aj.secret, aj.ops.len - 1, gi(f.secret, idx, 0)) }
+}
+
+local rewrite_agg_phi_group(f: IrFunc, pl: AggPhiPlan) -> IrFunc {
+    (_, sty, ord, def_k) = pl.slots;
+    (lds, _, _) = pl.lds;
+    (dups, drops, fin_drops, fin_dr_g) = pl.rcs;
+    (lbx, lst) = pl.locs;
+    (_, s_rd, _, s_id) = pl.syms;
+    (n, k_ord) = (f.ops.len, ord.len);
+    d0 = sa_mark_m(sa_mark_m(sa_mark_m(fill_ints(n, 0), pl.phis, 1), dups, 1), drops, 1);
+    dead = sa_mark_m(sa_mark_m(sa_mark_m(d0, lds, 1), lbx, 1), lst, 1);
+    fin_g = loop k {
+        initial .m = fill_ints(n, -1);
+        while k < fin_drops.len;
+        m' = si(m, gi(fin_drops, k, 0), gi(fin_dr_g, k, -1));
+    }.m;
+    jmp_c = loop e {
+        initial .m = fill_ints(n, 0);
+        while e < pl.edges.len;
+        (_, _, _, ji, _) = pl.edges[e].em;
+        m' = si(m, ji, gi(m, ji, 0) + 1);
+    }.m;
+    (vm, bps) = plan_agg_phi_vmap(f, pl, dead, fin_g, jmp_c);
+    loop b {
+        initial .acc = rc_clear_ops(f) with { num_blocks = 0, block_start = [], block_len = [] };
+        while b < f.num_blocks;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        a2 = loop k {
+            initial .a = acc;
+            while k < bl;
+            idx = bs + k;
+            pg = sroa_idx_of(pl.phis, idx);
+            if pg >= 0 {
+                a' = loop r {
+                    initial .ca = a;
+                    while r < k_ord;
+                    (ca1, nv) = fs_emit_raw(ca, IR[#block_param], 0, 0, 0, 0);
+                    ca' = ca1 with { types = si(ca1.types, nv, gi(sty, gi(ord, r, 0), TY[#i64])) };
+                }.ca;
+            } else if gi(fin_g, idx, -1) >= 0 {
+                a' = emit_slot_drops(a, def_k, bps, gi(fin_g, idx, 0) * k_ord, s_rd, s_id);
+            } else if gi(dead, idx, 0) != 0 {
+                a' = a;
+            } else if gi(jmp_c, idx, 0) > 0 {
+                a' = emit_agg_jmp(f, vm, bps, pl, a, idx);
+            } else {
+                a' = rc_push_inst(f, vm, a, idx);
+            };
+        }.a;
+        nl = a2.ops.len - ns;
+        acc' = if nl > 0 then a2 with {
+            num_blocks = a2.num_blocks + 1,
+            block_start = a2.block_start.push(ns),
+            block_len = a2.block_len.push(nl),
+        } else a2;
+    }.acc
+}
+
+local run_stack_agg_step(f: IrFunc, en: [Utf8String], fc: int) -> (
+    IrFunc,
+    StackAggStats,
+    bool,
+) = match ir_build_block_map(f) {
+    #invalidIr -> (f, sa_stats_zero(), false),
+    vb -> match ir_build_dom_tree(f) {
+        #invalidIr -> (f, sa_stats_zero(), false),
+        dom -> {
+            us = rc_count_uses(f);
+            r = loop i {
+                initial .hit = false;
+                initial .out = f;
+                initial .st = sa_stats_zero();
+                while i < f.ops.len && !hit;
+                if gi(f.ops, i, -1) == IR[#block_param] {
+                    pl = analyze_agg_phi_group(f, en, fc, vb, dom, us, i);
+                    if pl.ok {
+                        cand = rewrite_agg_phi_group(f, pl);
+                        if ir_validate(cand) is [int] {
+                            (lds, _, _) = pl.lds;
+                            (dups, drops, _, _) = pl.rcs;
+                            (lbx, lst) = pl.locs;
+                            st1 = StackAggStats(
+                                boxes_eliminated: lbx.len,
+                                phis_scalarized: pl.phis.len,
+                                loads_scalarized: lds.len,
+                                stores_eliminated: lst.len,
+                                rc_ops_eliminated: dups.len + drops.len,
+                                fns_skipped_cryptosafe: 0,
+                            );
+                            (hit', out', st') = (true, cand, st1);
+                        };
+                    };
+                };
+            };
+            (r.out, r.st, r.hit)
+        },
+    },
+};
+
+/// Runs fixpoint zero-aliasing SROA stack-aggregate scalarization on [irf], skipping `@cryptosafe`.
+optimize_sroa_stack_agg_fn(irf: IrFunc, exts: ExtPool, fn_cnt: int) -> (IrFunc, StackAggStats) {
+    if irf.cryptosafe { (irf, sa_stats_zero() with { fns_skipped_cryptosafe = 1 }) } else if irf.ops.len == 0
+        || irf.num_blocks <= 0 { (irf, sa_stats_zero()) } else {
+        fp = loop step {
+            initial .cur = irf;
+            initial .tot = sa_stats_zero();
+            initial .go = true;
+            while step < 32 && go;
+            (nxt, st1, ch) = run_stack_agg_step(cur, exts.names, fn_cnt);
+            (cur', tot', go') = if ch then (nxt, sa_stats_add(tot, st1), true) else (cur, tot, false);
+        };
+        (fp.cur, fp.tot)
+    }
+}
+
+/// Runs [optimize_sroa_stack_agg_fn] across every `IrFunc` in [irs], aggregating [StackAggStats].
+optimize_sroa_stack_agg_workspace(irs: [IrFunc], exts: ExtPool, fn_cnt: int) -> ([IrFunc], StackAggStats) {
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = sa_stats_zero();
+        while i < irs.len;
+        (opt_fn, st) = optimize_sroa_stack_agg_fn(irs[i], exts, fn_cnt);
+        (out', tot') = (out.push(opt_fn), sa_stats_add(tot, st));
+    };
+    (res.out, res.tot)
+}

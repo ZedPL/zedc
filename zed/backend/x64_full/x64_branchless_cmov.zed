@@ -1,0 +1,500 @@
+//! Branchless Low-ZIR if-conversion pass (`zed/backend/x64_full/x64_branchless_cmov.zed`).
+//!
+//! Pure module (`PortCaps = []`). Converts short, pure, trap-free `if c then a else b` diamonds (`i64`/`f64`,
+//! 1..6 targets, return-diamonds, nested `else if`) into straight-line `IR[#select]` (`cmp/test + cmovcc`)
+//! before register allocation. Skips `@cryptosafe` functions verbatim; fails closed.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_validate.{ir_build_block_map, ir_validate};
+import lower_bigint.{BI_RELOC, is_checked_int_op};
+import shrink_wrap.{x64_count_block_preds};
+
+/// Thresholds and sentinel constants for branchless Low-ZIR if-conversion.
+X64_BCMOV_K = {
+    #none -> -1,
+    #kind_join -> 1,
+    #kind_ret -> 2,
+    #max_arm_ops -> 6,
+    #max_comb_ops -> 8,
+    #max_phis -> 6,
+    #max_sites -> 32,
+    #cc_max -> 15,
+};
+
+local struct IrB { ops: [int], tys: [int], a0: [int], a1: [int], a2: [int], imm: [int], sec: [int] }
+
+/// Verified Low-ZIR diamond conversion site rooted at `br_if` in block `parent` (`kind == 0` = none).
+struct X64BranchlessSite {
+    kind: int,
+    parent: int,
+    cond: int,
+    tb: int,
+    eb: int,
+    join: int,
+    fuse_join: bool,
+    phi_dsts: [int],
+    then_srcs: [int],
+    else_srcs: [int],
+}
+
+local mk_s(
+    k: int,
+    p: int,
+    c: int,
+    t: int,
+    e: int,
+    j: int,
+    f: bool,
+    d: [int],
+    ts: [int],
+    es: [int],
+) -> X64BranchlessSite = X64BranchlessSite(
+    kind: k,
+    parent: p,
+    cond: c,
+    tb: t,
+    eb: e,
+    join: j,
+    fuse_join: f,
+    phi_dsts: d,
+    then_srcs: ts,
+    else_srcs: es,
+);
+
+local no_site() -> X64BranchlessSite = mk_s(0, -1, -1, -1, -1, -1, false, [], [], []);
+
+local ir_p(a: IrB, op: int, ty: int, u0: int, u1: int, u2: int, im: int, sc: int) -> (IrB, int) = (
+    IrB(
+        ops: a.ops.push(op),
+        tys: a.tys.push(ty),
+        a0: a.a0.push(u0),
+        a1: a.a1.push(u1),
+        a2: a.a2.push(u2),
+        imm: a.imm.push(im),
+        sec: a.sec.push(sc),
+    ),
+    a.ops.len,
+);
+
+local blk_starts(bl: [int]) -> [int] = loop b {
+    initial .out: [int] = [];
+    initial .c = 0;
+    while b < bl.len;
+    out*.push(c);
+    c' = c + gi(bl, b, 0);
+}.out;
+
+local has_int(xs: [int], v: int) -> bool = loop j {
+    initial .hit = false;
+    while j < xs.len && !hit;
+    if gi(xs, j, -1) == v {
+        hit' = true;
+    };
+}.hit;
+
+local ir_build_fn(fn: IrFunc, bl: [int], a: IrB, ca: [int], pd: [int], ps: [int]) -> IrFunc = IrFunc(
+    cryptosafe: fn.cryptosafe,
+    host_features: fn.host_features,
+    num_blocks: bl.len,
+    block_start: blk_starts(bl),
+    block_len: bl,
+    ops: a.ops,
+    types: a.tys,
+    a0: a.a0,
+    a1: a.a1,
+    a2: a.a2,
+    imm: a.imm,
+    secret: a.sec,
+    call_args: ca,
+    phi_dsts: pd,
+    phi_srcs: ps,
+);
+
+/// Returns `true` iff instruction [idx] in [fn] is pure, side-effect-free, and safe to speculate.
+x64_bcmov_op_is_pure(fn: IrFunc, idx: int) -> bool {
+    none = X64_BCMOV_K[#none];
+    (op, im, ty) = (gi(fn.ops, idx, none), gi(fn.imm, idx, 0), gi(fn.types, idx, none));
+    pure_op = op == IR[#const_i64]
+        || op == IR[#const_f64]
+        || op == IR[#rodata_f64]
+        || op >= IR[#add] && op <= IR[#mul]
+        || op >= IR[#and] && op <= IR[#select]
+        || op >= IR[#fadd] && op <= IR[#fmul]
+        || op == IR[#fcmp]
+        || op == IR[#i2f]
+        || op >= IR[#popcnt] && op <= IR[#tzcnt]
+        || op == IR[#f64_to_bits]
+        || op == IR[#f64_from_bits];
+    chk_ok = !is_checked_int_op(op) || im != BI_RELOC[#ir_int_checked];
+    cc_ok = op != IR[#cmp] || gi(fn.a2, idx, none) >= 0 && gi(fn.a2, idx, none) <= X64_BCMOV_K[#cc_max];
+    pure_op && chk_ok && cc_ok && (ty == TY[#i64] || ty == TY[#f64]) && gi(fn.secret, idx, 0) == 0
+}
+
+local arm_body_pure(fn: IrFunc, start: int, len: int) -> bool = if len < 0
+    || len > X64_BCMOV_K[#max_arm_ops]
+    || start < 0
+    || start + len > fn.ops.len { false } else {
+    loop k {
+        initial .ok = true;
+        while k < len && ok;
+        if !x64_bcmov_op_is_pure(fn, start + k) {
+            ok' = false;
+        };
+    }.ok
+};
+
+local is_scalar_val(fn: IrFunc, v: int) -> bool {
+    ty = gi(fn.types, v, X64_BCMOV_K[#none]);
+    v >= 0 && v < fn.ops.len && (ty == TY[#i64] || ty == TY[#f64])
+}
+
+local can_fuse_join(fn: IrFunc, preds: [int], parent: int, join: int, dsts: [int]) -> bool {
+    if join <= 0 || join <= parent || gi(preds, join, 0) != 2 { false } else {
+        (jst, jln) = (gi(fn.block_start, join, 0), gi(fn.block_len, join, 0));
+        bp_cnt = loop k {
+            initial .c = 0;
+            while k < jln && gi(fn.ops, jst + k, -1) == IR[#block_param];
+            c' = c + 1;
+        }.c;
+        bp_cnt == dsts.len
+            && loop k {
+                initial .ok = true;
+                while k < bp_cnt && ok;
+                if !has_int(dsts, jst + k) {
+                    ok' = false;
+                };
+            }.ok
+    }
+}
+
+/// Matches phi edges from `tb` and `eb` to `join` (in any order).
+local match_join_phis(fn: IrFunc, pts: int, ptl: int, pes: int, pel: int) -> (bool, [int], [int], [int]) {
+    none = X64_BCMOV_K[#none];
+    if ptl != pel
+        || ptl < 0
+        || ptl > X64_BCMOV_K[#max_phis]
+        || pts < 0
+        || pts + ptl > fn.phi_dsts.len
+        || pes < 0
+        || pes + pel > fn.phi_dsts.len { (false, [], [], []) } else {
+        st = loop k {
+            initial .ok = true;
+            initial .ds: [int] = [];
+            initial .ts: [int] = [];
+            initial .es: [int] = [];
+            while k < ptl && ok;
+            (d, tx) = (gi(fn.phi_dsts, pts + k, none), gi(fn.phi_srcs, pts + k, none));
+            ej = loop j {
+                initial .f = none;
+                while j < pel && f < 0;
+                if gi(fn.phi_dsts, pes + j, none) == d {
+                    f' = j;
+                };
+            }.f;
+            ex = if ej >= 0 then gi(fn.phi_srcs, pes + ej, none) else none;
+            dty = gi(fn.types, d, none);
+            ty_ok = is_scalar_val(fn, d)
+                && is_scalar_val(fn, tx)
+                && is_scalar_val(fn, ex)
+                && gi(fn.types, tx, none) == dty
+                && gi(fn.types, ex, none) == dty;
+            if has_int(ds, d) || ej < 0 || !ty_ok {
+                ok' = false;
+            } else {
+                (ds', ts', es') = (ds.push(d), ts.push(tx), es.push(ex));
+            };
+        };
+        if st.ok then (true, st.ds, st.ts, st.es) else (false, [], [], [])
+    }
+}
+
+/// Checks terminators [tti]/[eti] of pure arms `tb`/`eb` for return-diamond or join-diamond match.
+local inspect_terms(
+    fn: IrFunc,
+    preds: [int],
+    p: int,
+    cond: int,
+    tb: int,
+    eb: int,
+    tti: int,
+    eti: int,
+) -> X64BranchlessSite {
+    none = X64_BCMOV_K[#none];
+    (top_t, top_e) = (gi(fn.ops, tti, none), gi(fn.ops, eti, none));
+    if top_t == IR[#ret] && top_e == IR[#ret] {
+        (vt, ve) = (gi(fn.a0, tti, none), gi(fn.a0, eti, none));
+        if is_scalar_val(fn, vt)
+            && is_scalar_val(fn, ve)
+            && gi(fn.types, vt, none) == gi(fn.types, ve, none) {
+            mk_s(X64_BCMOV_K[#kind_ret], p, cond, tb, eb, none, false, [], [vt], [ve])
+        } else { no_site() }
+    } else if top_t == IR[#jmp] && top_e == IR[#jmp] {
+        join = gi(fn.a0, tti, none);
+        bad_j = join != gi(fn.a0, eti, none)
+            || join < 0
+            || join >= fn.num_blocks
+            || join == p
+            || join == tb
+            || join == eb;
+        if bad_j { no_site() } else {
+            (ok_p, ds, ts, es) = match_join_phis(
+                fn,
+                gi(fn.a1, tti, 0),
+                gi(fn.a2, tti, 0),
+                gi(fn.a1, eti, 0),
+                gi(fn.a2, eti, 0),
+            );
+            if !ok_p { no_site() } else {
+                fj = can_fuse_join(fn, preds, p, join, ds);
+                mk_s(X64_BCMOV_K[#kind_join], p, cond, tb, eb, join, fj, ds, ts, es)
+            }
+        }
+    } else { no_site() }
+}
+
+/// Checks if `br_if` at block [p] forms a convertible join-diamond or return-diamond.
+local inspect_parent(fn: IrFunc, preds: [int], p: int) -> X64BranchlessSite {
+    none = X64_BCMOV_K[#none];
+    (pst, pln) = (gi(fn.block_start, p, 0), gi(fn.block_len, p, 0));
+    ti = pst + pln - 1;
+    if pln < 1 || gi(fn.ops, ti, none) != IR[#br_if] { no_site() } else {
+        (cond, tb, eb) = (gi(fn.a0, ti, none), gi(fn.a1, ti, none), gi(fn.a2, ti, none));
+        ok_hdr = cond >= 0
+            && cond < fn.ops.len
+            && gi(fn.types, cond, none) == TY[#i64]
+            && tb > p
+            && eb > p
+            && tb != eb
+            && gi(preds, tb, 0) == 1
+            && gi(preds, eb, 0) == 1;
+        if !ok_hdr { no_site() } else {
+            (tst, tln) = (gi(fn.block_start, tb, 0), gi(fn.block_len, tb, 0));
+            (est, eln) = (gi(fn.block_start, eb, 0), gi(fn.block_len, eb, 0));
+            (at, ae) = (tln - 1, eln - 1);
+            if tln < 1
+                || eln < 1
+                || at + ae > X64_BCMOV_K[#max_comb_ops]
+                || !arm_body_pure(fn, tst, at)
+                || !arm_body_pure(fn, est, ae) { no_site() } else {
+                inspect_terms(fn, preds, p, cond, tb, eb, tst + at, est + ae)
+            }
+        }
+    }
+}
+
+/// Emits a branchless scalar select for `(cond_n, tx_n, ex_n)` of type [ty], folding `{0, 1}` bools.
+local emit_sel(fn: IrFunc, o0: IrB, co: int, cn: int, to: int, tn: int, eo: int, en: int, ty: int) -> (
+    IrB,
+    int,
+) {
+    if tn == en { (o0, tn) } else if ty == TY[#f64] {
+        (o1, bt) = ir_p(o0, IR[#f64_to_bits], TY[#i64], tn, 0, 0, 0, 0);
+        (o2, be) = ir_p(o1, IR[#f64_to_bits], TY[#i64], en, 0, 0, 0, 0);
+        (o3, sb) = ir_p(o2, IR[#select], TY[#i64], cn, bt, be, 0, 0);
+        ir_p(o3, IR[#f64_from_bits], TY[#f64], sb, 0, 0, 0, 0)
+    } else if (gi(fn.ops, co, -1) == IR[#fcmp] || gi(fn.ops, co, -1) == IR[#cmp] && gi(fn.imm, co, 0) == 0)
+        && gi(fn.ops, to, -1) == IR[#const_i64]
+        && gi(fn.ops, eo, -1) == IR[#const_i64] {
+        (vt, ve) = (gi(fn.imm, to, -1), gi(fn.imm, eo, -1));
+        if vt == 1 && ve == 0 { (o0, cn) } else if vt == 0 && ve == 1 {
+            (o1, k1) = ir_p(o0, IR[#const_i64], TY[#i64], 0, 0, 0, 1, 0);
+            ir_p(o1, IR[#xor], TY[#i64], cn, k1, 0, 0, 0)
+        } else { ir_p(o0, IR[#select], TY[#i64], cn, tn, en, 0, 0) }
+    } else { ir_p(o0, IR[#select], TY[#i64], cn, tn, en, 0, 0) }
+}
+
+local struct EmitState { o: IrB, o2n: [int], ca: [int], rpd: [int], rps: [int], ps_new: [int] }
+
+/// Copies instruction range `[lo .. hi)` into [st], remapping SSA uses, block targets, calls, and phis.
+local copy_inst_range(fn: IrFunc, bmap: [int], st0: EmitState, lo: int, hi: int) -> EmitState = loop {
+    initial k = lo;
+    initial .st = st0;
+    while k < hi;
+    op = gi(fn.ops, k, 0);
+    (u0, u1, u2) = (gi(fn.a0, k, 0), gi(fn.a1, k, 0), gi(fn.a2, k, 0));
+    r0 = if op == IR[#jmp] then gi(bmap, u0, u0) else if ir_uses_a0(op) then gi(st.o2n, u0, u0) else u0;
+    (r1, ca1, rpd1, rps1, psn1) = if op == IR[#br_if] {
+        (gi(bmap, u1, u1), st.ca, st.rpd, st.rps, st.ps_new)
+    } else if ir_uses_call_args(op) {
+        c_st = st.ca.len;
+        ca_n = loop j {
+            initial .c = st.ca;
+            while j < u2;
+            c*.push(gi(fn.call_args, u1 + j, -1));
+        }.c;
+        (c_st, ca_n, st.rpd, st.rps, st.ps_new)
+    } else if op == IR[#jmp] {
+        p_st = st.rpd.len;
+        pm = loop j {
+            initial .d = st.rpd;
+            initial .s = st.rps;
+            initial .f = st.ps_new;
+            while j < u2;
+            d*.push(gi(fn.phi_dsts, u1 + j, -1));
+            s*.push(gi(fn.phi_srcs, u1 + j, -1));
+            f*.push(0);
+        };
+        (p_st, st.ca, pm.d, pm.s, pm.f)
+    } else if ir_uses_a1(op) { (gi(st.o2n, u1, u1), st.ca, st.rpd, st.rps, st.ps_new) } else {
+        (u1, st.ca, st.rpd, st.rps, st.ps_new)
+    };
+    r2 = if op == IR[#br_if] then gi(bmap, u2, u2) else if ir_uses_a2(op) then gi(st.o2n, u2, u2) else u2;
+    (o1, nid) = ir_p(st.o, op, gi(fn.types, k, 0), r0, r1, r2, gi(fn.imm, k, 0), gi(fn.secret, k, 0));
+    st' = EmitState(o: o1, o2n: si(st.o2n, k, nid), ca: ca1, rpd: rpd1, rps: rps1, ps_new: psn1);
+    k' = k + 1;
+}.st;
+
+/// Emits merged `parent` block: prefix + hoisted `tb`/`eb` bodies + `select`s + fused `join` or `jmp`/`ret`.
+local emit_merged_parent(fn: IrFunc, bmap: [int], site: X64BranchlessSite, st0: EmitState) -> EmitState {
+    (pst, pln) = (gi(fn.block_start, site.parent, 0), gi(fn.block_len, site.parent, 0));
+    (tst, tln) = (gi(fn.block_start, site.tb, 0), gi(fn.block_len, site.tb, 0));
+    (est, eln) = (gi(fn.block_start, site.eb, 0), gi(fn.block_len, site.eb, 0));
+    st1 = copy_inst_range(fn, bmap, st0, pst, pst + pln - 1);
+    st2 = copy_inst_range(fn, bmap, st1, tst, tst + tln - 1);
+    st3 = copy_inst_range(fn, bmap, st2, est, est + eln - 1);
+    cond_n = gi(st3.o2n, site.cond, site.cond);
+    if site.kind == X64_BCMOV_K[#kind_ret] {
+        (to, eo) = (gi(site.then_srcs, 0, 0), gi(site.else_srcs, 0, 0));
+        (tn, en) = (gi(st3.o2n, to, to), gi(st3.o2n, eo, eo));
+        (o1, sv) = emit_sel(fn, st3.o, site.cond, cond_n, to, tn, eo, en, gi(fn.types, to, TY[#i64]));
+        (o2, _) = ir_p(o1, IR[#ret], TY[#i64], sv, 0, 0, 0, 0);
+        st3 with { o = o2 }
+    } else {
+        sel = loop k {
+            initial .o = st3.o;
+            initial .svs: [int] = [];
+            while k < site.phi_dsts.len;
+            (to, eo) = (gi(site.then_srcs, k, 0), gi(site.else_srcs, k, 0));
+            (tn, en) = (gi(st3.o2n, to, to), gi(st3.o2n, eo, eo));
+            dty = gi(fn.types, gi(site.phi_dsts, k, 0), TY[#i64]);
+            (o', sv) = emit_sel(fn, o, site.cond, cond_n, to, tn, eo, en, dty);
+            svs*.push(sv);
+        };
+        if site.fuse_join {
+            o2n_j = loop k {
+                initial .m = st3.o2n;
+                while k < site.phi_dsts.len;
+                m' = si(m, gi(site.phi_dsts, k, 0), gi(sel.svs, k, 0));
+            }.m;
+            (jst, jln) = (gi(fn.block_start, site.join, 0), gi(fn.block_len, site.join, 0));
+            copy_inst_range(fn, bmap, st3 with { o = sel.o, o2n = o2n_j }, jst + site.phi_dsts.len, jst + jln)
+        } else {
+            p_st = st3.rpd.len;
+            pm = loop k {
+                initial .d = st3.rpd;
+                initial .s = st3.rps;
+                initial .f = st3.ps_new;
+                while k < site.phi_dsts.len;
+                d*.push(gi(site.phi_dsts, k, -1));
+                s*.push(gi(sel.svs, k, -1));
+                f*.push(1);
+            };
+            (o2, _) = ir_p(
+                sel.o,
+                IR[#jmp],
+                TY[#i64],
+                gi(bmap, site.join, site.join),
+                p_st,
+                site.phi_dsts.len,
+                0,
+                0,
+            );
+            st3 with { o = o2, rpd = pm.d, rps = pm.s, ps_new = pm.f }
+        }
+    }
+}
+
+/// Applies one verified [X64BranchlessSite] rewrite to [fn], returning `(cand, ok)`.
+local rewrite_one_diamond(fn: IrFunc, site: X64BranchlessSite) -> (IrFunc, bool) {
+    nb = fn.num_blocks;
+    bm = loop b {
+        initial .m = fill_ints(nb, X64_BCMOV_K[#none]);
+        initial .cur = 0;
+        while b < nb;
+        del = b == site.tb || b == site.eb || site.fuse_join && b == site.join;
+        if !del {
+            (m', cur') = (si(m, b, cur), cur + 1);
+        };
+    }.m;
+    st0 = EmitState(
+        o: IrB(ops: [], tys: [], a0: [], a1: [], a2: [], imm: [], sec: []),
+        o2n: fill_ints(fn.ops.len, -1),
+        ca: [],
+        rpd: [],
+        rps: [],
+        ps_new: [],
+    );
+    fin = loop b {
+        initial .st = st0;
+        initial .nbl: [int] = [];
+        while b < nb;
+        if gi(bm, b, X64_BCMOV_K[#none]) >= 0 {
+            s0 = st.o.ops.len;
+            ns = if b == site.parent { emit_merged_parent(fn, bm, site, st) } else {
+                (bs, bl) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+                copy_inst_range(fn, bm, st, bs, bs + bl)
+            };
+            st' = ns;
+            nbl*.push(ns.o.ops.len - s0);
+        };
+    };
+    ca_f = for v in fin.st.ca { gi(fin.st.o2n, v, -1) };
+    pd_f = for v in fin.st.rpd { gi(fin.st.o2n, v, -1) };
+    ps_f = for k in 0..<fin.st.rps.len {
+        if gi(fin.st.ps_new, k, 0) != 0 then gi(fin.st.rps, k, -1) else gi(
+            fin.st.o2n,
+            gi(fin.st.rps, k, -1),
+            -1,
+        )
+    };
+    cand = ir_build_fn(fn, fin.nbl, fin.st.o, ca_f, pd_f, ps_f);
+    if ir_validate(cand) is [int] then (cand, true) else (fn, false)
+}
+
+/// Runs fail-closed branchless if-conversion on [fn], returning `(opt_fn, converted_count)`.
+x64_branchless_cmov_ir_counted(fn: IrFunc) -> (IrFunc, int) = if fn.cryptosafe
+    || fn.ops.len == 0
+    || fn.num_blocks < 2 { (fn, 0) } else {
+    st = loop step {
+        initial .cur = fn;
+        initial .cnt = 0;
+        initial .go = true;
+        while step < X64_BCMOV_K[#max_sites] && go && cur.num_blocks >= 2;
+        match ir_build_block_map(cur) {
+            #invalidIr -> {
+                go' = false;
+            },
+            _vblk -> {
+                preds = x64_count_block_preds(cur);
+                site = loop p {
+                    initial .s = no_site();
+                    while p < cur.num_blocks && s.kind == 0;
+                    cand = inspect_parent(cur, preds, p);
+                    if cand.kind > 0 {
+                        s' = cand;
+                    };
+                }.s;
+                if site.kind == 0 {
+                    go' = false;
+                } else {
+                    (nxt, ok) = rewrite_one_diamond(cur, site);
+                    if ok {
+                        (cur', cnt') = (nxt, cnt + 1);
+                    } else {
+                        go' = false;
+                    };
+                };
+            },
+        };
+    };
+    (st.cur, st.cnt)
+};
+
+/// Runs fail-closed branchless if-conversion on [fn], skipping `@cryptosafe` functions verbatim.
+x64_branchless_cmov_ir(fn: IrFunc) -> IrFunc {
+    (out, _) = x64_branchless_cmov_ir_counted(fn);
+    out
+}
