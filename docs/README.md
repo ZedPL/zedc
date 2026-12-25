@@ -1,15 +1,14 @@
 # Zed Compiler & Runtime Documentation
 
-This directory holds engineering documents, release notes, audit reports, interactive site assets, and the active roadmap for [`ZedPL/zedc`](https://github.com/ZedPL/zedc).
+This directory holds reference manuals, release notes, normative compiler specifications, interactive site assets, and artwork for [`ZedPL/zedc`](https://github.com/ZedPL/zedc).
 
 Long-form conceptual guides and walkthroughs live in the canonical **[`ZedPL/zedc` GitHub Wiki](https://github.com/ZedPL/zedc/wiki)** (`https://github.com/ZedPL/zedc.wiki.git`) rather than being duplicated in this repository.
 
 **Current Ground-Truth Status on `main`:**
-- **Coverage, Formal Soundness & Adversarial Fuzzing:** **`22/22` Rust crates closed** (`>= 95.00%` unrounded R/F/L coverage), **`1,327` zero-trust Lean 4 theorems** (`1,327` `#guard_msgs in #print axioms` guards, `1,358` definitions, `lean --trust=0 -DwarningAsError=true`, `v4.36.0`, through Wave 13), and **Wave 7 76-program 4-way differential SMT fuzzer** (`fuzz_wave7_sroa_smallstr_fastmod_*`).
-- **3-Binary `zedpl` Suite & Agent/Editor Tooling (`#110`):** Ships **`zedc`** (compiler/LSP/MCP), **`zedi`** (*"Jedi"* — standalone interpreter/JIT/REPL), and **`zedsh`** (shell), plus the LSP-backed MCP `2024-11-05` server (`zedc mcp`) exposing **20 tools** (7 core compiler/skill tools + **13 `lsp_*` semantic tools** including `lsp_ast_match`), `resources/*` (`zed://prompt/authoring`, `zed://docs/style-guide`, `zed://docs/cli-reference`, `zed://docs/tooling-sync`, `zed://grammar/full`, `zed://skills/index`, `zed://skills/<topic>`), and `prompts/*` (`zed-authoring`, `zed-style-guide`, `zed-engineering`, `zed-cli`, `zed-grammar`, `zed-skill`), backed by the RP-DAG incremental LSP file watcher and Rattle/Rain tooling (`zedc proof --audit --no-cache`, `zedc kernel-gate`, `zedc cache`, `zedc opt-audit`).
-- **Zero-LLVM / Zero-Xcode Native Cross-Compilation & Fast Pure-Zed Builds:** Built-in pure-Zed native backends and linkers (`zed/backend/link/`: ELF64, Mach-O 64 with ad-hoc SHA-256 `LC_CODE_SIGNATURE`, PE32+ with SEH/IAT, and Wasm32 WASI) cross-compile across all 7 targets (`x86_64`/`aarch64` Linux, macOS, Windows + `wasm32-wasi`) without LLVM, Xcode/`ld64`/`codesign`, or Windows SDK/`link.exe`, with fast pure-Zed self-compilation (`--backend pure-zed`, `ZED_COMPILE_JOBS=<N>`, hermetic `stage2 == stage3` fixpoint).
-- **Checked `[symbol]` Doc Links & 1-Command Agent Setup:** Intra-doc `[symbol]` links (`[param]`, `[field]`, `[Struct.field]`, `[Type]`, `[fn_name]`, `[module.symbol]`, `[#atom]`) are verified by `zedc doc --test --strict-links` and resolved live by `zedc lsp` (`definition`/`hover`/`documentLink`); `zedc mcp install` idempotently configures the 20-tool `zed` MCP server across 12 AI coding agent harnesses on Linux, macOS, and Windows.
-- **Performance & Correctness Waves (`#111`–`#144`):** `118.59x` multi-level nested-record `Theta` SROA + loop-depth hot inlining, `42.53x` serial `ParBool` fast path + 64B cache-padded `HeartbeatDeque` + zero-copy tiled wavefront, `12.33x` inline 112-bit register `SmallStr`/`SmallBytes` slicing, `BiMap .inv` UFCS resolution & constant-folding, `O(N)` `ArrayPush` `flatMap` + direct-array `SeqOrderedValues` elision, `FlatMap`/`PMap`/`PVec`/`PAM` unique-owner fast paths, and `O(1)` undo-trail `ScopeStack` + `O(log F)` foreign lookup + CSR `scope_edges` + zero-alloc export hashing.
+- **Pure-Zed Self-Hosted Compiler & Zero-Trust Formal Soundness:** Pure-Zed self-hosted compiler (`zedc`) verified by hermetic bit-identical self-hosting fixpoints, strict zero-leak Perceus runtime auditing (`ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1`), and **300+ zero-trust Lean 4.36.0 proof files** (`lean --trust=0 -DwarningAsError=true`).
+- **3-Binary `zedpl` Suite & Agent/Editor Tooling:** Ships **`zedc`** (compiler/LSP/MCP), **`zedi`** (*"Jedi"* — standalone interpreter/JIT/REPL), and **`zedsh`** (shell), plus the LSP-backed MCP `2024-11-05` server (`zedc mcp`) exposing **20 tools** (7 core compiler/skill tools + **13 `lsp_*` semantic tools** including `lsp_ast_match`), `resources/*` (`zed://prompt/authoring`, `zed://docs/style-guide`, `zed://docs/cli-reference`, `zed://docs/tooling-sync`, `zed://grammar/full`, `zed://skills/index`, `zed://skills/<topic>`), and `prompts/*` (`zed-authoring`, `zed-style-guide`, `zed-engineering`, `zed-cli`, `zed-grammar`, `zed-skill`).
+- **Zero-LLVM / Zero-Xcode Native Cross-Compilation & Fast Pure-Zed Builds:** Built-in pure-Zed native backends and linkers (`zed/backend/link/`: ELF64, Mach-O 64 with ad-hoc SHA-256 `LC_CODE_SIGNATURE`, PE32+ with SEH/IAT, and Wasm32 WASI) cross-compile across Linux, macOS, Windows, and `wasm32-wasi` without LLVM, Xcode/`ld64`/`codesign`, or Windows SDK/`link.exe`.
+- **Checked `[symbol]` Doc Links & 1-Command Agent Setup:** Intra-doc `[symbol]` links (`[param]`, `[field]`, `[Struct.field]`, `[Type]`, `[fn_name]`, `[module.symbol]`, `[#atom]`) are verified by `zedc doc --test --strict-links` and resolved live by `zedc lsp` (`definition`/`hover`/`documentLink`); `zedc mcp install` idempotently configures the `zed` MCP server across 46 AI coding agent harnesses on Linux, macOS, and Windows.
 
 ---
 
@@ -20,36 +19,32 @@ Long-form conceptual guides and walkthroughs live in the canonical **[`ZedPL/zed
 3. **[Language Guide](https://github.com/ZedPL/zedc/wiki/Language-Guide)** — Authoritative quick-reference for writing idiomatic, compiler-verified Zed (`DotAssign` canonical syntax).
 4. **[Features](https://github.com/ZedPL/zedc/wiki/Features)** — Inverted-pyramid catalog of Zed's language, zero-RAM cross-function fusion, verification, numeric formats, and hardware targets.
 5. **[Command-Line Options](https://github.com/ZedPL/zedc/wiki/Command-Line-Options)** — Complete CLI switches, subcommands, and environment-variable reference for `zedc`, `zedi`, and `zedsh`.
-6. **[Partial Evaluation](https://github.com/ZedPL/zedc/wiki/Partial-Evaluation)** — Concrete before/after guide unifying static/dynamic checking, `mix` staging, Futamura projections, `TargetSpec` runtime collapse (`< 1 MB` / `536 B`), units, and ML compiler-pushdown.
-7. **[Unified Memory Plan](https://github.com/ZedPL/zedc/wiki/Unified-Memory-Plan)** — Unified compile-time Perceus elision, certified RC specialization, inter-procedural SROA, scoped bump `RegionArena`, and cross-function allocation-eliding fusion.
-8. **[Motivations and Design Philosophy Behind Zed](https://github.com/ZedPL/zedc/wiki/Motivations-and-Design-Philosophy-Behind-Zed)** — Architectural walkthrough of design goals `G1`–`G10`, Three-Tier Acyclic DDGs, `PerceusResource`, set-theoretic refinement types, EOP without monads, and CWE/CVE elimination.
-9. **[Tooling & MCP](https://github.com/ZedPL/zedc/wiki/Tooling-and-MCP)** — Complete guide to `zedc`'s developer tooling, canonical formatter, checked documentation engine, `zedc mcp install`, and the 20-tool LSP-backed MCP `2024-11-05` server.
-10. **[Verification & Formal Proofs](https://github.com/ZedPL/zedc/wiki/Verification)** — End-to-end verification architecture (zero-trust Lean 4 theorems, `zed-verify` replay, 4-way parity, and adversarial SMT fuzzing).
-11. **[Bootstrapping](https://github.com/ZedPL/zedc/wiki/Bootstrapping)** — Reproducible self-rebuild (6 native targets + `wasm32-wasip1`), 7-target cross-compilation, and hermetic Wheeler-DDC fixpoint verification.
-12. **[Fuzzing & Concolic Testing](https://github.com/ZedPL/zedc/wiki/Fuzzing-and-Concolic-Testing)** — Structure-aware compiler and binary-format fuzzing, deterministic VOPR simulation (`zedc sim`), and pure-Zed concolic SMT testing.
-13. **[Wiki Sidebar Index](https://github.com/ZedPL/zedc/wiki/_Sidebar)** — Canonical navigation sidebar ordering all Wiki guides and companion `ZedPL/*` links.
+6. **[Zedi and Zedsh](https://github.com/ZedPL/zedc/wiki/Zedi-and-Zedsh)** — Practical guide and Bash-to-Zed migration examples for `zedi` and `zedsh`.
+7. **[Partial Evaluation](https://github.com/ZedPL/zedc/wiki/Partial-Evaluation)** — Concrete before/after guide unifying static/dynamic checking, `mix` staging, Futamura projections, `TargetSpec` runtime collapse (`< 1 MB` / `536 B`), units, and ML compiler-pushdown.
+8. **[Unified Memory Plan](https://github.com/ZedPL/zedc/wiki/Unified-Memory-Plan)** — Unified compile-time Perceus elision, certified RC specialization, inter-procedural SROA, scoped bump `RegionArena`, and cross-function allocation-eliding fusion.
+9. **[Motivations and Design Philosophy Behind Zed](https://github.com/ZedPL/zedc/wiki/Motivations-and-Design-Philosophy-Behind-Zed)** — Architectural walkthrough of design goals `G1`–`G10`, Three-Tier Acyclic DDGs, `PerceusResource`, set-theoretic refinement types, EOP without monads, and CWE/CVE elimination.
+10. **[Tooling & MCP](https://github.com/ZedPL/zedc/wiki/Tooling-and-MCP)** — Complete guide to `zedc`'s developer tooling, canonical formatter, checked documentation engine, `zedc mcp install`, and the 20-tool LSP-backed MCP `2024-11-05` server.
+11. **[Verification & Formal Proofs](https://github.com/ZedPL/zedc/wiki/Verification)** — End-to-end verification architecture (zero-trust Lean 4 theorems, `zed-verify` replay, 4-way parity, and adversarial SMT fuzzing).
+12. **[Bootstrapping](https://github.com/ZedPL/zedc/wiki/Bootstrapping)** — Reproducible self-rebuild across native targets + `wasm32-wasi`, cross-compilation, and hermetic Wheeler-DDC fixpoint verification.
+13. **[Fuzzing & Concolic Testing](https://github.com/ZedPL/zedc/wiki/Fuzzing-and-Concolic-Testing)** — Structure-aware compiler and binary-format fuzzing, deterministic VOPR simulation (`zedc sim`), and pure-Zed concolic SMT testing.
+14. **[Wiki Sidebar Index](https://github.com/ZedPL/zedc/wiki/_Sidebar)** — Canonical navigation sidebar ordering all Wiki guides and companion `ZedPL/*` links.
 
 ---
 
-## Engineering Documents in `docs/`
+## Reference & Specification Documents in `docs/`
 
 | Document | Purpose |
 | --- | --- |
 | [`CLI_REFERENCE.md`](CLI_REFERENCE.md) | Complete reference for the 3-binary `zedpl` suite (`zedc`, `zedi`, `zedsh`), global switches, subcommands, flags, portable path rules, and environment variables (also served by `zedc mcp` at `zed://docs/cli-reference`). |
 | [`ZED_STYLE_GUIDE.md`](ZED_STYLE_GUIDE.md) | Canonical idiomatic Zed style guide & package durability standards (`.field = val;` dot-setting in blocks/`for`/`loop`, clean semicolons with zero empty `;`, `@sentinel`, bounded totality, `RC == 1` reuse, checked `[symbol]` ZedDoc links; served at `zed://docs/style-guide`). |
 | [`RELEASE_DISTRIBUTION_SETUP.md`](RELEASE_DISTRIBUTION_SETUP.md) | Multi-channel signed release, code-signing, and 16-channel distribution setup guide for `zedpl` (`zedc`, `zedi`, `zedsh`) and the live `zedpl.org` playground. |
-| [`BOOTSTRAPPING.md`](BOOTSTRAPPING.md) | Step-by-step `v0.0.1` self-rebuild, hermetic `stage2 == stage3` fixpoint, Wheeler DDC, and 7-target cross-compilation commands. |
+| [`BOOTSTRAPPING.md`](BOOTSTRAPPING.md) | Step-by-step self-rebuild, hermetic fixpoint, Wheeler DDC, and cross-compilation commands. |
 | [`RELEASE_NOTES_v0.9.0.md`](RELEASE_NOTES_v0.9.0.md) | `v0.9.0` multi-platform release notes for the 3-binary `zedpl` suite (`zedc`, `zedi`, `zedsh`) and lockstep VS Code extension. |
 | [`RELEASE_NOTES_v0.0.1.md`](RELEASE_NOTES_v0.0.1.md) | Historical `v0.0.1` bootstrap release summary and artifact matrix. |
-| [`TODO.md`](TODO.md) | Active pre-`v0.0.1` and post-retirement engineering backlog (`§9.1 -> §9.2 -> §9.5 -> §10.0`). |
-| [`CORE_MINIMIZATION_STDLIB_PUSHDOWN.md`](CORE_MINIMIZATION_STDLIB_PUSHDOWN.md) | §9.2 blueprint: shrinking ZIR `PrimOp` `129 -> ~52` and pushing `~46,500+` LOC into pure-Zed `zed/prelude/` & `ZedPL/libzed` via `S0` PE + UMP. |
-| [`TWO_AXIS_COMPILER_SPECIALIZATION.md`](TWO_AXIS_COMPILER_SPECIALIZATION.md) | §10.0 spec: `CompilerBuild = HostSpec × CompilerTargetProfile` `S0` specialization (zero `#ifdef`, `0 B` pruned backends/linkers/CLI subsystems). |
-| [`OPTIMIZER_LOWERING_AUDIT_AND_PLAN.md`](OPTIMIZER_LOWERING_AUDIT_AND_PLAN.md) | Middle-end optimizer, fusion, and backend lowering audit and implementation plan. |
-| [`OPTIMIZER_COMPARATIVE_AUDIT.md`](OPTIMIZER_COMPARATIVE_AUDIT.md) | Comparative audit of Zed's optimization and lowering passes against baseline targets. |
-| [`POST_RETIREMENT_CI_PLAN.md`](POST_RETIREMENT_CI_PLAN.md) | CI and release-verification architecture after Rust bootstrap retirement. |
-| [`PURE_ZED_TEST_PARITY_REPORT.md`](PURE_ZED_TEST_PARITY_REPORT.md) | Pure-Zed self-hosting test parity inventory across compiler and runtime suites. |
-| [`site/`](site/) | Interactive browser playground and 8-lesson showcase site deployed to [zedpl.org](https://zedpl.org/). |
-| [`assets/`](assets/) | Repository banner and artwork ([`assets/banner.svg`](assets/banner.svg)). |
+| [`TWO_AXIS_COMPILER_SPECIALIZATION.md`](TWO_AXIS_COMPILER_SPECIALIZATION.md) | Normative specification for `CompilerBuild = HostSpec × CompilerTargetProfile` `S0` specialization. |
+| [`ZERO_ALIAS_BEYOND_PERCEUS_SPEC.md`](ZERO_ALIAS_BEYOND_PERCEUS_SPEC.md) | Normative specification for zero-aliasing Perceus extensions, static invariants, and Lean 4 soundness obligations. |
+| [`site/`](site/) | Interactive browser playground, API docs, and 8-lesson showcase site deployed to [zedpl.org](https://zedpl.org/). |
+| [`assets/`](assets/) | Repository banner and logo ([`assets/banner.svg`](assets/banner.svg), [`assets/logo.png`](assets/logo.png)). |
 
 ---
 
