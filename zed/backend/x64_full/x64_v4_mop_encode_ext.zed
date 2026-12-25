@@ -1,0 +1,492 @@
+//! Round-4 PMU-driven post-schedule machine optimizer & short-branch compactor for `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Runs full-CFG backward GPR/XMM/RFLAGS liveness, flag-preserving
+//! `setcc+...+movzbq+...+test+jcc/cmovcc` fusion, post-schedule copy forwarding & SIB/disp folding,
+//! cross-block dead pure-op elimination, dead-flag `xor32`/`mov eax,imm32`/`test` compaction, spill DSE, and
+//! monotonic canonical `rel8` branch relaxation. Skips `@cryptosafe` units verbatim and fails closed.
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, fits_i32, gi, si};
+import decode.{decode_inst};
+import encode.{encode_stream_relaxed};
+import inst.{CC, OP, REG, X64Inst, inst_mem, inst_rr, mk_inst};
+import lower.{UnitImage};
+import mop_lower.{
+    mop_compact_imm_inst,
+    mop_inst_liveness,
+    mop_is_self_copy,
+    mop_preserves_flags,
+    mop_step_live_bwd,
+};
+import x64_pmu_opt_helpers.{MachCfg, x64_mach_build_cfg, x64_mach_spill_dse};
+import x64_v4_pmu_opt_ext.{x64_mach_drop_fallthrough_jmps};
+
+local V4_K = { #all_r -> 65535, #max_it -> 64, #max_passes -> 3, #flag_scan -> 10 };
+
+local rb(r: int) -> int = if r >= 0 && r <= 15 then shl(1, r) else 0;
+
+local is_fp(r: int) -> bool = r == REG[#rbp] || r == REG[#rsp];
+
+local is_br(op: int) -> bool = op == OP[#jmp_rel32] || op == OP[#jcc_rel32];
+
+local si_x(a: [X64Inst], i: int, v: X64Inst) -> [X64Inst] = if i >= 0 && i < a.len then a.set(i, v) else a;
+
+local struct DecMeta {
+    ins: [X64Inst],
+    offs: [int],
+    ends: [int],
+    has_r: [int],
+    r_idx: [int],
+    is_t: [int],
+    bt: [int],
+    esc: bool,
+    has_frame: bool,
+    ok: bool,
+}
+
+local is_st_op(op: int) -> bool = op == OP[#store_mem]
+    || op == OP[#store_zero_mem]
+    || op == OP[#movsd_store]
+    || op == EXT_OP[#movaps_store];
+
+local decode_unit_esc(unit: UnitImage) -> ([X64Inst], [int], [int], bool, bool, bool) {
+    dec = loop {
+        initial .off = 0;
+        initial .ins: [X64Inst] = [];
+        initial .offs: [int] = [];
+        initial .ends: [int] = [];
+        initial .esc = false;
+        initial .ok = true;
+        while ok && off < unit.code.len;
+        match decode_inst(unit.code, off) {
+            #decodeError -> {
+                ok' = false;
+            },
+            dr -> {
+                (op, s, s2, d) = (dr.inst.op, dr.inst.src, dr.inst.src2, dr.inst.dst);
+                if op == OP[#lea_mem] && is_fp(s)
+                    || (op == EXT_OP[#lea_sib] || op == OP[#load_sib]) && (is_fp(s) || is_fp(s2))
+                    || op == OP[#mov_rr] && is_fp(s) && !is_fp(d)
+                    || ins.len >= 2 && d == REG[#rbp] && op != OP[#pop_r] && !is_st_op(op) {
+                    esc' = true;
+                };
+                ins*.push(dr.inst);
+                offs*.push(off);
+                ends*.push(dr.next_off);
+                off' = dr.next_off;
+            },
+        };
+    };
+    hf = dec.ok
+        && dec.ins.len >= 2
+        && dec.ins[0].op == OP[#push_r]
+        && dec.ins[0].src == REG[#rbp]
+        && dec.ins[1].op == OP[#mov_rr]
+        && dec.ins[1].dst == REG[#rbp]
+        && dec.ins[1].src == REG[#rsp];
+    (dec.ins, dec.offs, dec.ends, dec.esc, hf, dec.ok)
+}
+
+local decode_and_meta(unit: UnitImage) -> DecMeta {
+    (ins, offs, ends, esc, hf, dok) = decode_unit_esc(unit);
+    n = ins.len;
+    omap = loop k {
+        initial .m: Map(int, int) = Map();
+        while dok && k < n;
+        m*.set(gi(offs, k, 0), k);
+    }.m.set(unit.code.len, n);
+    rm = loop r {
+        initial .hr = fill_ints(n, 0);
+        initial .ri = fill_ints(unit.reloc_offs.len, -1);
+        initial .ok = dok;
+        while ok && r < unit.reloc_offs.len;
+        ro = gi(unit.reloc_offs, r, -1);
+        fi = loop {
+            initial .lo = 0;
+            initial .hi = n;
+            while lo < hi;
+            mid = lo + (hi - lo) div 2;
+            (lo', hi') = if gi(ends, mid, 0) <= ro then (mid + 1, hi) else (lo, mid);
+        }.lo;
+        (hr', ri', ok') = if fi < n && ro >= gi(offs, fi, 0) && ro < gi(ends, fi, 0) {
+            (si(hr, fi, 1), si(ri, r, fi), ok)
+        } else { (hr, ri, false) };
+    };
+    tg = loop k {
+        initial .it = fill_ints(n + 1, 0);
+        initial .bt = fill_ints(n, -1);
+        initial .ok = rm.ok;
+        while ok && k < n;
+        (ci, nr) = (ins[k], gi(rm.hr, k, 0) == 0);
+        if is_br(ci.op) && nr {
+            t = omap[gi(ends, k, 0) + ci.disp] else #notFound -> @sentinel -1;
+            (it', bt', ok') = if t >= 0 then (si(it, t, 1), si(bt, k, t), ok) else (it, bt, false);
+        } else if !nr && ci.op == OP[#jcc_rel32]
+            || nr
+                && (ci.op == OP[#lea_rip]
+                    || ci.op == EXT_OP[#load_rip]
+                    || ci.op == OP[#movsd_rip]
+                    || ci.op == OP[#call_rel32]) {
+            ok' = false;
+        };
+    };
+    DecMeta(
+        ins:,
+        offs:,
+        ends:,
+        has_r: rm.hr,
+        r_idx: rm.ri,
+        is_t: tg.it,
+        bt: tg.bt,
+        esc:,
+        has_frame: hf,
+        ok: tg.ok,
+    )
+}
+
+local struct LiveOut { og: [int], ox: [int], of0: [int] }
+
+/// Solves full-CFG backward GPR, XMM, and RFLAGS liveness across [cfg].
+local solve_cfg_live(cfg: MachCfg, ins: [X64Inst], keep: [int], has_r: [int], fok: bool) -> (LiveOut, bool) {
+    nb = cfg.nb;
+    fp = loop it {
+        initial .ig = fill_ints(nb, 0);
+        initial .ix = fill_ints(nb, 0);
+        initial .if0 = fill_ints(nb, 0);
+        initial .og = fill_ints(nb, 0);
+        initial .ox = fill_ints(nb, 0);
+        initial .of0 = fill_ints(nb, 0);
+        initial .chg = true;
+        while chg && it < V4_K[#max_it];
+        st = loop j {
+            initial .aig = ig;
+            initial .aix = ix;
+            initial .aif = if0;
+            initial .aog = og;
+            initial .aox = ox;
+            initial .aof = of0;
+            initial .ch = false;
+            while j < nb;
+            b = nb - 1 - j;
+            (t0, t1) = (gi(cfg.s0, b, -1), gi(cfg.s1, b, -1));
+            lg0 = bitOr(if t0 >= 0 then gi(aig, t0, 0) else 0, if t1 >= 0 then gi(aig, t1, 0) else 0);
+            lx0 = bitOr(if t0 >= 0 then gi(aix, t0, 0) else 0, if t1 >= 0 then gi(aix, t1, 0) else 0);
+            lf0 = bitOr(if t0 >= 0 then gi(aif, t0, 0) else 0, if t1 >= 0 then gi(aif, t1, 0) else 0);
+            (bs, be) = (gi(cfg.b_st, b, 0), gi(cfg.b_en, b, 0));
+            bk = loop {
+                initial k = be - 1;
+                initial .lg = lg0;
+                initial .lx = lx0;
+                initial .lf = lf0;
+                initial .zx = 0;
+                while k >= bs;
+                if gi(keep, k, 0) != 0 {
+                    (lg', lx', lf', zx') = mop_step_live_bwd(
+                        lg,
+                        lx,
+                        lf,
+                        zx,
+                        ins[k],
+                        gi(has_r, k, 0) != 0,
+                        fok,
+                    );
+                };
+                k' = k - 1;
+            };
+            if lg0 != gi(aog, b, 0)
+                || lx0 != gi(aox, b, 0)
+                || lf0 != gi(aof, b, 0)
+                || bk.lg != gi(aig, b, 0)
+                || bk.lx != gi(aix, b, 0)
+                || bk.lf != gi(aif, b, 0) {
+                (aog', aox', aof') = (si(aog, b, lg0), si(aox, b, lx0), si(aof, b, lf0));
+                (aig', aix', aif', ch') = (si(aig, b, bk.lg), si(aix, b, bk.lx), si(aif, b, bk.lf), true);
+            };
+        };
+        (ig', ix', if0', og', ox', of0', chg') = (st.aig, st.aix, st.aif, st.aog, st.aox, st.aof, st.ch);
+    };
+    (LiveOut(og: fp.og, ox: fp.ox, of0: fp.of0), !fp.chg)
+}
+
+/// Runs backward full-CFG DCE, self-copy removal, and dead-flag `xor32`/`mov eax`/`test` compaction.
+local run_dce_compact(c: MachCfg, ins: [X64Inst], kp: [int], hr: [int], lo: LiveOut, fok: bool) -> (
+    [X64Inst],
+    [int],
+    int,
+) {
+    res = loop b {
+        initial .co = ins;
+        initial .ck = kp;
+        initial .cc = 0;
+        while b < c.nb;
+        (bs, be) = (gi(c.b_st, b, 0), gi(c.b_en, b, 0));
+        bk = loop {
+            initial k = be - 1;
+            initial .lg = gi(lo.og, b, 0);
+            initial .lx = gi(lo.ox, b, 0);
+            initial .lf = gi(lo.of0, b, 0);
+            initial .zx = 0;
+            initial .o = co;
+            initial .k0 = ck;
+            initial .ch = cc;
+            while k >= bs;
+            if gi(k0, k, 0) != 0 {
+                (ci, h) = (o[k], gi(hr, k, 0) != 0);
+                if !h && mop_is_self_copy(ci) && !is_fp(ci.dst) {
+                    (k0', ch') = (si(k0, k, 0), ch + 1);
+                } else {
+                    (_, wg, _, wx, _, _, dk) = mop_inst_liveness(ci, h, fok);
+                    def_dead = wg != 0 && bitAnd(lg, wg) == 0 || wx != 0 && bitAnd(lx, wx) == 0;
+                    is_dead = dk == 1 && def_dead || dk == 2 && def_dead && lf == 0 || dk == 3 && lf == 0;
+                    if is_dead {
+                        (k0', ch') = (si(k0, k, 0), ch + 1);
+                    } else {
+                        ni = if !h then mop_compact_imm_inst(ci, lf == 0) else ci;
+                        (o', ch') = if ni.op != ci.op then (si_x(o, k, ni), ch + 1) else (o, ch);
+                        (lg', lx', lf', zx') = mop_step_live_bwd(lg, lx, lf, zx, ni, h, fok);
+                    };
+                };
+            };
+            k' = k - 1;
+        };
+        (co', ck', cc') = (bk.o, bk.k0, bk.ch);
+    };
+    (res.co, res.ck, res.cc)
+}
+
+/// Fuses `setcc r1; [flag-preserving]; movzbq r1, r1; [flag-preserving]; test r1|alt; jcc/cmovcc`.
+local try_fuse_setcc(ks: [int], pos: int, o: [X64Inst], kp: [int], hr: [int], pf: [int]) -> (
+    [X64Inst],
+    [int],
+    int,
+) {
+    k0 = gi(ks, pos, -1);
+    i0 = o[k0];
+    r1 = i0.dst;
+    if gi(hr, k0, 1) != 0 || i0.op != OP[#setcc] || is_fp(r1) { (o, kp, 0) } else {
+        sc = loop s {
+            initial .seen_zx = false;
+            initial .alt = -1;
+            initial .ht = -1;
+            initial .hb = -1;
+            initial .stop = false;
+            while s < V4_K[#flag_scan] && pos + 1 + s < ks.len && !stop;
+            (kt, has_nb) = (gi(ks, pos + 1 + s, -1), pos + 2 + s < ks.len);
+            ct = o[kt];
+            if gi(hr, kt, 1) != 0 {
+                stop' = true;
+            } else if !seen_zx {
+                if ct.op == OP[#movzx_r64_r8] && ct.dst == r1 && ct.src == r1 {
+                    seen_zx' = true;
+                } else if !mop_preserves_flags(ct) {
+                    stop' = true;
+                } else {
+                    (_, wg, _, _, _, _, _) = mop_inst_liveness(ct, false, false);
+                    if bitAnd(wg, rb(r1)) != 0 {
+                        stop' = true;
+                    };
+                };
+            } else if ct.op == OP[#test_rr]
+                && ct.dst == ct.src
+                && (ct.dst == r1 || alt >= 0 && ct.dst == alt)
+                && has_nb {
+                kb = gi(ks, pos + 2 + s, -1);
+                cb = o[kb];
+                ok_b = gi(hr, kb, 1) == 0
+                    && (cb.op == OP[#jcc_rel32] || cb.op == OP[#cmovcc])
+                    && (cb.cc == CC[#e] || cb.cc == CC[#ne])
+                    && gi(pf, pos + 2 + s, 1) == 0;
+                (ht', hb', stop') = (if ok_b then kt else -1, if ok_b then kb else -1, true);
+            } else if !mop_preserves_flags(ct) {
+                stop' = true;
+            } else {
+                (_, wg, _, _, _, _, _) = mop_inst_liveness(ct, false, false);
+                if bitAnd(wg, rb(r1)) != 0 {
+                    stop' = true;
+                } else if ct.op == OP[#mov_rr] && ct.src == r1 && ct.dst != r1 && !is_fp(ct.dst) {
+                    alt' = ct.dst;
+                } else if alt >= 0 && bitAnd(wg, rb(alt)) != 0 {
+                    alt' = -1;
+                };
+            };
+        };
+        if sc.ht < 0 { (o, kp, 0) } else {
+            cb = o[sc.hb];
+            ncc = if cb.cc == CC[#ne] then i0.cc else bitXor(i0.cc, 1);
+            (si_x(o, sc.hb, cb with { cc = ncc }), si(kp, sc.ht, 0), 1)
+        }
+    }
+}
+
+local try_pair_fwd(c1: X64Inst, c2: X64Inst, dead1: bool, df2: bool) -> (int, X64Inst) {
+    (t, s, op1, op2) = (c1.dst, c1.src, c1.op, c2.op);
+    if op1 == EXT_OP[#lea_sib]
+        && op2 == OP[#load_mem]
+        && c2.src == t
+        && fits_i32(c1.disp + c2.disp)
+        && (c2.dst == t || dead1) {
+        (1, mk_inst(OP[#load_sib], c2.dst, c1.src, c1.src2, c1.scale, 0, c1.disp + c2.disp, 0))
+    } else if op1 == OP[#lea_mem] && !is_fp(s) && fits_i32(c1.disp + c2.disp) {
+        sd = c1.disp + c2.disp;
+        if (op2 == OP[#load_mem] || op2 == OP[#movsd_load])
+            && c2.src == t
+            && (op2 == OP[#load_mem] && c2.dst == t || dead1) {
+            (1, inst_mem(op2, c2.dst, s, sd))
+        } else if (op2 == OP[#store_mem] && c2.src != t || op2 == OP[#movsd_store]) && c2.dst == t && dead1 {
+            (1, inst_mem(op2, s, c2.src, sd))
+        } else { (0, c1) }
+    } else if op2 == OP[#mov_rr] && c2.src == t && c2.dst != t && !is_fp(t) && !is_fp(c2.dst) && dead1 {
+        ret_ok = op1 == OP[#load_mem]
+            || op1 == OP[#load_sib]
+            || op1 == OP[#lea_mem]
+            || op1 == EXT_OP[#lea_sib]
+            || op1 == OP[#mov_ri32]
+            || op1 == OP[#movabs]
+            || op1 == OP[#mov_rr]
+            || op1 == OP[#movq_gpr_xmm];
+        if ret_ok { (1, c1 with { dst = c2.dst }) } else if op1 == EXT_OP[#xor32_rr] {
+            (1, inst_rr(EXT_OP[#xor32_rr], c2.dst, c2.dst))
+        } else { (0, c1) }
+    } else if op1 == OP[#add_ri]
+        && !is_fp(t)
+        && op2 == OP[#load_mem]
+        && c2.src == t
+        && fits_i32(c1.imm + c2.disp)
+        && (c2.dst == t || dead1)
+        && df2 { (1, inst_mem(OP[#load_mem], c2.dst, t, c1.imm + c2.disp)) } else if op1 == OP[#mov_rr]
+        && t != s
+        && !is_fp(t)
+        && !is_fp(s) {
+        (nd, ns, ns2) = (
+            if c2.dst == t then s else c2.dst,
+            if c2.src == t then s else c2.src,
+            if c2.src2 == t then s else c2.src2,
+        );
+        if (op2 == OP[#load_mem] || op2 == OP[#lea_mem]) && c2.src == t && (c2.dst == t || dead1) {
+            (2, c2 with { src = s })
+        } else if op2 == OP[#movsd_load] && c2.src == t && dead1 { (2, c2 with { src = s }) } else if (op2
+            == OP[#load_sib]
+            || op2 == EXT_OP[#lea_sib])
+            && (c2.src == t || c2.src2 == t && s != REG[#rsp])
+            && (c2.dst == t || dead1) { (2, c2 with { src = ns, src2 = ns2 }) } else if !dead1 {
+            (0, c1)
+        } else if op2 == OP[#store_mem] && (c2.dst == t || c2.src == t) {
+            (2, c2 with { dst = nd, src = ns })
+        } else if op2 == OP[#movsd_store] && c2.dst == t { (2, c2 with { dst = s }) } else if (op2
+            == OP[#cmp_rr]
+            || op2 == OP[#test_rr])
+            && (c2.dst == t || c2.src == t) { (2, inst_rr(op2, nd, ns)) } else if op2 == OP[#cmp_ri]
+            && c2.dst == t { (2, c2 with { dst = s }) } else if (op2 == OP[#movq_xmm_gpr]
+            || op2 == OP[#cvtsi2sd]
+            || op2 >= OP[#add_rr] && op2 <= OP[#xor_rr] && c2.dst != t)
+            && c2.src == t { (2, c2 with { src = s }) } else { (0, c1) }
+    } else { (0, c1) }
+}
+
+local run_peep_blks(c: MachCfg, ins: [X64Inst], kp: [int], hr: [int], lo: LiveOut, fok: bool) -> (
+    [X64Inst],
+    [int],
+    int,
+) {
+    res = loop b {
+        initial .co = ins;
+        initial .ck = kp;
+        initial .cc = 0;
+        while b < c.nb;
+        (bs, be) = (gi(c.b_st, b, 0), gi(c.b_en, b, 0));
+        ks = loop {
+            initial k = bs;
+            initial .xs: [int] = [];
+            while k < be;
+            if gi(ck, k, 0) != 0 {
+                xs*.push(k);
+            };
+            k' = k + 1;
+        }.xs;
+        if ks.len >= 2 {
+            pl = loop j {
+                initial .pg = fill_ints(ks.len, 0);
+                initial .pf = fill_ints(ks.len, 0);
+                initial .lg = gi(lo.og, b, 0);
+                initial .lx = gi(lo.ox, b, 0);
+                initial .lf = gi(lo.of0, b, 0);
+                initial .zx = 0;
+                while j < ks.len;
+                p = ks.len - 1 - j;
+                ki = gi(ks, p, 0);
+                (pg', pf') = (si(pg, p, lg), si(pf, p, lf));
+                (lg', lx', lf', zx') = mop_step_live_bwd(lg, lx, lf, zx, co[ki], gi(hr, ki, 0) != 0, fok);
+            };
+            fw = loop {
+                initial p = 0;
+                initial .o = co;
+                initial .k0 = ck;
+                initial .ch = cc;
+                while p + 1 < ks.len;
+                (k1, k2) = (gi(ks, p, 0), gi(ks, p + 1, 0));
+                if gi(k0, k1, 0) == 0 || gi(k0, k2, 0) == 0 {
+                    p' = p + 1;
+                } else {
+                    (fo, fkp, fc) = try_fuse_setcc(ks, p, o, k0, hr, pl.pf);
+                    if fc > 0 {
+                        (o', k0', ch', p') = (fo, fkp, ch + fc, p + 1);
+                    } else if gi(hr, k1, 0) == 0 && gi(hr, k2, 0) == 0 {
+                        (c1, c2) = (o[k1], o[k2]);
+                        d1 = bitAnd(gi(pl.pg, p + 1, V4_K[#all_r]), rb(c1.dst)) == 0;
+                        (md, rep) = try_pair_fwd(c1, c2, d1, gi(pl.pf, p + 1, 1) == 0);
+                        if md == 1 {
+                            (o', k0', ch', p') = (si_x(o, k1, rep), si(k0, k2, 0), ch + 1, p + 2);
+                        } else if md == 2 {
+                            (o', k0', ch', p') = (si_x(o, k2, rep), si(k0, k1, 0), ch + 1, p + 2);
+                        } else {
+                            p' = p + 1;
+                        };
+                    } else {
+                        p' = p + 1;
+                    };
+                };
+            };
+            (co', ck', cc') = (fw.o, fw.k0, fw.ch);
+        };
+    };
+    (res.co, res.ck, res.cc)
+}
+
+/// Runs Round-4 post-schedule full-CFG liveness DCE, `setcc+movzbq+test+jcc/cmov` fusion, copy forwarding,
+/// dead-flag `xor32`/compact-imm lowering, spill DSE, and canonical `rel8` branch relaxation on [unit].
+x64_v4_post_sched_opt_unit(unit: UnitImage) -> UnitImage = if unit.cryptosafe || unit.code.len == 0 {
+    unit
+} else {
+    dm = decode_and_meta(unit);
+    if !dm.ok || dm.ins.len == 0 { unit } else {
+        cfg = x64_mach_build_cfg(dm.ins, dm.has_r, dm.is_t, dm.bt);
+        fok = !dm.esc && dm.has_frame;
+        st = loop pass {
+            initial .ins = dm.ins;
+            initial .kp = fill_ints(dm.ins.len, 1);
+            initial .go = true;
+            while go && pass < V4_K[#max_passes];
+            (lo, conv) = solve_cfg_live(cfg, ins, kp, dm.has_r, fok);
+            if !conv {
+                go' = false;
+            } else {
+                (i1, k1, c1) = run_peep_blks(cfg, ins, kp, dm.has_r, lo, fok);
+                (i2, k2, c2) = run_dce_compact(cfg, i1, k1, dm.has_r, lo, fok);
+                (k3, c3) = x64_mach_spill_dse(cfg, i2, k2, dm.has_r, dm.esc, dm.has_frame);
+                (k4, c4) = x64_mach_drop_fallthrough_jmps(i2, k3, dm.has_r, dm.bt);
+                (ins', kp', go') = (i2, k4, c1 + c2 + c3 + c4 > 0);
+            };
+        };
+        (buf, no, ok) = encode_stream_relaxed(unit.code, st.ins, st.kp, dm.offs, dm.ends, dm.has_r, dm.bt);
+        if !ok { unit } else {
+            unit with {
+                code = buf,
+                reloc_offs = for r in 0..<unit.reloc_offs.len {
+                    fi = gi(dm.r_idx, r, 0);
+                    gi(no, fi, 0) + (gi(unit.reloc_offs, r, 0) - gi(dm.offs, fi, 0))
+                },
+            }
+        }
+    }
+};

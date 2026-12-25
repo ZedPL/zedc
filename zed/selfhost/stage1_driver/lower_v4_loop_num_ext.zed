@@ -1,0 +1,367 @@
+//! PMU-driven Round-4 hot loop, ops, and integer bit-width lowering helpers (`PortCaps = []`).
+//!
+//! Pure leaf helper module (zero recursion, fail-closed): exact signed bit-width analyzer (`|v| < 2^W`),
+//! non-negative boundedness proof, single-op pow2 Euclidean `div`/`mod`, overflow-free pow2 `mul -> shl`,
+//! unchecked comparison stripping, and non-negative `while` bound hoisting.
+
+PortCaps = [];
+
+import bytes_util.{gi, si};
+import intern.interner.{interner_resolve_or_empty};
+import ir.{IR, TY};
+import lower_bigint.{IR_INT_CHECKED};
+import syntax.ast.{arena_expr};
+import syntax.ast.ids.{ExprId};
+import stage1_driver.ir_build.{IrBuilder, irb_const_i64, irb_emit};
+import stage1_driver.lower_box_ext.{lbe_const_of, lbe_fold_int_arith, lbe_is_non_bi_imm};
+import stage1_driver.lower_fast_v2.{nf_emit_int_cmp};
+import stage1_driver.lower_frames.{LowerRo, LowerVal};
+import stage1_driver.lower_ret.{pow2_shift};
+
+/// Exact bit-width and loop-hoist bound constants.
+local V4_K = {
+    #i62Lim -> 4611686018427387904,
+    #i60Max -> 1152921504606846975,
+    #maxBound -> 1099511627776,
+    #bwNonBi -> 63,
+    #bwUnk -> 64,
+};
+
+local min2(a: int, b: int) -> int = if a < b then a else b;
+
+local max2(a: int, b: int) -> int = if a > b then a else b;
+
+/// Returns smallest `w` (`0..=62`) with `|cv| < 2^w`, else `63` (non-BigInt `i64`), else `64`.
+v4_const_bitwidth(cv: int) -> int = if cv == 0 { 0 } else if cv <= 0 - V4_K[#i62Lim] || cv >= V4_K[#i62Lim] {
+    if lbe_is_non_bi_imm(cv) then V4_K[#bwNonBi] else V4_K[#bwUnk]
+} else {
+    loop {
+        initial .x = if cv < 0 then 0 - cv else cv;
+        initial .k = 0;
+        while x > 0;
+        (x', k') = (shr(x, 1), k + 1);
+    }.k
+};
+
+local floor_log2_pos(d: int) -> int = loop {
+    initial .x = d;
+    initial .k = 0;
+    while x > 1;
+    (x', k') = (shr(x, 1), k + 1);
+}.k;
+
+local closed_phi_srcs_v4(b: IrBuilder, v: int) -> [int] {
+    st = loop k {
+        initial .cnt = 0;
+        initial .srcs: [int] = [];
+        while k < b.phi_dsts.len && srcs.len < 8;
+        if gi(b.phi_dsts, k, -1) == v {
+            s = gi(b.phi_srcs, k, -1);
+            (cnt', srcs') = (cnt + 1, if s != v then srcs.push(s) else srcs);
+        };
+    };
+    if st.cnt >= 2 && st.srcs.len > 0 && st.srcs.len < 8 then st.srcs else []
+}
+
+local mget_bw(m: Map(int, int), k: int) -> int = match m.get(k) { #notFound -> V4_K[#bwUnk], x -> x };
+
+local bw_step_bit(
+    b: IrBuilder,
+    cs: Map(int, int),
+    op: int,
+    im: int,
+    u0: int,
+    u1: int,
+    w0: int,
+    w1: int,
+) -> int {
+    (k0, v0) = lbe_const_of(b, cs, u0);
+    (k1, v1) = lbe_const_of(b, cs, u1);
+    if op == IR[#and] {
+        m0 = if k0 && v0 >= 0 && v0 <= V4_K[#i60Max] then v4_const_bitwidth(v0) else V4_K[#bwUnk];
+        m1 = if k1 && v1 >= 0 && v1 <= V4_K[#i60Max] then v4_const_bitwidth(v1) else V4_K[#bwUnk];
+        mc = min2(m0, m1);
+        if mc <= 61 { mc } else if im == 0 && w0 <= 62 && w1 <= 62 { min2(63, max2(w0, w1) + 1) } else {
+            V4_K[#bwUnk]
+        }
+    } else if (op == IR[#or] || op == IR[#xor]) && im == 0 && w0 <= 62 && w1 <= 62 {
+        if op == IR[#or] then max2(w0, w1) else min2(63, max2(w0, w1) + 1)
+    } else if op == IR[#sar] && im == 0 && w0 <= 63 && k1 && v1 >= 0 && v1 <= 63 {
+        if v1 == 0 then w0 else if w0 == 63 then max2(1, 64 - v1) else max2(1, w0 - v1 + 1)
+    } else if op == IR[#shr] && im == 0 && w0 <= 63 && k1 && v1 >= 0 && v1 <= 63 {
+        if v1 == 0 then w0 else if v1 == 1 then V4_K[#bwUnk] else max2(1, 64 - v1)
+    } else if op == IR[#shl] && im == 0 && w0 <= 62 && k1 && v1 >= 0 && v1 <= 62 && w0 + v1 <= 62 {
+        w0 + v1
+    } else { V4_K[#bwUnk] }
+}
+
+local bw_step(b: IrBuilder, cs: Map(int, int), memo: Map(int, int), v: int) -> int {
+    (vk, cv) = lbe_const_of(b, cs, v);
+    if vk { v4_const_bitwidth(cv) } else {
+        op = if v >= 0 && v < b.ops.len then gi(b.ops, v, -1) else -1;
+        im = if op >= 0 then gi(b.imm, v, 0) else -1;
+        (u0, u1) = (if op >= 0 then gi(b.a0, v, -1) else -1, if op >= 0 then gi(b.a1, v, -1) else -1);
+        (w0, w1) = (mget_bw(memo, u0), mget_bw(memo, u1));
+        if op == IR[#cmp] || op == IR[#fcmp] { 1 } else if op >= IR[#popcnt] && op <= IR[#tzcnt] {
+            7
+        } else if op >= IR[#and] && op <= IR[#xor] || op >= IR[#shl] && op <= IR[#shr] {
+            bw_step_bit(b, cs, op, im, u0, u1, w0, w1)
+        } else if (op == IR[#add] || op == IR[#sub]) && im == 0 {
+            if w0 <= 61 && w1 <= 61 then max2(w0, w1) + 1 else V4_K[#bwUnk]
+        } else if op == IR[#neg] && im == 0 { if w0 <= 62 then w0 else V4_K[#bwUnk] } else if op == IR[#mul]
+            && im == 0 { if w0 <= 62 && w1 <= 62 && w0 + w1 <= 62 then w0 + w1 else V4_K[#bwUnk] } else if op
+            == IR[#mod]
+            && im == 0 {
+            (k1, d) = lbe_const_of(b, cs, u1);
+            if k1 && d > 0 && d <= V4_K[#i60Max] then v4_const_bitwidth(d - 1) else V4_K[#bwUnk]
+        } else if op == IR[#div] && im == 0 && w0 <= 63 {
+            (k1, d) = lbe_const_of(b, cs, u1);
+            if k1 && d >= 2 {
+                if w0 <= 62 then max2(1, w0 - floor_log2_pos(d)) else V4_K[#bwNonBi]
+            } else if w0 <= 62 || k1 && d >= 1 { w0 } else { V4_K[#bwUnk] }
+        } else if op == IR[#select] {
+            max2(mget_bw(memo, gi(b.a1, v, -1)), mget_bw(memo, gi(b.a2, v, -1)))
+        } else if op == IR[#block_param] && gi(b.types, v, -1) == TY[#i64] {
+            ps = closed_phi_srcs_v4(b, v);
+            if ps.len == 0 { V4_K[#bwUnk] } else {
+                loop j {
+                    initial .mw = 0;
+                    while j < ps.len && mw < V4_K[#bwUnk];
+                    mw' = max2(mw, mget_bw(memo, gi(ps, j, -1)));
+                }.mw
+            }
+        } else { V4_K[#bwUnk] }
+    }
+}
+
+local push_bw_deps(b: IrBuilder, v: int, wl: [int], dep: [int], d: int) -> ([int], [int]) {
+    op = if v >= 0 && v < b.ops.len then gi(b.ops, v, -1) else -1;
+    im = if op >= 0 then gi(b.imm, v, 0) else -1;
+    if d >= 7 || op < 0 { (wl, dep) } else if op == IR[#and]
+        || im == 0 && (op >= IR[#add] && op <= IR[#xor]) {
+        (wl.push(gi(b.a0, v, -1)).push(gi(b.a1, v, -1)), dep.push(d + 1).push(d + 1))
+    } else if im == 0 && (op >= IR[#neg] && op <= IR[#shr]) {
+        (wl.push(gi(b.a0, v, -1)), dep.push(d + 1))
+    } else if op == IR[#select] {
+        (wl.push(gi(b.a1, v, -1)).push(gi(b.a2, v, -1)), dep.push(d + 1).push(d + 1))
+    } else if op == IR[#block_param] && gi(b.types, v, -1) == TY[#i64] {
+        ps = closed_phi_srcs_v4(b, v);
+        st = loop j {
+            initial .w = wl;
+            initial .dp = dep;
+            while j < ps.len;
+            (w', dp') = (w.push(gi(ps, j, -1)), dp.push(d + 1));
+        };
+        (st.w, st.dp)
+    } else { (wl, dep) }
+}
+
+/// Sound iterative exact signed bit-width analyzer: `w <= 62` proves `|v| < 2^w`, `63` non-BI, `64` unknown.
+v4_vreg_bitwidth(b: IrBuilder, cs: Map(int, int), root: int) -> int {
+    st = loop step {
+        initial .wl: [int] = [root];
+        initial .dep: [int] = [0];
+        initial .seen: Set(int) = Set();
+        initial .memo: Map(int, int) = Map();
+        while step < 96 && wl.len > 0;
+        idx = wl.len - 1;
+        (cur, d) = (gi(wl, idx, -1), gi(dep, idx, 8));
+        if memo.contains(cur) {
+            (wl', dep') = (wl.slice(0, idx), dep.slice(0, idx));
+        } else if seen.contains(cur) || d >= 7 {
+            (wl', dep', memo') = (
+                wl.slice(0, idx),
+                dep.slice(0, idx),
+                memo.set(cur, bw_step(b, cs, memo, cur)),
+            );
+        } else {
+            (w2, d2) = push_bw_deps(b, cur, wl, dep, d);
+            (wl', dep', seen') = (w2, d2, seen.insert(cur));
+        };
+    };
+    mget_bw(st.memo, root)
+}
+
+/// Returns `true` iff `ar(vl, vr)` (`IR_ADD`/`IR_SUB`/`IR_MUL`) is statically overflow-free & non-BigInt.
+v4_arith_is_safe(b: IrBuilder, cs: Map(int, int), ar: int, vl: int, vr: int) -> bool {
+    (wl, wr) = (v4_vreg_bitwidth(b, cs, vl), v4_vreg_bitwidth(b, cs, vr));
+    if ar == IR[#mul] then wl <= 62 && wr <= 62 && wl + wr <= 62 else wl <= 61 && wr <= 61
+}
+
+/// Iterative sound check: returns `true` iff [root] is provably in `[0, max_hi]` and strictly non-BigInt.
+v4_is_nonneg_bounded(b: IrBuilder, cs: Map(int, int), root: int, max_hi: int) -> bool {
+    st = loop step {
+        initial .wl: [int] = [root];
+        initial .his: [int] = [max_hi];
+        initial .ok = true;
+        while step < 24 && wl.len > 0 && ok;
+        idx = wl.len - 1;
+        (v, mh) = (gi(wl, idx, -1), gi(his, idx, -1));
+        (rw, rh) = (wl.slice(0, idx), his.slice(0, idx));
+        (vk, cv) = lbe_const_of(b, cs, v);
+        op = if !vk && v >= 0 && v < b.ops.len then gi(b.ops, v, -1) else -1;
+        im = if op >= 0 then gi(b.imm, v, 0) else -1;
+        if vk {
+            (wl', his', ok') = (rw, rh, cv >= 0 && cv <= mh);
+        } else if op == IR[#cmp] || op == IR[#fcmp] || op >= IR[#popcnt] && op <= IR[#tzcnt] {
+            (wl', his', ok') = (rw, rh, mh >= 64);
+        } else if op == IR[#and] {
+            (k0, v0) = lbe_const_of(b, cs, gi(b.a0, v, -1));
+            (k1, v1) = lbe_const_of(b, cs, gi(b.a1, v, -1));
+            hit = k0 && v0 >= 0 && v0 <= mh && v0 <= V4_K[#i60Max]
+                || k1 && v1 >= 0 && v1 <= mh && v1 <= V4_K[#i60Max];
+            (wl', his', ok') = (rw, rh, hit);
+        } else if op == IR[#mod] && im == 0 {
+            (k1, d) = lbe_const_of(b, cs, gi(b.a1, v, -1));
+            (wl', his', ok') = (rw, rh, k1 && d > 0 && d - 1 <= mh && d <= V4_K[#i60Max]);
+        } else if op == IR[#sar] && im == 0 {
+            (k1, sh) = lbe_const_of(b, cs, gi(b.a1, v, -1));
+            if k1 && sh >= 0 && sh <= 62 {
+                sub = if sh >= 30 || mh >= shr(V4_K[#i60Max], sh) { V4_K[#i60Max] } else {
+                    min2(V4_K[#i60Max], shl(mh, sh) + (shl(1, sh) - 1))
+                };
+                (wl', his', ok') = (rw.push(gi(b.a0, v, -1)), rh.push(sub), true);
+            } else {
+                (wl', his', ok') = (rw, rh, false);
+            };
+        } else if op == IR[#shr] && im == 0 && v4_vreg_bitwidth(b, cs, gi(b.a0, v, -1)) <= 63 {
+            (k1, sh) = lbe_const_of(b, cs, gi(b.a1, v, -1));
+            ok_sh = k1
+                && sh >= 2
+                && sh <= 63
+                && (sh >= 29 && mh >= 34359738367 || sh >= 4 && mh >= V4_K[#i60Max]);
+            (wl', his', ok') = (rw, rh, ok_sh);
+        } else if op == IR[#select] {
+            (wl', his', ok') = (rw.push(gi(b.a1, v, -1)).push(gi(b.a2, v, -1)), rh.push(mh).push(mh), true);
+        } else {
+            (wl', his', ok') = (rw, rh, false);
+        };
+    };
+    st.ok && st.wl.len == 0
+}
+
+/// Emits single-op Euclidean pow2 `div`/`mod` (`IR_SAR`/`IR_AND`), BigInt-exact with zero `idiv` diamonds.
+v4_emit_pow2_div_mod_fast(
+    b: IrBuilder,
+    cs: Map(int, int),
+    vl: int,
+    is_div: bool,
+    p2k: int,
+    mask: int,
+    is_cs: bool,
+) -> (IrBuilder, int) = if is_div && p2k == 0 { (b, vl) } else if !is_div && p2k == 0 {
+    irb_const_i64(b, 0)
+} else {
+    chk = if is_cs || v4_vreg_bitwidth(b, cs, vl) <= V4_K[#bwNonBi] then 0 else IR_INT_CHECKED;
+    if is_div {
+        (bk, kv) = irb_const_i64(b, p2k);
+        irb_emit(bk, IR[#sar], TY[#i64], vl, kv, 0, chk, 0)
+    } else {
+        (bm, mv) = irb_const_i64(b, mask);
+        irb_emit(bm, IR[#and], TY[#i64], vl, mv, 0, chk, 0)
+    }
+};
+
+/// Emits single unchecked `IR_DIV`/`IR_MOD` when `!is_cs`, `vl in [0, 2^60-1]`, and `vr` is a pos const.
+v4_try_fast_div_mod(b: IrBuilder, cs: Map(int, int), is_cs: bool, is_div: bool, vl: int, vr: int) -> (
+    IrBuilder,
+    int,
+)
+    | #none = if is_cs { #none } else {
+    (rk, cr) = lbe_const_of(b, cs, vr);
+    if rk && cr > 0 && cr <= V4_K[#i60Max] && v4_is_nonneg_bounded(b, cs, vl, V4_K[#i60Max]) {
+        irb_emit(b, if is_div then IR[#div] else IR[#mod], TY[#i64], vl, vr, 0, 0, 0)
+    } else { #none }
+};
+
+/// Emits unchecked `IR_SHL` for overflow-free power-of-2 constant integer multiply outside `@cryptosafe`.
+v4_try_mul_pow2_shift(b: IrBuilder, cs: Map(int, int), is_cs: bool, vl: int, vr: int) -> (IrBuilder, int)
+    | #none = if is_cs { #none } else {
+    (lk, cl) = lbe_const_of(b, cs, vl);
+    (rk, cr) = lbe_const_of(b, cs, vr);
+    (rsh, lsh) = (if rk then pow2_shift(cr) else -1, if lk then pow2_shift(cl) else -1);
+    if rsh >= 1 && rsh <= 60 && v4_vreg_bitwidth(b, cs, vl) + rsh <= 62 {
+        (bk, kv) = irb_const_i64(b, rsh);
+        irb_emit(bk, IR[#shl], TY[#i64], vl, kv, 0, 0, 0)
+    } else if lsh >= 1 && lsh <= 60 && v4_vreg_bitwidth(b, cs, vr) + lsh <= 62 {
+        (bk, kv) = irb_const_i64(b, lsh);
+        irb_emit(bk, IR[#shl], TY[#i64], vr, kv, 0, 0, 0)
+    } else { #none }
+};
+
+/// Emits folded, pow2-shifted, or bitwidth-checked integer `IR_ADD`/`IR_SUB`/`IR_MUL`.
+v4_emit_int_arith_checked(b: IrBuilder, cs: Map(int, int), is_cs: bool, ar: int, vl: int, vr: int) -> (
+    IrBuilder,
+    Map(int, int),
+    int,
+) = match lbe_fold_int_arith(b, cs, is_cs, ar, vl, vr) {
+    (b1, c2, out) -> (b1, c2, out),
+    #none -> match if ar == IR[#mul] then v4_try_mul_pow2_shift(b, cs, is_cs, vl, vr) else #none {
+        (b1, out) -> (b1, cs, out),
+        #none -> {
+            chk = if is_cs || v4_arith_is_safe(b, cs, ar, vl, vr) then 0 else IR_INT_CHECKED;
+            (b1, out) = irb_emit(b, ar, TY[#i64], vl, vr, 0, chk, 0);
+            (b1, cs, out)
+        },
+    },
+};
+
+/// Emits integer comparison with exact bit-width non-BigInt `IR_INT_CHECKED` stripping.
+v4_emit_int_cmp(b: IrBuilder, cs: Map(int, int), is_cs: bool, cc: int, vl: int, vr: int) -> (
+    IrBuilder,
+    Map(int, int),
+    int,
+) {
+    (b1, c2, out) = nf_emit_int_cmp(b, cs, is_cs, cc, vl, vr);
+    if !is_cs
+        && out >= 0
+        && out < b1.ops.len
+        && gi(b1.ops, out, -1) == IR[#cmp]
+        && gi(b1.imm, out, 0) == IR_INT_CHECKED
+        && v4_vreg_bitwidth(b, cs, vl) <= V4_K[#bwNonBi]
+        && v4_vreg_bitwidth(b, cs, vr) <= V4_K[#bwNonBi] {
+        (b1 with { imm = si(b1.imm, out, 0) }, c2, out)
+    } else { (b1, c2, out) }
+}
+
+/// Fast-hoists `while step_name < n` / `while step_name <= n` when `n` is a proven nonneg bounded local.
+v4_try_hoist_nonneg_while(
+    ro: LowerRo,
+    b: IrBuilder,
+    env: Map(Utf8String, LowerVal),
+    step_name: Utf8String,
+    wc: ExprId,
+) -> (IrBuilder, int) | #none = if ro.is_cryptosafe { #none } else {
+    match arena_expr(ro.arena, wc) {
+        #binary(bin) -> {
+            (se, be, is_inc, ok) = match bin.op {
+                #lt -> (bin.lhs, bin.rhs, false, true),
+                #le -> (bin.lhs, bin.rhs, true, true),
+                #gt -> (bin.rhs, bin.lhs, false, true),
+                #ge -> (bin.rhs, bin.lhs, true, true),
+                _ -> (bin.lhs, bin.rhs, false, false),
+            };
+            is_s = ok
+                && match arena_expr(ro.arena, se) {
+                    #name(ss) -> interner_resolve_or_empty(ro.it, ss) == step_name,
+                    _ -> false,
+                };
+            if !is_s { #none } else {
+                match arena_expr(ro.arena, be) {
+                    #name(bs) -> match env.get(interner_resolve_or_empty(ro.it, bs)) {
+                        #val(bv, #int) -> if gi(b.secret, bv, 0) == 0
+                            && v4_is_nonneg_bounded(b, Map(), bv, V4_K[#maxBound] - 1) {
+                            if !is_inc { (b, bv) } else {
+                                (b1, one_v) = irb_const_i64(b, 1);
+                                irb_emit(b1, IR[#add], TY[#i64], bv, one_v, 0, 0, 0)
+                            }
+                        } else { #none },
+                        _ -> #none,
+                    },
+                    _ -> #none,
+                }
+            }
+        },
+        _ -> #none,
+    }
+};

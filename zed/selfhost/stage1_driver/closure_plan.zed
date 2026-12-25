@@ -1,17 +1,22 @@
-//! Deterministic `O(E)` pre-lowering closure and function-value symbol index planner for
+//! Deterministic `O(E)` pre-lowering closure and scope-aware function-value symbol index planner for
 //! `zed/selfhost/stage1_driver/`.
 //!
-//! Pure module (`PortCaps = []`). Scans every parsed unit's flat `AstArena.exprs` table before lowering so
-//! every `#lambda` (`__s1_clo_<unit>_<eid>`) and value-position top-level function reference
-//! (`__s1_fnref_<fidx>`) receives a fixed `sym_idx` below `ExtPool`'s runtime symbol base.
+//! Pure module (`PortCaps = []`). Assigns deterministic `sym_idx` values to every `#lambda`, local
+//! `#function`, and genuine non-shadowed value-position function reference while eliminating spurious
+//! `__s1_fnref_*` wrapper thunks for shadowed locals/params and qualified direct calls `mod.fn(...)`.
+
+PortCaps = [];
 
 import bytes_util.{gi};
-import intern.interner.{StringInterner, interner_resolve_or_empty};
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
 import span.types.{span_int_to_dec};
 import syntax.ast.{AstArena, arena_decl, arena_expr, arena_pat, arena_stmt};
+import syntax.ast.expr_ops.{CallArg, Param, RecordField};
 import syntax.ast.ids.{ExprId, PatId};
 import syntax.ast.side.{arena_expr_param_pat};
 import syntax.ast.ty_pat.{PatField};
+import stage1_driver.closure_fv.{FreeTask, fv_step_children};
+import stage1_driver.const_eval.{unwrap_decl_annots};
 import stage1_driver.mod_graph.{ParsedUnit, WorkspaceEnv};
 import stage1_driver.types.{FnSig, empty_fn_sig};
 
@@ -24,46 +29,220 @@ struct ClosurePlan { ws: WorkspaceEnv, fnrefs: [FnRefPlan] }
 /// Per-unit closure and function-reference scan state.
 local struct UnitCloScan { fns_acc: [FnSig], lm: Map(int, int), fm: Map(int, int), fr: [FnRefPlan] }
 
-/// Scans shorthand call arguments in [unit] for value-position function references.
-local scan_call_arg_fnrefs(
+local register_fnref(u: int, fidx: int, fns_acc: [FnSig], fm: Map(int, int), fr: [FnRefPlan]) -> (
+    [FnSig],
+    Map(int, int),
+    [FnRefPlan],
+) = if fidx >= 0 && !fm.contains(fidx) {
+    sidx = fns_acc.len;
+    enm = "__s1_fnref_" ++ span_int_to_dec(fidx);
+    fsig = empty_fn_sig() with { sym_idx = sidx, unit_idx = u, name = enm, export_name = enm };
+    (fns_acc.push(fsig), fm.set(fidx, sidx), fr.push(FnRefPlan(orig_fidx: fidx, sym_idx: sidx)))
+} else { (fns_acc, fm, fr) };
+
+local bind_params_set(it: StringInterner, init_b: Set(Utf8String), ps: [Param]) -> Set(Utf8String) = loop k {
+    initial .b = init_b;
+    while k < ps.len;
+    b' = b.insert(interner_resolve_or_empty(it, ps[k].name));
+}.b;
+
+local collect_unit_root_tasks(unit: ParsedUnit) -> [FreeTask] = loop i {
+    initial .out: [FreeTask] = [];
+    while i < unit.top_decls.len;
+    (inner_id, _) = unwrap_decl_annots(unit.arena, unit.it, gi(unit.top_decls, i, -1));
+    out' = match arena_decl(unit.arena, inner_id) {
+        #function(f) -> out.push(FreeTask(eid: f.body, bound: bind_params_set(unit.it, Set(), f.params))),
+        #method(m) -> out.push(
+            FreeTask(eid: m.body, bound: bind_params_set(unit.it, Set().insert("this"), m.params)),
+        ),
+        #bind(db) -> out.push(FreeTask(eid: db.value, bound: Set())),
+        #struct(sd) -> loop j {
+            initial .o = out;
+            while j < sd.fields.len;
+            o' = match sd.fields[j] {
+                #typed(tf) -> match tf.default {
+                    #none -> o,
+                    deid -> o.push(FreeTask(eid: deid, bound: Set())),
+                },
+                _ -> o,
+            };
+        }.o,
+        _ -> out,
+    };
+}.out;
+
+local scan_punned_arg_fnrefs(
     unit: ParsedUnit,
     u: int,
+    args: [CallArg],
+    bound: Set(Utf8String),
+    fns0: [FnSig],
+    fm0: Map(int, int),
+    fr0: [FnRefPlan],
+) -> ([FnSig], Map(int, int), [FnRefPlan]) {
+    st = loop ai {
+        initial .fa = fns0;
+        initial .fm = fm0;
+        initial .fr = fr0;
+        while ai < args.len;
+        fidx = match args[ai].value {
+            #none -> match args[ai].label {
+                #none -> -1,
+                lsym -> {
+                    nm = interner_resolve_or_empty(unit.it, lsym);
+                    if bound.contains(nm) { -1 } else {
+                        unit.scope.fn_by_name.get(nm) else #notFound -> @sentinel -1
+                    }
+                },
+            },
+            _ -> -1,
+        };
+        (fa', fm', fr') = register_fnref(u, fidx, fa, fm, fr);
+    };
+    (st.fa, st.fm, st.fr)
+}
+
+local collect_direct_callees(unit: ParsedUnit) -> Set(int) = loop eid {
+    initial .dc: Set(int) = Set();
+    while eid < unit.arena.exprs.len;
+    dc' = match arena_expr(unit.arena, eid) {
+        #call(c) -> match arena_expr(unit.arena, c.callee) {
+            #name(_) -> dc.insert(c.callee),
+            #field(ef) -> match arena_expr(unit.arena, ef.receiver) {
+                #name(asym) -> if unit.scope.unit_aliases.contains(interner_resolve_or_empty(unit.it, asym)) {
+                    dc.insert(c.callee).insert(ef.receiver)
+                } else { dc },
+                _ -> dc,
+            },
+            _ -> dc,
+        },
+        _ -> dc,
+    };
+}.dc;
+
+local lookup_qual_field_fnref(
+    unit: ParsedUnit,
     eid: int,
-    fns_acc: [FnSig],
+    recv: ExprId,
+    field: SymId,
+    direct_callees: Set(int),
+    bound: Set(Utf8String),
+) -> int = if !direct_callees.contains(eid) {
+    match arena_expr(unit.arena, recv) {
+        #name(asym) -> {
+            anm = interner_resolve_or_empty(unit.it, asym);
+            if !bound.contains(anm) && unit.scope.unit_aliases.contains(anm) {
+                qnm = anm ++ "." ++ interner_resolve_or_empty(unit.it, field);
+                unit.scope.fn_by_name.get(qnm) else #notFound -> @sentinel -1
+            } else { -1 }
+        },
+        _ -> -1,
+    }
+} else { -1 };
+
+local scan_record_fnrefs(
+    unit: ParsedUnit,
+    u: int,
+    rfs: [RecordField],
+    bound: Set(Utf8String),
+    fa: [FnSig],
     fm: Map(int, int),
     fr: [FnRefPlan],
-) -> UnitCloScan = match arena_expr(unit.arena, eid) {
-    #call(c) -> {
-        p = loop ai {
-            initial .fa2 = fns_acc;
-            initial .fm2 = fm;
-            initial .fr2 = fr;
-            while ai < c.args.len;
-            fidx = match c.args[ai] {
-                arg -> match arg.value {
-                    #none -> match arg.label {
-                        #none -> -1,
-                        lsym -> unit.scope.fn_by_name.get(interner_resolve_or_empty(unit.it, lsym))
-                            else #notFound -> @sentinel -1,
-                    },
-                    _ -> -1,
-                },
-            };
-            if fidx >= 0 && !fm2.contains(fidx) {
-                sidx = fa2.len;
-                enm = "__s1_fnref_" ++ span_int_to_dec(fidx);
-                fsig = empty_fn_sig() with { sym_idx = sidx, unit_idx = u, name = enm, export_name = enm };
-                fa2' = fa2.push(fsig);
-                fm2' = fm2.set(fidx, sidx);
-                fr2' = fr2.push(FnRefPlan(orig_fidx: fidx, sym_idx: sidx));
-            };
+) -> ([FnSig], Map(int, int), [FnRefPlan]) {
+    rp = loop k {
+        initial .rfa = fa;
+        initial .rfm = fm;
+        initial .rfr = fr;
+        while k < rfs.len;
+        fidx = match rfs[k].value {
+            #none -> {
+                nm = interner_resolve_or_empty(unit.it, rfs[k].name);
+                if bound.contains(nm) { -1 } else {
+                    unit.scope.fn_by_name.get(nm) else #notFound -> @sentinel -1
+                }
+            },
+            _ -> -1,
         };
-        UnitCloScan(fns_acc: p.fa2, lm: Map(), fm: p.fm2, fr: p.fr2)
-    },
-    _ -> UnitCloScan(fns_acc:, lm: Map(), fm:, fr:),
-};
+        (rfa', rfm', rfr') = register_fnref(u, fidx, rfa, rfm, rfr);
+    };
+    (rp.rfa, rp.rfm, rp.rfr)
+}
 
-/// Scans all expressions in [unit] for lambdas and value-position function references.
+/// Walks scoped top-level AST bodies in [unit] to collect non-shadowed value-position function references.
+local scan_unit_fnrefs(
+    unit: ParsedUnit,
+    u: int,
+    direct_callees: Set(int),
+    fns0: [FnSig],
+    fm0: Map(int, int),
+    fr0: [FnRefPlan],
+) -> ([FnSig], Map(int, int), [FnRefPlan]) {
+    res = loop {
+        initial .stk = collect_unit_root_tasks(unit);
+        initial .fa = fns0;
+        initial .fm = fm0;
+        initial .fr = fr0;
+        while stk.len > 0;
+        (rest, task) = match stk.pop() { p -> p };
+        eid = task.eid;
+        match arena_expr(unit.arena, eid) {
+            #name(sym) -> {
+                stk' = rest;
+                if !direct_callees.contains(eid) {
+                    nm = interner_resolve_or_empty(unit.it, sym);
+                    if !task.bound.contains(nm) {
+                        fidx = unit.scope.fn_by_name.get(nm) else #notFound -> @sentinel -1;
+                        (fa', fm', fr') = register_fnref(u, fidx, fa, fm, fr);
+                    };
+                };
+            },
+            #field(ef) -> {
+                q_hit = lookup_qual_field_fnref(unit, eid, ef.receiver, ef.field, direct_callees, task.bound);
+                if q_hit >= 0 {
+                    (fa', fm', fr') = register_fnref(u, q_hit, fa, fm, fr);
+                    stk' = rest;
+                } else {
+                    stk' = if direct_callees.contains(eid) { rest } else {
+                        rest.push(FreeTask(eid: ef.receiver, bound: task.bound))
+                    };
+                };
+            },
+            #call(c) -> {
+                (fa', fm', fr') = scan_punned_arg_fnrefs(unit, u, c.args, task.bound, fa, fm, fr);
+                stk' = fv_step_children(unit.arena, unit.it, rest, task.bound, eid);
+            },
+            #methodCall(mc) -> {
+                (fa', fm', fr') = scan_punned_arg_fnrefs(unit, u, mc.args, task.bound, fa, fm, fr);
+                stk' = fv_step_children(unit.arena, unit.it, rest, task.bound, eid);
+            },
+            #mutMethodCall(mc) -> {
+                (fa', fm', fr') = scan_punned_arg_fnrefs(unit, u, mc.args, task.bound, fa, fm, fr);
+                stk' = fv_step_children(unit.arena, unit.it, rest, task.bound, eid);
+            },
+            #record(rfs) -> {
+                (fa', fm', fr') = scan_record_fnrefs(unit, u, rfs, task.bound, fa, fm, fr);
+                stk' = fv_step_children(unit.arena, unit.it, rest, task.bound, eid);
+            },
+            #lambda(lam) -> {
+                pns = for k in 0..<lam.params.len { interner_resolve_or_empty(unit.it, lam.params[k].name) };
+                all_p = collect_lam_pat_names(unit.arena, unit.it, eid, pns);
+                b2 = loop k {
+                    initial .b = task.bound;
+                    while k < all_p.len;
+                    b' = b.insert(all_p[k]);
+                }.b;
+                stk' = rest.push(FreeTask(eid: lam.body, bound: b2));
+            },
+            _ -> {
+                stk' = fv_step_children(unit.arena, unit.it, rest, task.bound, eid);
+            },
+        };
+    };
+    (res.fa, res.fm, res.fr)
+}
+
+/// Scans all expressions and top-level scopes in [unit] for lambdas, local functions, and non-shadowed
+/// value-position function references.
 local scan_unit_closures(
     unit: ParsedUnit,
     u: int,
@@ -72,66 +251,22 @@ local scan_unit_closures(
     fnrefs: [FnRefPlan],
 ) -> UnitCloScan {
     n_exprs = unit.arena.exprs.len;
-    direct_callees = loop eid {
-        initial .dc: Set(int) = Set();
-        while eid < n_exprs;
-        cal_id = match arena_expr(unit.arena, eid) {
-            #call(c) -> match arena_expr(unit.arena, c.callee) { #name(_) -> c.callee, _ -> -1 },
-            _ -> -1,
-        };
-        if cal_id >= 0 {
-            dc' = dc.insert(cal_id);
-        };
-    }.dc;
-    pass = loop eid {
+    direct_callees = collect_direct_callees(unit);
+    lam_pass = loop eid {
         initial .fns_acc = all_fns;
         initial .lm: Map(int, int) = Map();
-        initial .fm = fnref_syms;
-        initial .fr = fnrefs;
         while eid < n_exprs;
-        tag = match arena_expr(unit.arena, eid) {
-            #lambda(_) -> -2,
-            #name(sym) -> if !direct_callees.contains(eid) {
-                unit.scope.fn_by_name.get(interner_resolve_or_empty(unit.it, sym))
-                    else #notFound -> @sentinel -1
-            } else { -1 },
-            #field(ef) -> match arena_expr(unit.arena, ef.receiver) {
-                #name(asym) -> {
-                    anm = interner_resolve_or_empty(unit.it, asym);
-                    if unit.scope.unit_aliases.contains(anm) {
-                        qnm = anm ++ "." ++ interner_resolve_or_empty(unit.it, ef.field);
-                        unit.scope.fn_by_name.get(qnm) else #notFound -> @sentinel -1
-                    } else { -1 }
-                },
-                _ -> -1,
-            },
-            _ -> -1,
-        };
-        if tag == -2 {
+        if arena_expr(unit.arena, eid) is #lambda(_) {
             sidx = fns_acc.len;
             enm = "__s1_clo_" ++ span_int_to_dec(u) ++ "_" ++ span_int_to_dec(eid);
             fsig = empty_fn_sig() with { sym_idx = sidx, unit_idx = u, name = enm, export_name = enm };
-            fns_acc' = fns_acc.push(fsig);
-            lm' = lm.set(eid, sidx);
-        } else if tag >= 0 && !fm.contains(tag) {
-            sidx = fns_acc.len;
-            enm = "__s1_fnref_" ++ span_int_to_dec(tag);
-            fsig = empty_fn_sig() with { sym_idx = sidx, unit_idx = u, name = enm, export_name = enm };
-            fns_acc' = fns_acc.push(fsig);
-            fm' = fm.set(tag, sidx);
-            fr' = fr.push(FnRefPlan(orig_fidx: tag, sym_idx: sidx));
-        } else {
-            p2 = scan_call_arg_fnrefs(unit, u, eid, fns_acc, fm, fr);
-            if p2.fns_acc.len != fns_acc.len {
-                fns_acc' = p2.fns_acc;
-                fm' = p2.fm;
-                fr' = p2.fr;
-            };
+            (fns_acc', lm') = (fns_acc.push(fsig), lm.set(eid, sidx));
         };
     };
+    (fa1, fm1, fr1) = scan_unit_fnrefs(unit, u, direct_callees, lam_pass.fns_acc, fnref_syms, fnrefs);
     st_pass = loop sid {
-        initial .fns_acc = pass.fns_acc;
-        initial .lm = pass.lm;
+        initial .fns_acc = fa1;
+        initial .lm = lam_pass.lm;
         while sid < unit.arena.stmts.len;
         (fns_acc', lm') = match arena_stmt(unit.arena, sid) {
             #decl(did) -> match arena_decl(unit.arena, did) {
@@ -154,7 +289,7 @@ local scan_unit_closures(
             _ -> (fns_acc, lm),
         };
     };
-    UnitCloScan(fns_acc: st_pass.fns_acc, lm: st_pass.lm, fm: pass.fm, fr: pass.fr)
+    UnitCloScan(fns_acc: st_pass.fns_acc, lm: st_pass.lm, fm: fm1, fr: fr1)
 }
 
 /// Pre-scans all parsed units in [ws], assigns deterministic `sym_idx` values to every `#lambda` and
@@ -170,10 +305,12 @@ plan_workspace_closures(ws: WorkspaceEnv) -> ClosurePlan {
         match ws.units[u] {
             unit -> {
                 pass = scan_unit_closures(unit, u, all_fns, fnref_syms, fnrefs);
-                all_fns' = pass.fns_acc;
-                u_lams' = u_lams.push(pass.lm);
-                fnref_syms' = pass.fm;
-                fnrefs' = pass.fr;
+                (all_fns', u_lams', fnref_syms', fnrefs') = (
+                    pass.fns_acc,
+                    u_lams.push(pass.lm),
+                    pass.fm,
+                    pass.fr,
+                );
             },
         };
     };
@@ -197,7 +334,6 @@ plan_workspace_closures(ws: WorkspaceEnv) -> ClosurePlan {
     }
 }
 
-/// Pushes sub-patterns or records punned binder names from [fs] into `(stk, out)`.
 local push_lam_pat_fields(it: StringInterner, stk: [PatId], out: [Utf8String], fs: [PatField]) -> (
     [PatId],
     [Utf8String],
@@ -216,7 +352,6 @@ local push_lam_pat_fields(it: StringInterner, stk: [PatId], out: [Utf8String], f
     (st.s, st.o)
 }
 
-/// Pushes every child pattern ID in [ps] onto worklist [stk].
 local push_pat_ids(stk: [PatId], ps: [PatId]) -> [PatId] = loop j {
     initial .a = stk;
     while j < ps.len;
@@ -238,8 +373,7 @@ collect_lam_pat_names(arena: AstArena, it: StringInterner, eid: ExprId, pns: [Ut
         match stk.pop() {
             (rem, pid) -> match arena_pat(arena, pid) {
                 #name(sym) -> {
-                    stk' = rem;
-                    out' = out.push(interner_resolve_or_empty(it, sym));
+                    (stk', out') = (rem, out.push(interner_resolve_or_empty(it, sym)));
                 },
                 #is(pi) -> {
                     stk' = rem;

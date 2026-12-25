@@ -1,0 +1,499 @@
+//! Round-5 pure-Zed IR optimization helpers (`PortCaps = []`):
+//! 1. `f64`-aware array-write `non_bi` folding for `ir_opt_bigint_elim`, and
+//! 2. Tiny multi-block constant-trip (`2 <= T <= 4`) full loop unrolling for `ir_opt_loop_unroll`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, ir_is_term, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_validate};
+import stage1_driver.ir_opt_bigint_elim_facts.{FullRange, const_of, ext_name, str_has_prefix};
+import stage1_driver.ir_opt_loop_unroll_helpers.{
+    LuCfgCtx,
+    lu_bind_bps,
+    lu_build_ctx,
+    lu_c64,
+    lu_dom_pre,
+    lu_empty_ir,
+    lu_extract_slots,
+    lu_ir_close,
+    lu_ir_jmp,
+    lu_match_guard,
+};
+import stage1_driver.ir_opt_sccp_eval.{ir_push_mapped_inst};
+import stage1_driver.lower_frames.{ExtPool};
+
+local V5_LU = { #max_t -> 4, #max_blks -> 12, #max_ops -> 180, #lim -> 1000000 };
+
+/// Checks if a single array-write value [v] preserves `non_bi`, updating `(aseen, anb_ok)`.
+v5_fold_aw_nb(
+    irf: IrFunc,
+    exts: ExtPool,
+    fc: int,
+    f64r: [int],
+    st: FullRange,
+    v: int,
+    sk: bool,
+    aseen: bool,
+    anb_ok: bool,
+) -> (bool, bool) {
+    op = gi(irf.ops, v, -1);
+    non_i = gi(f64r, v, 0) == 1
+        || op == IR[#f64_to_bits]
+        || op == IR[#rodata_addr]
+        || op == IR[#sym_addr_pc32]
+        || op == IR[#sym_addr_abs64]
+        || op == IR[#call] && ext_name(exts, fc, gi(irf.a0, v, -1)) == "s1_f64_to_bits";
+    if v < 0 || non_i { (aseen, anb_ok) } else if gi(st.nb, v, 0) == 1 { (true, anb_ok) } else if sk {
+        (aseen, anb_ok)
+    } else { (aseen, false) }
+}
+
+/// Folds an external array-mutating call's written value into `(aseen, anb_ok)`.
+v5_fold_ext_nb(
+    irf: IrFunc,
+    exts: ExtPool,
+    fc: int,
+    f64r: [int],
+    st: FullRange,
+    nm: Utf8String,
+    u1: int,
+    u2: int,
+    sk: bool,
+    aseen: bool,
+    anb_ok: bool,
+) -> (bool, bool) = if nm == "s1_str_bytes" { (true, anb_ok) } else if str_has_prefix(nm, "s1_arr_push")
+    || str_has_prefix(nm, "s1_arr_set")
+    || str_has_prefix(nm, "s1_arr_repeat") {
+    ei = if nm == "s1_arr_push_rc" || nm == "s1_arr_repeat_rc" { 2 } else if nm == "s1_arr_set_checked_rc" {
+        4
+    } else { -1 };
+    (ek, ev) = if ei >= 0 && ei < u2 then const_of(irf, gi(irf.call_args, u1 + ei, -1)) else (false, 0);
+    vi = if str_has_prefix(nm, "s1_arr_set") { 2 } else if str_has_prefix(nm, "s1_arr_repeat") { 0 } else {
+        1
+    };
+    if ek && ev != 0 { (aseen, anb_ok) } else {
+        v5_fold_aw_nb(
+            irf,
+            exts,
+            fc,
+            f64r,
+            st,
+            if vi < u2 then gi(irf.call_args, u1 + vi, -1) else -1,
+            sk,
+            aseen,
+            anb_ok,
+        )
+    }
+} else if nm == "s1_arr_from_words" || nm == "s1_arr_from_words_rc" {
+    (ek, ev) = if nm == "s1_arr_from_words_rc" && u2 >= 3 then const_of(
+        irf,
+        gi(irf.call_args, u1 + 2, -1),
+    ) else (false, 0);
+    bv = if u2 >= 1 then gi(irf.call_args, u1, -1) else -1;
+    if ek && ev != 0 { (aseen, anb_ok) } else {
+        r = loop s {
+            initial .a = aseen;
+            initial .o = anb_ok;
+            while s < irf.ops.len;
+            if gi(irf.ops, s, -1) == IR[#store_i64] && gi(irf.a0, s, -1) == bv {
+                (a', o') = v5_fold_aw_nb(irf, exts, fc, f64r, st, gi(irf.a1, s, -1), sk, a, o);
+            };
+        };
+        (r.a, r.o)
+    }
+} else { (aseen, anb_ok) };
+
+// --- Tiny Multi-Block Constant-Trip (`2 <= T <= 4`) Full Loop Unrolling ---
+
+local struct MultiCand {
+    ok: bool,
+    pre: int,
+    hdr: int,
+    latch: int,
+    exit_blk: int,
+    n_bp: int,
+    trips: int,
+    body_blks: [int],
+    in_body: [int],
+    inits: [int],
+    backs: [int],
+    body_ops: int,
+}
+
+local empty_mc() -> MultiCand = MultiCand(
+    ok: false,
+    pre: -1,
+    hdr: -1,
+    latch: -1,
+    exit_blk: -1,
+    n_bp: 0,
+    trips: 0,
+    body_blks: [],
+    in_body: [],
+    inits: [],
+    backs: [],
+    body_ops: 0,
+);
+
+local dec_uses(f: IrFunc, u: [int], i: int) -> [int] {
+    (o, v0, v1, v2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+    u0 = if ir_uses_a0(o) && v0 >= 0 && v0 < u.len then si(u, v0, gi(u, v0, 0) - 1) else u;
+    u1 = if ir_uses_a1(o) && v1 >= 0 && v1 < u.len then si(u0, v1, gi(u0, v1, 0) - 1) else u0;
+    u2 = if ir_uses_a2(o) && v2 >= 0 && v2 < u.len then si(u1, v2, gi(u1, v2, 0) - 1) else u1;
+    ca = ir_uses_call_args(o);
+    if !(ca || o == IR[#jmp]) { u2 } else {
+        loop k {
+            initial .c = u2;
+            while k < v2;
+            v = gi(if ca then f.call_args else f.phi_srcs, v1 + k, -1);
+            c' = if v >= 0 && v < c.len then si(c, v, gi(c, v, 0) - 1) else c;
+        }.c
+    }
+}
+
+local collect_body_dag(f: IrFunc, hdr: int, first_b: int, latch: int) -> (bool, [int], [int]) {
+    nb = f.num_blocks;
+    ib = loop it {
+        initial .m = si(fill_ints(nb, 0), latch, 1);
+        initial .chg = true;
+        while it < nb && chg;
+        sw = loop b {
+            initial .mm = m;
+            initial .ch = false;
+            while b < nb;
+            if b != hdr && gi(mm, b, 0) == 0 {
+                t = gi(f.block_start, b, 0) + gi(f.block_len, b, 0) - 1;
+                o = if gi(f.block_len, b, 0) > 0 then gi(f.ops, t, -1) else -1;
+                (s1, s2) = if o == IR[#jmp] then (gi(f.a0, t, -1), -1) else if o == IR[#br_if] then (
+                    gi(f.a1, t, -1),
+                    gi(f.a2, t, -1),
+                ) else (-1, -1);
+                hit = s1 >= 0 && gi(mm, s1, 0) != 0 || s2 >= 0 && gi(mm, s2, 0) != 0;
+                (mm', ch') = if hit then (si(mm, b, 1), true) else (mm, ch);
+            };
+        };
+        (m', chg') = (sw.mm, sw.ch);
+    }.m;
+    chk = loop b {
+        initial .ok = gi(ib, first_b, 0) != 0 && gi(ib, latch, 0) != 0;
+        initial .blks: [int] = [];
+        while b < nb && ok;
+        t = gi(f.block_start, b, 0) + gi(f.block_len, b, 0) - 1;
+        o = if gi(f.block_len, b, 0) > 0 then gi(f.ops, t, -1) else -1;
+        (s1, s2) = if o == IR[#jmp] then (gi(f.a0, t, -1), -1) else if o == IR[#br_if] then (
+            gi(f.a1, t, -1),
+            gi(f.a2, t, -1),
+        ) else (-1, -1);
+        if gi(ib, b, 0) != 0 {
+            ok_e = b > hdr
+                && if b == latch { o == IR[#jmp] && s1 == hdr } else if o == IR[#jmp] {
+                    s1 > b && gi(ib, s1, 0) != 0
+                } else if o == IR[#br_if] {
+                    s1 > b && s2 > b && gi(ib, s1, 0) != 0 && gi(ib, s2, 0) != 0
+                } else { false };
+            (ok', blks') = (ok_e, blks.push(b));
+        } else if b != hdr {
+            if s1 >= 0 && gi(ib, s1, 0) != 0 || s2 >= 0 && gi(ib, s2, 0) != 0 {
+                ok' = false;
+            };
+        };
+    };
+    ok2 = chk.ok
+        && chk.blks.len >= 2
+        && chk.blks.len <= V5_LU[#max_blks]
+        && gi(chk.blks, 0, -1) == first_b
+        && gi(chk.blks, chk.blks.len - 1, -1) == latch;
+    (ok2, chk.blks, ib)
+}
+
+local verify_multi_body(ctx: LuCfgCtx, pre: int, hdr: int, blks: [int], ib: [int], backs: [int]) -> (
+    bool,
+    int,
+) {
+    f = ctx.fn;
+    sc = loop q {
+        initial .ok = true;
+        initial .tot = 0;
+        initial .rem = ctx.uses;
+        while q < blks.len && ok;
+        b = gi(blks, q, 0);
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        inn = loop k {
+            initial .ko = true;
+            initial .rm = rem;
+            while k < bl && ko;
+            (i, o) = (bs + k, gi(f.ops, bs + k, -1));
+            bad = o == IR[#wipe] || o == IR[#param] || gi(f.secret, i, 0) != 0 || k + 1 < bl && ir_is_term(o);
+            (ko', rm') = if bad then (false, rm) else (true, dec_uses(f, rm, i));
+        };
+        (ok', tot', rem') = (inn.ko, tot + bl, inn.rm);
+    };
+    closed = sc.ok
+        && loop q {
+            initial .ok = true;
+            while q < blks.len && ok;
+            b = gi(blks, q, 0);
+            (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+            ok' = loop k {
+                initial .ko = true;
+                while k < bl && ko;
+                ko' = gi(sc.rem, bs + k, 0) == 0;
+            }.ko;
+        }.ok;
+    b_ok = closed
+        && loop j {
+            initial .ok = true;
+            while j < backs.len && ok;
+            v = gi(backs, j, -1);
+            vb = gi(ctx.vblk, v, -1);
+            ok' = v >= 0 && (vb >= 0 && gi(ib, vb, 0) != 0 || vb == hdr || lu_dom_pre(ctx, pre, v));
+        }.ok;
+    (b_ok, sc.tot)
+}
+
+local match_multi_trips(
+    ctx: LuCfgCtx,
+    pre: int,
+    hdr: int,
+    hs: int,
+    n_bp: int,
+    first_b: int,
+    inits: [int],
+    backs: [int],
+) -> (bool, int, int) {
+    (f, lm) = (ctx.fn, V5_LU[#lim]);
+    (g_ok, ivs, bnd, ex_b, is_le) = lu_match_guard(ctx, pre, hdr, hs, n_bp, first_b, true);
+    if !g_ok { (false, -1, 0) } else {
+        (iv_bp, nx) = (hs + ivs, gi(backs, ivs, -1));
+        (ok_s, stp) = if nx >= 0
+            && gi(f.ops, nx, -1) == IR[#add]
+            && gi(f.imm, nx, 0) == 0
+            && gi(f.secret, nx, 0) == 0 {
+            if gi(f.a0, nx, -1) == iv_bp then lu_c64(f, gi(f.a1, nx, -1)) else if gi(f.a1, nx, -1)
+                == iv_bp then lu_c64(f, gi(f.a0, nx, -1)) else (false, 0)
+        } else { (false, 0) };
+        (k0, v0) = lu_c64(f, gi(inits, ivs, -1));
+        (k1, v1) = lu_c64(f, bnd);
+        diff = v1 - v0 + (if is_le then 1 else 0);
+        trips = if ok_s
+            && stp >= 1
+            && stp <= 64
+            && k0
+            && k1
+            && v0 >= 0 - lm
+            && v0 <= lm
+            && v1 >= 0 - lm
+            && v1 <= lm
+            && diff > 0 { (diff + stp - 1) div stp } else { 0 };
+        (trips >= 2 && trips <= V5_LU[#max_t], ex_b, trips)
+    }
+}
+
+local check_multi_hdr(ctx: LuCfgCtx, hdr: int) -> MultiCand {
+    (f, q0, q1) = (ctx.fn, gi(ctx.p0, hdr, -1), gi(ctx.p1, hdr, -1));
+    (pre, latch) = if gi(ctx.pcnt, hdr, 0) != 2 { (-1, -1) } else if q0 < hdr && q1 > hdr {
+        (q0, q1)
+    } else if q1 < hdr && q0 > hdr { (q1, q0) } else { (-1, -1) };
+    (hs, hl) = (gi(f.block_start, hdr, 0), gi(f.block_len, hdr, 0));
+    n_bp = loop k {
+        initial .c = 0;
+        while k < hl && gi(f.ops, hs + k, -1) == IR[#block_param];
+        c' = c + 1;
+    }.c;
+    bi = hs + n_bp + 1;
+    if !(pre >= 0
+        && ir_dom_dominates(ctx.dom, pre, hdr)
+        && ir_dom_dominates(ctx.dom, hdr, latch)
+        && n_bp >= 1
+        && hl == n_bp + 2
+        && gi(f.ops, bi, -1) == IR[#br_if]) {
+        return empty_mc();
+    };
+    (tb, fb) = (gi(f.a1, bi, -1), gi(f.a2, bi, -1));
+    (p_ok, inits) = lu_extract_slots(
+        f,
+        gi(f.block_start, pre, 0) + gi(f.block_len, pre, 0) - 1,
+        hdr,
+        hs,
+        n_bp,
+    );
+    (b_ok, backs) = lu_extract_slots(
+        f,
+        gi(f.block_start, latch, 0) + gi(f.block_len, latch, 0) - 1,
+        hdr,
+        hs,
+        n_bp,
+    );
+    i_ok = p_ok
+        && b_ok
+        && loop j {
+            initial .ok = true;
+            while j < n_bp && ok;
+            ok' = lu_dom_pre(ctx, pre, gi(inits, j, -1));
+        }.ok;
+    first_b = if tb > hdr && tb <= latch && ir_dom_dominates(ctx.dom, tb, latch) then tb else if fb > hdr
+        && fb <= latch
+        && ir_dom_dominates(ctx.dom, fb, latch) then fb else -1;
+    (t_ok, ex_b, trips) = if i_ok && first_b > hdr {
+        match_multi_trips(ctx, pre, hdr, hs, n_bp, first_b, inits, backs)
+    } else { (false, -1, 0) };
+    (d_ok, blks, ib) = if t_ok then collect_body_dag(f, hdr, first_b, latch) else (false, [], []);
+    (v_ok, bops) = if d_ok then verify_multi_body(ctx, pre, hdr, blks, ib, backs) else (false, 0);
+    if v_ok && bops * trips <= V5_LU[#max_ops] {
+        MultiCand(
+            ok: true,
+            pre:,
+            hdr:,
+            latch:,
+            exit_blk: ex_b,
+            n_bp:,
+            trips:,
+            body_blks: blks,
+            in_body: ib,
+            inits:,
+            backs:,
+            body_ops: bops,
+        )
+    } else { empty_mc() }
+}
+
+local emit_multi_iters(f0: IrFunc, fn: IrFunc, c: MultiCand, bm: [int], vmo: [int], loc_off: [int]) -> (
+    IrFunc,
+    [int],
+) {
+    (m, hs) = (c.body_blks.len, gi(fn.block_start, c.hdr, 0));
+    unr = loop u {
+        initial .g = f0;
+        initial .vals = for k in 0..<c.n_bp { gi(vmo, gi(c.inits, k, 0), 0) };
+        while u < c.trips;
+        (base_op, base_b) = (g.ops.len, c.hdr + u * m);
+        bmu = loop q {
+            initial .x = bm;
+            while q < m;
+            x' = si(x, gi(c.body_blks, q, 0), base_b + q);
+        }.x;
+        vmu = loop q {
+            initial .x = lu_bind_bps(vmo, hs, vals);
+            while q < m;
+            ob = gi(c.body_blks, q, 0);
+            (bs, bl) = (gi(fn.block_start, ob, 0), gi(fn.block_len, ob, 0));
+            x' = loop k {
+                initial .y = x;
+                while k < bl;
+                y' = si(y, bs + k, base_op + gi(loc_off, bs + k, 0));
+            }.y;
+        }.x;
+        g' = loop q {
+            initial .h = g;
+            while q < m;
+            (ob, st) = (gi(c.body_blks, q, 0), h.ops.len);
+            (bs, bl) = (gi(fn.block_start, ob, 0), gi(fn.block_len, ob, 0));
+            h1 = loop k {
+                initial .hh = h;
+                while k < bl - (if ob == c.latch then 1 else 0);
+                hh' = ir_push_mapped_inst(fn, [], vmu, bmu, hh, bs + k);
+            }.hh;
+            h2 = if ob == c.latch {
+                lu_ir_jmp(h1, if u + 1 < c.trips then base_b + m else gi(bm, c.exit_blk, 0), [], [])
+            } else { h1 };
+            h' = lu_ir_close(h2, st);
+        }.h;
+        vals' = for k in 0..<c.n_bp { gi(vmu, gi(c.backs, k, 0), 0) };
+    };
+    (unr.g, lu_bind_bps(vmo, hs, unr.vals))
+}
+
+local build_multi_unroll_ir(fn: IrFunc, c: MultiCand) -> IrFunc {
+    (n, nb, m) = (fn.ops.len, fn.num_blocks, c.body_blks.len);
+    bm = loop b {
+        initial .x = fill_ints(nb, -1);
+        initial .cur = 0;
+        while b < nb;
+        if b == c.hdr {
+            cur' = cur + c.trips * m;
+        } else if gi(c.in_body, b, 0) == 0 {
+            (x', cur') = (si(x, b, cur), cur + 1);
+        };
+    }.x;
+    vmo0 = loop b {
+        initial .vm = fill_ints(n, -1);
+        initial .cur = 0;
+        while b < nb;
+        (bs, bl) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+        if b == c.hdr {
+            cur' = cur + c.trips * c.body_ops;
+        } else if gi(c.in_body, b, 0) == 0 {
+            vm' = loop k {
+                initial .v = vm;
+                while k < bl;
+                v' = si(v, bs + k, cur + k);
+            }.v;
+            cur' = cur + bl;
+        };
+    }.vm;
+    loc_off = loop q {
+        initial .lo = fill_ints(n, -1);
+        initial .off = 0;
+        while q < m;
+        (bs, bl) = (gi(fn.block_start, gi(c.body_blks, q, 0), 0), gi(fn.block_len, gi(c.body_blks, q, 0), 0));
+        lo' = loop k {
+            initial .v = lo;
+            while k < bl;
+            v' = si(v, bs + k, off + k);
+        }.v;
+        off' = off + bl;
+    }.lo;
+    loop b {
+        initial .f = lu_empty_ir(fn);
+        initial .vmo = vmo0;
+        while b < nb;
+        if b == c.pre {
+            (ps, pl, st) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0), f.ops.len);
+            f1 = loop k {
+                initial .g = f;
+                while k < pl - 1;
+                g' = ir_push_mapped_inst(fn, [], vmo, bm, g, ps + k);
+            }.g;
+            f' = lu_ir_close(lu_ir_jmp(f1, c.hdr, [], []), st);
+        } else if b == c.hdr {
+            (f', vmo') = emit_multi_iters(f, fn, c, bm, vmo, loc_off);
+        } else if gi(c.in_body, b, 0) == 0 {
+            (bs, bl, st) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0), f.ops.len);
+            g2 = loop k {
+                initial .g = f;
+                while k < bl;
+                g' = ir_push_mapped_inst(fn, [], vmo, bm, g, bs + k);
+            }.g;
+            f' = lu_ir_close(g2, st);
+        };
+    }.f
+}
+
+/// Attempts one fail-closed tiny multi-block constant-trip (`2 <= T <= 4`) full unroll on [fn].
+v5_try_full_unroll_multi(fn: IrFunc) -> (IrFunc, int, bool) {
+    if fn.cryptosafe || fn.num_blocks < 5 || fn.ops.len == 0 || !(ir_validate(fn) is [int]) {
+        return (fn, 0, false);
+    };
+    match ir_build_block_map(fn) {
+        #invalidIr -> (fn, 0, false),
+        vblk -> match ir_build_dom_tree(fn) {
+            #invalidIr -> (fn, 0, false),
+            dom -> {
+                ctx = lu_build_ctx(fn, vblk, dom);
+                c = loop h {
+                    initial .hit = empty_mc();
+                    while h < fn.num_blocks && !hit.ok;
+                    if h > 0 {
+                        hit' = check_multi_hdr(ctx, h);
+                    };
+                }.hit;
+                if !c.ok { (fn, 0, false) } else {
+                    out = build_multi_unroll_ir(fn, c);
+                    if ir_validate(out) is [int] then (out, c.body_ops * c.trips, true) else (fn, 0, false)
+                }
+            },
+        },
+    }
+}

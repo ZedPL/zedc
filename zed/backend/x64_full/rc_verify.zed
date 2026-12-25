@@ -1,14 +1,14 @@
 //! Linear Perceus ownership abstract interpreter (`verify_perceus_ownership`) for `IrFunc` in
 //! `zed/backend/x64_full/`.
 //!
-//! Pure module (`PortCaps = []`). Tracks `{#untracked, #owned, #borrowed, #moved, #dead}` across
-//! instructions, call-argument ownership modes, `s1_box_pair_rc` policies, CFG joins (requiring exact
-//! predecessor state equality), and exit edges in strictly bounded `O(V + E)` iterative worklist time with
-//! zero recursion.
+//! Pure module (`PortCaps = []`). Tracks `{#untracked, #owned, #borrowed, #moved, #dead}` over a compact
+//! RC-vreg state vector (`O(N + (B + E) * K_rc)`) with zero-worklist fast path for pure-scalar functions,
+//! exact 2-phase parallel-copy PHI ownership transfer, overwrite-leak detection, and `BigInt` `@cryptosafe`
+//! exclusion.
 
 import bytes_util.{fill_ints, gi, si};
 import ir.{IR, IrFunc, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
-import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_dom.{DomTree};
 import ir_rep_types.{
     IrRep,
     OWN_CODE,
@@ -20,14 +20,20 @@ import ir_rep_types.{
     rep_is_scalar,
     rep_needs_rc,
 };
-import ir_validate.{ir_build_block_map, ir_validate};
+import ir_rep_verify_v4_ext.{
+    is_mem_deref_op,
+    rc_apply_phi_edge_v4,
+    rc_build_compact_map,
+    rc_check_exit_v4,
+    rc_is_live,
+    rc_normalize_edge_v4,
+    rep_contains_bigint,
+};
+import ir_validate.{ir_validate_with_dom};
 
 /// Invalid sentinel for safe indexed lookup in `[RcOp]`.
 local rc_op_at(ops: [RcOp], idx: int) -> RcOp = ops[idx]
     else #outOfBounds -> @sentinel RcOp(inst_idx: -1, kind: #rcDeref, vreg: -1, aux_vreg: -1);
-
-/// Returns `true` iff ownership code [c] is `#dead` or `#moved` (cannot be read or dropped).
-local is_dead_or_moved(c: int) -> bool = c == OWN_CODE[#dead] || c == OWN_CODE[#moved];
 
 /// CSR index mapping each instruction `0..<n` to its attached `rc_ops` indices.
 local struct OpCsr { offs: [int], idxs: [int] }
@@ -70,17 +76,23 @@ local build_op_csr(n: int, rc_ops: [RcOp]) -> OpCsr | VerifyErr {
     }
 }
 
-/// Checks SSA operand reads (`a0`, `a1`, `a2`, `call_args`) of instruction [i] against [state].
-local check_inst_reads(f: IrFunc, reps: [IrRep], state: [int], i: int) -> #ok | VerifyErr {
+/// Returns `true` iff vreg [v] is an RC vreg whose current ownership slot is NOT live
+/// (`untracked`/`moved`/`dead`).
+local rc_read_bad(rc_slot: [int], state: [int], v: int) -> bool {
+    sl = gi(rc_slot, v, -1);
+    sl >= 0 && !rc_is_live(gi(state, sl, 0))
+}
+
+/// Checks SSA operand reads (`a0`, `a1`, `a2`, `call_args`) of instruction [i] against compact [state].
+local check_inst_reads(f: IrFunc, reps: [IrRep], rc_slot: [int], state: [int], i: int) -> #ok | VerifyErr {
     op = gi(f.ops, i, -1);
     u0 = gi(f.a0, i, -1);
     u1 = gi(f.a1, i, -1);
     u2 = gi(f.a2, i, -1);
-    d0 = (op == IR[#load_i64] || op == IR[#store_i64])
-        && (rep_is_scalar(rep_at(reps, u0)) || rep_at(reps, u0) is #voidRep);
-    r0 = ir_uses_a0(op) && rep_needs_rc(rep_at(reps, u0)) && is_dead_or_moved(gi(state, u0, 0));
-    r1 = ir_uses_a1(op) && rep_needs_rc(rep_at(reps, u1)) && is_dead_or_moved(gi(state, u1, 0));
-    r2 = ir_uses_a2(op) && rep_needs_rc(rep_at(reps, u2)) && is_dead_or_moved(gi(state, u2, 0));
+    d0 = is_mem_deref_op(op) && (rep_is_scalar(rep_at(reps, u0)) || rep_at(reps, u0) is #voidRep);
+    r0 = ir_uses_a0(op) && rc_read_bad(rc_slot, state, u0);
+    r1 = ir_uses_a1(op) && rc_read_bad(rc_slot, state, u1);
+    r2 = ir_uses_a2(op) && rc_read_bad(rc_slot, state, u2);
     if d0 { #scalarPassedAsRc } else if r0 || r1 || r2 { #useAfterDrop } else if !ir_uses_call_args(op) {
         #ok
     } else {
@@ -88,7 +100,7 @@ local check_inst_reads(f: IrFunc, reps: [IrRep], state: [int], i: int) -> #ok | 
             initial .res: #ok | VerifyErr = #ok;
             while k < u2 && res is #ok;
             av = gi(f.call_args, u1 + k, -1);
-            if rep_needs_rc(rep_at(reps, av)) && is_dead_or_moved(gi(state, av, 0)) {
+            if rc_read_bad(rc_slot, state, av) {
                 res' = #useAfterDrop;
             };
         }.res
@@ -96,139 +108,96 @@ local check_inst_reads(f: IrFunc, reps: [IrRep], state: [int], i: int) -> #ok | 
 }
 
 /// Applies one `#rcPairBox(pol)` event, validating child policies and consuming owned RC children.
-local apply_pair_box(reps: [IrRep], state: [int], op: RcOp, pol: PairRcPolicy) -> [int] | VerifyErr {
+local apply_pair_box(reps: [IrRep], rc_slot: [int], state: [int], op: RcOp, pol: PairRcPolicy) -> [int]
+    | VerifyErr {
     v = op.vreg;
     w = op.aux_vreg;
     if w < 0 { #outOfBoundsVreg } else if !pair_policy_matches_reps(pol, rep_at(reps, v), rep_at(reps, w)) {
         #pairRcPolicyMismatch
     } else {
-        r0 = rep_needs_rc(rep_at(reps, v));
-        r1 = rep_needs_rc(rep_at(reps, w));
-        c0 = gi(state, v, 0);
-        c1 = gi(state, w, 0);
-        if r0 && is_dead_or_moved(c0) || r1 && is_dead_or_moved(c1) { #useAfterDrop } else {
-            s1 = if r0 && c0 == OWN_CODE[#owned] then si(state, v, OWN_CODE[#moved]) else state;
-            s2 = if r1 && c1 == OWN_CODE[#owned] then si(s1, w, OWN_CODE[#moved]) else s1;
-            if rep_needs_rc(rep_at(reps, op.inst_idx)) then si(s2, op.inst_idx, OWN_CODE[#owned]) else s2
+        s0 = gi(rc_slot, v, -1);
+        s1 = gi(rc_slot, w, -1);
+        c0 = if s0 >= 0 then gi(state, s0, 0) else 0;
+        c1 = if s1 >= 0 then gi(state, s1, 0) else 0;
+        if s0 >= 0 && !rc_is_live(c0)
+            || s1 >= 0 && !rc_is_live(c1)
+            || v == w && s0 >= 0 && c0 == OWN_CODE[#owned] { #useAfterDrop } else {
+            st1 = if s0 >= 0 && c0 == OWN_CODE[#owned] then si(state, s0, OWN_CODE[#moved]) else state;
+            st2 = if s1 >= 0 && c1 == OWN_CODE[#owned] then si(st1, s1, OWN_CODE[#moved]) else st1;
+            ds = gi(rc_slot, op.inst_idx, -1);
+            if ds < 0 { st2 } else if gi(st2, ds, 0) == OWN_CODE[#owned] { #liveOwnedAtReturn } else {
+                si(st2, ds, OWN_CODE[#owned])
+            }
         }
     }
 }
 
-/// Applies one explicit [RcOp] transition to ownership vector [state], failing closed on violations.
-local apply_rc_op(reps: [IrRep], state: [int], op: RcOp) -> [int] | VerifyErr {
+/// Applies one explicit [RcOp] transition to compact RC-slot vector [state], failing closed on violations.
+local apply_rc_op(reps: [IrRep], rc_slot: [int], state: [int], op: RcOp) -> [int] | VerifyErr {
     v = op.vreg;
     aux = op.aux_vreg;
-    rv = rep_needs_rc(rep_at(reps, v));
-    cv = gi(state, v, 0);
+    sv = gi(rc_slot, v, -1);
+    sa = if aux >= 0 then gi(rc_slot, aux, -1) else -1;
+    cv = if sv >= 0 then gi(state, sv, 0) else 0;
     match op.kind {
-        #rcParam(mode) -> if !rv { if mode is #argOwned then #scalarPassedAsRc else state } else {
-            si(state, v, if mode is #argOwned then OWN_CODE[#owned] else OWN_CODE[#borrowed])
+        #rcParam(mode) -> if sv < 0 { if mode is #argOwned then #scalarPassedAsRc else state } else if cv
+            == OWN_CODE[#owned] { #liveOwnedAtReturn } else {
+            si(state, sv, if mode is #argOwned then OWN_CODE[#owned] else OWN_CODE[#borrowed])
         },
-        #rcAlloc -> if !rv then #scalarPassedAsRc else si(state, v, OWN_CODE[#owned]),
-        #rcDup -> if !rv { #scalarPassedAsRc } else if is_dead_or_moved(cv) { #useAfterDrop } else if aux
-            >= 0 {
-            if !rep_needs_rc(rep_at(reps, aux)) then #scalarPassedAsRc else si(state, aux, OWN_CODE[#owned])
-        } else { si(state, v, OWN_CODE[#owned]) },
-        #rcDrop -> if !rv { #scalarPassedAsRc } else if cv != OWN_CODE[#owned] { #rcDroppedTwice } else {
-            si(state, v, OWN_CODE[#dead])
+        #rcAlloc -> if sv < 0 { #scalarPassedAsRc } else if cv == OWN_CODE[#owned] {
+            #liveOwnedAtReturn
+        } else { si(state, sv, OWN_CODE[#owned]) },
+        #rcDup -> if sv < 0 { #scalarPassedAsRc } else if !rc_is_live(cv) { #useAfterDrop } else if aux >= 0 {
+            if sa < 0 { #scalarPassedAsRc } else if gi(state, sa, 0) == OWN_CODE[#owned] {
+                #liveOwnedAtReturn
+            } else { si(state, sa, OWN_CODE[#owned]) }
+        } else if cv == OWN_CODE[#owned] { #liveOwnedAtReturn } else { si(state, sv, OWN_CODE[#owned]) },
+        #rcDrop -> if sv < 0 { #scalarPassedAsRc } else if cv != OWN_CODE[#owned] { #rcDroppedTwice } else {
+            si(state, sv, OWN_CODE[#dead])
         },
-        #rcBorrow -> if !rv { #scalarPassedAsRc } else if aux >= 0 && is_dead_or_moved(gi(state, aux, 0)) {
-            #useAfterDrop
-        } else { si(state, v, OWN_CODE[#borrowed]) },
-        #rcCallArg(mode) -> if !rv {
+        #rcBorrow -> if sv < 0 { #scalarPassedAsRc } else if cv == OWN_CODE[#owned] {
+            #liveOwnedAtReturn
+        } else if aux >= 0 && (sa < 0 || !rc_is_live(gi(state, sa, 0))) {
+            if sa < 0 then #scalarPassedAsRc else #useAfterDrop
+        } else { si(state, sv, OWN_CODE[#borrowed]) },
+        #rcCallArg(mode) -> if sv < 0 {
             if mode is #argOwned then #scalarPassedAsRc else state
-        } else if is_dead_or_moved(cv) { #useAfterDrop } else if mode is #argOwned {
-            if cv == OWN_CODE[#owned] then si(state, v, OWN_CODE[#moved]) else #useAfterDrop
+        } else if !rc_is_live(cv) { #useAfterDrop } else if mode is #argOwned {
+            if cv == OWN_CODE[#owned] then si(state, sv, OWN_CODE[#moved]) else #useAfterDrop
         } else { state },
-        #rcPairBox(pol) -> apply_pair_box(reps, state, op, pol),
-        #rcDeref -> if !rv { #scalarPassedAsRc } else if is_dead_or_moved(cv) { #useAfterDrop } else {
-            state
-        },
+        #rcPairBox(pol) -> apply_pair_box(reps, rc_slot, state, op, pol),
+        #rcDeref -> if sv < 0 { #scalarPassedAsRc } else if !rc_is_live(cv) { #useAfterDrop } else { state },
     }
 }
 
-/// Verifies no unreturned `#owned` vregs remain live at a return or tail-call exit terminator [tidx].
-local check_exit_live(f: IrFunc, state: [int], tidx: int) -> #ok | VerifyErr {
-    op = gi(f.ops, tidx, -1);
-    r0 = if op == IR[#ret] || op == IR[#ret_word] then gi(f.a0, tidx, -1) else -1;
-    r1 = if op == IR[#ret_word] then gi(f.a1, tidx, -1) else -1;
-    loop v {
-        initial .res: #ok | VerifyErr = #ok;
-        while v < f.ops.len && res is #ok;
-        if v != r0 && v != r1 && gi(state, v, 0) == OWN_CODE[#owned] {
-            res' = #liveOwnedAtReturn;
-        };
-    }.res
-}
-
-/// Transfers ownership across an `IR_JMP` PHI edge `[a1..a1+a2)` into successor block parameters.
-local apply_phi_edge(f: IrFunc, reps: [IrRep], state: [int], tidx: int) -> [int] | VerifyErr {
-    st = gi(f.a1, tidx, 0);
-    ln = gi(f.a2, tidx, 0);
-    base = for i in 0..<state.len { gi(state, i, 0) };
-    res = loop k {
-        initial .edge = base;
-        initial .err: #ok | VerifyErr = #ok;
-        while k < ln && err is #ok;
-        dv = gi(f.phi_dsts, st + k, -1);
-        sv = gi(f.phi_srcs, st + k, -1);
-        if rep_needs_rc(rep_at(reps, sv)) {
-            cs = gi(state, sv, 0);
-            if is_dead_or_moved(cs) {
-                err' = #useAfterDrop;
-            } else {
-                e1 = si(edge, dv, cs);
-                edge' = if cs == OWN_CODE[#owned] && sv != dv then si(e1, sv, OWN_CODE[#moved]) else e1;
-            };
-        } else {
-            edge' = si(edge, dv, OWN_CODE[#untracked]);
-        };
-    };
-    match res.err { #ok -> res.edge, e -> e }
-}
-
-/// Normalizes out-of-scope vregs for entry to [tgt], rejecting any escaping `#owned` local leak.
-local normalize_edge_for_target(f: IrFunc, vblk: [int], dom: DomTree, edge: [int], tgt: int) -> [int]
-    | VerifyErr {
-    n = f.ops.len;
-    res = loop v {
-        initial .st = for i in 0..<edge.len { gi(edge, i, 0) };
-        initial .err: #ok | VerifyErr = #ok;
-        while v < n && err is #ok;
-        vb = gi(vblk, v, -1);
-        in_scope = vb != tgt && ir_dom_dominates(dom, vb, tgt)
-            || vb == tgt && gi(f.ops, v, -1) == IR[#block_param];
-        if !in_scope {
-            if gi(st, v, 0) == OWN_CODE[#owned] {
-                err' = #branchOwnershipMismatch;
-            } else {
-                st' = si(st, v, OWN_CODE[#untracked]);
-            };
-        };
-    };
-    match res.err { #ok -> res.st, e -> e }
-}
-
-/// Worklist state threaded across the `O(V + E)` abstract interpretation loop.
+/// Worklist state threaded across the compact `O((B + E) * K_rc)` abstract interpretation loop.
 local struct WlState { in_st: [int], vis: [int], wl: [int], err: #ok | VerifyErr }
 
 /// Merges incoming [edge] state into successor block [tgt], enforcing exact equality on CFG joins.
-local merge_succ(f: IrFunc, vblk: [int], dom: DomTree, ws: WlState, tgt: int, edge: [int]) -> WlState {
-    n = f.ops.len;
-    match normalize_edge_for_target(f, vblk, dom, edge, tgt) {
+local merge_succ(
+    f: IrFunc,
+    vblk: [int],
+    dom: DomTree,
+    rc_vid: [int],
+    ws: WlState,
+    tgt: int,
+    edge: [int],
+) -> WlState {
+    k = rc_vid.len;
+    match rc_normalize_edge_v4(f, vblk, dom, rc_vid, edge, tgt) {
         (e is VerifyErr) -> ws with { err = e },
         norm -> if gi(ws.vis, tgt, 0) == 0 {
-            ins = loop v {
+            ins = loop idx {
                 initial .a = ws.in_st;
-                while v < n;
-                a' = si(a, tgt * n + v, gi(norm, v, 0));
+                while idx < k;
+                a' = si(a, tgt * k + idx, gi(norm, idx, 0));
             }.a;
             WlState(in_st: ins, vis: si(ws.vis, tgt, 1), wl: ws.wl.push(tgt), err: #ok)
         } else {
-            same = loop v {
+            same = loop idx {
                 initial .ok = true;
-                while v < n && ok;
-                if gi(ws.in_st, tgt * n + v, 0) != gi(norm, v, 0) {
+                while idx < k && ok;
+                if gi(ws.in_st, tgt * k + idx, 0) != gi(norm, idx, 0) {
                     ok' = false;
                 };
             }.ok;
@@ -238,8 +207,15 @@ local merge_succ(f: IrFunc, vblk: [int], dom: DomTree, ws: WlState, tgt: int, ed
 }
 
 /// Transfers ownership across every instruction in basic block [b].
-local transfer_block(f: IrFunc, reps: [IrRep], rc_ops: [RcOp], csr: OpCsr, state0: [int], b: int) -> [int]
-    | VerifyErr {
+local transfer_block(
+    f: IrFunc,
+    reps: [IrRep],
+    rc_slot: [int],
+    rc_ops: [RcOp],
+    csr: OpCsr,
+    state0: [int],
+    b: int,
+) -> [int] | VerifyErr {
     bs = gi(f.block_start, b, 0);
     bl = gi(f.block_len, b, 0);
     res = loop k {
@@ -247,7 +223,7 @@ local transfer_block(f: IrFunc, reps: [IrRep], rc_ops: [RcOp], csr: OpCsr, state
         initial .err: #ok | VerifyErr = #ok;
         while k < bl && err is #ok;
         i = bs + k;
-        match check_inst_reads(f, reps, st, i) {
+        match check_inst_reads(f, reps, rc_slot, st, i) {
             #ok -> {
                 lo = gi(csr.offs, i, 0);
                 hi = gi(csr.offs, i + 1, lo);
@@ -256,7 +232,7 @@ local transfer_block(f: IrFunc, reps: [IrRep], rc_ops: [RcOp], csr: OpCsr, state
                     initial .e: #ok | VerifyErr = #ok;
                     while lo + j < hi && e is #ok;
                     op = rc_op_at(rc_ops, gi(csr.idxs, lo + j, -1));
-                    match apply_rc_op(reps, s, op) {
+                    match apply_rc_op(reps, rc_slot, s, op) {
                         (ve is VerifyErr) -> {
                             e' = ve;
                         },
@@ -276,79 +252,99 @@ local transfer_block(f: IrFunc, reps: [IrRep], rc_ops: [RcOp], csr: OpCsr, state
     match res.err { #ok -> res.st, ve -> ve }
 }
 
-/// Builds initial entry-block ownership state (RC `IR_PARAM` defaults to `#borrowed`, scalars `#untracked`).
-local init_entry_state(f: IrFunc, reps: [IrRep]) -> [int] {
-    n = f.ops.len;
+/// Builds compact initial entry-block ownership state (RC `IR_PARAM` defaults to `#borrowed`).
+local init_entry_state(f: IrFunc, rc_vid: [int]) -> [int] {
+    k = rc_vid.len;
     nb = f.num_blocks;
-    loop v {
-        initial .a = fill_ints(nb * n, OWN_CODE[#untracked]);
-        while v < n;
-        if gi(f.ops, v, -1) == IR[#param] && rep_needs_rc(rep_at(reps, v)) {
-            a' = si(a, v, OWN_CODE[#borrowed]);
+    loop idx {
+        initial .a = fill_ints(nb * k, OWN_CODE[#untracked]);
+        while idx < k;
+        if gi(f.ops, gi(rc_vid, idx, -1), -1) == IR[#param] {
+            a' = si(a, idx, OWN_CODE[#borrowed]);
         };
     }.a
 }
 
-/// Linear Perceus ownership verifier over [f], [reps], and explicit [rc_ops] in `O(V + E)` iterative time.
-///
-/// ## Params
-/// - [f]: Candidate `IrFunc`.
-/// - [reps]: Per-instruction [IrRep] array of length `f.ops.len`.
-/// - [rc_ops]: Explicit Perceus RC events (`#rcAlloc`, `#rcDup`, `#rcDrop`, `#rcCallArg`, `#rcPairBox`, ...).
-///
-/// ## Returns
-/// `#ok` if every path is memory-safe and leak-free, or a fail-closed [VerifyErr].
+/// Fast linear verification path for pure-scalar functions (`rc_vid.len == 0`, zero worklist matrix).
+local verify_scalar_only(f: IrFunc, reps: [IrRep], rc_slot: [int], rc_ops: [RcOp], csr: OpCsr) -> #ok
+    | VerifyErr = loop b {
+    initial .err: #ok | VerifyErr = #ok;
+    while b < f.num_blocks && err is #ok;
+    err' = match transfer_block(f, reps, rc_slot, rc_ops, csr, [], b) { (ve is VerifyErr) -> ve, _ -> #ok };
+}.err;
+
+/// Rejects `#rcPtr(#rcBigInt)` representations inside `@cryptosafe` functions.
+local check_rc_cryptosafe_reps(f: IrFunc, reps: [IrRep]) -> #ok | VerifyErr = if !f.cryptosafe { #ok } else {
+    loop v {
+        initial .res: #ok | VerifyErr = #ok;
+        while v < reps.len && res is #ok;
+        if rep_contains_bigint(rep_at(reps, v)) {
+            res' = #cryptoViolation;
+        };
+    }.res
+};
+
+/// Linear Perceus ownership verifier over [f], [reps], and explicit [rc_ops] in `O(N + (B + E) * K_rc)`.
 verify_perceus_ownership(f: IrFunc, reps: [IrRep], rc_ops: [RcOp]) -> #ok | VerifyErr {
     n = f.ops.len;
     nb = f.num_blocks;
-    match ir_validate(f) {
+    match ir_validate_with_dom(f) {
         #invalidIr -> #invalidIr,
         #cryptoViolation -> #cryptoViolation,
-        _ -> if reps.len != n { #outOfBoundsVreg } else {
-            match (ir_build_block_map(f), ir_build_dom_tree(f), build_op_csr(n, rc_ops)) {
-                (#invalidIr, _, _) -> #invalidIr,
-                (_, #invalidIr, _) -> #invalidIr,
-                (_, _, (e is VerifyErr)) -> e,
-                (vblk, dom, csr) -> {
-                    ws0 = WlState(
-                        in_st: init_entry_state(f, reps),
-                        vis: si(fill_ints(nb, 0), 0, 1),
-                        wl: [0],
-                        err: #ok,
-                    );
-                    loop {
-                        initial .ws = ws0;
-                        initial .head = 0;
-                        while head < ws.wl.len && ws.err is #ok;
-                        b = gi(ws.wl, head, 0);
-                        head' = head + 1;
-                        st0 = ws.in_st.slice(b * n, (b + 1) * n);
-                        match transfer_block(f, reps, rc_ops, csr, st0, b) {
-                            (ve is VerifyErr) -> {
-                                ws' = ws with { err = ve };
-                            },
-                            out_st -> {
-                                tidx = gi(f.block_start, b, 0) + gi(f.block_len, b, 0) - 1;
-                                top = gi(f.ops, tidx, -1);
-                                if top == IR[#jmp] {
-                                    tgt = gi(f.a0, tidx, -1);
-                                    ws' = match apply_phi_edge(f, reps, out_st, tidx) {
-                                        (ve is VerifyErr) -> ws with { err = ve },
-                                        edge -> merge_succ(f, vblk, dom, ws, tgt, edge),
-                                    };
-                                } else if top == IR[#br_if] {
-                                    t0 = gi(f.a1, tidx, -1);
-                                    t1 = gi(f.a2, tidx, -1);
-                                    w1 = merge_succ(f, vblk, dom, ws, t0, out_st);
-                                    ws' = if w1.err is #ok && t1 != t0 {
-                                        merge_succ(f, vblk, dom, w1, t1, out_st)
-                                    } else { w1 };
-                                } else {
-                                    ws' = ws with { err = check_exit_live(f, out_st, tidx) };
+        info -> if reps.len != n { #outOfBoundsVreg } else {
+            vblk = info.vblk;
+            dom = info.dom;
+            match check_rc_cryptosafe_reps(f, reps) {
+                (ve is VerifyErr) -> ve,
+                #ok -> match build_op_csr(n, rc_ops) {
+                    (e is VerifyErr) -> e,
+                    csr -> {
+                        (rc_slot, rc_vid) = rc_build_compact_map(reps);
+                        k = rc_vid.len;
+                        if k == 0 { verify_scalar_only(f, reps, rc_slot, rc_ops, csr) } else {
+                            ws0 = WlState(
+                                in_st: init_entry_state(f, rc_vid),
+                                vis: si(fill_ints(nb, 0), 0, 1),
+                                wl: [0],
+                                err: #ok,
+                            );
+                            loop {
+                                initial .ws = ws0;
+                                initial .head = 0;
+                                while head < ws.wl.len && ws.err is #ok;
+                                b = gi(ws.wl, head, 0);
+                                head' = head + 1;
+                                st0 = ws.in_st.slice(b * k, (b + 1) * k);
+                                match transfer_block(f, reps, rc_slot, rc_ops, csr, st0, b) {
+                                    (ve is VerifyErr) -> {
+                                        ws' = ws with { err = ve };
+                                    },
+                                    out_st -> {
+                                        tidx = gi(f.block_start, b, 0) + gi(f.block_len, b, 0) - 1;
+                                        top = gi(f.ops, tidx, -1);
+                                        if top == IR[#jmp] {
+                                            tgt = gi(f.a0, tidx, -1);
+                                            ws' = match rc_apply_phi_edge_v4(f, rc_slot, out_st, tidx) {
+                                                (ve is VerifyErr) -> ws with { err = ve },
+                                                edge -> merge_succ(f, vblk, dom, rc_vid, ws, tgt, edge),
+                                            };
+                                        } else if top == IR[#br_if] {
+                                            t0 = gi(f.a1, tidx, -1);
+                                            t1 = gi(f.a2, tidx, -1);
+                                            w1 = merge_succ(f, vblk, dom, rc_vid, ws, t0, out_st);
+                                            ws' = if w1.err is #ok && t1 != t0 {
+                                                merge_succ(f, vblk, dom, rc_vid, w1, t1, out_st)
+                                            } else { w1 };
+                                        } else {
+                                            ws' = ws with {
+                                                err = rc_check_exit_v4(f, rc_slot, rc_vid, out_st, tidx),
+                                            };
+                                        };
+                                    },
                                 };
-                            },
-                        };
-                    }.ws.err
+                            }.ws.err
+                        }
+                    },
                 },
             }
         },

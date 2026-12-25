@@ -1,0 +1,288 @@
+//! Round-4 Static Type/Closure/Return-Infer & Compiler Pipeline Precision Tests (`PortCaps = []`).
+//!
+//! Covers positive and fail-closed negative controls across:
+//! 1. Concrete return-type inference without `#any` fallbacks (`check_ret_infer`, `lam_ret_infer`,
+//!    `check.zed` methods, `check_ext.zed` nested `atom_tag_masks`, `classify.zed` O(1) opcode probes).
+//! 2. Closure capture minimization (`closure_fv` dead-branch & shadowed local-fn skipping) and scope-aware
+//!    `closure_plan` eliminating spurious `__s1_fnref_*` thunks for shadowed locals and qualified calls.
+//! 3. `lower_compile` partial-application arity/type validation & zero-arg elision.
+//! 4. `check_infer_v4_ext` multiplicative-IV + positive-mod BigInt elimination, dominated redundant bounds
+//!    check folding, true BigInt overflow negative control, `@cryptosafe` verbatim preservation, and
+//!    end-to-end `compiler.zed` ELF64 emission.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import inst.{CC};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import lower_bigint.{IR_INT_CHECKED};
+import stage1_driver.check.{build_module_env};
+import stage1_driver.check_ext.{extract_atom_tag_masks};
+import stage1_driver.check_infer_v4_ext.{
+    v4_bigint_and_bounds_ws,
+    v4_elim_redundant_bounds_fn,
+    v4_optimize_workspace,
+};
+import stage1_driver.classify.{ir_op_is_bigint_arith_o1, ir_op_is_mem_read_o1, ir_op_is_pure_scalar_o1};
+import stage1_driver.closure_fv.{collect_free_vars};
+import stage1_driver.closure_plan.{plan_workspace_closures};
+import stage1_driver.compiler.{check_source, compile_source_to_elf64_obj};
+import stage1_driver.ir_build.{
+    irb_block_param,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_emit_ret_checked,
+    irb_finish,
+    irb_load_i64,
+    irb_new,
+    irb_open_block,
+    irb_param,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+};
+import stage1_driver.ir_opt_bigint_elim_facts.{FullRange};
+import stage1_driver.lam_ret_infer.{infer_lam_exposed_block_ty};
+import stage1_driver.lower_call_typecheck.{check_call_arg_sound, s1_type_is_concrete_non_any};
+import stage1_driver.lower_frames.{LowerVal, ext_pool_new};
+import stage1_driver.mod_graph.{build_workspace_env};
+import stage1_driver.parse_decl.{parse_stage1_module};
+import stage1_driver.s1_types.{S1Type};
+import stage1_driver.types.{ModuleEnv, empty_fn_sig};
+import syntax.ast.{arena_decl, arena_expr};
+
+local lookup_ret_ty(env: ModuleEnv, name: Utf8String) -> S1Type = match env.fn_by_name.get(name) {
+    #notFound -> match env.methods.get(name) { #notFound -> #any, mi -> env.fns[mi].ret_type },
+    fi -> env.fns[fi].ret_type,
+};
+
+local test_ret_and_method_infer() -> int {
+    src = "struct Vec2 { x: f64 = 0.0, y: f64 = 0.0 }\n"
+        ++ "Vec2.norm2() = this.x * this.x + this.y * this.y;\n"
+        ++ "mk_ints(n: int) = [1, 2, n];\n"
+        ++ "mk_floats() = for i in 0..<4 { f64(i) + 1.0 };\n"
+        ++ "mk_rec(a: int, b: f64) = { a:, b:, ok: a > 0 };\n"
+        ++ "mk_else(xs: [int], i: int) = xs[i] else #outOfBounds -> @sentinel 0;\n"
+        ++ "mk_blk(x: int) { y = bitAnd(x, 255); y + 1 }\n"
+        ++ "mk_dyn(x: T) = x;\n"
+        ++ "main() -> int = mk_blk(7);\n";
+    match parse_stage1_module(src) {
+        #err(_) -> 1,
+        (it, arena, top_decls) -> match build_module_env(arena, it, top_decls) {
+            #err(_) -> 2,
+            env -> {
+                t_norm = lookup_ret_ty(env, "Vec2.norm2");
+                t_ints = lookup_ret_ty(env, "mk_ints");
+                t_flts = lookup_ret_ty(env, "mk_floats");
+                t_rec = lookup_ret_ty(env, "mk_rec");
+                t_else = lookup_ret_ty(env, "mk_else");
+                t_blk = lookup_ret_ty(env, "mk_blk");
+                t_dyn = lookup_ret_ty(env, "mk_dyn");
+                ok1 = t_norm is #f64 && s1_type_is_concrete_non_any(env, t_norm);
+                ok2 = match t_ints { #array(#int) -> true, _ -> false };
+                ok3 = match t_flts { #array(#f64) -> true, _ -> false };
+                ok4 = t_rec is #record(_, _) && s1_type_is_concrete_non_any(env, t_rec);
+                ok5 = t_else is #int && t_blk is #int;
+                ok6 = t_dyn is #any && !s1_type_is_concrete_non_any(env, t_dyn);
+                ok7 = check_call_arg_sound(env, "f", 0, #int, #str) is #err(_);
+                if ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 then 0 else 3
+            },
+        },
+    }
+}
+
+local test_lam_ret_and_masks_and_classify() -> int {
+    src = "main() -> int {\n"
+        ++ "  f = (x: int) -> { initial .acc = 0; initial .ok: bool = x > 0; s = x + 1; };\n"
+        ++ "  0\n"
+        ++ "}\n";
+    match parse_stage1_module(src) {
+        #err(_) -> 10,
+        (it, arena, _decls) -> {
+            blk_stmts = loop eid {
+                initial .res: [int] = [];
+                while eid < arena.exprs.len && res.len == 0;
+                res' = match arena_expr(arena, eid) {
+                    #lambda(lam) -> match arena_expr(arena, lam.body) { #block(blk) -> blk.stmts, _ -> [] },
+                    _ -> [],
+                };
+            }.res;
+            lt = infer_lam_exposed_block_ty(arena, it, Map(), Map(), Map(), Map().set("x", #int), blk_stmts);
+            lam_ok = match lt {
+                #record(ns, ts) -> ns.len == 2 && ts.len == 2 && !(ts[0] is #any) && !(ts[1] is #any),
+                _ -> false,
+            };
+            nested = #array(#tuple([#atomVal("wrap", #union([#int, #atom("none")]))]));
+            masks = extract_atom_tag_masks(nested, Map());
+            mask_ok = masks.contains("wrap") && masks.get("wrap") == 1;
+            cls_ok = ir_op_is_bigint_arith_o1(IR[#add])
+                && !ir_op_is_bigint_arith_o1(IR[#fadd])
+                && ir_op_is_pure_scalar_o1(IR[#add], 0)
+                && !ir_op_is_pure_scalar_o1(IR[#add], 1)
+                && ir_op_is_mem_read_o1(IR[#load_i64])
+                && !ir_op_is_mem_read_o1(IR[#store_i64]);
+            if lam_ok && mask_ok && cls_ok then 0 else 11
+        },
+    }
+}
+
+local test_closure_fv_and_plan() -> int {
+    fv_src = "main() -> int {\n"
+        ++ "  a = 1; b = 2; c = 3; d = 4;\n"
+        ++ "  f = (x: int) -> {\n"
+        ++ "    d(k: int) -> int = k + 1;\n"
+        ++ "    if false { b } else { a + d(x) }\n"
+        ++ "  };\n"
+        ++ "  0\n"
+        ++ "}\n";
+    fv_ok = match parse_stage1_module(fv_src) {
+        #err(_) -> false,
+        (it, arena, _decls) -> {
+            body = loop eid {
+                initial .b = -1;
+                while eid < arena.exprs.len && b < 0;
+                b' = match arena_expr(arena, eid) { #lambda(lam) -> lam.body, _ -> -1 };
+            }.b;
+            env: Map(Utf8String, LowerVal) = Map()
+                .set("a", #void)
+                .set("b", #void)
+                .set("c", #void)
+                .set("d", #void);
+            fvs = collect_free_vars(arena, it, body, ["x"], env);
+            fvs.len == 1 && fvs[0] == "a"
+        },
+    };
+    // Shadowed local `ps` matching top-level fn `ps` MUST produce 0 fnrefs; real fnref MUST produce 1.
+    no_ref_src = "local ps(xs: [int], i: int) -> int = i;\n"
+        ++ "main() -> int {\n"
+        ++ "  r = loop i { initial .ps: [int] = []; while i < 2; ps' = ps.push(i); };\n"
+        ++ "  ps(r.ps, 0)\n"
+        ++ "}\n";
+    yes_ref_src = "local inc(x: int) -> int = x + 1;\n"
+        ++ "local apply(f: (int) -> int, v: int) -> int = f(v);\n"
+        ++ "main() -> int = apply(inc, 41);\n";
+    plan0_ok = match build_workspace_env(Map().set("__main", no_ref_src), "__main") {
+        #err(_) -> false,
+        ws -> plan_workspace_closures(ws).fnrefs.len == 0,
+    };
+    plan1_ok = match build_workspace_env(Map().set("__main", yes_ref_src), "__main") {
+        #err(_) -> false,
+        ws -> plan_workspace_closures(ws).fnrefs.len == 1,
+    };
+    if fv_ok && plan0_ok && plan1_ok then 0 else 20
+}
+
+local test_lower_compile_validation() -> int {
+    ok_src = "local add2(a: int, b: int) -> int = a + b;\n"
+        ++ "main() -> int {\n"
+        ++ "  f = compile(add2, 10);\n"
+        ++ "  g = compile(add2);\n"
+        ++ "  f(5) + g(1, 2)\n"
+        ++ "}\n";
+    bad_arity = "local add2(a: int, b: int) -> int = a + b;\n"
+        ++ "main() -> int { f = compile(add2, 1, 2, 3); 0 }\n";
+    bad_ty = "local add2(a: int, b: int) -> int = a + b;\n"
+        ++ "main() -> int { f = compile(add2, \"nope\"); 0 }\n";
+    ok1 = !(check_source(ok_src) is #err(_));
+    ok2 = match check_source(bad_arity) { #err(d) -> d.kind is #check, _ -> false };
+    ok3 = match check_source(bad_ty) { #err(d) -> d.kind is #check, _ -> false };
+    if ok1 && ok2 && ok3 then 0 else 30
+}
+
+local build_mul_iv_ir(cs: bool) -> IrFunc {
+    (b0, c2) = irb_const_i64(irb_new(cs), 2);
+    (b1, c512) = irb_const_i64(b0, 512);
+    (b2, j0) = irb_emit_jmp_placeholder(b1);
+    (b3, hb) = irb_open_block(b2);
+    (b4, blen) = irb_block_param(b3);
+    (b5, cond) = irb_emit(b4, IR[#cmp], TY[#i64], blen, c512, CC[#le], IR_INT_CHECKED, 0);
+    (b6, br) = irb_emit_br_placeholder(b5, cond, b5.block_start.len);
+    (b7, _tb) = irb_open_block(b6);
+    (b8, nxt) = irb_emit(b7, IR[#mul], TY[#i64], blen, c2, 0, IR_INT_CHECKED, 0);
+    (b9, jb) = irb_emit_jmp_placeholder(b8);
+    (b10, eb) = irb_open_block(irb_patch_br_else(b9, br, b9.block_start.len));
+    b11 = irb_emit_ret_checked(b10, blen, []);
+    b12 = irb_patch_jmp_phi(b11, j0, hb, [blen], [c2]);
+    b13 = irb_patch_jmp_phi(b12, jb, hb, [blen], [nxt]);
+    irb_finish(b13)
+}
+
+local build_overflow_neg_ir() -> IrFunc {
+    (b0, mx) = irb_const_i64(irb_new(false), 9223372036854775807);
+    (b1, one) = irb_const_i64(b0, 1);
+    (b2, s) = irb_emit(b1, IR[#add], TY[#i64], mx, one, 0, IR_INT_CHECKED, 0);
+    irb_finish(irb_emit_ret_checked(b2, s, []))
+}
+
+local build_redundant_bounds_ir() -> IrFunc {
+    (b0, arr) = irb_param(irb_new(false), 0, 0);
+    (b1, idx) = irb_param(b0, 1, 0);
+    (b2, z0) = irb_const_i64(b1, 0);
+    (b3, one) = irb_const_i64(b2, 1);
+    (b4, ge0) = irb_emit(b3, IR[#cmp], TY[#i64], idx, z0, CC[#ge], 0, 0);
+    (b5, br1) = irb_emit_br_placeholder(b4, ge0, b4.block_start.len);
+    (b6, _b_ge) = irb_open_block(b5);
+    (b7, ln) = irb_load_i64(b6, arr, 0);
+    (b8, lt) = irb_emit(b7, IR[#cmp], TY[#i64], idx, ln, CC[#l], 0, 0);
+    (b9, br2) = irb_emit_br_placeholder(b8, lt, b8.block_start.len);
+    (b10, _b_in) = irb_open_block(b9);
+    (b11, ub) = irb_emit(b10, IR[#cmp], TY[#i64], idx, ln, CC[#b], 0, 0);
+    b12 = irb_emit_ret_checked(b11, ub, []);
+    (b13, eb) = irb_open_block(
+        irb_patch_br_else(irb_patch_br_else(b12, br1, b12.block_start.len), br2, b12.block_start.len),
+    );
+    irb_finish(irb_emit_ret_checked(b13, z0, []))
+}
+
+local count_checked_ops(f: IrFunc) -> int = loop i {
+    initial .c = 0;
+    while i < f.ops.len;
+    if ir_op_is_bigint_arith_o1(gi(f.ops, i, -1)) && gi(f.imm, i, 0) == IR_INT_CHECKED {
+        c' = c + 1;
+    };
+}.c;
+
+local test_v4_ir_opt_and_e2e() -> int {
+    mul_f = build_mul_iv_ir(false);
+    cs_f = build_mul_iv_ir(true);
+    ov_f = build_overflow_neg_ir();
+    bnd_f = build_redundant_bounds_ir();
+    (out1, chg1) = v4_bigint_and_bounds_ws([mul_f], ext_pool_new());
+    ok_mul = chg1 > 0 && count_checked_ops(out1[0]) == 0 && ir_validate(out1[0]) is [int];
+    (out_ov, _) = v4_bigint_and_bounds_ws([ov_f], ext_pool_new());
+    ok_ov = count_checked_ops(out_ov[0]) == 1;
+    sigs_cs = [empty_fn_sig() with { sym_idx = 0, name = "cs", export_name = "cs", is_cryptosafe = true }];
+    out_cs = v4_optimize_workspace(sigs_cs, [cs_f], ext_pool_new());
+    ok_cs = out_cs[0].ops == cs_f.ops && out_cs[0].imm == cs_f.imm;
+    n = bnd_f.ops.len;
+    z_n = for _ in 0..<n { 0 };
+    empty_fr = FullRange(known: z_n, lo: z_n, hi: z_n, bw: z_n, nn: z_n, nb: z_n);
+    (bnd_out, folded) = v4_elim_redundant_bounds_fn(bnd_f, ext_pool_new(), 1, empty_fr);
+    ok_bnd = folded == 1 && ir_validate(bnd_out) is [int];
+    e2e_src = "local f(xs: [int], i: int) = if i >= 0 && i < xs.len { xs[i] } else { 0 };\n"
+        ++ "main() -> int = f([10, 20, 30], 1);\n";
+    ok_e2e = match compile_source_to_elf64_obj(e2e_src) { #err(_) -> false, elf -> elf.len > 256 };
+    if ok_mul && ok_ov && ok_cs && ok_bnd && ok_e2e then 0 else 40
+}
+
+main() -> int {
+    r1 = test_ret_and_method_infer();
+    if r1 != 0 {
+        return r1;
+    };
+    r2 = test_lam_ret_and_masks_and_classify();
+    if r2 != 0 {
+        return r2;
+    };
+    r3 = test_closure_fv_and_plan();
+    if r3 != 0 {
+        return r3;
+    };
+    r4 = test_lower_compile_validation();
+    if r4 != 0 {
+        return r4;
+    };
+    test_v4_ir_opt_and_e2e()
+}

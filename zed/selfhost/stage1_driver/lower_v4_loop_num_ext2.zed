@@ -1,0 +1,358 @@
+//! PMU-driven Round-4 range-fusion, branchless `f64` `abs`, and inline flat-array lowering helpers
+//! (`PortCaps = []`).
+//!
+//! Pure leaf companion module to `lower_v4_loop_num_ext.zed` (zero recursion, fail-closed): extended `&&`
+//! range fusion (`arr.len()`/`len(arr)`/`s.arr.len()`/`b.byte_len()`), branchless IEEE-754 `f64` `abs`,
+//! inline Perceus-safe flat unique-owner `arr.push(v)`, and constant-index scalar flat-array loads.
+
+PortCaps = [];
+
+import bytes_util.{gi, si};
+import inst.{CC};
+import intern.interner.{interner_resolve_or_empty};
+import ir.{IR, TY};
+import lower_bigint.{IR_INT_RC_GUARD};
+import syntax.ast.{arena_expr};
+import syntax.ast.ids.{ExprId};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_block_param,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_load_i64,
+    irb_open_block,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+    irb_push_call_args,
+    irb_store_i64,
+};
+import stage1_driver.ir_build_ext.{irb_block_param_ty, irb_const_f64, irb_mark_rc};
+import stage1_driver.lower_arr_fast.{FLAT_ARR_ABI, arr_elem_is_fast_scalar};
+import stage1_driver.lower_fast_v2.{try_fuse_and_range};
+import stage1_driver.lower_fast_v2_ext.{peel_f64_bits_src};
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal, ext_pool_intern};
+import stage1_driver.lower_num_fast.{fold_const_f64_abs_bits};
+import stage1_driver.lower_v4_loop_num_ext.{v4_is_nonneg_bounded};
+import stage1_driver.rc_meta.{RC_KIND, RC_LAYOUT};
+import stage1_driver.s1_types.{S1Type};
+import stage1_driver.types.{empty_struct_layout};
+
+/// Range-fusion upper bound and IEEE-754 binary64 sign-clear bitmask.
+local V4_EXT2_K = { #maxBound -> 1099511627776, #f64AbsMask -> 9223372036854775807 };
+
+local lookup_arr_field_off(
+    ro: LowerRo,
+    sname: Utf8String,
+    fname: Utf8String,
+    fnm: Utf8String,
+) -> int = match ro.mod_env.struct_by_name.get(sname) {
+    #notFound -> -1,
+    sidx -> {
+        sl = if sidx >= 0
+            && sidx < ro.mod_env.structs.len then ro.mod_env.structs[sidx] else empty_struct_layout();
+        loop k {
+            initial .off = -1;
+            while k < sl.fields.len && off < 0;
+            if sl.fields[k] == fname && k < sl.field_types.len {
+                ok = match sl.field_types[k] { #array(_) -> fnm == "len", #bytes -> true, _ -> false };
+                off' = if ok then k * RC_LAYOUT[#wordBytes] else -1;
+            };
+        }.off
+    },
+};
+
+local eval_len_recv(
+    ro: LowerRo,
+    b: IrBuilder,
+    env: Map(Utf8String, LowerVal),
+    r: ExprId,
+    fnm: Utf8String,
+) -> (IrBuilder, int) | #none = if fnm != "len" && fnm != "byte_len" { #none } else {
+    match arena_expr(ro.arena, r) {
+        #name(asym) -> match env.get(interner_resolve_or_empty(ro.it, asym)) {
+            #arr(ap, _, slen) -> if fnm != "len" || gi(b.secret, ap, 0) != 0 { #none } else if slen >= 0 {
+                irb_const_i64(b, slen)
+            } else { irb_load_i64(b, ap, 0) },
+            #val(ap, #array(_)) -> if fnm == "len" && gi(b.secret, ap, 0) == 0 then irb_load_i64(
+                b,
+                ap,
+                0,
+            ) else #none,
+            #val(ap, #bytes) -> if gi(b.secret, ap, 0) == 0 then irb_load_i64(b, ap, 0) else #none,
+            #val(ap, #str) -> if fnm == "byte_len" && gi(b.secret, ap, 0) == 0 then irb_load_i64(
+                b,
+                ap,
+                0,
+            ) else #none,
+            _ -> #none,
+        },
+        #field(sf) -> match arena_expr(ro.arena, sf.receiver) {
+            #name(ssym) -> {
+                sfn = interner_resolve_or_empty(ro.it, sf.field);
+                match env.get(interner_resolve_or_empty(ro.it, ssym)) {
+                    #boxed(sp, #struct(sn)) -> if gi(b.secret, sp, 0) != 0 { #none } else {
+                        foff = lookup_arr_field_off(ro, sn, sfn, fnm);
+                        if foff < 0 { #none } else {
+                            (b1, ap) = irb_load_i64(b, sp, foff);
+                            (b2, lv) = irb_load_i64(b1, ap, 0);
+                            (b3, z0) = irb_const_i64(b2, 0);
+                            (b4, _) = irb_emit(b3, IR[#and], TY[#i64], sp, z0, 0, 0, 0);
+                            (b4, lv)
+                        }
+                    },
+                    #agg(ag) -> if ag.fields.contains(sfn) && ag.field_types.contains(sfn) {
+                        ap = ag.fields.get(sfn);
+                        if gi(b.secret, ap, 0) != 0 { #none } else {
+                            match ag.field_types.get(sfn) {
+                                #array(_) -> if fnm == "len" then irb_load_i64(b, ap, 0) else #none,
+                                #bytes -> irb_load_i64(b, ap, 0),
+                                _ -> #none,
+                            }
+                        }
+                    } else { #none },
+                    _ -> #none,
+                }
+            },
+            _ -> #none,
+        },
+        _ -> #none,
+    }
+};
+
+local eval_len_ast_v4(ro: LowerRo, b: IrBuilder, env: Map(Utf8String, LowerVal), eid: ExprId) -> (
+    IrBuilder,
+    int,
+)
+    | #none = match arena_expr(ro.arena, eid) {
+    #field(fld) -> eval_len_recv(ro, b, env, fld.receiver, interner_resolve_or_empty(ro.it, fld.field)),
+    #methodCall(mc) -> if mc.args.len == 0 {
+        eval_len_recv(ro, b, env, mc.receiver, interner_resolve_or_empty(ro.it, mc.method))
+    } else { #none },
+    #call(ce) -> match arena_expr(ro.arena, ce.callee) {
+        #name(csym) -> if interner_resolve_or_empty(ro.it, csym) == "len" && ce.args.len == 1 {
+            match ce.args[0].value { #none -> #none, ae -> eval_len_recv(ro, b, env, ae, "len") }
+        } else { #none },
+        _ -> #none,
+    },
+    #name(nsym) -> match env.get(interner_resolve_or_empty(ro.it, nsym)) {
+        #val(nv, #int) -> if gi(b.secret, nv, 0) == 0
+            && v4_is_nonneg_bounded(b, Map(), nv, V4_EXT2_K[#maxBound]) then (b, nv) else #none,
+        _ -> #none,
+    },
+    _ -> #none,
+};
+
+local vreg_in_env_v4(env: Map(Utf8String, LowerVal), v: int) -> bool {
+    vs = env.values;
+    loop k {
+        initial .hit = false;
+        while k < vs.len && !hit;
+        hit' = match vs[k] { #val(x, _) -> x == v, #tagged(t, p, _) -> t == v || p == v, _ -> false };
+    }.hit
+}
+
+/// Fuses `x >= lo && x < hi` plus `x >= 0 && x < arr.len()` / `len(arr)` / `s.arr.len()` / `b.byte_len()`
+/// into ONE unchecked unsigned compare (`CC_B` / `CC_BE`), BigInt-sound and skipped under `@cryptosafe`.
+v4_try_fuse_and_range(ro: LowerRo, b: IrBuilder, env: Map(Utf8String, LowerVal), vl: int, rhs: ExprId) -> (
+    IrBuilder,
+    int,
+)
+    | #none = match try_fuse_and_range(ro, b, env, vl, rhs) {
+    #none -> if ro.is_cryptosafe
+        || vl < 0
+        || vl >= b.ops.len
+        || gi(b.ops, vl, -1) != IR[#cmp]
+        || gi(b.secret, vl, 0) != 0 { #none } else {
+        (u0, u1, cc) = (gi(b.a0, vl, -1), gi(b.a1, vl, -1), gi(b.a2, vl, -1));
+        c0 = u0 >= 0 && u0 < b.ops.len && gi(b.ops, u0, -1) == IR[#const_i64] && gi(b.imm, u0, 1) == 0;
+        c1 = u1 >= 0 && u1 < b.ops.len && gi(b.ops, u1, -1) == IR[#const_i64] && gi(b.imm, u1, 1) == 0;
+        xv = if c1 && cc == CC[#ge] { u0 } else if c0 && cc == CC[#le] { u1 } else { -1 };
+        if xv < 0 || gi(b.secret, xv, 0) != 0 { #none } else {
+            match arena_expr(ro.arena, rhs) {
+                #binary(bin) -> {
+                    (xe, he, ok) = match bin.op {
+                        #lt -> (bin.lhs, bin.rhs, true),
+                        #gt -> (bin.rhs, bin.lhs, true),
+                        _ -> (bin.lhs, bin.rhs, false),
+                    };
+                    same = ok
+                        && match arena_expr(ro.arena, xe) {
+                            #name(xs) -> match env.get(interner_resolve_or_empty(ro.it, xs)) {
+                                #val(v2, #int) -> v2 == xv,
+                                _ -> false,
+                            },
+                            _ -> false,
+                        };
+                    if !same { #none } else {
+                        b0 = if vl == b.ops.len - 1 && !vreg_in_env_v4(env, vl) {
+                            b with { imm = si(b.imm, vl, 0) }
+                        } else { b };
+                        match eval_len_ast_v4(ro, b0, env, he) {
+                            #none -> #none,
+                            (b1, lv) -> irb_emit(b1, IR[#cmp], TY[#i64], xv, lv, CC[#b], 0, 0),
+                        }
+                    }
+                },
+                _ -> #none,
+            }
+        }
+    },
+    hit -> hit,
+};
+
+/// Emits branchless IEEE-754 exact `abs(x)` on `#f64` (const-folded or 3-op bitmask, zero branches/calls).
+v4_emit_f64_abs_bits(b: IrBuilder, x: int) -> (IrBuilder, int) = if gi(b.ops, x, -1) == IR[#const_f64]
+    && gi(b.secret, x, 0) == 0 {
+    match fold_const_f64_abs_bits(gi(b.imm, x, 0)) { #keepSelf -> (b, x), bits -> irb_const_f64(b, bits) }
+} else {
+    (b1, bits) = irb_emit(b, IR[#f64_to_bits], TY[#i64], x, 0, 0, 0, 0);
+    (b2, mask) = irb_const_i64(b1, V4_EXT2_K[#f64AbsMask]);
+    (b3, clr) = irb_emit(b2, IR[#and], TY[#i64], bits, mask, 0, 0, 0);
+    irb_emit(b3, IR[#f64_from_bits], TY[#f64], clr, 0, 0, 0, 0)
+};
+
+local is_empty_arr_call(fn_cnt: int, em: Emit, v: int) -> bool = v >= 0
+    && v < em.b.ops.len
+    && gi(em.b.ops, v, -1) == IR[#call]
+    && {
+        idx = gi(em.b.a0, v, -1) - fn_cnt;
+        idx >= 0 && idx < em.exts.names.len && em.exts.names[idx] == "s1_arr_empty"
+    };
+
+/// Emits an inline Perceus-safe flat unique-owner `arr.push(v)` fast path for `#int`/`#f64` arrays outside
+/// `@cryptosafe` (`rc == 1`, `flat && !elem_rc`, `len < cap`), falling back to `s1_arr_push_rc`.
+v4_emit_fast_flat_arr_push(fn_cnt: int, em0: Emit, arr_ptr: int, ety: S1Type, val_w: int) -> (Emit, int) {
+    if em0.b.cryptosafe || !arr_elem_is_fast_scalar(ety) || is_empty_arr_call(fn_cnt, em0, arr_ptr) {
+        (b0, erc0) = irb_const_i64(em0.b, 0);
+        (ex1, sym) = ext_pool_intern(em0.exts, fn_cnt, "s1_arr_push_rc");
+        (b1, cs, cl) = irb_push_call_args(b0, [arr_ptr, val_w, erc0]);
+        (b2, res) = irb_emit(b1, IR[#call], TY[#i64], sym, cs, cl, 0, 0);
+        (Emit(b: b2, exts: ex1), res)
+    } else {
+        (b1, z0) = irb_const_i64(em0.b, 0);
+        (b2, j_own) = irb_emit_jmp_placeholder(b1);
+        (b3, own_blk) = irb_open_block(b2);
+        (b4, own_p) = irb_block_param(b3);
+        b5 = irb_patch_jmp_phi(irb_mark_rc(b4, own_p, RC_KIND[#ptr]), j_own, own_blk, [own_p], [arr_ptr]);
+        (b6, ptr_nz) = irb_emit(b5, IR[#cmp], TY[#i64], own_p, z0, CC[#ne], 0, 0);
+        (b7, br_nz) = irb_emit_br_placeholder(b6, ptr_nz, b6.block_start.len);
+        (b8, rc_v) = irb_load_i64(irb_open_block(b7)[0], own_p, FLAT_ARR_ABI[#rcOff]);
+        (b9, one_v) = irb_const_i64(b8, FLAT_ARR_ABI[#uniqueRc]);
+        (b10, is_uniq) = irb_emit(b9, IR[#cmp], TY[#i64], rc_v, one_v, CC[#e], 0, 0);
+        (b11, br_uniq) = irb_emit_br_placeholder(b10, is_uniq, b10.block_start.len);
+        (b12, meta_v) = irb_load_i64(irb_open_block(b11)[0], own_p, FLAT_ARR_ABI[#metaOff]);
+        (b13, mask_v) = irb_const_i64(b12, FLAT_ARR_ABI[#flatNonRcMask]);
+        (b14, flat_bit) = irb_const_i64(b13, FLAT_ARR_ABI[#flatMetaBit]);
+        (b15, masked) = irb_emit(b14, IR[#and], TY[#i64], meta_v, mask_v, 0, 0, 0);
+        (b16, is_flat) = irb_emit(b15, IR[#cmp], TY[#i64], masked, flat_bit, CC[#e], 0, 0);
+        (b17, br_flat) = irb_emit_br_placeholder(b16, is_flat, b16.block_start.len);
+        (b18, len_v) = irb_load_i64(irb_open_block(b17)[0], own_p, FLAT_ARR_ABI[#lenOff]);
+        (b19, cap_v) = irb_load_i64(b18, own_p, FLAT_ARR_ABI[#capOff]);
+        (b20, has_cap) = irb_emit(b19, IR[#cmp], TY[#i64], len_v, cap_v, CC[#l], 0, 0);
+        (b21, br_cap) = irb_emit_br_placeholder(b20, has_cap, b20.block_start.len);
+        (b22, data_p) = irb_load_i64(irb_open_block(b21)[0], own_p, FLAT_ARR_ABI[#dataPtrOff]);
+        (b23, sh3) = irb_const_i64(b22, FLAT_ARR_ABI[#elemShift]);
+        (b24, boff) = irb_emit(b23, IR[#shl], TY[#i64], len_v, sh3, 0, 0, 0);
+        (b25, eaddr) = irb_emit(b24, IR[#add], TY[#i64], data_p, boff, 0, 0, 0);
+        fv = if ety is #f64 then peel_f64_bits_src(em0, val_w) else -1;
+        b26 = if fv >= 0 then irb_emit(
+            b25,
+            IR[#store_f64],
+            TY[#i64],
+            eaddr,
+            fv,
+            0,
+            0,
+            0,
+        )[0] else irb_store_i64(b25, eaddr, val_w, 0);
+        (b27, next_len) = irb_emit(b26, IR[#add], TY[#i64], len_v, one_v, 0, 0, 0);
+        (b29, j_fast) = irb_emit_jmp_placeholder(irb_store_i64(b27, own_p, next_len, FLAT_ARR_ABI[#lenOff]));
+        sb = b29.block_start.len;
+        b31 = irb_patch_br_else(
+            irb_patch_br_else(irb_patch_br_else(irb_patch_br_else(b29, br_nz, sb), br_uniq, sb), br_flat, sb),
+            br_cap,
+            sb,
+        );
+        (b32, _sb) = irb_open_block(b31);
+        (b32s, sw) = if fv >= 0 then irb_emit(b32, IR[#f64_to_bits], TY[#i64], fv, 0, 0, 0, 0) else (
+            b32,
+            val_w,
+        );
+        (ex1, sym) = ext_pool_intern(em0.exts, fn_cnt, "s1_arr_push_rc");
+        (b33, cs, cl) = irb_push_call_args(b32s, [own_p, sw, z0]);
+        (b34, slow_p) = irb_emit(b33, IR[#call], TY[#i64], sym, cs, cl, 0, 0);
+        (b35, j_slow) = irb_emit_jmp_placeholder(b34);
+        (b36, mblk) = irb_open_block(b35);
+        (b37, out_p) = irb_block_param(b36);
+        b38 = irb_mark_rc(b37, out_p, RC_KIND[#ptr]);
+        b39 = irb_patch_jmp_phi(
+            irb_patch_jmp_phi(b38, j_fast, mblk, [out_p], [own_p]),
+            j_slow,
+            mblk,
+            [out_p],
+            [slow_p],
+        );
+        (Emit(b: b39, exts: ex1), out_p)
+    }
+}
+
+/// Emits an inline flat-array unchecked constant-index scalar load for statically proved `0 <= hit < slen`,
+/// falling back to `s1_arr_get_unchecked` for non-flat/null arrays.
+v4_emit_fast_flat_arr_get_const(
+    fn_cnt: int,
+    em0: Emit,
+    arr_ptr: int,
+    ety: S1Type,
+    idx_vreg: int,
+    hit: int,
+) -> (Emit, LowerVal) {
+    is_f64 = ety is #f64;
+    (b1, z0) = irb_const_i64(em0.b, 0);
+    (b2, ptr_nz) = irb_emit(b1, IR[#cmp], TY[#i64], arr_ptr, z0, CC[#ne], 0, 0);
+    (b3, br_nz) = irb_emit_br_placeholder(b2, ptr_nz, b2.block_start.len);
+    (b4, meta_v) = irb_load_i64(irb_open_block(b3)[0], arr_ptr, FLAT_ARR_ABI[#metaOff]);
+    (b5, fbit) = irb_const_i64(b4, FLAT_ARR_ABI[#flatMetaBit]);
+    (b6, masked) = irb_emit(b5, IR[#and], TY[#i64], meta_v, fbit, 0, 0, 0);
+    (b7, is_flat) = irb_emit(b6, IR[#cmp], TY[#i64], masked, z0, CC[#ne], 0, 0);
+    (b8, br_flat) = irb_emit_br_placeholder(b7, is_flat, b7.block_start.len);
+    (b9, data_p) = irb_load_i64(irb_open_block(b8)[0], arr_ptr, FLAT_ARR_ABI[#dataPtrOff]);
+    (b10, eaddr) = if hit == 0 { (b9, data_p) } else {
+        (bo, off) = irb_const_i64(b9, hit * 8);
+        irb_emit(bo, IR[#add], TY[#i64], data_p, off, 0, 0, 0)
+    };
+    (em_f, fast_v) = if is_f64 {
+        (bf, fv) = irb_emit(b10, IR[#load_f64], TY[#f64], eaddr, 0, 0, 0, 0);
+        (Emit(b: bf, exts: em0.exts), fv)
+    } else if ety is #int {
+        (bi, iv) = irb_load_i64(b10, eaddr, 0);
+        (ex1, sym_dup) = ext_pool_intern(em0.exts, fn_cnt, "s1_int_dup");
+        (bi1, cs, cl) = irb_push_call_args(bi, [iv]);
+        (bi2, _) = irb_emit(bi1, IR[#call], TY[#i64], sym_dup, cs, cl, IR_INT_RC_GUARD, 0);
+        (Emit(b: bi2, exts: ex1), iv)
+    } else {
+        (bi, iv) = irb_load_i64(b10, eaddr, 0);
+        (Emit(b: bi, exts: em0.exts), iv)
+    };
+    (b11, _) = irb_emit(em_f.b, IR[#and], TY[#i64], arr_ptr, z0, 0, 0, 0);
+    (b12, j_fast) = irb_emit_jmp_placeholder(b11);
+    sb = b12.block_start.len;
+    (b14, _sb) = irb_open_block(irb_patch_br_else(irb_patch_br_else(b12, br_nz, sb), br_flat, sb));
+    (ex2, sym_get) = ext_pool_intern(em_f.exts, fn_cnt, "s1_arr_get_unchecked");
+    (b15, gcs, gcl) = irb_push_call_args(b14, [arr_ptr, idx_vreg]);
+    (b16, wv) = irb_emit(b15, IR[#call], TY[#i64], sym_get, gcs, gcl, 0, 0);
+    (b17, slow_v) = if is_f64 then irb_emit(b16, IR[#f64_from_bits], TY[#f64], wv, 0, 0, 0, 0) else (b16, wv);
+    (b18, j_slow) = irb_emit_jmp_placeholder(b17);
+    (b19, mblk) = irb_open_block(b18);
+    (b20, out_v) = irb_block_param_ty(b19, if is_f64 then TY[#f64] else TY[#i64]);
+    b21 = if ety is #int then irb_mark_rc(b20, out_v, RC_KIND[#int]) else b20;
+    b22 = irb_patch_jmp_phi(
+        irb_patch_jmp_phi(b21, j_fast, mblk, [out_v], [fast_v]),
+        j_slow,
+        mblk,
+        [out_v],
+        [slow_v],
+    );
+    (Emit(b: b22, exts: ex2), #val(out_v, ety))
+}

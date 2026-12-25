@@ -1,0 +1,253 @@
+//! Borrowed interior-pointer owner tracking for Perceus RC liveness and fail-closed post-optimization
+//! interior-pointer UAF verification (`PortCaps = []`).
+//!
+//! Ensures `rc_pass` and `rc_pass_live` keep every owning `RC_PTR`/`RC_TAG_*` container live across all
+//! loads, stores, and guarded BigInt element `dup`s that read or write through derived raw interior pointers
+//! (such as `S1Arr.u.f.data` loaded at `[arr + 16]` and `add`/`sub`/`select` pointer arithmetic), and
+//! provides [ir_verify_no_interior_uaf] to fail closed if any IR pass ever drops a dead owner before an
+//! interior-pointer dereference.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import lower_bigint.{IR_INT_RC_GUARD, IR_RC_DROP_INLINE, IR_RC_DUP_INLINE};
+import stage1_driver.ir_build.{IrBuilder};
+import stage1_driver.lower_frames.{ExtPool};
+import stage1_driver.rc_meta.{RC_KIND};
+
+local K = { #arrDataOff -> 16, #maxWalk -> 16 };
+
+local push_uniq(xs: [int], v: int) -> [int] = if loop k {
+    initial .hit = false;
+    while k < xs.len && !hit;
+    hit' = gi(xs, k, -1) == v;
+}.hit then xs else xs.push(v);
+
+local is_non_const(b: IrBuilder, v: int) -> bool = v >= 0
+    && v < b.ops.len
+    && gi(b.ops, v, -1) != IR[#const_i64];
+
+local is_rc_owner_kind(k: int) -> bool = k == RC_KIND[#ptr] || k >= RC_KIND[#tagZero];
+
+/// Walks memory base operand [base] backward through derived interior pointers (`load_i64(_, 16)`, `add`,
+/// `sub`, `select`) up to bounded depth and returns all owning `RC_PTR`/`RC_TAG_*` vregs.
+rc_mem_base_owners(b: IrBuilder, vrc: [int], base: int) -> [int] = if base < 0 || base >= b.ops.len {
+    []
+} else {
+    loop step {
+        initial .wl = [base];
+        initial .hd = 0;
+        initial .out: [int] = [];
+        while step < K[#maxWalk] && hd < wl.len;
+        v = gi(wl, hd, -1);
+        hd' = hd + 1;
+        if v >= 0 && v < b.ops.len {
+            k = gi(vrc, v, 0);
+            if is_rc_owner_kind(k) {
+                out' = push_uniq(out, v);
+            } else if k == RC_KIND[#none] && wl.len < K[#maxWalk] {
+                op = gi(b.ops, v, -1);
+                if op == IR[#load_i64] && gi(b.imm, v, 0) == K[#arrDataOff] {
+                    u0 = gi(b.a0, v, -1);
+                    wl' = if u0 >= 0 then push_uniq(wl, u0) else wl;
+                } else if op == IR[#add] {
+                    (u0, u1) = (gi(b.a0, v, -1), gi(b.a1, v, -1));
+                    w1 = if is_non_const(b, u0) then push_uniq(wl, u0) else wl;
+                    wl' = if w1.len < K[#maxWalk] && is_non_const(b, u1) then push_uniq(w1, u1) else w1;
+                } else if op == IR[#sub] {
+                    u0 = gi(b.a0, v, -1);
+                    wl' = if is_non_const(b, u0) then push_uniq(wl, u0) else wl;
+                } else if op == IR[#select] {
+                    (u1, u2) = (gi(b.a1, v, -1), gi(b.a2, v, -1));
+                    w1 = if u1 >= 0 then push_uniq(wl, u1) else wl;
+                    wl' = if w1.len < K[#maxWalk] && u2 >= 0 then push_uniq(w1, u2) else w1;
+                };
+            };
+        };
+    }.out
+};
+
+/// Returns all owning `RC_PTR`/`RC_TAG_*` container vregs borrowed by instruction [idx] via memory base
+/// addressing (`load_i64`/`load_f64`/`store_i64`/`store_f64`/`wipe`) or a guarded element BigInt RC op on a
+/// freshly loaded array element.
+rc_inst_mem_owners(b: IrBuilder, vrc: [int], idx: int) -> [int] {
+    op = gi(b.ops, idx, -1);
+    if op == IR[#load_i64]
+        || op == IR[#load_f64]
+        || op == IR[#store_i64]
+        || op == IR[#store_f64]
+        || op == IR[#wipe] { rc_mem_base_owners(b, vrc, gi(b.a0, idx, -1)) } else if op == IR[#call]
+        && gi(b.a2, idx, 0) == 1
+        && gi(b.imm, idx, 0) == IR_INT_RC_GUARD {
+        u = gi(b.call_args, gi(b.a1, idx, 0), -1);
+        if u >= 0 && u < b.ops.len && gi(b.ops, u, -1) == IR[#load_i64] {
+            rc_mem_base_owners(b, vrc, gi(b.a0, u, -1))
+        } else { [] }
+    } else { [] }
+}
+
+local is_mem_op(op: int) -> bool = op == IR[#load_i64]
+    || op == IR[#load_f64]
+    || op == IR[#store_i64]
+    || op == IR[#store_f64]
+    || op == IR[#wipe];
+
+local ir_inst_uses(f: IrFunc, i: int, target: int) -> bool {
+    (op, u0, u1, u2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+    d = ir_uses_a0(op) && u0 == target || ir_uses_a1(op) && u1 == target || ir_uses_a2(op) && u2 == target;
+    if d { true } else if ir_uses_call_args(op) || op == IR[#jmp] {
+        arr = if op == IR[#jmp] then f.phi_srcs else f.call_args;
+        u1 >= 0
+            && u1 + u2 <= arr.len
+            && loop k {
+                initial .h = false;
+                while k < u2 && !h;
+                h' = gi(arr, u1 + k, -1) == target;
+            }.h
+    } else { false }
+}
+
+local compute_rc_owned_or_stolen(f: IrFunc, exts: ExtPool, fn_cnt: int) -> ([int], [int]) {
+    n = f.ops.len;
+    dup_sym = match exts.by_name.get("s1_rc_dup") { #notFound -> -1, idx -> fn_cnt + idx };
+    drop_sym = match exts.by_name.get("s1_rc_drop") { #notFound -> -1, idx -> fn_cnt + idx };
+    r = loop i {
+        initial .rc_val = fill_ints(n, 0);
+        initial .st16 = fill_ints(n, 0);
+        while i < n;
+        op = gi(f.ops, i, -1);
+        u0 = gi(f.a0, i, -1);
+        imm = gi(f.imm, i, 0);
+        if op == IR[#load_i64] && (imm == -16 || imm == -8) && u0 >= 0 && u0 < n {
+            rc_val' = si(rc_val, u0, 1);
+        } else if op == IR[#store_i64] && imm == K[#arrDataOff] && u0 >= 0 && u0 < n {
+            st16' = si(st16, u0, 1);
+        } else if op == IR[#call] && gi(f.a2, i, 0) == 1 {
+            is_rc = imm == IR_RC_DUP_INLINE
+                || imm == IR_RC_DROP_INLINE
+                || dup_sym >= 0 && u0 == dup_sym
+                || drop_sym >= 0 && u0 == drop_sym;
+            if is_rc {
+                arg = gi(f.call_args, gi(f.a1, i, 0), -1);
+                if arg >= 0 && arg < n {
+                    rc_val' = si(rc_val, arg, 1);
+                };
+            };
+        };
+    };
+    (r.rc_val, r.st16)
+}
+
+local compute_derived_owners(f: IrFunc, exts: ExtPool, fn_cnt: int) -> ([int], bool) {
+    n = f.ops.len;
+    (rc_val, st16) = compute_rc_owned_or_stolen(f, exts, fn_cnt);
+    r = loop i {
+        initial .ow = fill_ints(n, -1);
+        initial .any = false;
+        while i < n;
+        op = gi(f.ops, i, -1);
+        (u0, u1, u2) = (gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+        src = if op == IR[#load_i64]
+            && gi(f.imm, i, 0) == K[#arrDataOff]
+            && u0 >= 0
+            && u0 < n
+            && gi(rc_val, i, 0) == 0
+            && gi(st16, u0, 0) == 0 { u0 } else if op == IR[#add] {
+            o0 = if u0 >= 0 && u0 < n then gi(ow, u0, -1) else -1;
+            if o0 >= 0 then o0 else if u1 >= 0 && u1 < n then gi(ow, u1, -1) else -1
+        } else if op == IR[#sub] { if u0 >= 0 && u0 < n then gi(ow, u0, -1) else -1 } else if op
+            == IR[#select] {
+            o1 = if u1 >= 0 && u1 < n then gi(ow, u1, -1) else -1;
+            if o1 >= 0 then o1 else if u2 >= 0 && u2 < n then gi(ow, u2, -1) else -1
+        } else { -1 };
+        if src >= 0 {
+            (ow', any') = (si(ow, i, src), true);
+        };
+    };
+    (r.ow, r.any)
+}
+
+local owner_used_in_succs(f: IrFunc, start_blk: int, owner: int) -> bool {
+    nb = f.num_blocks;
+    (bs0, bl0) = (gi(f.block_start, start_blk, 0), gi(f.block_len, start_blk, 0));
+    ti0 = bs0 + bl0 - 1;
+    t0 = if bl0 > 0 then gi(f.ops, ti0, -1) else -1;
+    wl0: [int] = if t0 == IR[#jmp] { [gi(f.a0, ti0, -1)] } else if t0 == IR[#br_if] {
+        [gi(f.a1, ti0, -1), gi(f.a2, ti0, -1)]
+    } else { [] };
+    loop {
+        initial .vis = fill_ints(nb, 0);
+        initial .wl = wl0;
+        initial .hd = 0;
+        initial .hit = false;
+        while hd < wl.len && !hit;
+        b = gi(wl, hd, -1);
+        hd' = hd + 1;
+        if b >= 0 && b < nb && gi(vis, b, 1) == 0 {
+            vis' = si(vis, b, 1);
+            (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+            u = loop k {
+                initial .fnd = false;
+                while k < bl && !fnd;
+                fnd' = ir_inst_uses(f, bs + k, owner);
+            }.fnd;
+            if u {
+                hit' = true;
+            } else if bl > 0 {
+                ti = bs + bl - 1;
+                top = gi(f.ops, ti, -1);
+                if top == IR[#jmp] {
+                    wl' = wl.push(gi(f.a0, ti, -1));
+                } else if top == IR[#br_if] {
+                    wl' = wl.push(gi(f.a1, ti, -1)).push(gi(f.a2, ti, -1));
+                };
+            };
+        };
+    }.hit
+}
+
+/// Fail-closed verifier: returns `true` iff no dead-owner `s1_rc_drop(owner)` precedes a memory access
+/// through an interior pointer derived from `owner` (`load_i64(owner, 16)` + `add`/`sub`/`select`) in the
+/// same basic block.
+ir_verify_no_interior_uaf(f: IrFunc, exts: ExtPool, fn_cnt: int) -> bool {
+    (ow, any) = compute_derived_owners(f, exts, fn_cnt);
+    if !any || f.num_blocks <= 0 { true } else {
+        drop_sym = match exts.by_name.get("s1_rc_drop") { #notFound -> -1, idx -> fn_cnt + idx };
+        loop b {
+            initial .ok = true;
+            while b < f.num_blocks && ok;
+            (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+            ok' = loop k {
+                initial .good = true;
+                while k < bl && good;
+                i = bs + k;
+                is_dr = gi(f.ops, i, -1) == IR[#call]
+                    && gi(f.a2, i, 0) == 1
+                    && (gi(f.imm, i, 0) == IR_RC_DROP_INLINE || drop_sym >= 0 && gi(f.a0, i, -1) == drop_sym);
+                if is_dr {
+                    owner = gi(f.call_args, gi(f.a1, i, 0), -1);
+                    if owner >= 0 && owner < f.ops.len {
+                        st = loop m {
+                            initial .uaf = false;
+                            initial .alive = false;
+                            while k + 1 + m < bl && !alive;
+                            j = i + 1 + m;
+                            if ir_inst_uses(f, j, owner) {
+                                alive' = true;
+                            } else if is_mem_op(gi(f.ops, j, -1)) {
+                                base = gi(f.a0, j, -1);
+                                if base >= 0 && base < ow.len && gi(ow, base, -1) == owner {
+                                    uaf' = true;
+                                };
+                            };
+                        };
+                        if st.uaf && !st.alive && !owner_used_in_succs(f, b, owner) {
+                            good' = false;
+                        };
+                    };
+                };
+            }.good;
+        }.ok
+    }
+}

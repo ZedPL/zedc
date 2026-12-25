@@ -1,0 +1,499 @@
+//! Shared pure helpers for Round-4 RC-liveness, control/surface lowering, closure inference, monotone-fix,
+//! and type precision (`PortCaps = []`) in `zed/selfhost/stage1_driver/`.
+
+PortCaps = [];
+
+import bytes_util.{gi, si};
+import intern.interner.{interner_resolve_or_empty};
+import ir.{
+    IR,
+    IR_ADD,
+    IR_AND,
+    IR_BLOCK_PARAM,
+    IR_CALL,
+    IR_CALL_INDIRECT,
+    IR_CALL_WORD,
+    IR_CMP,
+    IR_CONST_I64,
+    IR_LOAD_I64,
+    IR_NEG,
+    IR_RODATA_ADDR,
+    IR_SELECT,
+    IR_SHR,
+    IR_STORE_F64,
+    IR_STORE_I64,
+    IR_TAIL_CALL,
+    IR_WORD_HI,
+    IrFunc,
+};
+import syntax.ast.{arena_expr};
+import stage1_driver.ir_build.{IrBuilder, irb_open_block, irb_patch_br_else, irb_patch_jmp_phi};
+import stage1_driver.lower_frames.{
+    AfterBindFrame,
+    BlockStepFrame,
+    ExtPool,
+    IfThenFrame,
+    LowerFrame,
+    LowerRo,
+    LowerSt,
+    LowerVal,
+    Machine,
+};
+import stage1_driver.rc_meta.{RC_KIND};
+import stage1_driver.rc_pass.{RcAnalysis};
+import stage1_driver.s1_types.{S1Type};
+
+/// Signed small-int bound (`2^60`) below which an `i64` cannot collide with a BigInt handle.
+local SMALL_INT_LIM = 1152921504606846976;
+
+/// Unsigned 32-bit mask limit (`2^32 - 1`) safe for bounded left-shifts `<= 27`.
+local U32_LIM = 4294967295;
+
+/// Runtime symbols guaranteed to return an unboxed non-BigInt integer (`|v| < 2^60`).
+local NON_BI_RT_SYMS = "|s1_arr_len|s1_str_len|s1_str_char_len|s1_str_byte_len|s1_bytes_len|s1_map_len|"
+    ++ "s1_set_len|s1_any_len|s1_str_byte_at_unchecked|s1_str_eq|s1_str_cmp|s1_str_starts_with|"
+    ++ "s1_str_ends_with|s1_str_contains|s1_arr_eq|s1_arr_contains|s1_map_contains|s1_coll_contains|"
+    ++ "s1_val_eq|s1_f64_to_bits|s1_f64_bits_round_i64|s1_math_ctz|s1_math_clz|s1_math_popcnt|"
+    ++ "s1_math_ilog2|s1_math_sign|s1_math_is_even|s1_math_is_odd|s1_int_in_ranges|";
+
+local sym_in_tbl(tbl: Utf8String, nm: Utf8String) -> bool = nm.byte_len > 0 && tbl.contains("|" ++ nm ++ "|");
+
+/// Returns `true` iff SSA vreg [v] is a signed small-int constant (`|imm| < 2^60`).
+is_small_const_vreg(b: IrBuilder, v: int) -> bool = v >= 0
+    && v < b.ops.len
+    && gi(b.ops, v, -1) == IR_CONST_I64
+    && gi(b.imm, v, 0) > 0 - SMALL_INT_LIM
+    && gi(b.imm, v, 0) < SMALL_INT_LIM;
+
+/// Returns `true` iff SSA vreg [v] is a non-negative small-int constant (`0 <= imm < 2^60`).
+is_nn_small_const(b: IrBuilder, v: int) -> bool = is_small_const_vreg(b, v) && gi(b.imm, v, -1) >= 0;
+
+/// Returns `true` iff SSA vreg [v] is a non-negative constant in `[0, max_v]`.
+local is_const_in(b: IrBuilder, v: int, max_v: int) -> bool = v >= 0
+    && v < b.ops.len
+    && gi(b.ops, v, -1) == IR_CONST_I64
+    && gi(b.imm, v, -1) >= 0
+    && gi(b.imm, v, -1) <= max_v;
+
+/// Returns `true` iff SSA vreg [v] is provably an unboxed non-BigInt integer (`|v| < 2^60`) using pure opcode
+/// facts (no external symbol table required).
+vreg_non_bi_pure(b: IrBuilder, v: int, depth: int) -> bool = if b.cryptosafe
+    || v < 0
+    || v >= b.ops.len
+    || depth <= 0 { false } else {
+    op = gi(b.ops, v, -1);
+    if is_small_const_vreg(b, v)
+        || op == IR_CMP
+        || op == IR[#fcmp]
+        || op == IR[#f2i]
+        || op == IR[#f64_to_bits]
+        || op == IR_RODATA_ADDR
+        || op >= IR[#popcnt] && op <= IR[#tzcnt]
+        || op >= IR_ADD && op <= IR_SHR && gi(b.imm, v, 0) == 0
+        || op == IR_AND && (is_nn_small_const(b, gi(b.a0, v, -1)) || is_nn_small_const(b, gi(b.a1, v, -1))) {
+        true
+    } else if op == IR_SELECT {
+        vreg_non_bi_pure(b, gi(b.a1, v, -1), depth - 1) && vreg_non_bi_pure(b, gi(b.a2, v, -1), depth - 1)
+    } else { false }
+};
+
+/// Resolves runtime symbol name for call instruction [v], or `""` for user/invalid calls.
+local rt_call_name(b: IrBuilder, fn_cnt: int, exts: ExtPool, v: int) -> Utf8String {
+    sym = gi(b.a0, v, -1);
+    ei = sym - fn_cnt;
+    if sym >= fn_cnt && ei >= 0 && ei < exts.names.len { exts.names[ei] } else { "" }
+}
+
+/// Returns `true` iff [v] is provably in `[0, U32_LIM]` (safe input to bounded `s1_int_shl`).
+local vreg_u32_bounded(b: IrBuilder, fn_cnt: int, exts: ExtPool, v: int) -> bool = if is_const_in(
+    b,
+    v,
+    U32_LIM,
+) { true } else if v >= 0 && v < b.ops.len && gi(b.ops, v, -1) == IR_CALL && gi(b.a2, v, 0) == 2 {
+    cnm = rt_call_name(b, fn_cnt, exts, v);
+    cs = gi(b.a1, v, 0);
+    a0 = gi(b.call_args, cs, -1);
+    a1 = gi(b.call_args, cs + 1, -1);
+    cnm == "s1_int_bitand" && (is_const_in(b, a0, U32_LIM) || is_const_in(b, a1, U32_LIM))
+} else if v >= 0 && v < b.ops.len && gi(b.ops, v, -1) == IR_AND {
+    is_const_in(b, gi(b.a0, v, -1), U32_LIM) || is_const_in(b, gi(b.a1, v, -1), U32_LIM)
+} else { false };
+
+/// Returns `true` iff `IR_CALL` at [v] provably returns an unboxed small integer (`|res| < 2^60`).
+local call_ret_non_bi(b: IrBuilder, fn_cnt: int, exts: ExtPool, v: int, depth: int) -> bool {
+    cnm = rt_call_name(b, fn_cnt, exts, v);
+    if sym_in_tbl(NON_BI_RT_SYMS, cnm) { true } else if gi(b.a2, v, 0) != 2 { false } else {
+        cs = gi(b.a1, v, 0);
+        a0 = gi(b.call_args, cs, -1);
+        a1 = gi(b.call_args, cs + 1, -1);
+        if cnm == "s1_int_bitand" { is_nn_small_const(b, a0) || is_nn_small_const(b, a1) } else if cnm
+            == "s1_int_bitor"
+            || cnm == "s1_int_bitxor" {
+            vreg_non_bi_ext(b, fn_cnt, exts, a0, depth - 1) && vreg_non_bi_ext(b, fn_cnt, exts, a1, depth - 1)
+        } else if cnm == "s1_int_shr" {
+            is_nn_small_const(b, a1) && vreg_non_bi_ext(b, fn_cnt, exts, a0, depth - 1)
+        } else if cnm == "s1_int_shl" {
+            is_const_in(b, a1, 27) && vreg_u32_bounded(b, fn_cnt, exts, a0)
+        } else { false }
+    }
+}
+
+/// Returns `true` iff SSA vreg [v] is provably an unboxed non-BigInt integer (`|v| < 2^60`), consulting
+/// runtime call signatures in [exts] up to bounded [depth].
+vreg_non_bi_ext(b: IrBuilder, fn_cnt: int, exts: ExtPool, v: int, depth: int) -> bool = if b.cryptosafe
+    || v < 0
+    || v >= b.ops.len
+    || depth <= 0 { false } else if vreg_non_bi_pure(b, v, depth) { true } else {
+    op = gi(b.ops, v, -1);
+    if op == IR_CALL { call_ret_non_bi(b, fn_cnt, exts, v, depth) } else if op == IR_WORD_HI {
+        lo = gi(b.a0, v, -1);
+        if lo >= 0 && gi(b.ops, lo, -1) == IR_CALL_WORD {
+            cnm = rt_call_name(b, fn_cnt, exts, lo);
+            cnm == "s1_str_byte_at" || cnm == "s1_bytes_get"
+        } else { false }
+    } else if op == IR_SELECT {
+        vreg_non_bi_ext(b, fn_cnt, exts, gi(b.a1, v, -1), depth - 1)
+            && vreg_non_bi_ext(b, fn_cnt, exts, gi(b.a2, v, -1), depth - 1)
+    } else { false }
+};
+
+/// Returns `true` iff [v] is an `RC_KIND[#int]` vreg that is provably non-BigInt (safe to skip `int` RC).
+is_skippable_int_rc(b: IrBuilder, an: RcAnalysis, fn_cnt: int, exts: ExtPool, v: int) -> bool = !b.cryptosafe
+    && v >= 0
+    && gi(an.vrc, v, 0) == RC_KIND[#int]
+    && vreg_non_bi_ext(b, fn_cnt, exts, v, 4);
+
+/// Returns `true` iff instruction [u_idx] uses [v] in a call, store, or non-borrowed operation.
+local inst_has_non_borrow_use(b: IrBuilder, u_idx: int, v: int) -> bool {
+    op = gi(b.ops, u_idx, 0);
+    if op == IR_CALL || op == IR_CALL_WORD || op == IR_CALL_INDIRECT {
+        c_hit = op == IR_CALL_INDIRECT && gi(b.a0, u_idx, -1) == v;
+        cs = gi(b.a1, u_idx, 0);
+        cl = gi(b.a2, u_idx, 0);
+        c_hit
+            || loop k {
+                initial .h = false;
+                while k < cl && !h;
+                if gi(b.call_args, cs + k, -1) == v {
+                    h' = true;
+                };
+            }.h
+    } else if op == IR_STORE_I64 { gi(b.a0, u_idx, -1) == v || gi(b.a1, u_idx, -1) == v } else if op
+        == IR_STORE_F64 { gi(b.a0, u_idx, -1) == v } else if op == IR[#i2f]
+        || op == IR[#f2i]
+        || op >= IR[#popcnt] && op <= IR[#tzcnt] { gi(b.a0, u_idx, -1) == v } else { false }
+}
+
+/// Returns `true` iff instruction [u_idx] has a pure non-call borrowed use of [v].
+local inst_has_pure_borrow_use(b: IrBuilder, u_idx: int, v: int) -> bool {
+    op = gi(b.ops, u_idx, 0);
+    if op == IR_LOAD_I64 { gi(b.a0, u_idx, -1) == v } else if op == IR_SELECT {
+        gi(b.a1, u_idx, -1) == v || gi(b.a2, u_idx, -1) == v
+    } else if op >= IR_ADD && op <= IR_CMP {
+        gi(b.a0, u_idx, -1) == v || op != IR_NEG && gi(b.a1, u_idx, -1) == v
+    } else { false }
+}
+
+/// Checks if `IR_LOAD_I64` at `bs + j` has a dead owned `RC_PTR` container [o1] whose liveness can be safely
+/// extended to the block terminator (`bl - 2`) so `find_elided_block_loads` elides `dup`/`drop`.
+local dead_load_owner_to_extend(b: IrBuilder, an: RcAnalysis, blk: int, la: [Set(int)], j: int) -> int {
+    bs = gi(b.block_start, blk, 0);
+    bl = gi(b.block_len, blk, 0);
+    idx = bs + j;
+    vk = gi(an.vrc, idx, 0);
+    ok_vk = vk == RC_KIND[#ptr] || vk == RC_KIND[#int] || vk >= RC_KIND[#tagZero];
+    if gi(b.ops, idx, 0) != IR_LOAD_I64
+        || !ok_vk
+        || gi(b.secret, idx, 0) != 0
+        || j >= bl - 2
+        || !la[j].contains(idx)
+        || la[bl - 2].contains(idx) { -1 } else {
+        base = gi(b.a0, idx, -1);
+        bop = if base >= 0 then gi(b.ops, base, -1) else -1;
+        is_own_base = base >= 0
+            && gi(an.vrc, base, 0) == RC_KIND[#ptr]
+            && !la[j].contains(base)
+            && bop != IR_BLOCK_PARAM
+            && (base < bs || bop != IR_LOAD_I64 && bop != IR_SELECT);
+        live_in_base = if j > 0 { la[j - 1].contains(base) } else if blk >= 0 && blk < an.live_in.len {
+            an.live_in[blk].contains(base)
+        } else { false };
+        if !is_own_base || !live_in_base { -1 } else {
+            sc = loop {
+                initial m = j + 1;
+                initial .ok = true;
+                initial .used = false;
+                while m < bl - 1 && ok;
+                u_idx = bs + m;
+                uop = gi(b.ops, u_idx, 0);
+                if uop == IR_CALL
+                    || uop == IR_CALL_WORD
+                    || uop == IR_CALL_INDIRECT
+                    || uop == IR_STORE_I64
+                    || uop == IR_STORE_F64
+                    || uop == IR[#wipe]
+                    || inst_has_non_borrow_use(b, u_idx, idx) {
+                    ok' = false;
+                } else if inst_has_pure_borrow_use(b, u_idx, idx) {
+                    used' = true;
+                };
+                m' = m + 1;
+            };
+            if sc.ok && sc.used then base else -1
+        }
+    }
+}
+
+/// Strips provably non-BigInt `RC_KIND[#int]` vregs from `la[bl - 2]` (except the instruction right at
+/// `bl - 2`) so `emit_terminator` omits redundant `s1_int_drop` calls at block exits.
+local strip_term_non_bi(b: IrBuilder, an: RcAnalysis, blk: int, la: [Set(int)]) -> [Set(int)] {
+    bs = gi(b.block_start, blk, 0);
+    bl = gi(b.block_len, blk, 0);
+    if b.cryptosafe || bl < 2 || la.len != bl { la } else {
+        last_j = bl - 2;
+        last_idx = bs + last_j;
+        s0 = la[last_j];
+        s1 = loop v {
+            initial .cur = s0;
+            while v < b.ops.len;
+            if v != last_idx
+                && cur.contains(v)
+                && gi(an.vrc, v, 0) == RC_KIND[#int]
+                && vreg_non_bi_pure(b, v, 4) {
+                cur' = cur.remove(v);
+            };
+        }.cur;
+        la.set(last_j, s1)
+    }
+}
+
+/// Extends intra-block liveness of dead owned `RC_PTR` owners past purely-borrowed `IR_LOAD_I64` uses so
+/// `find_elided_block_loads` elides the child `dup`/`drop` pair and drops the owner once at terminator.
+extend_dead_borrow_owners(b: IrBuilder, an: RcAnalysis, blk: int, la0: [Set(int)]) -> [Set(int)] {
+    bl = gi(b.block_len, blk, 0);
+    if b.cryptosafe || la0.len != bl { la0 } else {
+        la1 = if bl < 3 { la0 } else {
+            loop j {
+                initial .la = la0;
+                while j < bl - 2;
+                o1 = dead_load_owner_to_extend(b, an, blk, la, j);
+                if o1 >= 0 {
+                    la' = loop k {
+                        initial .cur = la;
+                        while k < bl - 1;
+                        cur' = if k >= j then cur.set(k, cur[k].insert(o1)) else cur;
+                    }.cur;
+                };
+            }.la
+        };
+        strip_term_non_bi(b, an, blk, la1)
+    }
+}
+
+/// Returns `true` iff [ty] contains no `#any` wildcard (safe for concrete closure return refinement).
+s1_type_is_concrete(ty: S1Type) -> bool = match ty {
+    (#int | #f64 | #rat | #bool | #str | #bytes | #unit | #mainArgs | #struct(_) | #atom(_)) -> true,
+    (#array(et) | #set(et)) -> !(et is #any),
+    #map(kt, vt) -> !(kt is #any) && !(vt is #any),
+    #tuple(ts) -> ts.len > 0
+        && loop k {
+            initial .ok = true;
+            while k < ts.len && ok;
+            ok' = !(ts[k] is #any);
+        }.ok,
+    #record(_, ts) -> loop k {
+        initial .ok = true;
+        while k < ts.len && ok;
+        ok' = !(ts[k] is #any);
+    }.ok,
+    _ -> false,
+};
+
+/// Returns `true` iff two flattened SSA vreg slices [a] and [b] are identical.
+local same_vregs(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop k {
+        initial .ok = true;
+        while k < a.len && ok;
+        if gi(a, k, -1) != gi(b, k, -2) {
+            ok' = false;
+        };
+    }.ok;
+
+/// Rebuilds `env` after a single surviving `if`/`else` arm by copying updated `var'` bindings onto
+/// [base_env].
+restore_single_arm_env(
+    base_env: Map(Utf8String, LowerVal),
+    arm_primed: Map(Utf8String, LowerVal),
+    loop_vars: [Utf8String],
+) -> Map(Utf8String, LowerVal) = loop k {
+    initial .je = base_env;
+    while k < loop_vars.len;
+    nm = loop_vars[k];
+    je' = match arm_primed.get(nm) { #notFound -> je, av -> je.set(nm ++ "'", av) };
+}.je;
+
+/// Flattens a [LowerVal] into its SSA vreg vector for primed-change equality checks.
+local lv_vregs(lv: LowerVal) -> [int] = match lv {
+    #val(v, _) -> [v],
+    #tagged(tv, pv, _) -> [tv, pv],
+    #arr(p, _, _) -> [p],
+    #boxed(p, _) -> [p],
+    #agg(ag) -> ag.slots,
+    #void -> [],
+    #term -> [],
+};
+
+/// Returns `true` iff no loop variable in [loop_vars] changed in [arm_primed] relative to [base_primed].
+no_primed_changed(
+    base_primed: Map(Utf8String, LowerVal),
+    arm_primed: Map(Utf8String, LowerVal),
+    loop_vars: [Utf8String],
+) -> bool = loop k {
+    initial .ok = true;
+    while k < loop_vars.len && ok;
+    nm = loop_vars[k];
+    ok' = match arm_primed.get(nm) {
+        #notFound -> true,
+        av -> match base_primed.get(nm) { #notFound -> false, bv -> same_vregs(lv_vregs(av), lv_vregs(bv)) },
+    };
+}.ok;
+
+/// Builds an internal indexed-def continuation frame carrying [sid] and integer [slots].
+mk_ix_frame(sid: int, slots: [int]) -> LowerFrame = #afterBind(
+    AfterBindFrame(
+        sid:,
+        targets: [],
+        ty: #none,
+        rest: BlockStepFrame(
+            stmts: [],
+            idx: 0,
+            exposed: Map(),
+            exp_types: Map(),
+            exp_names: [],
+            exp_slots: slots,
+            exp_slot_types: [],
+            tail: #none,
+            in_tail: false,
+        ),
+    ),
+);
+
+/// Evaluates a compile-time constant boolean `if` condition (`1`=true, `0`=false, `-1`=dynamic).
+const_bool_cond(ro: LowerRo, m: Machine, eid: int) -> int = match arena_expr(ro.arena, eid) {
+    #bool(bv) -> if bv then 1 else 0,
+    #unary(u) -> if u.op is #not then match arena_expr(ro.arena, u.operand) {
+        #bool(bv) -> if bv then 0 else 1,
+        _ -> -1,
+    } else -1,
+    #name(sym) -> match m.st.env.get(interner_resolve_or_empty(ro.it, sym)) {
+        #val(v, #bool) -> m.st.consts.get(v) else #notFound -> @sentinel -1,
+        _ -> -1,
+    },
+    _ -> -1,
+};
+
+/// Fast-path for 1-armed `if` without `else` when `then` either terminated or produced `#void` without
+/// priming any loop variable: avoids empty pass-through `else` block and single-pred join block.
+try_fast_if_no_else(
+    m: Machine,
+    vs: [LowerVal],
+    tf: IfThenFrame,
+    br_st: LowerSt,
+    br_jmp: int,
+    br_val: LowerVal,
+) -> Machine | #needElse {
+    if !(tf.else_branch is #none) || tf.in_tail { #needElse } else if br_jmp < 0
+        || br_val is #void && no_primed_changed(tf.base_primed, br_st.primed, br_st.loop_vars) {
+        (b4, eb) = irb_open_block(irb_patch_br_else(br_st.b, tf.br_idx, br_st.b.block_start.len));
+        b5 = if br_jmp >= 0 then irb_patch_jmp_phi(b4, br_jmp, eb, [], []) else b4;
+        s0 = br_st with { b = b5, env = tf.base_env, primed = tf.base_primed, terminated = false };
+        m with { st = s0 with { primed_written = tf.base_written }, vals = vs.push(#void) }
+    } else { #needElse }
+}
+
+/// Precomputed internal call edge `(callee_sym, op, vreg, block)` for fast monotone workspace fixpoint.
+struct MonoCallSite { sym: int, op: int, vreg: int, bb: int }
+
+/// Extracts all internal user-function call sites of [irf] once before the workspace monotone fixpoint.
+collect_mono_call_sites(irf: IrFunc, vblk: [int], fc: int) -> [MonoCallSite] = loop i {
+    initial .out: [MonoCallSite] = [];
+    while i < irf.ops.len;
+    op = gi(irf.ops, i, -1);
+    sym = gi(irf.a0, i, -1);
+    if (op == IR_CALL || op == IR_CALL_WORD || op == IR_TAIL_CALL) && sym >= 0 && sym < fc {
+        out' = out.push(MonoCallSite(sym:, op:, vreg: i, bb: gi(vblk, i, 0)));
+    };
+}.out;
+
+/// Propagates contains/count provenance bitvectors [cv0]/[nv0] across `IR_SELECT` and `IR_BLOCK_PARAM` to
+/// monotone fixed point inside [irf].
+propagate_mono_prov(irf: IrFunc, cv0: [int], nv0: [int]) -> ([int], [int]) {
+    n = irf.ops.len;
+    res = loop rd {
+        initial .cv = cv0;
+        initial .nv = nv0;
+        initial .ch = true;
+        while rd < 8 && ch;
+        st = loop i {
+            initial .c = cv;
+            initial .v = nv;
+            initial .g = false;
+            while i < n;
+            op = gi(irf.ops, i, -1);
+            if op == IR_SELECT {
+                (t, f) = (gi(irf.a1, i, -1), gi(irf.a2, i, -1));
+                nc = gi(c, i, 0) == 0 && (gi(c, t, 0) == 1 || gi(c, f, 0) == 1);
+                nv1 = gi(v, i, 0) == 0 && (gi(v, t, 0) == 1 || gi(v, f, 0) == 1);
+                (c', v', g') = (
+                    if nc then si(c, i, 1) else c,
+                    if nv1 then si(v, i, 1) else v,
+                    g || nc || nv1,
+                );
+            } else if op == IR_BLOCK_PARAM {
+                ph = loop k {
+                    initial .hc = false;
+                    initial .hv = false;
+                    while k < irf.phi_dsts.len && (!hc || !hv);
+                    if gi(irf.phi_dsts, k, -1) == i {
+                        s = gi(irf.phi_srcs, k, -1);
+                        if gi(c, s, 0) == 1 {
+                            hc' = true;
+                        };
+                        if gi(v, s, 0) == 1 {
+                            hv' = true;
+                        };
+                    };
+                };
+                nc = gi(c, i, 0) == 0 && ph.hc;
+                nv1 = gi(v, i, 0) == 0 && ph.hv;
+                (c', v', g') = (
+                    if nc then si(c, i, 1) else c,
+                    if nv1 then si(v, i, 1) else v,
+                    g || nc || nv1,
+                );
+            };
+        };
+        (cv', nv', ch') = (st.c, st.v, st.g);
+    };
+    (res.cv, res.nv)
+}
+
+/// Returns `true` iff [b] is a loop header block with an incoming backedge from a dominated predecessor.
+is_mono_loop_hdr(nb: int, is_h: [int], blk: int) -> bool = blk >= 0 && blk < nb && gi(is_h, blk, 0) == 1;
+
+/// Marks all inner-loop phi sources feeding non-header `IR_BLOCK_PARAM` [cur] onto worklist [wl].
+push_inner_phi_srcs(irf: IrFunc, vblk: [int], in_l: [int], is_h: [int], cur: int, wl: [int]) -> [int] {
+    bb = gi(vblk, cur, -1);
+    if is_mono_loop_hdr(irf.num_blocks, is_h, bb) { wl } else {
+        loop k {
+            initial .q = wl;
+            while k < irf.phi_dsts.len;
+            if gi(irf.phi_dsts, k, -1) == cur {
+                s = gi(irf.phi_srcs, k, -1);
+                if s >= 0 && s < irf.ops.len && gi(in_l, gi(vblk, s, -1), 0) == 1 {
+                    q' = q.push(s);
+                };
+            };
+        }.q
+    }
+}

@@ -1,0 +1,316 @@
+//! Round-4 whole-program static precision, high-capacity sparse-interval BigInt elimination, dominated
+//! redundant bounds-check folding, and post-clean hot-loop re-optimization (`PortCaps = []`) for
+//! `compiler.zed`.
+//!
+//! Pure module (`PortCaps = []`). Skips `@cryptosafe` verbatim and gates every rewrite fail-closed via
+//! `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc};
+import ir_dom.{DomTree, ir_build_dom_tree};
+import ir_validate.{ir_build_block_map, ir_validate};
+import stage1_driver.check_infer_v4_ext2.{V4K, v4_analyze_fn, v4_fold_arr_writes};
+import stage1_driver.check_infer_v4_ext3.{RdAcc, v4_elim_redundant_bounds_impl, v4_fold_fn_calls_rets};
+import stage1_driver.ir_opt_arr_uniq.{optimize_arr_uniq_workspace};
+import stage1_driver.ir_opt_bigint_elim_facts.{BI_K, FullRange, RangeState, WsSeed, ext_name, in_safe_i62};
+import stage1_driver.ir_opt_bigint_elim_rewrite.{
+    compact_ir_func,
+    count_vreg_uses,
+    ext_safe_arr_bi,
+    scan_ws_reach_bi,
+    strip_and_mark_dead_ext,
+    strip_ws_bigint_free_fn,
+    workspace_is_bigint_free,
+};
+import stage1_driver.ir_opt_cfg_simplify.{optimize_cfg_simplify_workspace};
+import stage1_driver.ir_opt_cold_calls.{optimize_cold_calls_workspace};
+import stage1_driver.ir_opt_cold_layout.{optimize_cold_layout_workspace};
+import stage1_driver.ir_opt_corr_branch.{optimize_corr_branch_workspace};
+import stage1_driver.ir_opt_f64_mem.{optimize_f64_mem_workspace};
+import stage1_driver.ir_opt_fp_licm.{optimize_fp_licm_workspace};
+import stage1_driver.ir_opt_gvn.{optimize_gvn_workspace};
+import stage1_driver.ir_opt_gvn_cse.{optimize_gvn_cse_workspace};
+import stage1_driver.ir_opt_int_licm.{optimize_int_licm_workspace};
+import stage1_driver.ir_opt_int_range_guards.{optimize_branch_guards_fn};
+import stage1_driver.ir_opt_iv_sr.{optimize_iv_sr_workspace};
+import stage1_driver.ir_opt_licm_arr.{optimize_arr_licm_workspace};
+import stage1_driver.ir_opt_licm_scalar.{optimize_licm_scalar_workspace};
+import stage1_driver.ir_opt_phi_simplify.{optimize_phi_simplify_workspace};
+import stage1_driver.ir_opt_pipeline.{optimize_pgo_inline_workspace};
+import stage1_driver.ir_opt_rc_coalesce.{optimize_rc_coalesce_workspace};
+import stage1_driver.ir_opt_sccp.{optimize_sccp_workspace};
+import stage1_driver.ir_opt_store_sink.{optimize_store_sink_workspace};
+import stage1_driver.ir_opt_v2_helpers.{apply_seeded_guards};
+import stage1_driver.ir_opt_v2_helpers_ext.{ArrIntSummary, arr_sum_eq, arr_summary_empty};
+import stage1_driver.lower_frames.{ExtPool};
+import stage1_driver.types.{FnSig};
+
+local struct V4FixState { pk: [int], plo: [int], phi: [int], pnb: [int], ws: WsSeed, sum: ArrIntSummary }
+
+/// Folds range-proved unchecked `IR_CMP` and redundant `(u64)idx < (u64)len` bounds checks dominated by
+/// `idx >= 0 && idx < len` in [irf], gated fail-closed by `ir_validate`.
+v4_elim_redundant_bounds_fn(irf: IrFunc, exts: ExtPool, fc: int, fr: FullRange) -> (
+    IrFunc,
+    int,
+) = v4_elim_redundant_bounds_impl(irf, exts, fc, fr);
+
+local v4_scan_elig(irs: [IrFunc], exts: ExtPool, reach: [int], at: [int], ma: [int]) -> ([int], bool) {
+    fc = irs.len;
+    ec = loop f {
+        initial .c = fill_ints(fc, 0);
+        initial .ao = fc > 1;
+        while f < fc;
+        if gi(reach, f, 0) == 1 {
+            irf = irs[f];
+            inn = loop i {
+                initial .cc = c;
+                initial .a = if irf.cryptosafe then false else ao;
+                while i < irf.ops.len;
+                (op, u0) = (gi(irf.ops, i, -1), gi(irf.a0, i, -1));
+                if op == IR[#call_indirect] || op == IR[#tail_call_indirect] {
+                    a' = false;
+                } else if op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call] {
+                    if u0 >= 0 && u0 < fc {
+                        if u0 != f {
+                            cc' = si(cc, u0, 1);
+                        };
+                    } else if !ext_safe_arr_bi(ext_name(exts, fc, u0)) {
+                        a' = false;
+                    };
+                };
+            };
+            (c', ao') = (inn.cc, inn.a);
+        };
+    };
+    elig = for f in 0..<fc {
+        if gi(reach, f, 0) == 1
+            && !irs[f].cryptosafe
+            && gi(at, f, 0) == 0
+            && gi(ec.c, f, 0) == 1
+            && gi(ma, f, 0) == 0 then 1 else 0
+    };
+    (elig, ec.ao)
+}
+
+local v4_fixpoint_round(
+    irs: [IrFunc],
+    exts: ExtPool,
+    reach: [int],
+    fix: V4FixState,
+    sk: bool,
+    ao: bool,
+) -> RdAcc {
+    (fc, mp) = (irs.len, BI_K[#mp]);
+    slots = fc * mp;
+    loop f {
+        initial .a = RdAcc(
+            seen: fill_ints(slots, 0),
+            ok: fill_ints(slots, 1),
+            lo: fill_ints(slots, BI_K[#safe]),
+            hi: fill_ints(slots, 0 - BI_K[#safe]),
+            nb: fill_ints(slots, 1),
+            r0: fill_ints(fc * 16, 0),
+            r1: fill_ints(fc * 4, 0),
+            sum: arr_summary_empty(false),
+        );
+        while f < fc;
+        if gi(reach, f, 0) == 1 {
+            b = f * mp;
+            ps = RangeState(
+                known: fix.pk.slice(b, b + mp),
+                lo: fix.plo.slice(b, b + mp),
+                hi: fix.phi.slice(b, b + mp),
+            );
+            (v, st, fb, f64r) = v4_analyze_fn(
+                irs[f],
+                exts,
+                fc,
+                ps,
+                fix.pnb.slice(b, b + mp),
+                fix.ws,
+                fix.sum,
+            );
+            if v {
+                a1 = v4_fold_fn_calls_rets(irs[f], f, fc, exts, st, fix.ws, a);
+                a' = a1 with { sum = v4_fold_arr_writes(irs[f], exts, fc, fb, f64r, st, sk, !ao, a1.sum) };
+            };
+        };
+    }.a
+}
+
+local v4_run_fixpoint(irs: [IrFunc], exts: ExtPool, reach: [int], elig: [int], ao: bool) -> V4FixState {
+    (fc, mp) = (irs.len, BI_K[#mp]);
+    (slots, z_s) = (fc * mp, fill_ints(fc * mp, 0));
+    init_st = V4FixState(
+        pk: z_s,
+        plo: z_s,
+        phi: z_s,
+        pnb: z_s,
+        ws: WsSeed(r0: fill_ints(fc * 16, 0), r1: fill_ints(fc * 4, 0), ak: 0, alo: 0, ahi: 0),
+        sum: arr_summary_empty(false),
+    );
+    loop it {
+        initial .st = init_st;
+        initial .ver = false;
+        initial .done = false;
+        while it < 8 && !done;
+        rd = v4_fixpoint_round(irs, exts, reach, st, ao && !ver, ao);
+        upd = loop sl {
+            initial .nk = z_s;
+            initial .nl = z_s;
+            initial .nh = z_s;
+            initial .nnb = z_s;
+            initial .did = false;
+            while sl < slots;
+            (f, lv, hv) = (sl div mp, gi(rd.lo, sl, 0), gi(rd.hi, sl, 0));
+            el = gi(elig, f, 0) == 1 && gi(rd.seen, sl, 0) == 1;
+            gd = el && gi(rd.ok, sl, 0) == 1 && in_safe_i62(lv, hv);
+            nb1 = if gd || el && gi(rd.nb, sl, 0) == 1 then 1 else 0;
+            (k1, l1, h1) = if gd then (1, lv, hv) else (0, 0, 0);
+            (nk', nl', nh', nnb') = (si(nk, sl, k1), si(nl, sl, l1), si(nh, sl, h1), si(nnb, sl, nb1));
+            if k1 != gi(st.pk, sl, 0)
+                || l1 != gi(st.plo, sl, 0)
+                || h1 != gi(st.phi, sl, 0)
+                || nb1 != gi(st.pnb, sl, 0) {
+                did' = true;
+            };
+        };
+        rchg = upd.did || rd.r0 != st.ws.r0 || rd.r1 != st.ws.r1 || !arr_sum_eq(rd.sum, st.sum);
+        nxt = V4FixState(
+            pk: upd.nk,
+            plo: upd.nl,
+            phi: upd.nh,
+            pnb: upd.nnb,
+            ws: WsSeed(r0: rd.r0, r1: rd.r1, ak: 0, alo: 0, ahi: 0),
+            sum: rd.sum,
+        );
+        if ver {
+            done' = true;
+            if rchg {
+                st' = st with { sum = arr_summary_empty(false) };
+            };
+        } else if !rchg {
+            st' = nxt;
+            (ver', done') = if ao && rd.sum.ws.len > 0 then (true, false) else (false, true);
+        } else {
+            (st', ver') = (nxt, ao && it == 6 && rd.sum.ws.len > 0);
+        };
+    }.st
+}
+
+local v4_rewrite_fn(irf: IrFunc, exts: ExtPool, fc: int, f: int, fix: V4FixState) -> (IrFunc, int) {
+    if irf.cryptosafe {
+        return (irf, 0);
+    };
+    mp = BI_K[#mp];
+    b = f * mp;
+    ps = RangeState(
+        known: fix.pk.slice(b, b + mp),
+        lo: fix.plo.slice(b, b + mp),
+        hi: fix.phi.slice(b, b + mp),
+    );
+    pnb = fix.pnb.slice(b, b + mp);
+    (ok, fr, _, _) = v4_analyze_fn(irf, exts, fc, ps, pnb, fix.ws, fix.sum);
+    if !ok {
+        return (irf, 0);
+    };
+    (nimm0, dead0, ds0, dr0) = strip_and_mark_dead_ext(irf, exts, fc, fr);
+    bm = ir_build_block_map(irf);
+    dt = ir_build_dom_tree(irf);
+    (nimm, dead, ds1, dr1) = if bm is [int] && dt is DomTree {
+        apply_seeded_guards(irf, exts, fc, dt, bm, fr, count_vreg_uses(irf), nimm0, dead0)
+    } else { (nimm0, dead0, 0, 0) };
+    (ds, dr) = (ds0 + ds1, dr0 + dr1);
+    c1 = if ds == 0 && dr == 0 { irf } else if dr > 0 { compact_ir_func(irf, nimm, dead) } else {
+        irf with { imm = nimm }
+    };
+    did1 = (ds > 0 || dr > 0) && ir_validate(c1) is [int];
+    f1 = if did1 then c1 else irf;
+    fr2 = if did1 && dr > 0 {
+        (ok2, f_r2, _, _) = v4_analyze_fn(f1, exts, fc, ps, pnb, fix.ws, fix.sum);
+        if ok2 then f_r2 else fr
+    } else { fr };
+    (f2, bds) = v4_elim_redundant_bounds_impl(f1, exts, fc, fr2);
+    (f3, ds2, dr2) = optimize_branch_guards_fn(f2, exts, fc);
+    (f3, (if did1 then ds + dr else 0) + bds + ds2 + dr2)
+}
+
+/// Runs V4 high-precision sparse-interval BigInt elimination + redundant bounds-check folding across [irs].
+v4_bigint_and_bounds_ws(irs: [IrFunc], exts: ExtPool) -> ([IrFunc], int) {
+    fc = irs.len;
+    if fc == 0 {
+        return (irs, 0);
+    };
+    (at, ma, reach) = scan_ws_reach_bi(irs, exts);
+    (elig, ao) = v4_scan_elig(irs, exts, reach, at, ma);
+    fix = v4_run_fixpoint(irs, exts, reach, elig, ao);
+    rw = loop f {
+        initial .out: [IrFunc] = [];
+        initial .chg = 0;
+        while f < fc;
+        (f3, dc) = v4_rewrite_fn(irs[f], exts, fc, f, fix);
+        (out', chg') = (out.push(f3), chg + dc);
+    };
+    if !workspace_is_bigint_free(rw.out, exts, reach) { (rw.out, rw.chg) } else {
+        fin = loop f {
+            initial .out: [IrFunc] = [];
+            initial .c = rw.chg;
+            while f < fc;
+            (f2, ds, dr) = strip_ws_bigint_free_fn(rw.out[f], exts, fc);
+            (out', c') = (out.push(f2), c + ds + dr);
+        };
+        (fin.out, fin.c)
+    }
+}
+
+local v4_cleanup_ws(fns: [FnSig], irs: [IrFunc], exts: ExtPool, full_loop_mem: bool) -> [IrFunc] {
+    (fc, en) = (fns.len, exts.names);
+    (s1, _) = optimize_sccp_workspace(irs);
+    (s2, _) = optimize_corr_branch_workspace(s1);
+    (s3, _) = optimize_phi_simplify_workspace(s2);
+    (s4, _) = optimize_cfg_simplify_workspace(s3);
+    s5 = if !full_loop_mem { s4 } else {
+        (l1, _) = optimize_arr_uniq_workspace(s4, fc, en);
+        l2 = optimize_arr_licm_workspace(fns, l1, exts);
+        (l3, _) = optimize_f64_mem_workspace(l2, exts, fc);
+        (l4, _) = optimize_int_licm_workspace(l3);
+        (l5, _) = optimize_fp_licm_workspace(l4);
+        (l6, _) = optimize_licm_scalar_workspace(l5);
+        (l7, _) = optimize_store_sink_workspace(l6);
+        (l8, _) = optimize_gvn_workspace(l7);
+        (l9, _) = optimize_gvn_cse_workspace(l8, exts, fc);
+        (l10, _) = optimize_iv_sr_workspace(l9);
+        (l11, _) = optimize_sccp_workspace(l10);
+        (l12, _) = optimize_gvn_workspace(l11);
+        (l13, _) = optimize_corr_branch_workspace(l12);
+        (l14, _) = optimize_phi_simplify_workspace(l13);
+        (l15, _) = optimize_cfg_simplify_workspace(l14);
+        l15
+    };
+    (s6, _) = optimize_rc_coalesce_workspace(s5, fc, en);
+    (s7, _) = optimize_cold_calls_workspace(s6, fc, en);
+    (s8, _) = optimize_cold_layout_workspace(s7, fc, en);
+    s8
+}
+
+/// Round-4 post-pipeline precision refinement: tiered sparse-interval BigInt elimination, redundant
+/// bounds-check folding, post-clean hot-loop inlining, and fail-closed cleanup (`PortCaps = []`).
+v4_optimize_workspace(fns: [FnSig], irs: [IrFunc], exts: ExtPool) -> [IrFunc] {
+    if fns.len != irs.len || irs.len == 0 {
+        return irs;
+    };
+    (p1, chg1) = v4_bigint_and_bounds_ws(irs, exts);
+    if irs.len > V4K[#max_reopt_fns] { if chg1 > 0 then v4_cleanup_ws(fns, p1, exts, false) else irs } else {
+        p2 = if chg1 > 0 then v4_cleanup_ws(fns, p1, exts, false) else p1;
+        p3 = optimize_pgo_inline_workspace(fns, p2, exts);
+        inlined = loop k {
+            initial .d = false;
+            while k < p2.len && k < p3.len && !d;
+            d' = p2[k].ops.len != p3[k].ops.len;
+        }.d;
+        (p4, chg2) = v4_bigint_and_bounds_ws(p3, exts);
+        if chg1 > 0 || chg2 > 0 || inlined { v4_cleanup_ws(fns, p4, exts, true) } else { irs }
+    }
+}
