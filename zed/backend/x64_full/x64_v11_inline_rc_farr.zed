@@ -1,9 +1,10 @@
-//! Standalone `v22` x86-64 machine-code fast-path inlining pass for `s1_rc_dup`, `s1_rc_drop`, flat-array
-//! scalar `get`, flat-array `rc == 1` in-place `set`, and flat-array `len` (`PortCaps = []`).
+//! Standalone `v11` x86-64 machine-code fast-path inlining pass for real `rt_shim.c` symbols: `s1_rc_dup`,
+//! `s1_rc_drop`, `s1_arr_get_unchecked`, `s1_arr_get_checked`, `s1_arr_set_checked`, `s1_any_len`
+//! (`PortCaps = []`).
 //!
-//! All header/array offsets and bitmasks are verified verbatim against `rt_shim.c` (`S1_ABI`). Every emitted
-//! stream passes `decode_stream`, `mop_verify`, and `llvm-objdump -d` cleanly, skips `@cryptosafe` and
-//! `ZED_RT_STRICT` verbatim, rejects `elem_rc != 0` for scalar `set`, and fails closed on malformed streams.
+//! Guards inline `farr_get`/`farr_set` against the BigInt handle prefix (`0x5A454442`, upper 32 bits of
+//! `0x5A45444249000000`), passes `decode_stream` + `mop_verify`, skips `@cryptosafe`/`strict_rt`, rejects
+//! `elem_rc != 0`, and fails closed (reverting untouched) on any `#invalidInst`.
 
 PortCaps = [];
 
@@ -21,23 +22,27 @@ import x64_v11_inline_rc_farr_helpers.{
     InlineFastEmit,
     InlineRcFarrCfg,
     InlineRcFarrStats,
+    InlineSplitEmit,
     S1_ABI,
     inline_rc_farr_default_cfg,
     inline_rc_farr_stats_zero,
-    v22_build_farr_get_cold_body,
-    v22_build_farr_get_split,
-    v22_build_farr_len_bytes,
-    v22_build_farr_set_split,
-    v22_build_rc_drop_cold_body,
-    v22_build_rc_dup_bytes,
-    v22_enc1,
-    v22_enc_jcc_fwd,
-    v22_enc_jmp_fwd,
-    v22_enc_seq,
-    v22_reg_ok,
-    v22_split_for_kind,
+    v11_build_any_len_cold_body,
+    v11_build_any_len_split,
+    v11_build_farr_get_cold_body,
+    v11_build_farr_get_split,
+    v11_build_farr_len_bytes,
+    v11_build_farr_set_split,
+    v11_build_rc_drop_cold_body,
+    v11_build_rc_dup_bytes,
+    v11_enc1,
+    v11_enc_jcc_fwd,
+    v11_enc_jmp_fwd,
+    v11_enc_seq,
+    v11_reg_ok,
+    v11_split_for_kind,
 };
 
+/// Queued out-of-line cold stub and its hot-body `jcc` patch offsets for one rewritten `call rel32`.
 local struct PendingCold {
     jccs_abs: [int],
     cold: [int],
@@ -47,6 +52,7 @@ local struct PendingCold {
     orig_ri: int,
 }
 
+/// Mutable accumulator threaded across stream instructions during `x64_v11_inline_rc_farr_unit_cfg`.
 local struct BodyEmit {
     b: [int],
     npc: [int],
@@ -61,19 +67,16 @@ local struct BodyEmit {
     ok: bool,
 }
 
-/// Classifies an external C runtime symbol name into `INLINE_CALL_KIND` (`elem_rc_zero` gates array ops).
-///
-/// `s1_arr_set_checked_rc` takes a dynamic `elem_rc_i` arg and always maps to `#rejected_elem_rc`.
+/// Classifies an actual `rt_shim.c` external symbol name into `INLINE_CALL_KIND` (`elem_rc_zero` gates scalar
+/// array ops). Fictional symbol names map to `#none`; `s1_arr_set_checked_rc` maps to `#rejected_elem_rc`.
 classify_rt_sym_name(name: Utf8String, elem_rc_zero: bool) -> int = if name == "s1_rc_dup" {
     INLINE_CALL_KIND[#rc_dup]
-} else if name == "s1_rc_drop" { INLINE_CALL_KIND[#rc_drop] } else if name == "s1_arr_len" {
-    INLINE_CALL_KIND[#farr_len]
-} else if name == "s1_arr_get_unchecked" || name == "s1_arr_get_i64" || name == "s1_arr_get" {
-    if elem_rc_zero then INLINE_CALL_KIND[#farr_get_i64] else INLINE_CALL_KIND[#rejected_elem_rc]
+} else if name == "s1_rc_drop" { INLINE_CALL_KIND[#rc_drop] } else if name == "s1_any_len" {
+    INLINE_CALL_KIND[#any_len]
+} else if name == "s1_arr_get_unchecked" {
+    if elem_rc_zero then INLINE_CALL_KIND[#farr_get_unchecked] else INLINE_CALL_KIND[#rejected_elem_rc]
 } else if name == "s1_arr_get_checked" {
     if elem_rc_zero then INLINE_CALL_KIND[#farr_get_checked] else INLINE_CALL_KIND[#rejected_elem_rc]
-} else if name == "s1_arr_set_i64" || name == "s1_arr_set" {
-    if elem_rc_zero then INLINE_CALL_KIND[#farr_set_i64] else INLINE_CALL_KIND[#rejected_elem_rc]
 } else if name == "s1_arr_set_checked" {
     if elem_rc_zero then INLINE_CALL_KIND[#farr_set_checked] else INLINE_CALL_KIND[#rejected_elem_rc]
 } else if name == "s1_arr_set_checked_rc" { INLINE_CALL_KIND[#rejected_elem_rc] } else {
@@ -90,86 +93,108 @@ build_inline_sym_kinds(fn_cnt: int, ext_names: [Utf8String], elem_rc_zero: [int]
     };
 }.mp;
 
-// --- Pass 1: Inline `s1_rc_dup` Fast Path ---
+/// Unwraps `#ok([int]) | #err` into `(bytes, ok)` for linear fail-closed assembly helpers.
+local unwrap_b(r: #ok([int]) | #err) -> ([int], bool) = match r {
+    #err -> ([], false),
+    #ok(bs) -> (bs, true),
+};
 
-/// Emits a compact, call-free inline `s1_rc_dup` fast path (`rt_shim.c:234,282-294,1627`).
-///
-/// Sequence: `test ptr, ptr; je .done; mov tmp, [ptr-16]; test tmp, tmp; jle .done;`
-/// `add tmp, 1; jo .done; mov [ptr-16], tmp`. Preserves null, zero, and immortal `-1` verbatim.
-emit_inline_rc_dup_fast(ptr_reg: int, tmp_reg: int) -> InlineFastEmit | #invalidReg {
-    if !v22_reg_ok(ptr_reg) || !v22_reg_ok(tmp_reg) || ptr_reg == tmp_reg { #invalidReg } else {
-        code = v22_build_rc_dup_bytes(ptr_reg, tmp_reg);
-        InlineFastEmit(code:, reloc_offs: [], hot_bytes: code.len, cold_bytes: 0, has_cold_call: false)
+/// Packs a fallible split result and cold-body result into a standalone [InlineFastEmit].
+local pack_split_res(sp_r: #ok(InlineSplitEmit) | #err, cold_r: #ok(([int], int)) | #err) -> InlineFastEmit
+    | #encodeErr = match sp_r {
+    #err -> #encodeErr,
+    #ok(sp) -> match cold_r {
+        #err -> #encodeErr,
+        #ok((c_body, c_rel)) -> pack_split_standalone(sp.hot, sp.cold_jccs, c_body, c_rel),
+    },
+};
+
+/// Wraps a call-free byte result into a standalone [InlineFastEmit], returning `#encodeErr` on `#err`.
+local pack_callfree_res(r: #ok([int]) | #err) -> InlineFastEmit | #encodeErr = match r {
+    #err -> #encodeErr,
+    #ok(code) -> InlineFastEmit(
+        code:,
+        reloc_offs: [],
+        hot_bytes: code.len,
+        cold_bytes: 0,
+        has_cold_call: false,
+    ),
+};
+
+/// Emits a compact, call-free inline `s1_rc_dup` fast path (`rt_shim.c:235,283-295,1616`).
+emit_inline_rc_dup_fast(ptr_reg: int, tmp_reg: int) -> InlineFastEmit
+    | #invalidReg
+    | #encodeErr = if !v11_reg_ok(ptr_reg)
+    || !v11_reg_ok(tmp_reg)
+    || ptr_reg == tmp_reg then #invalidReg else pack_callfree_res(v11_build_rc_dup_bytes(ptr_reg, tmp_reg));
+
+/// Emits an inline `rc > 1` decrement fast path for `s1_rc_drop` (`rt_shim.c:235,283-295,2582`).
+emit_inline_rc_drop_fast(ptr_reg: int, tmp_reg: int) -> InlineFastEmit | #invalidReg | #encodeErr {
+    if !v11_reg_ok(ptr_reg) || !v11_reg_ok(tmp_reg) || ptr_reg == tmp_reg { #invalidReg } else {
+        match v11_build_rc_drop_cold_body(ptr_reg) {
+            #err -> #encodeErr,
+            #ok((cb, cr)) -> {
+                (jsk, o1) = unwrap_b(v11_enc_jmp_fwd(cb.len));
+                (stb, o2) = unwrap_b(v11_enc1(inst_mem(OP[#store_mem], ptr_reg, tmp_reg, S1_ABI[#rc_off])));
+                msj = append_ints(stb, jsk);
+                (jim, o3) = unwrap_b(v11_enc_jcc_fwd(CC[#l], msj.len + cb.len));
+                (jcl, o4) = unwrap_b(v11_enc_jcc_fwd(CC[#be], jim.len + msj.len));
+                ld_rc = inst_mem(OP[#load_mem], tmp_reg, ptr_reg, S1_ABI[#rc_off]);
+                (mid, o5) = unwrap_b(v11_enc_seq([], [ld_rc, inst_ri(OP[#sub_ri], tmp_reg, 1)]));
+                t1h = append_ints(append_ints(append_ints(mid, jcl), jim), msj);
+                (pt, o6) = unwrap_b(v11_enc1(inst_rr(OP[#test_rr], ptr_reg, ptr_reg)));
+                (jz, o7) = unwrap_b(v11_enc_jcc_fwd(CC[#e], t1h.len + cb.len));
+                if !(o1 && o2 && o3 && o4 && o5 && o6 && o7) { #encodeErr } else {
+                    hp = append_ints(append_ints(pt, jz), t1h);
+                    InlineFastEmit(
+                        code: append_ints(hp, cb),
+                        reloc_offs: [hp.len + cr],
+                        hot_bytes: hp.len,
+                        cold_bytes: cb.len,
+                        has_cold_call: true,
+                    )
+                }
+            },
+        }
     }
 }
 
-// --- Pass 2: Inline `s1_rc_drop` Fast Path ---
-
-/// Emits an inline `rc > 1` decrement fast path for `s1_rc_drop` (`rt_shim.c:234,282-294,2574`).
-///
-/// Sequence: `test ptr, ptr; je .done; mov tmp, [ptr-16]; sub tmp, 1; jbe .cold; jl .done;`
-/// `mov [ptr-16], tmp; jmp .done; .cold: [mov rdi, ptr]; call s1_rc_drop; .done:`.
-emit_inline_rc_drop_fast(ptr_reg: int, tmp_reg: int) -> InlineFastEmit | #invalidReg {
-    if !v22_reg_ok(ptr_reg) || !v22_reg_ok(tmp_reg) || ptr_reg == tmp_reg { #invalidReg } else {
-        (c_body, c_rel) = v22_build_rc_drop_cold_body(ptr_reg);
-        j_skip = v22_enc_jmp_fwd(c_body.len);
-        m_st_jmp = append_ints(v22_enc1(inst_mem(OP[#store_mem], ptr_reg, tmp_reg, S1_ABI[#rc_off])), j_skip);
-        j_imm = v22_enc_jcc_fwd(CC[#l], m_st_jmp.len + c_body.len);
-        j_cold = v22_enc_jcc_fwd(CC[#be], j_imm.len + m_st_jmp.len);
-        mid = v22_enc_seq(
-            [],
-            [inst_mem(OP[#load_mem], tmp_reg, ptr_reg, S1_ABI[#rc_off]), inst_ri(OP[#sub_ri], tmp_reg, 1)],
-        );
-        t1_hot = append_ints(append_ints(append_ints(mid, j_cold), j_imm), m_st_jmp);
-        t1 = append_ints(t1_hot, c_body);
-        p_test = v22_enc1(inst_rr(OP[#test_rr], ptr_reg, ptr_reg));
-        j_z = v22_enc_jcc_fwd(CC[#e], t1.len);
-        hot_part = append_ints(append_ints(p_test, j_z), t1_hot);
-        code = append_ints(hot_part, c_body);
+/// Packs a hot body, `.cold` `jcc` patch sites, and inline trailing `.cold` stub into one [InlineFastEmit].
+local pack_split_standalone(hot: [int], cold_jccs: [int], c_body: [int], c_rel: int) -> InlineFastEmit
+    | #encodeErr = match v11_enc_jmp_fwd(c_body.len) {
+    #err -> #encodeErr,
+    #ok(j_skip) -> {
+        hot_skip = append_ints(hot, j_skip);
+        c_start = hot_skip.len;
+        patched = loop j {
+            initial .b = hot_skip;
+            while j < cold_jccs.len;
+            jo = gi(cold_jccs, j, 0);
+            b' = patch_i32(b, jo, c_start - (jo + WIDTH[#imm32_bytes]));
+        }.b;
         InlineFastEmit(
-            code:,
-            reloc_offs: [hot_part.len + c_rel],
-            hot_bytes: hot_part.len,
+            code: append_ints(patched, c_body),
+            reloc_offs: [c_start + c_rel],
+            hot_bytes: hot_skip.len,
             cold_bytes: c_body.len,
             has_cold_call: true,
         )
-    }
-}
+    },
+};
 
-// --- Pass 3: Inline Flat-Array `get`, `rc == 1` In-Place `set`, & `len` Fast Paths ---
-
-local pack_split_standalone(hot: [int], cold_jccs: [int], c_body: [int], c_rel: int) -> InlineFastEmit {
-    j_skip = v22_enc_jmp_fwd(c_body.len);
-    hot_skip = append_ints(hot, j_skip);
-    c_start = hot_skip.len;
-    patched = loop j {
-        initial .b = hot_skip;
-        while j < cold_jccs.len;
-        jo = gi(cold_jccs, j, 0);
-        b' = patch_i32(b, jo, c_start - (jo + WIDTH[#imm32_bytes]));
-    }.b;
-    InlineFastEmit(
-        code: append_ints(patched, c_body),
-        reloc_offs: [c_start + c_rel],
-        hot_bytes: hot_skip.len,
-        cold_bytes: c_body.len,
-        has_cold_call: true,
-    )
-}
-
-/// Emits an inline flat-array scalar `get(arr, idx)` fast path with cold fallback ONLY on null, non-flat
-/// (`wtrie`/legacy/`elem_rc!=0`/`shared_cow`), or OOB (`rt_shim.c:242-248,815-823,4975,5074`).
+/// Emits an inline flat-array scalar `get(arr, idx)` fast path with cold fallback on null, non-flat, OOB, or
+/// BigInt handle tag (`0x5A454442` upper-32 prefix of `0x5A45444249000000`) (`rt_shim.c:5088,5187`).
 emit_inline_farr_get_fast(
     arr_reg: int,
     idx_reg: int,
     dst_reg: int,
     tmp_reg: int,
     checked_word: bool,
-) -> InlineFastEmit | #invalidReg {
-    bad_base = !v22_reg_ok(arr_reg)
-        || !v22_reg_ok(idx_reg)
-        || !v22_reg_ok(dst_reg)
-        || !v22_reg_ok(tmp_reg)
+) -> InlineFastEmit | #invalidReg | #encodeErr {
+    bad_base = !v11_reg_ok(arr_reg)
+        || !v11_reg_ok(idx_reg)
+        || !v11_reg_ok(dst_reg)
+        || !v11_reg_ok(tmp_reg)
         || arr_reg == idx_reg
         || tmp_reg == arr_reg
         || tmp_reg == idx_reg
@@ -178,15 +203,16 @@ emit_inline_farr_get_fast(
     bad_chk = checked_word
         && (dst_reg == REG[#rax] || tmp_reg == REG[#rax] || arr_reg == REG[#rdx] || idx_reg == REG[#rdx]);
     if bad_base || bad_swap || bad_chk { #invalidReg } else {
-        sp = v22_build_farr_get_split(arr_reg, idx_reg, dst_reg, tmp_reg, checked_word);
-        (c_body, c_rel) = v22_build_farr_get_cold_body(arr_reg, idx_reg, dst_reg, tmp_reg, checked_word);
-        pack_split_standalone(sp.hot, sp.cold_jccs, c_body, c_rel)
+        pack_split_res(
+            v11_build_farr_get_split(arr_reg, idx_reg, dst_reg, tmp_reg, checked_word),
+            v11_build_farr_get_cold_body(arr_reg, idx_reg, dst_reg, tmp_reg, checked_word),
+        )
     }
 }
 
 /// Emits an inline flat-array `rc == 1` in-place `set(arr, idx, val)` fast path for scalar non-RC arrays
-/// (`elem_rc == 0`), falling back to cold `call s1_arr_set*` ONLY on null, `wtrie`/non-flat/`elem_rc!=0`,
-/// `rc != 1`, or OOB (`rt_shim.c:242-248,305-307,815-823,5968-5999`).
+/// (`elem_rc == 0`), falling back to cold `s1_arr_set_checked` on null, non-flat, `rc != 1`, OOB, or BigInt
+/// handle tag on either `val` or overwritten `old` (`rt_shim.c:591-592,6113-6144`).
 emit_inline_farr_set_rc1_fast(
     arr_reg: int,
     idx_reg: int,
@@ -194,36 +220,41 @@ emit_inline_farr_set_rc1_fast(
     tmp_reg: int,
     checked_word: bool,
     elem_rc: int,
-) -> InlineFastEmit | #invalidReg | #elemRcNotZero {
+) -> InlineFastEmit | #invalidReg | #elemRcNotZero | #encodeErr {
     if elem_rc != 0 { #elemRcNotZero } else {
-        bad_regs = arr_reg != REG[#rdi]
-            || idx_reg != REG[#rsi]
-            || val_reg != REG[#rdx]
-            || !v22_reg_ok(tmp_reg)
-            || tmp_reg == REG[#rax]
-            || tmp_reg == REG[#rdi]
-            || tmp_reg == REG[#rsi]
-            || tmp_reg == REG[#rdx]
-            || tmp_reg == REG[#rcx]
-            || tmp_reg == REG[#r8];
-        if bad_regs { #invalidReg } else {
-            sp = v22_build_farr_set_split(arr_reg, idx_reg, val_reg, tmp_reg, checked_word);
-            c_body = v22_enc1(mk_inst(OP[#call_rel32], 0, 0, 0, 0, 0, 0, 0));
-            pack_split_standalone(sp.hot, sp.cold_jccs, c_body, 1)
+        ok_t = v11_reg_ok(tmp_reg) && (tmp_reg >= REG[#r9] || tmp_reg == REG[#rbx]);
+        if arr_reg != REG[#rdi] || idx_reg != REG[#rsi] || val_reg != REG[#rdx] || !ok_t {
+            #invalidReg
+        } else {
+            c_r = match v11_enc1(mk_inst(OP[#call_rel32], 0, 0, 0, 0, 0, 0, 0)) {
+                #err -> #err,
+                #ok(cb) -> #ok((cb, 1)),
+            };
+            pack_split_res(v11_build_farr_set_split(arr_reg, idx_reg, val_reg, tmp_reg, checked_word), c_r)
         }
     }
 }
 
-/// Emits a compact 10-byte call-free inline `s1_arr_len(arr)` fast path (`rt_shim.c:815-823,12848`).
-emit_inline_farr_len_fast(arr_reg: int, dst_reg: int) -> InlineFastEmit | #invalidReg {
-    if !v22_reg_ok(arr_reg) || !v22_reg_ok(dst_reg) { #invalidReg } else {
-        code = v22_build_farr_len_bytes(arr_reg, dst_reg);
-        InlineFastEmit(code:, reloc_offs: [], hot_bytes: code.len, cold_bytes: 0, has_cold_call: false)
-    }
-}
+/// Emits a guarded inline `s1_any_len(p)` fast path (`rt_shim.c:653-659,13827-13834`) with cold fallback.
+emit_inline_any_len_fast(ptr_reg: int, dst_reg: int, tmp_reg: int) -> InlineFastEmit
+    | #invalidReg
+    | #encodeErr = if !v11_reg_ok(ptr_reg)
+    || !v11_reg_ok(dst_reg)
+    || !v11_reg_ok(tmp_reg)
+    || tmp_reg == ptr_reg
+    || tmp_reg == dst_reg then #invalidReg else pack_split_res(
+    v11_build_any_len_split(ptr_reg, dst_reg, tmp_reg),
+    v11_build_any_len_cold_body(ptr_reg, dst_reg),
+);
 
-// --- Stream Rewrite Pass (`x64_v11_inline_rc_farr_unit`) ---
+/// Emits a 10-byte call-free length snippet for a known `S1Arr*` (`rt_shim.c:807-815`).
+emit_inline_farr_len_fast(arr_reg: int, dst_reg: int) -> InlineFastEmit
+    | #invalidReg
+    | #encodeErr = if !v11_reg_ok(arr_reg) || !v11_reg_ok(dst_reg) then #invalidReg else pack_callfree_res(
+    v11_build_farr_len_bytes(arr_reg, dst_reg),
+);
 
+/// Marks instructions enclosed by at least one intra-function backward branch (`hot_m[k] == 1`).
 local mark_hot_loops(ds: PeepDecStream, pi: PeepPinInfo) -> [int] {
     m = ds.insts.len;
     df = loop k {
@@ -243,19 +274,19 @@ local mark_hot_loops(ds: PeepDecStream, pi: PeepPinInfo) -> [int] {
     }.hot
 }
 
+/// Increments the appropriate inline rewrite counter and optional cold-stub count in [st].
 local bump_stat(st: InlineRcFarrStats, kind: int, has_cold: bool) -> InlineRcFarrStats = st with {
     rc_dup_inlined = st.rc_dup_inlined + (if kind == INLINE_CALL_KIND[#rc_dup] then 1 else 0),
     rc_drop_inlined = st.rc_drop_inlined + (if kind == INLINE_CALL_KIND[#rc_drop] then 1 else 0),
     farr_get_inlined = st.farr_get_inlined
-        + (if kind == INLINE_CALL_KIND[#farr_get_i64]
+        + (if kind == INLINE_CALL_KIND[#farr_get_unchecked]
             || kind == INLINE_CALL_KIND[#farr_get_checked] then 1 else 0),
-    farr_set_inlined = st.farr_set_inlined
-        + (if kind == INLINE_CALL_KIND[#farr_set_i64]
-            || kind == INLINE_CALL_KIND[#farr_set_checked] then 1 else 0),
-    farr_len_inlined = st.farr_len_inlined + (if kind == INLINE_CALL_KIND[#farr_len] then 1 else 0),
+    farr_set_inlined = st.farr_set_inlined + (if kind == INLINE_CALL_KIND[#farr_set_checked] then 1 else 0),
+    farr_len_inlined = st.farr_len_inlined + (if kind == INLINE_CALL_KIND[#any_len] then 1 else 0),
     cold_stubs_emitted = st.cold_stubs_emitted + (if has_cold then 1 else 0),
 };
 
+/// Resolves the `INLINE_CALL_KIND` and relocation index for a direct `call rel32` at instruction [k].
 local call_sym_kind(unit: UnitImage, sym_kinds: Map(int, int), pi: PeepPinInfo, k: int) -> (int, int) {
     ri = gi(pi.rel_inst, k, -1);
     if ri < 0 { (INLINE_CALL_KIND[#none], -1) } else {
@@ -270,12 +301,15 @@ local call_sym_kind(unit: UnitImage, sym_kinds: Map(int, int), pi: PeepPinInfo, 
     }
 }
 
+/// Appends byte slice `src[lo..<hi]` onto [dst].
 local copy_slice(src: [int], lo: int, hi: int, dst: [int]) -> [int] = loop i {
     initial .out = dst;
     while lo + i < hi;
     out*.push(gi(src, lo + i, 0));
 }.out;
 
+/// Appends all queued out-of-line cold stubs, patches hot->cold `jcc` and cold->resume `jmp` targets, and
+/// emits relocated `call rel32` entries.
 local append_cold_stubs(unit: UnitImage, em: BodyEmit) -> ([int], [int], [int], [int], [int]) {
     res = loop c {
         initial .b = em.b;
@@ -303,20 +337,7 @@ local append_cold_stubs(unit: UnitImage, em: BodyEmit) -> ([int], [int], [int], 
     (res.b, res.ro, res.rk, res.rs, res.ra)
 }
 
-local mk_empty_body(m: int) -> BodyEmit = BodyEmit(
-    b: [],
-    npc: fill_ints(m + 1, 0),
-    nro: [],
-    nrk: [],
-    nrs: [],
-    nra: [],
-    ib: [],
-    colds: [],
-    st: inline_rc_farr_stats_zero(),
-    rew: 0,
-    ok: true,
-);
-
+/// Rewrites or copies instruction [k] of [ds] into [em], setting `ok = false` fail-closed on `#err`.
 local step_body_inst(
     unit: UnitImage,
     sym_kinds: Map(int, int),
@@ -334,25 +355,29 @@ local step_body_inst(
     );
     in_h = gi(hot_m, k, 0) != 0;
     if kd > 0 && in_h {
-        sp = v22_split_for_kind(kd);
-        colds1 = if sp.has_cold {
-            jabs = for j in 0..<sp.cold_jccs.len { off0 + gi(sp.cold_jccs, j, 0) };
-            em0.colds.push(
-                PendingCold(
-                    jccs_abs: jabs,
-                    cold: sp.cold,
-                    call_rel: sp.cold_call_rel,
-                    jmp_done: sp.cold_jmp_done,
-                    resume_idx: k + 1,
-                    orig_ri: ri,
-                ),
-            )
-        } else { em0.colds };
-        em0 with {
-            b = append_ints(em0.b, sp.hot),
-            colds = colds1,
-            st = bump_stat(em0.st, kd, sp.has_cold),
-            rew = em0.rew + 1,
+        match v11_split_for_kind(kd) {
+            #err -> em0 with { ok = false },
+            #ok(sp) -> {
+                colds1 = if sp.has_cold {
+                    jabs = for j in 0..<sp.cold_jccs.len { off0 + gi(sp.cold_jccs, j, 0) };
+                    em0.colds.push(
+                        PendingCold(
+                            jccs_abs: jabs,
+                            cold: sp.cold,
+                            call_rel: sp.cold_call_rel,
+                            jmp_done: sp.cold_jmp_done,
+                            resume_idx: k + 1,
+                            orig_ri: ri,
+                        ),
+                    )
+                } else { em0.colds };
+                em0 with {
+                    b = append_ints(em0.b, sp.hot),
+                    colds = colds1,
+                    st = bump_stat(em0.st, kd, sp.has_cold),
+                    rew = em0.rew + 1,
+                }
+            },
         }
     } else {
         st1 = if kd == INLINE_CALL_KIND[#rejected_elem_rc] {
@@ -386,6 +411,7 @@ local step_body_inst(
     }
 }
 
+/// Walks all decoded instructions of [ds], stopping fail-closed as soon as `em.ok` becomes `false`.
 local emit_rewritten_body(
     unit: UnitImage,
     sym_kinds: Map(int, int),
@@ -394,8 +420,21 @@ local emit_rewritten_body(
     hot_m: [int],
 ) -> BodyEmit {
     m = ds.insts.len;
+    em0 = BodyEmit(
+        b: [],
+        npc: fill_ints(m + 1, 0),
+        nro: [],
+        nrk: [],
+        nrs: [],
+        nra: [],
+        ib: [],
+        colds: [],
+        st: inline_rc_farr_stats_zero(),
+        rew: 0,
+        ok: true,
+    );
     fin = loop k {
-        initial .em = mk_empty_body(m);
+        initial .em = em0;
         while k < m && em.ok;
         em' = step_body_inst(unit, sym_kinds, ds, pi, hot_m, em, k);
     }.em;
@@ -403,7 +442,8 @@ local emit_rewritten_body(
 }
 
 /// Rewrites eligible `call rel32` sites in [unit] using [cfg], appends out-of-line cold stubs, updates
-/// relocations, skips `@cryptosafe` & `strict_rt` verbatim, and certifies via `decode_stream` + `mop_verify`.
+/// relocations, skips `@cryptosafe` & `strict_rt` verbatim, reverts untouched on any encode error, and
+/// certifies via `decode_stream` + `mop_verify`.
 x64_v11_inline_rc_farr_unit_cfg(unit: UnitImage, sym_kinds: Map(int, int), cfg: InlineRcFarrCfg) -> (
     UnitImage,
     InlineRcFarrStats,
@@ -413,39 +453,33 @@ x64_v11_inline_rc_farr_unit_cfg(unit: UnitImage, sym_kinds: Map(int, int), cfg: 
     bad_m = rn != unit.reloc_kinds.len || rn != unit.reloc_syms.len || rn != unit.reloc_addends.len;
     if unit.cryptosafe || cfg.strict_rt || unit.code.len == 0 || bad_m { (unit, z) } else {
         ds = peep_decode_with_pcs(unit.code);
-        pi = if ds.ok then peep_build_pin_info(ds, [], [], unit.reloc_offs) else PeepPinInfo(
-            ok: false,
-            is_lbl: [],
-            pinned: [],
-            fix_inst: [],
-            rel_inst: [],
-            rel_delta: [],
-            inline_tgt: [],
-        );
-        if !ds.ok || !pi.ok { (unit, z) } else {
-            hot_m = if cfg.hot_loops_only then mark_hot_loops(ds, pi) else fill_ints(ds.insts.len, 1);
-            em = emit_rewritten_body(unit, sym_kinds, ds, pi, hot_m);
-            if !em.ok || em.rew == 0 { (unit, em.st) } else {
-                (b_c, ro1, rk1, rs1, ra1) = append_cold_stubs(unit, em);
-                b_fin = loop j {
-                    initial .cur = b_c;
-                    while j < em.ib.len;
-                    (bo, bt, bn) = em.ib[j];
-                    cur' = patch_i32(cur, bo, gi(em.npc, bt, 0) - gi(em.npc, bn, 0));
-                }.cur;
-                mop_ok = decode_stream(b_fin) is [X64Inst]
-                    && verify_machine_code(b_fin, ro1, unit.host_features, false, 0, 0) is VerifyReport;
-                if !mop_ok { (unit, z) } else {
-                    (
-                        unit with {
-                            code = b_fin,
-                            reloc_offs = ro1,
-                            reloc_kinds = rk1,
-                            reloc_syms = rs1,
-                            reloc_addends = ra1,
-                        },
-                        em.st,
-                    )
+        if !ds.ok { (unit, z) } else {
+            pi = peep_build_pin_info(ds, [], [], unit.reloc_offs);
+            if !pi.ok { (unit, z) } else {
+                hot_m = if cfg.hot_loops_only then mark_hot_loops(ds, pi) else fill_ints(ds.insts.len, 1);
+                em = emit_rewritten_body(unit, sym_kinds, ds, pi, hot_m);
+                if !em.ok { (unit, z) } else if em.rew == 0 { (unit, em.st) } else {
+                    (b_c, ro1, rk1, rs1, ra1) = append_cold_stubs(unit, em);
+                    b_fin = loop j {
+                        initial .cur = b_c;
+                        while j < em.ib.len;
+                        (bo, bt, bn) = em.ib[j];
+                        cur' = patch_i32(cur, bo, gi(em.npc, bt, 0) - gi(em.npc, bn, 0));
+                    }.cur;
+                    mop_ok = decode_stream(b_fin) is [X64Inst]
+                        && verify_machine_code(b_fin, ro1, unit.host_features, false, 0, 0) is VerifyReport;
+                    if !mop_ok { (unit, z) } else {
+                        (
+                            unit with {
+                                code = b_fin,
+                                reloc_offs = ro1,
+                                reloc_kinds = rk1,
+                                reloc_syms = rs1,
+                                reloc_addends = ra1,
+                            },
+                            em.st,
+                        )
+                    }
                 }
             }
         }

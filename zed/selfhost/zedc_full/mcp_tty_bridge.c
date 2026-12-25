@@ -1,9 +1,8 @@
 /*
  * Standalone POSIX/Windows raw-mode TTY bridge for pure-Zed interactive MCP setup TUI.
  *
- * Kept intentionally separate from `zed/selfhost/stage1_driver/rt_shim.c` to avoid merge
- * conflicts with parallel runtime work; can be linked alongside `rt_shim.o` or folded into
- * `rt_shim.c` verbatim. Zero external dependencies beyond libc / Win32 kernel32.
+ * Compiled and linked alongside `zed/selfhost/stage1_driver/rt_shim.c` (`-O2 -Wall -Wextra -Werror`)
+ * by `scripts/build_pure_zed_release.sh`. Zero external dependencies beyond libc / Win32 kernel32.
  */
 
 #include <stdint.h>
@@ -11,6 +10,10 @@
 #if defined(_WIN32)
 #include <io.h>
 #include <windows.h>
+
+#ifndef ENABLE_VIRTUAL_TERMINAL_INPUT
+#define ENABLE_VIRTUAL_TERMINAL_INPUT 0x0200
+#endif
 
 static DWORD g_zed_saved_in_mode = 0;
 static int g_zed_raw_active = 0;
