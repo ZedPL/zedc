@@ -1,0 +1,500 @@
+//! Flagless RV64 checked-int arithmetic lowering and out-of-line cold slow-path stubs (`PortCaps = []`).
+//!
+//! Emits minimal flagless RV64IM fast paths jumping to out-of-line preserving cold stubs on signed 64-bit
+//! overflow, `INT64_MIN / -1`, division by zero, or active `S1BigInt` mode (`g_s1_bigint_active != 0`):
+//! - 2-insn `addi+blt/bge` const add/sub, 4-insn `slt+slt+bne` reg add/sub, 3-insn `neg+and+bltz` neg,
+//! - 4-insn `mul+mulh+srai 63+bne` mul, and 6-insn zero-div & `INT64_MIN/-1` div/mod guards.
+
+PortCaps = [];
+
+/// LP64D ABI register indices and ELF64 RISC-V (`EM_RISCV = 243`) relocation kinds.
+RV_BI_REG = { #zero -> 0, #ra -> 1, #sp -> 2, #a0 -> 10, #a1 -> 11, #a2 -> 12, #t6 -> 31 };
+
+RV_BI_RELOC = { #jal -> 17, #callPlt -> 19, #pcrelHi20 -> 23, #pcrelLo12I -> 24 };
+
+/// Logical runtime symbol IDs (`1005..=1012`) and ABI compare condition codes (`a2`).
+RV_BI_SYM = {
+    #active -> 1005,
+    #add -> 1006,
+    #sub -> 1007,
+    #mul -> 1008,
+    #neg -> 1009,
+    #div -> 1010,
+    #mod -> 1011,
+    #cmp -> 1012,
+};
+
+RV_BI_ABI_CC = { #eq -> 4, #ne -> 5, #lt -> 12, #ge -> 13, #le -> 14, #gt -> 15 };
+
+local RV_BI_SYM_NAME = {
+    1005 <-> "g_s1_bigint_active",
+    1006 <-> "s1_int_add_slow",
+    1007 <-> "s1_int_sub_slow",
+    1008 <-> "s1_int_mul_slow",
+    1009 <-> "s1_int_neg_slow",
+    1010 <-> "s1_int_div_slow",
+    1011 <-> "s1_int_mod_slow",
+    1012 <-> "s1_int_cmp_slow",
+};
+
+local RV_K = { #f7Sub -> 0x20, #srai63 -> 0x43F, #ebreak -> 0x00100073, #trap0 -> 101 };
+
+/// Checked integer operation kinds, signed comparison predicates, and fail-closed error atoms.
+RV_BI_OP = {
+    #addImm -> 1,
+    #subImm -> 2,
+    #add -> 3,
+    #sub -> 4,
+    #neg -> 5,
+    #mul -> 6,
+    #div -> 7,
+    #mod -> 8,
+    #cmp -> 9,
+    #divZero -> 10,
+};
+
+type RvBiCmp = #eq | #ne | #lt | #le | #gt | #ge;
+
+type RvBiErr = #badReg | #badImm | #badScratch | #badOffset | #cryptosafeForbidden;
+
+struct RvBiReloc { word_idx: int, kind: int, sym: int, addend: int }
+
+struct RvBiColdStub {
+    op: int,
+    br_word: int,
+    br_f3: int,
+    br_rs1: int,
+    br_rs2: int,
+    resume_word: int,
+    rd: int,
+    rs1: int,
+    rs2: int,
+    imm: int,
+    cmp_cc: int,
+    sym: int,
+    live_caller_mask: int,
+}
+
+struct RvBiState { words: [int], relocs: [RvBiReloc], stubs: [RvBiColdStub] }
+
+struct RvBiFastRes { state: RvBiState, fast_insns: int, br_word: int }
+
+type RvBiEmitRes = RvBiFastRes | RvBiErr;
+
+local gi(xs: [int], i: int, def: int) -> int = xs[i] else #outOfBounds -> def;
+
+local ok_r(r: int) -> bool = r >= 0 && r <= 31;
+
+local ok_d(r: int) -> bool = r >= 1 && r <= 31;
+
+local ub(w: int, sh: int, m: int) -> int = bitAnd(shr(w, sh), m);
+
+rv_bi_state_empty() -> RvBiState = RvBiState(words: [], relocs: [], stubs: []);
+
+rv_bi_sym_name(sym: int) -> Utf8String = RV_BI_SYM_NAME[sym] else #notFound -> @sentinel "";
+
+rv_bi_has_reloc(relocs: [RvBiReloc]) -> bool = loop i {
+    initial .found = false;
+    while i < relocs.len && !found;
+    r = relocs[i] else #outOfBounds -> RvBiReloc(word_idx: 0, kind: 0, sym: 0, addend: 0);
+    if r.sym >= RV_BI_SYM[#active] && r.sym <= RV_BI_SYM[#cmp] {
+        found' = true;
+    };
+}.found;
+
+rv_bi_words_to_bytes(words: [int]) -> [int] = loop i {
+    initial .bs: [int] = [];
+    while i < words.len;
+    w = gi(words, i, 0);
+    bs' = bs.push(bitAnd(w, 255)).push(ub(w, 8, 255)).push(ub(w, 16, 255)).push(ub(w, 24, 255));
+}.bs;
+
+local enc_r(f3: int, f7: int, rd: int, rs1: int, rs2: int) -> int = bitOr(
+    bitOr(bitOr(0x33, shl(rd, 7)), shl(f3, 12)),
+    bitOr(bitOr(shl(rs1, 15), shl(rs2, 20)), shl(f7, 25)),
+);
+
+local enc_i(opc: int, f3: int, rd: int, rs1: int, imm12: int) -> int = bitOr(
+    bitOr(bitOr(opc, shl(rd, 7)), shl(f3, 12)),
+    bitOr(shl(rs1, 15), shl(bitAnd(imm12, 4095), 20)),
+);
+
+local enc_s(f3: int, rs1: int, rs2: int, imm12: int) -> int {
+    u = bitAnd(imm12, 4095);
+    bitOr(
+        bitOr(bitOr(0x23, shl(bitAnd(u, 31), 7)), shl(f3, 12)),
+        bitOr(bitOr(shl(rs1, 15), shl(rs2, 20)), shl(ub(u, 5, 127), 25)),
+    )
+}
+
+local enc_b(f3: int, rs1: int, rs2: int, imm13: int) -> int {
+    u = bitAnd(imm13, 8191);
+    lo = bitOr(shl(ub(u, 1, 15), 1), ub(u, 11, 1));
+    hi = bitOr(shl(ub(u, 12, 1), 6), ub(u, 5, 63));
+    bitOr(bitOr(bitOr(0x63, shl(lo, 7)), shl(f3, 12)), bitOr(bitOr(shl(rs1, 15), shl(rs2, 20)), shl(hi, 25)))
+}
+
+local enc_j(rd: int, imm21: int) -> int {
+    u = bitAnd(imm21, 2097151);
+    p = bitOr(
+        bitOr(shl(ub(u, 20, 1), 19), shl(ub(u, 1, 1023), 9)),
+        bitOr(shl(ub(u, 11, 1), 8), ub(u, 12, 255)),
+    );
+    bitOr(bitOr(0x6F, shl(rd, 7)), shl(p, 12))
+}
+
+local enc_addi(rd: int, rs1: int, imm12: int) -> int = enc_i(0x13, 0, rd, rs1, imm12);
+
+local mk_stub(
+    op: int,
+    br: (int, int, int, int),
+    rw: int,
+    rg: (int, int, int),
+    ax: (int, int, int, int),
+) -> RvBiColdStub {
+    (bw, bf3, br1, br2) = br;
+    (rd, rs1, rs2) = rg;
+    (imm, cc, sym, lm) = ax;
+    RvBiColdStub(
+        op:,
+        br_word: bw,
+        br_f3: bf3,
+        br_rs1: br1,
+        br_rs2: br2,
+        resume_word: rw,
+        rd:,
+        rs1:,
+        rs2:,
+        imm:,
+        cmp_cc: cc,
+        sym:,
+        live_caller_mask: lm,
+    )
+}
+
+local push_stub(st: RvBiState, ws: [int], sb: RvBiColdStub) -> RvBiState = RvBiState(
+    words: ws,
+    relocs: st.relocs,
+    stubs: st.stubs.push(sb),
+);
+
+local set_word(ws: [int], idx: int, val: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < ws.len;
+    out*.push(if i == idx then val else gi(ws, i, 0));
+}.out;
+
+/// Emits a 2-instruction `auipc + ld` preheader load of `g_s1_bigint_active` into [dst_reg].
+emit_rv64_load_bigint_active(st: RvBiState, dst_reg: int) -> RvBiState | RvBiErr = if !ok_d(dst_reg) {
+    #badReg
+} else {
+    hi = st.words.len;
+    w1 = st.words.push(bitOr(0x17, shl(dst_reg, 7))).push(enc_i(0x03, 3, dst_reg, dst_reg, 0));
+    r0 = RvBiReloc(word_idx: hi, kind: RV_BI_RELOC[#pcrelHi20], sym: RV_BI_SYM[#active], addend: 0);
+    r1 = RvBiReloc(word_idx: hi + 1, kind: RV_BI_RELOC[#pcrelLo12I], sym: RV_BI_SYM[#active], addend: hi * 4);
+    RvBiState(words: w1, relocs: st.relocs.push(r0).push(r1), stubs: st.stubs)
+};
+
+local emit_imm(st: RvBiState, op: int, rg: (int, int, int), im: (int, int), ax: (int, int)) -> RvBiEmitRes {
+    (rd, rs1, tmp0) = rg;
+    (sym, lm) = ax;
+    (add_imm, stub_imm) = im;
+    if !ok_d(rd) || !ok_r(rs1) || !ok_d(tmp0) { #badReg } else if add_imm < -2048 || add_imm > 2047 {
+        #badImm
+    } else if rd == rs1 && tmp0 == rs1 { #badScratch } else if add_imm == 0 {
+        w0 = if rd == rs1 then st.words else st.words.push(enc_addi(rd, rs1, 0));
+        RvBiFastRes(
+            state: RvBiState(words: w0, relocs: st.relocs, stubs: st.stubs),
+            fast_insns: w0.len - st.words.len,
+            br_word: -1,
+        )
+    } else {
+        alias = rd == rs1;
+        dst = if alias then tmp0 else rd;
+        bf3 = if add_imm > 0 then 4 else 5;
+        w0 = st.words.push(enc_addi(dst, rs1, add_imm));
+        bi = w0.len;
+        w2 = if alias then w0.push(enc_b(bf3, dst, rs1, 0)).push(enc_addi(rd, tmp0, 0)) else w0.push(
+            enc_b(bf3, dst, rs1, 0),
+        );
+        sb = mk_stub(op, (bi, bf3, dst, rs1), w2.len, (rd, rs1, 0), (stub_imm, 0, sym, lm));
+        RvBiFastRes(state: push_stub(st, w2, sb), fast_insns: w2.len - st.words.len, br_word: bi)
+    }
+}
+
+/// Emits 2-insn checked const add (`addi; blt/bge`, or 3 insns via [tmp0] if `rd == rs1`).
+emit_rv64_checked_add_imm(
+    st: RvBiState,
+    rd: int,
+    rs1: int,
+    imm: int,
+    tmp0: int,
+    lm: int,
+) -> RvBiEmitRes = emit_imm(st, RV_BI_OP[#addImm], (rd, rs1, tmp0), (imm, imm), (RV_BI_SYM[#add], lm));
+
+/// Emits 2-insn checked const sub (`addi -imm; bge/blt`, `imm in -2047..=2048`).
+emit_rv64_checked_sub_imm(
+    st: RvBiState,
+    rd: int,
+    rs1: int,
+    imm: int,
+    tmp0: int,
+    lm: int,
+) -> RvBiEmitRes = if imm < -2047 || imm > 2048 { #badImm } else {
+    emit_imm(st, RV_BI_OP[#subImm], (rd, rs1, tmp0), (-imm, imm), (RV_BI_SYM[#sub], lm))
+};
+
+local ok_3s(rg: (int, int, int), sc: (int, int, int), alias: bool) -> bool {
+    (rd, rs1, rs2) = rg;
+    (t0, t1, t2) = sc;
+    b = t0 != t1 && t0 != rs1 && t0 != rs2 && t1 != rs1 && t1 != rs2 && t0 != rd && t1 != rd;
+    if !alias then b else b && t2 != t0 && t2 != t1 && t2 != rs1 && t2 != rs2
+}
+
+/// Emits 4-insn checked reg add/sub (`add/sub; slt; slt; bne`).
+emit_rv64_checked_add_sub(
+    st: RvBiState,
+    is_sub: bool,
+    rd: int,
+    rs1: int,
+    rs2: int,
+    sc: (int, int, int),
+    lm: int,
+) -> RvBiEmitRes {
+    (t0, t1, t2) = sc;
+    alias = rd == rs1 || rd == rs2;
+    if !ok_d(rd) || !ok_r(rs1) || !ok_r(rs2) || !ok_d(t0) || !ok_d(t1) || !ok_d(t2) {
+        #badReg
+    } else if !ok_3s((rd, rs1, rs2), (t0, t1, t2), alias) { #badScratch } else {
+        dst = if alias then t2 else rd;
+        f7 = if is_sub then RV_K[#f7Sub] else 0;
+        w2 = st.words
+            .push(enc_r(0, f7, dst, rs1, rs2))
+            .push(enc_r(2, 0, t0, rs2, 0))
+            .push(enc_r(2, 0, t1, if is_sub then rs1 else dst, if is_sub then dst else rs1));
+        bi = w2.len;
+        w4 = if alias then w2.push(enc_b(1, t0, t1, 0)).push(enc_addi(rd, t2, 0)) else w2.push(
+            enc_b(1, t0, t1, 0),
+        );
+        op = if is_sub then RV_BI_OP[#sub] else RV_BI_OP[#add];
+        sym = if is_sub then RV_BI_SYM[#sub] else RV_BI_SYM[#add];
+        sb = mk_stub(op, (bi, 1, t0, t1), w4.len, (rd, rs1, rs2), (0, 0, sym, lm));
+        RvBiFastRes(state: push_stub(st, w4, sb), fast_insns: w4.len - st.words.len, br_word: bi)
+    }
+}
+
+/// Emits 3-insn flagless checked negation: `neg rd, rs1; and t0, rd, rs1; bltz t0, .cold_neg`.
+emit_rv64_checked_neg(st: RvBiState, rd: int, rs1: int, t0: int, t1: int, lm: int) -> RvBiEmitRes {
+    alias = rd == rs1;
+    if !ok_d(rd) || !ok_r(rs1) || !ok_d(t0) || !ok_d(t1) { #badReg } else if t0 == rs1
+        || t0 == rd
+        || alias && (t1 == t0 || t1 == rs1) { #badScratch } else {
+        dst = if alias then t1 else rd;
+        w1 = st.words.push(enc_r(0, RV_K[#f7Sub], dst, 0, rs1)).push(enc_r(7, 0, t0, dst, rs1));
+        bi = w1.len;
+        w3 = if alias then w1.push(enc_b(4, t0, 0, 0)).push(enc_addi(rd, t1, 0)) else w1.push(
+            enc_b(4, t0, 0, 0),
+        );
+        sb = mk_stub(RV_BI_OP[#neg], (bi, 4, t0, 0), w3.len, (rd, rs1, 0), (0, 0, RV_BI_SYM[#neg], lm));
+        RvBiFastRes(state: push_stub(st, w3, sb), fast_insns: w3.len - st.words.len, br_word: bi)
+    }
+}
+
+/// Emits 4-insn checked mul (`mul; mulh; srai 63; bne`).
+emit_rv64_checked_mul(
+    st: RvBiState,
+    rd: int,
+    rs1: int,
+    rs2: int,
+    sc: (int, int, int),
+    lm: int,
+) -> RvBiEmitRes {
+    (t0, t1, t2) = sc;
+    alias = rd == rs1 || rd == rs2;
+    if !ok_d(rd) || !ok_r(rs1) || !ok_r(rs2) || !ok_d(t0) || !ok_d(t1) || !ok_d(t2) {
+        #badReg
+    } else if !ok_3s((rd, rs1, rs2), (t0, t1, t2), alias) { #badScratch } else {
+        dst = if alias then t2 else rd;
+        w2 = st.words
+            .push(enc_r(0, 1, dst, rs1, rs2))
+            .push(enc_r(1, 1, t0, rs1, rs2))
+            .push(enc_i(0x13, 5, t1, dst, RV_K[#srai63]));
+        bi = w2.len;
+        w4 = if alias then w2.push(enc_b(1, t0, t1, 0)).push(enc_addi(rd, t2, 0)) else w2.push(
+            enc_b(1, t0, t1, 0),
+        );
+        sb = mk_stub(RV_BI_OP[#mul], (bi, 1, t0, t1), w4.len, (rd, rs1, rs2), (0, 0, RV_BI_SYM[#mul], lm));
+        RvBiFastRes(state: push_stub(st, w4, sb), fast_insns: w4.len - st.words.len, br_word: bi)
+    }
+}
+
+/// Emits 6-insn zero-div & `INT64_MIN/-1` guard + `div`/`rem` (7 insns).
+emit_rv64_checked_div_mod(
+    st: RvBiState,
+    is_mod: bool,
+    rd: int,
+    rs1: int,
+    rs2: int,
+    sc: (int, int),
+    lm: int,
+) -> RvBiEmitRes {
+    (t0, t1) = sc;
+    if !ok_d(rd) || !ok_r(rs1) || !ok_r(rs2) || !ok_d(t0) || !ok_d(t1) { #badReg } else if t0 == t1
+        || t0 == rs1
+        || t0 == rs2
+        || t1 == rs1
+        || t1 == rs2 { #badScratch } else {
+        zi = st.words.len;
+        w4 = st.words
+            .push(enc_b(0, rs2, 0, 0))
+            .push(enc_addi(t0, rs2, 1))
+            .push(enc_b(1, t0, 0, 16))
+            .push(enc_r(0, RV_K[#f7Sub], t1, 0, rs1))
+            .push(enc_r(7, 0, t1, t1, rs1));
+        oi = w4.len;
+        w6 = w4.push(enc_b(4, t1, 0, 0)).push(enc_r(if is_mod then 6 else 4, 1, rd, rs1, rs2));
+        zs = mk_stub(RV_BI_OP[#divZero], (zi, 0, rs2, 0), w6.len, (rd, rs1, rs2), (0, 0, 0, 0));
+        op = if is_mod then RV_BI_OP[#mod] else RV_BI_OP[#div];
+        sym = if is_mod then RV_BI_SYM[#mod] else RV_BI_SYM[#div];
+        os = mk_stub(op, (oi, 4, t1, 0), w6.len, (rd, rs1, rs2), (0, 0, sym, lm));
+        RvBiFastRes(
+            state: RvBiState(words: w6, relocs: st.relocs, stubs: st.stubs.push(zs).push(os)),
+            fast_insns: w6.len - st.words.len,
+            br_word: oi,
+        )
+    }
+}
+
+/// Emits 2-insn flagless unsigned add-with-carry (`add rd, rs1, rs2; sltu carry, rd, rs1`).
+emit_rv64_uadd_carry(st: RvBiState, rd: int, carry: int, rs1: int, rs2: int) -> RvBiEmitRes {
+    if !ok_d(rd) || !ok_d(carry) || !ok_r(rs1) || !ok_r(rs2) { #badReg } else if rd == rs1 || carry == rd {
+        #badScratch
+    } else {
+        w1 = st.words.push(enc_r(0, 0, rd, rs1, rs2)).push(enc_r(3, 0, carry, rd, rs1));
+        RvBiFastRes(
+            state: RvBiState(words: w1, relocs: st.relocs, stubs: st.stubs),
+            fast_insns: 2,
+            br_word: -1,
+        )
+    }
+}
+
+/// Emits checked signed comparison with optional hoisted `g_s1_bigint_active` branch.
+emit_rv64_checked_cmp(
+    st: RvBiState,
+    cc: RvBiCmp,
+    rd: int,
+    rs1: int,
+    rs2: int,
+    t0: int,
+    hreg: int,
+    lm: int,
+) -> RvBiEmitRes {
+    if !ok_d(rd) || !ok_r(rs1) || !ok_r(rs2) || !ok_d(t0) || hreg >= 0 && !ok_r(hreg) { #badReg } else if t0
+        == rs1
+        || t0 == rs2 { #badScratch } else {
+        bi = if hreg >= 0 then st.words.len else -1;
+        w0 = if hreg >= 0 then st.words.push(enc_b(1, hreg, 0, 0)) else st.words;
+        w1 = match cc {
+            #eq -> w0.push(enc_r(4, 0, t0, rs1, rs2)).push(enc_i(0x13, 3, rd, t0, 1)),
+            #ne -> w0.push(enc_r(4, 0, t0, rs1, rs2)).push(enc_r(3, 0, rd, 0, t0)),
+            #lt -> w0.push(enc_r(2, 0, rd, rs1, rs2)),
+            #gt -> w0.push(enc_r(2, 0, rd, rs2, rs1)),
+            #le -> w0.push(enc_r(2, 0, t0, rs2, rs1)).push(enc_i(0x13, 4, rd, t0, 1)),
+            #ge -> w0.push(enc_r(2, 0, t0, rs1, rs2)).push(enc_i(0x13, 4, rd, t0, 1)),
+        };
+        st1 = if bi >= 0 {
+            sb = mk_stub(
+                RV_BI_OP[#cmp],
+                (bi, 1, hreg, 0),
+                w1.len,
+                (rd, rs1, rs2),
+                (0, RV_BI_ABI_CC[cc], RV_BI_SYM[#cmp], lm),
+            );
+            push_stub(st, w1, sb)
+        } else { RvBiState(words: w1, relocs: st.relocs, stubs: st.stubs) };
+        RvBiFastRes(state: st1, fast_insns: w1.len - st.words.len, br_word: bi)
+    }
+}
+
+local collect_save_regs(mask: int, rd: int) -> [int] {
+    eff = bitOr(mask, shl(1, RV_BI_REG[#ra]));
+    loop r {
+        initial .regs: [int] = [];
+        while r < 32;
+        if r != 0 && r != RV_BI_REG[#sp] && r != rd && bitAnd(shr(eff, r), 1) != 0 {
+            regs*.push(r);
+        };
+    }.regs
+}
+
+local emit_save_restore(ws: [int], regs: [int], is_save: bool) -> [int] = if regs.len == 0 { ws } else {
+    frame = (regs.len * 8 + 15) div 16 * 16;
+    w0 = if is_save then ws.push(enc_addi(2, 2, -frame)) else ws;
+    w1 = loop i {
+        initial .w = w0;
+        while i < regs.len;
+        r = gi(regs, i, 0);
+        w*.push(if is_save then enc_s(3, 2, r, i * 8) else enc_i(0x03, 3, r, 2, i * 8));
+    }.w;
+    if is_save then w1 else w1.push(enc_addi(2, 2, frame))
+};
+
+local emit_marshal_args(ws: [int], s: RvBiColdStub) -> [int] {
+    (a0, a1, a2, t6) = (10, 11, 12, 31);
+    if s.op == RV_BI_OP[#neg] { if s.rs1 == a0 then ws else ws.push(enc_addi(a0, s.rs1, 0)) } else if s.op
+        == RV_BI_OP[#addImm]
+        || s.op == RV_BI_OP[#subImm] {
+        w0 = if s.rs1 == a0 then ws else ws.push(enc_addi(a0, s.rs1, 0));
+        if s.imm == 2048 { w0.push(enc_addi(a1, 0, 2047)).push(enc_addi(a1, a1, 1)) } else {
+            w0.push(enc_addi(a1, 0, s.imm))
+        }
+    } else {
+        w0 = if s.rs2 == a0 && s.rs1 == a1 {
+            ws.push(enc_addi(t6, a0, 0)).push(enc_addi(a0, a1, 0)).push(enc_addi(a1, t6, 0))
+        } else if s.rs2 == a0 {
+            w_a = ws.push(enc_addi(a1, a0, 0));
+            if s.rs1 == a0 then w_a else w_a.push(enc_addi(a0, s.rs1, 0))
+        } else {
+            w_a = if s.rs1 == a0 then ws else ws.push(enc_addi(a0, s.rs1, 0));
+            if s.rs2 == a1 then w_a else w_a.push(enc_addi(a1, s.rs2, 0))
+        };
+        if s.op == RV_BI_OP[#cmp] then w0.push(enc_addi(a2, 0, s.cmp_cc)) else w0
+    }
+}
+
+/// Appends all queued out-of-line cold stubs after [st.words] and patches every hot-path branch offset.
+emit_rv64_bigint_cold_stubs(st: RvBiState) -> RvBiState | RvBiErr {
+    def_stub = mk_stub(RV_BI_OP[#divZero], (0, 0, 0, 0), 0, (0, 0, 0), (0, 0, 0, 0));
+    res = loop i {
+        initial .ws = st.words;
+        initial .rels = st.relocs;
+        initial .err = 0;
+        while i < st.stubs.len && err == 0;
+        s = st.stubs[i] else #outOfBounds -> def_stub;
+        br_disp = (ws.len - s.br_word) * 4;
+        if br_disp < -4096 || br_disp > 4094 || br_disp mod 2 != 0 {
+            err' = 1;
+        } else {
+            ws0 = set_word(ws, s.br_word, enc_b(s.br_f3, s.br_rs1, s.br_rs2, br_disp));
+            if s.op == RV_BI_OP[#divZero] {
+                ws' = ws0.push(enc_addi(10, 0, RV_K[#trap0])).push(RV_K[#ebreak]);
+            } else {
+                saves = collect_save_regs(s.live_caller_mask, s.rd);
+                ws1 = emit_marshal_args(emit_save_restore(ws0, saves, true), s);
+                ci = ws1.len;
+                ws2 = ws1.push(bitOr(0x17, shl(1, 7))).push(enc_i(0x67, 0, 1, 1, 0));
+                rels*.push(RvBiReloc(word_idx: ci, kind: RV_BI_RELOC[#callPlt], sym: s.sym, addend: 0));
+                ws3 = if s.rd == 10 then ws2 else ws2.push(enc_addi(s.rd, 10, 0));
+                ws4 = emit_save_restore(ws3, saves, false);
+                ret_disp = (s.resume_word - ws4.len) * 4;
+                if ret_disp < -1048576 || ret_disp > 1048574 || ret_disp mod 2 != 0 {
+                    err' = 1;
+                } else {
+                    ws' = ws4.push(enc_j(0, ret_disp));
+                };
+            };
+        };
+    };
+    if res.err != 0 { #badOffset } else { RvBiState(words: res.ws, relocs: res.rels, stubs: []) }
+}

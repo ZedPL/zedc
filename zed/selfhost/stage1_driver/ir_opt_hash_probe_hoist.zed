@@ -1,0 +1,499 @@
+//! Power-of-2 linear-probe hash-table loop specialization pass (`PortCaps = []`).
+//!
+//! Specializes linear-probe loops via topological preheader loop versioning: checks non-null/flat/bounds once
+//! per unique array, hoists `data_ptr`, drops inner checks & safe `IR_INT_CHECKED`, skips `@cryptosafe`.
+
+PortCaps = [];
+
+import bytes_util.{append_ints, fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{ir_build_dom_tree};
+import ir_validate.{ir_build_block_map, ir_validate};
+import lower_bigint.{IR_INT_CHECKED};
+import stage1_driver.ir_opt_hash_probe_hoist_helpers.{
+    HP_K,
+    HpAcc,
+    HpGEnt,
+    HpNatLoop,
+    HpProbeIv,
+    hp_affine_slot,
+    hp_build_guards,
+    hp_collect_accesses,
+    hp_detect_probe_iv,
+    hp_fast_reach,
+    hp_find_exit_and_live_out,
+    hp_find_loops,
+};
+import stage1_driver.ir_opt_licm_arr_dom.{empty_ir};
+import stage1_driver.lower_frames.{ExtPool};
+
+local struct VerPlan {
+    lp: HpNatLoop,
+    iv: HpProbeIv,
+    es: [HpGEnt],
+    bi: [int],
+    obm: [int],
+    fblks: [int],
+    fbmap: [int],
+    bypass: [int],
+    di_m: [int],
+    lo: [int],
+}
+
+local pi(f: IrFunc, o: int, ty: int, x0: int, x1: int, x2: int, w: int, sc: int) -> IrFunc {
+    f1 = f with { ops = f.ops.push(o), types = f.types.push(ty), a0 = f.a0.push(x0), a1 = f.a1.push(x1) };
+    f1 with { a2 = f1.a2.push(x2), imm = f1.imm.push(w), secret = f1.secret.push(sc) }
+}
+
+local p6(f: IrFunc, o: int, x0: int, x1: int, x2: int, w: int) -> IrFunc {
+    pi(f, o, TY[#i64], x0, x1, x2, w, 0)
+}
+
+local cb(f: IrFunc, ns: int) -> IrFunc {
+    n = f.num_blocks + 1;
+    f with {
+        num_blocks = n,
+        block_start = f.block_start.push(ns),
+        block_len = f.block_len.push(f.ops.len - ns),
+    }
+}
+
+local pjmp(f: IrFunc, tgt: int, ds: [int], ss: [int]) -> IrFunc {
+    ps = if ds.len > 0 then f.phi_dsts.len else 0;
+    c = f with { phi_dsts = append_ints(f.phi_dsts, ds), phi_srcs = append_ints(f.phi_srcs, ss) };
+    p6(c, IR[#jmp], tgt, ps, ds.len, 0)
+}
+
+local cnt_ex(f: IrFunc, mask: [int], bypass: [int], ex: int) -> int = loop b {
+    initial .c = 0;
+    while b < f.num_blocks;
+    ti = gi(f.block_start, b, 0) + gi(f.block_len, b, 0) - 1;
+    if gi(mask, b, 0) != 0
+        && gi(bypass, b, -1) < 0
+        && gi(f.block_len, b, 0) > 0
+        && gi(f.ops, ti, -1) == IR[#br_if] {
+        c' = c + (if gi(f.a1, ti, -1) == ex then 1 else 0) + (if gi(f.a2, ti, -1) == ex then 1 else 0);
+    };
+}.c;
+
+local needs_dyn(iv: HpProbeIv, es: [HpGEnt]) -> bool = !iv.has_mask_const
+    && loop u {
+        initial .nd = false;
+        while u < es.len && !nd;
+        nd' = es[u].st > 1 || es[u].of > 0;
+    }.nd;
+
+local emit_bnd(c: IrFunc, iv: HpProbeIv, mv: int, lv: int, st: int, of: int, sb: int) -> IrFunc {
+    ns = c.ops.len;
+    (c1, mx) = if iv.has_mask_const {
+        (p6(c, IR[#const_i64], 0, 0, 0, iv.mask_const * st + of), c.ops.len)
+    } else if st == 1 && of == 0 { (c, mv) } else {
+        (f1, m1) = if st == 1 { (c, mv) } else {
+            cs = c.ops.len;
+            (p6(p6(c, IR[#const_i64], 0, 0, 0, st), IR[#mul], mv, cs, 0, 0), cs + 1)
+        };
+        if of == 0 { (f1, m1) } else {
+            co = f1.ops.len;
+            (p6(p6(f1, IR[#const_i64], 0, 0, 0, of), IR[#add], m1, co, 0, 0), co + 1)
+        }
+    };
+    cm = c1.ops.len;
+    g1 = p6(c1, IR[#cmp], mx, lv, CC[#b], 0);
+    cb(p6(g1, IR[#br_if], cm, c.num_blocks + 1, sb, 0), ns)
+}
+
+local emit_guards(c0: IrFunc, pl: VerPlan, vm: [int]) -> (IrFunc, [int], int) {
+    (iv, es, sb) = (pl.iv, pl.es, gi(pl.bi, 1, 0));
+    mv = gi(vm, iv.mask, iv.mask);
+    c1 = if !needs_dyn(iv, es) { c0 } else {
+        ns = c0.ops.len;
+        g0 = p6(c0, IR[#const_i64], 0, 0, 0, HP_K[#max_dyn_mask]);
+        g1 = p6(g0, IR[#cmp], mv, ns, CC[#b], 0);
+        cb(p6(g1, IR[#br_if], ns + 1, c0.num_blocks + 1, sb, 0), ns)
+    };
+    c2 = loop u {
+        initial .c = c1;
+        while u < es.len;
+        e = es[u];
+        v0 = gi(vm, e.k0, 0);
+        z0 = c.ops.len;
+        g0 = p6(c, IR[#const_i64], 0, 0, 0, 0);
+        g1 = p6(g0, IR[#cmp], v0, z0, CC[#ne], 0);
+        ca1 = cb(p6(g1, IR[#br_if], z0 + 1, c.num_blocks + 1, sb, 0), z0);
+        if e.kind == 0 {
+            ns1 = ca1.ops.len;
+            h0 = p6(ca1, IR[#load_i64], v0, 0, 0, HP_K[#off_hdr]);
+            h1 = p6(h0, IR[#load_i64], v0, 0, 0, HP_K[#off_len]);
+            h2 = p6(h1, IR[#const_i64], 0, 0, 0, HP_K[#flat_flag]);
+            h3 = p6(h2, IR[#and], ns1, ns1 + 2, 0, 0);
+            h4 = p6(h3, IR[#cmp], ns1 + 3, z0, CC[#ne], 0);
+            ca2 = cb(p6(h4, IR[#br_if], ns1 + 4, ca1.num_blocks + 1, sb, 0), ns1);
+            c' = emit_bnd(ca2, iv, mv, ns1 + 1, e.st, e.of, sb);
+        } else {
+            c' = emit_bnd(ca1, iv, mv, gi(vm, e.k1, 0), e.st, e.of, sb);
+        };
+    }.c;
+    fe_s = c2.ops.len;
+    ld = loop u {
+        initial .cc = c2;
+        initial .ds: [int] = [];
+        while u < es.len;
+        e = es[u];
+        if e.kind == 0 {
+            (cc', ds') = (p6(cc, IR[#load_i64], gi(vm, e.k0, 0), 0, 0, HP_K[#off_data]), ds.push(cc.ops.len));
+        } else {
+            ds' = ds.push(-1);
+        };
+    };
+    (ld.cc, ld.ds, fe_s)
+}
+
+local tgt_b(pl: VerPlan, t: int, fast: bool) -> int = if fast && gi(pl.lp.in_lp, t, 0) != 0 then gi(
+    pl.bi,
+    0,
+    0,
+)
+    + gi(pl.fbmap, t, 0) else gi(pl.obm, t, 0);
+
+local copy_i(f: IrFunc, cur: IrFunc, pl: VerPlan, ix: (int, bool, bool, int)) -> (IrFunc, int) {
+    (i, fast, in_l, ti) = ix;
+    (o, x0, x1, x2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+    (ty, sc, ex, mb) = (gi(f.types, i, 0), gi(f.secret, i, 0), gi(pl.bi, 5, 0), gi(pl.bi, 2, 0));
+    (as_s, _) = if fast && gi(f.imm, i, -1) == IR_INT_CHECKED && gi(f.secret, i, 0) == 0 then hp_affine_slot(
+        f,
+        pl.iv.slot,
+        i,
+    ) else (0, 0);
+    nw = if as_s > 0 then 0 else gi(f.imm, i, -1);
+    tb = if fast then gi(pl.bi, 1, 0) - gi(pl.bi, 3, 0) else mb - gi(pl.bi, 4, 0);
+    if in_l && pl.lo.len > 0 && o == IR[#jmp] && x0 == ex {
+        (pjmp(cur, mb, for k in 0..<pl.lo.len { -2000 - k }, pl.lo), ti)
+    } else if o == IR[#jmp] {
+        cn = cur with {
+            phi_dsts = append_ints(cur.phi_dsts, f.phi_dsts.slice(x1, x1 + x2)),
+            phi_srcs = append_ints(cur.phi_srcs, f.phi_srcs.slice(x1, x1 + x2)),
+        };
+        (pi(cn, o, ty, tgt_b(pl, x0, fast), if x2 > 0 then cur.phi_dsts.len else 0, x2, nw, sc), ti)
+    } else if o == IR[#br_if] {
+        (t1, tr1) = if in_l && pl.lo.len > 0 && x1 == ex { (tb + ti, ti + 1) } else {
+            (tgt_b(pl, x1, fast), ti)
+        };
+        (t2, tr2) = if in_l && pl.lo.len > 0 && x2 == ex { (tb + tr1, tr1 + 1) } else {
+            (tgt_b(pl, x2, fast), tr1)
+        };
+        (pi(cur, o, ty, x0, t1, t2, nw, sc), tr2)
+    } else if ir_uses_call_args(o) {
+        cn = cur with { call_args = append_ints(cur.call_args, f.call_args.slice(x1, x1 + x2)) };
+        (pi(cn, o, ty, x0, if x2 > 0 then cur.call_args.len else 0, x2, nw, sc), ti)
+    } else { (pi(cur, o, ty, x0, x1, x2, nw, sc), ti) }
+}
+
+local emit_blk(f: IrFunc, c0: IrFunc, pl: VerPlan, bf: (int, bool, int), d2d: [int], vm: [int]) -> (
+    IrFunc,
+    [int],
+    int,
+) {
+    (b, fast, ti) = bf;
+    (bs0, ln, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), c0.ops.len);
+    (bp, in_l) = (if fast then gi(pl.bypass, b, -1) else -1, fast || gi(pl.lp.in_lp, b, 0) != 0);
+    bk = loop k {
+        initial .cur = c0;
+        initial .v0 = vm;
+        initial .t = ti;
+        while k < ln;
+        i = bs0 + k;
+        dv = if fast then gi(d2d, i, -1) else -1;
+        if dv >= 0 {
+            v0' = si(v0, i, dv);
+        } else if !fast && b == pl.lp.pre && k == ln - 1 {
+            (cur', v0') = (pjmp(cur, pl.lp.pre + 1, [], []), si(v0, i, cur.ops.len));
+        } else if fast && k == ln - 1 && bp >= 0 {
+            (cur', v0') = (pjmp(cur, gi(pl.bi, 0, 0) + gi(pl.fbmap, bp, 0), [], []), si(v0, i, cur.ops.len));
+        } else {
+            ni = cur.ops.len;
+            (c1, t1) = copy_i(f, cur, pl, (i, fast, in_l, t));
+            (cur', v0', t') = (c1, si(v0, i, ni), t1);
+        };
+    };
+    (cb(bk.cur, ns), bk.v0, bk.t)
+}
+
+local map_v(vm: [int], mp: [int], v: int) -> int = if v <= -2000 { gi(mp, -2000 - v, 0) } else {
+    nv = gi(vm, v, -1);
+    if nv >= 0 then nv else v
+};
+
+local remap_rng(c: IrFunc, lo: int, hi: int, vm: [int], mp: [int]) -> IrFunc = loop k {
+    initial .cur = c;
+    while k < hi - lo;
+    i = lo + k;
+    (o, x0, x1, x2) = (gi(cur.ops, i, -1), gi(cur.a0, i, -1), gi(cur.a1, i, -1), gi(cur.a2, i, -1));
+    c1 = cur with {
+        a0 = if ir_uses_a0(o) then si(cur.a0, i, map_v(vm, mp, x0)) else cur.a0,
+        a1 = if ir_uses_a1(o) then si(cur.a1, i, map_v(vm, mp, x1)) else cur.a1,
+        a2 = if ir_uses_a2(o) then si(cur.a2, i, map_v(vm, mp, x2)) else cur.a2,
+    };
+    cur' = if o == IR[#jmp] && x2 > 0 {
+        pq = loop j {
+            initial .d = c1.phi_dsts;
+            initial .s = c1.phi_srcs;
+            while j < x2;
+            p = x1 + j;
+            (d', s') = (si(d, p, map_v(vm, mp, gi(d, p, 0))), si(s, p, map_v(vm, mp, gi(s, p, 0))));
+        };
+        c1 with { phi_dsts = pq.d, phi_srcs = pq.s }
+    } else if ir_uses_call_args(o) && x2 > 0 {
+        ca = loop j {
+            initial .a = c1.call_args;
+            while j < x2;
+            a' = si(a, x1 + j, map_v(vm, mp, gi(a, x1 + j, 0)));
+        }.a;
+        c1 with { call_args = ca }
+    } else { c1 };
+}.cur;
+
+local make_plan(f: IrFunc, db: [int], lp: HpNatLoop, iv: HpProbeIv, accs: [HpAcc], ex: int, lo: [int]) -> (
+    bool,
+    VerPlan,
+) {
+    nb = f.num_blocks;
+    (es, ai) = hp_build_guards(accs);
+    bypass = loop k {
+        initial .m = fill_ints(nb, -1);
+        while k < accs.len;
+        m' = si(m, accs[k].b, accs[k].hb);
+    }.m;
+    (reach, fblks, fbmap) = hp_fast_reach(f, lp, bypass);
+    di_m = loop k {
+        initial .m = fill_ints(f.ops.len, -1);
+        while k < accs.len;
+        m' = if accs[k].k == 0 && accs[k].v1 >= 0 then si(m, accs[k].v1, gi(ai, k, -1)) else m;
+    }.m;
+    ord_ok = lp.pre < lp.hdr
+        && (lo.len == 0 || lp.hdr < ex)
+        && gi(reach, lp.hdr, 0) != 0
+        && loop b {
+            initial .ok = true;
+            while b < nb && ok;
+            ok' = gi(lp.in_lp, b, 0) == 0 || b > lp.pre;
+        }.ok
+        && loop k {
+            initial .ok = true;
+            while k < lo.len && ok;
+            v = gi(lo, k, -1);
+            ok' = v >= 0 && gi(db, v, -1) < ex && gi(reach, gi(db, v, -1), 0) != 0 && gi(di_m, v, -1) < 0;
+        }.ok;
+    n_ft = if lo.len > 0 then cnt_ex(f, reach, bypass, ex) else 0;
+    n_st = if lo.len > 0 then cnt_ex(f, lp.in_lp, fill_ints(nb, -1), ex) else 0;
+    n_g = loop u {
+        initial .s = if needs_dyn(iv, es) then 1 else 0;
+        while u < es.len;
+        s' = s + (if es[u].kind == 0 then 3 else 2);
+    }.s;
+    (fast_b, ins_pre) = (lp.pre + 2 + n_g, n_g + 2 + fblks.len + n_ft);
+    (slow_b, merge_b, ins_ex) = (
+        fast_b + fblks.len + n_ft,
+        ex + ins_pre + n_st,
+        if lo.len > 0 then n_st + 1 else 0,
+    );
+    obm = for b in 0..<nb {
+        if b <= lp.pre { b } else if lo.len > 0 && b >= ex { b + ins_pre + ins_ex } else { b + ins_pre }
+    };
+    bi = [fast_b, slow_b, merge_b, n_ft, n_st, ex];
+    (ord_ok, VerPlan(lp:, iv:, es:, bi:, obm:, fblks:, fbmap:, bypass:, di_m:, lo:))
+}
+
+local emit_merge(f: IrFunc, c: IrFunc, pl: VerPlan) -> (IrFunc, [int]) {
+    (mps, mb, n_st, ex) = (
+        for k in 0..<pl.lo.len { -2000 - k },
+        gi(pl.bi, 2, 0),
+        gi(pl.bi, 4, 0),
+        gi(pl.bi, 5, 0),
+    );
+    c_st = loop t {
+        initial .q = c;
+        while t < n_st;
+        q' = cb(pjmp(q, mb, mps, pl.lo), q.ops.len);
+    }.q;
+    ns_m = c_st.ops.len;
+    cm = loop k {
+        initial .q = c_st;
+        initial .ds: [int] = [];
+        while k < pl.lo.len;
+        v = gi(pl.lo, k, 0);
+        q1 = pi(q, IR[#block_param], gi(f.types, v, 0), 0, 0, 0, 0, gi(f.secret, v, 0));
+        (q', ds') = (q1, ds.push(q.ops.len));
+    };
+    (cb(pjmp(cm.q, gi(pl.obm, ex, 0), [], []), ns_m), cm.ds)
+}
+
+local emit_pre(f: IrFunc, c: IrFunc, pl: VerPlan, vmo: [int], ph: ([int], [int])) -> (
+    IrFunc,
+    [int],
+    int,
+    int,
+    int,
+) {
+    (opd, ops) = ph;
+    (cg, uad, fes) = emit_guards(c, pl, vmo);
+    fj = cg.ops.len;
+    cfe = cb(pjmp(cg, gi(pl.bi, 0, 0) + gi(pl.fbmap, pl.lp.hdr, 0), opd, ops), fes);
+    d2d = for i in 0..<f.ops.len { gi(uad, gi(pl.di_m, i, -1), -1) };
+    fls = cfe.ops.len;
+    fl = loop bi {
+        initial .q = cfe;
+        initial .vf = fill_ints(f.ops.len, -1);
+        initial .fti = 0;
+        while bi < pl.fblks.len;
+        (q', vf', fti') = emit_blk(f, q, pl, (gi(pl.fblks, bi, 0), true, fti), d2d, vf);
+    };
+    (mb, n_ft) = (gi(pl.bi, 2, 0), gi(pl.bi, 3, 0));
+    cft = loop t {
+        initial .q = fl.q;
+        while t < n_ft;
+        q' = cb(pjmp(q, mb, for k in 0..<pl.lo.len { -2000 - k }, pl.lo), q.ops.len);
+    }.q;
+    sll = cft.ops.len;
+    (cb(pjmp(cft, gi(pl.obm, pl.lp.hdr, 0), opd, ops), sll), fl.vf, fj, fls, sll)
+}
+
+local remap_ver(f: IrFunc, c0: IrFunc, pl: VerPlan, vs: ([int], [int], [int]), rng: (int, int, int, int)) -> (
+    IrFunc,
+    [int],
+) {
+    (vmo, vmf, mps) = vs;
+    (pc, fj, flo, fhi) = rng;
+    vm_fc = for i in 0..<f.ops.len { if gi(vmf, i, -1) >= 0 then gi(vmf, i, -1) else gi(vmo, i, i) };
+    vm_out = loop k {
+        initial .m = vmo;
+        while k < pl.lo.len;
+        m' = si(m, gi(pl.lo, k, 0), gi(mps, k, 0));
+    }.m;
+    c1 = if pc > 0 {
+        fp = gi(c0.a1, fj, 0);
+        pq = loop k {
+            initial .d = c0.phi_dsts;
+            initial .s = c0.phi_srcs;
+            while k < pc;
+            (d', s') = (
+                si(d, fp + k, map_v(vmf, mps, gi(d, fp + k, 0))),
+                si(s, fp + k, map_v(vmo, mps, gi(s, fp + k, 0))),
+            );
+        };
+        c0 with { phi_dsts = pq.d, phi_srcs = pq.s }
+    } else { c0 };
+    c2 = remap_rng(remap_rng(c1, flo, fhi, vm_fc, mps), fhi, fhi + 1, vmo, mps);
+    c3 = loop b {
+        initial .cc = c2;
+        while b < f.num_blocks;
+        ni = gi(pl.obm, b, 0);
+        bs_i = gi(cc.block_start, ni, 0);
+        mv_b = if gi(pl.lp.in_lp, b, 0) != 0 then vmo else vm_out;
+        cc' = remap_rng(cc, bs_i, bs_i + gi(cc.block_len, ni, 0), mv_b, mps);
+    }.cc;
+    (mb, n_st) = (gi(pl.bi, 2, 0), gi(pl.bi, 4, 0));
+    (lo_st, hi_st) = (gi(c3.block_start, mb - n_st, 0), gi(c3.block_start, mb, 0));
+    cand = if pl.lo.len > 0 && n_st > 0 then remap_rng(c3, lo_st, hi_st, vmo, mps) else c3;
+    if ir_validate(cand) is [int] then (cand, pl.obm) else (f, [])
+}
+
+local version_loop(f: IrFunc, db: [int], lp: HpNatLoop, iv: HpProbeIv, accs: [HpAcc], el: (int, [int])) -> (
+    IrFunc,
+    [int],
+) {
+    (ex, lo) = el;
+    (ok_p, pl) = make_plan(f, db, lp, iv, accs, ex, lo);
+    if !ok_p { (f, []) } else {
+        pti = gi(f.block_start, lp.pre, 0) + gi(f.block_len, lp.pre, 0) - 1;
+        (p_st, p_cnt) = (gi(f.a1, pti, 0), gi(f.a2, pti, 0));
+        (opd, ops) = (f.phi_dsts.slice(p_st, p_st + p_cnt), f.phi_srcs.slice(p_st, p_st + p_cnt));
+        em = loop b {
+            initial .c = empty_ir(f) with { call_args = [], phi_dsts = [], phi_srcs = [] };
+            initial .vmo = fill_ints(f.ops.len, -1);
+            initial .vmf = fill_ints(f.ops.len, -1);
+            initial .mps: [int] = [];
+            initial .sti = 0;
+            initial .fj = -1;
+            initial .flo = 0;
+            initial .fhi = 0;
+            while b < f.num_blocks;
+            (ca, mpa) = if lo.len > 0 && b == ex then emit_merge(f, c, pl) else (c, mps);
+            (c2, v1, s1) = emit_blk(f, ca, pl, (b, false, sti), [], vmo);
+            if b == lp.pre {
+                (cp, vf1, f0, l0, h0) = emit_pre(f, c2, pl, v1, (opd, ops));
+                (c', vmo', vmf', mps', sti', fj', flo', fhi') = (cp, v1, vf1, mpa, s1, f0, l0, h0);
+            } else {
+                (c', vmo', mps', sti') = (c2, v1, mpa, s1);
+            };
+        };
+        remap_ver(f, em.c, pl, (em.vmo, em.vmf, em.mps), (p_cnt, em.fj, em.flo, em.fhi))
+    }
+}
+
+/// Runs power-of-2 linear-probe hash-table loop specialization on a single [IrFunc]. Skips `@cryptosafe`
+/// functions verbatim and fails closed via `ir_validate`.
+optimize_hash_probe_hoist_fn(fn: IrFunc, exts: ExtPool, fn_cnt: int) -> (IrFunc, int) {
+    if fn.cryptosafe || fn.num_blocks < 3 || fn.ops.len == 0 { (fn, 0) } else {
+        st = loop rd {
+            initial .cur = fn;
+            initial .tot = 0;
+            initial .go = true;
+            initial .dh = fill_ints(fn.num_blocks, 0);
+            while rd < 8 && go;
+            (nxt, hit, nd) = match ir_build_dom_tree(cur) {
+                #invalidIr -> (cur, false, dh),
+                dom -> match ir_build_block_map(cur) {
+                    #invalidIr -> (cur, false, dh),
+                    db -> {
+                        lps = hp_find_loops(cur, dom);
+                        r = loop k {
+                            initial .c = cur;
+                            initial .hh = -1;
+                            initial .bm: [int] = [];
+                            while k < lps.len && hh < 0;
+                            lp = lps[k];
+                            if lp.hdr < dh.len && gi(dh, lp.hdr, 0) == 0 {
+                                iv = hp_detect_probe_iv(c, dom, db, lp);
+                                if iv.slot >= 0 {
+                                    accs = hp_collect_accesses(c, dom, db, exts, fn_cnt, lp, iv.slot);
+                                    if accs.len > 0 {
+                                        (ok_e, ex, lo) = hp_find_exit_and_live_out(c, db, lp);
+                                        if ok_e {
+                                            (c2, obm) = version_loop(c, db, lp, iv, accs, (ex, lo));
+                                            if obm.len > 0 {
+                                                (c', hh', bm') = (c2, lp.hdr, obm);
+                                            };
+                                        };
+                                    };
+                                };
+                            };
+                        };
+                        nd0 = if r.hh < 0 { dh } else {
+                            loop i {
+                                initial .a = si(fill_ints(r.c.num_blocks, 0), gi(r.bm, r.hh, r.hh), 1);
+                                while i < dh.len;
+                                a' = if gi(dh, i, 0) != 0 then si(a, gi(r.bm, i, i), 1) else a;
+                            }.a
+                        };
+                        (r.c, r.hh >= 0, nd0)
+                    },
+                },
+            };
+            (cur', tot', go', dh') = (nxt, tot + (if hit then 1 else 0), hit, nd);
+        };
+        (st.cur, st.tot)
+    }
+}
+
+/// Runs power-of-2 linear-probe hash-table loop specialization across all functions in [irs].
+optimize_hash_probe_hoist_workspace(irs: [IrFunc], exts: ExtPool, fn_cnt: int) -> ([IrFunc], int) {
+    r = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = 0;
+        while i < irs.len;
+        (fi, cnt) = optimize_hash_probe_hoist_fn(irs[i], exts, fn_cnt);
+        (out', tot') = (out.push(fi), tot + cnt);
+    };
+    (r.out, r.tot)
+}

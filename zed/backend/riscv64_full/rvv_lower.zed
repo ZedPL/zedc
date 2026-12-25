@@ -1,0 +1,362 @@
+//! Pure-Zed RV64 RVV 1.0 auto-vectorization lowering pass (`PortCaps = []`).
+//!
+//! Recognizes counted inner `f64`/`i64` loops directly on canonical 52-opcode `x64_full/ir.zed` [IrFunc]:
+//! - Contiguous `f64`: `#mapAddF64`, `#mapMulF64`, `#axpyF64`, `#dotF64` (`vfredosum.vs` strict IEEE-754
+//!   ordered reduction when `strict_ieee`, `vfmacc.vv` + `vfredusum.vs` when fast-math).
+//! - Strided `f64` FFT/matrix: `#stridedFftButterflyF64`, `#stridedMatDotF64` (`vlse64.v`/`vsse64.v`).
+//! - Contiguous `i64` & integer NTT: `#mapAddI64`, `#mapMulI64`, `#nttI64` (`vadd.vv`/`vmul.vv`/`vmul.vx`/
+//!   `vand.vx`/`vmadd.vx`/`vsrl.vx`/`vmsgtu.vx`/masked `vadd.vx`).
+//!
+//! Emits VLA `vsetvli` loops with ZERO C pointer-alias guards (Zed `rc == 1` flat arrays are disjoint by
+//! value semantics) and fails closed on `@cryptosafe`, `#secret` taint, or missing `RVV 1.0` support.
+
+import riscv64_full.peephole_rvv_helpers.{RV_FEAT, RV_OPC, enc_rv64, gi, mk_rv64, words_to_bytes};
+import riscv64_full.peephole_rvv.{
+    RVV_M,
+    enc_rvv_vfadd_vv,
+    enc_rvv_vfmacc,
+    enc_rvv_vfmul,
+    enc_rvv_vfred_vs,
+    enc_rvv_vle64,
+    enc_rvv_vse64,
+    enc_rvv_vsetvli,
+    rvv_stream_contains_fma,
+    rvv_stream_contains_ordered_red,
+};
+import riscv64_full.rvv_lower_helpers.{
+    BodyScan,
+    RVV_LMUL,
+    app_words,
+    enc_rv64_mul,
+    enc_rvv_vadd_vv,
+    enc_rvv_vadd_vx,
+    enc_rvv_vand_vx,
+    enc_rvv_vfsub_vv,
+    enc_rvv_vlse64,
+    enc_rvv_vmadd_vx,
+    enc_rvv_vmsgtu_vx,
+    enc_rvv_vmul_vv,
+    enc_rvv_vmul_vx,
+    enc_rvv_vsrl_vx,
+    enc_rvv_vsse64,
+    find_counted_inner_loop,
+    ir_has_secret_taint,
+    rvv_stream_has_int_vec,
+    rvv_stream_has_strided_ld,
+    rvv_stream_has_strided_st,
+    rvv_stream_has_vsetvli,
+    rvv_stream_zero_alias_guards,
+    rvv_verify_le32_stream,
+    scan_rvv_loop_body,
+    unwrap_rvv,
+};
+import x64_full.ir.{IrFunc};
+
+/// Recognized RVV 1.0 auto-vectorization kernel kinds.
+type RvvLowerKind = #mapAddF64
+    | #mapMulF64
+    | #axpyF64
+    | #dotF64
+    | #stridedFftButterflyF64
+    | #stridedMatDotF64
+    | #mapAddI64
+    | #mapMulI64
+    | #nttI64;
+
+/// Fail-closed rejection reasons for RVV 1.0 auto-vectorization lowering.
+type RvvLowerReject = #cryptosafeSkipped
+    | #unsupportedFeature
+    | #noCountedLoop
+    | #disqualifyingOp
+    | #nonAffineAccess
+    | #unsupportedKernel;
+
+/// Verified inner-loop vectorization plan extracted from [IrFunc].
+struct RvvLoopPlan {
+    kind: RvvLowerKind,
+    loop_hdr: int,
+    loop_body: int,
+    loop_exit: int,
+    stride_bytes: int,
+    strict_ieee: bool,
+    vtypei: int,
+    host_feats: int,
+}
+
+/// Result of `rvv_lower_func`; preserves `fallback_words` verbatim when skipped or rejected.
+struct RvvLowerResult {
+    vectorized: bool,
+    skipped_cs: bool,
+    reject: RvvLowerReject | #none,
+    kind: RvvLowerKind | #none,
+    words: [int],
+    bytes: [int],
+    uses_fma: bool,
+    strict_ieee: bool,
+    ord_red: bool,
+    strided: bool,
+    int_vec: bool,
+    zero_alias_guards: bool,
+}
+
+// --- 1. Counted Inner-Loop Classification ---
+
+local classify_scan(sc: BodyScan) -> RvvLowerKind | RvvLowerReject {
+    ma = sc.fma_n == 1 && sc.fmul_n == 0 && sc.fadd_n == 0
+        || sc.fma_n == 0 && sc.fmul_n == 1 && sc.fadd_n == 1;
+    if sc.disqualifying { #disqualifyingOp } else if sc.non_affine { #nonAffineAccess } else if !sc.iv_step1 {
+        #noCountedLoop
+    } else if sc.strided_lds >= 2 {
+        if sc.strided_sts >= 2 && sc.fmul_n >= 1 && sc.fadd_n >= 1 && sc.fsub_n >= 1 {
+            #stridedFftButterflyF64
+        } else if sc.strided_sts == 0 && ma { #stridedMatDotF64 } else { #unsupportedKernel }
+    } else if sc.f64_lds >= 2 && sc.i64_lds == 0 && sc.i64_sts == 0 {
+        if sc.f64_sts == 0 && ma { #dotF64 } else if sc.f64_sts == 1 && sc.has_fparam && ma {
+            #axpyF64
+        } else if sc.f64_sts == 1 && sc.fadd_n == 1 && sc.fmul_n == 0 && sc.fma_n == 0 {
+            #mapAddF64
+        } else if sc.f64_sts == 1 && sc.fmul_n == 1 && sc.fadd_n == 0 && sc.fma_n == 0 { #mapMulF64 } else {
+            #unsupportedKernel
+        }
+    } else if sc.i64_lds >= 2 && sc.f64_lds == 0 && sc.f64_sts == 0 {
+        if sc.i64_sts >= 1 && sc.imul_n >= 1 && (sc.iand_n >= 1 || sc.ishr_n >= 1 || sc.icmp_n >= 1) {
+            #nttI64
+        } else if sc.i64_sts == 1 && sc.iadd_n == 1 && sc.imul_n == 0 { #mapAddI64 } else if sc.i64_sts == 1
+            && sc.imul_n == 1
+            && sc.iadd_n == 0 { #mapMulI64 } else { #unsupportedKernel }
+    } else { #unsupportedKernel }
+}
+
+/// Detects and validates a vectorizable counted inner loop in [fn]; fails closed on `@cryptosafe`/`#secret`.
+detect_rvv_loop(fn: IrFunc, strict_ieee: bool) -> RvvLoopPlan | RvvLowerReject = if fn.cryptosafe
+    || ir_has_secret_taint(fn) { #cryptosafeSkipped } else if bitAnd(fn.host_features, RV_FEAT[#rvv10]) == 0 {
+    #unsupportedFeature
+} else {
+    lb = find_counted_inner_loop(fn);
+    if !lb.found { #noCountedLoop } else {
+        sc = scan_rvv_loop_body(fn, lb);
+        if sc.has_secret { #cryptosafeSkipped } else {
+            match classify_scan(sc) {
+                (err is RvvLowerReject) -> err,
+                (kind is RvvLowerKind) -> {
+                    vt = if kind == #nttI64 then RVV_LMUL[#e64m1] else RVV_LMUL[#e64m2];
+                    RvvLoopPlan(
+                        kind:,
+                        loop_hdr: lb.hdr,
+                        loop_body: lb.body,
+                        loop_exit: lb.exit_blk,
+                        stride_bytes: sc.stride_bytes,
+                        strict_ieee:,
+                        vtypei: vt,
+                        host_feats: fn.host_features,
+                    )
+                },
+            }
+        }
+    }
+};
+
+// --- 2. VLA `vsetvli` Loop Builders (ZERO C Pointer-Alias Guards) ---
+
+local emit_contig_loop(
+    nr: int,
+    vt: int,
+    init: [int],
+    core: [int],
+    ptrs: [int],
+    post: [int],
+    zba: bool,
+) -> [int] {
+    bp = loop i {
+        initial .w: [int] = if zba then [] else [enc_rv64(mk_rv64(#slli, 6, 5, 0, 3))];
+        while i < ptrs.len;
+        r = gi(ptrs, i, 10);
+        w*.push(enc_rv64(if zba then mk_rv64(#sh3add, r, 5, r, 0) else mk_rv64(#add, r, r, 6, 0)));
+    }.w;
+    vs = unwrap_rvv(enc_rvv_vsetvli(5, nr, vt));
+    bd = app_words(app_words([vs], core), bp).push(enc_rv64(mk_rv64(#sub, nr, nr, 5, 0)));
+    lp = bd.push(enc_rv64(mk_rv64(#bne, 0, nr, 0, 0 - bd.len * 4)));
+    entry_br = enc_rv64(mk_rv64(#bge, 0, 0, nr, (lp.len + 1) * 4));
+    app_words(app_words(init.push(entry_br), lp), post).push(RV_OPC[#ret])
+}
+
+local emit_strided_loop(
+    nr: int,
+    sreg: int,
+    vt: int,
+    init: [int],
+    core: [int],
+    ptrs: [int],
+    post: [int],
+) -> [int] {
+    // Advance each strided pointer by `vl * stride_bytes` (`mul t1, t0, sreg; add p, p, t1`).
+    bp = loop i {
+        initial .w: [int] = [enc_rv64_mul(6, 5, sreg)];
+        while i < ptrs.len;
+        r = gi(ptrs, i, 10);
+        w*.push(enc_rv64(mk_rv64(#add, r, r, 6, 0)));
+    }.w;
+    vs = unwrap_rvv(enc_rvv_vsetvli(5, nr, vt));
+    bd = app_words(app_words([vs], core), bp).push(enc_rv64(mk_rv64(#sub, nr, nr, 5, 0)));
+    lp = bd.push(enc_rv64(mk_rv64(#bne, 0, nr, 0, 0 - bd.len * 4)));
+    entry_br = enc_rv64(mk_rv64(#bge, 0, 0, nr, (lp.len + 1) * 4));
+    app_words(app_words(init.push(entry_br), lp), post).push(RV_OPC[#ret])
+}
+
+local emit_dot_kernel(plan: RvvLoopPlan, strided: bool) -> [int] {
+    vt = plan.vtypei;
+    zba = bitAnd(plan.host_feats, RV_FEAT[#zba]) != 0;
+    vc = unwrap_rvv(enc_rvv_vsetvli(5, 0, vt));
+    vxor_acc = bitOr(bitOr(RVV_M[#xor], shl(2, 7)), bitOr(shl(2, 15), shl(2, 20)));
+    vxor_v0 = RVV_M[#xor];
+    ini = [vc, vxor_acc, vxor_v0];
+    lds = if strided then [
+        unwrap_rvv(enc_rvv_vlse64(4, 10, 13)),
+        unwrap_rvv(enc_rvv_vlse64(6, 11, 13)),
+    ] else [unwrap_rvv(enc_rvv_vle64(4, 10)), unwrap_rvv(enc_rvv_vle64(6, 11))];
+    comp = if plan.strict_ieee then [
+        unwrap_rvv(enc_rvv_vfmul(8, 6, 4, false)),
+        unwrap_rvv(enc_rvv_vfred_vs(0, 8, 0, true)),
+    ] else [unwrap_rvv(enc_rvv_vfmacc(2, 4, 6, false, false))];
+    vf = bitOr(RVV_M[#mvF], shl(10, 7));
+    post = if plan.strict_ieee then [vf] else [vc, unwrap_rvv(enc_rvv_vfred_vs(0, 2, 0, false)), vf];
+    if strided then emit_strided_loop(
+        12,
+        13,
+        vt,
+        ini,
+        app_words(lds, comp),
+        [10, 11],
+        post,
+    ) else emit_contig_loop(12, vt, ini, app_words(lds, comp), [10, 11], post, zba)
+}
+
+local emit_axpy_kernel(plan: RvvLoopPlan) -> [int] {
+    zba = bitAnd(plan.host_feats, RV_FEAT[#zba]) != 0;
+    comp = if plan.strict_ieee then [
+        unwrap_rvv(enc_rvv_vfmul(6, 2, 10, true)),
+        unwrap_rvv(enc_rvv_vfadd_vv(4, 6, 4)),
+    ] else [unwrap_rvv(enc_rvv_vfmacc(4, 10, 2, true, false))];
+    core = app_words([unwrap_rvv(enc_rvv_vle64(2, 11)), unwrap_rvv(enc_rvv_vle64(4, 10))], comp).push(
+        unwrap_rvv(enc_rvv_vse64(4, 10)),
+    );
+    emit_contig_loop(12, plan.vtypei, [], core, [10, 11], [], zba)
+}
+
+local emit_strided_fft_butterfly(plan: RvvLoopPlan) -> [int] {
+    // ABI: a0=even*, a1=odd*, a2=twiddle*, a3=n, a4=stride_bytes.
+    core = [
+        unwrap_rvv(enc_rvv_vlse64(2, 10, 14)),
+        unwrap_rvv(enc_rvv_vlse64(4, 11, 14)),
+        unwrap_rvv(enc_rvv_vlse64(6, 12, 14)),
+        unwrap_rvv(enc_rvv_vfmul(8, 4, 6, false)),
+        unwrap_rvv(enc_rvv_vfadd_vv(10, 2, 8)),
+        unwrap_rvv(enc_rvv_vfsub_vv(12, 2, 8)),
+        unwrap_rvv(enc_rvv_vsse64(10, 10, 14)),
+        unwrap_rvv(enc_rvv_vsse64(12, 11, 14)),
+    ];
+    emit_strided_loop(13, 14, plan.vtypei, [], core, [10, 11, 12], [])
+}
+
+local emit_ntt_i64_kernel(plan: RvvLoopPlan) -> [int] {
+    // ABI: a0=dst*, a1=srcA*, a2=srcB*, a3=n, a4=qinv, a5=mask32, a6=q, a7=shift32, t2=-q.
+    zba = bitAnd(plan.host_feats, RV_FEAT[#zba]) != 0;
+    core = [
+        unwrap_rvv(enc_rvv_vle64(1, 11)),
+        unwrap_rvv(enc_rvv_vle64(2, 12)),
+        unwrap_rvv(enc_rvv_vmul_vv(3, 1, 2)),
+        unwrap_rvv(enc_rvv_vmul_vx(4, 3, 14)),
+        unwrap_rvv(enc_rvv_vand_vx(4, 4, 15)),
+        unwrap_rvv(enc_rvv_vmadd_vx(4, 16, 3)),
+        unwrap_rvv(enc_rvv_vsrl_vx(4, 4, 17)),
+        unwrap_rvv(enc_rvv_vmsgtu_vx(0, 4, 16)),
+        unwrap_rvv(enc_rvv_vadd_vx(4, 4, 7, true)),
+        unwrap_rvv(enc_rvv_vse64(4, 10)),
+    ];
+    emit_contig_loop(13, plan.vtypei, [], core, [10, 11, 12], [], zba)
+}
+
+/// Emits 32-bit RV64+RVV 1.0 machine words for a verified [RvvLoopPlan] with ZERO C pointer-alias guards.
+emit_rvv_lowered_kernel(plan: RvvLoopPlan) -> [int] {
+    zba = bitAnd(plan.host_feats, RV_FEAT[#zba]) != 0;
+    vt = plan.vtypei;
+    match plan.kind {
+        #dotF64 -> emit_dot_kernel(plan, false),
+        #stridedMatDotF64 -> emit_dot_kernel(plan, true),
+        #axpyF64 -> emit_axpy_kernel(plan),
+        #stridedFftButterflyF64 -> emit_strided_fft_butterfly(plan),
+        #nttI64 -> emit_ntt_i64_kernel(plan),
+        (#mapAddF64 | #mapMulF64) -> {
+            op_w = unwrap_rvv(
+                if plan.kind == #mapMulF64 then enc_rvv_vfmul(6, 4, 2, false) else enc_rvv_vfadd_vv(6, 4, 2),
+            );
+            core = [
+                unwrap_rvv(enc_rvv_vle64(2, 11)),
+                unwrap_rvv(enc_rvv_vle64(4, 12)),
+                op_w,
+                unwrap_rvv(enc_rvv_vse64(6, 10)),
+            ];
+            emit_contig_loop(13, vt, [], core, [10, 11, 12], [], zba)
+        },
+        (#mapAddI64 | #mapMulI64) -> {
+            op_w = unwrap_rvv(
+                if plan.kind == #mapMulI64 then enc_rvv_vmul_vv(6, 4, 2) else enc_rvv_vadd_vv(6, 4, 2),
+            );
+            core = [
+                unwrap_rvv(enc_rvv_vle64(2, 11)),
+                unwrap_rvv(enc_rvv_vle64(4, 12)),
+                op_w,
+                unwrap_rvv(enc_rvv_vse64(6, 10)),
+            ];
+            emit_contig_loop(13, vt, [], core, [10, 11, 12], [], zba)
+        },
+    }
+}
+
+// --- 3. End-to-End RVV 1.0 Auto-Vectorization Lowering Pass ---
+
+local mk_rejected(rej: RvvLowerReject, strict_ieee: bool, fallback: [int]) -> RvvLowerResult = RvvLowerResult(
+    vectorized: false,
+    skipped_cs: rej == #cryptosafeSkipped,
+    reject: rej,
+    kind: #none,
+    words: fallback,
+    bytes: words_to_bytes(fallback),
+    uses_fma: false,
+    strict_ieee:,
+    ord_red: false,
+    strided: false,
+    int_vec: false,
+    zero_alias_guards: rvv_stream_zero_alias_guards(fallback),
+);
+
+/// Runs the RV64 RVV 1.0 auto-vectorization lowering pass on [fn].
+///
+/// Preserves [fallback_words] byte-for-byte on `@cryptosafe`, `#secret`, missing `RVV 1.0`, or any
+/// non-vectorizable loop. Verifies VLA `vsetvli`, zero alias guards, and LE32 byte serialization.
+rvv_lower_func(fn: IrFunc, strict_ieee: bool, fallback_words: [int]) -> RvvLowerResult {
+    match detect_rvv_loop(fn, strict_ieee) {
+        (rej is RvvLowerReject) -> mk_rejected(rej, strict_ieee, fallback_words),
+        (plan is RvvLoopPlan) -> {
+            ws = emit_rvv_lowered_kernel(plan);
+            bs = words_to_bytes(ws);
+            ok_v = rvv_stream_has_vsetvli(ws) && rvv_verify_le32_stream(ws, bs);
+            if !ok_v { mk_rejected(#unsupportedKernel, strict_ieee, fallback_words) } else {
+                RvvLowerResult(
+                    vectorized: true,
+                    skipped_cs: false,
+                    reject: #none,
+                    kind: plan.kind,
+                    words: ws,
+                    bytes: bs,
+                    uses_fma: rvv_stream_contains_fma(ws),
+                    strict_ieee:,
+                    ord_red: rvv_stream_contains_ordered_red(ws),
+                    strided: rvv_stream_has_strided_ld(ws) || rvv_stream_has_strided_st(ws),
+                    int_vec: rvv_stream_has_int_vec(ws),
+                    zero_alias_guards: rvv_stream_zero_alias_guards(ws),
+                )
+            }
+        },
+    }
+}

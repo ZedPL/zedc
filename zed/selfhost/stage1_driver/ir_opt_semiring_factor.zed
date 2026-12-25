@@ -1,0 +1,406 @@
+//! Wave O28 fail-closed Low-ZIR Semiring Factoring & Tropical Select Canonicalization pass (`PortCaps = []`).
+//!
+//! Pure, fail-closed transformation over SSA Low-ZIR (`IrFunc`):
+//! - Skips `@cryptosafe` functions verbatim (`fns_skipped_cryptosafe += 1`) and never touches
+//!   `#secret`-tainted instructions.
+//! - Sub-pass 1: Exact-integer (`TY_I64`, `imm == 0`) algebraic distributivity factoring:
+//!   `a*b +/- a*c -> a*(b +/- c)`, `(a&b)|(a&c) -> a&(b|c)`, `(a|b)&(a|c) -> a|(b&c)`,
+//!   `(a&b)^(a&c) -> a&(b^c)`, `(b<<k) +/- (c<<k) -> (b +/- c)<<k`. NEVER factors `f64` or checked ints.
+//! - Sub-pass 2: Pure `i64` CFG-diamond to branchless `IR_SELECT` if-conversion for `cmov` /
+//!   `x64_lower_doit_min` / `x64_lower_doit_max` lowering.
+//! - Sub-pass 3: Tropical `min`/`max` & boolean `IR_SELECT` canonicalization (idempotence, boolean-select
+//!   condition unwrapping, nested tropical `min`/`max` absorption), gated by `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_propagate_secret, ir_validate};
+import stage1_driver.ir_opt_mem_licm_helpers.{licm_empty_ir};
+import stage1_driver.ir_opt_sccp_eval.{ir_count_live_uses, ir_push_mapped_inst, ir_resolve_chain};
+import stage1_driver.ir_opt_semiring_factor_helpers.{
+    DiamondSite,
+    DistSite,
+    SelectCanon,
+    SemiringStats,
+    add_semiring_stats,
+    compute_pred_counts,
+    find_pure_diamond,
+    match_distributive_factor,
+    semiring_stats_zero,
+    try_canon_select,
+};
+
+local push_raw_i64(a: IrFunc, op: int, u0: int, u1: int, u2: int, im: int) -> IrFunc = a with {
+    ops = a.ops.push(op),
+    types = a.types.push(TY[#i64]),
+    a0 = a.a0.push(u0),
+    a1 = a.a1.push(u1),
+    a2 = a.a2.push(u2),
+    imm = a.imm.push(im),
+    secret = a.secret.push(0),
+};
+
+local emit_hoisted_op(f: IrFunc, vmap: [int], a: IrFunc, idx: int) -> IrFunc {
+    op = gi(f.ops, idx, -1);
+    if op == IR[#const_i64] { push_raw_i64(a, op, 0, 0, 0, gi(f.imm, idx, 0)) } else if op == IR[#neg] {
+        push_raw_i64(a, op, gi(vmap, gi(f.a0, idx, 0), 0), 0, 0, 0)
+    } else if op == IR[#cmp] {
+        push_raw_i64(a, op, gi(vmap, gi(f.a0, idx, 0), 0), gi(vmap, gi(f.a1, idx, 0), 0), gi(f.a2, idx, 0), 0)
+    } else if op == IR[#select] {
+        push_raw_i64(
+            a,
+            op,
+            gi(vmap, gi(f.a0, idx, 0), 0),
+            gi(vmap, gi(f.a1, idx, 0), 0),
+            gi(vmap, gi(f.a2, idx, 0), 0),
+            0,
+        )
+    } else { push_raw_i64(a, op, gi(vmap, gi(f.a0, idx, 0), 0), gi(vmap, gi(f.a1, idx, 0), 0), 0, 0) }
+}
+
+/// Sub-pass 1: Exact-integer distributive factoring (`a*b +/- a*c -> a*(b +/- c)`, bitwise & shift).
+local run_distributive_factor_pass(f: IrFunc, taint: [int]) -> (IrFunc, int) {
+    n = f.ops.len;
+    uses = ir_count_live_uses(f, fill_ints(n, 0), false);
+    sc = loop i {
+        initial .dead = fill_ints(n, 0);
+        initial .site_at = fill_ints(n, -1);
+        initial .sites: [DistSite] = [];
+        while i < n;
+        if gi(dead, i, 0) == 0 {
+            s = match_distributive_factor(f, taint, uses, i);
+            if s.found
+                && gi(dead, s.m0, 0) == 0
+                && gi(dead, s.m1, 0) == 0
+                && gi(site_at, s.m0, -1) < 0
+                && gi(site_at, s.m1, -1) < 0 {
+                d1 = si(si(dead, s.m0, 1), s.m1, 1);
+                (dead', site_at', sites') = (d1, si(site_at, i, sites.len), sites.push(s));
+            };
+        };
+    };
+    if sc.sites.len == 0 { (f, 0) } else {
+        vmap = loop i {
+            initial .vm = fill_ints(n, -1);
+            initial .cur = 0;
+            while i < n;
+            if gi(sc.dead, i, 0) != 0 {
+                vm' = vm;
+            } else if gi(sc.site_at, i, -1) >= 0 {
+                (vm', cur') = (si(vm, i, cur + 1), cur + 2);
+            } else {
+                (vm', cur') = (si(vm, i, cur), cur + 1);
+            };
+        }.vm;
+        cand = loop b {
+            initial .acc = licm_empty_ir(f);
+            while b < f.num_blocks;
+            (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+            a2 = loop k {
+                initial .ia = acc;
+                while k < bl;
+                idx = bs + k;
+                si_k = gi(sc.site_at, idx, -1);
+                if gi(sc.dead, idx, 0) != 0 {
+                    ia' = ia;
+                } else if si_k >= 0 {
+                    s = sc.sites[si_k];
+                    (va, vb, vc) = (gi(vmap, s.a, 0), gi(vmap, s.b, 0), gi(vmap, s.c, 0));
+                    t_v = ia.ops.len;
+                    ia1 = push_raw_i64(ia, s.new_inner_op, vb, vc, 0, 0);
+                    ia' = if s.is_shl_rhs { push_raw_i64(ia1, s.new_outer_op, t_v, va, 0, 0) } else {
+                        push_raw_i64(ia1, s.new_outer_op, va, t_v, 0, 0)
+                    };
+                } else {
+                    ia' = ir_push_mapped_inst(f, sc.dead, vmap, [], ia, idx);
+                };
+            }.ia;
+            acc' = a2 with {
+                num_blocks = a2.num_blocks + 1,
+                block_start = a2.block_start.push(ns),
+                block_len = a2.block_len.push(a2.ops.len - ns),
+            };
+        }.acc;
+        if ir_validate(cand) is [int] then (cand, sc.sites.len) else (f, 0)
+    }
+}
+
+local plan_diamond_vmap(
+    f: IrFunc,
+    sites: [DiamondSite],
+    head_site: [int],
+    is_arm: [int],
+    is_merge: [int],
+) -> [int] {
+    nb = f.num_blocks;
+    loop b {
+        initial .vm = fill_ints(f.ops.len, -1);
+        initial .cur = 0;
+        while b < nb;
+        if gi(is_arm, b, 0) != 0 {
+            cur' = cur;
+        } else {
+            (bs, bl, hs) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), gi(head_site, b, -1));
+            mg = gi(is_merge, b, 0) != 0;
+            r = loop k {
+                initial .v = vm;
+                initial .c = cur;
+                while k < bl;
+                idx = bs + k;
+                if mg && gi(f.ops, idx, -1) == IR[#block_param] {
+                    v' = v;
+                } else if hs >= 0 && k + 1 == bl {
+                    d = sites[hs];
+                    (tbs, tbl) = (gi(f.block_start, d.t_blk, 0), gi(f.block_len, d.t_blk, 0) - 1);
+                    (fbs, fbl) = (gi(f.block_start, d.f_blk, 0), gi(f.block_len, d.f_blk, 0) - 1);
+                    rt = loop j {
+                        initial .vt = v;
+                        initial .ct = c;
+                        while j < tbl;
+                        (vt', ct') = (si(vt, tbs + j, ct), ct + 1);
+                    };
+                    rf = loop j {
+                        initial .vf = rt.vt;
+                        initial .cf = rt.ct;
+                        while j < fbl;
+                        (vf', cf') = (si(vf, fbs + j, cf), cf + 1);
+                    };
+                    rp = loop p {
+                        initial .vp = rf.vf;
+                        initial .cp = rf.cf;
+                        while p < d.phi_dsts.len;
+                        (vp', cp') = (si(vp, gi(d.phi_dsts, p, 0), cp), cp + 1);
+                    };
+                    (v', c') = (rp.vp, rp.cp + 1);
+                } else {
+                    (v', c') = (si(v, idx, c), c + 1);
+                };
+            };
+            (vm', cur') = (r.v, r.c);
+        };
+    }.vm
+}
+
+local emit_diamond_head_tail(f: IrFunc, vmap: [int], bmap: [int], a0: IrFunc, d: DiamondSite) -> IrFunc {
+    (tbs, tbl) = (gi(f.block_start, d.t_blk, 0), gi(f.block_len, d.t_blk, 0) - 1);
+    (fbs, fbl) = (gi(f.block_start, d.f_blk, 0), gi(f.block_len, d.f_blk, 0) - 1);
+    a1 = loop j {
+        initial .a = a0;
+        while j < tbl;
+        a' = emit_hoisted_op(f, vmap, a, tbs + j);
+    }.a;
+    a2 = loop j {
+        initial .a = a1;
+        while j < fbl;
+        a' = emit_hoisted_op(f, vmap, a, fbs + j);
+    }.a;
+    vc = gi(vmap, d.cond, 0);
+    a3 = loop p {
+        initial .a = a2;
+        while p < d.phi_dsts.len;
+        (vt, vf) = (gi(vmap, gi(d.t_srcs, p, 0), 0), gi(vmap, gi(d.f_srcs, p, 0), 0));
+        a' = push_raw_i64(a, IR[#select], vc, vt, vf, 0);
+    }.a;
+    push_raw_i64(a3, IR[#jmp], gi(bmap, d.m_blk, 0), 0, 0, 0)
+}
+
+/// Sub-pass 2: Converts pure `i64` CFG diamonds into branchless `IR_SELECT` instructions.
+local run_diamond_to_select_pass(f: IrFunc, taint: [int]) -> (IrFunc, int) {
+    nb = f.num_blocks;
+    pred_cnt = compute_pred_counts(f);
+    sc = loop b {
+        initial .sites: [DiamondSite] = [];
+        initial .head_site = fill_ints(nb, -1);
+        initial .is_arm = fill_ints(nb, 0);
+        initial .is_merge = fill_ints(nb, 0);
+        while b < nb;
+        if gi(is_arm, b, 0) == 0 {
+            d = find_pure_diamond(f, taint, pred_cnt, b);
+            ok_disj = d.found
+                && gi(is_arm, d.t_blk, 0) == 0
+                && gi(is_arm, d.f_blk, 0) == 0
+                && gi(head_site, d.t_blk, -1) < 0
+                && gi(head_site, d.f_blk, -1) < 0
+                && gi(is_merge, d.t_blk, 0) == 0
+                && gi(is_merge, d.f_blk, 0) == 0
+                && gi(is_merge, d.m_blk, 0) == 0
+                && gi(is_arm, d.m_blk, 0) == 0;
+            if ok_disj {
+                sid = sites.len;
+                sites' = sites.push(d);
+                head_site' = si(head_site, b, sid);
+                is_arm' = si(si(is_arm, d.t_blk, 1), d.f_blk, 1);
+                is_merge' = si(is_merge, d.m_blk, 1);
+            };
+        };
+    };
+    if sc.sites.len == 0 { (f, 0) } else {
+        bmap = loop b {
+            initial .bm = fill_ints(nb, -1);
+            initial .nb_c = 0;
+            while b < nb;
+            (bm', nb_c') = if gi(sc.is_arm, b, 0) == 0 then (si(bm, b, nb_c), nb_c + 1) else (bm, nb_c);
+        }.bm;
+        vmap = plan_diamond_vmap(f, sc.sites, sc.head_site, sc.is_arm, sc.is_merge);
+        dead_none = fill_ints(f.ops.len, 0);
+        cand = loop b {
+            initial .acc = licm_empty_ir(f);
+            while b < nb;
+            if gi(sc.is_arm, b, 0) != 0 {
+                acc' = acc;
+            } else {
+                ns = acc.ops.len;
+                (bs, bl, hs) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), gi(sc.head_site, b, -1));
+                mg = gi(sc.is_merge, b, 0) != 0;
+                a2 = loop k {
+                    initial .ia = acc;
+                    while k < bl;
+                    idx = bs + k;
+                    if mg && gi(f.ops, idx, -1) == IR[#block_param] {
+                        ia' = ia;
+                    } else if hs >= 0 && k + 1 == bl {
+                        ia' = emit_diamond_head_tail(f, vmap, bmap, ia, sc.sites[hs]);
+                    } else {
+                        ia' = ir_push_mapped_inst(f, dead_none, vmap, bmap, ia, idx);
+                    };
+                }.ia;
+                acc' = a2 with {
+                    num_blocks = a2.num_blocks + 1,
+                    block_start = a2.block_start.push(ns),
+                    block_len = a2.block_len.push(a2.ops.len - ns),
+                };
+            };
+        }.acc;
+        if ir_validate(cand) is [int] then (cand, sc.sites.len) else (f, 0)
+    }
+}
+
+/// Sub-pass 3: Tropical `min`/`max` & boolean `IR_SELECT` canonicalization.
+local run_select_canon_pass(f: IrFunc, taint: [int]) -> (IrFunc, int) {
+    n = f.ops.len;
+    sc = loop i {
+        initial .dead = fill_ints(n, 0);
+        initial .alias = fill_ints(n, -1);
+        initial .rew_at = fill_ints(n, -1);
+        initial .rews: [SelectCanon] = [];
+        initial .cnt = 0;
+        while i < n;
+        c = try_canon_select(f, taint, i);
+        if c.kind == 1 {
+            (dead', alias', cnt') = (si(dead, i, 1), si(alias, i, c.alias_v), cnt + 1);
+        } else if c.kind == 2 {
+            (rew_at', rews', cnt') = (si(rew_at, i, rews.len), rews.push(c), cnt + 1);
+        };
+    };
+    if sc.cnt == 0 { (f, 0) } else {
+        p = loop i {
+            initial .vm = fill_ints(n, -1);
+            initial .cur = 0;
+            while i < n;
+            (vm', cur') = if gi(sc.dead, i, 0) == 0 then (si(vm, i, cur), cur + 1) else (vm, cur);
+        };
+        vmap = loop i {
+            initial .v = p.vm;
+            while i < n;
+            rt = if gi(sc.alias, i, -1) >= 0 then ir_resolve_chain(sc.alias, i, n + 1) else -1;
+            v' = if rt >= 0 then si(v, i, gi(p.vm, rt, -1)) else v;
+        }.v;
+        cand = loop b {
+            initial .acc = licm_empty_ir(f);
+            while b < f.num_blocks;
+            (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+            a2 = loop k {
+                initial .ia = acc;
+                while k < bl;
+                idx = bs + k;
+                rk = gi(sc.rew_at, idx, -1);
+                if gi(sc.dead, idx, 0) != 0 {
+                    ia' = ia;
+                } else if rk >= 0 {
+                    r = sc.rews[rk];
+                    ia' = push_raw_i64(
+                        ia,
+                        IR[#select],
+                        gi(vmap, r.new_c, 0),
+                        gi(vmap, r.new_t, 0),
+                        gi(vmap, r.new_f, 0),
+                        0,
+                    );
+                } else {
+                    ia' = ir_push_mapped_inst(f, sc.dead, vmap, [], ia, idx);
+                };
+            }.ia;
+            acc' = a2 with {
+                num_blocks = a2.num_blocks + 1,
+                block_start = a2.block_start.push(ns),
+                block_len = a2.block_len.push(a2.ops.len - ns),
+            };
+        }.acc;
+        if ir_validate(cand) is [int] then (cand, sc.cnt) else (f, 0)
+    }
+}
+
+/// Optimizes one Low-ZIR function [f] via exact-integer semiring distributivity factoring and tropical
+/// `min`/`max` `IR_SELECT` canonicalization. Skips `@cryptosafe` functions verbatim and fails closed.
+optimize_semiring_factor_fn(f: IrFunc) -> (IrFunc, SemiringStats) {
+    if f.cryptosafe {
+        (
+            f,
+            SemiringStats(
+                dist_factored: 0,
+                diamonds_ifconv: 0,
+                selects_canonicalized: 0,
+                fns_optimized: 0,
+                fns_skipped_cryptosafe: 1,
+            ),
+        )
+    } else if f.ops.len <= 0 || f.num_blocks <= 0 { (f, semiring_stats_zero()) } else {
+        match ir_propagate_secret(f) {
+            #cryptoViolation -> (f, semiring_stats_zero()),
+            t0 -> {
+                (f1, d_cnt) = run_distributive_factor_pass(f, t0);
+                t1 = match ir_propagate_secret(f1) { #cryptoViolation -> t0, tt -> tt };
+                (f2, dm_cnt) = run_diamond_to_select_pass(f1, t1);
+                sr = loop rd {
+                    initial .cur = f2;
+                    initial .scnt = 0;
+                    initial .go = true;
+                    while rd < 2 && go;
+                    tr = match ir_propagate_secret(cur) { #cryptoViolation -> [], tt -> tt };
+                    if tr.len != cur.ops.len {
+                        go' = false;
+                    } else {
+                        (nxt, c_n) = run_select_canon_pass(cur, tr);
+                        if c_n == 0 {
+                            go' = false;
+                        } else {
+                            (cur', scnt') = (nxt, scnt + c_n);
+                        };
+                    };
+                };
+                tot = d_cnt + dm_cnt + sr.scnt;
+                st = SemiringStats(
+                    dist_factored: d_cnt,
+                    diamonds_ifconv: dm_cnt,
+                    selects_canonicalized: sr.scnt,
+                    fns_optimized: if tot > 0 then 1 else 0,
+                    fns_skipped_cryptosafe: 0,
+                );
+                (sr.cur, st)
+            },
+        }
+    }
+}
+
+/// Runs [optimize_semiring_factor_fn] across every function in workspace [irs].
+optimize_semiring_factor_workspace(irs: [IrFunc]) -> ([IrFunc], SemiringStats) {
+    r = loop i {
+        initial .out: [IrFunc] = [];
+        initial .st = semiring_stats_zero();
+        while i < irs.len;
+        (fi, si_st) = optimize_semiring_factor_fn(irs[i]);
+        (out', st') = (out.push(fi), add_semiring_stats(st, si_st));
+    };
+    (r.out, r.st)
+}

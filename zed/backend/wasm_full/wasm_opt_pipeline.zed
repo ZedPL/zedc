@@ -1,0 +1,496 @@
+//! Unified composable WebAssembly optimization pipeline wiring all 12 verified `wasm_opt_*` passes
+//! (`zed/backend/wasm_full/wasm_opt_pipeline.zed`, `PortCaps = []`).
+//!
+//! Order: `const_prop`, `i62_inline`, `bitops`, `select_cmov`, `loop_licm`, `mem_offset`, `bump_hoist`,
+//! `br_table`, `simd128_vec`, `stack_tee`, `tail_call`, `dce_strip`. `@cryptosafe` inputs bypass all passes.
+
+import consts.{WASM_LIMITS, WASM_SEC, WASM_VAL};
+import leb128.{append_bytes, get_byte, set_byte};
+import lower.{lower_zir_module};
+import lower_ir.{LowerErr, ZirFunc, ZirModule};
+import opcodes_ext.{wasm_is_block_valtype};
+import sections.{WasmModErr, emit_code_section, encode_code_body, validate_core_module};
+import validate_mod_types.{decode_valtype_at, pk_pos, pk_val, read_u32_pk};
+import wasm_opt_bitops.{opt_wasm_bitops_module};
+import wasm_opt_br_table.{
+    BrTableConfig,
+    WasmBrTableOptResult,
+    br_table_default_config,
+    optimize_wasm_br_table_cfg,
+};
+import wasm_opt_br_table_helpers.{WasmBrTableErr};
+import wasm_opt_bump_hoist.{optimize_wasm_bump_and_scalarize};
+import wasm_opt_bump_hoist_helpers.{BumpHoistResult, BumpOptRegion};
+import wasm_opt_const_prop.{WasmConstPropErr, WasmConstPropResult, optimize_wasm_const_prop};
+import wasm_opt_dce_strip.{WasmDceErr, WasmDceResult, strip_unreachable_wasm_funcs};
+import wasm_opt_dce_strip_helpers.{
+    append_slice,
+    count_func_imports,
+    parse_code_spans,
+    parse_func_types,
+    skip_locals_header,
+};
+import wasm_opt_i62_inline.{optimize_zir_module_i62};
+import wasm_opt_i62_inline_helpers.{I62Range};
+import wasm_opt_loop_licm.{opt_wasm_loop_licm_module};
+import wasm_opt_mem_offset.{WasmMemFoldResult, fold_wasm_mem_offsets, fold_zir_mem_offsets_func};
+import wasm_opt_mem_offset_helpers.{WasmMemFoldErr};
+import wasm_opt_select_cmov.{opt_wasm_select_module};
+import wasm_opt_simd128_vec.{WasmSimdVecErr, WasmSimdVecResult, vectorize_wasm_simd128_loops};
+import wasm_opt_stack_tee.{opt_wasm_stack_tee_module};
+import wasm_opt_tail_call.{WasmTcoConfig, WasmTcoErr, WasmTcoResult, optimize_wasm_tail_calls};
+
+/// Unified fail-closed error union across lowering, module validation, and all 12 optimization passes.
+type WasmOptPipelineErr = LowerErr
+    | WasmConstPropErr
+    | WasmMemFoldErr
+    | WasmBrTableErr
+    | WasmSimdVecErr
+    | WasmTcoErr
+    | WasmDceErr
+    | #wasmPipelineInvalidModule;
+
+/// Pass indices (`0..=11`) into `WasmOptPipelineTelemetry.pass_counts` and bit positions in `pass_mask`.
+WASM_OPT_PASS_IDX = {
+    #constProp -> 0,
+    #i62Inline -> 1,
+    #bitops -> 2,
+    #selectCmov -> 3,
+    #loopLicm -> 4,
+    #memOffset -> 5,
+    #bumpHoist -> 6,
+    #brTable -> 7,
+    #simd128Vec -> 8,
+    #stackTee -> 9,
+    #tailCall -> 10,
+    #dceStrip -> 11,
+};
+
+/// Pipeline constants (`#allMask = 4095` enables all 12 passes).
+WASM_OPT_PIPE_CFG = { #passCount -> 12, #allMask -> 4095, #funcTypeTag -> 0x60, #pctScale -> 100 };
+
+/// Composable configuration gating `@cryptosafe` and individual passes via bitmask [pass_mask].
+struct WasmOptPipelineConfig {
+    cryptosafe: bool,
+    pass_mask: int,
+    simd128_alias_guard: bool,
+    tail_call_ext_enabled: bool,
+    br_table_cfg: BrTableConfig,
+    fn_param_ranges: [[I62Range]],
+    bump_regions: [BumpOptRegion],
+}
+
+/// Per-pass (`pass_counts[0..12]`) and aggregate audit telemetry for the unified 12-pass pipeline.
+struct WasmOptPipelineTelemetry {
+    pass_counts: [int],
+    passes_fired: int,
+    total_rewrites: int,
+    bytes_before: int,
+    bytes_after: int,
+    untouched_cryptosafe: bool,
+}
+
+/// Output of ZIR-stage optimization.
+struct WasmZirPipelineResult { module: ZirModule, telemetry: WasmOptPipelineTelemetry }
+
+/// Output of function-body bytecode optimization.
+struct WasmBodyPipelineResult { code: [int], telemetry: WasmOptPipelineTelemetry }
+
+/// Output of module-level binary optimization (body passes + `bump_hoist` + `dce_strip`).
+struct WasmModulePipelineResult {
+    wasm: [int],
+    bump_results: [BumpHoistResult],
+    telemetry: WasmOptPipelineTelemetry,
+}
+
+/// End-to-end output of `optimize_zir_to_wasm_pipeline`.
+struct WasmOptPipelineResult {
+    zir: ZirModule,
+    wasm: [int],
+    bump_results: [BumpHoistResult],
+    telemetry: WasmOptPipelineTelemetry,
+}
+
+local struct ModScan {
+    pcs: [int],
+    rts: [int],
+    imp: int,
+    dty: [int],
+    c0: int,
+    c1: int,
+    bs: [int],
+    be: [int],
+    ok: bool,
+}
+
+/// Returns `true` iff pass index [idx] (`WASM_OPT_PASS_IDX[...]`) is enabled in [mask].
+wasm_opt_pass_enabled(mask: int, idx: int) -> bool = bitAnd(mask, shl(1, idx)) != 0;
+
+local on(cfg: WasmOptPipelineConfig, idx: int) -> bool = wasm_opt_pass_enabled(cfg.pass_mask, idx);
+
+local z_counts() -> [int] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+/// Returns the default [WasmOptPipelineConfig] with all 12 optimization passes enabled.
+wasm_opt_default_config(cryptosafe: bool) -> WasmOptPipelineConfig = WasmOptPipelineConfig(
+    cryptosafe:,
+    pass_mask: WASM_OPT_PIPE_CFG[#allMask],
+    simd128_alias_guard: true,
+    tail_call_ext_enabled: true,
+    br_table_cfg: br_table_default_config(),
+    fn_param_ranges: [],
+    bump_regions: [],
+);
+
+/// Builds finalized [WasmOptPipelineTelemetry] from 12-element [counts], byte sizes, and [cs].
+wasm_opt_tel_make(counts: [int], b0: int, b1: int, cs: bool) -> WasmOptPipelineTelemetry {
+    st = loop i {
+        initial .fired = 0;
+        initial .tot = 0;
+        while i < WASM_OPT_PIPE_CFG[#passCount];
+        v = get_byte(counts, i, 0);
+        fired' = fired + (if v > 0 then 1 else 0);
+        tot' = tot + v;
+    };
+    WasmOptPipelineTelemetry(
+        pass_counts: counts,
+        passes_fired: st.fired,
+        total_rewrites: st.tot,
+        bytes_before: b0,
+        bytes_after: b1,
+        untouched_cryptosafe: cs,
+    )
+}
+
+local cs_tel(n: int) -> WasmOptPipelineTelemetry = wasm_opt_tel_make(z_counts(), n, n, true);
+
+/// Returns zeroed [WasmOptPipelineTelemetry] with [cs] and byte sizes `[0, 0]`.
+wasm_opt_tel_empty(cs: bool) -> WasmOptPipelineTelemetry = wasm_opt_tel_make(z_counts(), 0, 0, cs);
+
+/// Returns the rewrite count recorded for pass index [idx] (`WASM_OPT_PASS_IDX[...]`) in [t].
+wasm_opt_tel_count(t: WasmOptPipelineTelemetry, idx: int) -> int = get_byte(t.pass_counts, idx, 0);
+
+/// Merges two [WasmOptPipelineTelemetry] records and finalizes totals with [b0]/[b1].
+wasm_opt_tel_merge(
+    a: WasmOptPipelineTelemetry,
+    b: WasmOptPipelineTelemetry,
+    b0: int,
+    b1: int,
+) -> WasmOptPipelineTelemetry {
+    cs = loop i {
+        initial .out: [int] = [];
+        while i < WASM_OPT_PIPE_CFG[#passCount];
+        out' = out.push(get_byte(a.pass_counts, i, 0) + get_byte(b.pass_counts, i, 0));
+    }.out;
+    wasm_opt_tel_make(cs, b0, b1, a.untouched_cryptosafe && b.untouched_cryptosafe)
+}
+
+/// Returns integer percentage byte reduction (`0..=100`) recorded in [t].
+wasm_opt_reduction_pct(t: WasmOptPipelineTelemetry) -> int = if t.bytes_before <= 0 { 0 } else {
+    (t.bytes_before - t.bytes_after) * WASM_OPT_PIPE_CFG[#pctScale] div t.bytes_before
+};
+
+local run_zir_mem_offset(m: ZirModule) -> (ZirModule, int) {
+    st = loop i {
+        initial .fs: [ZirFunc] = [];
+        initial .folds = 0;
+        while i < m.funcs.len;
+        r = fold_zir_mem_offsets_func(m.funcs[i], m.is_cryptosafe);
+        fs' = fs.push(r.func);
+        folds' = folds + r.folds;
+    };
+    (m with { funcs = st.fs }, st.folds)
+}
+
+/// Runs the ZIR-level stage (`i62_inline` -> `bitops` -> `select_cmov` -> `loop_licm` -> `mem_offset` ->
+/// `stack_tee`) over [m], skipping `@cryptosafe` modules verbatim.
+optimize_zir_pipeline(m: ZirModule, cfg: WasmOptPipelineConfig) -> WasmZirPipelineResult = if m.is_cryptosafe
+    || cfg.cryptosafe {
+    WasmZirPipelineResult(module: m, telemetry: wasm_opt_tel_make(z_counts(), 0, 0, true))
+} else {
+    (m1, n1) = if on(cfg, WASM_OPT_PASS_IDX[#i62Inline]) {
+        r = optimize_zir_module_i62(m, cfg.fn_param_ranges);
+        (r.module, r.stats.total_stripped)
+    } else { (m, 0) };
+    (m2, n2) = if on(cfg, WASM_OPT_PASS_IDX[#bitops]) {
+        r = opt_wasm_bitops_module(m1);
+        s = r.stats;
+        (r.module, s.rotl_folds + s.rotr_folds + s.clz_folds + s.ctz_folds + s.popcnt_folds)
+    } else { (m1, 0) };
+    (m3, n3) = if on(cfg, WASM_OPT_PASS_IDX[#selectCmov]) {
+        r = opt_wasm_select_module(m2);
+        (r.module, r.stats.total_selects_emitted)
+    } else { (m2, 0) };
+    (m4, n4) = if on(cfg, WASM_OPT_PASS_IDX[#loopLicm]) {
+        r = opt_wasm_loop_licm_module(m3);
+        (r.module, r.stats.hoisted_loads + r.stats.hoisted_consts)
+    } else { (m3, 0) };
+    (m5, n5) = if on(cfg, WASM_OPT_PASS_IDX[#memOffset]) then run_zir_mem_offset(m4) else (m4, 0);
+    (m6, n6) = if on(cfg, WASM_OPT_PASS_IDX[#stackTee]) {
+        r = opt_wasm_stack_tee_module(m5);
+        (
+            r.module,
+            r.tee_fusions
+                + r.tee_drop_folds
+                + r.single_use_forwards
+                + r.dead_local_ops_removed
+                + r.dead_locals_compacted,
+        )
+    } else { (m5, 0) };
+    t = wasm_opt_tel_make([0, n1, n2, n3, n4, n5, 0, 0, 0, n6, 0, 0], 0, 0, false);
+    WasmZirPipelineResult(module: m6, telemetry: t)
+};
+
+local run_body_tail(
+    c1: [int],
+    orig: int,
+    cp_n: int,
+    tco: WasmTcoConfig,
+    cfg: WasmOptPipelineConfig,
+) -> WasmBodyPipelineResult {
+    (c2, mem_n) = if on(cfg, WASM_OPT_PASS_IDX[#memOffset]) {
+        match fold_wasm_mem_offsets(c1, false) { (r is WasmMemFoldResult) -> (r.code, r.folds), _ -> (c1, 0) }
+    } else { (c1, 0) };
+    (c3, br_n) = if on(cfg, WASM_OPT_PASS_IDX[#brTable]) {
+        match optimize_wasm_br_table_cfg(c2, cfg.br_table_cfg, false) {
+            (r is WasmBrTableOptResult) -> (r.code, r.switches_lowered),
+            _ -> (c2, 0),
+        }
+    } else { (c2, 0) };
+    (c4, simd_n) = if on(cfg, WASM_OPT_PASS_IDX[#simd128Vec]) {
+        match vectorize_wasm_simd128_loops(c3, true, false, cfg.simd128_alias_guard) {
+            (r is WasmSimdVecResult) -> (r.code, r.loops_vectorized),
+            _ -> (c3, 0),
+        }
+    } else { (c3, 0) };
+    eff = tco with { cryptosafe = false, tail_call_ext_enabled = cfg.tail_call_ext_enabled };
+    (c5, tail_n) = if on(cfg, WASM_OPT_PASS_IDX[#tailCall]) {
+        match optimize_wasm_tail_calls(c4, eff) {
+            (r is WasmTcoResult) -> (r.code, r.self_tail_loops + r.sibling_return_calls),
+            _ -> (c4, 0),
+        }
+    } else { (c4, 0) };
+    t = wasm_opt_tel_make([cp_n, 0, 0, 0, 0, mem_n, 0, br_n, simd_n, 0, tail_n, 0], orig, c5.len, false);
+    WasmBodyPipelineResult(code: c5, telemetry: t)
+}
+
+/// Runs the bytecode-level function-body stage (`const_prop` -> `mem_offset` -> `br_table` -> `simd128_vec`
+/// -> `tail_call`) over raw Wasm instruction stream [code].
+optimize_wasm_body_pipeline(
+    code: [int],
+    tco_cfg: WasmTcoConfig,
+    cfg: WasmOptPipelineConfig,
+) -> WasmBodyPipelineResult | WasmOptPipelineErr = if cfg.cryptosafe || tco_cfg.cryptosafe {
+    WasmBodyPipelineResult(code:, telemetry: cs_tel(code.len))
+} else if on(cfg, WASM_OPT_PASS_IDX[#constProp]) {
+    match optimize_wasm_const_prop(code, false) {
+        (e is WasmConstPropErr) -> e,
+        (cr is WasmConstPropResult) -> run_body_tail(
+            cr.code,
+            code.len,
+            cr.consts_folded + cr.consts_propagated + cr.identities_eliminated + cr.strength_reductions,
+            tco_cfg,
+            cfg,
+        ),
+    }
+} else { run_body_tail(code, code.len, 0, tco_cfg, cfg) };
+
+local run_bump_cfg(cfg: WasmOptPipelineConfig, is_cs: bool) -> ([BumpHoistResult], int) {
+    if !on(cfg, WASM_OPT_PASS_IDX[#bumpHoist]) { ([], 0) } else {
+        st = loop i {
+            initial .out: [BumpHoistResult] = [];
+            initial .opts = 0;
+            while i < cfg.bump_regions.len;
+            reg = cfg.bump_regions[i];
+            r = optimize_wasm_bump_and_scalarize(reg with { is_cryptosafe = reg.is_cryptosafe || is_cs });
+            out' = out.push(r);
+            opts' = opts + r.checks_eliminated + r.structs_scalarized;
+        };
+        (st.out, st.opts)
+    }
+}
+
+local skip_valtypes(bytes: [int], pos: int, end: int, cnt: int) -> (int, int) {
+    st = loop k {
+        initial .p = pos;
+        initial .vt0 = WASM_VAL[#blockVoid];
+        initial .ok = true;
+        while k < cnt && ok;
+        (vt, np) = decode_valtype_at(bytes, p, end, false);
+        ok' = np >= 0;
+        vt0' = if k == 0 && np >= 0 && wasm_is_block_valtype(vt) then vt else vt0;
+        p' = if np >= 0 then np else p;
+    };
+    (if st.ok then st.p else -1, st.vt0)
+}
+
+local parse_type_sigs(bytes: [int], start: int, end: int) -> ([int], [int]) {
+    pk = read_u32_pk(bytes, start, end);
+    if pk < 0 { ([], []) } else {
+        st = loop i {
+            initial cur = pk_pos(pk);
+            initial .pcs: [int] = [];
+            initial .rts: [int] = [];
+            initial .ok = true;
+            while i < pk_val(pk) && ok;
+            if get_byte(bytes, cur, -1) != WASM_OPT_PIPE_CFG[#funcTypeTag] {
+                ok' = false;
+            } else {
+                ppk = read_u32_pk(bytes, cur + 1, end);
+                (p1, _) = if ppk >= 0 then skip_valtypes(bytes, pk_pos(ppk), end, pk_val(ppk)) else (-1, 0);
+                rpk = if p1 >= 0 then read_u32_pk(bytes, p1, end) else -1;
+                (p2, r0) = if rpk >= 0 then skip_valtypes(bytes, pk_pos(rpk), end, pk_val(rpk)) else (-1, 0);
+                ok' = p2 >= 0;
+                pcs' = if p2 >= 0 then pcs.push(pk_val(ppk)) else pcs;
+                rts' = if p2 >= 0 then rts.push(
+                    if pk_val(rpk) == 1 then r0 else WASM_VAL[#blockVoid],
+                ) else rts;
+                cur' = if p2 >= 0 then p2 else cur;
+            };
+        };
+        (st.pcs, st.rts)
+    }
+}
+
+local scan_wasm_mod(bytes: [int]) -> ModScan {
+    n = bytes.len;
+    init = ModScan(pcs: [], rts: [], imp: 0, dty: [], c0: -1, c1: -1, bs: [], be: [], ok: true);
+    st = loop {
+        initial pos = WASM_LIMITS[#hdrBytes];
+        initial .sc = init;
+        while pos < n && sc.ok;
+        sid = get_byte(bytes, pos, -1);
+        pk = read_u32_pk(bytes, pos + 1, n);
+        if sid < 0 || pk < 0 || pk_pos(pk) + pk_val(pk) > n {
+            sc' = sc with { ok = false };
+        } else {
+            s0 = pk_pos(pk);
+            e0 = s0 + pk_val(pk);
+            sc' = if sid == WASM_SEC[#type] {
+                (tp, tr) = parse_type_sigs(bytes, s0, e0);
+                sc with { pcs = tp, rts = tr }
+            } else if sid == WASM_SEC[#import] {
+                ic = count_func_imports(bytes, s0, e0);
+                if ic < 0 then sc with { ok = false } else sc with { imp = ic }
+            } else if sid == WASM_SEC[#function] {
+                match parse_func_types(bytes, s0, e0) {
+                    #wasmDceDecodeErr -> sc with { ok = false },
+                    ft -> sc with { dty = ft },
+                }
+            } else if sid == WASM_SEC[#code] {
+                match parse_code_spans(bytes, s0, e0) {
+                    #wasmDceDecodeErr -> sc with { ok = false },
+                    (b_s, b_e) -> sc with { c0 = pos, c1 = e0, bs = b_s, be = b_e },
+                }
+            } else { sc };
+            pos' = e0;
+        };
+    };
+    st.sc with { ok = st.sc.ok && st.sc.dty.len == st.sc.bs.len }
+}
+
+local optimize_code_bodies(bytes: [int], sc: ModScan, cfg: WasmOptPipelineConfig) -> (
+    [int],
+    WasmOptPipelineTelemetry,
+) {
+    if sc.c0 < 0 || sc.bs.len == 0 { (bytes, wasm_opt_tel_make(z_counts(), 0, 0, false)) } else {
+        vd = WASM_VAL[#blockVoid];
+        fn_rts = loop i {
+            initial .out: [int] = [];
+            while i < sc.imp + sc.dty.len;
+            ti = get_byte(sc.dty, i - sc.imp, -1);
+            out' = out.push(if i < sc.imp then vd else get_byte(sc.rts, ti, vd));
+        }.out;
+        st = loop f {
+            initial .bodies: [int] = [];
+            initial .tel = wasm_opt_tel_make(z_counts(), 0, 0, false);
+            while f < sc.bs.len;
+            b0 = get_byte(sc.bs, f, 0);
+            b1 = get_byte(sc.be, f, 0);
+            i0 = skip_locals_header(bytes, b0, b1);
+            raw = append_slice([], bytes, b0, b1);
+            (nb, nt) = if i0 < 0 || i0 >= b1 { (raw, tel) } else {
+                ti = get_byte(sc.dty, f, -1);
+                tco = WasmTcoConfig(
+                    self_fn_idx: sc.imp + f,
+                    param_count: get_byte(sc.pcs, ti, 0),
+                    result_type: get_byte(sc.rts, ti, WASM_VAL[#blockVoid]),
+                    fn_result_types: fn_rts,
+                    tail_call_ext_enabled: cfg.tail_call_ext_enabled,
+                    cryptosafe: false,
+                );
+                match optimize_wasm_body_pipeline(append_slice([], bytes, i0, b1), tco, cfg) {
+                    (r is WasmBodyPipelineResult) -> (
+                        append_bytes(append_slice([], bytes, b0, i0), r.code),
+                        wasm_opt_tel_merge(tel, r.telemetry, 0, 0),
+                    ),
+                    _ -> (raw, tel),
+                }
+            };
+            bodies' = append_bytes(bodies, encode_code_body(nb));
+            tel' = nt;
+        };
+        pre = append_slice([], bytes, 0, sc.c0);
+        suf = append_slice([], bytes, sc.c1, bytes.len);
+        (append_bytes(append_bytes(pre, emit_code_section(sc.bs.len, st.bodies)), suf), st.tel)
+    }
+}
+
+/// Runs the module-level binary pipeline over a core Wasm binary [wasm]: Code-section body passes
+/// (`const_prop`, `mem_offset`, `br_table`, `simd128_vec`, `tail_call`) + `bump_hoist` + `dce_strip`.
+optimize_wasm_module_pipeline(wasm: [int], cfg: WasmOptPipelineConfig) -> WasmModulePipelineResult
+    | WasmOptPipelineErr = match validate_core_module(wasm) {
+    (e is WasmModErr) -> #wasmPipelineInvalidModule,
+    _ -> if cfg.cryptosafe {
+        (bres, _) = run_bump_cfg(cfg, true);
+        WasmModulePipelineResult(wasm:, bump_results: bres, telemetry: cs_tel(wasm.len))
+    } else {
+        sc = scan_wasm_mod(wasm);
+        if !sc.ok { #wasmPipelineInvalidModule } else {
+            (mod_b, body_tel) = optimize_code_bodies(wasm, sc, cfg);
+            (bres, b_opts) = run_bump_cfg(cfg, false);
+            c_mid = set_byte(body_tel.pass_counts, WASM_OPT_PASS_IDX[#bumpHoist], b_opts);
+            if !on(cfg, WASM_OPT_PASS_IDX[#dceStrip]) {
+                t = wasm_opt_tel_make(c_mid, wasm.len, mod_b.len, false);
+                WasmModulePipelineResult(wasm: mod_b, bump_results: bres, telemetry: t)
+            } else {
+                match strip_unreachable_wasm_funcs(mod_b, false) {
+                    (e is WasmDceErr) -> e,
+                    (dr is WasmDceResult) -> {
+                        dn = dr.funcs_stripped + dr.imports_stripped;
+                        cf = set_byte(c_mid, WASM_OPT_PASS_IDX[#dceStrip], dn);
+                        t = wasm_opt_tel_make(cf, wasm.len, dr.wasm.len, false);
+                        WasmModulePipelineResult(wasm: dr.wasm, bump_results: bres, telemetry: t)
+                    },
+                }
+            }
+        }
+    },
+};
+
+/// End-to-end unified 12-pass Wasm optimization pipeline from [ZirModule] to validated core Wasm binary.
+/// `@cryptosafe` modules bypass all 12 passes verbatim and return unoptimized `lower_zir_module(m)`.
+optimize_zir_to_wasm_pipeline(m: ZirModule, cfg: WasmOptPipelineConfig) -> WasmOptPipelineResult
+    | WasmOptPipelineErr = match lower_zir_module(m) {
+    (e is LowerErr) -> e,
+    unopt -> if m.is_cryptosafe || cfg.cryptosafe {
+        (bres, _) = run_bump_cfg(cfg, true);
+        WasmOptPipelineResult(zir: m, wasm: unopt, bump_results: bres, telemetry: cs_tel(unopt.len))
+    } else {
+        zr = optimize_zir_pipeline(m, cfg);
+        match lower_zir_module(zr.module) {
+            (e is LowerErr) -> e,
+            lowered -> match optimize_wasm_module_pipeline(lowered, cfg) {
+                (mr is WasmModulePipelineResult) -> {
+                    t = wasm_opt_tel_merge(zr.telemetry, mr.telemetry, unopt.len, mr.wasm.len);
+                    WasmOptPipelineResult(
+                        zir: zr.module,
+                        wasm: mr.wasm,
+                        bump_results: mr.bump_results,
+                        telemetry: t,
+                    )
+                },
+                (e is WasmOptPipelineErr) -> e,
+            },
+        }
+    },
+};

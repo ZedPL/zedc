@@ -1,0 +1,383 @@
+//! Pure-Zed RISC-V 64 RVV 1.0 extended encoders, stream verifiers, and multi-block Low-ZIR (`IrFunc`)
+//! inner-loop scanner for `riscv64_full/rvv_lower.zed` (`PortCaps = []`).
+//!
+//! Supports contiguous stride-8 `f64`/`i64` loops, strided FFT/matrix loops (`vlse64.v`/`vsse64.v`), and
+//! 64-bit integer NTT vector loops (`vmul.vv`/`vmul.vx`/`vmadd.vx`/`vand.vx`/`vsrl.vx`/`vmsgtu.vx`) with zero
+//! C pointer-alias guards and fail-closed `@cryptosafe`/`#secret` gating.
+
+import riscv64_full.peephole_rvv_helpers.{RV_OPC, gi};
+import riscv64_full.peephole_rvv.{RvvRes};
+import x64_full.ir.{IR, IrFunc, TY};
+
+/// RVV 1.0 `vtypei` (`zimm[10:0]`) presets for `e64` LMUL=1 and LMUL=2 (`ta, ma`).
+RVV_LMUL = { #e64m1 -> 0x0D8, #e64m2 -> 0x0D9 };
+
+/// Unmasked (`vm = 1`) RVV 1.0 strided load/store and FP sub base words (`EEW = 64`).
+RVV_STRIDE = { #vlse64 -> 0x0A007007, #vsse64 -> 0x0A007027, #vfsubVv -> 0x0A001057 };
+
+/// RVV 1.0 integer vector base words (`OPIVV/OPIVX/OPMVV/OPMVX`, `vm = 1` unless `#vaddVxM`).
+RVV_INT = {
+    #vaddVv -> 0x02000057,
+    #vaddVx -> 0x02004057,
+    #vaddVxM -> 0x00004057,
+    #vsubVv -> 0x0A000057,
+    #vmulVv -> 0x96002057,
+    #vmulVx -> 0x96006057,
+    #vmaddVx -> 0xA6006057,
+    #vandVx -> 0x26004057,
+    #vsrlVx -> 0xA2004057,
+    #vmsgtuVx -> 0x7A004057,
+    #vredsumVs -> 0x02002057,
+    #vmvXs -> 0x42002057,
+};
+
+/// Counted inner-loop CFG bounds extracted from an arbitrary multi-block [IrFunc].
+struct LoopBounds { found: bool, hdr: int, body: int, exit_blk: int, iv_vreg: int }
+
+/// Summary of instructions and memory strides inside a candidate counted loop body.
+struct BodyScan {
+    has_secret: bool,
+    disqualifying: bool,
+    non_affine: bool,
+    iv_step1: bool,
+    f64_lds: int,
+    f64_sts: int,
+    i64_lds: int,
+    i64_sts: int,
+    strided_lds: int,
+    strided_sts: int,
+    fadd_n: int,
+    fsub_n: int,
+    fmul_n: int,
+    fma_n: int,
+    iadd_n: int,
+    isub_n: int,
+    imul_n: int,
+    iand_n: int,
+    ishr_n: int,
+    icmp_n: int,
+    has_fparam: bool,
+    stride_bytes: int,
+}
+
+local ok_reg(r: int) -> bool = r >= 0 && r <= 31;
+
+local ubits(w: int, sh: int, mask: int) -> int = bitAnd(shr(w, sh), mask);
+
+local pack3(base: int, d: int, s1: int, s2: int) -> RvvRes = if ok_reg(d)
+    && ok_reg(s1)
+    && ok_reg(s2) then bitOr(bitOr(base, shl(d, 7)), bitOr(shl(s1, 15), shl(s2, 20))) else #invalidReg;
+
+/// Appends [b] onto [a] without mutating inputs.
+app_words(a: [int], b: [int]) -> [int] = loop i {
+    initial .out = a;
+    while i < b.len;
+    out*.push(gi(b, i, 0));
+}.out;
+
+/// Encodes RV64M `mul rd, rs1, rs2` (`-1` on invalid register index).
+enc_rv64_mul(rd: int, rs1: int, rs2: int) -> int = if !ok_reg(rd)
+    || !ok_reg(rs1)
+    || !ok_reg(rs2) then -1 else bitOr(
+    bitOr(bitOr(0x33, shl(rd, 7)), shl(rs1, 15)),
+    bitOr(shl(rs2, 20), shl(1, 25)),
+);
+
+/// Encodes RVV 1.0 strided 64-bit load `vlse64.v vd, (rs1), rs2`.
+enc_rvv_vlse64(vd: int, rs1: int, rs2: int) -> RvvRes = pack3(RVV_STRIDE[#vlse64], vd, rs1, rs2);
+
+/// Encodes RVV 1.0 strided 64-bit store `vsse64.v vs3, (rs1), rs2`.
+enc_rvv_vsse64(vs3: int, rs1: int, rs2: int) -> RvvRes = pack3(RVV_STRIDE[#vsse64], vs3, rs1, rs2);
+
+/// Encodes RVV 1.0 FP vector subtract `vfsub.vv vd, vs2, vs1`.
+enc_rvv_vfsub_vv(vd: int, vs2: int, vs1: int) -> RvvRes = pack3(RVV_STRIDE[#vfsubVv], vd, vs1, vs2);
+
+/// Encodes RVV 1.0 integer vector add `vadd.vv vd, vs2, vs1`.
+enc_rvv_vadd_vv(vd: int, vs2: int, vs1: int) -> RvvRes = pack3(RVV_INT[#vaddVv], vd, vs1, vs2);
+
+/// Encodes RVV 1.0 integer vector-scalar add `vadd.vx vd, vs2, rs1` (masked `v0.t` when [masked]).
+enc_rvv_vadd_vx(vd: int, vs2: int, rs1: int, masked: bool) -> RvvRes = pack3(
+    RVV_INT[if masked then #vaddVxM else #vaddVx],
+    vd,
+    rs1,
+    vs2,
+);
+
+/// Encodes RVV 1.0 integer vector subtract `vsub.vv vd, vs2, vs1`.
+enc_rvv_vsub_vv(vd: int, vs2: int, vs1: int) -> RvvRes = pack3(RVV_INT[#vsubVv], vd, vs1, vs2);
+
+/// Encodes RVV 1.0 integer vector multiply `vmul.vv vd, vs2, vs1`.
+enc_rvv_vmul_vv(vd: int, vs2: int, vs1: int) -> RvvRes = pack3(RVV_INT[#vmulVv], vd, vs1, vs2);
+
+/// Encodes RVV 1.0 integer vector-scalar multiply `vmul.vx vd, vs2, rs1`.
+enc_rvv_vmul_vx(vd: int, vs2: int, rs1: int) -> RvvRes = pack3(RVV_INT[#vmulVx], vd, rs1, vs2);
+
+/// Encodes RVV 1.0 integer vector multiply-add `vmadd.vx vd, rs1, vs2`.
+enc_rvv_vmadd_vx(vd: int, rs1: int, vs2: int) -> RvvRes = pack3(RVV_INT[#vmaddVx], vd, rs1, vs2);
+
+/// Encodes RVV 1.0 integer vector-scalar bitwise AND `vand.vx vd, vs2, rs1`.
+enc_rvv_vand_vx(vd: int, vs2: int, rs1: int) -> RvvRes = pack3(RVV_INT[#vandVx], vd, rs1, vs2);
+
+/// Encodes RVV 1.0 integer vector-scalar logical shift right `vsrl.vx vd, vs2, rs1`.
+enc_rvv_vsrl_vx(vd: int, vs2: int, rs1: int) -> RvvRes = pack3(RVV_INT[#vsrlVx], vd, rs1, vs2);
+
+/// Encodes RVV 1.0 unsigned greater-than mask `vmsgtu.vx vd, vs2, rs1`.
+enc_rvv_vmsgtu_vx(vd: int, vs2: int, rs1: int) -> RvvRes = pack3(RVV_INT[#vmsgtuVx], vd, rs1, vs2);
+
+/// Encodes RVV 1.0 integer reduction sum `vredsum.vs vd, vs2, vs1`.
+enc_rvv_vredsum_vs(vd: int, vs2: int, vs1: int) -> RvvRes = pack3(RVV_INT[#vredsumVs], vd, vs1, vs2);
+
+/// Encodes RVV 1.0 scalar integer extract `vmv.x.s rd, vs2`.
+enc_rvv_vmv_xs(rd: int, vs2: int) -> RvvRes = pack3(RVV_INT[#vmvXs], rd, 0, vs2);
+
+/// Unwraps a verified [RvvRes] encoding to an `int` (`-1` on error).
+unwrap_rvv(r: RvvRes) -> int = match r { (w is int) -> w, _ -> -1 };
+
+// --- Stream Inspection & Verification Predicates ---
+
+/// Returns `true` iff [ws] contains any RVV `vsetvli` instruction (`opc=0x57, f3=7`).
+rvv_stream_has_vsetvli(ws: [int]) -> bool = loop i {
+    initial .hit = false;
+    while i < ws.len && !hit;
+    w = gi(ws, i, 0);
+    hit' = bitAnd(w, 127) == RV_OPC[#opV] && ubits(w, 12, 7) == 7;
+}.hit;
+
+/// Returns `true` iff [ws] contains any strided `vlse64.v` load (`opc=0x07, f3=7, mop=2`).
+rvv_stream_has_strided_ld(ws: [int]) -> bool = loop i {
+    initial .hit = false;
+    while i < ws.len && !hit;
+    w = gi(ws, i, 0);
+    hit' = bitAnd(w, 127) == 0x07 && ubits(w, 12, 7) == 7 && ubits(w, 26, 3) == 2;
+}.hit;
+
+/// Returns `true` iff [ws] contains any strided `vsse64.v` store (`opc=0x27, f3=7, mop=2`).
+rvv_stream_has_strided_st(ws: [int]) -> bool = loop i {
+    initial .hit = false;
+    while i < ws.len && !hit;
+    w = gi(ws, i, 0);
+    hit' = bitAnd(w, 127) == 0x27 && ubits(w, 12, 7) == 7 && ubits(w, 26, 3) == 2;
+}.hit;
+
+/// Returns `true` iff [ws] contains any integer RVV 1.0 compute instruction (`vadd`/`vmul`/`vmadd`/`vand`/
+/// `vsrl`/`vmsgtu`).
+rvv_stream_has_int_vec(ws: [int]) -> bool = loop i {
+    initial .hit = false;
+    while i < ws.len && !hit;
+    w = gi(ws, i, 0);
+    opc = bitAnd(w, 127);
+    f3 = ubits(w, 12, 7);
+    f6 = ubits(w, 26, 63);
+    is_iv = (f3 == 0 || f3 == 4) && (f6 == 0x00 || f6 == 0x02 || f6 == 0x09 || f6 == 0x28 || f6 == 0x1E);
+    is_mv = (f3 == 2 || f3 == 6) && (f6 == 0x25 || f6 == 0x29 || f6 == 0x00);
+    hit' = opc == RV_OPC[#opV] && (is_iv || is_mv);
+}.hit;
+
+/// Returns `true` iff [ws] contains ZERO C pointer-alias guard comparisons (`sltu`, `bltu`, `bgeu`).
+rvv_stream_zero_alias_guards(ws: [int]) -> bool = loop i {
+    initial .clean = true;
+    while i < ws.len && clean;
+    w = gi(ws, i, 0);
+    opc = bitAnd(w, 127);
+    f3 = ubits(w, 12, 7);
+    is_sltu = opc == RV_OPC[#op] && f3 == 3 && ubits(w, 25, 127) == 0;
+    is_ubr = opc == RV_OPC[#br] && (f3 == 6 || f3 == 7);
+    clean' = !is_sltu && !is_ubr;
+}.clean;
+
+/// Verifies that little-endian byte buffer [bs] matches 32-bit word stream [ws] exactly.
+rvv_verify_le32_stream(ws: [int], bs: [int]) -> bool = bs.len == ws.len * 4
+    && loop i {
+        initial .ok = true;
+        while i < ws.len && ok;
+        w = gi(ws, i, -1);
+        o = i * 4;
+        lo = bitOr(gi(bs, o, 0), shl(gi(bs, o + 1, 0), 8));
+        hi = bitOr(shl(gi(bs, o + 2, 0), 16), shl(gi(bs, o + 3, 0), 24));
+        ok' = w >= 0 && w <= 4294967295 && bitOr(lo, hi) == w;
+    }.ok;
+
+// --- Multi-Block Low-ZIR (`IrFunc`) Inner-Loop Discovery & Body Scanner ---
+
+/// Returns `true` iff any SSA value in [fn] carries `#secret` taint.
+ir_has_secret_taint(fn: IrFunc) -> bool = loop i {
+    initial .sec = false;
+    while i < fn.secret.len && !sec;
+    sec' = gi(fn.secret, i, 0) != 0;
+}.sec;
+
+local ir_is_const_i64(fn: IrFunc, v: int, val: int) -> bool = v >= 0
+    && gi(fn.ops, v, -1) == IR[#const_i64]
+    && gi(fn.imm, v, 0) == val;
+
+local ir_const_i64_val(fn: IrFunc, v: int) -> int = if v >= 0 && gi(fn.ops, v, -1) == IR[#const_i64] then gi(
+    fn.imm,
+    v,
+    0,
+) else -1;
+
+local block_first_bp(fn: IrFunc, b: int) -> int {
+    st = gi(fn.block_start, b, 0);
+    ln = gi(fn.block_len, b, 0);
+    loop k {
+        initial .iv = -1;
+        while k < ln && iv < 0;
+        idx = st + k;
+        iv' = if gi(fn.ops, idx, -1) == IR[#block_param]
+            && gi(fn.types, idx, -1) == TY[#i64] then idx else -1;
+    }.iv
+}
+
+local block_term_idx(fn: IrFunc, b: int) -> int {
+    st = gi(fn.block_start, b, 0);
+    ln = gi(fn.block_len, b, 0);
+    if ln <= 0 then -1 else st + ln - 1
+}
+
+/// Locates the first counted inner loop `(hdr, body, exit_blk, iv_vreg)` inside a multi-block [IrFunc].
+find_counted_inner_loop(fn: IrFunc) -> LoopBounds = loop b {
+    initial .res = LoopBounds(found: false, hdr: -1, body: -1, exit_blk: -1, iv_vreg: -1);
+    while b < fn.num_blocks && !res.found;
+    ti = block_term_idx(fn, b);
+    if ti >= 0 && gi(fn.ops, ti, -1) == IR[#br_if] {
+        body = gi(fn.a1, ti, -1);
+        exit_b = gi(fn.a2, ti, -1);
+        bti = if body >= 0 && body < fn.num_blocks then block_term_idx(fn, body) else -1;
+        iv = block_first_bp(fn, b);
+        back = bti >= 0 && gi(fn.ops, bti, -1) == IR[#jmp] && gi(fn.a0, bti, -1) == b;
+        if back && iv >= 0 && body != b && exit_b >= 0 && exit_b < fn.num_blocks {
+            res' = LoopBounds(found: true, hdr: b, body:, exit_blk: exit_b, iv_vreg: iv);
+        };
+    };
+}.res;
+
+local classify_scaled_iv(fn: IrFunc, s: int, iv: int) -> int {
+    op = if s >= 0 then gi(fn.ops, s, -1) else -1;
+    x = if s >= 0 then gi(fn.a0, s, -1) else -1;
+    y = if s >= 0 then gi(fn.a1, s, -1) else -1;
+    if op == IR[#shl] && x == iv {
+        sh = ir_const_i64_val(fn, y);
+        if sh >= 3 && sh <= 16 then shl(1, sh) else 0
+    } else if op == IR[#mul] && (x == iv || y == iv) {
+        other = if x == iv then y else x;
+        cv = ir_const_i64_val(fn, other);
+        if cv >= 8 && cv mod 8 == 0 { cv } else if other >= 0 && gi(fn.ops, other, -1) == IR[#param] {
+            -2
+        } else { 0 }
+    } else { 0 }
+}
+
+/// Classifies memory address `ptr_v` relative to `iv`: returns `8` (contiguous), `> 8` or `-2` (strided), or
+/// `0` (non-affine).
+classify_addr_stride(fn: IrFunc, ptr_v: int, iv: int) -> int {
+    if ptr_v < 0 || gi(fn.ops, ptr_v, -1) != IR[#add] { 0 } else {
+        s0 = classify_scaled_iv(fn, gi(fn.a0, ptr_v, -1), iv);
+        if s0 != 0 then s0 else classify_scaled_iv(fn, gi(fn.a1, ptr_v, -1), iv)
+    }
+}
+
+local is_disqualifying_op(op: int) -> bool = op == IR[#div]
+    || op == IR[#mod]
+    || op == IR[#fdiv]
+    || op == IR[#fsqrt]
+    || op == IR[#call]
+    || op == IR[#call_indirect]
+    || op == IR[#call_word]
+    || op == IR[#tail_call]
+    || op == IR[#tail_call_indirect]
+    || op == IR[#wipe];
+
+local has_f64_param(fn: IrFunc) -> bool = loop i {
+    initial .hit = false;
+    while i < fn.ops.len && !hit;
+    hit' = gi(fn.ops, i, -1) == IR[#param] && gi(fn.types, i, -1) == TY[#f64];
+}.hit;
+
+local is_addr_calc(fn: IrFunc, idx: int, iv: int) -> bool {
+    op = gi(fn.ops, idx, -1);
+    op == IR[#shl] && gi(fn.a0, idx, -1) == iv
+        || op == IR[#mul] && (gi(fn.a0, idx, -1) == iv || gi(fn.a1, idx, -1) == iv)
+        || op == IR[#add] && classify_addr_stride(fn, idx, iv) != 0
+}
+
+local is_mem_op(op: int) -> bool = op == IR[#load_f64]
+    || op == IR[#store_f64]
+    || op == IR[#load_i64]
+    || op == IR[#store_i64];
+
+local scan_mem_step(fn: IrFunc, iv: int, idx: int, op: int, s: BodyScan) -> BodyScan {
+    sb = classify_addr_stride(fn, gi(fn.a0, idx, -1), iv);
+    if sb == 0 || gi(fn.imm, idx, 0) != 0 { s with { non_affine = true } } else {
+        is_str = sb > 8 || sb == -2;
+        is_ld = op == IR[#load_f64] || op == IR[#load_i64];
+        is_st = op == IR[#store_f64] || op == IR[#store_i64];
+        s with {
+            stride_bytes = if is_str then sb else s.stride_bytes,
+            f64_lds = s.f64_lds + (if op == IR[#load_f64] then 1 else 0),
+            f64_sts = s.f64_sts + (if op == IR[#store_f64] then 1 else 0),
+            i64_lds = s.i64_lds + (if op == IR[#load_i64] then 1 else 0),
+            i64_sts = s.i64_sts + (if op == IR[#store_i64] then 1 else 0),
+            strided_lds = s.strided_lds + (if is_str && is_ld then 1 else 0),
+            strided_sts = s.strided_sts + (if is_str && is_st then 1 else 0),
+        }
+    }
+}
+
+local scan_compute_step(op: int, s: BodyScan) -> BodyScan = s with {
+    fadd_n = s.fadd_n + (if op == IR[#fadd] then 1 else 0),
+    fsub_n = s.fsub_n + (if op == IR[#fsub] then 1 else 0),
+    fmul_n = s.fmul_n + (if op == IR[#fmul] then 1 else 0),
+    fma_n = s.fma_n + (if op == IR[#fma] then 1 else 0),
+    iadd_n = s.iadd_n + (if op == IR[#add] then 1 else 0),
+    isub_n = s.isub_n + (if op == IR[#sub] then 1 else 0),
+    imul_n = s.imul_n + (if op == IR[#mul] then 1 else 0),
+    iand_n = s.iand_n + (if op == IR[#and] then 1 else 0),
+    ishr_n = s.ishr_n + (if op == IR[#shr] || op == IR[#sar] then 1 else 0),
+    icmp_n = s.icmp_n + (if op == IR[#cmp] then 1 else 0),
+};
+
+/// Scans all instructions in [lb.body] to gather memory access strides and compute op counts.
+scan_rvv_loop_body(fn: IrFunc, lb: LoopBounds) -> BodyScan {
+    st = gi(fn.block_start, lb.body, 0);
+    ln = gi(fn.block_len, lb.body, 0);
+    iv = lb.iv_vreg;
+    init = BodyScan(
+        has_secret: ir_has_secret_taint(fn),
+        disqualifying: false,
+        non_affine: false,
+        iv_step1: false,
+        f64_lds: 0,
+        f64_sts: 0,
+        i64_lds: 0,
+        i64_sts: 0,
+        strided_lds: 0,
+        strided_sts: 0,
+        fadd_n: 0,
+        fsub_n: 0,
+        fmul_n: 0,
+        fma_n: 0,
+        iadd_n: 0,
+        isub_n: 0,
+        imul_n: 0,
+        iand_n: 0,
+        ishr_n: 0,
+        icmp_n: 0,
+        has_fparam: has_f64_param(fn),
+        stride_bytes: 8,
+    );
+    loop k {
+        initial .acc = init;
+        while k < ln;
+        idx = st + k;
+        op = gi(fn.ops, idx, -1);
+        x = gi(fn.a0, idx, -1);
+        y = gi(fn.a1, idx, -1);
+        is_step = op == IR[#add]
+            && (x == iv && ir_is_const_i64(fn, y, 1) || y == iv && ir_is_const_i64(fn, x, 1));
+        acc' = if is_disqualifying_op(op) { acc with { disqualifying = true } } else if is_mem_op(op) {
+            scan_mem_step(fn, iv, idx, op, acc)
+        } else if is_step { acc with { iv_step1 = true } } else if !is_addr_calc(fn, idx, iv) {
+            scan_compute_step(op, acc)
+        } else { acc };
+    }.acc
+}

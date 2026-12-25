@@ -1,0 +1,484 @@
+//! Zero-Xcode Mach-O 64-bit ARM64 Darwin relocatable `.o` emitter (`PortCaps = []`).
+//!
+//! Emits complete standalone Mach-O 64-bit relocatable object files (`MH_MAGIC_64 = 0xFEEDFACF`,
+//! `CPU_TYPE_ARM64 = 0x0100000C`, `MH_OBJECT = 1`, `LC_SEGMENT_64` with `__TEXT,__text`, `__TEXT,__const`,
+//! and optional `__DATA,__data`, `LC_BUILD_VERSION` targeting macOS 13.0, `LC_SYMTAB`, Darwin `_` symbol
+//! prefixing, and `ARM64_RELOC_UNSIGNED`/`BRANCH26`/`PAGE21`/`PAGEOFF12`/`ADDEND` relocations) while
+//! fail-closed validating Darwin `x18` platform-register reservation and 16-byte stack alignment.
+
+import consts.{A64_ENC};
+import ir.{RT_SYM};
+import isa_tiers.{append_i, gi, push_u16, push_u32, push_u64, push_zeros};
+import lower.{Arm64UnitImage};
+import lower_step.{RELOC_KIND, SYM_ID};
+import macho64_emit_helpers.{
+    ARM64_RELOC,
+    DARWIN_MACHO,
+    DarwinObjInput,
+    DarwinReloc,
+    DarwinSymbol,
+    Macho64CheckResult,
+    bytes_in_u8_range,
+    darwin_reloc_valid,
+    encode_darwin_reloc,
+    push_darwin_cstr,
+    push_fixed_16,
+    validate_darwin_stack_align,
+    validate_darwin_x18,
+};
+import obj_emit_common.{pad8};
+
+/// Result of emitting a Darwin ARM64 Mach-O 64-bit relocatable `.o` object.
+///
+/// ## Fields
+/// - [ok]: `true` when validation and emission succeeded (`bytes.len > 0`).
+/// - [bytes]: Emitted Mach-O 64-bit `.o` bytes (`[]` on failure).
+/// - [error]: `#none` on success or the specific fail-closed validation rejection atom.
+/// - [bad_offset]: Offending instruction byte offset or table index (`-1` when not applicable).
+struct Macho64EmitResult {
+    ok: bool,
+    bytes: [int],
+    error: #none
+        | #emptyCode
+        | #unalignedCode
+        | #invalidByte
+        | #x18Clobber
+        | #invalidInsn
+        | #stackUnaligned
+        | #badFrameSize
+        | #badSymbol
+        | #badReloc,
+    bad_offset: int,
+}
+
+/// Constructed Darwin string table bytes and per-symbol `n_strx` offsets.
+local struct DarwinStrtab { bytes: [int], str_offs: [int] }
+
+/// Encoded Mach-O relocation buffers and counts per section (`__text`, `__const`, `__data`).
+local struct DarwinRelocPack {
+    text_bytes: [int],
+    text_cnt: int,
+    const_bytes: [int],
+    const_cnt: int,
+    data_bytes: [int],
+    data_cnt: int,
+}
+
+/// Precomputed Mach-O 64-bit relocatable object layout offsets and sizes.
+local struct Macho64Layout {
+    has_data: bool,
+    nsects: int,
+    seg_cmd_sz: int,
+    sizeofcmds: int,
+    text_off: int,
+    text_pad: int,
+    const_addr: int,
+    const_off: int,
+    const_pad: int,
+    data_addr: int,
+    data_off: int,
+    data_pad: int,
+    seg_sz: int,
+    text_rel_off: int,
+    const_rel_off: int,
+    data_rel_off: int,
+    sym_off: int,
+    str_off: int,
+}
+
+/// Constructs a fail-closed error [Macho64EmitResult].
+local emit_err(
+    err: #none
+        | #emptyCode
+        | #unalignedCode
+        | #invalidByte
+        | #x18Clobber
+        | #invalidInsn
+        | #stackUnaligned
+        | #badFrameSize
+        | #badSymbol
+        | #badReloc,
+    bad_offset: int,
+) -> Macho64EmitResult = Macho64EmitResult(ok: false, bytes: [], error: err, bad_offset:);
+
+/// Maps a [Macho64CheckResult] failure reason to its corresponding [Macho64EmitResult] error.
+local check_to_err(r: Macho64CheckResult) -> Macho64EmitResult {
+    err = match r.reason {
+        #x18Clobber -> #x18Clobber,
+        #invalidInsn -> #invalidInsn,
+        #unalignedCode -> #unalignedCode,
+        #stackUnaligned -> #stackUnaligned,
+        #badFrameSize -> #badFrameSize,
+        #ok -> #none,
+    };
+    emit_err(err, r.bad_offset)
+}
+
+/// Validates all [DarwinSymbol] entries against active section counts and byte lengths.
+local validate_symbols(
+    syms: [DarwinSymbol],
+    nsects: int,
+    code_len: int,
+    ro_len: int,
+    data_len: int,
+) -> int = loop i {
+    initial .bad = -1;
+    while i < syms.len && bad < 0;
+    s = syms[i]
+        else #outOfBounds -> @sentinel DarwinSymbol(name: "", section: -1, value: -1, is_extern: false);
+    sec_ok = s.section >= DARWIN_MACHO[#sect_undef] && s.section <= nsects;
+    val_ok = if s.section == DARWIN_MACHO[#sect_undef] { s.value == 0 && s.is_extern } else if s.section
+        == DARWIN_MACHO[#sect_text] {
+        s.value >= 0 && s.value <= code_len && s.value mod A64_ENC[#insn_bytes] == 0
+    } else if s.section == DARWIN_MACHO[#sect_const] { s.value >= 0 && s.value <= ro_len } else {
+        s.value >= 0 && s.value <= data_len
+    };
+    if s.name.byte_len == 0 || !sec_ok || !val_ok {
+        bad' = i;
+    };
+}.bad;
+
+/// Validates all [DarwinReloc] entries, returning the index of the first invalid entry or `-1`.
+local validate_relocs(
+    relocs: [DarwinReloc],
+    code_len: int,
+    ro_len: int,
+    data_len: int,
+    sym_cnt: int,
+) -> int = loop i {
+    initial .bad = -1;
+    while i < relocs.len && bad < 0;
+    rel = relocs[i]
+        else #outOfBounds -> @sentinel DarwinReloc(
+            section: -1,
+            offset: -1,
+            rtype: -1,
+            sym_idx: -1,
+            addend: 0,
+        );
+    if !darwin_reloc_valid(rel, code_len, rodata_len: ro_len, data_len:, sym_cnt:) {
+        bad' = i;
+    };
+}.bad;
+
+/// Builds the Darwin `_`-prefixed string table (leading NUL byte followed by NUL-terminated symbols).
+local build_darwin_strtab(syms: [DarwinSymbol]) -> DarwinStrtab {
+    st = loop i {
+        initial .buf: [int] = [0];
+        initial .offs: [int] = [];
+        while i < syms.len;
+        s = syms[i]
+            else #outOfBounds -> @sentinel DarwinSymbol(name: "", section: 0, value: 0, is_extern: false);
+        offs*.push(buf.len);
+        buf' = push_darwin_cstr(buf, s.name);
+    };
+    DarwinStrtab(bytes: st.buf, str_offs: st.offs)
+}
+
+/// Encodes all relocation entries partitioned by section (`__text`, `__const`, `__data`).
+local pack_section_relocs(relocs: [DarwinReloc]) -> DarwinRelocPack {
+    st = loop i {
+        initial .tb: [int] = [];
+        initial .tc = 0;
+        initial .cb: [int] = [];
+        initial .cc = 0;
+        initial .db: [int] = [];
+        initial .dc = 0;
+        while i < relocs.len;
+        rel = relocs[i]
+            else #outOfBounds -> @sentinel DarwinReloc(
+                section: 0,
+                offset: 0,
+                rtype: 0,
+                sym_idx: 0,
+                addend: 0,
+            );
+        if rel.section == DARWIN_MACHO[#sect_text] {
+            (nb, n) = encode_darwin_reloc(tb, rel);
+            tb' = nb;
+            tc' = tc + n;
+        } else if rel.section == DARWIN_MACHO[#sect_const] {
+            (nb, n) = encode_darwin_reloc(cb, rel);
+            cb' = nb;
+            cc' = cc + n;
+        } else {
+            (nb, n) = encode_darwin_reloc(db, rel);
+            db' = nb;
+            dc' = dc + n;
+        };
+    };
+    DarwinRelocPack(
+        text_bytes: st.tb,
+        text_cnt: st.tc,
+        const_bytes: st.cb,
+        const_cnt: st.cc,
+        data_bytes: st.db,
+        data_cnt: st.dc,
+    )
+}
+
+/// Appends one 80-byte Mach-O `section_64` header onto [buf].
+local emit_sect64(
+    buf: [int],
+    sect: Utf8String,
+    seg: Utf8String,
+    addr: int,
+    size: int,
+    file_off: int,
+    align_log2: int,
+    reloff: int,
+    nreloc: int,
+    flags: int,
+) -> [int] {
+    b0 = push_fixed_16(push_fixed_16(buf, sect), seg);
+    b1 = push_u32(push_u32(push_u64(push_u64(b0, addr), size), file_off), align_log2);
+    b2 = push_u32(push_u32(push_u32(b1, reloff), nreloc), flags);
+    push_u32(push_u32(push_u32(b2, 0), 0), 0)
+}
+
+/// Appends one 16-byte `nlist_64` symbol entry onto [buf].
+local emit_nlist64(buf: [int], strx: int, n_type: int, n_sect: int, value: int) -> [int] = push_u64(
+    push_u16(push_u32(buf, strx).push(n_type).push(n_sect), 0),
+    value,
+);
+
+/// Computes all aligned section, relocation, symbol-table, and string-table offsets for [inp].
+local plan_macho64_layout(inp: DarwinObjInput, rp: DarwinRelocPack) -> Macho64Layout {
+    has_data = inp.data.len > 0;
+    nsects = if has_data then DARWIN_MACHO[#sect_data] else DARWIN_MACHO[#sect_const];
+    seg_cmd_sz = DARWIN_MACHO[#seg64_hdr_size] + nsects * DARWIN_MACHO[#sect64_size];
+    sizeofcmds = seg_cmd_sz + DARWIN_MACHO[#lc_build_version_size] + DARWIN_MACHO[#lc_symtab_size];
+    text_off = DARWIN_MACHO[#hdr_size] + sizeofcmds;
+    text_pad = pad8(inp.code.len);
+    const_addr = inp.code.len + text_pad;
+    const_off = text_off + const_addr;
+    const_pad = pad8(inp.rodata.len);
+    data_addr = const_addr + inp.rodata.len + const_pad;
+    data_off = text_off + data_addr;
+    data_pad = if has_data then pad8(inp.data.len) else 0;
+    seg_sz = if has_data then data_addr + inp.data.len else const_addr + inp.rodata.len;
+    text_rel_off = if has_data then data_off + inp.data.len + data_pad else const_off
+        + inp.rodata.len
+        + const_pad;
+    const_rel_off = text_rel_off + rp.text_bytes.len;
+    data_rel_off = const_rel_off + rp.const_bytes.len;
+    sym_off = data_rel_off + rp.data_bytes.len;
+    str_off = sym_off + inp.symbols.len * DARWIN_MACHO[#nlist64_size];
+    Macho64Layout(
+        has_data:,
+        nsects:,
+        seg_cmd_sz:,
+        sizeofcmds:,
+        text_off:,
+        text_pad:,
+        const_addr:,
+        const_off:,
+        const_pad:,
+        data_addr:,
+        data_off:,
+        data_pad:,
+        seg_sz:,
+        text_rel_off:,
+        const_rel_off:,
+        data_rel_off:,
+        sym_off:,
+        str_off:,
+    )
+}
+
+/// Emits `mach_header_64`, `LC_SEGMENT_64` with all `section_64` headers, `LC_BUILD_VERSION` (macOS 13.0),
+/// and `LC_SYMTAB`.
+local emit_macho64_headers(
+    inp: DarwinObjInput,
+    lo: Macho64Layout,
+    rp: DarwinRelocPack,
+    str_len: int,
+) -> [int] {
+    h0 = push_u32(
+        push_u32(
+            push_u32(push_u32([], DARWIN_MACHO[#magic64]), DARWIN_MACHO[#cpu_type_arm64]),
+            DARWIN_MACHO[#cpu_subtype_arm64_all],
+        ),
+        DARWIN_MACHO[#mh_object],
+    );
+    h1 = push_u32(
+        push_u32(
+            push_u32(push_u32(h0, DARWIN_MACHO[#ncmds]), lo.sizeofcmds),
+            DARWIN_MACHO[#mh_subsections_via_symbols],
+        ),
+        0,
+    );
+    s0 = push_zeros(
+        push_u32(push_u32(h1, DARWIN_MACHO[#lc_segment_64]), lo.seg_cmd_sz),
+        DARWIN_MACHO[#name_field_len],
+    );
+    s1 = push_u64(push_u64(push_u64(push_u64(s0, 0), lo.seg_sz), lo.text_off), lo.seg_sz);
+    s2 = push_u32(
+        push_u32(push_u32(push_u32(s1, DARWIN_MACHO[#vm_prot_rwx]), DARWIN_MACHO[#vm_prot_rwx]), lo.nsects),
+        0,
+    );
+    sec_t = emit_sect64(
+        s2,
+        "__text",
+        "__TEXT",
+        0,
+        inp.code.len,
+        lo.text_off,
+        DARWIN_MACHO[#sect_align_4],
+        if rp.text_cnt > 0 then lo.text_rel_off else 0,
+        rp.text_cnt,
+        DARWIN_MACHO[#s_attr_pure_some_code],
+    );
+    sec_c = emit_sect64(
+        sec_t,
+        "__const",
+        "__TEXT",
+        lo.const_addr,
+        inp.rodata.len,
+        lo.const_off,
+        DARWIN_MACHO[#sect_align_8],
+        if rp.const_cnt > 0 then lo.const_rel_off else 0,
+        rp.const_cnt,
+        DARWIN_MACHO[#s_regular],
+    );
+    sec_all = if lo.has_data {
+        emit_sect64(
+            sec_c,
+            "__data",
+            "__DATA",
+            lo.data_addr,
+            inp.data.len,
+            lo.data_off,
+            DARWIN_MACHO[#sect_align_8],
+            if rp.data_cnt > 0 then lo.data_rel_off else 0,
+            rp.data_cnt,
+            DARWIN_MACHO[#s_regular],
+        )
+    } else { sec_c };
+    bv0 = push_u32(
+        push_u32(push_u32(sec_all, DARWIN_MACHO[#lc_build_version]), DARWIN_MACHO[#lc_build_version_size]),
+        DARWIN_MACHO[#platform_macos],
+    );
+    bv1 = push_u32(push_u32(push_u32(bv0, DARWIN_MACHO[#macos_13_0]), DARWIN_MACHO[#macos_13_0]), 0);
+    st0 = push_u32(
+        push_u32(push_u32(bv1, DARWIN_MACHO[#lc_symtab]), DARWIN_MACHO[#lc_symtab_size]),
+        lo.sym_off,
+    );
+    push_u32(push_u32(push_u32(st0, inp.symbols.len), lo.str_off), str_len)
+}
+
+/// Serializes the validated [DarwinObjInput] into a complete Mach-O 64-bit ARM64 `.o` byte buffer.
+local serialize_macho64_obj(inp: DarwinObjInput) -> [int] {
+    rp = pack_section_relocs(inp.relocs);
+    st = build_darwin_strtab(inp.symbols);
+    lo = plan_macho64_layout(inp, rp);
+    b_hdr = emit_macho64_headers(inp, lo, rp, st.bytes.len);
+    b_ro = push_zeros(append_i(push_zeros(append_i(b_hdr, inp.code), lo.text_pad), inp.rodata), lo.const_pad);
+    b_pay = if lo.has_data then push_zeros(append_i(b_ro, inp.data), lo.data_pad) else b_ro;
+    b_rel = append_i(append_i(append_i(b_pay, rp.text_bytes), rp.const_bytes), rp.data_bytes);
+    b_sym = loop i {
+        initial .out = b_rel;
+        while i < inp.symbols.len;
+        sym = inp.symbols[i]
+            else #outOfBounds -> @sentinel DarwinSymbol(name: "", section: 0, value: 0, is_extern: false);
+        n_type = if sym.section == DARWIN_MACHO[#sect_undef] {
+            DARWIN_MACHO[#n_ext_undef]
+        } else if sym.is_extern { DARWIN_MACHO[#n_ext_sect] } else { DARWIN_MACHO[#n_local_sect] };
+        n_val = if sym.section == DARWIN_MACHO[#sect_const] { lo.const_addr + sym.value } else if sym.section
+            == DARWIN_MACHO[#sect_data] { lo.data_addr + sym.value } else { sym.value };
+        out' = emit_nlist64(out, gi(st.str_offs, i, 0), n_type, sym.section, n_val);
+    }.out;
+    append_i(b_sym, st.bytes)
+}
+
+/// Validates and emits a standalone Darwin ARM64 Mach-O 64-bit relocatable `.o` object file (zero Xcode tools
+/// required). Fails closed on `x18` clobbers, stack misalignment, invalid instructions, or bad
+/// symbol/relocation metadata.
+emit_macho64_arm64_obj(inp: DarwinObjInput) -> Macho64EmitResult {
+    if inp.code.len < A64_ENC[#insn_bytes] { emit_err(#emptyCode, 0) } else if inp.code.len
+        mod A64_ENC[#insn_bytes]
+        != 0 { emit_err(#unalignedCode, 0) } else if !bytes_in_u8_range(inp.code)
+        || !bytes_in_u8_range(inp.rodata)
+        || !bytes_in_u8_range(inp.data) { emit_err(#invalidByte, -1) } else {
+        x18_chk = validate_darwin_x18(inp.code);
+        if !x18_chk.ok { check_to_err(x18_chk) } else {
+            stk_chk = validate_darwin_stack_align(inp.code, inp.frame_bytes);
+            if !stk_chk.ok { check_to_err(stk_chk) } else {
+                nsects = if inp.data.len > 0 then DARWIN_MACHO[#sect_data] else DARWIN_MACHO[#sect_const];
+                bad_sym = validate_symbols(inp.symbols, nsects, inp.code.len, inp.rodata.len, inp.data.len);
+                if bad_sym >= 0 { emit_err(#badSymbol, bad_sym) } else {
+                    bad_rel = validate_relocs(
+                        inp.relocs,
+                        inp.code.len,
+                        inp.rodata.len,
+                        inp.data.len,
+                        inp.symbols.len,
+                    );
+                    if bad_rel >= 0 { emit_err(#badReloc, bad_rel) } else {
+                        Macho64EmitResult(
+                            ok: true,
+                            bytes: serialize_macho64_obj(inp),
+                            error: #none,
+                            bad_offset: -1,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Maps a logical `lower.zed` relocation symbol ID to an index in the canonical single-function Darwin symbol
+/// table (`0=fn`, `1=rodata`, `2=rc_inc`, `3=rc_dec`, `4=alloc`, `5=closure_new`, `6=ext0`).
+local unit_sym_to_idx(sym_id: int) -> int = if sym_id == 0 { 0 } else if sym_id == SYM_ID[#rodata] {
+    1
+} else if sym_id == RT_SYM[#rc_inc] { 2 } else if sym_id == RT_SYM[#rc_dec] { 3 } else if sym_id
+    == RT_SYM[#alloc] { 4 } else if sym_id == RT_SYM[#closure_new] { 5 } else { 6 };
+
+/// Maps a `lower_step.RELOC_KIND` code to its Mach-O `ARM64_RELOC` code.
+local unit_kind_to_macho(rk: int) -> int = if rk == RELOC_KIND[#call26] || rk == RELOC_KIND[#jump26] {
+    ARM64_RELOC[#branch26]
+} else if rk == RELOC_KIND[#page21] { ARM64_RELOC[#page21] } else { ARM64_RELOC[#pageoff12] };
+
+/// Emits a Mach-O 64-bit ARM64 Darwin `.o` object directly from a lowered [Arm64UnitImage] and entry function
+/// name [fn_name].
+emit_macho64_from_unit_image(img: Arm64UnitImage, fn_name: Utf8String) -> Macho64EmitResult = if img.status
+    != 0 { emit_err(#emptyCode, -1) } else {
+    syms = [
+        DarwinSymbol(name: fn_name, section: DARWIN_MACHO[#sect_text], value: 0, is_extern: true),
+        DarwinSymbol(name: "zed_rodata", section: DARWIN_MACHO[#sect_const], value: 0, is_extern: true),
+        DarwinSymbol(name: "zed_rt_rc_inc", section: DARWIN_MACHO[#sect_undef], value: 0, is_extern: true),
+        DarwinSymbol(name: "zed_rt_rc_dec", section: DARWIN_MACHO[#sect_undef], value: 0, is_extern: true),
+        DarwinSymbol(name: "zed_rt_alloc", section: DARWIN_MACHO[#sect_undef], value: 0, is_extern: true),
+        DarwinSymbol(
+            name: "zed_rt_closure_new",
+            section: DARWIN_MACHO[#sect_undef],
+            value: 0,
+            is_extern: true,
+        ),
+        DarwinSymbol(name: "zed_ext0", section: DARWIN_MACHO[#sect_undef], value: 0, is_extern: true),
+    ];
+    rels = loop i {
+        initial .out: [DarwinReloc] = [];
+        while i < img.reloc_offs.len;
+        out*.push(
+            DarwinReloc(
+                section: DARWIN_MACHO[#sect_text],
+                offset: gi(img.reloc_offs, i, 0),
+                rtype: unit_kind_to_macho(gi(img.reloc_kinds, i, 1)),
+                sym_idx: unit_sym_to_idx(gi(img.reloc_syms, i, 0)),
+                addend: gi(img.reloc_addends, i, 0),
+            ),
+        );
+    }.out;
+    emit_macho64_arm64_obj(
+        DarwinObjInput(
+            code: img.code,
+            rodata: img.rodata,
+            data: [],
+            frame_bytes: img.frame_bytes,
+            symbols: syms,
+            relocs: rels,
+        ),
+    )
+};

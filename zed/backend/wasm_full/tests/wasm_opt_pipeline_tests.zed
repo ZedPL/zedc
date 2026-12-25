@@ -1,0 +1,499 @@
+//! Self-contained pure-Zed Red-Then-Green test suite for the unified 12-pass Wasm optimization pipeline
+//! (`zed/backend/wasm_full/wasm_opt_pipeline.zed`, `PortCaps = []`).
+//!
+//! Verifies end-to-end multi-pass firing across all 12 `wasm_opt_*` passes, byte-level code shrinkage,
+//! `@cryptosafe` verbatim preservation, determinism, selective pass masking, and fail-closed errors.
+
+import consts.{WASM_ALIGN, WASM_EXT, WASM_OP, WASM_VAL};
+import leb128.{append_bytes, get_byte, push_sleb_unchecked};
+import lower.{lower_zir_module};
+import lower_ir.{
+    LowerErr,
+    ZIR_INT_MODE,
+    ZIR_OP,
+    ZirBuilder,
+    ZirFunc,
+    ZirModule,
+    zb_new,
+    zb_op,
+    zb_op1,
+    zb_op2,
+};
+import sections.{
+    ModuleValidation,
+    emit_code_section,
+    emit_export_section,
+    emit_function_section,
+    emit_type_section,
+    encode_code_body,
+    encode_export_entry,
+    encode_func_type,
+    validate_core_module,
+    wasm_core_header,
+};
+import wasm_opt_bump_hoist_helpers.{
+    BumpAllocSite,
+    BumpLoopSpec,
+    BumpOptRegion,
+    SmallStructSpec,
+    StructAccessOp,
+    StructFieldSpec,
+};
+import wasm_opt_const_prop.{WasmConstPropErr};
+import wasm_opt_i62_inline_helpers.{I62Range, i62_range_unknown};
+import wasm_opt_pipeline.{
+    WASM_OPT_PASS_IDX,
+    WasmBodyPipelineResult,
+    WasmModulePipelineResult,
+    WasmOptPipelineResult,
+    optimize_wasm_body_pipeline,
+    optimize_wasm_module_pipeline,
+    optimize_zir_to_wasm_pipeline,
+    wasm_opt_default_config,
+    wasm_opt_reduction_pct,
+    wasm_opt_tel_count,
+};
+import wasm_opt_simd128_vec.{build_canonical_scalar_loop};
+import wasm_opt_tail_call.{WasmTcoConfig};
+
+local bytes_eq(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        ok' = get_byte(a, i, -1) == get_byte(b, i, -2);
+    }.ok;
+
+local mk_tco(pc: int, rt: int) -> WasmTcoConfig = WasmTcoConfig(
+    self_fn_idx: 0,
+    param_count: pc,
+    result_type: rt,
+    fn_result_types: [rt],
+    tail_call_ext_enabled: true,
+    cryptosafe: false,
+);
+
+local dummy_loop_spec() -> BumpLoopSpec = BumpLoopSpec(
+    hp_global: 0,
+    limit_global: 1,
+    oom_func: 0,
+    base_local: 2,
+    end_local: 3,
+    trip_count: 0,
+    iter_bytes: 8,
+    iter_align: 8,
+    limit_invariant: false,
+    has_inner_grow: false,
+    has_dynamic_size: false,
+);
+
+/// Builds a sample [BumpOptRegion] with 2 coalescable bump sites and 1 non-escaping small struct.
+local mk_bump_region(is_cs: bool) -> BumpOptRegion = BumpOptRegion(
+    hp_global: 0,
+    limit_global: 1,
+    oom_func: 0,
+    base_local: 0,
+    end_local: 1,
+    next_local: 6,
+    structs: [
+        SmallStructSpec(
+            struct_id: 1,
+            ptr_local: 2,
+            total_bytes: 16,
+            align_bytes: 8,
+            fields: [
+                StructFieldSpec(offset: 0, val_type: WASM_VAL[#i64]),
+                StructFieldSpec(offset: 8, val_type: WASM_VAL[#i64]),
+            ],
+            escapes_return: false,
+            escapes_mem_store: false,
+            escapes_call: false,
+            escapes_global: false,
+            has_dynamic_offset: false,
+            has_ptr_alias: false,
+        ),
+    ],
+    accesses: [
+        StructAccessOp(kind: #store, struct_id: 1, offset: 0, val_type: WASM_VAL[#i64], val_local: 4),
+        StructAccessOp(kind: #load, struct_id: 1, offset: 0, val_type: WASM_VAL[#i64], val_local: 5),
+    ],
+    bump_sites: [
+        BumpAllocSite(
+            site_id: 0,
+            dst_local: 3,
+            size_bytes: 16,
+            align_bytes: 8,
+            has_intervening_effect: false,
+            has_control_split: false,
+        ),
+        BumpAllocSite(
+            site_id: 1,
+            dst_local: 4,
+            size_bytes: 24,
+            align_bytes: 8,
+            has_intervening_effect: false,
+            has_control_split: false,
+        ),
+    ],
+    has_loop: false,
+    loop_spec: dummy_loop_spec(),
+    is_cryptosafe: is_cs,
+);
+
+/// Builds an unreachable dead helper [ZirFunc] to trigger `wasm_opt_dce_strip` and byte shrinkage.
+local mk_dead_zir_func(seed: int) -> ZirFunc {
+    b = loop k {
+        initial .cur = zb_op1(zb_new(), ZIR_OP[#localGet], 0);
+        while k < 10;
+        cur' = zb_op(zb_op1(cur, ZIR_OP[#i64Const], seed + k * 37), ZIR_OP[#i64Xor]);
+    }.cur;
+    ZirFunc(
+        export_name: "",
+        param_types: [WASM_VAL[#i64]],
+        ret_type: WASM_VAL[#i64],
+        local_types: [],
+        ops: b.ops,
+        arg0: b.arg0,
+        arg1: b.arg1,
+    )
+}
+
+/// Builds a live exported [ZirFunc] exercising `i62_inline`, `bitops`, `select_cmov`, `loop_licm`,
+/// `mem_offset`, `stack_tee`, and post-lowering `const_prop`.
+local mk_multi_opt_head() -> ZirBuilder {
+    // Params: 0=x:i64, 1=ptr:i32. Locals: 2=tmp:i64, 3=acc:i64, 4=iv:i32.
+    b0 = zb_new();
+    // 1) Checked i64Add (x + 5) -> stripped by wasm_opt_i62_inline
+    b1 = zb_op2(
+        zb_op1(zb_op1(b0, ZIR_OP[#localGet], 0), ZIR_OP[#i64Const], 5),
+        ZIR_OP[#i64Add],
+        0,
+        ZIR_INT_MODE[#checked],
+    );
+    // 2) local.set 2; local.get 2 -> fused by wasm_opt_stack_tee
+    b2 = zb_op1(zb_op1(b1, ZIR_OP[#localSet], 2), ZIR_OP[#localGet], 2);
+    // 3) Rotate-left (tmp << 7) | (tmp >>> 57) -> folded by wasm_opt_bitops
+    b3 = zb_op(
+        zb_op(
+            zb_op1(
+                zb_op1(zb_op(zb_op1(b2, ZIR_OP[#i64Const], 7), ZIR_OP[#i64Shl]), ZIR_OP[#localGet], 2),
+                ZIR_OP[#i64Const],
+                57,
+            ),
+            ZIR_OP[#i64ShrU],
+        ),
+        ZIR_OP[#i64Or],
+    );
+    // 4) Short if/else diamond -> collapsed by wasm_opt_select_cmov
+    b4 = zb_op(
+        zb_op(
+            zb_op1(
+                zb_op(
+                    zb_op1(
+                        zb_op1(
+                            zb_op(zb_op1(b3, ZIR_OP[#localGet], 0), ZIR_OP[#i64Eqz]),
+                            ZIR_OP[#if],
+                            WASM_VAL[#i64],
+                        ),
+                        ZIR_OP[#i64Const],
+                        11,
+                    ),
+                    ZIR_OP[#else],
+                ),
+                ZIR_OP[#i64Const],
+                22,
+            ),
+            ZIR_OP[#end],
+        ),
+        ZIR_OP[#i64Add],
+    );
+    b4
+}
+
+local mk_multi_opt_main_func() -> ZirFunc {
+    b4 = mk_multi_opt_head();
+    // 5) Loop with invariant large constant 100000 -> hoisted by wasm_opt_loop_licm
+    b5 = zb_op1(zb_op1(b4, ZIR_OP[#localSet], 3), ZIR_OP[#i32Const], 0);
+    b6 = zb_op1(zb_op1(b5, ZIR_OP[#localSet], 4), ZIR_OP[#loop], WASM_VAL[#blockVoid]);
+    b7 = zb_op(zb_op1(zb_op1(b6, ZIR_OP[#localGet], 3), ZIR_OP[#i64Const], 100000), ZIR_OP[#i64Add]);
+    b8 = zb_op(
+        zb_op1(zb_op1(zb_op1(b7, ZIR_OP[#localSet], 3), ZIR_OP[#localGet], 4), ZIR_OP[#i32Const], 1),
+        ZIR_OP[#i32Add],
+    );
+    b9 = zb_op1(zb_op1(b8, ZIR_OP[#localTee], 4), ZIR_OP[#i32Const], 4);
+    b10 = zb_op(zb_op1(zb_op(b9, ZIR_OP[#i32LtS]), ZIR_OP[#brIf], 0), ZIR_OP[#end]);
+    // 6) Memory load (ptr + 16) -> folded by wasm_opt_mem_offset
+    b11 = zb_op2(
+        zb_op(
+            zb_op1(zb_op1(zb_op1(b10, ZIR_OP[#localGet], 3), ZIR_OP[#localGet], 1), ZIR_OP[#i32Const], 16),
+            ZIR_OP[#i32Add],
+        ),
+        ZIR_OP[#i64Load],
+        WASM_ALIGN[#a8],
+        0,
+    );
+    // 7) Constant expression (10 + 20) -> folded by wasm_opt_const_prop after lowering
+    b12 = zb_op(
+        zb_op(
+            zb_op1(zb_op1(zb_op(b11, ZIR_OP[#i64Add]), ZIR_OP[#i64Const], 10), ZIR_OP[#i64Const], 20),
+            ZIR_OP[#i64Add],
+        ),
+        ZIR_OP[#i64Add],
+    );
+    ZirFunc(
+        export_name: "main",
+        param_types: [WASM_VAL[#i64], WASM_VAL[#i32]],
+        ret_type: WASM_VAL[#i64],
+        local_types: [WASM_VAL[#i64], WASM_VAL[#i64], WASM_VAL[#i32]],
+        ops: b12.ops,
+        arg0: b12.arg0,
+        arg1: b12.arg1,
+    )
+}
+
+local mk_multi_opt_module() -> ZirModule = ZirModule(
+    funcs: [mk_multi_opt_main_func(), mk_dead_zir_func(101), mk_dead_zir_func(202), mk_dead_zir_func(303)],
+    use_gc: false,
+    mem_pages: 1,
+    data_bytes: [],
+    br_tables: [],
+    is_cryptosafe: false,
+);
+
+/// Test 1: End-to-end ZIR-to-Wasm multi-pass firing (9 passes) + byte shrinkage + core module validation.
+local test_zir_to_wasm_multi_pass_and_shrinkage() -> int {
+    m = mk_multi_opt_module();
+    cfg = wasm_opt_default_config(false) with {
+        fn_param_ranges = [[I62Range(known: true, lo: 0, hi: 1000), i62_range_unknown()]],
+        bump_regions = [mk_bump_region(false)],
+    };
+    match optimize_zir_to_wasm_pipeline(m, cfg) {
+        (res is WasmOptPipelineResult) -> {
+            t = res.telemetry;
+            valid = validate_core_module(res.wasm) is ModuleValidation;
+            fired_ok = wasm_opt_tel_count(t, WASM_OPT_PASS_IDX[#constProp]) > 0
+                && wasm_opt_tel_count(t, WASM_OPT_PASS_IDX[#i62Inline]) > 0
+                && wasm_opt_tel_count(t, WASM_OPT_PASS_IDX[#bitops]) > 0
+                && wasm_opt_tel_count(t, WASM_OPT_PASS_IDX[#selectCmov]) > 0
+                && wasm_opt_tel_count(t, WASM_OPT_PASS_IDX[#loopLicm]) > 0
+                && wasm_opt_tel_count(t, WASM_OPT_PASS_IDX[#memOffset]) > 0
+                && wasm_opt_tel_count(t, WASM_OPT_PASS_IDX[#bumpHoist]) > 0
+                && wasm_opt_tel_count(t, WASM_OPT_PASS_IDX[#stackTee]) > 0;
+            shrink_ok = t.bytes_after < t.bytes_before && wasm_opt_reduction_pct(t) > 0;
+            if valid && fired_ok && t.passes_fired >= 8 && shrink_ok && !t.untouched_cryptosafe then 0 else 1
+        },
+        _ -> 1,
+    }
+}
+
+/// Builds a dense 4-case `if/else` switch ladder on local 0 (`0..=3`) for `wasm_opt_br_table`.
+local mk_dense_4_switch_body() -> [int] {
+    mk_arm = (k: int, els: [int]) -> {
+        cmp = append_bytes([WASM_OP[#localGet], 0, WASM_OP[#i32Const]], push_sleb_unchecked([], k));
+        hdr = append_bytes(cmp, [WASM_OP[#i32Eq], WASM_OP[#if], WASM_VAL[#i32], WASM_OP[#i32Const]]);
+        thn = push_sleb_unchecked(hdr, (k + 1) * 10);
+        append_bytes(append_bytes(thn.push(WASM_OP[#else]), els), [WASM_OP[#end]])
+    };
+    c3 = mk_arm(3, [WASM_OP[#i32Const], 0]);
+    c2 = mk_arm(2, c3);
+    c1 = mk_arm(1, c2);
+    mk_arm(0, c1).push(WASM_OP[#end])
+}
+
+/// Builds a self-tail-recursive `(n: i64, acc: i64) -> i64` body for `wasm_opt_tail_call`.
+local mk_self_tail_body() -> [int] = [
+    WASM_OP[#localGet],
+    0,
+    WASM_OP[#i64Eqz],
+    WASM_OP[#if],
+    WASM_VAL[#i64],
+    WASM_OP[#localGet],
+    1,
+    WASM_OP[#else],
+    WASM_OP[#localGet],
+    0,
+    WASM_OP[#i64Const],
+    1,
+    WASM_OP[#i64Sub],
+    WASM_OP[#localGet],
+    1,
+    WASM_OP[#localGet],
+    0,
+    WASM_OP[#i64Add],
+    WASM_OP[#call],
+    0,
+    WASM_OP[#end],
+    WASM_OP[#end],
+];
+
+/// Test 2: Bytecode-stage passes (`const_prop` + `mem_offset` synergy, `br_table`, `simd128_vec`,
+/// `tail_call`).
+local test_bytecode_stage_remaining_passes() -> int {
+    cfg = wasm_opt_default_config(false);
+    tco_none = mk_tco(1, WASM_VAL[#i32]);
+    // A) const_prop (4 + 8 -> 12) feeding mem_offset (ptr + 12 -> offset=12) with byte shrinkage
+    synergy = [
+        WASM_OP[#localGet],
+        0,
+        WASM_OP[#i32Const],
+        4,
+        WASM_OP[#i32Const],
+        8,
+        WASM_OP[#i32Add],
+        WASM_OP[#i32Add],
+        WASM_OP[#i32Load],
+        WASM_ALIGN[#a4],
+        0,
+        WASM_OP[#end],
+    ];
+    ok_a = match optimize_wasm_body_pipeline(synergy, tco_none, cfg) {
+        (r is WasmBodyPipelineResult) -> wasm_opt_tel_count(r.telemetry, WASM_OPT_PASS_IDX[#constProp]) > 0
+            && wasm_opt_tel_count(r.telemetry, WASM_OPT_PASS_IDX[#memOffset]) > 0
+            && r.telemetry.bytes_after < r.telemetry.bytes_before,
+        _ -> false,
+    };
+    // B) br_table lowering
+    ok_b = match optimize_wasm_body_pipeline(mk_dense_4_switch_body(), tco_none, cfg) {
+        (r is WasmBodyPipelineResult) -> wasm_opt_tel_count(r.telemetry, WASM_OPT_PASS_IDX[#brTable]) > 0,
+        _ -> false,
+    };
+    // C) simd128_vec loop vectorization
+    tco_void = mk_tco(4, WASM_VAL[#blockVoid]);
+    ok_c = match optimize_wasm_body_pipeline(build_canonical_scalar_loop(#f64x2Add, false), tco_void, cfg) {
+        (r is WasmBodyPipelineResult) -> wasm_opt_tel_count(r.telemetry, WASM_OPT_PASS_IDX[#simd128Vec]) > 0,
+        _ -> false,
+    };
+    // D) tail_call self-tail loop lowering
+    tco_self = mk_tco(2, WASM_VAL[#i64]);
+    ok_d = match optimize_wasm_body_pipeline(mk_self_tail_body(), tco_self, cfg) {
+        (r is WasmBodyPipelineResult) -> wasm_opt_tel_count(r.telemetry, WASM_OPT_PASS_IDX[#tailCall]) > 0,
+        _ -> false,
+    };
+    // E) Binary module pipeline: const_prop + dce_strip (2 dead funcs stripped) + byte shrinkage
+    sec_ty = emit_type_section(1, encode_func_type([], [WASM_VAL[#i64]]));
+    sec_fn = emit_function_section([0, 0, 0]);
+    sec_ex = emit_export_section(1, encode_export_entry("main", WASM_EXT[#func], 0));
+    live_b = [0, WASM_OP[#i64Const], 10, WASM_OP[#i64Const], 20, WASM_OP[#i64Add], WASM_OP[#end]];
+    dead_b = [0, WASM_OP[#i64Const], 42, WASM_OP[#i64Const], 7, WASM_OP[#i64Mul], WASM_OP[#end]];
+    bodies = append_bytes(
+        append_bytes(encode_code_body(live_b), encode_code_body(dead_b)),
+        encode_code_body(dead_b),
+    );
+    raw_mod = append_bytes(
+        append_bytes(append_bytes(append_bytes(wasm_core_header(), sec_ty), sec_fn), sec_ex),
+        emit_code_section(3, bodies),
+    );
+    ok_e = match optimize_wasm_module_pipeline(raw_mod, cfg) {
+        (r is WasmModulePipelineResult) -> validate_core_module(r.wasm) is ModuleValidation
+            && wasm_opt_tel_count(r.telemetry, WASM_OPT_PASS_IDX[#constProp]) > 0
+            && wasm_opt_tel_count(r.telemetry, WASM_OPT_PASS_IDX[#dceStrip]) == 2
+            && r.telemetry.bytes_after < r.telemetry.bytes_before
+            && wasm_opt_reduction_pct(r.telemetry) > 0,
+        _ -> false,
+    };
+    if ok_a && ok_b && ok_c && ok_d && ok_e then 0 else 2
+}
+
+/// Builds a `@cryptosafe`-legal [ZirModule] with constant folding, stack tee, and dead helper opportunities.
+local mk_cryptosafe_module(is_cs: bool) -> ZirModule {
+    b0 = zb_op1(zb_op1(zb_op1(zb_new(), ZIR_OP[#localGet], 0), ZIR_OP[#localSet], 1), ZIR_OP[#localGet], 1);
+    b = zb_op(
+        zb_op(zb_op1(zb_op1(b0, ZIR_OP[#i64Const], 7), ZIR_OP[#i64Const], 9), ZIR_OP[#i64Add]),
+        ZIR_OP[#i64Xor],
+    );
+    main_f = ZirFunc(
+        export_name: "ct_main",
+        param_types: [WASM_VAL[#i64]],
+        ret_type: WASM_VAL[#i64],
+        local_types: [WASM_VAL[#i64]],
+        ops: b.ops,
+        arg0: b.arg0,
+        arg1: b.arg1,
+    );
+    ZirModule(
+        funcs: [main_f, mk_dead_zir_func(77)],
+        use_gc: false,
+        mem_pages: 0,
+        data_bytes: [],
+        br_tables: [],
+        is_cryptosafe: is_cs,
+    )
+}
+
+/// Test 3: `@cryptosafe` preservation across module flag, config flag, body stage, and binary module stage.
+local test_cryptosafe_preservation() -> int {
+    cs_mod = mk_cryptosafe_module(true);
+    cfg_open = wasm_opt_default_config(false) with { bump_regions = [mk_bump_region(false)] };
+    cfg_cs = wasm_opt_default_config(true) with { bump_regions = [mk_bump_region(false)] };
+    ok_mod_flag = match (lower_zir_module(cs_mod), optimize_zir_to_wasm_pipeline(cs_mod, cfg_open)) {
+        (unopt, (r is WasmOptPipelineResult)) -> bytes_eq(unopt, r.wasm)
+            && r.telemetry.untouched_cryptosafe
+            && r.telemetry.passes_fired == 0
+            && r.telemetry.total_rewrites == 0
+            && r.telemetry.bytes_before == r.telemetry.bytes_after
+            && r.bump_results.len == 1
+            && r.bump_results[0].untouched_cryptosafe,
+        _ -> false,
+    };
+    plain_mod = mk_cryptosafe_module(false);
+    ok_cfg_flag = match (lower_zir_module(plain_mod), optimize_zir_to_wasm_pipeline(plain_mod, cfg_cs)) {
+        (unopt, (r is WasmOptPipelineResult)) -> bytes_eq(unopt, r.wasm)
+            && r.telemetry.untouched_cryptosafe
+            && r.telemetry.passes_fired == 0
+            && r.telemetry.total_rewrites == 0,
+        _ -> false,
+    };
+    tco = mk_tco(2, WASM_VAL[#i64]);
+    raw_body = mk_self_tail_body();
+    ok_body = match optimize_wasm_body_pipeline(raw_body, tco, cfg_cs) {
+        (r is WasmBodyPipelineResult) -> bytes_eq(raw_body, r.code)
+            && r.telemetry.untouched_cryptosafe
+            && r.telemetry.passes_fired == 0,
+        _ -> false,
+    };
+    ok_bin = match lower_zir_module(plain_mod) {
+        (e is LowerErr) -> false,
+        unopt -> match optimize_wasm_module_pipeline(unopt, cfg_cs) {
+            (r is WasmModulePipelineResult) -> bytes_eq(unopt, r.wasm)
+                && r.telemetry.untouched_cryptosafe
+                && r.telemetry.passes_fired == 0,
+            _ -> false,
+        },
+    };
+    if ok_mod_flag && ok_cfg_flag && ok_body && ok_bin then 0 else 4
+}
+
+/// Test 4: Determinism across repeated runs, zero pass_mask control, and fail-closed invalid inputs.
+local test_determinism_mask_and_fail_closed() -> int {
+    m = mk_multi_opt_module();
+    cfg = wasm_opt_default_config(false) with {
+        fn_param_ranges = [[I62Range(known: true, lo: 0, hi: 1000), i62_range_unknown()]],
+        bump_regions = [mk_bump_region(false)],
+    };
+    det_ok = match (optimize_zir_to_wasm_pipeline(m, cfg), optimize_zir_to_wasm_pipeline(m, cfg)) {
+        ((r1 is WasmOptPipelineResult), (r2 is WasmOptPipelineResult)) -> bytes_eq(r1.wasm, r2.wasm)
+            && bytes_eq(r1.telemetry.pass_counts, r2.telemetry.pass_counts)
+            && r1.telemetry.passes_fired == r2.telemetry.passes_fired
+            && r1.telemetry.total_rewrites == r2.telemetry.total_rewrites
+            && r1.telemetry.bytes_before == r2.telemetry.bytes_before
+            && r1.telemetry.bytes_after == r2.telemetry.bytes_after,
+        _ -> false,
+    };
+    cfg_zero = cfg with { pass_mask = 0 };
+    zero_ok = match optimize_zir_to_wasm_pipeline(m, cfg_zero) {
+        (r is WasmOptPipelineResult) -> r.telemetry.passes_fired == 0 && r.telemetry.total_rewrites == 0,
+        _ -> false,
+    };
+    e1 = optimize_wasm_module_pipeline([], cfg) is #wasmPipelineInvalidModule;
+    e2 = optimize_wasm_module_pipeline([1, 2, 3, 4], cfg) is #wasmPipelineInvalidModule;
+    tco = mk_tco(0, WASM_VAL[#blockVoid]);
+    e3 = optimize_wasm_body_pipeline([0xFF], tco, cfg) is WasmConstPropErr;
+    if det_ok && zero_ok && e1 && e2 && e3 then 0 else 8
+}
+
+main() -> int {
+    r1 = test_zir_to_wasm_multi_pass_and_shrinkage();
+    r2 = test_bytecode_stage_remaining_passes();
+    r3 = test_cryptosafe_preservation();
+    r4 = test_determinism_mask_and_fail_closed();
+    r1 + r2 + r3 + r4
+}

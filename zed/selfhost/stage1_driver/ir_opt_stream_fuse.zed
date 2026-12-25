@@ -1,0 +1,489 @@
+//! Wave O28 Algebraic Catamorphism & Producer-Consumer Loop Deforestation Pass (`PortCaps = []`).
+//!
+//! Fuses a temporary array-producing loop (`L1`: `s1_arr_empty` + `s1_arr_push_rc` or presized
+//! `s1_heap_alloc` + direct `store_i64`/`store_f64` + `s1_arr_from_words_rc`) followed immediately by a
+//! single-consumer fold or map loop (`L2`) into one zero-allocation fused loop `L_fused`. Iterates to a fixed
+//! point (up to 4 rounds per function) so `build -> map -> fold` chains deforest completely. Skips
+//! `@cryptosafe` functions verbatim and validates every rewrite fail-closed via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_validate};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like};
+import stage1_driver.ir_opt_stream_fuse_helpers.{
+    FusePlan,
+    ProdLoop,
+    SF_MODE,
+    SF_REJ,
+    SfCtx,
+    PredInfo,
+    sf_count_uses,
+    sf_empty_plan,
+    sf_ext_name,
+    sf_has_bp,
+    sf_in_l1,
+    sf_is_add_one,
+    sf_is_arr_len_rd,
+    sf_is_const_i64,
+    sf_is_pure_scalar,
+    sf_match_prod_loop,
+    sf_phi_src_from,
+    sf_scan_uses,
+    sf_term_idx,
+    sf_uses_l1_val,
+};
+
+local SF_K = { #max_rounds -> 4, #min_blocks -> 6 };
+
+/// Summary counters returned by [optimize_stream_fuse_fn] and [optimize_stream_fuse_workspace].
+struct StreamFuseStats {
+    loops_fused: int,
+    allocs_eliminated: int,
+    rc_ops_eliminated: int,
+    mem_ops_eliminated: int,
+    rejected_escape: int,
+    rejected_side_effect: int,
+    fns_skipped_cryptosafe: int,
+}
+
+local mk_st(
+    lf: int,
+    al: int,
+    rc: int,
+    mo: int,
+    re: int,
+    rs: int,
+    sk: int,
+) -> StreamFuseStats = StreamFuseStats(
+    loops_fused: lf,
+    allocs_eliminated: al,
+    rc_ops_eliminated: rc,
+    mem_ops_eliminated: mo,
+    rejected_escape: re,
+    rejected_side_effect: rs,
+    fns_skipped_cryptosafe: sk,
+);
+
+/// Returns a zeroed [StreamFuseStats] record.
+stream_fuse_stats_zero() -> StreamFuseStats = mk_st(0, 0, 0, 0, 0, 0, 0);
+
+local add_st(a: StreamFuseStats, b: StreamFuseStats) -> StreamFuseStats = mk_st(
+    a.loops_fused + b.loops_fused,
+    a.allocs_eliminated + b.allocs_eliminated,
+    a.rc_ops_eliminated + b.rc_ops_eliminated,
+    a.mem_ops_eliminated + b.mem_ops_eliminated,
+    a.rejected_escape + b.rejected_escape,
+    a.rejected_side_effect + b.rejected_side_effect,
+    a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+);
+
+local add_pred(pi: PredInfo, src: int, dst: int, nb: int) -> PredInfo = if dst < 0 || dst >= nb { pi } else {
+    c = gi(pi.cnt, dst, 0);
+    PredInfo(
+        cnt: si(pi.cnt, dst, c + 1),
+        p0: if c == 0 then si(pi.p0, dst, src) else pi.p0,
+        p1: if c == 1 then si(pi.p1, dst, src) else pi.p1,
+    )
+};
+
+/// Builds per-block predecessor info for [f].
+local build_preds(f: IrFunc) -> PredInfo {
+    nb = f.num_blocks;
+    loop b {
+        initial .pi = PredInfo(cnt: fill_ints(nb, 0), p0: fill_ints(nb, -1), p1: fill_ints(nb, -1));
+        while b < nb;
+        ti = sf_term_idx(f, b);
+        op = gi(f.ops, ti, -1);
+        pi' = if op == IR[#jmp] { add_pred(pi, b, gi(f.a0, ti, -1), nb) } else if op == IR[#br_if] {
+            add_pred(add_pred(pi, b, gi(f.a1, ti, -1), nb), b, gi(f.a2, ti, -1), nb)
+        } else { pi };
+    }.pi
+}
+
+local struct RawEmit { f: IrFunc, vm: [int] }
+
+local is_rem_blk(pr: ProdLoop, b: int) -> bool = b == pr.blks[3] || sf_in_l1(pr, b);
+
+local build_bmap(nb: int, pr: ProdLoop) -> [int] = loop b {
+    initial .bm = fill_ints(nb, -1);
+    initial .cur = 0;
+    while b < nb;
+    if !is_rem_blk(pr, b) {
+        (bm', cur') = (si(bm, b, cur), cur + 1);
+    };
+}.bm;
+
+local push_sl(dst: [int], src: [int], s: int, l: int) -> [int] = loop k {
+    initial .o = dst;
+    while k < l;
+    o' = o.push(gi(src, s + k, 0));
+}.o;
+
+local push_vec(dst: [int], xs: [int]) -> [int] = loop k {
+    initial .o = dst;
+    while k < xs.len;
+    o' = o.push(gi(xs, k, 0));
+}.o;
+
+local check_e1_b2_safe(cx: SfCtx, pr: ProdLoop, b2: int, del: [int], rds: [int]) -> bool {
+    f = cx.f;
+    (p1, h1, _, e1) = pr.blks;
+    (es, el) = (gi(f.block_start, e1, 0), gi(f.block_len, e1, 0));
+    ok_e1 = loop k {
+        initial .ok = true;
+        while k < el - 1 && ok;
+        idx = es + k;
+        if gi(del, idx, 0) == 0 {
+            op = gi(f.ops, idx, -1);
+            nm = if op == IR[#call] then sf_ext_name(cx.ex, cx.fc, gi(f.a0, idx, -1)) else "";
+            ok_o = sf_is_pure_scalar(f, idx)
+                || nm == "s1_arr_empty"
+                || nm == "s1_arr_new"
+                || nm == "s1_heap_alloc";
+            ok' = ok_o && !sf_uses_l1_val(cx, idx, pr);
+        };
+    }.ok;
+    (bs, bl) = (gi(f.block_start, b2, 0), gi(f.block_len, b2, 0));
+    ok_b2 = ok_e1
+        && loop k {
+            initial .ok = true;
+            while k < bl - 1 && ok;
+            idx = bs + k;
+            op = gi(f.ops, idx, -1);
+            if gi(rds, idx, 0) == 0 {
+                if op == IR[#call] {
+                    nm = sf_ext_name(cx.ex, cx.fc, gi(f.a0, idx, -1));
+                    if nm == "s1_int_drop" {
+                        ok' = false;
+                    } else if pr.b1_reads_mem
+                        && nm != "s1_arr_push_rc"
+                        && nm != "s1_arr_len"
+                        && nm != "s1_arr_get_unchecked"
+                        && nm != "s1_arr_get_checked" {
+                        ok' = false;
+                    };
+                } else if pr.b1_reads_mem
+                    && (op == IR[#store_i64]
+                        || op == IR[#store_f64]
+                        || op == IR[#call_indirect]
+                        || op == IR[#call_word]
+                        || op == IR[#wipe]) {
+                    ok' = false;
+                };
+            };
+        }.ok;
+    ok_b2 && ir_dom_dominates(cx.dom, p1, h1)
+}
+
+local match_fuse_plan(cx: SfCtx, pr: ProdLoop) -> FusePlan {
+    f = cx.f;
+    (_, _, _, e1) = pr.blks;
+    (_, bnd1, _) = pr.ivs;
+    (_, arr_val, _, _, _, _) = pr.vals;
+    te1 = sf_term_idx(f, e1);
+    if gi(f.ops, te1, -1) != IR[#jmp] { sf_empty_plan(SF_REJ[#none]) } else {
+        h2 = gi(f.a0, te1, -1);
+        th2 = sf_term_idx(f, h2);
+        if gi(cx.prd.cnt, h2, 0) != 2 || gi(f.ops, th2, -1) != IR[#br_if] {
+            sf_empty_plan(SF_REJ[#none])
+        } else {
+            (c2, b2, e2) = (gi(f.a0, th2, -1), gi(f.a1, th2, -1), gi(f.a2, th2, -1));
+            tb2 = sf_term_idx(f, b2);
+            ok_l2 = b2 != h2
+                && e2 != h2
+                && b2 != e2
+                && !sf_in_l1(pr, h2)
+                && !sf_in_l1(pr, b2)
+                && gi(cx.prd.cnt, b2, 0) == 1
+                && !sf_has_bp(f, b2)
+                && gi(f.ops, tb2, -1) == IR[#jmp]
+                && gi(f.a0, tb2, -1) == h2
+                && gi(f.ops, c2, -1) == IR[#cmp]
+                && gi(f.a2, c2, -1) == CC[#l]
+                && gi(f.imm, c2, 0) == 0;
+            if !ok_l2 { sf_empty_plan(SF_REJ[#none]) } else {
+                (i2, bnd2) = (gi(f.a0, c2, -1), gi(f.a1, c2, -1));
+                ok_i2 = gi(f.ops, i2, -1) == IR[#block_param]
+                    && gi(cx.vb, i2, -1) == h2
+                    && sf_is_const_i64(f, sf_phi_src_from(f, e1, i2), 0)
+                    && sf_is_add_one(f, sf_phi_src_from(f, b2, i2), i2);
+                same_b = bnd2 == bnd1
+                    || gi(f.ops, bnd2, -1) == IR[#const_i64]
+                        && gi(f.ops, bnd1, -1) == IR[#const_i64]
+                        && gi(f.imm, bnd2, 0) == gi(f.imm, bnd1, 0)
+                    || sf_is_arr_len_rd(cx, bnd2, arr_val);
+                if !ok_i2 || !same_b { sf_empty_plan(SF_REJ[#none]) } else {
+                    (rst, del, rds, rc_d, m_ops) = sf_scan_uses(cx, pr, (b2, e2, i2, c2));
+                    if rst != SF_REJ[#ok] { sf_empty_plan(rst) } else if !check_e1_b2_safe(
+                        cx,
+                        pr,
+                        b2,
+                        del,
+                        rds,
+                    ) { sf_empty_plan(SF_REJ[#side_effect]) } else {
+                        FusePlan(
+                            status: SF_REJ[#ok],
+                            prod: pr,
+                            c2: (h2, b2, e2, i2, bnd2, c2),
+                            del_mask: del,
+                            read_mask: rds,
+                            rc_drops: rc_d,
+                            mem_ops: m_ops + 1,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+local emit_raw_inst(re: RawEmit, src: IrFunc, idx: int, bmap: [int], ovr_a1: int, use_ovr: bool) -> RawEmit {
+    (op, u0, u1, u2) = (gi(src.ops, idx, -1), gi(src.a0, idx, -1), gi(src.a1, idx, -1), gi(src.a2, idx, -1));
+    r0 = if op == IR[#jmp] then gi(bmap, u0, u0) else u0;
+    r1 = if use_ovr { ovr_a1 } else if op == IR[#br_if] { gi(bmap, u1, u1) } else { u1 };
+    r2 = if op == IR[#br_if] then gi(bmap, u2, u2) else u2;
+    (ca, jm) = (ir_uses_call_args(op), op == IR[#jmp]);
+    nid = re.f.ops.len;
+    f1 = re.f with {
+        ops = re.f.ops.push(op),
+        types = re.f.types.push(gi(src.types, idx, 0)),
+        a0 = re.f.a0.push(r0),
+        a1 = re.f.a1.push(if ca then re.f.call_args.len else if jm then re.f.phi_dsts.len else r1),
+        a2 = re.f.a2.push(if ca || jm then u2 else r2),
+        imm = re.f.imm.push(gi(src.imm, idx, 0)),
+        secret = re.f.secret.push(gi(src.secret, idx, 0)),
+        call_args = if ca then push_sl(re.f.call_args, src.call_args, u1, u2) else re.f.call_args,
+        phi_dsts = if jm then push_sl(re.f.phi_dsts, src.phi_dsts, u1, u2) else re.f.phi_dsts,
+        phi_srcs = if jm then push_sl(re.f.phi_srcs, src.phi_srcs, u1, u2) else re.f.phi_srcs,
+    };
+    RawEmit(f: f1, vm: si(re.vm, idx, nid))
+}
+
+local emit_fused_jmp(re: RawEmit, src: IrFunc, base_j: int, tgt: int, ed: [int], es: [int]) -> RawEmit {
+    (ps, pl) = (gi(src.a1, base_j, 0), gi(src.a2, base_j, 0));
+    f1 = re.f with {
+        ops = re.f.ops.push(IR[#jmp]),
+        types = re.f.types.push(0),
+        a0 = re.f.a0.push(tgt),
+        a1 = re.f.a1.push(re.f.phi_dsts.len),
+        a2 = re.f.a2.push(pl + ed.len),
+        imm = re.f.imm.push(0),
+        secret = re.f.secret.push(0),
+        phi_dsts = push_vec(push_sl(re.f.phi_dsts, src.phi_dsts, ps, pl), ed),
+        phi_srcs = push_vec(push_sl(re.f.phi_srcs, src.phi_srcs, ps, pl), es),
+    };
+    RawEmit(f: f1, vm: re.vm)
+}
+
+local emit_kept(re0: RawEmit, f: IrFunc, del: [int], bmap: [int], s: int, cnt: int) -> RawEmit = loop k {
+    initial .r = re0;
+    while k < cnt;
+    idx = s + k;
+    if gi(del, idx, 0) == 0 {
+        r' = emit_raw_inst(r, f, idx, bmap, 0, false);
+    };
+}.r;
+
+local emit_p1_blk(re0: RawEmit, f: IrFunc, pl: FusePlan, bmap: [int]) -> RawEmit {
+    pr = pl.prod;
+    (p1, h1, _, e1) = pr.blks;
+    re1 = emit_kept(re0, f, pl.del_mask, bmap, gi(f.block_start, p1, 0), gi(f.block_len, p1, 0) - 1);
+    (h1s, h1l) = (gi(f.block_start, h1, 0), gi(f.block_len, h1, 0));
+    re2 = loop k {
+        initial .r = re1;
+        while k < h1l - 1;
+        idx = h1s + k;
+        op = gi(f.ops, idx, -1);
+        if op == IR[#const_i64] || op == IR[#const_f64] {
+            r' = emit_raw_inst(r, f, idx, bmap, 0, false);
+        };
+    }.r;
+    re3 = emit_kept(re2, f, pl.del_mask, bmap, gi(f.block_start, e1, 0), gi(f.block_len, e1, 0) - 1);
+    emit_fused_jmp(re3, f, sf_term_idx(f, e1), gi(bmap, pl.c2[0], 0), pr.extras[0], pr.extras[1])
+}
+
+local emit_h2_blk(re0: RawEmit, f: IrFunc, pl: FusePlan, bmap: [int]) -> RawEmit {
+    pr = pl.prod;
+    (h2, _, _, _, _, cond2) = pl.c2;
+    (h2s, h2l) = (gi(f.block_start, h2, 0), gi(f.block_len, h2, 0));
+    bp_end = loop k {
+        initial .c = 0;
+        while k < h2l && gi(f.ops, h2s + k, -1) == IR[#block_param];
+        c' = k + 1;
+    }.c;
+    re1 = loop k {
+        initial .r = re0;
+        while k < bp_end;
+        r' = emit_raw_inst(r, f, h2s + k, bmap, 0, false);
+    }.r;
+    re2 = loop k {
+        initial .r = re1;
+        while k < pr.extras[0].len;
+        r' = emit_raw_inst(r, f, gi(pr.extras[0], k, 0), bmap, 0, false);
+    }.r;
+    loop k {
+        initial .r = re2;
+        while bp_end + k < h2l;
+        idx = h2s + bp_end + k;
+        if gi(pl.del_mask, idx, 0) == 0 {
+            r' = emit_raw_inst(r, f, idx, bmap, pr.ivs[1], idx == cond2);
+        };
+    }.r
+}
+
+local is_b1_skip(f: IrFunc, pr: ProdLoop, idx: int) -> bool {
+    (_, _, b1, _) = pr.blks;
+    (_, _, _, _, _, ps) = pr.vals;
+    if idx == ps || idx == pr.ivs[2] { true } else if pr.mode == SF_MODE[#presize] {
+        st_ea = if ps >= 0 then gi(f.a0, ps, -1) else -1;
+        idx == st_ea
+            || pr.diam[0] >= 0 && gi(f.ops, idx, -1) == IR[#cmp] && gi(f.a0, sf_term_idx(f, b1), -1) == idx
+    } else { false }
+}
+
+local emit_b2_blk(re0: RawEmit, f: IrFunc, pl: FusePlan, bmap: [int]) -> RawEmit {
+    pr = pl.prod;
+    (_, _, b1, _) = pr.blks;
+    (h2, b2, _, _, _, _) = pl.c2;
+    (b1s, b1l) = (gi(f.block_start, b1, 0), gi(f.block_len, b1, 0));
+    re1 = loop k {
+        initial .r = re0;
+        while k < b1l - 1;
+        idx = b1s + k;
+        if !is_b1_skip(f, pr, idx) && gi(pl.del_mask, idx, 0) == 0 {
+            r' = emit_raw_inst(r, f, idx, bmap, 0, false);
+        };
+    }.r;
+    re2 = emit_kept(re1, f, pl.del_mask, bmap, gi(f.block_start, b2, 0), gi(f.block_len, b2, 0) - 1);
+    emit_fused_jmp(re2, f, sf_term_idx(f, b2), gi(bmap, h2, 0), pr.extras[0], pr.extras[2])
+}
+
+local remap_all_vregs(raw: IrFunc, vm: [int]) -> IrFunc {
+    n = raw.ops.len;
+    a0 = for i in 0..<n {
+        u = gi(raw.a0, i, 0);
+        if ir_uses_a0(gi(raw.ops, i, -1)) then gi(vm, u, u) else u
+    };
+    a1 = for i in 0..<n {
+        u = gi(raw.a1, i, 0);
+        if ir_uses_a1(gi(raw.ops, i, -1)) then gi(vm, u, u) else u
+    };
+    a2 = for i in 0..<n {
+        u = gi(raw.a2, i, 0);
+        if ir_uses_a2(gi(raw.ops, i, -1)) then gi(vm, u, u) else u
+    };
+    ca = for k in 0..<raw.call_args.len { gi(vm, gi(raw.call_args, k, 0), gi(raw.call_args, k, 0)) };
+    pd = for k in 0..<raw.phi_dsts.len { gi(vm, gi(raw.phi_dsts, k, 0), gi(raw.phi_dsts, k, 0)) };
+    ps = for k in 0..<raw.phi_srcs.len { gi(vm, gi(raw.phi_srcs, k, 0), gi(raw.phi_srcs, k, 0)) };
+    raw with { a0 = a0, a1 = a1, a2 = a2, call_args = ca, phi_dsts = pd, phi_srcs = ps }
+}
+
+local apply_fuse_plan(f: IrFunc, pl: FusePlan) -> IrFunc {
+    pr = pl.prod;
+    bmap = build_bmap(f.num_blocks, pr);
+    res = loop b {
+        initial .re = RawEmit(f: ir_empty_like(f), vm: fill_ints(f.ops.len, -1));
+        while b < f.num_blocks;
+        if !is_rem_blk(pr, b) {
+            ns = re.f.ops.len;
+            re1 = if b == pr.blks[0] { emit_p1_blk(re, f, pl, bmap) } else if b == pl.c2[0] {
+                emit_h2_blk(re, f, pl, bmap)
+            } else if b == pl.c2[1] { emit_b2_blk(re, f, pl, bmap) } else {
+                emit_kept(re, f, pl.del_mask, bmap, gi(f.block_start, b, 0), gi(f.block_len, b, 0))
+            };
+            f2 = re1.f with {
+                num_blocks = re1.f.num_blocks + 1,
+                block_start = re1.f.block_start.push(ns),
+                block_len = re1.f.block_len.push(re1.f.ops.len - ns),
+            };
+            re' = RawEmit(f: f2, vm: re1.vm);
+        };
+    }.re;
+    vm1 = si(res.vm, pr.ivs[0], gi(res.vm, pl.c2[3], -1));
+    elem_new = gi(vm1, pr.vals[4], -1);
+    vm2 = loop i {
+        initial .m = vm1;
+        while i < f.ops.len;
+        if gi(pl.read_mask, i, 0) != 0 {
+            m' = si(m, i, elem_new);
+        };
+    }.m;
+    remap_all_vregs(res.f, vm2)
+}
+
+local find_first_plan(f: IrFunc, ex: [Utf8String], fc: int) -> (FusePlan, int, int) = match (
+    ir_build_block_map(f),
+    ir_build_dom_tree(f),
+) {
+    (#invalidIr, _) -> (sf_empty_plan(SF_REJ[#none]), 0, 0),
+    (_, #invalidIr) -> (sf_empty_plan(SF_REJ[#none]), 0, 0),
+    (vb, dom) -> {
+        cx = SfCtx(f:, ex:, fc:, dom:, vb:, prd: build_preds(f), uses: sf_count_uses(f));
+        r = loop h1 {
+            initial .found: FusePlan = sf_empty_plan(SF_REJ[#none]);
+            initial .re = 0;
+            initial .rs = 0;
+            while h1 < f.num_blocks && found.status != SF_REJ[#ok];
+            if h1 > 0 {
+                pr = sf_match_prod_loop(cx, h1);
+                if pr.mode != SF_MODE[#none] {
+                    cand = match_fuse_plan(cx, pr);
+                    if cand.status == SF_REJ[#ok] {
+                        found' = cand;
+                    } else if cand.status == SF_REJ[#escape] {
+                        re' = re + 1;
+                    } else if cand.status == SF_REJ[#side_effect] {
+                        rs' = rs + 1;
+                    };
+                };
+            };
+        };
+        (r.found, r.re, r.rs)
+    },
+};
+
+/// Runs algebraic catamorphism & producer-consumer loop deforestation on one [IrFunc] (fail-closed).
+optimize_stream_fuse_fn(f: IrFunc, fn_cnt: int, ext_names: [Utf8String]) -> (IrFunc, StreamFuseStats) {
+    if f.cryptosafe { (f, mk_st(0, 0, 0, 0, 0, 0, 1)) } else if f.num_blocks < SF_K[#min_blocks] {
+        (f, stream_fuse_stats_zero())
+    } else {
+        r = loop rd {
+            initial .cur = f;
+            initial .st = stream_fuse_stats_zero();
+            initial .go = true;
+            while rd < SF_K[#max_rounds] && go;
+            (pl, re, rs) = find_first_plan(cur, ext_names, fn_cnt);
+            if pl.status != SF_REJ[#ok] {
+                (st', go') = (add_st(st, mk_st(0, 0, 0, 0, re, rs, 0)), false);
+            } else {
+                cand = apply_fuse_plan(cur, pl);
+                if ir_validate(cand) is [int] {
+                    cur' = cand;
+                    st' = add_st(st, mk_st(1, 1, pl.rc_drops, pl.mem_ops, re, rs, 0));
+                } else {
+                    (st', go') = (add_st(st, mk_st(0, 0, 0, 0, re, rs, 0)), false);
+                };
+            };
+        };
+        (r.cur, r.st)
+    }
+}
+
+/// Runs [optimize_stream_fuse_fn] across every function in [irs], accumulating [StreamFuseStats].
+optimize_stream_fuse_workspace(irs: [IrFunc], fn_cnt: int, ext_names: [Utf8String]) -> (
+    [IrFunc],
+    StreamFuseStats,
+) {
+    r = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = stream_fuse_stats_zero();
+        while i < irs.len;
+        (f2, st) = optimize_stream_fuse_fn(irs[i], fn_cnt, ext_names);
+        (out', tot') = (out.push(f2), add_st(tot, st));
+    };
+    (r.out, r.tot)
+}

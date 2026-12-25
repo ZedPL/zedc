@@ -1,0 +1,497 @@
+//! Analysis & safety-verification helpers for `stage1_driver.ir_opt_stream_fuse` (`PortCaps = []`).
+//!
+//! Matches temporary array-producing loops (`s1_arr_empty`/`s1_arr_new` + `s1_arr_push_rc` or presized
+//! `s1_heap_alloc` + `store_i64`/`store_f64` + `s1_arr_from_words_rc`, including `i == 0` store diamonds)
+//! followed immediately by a single-consumer fold or map loop, enforcing zero-escape and memory safety.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_dom_dominates};
+import stage1_driver.ir_opt_pipeline_ext.{ir_sl_has};
+
+/// Producer loop kind tags (`#none`, `#push`, `#presize`).
+SF_MODE = { #none -> 0, #push -> 1, #presize -> 2 };
+
+/// Candidate analysis status / rejection codes.
+SF_REJ = { #ok -> 0, #none -> 1, #escape -> 2, #side_effect -> 3 };
+
+/// Per-block predecessor summary (tracks up to 2 predecessors).
+struct PredInfo { cnt: [int], p0: [int], p1: [int] }
+
+/// Immutable per-function analysis context shared across stream-fusion matchers.
+struct SfCtx { f: IrFunc, ex: [Utf8String], fc: int, dom: DomTree, vb: [int], prd: PredInfo, uses: [int] }
+
+/// Verified producer loop descriptor (`L1`).
+struct ProdLoop {
+    mode: int,
+    blks: (int, int, int, int),
+    diam: (int, int, int),
+    ivs: (int, int, int),
+    vals: (int, int, int, int, int, int),
+    b1_reads_mem: bool,
+    extras: ([int], [int], [int]),
+}
+
+/// Verified producer-consumer fusion plan (`L1 + L2 -> L_fused`).
+struct FusePlan {
+    status: int,
+    prod: ProdLoop,
+    c2: (int, int, int, int, int, int),
+    del_mask: [int],
+    read_mask: [int],
+    rc_drops: int,
+    mem_ops: int,
+}
+
+local NO3 = (-1, -1, -1);
+
+local NO6 = (-1, -1, -1, -1, -1, -1);
+
+local empty_prod() -> ProdLoop = ProdLoop(
+    mode: 0,
+    blks: (-1, -1, -1, -1),
+    diam: NO3,
+    ivs: NO3,
+    vals: NO6,
+    b1_reads_mem: false,
+    extras: ([], [], []),
+);
+
+/// Returns an empty [FusePlan] tagged with status [st].
+sf_empty_plan(st: int) -> FusePlan = FusePlan(
+    status: st,
+    prod: empty_prod(),
+    c2: NO6,
+    del_mask: [],
+    read_mask: [],
+    rc_drops: 0,
+    mem_ops: 0,
+);
+
+/// Resolves external symbol name for [sym], or `""`.
+sf_ext_name(ex: [Utf8String], fc: int, sym: int) -> Utf8String = if sym >= fc && sym - fc < ex.len then ex[sym
+    - fc] else "";
+
+/// Returns `true` iff instruction [v] is `IR_CONST_I64` equal to [k].
+sf_is_const_i64(f: IrFunc, v: int, k: int) -> bool = gi(f.ops, v, -1) == IR[#const_i64]
+    && gi(f.imm, v, 0) == k;
+
+/// Returns `true` iff [v] is unchecked `iv + 1` or `1 + iv`.
+sf_is_add_one(f: IrFunc, v: int, iv: int) -> bool = gi(f.ops, v, -1) == IR[#add]
+    && gi(f.imm, v, 0) == 0
+    && (gi(f.a0, v, -1) == iv && sf_is_const_i64(f, gi(f.a1, v, -1), 1)
+        || gi(f.a1, v, -1) == iv && sf_is_const_i64(f, gi(f.a0, v, -1), 1));
+
+/// Returns `true` iff instruction [i] is pure and trap-free (no memory, calls, `div`/`mod`, or RC).
+sf_is_pure_scalar(f: IrFunc, i: int) -> bool {
+    (op, im) = (gi(f.ops, i, -1), gi(f.imm, i, 0));
+    op == IR[#const_i64]
+        || op == IR[#const_f64]
+        || op == IR[#rodata_addr]
+        || op == IR[#rodata_f64]
+        || im == 0 && (op >= IR[#add] && op <= IR[#mul] || op >= IR[#and] && op <= IR[#select])
+        || op >= IR[#fadd] && op <= IR[#tzcnt]
+        || op == IR[#f64_to_bits]
+        || op == IR[#f64_from_bits]
+}
+
+/// Returns `true` iff [eaddr] is `base + (idx << 3)` or `base + (idx * 8)`.
+sf_is_elem_addr(f: IrFunc, eaddr: int, base: int, idx: int) -> bool {
+    (u0, u1) = (gi(f.a0, eaddr, -1), gi(f.a1, eaddr, -1));
+    off = if gi(f.ops, eaddr, -1) != IR[#add] || gi(f.imm, eaddr, 0) != 0 { -1 } else if u0 == base {
+        u1
+    } else if u1 == base { u0 } else { -1 };
+    (oop, o0, o1) = (
+        if off >= 0 && gi(f.imm, off, 0) == 0 then gi(f.ops, off, -1) else -1,
+        gi(f.a0, off, -1),
+        gi(f.a1, off, -1),
+    );
+    oop == IR[#shl] && o0 == idx && sf_is_const_i64(f, o1, 3)
+        || oop == IR[#mul]
+            && (o0 == idx && sf_is_const_i64(f, o1, 8) || o1 == idx && sf_is_const_i64(f, o0, 8))
+}
+
+/// Returns the terminator index of block [b], or `-1`.
+sf_term_idx(f: IrFunc, b: int) -> int = if gi(f.block_len, b, 0) <= 0 then -1 else gi(f.block_start, b, 0)
+    + gi(f.block_len, b, 0)
+    - 1;
+
+/// Returns `true` iff block [b] begins with an `IR_BLOCK_PARAM`.
+sf_has_bp(f: IrFunc, b: int) -> bool = gi(f.block_len, b, 0) > 0
+    && gi(f.ops, gi(f.block_start, b, 0), -1) == IR[#block_param];
+
+local inc_u(c: [int], v: int, n: int) -> [int] = if v >= 0 && v < n then si(c, v, gi(c, v, 0) + 1) else c;
+
+/// Counts direct SSA uses of every instruction in [f].
+sf_count_uses(f: IrFunc) -> [int] {
+    n = f.ops.len;
+    loop i {
+        initial .cnt = fill_ints(n, 0);
+        while i < n;
+        (op, u0, u1, u2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+        c1 = if ir_uses_a0(op) then inc_u(cnt, u0, n) else cnt;
+        c2 = if ir_uses_a1(op) then inc_u(c1, u1, n) else c1;
+        c3 = if ir_uses_a2(op) then inc_u(c2, u2, n) else c2;
+        src = if ir_uses_call_args(op) then f.call_args else if op == IR[#jmp] then f.phi_srcs else [];
+        cnt' = loop k {
+            initial .cc = c3;
+            while src.len > 0 && k < u2;
+            cc' = inc_u(cc, gi(src, u1 + k, -1), n);
+        }.cc;
+    }.cnt
+}
+
+/// Finds incoming phi source for [bp] on the `jmp` terminator of [pred_b].
+sf_phi_src_from(f: IrFunc, pred_b: int, bp: int) -> int {
+    ti = sf_term_idx(f, pred_b);
+    (ps, pl) = if gi(f.ops, ti, -1) == IR[#jmp] then (gi(f.a1, ti, -1), gi(f.a2, ti, -1)) else (0, 0);
+    loop k {
+        initial .hit = -1;
+        while k < pl && hit < 0;
+        hit' = if gi(f.phi_dsts, ps + k, -1) == bp then gi(f.phi_srcs, ps + k, -1) else -1;
+    }.hit
+}
+
+/// Returns `true` iff block [b] belongs to producer loop [pr] (`h1`, `b1`, or store diamond).
+sf_in_l1(pr: ProdLoop, b: int) -> bool = b == pr.blks[1]
+    || b == pr.blks[2]
+    || pr.diam[0] >= 0 && (b == pr.diam[0] || b == pr.diam[1] || b == pr.diam[2]);
+
+local finish_prod(
+    f: IrFunc,
+    mk: (int, int, int),
+    blks: (int, int, int, int),
+    diam: (int, int, int),
+    ivs: (int, int, int),
+    vals: (int, int, int, int, int, int),
+) -> ProdLoop {
+    (mode, bk, a1) = mk;
+    (p1, h1, b1, _) = blks;
+    (bs, bl) = (gi(f.block_start, b1, 0), gi(f.block_len, b1, 0));
+    rb = loop k {
+        initial .ok = true;
+        initial .rd = false;
+        while k < bl - 1 && ok;
+        (idx, op) = (bs + k, gi(f.ops, bs + k, -1));
+        is_ld = op == IR[#load_i64] || op == IR[#load_f64];
+        rd' = rd || is_ld;
+        ok' = idx == vals[5] || idx == ivs[2] || is_ld || sf_is_pure_scalar(f, idx);
+    };
+    (hs, hl) = (gi(f.block_start, h1, 0), gi(f.block_len, h1, 0));
+    re = loop k {
+        initial .ps: [int] = [];
+        initial .ins: [int] = [];
+        initial .bks: [int] = [];
+        initial .ok = rb.ok;
+        while k < hl && gi(f.ops, hs + k, -1) == IR[#block_param] && ok;
+        bp = hs + k;
+        if bp != ivs[0] && bp != a1 {
+            (iv, bv) = (sf_phi_src_from(f, p1, bp), sf_phi_src_from(f, bk, bp));
+            if iv < 0 || bv < 0 {
+                ok' = false;
+            } else {
+                (ps', ins', bks') = (ps.push(bp), ins.push(iv), bks.push(bv));
+            };
+        };
+    };
+    if !re.ok { empty_prod() } else {
+        ProdLoop(mode:, blks:, diam:, ivs:, vals:, b1_reads_mem: rb.rd, extras: (re.ps, re.ins, re.bks))
+    }
+}
+
+local match_diamond(cx: SfCtx, b1: int, h1: int, i1: int) -> (int, int, int, int, int, int) {
+    (f, ti) = (cx.f, sf_term_idx(cx.f, b1));
+    (bt, be) = if gi(f.ops, ti, -1) == IR[#br_if] then (gi(f.a1, ti, -1), gi(f.a2, ti, -1)) else (-1, -1);
+    (tt, te) = (sf_term_idx(f, bt), sf_term_idx(f, be));
+    ok_b = bt >= 0
+        && gi(cx.prd.cnt, bt, 0) == 1
+        && gi(cx.prd.cnt, be, 0) == 1
+        && !sf_has_bp(f, bt)
+        && !sf_has_bp(f, be)
+        && gi(f.ops, tt, -1) == IR[#jmp]
+        && gi(f.ops, te, -1) == IR[#jmp]
+        && gi(f.a0, tt, -1) == gi(f.a0, te, -1);
+    bm = if ok_b then gi(f.a0, tt, -1) else -1;
+    (st0, st1, tm) = (gi(f.block_start, bt, 0), sf_term_idx(f, be) - 1, sf_term_idx(f, bm));
+    ok_m = ok_b
+        && gi(cx.prd.cnt, bm, 0) == 2
+        && !sf_has_bp(f, bm)
+        && gi(f.ops, tm, -1) == IR[#jmp]
+        && gi(f.a0, tm, -1) == h1
+        && gi(f.block_len, bt, 0) == 2
+        && gi(f.block_len, be, 0) >= 2
+        && gi(f.ops, st0, -1) == IR[#store_i64]
+        && gi(f.imm, st0, 0) == 0
+        && gi(f.ops, st1, -1) == IR[#store_i64]
+        && gi(f.imm, st1, 0) == 0
+        && gi(f.a1, st0, -1) == gi(f.a1, st1, -1)
+        && sf_is_elem_addr(f, gi(f.a0, st1, -1), gi(f.a0, st0, -1), i1);
+    if ok_m { (bt, be, bm, gi(f.a0, st0, -1), gi(f.a1, st0, -1), st1) } else { NO6 }
+}
+
+local match_push_p(cx: SfCtx, blks: (int, int, int, int), ivs: (int, int, int)) -> ProdLoop {
+    f = cx.f;
+    (p1, h1, b1, _) = blks;
+    (bs, bl) = (gi(f.block_start, h1, 0), gi(f.block_len, h1, 0));
+    c = loop k {
+        initial .res = (-1, -1, -1, -1);
+        while k < bl && gi(f.ops, bs + k, -1) == IR[#block_param] && res[0] < 0;
+        bp = bs + k;
+        (ia, pa) = if bp != ivs[0] then (sf_phi_src_from(f, p1, bp), sf_phi_src_from(f, b1, bp)) else (
+            -1,
+            -1,
+        );
+        anm = if gi(f.ops, ia, -1) == IR[#call] then sf_ext_name(cx.ex, cx.fc, gi(f.a0, ia, -1)) else "";
+        pnm = if gi(f.ops, pa, -1) == IR[#call] then sf_ext_name(cx.ex, cx.fc, gi(f.a0, pa, -1)) else "";
+        pas = gi(f.a1, pa, -1);
+        ok_ap = (anm == "s1_arr_empty" || anm == "s1_arr_new")
+            && gi(cx.uses, ia, 0) == 1
+            && ir_dom_dominates(cx.dom, gi(cx.vb, ia, -1), p1)
+            && pnm == "s1_arr_push_rc"
+            && gi(f.a2, pa, -1) == 3
+            && gi(cx.vb, pa, -1) == b1
+            && gi(cx.uses, pa, 0) == 1
+            && gi(f.call_args, pas, -1) == bp
+            && sf_is_const_i64(f, gi(f.call_args, pas + 2, -1), 0);
+        if ok_ap {
+            res' = (bp, ia, pa, gi(f.call_args, pas + 1, -1));
+        };
+    };
+    if c.res[0] < 0 { empty_prod() } else {
+        finish_prod(
+            f,
+            (SF_MODE[#push], b1, c.res[0]),
+            blks,
+            NO3,
+            ivs,
+            (c.res[1], c.res[0], -1, -1, c.res[3], c.res[2]),
+        )
+    }
+}
+
+local match_presize_p(cx: SfCtx, blks: (int, int, int, int), bk: int, ivs: (int, int, int)) -> ProdLoop {
+    f = cx.f;
+    (p1, h1, b1, e1) = blks;
+    (bt, be, bm, db, de, ds) = if bk == b1 { NO6 } else { match_diamond(cx, b1, h1, ivs[0]) };
+    (st_v, buf_v, elem_v) = if bk == b1 {
+        (bs, bl) = (gi(f.block_start, b1, 0), gi(f.block_len, b1, 0));
+        r = loop k {
+            initial .t = NO3;
+            while k < bl - 1 && t[0] < 0;
+            idx = bs + k;
+            op = gi(f.ops, idx, -1);
+            if (op == IR[#store_i64] || op == IR[#store_f64]) && gi(f.imm, idx, 0) == 0 {
+                ea = gi(f.a0, idx, -1);
+                (u0, u1) = (gi(f.a0, ea, -1), gi(f.a1, ea, -1));
+                cb = if sf_is_elem_addr(f, ea, u0, ivs[0]) then u0 else if sf_is_elem_addr(
+                    f,
+                    ea,
+                    u1,
+                    ivs[0],
+                ) then u1 else -1;
+                if cb >= 0 {
+                    t' = (idx, cb, gi(f.a1, idx, -1));
+                };
+            };
+        };
+        r.t
+    } else if bm == bk { (ds, db, de) } else { NO3 };
+    ok_bf = buf_v >= 0
+        && gi(f.ops, buf_v, -1) == IR[#call]
+        && sf_ext_name(cx.ex, cx.fc, gi(f.a0, buf_v, -1)) == "s1_heap_alloc"
+        && ir_dom_dominates(cx.dom, gi(cx.vb, buf_v, -1), p1);
+    wv = if !ok_bf { -1 } else {
+        loop k {
+            initial .hit = -1;
+            while k < gi(f.block_len, e1, 0) - 1 && hit < 0;
+            x = gi(f.block_start, e1, 0) + k;
+            as0 = gi(f.a1, x, -1);
+            ac = gi(f.call_args, as0 + 1, -1);
+            sn = ac == ivs[1]
+                || gi(f.ops, ac, -1) == IR[#const_i64]
+                    && gi(f.ops, ivs[1], -1) == IR[#const_i64]
+                    && gi(f.imm, ac, 0) == gi(f.imm, ivs[1], 0);
+            if gi(f.ops, x, -1) == IR[#call]
+                && gi(f.a2, x, -1) == 3
+                && sf_ext_name(cx.ex, cx.fc, gi(f.a0, x, -1)) == "s1_arr_from_words_rc"
+                && gi(f.call_args, as0, -1) == buf_v
+                && sn
+                && sf_is_const_i64(f, gi(f.call_args, as0 + 2, -1), 0) {
+                hit' = x;
+            };
+        }.hit
+    };
+    if wv < 0 { empty_prod() } else {
+        finish_prod(
+            f,
+            (SF_MODE[#presize], bk, -1),
+            blks,
+            (bt, be, bm),
+            ivs,
+            (buf_v, wv, buf_v, wv, elem_v, st_v),
+        )
+    }
+}
+
+/// Attempts to match a producer loop `L1` rooted at header block [h1].
+sf_match_prod_loop(cx: SfCtx, h1: int) -> ProdLoop {
+    (f, ti) = (cx.f, sf_term_idx(cx.f, h1));
+    (pa, pb) = (gi(cx.prd.p0, h1, -1), gi(cx.prd.p1, h1, -1));
+    (p1, bk) = if gi(cx.prd.cnt, h1, 0) != 2 { (-1, -1) } else if ir_dom_dominates(cx.dom, pa, h1)
+        && ir_dom_dominates(cx.dom, h1, pb) { (pa, pb) } else if ir_dom_dominates(cx.dom, pb, h1)
+        && ir_dom_dominates(cx.dom, h1, pa) { (pb, pa) } else { (-1, -1) };
+    (c1, b1, e1) = if p1 >= 0 && gi(f.ops, ti, -1) == IR[#br_if] then (
+        gi(f.a0, ti, -1),
+        gi(f.a1, ti, -1),
+        gi(f.a2, ti, -1),
+    ) else NO3;
+    ok_h = c1 >= 0
+        && b1 != h1
+        && e1 != h1
+        && b1 != e1
+        && gi(cx.prd.cnt, b1, 0) == 1
+        && !sf_has_bp(f, b1)
+        && gi(cx.prd.cnt, e1, 0) == 1
+        && !sf_has_bp(f, e1)
+        && gi(f.ops, c1, -1) == IR[#cmp]
+        && gi(f.a2, c1, -1) == CC[#l]
+        && gi(f.imm, c1, 0) == 0
+        && loop k {
+            initial .ok = gi(f.block_len, h1, 0) >= 2;
+            while k < gi(f.block_len, h1, 0) && ok;
+            x = gi(f.block_start, h1, 0) + k;
+            op = gi(f.ops, x, -1);
+            ok' = op == IR[#block_param]
+                || op == IR[#const_i64]
+                || op == IR[#const_f64]
+                || x == c1
+                || x == ti;
+        }.ok;
+    (i1, bnd) = if ok_h then (gi(f.a0, c1, -1), gi(f.a1, c1, -1)) else (-1, -1);
+    (iv0, ivn) = if ok_h then (sf_phi_src_from(f, p1, i1), sf_phi_src_from(f, bk, i1)) else (-1, -1);
+    ok_iv = ok_h
+        && gi(f.ops, i1, -1) == IR[#block_param]
+        && gi(cx.vb, i1, -1) == h1
+        && sf_is_const_i64(f, iv0, 0)
+        && sf_is_add_one(f, ivn, i1)
+        && ir_dom_dominates(cx.dom, gi(cx.vb, bnd, -1), p1);
+    if !ok_iv { empty_prod() } else if bk == b1 {
+        pr = match_push_p(cx, (p1, h1, b1, e1), (i1, bnd, ivn));
+        if pr.mode != SF_MODE[#none] { pr } else { match_presize_p(cx, (p1, h1, b1, e1), bk, (i1, bnd, ivn)) }
+    } else { match_presize_p(cx, (p1, h1, b1, e1), bk, (i1, bnd, ivn)) }
+}
+
+/// Returns `true` iff instruction [i] reads `arr.len` via `load_i64(arr, 0)` or `s1_arr_len(arr)`.
+sf_is_arr_len_rd(cx: SfCtx, i: int, av: int) -> bool = gi(cx.f.ops, i, -1) == IR[#load_i64]
+    && gi(cx.f.a0, i, -1) == av
+    && gi(cx.f.imm, i, 0) == 0
+    || gi(cx.f.ops, i, -1) == IR[#call]
+        && sf_ext_name(cx.ex, cx.fc, gi(cx.f.a0, i, -1)) == "s1_arr_len"
+        && gi(cx.f.a2, i, -1) == 1
+        && gi(cx.f.call_args, gi(cx.f.a1, i, -1), -1) == av;
+
+local is_elem_rd(cx: SfCtx, i: int, av: int, i2: int, dp: int) -> bool {
+    f = cx.f;
+    op = gi(f.ops, i, -1);
+    if op == IR[#call] {
+        nm = sf_ext_name(cx.ex, cx.fc, gi(f.a0, i, -1));
+        as0 = gi(f.a1, i, -1);
+        (nm == "s1_arr_get_unchecked" && gi(f.a2, i, -1) == 2
+            || nm == "s1_arr_get_checked" && gi(f.a2, i, -1) == 3)
+            && gi(f.call_args, as0, -1) == av
+            && gi(f.call_args, as0 + 1, -1) == i2
+    } else {
+        (op == IR[#load_i64] || op == IR[#load_f64])
+            && gi(f.imm, i, 0) == 0
+            && dp >= 0
+            && sf_is_elem_addr(f, gi(f.a0, i, -1), dp, i2)
+    }
+}
+
+local inst_uses(f: IrFunc, i: int, t: int) -> bool = t >= 0
+    && (ir_uses_a0(gi(f.ops, i, -1)) && gi(f.a0, i, -1) == t
+        || ir_uses_a1(gi(f.ops, i, -1)) && gi(f.a1, i, -1) == t
+        || ir_uses_a2(gi(f.ops, i, -1)) && gi(f.a2, i, -1) == t
+        || ir_uses_call_args(gi(f.ops, i, -1)) && ir_sl_has(f.call_args, gi(f.a1, i, -1), gi(f.a2, i, -1), t)
+        || gi(f.ops, i, -1) == IR[#jmp] && ir_sl_has(f.phi_srcs, gi(f.a1, i, -1), gi(f.a2, i, -1), t));
+
+/// Returns `true` iff instruction [i] references any SSA value defined inside producer loop [pr].
+sf_uses_l1_val(cx: SfCtx, i: int, pr: ProdLoop) -> bool {
+    f = cx.f;
+    (op, u0, u1, u2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+    src = if ir_uses_call_args(op) then f.call_args else if op == IR[#jmp] then f.phi_srcs else [];
+    ir_uses_a0(op) && sf_in_l1(pr, gi(cx.vb, u0, -1))
+        || ir_uses_a1(op) && sf_in_l1(pr, gi(cx.vb, u1, -1))
+        || ir_uses_a2(op) && sf_in_l1(pr, gi(cx.vb, u2, -1))
+        || loop k {
+            initial .h = false;
+            while src.len > 0 && u1 >= 0 && k < u2 && u1 + k < src.len && !h;
+            h' = sf_in_l1(pr, gi(cx.vb, gi(src, u1 + k, -1), -1));
+        }.h
+}
+
+/// Scans all uses of the produced array in [cx.f], verifying zero-escape and single-consumer safety.
+sf_scan_uses(cx: SfCtx, pr: ProdLoop, c2: (int, int, int, int)) -> (int, [int], [int], int, int) {
+    (f, n, b2, e2, i2, cond2) = (cx.f, cx.f.ops.len, c2[0], c2[1], c2[2], c2[3]);
+    (alloc_v, arr_val, buf_val, wrap_v, elem_v, push_or_st) = pr.vals;
+    dp = loop i {
+        initial .v = -1;
+        while i < n && v < 0;
+        if gi(f.ops, i, -1) == IR[#load_i64]
+            && gi(f.a0, i, -1) == arr_val
+            && gi(f.imm, i, 0) == 16
+            && (gi(cx.vb, i, -1) == pr.blks[3] || gi(cx.vb, i, -1) == b2) {
+            v' = i;
+        };
+    }.v;
+    ety = gi(f.types, elem_v, 0);
+    st = loop i {
+        initial .del = fill_ints(n, 0);
+        initial .rds = fill_ints(n, 0);
+        initial .cnts = (0, 0, 0);
+        initial .ok = true;
+        while i < n && ok;
+        ib = gi(cx.vb, i, -1);
+        is_rd = ib == b2 && is_elem_rd(cx, i, arr_val, i2, dp) && gi(f.types, i, 0) == ety;
+        is_drop = gi(f.ops, i, -1) == IR[#call]
+            && sf_ext_name(cx.ex, cx.fc, gi(f.a0, i, -1)) == "s1_rc_drop"
+            && gi(f.a2, i, -1) == 1
+            && gi(f.call_args, gi(f.a1, i, -1), -1) == arr_val
+            && gi(cx.uses, i, 0) == 0
+            && ir_dom_dominates(cx.dom, e2, ib);
+        is_len = i == dp
+            || sf_is_arr_len_rd(cx, i, arr_val)
+                && gi(cx.uses, i, 0) <= 1
+                && (gi(cx.uses, i, 0) == 0 || gi(f.a1, cond2, -1) == i);
+        if i == alloc_v || i == wrap_v {
+            del' = si(del, i, 1);
+        } else if is_rd {
+            (del', rds', cnts') = (si(del, i, 1), si(rds, i, 1), (cnts[0], cnts[1] + 1, cnts[2] + 1));
+        } else if inst_uses(f, i, arr_val) {
+            if sf_in_l1(pr, ib) {
+                ok' = pr.mode == SF_MODE[#push] && i == push_or_st;
+            } else if is_len {
+                (del', cnts') = (si(del, i, 1), (cnts[0], cnts[1] + 1, cnts[2]));
+            } else if is_drop {
+                (del', cnts') = (si(del, i, 1), (cnts[0] + 1, cnts[1], cnts[2]));
+            } else {
+                ok' = false;
+            };
+        } else if dp >= 0 && inst_uses(f, i, dp) {
+            (del', ok') = if ib == b2 && sf_is_elem_addr(f, i, dp, i2) then (si(del, i, 1), true) else (
+                del,
+                false,
+            );
+        } else if buf_val >= 0 && inst_uses(f, i, buf_val) {
+            ok' = sf_in_l1(pr, ib);
+        } else if !sf_in_l1(pr, ib) && sf_uses_l1_val(cx, i, pr) {
+            ok' = false;
+        };
+    };
+    if !st.ok || st.cnts[2] == 0 { (SF_REJ[#escape], st.del, st.rds, 0, 0) } else {
+        (SF_REJ[#ok], st.del, st.rds, st.cnts[0], st.cnts[1])
+    }
+}

@@ -1,0 +1,473 @@
+//! Wave O28 pre-inline checked-int/RC/DCE cleanup and cost-discounted hot-helper inlining (`PortCaps = []`).
+//!
+//! Pure module (`PortCaps = []`). Runs lightweight checked-int range stripping, RC dup/drop coalescing, and
+//! scalar/DCE cleanup BEFORE whole-program inlining, then discounts residual `IR_INT_RC_GUARD`,
+//! `s1_int_drop`/`s1_int_dup`, `s1_rc_dup`/`s1_rc_drop`, `param`, `block_param`, and `const` bloat when
+//! computing callee and caller inline budgets so tiny/medium hot helpers inline cleanly into hot loops. Skips
+//! `@cryptosafe` functions verbatim and fails closed via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import lower_bigint.{IR_INT_RC_GUARD, IR_RC_DROP_INLINE, IR_RC_DUP_INLINE};
+import stage1_driver.ir_opt_inline_multi.{
+    inline_callee_param_count,
+    inline_callee_targets_blk0,
+    inline_count_const_args,
+    inline_detarget_tail_calls,
+    inline_loop_block_mask,
+    inline_multi_block_call,
+    inline_shift_loop_mask,
+    inline_single_block_call,
+    inline_tail_call_site,
+};
+import stage1_driver.ir_opt_int_range.{optimize_int_checks_workspace};
+import stage1_driver.ir_opt_pmu_helpers.{
+    callee_cow_counts,
+    callee_has_loop,
+    caller_site_count,
+    inline_word_call_site,
+};
+import stage1_driver.ir_opt_rc_coalesce.{optimize_rc_coalesce_workspace, rc_ext_name};
+import stage1_driver.ir_opt_scalar.{optimize_ir_func};
+import stage1_driver.lower_frames.{ExtPool};
+import stage1_driver.types.{FnSig};
+
+local DLIM = {
+    #t_leaf_eff -> 64,
+    #t_leaf_blk -> 18,
+    #t_leaf_raw -> 320,
+    #t_nl_eff -> 36,
+    #t_nl_blk -> 10,
+    #t_nl_raw -> 200,
+    #hot_eff -> 140,
+    #hot_blk -> 28,
+    #base_cap -> 160,
+    #hot_raw -> 420,
+    #clr_eff -> 3600,
+    #clr_raw -> 12288,
+    #clr_blk -> 1400,
+    #rounds -> 2,
+    #max_in -> 128,
+};
+
+/// Summary statistics returned by [optimize_pre_inline_clean_workspace].
+struct PreInlineCleanStats {
+    fns_cleaned: int,
+    fns_skipped_cryptosafe: int,
+    checks_stripped: int,
+    rc_calls_removed: int,
+    bloat_ops_discounted: int,
+    discounted_inlines: int,
+}
+
+/// Returns a zeroed [PreInlineCleanStats] record.
+pre_inline_clean_stats_zero() -> PreInlineCleanStats = PreInlineCleanStats(
+    fns_cleaned: 0,
+    fns_skipped_cryptosafe: 0,
+    checks_stripped: 0,
+    rc_calls_removed: 0,
+    bloat_ops_discounted: 0,
+    discounted_inlines: 0,
+);
+
+local is_bloat_op(f: IrFunc, exts: ExtPool, fn_cnt: int, i: int) -> bool {
+    op = gi(f.ops, i, -1);
+    if op == IR[#param] || op == IR[#block_param] || op == IR[#const_i64] || op == IR[#const_f64] {
+        true
+    } else if op == IR[#call] && gi(f.a2, i, 0) == 1 {
+        im = gi(f.imm, i, 0);
+        if im == IR_INT_RC_GUARD || im == IR_RC_DUP_INLINE || im == IR_RC_DROP_INLINE { true } else {
+            sym = gi(f.a0, i, -1);
+            if sym >= fn_cnt {
+                nm = rc_ext_name(exts.names, fn_cnt, sym);
+                nm == "s1_int_drop" || nm == "s1_int_dup" || nm == "s1_rc_drop" || nm == "s1_rc_dup"
+            } else { false }
+        }
+    } else { false }
+}
+
+/// Counts checked-int RC guards, RC dup/drop ops, params, and constants in [f] that inflate raw IR size.
+count_inline_bloat_ops(f: IrFunc, exts: ExtPool, fn_cnt: int) -> int = loop i {
+    initial .cnt = 0;
+    while i < f.ops.len;
+    if is_bloat_op(f, exts, fn_cnt, i) {
+        cnt' = cnt + 1;
+    };
+}.cnt;
+
+/// Returns the discounted effective instruction count of [f] after subtracting RC/int-guard bloat.
+effective_inline_ops(f: IrFunc, exts: ExtPool, fn_cnt: int) -> int {
+    n = f.ops.len;
+    if n <= 0 { 0 } else {
+        eff = n - count_inline_bloat_ops(f, exts, fn_cnt);
+        if eff > 0 then eff else 1
+    }
+}
+
+local is_dir_call(op: int) -> bool = op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call];
+
+local callee_has_user_call(g: IrFunc, fn_cnt: int) -> bool = loop i {
+    initial .hit = false;
+    while i < g.ops.len && !hit;
+    if is_dir_call(gi(g.ops, i, -1)) && gi(g.a0, i, -1) < fn_cnt {
+        hit' = true;
+    };
+}.hit;
+
+local callee_calls_sym(g: IrFunc, sym: int) -> bool = loop i {
+    initial .hit = false;
+    while i < g.ops.len && !hit;
+    if is_dir_call(gi(g.ops, i, -1)) && gi(g.a0, i, -1) == sym {
+        hit' = true;
+    };
+}.hit;
+
+local body_ok_std(g: IrFunc, g_idx: int) -> bool {
+    n = g.ops.len;
+    st = loop i {
+        initial .ok = true;
+        initial .exits = 0;
+        while i < n && ok;
+        op = gi(g.ops, i, -1);
+        bad = op == IR[#tail_call_indirect]
+            || op == IR[#ret_word]
+            || is_dir_call(op) && gi(g.a0, i, -1) == g_idx;
+        if bad {
+            ok' = false;
+        } else if op == IR[#ret] || op == IR[#tail_call] {
+            exits' = exits + 1;
+        };
+    };
+    last_op = gi(g.ops, n - 1, -1);
+    st.ok && st.exits > 0 && (g.num_blocks > 1 || last_op == IR[#ret] || last_op == IR[#tail_call])
+}
+
+local body_ok_word(g: IrFunc, g_idx: int) -> bool {
+    n = g.ops.len;
+    st = loop i {
+        initial .ok = !g.cryptosafe && n > 0 && g.num_blocks > 0;
+        initial .exits = 0;
+        while i < n && ok;
+        op = gi(g.ops, i, -1);
+        bad = op == IR[#ret]
+            || op == IR[#tail_call]
+            || op == IR[#tail_call_indirect]
+            || is_dir_call(op) && gi(g.a0, i, -1) == g_idx;
+        if bad {
+            ok' = false;
+        } else if op == IR[#ret_word] {
+            exits' = exits + 1;
+        };
+    };
+    st.ok && st.exits > 0 && (g.num_blocks > 1 || gi(g.ops, n - 1, -1) == IR[#ret_word])
+}
+
+/// Returns `true` iff [g] qualifies for cost-discounted pre-inline hot-helper inlining.
+is_discounted_inline_candidate(g: IrFunc, g_idx: int, exts: ExtPool, fn_cnt: int) -> bool {
+    (n, nb) = (g.ops.len, g.num_blocks);
+    if g.cryptosafe
+        || n <= DLIM[#base_cap]
+        || nb <= 0
+        || n > DLIM[#hot_raw]
+        || nb > DLIM[#hot_blk]
+        || callee_has_user_call(g, fn_cnt) { false } else {
+        eff = effective_inline_ops(g, exts, fn_cnt);
+        eff <= DLIM[#hot_eff] && (body_ok_std(g, g_idx) || body_ok_word(g, g_idx))
+    }
+}
+
+local classify_callee(g: IrFunc, g_idx: int, fn_cnt: int, exts: ExtPool) -> (int, int, int, int, int) {
+    (n, nb, eff) = (g.ops.len, g.num_blocks, effective_inline_ops(g, exts, fn_cnt));
+    if g.cryptosafe
+        || n <= DLIM[#base_cap]
+        || nb <= 0
+        || n > DLIM[#hot_raw]
+        || nb > DLIM[#hot_blk]
+        || callee_has_user_call(g, fn_cnt) { (0, eff, 0, 0, 0) } else {
+        (pushes, sets) = callee_cow_counts(g, exts, fn_cnt);
+        hl = if callee_has_loop(g) then 1 else 0;
+        is_tiny = eff <= DLIM[#t_leaf_eff] && nb <= DLIM[#t_leaf_blk] && n <= DLIM[#t_leaf_raw];
+        ok = (is_tiny || eff <= DLIM[#hot_eff]) && (body_ok_std(g, g_idx) || body_ok_word(g, g_idx));
+        (if ok then if is_tiny then 2 else 1 else 0, eff, pushes, sets, hl)
+    }
+}
+
+local word_ret_types_match(f: IrFunc, g: IrFunc, ci: int) -> bool {
+    if ci + 1 >= f.ops.len
+        || gi(f.ops, ci, -1) != IR[#call_word]
+        || gi(f.ops, ci + 1, -1) != IR[#word_hi]
+        || gi(f.a0, ci + 1, -1) != ci { false } else {
+        (lo_f, hi_f) = (gi(f.types, ci, 0) == TY[#f64], gi(f.types, ci + 1, 0) == TY[#f64]);
+        loop i {
+            initial .ok = true;
+            while i < g.ops.len && ok;
+            if gi(g.ops, i, -1) == IR[#ret_word] {
+                if (gi(g.types, gi(g.a0, i, -1), 0) == TY[#f64]) != lo_f
+                    || (gi(g.types, gi(g.a1, i, -1), 0) == TY[#f64]) != hi_f {
+                    ok' = false;
+                };
+            };
+        }.ok
+    }
+}
+
+local ret_types_match(f: IrFunc, g: IrFunc, ci: int, is_tail: bool) -> bool {
+    cf = gi(f.types, ci, 0) == TY[#f64];
+    g_ok = loop i {
+        initial .ok = true;
+        while i < g.ops.len && ok;
+        op = gi(g.ops, i, -1);
+        if op == IR[#ret] {
+            if (gi(g.types, gi(g.a0, i, -1), 0) == TY[#f64]) != cf {
+                ok' = false;
+            };
+        } else if op == IR[#tail_call] {
+            if (gi(g.types, i, 0) == TY[#f64]) != cf {
+                ok' = false;
+            };
+        };
+    }.ok;
+    if !g_ok || !is_tail { g_ok } else {
+        loop i {
+            initial .ok = true;
+            while i < f.ops.len && ok;
+            if gi(f.ops, i, -1) == IR[#ret] && (gi(f.types, gi(f.a0, i, -1), 0) == TY[#f64]) != cf {
+                ok' = false;
+            };
+        }.ok
+    }
+}
+
+local site_ok(
+    f: IrFunc,
+    f_idx: int,
+    f_eff: int,
+    ci: int,
+    g: IrFunc,
+    g_idx: int,
+    g_eff: int,
+    meta: (int, int, bool, bool),
+) -> bool {
+    (c_push, c_set, g_lp, hot_set_ok) = meta;
+    op = gi(f.ops, ci, -1);
+    (is_tail, is_word) = (op == IR[#tail_call], op == IR[#call_word]);
+    extra_blks = if g.num_blocks == 1 then 0 else g.num_blocks + 1;
+    push_bad = c_push >= 2 && !(g.num_blocks == 1 && !g_lp && caller_site_count(f, g_idx) == 1);
+    if f.cryptosafe
+        || g.cryptosafe
+        || g_idx == f_idx
+        || push_bad
+        || c_set >= 2 && !hot_set_ok
+        || f.host_features != g.host_features
+        || f_eff + g_eff > DLIM[#clr_eff]
+        || f.ops.len + g.ops.len > DLIM[#clr_raw]
+        || f.num_blocks + extra_blks > DLIM[#clr_blk]
+        || !is_dir_call(op)
+        || gi(f.imm, ci, 0) != 0 { false } else {
+        (pcnt, astart, alen) = (inline_callee_param_count(g), gi(f.a1, ci, 0), gi(f.a2, ci, 0));
+        if pcnt < 0 || alen != pcnt || astart + alen > f.call_args.len || callee_calls_sym(g, f_idx) {
+            false
+        } else {
+            p_ok = loop k {
+                initial .ok = true;
+                while k < pcnt && ok;
+                av = gi(f.call_args, astart + k, -1);
+                if (gi(g.types, k, 0) == TY[#f64]) != (gi(f.types, av, 0) == TY[#f64]) {
+                    ok' = false;
+                };
+            }.ok;
+            if !p_ok { false } else if is_word {
+                body_ok_word(g, g_idx) && word_ret_types_match(f, g, ci)
+            } else { body_ok_std(g, g_idx) && ret_types_match(f, g, ci, is_tail) }
+        }
+    }
+}
+
+local find_site(
+    f: IrFunc,
+    f_idx: int,
+    f_eff: int,
+    snap: [IrFunc],
+    tbls: ([int], [int], [int], [int], [int]),
+    in_loop: [int],
+    min_ci: int,
+) -> (int, int, int) {
+    (tiers, effs, cpush, csets, has_lp) = tbls;
+    res = loop b {
+        initial .fb = -1;
+        initial .fci = -1;
+        initial .fsym = -1;
+        while b < f.num_blocks && fci < 0;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        if bs + bl > min_ci {
+            blk_lp = gi(in_loop, b, 0) != 0;
+            hit = loop k {
+                initial .ci = -1;
+                initial .sym = -1;
+                while k < bl && ci < 0;
+                idx = bs + k;
+                if idx >= min_ci && is_dir_call(gi(f.ops, idx, -1)) {
+                    s = gi(f.a0, idx, -1);
+                    tr = if s >= 0 && s < snap.len then gi(tiers, s, 0) else 0;
+                    if tr > 0 {
+                        (g_lp, ca_cnt, sites) = (
+                            gi(has_lp, s, 0) != 0,
+                            inline_count_const_args(f, idx),
+                            caller_site_count(f, s),
+                        );
+                        hot_t1 = blk_lp || ca_cnt >= 1 || sites == 1 && !g_lp;
+                        meta = (gi(cpush, s, 0), gi(csets, s, 0), g_lp, blk_lp || ca_cnt >= 1 || sites == 1);
+                        if (tr >= 2 || hot_t1)
+                            && site_ok(f, f_idx, f_eff, idx, snap[s], s, gi(effs, s, 0), meta) {
+                            (ci', sym') = (idx, s);
+                        };
+                    };
+                };
+            };
+            if hit.ci >= 0 {
+                (fb', fci', fsym') = (b, hit.ci, hit.sym);
+            };
+        };
+    };
+    (res.fb, res.fci, res.fsym)
+}
+
+local splice_site(f: IrFunc, cb: int, ci: int, g: IrFunc) -> (IrFunc, int, int) {
+    op = gi(f.ops, ci, -1);
+    if op == IR[#call_word] { inline_word_call_site(f, cb, ci, g) } else {
+        pc = inline_callee_param_count(g);
+        if op == IR[#tail_call] {
+            m = if inline_callee_targets_blk0(g) then 1 else 0;
+            (inline_tail_call_site(f, cb, ci, g), ci + g.ops.len - pc + m, g.num_blocks - 1 + m)
+        } else {
+            ge = inline_detarget_tail_calls(g, gi(f.types, ci, 0));
+            if ge.num_blocks == 1 {
+                (inline_single_block_call(f, cb, ci, ge), ci + ge.ops.len - pc - 1, 0)
+            } else {
+                m = if inline_callee_targets_blk0(ge) then 1 else 0;
+                (inline_multi_block_call(f, cb, ci, ge), ci + ge.ops.len - pc + m + 1, ge.num_blocks + m)
+            }
+        }
+    }
+}
+
+local inline_discounted_fn(
+    f0: IrFunc,
+    f_idx: int,
+    f_eff0: int,
+    snap: [IrFunc],
+    tbls: ([int], [int], [int], [int], [int]),
+) -> (IrFunc, int) {
+    if f0.cryptosafe { (f0, 0) } else {
+        (_, effs, _, _, _) = tbls;
+        res = loop step {
+            initial .cur = f0;
+            initial .cur_eff = f_eff0;
+            initial .in_l = inline_loop_block_mask(f0);
+            initial .scan = 0;
+            initial .cnt = 0;
+            initial .done = false;
+            while step < DLIM[#max_in] && !done && cur.ops.len < DLIM[#clr_raw];
+            (cb, ci, sym) = find_site(cur, f_idx, cur_eff, snap, tbls, in_l, scan);
+            if ci < 0 {
+                done' = true;
+            } else {
+                (cand, next_scan, blk_add) = splice_site(cur, cb, ci, snap[sym]);
+                match ir_validate(cand) {
+                    #invalidIr -> {
+                        scan' = ci + 1;
+                    },
+                    #cryptoViolation -> {
+                        scan' = ci + 1;
+                    },
+                    _t -> {
+                        (cur', cur_eff', in_l', scan', cnt') = (
+                            cand,
+                            cur_eff + gi(effs, sym, 0),
+                            inline_shift_loop_mask(in_l, cb, blk_add),
+                            next_scan,
+                            cnt + 1,
+                        );
+                    },
+                };
+            };
+        };
+        (res.cur, res.cnt)
+    }
+}
+
+local run_discounted_rounds(irs0: [IrFunc], exts: ExtPool, fn_cnt: int) -> ([IrFunc], int) {
+    res = loop rd {
+        initial .cur = irs0;
+        initial .tot_in = 0;
+        while rd < DLIM[#rounds];
+        cls = loop i {
+            initial .t: [int] = [];
+            initial .e: [int] = [];
+            initial .cp: [int] = [];
+            initial .cs: [int] = [];
+            initial .hl: [int] = [];
+            while i < fn_cnt;
+            (tr, ef, ps, st, lp) = classify_callee(cur[i], i, fn_cnt, exts);
+            (t', e', cp', cs', hl') = (t.push(tr), e.push(ef), cp.push(ps), cs.push(st), hl.push(lp));
+        };
+        tbls = (cls.t, cls.e, cls.cp, cls.cs, cls.hl);
+        step = loop i {
+            initial .out: [IrFunc] = [];
+            initial .in_c = 0;
+            while i < fn_cnt;
+            (inlined, did) = inline_discounted_fn(cur[i], i, gi(cls.e, i, 0), cur, tbls);
+            f_fin = if did > 0 then optimize_ir_func(inlined, exts, fn_cnt) else inlined;
+            (out', in_c') = (out.push(f_fin), in_c + did);
+        };
+        (cur', tot_in') = (step.out, tot_in + step.in_c);
+    };
+    (res.cur, res.tot_in)
+}
+
+/// Runs pre-inline checked-int/RC/DCE cleanup followed by cost-discounted hot-helper inlining across [irs].
+optimize_pre_inline_clean_workspace(fns: [FnSig], irs: [IrFunc], exts: ExtPool) -> (
+    [IrFunc],
+    PreInlineCleanStats,
+) {
+    fn_cnt = fns.len;
+    if fn_cnt == 0 || irs.len != fn_cnt { (irs, pre_inline_clean_stats_zero()) } else {
+        (s1, ir_st) = optimize_int_checks_workspace(irs, exts);
+        (s2, rc_st) = optimize_rc_coalesce_workspace(s1, fn_cnt, exts.names);
+        pre = loop i {
+            initial .out: [IrFunc] = [];
+            initial .cln = 0;
+            initial .sk = 0;
+            initial .bloat = 0;
+            while i < fn_cnt;
+            f = s2[i];
+            if f.cryptosafe {
+                (out', sk') = (out.push(f), sk + 1);
+            } else {
+                f1 = optimize_ir_func(f, exts, fn_cnt);
+                (out', cln', bloat') = (
+                    out.push(f1),
+                    cln + 1,
+                    bloat + count_inline_bloat_ops(f1, exts, fn_cnt),
+                );
+            };
+        };
+        (fin, tot_in) = run_discounted_rounds(pre.out, exts, fn_cnt);
+        st = PreInlineCleanStats(
+            fns_cleaned: pre.cln,
+            fns_skipped_cryptosafe: pre.sk,
+            checks_stripped: ir_st.checks_stripped,
+            rc_calls_removed: ir_st.rc_calls_removed
+                + rc_st.rc_pairs_cancelled
+                + rc_st.int_pairs_cancelled
+                + rc_st.const_rc_elided
+                + rc_st.const_int_elided,
+            bloat_ops_discounted: pre.bloat,
+            discounted_inlines: tot_in,
+        );
+        (fin, st)
+    }
+}

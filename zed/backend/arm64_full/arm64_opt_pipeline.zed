@@ -1,0 +1,494 @@
+//! Unified composable ARM64 optimization pipeline wiring all 11 verified `arm64_opt_*` passes
+//! (`PortCaps = []`).
+//!
+//! Chains `arm64_opt_i62_fast`, `arm64_opt_addr_index`, `arm64_opt_shifted_alu`, `arm64_opt_bitfield`,
+//! `arm64_opt_madd_fmadd`, `arm64_opt_branch_csel`, `arm64_opt_switch_tbl`, `arm64_opt_neon_vec`,
+//! `arm64_opt_regalloc_31`, `arm64_opt_ldp_stp_pair`, and `arm64_opt_tail_shrink`, strictly gating
+//! `@cryptosafe` functions verbatim and reporting deterministic per-pass telemetry.
+
+PortCaps = [];
+
+import arm64_opt_addr_index.{arm64_opt_addr_index_words};
+import arm64_opt_bitfield.{arm64_opt_bitfield_scan};
+import arm64_opt_branch_csel.{
+    Arm64BranchCselResult,
+    Arm64IrBranchPlan,
+    arm64_analyze_branch_csel_ir,
+    arm64_opt_branch_csel_words,
+};
+import arm64_opt_i62_fast.{arm64_strip_safe_i62_checks};
+import arm64_opt_ldp_stp_pair.{arm64_opt_ldp_stp_image, arm64_opt_ldp_stp_words_ex};
+import arm64_opt_ldp_stp_pair_helpers.{PairOptConfig, pair_opt_default_config};
+import arm64_opt_madd_fmadd.{plan_arm64_madd_fmadd};
+import arm64_opt_neon_vec.{arm64_opt_neon_vec_pass};
+import arm64_opt_regalloc_31.{
+    RegAlloc31Config,
+    arm64_opt_regalloc_31_with_cfg,
+    arm64_regalloc_31_default_cfg,
+};
+import arm64_opt_shifted_alu.{plan_arm64_shifted_alu};
+import arm64_opt_switch_tbl.{arm64_opt_switch_fn};
+import arm64_opt_tail_shrink.{
+    arm64_analyze_callee_shrinkwrap,
+    arm64_analyze_leaf_frame_elision,
+    arm64_apply_leaf_frame_plan,
+    arm64_opt_sibling_tailcalls,
+};
+import consts.{A64_ENC};
+import encode.{words_to_bytes};
+import ir.{IrFunc, validate_ir_func};
+import lower.{Arm64UnitImage, arm64_compile_cfg_fn};
+import regalloc.{RegAllocResult, arm64_regalloc_cfg};
+
+/// Canonical pass identifiers for all 11 wired ARM64 optimization passes (`1..=11`).
+ARM64_OPT_PASS = {
+    #i62_fast -> 1,
+    #addr_index -> 2,
+    #shifted_alu -> 3,
+    #bitfield -> 4,
+    #madd_fmadd -> 5,
+    #branch_csel -> 6,
+    #switch_tbl -> 7,
+    #neon_vec -> 8,
+    #regalloc_31 -> 9,
+    #ldp_stp_pair -> 10,
+    #tail_shrink -> 11,
+};
+
+/// Pipeline status constants.
+local PIPE_K = { #ok -> 0, #zero -> 0, #one -> 1 };
+
+/// Configuration controlling which of the 11 ARM64 optimization passes execute.
+struct Arm64OptPipelineConfig {
+    enable_i62_fast: bool,
+    enable_addr_index: bool,
+    enable_shifted_alu: bool,
+    enable_bitfield: bool,
+    enable_madd_fmadd: bool,
+    enable_branch_csel: bool,
+    enable_switch_tbl: bool,
+    enable_neon_vec: bool,
+    enable_regalloc_31: bool,
+    enable_ldp_stp_pair: bool,
+    enable_tail_shrink: bool,
+    allow_fp_fma_approx: bool,
+    regalloc_cfg: RegAlloc31Config,
+    pair_cfg: PairOptConfig,
+}
+
+/// Deterministic per-pass telemetry and instruction reduction counters for the unified pipeline.
+struct Arm64OptPipelineStats {
+    cryptosafe_skipped: bool,
+    invalid_ir: bool,
+    passes_executed: int,
+    passes_fired: int,
+    baseline_words: int,
+    final_words: int,
+    words_saved: int,
+    i62_stripped: int,
+    i62_preserved: int,
+    addr_index_saved: int,
+    shifted_alu_folded: int,
+    bitfield_matched: int,
+    madd_fmadd_fused: int,
+    branch_csel_ir_sites: int,
+    branch_csel_word_fused: int,
+    switch_tbl_rewritten: int,
+    switch_cases_dispatched: int,
+    neon_vec_applied: bool,
+    regalloc_31_applied: bool,
+    regalloc_31_evictions: int,
+    regalloc_31_spills: int,
+    ldp_stp_saved: int,
+    tail_calls_rewritten: int,
+    tail_leaf_saved_insns: int,
+    tail_shrink_saved_insns: int,
+}
+
+/// Output of the composable machine-word peephole sub-pipeline (`addr_index` -> `branch_csel` -> `ldp_stp`).
+struct Arm64WordPipelineResult {
+    words: [int],
+    code: [int],
+    addr_index_saved: int,
+    branch_csel_fused: int,
+    ldp_stp_saved: int,
+    total_words_saved: int,
+    cryptosafe_skipped: bool,
+}
+
+/// Complete result of running the unified 11-pass ARM64 optimization pipeline on one [IrFunc].
+struct Arm64OptPipelineResult {
+    opt_fn: IrFunc,
+    image: Arm64UnitImage,
+    ra: RegAllocResult,
+    stats: Arm64OptPipelineStats,
+}
+
+/// Constructs an [Arm64OptPipelineConfig] with all 11 pass toggles set to [en].
+local mk_pipeline_cfg(en: bool) -> Arm64OptPipelineConfig = Arm64OptPipelineConfig(
+    enable_i62_fast: en,
+    enable_addr_index: en,
+    enable_shifted_alu: en,
+    enable_bitfield: en,
+    enable_madd_fmadd: en,
+    enable_branch_csel: en,
+    enable_switch_tbl: en,
+    enable_neon_vec: en,
+    enable_regalloc_31: en,
+    enable_ldp_stp_pair: en,
+    enable_tail_shrink: en,
+    allow_fp_fma_approx: false,
+    regalloc_cfg: arm64_regalloc_31_default_cfg(),
+    pair_cfg: pair_opt_default_config(),
+);
+
+/// Returns the default [Arm64OptPipelineConfig] with all 11 passes enabled and strict IEEE-754 FMA gating.
+arm64_opt_pipeline_default_config() -> Arm64OptPipelineConfig = mk_pipeline_cfg(true);
+
+/// Returns an [Arm64OptPipelineConfig] with all 11 passes disabled (baseline / selective composition).
+arm64_opt_pipeline_none_config() -> Arm64OptPipelineConfig = mk_pipeline_cfg(false);
+
+/// Returns zeroed [Arm64OptPipelineStats] for fail-closed, `@cryptosafe`, or accumulator initialization.
+arm64_opt_pipeline_empty_stats(
+    cryptosafe_skipped: bool,
+    invalid_ir: bool,
+    baseline_words: int,
+    final_words: int,
+) -> Arm64OptPipelineStats {
+    z = PIPE_K[#zero];
+    Arm64OptPipelineStats(
+        cryptosafe_skipped:,
+        invalid_ir:,
+        passes_executed: z,
+        passes_fired: z,
+        baseline_words:,
+        final_words:,
+        words_saved: z,
+        i62_stripped: z,
+        i62_preserved: z,
+        addr_index_saved: z,
+        shifted_alu_folded: z,
+        bitfield_matched: z,
+        madd_fmadd_fused: z,
+        branch_csel_ir_sites: z,
+        branch_csel_word_fused: z,
+        switch_tbl_rewritten: z,
+        switch_cases_dispatched: z,
+        neon_vec_applied: false,
+        regalloc_31_applied: false,
+        regalloc_31_evictions: z,
+        regalloc_31_spills: z,
+        ldp_stp_saved: z,
+        tail_calls_rewritten: z,
+        tail_leaf_saved_insns: z,
+        tail_shrink_saved_insns: z,
+    )
+}
+
+/// Computes page-aligned `.rodata` base offset for [word_count] 32-bit AArch64 instructions.
+local calc_rodata_base(word_count: int) -> int = (word_count * A64_ENC[#insn_bytes] + A64_ENC[#imm12_mask])
+    div A64_ENC[#page_size]
+    * A64_ENC[#page_size];
+
+/// Updates an [Arm64UnitImage] with an optimized word stream [new_words] when relocation-free.
+local replace_img_words(img: Arm64UnitImage, new_words: [int]) -> Arm64UnitImage = img with {
+    words = new_words,
+    code = words_to_bytes(new_words),
+    rodata_base = calc_rodata_base(new_words.len),
+};
+
+/// Sums all fusion counters from a [Arm64BranchCselResult].
+local count_bc_word_fusions(r: Arm64BranchCselResult) -> int = r.cbz_fused
+    + r.tbz_fused
+    + r.csel_fused
+    + r.csinc_fused
+    + r.csinv_fused;
+
+/// Sums all IR-level branch/csel plan sites from an [Arm64IrBranchPlan].
+local count_bc_ir_sites(p: Arm64IrBranchPlan) -> int = p.cbz_count
+    + p.tbz_count
+    + p.csel_count
+    + p.csinc_count
+    + p.csinv_count;
+
+/// Returns `1` when [cond] holds, else `0`.
+local b2i(cond: bool) -> int = if cond then PIPE_K[#one] else PIPE_K[#zero];
+
+/// Runs the composable machine-word peephole sub-pipeline (`addr_index` -> `branch_csel` -> `ldp_stp`) on raw
+/// 32-bit instruction stream [words], skipping `@cryptosafe` streams verbatim.
+arm64_opt_pipeline_words(
+    words: [int],
+    cryptosafe: bool,
+    cfg: Arm64OptPipelineConfig,
+) -> Arm64WordPipelineResult {
+    z = PIPE_K[#zero];
+    if cryptosafe {
+        Arm64WordPipelineResult(
+            words:,
+            code: words_to_bytes(words),
+            addr_index_saved: z,
+            branch_csel_fused: z,
+            ldp_stp_saved: z,
+            total_words_saved: z,
+            cryptosafe_skipped: true,
+        )
+    } else {
+        orig_n = words.len;
+        (w1, ai_saved) = if cfg.enable_addr_index {
+            r_ai = arm64_opt_addr_index_words(words, false);
+            (r_ai.words, r_ai.stats.insns_saved)
+        } else { (words, z) };
+        (w2, bc_fused) = if cfg.enable_branch_csel {
+            r_bc = arm64_opt_branch_csel_words(w1, false);
+            (r_bc.words, count_bc_word_fusions(r_bc))
+        } else { (w1, z) };
+        (w3, ldp_saved) = if cfg.enable_ldp_stp_pair {
+            r_pr = arm64_opt_ldp_stp_words_ex(w2, [], false, cfg.pair_cfg);
+            (r_pr.words, r_pr.stats.saved_words)
+        } else { (w2, z) };
+        saved = if orig_n > w3.len then orig_n - w3.len else z;
+        Arm64WordPipelineResult(
+            words: w3,
+            code: words_to_bytes(w3),
+            addr_index_saved: ai_saved,
+            branch_csel_fused: bc_fused,
+            ldp_stp_saved: ldp_saved,
+            total_words_saved: saved,
+            cryptosafe_skipped: false,
+        )
+    }
+}
+
+/// Runs the IR-transforming passes (`i62_fast` -> `switch_tbl` -> `tail_shrink` sibling tailcalls).
+local run_ir_passes(fn: IrFunc, cfg: Arm64OptPipelineConfig) -> (IrFunc, int, int, int, int, int, int, int) {
+    z = PIPE_K[#zero];
+    (fn1, i62_s, i62_p) = if cfg.enable_i62_fast {
+        r1 = arm64_strip_safe_i62_checks(fn);
+        (r1.fn, r1.stripped_count, r1.preserved_count)
+    } else { (fn, z, z) };
+    (fn2, sw_rew, sw_cases) = if cfg.enable_switch_tbl {
+        (f_sw, st_sw) = arm64_opt_switch_fn(fn1);
+        (f_sw, st_sw.chains_rewritten, st_sw.cases_dispatched)
+    } else { (fn1, z, z) };
+    (fn3, tc_rew) = if cfg.enable_tail_shrink {
+        (f_tc, rep) = arm64_opt_sibling_tailcalls(fn2);
+        (f_tc, rep.rewritten_count)
+    } else { (fn2, z) };
+    ex = b2i(cfg.enable_i62_fast) + b2i(cfg.enable_switch_tbl) + b2i(cfg.enable_tail_shrink);
+    fi = b2i(i62_s > z) + b2i(sw_rew > z);
+    (fn3, i62_s, i62_p, sw_rew, sw_cases, tc_rew, ex, fi)
+}
+
+/// Runs `regalloc_31`, `tail_shrink` frame/shrinkwrap planning, and IR lowering-plan passes (`shifted_alu`,
+/// `bitfield`, `madd_fmadd`, `branch_csel` IR).
+local run_plan_passes(fn: IrFunc, cfg: Arm64OptPipelineConfig, tail_rew: int) -> (
+    RegAllocResult,
+    int,
+    int,
+    int,
+    int,
+    bool,
+    int,
+    int,
+    int,
+    int,
+    int,
+    int,
+) {
+    z = PIPE_K[#zero];
+    (ra0, ra31_ok, ra31_ev, ra31_sp) = if cfg.enable_regalloc_31 {
+        r9 = arm64_opt_regalloc_31_with_cfg(fn, cfg.regalloc_cfg);
+        (r9.alloc, r9.status == #applied, r9.evictions, r9.hot_spills + r9.cold_spills)
+    } else { (arm64_regalloc_cfg(fn), false, z, z) };
+    (ra1, leaf_s, shrink_s) = if cfg.enable_tail_shrink {
+        lp = arm64_analyze_leaf_frame_elision(fn, ra0);
+        ra_l = arm64_apply_leaf_frame_plan(ra0, lp);
+        sp = if lp.fp_lr_elided { arm64_analyze_callee_shrinkwrap(fn, ra_l) } else {
+            arm64_analyze_callee_shrinkwrap(fn, ra0)
+        };
+        (ra_l, lp.saved_insns, sp.fast_path_saved_insns)
+    } else { (ra0, z, z) };
+    sh_n = if cfg.enable_shifted_alu {
+        p_sh = plan_arm64_shifted_alu(fn, ra1);
+        p_sh.folded_count
+    } else { z };
+    bf_n = if cfg.enable_bitfield {
+        r_bf = arm64_opt_bitfield_scan(fn, ra1);
+        r_bf.stats.total
+    } else { z };
+    md_n = if cfg.enable_madd_fmadd {
+        p_md = plan_arm64_madd_fmadd(fn, ra1, cfg.allow_fp_fma_approx);
+        p_md.int_madd_count + p_md.int_msub_count + p_md.fp_fmadd_count + p_md.fp_fmsub_count
+    } else { z };
+    bc_ir = if cfg.enable_branch_csel { count_bc_ir_sites(arm64_analyze_branch_csel_ir(fn)) } else { z };
+    ex = b2i(cfg.enable_regalloc_31)
+        + b2i(cfg.enable_shifted_alu)
+        + b2i(cfg.enable_bitfield)
+        + b2i(cfg.enable_madd_fmadd);
+    fi = b2i(ra31_ok)
+        + b2i(sh_n > z)
+        + b2i(bf_n > z)
+        + b2i(md_n > z)
+        + b2i(tail_rew > z || leaf_s > z || shrink_s > z);
+    (ra1, sh_n, bf_n, md_n, bc_ir, ra31_ok, ra31_ev, ra31_sp, leaf_s, shrink_s, ex, fi)
+}
+
+/// Runs machine-code passes (`neon_vec`, `addr_index`, `branch_csel` words, `ldp_stp_pair`) on [img0].
+local run_code_passes(fn: IrFunc, img0: Arm64UnitImage, cfg: Arm64OptPipelineConfig, bc_ir_sites: int) -> (
+    Arm64UnitImage,
+    int,
+    int,
+    bool,
+    int,
+    int,
+    int,
+) {
+    z = PIPE_K[#zero];
+    (img1, neon_ok) = if cfg.enable_neon_vec && img0.status == PIPE_K[#ok] {
+        nv = arm64_opt_neon_vec_pass(fn, img0.words);
+        if nv.vectorized {
+            e: [int] = [];
+            img_v = img0 with {
+                words = nv.words,
+                code = nv.bytes,
+                rodata_base = calc_rodata_base(nv.words.len),
+                reloc_offs = e,
+                reloc_kinds = e,
+                reloc_syms = e,
+                reloc_addends = e,
+                patch_offs = e,
+                patch_is_bl = e,
+            };
+            (img_v, true)
+        } else { (img0, false) }
+    } else { (img0, false) };
+    reloc_free = img1.status == PIPE_K[#ok] && img1.reloc_offs.len == z && img1.patch_offs.len == z;
+    (img2, ai_s) = if cfg.enable_addr_index && reloc_free {
+        r_ai = arm64_opt_addr_index_words(img1.words, false);
+        if r_ai.stats.insns_saved > z { (replace_img_words(img1, r_ai.words), r_ai.stats.insns_saved) } else {
+            (img1, z)
+        }
+    } else { (img1, z) };
+    (img3, bc_wf) = if cfg.enable_branch_csel && reloc_free {
+        r_bc = arm64_opt_branch_csel_words(img2.words, false);
+        nf = count_bc_word_fusions(r_bc);
+        if nf > z { (replace_img_words(img2, r_bc.words), nf) } else { (img2, z) }
+    } else { (img2, z) };
+    (img4, ldp_s) = if cfg.enable_ldp_stp_pair && img3.status == PIPE_K[#ok] {
+        r_pr = arm64_opt_ldp_stp_image(img3, false, cfg.pair_cfg);
+        (r_pr.image, r_pr.stats.saved_words)
+    } else { (img3, z) };
+    ex = b2i(cfg.enable_neon_vec)
+        + b2i(cfg.enable_addr_index)
+        + b2i(cfg.enable_branch_csel)
+        + b2i(cfg.enable_ldp_stp_pair);
+    fi = b2i(neon_ok) + b2i(ai_s > z) + b2i(bc_ir_sites > z || bc_wf > z) + b2i(ldp_s > z);
+    (img4, ai_s, bc_wf, neon_ok, ldp_s, ex, fi)
+}
+
+/// Runs the unified 11-pass ARM64 optimization pipeline on [fn] using configuration [cfg].
+///
+/// Strictly gates `@cryptosafe` functions verbatim (`passes_executed == 0`) and fails closed on invalid IR.
+arm64_opt_pipeline_run_with_cfg(fn: IrFunc, cfg: Arm64OptPipelineConfig) -> Arm64OptPipelineResult {
+    if validate_ir_func(fn) != PIPE_K[#ok] {
+        base_img = arm64_compile_cfg_fn(fn);
+        ra_base = arm64_regalloc_cfg(fn);
+        st = arm64_opt_pipeline_empty_stats(false, true, base_img.words.len, base_img.words.len);
+        Arm64OptPipelineResult(opt_fn: fn, image: base_img, ra: ra_base, stats: st)
+    } else if fn.cryptosafe {
+        base_img = arm64_compile_cfg_fn(fn);
+        ra_base = arm64_regalloc_cfg(fn);
+        st = arm64_opt_pipeline_empty_stats(true, false, base_img.words.len, base_img.words.len);
+        Arm64OptPipelineResult(opt_fn: fn, image: base_img, ra: ra_base, stats: st)
+    } else {
+        base_img = arm64_compile_cfg_fn(fn);
+        (fn_out, i62_s, i62_p, sw_r, sw_c, tc_r, ex1, fi1) = run_ir_passes(fn, cfg);
+        (ra, sh_n, bf_n, md_n, bc_ir, ra31_ok, ra31_ev, ra31_sp, lf_s, sk_s, ex2, fi2) = run_plan_passes(
+            fn_out,
+            cfg,
+            tc_r,
+        );
+        img0 = arm64_compile_cfg_fn(fn_out);
+        (img_f, ai_s, bc_wf, nv_ok, ldp_s, ex3, fi3) = run_code_passes(fn_out, img0, cfg, bc_ir);
+        b_n = base_img.words.len;
+        f_n = img_f.words.len;
+        saved = if b_n > f_n then b_n - f_n else PIPE_K[#zero];
+        st = Arm64OptPipelineStats(
+            cryptosafe_skipped: false,
+            invalid_ir: false,
+            passes_executed: ex1 + ex2 + ex3,
+            passes_fired: fi1 + fi2 + fi3,
+            baseline_words: b_n,
+            final_words: f_n,
+            words_saved: saved,
+            i62_stripped: i62_s,
+            i62_preserved: i62_p,
+            addr_index_saved: ai_s,
+            shifted_alu_folded: sh_n,
+            bitfield_matched: bf_n,
+            madd_fmadd_fused: md_n,
+            branch_csel_ir_sites: bc_ir,
+            branch_csel_word_fused: bc_wf,
+            switch_tbl_rewritten: sw_r,
+            switch_cases_dispatched: sw_c,
+            neon_vec_applied: nv_ok,
+            regalloc_31_applied: ra31_ok,
+            regalloc_31_evictions: ra31_ev,
+            regalloc_31_spills: ra31_sp,
+            ldp_stp_saved: ldp_s,
+            tail_calls_rewritten: tc_r,
+            tail_leaf_saved_insns: lf_s,
+            tail_shrink_saved_insns: sk_s,
+        );
+        Arm64OptPipelineResult(opt_fn: fn_out, image: img_f, ra:, stats: st)
+    }
+}
+
+/// Runs the unified 11-pass ARM64 optimization pipeline on [fn] with [arm64_opt_pipeline_default_config].
+arm64_opt_pipeline_run(fn: IrFunc) -> Arm64OptPipelineResult = arm64_opt_pipeline_run_with_cfg(
+    fn,
+    arm64_opt_pipeline_default_config(),
+);
+
+/// Accumulates two [Arm64OptPipelineStats] records for workspace-level telemetry aggregation.
+arm64_opt_pipeline_merge_stats(
+    a: Arm64OptPipelineStats,
+    b: Arm64OptPipelineStats,
+) -> Arm64OptPipelineStats = Arm64OptPipelineStats(
+    cryptosafe_skipped: a.cryptosafe_skipped || b.cryptosafe_skipped,
+    invalid_ir: a.invalid_ir || b.invalid_ir,
+    passes_executed: a.passes_executed + b.passes_executed,
+    passes_fired: a.passes_fired + b.passes_fired,
+    baseline_words: a.baseline_words + b.baseline_words,
+    final_words: a.final_words + b.final_words,
+    words_saved: a.words_saved + b.words_saved,
+    i62_stripped: a.i62_stripped + b.i62_stripped,
+    i62_preserved: a.i62_preserved + b.i62_preserved,
+    addr_index_saved: a.addr_index_saved + b.addr_index_saved,
+    shifted_alu_folded: a.shifted_alu_folded + b.shifted_alu_folded,
+    bitfield_matched: a.bitfield_matched + b.bitfield_matched,
+    madd_fmadd_fused: a.madd_fmadd_fused + b.madd_fmadd_fused,
+    branch_csel_ir_sites: a.branch_csel_ir_sites + b.branch_csel_ir_sites,
+    branch_csel_word_fused: a.branch_csel_word_fused + b.branch_csel_word_fused,
+    switch_tbl_rewritten: a.switch_tbl_rewritten + b.switch_tbl_rewritten,
+    switch_cases_dispatched: a.switch_cases_dispatched + b.switch_cases_dispatched,
+    neon_vec_applied: a.neon_vec_applied || b.neon_vec_applied,
+    regalloc_31_applied: a.regalloc_31_applied || b.regalloc_31_applied,
+    regalloc_31_evictions: a.regalloc_31_evictions + b.regalloc_31_evictions,
+    regalloc_31_spills: a.regalloc_31_spills + b.regalloc_31_spills,
+    ldp_stp_saved: a.ldp_stp_saved + b.ldp_stp_saved,
+    tail_calls_rewritten: a.tail_calls_rewritten + b.tail_calls_rewritten,
+    tail_leaf_saved_insns: a.tail_leaf_saved_insns + b.tail_leaf_saved_insns,
+    tail_shrink_saved_insns: a.tail_shrink_saved_insns + b.tail_shrink_saved_insns,
+);
+
+/// Runs the unified 11-pass pipeline deterministically across all functions in [fns], returning merged stats.
+arm64_opt_pipeline_run_workspace(
+    fns: [IrFunc],
+    cfg: Arm64OptPipelineConfig,
+) -> Arm64OptPipelineStats = loop i {
+    initial .acc = arm64_opt_pipeline_empty_stats(false, false, PIPE_K[#zero], PIPE_K[#zero]);
+    while i < fns.len;
+    r = arm64_opt_pipeline_run_with_cfg(fns[i], cfg);
+    acc' = arm64_opt_pipeline_merge_stats(acc, r.stats);
+}.acc;

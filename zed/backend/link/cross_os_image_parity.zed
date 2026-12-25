@@ -1,0 +1,496 @@
+//! Pure-Zed cross-OS executable verification, ad-hoc Mach-O `LC_CODE_SIGNATURE` SHA-256 CodeDirectory
+//! page-hasher & verifier, and PE32+ (`0x20B`) `IMAGE_DIRECTORY_ENTRY_IMPORT` (`kernel32.dll` /
+//! `ucrtbase.dll`) & `.pdata` table builder (`PortCaps = []`).
+
+PortCaps = [];
+
+import abi_spec.{TargetTriple, abi_spec_for};
+import dispatch.{demo_for_target, link_for_target};
+import elf_consts.{ELF_HDR, ELF_IDENT, ELF_OFF, ELF_SIZE, elf_magic_ok};
+import link_bytes.{
+    align_up,
+    append,
+    argsort,
+    gb,
+    pad_len,
+    pad_to,
+    patch_u32,
+    push_cstr,
+    push_u16,
+    push_u32,
+    push_u64,
+    push_zeros,
+    read_cstr,
+    read_u16,
+    read_u32,
+    read_u32_end,
+    read_u64_end,
+};
+import macho64_codesign.{CS_CFG, codesign_blob, codesign_page_hashes, codesign_slots};
+import macho_consts.{MACHO_CS, MACHO_HDR, MACHO_LC, macho_magic64_le_ok};
+import pe_coff_tables.{pe_checksum, pe_pdata};
+import pe_consts.{PE_DIR, PE_HDR, pe_dos_magic_ok};
+import sha256.{sha256_bytes, sha256_range};
+
+/// Bijective DLL IDs for the extended PE32+ import directory builder (`kernel32.dll`, `ucrtbase.dll`, ...).
+PE_EXT_DLL = { #kernel32 <-> 0, #ucrtbase <-> 1, #ntdll <-> 2, #ws2_32 <-> 3, #bcrypt <-> 4 };
+
+/// Bijective mapping from `PE_EXT_DLL` IDs to canonical Windows DLL filenames.
+local PE_EXT_DLL_NAME = {
+    PE_EXT_DLL[#kernel32] <-> "kernel32.dll",
+    PE_EXT_DLL[#ucrtbase] <-> "ucrtbase.dll",
+    PE_EXT_DLL[#ntdll] <-> "ntdll.dll",
+    PE_EXT_DLL[#ws2_32] <-> "ws2_32.dll",
+    PE_EXT_DLL[#bcrypt] <-> "bcrypt.dll",
+};
+
+/// Header field offsets, alignments, and table strides for ELF64, Mach-O 64, and PE32+ verification.
+local XCFG = {
+    #elfTypeOff -> 16,
+    #elfMachOff -> 18,
+    #elfEntryOff -> 24,
+    #mhCputypeOff -> 4,
+    #mhFiletypeOff -> 12,
+    #mhNcmdsOff -> 16,
+    #mhSizeofcmdsOff -> 20,
+    #lcDataoffOff -> 8,
+    #lcDatasizeOff -> 12,
+    #sbCountOff -> 8,
+    #sbSlot0TypeOff -> 12,
+    #sbSlot0Off -> 16,
+    #cdLenOff -> 4,
+    #cdVerOff -> 8,
+    #cdFlagsOff -> 12,
+    #cdHashOff -> 16,
+    #cdIdentOff -> 20,
+    #cdNCodeOff -> 28,
+    #cdCodeLimitOff -> 32,
+    #cdHashSizeOff -> 36,
+    #cdHashTypeOff -> 37,
+    #cdPageSizeOff -> 39,
+    #cdHdrLen -> 88,
+    #peOptSectAlignOff -> 32,
+    #peOptFileAlignOff -> 36,
+    #peOptImageSzOff -> 56,
+    #peOptHdrSzOff -> 60,
+    #peOptChecksumOff -> 64,
+    #peSigU32 -> 0x00004550,
+    #peMinFileAlign -> 512,
+    #peThunkBytes -> 8,
+    #peNameAlign -> 2,
+    #peMaxStrLen -> 64,
+    #a64AlignMask -> 3,
+    #wasmMinBytes -> 8,
+};
+
+/// Result of auditing an embedded Mach-O 64 `LC_CODE_SIGNATURE` SuperBlob and its SHA-256 page hashes.
+struct MachoCsAudit { ok: bool, dataoff: int, datasize: int, slots: int, cd_digest: [int], ident: Utf8String }
+
+/// Synthesized PE32+ (`0x20B`) `IMAGE_DIRECTORY_ENTRY_IMPORT` tables (`kernel32.dll`, `ucrtbase.dll`, ...).
+struct PeExtImportTable {
+    idt: [int],
+    ilt: [int],
+    iat: [int],
+    names: [int],
+    dll_count: int,
+    total_entries: int,
+    iat_slots: [int],
+}
+
+/// Address-sorted PE32+ `.pdata` (`RUNTIME_FUNCTION`) table bundle with validation status.
+struct PePdataBundle { pdata: [int], entry_count: int, entry_bytes: int, sorted_ok: bool }
+
+/// Result of auditing a PE32+ (`0x20B`) executable header, alignment, checksum, and data directories.
+struct PeHeaderAudit {
+    ok: bool,
+    machine: int,
+    opt_magic: int,
+    sect_align: int,
+    file_align: int,
+    stored_checksum: int,
+    calc_checksum: int,
+    import_rva: int,
+    import_size: int,
+    pdata_rva: int,
+    pdata_size: int,
+}
+
+/// One target row in the 3-way (ELF64 / Mach-O 64 / PE32+) cross-OS linker parity matrix.
+struct CrossMatrixEntry {
+    target: TargetTriple,
+    format_ok: bool,
+    size: int,
+    sha256_prefix: int,
+    detail_ok: bool,
+}
+
+/// Returns the canonical Windows DLL filename for a `PE_EXT_DLL` ID (defaults to `"kernel32.dll"`).
+pe_ext_dll_name(dll_id: int) -> Utf8String = PE_EXT_DLL_NAME.get(dll_id)
+    else #notFound -> @sentinel "kernel32.dll";
+
+/// Returns `true` when [x] is a positive power of two.
+local is_pow2(x: int) -> bool = x > 0 && bitAnd(x, x - 1) == 0;
+
+/// Compares `a[a_off..<a_off + len]` byte-for-byte with `b[b_off..<b_off + len]`.
+local bytes_eq_range(a: [int], a_off: int, b: [int], b_off: int, len: int) -> bool = a_off >= 0
+    && b_off >= 0
+    && a_off + len <= a.len
+    && b_off + len <= b.len
+    && loop i {
+        initial .eq = true;
+        while i < len && eq;
+        eq' = gb(a, a_off + i) == gb(b, b_off + i);
+    }.eq;
+
+/// Returns a failed `PeHeaderAudit` sentinel.
+local pe_fail_audit() -> PeHeaderAudit = PeHeaderAudit(
+    ok: false,
+    machine: 0,
+    opt_magic: 0,
+    sect_align: 0,
+    file_align: 0,
+    stored_checksum: 0,
+    calc_checksum: 0,
+    import_rva: 0,
+    import_size: 0,
+    pdata_rva: 0,
+    pdata_size: 0,
+);
+
+/// Builds a deterministic ad-hoc Mach-O `LC_CODE_SIGNATURE` SuperBlob and returns `(blob, cdhash)`.
+macho_hash_code_directory(
+    file: [int],
+    code_limit: int,
+    ident: Utf8String,
+    exec_base: int,
+    exec_limit: int,
+) -> ([int], [int]) {
+    blob = codesign_blob(file, code_limit, ident, exec_base, exec_limit);
+    cd_off = MACHO_CS[#superblobHdrSize];
+    (blob, sha256_range(blob, cd_off, read_u32_end(blob, cd_off + XCFG[#cdLenOff], false)))
+}
+
+/// Scans a Mach-O 64 image's load commands for `LC_CODE_SIGNATURE` (`0x1D`), returning `(found, off, size)`.
+macho_find_codesign_lc(img: [int]) -> (bool, int, int) {
+    hdr_ok = img.len >= MACHO_HDR[#hdrSize]
+        && macho_magic64_le_ok(gb(img, 0), gb(img, 1), gb(img, 2), gb(img, 3));
+    if !hdr_ok { (false, 0, 0) } else {
+        ncmds = read_u32(img, XCFG[#mhNcmdsOff]);
+        end_cmds = MACHO_HDR[#hdrSize] + read_u32(img, XCFG[#mhSizeofcmdsOff]);
+        if end_cmds > img.len { (false, 0, 0) } else {
+            r = loop i {
+                initial .found = false;
+                initial .doff = 0;
+                initial .dsz = 0;
+                initial off = MACHO_HDR[#hdrSize];
+                while i < ncmds && !found && off + MACHO_HDR[#lcHdrSize] <= end_cmds;
+                cmd = read_u32(img, off);
+                csz = read_u32(img, off + MACHO_HDR[#lcCmdsizeOff]);
+                valid_c = csz >= MACHO_HDR[#lcHdrSize] && off + csz <= end_cmds;
+                if valid_c && cmd == MACHO_LC[#codeSignature] && csz >= MACHO_LC[#linkeditDataSize] {
+                    found' = true;
+                    doff' = read_u32(img, off + XCFG[#lcDataoffOff]);
+                    dsz' = read_u32(img, off + XCFG[#lcDatasizeOff]);
+                };
+                off' = if valid_c then off + csz else end_cmds;
+            };
+            (r.found, r.doff, r.dsz)
+        }
+    }
+}
+
+/// Verifies a Mach-O 64 executable's embedded ad-hoc `LC_CODE_SIGNATURE` SuperBlob and every 4 KiB SHA-256
+/// CodeDirectory page hash against `img[0..<dataoff]`.
+macho_verify_codesign(img: [int]) -> MachoCsAudit {
+    (found, doff, dsz) = macho_find_codesign_lc(img);
+    fail = MachoCsAudit(ok: false, dataoff: doff, datasize: dsz, slots: 0, cd_digest: [], ident: "");
+    if !found || doff <= 0 || dsz < MACHO_CS[#superblobHdrSize] + XCFG[#cdHdrLen] || doff + dsz > img.len {
+        fail
+    } else {
+        s0_off = read_u32_end(img, doff + XCFG[#sbSlot0Off], false);
+        cd_off = doff + s0_off;
+        sb_ok = read_u32_end(img, doff, false) == CS_CFG[#magicEmbeddedSignature]
+            && read_u32_end(img, doff + XCFG[#sbCountOff], false) >= 1
+            && read_u32_end(img, doff + XCFG[#sbSlot0TypeOff], false) == MACHO_CS[#slotCodedirectory]
+            && s0_off >= MACHO_CS[#superblobHdrSize]
+            && cd_off + XCFG[#cdHdrLen] <= doff + dsz;
+        if !sb_ok { fail } else {
+            cd_len = read_u32_end(img, cd_off + XCFG[#cdLenOff], false);
+            hash_off = read_u32_end(img, cd_off + XCFG[#cdHashOff], false);
+            ident_off = read_u32_end(img, cd_off + XCFG[#cdIdentOff], false);
+            slots = read_u32_end(img, cd_off + XCFG[#cdNCodeOff], false);
+            meta_ok = read_u32_end(img, cd_off, false) == CS_CFG[#magicCodedirectory]
+                && cd_len >= XCFG[#cdHdrLen]
+                && cd_off + cd_len <= doff + dsz
+                && read_u32_end(img, cd_off + XCFG[#cdVerOff], false) == CS_CFG[#cdVersion]
+                && read_u32_end(img, cd_off + XCFG[#cdFlagsOff], false) == CS_CFG[#flagsAdhocLinker]
+                && slots == codesign_slots(doff)
+                && read_u32_end(img, cd_off + XCFG[#cdCodeLimitOff], false) == doff
+                && gb(img, cd_off + XCFG[#cdHashSizeOff]) == MACHO_CS[#sha256Len]
+                && gb(img, cd_off + XCFG[#cdHashTypeOff]) == MACHO_CS[#hashtypeSha256]
+                && gb(img, cd_off + XCFG[#cdPageSizeOff]) == MACHO_CS[#pageShift]
+                && hash_off + slots * MACHO_CS[#sha256Len] <= cd_len;
+            if !meta_ok { fail } else {
+                expected = codesign_page_hashes(img, doff);
+                hashes_ok = bytes_eq_range(img, cd_off + hash_off, expected, 0, expected.len);
+                cd_digest = if hashes_ok then sha256_range(img, cd_off, cd_len) else [];
+                ident = read_cstr(img, cd_off + ident_off, XCFG[#peMaxStrLen]);
+                MachoCsAudit(ok: hashes_ok, dataoff: doff, datasize: dsz, slots:, cd_digest:, ident:)
+            }
+        }
+    }
+}
+
+/// Emits 20-byte `IMAGE_IMPORT_DESCRIPTOR` entries plus trailing null descriptor
+/// (`rvas = [ilt, hn, iat, pad]`).
+local pe_emit_idt(grp: [int], slots: [int], dll_offs: [int], ng: int, rvas: [int]) -> [int] {
+    n = grp.len;
+    raw = loop g {
+        initial .d: [int] = [];
+        initial cur = 0;
+        while g < ng + 1;
+        first = loop q {
+            initial .f = cur;
+            while f < n && gb(grp, f) < g;
+            f' = f + 1;
+        }.f;
+        slot = gb(slots, first);
+        d' = if g == ng { push_zeros(d, PE_DIR[#idtEntrySize]) } else {
+            d
+                .push_u32(gb(rvas, 0) + XCFG[#peThunkBytes] * slot)
+                .push_u64(0)
+                .push_u32(gb(rvas, 1) + gb(dll_offs, g))
+                .push_u32(gb(rvas, 2) + XCFG[#peThunkBytes] * slot)
+        };
+        cur' = first;
+    }.d;
+    pad_len(raw, gb(rvas, 3))
+}
+
+/// Maps each original input import index back to its IAT slot ordinal after DLL grouping.
+local pe_invert_slots(perm: [int], slots: [int], n: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    found_slot = loop k {
+        initial .s = 0;
+        while k < n;
+        if gb(perm, k) == i {
+            s' = gb(slots, k);
+        };
+    }.s;
+    out*.push(found_slot);
+}.out;
+
+/// Builds a PE32+ (`0x20B`) `IMAGE_DIRECTORY_ENTRY_IMPORT` (IDT, 64-bit ILT/IAT, Hint/Name entries, and DLL
+/// strings) supporting `kernel32.dll`, `ucrtbase.dll`, `ntdll.dll`, `ws2_32.dll`, and `bcrypt.dll`.
+pe_build_import_directory(
+    dll_ids: [int],
+    sym_names: [Utf8String],
+    iat_rva: int,
+    idt_rva: int,
+) -> PeExtImportTable {
+    n = if dll_ids.len < sym_names.len then dll_ids.len else sym_names.len;
+    perm = argsort(dll_ids);
+    grp = loop k {
+        initial .g: [int] = [];
+        initial cur = 0;
+        while k < n;
+        nxt = if k > 0 && gb(dll_ids, gb(perm, k)) != gb(dll_ids, gb(perm, k - 1)) then cur + 1 else cur;
+        g*.push(nxt);
+        cur' = nxt;
+    }.g;
+    ng = if n == 0 then 0 else gb(grp, n - 1) + 1;
+    entries = n + ng;
+    idt_pad = align_up(idt_rva + PE_DIR[#idtEntrySize] * (ng + 1), XCFG[#peThunkBytes]) - idt_rva;
+    ilt_rva = idt_rva + idt_pad;
+    hn_rva = ilt_rva + XCFG[#peThunkBytes] * entries;
+    hn = loop k {
+        initial .bytes: [int] = [];
+        initial .offs: [int] = [];
+        initial .slots: [int] = [];
+        while k < n;
+        offs*.push(bytes.len);
+        slots*.push(k + gb(grp, k));
+        nm = sym_names[gb(perm, k)] else #outOfBounds -> @sentinel "";
+        bytes' = bytes.push_u16(0).push_cstr(nm).pad_to(XCFG[#peNameAlign]);
+    };
+    dll = loop k {
+        initial .bytes = hn.bytes;
+        initial .offs: [int] = [];
+        while k < n;
+        if k == 0 || gb(grp, k) != gb(grp, k - 1) {
+            offs*.push(bytes.len);
+            bytes' = bytes.push_cstr(pe_ext_dll_name(gb(dll_ids, gb(perm, k)))).pad_to(XCFG[#peNameAlign]);
+        };
+    };
+    thunks = loop e {
+        initial .t: [int] = [];
+        initial k = 0;
+        while e < entries;
+        is_imp = k < n && gb(hn.slots, k) == e;
+        t' = push_u64(t, if is_imp then hn_rva + gb(hn.offs, k) else 0);
+        if is_imp {
+            k' = k + 1;
+        };
+    }.t;
+    PeExtImportTable(
+        idt: pe_emit_idt(grp, hn.slots, dll.offs, ng, [ilt_rva, hn_rva, iat_rva, idt_pad]),
+        ilt: thunks,
+        iat: thunks,
+        names: dll.bytes,
+        dll_count: ng,
+        total_entries: entries,
+        iat_slots: pe_invert_slots(perm, hn.slots, n),
+    )
+}
+
+/// Validates and builds an address-sorted PE32+ `.pdata` (`RUNTIME_FUNCTION`) table for x64 (`12 B`) or ARM64
+/// (`8 B`).
+pe_build_pdata_table(a64: bool, begin_rvas: [int], end_rvas: [int], unwind_rvas: [int]) -> PePdataBundle {
+    stride = if a64 then PE_DIR[#pdataSizeA64] else PE_DIR[#pdataSizeX64];
+    n = begin_rvas.len;
+    inputs_ok = n == end_rvas.len
+        && n == unwind_rvas.len
+        && loop i {
+            initial .ok = true;
+            while i < n && ok;
+            b = gb(begin_rvas, i);
+            ok' = b > 0
+                && gb(unwind_rvas, i) > 0
+                && (a64 || gb(end_rvas, i) > b)
+                && (!a64 || bitAnd(b, XCFG[#a64AlignMask]) == 0);
+        }.ok;
+    if !inputs_ok { PePdataBundle(pdata: [], entry_count: 0, entry_bytes: stride, sorted_ok: false) } else {
+        raw = pe_pdata(a64, begin_rvas, end_rvas, unwind_rvas);
+        is_asc = loop i {
+            initial .ok = raw.len == n * stride;
+            while i + 1 < n && ok;
+            ok' = read_u32(raw, i * stride) < read_u32(raw, (i + 1) * stride);
+        }.ok;
+        PePdataBundle(pdata: raw, entry_count: n, entry_bytes: stride, sorted_ok: is_asc)
+    }
+}
+
+/// Audits a PE32+ (`0x20B`) executable image: DOS/PE headers, machine ID, section/file alignments, recomputed
+/// 16-bit folded `CheckSum`, and `IMAGE_DIRECTORY_ENTRY_IMPORT` / `IMAGE_DIRECTORY_ENTRY_EXCEPTION` bounds.
+pe_verify_image(img: [int]) -> PeHeaderAudit {
+    dos_ok = img.len >= PE_HDR[#dosHdrMin] && pe_dos_magic_ok(gb(img, 0), gb(img, 1));
+    lfanew = if dos_ok then read_u32(img, PE_HDR[#dosLfanewOff]) else 0;
+    opt_off = lfanew + PE_HDR[#peSigSize] + PE_HDR[#coffHdrSize];
+    if !dos_ok || lfanew < PE_HDR[#dosHdrMin] || opt_off + PE_HDR[#optHdrSize] > img.len {
+        pe_fail_audit()
+    } else {
+        machine = read_u16(img, lfanew + PE_HDR[#peSigSize]);
+        opt_magic = read_u16(img, opt_off);
+        sect_align = read_u32(img, opt_off + XCFG[#peOptSectAlignOff]);
+        file_align = read_u32(img, opt_off + XCFG[#peOptFileAlignOff]);
+        img_sz = read_u32(img, opt_off + XCFG[#peOptImageSzOff]);
+        hdr_sz = read_u32(img, opt_off + XCFG[#peOptHdrSzOff]);
+        stored_checksum = read_u32(img, opt_off + XCFG[#peOptChecksumOff]);
+        dd_off = opt_off + PE_HDR[#pe32PlusDdOff];
+        imp_off = dd_off + PE_DIR[#import] * PE_DIR[#entrySize];
+        exc_off = dd_off + PE_DIR[#exception] * PE_DIR[#entrySize];
+        calc_checksum = pe_checksum(patch_u32(append([], img), opt_off + XCFG[#peOptChecksumOff], 0));
+        align_ok = is_pow2(file_align)
+            && file_align >= XCFG[#peMinFileAlign]
+            && is_pow2(sect_align)
+            && sect_align >= file_align
+            && hdr_sz > 0
+            && hdr_sz mod file_align == 0
+            && img_sz > hdr_sz
+            && img_sz mod sect_align == 0;
+        ok = read_u32(img, lfanew) == XCFG[#peSigU32]
+            && (machine == PE_HDR[#machineAmd64] || machine == PE_HDR[#machineArm64])
+            && read_u16(img, lfanew + PE_HDR[#peSigSize] + PE_HDR[#coffOptszOff]) >= PE_HDR[#optHdrSize]
+            && opt_magic == PE_HDR[#pe32PlusMagic]
+            && read_u32(img, opt_off + PE_HDR[#pe32PlusDdCntOff]) == PE_HDR[#numDataDirs]
+            && align_ok
+            && stored_checksum == calc_checksum;
+        PeHeaderAudit(
+            ok:,
+            machine:,
+            opt_magic:,
+            sect_align:,
+            file_align:,
+            stored_checksum:,
+            calc_checksum:,
+            import_rva: read_u32(img, imp_off),
+            import_size: read_u32(img, imp_off + PE_HDR[#align4]),
+            pdata_rva: read_u32(img, exc_off),
+            pdata_size: read_u32(img, exc_off + PE_HDR[#align4]),
+        )
+    }
+}
+
+/// Audits an ELF64 static executable header (`ET_EXEC`, `ELFCLASS64`, `ELFDATA2LSB`, valid program/section
+/// header tables, and matching [expected_machine]).
+elf64_verify_image(img: [int], expected_machine: int) -> bool = img.len >= ELF_SIZE[#ehdr]
+    && elf_magic_ok(gb(img, 0), gb(img, 1), gb(img, 2), gb(img, 3))
+    && gb(img, ELF_IDENT[#eiClass]) == ELF_IDENT[#class64]
+    && gb(img, ELF_IDENT[#eiData]) == ELF_IDENT[#data2Lsb]
+    && read_u16(img, XCFG[#elfTypeOff]) == ELF_HDR[#etExec]
+    && read_u16(img, XCFG[#elfMachOff]) == expected_machine
+    && read_u64_end(img, XCFG[#elfEntryOff], true) > 0
+    && read_u64_end(img, ELF_OFF[#ehdrPhoff], true) == ELF_SIZE[#ehdr]
+    && read_u16(img, ELF_OFF[#ehdrPhentsize]) == ELF_SIZE[#phdr]
+    && read_u16(img, ELF_OFF[#ehdrPhnum]) >= 1
+    && read_u64_end(img, ELF_OFF[#ehdrShoff], true)
+        + read_u16(img, ELF_OFF[#ehdrShnum]) * read_u16(img, ELF_OFF[#ehdrShentsize])
+        <= img.len;
+
+/// Dispatches full cross-OS binary verification for [target] (ELF64, Mach-O 64 + SHA-256 CodeDirectory, or
+/// PE32+ + checksum/alignment).
+verify_cross_os_image(target: TargetTriple, img: [int]) -> bool {
+    spec = abi_spec_for(target);
+    match spec.format {
+        #elf64 -> elf64_verify_image(
+            img,
+            if spec.isa == #aarch64 then ELF_HDR[#emAarch64] else ELF_HDR[#emX8664],
+        ),
+        #macho64 -> img.len >= MACHO_HDR[#hdrSize]
+            && read_u32(img, XCFG[#mhCputypeOff])
+                == (if spec.isa == #aarch64 then MACHO_HDR[#cpuTypeArm64] else MACHO_HDR[#cpuTypeX8664])
+            && read_u32(img, XCFG[#mhFiletypeOff]) == MACHO_HDR[#mhExecute]
+            && macho_verify_codesign(img).ok,
+        #peCoff -> {
+            audit = pe_verify_image(img);
+            audit.ok
+                && audit.machine
+                    == (if spec.isa == #aarch64 then PE_HDR[#machineArm64] else PE_HDR[#machineAmd64])
+        },
+        #wasm -> img.len >= XCFG[#wasmMinBytes],
+    }
+}
+
+/// Links and verifies all 6 native cross-OS targets (`ELF64` / `Mach-O 64` / `PE32+` × `x86_64` /
+/// `aarch64`), returning deterministic sizes, SHA-256 prefixes, and deep verification verdicts.
+run_cross_os_parity_matrix(ident: Utf8String) -> [CrossMatrixEntry] {
+    targets: [TargetTriple] = [
+        #x86_64Linux,
+        #aarch64Linux,
+        #x86_64Macos,
+        #aarch64Macos,
+        #x86_64Windows,
+        #aarch64Windows,
+    ];
+    loop i {
+        initial .out: [CrossMatrixEntry] = [];
+        while i < targets.len;
+        t = targets[i] else #outOfBounds -> @sentinel #x86_64Linux;
+        e = match link_for_target(t, demo_for_target(t), ident) {
+            #linkError -> CrossMatrixEntry(
+                target: t,
+                format_ok: false,
+                size: 0,
+                sha256_prefix: 0,
+                detail_ok: false,
+            ),
+            bs -> {
+                pref = read_u32_end(sha256_bytes(bs), 0, false);
+                ok = verify_cross_os_image(t, bs);
+                CrossMatrixEntry(target: t, format_ok: true, size: bs.len, sha256_prefix: pref, detail_ok: ok)
+            },
+        };
+        out*.push(e);
+    }.out
+}

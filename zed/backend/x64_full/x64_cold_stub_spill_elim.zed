@@ -1,0 +1,451 @@
+//! Standalone cold-stub spill elimination pass (`w28_opt_cold_stub_spill_elim`) for `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Eliminates hot-loop register spills caused by cold stub blocks:
+//! 1. Clones hot-block `const_i64`/`const_f64` operands used in cold stubs into each cold stub so hot
+//!    constants keep `imm_only` eligibility and shorter live intervals.
+//! 2. Sinks cold-only pure unchecked non-secret ops (e.g. `IR_F64_TO_BITS`) out of hot loops into cold stubs
+//!    and eliminates newly dead hot-block definitions.
+//! 3. Reorders post-loop call-bearing exit tails (e.g. `s1_box_alloc; ret`) after cold stubs so hot-loop
+//!    values referenced by cold stubs do not falsely cross the exit call (`crosses_call = 0`).
+//!
+//! Fail-closed via `ir_validate`; always skips `@cryptosafe` functions verbatim.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import if_convert.{x64_count_val_uses};
+import ir.{IR, IrFunc, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_validate.{ir_build_block_map, ir_validate};
+import pgo_func_layout.{pgo_reorder_ir_blocks};
+import x64_cold_stub_spill_elim_helpers.{
+    COLD_ELIM_K,
+    classify_cold_blocks,
+    collect_block_cands,
+    compute_exit_tail_order,
+    count_hot_cold_uses,
+    plan_cold_clones,
+};
+
+/// Cumulative telemetry for cold-stub spill elimination across one or more `IrFunc`s.
+struct ColdStubSpillStats {
+    fns_processed: int,
+    fns_skipped_cryptosafe: int,
+    consts_cloned: int,
+    pure_ops_sunk: int,
+    hot_ops_dce: int,
+    exit_blocks_reordered: int,
+    validation_fallbacks: int,
+}
+
+/// Returns a zero-initialized [ColdStubSpillStats].
+cold_stub_spill_stats_zero() -> ColdStubSpillStats = ColdStubSpillStats(
+    fns_processed: 0,
+    fns_skipped_cryptosafe: 0,
+    consts_cloned: 0,
+    pure_ops_sunk: 0,
+    hot_ops_dce: 0,
+    exit_blocks_reordered: 0,
+    validation_fallbacks: 0,
+);
+
+/// Adds two [ColdStubSpillStats] accumulators.
+local add_stats(a: ColdStubSpillStats, b: ColdStubSpillStats) -> ColdStubSpillStats = ColdStubSpillStats(
+    fns_processed: a.fns_processed + b.fns_processed,
+    fns_skipped_cryptosafe: a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+    consts_cloned: a.consts_cloned + b.consts_cloned,
+    pure_ops_sunk: a.pure_ops_sunk + b.pure_ops_sunk,
+    hot_ops_dce: a.hot_ops_dce + b.hot_ops_dce,
+    exit_blocks_reordered: a.exit_blocks_reordered + b.exit_blocks_reordered,
+    validation_fallbacks: a.validation_fallbacks + b.validation_fallbacks,
+);
+
+/// Encodes operand [u] as `-(new_idx + 1)` when cloned locally in the current cold block, else raw [u].
+local encode_loc(u: int, loc_orig: [int], loc_new: [int]) -> int = loop k {
+    initial .ans = u;
+    initial .hit = false;
+    while k < loc_orig.len && !hit;
+    if gi(loc_orig, k, -1) == u {
+        (ans', hit') = (-(gi(loc_new, k, 0) + 1), true);
+    };
+}.ans;
+
+/// Mutable arena builder for Pass A of cold-stub cloning/sinking + hot-block DCE.
+local struct RebuildBuf {
+    o2n: [int],
+    ops: [int],
+    types: [int],
+    a0: [int],
+    a1: [int],
+    a2: [int],
+    imm: [int],
+    secret: [int],
+    call_args: [int],
+    phi_dsts: [int],
+    phi_srcs: [int],
+    bstart: [int],
+    blen: [int],
+    consts_cloned: int,
+    pure_sunk: int,
+    hot_dce: int,
+}
+
+/// Appends one instruction [src_i] from [fn] into [buf], encoding operands with local cold clones when
+/// [use_loc] is true, and recording `o2n[src_i]` when [record_o2n] is true.
+local emit_inst(
+    fn: IrFunc,
+    buf: RebuildBuf,
+    src_i: int,
+    use_loc: bool,
+    record_o2n: bool,
+    loc_orig: [int],
+    loc_new: [int],
+) -> RebuildBuf {
+    op = gi(fn.ops, src_i, 0);
+    (ra0, ra1, ra2) = (gi(fn.a0, src_i, 0), gi(fn.a1, src_i, 0), gi(fn.a2, src_i, 0));
+    ea0 = if use_loc && ir_uses_a0(op) then encode_loc(ra0, loc_orig, loc_new) else ra0;
+    ea2 = if use_loc && ir_uses_a2(op) then encode_loc(ra2, loc_orig, loc_new) else ra2;
+    (ca_out, pd_out, ps_out, ea1) = if ir_uses_call_args(op) {
+        st_new = buf.call_args.len;
+        ca1 = loop k {
+            initial .ca = buf.call_args;
+            while k < ra2;
+            av = gi(fn.call_args, ra1 + k, 0);
+            ca*.push(if use_loc then encode_loc(av, loc_orig, loc_new) else av);
+        }.ca;
+        (ca1, buf.phi_dsts, buf.phi_srcs, st_new)
+    } else if op == IR[#jmp] {
+        st_new = buf.phi_dsts.len;
+        ph = loop k {
+            initial .pd = buf.phi_dsts;
+            initial .ps = buf.phi_srcs;
+            while k < ra2;
+            pd*.push(gi(fn.phi_dsts, ra1 + k, 0));
+            sv = gi(fn.phi_srcs, ra1 + k, 0);
+            ps*.push(if use_loc then encode_loc(sv, loc_orig, loc_new) else sv);
+        };
+        (buf.call_args, ph.pd, ph.ps, st_new)
+    } else {
+        (
+            buf.call_args,
+            buf.phi_dsts,
+            buf.phi_srcs,
+            if use_loc && ir_uses_a1(op) then encode_loc(ra1, loc_orig, loc_new) else ra1,
+        )
+    };
+    ni = buf.ops.len;
+    o2n1 = if record_o2n then si(buf.o2n, src_i, ni) else buf.o2n;
+    ops1 = buf.ops;
+    ops1*.push(op);
+    tys1 = buf.types;
+    tys1*.push(gi(fn.types, src_i, 0));
+    a01 = buf.a0;
+    a01*.push(ea0);
+    a11 = buf.a1;
+    a11*.push(ea1);
+    a21 = buf.a2;
+    a21*.push(ea2);
+    im1 = buf.imm;
+    im1*.push(gi(fn.imm, src_i, 0));
+    sc1 = buf.secret;
+    sc1*.push(gi(fn.secret, src_i, 0));
+    RebuildBuf(
+        o2n: o2n1,
+        ops: ops1,
+        types: tys1,
+        a0: a01,
+        a1: a11,
+        a2: a21,
+        imm: im1,
+        secret: sc1,
+        call_args: ca_out,
+        phi_dsts: pd_out,
+        phi_srcs: ps_out,
+        bstart: buf.bstart,
+        blen: buf.blen,
+        consts_cloned: buf.consts_cloned,
+        pure_sunk: buf.pure_sunk,
+        hot_dce: buf.hot_dce,
+    )
+}
+
+/// Emits one hot block [b], eliding newly dead cloned/sunk instructions
+/// (`cand_kind[i] != 0 && hot_u[i] == 0`).
+local emit_hot_block(fn: IrFunc, buf: RebuildBuf, cand_kind: [int], hot_u: [int], b: int) -> RebuildBuf {
+    (bs, bl) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+    new_bs = buf.ops.len;
+    b1 = loop k {
+        initial .cur = buf;
+        while k < bl;
+        i = bs + k;
+        if gi(cand_kind, i, 0) != 0 && gi(hot_u, i, 0) == 0 {
+            cur' = RebuildBuf(
+                o2n: cur.o2n,
+                ops: cur.ops,
+                types: cur.types,
+                a0: cur.a0,
+                a1: cur.a1,
+                a2: cur.a2,
+                imm: cur.imm,
+                secret: cur.secret,
+                call_args: cur.call_args,
+                phi_dsts: cur.phi_dsts,
+                phi_srcs: cur.phi_srcs,
+                bstart: cur.bstart,
+                blen: cur.blen,
+                consts_cloned: cur.consts_cloned,
+                pure_sunk: cur.pure_sunk,
+                hot_dce: cur.hot_dce + 1,
+            );
+        } else {
+            cur' = emit_inst(fn, cur, i, false, true, [], []);
+        };
+    }.cur;
+    bst = b1.bstart;
+    bst*.push(new_bs);
+    bln = b1.blen;
+    bln*.push(b1.ops.len - new_bs);
+    RebuildBuf(
+        o2n: b1.o2n,
+        ops: b1.ops,
+        types: b1.types,
+        a0: b1.a0,
+        a1: b1.a1,
+        a2: b1.a2,
+        imm: b1.imm,
+        secret: b1.secret,
+        call_args: b1.call_args,
+        phi_dsts: b1.phi_dsts,
+        phi_srcs: b1.phi_srcs,
+        bstart: bst,
+        blen: bln,
+        consts_cloned: b1.consts_cloned,
+        pure_sunk: b1.pure_sunk,
+        hot_dce: b1.hot_dce,
+    )
+}
+
+/// Emits one cold block [b]: leading block params, cloned/sunk candidates in SSA order, then body ops.
+local emit_cold_block(fn: IrFunc, buf: RebuildBuf, cand_kind: [int], b: int) -> RebuildBuf {
+    (bs, bl) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+    new_bs = buf.ops.len;
+    cands = collect_block_cands(fn, cand_kind, b);
+    p_end = loop k {
+        initial .p = 0;
+        while k < bl && p == k;
+        op = gi(fn.ops, bs + k, -1);
+        if op == IR[#param] || op == IR[#block_param] {
+            p' = k + 1;
+        };
+    }.p;
+    b1 = loop k {
+        initial .cur = buf;
+        while k < p_end;
+        cur' = emit_inst(fn, cur, bs + k, false, true, [], []);
+    }.cur;
+    cl = loop j {
+        initial .cur = b1;
+        initial .lo: [int] = [];
+        initial .ln: [int] = [];
+        while j < cands.len;
+        v = gi(cands, j, -1);
+        ni = cur.ops.len;
+        c2 = emit_inst(fn, cur, v, true, false, lo, ln);
+        kd = gi(cand_kind, v, 0);
+        cur' = RebuildBuf(
+            o2n: c2.o2n,
+            ops: c2.ops,
+            types: c2.types,
+            a0: c2.a0,
+            a1: c2.a1,
+            a2: c2.a2,
+            imm: c2.imm,
+            secret: c2.secret,
+            call_args: c2.call_args,
+            phi_dsts: c2.phi_dsts,
+            phi_srcs: c2.phi_srcs,
+            bstart: c2.bstart,
+            blen: c2.blen,
+            consts_cloned: c2.consts_cloned + (if kd == 1 then 1 else 0),
+            pure_sunk: c2.pure_sunk + (if kd == 2 then 1 else 0),
+            hot_dce: c2.hot_dce,
+        );
+        lo*.push(v);
+        ln*.push(ni);
+    };
+    b3 = loop k {
+        initial .cur = cl.cur;
+        while p_end + k < bl;
+        cur' = emit_inst(fn, cur, bs + p_end + k, true, true, cl.lo, cl.ln);
+    }.cur;
+    bst = b3.bstart;
+    bst*.push(new_bs);
+    bln = b3.blen;
+    bln*.push(b3.ops.len - new_bs);
+    RebuildBuf(
+        o2n: b3.o2n,
+        ops: b3.ops,
+        types: b3.types,
+        a0: b3.a0,
+        a1: b3.a1,
+        a2: b3.a2,
+        imm: b3.imm,
+        secret: b3.secret,
+        call_args: b3.call_args,
+        phi_dsts: b3.phi_dsts,
+        phi_srcs: b3.phi_srcs,
+        bstart: bst,
+        blen: bln,
+        consts_cloned: b3.consts_cloned,
+        pure_sunk: b3.pure_sunk,
+        hot_dce: b3.hot_dce,
+    )
+}
+
+/// Resolves an encoded operand (`< 0` => local clone `-x - 1`, `>= 0` => `o2n[x]`).
+local resolve_v(x: int, o2n: [int]) -> int = if x < 0 then -x - 1 else gi(o2n, x, x);
+
+/// Finalizes Pass B operand resolution and constructs the rebuilt [IrFunc].
+local finalize_rebuilt_ir(fn: IrFunc, buf: RebuildBuf) -> IrFunc {
+    nn = buf.ops.len;
+    o2n = buf.o2n;
+    res = loop i {
+        initial .na0: [int] = [];
+        initial .na1: [int] = [];
+        initial .na2: [int] = [];
+        while i < nn;
+        op = gi(buf.ops, i, 0);
+        (x0, x1, x2) = (gi(buf.a0, i, 0), gi(buf.a1, i, 0), gi(buf.a2, i, 0));
+        na0*.push(if ir_uses_a0(op) then resolve_v(x0, o2n) else x0);
+        na1*.push(if ir_uses_a1(op) then resolve_v(x1, o2n) else x1);
+        na2*.push(if ir_uses_a2(op) then resolve_v(x2, o2n) else x2);
+    };
+    IrFunc(
+        cryptosafe: fn.cryptosafe,
+        host_features: fn.host_features,
+        num_blocks: fn.num_blocks,
+        block_start: buf.bstart,
+        block_len: buf.blen,
+        ops: buf.ops,
+        types: buf.types,
+        a0: res.na0,
+        a1: res.na1,
+        a2: res.na2,
+        imm: buf.imm,
+        secret: buf.secret,
+        call_args: for x in buf.call_args { resolve_v(x, o2n) },
+        phi_dsts: for x in buf.phi_dsts { resolve_v(x, o2n) },
+        phi_srcs: for x in buf.phi_srcs { resolve_v(x, o2n) },
+    )
+}
+
+/// Runs constant cloning + cold-only pure-op sinking + hot-block DCE on [fn] (fail-closed).
+local run_clone_and_sink(fn: IrFunc, vblk: [int], is_cold: [int]) -> (IrFunc, int, int, int, int) {
+    (hot_u, cold_u) = count_hot_cold_uses(fn, vblk, is_cold);
+    (cand_kind, tot) = plan_cold_clones(fn, vblk, is_cold, hot_u, cold_u);
+    if tot <= 0 { (fn, 0, 0, 0, 0) } else {
+        buf0 = RebuildBuf(
+            o2n: fill_ints(fn.ops.len, COLD_ELIM_K[#none]),
+            ops: [],
+            types: [],
+            a0: [],
+            a1: [],
+            a2: [],
+            imm: [],
+            secret: [],
+            call_args: [],
+            phi_dsts: [],
+            phi_srcs: [],
+            bstart: [],
+            blen: [],
+            consts_cloned: 0,
+            pure_sunk: 0,
+            hot_dce: 0,
+        );
+        buf1 = loop b {
+            initial .cur = buf0;
+            while b < fn.num_blocks;
+            cur' = if gi(is_cold, b, 0) != 0 { emit_cold_block(fn, cur, cand_kind, b) } else {
+                emit_hot_block(fn, cur, cand_kind, hot_u, b)
+            };
+        }.cur;
+        rebuilt = finalize_rebuilt_ir(fn, buf1);
+        match ir_validate(rebuilt) {
+            (#invalidIr | #cryptoViolation) -> (fn, 0, 0, 0, 1),
+            _ -> (rebuilt, buf1.consts_cloned, buf1.pure_sunk, buf1.hot_dce, 0),
+        }
+    }
+}
+
+/// Runs cold-stub spill elimination on one [IrFunc], returning `(optimized_fn, stats)`.
+///
+/// Always skips `@cryptosafe` functions verbatim and fails closed to the prior valid IR on any `ir_validate`
+/// rejection.
+x64_cold_stub_spill_elim_fn(fn: IrFunc) -> (IrFunc, ColdStubSpillStats) {
+    if fn.cryptosafe {
+        (
+            fn,
+            ColdStubSpillStats(
+                fns_processed: 0,
+                fns_skipped_cryptosafe: 1,
+                consts_cloned: 0,
+                pure_ops_sunk: 0,
+                hot_ops_dce: 0,
+                exit_blocks_reordered: 0,
+                validation_fallbacks: 0,
+            ),
+        )
+    } else if fn.num_blocks <= 1 {
+        (
+            fn,
+            ColdStubSpillStats(
+                fns_processed: 1,
+                fns_skipped_cryptosafe: 0,
+                consts_cloned: 0,
+                pure_ops_sunk: 0,
+                hot_ops_dce: 0,
+                exit_blocks_reordered: 0,
+                validation_fallbacks: 0,
+            ),
+        )
+    } else {
+        match ir_build_block_map(fn) {
+            #invalidIr -> (fn, cold_stub_spill_stats_zero()),
+            vblk -> {
+                uses0 = x64_count_val_uses(fn);
+                (is_cold0, _) = classify_cold_blocks(fn, uses0);
+                (fn1, cc, ps, hd, fb1) = run_clone_and_sink(fn, vblk, is_cold0);
+                uses1 = x64_count_val_uses(fn1);
+                (is_cold1, last_lp) = classify_cold_blocks(fn1, uses1);
+                (do_reord, ord) = compute_exit_tail_order(fn1, uses1, is_cold1, last_lp);
+                (fn2, reord_cnt, fb2) = if !do_reord { (fn1, 0, 0) } else {
+                    match pgo_reorder_ir_blocks(fn1, ord) { #invalidIr -> (fn1, 0, 1), r -> (r, 1, 0) }
+                };
+                (
+                    fn2,
+                    ColdStubSpillStats(
+                        fns_processed: 1,
+                        fns_skipped_cryptosafe: 0,
+                        consts_cloned: cc,
+                        pure_ops_sunk: ps,
+                        hot_ops_dce: hd,
+                        exit_blocks_reordered: reord_cnt,
+                        validation_fallbacks: fb1 + fb2,
+                    ),
+                )
+            },
+        }
+    }
+}
+
+/// Runs cold-stub spill elimination across a workspace slice of `IrFunc`s.
+optimize_cold_stub_spill_elim_workspace(irs: [IrFunc]) -> ([IrFunc], ColdStubSpillStats) {
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .st = cold_stub_spill_stats_zero();
+        while i < irs.len;
+        (f1, s1) = x64_cold_stub_spill_elim_fn(irs[i]);
+        out*.push(f1);
+        st' = add_stats(st, s1);
+    };
+    (res.out, res.st)
+}

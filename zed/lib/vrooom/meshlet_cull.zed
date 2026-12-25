@@ -1,0 +1,497 @@
+//! Pure-Zed (`PortCaps = []`) VROOOM GPU-driven meshlet culler (`zed/lib/vrooom/meshlet_cull.zed`).
+//!
+//! Implements 6-plane frustum sphere culling ([cull_frustum_sphere], [frustum_from_view_proj]), normal-cone
+//! backface culling ([cull_backface_cone]), and conservative Hi-Z pyramid depth-bounds occlusion culling
+//! ([hiz_build], [cull_hiz_sphere]) with single-meshlet ([cull_meshlet]) and stream-compacting batch
+//! evaluation ([cull_meshlet_batch]) for `#standardZ` and `#reverseZ` depth buffers.
+
+PortCaps = [];
+
+/// Number of clipping planes in a view frustum (`6`: left, right, bottom, top, near, far).
+FRUSTUM_PLANE_COUNT = 6;
+
+/// Number of scalar entries in a row-major 4x4 projection/view-projection matrix (`16`).
+MAT4_LEN = 16;
+
+/// Maximum supported Hi-Z base depth-buffer width or height in pixels (`4096`).
+HIZ_MAX_DIM = 4096;
+
+/// Default conservative depth comparison bias (`1e-6`).
+DEFAULT_DEPTH_BIAS = 1e-6;
+
+local F_LIM = { #norm -> 1e-24, #clip -> 1e-6, #inf -> 1e30 };
+
+local I_LIM = { #taps -> 2, #sqrt -> 12, #corners -> 8 };
+
+/// Depth ordering convention: `#standardZ` (`0` near, `1` far) or `#reverseZ` (`1` near, `0` far).
+type DepthOrder = #standardZ | #reverseZ;
+
+/// Per-meshlet culling outcome classification.
+type CullStatus = #visible | #frustumCulled | #backfaceCulled | #hizOccluded;
+
+/// Fail-closed error atoms returned by builders, frustum extraction, and culling entry points.
+type CullErr = #invalidDimensions
+    | #lengthMismatch
+    | #nonFinite
+    | #invalidBounds
+    | #invalidConfig
+    | #degeneratePlane
+    | #corruptPyramid;
+
+/// 3D vector or point in world space.
+struct Vec3 { x: f64, y: f64, z: f64 }
+
+/// Normalized inward-pointing frustum plane (`nx*x + ny*y + nz*z + d >= 0` is inside).
+struct Plane { nx: f64, ny: f64, nz: f64, d: f64 }
+
+/// Six-plane view frustum in `[left, right, bottom, top, near, far]` order.
+struct Frustum { planes: [Plane] }
+
+/// Bounding sphere and normal-cone descriptor for a single GPU meshlet.
+struct MeshletBounds {
+    meshlet_id: int,
+    center: Vec3,
+    radius: f64,
+    cone_apex: Vec3,
+    cone_axis: Vec3,
+    cone_cutoff: f64,
+}
+
+/// Metadata for a single mip level packed inside [HiZPyramid].
+struct MipLevel { width: int, height: int, offset: int }
+
+/// Flat-packed conservative min/max Hierarchical-Z depth pyramid from full resolution to `1x1`.
+struct HiZPyramid {
+    width: int,
+    height: int,
+    order: DepthOrder,
+    levels: [MipLevel],
+    min_z: [f64],
+    max_z: [f64],
+}
+
+/// Full configuration for the three-stage meshlet culler.
+struct CullConfig {
+    camera_pos: Vec3,
+    frustum: Frustum,
+    view_proj: [f64],
+    hiz: HiZPyramid,
+    depth_bias: f64,
+    enable_frustum: bool,
+    enable_backface: bool,
+    enable_hiz: bool,
+}
+
+/// Result of a single conservative Hi-Z occlusion test on a bounding sphere.
+struct HiZTestResult { occluded: bool, mip_level: int, samples: int, occluder_z: f64, meshlet_z: f64 }
+
+/// Detailed culling outcome and diagnostic telemetry for a single meshlet.
+struct CullResult {
+    meshlet_id: int,
+    status: CullStatus,
+    reject_plane: int,
+    cone_dot: f64,
+    hiz_mip: int,
+    hiz_samples: int,
+    occluder_z: f64,
+    meshlet_z: f64,
+}
+
+/// Aggregate culling counts returned by [cull_meshlet_batch].
+struct BatchCullStats {
+    total: int,
+    visible: int,
+    frustum_culled: int,
+    backface_culled: int,
+    hiz_occluded: int,
+    hiz_samples: int,
+}
+
+/// Batched meshlet culling and stream-compaction output.
+struct BatchCullResult {
+    decisions: [CullResult],
+    visible_ids: [int],
+    visible_indices: [int],
+    stats: BatchCullStats,
+}
+
+local struct NdcBounds { ok: bool, x0: f64, x1: f64, y0: f64, y1: f64, z0: f64, z1: f64 }
+
+local is_fin(x: f64) -> bool = x == x && x - x == 0.0;
+
+local v3_fin(v: Vec3) -> bool = is_fin(v.x) && is_fin(v.y) && is_fin(v.z);
+
+local min_f(a: f64, b: f64) -> f64 = if a < b { a } else { b };
+
+local max_f(a: f64, b: f64) -> f64 = if a > b { a } else { b };
+
+local clamp_i(v: int, lo: int, hi: int) -> int = if v < lo { lo } else if v > hi { hi } else { v };
+
+local sqrt_f64(x: f64) -> f64 = if x <= 0.0 { 0.0 } else {
+    loop k {
+        initial .g = if x > 1.0 { x } else { 1.0 };
+        while k < I_LIM[#sqrt];
+        g' = 0.5 * (g + x / g);
+    }.g
+};
+
+local mk_hiz(
+    occluded: bool,
+    mip_level: int,
+    samples: int,
+    occluder_z: f64,
+    meshlet_z: f64,
+) -> HiZTestResult = HiZTestResult(occluded:, mip_level:, samples:, occluder_z:, meshlet_z:);
+
+local mk_res(id: int, st: CullStatus, rp: int, cd: f64, hz: HiZTestResult) -> CullResult = CullResult(
+    meshlet_id: id,
+    status: st,
+    reject_plane: rp,
+    cone_dot: cd,
+    hiz_mip: hz.mip_level,
+    hiz_samples: hz.samples,
+    occluder_z: hz.occluder_z,
+    meshlet_z: hz.meshlet_z,
+);
+
+local build_mip_layout(w: int, h: int) -> ([MipLevel], int) {
+    st = loop _step {
+        initial .lvls = [];
+        initial .cw = w;
+        initial .ch = h;
+        initial .off = 0;
+        initial .done = false;
+        while !done;
+        lvls' = lvls.push(MipLevel(width: cw, height: ch, offset: off));
+        (off', done') = (off + cw * ch, cw == 1 && ch == 1);
+        (cw', ch') = (if cw > 1 { (cw + 1) div 2 } else { 1 }, if ch > 1 { (ch + 1) div 2 } else { 1 });
+    };
+    (st.lvls, st.off)
+}
+
+local check_hiz(pyr: HiZPyramid) -> bool = if pyr.width <= 0
+    || pyr.height <= 0
+    || pyr.width > HIZ_MAX_DIM
+    || pyr.height > HIZ_MAX_DIM { false } else {
+    (exp_lvls, exp_tot) = build_mip_layout(pyr.width, pyr.height);
+    if pyr.levels.len != exp_lvls.len || pyr.min_z.len != exp_tot || pyr.max_z.len != exp_tot { false } else {
+        loop i {
+            initial .ok = true;
+            while i < exp_lvls.len && ok;
+            (a, b) = (pyr.levels[i], exp_lvls[i]);
+            ok' = a.width == b.width && a.height == b.height && a.offset == b.offset;
+        }.ok
+    }
+};
+
+local valid_mat4(m: [f64]) -> bool = if m.len != MAT4_LEN { false } else {
+    loop i {
+        initial .ok = true;
+        while i < MAT4_LEN && ok;
+        ok' = is_fin(m[i]);
+    }.ok
+};
+
+local valid_meshlet(m: MeshletBounds) -> bool = v3_fin(m.center)
+    && is_fin(m.radius)
+    && m.radius >= 0.0
+    && v3_fin(m.cone_apex)
+    && v3_fin(m.cone_axis)
+    && is_fin(m.cone_cutoff);
+
+local valid_config(cfg: CullConfig) -> #ok | CullErr = if !v3_fin(cfg.camera_pos)
+    || !is_fin(cfg.depth_bias)
+    || cfg.depth_bias < 0.0
+    || !valid_mat4(cfg.view_proj) { #invalidConfig } else if cfg.frustum.planes.len != FRUSTUM_PLANE_COUNT
+    || !loop i {
+        initial .ok = true;
+        while i < FRUSTUM_PLANE_COUNT && ok;
+        p = cfg.frustum.planes[i];
+        ok' = is_fin(p.nx)
+            && is_fin(p.ny)
+            && is_fin(p.nz)
+            && is_fin(p.d)
+            && p.nx * p.nx + p.ny * p.ny + p.nz * p.nz > F_LIM[#norm];
+    }.ok { #degeneratePlane } else if !check_hiz(cfg.hiz) { #corruptPyramid } else { #ok };
+
+local row_comb_plane(m: [f64], ra: int, rb: int, s: f64) -> Plane | CullErr = plane_from_coeffs(
+    m[ra] + s * m[rb],
+    m[ra + 1] + s * m[rb + 1],
+    m[ra + 2] + s * m[rb + 2],
+    m[ra + 3] + s * m[rb + 3],
+);
+
+local u_plane(r: Plane | CullErr) -> Plane = match r {
+    Plane() -> r,
+    _ -> Plane(nx: 0.0, ny: 0.0, nz: 1.0, d: 0.0),
+};
+
+/// Constructs a 3D vector [Vec3].
+vec3(x: f64, y: f64, z: f64) -> Vec3 = Vec3(x:, y:, z:);
+
+/// Constructs a normalized frustum [Plane] from `(a, b, c, d)`, failing closed on degenerate normals.
+plane_from_coeffs(a: f64, b: f64, c: f64, d: f64) -> Plane | CullErr {
+    lsq = a * a + b * b + c * c;
+    if !is_fin(lsq) || !is_fin(d) || lsq <= F_LIM[#norm] { #degeneratePlane } else {
+        inv = 1.0 / sqrt_f64(lsq);
+        Plane(nx: a * inv, ny: b * inv, nz: c * inv, d: d * inv)
+    }
+}
+
+/// Constructs a right-handed perspective projection matrix (camera at origin looking down `-Z`, Vulkan
+/// `[0, 1]` clip depth) in row-major order for `#standardZ` or `#reverseZ`.
+perspective_view_proj(fov_y_tan: f64, aspect: f64, near_z: f64, far_z: f64, order: DepthOrder) -> [f64]
+    | CullErr {
+    if !is_fin(fov_y_tan) || !is_fin(aspect) || !is_fin(near_z) || !is_fin(far_z) {
+        #nonFinite
+    } else if fov_y_tan <= 0.0 || aspect <= 0.0 || near_z <= 0.0 || far_z <= near_z { #invalidConfig } else {
+        (fy, span) = (1.0 / fov_y_tan, far_z - near_z);
+        (a, b) = match order {
+            #standardZ -> (-far_z / span, -far_z * near_z / span),
+            #reverseZ -> (near_z / span, far_z * near_z / span),
+        };
+        [fy / aspect, 0.0, 0.0, 0.0, 0.0, fy, 0.0, 0.0, 0.0, 0.0, a, b, 0.0, 0.0, -1.0, 0.0]
+    }
+}
+
+/// Extracts and normalizes the 6 Gribb-Hartmann frustum planes (`[left, right, bottom, top, near, far]`) from
+/// a row-major 4x4 `view_proj` matrix using Vulkan `[0, 1]` clip depth.
+frustum_from_view_proj(m: [f64], order: DepthOrder) -> Frustum | CullErr {
+    if !valid_mat4(m) { #invalidConfig } else {
+        (p_l, p_r) = (row_comb_plane(m, 12, 0, 1.0), row_comb_plane(m, 12, 0, -1.0));
+        (p_b, p_t) = (row_comb_plane(m, 12, 4, 1.0), row_comb_plane(m, 12, 4, -1.0));
+        (p_z0, p_z1) = (plane_from_coeffs(m[8], m[9], m[10], m[11]), row_comb_plane(m, 12, 8, -1.0));
+        (p_n, p_f) = match order { #standardZ -> (p_z0, p_z1), #reverseZ -> (p_z1, p_z0) };
+        raw = [p_l, p_r, p_b, p_t, p_n, p_f];
+        ok = loop i {
+            initial .v = true;
+            while i < FRUSTUM_PLANE_COUNT && v;
+            v' = match raw[i] { Plane() -> true, _ -> false };
+        }.v;
+        if !ok { #degeneratePlane } else {
+            Frustum(planes: for i in 0..<FRUSTUM_PLANE_COUNT { u_plane(raw[i]) })
+        }
+    }
+}
+
+/// Builds a flat-packed conservative min/max [HiZPyramid] from a row-major `width x height` depth buffer.
+hiz_build(width: int, height: int, depth: [f64], order: DepthOrder) -> HiZPyramid | CullErr {
+    if width <= 0 || height <= 0 || width > HIZ_MAX_DIM || height > HIZ_MAX_DIM {
+        #invalidDimensions
+    } else if depth.len != width * height { #lengthMismatch } else {
+        all_fin = loop i {
+            initial .ok = true;
+            while i < depth.len && ok;
+            ok' = is_fin(depth[i]);
+        }.ok;
+        if !all_fin { #nonFinite } else {
+            (levels, total) = build_mip_layout(width, height);
+            base_n = width * height;
+            init_z = for i in 0..<total { if i < base_n { depth[i] } else { 0.0 } };
+            built = loop lv {
+                initial .mn = init_z;
+                initial .mx = init_z;
+                while lv + 1 < levels.len;
+                (prev, cur) = (levels[lv], levels[lv + 1]);
+                st = loop k {
+                    initial .smn = mn;
+                    initial .smx = mx;
+                    while k < cur.width * cur.height;
+                    (tx, ty) = (k mod cur.width, k div cur.width);
+                    (x0, x1) = (tx * 2, if tx * 2 + 1 < prev.width { tx * 2 + 1 } else { prev.width - 1 });
+                    (y0, y1) = (ty * 2, if ty * 2 + 1 < prev.height { ty * 2 + 1 } else { prev.height - 1 });
+                    (i00, i10) = (prev.offset + y0 * prev.width + x0, prev.offset + y0 * prev.width + x1);
+                    (i01, i11) = (prev.offset + y1 * prev.width + x0, prev.offset + y1 * prev.width + x1);
+                    lo = min_f(min_f(smn[i00], smn[i10]), min_f(smn[i01], smn[i11]));
+                    hi = max_f(max_f(smx[i00], smx[i10]), max_f(smx[i01], smx[i11]));
+                    (smn', smx') = (smn.set(cur.offset + k, lo), smx.set(cur.offset + k, hi));
+                };
+                (mn', mx') = (st.smn, st.smx);
+            };
+            HiZPyramid(width:, height:, order:, levels:, min_z: built.mn, max_z: built.mx)
+        }
+    }
+}
+
+/// Selects the finest mip level covering inclusive pixel rect `[x0..=x1] x [y0..=y1]` in at most `2x2` taps.
+hiz_select_mip(n_levels: int, x0: int, y0: int, x1: int, y1: int) -> int = loop lv {
+    initial .chosen = n_levels - 1;
+    initial .found = false;
+    while lv < n_levels && !found;
+    if shr(x1, lv) - shr(x0, lv) < I_LIM[#taps] && shr(y1, lv) - shr(y0, lv) < I_LIM[#taps] {
+        (chosen', found') = (lv, true);
+    };
+}.chosen;
+
+/// Tests a bounding sphere `(center, radius)` against all 6 frustum planes; returns `-1` if visible or the
+/// rejecting plane index (`0..5`).
+cull_frustum_sphere(frustum: Frustum, center: Vec3, radius: f64) -> int = loop i {
+    initial .rej = -1;
+    while i < FRUSTUM_PLANE_COUNT && rej < 0;
+    p = frustum.planes[i];
+    if p.nx * center.x + p.ny * center.y + p.nz * center.z + p.d < -radius {
+        rej' = i;
+    };
+}.rej;
+
+/// Evaluates normal-cone backface culling from `camera_pos`; returns `(is_culled, normalized_dot)`.
+cull_backface_cone(camera_pos: Vec3, m: MeshletBounds) -> (bool, f64) {
+    if m.cone_cutoff >= 1.0 { (false, 0.0) } else {
+        (vx, vy, vz) = (
+            m.cone_apex.x - camera_pos.x,
+            m.cone_apex.y - camera_pos.y,
+            m.cone_apex.z - camera_pos.z,
+        );
+        (ax, ay, az) = (m.cone_axis.x, m.cone_axis.y, m.cone_axis.z);
+        (v_sq, a_sq) = (vx * vx + vy * vy + vz * vz, ax * ax + ay * ay + az * az);
+        if v_sq <= F_LIM[#norm] || a_sq <= F_LIM[#norm] { (false, 0.0) } else {
+            ndot = (vx * ax + vy * ay + vz * az) / (sqrt_f64(v_sq) * sqrt_f64(a_sq));
+            (ndot > m.cone_cutoff, ndot)
+        }
+    }
+}
+
+local project_sphere_ndc(m: [f64], c: Vec3, r: f64) -> NdcBounds {
+    st = loop k {
+        initial .ok = true;
+        initial .mnx = F_LIM[#inf];
+        initial .mxx = -F_LIM[#inf];
+        initial .mny = F_LIM[#inf];
+        initial .mxy = -F_LIM[#inf];
+        initial .mnz = F_LIM[#inf];
+        initial .mxz = -F_LIM[#inf];
+        while k < I_LIM[#corners] && ok;
+        px = c.x + if bitAnd(k, 1) != 0 { r } else { -r };
+        py = c.y + if bitAnd(k, 2) != 0 { r } else { -r };
+        pz = c.z + if bitAnd(k, 4) != 0 { r } else { -r };
+        cw = m[12] * px + m[13] * py + m[14] * pz + m[15];
+        if !is_fin(cw) || cw <= F_LIM[#clip] {
+            ok' = false;
+        } else {
+            inv_w = 1.0 / cw;
+            nx = (m[0] * px + m[1] * py + m[2] * pz + m[3]) * inv_w;
+            ny = (m[4] * px + m[5] * py + m[6] * pz + m[7]) * inv_w;
+            nz = (m[8] * px + m[9] * py + m[10] * pz + m[11]) * inv_w;
+            (mnx', mxx') = (min_f(mnx, nx), max_f(mxx, nx));
+            (mny', mxy') = (min_f(mny, ny), max_f(mxy, ny));
+            (mnz', mxz') = (min_f(mnz, nz), max_f(mxz, nz));
+        };
+    };
+    NdcBounds(ok: st.ok, x0: st.mnx, x1: st.mxx, y0: st.mny, y1: st.mxy, z0: st.mnz, z1: st.mxz)
+}
+
+/// Tests a meshlet bounding sphere conservatively against the [HiZPyramid].
+cull_hiz_sphere(
+    pyr: HiZPyramid,
+    view_proj: [f64],
+    center: Vec3,
+    radius: f64,
+    depth_bias: f64,
+) -> HiZTestResult {
+    b = project_sphere_ndc(view_proj, center, radius);
+    if !b.ok { mk_hiz(false, 0, 0, 0.0, 0.0) } else {
+        near_z = match pyr.order { #standardZ -> b.z0, #reverseZ -> b.z1 };
+        cross_near = match pyr.order { #standardZ -> near_z <= 0.0, #reverseZ -> near_z >= 1.0 };
+        if cross_near { mk_hiz(false, 0, 0, near_z, near_z) } else {
+            (wf, hf) = (f64(pyr.width), f64(pyr.height));
+            (px0, px1) = ((b.x0 + 1.0) * 0.5 * wf, (b.x1 + 1.0) * 0.5 * wf);
+            (py0, py1) = ((1.0 - b.y1) * 0.5 * hf, (1.0 - b.y0) * 0.5 * hf);
+            if px1 <= 0.0 || px0 >= wf || py1 <= 0.0 || py0 >= hf {
+                mk_hiz(false, 0, 0, near_z, near_z)
+            } else {
+                x0 = clamp_i(int(min_f(max_f(px0, 0.0), wf)), 0, pyr.width - 1);
+                y0 = clamp_i(int(min_f(max_f(py0, 0.0), hf)), 0, pyr.height - 1);
+                (cx1, cy1) = (min_f(max_f(px1, 0.0), wf), min_f(max_f(py1, 0.0), hf));
+                (ix1, iy1) = (int(cx1), int(cy1));
+                x1r = clamp_i(if f64(ix1) < cx1 { ix1 + 1 } else { ix1 } - 1, 0, pyr.width - 1);
+                y1r = clamp_i(if f64(iy1) < cy1 { iy1 + 1 } else { iy1 } - 1, 0, pyr.height - 1);
+                (x1, y1) = (if x1r > x0 { x1r } else { x0 }, if y1r > y0 { y1r } else { y0 });
+                lv = hiz_select_mip(pyr.levels.len, x0, y0, x1, y1);
+                ml = pyr.levels[lv];
+                (tx0, tx1) = (clamp_i(shr(x0, lv), 0, ml.width - 1), clamp_i(shr(x1, lv), 0, ml.width - 1));
+                (ty0, ty1) = (clamp_i(shr(y0, lv), 0, ml.height - 1), clamp_i(shr(y1, lv), 0, ml.height - 1));
+                (nx, taps) = (tx1 - tx0 + 1, (tx1 - tx0 + 1) * (ty1 - ty0 + 1));
+                i0 = ml.offset + ty0 * ml.width + tx0;
+                st = loop k {
+                    initial .lo = pyr.min_z[i0];
+                    initial .hi = pyr.max_z[i0];
+                    while k < taps;
+                    idx = ml.offset + (ty0 + k div nx) * ml.width + (tx0 + k mod nx);
+                    (lo', hi') = (min_f(lo, pyr.min_z[idx]), max_f(hi, pyr.max_z[idx]));
+                };
+                (r_min, r_max) = (st.lo, st.hi);
+                (occ_z, is_occ) = match pyr.order {
+                    #standardZ -> (r_max, near_z > r_max + depth_bias),
+                    #reverseZ -> (r_min, near_z < r_min - depth_bias),
+                };
+                mk_hiz(is_occ, lv, taps, occ_z, near_z)
+            }
+        }
+    }
+}
+
+local eval_meshlet_unchecked(cfg: CullConfig, m: MeshletBounds) -> CullResult {
+    z_hz = mk_hiz(false, 0, 0, 0.0, 0.0);
+    rej = if cfg.enable_frustum { cull_frustum_sphere(cfg.frustum, m.center, m.radius) } else { -1 };
+    if rej >= 0 { mk_res(m.meshlet_id, #frustumCulled, rej, 0.0, z_hz) } else {
+        (bf_cull, ndot) = if cfg.enable_backface { cull_backface_cone(cfg.camera_pos, m) } else {
+            (false, 0.0)
+        };
+        if bf_cull { mk_res(m.meshlet_id, #backfaceCulled, -1, ndot, z_hz) } else if cfg.enable_hiz {
+            hz = cull_hiz_sphere(cfg.hiz, cfg.view_proj, m.center, m.radius, cfg.depth_bias);
+            mk_res(m.meshlet_id, if hz.occluded { #hizOccluded } else { #visible }, -1, ndot, hz)
+        } else { mk_res(m.meshlet_id, #visible, -1, ndot, z_hz) }
+    }
+}
+
+/// Evaluates a single [MeshletBounds] through frustum, normal-cone backface, and Hi-Z occlusion culling.
+cull_meshlet(cfg: CullConfig, m: MeshletBounds) -> CullResult | CullErr {
+    match valid_config(cfg) {
+        #ok -> if !valid_meshlet(m) { #invalidBounds } else { eval_meshlet_unchecked(cfg, m) },
+        e -> e,
+    }
+}
+
+/// Evaluates a batch of meshlets through all enabled culling stages and compacts visible meshlet IDs/indices.
+cull_meshlet_batch(cfg: CullConfig, meshlets: [MeshletBounds]) -> BatchCullResult | CullErr {
+    match valid_config(cfg) {
+        #ok -> {
+            st = loop i {
+                initial .bad = false;
+                initial .decs = [];
+                initial .vids = [];
+                initial .vidx = [];
+                initial .n_vis = 0;
+                initial .n_fru = 0;
+                initial .n_bf = 0;
+                initial .n_hiz = 0;
+                initial .samps = 0;
+                while i < meshlets.len && !bad;
+                if !valid_meshlet(meshlets[i]) {
+                    bad' = true;
+                } else {
+                    r = eval_meshlet_unchecked(cfg, meshlets[i]);
+                    (decs', samps') = (decs.push(r), samps + r.hiz_samples);
+                    (vids', vidx', n_vis', n_fru', n_bf', n_hiz') = match r.status {
+                        #visible -> (vids.push(r.meshlet_id), vidx.push(i), n_vis + 1, n_fru, n_bf, n_hiz),
+                        #frustumCulled -> (vids, vidx, n_vis, n_fru + 1, n_bf, n_hiz),
+                        #backfaceCulled -> (vids, vidx, n_vis, n_fru, n_bf + 1, n_hiz),
+                        #hizOccluded -> (vids, vidx, n_vis, n_fru, n_bf, n_hiz + 1),
+                    };
+                };
+            };
+            if st.bad { #invalidBounds } else {
+                stats = BatchCullStats(
+                    total: meshlets.len,
+                    visible: st.n_vis,
+                    frustum_culled: st.n_fru,
+                    backface_culled: st.n_bf,
+                    hiz_occluded: st.n_hiz,
+                    hiz_samples: st.samps,
+                );
+                BatchCullResult(decisions: st.decs, visible_ids: st.vids, visible_indices: st.vidx, stats:)
+            }
+        },
+        e -> e,
+    }
+}

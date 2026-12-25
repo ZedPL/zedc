@@ -1,0 +1,495 @@
+//! Pure-Zed (`PortCaps = []`) Two-Level Segregated Fit (TLSF) O(1) GPU VRAM sub-allocator
+//! (`zed/lib/vrooom/mem_vma.zed`).
+//!
+//! Provides constant-time segregated-list allocation ([vma_new], [vma_alloc], [vma_free]), power-of-two
+//! alignment from `256B` to `64KB` with exact leading/trailing block splitting, immediate boundary-tag
+//! coalescing, generation-tagged double-free protection, utilization telemetry ([vma_stats]), and full
+//! structural invariant verification ([vma_verify_invariants]).
+
+PortCaps = [];
+
+/// Minimum alignment and block granularity in bytes (`256B`).
+VMA_MIN_ALIGN = 256;
+
+/// Maximum supported power-of-two alignment in bytes (`64KB`).
+VMA_MAX_ALIGN = 65536;
+
+/// Log2 of second-level linear subdivisions per first-level class (`16` bins per class).
+VMA_SL_LOG2 = 4;
+
+/// Number of second-level bins per first-level class (`2^4 = 16`).
+VMA_SL_COUNT = 16;
+
+/// First-level bit offset matching [VMA_MIN_ALIGN] (`log2(256) = 8`).
+VMA_FL_OFFSET = 8;
+
+/// Number of first-level size classes (`32`, covering `256B` up to `512GiB`).
+VMA_FL_COUNT = 32;
+
+/// Maximum supported VRAM pool size in bytes (`512GiB = 2^39`).
+VMA_MAX_POOL_SIZE = 549755813888;
+
+/// Sentinel index indicating no linked physical or free-list neighbor.
+VMA_NONE = -1;
+
+local VMA_C = { #totalBins -> 512, #exactMsbLimit -> 12, #ppmScale -> 1000000, #intBitMax -> 63 };
+
+/// Fail-closed error atoms returned by [VmaAllocator] operations.
+type VmaErr = #invalidPoolSize
+    | #invalidSize
+    | #invalidAlign
+    | #outOfMemory
+    | #invalidHandle
+    | #doubleFree
+    | #corruptState;
+
+/// Physical and segregated free-list block header stored in the allocator arena.
+struct VmaBlock {
+    offset: int = 0,
+    size: int = 0,
+    prev_phys: int = -1,
+    next_phys: int = -1,
+    prev_free: int = -1,
+    next_free: int = -1,
+    is_free: bool = false,
+    alive: bool = false,
+    gen: int = 0,
+}
+
+/// Generation-tagged VRAM sub-allocation handle returned by [vma_alloc].
+struct VmaAlloc {
+    block_id: int = -1,
+    gen: int = 0,
+    offset: int = 0,
+    size: int = 0,
+    req_size: int = 0,
+    align: int = 256,
+}
+
+/// Utilization, fragmentation, and lifetime operation counters returned by [vma_stats].
+struct VmaStats {
+    total_bytes: int = 0,
+    used_bytes: int = 0,
+    free_bytes: int = 0,
+    peak_used_bytes: int = 0,
+    alloc_count: int = 0,
+    free_block_count: int = 0,
+    largest_free_bytes: int = 0,
+    total_allocs: int = 0,
+    total_frees: int = 0,
+    split_count: int = 0,
+    coalesce_count: int = 0,
+    utilization_ppm: int = 0,
+}
+
+/// Pure-Zed TLSF O(1) GPU VRAM sub-allocator state.
+struct VmaAllocator {
+    total_bytes: int = 0,
+    used_bytes: int = 0,
+    free_bytes: int = 0,
+    peak_used_bytes: int = 0,
+    alloc_count: int = 0,
+    free_block_count: int = 0,
+    total_allocs: int = 0,
+    total_frees: int = 0,
+    split_count: int = 0,
+    coalesce_count: int = 0,
+    fl_bitmap: int = 0,
+    sl_bitmap: [int] = [],
+    heads: [int] = [],
+    blocks: [VmaBlock] = [],
+    phys_head: int = -1,
+    slot_free_head: int = -1,
+}
+
+/// Result of [vma_alloc]: updated [vma] state and allocated [alloc] handle.
+struct VmaAllocOut { vma: VmaAllocator = VmaAllocator(), alloc: VmaAlloc = VmaAlloc() }
+
+local struct SlotOut { vma: VmaAllocator = VmaAllocator(), id: int = -1 }
+
+local is_pow2(x: int) -> bool = x > 0 && bitAnd(x, x - 1) == 0;
+
+local align_up(x: int, a: int) -> int = bitAnd(x + a - 1, bitNot(a - 1));
+
+local bit_mask(b: int) -> int = shl(1, b);
+
+local low_mask(n: int) -> int = if n <= 0 { 0 } else { shl(1, n) - 1 };
+
+local msb_of(x: int) -> int = VMA_C[#intBitMax] - clz(x);
+
+local map_insert_fl(size: int) -> int = msb_of(size) - VMA_FL_OFFSET;
+
+local map_insert_sl(size: int) -> int = bitAnd(shr(size, msb_of(size) - VMA_SL_LOG2), VMA_SL_COUNT - 1);
+
+local map_search_size(size: int) -> int {
+    m = msb_of(size);
+    if m <= VMA_C[#exactMsbLimit] { size } else { size + shl(1, m - VMA_SL_LOG2) - 1 }
+}
+
+local bin_of(fl: int, sl: int) -> int = fl * VMA_SL_COUNT + sl;
+
+/// Computes the flat TLSF bin index (`fl * 16 + sl`) for a valid aligned block [size].
+vma_bin_index(size: int) -> int | VmaErr = if size < VMA_MIN_ALIGN
+    || size > VMA_MAX_POOL_SIZE
+    || bitAnd(size, VMA_MIN_ALIGN - 1) != 0 { #invalidSize } else {
+    bin_of(map_insert_fl(size), map_insert_sl(size))
+};
+
+local alloc_slot(vma: VmaAllocator, blk: VmaBlock) -> SlotOut {
+    fh = vma.slot_free_head;
+    if fh == VMA_NONE { SlotOut(vma: vma with { blocks = vma.blocks.push(blk) }, id: vma.blocks.len) } else {
+        old = vma.blocks[fh];
+        SlotOut(
+            vma: vma with {
+                blocks = vma.blocks.set(fh, blk with { gen = old.gen + 1 }),
+                slot_free_head = old.next_free,
+            },
+            id: fh,
+        )
+    }
+}
+
+local recycle_slot(vma: VmaAllocator, id: int) -> VmaAllocator {
+    old = vma.blocks[id];
+    dead = VmaBlock(offset: old.offset, next_free: vma.slot_free_head, gen: old.gen);
+    vma with { blocks = vma.blocks.set(id, dead), slot_free_head = id }
+}
+
+local insert_free_block(vma: VmaAllocator, id: int) -> VmaAllocator {
+    b = vma.blocks[id];
+    fl = map_insert_fl(b.size);
+    sl = map_insert_sl(b.size);
+    bi = bin_of(fl, sl);
+    oh = vma.heads[bi];
+    blks1 = vma.blocks.set(id, b with { is_free = true, prev_free = VMA_NONE, next_free = oh });
+    blks2 = if oh != VMA_NONE { blks1.set(oh, blks1[oh] with { prev_free = id }) } else { blks1 };
+    vma with {
+        blocks = blks2,
+        heads = vma.heads.set(bi, id),
+        sl_bitmap = vma.sl_bitmap.set(fl, bitOr(vma.sl_bitmap[fl], bit_mask(sl))),
+        fl_bitmap = bitOr(vma.fl_bitmap, bit_mask(fl)),
+        free_block_count = vma.free_block_count + 1,
+    }
+}
+
+local remove_free_block(vma: VmaAllocator, id: int) -> VmaAllocator {
+    b = vma.blocks[id];
+    fl = map_insert_fl(b.size);
+    sl = map_insert_sl(b.size);
+    bi = bin_of(fl, sl);
+    pf = b.prev_free;
+    nf = b.next_free;
+    blks0 = vma.blocks.set(id, b with { prev_free = VMA_NONE, next_free = VMA_NONE });
+    blks1 = if pf != VMA_NONE { blks0.set(pf, blks0[pf] with { next_free = nf }) } else { blks0 };
+    blks2 = if nf != VMA_NONE { blks1.set(nf, blks1[nf] with { prev_free = pf }) } else { blks1 };
+    nh = if pf == VMA_NONE { nf } else { vma.heads[bi] };
+    sl_m = if nh == VMA_NONE { bitAnd(vma.sl_bitmap[fl], bitNot(bit_mask(sl))) } else { vma.sl_bitmap[fl] };
+    fl_m = if sl_m == 0 { bitAnd(vma.fl_bitmap, bitNot(bit_mask(fl))) } else { vma.fl_bitmap };
+    vma with {
+        blocks = blks2,
+        heads = vma.heads.set(bi, nh),
+        sl_bitmap = vma.sl_bitmap.set(fl, sl_m),
+        fl_bitmap = fl_m,
+        free_block_count = vma.free_block_count - 1,
+    }
+}
+
+local search_suitable_block(vma: VmaAllocator, size: int) -> int {
+    s = map_search_size(size);
+    if s > VMA_MAX_POOL_SIZE { VMA_NONE } else {
+        fl = map_insert_fl(s);
+        sl = map_insert_sl(s);
+        sl_map = bitAnd(vma.sl_bitmap[fl], bitNot(low_mask(sl)));
+        if sl_map != 0 { vma.heads[bin_of(fl, ctz(sl_map))] } else {
+            fl_map = bitAnd(vma.fl_bitmap, bitNot(low_mask(fl + 1)));
+            if fl_map == 0 { VMA_NONE } else {
+                nfl = ctz(fl_map);
+                vma.heads[bin_of(nfl, ctz(vma.sl_bitmap[nfl]))]
+            }
+        }
+    }
+}
+
+local split_leading(vma: VmaAllocator, id: int, aligned_off: int) -> VmaAllocator {
+    b = vma.blocks[id];
+    lead = aligned_off - b.offset;
+    if lead <= 0 { vma } else {
+        pp = b.prev_phys;
+        so = alloc_slot(
+            vma,
+            VmaBlock(offset: b.offset, size: lead, prev_phys: pp, next_phys: id, is_free: true, alive: true),
+        );
+        lid = so.id;
+        v1 = so.vma;
+        blks1 = v1.blocks.set(
+            id,
+            v1.blocks[id] with { offset = aligned_off, size = b.size - lead, prev_phys = lid },
+        );
+        blks2 = if pp != VMA_NONE { blks1.set(pp, blks1[pp] with { next_phys = lid }) } else { blks1 };
+        ph = if pp == VMA_NONE { lid } else { v1.phys_head };
+        insert_free_block(v1 with { blocks = blks2, phys_head = ph, split_count = v1.split_count + 1 }, lid)
+    }
+}
+
+local split_trailing(vma: VmaAllocator, id: int, size: int) -> VmaAllocator {
+    b = vma.blocks[id];
+    tail = b.size - size;
+    if tail < VMA_MIN_ALIGN { vma } else {
+        np = b.next_phys;
+        so = alloc_slot(
+            vma,
+            VmaBlock(
+                offset: b.offset + size,
+                size: tail,
+                prev_phys: id,
+                next_phys: np,
+                is_free: true,
+                alive: true,
+            ),
+        );
+        tid = so.id;
+        v1 = so.vma;
+        blks1 = v1.blocks.set(id, v1.blocks[id] with { size = size, next_phys = tid });
+        blks2 = if np != VMA_NONE { blks1.set(np, blks1[np] with { prev_phys = tid }) } else { blks1 };
+        insert_free_block(v1 with { blocks = blks2, split_count = v1.split_count + 1 }, tid)
+    }
+}
+
+local largest_free_in_vma(vma: VmaAllocator) -> int {
+    if vma.fl_bitmap == 0 { 0 } else {
+        max_fl = msb_of(vma.fl_bitmap);
+        max_sl = msb_of(vma.sl_bitmap[max_fl]);
+        st = loop _step {
+            initial .cur = vma.heads[bin_of(max_fl, max_sl)];
+            initial .best = 0;
+            while cur != VMA_NONE;
+            blk = vma.blocks[cur];
+            (best', cur') = (if blk.size > best { blk.size } else { best }, blk.next_free);
+        };
+        st.best
+    }
+}
+
+/// Creates a new TLSF VRAM sub-allocator over `[0, pool_size)`.
+///
+/// Requires `VMA_MIN_ALIGN <= pool_size <= VMA_MAX_POOL_SIZE` and `pool_size` aligned to [VMA_MIN_ALIGN].
+vma_new(pool_size: int) -> VmaAllocator | VmaErr {
+    if pool_size < VMA_MIN_ALIGN
+        || pool_size > VMA_MAX_POOL_SIZE
+        || bitAnd(pool_size, VMA_MIN_ALIGN - 1) != 0 { #invalidPoolSize } else {
+        sl_bm = for _i in 0..<VMA_FL_COUNT { 0 };
+        hds = for _i in 0..<VMA_C[#totalBins] { VMA_NONE };
+        root = VmaBlock(offset: 0, size: pool_size, is_free: true, alive: true, gen: 1);
+        v0 = VmaAllocator(
+            total_bytes: pool_size,
+            free_bytes: pool_size,
+            sl_bitmap: sl_bm,
+            heads: hds,
+            blocks: [root],
+            phys_head: 0,
+        );
+        insert_free_block(v0, 0)
+    }
+}
+
+/// Allocates at least [req_size] bytes aligned to [align] (`256B..=64KB`, power of two) in `O(1)` time.
+vma_alloc(vma: VmaAllocator, req_size: int, align: int) -> VmaAllocOut | VmaErr {
+    if req_size <= 0 || req_size > VMA_MAX_POOL_SIZE { #invalidSize } else if align < VMA_MIN_ALIGN
+        || align > VMA_MAX_ALIGN
+        || !is_pow2(align) { #invalidAlign } else {
+        size = align_up(req_size, VMA_MIN_ALIGN);
+        if size > vma.free_bytes { #outOfMemory } else {
+            c0 = search_suitable_block(vma, size);
+            c0_ok = if c0 != VMA_NONE {
+                b0 = vma.blocks[c0];
+                align_up(b0.offset, align) + size <= b0.offset + b0.size
+            } else { false };
+            cid = if c0_ok { c0 } else if align > VMA_MIN_ALIGN {
+                search_suitable_block(vma, size + align - VMA_MIN_ALIGN)
+            } else { VMA_NONE };
+            if cid == VMA_NONE { #outOfMemory } else {
+                v1 = remove_free_block(vma, cid);
+                v2 = split_leading(v1, cid, align_up(v1.blocks[cid].offset, align));
+                v3 = split_trailing(v2, cid, size);
+                bf = v3.blocks[cid];
+                ngen = bf.gen + 1;
+                b_used = bf with { is_free = false, gen = ngen };
+                used1 = v3.used_bytes + b_used.size;
+                peak1 = if used1 > v3.peak_used_bytes { used1 } else { v3.peak_used_bytes };
+                v4 = v3 with {
+                    blocks = v3.blocks.set(cid, b_used),
+                    used_bytes = used1,
+                    free_bytes = v3.free_bytes - b_used.size,
+                    peak_used_bytes = peak1,
+                    alloc_count = v3.alloc_count + 1,
+                    total_allocs = v3.total_allocs + 1,
+                };
+                out = VmaAlloc(
+                    block_id: cid,
+                    gen: ngen,
+                    offset: b_used.offset,
+                    size: b_used.size,
+                    req_size:,
+                    align:,
+                );
+                VmaAllocOut(vma: v4, alloc: out)
+            }
+        }
+    }
+}
+
+local coalesce_left(vma: VmaAllocator, id: int) -> SlotOut {
+    b = vma.blocks[id];
+    pp = b.prev_phys;
+    if pp == VMA_NONE || !vma.blocks[pp].is_free { SlotOut(vma:, id:) } else {
+        v1 = remove_free_block(vma, pp);
+        pb = v1.blocks[pp];
+        np = b.next_phys;
+        blks1 = v1.blocks.set(pp, pb with { size = pb.size + b.size, next_phys = np });
+        blks2 = if np != VMA_NONE { blks1.set(np, blks1[np] with { prev_phys = pp }) } else { blks1 };
+        SlotOut(
+            vma: recycle_slot(v1 with { blocks = blks2, coalesce_count = v1.coalesce_count + 1 }, id),
+            id: pp,
+        )
+    }
+}
+
+local coalesce_right(vma: VmaAllocator, id: int) -> VmaAllocator {
+    b = vma.blocks[id];
+    np = b.next_phys;
+    if np == VMA_NONE || !vma.blocks[np].is_free { vma } else {
+        v1 = remove_free_block(vma, np);
+        nb = v1.blocks[np];
+        nnp = nb.next_phys;
+        blks1 = v1.blocks.set(id, b with { size = b.size + nb.size, next_phys = nnp });
+        blks2 = if nnp != VMA_NONE { blks1.set(nnp, blks1[nnp] with { prev_phys = id }) } else { blks1 };
+        recycle_slot(v1 with { blocks = blks2, coalesce_count = v1.coalesce_count + 1 }, np)
+    }
+}
+
+/// Frees [alloc] in `O(1)` time with immediate left/right boundary-tag coalescing.
+vma_free(vma: VmaAllocator, alloc: VmaAlloc) -> VmaAllocator | VmaErr {
+    id = alloc.block_id;
+    if id < 0 || id >= vma.blocks.len { #invalidHandle } else {
+        b = vma.blocks[id];
+        if !b.alive || b.is_free {
+            if b.gen == alloc.gen + 1 && b.offset == alloc.offset { #doubleFree } else { #invalidHandle }
+        } else if b.gen != alloc.gen || b.offset != alloc.offset || b.size != alloc.size {
+            #invalidHandle
+        } else {
+            v1 = vma with {
+                blocks = vma.blocks.set(id, b with { is_free = true, gen = b.gen + 1 }),
+                used_bytes = vma.used_bytes - b.size,
+                free_bytes = vma.free_bytes + b.size,
+                alloc_count = vma.alloc_count - 1,
+                total_frees = vma.total_frees + 1,
+            };
+            cl = coalesce_left(v1, id);
+            insert_free_block(coalesce_right(cl.vma, cl.id), cl.id)
+        }
+    }
+}
+
+/// Returns current utilization, fragmentation, and lifetime counters for [vma].
+vma_stats(vma: VmaAllocator) -> VmaStats {
+    ppm = if vma.total_bytes > 0 { vma.used_bytes * VMA_C[#ppmScale] div vma.total_bytes } else { 0 };
+    VmaStats(
+        total_bytes: vma.total_bytes,
+        used_bytes: vma.used_bytes,
+        free_bytes: vma.free_bytes,
+        peak_used_bytes: vma.peak_used_bytes,
+        alloc_count: vma.alloc_count,
+        free_block_count: vma.free_block_count,
+        largest_free_bytes: largest_free_in_vma(vma),
+        total_allocs: vma.total_allocs,
+        total_frees: vma.total_frees,
+        split_count: vma.split_count,
+        coalesce_count: vma.coalesce_count,
+        utilization_ppm: ppm,
+    )
+}
+
+local verify_phys_chain(vma: VmaAllocator) -> bool {
+    limit = vma.blocks.len;
+    st = loop step {
+        initial .cur = vma.phys_head;
+        initial .prev = VMA_NONE;
+        initial .exp_off = 0;
+        initial .prev_free = false;
+        initial .used = 0;
+        initial .free = 0;
+        initial .acnt = 0;
+        initial .fcnt = 0;
+        initial .ok = vma.phys_head >= 0 && vma.phys_head < limit;
+        while ok && cur != VMA_NONE && step <= limit;
+        b = vma.blocks[cur];
+        aligned = bitAnd(b.offset, VMA_MIN_ALIGN - 1) == 0 && bitAnd(b.size, VMA_MIN_ALIGN - 1) == 0;
+        ok' = b.alive
+            && b.size >= VMA_MIN_ALIGN
+            && aligned
+            && b.offset == exp_off
+            && b.prev_phys == prev
+            && !(prev_free && b.is_free);
+        (used', free') = (
+            if b.is_free { used } else { used + b.size },
+            if b.is_free { free + b.size } else { free },
+        );
+        (acnt', fcnt') = (if b.is_free { acnt } else { acnt + 1 }, if b.is_free { fcnt + 1 } else { fcnt });
+        (prev_free', exp_off', prev', cur') = (b.is_free, exp_off + b.size, cur, b.next_phys);
+    };
+    st.ok
+        && st.cur == VMA_NONE
+        && st.exp_off == vma.total_bytes
+        && st.used == vma.used_bytes
+        && st.free == vma.free_bytes
+        && st.used + st.free == vma.total_bytes
+        && st.acnt == vma.alloc_count
+        && st.fcnt == vma.free_block_count
+}
+
+local verify_bin_list(vma: VmaAllocator, fl: int, sl: int) -> int {
+    limit = vma.blocks.len;
+    st = loop step {
+        initial .cur = vma.heads[bin_of(fl, sl)];
+        initial .prev = VMA_NONE;
+        initial .cnt = 0;
+        initial .ok = true;
+        while ok && cur != VMA_NONE && step <= limit;
+        in_rng = cur >= 0 && cur < limit;
+        b = if in_rng { vma.blocks[cur] } else { VmaBlock() };
+        ok' = in_rng
+            && b.alive
+            && b.is_free
+            && b.prev_free == prev
+            && map_insert_fl(b.size) == fl
+            && map_insert_sl(b.size) == sl;
+        (cnt', prev', cur') = (cnt + 1, cur, if in_rng { b.next_free } else { VMA_NONE });
+    };
+    if st.ok && st.cur == VMA_NONE { st.cnt } else { -1 }
+}
+
+local verify_tlsf_bins(vma: VmaAllocator) -> bool {
+    st = loop fl {
+        initial .tot = 0;
+        initial .ok = vma.sl_bitmap.len == VMA_FL_COUNT && vma.heads.len == VMA_C[#totalBins];
+        while ok && fl < VMA_FL_COUNT;
+        fl_set = bitAnd(vma.fl_bitmap, bit_mask(fl)) != 0;
+        sl_m = vma.sl_bitmap[fl];
+        inner = loop sl {
+            initial .cnt = 0;
+            initial .iok = fl_set == (sl_m != 0);
+            while iok && sl < VMA_SL_COUNT;
+            sl_set = bitAnd(sl_m, bit_mask(sl)) != 0;
+            hd = vma.heads[bin_of(fl, sl)];
+            bc = if hd == VMA_NONE { 0 } else { verify_bin_list(vma, fl, sl) };
+            (iok', cnt') = (sl_set == (hd != VMA_NONE) && bc >= 0, cnt + bc);
+        };
+        (ok', tot') = (inner.iok, tot + inner.cnt);
+    };
+    st.ok && st.tot == vma.free_block_count
+}
+
+/// Verifies all physical contiguity, alignment, coalescing, and TLSF bitmap/bin invariants.
+vma_verify_invariants(vma: VmaAllocator) -> bool | VmaErr = if vma.total_bytes < VMA_MIN_ALIGN
+    || !verify_phys_chain(vma)
+    || !verify_tlsf_bins(vma) { #corruptState } else { true };

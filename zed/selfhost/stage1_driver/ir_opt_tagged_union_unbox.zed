@@ -1,0 +1,499 @@
+//! Fail-closed Tagged-Union & 2-Word Box Unboxing pass (`PortCaps = []`).
+//!
+//! Unboxes 2-word `(tag, payload)` tagged unions (`int | #none`, AST/Value enums) and 2-word pairs/tuples
+//! into 2 scalar SSA `i64` vregs across intra-procedural branches/loops (including mixed-RC-mask tagged-union
+//! PHIs) and inter-procedural 2-word-return callees (`IR_RET_WORD` + `IR_CALL_WORD`/`IR_WORD_HI`, including
+//! PHI-merged call sites). Skips `@cryptosafe` verbatim.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_build_block_map};
+import stage1_driver.ir_opt_rc_coalesce.{rc_count_uses, rc_find_ext_sym};
+import stage1_driver.ir_opt_sroa_fip_v2_ext.{sroa_idx_of};
+import stage1_driver.ir_opt_tagged_union_unbox_helpers.{
+    Callee2Plan,
+    TuCtx,
+    UnboxRewritePlan,
+    tu_analyze_callee,
+    tu_apply_rewrite,
+    tu_check_uses,
+    tu_empty_callee2,
+    tu_empty_plan,
+    tu_mark_dead_box,
+    tu_mark_ld_dr,
+    tu_match_local_box2,
+    tu_merge_kind,
+    tu_rewrite_callee,
+};
+import stage1_driver.lower_frames.{ExtPool};
+import stage1_driver.types.{FnSig};
+
+/// Summary counters returned by [optimize_tagged_union_unbox_fn] and [optimize_tagged_union_unbox_workspace].
+struct TaggedUnionUnboxStats {
+    callees_unboxed: int,
+    call_sites_unboxed: int,
+    phis_unboxed: int,
+    boxes_eliminated: int,
+    fns_skipped_cryptosafe: int,
+}
+
+local struct WsAl { al: [int], ck0: [int], ck1: [int] }
+
+local struct EdgeAcc { ok: bool, k0: int, k1: int, v0: int, v1: int, ne: int, nb: int, pl: UnboxRewritePlan }
+
+/// Returns a zeroed [TaggedUnionUnboxStats] record.
+tagged_union_unbox_stats_zero() -> TaggedUnionUnboxStats = TaggedUnionUnboxStats(
+    callees_unboxed: 0,
+    call_sites_unboxed: 0,
+    phis_unboxed: 0,
+    boxes_eliminated: 0,
+    fns_skipped_cryptosafe: 0,
+);
+
+local fail_ea(pl: UnboxRewritePlan) -> EdgeAcc = EdgeAcc(
+    ok: false,
+    k0: -1,
+    k1: -1,
+    v0: -1,
+    v1: -1,
+    ne: 0,
+    nb: 0,
+    pl:,
+);
+
+local jmp_src_cnt(f: IrFunc, j: int, v: int) -> int = loop k {
+    initial .c = 0;
+    while k < gi(f.a2, j, 0);
+    c' = c + (if gi(f.phi_srcs, gi(f.a1, j, 0) + k, -1) == v then 1 else 0);
+}.c;
+
+local collect_phi_grp(f: IrFunc, vb: [int], seed: int) -> (bool, [int]) {
+    mb0 = gi(vb, seed, -1);
+    if mb0 <= 0 || gi(f.types, seed, -1) != TY[#i64] || gi(f.secret, seed, 0) != 0 { (false, []) } else {
+        st = loop q {
+            initial .ok = true;
+            initial .gs = [seed];
+            initial .mbs = [mb0];
+            while q < gs.len && ok;
+            p = gi(gs, q, -1);
+            r = loop k {
+                initial .go = ok;
+                initial .g = gs;
+                initial .m = mbs;
+                while k < f.phi_dsts.len && k < f.phi_srcs.len && go;
+                (d, sc) = (gi(f.phi_dsts, k, -1), gi(f.phi_srcs, k, -1));
+                x = if d == p && gi(f.ops, sc, -1) == IR[#block_param] { sc } else if sc == p
+                    && gi(f.ops, d, -1) == IR[#block_param] { d } else { -1 };
+                if x >= 0 && sroa_idx_of(g, x) < 0 {
+                    cb = gi(vb, x, -1);
+                    if g.len < 4
+                        && cb > 0
+                        && sroa_idx_of(m, cb) < 0
+                        && gi(f.types, x, -1) == TY[#i64]
+                        && gi(f.secret, x, 0) == 0 {
+                        (g', m') = (g.push(x), m.push(cb));
+                    } else {
+                        go' = false;
+                    };
+                };
+            };
+            (ok', gs', mbs') = (r.go, r.g, r.m);
+        };
+        (st.ok, st.gs)
+    }
+}
+
+local step_phi_edge(c: TuCtx, j: int, os: int, w: WsAl, a: EdgeAcc, do_m: bool) -> EdgeAcc {
+    f = c.f;
+    g2 = if os >= 0 && gi(f.ops, os, -1) == IR[#call] then gi(f.a0, os, -1) else -1;
+    is_c = g2 >= 0 && g2 < w.al.len && gi(w.al, g2, 0) != 0 && gi(c.us, os, 0) == 1;
+    bx = if os >= 0 && !is_c then tu_match_local_box2(c, os, j) else tu_match_local_box2(c, -1, j);
+    ok_e = os >= 0 && jmp_src_cnt(f, j, os) == 1 && (is_c || bx.ok && gi(c.vb, os, -1) == gi(c.vb, j, -1));
+    (sk0, sk1, sv0, sv1) = if is_c then (gi(w.ck0, g2, -1), gi(w.ck1, g2, -1), -1, -1) else (
+        bx.k0,
+        bx.k1,
+        bx.w0,
+        bx.w1,
+    );
+    nk0 = if !ok_e then -1 else if a.k0 == -2 then sk0 else tu_merge_kind(f, a.k0, a.v0, sk0, sv0);
+    nk1 = if !ok_e then -1 else if a.k1 == -2 then sk1 else tu_merge_kind(f, a.k1, a.v1, sk1, sv1);
+    if nk0 < 0 || nk1 < 0 then a with { ok = false } else a with {
+        k0 = nk0,
+        k1 = nk1,
+        v0 = sv0,
+        v1 = sv1,
+        ne = a.ne + 1,
+        nb = a.nb + (if !is_c && do_m then 1 else 0),
+        pl = if !is_c && do_m then tu_mark_dead_box(a.pl, os, bx) else a.pl,
+    }
+}
+
+local scan_phi_edges(c: TuCtx, gs: [int], w: WsAl, pl0: UnboxRewritePlan, do_m: bool) -> EdgeAcc {
+    f = c.f;
+    a0 = EdgeAcc(ok: true, k0: -2, k1: -2, v0: -1, v1: -1, ne: 0, nb: 0, pl: pl0);
+    sc = loop j {
+        initial .a = a0;
+        while j < f.ops.len && a.ok;
+        if gi(f.ops, j, -1) == IR[#jmp] {
+            (ps, plen) = (gi(f.a1, j, 0), gi(f.a2, j, 0));
+            a' = loop q {
+                initial .ea = a;
+                while q < plen && ea.ok;
+                (od, os) = (gi(f.phi_dsts, ps + q, -1), gi(f.phi_srcs, ps + q, -1));
+                if sroa_idx_of(gs, od) >= 0 && sroa_idx_of(gs, os) < 0 {
+                    ea' = step_phi_edge(c, j, os, w, ea, do_m);
+                };
+            }.ea;
+        };
+    }.a;
+    sc with { ok = sc.ok && sc.ne > 0 }
+}
+
+local try_intra_phi_step(f: IrFunc, en: [Utf8String], fc: int, s_rd: int, s_id: int) -> (
+    IrFunc,
+    int,
+    int,
+    bool,
+) = match ir_build_block_map(f) {
+    #invalidIr -> (f, 0, 0, false),
+    vb -> {
+        c = TuCtx(f:, en:, fc:, vb:, us: rc_count_uses(f));
+        z: [int] = [];
+        ew = WsAl(al: z, ck0: z, ck1: z);
+        r = loop i {
+            initial .done = false;
+            initial .out = f;
+            initial .np = 0;
+            initial .nb = 0;
+            while i < f.ops.len && !done;
+            if gi(f.ops, i, -1) == IR[#block_param] {
+                (gok, gs) = collect_phi_grp(f, vb, i);
+                ea = if gok then scan_phi_edges(c, gs, ew, tu_empty_plan(f.ops.len), true) else fail_ea(
+                    tu_empty_plan(0),
+                );
+                if ea.ok
+                    && ea.nb > 0
+                    && (ea.k0 != 1 && ea.k1 != 1 || s_rd >= 0)
+                    && (ea.k0 != 2 && ea.k1 != 2 || s_id >= 0) {
+                    ur = loop g {
+                        initial .uok = true;
+                        initial .upl = ea.pl;
+                        while g < gs.len && uok;
+                        p = gi(gs, g, 0);
+                        (pok, lds, lsl, drs) = tu_check_uses(c, p, gs);
+                        if pok {
+                            upl' = tu_mark_ld_dr(
+                                upl with { phi_mode = si(upl.phi_mode, p, 1) },
+                                p,
+                                ea.k0,
+                                ea.k1,
+                                (lds, lsl, drs),
+                            );
+                        } else {
+                            uok' = false;
+                        };
+                    };
+                    if ur.uok {
+                        (cand, ok_r) = tu_apply_rewrite(f, ur.upl, s_rd, s_id);
+                        if ok_r {
+                            (done', out', np', nb') = (true, cand, gs.len, ea.nb);
+                        };
+                    };
+                };
+            };
+        };
+        (r.out, r.np, r.nb, r.done)
+    },
+};
+
+/// Runs intra-procedural tagged-union `(tag, payload)` unboxing across branches and loops in [irf].
+optimize_tagged_union_unbox_fn(irf: IrFunc, exts: ExtPool, fn_cnt: int) -> (IrFunc, TaggedUnionUnboxStats) {
+    if irf.cryptosafe {
+        (irf, tagged_union_unbox_stats_zero() with { fns_skipped_cryptosafe = 1 })
+    } else if irf.ops.len == 0 || irf.num_blocks <= 0 { (irf, tagged_union_unbox_stats_zero()) } else {
+        (s_rd, s_id) = (
+            rc_find_ext_sym(exts.names, fn_cnt, "s1_rc_drop"),
+            rc_find_ext_sym(exts.names, fn_cnt, "s1_int_drop"),
+        );
+        fp = loop step {
+            initial .cur = irf;
+            initial .np = 0;
+            initial .nb = 0;
+            initial .go = true;
+            while step < 16 && go;
+            (nxt, p1, b1, ch) = try_intra_phi_step(cur, exts.names, fn_cnt, s_rd, s_id);
+            (cur', np', nb', go') = (nxt, np + p1, nb + b1, ch);
+        };
+        (fp.cur, tagged_union_unbox_stats_zero() with { phis_unboxed = fp.np, boxes_eliminated = fp.nb })
+    }
+}
+
+local scan_callees(fns: [FnSig], irs: [IrFunc], en: [Utf8String], s_rd: int, s_id: int) -> (
+    WsAl,
+    [Callee2Plan],
+) {
+    fc = irs.len;
+    ban0 = for g in 0..<fc {
+        (fg, sg) = (irs[g], fns[g]);
+        if fg.cryptosafe
+            || fg.ops.len == 0
+            || fg.num_blocks <= 0
+            || sg.is_foreign
+            || sg.export_name == "zed_main"
+            || sg.name == "main" { 1 } else { 0 }
+    };
+    sc = loop u {
+        initial .ban = ban0;
+        initial .cnt = fill_ints(fc, 0);
+        while u < fc;
+        f = irs[u];
+        r = loop i {
+            initial .b = ban;
+            initial .c = cnt;
+            while i < f.ops.len;
+            (op, sym) = (gi(f.ops, i, -1), gi(f.a0, i, -1));
+            if sym >= 0 && sym < fc {
+                if op == IR[#sym_addr_abs64]
+                    || op == IR[#sym_addr_pc32]
+                    || op == IR[#tail_call]
+                    || op == IR[#call_word]
+                    || op == IR[#call] && f.cryptosafe {
+                    b' = si(b, sym, 1);
+                } else if op == IR[#call] {
+                    c' = si(c, sym, gi(c, sym, 0) + 1);
+                };
+            };
+        };
+        (ban', cnt') = (r.b, r.c);
+    };
+    res = loop g {
+        initial .al = fill_ints(fc, 0);
+        initial .k0 = fill_ints(fc, -1);
+        initial .k1 = fill_ints(fc, -1);
+        initial .pls: [Callee2Plan] = [];
+        while g < fc;
+        cp = if gi(sc.ban, g, 1) == 0 && gi(sc.cnt, g, 0) > 0 {
+            match ir_build_block_map(irs[g]) {
+                #invalidIr -> tu_empty_callee2(),
+                vb -> tu_analyze_callee(TuCtx(f: irs[g], en:, fc:, vb:, us: rc_count_uses(irs[g]))),
+            }
+        } else { tu_empty_callee2() };
+        ok = cp.ok && (cp.k0 != 1 && cp.k1 != 1 || s_rd >= 0) && (cp.k0 != 2 && cp.k1 != 2 || s_id >= 0);
+        (al', k0', k1', pls') = (
+            if ok then si(al, g, 1) else al,
+            if ok then si(k0, g, cp.k0) else k0,
+            if ok then si(k1, g, cp.k1) else k1,
+            pls.push(cp),
+        );
+    };
+    (WsAl(al: res.al, ck0: res.k0, ck1: res.k1), res.pls)
+}
+
+local find_phi_dst(f: IrFunc, v: int) -> int = loop j {
+    initial .pd = -1;
+    while j < f.ops.len && pd < 0;
+    if gi(f.ops, j, -1) == IR[#jmp] && jmp_src_cnt(f, j, v) == 1 {
+        (ps, pl) = (gi(f.a1, j, 0), gi(f.a2, j, 0));
+        pd' = loop q {
+            initial .d = -1;
+            while q < pl && d < 0;
+            d' = if gi(f.phi_srcs, ps + q, -1) == v then gi(f.phi_dsts, ps + q, -1) else d;
+        }.d;
+    };
+}.pd;
+
+local check_phi_ok(c: TuCtx, p: int, w: WsAl, pl0: UnboxRewritePlan, do_m: bool) -> EdgeAcc {
+    ok = gi(c.f.ops, p, -1) == IR[#block_param]
+        && gi(c.f.types, p, -1) == TY[#i64]
+        && gi(c.f.secret, p, 0) == 0;
+    empty: [int] = [];
+    (pok, _, _, _) = if ok then tu_check_uses(c, p, empty) else (false, empty, empty, empty);
+    if pok then scan_phi_edges(c, [p], w, pl0, do_m) else fail_ea(pl0)
+}
+
+local prune_callees(irs: [IrFunc], en: [Utf8String], w0: WsAl) -> WsAl {
+    fc = irs.len;
+    empty: [int] = [];
+    zpl = tu_empty_plan(0);
+    al_f = loop rd {
+        initial .al = w0.al;
+        initial .go = true;
+        while rd < 8 && go;
+        pr = loop u {
+            initial .nal = al;
+            initial .ch = false;
+            while u < fc;
+            f = irs[u];
+            match ir_build_block_map(f) {
+                #invalidIr -> {},
+                vb -> {
+                    c = TuCtx(f:, en:, fc:, vb:, us: rc_count_uses(f));
+                    r = loop i {
+                        initial .a = nal;
+                        initial .c0 = ch;
+                        while i < f.ops.len;
+                        g = if gi(f.ops, i, -1) == IR[#call] then gi(f.a0, i, -1) else -1;
+                        if g >= 0 && g < fc && gi(a, g, 0) != 0 {
+                            (dok, _, _, _) = tu_check_uses(c, i, empty);
+                            pd = if !dok && gi(c.us, i, 0) == 1 then find_phi_dst(f, i) else -1;
+                            ok_s = if dok { true } else if pd >= 0 {
+                                check_phi_ok(c, pd, w0 with { al = a }, zpl, false).ok
+                            } else { false };
+                            if !ok_s {
+                                (a', c0') = (si(a, g, 0), true);
+                            };
+                        };
+                    };
+                    (nal', ch') = (r.a, r.c0);
+                },
+            };
+        };
+        (al', go') = (pr.nal, pr.ch);
+    }.al;
+    w0 with { al = al_f }
+}
+
+local build_caller_plan(c: TuCtx, w: WsAl) -> (UnboxRewritePlan, int, int, int) {
+    f = c.f;
+    empty: [int] = [];
+    r = loop i {
+        initial .pl = tu_empty_plan(f.ops.len);
+        initial .nc = 0;
+        initial .np = 0;
+        initial .nb = 0;
+        while i < f.ops.len;
+        g = if gi(f.ops, i, -1) == IR[#call] then gi(f.a0, i, -1) else -1;
+        if g >= 0 && g < c.fc && gi(w.al, g, 0) != 0 {
+            (dok, lds, lsl, drs) = tu_check_uses(c, i, empty);
+            if dok {
+                pl' = tu_mark_ld_dr(
+                    pl with { call_mode = si(pl.call_mode, i, 1) },
+                    i,
+                    gi(w.ck0, g, 0),
+                    gi(w.ck1, g, 0),
+                    (lds, lsl, drs),
+                );
+                nc' = nc + 1;
+            } else {
+                pd = find_phi_dst(f, i);
+                p1 = pl with { call_mode = si(pl.call_mode, i, 2) };
+                nc' = nc + 1;
+                if pd >= 0 && gi(p1.phi_mode, pd, 0) == 0 {
+                    pe = check_phi_ok(c, pd, w, p1 with { phi_mode = si(p1.phi_mode, pd, 1) }, true);
+                    (_, plds, plsl, pdrs) = tu_check_uses(c, pd, empty);
+                    (pl', np', nb') = (
+                        tu_mark_ld_dr(pe.pl, pd, pe.k0, pe.k1, (plds, plsl, pdrs)),
+                        np + 1,
+                        nb + pe.nb,
+                    );
+                } else {
+                    pl' = p1;
+                };
+            };
+        };
+    };
+    (r.pl, r.nc, r.np, r.nb)
+}
+
+local rewrite_callers(irs: [IrFunc], en: [Utf8String], w: WsAl, s_rd: int, s_id: int) -> (
+    bool,
+    [IrFunc],
+    int,
+    int,
+    int,
+) {
+    fc = irs.len;
+    fr = loop u {
+        initial .ok = true;
+        initial .out: [IrFunc] = [];
+        initial .ncs = 0;
+        initial .nps = 0;
+        initial .nbx = 0;
+        while u < fc;
+        fu = irs[u];
+        if !ok || fu.cryptosafe {
+            out' = out.push(fu);
+        } else {
+            match ir_build_block_map(fu) {
+                #invalidIr -> {
+                    (ok', out') = (false, out.push(fu));
+                },
+                vb -> {
+                    (pl, nc1, np1, nb1) = build_caller_plan(
+                        TuCtx(f: fu, en:, fc:, vb:, us: rc_count_uses(fu)),
+                        w,
+                    );
+                    if nc1 == 0 {
+                        out' = out.push(fu);
+                    } else {
+                        (fn2, fok) = tu_apply_rewrite(fu, pl, s_rd, s_id);
+                        (ok', out', ncs', nps', nbx') = (fok, out.push(fn2), ncs + nc1, nps + np1, nbx + nb1);
+                    };
+                },
+            };
+        };
+    };
+    (fr.ok, fr.out, fr.ncs, fr.nps, fr.nbx)
+}
+
+/// Runs intra-procedural tagged-union unboxing and inter-procedural 2-word return unboxing across [irs].
+optimize_tagged_union_unbox_workspace(fns: [FnSig], irs: [IrFunc], exts: ExtPool) -> (
+    [IrFunc],
+    TaggedUnionUnboxStats,
+) {
+    if fns.len != irs.len || irs.len == 0 { (irs, tagged_union_unbox_stats_zero()) } else {
+        fc = irs.len;
+        p1 = loop i {
+            initial .out: [IrFunc] = [];
+            initial .np = 0;
+            initial .nb = 0;
+            initial .sk = 0;
+            while i < fc;
+            (fi, st) = optimize_tagged_union_unbox_fn(irs[i], exts, fc);
+            (out', np', nb', sk') = (
+                out.push(fi),
+                np + st.phis_unboxed,
+                nb + st.boxes_eliminated,
+                sk + st.fns_skipped_cryptosafe,
+            );
+        };
+        t1 = tagged_union_unbox_stats_zero() with {
+            phis_unboxed = p1.np,
+            boxes_eliminated = p1.nb,
+            fns_skipped_cryptosafe = p1.sk,
+        };
+        (s_rd, s_id) = (
+            rc_find_ext_sym(exts.names, fc, "s1_rc_drop"),
+            rc_find_ext_sym(exts.names, fc, "s1_int_drop"),
+        );
+        (w0, pls) = scan_callees(fns, p1.out, exts.names, s_rd, s_id);
+        w = prune_callees(p1.out, exts.names, w0);
+        cr = loop g {
+            initial .ok = true;
+            initial .out: [IrFunc] = [];
+            initial .nc = 0;
+            initial .nb = 0;
+            while g < fc;
+            if ok && gi(w.al, g, 0) != 0 {
+                (fg, gok) = tu_rewrite_callee(p1.out[g], pls[g]);
+                (ok', out', nc', nb') = (gok, out.push(fg), nc + 1, nb + pls[g].allocs.len);
+            } else {
+                out' = out.push(p1.out[g]);
+            };
+        };
+        if !cr.ok || cr.nc == 0 { (p1.out, t1) } else {
+            (fok, fout, ncs, nps, nbx) = rewrite_callers(cr.out, exts.names, w, s_rd, s_id);
+            if fok then (
+                fout,
+                t1 with {
+                    callees_unboxed = cr.nc,
+                    call_sites_unboxed = ncs,
+                    phis_unboxed = t1.phis_unboxed + nps,
+                    boxes_eliminated = t1.boxes_eliminated + cr.nb + nbx,
+                },
+            ) else (p1.out, t1)
+        }
+    }
+}

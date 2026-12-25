@@ -1,0 +1,499 @@
+//! Pure-Zed (`PortCaps = []`) VROOOM bindless descriptor set slab allocator (`zed/lib/vrooom/desc_heap.zed`).
+//! O(1) intrusive free-list allocation, generation-tagged handles, open-addressed descriptor table
+//! deduplication with ref-counting, and N-frame-in-flight deferred recycling.
+
+PortCaps = [];
+
+/// Maximum descriptor slab capacity (`65536`) and frame-ring depth (`16`) permitted by [heap_new].
+MAX_HEAP_CAPACITY = 65536;
+
+MAX_FRAME_RING = 16;
+
+/// Intrusive free-list terminator (`-1`), 20-bit slot mask, and 24-bit generation mask (`1..=GEN_MASK`).
+FREE_NIL = -1;
+
+INDEX_MASK = 0xFFFFF;
+
+GEN_MASK = 0xFFFFFF;
+
+/// Bindless descriptor resource kinds stored in [DescHeap].
+type DescKind = #sampledImage | #storageImage | #uniformBuffer | #storageBuffer | #sampler | #accelStruct;
+
+/// Lifecycle state of an individual slab slot inside [DescHeap].
+type SlotState = #free | #live | #retired;
+
+/// Fail-closed error atoms returned by bindless descriptor heap operations.
+type HeapErr = #invalidConfig
+    | #outOfDescriptors
+    | #invalidHandle
+    | #staleGeneration
+    | #doubleFree
+    | #alreadyRetired
+    | #invalidDescriptor
+    | #corruptHeap;
+
+/// Bindless descriptor payload stored in a heap slab slot.
+struct DescEntry {
+    kind: DescKind = #sampledImage,
+    resource_id: int = 0,
+    view_id: int = 0,
+    offset: int = 0,
+    range: int = 0,
+    flags: int = 0,
+}
+
+/// Generation-tagged bindless descriptor handle.
+struct DescHandle { slot: int = -1, generation: int = 0, kind: DescKind = #sampledImage }
+
+/// Internal slab slot record with generation tag, intrusive free-list link, and ref-count.
+struct HeapSlot {
+    state: SlotState = #free,
+    generation: int = 1,
+    next_free: int = -1,
+    ref_count: int = 0,
+    dedup_indexed: bool = false,
+    entry: DescEntry = DescEntry(),
+    key_hash: int = 0,
+}
+
+/// Pure-Zed bindless descriptor set slab allocator with O(1) free-list, dedup table, and frame ring.
+struct DescHeap {
+    capacity: int = 0,
+    frame_ring_len: int = 3,
+    current_frame: int = 0,
+    free_head: int = -1,
+    live_count: int = 0,
+    retired_count: int = 0,
+    free_count: int = 0,
+    slots: [HeapSlot] = [],
+    dedup_table: [int] = [],
+    retire_ring: [[int]] = [],
+    alloc_ops: int = 0,
+    dedup_hits: int = 0,
+    free_ops: int = 0,
+    recycle_ops: int = 0,
+}
+
+/// Result of [heap_alloc] or [heap_alloc_dedup].
+struct AllocOut { heap: DescHeap = DescHeap(), handle: DescHandle = DescHandle(), deduplicated: bool = false }
+
+/// Result of [heap_advance_frame] or [heap_flush_retired].
+struct FrameAdvanceOut { heap: DescHeap = DescHeap(), recycled: int = 0, frame: int = 0 }
+
+/// Telemetry snapshot returned by [heap_stats].
+struct HeapStats {
+    capacity: int = 0,
+    live: int = 0,
+    retired: int = 0,
+    free: int = 0,
+    alloc_ops: int = 0,
+    dedup_hits: int = 0,
+    free_ops: int = 0,
+    recycle_ops: int = 0,
+    current_frame: int = 0,
+}
+
+local KTAG = {
+    #sampledImage -> 1,
+    #storageImage -> 2,
+    #uniformBuffer -> 3,
+    #storageBuffer -> 4,
+    #sampler -> 5,
+    #accelStruct -> 6,
+};
+
+local KLIST = [#sampledImage, #storageImage, #uniformBuffer, #storageBuffer, #sampler, #accelStruct];
+
+local C = { #fi -> 2166136261, #fp -> 16777619, #hm -> 0x7FFFFFFF, #gs -> 20, #ks -> 44 };
+
+local hs(h: int, v: int) -> int = bitAnd(bitXor(h, bitAnd(v, C[#hm])) * C[#fp], C[#hm]);
+
+local next_gen(g: int) -> int = if g >= GEN_MASK { 1 } else { g + 1 };
+
+local next_pow2(n: int) -> int = loop {
+    initial .p = 2;
+    while p < n;
+    p' = p * 2;
+}.p;
+
+local heap_sane(h: DescHeap) -> bool = h.capacity > 0
+    && h.capacity <= MAX_HEAP_CAPACITY
+    && h.slots.len == h.capacity
+    && h.frame_ring_len > 0
+    && h.frame_ring_len <= MAX_FRAME_RING
+    && h.retire_ring.len == h.frame_ring_len
+    && h.dedup_table.len > 0
+    && bitAnd(h.dedup_table.len, h.dedup_table.len - 1) == 0
+    && h.dedup_table.len >= h.capacity * 2
+    && h.live_count + h.retired_count + h.free_count == h.capacity;
+
+/// Returns `true` if all numeric fields of [e] are non-negative.
+desc_entry_valid(e: DescEntry) -> bool = e.resource_id >= 0
+    && e.view_id >= 0
+    && e.offset >= 0
+    && e.range >= 0
+    && e.flags >= 0;
+
+/// Returns `true` if descriptor payloads [a] and [b] are field-for-field identical.
+desc_entry_eq(a: DescEntry, b: DescEntry) -> bool = a.kind == b.kind
+    && a.resource_id == b.resource_id
+    && a.view_id == b.view_id
+    && a.offset == b.offset
+    && a.range == b.range
+    && a.flags == b.flags;
+
+/// Computes a deterministic 31-bit FNV-1a structural hash of [e] for O(1) dedup table probing.
+desc_entry_hash(e: DescEntry) -> int = hs(
+    hs(hs(hs(hs(hs(C[#fi], KTAG[e.kind]), e.resource_id), e.view_id), e.offset), e.range),
+    e.flags,
+);
+
+/// Bit-packs [h] into a positive 48-bit integer `(kind << 44) | (generation << 20) | slot`, or `0` if
+/// invalid.
+pack_handle(h: DescHandle) -> int = if h.slot < 0
+    || h.slot > INDEX_MASK
+    || h.generation <= 0
+    || h.generation > GEN_MASK { 0 } else {
+    bitOr(
+        bitOr(bitAnd(h.slot, INDEX_MASK), shl(bitAnd(h.generation, GEN_MASK), C[#gs])),
+        shl(KTAG[h.kind], C[#ks]),
+    )
+};
+
+/// Unpacks a raw packed handle integer produced by [pack_handle] back into a [DescHandle].
+unpack_handle(raw: int) -> DescHandle | HeapErr = if raw <= 0 { #invalidHandle } else {
+    (slot, gen, kt) = (bitAnd(raw, INDEX_MASK), bitAnd(shr(raw, C[#gs]), GEN_MASK), shr(raw, C[#ks]));
+    if gen <= 0 || kt < 1 || kt > 6 { #invalidHandle } else {
+        DescHandle(slot:, generation: gen, kind: KLIST[kt - 1])
+    }
+};
+
+local dedup_find(table: [int], slots: [HeapSlot], entry: DescEntry, kh: int) -> int {
+    (m, mask) = (table.len, table.len - 1);
+    loop step {
+        initial .pos = bitAnd(kh, mask);
+        initial .found = FREE_NIL;
+        initial .done = false;
+        while step < m && !done;
+        s = table[pos];
+        (pos', found', done') = if s == FREE_NIL { (pos, FREE_NIL, true) } else if slots[s].state == #live
+            && slots[s].dedup_indexed
+            && slots[s].key_hash == kh
+            && desc_entry_eq(slots[s].entry, entry) { (pos, s, true) } else {
+            (bitAnd(pos + 1, mask), FREE_NIL, false)
+        };
+    }.found
+}
+
+local dedup_insert(table: [int], slot_idx: int, kh: int) -> [int] = table.set(
+    loop step {
+        initial .pos = bitAnd(kh, table.len - 1);
+        while step < table.len && table[pos] != FREE_NIL;
+        pos' = bitAnd(pos + 1, table.len - 1);
+    }.pos,
+    slot_idx,
+);
+
+local dedup_remove(table: [int], slots: [HeapSlot], target: int, kh: int) -> [int] {
+    (m, mask) = (table.len, table.len - 1);
+    loc = loop step {
+        initial .pos = bitAnd(kh, mask);
+        initial .found = FREE_NIL;
+        initial .done = false;
+        while step < m && !done;
+        s = table[pos];
+        (pos', found', done') = if s == FREE_NIL { (pos, FREE_NIL, true) } else if s == target {
+            (pos, pos, true)
+        } else { (bitAnd(pos + 1, mask), FREE_NIL, false) };
+    }.found;
+    if loc == FREE_NIL { table } else {
+        loop step {
+            initial .tb = table;
+            initial .hole = loc;
+            initial .cur = bitAnd(loc + 1, mask);
+            initial .done = false;
+            while step < m && !done;
+            s = tb[cur];
+            (tb', hole', cur', done') = if s == FREE_NIL { (tb.set(hole, FREE_NIL), hole, cur, true) } else {
+                home = bitAnd(slots[s].key_hash, mask);
+                if bitAnd(hole - home + m, mask) < bitAnd(cur - home + m, mask) {
+                    (tb.set(hole, s), cur, bitAnd(cur + 1, mask), false)
+                } else { (tb, hole, bitAnd(cur + 1, mask), false) }
+            };
+        }.tb
+    }
+}
+
+/// Allocates a new bindless [DescHeap] with [capacity] slab slots and [frame_ring_len] recycle buckets.
+heap_new(capacity: int, frame_ring_len: int) -> DescHeap | HeapErr = if capacity <= 0
+    || capacity > MAX_HEAP_CAPACITY
+    || frame_ring_len <= 0
+    || frame_ring_len > MAX_FRAME_RING { #invalidConfig } else {
+    slots = loop i {
+        initial .a = [];
+        while i < capacity;
+        a' = a.push(HeapSlot(next_free: if i + 1 < capacity { i + 1 } else { FREE_NIL }));
+    }.a;
+    tlen = next_pow2(capacity * 2);
+    table = loop i {
+        initial .a = [];
+        while i < tlen;
+        a' = a.push(FREE_NIL);
+    }.a;
+    ring = loop i {
+        initial .a = [];
+        while i < frame_ring_len;
+        a' = a.push([]);
+    }.a;
+    DescHeap(
+        capacity:,
+        frame_ring_len:,
+        free_head: 0,
+        free_count: capacity,
+        slots:,
+        dedup_table: table,
+        retire_ring: ring,
+    )
+};
+
+local validate_handle(h: DescHeap, hnd: DescHandle) -> #ok | HeapErr = if !heap_sane(h) {
+    #corruptHeap
+} else if hnd.slot < 0 || hnd.slot >= h.capacity || hnd.generation <= 0 || hnd.generation > GEN_MASK {
+    #invalidHandle
+} else {
+    sl = h.slots[hnd.slot];
+    if sl.generation != hnd.generation { #staleGeneration } else if sl.state == #retired {
+        #alreadyRetired
+    } else if sl.state == #free { #doubleFree } else if sl.entry.kind != hnd.kind { #invalidHandle } else {
+        #ok
+    }
+};
+
+local alloc_entry(h: DescHeap, entry: DescEntry, dedup: bool) -> AllocOut | HeapErr = if !heap_sane(h) {
+    #corruptHeap
+} else if !desc_entry_valid(entry) { #invalidDescriptor } else {
+    kh = desc_entry_hash(entry);
+    hit = if dedup { dedup_find(h.dedup_table, h.slots, entry, kh) } else { FREE_NIL };
+    if hit != FREE_NIL {
+        sl = h.slots[hit];
+        nh = h with {
+            slots = h.slots.set(hit, sl with { ref_count = sl.ref_count + 1 }),
+            alloc_ops = h.alloc_ops + 1,
+            dedup_hits = h.dedup_hits + 1,
+        };
+        AllocOut(
+            heap: nh,
+            handle: DescHandle(slot: hit, generation: sl.generation, kind: entry.kind),
+            deduplicated: true,
+        )
+    } else if h.free_head == FREE_NIL { #outOfDescriptors } else {
+        idx = h.free_head;
+        sl = h.slots[idx];
+        if sl.state != #free { #corruptHeap } else {
+            nsl = HeapSlot(
+                state: #live,
+                generation: sl.generation,
+                next_free: FREE_NIL,
+                ref_count: 1,
+                dedup_indexed: dedup,
+                entry:,
+                key_hash: kh,
+            );
+            nt = if dedup { dedup_insert(h.dedup_table, idx, kh) } else { h.dedup_table };
+            nh = h with {
+                free_head = sl.next_free,
+                live_count = h.live_count + 1,
+                free_count = h.free_count - 1,
+                slots = h.slots.set(idx, nsl),
+                dedup_table = nt,
+                alloc_ops = h.alloc_ops + 1,
+            };
+            AllocOut(heap: nh, handle: DescHandle(slot: idx, generation: sl.generation, kind: entry.kind))
+        }
+    }
+};
+
+/// Allocates a unique descriptor slot in O(1) from the intrusive free-list (no deduplication).
+heap_alloc(h: DescHeap, entry: DescEntry) -> AllocOut | HeapErr = alloc_entry(h, entry, false);
+
+/// Allocates a deduplicated descriptor slot in O(1) expected time, reusing an identical live slot if present.
+heap_alloc_dedup(h: DescHeap, entry: DescEntry) -> AllocOut | HeapErr = alloc_entry(h, entry, true);
+
+/// Resolves [handle] in O(1), rejecting out-of-bounds, kind-mismatched, or stale-generation handles.
+heap_resolve(h: DescHeap, handle: DescHandle) -> DescEntry | HeapErr = match validate_handle(h, handle) {
+    #ok -> h.slots[handle.slot].entry,
+    #alreadyRetired -> #staleGeneration,
+    #doubleFree -> #staleGeneration,
+    e -> e,
+};
+
+/// Returns `true` if [handle] currently points to a live, generation-matching descriptor slot.
+heap_is_live(h: DescHeap, handle: DescHandle) -> bool = validate_handle(h, handle) == #ok;
+
+/// Updates a uniquely owned (`ref_count == 1`) live descriptor slot in-place, preserving its handle kind.
+heap_update(h: DescHeap, handle: DescHandle, new_entry: DescEntry) -> DescHeap
+    | HeapErr = if !desc_entry_valid(new_entry) { #invalidDescriptor } else {
+    match validate_handle(h, handle) {
+        #ok -> {
+            sl = h.slots[handle.slot];
+            if sl.ref_count != 1 || new_entry.kind != handle.kind { #invalidHandle } else {
+                nkh = desc_entry_hash(new_entry);
+                nsl = sl with { entry = new_entry, key_hash = nkh };
+                if !sl.dedup_indexed { h with { slots = h.slots.set(handle.slot, nsl) } } else {
+                    tb0 = dedup_remove(h.dedup_table, h.slots, handle.slot, sl.key_hash);
+                    if dedup_find(tb0, h.slots, new_entry, nkh) != FREE_NIL { #invalidDescriptor } else {
+                        h with {
+                            slots = h.slots.set(handle.slot, nsl),
+                            dedup_table = dedup_insert(tb0, handle.slot, nkh),
+                        }
+                    }
+                }
+            }
+        },
+        e -> e,
+    }
+};
+
+local release_handle(h: DescHeap, hnd: DescHandle, deferred: bool) -> DescHeap
+    | HeapErr = match validate_handle(h, hnd) {
+    #ok -> {
+        idx = hnd.slot;
+        sl = h.slots[idx];
+        if sl.ref_count > 1 {
+            h with {
+                slots = h.slots.set(idx, sl with { ref_count = sl.ref_count - 1 }),
+                free_ops = h.free_ops + 1,
+            }
+        } else {
+            nt = if sl.dedup_indexed { dedup_remove(h.dedup_table, h.slots, idx, sl.key_hash) } else {
+                h.dedup_table
+            };
+            base = sl with { ref_count = 0, dedup_indexed = false };
+            if deferred {
+                bi = h.current_frame mod h.frame_ring_len;
+                h with {
+                    live_count = h.live_count - 1,
+                    retired_count = h.retired_count + 1,
+                    slots = h.slots.set(idx, base with { state = #retired }),
+                    dedup_table = nt,
+                    retire_ring = h.retire_ring.set(bi, h.retire_ring[bi].push(idx)),
+                    free_ops = h.free_ops + 1,
+                }
+            } else {
+                fsl = base with {
+                    state = #free,
+                    generation = next_gen(sl.generation),
+                    next_free = h.free_head,
+                };
+                h with {
+                    free_head = idx,
+                    live_count = h.live_count - 1,
+                    free_count = h.free_count + 1,
+                    slots = h.slots.set(idx, fsl),
+                    dedup_table = nt,
+                    free_ops = h.free_ops + 1,
+                }
+            }
+        }
+    },
+    e -> e,
+};
+
+/// Releases [handle] immediately in O(1); when `ref_count` hits zero, bumps generation and pushes to
+/// free-list.
+heap_free_immediate(h: DescHeap, handle: DescHandle) -> DescHeap | HeapErr = release_handle(h, handle, false);
+
+/// Releases [handle] into the current frame-ring retirement bucket for GPU-safe deferred recycling.
+heap_free_deferred(h: DescHeap, handle: DescHandle) -> DescHeap | HeapErr = release_handle(h, handle, true);
+
+local recycle_bucket(h: DescHeap, bi: int) -> (DescHeap, int) {
+    bkt = h.retire_ring[bi];
+    st = loop i {
+        initial .sls = h.slots;
+        initial .fh = h.free_head;
+        while i < bkt.len;
+        idx = bkt[i];
+        sl = sls[idx];
+        fsl = sl with { state = #free, generation = next_gen(sl.generation), next_free = fh };
+        (sls', fh') = (sls.set(idx, fsl), idx);
+    };
+    cnt = bkt.len;
+    nh = h with {
+        free_head = st.fh,
+        retired_count = h.retired_count - cnt,
+        free_count = h.free_count + cnt,
+        slots = st.sls,
+        retire_ring = h.retire_ring.set(bi, []),
+        recycle_ops = h.recycle_ops + cnt,
+    };
+    (nh, cnt)
+}
+
+/// Advances the frame counter by 1 and recycles all slots retired `frame_ring_len` frames ago.
+heap_advance_frame(h: DescHeap) -> FrameAdvanceOut | HeapErr = if !heap_sane(h) { #corruptHeap } else {
+    (nh, cnt) = recycle_bucket(
+        h with { current_frame = h.current_frame + 1 },
+        (h.current_frame + 1) mod h.frame_ring_len,
+    );
+    FrameAdvanceOut(heap: nh, recycled: cnt, frame: nh.current_frame)
+};
+
+/// Immediately recycles all retired slots across every frame-ring bucket (e.g., on device idle).
+heap_flush_retired(h: DescHeap) -> FrameAdvanceOut | HeapErr = if !heap_sane(h) { #corruptHeap } else {
+    st = loop bi {
+        initial .hp = h;
+        initial .tot = 0;
+        while bi < h.frame_ring_len;
+        (nh, cnt) = recycle_bucket(hp, bi);
+        (hp', tot') = (nh, tot + cnt);
+    };
+    FrameAdvanceOut(heap: st.hp, recycled: st.tot, frame: st.hp.current_frame)
+};
+
+/// Returns a [HeapStats] snapshot of live, retired, free, and operation counters.
+heap_stats(h: DescHeap) -> HeapStats = HeapStats(
+    capacity: h.capacity,
+    live: h.live_count,
+    retired: h.retired_count,
+    free: h.free_count,
+    alloc_ops: h.alloc_ops,
+    dedup_hits: h.dedup_hits,
+    free_ops: h.free_ops,
+    recycle_ops: h.recycle_ops,
+    current_frame: h.current_frame,
+);
+
+/// Verifies slab partition, acyclic free-list, frame-ring totals, and dedup-table reachability invariants.
+heap_verify_invariants(h: DescHeap) -> #ok | HeapErr = if !heap_sane(h) { #corruptHeap } else {
+    fl = loop step {
+        initial .cur = h.free_head;
+        initial .cnt = 0;
+        initial .ok = true;
+        while cur != FREE_NIL && step <= h.capacity && ok;
+        (cur', cnt', ok') = if cur < 0 || cur >= h.capacity || h.slots[cur].state != #free {
+            (FREE_NIL, cnt, false)
+        } else { (h.slots[cur].next_free, cnt + 1, true) };
+    };
+    rt = loop i {
+        initial .tot = 0;
+        initial .ok = true;
+        while i < h.frame_ring_len && ok;
+        bkt = h.retire_ring[i];
+        bok = loop j {
+            initial .g = true;
+            while j < bkt.len && g;
+            g' = bkt[j] >= 0 && bkt[j] < h.capacity && h.slots[bkt[j]].state == #retired;
+        }.g;
+        (tot', ok') = (tot + bkt.len, bok);
+    };
+    dok = loop i {
+        initial .g = true;
+        while i < h.capacity && g;
+        sl = h.slots[i];
+        g' = !(sl.state == #live && sl.dedup_indexed)
+            || dedup_find(h.dedup_table, h.slots, sl.entry, sl.key_hash) == i;
+    }.g;
+    if fl.ok && fl.cur == FREE_NIL && fl.cnt == h.free_count && rt.ok && rt.tot == h.retired_count && dok {
+        #ok
+    } else { #corruptHeap }
+};

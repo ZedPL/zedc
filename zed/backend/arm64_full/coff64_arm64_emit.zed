@@ -1,0 +1,484 @@
+//! Zero-MSVC PE/COFF64 ARM64 (`IMAGE_FILE_MACHINE_ARM64 = 0xAA64`) relocatable `.obj` emitter for Windows
+//! ARM64 (`PortCaps = []`).
+//!
+//! Emits `.text`, `.rdata`, `.pdata`, and `.xdata` sections with `IMAGE_REL_ARM64_BRANCH26`,
+//! `IMAGE_REL_ARM64_PAGEBASE_REL21`, `IMAGE_REL_ARM64_PAGEOFFSET_12A`, `IMAGE_REL_ARM64_ADDR64`, and
+//! `IMAGE_REL_ARM64_ADDR32NB` relocations, enforces the Windows ARM64 `x18` TEB register reservation, and
+//! synthesizes `> 4 KiB` `__chkstk` stack-probe prologues.
+
+import consts.{
+    A64_OP,
+    A64_REG,
+    OBJ_LIMIT,
+    a64_op_is_gpr_pair_load,
+    a64_op_is_gpr_pair_store,
+    a64_op_is_gpr_single_load,
+    a64_op_is_gpr_single_store,
+    a64_op_writes_gpr_rd,
+};
+import decode.{decode_word};
+import encode.{encode_inst, mk_inst, words_to_bytes};
+import isa_tiers.{append_i, fill_i, gi, push_u16, push_u32, push_zeros, read_u32_le};
+import lower_bigint.{RT_SYM_BI, has_bigint_reloc};
+import lower_step.{RELOC_KIND};
+import obj_emit_common.{build_strtab, pad8, resolve_sym_idx};
+
+/// PE/COFF64 ARM64 header, section, symbol, and Windows ABI constants.
+COFF64_A64 = {
+    #machine_arm64 -> 0xAA64,
+    #hdr_sz -> 20,
+    #shdr_sz -> 40,
+    #reloc_sz -> 10,
+    #sym_sz -> 18,
+    #pdata_ent_sz -> 8,
+    #num_sections -> 4,
+    #scn_text -> 0x60500020,
+    #scn_rdata -> 0x40400040,
+    #scn_pdata -> 0x40300040,
+    #scn_xdata -> 0x40300040,
+    #sym_type_fn -> 0x20,
+    #sym_class_ext -> 2,
+    #sym_class_static -> 3,
+    #page_bytes -> 4096,
+    #stack_unit -> 16,
+    #sub_sp_x15_lsl4 -> 0xCB2F73FF,
+    #x15 -> 15,
+    #reloc_addr64 -> 5,
+    #sym_chkstk -> 1020,
+};
+
+/// Windows ARM64 COFF `IMAGE_REL_ARM64_*` relocation type codes.
+COFF64_A64_REL = {
+    #addr32nb -> 2,
+    #branch26 -> 3,
+    #pagebase_rel21 -> 4,
+    #pageoffset_12a -> 6,
+    #addr64 -> 14,
+};
+
+/// Canonical COFF64 ARM64 section names (`.text`, `.rdata`, `.pdata`, `.xdata`).
+local SEC_NAMES = [
+    [46, 116, 101, 120, 116],
+    [46, 114, 100, 97, 116, 97],
+    [46, 112, 100, 97, 116, 97],
+    [46, 120, 100, 97, 116, 97],
+];
+
+/// Map from internal relocation kind (`1..=5`) to Windows `IMAGE_REL_ARM64_*` type codes.
+local COFF_RTYPE = {
+    RELOC_KIND[#call26] -> COFF64_A64_REL[#branch26],
+    RELOC_KIND[#jump26] -> COFF64_A64_REL[#branch26],
+    RELOC_KIND[#page21] -> COFF64_A64_REL[#pagebase_rel21],
+    RELOC_KIND[#pageoff12] -> COFF64_A64_REL[#pageoffset_12a],
+    COFF64_A64[#reloc_addr64] -> COFF64_A64_REL[#addr64],
+};
+
+/// Result of synthesizing a Windows ARM64 `__chkstk` stack-probe prologue for `frame_bytes > 4096`.
+struct ChkstkProbe { words: [int], bytes: [int], bl_off: int, needs_probe: bool }
+
+/// Extended relocation kind discriminant for `IMAGE_REL_ARM64_ADDR64` (`5`).
+coff64_reloc_addr64() -> int = COFF64_A64[#reloc_addr64];
+
+/// Canonical logical symbol ID for the Windows ARM64 `__chkstk` runtime probe (`1020`).
+coff64_sym_chkstk() -> int = COFF64_A64[#sym_chkstk];
+
+// --- 1. Windows ARM64 `x18` TEB Reservation Validator ---
+
+/// Returns `true` iff 32-bit AArch64 instruction [w] writes or clobbers the reserved Windows TEB register
+/// `x18` (or fails closed `true` on an undecodable instruction word).
+arm64_win64_inst_writes_x18(w: int) -> bool = if w == COFF64_A64[#sub_sp_x15_lsl4] { false } else {
+    inst = decode_word(w);
+    op = inst.op;
+    if op < 0 { true } else {
+        x18 = A64_REG[#x18];
+        wr_wb = (op == A64_OP[#stp_pre]
+            || op == A64_OP[#ldp_post]
+            || op == A64_OP[#stp_d_pre]
+            || op == A64_OP[#ldp_d_post])
+            && inst.rn == x18;
+        a64_op_writes_gpr_rd(op) && inst.rd == x18
+            || a64_op_is_gpr_pair_load(op) && (inst.rd == x18 || inst.ra == x18)
+            || wr_wb
+    }
+};
+
+/// Returns `true` iff 32-bit AArch64 instruction [w] reads GPR `x18` (ignoring FP/SIMD `d18`).
+arm64_win64_inst_reads_x18(w: int) -> bool = if w == COFF64_A64[#sub_sp_x15_lsl4] { false } else {
+    inst = decode_word(w);
+    op = inst.op;
+    if op < 0 { true } else {
+        x18 = A64_REG[#x18];
+        no_gpr = op >= A64_OP[#fadd_d] && op <= A64_OP[#fcmp_d]
+            || op >= A64_OP[#cnt_8b] && op <= A64_OP[#b_cond]
+            || op >= A64_OP[#brk] && op <= A64_OP[#nop]
+            || op == A64_OP[#adr]
+            || op == A64_OP[#adrp]
+            || op == A64_OP[#movz]
+            || op == A64_OP[#movn]
+            || op == A64_OP[#cset];
+        rn_only = op >= A64_OP[#br] && op <= A64_OP[#ret]
+            || op == A64_OP[#scvtf_dx]
+            || op == A64_OP[#fmov_dx]
+            || op >= A64_OP[#ldr_d_uoff] && op <= A64_OP[#ldp_d_post];
+        if no_gpr { false } else if op == A64_OP[#movk] || op == A64_OP[#cbz] || op == A64_OP[#cbnz] {
+            inst.rd == x18
+        } else if rn_only { inst.rn == x18 } else if a64_op_is_gpr_single_store(op) {
+            inst.rd == x18 || inst.rn == x18 || op == A64_OP[#str_reg] && inst.rm == x18
+        } else if a64_op_is_gpr_pair_store(op) {
+            inst.rd == x18 || inst.ra == x18 || inst.rn == x18
+        } else if a64_op_is_gpr_single_load(op) || a64_op_is_gpr_pair_load(op) {
+            inst.rn == x18 || op == A64_OP[#ldr_reg] && inst.rm == x18
+        } else {
+            uses_rm = op >= A64_OP[#add_reg] && op <= A64_OP[#csel]
+                || op >= A64_OP[#bic_reg] && op <= A64_OP[#csinc]
+                || op == A64_OP[#extr];
+            inst.rn == x18 || uses_rm && inst.rm == x18 || op == A64_OP[#madd] && inst.ra == x18
+        }
+    }
+};
+
+/// Returns the byte offset of the first `x18` Windows TEB reservation violation in [code], or `-1` if clean.
+arm64_win64_x18_violation_off(code: [int], allow_teb_read: bool) -> int = if code.len < 4
+    || code.len mod 4 != 0 { 0 } else {
+    loop i {
+        initial .bad = -1;
+        while i < code.len div 4 && bad < 0;
+        off = i * 4;
+        w = read_u32_le(code, off);
+        if arm64_win64_inst_writes_x18(w) || !allow_teb_read && arm64_win64_inst_reads_x18(w) {
+            bad' = off;
+        };
+    }.bad
+};
+
+/// Returns `true` iff [code] strictly obeys the Windows ARM64 `x18` TEB reservation policy.
+arm64_win64_x18_ok(code: [int], allow_teb_read: bool) -> bool = arm64_win64_x18_violation_off(
+    code,
+    allow_teb_read,
+)
+    == -1;
+
+// --- 2. Windows ARM64 `__chkstk` >4 KiB Stack Probe Helper ---
+
+/// Returns `true` iff [frame_bytes] exceeds the 4 KiB Windows guard page and requires a `__chkstk` probe.
+arm64_win64_chkstk_needed(frame_bytes: int) -> bool = frame_bytes > COFF64_A64[#page_bytes];
+
+/// Synthesizes the Windows ARM64 `__chkstk` probe sequence
+/// (`MOVZ/MOVK x15, #frame/16; BL __chkstk; SUB sp, sp, x15, UXTX #4`) when [frame_bytes] is 16-byte aligned
+/// and `> 4096`.
+arm64_win64_emit_chkstk_probe(frame_bytes: int) -> ChkstkProbe = if frame_bytes <= COFF64_A64[#page_bytes]
+    || frame_bytes mod 16 != 0
+    || frame_bytes > 268435456 { ChkstkProbe(words: [], bytes: [], bl_off: -1, needs_probe: false) } else {
+    units = frame_bytes div 16;
+    w0 = encode_inst(mk_inst(A64_OP[#movz], COFF64_A64[#x15], 0, 0, 0, units mod 65536, 0, 0));
+    ws1 = if units div 65536 > 0 {
+        [w0, encode_inst(mk_inst(A64_OP[#movk], COFF64_A64[#x15], 0, 0, 0, units div 65536, 0, 16))]
+    } else { [w0] };
+    ws = ws1.push(encode_inst(mk_inst(A64_OP[#bl], 0, 0, 0, 0, 0, 0, 0))).push(COFF64_A64[#sub_sp_x15_lsl4]);
+    ChkstkProbe(words: ws, bytes: words_to_bytes(ws), bl_off: ws1.len * 4, needs_probe: true)
+};
+
+// --- 3. Windows ARM64 `.xdata` and `.pdata` Builders ---
+
+/// Emits one 4-byte-aligned Windows ARM64 `.xdata` unwind record (`E = 1` single epilogue); returns `[]`
+/// fail-closed on out-of-range or misaligned inputs.
+arm64_win64_emit_xdata_record(fn_len: int, frame_bytes: int, has_fp: bool) -> [int] {
+    min_f = if has_fp then 16 else 0;
+    if fn_len <= 0
+        || fn_len > 1048572
+        || fn_len mod 4 != 0
+        || frame_bytes < min_f
+        || frame_bytes - min_f >= 268435456
+        || frame_bytes mod 16 != 0 { [] } else {
+        extra = frame_bytes - min_f;
+        q = extra div 16;
+        c0 = if extra <= 0 { [] } else if q < 32 { [q] } else if q < 2048 {
+            [0xC0 + q div 256, bitAnd(q, 255)]
+        } else { [0xE0, bitAnd(q div 65536, 255), bitAnd(q div 256, 255), bitAnd(q, 255)] };
+        raw = append_i(c0, if has_fp then [0xE1, 0x81, 0xE4] else [0xE4]);
+        rem = raw.len mod 4;
+        codes = if rem == 0 then raw else append_i(raw, fill_i(4 - rem, 0xE3));
+        ep_idx = if has_fp then c0.len else 0;
+        hdr = fn_len div 4 + 2097152 + shl(ep_idx, 22) + codes.len div 4 * 134217728;
+        append_i(push_u32([], hdr), codes)
+    }
+}
+
+/// Builds concatenated `.xdata` bytes, `.pdata` bytes, and `.pdata` `IMAGE_REL_ARM64_ADDR32NB` relocations.
+local build_pdata_xdata(fn_lens: [int], fn_frames: [int], fn_has_fp: [bool]) -> {
+    pdata: [int],
+    xdata: [int],
+    pdata_relocs: [int],
+    ok: bool,
+} = loop i {
+    initial .pdata: [int] = [];
+    initial .xdata: [int] = [];
+    initial .pdata_relocs: [int] = [];
+    initial .ok = true;
+    while i < fn_lens.len && ok;
+    rec = arm64_win64_emit_xdata_record(gi(fn_lens, i, 0), gi(fn_frames, i, 0), fn_has_fp[i]);
+    if rec.len == 0 {
+        ok' = false;
+    } else {
+        poff = pdata.len;
+        pdata' = push_u32(push_u32(pdata, 0), xdata.len);
+        xdata' = append_i(xdata, rec);
+        r0 = push_u16(push_u32(push_u32(pdata_relocs, poff), 4 + i), COFF64_A64_REL[#addr32nb]);
+        pdata_relocs' = push_u16(push_u32(push_u32(r0, poff + 4), 3), COFF64_A64_REL[#addr32nb]);
+    };
+};
+
+// --- 4. COFF64 Symbol Table, String Table, and Section Header Builders ---
+
+/// Resolves a logical symbol ID to a 0-based COFF symbol table index (offset past the 4 section symbols).
+local resolve_coff_sym(sym_id: int, fn_cnt: int) -> int = if sym_id == COFF64_A64[#sym_chkstk] {
+    4 + fn_cnt + OBJ_LIMIT[#rel_sym_count]
+} else if sym_id >= RT_SYM_BI[#active] && sym_id <= RT_SYM_BI[#cmp] {
+    4 + fn_cnt + OBJ_LIMIT[#rel_sym_count] + 1 + (sym_id - RT_SYM_BI[#active])
+} else { resolve_sym_idx(sym_id, fn_cnt, 4) };
+
+/// Extracts a null-terminated ASCII slice from [bytes] starting at [off] (excluding the trailing NUL).
+local slice_cstr(bytes: [int], off: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while off + i < bytes.len && gi(bytes, off + i, 0) != 0;
+    out*.push(gi(bytes, off + i, 0));
+}.out;
+
+/// Appends one 18-byte `IMAGE_SYMBOL` entry onto [syms] and appends any name `> 8` bytes onto [strtab].
+local emit_coff_sym(
+    syms: [int],
+    strtab: [int],
+    name: [int],
+    val: int,
+    sec: int,
+    sym_type: int,
+    sclass: int,
+) -> ([int], [int]) {
+    (b_nm, st_out) = if name.len <= 8 { (push_zeros(append_i(syms, name), 8 - name.len), strtab) } else {
+        (push_u32(push_u32(syms, 0), 4 + strtab.len), append_i(strtab, name).push(0))
+    };
+    (push_u16(push_u16(push_u32(b_nm, val), sec), sym_type).push(sclass).push(0), st_out)
+}
+
+/// Appends [cnt] external function symbols from [sb] starting at [base] in [so].
+local emit_ext_syms(s: [int], t: [int], sb: [int], so: [int], base: int, cnt: int) -> ([int], [int]) {
+    r = loop k {
+        initial .s = s;
+        initial .t = t;
+        while k < cnt;
+        (ns, nt) = emit_coff_sym(s, t, slice_cstr(sb, gi(so, base + k, 0)), 0, 0, 0x20, 2);
+        s' = ns;
+        t' = nt;
+    };
+    (r.s, r.t)
+}
+
+/// Builds the complete COFF64 symbol table bytes, COFF string table bytes, and total symbol count.
+local build_coff_symtab(fn_offs: [int], has_bi: bool) -> { syms: [int], strtab: [int], sym_cnt: int } {
+    fn_cnt = fn_offs.len;
+    st = build_strtab(fn_cnt, false, has_bi);
+    s0 = loop i {
+        initial .s: [int] = [];
+        initial .t: [int] = [];
+        while i < 4;
+        (ns, nt) = emit_coff_sym(s, t, SEC_NAMES[i], 0, i + 1, 0, 3);
+        s' = ns;
+        t' = nt;
+    };
+    s1 = loop i {
+        initial .s = s0.s;
+        initial .t = s0.t;
+        while i < fn_cnt;
+        nm = slice_cstr(st.bytes, gi(st.fn_str_offs, i, 0));
+        (ns, nt) = emit_coff_sym(s, t, nm, gi(fn_offs, i, 0), 1, 0x20, 2);
+        s' = ns;
+        t' = nt;
+    };
+    (ro_s, ro_t) = emit_coff_sym(s1.s, s1.t, slice_cstr(st.bytes, gi(st.fix_str_offs, 0, 0)), 0, 2, 0, 2);
+    (b_s, b_t) = emit_ext_syms(ro_s, ro_t, st.bytes, st.fix_str_offs, 1, OBJ_LIMIT[#base_sym_count]);
+    (ck_s, ck_t) = emit_coff_sym(b_s, b_t, [95, 95, 99, 104, 107, 115, 116, 107], 0, 0, 0x20, 2);
+    extra_bi = if has_bi then RT_SYM_BI[#count] else 0;
+    (es, et) = emit_ext_syms(ck_s, ck_t, st.bytes, st.fix_str_offs, 1 + OBJ_LIMIT[#base_sym_count], extra_bi);
+    {
+        .syms = es;
+        .strtab = append_i(push_u32([], 4 + et.len), et);
+        .sym_cnt = 4 + fn_cnt + OBJ_LIMIT[#rel_sym_count] + 1 + extra_bi;
+    }
+}
+
+/// Emits the 20-byte COFF64 ARM64 file header followed by all four 40-byte section headers.
+local emit_coff64_headers(
+    sym_off: int,
+    sym_cnt: int,
+    sizes: [int],
+    offs: [int],
+    rel_offs: [int],
+    rel_cnts: [int],
+) -> [int] {
+    h0 = push_u32(
+        push_u32(push_u32(push_u16(push_u16([], COFF64_A64[#machine_arm64]), 4), 0), sym_off),
+        sym_cnt,
+    );
+    chars = [COFF64_A64[#scn_text], COFF64_A64[#scn_rdata], COFF64_A64[#scn_pdata], COFF64_A64[#scn_xdata]];
+    loop i {
+        initial .out = push_u16(push_u16(h0, 0), 0);
+        while i < 4;
+        nm = SEC_NAMES[i];
+        rsz = gi(sizes, i, 0);
+        rcnt = gi(rel_cnts, i, 0);
+        b0 = push_zeros(append_i(out, nm), 8 - nm.len);
+        b1 = push_u32(push_u32(push_u32(push_u32(b0, 0), 0), rsz), if rsz > 0 then gi(offs, i, 0) else 0);
+        out' = push_u32(
+            push_u16(
+                push_u16(push_u32(push_u32(b1, if rcnt > 0 then gi(rel_offs, i, 0) else 0), 0), rcnt),
+                0,
+            ),
+            gi(chars, i, 0),
+        );
+    }.out
+}
+
+/// Validates all unsigned byte values in [xs] lie in `0..=255`.
+local u8_ok(xs: [int]) -> bool = loop i {
+    initial .ok = true;
+    while i < xs.len && ok;
+    v = gi(xs, i, -1);
+    ok' = v >= 0 && v <= 255;
+}.ok;
+
+/// Serializes COFF `IMAGE_RELOCATION` entries; when [fixed_type] > 0 uses it, else maps [kinds].
+local build_coff_relocs(
+    offs: [int],
+    kinds: [int],
+    syms: [int],
+    fn_cnt: int,
+    fixed_type: int,
+) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < offs.len;
+    rt = if fixed_type > 0 then fixed_type else COFF_RTYPE[gi(kinds, i, 1)];
+    out' = push_u16(push_u32(push_u32(out, gi(offs, i, 0)), resolve_coff_sym(gi(syms, i, 0), fn_cnt)), rt);
+}.out;
+
+/// Fail-closed validation for all COFF64 ARM64 inputs, spans, relocations, and `x18` TEB reservation.
+local coff64_inputs_valid(
+    code: [int],
+    rodata: [int],
+    fn_offs: [int],
+    fn_lens: [int],
+    fn_frames: [int],
+    fn_has_fp: [bool],
+    reloc_offs: [int],
+    reloc_kinds: [int],
+    reloc_syms: [int],
+    rdata_addr64_offs: [int],
+    rdata_addr64_syms: [int],
+) -> bool {
+    n_fn = fn_offs.len;
+    shapes = n_fn >= 1
+        && fn_lens.len == n_fn
+        && fn_frames.len == n_fn
+        && fn_has_fp.len == n_fn
+        && code.len >= 4
+        && code.len mod 4 == 0
+        && reloc_kinds.len == reloc_offs.len
+        && reloc_syms.len == reloc_offs.len
+        && rdata_addr64_offs.len == rdata_addr64_syms.len;
+    if !shapes || !u8_ok(code) || !u8_ok(rodata) || !arm64_win64_x18_ok(code, false) { false } else {
+        f_ok = loop i {
+            initial .ok = true;
+            while i < n_fn && ok;
+            o = gi(fn_offs, i, -1);
+            l = gi(fn_lens, i, -1);
+            ok' = o >= 0 && l >= 4 && o mod 4 == 0 && l mod 4 == 0 && o + l <= code.len;
+        }.ok;
+        t_ok = loop i {
+            initial .ok = f_ok;
+            while i < reloc_offs.len && ok;
+            ro = gi(reloc_offs, i, -1);
+            rk = gi(reloc_kinds, i, -1);
+            need = if rk == COFF64_A64[#reloc_addr64] then 8 else 4;
+            ok' = ro >= 0
+                && ro mod 4 == 0
+                && ro + need <= code.len
+                && COFF_RTYPE.contains(rk)
+                && resolve_coff_sym(gi(reloc_syms, i, -1), n_fn) >= 0;
+        }.ok;
+        loop i {
+            initial .ok = t_ok;
+            while i < rdata_addr64_offs.len && ok;
+            ro = gi(rdata_addr64_offs, i, -1);
+            ok' = ro >= 0
+                && ro + 8 <= rodata.len
+                && resolve_coff_sym(gi(rdata_addr64_syms, i, -1), n_fn) >= 0;
+        }.ok
+    }
+}
+
+/// Emits a complete, zero-MSVC PE/COFF64 ARM64 (`IMAGE_FILE_MACHINE_ARM64 = 0xAA64`) relocatable `.obj`
+/// containing `.text`, `.rdata`, `.pdata`, `.xdata`, ARM64 relocations, COFF symbols, and string table;
+/// returns `[]` fail-closed on any validation or `x18` TEB reservation error.
+arm64_emit_coff64_win64(
+    code: [int],
+    rodata: [int],
+    fn_offs: [int],
+    fn_lens: [int],
+    fn_frames: [int],
+    fn_has_fp: [bool],
+    reloc_offs: [int],
+    reloc_kinds: [int],
+    reloc_syms: [int],
+    rdata_addr64_offs: [int],
+    rdata_addr64_syms: [int],
+) -> [int] = if !coff64_inputs_valid(
+    code,
+    rodata,
+    fn_offs,
+    fn_lens,
+    fn_frames,
+    fn_has_fp,
+    reloc_offs,
+    reloc_kinds,
+    reloc_syms,
+    rdata_addr64_offs,
+    rdata_addr64_syms,
+) { [] } else {
+    px = build_pdata_xdata(fn_lens, fn_frames, fn_has_fp);
+    if !px.ok { [] } else {
+        fn_cnt = fn_offs.len;
+        st = build_coff_symtab(fn_offs, has_bigint_reloc(reloc_syms) || has_bigint_reloc(rdata_addr64_syms));
+        text_rel = build_coff_relocs(reloc_offs, reloc_kinds, reloc_syms, fn_cnt, 0);
+        rdata_rel = build_coff_relocs(
+            rdata_addr64_offs,
+            [],
+            rdata_addr64_syms,
+            fn_cnt,
+            COFF64_A64_REL[#addr64],
+        );
+        hdr_end = COFF64_A64[#hdr_sz] + 4 * COFF64_A64[#shdr_sz];
+        t_pad = pad8(code.len);
+        r_off = hdr_end + code.len + t_pad;
+        r_pad = pad8(rodata.len);
+        p_off = r_off + rodata.len + r_pad;
+        x_off = p_off + px.pdata.len;
+        tr_off = x_off + px.xdata.len;
+        rr_off = tr_off + text_rel.len;
+        pr_off = rr_off + rdata_rel.len;
+        hdrs = emit_coff64_headers(
+            pr_off + px.pdata_relocs.len,
+            st.sym_cnt,
+            [code.len, rodata.len, px.pdata.len, px.xdata.len],
+            [hdr_end, r_off, p_off, x_off],
+            [tr_off, rr_off, pr_off, 0],
+            [reloc_offs.len, rdata_addr64_offs.len, fn_cnt * 2, 0],
+        );
+        b_sec = append_i(
+            append_i(push_zeros(append_i(push_zeros(append_i(hdrs, code), t_pad), rodata), r_pad), px.pdata),
+            px.xdata,
+        );
+        append_i(
+            append_i(append_i(append_i(append_i(b_sec, text_rel), rdata_rel), px.pdata_relocs), st.syms),
+            st.strtab,
+        )
+    }
+};

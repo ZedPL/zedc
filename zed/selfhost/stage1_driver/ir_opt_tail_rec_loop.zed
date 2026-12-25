@@ -1,0 +1,319 @@
+//! Fail-closed Low-ZIR extended self-tail-recursion-to-loop (including multi-branch, multi-hop join chains,
+//! and associative-commutative accumulator-passing recursion) + sibling tail-call eligibility marking pass
+//! for `zed/selfhost/stage1_driver/` (`PortCaps = []`).
+//!
+//! Safety invariants:
+//! - Skips `@cryptosafe` functions verbatim.
+//! - Never treats `IR_INT_RC_GUARD`, `s1_int_drop`, `IR_RC_DROP_INLINE`, stores, or calls as skippable.
+//! - Never reassociates checked integer arithmetic (`imm != 0`) or IEEE-754 floating-point ops.
+//! - Validates every transformed `IrFunc` via `ir_validate`, failing closed to the original IR.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import stage1_driver.ir_opt_rc_coalesce.{rc_count_uses};
+import stage1_driver.ir_opt_tail_rec_loop_helpers.{
+    TRL_K,
+    TailRecLoopStats,
+    trl_build_loop_ir,
+    trl_dead_post_consts,
+    trl_is_ret_tail_val,
+    trl_rewrite_sibling_tails,
+    trl_stats_zero,
+};
+import x64_abi_consts.{ABI};
+
+local K = { #max_hops -> 8, #none -> -1, #conflict -> -2 };
+
+local count_params(irf: IrFunc) -> int {
+    b0 = if irf.num_blocks > 0 then gi(irf.block_len, 0, 0) else 0;
+    loop i {
+        initial .c = 0;
+        while i < b0 && gi(irf.ops, i, -1) == IR[#param];
+        c' = c + 1;
+    }.c
+}
+
+local is_scalar_ty(ty: int) -> bool = ty == TY[#i64] || ty == TY[#f64];
+
+local args_match_params(irf: IrFunc, ci: int, np: int) -> bool {
+    (cs, cl, n) = (gi(irf.a1, ci, 0), gi(irf.a2, ci, 0), irf.ops.len);
+    cl == np
+        && loop p {
+            initial .ok = true;
+            while p < np && ok;
+            av = gi(irf.call_args, cs + p, -1);
+            if av < 0 || av >= n || gi(irf.types, av, -1) != gi(irf.types, p, -2) {
+                ok' = false;
+            };
+        }.ok
+}
+
+local count_arg_regs(irf: IrFunc, ci: int) -> (int, int) {
+    (cs, cl) = (gi(irf.a1, ci, 0), gi(irf.a2, ci, 0));
+    r = loop k {
+        initial .g = 0;
+        initial .x = 0;
+        while k < cl;
+        is_f = gi(irf.types, gi(irf.call_args, cs + k, -1), TY[#i64]) == TY[#f64];
+        (g', x') = (g + (if is_f then 0 else 1), x + (if is_f then 1 else 0));
+    };
+    (r.g, r.x)
+}
+
+local infer_uniform_ret_ty(irf: IrFunc) -> int {
+    loop b {
+        initial .rt = K[#none];
+        while b < irf.num_blocks && rt != K[#conflict];
+        ti = gi(irf.block_start, b, 0) + gi(irf.block_len, b, 0) - 1;
+        op = gi(irf.ops, ti, -1);
+        if op == IR[#ret_word] {
+            rt' = K[#conflict];
+        } else if op == IR[#ret] {
+            (t, vt) = (gi(irf.types, ti, -1), gi(irf.types, gi(irf.a0, ti, -1), -1));
+            rt' = if !is_scalar_ty(t) || t != vt { K[#conflict] } else if rt == K[#none] || rt == t {
+                t
+            } else { K[#conflict] };
+        } else if op == IR[#tail_call] || op == IR[#tail_call_indirect] {
+            tt = gi(irf.types, ti, -1);
+            rt' = if !is_scalar_ty(tt) { K[#conflict] } else if rt == K[#none] || rt == tt { tt } else {
+                K[#conflict]
+            };
+        };
+    }.rt
+}
+
+local mark_skip_range(ks: [int], lo: int, hi: int) -> [int] = loop {
+    initial i = lo;
+    initial .m = ks;
+    while i <= hi;
+    (m', i') = (si(m, i, TRL_K[#skip]), i + 1);
+}.m;
+
+/// Checks if instruction `ci + 1` combines self-call `ci` via an unchecked associative-commutative `i64` op
+/// (or `sub(ci, other)`), returning `(ok, canon_acc_op, other_val, is_sub)`.
+local match_acc_comb(irf: IrFunc, ci: int, ti: int, uses: [int]) -> (bool, int, int, int) {
+    ai = ci + 1;
+    if ai >= ti
+        || gi(irf.types, ci, -1) != TY[#i64]
+        || gi(irf.types, ai, -1) != TY[#i64]
+        || gi(irf.imm, ai, -1) != 0
+        || gi(irf.secret, ai, 0) != 0
+        || gi(uses, ci, 0) != 1
+        || gi(uses, ai, 0) != 1
+        || !trl_dead_post_consts(irf, uses, ai, ti) { (false, -1, -1, 0) } else {
+        (op_a, u0, u1) = (gi(irf.ops, ai, -1), gi(irf.a0, ai, -1), gi(irf.a1, ai, -1));
+        is_ac = op_a == IR[#add]
+            || op_a == IR[#mul]
+            || op_a == IR[#xor]
+            || op_a == IR[#or]
+            || op_a == IR[#and];
+        (hit, cop, oth, is_sub) = if is_ac && u0 == ci && u1 >= 0 && u1 < ci {
+            (true, op_a, u1, 0)
+        } else if is_ac && u1 == ci && u0 >= 0 && u0 < ci { (true, op_a, u0, 0) } else if op_a == IR[#sub]
+            && u0 == ci
+            && u1 >= 0
+            && u1 < ci { (true, IR[#add], u1, 1) } else { (false, -1, -1, 0) };
+        if !hit || gi(irf.types, oth, -1) != TY[#i64] || gi(irf.secret, oth, 0) != 0 {
+            (false, -1, -1, 0)
+        } else {
+            (r_ok, r_ty) = trl_is_ret_tail_val(irf, ai, ti, K[#max_hops]);
+            if r_ok && r_ty == TY[#i64] then (true, cop, oth, is_sub) else (false, -1, -1, 0)
+        }
+    }
+}
+
+local acc_mode_rets_ok(irf: IrFunc, kinds: [int]) -> bool = loop b {
+    initial .ok = true;
+    while b < irf.num_blocks && ok;
+    ti = gi(irf.block_start, b, 0) + gi(irf.block_len, b, 0) - 1;
+    kd = gi(kinds, ti, 0);
+    if kd == TRL_K[#none] {
+        op = gi(irf.ops, ti, -1);
+        if op == IR[#ret_word] || op == IR[#tail_call] || op == IR[#tail_call_indirect] {
+            ok' = false;
+        } else if op == IR[#ret] {
+            rv = gi(irf.a0, ti, -1);
+            if gi(irf.types, ti, -1) != TY[#i64]
+                || rv < 0
+                || gi(irf.types, rv, -1) != TY[#i64]
+                || gi(irf.secret, rv, 0) != 0 {
+                ok' = false;
+            };
+        };
+    };
+}.ok;
+
+local struct SelfScan {
+    kinds: [int],
+    acc_op: int,
+    acc_other: [int],
+    acc_sub: [int],
+    self_cnt: int,
+    acc_cnt: int,
+    ok: bool,
+}
+
+local scan_block_self_rec(
+    irf: IrFunc,
+    self_sym: int,
+    np: int,
+    uses: [int],
+    b: int,
+    st: SelfScan,
+) -> SelfScan {
+    (bs, bl) = (gi(irf.block_start, b, 0), gi(irf.block_len, b, 0));
+    ti = bs + bl - 1;
+    top = gi(irf.ops, ti, -1);
+    if top == IR[#tail_call]
+        && gi(irf.a0, ti, -1) == self_sym
+        && gi(irf.imm, ti, 0) == 0
+        && args_match_params(irf, ti, np) {
+        st with { kinds = si(st.kinds, ti, TRL_K[#self_tail]), self_cnt = st.self_cnt + 1 }
+    } else {
+        loop k {
+            initial .cur = st;
+            initial .done = false;
+            while k < bl - 1 && !done;
+            ci = bs + k;
+            if gi(irf.ops, ci, -1) == IR[#call]
+                && gi(irf.a0, ci, -1) == self_sym
+                && gi(irf.imm, ci, 0) == 0
+                && args_match_params(irf, ci, np) {
+                (dir_ret, _) = trl_is_ret_tail_val(irf, ci, ti, K[#max_hops]);
+                if gi(uses, ci, 0) == 1 && trl_dead_post_consts(irf, uses, ci, ti) && dir_ret {
+                    k1 = mark_skip_range(si(cur.kinds, ci, TRL_K[#self_cret]), ci + 1, ti);
+                    (cur', done') = (cur with { kinds = k1, self_cnt = cur.self_cnt + 1 }, true);
+                } else {
+                    (a_ok, cop, oth, is_sub) = match_acc_comb(irf, ci, ti, uses);
+                    if a_ok {
+                        if cur.acc_op >= 0 && cur.acc_op != cop {
+                            (cur', done') = (cur with { ok = false }, true);
+                        } else {
+                            k1 = mark_skip_range(si(cur.kinds, ci, TRL_K[#self_acc]), ci + 1, ti);
+                            cur' = cur with {
+                                kinds = k1,
+                                acc_op = cop,
+                                acc_other = si(cur.acc_other, ci, oth),
+                                acc_sub = si(cur.acc_sub, ci, is_sub),
+                                self_cnt = cur.self_cnt + 1,
+                                acc_cnt = cur.acc_cnt + 1,
+                            };
+                            done' = true;
+                        };
+                    };
+                };
+            };
+        }.cur
+    }
+}
+
+local try_self_rec_to_loop(irf: IrFunc, self_sym: int) -> (IrFunc, int, int) {
+    (np, b0) = (count_params(irf), gi(irf.block_len, 0, 0));
+    if self_sym < 0 || np <= 0 || np >= b0 { (irf, 0, 0) } else {
+        uses = rc_count_uses(irf);
+        n = irf.ops.len;
+        init = SelfScan(
+            kinds: fill_ints(n, TRL_K[#none]),
+            acc_op: -1,
+            acc_other: fill_ints(n, -1),
+            acc_sub: fill_ints(n, 0),
+            self_cnt: 0,
+            acc_cnt: 0,
+            ok: true,
+        );
+        sc = loop b {
+            initial .st = init;
+            while b < irf.num_blocks && st.ok;
+            st' = scan_block_self_rec(irf, self_sym, np, uses, b, st);
+        }.st;
+        acc_ok = sc.acc_cnt == 0 || acc_mode_rets_ok(irf, sc.kinds);
+        if !sc.ok || sc.self_cnt == 0 || !acc_ok { (irf, 0, 0) } else {
+            cand = trl_build_loop_ir(irf, np, sc.kinds, sc.acc_op, sc.acc_other, sc.acc_sub);
+            if ir_validate(cand) is [int] then (cand, sc.self_cnt, sc.acc_cnt) else (irf, 0, 0)
+        }
+    }
+}
+
+local try_mark_sibling_tails(irf: IrFunc, self_sym: int) -> (IrFunc, int) {
+    fn_rt = infer_uniform_ret_ty(irf);
+    if !is_scalar_ty(fn_rt) { (irf, 0) } else {
+        uses = rc_count_uses(irf);
+        sc = loop b {
+            initial .bsib = fill_ints(irf.num_blocks, -1);
+            initial .cnt = 0;
+            while b < irf.num_blocks;
+            (bs, bl) = (gi(irf.block_start, b, 0), gi(irf.block_len, b, 0));
+            ti = bs + bl - 1;
+            sub = loop k {
+                initial .hit = -1;
+                while k < bl - 1 && hit < 0;
+                ci = bs + k;
+                op = gi(irf.ops, ci, -1);
+                is_dir = op == IR[#call] && gi(irf.a0, ci, -1) != self_sym;
+                is_ind = op == IR[#call_indirect] && gi(irf.types, gi(irf.a0, ci, -1), TY[#f64]) != TY[#f64];
+                if (is_dir || is_ind)
+                    && gi(irf.imm, ci, 0) == 0
+                    && gi(uses, ci, 0) == 1
+                    && gi(irf.types, ci, -1) == fn_rt
+                    && trl_dead_post_consts(irf, uses, ci, ti) {
+                    (r_ok, r_ty) = trl_is_ret_tail_val(irf, ci, ti, K[#max_hops]);
+                    (gprs, xmms) = count_arg_regs(irf, ci);
+                    if r_ok
+                        && r_ty == fn_rt
+                        && gprs <= ABI[#sysv_gpr_arg_max]
+                        && xmms <= ABI[#sysv_xmm_arg_max] {
+                        hit' = ci;
+                    };
+                };
+            }.hit;
+            if sub >= 0 {
+                (bsib', cnt') = (si(bsib, b, sub), cnt + 1);
+            };
+        };
+        if sc.cnt == 0 { (irf, 0) } else {
+            out = trl_rewrite_sibling_tails(irf, sc.bsib);
+            if out.ops.len != irf.ops.len || out.ops != irf.ops then (out, sc.cnt) else (irf, 0)
+        }
+    }
+}
+
+/// Runs extended self-tail-recursion-to-loop conversion (direct, multi-branch, multi-hop join, and
+/// associative-commutative accumulator-passing) and sibling tail-call eligibility marking on one `IrFunc`.
+optimize_tail_rec_loop_fn(irf: IrFunc, self_sym_idx: int) -> (IrFunc, TailRecLoopStats) {
+    if irf.cryptosafe { (irf, trl_stats_zero() with { fns_skipped_cryptosafe = 1 }) } else if irf.ops.len == 0
+        || irf.num_blocks <= 0
+        || !(ir_validate(irf) is [int]) { (irf, trl_stats_zero()) } else {
+        (f1, sc, ac) = try_self_rec_to_loop(irf, self_sym_idx);
+        (f2, sib) = try_mark_sibling_tails(f1, self_sym_idx);
+        st = TailRecLoopStats(
+            fns_converted: if sc > 0 then 1 else 0,
+            self_calls_looped: sc,
+            acc_calls_looped: ac,
+            sibling_calls_marked: sib,
+            fns_skipped_cryptosafe: 0,
+        );
+        (f2, st)
+    }
+}
+
+/// Runs [optimize_tail_rec_loop_fn] across every `IrFunc` in [irs] (`self_sym_idx = i`), aggregating stats.
+optimize_tail_rec_loop_workspace(irs: [IrFunc]) -> ([IrFunc], TailRecLoopStats) {
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = trl_stats_zero();
+        while i < irs.len;
+        (opt_fn, st) = optimize_tail_rec_loop_fn(irs[i], i);
+        out' = out.push(opt_fn);
+        tot' = TailRecLoopStats(
+            fns_converted: tot.fns_converted + st.fns_converted,
+            self_calls_looped: tot.self_calls_looped + st.self_calls_looped,
+            acc_calls_looped: tot.acc_calls_looped + st.acc_calls_looped,
+            sibling_calls_marked: tot.sibling_calls_marked + st.sibling_calls_marked,
+            fns_skipped_cryptosafe: tot.fns_skipped_cryptosafe + st.fns_skipped_cryptosafe,
+        );
+    };
+    (res.out, res.tot)
+}

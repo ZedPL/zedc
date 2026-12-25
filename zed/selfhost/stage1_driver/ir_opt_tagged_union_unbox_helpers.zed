@@ -1,0 +1,496 @@
+//! Analysis and IR rewrite helpers for `stage1_driver.ir_opt_tagged_union_unbox` (`PortCaps = []`). Matches
+//! 2-word tagged-union/pair boxes, RC/BigInt slot kinds, and `IR_RET_WORD`/`IR_CALL_WORD` rewrites.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import lower_bigint.{IR_INT_RC_GUARD, IR_RC_DROP_INLINE};
+import stage1_driver.ir_opt_escape_sroa_helpers.{sroa_match_alloc};
+import stage1_driver.ir_opt_field_steal_helpers.{fs_emit_raw};
+import stage1_driver.ir_opt_rc_coalesce.{rc_clear_ops, rc_ext_name, rc_inst_uses_vreg, rc_push_inst};
+import stage1_driver.ir_opt_sroa_fip_v2_ext.{sroa_idx_of};
+import stage1_driver.ir_opt_sroa_rc.{sroa_is_non_bi};
+
+struct TuCtx { f: IrFunc, en: [Utf8String], fc: int, vb: [int], us: [int] }
+
+struct Box2Info { ok: bool, w0: int, w1: int, k0: int, k1: int, st0: int, st1: int }
+
+struct Callee2Plan {
+    ok: bool,
+    k0: int,
+    k1: int,
+    rets: [int],
+    allocs: [int],
+    w0s: [int],
+    w1s: [int],
+    st0s: [int],
+    st1s: [int],
+}
+
+struct UnboxRewritePlan {
+    dead: [int],
+    call_mode: [int],
+    phi_mode: [int],
+    ld_base: [int],
+    ld_slot: [int],
+    dr_base: [int],
+    dr_k0: [int],
+    dr_k1: [int],
+    bx_w0: [int],
+    bx_w1: [int],
+}
+
+tu_empty_box2() -> Box2Info = Box2Info(ok: false, w0: -1, w1: -1, k0: -1, k1: -1, st0: -1, st1: -1);
+
+tu_empty_callee2() -> Callee2Plan {
+    e: [int] = [];
+    Callee2Plan(ok: false, k0: -1, k1: -1, rets: e, allocs: e, w0s: e, w1s: e, st0s: e, st1s: e)
+}
+
+tu_empty_plan(n: int) -> UnboxRewritePlan {
+    z = fill_ints(n, 0);
+    m = fill_ints(n, -1);
+    UnboxRewritePlan(
+        dead: z,
+        call_mode: z,
+        phi_mode: z,
+        ld_base: m,
+        ld_slot: z,
+        dr_base: m,
+        dr_k0: z,
+        dr_k1: z,
+        bx_w0: m,
+        bx_w1: m,
+    )
+}
+
+tu_mark_dead_box(pl: UnboxRewritePlan, os: int, bx: Box2Info) -> UnboxRewritePlan {
+    d1 = si(pl.dead, os, 1);
+    d2 = if bx.st0 >= 0 then si(d1, bx.st0, 1) else d1;
+    d3 = if bx.st1 >= 0 then si(d2, bx.st1, 1) else d2;
+    pl with { dead = d3, bx_w0 = si(pl.bx_w0, os, bx.w0), bx_w1 = si(pl.bx_w1, os, bx.w1) }
+}
+
+tu_is_const_zero(f: IrFunc, v: int) -> bool = v >= 0
+    && v < f.ops.len
+    && gi(f.ops, v, -1) == IR[#const_i64]
+    && gi(f.imm, v, 1) == 0;
+
+tu_slot_kind(f: IrFunc, pm: int, im: int, is_ba: bool, sl: int, w: int) -> int {
+    if bitAnd(shr(pm, sl), 1) != 0 { 1 } else if bitAnd(shr(im, sl), 1) != 0
+        || is_ba && !sroa_is_non_bi(f, w) { 2 } else { 0 }
+}
+
+tu_merge_kind(f: IrFunc, ka: int, va: int, kb: int, vb: int) -> int {
+    if ka < 0 || kb < 0 { -1 } else if ka == kb { ka } else if ka == 1 && kb == 0 && tu_is_const_zero(f, vb)
+        || kb == 1 && ka == 0 && tu_is_const_zero(f, va) { 1 } else if ka == 2 && kb == 0
+        || kb == 2 && ka == 0 { 2 } else { -1 }
+}
+
+tu_match_box_load(c: TuCtx, j: int, base: int) -> int {
+    f = c.f;
+    (op, u0, u1, u2) = (gi(f.ops, j, -1), gi(f.a0, j, -1), gi(f.a1, j, -1), gi(f.a2, j, -1));
+    if op == IR[#load_i64] && u0 == base && gi(f.types, j, -1) == TY[#i64] {
+        d = gi(f.imm, j, -1);
+        if d == 0 then 0 else if d == 8 then 1 else -1
+    } else if op == IR[#call]
+        && u2 == 2
+        && gi(f.call_args, u1, -1) == base
+        && rc_ext_name(c.en, c.fc, u0) == "s1_box_get"
+        && gi(f.types, j, -1) == TY[#i64] {
+        iv = gi(f.call_args, u1 + 1, -1);
+        k = if iv >= 0 && iv < f.ops.len && gi(f.ops, iv, -1) == IR[#const_i64] then gi(
+            f.imm,
+            iv,
+            -1,
+        ) else -1;
+        if k == 0 || k == 1 then k else -1
+    } else { -1 }
+}
+
+tu_is_rc_drop_of(c: TuCtx, j: int, base: int) -> bool = gi(c.f.ops, j, -1) == IR[#call]
+    && gi(c.f.a2, j, -1) == 1
+    && gi(c.f.call_args, gi(c.f.a1, j, 0), -1) == base
+    && gi(c.us, j, 1) == 0
+    && rc_ext_name(c.en, c.fc, gi(c.f.a0, j, -1)) == "s1_rc_drop";
+
+tu_check_uses(c: TuCtx, v: int, grp: [int]) -> (bool, [int], [int], [int]) {
+    f = c.f;
+    sc = loop j {
+        initial .ok = true;
+        initial .lds: [int] = [];
+        initial .lsl: [int] = [];
+        initial .drs: [int] = [];
+        while j < f.ops.len && ok;
+        if rc_inst_uses_vreg(f, j, v) {
+            sl = tu_match_box_load(c, j, v);
+            if sl >= 0 {
+                (lds', lsl') = (lds.push(j), lsl.push(sl));
+            } else if tu_is_rc_drop_of(c, j, v) {
+                drs' = drs.push(j);
+            } else if grp.len > 0 && gi(f.ops, j, -1) == IR[#jmp] {
+                (ps, pl) = (gi(f.a1, j, 0), gi(f.a2, j, 0));
+                ok' = loop q {
+                    initial .jok = true;
+                    while q < pl && jok;
+                    if gi(f.phi_srcs, ps + q, -1) == v {
+                        jok' = sroa_idx_of(grp, gi(f.phi_dsts, ps + q, -1)) >= 0;
+                    };
+                }.jok;
+            } else {
+                ok' = false;
+            };
+        };
+    };
+    (sc.ok, sc.lds, sc.lsl, sc.drs)
+}
+
+local match_dyn_pair_zero(c: TuCtx, av: int) -> (bool, int, int) {
+    f = c.f;
+    (cs, cl) = (gi(f.a1, av, 0), gi(f.a2, av, 0));
+    if gi(f.ops, av, -1) == IR[#call]
+        && cl == 3
+        && cs >= 0
+        && cs + 3 <= f.call_args.len
+        && rc_ext_name(c.en, c.fc, gi(f.a0, av, -1)) == "s1_box_pair_rc" {
+        (w0, w1, ev) = (gi(f.call_args, cs, -1), gi(f.call_args, cs + 1, -1), gi(f.call_args, cs + 2, -1));
+        enc = if ev >= 0 && ev < f.ops.len && gi(f.ops, ev, -1) == IR[#const_i64] then gi(
+            f.imm,
+            ev,
+            -1,
+        ) else -1;
+        mode = bitAnd(enc, 15);
+        ok = (mode == 4 || mode == 5 || mode == 6)
+            && w0 >= 0
+            && w0 < f.ops.len
+            && w0 != av
+            && gi(f.types, w0, -1) == TY[#i64]
+            && tu_is_const_zero(f, w1);
+        if ok then (true, w0, w1) else (false, -1, -1)
+    } else { (false, -1, -1) }
+}
+
+local scan_box2_stores(c: TuCtx, av: int, extra_use: int) -> (bool, int, int, int, int) {
+    (f, ab) = (c.f, gi(c.vb, av, -1));
+    sc = loop j {
+        initial .ok = ab >= 0;
+        initial .w0 = -1;
+        initial .w1 = -1;
+        initial .s0 = -1;
+        initial .s1 = -1;
+        while j < f.ops.len && ok;
+        if j != extra_use && rc_inst_uses_vreg(f, j, av) {
+            (op, u0, u1, d) = (gi(f.ops, j, -1), gi(f.a0, j, -1), gi(f.a1, j, -1), gi(f.imm, j, -1));
+            tok = op == IR[#store_i64]
+                && u0 == av
+                && u1 != av
+                && u1 >= 0
+                && u1 < f.ops.len
+                && gi(f.types, u1, -1) == TY[#i64]
+                && gi(c.vb, j, -1) == ab
+                && j > av;
+            if tok && d == 0 && s0 < 0 {
+                (w0', s0') = (u1, j);
+            } else if tok && d == 8 && s1 < 0 {
+                (w1', s1') = (u1, j);
+            } else {
+                ok' = false;
+            };
+        };
+    };
+    (sc.ok && sc.s0 >= 0 && sc.s1 >= 0, sc.w0, sc.w1, sc.s0, sc.s1)
+}
+
+tu_match_local_box2(c: TuCtx, av: int, extra_use: int) -> Box2Info {
+    f = c.f;
+    if av < 0 || av >= f.ops.len { tu_empty_box2() } else {
+        (nw, pm, im, is_ba, sv, st, si0) = sroa_match_alloc(f, c.en, c.fc, av);
+        if nw == 2 && gi(si0, 0, -1) == av {
+            (w0, w1) = (gi(sv, 0, -1), gi(sv, 1, -1));
+            if gi(c.us, av, 0) == 1 && gi(st, 0, -1) == TY[#i64] && gi(st, 1, -1) == TY[#i64] {
+                Box2Info(
+                    ok: true,
+                    w0:,
+                    w1:,
+                    k0: tu_slot_kind(f, pm, im, is_ba, 0, w0),
+                    k1: tu_slot_kind(f, pm, im, is_ba, 1, w1),
+                    st0: -1,
+                    st1: -1,
+                )
+            } else { tu_empty_box2() }
+        } else if nw == 2 && gi(c.us, av, 0) == 3 {
+            (ok_s, w0, w1, st0, st1) = scan_box2_stores(c, av, extra_use);
+            if ok_s {
+                Box2Info(
+                    ok: true,
+                    w0:,
+                    w1:,
+                    k0: tu_slot_kind(f, pm, im, is_ba, 0, w0),
+                    k1: tu_slot_kind(f, pm, im, is_ba, 1, w1),
+                    st0:,
+                    st1:,
+                )
+            } else { tu_empty_box2() }
+        } else {
+            (ok_d, w0, w1) = match_dyn_pair_zero(c, av);
+            if ok_d && gi(c.us, av, 0) == 1 {
+                Box2Info(ok: true, w0:, w1:, k0: tu_slot_kind(f, 0, 0, true, 0, w0), k1: 0, st0: -1, st1: -1)
+            } else { tu_empty_box2() }
+        }
+    }
+}
+
+tu_analyze_callee(c: TuCtx) -> Callee2Plan {
+    f = c.f;
+    sc = loop i {
+        initial .ok = !f.cryptosafe && f.ops.len > 0 && f.num_blocks > 0;
+        initial .k0 = -2;
+        initial .k1 = -2;
+        initial .v0 = -1;
+        initial .v1 = -1;
+        initial .rets: [int] = [];
+        initial .allocs: [int] = [];
+        initial .w0s: [int] = [];
+        initial .w1s: [int] = [];
+        initial .st0s: [int] = [];
+        initial .st1s: [int] = [];
+        while i < f.ops.len && ok;
+        op = gi(f.ops, i, -1);
+        if op == IR[#ret_word] || op == IR[#tail_call] || op == IR[#tail_call_indirect] {
+            ok' = false;
+        } else if op == IR[#ret] {
+            rv = gi(f.a0, i, -1);
+            bx = tu_match_local_box2(c, rv, i);
+            nk0 = if !bx.ok then -1 else if k0 == -2 then bx.k0 else tu_merge_kind(f, k0, v0, bx.k0, bx.w0);
+            nk1 = if !bx.ok then -1 else if k1 == -2 then bx.k1 else tu_merge_kind(f, k1, v1, bx.k1, bx.w1);
+            if nk0 < 0 || nk1 < 0 {
+                ok' = false;
+            } else {
+                (k0', k1', v0', v1') = (nk0, nk1, bx.w0, bx.w1);
+                (rets', allocs', w0s') = (rets.push(i), allocs.push(rv), w0s.push(bx.w0));
+                (w1s', st0s', st1s') = (w1s.push(bx.w1), st0s.push(bx.st0), st1s.push(bx.st1));
+            };
+        };
+    };
+    if sc.ok && sc.rets.len > 0 {
+        Callee2Plan(
+            ok: true,
+            k0: sc.k0,
+            k1: sc.k1,
+            rets: sc.rets,
+            allocs: sc.allocs,
+            w0s: sc.w0s,
+            w1s: sc.w1s,
+            st0s: sc.st0s,
+            st1s: sc.st1s,
+        )
+    } else { tu_empty_callee2() }
+}
+
+tu_rewrite_callee(f: IrFunc, cp: Callee2Plan) -> (IrFunc, bool) {
+    n = f.ops.len;
+    mk = loop k {
+        initial .dd = fill_ints(n, 0);
+        initial .rw = fill_ints(n, -1);
+        while k < cp.rets.len;
+        (ri, ai, s0, s1) = (gi(cp.rets, k, 0), gi(cp.allocs, k, 0), gi(cp.st0s, k, -1), gi(cp.st1s, k, -1));
+        d1 = si(dd, ai, 1);
+        d2 = if s0 >= 0 then si(d1, s0, 1) else d1;
+        (dd', rw') = (if s1 >= 0 then si(d2, s1, 1) else d2, si(rw, ri, k));
+    };
+    lm = loop i {
+        initial .m = fill_ints(n, -1);
+        initial .c = 0;
+        while i < n;
+        if gi(mk.dd, i, 0) == 0 {
+            (m', c') = (si(m, i, c), c + 1);
+        };
+    }.m;
+    cand = loop b {
+        initial .acc = rc_clear_ops(f) with { num_blocks = 0, block_start = [], block_len = [] };
+        while b < f.num_blocks;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        a2 = loop k {
+            initial .a = acc;
+            while k < bl;
+            idx = bs + k;
+            rk = gi(mk.rw, idx, -1);
+            if rk >= 0 {
+                (a', _) = fs_emit_raw(
+                    a,
+                    IR[#ret_word],
+                    gi(lm, gi(cp.w0s, rk, 0), 0),
+                    gi(lm, gi(cp.w1s, rk, 0), 0),
+                    0,
+                    0,
+                );
+            } else if gi(mk.dd, idx, 0) == 0 {
+                a' = rc_push_inst(f, lm, a, idx);
+            };
+        }.a;
+        acc' = a2 with {
+            num_blocks = a2.num_blocks + 1,
+            block_start = a2.block_start.push(ns),
+            block_len = a2.block_len.push(a2.ops.len - ns),
+        };
+    }.acc;
+    if ir_validate(cand) is [int] then (cand, true) else (f, false)
+}
+
+local emit_slot_drop(a: IrFunc, v: int, kd: int, s_rd: int, s_id: int) -> IrFunc {
+    if kd == 1 || kd == 2 {
+        (sym, hint) = if kd == 1 then (s_rd, IR_RC_DROP_INLINE) else (s_id, IR_INT_RC_GUARD);
+        (a1, _) = fs_emit_raw(
+            a with { call_args = a.call_args.push(v) },
+            IR[#call],
+            sym,
+            a.call_args.len,
+            1,
+            hint,
+        );
+        a1
+    } else { a }
+}
+
+local build_vreg_maps(f: IrFunc, pl: UnboxRewritePlan) -> ([int], [int]) {
+    n = f.ops.len;
+    p = loop i {
+        initial .vlo = fill_ints(n, -1);
+        initial .vhi = fill_ints(n, -1);
+        initial .cur = 0;
+        while i < n;
+        if gi(pl.call_mode, i, 0) != 0 || gi(pl.phi_mode, i, 0) != 0 {
+            (vlo', vhi', cur') = (si(vlo, i, cur), si(vhi, i, cur + 1), cur + 2);
+        } else if gi(pl.dr_base, i, -1) >= 0 {
+            cur' = cur
+                + (if gi(pl.dr_k0, i, 0) != 0 then 1 else 0)
+                + (if gi(pl.dr_k1, i, 0) != 0 then 1 else 0);
+        } else if gi(pl.dead, i, 0) == 0 {
+            (vlo', cur') = (si(vlo, i, cur), cur + 1);
+        };
+    };
+    vlo2 = loop i {
+        initial .m = p.vlo;
+        while i < n;
+        lb = gi(pl.ld_base, i, -1);
+        if lb >= 0 {
+            m' = si(m, i, if gi(pl.ld_slot, i, 0) == 0 then gi(p.vlo, lb, -1) else gi(p.vhi, lb, -1));
+        };
+    }.m;
+    (vlo2, p.vhi)
+}
+
+local emit_rewired_jmp(
+    f: IrFunc,
+    pl: UnboxRewritePlan,
+    vlo: [int],
+    vhi: [int],
+    a0: IrFunc,
+    idx: int,
+) -> IrFunc {
+    (ps, pl0, nps) = (gi(f.a1, idx, 0), gi(f.a2, idx, 0), a0.phi_dsts.len);
+    rw = loop q {
+        initial .ds = a0.phi_dsts;
+        initial .ss = a0.phi_srcs;
+        while q < pl0;
+        (od, os) = (gi(f.phi_dsts, ps + q, -1), gi(f.phi_srcs, ps + q, -1));
+        if gi(pl.phi_mode, od, 0) != 0 {
+            bw0 = gi(pl.bx_w0, os, -1);
+            (sl, sh) = if bw0 >= 0 then (gi(vlo, bw0, -1), gi(vlo, gi(pl.bx_w1, os, -1), -1)) else (
+                gi(vlo, os, -1),
+                gi(vhi, os, -1),
+            );
+            (ds', ss') = (ds.push(gi(vlo, od, -1)).push(gi(vhi, od, -1)), ss.push(sl).push(sh));
+        } else {
+            (ds', ss') = (ds.push(gi(vlo, od, -1)), ss.push(gi(vlo, os, -1)));
+        };
+    };
+    nl = rw.ds.len - nps;
+    (a1, _) = fs_emit_raw(
+        a0 with { phi_dsts = rw.ds, phi_srcs = rw.ss },
+        IR[#jmp],
+        gi(f.a0, idx, 0),
+        if nl > 0 then nps else 0,
+        nl,
+        gi(f.imm, idx, 0),
+    );
+    a1 with { secret = si(a1.secret, a1.ops.len - 1, gi(f.secret, idx, 0)) }
+}
+
+local emit_call_word_pair(f: IrFunc, vlo: [int], a0: IrFunc, idx: int) -> IrFunc {
+    (sym, cs, cl, ncs) = (gi(f.a0, idx, 0), gi(f.a1, idx, 0), gi(f.a2, idx, 0), a0.call_args.len);
+    ca = loop k {
+        initial .xs = a0.call_args;
+        while k < cl;
+        xs' = xs.push(gi(vlo, gi(f.call_args, cs + k, -1), -1));
+    }.xs;
+    (a1, lo) = fs_emit_raw(a0 with { call_args = ca }, IR[#call_word], sym, if cl > 0 then ncs else 0, cl, 0);
+    (a2, _) = fs_emit_raw(a1, IR[#word_hi], lo, 0, 0, 0);
+    a2
+}
+
+tu_apply_rewrite(f: IrFunc, pl: UnboxRewritePlan, s_rd: int, s_id: int) -> (IrFunc, bool) {
+    (vlo, vhi) = build_vreg_maps(f, pl);
+    cand = loop b {
+        initial .acc = rc_clear_ops(f) with { num_blocks = 0, block_start = [], block_len = [] };
+        while b < f.num_blocks;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        a2 = loop k {
+            initial .a = acc;
+            while k < bl;
+            idx = bs + k;
+            if gi(pl.call_mode, idx, 0) != 0 {
+                a' = emit_call_word_pair(f, vlo, a, idx);
+            } else if gi(pl.phi_mode, idx, 0) != 0 {
+                (a1, _) = fs_emit_raw(a, IR[#block_param], 0, 0, 0, 0);
+                (a', _) = fs_emit_raw(a1, IR[#block_param], 0, 0, 0, 0);
+            } else if gi(pl.dr_base, idx, -1) >= 0 {
+                db = gi(pl.dr_base, idx, -1);
+                a1 = emit_slot_drop(a, gi(vlo, db, -1), gi(pl.dr_k0, idx, 0), s_rd, s_id);
+                a' = emit_slot_drop(a1, gi(vhi, db, -1), gi(pl.dr_k1, idx, 0), s_rd, s_id);
+            } else if gi(pl.dead, idx, 0) == 0 {
+                a' = if gi(f.ops, idx, -1) == IR[#jmp] then emit_rewired_jmp(
+                    f,
+                    pl,
+                    vlo,
+                    vhi,
+                    a,
+                    idx,
+                ) else rc_push_inst(f, vlo, a, idx);
+            };
+        }.a;
+        acc' = a2 with {
+            num_blocks = a2.num_blocks + 1,
+            block_start = a2.block_start.push(ns),
+            block_len = a2.block_len.push(a2.ops.len - ns),
+        };
+    }.acc;
+    if ir_validate(cand) is [int] then (cand, true) else (f, false)
+}
+
+tu_mark_ld_dr(pl: UnboxRewritePlan, b: int, k0: int, k1: int, u: ([int], [int], [int])) -> UnboxRewritePlan {
+    (lds, lsl, drs) = u;
+    p1 = loop k {
+        initial .p = pl;
+        while k < lds.len;
+        i = gi(lds, k, 0);
+        p' = p with {
+            dead = si(p.dead, i, 1),
+            ld_base = si(p.ld_base, i, b),
+            ld_slot = si(p.ld_slot, i, gi(lsl, k, 0)),
+        };
+    }.p;
+    loop k {
+        initial .p = p1;
+        while k < drs.len;
+        i = gi(drs, k, 0);
+        p' = p with {
+            dead = si(p.dead, i, 1),
+            dr_base = si(p.dr_base, i, b),
+            dr_k0 = si(p.dr_k0, i, k0),
+            dr_k1 = si(p.dr_k1, i, k1),
+        };
+    }.p
+}

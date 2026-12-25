@@ -14,7 +14,7 @@
 #include <string.h>
 
 #define FLOW_INF 1000000000000LL
-#define INSTS_PER_SCALE 4
+#define INSTS_PER_SCALE 48
 #define LAYER_COUNT 14
 #define LAYER_WIDTH 24
 #define RAND_NODES 384
@@ -387,14 +387,11 @@ int main(int argc, char **argv) {
     }
 
     printf("graph_dinic_maxflow scale=%" PRId64 " instances=%" PRId64 " nodes=%" PRId64
-           " edges=%" PRId64 "\n",
-           scale, n_inst, tot_nodes, tot_edges);
-    printf("flow total_max_flow=%" PRId64 " total_cut_cap=%" PRId64 " bfs_phases=%" PRId64
-           " aug_paths=%" PRId64 "\n",
-           tot_flow, tot_cut, tot_phases, tot_paths);
-    printf("verify cut_check=%" PRId64 "/%" PRId64 " cut_edges=%" PRId64 " s_nodes=%" PRId64
-           " fnv64=%016" PRIx64 "\n",
-           tot_ok, n_inst, tot_cut_edges, tot_s_nodes, h);
+           " edges=%" PRId64 " total_max_flow=%" PRId64 " total_cut_cap=%" PRId64
+           " min_cut_s_nodes=%" PRId64 " cut_edges=%" PRId64 " cut_check=%" PRId64
+           "/%" PRId64 " bfs_phases=%" PRId64 " aug_paths=%" PRId64 " fnv64=%016" PRIx64 "\n",
+           scale, n_inst, tot_nodes, tot_edges, tot_flow, tot_cut, tot_s_nodes, tot_cut_edges,
+           tot_ok, n_inst, tot_phases, tot_paths, h);
 
     free(lvl);
     free(q);

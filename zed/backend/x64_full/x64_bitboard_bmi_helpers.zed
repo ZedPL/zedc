@@ -1,0 +1,495 @@
+//! Analysis and CFG pattern helpers for x86-64 Bitboard / SWAR / BMI1+POPCNT+LZCNT idiom recognition
+//! (`zed/backend/x64_full/`).
+//!
+//! Pure module (`PortCaps = []`). Computes sound non-BigInt / non-negative / `u32` value-range facts
+//! (intraprocedurally and interprocedurally), discovers pure single-backedge loops, and traces both
+//! `IR_SELECT` and 2-branch diamond `IR_BLOCK_PARAM` muxes.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2};
+
+/// Value-range lattice levels for sound BigInt/overflow-free BMI and bit-scan lowering.
+LAT = { #unk -> 0, #nb -> 1, #nonneg -> 2, #u32 -> 3 };
+
+/// Named constants for bit-scan widths, bounds, and fixed-point iteration limits.
+BMI_K = {
+    #u32_max -> 4294967295,
+    #s_u32 -> 16,
+    #s_u64 -> 32,
+    #b63 -> 63,
+    #b31 -> 31,
+    #max_rounds -> 4,
+    #max_ws_rounds -> 3,
+    #max_loop_blks -> 12,
+    #max_loops_fn -> 6,
+};
+
+/// Recognized bitboard loop idiom kinds.
+LOOP_KIND = {
+    #none -> 0,
+    #popcnt_bk -> 1,
+    #popcnt_shr -> 2,
+    #tzcnt_lin -> 3,
+    #bscan_bi -> 4,
+    #bscan_tz -> 5,
+    #bscan_msb -> 6,
+};
+
+/// Structural match record for a pure bitboard bit-count or bit-scan loop.
+struct BmiLoopMatch {
+    kind: int,
+    hdr: int,
+    exit_blk: int,
+    px: int,
+    pc: int,
+    ps: int,
+    rev_v: int,
+    init_s: int,
+    is_sar: bool,
+    dead_blks: [int],
+}
+
+/// Returns an empty `#none` [BmiLoopMatch].
+bmi_no_loop_match() -> BmiLoopMatch = BmiLoopMatch(
+    kind: LOOP_KIND[#none],
+    hdr: -1,
+    exit_blk: -1,
+    px: -1,
+    pc: -1,
+    ps: -1,
+    rev_v: -1,
+    init_s: 0,
+    is_sar: false,
+    dead_blks: [],
+);
+
+/// Returns `(true, imm)` iff SSA value [v] in [fn] is `IR_CONST_I64`.
+bmi_const_val(fn: IrFunc, v: int) -> (bool, int) = if v >= 0
+    && v < fn.ops.len
+    && gi(fn.ops, v, -1) == IR[#const_i64] { (true, gi(fn.imm, v, 0)) } else { (false, 0) };
+
+/// Returns `true` iff SSA value [v] in [fn] is `IR_CONST_I64` equal to [want].
+bmi_is_const(fn: IrFunc, v: int, want: int) -> bool {
+    (ok, cv) = bmi_const_val(fn, v);
+    ok && cv == want
+}
+
+/// Returns the external symbol name for call target [sym], or `""` if internal or out of bounds.
+bmi_ext_name(ext_names: [Utf8String], fn_cnt: int, sym: int) -> Utf8String {
+    ei = sym - fn_cnt;
+    if ei >= 0 && ei < ext_names.len then ext_names[ei] else ""
+}
+
+/// Returns `true` iff [op] is a pure scalar ALU/control op allowed inside a matched loop.
+bmi_is_pure_loop_op(op: int) -> bool = op == IR[#const_i64]
+    || op == IR[#block_param]
+    || op == IR[#add]
+    || op == IR[#sub]
+    || op == IR[#and]
+    || op == IR[#or]
+    || op == IR[#xor]
+    || op == IR[#neg]
+    || op == IR[#shl]
+    || op == IR[#sar]
+    || op == IR[#shr]
+    || op == IR[#cmp]
+    || op == IR[#select]
+    || op == IR[#popcnt]
+    || op == IR[#lzcnt]
+    || op == IR[#tzcnt]
+    || op == IR[#jmp]
+    || op == IR[#br_if];
+
+/// Returns `true` iff [v] computes `x - 1` or `x + (-1)`.
+bmi_is_dec(fn: IrFunc, v: int, x: int) -> bool {
+    (op, u0, u1) = (gi(fn.ops, v, -1), gi(fn.a0, v, -1), gi(fn.a1, v, -1));
+    v >= 0
+        && (op == IR[#sub] && u0 == x && bmi_is_const(fn, u1, 1)
+            || op == IR[#add] && (u0 == x && bmi_is_const(fn, u1, -1) || u1 == x && bmi_is_const(fn, u0, -1)))
+}
+
+/// Returns `true` iff [v] computes `-x` or `0 - x`.
+bmi_is_neg(fn: IrFunc, v: int, x: int) -> bool {
+    (op, u0, u1) = (gi(fn.ops, v, -1), gi(fn.a0, v, -1), gi(fn.a1, v, -1));
+    v >= 0 && (op == IR[#neg] && u0 == x || op == IR[#sub] && bmi_is_const(fn, u0, 0) && u1 == x)
+}
+
+/// Returns `x` iff [v] computes `x ^ -1`, else `-1`.
+bmi_is_not(fn: IrFunc, v: int) -> int {
+    (op, u0, u1) = (gi(fn.ops, v, -1), gi(fn.a0, v, -1), gi(fn.a1, v, -1));
+    if v < 0 || op != IR[#xor] { -1 } else if bmi_is_const(fn, u1, -1) { u0 } else if bmi_is_const(
+        fn,
+        u0,
+        -1,
+    ) { u1 } else { -1 }
+}
+
+/// Returns operand `x` iff [v] is `IR_CMP` comparing `x` against `0` with condition [want_cc], else `-1`.
+bmi_cmp_zero(fn: IrFunc, v: int, want_cc: int) -> int {
+    if v < 0 || gi(fn.ops, v, -1) != IR[#cmp] { -1 } else {
+        (u0, u1, cc) = (gi(fn.a0, v, -1), gi(fn.a1, v, -1), gi(fn.a2, v, -1));
+        if cc == want_cc && bmi_is_const(fn, u1, 0) { u0 } else if (want_cc == CC[#e] || want_cc == CC[#ne])
+            && cc == want_cc
+            && bmi_is_const(fn, u0, 0) { u1 } else if want_cc == CC[#g]
+            && cc == CC[#l]
+            && bmi_is_const(fn, u0, 0) { u1 } else if want_cc == CC[#le]
+            && cc == CC[#ge]
+            && bmi_is_const(fn, u0, 0) { u1 } else { -1 }
+    }
+}
+
+/// Returns `(true, is_sar)` iff [v] is `shr(x, 1)` or `sar(x, 1)`.
+bmi_is_rshift_one(fn: IrFunc, v: int, x: int) -> (bool, bool) {
+    op = gi(fn.ops, v, -1);
+    if v >= 0
+        && (op == IR[#shr] || op == IR[#sar])
+        && gi(fn.a0, v, -1) == x
+        && bmi_is_const(fn, gi(fn.a1, v, -1), 1) { (true, op == IR[#sar]) } else { (false, false) }
+}
+
+local min2(a: int, b: int) -> int = if a < b then a else b;
+
+local eval_const_lat(c: int) -> int = if c >= 0 && c <= BMI_K[#u32_max] { LAT[#u32] } else if c >= 0 {
+    LAT[#nonneg]
+} else { LAT[#nb] };
+
+local eval_shift_lat(op: int, imm: int, l0: int, l1: int, fn: IrFunc, a1: int) -> int {
+    (ck, cv) = bmi_const_val(fn, a1);
+    ok = imm == 0 || l0 >= LAT[#nb] && l1 >= LAT[#nb] && ck && cv >= 0 && cv <= BMI_K[#b63];
+    if !ok { LAT[#unk] } else if op == IR[#shr] {
+        if ck && cv >= BMI_K[#s_u64] { LAT[#u32] } else if ck && cv >= 1 {
+            if l0 >= LAT[#u32] then LAT[#u32] else LAT[#nonneg]
+        } else { if l0 >= LAT[#nb] then l0 else LAT[#nb] }
+    } else if op == IR[#sar] { if l0 >= LAT[#nb] then l0 else LAT[#nb] } else {
+        if imm == 0 then LAT[#nb] else LAT[#unk]
+    }
+}
+
+local eval_inst_lat(
+    fn: IrFunc,
+    nb: [int],
+    param_nb: [int],
+    ret_nb: [int],
+    fn_cnt: int,
+    ext_names: [Utf8String],
+    i: int,
+) -> int {
+    (op, imm, u0, u1) = (gi(fn.ops, i, -1), gi(fn.imm, i, 0), gi(fn.a0, i, -1), gi(fn.a1, i, -1));
+    (l0, l1) = (gi(nb, u0, 0), gi(nb, u1, 0));
+    if op == IR[#const_i64] { eval_const_lat(imm) } else if op == IR[#param] {
+        gi(param_nb, u0, LAT[#unk])
+    } else if op == IR[#popcnt] || op == IR[#lzcnt] || op == IR[#tzcnt] || op == IR[#cmp] {
+        LAT[#u32]
+    } else if op == IR[#and] {
+        if l0 >= LAT[#u32] || l1 >= LAT[#u32] { LAT[#u32] } else if l0 >= LAT[#nonneg] || l1 >= LAT[#nonneg] {
+            LAT[#nonneg]
+        } else if imm == 0 || l0 >= LAT[#nb] && l1 >= LAT[#nb] { LAT[#nb] } else { LAT[#unk] }
+    } else if op == IR[#or] || op == IR[#xor] {
+        if imm == 0 || l0 >= LAT[#nb] && l1 >= LAT[#nb] {
+            m = min2(l0, l1);
+            if m >= LAT[#nb] then m else LAT[#nb]
+        } else { LAT[#unk] }
+    } else if op == IR[#shr] || op == IR[#sar] || op == IR[#shl] {
+        eval_shift_lat(op, imm, l0, l1, fn, u1)
+    } else if op == IR[#select] { min2(gi(nb, u1, 0), gi(nb, gi(fn.a2, i, -1), 0)) } else if op == IR[#sub] {
+        if imm == 0 || l0 >= LAT[#nonneg] && bmi_is_const(fn, u1, 1) then LAT[#nb] else LAT[#unk]
+    } else if op == IR[#neg] { if imm == 0 || l0 >= LAT[#nonneg] then LAT[#nb] else LAT[#unk] } else if op
+        == IR[#add]
+        || op == IR[#mul]
+        || op == IR[#div]
+        || op == IR[#mod] { if imm == 0 then LAT[#nb] else LAT[#unk] } else if op == IR[#call] && imm == 0 {
+        if u0 >= 0 && u0 < fn_cnt { gi(ret_nb, u0, LAT[#unk]) } else {
+            nm = bmi_ext_name(ext_names, fn_cnt, u0);
+            if nm == "s1_math_popcnt" || nm == "s1_math_ctz" || nm == "s1_math_clz" { LAT[#u32] } else {
+                LAT[#unk]
+            }
+        }
+    } else { LAT[#unk] }
+}
+
+local eval_phi_lat(fn: IrFunc, nb: [int], bp: int) -> int {
+    st = loop k {
+        initial .has = false;
+        initial .acc = LAT[#u32];
+        while k < fn.phi_dsts.len;
+        if gi(fn.phi_dsts, k, -1) == bp {
+            sv = gi(fn.phi_srcs, k, -1);
+            if sv != bp {
+                (has', acc') = (true, min2(acc, gi(nb, sv, LAT[#unk])));
+            };
+        };
+    };
+    if st.has then st.acc else LAT[#unk]
+}
+
+/// Computes per-SSA-value lattice facts (`LAT[#unk..#u32]`) for [fn] via bounded fixed-point iteration.
+bmi_analyze_nb_fn(fn: IrFunc, param_nb: [int], ret_nb: [int], fn_cnt: int, ext_names: [Utf8String]) -> [int] {
+    n = fn.ops.len;
+    init = for i in 0..<n { if gi(fn.ops, i, -1) == IR[#block_param] then LAT[#u32] else LAT[#unk] };
+    loop r {
+        initial .cur = init;
+        while r < BMI_K[#max_rounds];
+        cur' = loop i {
+            initial .a = cur;
+            while i < n;
+            lv = if gi(fn.ops, i, -1) == IR[#block_param] then eval_phi_lat(fn, a, i) else eval_inst_lat(
+                fn,
+                a,
+                param_nb,
+                ret_nb,
+                fn_cnt,
+                ext_names,
+                i,
+            );
+            a' = si(a, i, lv);
+        }.a;
+    }.cur
+}
+
+local collect_addr_taken(irs: [IrFunc], fn_cnt: int) -> [int] = loop f {
+    initial .at = fill_ints(fn_cnt, 0);
+    while f < irs.len;
+    fn = irs[f];
+    at' = loop i {
+        initial .a = at;
+        while i < fn.ops.len;
+        op = gi(fn.ops, i, -1);
+        if op == IR[#sym_addr_abs64] || op == IR[#sym_addr_pc32] {
+            sym = gi(fn.a0, i, -1);
+            if sym >= 0 && sym < fn_cnt {
+                a' = si(a, sym, 1);
+            };
+        };
+    }.a;
+}.at;
+
+local fn_param_count(fn: IrFunc) -> int = loop k {
+    initial .c = 0;
+    while k < gi(fn.block_len, 0, 0) && gi(fn.ops, k, -1) == IR[#param];
+    c' = c + 1;
+}.c;
+
+local fn_ret_lat(fn: IrFunc, nb: [int]) -> int {
+    st = loop i {
+        initial .has = false;
+        initial .acc = LAT[#u32];
+        while i < fn.ops.len;
+        op = gi(fn.ops, i, -1);
+        if op == IR[#ret] {
+            (has', acc') = (true, min2(acc, gi(nb, gi(fn.a0, i, -1), LAT[#unk])));
+        } else if op == IR[#ret_word] || op == IR[#tail_call] || op == IR[#tail_call_indirect] {
+            (has', acc') = (true, LAT[#unk]);
+        };
+    };
+    if st.has then st.acc else LAT[#unk]
+}
+
+local update_callee_params(irs: [IrFunc], nbs: [[int]], at: [int], fn_cnt: int, p_cnts: [int]) -> [[int]] {
+    init = for f in 0..<fn_cnt {
+        pc = gi(p_cnts, f, 0);
+        if f == 0 || gi(at, f, 0) != 0 then fill_ints(pc, LAT[#unk]) else fill_ints(pc, LAT[#u32])
+    };
+    st = loop f {
+        initial .ps = init;
+        initial .sn = fill_ints(fn_cnt, 0);
+        while f < irs.len;
+        (fn, fnb) = (irs[f], nbs[f]);
+        s2 = loop i {
+            initial .p = ps;
+            initial .s = sn;
+            while i < fn.ops.len;
+            op = gi(fn.ops, i, -1);
+            if (op == IR[#call] || op == IR[#tail_call] || op == IR[#call_word]) && gi(fn.imm, i, 0) == 0 {
+                sym = gi(fn.a0, i, -1);
+                if sym > 0 && sym < fn_cnt && gi(at, sym, 0) == 0 {
+                    (ast, alen, old_p) = (gi(fn.a1, i, 0), gi(fn.a2, i, 0), p[sym]);
+                    new_p = for k in 0..<old_p.len {
+                        av = if k < alen then gi(fn.call_args, ast + k, -1) else -1;
+                        min2(gi(old_p, k, 0), gi(fnb, av, LAT[#unk]))
+                    };
+                    p' = p.set(sym, new_p) else #outOfBounds -> @sentinel p;
+                    s' = si(s, sym, 1);
+                };
+            };
+        };
+        (ps', sn') = (s2.p, s2.s);
+    };
+    for f in 0..<fn_cnt { if gi(st.sn, f, 0) != 0 then st.ps[f] else fill_ints(gi(p_cnts, f, 0), LAT[#unk]) }
+}
+
+/// Computes interprocedural non-BigInt / non-negative / `u32` lattice facts for every function in [irs].
+bmi_analyze_workspace_nb(irs: [IrFunc], fn_cnt: int, ext_names: [Utf8String]) -> [[int]] {
+    at = collect_addr_taken(irs, fn_cnt);
+    p_cnts = for f in 0..<irs.len { fn_param_count(irs[f]) };
+    p0 = for f in 0..<irs.len { fill_ints(gi(p_cnts, f, 0), LAT[#unk]) };
+    r0 = fill_ints(fn_cnt, LAT[#unk]);
+    nbs0 = for f in 0..<irs.len { bmi_analyze_nb_fn(irs[f], p0[f], r0, fn_cnt, ext_names) };
+    loop rd {
+        initial .nbs = nbs0;
+        while rd < BMI_K[#max_ws_rounds];
+        pnb = update_callee_params(irs, nbs, at, fn_cnt, p_cnts);
+        rnb1 = for f in 0..<irs.len { fn_ret_lat(irs[f], nbs[f]) };
+        nbs' = for f in 0..<irs.len { bmi_analyze_nb_fn(irs[f], pnb[f], rnb1, fn_cnt, ext_names) };
+    }.nbs
+}
+
+/// Returns the incoming SSA source for `block_param` [bp] on `IR_JMP` instruction [jmp_idx], or `-1`.
+bmi_phi_src_from(fn: IrFunc, jmp_idx: int, bp: int) -> int {
+    (pst, plen) = (gi(fn.a1, jmp_idx, 0), gi(fn.a2, jmp_idx, 0));
+    loop k {
+        initial .out = -1;
+        while k < plen && out < 0;
+        if gi(fn.phi_dsts, pst + k, -1) == bp {
+            out' = gi(fn.phi_srcs, pst + k, -1);
+        };
+    }.out
+}
+
+/// Returns the unique non-loop-predecessor `IR_JMP` instruction index jumping into block [hdr], or `-1`.
+bmi_find_entry_jmp(fn: IrFunc, in_loop: [int], hdr: int) -> int {
+    st = loop b {
+        initial .ej = -1;
+        initial .cnt = 0;
+        while b < fn.num_blocks && cnt <= 1;
+        if gi(in_loop, b, 0) == 0 {
+            bl = gi(fn.block_len, b, 0);
+            ti = gi(fn.block_start, b, 0) + bl - 1;
+            if bl > 0 && gi(fn.ops, ti, -1) == IR[#jmp] && gi(fn.a0, ti, -1) == hdr {
+                (ej', cnt') = (ti, cnt + 1);
+            };
+        };
+    };
+    if st.cnt == 1 then st.ej else -1
+}
+
+/// Collects the pure single-backedge loop body blocks reachable from [body_entry] back to [hdr].
+bmi_find_loop_blocks(fn: IrFunc, body_entry: int, hdr: int, exit_blk: int) -> ([int], int) {
+    nb = fn.num_blocks;
+    st = loop it {
+        initial .inl = si(si(fill_ints(nb, 0), hdr, 1), body_entry, 1);
+        initial .wl = [body_entry];
+        initial .wi = 0;
+        initial .latch = -1;
+        initial .ok = body_entry != hdr && body_entry != exit_blk && hdr != exit_blk;
+        while wi < wl.len && ok && it < BMI_K[#max_loop_blks] + 2;
+        b = gi(wl, wi, -1);
+        wi' = wi + 1;
+        (bs, bl) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+        pure = bl > 0
+            && loop k {
+                initial .p = true;
+                while k < bl && p;
+                p' = bmi_is_pure_loop_op(gi(fn.ops, bs + k, -1)) && gi(fn.secret, bs + k, 0) == 0;
+            }.p;
+        ti = bs + bl - 1;
+        top = gi(fn.ops, ti, -1);
+        if !pure {
+            ok' = false;
+        } else if top == IR[#jmp] {
+            tgt = gi(fn.a0, ti, -1);
+            if tgt == hdr {
+                if latch >= 0 {
+                    ok' = false;
+                } else {
+                    latch' = b;
+                };
+            } else if tgt == exit_blk || tgt < 0 || tgt >= nb {
+                ok' = false;
+            } else if gi(inl, tgt, 0) == 0 {
+                (inl', wl') = (si(inl, tgt, 1), wl.push(tgt));
+            };
+        } else if top == IR[#br_if] {
+            (t1, t2) = (gi(fn.a1, ti, -1), gi(fn.a2, ti, -1));
+            if t1 == hdr || t2 == hdr || t1 == exit_blk || t2 == exit_blk || t1 < 0 || t2 < 0 {
+                ok' = false;
+            } else {
+                (inl1, wl1) = if gi(inl, t1, 0) == 0 then (si(inl, t1, 1), wl.push(t1)) else (inl, wl);
+                (inl', wl') = if gi(inl1, t2, 0) == 0 then (si(inl1, t2, 1), wl1.push(t2)) else (inl1, wl1);
+            };
+        } else {
+            ok' = false;
+        };
+    };
+    if st.ok && st.latch >= 0 && st.wl.len <= BMI_K[#max_loop_blks] { (st.inl, st.latch) } else {
+        (fill_ints(nb, 0), -1)
+    }
+}
+
+/// Traces a conditional mux [v]: either `IR_SELECT(c, tv, fv)` or a 2-branch diamond `IR_BLOCK_PARAM`.
+bmi_trace_mux(fn: IrFunc, vblk: [int], v: int) -> (bool, int, int, int) {
+    op = gi(fn.ops, v, -1);
+    if op == IR[#select] { (true, gi(fn.a0, v, -1), gi(fn.a1, v, -1), gi(fn.a2, v, -1)) } else if op
+        == IR[#block_param] {
+        jb = gi(vblk, v, -1);
+        ps = loop b {
+            initial .js: [int] = [];
+            while b < fn.num_blocks && js.len <= 2;
+            bl = gi(fn.block_len, b, 0);
+            ti = gi(fn.block_start, b, 0) + bl - 1;
+            if bl > 0 && gi(fn.ops, ti, -1) == IR[#jmp] && gi(fn.a0, ti, -1) == jb {
+                js' = js.push(b);
+            };
+        }.js;
+        if ps.len != 2 { (false, -1, -1, -1) } else {
+            (b0, b1) = (gi(ps, 0, -1), gi(ps, 1, -1));
+            sp = loop b {
+                initial .sp_ti = -1;
+                initial .sp_sw = false;
+                while b < fn.num_blocks && sp_ti < 0;
+                bl = gi(fn.block_len, b, 0);
+                ti = gi(fn.block_start, b, 0) + bl - 1;
+                if bl > 0 && gi(fn.ops, ti, -1) == IR[#br_if] {
+                    (t1, t2) = (gi(fn.a1, ti, -1), gi(fn.a2, ti, -1));
+                    if t1 == b0 && t2 == b1 {
+                        (sp_ti', sp_sw') = (ti, false);
+                    } else if t1 == b1 && t2 == b0 {
+                        (sp_ti', sp_sw') = (ti, true);
+                    };
+                };
+            };
+            if sp.sp_ti < 0 { (false, -1, -1, -1) } else {
+                (bt, bf) = if sp.sp_sw then (b1, b0) else (b0, b1);
+                jt = gi(fn.block_start, bt, 0) + gi(fn.block_len, bt, 0) - 1;
+                jf = gi(fn.block_start, bf, 0) + gi(fn.block_len, bf, 0) - 1;
+                (tv, fv) = (bmi_phi_src_from(fn, jt, v), bmi_phi_src_from(fn, jf, v));
+                if tv >= 0 && fv >= 0 then (true, gi(fn.a0, sp.sp_ti, -1), tv, fv) else (false, -1, -1, -1)
+            }
+        }
+    } else { (false, -1, -1, -1) }
+}
+
+/// Returns `true` iff SSA value [v] is referenced by any instruction or phi edge outside [in_loop].
+bmi_val_used_outside(fn: IrFunc, vblk: [int], in_loop: [int], v: int) -> bool = loop i {
+    initial .hit = false;
+    while i < fn.ops.len && !hit;
+    if gi(in_loop, gi(vblk, i, 0), 0) == 0 {
+        op = gi(fn.ops, i, -1);
+        u = ir_uses_a0(op) && gi(fn.a0, i, -1) == v
+            || ir_uses_a1(op) && gi(fn.a1, i, -1) == v
+            || ir_uses_a2(op) && gi(fn.a2, i, -1) == v;
+        if u {
+            hit' = true;
+        } else if op == IR[#call]
+            || op == IR[#call_word]
+            || op == IR[#tail_call]
+            || op == IR[#call_indirect]
+            || op == IR[#tail_call_indirect] {
+            (st, ln) = (gi(fn.a1, i, 0), gi(fn.a2, i, 0));
+            hit' = loop k {
+                initial .h = false;
+                while k < ln && !h;
+                h' = gi(fn.call_args, st + k, -1) == v;
+            }.h;
+        } else if op == IR[#jmp] {
+            (st, ln) = (gi(fn.a1, i, 0), gi(fn.a2, i, 0));
+            hit' = loop k {
+                initial .h = false;
+                while k < ln && !h;
+                h' = gi(fn.phi_srcs, st + k, -1) == v;
+            }.h;
+        };
+    };
+}.hit;

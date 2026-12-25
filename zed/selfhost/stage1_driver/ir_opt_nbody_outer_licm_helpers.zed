@@ -1,0 +1,448 @@
+//! Pure alias-analysis, call-safety, and IR-rewriting helpers for `stage1_driver.ir_opt_nbody_outer_licm`.
+//!
+//! Pure module (`PortCaps = []`). Enforces strict Perceus RC safety: never treats `IR_INT_RC_GUARD`,
+//! `s1_int_drop`, or `s1_rc_drop` as read-only, and never hoists loads across potentially aliasing stores.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_dom_dominates};
+import lower_bigint.{IR_INT_RC_GUARD, IR_RC_DUP_INLINE};
+
+/// Named sentinel, array-header offset, and slot-width constants.
+NK = {
+    #none -> -1,
+    #slot_bytes -> 8,
+    #rc_off -> -16,
+    #flags_off -> -8,
+    #len_off -> 0,
+    #data_off -> 16,
+    #max_promos -> 12,
+    #max_hoist_rounds -> 2,
+};
+
+/// Summary counters returned by `optimize_nbody_outer_licm_fn` and `optimize_nbody_outer_licm_workspace`.
+struct NbodyLicmStats {
+    loops_analyzed: int,
+    outer_loads_hoisted: int,
+    addr_ops_hoisted: int,
+    accum_loads_promoted: int,
+    accum_stores_sunk: int,
+    cond_accums_sunk: int,
+    fns_skipped_cryptosafe: int,
+}
+
+/// Natural loop descriptor with unique preheader and unique single-predecessor exit block.
+struct NbLoopCtx { hdr: int, pre: int, ex_src: int, ex_blk: int, in_l: [int] }
+
+/// Inner-loop accumulator promotion plan (unconditional or conditional `if`-diamond).
+struct NbAccumPlan { lc: NbLoopCtx, sb: int, merge_blk: int, other_p: int, base: int, off: int, is_f64: bool }
+
+local struct VmapPlan { vm: [int], del: [int], ild: int, bp_hdr: int, bp_m: int, lds: int, ex_ins: int }
+
+/// Returns a zeroed [NbodyLicmStats] record.
+nbody_licm_stats_zero() -> NbodyLicmStats = NbodyLicmStats(
+    loops_analyzed: 0,
+    outer_loads_hoisted: 0,
+    addr_ops_hoisted: 0,
+    accum_loads_promoted: 0,
+    accum_stores_sunk: 0,
+    cond_accums_sunk: 0,
+    fns_skipped_cryptosafe: 0,
+);
+
+/// Combines two [NbodyLicmStats] records by summing all fields.
+nbody_stats_add(a: NbodyLicmStats, b: NbodyLicmStats) -> NbodyLicmStats = NbodyLicmStats(
+    loops_analyzed: a.loops_analyzed + b.loops_analyzed,
+    outer_loads_hoisted: a.outer_loads_hoisted + b.outer_loads_hoisted,
+    addr_ops_hoisted: a.addr_ops_hoisted + b.addr_ops_hoisted,
+    accum_loads_promoted: a.accum_loads_promoted + b.accum_loads_promoted,
+    accum_stores_sunk: a.accum_stores_sunk + b.accum_stores_sunk,
+    cond_accums_sunk: a.cond_accums_sunk + b.cond_accums_sunk,
+    fns_skipped_cryptosafe: a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+);
+
+/// Returns `true` iff [op] is a 64-bit integer or floating-point load.
+nb_is_load(op: int) -> bool = op == IR[#load_i64] || op == IR[#load_f64];
+
+/// Returns `true` iff [op] is a 64-bit integer or floating-point store.
+nb_is_store(op: int) -> bool = op == IR[#store_i64] || op == IR[#store_f64];
+
+/// Returns `true` iff [op] produces a read-only `.rodata` base address.
+nb_is_ro_base(op: int) -> bool = op == IR[#rodata_addr]
+    || op == IR[#rodata_f64]
+    || op == IR[#rodata_lut_load];
+
+/// Returns the external runtime symbol name for call target [sym], or `""` for local functions.
+nb_ext_name(ext_names: [Utf8String], fn_cnt: int, sym: int) -> Utf8String {
+    idx = sym - fn_cnt;
+    if idx >= 0 && idx < ext_names.len then ext_names[idx] else ""
+}
+
+/// Returns `true` iff call instruction [i] is strictly read-only (never `IR_INT_RC_GUARD` or drops).
+nb_is_ro_call(f: IrFunc, i: int, fn_cnt: int, ext_names: [Utf8String]) -> bool {
+    op = gi(f.ops, i, NK[#none]);
+    im = gi(f.imm, i, 0);
+    if op != IR[#call] || im == IR_INT_RC_GUARD { false } else if im == IR_RC_DUP_INLINE { true } else {
+        nm = nb_ext_name(ext_names, fn_cnt, gi(f.a0, i, NK[#none]));
+        nm == "s1_arr_get"
+            || nm == "s1_arr_get_checked"
+            || nm == "s1_arr_get_unchecked"
+            || nm == "s1_arr_len"
+            || nm == "s1_f64_from_bits"
+            || nm == "s1_f64_to_bits"
+            || nm == "s1_int_to_u64_bits"
+            || nm == "s1_box_get"
+            || nm == "s1_rc_dup"
+    }
+}
+
+local is_direct_fresh_alloc(f: IrFunc, v: int, fn_cnt: int, ext_names: [Utf8String]) -> bool {
+    if v < 0 || v >= f.ops.len || gi(f.ops, v, NK[#none]) != IR[#call] { false } else {
+        nm = nb_ext_name(ext_names, fn_cnt, gi(f.a0, v, NK[#none]));
+        nm == "s1_arr_empty" || nm == "s1_box_alloc" || nm.starts_with("s1_arr_alloc")
+    }
+}
+
+/// Returns `true` iff SSA value [v] is a provably fresh local array (alloc or loop-carried push chain).
+nb_is_fresh_local_arr(f: IrFunc, v: int, fn_cnt: int, ext_names: [Utf8String]) -> bool {
+    if v < 0 || v >= f.ops.len { false } else if is_direct_fresh_alloc(f, v, fn_cnt, ext_names) {
+        true
+    } else if gi(f.ops, v, NK[#none]) != IR[#block_param] { false } else {
+        st = loop k {
+            initial .cnt = 0;
+            initial .ok = true;
+            while k < f.phi_dsts.len && ok;
+            if gi(f.phi_dsts, k, NK[#none]) == v {
+                sv = gi(f.phi_srcs, k, NK[#none]);
+                is_push = sv >= 0
+                    && gi(f.ops, sv, NK[#none]) == IR[#call]
+                    && nb_ext_name(ext_names, fn_cnt, gi(f.a0, sv, NK[#none])) == "s1_arr_push_rc"
+                    && gi(f.a2, sv, 0) >= 1
+                    && gi(f.call_args, gi(f.a1, sv, 0), NK[#none]) == v;
+                ok' = sv == v || is_direct_fresh_alloc(f, sv, fn_cnt, ext_names) || is_push;
+                cnt' = cnt + 1;
+            };
+        };
+        st.cnt > 0 && st.ok
+    }
+}
+
+/// Traces pointer arithmetic `add`/`sub` and `load_i64(arr, 16)` back to `(root_vreg, is_elem_ptr)`.
+nb_trace_ptr_root(f: IrFunc, v: int) -> (int, bool) {
+    res = loop step {
+        initial .cur = v;
+        initial .is_elem = false;
+        initial .go = true;
+        while step < 6 && go && cur >= 0 && cur < f.ops.len;
+        op = gi(f.ops, cur, NK[#none]);
+        if op == IR[#add] || op == IR[#sub] {
+            (u0, u1) = (gi(f.a0, cur, NK[#none]), gi(f.a1, cur, NK[#none]));
+            o0 = if u0 >= 0 then gi(f.ops, u0, NK[#none]) else NK[#none];
+            o1 = if u1 >= 0 then gi(f.ops, u1, NK[#none]) else NK[#none];
+            u0_data = o0 == IR[#load_i64] && gi(f.imm, u0, 0) == NK[#data_off];
+            u1_data = op == IR[#add] && o1 == IR[#load_i64] && gi(f.imm, u1, 0) == NK[#data_off];
+            if u0_data {
+                (cur', is_elem') = (u0, true);
+            } else if u1_data {
+                (cur', is_elem') = (u1, true);
+            } else if o0 == IR[#param] || o0 == IR[#add] || o0 == IR[#block_param] {
+                (cur', is_elem') = (u0, true);
+            } else {
+                go' = false;
+            };
+        } else if op == IR[#load_i64] && gi(f.imm, cur, 0) == NK[#data_off] {
+            (cur', is_elem', go') = (gi(f.a0, cur, cur), true, false);
+        } else {
+            go' = false;
+        };
+    };
+    (res.cur, res.is_elem)
+}
+
+/// Returns `true` iff [arr] is proven unique (`rc == 1` guard or fresh local alloc) dominating [pre].
+nb_is_rc_unique_dom(
+    f: IrFunc,
+    dom: DomTree,
+    bmap: [int],
+    pre: int,
+    fn_cnt: int,
+    ext_names: [Utf8String],
+    arr: int,
+) -> bool {
+    if arr < 0 || arr >= f.ops.len { false } else if nb_is_fresh_local_arr(f, arr, fn_cnt, ext_names) {
+        true
+    } else {
+        loop i {
+            initial .ok = false;
+            while i < f.ops.len && !ok;
+            if gi(f.ops, i, NK[#none]) == IR[#cmp] && gi(f.a2, i, NK[#none]) == CC[#e] {
+                vb = gi(bmap, i, NK[#none]);
+                if vb >= 0 && vb <= pre && ir_dom_dominates(dom, vb, pre) {
+                    (u0, u1) = (gi(f.a0, i, NK[#none]), gi(f.a1, i, NK[#none]));
+                    rc0 = u0 >= 0
+                        && gi(f.ops, u0, NK[#none]) == IR[#load_i64]
+                        && gi(f.a0, u0, NK[#none]) == arr
+                        && gi(f.imm, u0, 0) == NK[#rc_off];
+                    c1 = u1 >= 0 && gi(f.ops, u1, NK[#none]) == IR[#const_i64] && gi(f.imm, u1, 0) == 1;
+                    rc1 = u1 >= 0
+                        && gi(f.ops, u1, NK[#none]) == IR[#load_i64]
+                        && gi(f.a0, u1, NK[#none]) == arr
+                        && gi(f.imm, u1, 0) == NK[#rc_off];
+                    c0 = u0 >= 0 && gi(f.ops, u0, NK[#none]) == IR[#const_i64] && gi(f.imm, u0, 0) == 1;
+                    if rc0 && c1 || rc1 && c0 {
+                        ti = gi(f.block_start, vb, 0) + gi(f.block_len, vb, 0) - 1;
+                        if gi(f.ops, ti, NK[#none]) == IR[#br_if] && gi(f.a0, ti, NK[#none]) == i {
+                            (t_blk, f_blk) = (gi(f.a1, ti, NK[#none]), gi(f.a2, ti, NK[#none]));
+                            ok' = t_blk >= 0
+                                && t_blk != f_blk
+                                && (t_blk == pre || ir_dom_dominates(dom, t_blk, pre));
+                        };
+                    };
+                };
+            };
+        }.ok
+    }
+}
+
+/// Conservative alias test between 8-byte slots `(ba, oa)` and `(bb, ob)` relative to preheader [pre].
+nb_may_alias(
+    f: IrFunc,
+    dom: DomTree,
+    bmap: [int],
+    pre: int,
+    fn_cnt: int,
+    ext_names: [Utf8String],
+    a: (int, int),
+    b: (int, int),
+) -> bool {
+    (ba, oa) = a;
+    (bb, ob) = b;
+    if ba < 0 || bb < 0 { true } else if nb_is_ro_base(gi(f.ops, bb, NK[#none]))
+        || nb_is_ro_base(gi(f.ops, ba, NK[#none])) { false } else if ba == bb {
+        d = oa - ob;
+        d > -NK[#slot_bytes] && d < NK[#slot_bytes]
+    } else {
+        (ra, ea) = nb_trace_ptr_root(f, ba);
+        (rb, eb) = nb_trace_ptr_root(f, bb);
+        hdr_a = !ea && (oa == NK[#flags_off] || oa == NK[#len_off] || oa == NK[#data_off]);
+        hdr_b = !eb && (ob == NK[#flags_off] || ob == NK[#len_off] || ob == NK[#data_off]);
+        if hdr_a && eb || hdr_b && ea { false } else if ra != rb {
+            ua = nb_is_rc_unique_dom(f, dom, bmap, pre, fn_cnt, ext_names, ra);
+            ub = nb_is_rc_unique_dom(f, dom, bmap, pre, fn_cnt, ext_names, rb);
+            !(ua || ub)
+        } else { true }
+    }
+}
+
+/// Returns `true` iff all calls and wipes inside [in_lp] are safe for read-only root [root_v].
+nb_loop_calls_safe(
+    f: IrFunc,
+    bmap: [int],
+    in_lp: [int],
+    fn_cnt: int,
+    ext_names: [Utf8String],
+    root_v: int,
+    allow_fresh_push: bool,
+) -> bool = loop i {
+    initial .ok = true;
+    while i < f.ops.len && ok;
+    if gi(in_lp, gi(bmap, i, NK[#none]), 0) == 1 {
+        op = gi(f.ops, i, NK[#none]);
+        if op == IR[#wipe] {
+            ok' = false;
+        } else if ir_is_call(op) {
+            ro = nb_is_ro_call(f, i, fn_cnt, ext_names);
+            fp = allow_fresh_push
+                && op == IR[#call]
+                && gi(f.imm, i, 0) != IR_INT_RC_GUARD
+                && nb_ext_name(ext_names, fn_cnt, gi(f.a0, i, NK[#none])) == "s1_arr_push_rc"
+                && gi(f.a2, i, 0) >= 1
+                && {
+                    dst = gi(f.call_args, gi(f.a1, i, 0), NK[#none]);
+                    dst != root_v && nb_is_fresh_local_arr(f, dst, fn_cnt, ext_names)
+                };
+            ok' = ro || fp;
+        };
+    };
+}.ok;
+
+/// Returns `true` iff hoisting a load `(addr, off)` from [blk] to [pre] is guaranteed trap-free.
+nb_load_trap_free(f: IrFunc, mo: [int], blk: int, hdr: int, addr: int, off: int) -> bool {
+    if blk == hdr { true } else if addr < 0 || addr >= f.ops.len { false } else {
+        m = gi(mo, addr, NK[#none]);
+        if off >= 0 && off <= m { true } else if off == NK[#flags_off] && m >= 0 { true } else {
+            gi(f.ops, addr, NK[#none]) == IR[#rodata_addr]
+        }
+    }
+}
+
+local empty_ir(f: IrFunc) -> IrFunc {
+    z: [int] = [];
+    f1 = f with { num_blocks = 0, block_start = z, block_len = z, ops = z, types = z, a0 = z, a1 = z };
+    f1 with { a2 = z, imm = z, secret = z, call_args = z, phi_dsts = z, phi_srcs = z }
+}
+
+local emit_op(a: IrFunc, op: int, ty: int, u0: int, u1: int, u2: int, im: int, sc: int) -> IrFunc {
+    a1 = a with { ops = a.ops.push(op), types = a.types.push(ty), a0 = a.a0.push(u0), a1 = a.a1.push(u1) };
+    a1 with { a2 = a1.a2.push(u2), imm = a1.imm.push(im), secret = a1.secret.push(sc) }
+}
+
+local push_rm(dst: [int], src: [int], vm: [int], s: int, l: int) -> [int] = loop k {
+    initial .o = dst;
+    while k < l;
+    o*.push(gi(vm, gi(src, s + k, 0), 0));
+}.o;
+
+local emit_cp(f: IrFunc, vm: [int], a: IrFunc, i: int) -> IrFunc {
+    (op, u0, u1, u2) = (gi(f.ops, i, 0), gi(f.a0, i, 0), gi(f.a1, i, 0), gi(f.a2, i, 0));
+    (ca, j) = (ir_uses_call_args(op), op == IR[#jmp]);
+    m0 = if ir_uses_a0(op) then gi(vm, u0, u0) else u0;
+    na1 = if ca then a.call_args.len else if j then a.phi_dsts.len else if ir_uses_a1(op) then gi(
+        vm,
+        u1,
+        u1,
+    ) else u1;
+    na2 = if ca || j then u2 else if ir_uses_a2(op) then gi(vm, u2, u2) else u2;
+    a1 = emit_op(a, op, gi(f.types, i, 0), m0, na1, na2, gi(f.imm, i, 0), gi(f.secret, i, 0));
+    a1 with {
+        call_args = if ca then push_rm(a1.call_args, f.call_args, vm, u1, u2) else a1.call_args,
+        phi_dsts = if j then push_rm(a1.phi_dsts, f.phi_dsts, vm, u1, u2) else a1.phi_dsts,
+        phi_srcs = if j then push_rm(a1.phi_srcs, f.phi_srcs, vm, u1, u2) else a1.phi_srcs,
+    }
+}
+
+local push_blk(a: IrFunc, ns: int) -> IrFunc = a with {
+    num_blocks = a.num_blocks + 1,
+    block_start = a.block_start.push(ns),
+    block_len = a.block_len.push(a.ops.len - ns),
+};
+
+local is_slot(f: IrFunc, i: int, b: int, o: int) -> bool = (nb_is_load(gi(f.ops, i, NK[#none]))
+    || nb_is_store(gi(f.ops, i, NK[#none])))
+    && gi(f.a0, i, NK[#none]) == b
+    && gi(f.imm, i, 0) == o;
+
+local plan_accum_vmap(f: IrFunc, plan: NbAccumPlan, ex_ins: int) -> VmapPlan {
+    lc = plan.lc;
+    p1 = loop b {
+        initial .vm = fill_ints(f.ops.len, NK[#none]);
+        initial .del = fill_ints(f.ops.len, 0);
+        initial .cur = 0;
+        initial .ild = NK[#none];
+        initial .bph = NK[#none];
+        initial .bpm = NK[#none];
+        initial .lds = 0;
+        while b < f.num_blocks;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        (c0, bph0, bpm0) = if b == lc.hdr { (cur + 1, cur, bpm) } else if b == plan.merge_blk {
+            (cur + 1, bph, cur)
+        } else { (cur, bph, bpm) };
+        inn = loop k {
+            initial .m = vm;
+            initial .d = del;
+            initial .c = c0;
+            initial .il = ild;
+            initial .nl = lds;
+            while k < bl;
+            idx = bs + k;
+            is_pe = b == lc.pre && k + 1 == bl;
+            c1 = if is_pe || b == lc.ex_blk && k == ex_ins then c + 1 else c;
+            il1 = if is_pe then c else il;
+            hit = gi(lc.in_l, b, 0) == 1 && is_slot(f, idx, plan.base, plan.off);
+            (m', d') = if hit then (m, si(d, idx, 1)) else (si(m, idx, c1), d);
+            (c', il') = (if hit then c1 else c1 + 1, il1);
+            nl' = nl + (if hit && nb_is_load(gi(f.ops, idx, NK[#none])) then 1 else 0);
+        };
+        (vm', del', cur', ild', bph', bpm', lds') = (inn.m, inn.d, inn.c, inn.il, bph0, bpm0, inn.nl);
+    };
+    VmapPlan(vm: p1.vm, del: p1.del, ild: p1.ild, bp_hdr: p1.bph, bp_m: p1.bpm, lds: p1.lds, ex_ins:)
+}
+
+local walk_blk_acc(f: IrFunc, del: [int], b: int, vm_in: [int], val_in: int) -> ([int], int) {
+    (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+    r = loop k {
+        initial .m = vm_in;
+        initial .v = val_in;
+        while k < bl;
+        idx = bs + k;
+        if gi(del, idx, 0) != 0 {
+            ld = nb_is_load(gi(f.ops, idx, NK[#none]));
+            (m', v') = if ld then (si(m, idx, v), v) else (m, gi(m, gi(f.a1, idx, NK[#none]), v));
+        };
+    };
+    (r.m, r.v)
+}
+
+local emit_accum_ir(f: IrFunc, plan: NbAccumPlan, vp: VmapPlan, vm2: [int], vals: (int, int, int)) -> IrFunc {
+    lc = plan.lc;
+    (v_be, v_ex, v_sb) = vals;
+    (ld_op, st_op, vty) = if plan.is_f64 { (IR[#load_f64], IR[#store_f64], TY[#f64]) } else {
+        (IR[#load_i64], IR[#store_i64], TY[#i64])
+    };
+    mb = gi(vm2, plan.base, plan.base);
+    loop b {
+        initial .acc = empty_ir(f);
+        while b < f.num_blocks;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        a0 = if b == lc.hdr || b == plan.merge_blk {
+            emit_op(acc, IR[#block_param], vty, 0, 0, 0, 0, 0)
+        } else { acc };
+        a2 = loop k {
+            initial .a = a0;
+            while k < bl;
+            idx = bs + k;
+            a1 = if b == lc.pre && k + 1 == bl { emit_op(a, ld_op, vty, mb, 0, 0, plan.off, 0) } else if b
+                == lc.ex_blk
+                && k == vp.ex_ins { emit_op(a, st_op, TY[#i64], mb, v_ex, 0, plan.off, 0) } else { a };
+            op = gi(f.ops, idx, 0);
+            is_last = k + 1 == bl && op == IR[#jmp];
+            is_pj = is_last && b == lc.pre;
+            is_bj = is_last && gi(lc.in_l, b, 0) == 1 && gi(f.a0, idx, NK[#none]) == lc.hdr;
+            is_sj = is_last
+                && plan.merge_blk >= 0
+                && b == plan.sb
+                && gi(f.a0, idx, NK[#none]) == plan.merge_blk;
+            is_oj = is_last
+                && plan.merge_blk >= 0
+                && b == plan.other_p
+                && gi(f.a0, idx, NK[#none]) == plan.merge_blk;
+            a' = if gi(vp.del, idx, 0) != 0 { a1 } else if is_pj || is_bj || is_sj || is_oj {
+                (u0, u1, u2) = (gi(f.a0, idx, 0), gi(f.a1, idx, 0), gi(f.a2, idx, 0));
+                pd_add = if is_sj || is_oj then vp.bp_m else vp.bp_hdr;
+                ps_add = if is_pj { vp.ild } else if is_bj { v_be } else if is_sj { v_sb } else { vp.bp_hdr };
+                aj = emit_op(a1, IR[#jmp], TY[#i64], u0, a1.phi_dsts.len, u2 + 1, 0, gi(f.secret, idx, 0));
+                aj with {
+                    phi_dsts = push_rm(aj.phi_dsts, f.phi_dsts, vm2, u1, u2).push(pd_add),
+                    phi_srcs = push_rm(aj.phi_srcs, f.phi_srcs, vm2, u1, u2).push(ps_add),
+                }
+            } else { emit_cp(f, vm2, a1, idx) };
+        }.a;
+        acc' = push_blk(a2, ns);
+    }.acc
+}
+
+/// Applies [plan] to [f], returning `(rewritten_ir, promoted_loads_count)`.
+nb_apply_accum_plan(f: IrFunc, plan: NbAccumPlan) -> (IrFunc, int) {
+    lc = plan.lc;
+    (ebs, ebl) = (gi(f.block_start, lc.ex_blk, 0), gi(f.block_len, lc.ex_blk, 0));
+    ex_ins = loop k {
+        initial .pos = 0;
+        while k < ebl && gi(f.ops, ebs + k, NK[#none]) == IR[#block_param];
+        pos' = k + 1;
+    }.pos;
+    vp = plan_accum_vmap(f, plan, ex_ins);
+    if plan.merge_blk >= 0 {
+        (vm2, v_sb) = walk_blk_acc(f, vp.del, plan.sb, vp.vm, vp.bp_hdr);
+        (emit_accum_ir(f, plan, vp, vm2, (vp.bp_m, vp.bp_hdr, v_sb)), vp.lds)
+    } else {
+        (vm1, v_hdr) = walk_blk_acc(f, vp.del, lc.hdr, vp.vm, vp.bp_hdr);
+        (vm2, v_be) = if plan.sb == lc.hdr { (vm1, v_hdr) } else {
+            walk_blk_acc(f, vp.del, plan.sb, vm1, v_hdr)
+        };
+        v_ex = if lc.ex_src == lc.hdr then v_hdr else v_be;
+        (emit_accum_ir(f, plan, vp, vm2, (v_be, v_ex, v_be)), vp.lds)
+    }
+}

@@ -1,0 +1,491 @@
+//! Helpers for Wave O28 interprocedural constant-arg / stride / closure specialization
+//! (`stage1_driver.ir_opt_ip_const_spec`).
+//!
+//! Pure module (`PortCaps = []`). Provides constant-argument classification, parameter specialization
+//! scoring, callsite extraction, deterministic ELF-safe clone naming, fail-closed function specialization
+//! (with indirect-call devirtualization for specialized closure/function-pointer parameters), external symbol
+//! shifting for appended clones, and 1-block / multi-block specialized clone inlining.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_validate.{ir_validate};
+import span.types.{span_int_to_dec};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like, ir_push_mapped_slice, ir_remap_inst, ir_sl_has};
+
+/// Constant-argument kind tags for interprocedural specialization.
+CK = { #none -> 0, #i64 -> 1, #f64 -> 2, #rodata_f64 -> 3, #sym_pc32 -> 4, #sym_abs64 -> 5 };
+
+/// Telemetry counters returned by `stage1_driver.ir_opt_ip_const_spec`.
+struct IpConstSpecStats {
+    uniform_params_spec: int,
+    uniform_fns_spec: int,
+    clones_created: int,
+    callsites_rewritten: int,
+    closures_devirt: int,
+    cryptosafe_skipped: int,
+}
+
+/// Candidate specialized callsite record.
+struct CallSiteSpec { ci: int, callee: int, kinds: [int], vals: [int], cname: Utf8String }
+
+/// Returns a zeroed [IpConstSpecStats] record.
+ipcs_stats_zero() -> IpConstSpecStats = IpConstSpecStats(
+    uniform_params_spec: 0,
+    uniform_fns_spec: 0,
+    clones_created: 0,
+    callsites_rewritten: 0,
+    closures_devirt: 0,
+    cryptosafe_skipped: 0,
+);
+
+/// Adds two [IpConstSpecStats] records component-wise.
+ipcs_stats_add(a: IpConstSpecStats, b: IpConstSpecStats) -> IpConstSpecStats = IpConstSpecStats(
+    uniform_params_spec: a.uniform_params_spec + b.uniform_params_spec,
+    uniform_fns_spec: a.uniform_fns_spec + b.uniform_fns_spec,
+    clones_created: a.clones_created + b.clones_created,
+    callsites_rewritten: a.callsites_rewritten + b.callsites_rewritten,
+    closures_devirt: a.closures_devirt + b.closures_devirt,
+    cryptosafe_skipped: a.cryptosafe_skipped + b.cryptosafe_skipped,
+);
+
+/// Returns `true` iff [op] is a direct call (`call`, `call_word`, `tail_call`).
+ipcs_is_dir_call(op: int) -> bool = op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call];
+
+/// Counts leading `IR[#param]` instructions in block 0 of [g].
+ipcs_param_count(g: IrFunc) -> int = loop k {
+    initial .c = 0;
+    while k < gi(g.block_len, 0, 0) && gi(g.ops, k, -1) == IR[#param];
+    c' = c + 1;
+}.c;
+
+/// Classifies SSA value [v] in [f] as a public specializable constant `(kind, imm_val)`.
+ipcs_classify_const(f: IrFunc, v: int) -> (int, int) = if v < 0 || v >= f.ops.len || gi(f.secret, v, 0) != 0 {
+    (CK[#none], 0)
+} else {
+    (op, im) = (gi(f.ops, v, -1), gi(f.imm, v, 0));
+    if op == IR[#const_i64] { (CK[#i64], im) } else if op == IR[#const_f64] { (CK[#f64], im) } else if op
+        == IR[#rodata_f64] { (CK[#rodata_f64], im) } else if op == IR[#sym_addr_pc32] && im >= 0 {
+        (CK[#sym_pc32], im)
+    } else if op == IR[#sym_addr_abs64] && im >= 0 { (CK[#sym_abs64], im) } else { (CK[#none], 0) }
+};
+
+/// Maps constant kind [k] to `(ir_opcode, ir_type)`.
+ipcs_kind_op_ty(k: int) -> (int, int) = if k == CK[#i64] { (IR[#const_i64], TY[#i64]) } else if k
+    == CK[#f64] { (IR[#const_f64], TY[#f64]) } else if k == CK[#rodata_f64] {
+    (IR[#rodata_f64], TY[#f64])
+} else if k == CK[#sym_pc32] { (IR[#sym_addr_pc32], TY[#i64]) } else { (IR[#sym_addr_abs64], TY[#i64]) };
+
+local mark_p(mask: int, v: int, pc: int) -> int = if v >= 0 && v < pc && v < 30 {
+    bitOr(mask, shl(1, v))
+} else { mask };
+
+local is_hi_op(op: int) -> bool = op >= IR[#add] && op <= IR[#fcmp]
+    || op == IR[#br_if]
+    || op == IR[#call_indirect]
+    || op == IR[#tail_call_indirect];
+
+/// Computes a bitmask of formal parameters (`0..<min(pc, 30)`) in [g] whose specialization unlocks constant
+/// folding, divisor/stride reduction, branch pruning, closure devirt, or transitive propagation.
+ipcs_param_value_mask(g: IrFunc, pc: int, fn_cnt: int) -> int = loop i {
+    initial .m = 0;
+    while i < g.ops.len;
+    (op, u0, u1, u2) = (gi(g.ops, i, -1), gi(g.a0, i, -1), gi(g.a1, i, -1), gi(g.a2, i, -1));
+    if is_hi_op(op) {
+        m1 = if ir_uses_a0(op) then mark_p(m, u0, pc) else m;
+        m2 = if ir_uses_a1(op) then mark_p(m1, u1, pc) else m1;
+        m' = if ir_uses_a2(op) then mark_p(m2, u2, pc) else m2;
+    } else if ipcs_is_dir_call(op) && u0 >= 0 && u0 < fn_cnt {
+        m' = loop k {
+            initial .mm = m;
+            while k < u2;
+            mm' = mark_p(mm, gi(g.call_args, u1 + k, -1), pc);
+        }.mm;
+    };
+}.m;
+
+local fmt_id_int(v: int) -> Utf8String = if v >= 0 { span_int_to_dec(v) } else if v < -9223372036854775807 {
+    "min64"
+} else { "m" ++ span_int_to_dec(0 - v) };
+
+/// Formats a deterministic, ELF-identifier-safe clone symbol name for [base] and `(kinds, vals)`.
+ipcs_clone_name(base: Utf8String, kinds: [int], vals: [int]) -> Utf8String = loop k {
+    initial .s = base ++ "__ipcs";
+    while k < kinds.len;
+    kd = gi(kinds, k, 0);
+    if kd != CK[#none] {
+        tag = if kd == CK[#i64] { "" } else if kd == CK[#f64] { "f" } else if kd == CK[#rodata_f64] {
+            "r"
+        } else { "s" };
+        s' = s ++ "_p" ++ span_int_to_dec(k) ++ "_" ++ tag ++ fmt_id_int(gi(vals, k, 0));
+    };
+}.s;
+
+/// Marks every internal function whose address is taken via `IR[#sym_addr_*]`.
+ipcs_collect_addr_taken(irs: [IrFunc]) -> [int] = loop u {
+    initial .at = fill_ints(irs.len, 0);
+    while u < irs.len;
+    f = irs[u];
+    at' = loop i {
+        initial .a = at;
+        while i < f.ops.len;
+        op = gi(f.ops, i, -1);
+        if op == IR[#sym_addr_pc32] || op == IR[#sym_addr_abs64] {
+            s = gi(f.imm, i, -1);
+            if s >= 0 && s < irs.len {
+                a' = si(a, s, 1);
+            };
+        };
+    }.a;
+}.at;
+
+/// Returns `true` iff [g] can be safely inlined into a callsite expecting `want_word`.
+ipcs_callee_ret_ok(g: IrFunc, want_word: bool) -> bool = if g.cryptosafe
+    || g.num_blocks <= 0
+    || g.ops.len <= 0 { false } else {
+    loop i {
+        initial .ok = true;
+        while i < g.ops.len && ok;
+        op = gi(g.ops, i, -1);
+        if op == IR[#tail_call] || op == IR[#tail_call_indirect] {
+            ok' = false;
+        } else if op == IR[#ret] {
+            ok' = !want_word;
+        } else if op == IR[#ret_word] {
+            ok' = want_word;
+        };
+    }.ok
+        && (g.num_blocks > 1
+            || gi(g.ops, g.ops.len - 1, -1) == (if want_word then IR[#ret_word] else IR[#ret]))
+};
+
+/// Extracts constant arguments at callsite [ci] in [f] targeting [g] (`g_idx`).
+ipcs_extract_callsite(f: IrFunc, ci: int, g: IrFunc, g_idx: int, g_name: Utf8String, pc: int, vmask: int) -> (
+    bool,
+    CallSiteSpec,
+) {
+    empty = CallSiteSpec(ci: -1, callee: -1, kinds: [], vals: [], cname: "");
+    (ast, acnt) = (gi(f.a1, ci, 0), gi(f.a2, ci, 0));
+    if acnt != pc || pc <= 0 { (false, empty) } else {
+        sc = loop k {
+            initial .ks = fill_ints(pc, 0);
+            initial .vs = fill_ints(pc, 0);
+            initial .hits = 0;
+            while k < pc;
+            (ck, cv) = ipcs_classify_const(f, gi(f.call_args, ast + k, -1));
+            if ck != CK[#none] && gi(g.secret, k, 0) == 0 {
+                hi = k < 30 && bitAnd(vmask, shl(1, k)) != 0;
+                (ks', vs', hits') = (si(ks, k, ck), si(vs, k, cv), hits + (if hi then 1 else 0));
+            };
+        };
+        if sc.hits == 0 { (false, empty) } else {
+            nm = ipcs_clone_name(g_name, sc.ks, sc.vs);
+            (true, CallSiteSpec(ci:, callee: g_idx, kinds: sc.ks, vals: sc.vs, cname: nm))
+        }
+    }
+}
+
+local emit_const_inst(a: IrFunc, kd: int, val: int) -> IrFunc {
+    (op, ty) = ipcs_kind_op_ty(kd);
+    a with {
+        ops = a.ops.push(op),
+        types = a.types.push(ty),
+        a0 = a.a0.push(0),
+        a1 = a.a1.push(0),
+        a2 = a.a2.push(0),
+        imm = a.imm.push(val),
+        secret = a.secret.push(0),
+    }
+}
+
+local sym_for_param(v: int, pc: int, kinds: [int], vals: [int], fn_cnt: int) -> int {
+    if v < 0 || v >= pc || v >= kinds.len { -1 } else {
+        kd = gi(kinds, v, 0);
+        if kd == CK[#sym_pc32] || kd == CK[#sym_abs64] {
+            s = gi(vals, v, -1);
+            if s >= 0 && s < fn_cnt then s else -1
+        } else { -1 }
+    }
+}
+
+local emit_spec_inst(
+    g: IrFunc,
+    idx: int,
+    vm: [int],
+    pc: int,
+    kinds: [int],
+    vals: [int],
+    fn_cnt: int,
+    acc: IrFunc,
+) -> (IrFunc, int) {
+    (op, u0, u1, u2) = (gi(g.ops, idx, 0), gi(g.a0, idx, -1), gi(g.a1, idx, 0), gi(g.a2, idx, 0));
+    is_ind = (op == IR[#call_indirect] || op == IR[#tail_call_indirect]) && gi(g.secret, idx, 0) == 0;
+    dsym = if is_ind then sym_for_param(u0, pc, kinds, vals, fn_cnt) else -1;
+    if dsym >= 0 {
+        dop = if op == IR[#call_indirect] then IR[#call] else IR[#tail_call];
+        a1 = acc with {
+            ops = acc.ops.push(dop),
+            types = acc.types.push(gi(g.types, idx, 0)),
+            a0 = acc.a0.push(dsym),
+            a1 = acc.a1.push(acc.call_args.len),
+            a2 = acc.a2.push(u2),
+            imm = acc.imm.push(gi(g.imm, idx, 0)),
+            secret = acc.secret.push(0),
+            call_args = ir_push_mapped_slice(acc.call_args, g.call_args, vm, u1, u2),
+        };
+        (a1, 1)
+    } else { (ir_remap_inst(g, idx, vm, 0, g.num_blocks, false, acc), 0) }
+}
+
+local param_is_used(g: IrFunc, k: int) -> bool = loop i {
+    initial .u = false;
+    while i < g.ops.len && !u;
+    (op, u0, u1, u2) = (gi(g.ops, i, -1), gi(g.a0, i, -1), gi(g.a1, i, -1), gi(g.a2, i, -1));
+    u' = ir_uses_a0(op) && u0 == k
+        || ir_uses_a1(op) && u1 == k
+        || ir_uses_a2(op) && u2 == k
+        || ir_uses_call_args(op) && ir_sl_has(g.call_args, u1, u2, k)
+        || op == IR[#jmp] && ir_sl_has(g.phi_srcs, u1, u2, k);
+}.u;
+
+/// Builds a specialized copy of [g] substituting constant args `(kinds, vals)` for `param[k]` uses while
+/// keeping the SysV parameter prologue intact. Returns `(specialized, devirt_count)`.
+ipcs_specialize_fn(g: IrFunc, kinds: [int], vals: [int], fn_cnt: int) -> (IrFunc, int) {
+    pc = ipcs_param_count(g);
+    if g.cryptosafe || g.num_blocks <= 0 || pc == 0 || kinds.len != pc { (g, 0) } else {
+        ins = loop k {
+            initial .cnt = 0;
+            initial .vm = for i in 0..<g.ops.len { i };
+            while k < pc;
+            kd = gi(kinds, k, 0);
+            (_, cty) = ipcs_kind_op_ty(kd);
+            if kd != CK[#none]
+                && gi(g.secret, k, 0) == 0
+                && gi(g.types, k, -1) == cty
+                && param_is_used(g, k) {
+                (vm', cnt') = (si(vm, k, pc + cnt), cnt + 1);
+            };
+        };
+        if ins.cnt == 0 { (g, 0) } else {
+            vm = for i in 0..<g.ops.len { if i < pc then gi(ins.vm, i, i) else i + ins.cnt };
+            a0 = loop k {
+                initial .a = ir_empty_like(g);
+                while k < pc;
+                a' = ir_remap_inst(g, k, vm, 0, g.num_blocks, false, a);
+            }.a;
+            a1 = loop k {
+                initial .a = a0;
+                while k < pc;
+                kd = gi(kinds, k, 0);
+                (_, cty) = ipcs_kind_op_ty(kd);
+                if kd != CK[#none]
+                    && gi(g.secret, k, 0) == 0
+                    && gi(g.types, k, -1) == cty
+                    && param_is_used(g, k) {
+                    a' = emit_const_inst(a, kd, gi(vals, k, 0));
+                };
+            }.a;
+            res = loop b {
+                initial .acc = a1;
+                initial .dv = 0;
+                initial .bs: [int] = [];
+                initial .bl: [int] = [];
+                while b < g.num_blocks;
+                (obs, obl) = (gi(g.block_start, b, 0), gi(g.block_len, b, 0));
+                (k0, ns) = (if b == 0 then pc else 0, if b == 0 then 0 else acc.ops.len);
+                st = loop k {
+                    initial .a = acc;
+                    initial .d = dv;
+                    while k0 + k < obl;
+                    (na, dd) = emit_spec_inst(g, obs + k0 + k, vm, pc, kinds, vals, fn_cnt, a);
+                    (a', d') = (na, d + dd);
+                };
+                (acc', dv', bs', bl') = (st.a, st.d, bs.push(ns), bl.push(st.a.ops.len - ns));
+            };
+            cand = res.acc with { num_blocks = g.num_blocks, block_start = res.bs, block_len = res.bl };
+            if ir_validate(cand) is [int] then (cand, res.dv) else (g, 0)
+        }
+    }
+}
+
+/// Shifts external symbol IDs (`sym >= old_fc`) by [delta] across all calls and symbol-address ops in [f].
+ipcs_shift_ext_syms(f: IrFunc, old_fc: int, delta: int) -> IrFunc = if delta <= 0 { f } else {
+    st = loop i {
+        initial .na0 = f.a0;
+        initial .nim = f.imm;
+        while i < f.ops.len;
+        op = gi(f.ops, i, -1);
+        if ipcs_is_dir_call(op) {
+            s = gi(na0, i, -1);
+            if s >= old_fc {
+                na0' = si(na0, i, s + delta);
+            };
+        } else if op == IR[#sym_addr_pc32] || op == IR[#sym_addr_abs64] {
+            s = gi(nim, i, -1);
+            if s >= old_fc {
+                nim' = si(nim, i, s + delta);
+            };
+        };
+    };
+    f with { a0 = st.na0, imm = st.nim }
+};
+
+local emit_raw(
+    a: IrFunc,
+    op: int,
+    ty: int,
+    x0: int,
+    x1: int,
+    x2: int,
+    pd: int,
+    ps: int,
+    hp: bool,
+) -> IrFunc = a with {
+    ops = a.ops.push(op),
+    types = a.types.push(ty),
+    a0 = a.a0.push(x0),
+    a1 = a.a1.push(x1),
+    a2 = a.a2.push(x2),
+    imm = a.imm.push(0),
+    secret = a.secret.push(0),
+    phi_dsts = if hp then a.phi_dsts.push(pd) else a.phi_dsts,
+    phi_srcs = if hp then a.phi_srcs.push(ps) else a.phi_srcs,
+};
+
+local map_arg(f: IrFunc, ast: int, k: int, ci: int, delta: int) -> int {
+    av = gi(f.call_args, ast + k, 0);
+    if av < ci then av else av + delta
+}
+
+local has_whi(f: IrFunc, ci: int) -> bool = gi(f.ops, ci, -1) == IR[#call_word]
+    && ci + 1 < f.ops.len
+    && gi(f.ops, ci + 1, -1) == IR[#word_hi]
+    && gi(f.a0, ci + 1, -1) == ci;
+
+local inline_1blk(f: IrFunc, cb: int, ci: int, g: IrFunc) -> IrFunc {
+    (p, ast, bend, has_wh) = (ipcs_param_count(g), gi(f.a1, ci, 0), g.ops.len - 1, has_whi(f, ci));
+    skip = if has_wh then 2 else 1;
+    delta = bend - p - skip;
+    gv = for k in 0..<g.ops.len { if k < p then map_arg(f, ast, k, ci, delta) else ci + (k - p) };
+    (rv, rhi) = (gi(gv, gi(g.a0, bend, 0), 0), if has_wh then gi(gv, gi(g.a1, bend, 0), 0) else -1);
+    fv = for v in 0..<f.ops.len {
+        if v < ci then v else if v == ci then rv else if has_wh && v == ci + 1 then rhi else v + delta
+    };
+    a1 = loop i {
+        initial .a = ir_empty_like(f);
+        while i < ci;
+        a' = ir_remap_inst(f, i, fv, 0, f.num_blocks, false, a);
+    }.a;
+    a2 = loop k {
+        initial .a = a1;
+        while p + k < bend;
+        a' = ir_remap_inst(g, p + k, gv, 0, 0, true, a);
+    }.a;
+    a3 = loop i {
+        initial .a = a2;
+        while ci + skip + i < f.ops.len;
+        a' = ir_remap_inst(f, ci + skip + i, fv, 0, f.num_blocks, false, a);
+    }.a;
+    bs = for b in 0..<f.num_blocks { gi(f.block_start, b, 0) + (if b <= cb then 0 else delta) };
+    bl = for b in 0..<f.num_blocks { gi(f.block_len, b, 0) + (if b == cb then delta else 0) };
+    a3 with { num_blocks = f.num_blocks, block_start = bs, block_len = bl }
+}
+
+local mblk_meta(f: IrFunc, g: IrFunc, cb: int, ci: int, pm: (int, int), cd: (int, int)) -> ([int], [int]) {
+    (p, m) = pm;
+    (cont_bp, delta) = cd;
+    (kb, cbs, cbl, gb0) = (g.num_blocks, gi(f.block_start, cb, 0), gi(f.block_len, cb, 0), 1 - m);
+    pl = if m == 1 then ci - cbs + 1 else ci - cbs + gi(g.block_len, 0, 0) - p;
+    bm = loop k {
+        initial .bs = for b in 0..<cb { gi(f.block_start, b, 0) }.push(cbs);
+        initial .bl = for b in 0..<cb { gi(f.block_len, b, 0) }.push(pl);
+        while gb0 + k < kb;
+        gb = gb0 + k;
+        (gs, gl) = (gi(g.block_start, gb, 0), gi(g.block_len, gb, 0));
+        (bs', bl') = (
+            bs.push(if gb == 0 then ci + 1 else ci + m + gs - p),
+            bl.push(if gb == 0 then gl - p else gl),
+        );
+    };
+    bf = loop b {
+        initial .bs = bm.bs.push(cont_bp);
+        initial .bl = bm.bl.push(cbs + cbl - ci);
+        while cb + 1 + b < f.num_blocks;
+        ob = cb + 1 + b;
+        (bs', bl') = (bs.push(gi(f.block_start, ob, 0) + delta), bl.push(gi(f.block_len, ob, 0)));
+    };
+    (bf.bs, bf.bl)
+}
+
+local inline_mblk(f: IrFunc, cb: int, ci: int, g: IrFunc) -> IrFunc {
+    (kb, p, ast, has_wh) = (g.num_blocks, ipcs_param_count(g), gi(f.a1, ci, 0), has_whi(f, ci));
+    skip = if has_wh then 2 else 1;
+    m = if loop i {
+        initial .h = false;
+        while i < g.ops.len && !h;
+        op = gi(g.ops, i, -1);
+        h' = op == IR[#jmp] && gi(g.a0, i, -1) == 0
+            || op == IR[#br_if] && (gi(g.a1, i, -1) == 0 || gi(g.a2, i, -1) == 0);
+    }.h then 1 else 0;
+    (cont_b, cont_bp, delta) = (cb + kb + m, ci + m + g.ops.len - p, g.ops.len - p + m);
+    gv = for k in 0..<g.ops.len { if k < p then map_arg(f, ast, k, ci, delta) else ci + m + (k - p) };
+    fv = for v in 0..<f.ops.len {
+        if v < ci then v else if v == ci then cont_bp else if has_wh && v == ci + 1 then cont_bp + 1 else v
+            + delta
+    };
+    a1 = loop i {
+        initial .a = ir_empty_like(f);
+        while i < ci;
+        a' = ir_remap_inst(f, i, fv, kb + m, cb, false, a);
+    }.a;
+    a2 = if m == 1 then emit_raw(a1, IR[#jmp], TY[#i64], cb + 1, a1.phi_dsts.len, 0, 0, 0, false) else a1;
+    a3 = loop k {
+        initial .a = a2;
+        while p + k < g.ops.len;
+        (gi_i, gop) = (p + k, gi(g.ops, p + k, -1));
+        a' = if gop == IR[#ret] || gop == IR[#ret_word] {
+            a_j = emit_raw(
+                a,
+                IR[#jmp],
+                TY[#i64],
+                cont_b,
+                a.phi_dsts.len,
+                skip,
+                cont_bp,
+                gi(gv, gi(g.a0, gi_i, 0), 0),
+                true,
+            );
+            if has_wh {
+                a_j with {
+                    phi_dsts = a_j.phi_dsts.push(cont_bp + 1),
+                    phi_srcs = a_j.phi_srcs.push(gi(gv, gi(g.a1, gi_i, 0), 0)),
+                }
+            } else { a_j }
+        } else { ir_remap_inst(g, gi_i, gv, cb + m, 0, true, a) };
+    }.a;
+    a40 = emit_raw(a3, IR[#block_param], gi(f.types, ci, 0), 0, 0, 0, 0, 0, false);
+    a4 = if has_wh then emit_raw(
+        a40,
+        IR[#block_param],
+        gi(f.types, ci + 1, 0),
+        0,
+        0,
+        0,
+        0,
+        0,
+        false,
+    ) else a40;
+    a5 = loop i {
+        initial .a = a4;
+        while ci + skip + i < f.ops.len;
+        a' = ir_remap_inst(f, ci + skip + i, fv, kb + m, cb, false, a);
+    }.a;
+    (bs, bl) = mblk_meta(f, g, cb, ci, (p, m), (cont_bp, delta));
+    a5 with { num_blocks = f.num_blocks + kb + m, block_start = bs, block_len = bl }
+}
+
+/// Inlines specialized callee [g] into caller [f] at callsite [ci] in block [cb].
+ipcs_inline_spec_call(f: IrFunc, cb: int, ci: int, g: IrFunc) -> IrFunc = if g.num_blocks == 1 {
+    inline_1blk(f, cb, ci, g)
+} else { inline_mblk(f, cb, ci, g) };

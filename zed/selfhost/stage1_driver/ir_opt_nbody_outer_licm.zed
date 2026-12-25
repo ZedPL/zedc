@@ -1,0 +1,484 @@
+//! Fail-closed Outer-Body `i` Coordinate Load Hoisting & Inner-Loop Accumulator Sinking Pass
+//! (`w28_opt_nbody_fma_rsqrt`) for `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Targets O(N^2) pairwise force loops (`nbody`, `barnes_hut_3d`,
+//! `sim_molecular_dynamics_lj`, `sim_sph_fluid_2d`):
+//! 1. Hoists loop-invariant outer-body `i` coordinate loads, read-only array header loads, and pure
+//!    address/FP chains out of inner and outer loops even when sibling stores or read-only calls exist.
+//! 2. Promotes inner-loop invariant accumulator load-modify-store chains (`a[i]` / `frc[ib]`) to header
+//!    `IR_BLOCK_PARAM` registers across disjoint-base body loads and conditional `if`-diamond updates,
+//!    sinking the single store to the unique exit block. Skips `@cryptosafe` and `#secret`-tainted ops
+//!    verbatim and validates every rewrite via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, ir_uses_a0, ir_uses_a1, ir_uses_a2};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_propagate_secret, ir_validate};
+import stage1_driver.ir_opt_mem_licm_helpers.{
+    LicmEdges,
+    licm_apply_hoist,
+    licm_build_bmap,
+    licm_build_edges,
+    licm_collect_nat_loop,
+    licm_find_preheader,
+    licm_has_edge,
+    licm_prederef_max_off,
+};
+import stage1_driver.ir_opt_nbody_outer_licm_helpers.{
+    NK,
+    NbAccumPlan,
+    NbLoopCtx,
+    NbodyLicmStats,
+    nb_apply_accum_plan,
+    nb_is_load,
+    nb_is_ro_base,
+    nb_is_store,
+    nb_load_trap_free,
+    nb_loop_calls_safe,
+    nb_may_alias,
+    nb_trace_ptr_root,
+    nbody_licm_stats_zero,
+    nbody_stats_add,
+};
+
+local is_pure_hoist_op(op: int, blk: int, hdr: int) -> bool = op == IR[#const_i64]
+    || op == IR[#const_f64]
+    || op == IR[#rodata_addr]
+    || op == IR[#rodata_f64]
+    || op >= IR[#add] && op <= IR[#mul]
+    || op >= IR[#and] && op <= IR[#select]
+    || op >= IR[#fadd] && op <= IR[#fmul]
+    || op == IR[#fma]
+    || op == IR[#i2f]
+    || op == IR[#fcmp]
+    || op == IR[#f64_from_bits]
+    || op == IR[#f64_to_bits]
+    || blk == hdr && (op == IR[#fdiv] || op == IR[#fsqrt]);
+
+local vreg_inv(v: int, n: int, pre: int, in_lp: [int], bmap: [int], dom: DomTree, hoist: [int]) -> bool = if v
+    < 0
+    || v >= n { false } else if gi(hoist, v, 0) != 0 { true } else {
+    vb = gi(bmap, v, NK[#none]);
+    vb >= 0 && vb <= pre && gi(in_lp, vb, 0) == 0 && ir_dom_dominates(dom, vb, pre)
+};
+
+local load_clobber_free(
+    f: IrFunc,
+    dom: DomTree,
+    bmap: [int],
+    pre: int,
+    in_lp: [int],
+    fn_cnt: int,
+    ext_names: [Utf8String],
+    addr: int,
+    off: int,
+) -> bool {
+    (root_v, _) = nb_trace_ptr_root(f, addr);
+    if !nb_loop_calls_safe(f, bmap, in_lp, fn_cnt, ext_names, root_v, true) { false } else {
+        loop k {
+            initial .ok = true;
+            while k < f.ops.len && ok;
+            if gi(in_lp, gi(bmap, k, NK[#none]), 0) == 1 && nb_is_store(gi(f.ops, k, NK[#none])) {
+                ok' = !nb_may_alias(
+                    f,
+                    dom,
+                    bmap,
+                    pre,
+                    fn_cnt,
+                    ext_names,
+                    (addr, off),
+                    (gi(f.a0, k, NK[#none]), gi(f.imm, k, 0)),
+                );
+            };
+        }.ok
+    }
+}
+
+/// Marks hoistable outer-body / read-only loads and pure invariant ops inside [in_lp].
+local mark_hoistable(
+    f: IrFunc,
+    hdr: int,
+    pre: int,
+    in_lp: [int],
+    dom: DomTree,
+    fn_cnt: int,
+    ext_names: [Utf8String],
+) -> ([int], int, int) {
+    (n, bmap, taint) = (f.ops.len, licm_build_bmap(f), ir_propagate_secret(f));
+    mo = licm_prederef_max_off(f, dom, bmap, pre, in_lp);
+    res = loop pass {
+        initial .hoist = fill_ints(n, 0);
+        initial .n_ld = 0;
+        initial .n_op = 0;
+        initial .go = true;
+        while pass < n + 1 && go;
+        st = loop i {
+            initial .h = hoist;
+            initial .cl = n_ld;
+            initial .co = n_op;
+            initial .chg = false;
+            while i < n;
+            blk = gi(bmap, i, NK[#none]);
+            sec = gi(f.secret, i, 0) != 0 || gi(taint, i, 0) != 0;
+            if gi(h, i, 0) == 0 && gi(in_lp, blk, 0) == 1 && !sec {
+                op = gi(f.ops, i, NK[#none]);
+                pure = is_pure_hoist_op(op, blk, hdr);
+                ld = nb_is_load(op);
+                if pure || ld {
+                    u0 = gi(f.a0, i, NK[#none]);
+                    ok0 = !ir_uses_a0(op) || vreg_inv(u0, n, pre, in_lp, bmap, dom, h);
+                    ok1 = !ir_uses_a1(op) || vreg_inv(gi(f.a1, i, NK[#none]), n, pre, in_lp, bmap, dom, h);
+                    ok2 = !ir_uses_a2(op) || vreg_inv(gi(f.a2, i, NK[#none]), n, pre, in_lp, bmap, dom, h);
+                    if ok0 && ok1 && ok2 {
+                        off = gi(f.imm, i, 0);
+                        can_ld = ld
+                            && nb_load_trap_free(f, mo, blk, hdr, u0, off)
+                            && load_clobber_free(f, dom, bmap, pre, in_lp, fn_cnt, ext_names, u0, off);
+                        if pure || can_ld {
+                            h' = si(h, i, if can_ld then 2 else 1);
+                            cl' = cl + (if can_ld then 1 else 0);
+                            co' = co + (if pure then 1 else 0);
+                            chg' = true;
+                        };
+                    };
+                };
+            };
+        };
+        (hoist', n_ld', n_op', go') = (st.h, st.cl, st.co, st.chg);
+    };
+    (res.hoist, res.n_ld, res.n_op)
+}
+
+/// Phase 1: Hoists outer-body `i` coordinate loads and read-only invariant loads across all natural loops.
+local hoist_outer_loads_fn(f0: IrFunc, fn_cnt: int, ext_names: [Utf8String]) -> (IrFunc, int, int, int) {
+    res = loop rd {
+        initial .cur = f0;
+        initial .la = 0;
+        initial .hl = 0;
+        initial .ho = 0;
+        initial .go = true;
+        while rd < NK[#max_hoist_rounds] && go;
+        step = match ir_build_dom_tree(cur) {
+            #invalidIr -> (cur, la, hl, ho, false),
+            dom -> {
+                (nb, edges) = (cur.num_blocks, licm_build_edges(cur));
+                r = loop idx {
+                    initial .f = cur;
+                    initial .l_cnt = la;
+                    initial .ld_cnt = hl;
+                    initial .op_cnt = ho;
+                    initial .chg = false;
+                    while idx < nb;
+                    hdr = nb - 1 - idx;
+                    if hdr > 0 && gi(dom.tin, hdr, 0) > 0 {
+                        (in_lp, has_be) = licm_collect_nat_loop(nb, dom, edges, hdr);
+                        pre = if has_be then licm_find_preheader(
+                            f,
+                            dom,
+                            edges,
+                            hdr,
+                            in_lp,
+                            true,
+                        ) else NK[#none];
+                        if pre >= 0 {
+                            l_cnt' = l_cnt + 1;
+                            (hm, nl, no) = mark_hoistable(f, hdr, pre, in_lp, dom, fn_cnt, ext_names);
+                            if nl > 0 {
+                                cand = licm_apply_hoist(f, pre, hm);
+                                if ir_validate(cand) is [int] {
+                                    (f', ld_cnt', op_cnt', chg') = (cand, ld_cnt + nl, op_cnt + no, true);
+                                };
+                            };
+                        };
+                    };
+                };
+                (r.f, r.l_cnt, r.ld_cnt, r.op_cnt, r.chg)
+            },
+        };
+        (cur', la', hl', ho', go') = step;
+    };
+    (res.cur, res.la, res.hl, res.ho)
+}
+
+/// Validates unique preheader, `IR_JMP` backedges, read-only calls, and unique single-pred exit block.
+local check_accum_loop(
+    f: IrFunc,
+    bmap: [int],
+    dom: DomTree,
+    e: LicmEdges,
+    hdr: int,
+    in_l: [int],
+    fn_cnt: int,
+    ext_names: [Utf8String],
+) -> NbLoopCtx | #none {
+    nb = f.num_blocks;
+    pre = licm_find_preheader(f, dom, e, hdr, in_l, true);
+    if pre < 0 || !nb_loop_calls_safe(f, bmap, in_l, fn_cnt, ext_names, NK[#none], false) { #none } else {
+        chk = loop b {
+            initial .ok = true;
+            initial .ec = 0;
+            initial .es = NK[#none];
+            initial .eb = NK[#none];
+            while b < nb && ok;
+            if gi(in_l, b, 0) == 1 {
+                ok' = !(b != hdr && hdr >= b
+                    || licm_has_edge(e, b, hdr) && gi(e.top, b, NK[#none]) != IR[#jmp]);
+                (s0, s1) = (gi(e.s0, b, NK[#none]), gi(e.s1, b, NK[#none]));
+                (e0, e1) = (s0 >= 0 && gi(in_l, s0, 0) == 0, s1 >= 0 && s1 != s0 && gi(in_l, s1, 0) == 0);
+                ec' = ec + (if e0 then 1 else 0) + (if e1 then 1 else 0);
+                (es', eb') = if e1 then (b, s1) else if e0 then (b, s0) else (es, eb);
+            };
+        };
+        bad_ex = !chk.ok
+            || chk.ec != 1
+            || chk.eb <= hdr
+            || !ir_dom_dominates(dom, hdr, chk.eb)
+            || loop p {
+                initial .bad = false;
+                while p < nb && !bad;
+                bad' = p != chk.es && gi(dom.tin, p, 0) > 0 && licm_has_edge(e, p, chk.eb);
+            }.bad;
+        if bad_ex then #none else NbLoopCtx(hdr:, pre:, ex_src: chk.es, ex_blk: chk.eb, in_l:)
+    }
+}
+
+/// Checks if [sb] dominates all backedges to `lc.hdr` (Mode A) or forms an `if`-diamond (Mode B).
+local classify_store_blk(
+    f: IrFunc,
+    dom: DomTree,
+    e: LicmEdges,
+    lc: NbLoopCtx,
+    sb: int,
+    mo: [int],
+    base: int,
+    off: int,
+) -> (bool, int, int) {
+    nb = f.num_blocks;
+    dom_all = loop t {
+        initial .ok = true;
+        while t < nb && ok;
+        ok' = !(gi(lc.in_l, t, 0) == 1
+            && licm_has_edge(e, t, lc.hdr)
+            && (!ir_dom_dominates(dom, sb, t) || sb > t));
+    }.ok;
+    if dom_all && (sb == lc.hdr || lc.ex_src == lc.hdr) { (true, NK[#none], NK[#none]) } else if lc.ex_src
+        == lc.hdr
+        && sb > lc.hdr
+        && gi(e.top, sb, NK[#none]) == IR[#jmp]
+        && nb_load_trap_free(f, mo, sb, lc.hdr, base, off) {
+        mb = gi(e.s0, sb, NK[#none]);
+        if mb <= sb || gi(lc.in_l, mb, 0) == 0 { (false, NK[#none], NK[#none]) } else {
+            mb_dom = loop t {
+                initial .ok = true;
+                while t < nb && ok;
+                ok' = !(gi(lc.in_l, t, 0) == 1
+                    && licm_has_edge(e, t, lc.hdr)
+                    && (!ir_dom_dominates(dom, mb, t) || mb > t));
+            }.ok;
+            ps = loop p {
+                initial .cnt = 0;
+                initial .oth = NK[#none];
+                initial .ok = true;
+                while p < nb && ok;
+                if gi(dom.tin, p, 0) > 0 && licm_has_edge(e, p, mb) {
+                    ok' = gi(lc.in_l, p, 0) == 1
+                        && gi(e.top, p, NK[#none]) == IR[#jmp]
+                        && p > lc.hdr
+                        && p < mb;
+                    cnt' = cnt + 1;
+                    oth' = if p != sb then p else oth;
+                };
+            };
+            if mb_dom && ps.ok && ps.cnt == 2 && ps.oth >= 0 { (true, mb, ps.oth) } else {
+                (false, NK[#none], NK[#none])
+            }
+        }
+    } else { (false, NK[#none], NK[#none]) }
+}
+
+/// Validates alias-freedom and slot-access discipline for accumulator candidate `(base, off, is_f64)`.
+local validate_accum_cand(
+    f: IrFunc,
+    bmap: [int],
+    dom: DomTree,
+    e: LicmEdges,
+    lc: NbLoopCtx,
+    mo: [int],
+    fn_cnt: int,
+    ext_names: [Utf8String],
+    sb: int,
+    base: int,
+    off: int,
+    is_f64: bool,
+) -> (bool, int, int) {
+    pre_t = gi(f.block_start, lc.pre, 0) + gi(f.block_len, lc.pre, 0) - 1;
+    def_b = gi(bmap, base, NK[#none]);
+    inv = base >= 0
+        && def_b >= 0
+        && !nb_is_ro_base(gi(f.ops, base, NK[#none]))
+        && gi(f.secret, base, 0) == 0
+        && gi(lc.in_l, def_b, 0) == 0
+        && ir_dom_dominates(dom, def_b, lc.pre)
+        && base < pre_t;
+    if !inv { (false, NK[#none], NK[#none]) } else {
+        (blk_ok, mb, oth) = classify_store_blk(f, dom, e, lc, sb, mo, base, off);
+        if !blk_ok { (false, NK[#none], NK[#none]) } else {
+            mem_ok = loop i {
+                initial .ok = true;
+                while i < f.ops.len && ok;
+                (b, op) = (gi(bmap, i, NK[#none]), gi(f.ops, i, NK[#none]));
+                if gi(lc.in_l, b, 0) == 1 && (nb_is_load(op) || nb_is_store(op)) {
+                    (ub, uoff) = (gi(f.a0, i, NK[#none]), gi(f.imm, i, 0));
+                    bad_s = gi(f.secret, i, 0) != 0;
+                    if ub == base && uoff == off {
+                        bad_t = (op == IR[#load_f64] || op == IR[#store_f64]) != is_f64;
+                        bad_b = if mb >= 0 { b != sb } else {
+                            nb_is_store(op) && b != sb || nb_is_load(op) && b != lc.hdr && b != sb
+                        };
+                        ok' = !bad_s && !bad_t && !bad_b;
+                    } else {
+                        ok' = !bad_s
+                            && !nb_may_alias(
+                                f,
+                                dom,
+                                bmap,
+                                lc.pre,
+                                fn_cnt,
+                                ext_names,
+                                (base, off),
+                                (ub, uoff),
+                            );
+                    };
+                };
+            }.ok;
+            if mem_ok then (true, mb, oth) else (false, NK[#none], NK[#none])
+        }
+    }
+}
+
+/// Finds the first promotable inner-loop accumulator plan in [f], if any.
+local find_accum_plan(f: IrFunc, fn_cnt: int, ext_names: [Utf8String]) -> NbAccumPlan
+    | #none = match ir_build_block_map(f) {
+    #invalidIr -> #none,
+    bmap -> match ir_build_dom_tree(f) {
+        #invalidIr -> #none,
+        dom -> {
+            (nb, e) = (f.num_blocks, licm_build_edges(f));
+            loop step {
+                initial .found: NbAccumPlan | #none = #none;
+                while step < nb && found is #none;
+                hdr = nb - 1 - step;
+                if hdr > 0 && gi(dom.tin, hdr, 0) > 0 {
+                    (in_l, has_be) = licm_collect_nat_loop(nb, dom, e, hdr);
+                    if has_be {
+                        found' = match check_accum_loop(f, bmap, dom, e, hdr, in_l, fn_cnt, ext_names) {
+                            #none -> #none,
+                            lc -> {
+                                mo = licm_prederef_max_off(f, dom, bmap, lc.pre, in_l);
+                                loop i {
+                                    initial .p: NbAccumPlan | #none = #none;
+                                    while i < f.ops.len && p is #none;
+                                    (sb, op) = (gi(bmap, i, NK[#none]), gi(f.ops, i, NK[#none]));
+                                    if gi(in_l, sb, 0) == 1 && nb_is_store(op) {
+                                        (base, off, is_f64) = (
+                                            gi(f.a0, i, NK[#none]),
+                                            gi(f.imm, i, 0),
+                                            op == IR[#store_f64],
+                                        );
+                                        (ok, mb, oth) = validate_accum_cand(
+                                            f,
+                                            bmap,
+                                            dom,
+                                            e,
+                                            lc,
+                                            mo,
+                                            fn_cnt,
+                                            ext_names,
+                                            sb,
+                                            base,
+                                            off,
+                                            is_f64,
+                                        );
+                                        if ok {
+                                            p' = NbAccumPlan(
+                                                lc:,
+                                                sb:,
+                                                merge_blk: mb,
+                                                other_p: oth,
+                                                base:,
+                                                off:,
+                                                is_f64:,
+                                            );
+                                        };
+                                    };
+                                }.p
+                            },
+                        };
+                    };
+                };
+            }.found
+        },
+    },
+};
+
+/// Phase 2: Sinks inner-loop invariant accumulator load-modify-store chains into header `IR_BLOCK_PARAM`s.
+local sink_inner_accums_fn(f0: IrFunc, fn_cnt: int, ext_names: [Utf8String]) -> (IrFunc, int, int, int) {
+    res = loop step {
+        initial .cur = f0;
+        initial .lp = 0;
+        initial .ss = 0;
+        initial .cs = 0;
+        initial .go = true;
+        while step < NK[#max_promos] && go;
+        (cur', lp', ss', cs', go') = match find_accum_plan(cur, fn_cnt, ext_names) {
+            #none -> (cur, lp, ss, cs, false),
+            plan -> {
+                (cand, lds) = nb_apply_accum_plan(cur, plan);
+                is_c = if plan.merge_blk >= 0 then 1 else 0;
+                if ir_validate(cand) is [int] { (cand, lp + lds, ss + 1, cs + is_c, true) } else {
+                    (cur, lp, ss, cs, false)
+                }
+            },
+        };
+    };
+    (res.cur, res.lp, res.ss, res.cs)
+}
+
+/// Runs outer-body `i` coordinate load hoisting and inner-loop accumulator sinking on one [IrFunc].
+optimize_nbody_outer_licm_fn(irf: IrFunc, fn_cnt: int, ext_names: [Utf8String]) -> (IrFunc, NbodyLicmStats) {
+    if irf.cryptosafe {
+        (irf, nbody_licm_stats_zero() with { fns_skipped_cryptosafe = 1 })
+    } else if irf.ops.len == 0 || irf.num_blocks <= 0 { (irf, nbody_licm_stats_zero()) } else {
+        (f1, la, hl, ho) = hoist_outer_loads_fn(irf, fn_cnt, ext_names);
+        (f2, lp, ss, cs) = sink_inner_accums_fn(f1, fn_cnt, ext_names);
+        (
+            f2,
+            NbodyLicmStats(
+                loops_analyzed: la,
+                outer_loads_hoisted: hl,
+                addr_ops_hoisted: ho,
+                accum_loads_promoted: lp,
+                accum_stores_sunk: ss,
+                cond_accums_sunk: cs,
+                fns_skipped_cryptosafe: 0,
+            ),
+        )
+    }
+}
+
+/// Runs [optimize_nbody_outer_licm_fn] across every `IrFunc` in [irs], aggregating [NbodyLicmStats].
+optimize_nbody_outer_licm_workspace(irs: [IrFunc], fn_cnt: int, ext_names: [Utf8String]) -> (
+    [IrFunc],
+    NbodyLicmStats,
+) {
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = nbody_licm_stats_zero();
+        while i < irs.len;
+        (opt_fn, st) = optimize_nbody_outer_licm_fn(irs[i], fn_cnt, ext_names);
+        (out', tot') = (out.push(opt_fn), nbody_stats_add(tot, st));
+    };
+    (res.out, res.tot)
+}

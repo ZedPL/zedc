@@ -1,0 +1,487 @@
+//! Wave O28 Universal Interprocedural Constant-Arg / Stride / Closure Specialization
+//! (`stage1_driver.ir_opt_ip_const_spec`).
+//!
+//! Pure module (`PortCaps = []`). Provides two fail-closed workspace entrypoints:
+//! 1. `optimize_ip_const_spec_workspace`: Preserves `irs.len == fns.len` for 1-line integration into
+//!    `ir_opt_pipeline.zed`. Combines fixed-point uniform IPCP (including self-recursive invariant
+//!    pass-through) with multi-value callsite partial-evaluation specialization & clone-inlining under a
+//!    tight code-size budget.
+//! 2. `optimize_ip_const_spec_clones_workspace`: Full interprocedural PE function cloning with deterministic
+//!    `ipcs_clone_name` symbols, external-symbol shifting, and tight clone-count/op budgets.
+//!
+//! Safety invariants: skips `@cryptosafe` functions verbatim, never specializes `#secret` values, never drops
+//! `IR_INT_RC_GUARD`/`s1_int_drop` or reorders `s1_rc_drop`, and gates every rewrite via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc};
+import ir_validate.{ir_build_block_map, ir_validate};
+import stage1_driver.ir_opt_ip_const_spec_helpers.{
+    CK,
+    CallSiteSpec,
+    IpConstSpecStats,
+    ipcs_callee_ret_ok,
+    ipcs_classify_const,
+    ipcs_collect_addr_taken,
+    ipcs_extract_callsite,
+    ipcs_inline_spec_call,
+    ipcs_is_dir_call,
+    ipcs_param_count,
+    ipcs_param_value_mask,
+    ipcs_shift_ext_syms,
+    ipcs_specialize_fn,
+    ipcs_stats_add,
+    ipcs_stats_zero,
+};
+import stage1_driver.ir_opt_pipeline_ext.{pgo_ws_acyclic_levels};
+import stage1_driver.lower_frames.{ExtPool};
+import stage1_driver.types.{FnSig};
+
+local BUDGET = {
+    #max_callee_ops -> 480,
+    #max_callee_blks -> 28,
+    #max_caller_ops -> 5200,
+    #max_added_per_caller -> 2400,
+    #max_total_added_ops -> 12000,
+    #max_sites_per_caller -> 14,
+    #max_clones_per_fn -> 6,
+    #max_total_clones -> 32,
+    #max_total_clone_ops -> 8000,
+};
+
+local has_self_call(f: IrFunc, idx: int) -> bool = loop i {
+    initial .h = false;
+    while i < f.ops.len && !h;
+    h' = ipcs_is_dir_call(gi(f.ops, i, -1)) && gi(f.a0, i, -1) == idx;
+}.h;
+
+// --- Stage 1: Fixed-Point Uniform Interprocedural Constant / Stride / Closure Propagation ---
+
+local merge_uniform_call(
+    f: IrFunc,
+    u: int,
+    g_idx: int,
+    ast: int,
+    pc: int,
+    st: [int],
+    kd: [int],
+    vl: [int],
+) -> ([int], [int], [int]) {
+    res = loop k {
+        initial .s = st;
+        initial .kk = kd;
+        initial .vv = vl;
+        while k < pc;
+        av = gi(f.call_args, ast + k, -1);
+        cur = gi(s, k, 0);
+        if cur != 2 && !(u == g_idx && av == k) {
+            (ck, cv) = ipcs_classify_const(f, av);
+            if ck == CK[#none] {
+                s' = si(s, k, 2);
+            } else if cur == 0 {
+                (s', kk', vv') = (si(s, k, 1), si(kk, k, ck), si(vv, k, cv));
+            } else if gi(kk, k, 0) != ck || gi(vv, k, 0) != cv {
+                s' = si(s, k, 2);
+            };
+        };
+    };
+    (res.s, res.kk, res.vv)
+}
+
+local analyze_uniform_callee(irs: [IrFunc], g_idx: int, pc: int) -> ([int], [int], int) {
+    sc = loop u {
+        initial .st = fill_ints(pc, 0);
+        initial .kd = fill_ints(pc, 0);
+        initial .vl = fill_ints(pc, 0);
+        initial .ext = 0;
+        initial .bad = false;
+        while u < irs.len && !bad;
+        f = irs[u];
+        r = loop i {
+            initial .s = st;
+            initial .kk = kd;
+            initial .vv = vl;
+            initial .ec = ext;
+            initial .bd = false;
+            while i < f.ops.len && !bd;
+            if ipcs_is_dir_call(gi(f.ops, i, -1)) && gi(f.a0, i, -1) == g_idx {
+                if gi(f.a2, i, -1) != pc {
+                    bd' = true;
+                } else {
+                    (ns, nk, nv) = merge_uniform_call(f, u, g_idx, gi(f.a1, i, 0), pc, s, kk, vv);
+                    (s', kk', vv', ec') = (ns, nk, nv, ec + (if u != g_idx then 1 else 0));
+                };
+            };
+        };
+        (st', kd', vl', ext', bad') = (r.s, r.kk, r.vv, r.ec, r.bd);
+    };
+    if sc.bad || sc.ext == 0 { (fill_ints(pc, 0), fill_ints(pc, 0), 0) } else {
+        fin = loop k {
+            initial .fk = fill_ints(pc, 0);
+            initial .cnt = 0;
+            while k < pc;
+            if gi(sc.st, k, 0) == 1 && gi(sc.kd, k, 0) != CK[#none] {
+                (fk', cnt') = (si(fk, k, gi(sc.kd, k, 0)), cnt + 1);
+            };
+        };
+        (fin.fk, sc.vl, fin.cnt)
+    }
+}
+
+local run_uniform_ipcp_round(fns: [FnSig], irs: [IrFunc], at: [int]) -> ([IrFunc], IpConstSpecStats) {
+    n = irs.len;
+    res = loop g_idx {
+        initial .out: [IrFunc] = [];
+        initial .st = ipcs_stats_zero();
+        while g_idx < n;
+        (g, sig) = (irs[g_idx], fns[g_idx]);
+        if g.cryptosafe || sig.is_cryptosafe {
+            (out', st') = (out.push(g), st with { cryptosafe_skipped = st.cryptosafe_skipped + 1 });
+        } else if !sig.is_local || gi(at, g_idx, 1) != 0 {
+            out' = out.push(g);
+        } else {
+            pc = ipcs_param_count(g);
+            (fk, fv, cnt) = if pc > 0 then analyze_uniform_callee(irs, g_idx, pc) else ([], [], 0);
+            if cnt == 0 {
+                out' = out.push(g);
+            } else {
+                (sp, dv) = ipcs_specialize_fn(g, fk, fv, n);
+                if sp.ops.len != g.ops.len || dv > 0 {
+                    (out', st') = (
+                        out.push(sp),
+                        st with {
+                            uniform_params_spec = st.uniform_params_spec + cnt,
+                            uniform_fns_spec = st.uniform_fns_spec + 1,
+                            closures_devirt = st.closures_devirt + dv,
+                        },
+                    );
+                } else {
+                    out' = out.push(g);
+                };
+            };
+        };
+    };
+    (res.out, res.st)
+}
+
+// --- Stage 2A: Callsite Partial-Evaluation Specialization (Preserves `irs.len == fns.len`) ---
+
+local collect_caller_spec_sites(
+    fns: [FnSig],
+    irs: [IrFunc],
+    u: int,
+    pcs: [int],
+    vmasks: [int],
+    acyc: [int],
+    rem_total: int,
+) -> [CallSiteSpec] {
+    f = irs[u];
+    if f.cryptosafe || fns[u].is_cryptosafe || f.ops.len >= BUDGET[#max_caller_ops] { [] } else {
+        loop i {
+            initial .sites: [CallSiteSpec] = [];
+            initial .added = 0;
+            while i < f.ops.len && sites.len < BUDGET[#max_sites_per_caller];
+            op = gi(f.ops, i, -1);
+            if (op == IR[#call] || op == IR[#call_word]) && gi(f.imm, i, 0) == 0 {
+                g_idx = gi(f.a0, i, -1);
+                ok_g = g_idx >= 0
+                    && g_idx < irs.len
+                    && g_idx != u
+                    && gi(acyc, g_idx, 0) != 0
+                    && !irs[g_idx].cryptosafe
+                    && !fns[g_idx].is_cryptosafe;
+                if ok_g {
+                    g = irs[g_idx];
+                    cost = g.ops.len;
+                    ok_sz = cost > 0
+                        && cost <= BUDGET[#max_callee_ops]
+                        && g.num_blocks <= BUDGET[#max_callee_blks]
+                        && f.ops.len + added + cost <= BUDGET[#max_caller_ops]
+                        && added + cost <= BUDGET[#max_added_per_caller]
+                        && added + cost <= rem_total
+                        && ipcs_callee_ret_ok(g, op == IR[#call_word]);
+                    if ok_sz {
+                        (hit, cs) = ipcs_extract_callsite(
+                            f,
+                            i,
+                            g,
+                            g_idx,
+                            fns[g_idx].export_name,
+                            gi(pcs, g_idx, 0),
+                            gi(vmasks, g_idx, 0),
+                        );
+                        if hit {
+                            (sites', added') = (sites.push(cs), added + cost);
+                        };
+                    };
+                };
+            };
+        }.sites
+    }
+}
+
+local apply_caller_spec_sites(f0: IrFunc, snap: [IrFunc], sites: [CallSiteSpec]) -> (
+    IrFunc,
+    int,
+    int,
+    int,
+    int,
+) {
+    res = loop k {
+        initial .cur = f0;
+        initial .rew = 0;
+        initial .cln = 0;
+        initial .dv = 0;
+        initial .added = 0;
+        initial .seen: Map(Utf8String, int) = Map();
+        while k < sites.len;
+        s = sites[sites.len - 1 - k];
+        cop = gi(cur.ops, s.ci, -1);
+        ok_c = s.ci >= 0
+            && s.ci < cur.ops.len
+            && (cop == IR[#call] || cop == IR[#call_word])
+            && gi(cur.a0, s.ci, -1) == s.callee;
+        if ok_c {
+            match ir_build_block_map(cur) {
+                #invalidIr -> {},
+                vb -> {
+                    cb = gi(vb, s.ci, -1);
+                    if cb >= 0 {
+                        (g_sp, dvc) = ipcs_specialize_fn(snap[s.callee], s.kinds, s.vals, snap.len);
+                        cand = ipcs_inline_spec_call(cur, cb, s.ci, g_sp);
+                        if ir_validate(cand) is [int] {
+                            new_c = if seen.contains(s.cname) then 0 else 1;
+                            (cur', rew', cln', dv', added', seen') = (
+                                cand,
+                                rew + 1,
+                                cln + new_c,
+                                dv + dvc,
+                                added + (cand.ops.len - cur.ops.len),
+                                seen.set(s.cname, 1),
+                            );
+                        };
+                    };
+                },
+            };
+        };
+    };
+    (res.cur, res.rew, res.cln, res.dv, res.added)
+}
+
+local run_pe_inline_round(fns: [FnSig], irs: [IrFunc], rem_budget: int) -> ([IrFunc], IpConstSpecStats, int) {
+    n = irs.len;
+    (_, _, alive, _, _) = pgo_ws_acyclic_levels(irs);
+    acyc = for i in 0..<n { if gi(alive, i, 1) == 0 && !has_self_call(irs[i], i) then 1 else 0 };
+    pcs = for i in 0..<n { ipcs_param_count(irs[i]) };
+    vmasks = for i in 0..<n { ipcs_param_value_mask(irs[i], gi(pcs, i, 0), n) };
+    res = loop u {
+        initial .out: [IrFunc] = [];
+        initial .st = ipcs_stats_zero();
+        initial .rem = rem_budget;
+        while u < n;
+        sites = if rem > 0 then collect_caller_spec_sites(fns, irs, u, pcs, vmasks, acyc, rem) else [];
+        if sites.len == 0 {
+            out' = out.push(irs[u]);
+        } else {
+            (nf, rew, cln, dv, add) = apply_caller_spec_sites(irs[u], irs, sites);
+            (out', st', rem') = (
+                out.push(nf),
+                st with {
+                    clones_created = st.clones_created + cln,
+                    callsites_rewritten = st.callsites_rewritten + rew,
+                    closures_devirt = st.closures_devirt + dv,
+                },
+                if rem > add then rem - add else 0,
+            );
+        };
+    };
+    (res.out, res.st, res.rem)
+}
+
+/// Runs Wave O28 interprocedural constant-arg / stride / closure specialization across [irs] while preserving
+/// `irs.len == fns.len` for direct integration into `ir_opt_pipeline.zed`.
+optimize_ip_const_spec_workspace(fns: [FnSig], irs: [IrFunc], _exts: ExtPool) -> (
+    [IrFunc],
+    IpConstSpecStats,
+) {
+    if fns.len != irs.len || irs.len == 0 { (irs, ipcs_stats_zero()) } else {
+        at = ipcs_collect_addr_taken(irs);
+        (u1, st1) = run_uniform_ipcp_round(fns, irs, at);
+        (u2, st2) = if st1.uniform_fns_spec > 0 { run_uniform_ipcp_round(fns, u1, at) } else {
+            (u1, ipcs_stats_zero())
+        };
+        (p1, sp1, rem1) = run_pe_inline_round(fns, u2, BUDGET[#max_total_added_ops]);
+        (p2, sp2, _) = if sp1.callsites_rewritten > 0 && rem1 > 0 {
+            run_pe_inline_round(fns, p1, rem1)
+        } else { (p1, ipcs_stats_zero(), rem1) };
+        st_all = ipcs_stats_add(
+            ipcs_stats_add(st1, st2 with { cryptosafe_skipped = 0 }),
+            ipcs_stats_add(sp1, sp2),
+        );
+        (p2, st_all)
+    }
+}
+
+// --- Stage 2B: Standalone Interprocedural Function Cloning (`([FnSig], [IrFunc])`) ---
+
+local struct ClonePlan {
+    c_sigs: [FnSig],
+    c_irs: [IrFunc],
+    by_name: Map(Utf8String, int),
+    per_fn: [int],
+    total_ops: int,
+    dv_cnt: int,
+}
+
+local plan_clones_for_ws(fns: [FnSig], irs: [IrFunc]) -> ClonePlan {
+    n = irs.len;
+    pcs = for i in 0..<n { ipcs_param_count(irs[i]) };
+    vmasks = for i in 0..<n { ipcs_param_value_mask(irs[i], gi(pcs, i, 0), n) };
+    loop u {
+        initial .pl = ClonePlan(
+            c_sigs: [],
+            c_irs: [],
+            by_name: Map(),
+            per_fn: fill_ints(n, 0),
+            total_ops: 0,
+            dv_cnt: 0,
+        );
+        while u < n && pl.c_irs.len < BUDGET[#max_total_clones];
+        f = irs[u];
+        if !f.cryptosafe && !fns[u].is_cryptosafe {
+            pl' = loop i {
+                initial .p = pl;
+                while i < f.ops.len && p.c_irs.len < BUDGET[#max_total_clones];
+                if ipcs_is_dir_call(gi(f.ops, i, -1)) && gi(f.imm, i, 0) == 0 {
+                    g_idx = gi(f.a0, i, -1);
+                    ok_g = g_idx >= 0
+                        && g_idx < n
+                        && !irs[g_idx].cryptosafe
+                        && !fns[g_idx].is_cryptosafe
+                        && irs[g_idx].ops.len <= BUDGET[#max_callee_ops]
+                        && gi(p.per_fn, g_idx, 0) < BUDGET[#max_clones_per_fn];
+                    if ok_g {
+                        (hit, cs) = ipcs_extract_callsite(
+                            f,
+                            i,
+                            irs[g_idx],
+                            g_idx,
+                            fns[g_idx].export_name,
+                            gi(pcs, g_idx, 0),
+                            gi(vmasks, g_idx, 0),
+                        );
+                        if hit && !p.by_name.contains(cs.cname) {
+                            (sp, dv) = ipcs_specialize_fn(irs[g_idx], cs.kinds, cs.vals, n);
+                            if p.total_ops + sp.ops.len <= BUDGET[#max_total_clone_ops] {
+                                cid = n + p.c_irs.len;
+                                nsig = fns[g_idx] with {
+                                    sym_idx = cid,
+                                    name = cs.cname,
+                                    export_name = cs.cname,
+                                    is_local = true,
+                                };
+                                p' = p with {
+                                    c_sigs = p.c_sigs.push(nsig),
+                                    c_irs = p.c_irs.push(sp),
+                                    by_name = p.by_name.set(cs.cname, cid),
+                                    per_fn = si(p.per_fn, g_idx, gi(p.per_fn, g_idx, 0) + 1),
+                                    total_ops = p.total_ops + sp.ops.len,
+                                    dv_cnt = p.dv_cnt + dv,
+                                };
+                            };
+                        };
+                    };
+                };
+            }.p;
+        };
+    }.pl
+}
+
+local rewrite_calls_to_clones(
+    fns: [FnSig],
+    snap: [IrFunc],
+    u: int,
+    pcs: [int],
+    vmasks: [int],
+    by_name: Map(Utf8String, int),
+    old_n: int,
+    delta: int,
+) -> (IrFunc, int) {
+    f1 = ipcs_shift_ext_syms(snap[u], old_n, delta);
+    if f1.cryptosafe || fns[u].is_cryptosafe { (f1, 0) } else {
+        st = loop i {
+            initial .na0 = f1.a0;
+            initial .rew = 0;
+            while i < f1.ops.len;
+            if ipcs_is_dir_call(gi(f1.ops, i, -1)) && gi(f1.imm, i, 0) == 0 {
+                g_idx = gi(na0, i, -1);
+                if g_idx >= 0 && g_idx < old_n {
+                    (hit, cs) = ipcs_extract_callsite(
+                        f1,
+                        i,
+                        snap[g_idx],
+                        g_idx,
+                        fns[g_idx].export_name,
+                        gi(pcs, g_idx, 0),
+                        gi(vmasks, g_idx, 0),
+                    );
+                    if hit {
+                        match by_name.get(cs.cname) {
+                            #notFound -> {},
+                            cid -> {
+                                (na0', rew') = (si(na0, i, cid), rew + 1);
+                            },
+                        };
+                    };
+                };
+            };
+        };
+        cand = f1 with { a0 = st.na0 };
+        if st.rew > 0 && ir_validate(cand) is [int] then (cand, st.rew) else (f1, 0)
+    }
+}
+
+/// Runs full interprocedural PE cloning, appending deduplicated specialized clones with deterministic
+/// `ipcs_clone_name` symbols to `(fns, irs)` and shifting external symbol indices accordingly.
+optimize_ip_const_spec_clones_workspace(fns: [FnSig], irs: [IrFunc], _exts: ExtPool) -> (
+    [FnSig],
+    [IrFunc],
+    IpConstSpecStats,
+) {
+    if fns.len != irs.len || irs.len == 0 { (fns, irs, ipcs_stats_zero()) } else {
+        at = ipcs_collect_addr_taken(irs);
+        (u1, st1) = run_uniform_ipcp_round(fns, irs, at);
+        pl = plan_clones_for_ws(fns, u1);
+        delta = pl.c_irs.len;
+        if delta == 0 { (fns, u1, st1) } else {
+            old_n = u1.len;
+            pcs = for i in 0..<old_n { ipcs_param_count(u1[i]) };
+            vmasks = for i in 0..<old_n { ipcs_param_value_mask(u1[i], gi(pcs, i, 0), old_n) };
+            rw = loop u {
+                initial .out: [IrFunc] = [];
+                initial .tot_rew = 0;
+                while u < old_n;
+                (nf, rc) = rewrite_calls_to_clones(fns, u1, u, pcs, vmasks, pl.by_name, old_n, delta);
+                (out', tot_rew') = (out.push(nf), tot_rew + rc);
+            };
+            cl_shifted = for k in 0..<delta { ipcs_shift_ext_syms(pl.c_irs[k], old_n, delta) };
+            all_sigs = loop k {
+                initial .s = fns;
+                while k < delta;
+                s' = s.push(pl.c_sigs[k]);
+            }.s;
+            all_irs = loop k {
+                initial .a = rw.out;
+                while k < delta;
+                a' = a.push(cl_shifted[k]);
+            }.a;
+            st_fin = st1 with {
+                clones_created = delta,
+                callsites_rewritten = rw.tot_rew,
+                closures_devirt = st1.closures_devirt + pl.dv_cnt,
+            };
+            (all_sigs, all_irs, st_fin)
+        }
+    }
+}

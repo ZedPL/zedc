@@ -1,0 +1,431 @@
+//! Helper analyses and pattern matchers for Wave O28 Semiring Factoring & Tropical Select pass
+//! (`PortCaps = []`).
+//!
+//! Pure, fail-closed helpers over SSA Low-ZIR (`IrFunc`):
+//! - Exact-integer (`TY_I64`, `imm == 0`, untainted) distributive factoring pattern matcher:
+//!   `a*b +/- a*c -> a*(b +/- c)`, `(a&b)|(a&c) -> a&(b|c)`, `(a|b)&(a|c) -> a|(b&c)`,
+//!   `(a&b)^(a&c) -> a&(b^c)`, `(b<<k) +/- (c<<k) -> (b +/- c)<<k`. NEVER matches `f64` or checked ints.
+//! - Pure `i64` CFG-diamond recognizer for branchless `IR_SELECT` / `cmov` if-conversion.
+//! - Tropical `min`/`max` `IR_SELECT` canonicalizer (idempotence, boolean-select condition unwrap,
+//!   negated-cmp swap, nested tropical `min`/`max` absorption).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY};
+
+/// Maximum pure unchecked `i64` instructions allowed per diamond arm for branchless `IR_SELECT` hoisting.
+SEMIRING_MAX_ARM_OPS = 2;
+
+/// Maximum `IR_BLOCK_PARAM` phis merged by a single diamond-to-`IR_SELECT` conversion.
+SEMIRING_MAX_PHIS = 4;
+
+/// Summary counters returned by [optimize_semiring_factor_fn] and [optimize_semiring_factor_workspace].
+struct SemiringStats {
+    dist_factored: int,
+    diamonds_ifconv: int,
+    selects_canonicalized: int,
+    fns_optimized: int,
+    fns_skipped_cryptosafe: int,
+}
+
+/// Returns a zeroed [SemiringStats] record.
+semiring_stats_zero() -> SemiringStats = SemiringStats(
+    dist_factored: 0,
+    diamonds_ifconv: 0,
+    selects_canonicalized: 0,
+    fns_optimized: 0,
+    fns_skipped_cryptosafe: 0,
+);
+
+/// Adds two [SemiringStats] records component-wise.
+add_semiring_stats(a: SemiringStats, b: SemiringStats) -> SemiringStats = SemiringStats(
+    dist_factored: a.dist_factored + b.dist_factored,
+    diamonds_ifconv: a.diamonds_ifconv + b.diamonds_ifconv,
+    selects_canonicalized: a.selects_canonicalized + b.selects_canonicalized,
+    fns_optimized: a.fns_optimized + b.fns_optimized,
+    fns_skipped_cryptosafe: a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+);
+
+/// Matched exact-integer distributive factoring site replacing `outer(m0, m1)` with
+/// `new_outer(a, new_inner(b, c))` (or `shl(new_inner(b, c), a)` when [is_shl_rhs] is true).
+struct DistSite {
+    found: bool,
+    idx: int,
+    m0: int,
+    m1: int,
+    new_inner_op: int,
+    new_outer_op: int,
+    a: int,
+    b: int,
+    c: int,
+    is_shl_rhs: bool,
+}
+
+/// Returns an empty non-matching [DistSite].
+dist_site_none() -> DistSite = DistSite(
+    found: false,
+    idx: -1,
+    m0: -1,
+    m1: -1,
+    new_inner_op: -1,
+    new_outer_op: -1,
+    a: -1,
+    b: -1,
+    c: -1,
+    is_shl_rhs: false,
+);
+
+/// Returns true iff instruction [i] is an unchecked, untainted `TY_I64` operation.
+is_pure_unchecked_i64(f: IrFunc, taint: [int], i: int) -> bool = i >= 0
+    && i < f.ops.len
+    && gi(f.types, i, -1) == TY[#i64]
+    && gi(f.imm, i, 0) == 0
+    && gi(taint, i, 0) == 0;
+
+local match_comm_common(f: IrFunc, idx: int, m0: int, m1: int, inner_op: int, outer_op: int) -> DistSite {
+    (x0, y0) = (gi(f.a0, m0, -1), gi(f.a1, m0, -1));
+    (x1, y1) = (gi(f.a0, m1, -1), gi(f.a1, m1, -1));
+    if x0 >= 0 && x0 == x1 {
+        DistSite(
+            found: true,
+            idx:,
+            m0:,
+            m1:,
+            new_inner_op: outer_op,
+            new_outer_op: inner_op,
+            a: x0,
+            b: y0,
+            c: y1,
+            is_shl_rhs: false,
+        )
+    } else if x0 >= 0 && x0 == y1 {
+        DistSite(
+            found: true,
+            idx:,
+            m0:,
+            m1:,
+            new_inner_op: outer_op,
+            new_outer_op: inner_op,
+            a: x0,
+            b: y0,
+            c: x1,
+            is_shl_rhs: false,
+        )
+    } else if y0 >= 0 && y0 == x1 {
+        DistSite(
+            found: true,
+            idx:,
+            m0:,
+            m1:,
+            new_inner_op: outer_op,
+            new_outer_op: inner_op,
+            a: y0,
+            b: x0,
+            c: y1,
+            is_shl_rhs: false,
+        )
+    } else if y0 >= 0 && y0 == y1 {
+        DistSite(
+            found: true,
+            idx:,
+            m0:,
+            m1:,
+            new_inner_op: outer_op,
+            new_outer_op: inner_op,
+            a: y0,
+            b: x0,
+            c: x1,
+            is_shl_rhs: false,
+        )
+    } else { dist_site_none() }
+}
+
+/// Matches exact-integer distributive factoring at instruction [i] when both inner ops are single-use. Never
+/// matches `f64`, checked BigInt (`imm != 0`), or `#secret`-tainted instructions.
+match_distributive_factor(f: IrFunc, taint: [int], uses: [int], i: int) -> DistSite {
+    if !is_pure_unchecked_i64(f, taint, i) { dist_site_none() } else {
+        op = gi(f.ops, i, -1);
+        (m0, m1) = (gi(f.a0, i, -1), gi(f.a1, i, -1));
+        ok_kids = m0 >= 0
+            && m1 >= 0
+            && m0 != m1
+            && gi(uses, m0, 0) == 1
+            && gi(uses, m1, 0) == 1
+            && is_pure_unchecked_i64(f, taint, m0)
+            && is_pure_unchecked_i64(f, taint, m1);
+        if !ok_kids { dist_site_none() } else {
+            (op0, op1) = (gi(f.ops, m0, -1), gi(f.ops, m1, -1));
+            if (op == IR[#add] || op == IR[#sub]) && op0 == IR[#mul] && op1 == IR[#mul] {
+                match_comm_common(f, i, m0, m1, IR[#mul], op)
+            } else if (op == IR[#add] || op == IR[#sub]) && op0 == IR[#shl] && op1 == IR[#shl] {
+                (b, k0, c, k1) = (gi(f.a0, m0, -1), gi(f.a1, m0, -1), gi(f.a0, m1, -1), gi(f.a1, m1, -1));
+                if k0 >= 0 && k0 == k1 {
+                    DistSite(
+                        found: true,
+                        idx: i,
+                        m0:,
+                        m1:,
+                        new_inner_op: op,
+                        new_outer_op: IR[#shl],
+                        a: k0,
+                        b:,
+                        c:,
+                        is_shl_rhs: true,
+                    )
+                } else { dist_site_none() }
+            } else if (op == IR[#or] || op == IR[#xor]) && op0 == IR[#and] && op1 == IR[#and] {
+                match_comm_common(f, i, m0, m1, IR[#and], op)
+            } else if op == IR[#and] && op0 == IR[#or] && op1 == IR[#or] {
+                match_comm_common(f, i, m0, m1, IR[#or], op)
+            } else { dist_site_none() }
+        }
+    }
+}
+
+/// Computes incoming CFG predecessor count for each basic block of [f].
+compute_pred_counts(f: IrFunc) -> [int] {
+    nb = f.num_blocks;
+    loop b {
+        initial .pc = fill_ints(nb, 0);
+        while b < nb;
+        bl = gi(f.block_len, b, 0);
+        if bl > 0 {
+            ti = gi(f.block_start, b, 0) + bl - 1;
+            op = gi(f.ops, ti, -1);
+            if op == IR[#jmp] {
+                tgt = gi(f.a0, ti, -1);
+                if tgt >= 0 && tgt < nb {
+                    pc' = si(pc, tgt, gi(pc, tgt, 0) + 1);
+                };
+            } else if op == IR[#br_if] {
+                (t0, t1) = (gi(f.a1, ti, -1), gi(f.a2, ti, -1));
+                p1 = if t0 >= 0 && t0 < nb then si(pc, t0, gi(pc, t0, 0) + 1) else pc;
+                pc' = if t1 >= 0 && t1 < nb then si(p1, t1, gi(p1, t1, 0) + 1) else p1;
+            };
+        };
+    }.pc
+}
+
+/// Returns true iff instruction [idx] is a pure, trap-free, side-effect-free `i64` arm op safe to hoist.
+local is_cheap_pure_arm_op(f: IrFunc, taint: [int], idx: int) -> bool {
+    op = gi(f.ops, idx, -1);
+    ok_op = op == IR[#const_i64]
+        || op == IR[#add]
+        || op == IR[#sub]
+        || op == IR[#and]
+        || op == IR[#or]
+        || op == IR[#xor]
+        || op == IR[#neg]
+        || op == IR[#shl]
+        || op == IR[#sar]
+        || op == IR[#shr]
+        || op == IR[#cmp]
+        || op == IR[#select];
+    ok_op
+        && gi(f.types, idx, -1) == TY[#i64]
+        && (op == IR[#const_i64] || gi(f.imm, idx, 0) == 0)
+        && gi(taint, idx, 0) == 0
+}
+
+local arm_body_pure(f: IrFunc, taint: [int], blk: int) -> bool {
+    (bs, bl) = (gi(f.block_start, blk, 0), gi(f.block_len, blk, 0));
+    body_n = bl - 1;
+    if bl <= 0 || body_n > SEMIRING_MAX_ARM_OPS { false } else {
+        loop k {
+            initial .ok = true;
+            while k < body_n && ok;
+            ok' = is_cheap_pure_arm_op(f, taint, bs + k);
+        }.ok
+    }
+}
+
+/// Matched pure `i64` CFG diamond `head -> (t_blk, f_blk) -> m_blk` convertible to branchless `IR_SELECT`.
+struct DiamondSite {
+    found: bool,
+    head: int,
+    cond: int,
+    t_blk: int,
+    f_blk: int,
+    m_blk: int,
+    phi_dsts: [int],
+    t_srcs: [int],
+    f_srcs: [int],
+}
+
+/// Returns an empty non-matching [DiamondSite].
+diamond_site_none() -> DiamondSite = DiamondSite(
+    found: false,
+    head: -1,
+    cond: -1,
+    t_blk: -1,
+    f_blk: -1,
+    m_blk: -1,
+    phi_dsts: [],
+    t_srcs: [],
+    f_srcs: [],
+);
+
+local lookup_phi_src(f: IrFunc, f_st: int, f_len: int, dst: int) -> int = loop k {
+    initial .src = -1;
+    while k < f_len && src < 0;
+    if gi(f.phi_dsts, f_st + k, -1) == dst {
+        src' = gi(f.phi_srcs, f_st + k, -1);
+    };
+}.src;
+
+/// Recognizes a pure `i64` CFG diamond rooted at block [b] suitable for `IR_SELECT` if-conversion.
+find_pure_diamond(f: IrFunc, taint: [int], pred_cnt: [int], b: int) -> DiamondSite {
+    bl = gi(f.block_len, b, 0);
+    ti = gi(f.block_start, b, 0) + bl - 1;
+    if bl <= 0 || gi(f.ops, ti, -1) != IR[#br_if] { diamond_site_none() } else {
+        (cond, tb, fb) = (gi(f.a0, ti, -1), gi(f.a1, ti, -1), gi(f.a2, ti, -1));
+        ok_arms = cond >= 0
+            && gi(taint, cond, 0) == 0
+            && tb > 0
+            && fb > 0
+            && tb != fb
+            && tb != b
+            && fb != b
+            && gi(pred_cnt, tb, 0) == 1
+            && gi(pred_cnt, fb, 0) == 1
+            && arm_body_pure(f, taint, tb)
+            && arm_body_pure(f, taint, fb);
+        if !ok_arms { diamond_site_none() } else {
+            (t_ti, f_ti) = (
+                gi(f.block_start, tb, 0) + gi(f.block_len, tb, 0) - 1,
+                gi(f.block_start, fb, 0) + gi(f.block_len, fb, 0) - 1,
+            );
+            (t_op, f_op) = (gi(f.ops, t_ti, -1), gi(f.ops, f_ti, -1));
+            (mb, f_mb) = (gi(f.a0, t_ti, -1), gi(f.a0, f_ti, -1));
+            (t_ps, t_pl) = (gi(f.a1, t_ti, 0), gi(f.a2, t_ti, 0));
+            (f_ps, f_pl) = (gi(f.a1, f_ti, 0), gi(f.a2, f_ti, 0));
+            ok_merge = t_op == IR[#jmp]
+                && f_op == IR[#jmp]
+                && mb > 0
+                && mb == f_mb
+                && mb > b
+                && mb != tb
+                && mb != fb
+                && gi(pred_cnt, mb, 0) == 2
+                && t_pl >= 1
+                && t_pl <= SEMIRING_MAX_PHIS
+                && t_pl == f_pl;
+            if !ok_merge { diamond_site_none() } else {
+                pair = loop k {
+                    initial .ok = true;
+                    initial .ds: [int] = [];
+                    initial .ts: [int] = [];
+                    initial .fs: [int] = [];
+                    while k < t_pl && ok;
+                    d = gi(f.phi_dsts, t_ps + k, -1);
+                    tsrc = gi(f.phi_srcs, t_ps + k, -1);
+                    fsrc = lookup_phi_src(f, f_ps, f_pl, d);
+                    if d < 0
+                        || tsrc < 0
+                        || fsrc < 0
+                        || gi(f.ops, d, -1) != IR[#block_param]
+                        || gi(f.types, d, -1) != TY[#i64]
+                        || gi(taint, d, 0) != 0 {
+                        ok' = false;
+                    } else {
+                        (ds', ts', fs') = (ds.push(d), ts.push(tsrc), fs.push(fsrc));
+                    };
+                };
+                if !pair.ok { diamond_site_none() } else {
+                    DiamondSite(
+                        found: true,
+                        head: b,
+                        cond:,
+                        t_blk: tb,
+                        f_blk: fb,
+                        m_blk: mb,
+                        phi_dsts: pair.ds,
+                        t_srcs: pair.ts,
+                        f_srcs: pair.fs,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Canonicalization action for an `IR_SELECT` instruction:
+/// - `kind == 0`: no change
+/// - `kind == 1`: replace `IR_SELECT` with alias vreg [alias_v]
+/// - `kind == 2`: rewrite `IR_SELECT` operands to `(new_c, new_t, new_f)`
+struct SelectCanon { kind: int, alias_v: int, new_c: int, new_t: int, new_f: int }
+
+local sel_none() -> SelectCanon = SelectCanon(kind: 0, alias_v: -1, new_c: -1, new_t: -1, new_f: -1);
+
+local is_const_i64_eq(f: IrFunc, v: int, target: int) -> bool = v >= 0
+    && v < f.ops.len
+    && gi(f.ops, v, -1) == IR[#const_i64]
+    && gi(f.imm, v, 0) == target;
+
+local is_bool_producer(f: IrFunc, taint: [int], v: int) -> (bool, int) {
+    if v < 0 || v >= f.ops.len || gi(taint, v, 0) != 0 { (false, -1) } else {
+        op = gi(f.ops, v, -1);
+        if op == IR[#cmp] && gi(f.imm, v, 0) == 0 || op == IR[#fcmp] { (true, v) } else if op == IR[#select]
+            && gi(f.imm, v, 0) == 0
+            && is_const_i64_eq(f, gi(f.a1, v, -1), 1)
+            && is_const_i64_eq(f, gi(f.a2, v, -1), 0) {
+            ic = gi(f.a0, v, -1);
+            if ic >= 0 && gi(taint, ic, 0) == 0 then (true, ic) else (false, -1)
+        } else { (false, -1) }
+    }
+}
+
+local classify_tropical_minmax(f: IrFunc, taint: [int], v: int) -> (int, int, int) {
+    if !is_pure_unchecked_i64(f, taint, v) || gi(f.ops, v, -1) != IR[#select] { (0, -1, -1) } else {
+        (c, t, fv) = (gi(f.a0, v, -1), gi(f.a1, v, -1), gi(f.a2, v, -1));
+        if !is_pure_unchecked_i64(f, taint, c) || gi(f.ops, c, -1) != IR[#cmp] { (0, -1, -1) } else {
+            (ca, cb, cc) = (gi(f.a0, c, -1), gi(f.a1, c, -1), gi(f.a2, c, -1));
+            (lt, gt) = (cc == CC[#l] || cc == CC[#le], cc == CC[#g] || cc == CC[#ge]);
+            if lt && ca == t && cb == fv || gt && ca == fv && cb == t { (1, t, fv) } else if gt
+                && ca == t
+                && cb == fv
+                || lt && ca == fv && cb == t { (2, t, fv) } else { (0, -1, -1) }
+        }
+    }
+}
+
+/// Attempts tropical/boolean `IR_SELECT` canonicalization at instruction [i].
+try_canon_select(f: IrFunc, taint: [int], i: int) -> SelectCanon {
+    if !is_pure_unchecked_i64(f, taint, i) || gi(f.ops, i, -1) != IR[#select] { sel_none() } else {
+        (c, t, fv) = (gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+        if t >= 0 && t == fv { SelectCanon(kind: 1, alias_v: t, new_c: -1, new_t: -1, new_f: -1) } else {
+            (mm_k, _, _) = classify_tropical_minmax(f, taint, i);
+            if mm_k != 0 {
+                (tk, ta, tb) = classify_tropical_minmax(f, taint, t);
+                (fk, fa, fb) = classify_tropical_minmax(f, taint, fv);
+                if tk == mm_k && (ta == fv || tb == fv) {
+                    SelectCanon(kind: 1, alias_v: t, new_c: -1, new_t: -1, new_f: -1)
+                } else if fk == mm_k && (fa == t || fb == t) {
+                    SelectCanon(kind: 1, alias_v: fv, new_c: -1, new_t: -1, new_f: -1)
+                } else { sel_none() }
+            } else if is_pure_unchecked_i64(f, taint, c) && gi(f.ops, c, -1) == IR[#cmp] {
+                (ca, cb, cc) = (gi(f.a0, c, -1), gi(f.a1, c, -1), gi(f.a2, c, -1));
+                if cc != CC[#e] && cc != CC[#ne] { sel_none() } else {
+                    (u, k) = if is_const_i64_eq(f, cb, 0) || is_const_i64_eq(f, cb, 1) {
+                        (ca, gi(f.imm, cb, 0))
+                    } else if is_const_i64_eq(f, ca, 0) || is_const_i64_eq(f, ca, 1) {
+                        (cb, gi(f.imm, ca, 0))
+                    } else { (-1, -1) };
+                    (ok_b, raw_c) = is_bool_producer(f, taint, u);
+                    if !ok_b || raw_c < 0 { sel_none() } else {
+                        keep = cc == CC[#e] && k == 1 || cc == CC[#ne] && k == 0;
+                        SelectCanon(
+                            kind: 2,
+                            alias_v: -1,
+                            new_c: raw_c,
+                            new_t: if keep then t else fv,
+                            new_f: if keep then fv else t,
+                        )
+                    }
+                }
+            } else { sel_none() }
+        }
+    }
+}

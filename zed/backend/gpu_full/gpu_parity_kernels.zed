@@ -1,0 +1,491 @@
+//! Unified pure-Zed SPIR-V 1.6 & CUDA PTX 8.0 (`sm_80`) kernel lowering and parity verifier
+//! (`zed/backend/gpu_full/gpu_parity_kernels.zed`, `PortCaps = []`).
+//!
+//! Emits paired SPIR-V 1.6 compute binary words and CUDA PTX 8.0 text for shared-memory warp-shuffle
+//! reductions, tiled `16x16` matmul, and elementwise `f64` kernels, enforcing `@cryptosafe` rejection on
+//! divergent warp operations and verifying cross-target structural parity via `kernel_verify`.
+
+import kernel_verify.{KvSpirvAudit, kv_verify_spirv_words};
+
+/// Total constant map for `gpu_full/gpu_parity_kernels.zed`.
+local GP = {
+    #spv_magic -> 119734787,
+    #spv_ver_1_6 -> 67072,
+    #spv_gen_zed -> 1514497024,
+    #spv_bound -> 40,
+    #spv_main_word -> 1852400175,
+    #sem_wg_acq_rel -> 264,
+    #warp_size -> 32,
+    #full_warp_mask -> 4294967295,
+    #tile_16 -> 16,
+    #smem_limit_48k -> 49152,
+};
+
+/// Supported GPU parity kernel kinds.
+type GpuParityKind = #warpReduce | #tiledMatmul16 | #elemwiseF64;
+
+/// Fail-closed parity lowering and verification errors.
+type GpuParityError = #invalidSpec
+    | #cryptosafeDivergentWarpOp
+    | #invalidSpirvMagic
+    | #invalidSpirvHeader
+    | #missingSpirvCapability
+    | #missingSpirvMemoryModel
+    | #missingSpirvExecMode
+    | #invalidPtxHeader
+    | #missingPtxSync
+    | #missingPtxShuffle
+    | #parityMismatch
+    | #spirvSoundnessFailed;
+
+/// Kernel lowering configuration for unified SPIR-V 1.6 and PTX 8.0 parity emission.
+struct GpuParitySpec {
+    kind: GpuParityKind,
+    local_x: int,
+    local_y: int,
+    tile_k: int,
+    pad_smem: int,
+    warp_mask: int,
+    is_cryptosafe: bool,
+    warp_uniform: bool,
+    has_divergent_warp_op: bool,
+}
+
+/// Emitted SPIR-V 1.6 binary word stream and matching CUDA PTX 8.0 text bundle.
+struct GpuParityBundle {
+    kind: GpuParityKind,
+    spirv_words: [int],
+    ptx_text: Utf8String,
+    local_threads: int,
+    smem_bytes: int,
+    barrier_count: int,
+    shuffle_count: int,
+    uses_f64: bool,
+}
+
+/// Cross-target SPIR-V 1.6 and PTX 8.0 parity verification report.
+struct GpuParityAudit {
+    spirv_magic: int,
+    spirv_version: int,
+    spirv_cap_count: int,
+    spirv_has_mem_model: bool,
+    spirv_has_exec_mode: bool,
+    local_threads: int,
+    smem_bytes: int,
+    barrier_count: int,
+    shuffle_count: int,
+    uses_f64: bool,
+    ptx_has_v80: bool,
+    ptx_has_sm80: bool,
+    parity_ok: bool,
+}
+
+/// Internal SPIR-V 1.6 structural scan summary.
+local struct SpvScan {
+    caps: int = 0,
+    has_shader: bool = false,
+    has_shfl_cap: bool = false,
+    has_f64_cap: bool = false,
+    has_mm: bool = false,
+    has_em: bool = false,
+    shuffles: int = 0,
+    has_f64_ty: bool = false,
+}
+
+/// Internal PTX 8.0 structural scan summary.
+local struct PtxScan {
+    has_v80: bool = false,
+    has_sm80: bool = false,
+    bars: int = 0,
+    shfls: int = 0,
+    smem: int = 0,
+    has_f64: bool = false,
+}
+
+/// Encodes a SPIR-V instruction header word `(wc << 16) | op`.
+local gp_op(wc: int, op: int) -> int = shl(wc, 16) + op;
+
+/// Bounds-checked element lookup on `[int]` returning [def] when out of range.
+local gp_get(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> @sentinel def;
+
+/// Formats non-negative integer [n] as base-10 ASCII.
+local gp_int_str(n: int) -> Utf8String = if n < 10 { from_codepoint(48 + n mod 10) } else {
+    gp_int_str(n div 10) ++ from_codepoint(48 + n mod 10)
+};
+
+/// Flattens instruction word lists into one contiguous SPIR-V word stream.
+local gp_flat(insns: [[int]]) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < insns.len;
+    out' = out.concat(insns[i]);
+}.out;
+
+/// Converts UTF-8 string [s] into a byte list `[int]`.
+local gp_bytes(s: Utf8String) -> [int] {
+    bs = s.bytes();
+    for i in 0..<bs.len { bs[i] }
+}
+
+/// Counts non-overlapping occurrences of [needle] in `hay[lo..<hi]`.
+local gp_count_sub(hay: [int], lo: int, hi: int, needle: [int]) -> int = if needle.len == 0
+    || hi - lo < needle.len { 0 } else {
+    lim = hi - needle.len;
+    loop {
+        initial p = lo;
+        initial .cnt = 0;
+        while p <= lim;
+        ok = loop k {
+            initial .m = true;
+            while k < needle.len && m;
+            m' = gp_get(hay, p + k, -1) == needle[k];
+        }.m;
+        if ok {
+            cnt' = cnt + 1;
+            p' = p + needle.len;
+        } else {
+            p' = p + 1;
+        };
+    }.cnt
+};
+
+/// Parses an unsigned decimal integer starting at [pos] in `bs[pos..<hi]`.
+local gp_parse_uint(bs: [int], pos: int, hi: int) -> int = loop {
+    initial p = pos;
+    initial .val = 0;
+    while p < hi;
+    c = gp_get(bs, p, 0);
+    if c < 48 || c > 57 {
+        break;
+    };
+    val' = if val > GP[#smem_limit_48k] then GP[#smem_limit_48k] + 1 else val * 10 + (c - 48);
+    p' = p + 1;
+}.val;
+
+/// Returns default validated specification for [kind].
+gp_default_spec(kind: GpuParityKind) -> GpuParitySpec {
+    (lx, ly, tk, pad) = match kind {
+        #warpReduce -> (128, 1, 1, 0),
+        #tiledMatmul16 -> (GP[#tile_16], GP[#tile_16], GP[#tile_16], 1),
+        #elemwiseF64 -> (64, 1, 1, 0),
+    };
+    GpuParitySpec(
+        kind:,
+        local_x: lx,
+        local_y: ly,
+        tile_k: tk,
+        pad_smem: pad,
+        warp_mask: GP[#full_warp_mask],
+        is_cryptosafe: false,
+        warp_uniform: true,
+        has_divergent_warp_op: false,
+    )
+}
+
+/// Validates [spec], rejecting divergent warp ops under `@cryptosafe`, and returns SMEM bytes.
+gp_validate_spec(spec: GpuParitySpec) -> int | GpuParityError {
+    if spec.is_cryptosafe
+        && (!spec.warp_uniform || spec.has_divergent_warp_op || spec.warp_mask != GP[#full_warp_mask]) {
+        #cryptosafeDivergentWarpOp
+    } else if spec.pad_smem < 0 || spec.pad_smem > 4 { #invalidSpec } else {
+        match spec.kind {
+            #warpReduce -> if (spec.local_x == 32
+                || spec.local_x == 64
+                || spec.local_x == 128
+                || spec.local_x == 256)
+                && spec.local_y == 1
+                && spec.warp_mask > 0
+                && spec.warp_mask <= GP[#full_warp_mask] { spec.local_x div GP[#warp_size] * 4 } else {
+                #invalidSpec
+            },
+            #tiledMatmul16 -> if spec.local_x == GP[#tile_16]
+                && spec.local_y == GP[#tile_16]
+                && spec.tile_k == GP[#tile_16] {
+                2 * GP[#tile_16] * (GP[#tile_16] + spec.pad_smem) * 4
+            } else { #invalidSpec },
+            #elemwiseF64 -> if spec.local_x >= GP[#warp_size]
+                && spec.local_x <= 1024
+                && spec.local_x mod GP[#warp_size] == 0
+                && spec.local_y == 1
+                && spec.pad_smem == 0 { 0 } else { #invalidSpec },
+        }
+    }
+}
+
+/// Builds the common SPIR-V 1.6 header, capability, memory model, entry point, and execution mode prefix.
+local gp_spv_prefix(spec: GpuParitySpec) -> [[int]] {
+    hdr = [GP[#spv_magic], GP[#spv_ver_1_6], GP[#spv_gen_zed], GP[#spv_bound], 0];
+    caps = match spec.kind {
+        #warpReduce -> [[gp_op(2, 17), 1], [gp_op(2, 17), 61], [gp_op(2, 17), 65]],
+        #tiledMatmul16 -> [[gp_op(2, 17), 1]],
+        #elemwiseF64 -> [[gp_op(2, 17), 1], [gp_op(2, 17), 10]],
+    };
+    meta = [
+        [gp_op(3, 14), 0, 1],
+        [gp_op(5, 15), 5, 1, GP[#spv_main_word], 0],
+        [gp_op(6, 16), 1, 17, spec.local_x, spec.local_y, 1],
+        [gp_op(2, 19), 2],
+        [gp_op(3, 33), 3, 2],
+        [gp_op(4, 21), 4, 32, 0],
+        [gp_op(3, 22), 5, 32],
+        [gp_op(4, 43), 4, 7, 2],
+        [gp_op(4, 43), 4, 8, 3],
+        [gp_op(4, 43), 4, 9, GP[#sem_wg_acq_rel]],
+        [gp_op(4, 43), 5, 10, 0],
+    ];
+    [hdr].concat(caps).concat(meta)
+}
+
+/// Builds SPIR-V `Workgroup` `f32[len]` shared array declarations (1 or 2 variables).
+local gp_spv_smem_decls(elem_len: int, count: int) -> [[int]] {
+    base = [
+        [gp_op(4, 43), 4, 11, elem_len],
+        [gp_op(4, 28), 12, 5, 11],
+        [gp_op(4, 32), 13, 4, 12],
+        [gp_op(4, 59), 13, 14, 4],
+    ];
+    if count >= 2 then base.concat([[gp_op(4, 59), 13, 15, 4]]) else base
+}
+
+/// Emits SPIR-V 1.6 body instructions for a validated [spec].
+local gp_spv_body(spec: GpuParitySpec) -> [[int]] {
+    fn_open = [[gp_op(5, 54), 2, 1, 0, 3], [gp_op(2, 248), 20]];
+    fn_close = [[gp_op(1, 253)], [gp_op(1, 56)]];
+    bar = [gp_op(4, 224), 7, 7, 9];
+    match spec.kind {
+        #warpReduce -> {
+            ds = [16, 8, 4, 2, 1];
+            dconsts = for i in 0..<ds.len { [gp_op(4, 43), 4, 15 + i, ds[i]] };
+            decls = gp_spv_smem_decls(spec.local_x div GP[#warp_size], 1).concat(dconsts);
+            shfls = loop i {
+                initial .acc: [[int]] = [];
+                initial cur = 10;
+                while i < 5;
+                sid = 21 + i * 2;
+                aid = sid + 1;
+                acc' = acc.concat(
+                    [[gp_op(6, 348), 5, sid, 8, cur, 15 + i], [gp_op(5, 129), 5, aid, cur, sid]],
+                );
+                cur' = aid;
+            }.acc;
+            decls.concat(fn_open).concat(shfls).concat([bar]).concat(fn_close)
+        },
+        #tiledMatmul16 -> {
+            decls = gp_spv_smem_decls(GP[#tile_16] * (GP[#tile_16] + spec.pad_smem), 2);
+            body = [bar, [gp_op(5, 133), 5, 21, 10, 10], [gp_op(5, 129), 5, 22, 10, 21], bar];
+            decls.concat(fn_open).concat(body).concat(fn_close)
+        },
+        #elemwiseF64 -> {
+            decls = [[gp_op(3, 22), 6, 64], [gp_op(5, 43), 6, 11, 0, 0]];
+            body = [[gp_op(5, 133), 6, 21, 11, 11], [gp_op(5, 129), 6, 22, 11, 21]];
+            decls.concat(fn_open).concat(body).concat(fn_close)
+        },
+    }
+}
+
+/// Emits validated SPIR-V 1.6 compute binary words for [spec].
+gp_emit_spirv_words(spec: GpuParitySpec) -> [int] | GpuParityError = match gp_validate_spec(spec) {
+    #invalidSpec -> #invalidSpec,
+    #cryptosafeDivergentWarpOp -> #cryptosafeDivergentWarpOp,
+    _ -> gp_flat(gp_spv_prefix(spec).concat(gp_spv_body(spec))),
+};
+
+/// Emits CUDA PTX 8.0 (`sm_80`) text body for a validated [spec].
+local gp_ptx_body(spec: GpuParitySpec) -> Utf8String {
+    hdr = ".version 8.0\n.target sm_80\n.address_size 64\n\n";
+    match spec.kind {
+        #warpReduce -> {
+            warps = gp_int_str(spec.local_x div GP[#warp_size]);
+            deltas = ["16", "8", "4", "2", "1"];
+            shfl_txt = loop i {
+                initial .s = "";
+                while i < deltas.len;
+                s' = s
+                    ++ "  shfl.sync.down.b32 %f2, %f1, "
+                    ++ deltas[i]
+                    ++ ", 31, 0xffffffff;\n  add.f32 %f1, %f1, %f2;\n";
+            }.s;
+            hdr
+                ++ ".visible .entry zed_warp_reduce_f32(.param .u64 p_in, .param .u64 p_out) {\n"
+                ++ "  .shared .align 4 .f32 warp_sums["
+                ++ warps
+                ++ "];\n  .reg .f32 %f<4>;\n  mov.f32 %f1, 0f00000000;\n"
+                ++ shfl_txt
+                ++ "  bar.sync 0;\n  ret;\n}\n"
+        },
+        #tiledMatmul16 -> {
+            elems = gp_int_str(GP[#tile_16] * (GP[#tile_16] + spec.pad_smem));
+            hdr
+                ++ ".visible .entry zed_tiled_matmul_16x16(.param .u64 p_a, .param .u64 p_b) {\n"
+                ++ "  .shared .align 4 .f32 tileA["
+                ++ elems
+                ++ "];\n  .shared .align 4 .f32 tileB["
+                ++ elems
+                ++ "];\n  .reg .f32 %f<4>;\n  mov.f32 %f0, 0f00000000;\n"
+                ++ "  bar.sync 0;\n  fma.rn.f32 %f0, %f1, %f2, %f0;\n  bar.sync 0;\n  ret;\n}\n"
+        },
+        #elemwiseF64 -> hdr
+            ++ ".visible .entry zed_elemwise_f64(.param .u64 p_in, .param .u64 p_out) {\n"
+            ++ "  .reg .f64 %fd<4>;\n  mov.f64 %fd0, 0d0000000000000000;\n"
+            ++ "  fma.rn.f64 %fd3, %fd1, %fd2, %fd0;\n  ret;\n}\n",
+    }
+}
+
+/// Emits CUDA PTX 8.0 (`sm_80`) text for [spec].
+gp_emit_ptx_text(spec: GpuParitySpec) -> Utf8String | GpuParityError = match gp_validate_spec(spec) {
+    #invalidSpec -> #invalidSpec,
+    #cryptosafeDivergentWarpOp -> #cryptosafeDivergentWarpOp,
+    _ -> gp_ptx_body(spec),
+};
+
+/// Scans SPIR-V 1.6 instruction words for capabilities, memory model, execution mode, shuffles, and `f64`.
+local gp_scan_spirv(words: [int]) -> SpvScan {
+    n = words.len;
+    loop {
+        initial pos = 5;
+        initial .s = SpvScan();
+        while pos < n;
+        w0 = gp_get(words, pos, 0);
+        wc = shr(w0, 16);
+        op = bitAnd(w0, 65535);
+        if wc < 1 || pos + wc > n {
+            break;
+        };
+        if op == 17 && wc >= 2 {
+            cap = gp_get(words, pos + 1, -1);
+            s' = s with {
+                caps = s.caps + 1,
+                has_shader = s.has_shader || cap == 1,
+                has_shfl_cap = s.has_shfl_cap || cap == 65,
+                has_f64_cap = s.has_f64_cap || cap == 10,
+            };
+        } else if op == 14 && wc >= 3 {
+            s' = s with { has_mm = true };
+        } else if op == 16 && wc >= 6 && gp_get(words, pos + 2, -1) == 17 {
+            s' = s with { has_em = true };
+        } else if op == 348 {
+            s' = s with { shuffles = s.shuffles + 1 };
+        } else if op == 22 && wc >= 3 && gp_get(words, pos + 2, 0) == 64 {
+            s' = s with { has_f64_ty = true };
+        };
+        pos' = pos + wc;
+    }.s
+}
+
+/// Computes total `.shared` byte footprint across all `.shared` declarations in PTX byte buffer [bs].
+local gp_ptx_shared_total(bs: [int]) -> int {
+    n = bs.len;
+    tok_sh = gp_bytes(".shared ");
+    tok_f64 = gp_bytes(".f64");
+    tok_f32 = gp_bytes(".f32");
+    loop {
+        initial pos = 0;
+        initial .tot = 0;
+        while pos < n;
+        eol = loop {
+            initial .p = pos;
+            while p < n && gp_get(bs, p, 10) != 10;
+            p' = p + 1;
+        }.p;
+        if gp_count_sub(bs, pos, eol, tok_sh) > 0 {
+            lb = loop {
+                initial .p = pos;
+                while p < eol && gp_get(bs, p, 0) != 91;
+                p' = p + 1;
+            }.p;
+            cnt = if lb + 1 < eol then gp_parse_uint(bs, lb + 1, eol) else 1;
+            eb = if gp_count_sub(bs, pos, eol, tok_f64) > 0 { 8 } else if gp_count_sub(bs, pos, eol, tok_f32)
+                > 0 { 4 } else { 1 };
+            tot' = tot + (if cnt <= 0 then 1 else cnt) * eb;
+        };
+        pos' = if eol < n then eol + 1 else n;
+    }.tot
+}
+
+/// Scans PTX 8.0 text for version, target `sm_80`, barriers, shuffles, SMEM bytes, and `f64` ops.
+local gp_scan_ptx(ptx: Utf8String) -> PtxScan {
+    bs = gp_bytes(ptx);
+    n = bs.len;
+    PtxScan(
+        has_v80: gp_count_sub(bs, 0, n, gp_bytes(".version 8.0")) > 0,
+        has_sm80: gp_count_sub(bs, 0, n, gp_bytes(".target sm_80")) > 0,
+        bars: gp_count_sub(bs, 0, n, gp_bytes("bar.sync")),
+        shfls: gp_count_sub(bs, 0, n, gp_bytes("shfl.sync")),
+        smem: gp_ptx_shared_total(bs),
+        has_f64: gp_count_sub(bs, 0, n, gp_bytes(".f64")) > 0,
+    )
+}
+
+/// Verifies SPIR-V 1.6 words and CUDA PTX 8.0 text for header validity, soundness, and cross-target parity.
+gp_verify_parity(kind: GpuParityKind, spirv_words: [int], ptx_text: Utf8String) -> GpuParityAudit
+    | GpuParityError {
+    if spirv_words.len < 5 || gp_get(spirv_words, 0, 0) != GP[#spv_magic] {
+        #invalidSpirvMagic
+    } else if gp_get(spirv_words, 1, 0) != GP[#spv_ver_1_6]
+        || gp_get(spirv_words, 3, 0) <= 0
+        || gp_get(spirv_words, 4, -1) != 0 { #invalidSpirvHeader } else {
+        spv = gp_scan_spirv(spirv_words);
+        need_shfl = kind == #warpReduce;
+        need_f64 = kind == #elemwiseF64;
+        if !spv.has_shader || need_shfl && !spv.has_shfl_cap || need_f64 && !spv.has_f64_cap {
+            #missingSpirvCapability
+        } else if !spv.has_mm { #missingSpirvMemoryModel } else if !spv.has_em {
+            #missingSpirvExecMode
+        } else {
+            match kv_verify_spirv_words(spirv_words) {
+                (kv is KvSpirvAudit) -> {
+                    ptx = gp_scan_ptx(ptx_text);
+                    if !ptx.has_v80 || !ptx.has_sm80 { #invalidPtxHeader } else if (need_shfl
+                        || kind == #tiledMatmul16)
+                        && ptx.bars < 1 { #missingPtxSync } else if need_shfl && ptx.shfls < 1 {
+                        #missingPtxShuffle
+                    } else if kv.barrier_count != ptx.bars
+                        || spv.shuffles != ptx.shfls
+                        || kv.smem_bytes != ptx.smem
+                        || spv.has_f64_ty != ptx.has_f64 { #parityMismatch } else {
+                        GpuParityAudit(
+                            spirv_magic: GP[#spv_magic],
+                            spirv_version: GP[#spv_ver_1_6],
+                            spirv_cap_count: spv.caps,
+                            spirv_has_mem_model: spv.has_mm,
+                            spirv_has_exec_mode: spv.has_em,
+                            local_threads: kv.local_threads,
+                            smem_bytes: kv.smem_bytes,
+                            barrier_count: kv.barrier_count,
+                            shuffle_count: spv.shuffles,
+                            uses_f64: spv.has_f64_ty,
+                            ptx_has_v80: ptx.has_v80,
+                            ptx_has_sm80: ptx.has_sm80,
+                            parity_ok: true,
+                        )
+                    }
+                },
+                _ -> #spirvSoundnessFailed,
+            }
+        }
+    }
+}
+
+/// Unified lowering emitting and verifying paired SPIR-V 1.6 words and CUDA PTX 8.0 text for [spec].
+gp_lower_parity_bundle(spec: GpuParitySpec) -> GpuParityBundle | GpuParityError = match gp_validate_spec(
+    spec,
+) {
+    #invalidSpec -> #invalidSpec,
+    #cryptosafeDivergentWarpOp -> #cryptosafeDivergentWarpOp,
+    _smem -> {
+        spv = gp_flat(gp_spv_prefix(spec).concat(gp_spv_body(spec)));
+        ptx = gp_ptx_body(spec);
+        match gp_verify_parity(spec.kind, spv, ptx) {
+            (a is GpuParityAudit) -> GpuParityBundle(
+                kind: spec.kind,
+                spirv_words: spv,
+                ptx_text: ptx,
+                local_threads: a.local_threads,
+                smem_bytes: a.smem_bytes,
+                barrier_count: a.barrier_count,
+                shuffle_count: a.shuffle_count,
+                uses_f64: a.uses_f64,
+            ),
+            _ -> #parityMismatch,
+        }
+    },
+};

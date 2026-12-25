@@ -1,0 +1,491 @@
+//! Branchless RV64 CFG if-conversion (`TY[#i64]` Zbb/RV64I & `TY[#f64]` IEEE-754) (`PortCaps = []`).
+
+PortCaps = [];
+
+import x64_full.bytes_util.{fill_ints, gi, si};
+import x64_full.inst.{CC};
+import x64_full.ir.{IR, IrFunc, RegAllocPlan, TY};
+
+/// RISC-V 64 ISA feature bitmasks compatible with `peephole_rvv.zed` plus Zbb and Zkt.
+RV64_IF_FEAT = { #rv64gc -> 1, #zba -> 2, #rvv10 -> 4, #zbb -> 8, #zkt -> 16 };
+
+/// Thresholds, sentinels, and reserved scratch registers (`t4=29`, `t5=30`, `t6=31`).
+RV64_IF_K = { #max_arm -> 4, #cc_max -> 15, #chk -> 1, #mis -> -2, #lo -> -2048, #hi -> 2047 };
+
+RV64_SCR = { #sa -> 29, #sb -> 30, #sc -> 31, #max_r -> 31 };
+
+/// Exact RISC-V 64 opcodes, `funct3`, `funct7`, and IEEE-754 `f64` bit masks.
+RV64_IF_OPC = { #op_imm -> 0x13, #op -> 0x33, #op_fp -> 0x53, #br -> 0x63, #jalr -> 0x67, #jal -> 0x6F };
+
+RV64_F3 = { #slt -> 2, #sltu -> 3, #xor -> 4, #or -> 6, #and -> 7 };
+
+RV64_F3_X = { #min -> 4, #minu -> 5, #max -> 6, #maxu -> 7, #j -> 0, #jn -> 1, #jx -> 2 };
+
+RV64_F7 = { #zb -> 0x05, #sub -> 0x20, #sg -> 0x11, #fmm -> 0x15, #fc -> 0x51, #xd -> 0x71, #dx -> 0x79 };
+
+RV64_F64_BITS = { #exp -> 0x7FF0000000000000, #mant -> 0x000FFFFFFFFFFFFF, #abs -> 0x7FFFFFFFFFFFFFFF };
+
+local CC_FL = [0, 0, 28, 13, 0, 0, 15, 30, 0, 0, 0, 0, 24, 9, 11, 26];
+
+local ARM_A = { IR[#add] -> 0x00000033, IR[#sub] -> 0x40000033, IR[#mul] -> 0x02000033 };
+
+local ARM_B = { IR[#and] -> 0x00007033, IR[#or] -> 0x00006033, IR[#xor] -> 0x00004033 };
+
+local ARM_C = { IR[#shl] -> 0x00001033, IR[#sar] -> 0x40005033, IR[#shr] -> 0x00005033 };
+
+local ARM_F = { IR[#fadd] -> 0x02007053, IR[#fsub] -> 0x0A007053, IR[#fmul] -> 0x12007053 };
+
+/// Lowering strategy chosen for a verified RISC-V 64 CFG if-conversion diamond.
+type Rv64SelectKind = #i64Min
+    | #i64Max
+    | #i64Minu
+    | #i64Maxu
+    | #i64MaskSelect
+    | #f64Min
+    | #f64Max
+    | #f64Abs
+    | #f64Neg
+    | #f64Copysign
+    | #f64MaskSelect;
+
+/// Branch comparison descriptor (`lhs cc rhs`, or truthy test when `rhs < 0`).
+struct Rv64Cmp { lhs: int, rhs: int, cc: int, is_fp: bool }
+
+/// Pure hoisted arm slice (`st..st+ln`) and block index (`blk = -1` if absent).
+struct Rv64Arm { st: int, ln: int, blk: int }
+
+/// Single phi selection target `(dst <- cond ? t_val : e_val)`.
+struct Rv64Target { dst: int, t_val: int, e_val: int }
+
+/// Verified 1- or 2-target RV64 CFG if-conversion site (`TY[#i64]` or `TY[#f64]`) rooted at `br_if`.
+struct Rv64IfConvSite {
+    cmp: Rv64Cmp,
+    val_ty: int,
+    num_targets: int,
+    t_arm: Rv64Arm,
+    e_arm: Rv64Arm,
+    x: Rv64Target,
+    y: Rv64Target,
+    join_blk: int,
+}
+
+local struct ArmInfo { ok: bool, join: int, arm: Rv64Arm, ps: int, pl: int }
+
+local NO_CMP = Rv64Cmp(lhs: 0, rhs: -1, cc: 0, is_fp: false);
+
+local NO_ARM = Rv64Arm(st: 0, ln: 0, blk: -1);
+
+local BAD_ARM = ArmInfo(ok: false, join: -1, arm: NO_ARM, ps: 0, pl: 0);
+
+local tgt(d: int, t: int, e: int) -> Rv64Target = Rv64Target(dst: d, t_val: t, e_val: e);
+
+/// Empty placeholder [Rv64IfConvSite] for fail-closed misses.
+rv64_empty_if_conv_site() -> Rv64IfConvSite {
+    z = tgt(0, 0, 0);
+    Rv64IfConvSite(
+        cmp: NO_CMP,
+        val_ty: TY[#i64],
+        num_targets: 0,
+        t_arm: NO_ARM,
+        e_arm: NO_ARM,
+        x: z,
+        y: z,
+        join_blk: -1,
+    )
+}
+
+/// Returns `true` iff [bits] is an IEEE-754 quiet or signaling `NaN`.
+rv64_f64_bits_is_nan(bits: int) -> bool = bitAnd(bits, RV64_F64_BITS[#exp]) == RV64_F64_BITS[#exp]
+    && bitAnd(bits, RV64_F64_BITS[#mant]) != 0;
+
+/// Returns `true` iff [bits] is IEEE-754 negative zero (`-0.0`).
+rv64_f64_bits_is_neg_zero(bits: int) -> bool = bits == bitNot(RV64_F64_BITS[#abs]);
+
+/// Encodes an RV64 R-type 32-bit instruction word.
+rv64_enc_r(o: int, d: int, f3: int, s1: int, s2: int, f7: int) -> int = bitOr(
+    bitOr(bitOr(o, shl(d, 7)), shl(f3, 12)),
+    bitOr(bitOr(shl(s1, 15), shl(s2, 20)), shl(f7, 25)),
+);
+
+/// Encodes an RV64 I-type 32-bit instruction word.
+rv64_enc_i(o: int, d: int, f3: int, s1: int, im: int) -> int = bitOr(
+    bitOr(bitOr(o, shl(d, 7)), shl(f3, 12)),
+    bitOr(shl(s1, 15), shl(bitAnd(im, 0xFFF), 20)),
+);
+
+local r_op(d: int, f3: int, s1: int, s2: int, f7: int) -> int = rv64_enc_r(0x33, d, f3, s1, s2, f7);
+
+local i_op(d: int, f3: int, s1: int, im: int) -> int = rv64_enc_i(0x13, d, f3, s1, im);
+
+local fp_op(d: int, f3: int, s1: int, s2: int, f7: int) -> int = rv64_enc_r(0x53, d, f3, s1, s2, f7);
+
+/// Returns `true` iff any 32-bit word in [words] is a branch or jump (`B-type`, `JAL`, `JALR`).
+rv64_stream_has_branch(words: [int]) -> bool = loop i {
+    initial .hit = false;
+    while i < words.len && !hit;
+    opc = bitAnd(gi(words, i, 0), 0x7F);
+    hit' = opc == RV64_IF_OPC[#br] || opc == RV64_IF_OPC[#jal] || opc == RV64_IF_OPC[#jalr];
+}.hit;
+
+/// Returns `true` iff [op] is a pure, trap-free, Zkt-safe integer or `f64` arm opcode.
+rv64_if_op_is_pure_trap_free(op: int) -> bool = op == IR[#const_i64]
+    || op == IR[#const_f64]
+    || op >= IR[#add] && op <= IR[#mul]
+    || op >= IR[#and] && op <= IR[#select]
+    || op >= IR[#fadd] && op <= IR[#fmul]
+    || op == IR[#fcmp]
+    || op == IR[#f64_to_bits]
+    || op == IR[#f64_from_bits];
+
+local ty_of(fn: IrFunc, v: int) -> int = gi(fn.types, v, -1);
+
+local rof(ra: RegAllocPlan, v: int) -> int = gi(ra.vreg_reg, v, -1);
+
+/// Checks whether arm `[st .. st + ln)` is short, pure, trap-free, scalar, and `@cryptosafe` Zkt-safe.
+rv64_if_arm_is_pure_trap_free(fn: IrFunc, st: int, ln: int) -> bool = if ln < 0
+    || ln > RV64_IF_K[#max_arm]
+    || st < 0
+    || st + ln > fn.ops.len { false } else {
+    loop k {
+        initial .ok = true;
+        while k < ln && ok;
+        idx = st + k;
+        (op, ty, im) = (gi(fn.ops, idx, -1), gi(fn.types, idx, -1), gi(fn.imm, idx, 0));
+        sh = !fn.cryptosafe
+            || !(op >= IR[#shl] && op <= IR[#shr])
+            || gi(fn.secret, gi(fn.a1, idx, -1), 0) == 0;
+        chk = im != RV64_IF_K[#chk]
+            || !(op >= IR[#add] && op <= IR[#mul] || op == IR[#neg] || op == IR[#cmp]);
+        im_ok = op != IR[#const_i64] || im >= RV64_IF_K[#lo] && im <= RV64_IF_K[#hi];
+        ok' = rv64_if_op_is_pure_trap_free(op) && (ty == TY[#i64] || ty == TY[#f64]) && sh && chk && im_ok;
+    }.ok
+};
+
+local inspect_arm(fn: IrFunc, preds: [int], pblk: int, blk: int, want: int) -> ArmInfo {
+    (st, ln) = (gi(fn.block_start, blk, 0), gi(fn.block_len, blk, 0));
+    (ti, aln) = (st + ln - 1, ln - 1);
+    if !(blk > 0
+        && gi(preds, blk, 0) == 1
+        && ln >= 1
+        && gi(fn.ops, ti, -1) == IR[#jmp]
+        && rv64_if_arm_is_pure_trap_free(fn, st, aln)) { BAD_ARM } else {
+        (join, ps, pl) = (gi(fn.a0, ti, -1), gi(fn.a1, ti, 0), gi(fn.a2, ti, 0));
+        ord = join >= 0
+            && join < fn.num_blocks
+            && join != pblk
+            && join != blk
+            && (aln == 0 || blk > pblk && blk < join);
+        if !ord || want >= 0 && join != want || pl < 1 || pl > 2 { BAD_ARM } else {
+            ArmInfo(ok: true, join:, arm: Rv64Arm(st:, ln: aln, blk:), ps:, pl:)
+        }
+    }
+}
+
+local mk_site(fn: IrFunc, c: Rv64Cmp, t: ArmInfo, e: ArmInfo, nt: int, x: Rv64Target, y: Rv64Target) -> (
+    bool,
+    Rv64IfConvSite,
+) {
+    ty = ty_of(fn, x.dst);
+    ok = (ty == TY[#i64] || ty == TY[#f64])
+        && ty_of(fn, x.t_val) == ty
+        && ty_of(fn, x.e_val) == ty
+        && (nt == 1
+            || x.dst != y.dst
+                && ty_of(fn, y.dst) == ty
+                && ty_of(fn, y.t_val) == ty
+                && ty_of(fn, y.e_val) == ty);
+    if !ok { (false, rv64_empty_if_conv_site()) } else {
+        (ta, ea) = (if t.ok then t.arm else NO_ARM, if e.ok then e.arm else NO_ARM);
+        jb = if t.ok then t.join else e.join;
+        (
+            true,
+            Rv64IfConvSite(cmp: c, val_ty: ty, num_targets: nt, t_arm: ta, e_arm: ea, x:, y:, join_blk: jb),
+        )
+    }
+}
+
+local build_cmp(fn: IrFunc, vblk: [int], b: int, cv: int) -> (bool, Rv64Cmp) {
+    if ty_of(fn, cv) != TY[#i64] { (false, NO_CMP) } else {
+        cop = gi(fn.ops, cv, -1);
+        def = (true, Rv64Cmp(lhs: cv, rhs: -1, cc: CC[#ne], is_fp: false));
+        if (cop == IR[#cmp] || cop == IR[#fcmp]) && gi(vblk, cv, -1) == b {
+            (lhs, rhs, cc) = (gi(fn.a0, cv, -1), gi(fn.a1, cv, -1), gi(fn.a2, cv, -1));
+            (want, chk) = (
+                if cop == IR[#fcmp] then TY[#f64] else TY[#i64],
+                cop == IR[#fcmp] || gi(fn.imm, cv, 0) != 1,
+            );
+            if cc < 0 || cc > RV64_IF_K[#cc_max] { (false, NO_CMP) } else if chk
+                && ty_of(fn, lhs) == want
+                && ty_of(fn, rhs) == want { (true, Rv64Cmp(lhs:, rhs:, cc:, is_fp: cop == IR[#fcmp])) } else {
+                def
+            }
+        } else { def }
+    }
+}
+
+/// Detects a convertible 1- or 2-target RV64 CFG diamond (`TY[#i64]` or `TY[#f64]`) at block [b].
+rv64_detect_if_conv_at(fn: IrFunc, preds: [int], vblk: [int], sk: [int], b: int) -> (bool, Rv64IfConvSite) {
+    (st, ln) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+    ti = st + ln - 1;
+    (cv, tb, eb) = (gi(fn.a0, ti, -1), gi(fn.a1, ti, -1), gi(fn.a2, ti, -1));
+    miss = (false, rv64_empty_if_conv_site());
+    if gi(sk, b, 0) != 0 || ln < 1 || gi(fn.ops, ti, -1) != IR[#br_if] || tb == eb { miss } else {
+        (cok, ctx) = build_cmp(fn, vblk, b, cv);
+        if !cok { miss } else {
+            t = if gi(sk, tb, 0) == 0 then inspect_arm(fn, preds, b, tb, -1) else BAD_ARM;
+            if t.ok && t.join == eb {
+                (dx, dy) = (gi(fn.phi_dsts, t.ps, -1), gi(fn.phi_dsts, t.ps + 1, -1));
+                x = tgt(dx, gi(fn.phi_srcs, t.ps, -1), dx);
+                y = tgt(dy, gi(fn.phi_srcs, t.ps + 1, -1), dy);
+                mk_site(fn, ctx, t, BAD_ARM, t.pl, x, if t.pl == 1 then x else y)
+            } else if t.ok && gi(sk, eb, 0) == 0 {
+                e = inspect_arm(fn, preds, b, eb, t.join);
+                if !e.ok || t.pl != e.pl { miss } else if t.pl == 1 {
+                    dx = gi(fn.phi_dsts, t.ps, -1);
+                    x = tgt(dx, gi(fn.phi_srcs, t.ps, -1), gi(fn.phi_srcs, e.ps, -1));
+                    if dx != gi(fn.phi_dsts, e.ps, RV64_IF_K[#mis]) { miss } else {
+                        mk_site(fn, ctx, t, e, 1, x, x)
+                    }
+                } else {
+                    (dx, dy) = (gi(fn.phi_dsts, t.ps, -1), gi(fn.phi_dsts, t.ps + 1, -1));
+                    (d0, d1) = (gi(fn.phi_dsts, e.ps, -1), gi(fn.phi_dsts, e.ps + 1, -1));
+                    same = d0 == dx && d1 == dy;
+                    if !(same || d0 == dy && d1 == dx) { miss } else {
+                        (p0, p1) = if same then (e.ps, e.ps + 1) else (e.ps + 1, e.ps);
+                        tx = tgt(dx, gi(fn.phi_srcs, t.ps, -1), gi(fn.phi_srcs, p0, -1));
+                        ty_t = tgt(dy, gi(fn.phi_srcs, t.ps + 1, -1), gi(fn.phi_srcs, p1, -1));
+                        mk_site(fn, ctx, t, e, 2, tx, ty_t)
+                    }
+                }
+            } else if !t.ok && gi(sk, eb, 0) == 0 {
+                e = inspect_arm(fn, preds, b, eb, tb);
+                if e.ok && e.join == tb && e.pl == 1 {
+                    (dx, ex) = (gi(fn.phi_dsts, e.ps, -1), gi(fn.phi_srcs, e.ps, -1));
+                    x = if ctx.is_fp then tgt(dx, dx, ex) else tgt(dx, ex, dx);
+                    c2 = if ctx.is_fp then ctx else ctx with { cc = bitXor(ctx.cc, 1) };
+                    (ta, ea) = if ctx.is_fp then (BAD_ARM, e) else (e, BAD_ARM);
+                    mk_site(fn, c2, ta, ea, 1, x, x)
+                } else { miss }
+            } else { miss }
+        }
+    }
+}
+
+local ext1(e: [int], v: int, t: int) -> [int] = if t > gi(e, v, t) then si(e, v, t) else e;
+
+/// Extends live ranges across convertible diamonds so regalloc assigns distinct live-across source regs.
+rv64_extend_if_conv_live(fn: IrFunc, preds: [int], vblk: [int], end_pos: [int]) -> [int] = loop b {
+    initial .ep = end_pos;
+    initial .sk = fill_ints(fn.num_blocks, 0);
+    while b < fn.num_blocks;
+    (hit, s) = rv64_detect_if_conv_at(fn, preds, vblk, sk, b);
+    if hit {
+        ti = gi(fn.block_start, b, 0) + gi(fn.block_len, b, 0) - 1;
+        (te, ee) = (s.t_arm.st + s.t_arm.ln, if s.e_arm.blk >= 0 then s.e_arm.st + s.e_arm.ln else 0);
+        tl = if s.t_arm.ln == 0 && s.e_arm.ln == 0 then ti else if te >= ee then te else ee;
+        e1 = ext1(ext1(ext1(ext1(ep, s.cmp.lhs, tl), s.cmp.rhs, tl), s.x.t_val, tl), s.x.e_val, tl);
+        ep' = if s.num_targets == 2 then ext1(ext1(e1, s.y.t_val, tl), s.y.e_val, tl) else e1;
+        s1 = if s.t_arm.blk >= 0 then si(sk, s.t_arm.blk, 1) else sk;
+        sk' = if s.e_arm.blk >= 0 then si(s1, s.e_arm.blk, 1) else s1;
+    };
+}.ep;
+
+local is_fneg(fn: IrFunc, v: int, x: int, sz: bool) -> bool {
+    c0 = gi(fn.a0, v, -1);
+    cb = gi(fn.imm, c0, 1);
+    gi(fn.ops, v, -1) == IR[#fsub]
+        && gi(fn.a1, v, -1) == x
+        && gi(fn.ops, c0, -1) == IR[#const_f64]
+        && (rv64_f64_bits_is_neg_zero(cb) || !sz && cb == 0)
+}
+
+local is_pos_f64(fn: IrFunc, v: int) -> bool = gi(fn.ops, v, -1) == IR[#const_f64]
+    && gi(fn.imm, v, -1) > 0
+    && !rv64_f64_bits_is_nan(gi(fn.imm, v, -1));
+
+local sign_src(fn: IrFunc, c: Rv64Cmp, strict: bool) -> (bool, int) = if !c.is_fp
+    && c.cc == CC[#l]
+    && gi(fn.ops, c.lhs, -1) == IR[#f64_to_bits]
+    && gi(fn.ops, c.rhs, -1) == IR[#const_i64]
+    && gi(fn.imm, c.rhs, 1) == 0 { (true, gi(fn.a0, c.lhs, -1)) } else if !strict
+    && c.is_fp
+    && c.cc == CC[#l]
+    && gi(fn.ops, c.rhs, -1) == IR[#const_f64]
+    && gi(fn.imm, c.rhs, 1) == 0 { (true, c.lhs) } else { (false, -1) };
+
+/// Classifies [s] into its optimal exact RV64 lowering (`Zbb`, `RV64I`, `fmin.d`/`fmax.d`, `fsgnj*.d`, or
+/// mask).
+rv64_classify_site(fn: IrFunc, s: Rv64IfConvSite, strict: bool) -> Rv64SelectKind {
+    empty = s.t_arm.ln == 0 && s.e_arm.ln == 0;
+    (same, swap) = (
+        s.x.t_val == s.cmp.lhs && s.x.e_val == s.cmp.rhs,
+        s.x.t_val == s.cmp.rhs && s.x.e_val == s.cmp.lhs,
+    );
+    fl = gi(CC_FL, s.cmp.cc, 0);
+    (ord, uns, is_st) = (bitAnd(fl, 8) != 0, bitAnd(fl, 4) != 0, bitAnd(fl, 16) != 0);
+    lt_le = (bitAnd(fl, 1) != 0) == (bitAnd(fl, 2) != 0);
+    wmin = lt_le && same || !lt_le && swap;
+    one = s.num_targets == 1;
+    if s.val_ty == TY[#i64] {
+        zbb = bitAnd(fn.host_features, RV64_IF_FEAT[#zbb]) != 0;
+        if one && !s.cmp.is_fp && empty && !fn.cryptosafe && zbb && (same || swap) && ord {
+            if uns then if wmin then #i64Minu else #i64Maxu else if wmin then #i64Min else #i64Max
+        } else { #i64MaskSelect }
+    } else {
+        (sg_ok, sg_v) = sign_src(fn, s.cmp, strict);
+        (t, e) = (s.x.t_val, s.x.e_val);
+        if one && sg_ok && sg_v == e && is_fneg(fn, t, e, false) { #f64Abs } else if one
+            && sg_ok
+            && is_fneg(fn, t, e, strict)
+            && (!strict || is_pos_f64(fn, e)) { #f64Copysign } else if one
+            && sg_ok
+            && is_fneg(fn, e, t, strict)
+            && (!strict || is_pos_f64(fn, t)) { #f64Neg } else if one
+            && s.cmp.is_fp
+            && empty
+            && (same || swap)
+            && ord {
+            eb = gi(fn.imm, e, 0);
+            nz = if !is_st then eb != 0 && !rv64_f64_bits_is_neg_zero(eb) else if wmin then eb
+                != 0 else !rv64_f64_bits_is_neg_zero(eb);
+            s_ok = gi(fn.ops, e, -1) == IR[#const_f64] && !rv64_f64_bits_is_nan(eb) && nz;
+            if !strict || s_ok then if wmin then #f64Min else #f64Max else #f64MaskSelect
+        } else { #f64MaskSelect }
+    }
+}
+
+local reg_ok(r: int, fp: bool) -> bool = r >= 0 && r <= RV64_SCR[#max_r] && (fp || r < RV64_SCR[#sa]);
+
+local clob(fn: IrFunc, ra: RegAllocPlan, w: int, v: int) -> bool = v >= 0
+    && w != v
+    && ty_of(fn, w) == ty_of(fn, v)
+    && rof(ra, w) >= 0
+    && rof(ra, w) == rof(ra, v);
+
+local tgt_ok(ra: RegAllocPlan, t: Rv64Target, fp: bool) -> bool {
+    (rt, re, rd) = (rof(ra, t.t_val), rof(ra, t.e_val), rof(ra, t.dst));
+    (t.t_val == t.e_val || rt != re) && reg_ok(rt, fp) && reg_ok(re, fp) && reg_ok(rd, fp)
+}
+
+local arm_ok(fn: IrFunc, ra: RegAllocPlan, s: Rv64IfConvSite, a: Rv64Arm, x: int, y: int) -> bool = loop k {
+    initial .ok = true;
+    while k < a.ln && ok;
+    w = a.st + k;
+    ok' = reg_ok(rof(ra, w), ty_of(fn, w) == TY[#f64])
+        && !clob(fn, ra, w, s.cmp.lhs)
+        && !(s.cmp.rhs >= 0 && clob(fn, ra, w, s.cmp.rhs))
+        && !clob(fn, ra, w, x)
+        && !(s.num_targets == 2 && clob(fn, ra, w, y));
+}.ok;
+
+/// Verifies register safety AND enforces distinct live-across source physical regs
+/// (`reg(t_val) != reg(e_val)`).
+rv64_if_conv_site_ra_safe(fn: IrFunc, ra: RegAllocPlan, s: Rv64IfConvSite) -> bool {
+    (fp, rl) = (s.val_ty == TY[#f64], rof(ra, s.cmp.lhs));
+    rr = if s.cmp.rhs >= 0 then rof(ra, s.cmp.rhs) else 0;
+    cmp_ok = reg_ok(rl, s.cmp.is_fp)
+        && (s.cmp.rhs < 0 || reg_ok(rr, s.cmp.is_fp) && (s.cmp.lhs == s.cmp.rhs || rl != rr));
+    cmp_ok
+        && tgt_ok(ra, s.x, fp)
+        && (s.num_targets == 1 || tgt_ok(ra, s.y, fp))
+        && arm_ok(fn, ra, s, s.t_arm, s.x.e_val, s.y.e_val)
+        && (s.e_arm.blk < 0 || arm_ok(fn, ra, s, s.e_arm, s.x.t_val, s.y.t_val))
+}
+
+local arm_base(op: int) -> int = if ARM_A.contains(op) then ARM_A[op] else if ARM_B.contains(
+    op,
+) then ARM_B[op] else if ARM_C.contains(op) then ARM_C[op] else if ARM_F.contains(op) then ARM_F[op] else -1;
+
+local emit_arms(buf: [int], fn: IrFunc, ra: RegAllocPlan, arm: Rv64Arm) -> [int] = loop k {
+    initial .b = buf;
+    while k < arm.ln;
+    i = arm.st + k;
+    (op, rd, r0, r1) = (gi(fn.ops, i, -1), rof(ra, i), rof(ra, gi(fn.a0, i, 0)), rof(ra, gi(fn.a1, i, 0)));
+    base = arm_base(op);
+    w = if op == IR[#const_i64] { i_op(rd, 0, 0, gi(fn.imm, i, 0)) } else if op == IR[#neg] {
+        r_op(rd, 0, 0, r0, RV64_F7[#sub])
+    } else if op == IR[#f64_to_bits] { fp_op(rd, 0, r0, 0, RV64_F7[#xd]) } else if op == IR[#f64_from_bits] {
+        fp_op(rd, 0, r0, 0, RV64_F7[#dx])
+    } else if base >= 0 { bitOr(base, bitOr(shl(rd, 7), bitOr(shl(r0, 15), shl(r1, 20)))) } else { -1 };
+    b' = if w >= 0 then b.push(w) else b;
+}.b;
+
+local emit_cond(buf: [int], ra: RegAllocPlan, c: Rv64Cmp, d: int) -> [int] {
+    (rl, fl, f3) = (rof(ra, c.lhs), gi(CC_FL, c.cc, 0), RV64_F3);
+    rr = if c.rhs >= 0 then rof(ra, c.rhs) else 0;
+    if c.is_fp {
+        (a, b) = if (bitAnd(fl, 1) != 0) != (bitAnd(fl, 2) != 0) then (rr, rl) else (rl, rr);
+        fc = if c.cc == CC[#e] || c.cc == CC[#ne] then 2 else if bitAnd(fl, 16) != 0 then 1 else 0;
+        b1 = buf.push(fp_op(d, fc, a, b, RV64_F7[#fc]));
+        if c.cc == CC[#ne] then b1.push(i_op(d, f3[#xor], d, 1)) else b1
+    } else if c.rhs < 0 {
+        b1 = buf.push(r_op(d, f3[#sltu], 0, rl, 0));
+        if c.cc == CC[#e] then b1.push(i_op(d, f3[#xor], d, 1)) else b1
+    } else if c.cc == CC[#e] || c.cc == CC[#ne] {
+        b1 = buf.push(r_op(d, f3[#xor], rl, rr, 0));
+        if c.cc == CC[#e] then b1.push(i_op(d, f3[#sltu], d, 1)) else b1.push(r_op(d, f3[#sltu], 0, d, 0))
+    } else {
+        (a, b) = if bitAnd(fl, 2) != 0 then (rr, rl) else (rl, rr);
+        b1 = buf.push(r_op(d, if bitAnd(fl, 4) != 0 then f3[#sltu] else f3[#slt], a, b, 0));
+        if bitAnd(fl, 1) != 0 then b1.push(i_op(d, f3[#xor], d, 1)) else b1
+    }
+}
+
+local emit_i64_sel(buf: [int], rd: int, rt: int, re: int, mr: int, tr: int) -> [int] {
+    b1 = buf.push(r_op(tr, RV64_F3[#and], rt, mr, 0)).push(i_op(mr, RV64_F3[#xor], mr, -1));
+    b1.push(r_op(mr, RV64_F3[#and], re, mr, 0)).push(r_op(rd, RV64_F3[#or], tr, mr, 0))
+}
+
+local emit_f64_sel(buf: [int], fd: int, ft: int, fe: int, mr: int) -> [int] {
+    (ta, tc, f3, f7) = (RV64_SCR[#sa], RV64_SCR[#sc], RV64_F3, RV64_F7);
+    b1 = buf.push(fp_op(ta, 0, ft, 0, f7[#xd])).push(r_op(ta, f3[#and], ta, mr, 0));
+    b2 = b1.push(i_op(mr, f3[#xor], mr, -1)).push(fp_op(tc, 0, fe, 0, f7[#xd]));
+    b3 = b2.push(r_op(tc, f3[#and], tc, mr, 0)).push(r_op(ta, f3[#or], ta, tc, 0));
+    b3.push(fp_op(fd, 0, ta, 0, f7[#dx]))
+}
+
+local emit_mask(buf: [int], fn: IrFunc, ra: RegAllocPlan, s: Rv64IfConvSite, fp: bool) -> [int] {
+    b1 = emit_arms(buf, fn, ra, s.t_arm);
+    b2 = if s.e_arm.blk >= 0 then emit_arms(b1, fn, ra, s.e_arm) else b1;
+    (sa, sb, sc) = (RV64_SCR[#sa], RV64_SCR[#sb], RV64_SCR[#sc]);
+    b3 = emit_cond(b2, ra, s.cmp, sb).push(r_op(sb, 0, 0, sb, RV64_F7[#sub]));
+    (rd, rt, re) = (rof(ra, s.x.dst), rof(ra, s.x.t_val), rof(ra, s.x.e_val));
+    if !fp {
+        if s.num_targets == 1 { emit_i64_sel(b3, rd, rt, re, sb, sc) } else {
+            b4 = emit_i64_sel(b3.push(i_op(sa, 0, sb, 0)), rd, rt, re, sb, sc);
+            emit_i64_sel(b4, rof(ra, s.y.dst), rof(ra, s.y.t_val), rof(ra, s.y.e_val), sa, sc)
+        }
+    } else if s.num_targets == 1 { emit_f64_sel(b3, rd, rt, re, sb) } else {
+        b4 = emit_f64_sel(b3, rd, rt, re, sb).push(i_op(sb, RV64_F3[#xor], sb, -1));
+        emit_f64_sel(b4, rof(ra, s.y.dst), rof(ra, s.y.t_val), rof(ra, s.y.e_val), sb)
+    }
+}
+
+/// Lowers a verified [Rv64IfConvSite] into branchless RV64I / Zbb / RV64D 32-bit machine words onto [buf].
+rv64_lower_if_conv_site(buf: [int], fn: IrFunc, ra: RegAllocPlan, s: Rv64IfConvSite, strict: bool) -> [int]
+    | #notConvertible {
+    arms_ok = rv64_if_arm_is_pure_trap_free(fn, s.t_arm.st, s.t_arm.ln)
+        && (s.e_arm.blk < 0 || rv64_if_arm_is_pure_trap_free(fn, s.e_arm.st, s.e_arm.ln));
+    if !arms_ok || s.cmp.cc < 0 || s.cmp.cc > RV64_IF_K[#cc_max] || !rv64_if_conv_site_ra_safe(fn, ra, s) {
+        #notConvertible
+    } else {
+        (kind, fx, f7) = (rv64_classify_site(fn, s, strict), RV64_F3_X, RV64_F7);
+        (rd, rt, re) = (rof(ra, s.x.dst), rof(ra, s.x.t_val), rof(ra, s.x.e_val));
+        (sg_ok, sg_v) = sign_src(fn, s.cmp, strict);
+        rsg = if sg_ok then rof(ra, sg_v) else rof(ra, s.cmp.lhs);
+        sg_ok2 = reg_ok(rsg, true);
+        match kind {
+            #i64Min -> buf.push(r_op(rd, fx[#min], rt, re, f7[#zb])),
+            #i64Max -> buf.push(r_op(rd, fx[#max], rt, re, f7[#zb])),
+            #i64Minu -> buf.push(r_op(rd, fx[#minu], rt, re, f7[#zb])),
+            #i64Maxu -> buf.push(r_op(rd, fx[#maxu], rt, re, f7[#zb])),
+            #f64Min -> buf.push(fp_op(rd, 0, rt, re, f7[#fmm])),
+            #f64Max -> buf.push(fp_op(rd, 1, rt, re, f7[#fmm])),
+            #f64Abs -> buf.push(fp_op(rd, fx[#jx], re, re, f7[#sg])),
+            #f64Neg -> if sg_ok2 then buf.push(fp_op(rd, fx[#jn], rt, rsg, f7[#sg])) else #notConvertible,
+            #f64Copysign -> if sg_ok2 then buf.push(fp_op(rd, fx[#j], re, rsg, f7[#sg])) else #notConvertible,
+            #i64MaskSelect -> emit_mask(buf, fn, ra, s, false),
+            #f64MaskSelect -> emit_mask(buf, fn, ra, s, true),
+        }
+    }
+}

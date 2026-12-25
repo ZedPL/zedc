@@ -1,0 +1,461 @@
+//! Wave O28 fail-closed Interprocedural Multi-Value Register Return (`IR[#ret_word]` / `IR[#call_word]` /
+//! `IR[#word_hi]`) pass for `zed/selfhost/stage1_driver/` (`PortCaps = []`).
+//!
+//! Eliminates inner-loop `s1_box_alloc` / `s1_box_pair*` heap allocations on local 2-word tuple and struct
+//! returns (`(r1, r0)`, `([int], int)`, `(EGraph, int)`, `AddRes`, `U64`, `RwBuf`) by scalarizing the callee
+//! return into `(rax, rdx)` (`IR[#ret_word]`) and unboxing direct callers into `IR[#call_word]` +
+//! `IR[#word_hi]` (or locally reboxing PHI-merged/escaping callers so downstream `ir_opt_escape_sroa` can
+//! scalarize the enclosing PHI). Always skips `@cryptosafe` functions verbatim and fails closed via
+//! `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import stage1_driver.ir_opt_field_steal_helpers.{fs_emit_raw};
+import stage1_driver.ir_opt_multival_reg_ret_helpers.{
+    CalleeRetPlan,
+    mv_analyze_callee,
+    mv_inst_uses_v,
+    mv_is_c64,
+    mv_rewrite_callee,
+};
+import stage1_driver.ir_opt_rc_coalesce.{
+    rc_clear_ops,
+    rc_count_uses,
+    rc_ext_name,
+    rc_find_ext_sym,
+    rc_push_inst,
+};
+import stage1_driver.lower_frames.{ExtPool};
+import stage1_driver.types.{FnSig};
+
+/// Summary counters returned by [optimize_multival_reg_ret_workspace].
+struct MultivalRegRetStats {
+    fns_transformed: int,
+    call_sites_unboxed: int,
+    call_sites_reboxed: int,
+    boxes_eliminated: int,
+    fns_skipped_cryptosafe: int,
+}
+
+local struct CallerSitePlan {
+    direct_unbox: [int],
+    rebox: [int],
+    dead: [int],
+    alias_call: [int],
+    alias_slot: [int],
+    drop_call: [int],
+    direct_cnt: int,
+    phi_cnt: int,
+    total_cnt: int,
+}
+
+local mk_st(ft: int, cu: int, cr: int, be: int, sk: int) -> MultivalRegRetStats = MultivalRegRetStats(
+    fns_transformed: ft,
+    call_sites_unboxed: cu,
+    call_sites_reboxed: cr,
+    boxes_eliminated: be,
+    fns_skipped_cryptosafe: sk,
+);
+
+/// Returns a zeroed [MultivalRegRetStats] record.
+multival_reg_ret_stats_zero() -> MultivalRegRetStats = mk_st(0, 0, 0, 0, 0);
+
+local scan_call_site_uses(f: IrFunc, ci: int, us: [int], en: [Utf8String], fc: int) -> (
+    bool,
+    bool,
+    int,
+    [int],
+    [int],
+    [int],
+) {
+    sc = loop j {
+        initial .ok = true;
+        initial .has_phi = false;
+        initial .drp_cnt = 0;
+        initial .lds: [int] = [];
+        initial .lsl: [int] = [];
+        initial .drps: [int] = [];
+        while j < f.ops.len;
+        if mv_inst_uses_v(f, j, ci) {
+            (op, u0, u1, u2) = (gi(f.ops, j, -1), gi(f.a0, j, -1), gi(f.a1, j, -1), gi(f.a2, j, -1));
+            if op == IR[#jmp] {
+                (ok', has_phi') = (false, true);
+            } else if op == IR[#load_i64]
+                && u0 == ci
+                && (gi(f.imm, j, -1) == 0 || gi(f.imm, j, -1) == 8)
+                && gi(f.types, j, -1) == TY[#i64] {
+                (lds', lsl') = (lds.push(j), lsl.push(if gi(f.imm, j, 0) == 0 then 0 else 1));
+            } else if op == IR[#call] {
+                nm = rc_ext_name(en, fc, u0);
+                if nm == "s1_rc_drop" && u2 == 1 && gi(f.call_args, u1, -1) == ci && gi(us, j, 1) == 0 {
+                    (drps', drp_cnt') = (drps.push(j), drp_cnt + 1);
+                } else if nm == "s1_box_get"
+                    && u2 == 2
+                    && gi(f.call_args, u1, -1) == ci
+                    && mv_is_c64(f, gi(f.call_args, u1 + 1, -1))
+                    && (gi(f.imm, gi(f.call_args, u1 + 1, -1), -1) == 0
+                        || gi(f.imm, gi(f.call_args, u1 + 1, -1), -1) == 1)
+                    && gi(f.types, j, -1) == TY[#i64] {
+                    sl = gi(f.imm, gi(f.call_args, u1 + 1, -1), 0);
+                    (lds', lsl') = (lds.push(j), lsl.push(sl));
+                } else {
+                    ok' = false;
+                };
+            } else {
+                ok' = false;
+            };
+        };
+    };
+    (sc.ok, sc.has_phi, sc.drp_cnt, sc.lds, sc.lsl, sc.drps)
+}
+
+local mv_analyze_caller(f: IrFunc, g_idx: int, en: [Utf8String], fc: int) -> CallerSitePlan {
+    n = f.ops.len;
+    us = rc_count_uses(f);
+    st = loop ci {
+        initial .du = fill_ints(n, 0);
+        initial .rb = fill_ints(n, 0);
+        initial .dd = fill_ints(n, 0);
+        initial .ac = fill_ints(n, -1);
+        initial .asl = fill_ints(n, 0);
+        initial .dc = fill_ints(n, -1);
+        initial .dcnt = 0;
+        initial .pcnt = 0;
+        initial .tcnt = 0;
+        while ci < n;
+        if gi(f.ops, ci, -1) == IR[#call] && gi(f.a0, ci, -1) == g_idx && gi(f.imm, ci, 0) == 0 {
+            (sok, has_phi, drp_cnt, lds, lsl, drps) = scan_call_site_uses(f, ci, us, en, fc);
+            if sok && drp_cnt >= 1 {
+                u1 = loop k {
+                    initial .d = dd;
+                    initial .c = ac;
+                    initial .s = asl;
+                    while k < lds.len;
+                    li = gi(lds, k, 0);
+                    (d', c', s') = (si(d, li, 1), si(c, li, ci), si(s, li, gi(lsl, k, 0)));
+                };
+                u2 = loop k {
+                    initial .d = u1.d;
+                    initial .dc2 = dc;
+                    while k < drps.len;
+                    di = gi(drps, k, 0);
+                    (d', dc2') = (si(d, di, 1), si(dc2, di, ci));
+                };
+                (du', dd', ac', asl', dc', dcnt', tcnt') = (
+                    si(du, ci, 1),
+                    u2.d,
+                    u1.c,
+                    u1.s,
+                    u2.dc2,
+                    dcnt + 1,
+                    tcnt + 1,
+                );
+            } else {
+                (rb', pcnt', tcnt') = (si(rb, ci, 1), pcnt + (if has_phi then 1 else 0), tcnt + 1);
+            };
+        };
+    };
+    CallerSitePlan(
+        direct_unbox: st.du,
+        rebox: st.rb,
+        dead: st.dd,
+        alias_call: st.ac,
+        alias_slot: st.asl,
+        drop_call: st.dc,
+        direct_cnt: st.dcnt,
+        phi_cnt: st.pcnt,
+        total_cnt: st.tcnt,
+    )
+}
+
+local slot_drop_sym(plan: CalleeRetPlan, slot: int, s_rc_drop: int, s_int_drop: int) -> int {
+    bit = if slot == 0 then 1 else 2;
+    if bitAnd(plan.pm, bit) != 0 { s_rc_drop } else if bitAnd(plan.bi_mask, bit) != 0 { s_int_drop } else {
+        -1
+    }
+}
+
+local drop_inst_cnt(plan: CalleeRetPlan, s_rc_drop: int, s_int_drop: int) -> int = (if slot_drop_sym(
+    plan,
+    0,
+    s_rc_drop,
+    s_int_drop,
+)
+    >= 0 then 1 else 0)
+    + (if slot_drop_sym(plan, 1, s_rc_drop, s_int_drop) >= 0 then 1 else 0);
+
+local rebox_len(ak: int) -> int = if ak == 2 then 3 else if ak == 3 then 4 else if ak == 0 then 7 else 8;
+
+local rebox_res_off(ak: int) -> int = if ak == 2 then 2 else if ak == 3 then 3 else if ak == 0 then 4 else 5;
+
+local emit_call_word_pair(f: IrFunc, vm: [int], a: IrFunc, idx: int) -> (IrFunc, int) {
+    (u0, u1, u2) = (gi(f.a0, idx, 0), gi(f.a1, idx, 0), gi(f.a2, idx, 0));
+    cs = a.call_args.len;
+    a0 = a with {
+        call_args = loop k {
+            initial .ca = a.call_args;
+            while k < u2;
+            ca' = ca.push(gi(vm, gi(f.call_args, u1 + k, 0), -1));
+        }.ca,
+    };
+    (a1, w0) = fs_emit_raw(a0, IR[#call_word], u0, if u2 > 0 then cs else 0, u2, 0);
+    (a2, _) = fs_emit_raw(a1, IR[#word_hi], w0, 0, 0, 0);
+    (a2, w0)
+}
+
+local emit_rebox_body(a: IrFunc, plan: CalleeRetPlan, w0: int) -> IrFunc {
+    w1 = w0 + 1;
+    if plan.alloc_kind == 2 {
+        cs = a.call_args.len;
+        (a1, _) = fs_emit_raw(
+            a with { call_args = a.call_args.push(w0).push(w1) },
+            IR[#call],
+            plan.alloc_sym,
+            cs,
+            2,
+            0,
+        );
+        a1
+    } else if plan.alloc_kind == 3 {
+        (a1, ce) = fs_emit_raw(a, IR[#const_i64], 0, 0, 0, plan.alloc_im);
+        cs = a1.call_args.len;
+        (a2, _) = fs_emit_raw(
+            a1 with { call_args = a1.call_args.push(w0).push(w1).push(ce) },
+            IR[#call],
+            plan.alloc_sym,
+            cs,
+            3,
+            0,
+        );
+        a2
+    } else if plan.alloc_kind == 0 {
+        (a1, c2) = fs_emit_raw(a, IR[#const_i64], 0, 0, 0, 2);
+        (a2, cpm) = fs_emit_raw(a1, IR[#const_i64], 0, 0, 0, plan.pm);
+        cs = a2.call_args.len;
+        (a3, bx) = fs_emit_raw(
+            a2 with { call_args = a2.call_args.push(c2).push(cpm) },
+            IR[#call],
+            plan.alloc_sym,
+            cs,
+            2,
+            0,
+        );
+        (a4, _) = fs_emit_raw(a3, IR[#store_i64], bx, w0, 0, 0);
+        (a5, _) = fs_emit_raw(a4, IR[#store_i64], bx, w1, 0, 8);
+        a5
+    } else {
+        (a1, c2) = fs_emit_raw(a, IR[#const_i64], 0, 0, 0, 2);
+        (a2, cpm) = fs_emit_raw(a1, IR[#const_i64], 0, 0, 0, plan.pm);
+        (a3, cim) = fs_emit_raw(a2, IR[#const_i64], 0, 0, 0, plan.alloc_im);
+        cs = a3.call_args.len;
+        (a4, bx) = fs_emit_raw(
+            a3 with { call_args = a3.call_args.push(c2).push(cpm).push(cim) },
+            IR[#call],
+            plan.alloc_sym,
+            cs,
+            3,
+            0,
+        );
+        (a5, _) = fs_emit_raw(a4, IR[#store_i64], bx, w0, 0, 0);
+        (a6, _) = fs_emit_raw(a5, IR[#store_i64], bx, w1, 0, 8);
+        a6
+    }
+}
+
+local emit_unboxed_drops(a: IrFunc, w0: int, d0s: int, d1s: int) -> IrFunc {
+    a0 = if d0s >= 0 {
+        cs0 = a.call_args.len;
+        (at, _) = fs_emit_raw(a with { call_args = a.call_args.push(w0) }, IR[#call], d0s, cs0, 1, 0);
+        at
+    } else { a };
+    if d1s >= 0 {
+        cs1 = a0.call_args.len;
+        (at2, _) = fs_emit_raw(a0 with { call_args = a0.call_args.push(w0 + 1) }, IR[#call], d1s, cs1, 1, 0);
+        at2
+    } else { a0 }
+}
+
+local mv_rewrite_caller(
+    f: IrFunc,
+    plan: CalleeRetPlan,
+    cp: CallerSitePlan,
+    s_rc_drop: int,
+    s_int_drop: int,
+) -> IrFunc {
+    (n, dcnt) = (f.ops.len, drop_inst_cnt(plan, s_rc_drop, s_int_drop));
+    lm_st = loop i {
+        initial .lm = fill_ints(n, -1);
+        initial .cw = fill_ints(n, -1);
+        initial .c = 0;
+        while i < n;
+        if gi(cp.direct_unbox, i, 0) != 0 {
+            (lm', cw', c') = (si(lm, i, c), si(cw, i, c), c + 2);
+        } else if gi(cp.rebox, i, 0) != 0 {
+            (lm', cw', c') = (
+                si(lm, i, c + rebox_res_off(plan.alloc_kind)),
+                si(cw, i, c),
+                c + rebox_len(plan.alloc_kind),
+            );
+        } else if gi(cp.dead, i, 0) != 0 {
+            c' = c + (if gi(cp.drop_call, i, -1) >= 0 then dcnt else 0);
+        } else {
+            (lm', c') = (si(lm, i, c), c + 1);
+        };
+    };
+    vm = for i in 0..<n {
+        if gi(cp.alias_call, i, -1) >= 0 {
+            gi(lm_st.cw, gi(cp.alias_call, i, 0), -1) + gi(cp.alias_slot, i, 0)
+        } else { gi(lm_st.lm, i, -1) }
+    };
+    (d0s, d1s) = (
+        slot_drop_sym(plan, 0, s_rc_drop, s_int_drop),
+        slot_drop_sym(plan, 1, s_rc_drop, s_int_drop),
+    );
+    loop b {
+        initial .acc = rc_clear_ops(f) with { num_blocks = 0, block_start = [], block_len = [] };
+        while b < f.num_blocks;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        a2 = loop k {
+            initial .a = acc;
+            while k < bl;
+            idx = bs + k;
+            if gi(cp.direct_unbox, idx, 0) != 0 {
+                (a', _) = emit_call_word_pair(f, vm, a, idx);
+            } else if gi(cp.rebox, idx, 0) != 0 {
+                (a0, w0) = emit_call_word_pair(f, vm, a, idx);
+                a' = emit_rebox_body(a0, plan, w0);
+            } else if gi(cp.dead, idx, 0) != 0 {
+                dc = gi(cp.drop_call, idx, -1);
+                a' = if dc >= 0 then emit_unboxed_drops(a, gi(lm_st.cw, dc, -1), d0s, d1s) else a;
+            } else {
+                a' = rc_push_inst(f, vm, a, idx);
+            };
+        }.a;
+        acc' = a2 with {
+            num_blocks = a2.num_blocks + 1,
+            block_start = a2.block_start.push(ns),
+            block_len = a2.block_len.push(a2.ops.len - ns),
+        };
+    }.acc
+}
+
+local scan_ineligible_callees(irs: [IrFunc], fns: [FnSig]) -> ([int], int) {
+    fc = irs.len;
+    init_bad = for i in 0..<fc {
+        fs = fns[i];
+        bad = irs[i].cryptosafe
+            || fs.is_foreign
+            || !fs.is_local
+            || fs.export_name == "zed_main"
+            || fs.export_name == "main";
+        if bad then 1 else 0
+    };
+    cs_cnt = loop i {
+        initial .c = 0;
+        while i < fc;
+        c' = c + (if irs[i].cryptosafe then 1 else 0);
+    }.c;
+    bad_fin = loop fi {
+        initial .b = init_bad;
+        while fi < fc;
+        f = irs[fi];
+        b' = loop j {
+            initial .cur = b;
+            while j < f.ops.len;
+            (op, u0, im) = (gi(f.ops, j, -1), gi(f.a0, j, -1), gi(f.imm, j, 0));
+            if op == IR[#sym_addr_abs64] || op == IR[#sym_addr_pc32] {
+                c1 = if u0 >= 0 && u0 < fc then si(cur, u0, 1) else cur;
+                cur' = if im >= 0 && im < fc then si(c1, im, 1) else c1;
+            } else if op == IR[#tail_call] || op == IR[#call_word] {
+                cur' = if u0 >= 0 && u0 < fc then si(cur, u0, 1) else cur;
+            } else if op == IR[#call] && u0 >= 0 && u0 < fc {
+                if im != 0 || fi == u0 || f.cryptosafe {
+                    cur' = si(cur, u0, 1);
+                };
+            };
+        }.cur;
+    }.b;
+    (bad_fin, cs_cnt)
+}
+
+local try_transform_callee(
+    cur: [IrFunc],
+    g_idx: int,
+    en: [Utf8String],
+    fc: int,
+    s_rc_drop: int,
+    s_int_drop: int,
+) -> ([IrFunc], bool, int, int, int) {
+    plan = mv_analyze_callee(cur[g_idx], en, fc, s_rc_drop, s_int_drop);
+    if !plan.ok { (cur, false, 0, 0, 0) } else {
+        g_new = mv_rewrite_callee(cur[g_idx], plan);
+        if !(ir_validate(g_new) is [int]) { (cur, false, 0, 0, 0) } else {
+            cl = loop fi {
+                initial .ok = true;
+                initial .out = cur;
+                initial .unb = 0;
+                initial .reb = 0;
+                initial .phi = 0;
+                while fi < fc && ok;
+                if fi != g_idx {
+                    cp = mv_analyze_caller(out[fi], g_idx, en, fc);
+                    if cp.total_cnt > 0 {
+                        f_new = mv_rewrite_caller(out[fi], plan, cp, s_rc_drop, s_int_drop);
+                        if ir_validate(f_new) is [int] {
+                            out' = out.set(fi, f_new) else #outOfBounds -> @sentinel out;
+                            unb' = unb + cp.direct_cnt;
+                            reb' = reb + (cp.total_cnt - cp.direct_cnt);
+                            phi' = phi + cp.phi_cnt;
+                        } else {
+                            ok' = false;
+                        };
+                    };
+                };
+            };
+            if cl.ok && cl.unb + cl.phi >= 1 {
+                fin = cl.out.set(g_idx, g_new) else #outOfBounds -> @sentinel cl.out;
+                (fin, true, cl.unb, cl.reb, plan.boxes_cnt)
+            } else { (cur, false, 0, 0, 0) }
+        }
+    }
+}
+
+/// Runs the interprocedural 2-word register-return pass across all functions in [irs].
+optimize_multival_reg_ret_workspace(irs: [IrFunc], fns: [FnSig], exts: ExtPool) -> (
+    [IrFunc],
+    MultivalRegRetStats,
+) {
+    fc = irs.len;
+    if fc == 0 || fns.len != fc { (irs, multival_reg_ret_stats_zero()) } else {
+        (bad, cs_cnt) = scan_ineligible_callees(irs, fns);
+        (s_rc_drop, s_int_drop) = (
+            rc_find_ext_sym(exts.names, fc, "s1_rc_drop"),
+            rc_find_ext_sym(exts.names, fc, "s1_int_drop"),
+        );
+        res = loop g_idx {
+            initial .cur = irs;
+            initial .ft = 0;
+            initial .cu = 0;
+            initial .cr = 0;
+            initial .be = 0;
+            while g_idx < fc;
+            if gi(bad, g_idx, 1) == 0 {
+                (nxt, did, unb, reb, bx) = try_transform_callee(
+                    cur,
+                    g_idx,
+                    exts.names,
+                    fc,
+                    s_rc_drop,
+                    s_int_drop,
+                );
+                if did {
+                    (cur', ft', cu', cr', be') = (nxt, ft + 1, cu + unb, cr + reb, be + bx);
+                };
+            };
+        };
+        (res.cur, mk_st(res.ft, res.cu, res.cr, res.be, cs_cnt))
+    }
+}

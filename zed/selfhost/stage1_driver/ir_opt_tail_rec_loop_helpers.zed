@@ -1,0 +1,370 @@
+//! Pure-Zed IR rewriting and CFG pruning helpers for `stage1_driver.ir_opt_tail_rec_loop`
+//! (`zed/selfhost/stage1_driver/`, `PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_validate.{ir_validate};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like};
+
+/// Summary counters returned by `optimize_tail_rec_loop_fn` and `optimize_tail_rec_loop_workspace`.
+struct TailRecLoopStats {
+    fns_converted: int,
+    self_calls_looped: int,
+    acc_calls_looped: int,
+    sibling_calls_marked: int,
+    fns_skipped_cryptosafe: int,
+}
+
+/// Returns a zeroed [TailRecLoopStats] record.
+trl_stats_zero() -> TailRecLoopStats = TailRecLoopStats(
+    fns_converted: 0,
+    self_calls_looped: 0,
+    acc_calls_looped: 0,
+    sibling_calls_marked: 0,
+    fns_skipped_cryptosafe: 0,
+);
+
+/// Instruction classification tags shared between analysis and IR rewriting.
+TRL_K = { #none -> 0, #self_tail -> 1, #self_cret -> 2, #self_acc -> 3, #skip -> 4 };
+
+/// Appends one instruction to [f].
+trl_push(f: IrFunc, op: int, ty: int, v0: int, v1: int, v2: int, im: int, sc: int) -> IrFunc = f with {
+    ops = f.ops.push(op),
+    types = f.types.push(ty),
+    a0 = f.a0.push(v0),
+    a1 = f.a1.push(v1),
+    a2 = f.a2.push(v2),
+    imm = f.imm.push(im),
+    secret = f.secret.push(sc),
+};
+
+/// Closes a basic block starting at [st] in [f].
+trl_close(f: IrFunc, st: int) -> IrFunc = f with {
+    num_blocks = f.num_blocks + 1,
+    block_start = f.block_start.push(st),
+    block_len = f.block_len.push(f.ops.len - st),
+};
+
+/// Emits an `IR[#jmp]` to [tgt] carrying parallel phi edges `(dsts[k] <- srcs[k])`.
+trl_jmp(f: IrFunc, tgt: int, dsts: [int], srcs: [int]) -> IrFunc {
+    pr = loop k {
+        initial .pd = f.phi_dsts;
+        initial .pv = f.phi_srcs;
+        while k < dsts.len;
+        (pd', pv') = (pd.push(gi(dsts, k, 0)), pv.push(gi(srcs, k, 0)));
+    };
+    f2 = f with { phi_dsts = pr.pd, phi_srcs = pr.pv };
+    trl_push(f2, IR[#jmp], TY[#i64], tgt, f.phi_dsts.len, dsts.len, 0, 0)
+}
+
+/// Returns `true` iff every instruction strictly between [after_idx] and [ti] is a dead pure constant.
+trl_dead_post_consts(irf: IrFunc, uses: [int], after_idx: int, ti: int) -> bool = loop {
+    initial k = after_idx + 1;
+    initial .ok = true;
+    while k < ti && ok;
+    op = gi(irf.ops, k, -1);
+    (ok', k') = ((op == IR[#const_i64] || op == IR[#const_f64]) && gi(uses, k, 1) == 0, k + 1);
+}.ok;
+
+/// Follows up to [max_hops] trivial `jmp -> [block_param, jmp/ret]` join blocks from terminator [ti],
+/// returning `(true, ret_ty)` iff [val_idx] flows directly to `IR[#ret]`.
+trl_is_ret_tail_val(irf: IrFunc, val_idx: int, ti: int, max_hops: int) -> (bool, int) {
+    top = gi(irf.ops, ti, -1);
+    if top == IR[#ret] && gi(irf.a0, ti, -1) == val_idx { (true, gi(irf.types, ti, -1)) } else if top
+        != IR[#jmp] { (false, -1) } else {
+        st = loop hop {
+            initial .cur_v = val_idx;
+            initial .cur_t = ti;
+            initial .ok = false;
+            initial .rty = -1;
+            initial .go = true;
+            while hop < max_hops && go;
+            (tgt, ps, pc) = (gi(irf.a0, cur_t, -1), gi(irf.a1, cur_t, -1), gi(irf.a2, cur_t, 0));
+            if tgt <= 0 || tgt >= irf.num_blocks {
+                go' = false;
+            } else {
+                (tbs, tbl) = (gi(irf.block_start, tgt, -1), gi(irf.block_len, tgt, 0));
+                if pc == 0 && tbl == 1 && gi(irf.ops, tbs, -1) == IR[#ret] && gi(irf.a0, tbs, -1) == cur_v {
+                    (ok', rty', go') = (true, gi(irf.types, tbs, -1), false);
+                } else if pc == 1
+                    && tbl == 2
+                    && gi(irf.ops, tbs, -1) == IR[#block_param]
+                    && gi(irf.phi_dsts, ps, -1) == tbs
+                    && gi(irf.phi_srcs, ps, -1) == cur_v {
+                    nxt = gi(irf.ops, tbs + 1, -1);
+                    if nxt == IR[#ret] && gi(irf.a0, tbs + 1, -1) == tbs {
+                        (ok', rty', go') = (true, gi(irf.types, tbs + 1, -1), false);
+                    } else if nxt == IR[#jmp] {
+                        (cur_v', cur_t') = (tbs, tbs + 1);
+                    } else {
+                        go' = false;
+                    };
+                } else {
+                    go' = false;
+                };
+            };
+        };
+        (st.ok, st.rty)
+    }
+}
+
+/// Remaps and emits instruction [idx] from [irf] into [f] using value map [vmap] and block map [bmap].
+trl_emit_remapped(f: IrFunc, irf: IrFunc, idx: int, vmap: [int], bmap: [int]) -> IrFunc {
+    op = gi(irf.ops, idx, -1);
+    (v0, v1, v2) = (gi(irf.a0, idx, 0), gi(irf.a1, idx, 0), gi(irf.a2, idx, 0));
+    m0 = if ir_uses_a0(op) then gi(vmap, v0, v0) else if op == IR[#jmp] then gi(bmap, v0, v0) else v0;
+    m1 = if ir_uses_a1(op) then gi(vmap, v1, v1) else if op == IR[#br_if] then gi(bmap, v1, v1) else v1;
+    m2 = if ir_uses_a2(op) then gi(vmap, v2, v2) else if op == IR[#br_if] then gi(bmap, v2, v2) else v2;
+    (f2, r1) = if ir_uses_call_args(op) {
+        nc = loop k {
+            initial .ca = f.call_args;
+            while k < v2;
+            ca' = ca.push(gi(vmap, gi(irf.call_args, v1 + k, 0), 0));
+        }.ca;
+        (f with { call_args = nc }, f.call_args.len)
+    } else if op == IR[#jmp] {
+        pr = loop k {
+            initial .pd = f.phi_dsts;
+            initial .pv = f.phi_srcs;
+            while k < v2;
+            (pd', pv') = (
+                pd.push(gi(vmap, gi(irf.phi_dsts, v1 + k, 0), 0)),
+                pv.push(gi(vmap, gi(irf.phi_srcs, v1 + k, 0), 0)),
+            );
+        };
+        (f with { phi_dsts = pr.pd, phi_srcs = pr.pv }, f.phi_dsts.len)
+    } else { (f, m1) };
+    trl_push(f2, op, gi(irf.types, idx, 0), m0, r1, m2, gi(irf.imm, idx, 0), gi(irf.secret, idx, 0))
+}
+
+local find_reachable(irf: IrFunc) -> [int] {
+    nb = irf.num_blocks;
+    loop {
+        initial .vis = si(fill_ints(nb, 0), 0, 1);
+        initial .q = [0];
+        initial .qh = 0;
+        while qh < q.len;
+        (b, qh') = (gi(q, qh, 0), qh + 1);
+        ti = gi(irf.block_start, b, 0) + gi(irf.block_len, b, 0) - 1;
+        op = gi(irf.ops, ti, -1);
+        t0 = if op == IR[#jmp] then gi(irf.a0, ti, -1) else if op == IR[#br_if] then gi(
+            irf.a1,
+            ti,
+            -1,
+        ) else -1;
+        t1 = if op == IR[#br_if] then gi(irf.a2, ti, -1) else -1;
+        (v1, q1) = if t0 >= 0 && t0 < nb && gi(vis, t0, 0) == 0 then (si(vis, t0, 1), q.push(t0)) else (
+            vis,
+            q,
+        );
+        (vis', q') = if t1 >= 0 && t1 < nb && gi(v1, t1, 0) == 0 then (si(v1, t1, 1), q1.push(t1)) else (
+            v1,
+            q1,
+        );
+    }.vis
+}
+
+/// Prunes unreachable blocks from [irf] while remapping all block and SSA value indices.
+trl_prune_unreachable(irf: IrFunc) -> IrFunc {
+    nb = irf.num_blocks;
+    reach = find_reachable(irf);
+    all_r = loop b {
+        initial .ok = true;
+        while b < nb && ok;
+        ok' = gi(reach, b, 0) != 0;
+    }.ok;
+    if all_r { irf } else {
+        mp = loop b {
+            initial .bm = fill_ints(nb, -1);
+            initial .vm = fill_ints(irf.ops.len, -1);
+            initial .nb_cur = 0;
+            initial .nv_cur = 0;
+            while b < nb;
+            if gi(reach, b, 0) != 0 {
+                (bs, bl) = (gi(irf.block_start, b, 0), gi(irf.block_len, b, 0));
+                vm1 = loop k {
+                    initial .m = vm;
+                    while k < bl;
+                    m' = si(m, bs + k, nv_cur + k);
+                }.m;
+                (bm', vm', nb_cur', nv_cur') = (si(bm, b, nb_cur), vm1, nb_cur + 1, nv_cur + bl);
+            };
+        };
+        loop b {
+            initial .f = ir_empty_like(irf);
+            while b < nb;
+            if gi(reach, b, 0) != 0 {
+                (st, bs, bl) = (f.ops.len, gi(irf.block_start, b, 0), gi(irf.block_len, b, 0));
+                fe = loop k {
+                    initial .g = f;
+                    while k < bl;
+                    g' = trl_emit_remapped(g, irf, bs + k, mp.vm, mp.bm);
+                }.g;
+                f' = trl_close(fe, st);
+            };
+        }.f
+    }
+}
+
+/// Returns the algebraic identity constant for associative-commutative integer op [acc_op].
+trl_acc_identity(acc_op: int) -> int = if acc_op == IR[#mul] { 1 } else if acc_op == IR[#and] { -1 } else {
+    0
+};
+
+local push_header_bps(f0: IrFunc, irf: IrFunc, np: int, has_acc: bool) -> IrFunc {
+    f1 = loop j {
+        initial .f = f0;
+        while j < np;
+        f' = trl_push(f, IR[#block_param], gi(irf.types, j, 0), 0, 0, 0, 0, gi(irf.secret, j, 0));
+    }.f;
+    if has_acc then trl_push(f1, IR[#block_param], TY[#i64], 0, 0, 0, 0, 0) else f1
+}
+
+local build_loop_vmap(irf: IrFunc, np: int, kinds: [int], bp0: int, has_acc: bool) -> [int] = loop i {
+    initial .m = fill_ints(irf.ops.len, -1);
+    initial .cur = bp0 + np + (if has_acc then 1 else 0);
+    while i < irf.ops.len;
+    if i < np {
+        m' = si(m, i, bp0 + i);
+    } else {
+        kd = gi(kinds, i, 0);
+        if kd == TRL_K[#self_acc] || has_acc && kd == TRL_K[#none] && gi(irf.ops, i, -1) == IR[#ret] {
+            (m', cur') = (si(m, i, cur), cur + 2);
+        } else if kd != TRL_K[#skip] {
+            (m', cur') = (si(m, i, cur), cur + 1);
+        };
+    };
+}.m;
+
+/// Builds the loop-converted `IrFunc` for direct, multi-branch, and accumulator-passing self-recursion.
+trl_build_loop_ir(
+    irf: IrFunc,
+    np: int,
+    kinds: [int],
+    acc_op: int,
+    acc_other: [int],
+    acc_sub: [int],
+) -> IrFunc {
+    has_acc = acc_op >= 0;
+    bp0 = np + (if has_acc then 2 else 1);
+    bp_acc = bp0 + np;
+    vmap = build_loop_vmap(irf, np, kinds, bp0, has_acc);
+    bmap = for b in 0..<irf.num_blocks { b + 1 };
+    n_hdr = np + (if has_acc then 1 else 0);
+    bp_dsts = for k in 0..<n_hdr { bp0 + k };
+    f0 = loop j {
+        initial .f = ir_empty_like(irf);
+        while j < np;
+        f' = trl_emit_remapped(f, irf, j, [], []);
+    }.f;
+    (f0b, pre_srcs) = if has_acc {
+        id_v = f0.ops.len;
+        (
+            trl_push(f0, IR[#const_i64], TY[#i64], 0, 0, 0, trl_acc_identity(acc_op), 0),
+            for k in 0..<n_hdr { if k < np then k else id_v },
+        )
+    } else { (f0, for k in 0..<np { k }) };
+    f1 = trl_close(trl_jmp(f0b, 1, bp_dsts, pre_srcs), 0);
+    raw = loop b {
+        initial .f = f1;
+        while b < irf.num_blocks;
+        (b_st, bs, bl) = (f.ops.len, gi(irf.block_start, b, 0), gi(irf.block_len, b, 0));
+        (fb, i0) = if b == 0 then (push_header_bps(f, irf, np, has_acc), np) else (f, bs);
+        fe = loop k {
+            initial .g = fb;
+            while k < bs + bl - i0;
+            idx = i0 + k;
+            kd = gi(kinds, idx, 0);
+            if kd == TRL_K[#self_tail] || kd == TRL_K[#self_cret] {
+                cs = gi(irf.a1, idx, 0);
+                ts = for p in 0..<n_hdr {
+                    if p < np then gi(vmap, gi(irf.call_args, cs + p, 0), 0) else bp_acc
+                };
+                g' = trl_jmp(g, 1, bp_dsts, ts);
+            } else if kd == TRL_K[#self_acc] {
+                (cs, oth) = (gi(irf.a1, idx, 0), gi(vmap, gi(acc_other, idx, 0), 0));
+                step_op = if gi(acc_sub, idx, 0) != 0 then IR[#sub] else acc_op;
+                acc_nx = g.ops.len;
+                g1 = trl_push(g, step_op, TY[#i64], bp_acc, oth, 0, 0, 0);
+                ts = for p in 0..<n_hdr {
+                    if p < np then gi(vmap, gi(irf.call_args, cs + p, 0), 0) else acc_nx
+                };
+                g' = trl_jmp(g1, 1, bp_dsts, ts);
+            } else if has_acc && kd == TRL_K[#none] && gi(irf.ops, idx, -1) == IR[#ret] {
+                rv = gi(vmap, gi(irf.a0, idx, 0), 0);
+                res_v = g.ops.len;
+                g1 = trl_push(g, acc_op, TY[#i64], bp_acc, rv, 0, 0, 0);
+                g' = trl_push(g1, IR[#ret], TY[#i64], res_v, 0, 0, 0, 0);
+            } else if kd != TRL_K[#skip] {
+                g' = trl_emit_remapped(g, irf, idx, vmap, bmap);
+            };
+        }.g;
+        f' = trl_close(fe, b_st);
+    }.f;
+    trl_prune_unreachable(raw)
+}
+
+/// Rewrites eligible sibling call sites per block (`block_sib[b] >= 0`) to `IR[#tail_call]` or
+/// `IR[#tail_call_indirect]` and prunes newly unreachable join blocks. Fail-closed via `ir_validate`.
+trl_rewrite_sibling_tails(irf: IrFunc, block_sib: [int]) -> IrFunc {
+    nb = irf.num_blocks;
+    mp = loop b {
+        initial .vm = fill_ints(irf.ops.len, -1);
+        initial .cur = 0;
+        while b < nb;
+        (bs, bl, sc) = (gi(irf.block_start, b, 0), gi(irf.block_len, b, 0), gi(block_sib, b, -1));
+        obl = if sc >= bs && sc < bs + bl - 1 then sc - bs + 1 else bl;
+        vm1 = loop k {
+            initial .m = vm;
+            while k < obl;
+            m' = si(m, bs + k, cur + k);
+        }.m;
+        (vm', cur') = (vm1, cur + obl);
+    };
+    bmap = for b in 0..<nb { b };
+    raw = loop b {
+        initial .f = ir_empty_like(irf);
+        while b < nb;
+        (b_st, bs, bl, sc) = (
+            f.ops.len,
+            gi(irf.block_start, b, 0),
+            gi(irf.block_len, b, 0),
+            gi(block_sib, b, -1),
+        );
+        has_sc = sc >= bs && sc < bs + bl - 1;
+        obl = if has_sc then sc - bs + 1 else bl;
+        fe = loop k {
+            initial .g = f;
+            while k < obl;
+            idx = bs + k;
+            if has_sc && idx == sc {
+                oop = gi(irf.ops, idx, -1);
+                nop = if oop == IR[#call_indirect] then IR[#tail_call_indirect] else IR[#tail_call];
+                (v0, v1, v2) = (gi(irf.a0, idx, 0), gi(irf.a1, idx, 0), gi(irf.a2, idx, 0));
+                m0 = if nop == IR[#tail_call_indirect] then gi(mp.vm, v0, v0) else v0;
+                nc = loop j {
+                    initial .ca = g.call_args;
+                    while j < v2;
+                    ca' = ca.push(gi(mp.vm, gi(irf.call_args, v1 + j, 0), 0));
+                }.ca;
+                g' = trl_push(
+                    g with { call_args = nc },
+                    nop,
+                    gi(irf.types, idx, 0),
+                    m0,
+                    g.call_args.len,
+                    v2,
+                    0,
+                    gi(irf.secret, idx, 0),
+                );
+            } else {
+                g' = trl_emit_remapped(g, irf, idx, mp.vm, bmap);
+            };
+        }.g;
+        f' = trl_close(fe, b_st);
+    }.f;
+    pruned = trl_prune_unreachable(raw);
+    if ir_validate(pruned) is [int] then pruned else irf
+}

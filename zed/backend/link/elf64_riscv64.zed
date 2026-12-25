@@ -1,0 +1,481 @@
+//! Pure-Zed ELF64 `EM_RISCV (243)` relocation applier, static/PIE executable image builder, and ELF64 header
+//! validator for `riscv64-linux` (LP64D, `e_flags = 0x4` / `0x5`).
+//!
+//! Pure module (`PortCaps = []`). Every relocation is range- and alignment-checked fail-closed and patches
+//! section buffers in place through `RC=1` updates.
+
+import elf_consts.{ELF_HDR, ELF_IDENT, ELF_OFF, ELF_PAGE, ELF_SH, ELF_SIZE, elf_magic_ok};
+import link_bytes.{
+    align_up,
+    append,
+    gb,
+    pad_len,
+    patch_u32,
+    patch_u64,
+    push_cstr,
+    push_u16,
+    push_u32,
+    push_u64,
+    push_zeros,
+    read_u16,
+    read_u32,
+    read_u64_end,
+};
+import wasm_link_consts.{LINK_BITS};
+
+/// ELF64 `EM_RISCV` header, ABI flag, page-size, and default base address constants.
+RV64_ELF = {
+    #emRiscv -> 243,
+    #etExec -> 2,
+    #etDyn -> 3,
+    #efRvc -> 1,
+    #efFloatAbiDouble -> 4,
+    #efRv64gcLp64d -> 5,
+    #page4k -> 4096,
+    #staticBase -> 0x400000,
+    #pieBase -> 0,
+    #textOff -> 288,
+};
+
+/// Bijective map between RISC-V relocation atoms and ELF `R_RISCV_*` numeric type IDs.
+RV64_RELOC = {
+    #rRiscv64 <-> 2,
+    #rRiscvBranch <-> 16,
+    #rRiscvJal <-> 17,
+    #rRiscvCall <-> 18,
+    #rRiscvCallPlt <-> 19,
+    #rRiscvPcrelHi20 <-> 23,
+    #rRiscvPcrelLo12I <-> 24,
+    #rRiscvPcrelLo12S <-> 25,
+    #rRiscvHi20 <-> 26,
+    #rRiscvLo12I <-> 27,
+    #rRiscvLo12S <-> 28,
+    #rRiscvAdd32 <-> 35,
+    #rRiscvSub32 <-> 39,
+    #rRiscv32Pcrel <-> 57,
+};
+
+/// Bit-field masks, shift counts, range bounds, and ELF64 header offsets for RV64 linking.
+local RV64_ENC = {
+    #hi20Round -> 0x800,
+    #hi20Mask -> 0xFFFFF,
+    #lo12Mask -> 0xFFF,
+    #mask4 -> 0xF,
+    #mask5 -> 0x1F,
+    #mask6 -> 0x3F,
+    #mask7 -> 0x7F,
+    #mask8 -> 0xFF,
+    #mask10 -> 0x3FF,
+    #keepUJ -> 0x00000FFF,
+    #keepI -> 0x000FFFFF,
+    #keepSB -> 0x01FFF07F,
+    #sh5 -> 5,
+    #sh7 -> 7,
+    #sh8 -> 8,
+    #sh11 -> 11,
+    #sh12 -> 12,
+    #sh20 -> 20,
+    #sh21 -> 21,
+    #sh25 -> 25,
+    #sh31 -> 31,
+    #insnBytes -> 4,
+    #pairBytes -> 8,
+    #align2Mask -> 1,
+    #eiVersion -> 6,
+    #ehdrTypeOff -> 16,
+    #ehdrMachOff -> 18,
+    #ehdrVerOff -> 20,
+    #ehdrEntryOff -> 24,
+    #ehdrFlagsOff -> 48,
+    #ehdrEhsizeOff -> 52,
+    #branchMin -> -4096,
+    #branchMax -> 4094,
+    #jalMin -> -1048576,
+    #jalMax -> 1048574,
+    #hi20Min -> -2147483648,
+    #hi20Max -> 2147481599,
+};
+
+/// Fail-closed RISC-V ELF64 relocation, image-building, and header-validation errors.
+type Rv64LinkErr = #relocOutOfBounds
+    | #relocOverflow
+    | #relocMisaligned
+    | #relocMissingPcrelHi
+    | #relocBadAddend
+    | #relocUnknown
+    | #badFlags
+    | #badEntry
+    | #badBase
+    | #elfTruncated
+    | #elfBadMagic
+    | #elfBadHeader
+    | #elfBadType
+    | #elfBadMachine
+    | #elfBadFlags;
+
+/// One RISC-V relocation entry targeting byte [offset] inside a section buffer.
+struct Rv64Reloc { offset: int, kind: int, target_va: int, addend: int }
+
+/// Planned file offsets and virtual addresses for an ELF64 RV64 executable layout.
+struct Rv64AddrPlan { text_va: int, ro_off: int, ro_va: int, d_off: int, d_va: int, bss_va: int }
+
+/// Input specification for building a static (`ET_EXEC`) or PIE (`ET_DYN`) ELF64 RV64 image.
+struct Rv64ImageSpec {
+    is_pie: bool,
+    e_flags: int,
+    base_va: int,
+    entry_off: int,
+    text: [int],
+    rodata: [int],
+    data: [int],
+    bss_size: int,
+    text_relocs: [Rv64Reloc],
+    rodata_relocs: [Rv64Reloc],
+    data_relocs: [Rv64Reloc],
+}
+
+/// Validated ELF64 `EM_RISCV` header summary returned by [rv64_validate_elf64].
+struct Rv64ElfInfo {
+    e_type: int,
+    machine: int,
+    e_flags: int,
+    entry: int,
+    phnum: int,
+    shnum: int,
+    total_bytes: int,
+}
+
+/// Returns `true` when [flags] is a valid LP64D RISC-V `e_flags` value (`0x4` or `0x5`).
+rv64_valid_eflags(flags: int) -> bool = flags == RV64_ELF[#efFloatAbiDouble]
+    || flags == RV64_ELF[#efRv64gcLp64d];
+
+/// Computes the signed-12-bit-carry-adjusted upper 20-bit immediate `((v + 0x800) >> 12) & 0xFFFFF`.
+rv64_split_hi20(v: int) -> int | Rv64LinkErr = if v < RV64_ENC[#hi20Min] || v > RV64_ENC[#hi20Max] {
+    #relocOverflow
+} else { bitAnd(shr(v + RV64_ENC[#hi20Round], RV64_ENC[#sh12]), RV64_ENC[#hi20Mask]) };
+
+/// Returns the low 12 bits (`v & 0xFFF`) used by I-type and S-type RISC-V relocations.
+rv64_lo12(v: int) -> int = bitAnd(v, RV64_ENC[#lo12Mask]);
+
+/// Rewrites a U-type instruction (`lui` / `auipc`) at [pos] with 20-bit immediate [hi20].
+local rv64_write_utype(buf: [int], pos: int, hi20: int) -> [int] = patch_u32(
+    buf,
+    pos,
+    bitOr(bitAnd(read_u32(buf, pos), RV64_ENC[#keepUJ]), shl(hi20, RV64_ENC[#sh12])),
+);
+
+/// Rewrites an I-type instruction (`addi` / `ld` / `jalr`) at [pos] with 12-bit immediate [lo12].
+local rv64_write_itype(buf: [int], pos: int, lo12: int) -> [int] = patch_u32(
+    buf,
+    pos,
+    bitOr(bitAnd(read_u32(buf, pos), RV64_ENC[#keepI]), shl(lo12, RV64_ENC[#sh20])),
+);
+
+/// Rewrites an S-type instruction (`sd` / `sw` / `fsd`) at [pos] with split 12-bit immediate [lo12].
+local rv64_write_stype(buf: [int], pos: int, lo12: int) -> [int] {
+    hi = shl(bitAnd(shr(lo12, RV64_ENC[#sh5]), RV64_ENC[#mask7]), RV64_ENC[#sh25]);
+    lo = shl(bitAnd(lo12, RV64_ENC[#mask5]), RV64_ENC[#sh7]);
+    patch_u32(buf, pos, bitOr(bitAnd(read_u32(buf, pos), RV64_ENC[#keepSB]), bitOr(hi, lo)))
+}
+
+/// Encodes and patches a B-type branch displacement [v] at [pos] (`R_RISCV_BRANCH`).
+local rv64_write_btype(buf: [int], pos: int, v: int) -> [int] | Rv64LinkErr {
+    if bitAnd(v, RV64_ENC[#align2Mask]) != 0 { #relocMisaligned } else if v < RV64_ENC[#branchMin]
+        || v > RV64_ENC[#branchMax] { #relocOverflow } else {
+        b12 = shl(bitAnd(shr(v, RV64_ENC[#sh12]), 1), RV64_ENC[#sh31]);
+        b105 = shl(bitAnd(shr(v, RV64_ENC[#sh5]), RV64_ENC[#mask6]), RV64_ENC[#sh25]);
+        b41 = shl(bitAnd(shr(v, 1), RV64_ENC[#mask4]), RV64_ENC[#sh8]);
+        b11 = shl(bitAnd(shr(v, RV64_ENC[#sh11]), 1), RV64_ENC[#sh7]);
+        imm = bitOr(bitOr(b12, b105), bitOr(b41, b11));
+        patch_u32(buf, pos, bitOr(bitAnd(read_u32(buf, pos), RV64_ENC[#keepSB]), imm))
+    }
+}
+
+/// Encodes and patches a J-type jump displacement [v] at [pos] (`R_RISCV_JAL`).
+local rv64_write_jtype(buf: [int], pos: int, v: int) -> [int] | Rv64LinkErr {
+    if bitAnd(v, RV64_ENC[#align2Mask]) != 0 { #relocMisaligned } else if v < RV64_ENC[#jalMin]
+        || v > RV64_ENC[#jalMax] { #relocOverflow } else {
+        j20 = shl(bitAnd(shr(v, RV64_ENC[#sh20]), 1), RV64_ENC[#sh31]);
+        j101 = shl(bitAnd(shr(v, 1), RV64_ENC[#mask10]), RV64_ENC[#sh21]);
+        j11 = shl(bitAnd(shr(v, RV64_ENC[#sh11]), 1), RV64_ENC[#sh20]);
+        j1912 = shl(bitAnd(shr(v, RV64_ENC[#sh12]), RV64_ENC[#mask8]), RV64_ENC[#sh12]);
+        imm = bitOr(bitOr(j20, j101), bitOr(j11, j1912));
+        patch_u32(buf, pos, bitOr(bitAnd(read_u32(buf, pos), RV64_ENC[#keepUJ]), imm))
+    }
+}
+
+/// Returns the byte width touched by relocation [kind], or `0` for unknown kinds.
+local rv64_reloc_width(kind: int) -> int = match RV64_RELOC.inv[kind] {
+    (#rRiscv64 | #rRiscvCall | #rRiscvCallPlt) -> RV64_ENC[#pairBytes],
+    (#outOfBounds | #notFound) -> 0,
+    _ -> RV64_ENC[#insnBytes],
+};
+
+/// Patches a paired `R_RISCV_PCREL_LO12_I` (24) or `R_RISCV_PCREL_LO12_S` (25) site using the resolved
+/// PC-relative displacement [hi_val] of its referenced `R_RISCV_PCREL_HI20` `auipc` site.
+rv64_patch_pcrel_lo12(buf: [int], pos: int, kind: int, hi_val: int, a: int) -> [int] | Rv64LinkErr {
+    if a != 0 { #relocBadAddend } else if pos < 0 || pos + RV64_ENC[#insnBytes] > buf.len {
+        #relocOutOfBounds
+    } else {
+        match rv64_split_hi20(hi_val) {
+            (e is Rv64LinkErr) -> e,
+            _ -> match RV64_RELOC.inv[kind] {
+                #rRiscvPcrelLo12I -> rv64_write_itype(buf, pos, rv64_lo12(hi_val)),
+                #rRiscvPcrelLo12S -> rv64_write_stype(buf, pos, rv64_lo12(hi_val)),
+                _ -> #relocUnknown,
+            },
+        }
+    }
+}
+
+/// Patches one direct RISC-V ELF64 relocation at byte offset [pos] (virtual address [p]).
+rv64_patch_reloc(buf: [int], pos: int, p: int, kind: int, s: int, a: int) -> [int] | Rv64LinkErr {
+    width = rv64_reloc_width(kind);
+    sa = s + a;
+    v = sa - p;
+    if width == 0 { #relocUnknown } else if pos < 0 || pos + width > buf.len { #relocOutOfBounds } else {
+        match RV64_RELOC.inv[kind] {
+            #rRiscv64 -> patch_u64(buf, pos, sa),
+            #rRiscvBranch -> rv64_write_btype(buf, pos, v),
+            #rRiscvJal -> rv64_write_jtype(buf, pos, v),
+            (#rRiscvCall | #rRiscvCallPlt) -> match rv64_split_hi20(v) {
+                (e is Rv64LinkErr) -> e,
+                hi20 -> rv64_write_itype(
+                    rv64_write_utype(buf, pos, hi20),
+                    pos + RV64_ENC[#insnBytes],
+                    rv64_lo12(v),
+                ),
+            },
+            #rRiscvPcrelHi20 -> match rv64_split_hi20(v) {
+                (e is Rv64LinkErr) -> e,
+                hi20 -> rv64_write_utype(buf, pos, hi20),
+            },
+            (#rRiscvPcrelLo12I | #rRiscvPcrelLo12S) -> #relocMissingPcrelHi,
+            #rRiscvHi20 -> match rv64_split_hi20(sa) {
+                (e is Rv64LinkErr) -> e,
+                hi20 -> rv64_write_utype(buf, pos, hi20),
+            },
+            #rRiscvLo12I -> rv64_write_itype(buf, pos, rv64_lo12(sa)),
+            #rRiscvLo12S -> rv64_write_stype(buf, pos, rv64_lo12(sa)),
+            #rRiscvAdd32 -> patch_u32(buf, pos, bitAnd(read_u32(buf, pos) + sa, LINK_BITS[#maskU32])),
+            #rRiscvSub32 -> patch_u32(buf, pos, bitAnd(read_u32(buf, pos) - sa, LINK_BITS[#maskU32])),
+            #rRiscv32Pcrel -> if v < LINK_BITS[#i32Min] || v > LINK_BITS[#i32Max] { #relocOverflow } else {
+                patch_u32(buf, pos, bitAnd(v, LINK_BITS[#maskU32]))
+            },
+            _ -> #relocUnknown,
+        }
+    }
+}
+
+/// Finds the `R_RISCV_PCREL_HI20` relocation at virtual address [auipc_va] and returns `S + A - P`.
+local rv64_find_pcrel_hi_val(base_va: int, relocs: [Rv64Reloc], auipc_va: int) -> int | Rv64LinkErr {
+    res = loop i {
+        initial .found = false;
+        initial .val = 0;
+        while i < relocs.len && !found;
+        r = relocs[i] else #outOfBounds -> Rv64Reloc(offset: 0, kind: 0, target_va: 0, addend: 0);
+        if r.kind == RV64_RELOC[#rRiscvPcrelHi20] && base_va + r.offset == auipc_va {
+            found' = true;
+            val' = r.target_va + r.addend - auipc_va;
+        };
+    };
+    if res.found then res.val else #relocMissingPcrelHi
+}
+
+/// Applies every relocation in [relocs] to section bytes [buf] mapped at [base_va], resolving
+/// `R_RISCV_PCREL_LO12_I` and `R_RISCV_PCREL_LO12_S` indirectly through their paired `auipc` sites.
+rv64_apply_relocs(buf: [int], base_va: int, relocs: [Rv64Reloc]) -> [int] | Rv64LinkErr = loop i {
+    initial .out: [int] | Rv64LinkErr = buf;
+    while i < relocs.len;
+    r = relocs[i] else #outOfBounds -> Rv64Reloc(offset: 0, kind: 0, target_va: 0, addend: 0);
+    is_lo = r.kind == RV64_RELOC[#rRiscvPcrelLo12I] || r.kind == RV64_RELOC[#rRiscvPcrelLo12S];
+    out' = match out {
+        (e is Rv64LinkErr) -> e,
+        cur -> if is_lo {
+            match rv64_find_pcrel_hi_val(base_va, relocs, r.target_va) {
+                (e is Rv64LinkErr) -> e,
+                hv -> rv64_patch_pcrel_lo12(cur, r.offset, r.kind, hv, r.addend),
+            }
+        } else { rv64_patch_reloc(cur, r.offset, base_va + r.offset, r.kind, r.target_va, r.addend) },
+    };
+}.out;
+
+/// Computes canonical 4 KiB page-aligned file offsets and virtual addresses for an RV64 ELF64 image.
+rv64_plan_addrs(base_va: int, text_len: int, ro_len: int, data_len: int) -> Rv64AddrPlan {
+    page = RV64_ELF[#page4k];
+    text_va = base_va + RV64_ELF[#textOff];
+    ro_off = align_up(RV64_ELF[#textOff] + text_len, ELF_SIZE[#align16]);
+    ro_va = align_up(text_va + text_len, page) + ro_off mod page;
+    d_off = align_up(ro_off + ro_len, ELF_SIZE[#align16]);
+    d_va = align_up(ro_va + ro_len, page) + d_off mod page;
+    bss_va = align_up(d_va + data_len, ELF_SIZE[#align16]);
+    Rv64AddrPlan(text_va:, ro_off:, ro_va:, d_off:, d_va:, bss_va:)
+}
+
+/// Appends one `Elf64_Phdr`.
+local rv64_phdr(buf: [int], k: int, fl: int, off: int, va: int, fsz: int, msz: int, al: int) -> [int] = buf
+    .push_u32(k)
+    .push_u32(fl)
+    .push_u64(off)
+    .push_u64(va)
+    .push_u64(va)
+    .push_u64(fsz)
+    .push_u64(msz)
+    .push_u64(al);
+
+/// Appends one `Elf64_Shdr`.
+local rv64_shdr(buf: [int], nm: int, k: int, fl: int, va: int, off: int, sz: int, al: int) -> [int] = buf
+    .push_u32(nm)
+    .push_u32(k)
+    .push_u64(fl)
+    .push_u64(va)
+    .push_u64(off)
+    .push_u64(sz)
+    .push_u32(0)
+    .push_u32(0)
+    .push_u64(al)
+    .push_u64(0);
+
+/// Appends the six canonical `Elf64_Shdr` entries (`NULL`, `.text`, `.rodata`, `.data`, `.bss`, `.shstrtab`).
+local rv64_emit_shdrs(
+    buf: [int],
+    p: Rv64AddrPlan,
+    tl: int,
+    rl: int,
+    dl: int,
+    bsz: int,
+    soff: int,
+    slen: int,
+) -> [int] {
+    pb = ELF_SH[#shtProgbits];
+    a16 = ELF_SIZE[#align16];
+    buf
+        .rv64_shdr(0, ELF_SH[#shtNull], 0, 0, 0, 0, 0)
+        .rv64_shdr(ELF_PAGE[#shstrText], pb, ELF_SH[#shfAllocExec], p.text_va, RV64_ELF[#textOff], tl, a16)
+        .rv64_shdr(ELF_PAGE[#shstrRodata], pb, ELF_SH[#shfAlloc], p.ro_va, p.ro_off, rl, a16)
+        .rv64_shdr(ELF_PAGE[#shstrData], pb, ELF_SH[#shfAllocWrite], p.d_va, p.d_off, dl, a16)
+        .rv64_shdr(ELF_PAGE[#shstrBss], ELF_SH[#shtNobits], ELF_SH[#shfAllocWrite], p.bss_va, soff, bsz, a16)
+        .rv64_shdr(ELF_PAGE[#shstrShstrtab], ELF_SH[#shtStrtab], 0, 0, soff, slen, ELF_SIZE[#align1])
+}
+
+/// Serializes the patched RV64 sections and headers into a complete ELF64 image.
+local rv64_emit_image(
+    spec: Rv64ImageSpec,
+    plan: Rv64AddrPlan,
+    text: [int],
+    rodata: [int],
+    data: [int],
+) -> [int] {
+    page = RV64_ELF[#page4k];
+    e_type = if spec.is_pie then RV64_ELF[#etDyn] else RV64_ELF[#etExec];
+    text_end = RV64_ELF[#textOff] + text.len;
+    shstr_off = plan.d_off + data.len;
+    shstr = [0]
+        .push_cstr(".text")
+        .push_cstr(".rodata")
+        .push_cstr(".data")
+        .push_cstr(".bss")
+        .push_cstr(".shstrtab");
+    sh_off = align_up(shstr_off + shstr.len, ELF_SIZE[#align8]);
+    bss_end = plan.bss_va + spec.bss_size - plan.d_va;
+    data_memsz = if bss_end > data.len then bss_end else data.len;
+    [
+        ELF_IDENT[#mag0],
+        ELF_IDENT[#mag1],
+        ELF_IDENT[#mag2],
+        ELF_IDENT[#mag3],
+        ELF_IDENT[#class64],
+        ELF_IDENT[#data2Lsb],
+        ELF_IDENT[#evCurrent],
+        ELF_IDENT[#osabiSysv],
+    ]
+        .push_zeros(ELF_SIZE[#align8])
+        .push_u16(e_type)
+        .push_u16(RV64_ELF[#emRiscv])
+        .push_u32(ELF_IDENT[#evCurrent])
+        .push_u64(plan.text_va + spec.entry_off)
+        .push_u64(ELF_SIZE[#ehdr])
+        .push_u64(sh_off)
+        .push_u32(spec.e_flags)
+        .push_u16(ELF_SIZE[#ehdr])
+        .push_u16(ELF_SIZE[#phdr])
+        .push_u16(ELF_PAGE[#phdrCount])
+        .push_u16(ELF_SIZE[#shdr])
+        .push_u16(ELF_PAGE[#shdrCount])
+        .push_u16(ELF_PAGE[#shstrndx])
+        .rv64_phdr(ELF_HDR[#ptLoad], ELF_HDR[#pfRx], 0, spec.base_va, text_end, text_end, page)
+        .rv64_phdr(ELF_HDR[#ptLoad], ELF_HDR[#pfR], plan.ro_off, plan.ro_va, rodata.len, rodata.len, page)
+        .rv64_phdr(ELF_HDR[#ptLoad], ELF_HDR[#pfRw], plan.d_off, plan.d_va, data.len, data_memsz, page)
+        .rv64_phdr(ELF_HDR[#ptGnuStack], ELF_HDR[#pfRw], 0, 0, 0, 0, ELF_SIZE[#align16])
+        .pad_len(RV64_ELF[#textOff])
+        .append(text)
+        .pad_len(plan.ro_off)
+        .append(rodata)
+        .pad_len(plan.d_off)
+        .append(data)
+        .append(shstr)
+        .pad_len(sh_off)
+        .rv64_emit_shdrs(plan, text.len, rodata.len, data.len, spec.bss_size, shstr_off, shstr.len)
+}
+
+/// Builds a linked static (`ET_EXEC`) or PIE (`ET_DYN`) ELF64 `EM_RISCV (243)` executable image.
+rv64_build_elf64(spec: Rv64ImageSpec) -> [int] | Rv64LinkErr {
+    if !rv64_valid_eflags(spec.e_flags) { #badFlags } else if spec.base_va < 0
+        || spec.base_va mod RV64_ELF[#page4k] != 0
+        || !spec.is_pie && spec.base_va == 0 { #badBase } else if spec.text.len == 0
+        || spec.entry_off < 0
+        || spec.entry_off >= spec.text.len
+        || bitAnd(spec.entry_off, RV64_ENC[#align2Mask]) != 0
+        || spec.bss_size < 0 { #badEntry } else {
+        plan = rv64_plan_addrs(spec.base_va, spec.text.len, spec.rodata.len, spec.data.len);
+        match rv64_apply_relocs(spec.text, plan.text_va, spec.text_relocs) {
+            (e is Rv64LinkErr) -> e,
+            t -> match rv64_apply_relocs(spec.rodata, plan.ro_va, spec.rodata_relocs) {
+                (e is Rv64LinkErr) -> e,
+                ro -> match rv64_apply_relocs(spec.data, plan.d_va, spec.data_relocs) {
+                    (e is Rv64LinkErr) -> e,
+                    da -> rv64_emit_image(spec, plan, t, ro, da),
+                },
+            },
+        }
+    }
+}
+
+/// Validates an ELF64 `EM_RISCV (243)` static or PIE executable header and table bounds.
+rv64_validate_elf64(buf: [int]) -> Rv64ElfInfo | Rv64LinkErr {
+    if buf.len < ELF_SIZE[#ehdr] { #elfTruncated } else if !elf_magic_ok(
+        gb(buf, 0),
+        gb(buf, 1),
+        gb(buf, 2),
+        gb(buf, 3),
+    ) { #elfBadMagic } else if gb(buf, ELF_IDENT[#eiClass]) != ELF_IDENT[#class64]
+        || gb(buf, ELF_IDENT[#eiData]) != ELF_IDENT[#data2Lsb]
+        || gb(buf, RV64_ENC[#eiVersion]) != ELF_IDENT[#evCurrent]
+        || read_u32(buf, RV64_ENC[#ehdrVerOff]) != ELF_IDENT[#evCurrent] { #elfBadHeader } else {
+        e_type = read_u16(buf, RV64_ENC[#ehdrTypeOff]);
+        machine = read_u16(buf, RV64_ENC[#ehdrMachOff]);
+        e_flags = read_u32(buf, RV64_ENC[#ehdrFlagsOff]);
+        ehsize = read_u16(buf, RV64_ENC[#ehdrEhsizeOff]);
+        phentsize = read_u16(buf, ELF_OFF[#ehdrPhentsize]);
+        phnum = read_u16(buf, ELF_OFF[#ehdrPhnum]);
+        shentsize = read_u16(buf, ELF_OFF[#ehdrShentsize]);
+        shnum = read_u16(buf, ELF_OFF[#ehdrShnum]);
+        shstrndx = read_u16(buf, ELF_OFF[#ehdrShstrndx]);
+        phoff = read_u64_end(buf, ELF_OFF[#ehdrPhoff], true);
+        shoff = read_u64_end(buf, ELF_OFF[#ehdrShoff], true);
+        entry = read_u64_end(buf, RV64_ENC[#ehdrEntryOff], true);
+        if e_type != RV64_ELF[#etExec] && e_type != RV64_ELF[#etDyn] { #elfBadType } else if machine
+            != RV64_ELF[#emRiscv] { #elfBadMachine } else if !rv64_valid_eflags(e_flags) {
+            #elfBadFlags
+        } else if ehsize != ELF_SIZE[#ehdr]
+            || phentsize != ELF_SIZE[#phdr]
+            || shentsize != ELF_SIZE[#shdr]
+            || phoff < ELF_SIZE[#ehdr]
+            || phoff + phnum * phentsize > buf.len
+            || shoff < ELF_SIZE[#ehdr]
+            || shoff + shnum * shentsize > buf.len
+            || shstrndx >= shnum { #elfBadHeader } else {
+            Rv64ElfInfo(e_type:, machine:, e_flags:, entry:, phnum:, shnum:, total_bytes: buf.len)
+        }
+    }
+}
