@@ -207,6 +207,38 @@ theorem bad_elab : 1 = 2 := secret_ax.elim
 EOF
   assert_reject "L2 run_elab programmatic axiom injection" "${tmp_dir}/run_elab_axiom.lean" --strict-axioms
 
+  # 5b. L2 run_elab dynamic debug.skipKernelTC bypass (caught by leanchecker kernel replay)
+  cat > "${tmp_dir}/run_elab_skip_tc.lean" <<'EOF'
+import Lean
+open Lean
+run_elab do
+  withOptions (fun o => o.setBool (`debug ++ `skipKernelTC) true) do
+    addDecl (Declaration.thmDecl {
+      name := `bad_skip_tc,
+      levelParams := [],
+      type := mkConst ``False,
+      value := mkConst ``True.intro
+    })
+theorem one_is_two_skip_tc : 1 = 2 := bad_skip_tc.elim
+EOF
+  assert_reject "L2 run_elab debug.skipKernelTC bypass" "${tmp_dir}/run_elab_skip_tc.lean" --strict-axioms
+
+  # 5c. L2 interpolated string s!"{"/-"}" hiding skipKernelTC / axiom MUST be rejected
+  cat > "${tmp_dir}/interp_string_skip_tc.lean" <<'EOF'
+def sneaky : String := s!"{"/-"}"
+set_option debug.skipKernelTC true
+theorem sneaky_ok : 1 = 1 := rfl
+EOF
+  assert_reject "L2 interpolated string s! hiding skipKernelTC" "${tmp_dir}/interp_string_skip_tc.lean"
+
+  cat > "${tmp_dir}/interp_string_axiom.lean" <<'EOF'
+def sneaky2 : String := f!"{"/-"}"
+axiom sneaky_ax : False
+theorem sneaky_bad : 1 = 2 := sneaky_ax.elim
+EOF
+  assert_reject "L2 interpolated string f! hiding axiom (--no-strict-axioms)" \
+    "${tmp_dir}/interp_string_axiom.lean" --no-strict-axioms
+
   # 6. L2 #exit interrupt before audit footer MUST be rejected
   cat > "${tmp_dir}/hash_exit_bypass.lean" <<'EOF'
 theorem ok_before_exit : 1 = 1 := rfl
@@ -286,12 +318,34 @@ EOF
   fi
 
   printf '{"packages":[{"name":"unpinned_pkg"}]}\n' > "${tmp_dir}/fake_repo_bad_manifest/verify/lean/lake-manifest.json"
+  printf 'leanprover/lean4:v4.36.0\n' > "${tmp_dir}/fake_repo_bad_manifest/verify/lean/lean-toolchain"
   if out="$(node "${AUDIT_JS}" check-toolchain "${tmp_dir}/fake_repo_bad_manifest" "Lean (version 4.36.0, x86_64-unknown-linux-gnu)" 2>&1)"; then
     echo "FAIL [L3 unpinned lake-manifest.json]: expected non-zero exit, got rc=0" >&2
     echo "${out}" >&2
     fail=$((fail + 1))
   else
     echo "PASS [L3 unpinned lake-manifest.json]: rejected as expected"
+    pass=$((pass + 1))
+  fi
+
+  # 14. L3 missing lean-toolchain & substring version mismatch (4.3.0 vs 14.3.0) MUST fail closed
+  mkdir -p "${tmp_dir}/fake_repo_missing_tc/verify/lean" "${tmp_dir}/fake_repo_substr_tc/verify/lean"
+  if out="$(node "${AUDIT_JS}" check-toolchain "${tmp_dir}/fake_repo_missing_tc" "Lean (version 4.36.0, x86_64-unknown-linux-gnu)" 2>&1)"; then
+    echo "FAIL [L3 missing lean-toolchain]: expected non-zero exit, got rc=0" >&2
+    echo "${out}" >&2
+    fail=$((fail + 1))
+  else
+    echo "PASS [L3 missing lean-toolchain]: rejected as expected"
+    pass=$((pass + 1))
+  fi
+
+  printf 'leanprover/lean4:v4.3.0\n' > "${tmp_dir}/fake_repo_substr_tc/verify/lean/lean-toolchain"
+  if out="$(node "${AUDIT_JS}" check-toolchain "${tmp_dir}/fake_repo_substr_tc" "Lean (version 14.3.0, x86_64-unknown-linux-gnu)" 2>&1)"; then
+    echo "FAIL [L3 substring toolchain version 4.3.0 vs 14.3.0]: expected non-zero exit, got rc=0" >&2
+    echo "${out}" >&2
+    fail=$((fail + 1))
+  else
+    echo "PASS [L3 substring toolchain version 4.3.0 vs 14.3.0]: rejected as expected"
     pass=$((pass + 1))
   fi
 
@@ -360,13 +414,16 @@ fi
 
 echo "==> Verifying ${#PROOF_FILES[@]} proof(s) in parallel (jobs=${JOBS}, lean --trust=0 -DwarningAsError=true, strict_axioms=${STRICT_AXIOMS})..."
 
-export STRICT_AXIOMS
+LEAN_LIBDIR="$(lean --print-libdir)"
+export STRICT_AXIOMS LEAN_LIBDIR
 
 check_one() {
   local proof="$1"
   if [ "${STRICT_AXIOMS}" -eq 1 ]; then
-    local tmp_lean out rc=0
-    tmp_lean="$(mktemp /tmp/zed_lean_audit_XXXXXX.lean)"
+    local tmp_dir tmp_lean tmp_olean out lc_out rc=0
+    tmp_dir="$(mktemp -d /tmp/zed_lean_audit_XXXXXX)"
+    tmp_lean="${tmp_dir}/ZedAudit.lean"
+    tmp_olean="${tmp_dir}/ZedAudit.olean"
     {
       echo "import Lean.Elab.Command"
       echo "import Lean.Util.CollectAxioms"
@@ -398,10 +455,17 @@ section __ZedAxiomAudit
 end __ZedAxiomAudit
 LEAN_AUDIT_EOF
     } > "${tmp_lean}"
-    if out="$(lean --trust=0 -DwarningAsError=true "${tmp_lean}" 2>&1)"; then
+    if out="$(lean --trust=0 -DwarningAsError=true -R "${tmp_dir}" -o "${tmp_olean}" "${tmp_lean}" 2>&1)"; then
       printf '%s\n' "${out}"
       if ! printf '%s\n' "${out}" | grep -Fq "AXIOM_AUDIT_OK checked="; then
         echo "FAIL: ${proof} (missing AXIOM_AUDIT_OK marker — audit section was bypassed)" >&2
+        rc=1
+      elif ! command -v leanchecker >/dev/null 2>&1; then
+        echo "FAIL: ${proof} (leanchecker binary not found for kernel replay)" >&2
+        rc=1
+      elif ! lc_out="$(LEAN_PATH="${tmp_dir}:${LEAN_LIBDIR}" leanchecker ZedAudit 2>&1)"; then
+        printf '%s\n' "${lc_out}" >&2
+        echo "FAIL: ${proof} (leanchecker kernel replay rejected declaration)" >&2
         rc=1
       fi
     else
@@ -409,7 +473,7 @@ LEAN_AUDIT_EOF
       echo "FAIL: ${proof}" >&2
       rc=1
     fi
-    rm -f "${tmp_lean}"
+    rm -rf --one-file-system --preserve-root=all "${tmp_dir}"
     return "${rc}"
   else
     if ! lean --trust=0 -DwarningAsError=true "${proof}"; then

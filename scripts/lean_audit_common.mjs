@@ -25,146 +25,217 @@ function isRegularFile(p) {
 
 function stripLeanCommentsAndStrings(src) {
   const out = [];
-  let i = 0;
   const n = src.length;
-  let depth = 0;
 
-  while (i < n) {
-    const ch = src[i];
-    if (depth > 0) {
-      if (src.startsWith("/-", i)) {
-        depth += 1;
-        out.push("  ");
-        i += 2;
-      } else if (src.startsWith("-/", i)) {
-        depth -= 1;
-        out.push("  ");
-        i += 2;
-      } else {
-        out.push(ch === "\n" ? "\n" : " ");
-        i += 1;
-      }
-      continue;
+  function scanRawString(i) {
+    let j = i + 1;
+    while (j < n && src[j] === "#") {
+      j += 1;
     }
+    if (j >= n || src[j] !== '"') {
+      return -1;
+    }
+    const hashes = j - (i + 1);
+    const closing = '"' + "#".repeat(hashes);
+    out.push(" ".repeat(j - i + 1));
+    let k = j + 1;
+    while (k < n) {
+      if (src.startsWith(closing, k)) {
+        out.push(" ".repeat(closing.length));
+        return k + closing.length;
+      }
+      out.push(src[k] === "\n" ? "\n" : " ");
+      k += 1;
+    }
+    throw new Error("unterminated raw string literal");
+  }
 
-    // Line comment: -- ... \n
-    if (src.startsWith("--", i)) {
-      while (i < n && src[i] !== "\n") {
+  function scanPlainString(i) {
+    out.push(" ");
+    let k = i + 1;
+    while (k < n) {
+      const c = src[k];
+      if (c === "\\" && k + 1 < n) {
         out.push(" ");
-        i += 1;
+        out.push(src[k + 1] === "\n" ? "\n" : " ");
+        k += 2;
+        continue;
       }
-      continue;
-    }
-
-    // Block comment: /- ... -/ (nestable)
-    if (src.startsWith("/-", i)) {
-      depth = 1;
-      out.push("  ");
-      i += 2;
-      continue;
-    }
-
-    // Raw string literal: r#*"..."#*
-    if (ch === "r" && (i === 0 || !RAW_STR_PREV.test(src[i - 1]))) {
-      let j = i + 1;
-      while (j < n && src[j] === "#") {
-        j += 1;
+      if (c === '"') {
+        out.push(" ");
+        return k + 1;
       }
-      if (j < n && src[j] === '"') {
-        const hashes = j - (i + 1);
-        const closing = '"' + "#".repeat(hashes);
-        out.push(" ".repeat(j - i + 1));
-        i = j + 1;
-        let closed = false;
-        while (i < n) {
-          if (src.startsWith(closing, i)) {
-            out.push(" ".repeat(closing.length));
-            i += closing.length;
-            closed = true;
-            break;
-          }
-          out.push(src[i] === "\n" ? "\n" : " ");
-          i += 1;
+      out.push(c === "\n" ? "\n" : " ");
+      k += 1;
+    }
+    throw new Error("unterminated string literal");
+  }
+
+  function scanInterpString(i) {
+    // Handles Lean 4 interpolated strings: s!"...", m!"...", f!"..."
+    out.push("   ");
+    let k = i + 3;
+    while (k < n) {
+      const c = src[k];
+      if (c === "\\" && k + 1 < n) {
+        out.push(" ");
+        out.push(src[k + 1] === "\n" ? "\n" : " ");
+        k += 2;
+        continue;
+      }
+      if (c === '"') {
+        out.push(" ");
+        return k + 1;
+      }
+      if (c === "{") {
+        out.push("{");
+        k = scanSegment(k + 1, true);
+        if (k >= n || src[k] !== "}") {
+          throw new Error("unterminated interpolation brace in interpolated string");
         }
-        if (!closed) {
-          throw new Error("unterminated raw string literal");
+        out.push("}");
+        k += 1;
+        continue;
+      }
+      out.push(c === "\n" ? "\n" : " ");
+      k += 1;
+    }
+    throw new Error("unterminated interpolated string literal");
+  }
+
+  function scanSegment(startIdx, stopAtCloseBrace) {
+    let i = startIdx;
+    let depth = 0;
+    let braceDepth = 0;
+
+    while (i < n) {
+      const ch = src[i];
+      if (depth > 0) {
+        if (src.startsWith("/-", i)) {
+          depth += 1;
+          out.push("  ");
+          i += 2;
+        } else if (src.startsWith("-/", i)) {
+          depth -= 1;
+          out.push("  ");
+          i += 2;
+        } else {
+          out.push(ch === "\n" ? "\n" : " ");
+          i += 1;
         }
         continue;
       }
-    }
 
-    // String literal: "..." with \" and \\ escapes
-    if (ch === '"') {
-      out.push(" ");
-      i += 1;
-      let closed = false;
-      while (i < n) {
-        const c = src[i];
-        if (c === "\\" && i + 1 < n) {
-          out.push(" ");
-          out.push(src[i + 1] === "\n" ? "\n" : " ");
-          i += 2;
+      if (stopAtCloseBrace) {
+        if (ch === "{") {
+          braceDepth += 1;
+          out.push(ch);
+          i += 1;
           continue;
         }
-        if (c === '"') {
+        if (ch === "}") {
+          if (braceDepth === 0) {
+            return i;
+          }
+          braceDepth -= 1;
+          out.push(ch);
+          i += 1;
+          continue;
+        }
+      }
+
+      // Line comment: -- ... \n
+      if (src.startsWith("--", i)) {
+        while (i < n && src[i] !== "\n") {
           out.push(" ");
           i += 1;
-          closed = true;
-          break;
         }
-        out.push(c === "\n" ? "\n" : " ");
-        i += 1;
-      }
-      if (!closed) {
-        throw new Error("unterminated string literal");
-      }
-      continue;
-    }
-
-    // Character literal: '...' (distinguished from identifier prime suffix x')
-    if (ch === "'" && (i === 0 || !CHAR_LIT_PREV.test(src[i - 1]))) {
-      if (i + 2 < n && src[i + 1] === "\\") {
-        let j = i + 2;
-        if (j < n) {
-          j += 1;
-          while (j < n && src[j] !== "'" && src[j] !== "\n" && j - i <= 10) {
-            j += 1;
-          }
-          if (j < n && src[j] === "'") {
-            out.push(" ".repeat(j - i + 1));
-            i = j + 1;
-            continue;
-          }
-        }
-      } else if (i + 2 < n && src[i + 1] !== "'" && src[i + 1] !== "\n" && src[i + 2] === "'") {
-        out.push("   ");
-        i += 3;
         continue;
       }
-    }
 
-    // Escaped identifier: «...»
-    if (ch === "«") {
+      // Block comment: /- ... -/ (nestable)
+      if (src.startsWith("/-", i)) {
+        depth = 1;
+        out.push("  ");
+        i += 2;
+        continue;
+      }
+
+      // Interpolated string literal: s!"...", m!"...", f!"..."
+      if (
+        (ch === "s" || ch === "m" || ch === "f") &&
+        (i === 0 || !RAW_STR_PREV.test(src[i - 1])) &&
+        i + 2 < n &&
+        src[i + 1] === "!" &&
+        src[i + 2] === '"'
+      ) {
+        i = scanInterpString(i);
+        continue;
+      }
+
+      // Raw string literal: r#*"..."#*
+      if (ch === "r" && (i === 0 || !RAW_STR_PREV.test(src[i - 1]))) {
+        const nextIdx = scanRawString(i);
+        if (nextIdx >= 0) {
+          i = nextIdx;
+          continue;
+        }
+      }
+
+      // Plain string literal: "..."
+      if (ch === '"') {
+        i = scanPlainString(i);
+        continue;
+      }
+
+      // Character literal: '...' (distinguished from identifier prime suffix x')
+      if (ch === "'" && (i === 0 || !CHAR_LIT_PREV.test(src[i - 1]))) {
+        if (i + 2 < n && src[i + 1] === "\\") {
+          let j = i + 2;
+          if (j < n) {
+            j += 1;
+            while (j < n && src[j] !== "'" && src[j] !== "\n" && j - i <= 10) {
+              j += 1;
+            }
+            if (j < n && src[j] === "'") {
+              out.push(" ".repeat(j - i + 1));
+              i = j + 1;
+              continue;
+            }
+          }
+        } else if (i + 2 < n && src[i + 1] !== "'" && src[i + 1] !== "\n" && src[i + 2] === "'") {
+          out.push("   ");
+          i += 3;
+          continue;
+        }
+      }
+
+      // Escaped identifier: «...»
+      if (ch === "«") {
+        out.push(ch);
+        i += 1;
+        while (i < n && src[i] !== "»") {
+          out.push(src[i]);
+          i += 1;
+        }
+        if (i < n) {
+          out.push("»");
+          i += 1;
+        }
+        continue;
+      }
+
       out.push(ch);
       i += 1;
-      while (i < n && src[i] !== "»") {
-        out.push(src[i]);
-        i += 1;
-      }
-      if (i < n) {
-        out.push("»");
-        i += 1;
-      }
-      continue;
     }
 
-    out.push(ch);
-    i += 1;
+    if (depth > 0) {
+      throw new Error("unterminated block comment");
+    }
+    return i;
   }
 
-  if (depth > 0) {
-    throw new Error("unterminated block comment");
-  }
+  scanSegment(0, false);
   return out.join("");
 }
 
@@ -536,21 +607,28 @@ function cmdCheckBaselineLock(repoRoot, lockPath, fileOverride) {
 function cmdCheckToolchainFiles(repoRoot, leanVersionStr) {
   const leanDir = path.join(repoRoot, "verify", "lean");
   const tcPath = path.join(leanDir, "lean-toolchain");
-  if (isRegularFile(tcPath)) {
-    const pinned = fs.readFileSync(tcPath, "utf8").trim();
-    if (!pinned) {
-      console.error(`ERROR: empty Lean toolchain file: ${tcPath}`);
-      return 1;
-    }
-    const mPin = /v?(\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?)/.exec(pinned);
-    if (mPin && !leanVersionStr.includes(mPin[1])) {
-      console.error(
-        `ERROR: lean-toolchain pins \`${pinned}\` but active lean is \`${leanVersionStr}\``,
-      );
-      return 1;
-    }
-    console.log(`==> Lean toolchain pin PASS (${tcPath}: ${pinned}).`);
+  if (!isRegularFile(tcPath)) {
+    console.error(`ERROR: missing required Lean toolchain pin file: ${tcPath}`);
+    return 1;
   }
+  const pinned = fs.readFileSync(tcPath, "utf8").trim();
+  if (!pinned) {
+    console.error(`ERROR: empty Lean toolchain file: ${tcPath}`);
+    return 1;
+  }
+  const mPin = /(?:^|[:v])(\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?)$/.exec(pinned);
+  if (!mPin) {
+    console.error(`ERROR: invalid Lean toolchain pin format in ${tcPath}: \`${pinned}\``);
+    return 1;
+  }
+  const mAct = /\bversion\s+(\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?)\b/.exec(leanVersionStr);
+  if (!mAct || mAct[1] !== mPin[1]) {
+    console.error(
+      `ERROR: lean-toolchain pins \`${pinned}\` (${mPin[1]}) but active lean is \`${leanVersionStr}\``,
+    );
+    return 1;
+  }
+  console.log(`==> Lean toolchain pin PASS (${tcPath}: ${pinned}).`);
 
   const manifestPath = path.join(leanDir, "lake-manifest.json");
   if (isRegularFile(manifestPath)) {
