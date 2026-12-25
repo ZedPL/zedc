@@ -1,0 +1,479 @@
+//! Analysis helpers for standalone `v11` Dense 2D-Tensor/Matrix Bounds-Check Hoisting & Row-Base LICM
+//! (`PortCaps = []`). Consumed by `stage1_driver.ir_opt_v11_dense_tensor_bce_licm`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_dom_dominates};
+import lower_bigint.{IR_INT_CHECKED, IR_INT_RC_GUARD};
+import stage1_driver.ir_cfg_preds.{CfgPreds, MultiNatLoop, cfg_pred_count};
+import stage1_driver.ir_opt_int_licm_analysis.{int_licm_bti, int_licm_is_inv0, int_licm_phi_src};
+import stage1_driver.ir_opt_v10_hotspot_crush_helpers.{hc_const_i64, hc_ext_name, hc_is_ro_call};
+import stage1_driver.lower_frames.{ExtPool};
+
+/// Symbolic operation, header-offset, and safety-threshold masks (zero magic decimal constants).
+OP = {
+    #hdr_flag -> -8,
+    #hdr_len -> 0,
+    #hdr_data -> 16,
+    #elem_shift -> 3,
+    #safe_dim -> 1073741824,
+    #max_off -> 16,
+    #max_blks -> 96,
+    #max_ops -> 700,
+};
+
+/// Telemetry counters returned by `optimize_v11_dense_tensor_bce_licm_fn` and workspace entrypoints.
+struct DenseTensorBceStats {
+    fns_scanned: int,
+    fns_optimized: int,
+    fns_skipped_cryptosafe: int,
+    nests_versioned: int,
+    bce_guards_hoisted: int,
+    inner_bce_eliminated: int,
+    hdr_loads_hoisted: int,
+    row_bases_hoisted: int,
+}
+
+/// Counted natural-loop induction variable descriptor (`0 <= iv0 <= iv < bnd`, positive const step).
+struct DenseIv {
+    hdr: int,
+    pre: int,
+    lat: int,
+    ex: int,
+    iv: int,
+    iv0: int,
+    bnd: int,
+    is_le: bool,
+    in_lp: [int],
+}
+
+/// One inner-loop 2D affine bounds check site (`cmp(i * N + j + c_off, a.len, CC[#b])`).
+struct DenseBceSite { blk: int, arr: int, len_v: int, idx_v: int, stride_v: int, c_off: int, ok_blk: int }
+
+/// Analyzed fail-closed 2D dense-tensor loop-nest versioning, BCE, and header-LICM plan.
+struct DenseTensorPlan {
+    outer: DenseIv,
+    inner: DenseIv,
+    stride_v: int,
+    arrs: [int],
+    arr_max_off: [int],
+    bce_count: int,
+    fold_blk: [int],
+    reach_fast: [int],
+    live_out: [int],
+}
+
+/// Returns `true` iff [ptr] is proven non-null before [pre]'s terminator via dominating load/branch.
+dt_ptr_nonnull_at(f: IrFunc, dom: DomTree, vb: [int], cp: CfgPreds, ptr: int, pre: int) -> bool {
+    ti_p = int_licm_bti(f, pre);
+    has_ld = loop i {
+        initial .ok = false;
+        while i < f.ops.len && !ok;
+        (o, ib) = (gi(f.ops, i, -1), gi(vb, i, -1));
+        ok' = (o == IR[#load_i64] || o == IR[#load_f64])
+            && gi(f.a0, i, -1) == ptr
+            && ib >= 0
+            && ib <= pre
+            && i < ti_p
+            && ir_dom_dominates(dom, ib, pre);
+    }.ok;
+    if has_ld { true } else {
+        loop b {
+            initial .ok = false;
+            while b < f.num_blocks && !ok;
+            if b > 0 && cfg_pred_count(cp, b) == 1 && ir_dom_dominates(dom, b, pre) {
+                p = gi(cp.preds, gi(cp.off, b, 0), -1);
+                ti = int_licm_bti(f, p);
+                if p >= 0 && gi(f.ops, ti, -1) == IR[#br_if] {
+                    (tb, fb, cv) = (gi(f.a1, ti, -1), gi(f.a2, ti, -1), gi(f.a0, ti, -1));
+                    if tb != fb && gi(f.ops, cv, -1) == IR[#cmp] && gi(f.a0, cv, -1) == ptr {
+                        (k1, c1) = hc_const_i64(f, gi(f.a1, cv, -1));
+                        cc = gi(f.a2, cv, -1);
+                        ok' = k1 && c1 == 0 && (b == tb && cc == CC[#ne] || b != tb && cc == CC[#e]);
+                    };
+                };
+            };
+        }.ok
+    }
+}
+
+/// Detects a single-latch counted `i64` IV (`iv0` -> `iv + step`, `step in {1,2,4,8}`, `<` or `<=` [bnd]).
+dt_detect_counted_iv(f: IrFunc, dom: DomTree, vb: [int], lp: MultiNatLoop) -> DenseIv | #invalidInst {
+    if lp.lats.len != 1 || lp.pre < 0 || lp.hdr <= lp.pre {
+        return #invalidInst;
+    };
+    (lat, hti) = (gi(lp.lats, 0, -1), int_licm_bti(f, lp.hdr));
+    (cv, tb, fb) = (gi(f.a0, hti, -1), gi(f.a1, hti, -1), gi(f.a2, hti, -1));
+    cc = gi(f.a2, cv, -1);
+    if gi(f.ops, hti, -1) != IR[#br_if]
+        || gi(lp.in_lp, tb, 0) == 0
+        || gi(lp.in_lp, fb, 0) != 0
+        || gi(f.ops, cv, -1) != IR[#cmp]
+        || cc != CC[#l] && cc != CC[#le]
+        || gi(f.secret, cv, 0) != 0 {
+        return #invalidInst;
+    };
+    (iv, bnd) = (gi(f.a0, cv, -1), gi(f.a1, cv, -1));
+    bnd_ok = int_licm_is_inv0(dom, vb, lp.pre, lp.in_lp, bnd)
+        || gi(f.ops, bnd, -1) == IR[#const_i64]
+            && gi(f.imm, bnd, 0) >= 0
+            && gi(f.imm, bnd, 0) < OP[#safe_dim];
+    (iv0, iv_nx) = (
+        int_licm_phi_src(f, int_licm_bti(f, lp.pre), iv),
+        int_licm_phi_src(f, int_licm_bti(f, lat), iv),
+    );
+    if gi(f.ops, iv, -1) != IR[#block_param]
+        || gi(vb, iv, -1) != lp.hdr
+        || gi(f.types, iv, -1) != TY[#i64]
+        || !bnd_ok
+        || !int_licm_is_inv0(dom, vb, lp.pre, lp.in_lp, iv0)
+        || iv_nx < 0
+        || gi(f.ops, iv_nx, -1) != IR[#add]
+        || gi(f.imm, iv_nx, 0) != 0
+        || gi(f.secret, iv_nx, 0) != 0 {
+        return #invalidInst;
+    };
+    sv = if gi(f.a0, iv_nx, -1) == iv then gi(f.a1, iv_nx, -1) else if gi(f.a1, iv_nx, -1) == iv then gi(
+        f.a0,
+        iv_nx,
+        -1,
+    ) else -1;
+    (sk, step) = hc_const_i64(f, sv);
+    if !sk || step != 1 && step != 2 && step != 4 && step != 8 {
+        return #invalidInst;
+    };
+    DenseIv(hdr: lp.hdr, pre: lp.pre, lat:, ex: fb, iv:, iv0:, bnd:, is_le: cc == CC[#le], in_lp: lp.in_lp)
+}
+
+/// Matches `row = i * N` (or `N * i`) where `N` dominates [o_pre] and `imm == 0` (non-BigInt-checked).
+local match_row_mul(
+    f: IrFunc,
+    dom: DomTree,
+    vb: [int],
+    o_pre: int,
+    o_in: [int],
+    o_iv: int,
+    v: int,
+) -> int = if v < 0 || gi(f.ops, v, -1) != IR[#mul] || gi(f.imm, v, 0) != 0 || gi(f.secret, v, 0) != 0 {
+    -1
+} else if gi(f.a0, v, -1) == o_iv && int_licm_is_inv0(dom, vb, o_pre, o_in, gi(f.a1, v, -1)) {
+    gi(f.a1, v, -1)
+} else if gi(f.a1, v, -1) == o_iv && int_licm_is_inv0(dom, vb, o_pre, o_in, gi(f.a0, v, -1)) {
+    gi(f.a0, v, -1)
+} else { -1 };
+
+/// Matches `i * N + j` or `(i * N + j) + c_off` (`0 <= c_off <= OP[#max_off]`), returning `(ok, N, c_off)`.
+dt_match_2d_index(
+    f: IrFunc,
+    dom: DomTree,
+    vb: [int],
+    o_pre: int,
+    o_in: [int],
+    o_iv: int,
+    i_iv: int,
+    idx_v: int,
+) -> (bool, int, int) {
+    if idx_v < 0
+        || gi(f.ops, idx_v, -1) != IR[#add]
+        || gi(f.imm, idx_v, 0) != 0
+        || gi(f.secret, idx_v, 0) != 0 {
+        return (false, -1, 0);
+    };
+    (a0, a1) = (gi(f.a0, idx_v, -1), gi(f.a1, idx_v, -1));
+    (k0, c0) = hc_const_i64(f, a0);
+    (k1, c1) = hc_const_i64(f, a1);
+    (core, off) = if k1 && c1 >= 0 && c1 <= OP[#max_off] { (a0, c1) } else if k0
+        && c0 >= 0
+        && c0 <= OP[#max_off] { (a1, c0) } else { (idx_v, 0) };
+    if core < 0 || gi(f.ops, core, -1) != IR[#add] || gi(f.imm, core, 0) != 0 || gi(f.secret, core, 0) != 0 {
+        return (false, -1, 0);
+    };
+    (x0, x1) = (gi(f.a0, core, -1), gi(f.a1, core, -1));
+    n0 = if x1 == i_iv then match_row_mul(f, dom, vb, o_pre, o_in, o_iv, x0) else -1;
+    if n0 >= 0 { (true, n0, off) } else {
+        n1 = if x0 == i_iv then match_row_mul(f, dom, vb, o_pre, o_in, o_iv, x1) else -1;
+        if n1 >= 0 then (true, n1, off) else (false, -1, 0)
+    }
+}
+
+/// Computes `O(B + E)` reachability inside [o_in] from [o_hdr] after folding `fold_blk` branches.
+dt_compute_reach_fast(f: IrFunc, o_hdr: int, o_in: [int], fold_blk: [int]) -> [int] {
+    nb = f.num_blocks;
+    loop _s {
+        initial .vis = si(fill_ints(nb, 0), o_hdr, 1);
+        initial .wl = [o_hdr];
+        while wl.len > 0;
+        (b, wl0) = (gi(wl, wl.len - 1, -1), wl.slice(0, wl.len - 1));
+        ti = int_licm_bti(f, b);
+        o = if gi(f.block_len, b, 0) > 0 then gi(f.ops, ti, -1) else -1;
+        (t0, t1) = if o == IR[#jmp] { (gi(f.a0, ti, -1), -1) } else if o == IR[#br_if] {
+            ft = gi(fold_blk, b, -1);
+            if ft >= 0 then (ft, -1) else (gi(f.a1, ti, -1), gi(f.a2, ti, -1))
+        } else { (-1, -1) };
+        (v1, w1) = if t0 >= 0 && t0 < nb && gi(o_in, t0, 0) != 0 && gi(vis, t0, 0) == 0 {
+            (si(vis, t0, 1), wl0.push(t0))
+        } else { (vis, wl0) };
+        (vis', wl') = if t1 >= 0 && t1 < nb && gi(o_in, t1, 0) != 0 && gi(v1, t1, 0) == 0 {
+            (si(v1, t1, 1), w1.push(t1))
+        } else { (v1, w1) };
+    }.vis
+}
+
+/// Returns `true` iff [v] is a data-pointer address derived from `load_i64(_, OP[#hdr_data])`.
+local is_data_ptr_addr(f: IrFunc, v: int) -> bool = gi(f.ops, v, -1) == IR[#load_i64]
+    && gi(f.imm, v, 0) == OP[#hdr_data]
+    || gi(f.ops, v, -1) == IR[#add]
+        && (gi(f.ops, gi(f.a0, v, -1), -1) == IR[#load_i64] && gi(f.imm, gi(f.a0, v, -1), 0) == OP[#hdr_data]
+            || gi(f.ops, gi(f.a1, v, -1), -1) == IR[#load_i64]
+                && gi(f.imm, gi(f.a1, v, -1), 0) == OP[#hdr_data]);
+
+/// Returns `true` iff [arr] is listed in [arrs].
+local arr_in_list(arrs: [int], arr: int) -> bool = loop k {
+    initial .h = false;
+    while k < arrs.len && !h;
+    h' = gi(arrs, k, -1) == arr;
+}.h;
+
+/// Audits one fast-path block [b] for secret ops, aliasing stores, mutating calls, and BigInt checks.
+local scan_fast_blk_safe(
+    f: IrFunc,
+    exts: ExtPool,
+    fn_cnt: int,
+    arrs: [int],
+    b: int,
+    hi0: bool,
+    hg0: bool,
+) -> (bool, bool, bool) {
+    (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+    r = loop k {
+        initial .bok = true;
+        initial .hi = hi0;
+        initial .hg = hg0;
+        while k < bl && bok;
+        (idx, o) = (bs + k, gi(f.ops, bs + k, -1));
+        if gi(f.secret, idx, 0) != 0
+            || o == IR[#call_indirect]
+            || o == IR[#tail_call]
+            || o == IR[#tail_call_indirect] {
+            bok' = false;
+        } else if o == IR[#call] || o == IR[#call_word] {
+            nm = hc_ext_name(exts, fn_cnt, gi(f.a0, idx, -1));
+            if gi(f.imm, idx, 0) == IR_INT_RC_GUARD {
+                hg' = true;
+            } else if !hc_is_ro_call(f, exts, fn_cnt, idx) || nm == "s1_rc_drop" || nm == "s1_rc_dup" {
+                bok' = false;
+            };
+        } else if o == IR[#store_i64] || o == IR[#store_f64] {
+            if !is_data_ptr_addr(f, gi(f.a0, idx, -1)) || arr_in_list(arrs, gi(f.a1, idx, -1)) {
+                bok' = false;
+            } else if o == IR[#store_i64] {
+                hi' = true;
+            };
+        } else if o == IR[#load_i64] && is_data_ptr_addr(f, gi(f.a0, idx, -1)) {
+            hi' = true;
+        } else if gi(f.imm, idx, 0) == IR_INT_CHECKED && (o == IR[#add] || o == IR[#sub] || o == IR[#mul]) {
+            bok' = false;
+        };
+    };
+    (r.bok, r.hi, r.hg)
+}
+
+/// Checks `S28` Perceus RC, BigInt flat-array guard, and alias/clobber safety in `O(B + |ops|)`.
+local dt_is_fast_nest_safe(
+    f: IrFunc,
+    dom: DomTree,
+    vb: [int],
+    exts: ExtPool,
+    fn_cnt: int,
+    o_lp: DenseIv,
+    reach_fast: [int],
+    arrs: [int],
+) -> bool {
+    s28_ok = loop k {
+        initial .ok = true;
+        while k < arrs.len && ok;
+        ao = gi(f.ops, gi(arrs, k, -1), -1);
+        ok' = ao != IR[#select] && ao != IR[#block_param];
+    }.ok;
+
+    has_fg = loop i {
+        initial .g = false;
+        while i < f.ops.len && !g;
+        (o, ib) = (gi(f.ops, i, -1), gi(vb, i, -1));
+        if ib >= 0 && (gi(reach_fast, ib, 0) != 0 || ir_dom_dominates(dom, ib, o_lp.pre)) {
+            g' = o == IR[#load_i64] && gi(f.imm, i, 0) == OP[#hdr_flag] && arr_in_list(arrs, gi(f.a0, i, -1))
+                || o == IR[#call] && gi(f.imm, i, 0) == IR_INT_RC_GUARD;
+        };
+    }.g;
+    st = loop b {
+        initial .ok = true;
+        initial .has_i64 = false;
+        initial .has_grd = has_fg;
+        while b < f.num_blocks && ok;
+        if gi(reach_fast, b, 0) != 0 {
+            (ok', has_i64', has_grd') = scan_fast_blk_safe(f, exts, fn_cnt, arrs, b, has_i64, has_grd);
+        };
+    };
+    s28_ok && st.ok && (!st.has_i64 || st.has_grd)
+}
+
+/// Collects outer-header live-out vregs in `O(|ops| + |args|)` (fails closed if non-header vreg escapes).
+local collect_outer_live_outs(f: IrFunc, vb: [int], hdr: int, in_lp: [int]) -> (bool, [int]) {
+    lo = loop i {
+        initial .m = fill_ints(f.ops.len, 0);
+        while i < f.ops.len;
+        if gi(in_lp, gi(vb, i, -1), 0) == 0 {
+            (o, u0, u1, u2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+            m1 = if ir_uses_a0(o) && gi(in_lp, gi(vb, u0, -1), 0) != 0 then si(m, u0, 1) else m;
+            m2 = if ir_uses_a1(o) && gi(in_lp, gi(vb, u1, -1), 0) != 0 then si(m1, u1, 1) else m1;
+            m3 = if ir_uses_a2(o) && gi(in_lp, gi(vb, u2, -1), 0) != 0 then si(m2, u2, 1) else m2;
+            m' = if ir_uses_call_args(o) || o == IR[#jmp] {
+                xs = if o == IR[#jmp] then f.phi_srcs else f.call_args;
+                loop k {
+                    initial .x = m3;
+                    while k < u2;
+                    v = gi(xs, u1 + k, -1);
+                    x' = if v >= 0 && gi(in_lp, gi(vb, v, -1), 0) != 0 then si(x, v, 1) else x;
+                }.x
+            } else { m3 };
+        };
+    }.m;
+    r = loop i {
+        initial .xs: [int] = [];
+        initial .ok = true;
+        while i < f.ops.len && ok;
+        if gi(lo, i, 0) != 0 {
+            (xs', ok') = if gi(vb, i, -1) == hdr then (xs.push(i), true) else (xs, false);
+        };
+    };
+    (r.ok, r.xs)
+}
+
+/// Checks outer-loop single-exit CFG and size caps in `O(B)`.
+local outer_cfg_ok(f: IrFunc, dom: DomTree, cp: CfgPreds, o: DenseIv) -> bool {
+    ex_ok = o.ex > o.pre
+        && cfg_pred_count(cp, o.ex) == 1
+        && !(gi(f.block_len, o.ex, 0) > 0 && gi(f.ops, gi(f.block_start, o.ex, 0), -1) == IR[#block_param]);
+    st = loop b {
+        initial .ok = ex_ok;
+        initial .bc = 0;
+        initial .oc = 0;
+        while b < f.num_blocks && ok;
+        if gi(o.in_lp, b, 0) != 0 {
+            (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+            op = if bl > 0 then gi(f.ops, bs + bl - 1, -1) else -1;
+            (t1, t2) = if op == IR[#jmp] { (gi(f.a0, bs + bl - 1, -1), -1) } else if op == IR[#br_if] {
+                (gi(f.a1, bs + bl - 1, -1), gi(f.a2, bs + bl - 1, -1))
+            } else { (-1, -1) };
+            bad_e = b != o.hdr
+                && (t1 < 0 || gi(o.in_lp, t1, 0) == 0 || op == IR[#br_if] && gi(o.in_lp, t2, 0) == 0);
+            (ok', bc', oc') = (b > o.pre && ir_dom_dominates(dom, o.hdr, b) && !bad_e, bc + 1, oc + bl);
+        };
+    };
+    ex_ok && st.ok && st.bc <= OP[#max_blks] && st.oc <= OP[#max_ops]
+}
+
+/// Scans inner loop blocks for 2D bounds checks `cmp(i * N + j + c_off, load_i64(a, 0), CC[#b])`.
+local collect_bce_sites(f: IrFunc, dom: DomTree, vb: [int], cp: CfgPreds, o: DenseIv, in_iv: DenseIv) -> (
+    int,
+    [int],
+    [int],
+    [int],
+    int,
+) {
+    nb = f.num_blocks;
+    st = loop b {
+        initial .bcnt = 0;
+        initial .arrs: [int] = [];
+        initial .moff: [int] = [];
+        initial .fb = fill_ints(nb, -1);
+        initial .stride = -1;
+        while b < nb;
+        ti = int_licm_bti(f, b);
+        if gi(in_iv.in_lp, b, 0) != 0
+            && b != in_iv.hdr
+            && gi(f.block_len, b, 0) > 0
+            && gi(f.ops, ti, -1) == IR[#br_if] {
+            (cv, tb, fb_t) = (gi(f.a0, ti, -1), gi(f.a1, ti, -1), gi(f.a2, ti, -1));
+            if tb != fb_t
+                && gi(in_iv.in_lp, tb, 0) != 0
+                && gi(f.ops, cv, -1) == IR[#cmp]
+                && gi(f.a2, cv, -1) == CC[#b]
+                && gi(f.secret, cv, 0) == 0 {
+                (idx_v, len_v) = (gi(f.a0, cv, -1), gi(f.a1, cv, -1));
+                if gi(f.ops, len_v, -1) == IR[#load_i64] && gi(f.imm, len_v, 0) == OP[#hdr_len] {
+                    arr = gi(f.a0, len_v, -1);
+                    (ok2d, sv, coff) = dt_match_2d_index(f, dom, vb, o.pre, o.in_lp, o.iv, in_iv.iv, idx_v);
+                    if ok2d
+                        && int_licm_is_inv0(dom, vb, o.pre, o.in_lp, arr)
+                        && dt_ptr_nonnull_at(f, dom, vb, cp, arr, o.pre)
+                        && (stride < 0 || stride == sv) {
+                        pos = loop k {
+                            initial .p = -1;
+                            while k < arrs.len && p < 0;
+                            p' = if gi(arrs, k, -1) == arr then k else p;
+                        }.p;
+                        (arrs', moff') = if pos < 0 { (arrs.push(arr), moff.push(coff)) } else {
+                            (arrs, si(moff, pos, max(gi(moff, pos, 0), coff)))
+                        };
+                        (bcnt', fb', stride') = (bcnt + 1, si(fb, b, tb), sv);
+                    };
+                };
+            };
+        };
+    };
+    (st.bcnt, st.arrs, st.moff, st.fb, st.stride)
+}
+
+/// Analyzes candidate 2D nest `(o_lp, i_lp)` and returns fail-closed [DenseTensorPlan] or `#invalidInst`.
+dt_analyze_2d_nest(
+    f: IrFunc,
+    dom: DomTree,
+    vb: [int],
+    cp: CfgPreds,
+    exts: ExtPool,
+    fn_cnt: int,
+    o_lp: MultiNatLoop,
+    i_lp: MultiNatLoop,
+) -> DenseTensorPlan | #invalidInst {
+    if o_lp.hdr == i_lp.hdr || gi(o_lp.in_lp, i_lp.hdr, 0) == 0 || gi(o_lp.in_lp, i_lp.pre, 0) == 0 {
+        return #invalidInst;
+    };
+    match dt_detect_counted_iv(f, dom, vb, o_lp) {
+        #invalidInst -> #invalidInst,
+        o -> match dt_detect_counted_iv(f, dom, vb, i_lp) {
+            #invalidInst -> #invalidInst,
+            in_iv -> {
+                if !outer_cfg_ok(f, dom, cp, o)
+                    || !int_licm_is_inv0(dom, vb, o.pre, o.in_lp, in_iv.bnd)
+                    || !int_licm_is_inv0(dom, vb, o.pre, o.in_lp, in_iv.iv0) {
+                    return #invalidInst;
+                };
+                (bce_count, arrs, moff, fold_blk, stride_v) = collect_bce_sites(f, dom, vb, cp, o, in_iv);
+                reach_fast = dt_compute_reach_fast(f, o.hdr, o.in_lp, fold_blk);
+                (lo_ok, live_out) = collect_outer_live_outs(f, vb, o.hdr, o.in_lp);
+                if bce_count == 0
+                    || stride_v < 0
+                    || !lo_ok
+                    || !dt_is_fast_nest_safe(f, dom, vb, exts, fn_cnt, o, reach_fast, arrs) {
+                    #invalidInst
+                } else {
+                    DenseTensorPlan(
+                        outer: o,
+                        inner: in_iv,
+                        stride_v:,
+                        arrs:,
+                        arr_max_off: moff,
+                        bce_count:,
+                        fold_blk:,
+                        reach_fast:,
+                        live_out:,
+                    )
+                }
+            },
+        },
+    }
+}

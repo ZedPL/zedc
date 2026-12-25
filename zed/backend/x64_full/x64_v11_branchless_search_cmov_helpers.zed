@@ -1,0 +1,499 @@
+//! Helpers, symbolic `OP`/`IR` predicates, `O(B+E)` Low-ZIR diamond detector, `O(M)` CFG target in-degree
+//! analysis, and fail-closed variable-length machine-code re-encoder for `x64_v11_branchless_search_cmov.zed`
+//! (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, gi, patch_i32, si};
+import encode.{encode_inst_into};
+import inst.{CC, OP, X64Inst};
+import ir.{IR, IrFunc, TY};
+import lower_bigint.{BI_RELOC, is_checked_int_op};
+import x64_peephole.{PeepDecStream, PeepPinInfo, X64PeepOut};
+import x64_v2_opt_helpers.{v2_is_fp, v2_rbit};
+
+/// Named limits, sentinels, and rewrite action tags shared across branchless CMOV lowering.
+V11_BSCM_K = {
+    #none -> -1,
+    #kind_join -> 1,
+    #kind_ret -> 2,
+    #max_arm_ops -> 6,
+    #max_comb_ops -> 8,
+    #max_phis -> 6,
+    #cc_max -> 15,
+    #num_gprs -> 16,
+    #act_keep -> 0,
+    #act_drop -> 1,
+    #act_rep -> 2,
+    #jcc_disp_off -> 2,
+    #jmp_disp_off -> 1,
+};
+
+/// Per-pattern rewrite counters reported by `x64_v11_branchless_search_cmov_*` entrypoints.
+struct X64V11BranchlessCmovStats {
+    ir_diamonds_lowered: int,
+    ir_f64_selects: int,
+    mach_int_diamonds: int,
+    mach_dual_search: int,
+    mach_int_triangles: int,
+    mach_f64_cmovs: int,
+    insts_saved: int,
+}
+
+/// Verified `O(B+E)` Low-ZIR diamond site rooted at `br_if` in block `parent`.
+struct V11IrDiamondSite {
+    kind: int,
+    parent: int,
+    cond: int,
+    tb: int,
+    eb: int,
+    join: int,
+    fuse_join: bool,
+    phi_dsts: [int],
+    then_srcs: [int],
+    else_srcs: [int],
+}
+
+/// Disjoint batch of verified Low-ZIR diamond sites discovered in a single `O(B+E)` scan.
+struct V11IrSiteBatch { sites: [V11IrDiamondSite], parent_site: [int], removed_blk: [int] }
+
+/// Constructs a populated [X64V11BranchlessCmovStats] record.
+v11_bscm_mk_stats(
+    a: int,
+    b: int,
+    c: int,
+    d: int,
+    e: int,
+    f: int,
+    g: int,
+) -> X64V11BranchlessCmovStats = X64V11BranchlessCmovStats(
+    ir_diamonds_lowered: a,
+    ir_f64_selects: b,
+    mach_int_diamonds: c,
+    mach_dual_search: d,
+    mach_int_triangles: e,
+    mach_f64_cmovs: f,
+    insts_saved: g,
+);
+
+/// Constructs a zero-initialized [X64V11BranchlessCmovStats] record.
+x64_v11_bscm_stats_zero() -> X64V11BranchlessCmovStats = v11_bscm_mk_stats(0, 0, 0, 0, 0, 0, 0);
+
+/// Returns `true` iff machine opcode [op] is a pure flag-producing comparison (`cmp`/`test`/`ucomisd`).
+v11_bscm_is_flag_cmp(op: int) -> bool = op == OP[#cmp_rr]
+    || op == OP[#cmp_ri]
+    || op == OP[#test_rr]
+    || op == OP[#ucomisd];
+
+/// Returns `true` iff machine opcode [op] is an integer flag-producing comparison (`cmp`/`test`).
+v11_bscm_is_int_cmp(op: int) -> bool = op == OP[#cmp_rr] || op == OP[#cmp_ri] || op == OP[#test_rr];
+
+/// Returns `true` iff machine opcode [op] is a pure flag-preserving GPR register move (`mov_rr`).
+v11_bscm_is_pure_gpr_mov(op: int) -> bool = op == OP[#mov_rr];
+
+/// Returns `true` iff machine opcode [op] is a pure flag-preserving XMM scalar move (`movsd_rr`).
+v11_bscm_is_pure_fp_mov(op: int) -> bool = op == OP[#movsd_rr];
+
+/// Returns `true` iff machine opcode [op] has memory, call, stack, RC, trap, or control-flow side effects.
+v11_bscm_is_side_effect_or_rc(op: int) -> bool = op >= OP[#push_r] && op <= OP[#store_zero_mem]
+    || op == OP[#load_sib]
+    || op == OP[#movsd_load]
+    || op == OP[#movsd_store]
+    || op == EXT_OP[#movaps_load]
+    || op == EXT_OP[#movaps_store]
+    || op == OP[#idiv_r]
+    || op >= OP[#call_rel32] && op <= OP[#ud2];
+
+/// Returns `true` iff x86-64 condition code [cc] is valid for `ucomisd` (`a/ae/b/be/e/ne/p/np`).
+v11_bscm_cc_ucomisd_ok(cc: int) -> bool = cc >= CC[#b] && cc <= CC[#a] || cc == CC[#p] || cc == CC[#np];
+
+/// Returns `true` iff x86-64 condition code [cc] is within the canonical `0..=15` range.
+v11_bscm_cc_ok(cc: int) -> bool = cc >= 0 && cc <= V11_BSCM_K[#cc_max];
+
+/// Returns the inverted x86-64 condition code (`cc ^ 1`) for canonical `0..=15` codes.
+v11_bscm_invert_cc(cc: int) -> int = bitXor(cc, 1);
+
+/// Returns `true` iff GPR [r] is a valid non-frame-pointer register (`0..=15`, excluding `rsp`/`rbp`).
+v11_bscm_gpr_ok(r: int) -> bool = r >= 0 && r < V11_BSCM_K[#num_gprs] && !v2_is_fp(r);
+
+/// Returns `true` iff XMM register [r] is within `0..=15`.
+v11_bscm_xmm_ok(r: int) -> bool = r >= 0 && r < V11_BSCM_K[#num_gprs];
+
+/// Computes `O(M + L)` incoming branch/label target counts per instruction index for [ds]/[pi]/[u].
+v11_bscm_target_indeg(ds: PeepDecStream, pi: PeepPinInfo, u: X64PeepOut) -> [int] {
+    m = ds.insts.len;
+    deg0 = loop l {
+        initial .d = fill_ints(m + 1, 0);
+        while l < u.lbl_offs.len;
+        off = gi(u.lbl_offs, l, V11_BSCM_K[#none]);
+        idx = if off >= 0 && off < ds.pc_to_idx.len then gi(ds.pc_to_idx, off, -1) else -1;
+        d' = if idx >= 0 && idx <= m then si(d, idx, gi(d, idx, 0) + 1) else d;
+    }.d;
+    loop k {
+        initial .d = deg0;
+        while k < m;
+        tgt = gi(pi.inline_tgt, k, V11_BSCM_K[#none]);
+        d' = if tgt >= 0 && tgt <= m then si(d, tgt, gi(d, tgt, 0) + 1) else d;
+    }.d
+}
+
+/// Finds two distinct dead non-frame GPRs at liveness bitmask [live_mask] (`(-1, -1)` if fewer than 2).
+v11_bscm_find_two_dead_gprs(live_mask: int) -> (int, int) {
+    st = loop r {
+        initial .r0 = V11_BSCM_K[#none];
+        initial .r1 = V11_BSCM_K[#none];
+        while r < V11_BSCM_K[#num_gprs] && r1 < 0;
+        if !v2_is_fp(r) && bitAnd(live_mask, v2_rbit(r)) == 0 {
+            if r0 < 0 {
+                r0' = r;
+            } else {
+                r1' = r;
+            };
+        };
+    };
+    if st.r1 >= 0 then (st.r0, st.r1) else (V11_BSCM_K[#none], V11_BSCM_K[#none])
+}
+
+/// Encodes a contiguous slice `[off .. off + len)` from [pool] into [buf], failing closed on `#invalidInst`.
+local enc_pool_slice(buf: [int], pool: [X64Inst], off: int, len: int) -> ([int], bool) {
+    st = loop j {
+        initial .b = buf;
+        initial .ok = true;
+        while j < len && ok;
+        idx = off + j;
+        if idx < 0 || idx >= pool.len {
+            ok' = false;
+        } else {
+            match encode_inst_into(b, pool[idx]) {
+                #invalidInst -> {
+                    ok' = false;
+                },
+                b1 -> {
+                    b' = b1;
+                },
+            };
+        };
+    };
+    (st.b, st.ok)
+}
+
+/// Re-encodes kept and multi-instruction replaced sites in `O(M + L + F + R)`, remapping labels, fixups,
+/// relocations, and inline branches. Fails closed (returns `#peepFail`) on any `#invalidInst`.
+v11_bscm_reencode_stream(
+    ds: PeepDecStream,
+    pi: PeepPinInfo,
+    act: [int],
+    rep_off: [int],
+    rep_len: [int],
+    rep_pool: [X64Inst],
+    dfix: [int],
+    u: X64PeepOut,
+    saved: int,
+) -> X64PeepOut | #peepFail {
+    m = ds.insts.len;
+    (jcc_d, jmp_d) = (V11_BSCM_K[#jcc_disp_off], V11_BSCM_K[#jmp_disp_off]);
+    enc = loop k {
+        initial .buf: [int] = [];
+        initial .npc = fill_ints(m + 1, 0);
+        initial .nfo: [int] = [];
+        initial .nfb: [int] = [];
+        initial .nro = u.rel_offs;
+        initial .ib: [(int, int, int)] = [];
+        initial .ok = true;
+        while k < m && ok;
+        npc' = si(npc, k, buf.len);
+        a = gi(act, k, V11_BSCM_K[#act_keep]);
+        if a == V11_BSCM_K[#act_rep] {
+            (buf', ok') = enc_pool_slice(buf, rep_pool, gi(rep_off, k, 0), gi(rep_len, k, 0));
+        } else if a == V11_BSCM_K[#act_keep] {
+            (ins, off0) = (ds.insts[k], buf.len);
+            match encode_inst_into(buf, ins) {
+                #invalidInst -> {
+                    ok' = false;
+                },
+                b1 -> {
+                    buf' = b1;
+                    doff = if ins.op == OP[#jcc_rel32] then jcc_d else jmp_d;
+                    (fi, ri, it) = (gi(pi.fix_inst, k, -1), gi(pi.rel_inst, k, -1), gi(pi.inline_tgt, k, -1));
+                    if fi >= 0 && gi(dfix, fi, 0) == 0 {
+                        (nfo', nfb') = (nfo.push(off0 + doff), nfb.push(gi(u.fix_blks, fi, -1)));
+                    };
+                    nro' = if ri >= 0 then si(nro, ri, off0 + gi(pi.rel_delta, ri, 0)) else nro;
+                    ib' = if it >= 0 then ib.push((off0 + doff, it, k + 1)) else ib;
+                },
+            };
+        };
+    };
+    if !enc.ok { #peepFail } else {
+        npc = si(enc.npc, m, enc.buf.len);
+        code = loop j {
+            initial .b = enc.buf;
+            while j < enc.ib.len;
+            (bo, bt, bn) = enc.ib[j];
+            b' = patch_i32(b, bo, gi(npc, bt, 0) - gi(npc, bn, 0));
+        }.b;
+        nlbl = loop l {
+            initial .out = u.lbl_offs;
+            while l < u.lbl_offs.len;
+            old_o = gi(u.lbl_offs, l, -1);
+            out' = if old_o >= 0 then si(out, l, gi(npc, gi(ds.pc_to_idx, old_o, 0), 0)) else out;
+        }.out;
+        X64PeepOut(
+            code:,
+            lbl_offs: nlbl,
+            fix_offs: enc.nfo,
+            fix_blks: enc.nfb,
+            rel_offs: enc.nro,
+            insts_saved: saved,
+        )
+    }
+}
+
+// --- Low-ZIR `O(B+E)` S28 / BigInt / RC-Safe Diamond Site Discovery ---
+
+/// Returns `true` iff Low-ZIR instruction [idx] in [fn] is pure, non-RC, non-BigInt, non-memory, and safe to
+/// speculate inside a branchless diamond arm (enforcing S28 and `@cryptosafe` invariants).
+v11_bscm_ir_op_safe(fn: IrFunc, idx: int) -> bool {
+    none = V11_BSCM_K[#none];
+    (op, im, ty) = (gi(fn.ops, idx, none), gi(fn.imm, idx, 0), gi(fn.types, idx, none));
+    pure_op = op == IR[#const_i64]
+        || op == IR[#const_f64]
+        || op == IR[#rodata_f64]
+        || op >= IR[#add] && op <= IR[#mul]
+        || op >= IR[#and] && op <= IR[#select]
+        || op >= IR[#fadd] && op <= IR[#fmul]
+        || op == IR[#fcmp]
+        || op == IR[#i2f]
+        || op >= IR[#popcnt] && op <= IR[#tzcnt]
+        || op == IR[#f64_to_bits]
+        || op == IR[#f64_from_bits];
+    bi_ok = !is_checked_int_op(op) || im != BI_RELOC[#ir_int_checked];
+    rc_ok = im != BI_RELOC[#ir_rc_dup_inline]
+        && im != BI_RELOC[#ir_rc_drop_inline]
+        && im != BI_RELOC[#ir_int_rc_guard];
+    cc_ok = op != IR[#cmp] || v11_bscm_cc_ok(gi(fn.a2, idx, none));
+    pure_op && bi_ok && rc_ok && cc_ok && (ty == TY[#i64] || ty == TY[#f64]) && gi(fn.secret, idx, 0) == 0
+}
+
+/// Returns `true` iff every instruction in `[start .. start + len)` passes [v11_bscm_ir_op_safe].
+local arm_ir_safe(fn: IrFunc, start: int, len: int) -> bool = if len < 0
+    || len > V11_BSCM_K[#max_arm_ops]
+    || start < 0
+    || start + len > fn.ops.len { false } else {
+    loop k {
+        initial .ok = true;
+        while k < len && ok;
+        if !v11_bscm_ir_op_safe(fn, start + k) {
+            ok' = false;
+        };
+    }.ok
+};
+
+/// Returns `true` iff value [v] is an in-bounds `i64` or `f64` SSA value in [fn].
+local is_scalar_ir(fn: IrFunc, v: int) -> bool {
+    ty = gi(fn.types, v, V11_BSCM_K[#none]);
+    v >= 0 && v < fn.ops.len && (ty == TY[#i64] || ty == TY[#f64])
+}
+
+/// Returns `true` iff [v] appears in [xs].
+local has_val(xs: [int], v: int) -> bool = loop j {
+    initial .hit = false;
+    while j < xs.len && !hit;
+    if gi(xs, j, V11_BSCM_K[#none]) == v {
+        hit' = true;
+    };
+}.hit;
+
+/// Matches phi edges from `tb` and `eb` to `join` (in any order) with exact scalar type agreement.
+local match_ir_phis(fn: IrFunc, pts: int, ptl: int, pes: int, pel: int) -> (bool, [int], [int], [int]) {
+    none = V11_BSCM_K[#none];
+    if ptl != pel
+        || ptl < 0
+        || ptl > V11_BSCM_K[#max_phis]
+        || pts < 0
+        || pts + ptl > fn.phi_dsts.len
+        || pes < 0
+        || pes + pel > fn.phi_dsts.len { (false, [], [], []) } else {
+        st = loop k {
+            initial .ok = true;
+            initial .ds: [int] = [];
+            initial .ts: [int] = [];
+            initial .es: [int] = [];
+            while k < ptl && ok;
+            (d, tx) = (gi(fn.phi_dsts, pts + k, none), gi(fn.phi_srcs, pts + k, none));
+            ej = loop j {
+                initial .f = none;
+                while j < pel && f < 0;
+                if gi(fn.phi_dsts, pes + j, none) == d {
+                    f' = j;
+                };
+            }.f;
+            ex = if ej >= 0 then gi(fn.phi_srcs, pes + ej, none) else none;
+            dty = gi(fn.types, d, none);
+            ty_ok = is_scalar_ir(fn, d)
+                && is_scalar_ir(fn, tx)
+                && is_scalar_ir(fn, ex)
+                && gi(fn.types, tx, none) == dty
+                && gi(fn.types, ex, none) == dty;
+            if has_val(ds, d) || ej < 0 || !ty_ok {
+                ok' = false;
+            } else {
+                (ds', ts', es') = (ds.push(d), ts.push(tx), es.push(ex));
+            };
+        };
+        if st.ok then (true, st.ds, st.ts, st.es) else (false, [], [], [])
+    }
+}
+
+/// Checks whether `join` can be fused directly into `parent` without breaking S28 or external predecessors.
+local can_fuse_ir_join(fn: IrFunc, preds: [int], claimed: [int], p: int, join: int, ds: [int]) -> bool {
+    if join <= 0 || join <= p || gi(preds, join, 0) != 2 || gi(claimed, join, 0) != 0 { false } else {
+        (jst, jln) = (gi(fn.block_start, join, 0), gi(fn.block_len, join, 0));
+        bp_cnt = loop k {
+            initial .c = 0;
+            while k < jln && gi(fn.ops, jst + k, -1) == IR[#block_param];
+            c' = c + 1;
+        }.c;
+        bp_cnt == ds.len
+            && jln > 0
+            && gi(fn.ops, jst + jln - 1, -1) != IR[#br_if]
+            && loop k {
+                initial .ok = true;
+                while k < bp_cnt && ok;
+                if !has_val(ds, jst + k) {
+                    ok' = false;
+                };
+            }.ok
+    }
+}
+
+/// Returns a sentinel empty [V11IrDiamondSite] (`kind == 0`).
+local no_ir_site() -> V11IrDiamondSite = V11IrDiamondSite(
+    kind: 0,
+    parent: -1,
+    cond: -1,
+    tb: -1,
+    eb: -1,
+    join: -1,
+    fuse_join: false,
+    phi_dsts: [],
+    then_srcs: [],
+    else_srcs: [],
+);
+
+/// Checks terminators `[tti]/[eti]` of pure arms `tb`/`eb` for return-diamond or join-diamond match.
+local inspect_ir_terms(
+    fn: IrFunc,
+    preds: [int],
+    cl: [int],
+    p: int,
+    cond: int,
+    tb: int,
+    eb: int,
+    tti: int,
+    eti: int,
+) -> V11IrDiamondSite {
+    none = V11_BSCM_K[#none];
+    (top_t, top_e) = (gi(fn.ops, tti, none), gi(fn.ops, eti, none));
+    if top_t == IR[#ret] && top_e == IR[#ret] {
+        (vt, ve) = (gi(fn.a0, tti, none), gi(fn.a0, eti, none));
+        if is_scalar_ir(fn, vt) && is_scalar_ir(fn, ve) && gi(fn.types, vt, none) == gi(fn.types, ve, none) {
+            V11IrDiamondSite(
+                kind: V11_BSCM_K[#kind_ret],
+                parent: p,
+                cond:,
+                tb:,
+                eb:,
+                join: none,
+                fuse_join: false,
+                phi_dsts: [],
+                then_srcs: [vt],
+                else_srcs: [ve],
+            )
+        } else { no_ir_site() }
+    } else if top_t == IR[#jmp] && top_e == IR[#jmp] {
+        join = gi(fn.a0, tti, none);
+        bad_j = join != gi(fn.a0, eti, none)
+            || join < 0
+            || join >= fn.num_blocks
+            || join == p
+            || join == tb
+            || join == eb;
+        if bad_j { no_ir_site() } else {
+            (ok_p, ds, ts, es) = match_ir_phis(
+                fn,
+                gi(fn.a1, tti, 0),
+                gi(fn.a2, tti, 0),
+                gi(fn.a1, eti, 0),
+                gi(fn.a2, eti, 0),
+            );
+            if !ok_p { no_ir_site() } else {
+                V11IrDiamondSite(
+                    kind: V11_BSCM_K[#kind_join],
+                    parent: p,
+                    cond:,
+                    tb:,
+                    eb:,
+                    join:,
+                    fuse_join: can_fuse_ir_join(fn, preds, cl, p, join, ds),
+                    phi_dsts: ds,
+                    then_srcs: ts,
+                    else_srcs: es,
+                )
+            }
+        }
+    } else { no_ir_site() }
+}
+
+/// Inspects block [p] for a pure, disjoint Low-ZIR diamond site in `O(1)` bounded work.
+local inspect_ir_block(fn: IrFunc, preds: [int], cl: [int], p: int) -> V11IrDiamondSite {
+    none = V11_BSCM_K[#none];
+    (pst, pln) = (gi(fn.block_start, p, 0), gi(fn.block_len, p, 0));
+    ti = pst + pln - 1;
+    if gi(cl, p, 0) != 0 || pln < 1 || gi(fn.ops, ti, none) != IR[#br_if] { no_ir_site() } else {
+        (cond, tb, eb) = (gi(fn.a0, ti, none), gi(fn.a1, ti, none), gi(fn.a2, ti, none));
+        ok_h = cond >= 0
+            && cond < fn.ops.len
+            && gi(fn.types, cond, none) == TY[#i64]
+            && gi(fn.secret, cond, 0) == 0
+            && tb > p
+            && eb > p
+            && tb != eb
+            && gi(preds, tb, 0) == 1
+            && gi(preds, eb, 0) == 1
+            && gi(cl, tb, 0) == 0
+            && gi(cl, eb, 0) == 0;
+        if !ok_h { no_ir_site() } else {
+            (tst, tln) = (gi(fn.block_start, tb, 0), gi(fn.block_len, tb, 0));
+            (est, eln) = (gi(fn.block_start, eb, 0), gi(fn.block_len, eb, 0));
+            (at, ae) = (tln - 1, eln - 1);
+            if tln < 1
+                || eln < 1
+                || at + ae > V11_BSCM_K[#max_comb_ops]
+                || !arm_ir_safe(fn, tst, at)
+                || !arm_ir_safe(fn, est, ae) { no_ir_site() } else {
+                inspect_ir_terms(fn, preds, cl, p, cond, tb, eb, tst + at, est + ae)
+            }
+        }
+    }
+}
+
+/// Discovers all disjoint, S28/BigInt/RC-safe Low-ZIR diamond sites in [fn] in a single `O(B+E)` pass.
+v11_bscm_find_ir_sites(fn: IrFunc, preds: [int]) -> V11IrSiteBatch {
+    nb = fn.num_blocks;
+    st = loop p {
+        initial .sites: [V11IrDiamondSite] = [];
+        initial .ps = fill_ints(nb, V11_BSCM_K[#none]);
+        initial .rem = fill_ints(nb, 0);
+        initial .cl = fill_ints(nb, 0);
+        while p < nb;
+        s = inspect_ir_block(fn, preds, cl, p);
+        if s.kind > 0 {
+            (ps', sites') = (si(ps, p, sites.len), sites.push(s));
+            r1 = si(si(rem, s.tb, 1), s.eb, 1);
+            c1 = si(si(si(cl, p, 1), s.tb, 1), s.eb, 1);
+            (rem', cl') = if s.fuse_join then (si(r1, s.join, 1), si(c1, s.join, 1)) else (r1, c1);
+        };
+    };
+    V11IrSiteBatch(sites: st.sites, parent_site: st.ps, removed_blk: st.rem)
+}

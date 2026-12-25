@@ -1,0 +1,462 @@
+//! Standalone `v11` Dense 2D-Tensor/Matrix Bounds-Check Hoisting & Row-Base LICM (`PortCaps = []`).
+//!
+//! Proves `0 <= i * N + j (+ c_off) < a.len` once in the outer loop preheader via an overflow-safe
+//! `0 <= M < 2^30 && 0 <= N < 2^30 && M * N (+ c_off) <= a.len` guard, versions the nested 2D loop,
+//! eliminates inner-loop bounds checks, hoists `len`/`data_ptr` out of nested matmul/stencil/CNN loops, and
+//! performs inner-preheader row-base (`i * N` and `data_ptr + ((i * N) << 3)`) LICM. Skips `@cryptosafe`
+//! functions verbatim and fails closed via `#invalidInst` + `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY};
+import ir_dom.{ir_build_dom_tree};
+import ir_validate.{ir_build_block_map, ir_validate};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_close_block,
+    irb_emit,
+    irb_finish,
+    irb_new,
+    irb_open_block,
+    irb_patch_jmp_phi,
+};
+import stage1_driver.ir_cfg_preds.{build_cfg_preds, cfg_find_multi_latch_loops};
+import stage1_driver.ir_opt_int_licm_analysis.{int_licm_bti, int_licm_is_inv0};
+import stage1_driver.ir_opt_licm_scalar.{CopySt, fg_emit_sorted_and, fv_copy_blks};
+import stage1_driver.ir_opt_mem_licm_helpers.{irb_copy_inst};
+import stage1_driver.ir_opt_v11_dense_tensor_bce_licm_helpers.{
+    DenseTensorBceStats,
+    DenseTensorPlan,
+    OP,
+    dt_analyze_2d_nest,
+};
+import stage1_driver.ir_opt_v11_loop_scalarize_licm.{v11_hoist_affine_row_ptr_fn};
+import stage1_driver.lower_frames.{ExtPool};
+
+local struct VerLay {
+    ga: [int],
+    fl: [int],
+    sl: [int],
+    gb: [int],
+    bm_f: [int],
+    bm_s: [int],
+    bm_g: [int],
+    b_fpre: int,
+    b_fhdr: int,
+    b_fex: int,
+    b_spre: int,
+    b_shdr: int,
+    b_sex: int,
+    b_ej: int,
+}
+
+/// Returns a zero-initialized [DenseTensorBceStats] record.
+dense_tensor_bce_stats_zero() -> DenseTensorBceStats = DenseTensorBceStats(
+    fns_scanned: 0,
+    fns_optimized: 0,
+    fns_skipped_cryptosafe: 0,
+    nests_versioned: 0,
+    bce_guards_hoisted: 0,
+    inner_bce_eliminated: 0,
+    hdr_loads_hoisted: 0,
+    row_bases_hoisted: 0,
+);
+
+/// Adds two [DenseTensorBceStats] records field-wise.
+dense_tensor_bce_stats_add(
+    a: DenseTensorBceStats,
+    b: DenseTensorBceStats,
+) -> DenseTensorBceStats = DenseTensorBceStats(
+    fns_scanned: a.fns_scanned + b.fns_scanned,
+    fns_optimized: a.fns_optimized + b.fns_optimized,
+    fns_skipped_cryptosafe: a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+    nests_versioned: a.nests_versioned + b.nests_versioned,
+    bce_guards_hoisted: a.bce_guards_hoisted + b.bce_guards_hoisted,
+    inner_bce_eliminated: a.inner_bce_eliminated + b.inner_bce_eliminated,
+    hdr_loads_hoisted: a.hdr_loads_hoisted + b.hdr_loads_hoisted,
+    row_bases_hoisted: a.row_bases_hoisted + b.row_bases_hoisted,
+);
+
+/// Emits one non-secret instruction into [IrBuilder].
+local em(b: IrBuilder, o: int, ty: int, x0: int, x1: int, x2: int, w: int) -> (IrBuilder, int) = irb_emit(
+    b,
+    o,
+    ty,
+    x0,
+    x1,
+    x2,
+    w,
+    0,
+);
+
+/// Maps sequential block IDs in [blks] starting at [off].
+local map_seq(base: [int], blks: [int], off: int) -> [int] = loop k {
+    initial .m = base;
+    while k < blks.len;
+    m' = si(m, gi(blks, k, 0), off + k);
+}.m;
+
+/// Computes block layout and block-ID maps for fast/slow versioning of the outer 2D loop.
+local build_layout(nb: int, pl: DenseTensorPlan) -> VerLay {
+    pre = pl.outer.pre;
+    p = loop b {
+        initial .ga: [int] = [];
+        initial .fl: [int] = [];
+        initial .sl: [int] = [];
+        initial .gb: [int] = [];
+        while b < nb;
+        if b < pre {
+            ga' = ga.push(b);
+        } else if b > pre {
+            if gi(pl.outer.in_lp, b, 0) != 0 {
+                (sl', fl') = (sl.push(b), if gi(pl.reach_fast, b, 0) != 0 then fl.push(b) else fl);
+            } else {
+                gb' = gb.push(b);
+            };
+        };
+    };
+    (b_fpre, b_fhdr) = (pre + 1, pre + 2);
+    (b_fex, b_spre, b_shdr) = (b_fhdr + p.fl.len, b_fhdr + p.fl.len + 1, b_fhdr + p.fl.len + 2);
+    (b_sex, b_ej) = (b_shdr + p.sl.len, b_shdr + p.sl.len + 1);
+    bm0 = loop k {
+        initial .m = fill_ints(nb, 0);
+        while k <= pre;
+        m' = si(m, k, k);
+    }.m;
+    VerLay(
+        ga: p.ga,
+        fl: p.fl,
+        sl: p.sl,
+        gb: p.gb,
+        bm_f: map_seq(bm0, p.fl, b_fhdr),
+        bm_s: map_seq(bm0, p.sl, b_shdr),
+        bm_g: map_seq(bm0, p.gb, b_ej + 1),
+        b_fpre:,
+        b_fhdr:,
+        b_fex:,
+        b_spre:,
+        b_shdr:,
+        b_sex:,
+        b_ej:,
+    )
+}
+
+/// Emits overflow-safe `0 <= M < 2^30 && 0 <= N < 2^30 && M * N (+ c_off) <= a.len` guard in `o_pre`.
+local emit_dense_pre_guards(pl: DenseTensorPlan, b0: IrBuilder, vm: [int]) -> (IrBuilder, int, [int]) {
+    pre_s = b0.ops.len;
+    (b1, clim) = em(b0, IR[#const_i64], TY[#i64], 0, 0, 0, OP[#safe_dim]);
+    (b2, c1) = em(b1, IR[#const_i64], TY[#i64], 0, 0, 0, 1);
+    (m_raw, n_raw, nb_raw) = (
+        gi(vm, pl.outer.bnd, pl.outer.bnd),
+        gi(vm, pl.stride_v, pl.stride_v),
+        gi(vm, pl.inner.bnd, pl.inner.bnd),
+    );
+    (i0_m, j0_m) = (gi(vm, pl.outer.iv0, pl.outer.iv0), gi(vm, pl.inner.iv0, pl.inner.iv0));
+    (b3, cm0) = em(b2, IR[#cmp], TY[#i64], m_raw, clim, CC[#b], 0);
+    (b4, m_eff, p1) = if pl.outer.is_le {
+        (ba, mp) = em(b3, IR[#add], TY[#i64], m_raw, c1, 0, 0);
+        (bb, cmp_mp) = em(ba, IR[#cmp], TY[#i64], mp, clim, CC[#b], 0);
+        (bb, mp, [cm0, cmp_mp])
+    } else { (b3, m_raw, [cm0]) };
+    (b5, cn0) = em(b4, IR[#cmp], TY[#i64], n_raw, clim, CC[#b], 0);
+    (b6, nb_eff, p2) = if pl.inner.is_le {
+        (ba, cnb) = em(b5, IR[#cmp], TY[#i64], nb_raw, clim, CC[#b], 0);
+        (bb, np) = em(ba, IR[#add], TY[#i64], nb_raw, c1, 0, 0);
+        (bc, cnp) = em(bb, IR[#cmp], TY[#i64], np, n_raw, CC[#be], 0);
+        (bc, np, p1.push(cn0).push(cnb).push(cnp))
+    } else if nb_raw != n_raw {
+        (ba, cnb) = em(b5, IR[#cmp], TY[#i64], nb_raw, n_raw, CC[#be], 0);
+        (ba, nb_raw, p1.push(cn0).push(cnb))
+    } else { (b5, nb_raw, p1.push(cn0)) };
+    (b7, ci0) = em(b6, IR[#cmp], TY[#i64], i0_m, m_eff, CC[#be], 0);
+    (b8, cj0) = em(b7, IR[#cmp], TY[#i64], j0_m, nb_eff, CC[#be], 0);
+    (b9, prod) = em(b8, IR[#mul], TY[#i64], m_eff, n_raw, 0, 0);
+    st = loop k {
+        initial .b = b9;
+        initial .ps = p2.push(ci0).push(cj0);
+        initial .lens: [int] = [];
+        while k < pl.arrs.len;
+        (am, coff) = (gi(vm, gi(pl.arrs, k, 0), 0), gi(pl.arr_max_off, k, 0));
+        (ba, lv) = em(b, IR[#load_i64], TY[#i64], am, 0, 0, OP[#hdr_len]);
+        (bb, req) = if coff > 0 {
+            (bx, co) = em(ba, IR[#const_i64], TY[#i64], 0, 0, 0, coff);
+            em(bx, IR[#add], TY[#i64], prod, co, 0, 0)
+        } else { (ba, prod) };
+        (bc, clen) = em(bb, IR[#cmp], TY[#i64], req, lv, CC[#be], 0);
+        (b', ps', lens') = (bc, ps.push(clen), lens.push(lv));
+    };
+    (b_end, ok_v) = fg_emit_sorted_and(st.b, pre_s, st.ps);
+    (b_end, ok_v, st.lens)
+}
+
+/// Copies fast-path blocks, folding proven 2D BCE branches and reusing hoisted `len`/`data_ptr`.
+local copy_fast_blks(
+    f: IrFunc,
+    pl: DenseTensorPlan,
+    ly: VerLay,
+    h_lens: [int],
+    h_dptrs: [int],
+    st0: CopySt,
+) -> (CopySt, int) {
+    r = loop p {
+        initial .st = st0;
+        initial .hdr_el = 0;
+        while p < ly.fl.len;
+        blk = gi(ly.fl, p, 0);
+        (bc, _) = irb_open_block(st.b);
+        (s0, l0) = (gi(f.block_start, blk, 0), gi(f.block_len, blk, 0));
+        sb = loop k {
+            initial .bb = bc;
+            initial .v = st.vm;
+            initial .a = st.js;
+            initial .c = st.jo;
+            initial .he = hdr_el;
+            while k < l0;
+            (idx, o) = (s0 + k, gi(f.ops, s0 + k, -1));
+            if o == IR[#jmp] {
+                (bb1, ji) = em(bb, IR[#jmp], TY[#i64], gi(ly.bm_f, gi(f.a0, idx, 0), 0), 0, 0, 0);
+                (bb', v', a', c') = (bb1, si(v, idx, ji), a.push(ji), c.push(idx));
+            } else if o == IR[#br_if] {
+                ft = gi(pl.fold_blk, blk, -1);
+                if ft >= 0 {
+                    (bb1, ji) = em(bb, IR[#jmp], TY[#i64], gi(ly.bm_f, ft, 0), 0, 0, 0);
+                    (bb', v') = (bb1, si(v, idx, ji));
+                } else {
+                    (u1, u2) = (gi(f.a1, idx, 0), gi(f.a2, idx, 0));
+                    t1 = if blk == pl.outer.hdr && u1 == pl.outer.ex then ly.b_fex else gi(ly.bm_f, u1, 0);
+                    t2 = if blk == pl.outer.hdr && u2 == pl.outer.ex then ly.b_fex else gi(ly.bm_f, u2, 0);
+                    (bb1, bi) = em(bb, IR[#br_if], TY[#i64], gi(v, gi(f.a0, idx, 0), 0), t1, t2, 0);
+                    (bb', v') = (bb1, si(v, idx, bi));
+                };
+            } else if o == IR[#load_i64]
+                && (gi(f.imm, idx, -1) == OP[#hdr_len] || gi(f.imm, idx, -1) == OP[#hdr_data]) {
+                apos = loop m {
+                    initial .q = -1;
+                    while m < pl.arrs.len && q < 0;
+                    q' = if gi(pl.arrs, m, -1) == gi(f.a0, idx, -1) then m else q;
+                }.q;
+                if apos >= 0 {
+                    hv = if gi(f.imm, idx, 0) == OP[#hdr_len] then gi(h_lens, apos, 0) else gi(
+                        h_dptrs,
+                        apos,
+                        0,
+                    );
+                    (v', he') = (si(v, idx, hv), he + 1);
+                } else {
+                    (bb', v') = irb_copy_inst(bb, v, f, idx, gi(f.imm, idx, 0));
+                };
+            } else {
+                (bb', v') = irb_copy_inst(bb, v, f, idx, gi(f.imm, idx, 0));
+            };
+        };
+        (st', hdr_el') = (CopySt(b: irb_close_block(sb.bb), vm: sb.v, js: sb.a, jo: sb.c), sb.he);
+    };
+    (r.st, r.hdr_el)
+}
+
+/// Patches copied `IR[#jmp]` phi edges using block map [bm] and value map [vm].
+local patch_jmps(f: IrFunc, b0: IrBuilder, js: [int], jo: [int], bm: [int], vm: [int]) -> IrBuilder = loop k {
+    initial .b = b0;
+    while k < js.len;
+    (ji, oi) = (gi(js, k, 0), gi(jo, k, 0));
+    (ps, pn, tgt) = (gi(f.a1, oi, 0), gi(f.a2, oi, 0), gi(bm, gi(f.a0, oi, 0), 0));
+    ds = for m in 0..<pn { gi(vm, gi(f.phi_dsts, ps + m, 0), 0) };
+    ss = for m in 0..<pn { gi(vm, gi(f.phi_srcs, ps + m, 0), 0) };
+    b' = irb_patch_jmp_phi(b, ji, tgt, ds, ss);
+}.b;
+
+/// Opens a single-jump trampoline block targeting [tgt] and returns `(builder, jmp_idx)`.
+local open_jmp_blk(b0: IrBuilder, tgt: int) -> (IrBuilder, int) {
+    (ba, _) = irb_open_block(b0);
+    (bb, j) = em(ba, IR[#jmp], TY[#i64], tgt, 0, 0, 0);
+    (irb_close_block(bb), j)
+}
+
+/// Patches preheader/exit/body phi edges of the versioned 2D nest and validates with `ir_validate`.
+local finish_versioned_nest(
+    f: IrFunc,
+    pl: DenseTensorPlan,
+    ly: VerLay,
+    sp_v: [int],
+    s_fl: CopySt,
+    s_sl: CopySt,
+    s_gb: CopySt,
+    ej_bps: [int],
+    jmps: [int],
+) -> IrFunc | #invalidInst {
+    pti = int_licm_bti(f, pl.outer.pre);
+    (ps, pn) = (gi(f.a1, pti, 0), gi(f.a2, pti, 0));
+    fp_d = for m in 0..<pn { gi(s_fl.vm, gi(f.phi_dsts, ps + m, 0), 0) };
+    fp_s = for m in 0..<pn { gi(sp_v, gi(f.phi_srcs, ps + m, 0), 0) };
+    sp_d = for m in 0..<pn { gi(s_sl.vm, gi(f.phi_dsts, ps + m, 0), 0) };
+    fe_s = for m in 0..<pl.live_out.len { gi(s_fl.vm, gi(pl.live_out, m, 0), 0) };
+    se_s = for m in 0..<pl.live_out.len { gi(s_sl.vm, gi(pl.live_out, m, 0), 0) };
+    b1 = irb_patch_jmp_phi(s_gb.b, gi(jmps, 0, 0), ly.b_fhdr, fp_d, fp_s);
+    b2 = irb_patch_jmp_phi(b1, gi(jmps, 1, 0), ly.b_shdr, sp_d, fp_s);
+    b3 = irb_patch_jmp_phi(b2, gi(jmps, 2, 0), ly.b_ej, ej_bps, fe_s);
+    b4 = irb_patch_jmp_phi(b3, gi(jmps, 3, 0), ly.b_ej, ej_bps, se_s);
+    b5 = patch_jmps(f, b4, s_fl.js, s_fl.jo, ly.bm_f, s_fl.vm);
+    b6 = patch_jmps(f, b5, s_sl.js, s_sl.jo, ly.bm_s, s_sl.vm);
+    cand = irb_finish(patch_jmps(f, b6, s_gb.js, s_gb.jo, ly.bm_g, s_gb.vm));
+    if ir_validate(cand) is [int] then cand else #invalidInst
+}
+
+/// Emits the versioned 2D nest with preheader guard, hoisted `len`/`data_ptr`, and folded BCE; fail-closed.
+local emit_versioned_dense_nest(f: IrFunc, pl: DenseTensorPlan) -> (IrFunc | #invalidInst, int) {
+    ly = build_layout(f.num_blocks, pl);
+    ib0 = irb_new(f.cryptosafe) with { host_features = f.host_features };
+    s_ga = fv_copy_blks(
+        f,
+        CopySt(b: ib0, vm: fill_ints(f.ops.len, -1), js: [], jo: []),
+        ly.bm_g,
+        ly.ga,
+        -1,
+        -1,
+        -1,
+    );
+    (bp0, _) = if pl.outer.pre == 0 then (s_ga.b, 0) else irb_open_block(s_ga.b);
+    (ps0, pln) = (gi(f.block_start, pl.outer.pre, 0), gi(f.block_len, pl.outer.pre, 0));
+    sp = loop k {
+        initial .b = bp0;
+        initial .v = s_ga.vm;
+        while k + 1 < pln;
+        (b', v') = irb_copy_inst(b, v, f, ps0 + k, gi(f.imm, ps0 + k, 0));
+    };
+    (bp1, ok_v, h_lens) = emit_dense_pre_guards(pl, sp.b, sp.v);
+    (bp2, _) = em(bp1, IR[#br_if], TY[#i64], ok_v, ly.b_fpre, ly.b_spre, 0);
+    (bfp0, _) = irb_open_block(irb_close_block(bp2));
+    dp = loop k {
+        initial .b = bfp0;
+        initial .dptrs: [int] = [];
+        while k < pl.arrs.len;
+        (b', dv) = em(b, IR[#load_i64], TY[#i64], gi(sp.v, gi(pl.arrs, k, 0), 0), 0, 0, OP[#hdr_data]);
+        dptrs' = dptrs.push(dv);
+    };
+    (bfp1, j_fp) = em(dp.b, IR[#jmp], TY[#i64], ly.b_fhdr, 0, 0, 0);
+    (s_fl, hdr_el) = copy_fast_blks(
+        f,
+        pl,
+        ly,
+        h_lens,
+        dp.dptrs,
+        CopySt(b: irb_close_block(bfp1), vm: sp.v, js: [], jo: []),
+    );
+    (b_fe, j_fe) = open_jmp_blk(s_fl.b, ly.b_ej);
+    (b_sp, j_sp) = open_jmp_blk(b_fe, ly.b_shdr);
+    s_sl = fv_copy_blks(
+        f,
+        CopySt(b: b_sp, vm: sp.v, js: [], jo: []),
+        ly.bm_s,
+        ly.sl,
+        pl.outer.hdr,
+        pl.outer.ex,
+        ly.b_sex,
+    );
+    (b_se, j_se) = open_jmp_blk(s_sl.b, ly.b_ej);
+    (b_ej0, _) = irb_open_block(b_se);
+    ej = loop k {
+        initial .b = b_ej0;
+        initial .bps: [int] = [];
+        initial .vg = sp.v;
+        while k < pl.live_out.len;
+        ov = gi(pl.live_out, k, 0);
+        (b', nv) = em(b, IR[#block_param], gi(f.types, ov, TY[#i64]), 0, 0, 0, 0);
+        (bps', vg') = (bps.push(nv), si(vg, ov, nv));
+    };
+    (b_ej1, _) = em(ej.b, IR[#jmp], TY[#i64], gi(ly.bm_g, pl.outer.ex, 0), 0, 0, 0);
+    s_gb = fv_copy_blks(
+        f,
+        CopySt(b: irb_close_block(b_ej1), vm: ej.vg, js: s_ga.js, jo: s_ga.jo),
+        ly.bm_g,
+        ly.gb,
+        -1,
+        -1,
+        -1,
+    );
+    (finish_versioned_nest(f, pl, ly, sp.v, s_fl, s_sl, s_gb, ej.bps, [j_fp, j_sp, j_fe, j_se]), hdr_el)
+}
+
+/// Runs fail-closed 2D dense-tensor BCE hoisting, header LICM, and row-base LICM on a single [IrFunc].
+optimize_v11_dense_tensor_bce_licm_fn(f: IrFunc, exts: ExtPool, fn_cnt: int) -> (
+    IrFunc,
+    DenseTensorBceStats,
+) {
+    z = dense_tensor_bce_stats_zero();
+    if f.cryptosafe {
+        return (f, z with { fns_scanned = 1, fns_skipped_cryptosafe = 1 });
+    };
+    if f.num_blocks <= 0 || f.ops.len <= 0 || !(ir_validate(f) is [int]) {
+        return (f, z with { fns_scanned = 1 });
+    };
+    (f1, nv, gh, be, hl) = match ir_build_block_map(f) {
+        #invalidIr -> (f, 0, 0, 0, 0),
+        vb -> match ir_build_dom_tree(f) {
+            #invalidIr -> (f, 0, 0, 0, 0),
+            dom -> {
+                (cp, loops) = (build_cfg_preds(f), cfg_find_multi_latch_loops(f, dom));
+                found = loop oi {
+                    initial .cur = f;
+                    initial .v = 0;
+                    initial .g = 0;
+                    initial .e = 0;
+                    initial .h = 0;
+                    while oi < loops.len && v == 0;
+                    inn = loop ii {
+                        initial .c = cur;
+                        initial .vv = v;
+                        initial .gg = g;
+                        initial .ee = e;
+                        initial .hh = h;
+                        while ii < loops.len && vv == 0;
+                        match dt_analyze_2d_nest(c, dom, vb, cp, exts, fn_cnt, loops[oi], loops[ii]) {
+                            #invalidInst -> {},
+                            pl -> {
+                                (cand, hdr_el) = emit_versioned_dense_nest(c, pl);
+                                match cand {
+                                    #invalidInst -> {},
+                                    nf -> {
+                                        (c', vv', gg', ee', hh') = (nf, 1, pl.arrs.len, pl.bce_count, hdr_el);
+                                    },
+                                };
+                            },
+                        };
+                    };
+                    (cur', v', g', e', h') = (inn.c, inn.vv, inn.gg, inn.ee, inn.hh);
+                };
+                (found.cur, found.v, found.g, found.e, found.h)
+            },
+        },
+    };
+    (f2, rb_cnt) = if nv > 0 then v11_hoist_affine_row_ptr_fn(f1) else (f1, 0);
+    tot = nv + gh + be + hl + rb_cnt;
+    st = DenseTensorBceStats(
+        fns_scanned: 1,
+        fns_optimized: if tot > 0 then 1 else 0,
+        fns_skipped_cryptosafe: 0,
+        nests_versioned: nv,
+        bce_guards_hoisted: gh,
+        inner_bce_eliminated: be,
+        hdr_loads_hoisted: hl,
+        row_bases_hoisted: rb_cnt,
+    );
+    (f2, st)
+}
+
+/// Runs the standalone `v11` dense 2D-tensor BCE & row-base LICM pass over every function in [irs].
+optimize_v11_dense_tensor_bce_licm_workspace(irs: [IrFunc], exts: ExtPool) -> (
+    [IrFunc],
+    DenseTensorBceStats,
+) {
+    fc = irs.len;
+    st = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = dense_tensor_bce_stats_zero();
+        while i < fc;
+        (nf, s) = optimize_v11_dense_tensor_bce_licm_fn(irs[i], exts, fc);
+        out*.push(nf);
+        tot' = dense_tensor_bce_stats_add(tot, s);
+    };
+    (st.out, st.tot)
+}
