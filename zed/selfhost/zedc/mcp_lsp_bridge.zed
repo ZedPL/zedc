@@ -24,6 +24,13 @@ import zedc.core.json_writer.{
 import zedc.lsp_commands.{LspServer, lsp_handle_message, lsp_server_new};
 import zedc.lsp_json_lex.{JsonDoc, json_as_str, json_as_usize, json_get};
 import zedc.lsp_workspace.{file_uri_to_path, path_to_file_uri};
+import zedc.mcp_lsp_lru.{
+    cap_path_cache,
+    cap_resp_cache,
+    find_lru_victim,
+    retain_int_map_without_uri,
+    retain_str_pair_without_uri,
+};
 import zedc.mcp_patch_rpc.{confine_mcp_virtual_path};
 
 /// Canonical line width matching `zed_syntax::CANON_LINE_WIDTH`.
@@ -31,6 +38,15 @@ CANON_LINE_WIDTH = 110;
 
 /// Maximum `u32` line sentinel used for open-ended inlay hint ranges.
 MAX_U32_LINE = 4294967295;
+
+/// Maximum simultaneously open documents retained in `McpLspBridge` and `LspServer`.
+MAX_OPEN_DOCS = 64;
+
+/// Maximum cached per-document LSP JSON-RPC responses retained in `doc_resp_cache`.
+MAX_RESP_CACHE = 128;
+
+/// Maximum canonical path resolutions memoized in `path_cache`.
+MAX_PATH_CACHE = 256;
 
 /// Cached `.zed` document state keyed by `file://` URI (`CachedDoc`).
 struct CachedDoc { mtime: int | #none, hash: Utf8String, text: Utf8String, snapshot: DevSnapshot | #none }
@@ -59,27 +75,14 @@ struct McpLspBridge {
     workspace_syms_valid: bool,
     next_id: int,
     virtual_files: Map(Utf8String, VirtualFileEntry),
+    access_seq: int = 0,
+    doc_access: Map(Utf8String, int) = Map(),
+    path_access: Map(Utf8String, int) = Map(),
+    resp_access: Map(Utf8String, int) = Map(),
 }
 
 /// Builds a composite key `"<uri>\u{0000}<method>"` for `doc_resp_cache`.
 resp_cache_key(uri: Utf8String, method: Utf8String) -> Utf8String = uri ++ "\u{0000}" ++ method;
-
-/// Removes all entries in [cache] whose key starts with `uri + "\u{0000}"`.
-local retain_resp_cache_without_uri(cache: Map(Utf8String, (Utf8String, Utf8String)), uri: Utf8String) -> Map(
-    Utf8String,
-    (Utf8String, Utf8String),
-) {
-    pref = uri ++ "\u{0000}";
-    ks = cache.keys();
-    loop i {
-        initial .out: Map(Utf8String, (Utf8String, Utf8String)) = Map();
-        while i < ks.len;
-        k = ks[i];
-        out' = if str_starts_with(k, pref) { out } else {
-            match cache.get(k) { #notFound -> out, v -> out.set(k, v) }
-        };
-    }.out
-}
 
 /// Creates a new [McpLspBridge] confined to optional [workspace_root] (`McpLspBridge::new`).
 mcp_lsp_bridge_new(workspace_root: Utf8String | #none) -> McpLspBridge {
@@ -106,6 +109,10 @@ mcp_lsp_bridge_new(workspace_root: Utf8String | #none) -> McpLspBridge {
         workspace_syms_valid: false,
         next_id: 1,
         virtual_files: Map(),
+        access_seq: 0,
+        doc_access: Map(),
+        path_access: Map(),
+        resp_access: Map(),
     )
 }
 
@@ -138,21 +145,92 @@ local push_open_or_change(lsp: LspServer, uri: Utf8String, text: Utf8String, is_
     lsp_next
 }
 
+/// Sends a `textDocument/didClose` notification for [uri] into [lsp] so [LspServer] releases its state.
+local push_did_close(lsp: LspServer, uri: Utf8String) -> LspServer {
+    w0 = jw_field_str(jw_begin_obj(jw_new()), "jsonrpc", "2.0");
+    w1 = jw_begin_field_obj(jw_field_str(w0, "method", "textDocument/didClose"), "params");
+    w2 = jw_end_obj(jw_field_str(jw_begin_field_obj(w1, "textDocument"), "uri", uri));
+    payload = jw_finish(jw_end_obj(jw_end_obj(w2)));
+    (lsp_next, _notif_resp) = lsp_handle_message(lsp, payload);
+    lsp_next
+}
+
+/// Enforces `MAX_OPEN_DOCS` (sending `textDocument/didClose` and clearing `doc_resp_cache` for each evicted
+/// URI) and `MAX_RESP_CACHE` on [bridge].
+local enforce_doc_and_resp_caps(
+    bridge: McpLspBridge,
+    protect_uri: Utf8String,
+    reserve_resp_slot: bool,
+) -> McpLspBridge {
+    st = loop {
+        initial .lsp = bridge.lsp;
+        initial .docs = bridge.docs;
+        initial .dacc = bridge.doc_access;
+        initial .rcache = bridge.doc_resp_cache;
+        initial .racc = bridge.resp_access;
+        initial .done = false;
+        while docs.len > MAX_OPEN_DOCS && !done;
+        match find_lru_victim(docs.keys(), dacc, protect_uri) {
+            #none -> {
+                done' = true;
+            },
+            victim -> {
+                lsp' = push_did_close(lsp, victim);
+                docs' = docs.remove(victim);
+                dacc' = dacc.remove(victim);
+                rcache' = retain_str_pair_without_uri(rcache, victim);
+                racc' = retain_int_map_without_uri(racc, victim);
+            },
+        };
+    };
+    resp_cap = if reserve_resp_slot && MAX_RESP_CACHE > 0 then MAX_RESP_CACHE - 1 else MAX_RESP_CACHE;
+    (rcache2, racc2) = cap_resp_cache(st.rcache, st.racc, st.dacc, resp_cap, protect_uri);
+    bridge with {
+        lsp = st.lsp,
+        docs = st.docs,
+        doc_access = st.dacc,
+        doc_resp_cache = rcache2,
+        resp_access = racc2,
+    }
+}
+
+/// Records LRU access for `(uri, method)` in `doc_resp_cache` and enforces `MAX_RESP_CACHE`.
+mcp_lsp_bridge_touch_resp_cache(bridge: McpLspBridge, uri: Utf8String, method: Utf8String) -> McpLspBridge {
+    seq = bridge.access_seq + 1;
+    ckey = resp_cache_key(uri, method);
+    racc0 = if bridge.doc_resp_cache.get(ckey) is not #notFound { bridge.resp_access.set(ckey, seq) } else {
+        bridge.resp_access
+    };
+    (rcache1, racc1) = cap_resp_cache(bridge.doc_resp_cache, racc0, bridge.doc_access, MAX_RESP_CACHE, uri);
+    bridge with { access_seq = seq, doc_resp_cache = rcache1, resp_access = racc1 }
+}
+
 /// Invalidates cached document state and workspace symbols for [path] after `patch_apply`
 /// (`McpLspBridge::invalidate_file`).
 mcp_lsp_bridge_invalidate_file(bridge: McpLspBridge, path: Utf8String) -> McpLspBridge {
     canon = match confine_mcp_virtual_path(bridge.workspace_root, path) { #ok(c) -> c, #err(_) -> path };
     uri = path_to_file_uri(canon);
     was_open = bridge.docs.get(uri) is not #notFound;
-    docs0 = bridge.docs.remove(uri);
-    cache0 = retain_resp_cache_without_uri(bridge.doc_resp_cache, uri);
-    b0 = bridge with { docs = docs0, doc_resp_cache = cache0, workspace_syms_valid = false };
+    b0 = bridge with {
+        docs = bridge.docs.remove(uri),
+        doc_access = bridge.doc_access.remove(uri),
+        doc_resp_cache = retain_str_pair_without_uri(bridge.doc_resp_cache, uri),
+        resp_access = retain_int_map_without_uri(bridge.resp_access, uri),
+        workspace_syms_valid = false,
+    };
     match b0.virtual_files.get(canon) {
-        #notFound -> b0,
+        #notFound -> if was_open then b0 with { lsp = push_did_close(b0.lsp, uri) } else b0,
         vf -> {
             lsp1 = push_open_or_change(b0.lsp, uri, vf.text, was_open);
+            seq = b0.access_seq + 1;
             doc = CachedDoc(mtime: vf.mtime, hash: hash_source_hex(vf.text), text: vf.text, snapshot: #none);
-            b0 with { lsp = lsp1, docs = b0.docs.set(uri, doc) }
+            b1 = b0 with {
+                lsp = lsp1,
+                docs = b0.docs.set(uri, doc),
+                access_seq = seq,
+                doc_access = b0.doc_access.set(uri, seq),
+            };
+            enforce_doc_and_resp_caps(b1, uri, false)
         },
     }
 }
@@ -169,7 +247,7 @@ mcp_lsp_bridge_resolve_confined_file(bridge: McpLspBridge, raw: Utf8String) -> #
     }
 }
 
-/// Resolves and memoizes `(confined_path, file_uri)` for [raw].
+/// Resolves and memoizes `(confined_path, file_uri)` for [raw] under `MAX_PATH_CACHE` LRU cap.
 local resolve_cached_path_and_uri(bridge: McpLspBridge, raw: Utf8String) -> #ok(
     (McpLspBridge, Utf8String, Utf8String),
 )
@@ -178,11 +256,23 @@ local resolve_cached_path_and_uri(bridge: McpLspBridge, raw: Utf8String) -> #ok(
         #err(e) -> #err(e),
         #ok(path) -> {
             uri = path_to_file_uri(path);
-            b1 = bridge with { path_cache = bridge.path_cache.set(raw, (path, uri)) };
+            seq = bridge.access_seq + 1;
+            (pc1, pa1) = cap_path_cache(
+                bridge.path_cache.set(raw, (path, uri)),
+                bridge.path_access.set(raw, seq),
+                MAX_PATH_CACHE,
+                raw,
+            );
+            b1 = bridge with { access_seq = seq, path_cache = pc1, path_access = pa1 };
             #ok((b1, path, uri))
         },
     },
-    (path, uri) -> #ok((bridge, path, uri)),
+    (path, uri) -> {
+        seq = bridge.access_seq + 1;
+        (pc1, pa1) = cap_path_cache(bridge.path_cache, bridge.path_access.set(raw, seq), MAX_PATH_CACHE, raw);
+        b1 = bridge with { access_seq = seq, path_cache = pc1, path_access = pa1 };
+        #ok((b1, path, uri))
+    },
 };
 
 /// Synchronizes [raw] into the live LSP session (`McpLspBridge::sync_document`).
@@ -201,6 +291,13 @@ mcp_lsp_bridge_sync_document(
     },
 };
 
+/// Touches [uri]'s LRU sequence and enforces cache bounds without rewriting document contents.
+local touch_open_doc(b0: McpLspBridge, uri: Utf8String) -> McpLspBridge {
+    seq = b0.access_seq + 1;
+    b1 = b0 with { access_seq = seq, doc_access = b0.doc_access.set(uri, seq) };
+    enforce_doc_and_resp_caps(b1, uri, false)
+}
+
 /// Synchronizes an explicit in-memory `content` override into [b0].
 local sync_with_override(
     b0: McpLspBridge,
@@ -209,18 +306,22 @@ local sync_with_override(
     override_text: Utf8String,
 ) -> #ok((McpLspBridge, Utf8String, Utf8String)) {
     unchanged_text = match b0.docs.get(uri) { #notFound -> false, c -> c.text == override_text };
-    if unchanged_text { #ok((b0, uri, path)) } else {
+    if unchanged_text { #ok((touch_open_doc(b0, uri), uri, path)) } else {
         h = hash_source_hex(override_text);
         is_open = b0.docs.get(uri) is not #notFound;
         lsp1 = push_open_or_change(b0.lsp, uri, override_text, is_open);
+        seq = b0.access_seq + 1;
         doc = CachedDoc(mtime: #none, hash: h, text: override_text, snapshot: #none);
         b1 = b0 with {
             lsp = lsp1,
             workspace_syms_valid = false,
-            doc_resp_cache = retain_resp_cache_without_uri(b0.doc_resp_cache, uri),
+            doc_resp_cache = retain_str_pair_without_uri(b0.doc_resp_cache, uri),
+            resp_access = retain_int_map_without_uri(b0.resp_access, uri),
             docs = b0.docs.set(uri, doc),
+            access_seq = seq,
+            doc_access = b0.doc_access.set(uri, seq),
         };
-        #ok((b1, uri, path))
+        #ok((enforce_doc_and_resp_caps(b1, uri, true), uri, path))
     }
 }
 
@@ -236,33 +337,46 @@ local sync_from_virtual_file(b0: McpLspBridge, path: Utf8String, uri: Utf8String
             (_, #none) -> false,
             (c, mt) -> match c.mtime { #none -> false, cmt -> cmt == mt },
         };
-        if mtime_hit { #ok((b0, uri, path)) } else {
+        if mtime_hit { #ok((touch_open_doc(b0, uri), uri, path)) } else {
             h = hash_source_hex(vf.text);
             match b0.docs.get(uri) {
                 #notFound -> {
                     lsp1 = push_open_or_change(b0.lsp, uri, vf.text, false);
+                    seq = b0.access_seq + 1;
                     doc = CachedDoc(mtime: vf.mtime, hash: h, text: vf.text, snapshot: #none);
                     b1 = b0 with {
                         lsp = lsp1,
                         workspace_syms_valid = false,
-                        doc_resp_cache = retain_resp_cache_without_uri(b0.doc_resp_cache, uri),
+                        doc_resp_cache = retain_str_pair_without_uri(b0.doc_resp_cache, uri),
+                        resp_access = retain_int_map_without_uri(b0.resp_access, uri),
                         docs = b0.docs.set(uri, doc),
+                        access_seq = seq,
+                        doc_access = b0.doc_access.set(uri, seq),
                     };
-                    #ok((b1, uri, path))
+                    #ok((enforce_doc_and_resp_caps(b1, uri, true), uri, path))
                 },
                 cached -> if cached.hash == h {
-                    b1 = b0 with { docs = b0.docs.set(uri, cached with { mtime = vf.mtime }) };
-                    #ok((b1, uri, path))
+                    seq = b0.access_seq + 1;
+                    b1 = b0 with {
+                        docs = b0.docs.set(uri, cached with { mtime = vf.mtime }),
+                        access_seq = seq,
+                        doc_access = b0.doc_access.set(uri, seq),
+                    };
+                    #ok((enforce_doc_and_resp_caps(b1, uri, false), uri, path))
                 } else {
                     lsp1 = push_open_or_change(b0.lsp, uri, vf.text, true);
+                    seq = b0.access_seq + 1;
                     doc = CachedDoc(mtime: vf.mtime, hash: h, text: vf.text, snapshot: #none);
                     b1 = b0 with {
                         lsp = lsp1,
                         workspace_syms_valid = false,
-                        doc_resp_cache = retain_resp_cache_without_uri(b0.doc_resp_cache, uri),
+                        doc_resp_cache = retain_str_pair_without_uri(b0.doc_resp_cache, uri),
+                        resp_access = retain_int_map_without_uri(b0.resp_access, uri),
                         docs = b0.docs.set(uri, doc),
+                        access_seq = seq,
+                        doc_access = b0.doc_access.set(uri, seq),
                     };
-                    #ok((b1, uri, path))
+                    #ok((enforce_doc_and_resp_caps(b1, uri, true), uri, path))
                 },
             }
         }
@@ -321,7 +435,7 @@ mcp_lsp_bridge_ensure_snapshot(bridge: McpLspBridge, uri: Utf8String) -> #ok((Mc
                     while i < raw_snap.outline.len;
                     item = raw_snap.outline[i];
                     d = item.decl;
-                    acc*.push(
+                    acc' = acc.push(
                         DevSymbol(
                             name: d.name,
                             kind: d.kind,
@@ -333,9 +447,18 @@ mcp_lsp_bridge_ensure_snapshot(bridge: McpLspBridge, uri: Utf8String) -> #ok((Mc
                     );
                 }.acc;
                 snap = raw_snap with { symbols = syms };
-                #ok((bridge with { docs = bridge.docs.set(uri, entry with { snapshot = snap }) }, snap))
+                seq = bridge.access_seq + 1;
+                b1 = bridge with {
+                    docs = bridge.docs.set(uri, entry with { snapshot = snap }),
+                    access_seq = seq,
+                    doc_access = bridge.doc_access.set(uri, seq),
+                };
+                #ok((b1, snap))
             },
         },
-        snap -> #ok((bridge, snap)),
+        snap -> {
+            seq = bridge.access_seq + 1;
+            #ok((bridge with { access_seq = seq, doc_access = bridge.doc_access.set(uri, seq) }, snap))
+        },
     },
 };

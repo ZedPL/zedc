@@ -5,21 +5,10 @@
 import diag.model.{DiagDoc};
 import diag.text_util.{diag_int_dec, str_trim};
 import driver.agent_edit.{EditOptions, edit_source_with_ctx};
-import driver.agent_edit_param.{EditPlanCtx};
 import driver.agent_edit_ws.{RenameOp};
-import driver.agent_handles.{extract_decl_entries};
 import driver.agent_query.{query_source_with_env};
-import driver.agent_query_scan.{QueryEnv};
 import driver.ast_match.types.{pat_error_display};
-import driver.s1_core.text.{str_split_lines};
-import intern.interner.{interner_new};
-import resolve.model.{DefId, DefInfo, Resolution, ScopeId, UnitId};
-import span.line_index.{line_index_from_bytes};
-import span.source_file.{SourceFile};
-import span.types.{file_id_new, span_synthetic};
-import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_expr_count};
 import syntax.format.text_util.{str_ends_with};
-import syntax.parser.{parse_module_with_mode};
 import zedc.core.json_writer.{
     jw_begin_field_arr,
     jw_begin_obj,
@@ -35,12 +24,14 @@ import zedc.core.text.{str_contains, str_to_ascii_lower};
 import zedc.lsp_ast_match_exec.{execute_ast_search_json};
 import zedc.lsp_json.{lsp_pos_to_byte_offset};
 import zedc.lsp_json_lex.{JsonDoc, json_as_str, json_get, json_node};
+import zedc.lsp_workspace.{path_to_file_uri};
 import zedc.mcp_lsp_bridge.{
     McpLspBridge,
     WorkspaceSymEntry,
     mcp_lsp_bridge_ensure_snapshot,
-    mcp_lsp_bridge_sync_document,
+    mcp_lsp_bridge_resolve_confined_file,
     mcp_lsp_bridge_sync_from_args,
+    mcp_lsp_bridge_touch_resp_cache,
     opt_usize,
     req_pos,
 };
@@ -52,6 +43,11 @@ import zedc.mcp_lsp_bridge_rpc.{
     mcp_lsp_bridge_tool_pos_lsp,
 };
 import zedc.mcp_lsp_queries_util.{
+    MAX_WORKSPACE_SCAN_FILES,
+    MAX_WORKSPACE_SYMS,
+    build_resolved_query_env,
+    collect_parse_only_sym_rows,
+    edit_ctx_from_query_env,
     ident_at_lsp_pos,
     insert_sorted_unique,
     render_code_actions_for_source_and_diags,
@@ -86,59 +82,105 @@ tool_document_symbols(bridge: McpLspBridge, doc: JsonDoc | #none, args_id: int |
     },
 };
 
-/// Populates `bridge.workspace_syms` across all virtual/loaded `.zed` files when invalidated
-/// (`ensure_workspace_symbols`).
+/// Collects up to `MAX_WORKSPACE_SCAN_FILES` confined `.zed` `(uris, uri -> text)` pairs from
+/// [bridge.virtual_files] (or open [bridge.docs] fallback) WITHOUT sending `textDocument/didOpen`.
+local collect_bounded_workspace_sources(bridge: McpLspBridge) -> ([Utf8String], Map(Utf8String, Utf8String)) {
+    vkeys = bridge.virtual_files.keys();
+    vstep = loop i {
+        initial .uris: [Utf8String] = [];
+        initial .texts: Map(Utf8String, Utf8String) = Map();
+        while i < vkeys.len && uris.len < MAX_WORKSPACE_SCAN_FILES;
+        p = vkeys[i];
+        (uris', texts') = if str_ends_with(p, ".zed") {
+            match mcp_lsp_bridge_resolve_confined_file(bridge, p) {
+                #err(_) -> (uris, texts),
+                #ok(canon) -> {
+                    u = path_to_file_uri(canon);
+                    if texts.contains(u) { (uris, texts) } else {
+                        txt = match bridge.docs.get(u) {
+                            #notFound -> match bridge.virtual_files.get(p) { #notFound -> "", vf -> vf.text },
+                            c -> c.text,
+                        };
+                        (insert_sorted_unique(uris, u), texts.set(u, txt))
+                    }
+                },
+            }
+        } else { (uris, texts) };
+    };
+    if vstep.uris.len > 0 { (vstep.uris, vstep.texts) } else {
+        dkeys = bridge.docs.keys();
+        dstep = loop i {
+            initial .uris: [Utf8String] = [];
+            initial .texts: Map(Utf8String, Utf8String) = Map();
+            while i < dkeys.len && uris.len < MAX_WORKSPACE_SCAN_FILES;
+            u = dkeys[i];
+            txt = match bridge.docs.get(u) { #notFound -> "", c -> c.text };
+            uris' = insert_sorted_unique(uris, u);
+            texts' = texts.set(u, txt);
+        };
+        (dstep.uris, dstep.texts)
+    }
+}
+
+/// Appends up to [rem] workspace symbol entries for [uri] from cached snapshot or lightweight parse-only
+/// `dev_snapshot_parse_only`, NEVER opening [uri] in `bridge.lsp`.
+local append_workspace_syms_for_uri(
+    bridge: McpLspBridge,
+    uri: Utf8String,
+    text: Utf8String,
+    entries: [WorkspaceSymEntry],
+    rem: int,
+) -> [WorkspaceSymEntry] = match bridge.docs.get(uri) {
+    #notFound -> append_parse_only_syms(uri, text, entries, rem),
+    c -> match c.snapshot {
+        #none -> append_parse_only_syms(uri, c.text, entries, rem),
+        snap -> loop si {
+            initial .acc = entries;
+            while si < snap.symbols.len && si < rem;
+            sym = snap.symbols[si];
+            acc' = acc.push(
+                WorkspaceSymEntry(
+                    name: sym.name,
+                    name_lower: str_to_ascii_lower(sym.name),
+                    kind: sym.kind,
+                    uri:,
+                    line: max(sym.line - 1, 0),
+                    character: max(sym.col - 1, 0),
+                ),
+            );
+        }.acc,
+    },
+};
+
+/// Appends up to [rem] parse-only symbol entries extracted directly from [text] for [uri].
+local append_parse_only_syms(
+    uri: Utf8String,
+    text: Utf8String,
+    entries: [WorkspaceSymEntry],
+    rem: int,
+) -> [WorkspaceSymEntry] {
+    rows = collect_parse_only_sym_rows(uri, text, rem);
+    loop ri {
+        initial .acc = entries;
+        while ri < rows.len;
+        (name, name_lower, kind, line, character) = rows[ri];
+        acc' = acc.push(WorkspaceSymEntry(name:, name_lower:, kind:, uri:, line:, character:));
+    }.acc
+}
+
+/// Populates `bridge.workspace_syms` across up to `MAX_WORKSPACE_SCAN_FILES` `.zed` files via lightweight
+/// parse-only indexing WITHOUT sending `textDocument/didOpen` (`ensure_workspace_symbols`).
 ensure_workspace_symbols(bridge: McpLspBridge) -> McpLspBridge {
     if bridge.workspace_syms_valid { bridge } else {
-        vkeys = bridge.virtual_files.keys();
-        step1 = loop i {
-            initial .b = bridge;
-            initial .uris: [Utf8String] = [];
-            while i < vkeys.len;
-            p = vkeys[i];
-            (b', uris') = if str_ends_with(p, ".zed") {
-                match mcp_lsp_bridge_sync_document(b, p, #none) {
-                    #err(_) -> (b, uris),
-                    #ok((b_next, u, _)) -> (b_next, insert_sorted_unique(uris, u)),
-                }
-            } else { (b, uris) };
-        };
-        uris_all = if step1.uris.len > 0 { step1.uris } else {
-            dkeys = step1.b.docs.keys();
-            loop i {
-                initial .us: [Utf8String] = [];
-                while i < dkeys.len;
-                us' = insert_sorted_unique(us, dkeys[i]);
-            }.us
-        };
-        step2 = loop i {
-            initial .b = step1.b;
-            initial .entries: [WorkspaceSymEntry] = [];
-            while i < uris_all.len;
+        (uris_all, scan_texts) = collect_bounded_workspace_sources(bridge);
+        entries = loop i {
+            initial .acc: [WorkspaceSymEntry] = [];
+            while i < uris_all.len && acc.len < MAX_WORKSPACE_SYMS;
             uri = uris_all[i];
-            (b', entries') = match mcp_lsp_bridge_ensure_snapshot(b, uri) {
-                #err(_) -> (b, entries),
-                #ok((b_next, snap)) -> {
-                    es = loop si {
-                        initial .acc = entries;
-                        while si < snap.symbols.len;
-                        sym = snap.symbols[si];
-                        acc*.push(
-                            WorkspaceSymEntry(
-                                name: sym.name,
-                                name_lower: str_to_ascii_lower(sym.name),
-                                kind: sym.kind,
-                                uri:,
-                                line: max(sym.line - 1, 0),
-                                character: max(sym.col - 1, 0),
-                            ),
-                        );
-                    }.acc;
-                    (b_next, es)
-                },
-            };
-        };
-        step2.b with { workspace_syms = step2.entries, workspace_syms_valid = true }
+            txt = scan_texts.get(uri) else #notFound -> @sentinel "";
+            acc' = append_workspace_syms_for_uri(bridge, uri, txt, acc, MAX_WORKSPACE_SYMS - acc.len);
+        }.acc;
+        bridge with { workspace_syms = entries, workspace_syms_valid = true }
     }
 }
 
@@ -192,97 +234,6 @@ local opt_bool_arg(
     #none -> default_val,
     (d, vid) -> match json_node(d, vid) { #jBool(b) -> b, _ -> default_val },
 };
-
-/// Builds unit-level definitions and `#name` expression resolutions from parsed [arena] and [top_decls].
-local build_unit_defs_and_refs(arena: AstArena, top_decls: [int]) -> (
-    [DefInfo],
-    int ->? int,
-    int ->? Resolution,
-) {
-    u0 = UnitId(raw: 0);
-    s0 = ScopeId(raw: 0);
-    st = loop i {
-        initial .defs: [DefInfo] = [];
-        initial .decl_defs: int ->? int = Map();
-        initial .by_sym: int ->? int = Map();
-        while i < top_decls.len;
-        did = top_decls[i];
-        d_opt = arena_decl(arena, did);
-        sp = arena_decl_span(arena, did) else #none -> @sentinel span_synthetic();
-        (defs', decl_defs', by_sym') = match d_opt {
-            #function(f) -> {
-                idx = defs.len;
-                info = DefInfo(
-                    name: f.name,
-                    kind: #dkFunc,
-                    visibility: if f.is_local then #visLocal else #visPublic,
-                    unit: u0,
-                    scope: s0,
-                    span: sp,
-                    is_top: true,
-                );
-                (defs.push(info), decl_defs.set(did, idx), by_sym.set(f.name.raw, idx))
-            },
-            _ -> (defs, decl_defs, by_sym),
-        };
-    };
-    ec = arena_expr_count(arena);
-    expr_res = loop eid {
-        initial .er: int ->? Resolution = Map();
-        while eid < ec;
-        er' = match arena_expr(arena, eid) {
-            #name(sym) -> match st.by_sym.get(sym.raw) {
-                #notFound -> er,
-                idx -> er.set(eid, #resSingle(DefId(raw: idx))),
-            },
-            _ -> er,
-        };
-    }.er;
-    (st.defs, st.decl_defs, expr_res)
-}
-
-/// Parses and resolves [text] for [uri] into a `QueryEnv` for `#refs` lookup.
-local build_resolved_query_env(uri: Utf8String, text: Utf8String) -> QueryEnv {
-    fid = file_id_new(0);
-    raw_bytes = text.bytes();
-    sf = SourceFile(id: fid, name: uri, text:, raw_bytes:, lines: line_index_from_bytes(raw_bytes));
-    (interner, parsed) = parse_module_with_mode(fid, text, interner_new(), #dotAssign);
-    (defs, decl_defs, expr_res) = build_unit_defs_and_refs(parsed.arena, parsed.top_decls);
-    decls = extract_decl_entries(parsed.arena, parsed.top_decls, interner, sf, text.byte_len);
-    QueryEnv(
-        arena: parsed.arena,
-        decls:,
-        defs:,
-        overloads: [],
-        decl_defs:,
-        expr_res:,
-        type_res: Map(),
-        pat_res: Map(),
-        selected_calls: Map(),
-        expr_is_concrete: Map(),
-        interner:,
-        sf:,
-        raw_lines: str_split_lines(text),
-        user_len: text.byte_len,
-    )
-}
-
-/// Builds an `EditPlanCtx` from a resolved `QueryEnv` for `#rename` preview.
-local edit_ctx_from_query_env(text: Utf8String, q: QueryEnv) -> EditPlanCtx = EditPlanCtx(
-    source: text,
-    arena: q.arena,
-    decls: q.decls,
-    defs: q.defs,
-    overloads: [],
-    decl_defs: q.decl_defs,
-    expr_res: q.expr_res,
-    type_res: Map(),
-    pat_res: Map(),
-    selected_calls: Map(),
-    ws_selected: Map(),
-    callee_call_spans: Map(),
-    interner: q.interner,
-);
 
 /// Implements `lsp_references` returning `{symbol, uri, references: [...]}` (`tool_references`).
 tool_references(bridge: McpLspBridge, doc: JsonDoc | #none, args_id: int | #none) -> #ok(
@@ -441,25 +392,52 @@ tool_rename_preview(bridge: McpLspBridge, doc: JsonDoc | #none, args_id: int | #
     },
 };
 
-/// Implements `lsp_ast_match` executing pure-Zed `zed/astSearch` over synced workspace documents.
+/// Implements `lsp_ast_match` executing pure-Zed `zed/astSearch` over a bounded document view without
+/// mutating `bridge.lsp.docs` or triggering `textDocument/didOpen` bloat.
 tool_ast_match(bridge: McpLspBridge, doc: JsonDoc | #none, args_id: int | #none) -> #ok(
     (McpLspBridge, Utf8String),
 )
     | #err(Utf8String) = match doc {
     #none -> #err("missing JSON arguments for `lsp_ast_match`"),
     jdoc -> {
-        b1 = ensure_workspace_symbols(bridge);
+        (_, scan_texts) = collect_bounded_workspace_sources(bridge);
+        search_docs = if scan_texts.len > 0 then scan_texts else bridge.lsp.docs;
         match execute_ast_search_json(
             jdoc,
             args_id,
-            b1.lsp.docs,
-            b1.workspace_root,
+            search_docs,
+            bridge.workspace_root,
             #dotAssign,
-            b1.workspace_root,
+            bridge.workspace_root,
         ) {
             #err(e) -> #err(pat_error_display(e)),
-            #ok(res_json) -> #ok((b1, res_json)),
+            #ok(res_json) -> #ok((bridge, res_json)),
         }
+    },
+};
+
+/// Executes a document-level LSP RPC and updates bounded LRU tracking on `doc_resp_cache`.
+local dispatch_doc_lsp_bounded(
+    bridge: McpLspBridge,
+    method: Utf8String,
+    doc: JsonDoc | #none,
+    args_id: int | #none,
+) -> #ok((McpLspBridge, Utf8String)) | #err(Utf8String) = match mcp_lsp_bridge_tool_doc_lsp(
+    bridge,
+    method,
+    doc,
+    args_id,
+) {
+    #err(e) -> #err(e),
+    #ok((b1, resp)) -> {
+        b2 = match opt_str_arg(doc, args_id, "file") {
+            #none -> b1,
+            raw -> match mcp_lsp_bridge_resolve_confined_file(b1, raw) {
+                #err(_) -> b1,
+                #ok(p) -> mcp_lsp_bridge_touch_resp_cache(b1, path_to_file_uri(p), method),
+            },
+        };
+        #ok((b2, resp))
     },
 };
 
@@ -470,15 +448,15 @@ mcp_lsp_dispatch_tool(
     doc: JsonDoc | #none,
     args_id: int | #none,
 ) -> #ok((McpLspBridge, Utf8String)) | #err(Utf8String) = match tool {
-    "lsp_diagnostics" -> mcp_lsp_bridge_tool_doc_lsp(bridge, "textDocument/diagnostic", doc, args_id),
+    "lsp_diagnostics" -> dispatch_doc_lsp_bounded(bridge, "textDocument/diagnostic", doc, args_id),
     ("lsp_hover" | "lsp_definition") -> {
         m = if tool == "lsp_hover" then "textDocument/hover" else "textDocument/definition";
-        mcp_lsp_bridge_tool_pos_lsp(ensure_workspace_symbols(bridge), m, doc, args_id)
+        mcp_lsp_bridge_tool_pos_lsp(bridge, m, doc, args_id)
     },
     "lsp_completions" -> mcp_lsp_bridge_tool_pos_lsp(bridge, "textDocument/completion", doc, args_id),
     "lsp_inlay_hints" -> mcp_lsp_bridge_tool_inlay_hints(bridge, doc, args_id),
     "lsp_format" -> mcp_lsp_bridge_tool_format(bridge, doc, args_id),
-    "lsp_semantic_tokens" -> mcp_lsp_bridge_tool_doc_lsp(
+    "lsp_semantic_tokens" -> dispatch_doc_lsp_bounded(
         bridge,
         "textDocument/semanticTokens/full",
         doc,

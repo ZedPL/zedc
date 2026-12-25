@@ -3,9 +3,16 @@
 //!
 //! Mirrors: crates/zedc/src/mcp_lsp_queries.rs (scan & code-action helpers).
 
+import diag.bag.{diag_bag_new};
 import diag.model.{DiagDoc};
 import diag.repair.{repair_safety_as_str};
 import diag.text_util.{str_cmp_bytes};
+import driver.agent_dev.{dev_snapshot_parse_only};
+import driver.agent_edit_param.{EditPlanCtx};
+import driver.agent_handles.{extract_decl_entries};
+import driver.agent_query_scan.{QueryEnv};
+import driver.s1_core.text.{str_split_lines};
+import intern.interner.{interner_new};
 import lsp.doc_links_resolve.{DocLinkItem, collect_doc_links_in_source, resolve_lsp_symbol_at_pos};
 import lsp.quickfix.{
     QuickFixAction,
@@ -13,9 +20,15 @@ import lsp.quickfix.{
     encode_doc_link_def_rpc,
     encode_doc_link_hover_rpc,
 };
+import resolve.model.{DefId, DefInfo, Resolution, ScopeId, UnitId};
+import span.line_index.{line_index_from_bytes};
+import span.source_file.{SourceFile};
+import span.types.{file_id_new, span_synthetic};
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_expr_count};
 import syntax.ast.dot_assign.{SyntaxMode};
 import syntax.format.text_util.{str_ends_with};
 import syntax.lexer.scanner.{bytes_text};
+import syntax.parser.{parse_module_with_mode};
 import zedc.core.json_writer.{
     JsonWriter,
     jw_begin_field_arr,
@@ -29,11 +42,15 @@ import zedc.core.json_writer.{
     jw_finish,
     jw_new,
 };
+import zedc.core.text.{str_to_ascii_lower};
 import zedc.lsp_json.{line_span_at, lsp_pos_to_byte_offset, scalar_col_to_utf16_col, utf16_col_to_scalar_col};
 import zedc.lsp_workspace.{should_skip_workspace_dir};
 
 /// Maximum `.zed` files indexed during a workspace symbol scan (`MAX_WORKSPACE_SCAN_FILES`).
-MAX_WORKSPACE_SCAN_FILES = 256;
+MAX_WORKSPACE_SCAN_FILES = 128;
+
+/// Maximum cached workspace symbol entries retained by `ensure_workspace_symbols`.
+MAX_WORKSPACE_SYMS = 2048;
 
 /// Maximum directory depth traversed during a workspace symbol scan (`MAX_WORKSPACE_SCAN_DEPTH`).
 MAX_WORKSPACE_SCAN_DEPTH = 10;
@@ -141,6 +158,28 @@ collect_zed_paths_filtered(
             out' = insert_sorted_unique(out, path);
         };
     }.out
+}
+
+/// Extracts lightweight parse-only symbol rows `(name, name_lower, kind, line0, col0)` from [text] via
+/// `dev_snapshot_parse_only` without sending `textDocument/didOpen` to `LspServer`.
+collect_parse_only_sym_rows(uri: Utf8String, text: Utf8String, limit: int) -> [(
+    Utf8String,
+    Utf8String,
+    Utf8String,
+    int,
+    int,
+)] {
+    if limit <= 0 { [] } else {
+        match dev_snapshot_parse_only(uri, text, diag_bag_new(), "") {
+            #err(_) -> [],
+            #ok(raw_snap) -> loop i {
+                initial .acc: [(Utf8String, Utf8String, Utf8String, int, int)] = [];
+                while i < raw_snap.outline.len && acc.len < limit;
+                d = raw_snap.outline[i].decl;
+                acc' = acc.push((d.name, str_to_ascii_lower(d.name), d.kind, max(d.line_start - 1, 0), 0));
+            }.acc,
+        }
+    }
 }
 
 /// Renders quick-fix code actions overlapping byte range `[start_b, end_b]` from [diags].
@@ -317,3 +356,94 @@ resolve_mcp_lsp_document_links_json(
     }.w;
     jw_finish(jw_end_obj(jw_end_arr(w1)))
 }
+
+/// Builds unit-level definitions and `#name` expression resolutions from parsed [arena] and [top_decls].
+local build_unit_defs_and_refs(arena: AstArena, top_decls: [int]) -> (
+    [DefInfo],
+    int ->? int,
+    int ->? Resolution,
+) {
+    u0 = UnitId(raw: 0);
+    s0 = ScopeId(raw: 0);
+    st = loop i {
+        initial .defs: [DefInfo] = [];
+        initial .decl_defs: int ->? int = Map();
+        initial .by_sym: int ->? int = Map();
+        while i < top_decls.len;
+        did = top_decls[i];
+        d_opt = arena_decl(arena, did);
+        sp = arena_decl_span(arena, did) else #none -> @sentinel span_synthetic();
+        (defs', decl_defs', by_sym') = match d_opt {
+            #function(f) -> {
+                idx = defs.len;
+                info = DefInfo(
+                    name: f.name,
+                    kind: #dkFunc,
+                    visibility: if f.is_local then #visLocal else #visPublic,
+                    unit: u0,
+                    scope: s0,
+                    span: sp,
+                    is_top: true,
+                );
+                (defs.push(info), decl_defs.set(did, idx), by_sym.set(f.name.raw, idx))
+            },
+            _ -> (defs, decl_defs, by_sym),
+        };
+    };
+    ec = arena_expr_count(arena);
+    expr_res = loop eid {
+        initial .er: int ->? Resolution = Map();
+        while eid < ec;
+        er' = match arena_expr(arena, eid) {
+            #name(sym) -> match st.by_sym.get(sym.raw) {
+                #notFound -> er,
+                idx -> er.set(eid, #resSingle(DefId(raw: idx))),
+            },
+            _ -> er,
+        };
+    }.er;
+    (st.defs, st.decl_defs, expr_res)
+}
+
+/// Parses and resolves [text] for [uri] into a `QueryEnv` for `#refs` lookup.
+build_resolved_query_env(uri: Utf8String, text: Utf8String) -> QueryEnv {
+    fid = file_id_new(0);
+    raw_bytes = text.bytes();
+    sf = SourceFile(id: fid, name: uri, text:, raw_bytes:, lines: line_index_from_bytes(raw_bytes));
+    (interner, parsed) = parse_module_with_mode(fid, text, interner_new(), #dotAssign);
+    (defs, decl_defs, expr_res) = build_unit_defs_and_refs(parsed.arena, parsed.top_decls);
+    decls = extract_decl_entries(parsed.arena, parsed.top_decls, interner, sf, text.byte_len);
+    QueryEnv(
+        arena: parsed.arena,
+        decls:,
+        defs:,
+        overloads: [],
+        decl_defs:,
+        expr_res:,
+        type_res: Map(),
+        pat_res: Map(),
+        selected_calls: Map(),
+        expr_is_concrete: Map(),
+        interner:,
+        sf:,
+        raw_lines: str_split_lines(text),
+        user_len: text.byte_len,
+    )
+}
+
+/// Builds an `EditPlanCtx` from a resolved `QueryEnv` for `#rename` preview.
+edit_ctx_from_query_env(text: Utf8String, q: QueryEnv) -> EditPlanCtx = EditPlanCtx(
+    source: text,
+    arena: q.arena,
+    decls: q.decls,
+    defs: q.defs,
+    overloads: [],
+    decl_defs: q.decl_defs,
+    expr_res: q.expr_res,
+    type_res: Map(),
+    pat_res: Map(),
+    selected_calls: Map(),
+    ws_selected: Map(),
+    callee_call_spans: Map(),
+    interner: q.interner,
+);
