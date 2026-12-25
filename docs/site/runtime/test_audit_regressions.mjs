@@ -30,6 +30,8 @@ import {
 } from './directives.js';
 import {
   extractSparklineNumbers,
+  isFailureUnionAtom,
+  isOptionalAtom,
   renderOutputPanel,
   renderSingleOutputWidget,
   renderSparklineWidget,
@@ -693,6 +695,9 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
   assert.equal(snapNumericLiteral(2.5e-6, { min: 0, max: 1e-5, step: 2.5e-6 }), '0.0000025');
   assert.equal(snapNumericLiteral(1.25, { min: 0.25, max: 5.25, step: 1 }), '1.25');
   assert.equal(snapNumericLiteral(0.3, { min: 0, max: 0.3, step: 0.1 }), '0.3');
+  assert.equal(snapNumericLiteral('1_000', { min: 0, max: 2000, step: 100 }), '1000');
+  assert.equal(snapNumericLiteral(1e-6, { min: 0, max: 1e-6, step: 3e-7 }), '0.0000009');
+  assert.equal(snapNumericLiteral(-0, { min: -1, max: 1, step: 1 }), '0');
 }
 
 // 13. W5: renderDbspWaveSvg must report live row count accounting for -1 retractions.
@@ -785,6 +790,88 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
   assert.ok(
     panelHost.innerHTML.includes('tone-info') && !panelHost.innerHTML.includes('tone-warn'),
     `W6: pure atom enum must render tone-info, got: ${panelHost.innerHTML}`,
+  );
+
+  // W3/W6 residual: isFailureUnionAtom must distinguish optional `#none` (and similar
+  // neutral option sentinels) from genuine failure atoms (`#outOfBounds`, `#divByZero`,
+  // `#notFound`, `#err`, `#invalid`, etc.).
+  assert.equal(isOptionalAtom('#none'), true);
+  assert.equal(isOptionalAtom('#nil'), true);
+  assert.equal(isOptionalAtom('#nothing'), true);
+  assert.equal(isOptionalAtom('#outOfBounds'), false);
+
+  assert.equal(
+    isFailureUnionAtom('#none', 'int | #none'),
+    false,
+    'W3-residual: #none in int | #none must NOT be treated as a failure atom',
+  );
+  assert.equal(
+    isFailureUnionAtom('#none', 'Utf8String | #none'),
+    false,
+    'W3-residual: #none in Utf8String | #none must NOT be treated as a failure atom',
+  );
+  assert.equal(
+    isFailureUnionAtom('#none', 'int | #none | #outOfBounds'),
+    false,
+    'W3-residual: #none in mixed optional+failure union must NOT be treated as a failure atom',
+  );
+  assert.equal(isFailureUnionAtom('#nil', 'int | #nil'), false);
+  assert.equal(isFailureUnionAtom('#null', 'int | #null'), false);
+  assert.equal(isFailureUnionAtom('#absent', 'int | #absent'), false);
+  assert.equal(isFailureUnionAtom('#pending', 'int | #pending'), false);
+  assert.equal(isFailureUnionAtom('#ok', 'int | #ok'), false);
+  assert.equal(isFailureUnionAtom('#north', 'int | #err'), false, 'atom not present in union must not match');
+
+  assert.equal(isFailureUnionAtom('#outOfBounds', 'int | #outOfBounds'), true);
+  assert.equal(isFailureUnionAtom('#outOfBounds', 'int | #none | #outOfBounds'), true);
+  assert.equal(isFailureUnionAtom('#divByZero', 'int | #divByZero'), true);
+  assert.equal(isFailureUnionAtom('#notFound', 'Utf8String | #notFound'), true);
+  assert.equal(isFailureUnionAtom('#err', 'int | #err'), true);
+  assert.equal(isFailureUnionAtom('#err("boom")', 'int | #err(Utf8String)'), true);
+  assert.equal(isFailureUnionAtom('#invalid', 'int | #invalid'), true);
+  assert.equal(isFailureUnionAtom('#teapot', 'int | #teapot'), true);
+
+  renderOutputPanel(
+    panelHost,
+    {
+      ok: true,
+      fields: { status: { surface: '#none', kind: 'atom' } },
+      symbols: [{ name: 'status', kind: 'binding', type: 'int | #none', value: '#none' }],
+      stdout: '',
+    },
+    [badgeSpec],
+  );
+  assert.ok(
+    panelHost.innerHTML.includes('tone-info') && !panelHost.innerHTML.includes('tone-warn'),
+    `W3-residual: #none in int | #none must render tone-info (never tone-warn), got: ${panelHost.innerHTML}`,
+  );
+  renderOutputPanel(
+    panelHost,
+    {
+      ok: true,
+      fields: { status: { surface: '#none', kind: 'atom' } },
+      symbols: [{ name: 'status', kind: 'binding', type: 'int | #none | #outOfBounds', value: '#none' }],
+      stdout: '',
+    },
+    [badgeSpec],
+  );
+  assert.ok(
+    panelHost.innerHTML.includes('tone-info') && !panelHost.innerHTML.includes('tone-warn'),
+    `W3-residual: #none in int | #none | #outOfBounds must render tone-info, got: ${panelHost.innerHTML}`,
+  );
+  renderOutputPanel(
+    panelHost,
+    {
+      ok: true,
+      fields: { status: { surface: '#outOfBounds', kind: 'atom' } },
+      symbols: [{ name: 'status', kind: 'binding', type: 'int | #none | #outOfBounds', value: '#outOfBounds' }],
+      stdout: '',
+    },
+    [badgeSpec],
+  );
+  assert.ok(
+    panelHost.innerHTML.includes('tone-warn'),
+    `W3-residual: #outOfBounds in int | #none | #outOfBounds must render tone-warn, got: ${panelHost.innerHTML}`,
   );
 }
 
@@ -958,6 +1045,15 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
     assert.ok(
       byId.get('topic-view').innerHTML.includes('Lesson Unavailable'),
       'W7: missing individual lesson must render a graceful Lesson Unavailable card',
+    );
+
+    // W7: navigating via Prev button from a missing lesson to an existing lesson succeeds cleanly.
+    byId.get('prev-topic').dispatch('click', {});
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(
+      !byId.get('topic-view').innerHTML.includes('Lesson Unavailable') &&
+        byId.get('topic-view').innerHTML.includes('Interactive Playground'),
+      'W7: navigating from a 404 lesson to a healthy lesson must render its playground cleanly',
     );
 
     // W9: sidebar TOC must not emit invalid role="treeitem" / role="group" without an ARIA tree.

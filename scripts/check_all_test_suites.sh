@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
-# Fail-closed full test-suite discovery, corpus check, native compile+link+run harness,
-# exit-code audit, and stage1_driver reachability gate (closes CLAUDE_AUDIT.md B2, B6, B11, B12, B13).
+# Fail-closed full test-suite discovery, manifest accounting, corpus smoke check,
+# native compile+link+run harness, exit-code audit, and stage1_driver reachability gate
+# (closes CLAUDE_AUDIT.md B2, B6, B11, B12, B13, Z3 and CODEX_AUDIT.md Q1, Q2).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 
 COMPILER=""
+RT_SHIM_OBJ=""
+MAIN_SHIM_OBJ=""
 TIMEOUT_SECS="60"
+LIMIT_COUNT="0"
 MODE_LIST_COUNTS=0
+MODE_MANIFEST=0
 MODE_CHECK_ONLY=0
 MODE_RUN_TESTS=0
 MODE_STRICT_RUN=0
@@ -18,6 +23,8 @@ MODE_CHECK_EXIT_CODES=0
 MODE_SELF_TEST=0
 SUITE_FILTER="all"
 EXPECTED_FAIL_MANIFEST=""
+SKIP_MANIFEST=""
+MANIFEST_JSON_OUT=""
 REACHABILITY_ALLOWLIST=""
 REACHABILITY_ROOT=""
 EXIT_CODES_DIR=""
@@ -42,34 +49,50 @@ usage() {
   cat <<'EOF'
 Usage: scripts/check_all_test_suites.sh [OPTIONS]
 
-Fail-closed full test-suite discovery, check, and native compile+link+run runner
-(CLAUDE_AUDIT.md B2, B6, B11, B12, B13).
+Fail-closed full test-suite discovery, Q1 manifest accounting, check, and native
+compile+link+run runner (CLAUDE_AUDIT.md B2, B6, B11, B12, B13, Z3; CODEX_AUDIT.md Q1, Q2).
+
 Discovers EVERY test file via pattern matching under:
-  - zed/tests/ (all subdirectories, including port_rust_suites/ and reject/)
-  - zed/selfhost/**/tests/
-  - zed/backend/**/tests/
-  - zed/lib/**/tests/ (+ top-level/package *_test.zed / tests.zed under zed/lib/)
+  - zed/tests/ (all subdirectories, including *_test*.zed, port_rust_suites/, reject/)
+  - zed/selfhost/**/tests/ (+ package-level *_test.zed / *_tests.zed / tests.zed)
+  - zed/backend/**/tests/ (+ package-level *_test.zed / *_tests.zed / tests.zed)
+  - zed/lib/**/tests/ (+ package-level *_test.zed / *_tests.zed / tests.zed)
   - zed/corpus/examples/ (or zed/corpus/ when examples live directly under zed/corpus/)
 
 Fails closed if ANY expected suite root or discovered test directory is missing
-or contains 0 .zed files.
+or contains 0 .zed files, if any /reject/ fixture lacks an expected diagnostic
+marker, if any skip-manifest entry omits an explicit owner or reason, or if a
+test run executes 0 tests.
 
 Options:
   --list-counts                    Print exact .zed file counts per suite directory
+  --manifest                       Print per-package discovered-vs-executed manifest with
+                                   explicit owner/reason for every skipped or non-runnable
+                                   fixture (works standalone or combined with --run-tests /
+                                   --check-only)
+  --manifest-json <path>           Write structured JSON manifest (implies --manifest)
   --check-only                     Run <compiler> check over discovered suites + corpus
   --run-tests                      Compile, link (rt_shim.o + main_shim.o), and RUN every
                                    discovered test with main() -> int, requiring exit 0
-                                   (files without main() are checked only)
+                                   (reject fixtures verify expected diagnostics; non-main
+                                   files are checked and explicitly reported)
   --strict                         With --run-tests, also run each test with
                                    ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1
-  --suite <list>                   Comma-separated filter for --check-only/--run-tests:
+  --suite <list>                   Comma-separated filter for --manifest/--check-only/--run-tests:
                                    all (default), tests, selfhost, backend, lib, corpus
-  --file <path>                    Explicit test file(s) for --check-only/--run-tests (repeatable)
+  --limit <N>                      Cap queued files to N for a bounded smoke subset (explicitly
+                                   labeled smoke-subset; remaining files accounted as deferred)
+  --file <path>                    Explicit test file(s) for --manifest/--check-only/--run-tests
+                                   (repeatable)
   --compiler <path>                Explicit compiler binary path (REQUIRED for --check-only /
                                    --run-tests; never defaults to world-writable /tmp paths)
+  --rt-shim <path>                 Optional prebuilt rt_shim.o object path for --run-tests
+  --main-shim <path>               Optional prebuilt main_shim.o object path for --run-tests
   --timeout <secs>                 Per-file timeout in seconds for check/emit-obj/run (default: 60)
-  --cc <path>                      C99 compiler for rt_shim.o/main_shim.o linking (default: gcc/clang/cc)
+  --cc <path>                      C99 compiler for linking and shim builds (default: gcc/clang/cc)
   --expected-fail-manifest <f>     Optional manifest of "<relpath> <pattern>" expected-fail entries
+  --skip-manifest <f>              Optional manifest of "<relpath>|<owner>|<reason>" skipped
+                                   fixtures (fails closed if owner/reason missing or path absent)
   --jobs <N>                       Parallel worker count (default: 8)
   --check-reachability             Audit non-test stage1_driver/*.zed reachability; fails closed
                                    on any unreachable file not listed in --reachability-allowlist
@@ -156,15 +179,23 @@ discover_suite_files() {
     case "$suite" in
       tests)
         [ -d "zed/tests" ] || die "expected suite root missing: zed/tests"
-        find zed/tests -type f -name '*.zed' | sort
+        find zed/tests -type f -name '*.zed' | LC_ALL=C sort
         ;;
       selfhost)
         [ -d "zed/selfhost" ] || die "expected suite root missing: zed/selfhost"
-        find zed/selfhost -type f -path '*/tests/*.zed' | sort
+        {
+          find zed/selfhost -type f -path '*/tests/*.zed'
+          find zed/selfhost -type f -not -path '*/tests/*' \
+            \( -name '*_test.zed' -o -name '*_tests.zed' -o -name 'tests.zed' \)
+        } | LC_ALL=C sort -u
         ;;
       backend)
         [ -d "zed/backend" ] || die "expected suite root missing: zed/backend"
-        find zed/backend -type f -path '*/tests/*.zed' | sort
+        {
+          find zed/backend -type f -path '*/tests/*.zed'
+          find zed/backend -type f -not -path '*/tests/*' \
+            \( -name '*_test.zed' -o -name '*_tests.zed' -o -name 'tests.zed' \)
+        } | LC_ALL=C sort -u
         ;;
       lib)
         [ -d "zed/lib" ] || die "expected suite root missing: zed/lib"
@@ -172,11 +203,11 @@ discover_suite_files() {
           find zed/lib -type f -path '*/tests/*.zed'
           find zed/lib -type f -not -path '*/tests/*' \
             \( -name '*_test.zed' -o -name '*_tests.zed' -o -name 'tests.zed' \)
-        } | sort -u
+        } | LC_ALL=C sort -u
         ;;
       corpus)
         [ -d "$corpus_root" ] || die "expected corpus root missing: $corpus_root"
-        find "$corpus_root" -type f -name '*.zed' | sort
+        find "$corpus_root" -type f -name '*.zed' | LC_ALL=C sort
         ;;
       *)
         die "unknown suite name: $suite (expected: all, tests, selfhost, backend, lib, corpus)"
@@ -192,7 +223,7 @@ collect_target_files() {
     local ef
     for ef in "${EXPLICIT_FILES[@]}"; do
       [ -f "$ef" ] || die "explicit --file not found: $ef"
-      printf '%s\n' "$ef" >> "$out_list"
+      printf 'explicit\t%s\n' "$ef" >> "$out_list"
     done
     printf '[discover] explicit files=%d\n' "${#EXPLICIT_FILES[@]}"
     return 0
@@ -213,7 +244,7 @@ collect_target_files() {
     count="$(wc -l < "$sub_list" | tr -d '[:space:]')"
     [ "$count" -gt 0 ] || die "fail-closed: suite '${s}' discovered 0 files"
     printf '[discover] suite=%s files=%d\n' "$s" "$count"
-    cat "$sub_list" >> "$out_list"
+    awk -v suite="$s" '{ printf "%s\t%s\n", suite, $0 }' "$sub_list" >> "$out_list"
   done
 }
 
@@ -231,7 +262,7 @@ run_list_counts() {
   local grand_total=0
   local suite_total=0
   local dir_count=0
-  local d n
+  local d n pkg_tests
 
   echo "=== [1/5] zed/tests/ (all subdirectories) ==="
   suite_total=0
@@ -248,12 +279,12 @@ run_list_counts() {
     printf '  %4d  %s\n' "$n" "$d"
     suite_total=$((suite_total + n))
     dir_count=$((dir_count + 1))
-  done < <(find zed/tests -type d | sort)
+  done < <(find zed/tests -type d | LC_ALL=C sort)
   [ "$suite_total" -gt 0 ] || die "discovered 0 test files under zed/tests/"
   printf '  SUBTOTAL zed/tests/: %d files across %d leaf directories\n' "$suite_total" "$dir_count"
   grand_total=$((grand_total + suite_total))
 
-  echo "=== [2/5] zed/selfhost/**/tests/ ==="
+  echo "=== [2/5] zed/selfhost/**/tests/ (+ package *_test.zed / *_tests.zed / tests.zed) ==="
   suite_total=0
   dir_count=0
   while IFS= read -r d; do
@@ -262,13 +293,18 @@ run_list_counts() {
     printf '  %4d  %s\n' "$n" "$d"
     suite_total=$((suite_total + n))
     dir_count=$((dir_count + 1))
-  done < <(find zed/selfhost -type d -name tests | sort)
+  done < <(find zed/selfhost -type d -name tests | LC_ALL=C sort)
   [ "$dir_count" -gt 0 ] || die "discovered 0 tests/ directories under zed/selfhost/"
-  [ "$suite_total" -gt 0 ] || die "discovered 0 test files under zed/selfhost/**/tests/"
-  printf '  SUBTOTAL zed/selfhost/**/tests/: %d files across %d directories\n' "$suite_total" "$dir_count"
+  pkg_tests="$(find zed/selfhost -type f -not -path '*/tests/*' \
+    \( -name '*_test.zed' -o -name '*_tests.zed' -o -name 'tests.zed' \) | wc -l | tr -d '[:space:]')"
+  printf '  %4d  %s\n' "$pkg_tests" "zed/selfhost (package-level *_test.zed / *_tests.zed / tests.zed)"
+  suite_total=$((suite_total + pkg_tests))
+  [ "$suite_total" -gt 0 ] || die "discovered 0 test files under zed/selfhost/"
+  printf '  SUBTOTAL zed/selfhost/: %d files (%d tests/ dirs + %d package tests)\n' \
+    "$suite_total" "$dir_count" "$pkg_tests"
   grand_total=$((grand_total + suite_total))
 
-  echo "=== [3/5] zed/backend/**/tests/ ==="
+  echo "=== [3/5] zed/backend/**/tests/ (+ package *_test.zed / *_tests.zed / tests.zed) ==="
   suite_total=0
   dir_count=0
   while IFS= read -r d; do
@@ -277,13 +313,18 @@ run_list_counts() {
     printf '  %4d  %s\n' "$n" "$d"
     suite_total=$((suite_total + n))
     dir_count=$((dir_count + 1))
-  done < <(find zed/backend -type d -name tests | sort)
+  done < <(find zed/backend -type d -name tests | LC_ALL=C sort)
   [ "$dir_count" -gt 0 ] || die "discovered 0 tests/ directories under zed/backend/"
-  [ "$suite_total" -gt 0 ] || die "discovered 0 test files under zed/backend/**/tests/"
-  printf '  SUBTOTAL zed/backend/**/tests/: %d files across %d directories\n' "$suite_total" "$dir_count"
+  pkg_tests="$(find zed/backend -type f -not -path '*/tests/*' \
+    \( -name '*_test.zed' -o -name '*_tests.zed' -o -name 'tests.zed' \) | wc -l | tr -d '[:space:]')"
+  printf '  %4d  %s\n' "$pkg_tests" "zed/backend (package-level *_test.zed / *_tests.zed / tests.zed)"
+  suite_total=$((suite_total + pkg_tests))
+  [ "$suite_total" -gt 0 ] || die "discovered 0 test files under zed/backend/"
+  printf '  SUBTOTAL zed/backend/: %d files (%d tests/ dirs + %d package tests)\n' \
+    "$suite_total" "$dir_count" "$pkg_tests"
   grand_total=$((grand_total + suite_total))
 
-  echo "=== [4/5] zed/lib/**/tests/ (+ package *_test.zed / tests.zed) ==="
+  echo "=== [4/5] zed/lib/**/tests/ (+ package *_test.zed / *_tests.zed / tests.zed) ==="
   suite_total=0
   dir_count=0
   while IFS= read -r d; do
@@ -292,16 +333,15 @@ run_list_counts() {
     printf '  %4d  %s\n' "$n" "$d"
     suite_total=$((suite_total + n))
     dir_count=$((dir_count + 1))
-  done < <(find zed/lib -type d -name tests | sort)
+  done < <(find zed/lib -type d -name tests | LC_ALL=C sort)
   [ "$dir_count" -gt 0 ] || die "discovered 0 tests/ directories under zed/lib/"
-  local lib_pkg_tests
-  lib_pkg_tests="$(find zed/lib -type f -not -path '*/tests/*' \
+  pkg_tests="$(find zed/lib -type f -not -path '*/tests/*' \
     \( -name '*_test.zed' -o -name '*_tests.zed' -o -name 'tests.zed' \) | wc -l | tr -d '[:space:]')"
-  printf '  %4d  %s\n' "$lib_pkg_tests" "zed/lib (package-level *_test.zed / tests.zed)"
-  suite_total=$((suite_total + lib_pkg_tests))
+  printf '  %4d  %s\n' "$pkg_tests" "zed/lib (package-level *_test.zed / *_tests.zed / tests.zed)"
+  suite_total=$((suite_total + pkg_tests))
   [ "$suite_total" -gt 0 ] || die "discovered 0 test files under zed/lib/"
   printf '  SUBTOTAL zed/lib/: %d files (%d tests/ dirs + %d package tests)\n' \
-    "$suite_total" "$dir_count" "$lib_pkg_tests"
+    "$suite_total" "$dir_count" "$pkg_tests"
   grand_total=$((grand_total + suite_total))
 
   echo "=== [5/5] ${corpus_root}/ ==="
@@ -313,7 +353,7 @@ run_list_counts() {
     printf '  %4d  %s\n' "$n" "$d"
     suite_total=$((suite_total + n))
     dir_count=$((dir_count + 1))
-  done < <(find "$corpus_root" -type d | sort)
+  done < <(find "$corpus_root" -type d | LC_ALL=C sort)
   [ "$suite_total" -gt 0 ] || die "discovered 0 .zed files under ${corpus_root}/"
   printf '  SUBTOTAL %s/: %d files across %d directories\n' "$corpus_root" "$suite_total" "$dir_count"
   grand_total=$((grand_total + suite_total))
@@ -322,168 +362,61 @@ run_list_counts() {
   printf 'TOTAL_DISCOVERED_TEST_AND_CORPUS_FILES=%d\n' "$grand_total"
 }
 
-run_check_only() {
-  require_explicit_compiler "--check-only"
-  command -v timeout >/dev/null 2>&1 || die "GNU timeout utility is required"
-  cd "$REPO_ROOT"
+# Unified Python driver for --manifest, --check-only, and --run-tests.
+# Guarantees identical discovery classification, fail-closed non-zero counts (Q2),
+# BOM-safe reject-marker parsing, strict skip-manifest owner/reason validation (Q1),
+# smoke-subset --limit accounting, and per-package discovered-vs-executed reporting.
+run_suite_driver() {
+  local action="$1"
+  local rt_obj="${2:-}"
+  local main_obj="${3:-}"
+  local tty_obj="${4:-}"
+  local cc_bin="${5:-}"
+  local emit_manifest_flag="$6"
 
-  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/check_all_test_suites.XXXXXX")"
-  local file_list="$TMP_DIR/files.txt"
+  cd "$REPO_ROOT"
+  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/check_all_test_suites_${action}.XXXXXX")"
+  local file_list="$TMP_DIR/files.tsv"
   collect_target_files "$file_list"
 
-  python3 - "$COMPILER" "$file_list" "$EXPECTED_FAIL_MANIFEST" "$JOBS" "$TIMEOUT_SECS" <<'PY'
-import concurrent.futures
-import os
-import re
-import subprocess
-import sys
-
-compiler, file_list_path, manifest_path, jobs_str, timeout_str = sys.argv[1:6]
-jobs = max(1, int(jobs_str))
-timeout_secs = max(1, int(timeout_str))
-
-manifest = {}
-if manifest_path:
-    if not os.path.isfile(manifest_path):
-        print(f"ERROR: expected-fail manifest not found: {manifest_path}", file=sys.stderr)
-        sys.exit(1)
-    with open(manifest_path, encoding="utf-8") as mf:
-        for raw in mf:
-            line = raw.strip()
-            if not line or line.startswith("#"):
-                continue
-            parts = line.split(None, 1)
-            manifest[parts[0]] = parts[1].strip() if len(parts) > 1 else ""
-
-with open(file_list_path, encoding="utf-8") as fl:
-    files = [ln.strip() for ln in fl if ln.strip()]
-
-if not files:
-    print("ERROR: fail-closed: 0 files queued for --check-only", file=sys.stderr)
-    sys.exit(1)
-
-marker_re = re.compile(r'^\s*//[! ]?\s*expect-(?:check-error|reject)\s*:\s*(.*)$')
-
-def expected_error_for(path):
-    if path in manifest:
-        return (True, manifest[path])
-    try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            for _ in range(10):
-                line = fh.readline()
-                if not line:
-                    break
-                m = marker_re.match(line)
-                if m:
-                    return (True, m.group(1).strip())
-    except OSError:
-        pass
-    if "/reject/" in path:
-        return (True, "__MISSING_MARKER__")
-    return (False, "")
-
-def check_one(path):
-    is_xfail, pattern = expected_error_for(path)
-    if is_xfail and pattern == "__MISSING_MARKER__":
-        return (path, "MISSING_REJECT_MARKER", "file under reject/ lacks expect-reject/expect-check-error marker")
-    cmd = ["timeout", "--kill-after=5", str(timeout_secs), compiler, "check", path]
-    proc = subprocess.run(cmd, capture_output=True, text=True)
-    out = (proc.stdout + "\n" + proc.stderr).strip()
-    if proc.returncode in (124, 137):
-        return (path, "TIMEOUT", f"check exceeded {timeout_secs}s timeout")
-    if is_xfail:
-        if proc.returncode == 0:
-            return (path, "UNEXPECTED_PASS", f"expected failure ({pattern!r}), but check exited 0")
-        if pattern and pattern not in out:
-            return (path, "WRONG_ERROR", f"expected error containing {pattern!r}, got: {out[:200]}")
-        return (path, "EXPECTED_FAIL", pattern)
-    if proc.returncode != 0:
-        return (path, "UNEXPECTED_FAIL", out[:240])
-    return (path, "PASS", "")
-
-counts = {
-    "PASS": 0,
-    "EXPECTED_FAIL": 0,
-    "UNEXPECTED_FAIL": 0,
-    "UNEXPECTED_PASS": 0,
-    "WRONG_ERROR": 0,
-    "MISSING_REJECT_MARKER": 0,
-    "TIMEOUT": 0,
-}
-failures = []
-with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
-    for path, status, detail in ex.map(check_one, files):
-        counts[status] += 1
-        if status not in ("PASS", "EXPECTED_FAIL"):
-            failures.append((path, status, detail))
-
-for path, status, detail in failures[:50]:
-    print(f"FAIL [{status}] {path}: {detail}", file=sys.stderr)
-if len(failures) > 50:
-    print(f"... and {len(failures) - 50} more failures", file=sys.stderr)
-
-print(
-    f"CHECK_ONLY_SUMMARY: total={len(files)} pass={counts['PASS']} "
-    f"expected_fail={counts['EXPECTED_FAIL']} unexpected_fail={counts['UNEXPECTED_FAIL']} "
-    f"unexpected_pass={counts['UNEXPECTED_PASS']} wrong_error={counts['WRONG_ERROR']} "
-    f"missing_marker={counts['MISSING_REJECT_MARKER']} timed_out={counts['TIMEOUT']}"
-)
-if failures:
-    sys.exit(1)
-PY
-}
-
-build_runtime_shims() {
-  local cc_bin="$1"
-  local out_dir="$2"
-  local rt_shim_c="$REPO_ROOT/zed/selfhost/stage1_driver/rt_shim.c"
-  local tty_bridge_c="$REPO_ROOT/zed/selfhost/zedc_full/mcp_tty_bridge.c"
-  [ -f "$rt_shim_c" ] || die "missing runtime shim C source: $rt_shim_c"
-
-  local main_shim_c="$out_dir/main_shim.c"
-  cat > "$main_shim_c" <<'EOF'
-#include <stdint.h>
-extern void s1_init_argv(int argc, char **argv);
-extern int64_t zed_main(int64_t m);
-int main(int argc, char **argv) {
-    s1_init_argv(argc, argv);
-    return (int)zed_main(0);
-}
-EOF
-
-  "$cc_bin" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c "$rt_shim_c" -o "$out_dir/rt_shim.o"
-  "$cc_bin" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c "$main_shim_c" -o "$out_dir/main_shim.o"
-  if [ -f "$tty_bridge_c" ]; then
-    "$cc_bin" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c "$tty_bridge_c" -o "$out_dir/mcp_tty_bridge.o"
-  fi
-}
-
-run_native_tests() {
-  require_explicit_compiler "--run-tests"
-  command -v timeout >/dev/null 2>&1 || die "GNU timeout utility is required"
-  local cc_bin
-  cc_bin="$(resolve_cc)"
-  cd "$REPO_ROOT"
-
-  TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/check_all_test_suites_run.XXXXXX")"
-  local file_list="$TMP_DIR/files.txt"
-  collect_target_files "$file_list"
-  build_runtime_shims "$cc_bin" "$TMP_DIR"
-
-  local tty_obj=""
-  if [ -f "$TMP_DIR/mcp_tty_bridge.o" ]; then
-    tty_obj="$TMP_DIR/mcp_tty_bridge.o"
+  if [ "$action" = "run_tests" ]; then
+    build_runtime_shims "$cc_bin" "$TMP_DIR"
+    rt_obj="${RT_SHIM_OBJ:-$TMP_DIR/rt_shim.o}"
+    main_obj="${MAIN_SHIM_OBJ:-$TMP_DIR/main_shim.o}"
+    if [ -f "$TMP_DIR/mcp_tty_bridge.o" ]; then
+      tty_obj="$TMP_DIR/mcp_tty_bridge.o"
+    fi
   fi
 
-  python3 - "$COMPILER" "$cc_bin" "$TMP_DIR" "$TMP_DIR/rt_shim.o" "$TMP_DIR/main_shim.o" \
-    "$tty_obj" "$file_list" "$EXPECTED_FAIL_MANIFEST" "$JOBS" "$TIMEOUT_SECS" "$MODE_STRICT_RUN" <<'PY'
+  python3 - \
+    "$action" \
+    "$REPO_ROOT" \
+    "$COMPILER" \
+    "$cc_bin" \
+    "$TMP_DIR" \
+    "$rt_obj" \
+    "$main_obj" \
+    "$tty_obj" \
+    "$file_list" \
+    "$EXPECTED_FAIL_MANIFEST" \
+    "$SKIP_MANIFEST" \
+    "$JOBS" \
+    "$TIMEOUT_SECS" \
+    "$MODE_STRICT_RUN" \
+    "$LIMIT_COUNT" \
+    "$emit_manifest_flag" \
+    "$MANIFEST_JSON_OUT" <<'PY'
+import collections
 import concurrent.futures
+import json
 import os
 import re
 import subprocess
 import sys
 
 (
+    action,
+    repo_root,
     compiler,
     cc_bin,
     work_dir,
@@ -491,55 +424,383 @@ import sys
     main_shim_o,
     tty_bridge_o,
     file_list_path,
-    manifest_path,
+    xfail_manifest_path,
+    skip_manifest_path,
     jobs_str,
     timeout_str,
     strict_str,
-) = sys.argv[1:12]
+    limit_str,
+    emit_manifest_str,
+    manifest_json_out,
+) = sys.argv[1:18]
+
 jobs = max(1, int(jobs_str))
 timeout_secs = max(1, int(timeout_str))
 strict_run = strict_str == "1"
+limit_count = max(0, int(limit_str))
+emit_manifest = emit_manifest_str == "1" or bool(manifest_json_out)
 
-manifest = {}
-if manifest_path:
-    if not os.path.isfile(manifest_path):
-        print(f"ERROR: expected-fail manifest not found: {manifest_path}", file=sys.stderr)
+
+def norm_rel(p):
+    if os.path.isabs(p):
+        try:
+            rel = os.path.relpath(p, repo_root)
+            if not rel.startswith(".."):
+                return rel.replace(os.sep, "/")
+        except ValueError:
+            pass
+    return p.replace(os.sep, "/")
+
+
+def load_xfail_manifest(path):
+    out = {}
+    if not path:
+        return out
+    if not os.path.isfile(path):
+        print(f"ERROR: expected-fail manifest not found: {path}", file=sys.stderr)
         sys.exit(1)
-    with open(manifest_path, encoding="utf-8") as mf:
-        for raw in mf:
+    with open(path, encoding="utf-8") as mf:
+        for lineno, raw in enumerate(mf, 1):
             line = raw.strip()
             if not line or line.startswith("#"):
                 continue
             parts = line.split(None, 1)
-            manifest[parts[0]] = parts[1].strip() if len(parts) > 1 else ""
+            out[norm_rel(parts[0])] = parts[1].strip() if len(parts) > 1 else ""
+    return out
 
+
+def load_skip_manifest(path):
+    out = {}
+    if not path:
+        return out
+    if not os.path.isfile(path):
+        print(f"ERROR: skip manifest not found: {path}", file=sys.stderr)
+        sys.exit(1)
+    with open(path, encoding="utf-8") as sf:
+        for lineno, raw in enumerate(sf, 1):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if "|" in line:
+                parts = [p.strip() for p in line.split("|", 2)]
+            elif "\t" in line:
+                parts = [p.strip() for p in line.split("\t", 2)]
+            else:
+                print(
+                    f"ERROR: fail-closed skip manifest {path}:{lineno} must be '<path>|<owner>|<reason>'",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            if len(parts) != 3 or not parts[0] or not parts[1] or not parts[2]:
+                print(
+                    f"ERROR: fail-closed skip manifest {path}:{lineno} missing path, owner, or reason: {raw.strip()!r}",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            target_path, owner, reason = parts
+            check_path = target_path if os.path.isabs(target_path) else os.path.join(repo_root, target_path)
+            if not os.path.isfile(check_path):
+                print(
+                    f"ERROR: fail-closed skip manifest {path}:{lineno} references nonexistent file: {target_path}",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            key = norm_rel(target_path)
+            out[key] = (owner, reason)
+            out[target_path] = (owner, reason)
+    return out
+
+
+xfail_manifest = load_xfail_manifest(xfail_manifest_path)
+skip_manifest = load_skip_manifest(skip_manifest_path)
+
+entries = []
 with open(file_list_path, encoding="utf-8") as fl:
-    files = [ln.strip() for ln in fl if ln.strip()]
+    for raw in fl:
+        ln = raw.rstrip("\r\n")
+        if not ln:
+            continue
+        suite_name, path = ln.split("\t", 1)
+        entries.append((suite_name, path))
 
-if not files:
-    print("ERROR: fail-closed: 0 files queued for --run-tests", file=sys.stderr)
+if not entries:
+    print(f"ERROR: fail-closed: 0 files discovered for {action}", file=sys.stderr)
     sys.exit(1)
 
 marker_re = re.compile(r'^\s*//[! ]?\s*expect-(?:check-error|reject)\s*:\s*(.*)$')
-main_re = re.compile(r'(?m)^main\s*\([^)]*\)\s*->\s*int\b')
+main_int_re = re.compile(r'(?m)^main\s*\([^)]*\)\s*->\s*int\b')
+main_any_re = re.compile(r'(?m)^main\s*\([^)]*\)')
+test_fn_re = re.compile(r'(?m)^test_[A-Za-z0-9_]*\s*\(\s*\)')
+test_blk_re = re.compile(r'(?m)^test\s+(?:"[^"]*"\s*)?\{')
+bench_fn_re = re.compile(r'(?m)^bench_[A-Za-z0-9_]*\s*\(')
 
-def expected_error_for(path):
-    if path in manifest:
-        return (True, manifest[path])
+
+def package_for(suite_name, path):
+    rel = norm_rel(path)
+    parts = rel.split("/")
+    if len(parts) >= 3 and parts[0] == "zed":
+        root = parts[1]
+        if root == "corpus":
+            return "corpus"
+        if root in ("lib", "backend", "selfhost"):
+            if parts[2] == "tests" or parts[2].endswith(".zed"):
+                return root
+            return f"{root}/{parts[2]}"
+        if root == "tests":
+            if parts[2].endswith(".zed"):
+                return "tests"
+            return f"tests/{parts[2]}"
+    if suite_name == "explicit":
+        return "explicit"
+    return suite_name
+
+
+def read_head_marker(path):
     try:
         with open(path, encoding="utf-8", errors="replace") as fh:
-            for _ in range(10):
+            for idx in range(15):
                 line = fh.readline()
                 if not line:
                     break
+                if idx == 0 and line.startswith("\ufeff"):
+                    line = line[1:]
                 m = marker_re.match(line)
                 if m:
-                    return (True, m.group(1).strip())
+                    return m.group(1).strip()
     except OSError:
         pass
-    if "/reject/" in path:
-        return (True, "__MISSING_MARKER__")
-    return (False, "")
+    return None
+
+
+def dir_has_sibling_reject_marker(path):
+    parent = os.path.dirname(path)
+    if not os.path.isfile(os.path.join(parent, "zed.manifest")):
+        return False
+    base = os.path.basename(path)
+    try:
+        for name in sorted(os.listdir(parent)):
+            if name == base or not name.endswith(".zed"):
+                continue
+            if read_head_marker(os.path.join(parent, name)) is not None:
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def classify_file(suite_name, path):
+    rel = norm_rel(path)
+    pkg = package_for(suite_name, path)
+    if rel in skip_manifest or path in skip_manifest:
+        owner, reason = skip_manifest.get(rel) or skip_manifest[path]
+        return {
+            "suite": suite_name,
+            "package": pkg,
+            "path": path,
+            "rel": rel,
+            "kind": "explicit_skip",
+            "expected_pattern": "",
+            "test_decls": 0,
+            "owner": owner,
+            "reason": reason,
+        }
+
+    try:
+        src = open(path, encoding="utf-8", errors="replace").read()
+    except OSError as exc:
+        return {
+            "suite": suite_name,
+            "package": pkg,
+            "path": path,
+            "rel": rel,
+            "kind": "io_error",
+            "expected_pattern": str(exc),
+            "test_decls": 0,
+            "owner": "io",
+            "reason": str(exc),
+        }
+
+    has_main_int = bool(main_int_re.search(src))
+    has_main_any = bool(main_any_re.search(src))
+    test_decl_count = len(test_fn_re.findall(src)) + len(test_blk_re.findall(src))
+    if has_main_int:
+        test_decl_count += 1
+
+    # 1. Explicit expected-fail manifest or marker
+    if rel in xfail_manifest:
+        pat = xfail_manifest[rel]
+        return {
+            "suite": suite_name,
+            "package": pkg,
+            "path": path,
+            "rel": rel,
+            "kind": "compile_fail",
+            "expected_pattern": pat,
+            "test_decls": max(1, test_decl_count),
+            "owner": "diagnostics-suite",
+            "reason": f"expected-diagnostic compile-fail fixture ({pat or 'any-error'})",
+        }
+
+    marker = read_head_marker(path)
+    if marker is not None:
+        return {
+            "suite": suite_name,
+            "package": pkg,
+            "path": path,
+            "rel": rel,
+            "kind": "compile_fail",
+            "expected_pattern": marker,
+            "test_decls": max(1, test_decl_count),
+            "owner": "diagnostics-suite",
+            "reason": f"expected-diagnostic compile-fail fixture ({marker or 'any-error'})",
+        }
+
+    if "/reject/" in f"/{rel}":
+        if dir_has_sibling_reject_marker(path):
+            parent_rel = os.path.dirname(rel)
+            return {
+                "suite": suite_name,
+                "package": pkg,
+                "path": path,
+                "rel": rel,
+                "kind": "reject_helper_module",
+                "expected_pattern": "",
+                "test_decls": 0,
+                "owner": "diagnostics-suite",
+                "reason": f"helper unit imported by sibling reject fixture in {parent_rel}",
+            }
+        return {
+            "suite": suite_name,
+            "package": pkg,
+            "path": path,
+            "rel": rel,
+            "kind": "missing_reject_marker",
+            "expected_pattern": "__MISSING_MARKER__",
+            "test_decls": 0,
+            "owner": "diagnostics-suite",
+            "reason": "file under reject/ lacks expect-reject/expect-check-error marker",
+        }
+
+    # 2. Corpus fixtures (multi-file helper modules vs stdin/stdout corpus entrypoints)
+    if suite_name == "corpus" or rel.startswith("zed/corpus/"):
+        parent = os.path.dirname(path)
+        if (
+            os.path.basename(path) != "main.zed"
+            and os.path.isfile(os.path.join(parent, "zed.manifest"))
+            and os.path.isfile(os.path.join(parent, "main.zed"))
+        ):
+            parent_rel = os.path.dirname(rel)
+            return {
+                "suite": suite_name,
+                "package": pkg,
+                "path": path,
+                "rel": rel,
+                "kind": "corpus_helper_module",
+                "expected_pattern": "",
+                "test_decls": 0,
+                "owner": "corpus-suite",
+                "reason": f"helper module imported by sibling {parent_rel}/main.zed",
+            }
+        if not has_main_int:
+            return {
+                "suite": suite_name,
+                "package": pkg,
+                "path": path,
+                "rel": rel,
+                "kind": "corpus_stdin_program",
+                "expected_pattern": "",
+                "test_decls": 1 if has_main_any else 0,
+                "owner": "corpus-suite",
+                "reason": "stdin/stdout MainArgs corpus smoke fixture verified via compiler check",
+            }
+
+    # 3. Runnable standalone native tests with `main(...) -> int`
+    if has_main_int:
+        return {
+            "suite": suite_name,
+            "package": pkg,
+            "path": path,
+            "rel": rel,
+            "kind": "runnable_main",
+            "expected_pattern": "",
+            "test_decls": test_decl_count,
+            "owner": "",
+            "reason": "",
+        }
+
+    # 4. Non-main fixtures: classify explicitly with owner & reason (Q1)
+    if rel.endswith("_bench.zed") or bench_fn_re.search(src):
+        return {
+            "suite": suite_name,
+            "package": pkg,
+            "path": path,
+            "rel": rel,
+            "kind": "pmu_bench_fixture",
+            "expected_pattern": "",
+            "test_decls": test_decl_count,
+            "owner": "pmu-bench-harness",
+            "reason": "PMU benchmark fixture without main() -> int; executed via zedc bench --require-pmu",
+        }
+    if test_decl_count > 0:
+        return {
+            "suite": suite_name,
+            "package": pkg,
+            "path": path,
+            "rel": rel,
+            "kind": "unit_test_decls",
+            "expected_pattern": "",
+            "test_decls": test_decl_count,
+            "owner": "zed-test-runner",
+            "reason": "declares test_*()/test {} without standalone main() -> int; verified via compiler check",
+        }
+    return {
+        "suite": suite_name,
+        "package": pkg,
+        "path": path,
+        "rel": rel,
+        "kind": "support_module_no_main",
+        "expected_pattern": "",
+        "test_decls": 0,
+        "owner": "suite-fixture-owner",
+        "reason": "support/library fixture without main() -> int; verified via compiler check",
+    }
+
+
+classified = [classify_file(s, p) for s, p in entries]
+
+missing_markers = [c for c in classified if c["kind"] == "missing_reject_marker"]
+io_errors = [c for c in classified if c["kind"] == "io_error"]
+if action == "manifest" and (missing_markers or io_errors):
+    for c in missing_markers + io_errors:
+        print(f"FAIL [{c['kind'].upper()}] {c['rel']}: {c['reason']}", file=sys.stderr)
+    sys.exit(1)
+
+# Determine execution selection (with optional --limit N smoke subset).
+is_smoke = limit_count > 0 and action in ("check_only", "run_tests")
+selected_indices = set()
+if action == "manifest":
+    selected_indices = set()
+else:
+    eligible_idx = [i for i, c in enumerate(classified) if c["kind"] != "explicit_skip"]
+    if limit_count > 0 and limit_count < len(eligible_idx):
+        if action == "run_tests":
+            # Prioritize runnable `main() -> int` tests first so bounded smoke runs
+            # execute real native binaries, then fill with remaining eligible files.
+            runnable_idx = [i for i in eligible_idx if classified[i]["kind"] == "runnable_main"]
+            other_idx = [i for i in eligible_idx if classified[i]["kind"] != "runnable_main"]
+            chosen = (runnable_idx + other_idx)[:limit_count]
+        else:
+            chosen = eligible_idx[:limit_count]
+        selected_indices = set(chosen)
+    else:
+        selected_indices = set(eligible_idx)
+
+    if not selected_indices:
+        print(f"ERROR: fail-closed: 0 non-skipped files queued for {action}", file=sys.stderr)
+        sys.exit(1)
+    if is_smoke:
+        print(f"[smoke-subset] mode={action} limit={len(selected_indices)} discovered={len(classified)}")
+
 
 def run_with_timeout(cmd, env=None):
     return subprocess.run(
@@ -549,74 +810,103 @@ def run_with_timeout(cmd, env=None):
         env=env,
     )
 
-def execute_one(item):
-    idx, path = item
-    is_xfail, pattern = expected_error_for(path)
-    if is_xfail and pattern == "__MISSING_MARKER__":
-        return (path, "MISSING_REJECT_MARKER", "file under reject/ lacks expect-reject/expect-check-error marker")
-    if is_xfail:
-        proc = run_with_timeout([compiler, "check", path])
-        out = (proc.stdout + "\n" + proc.stderr).strip()
-        if proc.returncode in (124, 137):
-            return (path, "TIMEOUT", f"check exceeded {timeout_secs}s timeout")
+
+def run_check_item(item):
+    idx, c = item
+    path = c["path"]
+    kind = c["kind"]
+    if kind == "missing_reject_marker":
+        return (idx, "MISSING_REJECT_MARKER", c["reason"])
+    if kind == "io_error":
+        return (idx, "IO_ERROR", c["reason"])
+    if kind == "reject_helper_module":
+        # Helper unit inside multi-file reject fixture: checked transitively by sibling reject entrypoint.
+        return (idx, "SKIPPED_HELPER", c["reason"])
+    proc = run_with_timeout([compiler, "check", path])
+    out = (proc.stdout + "\n" + proc.stderr).strip()
+    if proc.returncode in (124, 137):
+        return (idx, "TIMEOUT", f"check exceeded {timeout_secs}s timeout")
+    if kind == "compile_fail":
+        pat = c["expected_pattern"]
         if proc.returncode == 0:
-            return (path, "UNEXPECTED_PASS", f"expected failure ({pattern!r}), but check exited 0")
-        if pattern and pattern not in out:
-            return (path, "WRONG_ERROR", f"expected error containing {pattern!r}, got: {out[:200]}")
-        return (path, "EXPECTED_FAIL", pattern)
+            return (idx, "UNEXPECTED_PASS", f"expected failure ({pat!r}), but check exited 0")
+        if pat and pat not in out:
+            return (idx, "WRONG_ERROR", f"expected error containing {pat!r}, got: {out[:200]}")
+        return (idx, "EXPECTED_FAIL", pat)
+    if proc.returncode != 0:
+        return (idx, "UNEXPECTED_FAIL", out[:240])
+    return (idx, "PASS", "")
 
-    try:
-        src = open(path, encoding="utf-8", errors="replace").read()
-    except OSError as exc:
-        return (path, "IO_ERROR", str(exc))
 
-    if not main_re.search(src):
+def run_native_item(item):
+    idx, c = item
+    path = c["path"]
+    kind = c["kind"]
+    if kind == "missing_reject_marker":
+        return (idx, "MISSING_REJECT_MARKER", c["reason"])
+    if kind == "io_error":
+        return (idx, "IO_ERROR", c["reason"])
+    if kind == "reject_helper_module":
+        return (idx, "SKIPPED_HELPER", c["reason"])
+    if kind == "compile_fail":
         proc = run_with_timeout([compiler, "check", path])
         out = (proc.stdout + "\n" + proc.stderr).strip()
         if proc.returncode in (124, 137):
-            return (path, "TIMEOUT", f"check exceeded {timeout_secs}s timeout")
+            return (idx, "TIMEOUT", f"check exceeded {timeout_secs}s timeout")
+        pat = c["expected_pattern"]
+        if proc.returncode == 0:
+            return (idx, "UNEXPECTED_PASS", f"expected failure ({pat!r}), but check exited 0")
+        if pat and pat not in out:
+            return (idx, "WRONG_ERROR", f"expected error containing {pat!r}, got: {out[:200]}")
+        return (idx, "EXPECTED_FAIL", pat)
+
+    if kind != "runnable_main":
+        proc = run_with_timeout([compiler, "check", path])
+        out = (proc.stdout + "\n" + proc.stderr).strip()
+        if proc.returncode in (124, 137):
+            return (idx, "TIMEOUT", f"check exceeded {timeout_secs}s timeout")
         if proc.returncode != 0:
-            return (path, "CHECK_FAIL", out[:240])
-        return (path, "CHECKED_ONLY", "")
+            return (idx, "CHECK_FAIL", out[:240])
+        return (idx, "CHECKED_ONLY", "")
 
     obj_path = os.path.join(work_dir, f"t_{idx}.o")
     bin_path = os.path.join(work_dir, f"t_{idx}.bin")
     try:
         p_emit = run_with_timeout([compiler, "emit-obj", path, obj_path])
         if p_emit.returncode in (124, 137):
-            return (path, "TIMEOUT", f"emit-obj exceeded {timeout_secs}s timeout")
+            return (idx, "TIMEOUT", f"emit-obj exceeded {timeout_secs}s timeout")
         if p_emit.returncode != 0:
             out = (p_emit.stdout + "\n" + p_emit.stderr).strip()
-            return (path, "EMIT_FAIL", out[:240])
+            return (idx, "EMIT_FAIL", out[:240])
 
         link_cmd = [cc_bin, "-O2", "-no-pie", "-fno-strict-aliasing", main_shim_o, rt_shim_o]
         if tty_bridge_o:
             link_cmd.append(tty_bridge_o)
-        link_cmd.extend([obj_path, "-o", bin_path])
+        link_cmd.extend([obj_path, "-lm", "-o", bin_path])
         p_link = run_with_timeout(link_cmd)
         if p_link.returncode in (124, 137):
-            return (path, "TIMEOUT", f"link exceeded {timeout_secs}s timeout")
+            return (idx, "TIMEOUT", f"link exceeded {timeout_secs}s timeout")
         if p_link.returncode != 0:
             out = (p_link.stdout + "\n" + p_link.stderr).strip()
-            return (path, "LINK_FAIL", out[:240])
+            return (idx, "LINK_FAIL", out[:240])
 
         p_run = run_with_timeout([bin_path])
         if p_run.returncode in (124, 137):
-            return (path, "TIMEOUT", f"run exceeded {timeout_secs}s timeout")
+            return (idx, "TIMEOUT", f"run exceeded {timeout_secs}s timeout")
         if p_run.returncode != 0:
             out = (p_run.stdout + "\n" + p_run.stderr).strip()
-            return (path, "RUN_FAIL", f"exit={p_run.returncode} {out[:200]}".strip())
+            return (idx, "RUN_FAIL", f"exit={p_run.returncode} {out[:200]}".strip())
 
         if strict_run:
             s_env = dict(os.environ, ZED_S1_VERIFY_LIVE_ZERO="1", ZED_RT_STRICT="1")
             p_str = run_with_timeout([bin_path], env=s_env)
             if p_str.returncode in (124, 137):
-                return (path, "TIMEOUT", f"strict run exceeded {timeout_secs}s timeout")
+                return (idx, "TIMEOUT", f"strict run exceeded {timeout_secs}s timeout")
             if p_str.returncode != 0:
                 out = (p_str.stdout + "\n" + p_str.stderr).strip()
-                return (path, "STRICT_RUN_FAIL", f"exit={p_str.returncode} {out[:200]}".strip())
+                return (idx, "STRICT_RUN_FAIL", f"exit={p_str.returncode} {out[:200]}".strip())
 
-        return (path, "PASS", "")
+        return (idx, "PASS", "")
     finally:
         for p in (obj_path, bin_path):
             try:
@@ -625,43 +915,280 @@ def execute_one(item):
             except OSError:
                 pass
 
-counts = {
-    "PASS": 0,
-    "CHECKED_ONLY": 0,
-    "EXPECTED_FAIL": 0,
-    "TIMEOUT": 0,
-    "FAILED": 0,
-}
+
+outcomes = {}
 failures = []
-with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
-    for path, status, detail in ex.map(execute_one, enumerate(files)):
-        if status == "PASS":
-            counts["PASS"] += 1
-        elif status == "CHECKED_ONLY":
-            counts["CHECKED_ONLY"] += 1
-            print(f"checked only: {path}")
-        elif status == "EXPECTED_FAIL":
-            counts["EXPECTED_FAIL"] += 1
-        elif status == "TIMEOUT":
-            counts["TIMEOUT"] += 1
-            failures.append((path, status, detail))
+if action in ("check_only", "run_tests"):
+    work_items = [(i, classified[i]) for i in sorted(selected_indices)]
+    worker_fn = run_check_item if action == "check_only" else run_native_item
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
+        for idx, status, detail in ex.map(worker_fn, work_items):
+            outcomes[idx] = (status, detail)
+            if status == "CHECKED_ONLY":
+                print(f"checked only: {classified[idx]['path']}")
+            elif status not in ("PASS", "EXPECTED_FAIL", "SKIPPED_HELPER"):
+                failures.append((classified[idx]["path"], status, detail))
+
+# Aggregate per-package accounting and explicit skipped/deferred fixture records.
+pkg_stats = collections.OrderedDict()
+skipped_records = []
+category_buckets = collections.OrderedDict()
+
+for i, c in enumerate(classified):
+    key = (c["package"], c["suite"])
+    if key not in pkg_stats:
+        pkg_stats[key] = {
+            "package": c["package"],
+            "suite": c["suite"],
+            "discovered": 0,
+            "runnable_main": 0,
+            "compile_fail": 0,
+            "checked_only": 0,
+            "skipped": 0,
+            "deferred": 0,
+            "executed": 0,
+            "passed": 0,
+            "expected_fail": 0,
+            "failed": 0,
+            "test_decls": 0,
+        }
+    st = pkg_stats[key]
+    st["discovered"] += 1
+    st["test_decls"] += c["test_decls"]
+
+    kind = c["kind"]
+    if kind == "runnable_main":
+        st["runnable_main"] += 1
+    elif kind == "compile_fail":
+        st["compile_fail"] += 1
+    elif kind in ("explicit_skip", "reject_helper_module"):
+        st["skipped"] += 1
+        if kind == "explicit_skip":
+            skipped_records.append({
+                "path": c["rel"],
+                "category": "explicit_skip",
+                "owner": c["owner"],
+                "reason": c["reason"],
+            })
         else:
-            counts["FAILED"] += 1
-            failures.append((path, status, detail))
+            bkey = (kind, c["owner"], c["reason"])
+            category_buckets.setdefault(bkey, []).append(c["rel"])
+    else:
+        st["checked_only"] += 1
+        bkey = (kind, c["owner"], c["reason"])
+        category_buckets.setdefault(bkey, []).append(c["rel"])
+
+    if action in ("check_only", "run_tests"):
+        if kind == "explicit_skip":
+            pass
+        elif i not in selected_indices:
+            st["deferred"] += 1
+            bkey = (
+                "smoke_limit_deferred",
+                "full-suite-runner",
+                f"omitted by --limit {limit_count} smoke subset; run without --limit for full execution",
+            )
+            category_buckets.setdefault(bkey, []).append(c["rel"])
+        else:
+            status, _detail = outcomes[i]
+            if status == "PASS":
+                st["executed"] += 1
+                st["passed"] += 1
+            elif status == "EXPECTED_FAIL":
+                st["executed"] += 1
+                st["expected_fail"] += 1
+            elif status == "CHECKED_ONLY":
+                st["executed"] += 1
+            elif status == "SKIPPED_HELPER":
+                pass
+            else:
+                st["executed"] += 1
+                st["failed"] += 1
+
+totals = {
+    "packages": len(pkg_stats),
+    "discovered": sum(v["discovered"] for v in pkg_stats.values()),
+    "runnable_main": sum(v["runnable_main"] for v in pkg_stats.values()),
+    "compile_fail": sum(v["compile_fail"] for v in pkg_stats.values()),
+    "checked_only": sum(v["checked_only"] for v in pkg_stats.values()),
+    "skipped": sum(v["skipped"] for v in pkg_stats.values()),
+    "deferred": sum(v["deferred"] for v in pkg_stats.values()),
+    "executed": sum(v["executed"] for v in pkg_stats.values()),
+    "passed": sum(v["passed"] for v in pkg_stats.values()),
+    "expected_fail": sum(v["expected_fail"] for v in pkg_stats.values()),
+    "failed": sum(v["failed"] for v in pkg_stats.values()),
+    "test_decls": sum(v["test_decls"] for v in pkg_stats.values()),
+}
+
+mode_label = (
+    "manifest-only"
+    if action == "manifest"
+    else ("smoke-subset" if is_smoke else "full-run")
+)
+
+if emit_manifest:
+    print(f"=== TEST SUITE MANIFEST ({mode_label}; Q1 discovered-vs-executed per package) ===")
+    print(
+        f"  {'PACKAGE':<34s} {'SUITE':<10s} {'DISC':>5s} {'RUNN':>5s} "
+        f"{'XFAIL':>5s} {'CHKO':>5s} {'SKIP':>5s} {'DEFR':>5s} {'EXEC':>5s} {'DECLS':>6s}"
+    )
+    for st in pkg_stats.values():
+        print(
+            f"  {st['package']:<34s} {st['suite']:<10s} {st['discovered']:5d} "
+            f"{st['runnable_main']:5d} {st['compile_fail']:5d} {st['checked_only']:5d} "
+            f"{st['skipped']:5d} {st['deferred']:5d} {st['executed']:5d} {st['test_decls']:6d}"
+        )
+    print("=== SKIPPED_AND_NON_RUNNABLE_FIXTURES (explicit owner + reason) ===")
+    for rec in skipped_records:
+        print(
+            f"  [explicit_skip] {rec['path']} | owner={rec['owner']} | reason={rec['reason']}"
+        )
+    for (cat, owner, reason), paths in category_buckets.items():
+        sample = ", ".join(paths[:3]) + (f", ... (+{len(paths) - 3} more)" if len(paths) > 3 else "")
+        print(
+            f"  [{cat}] count={len(paths)} | owner={owner} | reason={reason} | files={sample}"
+        )
+    if not skipped_records and not category_buckets:
+        print("  (none: 100% of discovered files are runnable main() -> int tests)")
+    print(
+        f"MANIFEST_SUMMARY: mode={mode_label} packages={totals['packages']} "
+        f"discovered={totals['discovered']} runnable_main={totals['runnable_main']} "
+        f"compile_fail={totals['compile_fail']} checked_only={totals['checked_only']} "
+        f"skipped={totals['skipped']} deferred={totals['deferred']} "
+        f"executed={totals['executed']} test_decls={totals['test_decls']}"
+    )
+
+if manifest_json_out:
+    payload = {
+        "schema": "zed.test_suite_manifest.v1",
+        "mode": mode_label,
+        "action": action,
+        "totals": totals,
+        "packages": list(pkg_stats.values()),
+        "explicit_skips": skipped_records,
+        "non_runnable_categories": [
+            {
+                "category": cat,
+                "owner": owner,
+                "reason": reason,
+                "count": len(paths),
+                "sample_files": paths[:10],
+            }
+            for (cat, owner, reason), paths in category_buckets.items()
+        ],
+    }
+    out_dir = os.path.dirname(manifest_json_out)
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    with open(manifest_json_out, "w", encoding="utf-8") as jf:
+        json.dump(payload, jf, indent=2)
+        jf.write("\n")
+
+if action == "manifest":
+    if totals["discovered"] <= 0 or totals["packages"] <= 0:
+        print("ERROR: fail-closed: manifest discovered 0 files or 0 packages", file=sys.stderr)
+        sys.exit(1)
+    sys.exit(0)
 
 for path, status, detail in failures[:50]:
     print(f"FAIL [{status}] {path}: {detail}", file=sys.stderr)
 if len(failures) > 50:
     print(f"... and {len(failures) - 50} more failures", file=sys.stderr)
 
-print(
-    f"RUN_TESTS_SUMMARY: total={len(files)} passed={counts['PASS']} "
-    f"checked_only={counts['CHECKED_ONLY']} expected_fail={counts['EXPECTED_FAIL']} "
-    f"failed={counts['FAILED']} timed_out={counts['TIMEOUT']}"
-)
-if failures:
-    sys.exit(1)
+status_counts = collections.Counter(st for st, _ in outcomes.values())
+if action == "check_only":
+    print(
+        f"CHECK_ONLY_SUMMARY: mode={mode_label} total={len(selected_indices)} "
+        f"discovered={totals['discovered']} pass={status_counts['PASS']} "
+        f"expected_fail={status_counts['EXPECTED_FAIL']} "
+        f"skipped={totals['skipped']} deferred={totals['deferred']} "
+        f"unexpected_fail={status_counts['UNEXPECTED_FAIL']} "
+        f"unexpected_pass={status_counts['UNEXPECTED_PASS']} "
+        f"wrong_error={status_counts['WRONG_ERROR']} "
+        f"missing_marker={status_counts['MISSING_REJECT_MARKER']} "
+        f"timed_out={status_counts['TIMEOUT']}"
+    )
+    if totals["executed"] <= 0:
+        print("ERROR: fail-closed (Q2): --check-only verified 0 files", file=sys.stderr)
+        sys.exit(1)
+    if failures:
+        sys.exit(1)
+else:
+    failed_non_timeout = sum(
+        1 for st, _ in outcomes.values()
+        if st not in ("PASS", "CHECKED_ONLY", "EXPECTED_FAIL", "SKIPPED_HELPER", "TIMEOUT")
+    )
+    print(
+        f"RUN_TESTS_SUMMARY: mode={mode_label} total={len(selected_indices)} "
+        f"discovered={totals['discovered']} executed={totals['executed']} "
+        f"passed={status_counts['PASS']} checked_only={status_counts['CHECKED_ONLY']} "
+        f"expected_fail={status_counts['EXPECTED_FAIL']} skipped={totals['skipped']} "
+        f"deferred={totals['deferred']} failed={failed_non_timeout} "
+        f"timed_out={status_counts['TIMEOUT']}"
+    )
+    # Fail-closed Q2 non-zero executed count enforcement.
+    if totals["executed"] <= 0:
+        print("ERROR: fail-closed (Q2): --run-tests executed 0 tests", file=sys.stderr)
+        sys.exit(1)
+    queued_runnable = sum(1 for i in selected_indices if classified[i]["kind"] == "runnable_main")
+    if queued_runnable > 0 and status_counts["PASS"] <= 0 and not failures:
+        print("ERROR: fail-closed (Q2): runnable tests queued but 0 passed", file=sys.stderr)
+        sys.exit(1)
+    if failures:
+        sys.exit(1)
 PY
+}
+
+build_runtime_shims() {
+  local cc_bin="$1"
+  local out_dir="$2"
+  local rt_shim_c="$REPO_ROOT/zed/selfhost/stage1_driver/rt_shim.c"
+  local tty_bridge_c="$REPO_ROOT/zed/selfhost/zedc_full/mcp_tty_bridge.c"
+
+  if [ -n "$RT_SHIM_OBJ" ]; then
+    [ -f "$RT_SHIM_OBJ" ] || die "runtime shim object not found: $RT_SHIM_OBJ"
+  else
+    [ -f "$rt_shim_c" ] || die "missing runtime shim C source: $rt_shim_c"
+    "$cc_bin" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c "$rt_shim_c" -o "$out_dir/rt_shim.o"
+  fi
+
+  if [ -n "$MAIN_SHIM_OBJ" ]; then
+    [ -f "$MAIN_SHIM_OBJ" ] || die "main shim object not found: $MAIN_SHIM_OBJ"
+  else
+    local main_shim_c="$out_dir/main_shim.c"
+    cat > "$main_shim_c" <<'EOF'
+#include <stdint.h>
+extern void s1_init_argv(int argc, char **argv);
+extern int64_t zed_main(int64_t m);
+int main(int argc, char **argv) {
+    s1_init_argv(argc, argv);
+    return (int)zed_main(0);
+}
+EOF
+    "$cc_bin" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c "$main_shim_c" -o "$out_dir/main_shim.o"
+  fi
+
+  if [ -f "$tty_bridge_c" ]; then
+    "$cc_bin" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c "$tty_bridge_c" -o "$out_dir/mcp_tty_bridge.o"
+  fi
+}
+
+run_manifest_only() {
+  run_suite_driver "manifest" "" "" "" "" "1"
+}
+
+run_check_only() {
+  require_explicit_compiler "--check-only"
+  command -v timeout >/dev/null 2>&1 || die "GNU timeout utility is required"
+  run_suite_driver "check_only" "" "" "" "" "$MODE_MANIFEST"
+}
+
+run_native_tests() {
+  require_explicit_compiler "--run-tests"
+  command -v timeout >/dev/null 2>&1 || die "GNU timeout utility is required"
+  local cc_bin
+  cc_bin="$(resolve_cc)"
+  run_suite_driver "run_tests" "" "" "" "$cc_bin" "$MODE_MANIFEST"
 }
 
 run_check_reachability() {
@@ -939,7 +1466,8 @@ EOF
   printf '# accepted exception\n%s\n' "$r_root/stage1_driver/orphan.zed" > "$allow_f"
   bash "$SCRIPT_DIR/check_all_test_suites.sh" --check-reachability --reachability-root "$r_root" --reachability-allowlist "$allow_f" >/dev/null
 
-  # 7. --run-tests real link+run pass, fail detection, and checked-only reporting (B11).
+  # 7. --run-tests real link+run pass, fail detection, checked-only, --limit smoke,
+  #    prebuilt --rt-shim/--main-shim, and --manifest + --skip-manifest fail-closed checks (B11/Q1/Q2).
   local mock_cc="$TMP_DIR/mock_compiler.sh"
   cat > "$mock_cc" <<EOF
 #!/usr/bin/env bash
@@ -961,21 +1489,74 @@ exit 2
 EOF
   chmod +x "$mock_cc"
   local rt_pass="$TMP_DIR/rt_pass.zed"
+  local rt_pass2="$TMP_DIR/rt_pass2.zed"
   local rt_fail="$TMP_DIR/rt_fail.zed"
   local rt_nomain="$TMP_DIR/rt_nomain.zed"
   printf 'PortCaps = [];\nmain() -> int = 0;\n' > "$rt_pass"
+  printf 'PortCaps = [];\nmain() -> int = 0;\n' > "$rt_pass2"
   printf 'PortCaps = [];\n// RETURN_FAIL\nmain() -> int = 7;\n' > "$rt_fail"
   printf 'PortCaps = [];\nhelper() -> int = 42;\n' > "$rt_nomain"
 
+  # Build minimal prebuilt shims to test --rt-shim and --main-shim paths cleanly.
+  local mock_rt_c="$TMP_DIR/mock_rt.c"
+  local mock_main_c="$TMP_DIR/mock_main.c"
+  printf 'void s1_init_argv(int argc, char **argv) { (void)argc; (void)argv; }\n' > "$mock_rt_c"
+  printf '#include <stdint.h>\nextern void s1_init_argv(int, char **);\nextern int64_t zed_main(int64_t);\nint main(int argc, char **argv) { s1_init_argv(argc, argv); return (int)zed_main(0); }\n' > "$mock_main_c"
+  "$cc_bin" -O2 -c "$mock_rt_c" -o "$TMP_DIR/mock_rt.o"
+  "$cc_bin" -O2 -c "$mock_main_c" -o "$TMP_DIR/mock_main.o"
+
   local run_ok_out=""
-  run_ok_out="$(bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-tests --compiler "$mock_cc" --cc "$cc_bin" --timeout 30 --file "$rt_pass" --file "$rt_nomain")"
+  run_ok_out="$(bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-tests --compiler "$mock_cc" --cc "$cc_bin" --rt-shim "$TMP_DIR/mock_rt.o" --main-shim "$TMP_DIR/mock_main.o" --timeout 30 --file "$rt_pass" --file "$rt_nomain")"
   printf '%s\n' "$run_ok_out" | grep -q "checked only: $rt_nomain" || die "self-test failed: --run-tests did not report checked only for no-main file: $run_ok_out"
   printf '%s\n' "$run_ok_out" | grep -q "passed=1 checked_only=1" || die "self-test failed: unexpected --run-tests summary: $run_ok_out"
-  if bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-tests --compiler "$mock_cc" --cc "$cc_bin" --timeout 30 --file "$rt_fail" >/dev/null 2>&1; then
+  if bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-tests --compiler "$mock_cc" --cc "$cc_bin" --rt-shim "$TMP_DIR/mock_rt.o" --main-shim "$TMP_DIR/mock_main.o" --timeout 30 --file "$rt_fail" >/dev/null 2>&1; then
     die "self-test failed: --run-tests did not fail closed on nonzero test exit code"
   fi
 
-  echo "FAIL_CLOSED_SELF_TEST_OK (grep -Fx + empty/missing dir + explicit --compiler + --timeout + fail-closed exit-codes/reachability + --run-tests verified)"
+  # 8. --limit validation and bounded smoke-subset accounting (Q1/Q2).
+  if bash "$SCRIPT_DIR/check_all_test_suites.sh" --limit 0 --manifest >/dev/null 2>&1; then
+    die "self-test failed: --limit 0 did not fail closed"
+  fi
+  local smoke_out=""
+  smoke_out="$(bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-tests --manifest --compiler "$mock_cc" --cc "$cc_bin" --rt-shim "$TMP_DIR/mock_rt.o" --main-shim "$TMP_DIR/mock_main.o" --limit 1 --file "$rt_pass" --file "$rt_pass2")"
+  printf '%s\n' "$smoke_out" | grep -q "mode=smoke-subset" || die "self-test failed: --limit 1 did not label smoke-subset: $smoke_out"
+  printf '%s\n' "$smoke_out" | grep -q "passed=1 checked_only=0 expected_fail=0 skipped=0 deferred=1" || die "self-test failed: unexpected --limit 1 summary: $smoke_out"
+
+  # 9. --skip-manifest fail-closed validation (must require owner & reason and existing path).
+  local bad_skip1="$TMP_DIR/bad_skip_no_reason.txt"
+  local bad_skip2="$TMP_DIR/bad_skip_missing_file.txt"
+  local good_skip="$TMP_DIR/good_skip.txt"
+  printf '%s|owner-only\n' "$rt_fail" > "$bad_skip1"
+  printf '/nonexistent/zed_fixture_missing.zed|qa|missing file\n' > "$bad_skip2"
+  printf '%s|qa-owner|intentional self-test fixture skip\n' "$rt_fail" > "$good_skip"
+  if bash "$SCRIPT_DIR/check_all_test_suites.sh" --manifest --skip-manifest "$bad_skip1" --file "$rt_pass" --file "$rt_fail" >/dev/null 2>&1; then
+    die "self-test failed: --skip-manifest without reason did not fail closed"
+  fi
+  if bash "$SCRIPT_DIR/check_all_test_suites.sh" --manifest --skip-manifest "$bad_skip2" --file "$rt_pass" >/dev/null 2>&1; then
+    die "self-test failed: --skip-manifest with nonexistent file did not fail closed"
+  fi
+  local skip_run_out=""
+  skip_run_out="$(bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-tests --manifest --compiler "$mock_cc" --cc "$cc_bin" --rt-shim "$TMP_DIR/mock_rt.o" --main-shim "$TMP_DIR/mock_main.o" --skip-manifest "$good_skip" --file "$rt_pass" --file "$rt_fail")"
+  printf '%s\n' "$skip_run_out" | grep -q "owner=qa-owner" || die "self-test failed: skipped fixture missing owner in output: $skip_run_out"
+  printf '%s\n' "$skip_run_out" | grep -q "skipped=1" || die "self-test failed: skipped fixture count != 1: $skip_run_out"
+
+  # 10. Nonexistent --rt-shim / --main-shim and no-mode flag invocations must fail closed.
+  if bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-tests --compiler "$mock_cc" --rt-shim "$TMP_DIR/does_not_exist.o" --file "$rt_pass" >/dev/null 2>&1; then
+    die "self-test failed: nonexistent --rt-shim did not fail closed"
+  fi
+  if bash "$SCRIPT_DIR/check_all_test_suites.sh" --suite lib --limit 1 >/dev/null 2>&1; then
+    die "self-test failed: flags without an action mode did not fail closed"
+  fi
+
+  # 11. Live repo --manifest + --manifest-json check (Q1).
+  local m_json="$TMP_DIR/manifest.json"
+  local m_out=""
+  m_out="$(bash "$SCRIPT_DIR/check_all_test_suites.sh" --manifest --suite lib --manifest-json "$m_json")"
+  printf '%s\n' "$m_out" | grep -q "MANIFEST_SUMMARY: mode=manifest-only" || die "self-test failed: --manifest missing summary: $m_out"
+  [ -s "$m_json" ] || die "self-test failed: --manifest-json did not write non-empty JSON"
+  python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert d['schema']=='zed.test_suite_manifest.v1' and d['totals']['discovered']>200 and d['totals']['runnable_main']>200" "$m_json"
+
+  echo "FAIL_CLOSED_SELF_TEST_OK (grep -Fx + empty/missing dir + explicit --compiler + --timeout + fail-closed exit-codes/reachability + --run-tests + --manifest/--skip-manifest/--limit/--rt-shim verified)"
 }
 
 if [ $# -eq 0 ]; then
@@ -985,12 +1566,25 @@ fi
 while [ $# -gt 0 ]; do
   case "$1" in
     --list-counts) MODE_LIST_COUNTS=1; shift ;;
+    --manifest) MODE_MANIFEST=1; shift ;;
+    --manifest-json)
+      [ $# -ge 2 ] || die "--manifest-json requires an argument"
+      MANIFEST_JSON_OUT="$2"
+      MODE_MANIFEST=1
+      shift 2
+      ;;
     --check-only) MODE_CHECK_ONLY=1; shift ;;
     --run-tests) MODE_RUN_TESTS=1; shift ;;
     --strict) MODE_STRICT_RUN=1; shift ;;
     --suite)
       [ $# -ge 2 ] || die "--suite requires an argument"
       SUITE_FILTER="$2"
+      shift 2
+      ;;
+    --limit)
+      [ $# -ge 2 ] || die "--limit requires an argument"
+      validate_positive_int "--limit" "$2"
+      LIMIT_COUNT="$2"
       shift 2
       ;;
     --file)
@@ -1001,6 +1595,16 @@ while [ $# -gt 0 ]; do
     --compiler)
       [ $# -ge 2 ] || die "--compiler requires an argument"
       COMPILER="$2"
+      shift 2
+      ;;
+    --rt-shim)
+      [ $# -ge 2 ] || die "--rt-shim requires an argument"
+      RT_SHIM_OBJ="$2"
+      shift 2
+      ;;
+    --main-shim)
+      [ $# -ge 2 ] || die "--main-shim requires an argument"
+      MAIN_SHIM_OBJ="$2"
       shift 2
       ;;
     --timeout)
@@ -1017,6 +1621,11 @@ while [ $# -gt 0 ]; do
     --expected-fail-manifest)
       [ $# -ge 2 ] || die "--expected-fail-manifest requires an argument"
       EXPECTED_FAIL_MANIFEST="$2"
+      shift 2
+      ;;
+    --skip-manifest)
+      [ $# -ge 2 ] || die "--skip-manifest requires an argument"
+      SKIP_MANIFEST="$2"
       shift 2
       ;;
     --jobs)
@@ -1053,8 +1662,21 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+if [ "$MODE_SELF_TEST" -eq 0 ] \
+  && [ "$MODE_LIST_COUNTS" -eq 0 ] \
+  && [ "$MODE_MANIFEST" -eq 0 ] \
+  && [ "$MODE_CHECK_ONLY" -eq 0 ] \
+  && [ "$MODE_RUN_TESTS" -eq 0 ] \
+  && [ "$MODE_CHECK_REACHABILITY" -eq 0 ] \
+  && [ "$MODE_CHECK_EXIT_CODES" -eq 0 ]; then
+  die "no action mode selected (pass --list-counts, --manifest, --check-only, --run-tests, --check-reachability, --check-exit-codes, or --self-test)"
+fi
+
 [ "$MODE_SELF_TEST" -eq 1 ] && run_self_test
 [ "$MODE_LIST_COUNTS" -eq 1 ] && run_list_counts
+if [ "$MODE_MANIFEST" -eq 1 ] && [ "$MODE_CHECK_ONLY" -eq 0 ] && [ "$MODE_RUN_TESTS" -eq 0 ]; then
+  run_manifest_only
+fi
 [ "$MODE_CHECK_ONLY" -eq 1 ] && run_check_only
 [ "$MODE_RUN_TESTS" -eq 1 ] && run_native_tests
 [ "$MODE_CHECK_REACHABILITY" -eq 1 ] && run_check_reachability

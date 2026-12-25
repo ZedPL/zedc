@@ -385,12 +385,18 @@ function decimalPlaces(value) {
   return dotIdx === -1 ? 0 : text.length - dotIdx - 1;
 }
 
+const ZED_NUMERIC_LITERAL_RE = /^[+-]?\d(?:_?\d)*(?:\.\d(?:_?\d)*)?(?:[eE][+-]?\d(?:_?\d)*)?$/;
+
 /**
  * Formats a numeric slider/number value snapped cleanly to `step` within
  * `[min, lastValidStep <= max]` using precision derived from both `min` and `step`.
  */
 export function snapNumericLiteral(rawVal, ctrl) {
-  const num = Number(rawVal);
+  const normalizedVal =
+    typeof rawVal === 'string' && ZED_NUMERIC_LITERAL_RE.test(rawVal.trim())
+      ? rawVal.trim().replaceAll('_', '')
+      : rawVal;
+  const num = Number(normalizedVal);
   const min = Number.isFinite(ctrl.min) ? ctrl.min : 0;
   const rawMax = Number.isFinite(ctrl.max) ? ctrl.max : min;
   const max = Math.max(min, rawMax);
