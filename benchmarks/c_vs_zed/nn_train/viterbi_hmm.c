@@ -226,6 +226,7 @@ static void generate_obs(int *obs, int seq_t) {
     for (int t = 0; t < seq_t; t++) {
         seed = lcg_next(seed);
         int r = (int)(seed % 100LL);
+        /* r < 58 stays in current state (no self-assignment). */
         if (r >= 58) {
             if (r < 79) {
                 state = (state + 1) % N_STATES;
