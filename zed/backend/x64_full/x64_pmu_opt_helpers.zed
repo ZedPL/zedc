@@ -1,0 +1,497 @@
+//! PMU-driven post-schedule machine helpers: basic-block CFG builder, all-block constant-slot remat, CFG-wide
+//! `[rbp - off]` dead spill-store elimination, and per-block dead register DCE (`zed/backend/x64_full/`,
+//! `PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, fits_i32, gi, si};
+import inst.{OP, REG, X64Inst, inst_ri};
+
+local H_K = {
+    #max_slots -> 120,
+    #half_slots -> 60,
+    #mask60 -> 1152921504606846975,
+    #all_regs -> 65535,
+    #max_iters -> 64,
+    #i32_pos_max -> 2147483647,
+};
+
+local is_br_op(op: int) -> bool = op == OP[#jmp_rel32] || op == OP[#jcc_rel32];
+
+local is_term_op(op: int) -> bool = is_br_op(op) || op == OP[#ret] || op == OP[#jmp_reg] || op == OP[#ud2];
+
+local rbit(r: int) -> int = if r >= 0 && r <= 15 then shl(1, r) else 0;
+
+local is_fp(r: int) -> bool = r == REG[#rbp] || r == REG[#rsp];
+
+local is_caller_gpr(r: int) -> bool = r >= 0
+    && r <= 15
+    && r != REG[#rbx]
+    && r != REG[#rsp]
+    && r != REG[#rbp]
+    && r != REG[#r12]
+    && r != REG[#r13]
+    && r != REG[#r14]
+    && r != REG[#r15];
+
+local is_rbp_st(op: int) -> bool = op == OP[#store_mem]
+    || op == OP[#store_zero_mem]
+    || op == OP[#movsd_store]
+    || op == EXT_OP[#movaps_store];
+
+local is_rbp_ld(op: int) -> bool = op == OP[#load_mem] || op == OP[#movsd_load] || op == EXT_OP[#movaps_load];
+
+local set_ins(xs: [X64Inst], i: int, v: X64Inst) -> [X64Inst] = if i >= 0 && i < xs.len {
+    xs.set(i, v)
+} else { xs };
+
+// --- 1. Machine Basic-Block CFG Builder ---
+
+/// Compact basic-block partition of a decoded `X64Inst` stream.
+struct MachCfg { nb: int, b_st: [int], b_en: [int], blk_of: [int], s0: [int], s1: [int] }
+
+/// Partitions decoded [ins] into basic blocks using branch targets [is_t], targets [bt], and [has_r].
+x64_mach_build_cfg(ins: [X64Inst], has_r: [int], is_t: [int], bt: [int]) -> MachCfg {
+    n = ins.len;
+    bp = loop k {
+        initial .st: [int] = [];
+        initial .bo = fill_ints(n, 0);
+        while k < n;
+        is_s = k == 0 || gi(is_t, k, 0) != 0 || is_term_op(ins[k - 1].op);
+        st1 = if is_s then st.push(k) else st;
+        (st', bo') = (st1, si(bo, k, st1.len - 1));
+    };
+    nb = bp.st.len;
+    en = for b in 0..<nb { if b + 1 < nb then gi(bp.st, b + 1, n) else n };
+    su = loop b {
+        initial .s0 = fill_ints(nb, -1);
+        initial .s1 = fill_ints(nb, -1);
+        while b < nb;
+        last = gi(en, b, 0) - 1;
+        op = ins[last].op;
+        t = gi(bt, last, -1);
+        tb = if t >= 0 && t < n then gi(bp.bo, t, -1) else -1;
+        nxt = if b + 1 < nb then b + 1 else -1;
+        if op == OP[#ret] || op == OP[#jmp_reg] || op == OP[#ud2] {
+            (s0', s1') = (s0, s1);
+        } else if op == OP[#jmp_rel32] {
+            (s0', s1') = (if gi(has_r, last, 0) != 0 then s0 else si(s0, b, tb), s1);
+        } else if op == OP[#jcc_rel32] {
+            (s0', s1') = (si(s0, b, nxt), si(s1, b, if tb == nxt then -1 else tb));
+        } else {
+            (s0', s1') = (si(s0, b, nxt), s1);
+        };
+    };
+    MachCfg(nb:, b_st: bp.st, b_en: en, blk_of: bp.bo, s0: su.s0, s1: su.s1)
+}
+
+// --- 2. Single-Write Constant Spill-Slot Rematerialization ---
+
+local step_kregs(kok: [int], kval: [int], ci: X64Inst, hr: bool) -> ([int], [int]) {
+    op = ci.op;
+    if !hr && op == OP[#mov_ri32] && fits_i32(ci.imm) {
+        (si(kok, ci.dst, 1), si(kval, ci.dst, ci.imm))
+    } else if !hr && op == OP[#mov_eax_imm32] && ci.imm >= 0 && ci.imm <= H_K[#i32_pos_max] {
+        (si(kok, REG[#rax], 1), si(kval, REG[#rax], ci.imm))
+    } else if !hr && (op == EXT_OP[#xor32_rr] || op == OP[#xor_rr]) && ci.dst == ci.src {
+        (si(kok, ci.dst, 1), si(kval, ci.dst, 0))
+    } else if !hr && op == OP[#mov_rr] {
+        (si(kok, ci.dst, gi(kok, ci.src, 0)), si(kval, ci.dst, gi(kval, ci.src, 0)))
+    } else if op == OP[#call_rel32] || op == OP[#call_reg] {
+        (for r in 0..<16 { if is_caller_gpr(r) then 0 else gi(kok, r, 0) }, kval)
+    } else if op == OP[#idiv_r] { (si(si(kok, REG[#rax], 0), REG[#rdx], 0), kval) } else if op == OP[#cqo] {
+        (si(kok, REG[#rdx], 0), kval)
+    } else if op == OP[#store_mem]
+        || op == OP[#store_zero_mem]
+        || op == OP[#movsd_store]
+        || op == EXT_OP[#movaps_store]
+        || op == OP[#cmp_rr]
+        || op == OP[#test_rr]
+        || op == OP[#cmp_ri]
+        || op == OP[#ucomisd]
+        || op == OP[#push_r]
+        || op == OP[#nop] { (kok, kval) } else { (si(kok, ci.dst, 0), kval) }
+}
+
+local scan_const_slots(ins: [X64Inst], keep: [int], has_r: [int], is_t: [int]) -> (
+    Map(int, int),
+    Map(int, int),
+    Map(int, int),
+    bool,
+) {
+    sc = loop k {
+        initial .wc: Map(int, int) = Map();
+        initial .cv: Map(int, int) = Map();
+        initial .ws: Map(int, int) = Map();
+        initial .kok = fill_ints(16, 0);
+        initial .kval = fill_ints(16, 0);
+        initial .ok = true;
+        while k < ins.len && ok;
+        is_blk = k > 0 && (gi(is_t, k, 0) != 0 || is_term_op(ins[k - 1].op));
+        k0 = if is_blk then fill_ints(16, 0) else kok;
+        if gi(keep, k, 0) != 0 {
+            (ci, hr) = (ins[k], gi(has_r, k, 0) != 0);
+            op = ci.op;
+            if is_rbp_st(op) && ci.dst == REG[#rbp] && ci.disp < 0 {
+                if hr || bitAnd(ci.disp, 7) != 0 {
+                    ok' = false;
+                } else if op == EXT_OP[#movaps_store] {
+                    wc' = wc.set(ci.disp, 99).set(ci.disp + 8, 99);
+                } else {
+                    c0 = wc[ci.disp] else #notFound -> @sentinel 0;
+                    wc' = wc.set(ci.disp, c0 + 1);
+                    ws' = ws.set(ci.disp, k);
+                    if c0 == 0 {
+                        if op == OP[#store_zero_mem] {
+                            cv' = cv.set(ci.disp, 0);
+                        } else if op == OP[#store_mem] && gi(k0, ci.src, 0) != 0 {
+                            cv' = cv.set(ci.disp, gi(kval, ci.src, 0));
+                        };
+                    };
+                };
+            } else if op == EXT_OP[#movaps_load] && ci.src == REG[#rbp] && ci.disp < 0 {
+                wc' = wc.set(ci.disp, 99).set(ci.disp + 8, 99);
+            };
+            (kok', kval') = step_kregs(k0, kval, ci, hr);
+        } else {
+            kok' = k0;
+        };
+    };
+    (sc.wc, sc.cv, sc.ws, sc.ok)
+}
+
+/// Replaces reads of single-write constant `[rbp - off]` slots with flag-preserving immediate moves.
+x64_mach_const_slot_remat(
+    ins: [X64Inst],
+    keep: [int],
+    has_r: [int],
+    is_t: [int],
+    esc: bool,
+    has_frame: bool,
+) -> ([X64Inst], int) {
+    n = ins.len;
+    if esc || !has_frame || n < 3 { (ins, 0) } else {
+        (wc, cv, ws, ok) = scan_const_slots(ins, keep, has_r, is_t);
+        if !ok { (ins, 0) } else {
+            rw = loop k {
+                initial .out = ins;
+                initial .chg = 0;
+                while k < n;
+                if gi(keep, k, 0) != 0 && gi(has_r, k, 0) == 0 {
+                    ci = out[k];
+                    if ci.op == OP[#load_mem] && ci.src == REG[#rbp] && ci.disp < 0 && !is_fp(ci.dst) {
+                        cnt = wc[ci.disp] else #notFound -> @sentinel 0;
+                        wk = ws[ci.disp] else #notFound -> @sentinel n;
+                        if cnt == 1 && wk < k && cv.contains(ci.disp) {
+                            v = cv[ci.disp] else #notFound -> @sentinel 0;
+                            ni = if ci.dst == REG[#rax] && v >= 0 && v <= H_K[#i32_pos_max] then inst_ri(
+                                OP[#mov_eax_imm32],
+                                REG[#rax],
+                                v,
+                            ) else inst_ri(OP[#mov_ri32], ci.dst, v);
+                            (out', chg') = (set_ins(out, k, ni), chg + 1);
+                        };
+                    };
+                };
+            };
+            (rw.out, rw.chg)
+        }
+    }
+}
+
+// --- 3. CFG-Wide Backward Dead Spill-Store Elimination (`[rbp - off]`) ---
+
+local m_set(lo: int, hi: int, s: int) -> (int, int) = if s < 0 || s >= H_K[#max_slots] { (lo, hi) } else if s
+    < H_K[#half_slots] { (bitOr(lo, shl(1, s)), hi) } else { (lo, bitOr(hi, shl(1, s - H_K[#half_slots]))) };
+
+local m_clr(lo: int, hi: int, s: int) -> (int, int) = if s < 0 || s >= H_K[#max_slots] { (lo, hi) } else if s
+    < H_K[#half_slots] { (bitAnd(lo, bitXor(H_K[#mask60], shl(1, s))), hi) } else {
+    (lo, bitAnd(hi, bitXor(H_K[#mask60], shl(1, s - H_K[#half_slots]))))
+};
+
+local m_has(lo: int, hi: int, s: int) -> bool = if s < 0 || s >= H_K[#max_slots] { true } else if s
+    < H_K[#half_slots] { bitAnd(lo, shl(1, s)) != 0 } else { bitAnd(hi, shl(1, s - H_K[#half_slots])) != 0 };
+
+local sid(sm: Map(int, int), disp: int) -> int = sm[disp] else #notFound -> @sentinel -1;
+
+local collect_spill_slots(ins: [X64Inst], keep: [int], has_r: [int]) -> (Map(int, int), int, bool) {
+    res = loop k {
+        initial .sm: Map(int, int) = Map();
+        initial .cnt = 0;
+        initial .ok = true;
+        while k < ins.len && ok;
+        if gi(keep, k, 0) != 0 {
+            ci = ins[k];
+            is_st = is_rbp_st(ci.op) && ci.dst == REG[#rbp] && ci.disp < 0;
+            is_ld = is_rbp_ld(ci.op) && ci.src == REG[#rbp] && ci.disp < 0;
+            if is_st || is_ld {
+                if gi(has_r, k, 0) != 0 || bitAnd(ci.disp, 7) != 0 {
+                    ok' = false;
+                } else if is_st
+                    && ci.op != EXT_OP[#movaps_store]
+                    && !sm.contains(ci.disp)
+                    && cnt < H_K[#max_slots] {
+                    (sm', cnt') = (sm.set(ci.disp, cnt), cnt + 1);
+                };
+            };
+        };
+    };
+    (res.sm, res.cnt, res.ok)
+}
+
+local build_blk_ud(cfg: MachCfg, ins: [X64Inst], keep: [int], sm: Map(int, int)) -> (
+    [int],
+    [int],
+    [int],
+    [int],
+) {
+    nb = cfg.nb;
+    ud = loop b {
+        initial .ul = fill_ints(nb, 0);
+        initial .uh = fill_ints(nb, 0);
+        initial .dl = fill_ints(nb, 0);
+        initial .dh = fill_ints(nb, 0);
+        while b < nb;
+        (st, en) = (gi(cfg.b_st, b, 0), gi(cfg.b_en, b, 0));
+        bk = loop {
+            initial k = st;
+            initial .u0 = 0;
+            initial .u1 = 0;
+            initial .d0 = 0;
+            initial .d1 = 0;
+            while k < en;
+            if gi(keep, k, 0) != 0 {
+                ci = ins[k];
+                if is_rbp_ld(ci.op) && ci.src == REG[#rbp] && ci.disp < 0 {
+                    s0 = sid(sm, ci.disp);
+                    (a0, a1) = if s0 >= 0 && !m_has(d0, d1, s0) then m_set(u0, u1, s0) else (u0, u1);
+                    s1 = if ci.op == EXT_OP[#movaps_load] then sid(sm, ci.disp + 8) else -1;
+                    (u0', u1') = if s1 >= 0 && !m_has(d0, d1, s1) then m_set(a0, a1, s1) else (a0, a1);
+                } else if is_rbp_st(ci.op) && ci.dst == REG[#rbp] && ci.disp < 0 {
+                    s0 = sid(sm, ci.disp);
+                    (a0, a1) = if s0 >= 0 then m_set(d0, d1, s0) else (d0, d1);
+                    s1 = if ci.op == EXT_OP[#movaps_store] then sid(sm, ci.disp + 8) else -1;
+                    (d0', d1') = if s1 >= 0 then m_set(a0, a1, s1) else (a0, a1);
+                };
+            };
+            k' = k + 1;
+        };
+        (ul', uh', dl', dh') = (si(ul, b, bk.u0), si(uh, b, bk.u1), si(dl, b, bk.d0), si(dh, b, bk.d1));
+    };
+    (ud.ul, ud.uh, ud.dl, ud.dh)
+}
+
+local solve_spill_liveness(cfg: MachCfg, ins: [X64Inst], keep: [int], sm: Map(int, int)) -> (
+    [int],
+    [int],
+    bool,
+) {
+    nb = cfg.nb;
+    (ul, uh, dl, dh) = build_blk_ud(cfg, ins, keep, sm);
+    fp = loop it {
+        initial .il = fill_ints(nb, 0);
+        initial .ih = fill_ints(nb, 0);
+        initial .ol = fill_ints(nb, 0);
+        initial .oh = fill_ints(nb, 0);
+        initial .chg = true;
+        while chg && it < H_K[#max_iters];
+        step = loop j {
+            initial .ni0 = il;
+            initial .ni1 = ih;
+            initial .no0 = ol;
+            initial .no1 = oh;
+            initial .ch = false;
+            while j < nb;
+            b = nb - 1 - j;
+            (t0, t1) = (gi(cfg.s0, b, -1), gi(cfg.s1, b, -1));
+            o0 = bitOr(if t0 >= 0 then gi(ni0, t0, 0) else 0, if t1 >= 0 then gi(ni0, t1, 0) else 0);
+            o1 = bitOr(if t0 >= 0 then gi(ni1, t0, 0) else 0, if t1 >= 0 then gi(ni1, t1, 0) else 0);
+            i0 = bitOr(gi(ul, b, 0), bitAnd(o0, bitXor(H_K[#mask60], gi(dl, b, 0))));
+            i1 = bitOr(gi(uh, b, 0), bitAnd(o1, bitXor(H_K[#mask60], gi(dh, b, 0))));
+            if o0 != gi(no0, b, 0) || o1 != gi(no1, b, 0) || i0 != gi(ni0, b, 0) || i1 != gi(ni1, b, 0) {
+                (no0', no1', ni0', ni1', ch') = (
+                    si(no0, b, o0),
+                    si(no1, b, o1),
+                    si(ni0, b, i0),
+                    si(ni1, b, i1),
+                    true,
+                );
+            };
+        };
+        (il', ih', ol', oh', chg') = (step.ni0, step.ni1, step.no0, step.no1, step.ch);
+    };
+    (fp.ol, fp.oh, !fp.chg)
+}
+
+/// Deletes every dead store to private negative `[rbp - off]` spill slots via exact CFG backward liveness.
+x64_mach_spill_dse(cfg: MachCfg, ins: [X64Inst], keep: [int], has_r: [int], esc: bool, has_frame: bool) -> (
+    [int],
+    int,
+) {
+    if esc || !has_frame || ins.len == 0 { (keep, 0) } else {
+        (sm, cnt, ok) = collect_spill_slots(ins, keep, has_r);
+        if !ok || cnt == 0 { (keep, 0) } else {
+            (out_lo, out_hi, conv) = solve_spill_liveness(cfg, ins, keep, sm);
+            if !conv { (keep, 0) } else {
+                res = loop b {
+                    initial .kp = keep;
+                    initial .chg = 0;
+                    while b < cfg.nb;
+                    (st, en) = (gi(cfg.b_st, b, 0), gi(cfg.b_en, b, 0));
+                    bk = loop {
+                        initial k = en - 1;
+                        initial .l0 = gi(out_lo, b, 0);
+                        initial .l1 = gi(out_hi, b, 0);
+                        initial .ck = kp;
+                        initial .cc = chg;
+                        while k >= st;
+                        if gi(ck, k, 0) != 0 {
+                            ci = ins[k];
+                            if is_rbp_st(ci.op) && ci.dst == REG[#rbp] && ci.disp < 0 {
+                                s0 = sid(sm, ci.disp);
+                                if ci.op == EXT_OP[#movaps_store] {
+                                    (a0, a1) = m_clr(l0, l1, s0);
+                                    (l0', l1') = m_clr(a0, a1, sid(sm, ci.disp + 8));
+                                } else if s0 >= 0 && gi(has_r, k, 0) == 0 && !m_has(l0, l1, s0) {
+                                    (ck', cc') = (si(ck, k, 0), cc + 1);
+                                } else {
+                                    (l0', l1') = m_clr(l0, l1, s0);
+                                };
+                            } else if is_rbp_ld(ci.op) && ci.src == REG[#rbp] && ci.disp < 0 {
+                                s0 = sid(sm, ci.disp);
+                                (a0, a1) = m_set(l0, l1, s0);
+                                (l0', l1') = if ci.op == EXT_OP[#movaps_load] then m_set(
+                                    a0,
+                                    a1,
+                                    sid(sm, ci.disp + 8),
+                                ) else (a0, a1);
+                            };
+                        };
+                        k' = k - 1;
+                    };
+                    (kp', chg') = (bk.ck, bk.cc);
+                };
+                (res.kp, res.chg)
+            }
+        }
+    }
+}
+
+// --- 4. Per-Block Dead Pure & Dead-Flags Register Def Elimination ---
+
+/// Returns `(rg, wg, rx, wx, dk, fl)` where `dk`: `0`=keep, `1`=pure-del, `2`=del-if-!lf; `fl`: `0`=no-flag,
+/// `1`=reads-fl, `2`=writes-fl, `3`=reset.
+local reg_rw_info(ci: X64Inst, hr: bool) -> (int, int, int, int, int, int) {
+    (op, db, sb, s2b, nfp) = (ci.op, rbit(ci.dst), rbit(ci.src), rbit(ci.src2), !is_fp(ci.dst));
+    p_d = if !hr && nfp then 1 else 0;
+    f_d = if !hr && nfp then 2 else 0;
+    if !hr && (op == OP[#mov_ri32] || op == OP[#movabs]) { (0, db, 0, 0, p_d, 0) } else if !hr
+        && op == OP[#mov_eax_imm32] { (0, rbit(REG[#rax]), 0, 0, 1, 0) } else if !hr
+        && (op == OP[#mov_rr] || op == OP[#movzx_r64_r8] || op == OP[#lea_mem]) {
+        (sb, db, 0, 0, p_d, 0)
+    } else if !hr && op == EXT_OP[#lea_sib] { (bitOr(sb, s2b), db, 0, 0, p_d, 0) } else if !hr
+        && op == OP[#movsd_rr] { (0, 0, sb, db, 1, 0) } else if !hr && op == OP[#movq_gpr_xmm] {
+        (0, db, sb, 0, p_d, 0)
+    } else if !hr && op == OP[#movq_xmm_gpr] { (sb, 0, 0, db, 1, 0) } else if op == OP[#load_mem] {
+        (sb, db, 0, 0, 0, 0)
+    } else if op == OP[#load_sib] { (bitOr(sb, s2b), db, 0, 0, 0, 0) } else if op == EXT_OP[#load_rip] {
+        (0, db, 0, 0, 0, 0)
+    } else if op == OP[#store_mem] { (bitOr(db, sb), 0, 0, 0, 0, 0) } else if op == OP[#store_zero_mem] {
+        (db, 0, 0, 0, 0, 0)
+    } else if op == OP[#movsd_load] || op == EXT_OP[#movaps_load] { (sb, 0, 0, db, 0, 0) } else if op
+        == OP[#movsd_store]
+        || op == EXT_OP[#movaps_store] { (db, 0, sb, 0, 0, 0) } else if op == OP[#cmp_rr]
+        || op == OP[#test_rr] { (bitOr(db, sb), 0, 0, 0, 0, 2) } else if op == OP[#cmp_ri] {
+        (db, 0, 0, 0, 0, 2)
+    } else if op == OP[#ucomisd] { (0, 0, bitOr(db, sb), 0, 0, 2) } else if (op == EXT_OP[#xor32_rr]
+        || op == OP[#xor_rr])
+        && ci.dst == ci.src { (0, db, 0, 0, f_d, 2) } else if op == OP[#xorpd] && ci.dst == ci.src {
+        (0, 0, 0, db, if !hr then 1 else 0, 0)
+    } else if op >= OP[#add_rr] && op <= OP[#xor_rr] { (bitOr(db, sb), db, 0, 0, f_d, 2) } else if op
+        >= OP[#add_ri]
+        && op <= OP[#neg_r] { (db, db, 0, 0, f_d, 2) } else if op >= OP[#shl_ri] && op <= OP[#shr_ri] {
+        (db, db, 0, 0, f_d, 0)
+    } else if op >= OP[#addsd] && op <= OP[#sqrtsd] || op == OP[#xorpd] {
+        (0, 0, bitOr(db, sb), db, 0, 0)
+    } else if op == OP[#setcc] { (db, 0, 0, 0, 0, 1) } else if op == OP[#cmovcc] {
+        (bitOr(db, sb), 0, 0, 0, 0, 1)
+    } else if op == OP[#jcc_rel32] && !hr { (0, 0, 0, 0, 0, 1) } else if op == OP[#pop_r] {
+        (rbit(REG[#rsp]), bitOr(rbit(REG[#rsp]), db), 0, 0, 0, 0)
+    } else if op == OP[#push_r] { (bitOr(rbit(REG[#rsp]), sb), rbit(REG[#rsp]), 0, 0, 0, 0) } else if op
+        == OP[#nop]
+        || op == OP[#jmp_rel32] && !hr { (0, 0, 0, 0, 0, 0) } else { (0, 0, 0, 0, 0, 3) }
+}
+
+/// Deletes pure and dead-flag dead register defs inside each basic block (cascading after spill DSE).
+x64_mach_dead_reg_dce(cfg: MachCfg, ins: [X64Inst], keep: [int], has_r: [int]) -> ([int], int) {
+    all = H_K[#all_regs];
+    ret_g = bitOr(
+        bitOr(rbit(REG[#rax]), rbit(REG[#rdx])),
+        bitOr(
+            bitOr(rbit(REG[#rbx]), bitOr(rbit(REG[#rsp]), rbit(REG[#rbp]))),
+            bitOr(bitOr(rbit(REG[#r12]), rbit(REG[#r13])), bitOr(rbit(REG[#r14]), rbit(REG[#r15]))),
+        ),
+    );
+    res = loop b {
+        initial .kp = keep;
+        initial .chg = 0;
+        while b < cfg.nb;
+        (st, en) = (gi(cfg.b_st, b, 0), gi(cfg.b_en, b, 0));
+        is_ret = en > st && ins[en - 1].op == OP[#ret];
+        bk = loop {
+            initial k = if is_ret then en - 2 else en - 1;
+            initial .lg = if is_ret then ret_g else all;
+            initial .lx = if is_ret then bitOr(rbit(0), rbit(1)) else all;
+            initial .lf = !is_ret;
+            initial .ck = kp;
+            initial .cc = chg;
+            while k >= st;
+            if gi(ck, k, 0) != 0 {
+                (rg, wg, rx, wx, dk, fl) = reg_rw_info(ins[k], gi(has_r, k, 0) != 0);
+                can_d = dk == 1 || dk == 2 && !lf;
+                if fl == 3 {
+                    (lg', lx', lf') = (all, all, true);
+                } else if can_d && (wg != 0 && bitAnd(lg, wg) == 0 || wx != 0 && bitAnd(lx, wx) == 0) {
+                    (ck', cc') = (si(ck, k, 0), cc + 1);
+                } else {
+                    lg' = bitOr(bitAnd(lg, bitXor(all, wg)), rg);
+                    lx' = bitOr(bitAnd(lx, bitXor(all, wx)), rx);
+                    lf' = if fl == 1 then true else if fl == 2 then false else lf;
+                };
+            };
+            k' = k - 1;
+        };
+        (kp', chg') = (bk.ck, bk.cc);
+    };
+    (res.kp, res.chg)
+}
+
+/// Drops redundant 0-displacement fallthrough `jmp_rel32` instructions targeting the next kept instruction.
+x64_mach_drop_fallthrough_jmps(ins: [X64Inst], keep: [int], has_r: [int], bt: [int]) -> ([int], int) {
+    n = ins.len;
+    nxt = loop j {
+        initial .nk = fill_ints(n, n);
+        initial .cur = n;
+        while j < n;
+        k = n - 1 - j;
+        nk' = si(nk, k, cur);
+        if gi(keep, k, 0) != 0 {
+            cur' = k;
+        };
+    }.nk;
+    res = loop k {
+        initial .kp = keep;
+        initial .chg = 0;
+        while k < n;
+        t = gi(bt, k, -1);
+        if gi(kp, k, 0) != 0
+            && ins[k].op == OP[#jmp_rel32]
+            && gi(has_r, k, 0) == 0
+            && t >= 0
+            && t < n
+            && t == gi(nxt, k, -1) {
+            (kp', chg') = (si(kp, k, 0), chg + 1);
+        };
+    };
+    (res.kp, res.chg)
+}

@@ -1,36 +1,35 @@
-//! Helpers for `pipeline_opt_stages.zed`: acyclic Perceus dup-sinking and post-schedule machine-level STLF.
-//!
-//! Pure module (`PortCaps = []`). Preserves RFLAGS, `rsp`/`rbp`, relocations, exact intra-function branch
-//! targets, and `@cryptosafe` isolation fail-closed.
+//! Helpers for `pipeline_opt_stages.zed`: acyclic Perceus dup-sinking and post-schedule machine-level STLF,
+//! constant spill-slot rematerialization, CFG spill DSE, and per-block dead-register DCE (`PortCaps = []`).
 
 PortCaps = [];
 
 import bytes_util.{EXT_OP, fill_ints, fits_i32, gi, patch_i32, si};
 import decode.{decode_inst};
 import encode.{encode_inst_into};
-import inst.{OP, REG, X64Inst, inst_rr, inst_zero};
+import inst.{OP, REG, X64Inst, inst_ri, inst_rr, inst_zero};
 import ir.{IR, IrFunc};
 import lower.{UnitImage};
 import lower_bigint.{BI_RELOC};
+import x64_pmu_opt_helpers.{
+    x64_mach_build_cfg,
+    x64_mach_const_slot_remat,
+    x64_mach_dead_reg_dce,
+    x64_mach_drop_fallthrough_jmps,
+    x64_mach_spill_dse,
+};
 
-local EXT_K = { #max_reg -> 8, #max_cache -> 16 };
+local EXT_K = { #max_reg -> 8, #max_cache -> 16, #zero_tag -> -2 };
 
 // --- 1. Acyclic Low-ZIR Perceus Dup-Sinking & Drop-Cancellation ---
 
-/// Returns `true` iff instruction [j] cannot write memory, drop [p], or read refcount at `[p - 16]`.
 local ump_rc_transparent(fn: IrFunc, del: [int], p: int, j: int) -> bool {
     (op, im) = (gi(fn.ops, j, -1), gi(fn.imm, j, 0));
     bad = op == IR[#store_i64]
         || op == IR[#store_f64]
         || op == IR[#load_f64]
-        || op == IR[#wipe]
-        || op == IR[#ret]
-        || op == IR[#ret_word]
-        || op == IR[#tail_call]
-        || op == IR[#tail_call_indirect]
-        || op == IR[#call_word]
-        || op == IR[#call_indirect]
-        || op == IR[#fma];
+        || op == IR[#fma]
+        || op >= IR[#call_indirect] && op <= IR[#wipe] && op != IR[#word_hi]
+        || op >= IR[#ret] && op <= IR[#tail_call_indirect];
     if bad { false } else if op == IR[#call] {
         gi(del, j, 0) != 0
             || im == BI_RELOC[#ir_int_rc_guard]
@@ -48,7 +47,6 @@ local ump_rc_transparent(fn: IrFunc, del: [int], p: int, j: int) -> bool {
     } else { true }
 }
 
-/// Scans block [b] from [k0] for `drop(p)` (`1`), RC hazard (`2`), or clean terminator (`0`).
 local ump_scan_blk(fn: IrFunc, uses: [int], del: [int], p: int, b: int, k0: int) -> (int, int) {
     (bs, bl) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
     sc = loop {
@@ -149,31 +147,24 @@ local is_br_op(op: int) -> bool = op == OP[#jmp_rel32] || op == OP[#jcc_rel32];
 
 local rb(r: int) -> int = if r >= 0 && r <= 15 then shl(1, r) else 0;
 
-/// Returns `(wm_gpr, wm_xmm, is_bar)` conservatively describing register writes and memory barriers of [ins].
+local is_callee_gpr(r: int) -> bool = r == REG[#rbx] || r >= REG[#r12] && r <= REG[#r15];
+
 local stlf_mach_writes(ins: X64Inst) -> (int, int, bool) {
-    (op, db, xd) = (ins.op, rb(ins.dst), rb(ins.dst));
+    (op, db) = (ins.op, rb(ins.dst));
     if op == OP[#jcc_rel32]
         || op == OP[#cmp_rr]
         || op == OP[#test_rr]
         || op == OP[#cmp_ri]
         || op == OP[#ucomisd]
-        || op == OP[#nop] { (0, 0, false) } else if op == OP[#mov_rr]
-        || op == OP[#movzx_r64_r8]
+        || op == OP[#nop] { (0, 0, false) } else if op <= OP[#xor_rr]
+        || op >= OP[#mov_rr] && op <= OP[#neg_r]
+        || op >= OP[#shl_cl] && op <= OP[#cmovcc]
         || op == OP[#lea_mem]
-        || op == EXT_OP[#lea_sib]
         || op == OP[#load_sib]
-        || op == EXT_OP[#load_rip]
-        || op == OP[#setcc]
-        || op == OP[#cmovcc]
-        || op >= OP[#add_rr] && op <= OP[#xor_rr]
-        || op == EXT_OP[#xor32_rr]
-        || op >= OP[#add_ri] && op <= OP[#neg_r]
-        || op >= OP[#shl_cl] && op <= OP[#shr_ri]
-        || op >= OP[#movabs] && op <= OP[#mov_eax_imm32]
-        || op >= OP[#popcnt] && op <= OP[#tzcnt]
         || op == OP[#cvttsd2si]
         || op == OP[#movq_gpr_xmm]
-        || op >= EXT_OP[#bmi_andn] && op <= EXT_OP[#bmi_rorx] {
+        || op >= OP[#popcnt] && op <= OP[#tzcnt]
+        || op >= EXT_OP[#lea_sib] && op <= EXT_OP[#xor32_rr] {
         (db, 0, ins.dst == REG[#rsp] || ins.dst == REG[#rbp])
     } else if op == OP[#cqo] { (rb(REG[#rdx]), 0, false) } else if op == OP[#movsd_rr]
         || op == OP[#xorpd]
@@ -181,28 +172,23 @@ local stlf_mach_writes(ins: X64Inst) -> (int, int, bool) {
         || op == OP[#cvtsi2sd]
         || op == OP[#movq_xmm_gpr]
         || op == EXT_OP[#movaps_load]
-        || op == OP[#vfmadd213sd] { (0, xd, false) } else { (0, 0, true) }
+        || op == OP[#vfmadd213sd] { (0, db, false) } else { (0, 0, true) }
 }
 
 local struct MachCache { bs: [int], ds: [int], xs: [int], rs: [int] }
 
 local mc_empty() -> MachCache = MachCache(bs: [], ds: [], xs: [], rs: []);
 
-local mc_prune_mem(c: MachCache, base: int, disp: int, sz: int, rbp_esc: bool) -> MachCache {
+local mc_keep_idx(c: MachCache, mask: [int]) -> MachCache {
     st = loop k {
         initial .bs: [int] = [];
         initial .ds: [int] = [];
         initial .xs: [int] = [];
         initial .rs: [int] = [];
         while k < c.bs.len;
-        (eb, ed) = (gi(c.bs, k, -1), gi(c.ds, k, 0));
-        hit = if rbp_esc || base == REG[#rsp] || eb == REG[#rsp] { true } else if base == REG[#rbp]
-            && disp < 0 { eb == REG[#rbp] && disp < ed + 8 && ed < disp + sz } else if base == REG[#rbp] {
-            true
-        } else { !(eb == REG[#rbp] && ed < 0) };
-        if !hit {
-            bs*.push(eb);
-            ds*.push(ed);
+        if gi(mask, k, 0) != 0 {
+            bs*.push(gi(c.bs, k, -1));
+            ds*.push(gi(c.ds, k, 0));
             xs*.push(gi(c.xs, k, 0));
             rs*.push(gi(c.rs, k, -1));
         };
@@ -210,40 +196,54 @@ local mc_prune_mem(c: MachCache, base: int, disp: int, sz: int, rbp_esc: bool) -
     MachCache(bs: st.bs, ds: st.ds, xs: st.xs, rs: st.rs)
 }
 
+local mc_prune_mem(c: MachCache, base: int, disp: int, sz: int, esc: bool) -> MachCache = mc_keep_idx(
+    c,
+    for k in 0..<c.bs.len {
+        (eb, ed) = (gi(c.bs, k, -1), gi(c.ds, k, 0));
+        hit = if esc || base == REG[#rsp] || eb == REG[#rsp] { true } else if base == REG[#rbp] && disp < 0 {
+            eb == REG[#rbp] && disp < ed + 8 && ed < disp + sz
+        } else if base == REG[#rbp] { true } else { !(eb == REG[#rbp] && ed < 0) };
+        if hit then 0 else 1
+    },
+);
+
 local mc_prune_regs(c: MachCache, wg: int, wx: int) -> MachCache = if wg == 0 && wx == 0 { c } else {
-    st = loop k {
-        initial .bs: [int] = [];
-        initial .ds: [int] = [];
-        initial .xs: [int] = [];
-        initial .rs: [int] = [];
-        while k < c.bs.len;
-        (eb, ex, er) = (gi(c.bs, k, -1), gi(c.xs, k, 0), gi(c.rs, k, -1));
-        dead = bitAnd(wg, rb(eb)) != 0
-            || (if ex != 0 then bitAnd(wx, rb(er)) != 0 else bitAnd(wg, rb(er)) != 0);
-        if !dead {
-            bs*.push(eb);
-            ds*.push(gi(c.ds, k, 0));
-            xs*.push(ex);
-            rs*.push(er);
-        };
-    };
-    MachCache(bs: st.bs, ds: st.ds, xs: st.xs, rs: st.rs)
+    mc_keep_idx(
+        c,
+        for k in 0..<c.bs.len {
+            (eb, ex, er) = (gi(c.bs, k, -1), gi(c.xs, k, 0), gi(c.rs, k, -1));
+            dead = bitAnd(wg, rb(eb)) != 0
+                || er >= 0 && (if ex != 0 then bitAnd(wx, rb(er)) != 0 else bitAnd(wg, rb(er)) != 0);
+            if dead then 0 else 1
+        },
+    )
 };
+
+local mc_keep_call_spills(c: MachCache) -> MachCache = mc_keep_idx(
+    c,
+    for k in 0..<c.bs.len {
+        (eb, ed, ex, er) = (gi(c.bs, k, -1), gi(c.ds, k, 0), gi(c.xs, k, 0), gi(c.rs, k, -1));
+        if eb == REG[#rbp] && ed < 0 && ex == 0 && (er == EXT_K[#zero_tag] || is_callee_gpr(er)) then 1 else 0
+    },
+);
 
 local mc_put(c: MachCache, base: int, disp: int, is_x: int, reg: int) -> MachCache = if c.bs.len
     >= EXT_K[#max_cache] { c } else {
     MachCache(bs: c.bs.push(base), ds: c.ds.push(disp), xs: c.xs.push(is_x), rs: c.rs.push(reg))
 };
 
-local mc_lookup(c: MachCache, base: int, disp: int, is_x: int) -> int = loop k {
+local mc_lookup(c: MachCache, base: int, disp: int, is_x: int, pref: int) -> int = loop k {
     initial .hit = -1;
-    while k < c.bs.len && hit < 0;
+    while k < c.bs.len && hit != pref;
     if gi(c.bs, k, -1) == base && gi(c.ds, k, 0) == disp && gi(c.xs, k, -1) == is_x {
-        hit' = gi(c.rs, k, -1);
+        r = gi(c.rs, k, -1);
+        if r == pref || hit == -1 {
+            hit' = r;
+        };
     };
 }.hit;
 
-local struct MachDec { ins: [X64Inst], offs: [int], ends: [int], esc: bool, ok: bool }
+local struct MachDec { ins: [X64Inst], offs: [int], ends: [int], esc: bool, has_frame: bool, ok: bool }
 
 local struct MachMeta { has_r: [int], r_idx: [int], is_t: [int], bt: [int], ok: bool }
 
@@ -265,9 +265,15 @@ local stlf_decode_unit(code: [int]) -> MachDec {
             dr -> {
                 (op, s, s2, d) = (dr.inst.op, dr.inst.src, dr.inst.src2, dr.inst.dst);
                 is_sp = s == REG[#rbp] || s == REG[#rsp];
+                is_st = op == OP[#store_mem]
+                    || op == OP[#store_zero_mem]
+                    || op == OP[#movsd_store]
+                    || op == EXT_OP[#movaps_store];
                 s_esc = op == OP[#lea_mem] && is_sp
-                    || op == EXT_OP[#lea_sib] && (is_sp || s2 == REG[#rbp] || s2 == REG[#rsp])
-                    || op == OP[#mov_rr] && is_sp && d != REG[#rbp] && d != REG[#rsp];
+                    || (op == EXT_OP[#lea_sib] || op == OP[#load_sib])
+                        && (is_sp || s2 == REG[#rbp] || s2 == REG[#rsp])
+                    || op == OP[#mov_rr] && is_sp && d != REG[#rbp] && d != REG[#rsp]
+                    || ins.len >= 2 && d == REG[#rbp] && op != OP[#pop_r] && !is_st;
                 if s_esc {
                     esc' = true;
                 };
@@ -278,7 +284,14 @@ local stlf_decode_unit(code: [int]) -> MachDec {
             },
         };
     };
-    MachDec(ins: st.ins, offs: st.offs, ends: st.ends, esc: st.esc, ok: st.ok)
+    hf = st.ok
+        && st.ins.len >= 2
+        && st.ins[0].op == OP[#push_r]
+        && st.ins[0].src == REG[#rbp]
+        && st.ins[1].op == OP[#mov_rr]
+        && st.ins[1].dst == REG[#rbp]
+        && st.ins[1].src == REG[#rsp];
+    MachDec(ins: st.ins, offs: st.offs, ends: st.ends, esc: st.esc, has_frame: hf, ok: st.ok)
 }
 
 local stlf_build_meta(unit: UnitImage, dec: MachDec) -> MachMeta {
@@ -299,37 +312,27 @@ local stlf_build_meta(unit: UnitImage, dec: MachDec) -> MachMeta {
             initial .hi = n;
             while lo < hi;
             mid = lo + (hi - lo) div 2;
-            if gi(dec.ends, mid, 0) <= ro {
-                lo' = mid + 1;
-            } else {
-                hi' = mid;
-            };
+            (lo', hi') = if gi(dec.ends, mid, 0) <= ro then (mid + 1, hi) else (lo, mid);
         }.lo;
-        if fi < n && ro >= gi(dec.offs, fi, 0) && ro < gi(dec.ends, fi, 0) {
-            (has_r', r_idx') = (si(has_r, fi, 1), si(r_idx, r, fi));
-        } else {
-            ok' = false;
-        };
+        (has_r', r_idx', ok') = if fi < n && ro >= gi(dec.offs, fi, 0) && ro < gi(dec.ends, fi, 0) {
+            (si(has_r, fi, 1), si(r_idx, r, fi), ok)
+        } else { (has_r, r_idx, false) };
     };
     tg = loop k {
         initial .is_t = fill_ints(n + 1, 0);
         initial .bt = fill_ints(n, -1);
         initial .ok = rm.ok;
         while k < n && ok;
-        ins = dec.ins[k];
-        no_r = gi(rm.has_r, k, 0) == 0;
+        (ins, no_r) = (dec.ins[k], gi(rm.has_r, k, 0) == 0);
         if is_br_op(ins.op) && no_r {
             t = omap[gi(dec.ends, k, 0) + ins.disp] else #notFound -> @sentinel -1;
-            if t >= 0 {
-                (is_t', bt') = (si(is_t, t, 1), si(bt, k, t));
-            } else {
-                ok' = false;
-            };
-        } else if no_r
-            && (ins.op == OP[#lea_rip]
-                || ins.op == EXT_OP[#load_rip]
-                || ins.op == OP[#movsd_rip]
-                || ins.op == OP[#call_rel32]) {
+            (is_t', bt', ok') = if t >= 0 then (si(is_t, t, 1), si(bt, k, t), ok) else (is_t, bt, false);
+        } else if !no_r && ins.op == OP[#jcc_rel32]
+            || no_r
+                && (ins.op == OP[#lea_rip]
+                    || ins.op == EXT_OP[#load_rip]
+                    || ins.op == OP[#movsd_rip]
+                    || ins.op == OP[#call_rel32]) {
             ok' = false;
         };
     };
@@ -358,7 +361,13 @@ local stlf_rewrite_insts(dec: MachDec, meta: MachMeta) -> MachRw {
             ) else c1;
             out*.push(ins);
         } else if !hr && ins.op == OP[#store_zero_mem] {
-            c' = mc_prune_mem(c0, ins.dst, ins.disp, 8, dec.esc);
+            c' = mc_put(
+                mc_prune_mem(c0, ins.dst, ins.disp, 8, dec.esc),
+                ins.dst,
+                ins.disp,
+                0,
+                EXT_K[#zero_tag],
+            );
             out*.push(ins);
         } else if !hr && (ins.op == OP[#movsd_store] || ins.op == EXT_OP[#movaps_store]) {
             sz = if ins.op == OP[#movsd_store] then 8 else 16;
@@ -366,36 +375,38 @@ local stlf_rewrite_insts(dec: MachDec, meta: MachMeta) -> MachRw {
             c' = if sz == 8 then mc_put(c1, ins.dst, ins.disp, 1, ins.src) else c1;
             out*.push(ins);
         } else if !hr && ins.op == OP[#load_mem] && ins.dst != REG[#rsp] && ins.dst != REG[#rbp] {
-            hit = mc_lookup(c0, ins.src, ins.disp, 0);
+            hit = mc_lookup(c0, ins.src, ins.disp, 0, ins.dst);
             if hit == ins.dst {
-                (keep', chg', c') = (si(keep, k, 0), chg + 1, c0);
-                out*.push(inst_zero(OP[#nop]));
-            } else if hit >= 0 && hit != REG[#rsp] && hit != REG[#rbp] {
-                c1 = mc_prune_regs(c0, rb(ins.dst), 0);
-                c' = if ins.dst != ins.src then mc_put(c1, ins.src, ins.disp, 0, ins.dst) else c1;
-                out*.push(inst_rr(OP[#mov_rr], ins.dst, hit));
-                chg' = chg + 1;
+                (keep', chg', c', out') = (si(keep, k, 0), chg + 1, c0, out.push(inst_zero(OP[#nop])));
             } else {
                 c1 = mc_prune_regs(c0, rb(ins.dst), 0);
                 c' = if ins.dst != ins.src then mc_put(c1, ins.src, ins.disp, 0, ins.dst) else c1;
-                out*.push(ins);
+                ni = if hit == EXT_K[#zero_tag] {
+                    inst_ri(if ins.dst == REG[#rax] then OP[#mov_eax_imm32] else OP[#mov_ri32], ins.dst, 0)
+                } else if hit >= 0 && hit != REG[#rsp] && hit != REG[#rbp] {
+                    inst_rr(OP[#mov_rr], ins.dst, hit)
+                } else { ins };
+                (out', chg') = (out.push(ni), chg + (if ni.op != ins.op then 1 else 0));
             };
         } else if !hr && ins.op == OP[#movsd_load] {
-            hit = mc_lookup(c0, ins.src, ins.disp, 1);
+            hit = mc_lookup(c0, ins.src, ins.disp, 1, ins.dst);
             if hit == ins.dst {
-                (keep', chg', c') = (si(keep, k, 0), chg + 1, c0);
-                out*.push(inst_zero(OP[#nop]));
-            } else if hit >= 0 {
-                c' = mc_put(mc_prune_regs(c0, 0, rb(ins.dst)), ins.src, ins.disp, 1, ins.dst);
-                out*.push(inst_rr(OP[#movsd_rr], ins.dst, hit));
-                chg' = chg + 1;
+                (keep', chg', c', out') = (si(keep, k, 0), chg + 1, c0, out.push(inst_zero(OP[#nop])));
             } else {
                 c' = mc_put(mc_prune_regs(c0, 0, rb(ins.dst)), ins.src, ins.disp, 1, ins.dst);
-                out*.push(ins);
+                ni = if hit >= 0 then inst_rr(OP[#movsd_rr], ins.dst, hit) else ins;
+                (out', chg') = (out.push(ni), chg + (if hit >= 0 then 1 else 0));
             };
+        } else if !hr
+            && (ins.op == OP[#mov_rr] || ins.op == OP[#movsd_rr])
+            && ins.dst == ins.src
+            && (ins.op == OP[#movsd_rr] || ins.dst != REG[#rsp] && ins.dst != REG[#rbp]) {
+            (keep', chg', c', out') = (si(keep, k, 0), chg + 1, c0, out.push(inst_zero(OP[#nop])));
         } else {
             (wg, wx, bar) = stlf_mach_writes(ins);
-            c' = if bar || hr && ins.op != EXT_OP[#load_rip] then mc_empty() else mc_prune_regs(c0, wg, wx);
+            is_c = ins.op == OP[#call_rel32] || ins.op == OP[#call_reg];
+            c' = if is_c && !dec.esc && dec.has_frame { mc_keep_call_spills(c0) } else if bar
+                || hr && ins.op != EXT_OP[#load_rip] { mc_empty() } else { mc_prune_regs(c0, wg, wx) };
             out*.push(ins);
         };
     };
@@ -411,29 +422,26 @@ local stlf_emit_and_patch(unit: UnitImage, dec: MachDec, meta: MachMeta, rw: Mac
         initial .ok = true;
         while k < n && ok;
         no' = si(no, k, buf.len);
-        if gi(rw.keep, k, 0) != 0 {
-            if gi(meta.has_r, k, 0) != 0 {
-                (s0, e0) = (gi(dec.offs, k, 0), gi(dec.ends, k, 0));
-                b1 = loop j {
-                    initial .b = buf;
-                    while s0 + j < e0;
-                    b*.push(gi(unit.code, s0 + j, 0));
-                }.b;
-                (buf', ne') = (b1, si(ne, k, b1.len));
-            } else {
-                ins = rw.out[k];
-                e_ins = if is_br_op(ins.op) then ins with { disp = 0 } else ins;
-                match encode_inst_into(buf, e_ins) {
-                    #invalidInst -> {
-                        ok' = false;
-                    },
-                    b1 -> {
-                        (buf', ne') = (b1, si(ne, k, b1.len));
-                    },
-                };
-            };
-        } else {
+        if gi(rw.keep, k, 0) == 0 {
             ne' = si(ne, k, buf.len);
+        } else if gi(meta.has_r, k, 0) != 0 {
+            (s0, e0) = (gi(dec.offs, k, 0), gi(dec.ends, k, 0));
+            b1 = loop j {
+                initial .b = buf;
+                while s0 + j < e0;
+                b*.push(gi(unit.code, s0 + j, 0));
+            }.b;
+            (buf', ne') = (b1, si(ne, k, b1.len));
+        } else {
+            ins = rw.out[k];
+            match encode_inst_into(buf, if is_br_op(ins.op) then ins with { disp = 0 } else ins) {
+                #invalidInst -> {
+                    ok' = false;
+                },
+                b1 -> {
+                    (buf', ne') = (b1, si(ne, k, b1.len));
+                },
+            };
         };
     };
     no_all = si(em.no, n, em.buf.len);
@@ -445,24 +453,21 @@ local stlf_emit_and_patch(unit: UnitImage, dec: MachDec, meta: MachMeta, rw: Mac
         if t >= 0 && gi(rw.keep, k, 0) != 0 {
             eo = gi(em.ne, k, 0);
             d = gi(no_all, t, 0) - eo;
-            if fits_i32(d) {
-                buf' = patch_i32(buf, eo - 4, d);
-            } else {
-                ok' = false;
-            };
+            (buf', ok') = if fits_i32(d) then (patch_i32(buf, eo - 4, d), ok) else (buf, false);
         };
     };
     if !pat.ok { unit } else {
-        new_ro = for r in 0..<unit.reloc_offs.len {
-            fi = gi(meta.r_idx, r, 0);
-            gi(no_all, fi, 0) + (gi(unit.reloc_offs, r, 0) - gi(dec.offs, fi, 0))
-        };
-        unit with { code = pat.buf, reloc_offs = new_ro }
+        unit with {
+            code = pat.buf,
+            reloc_offs = for r in 0..<unit.reloc_offs.len {
+                fi = gi(meta.r_idx, r, 0);
+                gi(no_all, fi, 0) + (gi(unit.reloc_offs, r, 0) - gi(dec.offs, fi, 0))
+            },
+        }
     }
 }
 
-/// Post-schedule machine-level STLF & redundant `[rbp + off]`/memory reload elimination pass. Preserves
-/// RFLAGS, `rsp`/`rbp`, relocations, exact intra-function branch targets, and `@cryptosafe`.
+/// Post-schedule machine-level STLF, constant-slot remat, CFG spill DSE, and dead-reg DCE pass.
 x64_post_sched_stlf_unit_impl(unit: UnitImage) -> UnitImage = if unit.cryptosafe || unit.code.len == 0 {
     unit
 } else {
@@ -470,8 +475,26 @@ x64_post_sched_stlf_unit_impl(unit: UnitImage) -> UnitImage = if unit.cryptosafe
     if !dec.ok || dec.ins.len == 0 { unit } else {
         meta = stlf_build_meta(unit, dec);
         if !meta.ok { unit } else {
-            rw = stlf_rewrite_insts(dec, meta);
-            if rw.chg == 0 then unit else stlf_emit_and_patch(unit, dec, meta, rw)
+            rw0 = stlf_rewrite_insts(dec, meta);
+            cfg = x64_mach_build_cfg(rw0.out, meta.has_r, meta.is_t, meta.bt);
+            (i1, c1) = x64_mach_const_slot_remat(
+                rw0.out,
+                rw0.keep,
+                meta.has_r,
+                meta.is_t,
+                dec.esc,
+                dec.has_frame,
+            );
+            (k1, c2) = x64_mach_spill_dse(cfg, i1, rw0.keep, meta.has_r, dec.esc, dec.has_frame);
+            (k2, c3) = x64_mach_dead_reg_dce(cfg, i1, k1, meta.has_r);
+            (k3, c4) = x64_mach_drop_fallthrough_jmps(i1, k2, meta.has_r, meta.bt);
+            tot = rw0.chg + c1 + c2 + c3 + c4;
+            if tot == 0 then unit else stlf_emit_and_patch(
+                unit,
+                dec,
+                meta,
+                MachRw(out: i1, keep: k3, chg: tot),
+            )
         }
     }
 };
