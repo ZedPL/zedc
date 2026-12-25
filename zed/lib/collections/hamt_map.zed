@@ -1,0 +1,497 @@
+//! Pure-Zed (`PortCaps = []`) Persistent Hash Array Mapped Trie (HAMT) (`zed/lib/collections/hamt_map.zed`).
+//!
+//! Immutable path-copying 32-way HAMT ([HamtMap]) with popcount-indexed compact bitmap nodes, structural
+//! sharing via monotonic node IDs, `O(log32 n)` lookup/insert/delete, canonical branch contraction, sorted
+//! collision buckets, deterministic insertion-order-independent iteration, [hamt_verify_invariants], and
+//! [hamt_verify_sharing].
+
+PortCaps = [];
+
+/// Hash bits consumed per trie level (`5`, branching factor `32`).
+HAMT_BITS = 5;
+
+/// Bitmask for a 5-bit trie level fragment (`0x1F` = `31`).
+HAMT_MASK = 31;
+
+/// Maximum shift for 32-bit unsigned hashes (`30`, at most 7 trie levels).
+HAMT_MAX_SHIFT = 30;
+
+/// Fail-closed error atoms returned by [HamtMap] lookups, checked removals, and invariant verifiers.
+type HamtErr = #notFound | #corruptTrie;
+
+/// Key-value pair stored in a persistent [HamtMap].
+struct HamtEntry { key: int, val: int }
+
+/// Persistent HAMT node: `#hamtEmpty`, `#hamtLeaf(id, hash, key, val)`, `#hamtBranch(id, bitmap, children)`,
+/// or `#hamtCollision(id, hash, entries)` holding `>= 2` keys with identical 32-bit hash sorted by [key].
+type HamtNode = #hamtEmpty
+    | #hamtLeaf(int, int, int, int)
+    | #hamtBranch(int, int, [HamtNode])
+    | #hamtCollision(int, int, [HamtEntry]);
+
+/// Pure persistent HAMT map storing [root], entry count [size], and monotonic node counter [next_id].
+struct HamtMap { root: HamtNode, size: int, next_id: int }
+
+/// Output of [hamt_delete_checked] and [hamt_delete_checked_hashed], carrying removed [entry] and [map].
+struct HamtDeleteOut { entry: HamtEntry, map: HamtMap }
+
+/// Output of [hamt_verify_invariants], reporting verified node/entry counts and [max_depth].
+struct HamtStats {
+    size: int,
+    node_count: int,
+    branch_count: int,
+    leaf_count: int,
+    collision_count: int,
+    max_depth: int,
+}
+
+/// Output of [hamt_verify_sharing], certifying structural sharing between an older and newer [HamtMap].
+struct HamtSharingReport {
+    shared_nodes: int,
+    new_nodes: int,
+    old_only_nodes: int,
+    old_size: int,
+    new_size: int,
+}
+
+local M32 = 0xFFFF_FFFF;
+
+local struct HEntry { h: int, k: int, v: int }
+
+local struct InvRes { ok: bool, sz: int, br: int, lf: int, cl: int, md: int }
+
+local struct NodeMeta { id: int, kind: int, a: int, b: int, c: int }
+
+local mix32(x: int) -> int {
+    x0 = bitAnd(x, M32);
+    x1 = bitAnd(bitXor(x0, shr(x0, 16)) * 0x45D9_F3B, M32);
+    x2 = bitAnd(bitXor(x1, shr(x1, 16)) * 0x45D9_F3B, M32);
+    bitAnd(bitXor(x2, shr(x2, 16)), M32)
+}
+
+/// Computes a deterministic 32-bit unsigned avalanche hash (`0..=0xFFFF_FFFF`) for 64-bit integer [key].
+hamt_hash_key(key: int) -> int = mix32(
+    bitXor(mix32(bitAnd(key, M32)), bitAnd(bitAnd(shr(key, 32), M32) * 0x1B87_3593 + 0x9E37_79B9, M32)),
+);
+
+local bpos(h: int, sh: int) -> int = shl(1, bitAnd(shr(h, sh), HAMT_MASK));
+
+local bidx(bm: int, bit: int) -> int = popcount(bitAnd(bm, bit - 1));
+
+local is_term(n: HamtNode) -> bool = match n {
+    #hamtLeaf(_i, _h, _k, _v) -> true,
+    #hamtCollision(_i, _h, _e) -> true,
+    _ -> false,
+};
+
+local c_ins(ch: [HamtNode], idx: int, node: HamtNode) -> [HamtNode] = for i in 0..<ch.len + 1 {
+    if i < idx { ch[i] } else if i == idx { node } else { ch[i - 1] }
+};
+
+local c_rem(ch: [HamtNode], idx: int) -> [HamtNode] = for i in 0..<ch.len - 1 {
+    if i < idx { ch[i] } else { ch[i + 1] }
+};
+
+local e_rem(es: [HamtEntry], idx: int) -> [HamtEntry] = for i in 0..<es.len - 1 {
+    if i < idx { es[i] } else { es[i + 1] }
+};
+
+local coll_find(es: [HamtEntry], k: int) -> int = loop i {
+    initial .f = -1;
+    while i < es.len && f < 0;
+    if es[i].key == k {
+        f' = i;
+    };
+}.f;
+
+local coll_upsert(es: [HamtEntry], k: int, v: int) -> ([HamtEntry], bool) {
+    pos = coll_find(es, k);
+    if pos >= 0 { (es.set(pos, HamtEntry(key: k, val: v)), false) } else {
+        ins = loop i {
+            initial .p = 0;
+            while i < es.len && es[i].key < k;
+            p' = i + 1;
+        }.p;
+        nes = for i in 0..<es.len + 1 {
+            if i < ins { es[i] } else if i == ins { HamtEntry(key: k, val: v) } else { es[i - 1] }
+        };
+        (nes, true)
+    }
+}
+
+local branch_two(h1: int, n1: HamtNode, h2: int, n2: HamtNode, sh: int, nid: int) -> (HamtNode, int) {
+    b1 = bpos(h1, sh);
+    b2 = bpos(h2, sh);
+    if b1 == b2 {
+        (sub, nid1) = branch_two(h1, n1, h2, n2, sh + HAMT_BITS, nid);
+        (#hamtBranch(nid1, b1, [sub]), nid1 + 1)
+    } else if b1 < b2 { (#hamtBranch(nid, bitOr(b1, b2), [n1, n2]), nid + 1) } else {
+        (#hamtBranch(nid, bitOr(b1, b2), [n2, n1]), nid + 1)
+    }
+}
+
+local get_rec(n: HamtNode, h: int, k: int, sh: int) -> int | HamtErr = match n {
+    #hamtEmpty -> #notFound,
+    #hamtLeaf(_i, lh, lk, lv) -> if lh == h && lk == k { lv } else { #notFound },
+    #hamtCollision(_i, ch, es) -> if ch != h { #notFound } else {
+        p = coll_find(es, k);
+        if p >= 0 { es[p].val } else { #notFound }
+    },
+    #hamtBranch(_i, bm, ch) -> {
+        bit = bpos(h, sh);
+        if bitAnd(bm, bit) == 0 { #notFound } else { get_rec(ch[bidx(bm, bit)], h, k, sh + HAMT_BITS) }
+    },
+};
+
+local ins_rec(n: HamtNode, h: int, k: int, v: int, sh: int, nid: int) -> (HamtNode, int, bool) = match n {
+    #hamtEmpty -> (#hamtLeaf(nid, h, k, v), nid + 1, true),
+    #hamtLeaf(_i, lh, lk, lv) -> if lk == k && lh == h {
+        if lv == v { (n, nid, false) } else { (#hamtLeaf(nid, h, k, v), nid + 1, false) }
+    } else if lh == h {
+        es = if lk < k { [HamtEntry(key: lk, val: lv), HamtEntry(key: k, val: v)] } else {
+            [HamtEntry(key: k, val: v), HamtEntry(key: lk, val: lv)]
+        };
+        (#hamtCollision(nid, h, es), nid + 1, true)
+    } else {
+        (br, nid1) = branch_two(lh, n, h, #hamtLeaf(nid, h, k, v), sh, nid + 1);
+        (br, nid1, true)
+    },
+    #hamtCollision(_i, ch, es) -> if ch == h {
+        p = coll_find(es, k);
+        if p >= 0 && es[p].val == v { (n, nid, false) } else {
+            (nes, added) = coll_upsert(es, k, v);
+            (#hamtCollision(nid, ch, nes), nid + 1, added)
+        }
+    } else {
+        (br, nid1) = branch_two(ch, n, h, #hamtLeaf(nid, h, k, v), sh, nid + 1);
+        (br, nid1, true)
+    },
+    #hamtBranch(_i, bm, ch) -> {
+        bit = bpos(h, sh);
+        idx = bidx(bm, bit);
+        if bitAnd(bm, bit) == 0 {
+            nch = c_ins(ch, idx, #hamtLeaf(nid, h, k, v));
+            (#hamtBranch(nid + 1, bitOr(bm, bit), nch), nid + 2, true)
+        } else {
+            (sn, snid, add) = ins_rec(ch[idx], h, k, v, sh + HAMT_BITS, nid);
+            if snid == nid { (n, nid, false) } else {
+                (#hamtBranch(snid, bm, ch.set(idx, sn)), snid + 1, add)
+            }
+        }
+    },
+};
+
+local del_rec(n: HamtNode, h: int, k: int, sh: int, nid: int) -> (HamtNode, int, bool, int) = match n {
+    #hamtEmpty -> (n, nid, false, 0),
+    #hamtLeaf(_i, lh, lk, lv) -> if lh == h && lk == k { (#hamtEmpty, nid, true, lv) } else {
+        (n, nid, false, 0)
+    },
+    #hamtCollision(_i, ch, es) -> if ch != h { (n, nid, false, 0) } else {
+        p = coll_find(es, k);
+        if p < 0 { (n, nid, false, 0) } else {
+            nes = e_rem(es, p);
+            nn = if nes.len == 1 { #hamtLeaf(nid, ch, nes[0].key, nes[0].val) } else {
+                #hamtCollision(nid, ch, nes)
+            };
+            (nn, nid + 1, true, es[p].val)
+        }
+    },
+    #hamtBranch(_i, bm, ch) -> {
+        bit = bpos(h, sh);
+        if bitAnd(bm, bit) == 0 { (n, nid, false, 0) } else {
+            idx = bidx(bm, bit);
+            (sn, snid, ok, rv) = del_rec(ch[idx], h, k, sh + HAMT_BITS, nid);
+            if !ok { (n, nid, false, 0) } else {
+                match sn {
+                    #hamtEmpty -> {
+                        nbm = bitXor(bm, bit);
+                        if nbm == 0 { (#hamtEmpty, snid, true, rv) } else {
+                            nch = c_rem(ch, idx);
+                            if nch.len == 1 && is_term(nch[0]) { (nch[0], snid, true, rv) } else {
+                                (#hamtBranch(snid, nbm, nch), snid + 1, true, rv)
+                            }
+                        }
+                    },
+                    _ -> if ch.len == 1 && is_term(sn) { (sn, snid, true, rv) } else {
+                        (#hamtBranch(snid, bm, ch.set(idx, sn)), snid + 1, true, rv)
+                    },
+                }
+            }
+        }
+    },
+};
+
+local collect_h(n: HamtNode, acc: [HEntry]) -> [HEntry] = match n {
+    #hamtEmpty -> acc,
+    #hamtLeaf(_i, h, k, v) -> acc.push(HEntry(h:, k:, v:)),
+    #hamtCollision(_i, h, es) -> loop i {
+        initial .out = acc;
+        while i < es.len;
+        out' = out.push(HEntry(h:, k: es[i].key, v: es[i].val));
+    }.out,
+    #hamtBranch(_i, _bm, ch) -> loop i {
+        initial .out = acc;
+        while i < ch.len;
+        out' = collect_h(ch[i], out);
+    }.out,
+};
+
+local pfx_ok(h: int, sh: int, pfx: int) -> bool = h >= 0
+    && h <= M32
+    && if sh == 0 { true } else if sh <= HAMT_MAX_SHIFT { bitAnd(h, shl(1, sh) - 1) == pfx } else {
+        h == pfx
+    };
+
+local coll_sorted(es: [HamtEntry]) -> bool = es.len >= 2
+    && loop i {
+        initial .ok = true;
+        while i < es.len && ok;
+        if i > 0 && es[i - 1].key >= es[i].key {
+            ok' = false;
+        };
+    }.ok;
+
+local bad_inv() -> InvRes = InvRes(ok: false, sz: 0, br: 0, lf: 0, cl: 0, md: 0);
+
+local verify_rec(n: HamtNode, sh: int, pfx: int, d: int, nid: int) -> InvRes = match n {
+    #hamtEmpty -> if d == 0 { InvRes(ok: true, sz: 0, br: 0, lf: 0, cl: 0, md: 0) } else { bad_inv() },
+    #hamtLeaf(id, h, _k, _v) -> if id < 0 || id >= nid || !pfx_ok(h, sh, pfx) { bad_inv() } else {
+        InvRes(ok: true, sz: 1, br: 0, lf: 1, cl: 0, md: d)
+    },
+    #hamtCollision(id, h, es) -> if id < 0 || id >= nid || !pfx_ok(h, sh, pfx) || !coll_sorted(es) {
+        bad_inv()
+    } else { InvRes(ok: true, sz: es.len, br: 0, lf: 0, cl: 1, md: d) },
+    #hamtBranch(id, bm, ch) -> {
+        mb = if sh == HAMT_MAX_SHIFT { 15 } else { M32 };
+        if id < 0
+            || id >= nid
+            || sh > HAMT_MAX_SHIFT
+            || bm <= 0
+            || bm > mb
+            || ch.len != popcount(bm)
+            || ch.len == 1 && is_term(ch[0]) { bad_inv() } else {
+            st = loop _s {
+                initial .rem = bm;
+                initial .ci = 0;
+                initial .ok = true;
+                initial .sz = 0;
+                initial .br = 1;
+                initial .lf = 0;
+                initial .cl = 0;
+                initial .md = d;
+                while rem != 0 && ok;
+                sl = ctz(rem);
+                r = match ch[ci] {
+                    #hamtEmpty -> bad_inv(),
+                    c -> verify_rec(c, sh + HAMT_BITS, bitOr(pfx, shl(sl, sh)), d + 1, nid),
+                };
+                ok' = r.ok;
+                sz' = sz + r.sz;
+                br' = br + r.br;
+                lf' = lf + r.lf;
+                cl' = cl + r.cl;
+                md' = if r.md > md { r.md } else { md };
+                rem' = bitXor(rem, shl(1, sl));
+                ci' = ci + 1;
+            };
+            if st.ok && st.ci == ch.len {
+                InvRes(ok: true, sz: st.sz, br: st.br, lf: st.lf, cl: st.cl, md: st.md)
+            } else { bad_inv() }
+        }
+    },
+};
+
+local collect_meta(n: HamtNode, acc: [NodeMeta]) -> [NodeMeta] = match n {
+    #hamtEmpty -> acc,
+    #hamtLeaf(id, h, k, v) -> acc.push(NodeMeta(id:, kind: 1, a: h, b: k, c: v)),
+    #hamtCollision(id, h, es) -> acc.push(NodeMeta(id:, kind: 2, a: h, b: es.len, c: es[0].key)),
+    #hamtBranch(id, bm, ch) -> loop i {
+        initial .out = acc.push(NodeMeta(id:, kind: 3, a: bm, b: ch.len, c: 0));
+        while i < ch.len;
+        out' = collect_meta(ch[i], out);
+    }.out,
+};
+
+local inv_ok(m: HamtMap) -> bool = match hamt_verify_invariants(m) {
+    #notFound -> false,
+    #corruptTrie -> false,
+    _ -> true,
+};
+
+/// Returns an empty persistent [HamtMap].
+hamt_empty() -> HamtMap = HamtMap(root: #hamtEmpty, size: 0, next_id: 0);
+
+/// Returns the number of entries stored in [m] (`O(1)`).
+hamt_len(m: HamtMap) -> int = m.size;
+
+/// Returns `true` iff [m] contains zero entries (`O(1)`).
+hamt_is_empty(m: HamtMap) -> bool = m.size == 0;
+
+/// Looks up [key] in [m] using explicit 32-bit [h] (`O(log32 n)`), returning its value or `#notFound`.
+hamt_get_hashed(m: HamtMap, key: int, h: int) -> int | HamtErr = get_rec(m.root, bitAnd(h, M32), key, 0);
+
+/// Looks up [key] in [m] (`O(log32 n)`), returning its mapped value or `#notFound`.
+hamt_get(m: HamtMap, key: int) -> int | HamtErr = hamt_get_hashed(m, key, hamt_hash_key(key));
+
+/// Returns `true` iff [key] with explicit 32-bit [h] is present in [m] (`O(log32 n)`).
+hamt_contains_hashed(m: HamtMap, key: int, h: int) -> bool = match hamt_get_hashed(m, key, h) {
+    #notFound -> false,
+    #corruptTrie -> false,
+    _ -> true,
+};
+
+/// Returns `true` iff [key] is present in [m] (`O(log32 n)`).
+hamt_contains(m: HamtMap, key: int) -> bool = hamt_contains_hashed(m, key, hamt_hash_key(key));
+
+/// Inserts or updates ([key], [val]) in [m] under explicit 32-bit [h] (`O(log32 n)`), sharing untouched
+/// subtrees.
+hamt_insert_hashed(m: HamtMap, key: int, val: int, h: int) -> HamtMap {
+    (rn, rnid, added) = ins_rec(m.root, bitAnd(h, M32), key, val, 0, m.next_id);
+    HamtMap(root: rn, size: m.size + if added { 1 } else { 0 }, next_id: rnid)
+}
+
+/// Inserts or updates ([key], [val]) in [m] (`O(log32 n)`), structurally sharing untouched subtrees.
+hamt_insert(m: HamtMap, key: int, val: int) -> HamtMap = hamt_insert_hashed(m, key, val, hamt_hash_key(key));
+
+/// Removes [key] with explicit 32-bit [h] from [m] (`O(log32 n)`), returning [HamtDeleteOut] or `#notFound`.
+hamt_delete_checked_hashed(m: HamtMap, key: int, h: int) -> HamtDeleteOut | HamtErr {
+    (rn, rnid, ok, rv) = del_rec(m.root, bitAnd(h, M32), key, 0, m.next_id);
+    if !ok { #notFound } else {
+        HamtDeleteOut(
+            entry: HamtEntry(key:, val: rv),
+            map: HamtMap(root: rn, size: m.size - 1, next_id: rnid),
+        )
+    }
+}
+
+/// Removes [key] from [m] (`O(log32 n)`), returning [HamtDeleteOut] or `#notFound`.
+hamt_delete_checked(m: HamtMap, k: int) -> HamtDeleteOut | HamtErr = hamt_delete_checked_hashed(
+    m,
+    k,
+    hamt_hash_key(k),
+);
+
+/// Returns a new [HamtMap] without [key] under explicit 32-bit [h] (`O(log32 n)`), or [m] if absent.
+hamt_delete_hashed(m: HamtMap, key: int, h: int) -> HamtMap = match hamt_delete_checked_hashed(m, key, h) {
+    #notFound -> m,
+    #corruptTrie -> m,
+    out -> out.map,
+};
+
+/// Returns a new [HamtMap] without [key] (`O(log32 n)`), or [m] unchanged if absent.
+hamt_delete(m: HamtMap, key: int) -> HamtMap = hamt_delete_hashed(m, key, hamt_hash_key(key));
+
+/// Builds a persistent [HamtMap] from [entries] (later entries overwrite earlier duplicates).
+hamt_from_entries(entries: [HamtEntry]) -> HamtMap = loop i {
+    initial .m = hamt_empty();
+    while i < entries.len;
+    m' = hamt_insert(m, entries[i].key, entries[i].val);
+}.m;
+
+/// Materializes all entries of [m] in deterministic canonical trie order (`O(n)`).
+hamt_to_entries(m: HamtMap) -> [HamtEntry] = for e in collect_h(m.root, []) { HamtEntry(key: e.k, val: e.v) };
+
+/// Materializes all keys of [m] in deterministic canonical trie order (`O(n)`).
+hamt_to_keys(m: HamtMap) -> [int] = for e in collect_h(m.root, []) { e.k };
+
+/// Materializes all values of [m] in deterministic canonical trie order (`O(n)`).
+hamt_to_values(m: HamtMap) -> [int] = for e in collect_h(m.root, []) { e.v };
+
+/// Returns a right-biased persistent merge of [base] and [overrides], preserving stored hashes.
+hamt_merge(base: HamtMap, overrides: HamtMap) -> HamtMap {
+    hs = collect_h(overrides.root, []);
+    loop i {
+        initial .m = base;
+        while i < hs.len;
+        m' = hamt_insert_hashed(m, hs[i].k, hs[i].v, hs[i].h);
+    }.m
+}
+
+/// Returns a persistent [HamtMap] containing entries of [a] whose keys are absent from [b].
+hamt_diff(a: HamtMap, b: HamtMap) -> HamtMap {
+    hs = collect_h(a.root, []);
+    loop i {
+        initial .m = hamt_empty();
+        while i < hs.len;
+        e = hs[i];
+        m' = if hamt_contains_hashed(b, e.k, e.h) { m } else { hamt_insert_hashed(m, e.k, e.v, e.h) };
+    }.m
+}
+
+/// Returns `true` iff [a] and [b] contain the exact same key-value mappings.
+hamt_equals(a: HamtMap, b: HamtMap) -> bool {
+    ea = collect_h(a.root, []);
+    eb = collect_h(b.root, []);
+    a.size == b.size
+        && ea.len == eb.len
+        && loop i {
+            initial .ok = true;
+            while i < ea.len && ok;
+            ok' = ea[i].k == eb[i].k && ea[i].v == eb[i].v;
+        }.ok
+}
+
+/// Verifies all HAMT invariants on [m]. Returns [HamtStats] or `#corruptTrie`.
+hamt_verify_invariants(m: HamtMap) -> HamtStats | HamtErr = if m.size < 0 || m.next_id < 0 {
+    #corruptTrie
+} else {
+    r = verify_rec(m.root, 0, 0, 0, m.next_id);
+    if !r.ok || r.sz != m.size { #corruptTrie } else {
+        HamtStats(
+            size: r.sz,
+            node_count: r.br + r.lf + r.cl,
+            branch_count: r.br,
+            leaf_count: r.lf,
+            collision_count: r.cl,
+            max_depth: r.md,
+        )
+    }
+};
+
+/// Certifies structural sharing between [old_map] and [new_map] by verifying invariants, unique node IDs, and
+/// immutable shared node payloads. Fails closed with `#corruptTrie` on any violation.
+hamt_verify_sharing(old_map: HamtMap, new_map: HamtMap) -> HamtSharingReport | HamtErr = if !inv_ok(old_map)
+    || !inv_ok(new_map) { #corruptTrie } else {
+    om = collect_meta(old_map.root, []);
+    nm = collect_meta(new_map.root, []);
+    ix = loop i {
+        initial .idx = hamt_empty();
+        initial .ok = true;
+        while i < om.len && ok;
+        ok' = !hamt_contains(idx, om[i].id);
+        idx' = hamt_insert(idx, om[i].id, i);
+    };
+    if !ix.ok { #corruptTrie } else {
+        chk = loop j {
+            initial .seen = hamt_empty();
+            initial .sh = 0;
+            initial .ok = true;
+            while j < nm.len && ok;
+            m = nm[j];
+            dup = hamt_contains(seen, m.id);
+            seen' = hamt_insert(seen, m.id, 1);
+            (sok, dsh) = if dup { (false, 0) } else {
+                match hamt_get(ix.idx, m.id) {
+                    #notFound -> (true, 0),
+                    #corruptTrie -> (false, 0),
+                    oi -> {
+                        o = om[oi];
+                        same = o.kind == m.kind && o.a == m.a && o.b == m.b && o.c == m.c;
+                        (same, if same { 1 } else { 0 })
+                    },
+                }
+            };
+            ok' = sok;
+            sh' = sh + dsh;
+        };
+        if !chk.ok { #corruptTrie } else {
+            HamtSharingReport(
+                shared_nodes: chk.sh,
+                new_nodes: nm.len - chk.sh,
+                old_only_nodes: om.len - chk.sh,
+                old_size: old_map.size,
+                new_size: new_map.size,
+            )
+        }
+    }
+};

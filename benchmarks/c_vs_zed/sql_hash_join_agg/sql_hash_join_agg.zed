@@ -1,0 +1,492 @@
+//! Vectorized Radix-Partitioned Hash Join and Grouped Aggregation Benchmark
+//! (`PortCaps = [#Process, #Console]`).
+//!
+//! Deterministic synthetic customer/order tables with 1024-row vectorized filtering, 16-way radix
+//! partitioning, per-partition Bloom filter pre-filtering, open-addressing hash join, grouped
+//! SUM/COUNT/MIN/MAX aggregation, and 64-bit FNV-1a checksum parity against C99.
+
+PortCaps = [#Process, #Console];
+
+local VEC_SIZE = 1024;
+
+local RADIX_PARTS = 16;
+
+local AGG_SLOTS = 1024;
+
+local MAX_GROUPS = 512;
+
+local CREDIT_MIN = 450;
+
+local M32 = 4294967295;
+
+/// Split-32 unsigned 64-bit FNV-1a accumulator.
+struct U64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// Synthetic columnar `customers` table.
+struct CustTable { key: [int] = [], meta: [int] = [], credit: [int] = [], active: [int] = [] }
+
+/// Synthetic columnar `orders` table.
+struct OrdTable {
+    ckey: [int] = [],
+    chan: [int] = [],
+    qty: [int] = [],
+    amt: [int] = [],
+    disc: [int] = [],
+    status: [int] = [],
+}
+
+/// Filtered columnar batch (`v1`/`v2` empty for build-side customers).
+struct Batch { key: [int] = [], v0: [int] = [], v1: [int] = [], v2: [int] = [], len: int = 0 }
+
+/// 16-way radix-partitioned buffer with 17-slot exclusive prefix offsets.
+struct RadixBuf { off: [int] = [], key: [int] = [], v0: [int] = [], v1: [int] = [], v2: [int] = [] }
+
+/// Grouped open-addressing hash aggregation state (`grp` stride 5: count, sum_net, sum_qty, min_net, max_net;
+/// `meta`: `[groups, join_matches, bloom_reject, bloom_fp, ht_probes, build_coll]`).
+struct AggState { ht_key: [int] = [], ht_gid: [int] = [], grp: [int] = [], meta: [int] = [] }
+
+/// Per-partition Bloom filter + open-addressing join hash table.
+struct PartHT {
+    bloom: [int] = [],
+    ht_k: [int] = [],
+    ht_v: [int] = [],
+    bmask: int = 0,
+    hmask: int = 0,
+    coll: int = 0,
+}
+
+/// Finalized summary aggregates and FNV-1a checksum.
+struct FinalAgg {
+    cnt: int = 0,
+    net: int = 0,
+    qty: int = 0,
+    mn: int = 0,
+    mx: int = 0,
+    smn: int = 0,
+    smx: int = 0,
+    h: U64 = U64(),
+}
+
+local gi(a: [int], i: int) -> int = a[i] else #outOfBounds -> @sentinel 0;
+
+local si(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local zeros(n: int) -> [int] = for _i in 0..<n { 0 };
+
+local lcg(s: int) -> int = bitAnd(bitAnd(s, 2147483647) * 1103515245 + 12345, 2147483647);
+
+local hash32(x: int) -> int {
+    h0 = bitAnd(x, M32);
+    h1 = bitAnd(bitXor(h0, shr(h0, 16)) * 1597334677, M32);
+    h2 = bitAnd(bitXor(h1, shr(h1, 13)) * 1103515245, M32);
+    bitXor(h2, shr(h2, 16))
+}
+
+local next_pow2(n: int) -> int = loop {
+    initial .p = 1;
+    while p < n;
+    p' = shl(p, 1);
+}.p;
+
+local fnv_u32(h: U64, v: int) -> U64 {
+    r = loop k {
+        initial .hi = h.hi;
+        initial .lo = h.lo;
+        while k < 4;
+        x = bitXor(lo, bitAnd(shr(v, k * 8), 255));
+        p = x * 435;
+        hi' = bitAnd(hi * 435 + shr(p, 32) + bitAnd(x, 16777215) * 256, M32);
+        lo' = bitAnd(p, M32);
+    };
+    U64(hi: r.hi, lo: r.lo)
+}
+
+local fnv_i64(h: U64, v: int) -> U64 = fnv_u32(fnv_u32(h, bitAnd(v, M32)), bitAnd(shr(v, 32), M32));
+
+local fnv_hex(h: U64) -> Utf8String = loop i {
+    initial .out = "";
+    while i < 16;
+    d = bitAnd(shr(if i < 8 { h.hi } else { h.lo }, (7 - bitAnd(i, 7)) * 4), 15);
+    out' = out ++ "0123456789abcdef".slice(d, d + 1);
+}.out;
+
+local gen_customers(scale: int) -> CustTable {
+    n = 4096 * scale;
+    r = loop i {
+        initial .key = zeros(n);
+        initial .meta = zeros(n);
+        initial .credit = zeros(n);
+        initial .active = zeros(n);
+        initial .s = 135792468;
+        while i < n;
+        (s1, s2) = (lcg(s), lcg(lcg(s)));
+        (reg, tier, seg) = (shr(s1, 4) mod 8, shr(s1, 10) mod 4, shr(s1, 14) mod 4);
+        (key', meta') = (si(key, i, i + 1), si(meta, i, reg * 16 + tier * 4 + seg));
+        credit' = si(credit, i, 300 + shr(s2, 4) mod 551);
+        active' = si(active, i, if shr(s2, 16) mod 4 == 0 { 0 } else { 1 });
+        s' = s2;
+    };
+    CustTable(key: r.key, meta: r.meta, credit: r.credit, active: r.active)
+}
+
+local gen_orders(scale: int, n_cust: int) -> OrdTable {
+    n = 16384 * scale;
+    dom = n_cust + n_cust div 3;
+    r = loop i {
+        initial .ckey = zeros(n);
+        initial .chan = zeros(n);
+        initial .qty = zeros(n);
+        initial .amt = zeros(n);
+        initial .disc = zeros(n);
+        initial .status = zeros(n);
+        initial .s = 246813579;
+        while i < n;
+        s1 = lcg(s);
+        s2 = lcg(s1);
+        s3 = lcg(s2);
+        qv = 1 + shr(s2, 4) mod 12;
+        am = qv * (50 + shr(s2, 12) mod 951);
+        dp = shr(s3, 4) mod 21;
+        ckey' = si(ckey, i, 1 + shr(s1, 4) mod dom);
+        chan' = si(chan, i, shr(s1, 20) mod 4);
+        qty' = si(qty, i, qv);
+        amt' = si(amt, i, am);
+        disc' = si(disc, i, am * dp div 100);
+        status' = si(status, i, shr(s3, 12) mod 4);
+        s' = s3;
+    };
+    OrdTable(ckey: r.ckey, chan: r.chan, qty: r.qty, amt: r.amt, disc: r.disc, status: r.status)
+}
+
+local filter_customers(t: CustTable) -> Batch {
+    n = t.key.len;
+    r = loop {
+        initial .base = 0;
+        initial .key = zeros(n);
+        initial .v0 = zeros(n);
+        initial .sel = zeros(VEC_SIZE);
+        initial .len = 0;
+        while base < n;
+        end = if base + VEC_SIZE > n { n } else { base + VEC_SIZE };
+        sv = loop i {
+            initial .s = sel;
+            initial .c = 0;
+            while i < end - base;
+            idx = base + i;
+            ok = gi(t.active, idx) == 1 && gi(t.credit, idx) >= CREDIT_MIN;
+            s' = if ok { si(s, c, idx) } else { s };
+            c' = if ok { c + 1 } else { c };
+        };
+        mt = loop k {
+            initial .ok = key;
+            initial .ov = v0;
+            while k < sv.c;
+            idx = gi(sv.s, k);
+            ok' = si(ok, len + k, gi(t.key, idx));
+            ov' = si(ov, len + k, gi(t.meta, idx));
+        };
+        base' = end;
+        key' = mt.ok;
+        v0' = mt.ov;
+        sel' = sv.s;
+        len' = len + sv.c;
+    };
+    Batch(key: r.key, v0: r.v0, v1: [], v2: [], len: r.len)
+}
+
+local filter_orders(t: OrdTable) -> Batch {
+    n = t.ckey.len;
+    r = loop {
+        initial .base = 0;
+        initial .key = zeros(n);
+        initial .v0 = zeros(n);
+        initial .v1 = zeros(n);
+        initial .v2 = zeros(n);
+        initial .sel = zeros(VEC_SIZE);
+        initial .len = 0;
+        while base < n;
+        end = if base + VEC_SIZE > n { n } else { base + VEC_SIZE };
+        sv = loop i {
+            initial .s = sel;
+            initial .c = 0;
+            while i < end - base;
+            idx = base + i;
+            ok = gi(t.status, idx) != 3;
+            s' = if ok { si(s, c, idx) } else { s };
+            c' = if ok { c + 1 } else { c };
+        };
+        mt = loop k {
+            initial .ok = key;
+            initial .o0 = v0;
+            initial .o1 = v1;
+            initial .o2 = v2;
+            while k < sv.c;
+            idx = gi(sv.s, k);
+            ok' = si(ok, len + k, gi(t.ckey, idx));
+            o0' = si(o0, len + k, gi(t.chan, idx));
+            o1' = si(o1, len + k, gi(t.amt, idx) - gi(t.disc, idx));
+            o2' = si(o2, len + k, gi(t.qty, idx));
+        };
+        base' = end;
+        key' = mt.ok;
+        v0' = mt.o0;
+        v1' = mt.o1;
+        v2' = mt.o2;
+        sel' = sv.s;
+        len' = len + sv.c;
+    };
+    Batch(key: r.key, v0: r.v0, v1: r.v1, v2: r.v2, len: r.len)
+}
+
+local radix_partition(b: Batch, is_ord: bool) -> RadixBuf {
+    cnt = loop i {
+        initial .c = zeros(RADIX_PARTS);
+        while i < b.len;
+        p = bitAnd(hash32(gi(b.key, i)), RADIX_PARTS - 1);
+        c' = si(c, p, gi(c, p) + 1);
+    }.c;
+    px = loop p {
+        initial .off = zeros(RADIX_PARTS + 1);
+        initial .cur = zeros(RADIX_PARTS);
+        while p < RADIX_PARTS;
+        o = gi(off, p);
+        cur' = si(cur, p, o);
+        off' = si(off, p + 1, o + gi(cnt, p));
+    };
+    sc = loop i {
+        initial .cur = px.cur;
+        initial .key = zeros(b.len);
+        initial .v0 = zeros(b.len);
+        initial .v1 = if is_ord { zeros(b.len) } else { [] };
+        initial .v2 = if is_ord { zeros(b.len) } else { [] };
+        while i < b.len;
+        k = gi(b.key, i);
+        p = bitAnd(hash32(k), RADIX_PARTS - 1);
+        pos = gi(cur, p);
+        cur' = si(cur, p, pos + 1);
+        key' = si(key, pos, k);
+        v0' = si(v0, pos, gi(b.v0, i));
+        v1' = if is_ord { si(v1, pos, gi(b.v1, i)) } else { v1 };
+        v2' = if is_ord { si(v2, pos, gi(b.v2, i)) } else { v2 };
+    };
+    RadixBuf(off: px.off, key: sc.key, v0: sc.v0, v1: sc.v1, v2: sc.v2)
+}
+
+local build_part_ht(pc: RadixBuf, c0: int, c1: int) -> PartHT {
+    bcnt = c1 - c0;
+    bw0 = (bcnt + 3) div 4;
+    bwords = next_pow2(if bw0 < 16 { 16 } else { bw0 });
+    bmask = bwords * 32 - 1;
+    ht0 = bcnt * 2 + 1;
+    ht_sz = next_pow2(if ht0 < 64 { 64 } else { ht0 });
+    hmask = ht_sz - 1;
+    r = loop {
+        initial .i = c0;
+        initial .bloom = zeros(bwords);
+        initial .ht_k = for _j in 0..<ht_sz { -1 };
+        initial .ht_v = zeros(ht_sz);
+        initial .coll = 0;
+        while i < c1;
+        k = gi(pc.key, i);
+        h = hash32(k);
+        b1 = bitAnd(shr(h, 4), bmask);
+        b2 = bitAnd(shr(h, 16) + bitAnd(shr(h, 4), 255) * 31, bmask);
+        w1 = shr(b1, 5);
+        bl1 = si(bloom, w1, bitOr(gi(bloom, w1), shl(1, bitAnd(b1, 31))));
+        w2 = shr(b2, 5);
+        bl2 = si(bl1, w2, bitOr(gi(bl1, w2), shl(1, bitAnd(b2, 31))));
+        pr = loop {
+            initial .s = bitAnd(shr(h, 4), hmask);
+            initial .cl = coll;
+            while gi(ht_k, s) != -1;
+            s' = bitAnd(s + 1, hmask);
+            cl' = cl + 1;
+        };
+        i' = i + 1;
+        bloom' = bl2;
+        ht_k' = si(ht_k, pr.s, k);
+        ht_v' = si(ht_v, pr.s, gi(pc.v0, i));
+        coll' = pr.cl;
+    };
+    PartHT(bloom: r.bloom, ht_k: r.ht_k, ht_v: r.ht_v, bmask:, hmask:, coll: r.coll)
+}
+
+local agg_update(st: AggState, gkey: int, net: int, qty: int) -> AggState {
+    sl = loop {
+        initial .s = bitAnd(hash32(gkey + 1), AGG_SLOTS - 1);
+        while gi(st.ht_key, s) != -1 && gi(st.ht_key, s) != gkey;
+        s' = bitAnd(s + 1, AGG_SLOTS - 1);
+    }.s;
+    if gi(st.ht_key, sl) == -1 {
+        gid = gi(st.meta, 0);
+        b = gid * 5;
+        g1 = si(si(si(si(si(st.grp, b, 1), b + 1, net), b + 2, qty), b + 3, net), b + 4, net);
+        AggState(
+            ht_key: si(st.ht_key, sl, gkey),
+            ht_gid: si(st.ht_gid, sl, gid),
+            grp: g1,
+            meta: si(st.meta, 0, gid + 1),
+        )
+    } else {
+        b = gi(st.ht_gid, sl) * 5;
+        mn = gi(st.grp, b + 3);
+        mx = gi(st.grp, b + 4);
+        g1 = si(
+            si(si(st.grp, b, gi(st.grp, b) + 1), b + 1, gi(st.grp, b + 1) + net),
+            b + 2,
+            gi(st.grp, b + 2) + qty,
+        );
+        g2 = si(si(g1, b + 3, if net < mn { net } else { mn }), b + 4, if net > mx { net } else { mx });
+        AggState(ht_key: st.ht_key, ht_gid: st.ht_gid, grp: g2, meta: st.meta)
+    }
+}
+
+local probe_row(st: AggState, pt: PartHT, k: int, chan: int, net: int, qty: int) -> AggState {
+    h = hash32(k);
+    b1 = bitAnd(shr(h, 4), pt.bmask);
+    b2 = bitAnd(shr(h, 16) + bitAnd(shr(h, 4), 255) * 31, pt.bmask);
+    hit1 = bitAnd(shr(gi(pt.bloom, shr(b1, 5)), bitAnd(b1, 31)), 1);
+    hit2 = bitAnd(shr(gi(pt.bloom, shr(b2, 5)), bitAnd(b2, 31)), 1);
+    if hit1 == 0 || hit2 == 0 {
+        AggState(ht_key: st.ht_key, ht_gid: st.ht_gid, grp: st.grp, meta: si(st.meta, 2, gi(st.meta, 2) + 1))
+    } else {
+        pr = loop {
+            initial .s = bitAnd(shr(h, 4), pt.hmask);
+            initial .probes = 0;
+            initial .found = -1;
+            while gi(pt.ht_k, s) != -1 && found == -1;
+            probes' = probes + 1;
+            found' = if gi(pt.ht_k, s) == k { gi(pt.ht_v, s) } else { -1 };
+            s' = bitAnd(s + 1, pt.hmask);
+        };
+        m1 = si(st.meta, 4, gi(st.meta, 4) + pr.probes);
+        if pr.found != -1 {
+            m2 = si(m1, 1, gi(m1, 1) + 1);
+            st1 = AggState(ht_key: st.ht_key, ht_gid: st.ht_gid, grp: st.grp, meta: m2);
+            agg_update(st1, pr.found * 4 + chan, net, qty)
+        } else { AggState(ht_key: st.ht_key, ht_gid: st.ht_gid, grp: st.grp, meta: si(m1, 3, gi(m1, 3) + 1)) }
+    }
+}
+
+local with_meta(st: AggState, idx: int, delta: int) -> AggState = AggState(
+    ht_key: st.ht_key,
+    ht_gid: st.ht_gid,
+    grp: st.grp,
+    meta: si(st.meta, idx, gi(st.meta, idx) + delta),
+);
+
+local probe_batch(st0: AggState, pt: PartHT, po: RadixBuf, base: int, end: int) -> AggState = loop {
+    initial .i = base;
+    initial .a = st0;
+    while i < end;
+    a' = probe_row(a, pt, gi(po.key, i), gi(po.v0, i), gi(po.v1, i), gi(po.v2, i));
+    i' = i + 1;
+}.a;
+
+local join_partition(st0: AggState, pc: RadixBuf, po: RadixBuf, p: int) -> AggState {
+    (c0, c1, o0, o1) = (gi(pc.off, p), gi(pc.off, p + 1), gi(po.off, p), gi(po.off, p + 1));
+    pt = build_part_ht(pc, c0, c1);
+    loop {
+        initial .base = o0;
+        initial .acc = with_meta(st0, 5, pt.coll);
+        while base < o1;
+        end = if base + VEC_SIZE > o1 { o1 } else { base + VEC_SIZE };
+        acc' = probe_batch(acc, pt, po, base, end);
+        base' = end;
+    }.acc
+}
+
+local finalize_agg(st: AggState) -> FinalAgg {
+    r = loop gk {
+        initial .t_cnt = 0;
+        initial .t_net = 0;
+        initial .t_qty = 0;
+        initial .g_min = 0;
+        initial .g_max = 0;
+        initial .s_min = 0;
+        initial .s_max = 0;
+        initial .have = false;
+        initial .h = U64();
+        while gk < MAX_GROUPS;
+        sl = loop {
+            initial .s = bitAnd(hash32(gk + 1), AGG_SLOTS - 1);
+            while gi(st.ht_key, s) != -1 && gi(st.ht_key, s) != gk;
+            s' = bitAnd(s + 1, AGG_SLOTS - 1);
+        }.s;
+        if gi(st.ht_key, sl) == gk {
+            b = gi(st.ht_gid, sl) * 5;
+            (cnt, snet, sqty) = (gi(st.grp, b), gi(st.grp, b + 1), gi(st.grp, b + 2));
+            (mnet, xnet) = (gi(st.grp, b + 3), gi(st.grp, b + 4));
+            (t_cnt', t_net', t_qty') = (t_cnt + cnt, t_net + snet, t_qty + sqty);
+            (s_min', s_max') = (s_min + mnet, s_max + xnet);
+            g_min' = if !have || mnet < g_min { mnet } else { g_min };
+            g_max' = if !have || xnet > g_max { xnet } else { g_max };
+            have' = true;
+            h' = fnv_i64(fnv_i64(fnv_i64(fnv_i64(fnv_i64(fnv_i64(h, gk), cnt), snet), sqty), mnet), xnet);
+        };
+    };
+    hf = loop i {
+        initial .h = r.h;
+        while i < 6;
+        h' = fnv_i64(h, gi(st.meta, i));
+    }.h;
+    FinalAgg(
+        cnt: r.t_cnt,
+        net: r.t_net,
+        qty: r.t_qty,
+        mn: r.g_min,
+        mx: r.g_max,
+        smn: r.s_min,
+        smx: r.s_max,
+        h: hf,
+    )
+}
+
+local parse_pos_int(s: Utf8String, def_val: int) -> int {
+    bs = s.bytes();
+    r = loop i {
+        initial .acc = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bitAnd(bs[i], 255);
+        d = b >= 48 && b <= 57 && acc <= 1000000;
+        (acc', ok') = (if d { acc * 10 + (b - 48) } else { acc }, d);
+    };
+    if r.ok && r.acc > 0 && r.acc <= 1000000 { r.acc } else { def_val }
+}
+
+local run_bench(scale: int) -> Utf8String {
+    ct = gen_customers(scale);
+    ot = gen_orders(scale, ct.key.len);
+    fc = filter_customers(ct);
+    fo = filter_orders(ot);
+    pc = radix_partition(fc, false);
+    po = radix_partition(fo, true);
+    st0 = AggState(
+        ht_key: for _i in 0..<AGG_SLOTS { -1 },
+        ht_gid: zeros(AGG_SLOTS),
+        grp: zeros(MAX_GROUPS * 5),
+        meta: zeros(6),
+    );
+    st = loop p {
+        initial .acc = st0;
+        while p < RADIX_PARTS;
+        acc' = join_partition(acc, pc, po, p);
+    }.acc;
+    fa = finalize_agg(st);
+    "sql_hash_join_agg scale=${scale} customers=${ct.key.len} orders=${ot.ckey.len} "
+        ++ "vec_size=${VEC_SIZE} radix_parts=${RADIX_PARTS}\n"
+        ++ "filter cust_sel=${fc.len} ord_sel=${fo.len} bloom_reject=${gi(st.meta, 2)} "
+        ++ "bloom_fp=${gi(st.meta, 3)}\n"
+        ++ "join matches=${gi(st.meta, 1)} build_coll=${gi(st.meta, 5)} "
+        ++ "ht_probes=${gi(st.meta, 4)} groups=${gi(st.meta, 0)}\n"
+        ++ "agg count=${fa.cnt} sum_net=${fa.net} sum_qty=${fa.qty} min_net=${fa.mn} "
+        ++ "max_net=${fa.mx} sum_min=${fa.smn} sum_max=${fa.smx} fnv64=${fnv_hex(fa.h)}\n"
+}
+
+/// CLI entrypoint for the vectorized radix-partitioned hash join and aggregation benchmark.
+main(m: MainArgs) -> int {
+    scale = if m.args.len > 1 { parse_pos_int(m.args[1], 1) } else { 1 };
+    m.stdout <- run_bench(scale);
+    0
+}

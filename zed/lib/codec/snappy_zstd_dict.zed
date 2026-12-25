@@ -1,0 +1,493 @@
+//! Pure-Zed (`PortCaps = []`) Snappy raw block and framing codec (LEB128 varint, literal/copy-1/2/4 opcodes,
+//! masked CRC-32C) plus Zstd-style pre-shared dictionary LZ77 block encoder/decoder
+//! (`zed/lib/codec/snappy_zstd_dict.zed`), with strict bounds validation and fail-closed [SnappyDictErr]
+//! atoms on corrupt input.
+
+PortCaps = [];
+
+/// Maximum uncompressed payload bytes per Snappy framing chunk (`65536` bytes).
+SNAPPY_MAX_CHUNK_SIZE = 65536;
+
+/// Snappy framing stream identifier chunk type byte (`0xFF`).
+SNAPPY_CHUNK_STREAM_ID = 0xFF;
+
+/// Snappy framing compressed data chunk type byte (`0x00`).
+SNAPPY_CHUNK_COMPRESSED = 0x00;
+
+/// Snappy framing uncompressed data chunk type byte (`0x01`).
+SNAPPY_CHUNK_UNCOMPRESSED = 0x01;
+
+/// Snappy framing padding chunk type byte (`0xFE`).
+SNAPPY_CHUNK_PADDING = 0xFE;
+
+/// Little-endian 32-bit magic number (`"ZDC1"` / `0x5A444331`) for pre-shared dictionary LZ77 frames.
+ZDICT_FRAME_MAGIC = 0x5A44_4331;
+
+/// Maximum pre-shared dictionary size in bytes (`131072` bytes / 128 KiB).
+ZDICT_MAX_SIZE = 131072;
+
+/// Fail-closed structured error union returned by Snappy and pre-shared dictionary codec APIs.
+type SnappyDictErr = #truncated
+    | #varintOverflow
+    | #invalidLength
+    | #invalidOffset
+    | #lengthMismatch
+    | #outputLimitExceeded
+    | #badStreamMagic
+    | #badChecksum
+    | #unsupportedChunk
+    | #invalidDict
+    | #dictMismatch;
+
+/// Decoded unsigned 32-bit LEB128 varint [value] paired with the next byte offset [next_pos].
+struct VarintDec { value: int, next_pos: int }
+
+/// Metadata extracted from a Snappy framed stream by [snappy_frame_inspect].
+struct SnappyFrameInfo {
+    total_chunks: int,
+    compressed_chunks: int,
+    uncompressed_chunks: int,
+    padding_chunks: int,
+    uncompressed_size: int,
+}
+
+/// Validated pre-shared LZ77 dictionary holding [dict_id], raw [content], and CRC-32C [checksum].
+struct SharedDict { dict_id: int, content: Bytes, checksum: int }
+
+/// Parsed header metadata for a pre-shared dictionary LZ77 frame returned by [zdict_inspect].
+struct ZdictFrameInfo {
+    dict_id: int,
+    dict_checksum: int,
+    payload_crc32c: int,
+    uncompressed_len: int,
+    header_len: int,
+}
+
+local type StepErr = #ok | SnappyDictErr;
+
+local struct DecSt { out: [int], pos: int, err: StepErr }
+
+local struct FrameDecSt { out: [int], pos: int, seen_id: bool, err: StepErr }
+
+local struct InspSt { c: [int], pos: int, seen_id: bool, err: StepErr }
+
+local K = [0xFFFF_FFFF, 0x82F6_3B78, 0x1E35_A7BD];
+
+local b_at(bs: Bytes, i: int) -> int[0..=255] = bs.get(i) else #outOfBounds -> @sentinel 0;
+
+local gi(xs: [int], i: int) -> int = if i >= 0 && i < xs.len { xs[i] } else { 0 };
+
+local min_i(a: int, b: int) -> int = if a < b { a } else { b };
+
+local u32_mul(a: int, b: int) -> int = bitAnd(
+    bitAnd(a, 0xFFFF) * bitAnd(b, 0xFFFF)
+        + shl(bitAnd(bitAnd(a, 0xFFFF) * shr(b, 16) + shr(a, 16) * bitAnd(b, 0xFFFF), 0xFFFF), 16),
+    K[0],
+);
+
+local ints_to_bytes(xs: [int]) -> Bytes = loop i {
+    initial .o = Bytes();
+    while i < xs.len;
+    o' = o ++ Bytes(if gi(xs, i) >= 0 && gi(xs, i) <= 255 { gi(xs, i) } else { 0 });
+}.o;
+
+local slice_b(bs: Bytes, lo: int, n: int) -> Bytes = loop i {
+    initial .o = Bytes();
+    while i < n && lo + i < bs.len;
+    o' = o ++ Bytes(b_at(bs, lo + i));
+}.o;
+
+local push_slice(out: [int], bs: Bytes, lo: int, n: int) -> [int] = loop i {
+    initial .o = out;
+    while i < n;
+    o*.push(b_at(bs, lo + i));
+}.o;
+
+local read_le_n(src: Bytes, pos: int, n: int) -> int = loop i {
+    initial .acc = 0;
+    while i < n;
+    acc' = acc + shl(b_at(src, pos + i), i * 8);
+}.acc;
+
+local push_le_n(out: [int], v: int, n: int) -> [int] = loop i {
+    initial .o = out;
+    while i < n;
+    o*.push(bitAnd(shr(v, i * 8), 0xFF));
+}.o;
+
+local v_at(dict: Bytes, data: Bytes, idx: int) -> int = if idx < dict.len { b_at(dict, idx) } else {
+    b_at(data, idx - dict.len)
+};
+
+local v_le32(dict: Bytes, data: Bytes, idx: int) -> int = v_at(dict, data, idx)
+    + shl(v_at(dict, data, idx + 1), 8)
+    + shl(v_at(dict, data, idx + 2), 16)
+    + shl(v_at(dict, data, idx + 3), 24);
+
+local hash4(v: int) -> int = bitAnd(shr(u32_mul(v, K[2]), 20), 4095);
+
+local push_varint_into(out: [int], n: int) -> [int] = if n == 0 { out.push(0) } else {
+    loop _k {
+        initial .o = out;
+        initial .v = n;
+        while v > 0;
+        (lo, nxt) = (bitAnd(v, 0x7F), shr(v, 7));
+        o*.push(if nxt > 0 { bitOr(lo, 0x80) } else { lo });
+        v' = nxt;
+    }.o
+};
+
+/// Encodes an unsigned 32-bit integer [n] (`0..=0xFFFFFFFF`) as a Snappy LEB128 varint.
+snappy_encode_varint(n: int) -> Bytes | SnappyDictErr = if n < 0 || n > K[0] { #invalidLength } else {
+    ints_to_bytes(push_varint_into([], n))
+};
+
+/// Decodes an unsigned 32-bit Snappy LEB128 varint from [src] starting at byte offset [pos].
+snappy_decode_varint(src: Bytes, pos: int) -> VarintDec | SnappyDictErr = if pos < 0 || pos >= src.len {
+    #truncated
+} else {
+    st = loop i {
+        initial .p = pos;
+        initial .acc = 0;
+        initial .done = false;
+        initial .err: StepErr = #ok;
+        while !done && err is #ok;
+        b = b_at(src, p);
+        (acc', p', done', err') = if p >= src.len { (acc, p, done, #truncated) } else if i >= 5
+            || i == 4 && b >= 16 { (acc, p, done, #varintOverflow) } else {
+            (acc + shl(bitAnd(b, 0x7F), i * 7), p + 1, bitAnd(b, 0x80) == 0, #ok)
+        };
+    };
+    e = st.err;
+    if e is SnappyDictErr { e } else { VarintDec(value: st.acc, next_pos: st.p) }
+};
+
+/// Computes the Castagnoli CRC-32C (reflected polynomial `0x82F63B78`) checksum of [data].
+snappy_crc32c(data: Bytes) -> int = bitXor(
+    loop i {
+        initial .c = K[0];
+        while i < data.len;
+        c' = loop b {
+            initial .x = bitXor(c, b_at(data, i));
+            while b < 8;
+            x' = if bitAnd(x, 1) != 0 { bitXor(shr(x, 1), K[1]) } else { shr(x, 1) };
+        }.x;
+    }.c,
+    K[0],
+);
+
+/// Computes the Snappy framing masked CRC-32C of [data]: `rotR15(crc32c(data)) + 0xA282EAD8 (mod 2^32)`.
+snappy_masked_crc32c(data: Bytes) -> int {
+    crc = snappy_crc32c(data);
+    bitAnd(bitOr(shr(crc, 15), shl(bitAnd(crc, 0x7FFF), 17)) + 0xA282_EAD8, K[0])
+}
+
+local emit_literal(out: [int], src: Bytes, lo: int, n: int) -> [int] = if n <= 0 { out } else {
+    m = n - 1;
+    o1 = if m < 60 { out.push(shl(m, 2)) } else if m < 256 { push_le_n(out.push(shl(60, 2)), m, 1) } else if m
+        < 65536 { push_le_n(out.push(shl(61, 2)), m, 2) } else if m < 16777216 {
+        push_le_n(out.push(shl(62, 2)), m, 3)
+    } else { push_le_n(out.push(shl(63, 2)), m, 4) };
+    push_slice(o1, src, lo, n)
+};
+
+local emit_copy_op(out: [int], off: int, mlen: int) -> [int] = if mlen <= 11 && off < 2048 {
+    out.push(bitOr(bitOr(1, shl(mlen - 4, 2)), shl(bitAnd(shr(off, 8), 7), 5))).push(bitAnd(off, 0xFF))
+} else if off <= 65535 { push_le_n(out.push(bitOr(2, shl(mlen - 1, 2))), off, 2) } else {
+    push_le_n(out.push(bitOr(3, shl(mlen - 1, 2))), off, 4)
+};
+
+local emit_copy(out: [int], off: int, total_len: int) -> [int] = loop _k {
+    initial .o = out;
+    initial .rem = total_len;
+    while rem > 0;
+    chunk = if rem >= 68 { 64 } else if rem > 64 { rem - 4 } else { rem };
+    (o', rem') = (emit_copy_op(o, off, chunk), rem - chunk);
+}.o;
+
+local init_ht_with_dict(dict: Bytes) -> [int] {
+    ht0 = for _i in 0..<4096 { -1 };
+    if dict.len < 4 { ht0 } else {
+        loop i {
+            initial .ht = ht0;
+            while i + 4 <= dict.len;
+            h = hash4(read_le_n(dict, i, 4));
+            ht' = if h >= 0 && h < ht.len { ht.set(h, i) } else { ht };
+        }.ht
+    }
+}
+
+local compress_lz77_body(data: Bytes, dict: Bytes, out0: [int]) -> [int] {
+    (dlen, vtot) = (dict.len, dict.len + data.len);
+    st = loop _k {
+        initial .ht = init_ht_with_dict(dict);
+        initial .out = out0;
+        initial .anc = 0;
+        initial .ip = 0;
+        while ip + 4 <= data.len;
+        (vp, seq) = (dlen + ip, read_le_n(data, ip, 4));
+        h = hash4(seq);
+        cand = gi(ht, h);
+        ht' = if h >= 0 && h < ht.len { ht.set(h, vp) } else { ht };
+        off = vp - cand;
+        if cand >= 0 && off > 0 && v_le32(dict, data, cand) == seq {
+            ml = loop _m {
+                initial .l = 4;
+                while vp + l < vtot && v_at(dict, data, cand + l) == v_at(dict, data, vp + l);
+                l' = l + 1;
+            }.l;
+            o1 = emit_literal(out, data, anc, ip - anc);
+            (out', ip', anc') = (emit_copy(o1, off, ml), ip + ml, ip + ml);
+        } else {
+            ip' = ip + 1;
+        };
+    };
+    emit_literal(st.out, data, st.anc, data.len - st.anc)
+}
+
+/// Compresses [data] into a raw Snappy block (uncompressed length varint followed by literal/copy ops).
+snappy_block_compress(data: Bytes) -> Bytes = ints_to_bytes(
+    compress_lz77_body(data, Bytes(), push_varint_into([], data.len)),
+);
+
+local fail_dec(o: [int], p: int, e: SnappyDictErr) -> DecSt = DecSt(out: o, pos: p, err: e);
+
+local dec_copy_step(src: Bytes, dict: Bytes, s: DecSt, tag: int, kind: int, expected: int) -> DecSt {
+    (off_bytes, mlen) = if kind == 1 { (1, bitAnd(shr(tag, 2), 7) + 4) } else if kind == 2 {
+        (2, shr(tag, 2) + 1)
+    } else { (4, shr(tag, 2) + 1) };
+    if s.pos + 1 + off_bytes > src.len { fail_dec(s.out, s.pos, #truncated) } else {
+        off = if kind == 1 { shl(shr(tag, 5), 8) + b_at(src, s.pos + 1) } else {
+            read_le_n(src, s.pos + 1, off_bytes)
+        };
+        if off == 0 || off > dict.len + s.out.len { fail_dec(s.out, s.pos, #invalidOffset) } else if s.out.len
+            + mlen
+            > expected { fail_dec(s.out, s.pos, #lengthMismatch) } else {
+            o2 = loop i {
+                initial .o = s.out;
+                while i < mlen;
+                vp = dict.len + o.len - off;
+                o*.push(if vp < dict.len { b_at(dict, vp) } else { gi(o, vp - dict.len) });
+            }.o;
+            DecSt(out: o2, pos: s.pos + 1 + off_bytes, err: #ok)
+        }
+    }
+}
+
+local dec_lit_step(src: Bytes, s: DecSt, tag: int, expected: int) -> DecSt {
+    code = shr(tag, 2);
+    ext = if code < 60 { 0 } else { code - 59 };
+    if s.pos + 1 + ext > src.len { fail_dec(s.out, s.pos, #truncated) } else {
+        (llen, p_data) = (
+            if ext == 0 { code + 1 } else { read_le_n(src, s.pos + 1, ext) + 1 },
+            s.pos + 1 + ext,
+        );
+        if llen <= 0 || p_data + llen > src.len { fail_dec(s.out, s.pos, #truncated) } else if s.out.len
+            + llen
+            > expected { fail_dec(s.out, s.pos, #lengthMismatch) } else {
+            DecSt(out: push_slice(s.out, src, p_data, llen), pos: p_data + llen, err: #ok)
+        }
+    }
+}
+
+local dec_lz77_body(src: Bytes, dict: Bytes, p0: int, expected: int) -> Bytes | SnappyDictErr {
+    st = loop _k {
+        initial .s = DecSt(out: [], pos: p0, err: #ok);
+        while s.pos < src.len && s.err is #ok;
+        tag = b_at(src, s.pos);
+        kind = bitAnd(tag, 3);
+        s' = if kind == 0 { dec_lit_step(src, s, tag, expected) } else {
+            dec_copy_step(src, dict, s, tag, kind, expected)
+        };
+    }.s;
+    e = st.err;
+    if e is SnappyDictErr { e } else if st.out.len != expected { #lengthMismatch } else {
+        ints_to_bytes(st.out)
+    }
+}
+
+/// Decompresses a raw Snappy block [src] with output bound [max_out], failing closed on any corruption.
+snappy_block_decompress(src: Bytes, max_out: int) -> Bytes | SnappyDictErr = if max_out < 0 {
+    #outputLimitExceeded
+} else {
+    hdr = snappy_decode_varint(src, 0);
+    if hdr is SnappyDictErr { hdr } else if hdr.value > max_out { #outputLimitExceeded } else {
+        dec_lz77_body(src, Bytes(), hdr.next_pos, hdr.value)
+    }
+};
+
+/// Compresses [data] into a spec-compliant Snappy framed stream with stream ID and masked CRC-32C chunks.
+snappy_frame_compress(data: Bytes) -> Bytes {
+    o0 = [SNAPPY_CHUNK_STREAM_ID, 6, 0, 0, 0x73, 0x4E, 0x61, 0x50, 0x70, 0x59];
+    res = loop _k {
+        initial .o = o0;
+        initial .pos = 0;
+        while pos < data.len;
+        clen = min_i(data.len - pos, SNAPPY_MAX_CHUNK_SIZE);
+        chunk = slice_b(data, pos, clen);
+        (mcrc, comp) = (snappy_masked_crc32c(chunk), snappy_block_compress(chunk));
+        (ctype, payload) = if comp.len < clen { (SNAPPY_CHUNK_COMPRESSED, comp) } else {
+            (SNAPPY_CHUNK_UNCOMPRESSED, chunk)
+        };
+        o1 = push_le_n(push_le_n(o.push(ctype), payload.len + 4, 3), mcrc, 4);
+        (o', pos') = (push_slice(o1, payload, 0, payload.len), pos + clen);
+    }.o;
+    ints_to_bytes(res)
+}
+
+local mk_fdec(o: [int], p: int, sid: bool, e: StepErr) -> FrameDecSt = FrameDecSt(
+    out: o,
+    pos: p,
+    seen_id: sid,
+    err: e,
+);
+
+local dec_frame_chunk(frame: Bytes, s: FrameDecSt, max_out: int) -> FrameDecSt {
+    (ctype, clen, p1) = (b_at(frame, s.pos), read_le_n(frame, s.pos + 1, 3), s.pos + 4);
+    if p1 + clen > frame.len { mk_fdec(s.out, s.pos, s.seen_id, #truncated) } else if !s.seen_id
+        && ctype != SNAPPY_CHUNK_STREAM_ID { mk_fdec(s.out, s.pos, false, #badStreamMagic) } else if ctype
+        == SNAPPY_CHUNK_STREAM_ID {
+        if clen != 6 || slice_b(frame, p1, 6) != "sNaPpY".bytes() {
+            mk_fdec(s.out, s.pos, s.seen_id, #badStreamMagic)
+        } else { mk_fdec(s.out, p1 + clen, true, #ok) }
+    } else if ctype == SNAPPY_CHUNK_PADDING || ctype >= 0x80 && ctype <= 0xFD {
+        mk_fdec(s.out, p1 + clen, s.seen_id, #ok)
+    } else if ctype != SNAPPY_CHUNK_COMPRESSED && ctype != SNAPPY_CHUNK_UNCOMPRESSED {
+        mk_fdec(s.out, s.pos, s.seen_id, #unsupportedChunk)
+    } else if clen < 4 { mk_fdec(s.out, s.pos, s.seen_id, #truncated) } else {
+        (want_crc, body) = (read_le_n(frame, p1, 4), slice_b(frame, p1 + 4, clen - 4));
+        rem_lim = min_i(SNAPPY_MAX_CHUNK_SIZE, max_out - s.out.len);
+        dec = if ctype == SNAPPY_CHUNK_COMPRESSED { snappy_block_decompress(body, rem_lim) } else if body.len
+            > SNAPPY_MAX_CHUNK_SIZE { #invalidLength } else if body.len > max_out - s.out.len {
+            #outputLimitExceeded
+        } else { body };
+        if dec is SnappyDictErr { mk_fdec(s.out, s.pos, s.seen_id, dec) } else if snappy_masked_crc32c(dec)
+            != want_crc { mk_fdec(s.out, s.pos, s.seen_id, #badChecksum) } else {
+            mk_fdec(push_slice(s.out, dec, 0, dec.len), p1 + clen, s.seen_id, #ok)
+        }
+    }
+}
+
+/// Decompresses and verifies a Snappy framed stream [frame] up to [max_out] bytes.
+snappy_frame_decompress(frame: Bytes, max_out: int) -> Bytes | SnappyDictErr = if max_out < 0 {
+    #outputLimitExceeded
+} else if frame.len < 4 { #truncated } else {
+    st = loop _k {
+        initial .s = mk_fdec([], 0, false, #ok);
+        while s.pos < frame.len && s.err is #ok;
+        s' = if s.pos + 4 > frame.len { mk_fdec(s.out, s.pos, s.seen_id, #truncated) } else {
+            dec_frame_chunk(frame, s, max_out)
+        };
+    }.s;
+    e = st.err;
+    if e is SnappyDictErr { e } else if !st.seen_id { #badStreamMagic } else { ints_to_bytes(st.out) }
+};
+
+local bf(c: bool) -> int = if c { 1 } else { 0 };
+
+local fail_i(s: InspSt, e: SnappyDictErr) -> InspSt = InspSt(c: s.c, pos: s.pos, seen_id: s.seen_id, err: e);
+
+local adv_i(s: InspSt, k: int, du: int, npos: int, sid: bool) -> InspSt {
+    c = s.c;
+    nc = [gi(c, 0) + 1, gi(c, 1) + bf(k == 1), gi(c, 2) + bf(k == 2), gi(c, 3) + bf(k == 3), gi(c, 4) + du];
+    InspSt(c: nc, pos: npos, seen_id: sid, err: #ok)
+}
+
+local step_insp(frame: Bytes, s: InspSt) -> InspSt {
+    (ctype, clen, p1) = (b_at(frame, s.pos), read_le_n(frame, s.pos + 1, 3), s.pos + 4);
+    if p1 + clen > frame.len { fail_i(s, #truncated) } else if !s.seen_id && ctype != SNAPPY_CHUNK_STREAM_ID {
+        fail_i(s, #badStreamMagic)
+    } else if ctype == SNAPPY_CHUNK_STREAM_ID {
+        if clen != 6 || slice_b(frame, p1, 6) != "sNaPpY".bytes() { fail_i(s, #badStreamMagic) } else {
+            adv_i(s, 0, 0, p1 + clen, true)
+        }
+    } else if ctype == SNAPPY_CHUNK_PADDING || ctype >= 0x80 && ctype <= 0xFD {
+        adv_i(s, 3, 0, p1 + clen, s.seen_id)
+    } else if ctype == SNAPPY_CHUNK_UNCOMPRESSED {
+        if clen < 4 { fail_i(s, #truncated) } else if clen - 4 > SNAPPY_MAX_CHUNK_SIZE {
+            fail_i(s, #invalidLength)
+        } else { adv_i(s, 2, clen - 4, p1 + clen, s.seen_id) }
+    } else if ctype == SNAPPY_CHUNK_COMPRESSED {
+        if clen < 5 { fail_i(s, #truncated) } else {
+            vh = snappy_decode_varint(slice_b(frame, p1 + 4, clen - 4), 0);
+            if vh is SnappyDictErr { fail_i(s, vh) } else if vh.value > SNAPPY_MAX_CHUNK_SIZE {
+                fail_i(s, #invalidLength)
+            } else { adv_i(s, 1, vh.value, p1 + clen, s.seen_id) }
+        }
+    } else { fail_i(s, #unsupportedChunk) }
+}
+
+/// Inspects a Snappy framed stream [frame] and summarizes chunk counts and declared uncompressed size.
+snappy_frame_inspect(frame: Bytes) -> SnappyFrameInfo | SnappyDictErr = if frame.len < 4 { #truncated } else {
+    st = loop _k {
+        initial .s = InspSt(c: [0, 0, 0, 0, 0], pos: 0, seen_id: false, err: #ok);
+        while s.pos < frame.len && s.err is #ok;
+        s' = if s.pos + 4 > frame.len { fail_i(s, #truncated) } else { step_insp(frame, s) };
+    }.s;
+    e = st.err;
+    if e is SnappyDictErr { e } else if !st.seen_id { #badStreamMagic } else {
+        SnappyFrameInfo(
+            total_chunks: gi(st.c, 0),
+            compressed_chunks: gi(st.c, 1),
+            uncompressed_chunks: gi(st.c, 2),
+            padding_chunks: gi(st.c, 3),
+            uncompressed_size: gi(st.c, 4),
+        )
+    }
+};
+
+local dict_ok_bounds(id: int, n: int) -> bool = id > 0 && id <= K[0] && n > 0 && n <= ZDICT_MAX_SIZE;
+
+/// Constructs and checksums a validated pre-shared LZ77 [SharedDict] from [dict_id] and [content].
+zdict_build(dict_id: int, content: Bytes) -> SharedDict | SnappyDictErr = if !dict_ok_bounds(
+    dict_id,
+    content.len,
+) { #invalidDict } else { SharedDict(dict_id:, content:, checksum: snappy_crc32c(content)) };
+
+/// Returns `true` when [dict] has valid bounds and its [SharedDict.checksum] matches `snappy_crc32c`.
+zdict_verify(dict: SharedDict) -> bool = dict_ok_bounds(dict.dict_id, dict.content.len)
+    && snappy_crc32c(dict.content) == dict.checksum;
+
+/// Parses and validates the header of a pre-shared dictionary LZ77 [frame] without requiring the dictionary.
+zdict_inspect(frame: Bytes) -> ZdictFrameInfo | SnappyDictErr = if frame.len < 17 {
+    #truncated
+} else if read_le_n(frame, 0, 4) != ZDICT_FRAME_MAGIC { #badStreamMagic } else {
+    vh = snappy_decode_varint(frame, 16);
+    if vh is SnappyDictErr { vh } else {
+        ZdictFrameInfo(
+            dict_id: read_le_n(frame, 4, 4),
+            dict_checksum: read_le_n(frame, 8, 4),
+            payload_crc32c: read_le_n(frame, 12, 4),
+            uncompressed_len: vh.value,
+            header_len: vh.next_pos,
+        )
+    }
+};
+
+/// Compresses [data] using pre-shared dictionary [dict] as an LZ77 prefix window with CRC-32C integrity.
+zdict_compress(data: Bytes, dict: SharedDict) -> Bytes | SnappyDictErr = if !zdict_verify(dict) {
+    #invalidDict
+} else {
+    h0 = push_le_n(
+        push_le_n(push_le_n(push_le_n([], ZDICT_FRAME_MAGIC, 4), dict.dict_id, 4), dict.checksum, 4),
+        snappy_crc32c(data),
+        4,
+    );
+    ints_to_bytes(compress_lz77_body(data, dict.content, push_varint_into(h0, data.len)))
+};
+
+/// Decompresses and verifies a pre-shared dictionary LZ77 [frame] using [dict] and output bound [max_out].
+zdict_decompress(frame: Bytes, dict: SharedDict, max_out: int) -> Bytes | SnappyDictErr = if max_out < 0 {
+    #outputLimitExceeded
+} else if !zdict_verify(dict) { #invalidDict } else {
+    info = zdict_inspect(frame);
+    if info is SnappyDictErr { info } else if info.dict_id != dict.dict_id
+        || info.dict_checksum != dict.checksum { #dictMismatch } else if info.uncompressed_len > max_out {
+        #outputLimitExceeded
+    } else {
+        dec = dec_lz77_body(frame, dict.content, info.header_len, info.uncompressed_len);
+        if dec is SnappyDictErr { dec } else if snappy_crc32c(dec) != info.payload_crc32c {
+            #badChecksum
+        } else { dec }
+    }
+};

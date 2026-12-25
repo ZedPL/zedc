@@ -1,0 +1,496 @@
+//! Pure-Zed (`PortCaps = []`) RFC 9113 HTTP/2 stream state machine, connection and per-stream flow-control
+//! window accounting, 9-octet frame header encode/decode, and weighted deficit round-robin (WDRR) stream
+//! scheduler (`zed/lib/net/http_h2_stream_mux.zed`).
+
+PortCaps = [];
+
+/// Grouped RFC 9113 bit-shift widths, byte offsets, and fixed payload lengths.
+local C = {
+    #bm -> 255,
+    #s8 -> 8,
+    #s16 -> 16,
+    #s24 -> 24,
+    #u32 -> 4,
+    #prio -> 5,
+    #setEnt -> 6,
+    #u64 -> 8,
+    #tOff -> 3,
+    #fOff -> 4,
+    #sOff -> 5,
+    #noId -> -1,
+};
+
+/// Bijective RFC 9113 frame-type codes (`0=DATA` through `9=CONTINUATION`).
+H2_FT = {
+    #data <-> 0,
+    #headers <-> 1,
+    #priority <-> 2,
+    #rst <-> 3,
+    #settings <-> 4,
+    #push <-> 5,
+    #ping <-> 6,
+    #goaway <-> 7,
+    #winUpd <-> 8,
+    #cont <-> 9,
+};
+
+/// RFC 9113 frame flag bitmasks (`END_STREAM`, `ACK`, `END_HEADERS`, `PADDED`, `PRIORITY`).
+H2_FL = { #endStream -> 1, #ack -> 1, #endHeaders -> 4, #padded -> 8, #priority -> 32 };
+
+/// Bijective RFC 9113 Section 5.1 stream lifecycle states (`0=idle` through `6=closed`).
+H2_ST = {
+    #idle <-> 0,
+    #resLocal <-> 1,
+    #resRemote <-> 2,
+    #open <-> 3,
+    #hcLocal <-> 4,
+    #hcRemote <-> 5,
+    #closed <-> 6,
+};
+
+/// RFC 9113 protocol limits and defaults (header length, window bounds, frame sizes, weights).
+H2_LIM = {
+    #hdrLen -> 9,
+    #defWin -> 65535,
+    #maxWin -> 2147483647,
+    #minFrame -> 16384,
+    #maxFrame -> 16777215,
+    #maxSid -> 2147483647,
+    #minWeight -> 1,
+    #maxWeight -> 256,
+    #defWeight -> 16,
+};
+
+/// Fail-closed error union returned by HTTP/2 frame header, state machine, flow control, and mux APIs.
+type H2MuxErr = #invalidFrameHeader
+    | #frameSizeError
+    | #protocolError
+    | #streamClosed
+    | #flowControlError
+    | #invalidWindowIncrement
+    | #streamNotFound
+    | #streamLimitExceeded
+    | #invalidWeight
+    | #invalidConfig
+    | #goawayActive;
+
+/// Decoded 9-octet RFC 9113 HTTP/2 frame header: payload [length], [frame_type], [flags], and [stream_id].
+struct H2FrameHeader { length: int, frame_type: int, flags: int, stream_id: int }
+
+/// Per-stream state tracked inside [H2Mux]: [id], lifecycle [state], [send_window], [recv_window], scheduler
+/// [weight], queued [pending_bytes], WDRR [deficit], and cumulative [sent_bytes]/[recv_bytes].
+struct H2Stream {
+    id: int,
+    state: int,
+    send_window: int,
+    recv_window: int,
+    weight: int,
+    pending_bytes: int = 0,
+    deficit: int = 0,
+    sent_bytes: int = 0,
+    recv_bytes: int = 0,
+}
+
+/// Connection-level HTTP/2 stream multiplexer holding flow-control windows, limits, and active [streams].
+struct H2Mux {
+    is_client: bool,
+    max_frame_size: int,
+    max_concurrent_streams: int,
+    init_send_window: int,
+    init_recv_window: int,
+    conn_send_window: int = 65535,
+    conn_recv_window: int = 65535,
+    last_local_stream_id: int = 0,
+    last_remote_stream_id: int = 0,
+    goaway_last_id: int = -1,
+    streams: [H2Stream] = [],
+    sched_cursor: int = 0,
+}
+
+/// Result of one weighted stream scheduling step: updated [mux], chosen [stream_id] (`0` if none), and
+/// [grant_bytes] deducted from windows and pending queue.
+struct H2SchedGrant { mux: H2Mux, stream_id: int, grant_bytes: int }
+
+local byte_at(buf: [int], idx: int) -> int = if idx >= 0 && idx < buf.len { bitAnd(buf[idx], C[#bm]) } else {
+    0
+};
+
+local find_stream_idx(streams: [H2Stream], stream_id: int) -> int = loop i {
+    initial .found = C[#noId];
+    while i < streams.len && found == C[#noId];
+    found' = if streams[i].id == stream_id { i } else { C[#noId] };
+}.found;
+
+local is_active_state(state: int) -> bool = state == H2_ST[#open]
+    || state == H2_ST[#hcLocal]
+    || state == H2_ST[#hcRemote];
+
+local can_send_data(state: int) -> bool = state == H2_ST[#open] || state == H2_ST[#hcRemote];
+
+local min2(a: int, b: int) -> int = if a < b { a } else { b };
+
+/// Encodes an RFC 9113 9-octet HTTP/2 frame header [hdr] into big-endian octets (clearing the reserved bit).
+h2_encode_frame_header(hdr: H2FrameHeader) -> [int] | H2MuxErr {
+    if hdr.length < 0 || hdr.length > H2_LIM[#maxFrame] { #frameSizeError } else if hdr.frame_type < 0
+        || hdr.frame_type > C[#bm]
+        || hdr.flags < 0
+        || hdr.flags > C[#bm] { #invalidFrameHeader } else if hdr.stream_id < 0
+        || hdr.stream_id > H2_LIM[#maxSid] { #invalidFrameHeader } else {
+        b = C[#bm];
+        sid = bitAnd(hdr.stream_id, H2_LIM[#maxSid]);
+        [
+            bitAnd(shr(hdr.length, C[#s16]), b),
+            bitAnd(shr(hdr.length, C[#s8]), b),
+            bitAnd(hdr.length, b),
+            bitAnd(hdr.frame_type, b),
+            bitAnd(hdr.flags, b),
+            bitAnd(shr(sid, C[#s24]), b),
+            bitAnd(shr(sid, C[#s16]), b),
+            bitAnd(shr(sid, C[#s8]), b),
+            bitAnd(sid, b),
+        ]
+    }
+}
+
+/// Decodes a 9-octet RFC 9113 HTTP/2 frame header at [offset] in [buf], enforcing [max_frame_size].
+h2_decode_frame_header(buf: [int], offset: int, max_frame_size: int) -> H2FrameHeader | H2MuxErr {
+    if max_frame_size < H2_LIM[#minFrame] || max_frame_size > H2_LIM[#maxFrame] {
+        #invalidConfig
+    } else if offset < 0 || offset + H2_LIM[#hdrLen] > buf.len { #invalidFrameHeader } else {
+        plen = shl(byte_at(buf, offset), C[#s16])
+            + shl(byte_at(buf, offset + 1), C[#s8])
+            + byte_at(buf, offset + 2);
+        ftype = byte_at(buf, offset + C[#tOff]);
+        flags = byte_at(buf, offset + C[#fOff]);
+        so = offset + C[#sOff];
+        raw_sid = shl(byte_at(buf, so), C[#s24])
+            + shl(byte_at(buf, so + 1), C[#s16])
+            + shl(byte_at(buf, so + 2), C[#s8])
+            + byte_at(buf, so + 3);
+        sid = bitAnd(raw_sid, H2_LIM[#maxSid]);
+        if plen > max_frame_size { #frameSizeError } else {
+            H2FrameHeader(length: plen, frame_type: ftype, flags:, stream_id: sid)
+        }
+    }
+}
+
+/// Validates RFC 9113 stream-association and payload-length rules on [hdr] under [max_frame_size].
+h2_validate_frame_header(hdr: H2FrameHeader, max_frame_size: int) -> bool | H2MuxErr {
+    if max_frame_size < H2_LIM[#minFrame] || max_frame_size > H2_LIM[#maxFrame] {
+        #invalidConfig
+    } else if hdr.length < 0 || hdr.length > max_frame_size { #frameSizeError } else if hdr.stream_id < 0
+        || hdr.stream_id > H2_LIM[#maxSid] { #invalidFrameHeader } else {
+        ft = hdr.frame_type;
+        sid = hdr.stream_id;
+        len = hdr.length;
+        if ft == H2_FT[#data] || ft == H2_FT[#headers] || ft == H2_FT[#push] || ft == H2_FT[#cont] {
+            if sid == 0 { #protocolError } else { true }
+        } else if ft == H2_FT[#priority] {
+            if sid == 0 { #protocolError } else if len != C[#prio] { #frameSizeError } else { true }
+        } else if ft == H2_FT[#rst] {
+            if sid == 0 { #protocolError } else if len != C[#u32] { #frameSizeError } else { true }
+        } else if ft == H2_FT[#settings] {
+            is_ack = bitAnd(hdr.flags, H2_FL[#ack]) != 0;
+            if sid != 0 { #protocolError } else if is_ack && len != 0 || len mod C[#setEnt] != 0 {
+                #frameSizeError
+            } else { true }
+        } else if ft == H2_FT[#ping] {
+            if sid != 0 { #protocolError } else if len != C[#u64] { #frameSizeError } else { true }
+        } else if ft == H2_FT[#goaway] {
+            if sid != 0 { #protocolError } else if len < C[#u64] { #frameSizeError } else { true }
+        } else if ft == H2_FT[#winUpd] { if len != C[#u32] { #frameSizeError } else { true } } else { true }
+    }
+}
+
+local trans_reserved(state: int, ft: int, is_send: bool, es: bool) -> int | H2MuxErr {
+    is_loc = state == H2_ST[#resLocal];
+    if ft == H2_FT[#rst] { H2_ST[#closed] } else if ft == H2_FT[#headers] && is_send == is_loc {
+        if es { H2_ST[#closed] } else if is_loc { H2_ST[#hcRemote] } else { H2_ST[#hcLocal] }
+    } else if ft == H2_FT[#priority] || ft == H2_FT[#winUpd] && is_send != is_loc { state } else {
+        #protocolError
+    }
+}
+
+local trans_half_closed(state: int, ft: int, is_send: bool, es: bool) -> int | H2MuxErr {
+    allow_dir = if state == H2_ST[#hcLocal] { !is_send } else { is_send };
+    if ft == H2_FT[#rst] { H2_ST[#closed] } else if ft == H2_FT[#data] || ft == H2_FT[#headers] {
+        if allow_dir { if es { H2_ST[#closed] } else { state } } else { #streamClosed }
+    } else if ft == H2_FT[#priority] || ft == H2_FT[#winUpd] || allow_dir && ft == H2_FT[#cont] {
+        state
+    } else { #protocolError }
+}
+
+/// Applies one RFC 9113 Section 5.1 stream state transition from [state] for [frame_type], direction
+/// [is_send], and [end_stream] flag.
+h2_transition_state(state: int, frame_type: int, is_send: bool, end_stream: bool) -> int | H2MuxErr {
+    if state == H2_ST[#idle] {
+        if frame_type == H2_FT[#headers] {
+            if end_stream { if is_send { H2_ST[#hcLocal] } else { H2_ST[#hcRemote] } } else { H2_ST[#open] }
+        } else if frame_type == H2_FT[#priority] { H2_ST[#idle] } else if frame_type == H2_FT[#push] {
+            if is_send { H2_ST[#resLocal] } else { H2_ST[#resRemote] }
+        } else { #protocolError }
+    } else if state == H2_ST[#resLocal] || state == H2_ST[#resRemote] {
+        trans_reserved(state, frame_type, is_send, end_stream)
+    } else if state == H2_ST[#open] {
+        if frame_type == H2_FT[#rst] { H2_ST[#closed] } else if frame_type == H2_FT[#data]
+            || frame_type == H2_FT[#headers] {
+            if end_stream { if is_send { H2_ST[#hcLocal] } else { H2_ST[#hcRemote] } } else { H2_ST[#open] }
+        } else if frame_type == H2_FT[#priority]
+            || frame_type == H2_FT[#winUpd]
+            || frame_type == H2_FT[#cont]
+            || frame_type == H2_FT[#push] { H2_ST[#open] } else { #protocolError }
+    } else if state == H2_ST[#hcLocal] || state == H2_ST[#hcRemote] {
+        trans_half_closed(state, frame_type, is_send, end_stream)
+    } else if state == H2_ST[#closed] {
+        if frame_type == H2_FT[#priority] { H2_ST[#closed] } else { #streamClosed }
+    } else { #protocolError }
+}
+
+/// Creates a new RFC 9113 HTTP/2 stream multiplexer for role [is_client] with [init_window],
+/// [max_frame_size], and [max_concurrent] stream limit.
+h2_mux_new(is_client: bool, init_window: int, max_frame_size: int, max_concurrent: int) -> H2Mux | H2MuxErr {
+    if init_window < 0 || init_window > H2_LIM[#maxWin] || max_concurrent < 1 {
+        #invalidConfig
+    } else if max_frame_size < H2_LIM[#minFrame] || max_frame_size > H2_LIM[#maxFrame] {
+        #invalidConfig
+    } else {
+        H2Mux(
+            is_client:,
+            max_frame_size:,
+            max_concurrent_streams: max_concurrent,
+            init_send_window: init_window,
+            init_recv_window: init_window,
+        )
+    }
+}
+
+/// Counts currently active (`open`, `half-closed local`, or `half-closed remote`) streams in [mux].
+h2_mux_active_count(mux: H2Mux) -> int = loop i {
+    initial .cnt = 0;
+    while i < mux.streams.len;
+    cnt' = cnt + if is_active_state(mux.streams[i].state) { 1 } else { 0 };
+}.cnt;
+
+/// Looks up stream [stream_id] in [mux], failing closed with `#streamNotFound` if absent.
+h2_mux_get_stream(mux: H2Mux, stream_id: int) -> H2Stream | H2MuxErr {
+    idx = find_stream_idx(mux.streams, stream_id);
+    if idx < 0 || idx >= mux.streams.len { #streamNotFound } else { mux.streams[idx] }
+}
+
+/// Opens a new stream [stream_id] in [mux] (checking RFC 9113 parity, strict monotonicity, GOAWAY,
+/// concurrency limit, and [weight]).
+h2_mux_open_stream(mux: H2Mux, stream_id: int, is_local: bool, end_stream: bool, weight: int) -> H2Mux
+    | H2MuxErr {
+    want_odd = mux.is_client && is_local || !mux.is_client && !is_local;
+    if stream_id < 1 || stream_id > H2_LIM[#maxSid] || (stream_id mod 2 == 1) != want_odd {
+        #protocolError
+    } else if is_local && stream_id <= mux.last_local_stream_id
+        || !is_local && stream_id <= mux.last_remote_stream_id { #protocolError } else if is_local
+        && mux.goaway_last_id >= 0
+        && stream_id > mux.goaway_last_id { #goawayActive } else if weight < H2_LIM[#minWeight]
+        || weight > H2_LIM[#maxWeight] { #invalidWeight } else if h2_mux_active_count(mux)
+        >= mux.max_concurrent_streams { #streamLimitExceeded } else {
+        st_state = if end_stream { if is_local { H2_ST[#hcLocal] } else { H2_ST[#hcRemote] } } else {
+            H2_ST[#open]
+        };
+        st = H2Stream(
+            id: stream_id,
+            state: st_state,
+            send_window: mux.init_send_window,
+            recv_window: mux.init_recv_window,
+            weight:,
+        );
+        mux with {
+            last_local_stream_id = if is_local { stream_id } else { mux.last_local_stream_id },
+            last_remote_stream_id = if !is_local { stream_id } else { mux.last_remote_stream_id },
+            streams = mux.streams.push(st),
+        }
+    }
+}
+
+/// Applies validated frame header [hdr] in direction [is_send] to [mux], updating stream state and
+/// connection/stream DATA flow-control windows.
+h2_mux_apply_frame(mux: H2Mux, hdr: H2FrameHeader, is_send: bool) -> H2Mux | H2MuxErr {
+    val = h2_validate_frame_header(hdr, mux.max_frame_size);
+    if val is H2MuxErr { val } else if hdr.stream_id == 0 { mux } else {
+        idx = find_stream_idx(mux.streams, hdr.stream_id);
+        if idx < 0 || idx >= mux.streams.len { #streamNotFound } else {
+            st = mux.streams[idx];
+            es = bitAnd(hdr.flags, H2_FL[#endStream]) != 0;
+            nxt = h2_transition_state(st.state, hdr.frame_type, is_send, es);
+            if nxt is H2MuxErr { nxt } else if hdr.frame_type == H2_FT[#data] && hdr.length > 0 {
+                cw = if is_send { mux.conn_send_window } else { mux.conn_recv_window };
+                sw = if is_send { st.send_window } else { st.recv_window };
+                if hdr.length > cw || hdr.length > sw { #flowControlError } else if is_send {
+                    rem_p = if st.pending_bytes > hdr.length { st.pending_bytes - hdr.length } else { 0 };
+                    st2 = st with {
+                        state = nxt,
+                        send_window = sw - hdr.length,
+                        pending_bytes = rem_p,
+                        sent_bytes = st.sent_bytes + hdr.length,
+                    };
+                    mux with { conn_send_window = cw - hdr.length, streams = mux.streams.set(idx, st2) }
+                } else {
+                    st2 = st with {
+                        state = nxt,
+                        recv_window = sw - hdr.length,
+                        recv_bytes = st.recv_bytes + hdr.length,
+                    };
+                    mux with { conn_recv_window = cw - hdr.length, streams = mux.streams.set(idx, st2) }
+                }
+            } else { mux with { streams = mux.streams.set(idx, st with { state = nxt }) } }
+        }
+    }
+}
+
+/// Applies an RFC 9113 `WINDOW_UPDATE` of [increment] octets to connection (`stream_id == 0`) or stream
+/// [stream_id] for send (`is_send == true`) or receive (`is_send == false`) flow control.
+h2_mux_window_update(mux: H2Mux, stream_id: int, increment: int, is_send: bool) -> H2Mux | H2MuxErr {
+    if increment < 1 || increment > H2_LIM[#maxWin] { #invalidWindowIncrement } else if stream_id == 0 {
+        cur = if is_send { mux.conn_send_window } else { mux.conn_recv_window };
+        if cur > H2_LIM[#maxWin] - increment { #flowControlError } else if is_send {
+            mux with { conn_send_window = cur + increment }
+        } else { mux with { conn_recv_window = cur + increment } }
+    } else {
+        idx = find_stream_idx(mux.streams, stream_id);
+        if idx < 0 || idx >= mux.streams.len { #streamNotFound } else {
+            st = mux.streams[idx];
+            if st.state == H2_ST[#closed] { mux } else {
+                cur = if is_send { st.send_window } else { st.recv_window };
+                if cur > H2_LIM[#maxWin] - increment { #flowControlError } else {
+                    st2 = if is_send { st with { send_window = cur + increment } } else {
+                        st with { recv_window = cur + increment }
+                    };
+                    mux with { streams = mux.streams.set(idx, st2) }
+                }
+            }
+        }
+    }
+}
+
+/// Applies RFC 9113 Section 6.9.2 `SETTINGS_INITIAL_WINDOW_SIZE` change to [new_init_window], adjusting all
+/// non-closed stream windows by the signed delta (allowing negative windows, rejecting overflow).
+h2_mux_update_init_window(mux: H2Mux, new_init_window: int, is_send: bool) -> H2Mux | H2MuxErr {
+    if new_init_window < 0 || new_init_window > H2_LIM[#maxWin] { #flowControlError } else {
+        old_w = if is_send { mux.init_send_window } else { mux.init_recv_window };
+        delta = new_init_window - old_w;
+        lp = loop i {
+            initial .ok = true;
+            initial .out = mux.streams;
+            while i < out.len && ok;
+            st = out[i];
+            if st.state == H2_ST[#closed] {
+                ok' = true;
+                out' = out;
+            } else {
+                cur = if is_send { st.send_window } else { st.recv_window };
+                if delta > 0 && cur > H2_LIM[#maxWin] - delta {
+                    ok' = false;
+                    out' = out;
+                } else {
+                    st2 = if is_send { st with { send_window = cur + delta } } else {
+                        st with { recv_window = cur + delta }
+                    };
+                    ok' = true;
+                    out' = out.set(i, st2);
+                }
+            }
+        };
+        if !lp.ok { #flowControlError } else if is_send {
+            mux with { init_send_window = new_init_window, streams = lp.out }
+        } else { mux with { init_recv_window = new_init_window, streams = lp.out } }
+    }
+}
+
+/// Records an RFC 9113 Section 6.8 `GOAWAY` watermark [last_stream_id] (monotonically non-increasing).
+h2_mux_goaway(mux: H2Mux, last_stream_id: int) -> H2Mux | H2MuxErr {
+    if last_stream_id < 0 || last_stream_id > H2_LIM[#maxSid] { #protocolError } else if mux.goaway_last_id
+        >= 0
+        && last_stream_id > mux.goaway_last_id { #protocolError } else {
+        mux with { goaway_last_id = last_stream_id }
+    }
+}
+
+/// Updates the scheduler priority [weight] (`1..=256`) of [stream_id] in [mux].
+h2_mux_set_weight(mux: H2Mux, stream_id: int, weight: int) -> H2Mux | H2MuxErr {
+    if weight < H2_LIM[#minWeight] || weight > H2_LIM[#maxWeight] { #invalidWeight } else {
+        idx = find_stream_idx(mux.streams, stream_id);
+        if idx < 0 || idx >= mux.streams.len { #streamNotFound } else {
+            mux with { streams = mux.streams.set(idx, mux.streams[idx] with { weight = weight }) }
+        }
+    }
+}
+
+/// Enqueues [bytes] of outbound payload on [stream_id] for weighted scheduling in [mux].
+h2_mux_enqueue_data(mux: H2Mux, stream_id: int, bytes: int) -> H2Mux | H2MuxErr {
+    if bytes < 0 { #frameSizeError } else {
+        idx = find_stream_idx(mux.streams, stream_id);
+        if idx < 0 || idx >= mux.streams.len { #streamNotFound } else {
+            st = mux.streams[idx];
+            if !can_send_data(st.state) { #streamClosed } else {
+                mux with {
+                    streams = mux.streams.set(idx, st with { pending_bytes = st.pending_bytes + bytes }),
+                }
+            }
+        }
+    }
+}
+
+local is_sched_eligible(st: H2Stream, conn_win: int) -> bool = conn_win > 0
+    && can_send_data(st.state)
+    && st.pending_bytes > 0
+    && st.send_window > 0;
+
+local pick_with_deficit(streams: [H2Stream], cursor: int, conn_win: int) -> int = loop k {
+    initial .picked = C[#noId];
+    while k < streams.len && picked == C[#noId];
+    idx = (cursor + k) mod streams.len;
+    st = streams[idx];
+    picked' = if is_sched_eligible(st, conn_win) && st.deficit > 0 { idx } else { C[#noId] };
+}.picked;
+
+local replenish_deficits(streams: [H2Stream], conn_win: int, q_unit: int) -> [H2Stream] = loop i {
+    initial .out = streams;
+    while i < out.len;
+    st = out[i];
+    out' = if is_sched_eligible(st, conn_win) {
+        add = st.weight * q_unit;
+        nxt_d = if st.deficit > H2_LIM[#maxWin] - add { H2_LIM[#maxWin] } else { st.deficit + add };
+        out.set(i, st with { deficit = nxt_d })
+    } else { out };
+}.out;
+
+/// Runs one weighted deficit round-robin (WDRR) scheduling step with base [quantum_unit] (`>= 1`), granting
+/// up to `min(pending, stream_window, conn_window, max_frame_size, deficit)` octets.
+h2_mux_schedule_next(mux: H2Mux, quantum_unit: int) -> H2SchedGrant | H2MuxErr {
+    if quantum_unit < 1 { #invalidConfig } else if mux.streams.len == 0 || mux.conn_send_window <= 0 {
+        H2SchedGrant(mux:, stream_id: 0, grant_bytes: 0)
+    } else {
+        cur = mux.sched_cursor mod mux.streams.len;
+        p0 = pick_with_deficit(mux.streams, cur, mux.conn_send_window);
+        streams1 = if p0 >= 0 { mux.streams } else {
+            replenish_deficits(mux.streams, mux.conn_send_window, quantum_unit)
+        };
+        picked = if p0 >= 0 { p0 } else { pick_with_deficit(streams1, cur, mux.conn_send_window) };
+        if picked < 0 || picked >= streams1.len { H2SchedGrant(mux:, stream_id: 0, grant_bytes: 0) } else {
+            st = streams1[picked];
+            lim1 = min2(st.pending_bytes, st.send_window);
+            lim2 = min2(mux.conn_send_window, mux.max_frame_size);
+            grant = min2(min2(lim1, lim2), st.deficit);
+            rem_p = st.pending_bytes - grant;
+            rem_d = if rem_p == 0 { 0 } else { st.deficit - grant };
+            st2 = st with {
+                send_window = st.send_window - grant,
+                pending_bytes = rem_p,
+                deficit = rem_d,
+                sent_bytes = st.sent_bytes + grant,
+            };
+            mux2 = mux with {
+                conn_send_window = mux.conn_send_window - grant,
+                streams = streams1.set(picked, st2),
+                sched_cursor = (picked + 1) mod streams1.len,
+            };
+            H2SchedGrant(mux: mux2, stream_id: st.id, grant_bytes: grant)
+        }
+    }
+}
