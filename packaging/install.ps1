@@ -41,7 +41,7 @@ try {
 
   $ExpectedLine = Get-Content $SumsPath | Where-Object { $_ -match "\s+\*?$([regex]::Escape($Archive))$" } | Select-Object -First 1
   if (-not $ExpectedLine) { throw "Checksum entry for $Archive missing from SHA256SUMS.txt." }
-  $Expected = ($ExpectedLine -split "\s+")[0].ToLowerInvariant()
+  $Expected = ($ExpectedLine.Trim() -split "\s+")[0].ToLowerInvariant()
   $Actual = (Get-FileHash -Path $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
   if ($Actual -ne $Expected) {
     throw "SHA-256 mismatch for ${Archive}: expected $Expected, got $Actual"
@@ -95,16 +95,16 @@ try {
     } else {
       ""
     }
-    $NormalizedInstallDir = $InstallDir.Trim().TrimEnd('\', '/')
-    $ExpandedInstallDir = [Environment]::ExpandEnvironmentVariables($InstallDir).Trim().TrimEnd('\', '/')
+    $NormalizedInstallDir = $InstallDir.Trim().Trim('"').Trim().Replace('/', '\').TrimEnd('\')
+    $ExpandedInstallDir = [Environment]::ExpandEnvironmentVariables($InstallDir).Trim().Trim('"').Trim().Replace('/', '\').TrimEnd('\')
     $PathEntries = @()
     if ($UserPath) {
       $PathEntries = $UserPath -split ';' | Where-Object { $_.Trim() -ne "" }
     }
     $AlreadyInPath = $false
     foreach ($RawEntry in $PathEntries) {
-      $TrimmedEntry = $RawEntry.Trim().TrimEnd('\', '/')
-      $ExpandedEntry = [Environment]::ExpandEnvironmentVariables($RawEntry).Trim().TrimEnd('\', '/')
+      $TrimmedEntry = $RawEntry.Trim().Trim('"').Trim().Replace('/', '\').TrimEnd('\')
+      $ExpandedEntry = [Environment]::ExpandEnvironmentVariables($RawEntry).Trim().Trim('"').Trim().Replace('/', '\').TrimEnd('\')
       if (
         [string]::Equals($TrimmedEntry, $NormalizedInstallDir, [System.StringComparison]::OrdinalIgnoreCase) -or
         [string]::Equals($ExpandedEntry, $ExpandedInstallDir, [System.StringComparison]::OrdinalIgnoreCase)
