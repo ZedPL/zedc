@@ -226,14 +226,14 @@ static void generate_obs(int *obs, int seq_t) {
     for (int t = 0; t < seq_t; t++) {
         seed = lcg_next(seed);
         int r = (int)(seed % 100LL);
-        if (r < 58) {
-            state = state;
-        } else if (r < 79) {
-            state = (state + 1) % N_STATES;
-        } else if (r < 93) {
-            state = (state + N_STATES - 1) % N_STATES;
-        } else {
-            state = (int)((seed / 100LL) % N_STATES);
+        if (r >= 58) {
+            if (r < 79) {
+                state = (state + 1) % N_STATES;
+            } else if (r < 93) {
+                state = (state + N_STATES - 1) % N_STATES;
+            } else {
+                state = (int)((seed / 100LL) % N_STATES);
+            }
         }
         seed = lcg_next(seed);
         int jitter = (int)(seed % 5LL) - 2;

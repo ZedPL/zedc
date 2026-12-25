@@ -456,17 +456,23 @@ int main(int argc, char **argv) {
     U256 s_kat = u256_from_hex("f7cb1c942d657c41d436c7a1b6e29f65f3e900dbb9aff4064dc4ab2f843acda8");
 
     AffPt q_kat_m;
-    int kat_ok = jac_to_aff(jac_mul_tab(d_kat, gtab), &q_kat_m);
-    kat_ok = kat_ok && u256_eq(fp_from_mont(q_kat_m.x), qx_kat) &&
-             u256_eq(fp_from_mont(q_kat_m.y), qy_kat);
+    if (!jac_to_aff(jac_mul_tab(d_kat, gtab), &q_kat_m) ||
+        !u256_eq(fp_from_mont(q_kat_m.x), qx_kat) ||
+        !u256_eq(fp_from_mont(q_kat_m.y), qy_kat)) {
+        return 1;
+    }
     U256 r_got, s_got;
-    kat_ok = kat_ok && ecdsa_sign(d_kat, z_kat, k_kat, gtab, &r_got, &s_got);
-    kat_ok = kat_ok && u256_eq(r_got, r_kat) && u256_eq(s_got, s_kat);
-    kat_ok = kat_ok && ecdsa_verify(q_kat_m, z_kat, r_got, s_got, g_pt);
+    if (!ecdsa_sign(d_kat, z_kat, k_kat, gtab, &r_got, &s_got) ||
+        !u256_eq(r_got, r_kat) || !u256_eq(s_got, s_kat) ||
+        !ecdsa_verify(q_kat_m, z_kat, r_got, s_got, g_pt)) {
+        return 1;
+    }
     U256 s_bad_kat = s_got;
     s_bad_kat.v[0] ^= 1ULL;
-    kat_ok = kat_ok && !ecdsa_verify(q_kat_m, z_kat, r_got, s_bad_kat, g_pt);
-    int kat_pass = kat_ok ? 1 : 0;
+    if (ecdsa_verify(q_kat_m, z_kat, r_got, s_bad_kat, g_pt)) {
+        return 1;
+    }
+    int kat_pass = 1;
 
     uint8_t st_r[32], st_s[32], last_qx[32];
     u256_to_be(r_kat, st_r);
