@@ -1,0 +1,388 @@
+//! Pure helpers for static type-directed `.serializeText` IR lowering (`C35`, `PortCaps = []`): `.rodata`
+//! string constants (`emit_str_lit`), canonical control-char string escaping (`emit_escape_str`), cycle-safe
+//! type-table discovery (`build_ser_table`), leaf formatters (`emit_ser_leaf_word`), and worklist CFG loop
+//! primitives (`SerLoopCtx`, `open_rev_loop`, `close_rev_loop_comma`).
+
+PortCaps = [];
+
+import bytes_util.{read_i64_le};
+import inst.{CC_L, CC_NE};
+import ir.{IR_ADD, IR_CMP, IR_SUB, TY_I64};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_block_param,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_load_i64,
+    irb_open_block,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+};
+import stage1_driver.ir_build_ext.{
+    irb_close_counted_loop,
+    irb_emit_rc_table_addr,
+    irb_mark_rc,
+    irb_open_counted_loop,
+};
+import stage1_driver.lower_box.{emit_rt_call, lookup_struct_layout, s1_struct_is_scalarized};
+import stage1_driver.lower_frames.{Emit};
+import stage1_driver.lower_num_alg_check.{hurwitz_is_int, hurwitz_tag};
+import stage1_driver.rc_meta.{RC_KIND, RC_LAYOUT};
+import stage1_driver.s1_types.{S1Type, s1_expand_alias, s1_type_describe, s1_union_members_env};
+import stage1_driver.types.{CompileErr, ModuleEnv, err_check};
+
+/// Deduplicated compile-time table of distinct reachable compound `S1Type`s for iterative serialization.
+///
+/// ## Fields
+/// - [types]: Ordered compound `S1Type`s (`tid = 1..=types.len`; `tid = 0` is reserved for literal strings).
+/// - [id_by_key]: `O(1)` lookup from canonical `ser_ty_key` to `1`-based `tid`.
+struct SerTable { types: [S1Type], id_by_key: Map(Utf8String, int) }
+
+/// Read-only worklist loop constants and header phi vregs shared across per-type dispatch arms.
+struct SerLoopCtx { fc: int, z0: int, one_rc: int, hdr_blk: int, parts_h: int, op_h: int, rc_h: int }
+
+/// Formats a compile-time `E_TYPE_MISMATCH` error for non-serializable [ty].
+ser_err(ty: S1Type) -> CompileErr = err_check(
+    "E_TYPE_MISMATCH: `serializeText` unsupported for non-serializable type `" ++ s1_type_describe(ty) ++ "`",
+);
+
+/// Encodes [s] as little-endian 64-bit `S1Str` payload words (`[byte_len, bytes..., NUL]`) for `.rodata`.
+local str_to_rodata_words(s: Utf8String) -> [int] {
+    blen = s.byte_len;
+    n_words = (blen + RC_LAYOUT[#wordBytes]) div RC_LAYOUT[#wordBytes];
+    buf = loop i {
+        initial .bs: [int] = [];
+        while i < n_words * RC_LAYOUT[#wordBytes];
+        b = if i < blen then (s.byte_at(i) else #outOfBounds -> @sentinel 0) else 0;
+        bs' = bs.push(b);
+    }.bs;
+    loop k {
+        initial .ws: [int] = [blen];
+        while k < n_words;
+        ws' = ws.push(read_i64_le(buf, k * RC_LAYOUT[#wordBytes]));
+    }.ws
+}
+
+/// Emits an immortal `.rodata` `S1Str*` constant for [s] via a single `IR_RODATA_ADDR` instruction (`C35`).
+emit_str_lit(b: IrBuilder, s: Utf8String) -> (IrBuilder, int) = irb_emit_rc_table_addr(
+    b,
+    str_to_rodata_words(s),
+);
+
+local emit_cat(fc: int, em: Emit, a: int, b: int) -> (Emit, int) = emit_rt_call(
+    fc,
+    em,
+    "s1_str_concat",
+    [a, b],
+);
+
+local emit_wrap_str(fc: int, em: Emit, pre: Utf8String, mid: int, suf: Utf8String) -> (Emit, int) {
+    (b1, pv) = emit_str_lit(em.b, pre);
+    (b2, sv) = emit_str_lit(b1, suf);
+    (e1, t1) = emit_cat(fc, Emit(b: b2, exts: em.exts), pv, mid);
+    emit_cat(fc, e1, t1, sv)
+}
+
+local emit_rep_str(fc: int, em: Emit, sv: int, from_s: Utf8String, to_s: Utf8String) -> (Emit, int) {
+    (b1, fv) = emit_str_lit(em.b, from_s);
+    (b2, tv) = emit_str_lit(b1, to_s);
+    emit_rt_call(fc, Emit(b: b2, exts: em.exts), "s1_str_replace", [sv, fv, tv])
+}
+
+/// Escapes `\\`, `\"`, `\n`, `\r`, `\t`, ASCII control characters `0x00..0x1F` (`\u{00XX}`), and `0x7F`
+/// (`\u{007f}`), then wraps the result in double quotes (`C35`).
+emit_escape_str(fc: int, em: Emit, sv: int) -> (Emit, int) {
+    (e1, s1) = emit_rep_str(fc, em, sv, "\\", "\\\\");
+    (e2, s2) = emit_rep_str(fc, e1, s1, "\"", "\\\"");
+    (e3, s3) = emit_rep_str(fc, e2, s2, "\n", "\\n");
+    (e4, s4) = emit_rep_str(fc, e3, s3, "\r", "\\r");
+    (e5, s5) = emit_rep_str(fc, e4, s4, "\t", "\\t");
+    (b0, c32) = irb_const_i64(e5.b, 32);
+    (b1, u_pre) = emit_str_lit(b0, "\\u{00");
+    (b2, u_suf) = emit_str_lit(b1, "}");
+    (b_body, hdr_blk, c_v, acc_v, br_i) = irb_open_counted_loop(b2, s5, c32);
+    (e_cp, from_v) = emit_rt_call(fc, Emit(b: b_body, exts: e5.exts), "s1_str_from_codepoint", [c_v]);
+    (e_hx, hx_v) = emit_rt_call(fc, e_cp, "s1_byte_to_hex", [c_v]);
+    (e_t1, t1_v) = emit_cat(fc, e_hx, u_pre, hx_v);
+    (e_to, to_v) = emit_cat(fc, e_t1, t1_v, u_suf);
+    (e_rp, acc1) = emit_rt_call(fc, e_to, "s1_str_replace", [acc_v, from_v, to_v]);
+    b_ex = irb_close_counted_loop(e_rp.b, hdr_blk, c_v, acc_v, acc1, br_i);
+    (e6, s6) = emit_rep_str(fc, Emit(b: b_ex, exts: e_rp.exts), acc_v, "\u{007f}", "\\u{007f}");
+    emit_wrap_str(fc, e6, "\"", s6, "\"")
+}
+
+/// Computes a collision-free canonical key for [ty] without dereferencing nominal `#struct` or `#alias`.
+local ser_ty_list_key(ts: [S1Type]) -> Utf8String = loop k {
+    initial .out = "";
+    while k < ts.len;
+    part = ser_ty_key(ts[k]);
+    out' = if k == 0 then part else out ++ "," ++ part;
+}.out;
+
+ser_ty_key(ty: S1Type) -> Utf8String = match ty {
+    #int -> "i",
+    #f64 -> "f",
+    #rat -> "r",
+    #bool -> "b",
+    #str -> "s",
+    #bytes -> "y",
+    #unit -> "u",
+    #void -> "v",
+    #any -> "_",
+    #iset -> "I",
+    #mainArgs -> "M",
+    #struct(n) -> "S:" ++ n,
+    #alias(n) -> "A:" ++ n,
+    #atom(n) -> "#" ++ n,
+    #atomVal(n, p) -> "#" ++ n ++ "(" ++ ser_ty_key(p) ++ ")",
+    #array(e) -> "[" ++ ser_ty_key(e) ++ "]",
+    #set(e) -> "E(" ++ ser_ty_key(e) ++ ")",
+    #map(k, v) -> "P(" ++ ser_ty_key(k) ++ ":" ++ ser_ty_key(v) ++ ")",
+    #tuple(ts) -> "T(" ++ ser_ty_list_key(ts) ++ ")",
+    #union(ms) -> "U(" ++ ser_ty_list_key(ms) ++ ")",
+    #record(fs, ts) -> "R(" ++ fs.concat(",") ++ ";" ++ ser_ty_list_key(ts) ++ ")",
+    #fn(ps, r) -> "F(" ++ ser_ty_list_key(ps) ++ "->" ++ ser_ty_key(r) ++ ")",
+};
+
+/// Returns `true` iff [ty] serializes directly in one leaf step with zero recursive children.
+///
+/// Every non-leaf serializable type is guaranteed to have a 1-word RC pointer representation (`RC_PTR`).
+ser_is_leaf(me: ModuleEnv, ty: S1Type) -> bool = match s1_expand_alias(me.aliases, ty) {
+    (#int | #f64 | #rat | #bool | #str | #bytes | #unit | #any | #iset) -> true,
+    #tuple(ts) -> ts.len == 0,
+    #record(_, ftys) -> ftys.len == 0,
+    #struct(sn) -> {
+        sl = lookup_struct_layout(me, sn);
+        if sl.name == "" { hurwitz_tag(#struct(sn)) != "" } else {
+            sl.fields.len == 0 || sl.fields.len == 1 && s1_struct_is_scalarized(sl)
+        }
+    },
+    _ -> false,
+};
+
+local push_ser_children(me: ModuleEnv, q0: [S1Type], exp: S1Type) -> [S1Type] = match exp {
+    #struct(sn) -> q0 ++ lookup_struct_layout(me, sn).field_types,
+    #record(_, ftys) -> q0 ++ ftys,
+    #tuple(ts) -> q0 ++ ts,
+    #array(ety) -> q0.push(ety),
+    #set(ety) -> q0.push(ety),
+    #map(kty, vty) -> q0.push(kty).push(vty),
+    #atomVal(_, pty) -> q0.push(pty),
+    #union(_) -> {
+        ms = s1_union_members_env(me.aliases, exp);
+        loop k {
+            initial .q = q0;
+            while k < ms.len;
+            q' = match ms[k] { #atom(_) -> q, #atomVal(_, pty) -> q.push(pty), m -> q.push(m) };
+        }.q
+    },
+    _ -> q0,
+};
+
+/// Discovers and validates every distinct reachable compound `S1Type` starting from [root_ty] in
+/// `O(|distinct types|)` time with zero recursion depth limit (`C35`).
+build_ser_table(me: ModuleEnv, root_ty: S1Type) -> SerTable | CompileErr {
+    st = loop {
+        initial .q: [S1Type] = [root_ty];
+        initial .head = 0;
+        initial .seen: Set(Utf8String) = Set();
+        initial .tys: [S1Type] = [];
+        initial .ids: Map(Utf8String, int) = Map();
+        initial .err: CompileErr | #none = #none;
+        while head < q.len && err is #none;
+        cur = q[head];
+        head' = head + 1;
+        key = ser_ty_key(cur);
+        if !seen.contains(key) {
+            seen' = seen.insert(key);
+            exp = s1_expand_alias(me.aliases, cur);
+            bad = exp is #fn(_, _)
+                || exp is #void
+                || exp is #mainArgs
+                || match exp {
+                    #struct(sn) -> lookup_struct_layout(me, sn).name == "" && hurwitz_tag(exp) == "",
+                    _ -> false,
+                };
+            if bad {
+                err' = ser_err(exp);
+            } else if !ser_is_leaf(me, cur) {
+                tid = tys.len + 1;
+                tys' = tys.push(cur);
+                ids' = ids.set(key, tid);
+                q' = push_ser_children(me, q, exp);
+            };
+        };
+    };
+    match st.err { #err(e) -> #err(e), #none -> SerTable(types: st.tys, id_by_key: st.ids) }
+}
+
+/// Serializes a Hurwitz algebra value (`complex`, `quat`, `oct`) by its exact `#int` or `#f64` components.
+local emit_ser_hurwitz(fc: int, em: Emit, ptr: int, sn: Utf8String) -> (Emit, int) {
+    dim = if sn == "__AlgCI" || sn == "__AlgCF" then 2 else if sn == "__AlgQI"
+        || sn == "__AlgQF" then 4 else 8;
+    rn = if hurwitz_is_int(sn) then "s1_int_to_dec" else "s1_f64_bits_to_str";
+    (b0, lb) = emit_str_lit(em.b, "{");
+    (b1, cm) = emit_str_lit(b0, ",");
+    st = loop k {
+        initial .cur = Emit(b: b1, exts: em.exts);
+        initial .acc = lb;
+        while k < dim;
+        (e_c, a0) = if k > 0 then emit_cat(fc, cur, acc, cm) else (cur, acc);
+        (bl, cw) = irb_load_i64(e_c.b, ptr, (k + 1) * RC_LAYOUT[#wordBytes]);
+        (e_s, cs) = emit_rt_call(fc, Emit(b: bl, exts: e_c.exts), rn, [cw]);
+        (cur', acc') = emit_cat(fc, e_s, a0, cs);
+    };
+    (b2, rb) = emit_str_lit(st.cur.b, "}");
+    emit_cat(fc, Emit(b: b2, exts: st.cur.exts), st.acc, rb)
+}
+
+/// Serializes any leaf 1-word SSA value [w] of static leaf type [ty] into an owned `S1Str*` vreg.
+emit_ser_leaf_word(me: ModuleEnv, em: Emit, w: int, ty: S1Type) -> (Emit, int) | CompileErr {
+    fc = me.fns.len;
+    exp = s1_expand_alias(me.aliases, ty);
+    match exp {
+        #int -> emit_rt_call(fc, em, "s1_int_to_dec", [w]),
+        #bool -> emit_rt_call(fc, em, "s1_bool_to_str", [w]),
+        #f64 -> emit_rt_call(fc, em, "s1_f64_bits_to_str", [w]),
+        #rat -> emit_rt_call(fc, em, "s1_rat_to_str", [w]),
+        #str -> emit_escape_str(fc, em, w),
+        #bytes -> {
+            (e1, hx) = emit_rt_call(fc, em, "s1_bytes_to_hex", [w]);
+            emit_wrap_str(fc, e1, "\"", hx, "\"")
+        },
+        #unit -> match emit_str_lit(em.b, "()") { (b1, sv) -> (Emit(b: b1, exts: em.exts), sv) },
+        #tuple(_) -> match emit_str_lit(em.b, "()") { (b1, sv) -> (Emit(b: b1, exts: em.exts), sv) },
+        #record(_, _) -> match emit_str_lit(em.b, "{}") { (b1, sv) -> (Emit(b: b1, exts: em.exts), sv) },
+        #struct(sn) -> {
+            sl = lookup_struct_layout(me, sn);
+            if sl.name == "" {
+                if hurwitz_tag(exp) != "" then emit_ser_hurwitz(fc, em, w, sn) else ser_err(exp)
+            } else if sl.fields.len == 0 {
+                (b1, sv) = emit_str_lit(em.b, "{}");
+                (Emit(b: b1, exts: em.exts), sv)
+            } else {
+                ft0 = if sl.field_types.len > 0 then sl.field_types[0] else #int;
+                match emit_ser_leaf_word(me, em, w, ft0) {
+                    #err(e) -> #err(e),
+                    (e1, fs) -> emit_wrap_str(fc, e1, "{", fs, "}"),
+                }
+            }
+        },
+        (#any | #iset) -> emit_rt_call(fc, em, "s1_serialize_text", [w]),
+        _ -> ser_err(exp),
+    }
+}
+
+/// Appends constant string [s] directly onto the output chunk array [parts_v].
+emit_append_lit(ctx: SerLoopCtx, em: Emit, parts_v: int, s: Utf8String) -> (Emit, int) {
+    (b1, sv) = emit_str_lit(em.b, s);
+    emit_rt_call(ctx.fc, Emit(b: b1, exts: em.exts), "s1_arr_push_rc", [parts_v, sv, ctx.one_rc])
+}
+
+/// Pushes a constant string task `(0, s)` onto worklist stacks `(op_v, rc_v)`.
+emit_push_lit(ctx: SerLoopCtx, em: Emit, op_v: int, rc_v: int, s: Utf8String) -> (Emit, int, int) {
+    (b1, sv) = emit_str_lit(em.b, s);
+    (e1, op1) = emit_rt_call(ctx.fc, Emit(b: b1, exts: em.exts), "s1_arr_push_rc", [op_v, ctx.z0, ctx.z0]);
+    (e2, rc1) = emit_rt_call(ctx.fc, e1, "s1_arr_push_rc", [rc_v, sv, ctx.one_rc]);
+    (e2, op1, rc1)
+}
+
+/// Pushes a typed serialization item `(w, ty)` onto worklist stacks `(op_v, rc_v)` (formatting leaves
+/// inline).
+emit_push_typed(
+    me: ModuleEnv,
+    tbl: SerTable,
+    ctx: SerLoopCtx,
+    em: Emit,
+    op_v: int,
+    rc_v: int,
+    w: int,
+    ty: S1Type,
+) -> (Emit, int, int) | CompileErr = if ser_is_leaf(me, ty) {
+    match emit_ser_leaf_word(me, em, w, ty) {
+        #err(e) -> #err(e),
+        (e1, sv) -> {
+            (e2, op1) = emit_rt_call(ctx.fc, e1, "s1_arr_push_rc", [op_v, ctx.z0, ctx.z0]);
+            (e3, rc1) = emit_rt_call(ctx.fc, e2, "s1_arr_push_rc", [rc_v, sv, ctx.one_rc]);
+            (e3, op1, rc1)
+        },
+    }
+} else {
+    tid = tbl.id_by_key.get(ser_ty_key(ty)) else #notFound -> -1;
+    if tid <= 0 { ser_err(ty) } else {
+        (b1, tv) = irb_const_i64(em.b, tid);
+        (e1, op1) = emit_rt_call(ctx.fc, Emit(b: b1, exts: em.exts), "s1_arr_push_rc", [op_v, tv, ctx.z0]);
+        (e2, rc1) = emit_rt_call(ctx.fc, e1, "s1_arr_push_rc", [rc_v, w, ctx.one_rc]);
+        (e2, op1, rc1)
+    }
+};
+
+/// Closes the active arm block by jumping back to `ctx.hdr_blk` with `[parts_v, op_v, rc_v]`.
+emit_jmp_hdr(ctx: SerLoopCtx, em: Emit, parts_v: int, op_v: int, rc_v: int) -> Emit {
+    (b1, ji) = irb_emit_jmp_placeholder(em.b);
+    b2 = irb_patch_jmp_phi(b1, ji, ctx.hdr_blk, [ctx.parts_h, ctx.op_h, ctx.rc_h], [parts_v, op_v, rc_v]);
+    Emit(b: b2, exts: em.exts)
+}
+
+/// Opens a reverse `[len-1 .. 0]` loop carrying `(i_v, op_v, rc_v)` for arrays, sets, and maps.
+open_rev_loop(ctx: SerLoopCtx, em: Emit, len_v: int, op0: int, rc0: int) -> (
+    Emit,
+    int,
+    int,
+    int,
+    int,
+    int,
+    int,
+) {
+    (b0, j_in) = irb_emit_jmp_placeholder(em.b);
+    (b1, lhdr) = irb_open_block(b0);
+    (b2, i_v) = irb_block_param(b1);
+    (b3, op_v) = irb_block_param(b2);
+    (b4, rc_v) = irb_block_param(b3);
+    b5 = irb_mark_rc(irb_mark_rc(b4, op_v, RC_KIND[#ptr]), rc_v, RC_KIND[#ptr]);
+    b6 = irb_patch_jmp_phi(b5, j_in, lhdr, [i_v, op_v, rc_v], [ctx.z0, op0, rc0]);
+    (b7, cond) = irb_emit(b6, IR_CMP, TY_I64, i_v, len_v, CC_L, 0, 0);
+    (b8, br_lp) = irb_emit_br_placeholder(b7, cond, b7.block_start.len);
+    (b9, _lb) = irb_open_block(b8);
+    (b10, last_i) = irb_emit(b9, IR_SUB, TY_I64, len_v, ctx.one_rc, 0, 0, 0);
+    (b11, idx_v) = irb_emit(b10, IR_SUB, TY_I64, last_i, i_v, 0, 0, 0);
+    (Emit(b: b11, exts: em.exts), lhdr, i_v, op_v, rc_v, idx_v, br_lp)
+}
+
+/// Emits an `if idx_v != 0` comma push onto `(op1, rc1)` and closes the inner reverse loop back to [lhdr].
+close_rev_loop_comma(
+    ctx: SerLoopCtx,
+    em: Emit,
+    lhdr: int,
+    i_v: int,
+    op_v: int,
+    rc_v: int,
+    idx_v: int,
+    op1: int,
+    rc1: int,
+    br_lp: int,
+    p_out: int,
+) -> Emit {
+    (b0, need_cm) = irb_emit(em.b, IR_CMP, TY_I64, idx_v, ctx.z0, CC_NE, 0, 0);
+    (b1, br_cm) = irb_emit_br_placeholder(b0, need_cm, b0.block_start.len);
+    (b2, _cb) = irb_open_block(b1);
+    (e_cm, op_cm, rc_cm) = emit_push_lit(ctx, Emit(b: b2, exts: em.exts), op1, rc1, ",");
+    (b3, j_cm) = irb_emit_jmp_placeholder(e_cm.b);
+    b4 = irb_patch_br_else(b3, br_cm, b3.block_start.len);
+    (b5, _nb) = irb_open_block(b4);
+    (b6, j_nc) = irb_emit_jmp_placeholder(b5);
+    (b7, nx_blk) = irb_open_block(b6);
+    (b8, op2) = irb_block_param(b7);
+    (b9, rc2) = irb_block_param(b8);
+    b10 = irb_mark_rc(irb_mark_rc(b9, op2, RC_KIND[#ptr]), rc2, RC_KIND[#ptr]);
+    b11 = irb_patch_jmp_phi(b10, j_cm, nx_blk, [op2, rc2], [op_cm, rc_cm]);
+    b12 = irb_patch_jmp_phi(b11, j_nc, nx_blk, [op2, rc2], [op1, rc1]);
+    (b13, i1) = irb_emit(b12, IR_ADD, TY_I64, i_v, ctx.one_rc, 0, 0, 0);
+    (b14, j_bk) = irb_emit_jmp_placeholder(b13);
+    b15 = irb_patch_jmp_phi(b14, j_bk, lhdr, [i_v, op_v, rc_v], [i1, op2, rc2]);
+    b16 = irb_patch_br_else(b15, br_lp, b15.block_start.len);
+    (b17, _eb) = irb_open_block(b16);
+    emit_jmp_hdr(ctx, Emit(b: b17, exts: e_cm.exts), p_out, op_v, rc_v)
+}
