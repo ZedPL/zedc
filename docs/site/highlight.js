@@ -1,9 +1,9 @@
 // Zero-dependency tokenizer, HTML syntax highlighter, and exact symbol-span
-// wrapper for DotAssign Zed. Synced with `crates/zed-syntax/src/token.rs` and
-// `editors/textmate/zed.tmLanguage.json`.
+// wrapper for DotAssign Zed. Synced with `zed/selfhost/syntax/token.zed`
+// (used by `zed/selfhost/syntax/lexer.zed`) and `editors/textmate/zed.tmLanguage.json`.
 
 const KEYWORDS = new Set([
-  // All 36 reserved keywords from `crates/zed-syntax/src/token.rs`.
+  // All 36 reserved keywords from `zed/selfhost/syntax/token.zed`.
   'as', 'asc', 'break', 'desc', 'div', 'else', 'emit', 'false', 'for', 'grammar',
   'if', 'import', 'in', 'initial', 'interface', 'into', 'is', 'law', 'local',
   'loop', 'match', 'matching', 'mod', 'not', 'proof', 'return', 'struct', 'test',

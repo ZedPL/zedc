@@ -8,6 +8,7 @@
   <a href="https://github.com/ZedPL/zedc/wiki/Features">Features</a> ·
   <a href="https://github.com/ZedPL/zedc/wiki/Command-Line-Options">Command-Line Options</a> ·
   <a href="https://github.com/ZedPL/zedc/wiki/Zedi-and-Zedsh"><code>zedi</code> &amp; <code>zedsh</code></a> ·
+  <a href="INSTALL.md">Install</a> ·
   <a href="https://zedpl.org/">Playground &amp; Lessons</a> ·
   <a href="https://zedpl.org/benchmarks.html">Benchmarks</a> ·
   <a href="design/README.md">Language Spec</a> ·
@@ -285,7 +286,7 @@ For reproducible self-rebuilding, hermetic fixpoint verification, and Wheeler Di
 7. **[Unified Memory Plan](https://github.com/ZedPL/zedc/wiki/Unified-Memory-Plan)** — Unified compile-time Perceus elision, certified RC specialization, inter-procedural SROA, scoped bump `RegionArena`, and allocation-eliding fusion.
 8. **[Motivations and Design Philosophy Behind Zed](https://github.com/ZedPL/zedc/wiki/Motivations-and-Design-Philosophy-Behind-Zed)** — Architectural walkthrough of design goals `G1`–`G10`, Three-Tier Acyclic DDGs, `PerceusResource`, set-theoretic refinement types, EOP without monads, and CWE/CVE elimination.
 9. **[Tooling & MCP](https://github.com/ZedPL/zedc/wiki/Tooling-and-MCP)** — Developer tooling, canonical formatter, checked docs, whole-codebase AST search, RP-DAG incremental LSP, and the 20-tool LSP-backed MCP server (`zedc mcp`).
-10. **[Verification & Formal Proofs](https://github.com/ZedPL/zedc/wiki/Verification)** — Zero-trust Lean 4 kernel theorems, `zed-verify` certificate replay, 4-way differential parity, and adversarial SMT fuzzing.
+10. **[Verification & Formal Proofs](https://github.com/ZedPL/zedc/wiki/Verification)** — 340 Lean 4 (`--trust=0`) modules formally verifying mathematical models and soundness theorems of compiler passes and runtime invariants, paired with machine-checked `ir_validate` / `mop_verify` & `zed-verify` certificate validation, 4-way differential parity, and adversarial SMT fuzzing.
 11. **[Bootstrapping](https://github.com/ZedPL/zedc/wiki/Bootstrapping)** — Reproducible self-rebuild (6 native targets + `wasm32-wasip1`), zero-SDK cross-compilation, and hermetic Wheeler-DDC fixpoint verification.
 12. **[Fuzzing & Concolic Testing](https://github.com/ZedPL/zedc/wiki/Fuzzing-and-Concolic-Testing)** — Structure-aware compiler and binary-format fuzzing, deterministic VOPR simulation (`zedc sim`), and pure-Zed concolic SMT testing.
 
@@ -293,7 +294,7 @@ For reproducible self-rebuilding, hermetic fixpoint verification, and Wheeler Di
 
 - **[zedpl.org](https://zedpl.org/)** — Interactive browser playground featuring an **8-lesson simplest-to-most-complex showcase with live symbol hover inspector and `"Show values"` toggle**, plus 26 runnable lessons and 12 visualizers
 - **[zedpl.org/benchmarks.html](https://zedpl.org/benchmarks.html)** — Cross-language performance & scaling results
-- **[`ZedPL/zedc`](https://github.com/ZedPL/zedc)** — Zed self-hosted compiler, native/Wasm/GPU backends & linkers, Lean 4 proofs, and runtime
+- **[`ZedPL/zedc`](https://github.com/ZedPL/zedc)** — Zed self-hosted compiler, native/Wasm/GPU backends & linkers, Lean 4 formal soundness models, and runtime
 - **[`ZedPL/libzed`](https://github.com/ZedPL/libzed)** — 8-domain pure-Zed standard library (`core`, `math`, `algo`, `text`, `sys`, `proto`, `codec`, `vfs`)
 - **[`ZedPL/zed-benchmarks`](https://github.com/ZedPL/zed-benchmarks)** — Reproducible cross-language benchmark suite
 - **[`ZedPL/make-no-mistakes`](https://github.com/ZedPL/make-no-mistakes)** — Language-design defect catalog informing Zed's static guarantees
@@ -311,7 +312,7 @@ For reproducible self-rebuilding, hermetic fixpoint verification, and Wheeler Di
 - [`design/`](design/README.md) — complete 7-part language specification, compiler architecture, and authoring prompt ([`design/ZED_AUTHORING_PROMPT.md`](design/ZED_AUTHORING_PROMPT.md))
 - [`docs/`](docs/README.md) — CLI reference ([`docs/CLI_REFERENCE.md`](docs/CLI_REFERENCE.md)), style guide ([`docs/ZED_STYLE_GUIDE.md`](docs/ZED_STYLE_GUIDE.md)), release notes, bootstrapping guide, and the live playground site ([`docs/site/`](docs/site/))
 - [`editors/textmate/`](editors/textmate/README.md) & [`zed/tooling/vscode_ext/`](zed/tooling/vscode_ext/) — official VS Code / Open VSX extension (`zedpl.zed-language-server`) and standalone GitHub-Linguist-compliant TextMate grammar
-- [`verify/lean/`](verify/lean/) — machine-checked Lean 4 (`--trust=0`) proof-kernel soundness theorems ([`verify/lean/ZedVerify.lean`](verify/lean/ZedVerify.lean))
+- [`verify/lean/`](verify/lean/) — 340 Lean 4 (`--trust=0`) modules formally verifying mathematical models and soundness theorems of compiler passes, certificate replay rules, and runtime invariants ([`verify/lean/ZedVerify.lean`](verify/lean/ZedVerify.lean)), paired with machine-checked `ir_validate` / `mop_verify` validation and 4-way differential parity
 
 ---
 
