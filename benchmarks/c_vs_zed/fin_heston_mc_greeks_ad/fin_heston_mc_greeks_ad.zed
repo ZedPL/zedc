@@ -1,0 +1,792 @@
+//! Heston Stochastic-Volatility Monte Carlo + Adjoint Pathwise Greeks (`PortCaps = []`).
+//!
+//! Computes European Call and Arithmetic Asian Call prices and exact reverse-mode adjoint (AAD) pathwise
+//! Greeks (Delta, Vega, Rho, and dP/dTheta) under the Heston (1993) model using:
+//!   1. Andersen (2008) Quadratic-Exponential (QE) variance discretization with full forward-pass Jacobian
+//!      tape recording and reverse-mode adjoint sweep.
+//!   2. Coupled Full-Truncation Milstein (Lord-Koekkoek-Van Dijk 2010) variance discretization with pathwise
+//!      AAD on identical antithetic Brownian drivers.
+//!   3. Deterministic split-32 xorshift64 PRNG, Beasley-Springer-Moro inverse normal CDF, Cody-Waite exp and
+//!      range-reduced ln (zero libm drift), in-place `.set(...)` tape reuse, 16-bin terminal-spot histogram,
+//!      and split-32 64-bit FNV-1a checksums.
+
+local BASE_PAIRS = 8192;
+
+local STEPS = 64;
+
+local HIST_BINS = 16;
+
+local S0 = 100.0;
+
+local STRIKE = 100.0;
+
+local RATE = 0.05;
+
+local MATURITY = 1.0;
+
+local V0 = 0.04;
+
+local KAPPA = 2.0;
+
+local THETA = 0.04;
+
+local XI = 0.5;
+
+local RHO = -0.7;
+
+local PSI_C = 1.5;
+
+local GAMMA1 = 0.5;
+
+local GAMMA2 = 0.5;
+
+local INV_2P32 = 1.0 / 4294967296.0;
+
+local U32_MASK = 4294967295;
+
+local U24_MASK = 16777215;
+
+local HASH_BIAS = 2147483648;
+
+local FNV64_OFF_HI = 3421674724;
+
+local FNV64_OFF_LO = 2216829733;
+
+local HEX_CH: [Utf8String] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+
+/// Split-32 unsigned 64-bit integer (overflow-free in signed 64-bit int).
+struct U64Split { hi: int = 0, lo: int = 0 }
+
+/// Precomputed Andersen QE and Full-Truncation Milstein Heston constants.
+struct HestonParams {
+    dt: f64 = 0.0,
+    sqrt_dt: f64 = 0.0,
+    exp_kdt: f64 = 0.0,
+    one_m_ek: f64 = 0.0,
+    c1: f64 = 0.0,
+    c2: f64 = 0.0,
+    c2_dth: f64 = 0.0,
+    k0: f64 = 0.0,
+    dk0_dth: f64 = 0.0,
+    k1: f64 = 0.0,
+    k2: f64 = 0.0,
+    k3: f64 = 0.0,
+    k4: f64 = 0.0,
+    drift_dt: f64 = 0.0,
+    log_s0: f64 = 0.0,
+    inv_steps: f64 = 0.0,
+    disc: f64 = 0.0,
+    two_sqrt_v0: f64 = 0.0,
+    rho_comp: f64 = 0.0,
+    mil_xi_sq_qdt: f64 = 0.0,
+}
+
+/// Reusable per-step Jacobian tape arrays for reverse-mode adjoint sweeps.
+struct AdjointTape {
+    dv_dv: [f64] = [],
+    dv_dth: [f64] = [],
+    dx_dv0: [f64] = [],
+    dx_dv1: [f64] = [],
+    spot_t: [f64] = [],
+    m_dv_dv: [f64] = [],
+    m_dx_dv0: [f64] = [],
+}
+
+/// Reusable antithetic Brownian driver buffers and PRNG state.
+struct DriverBufs {
+    u_v1: [f64] = [],
+    u_v2: [f64] = [],
+    z_s1: [f64] = [],
+    z_s2: [f64] = [],
+    rng: U64Split = U64Split(),
+}
+
+/// Single-step QE variance update and its exact derivatives w.r.t. v_n and theta.
+struct QeVarOut { v_next: f64 = 0.0, dv_dv: f64 = 0.0, dv_dth: f64 = 0.0 }
+
+/// Single-step QE variance and log-spot transition plus local derivatives.
+struct QeStepOut {
+    x_next: f64 = 0.0,
+    v_next: f64 = 0.0,
+    spot: f64 = 0.0,
+    dv_dv: f64 = 0.0,
+    dv_dth: f64 = 0.0,
+    dx_dv0: f64 = 0.0,
+    dx_dv1: f64 = 0.0,
+    q_inc: int = 0,
+    e_inc: int = 0,
+}
+
+/// Single-step Full-Truncation Milstein transition plus local derivatives.
+struct MilStepOut { x_next: f64 = 0.0, v_next: f64 = 0.0, m_dv_dv: f64 = 0.0, m_dx_dv0: f64 = 0.0 }
+
+/// Forward-pass output carrying terminal states, branch counts, and recorded tape.
+struct ForwardOut {
+    sum_s: f64 = 0.0,
+    x_m: f64 = 0.0,
+    qe_quad: int = 0,
+    qe_exp: int = 0,
+    tape: AdjointTape = AdjointTape(),
+}
+
+/// Per-path discounted prices and reverse-mode adjoint Greeks.
+struct PathGreeks {
+    euro_p: f64 = 0.0,
+    asian_p: f64 = 0.0,
+    euro_delta: f64 = 0.0,
+    asian_delta: f64 = 0.0,
+    euro_vega: f64 = 0.0,
+    asian_vega: f64 = 0.0,
+    euro_rho: f64 = 0.0,
+    asian_rho: f64 = 0.0,
+    euro_dth: f64 = 0.0,
+    asian_dth: f64 = 0.0,
+    mil_p: f64 = 0.0,
+    mil_delta: f64 = 0.0,
+    mil_vega: f64 = 0.0,
+    mil_rho: f64 = 0.0,
+    s_end: f64 = 0.0,
+    qe_quad: int = 0,
+    qe_exp: int = 0,
+}
+
+/// Single-path simulation output paired with the uniquely owned tape for reuse.
+struct PathRunOut { g: PathGreeks = PathGreeks(), tape: AdjointTape = AdjointTape() }
+
+/// Aggregated Monte Carlo prices, adjoint Greeks, counts, and checksums.
+struct McSummary {
+    ep_e6: int = 0,
+    ap_e6: int = 0,
+    ed_e6: int = 0,
+    ad_e6: int = 0,
+    ev_e6: int = 0,
+    av_e6: int = 0,
+    er_e6: int = 0,
+    ar_e6: int = 0,
+    eth_e6: int = 0,
+    ath_e6: int = 0,
+    mp_e6: int = 0,
+    md_e6: int = 0,
+    mv_e6: int = 0,
+    mr_e6: int = 0,
+    qe_quad: int = 0,
+    qe_exp: int = 0,
+    hist_h: U64Split = U64Split(),
+    greek_h: U64Split = U64Split(),
+}
+
+/// Computes the next low 32-bit word of a split-32 64-bit FNV-1a byte fold.
+local fnv_next_lo(lo: int, b: int) -> int {
+    xlo = bitXor(lo, bitAnd(b, 255));
+    bitAnd(xlo * 435, U32_MASK)
+}
+
+/// Computes the next high 32-bit word of a split-32 64-bit FNV-1a byte fold.
+local fnv_next_hi(hi: int, lo: int, b: int) -> int {
+    xlo = bitXor(lo, bitAnd(b, 255));
+    carry = shr(xlo * 435, 32);
+    sh_hi = bitAnd(xlo, U24_MASK) * 256;
+    bitAnd(hi * 435 + carry + sh_hi, U32_MASK)
+}
+
+/// Folds a 32-bit little-endian integer into split-32 64-bit FNV-1a state.
+local fnv_u32(h: U64Split, v: int) -> U64Split {
+    b0 = bitAnd(v, 255);
+    h1 = fnv_next_hi(h.hi, h.lo, b0);
+    l1 = fnv_next_lo(h.lo, b0);
+    b1 = bitAnd(shr(v, 8), 255);
+    h2 = fnv_next_hi(h1, l1, b1);
+    l2 = fnv_next_lo(l1, b1);
+    b2 = bitAnd(shr(v, 16), 255);
+    h3 = fnv_next_hi(h2, l2, b2);
+    l3 = fnv_next_lo(l2, b2);
+    b3 = bitAnd(shr(v, 24), 255);
+    U64Split(hi: fnv_next_hi(h3, l3, b3), lo: fnv_next_lo(l3, b3))
+}
+
+/// Exact overflow-free split-32 Marsaglia xorshift64 (13, 7, 17).
+local xorshift64_next(s: U64Split) -> U64Split {
+    lo1 = bitXor(s.lo, bitAnd(shl(s.lo, 13), U32_MASK));
+    hi1 = bitXor(s.hi, bitAnd(bitOr(shl(s.hi, 13), shr(s.lo, 19)), U32_MASK));
+    lo2 = bitXor(lo1, bitAnd(bitOr(shr(lo1, 7), shl(hi1, 25)), U32_MASK));
+    hi2 = bitXor(hi1, shr(hi1, 7));
+    lo3 = bitXor(lo2, bitAnd(shl(lo2, 17), U32_MASK));
+    hi3 = bitXor(hi2, bitAnd(bitOr(shl(hi2, 17), shr(lo2, 15)), U32_MASK));
+    U64Split(hi: hi3, lo: lo3)
+}
+
+/// Bounds-checked in-place `[f64]` write helper.
+local set_f64(a: [f64], i: int, v: f64) -> [f64] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+/// Bounds-checked `[f64]` read helper.
+local get_f64(a: [f64], i: int) -> f64 = if i >= 0 && i < a.len { a[i] } else { 0.0 };
+
+/// Deterministic range-reduced natural logarithm with zero libm drift.
+local det_ln(x: f64) -> f64 {
+    r1 = loop {
+        initial .m = x;
+        initial .k = 0;
+        while m >= 1.4142135623730951;
+        m' = m * 0.5;
+        k' = k + 1;
+    };
+    r2 = loop {
+        initial .m = r1.m;
+        initial .k = r1.k;
+        while m < 0.7071067811865476;
+        m' = m * 2.0;
+        k' = k - 1;
+    };
+    s = (r2.m - 1.0) / (r2.m + 1.0);
+    s2 = s * s;
+    p0 = 1.0 / 15.0;
+    p1 = 1.0 / 13.0 + s2 * p0;
+    p2 = 1.0 / 11.0 + s2 * p1;
+    p3 = 1.0 / 9.0 + s2 * p2;
+    p4 = 1.0 / 7.0 + s2 * p3;
+    p5 = 1.0 / 5.0 + s2 * p4;
+    p6 = 1.0 / 3.0 + s2 * p5;
+    p7 = 1.0 + s2 * p6;
+    2.0 * s * p7 + f64(r2.k) * 0.6931471805599453
+}
+
+/// Deterministic Cody-Waite polynomial exp(x) with zero libm drift.
+local det_exp(x: f64) -> f64 {
+    inv_ln2 = 1.4426950408889634;
+    ln2_hi = 0.6931471805599453;
+    ln2_lo = 2.3190468138462996e-17;
+    shift = if x >= 0.0 { 0.5 } else { -0.5 };
+    k = int(x * inv_ln2 + shift) else #notFinite -> @sentinel 0;
+    dk = f64(k);
+    r = x - dk * ln2_hi - dk * ln2_lo;
+    p0 = 1.0 / 39916800.0;
+    p1 = 1.0 / 3628800.0 + r * p0;
+    p2 = 1.0 / 362880.0 + r * p1;
+    p3 = 1.0 / 40320.0 + r * p2;
+    p4 = 1.0 / 5040.0 + r * p3;
+    p5 = 1.0 / 720.0 + r * p4;
+    p6 = 1.0 / 120.0 + r * p5;
+    p7 = 1.0 / 24.0 + r * p6;
+    p8 = 1.0 / 6.0 + r * p7;
+    p9 = 0.5 + r * p8;
+    p10 = 1.0 + r * p9;
+    p11 = 1.0 + r * p10;
+    s1 = loop {
+        initial .p = p11;
+        initial .rem = k;
+        while rem > 0;
+        p' = p * 2.0;
+        rem' = rem - 1;
+    };
+    s2 = loop {
+        initial .p = s1.p;
+        initial .rem = s1.rem;
+        while rem < 0;
+        p' = p * 0.5;
+        rem' = rem + 1;
+    };
+    s2.p
+}
+
+/// Beasley-Springer-Moro rational inverse-normal CDF.
+local inv_norm(u: f64) -> f64 {
+    y = u - 0.5;
+    ay = if y < 0.0 { -y } else { y };
+    if ay <= 0.42 {
+        r = y * y;
+        num = (((-25.44106049637 * r + 41.39119773534) * r - 18.61500062529) * r + 2.50662823884) * y;
+        den = (((3.13082909833 * r - 21.06224101826) * r + 23.08336743743) * r - 8.47351093090) * r + 1.0;
+        return num / den;
+    };
+    t = if y < 0.0 { u } else { 1.0 - u };
+    r = det_ln(-det_ln(t));
+    x = (((((((0.0000003960315187 * r + 0.0000002888167364) * r + 0.0000321767881768) * r
+        + 0.0003951896511919)
+        * r
+        + 0.0038405729373609)
+        * r
+        + 0.0276438810333863)
+        * r
+        + 0.1607979714918209)
+        * r
+        + 0.9761690190917186)
+        * r
+        + 0.3374754822726147;
+    if y < 0.0 { -x } else { x }
+}
+
+/// Precomputes Heston QE and Full-Truncation Milstein discretization constants.
+local build_params() -> HestonParams {
+    dt = MATURITY / f64(STEPS);
+    exp_kdt = det_exp(-KAPPA * dt);
+    one_m_ek = 1.0 - exp_kdt;
+    xi2 = XI * XI;
+    c1 = xi2 * exp_kdt / KAPPA * one_m_ek;
+    c2_dth = xi2 / (2.0 * KAPPA) * one_m_ek * one_m_ek;
+    c2 = THETA * c2_dth;
+    kr_xi = KAPPA * RHO / XI;
+    rho_xi = RHO / XI;
+    one_m_rho2 = 1.0 - RHO * RHO;
+    HestonParams(
+        dt:,
+        sqrt_dt: sqrt(dt),
+        exp_kdt:,
+        one_m_ek:,
+        c1:,
+        c2:,
+        c2_dth:,
+        k0: -kr_xi * THETA * dt,
+        dk0_dth: -kr_xi * dt,
+        k1: GAMMA1 * dt * (kr_xi - 0.5) - rho_xi,
+        k2: GAMMA2 * dt * (kr_xi - 0.5) + rho_xi,
+        k3: GAMMA1 * dt * one_m_rho2,
+        k4: GAMMA2 * dt * one_m_rho2,
+        drift_dt: RATE * dt,
+        log_s0: det_ln(S0),
+        inv_steps: 1.0 / f64(STEPS),
+        disc: det_exp(-RATE * MATURITY),
+        two_sqrt_v0: 2.0 * sqrt(V0),
+        rho_comp: sqrt(one_m_rho2),
+        mil_xi_sq_qdt: 0.25 * xi2 * dt,
+    )
+}
+
+/// Advances one Andersen QE step and computes exact local pathwise Jacobians.
+local qe_step_jac(hp: HestonParams, x_q: f64, v_q: f64, u_v: f64, z_v: f64, z_s: f64) -> QeStepOut {
+    m = THETA + (v_q - THETA) * hp.exp_kdt;
+    s2 = v_q * hp.c1 + hp.c2;
+    inv_m = 1.0 / m;
+    inv_m2 = inv_m * inv_m;
+    psi = s2 * inv_m2;
+    dpsi_dv = hp.c1 * inv_m2 - 2.0 * psi * inv_m * hp.exp_kdt;
+    dpsi_dth = hp.c2_dth * inv_m2 - 2.0 * psi * inv_m * hp.one_m_ek;
+    is_quad = psi <= PSI_C;
+    vq = if is_quad {
+        inv_psi = 2.0 / psi;
+        rq = sqrt(inv_psi * (inv_psi - 1.0));
+        b2 = inv_psi - 1.0 + rq;
+        b = sqrt(b2);
+        a = m / (1.0 + b2);
+        bz = b + z_v;
+        vn = a * bz * bz;
+        dv_dm = vn * inv_m;
+        db2_dq = 1.0 + (2.0 * inv_psi - 1.0) / (2.0 * rq);
+        dq_dpsi = -2.0 / (psi * psi);
+        dv_db2 = -vn / (1.0 + b2) + a * bz / b;
+        dv_dpsi = dv_db2 * db2_dq * dq_dpsi;
+        QeVarOut(
+            v_next: vn,
+            dv_dv: dv_dm * hp.exp_kdt + dv_dpsi * dpsi_dv,
+            dv_dth: dv_dm * hp.one_m_ek + dv_dpsi * dpsi_dth,
+        )
+    } else {
+        p = (psi - 1.0) / (psi + 1.0);
+        one_m_p = 1.0 - p;
+        beta = one_m_p / m;
+        if u_v <= p { QeVarOut(v_next: 0.0, dv_dv: 0.0, dv_dth: 0.0) } else {
+            l_val = det_ln(one_m_p / (1.0 - u_v));
+            vn = l_val / beta;
+            dv_dm = vn * inv_m;
+            dv_dpsi = 0.5 * m * (l_val - 1.0);
+            QeVarOut(
+                v_next: vn,
+                dv_dv: dv_dm * hp.exp_kdt + dv_dpsi * dpsi_dv,
+                dv_dth: dv_dm * hp.one_m_ek + dv_dpsi * dpsi_dth,
+            )
+        }
+    };
+    var_term = hp.k3 * v_q + hp.k4 * vq.v_next;
+    vol = if var_term > 1.0e-16 { sqrt(var_term) } else { 0.0 };
+    x_next = x_q + hp.drift_dt + hp.k0 + hp.k1 * v_q + hp.k2 * vq.v_next + vol * z_s;
+    spot = det_exp(x_next);
+    dx_dv0 = if vol > 1.0e-12 { hp.k1 + hp.k3 * (z_s / (2.0 * vol)) } else { hp.k1 };
+    dx_dv1 = if vol > 1.0e-12 { hp.k2 + hp.k4 * (z_s / (2.0 * vol)) } else { hp.k2 };
+    QeStepOut(
+        x_next:,
+        v_next: vq.v_next,
+        spot:,
+        dv_dv: vq.dv_dv,
+        dv_dth: vq.dv_dth,
+        dx_dv0:,
+        dx_dv1:,
+        q_inc: if is_quad { 1 } else { 0 },
+        e_inc: if is_quad { 0 } else { 1 },
+    )
+}
+
+/// Advances one coupled Full-Truncation Milstein step with local Jacobians.
+local mil_step_jac(hp: HestonParams, x_m: f64, v_m: f64, z_v: f64, z_s: f64) -> MilStepOut {
+    dw_s = RHO * z_v + hp.rho_comp * z_s;
+    vp = if v_m > 0.0 { v_m } else { 0.0 };
+    svp = if vp > 1.0e-16 { sqrt(vp) } else { 0.0 };
+    x_next = x_m + (RATE - 0.5 * vp) * hp.dt + svp * hp.sqrt_dt * dw_s;
+    v_next = v_m
+        + KAPPA * (THETA - vp) * hp.dt
+        + XI * svp * hp.sqrt_dt * z_v
+        + hp.mil_xi_sq_qdt * (z_v * z_v - 1.0);
+    m_dv_dv = if vp > 1.0e-12 { 1.0 - KAPPA * hp.dt + XI * hp.sqrt_dt * z_v * (0.5 / svp) } else { 1.0 };
+    m_dx_dv0 = if vp > 1.0e-12 { -0.5 * hp.dt + hp.sqrt_dt * dw_s * (0.5 / svp) } else { 0.0 };
+    MilStepOut(x_next:, v_next:, m_dv_dv:, m_dx_dv0:)
+}
+
+/// Runs the 64-step forward QE + Milstein trajectory and records local Jacobians onto the tape.
+local run_forward_tape(hp: HestonParams, u_v_arr: [f64], z_s_arr: [f64], tape_in: AdjointTape) -> ForwardOut {
+    fwd = loop step {
+        initial .x_q = hp.log_s0;
+        initial .v_q = V0;
+        initial .sum_s = 0.0;
+        initial .x_m = hp.log_s0;
+        initial .v_m = V0;
+        initial .qe_quad = 0;
+        initial .qe_exp = 0;
+        initial .t_dv_dv = tape_in.dv_dv;
+        initial .t_dv_dth = tape_in.dv_dth;
+        initial .t_dx_dv0 = tape_in.dx_dv0;
+        initial .t_dx_dv1 = tape_in.dx_dv1;
+        initial .t_spot = tape_in.spot_t;
+        initial .t_mdv = tape_in.m_dv_dv;
+        initial .t_mdx = tape_in.m_dx_dv0;
+        while step < STEPS;
+        u_v = get_f64(u_v_arr, step);
+        z_s = get_f64(z_s_arr, step);
+        z_v = inv_norm(u_v);
+        q = qe_step_jac(hp, x_q, v_q, u_v, z_v, z_s);
+        ms = mil_step_jac(hp, x_m, v_m, z_v, z_s);
+        x_q' = q.x_next;
+        v_q' = q.v_next;
+        sum_s' = sum_s + q.spot;
+        x_m' = ms.x_next;
+        v_m' = ms.v_next;
+        qe_quad' = qe_quad + q.q_inc;
+        qe_exp' = qe_exp + q.e_inc;
+        t_dv_dv' = set_f64(t_dv_dv, step, q.dv_dv);
+        t_dv_dth' = set_f64(t_dv_dth, step, q.dv_dth);
+        t_dx_dv0' = set_f64(t_dx_dv0, step, q.dx_dv0);
+        t_dx_dv1' = set_f64(t_dx_dv1, step, q.dx_dv1);
+        t_spot' = set_f64(t_spot, step, q.spot);
+        t_mdv' = set_f64(t_mdv, step, ms.m_dv_dv);
+        t_mdx' = set_f64(t_mdx, step, ms.m_dx_dv0);
+    };
+    tape = AdjointTape(
+        dv_dv: fwd.t_dv_dv,
+        dv_dth: fwd.t_dv_dth,
+        dx_dv0: fwd.t_dx_dv0,
+        dx_dv1: fwd.t_dx_dv1,
+        spot_t: fwd.t_spot,
+        m_dv_dv: fwd.t_mdv,
+        m_dx_dv0: fwd.t_mdx,
+    );
+    ForwardOut(sum_s: fwd.sum_s, x_m: fwd.x_m, qe_quad: fwd.qe_quad, qe_exp: fwd.qe_exp, tape:)
+}
+
+/// Executes the reverse-mode adjoint sweep (AAD) over the recorded Jacobian tape.
+local run_adjoint_sweep(hp: HestonParams, f: ForwardOut) -> PathRunOut {
+    t = f.tape;
+    s_end = get_f64(t.spot_t, STEPS - 1);
+    avg_s = f.sum_s * hp.inv_steps;
+    euro_p = if s_end > STRIKE { hp.disc * (s_end - STRIKE) } else { 0.0 };
+    asian_p = if avg_s > STRIKE { hp.disc * (avg_s - STRIKE) } else { 0.0 };
+    s_mil = det_exp(f.x_m);
+    mil_p = if s_mil > STRIKE { hp.disc * (s_mil - STRIKE) } else { 0.0 };
+    w_a = if avg_s > STRIKE { hp.disc * hp.inv_steps } else { 0.0 };
+    bwd = loop k {
+        initial .xb_e = if s_end > STRIKE { hp.disc * s_end } else { 0.0 };
+        initial .vb_e = 0.0;
+        initial .rho_e = -MATURITY * euro_p;
+        initial .dth_e = 0.0;
+        initial .xb_a = 0.0;
+        initial .vb_a = 0.0;
+        initial .rho_a = -MATURITY * asian_p;
+        initial .dth_a = 0.0;
+        initial .xb_m = if s_mil > STRIKE { hp.disc * s_mil } else { 0.0 };
+        initial .vb_m = 0.0;
+        initial .rho_m = -MATURITY * mil_p;
+        while k < STEPS;
+        idx = STEPS - 1 - k;
+        sp = get_f64(t.spot_t, idx);
+        dv_dv = get_f64(t.dv_dv, idx);
+        dv_dth = get_f64(t.dv_dth, idx);
+        dx_dv0 = get_f64(t.dx_dv0, idx);
+        dx_dv1 = get_f64(t.dx_dv1, idx);
+        xb_a1 = xb_a + w_a * sp;
+        vb_e1 = vb_e + xb_e * dx_dv1;
+        vb_a1 = vb_a + xb_a1 * dx_dv1;
+        xb_e' = xb_e;
+        vb_e' = vb_e1 * dv_dv + xb_e * dx_dv0;
+        rho_e' = rho_e + xb_e * hp.dt;
+        dth_e' = dth_e + xb_e * hp.dk0_dth + vb_e1 * dv_dth;
+        xb_a' = xb_a1;
+        vb_a' = vb_a1 * dv_dv + xb_a1 * dx_dv0;
+        rho_a' = rho_a + xb_a1 * hp.dt;
+        dth_a' = dth_a + xb_a1 * hp.dk0_dth + vb_a1 * dv_dth;
+        xb_m' = xb_m;
+        vb_m' = vb_m * get_f64(t.m_dv_dv, idx) + xb_m * get_f64(t.m_dx_dv0, idx);
+        rho_m' = rho_m + xb_m * hp.dt;
+    };
+    g = PathGreeks(
+        euro_p:,
+        asian_p:,
+        euro_delta: bwd.xb_e / S0,
+        asian_delta: bwd.xb_a / S0,
+        euro_vega: hp.two_sqrt_v0 * bwd.vb_e,
+        asian_vega: hp.two_sqrt_v0 * bwd.vb_a,
+        euro_rho: bwd.rho_e,
+        asian_rho: bwd.rho_a,
+        euro_dth: bwd.dth_e,
+        asian_dth: bwd.dth_a,
+        mil_p:,
+        mil_delta: bwd.xb_m / S0,
+        mil_vega: hp.two_sqrt_v0 * bwd.vb_m,
+        mil_rho: bwd.rho_m,
+        s_end:,
+        qe_quad: f.qe_quad,
+        qe_exp: f.qe_exp,
+    );
+    PathRunOut(g:, tape: t)
+}
+
+/// Fills antithetic uniform and normal Brownian driver buffers for one path pair.
+local fill_drivers(db: DriverBufs) -> DriverBufs {
+    r = loop s {
+        initial .u1 = db.u_v1;
+        initial .u2 = db.u_v2;
+        initial .z1 = db.z_s1;
+        initial .z2 = db.z_s2;
+        initial .rng = db.rng;
+        while s < STEPS;
+        r1 = xorshift64_next(rng);
+        uv1 = (f64(r1.hi) + 0.5) * INV_2P32;
+        uv2 = (f64(U32_MASK - r1.hi) + 0.5) * INV_2P32;
+        r2 = xorshift64_next(r1);
+        us = (f64(r2.hi) + 0.5) * INV_2P32;
+        zs = inv_norm(us);
+        u1' = set_f64(u1, s, uv1);
+        u2' = set_f64(u2, s, uv2);
+        z1' = set_f64(z1, s, zs);
+        z2' = set_f64(z2, s, -zs);
+        rng' = r2;
+    };
+    DriverBufs(u_v1: r.u1, u_v2: r.u2, z_s1: r.z1, z_s2: r.z2, rng: r.rng)
+}
+
+/// Allocates a zero-initialized `[f64]` array of length `STEPS`.
+local zeros_steps() -> [f64] = for _ in 0..<STEPS { 0.0 };
+
+/// Allocates reusable Jacobian tape arrays once before the Monte Carlo loop.
+local init_tape() -> AdjointTape = AdjointTape(
+    dv_dv: zeros_steps(),
+    dv_dth: zeros_steps(),
+    dx_dv0: zeros_steps(),
+    dx_dv1: zeros_steps(),
+    spot_t: zeros_steps(),
+    m_dv_dv: zeros_steps(),
+    m_dx_dv0: zeros_steps(),
+);
+
+/// Allocates reusable Brownian driver buffers with warmed-up PRNG state.
+local init_drivers() -> DriverBufs {
+    warm = loop w {
+        initial .r = U64Split(hi: 2654435769, lo: 2135587861);
+        while w < 8;
+        r' = xorshift64_next(r);
+    };
+    DriverBufs(
+        u_v1: zeros_steps(),
+        u_v2: zeros_steps(),
+        z_s1: zeros_steps(),
+        z_s2: zeros_steps(),
+        rng: warm.r,
+    )
+}
+
+/// Maps a terminal spot price into histogram bin 0..15.
+local spot_bin(s: f64) -> int {
+    b = int(s * 0.08) else #notFinite -> @sentinel 0;
+    if b < 0 { 0 } else if b >= HIST_BINS { HIST_BINS - 1 } else { b }
+}
+
+/// Increments a histogram bin in-place with an explicit bounds guard.
+local inc_hist(hist: [int], bin: int) -> [int] {
+    if bin >= 0 && bin < hist.len {
+        cur = hist[bin];
+        hist.set(bin, cur + 1)
+    } else { hist }
+}
+
+/// Rounds a signed f64 value scaled by 1e6 to the nearest integer.
+local round_signed_e6(x: f64) -> int {
+    if x >= 0.0 { int(x * 1000000.0 + 0.5) else #notFinite -> @sentinel 0 } else {
+        -(int(-x * 1000000.0 + 0.5) else #notFinite -> @sentinel 0)
+    }
+}
+
+/// Quantizes a signed f64 Greek scaled by 1e3 into an unsigned 32-bit biased word for FNV-1a.
+local quant_hash_e3(x: f64) -> int {
+    q = if x >= 0.0 { int(x * 1000.0 + 0.5) else #notFinite -> @sentinel 0 } else {
+        -(int(-x * 1000.0 + 0.5) else #notFinite -> @sentinel 0)
+    };
+    bitAnd(q + HASH_BIAS, U32_MASK)
+}
+
+/// Hashes the 16-bin terminal spot-price histogram with 64-bit FNV-1a.
+local hash_hist(hist: [int]) -> U64Split {
+    res = loop i {
+        initial .h = U64Split(hi: FNV64_OFF_HI, lo: FNV64_OFF_LO);
+        while i < HIST_BINS;
+        v = if i >= 0 && i < hist.len { bitAnd(hist[i], U32_MASK) } else { 0 };
+        h' = fnv_u32(h, v);
+    };
+    res.h
+}
+
+/// Runs the Heston QE + Milstein antithetic Monte Carlo AAD Greeks simulation.
+local run_mc_ad(n_pairs: int) -> McSummary {
+    hp = build_params();
+    fin = loop p {
+        initial .db = init_drivers();
+        initial .tape = init_tape();
+        initial .hist = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        initial .sum_ep = 0.0;
+        initial .sum_ap = 0.0;
+        initial .sum_ed = 0.0;
+        initial .sum_ad = 0.0;
+        initial .sum_ev = 0.0;
+        initial .sum_av = 0.0;
+        initial .sum_er = 0.0;
+        initial .sum_ar = 0.0;
+        initial .sum_eth = 0.0;
+        initial .sum_ath = 0.0;
+        initial .sum_mp = 0.0;
+        initial .sum_md = 0.0;
+        initial .sum_mv = 0.0;
+        initial .sum_mr = 0.0;
+        initial .qe_quad = 0;
+        initial .qe_exp = 0;
+        initial .greek_h = U64Split(hi: FNV64_OFF_HI, lo: FNV64_OFF_LO);
+        while p < n_pairs;
+        db1 = fill_drivers(db);
+        r1 = run_adjoint_sweep(hp, run_forward_tape(hp, db1.u_v1, db1.z_s1, tape));
+        r2 = run_adjoint_sweep(hp, run_forward_tape(hp, db1.u_v2, db1.z_s2, r1.tape));
+        g1 = r1.g;
+        g2 = r2.g;
+        ed = 0.5 * (g1.euro_delta + g2.euro_delta);
+        ev = 0.5 * (g1.euro_vega + g2.euro_vega);
+        er = 0.5 * (g1.euro_rho + g2.euro_rho);
+        mv = 0.5 * (g1.mil_vega + g2.mil_vega);
+        gh1 = fnv_u32(fnv_u32(greek_h, quant_hash_e3(ed)), quant_hash_e3(ev));
+        db' = db1;
+        tape' = r2.tape;
+        hist' = inc_hist(inc_hist(hist, spot_bin(g1.s_end)), spot_bin(g2.s_end));
+        sum_ep' = sum_ep + 0.5 * (g1.euro_p + g2.euro_p);
+        sum_ap' = sum_ap + 0.5 * (g1.asian_p + g2.asian_p);
+        sum_ed' = sum_ed + ed;
+        sum_ad' = sum_ad + 0.5 * (g1.asian_delta + g2.asian_delta);
+        sum_ev' = sum_ev + ev;
+        sum_av' = sum_av + 0.5 * (g1.asian_vega + g2.asian_vega);
+        sum_er' = sum_er + er;
+        sum_ar' = sum_ar + 0.5 * (g1.asian_rho + g2.asian_rho);
+        sum_eth' = sum_eth + 0.5 * (g1.euro_dth + g2.euro_dth);
+        sum_ath' = sum_ath + 0.5 * (g1.asian_dth + g2.asian_dth);
+        sum_mp' = sum_mp + 0.5 * (g1.mil_p + g2.mil_p);
+        sum_md' = sum_md + 0.5 * (g1.mil_delta + g2.mil_delta);
+        sum_mv' = sum_mv + mv;
+        sum_mr' = sum_mr + 0.5 * (g1.mil_rho + g2.mil_rho);
+        qe_quad' = qe_quad + g1.qe_quad + g2.qe_quad;
+        qe_exp' = qe_exp + g1.qe_exp + g2.qe_exp;
+        greek_h' = fnv_u32(fnv_u32(gh1, quant_hash_e3(er)), quant_hash_e3(mv));
+    };
+    dn = f64(n_pairs);
+    McSummary(
+        ep_e6: round_signed_e6(fin.sum_ep / dn),
+        ap_e6: round_signed_e6(fin.sum_ap / dn),
+        ed_e6: round_signed_e6(fin.sum_ed / dn),
+        ad_e6: round_signed_e6(fin.sum_ad / dn),
+        ev_e6: round_signed_e6(fin.sum_ev / dn),
+        av_e6: round_signed_e6(fin.sum_av / dn),
+        er_e6: round_signed_e6(fin.sum_er / dn),
+        ar_e6: round_signed_e6(fin.sum_ar / dn),
+        eth_e6: round_signed_e6(fin.sum_eth / dn),
+        ath_e6: round_signed_e6(fin.sum_ath / dn),
+        mp_e6: round_signed_e6(fin.sum_mp / dn),
+        md_e6: round_signed_e6(fin.sum_md / dn),
+        mv_e6: round_signed_e6(fin.sum_mv / dn),
+        mr_e6: round_signed_e6(fin.sum_mr / dn),
+        qe_quad: fin.qe_quad,
+        qe_exp: fin.qe_exp,
+        hist_h: hash_hist(fin.hist),
+        greek_h: fin.greek_h,
+    )
+}
+
+/// Formats a 4-bit nibble as a lowercase hexadecimal character.
+local hex_digit(n: int) -> Utf8String = if n >= 0 && n < HEX_CH.len { HEX_CH[n] } else { "0" };
+
+/// Formats an unsigned 32-bit integer as 8 lowercase hexadecimal characters.
+local u32_hex(v: int) -> Utf8String {
+    parts = for k in 0..<8 { hex_digit(bitAnd(shr(v, (7 - k) * 4), 15)) };
+    parts.concat("")
+}
+
+/// Formats a signed integer scaled by 1e6 as `[-]whole.dddddd`.
+local format_signed_fixed6(val_e6: int) -> Utf8String {
+    neg = val_e6 < 0;
+    av = if neg { -val_e6 } else { val_e6 };
+    whole = av div 1000000;
+    frac = av mod 1000000;
+    d0 = hex_digit(frac div 100000);
+    d1 = hex_digit(frac div 10000 mod 10);
+    d2 = hex_digit(frac div 1000 mod 10);
+    d3 = hex_digit(frac div 100 mod 10);
+    d4 = hex_digit(frac div 10 mod 10);
+    d5 = hex_digit(frac mod 10);
+    sgn = if neg { "-" } else { "" };
+    "${sgn}${whole}.${d0}${d1}${d2}${d3}${d4}${d5}"
+}
+
+/// Parses a positive base-10 integer CLI argument with fallback default.
+local parse_pos_int(s: Utf8String, def_val: int) -> int {
+    bs = s.bytes();
+    r = loop i {
+        initial .acc = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bs[i];
+        d = b >= 48 && b <= 57;
+        acc' = if d { acc * 10 + (b - 48) } else { acc };
+        ok' = d;
+    };
+    if r.ok && r.acc > 0 { r.acc } else { def_val }
+}
+
+/// CLI entry point for the Heston QE + Milstein Monte Carlo adjoint Greeks benchmark.
+main(m: MainArgs) -> int {
+    scale = if m.args.len > 1 { parse_pos_int(m.args[1], 1) } else { 1 };
+    n_pairs = scale * BASE_PAIRS;
+    n_paths = n_pairs * 2;
+    st = run_mc_ad(n_pairs);
+    hh = u32_hex(st.hist_h.hi) ++ u32_hex(st.hist_h.lo);
+    gh = u32_hex(st.greek_h.hi) ++ u32_hex(st.greek_h.lo);
+    ep = format_signed_fixed6(st.ep_e6);
+    ap = format_signed_fixed6(st.ap_e6);
+    ed = format_signed_fixed6(st.ed_e6);
+    ad = format_signed_fixed6(st.ad_e6);
+    ev = format_signed_fixed6(st.ev_e6);
+    av = format_signed_fixed6(st.av_e6);
+    er = format_signed_fixed6(st.er_e6);
+    ar = format_signed_fixed6(st.ar_e6);
+    eth = format_signed_fixed6(st.eth_e6);
+    ath = format_signed_fixed6(st.ath_e6);
+    mp = format_signed_fixed6(st.mp_e6);
+    md = format_signed_fixed6(st.md_e6);
+    mv = format_signed_fixed6(st.mv_e6);
+    mr = format_signed_fixed6(st.mr_e6);
+    hdr = "bench=fin_heston_mc_greeks_ad "
+        ++ "scale=${scale} pairs=${n_pairs} paths=${n_paths} steps=${STEPS}\n";
+    m.stdout <- hdr
+        ++ "qe_euro price=${ep} delta=${ed} vega=${ev} rho=${er} dtheta=${eth}\n"
+        ++ "qe_asian price=${ap} delta=${ad} vega=${av} rho=${ar} dtheta=${ath}\n"
+        ++ "milstein_euro price=${mp} delta=${md} vega=${mv} rho=${mr}\n"
+        ++ "stats qe_quad=${st.qe_quad} qe_exp=${st.qe_exp}\n"
+        ++ "checksum hist_fnv64=${hh} greek_fnv64=${gh}\n";
+    0
+}

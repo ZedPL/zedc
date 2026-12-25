@@ -1,0 +1,793 @@
+//! VROOOM-Style Screen-Space Ambient Occlusion + Edge-Preserving Bilateral Blur
+//! + 3-Cascade Shadow Map Sampling + 1-Bounce SSGI (`PortCaps = []`).
+//!
+//! Deterministic 5-stage deferred post-processing pipeline over an analytical 3D architectural scene: (1)
+//! perspective G-buffer ray-cast, (2) 3-cascade 64x64 orthographic directional shadow maps, (3) 16-sample
+//! cosine-weighted hemisphere SSAO + 1-bounce SSGI with 4x4 tangent noise rotation, (4) separable 9-tap
+//! horizontal + vertical depth/normal edge-preserving cross-bilateral filter, (5) 3-cascade selection + 3x3
+//! PCF shadow sampling + ACES filmic tone-mapping composite.
+
+/// 3-component f64 vector or RGB color.
+struct Vec3 { x: f64 = 0.0, y: f64 = 0.0, z: f64 = 0.0 }
+
+/// Analytical ray-scene intersection result.
+struct Hit { hit: bool = false, t: f64 = 0.0, nrm: Vec3 = Vec3(), alb: Vec3 = Vec3() }
+
+/// Perspective camera basis and intrinsics.
+struct Camera {
+    pos: Vec3 = Vec3(),
+    right: Vec3 = Vec3(),
+    up: Vec3 = Vec3(),
+    fwd: Vec3 = Vec3(),
+    fx: f64 = 196.0,
+    fy: f64 = 196.0,
+    cx: f64 = 128.0,
+    cy: f64 = 96.0,
+}
+
+/// 3-cascade directional light orthographic rig (c_dat packs 3x[cx,cy,cz,ext,split,bias]).
+struct CascadeRig { sun_dir: Vec3 = Vec3(), l_right: Vec3 = Vec3(), l_up: Vec3 = Vec3(), c_dat: [f64] = [] }
+
+/// Linearly threaded G-buffer, CSM, SSAO/GI ping-pong buffers, and stats/checksums.
+struct Pipeline {
+    g_pos: [f64] = [],
+    g_wpos: [f64] = [],
+    g_nrm: [f64] = [],
+    g_wnrm: [f64] = [],
+    g_alb: [f64] = [],
+    g_depth: [f64] = [],
+    csm: [f64] = [],
+    ao_a: [f64] = [],
+    ao_b: [f64] = [],
+    gi_a: [f64] = [],
+    gi_b: [f64] = [],
+    stats: [int] = [],
+}
+
+local gf(a: [f64], i: int) -> f64 = a[i] else #outOfBounds -> @sentinel 0.0;
+
+local gi(a: [int], i: int) -> int = a[i] else #outOfBounds -> @sentinel 0;
+
+local v3(x: f64, y: f64, z: f64) -> Vec3 = Vec3(x:, y:, z:);
+
+local vadd(a: Vec3, b: Vec3) -> Vec3 = v3(a.x + b.x, a.y + b.y, a.z + b.z);
+
+local vsub(a: Vec3, b: Vec3) -> Vec3 = v3(a.x - b.x, a.y - b.y, a.z - b.z);
+
+local vmul(a: Vec3, s: f64) -> Vec3 = v3(a.x * s, a.y * s, a.z * s);
+
+local vdot(a: Vec3, b: Vec3) -> f64 = a.x * b.x + a.y * b.y + a.z * b.z;
+
+local vcross(a: Vec3, b: Vec3) -> Vec3 = v3(
+    a.y * b.z - a.z * b.y,
+    a.z * b.x - a.x * b.z,
+    a.x * b.y - a.y * b.x,
+);
+
+local clamp_f(v: f64, lo: f64, hi: f64) -> f64 = if v < lo { lo } else if v > hi { hi } else { v };
+
+local clamp_i(v: int, lo: int, hi: int) -> int = if v < lo { lo } else if v > hi { hi } else { v };
+
+local abs_f(v: f64) -> f64 = if v < 0.0 { 0.0 - v } else { v };
+
+local vnorm(v: Vec3) -> Vec3 {
+    l2 = vdot(v, v);
+    if l2 <= 1.0e-18 { v3(0.0, 1.0, 0.0) } else {
+        inv = 1.0 / sqrt(l2);
+        v3(v.x * inv, v.y * inv, v.z * inv)
+    }
+}
+
+/// Deterministic degree-11 polynomial sine (zero libm transcendental drift).
+local poly_sin(x_in: f64) -> f64 {
+    pi = 3.14159265358979323846;
+    hp = 1.57079632679489661923;
+    x2 = loop {
+        initial .x = x_in;
+        while x > pi || x < 0.0 - pi;
+        x' = if x > pi { x - 6.28318530717958647692 } else { x + 6.28318530717958647692 };
+    }.x;
+    xf = if x2 > hp { pi - x2 } else if x2 < 0.0 - hp { 0.0 - pi - x2 } else { x2 };
+    sq = xf * xf;
+    p1 = 0.0000027557319223985893 + sq * (0.0 - 0.00000002505210838544172);
+    p3 = 0.008333333333333333 + sq * (0.0 - 0.0001984126984126984 + sq * p1);
+    xf * (1.0 + sq * (0.0 - 0.16666666666666666 + sq * p3))
+}
+
+local pcos(x: f64) -> f64 = poly_sin(x + 1.57079632679489661923);
+
+/// Deterministic rational exp(-u) for u >= 0 (100% IEEE-754 bit-exact).
+local exp_neg(u: f64) -> f64 = 1.0
+    / (1.0 + u * (1.0 + u * (0.5 + u * (0.16666666666666666 + u * 0.041666666666666664))));
+
+local q8(v: f64) -> int = clamp_i(floor(clamp_f(v, 0.0, 1.0) * 255.0 + 0.5), 0, 255);
+
+local fnv_u24(hi0: int, lo0: int, v: int) -> (int, int) = loop k {
+    initial .st = (hi0, lo0);
+    while k < 3;
+    (hi, lo) = st;
+    x = bitXor(lo, bitAnd(shr(v, (2 - k) * 8), 255));
+    nh = bitAnd(hi * 435 + shr(x * 435, 32) + bitAnd(x, 16777215) * 256, 4294967295);
+    st' = (nh, bitAnd(x * 435, 4294967295));
+}.st;
+
+local u32_hex(v: int) -> Utf8String = loop i {
+    initial .s = "";
+    while i < 8;
+    n = bitAnd(shr(v, (7 - i) * 4), 15);
+    s' = s ++ "0123456789abcdef".slice(n, n + 1);
+}.s;
+
+local lcg_next(s: int) -> int = bitAnd(s * 1103515245 + 12345, 2147483647);
+
+local init_tables() -> ([f64], [f64], [f64]) {
+    kr = loop k {
+        initial .s = 13374209;
+        initial .a = for _ in 0..<48 { 0.0 };
+        while k < 16;
+        s1 = lcg_next(s);
+        u1 = f64(s1) / 2147483647.0;
+        s2 = lcg_next(s1);
+        u2 = f64(s2) / 2147483647.0;
+        s3 = lcg_next(s2);
+        u3 = f64(s3) / 2147483647.0;
+        dir = vnorm(v3(u1 * 2.0 - 1.0, u2 * 2.0 - 1.0, u3 * 0.9 + 0.1));
+        t = f64(k + 1) / 16.0;
+        sc = 0.12 + 0.88 * t * t;
+        a' = a.set(k * 3, dir.x * sc).set(k * 3 + 1, dir.y * sc).set(k * 3 + 2, dir.z * sc);
+        s' = s3;
+    };
+    nr = loop i {
+        initial .s = kr.s;
+        initial .a = for _ in 0..<32 { 0.0 };
+        while i < 16;
+        s1 = lcg_next(s);
+        ang = f64(s1) / 2147483647.0 * 6.28318530717958647692;
+        a' = a.set(i * 2, pcos(ang)).set(i * 2 + 1, poly_sin(ang));
+        s' = s1;
+    };
+    inv2s = 1.0 / (2.0 * 2.2 * 2.2);
+    sw = for d in 0..<5 { exp_neg(f64(d * d) * inv2s) };
+    (kr.a, nr.a, sw)
+}
+
+local build_scene(ang: f64) -> ([f64], [f64]) {
+    sp0 = [0.18 * pcos(ang), 0.22 + 0.12 * poly_sin(ang * 2.0), 0.18 * poly_sin(ang), 0.78, 0.92, 0.72, 0.28];
+    sp1 = [
+        1.85 * pcos(ang + 0.5),
+        0.08 + 0.22 * poly_sin(ang + 0.5),
+        1.85 * poly_sin(ang + 0.5),
+        0.52,
+        0.24,
+        0.52,
+        0.90,
+    ];
+    sp2 = [
+        1.95 * pcos(ang + 2.6),
+        0.02 + 0.18 * pcos(ang + 2.6),
+        1.95 * poly_sin(ang + 2.6),
+        0.48,
+        0.88,
+        0.28,
+        0.26,
+    ];
+    sp3 = [
+        1.75 * pcos(ang + 4.7),
+        0.14 - 0.16 * poly_sin(ang + 4.7),
+        1.75 * poly_sin(ang + 4.7),
+        0.44,
+        0.22,
+        0.78,
+        0.46,
+    ];
+    bx0 = [0.0 - 1.15, 0.0 - 1.00, 0.0 - 1.15, 1.15, 0.0 - 0.58, 1.15, 0.58, 0.60, 0.66];
+    bx1 = [0.0 - 2.75, 0.0 - 1.00, 0.0 - 2.85, 0.0 - 1.95, 1.85, 0.0 - 2.05, 0.84, 0.80, 0.72];
+    bx2 = [1.45, 0.0 - 1.00, 0.0 - 2.55, 2.55, 0.45, 0.0 - 1.45, 0.82, 0.62, 0.32];
+    (sp0 ++ sp1 ++ sp2 ++ sp3, bx0 ++ bx1 ++ bx2)
+}
+
+local trace_planes(ro: Vec3, rd: Vec3, t_max: f64) -> Hit {
+    h0 = Hit(hit: false, t: t_max, nrm: v3(0.0, 1.0, 0.0), alb: v3(0.0, 0.0, 0.0));
+    h1 = if abs_f(rd.y) > 1.0e-9 {
+        t = (0.0 - 1.0 - ro.y) / rd.y;
+        if t > 1.0e-4 && t < h0.t {
+            wx = ro.x + rd.x * t;
+            wz = ro.z + rd.z * t;
+            if wx >= 0.0 - 6.5 && wx <= 6.5 && wz >= 0.0 - 6.5 && wz <= 6.5 {
+                chk = bitAnd(floor(wx * 1.25) + floor(wz * 1.25), 1);
+                nrm = if rd.y < 0.0 { v3(0.0, 1.0, 0.0) } else { v3(0.0, 0.0 - 1.0, 0.0) };
+                alb = if chk == 0 { v3(0.76, 0.72, 0.65) } else { v3(0.42, 0.45, 0.50) };
+                Hit(hit: true, t:, nrm:, alb:)
+            } else { h0 }
+        } else { h0 }
+    } else { h0 };
+    h2 = if abs_f(rd.z) > 1.0e-9 {
+        t = (0.0 - 4.2 - ro.z) / rd.z;
+        if t > 1.0e-4 && t < h1.t {
+            wx = ro.x + rd.x * t;
+            wy = ro.y + rd.y * t;
+            if wx >= 0.0 - 4.5 && wx <= 4.5 && wy >= 0.0 - 1.0 && wy <= 3.6 {
+                nrm = if rd.z < 0.0 { v3(0.0, 0.0, 1.0) } else { v3(0.0, 0.0, 0.0 - 1.0) };
+                Hit(hit: true, t:, nrm:, alb: v3(0.80, 0.44, 0.34))
+            } else { h1 }
+        } else { h1 }
+    } else { h1 };
+    if abs_f(rd.x) > 1.0e-9 {
+        t = (0.0 - 3.8 - ro.x) / rd.x;
+        if t > 1.0e-4 && t < h2.t {
+            wy = ro.y + rd.y * t;
+            wz = ro.z + rd.z * t;
+            if wz >= 0.0 - 4.2 && wz <= 4.0 && wy >= 0.0 - 1.0 && wy <= 3.6 {
+                nrm = if rd.x < 0.0 { v3(1.0, 0.0, 0.0) } else { v3(0.0 - 1.0, 0.0, 0.0) };
+                Hit(hit: true, t:, nrm:, alb: v3(0.42, 0.68, 0.54))
+            } else { h2 }
+        } else { h2 }
+    } else { h2 }
+}
+
+local trace_box(ro: Vec3, rd: Vec3, bx: [f64], o: int, cur: Hit) -> Hit {
+    x_ok = if abs_f(rd.x) < 1.0e-9 { ro.x >= gf(bx, o) && ro.x <= gf(bx, o + 3) } else { true };
+    if !x_ok { cur } else {
+        (tmn0, tmx0, ax0, sg0) = if abs_f(rd.x) < 1.0e-9 { (1.0e-4, cur.t, 0 - 1, 1.0) } else {
+            inv = 1.0 / rd.x;
+            ta = (gf(bx, o) - ro.x) * inv;
+            tb = (gf(bx, o + 3) - ro.x) * inv;
+            (t0, t1, sg) = if ta > tb { (tb, ta, 1.0) } else { (ta, tb, 0.0 - 1.0) };
+            (nmn, nax, nsg) = if t0 > 1.0e-4 { (t0, 0, sg) } else { (1.0e-4, 0 - 1, 1.0) };
+            (nmn, if t1 < cur.t { t1 } else { cur.t }, nax, nsg)
+        };
+        if tmn0 > tmx0 { cur } else {
+            y_ok = if abs_f(rd.y) < 1.0e-9 { ro.y >= gf(bx, o + 1) && ro.y <= gf(bx, o + 4) } else { true };
+            if !y_ok { cur } else {
+                (tmn1, tmx1, ax1, sg1) = if abs_f(rd.y) < 1.0e-9 { (tmn0, tmx0, ax0, sg0) } else {
+                    inv = 1.0 / rd.y;
+                    ta = (gf(bx, o + 1) - ro.y) * inv;
+                    tb = (gf(bx, o + 4) - ro.y) * inv;
+                    (t0, t1, sg) = if ta > tb { (tb, ta, 1.0) } else { (ta, tb, 0.0 - 1.0) };
+                    (nmn, nax, nsg) = if t0 > tmn0 { (t0, 1, sg) } else { (tmn0, ax0, sg0) };
+                    (nmn, if t1 < tmx0 { t1 } else { tmx0 }, nax, nsg)
+                };
+                if tmn1 > tmx1 { cur } else {
+                    z_ok = if abs_f(rd.z) < 1.0e-9 { ro.z >= gf(bx, o + 2) && ro.z <= gf(bx, o + 5) } else {
+                        true
+                    };
+                    if !z_ok { cur } else {
+                        (tmn2, tmx2, ax2, sg2) = if abs_f(rd.z) < 1.0e-9 { (tmn1, tmx1, ax1, sg1) } else {
+                            inv = 1.0 / rd.z;
+                            ta = (gf(bx, o + 2) - ro.z) * inv;
+                            tb = (gf(bx, o + 5) - ro.z) * inv;
+                            (t0, t1, sg) = if ta > tb { (tb, ta, 1.0) } else { (ta, tb, 0.0 - 1.0) };
+                            (nmn, nax, nsg) = if t0 > tmn1 { (t0, 2, sg) } else { (tmn1, ax1, sg1) };
+                            (nmn, if t1 < tmx1 { t1 } else { tmx1 }, nax, nsg)
+                        };
+                        if tmn2 <= tmx2 && ax2 >= 0 && tmn2 < cur.t {
+                            nrm = if ax2 == 0 { v3(sg2, 0.0, 0.0) } else if ax2 == 1 {
+                                v3(0.0, sg2, 0.0)
+                            } else { v3(0.0, 0.0, sg2) };
+                            Hit(
+                                hit: true,
+                                t: tmn2,
+                                nrm:,
+                                alb: v3(gf(bx, o + 6), gf(bx, o + 7), gf(bx, o + 8)),
+                            )
+                        } else { cur }
+                    }
+                }
+            }
+        }
+    }
+}
+
+local trace_scene(ro: Vec3, rd: Vec3, t_max: f64, sp: [f64], bx: [f64]) -> Hit {
+    hp = trace_planes(ro, rd, t_max);
+    hs = loop i {
+        initial .h = hp;
+        while i < 4;
+        o = i * 7;
+        oc = v3(ro.x - gf(sp, o), ro.y - gf(sp, o + 1), ro.z - gf(sp, o + 2));
+        rad = gf(sp, o + 3);
+        b = vdot(oc, rd);
+        disc = b * b - (vdot(oc, oc) - rad * rad);
+        if disc > 0.0 {
+            sd = sqrt(disc);
+            t0 = 0.0 - b - sd;
+            t = if t0 <= 1.0e-4 { 0.0 - b + sd } else { t0 };
+            if t > 1.0e-4 && t < h.t {
+                pt = vadd(ro, vmul(rd, t));
+                nrm = vnorm(v3(pt.x - gf(sp, o), pt.y - gf(sp, o + 1), pt.z - gf(sp, o + 2)));
+                alb = v3(gf(sp, o + 4), gf(sp, o + 5), gf(sp, o + 6));
+                h' = Hit(hit: true, t:, nrm:, alb:);
+            };
+        };
+    }.h;
+    loop i {
+        initial .h = hs;
+        while i < 3;
+        h' = trace_box(ro, rd, bx, i * 9, h);
+    }.h
+}
+
+local pass_gbuffer(pl: Pipeline, cam: Camera, sp: [f64], bx: [f64]) -> Pipeline {
+    r = loop p {
+        initial .gp = pl.g_pos;
+        initial .gw = pl.g_wpos;
+        initial .gn = pl.g_nrm;
+        initial .gwn = pl.g_wnrm;
+        initial .ga = pl.g_alb;
+        initial .gd = pl.g_depth;
+        initial .hits = gi(pl.stats, 0);
+        while p < 49152;
+        (x, y, p3) = (p mod 256, p / 256, p * 3);
+        sx = (f64(x) + 0.5 - cam.cx) / cam.fx;
+        sy = (cam.cy - (f64(y) + 0.5)) / cam.fy;
+        vd = vnorm(v3(sx, sy, 1.0));
+        wd = vnorm(vadd(vadd(vmul(cam.right, vd.x), vmul(cam.up, vd.y)), vmul(cam.fwd, vd.z)));
+        h = trace_scene(cam.pos, wd, 24.0, sp, bx);
+        if h.hit {
+            wp = vadd(cam.pos, vmul(wd, h.t));
+            dp = vsub(wp, cam.pos);
+            vz = vdot(dp, cam.fwd);
+            gp' = gp.set(p3, vdot(dp, cam.right)).set(p3 + 1, vdot(dp, cam.up)).set(p3 + 2, vz);
+            gw' = gw.set(p3, wp.x).set(p3 + 1, wp.y).set(p3 + 2, wp.z);
+            gn' = gn
+                .set(p3, vdot(h.nrm, cam.right))
+                .set(p3 + 1, vdot(h.nrm, cam.up))
+                .set(p3 + 2, vdot(h.nrm, cam.fwd));
+            gwn' = gwn.set(p3, h.nrm.x).set(p3 + 1, h.nrm.y).set(p3 + 2, h.nrm.z);
+            ga' = ga.set(p3, h.alb.x).set(p3 + 1, h.alb.y).set(p3 + 2, h.alb.z);
+            gd' = gd.set(p, vz);
+            hits' = hits + 1;
+        } else {
+            gd' = gd.set(p, 0.0);
+            gp' = gp.set(p3, 0.0).set(p3 + 1, 0.0).set(p3 + 2, 0.0);
+            gn' = gn.set(p3, 0.0).set(p3 + 1, 0.0).set(p3 + 2, 1.0);
+            ga' = ga.set(p3, 0.0).set(p3 + 1, 0.0).set(p3 + 2, 0.0);
+        };
+    };
+    Pipeline(
+        g_pos: r.gp,
+        g_wpos: r.gw,
+        g_nrm: r.gn,
+        g_wnrm: r.gwn,
+        g_alb: r.ga,
+        g_depth: r.gd,
+        csm: pl.csm,
+        ao_a: pl.ao_a,
+        ao_b: pl.ao_b,
+        gi_a: pl.gi_a,
+        gi_b: pl.gi_b,
+        stats: pl.stats.set(0, r.hits),
+    )
+}
+
+local pass_csm(pl: Pipeline, rig: CascadeRig, sp: [f64], bx: [f64]) -> Pipeline {
+    rdir = vmul(rig.sun_dir, 0.0 - 1.0);
+    r = loop idx {
+        initial .csm = pl.csm;
+        initial .writes = gi(pl.stats, 1);
+        while idx < 12288;
+        c = idx / 4096;
+        rem = idx mod 4096;
+        (v, u, co) = (rem / 64, rem mod 64, c * 6);
+        ctr = v3(gf(rig.c_dat, co), gf(rig.c_dat, co + 1), gf(rig.c_dat, co + 2));
+        ext = gf(rig.c_dat, co + 3);
+        nu = (2.0 * ((f64(u) + 0.5) / 64.0) - 1.0) * ext;
+        nv = (1.0 - 2.0 * ((f64(v) + 0.5) / 64.0)) * ext;
+        ro = vadd(ctr, vadd(vadd(vmul(rig.l_right, nu), vmul(rig.l_up, nv)), vmul(rig.sun_dir, 12.0)));
+        h = trace_scene(ro, rdir, 26.0, sp, bx);
+        if h.hit {
+            csm' = csm.set(idx, h.t);
+            writes' = writes + 1;
+        } else {
+            csm' = csm.set(idx, 26.0);
+        };
+    };
+    Pipeline(
+        g_pos: pl.g_pos,
+        g_wpos: pl.g_wpos,
+        g_nrm: pl.g_nrm,
+        g_wnrm: pl.g_wnrm,
+        g_alb: pl.g_alb,
+        g_depth: pl.g_depth,
+        csm: r.csm,
+        ao_a: pl.ao_a,
+        ao_b: pl.ao_b,
+        gi_a: pl.gi_a,
+        gi_b: pl.gi_b,
+        stats: pl.stats.set(1, r.writes),
+    )
+}
+
+local ssao_pixel(
+    g_depth: [f64],
+    g_alb: [f64],
+    cam: Camera,
+    kern: [f64],
+    pos: Vec3,
+    nrm: Vec3,
+    tang: Vec3,
+    bitang: Vec3,
+) -> (f64, f64, f64, f64, int, int) {
+    r = loop k {
+        initial .occ = 0.0;
+        initial .gir = 0.0;
+        initial .gig = 0.0;
+        initial .gib = 0.0;
+        initial .smp = 0;
+        initial .ocn = 0;
+        while k < 16;
+        (kx, ky, kz) = (gf(kern, k * 3), gf(kern, k * 3 + 1), gf(kern, k * 3 + 2));
+        sdir = vadd(vadd(vmul(tang, kx), vmul(bitang, ky)), vmul(nrm, kz));
+        sp = vadd(pos, vmul(sdir, 0.55));
+        smp' = smp + 1;
+        if sp.z > 0.08 {
+            su = clamp_i(floor(cam.cx + sp.x / sp.z * cam.fx), 0, 255);
+            sv = clamp_i(floor(cam.cy - sp.y / sp.z * cam.fy), 0, 191);
+            q = sv * 256 + su;
+            qz = gf(g_depth, q);
+            if qz > 0.0 {
+                diff_z = abs_f(pos.z - qz);
+                rc = clamp_f(0.55 / (diff_z + 1.0e-4), 0.0, 1.0);
+                rcs = rc * rc * (3.0 - 2.0 * rc);
+                if qz <= sp.z - 0.025 {
+                    occ' = occ + rcs;
+                    ocn' = ocn + 1;
+                };
+                if diff_z < 0.85 {
+                    gw = clamp_f(1.0 - diff_z / 0.85, 0.0, 1.0) * clamp_f(kz, 0.0, 1.0);
+                    q3 = q * 3;
+                    gir' = gir + gf(g_alb, q3) * gw;
+                    gig' = gig + gf(g_alb, q3 + 1) * gw;
+                    gib' = gib + gf(g_alb, q3 + 2) * gw;
+                };
+            };
+        };
+    };
+    (clamp_f(1.0 - r.occ * 0.0625, 0.0, 1.0), r.gir * 0.0625, r.gig * 0.0625, r.gib * 0.0625, r.smp, r.ocn)
+}
+
+local pass_ssao_gi(pl: Pipeline, cam: Camera, kern: [f64], noise: [f64]) -> Pipeline {
+    gp = pl.g_pos;
+    gn = pl.g_nrm;
+    gd = pl.g_depth;
+    ga = pl.g_alb;
+    r = loop p {
+        initial .ao = pl.ao_a;
+        initial .gi = pl.gi_a;
+        initial .smp = gi(pl.stats, 2);
+        initial .ocn = gi(pl.stats, 3);
+        while p < 49152;
+        p3 = p * 3;
+        if gf(gd, p) <= 0.0 {
+            ao' = ao.set(p, 1.0);
+            gi' = gi.set(p3, 0.0).set(p3 + 1, 0.0).set(p3 + 2, 0.0);
+        } else {
+            (x, y) = (p mod 256, p / 256);
+            pos = v3(gf(gp, p3), gf(gp, p3 + 1), gf(gp, p3 + 2));
+            nrm = v3(gf(gn, p3), gf(gn, p3 + 1), gf(gn, p3 + 2));
+            ni = (bitAnd(y, 3) * 4 + bitAnd(x, 3)) * 2;
+            rvec = v3(gf(noise, ni), gf(noise, ni + 1), 0.0);
+            tan_raw = vsub(rvec, vmul(nrm, vdot(rvec, nrm)));
+            tl2 = vdot(tan_raw, tan_raw);
+            tang = if tl2 > 1.0e-12 { vmul(tan_raw, 1.0 / sqrt(tl2)) } else {
+                ref = if abs_f(nrm.y) < 0.9 { v3(0.0, 1.0, 0.0) } else { v3(1.0, 0.0, 0.0) };
+                vnorm(vcross(nrm, ref))
+            };
+            bitang = vcross(nrm, tang);
+            (av, gr, gg, gb, ds, doc) = ssao_pixel(gd, ga, cam, kern, pos, nrm, tang, bitang);
+            ao' = ao.set(p, av);
+            gi' = gi.set(p3, gr).set(p3 + 1, gg).set(p3 + 2, gb);
+            smp' = smp + ds;
+            ocn' = ocn + doc;
+        };
+    };
+    Pipeline(
+        g_pos: pl.g_pos,
+        g_wpos: pl.g_wpos,
+        g_nrm: pl.g_nrm,
+        g_wnrm: pl.g_wnrm,
+        g_alb: pl.g_alb,
+        g_depth: pl.g_depth,
+        csm: pl.csm,
+        ao_a: r.ao,
+        ao_b: pl.ao_b,
+        gi_a: r.gi,
+        gi_b: pl.gi_b,
+        stats: pl.stats.set(2, r.smp).set(3, r.ocn),
+    )
+}
+
+local pass_bilateral_dir(pl: Pipeline, spat_w: [f64], horiz: bool) -> Pipeline {
+    inv2sz = 1.0 / (2.0 * 0.28 * 0.28);
+    gd = pl.g_depth;
+    gn = pl.g_nrm;
+    ao_src = if horiz { pl.ao_a } else { pl.ao_b };
+    gi_src = if horiz { pl.gi_a } else { pl.gi_b };
+    r = loop p {
+        initial .ao_dst = if horiz { pl.ao_b } else { pl.ao_a };
+        initial .gi_dst = if horiz { pl.gi_b } else { pl.gi_a };
+        initial .taps = gi(pl.stats, 4);
+        while p < 49152;
+        p3 = p * 3;
+        z0 = gf(gd, p);
+        if z0 <= 0.0 {
+            ao_dst' = ao_dst.set(p, 1.0);
+            gi_dst' = gi_dst.set(p3, 0.0).set(p3 + 1, 0.0).set(p3 + 2, 0.0);
+        } else {
+            (x, y) = (p mod 256, p / 256);
+            (nx0, ny0, nz0) = (gf(gn, p3), gf(gn, p3 + 1), gf(gn, p3 + 2));
+            acc = loop k {
+                initial .ws = 0.0;
+                initial .asum = 0.0;
+                initial .gr = 0.0;
+                initial .gg = 0.0;
+                initial .gb = 0.0;
+                while k < 9;
+                d = k - 4;
+                qx = if horiz { clamp_i(x + d, 0, 255) } else { x };
+                qy = if horiz { y } else { clamp_i(y + d, 0, 191) };
+                q = qy * 256 + qx;
+                zq = gf(gd, q);
+                if zq > 0.0 {
+                    q3 = q * 3;
+                    dz = zq - z0;
+                    wz = exp_neg(dz * dz * inv2sz);
+                    nd = clamp_f(nx0 * gf(gn, q3) + ny0 * gf(gn, q3 + 1) + nz0 * gf(gn, q3 + 2), 0.0, 1.0);
+                    nd2 = nd * nd;
+                    ad = if d < 0 { 0 - d } else { d };
+                    w = gf(spat_w, ad) * wz * (nd2 * nd2);
+                    ws' = ws + w;
+                    asum' = asum + gf(ao_src, q) * w;
+                    gr' = gr + gf(gi_src, q3) * w;
+                    gg' = gg + gf(gi_src, q3 + 1) * w;
+                    gb' = gb + gf(gi_src, q3 + 2) * w;
+                };
+            };
+            taps' = taps + 9;
+            if acc.ws > 1.0e-12 {
+                iw = 1.0 / acc.ws;
+                ao_dst' = ao_dst.set(p, acc.asum * iw);
+                gi_dst' = gi_dst.set(p3, acc.gr * iw).set(p3 + 1, acc.gg * iw).set(p3 + 2, acc.gb * iw);
+            } else {
+                ao_dst' = ao_dst.set(p, gf(ao_src, p));
+                gi_dst' = gi_dst
+                    .set(p3, gf(gi_src, p3))
+                    .set(p3 + 1, gf(gi_src, p3 + 1))
+                    .set(p3 + 2, gf(gi_src, p3 + 2));
+            };
+        };
+    };
+    Pipeline(
+        g_pos: pl.g_pos,
+        g_wpos: pl.g_wpos,
+        g_nrm: pl.g_nrm,
+        g_wnrm: pl.g_wnrm,
+        g_alb: pl.g_alb,
+        g_depth: pl.g_depth,
+        csm: pl.csm,
+        ao_a: if horiz { pl.ao_a } else { r.ao_dst },
+        ao_b: if horiz { r.ao_dst } else { pl.ao_b },
+        gi_a: if horiz { pl.gi_a } else { r.gi_dst },
+        gi_b: if horiz { r.gi_dst } else { pl.gi_b },
+        stats: pl.stats.set(4, r.taps),
+    )
+}
+
+local aces_tone(x: f64) -> f64 = clamp_f(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+
+local sample_csm_pcf(csm: [f64], rig: CascadeRig, ci: int, wp: Vec3, wn: Vec3) -> f64 {
+    co = ci * 6;
+    bias = gf(rig.c_dat, co + 5);
+    wp_off = vadd(wp, vmul(wn, bias));
+    rel = v3(
+        wp_off.x - gf(rig.c_dat, co),
+        wp_off.y - gf(rig.c_dat, co + 1),
+        wp_off.z - gf(rig.c_dat, co + 2),
+    );
+    ext = gf(rig.c_dat, co + 3);
+    lu = vdot(rel, rig.l_right) / ext;
+    lv = vdot(rel, rig.l_up) / ext;
+    lz = 12.0 - vdot(rel, rig.sun_dir);
+    if lu >= 0.0 - 1.0 && lu <= 1.0 && lv >= 0.0 - 1.0 && lv <= 1.0 {
+        tu = clamp_i(floor((lu * 0.5 + 0.5) * 64.0), 0, 63);
+        tv = clamp_i(floor((0.5 - lv * 0.5) * 64.0), 0, 63);
+        base = ci * 4096;
+        lit = loop k {
+            initial .acc = 0.0;
+            while k < 9;
+            sv = clamp_i(tv + (k / 3 - 1), 0, 63);
+            su = clamp_i(tu + (k mod 3 - 1), 0, 63);
+            if lz <= gf(csm, base + sv * 64 + su) + bias {
+                acc' = acc + 1.0;
+            };
+        }.acc;
+        lit / 9.0
+    } else { 1.0 }
+}
+
+local shade_pixel(
+    cam: Camera,
+    sun: Vec3,
+    wp: Vec3,
+    wn: Vec3,
+    alb: Vec3,
+    vis: f64,
+    ao: f64,
+    gi_a: [f64],
+    p3: int,
+) -> int {
+    ndotl = clamp_f(vdot(wn, sun), 0.0, 1.0);
+    hdir = vnorm(vadd(sun, vnorm(vsub(cam.pos, wp))));
+    ndoth = clamp_f(vdot(wn, hdir), 0.0, 1.0);
+    s2 = ndoth * ndoth;
+    s4 = s2 * s2;
+    spec = s4 * s4 * 0.28 * vis * ndotl;
+    hemi = 0.5 + 0.5 * wn.y;
+    cr = alb.x * (ndotl * vis * 1.15 + (0.14 + 0.16 * hemi) * ao + gf(gi_a, p3) * 0.45 * ao) + spec;
+    cg = alb.y * (ndotl * vis * 1.08 + (0.16 + 0.18 * hemi) * ao + gf(gi_a, p3 + 1) * 0.45 * ao) + spec;
+    cb = alb.z * (ndotl * vis * 0.98 + (0.20 + 0.22 * hemi) * ao + gf(gi_a, p3 + 2) * 0.45 * ao) + spec;
+    q8(aces_tone(cr)) * 65536 + q8(aces_tone(cg)) * 256 + q8(aces_tone(cb))
+}
+
+local pass_csm_composite(pl: Pipeline, cam: Camera, rig: CascadeRig) -> Pipeline {
+    (gd, gw, gwn, ga, csm, ao_a, gi_a) = (
+        pl.g_depth,
+        pl.g_wpos,
+        pl.g_wnrm,
+        pl.g_alb,
+        pl.csm,
+        pl.ao_a,
+        pl.gi_a,
+    );
+    r = loop p {
+        initial .c0 = gi(pl.stats, 5);
+        initial .c1 = gi(pl.stats, 6);
+        initial .c2 = gi(pl.stats, 7);
+        initial .sh = gi(pl.stats, 8);
+        initial .fh = gi(pl.stats, 9);
+        initial .fl = gi(pl.stats, 10);
+        initial .ah = gi(pl.stats, 11);
+        initial .al = gi(pl.stats, 12);
+        initial .ch = gi(pl.stats, 13);
+        initial .cl = gi(pl.stats, 14);
+        while p < 49152;
+        p3 = p * 3;
+        z0 = gf(gd, p);
+        if z0 <= 0.0 {
+            tsky = f64(p / 256) / 192.0;
+            rgb = q8(0.10 + 0.16 * (1.0 - tsky)) * 65536
+                + q8(0.14 + 0.24 * (1.0 - tsky)) * 256
+                + q8(0.24 + 0.34 * (1.0 - tsky));
+            (fh', fl') = fnv_u24(fh, fl, rgb);
+            (ah', al') = fnv_u24(ah, al, 255);
+            (ch', cl') = fnv_u24(ch, cl, 255);
+        } else {
+            ci = if z0 <= gf(rig.c_dat, 4) { 0 } else if z0 <= gf(rig.c_dat, 10) { 1 } else { 2 };
+            if ci == 0 {
+                c0' = c0 + 1;
+            } else if ci == 1 {
+                c1' = c1 + 1;
+            } else {
+                c2' = c2 + 1;
+            };
+            wp = v3(gf(gw, p3), gf(gw, p3 + 1), gf(gw, p3 + 2));
+            wn = v3(gf(gwn, p3), gf(gwn, p3 + 1), gf(gwn, p3 + 2));
+            alb = v3(gf(ga, p3), gf(ga, p3 + 1), gf(ga, p3 + 2));
+            vis = sample_csm_pcf(csm, rig, ci, wp, wn);
+            if vis < 0.99 {
+                sh' = sh + 1;
+            };
+            ao = gf(ao_a, p);
+            rgb = shade_pixel(cam, rig.sun_dir, wp, wn, alb, vis, ao, gi_a, p3);
+            (fh', fl') = fnv_u24(fh, fl, rgb);
+            (ah', al') = fnv_u24(ah, al, q8(ao));
+            (ch', cl') = fnv_u24(ch, cl, ci * 256 + q8(vis));
+        };
+    };
+    st1 = pl.stats.set(5, r.c0).set(6, r.c1).set(7, r.c2).set(8, r.sh).set(9, r.fh).set(10, r.fl);
+    st2 = st1.set(11, r.ah).set(12, r.al).set(13, r.ch).set(14, r.cl);
+    Pipeline(
+        g_pos: pl.g_pos,
+        g_wpos: pl.g_wpos,
+        g_nrm: pl.g_nrm,
+        g_wnrm: pl.g_wnrm,
+        g_alb: pl.g_alb,
+        g_depth: pl.g_depth,
+        csm: pl.csm,
+        ao_a: pl.ao_a,
+        ao_b: pl.ao_b,
+        gi_a: pl.gi_a,
+        gi_b: pl.gi_b,
+        stats: st2,
+    )
+}
+
+local run_frame(pl: Pipeline, kern: [f64], noise: [f64], spat_w: [f64], f: int, frames: int) -> Pipeline {
+    ang = 6.28318530717958647692 * (f64(f) / f64(frames));
+    (sp, bx) = build_scene(ang);
+    cpos = v3(3.8 * pcos(ang * 0.5 + 0.35), 1.65 + 0.25 * poly_sin(ang), 3.8 * poly_sin(ang * 0.5 + 0.35));
+    fwd = vnorm(vsub(v3(0.0, 0.05, 0.0 - 0.35), cpos));
+    right = vnorm(vcross(fwd, v3(0.0, 1.0, 0.0)));
+    up = vcross(right, fwd);
+    cam = Camera(pos: cpos, right:, up:, fwd:, fx: 196.0, fy: 196.0, cx: 128.0, cy: 96.0);
+    sun_dir = vnorm(v3(0.62, 0.88, 0.45));
+    l_right = vnorm(vcross(v3(0.0, 1.0, 0.0), sun_dir));
+    l_up = vcross(sun_dir, l_right);
+    c0 = vadd(cpos, vmul(fwd, 2.2));
+    c1 = vadd(cpos, vmul(fwd, 4.4));
+    c2 = vadd(cpos, vmul(fwd, 7.6));
+    c_dat = [c0.x, c0.y, c0.z, 2.6, 3.6, 0.04, c1.x, c1.y, c1.z, 5.2, 6.8, 0.08]
+        ++ [c2.x, c2.y, c2.z, 9.5, 18.0, 0.15];
+    rig = CascadeRig(sun_dir:, l_right:, l_up:, c_dat:);
+    p1 = pass_gbuffer(pl, cam, sp, bx);
+    p2 = pass_csm(p1, rig, sp, bx);
+    p3 = pass_ssao_gi(p2, cam, kern, noise);
+    p4 = pass_bilateral_dir(p3, spat_w, true);
+    p5 = pass_bilateral_dir(p4, spat_w, false);
+    pass_csm_composite(p5, cam, rig)
+}
+
+/// CLI entrypoint for the VROOOM SSAO + bilateral blur + CSM + SSGI benchmark.
+main(m: MainArgs) -> int {
+    scale = if m.args.len > 1 {
+        bs = m.args[1].bytes();
+        r = loop i {
+            initial .acc = 0;
+            initial .ok = bs.len > 0;
+            while i < bs.len && ok;
+            d = bs[i] - 48;
+            ok' = d >= 0 && d <= 9 && acc <= 1000000;
+            acc' = if d >= 0 && d <= 9 { acc * 10 + d } else { acc };
+        };
+        if r.ok && r.acc > 0 && r.acc <= 1000000 { r.acc } else { 1 }
+    } else { 1 };
+    frames = scale * 3;
+    (kern, noise, spat_w) = init_tables();
+    st0 = [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        3421674724,
+        2216829733,
+        3421674724,
+        2216829733,
+        3421674724,
+        2216829733,
+        0,
+    ];
+    pl0 = Pipeline(
+        g_pos: for _ in 0..<147456 { 0.0 },
+        g_wpos: for _ in 0..<147456 { 0.0 },
+        g_nrm: for _ in 0..<147456 { 0.0 },
+        g_wnrm: for _ in 0..<147456 { 0.0 },
+        g_alb: for _ in 0..<147456 { 0.0 },
+        g_depth: for _ in 0..<49152 { 0.0 },
+        csm: for _ in 0..<12288 { 26.0 },
+        ao_a: for _ in 0..<49152 { 1.0 },
+        ao_b: for _ in 0..<49152 { 1.0 },
+        gi_a: for _ in 0..<147456 { 0.0 },
+        gi_b: for _ in 0..<147456 { 0.0 },
+        stats: st0,
+    );
+    fin = loop f {
+        initial .pl = pl0;
+        while f < frames;
+        pl' = run_frame(pl, kern, noise, spat_w, f, frames);
+    }.pl;
+    s = fin.stats;
+    m.stdout <- "vrooom_ssao_bilateral_gi scale=${scale} width=256 height=192 frames=${frames}"
+        ++ " kernel=16 blur_r=4 cascades=3 csm=64x64\n"
+        ++ "stats primary_hits=${gi(s, 0)} csm_writes=${gi(s, 1)} ssao_samples=${gi(s, 2)}"
+        ++ " ssao_occluded=${gi(s, 3)} bilateral_taps=${gi(s, 4)} c0_px=${gi(s, 5)}"
+        ++ " c1_px=${gi(s, 6)} c2_px=${gi(s, 7)} shadowed_px=${gi(s, 8)}\n"
+        ++ "checksum fb_fnv64=${u32_hex(gi(s, 9))}${u32_hex(gi(s, 10))}"
+        ++ " ao_fnv64=${u32_hex(gi(s, 11))}${u32_hex(gi(s, 12))}"
+        ++ " csm_fnv64=${u32_hex(gi(s, 13))}${u32_hex(gi(s, 14))}\n";
+    0
+}
