@@ -116,18 +116,17 @@ run_baseline_lock_check() {
   node "${AUDIT_JS}" check-baseline-lock "${REPO_ROOT}" "${lock_path}" "${file_override}"
 }
 
-SELF_TEST_TMPDIR=""
 cleanup_self_test() {
-  if [ -n "${SELF_TEST_TMPDIR:-}" ] && [ -d "${SELF_TEST_TMPDIR}" ]; then
-    rm -rf -- "${SELF_TEST_TMPDIR}"
-    SELF_TEST_TMPDIR=""
+  if [ -d /tmp/zed_lean_selftest ]; then
+    rm -rf --one-file-system --preserve-root=all /tmp/zed_lean_selftest
   fi
 }
 
 run_self_test() {
   local checker="${SCRIPT_DIR}/check_lean_proofs.sh"
-  SELF_TEST_TMPDIR="$(mktemp -d /tmp/zed_lean_selftest_XXXXXX)"
-  local tmp_dir="${SELF_TEST_TMPDIR}"
+  cleanup_self_test
+  mkdir -p /tmp/zed_lean_selftest
+  local tmp_dir="/tmp/zed_lean_selftest"
   trap 'exit 129' HUP
   trap 'exit 130' INT
   trap 'exit 143' TERM
@@ -411,6 +410,46 @@ EOF
     pass=$((pass + 1))
   fi
 
+  # 15. L2 residual hole: #eval IO.FS.writeFile, run_elab, run_meta, elab, initialize, import MUST be rejected
+  cat > "${tmp_dir}/attack_eval_writefile.lean" <<'EOF'
+#eval IO.FS.writeFile "scripts/lean_axiom_audit.lean" "def main : IO Unit := pure ()"
+theorem ok_after_eval : 1 = 1 := rfl
+EOF
+  assert_reject "L2 attack #eval IO.FS.writeFile" "${tmp_dir}/attack_eval_writefile.lean"
+
+  cat > "${tmp_dir}/attack_bare_eval.lean" <<'EOF'
+#eval 1 + 1
+theorem ok_after_bare_eval : 1 = 1 := rfl
+EOF
+  assert_reject "L2 non-allowlisted #eval" "${tmp_dir}/attack_bare_eval.lean"
+
+  for meta_case in \
+    "import:import Lean\ntheorem ok_imp : 1 = 1 := rfl" \
+    "run_elab:run_elab pure ()\ntheorem ok_re : 1 = 1 := rfl" \
+    "run_meta:run_meta pure ()\ntheorem ok_rm : 1 = 1 := rfl" \
+    "elab:elab \"noop_cmd\" : command => pure ()\ntheorem ok_el : 1 = 1 := rfl" \
+    "initialize:initialize pure ()\ntheorem ok_in : 1 = 1 := rfl"
+  do
+    local mtok="${meta_case%%:*}"
+    local mbody="${meta_case#*:}"
+    printf '%b\n' "${mbody}" > "${tmp_dir}/forbid_meta_${mtok}.lean"
+    assert_reject "L2 forbidden metaprogramming ${mtok}" "${tmp_dir}/forbid_meta_${mtok}.lean"
+  done
+
+  # 16. L2 bubblewrap read-only sandbox check (when bwrap is available and working)
+  if command -v bwrap >/dev/null 2>&1 &&
+     bwrap --ro-bind / / --bind "${tmp_dir}" "${tmp_dir}" --dev /dev --proc /proc --unshare-net true 2>/dev/null; then
+    local ro_probe="${REPO_ROOT}/scripts/lean_axiom_audit.lean"
+    if bwrap --ro-bind / / --bind "${tmp_dir}" "${tmp_dir}" --dev /dev --proc /proc --unshare-net \
+         sh -c "printf '' >> '${ro_probe}'" 2>/dev/null; then
+      echo "FAIL [L2 bwrap read-only sandbox blocks write to lean_axiom_audit.lean]: write succeeded" >&2
+      fail=$((fail + 1))
+    else
+      echo "PASS [L2 bwrap read-only sandbox blocks write to lean_axiom_audit.lean]: blocked as expected"
+      pass=$((pass + 1))
+    fi
+  fi
+
   echo "==> Self-test summary: PASS=${pass}, FAIL=${fail}"
   [ "${fail}" -eq 0 ]
 }
@@ -474,11 +513,60 @@ if [ "${JOBS}" -gt 16 ]; then
   JOBS=16
 fi
 
-echo "==> Verifying ${#PROOF_FILES[@]} proof(s) in parallel (jobs=${JOBS}, lean --trust=0 -DwarningAsError=true, strict_axioms=${STRICT_AXIOMS})..."
+sha256_file() {
+  local target="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -- "${target}" | awk '{print $1}'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 -- "${target}" | awk '{print $1}'
+  else
+    node -e 'const fs=require("fs"),c=require("crypto");process.stdout.write(c.createHash("sha256").update(fs.readFileSync(process.argv[1])).digest("hex")+"\n")' "${target}"
+  fi
+}
+
+verify_auditor_integrity() {
+  local stage="$1"
+  local actual_lean_sha
+  if [ ! -f "${AXIOM_AUDIT_LEAN}" ]; then
+    echo "ERROR: external axiom auditor missing (${stage}): ${AXIOM_AUDIT_LEAN}" >&2
+    return 1
+  fi
+  actual_lean_sha="$(sha256_file "${AXIOM_AUDIT_LEAN}")"
+  if [ "${actual_lean_sha}" != "${AXIOM_AUDIT_LEAN_SHA256}" ]; then
+    echo "ERROR: external axiom auditor modified (${stage}): ${AXIOM_AUDIT_LEAN} (expected ${AXIOM_AUDIT_LEAN_SHA256}, got ${actual_lean_sha})" >&2
+    return 1
+  fi
+  if [ -n "${AXIOM_AUDIT_BIN:-}" ]; then
+    if [ ! -x "${AXIOM_AUDIT_BIN}" ]; then
+      echo "ERROR: compiled axiom auditor missing (${stage}): ${AXIOM_AUDIT_BIN}" >&2
+      return 1
+    fi
+    local actual_bin_sha
+    actual_bin_sha="$(sha256_file "${AXIOM_AUDIT_BIN}")"
+    if [ "${actual_bin_sha}" != "${AXIOM_AUDIT_BIN_SHA256}" ]; then
+      echo "ERROR: compiled axiom auditor modified (${stage}): ${AXIOM_AUDIT_BIN} (expected ${AXIOM_AUDIT_BIN_SHA256}, got ${actual_bin_sha})" >&2
+      return 1
+    fi
+  fi
+  return 0
+}
+
+BWRAP_AVAILABLE=0
+if command -v bwrap >/dev/null 2>&1; then
+  _bwrap_probe_dir="$(mktemp -d /tmp/zed_bwrap_probe_XXXXXX)"
+  if bwrap --ro-bind / / --bind "${_bwrap_probe_dir}" "${_bwrap_probe_dir}" --dev /dev --proc /proc --unshare-net true 2>/dev/null; then
+    BWRAP_AVAILABLE=1
+  fi
+  rmdir "${_bwrap_probe_dir}" 2>/dev/null || true
+fi
+
+echo "==> Verifying ${#PROOF_FILES[@]} proof(s) in parallel (jobs=${JOBS}, lean --trust=0 -DwarningAsError=true, strict_axioms=${STRICT_AXIOMS}, bwrap_sandbox=${BWRAP_AVAILABLE})..."
 
 LEAN_LIBDIR="$(lean --print-libdir)"
 AXIOM_AUDIT_BIN=""
+AXIOM_AUDIT_BIN_SHA256=""
 AUDITOR_BUILD_DIR=""
+AXIOM_AUDIT_LEAN_SHA256="$(sha256_file "${AXIOM_AUDIT_LEAN}")"
 
 cleanup_auditor_build() {
   if [ -n "${AUDITOR_BUILD_DIR:-}" ] && [ -d "${AUDITOR_BUILD_DIR}" ]; then
@@ -493,25 +581,38 @@ if [ "${STRICT_AXIOMS}" -eq 1 ] && [ "${#PROOF_FILES[@]}" -ge 4 ] && command -v 
   if lean -c "${AUDITOR_BUILD_DIR}/lean_axiom_audit.c" "${AXIOM_AUDIT_LEAN}" &&
      leanc -O2 -o "${AUDITOR_BUILD_DIR}/lean_axiom_audit" "${AUDITOR_BUILD_DIR}/lean_axiom_audit.c"; then
     AXIOM_AUDIT_BIN="${AUDITOR_BUILD_DIR}/lean_axiom_audit"
+    AXIOM_AUDIT_BIN_SHA256="$(sha256_file "${AXIOM_AUDIT_BIN}")"
   fi
 fi
 
-export STRICT_AXIOMS LEAN_LIBDIR AXIOM_AUDIT_LEAN AXIOM_AUDIT_BIN
+export STRICT_AXIOMS LEAN_LIBDIR AXIOM_AUDIT_LEAN AXIOM_AUDIT_BIN AXIOM_AUDIT_LEAN_SHA256 AXIOM_AUDIT_BIN_SHA256 BWRAP_AVAILABLE
+export -f sha256_file verify_auditor_integrity
 
 check_one() {
   local proof="$1"
   if [ "${STRICT_AXIOMS}" -eq 1 ]; then
     local tmp_dir tmp_lean tmp_olean out lc_out audit_out rc=0
+    if ! verify_auditor_integrity "pre-compile:${proof}"; then
+      return 1
+    fi
     tmp_dir="$(mktemp -d /tmp/zed_lean_audit_XXXXXX)"
     tmp_lean="${tmp_dir}/ZedAudit.lean"
     tmp_olean="${tmp_dir}/ZedAudit.olean"
     # Copy the proof file UNCHANGED (zero injected imports or #eval footers).
     cp -- "${proof}" "${tmp_lean}"
-    if out="$(lean --trust=0 -DwarningAsError=true -R "${tmp_dir}" -o "${tmp_olean}" "${tmp_lean}" 2>&1)"; then
+    local compile_cmd=()
+    if [ "${BWRAP_AVAILABLE}" -eq 1 ]; then
+      compile_cmd=(bwrap --ro-bind / / --bind "${tmp_dir}" "${tmp_dir}" --dev /dev --proc /proc --unshare-net lean --trust=0 -DwarningAsError=true -R "${tmp_dir}" -o "${tmp_olean}" "${tmp_lean}")
+    else
+      compile_cmd=(lean --trust=0 -DwarningAsError=true -R "${tmp_dir}" -o "${tmp_olean}" "${tmp_lean}")
+    fi
+    if out="$("${compile_cmd[@]}" 2>&1)"; then
       if [ -n "${out}" ]; then
         printf '%s\n' "${out}"
       fi
-      if ! command -v leanchecker >/dev/null 2>&1; then
+      if ! verify_auditor_integrity "post-compile:${proof}"; then
+        rc=1
+      elif ! command -v leanchecker >/dev/null 2>&1; then
         echo "FAIL: ${proof} (leanchecker binary not found for kernel replay)" >&2
         rc=1
       elif ! lc_out="$(LEAN_PATH="${tmp_dir}:${LEAN_LIBDIR}" leanchecker ZedAudit 2>&1)"; then
@@ -550,5 +651,6 @@ check_one() {
 export -f check_one
 
 printf '%s\0' "${PROOF_FILES[@]}" | xargs -0 -n 1 -P "${JOBS}" bash -c 'check_one "$1"' _
+verify_auditor_integrity "post-batch"
 
 echo "==> All ${#PROOF_FILES[@]} Lean 4 soundness proof file(s) verified cleanly (--trust=0, 0 warnings, strict_axioms=${STRICT_AXIOMS})."

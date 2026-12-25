@@ -9,7 +9,49 @@ import fs from "node:fs";
 import path from "node:path";
 
 const FORBID =
-  /(?<![\p{L}\p{N}_])(sorry|sorryAx|admit|axiom|native_decide|partial|unsafe|opaque|implemented_by|run_cmd|debug\.skipKernelTC|csimp|ofReduceBool|trustCompiler)(?![\p{L}\p{N}_])/u;
+  /(?<![\p{L}\p{N}_])(sorry|sorryAx|admit|axiom|native_decide|partial|unsafe|opaque|implemented_by|run_cmd|run_elab|run_meta|elab|initialize|import|debug\.skipKernelTC|csimp|ofReduceBool|trustCompiler)(?![\p{L}\p{N}_])/u;
+
+const FORBID_EVAL = /(?<![\p{L}\p{N}_])(#eval)(?![\p{L}\p{N}_])/u;
+const FORBID_IO = /(?<![\p{L}\p{N}_])(IO)(?![\p{L}\p{N}_])/u;
+
+// Legacy standalone proof files under verify/lean/ that contain pure #eval witness checks.
+// All other proof files (and any #eval file referencing IO) are rejected fail-closed.
+const EVAL_ALLOWLIST_BASENAMES = new Set([
+  "IrOptV11Avx2FlatVecSound.lean",
+  "LoopUnrollStrictFloatSound.lean",
+  "PerceusVerifierSound.lean",
+  "Stage1S32S34CryptosafePublicRangeSound.lean",
+  "TypedIrSoundness.lean",
+]);
+
+function isEvalAllowlisted(filePath) {
+  const abs = path.resolve(filePath);
+  const base = path.basename(abs);
+  if (!EVAL_ALLOWLIST_BASENAMES.has(base)) {
+    return false;
+  }
+  const parent = path.basename(path.dirname(abs));
+  const grandParent = path.basename(path.dirname(path.dirname(abs)));
+  return parent === "lean" && grandParent === "verify";
+}
+
+function findForbiddenToken(cleanText, filePath) {
+  const m = FORBID.exec(cleanText);
+  if (m) {
+    return { token: m[1], index: m.index };
+  }
+  const me = FORBID_EVAL.exec(cleanText);
+  if (me) {
+    if (!isEvalAllowlisted(filePath)) {
+      return { token: me[1], index: me.index };
+    }
+    const mio = FORBID_IO.exec(cleanText);
+    if (mio) {
+      return { token: mio[1], index: mio.index };
+    }
+  }
+  return null;
+}
 
 const RAW_STR_PREV = /[\p{L}\p{N}_.']/u;
 const CHAR_LIT_PREV = /[\p{L}\p{N}_'»]/u;
@@ -324,10 +366,10 @@ function cmdTokenAudit(paths) {
       bad.push([p, `<lex error: ${e.message}>`, 0]);
       continue;
     }
-    let m = FORBID.exec(cleanAuto);
-    if (m) {
-      const lineNo = countNewlinesBefore(cleanAuto, m.index) + 1;
-      bad.push([p, m[1], lineNo]);
+    let hit = findForbiddenToken(cleanAuto, p);
+    if (hit) {
+      const lineNo = countNewlinesBefore(cleanAuto, hit.index) + 1;
+      bad.push([p, hit.token, lineNo]);
       continue;
     }
     for (const mode of ["none", "keyword"]) {
@@ -338,10 +380,10 @@ function cmdTokenAudit(paths) {
         cleanAlt = null;
       }
       if (cleanAlt !== null) {
-        m = FORBID.exec(cleanAlt);
-        if (m) {
-          const lineNo = countNewlinesBefore(cleanAlt, m.index) + 1;
-          bad.push([p, m[1], lineNo]);
+        hit = findForbiddenToken(cleanAlt, p);
+        if (hit) {
+          const lineNo = countNewlinesBefore(cleanAlt, hit.index) + 1;
+          bad.push([p, hit.token, lineNo]);
           break;
         }
       }
@@ -529,10 +571,10 @@ function cmdCheckBaselineLock(repoRoot, lockPath, fileOverride) {
     return 1;
   }
 
-  const fm = FORBID.exec(stripped);
+  const fm = findForbiddenToken(stripped, targetPath);
   if (fm) {
     const lineNo = countNewlinesBefore(stripped, fm.index) + 1;
-    console.error(`ERROR: forbidden token \`${fm[1]}\` at ${targetPath}:${lineNo}`);
+    console.error(`ERROR: forbidden token \`${fm.token}\` at ${targetPath}:${lineNo}`);
     return 1;
   }
 
