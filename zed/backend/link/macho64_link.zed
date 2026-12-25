@@ -12,40 +12,25 @@ import macho64_codesign.{codesign_blob, codesign_size};
 import macho64_fixups.{ChainedFixups, MACHO_LAYOUT, chained_fixups_blob, encode_segment_chains};
 import macho64_lc.{MACHO_HDR_END, MachoLayout, macho_load_commands};
 import macho_consts.{MACHO_CS, MACHO_DYLD, MACHO_HDR, MACHO_LC};
-import reloc_apply.{
-    LinkSyms,
-    apply_section_relocs,
-    got_addrs,
-    import_stub,
-    is_abs64,
-    plan_local_got,
-    reloc_symbol,
-};
+import reloc_apply as ra;
 import sha256.{sha256_bytes};
-import unit_image.{
-    GcResult,
-    SectLayout,
-    UI_LIB,
-    UI_SEC,
-    UI_TGT,
-    UnitImage,
-    ui_gc_sections,
-    ui_import_order,
-    ui_layout_section,
-    ui_validate,
-};
-import wasm_link_consts.{LINK_BITS};
+import unit_image as ui;
+import wasm_link_consts.{ISA_ENC, LINK_BITS};
+
+/// Default AArch64 Mach-O `BL`/`B` branch reach (`2^27` bytes = `±128 MiB`).
+MACHO_A64_BRANCH_REACH = ISA_ENC[#a64Branch26Limit];
+
+/// Maximum fixed-point convergence iterations for AArch64 veneer island insertion.
+local MACHO_MAX_VENEER_STEPS = 8;
 
 /// Whether any live relocation would need a text relocation (ABS64 outside `__data`).
-///
-/// ## Params
-/// - [img]: Image.
-/// - [gc]: Reachability result.
-local has_text_abs(img: UnitImage, gc: GcResult) -> bool = loop r {
+local has_text_abs(img: ui.UnitImage, gc: ui.GcResult) -> bool = loop r {
     initial .bad = false;
     while r < img.rel_kind.len && !bad;
     a = gb(img.rel_atom, r);
-    bad' = gb(gc.atom_live, a) == 1 && is_abs64(gb(img.rel_kind, r)) && gb(img.atom_sect, a) != UI_SEC[#data];
+    bad' = gb(gc.atom_live, a) == 1
+        && ra.is_abs64(gb(img.rel_kind, r))
+        && gb(img.atom_sect, a) != ui.UI_SEC[#data];
 }.bad;
 
 /// Address-sorts parallel chained-fixup columns into a `ChainedFixups` record (`O(n)` if already sorted).
@@ -75,18 +60,10 @@ local sort_fixups(a: [int], b: [int], v: [int], d: [int]) -> ChainedFixups {
 }
 
 /// Collects GOT binds / rebases and `__data` ABS64 rebases / binds, sorted by address.
-///
-/// ## Params
-/// - [img]: Image.
-/// - [gc]: Reachability result.
-/// - [syms]: Final address tables.
-/// - [nimp]: Live import count (slots `0..<nimp` bind ordinals `0..<nimp`).
-/// - [got_va]: `__got` address.
-/// - [local_got]: Per-atom local GOT slot addresses.
 local collect_fixups(
-    img: UnitImage,
-    gc: GcResult,
-    syms: LinkSyms,
+    img: ui.UnitImage,
+    gc: ui.GcResult,
+    syms: ra.LinkSyms,
     nimp: int,
     got_va: int,
     local_got: [int],
@@ -124,12 +101,12 @@ local collect_fixups(
         initial .d = locals.d;
         while r < img.rel_kind.len;
         at = gb(img.rel_atom, r);
-        if gb(gc.atom_live, at) == 1 && is_abs64(gb(img.rel_kind, r)) {
-            ext = gb(img.rel_ext, r) == UI_TGT[#import];
+        if gb(gc.atom_live, at) == 1 && ra.is_abs64(gb(img.rel_kind, r)) {
+            ext = gb(img.rel_ext, r) == ui.UI_TGT[#import];
             a*.push(gb(syms.atom_addr, at) + gb(img.rel_off, r));
             b*.push(if ext then 1 else 0);
             v*.push(
-                if ext then (gb(syms.imp_slot, gb(img.rel_tgt, r)) - got_va) div ptr_sz else reloc_symbol(
+                if ext then (gb(syms.imp_slot, gb(img.rel_tgt, r)) - got_va) div ptr_sz else ra.reloc_symbol(
                     img,
                     syms,
                     r,
@@ -168,7 +145,7 @@ local build_stubs(a64: bool, nimp: int, stubs_off: int, stub_sz: int, got_va: in
         initial .out: [int] = [];
         initial .ok = true;
         while k < nimp && ok;
-        match import_stub(
+        match ra.import_stub(
             a64,
             MACHO_LAYOUT[#base] + stubs_off + stub_sz * k,
             got_va + MACHO_HDR[#ptrSize] * k,
@@ -184,29 +161,107 @@ local build_stubs(a64: bool, nimp: int, stubs_off: int, stub_sz: int, got_va: in
     if r.ok then r.out else #linkError
 }
 
-/// Builds the Mach-O relocation symbol table from section addresses, import ranks, and GOT layout.
+/// Builds provisional Mach-O `__stubs` call addresses for [nimp_total] imports.
+local macho_imp_calls(nimp_total: int, rank: [int], stubs_off: int, stub_sz: int) -> [int] = loop i {
+    initial .call: [int] = [];
+    while i < nimp_total;
+    call*.push(MACHO_LAYOUT[#base] + stubs_off + stub_sz * gb(rank, i));
+}.call;
+
+/// Builds provisional `LinkSyms` for Mach-O `__text` veneer planning (atoms + provisional `__stubs`).
+local mk_text_syms(addrs: [int], ni: int, rank: [int], tsz: int, stub_sz: int, ven: [int]) -> ra.LinkSyms {
+    st = align_up(MACHO_HDR_END + tsz, MACHO_HDR[#align4]);
+    ra.LinkSyms(
+        atom_addr: addrs,
+        atom_got: [],
+        imp_call: macho_imp_calls(ni, rank, st, stub_sz),
+        imp_slot: [],
+        veneer: ven,
+    )
+}
+
+/// Iteratively lays out `__text` and inserts AArch64 `±128 MiB` veneer stubs (`adrp x16; add x16; br x16`)
+/// until fixed point for any branch exceeding [limit].
+local macho_plan_text(
+    img: ui.UnitImage,
+    gc: ui.GcResult,
+    rank: [int],
+    a64: bool,
+    stub_sz: int,
+    limit: int,
+) -> ra.TextLayout {
+    na = img.atom_sect.len;
+    nr = img.rel_kind.len;
+    text_va = MACHO_LAYOUT[#base] + MACHO_HDR_END;
+    prov = ui.ui_layout_section(img, gc, ui.UI_SEC[#text], text_va, fill(na, 0));
+    nbr = if !a64 then 0 else img.rel_kind.foldl(0, (n, k) -> n + (if ra.is_branch26(k) then 1 else 0));
+    if nbr == 0 { ra.TextLayout(lay: prov, ven: []) } else {
+        ni = img.imp_lib.len;
+        need0 = ra.plan_veneers(
+            img,
+            gc,
+            mk_text_syms(prov.addr, ni, rank, prov.size, stub_sz, []),
+            limit,
+            ISA_ENC[#a64VeneerSize] * nbr,
+        );
+        if !need0.any(v -> v != 0) { ra.TextLayout(lay: prov, ven: []) } else {
+            tl0 = ra.layout_text_islands(img, gc, need0, text_va, fill(na, 0));
+            loop step {
+                initial .cur_need = need0;
+                initial .cur_tl = tl0;
+                initial done = false;
+                while step < MACHO_MAX_VENEER_STEPS && !done;
+                step_syms = mk_text_syms(cur_tl.lay.addr, ni, rank, cur_tl.lay.size, stub_sz, cur_tl.ven);
+                extra = ra.plan_veneers(img, gc, step_syms, limit, 0);
+                merged = loop r {
+                    initial .out: [int] = [];
+                    initial .grew = false;
+                    while r < nr;
+                    v = if gb(cur_need, r) == 1 || gb(extra, r) == 1 then 1 else 0;
+                    out*.push(v);
+                    if v == 1 && gb(cur_need, r) == 0 {
+                        grew' = true;
+                    };
+                };
+                if !merged.grew {
+                    done' = true;
+                } else {
+                    cur_need' = merged.out;
+                    cur_tl' = ra.layout_text_islands(img, gc, merged.out, text_va, fill(na, 0));
+                };
+            }.cur_tl
+        }
+    }
+}
+
+/// Builds the Mach-O relocation symbol table from section addresses, import ranks, GOT layout, and veneers.
 local macho_build_syms(
-    img: UnitImage,
+    img: ui.UnitImage,
     rank: [int],
     atom_addr: [int],
     local_got: [int],
     stubs_off: int,
     stub_sz: int,
     got_va: int,
-) -> LinkSyms {
-    imps = loop i {
-        initial .call: [int] = [];
-        initial .slot: [int] = [];
-        while i < img.imp_lib.len;
-        rk = gb(rank, i);
-        call*.push(MACHO_LAYOUT[#base] + stubs_off + stub_sz * rk);
-        slot*.push(got_va + MACHO_HDR[#ptrSize] * rk);
-    };
-    LinkSyms(atom_addr:, atom_got: local_got, imp_call: imps.call, imp_slot: imps.slot, veneer: [])
+    veneer: [int],
+) -> ra.LinkSyms {
+    ni = img.imp_lib.len;
+    slot = loop i {
+        initial .s: [int] = [];
+        while i < ni;
+        s*.push(got_va + MACHO_HDR[#ptrSize] * gb(rank, i));
+    }.s;
+    ra.LinkSyms(
+        atom_addr:,
+        atom_got: local_got,
+        imp_call: macho_imp_calls(ni, rank, stubs_off, stub_sz),
+        imp_slot: slot,
+        veneer:,
+    )
 }
 
 /// Returns Mach-O underscore-prefixed external symbol names in import-order.
-local macho_import_names(img: UnitImage, order: [int]) -> [Utf8String] = loop k {
+local macho_import_names(img: ui.UnitImage, order: [int]) -> [Utf8String] = loop k {
     initial .out: [Utf8String] = [];
     while k < order.len;
     idx = gb(order, k);
@@ -216,10 +271,10 @@ local macho_import_names(img: UnitImage, order: [int]) -> [Utf8String] = loop k 
 
 /// Pre-relocation segment geometry and chained-fixup payload passed to [macho_relocate_layout].
 local struct MachoRelocCtx {
-    tl: SectLayout,
-    ro: SectLayout,
-    dl: SectLayout,
-    bl: SectLayout,
+    tl: ui.SectLayout,
+    ro: ui.SectLayout,
+    dl: ui.SectLayout,
+    bl: ui.SectLayout,
     fx: ChainedFixups,
     blob: [int],
     got: [int],
@@ -237,39 +292,35 @@ local struct MachoRelocCtx {
     ident: Utf8String,
 }
 
-/// Plans segments, stubs, GOT, relocations, and chained fixups.
-///
-/// ## Params
-/// - [img]: Validated image.
-/// - [gc]: Reachability result.
-/// - [ident]: Code-signature identifier.
-local macho_plan(img: UnitImage, gc: GcResult, ident: Utf8String) -> MachoLayout | #linkError {
+/// Plans segments, stubs, veneers, GOT, relocations, and chained fixups.
+local macho_plan(img: ui.UnitImage, gc: ui.GcResult, ident: Utf8String, limit: int) -> MachoLayout
+    | #linkError {
     a64 = img.isa == #aarch64;
-    na = img.atom_sect.len;
-    io = ui_import_order(img, gc);
+    io = ui.ui_import_order(img, gc);
     nimp = io.order.len;
     ptr_sz = MACHO_HDR[#ptrSize];
     stub_sz = if a64 then MACHO_DYLD[#stubSizeA64] else MACHO_DYLD[#stubSizeX64];
-    tl = ui_layout_section(img, gc, UI_SEC[#text], MACHO_LAYOUT[#base] + MACHO_HDR_END, fill(na, 0));
+    tl_ven = macho_plan_text(img, gc, io.rank, a64, stub_sz, limit);
+    tl = tl_ven.lay;
     stubs_off = align_up(MACHO_HDR_END + tl.size, MACHO_HDR[#align4]);
     const_off = align_up(stubs_off + nimp * stub_sz, MACHO_HDR[#align16]);
-    ro = ui_layout_section(img, gc, UI_SEC[#rodata], MACHO_LAYOUT[#base] + const_off, tl.addr);
+    ro = ui.ui_layout_section(img, gc, ui.UI_SEC[#rodata], MACHO_LAYOUT[#base] + const_off, tl.addr);
     text_seg = align_up(const_off + ro.size, MACHO_LAYOUT[#page]);
     got_va = MACHO_LAYOUT[#base] + text_seg;
-    gp = plan_local_got(img, gc);
+    gp = ra.plan_local_got(img, gc);
     dc_size = if nimp + gp.count == 0 then MACHO_LAYOUT[#page] else align_up(
         ptr_sz * (nimp + gp.count),
         MACHO_LAYOUT[#page],
     );
     d_va = got_va + dc_size;
-    dl = ui_layout_section(img, gc, UI_SEC[#data], d_va, ro.addr);
+    dl = ui.ui_layout_section(img, gc, ui.UI_SEC[#data], d_va, ro.addr);
     bss_va = align_up(d_va + dl.size, MACHO_HDR[#align16]);
-    bl = ui_layout_section(img, gc, UI_SEC[#bss], bss_va, dl.addr);
+    bl = ui.ui_layout_section(img, gc, ui.UI_SEC[#bss], bss_va, dl.addr);
     d_file = if dl.size == 0 then MACHO_LAYOUT[#page] else align_up(dl.size, MACHO_LAYOUT[#page]);
     d_vm_raw = align_up(bss_va + bl.size - d_va, MACHO_LAYOUT[#page]);
     d_vm = if d_vm_raw < d_file then d_file else d_vm_raw;
-    local_got = got_addrs(gp, got_va + ptr_sz * nimp);
-    syms = macho_build_syms(img, io.rank, bl.addr, local_got, stubs_off, stub_sz, got_va);
+    local_got = ra.got_addrs(gp, got_va + ptr_sz * nimp);
+    syms = macho_build_syms(img, io.rank, bl.addr, local_got, stubs_off, stub_sz, got_va, tl_ven.ven);
     fx = collect_fixups(img, gc, syms, nimp, got_va, local_got);
     got = encode_segment_chains(fx, fill(ptr_sz * (nimp + gp.count), 0), got_va);
     blob = chained_fixups_blob(
@@ -312,63 +363,67 @@ local macho_plan(img: UnitImage, gc: GcResult, ident: Utf8String) -> MachoLayout
     }
 }
 
-/// Applies section relocations and chained fixups to produce the final `MachoLayout`.
+/// Writes AArch64 veneer bodies and applies section relocations + chained fixups to produce `MachoLayout`.
 local macho_relocate_layout(
-    img: UnitImage,
-    gc: GcResult,
-    syms: LinkSyms,
+    img: ui.UnitImage,
+    gc: ui.GcResult,
+    syms: ra.LinkSyms,
     stubs: [int],
     ctx: MachoRelocCtx,
 ) -> MachoLayout | #linkError {
-    match apply_section_relocs(
-        img,
-        gc,
-        UI_SEC[#text],
-        MACHO_LAYOUT[#base] + MACHO_HDR_END,
-        ctx.tl.bytes,
-        syms,
-    ) {
+    text_va = MACHO_LAYOUT[#base] + MACHO_HDR_END;
+    match ra.write_veneers(img, syms, ctx.tl.bytes, text_va) {
         #relocOverflow -> #linkError,
-        text -> match apply_section_relocs(
-            img,
-            gc,
-            UI_SEC[#rodata],
-            MACHO_LAYOUT[#base] + ctx.const_off,
-            ctx.ro.bytes,
-            syms,
-        ) {
+        text0 -> match ra.apply_section_relocs(img, gc, ui.UI_SEC[#text], text_va, text0, syms) {
             #relocOverflow -> #linkError,
-            rodata -> match apply_section_relocs(img, gc, UI_SEC[#data], ctx.d_va, ctx.dl.bytes, syms) {
+            text -> match ra.apply_section_relocs(
+                img,
+                gc,
+                ui.UI_SEC[#rodata],
+                MACHO_LAYOUT[#base] + ctx.const_off,
+                ctx.ro.bytes,
+                syms,
+            ) {
                 #relocOverflow -> #linkError,
-                data0 -> {
-                    data = encode_segment_chains(ctx.fx, data0, ctx.d_va);
-                    blob_text = text
-                        .pad_len(ctx.stubs_off - MACHO_HDR_END)
-                        .append(stubs)
-                        .pad_len(ctx.const_off - MACHO_HDR_END)
-                        .append(rodata);
-                    MachoLayout(
-                        a64: ctx.a64,
-                        entry_off: gb(ctx.bl.addr, img.entry) - MACHO_LAYOUT[#base],
-                        text_size: ctx.tl.size,
-                        stubs_off: ctx.stubs_off,
-                        stub_sz: ctx.stub_sz,
-                        nstubs: ctx.nimp,
-                        const_off: ctx.const_off,
-                        const_size: ctx.ro.size,
-                        text_seg: ctx.text_seg,
-                        text_blob: blob_text,
-                        dc_size: ctx.dc_size,
-                        got: ctx.got,
-                        d_file: ctx.d_file,
-                        d_vm: ctx.d_vm,
-                        data:,
-                        bss_va: ctx.bss_va,
-                        bss_size: ctx.bl.size,
-                        fixups: ctx.blob,
-                        uuid: sha256_bytes(blob_text.append(ctx.got).append(data)),
-                        ident: ctx.ident,
-                    )
+                rodata -> match ra.apply_section_relocs(
+                    img,
+                    gc,
+                    ui.UI_SEC[#data],
+                    ctx.d_va,
+                    ctx.dl.bytes,
+                    syms,
+                ) {
+                    #relocOverflow -> #linkError,
+                    data0 -> {
+                        data = encode_segment_chains(ctx.fx, data0, ctx.d_va);
+                        blob_text = text
+                            .pad_len(ctx.stubs_off - MACHO_HDR_END)
+                            .append(stubs)
+                            .pad_len(ctx.const_off - MACHO_HDR_END)
+                            .append(rodata);
+                        MachoLayout(
+                            a64: ctx.a64,
+                            entry_off: gb(ctx.bl.addr, img.entry) - MACHO_LAYOUT[#base],
+                            text_size: ctx.tl.size,
+                            stubs_off: ctx.stubs_off,
+                            stub_sz: ctx.stub_sz,
+                            nstubs: ctx.nimp,
+                            const_off: ctx.const_off,
+                            const_size: ctx.ro.size,
+                            text_seg: ctx.text_seg,
+                            text_blob: blob_text,
+                            dc_size: ctx.dc_size,
+                            got: ctx.got,
+                            d_file: ctx.d_file,
+                            d_vm: ctx.d_vm,
+                            data:,
+                            bss_va: ctx.bss_va,
+                            bss_size: ctx.bl.size,
+                            fixups: ctx.blob,
+                            uuid: sha256_bytes(blob_text.append(ctx.got).append(data)),
+                            ident: ctx.ident,
+                        )
+                    },
                 },
             },
         },
@@ -376,21 +431,18 @@ local macho_relocate_layout(
 }
 
 /// Serializes and ad-hoc signs a planned Mach-O layout.
-///
-/// ## Params
-/// - [l]: Planned layout.
 local macho_emit(l: MachoLayout) -> [int] {
-    dc_off = l.text_seg;
-    d_off = dc_off + l.dc_size;
+    d_off = l.text_seg + l.dc_size;
     le_off = d_off + l.d_file;
-    str_off = le_off + l.fixups.len + MACHO_LC[#exportsTrieSize];
-    sig_off = align_up(str_off + MACHO_LC[#strtabSize], MACHO_CS[#align]);
+    sig_off = align_up(
+        le_off + l.fixups.len + MACHO_LC[#exportsTrieSize] + MACHO_LC[#strtabSize],
+        MACHO_CS[#align],
+    );
     sig_size = codesign_size(sig_off, l.ident);
-    // `__LINKEDIT`: chained fixups, empty exports trie (`terminal = 0, children = 0`), " \0" string table.
     body = macho_load_commands(l, le_off, sig_off, sig_size)
         .pad_len(MACHO_HDR_END)
         .append(l.text_blob)
-        .pad_len(dc_off)
+        .pad_len(l.text_seg)
         .append(l.got)
         .pad_len(d_off)
         .append(l.data)
@@ -403,29 +455,31 @@ local macho_emit(l: MachoLayout) -> [int] {
 }
 
 /// Verifies every live import targets `libSystem.B.dylib` with a non-empty symbol name.
-local macho_imports_ok(img: UnitImage, gc: GcResult) -> bool = loop i {
+local macho_imports_ok(img: ui.UnitImage, gc: ui.GcResult) -> bool = loop i {
     initial .ok = true;
     while i < img.imp_lib.len && i < img.imp_name.len && ok;
     if gb(gc.imp_live, i) == 1 {
-        ok' = gb(img.imp_lib, i) == UI_LIB[#libsystem] && img.imp_name[i].byte_len > 0;
+        ok' = gb(img.imp_lib, i) == ui.UI_LIB[#libsystem] && img.imp_name[i].byte_len > 0;
     };
 }.ok;
 
-/// Links a `UnitImage` into a signed Mach-O 64 executable importing only `libSystem.B.dylib`.
-///
-/// ## Params
-/// - [img]: Native image whose imports all name `libSystem.B.dylib` symbols.
-/// - [ident]: Code-signature identifier.
-///
-/// ## Fails
-/// `#linkError` on invalid / Wasm images, text relocations, or relocation overflow.
-macho64_link(img: UnitImage, ident: Utf8String) -> [int] | #linkError = match ui_validate(img) {
+/// Links a `UnitImage` into a signed Mach-O 64 executable with a configurable AArch64 veneer reach.
+macho64_link_with(img: ui.UnitImage, ident: Utf8String, branch_limit: int) -> [int]
+    | #linkError = match ui.ui_validate(img) {
     #invalidImage -> #linkError,
     #ok -> if img.isa == #wasm32 || ident.byte_len == 0 { #linkError } else {
-        gc = ui_gc_sections(img);
-        if !macho_imports_ok(img, gc) then #linkError else match macho_plan(img, gc, ident) {
+        gc = ui.ui_gc_sections(img);
+        if !macho_imports_ok(img, gc) then #linkError else match macho_plan(img, gc, ident, branch_limit) {
             #linkError -> #linkError,
             l -> macho_emit(l),
         }
     },
 };
+
+/// Links a `UnitImage` into a signed Mach-O 64 executable importing `libSystem.B.dylib`, inserting AArch64
+/// `±128 MiB` long-branch veneer stubs (`adrp x16; add x16; br x16`) when needed.
+macho64_link(img: ui.UnitImage, ident: Utf8String) -> [int] | #linkError = macho64_link_with(
+    img,
+    ident,
+    MACHO_A64_BRANCH_REACH,
+);

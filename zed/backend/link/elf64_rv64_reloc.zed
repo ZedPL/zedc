@@ -1,0 +1,496 @@
+//! Built-in static ELF64 linker and RISC-V psABI relocation applier for `riscv64-linux` (`EM_RISCV = 243`,
+//! `e_flags = 0x4` / `EF_RISCV_FLOAT_ABI_DOUBLE`): `--gc-sections`, 4 KiB-aligned RX/R/RW `PT_LOAD` segments,
+//! non-executable `PT_GNU_STACK`, and exact patching for `R_RISCV_64 (2)`, `R_RISCV_BRANCH (16)`,
+//! `R_RISCV_JAL (17)`, `R_RISCV_CALL_PLT (19)`, `R_RISCV_PCREL_HI20 (23)`, `R_RISCV_PCREL_LO12_I (24)`, and
+//! `R_RISCV_PCREL_LO12_S (25)`.
+//!
+//! Pure module (`PortCaps = []`). Zero external linker or SDK dependency; deterministic byte output.
+
+import elf_consts.{ELF_HDR, ELF_IDENT, ELF_PAGE, ELF_SH, ELF_SIZE};
+import link_bytes as lb;
+import link_demos.{banner, words_le};
+
+/// Static ELF64 `EM_RISCV` header constants (`e_machine = 243`, `e_flags = 0x4` LP64D, 4 KiB pages).
+RV64_ELF = { #emRiscv -> 243, #efFloatAbiDouble -> 4, #base -> 0x400000, #page -> 4096, #textOff -> 288 };
+
+/// Bijective section-class IDs (`#text`, `#rodata`, `#data`, `#bss`).
+RV64_SEC = { #text <-> 0, #rodata <-> 1, #data <-> 2, #bss <-> 3 };
+
+/// Bijective official RISC-V ELF psABI relocation codes.
+RV64_RELOC = {
+    #r64 <-> 2,
+    #branch <-> 16,
+    #jal <-> 17,
+    #callPlt <-> 19,
+    #pcrelHi20 <-> 23,
+    #pcrelLo12I <-> 24,
+    #pcrelLo12S <-> 25,
+};
+
+/// RISC-V branch/jump/hi20 bounds and bitfield masks.
+local RV_B = {
+    #bLo -> -4096,
+    #bHi -> 4094,
+    #jLo -> -1048576,
+    #jHi -> 1048574,
+    #hLo -> -524288,
+    #hHi -> 524287,
+};
+
+local RV_M = { #loSign -> 2048, #loMod -> 4096, #lo -> 0xFFF, #hi -> 0xFFFFF, #bsK -> 0x01FFF07F };
+
+/// Relocatable RISC-V 64 compilation unit image for static ELF64 linking.
+///
+/// For `R_RISCV_PCREL_LO12_I (24)` and `R_RISCV_PCREL_LO12_S (25)`, [rel_tgt] names the atom containing the
+/// paired `auipc` (`R_RISCV_PCREL_HI20`) and [rel_add] gives its byte offset within that atom.
+struct Rv64Image {
+    atom_name: [Utf8String],
+    atom_sect: [int],
+    atom_start: [int],
+    atom_size: [int],
+    atom_align: [int],
+    bytes: [int],
+    roots: [int],
+    entry: int,
+    rel_atom: [int],
+    rel_off: [int],
+    rel_kind: [int],
+    rel_tgt: [int],
+    rel_add: [int],
+}
+
+/// Laid-out RV64 section bytes and updated atom address table.
+local struct Rv64Sect { addr: [int], bytes: [int], size: int }
+
+/// Creates an empty `Rv64Image`.
+rv64_image_new() -> Rv64Image = Rv64Image(
+    atom_name: [],
+    atom_sect: [],
+    atom_start: [],
+    atom_size: [],
+    atom_align: [],
+    bytes: [],
+    roots: [],
+    entry: 0,
+    rel_atom: [],
+    rel_off: [],
+    rel_kind: [],
+    rel_tgt: [],
+    rel_add: [],
+);
+
+/// Appends one atom to [img]; its atom id is the previous atom count.
+rv64_add_atom(img: Rv64Image, nm: Utf8String, sec: int, bs: [int], al: int) -> Rv64Image = img with {
+    atom_name = img.atom_name.push(nm),
+    atom_sect = img.atom_sect.push(sec),
+    atom_start = img.atom_start.push(img.bytes.len),
+    atom_size = img.atom_size.push(bs.len),
+    atom_align = img.atom_align.push(al),
+    bytes = if sec == RV64_SEC[#bss] then img.bytes else lb.append(img.bytes, bs),
+};
+
+/// Appends one RISC-V relocation to [img].
+rv64_add_reloc(img: Rv64Image, at: int, off: int, k: int, tgt: int, add: int) -> Rv64Image = img with {
+    rel_atom = img.rel_atom.push(at),
+    rel_off = img.rel_off.push(off),
+    rel_kind = img.rel_kind.push(k),
+    rel_tgt = img.rel_tgt.push(tgt),
+    rel_add = img.rel_add.push(add),
+};
+
+/// Marks [at] as a reachability root (or entry + root).
+rv64_add_root(img: Rv64Image, at: int) -> Rv64Image = img with { roots = img.roots.push(at) };
+
+rv64_set_entry(img: Rv64Image, at: int) -> Rv64Image = img with { entry = at, roots = img.roots.push(at) };
+
+/// Minimum byte width patched by RISC-V relocation [kind] (`0` for unsupported codes).
+rv64_reloc_width(kind: int) -> int = match RV64_RELOC.inv[kind] {
+    (#r64 | #callPlt) -> 8,
+    (#branch | #jal | #pcrelHi20 | #pcrelLo12I | #pcrelLo12S) -> 4,
+    #outOfBounds -> 0,
+};
+
+/// Splits signed PC-relative offset [v] into `(hi20, lo12_raw)` compensating for signed 12-bit sign
+/// extension.
+rv64_split_hi_lo(v: int) -> (int, int) | #relocOverflow {
+    lo_raw = bitAnd(v, RV_M[#lo]);
+    lo_s = if lo_raw >= RV_M[#loSign] then lo_raw - RV_M[#loMod] else lo_raw;
+    hi20 = (v - lo_s) div RV_M[#loMod];
+    if hi20 < RV_B[#hLo] || hi20 > RV_B[#hHi] then #relocOverflow else (hi20, lo_raw)
+}
+
+/// Rewrites an RV64 instruction word at [pos] preserving bits in [keep] and ORing in [field].
+local rv_rw(buf: [int], pos: int, keep: int, field: int) -> [int] = lb.patch_u32(
+    buf,
+    pos,
+    bitOr(bitAnd(lb.read_u32(buf, pos), keep), field),
+);
+
+/// Patches one RISC-V relocation at `buf[pos..]` for place [p], symbol [s], and addend [a].
+///
+/// For `R_RISCV_PCREL_LO12_I` and `R_RISCV_PCREL_LO12_S`, pass the paired `auipc` PC as [p] and target
+/// `(s, a)`.
+rv64_reloc_patch(buf: [int], pos: int, p: int, kind: int, s: int, a: int) -> [int] | #relocOverflow {
+    width = rv64_reloc_width(kind);
+    v = s + a - p;
+    if width == 0 || pos < 0 || pos + width > buf.len { #relocOverflow } else {
+        match RV64_RELOC.inv[kind] {
+            #r64 -> lb.patch_u64(buf, pos, s + a),
+            #branch -> if bitAnd(v, 1) != 0 || v < RV_B[#bLo] || v > RV_B[#bHi] { #relocOverflow } else {
+                u = bitAnd(v, 0x1FFF);
+                hi = bitOr(shl(bitAnd(shr(u, 12), 1), 31), shl(bitAnd(shr(u, 5), 0x3F), 25));
+                lo = bitOr(shl(bitAnd(shr(u, 1), 0xF), 8), shl(bitAnd(shr(u, 11), 1), 7));
+                rv_rw(buf, pos, RV_M[#bsK], bitOr(hi, lo))
+            },
+            #jal -> if bitAnd(v, 1) != 0 || v < RV_B[#jLo] || v > RV_B[#jHi] { #relocOverflow } else {
+                u = bitAnd(v, 0x1FFFFF);
+                hi = bitOr(shl(bitAnd(shr(u, 20), 1), 31), shl(bitAnd(shr(u, 1), 0x3FF), 21));
+                lo = bitOr(shl(bitAnd(shr(u, 11), 1), 20), shl(bitAnd(shr(u, 12), 0xFF), 12));
+                rv_rw(buf, pos, RV_M[#lo], bitOr(hi, lo))
+            },
+            (#callPlt | #pcrelHi20 | #pcrelLo12I | #pcrelLo12S) -> match rv64_split_hi_lo(v) {
+                #relocOverflow -> #relocOverflow,
+                (hi20, lo_raw) -> {
+                    u_f = shl(bitAnd(hi20, RV_M[#hi]), 12);
+                    i_f = shl(bitAnd(lo_raw, RV_M[#lo]), 20);
+                    s_f = bitOr(shl(bitAnd(shr(lo_raw, 5), 0x7F), 25), shl(bitAnd(lo_raw, 0x1F), 7));
+                    if kind == RV64_RELOC[#callPlt] {
+                        rv_rw(rv_rw(buf, pos, RV_M[#lo], u_f), pos + 4, RV_M[#hi], i_f)
+                    } else if kind == RV64_RELOC[#pcrelHi20] { rv_rw(buf, pos, RV_M[#lo], u_f) } else if kind
+                        == RV64_RELOC[#pcrelLo12I] { rv_rw(buf, pos, RV_M[#hi], i_f) } else {
+                        rv_rw(buf, pos, RV_M[#bsK], s_f)
+                    }
+                },
+            },
+            #outOfBounds -> #relocOverflow,
+        }
+    }
+}
+
+/// Finds the index of the `R_RISCV_PCREL_HI20` relocation at `(hi_atom, hi_off)`, or `-1` if absent.
+local find_pcrel_hi(img: Rv64Image, hi_atom: int, hi_off: int) -> int = loop r {
+    initial .hit = -1;
+    while r < img.rel_kind.len && hit < 0;
+    if lb.gb(img.rel_kind, r) == RV64_RELOC[#pcrelHi20]
+        && lb.gb(img.rel_atom, r) == hi_atom
+        && lb.gb(img.rel_off, r) == hi_off {
+        hit' = r;
+    };
+}.hit;
+
+/// Validates every parallel table, atom range, relocation site, and `PCREL_LO12` pairing in [img].
+rv64_validate(img: Rv64Image) -> #ok | #invalidImage {
+    na = img.atom_sect.len;
+    nr = img.rel_kind.len;
+    lens = [img.atom_name.len, img.atom_start.len, img.atom_size.len, img.atom_align.len].all(n -> n == na)
+        && [img.rel_atom.len, img.rel_off.len, img.rel_tgt.len, img.rel_add.len].all(n -> n == nr);
+    a_ok = loop i {
+        initial .ok = lens
+            && na > 0
+            && img.entry >= 0
+            && img.entry < na
+            && lb.gb(img.atom_sect, img.entry) == 0;
+        while i < na && ok;
+        s = lb.gb(img.atom_sect, i);
+        st = lb.gb(img.atom_start, i);
+        sz = lb.gb(img.atom_size, i);
+        ok' = s >= 0
+            && s <= 3
+            && sz >= 0
+            && lb.gb(img.atom_align, i) >= 1
+            && (s == 3 || st >= 0 && st + sz <= img.bytes.len);
+    }.ok;
+    r_ok = loop r {
+        initial .ok = a_ok;
+        while r < nr && ok;
+        a = lb.gb(img.rel_atom, r);
+        o = lb.gb(img.rel_off, r);
+        t = lb.gb(img.rel_tgt, r);
+        k = lb.gb(img.rel_kind, r);
+        w = rv64_reloc_width(k);
+        is_lo = k == RV64_RELOC[#pcrelLo12I] || k == RV64_RELOC[#pcrelLo12S];
+        ok' = w > 0
+            && a >= 0
+            && a < na
+            && lb.gb(img.atom_sect, a) != 3
+            && o >= 0
+            && o + w <= lb.gb(img.atom_size, a)
+            && t >= 0
+            && t < na
+            && (!is_lo || find_pcrel_hi(img, t, lb.gb(img.rel_add, r)) >= 0);
+    }.ok;
+    if r_ok && img.roots.all(rt -> rt >= 0 && rt < na) then #ok else #invalidImage
+}
+
+/// Deterministic `--gc-sections` reachability bitmap from [img.entry] and [img.roots].
+local rv64_gc(img: Rv64Image) -> [int] {
+    na = img.atom_sect.len;
+    nr = img.rel_kind.len;
+    seeds = img.roots.push(img.entry);
+    loop step {
+        initial .live = lb.fill(na, 0);
+        initial stk = seeds;
+        initial sp = seeds.len;
+        while sp > 0 && step < na + seeds.len + nr + 1;
+        top = lb.gb(stk, sp - 1);
+        fresh = top >= 0 && top < na && lb.gb(live, top) == 0;
+        scan = loop r {
+            initial .st = stk;
+            initial .n = sp - 1;
+            while fresh && r < nr;
+            if lb.gb(img.rel_atom, r) == top {
+                t = lb.gb(img.rel_tgt, r);
+                st' = if n < st.len then lb.sb(st, n, t) else st.push(t);
+                n' = n + 1;
+            };
+        };
+        if fresh {
+            live' = lb.sb(live, top, 1);
+        };
+        stk' = scan.st;
+        sp' = scan.n;
+    }.live
+}
+
+/// Lays out live atoms of section class [sect] at [base].
+local rv64_layout_sec(img: Rv64Image, live: [int], sect: int, base: int, addr_in: [int]) -> Rv64Sect {
+    r = loop i {
+        initial .addr = addr_in;
+        initial .bytes: [int] = [];
+        initial .size = 0;
+        while i < img.atom_sect.len;
+        if lb.gb(live, i) == 1 && lb.gb(img.atom_sect, i) == sect {
+            at = lb.align_up(base + size, lb.gb(img.atom_align, i)) - base;
+            sz = lb.gb(img.atom_size, i);
+            addr' = lb.sb(addr, i, base + at);
+            if sect != 3 {
+                bytes' = lb.append_range(
+                    lb.push_zeros(bytes, at - size),
+                    img.bytes,
+                    lb.gb(img.atom_start, i),
+                    sz,
+                );
+            };
+            size' = at + sz;
+        };
+    };
+    Rv64Sect(addr: r.addr, bytes: r.bytes, size: r.size)
+}
+
+/// Applies every relocation in section [sect] at [base], pairing `PCREL_LO12_I/S` with `PCREL_HI20`.
+local rv64_apply_sec(img: Rv64Image, live: [int], sect: int, base: int, buf: [int], addr: [int]) -> [int]
+    | #relocOverflow = loop r {
+    initial .out: [int] | #relocOverflow = buf;
+    while buf.len > 0 && r < img.rel_kind.len;
+    at = lb.gb(img.rel_atom, r);
+    if lb.gb(live, at) == 1 && lb.gb(img.atom_sect, at) == sect {
+        k = lb.gb(img.rel_kind, r);
+        p_site = lb.gb(addr, at) + lb.gb(img.rel_off, r);
+        is_lo = k == RV64_RELOC[#pcrelLo12I] || k == RV64_RELOC[#pcrelLo12S];
+        out' = match out {
+            #relocOverflow -> #relocOverflow,
+            cur -> {
+                hr = if is_lo then find_pcrel_hi(img, lb.gb(img.rel_tgt, r), lb.gb(img.rel_add, r)) else r;
+                if hr < 0 { #relocOverflow } else {
+                    p_ref = if is_lo then lb.gb(addr, lb.gb(img.rel_atom, hr))
+                        + lb.gb(img.rel_off, hr) else p_site;
+                    rv64_reloc_patch(
+                        cur,
+                        p_site - base,
+                        p_ref,
+                        k,
+                        lb.gb(addr, lb.gb(img.rel_tgt, hr)),
+                        lb.gb(img.rel_add, hr),
+                    )
+                }
+            },
+        };
+    };
+}.out;
+
+/// Appends 64-bit / 16-bit LE words onto [b].
+local push_u64s(b: [int], xs: [int]) -> [int] = xs.foldl(b, (o, v) -> lb.push_u64(o, v));
+
+local push_u16s(b: [int], xs: [int]) -> [int] = xs.foldl(b, (o, v) -> lb.push_u16(o, v));
+
+/// Appends the 6 canonical ELF64 section headers (`NULL`, `.text`, `.rodata`, `.data`, `.bss`, `.shstrtab`).
+local emit_shdrs(b: [int], g: [int], tlen: int, rlen: int, dlen: int, slen: int) -> [int] {
+    a16 = ELF_SIZE[#align16];
+    shstr_off = lb.gb(g, 3) + dlen;
+    specs = [
+        (0, ELF_SH[#shtNull], 0, 0, 0, 0, 0),
+        (1, ELF_SH[#shtProgbits], ELF_SH[#shfAllocExec], lb.gb(g, 0), RV64_ELF[#textOff], tlen, a16),
+        (
+            ELF_PAGE[#shstrRodata],
+            ELF_SH[#shtProgbits],
+            ELF_SH[#shfAlloc],
+            lb.gb(g, 2),
+            lb.gb(g, 1),
+            rlen,
+            a16,
+        ),
+        (
+            ELF_PAGE[#shstrData],
+            ELF_SH[#shtProgbits],
+            ELF_SH[#shfAllocWrite],
+            lb.gb(g, 4),
+            lb.gb(g, 3),
+            dlen,
+            a16,
+        ),
+        (
+            ELF_PAGE[#shstrBss],
+            ELF_SH[#shtNobits],
+            ELF_SH[#shfAllocWrite],
+            lb.gb(g, 5),
+            shstr_off,
+            lb.gb(g, 6),
+            a16,
+        ),
+        (ELF_PAGE[#shstrShstrtab], ELF_SH[#shtStrtab], 0, 0, shstr_off, slen, 1),
+    ];
+    specs.foldl(
+        b,
+        (o, s) -> match s {
+            (nm, ty, fl, va, off, sz, al) -> push_u64s(
+                lb.push_u32(lb.push_u32(o, nm), ty),
+                [fl, va, off, sz, 0, al, 0],
+            ),
+        },
+    )
+}
+
+/// Serializes patched section payloads into static ELF64 bytes (`EM_RISCV = 243`, `e_flags = 0x4` LP64D).
+local rv64_emit_elf(entry: int, text: [int], rodata: [int], data: [int], g: [int]) -> [int] {
+    (ro_off, ro_va, d_off, d_va) = (lb.gb(g, 1), lb.gb(g, 2), lb.gb(g, 3), lb.gb(g, 4));
+    (bss_va, bss_size, pg) = (lb.gb(g, 5), lb.gb(g, 6), RV64_ELF[#page]);
+    text_end = RV64_ELF[#textOff] + text.len;
+    shstr = [".text", ".rodata", ".data", ".bss", ".shstrtab"].foldl([0], (o, s) -> lb.push_cstr(o, s));
+    sh_off = lb.align_up(d_off + data.len + shstr.len, 8);
+    d_memsz = if bss_va + bss_size - d_va > data.len then bss_va + bss_size - d_va else data.len;
+    eh0 = lb.push_u32(
+        push_u16s(lb.push_zeros([0x7F, 0x45, 0x4C, 0x46, 2, 1, 1, 0], 8), [2, RV64_ELF[#emRiscv]]),
+        1,
+    );
+    eh1 = lb.push_u32(push_u64s(eh0, [entry, ELF_SIZE[#ehdr], sh_off]), RV64_ELF[#efFloatAbiDouble]);
+    eh = push_u16s(eh1, [ELF_SIZE[#ehdr], ELF_SIZE[#phdr], 4, ELF_SIZE[#shdr], 6, ELF_PAGE[#shstrndx]]);
+    ph_specs = [
+        (ELF_HDR[#ptLoad], ELF_HDR[#pfRx], 0, RV64_ELF[#base], text_end, text_end, pg),
+        (ELF_HDR[#ptLoad], ELF_HDR[#pfR], ro_off, ro_va, rodata.len, rodata.len, pg),
+        (ELF_HDR[#ptLoad], ELF_HDR[#pfRw], d_off, d_va, data.len, d_memsz, pg),
+        (ELF_HDR[#ptGnuStack], ELF_HDR[#pfRw], 0, 0, 0, 0, ELF_SIZE[#align16]),
+    ];
+    b0 = ph_specs.foldl(
+        eh,
+        (o, p) -> match p {
+            (ty, fl, off, va, fsz, msz, al) -> push_u64s(
+                lb.push_u32(lb.push_u32(o, ty), fl),
+                [off, va, va, fsz, msz, al],
+            ),
+        },
+    );
+    b1 = lb.append(lb.pad_len(b0, RV64_ELF[#textOff]), text);
+    b2 = lb.append(lb.pad_len(b1, ro_off), rodata);
+    b3 = lb.pad_len(lb.append(lb.append(lb.pad_len(b2, d_off), data), shstr), sh_off);
+    emit_shdrs(b3, g, text.len, rodata.len, data.len, shstr.len)
+}
+
+/// Links [img] into a static `riscv64-linux` ELF64 executable (`EM_RISCV = 243`, `e_flags = 0x4`).
+elf64_rv64_link(img: Rv64Image) -> [int] | #linkError = match rv64_validate(img) {
+    #invalidImage -> #linkError,
+    #ok -> {
+        live = rv64_gc(img);
+        pg = RV64_ELF[#page];
+        text_va = RV64_ELF[#base] + RV64_ELF[#textOff];
+        tl = rv64_layout_sec(img, live, 0, text_va, lb.fill(img.atom_sect.len, 0));
+        ro_off = lb.align_up(RV64_ELF[#textOff] + tl.size, 16);
+        ro_va = lb.align_up(text_va + tl.size, pg) + ro_off mod pg;
+        ro = rv64_layout_sec(img, live, 1, ro_va, tl.addr);
+        d_off = lb.align_up(ro_off + ro.size, 16);
+        d_va = lb.align_up(ro_va + ro.size, pg) + d_off mod pg;
+        dl = rv64_layout_sec(img, live, 2, d_va, ro.addr);
+        bss_va = lb.align_up(d_va + dl.size, 16);
+        bl = rv64_layout_sec(img, live, 3, bss_va, dl.addr);
+        geo = [text_va, ro_off, ro_va, d_off, d_va, bss_va, bl.size];
+        match rv64_apply_sec(img, live, 0, text_va, tl.bytes, bl.addr) {
+            #relocOverflow -> #linkError,
+            text -> match rv64_apply_sec(img, live, 1, ro_va, ro.bytes, bl.addr) {
+                #relocOverflow -> #linkError,
+                rodata -> match rv64_apply_sec(img, live, 2, d_va, dl.bytes, bl.addr) {
+                    #relocOverflow -> #linkError,
+                    data -> rv64_emit_elf(lb.gb(bl.addr, img.entry), text, rodata, data, geo),
+                },
+            },
+        }
+    },
+};
+
+/// 16-byte RV64 `_start` (`call main; li a7, 94; ecall`) and 28-byte Linux `write(fd, msg, *len)` block.
+local rv64_start() -> [int] = words_le([0x00000097, 0x000080E7, 0x05E00893, 0x00000073]);
+
+local rv64_write_blk(fd: int) -> [int] = words_le(
+    [0x00000597, 0x00058593, 0x00000297, 0x0002B603, 0x00000513 + shl(fd, 20), 0x04000893, 0x00000073],
+);
+
+local add_rels(img: Rv64Image, rs: [(int, int, int, int, int)]) -> Rv64Image = rs.foldl(
+    img,
+    (cur, r) -> match r { (at, off, k, tgt, add) -> rv64_add_reloc(cur, at, off, k, tgt, add) },
+);
+
+local write_rels(at: int, off: int, m: int, l: int) -> [(int, int, int, int, int)] = [
+    (at, off, RV64_RELOC[#pcrelHi20], m, 0),
+    (at, off + 4, RV64_RELOC[#pcrelLo12I], at, off),
+    (at, off + 8, RV64_RELOC[#pcrelHi20], l, 0),
+    (at, off + 12, RV64_RELOC[#pcrelLo12I], at, off + 8),
+];
+
+/// Canonical `riscv64-linux` demo exercising all 7 `R_RISCV_*` relocations (`2, 16, 17, 19, 23, 24, 25`) plus
+/// `--gc-sections`, writing `"zed riscv64-linux\n"` and exiting `42` iff pointers agree.
+demo_rv64_linux() -> Rv64Image {
+    msg = banner("riscv64-linux");
+    tail = lb.append(
+        words_le([0x00000317, 0x00B33023, 0x00000397, 0x0003BE03, 0x00BE0063, 0x00100513]),
+        words_le([0x0000006F, 0x02A00513, 0x00008067]),
+    );
+    rv64_image_new()
+        .rv64_add_atom("_start", 0, rv64_start(), 16)
+        .rv64_add_atom("msg", 1, msg, 1)
+        .rv64_add_atom("msg_len", 2, lb.push_u64([], msg.len), 8)
+        .rv64_add_atom("ptr_table", 2, push_u64s([], [0, 0]), 8)
+        .rv64_add_atom("scratch", 3, lb.fill(16, 0), 16)
+        .rv64_add_atom("main", 0, lb.append(rv64_write_blk(1), tail), 16)
+        .rv64_add_atom("unused_fn", 0, words_le([0x00008067]), 16)
+        .add_rels(write_rels(5, 0, 1, 2))
+        .add_rels(
+            [
+                (0, 0, RV64_RELOC[#callPlt], 5, 0),
+                (3, 0, RV64_RELOC[#r64], 1, 0),
+                (3, 8, RV64_RELOC[#r64], 4, 0),
+                (5, 28, RV64_RELOC[#pcrelHi20], 4, 0),
+                (5, 32, RV64_RELOC[#pcrelLo12S], 5, 28),
+                (5, 36, RV64_RELOC[#pcrelHi20], 3, 0),
+                (5, 40, RV64_RELOC[#pcrelLo12I], 5, 36),
+                (5, 44, RV64_RELOC[#branch], 5, 56),
+                (5, 52, RV64_RELOC[#jal], 5, 60),
+            ],
+        )
+        .rv64_set_entry(0)
+}
+
+/// Builds a static `riscv64-linux` program `Rv64Image` writing [out_b]/[err_b] and exiting [exit_code].
+prog_rv64_linux(out_b: [int], err_b: [int], exit_code: int[0..=255]) -> Rv64Image {
+    c1 = if out_b.len > 0 then rv64_write_blk(1) else [];
+    c2 = if err_b.len > 0 then lb.append(c1, rv64_write_blk(2)) else c1;
+    main_b = lb.append(c2, words_le([0x00000513 + shl(exit_code, 20), 0x00008067]));
+    i0 = rv64_image_new()
+        .rv64_add_atom("_start", 0, rv64_start(), 16)
+        .rv64_add_atom("out_msg", 1, if out_b.len > 0 then out_b else [0], 1)
+        .rv64_add_atom("out_len", 2, lb.push_u64([], out_b.len), 8)
+        .rv64_add_atom("err_msg", 1, if err_b.len > 0 then err_b else [0], 1)
+        .rv64_add_atom("err_len", 2, lb.push_u64([], err_b.len), 8)
+        .rv64_add_atom("main", 0, main_b, 16)
+        .rv64_add_reloc(0, 0, RV64_RELOC[#callPlt], 5, 0);
+    i1 = if out_b.len > 0 then add_rels(i0, write_rels(5, 0, 1, 2)) else i0;
+    i2 = if err_b.len > 0 then add_rels(i1, write_rels(5, c1.len, 3, 4)) else i1;
+    i2.rv64_set_entry(0)
+}

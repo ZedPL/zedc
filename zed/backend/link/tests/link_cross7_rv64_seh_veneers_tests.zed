@@ -1,0 +1,497 @@
+//! End-to-end and unit tests for `agy20b` zero-SDK cross-linking: RV64 static ELF64 (`EM_RISCV = 243`,
+//! `e_flags = 0x4`) with all 7 `R_RISCV_*` relocations, PE32+ COFF SEH `.pdata`/`.xdata` delegation via
+//! `abi/seh_cfi.zed` & `abi/seh_arm64.zed`, Mach-O 64 AArch64 `±128 MiB` long-branch veneer stubs
+//! (`adrp x16; add x16; br x16`), and `zedc_full/target_dispatch.zed` zero-SDK linker dispatch.
+//!
+//! Pure module (`PortCaps = []`), verified under `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1`.
+
+PortCaps = [];
+
+import abi.seh_arm64.{ARM64_SEH, build_win_arm64_seh_raw};
+import abi.seh_cfi.{SehUnwindData, emit_win64_seh, emit_win_arm64_seh_out};
+import abi_spec.{TargetTriple};
+import dispatch as ld;
+import elf64_rv64_reloc as rv;
+import elf64_rv64_reloc.{rv64_add_atom, rv64_add_reloc, rv64_set_entry};
+import link_bytes as lb;
+import link_demos.{demo_a64_macos, words_le};
+import link_demos_win.{demo_a64_windows, demo_x64_windows};
+import macho64_fixups.{MACHO_LAYOUT};
+import macho64_lc.{MACHO_HDR_END};
+import macho64_link.{MACHO_A64_BRANCH_REACH, macho64_link, macho64_link_with};
+import macho_consts.{MACHO_HDR};
+import pe_coff_link.{pe_coff_link};
+import pe_coff_tables as pt;
+import pe_consts.{PE_HDR};
+import unit_image as ui;
+import unit_image.{ui_add_atom, ui_add_import, ui_add_reloc, ui_add_root, ui_set_entry};
+import wasm_link_consts.{WASM_BIN};
+import zedc_full.target_dispatch.{FullTarget, link_cross_executable_for_slug, link_target_artifact};
+
+/// Shared test opcodes, offsets, and range limits.
+local T7 = {
+    #rvAuipc -> 0x00000097,
+    #rvJalr -> 0x000080E7,
+    #rvBeq -> 0x00BE0063,
+    #rvJal -> 0x0000006F,
+    #rvAddi -> 0x00058593,
+    #rvSd -> 0x00B33023,
+    #a64Bl -> 0x94000000,
+    #a64B -> 0x14000000,
+    #a64Ret -> 0xD65F03C0,
+    #a64Nop -> 0xD503201F,
+    #a64BrX16 -> 0xD61F0200,
+    #a64AdrpMask -> 0x9F00001F,
+    #a64AdrpX16 -> 0x90000010,
+    #a64AddMask -> 0xFFC003FF,
+    #a64AddX16 -> 0x91000210,
+    #far4G -> 0x200000000,
+    #venLimit -> 200,
+    #peDirExcOff -> 288,
+    #pePdataShOff -> 472,
+    #peRdataShOff -> 432,
+    #moTextSizeOff -> 216,
+    #moStubsAddrOff -> 288,
+};
+
+/// Byte-for-byte equality of two `[int]` buffers.
+local bytes_eq(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .eq = true;
+        while i < a.len && eq;
+        eq' = lb.gb(a, i) == lb.gb(b, i);
+    }.eq;
+
+/// Sign-extends an unsigned [bits]-wide integer [u] to signed `int`.
+local sext(u: int, bits: int) -> int {
+    sign = shl(1, bits - 1);
+    if bitAnd(u, sign) != 0 then u - shl(1, bits) else u
+}
+
+/// Decodes signed RV64 B-type branch offset from instruction word [w].
+local dec_rv_b(w: int) -> int = sext(
+    bitOr(
+        bitOr(shl(bitAnd(shr(w, 31), 1), 12), shl(bitAnd(shr(w, 7), 1), 11)),
+        bitOr(shl(bitAnd(shr(w, 25), 0x3F), 5), shl(bitAnd(shr(w, 8), 0xF), 1)),
+    ),
+    13,
+);
+
+/// Decodes signed RV64 J-type jal offset from instruction word [w].
+local dec_rv_j(w: int) -> int = sext(
+    bitOr(
+        bitOr(shl(bitAnd(shr(w, 31), 1), 20), shl(bitAnd(shr(w, 12), 0xFF), 12)),
+        bitOr(shl(bitAnd(shr(w, 20), 1), 11), shl(bitAnd(shr(w, 21), 0x3FF), 1)),
+    ),
+    21,
+);
+
+/// Decodes signed RV64 `auipc` + I-type/S-type `lo12` PC-relative target from `(w_hi, w_lo)` at [pc].
+local dec_rv_pcrel(pc: int, w_hi: int, w_lo: int, is_store: bool) -> int {
+    hi20 = sext(bitAnd(shr(w_hi, 12), 0xFFFFF), 20);
+    lo_u = if is_store then bitOr(
+        shl(bitAnd(shr(w_lo, 25), 0x7F), 5),
+        bitAnd(shr(w_lo, 7), 0x1F),
+    ) else bitAnd(shr(w_lo, 20), 0xFFF);
+    pc + hi20 * 4096 + sext(lo_u, 12)
+}
+
+/// Decodes AArch64 16-byte veneer (`adrp x16; add x16; br x16; nop`) at `[off]` (`va = ven_va`) and verifies
+/// its resolved destination equals [want_va].
+local a64_veneer_targets(buf: [int], off: int, ven_va: int, want_va: int) -> bool {
+    w0 = lb.read_u32(buf, off);
+    w1 = lb.read_u32(buf, off + 4);
+    immlo = bitAnd(shr(w0, 29), 3);
+    immhi = bitAnd(shr(w0, 5), 0x7FFFF);
+    dest = ven_va
+        - bitAnd(ven_va, 0xFFF)
+        + sext(bitOr(shl(immhi, 2), immlo), 21) * 4096
+        + bitAnd(shr(w1, 10), 0xFFF);
+    bitAnd(w0, T7[#a64AdrpMask]) == T7[#a64AdrpX16]
+        && bitAnd(w1, T7[#a64AddMask]) == T7[#a64AddX16]
+        && lb.read_u32(buf, off + 8) == T7[#a64BrX16]
+        && lb.read_u32(buf, off + 12) == T7[#a64Nop]
+        && dest == want_va
+}
+
+/// Decodes signed AArch64 `B`/`BL` 26-bit branch target from word [w] at [pc].
+local dec_a64_br26(pc: int, w: int) -> int = pc + sext(bitAnd(w, 0x03FFFFFF), 26) * 4;
+
+/// Verifies structural invariants of Win64 x64 and Windows ARM64 `SehUnwindData`.
+local seh_struct_ok(s: SehUnwindData, a64: bool, beg: int, code_b: int) -> bool = if !s.enabled {
+    false
+} else if !a64 {
+    s.pdata.len == 12
+        && lb.read_u32(s.pdata, 0) == beg
+        && lb.read_u32(s.pdata, 4) == beg + code_b
+        && s.xdata.len == 4 + (s.unwind_code_count + 1) div 2 * 4
+        && lb.gb(s.xdata, 0) == 1
+        && lb.gb(s.xdata, 1) == s.prolog_bytes
+        && lb.gb(s.xdata, 2) == s.unwind_code_count
+} else if s.is_packed_arm64 {
+    w1 = lb.read_u32(s.pdata, 4);
+    s.pdata.len == 8
+        && s.xdata.len == 0
+        && lb.read_u32(s.pdata, 0) == beg
+        && bitAnd(w1, 3) == 1
+        && bitAnd(shr(w1, ARM64_SEH[#pdataShWords]), ARM64_SEH[#pdataMaxWords]) * 4 == code_b
+} else {
+    xh = lb.read_u32(s.xdata, 0);
+    cw = bitAnd(shr(xh, ARM64_SEH[#xdataShCw]), 31);
+    s.pdata.len == 8
+        && s.xdata.len == 4 + cw * 4
+        && lb.read_u32(s.pdata, 0) == beg
+        && bitAnd(lb.read_u32(s.pdata, 4), 3) == 0
+        && bitAnd(xh, ARM64_SEH[#xdataWordsMask]) * 4 == code_b
+        && bitAnd(xh, ARM64_SEH[#xdataEBit]) != 0
+};
+
+/// Tests RV64 `rv64_split_hi_lo`, all 7 `R_RISCV_*` relocation codecs, validation, static ELF64 linking
+/// (`EM_RISCV = 243`, `e_flags = 0x4`), `--gc-sections`, and `dispatch.zed` 8-target helpers.
+test_rv64_relocs_and_elf64_link() -> bool {
+    rk = rv.RV64_RELOC;
+    ok_w = rv.rv64_reloc_width(rk[#r64]) == 8
+        && rv.rv64_reloc_width(rk[#callPlt]) == 8
+        && [rk[#branch], rk[#jal], rk[#pcrelHi20], rk[#pcrelLo12I], rk[#pcrelLo12S]].all(
+            k -> rv.rv64_reloc_width(k) == 4,
+        )
+        && rv.rv64_reloc_width(99) == 0;
+    sp_ok = match rv.rv64_split_hi_lo(2048) { (1, 2048) -> true, _ -> false }
+        && match rv.rv64_split_hi_lo(2047) { (0, 2047) -> true, _ -> false }
+        && match rv.rv64_split_hi_lo(-4) { (0, 0xFFC) -> true, _ -> false }
+        && match rv.rv64_split_hi_lo(-2049) { (-1, 0x7FF) -> true, _ -> false }
+        && rv.rv64_split_hi_lo(0x80000000) is #relocOverflow
+        && rv.rv64_split_hi_lo(-0x80001000) is #relocOverflow;
+    pc = 0x400120;
+    beq_w = words_le([T7[#rvBeq]]);
+    jal_w = words_le([T7[#rvJal]]);
+    ok_r64 = match rv.rv64_reloc_patch(lb.fill(8, 0), 0, pc, rk[#r64], 0x401230, 8) {
+        #relocOverflow -> false,
+        bs -> lb.read_u64_end(bs, 0, true) == 0x401238,
+    };
+    ok_br = match rv.rv64_reloc_patch(beq_w, 0, pc, rk[#branch], pc + 4094, 0) {
+        #relocOverflow -> false,
+        bs -> dec_rv_b(lb.read_u32(bs, 0)) == 4094 && bitAnd(lb.read_u32(bs, 0), 0x01FFF07F) == T7[#rvBeq],
+    }
+        && match rv.rv64_reloc_patch(beq_w, 0, pc, rk[#branch], pc - 4096, 0) {
+            #relocOverflow -> false,
+            bs -> dec_rv_b(lb.read_u32(bs, 0)) == -4096,
+        }
+        && rv.rv64_reloc_patch(beq_w, 0, pc, rk[#branch], pc + 1, 0) is #relocOverflow
+        && rv.rv64_reloc_patch(beq_w, 0, pc, rk[#branch], pc + 4096, 0) is #relocOverflow;
+    ok_jal = match rv.rv64_reloc_patch(jal_w, 0, pc, rk[#jal], pc + 1048574, 0) {
+        #relocOverflow -> false,
+        bs -> dec_rv_j(lb.read_u32(bs, 0)) == 1048574 && bitAnd(lb.read_u32(bs, 0), 0xFFF) == T7[#rvJal],
+    }
+        && match rv.rv64_reloc_patch(jal_w, 0, pc, rk[#jal], pc - 1048576, 0) {
+            #relocOverflow -> false,
+            bs -> dec_rv_j(lb.read_u32(bs, 0)) == -1048576,
+        }
+        && rv.rv64_reloc_patch(jal_w, 0, pc, rk[#jal], pc + 3, 0) is #relocOverflow
+        && rv.rv64_reloc_patch(jal_w, 0, pc, rk[#jal], pc + 1048576, 0) is #relocOverflow;
+    ok_call = match rv.rv64_reloc_patch(
+        words_le([T7[#rvAuipc], T7[#rvJalr]]),
+        0,
+        pc,
+        rk[#callPlt],
+        pc + 0x1800,
+        0,
+    ) {
+        #relocOverflow -> false,
+        bs -> dec_rv_pcrel(pc, lb.read_u32(bs, 0), lb.read_u32(bs, 4), false) == pc + 0x1800
+            && bitAnd(lb.read_u32(bs, 0), 0xFFF) == T7[#rvAuipc]
+            && bitAnd(lb.read_u32(bs, 4), 0xFFFFF) == T7[#rvJalr],
+    };
+    ok_pcrel = match rv.rv64_reloc_patch(
+        words_le([T7[#rvAuipc], T7[#rvAddi], T7[#rvSd]]),
+        0,
+        pc,
+        rk[#pcrelHi20],
+        pc + 0x2900,
+        0,
+    ) {
+        #relocOverflow -> false,
+        b1 -> match rv.rv64_reloc_patch(b1, 4, pc, rk[#pcrelLo12I], pc + 0x2900, 0) {
+            #relocOverflow -> false,
+            b2 -> match rv.rv64_reloc_patch(b2, 8, pc, rk[#pcrelLo12S], pc + 0x2900, 0) {
+                #relocOverflow -> false,
+                b3 -> dec_rv_pcrel(pc, lb.read_u32(b3, 0), lb.read_u32(b3, 4), false) == pc + 0x2900
+                    && dec_rv_pcrel(pc, lb.read_u32(b3, 0), lb.read_u32(b3, 8), true) == pc + 0x2900,
+            },
+        },
+    };
+    ok_elf = match rv.elf64_rv64_link(rv.demo_rv64_linux()) {
+        #linkError -> false,
+        eb -> {
+            shoff = lb.read_u64_end(eb, 40, true);
+            ro_va = lb.read_u64_end(eb, shoff + 144, true);
+            d_va = lb.read_u64_end(eb, shoff + 208, true);
+            d_off = lb.read_u64_end(eb, shoff + 216, true);
+            bss_va = lb.read_u64_end(eb, shoff + 272, true);
+            lb.gb(eb, 0) == 0x7F
+                && lb.gb(eb, 4) == 2
+                && lb.read_u16(eb, 16) == 2
+                && lb.read_u16(eb, 18) == rv.RV64_ELF[#emRiscv]
+                && lb.read_u64_end(eb, 24, true) == rv.RV64_ELF[#base] + rv.RV64_ELF[#textOff]
+                && lb.read_u32(eb, 48) == rv.RV64_ELF[#efFloatAbiDouble]
+                && lb.read_u16(eb, 56) == 4
+                && lb.read_u16(eb, 60) == 6
+                && lb.read_u64_end(eb, shoff + 96, true) == 80
+                && lb.read_u32(eb, 288) == T7[#rvAuipc]
+                && lb.read_u32(eb, 292) == 0x010080E7
+                && dec_rv_pcrel(0x400130, lb.read_u32(eb, 304), lb.read_u32(eb, 308), false) == ro_va
+                && dec_rv_pcrel(0x40014C, lb.read_u32(eb, 332), lb.read_u32(eb, 336), true) == bss_va
+                && dec_rv_pcrel(0x400154, lb.read_u32(eb, 340), lb.read_u32(eb, 344), false) == d_va + 8
+                && lb.read_u32(eb, 348) == 0x00BE0663
+                && lb.read_u32(eb, 356) == 0x0080006F
+                && lb.read_u64_end(eb, d_off + 8, true) == ro_va
+                && lb.read_u64_end(eb, d_off + 16, true) == bss_va
+        },
+    };
+    bad_lo = rv
+        .rv64_image_new()
+        .rv64_add_atom("_start", rv.RV64_SEC[#text], words_le([T7[#rvAddi]]), 16)
+        .rv64_add_reloc(0, 0, rk[#pcrelLo12I], 0, 0)
+        .rv64_set_entry(0);
+    bad_ov = rv
+        .rv64_image_new()
+        .rv64_add_atom("_start", rv.RV64_SEC[#text], beq_w, 16)
+        .rv64_add_reloc(0, 0, rk[#branch], 0, 8192)
+        .rv64_set_entry(0);
+    ok_neg = rv.rv64_validate(rv.rv64_image_new()) is #invalidImage
+        && rv.rv64_validate(bad_lo) is #invalidImage
+        && rv.elf64_rv64_link(bad_lo) is #linkError
+        && rv.elf64_rv64_link(bad_ov) is #linkError;
+    ok_disp = ld.cross_target_all().len == 8
+        && ld.cross_target_from_slug("riscv64-linux") == #riscv64Linux
+        && ld.cross_target_from_slug("mips64-linux") is #unknownTarget
+        && !(ld.link_riscv64_linux(rv.prog_rv64_linux([79, 75, 10], [69, 10], 7)) is #linkError)
+        && !(ld.link_riscv64_linux(rv.prog_rv64_linux([], [], 0)) is #linkError)
+        && !(ld.link_demo_for_cross_target(#riscv64Linux, "org.zedpl.demo") is #linkError)
+        && !(ld.link_program_for_cross_target(
+            #riscv64Linux,
+            [65, 10],
+            [],
+            42,
+            "org.zedpl.demo",
+        ) is #linkError)
+        && match ld.link_all_eight_demos() {
+            #linkError -> false,
+            (szs, digs) -> szs.len == 8 && digs.len == 8 && szs.all(n -> n > 32),
+        };
+    ok_w && sp_ok && ok_r64 && ok_br && ok_jal && ok_call && ok_pcrel && ok_elf && ok_neg && ok_disp
+}
+
+/// Tests PE32+ COFF SEH `.pdata`/`.xdata` delegation via `abi/seh_cfi.zed` & `abi/seh_arm64.zed` and verifies
+/// emitted `.pdata`/`.xdata` inside linked x64 & ARM64 PE32+ executables.
+test_pe_seh_delegation_cfi_and_arm64() -> bool {
+    pr = [3, 5, 12];
+    po = [1, 2, 4];
+    xr = [6, 7];
+    xs = [32, 1048576];
+    xp = [16, 24];
+    x64_full = pt.pe_unwind_x64_with_saves(0x1000, 96, 0x2080, 24, 160, pr, po, 8, xr, xs, xp);
+    x64_ref = emit_win64_seh(0x1000, 96, 0x2080, 24, 160, pr, po, 8, xr, xs, xp);
+    ok_x64 = bytes_eq(
+        pt.pe_unwind_x64(8, 48, 1),
+        emit_win64_seh(0, 8, 0, 8, 48, [5], [1], 8, [], [], []).xdata,
+    )
+        && bytes_eq(
+            pt.pe_unwind_x64(11, 524288, 1),
+            emit_win64_seh(0, 11, 0, 11, 524288, [5], [1], 11, [], [], []).xdata,
+        )
+        && bytes_eq(x64_full.pdata, x64_ref.pdata)
+        && bytes_eq(x64_full.xdata, x64_ref.xdata)
+        && seh_struct_ok(x64_full, false, 0x1000, 96);
+    (_, _, _, _, ref_as) = build_win_arm64_seh_raw(0, 32, 0, 48, 0, 0, 0, true);
+    (_, _, _, _, ref_am) = build_win_arm64_seh_raw(0, 32, 0, 528, 0, 0, 0, true);
+    (_, _, _, _, ref_al) = build_win_arm64_seh_raw(0, 32, 0, 33024, 0, 0, 0, true);
+    a64_pk = pt.pe_unwind_arm64_with_saves(0x1000, 48, 0x2000, 64, 0, 2, 2, false);
+    a64_pk_ref = emit_win_arm64_seh_out(0x1000, 48, 0x2000, 64, 0, 2, 2, false);
+    a64_fl = pt.pe_unwind_arm64_with_saves(0x1000, 128, 0x2040, 4096, 32, 4, 2, true);
+    a64_fl_ref = emit_win_arm64_seh_out(0x1000, 128, 0x2040, 4096, 32, 4, 2, true);
+    ok_a64 = bytes_eq(pt.pe_unwind_arm64(32, 48, 1), ref_as)
+        && bytes_eq(pt.pe_unwind_arm64(32, 528, 1), ref_am)
+        && bytes_eq(pt.pe_unwind_arm64(32, 33024, 1), ref_al)
+        && a64_pk.is_packed_arm64
+        && bytes_eq(a64_pk.pdata, a64_pk_ref.pdata)
+        && seh_struct_ok(a64_pk, true, 0x1000, 48)
+        && !a64_fl.is_packed_arm64
+        && bytes_eq(a64_fl.pdata, a64_fl_ref.pdata)
+        && bytes_eq(a64_fl.xdata, a64_fl_ref.xdata)
+        && seh_struct_ok(a64_fl, true, 0x1000, 128);
+    pd_x = pt.pe_pdata(false, [0x2000, 0x1000], [0x2040, 0x1020], [0x3010, 0x3000]);
+    ref_px = lb.append(
+        emit_win64_seh(0x1000, 0x20, 0x3000, 0, 0, [], [], 0, [], [], []).pdata,
+        emit_win64_seh(0x2000, 0x40, 0x3010, 0, 0, [], [], 0, [], [], []).pdata,
+    );
+    pd_a = pt.pe_pdata(true, [0x2000, 0x1000], [0x2040, 0x1020], [0x3010, 0x3000]);
+    (_, _, _, pa0, _) = build_win_arm64_seh_raw(0x1000, 0x20, 0x3000, 0, 0, 0, 0, true);
+    (_, _, _, pa1, _) = build_win_arm64_seh_raw(0x2000, 0x40, 0x3010, 0, 0, 0, 0, true);
+    ok_pd = bytes_eq(pd_x, ref_px) && bytes_eq(pd_a, lb.append(pa0, pa1));
+    ok_pe_x64 = match pe_coff_link(demo_x64_windows()) {
+        #linkError -> false,
+        pe -> {
+            pd_rva = lb.read_u32(pe, T7[#pePdataShOff] + 12);
+            pd_raw = lb.read_u32(pe, T7[#pePdataShOff] + 20);
+            rd_rva = lb.read_u32(pe, T7[#peRdataShOff] + 12);
+            rd_raw = lb.read_u32(pe, T7[#peRdataShOff] + 20);
+            xd_rva = lb.read_u32(pe, pd_raw + 8);
+            lb.read_u32(pe, T7[#peDirExcOff]) == pd_rva
+                && lb.read_u32(pe, T7[#peDirExcOff] + 4) == 24
+                && lb.read_u32(pe, pd_raw) == 0x1000
+                && lb.read_u32(pe, pd_raw + 4) > 0x1000
+                && lb.read_u32(pe, pd_raw + 12) >= lb.read_u32(pe, pd_raw + 4)
+                && xd_rva >= rd_rva
+                && lb.gb(pe, rd_raw + (xd_rva - rd_rva)) == 1
+        },
+    };
+    ok_pe_a64 = match pe_coff_link(demo_a64_windows()) {
+        #linkError -> false,
+        pe -> {
+            pd_rva = lb.read_u32(pe, T7[#pePdataShOff] + 12);
+            pd_raw = lb.read_u32(pe, T7[#pePdataShOff] + 20);
+            rd_rva = lb.read_u32(pe, T7[#peRdataShOff] + 12);
+            rd_raw = lb.read_u32(pe, T7[#peRdataShOff] + 20);
+            xd_rva = lb.read_u32(pe, pd_raw + 4);
+            lb.read_u32(pe, T7[#peDirExcOff]) == pd_rva
+                && lb.read_u32(pe, T7[#peDirExcOff] + 4) == 16
+                && lb.read_u32(pe, pd_raw) == 0x1000
+                && lb.read_u32(pe, pd_raw + 8) > 0x1000
+                && bitAnd(xd_rva, 3) == 0
+                && xd_rva >= rd_rva
+                && bitAnd(lb.read_u32(pe, rd_raw + (xd_rva - rd_rva)), ARM64_SEH[#xdataEBit]) != 0
+        },
+    };
+    ok_x64 && ok_a64 && ok_pd && ok_pe_x64 && ok_pe_a64
+}
+
+/// Tests Mach-O 64 AArch64 `±128 MiB` long-branch veneer stub emission (`adrp x16; add x16; br x16`) for
+/// internal calls, import calls, multi-pass cascades, and `ADRP` overflow fail-closed rejection.
+test_macho64_a64_veneers() -> bool {
+    ok_reach = MACHO_A64_BRANCH_REACH == 134217728;
+    ok_demo = match macho64_link(demo_a64_macos(), "org.zedpl.demo") {
+        #linkError -> false,
+        bs -> lb.read_u32(bs, 0) == MACHO_HDR[#magic64] && lb.read_u32(bs, 4) == MACHO_HDR[#cpuTypeArm64],
+    };
+    m_code = lb.append(words_le([T7[#a64Bl], T7[#a64Bl], T7[#a64B]]), lb.fill(340, 0));
+    f_code = lb.append(words_le([T7[#a64Bl], T7[#a64Ret]]), lb.fill(248, 0));
+    im = ui
+        .unit_image_new(#aarch64)
+        .ui_add_atom("main", ui.UI_SEC[#text], m_code, 16, 0)
+        .ui_add_atom("far_fn", ui.UI_SEC[#text], f_code, 256, 0)
+        .ui_add_atom("ptr", ui.UI_SEC[#data], lb.push_u64([], 0), 8, 0)
+        .ui_add_import(ui.UI_LIB[#libsystem], "write", 0)
+        .ui_add_reloc(0, 0, ui.UI_RELOC[#a64Call26], 1, ui.UI_TGT[#atom], 0)
+        .ui_add_reloc(0, 4, ui.UI_RELOC[#a64Call26], 0, ui.UI_TGT[#atom], 4)
+        .ui_add_reloc(0, 8, ui.UI_RELOC[#a64Jump26], 0, ui.UI_TGT[#import], 0)
+        .ui_add_reloc(1, 0, ui.UI_RELOC[#a64Call26], 0, ui.UI_TGT[#atom], 348)
+        .ui_add_reloc(2, 0, ui.UI_RELOC[#a64Abs64], 1, ui.UI_TGT[#atom], 0)
+        .ui_add_root(2)
+        .ui_set_entry(0);
+    ok_ven = match macho64_link_with(im, "org.zedpl.ven", T7[#venLimit]) {
+        #linkError -> false,
+        mb -> {
+            base = MACHO_LAYOUT[#base];
+            t_off = MACHO_HDR_END;
+            t_va = base + t_off;
+            stubs_va = lb.read_u64_end(mb, T7[#moStubsAddrOff], true);
+            ven0_off = t_off + 352;
+            ven1_off = t_off + 368;
+            far_off = (t_off + 384 + 255) div 256 * 256;
+            far_va = base + far_off;
+            ven2_off = far_off + 256;
+            lb.read_u32(mb, 0) == MACHO_HDR[#magic64]
+                && lb.read_u32(mb, 4) == MACHO_HDR[#cpuTypeArm64]
+                && lb.read_u64_end(mb, T7[#moTextSizeOff], true) == far_off - t_off + 272
+                && dec_a64_br26(t_va, lb.read_u32(mb, t_off)) == base + ven0_off
+                && dec_a64_br26(t_va + 4, lb.read_u32(mb, t_off + 4)) == t_va + 4
+                && dec_a64_br26(t_va + 8, lb.read_u32(mb, t_off + 8)) == base + ven1_off
+                && dec_a64_br26(far_va, lb.read_u32(mb, far_off)) == base + ven2_off
+                && a64_veneer_targets(mb, ven0_off, base + ven0_off, far_va)
+                && a64_veneer_targets(mb, ven1_off, base + ven1_off, stubs_va)
+                && a64_veneer_targets(mb, ven2_off, base + ven2_off, t_va + 348)
+        },
+    };
+    ov_im = ui
+        .unit_image_new(#aarch64)
+        .ui_add_atom("main", ui.UI_SEC[#text], words_le([T7[#a64Bl]]), 4, 0)
+        .ui_add_reloc(0, 0, ui.UI_RELOC[#a64Call26], 0, ui.UI_TGT[#atom], T7[#far4G])
+        .ui_set_entry(0);
+    ok_reach && ok_demo && ok_ven && macho64_link(ov_im, "org.zedpl.ov") is #linkError
+}
+
+/// Checks container header magic and machine/CPU ID of an emitted executable for [slug].
+local cross_hdr_ok(slug: Utf8String, bs: [int]) -> bool = if bs.len < 64 { false } else if slug
+    == "x86_64-linux" { lb.gb(bs, 0) == 0x7F && lb.read_u16(bs, 18) == 62 } else if slug == "aarch64-linux" {
+    lb.gb(bs, 0) == 0x7F && lb.read_u16(bs, 18) == 183
+} else if slug == "riscv64-linux" {
+    lb.gb(bs, 0) == 0x7F && lb.read_u16(bs, 18) == rv.RV64_ELF[#emRiscv] && lb.read_u32(bs, 48) == 4
+} else if slug == "x86_64-macos" {
+    lb.read_u32(bs, 0) == MACHO_HDR[#magic64] && lb.read_u32(bs, 4) == MACHO_HDR[#cpuTypeX8664]
+} else if slug == "aarch64-macos" {
+    lb.read_u32(bs, 0) == MACHO_HDR[#magic64] && lb.read_u32(bs, 4) == MACHO_HDR[#cpuTypeArm64]
+} else if slug == "x86_64-windows" {
+    lb.gb(bs, 0) == PE_HDR[#dosMagicM] && lb.read_u16(bs, PE_HDR[#lfanew] + 4) == PE_HDR[#machineAmd64]
+} else if slug == "aarch64-windows" {
+    lb.gb(bs, 0) == PE_HDR[#dosMagicM] && lb.read_u16(bs, PE_HDR[#lfanew] + 4) == PE_HDR[#machineArm64]
+} else {
+    lb.gb(bs, 0) == WASM_BIN[#mag0] && lb.gb(bs, 1) == WASM_BIN[#mag1] && lb.gb(bs, 2) == WASM_BIN[#mag2]
+};
+
+/// Verifies `link_target_artifact` links [code] for [target] and matches expected container header [slug].
+local check_nat_link(
+    target: FullTarget,
+    code: [int],
+    strip: bool,
+    slug: Utf8String,
+) -> bool = match link_target_artifact(target, code, 0, strip) {
+    #ok(bs) -> cross_hdr_ok(slug, bs),
+    #err(_) -> false,
+};
+
+/// Tests `zedc_full/target_dispatch.zed` zero-SDK linker dispatch (`link_cross_executable_for_slug` across
+/// all 8 slugs + `link_target_artifact` across all 6 native targets + fail-closed errors).
+test_target_dispatch_zero_sdk_link() -> bool {
+    slugs = [
+        "x86_64-linux",
+        "aarch64-linux",
+        "riscv64-linux",
+        "x86_64-macos",
+        "aarch64-macos",
+        "x86_64-windows",
+        "aarch64-windows",
+        "wasm32-wasi",
+    ];
+    ok_slugs = loop i {
+        initial .ok = true;
+        while i < slugs.len && ok;
+        s = slugs[i];
+        ok' = match link_cross_executable_for_slug(s, [79, 75, 10], [], 7) {
+            #err(_) -> false,
+            #ok(bs) -> cross_hdr_ok(s, bs),
+        };
+    }.ok;
+    ok_clamp = link_cross_executable_for_slug("riscv64-linux", [], [], -5) is #ok(_)
+        && link_cross_executable_for_slug("riscv64-linux", [65], [], 300) is #ok(_)
+        && link_cross_executable_for_slug("sparc64-linux", [], [], 0) is #err(#unknownTarget(_));
+    x64_code = [0xB8, 42, 0, 0, 0, 0xC3];
+    a64_code = words_le([0x52800540, T7[#a64Ret]]);
+    ok_nat = check_nat_link(#x64LinuxElf, x64_code, false, "x86_64-linux")
+        && check_nat_link(#arm64LinuxElf, a64_code, true, "aarch64-linux")
+        && check_nat_link(#x64MacosMacho, x64_code, false, "x86_64-macos")
+        && check_nat_link(#arm64MacosMacho, a64_code, false, "aarch64-macos")
+        && check_nat_link(#x64WindowsPe, x64_code, false, "x86_64-windows")
+        && check_nat_link(#arm64WindowsPe, a64_code, false, "aarch64-windows")
+        && link_target_artifact(#x64LinuxElf, [], 9, false) is #ok(_)
+        && link_target_artifact(#arm64WindowsPe, [], 9, false) is #ok(_)
+        && link_target_artifact(#gpuCuda, x64_code, 0, false) is #err(#unsupportedCombination(_, _))
+        && link_target_artifact(#wasm32Wasi, [1, 2, 3], 0, false) is #err(#linkFailed(_));
+    ok_slugs && ok_clamp && ok_nat
+}
+
+/// Runs all `agy20b` zero-SDK RV64 / SEH / Mach-O AArch64 veneer / target-dispatch tests (`0` on full pass).
+main() -> int = (if test_rv64_relocs_and_elf64_link() then 0 else 1)
+    + (if test_pe_seh_delegation_cfi_and_arm64() then 0 else 2)
+    + (if test_macho64_a64_veneers() then 0 else 4)
+    + (if test_target_dispatch_zero_sdk_link() then 0 else 8);
