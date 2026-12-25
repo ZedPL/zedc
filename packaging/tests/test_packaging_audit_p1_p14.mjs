@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Empirical verification suite for Packaging, CI, & Installer Audit fixes:
-// P1, P2, P4, P5, P8, P9, P10, P11, P12, P13, P14.
+// P1, P2, P4, P5, P6, P8, P9, P10, P11, P12, P13, P14.
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -337,7 +337,24 @@ function parseYamlViaPython(filePath) {
     const postinstall = path.join(repoRoot, "packaging/scripts/postinstall.sh");
     const preremove = path.join(repoRoot, "packaging/scripts/preremove.sh");
 
-    // P11: Missing trailing newline in /etc/shells
+    // P11: Missing trailing newline in /etc/shells (e.g. /bin/fish without LF must never become /bin/fish/usr/bin/zedsh)
+    await fsp.writeFile(shellsFile, "/bin/sh\n/bin/fish", "utf8"); // NO trailing newline!
+    const rPostFish = await runCmd("sh", [postinstall], { env: { ...process.env, ZED_SHELLS_FILE: shellsFile } });
+    assert.equal(rPostFish.status, 0, `P11: postinstall failed on /bin/fish fixture: ${rPostFish.stderr}`);
+    const afterFish = await fsp.readFile(shellsFile, "utf8");
+    assert.equal(
+      afterFish,
+      "/bin/sh\n/bin/fish\n/usr/bin/zedsh\n",
+      `P11: /bin/fish without trailing LF must not concatenate with /usr/bin/zedsh; got ${JSON.stringify(afterFish)}`,
+    );
+
+    // P11: Empty /etc/shells should not get a leading blank line
+    await fsp.writeFile(shellsFile, "", "utf8");
+    const rPostEmpty = await runCmd("sh", [postinstall], { env: { ...process.env, ZED_SHELLS_FILE: shellsFile } });
+    assert.equal(rPostEmpty.status, 0, `P11: postinstall failed on empty fixture: ${rPostEmpty.stderr}`);
+    assert.equal(await fsp.readFile(shellsFile, "utf8"), "/usr/bin/zedsh\n", "P11: empty /etc/shells must not gain leading blank line");
+
+    // P11: Single-line missing trailing newline in /etc/shells
     await fsp.writeFile(shellsFile, "/bin/sh", "utf8"); // NO trailing newline!
     const rPost = await runCmd("sh", [postinstall], { env: { ...process.env, ZED_SHELLS_FILE: shellsFile } });
     assert.equal(rPost.status, 0, `P11: postinstall failed: ${rPost.stderr}`);
@@ -358,6 +375,14 @@ function parseYamlViaPython(filePath) {
     const rDebUpgrade = await runCmd("sh", [preremove, "upgrade"], { env: { ...process.env, ZED_SHELLS_FILE: shellsFile } });
     assert.equal(rDebUpgrade.status, 0);
     assert.equal(await fsp.readFile(shellsFile, "utf8"), "/bin/sh\n/usr/bin/zedsh\n", "P10: deb upgrade must preserve /usr/bin/zedsh");
+
+    // P10: Empty $1 or multi-version rpm upgrade ($1 = 2) must NOT remove /usr/bin/zedsh
+    const rNoArg = await runCmd("sh", [preremove], { env: { ...process.env, ZED_SHELLS_FILE: shellsFile } });
+    assert.equal(rNoArg.status, 0);
+    assert.equal(await fsp.readFile(shellsFile, "utf8"), "/bin/sh\n/usr/bin/zedsh\n", "P10: empty $1 must preserve /usr/bin/zedsh");
+    const rRpm2 = await runCmd("sh", [preremove, "2"], { env: { ...process.env, ZED_SHELLS_FILE: shellsFile } });
+    assert.equal(rRpm2.status, 0);
+    assert.equal(await fsp.readFile(shellsFile, "utf8"), "/bin/sh\n/usr/bin/zedsh\n", "P10: rpm upgrade ($1=2) must preserve /usr/bin/zedsh");
 
     // P10: RPM uninstall ($1 = 0) MUST remove /usr/bin/zedsh
     const rRpmUninstall = await runCmd("sh", [preremove, "0"], { env: { ...process.env, ZED_SHELLS_FILE: shellsFile } });
@@ -408,7 +433,10 @@ function parseYamlViaPython(filePath) {
   assert.ok(pkgPs1.includes('$EnvKey.SetValue("Path", $NewPath, $WriteKind)'), "P15: install.ps1 must write Path via RegistryKey.SetValue preserving ExpandString");
   assert.ok(!/SetEnvironmentVariable\(\s*"Path"/i.test(pkgPs1), "P15: install.ps1 must not call SetEnvironmentVariable(\"Path\", ...)");
   assert.ok(pkgPs1.includes("-split ';'"), "P13: install.ps1 must split PATH on ';'");
-  assert.ok(pkgPs1.includes("$LASTEXITCODE -ne 0"), "P13: install.ps1 must check native $LASTEXITCODE");
+  assert.ok(
+    pkgPs1.includes("$LASTEXITCODE -ne 0") || (pkgPs1.includes("$ExitCode = $LASTEXITCODE") && pkgPs1.includes("$ExitCode -ne 0")),
+    "P13: install.ps1 must check native $LASTEXITCODE",
+  );
 
   // Empirical P12 test: ZED_VERSION=0.9.1 (without v) normalizes to v0.9.1,
   // and broken zedc --version fails closed with glibc 2.34 note on Linux!
@@ -733,6 +761,43 @@ function parseYamlViaPython(filePath) {
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
+}
+
+// ============================================================================
+// P6: deploy-docs-firebase.yml refreshes API docs & playground WASM from the
+//     latest release (or builds/validates fresh) BEFORE npm test & Firebase deploy
+// ============================================================================
+{
+  const wfPath = path.join(repoRoot, ".github/workflows/deploy-docs-firebase.yml");
+  const wfText = await fsp.readFile(wfPath, "utf8");
+  const wfYaml = parseYamlViaPython(wfPath);
+  const deployJob = wfYaml.jobs?.deploy;
+  assert.ok(deployJob && Array.isArray(deployJob.steps), "P6: deploy-docs-firebase.yml must define jobs.deploy.steps");
+
+  const steps = deployJob.steps;
+  const refreshIdx = steps.findIndex(
+    (s) =>
+      (s.run || "").includes("scripts/update_docs_site_release.sh") &&
+      ((s.run || "").includes("releases/latest") || (s.run || "").includes("gh release")),
+  );
+  const testIdx = steps.findIndex((s) => (s.run || "").includes("npm test"));
+  const deployIdx = steps.findIndex((s) => (s.uses || "").startsWith("FirebaseExtended/action-hosting-deploy@"));
+
+  assert.ok(refreshIdx >= 0, "P6: deploy-docs-firebase.yml must include a latest-release API/playground refresh step");
+  assert.ok(testIdx > refreshIdx, "P6: docs refresh step must run BEFORE npm test verification");
+  assert.ok(deployIdx > testIdx, "P6: npm test verification must run BEFORE Firebase Hosting deploy");
+
+  const refreshRun = steps[refreshIdx].run || "";
+  assert.ok(refreshRun.includes("SHA256SUMS.txt") && refreshRun.includes("sha256sum -c"), "P6: release downloads must verify SHA256SUMS.txt");
+  assert.ok(refreshRun.includes("--zedc-bin") && refreshRun.includes("--wasi-wasm"), "P6: refresh step must pass downloaded zedc/wasi artifacts to update_docs_site_release.sh");
+  assert.ok(refreshRun.includes("chore/docs-sync-"), "P6: refresh step must support fallback to unmerged release docs-sync branch when release assets are absent");
+  assert.ok(
+    refreshRun.includes("scripts/update_docs_site_release.sh") && !/update_docs_site_release\.sh[^\n]*\|\|\s*true/.test(refreshRun),
+    "P6: refresh step must run update_docs_site_release.sh fail-closed",
+  );
+  assert.equal(wfYaml.permissions?.contents, "read", "P6: deploy-docs-firebase.yml must keep least-privilege contents: read");
+  assert.ok(wfText.length > 0);
+  console.log("PASS: P6 deploy-docs-firebase.yml latest-release API/playground freshness guard");
 }
 
 console.log("ALL_PACKAGING_AUDIT_P1_P14_TESTS_PASSED");
