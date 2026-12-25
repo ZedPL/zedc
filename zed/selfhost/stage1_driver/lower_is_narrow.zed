@@ -1,0 +1,496 @@
+//! Flow-sensitive `var.field is [not] Type` branch narrowing for `if` conditions in
+//! `zed/selfhost/stage1_driver/` (`PortCaps = []`).
+//!
+//! Pure module (`PortCaps = []`, zero recursion). Narrows tagged union-alias fields on `#agg` loop/record
+//! values, `#boxed(..., #record)`, and read-only field accesses on `#boxed(..., #struct)`.
+
+import bytes_util.{gi};
+import inst.{CC_E, CC_NE};
+import intern.interner.{interner_resolve_or_empty};
+import ir.{IR_AND, IR_CMP, IR_OR, TY_I64};
+import syntax.ast.{arena_expr, arena_stmt, arena_ty};
+import syntax.ast.expr_ops.{CallArg};
+import syntax.ast.ids.{ExprId, TypeId};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_block_param,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_open_block,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+};
+import stage1_driver.lower_box.{lookup_struct_layout, unbox_word_to_val};
+import stage1_driver.lower_call_typecheck.{s1_types_sound_compat};
+import stage1_driver.lower_frames.{
+    AggVal,
+    Emit,
+    IfThenFrame,
+    LowerFrame,
+    LowerRo,
+    LowerSt,
+    LowerVal,
+    Machine,
+};
+import stage1_driver.lower_is_ranges.{lookup_alias_int_ranges};
+import stage1_driver.lower_union.{s1_find_field_pos};
+import stage1_driver.rc_lower.{emit_load_tagged_pair};
+import stage1_driver.s1_type_res.{resolve_s1_type};
+import stage1_driver.s1_types.{S1Type, s1_type_is_tagged, s1_union_members_env};
+import stage1_driver.types.{StructLayout};
+
+/// Iteratively unwraps leading `#annotated` wrappers from [eid].
+local unwrap_annot(ro: LowerRo, eid: ExprId) -> ExprId = loop {
+    initial .cur = eid;
+    while arena_expr(ro.arena, cur) is #annotated(_);
+    cur' = match arena_expr(ro.arena, cur) { #annotated(a) -> a.expr, _ -> cur };
+}.cur;
+
+/// Extracts `(var_name, field_name)` from `var.field`, or `#none`.
+local extract_field_var(ro: LowerRo, eid: ExprId) -> (Utf8String, Utf8String) | #none = match arena_expr(
+    ro.arena,
+    unwrap_annot(ro, eid),
+) {
+    #field(ef) -> match arena_expr(ro.arena, unwrap_annot(ro, ef.receiver)) {
+        #name(sym) -> (interner_resolve_or_empty(ro.it, sym), interner_resolve_or_empty(ro.it, ef.field)),
+        _ -> #none,
+    },
+    _ -> #none,
+};
+
+/// Returns `true` iff [cond_eid] contains at least one `var.field is [not] T` test.
+local cond_has_field_is(ro: LowerRo, cond_eid: ExprId) -> bool = loop {
+    initial .stk: [ExprId] = [cond_eid];
+    initial .hit = false;
+    while stk.len > 0 && !hit;
+    (rest, eid) = match stk.pop() { p -> p };
+    (stk', hit') = match arena_expr(ro.arena, eid) {
+        #unary(u) -> (if u.op is #not then rest.push(u.operand) else rest, false),
+        #annotated(ann) -> (rest.push(ann.expr), false),
+        #binary(b) -> (if b.op is #and || b.op is #or then rest.push(b.rhs).push(b.lhs) else rest, false),
+        #is(ei) -> (rest, !(extract_field_var(ro, ei.expr) is #none)),
+        _ -> (rest, false),
+    };
+}.hit;
+
+/// Returns `true` iff [root_tid] includes an integer range refinement (`int[a..=b]` or range alias).
+local ty_has_int_range(ro: LowerRo, root_tid: TypeId) -> bool = loop {
+    initial .stk: [TypeId] = [root_tid];
+    initial .hit = false;
+    while stk.len > 0 && !hit;
+    (rest, tid) = match stk.pop() { p -> p };
+    (stk', hit') = match arena_ty(ro.arena, tid) {
+        #or(ms) -> (rest ++ ms, false),
+        #range(_) -> (rest, true),
+        _ -> (rest, !(lookup_alias_int_ranges(ro, tid) is #none)),
+    };
+}.hit;
+
+/// Returns `true` iff [mt] matches at least one expanded target member in [tms].
+local member_matches_any(ro: LowerRo, mt: S1Type, tms: [S1Type]) -> bool = loop j {
+    initial .hit = false;
+    while j < tms.len && !hit;
+    hit' = match tms[j] {
+        #atom(b) -> match mt { #atom(a) -> a == b, #atomVal(a, _) -> a == b, _ -> false },
+        #atomVal(b, _) -> match mt { #atomVal(a, _) -> a == b, #atom(a) -> a == b, _ -> false },
+        tm -> s1_types_sound_compat(ro.mod_env, mt, tm),
+    };
+}.hit;
+
+/// Computes the narrowed `S1Type` of [base_ty] after `is [not] tid` ([sub] = true for negated branch).
+local narrow_type_for_is(ro: LowerRo, base_ty: S1Type, tid: TypeId, sub: bool) -> S1Type = if sub
+    && ty_has_int_range(ro, tid) { base_ty } else {
+    ms = s1_union_members_env(ro.mod_env.aliases, base_ty);
+    if arena_ty(ro.arena, tid) is #anyAtom {
+        kept = loop k {
+            initial .o: [S1Type] = [];
+            while k < ms.len;
+            ia = ms[k] is #atom(_) || ms[k] is #atomVal(_, _);
+            o' = if if sub then !ia else ia then o.push(ms[k]) else o;
+        }.o;
+        if kept.len == 1 then kept[0] else if kept.len > 1 then #union(kept) else base_ty
+    } else {
+        me = ro.mod_env;
+        match resolve_s1_type(ro.arena, ro.it, me.struct_canon, me.aliases, me.alias_canon, tid) {
+            #unknownType(_) -> base_ty,
+            tty -> {
+                tms = s1_union_members_env(ro.mod_env.aliases, tty);
+                res = loop k {
+                    initial .o: [S1Type] = [];
+                    initial .ha = false;
+                    while k < ms.len;
+                    mt = ms[k];
+                    ha' = ha || mt is #any;
+                    mh = member_matches_any(ro, mt, tms);
+                    o' = if if sub then !mh else mh then o.push(mt) else o;
+                };
+                if res.o.len == 1 { res.o[0] } else if res.o.len > 1 {
+                    ku = #union(res.o);
+                    eq = s1_types_sound_compat(ro.mod_env, tty, ku)
+                        && s1_types_sound_compat(ro.mod_env, ku, tty);
+                    if !sub && tty is #alias(_) && eq then tty else ku
+                } else if !sub && res.ha { tty } else { base_ty }
+            },
+        }
+    }
+};
+
+/// Returns strictly narrowed `S1Type` for tagged [oty] under `is [not] tid`, or `#same` if unchanged.
+local narrow_tagged_strict(ro: LowerRo, oty: S1Type, tid: TypeId, sub: bool) -> S1Type
+    | #same = if !s1_type_is_tagged(oty) { #same } else {
+    rem = narrow_type_for_is(ro, oty, tid, sub);
+    if s1_types_sound_compat(ro.mod_env, oty, rem) && s1_types_sound_compat(ro.mod_env, rem, oty) {
+        #same
+    } else { rem }
+};
+
+/// Pushes child expressions of call [args] onto [stk0] and flags shorthand bare [vnm] uses.
+local push_args_u(ro: LowerRo, stk0: [ExprId], args: [CallArg], vnm: Utf8String, of0: bool) -> (
+    [ExprId],
+    bool,
+) {
+    lp = loop k {
+        initial .s = stk0;
+        initial .of = of0;
+        while k < args.len;
+        (s', of') = match args[k].value {
+            #none -> match args[k].label {
+                #none -> (s, of),
+                ls -> (s, of && interner_resolve_or_empty(ro.it, ls) != vnm),
+            },
+            ve -> (s.push(ve), of),
+        };
+    };
+    (lp.s, lp.of)
+}
+
+/// Scans [root_eid] iteratively returning `(reads_target_field, uses_var_only_via_struct_fields)`.
+local branch_var_field_usage(
+    ro: LowerRo,
+    root_eid: ExprId,
+    vnm: Utf8String,
+    tfnm: Utf8String,
+    sl: StructLayout,
+) -> (bool, bool) {
+    st = loop {
+        initial .stk: [ExprId] = [root_eid];
+        initial .rd = false;
+        initial .of = true;
+        while stk.len > 0;
+        (rest, eid) = match stk.pop() { p -> p };
+        (stk', rd', of') = match arena_expr(ro.arena, eid) {
+            (#int(_) | #rat(_) | #float(_) | #string(_) | #bool(_) | #atom(_) | #this) -> (rest, rd, of),
+            #name(sym) -> (rest, rd, of && interner_resolve_or_empty(ro.it, sym) != vnm),
+            #field(ef) -> match arena_expr(ro.arena, unwrap_annot(ro, ef.receiver)) {
+                #name(sym) -> if interner_resolve_or_empty(ro.it, sym) == vnm {
+                    fnm = interner_resolve_or_empty(ro.it, ef.field);
+                    (rest, rd || fnm == tfnm, of && sl.field_index.contains(fnm))
+                } else { (rest.push(ef.receiver), rd, of) },
+                _ -> (rest.push(ef.receiver), rd, of),
+            },
+            #unary(u) -> (rest.push(u.operand), rd, of),
+            #binary(b) -> (rest.push(b.lhs).push(b.rhs), rd, of),
+            #is(ei) -> (rest.push(ei.expr), rd, of),
+            #annotated(an) -> (rest.push(an.expr), rd, of),
+            #index(ix) -> (rest.push(ix.receiver).push(ix.index), rd, of),
+            (#tuple(es) | #array(es)) -> (rest ++ es, rd, of),
+            #call(c) -> match push_args_u(ro, rest.push(c.callee), c.args, vnm, of) { (s, o) -> (s, rd, o) },
+            #methodCall(mc) -> match push_args_u(ro, rest.push(mc.receiver), mc.args, vnm, of) {
+                (s, o) -> (s, rd, o),
+            },
+            #if(ife) -> {
+                s1 = rest.push(ife.cond).push(ife.then_branch);
+                (match ife.else_branch { #none -> s1, eb -> s1.push(eb) }, rd, of)
+            },
+            #block(blk) -> {
+                lp = loop k {
+                    initial .s = match blk.tail { #none -> rest, te -> rest.push(te) };
+                    initial .o = of;
+                    while k < blk.stmts.len;
+                    (s', o') = match arena_stmt(ro.arena, gi(blk.stmts, k, -1)) {
+                        #bind(sb) -> (s.push(sb.value), o),
+                        #expr(e) -> (s.push(e), o),
+                        #return(es) -> (s ++ es, o),
+                        _ -> (s, false),
+                    };
+                };
+                (lp.s, rd, lp.o)
+            },
+            #match(em) -> (
+                loop k {
+                    initial .s = rest.push(em.scrutinee);
+                    while k < em.arms.len;
+                    s0 = s.push(em.arms[k].body);
+                    s' = match em.arms[k].guard { #none -> s0, ge -> s0.push(ge) };
+                }.s,
+                rd,
+                of,
+            ),
+            #else(ee) -> (
+                loop k {
+                    initial .s = rest.push(ee.expr);
+                    while k < ee.arms.len;
+                    s' = s.push(ee.arms[k].body);
+                }.s,
+                rd,
+                of,
+            ),
+            _ -> (rest, rd, false),
+        };
+    };
+    (st.rd, st.of)
+}
+
+/// Replaces field [fnm] type inside [ag] with [rem] (and optionally its word slot with [new_w]).
+local patch_agg_field(ag: AggVal, fnm: Utf8String, rem: S1Type, has_w: bool, new_w: int) -> AggVal {
+    lp = loop k {
+        initial .ts: [S1Type] = [];
+        initial .ws: [int] = [];
+        while k < ag.slot_types.len;
+        hit = k < ag.slot_names.len && ag.slot_names[k] == fnm;
+        ts' = ts.push(if hit then rem else ag.slot_types[k]);
+        ws' = if has_w then ws.push(if hit then new_w else gi(ag.slots, k, 0)) else ws;
+    };
+    nty = match ag.ty { #record(rns, _) -> #record(rns, lp.ts), other -> other };
+    nf = if has_w then ag.fields.set(fnm, new_w) else ag.fields;
+    ns = if has_w then lp.ws else ag.slots;
+    ag with {
+        fields = nf,
+        field_types = ag.field_types.set(fnm, rem),
+        slots = ns,
+        slot_types = lp.ts,
+        ty = nty,
+    }
+}
+
+/// Applies one `var.fnm is [not] tid` field-narrowing fact onto [env] (`is_else` = no emit, require read).
+local apply_field_is_narrow(
+    ro: LowerRo,
+    em: Emit,
+    env: Map(Utf8String, LowerVal),
+    vnm: Utf8String,
+    fnm: Utf8String,
+    tid: TypeId,
+    sub: bool,
+    br_eid: ExprId,
+    is_else: bool,
+) -> (Emit, Map(Utf8String, LowerVal), bool) {
+    empty_sl = lookup_struct_layout(ro.mod_env, "");
+    match env.get(vnm) {
+        #agg(ag) -> if !ag.fields.contains(fnm) || !ag.field_types.contains(fnm) { (em, env, false) } else {
+            oty = ag.field_types.get(fnm);
+            match narrow_tagged_strict(ro, oty, tid, sub) {
+                #same -> (em, env, false),
+                rem -> if is_else && !branch_var_field_usage(ro, br_eid, vnm, fnm, empty_sl)[0] {
+                    (em, env, false)
+                } else if s1_type_is_tagged(rem) {
+                    (em, env.set(vnm, #agg(patch_agg_field(ag, fnm, rem, false, 0))), true)
+                } else if is_else { (em, env, false) } else {
+                    (b1, _tv, pv) = emit_load_tagged_pair(ro.mod_env, em.b, ag.fields.get(fnm), oty);
+                    nag = patch_agg_field(ag, fnm, rem, true, pv);
+                    (Emit(b: b1, exts: em.exts), env.set(vnm, #agg(nag)), true)
+                },
+            }
+        },
+        #boxed(ptr, #record(fns, ftys)) -> {
+            pos = s1_find_field_pos(fns, fnm);
+            if pos < 0 || pos >= ftys.len { (em, env, false) } else {
+                match narrow_tagged_strict(ro, ftys[pos], tid, sub) {
+                    #same -> (em, env, false),
+                    rem -> if !s1_type_is_tagged(rem)
+                        || is_else && !branch_var_field_usage(ro, br_eid, vnm, fnm, empty_sl)[0] {
+                        (em, env, false)
+                    } else { (em, env.set(vnm, #boxed(ptr, #record(fns, ftys.set(pos, rem)))), true) },
+                }
+            }
+        },
+        #boxed(ptr, #struct(sn)) -> {
+            sl = lookup_struct_layout(ro.mod_env, sn);
+            fp = sl.field_index.get(fnm) else #notFound -> -1;
+            if fp < 0 || fp >= sl.field_types.len { (em, env, false) } else {
+                match narrow_tagged_strict(ro, sl.field_types[fp], tid, sub) {
+                    #same -> (em, env, false),
+                    rem -> if !s1_type_is_tagged(rem) { (em, env, false) } else {
+                        (rt, of) = branch_var_field_usage(ro, br_eid, vnm, fnm, sl);
+                        if !rt || !of { (em, env, false) } else {
+                            nb = #boxed(ptr, #record(sl.fields, sl.field_types.set(fp, rem)));
+                            (em, env.set(vnm, nb), true)
+                        }
+                    },
+                }
+            }
+        },
+        _ -> (em, env, false),
+    }
+}
+
+/// Narrows `#name` and `#field` `is` facts from [cond_eid] onto [env] for a `then` or `else` branch.
+local narrow_env_for_cond(
+    ro: LowerRo,
+    em: Emit,
+    env: Map(Utf8String, LowerVal),
+    cond_eid: ExprId,
+    is_else: bool,
+    br_eid: ExprId,
+    blocked: Set(Utf8String),
+) -> (Emit, Map(Utf8String, LowerVal), bool) {
+    st = loop {
+        initial .stk: [(ExprId, bool)] = [(cond_eid, is_else)];
+        initial .cur = em;
+        initial .e = env;
+        initial .chg = false;
+        while stk.len > 0;
+        (rest, item) = match stk.pop() { p -> p };
+        (eid, pol) = item;
+        (stk', cur', e', chg') = match arena_expr(ro.arena, eid) {
+            #unary(u) -> (if u.op is #not then rest.push((u.operand, !pol)) else rest, cur, e, chg),
+            #annotated(an) -> (rest.push((an.expr, pol)), cur, e, chg),
+            #binary(b) -> {
+                s2 = if !pol && b.op is #and || pol && b.op is #or {
+                    rest.push((b.rhs, pol)).push((b.lhs, pol))
+                } else { rest };
+                (s2, cur, e, chg)
+            },
+            #is(ei) -> {
+                sub = if pol then !ei.negated else ei.negated;
+                match extract_field_var(ro, ei.expr) {
+                    (vnm, fnm) -> if blocked.contains(vnm) { (rest, cur, e, chg) } else {
+                        (c2, e2, c) = apply_field_is_narrow(
+                            ro,
+                            cur,
+                            e,
+                            vnm,
+                            fnm,
+                            ei.ty,
+                            sub,
+                            br_eid,
+                            is_else,
+                        );
+                        (rest, c2, e2, chg || c)
+                    },
+                    #none -> if is_else { (rest, cur, e, chg) } else {
+                        match arena_expr(ro.arena, unwrap_annot(ro, ei.expr)) {
+                            #name(sym) -> {
+                                nm = interner_resolve_or_empty(ro.it, sym);
+                                match e.get(nm) {
+                                    #tagged(tv, pv, bty) -> {
+                                        rem = narrow_type_for_is(ro, bty, ei.ty, sub);
+                                        if s1_type_is_tagged(rem) {
+                                            (rest, cur, e.set(nm, #tagged(tv, pv, rem)), chg)
+                                        } else {
+                                            (c2, ulv) = unbox_word_to_val(ro.mod_env, cur, pv, rem);
+                                            (rest, c2, e.set(nm, ulv), chg)
+                                        }
+                                    },
+                                    _ -> (rest, cur, e, chg),
+                                }
+                            },
+                            _ -> (rest, cur, e, chg),
+                        }
+                    },
+                }
+            },
+            _ -> (rest, cur, e, chg),
+        };
+    };
+    (st.cur, st.e, st.chg)
+}
+
+/// Finds the enclosing `#ifCond` index directly beneath trailing boolean completion frames, or `< 0`.
+local find_enclosing_field_ifcond(ro: LowerRo, frames: [LowerFrame]) -> int = loop {
+    initial .idx = frames.len - 1;
+    initial .found = -1;
+    while idx >= 0 && found == -1;
+    (idx', found') = match frames[idx] {
+        #ifCond(ife, _) -> (idx, if cond_has_field_is(ro, ife.cond) then idx else -2),
+        (#unary(#not) | #logCt(_, _) | #logJoin(_, _, _, _)) -> (idx - 1, found),
+        _ -> (idx, -2),
+    };
+}.found;
+
+/// Folds trailing `#unary(#not)`, `#logCt`, and `#logJoin` frames down to [if_idx] onto `(b0, v0)`.
+local fold_bool_frames(b0: IrBuilder, frames: [LowerFrame], if_idx: int, v0: int) -> (IrBuilder, int) {
+    st = loop {
+        initial .b = b0;
+        initial .v = v0;
+        initial .k = frames.len - 1;
+        while k > if_idx;
+        (bz, z) = irb_const_i64(b, 0);
+        (b', v') = match frames[k] {
+            #unary(#not) -> irb_emit(bz, IR_CMP, TY_I64, v, z, CC_E, 0, 0),
+            #logCt(is_and, vl) -> {
+                (b1, bl) = irb_emit(bz, IR_CMP, TY_I64, vl, z, CC_NE, 0, 0);
+                (b2, br) = irb_emit(b1, IR_CMP, TY_I64, v, z, CC_NE, 0, 0);
+                irb_emit(b2, if is_and then IR_AND else IR_OR, TY_I64, bl, br, 0, 0, 0)
+            },
+            #logJoin(is_and, br_idx, j_short, v_short) -> {
+                (b1, bn) = irb_emit(bz, IR_CMP, TY_I64, v, z, CC_NE, 0, 0);
+                (b2, j_rhs) = irb_emit_jmp_placeholder(b1);
+                (b3, j_other, v_other) = if is_and {
+                    (by, _fb) = irb_open_block(irb_patch_br_else(b2, br_idx, b2.block_start.len));
+                    (bw, zf) = irb_const_i64(by, 0);
+                    (bu, jf) = irb_emit_jmp_placeholder(bw);
+                    (bu, jf, zf)
+                } else { (b2, j_short, v_short) };
+                (bj0, jblk) = irb_open_block(b3);
+                (bj1, pv) = irb_block_param(bj0);
+                bj2 = irb_patch_jmp_phi(bj1, j_rhs, jblk, [pv], [bn]);
+                (irb_patch_jmp_phi(bj2, j_other, jblk, [pv], [v_other]), pv)
+            },
+            _ -> (b, v),
+        };
+        k' = k - 1;
+    };
+    (st.b, st.v)
+}
+
+/// Returns `(can_narrow_else, blocked_loop_vars)` so `#restoreEnv` never shadows live primed loop vars.
+local else_narrow_guard(st: LowerSt) -> (bool, Set(Utf8String)) = if !st.in_loop { (true, Set()) } else {
+    lp = loop k {
+        initial .ok = true;
+        initial .blk: Set(Utf8String) = Set();
+        while k < st.loop_vars.len;
+        lvn = st.loop_vars[k];
+        blk' = blk.insert(lvn);
+        ok' = ok && !st.env.contains(lvn ++ "'");
+    };
+    (lp.ok, lp.blk)
+};
+
+/// Completes a pending `#ifCond` when an `is` test finishes directly beneath a field-narrowing `if` cond.
+try_step_field_is_if(ro: LowerRo, m: Machine, vs: [LowerVal], em1: Emit, out_v: int) -> Machine | #noFieldIf {
+    if_idx = find_enclosing_field_ifcond(ro, m.frames);
+    if if_idx < 0 { #noFieldIf } else {
+        match m.frames[if_idx] {
+            #ifCond(ife, in_tail) -> {
+                (b_c, cond_v) = fold_bool_frames(em1.b, m.frames, if_idx, out_v);
+                (b_br, br_idx) = irb_emit_br_placeholder(b_c, cond_v, b_c.block_start.len);
+                (b_t, _tb) = irb_open_block(b_br);
+                oe = m.st.env;
+                e0 = Emit(b: b_t, exts: em1.exts);
+                (em_t, t_env, _tc) = narrow_env_for_cond(ro, e0, oe, ife.cond, false, ife.then_branch, Set());
+                ee = match ife.else_branch { #none -> -1, eb -> eb };
+                (e_ok, blks) = else_narrow_guard(m.st);
+                (_ee, e_env, e_chg) = if ee >= 0 && e_ok {
+                    narrow_env_for_cond(ro, em_t, oe, ife.cond, true, ee, blks)
+                } else { (em_t, oe, false) };
+                tf = IfThenFrame(
+                    br_idx:,
+                    cond_eid: ife.cond,
+                    base_env: if e_chg then e_env else oe,
+                    base_primed: m.st.primed,
+                    base_written: m.st.primed_written,
+                    else_branch: ife.else_branch,
+                    in_tail:,
+                );
+                bfs = m.frames.slice(0, if_idx);
+                fs = (if e_chg then bfs.push(#restoreEnv(oe)) else bfs).push(#ifThen(tf));
+                st2 = m.st with { b = em_t.b, exts = em_t.exts, env = t_env, terminated = false };
+                m with { st = st2, vals = vs, frames = fs.push(#eval(ife.then_branch, in_tail)) }
+            },
+            _ -> #noFieldIf,
+        }
+    }
+}

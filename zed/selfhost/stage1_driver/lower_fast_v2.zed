@@ -1,0 +1,412 @@
+//! Pure PMU-driven AST->Low-ZIR fast-lowering helpers (`PortCaps = []`) for `lower_ops`, `lower_ops_ext`, and
+//! `lower_loop_fast` (5-level static range classifier, canonical bool, fast div/mod, range fusion).
+
+PortCaps = [];
+
+import bytes_util.{gi, si};
+import inst.{CC};
+import intern.interner.{interner_resolve_or_empty};
+import ir.{IR, TY};
+import lower_bigint.{IR_INT_CHECKED};
+import syntax.ast.{arena_expr};
+import syntax.ast.ids.{ExprId};
+import stage1_driver.ir_build.{IrBuilder, irb_const_i64, irb_emit, irb_load_i64};
+import stage1_driver.lower_box_ext.{lbe_const_of, lbe_emit_int_cmp, lbe_invert_int_cc, lbe_is_non_bi_imm};
+import stage1_driver.lower_frames.{LowerRo, LowerVal};
+import stage1_driver.types.{parse_int_lit_signed};
+
+/// Symmetric two's-complement range bounds `[-2^B, 2^B - 1]` (classes `>= 2` strictly exclude `BI_TAG`).
+local RNG_K = {
+    #c5Lo -> -67108864,
+    #c5Hi -> 67108863,
+    #c4Lo -> -1073741824,
+    #c4Hi -> 1073741823,
+    #c3Lo -> -34359738368,
+    #c3Hi -> 34359738367,
+    #c2Lo -> -1152921504606846976,
+    #c2Hi -> 1152921504606846975,
+    #u31Max -> 2147483647,
+};
+
+local min2(a: int, b: int) -> int = if a < b then a else b;
+
+local const_range_cls(cv: int) -> int = if cv >= RNG_K[#c5Lo] && cv <= RNG_K[#c5Hi] { 5 } else if cv
+    >= RNG_K[#c4Lo]
+    && cv <= RNG_K[#c4Hi] { 4 } else if cv >= RNG_K[#c3Lo] && cv <= RNG_K[#c3Hi] { 3 } else if cv
+    >= RNG_K[#c2Lo]
+    && cv <= RNG_K[#c2Hi] { 2 } else if lbe_is_non_bi_imm(cv) { 1 } else { 0 };
+
+local is_c1_val(b: IrBuilder, v: int) -> bool = v >= 0
+    && v < b.ops.len
+    && gi(b.ops, v, -1) == IR[#const_i64]
+    && gi(b.imm, v, 0) == 1;
+
+/// Collects non-self incoming `phi_srcs` for a closed `IR_BLOCK_PARAM` (`>= 2` total patched edges).
+local closed_phi_srcs(b: IrBuilder, v: int) -> [int] {
+    st = loop k {
+        initial .cnt = 0;
+        initial .srcs: [int] = [];
+        while k < b.phi_dsts.len && srcs.len < 8;
+        if gi(b.phi_dsts, k, -1) == v {
+            s = gi(b.phi_srcs, k, -1);
+            (cnt', srcs') = (cnt + 1, if s != v then srcs.push(s) else srcs);
+        };
+    };
+    if st.cnt >= 2 && st.srcs.len > 0 && st.srcs.len < 8 then st.srcs else []
+}
+
+/// Returns `true` iff SSA vreg [v] is statically guaranteed to evaluate strictly to `0` or `1`.
+is_canon_bool_01(b: IrBuilder, v: int) -> bool {
+    st = loop step {
+        initial .wl: [int] = [v];
+        initial .ok = true;
+        while step < 24 && wl.len > 0 && ok;
+        cur = gi(wl, wl.len - 1, -1);
+        rest = wl.slice(0, wl.len - 1);
+        op = if cur >= 0 && cur < b.ops.len then gi(b.ops, cur, -1) else -1;
+        im = if op >= 0 then gi(b.imm, cur, 0) else -1;
+        (wl', ok') = if op == IR[#cmp] || op == IR[#fcmp] || op == IR[#const_i64] && (im == 0 || im == 1) {
+            (rest, true)
+        } else if op == IR[#and] && im == 0 {
+            (u0, u1) = (gi(b.a0, cur, -1), gi(b.a1, cur, -1));
+            if is_c1_val(b, u0) || is_c1_val(b, u1) then (rest, true) else (rest.push(u0).push(u1), true)
+        } else if (op == IR[#or] || op == IR[#xor]) && im == 0 {
+            (rest.push(gi(b.a0, cur, -1)).push(gi(b.a1, cur, -1)), true)
+        } else if op == IR[#select] {
+            (rest.push(gi(b.a1, cur, -1)).push(gi(b.a2, cur, -1)), true)
+        } else if op == IR[#block_param] && gi(b.types, cur, -1) == TY[#i64] {
+            ps = closed_phi_srcs(b, cur);
+            if ps.len == 0 { (rest, false) } else {
+                (
+                    loop j {
+                        initial .w = rest;
+                        while j < ps.len;
+                        w' = w.push(gi(ps, j, -1));
+                    }.w,
+                    true,
+                )
+            }
+        } else { (rest, false) };
+    };
+    st.ok && st.wl.len == 0
+}
+
+local mget(m: Map(int, int), k: int) -> int = match m.get(k) { #notFound -> 0, x -> x };
+
+local range_step_cls(b: IrBuilder, cs: Map(int, int), memo: Map(int, int), v: int) -> int {
+    (vk, cv) = lbe_const_of(b, cs, v);
+    if vk { const_range_cls(cv) } else {
+        op = if v >= 0 && v < b.ops.len then gi(b.ops, v, -1) else -1;
+        im = if op >= 0 then gi(b.imm, v, 0) else -1;
+        (u0, u1) = (if op >= 0 then gi(b.a0, v, -1) else -1, if op >= 0 then gi(b.a1, v, -1) else -1);
+        (c0, c1) = (mget(memo, u0), mget(memo, u1));
+        if op == IR[#cmp] || op == IR[#fcmp] || op == IR[#popcnt] || op == IR[#lzcnt] || op == IR[#tzcnt] {
+            5
+        } else if op == IR[#and] && im == 0 {
+            (k0, v0) = lbe_const_of(b, cs, u0);
+            (k1, v1) = lbe_const_of(b, cs, u1);
+            mc = if k1 && v1 >= 0 && v1 <= RNG_K[#c2Hi] { const_range_cls(v1) } else if k0
+                && v0 >= 0
+                && v0 <= RNG_K[#c2Hi] { const_range_cls(v0) } else { 0 };
+            bc = if min2(c0, c1) >= 2 then min2(c0, c1) else 0;
+            if mc > bc then mc else bc
+        } else if (op == IR[#or] || op == IR[#xor]) && im == 0 {
+            if min2(c0, c1) >= 2 then min2(c0, c1) else 0
+        } else if (op == IR[#sar] || op == IR[#shr]) && im == 0 && c0 >= 1 {
+            (kk, sh) = lbe_const_of(b, cs, u1);
+            eff = if op == IR[#shr] then sh - 1 else sh;
+            if !kk || sh < 0 || sh > 63 { 0 } else if eff >= 37 { 5 } else if eff >= 33 { 4 } else if eff
+                >= 28 { 3 } else if eff >= 3 { 2 } else { 0 }
+        } else if op == IR[#shl] && im == 0 && c0 >= 3 {
+            (kk, sh) = lbe_const_of(b, cs, u1);
+            if !kk || sh < 0 || sh > 24 { 0 } else if c0 >= 5 && sh <= 8 { 3 } else { 2 }
+        } else if (op == IR[#add] || op == IR[#sub] || op == IR[#neg]) && im == 0 {
+            m = if op == IR[#neg] then c0 else min2(c0, c1);
+            if m >= 2 then m - 1 else 0
+        } else if op == IR[#mul] && im == 0 {
+            if c0 >= 5 && c1 >= 4 || c1 >= 5 && c0 >= 4 { 2 } else if c0 >= 4 && c1 >= 4
+                || c0 >= 5 && c1 >= 3
+                || c1 >= 5 && c0 >= 3 { 1 } else { 0 }
+        } else if op == IR[#select] {
+            min2(mget(memo, gi(b.a1, v, -1)), mget(memo, gi(b.a2, v, -1)))
+        } else if op == IR[#block_param] && gi(b.types, v, -1) == TY[#i64] {
+            ps = closed_phi_srcs(b, v);
+            if ps.len == 0 { 0 } else {
+                loop j {
+                    initial .mc = 5;
+                    while j < ps.len && mc > 0;
+                    mc' = min2(mc, mget(memo, gi(ps, j, -1)));
+                }.mc
+            }
+        } else { 0 }
+    }
+}
+
+local push_range_deps(b: IrBuilder, v: int, wl: [int], dep: [int], d: int) -> ([int], [int]) {
+    op = if v >= 0 && v < b.ops.len then gi(b.ops, v, -1) else -1;
+    im = if op >= 0 then gi(b.imm, v, 0) else -1;
+    if d >= 5 || op < 0 { (wl, dep) } else if (op == IR[#and]
+        || op == IR[#or]
+        || op == IR[#xor]
+        || op == IR[#add]
+        || op == IR[#sub]
+        || op == IR[#mul])
+        && im == 0 {
+        (wl.push(gi(b.a0, v, -1)).push(gi(b.a1, v, -1)), dep.push(d + 1).push(d + 1))
+    } else if (op == IR[#sar] || op == IR[#shr] || op == IR[#shl] || op == IR[#neg]) && im == 0 {
+        (wl.push(gi(b.a0, v, -1)), dep.push(d + 1))
+    } else if op == IR[#select] {
+        (wl.push(gi(b.a1, v, -1)).push(gi(b.a2, v, -1)), dep.push(d + 1).push(d + 1))
+    } else if op == IR[#block_param] && gi(b.types, v, -1) == TY[#i64] {
+        ps = closed_phi_srcs(b, v);
+        st = loop j {
+            initial .w = wl;
+            initial .dp = dep;
+            while j < ps.len;
+            (w', dp') = (w.push(gi(ps, j, -1)), dp.push(d + 1));
+        };
+        (st.w, st.dp)
+    } else { (wl, dep) }
+}
+
+/// Sound 5-level static integer range classifier (iterative, zero recursion): `5: |v|<2^26`, `4: |v|<2^30`,
+/// `3: |v|<2^35`, `2: |v|<2^60`, `1: non-BigInt i64`, `0: unknown`.
+nf_vreg_range_cls(b: IrBuilder, cs: Map(int, int), root: int) -> int {
+    st = loop step {
+        initial .wl: [int] = [root];
+        initial .dep: [int] = [0];
+        initial .seen: Set(int) = Set();
+        initial .memo: Map(int, int) = Map();
+        while step < 64 && wl.len > 0;
+        idx = wl.len - 1;
+        (cur, d) = (gi(wl, idx, -1), gi(dep, idx, 6));
+        if memo.contains(cur) {
+            (wl', dep') = (wl.slice(0, idx), dep.slice(0, idx));
+        } else if seen.contains(cur) || d >= 5 {
+            (wl', dep', memo') = (
+                wl.slice(0, idx),
+                dep.slice(0, idx),
+                memo.set(cur, range_step_cls(b, cs, memo, cur)),
+            );
+        } else {
+            (w2, d2) = push_range_deps(b, cur, wl, dep, d);
+            (wl', dep', seen') = (w2, d2, seen.insert(cur));
+        };
+    };
+    mget(st.memo, root)
+}
+
+local fits_i31_mag(b: IrBuilder, cs: Map(int, int), v: int) -> bool {
+    (vk, cv) = lbe_const_of(b, cs, v);
+    lim = RNG_K[#u31Max];
+    if vk { cv >= 0 - lim && cv <= lim } else if v >= 0
+        && v < b.ops.len
+        && gi(b.ops, v, -1) == IR[#and]
+        && gi(b.imm, v, 1) == 0 {
+        (k0, v0) = lbe_const_of(b, cs, gi(b.a0, v, -1));
+        (k1, v1) = lbe_const_of(b, cs, gi(b.a1, v, -1));
+        k0 && v0 >= 0 && v0 <= lim || k1 && v1 >= 0 && v1 <= lim
+    } else { false }
+}
+
+/// Returns `true` iff `ar(vl, vr)` (`IR_ADD`/`IR_SUB`/`IR_MUL`) is statically overflow-free & non-BigInt.
+nf_arith_is_safe(b: IrBuilder, cs: Map(int, int), ar: int, vl: int, vr: int) -> bool {
+    (rl, rr) = (nf_vreg_range_cls(b, cs, vl), nf_vreg_range_cls(b, cs, vr));
+    if ar == IR[#mul] {
+        rl >= 4 && rr >= 4
+            || rl >= 5 && rr >= 3
+            || rr >= 5 && rl >= 3
+            || fits_i31_mag(b, cs, vl) && fits_i31_mag(b, cs, vr)
+    } else { rl >= 2 && rr >= 2 }
+}
+
+/// Returns `true` iff [v] is provably in `[0, max_hi]` and non-BigInt.
+nf_is_nonneg_bounded(b: IrBuilder, cs: Map(int, int), v: int, max_hi: int) -> bool {
+    (vk, cv) = lbe_const_of(b, cs, v);
+    if vk { cv >= 0 && cv <= max_hi } else {
+        op = if v >= 0 && v < b.ops.len then gi(b.ops, v, -1) else -1;
+        im = if op >= 0 then gi(b.imm, v, 0) else -1;
+        if op == IR[#cmp] || op == IR[#fcmp] || op == IR[#popcnt] || op == IR[#lzcnt] || op == IR[#tzcnt] {
+            max_hi >= 64
+        } else if op == IR[#and] && im == 0 {
+            (k0, v0) = lbe_const_of(b, cs, gi(b.a0, v, -1));
+            (k1, v1) = lbe_const_of(b, cs, gi(b.a1, v, -1));
+            k0 && v0 >= 0 && v0 <= max_hi || k1 && v1 >= 0 && v1 <= max_hi
+        } else if op == IR[#shr] && im == 0 && nf_vreg_range_cls(b, cs, gi(b.a0, v, -1)) >= 1 {
+            (kk, sh) = lbe_const_of(b, cs, gi(b.a1, v, -1));
+            kk && sh <= 63 && (sh >= 29 && max_hi >= RNG_K[#c3Hi] || sh >= 4 && max_hi >= RNG_K[#c2Hi])
+        } else { false }
+    }
+}
+
+/// Emits an integer comparison with constant/identity folding and 5-level unchecked non-BigInt lowering.
+nf_emit_int_cmp(b: IrBuilder, cs: Map(int, int), is_cs: bool, cc: int, vl: int, vr: int) -> (
+    IrBuilder,
+    Map(int, int),
+    int,
+) {
+    (b1, c2, out) = lbe_emit_int_cmp(b, cs, is_cs, cc, vl, vr);
+    if !is_cs
+        && out >= 0
+        && out < b1.ops.len
+        && gi(b1.ops, out, -1) == IR[#cmp]
+        && gi(b1.imm, out, 0) == IR_INT_CHECKED
+        && nf_vreg_range_cls(b, cs, vl) >= 1
+        && nf_vreg_range_cls(b, cs, vr) >= 1 { (b1 with { imm = si(b1.imm, out, 0) }, c2, out) } else {
+        (b1, c2, out)
+    }
+}
+
+/// Emits unary boolean `!v`, folding double negation `!(x == 0) -> x` for canonical `0/1` bools and inverting
+/// unchecked `IR_CMP` condition codes outside `@cryptosafe`.
+nf_emit_bool_not(b: IrBuilder, cs: Map(int, int), is_cs: bool, v: int) -> (IrBuilder, int) {
+    is_c = !is_cs && v >= 0 && v < b.ops.len && gi(b.ops, v, -1) == IR[#cmp] && gi(b.imm, v, 1) == 0;
+    (ua0, ua1, ucc) = if is_c then (gi(b.a0, v, -1), gi(b.a1, v, -1), gi(b.a2, v, -1)) else (-1, -1, -1);
+    (k0, c0) = if is_c then lbe_const_of(b, cs, ua0) else (false, 1);
+    (k1, c1) = if is_c then lbe_const_of(b, cs, ua1) else (false, 1);
+    if is_c && ucc == CC[#e] && k1 && c1 == 0 && is_canon_bool_01(b, ua0) { (b, ua0) } else if is_c
+        && ucc == CC[#e]
+        && k0
+        && c0 == 0
+        && is_canon_bool_01(b, ua1) { (b, ua1) } else {
+        inv = if is_c then lbe_invert_int_cc(ucc) else -1;
+        if inv >= 0 { irb_emit(b, IR[#cmp], TY[#i64], ua0, ua1, inv, 0, 0) } else {
+            (b1, z) = irb_const_i64(b, 0);
+            irb_emit(b1, IR[#cmp], TY[#i64], v, z, CC[#e], 0, 0)
+        }
+    }
+}
+
+/// Emits single unchecked `IR_DIV`/`IR_MOD` when `!is_cs`, `vl in [0, 2^60-1]`, and `vr` is a pos const.
+nf_try_fast_div_mod(b: IrBuilder, cs: Map(int, int), is_cs: bool, is_div: bool, vl: int, vr: int) -> (
+    IrBuilder,
+    int,
+)
+    | #none = if is_cs { #none } else {
+    (rk, cr) = lbe_const_of(b, cs, vr);
+    if rk && cr > 0 && cr <= RNG_K[#c2Hi] && nf_is_nonneg_bounded(b, cs, vl, RNG_K[#c2Hi]) {
+        irb_emit(b, if is_div then IR[#div] else IR[#mod], TY[#i64], vl, vr, 0, 0, 0)
+    } else { #none }
+};
+
+/// Parses a signed integer literal AST node in `[-2^30, 2^30 - 1]`, or `#none`.
+nf_parse_small_int_ast(ro: LowerRo, eid: ExprId) -> int | #none = match arena_expr(ro.arena, eid) {
+    #int(sym) -> match parse_int_lit_signed(interner_resolve_or_empty(ro.it, sym), false) {
+        #badInt -> #none,
+        n -> if n >= RNG_K[#c4Lo] && n <= RNG_K[#c4Hi] then n else #none,
+    },
+    #unary(un) -> if un.op is #neg {
+        match arena_expr(ro.arena, un.operand) {
+            #int(sym) -> match parse_int_lit_signed(interner_resolve_or_empty(ro.it, sym), true) {
+                #badInt -> #none,
+                n -> if n >= RNG_K[#c4Lo] && n <= RNG_K[#c4Hi] then n else #none,
+            },
+            _ -> #none,
+        }
+    } else { #none },
+    _ -> #none,
+};
+
+local match_ge_lo_cmp(b: IrBuilder, vl: int) -> (int, int) | #none = if vl < 0
+    || vl >= b.ops.len
+    || gi(b.ops, vl, -1) != IR[#cmp]
+    || gi(b.secret, vl, 0) != 0 { #none } else {
+    (u0, u1, cc) = (gi(b.a0, vl, -1), gi(b.a1, vl, -1), gi(b.a2, vl, -1));
+    c0_ok = u0 >= 0 && u0 < b.ops.len && gi(b.ops, u0, -1) == IR[#const_i64];
+    c1_ok = u1 >= 0 && u1 < b.ops.len && gi(b.ops, u1, -1) == IR[#const_i64];
+    (xv, lo, ok) = if c1_ok && cc == CC[#ge] { (u0, gi(b.imm, u1, 0), true) } else if c1_ok && cc == CC[#g] {
+        (u0, gi(b.imm, u1, 0) + 1, true)
+    } else if c0_ok && cc == CC[#le] { (u1, gi(b.imm, u0, 0), true) } else if c0_ok && cc == CC[#l] {
+        (u1, gi(b.imm, u0, 0) + 1, true)
+    } else { (-1, 0, false) };
+    if ok && xv >= 0 && gi(b.secret, xv, 0) == 0 && lo >= RNG_K[#c4Lo] && lo <= RNG_K[#c4Hi] then (
+        xv,
+        lo,
+    ) else #none
+};
+
+local match_arr_len_ast(ro: LowerRo, b: IrBuilder, env: Map(Utf8String, LowerVal), eid: ExprId) -> (int, int)
+    | #none = match arena_expr(ro.arena, eid) {
+    #field(fld) -> if interner_resolve_or_empty(ro.it, fld.field) != "len" { #none } else {
+        match arena_expr(ro.arena, fld.receiver) {
+            #name(asym) -> match env.get(interner_resolve_or_empty(ro.it, asym)) {
+                #arr(ap, _, slen) -> if gi(b.secret, ap, 0) == 0 then (ap, slen) else #none,
+                #val(ap, #array(_)) -> if gi(b.secret, ap, 0) == 0 then (ap, -1) else #none,
+                _ -> #none,
+            },
+            _ -> #none,
+        }
+    },
+    _ -> #none,
+};
+
+local vreg_in_env(env: Map(Utf8String, LowerVal), v: int) -> bool {
+    vs = env.values;
+    loop k {
+        initial .hit = false;
+        while k < vs.len && !hit;
+        hit' = match vs[k] { #val(x, _) -> x == v, #tagged(t, p, _) -> t == v || p == v, _ -> false };
+    }.hit
+}
+
+/// Fuses `x >= lo && x < hi` / `x >= lo && x <= hi` / `x >= 0 && x < arr.len` into ONE unchecked unsigned
+/// compare (`x <u hi` or `(x - lo) <=u (hi - lo)`), sound for both `i64` and boxed BigInts.
+try_fuse_and_range(ro: LowerRo, b: IrBuilder, env: Map(Utf8String, LowerVal), vl: int, rhs: ExprId) -> (
+    IrBuilder,
+    int,
+)
+    | #none = if ro.is_cryptosafe { #none } else {
+    match match_ge_lo_cmp(b, vl) {
+        #none -> #none,
+        (xv, lo) -> match arena_expr(ro.arena, rhs) {
+            #binary(bin) -> {
+                (xe, he, is_lt, ok_op) = match bin.op {
+                    #lt -> (bin.lhs, bin.rhs, true, true),
+                    #le -> (bin.lhs, bin.rhs, false, true),
+                    #gt -> (bin.rhs, bin.lhs, true, true),
+                    #ge -> (bin.rhs, bin.lhs, false, true),
+                    _ -> (bin.lhs, bin.rhs, false, false),
+                };
+                same_x = ok_op
+                    && match arena_expr(ro.arena, xe) {
+                        #name(xs) -> match env.get(interner_resolve_or_empty(ro.it, xs)) {
+                            #val(v2, #int) -> v2 == xv,
+                            _ -> false,
+                        },
+                        _ -> false,
+                    };
+                if !same_x { #none } else {
+                    b0 = if vl == b.ops.len - 1 && !vreg_in_env(env, vl) {
+                        b with { imm = si(b.imm, vl, 0) }
+                    } else { b };
+                    cc_u = if is_lt then CC[#b] else CC[#be];
+                    match nf_parse_small_int_ast(ro, he) {
+                        #none -> if lo == 0 && is_lt {
+                            match match_arr_len_ast(ro, b0, env, he) {
+                                #none -> #none,
+                                (ap, slen) -> {
+                                    (b1, lv) = if slen >= 0 then irb_const_i64(b0, slen) else irb_load_i64(
+                                        b0,
+                                        ap,
+                                        0,
+                                    );
+                                    irb_emit(b1, IR[#cmp], TY[#i64], xv, lv, CC[#b], 0, 0)
+                                },
+                            }
+                        } else { #none },
+                        hi -> if hi < lo || is_lt && hi == lo { irb_const_i64(b0, 0) } else if lo == 0 {
+                            (b1, hv) = irb_const_i64(b0, hi);
+                            irb_emit(b1, IR[#cmp], TY[#i64], xv, hv, cc_u, 0, 0)
+                        } else {
+                            (b1, lv) = irb_const_i64(b0, lo);
+                            (b2, df) = irb_emit(b1, IR[#sub], TY[#i64], xv, lv, 0, 0, 0);
+                            (b3, sp) = irb_const_i64(b2, hi - lo);
+                            irb_emit(b3, IR[#cmp], TY[#i64], df, sp, cc_u, 0, 0)
+                        },
+                    }
+                }
+            },
+            _ -> #none,
+        },
+    }
+};

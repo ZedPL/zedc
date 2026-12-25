@@ -1,0 +1,203 @@
+//! Pure PMU-driven `f64`/flat-array/`for`-comprehension fast-lowering helpers (`PortCaps = []`) for
+//! `lower_arr_fast`, `lower_for`, and `lower_ops`.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import inst.{CC};
+import intern.interner.{interner_resolve_or_empty};
+import ir.{IR, TY};
+import syntax.ast.{arena_expr};
+import syntax.ast.expr.{ExprFor};
+import syntax.ast.ids.{ExprId};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_block_param,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_load_i64,
+    irb_open_block,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+    irb_store_i64,
+};
+import stage1_driver.ir_build_ext.{irb_mark_rc};
+import stage1_driver.lower_box.{emit_rt_call};
+import stage1_driver.lower_builtins_ext.{coerce_f64_vreg};
+import stage1_driver.lower_fast_v2.{nf_parse_small_int_ast};
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal};
+import stage1_driver.rc_meta.{RC_KIND};
+import stage1_driver.s1_types.{S1Type, s1_union_members_env};
+import stage1_driver.types.{CompileErr, parse_int_lit_signed};
+
+local EXT_K = { #zfMax -> 1048576, #flatBit -> 16384, #flatNonRcMask -> 16392 };
+
+/// Peels the source `TY[#f64]` vreg from `IR_F64_TO_BITS(fv)` or `IR_CALL "s1_f64_to_bits"(fv)`, else `-1`.
+peel_f64_bits_src(em: Emit, val_w: int) -> int = if em.b.cryptosafe || val_w < 0 || val_w >= em.b.ops.len {
+    -1
+} else {
+    op = gi(em.b.ops, val_w, -1);
+    if op == IR[#f64_to_bits] {
+        fv = gi(em.b.a0, val_w, -1);
+        if fv >= 0 && gi(em.b.types, fv, -1) == TY[#f64] then fv else -1
+    } else if op == IR[#call] && gi(em.b.a2, val_w, 0) == 1 {
+        match em.exts.by_name.get("s1_f64_to_bits") {
+            #notFound -> -1,
+            sym -> if gi(em.b.a0, val_w, -1) == sym {
+                fv = gi(em.b.call_args, gi(em.b.a1, val_w, 0), -1);
+                if fv >= 0 && gi(em.b.types, fv, -1) == TY[#f64] then fv else -1
+            } else { -1 },
+        }
+    } else { -1 }
+};
+
+local is_strict_f64_opt(al: Map(Utf8String, S1Type), ty: S1Type) -> bool = if ty is #f64 { true } else {
+    ms = s1_union_members_env(al, ty);
+    st = loop k {
+        initial .hf = false;
+        initial .ok = true;
+        while k < ms.len && ok;
+        (hf', ok') = if ms[k] is #f64 { (true, ok) } else if ms[k] is #atom(_) { (hf, ok) } else {
+            (hf, false)
+        };
+    };
+    st.hf && st.ok
+};
+
+/// Coerces [lv] to `TY[#f64]` via direct `IR_F64_FROM_BITS` for `#f64 | #atom(...)` outside `@cryptosafe`,
+/// else delegating to `coerce_f64_vreg`.
+coerce_f64_direct_v2(al: Map(Utf8String, S1Type), fc: int, em: Emit, lv: LowerVal, ctx: Utf8String) -> (
+    Emit,
+    int,
+)
+    | CompileErr = if em.b.cryptosafe { coerce_f64_vreg(fc, em, lv, ctx) } else {
+    match lv {
+        #val(v, #f64) -> if v >= 0 && v < em.b.types.len && gi(em.b.types, v, -1) == TY[#f64] {
+            (em, v)
+        } else { coerce_f64_vreg(fc, em, lv, ctx) },
+        #tagged(_, pv, ty) -> if is_strict_f64_opt(al, ty)
+            && pv >= 0
+            && pv < em.b.types.len
+            && gi(em.b.types, pv, -1) == TY[#i64] {
+            (b1, fv) = irb_emit(em.b, IR[#f64_from_bits], TY[#f64], pv, 0, 0, 0, 0);
+            (Emit(b: b1, exts: em.exts), fv)
+        } else { coerce_f64_vreg(fc, em, lv, ctx) },
+        _ -> coerce_f64_vreg(fc, em, lv, ctx),
+    }
+};
+
+local match_zero_lit_body(ro: LowerRo, eid: ExprId) -> S1Type | #none {
+    inner = match arena_expr(ro.arena, eid) {
+        #block(blk) -> if blk.stmts.len == 0 { match blk.tail { #none -> eid, te -> te } } else { eid },
+        _ -> eid,
+    };
+    match arena_expr(ro.arena, inner) {
+        #int(sym) -> match parse_int_lit_signed(interner_resolve_or_empty(ro.it, sym), false) {
+            0 -> #int,
+            _ -> #none,
+        },
+        #float(sym) -> {
+            t = interner_resolve_or_empty(ro.it, sym);
+            if t == "0.0" || t == "0.0e0" then #f64 else #none
+        },
+        #bool(bv) -> if !bv then #bool else #none,
+        _ -> #none,
+    }
+}
+
+/// Fast-path zero-fill lowering for single-range `for _ in lo..<hi { 0 / 0.0 / false }` (no `where` guard).
+try_emit_for_zero_fill(ro: LowerRo, em0: Emit, ef: ExprFor) -> (Emit, LowerVal) | #none = if ro.is_cryptosafe
+    || ef.gens.len != 1
+    || !(ef.guard is #none) { #none } else {
+    gen = ef.gens[0];
+    if gen.binders.len != 1 && gen.binders.len != 2 { #none } else {
+        match match_zero_lit_body(ro, ef.body) {
+            #none -> #none,
+            ety -> match arena_expr(ro.arena, gen.iter) {
+                #range(rg) -> match rg.end {
+                    #none -> #none,
+                    hi_eid -> match nf_parse_small_int_ast(ro, rg.start) {
+                        #none -> #none,
+                        lo_c -> match nf_parse_small_int_ast(ro, hi_eid) {
+                            #none -> #none,
+                            hi_c -> {
+                                cnt = if rg.kind is #through then hi_c - lo_c + 1 else hi_c - lo_c;
+                                fc = ro.mod_env.fns.len;
+                                if cnt <= 0 {
+                                    (em1, ptr) = emit_rt_call(fc, em0, "s1_arr_empty", []);
+                                    (em1, #arr(ptr, ety, -1))
+                                } else if cnt <= EXT_K[#zfMax] {
+                                    (b1, sz) = irb_const_i64(em0.b, cnt * 8);
+                                    (em1, buf) = emit_rt_call(
+                                        fc,
+                                        Emit(b: b1, exts: em0.exts),
+                                        "s1_heap_alloc",
+                                        [sz],
+                                    );
+                                    (b2, z0) = irb_const_i64(em1.b, 0);
+                                    (b4, nv) = irb_const_i64(irb_store_i64(b2, buf, z0, 0), cnt);
+                                    (em2, ptr) = emit_rt_call(
+                                        fc,
+                                        Emit(b: b4, exts: em1.exts),
+                                        "s1_arr_from_words_rc",
+                                        [buf, nv, z0],
+                                    );
+                                    (em2, #arr(ptr, ety, -1))
+                                } else { #none }
+                            },
+                        },
+                    },
+                },
+                _ -> #none,
+            },
+        }
+    }
+};
+
+/// Inline Perceus-safe flat-array `rc == 1 && len < cap` append for scalar `#int`/`#f64`/`#bool` `for` loops.
+emit_fast_flat_arr_push(fn_cnt: int, em0: Emit, cur_acc: int, wv: int, ety: S1Type) -> (Emit, int) {
+    fv = if ety is #f64 then peel_f64_bits_src(em0, wv) else -1;
+    (b1, z0) = irb_const_i64(em0.b, 0);
+    (b2, j_own) = irb_emit_jmp_placeholder(b1);
+    (b3, own_blk) = irb_open_block(b2);
+    (b4, own_p) = irb_block_param(b3);
+    b5 = irb_patch_jmp_phi(irb_mark_rc(b4, own_p, RC_KIND[#ptr]), j_own, own_blk, [own_p], [cur_acc]);
+    (b6, nz) = irb_emit(b5, IR[#cmp], TY[#i64], own_p, z0, CC[#ne], 0, 0);
+    (b7, br_nz) = irb_emit_br_placeholder(b6, nz, b6.block_start.len);
+    (b9, meta_v) = irb_load_i64(irb_open_block(b7)[0], own_p, -8);
+    (b10, msk) = irb_const_i64(b9, EXT_K[#flatNonRcMask]);
+    (b11, fbit) = irb_const_i64(b10, EXT_K[#flatBit]);
+    (b12, m2) = irb_emit(b11, IR[#and], TY[#i64], meta_v, msk, 0, 0, 0);
+    (b13, is_fl) = irb_emit(b12, IR[#cmp], TY[#i64], m2, fbit, CC[#e], 0, 0);
+    (b14, br_fl) = irb_emit_br_placeholder(b13, is_fl, b13.block_start.len);
+    (b16, rc_v) = irb_load_i64(irb_open_block(b14)[0], own_p, -16);
+    (b17, one_v) = irb_const_i64(b16, 1);
+    (b18, is_uq) = irb_emit(b17, IR[#cmp], TY[#i64], rc_v, one_v, CC[#e], 0, 0);
+    (b19, br_uq) = irb_emit_br_placeholder(b18, is_uq, b18.block_start.len);
+    (b21, flen) = irb_load_i64(irb_open_block(b19)[0], own_p, 0);
+    (b22, fcap) = irb_load_i64(b21, own_p, 8);
+    (b23, has_sp) = irb_emit(b22, IR[#cmp], TY[#i64], flen, fcap, CC[#b], 0, 0);
+    (b24, br_sp) = irb_emit_br_placeholder(b23, has_sp, b23.block_start.len);
+    (b26, data_p) = irb_load_i64(irb_open_block(b24)[0], own_p, 16);
+    (b27, sh3) = irb_const_i64(b26, 3);
+    (b28, boff) = irb_emit(b27, IR[#shl], TY[#i64], flen, sh3, 0, 0, 0);
+    (b29, eaddr) = irb_emit(b28, IR[#add], TY[#i64], data_p, boff, 0, 0, 0);
+    b30 = if fv >= 0 { irb_emit(b29, IR[#store_f64], TY[#i64], eaddr, fv, 0, 0, 0)[0] } else {
+        irb_store_i64(b29, eaddr, wv, 0)
+    };
+    (b31, nlen) = irb_emit(b30, IR[#add], TY[#i64], flen, one_v, 0, 0, 0);
+    (b33, j_fast) = irb_emit_jmp_placeholder(irb_store_i64(b31, own_p, nlen, 0));
+    slow_blk = b33.block_start.len;
+    b34 = irb_patch_br_else(irb_patch_br_else(b33, br_nz, slow_blk), br_fl, slow_blk);
+    b35 = irb_patch_br_else(irb_patch_br_else(b34, br_uq, slow_blk), br_sp, slow_blk);
+    (b36, _sb) = irb_open_block(b35);
+    (b37, slow_w) = if fv >= 0 then irb_emit(b36, IR[#f64_to_bits], TY[#i64], fv, 0, 0, 0, 0) else (b36, wv);
+    (em_s, sp) = emit_rt_call(fn_cnt, Emit(b: b37, exts: em0.exts), "s1_arr_push_rc", [own_p, slow_w, z0]);
+    (b38, j_slow) = irb_emit_jmp_placeholder(em_s.b);
+    (b39, mblk) = irb_open_block(b38);
+    (b40, out_p) = irb_block_param(b39);
+    b41 = irb_patch_jmp_phi(irb_mark_rc(b40, out_p, RC_KIND[#ptr]), j_fast, mblk, [out_p], [own_p]);
+    (Emit(b: irb_patch_jmp_phi(b41, j_slow, mblk, [out_p], [sp]), exts: em_s.exts), out_p)
+}
