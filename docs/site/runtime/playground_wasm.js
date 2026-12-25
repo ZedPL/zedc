@@ -13,50 +13,154 @@ export const REQUIRED_PLAYGROUND_EXPORTS = Object.freeze({
   format_zed: 'function',
 });
 
+export const WASM_DOWNLOAD_TIMEOUT_MS = 30_000;
+export const WASM_DOWNLOAD_TIMEOUT_MESSAGE =
+  'Timed out downloading Zed compiler WebAssembly (> 30s) — check your connection and retry';
+
 let cachedModulePromise = null;
 let cachedInstancePromise = null;
 
-async function compileWasmFromUrl(wasmUrl) {
+function createDownloadTimeoutError(timeoutMs) {
+  const secs = Math.max(1, Math.round(timeoutMs / 1000));
+  const message =
+    timeoutMs === WASM_DOWNLOAD_TIMEOUT_MS
+      ? WASM_DOWNLOAD_TIMEOUT_MESSAGE
+      : `Timed out downloading Zed compiler WebAssembly (> ${secs}s) — check your connection and retry`;
+  const err = new Error(message);
+  err.code = 'E_WASM_LOAD_TIMEOUT';
+  err.downloadTimedOut = true;
+  err.retryable = true;
+  return err;
+}
+
+function raceWithAbort(promise, signal, makeAbortErr) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(makeAbortErr());
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      reject(makeAbortErr());
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+async function compileWasmFromUrl(wasmUrl, { timeoutMs = WASM_DOWNLOAD_TIMEOUT_MS, signal } = {}) {
   if (wasmUrl.protocol === 'file:' && typeof process !== 'undefined' && process.versions?.node) {
     const fs = await import('node:fs/promises');
     const bytes = await fs.readFile(wasmUrl);
     return WebAssembly.compile(bytes);
   }
-  const resp = await fetch(wasmUrl);
-  if (!resp.ok) {
-    throw new Error(`Unable to load Zed compiler WebAssembly (HTTP ${resp.status})`);
-  }
-  const contentType = resp.headers?.get?.('content-type') || '';
-  if (
-    typeof WebAssembly.compileStreaming === 'function' &&
-    (!contentType || contentType.toLowerCase().includes('application/wasm'))
-  ) {
-    try {
-      return await WebAssembly.compileStreaming(resp);
-    } catch {
-      const retry = await fetch(wasmUrl);
-      if (!retry.ok) {
-        throw new Error(`Unable to load Zed compiler WebAssembly (HTTP ${retry.status})`);
-      }
-      return WebAssembly.compile(await retry.arrayBuffer());
+  const controller = new AbortController();
+  let timedOut = false;
+  const onExternalAbort = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) {
+      controller.abort();
+    } else {
+      signal.addEventListener('abort', onExternalAbort, { once: true });
     }
   }
-  return WebAssembly.compile(await resp.arrayBuffer());
+  const timer =
+    Number.isFinite(timeoutMs) && timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : null;
+
+  const makeAbortErr = () => {
+    if (timedOut) return createDownloadTimeoutError(timeoutMs);
+    const err = new Error('Zed compiler WebAssembly download was canceled — click Run to retry');
+    err.code = 'E_WASM_LOAD_ABORTED';
+    err.retryable = true;
+    return err;
+  };
+
+  try {
+    const resp = await raceWithAbort(
+      fetch(wasmUrl, { signal: controller.signal }),
+      controller.signal,
+      makeAbortErr,
+    );
+    if (!resp.ok) {
+      throw new Error(`Unable to load Zed compiler WebAssembly (HTTP ${resp.status})`);
+    }
+    const contentType = resp.headers?.get?.('content-type') || '';
+    if (
+      typeof WebAssembly.compileStreaming === 'function' &&
+      (!contentType || contentType.toLowerCase().includes('application/wasm'))
+    ) {
+      try {
+        return await raceWithAbort(
+          WebAssembly.compileStreaming(resp),
+          controller.signal,
+          makeAbortErr,
+        );
+      } catch (streamErr) {
+        if (timedOut || controller.signal.aborted) {
+          throw timedOut ? createDownloadTimeoutError(timeoutMs) : streamErr;
+        }
+        const retry = await raceWithAbort(
+          fetch(wasmUrl, { signal: controller.signal }),
+          controller.signal,
+          makeAbortErr,
+        );
+        if (!retry.ok) {
+          throw new Error(`Unable to load Zed compiler WebAssembly (HTTP ${retry.status})`);
+        }
+        const bytes = await raceWithAbort(retry.arrayBuffer(), controller.signal, makeAbortErr);
+        return WebAssembly.compile(bytes);
+      }
+    }
+    const bytes = await raceWithAbort(resp.arrayBuffer(), controller.signal, makeAbortErr);
+    return WebAssembly.compile(bytes);
+  } catch (err) {
+    if (timedOut) {
+      throw createDownloadTimeoutError(timeoutMs);
+    }
+    if (controller.signal.aborted && err?.name === 'AbortError') {
+      throw makeAbortErr();
+    }
+    throw err;
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+    if (signal) signal.removeEventListener('abort', onExternalAbort);
+  }
 }
 
 /**
  * Fetches, compiles (preferring `WebAssembly.compileStreaming` with `fetch`
  * ArrayBuffer fallback), and ABI-validates `zed_playground.wasm` ONCE into a
  * reusable `WebAssembly.Module` that can be shared across Web Workers via
- * `postMessage` without re-downloading.
+ * `postMessage` without re-downloading. Enforces an `AbortController` download
+ * timeout (default 30s) so stalled transfers fail cleanly and remain retryable.
  */
-export async function compilePlaygroundWasmModule(customUrl) {
+export async function compilePlaygroundWasmModule(customUrlOrOptions, maybeOptions) {
+  let customUrl = customUrlOrOptions;
+  let options = maybeOptions || {};
+  if (customUrl && typeof customUrl === 'object' && !(customUrl instanceof URL)) {
+    options = customUrl;
+    customUrl = options.url;
+  }
   if (!customUrl && cachedModulePromise) {
     return cachedModulePromise;
   }
   const url = customUrl || new URL('../wasm/zed_playground.wasm', import.meta.url);
   const promise = (async () => {
-    const mod = await compileWasmFromUrl(url);
+    const mod = await compileWasmFromUrl(url, options);
     validatePlaygroundWasmModule(mod);
     return mod;
   })().catch((err) => {

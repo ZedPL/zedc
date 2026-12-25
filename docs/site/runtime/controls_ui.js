@@ -188,9 +188,11 @@ const FAILURE_ATOM_SUFFIX_RE =
   /[a-z0-9_](?:Err|Error|Fail|Failed|Failure|Denied|Rejected|Refused|Invalid|NotFound|Overflow|Underflow|Timeout|Mismatch|Exhausted|Expired|Blocked|Aborted|Forbidden|Canceled|Cancelled)$/;
 
 function atomHead(surface) {
-  if (typeof surface !== 'string' || !surface.startsWith('#')) return '';
-  const paren = surface.indexOf('(');
-  return paren === -1 ? surface : surface.slice(0, paren);
+  if (typeof surface !== 'string') return '';
+  const trimmed = surface.trim();
+  if (!trimmed.startsWith('#')) return '';
+  const paren = trimmed.indexOf('(');
+  return paren === -1 ? trimmed : trimmed.slice(0, paren).trim();
 }
 
 export function isPositiveAtom(surface) {
@@ -248,25 +250,26 @@ function splitTopLevelUnion(typeStr) {
       depth = Math.max(0, depth - 1);
       cur += ch;
     } else if (ch === '|' && depth === 0) {
-      if (cur.trim()) parts.push(cur.trim());
+      if (cur.trim()) parts.push(unwrapOuterParens(cur));
       cur = '';
     } else {
       cur += ch;
     }
   }
-  if (cur.trim()) parts.push(cur.trim());
+  if (cur.trim()) parts.push(unwrapOuterParens(cur));
   return parts;
 }
 
 export function isFailureUnionAtom(surface, fieldType) {
-  const head = atomHead(surface);
+  const trimmed = typeof surface === 'string' ? surface.trim() : '';
+  const head = atomHead(trimmed);
   if (head === '' || isPositiveAtom(head) || isOptionalAtom(head)) {
     return false;
   }
   if (typeof fieldType !== 'string' || !fieldType.includes('|')) return false;
   const branches = splitTopLevelUnion(fieldType);
   if (branches.length < 2) return false;
-  const hasAtomBranch = branches.some((b) => b === surface || b === head || b.startsWith(`${head}(`));
+  const hasAtomBranch = branches.some((b) => b === trimmed || b === head || b.startsWith(`${head}(`));
   const hasValueBranch = branches.some((b) => !b.startsWith('#') && b !== 'Never');
   return hasAtomBranch && hasValueBranch;
 }

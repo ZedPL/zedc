@@ -9,10 +9,12 @@ import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
 import {
+  PLAYGROUND_DOWNLOAD_TIMEOUT_MS,
   PLAYGROUND_TIMEOUT_MESSAGE,
   PLAYGROUND_TIMEOUT_MS,
   createWorkerPlaygroundRunner,
 } from '../app.js';
+import { isFailureUnionAtom, renderOutputPanel } from '../runtime/controls_ui.js';
 import * as playgroundWasm from '../runtime/playground_wasm.js';
 import * as playgroundWorker from '../playground_worker.js';
 
@@ -240,7 +242,126 @@ const repoRoot = path.resolve(here, '../../..');
   assert.equal(retryRes.ok, true);
   assert.equal(retryRes.fields?.x?.surface, '99');
   failingRunner.terminate();
-  console.log('PASS: W10 shared WASM compile, 3s slow loader, <=2s recursion timeout, zero re-download restart, & load error');
+
+  // W10 residual: stalled zed_playground.wasm download must hit AbortController
+  // download timeout (default 30s), abort the in-flight fetch, report a clear
+  // retryable E_WASM_LOAD error, and succeed on retry once the network recovers.
+  assert.equal(PLAYGROUND_DOWNLOAD_TIMEOUT_MS, 30_000, 'W10: default download timeout must be 30s');
+  assert.equal(playgroundWasm.WASM_DOWNLOAD_TIMEOUT_MS, 30_000);
+  {
+    const prevFetch = globalThis.fetch;
+    const prevCompileStreaming = WebAssembly.compileStreaming;
+    let fetchSignal = null;
+    let fetchAttempt = 0;
+    try {
+      globalThis.fetch = (_url, init) => {
+        fetchAttempt += 1;
+        fetchSignal = init?.signal ?? null;
+        if (fetchAttempt === 1) {
+          return new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              const e = new Error('The operation was aborted.');
+              e.name = 'AbortError';
+              reject(e);
+            });
+          });
+        }
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          headers: { get: (k) => (k.toLowerCase() === 'content-type' ? 'application/wasm' : null) },
+          arrayBuffer: async () => {
+            const bytes = await fs.readFile(path.join(siteRoot, 'wasm/zed_playground.wasm'));
+            return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+          },
+        });
+      };
+      WebAssembly.compileStreaming = async () => realMod;
+
+      await assert.rejects(
+        () =>
+          playgroundWasm.compilePlaygroundWasmModule(
+            new URL('https://example.test/stalled.wasm'),
+            { timeoutMs: 60 },
+          ),
+        (err) => {
+          assert.equal(err?.downloadTimedOut, true, 'W10: stalled fetch must mark downloadTimedOut');
+          assert.equal(err?.retryable, true, 'W10: stalled fetch timeout must be retryable');
+          assert.match(err?.message || '', /timed out.*retry/i);
+          return true;
+        },
+      );
+      assert.ok(fetchSignal instanceof AbortSignal, 'W10: fetch must receive an AbortSignal');
+      assert.equal(fetchSignal.aborted, true, 'W10: stalled fetch AbortSignal must be aborted on timeout');
+
+      // Retry after stall recovers cleanly.
+      const recoveredMod = await playgroundWasm.compilePlaygroundWasmModule(
+        new URL('https://example.test/stalled.wasm'),
+        { timeoutMs: 5000 },
+      );
+      assert.equal(recoveredMod, realMod);
+    } finally {
+      globalThis.fetch = prevFetch;
+      WebAssembly.compileStreaming = prevCompileStreaming;
+    }
+
+    // Runner-level AbortController download timeout in app.js + retry recovery.
+    let stallAttempts = 0;
+    let runnerSignal = null;
+    const stallStatuses = [];
+    const stalledRunner = createWorkerPlaygroundRunner({
+      timeoutMs: 2000,
+      downloadTimeoutMs: 70,
+      onStatusChange(status) {
+        stallStatuses.push(status);
+      },
+      async moduleLoader({ signal } = {}) {
+        stallAttempts += 1;
+        runnerSignal = signal ?? null;
+        if (stallAttempts === 1) {
+          return new Promise(() => {});
+        }
+        return realMod;
+      },
+      workerFactory() {
+        const listeners = new Map();
+        const handleMsg = playgroundWorker.createWorkerMessageHandler();
+        return {
+          addEventListener(type, fn) {
+            if (!listeners.has(type)) listeners.set(type, []);
+            listeners.get(type).push(fn);
+          },
+          postMessage(msg) {
+            setTimeout(() => {
+              void handleMsg(msg, (reply) => {
+                for (const fn of listeners.get('message') || []) fn({ data: reply });
+              });
+            }, 5);
+          },
+          terminate() {},
+        };
+      },
+    });
+
+    const stallRes = await stalledRunner.evaluate('.x = 7;\n');
+    assert.equal(stallRes.ok, false);
+    assert.equal(stallRes.loadFailed, true);
+    assert.equal(stallRes.downloadTimedOut, true);
+    assert.equal(stallRes.retryable, true);
+    assert.notEqual(stallRes.timedOut, true, 'W10: download stall must not be reported as eval E_TIMEOUT');
+    assert.equal(stallRes.diagnostics?.[0]?.code, 'E_WASM_LOAD');
+    assert.match(stallRes.error, /timed out.*retry/i);
+    assert.ok(runnerSignal instanceof AbortSignal, 'W10: app.js must pass AbortSignal to moduleLoader');
+    assert.equal(runnerSignal.aborted, true, 'W10: app.js must abort AbortController on download stall');
+    assert.ok(stallStatuses.some((s) => s.state === 'error' && /timed out/i.test(s.message || '')));
+
+    const stallRetry = await stalledRunner.evaluate('.x = 77;\n');
+    assert.equal(stallRetry.ok, true, `W10: retry after download stall failed: ${JSON.stringify(stallRetry)}`);
+    assert.equal(stallRetry.fields?.x?.surface, '77');
+    assert.equal(stallAttempts, 2);
+    stalledRunner.terminate();
+  }
+  console.log('PASS: W10 shared WASM compile, 3s slow loader, <=2s recursion timeout, download stall AbortController timeout, zero re-download restart, & load error');
 }
 
 // ============================================================================
@@ -441,6 +562,58 @@ const repoRoot = path.resolve(here, '../../..');
   themeBtn.dispatch('click');
   assert.equal(docRoot.getAttribute('data-theme'), 'light', 'W11: benchmarks.js theme toggle must work');
   console.log('PASS: W11 strict CSP, zero inline scripts, benchmarks.js externalized, & all image/script origins permitted');
+}
+
+// ============================================================================
+// W6 residual: isFailureUnionAtom must NOT classify optional `#none` as a
+// failure badge, while genuine failure atoms (`#outOfBounds`, `#divByZero`,
+// `#rejected`, `#invalidArg`, etc.) remain failure badges (`tone-warn`).
+// ============================================================================
+{
+  assert.equal(isFailureUnionAtom('#none', 'int | #none'), false);
+  assert.equal(isFailureUnionAtom('#none', 'Utf8String | #none'), false);
+  assert.equal(isFailureUnionAtom('#none', 'int | #none | #outOfBounds'), false);
+  assert.equal(isFailureUnionAtom(' #none ', '(int | #none)'), false);
+  assert.equal(isFailureUnionAtom('#none', '(#none) | int'), false);
+
+  assert.equal(isFailureUnionAtom('#outOfBounds', 'int | #outOfBounds'), true);
+  assert.equal(isFailureUnionAtom('#divByZero', 'int | #divByZero'), true);
+  assert.equal(isFailureUnionAtom('#rejected', 'int | #rejected'), true);
+  assert.equal(isFailureUnionAtom('#rejected', 'int | #none | #rejected'), true);
+  assert.equal(isFailureUnionAtom('#invalidArg', 'int | #invalidArg'), true);
+  assert.equal(isFailureUnionAtom('#invalidArg', '(#invalidArg) | int'), true);
+
+  const badgeHost = { innerHTML: '' };
+  const badgeSpec = { name: 'status', display: 'badge', label: 'Status', unit: '' };
+  renderOutputPanel(
+    badgeHost,
+    {
+      ok: true,
+      fields: { status: { surface: '#none', kind: 'atom' } },
+      symbols: [{ name: 'status', kind: 'binding', type: 'int | #none | #rejected', value: '#none' }],
+      stdout: '',
+    },
+    [badgeSpec],
+  );
+  assert.ok(
+    badgeHost.innerHTML.includes('tone-info') && !badgeHost.innerHTML.includes('tone-warn'),
+    `W6: #none in int | #none | #rejected must render tone-info, got: ${badgeHost.innerHTML}`,
+  );
+  renderOutputPanel(
+    badgeHost,
+    {
+      ok: true,
+      fields: { status: { surface: '#rejected', kind: 'atom' } },
+      symbols: [{ name: 'status', kind: 'binding', type: 'int | #none | #rejected', value: '#rejected' }],
+      stdout: '',
+    },
+    [badgeSpec],
+  );
+  assert.ok(
+    badgeHost.innerHTML.includes('tone-warn'),
+    `W6: #rejected in int | #none | #rejected must render tone-warn, got: ${badgeHost.innerHTML}`,
+  );
+  console.log('PASS: W6 isFailureUnionAtom keeps #none neutral (tone-info) and marks genuine failure atoms (tone-warn)');
 }
 
 console.log('W10_W11_REGRESSIONS_OK');

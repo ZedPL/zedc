@@ -23,6 +23,7 @@ import { mountCodeEditor } from './runtime/code_editor.js';
 import { renderControlsBar, renderOutputPanel } from './runtime/controls_ui.js';
 import { parseDirectives, writeBindingValue } from './runtime/directives.js';
 import {
+  WASM_DOWNLOAD_TIMEOUT_MS,
   compilePlaygroundWasmModule,
   createPlaygroundRunner,
 } from './runtime/playground_wasm.js';
@@ -45,6 +46,9 @@ const state = {
 export const PLAYGROUND_TIMEOUT_MS = 2000;
 export const PLAYGROUND_TIMEOUT_MESSAGE =
   'Evaluation timed out (> 2s) — check for non-terminating recursion';
+export const PLAYGROUND_DOWNLOAD_TIMEOUT_MS = WASM_DOWNLOAD_TIMEOUT_MS;
+export const PLAYGROUND_DOWNLOAD_TIMEOUT_MESSAGE =
+  'Compiler download timed out (> 30s) — check your connection and click Run to retry';
 export const PLAYGROUND_LOADING_STATUS = 'Loading compiler…';
 export const PLAYGROUND_READY_STATUS = 'Live Zed Compiler';
 export const PLAYGROUND_ERROR_STATUS = 'Compiler failed to load';
@@ -115,6 +119,7 @@ export function createWorkerPlaygroundRunner({
   workerFactory,
   moduleLoader = compilePlaygroundWasmModule,
   timeoutMs = PLAYGROUND_TIMEOUT_MS,
+  downloadTimeoutMs = PLAYGROUND_DOWNLOAD_TIMEOUT_MS,
   fallbackRunner,
   onStatusChange,
 } = {}) {
@@ -127,6 +132,8 @@ export function createWorkerPlaygroundRunner({
   let workerReady = false;
   let workerInitPending = null;
   let sharedModulePromise = null;
+  let activeDownloadController = null;
+  let activeDownloadTimer = null;
   let status = { state: 'idle', message: PLAYGROUND_LOADING_STATUS };
   let nextId = 1;
   let active = null;
@@ -143,10 +150,12 @@ export function createWorkerPlaygroundRunner({
     }
   }
 
-  function makeLoadError(message) {
+  function makeLoadError(message, err) {
     return {
       ok: false,
       loadFailed: true,
+      downloadTimedOut: err?.downloadTimedOut === true,
+      retryable: err?.retryable === true || err?.downloadTimedOut === true,
       error: message,
       diagnostics: [
         {
@@ -158,6 +167,19 @@ export function createWorkerPlaygroundRunner({
         },
       ],
     };
+  }
+
+  function makeDownloadTimeoutError() {
+    const secs = Math.max(1, Math.round(downloadTimeoutMs / 1000));
+    const message =
+      downloadTimeoutMs === PLAYGROUND_DOWNLOAD_TIMEOUT_MS
+        ? PLAYGROUND_DOWNLOAD_TIMEOUT_MESSAGE
+        : `Compiler download timed out (> ${secs}s) — check your connection and click Run to retry`;
+    const err = new Error(message);
+    err.code = 'E_WASM_LOAD_TIMEOUT';
+    err.downloadTimedOut = true;
+    err.retryable = true;
+    return err;
   }
 
   function disposeWorker() {
@@ -181,11 +203,35 @@ export function createWorkerPlaygroundRunner({
   function ensureModule() {
     if (!sharedModulePromise) {
       setStatus('loading', PLAYGROUND_LOADING_STATUS);
-      sharedModulePromise = Promise.resolve()
-        .then(() => moduleLoader())
+      const controller = new AbortController();
+      activeDownloadController = controller;
+      let timedOut = false;
+      sharedModulePromise = new Promise((resolve, reject) => {
+        if (Number.isFinite(downloadTimeoutMs) && downloadTimeoutMs > 0) {
+          activeDownloadTimer = setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+            reject(makeDownloadTimeoutError());
+          }, downloadTimeoutMs);
+        }
+        Promise.resolve()
+          .then(() => moduleLoader({ signal: controller.signal, timeoutMs: downloadTimeoutMs }))
+          .then(resolve, (err) => {
+            reject(timedOut ? makeDownloadTimeoutError() : err);
+          });
+      })
         .catch((err) => {
           sharedModulePromise = null;
           throw err;
+        })
+        .finally(() => {
+          if (activeDownloadTimer !== null) {
+            clearTimeout(activeDownloadTimer);
+            activeDownloadTimer = null;
+          }
+          if (activeDownloadController === controller) {
+            activeDownloadController = null;
+          }
         });
     }
     return sharedModulePromise;
@@ -347,7 +393,7 @@ export function createWorkerPlaygroundRunner({
         active = null;
         const message = String(err?.message || err || PLAYGROUND_ERROR_STATUS);
         setStatus('error', message);
-        req.resolve(makeLoadError(message));
+        req.resolve(makeLoadError(message, err));
         pump();
       },
     );
@@ -380,6 +426,15 @@ export function createWorkerPlaygroundRunner({
     },
     terminate() {
       disposed = true;
+      if (activeDownloadTimer !== null) {
+        clearTimeout(activeDownloadTimer);
+        activeDownloadTimer = null;
+      }
+      if (activeDownloadController) {
+        activeDownloadController.abort();
+        activeDownloadController = null;
+      }
+      sharedModulePromise = null;
       disposeWorker();
       if (active) {
         clearTimeout(active.timer);
