@@ -1,0 +1,473 @@
+//! Closed multi-PHI and single-latch loop-carried struct/tuple SROA analyzer (`PortCaps = []`).
+//!
+//! Analyzes non-escaping 1..8-field box/tuple allocations flowing through closed SSA cycles of 1..4
+//! `block_param`s (single-latch loops, conditional-update loop PHIs, and nested diamonds), returning a
+//! verified [GrpPlan] for `stage1_driver.ir_opt_sroa_ext`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY};
+import stage1_driver.ir_opt_field_steal_helpers.{fs_is_rc_on};
+import stage1_driver.ir_opt_fip_reuse.{sroa_bfs_avoid_mask, sroa_can_reach_exit_avoid};
+import stage1_driver.ir_opt_rc_coalesce.{
+    rc_bfs_succs_avoiding,
+    rc_find_ext_sym,
+    rc_inst_uses_vreg,
+    rc_is_live_out,
+};
+import stage1_driver.ir_opt_sroa_phi_analyze.{
+    PhiEdge,
+    sroa_match_phi_load,
+    sroa_scan_local_edge,
+    sroa_slot_is_im,
+};
+
+local GK = { #max_phis -> 4, #max_slots -> 8 };
+
+/// One incoming edge into a member `block_param` of a closed PHI-SROA group.
+struct GrpEdge { dst_g: int, kind: int, src_g: int, pe: PhiEdge }
+
+/// Verified closed multi-PHI / loop-carried SROA rewrite plan.
+struct GrpPlan {
+    ok: bool,
+    phis: [int],
+    nw: int,
+    pm: int,
+    syms: (int, int, int, int),
+    su: [int],
+    sty: [int],
+    ord: [int],
+    def_k: [int],
+    lds: [int],
+    ld_g: [int],
+    lsl: [int],
+    drops: [int],
+    dr_g: [int],
+    pdups: [int],
+    edges: [GrpEdge],
+}
+
+/// Returns an empty failed [GrpPlan].
+sroa_empty_grp_plan() -> GrpPlan {
+    e: [int] = [];
+    es: [GrpEdge] = [];
+    GrpPlan(
+        ok: false,
+        phis: e,
+        nw: 0,
+        pm: 0,
+        syms: (-1, -1, -1, -1),
+        su: e,
+        sty: e,
+        ord: e,
+        def_k: e,
+        lds: e,
+        ld_g: e,
+        lsl: e,
+        drops: e,
+        dr_g: e,
+        pdups: e,
+        edges: es,
+    )
+}
+
+/// Returns the first index of [t] in [xs], or `-1` if absent.
+sroa_idx_of(xs: [int], t: int) -> int = loop k {
+    initial .h = -1;
+    while k < xs.len && h < 0;
+    h' = if gi(xs, k, -1) == t then k else h;
+}.h;
+
+local collect_phi_group(f: IrFunc, vb: [int], seed: int) -> (bool, [int]) {
+    mb0 = gi(vb, seed, -1);
+    if mb0 <= 0 || gi(f.types, seed, -1) != TY[#i64] || gi(f.secret, seed, 0) != 0 { (false, []) } else {
+        st = loop q {
+            initial .ok = true;
+            initial .gs = [seed];
+            initial .mbs = [mb0];
+            while q < gs.len && ok;
+            p = gi(gs, q, -1);
+            r = loop k {
+                initial .gok = ok;
+                initial .ggs = gs;
+                initial .gmbs = mbs;
+                while k < f.phi_dsts.len && k < f.phi_srcs.len && gok;
+                (d, s) = (gi(f.phi_dsts, k, -1), gi(f.phi_srcs, k, -1));
+                cand = if d == p && s >= 0 && gi(f.ops, s, -1) == IR[#block_param] { s } else if s == p
+                    && d >= 0
+                    && gi(f.ops, d, -1) == IR[#block_param] { d } else { -1 };
+                if cand >= 0 && sroa_idx_of(ggs, cand) < 0 {
+                    cb = gi(vb, cand, -1);
+                    good = ggs.len < GK[#max_phis]
+                        && cb > 0
+                        && sroa_idx_of(gmbs, cb) < 0
+                        && gi(f.types, cand, -1) == TY[#i64]
+                        && gi(f.secret, cand, 0) == 0;
+                    if good {
+                        (ggs', gmbs') = (ggs.push(cand), gmbs.push(cb));
+                    } else {
+                        gok' = false;
+                    };
+                };
+            };
+            (ok', gs', mbs') = (r.gok, r.ggs, r.gmbs);
+        };
+        (st.ok, st.gs)
+    }
+}
+
+local find_phi_dst_grp(f: IrFunc, vb: [int], phis: [int], tgt: int) -> int = loop g {
+    initial .h = -1;
+    while g < phis.len && h < 0;
+    h' = if gi(vb, gi(phis, g, -1), -1) == tgt then g else h;
+}.h;
+
+local collect_grp_edges(f: IrFunc, en: [Utf8String], fc: int, vb: [int], us: [int], phis: [int]) -> (
+    bool,
+    int,
+    int,
+    bool,
+    [GrpEdge],
+) {
+    e: [int] = [];
+    es: [GrpEdge] = [];
+    r = loop b {
+        initial .ok = true;
+        initial .nw = 0;
+        initial .pm = -1;
+        initial .nloc = 0;
+        initial .nnon = 0;
+        initial .has_grp = false;
+        initial .out = es;
+        while b < f.num_blocks && ok;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        ti = bs + bl - 1;
+        if bl > 0 && gi(f.ops, ti, -1) == IR[#jmp] {
+            dg = find_phi_dst_grp(f, vb, phis, gi(f.a0, ti, -1));
+            if dg >= 0 {
+                (phi, ps, pl) = (gi(phis, dg, -1), gi(f.a1, ti, 0), gi(f.a2, ti, 0));
+                hit = loop k {
+                    initial .cnt = 0;
+                    initial .sv = -1;
+                    while k < pl;
+                    if gi(f.phi_dsts, ps + k, -1) == phi {
+                        (cnt', sv') = (cnt + 1, gi(f.phi_srcs, ps + k, -1));
+                    };
+                };
+                if hit.cnt != 1 || hit.sv < 0 {
+                    ok' = false;
+                } else {
+                    sg = sroa_idx_of(phis, hit.sv);
+                    if sg >= 0 {
+                        pe = PhiEdge(
+                            jmp_i: ti,
+                            src: hit.sv,
+                            is_loc: false,
+                            nw: 0,
+                            pm: 0,
+                            im: 0,
+                            is_ba: false,
+                            sv: e,
+                            st: e,
+                            stores: e,
+                        );
+                        (has_grp', out') = (true, out.push(GrpEdge(dst_g: dg, kind: 2, src_g: sg, pe:)));
+                    } else {
+                        pe = sroa_scan_local_edge(f, en, fc, vb, us, b, ti, hit.sv);
+                        if pe.is_loc && pe.nw <= GK[#max_slots] {
+                            if nw == 0 || pe.nw == nw && pe.pm == pm {
+                                (nw', pm', nloc', out') = (
+                                    pe.nw,
+                                    pe.pm,
+                                    nloc + 1,
+                                    out.push(GrpEdge(dst_g: dg, kind: 1, src_g: -1, pe:)),
+                                );
+                            } else {
+                                ok' = false;
+                            };
+                        } else if !pe.is_loc
+                            && gi(us, hit.sv, 2) == 1
+                            && gi(f.types, hit.sv, -1) == TY[#i64] {
+                            (nnon', out') = (nnon + 1, out.push(GrpEdge(dst_g: dg, kind: 0, src_g: -1, pe:)));
+                        } else {
+                            ok' = false;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    (r.ok && (r.has_grp || phis.len >= 2) && r.nloc >= 1 && r.nw > 0, r.nw, r.pm, r.nnon == 0, r.out)
+}
+
+local jmp_xfer_ok(f: IrFunc, phis: [int], p: int, j: int) -> bool {
+    if gi(f.ops, j, -1) != IR[#jmp] { false } else {
+        (ps, pl) = (gi(f.a1, j, 0), gi(f.a2, j, 0));
+        r = loop k {
+            initial .cnt = 0;
+            initial .ok = true;
+            while k < pl && ok;
+            if gi(f.phi_srcs, ps + k, -1) == p {
+                if sroa_idx_of(phis, gi(f.phi_dsts, ps + k, -1)) >= 0 {
+                    cnt' = cnt + 1;
+                } else {
+                    ok' = false;
+                };
+            };
+        };
+        r.ok && r.cnt == 1
+    }
+}
+
+local scan_grp_uses(
+    f: IrFunc,
+    en: [Utf8String],
+    fc: int,
+    us: [int],
+    phis: [int],
+    nw: int,
+    syms: (int, int, int, int),
+) -> (bool, [int], [int], [int], [int], [int], [int], [int], [int]) {
+    (s_rdup, s_rdrop, _, _) = syms;
+    sc = loop g {
+        initial .ok = true;
+        initial .su = fill_ints(nw, 0);
+        initial .sty = fill_ints(nw, -1);
+        initial .lds: [int] = [];
+        initial .ld_g: [int] = [];
+        initial .lsl: [int] = [];
+        initial .drops: [int] = [];
+        initial .dr_g: [int] = [];
+        initial .pdups: [int] = [];
+        while g < phis.len && ok;
+        p = gi(phis, g, -1);
+        r = loop i {
+            initial .gok = ok;
+            initial .gsu = su;
+            initial .gsty = sty;
+            initial .glds = lds;
+            initial .gldg = ld_g;
+            initial .glsl = lsl;
+            initial .gdr = drops;
+            initial .gdrg = dr_g;
+            initial .gpd = pdups;
+            while i < f.ops.len && gok;
+            if rc_inst_uses_vreg(f, i, p) {
+                (is_ld, sl, ty) = sroa_match_phi_load(f, en, fc, p, nw, i);
+                if is_ld {
+                    pu = gi(gsu, sl, 0);
+                    if pu != 0 && gi(gsty, sl, -1) != ty {
+                        gok' = false;
+                    } else {
+                        (gsu', gsty', glds', gldg', glsl') = (
+                            si(gsu, sl, pu + 1),
+                            si(gsty, sl, ty),
+                            glds.push(i),
+                            gldg.push(g),
+                            glsl.push(sl),
+                        );
+                    };
+                } else if fs_is_rc_on(f, i, s_rdrop, p) && gi(us, i, 1) == 0 && gi(f.secret, i, 0) == 0 {
+                    (gdr', gdrg') = (gdr.push(i), gdrg.push(g));
+                } else if s_rdup >= 0
+                    && fs_is_rc_on(f, i, s_rdup, p)
+                    && gi(us, i, 1) == 0
+                    && gi(f.secret, i, 0) == 0 {
+                    gpd' = gpd.push(i);
+                } else if !jmp_xfer_ok(f, phis, p, i) {
+                    gok' = false;
+                };
+            };
+        };
+        (ok', su', sty', lds', ld_g', lsl', drops', dr_g', pdups') = (
+            r.gok,
+            r.gsu,
+            r.gsty,
+            r.glds,
+            r.gldg,
+            r.glsl,
+            r.gdr,
+            r.gdrg,
+            r.gpd,
+        );
+    };
+    (sc.ok, sc.su, sc.sty, sc.lds, sc.ld_g, sc.lsl, sc.drops, sc.dr_g, sc.pdups)
+}
+
+local verify_one_phi_own(
+    f: IrFunc,
+    vb: [int],
+    p: int,
+    g: int,
+    drops: [int],
+    dr_g: [int],
+    edges: [GrpEdge],
+) -> bool {
+    (mb, nb) = (gi(vb, p, -1), f.num_blocks);
+    cm = loop d {
+        initial .m = fill_ints(nb, 0);
+        initial .ok = true;
+        while d < drops.len && ok;
+        if gi(dr_g, d, -1) == g {
+            (dr, db) = (gi(drops, d, -1), gi(vb, gi(drops, d, -1), -1));
+            (bs, bl) = (gi(f.block_start, db, 0), gi(f.block_len, db, 0));
+            post = loop j {
+                initial .u = false;
+                while dr + 1 + j < bs + bl && !u;
+                u' = rc_inst_uses_vreg(f, dr + 1 + j, p);
+            }.u;
+            (ok', m') = if db < 0 || gi(m, db, 1) != 0 || post || rc_is_live_out(f, db, p, mb) then (
+                false,
+                m,
+            ) else (ok, si(m, db, 1));
+        };
+    };
+    cm2 = loop e {
+        initial .m = cm.m;
+        initial .ok = cm.ok;
+        while e < edges.len && ok;
+        ed = edges[e];
+        if ed.kind == 2 && ed.src_g == g {
+            tb = gi(vb, ed.pe.jmp_i, -1);
+            (ok', m') = if tb < 0 || gi(m, tb, 1) != 0 || rc_is_live_out(f, tb, p, mb) then (false, m) else (
+                ok,
+                si(m, tb, 1),
+            );
+        };
+    };
+    no_re = cm2.ok
+        && loop b {
+            initial .ok = true;
+            while b < nb && ok;
+            if gi(cm2.m, b, 0) != 0 {
+                vis = rc_bfs_succs_avoiding(f, b, mb);
+                ok' = loop c {
+                    initial .h = true;
+                    while c < nb && h;
+                    h' = gi(cm2.m, c, 0) == 0 || gi(vis, c, 0) == 0;
+                }.h;
+            };
+        }.ok;
+    if !no_re { false } else if gi(cm2.m, mb, 0) != 0 { true } else {
+        vis_m = sroa_bfs_avoid_mask(f, mb, cm2.m);
+        gi(vis_m, mb, 0) == 0 && !sroa_can_reach_exit_avoid(f, mb, cm2.m)
+    }
+}
+
+local check_grp_slots(
+    f: IrFunc,
+    edges: [GrpEdge],
+    all_loc: bool,
+    nw: int,
+    pm: int,
+    syms: (int, int, int, int),
+    su: [int],
+    sty: [int],
+) -> (bool, bool, [int], [int]) {
+    (s_rdup, s_rdrop, s_idup, s_idrop) = syms;
+    r = loop sl {
+        initial .ok = true;
+        initial .any_im = false;
+        initial .ord: [int] = [];
+        initial .def_k: [int] = [];
+        while sl < nw && ok;
+        (is_rc, used, ty) = (bitAnd(shr(pm, sl), 1) != 0, gi(su, sl, 0) != 0, gi(sty, sl, -1));
+        need_im = if is_rc || s_idrop < 0 || ty >= 0 && ty != TY[#i64] { false } else if !all_loc {
+            true
+        } else {
+            loop e {
+                initial .h = false;
+                while e < edges.len && !h;
+                h' = edges[e].kind == 1 && sroa_slot_is_im(f, edges[e].pe, pm, s_idrop, sl);
+            }.h
+        };
+        g = loop e {
+            initial .k = true;
+            while e < edges.len && k;
+            if edges[e].kind == 1 {
+                pe = edges[e].pe;
+                (v, vty) = (gi(pe.sv, sl, -1), gi(pe.st, sl, -1));
+                is_im = sroa_slot_is_im(f, pe, pm, s_idrop, sl);
+                k' = if used { v >= 0 && vty == ty } else if is_rc {
+                    v >= 0 && vty == TY[#i64] && s_rdrop >= 0
+                } else if is_im { v >= 0 && vty == TY[#i64] && s_idrop >= 0 } else { true };
+            };
+        }.k;
+        dk_ok = if !used { true } else if is_rc { s_rdrop >= 0 && (all_loc || s_rdup >= 0) } else if need_im {
+            s_idrop >= 0 && (all_loc || s_idup >= 0)
+        } else { true };
+        dki = if used { if is_rc then 1 else if need_im then 2 else 0 } else { 0 };
+        (ok', any_im', ord', def_k') = if !g || !dk_ok then (false, any_im, ord, def_k) else (
+            ok,
+            any_im || need_im,
+            if used then ord.push(sl) else ord,
+            if used then def_k.push(dki) else def_k,
+        );
+    };
+    (r.ok, r.any_im, r.ord, r.def_k)
+}
+
+/// Analyzes closed multi-PHI / loop-carried SROA group seeded by `block_param` [seed] in [f].
+sroa_analyze_phi_group(f: IrFunc, en: [Utf8String], fc: int, vb: [int], us: [int], seed: int) -> GrpPlan {
+    (gok, phis) = collect_phi_group(f, vb, seed);
+    syms = (
+        rc_find_ext_sym(en, fc, "s1_rc_dup"),
+        rc_find_ext_sym(en, fc, "s1_rc_drop"),
+        rc_find_ext_sym(en, fc, "s1_int_dup"),
+        rc_find_ext_sym(en, fc, "s1_int_drop"),
+    );
+    (_, s_rdrop, _, _) = syms;
+    if !gok || s_rdrop < 0 { sroa_empty_grp_plan() } else {
+        (eok, nw, pm, all_loc, edges) = collect_grp_edges(f, en, fc, vb, us, phis);
+        if !eok { sroa_empty_grp_plan() } else {
+            (sok, su, sty, lds, ld_g, lsl, drops, dr_g, pdups) = scan_grp_uses(f, en, fc, us, phis, nw, syms);
+            (cok, any_im, ord, def_k) = if sok {
+                check_grp_slots(f, edges, all_loc, nw, pm, syms, su, sty)
+            } else { (false, false, [], []) };
+            pure_loc = all_loc && pm == 0 && !any_im;
+            nl_ok = all_loc
+                || loop e {
+                    initial .k = true;
+                    while e < edges.len && k;
+                    if edges[e].kind == 0 {
+                        mb = gi(vb, gi(phis, edges[e].dst_g, -1), -1);
+                        k' = loop q {
+                            initial .h = false;
+                            while q < lds.len && !h;
+                            h' = gi(ld_g, q, -1) == edges[e].dst_g && gi(vb, gi(lds, q, -1), -1) == mb;
+                        }.h;
+                    };
+                }.k;
+            own_ok = cok
+                && nl_ok
+                && (pure_loc
+                    || pdups.len == 0
+                        && loop g {
+                            initial .k = true;
+                            while g < phis.len && k;
+                            k' = verify_one_phi_own(f, vb, gi(phis, g, -1), g, drops, dr_g, edges);
+                        }.k);
+            if !own_ok { sroa_empty_grp_plan() } else {
+                GrpPlan(
+                    ok: true,
+                    phis:,
+                    nw:,
+                    pm:,
+                    syms:,
+                    su:,
+                    sty:,
+                    ord:,
+                    def_k:,
+                    lds:,
+                    ld_g:,
+                    lsl:,
+                    drops:,
+                    dr_g:,
+                    pdups:,
+                    edges:,
+                )
+            }
+        }
+    }
+}
