@@ -523,4 +523,216 @@ function parseYamlViaPython(filePath) {
   });
 }
 
+// ============================================================================
+// PK1: flake.nix stages from dist/stage/.../bin/{zedc,zedi,zedsh} & pins bootstrap
+// ============================================================================
+{
+  const flakeText = await fsp.readFile(path.join(repoRoot, "flake.nix"), "utf8");
+  const buildShText = await fsp.readFile(path.join(repoRoot, "scripts/build_pure_zed_release.sh"), "utf8");
+  assert.ok(flakeText.includes("pkgs.fetchurl"), "PK1: flake.nix must fetch pinned bootstrap via pkgs.fetchurl");
+  assert.ok(flakeText.includes("bootstrapHashes"), "PK1: flake.nix must declare pinned bootstrapHashes");
+  assert.ok(flakeText.includes('--stage-dir "$PWD/dist/stage/zedpl-${releaseTag}-${targetId}"'), "PK1: flake.nix must pass --stage-dir");
+  assert.ok(flakeText.includes('stage_bin="$PWD/dist/stage/zedpl-${releaseTag}-${targetId}/bin"'), "PK1: flake.nix must install from staged bin dir");
+  assert.ok(!flakeText.includes('cp "$PWD/dist/out/zedc"'), "PK1: flake.nix must not copy missing dist/out/zedc");
+  for (const tgt of ["x86_64-linux", "aarch64-linux", "x86_64-macos", "aarch64-macos"]) {
+    const m = buildShText.match(new RegExp(`v0\\.9\\.0:${tgt}\\)\\s+echo "([0-9a-f]{64})"`));
+    assert.ok(m && flakeText.includes(m[1]), `PK1: flake.nix must pin ${tgt} bootstrap SHA-256`);
+  }
+  console.log("PASS: PK1 flake.nix staged bin install & pinned bootstrap");
+}
+
+// ============================================================================
+// PK2: mise-asdf/bin/install private temp file, fail-closed curl/truncation,
+//      and verification of installed zedc/zedi/zedsh commands
+// ============================================================================
+{
+  const installBin = path.join(repoRoot, "packaging/mise-asdf/bin/install");
+  const installSrc = await fsp.readFile(installBin, "utf8");
+  assert.ok(installSrc.includes("chmod 0700") && installSrc.includes("chmod 0600"), "PK2: mise install must restrict temp dir/file modes");
+  assert.ok(!installSrc.includes("| sh"), "PK2: mise install must not pipe curl directly into sh");
+
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "zed-pk2-audit-"));
+  try {
+    const fullMock = [
+      "#!/usr/bin/env sh",
+      "set -eu",
+      'mkdir -p "$ZED_INSTALL_DIR"',
+      "for b in zedc zedi zedsh; do",
+      '  printf "#!/usr/bin/env sh\\necho \\"%s %s\\"\\n" "$b" "$ZED_VERSION" > "$ZED_INSTALL_DIR/$b"',
+      '  chmod 0755 "$ZED_INSTALL_DIR/$b"',
+      "done",
+      "",
+    ].join("\n");
+    const partialMock = [
+      "#!/usr/bin/env sh",
+      "set -eu",
+      'mkdir -p "$ZED_INSTALL_DIR"',
+      "for b in zedc zedi; do",
+      '  printf "#!/usr/bin/env sh\\necho \\"%s %s\\"\\n" "$b" "$ZED_VERSION" > "$ZED_INSTALL_DIR/$b"',
+      '  chmod 0755 "$ZED_INSTALL_DIR/$b"',
+      "done",
+      "",
+    ].join("\n");
+    const truncatedMock = "#!/usr/bin/env sh\nif true; then\n  echo truncated\n";
+    const fullSha = sha256Hex(Buffer.from(fullMock, "utf8"));
+
+    await withServer((req, res) => {
+      if (req.url === "/full.sh") {
+        res.writeHead(200);
+        res.end(fullMock);
+      } else if (req.url === "/partial.sh") {
+        res.writeHead(200);
+        res.end(partialMock);
+      } else if (req.url === "/truncated.sh") {
+        res.writeHead(200);
+        res.end(truncatedMock);
+      } else if (req.url === "/empty.sh") {
+        res.writeHead(200);
+        res.end("");
+      } else {
+        res.writeHead(404);
+        res.end("not found");
+      }
+    }, async (baseUrl) => {
+      const r404 = await runCmd(installBin, [], {
+        env: { ...process.env, ASDF_INSTALL_VERSION: "0.9.1", ASDF_INSTALL_PATH: path.join(tmpDir, "p404"), ZED_INSTALLER_URL: `${baseUrl}/404.sh` },
+      });
+      assert.notEqual(r404.status, 0, "PK2: must fail closed on HTTP 404");
+
+      const rEmpty = await runCmd(installBin, [], {
+        env: { ...process.env, ASDF_INSTALL_VERSION: "0.9.1", ASDF_INSTALL_PATH: path.join(tmpDir, "pempty"), ZED_INSTALLER_URL: `${baseUrl}/empty.sh` },
+      });
+      assert.notEqual(rEmpty.status, 0, "PK2: must fail closed on empty download");
+
+      const rTrunc = await runCmd(installBin, [], {
+        env: { ...process.env, ASDF_INSTALL_VERSION: "0.9.1", ASDF_INSTALL_PATH: path.join(tmpDir, "ptrunc"), ZED_INSTALLER_URL: `${baseUrl}/truncated.sh` },
+      });
+      assert.notEqual(rTrunc.status, 0, "PK2: must fail closed on truncated script");
+
+      const rPartial = await runCmd(installBin, [], {
+        env: { ...process.env, ASDF_INSTALL_VERSION: "0.9.1", ASDF_INSTALL_PATH: path.join(tmpDir, "ppartial"), ZED_INSTALLER_URL: `${baseUrl}/partial.sh` },
+      });
+      assert.notEqual(rPartial.status, 0, "PK2: must fail closed when installed zedsh command is missing");
+
+      const okPath = path.join(tmpDir, "pok");
+      const rOk = await runCmd(installBin, [], {
+        env: {
+          ...process.env,
+          ASDF_INSTALL_VERSION: "0.9.1",
+          ASDF_INSTALL_PATH: okPath,
+          ZED_INSTALLER_URL: `${baseUrl}/full.sh`,
+          ZED_INSTALLER_SHA256: fullSha,
+          ZED_VERIFY_INSTALLED_BINS: "1",
+        },
+      });
+      assert.equal(rOk.status, 0, `PK2: valid mise install failed: ${rOk.stderr}`);
+      for (const bin of ["zedc", "zedi", "zedsh"]) {
+        const out = execFileSync(path.join(okPath, "bin", bin), ["--version"], { encoding: "utf8" }).trim();
+        assert.equal(out, `${bin} v0.9.1`, `PK2: verified output mismatch for ${bin}`);
+      }
+    });
+    console.log("PASS: PK2 mise-asdf private temp file, fail-closed curl/truncation & installed command verification");
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+}
+
+// ============================================================================
+// PK3: install.sh verifies all 3 binaries & staged --version BEFORE atomic swap
+//      so missing or broken 3rd binary (zedsh) NEVER leaves mixed versions
+// ============================================================================
+{
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "zed-pk3-audit-"));
+  try {
+    const osName = process.platform === "darwin" ? "macos" : "linux";
+    const archName = process.arch === "arm64" ? "aarch64" : "x86_64";
+    const target = `${archName}-${osName}`;
+    const ver = "v0.9.1";
+    const archiveName = `zedpl-${ver}-${target}.tar.xz`;
+
+    async function makeArchive(sub, scripts) {
+      const root = path.join(tmpDir, sub);
+      const binDir = path.join(root, `zedpl-${ver}-${target}/bin`);
+      await fsp.mkdir(binDir, { recursive: true });
+      for (const [name, content] of Object.entries(scripts)) {
+        await fsp.writeFile(path.join(binDir, name), content, { mode: 0o755 });
+      }
+      const outArc = path.join(tmpDir, `${sub}.tar.xz`);
+      execFileSync("tar", ["-cJf", outArc, "-C", root, `zedpl-${ver}-${target}`]);
+      return fsp.readFile(outArc);
+    }
+
+    const v1Arc = await makeArchive("v1", {
+      zedc: '#!/usr/bin/env sh\necho "zedc 0.9.1"\n',
+      zedi: '#!/usr/bin/env sh\necho "zedi 0.9.1"\n',
+      zedsh: '#!/usr/bin/env sh\necho "zedsh 0.9.1"\n',
+    });
+    const missing3rdArc = await makeArchive("missing_zedsh", {
+      zedc: '#!/usr/bin/env sh\necho "zedc 0.9.2"\n',
+      zedi: '#!/usr/bin/env sh\necho "zedi 0.9.2"\n',
+    });
+    const broken3rdArc = await makeArchive("broken_zedsh", {
+      zedc: '#!/usr/bin/env sh\necho "zedc 0.9.2"\n',
+      zedi: '#!/usr/bin/env sh\necho "zedi 0.9.2"\n',
+      zedsh: "#!/usr/bin/env sh\nexit 17\n",
+    });
+
+    await withServer((req, res) => {
+      const routes = {
+        [`/v1/${archiveName}`]: v1Arc,
+        "/v1/SHA256SUMS.txt": `${sha256Hex(v1Arc)}  ${archiveName}\n`,
+        [`/missing/${archiveName}`]: missing3rdArc,
+        "/missing/SHA256SUMS.txt": `${sha256Hex(missing3rdArc)}  ${archiveName}\n`,
+        [`/broken/${archiveName}`]: broken3rdArc,
+        "/broken/SHA256SUMS.txt": `${sha256Hex(broken3rdArc)}  ${archiveName}\n`,
+      };
+      if (Object.prototype.hasOwnProperty.call(routes, req.url)) {
+        res.writeHead(200);
+        res.end(routes[req.url]);
+      } else {
+        res.writeHead(404);
+        res.end("not found");
+      }
+    }, async (baseUrl) => {
+      const installDir = path.join(tmpDir, "active");
+      const installer = path.join(repoRoot, "packaging/install.sh");
+      const r1 = await runCmd(installer, [], {
+        env: { ...process.env, ZED_VERSION: ver, ZED_INSTALL_DIR: installDir, ZED_DOWNLOAD_BASE_URL: `${baseUrl}/v1` },
+      });
+      assert.equal(r1.status, 0, `PK3: baseline install failed: ${r1.stderr}`);
+
+      // Missing 3rd binary (zedsh) must fail before swapping zedc/zedi
+      const rMiss = await runCmd(installer, [], {
+        env: { ...process.env, ZED_VERSION: ver, ZED_INSTALL_DIR: installDir, ZED_DOWNLOAD_BASE_URL: `${baseUrl}/missing` },
+      });
+      assert.notEqual(rMiss.status, 0, "PK3: missing zedsh must fail closed");
+      for (const bin of ["zedc", "zedi", "zedsh"]) {
+        assert.equal(
+          execFileSync(path.join(installDir, bin), ["--version"], { encoding: "utf8" }).trim(),
+          `${bin} 0.9.1`,
+          `PK3: ${bin} must remain 0.9.1 (no mixed versions after missing 3rd binary)`,
+        );
+      }
+
+      // Failing staged zedsh --version must fail before swapping zedc/zedi
+      const rBrok = await runCmd(installer, [], {
+        env: { ...process.env, ZED_VERSION: ver, ZED_INSTALL_DIR: installDir, ZED_DOWNLOAD_BASE_URL: `${baseUrl}/broken` },
+      });
+      assert.notEqual(rBrok.status, 0, "PK3: broken staged zedsh --version must fail closed");
+      for (const bin of ["zedc", "zedi", "zedsh"]) {
+        assert.equal(
+          execFileSync(path.join(installDir, bin), ["--version"], { encoding: "utf8" }).trim(),
+          `${bin} 0.9.1`,
+          `PK3: ${bin} must remain 0.9.1 (no mixed versions after failed staged --version)`,
+        );
+      }
+      const leftover = (await fsp.readdir(installDir)).filter((e) => e.startsWith(".zedpl-stage."));
+      assert.deepEqual(leftover, [], "PK3: staging directory must be cleaned up on failure");
+    });
+    console.log("PASS: PK3 install.sh pre-swap 3-binary + staged --version verification (zero mixed versions)");
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+}
+
 console.log("ALL_PACKAGING_AUDIT_P1_P14_TESTS_PASSED");

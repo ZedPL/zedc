@@ -493,9 +493,13 @@ int main(int argc, char **argv) {
         U256 k = u256_from_be(kb);
 
         AffPt q_m;
-        jac_to_aff(jac_mul_tab(d, gtab), &q_m);
+        if (!jac_to_aff(jac_mul_tab(d, gtab), &q_m)) {
+            return 1;
+        }
         U256 r_sig, s_sig;
-        ecdsa_sign(d, z, k, gtab, &r_sig, &s_sig);
+        if (!ecdsa_sign(d, z, k, gtab, &r_sig, &s_sig)) {
+            return 1;
+        }
         if (ecdsa_verify(q_m, z, r_sig, s_sig, g_pt)) verified++;
 
         if ((idx & 3) == 3) {

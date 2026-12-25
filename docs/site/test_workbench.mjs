@@ -2,7 +2,14 @@
 // declarative //@control/@output directives, and arbitrary code editing.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { createPlaygroundRunner } from './runtime/playground_wasm.js';
+import {
+  REQUIRED_PLAYGROUND_EXPORTS,
+  compilePlaygroundWasmModule,
+  createPlaygroundRunner,
+  instantiatePlaygroundCompiler,
+  validatePlaygroundInstanceExports,
+  validatePlaygroundWasmModule,
+} from './runtime/playground_wasm.js';
 import { parseDirectives, readBindingValue, snapNumericLiteral, writeBindingValue } from './runtime/directives.js';
 import { renderInspectorCard, renderLineValuesBox } from './runtime/inspector_ui.js';
 
@@ -82,5 +89,60 @@ assert.ok(!/\bmain\s*\(/.test(fmt1.formatted), 'formatter must keep unwrapped sc
 const fmt2 = await runner.format(fmt1.formatted);
 assert.equal(fmt2.ok, true);
 assert.equal(fmt1.formatted, fmt2.formatted);
+
+// 10. D1: Validate memory AND all 5 exported functions with exact kinds at init.
+assert.deepEqual(REQUIRED_PLAYGROUND_EXPORTS, {
+  memory: 'memory',
+  alloc: 'function',
+  dealloc: 'function',
+  eval_zed: 'function',
+  check_zed: 'function',
+  format_zed: 'function',
+});
+const liveMod = await compilePlaygroundWasmModule();
+const liveExports = validatePlaygroundWasmModule(liveMod);
+for (const [name, kind] of Object.entries(REQUIRED_PLAYGROUND_EXPORTS)) {
+  assert.equal(liveExports.get(name), kind, `D1: expected export "${name}" to have kind "${kind}"`);
+}
+const sec = (id, payload) => [id, payload.length, ...payload];
+const str = (s) => [s.length, ...Array.from(s, (c) => c.charCodeAt(0))];
+const d1TypeSec = sec(1, [
+  3,
+  0x60, 1, 0x7f, 1, 0x7f,
+  0x60, 2, 0x7f, 0x7f, 0,
+  0x60, 2, 0x7f, 0x7f, 1, 0x7e,
+]);
+const d1FuncSec = sec(3, [4, 0, 1, 2, 2]);
+const d1MemSec = sec(5, [1, 0, 1]);
+const d1GlobSec = sec(6, [1, 0x7f, 0, 0x41, 0, 0x0b]);
+const d1CodeSec = sec(10, [4, 4, 0, 0x41, 0, 0x0b, 2, 0, 0x0b, 4, 0, 0x42, 0, 0x0b, 4, 0, 0x42, 0, 0x0b]);
+const badKindExp = sec(7, [
+  6,
+  ...str('memory'), 0x02, 0,
+  ...str('alloc'), 0x00, 0,
+  ...str('dealloc'), 0x00, 1,
+  ...str('eval_zed'), 0x03, 0,
+  ...str('check_zed'), 0x00, 2,
+  ...str('format_zed'), 0x00, 3,
+]);
+const badKindMod = new WebAssembly.Module(
+  new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, ...d1TypeSec, ...d1FuncSec, ...d1MemSec, ...d1GlobSec, ...badKindExp, ...d1CodeSec]),
+);
+assert.throws(
+  () => validatePlaygroundWasmModule(badKindMod),
+  /Invalid zed_playground\.wasm ABI exports.*"eval_zed" expected function, got global/,
+);
+await assert.rejects(
+  () => instantiatePlaygroundCompiler(badKindMod),
+  /Invalid zed_playground\.wasm ABI exports/,
+);
+assert.throws(
+  () => validatePlaygroundInstanceExports({ memory: {}, alloc() {}, dealloc() {}, eval_zed() {}, check_zed() {}, format_zed() {} }),
+  /missing WebAssembly\.Memory "memory"/,
+);
+assert.throws(
+  () => validatePlaygroundInstanceExports({ memory: new WebAssembly.Memory({ initial: 1 }), alloc() {}, dealloc() {}, eval_zed() {}, check_zed() {} }),
+  /missing function "format_zed"/,
+);
 
 console.log('WORKBENCH_TESTS_OK');
