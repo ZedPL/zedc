@@ -1,0 +1,313 @@
+//! Fusion IR rewriter, block-compaction, and linear-time use-mask helpers for
+//! `stage1_driver.ir_opt_v11_loop_fusion_scev` (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_validate.{ir_validate};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like};
+import stage1_driver.ir_opt_v10_hotspot_crush_helpers.{hc_ext_name};
+import stage1_driver.ir_opt_v11_loop_fusion_scev_helpers.{CountedLoop, lfs_const_i64, lfs_remap_inst_bmap};
+import stage1_driver.ir_opt_v11_loop_scalarize_licm_helpers.{v11_dce_pure_unused};
+import stage1_driver.lower_frames.{ExtPool};
+
+/// Verified adjacent producer-consumer loop-fusion rewrite plan.
+struct FusionPlan {
+    lp1: CountedLoop,
+    lp2: CountedLoop,
+    tmp_v: int,
+    expr1: int,
+    store_i: int,
+    load_is: [int],
+    dp_is: [int],
+    addr_is: [int],
+    drop_is: [int],
+    l2_bps: [int],
+    l2_inits: [int],
+    l2_nexts: [int],
+}
+
+/// Returns `true` iff [v] is an unchecked, non-secret `TY_I64` instruction.
+lfs_is_clean_i64(f: IrFunc, v: int) -> bool = v >= 0
+    && v < f.ops.len
+    && gi(f.types, v, -1) == TY[#i64]
+    && gi(f.imm, v, -1) == 0
+    && gi(f.secret, v, 0) == 0;
+
+/// Returns `true` iff [v] is a fresh flat-array allocation call.
+lfs_is_fresh_farr_alloc(f: IrFunc, exts: ExtPool, fn_cnt: int, v: int) -> bool {
+    if v < 0 || v >= f.ops.len || gi(f.ops, v, -1) != IR[#call] || gi(f.secret, v, 0) != 0 { false } else {
+        nm = hc_ext_name(exts, fn_cnt, gi(f.a0, v, -1));
+        nm == "s1_farr_new"
+            || nm == "s1_arr_new"
+            || nm == "s1_arr_fill"
+            || nm == "s1_arr_repeat"
+            || nm == "s1_arr_repeat_rc"
+            || nm == "s1_heap_alloc"
+    }
+}
+
+/// Returns `true` iff [off] computes exact `iv << 3` or `iv * 8` (unchecked, non-secret).
+lfs_is_unit_idx8(f: IrFunc, off: int, iv: int) -> bool {
+    if !lfs_is_clean_i64(f, off) { false } else {
+        (op, x0, x1) = (gi(f.ops, off, -1), gi(f.a0, off, -1), gi(f.a1, off, -1));
+        (k0, v0) = lfs_const_i64(f, x0);
+        (k1, v1) = lfs_const_i64(f, x1);
+        op == IR[#shl] && x0 == iv && k1 && v1 == 3
+            || op == IR[#mul] && (x0 == iv && k1 && v1 == 8 || x1 == iv && k0 && v0 == 8)
+    }
+}
+
+/// Returns `true` iff [addr] computes exact `base + (iv << 3)` or `base + iv * 8`.
+lfs_match_unit_addr(f: IrFunc, addr: int, base: int, iv: int) -> bool {
+    if !lfs_is_clean_i64(f, addr) || gi(f.ops, addr, -1) != IR[#add] { false } else {
+        (x0, x1) = (gi(f.a0, addr, -1), gi(f.a1, addr, -1));
+        x0 == base && lfs_is_unit_idx8(f, x1, iv) || x1 == base && lfs_is_unit_idx8(f, x0, iv)
+    }
+}
+
+/// Extracts `base` from `addr = base + (iv << 3)` (or `* 8`), returning `-1` if unmatched.
+lfs_extract_unit_base(f: IrFunc, addr: int, iv: int) -> int {
+    if !lfs_is_clean_i64(f, addr) || gi(f.ops, addr, -1) != IR[#add] { -1 } else {
+        (x0, x1) = (gi(f.a0, addr, -1), gi(f.a1, addr, -1));
+        if lfs_is_unit_idx8(f, x1, iv) then x0 else if lfs_is_unit_idx8(f, x0, iv) then x1 else -1
+    }
+}
+
+/// Returns `true` iff [b1] and [b2] represent the identical trip count bound (same vreg or const).
+lfs_same_trip_bound(f: IrFunc, b1: int, b2: int) -> bool {
+    if b1 == b2 { true } else {
+        (k1, v1) = lfs_const_i64(f, b1);
+        (k2, v2) = lfs_const_i64(f, b2);
+        k1 && k2 && v1 == v2
+    }
+}
+
+/// Counts leading `IR_BLOCK_PARAM` instructions in [hdr].
+lfs_hdr_phi_cnt(f: IrFunc, hdr: int) -> int {
+    (hs, hl) = (gi(f.block_start, hdr, 0), gi(f.block_len, hdr, 0));
+    loop k {
+        initial .c = 0;
+        while k < hl && gi(f.ops, hs + k, -1) == IR[#block_param];
+        c' = c + 1;
+    }.c
+}
+
+/// Returns the first vreg used by instruction [i] that is flagged in [mask], or `-1` in `O(arity)`.
+lfs_inst_uses_mask(f: IrFunc, mask: [int], i: int) -> int {
+    (op, u0, u1, u2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+    if ir_uses_a0(op) && gi(mask, u0, 0) != 0 { u0 } else if ir_uses_a1(op) && gi(mask, u1, 0) != 0 {
+        u1
+    } else if ir_uses_a2(op) && gi(mask, u2, 0) != 0 { u2 } else if ir_uses_call_args(op) {
+        loop k {
+            initial .h = -1;
+            while k < u2 && h < 0;
+            v = gi(f.call_args, u1 + k, -1);
+            if gi(mask, v, 0) != 0 {
+                h' = v;
+            };
+        }.h
+    } else if op == IR[#jmp] {
+        loop k {
+            initial .h = -1;
+            while k < u2 && h < 0;
+            v = gi(f.phi_srcs, u1 + k, -1);
+            if gi(mask, v, 0) != 0 {
+                h' = v;
+            };
+        }.h
+    } else { -1 }
+}
+
+/// Checks in `O(N)` that no value defined inside [in_lp] is consumed outside [in_lp].
+lfs_loop_no_live_outs(f: IrFunc, vblk: [int], in_lp: [int]) -> bool {
+    in_m = loop i {
+        initial .m = fill_ints(f.ops.len, 0);
+        while i < f.ops.len;
+        if gi(in_lp, gi(vblk, i, -1), 0) == 1 {
+            m' = si(m, i, 1);
+        };
+    }.m;
+    loop i {
+        initial .ok = true;
+        while i < f.ops.len && ok;
+        if gi(in_lp, gi(vblk, i, -1), 0) == 0 && lfs_inst_uses_mask(f, in_m, i) >= 0 {
+            ok' = false;
+        };
+    }.ok
+}
+
+local mark_list(d0: [int], xs: [int]) -> [int] = loop k {
+    initial .d = d0;
+    while k < xs.len;
+    d' = si(d, gi(xs, k, 0), 1);
+}.d;
+
+local build_del_and_bmap(f: IrFunc, pl: FusionPlan) -> ([int], [int]) {
+    (n, nb) = (f.ops.len, f.num_blocks);
+    d0 = si(si(si(fill_ints(n, 0), pl.tmp_v, 1), pl.store_i, 1), pl.lp2.iv_next, 1);
+    del = mark_list(mark_list(mark_list(mark_list(d0, pl.dp_is), pl.addr_is), pl.drop_is), pl.load_is);
+    bmap = loop b {
+        initial .bm = fill_ints(nb, -1);
+        initial .cur = 0;
+        while b < nb;
+        if b != pl.lp2.pre && b != pl.lp2.hdr && b != pl.lp2.body {
+            (bm', cur') = (si(bm, b, cur), cur + 1);
+        };
+    }.bm;
+    (del, bmap)
+}
+
+local map_blk_range(m0: [int], cur0: int, del: [int], bs: int, end_k: int) -> ([int], int) {
+    st = loop k {
+        initial .m1 = m0;
+        initial .c1 = cur0;
+        while k < end_k;
+        idx = bs + k;
+        if gi(del, idx, 0) == 0 {
+            (m1', c1') = (si(m1, idx, c1), c1 + 1);
+        };
+    };
+    (st.m1, st.c1)
+}
+
+local map_hdr1_vmap(f: IrFunc, pl: FusionPlan, m0: [int], cur0: int, bs: int, bl: int) -> ([int], int) {
+    st = loop k {
+        initial .m1 = m0;
+        initial .c1 = cur0;
+        initial .ins = false;
+        while k < bl;
+        idx = bs + k;
+        is_bp = gi(f.ops, idx, -1) == IR[#block_param];
+        (m_a, c_a, ins_a) = if !ins && !is_bp {
+            sp = loop j {
+                initial .mp = m1;
+                initial .cp = c1;
+                while j < pl.l2_bps.len;
+                (mp', cp') = (si(mp, gi(pl.l2_bps, j, 0), cp), cp + 1);
+            };
+            (sp.mp, sp.cp, true)
+        } else { (m1, c1, ins) };
+        (m1', c1', ins') = (si(m_a, idx, c_a), c_a + 1, ins_a);
+    };
+    (st.m1, st.c1)
+}
+
+local build_fusion_vmap(f: IrFunc, pl: FusionPlan, del: [int], bmap: [int]) -> [int] {
+    (n, nb) = (f.ops.len, f.num_blocks);
+    vm0 = loop b {
+        initial .m = fill_ints(n, -1);
+        initial .cur = 0;
+        while b < nb;
+        if gi(bmap, b, -1) >= 0 {
+            (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+            if b == pl.lp1.pre || b == pl.lp1.body {
+                b2 = if b == pl.lp1.pre then pl.lp2.pre else pl.lp2.body;
+                (b2s, b2l) = (gi(f.block_start, b2, 0), gi(f.block_len, b2, 0));
+                (m1, c1) = map_blk_range(m, cur, del, bs, bl - 1);
+                (m2, c2) = map_blk_range(m1, c1, del, b2s, b2l - 1);
+                (m', cur') = (si(m2, bs + bl - 1, c2), c2 + 1);
+            } else if b == pl.lp1.hdr {
+                (m', cur') = map_hdr1_vmap(f, pl, m, cur, bs, bl);
+            } else {
+                (m', cur') = map_blk_range(m, cur, del, bs, bl);
+            };
+        };
+    }.m;
+    vm1 = si(vm0, pl.lp2.iv, gi(vm0, pl.lp1.iv, 0));
+    ev_new = gi(vm1, pl.expr1, 0);
+    loop k {
+        initial .m = vm1;
+        while k < pl.load_is.len;
+        m' = si(m, gi(pl.load_is, k, 0), ev_new);
+    }.m
+}
+
+local emit_blk_range(
+    f: IrFunc,
+    acc: IrFunc,
+    vm: [int],
+    bmap: [int],
+    del: [int],
+    bs: int,
+    end_k: int,
+) -> IrFunc = loop k {
+    initial .a = acc;
+    while k < end_k;
+    idx = bs + k;
+    if gi(del, idx, 0) == 0 {
+        a' = lfs_remap_inst_bmap(f, idx, vm, bmap, a);
+    };
+}.a;
+
+local push_extra_phis(a: IrFunc, vm: [int], bps: [int], srcs: [int]) -> IrFunc {
+    ji = a.ops.len - 1;
+    st = loop j {
+        initial .pd = a.phi_dsts;
+        initial .ps = a.phi_srcs;
+        while j < bps.len;
+        pd' = pd.push(gi(vm, gi(bps, j, 0), 0));
+        ps' = ps.push(gi(vm, gi(srcs, j, 0), 0));
+    };
+    a with { a2 = si(a.a2, ji, gi(a.a2, ji, 0) + bps.len), phi_dsts = st.pd, phi_srcs = st.ps }
+}
+
+local emit_hdr1_blk(
+    f: IrFunc,
+    acc: IrFunc,
+    pl: FusionPlan,
+    vm: [int],
+    bmap: [int],
+    bs: int,
+    bl: int,
+) -> IrFunc = loop k {
+    initial .a = acc;
+    initial .ins = false;
+    while k < bl;
+    idx = bs + k;
+    is_bp = gi(f.ops, idx, -1) == IR[#block_param];
+    (a_p, ins_p) = if !ins && !is_bp {
+        ap = loop j {
+            initial .aa = a;
+            while j < pl.l2_bps.len;
+            aa' = lfs_remap_inst_bmap(f, gi(pl.l2_bps, j, 0), vm, bmap, aa);
+        }.aa;
+        (ap, true)
+    } else { (a, ins) };
+    a2 = lfs_remap_inst_bmap(f, idx, vm, bmap, a_p);
+    a' = if k + 1 == bl && gi(f.ops, idx, -1) == IR[#br_if] {
+        a2 with { a2 = si(a2.a2, a2.ops.len - 1, gi(bmap, pl.lp2.exit_blk, 0)) }
+    } else { a2 };
+    ins' = ins_p;
+}.a;
+
+/// Applies a verified [FusionPlan] to [f], forwarding `expr1` in register and validating via `ir_validate`.
+lfs_rewrite_fusion_plan(f: IrFunc, pl: FusionPlan) -> (IrFunc, int) {
+    (del, bmap) = build_del_and_bmap(f, pl);
+    vm = build_fusion_vmap(f, pl, del, bmap);
+    cand = loop b {
+        initial .acc = ir_empty_like(f);
+        while b < f.num_blocks;
+        if gi(bmap, b, -1) >= 0 {
+            (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+            a_blk = if b == pl.lp1.pre || b == pl.lp1.body {
+                is_pre = b == pl.lp1.pre;
+                b2 = if is_pre then pl.lp2.pre else pl.lp2.body;
+                (b2s, b2l) = (gi(f.block_start, b2, 0), gi(f.block_len, b2, 0));
+                a1 = emit_blk_range(f, acc, vm, bmap, del, bs, bl - 1);
+                a2 = emit_blk_range(f, a1, vm, bmap, del, b2s, b2l - 1);
+                a3 = lfs_remap_inst_bmap(f, bs + bl - 1, vm, bmap, a2);
+                push_extra_phis(a3, vm, pl.l2_bps, if is_pre then pl.l2_inits else pl.l2_nexts)
+            } else if b == pl.lp1.hdr { emit_hdr1_blk(f, acc, pl, vm, bmap, bs, bl) } else {
+                emit_blk_range(f, acc, vm, bmap, del, bs, bl)
+            };
+            acc' = a_blk with {
+                num_blocks = a_blk.num_blocks + 1,
+                block_start = a_blk.block_start.push(ns),
+                block_len = a_blk.block_len.push(a_blk.ops.len - ns),
+            };
+        };
+    }.acc;
+    if ir_validate(cand) is [int] then (v11_dce_pure_unused(cand), 1) else (f, 0)
+}

@@ -1,0 +1,460 @@
+//! Linear-time `O(B + E)` loop discovery (`ir_cfg_preds`), SCEV address rewriting, block-remapping, and
+//! telemetry helpers for `stage1_driver.ir_opt_v11_loop_fusion_scev` (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_cfg_preds.{CfgPreds, build_cfg_preds, cfg_find_multi_latch_loops};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_validate};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like, ir_push_mapped_slice, ir_remap_inst, ir_sl_has};
+import stage1_driver.ir_opt_v11_loop_scalarize_licm_helpers.{
+    v11_apply_hoist_rep,
+    v11_dce_pure_unused,
+    v11_inst_uses_vreg,
+    v11_push_i64,
+};
+
+/// Telemetry counters returned by `optimize_v11_loop_fusion_scev_fn` and workspace entrypoints.
+struct V11LoopFusionScevStats {
+    fns_scanned: int,
+    fns_optimized: int,
+    fns_skipped_cryptosafe: int,
+    scev_ptrs_promoted: int,
+    scev_ops_eliminated: int,
+    loops_fused: int,
+    tmp_allocs_eliminated: int,
+    tmp_mem_ops_eliminated: int,
+}
+
+/// Returns a zero-initialized [V11LoopFusionScevStats].
+v11_lfs_stats_zero() -> V11LoopFusionScevStats = V11LoopFusionScevStats(
+    fns_scanned: 0,
+    fns_optimized: 0,
+    fns_skipped_cryptosafe: 0,
+    scev_ptrs_promoted: 0,
+    scev_ops_eliminated: 0,
+    loops_fused: 0,
+    tmp_allocs_eliminated: 0,
+    tmp_mem_ops_eliminated: 0,
+);
+
+/// Adds two [V11LoopFusionScevStats] records field-wise.
+v11_lfs_stats_add(a: V11LoopFusionScevStats, b: V11LoopFusionScevStats) -> V11LoopFusionScevStats {
+    V11LoopFusionScevStats(
+        fns_scanned: a.fns_scanned + b.fns_scanned,
+        fns_optimized: a.fns_optimized + b.fns_optimized,
+        fns_skipped_cryptosafe: a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+        scev_ptrs_promoted: a.scev_ptrs_promoted + b.scev_ptrs_promoted,
+        scev_ops_eliminated: a.scev_ops_eliminated + b.scev_ops_eliminated,
+        loops_fused: a.loops_fused + b.loops_fused,
+        tmp_allocs_eliminated: a.tmp_allocs_eliminated + b.tmp_allocs_eliminated,
+        tmp_mem_ops_eliminated: a.tmp_mem_ops_eliminated + b.tmp_mem_ops_eliminated,
+    )
+}
+
+/// Canonical single-latch counted natural loop descriptor discovered in `O(B + E)`.
+struct CountedLoop {
+    hdr: int,
+    pre: int,
+    lat: int,
+    body: int,
+    exit_blk: int,
+    iv: int,
+    iv_init: int,
+    iv_next: int,
+    iv_step: int,
+    iv_step_c: bool,
+    iv_step_val: int,
+    trip_bound: int,
+    cmp_cc: int,
+    in_lp: [int],
+}
+
+/// Matched affine SCEV pointer induction plan: `base + ((row_off + iv * stride) << sh) * scale_v`.
+struct ScevPlan { target: int, base: int, row_off: int, stride: int, sh: int, scale_v: int, cost: int }
+
+/// Returns the terminator instruction index of block [b], or `-1` if empty.
+lfs_blk_term(f: IrFunc, b: int) -> int = if b < 0 || b >= f.num_blocks || gi(f.block_len, b, 0) <= 0 {
+    -1
+} else { gi(f.block_start, b, 0) + gi(f.block_len, b, 0) - 1 };
+
+/// Returns `(true, imm)` iff vreg [v] is an `IR_CONST_I64`.
+lfs_const_i64(f: IrFunc, v: int) -> (bool, int) = if v >= 0
+    && v < f.ops.len
+    && gi(f.ops, v, -1) == IR[#const_i64] then (true, gi(f.imm, v, 0)) else (false, 0);
+
+/// Returns shift amount `1..=6` iff [k] is a power-of-two scale (`2, 4, 8, 16, 32, 64`), else `0`.
+lfs_pow2_shift(k: int) -> int = if k == 2 { 1 } else if k == 4 { 2 } else if k == 8 { 3 } else if k == 16 {
+    4
+} else if k == 32 { 5 } else if k == 64 { 6 } else { 0 };
+
+/// Returns the phi source vreg passed on `IR_JMP` [ti] for destination `IR_BLOCK_PARAM` [dst], or `-1`.
+lfs_phi_src(f: IrFunc, ti: int, dst: int) -> int {
+    (ps, pn) = (gi(f.a1, ti, 0), gi(f.a2, ti, 0));
+    loop k {
+        initial .hit = -1;
+        while k < pn && hit < 0;
+        if gi(f.phi_dsts, ps + k, -1) == dst {
+            hit' = gi(f.phi_srcs, ps + k, -1);
+        };
+    }.hit
+}
+
+/// Returns `true` iff vreg [v] is defined strictly before [pre]'s terminator and dominates [pre].
+lfs_dom_pre(dom: DomTree, vblk: [int], f: IrFunc, v: int, pre: int) -> bool {
+    db = if v >= 0 then gi(vblk, v, -1) else -1;
+    ti = lfs_blk_term(f, pre);
+    v >= 0 && db >= 0 && db <= pre && v < ti && ir_dom_dominates(dom, db, pre)
+}
+
+/// Returns `true` iff vreg [v] has any SSA use outside the loop block mask [in_lp].
+lfs_used_outside(f: IrFunc, vblk: [int], in_lp: [int], v: int) -> bool = loop i {
+    initial .out = false;
+    while i < f.ops.len && !out;
+    if gi(in_lp, gi(vblk, i, -1), 0) == 0 {
+        (u, _) = v11_inst_uses_vreg(f, i, v);
+        out' = u;
+    };
+}.out;
+
+local norm_lt_cc(cc: int, swap: bool) -> int = if !swap {
+    if cc == CC[#l] || cc == CC[#b] then cc else -1
+} else if cc == CC[#g] { CC[#l] } else if cc == CC[#a] { CC[#b] } else { -1 };
+
+local match_counted_iv(
+    f: IrFunc,
+    dom: DomTree,
+    vblk: [int],
+    hdr: int,
+    pre: int,
+    lat: int,
+    in_lp: [int],
+) -> CountedLoop | #none {
+    (hs, hl, ht) = (gi(f.block_start, hdr, 0), gi(f.block_len, hdr, 0), lfs_blk_term(f, hdr));
+    (pt, lt) = (lfs_blk_term(f, pre), lfs_blk_term(f, lat));
+    if hl < 3
+        || gi(f.ops, ht, -1) != IR[#br_if]
+        || gi(f.ops, pt, -1) != IR[#jmp]
+        || gi(f.a0, pt, -1) != hdr
+        || gi(f.ops, lt, -1) != IR[#jmp]
+        || gi(f.a0, lt, -1) != hdr {
+        return #none;
+    };
+    (ci, t0, t1) = (gi(f.a0, ht, -1), gi(f.a1, ht, -1), gi(f.a2, ht, -1));
+    if ci < hs || ci >= ht || gi(f.ops, ci, -1) != IR[#cmp] || gi(f.secret, ci, 0) != 0 {
+        return #none;
+    };
+    (in0, in1) = (gi(in_lp, t0, 0) == 1 && t0 != hdr, gi(in_lp, t1, 0) == 1 && t1 != hdr);
+    if !(in0 && !in1) {
+        return #none;
+    };
+    (c0, c1, cc) = (gi(f.a0, ci, -1), gi(f.a1, ci, -1), gi(f.a2, ci, -1));
+    st = loop k {
+        initial .hit: CountedLoop | #none = #none;
+        while k < hl && hit is #none && gi(f.ops, hs + k, -1) == IR[#block_param];
+        bp = hs + k;
+        (ini, nxt) = (lfs_phi_src(f, pt, bp), lfs_phi_src(f, lt, bp));
+        if gi(f.types, bp, -1) == TY[#i64]
+            && gi(f.secret, bp, 0) == 0
+            && lfs_dom_pre(dom, vblk, f, ini, pre)
+            && nxt >= 0
+            && gi(f.ops, nxt, -1) == IR[#add]
+            && gi(f.imm, nxt, -1) == 0
+            && gi(f.secret, nxt, 0) == 0 {
+            (x0, x1) = (gi(f.a0, nxt, -1), gi(f.a1, nxt, -1));
+            sv = if x0 == bp then x1 else if x1 == bp then x0 else -1;
+            (sc, sval) = lfs_const_i64(f, sv);
+            (bd, ncc) = if c0 == bp then (c1, norm_lt_cc(cc, false)) else if c1 == bp then (
+                c0,
+                norm_lt_cc(cc, true),
+            ) else (-1, -1);
+            if sv >= 0
+                && lfs_dom_pre(dom, vblk, f, sv, pre)
+                && (!sc || sval > 0)
+                && ncc >= 0
+                && lfs_dom_pre(dom, vblk, f, bd, pre) {
+                hit' = CountedLoop(
+                    hdr:,
+                    pre:,
+                    lat:,
+                    body: t0,
+                    exit_blk: t1,
+                    iv: bp,
+                    iv_init: ini,
+                    iv_next: nxt,
+                    iv_step: sv,
+                    iv_step_c: sc,
+                    iv_step_val: sval,
+                    trip_bound: bd,
+                    cmp_cc: ncc,
+                    in_lp:,
+                );
+            };
+        };
+    };
+    st.hit
+}
+
+/// Discovers all single-latch counted natural loops in [f] in `O(B + E)` via `ir_cfg_preds`.
+lfs_find_counted_loops(f: IrFunc, dom: DomTree, vblk: [int]) -> [CountedLoop] {
+    mls = cfg_find_multi_latch_loops(f, dom);
+    loop k {
+        initial .out: [CountedLoop] = [];
+        while k < mls.len;
+        ml = mls[k];
+        if ml.lats.len == 1 && ml.pre >= 0 && ml.pre < ml.hdr && ir_dom_dominates(dom, ml.pre, ml.hdr) {
+            lat = gi(ml.lats, 0, -1);
+            if lat >= ml.hdr {
+                match match_counted_iv(f, dom, vblk, ml.hdr, ml.pre, lat, ml.in_lp) {
+                    #none -> {},
+                    cl -> {
+                        out*.push(cl);
+                    },
+                };
+            };
+        };
+    }.out
+}
+
+local is_pure_affine_op(f: IrFunc, i: int) -> bool {
+    (op, im, sc) = (gi(f.ops, i, -1), gi(f.imm, i, 0), gi(f.secret, i, 0));
+    sc == 0
+        && gi(f.types, i, TY[#i64]) == TY[#i64]
+        && (op == IR[#const_i64]
+            || im == 0 && (op == IR[#add] || op == IR[#sub] || op == IR[#mul] || op == IR[#shl]))
+}
+
+local affine_op_inv(f: IrFunc, dom: DomTree, vblk: [int], in_lp: [int], pre: int, h: [int], v: int) -> bool {
+    (vb, hb) = (gi(vblk, v, -1), gi(h, v, -1));
+    eb = if hb >= 0 then hb else vb;
+    v >= 0 && gi(in_lp, eb, 0) == 0 && lfs_dom_pre(dom, vblk, f, v, pre)
+        || hb >= 0 && gi(in_lp, hb, 0) == 0 && hb <= pre && ir_dom_dominates(dom, hb, pre)
+}
+
+/// Hoists loop-invariant pure affine integer ops (`i * stride`, etc.) to preheaders in `O(B + E + N)`.
+lfs_hoist_pure_affine(f: IrFunc) -> (IrFunc, int) = match ir_build_block_map(f) {
+    #invalidIr -> (f, 0),
+    vblk -> match ir_build_dom_tree(f) {
+        #invalidIr -> (f, 0),
+        dom -> {
+            mls = cfg_find_multi_latch_loops(f, dom);
+            if mls.len == 0 { (f, 0) } else {
+                n = f.ops.len;
+                st = loop r {
+                    initial .hoist = fill_ints(n, -1);
+                    initial .cnt = 0;
+                    initial .chg = true;
+                    while r < 4 && chg;
+                    step = loop i {
+                        initial .h = hoist;
+                        initial .c = cnt;
+                        initial .d = false;
+                        while i < n;
+                        if gi(h, i, -1) < 0 && is_pure_affine_op(f, i) {
+                            (op, u0, u1, ib) = (
+                                gi(f.ops, i, -1),
+                                gi(f.a0, i, -1),
+                                gi(f.a1, i, -1),
+                                gi(vblk, i, -1),
+                            );
+                            dst = loop li {
+                                initial .best = -1;
+                                while li < mls.len && best < 0;
+                                ml = mls[li];
+                                if ml.pre < ml.hdr
+                                    && ir_dom_dominates(dom, ml.pre, ml.hdr)
+                                    && gi(ml.in_lp, ib, 0) == 1 {
+                                    ok0 = !ir_uses_a0(op)
+                                        || affine_op_inv(f, dom, vblk, ml.in_lp, ml.pre, h, u0);
+                                    ok1 = !ir_uses_a1(op)
+                                        || affine_op_inv(f, dom, vblk, ml.in_lp, ml.pre, h, u1);
+                                    if ok0 && ok1 {
+                                        best' = ml.pre;
+                                    };
+                                };
+                            }.best;
+                            if dst >= 0 {
+                                (h', c', d') = (si(h, i, dst), c + 1, true);
+                            };
+                        };
+                    };
+                    (hoist', cnt', chg') = (step.h, step.c, step.d);
+                };
+                if st.cnt == 0 { (f, 0) } else {
+                    cand = v11_apply_hoist_rep(f, st.hoist, fill_ints(n, -1), fill_ints(n, 0));
+                    if ir_validate(cand) is [int] then (cand, st.cnt) else (f, 0)
+                }
+            }
+        },
+    },
+};
+
+/// Emits preheader `(ptr_init, step_bytes)` for [plan] into [acc], returning `(acc', v_init, v_step)`.
+lfs_emit_scev_preheader(acc: IrFunc, f: IrFunc, vm: [int], lp: CountedLoop, plan: ScevPlan) -> (
+    IrFunc,
+    int,
+    int,
+) {
+    (iz, iv0) = lfs_const_i64(f, lp.iv_init);
+    zero_init = iz && iv0 == 0;
+    one_step = lp.iv_step_c && lp.iv_step_val == 1;
+    (vb, vr, vs) = (gi(vm, plan.base, 0), gi(vm, plan.row_off, -1), gi(vm, plan.stride, -1));
+    (vsc, vji, vjs) = (gi(vm, plan.scale_v, -1), gi(vm, lp.iv_init, 0), gi(vm, lp.iv_step, 0));
+    (a0, v_csh) = if plan.sh > 0 { (v11_push_i64(acc, IR[#const_i64], 0, 0, plan.sh), acc.ops.len) } else {
+        (acc, -1)
+    };
+    (a1, idx0) = if zero_init { (a0, vr) } else {
+        (at, tj) = if vs >= 0 then (v11_push_i64(a0, IR[#mul], vji, vs, 0), a0.ops.len) else (a0, vji);
+        if vr >= 0 then (v11_push_i64(at, IR[#add], vr, tj, 0), at.ops.len) else (at, tj)
+    };
+    (a2, v_init) = if idx0 < 0 { (a1, vb) } else {
+        (as1, ib) = if plan.sh > 0 { (v11_push_i64(a1, IR[#shl], idx0, v_csh, 0), a1.ops.len) } else if vsc
+            >= 0 { (v11_push_i64(a1, IR[#mul], idx0, vsc, 0), a1.ops.len) } else { (a1, idx0) };
+        (v11_push_i64(as1, IR[#add], vb, ib, 0), as1.ops.len)
+    };
+    (a3, r_step) = if one_step && vs >= 0 { (a2, vs) } else if one_step && vs < 0 { (a2, -1) } else if vs
+        >= 0 { (v11_push_i64(a2, IR[#mul], vjs, vs, 0), a2.ops.len) } else { (a2, vjs) };
+    (a4, v_step) = if plan.sh > 0 {
+        if r_step < 0 { (v11_push_i64(a3, IR[#const_i64], 0, 0, shl(1, plan.sh)), a3.ops.len) } else {
+            (v11_push_i64(a3, IR[#shl], r_step, v_csh, 0), a3.ops.len)
+        }
+    } else if vsc >= 0 {
+        if r_step < 0 then (a3, vsc) else (v11_push_i64(a3, IR[#mul], r_step, vsc, 0), a3.ops.len)
+    } else if r_step < 0 { (v11_push_i64(a3, IR[#const_i64], 0, 0, 1), a3.ops.len) } else { (a3, r_step) };
+    (a4, v_init, v_step)
+}
+
+/// Counts exact instructions emitted by `lfs_emit_scev_preheader` for vmap sizing.
+local count_scev_pre_insts(f: IrFunc, lp: CountedLoop, plan: ScevPlan) -> int {
+    (iz, iv0) = lfs_const_i64(f, lp.iv_init);
+    zero_init = iz && iv0 == 0;
+    one_step = lp.iv_step_c && lp.iv_step_val == 1;
+    (has_r, has_s, has_sc) = (plan.row_off >= 0, plan.stride >= 0, plan.scale_v >= 0);
+    n0 = if plan.sh > 0 then 1 else 0;
+    n1 = if zero_init { 0 } else { (if has_s then 1 else 0) + (if has_r then 1 else 0) };
+    n2 = if zero_init && !has_r { 0 } else { (if plan.sh > 0 || has_sc then 1 else 0) + 1 };
+    n3 = if !one_step && has_s then 1 else 0;
+    n4 = if plan.sh > 0 { 1 } else if has_sc { if one_step && !has_s then 0 else 1 } else if one_step
+        && !has_s { 1 } else { 0 };
+    n0 + n1 + n2 + n3 + n4
+}
+
+local append_phi_pair(a: IrFunc, dst: int, src: int) -> IrFunc {
+    ji = a.ops.len - 1;
+    a with {
+        a2 = si(a.a2, ji, gi(a.a2, ji, 0) + 1),
+        phi_dsts = a.phi_dsts.push(dst),
+        phi_srcs = a.phi_srcs.push(src),
+    }
+}
+
+/// Rewrites [f] to introduce a single loop-carried running pointer for [plan] in [lp], gated by
+/// `ir_validate`.
+lfs_rewrite_scev_plan(f: IrFunc, lp: CountedLoop, plan: ScevPlan) -> (IrFunc, int) {
+    (n, nb, pre_add) = (f.ops.len, f.num_blocks, count_scev_pre_insts(f, lp, plan));
+    vm_st = loop b {
+        initial .m = fill_ints(n, -1);
+        initial .cur = 0;
+        initial .bp_new = -1;
+        while b < nb;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        s1 = loop k {
+            initial .m1 = m;
+            initial .c1 = cur;
+            initial .bp1 = bp_new;
+            initial .ins = false;
+            while k + 1 < bl;
+            idx = bs + k;
+            is_bp = gi(f.ops, idx, -1) == IR[#block_param];
+            (c_a, bp_a, ins_a) = if b == lp.hdr && !ins && !is_bp then (c1 + 1, c1, true) else (c1, bp1, ins);
+            if idx == plan.target {
+                (m1', c1', bp1', ins') = (m1, c_a, bp_a, ins_a);
+            } else {
+                (m1', c1', bp1', ins') = (si(m1, idx, c_a), c_a + 1, bp_a, ins_a);
+            };
+        };
+        (c_h, bp_h) = if b == lp.hdr && !s1.ins then (s1.c1 + 1, s1.c1) else (s1.c1, s1.bp1);
+        c_p = c_h + (if b == lp.pre then pre_add else 0) + (if b == lp.lat then 1 else 0);
+        (m', cur', bp_new') = if bl > 0 then (si(s1.m1, bs + bl - 1, c_p), c_p + 1, bp_h) else (
+            s1.m1,
+            c_p,
+            bp_h,
+        );
+    };
+    vm = si(vm_st.m, plan.target, vm_st.bp_new);
+    st = loop b {
+        initial .acc = ir_empty_like(f);
+        initial .v_init = -1;
+        initial .v_step = -1;
+        while b < nb;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        a1 = loop k {
+            initial .a = acc;
+            initial .ins = false;
+            while k + 1 < bl;
+            idx = bs + k;
+            is_bp = gi(f.ops, idx, -1) == IR[#block_param];
+            (a_p, ins_p) = if b == lp.hdr && !ins && !is_bp {
+                (v11_push_i64(a, IR[#block_param], 0, 0, 0), true)
+            } else { (a, ins) };
+            a' = if idx == plan.target then a_p else ir_remap_inst(f, idx, vm, 0, nb, false, a_p);
+            ins' = ins_p;
+        };
+        a2 = if b == lp.hdr && !a1.ins then v11_push_i64(a1.a, IR[#block_param], 0, 0, 0) else a1.a;
+        (a3, vi2, vs2) = if b == lp.pre { lfs_emit_scev_preheader(a2, f, vm, lp, plan) } else {
+            (a2, v_init, v_step)
+        };
+        (a4, v_next) = if b == lp.lat {
+            (v11_push_i64(a3, IR[#add], vm_st.bp_new, vs2, 0), a3.ops.len)
+        } else { (a3, -1) };
+        a5 = if bl > 0 then ir_remap_inst(f, bs + bl - 1, vm, 0, nb, false, a4) else a4;
+        a6 = if b == lp.pre { append_phi_pair(a5, vm_st.bp_new, vi2) } else if b == lp.lat {
+            append_phi_pair(a5, vm_st.bp_new, v_next)
+        } else { a5 };
+        acc' = a6 with {
+            num_blocks = a6.num_blocks + 1,
+            block_start = a6.block_start.push(ns),
+            block_len = a6.block_len.push(a6.ops.len - ns),
+        };
+        (v_init', v_step') = (vi2, vs2);
+    };
+    if ir_validate(st.acc) is [int] then (v11_dce_pure_unused(st.acc), 1) else (f, 0)
+}
+
+/// Emits instruction [idx] from [src] into [acc], remapping vregs via [vm] and block IDs via [bmap].
+lfs_remap_inst_bmap(src: IrFunc, idx: int, vm: [int], bmap: [int], acc: IrFunc) -> IrFunc {
+    (op, u0, u1, u2) = (gi(src.ops, idx, 0), gi(src.a0, idx, 0), gi(src.a1, idx, 0), gi(src.a2, idx, 0));
+    m0 = if ir_uses_a0(op) { gi(vm, u0, u0) } else if op == IR[#jmp] { gi(bmap, u0, u0) } else { u0 };
+    m1 = if ir_uses_a1(op) { gi(vm, u1, u1) } else if op == IR[#br_if] { gi(bmap, u1, u1) } else { u1 };
+    m2 = if ir_uses_a2(op) { gi(vm, u2, u2) } else if op == IR[#br_if] { gi(bmap, u2, u2) } else { u2 };
+    (ca, jm) = (ir_uses_call_args(op), op == IR[#jmp]);
+    a1 = acc with {
+        ops = acc.ops.push(op),
+        types = acc.types.push(gi(src.types, idx, 0)),
+        a0 = acc.a0.push(m0),
+        a1 = acc.a1.push(if ca then acc.call_args.len else if jm then acc.phi_dsts.len else m1),
+        a2 = acc.a2.push(if ca || jm then u2 else m2),
+        imm = acc.imm.push(gi(src.imm, idx, 0)),
+        secret = acc.secret.push(gi(src.secret, idx, 0)),
+    };
+    a1 with {
+        call_args = if ca then ir_push_mapped_slice(
+            a1.call_args,
+            src.call_args,
+            vm,
+            u1,
+            u2,
+        ) else a1.call_args,
+        phi_dsts = if jm then ir_push_mapped_slice(a1.phi_dsts, src.phi_dsts, vm, u1, u2) else a1.phi_dsts,
+        phi_srcs = if jm then ir_push_mapped_slice(a1.phi_srcs, src.phi_srcs, vm, u1, u2) else a1.phi_srcs,
+    }
+}
+
+/// Returns `true` iff [arr] contains [v] (wrapper for compact callers).
+lfs_has_int(arr: [int], v: int) -> bool = ir_sl_has(arr, 0, arr.len, v);
+
+/// Re-exports `build_cfg_preds` cleanly for `ir_opt_v11_loop_fusion_scev.zed`.
+lfs_build_preds(f: IrFunc) -> CfgPreds = build_cfg_preds(f);

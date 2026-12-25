@@ -1,0 +1,247 @@
+//! Standalone `v22` Weapon #12 Low-ZIR 2D Affine SCEV Running-Pointer Strength Reduction & Adjacent
+//! Producer-Consumer Loop Fusion pass (`PortCaps = []`).
+//!
+//! - Pass A (`v11_scev_running_ptr_fn`): detects counted inner loops `j in 0..<N` indexing
+//!   `base + (row_off + j * stride) * 8` (and `base + j * stride` with loop-invariant `stride`), promoting a
+//!   single loop-carried running pointer `ptr' = ptr + step_bytes` initialized in the preheader and
+//!   eliminating inner-loop `imul` + `shl` + `add` chains.
+//! - Pass B (`v11_fuse_producer_consumer_fn`): fuses two consecutive single-latch counted loops over the
+//!   identical trip count `0..<N` communicating via a non-escaping temporary flat array `tmp[i] = expr1(i)`
+//!   -> `tmp[i]`, forwarding `expr1(i)` in register and eliminating `tmp` allocation + store/load memory
+//!   traffic.
+//!
+//! Uses `O(B + E)` `ir_cfg_preds` loop discovery, skips `@cryptosafe` verbatim, and fails closed via
+//! `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import ir.{IR, IrFunc, TY};
+import ir_dom.{DomTree, ir_build_dom_tree};
+import ir_validate.{ir_build_block_map};
+import stage1_driver.ir_opt_v11_loop_fusion_scev_fuse.{lfs_fuse_producer_consumer_fn};
+import stage1_driver.ir_opt_v11_loop_fusion_scev_helpers.{
+    CountedLoop,
+    ScevPlan,
+    V11LoopFusionScevStats,
+    lfs_const_i64,
+    lfs_dom_pre,
+    lfs_find_counted_loops,
+    lfs_hoist_pure_affine,
+    lfs_pow2_shift,
+    lfs_rewrite_scev_plan,
+    lfs_used_outside,
+    v11_lfs_stats_add,
+    v11_lfs_stats_zero,
+};
+import stage1_driver.lower_frames.{ExtPool};
+
+local K = { #max_scev_iters -> 8, #max_hdr_phis -> 12 };
+
+local is_clean_i64(f: IrFunc, v: int) -> bool = v >= 0
+    && v < f.ops.len
+    && gi(f.types, v, -1) == TY[#i64]
+    && gi(f.imm, v, -1) == 0
+    && gi(f.secret, v, 0) == 0;
+
+local split_inv_var_in(f: IrFunc, dom: DomTree, vblk: [int], lp: CountedLoop, i: int) -> (int, int) {
+    (u0, u1) = (gi(f.a0, i, -1), gi(f.a1, i, -1));
+    i0 = lfs_dom_pre(dom, vblk, f, u0, lp.pre);
+    i1 = lfs_dom_pre(dom, vblk, f, u1, lp.pre);
+    v0 = u0 >= 0 && gi(lp.in_lp, gi(vblk, u0, -1), 0) == 1;
+    v1 = u1 >= 0 && gi(lp.in_lp, gi(vblk, u1, -1), 0) == 1;
+    if i0 && v1 then (u0, u1) else if i1 && v0 then (u1, u0) else (-1, -1)
+}
+
+local match_iv_mul_stride(f: IrFunc, dom: DomTree, vblk: [int], lp: CountedLoop, v: int) -> int {
+    if !is_clean_i64(f, v) || gi(f.ops, v, -1) != IR[#mul] || gi(lp.in_lp, gi(vblk, v, -1), 0) != 1 {
+        -1
+    } else {
+        (inv, vr) = split_inv_var_in(f, dom, vblk, lp, v);
+        if inv >= 0 && vr == lp.iv then inv else -1
+    }
+}
+
+local unwrap_scale(f: IrFunc, dom: DomTree, vblk: [int], lp: CountedLoop, v: int) -> (int, int, int, int) {
+    if !is_clean_i64(f, v) || gi(lp.in_lp, gi(vblk, v, -1), 0) != 1 { (-1, 0, -1, 0) } else {
+        op = gi(f.ops, v, -1);
+        if op == IR[#shl] {
+            (x, kv) = (gi(f.a0, v, -1), gi(f.a1, v, -1));
+            (kc, kval) = lfs_const_i64(f, kv);
+            if kc && kval >= 1 && kval <= 6 && gi(lp.in_lp, gi(vblk, x, -1), 0) == 1 {
+                (x, kval, -1, 1)
+            } else { (-1, 0, -1, 0) }
+        } else if op == IR[#mul] {
+            (inv, vr) = split_inv_var_in(f, dom, vblk, lp, v);
+            if inv < 0 { (-1, 0, -1, 0) } else {
+                (kc, kval) = lfs_const_i64(f, inv);
+                p2 = if kc then lfs_pow2_shift(kval) else 0;
+                if vr == lp.iv { (lp.iv, 0, inv, 1) } else if p2 > 0 { (vr, p2, -1, 1) } else {
+                    (vr, 0, inv, 1)
+                }
+            }
+        } else { (v, 0, -1, 0) }
+    }
+}
+
+local match_scev_at(f: IrFunc, dom: DomTree, vblk: [int], lp: CountedLoop, i: int) -> ScevPlan {
+    none = ScevPlan(target: -1, base: -1, row_off: -1, stride: -1, sh: 0, scale_v: -1, cost: 0);
+    if i == lp.iv_next
+        || !is_clean_i64(f, i)
+        || gi(f.ops, i, -1) != IR[#add]
+        || gi(lp.in_lp, gi(vblk, i, -1), 0) != 1
+        || lfs_used_outside(f, vblk, lp.in_lp, i) {
+        return none;
+    };
+    (base, var_o) = split_inv_var_in(f, dom, vblk, lp, i);
+    if base < 0 {
+        return none;
+    };
+    (idx, sh, sc_v, sc_c) = unwrap_scale(f, dom, vblk, lp, var_o);
+    if idx < 0 {
+        return none;
+    };
+    if idx == lp.iv {
+        if sh > 0 {
+            ScevPlan(target: i, base:, row_off: -1, stride: -1, sh:, scale_v: -1, cost: 1 + sc_c)
+        } else if sc_v >= 0 {
+            ScevPlan(target: i, base:, row_off: -1, stride: sc_v, sh: 0, scale_v: -1, cost: 1 + sc_c)
+        } else { none }
+    } else {
+        st_direct = match_iv_mul_stride(f, dom, vblk, lp, idx);
+        if st_direct >= 0 {
+            ScevPlan(target: i, base:, row_off: -1, stride: st_direct, sh:, scale_v: sc_v, cost: 2 + sc_c)
+        } else if is_clean_i64(f, idx) && gi(f.ops, idx, -1) == IR[#add] {
+            (row, inner_v) = split_inv_var_in(f, dom, vblk, lp, idx);
+            if row < 0 { none } else if inner_v == lp.iv && (sh > 0 || sc_v >= 0) {
+                ScevPlan(target: i, base:, row_off: row, stride: -1, sh:, scale_v: sc_v, cost: 2 + sc_c)
+            } else {
+                st_in = match_iv_mul_stride(f, dom, vblk, lp, inner_v);
+                if st_in >= 0 {
+                    ScevPlan(
+                        target: i,
+                        base:,
+                        row_off: row,
+                        stride: st_in,
+                        sh:,
+                        scale_v: sc_v,
+                        cost: 3 + sc_c,
+                    )
+                } else { none }
+            }
+        } else { none }
+    }
+}
+
+local hdr_phi_cnt(f: IrFunc, hdr: int) -> int {
+    (hs, hl) = (gi(f.block_start, hdr, 0), gi(f.block_len, hdr, 0));
+    loop k {
+        initial .c = 0;
+        while k < hl && gi(f.ops, hs + k, -1) == IR[#block_param];
+        c' = c + 1;
+    }.c
+}
+
+/// Pass A: 2D nested-loop affine SCEV running-pointer strength reduction. Returns
+/// `(opt_fn, ptrs_promoted, ops_eliminated)` and skips `@cryptosafe` verbatim.
+v11_scev_running_ptr_fn(f: IrFunc) -> (IrFunc, int, int) {
+    if f.cryptosafe {
+        return (f, 0, 0);
+    };
+    (f0, hoisted) = lfs_hoist_pure_affine(f);
+    st = loop r {
+        initial .cur = f0;
+        initial .ptrs = 0;
+        initial .elim = hoisted;
+        initial .go = true;
+        while r < K[#max_scev_iters] && go;
+        (nf, dp, de) = match ir_build_block_map(cur) {
+            #invalidIr -> (cur, 0, 0),
+            vblk -> match ir_build_dom_tree(cur) {
+                #invalidIr -> (cur, 0, 0),
+                dom -> {
+                    lps = lfs_find_counted_loops(cur, dom, vblk);
+                    hit = loop li {
+                        initial .blp = -1;
+                        initial .bp = ScevPlan(
+                            target: -1,
+                            base: -1,
+                            row_off: -1,
+                            stride: -1,
+                            sh: 0,
+                            scale_v: -1,
+                            cost: 0,
+                        );
+                        while li < lps.len && bp.target < 0;
+                        idx_l = lps.len - 1 - li;
+                        lp = lps[idx_l];
+                        if hdr_phi_cnt(cur, lp.hdr) < K[#max_hdr_phis] {
+                            sr = loop i {
+                                initial .p = bp;
+                                while i < cur.ops.len;
+                                c = match_scev_at(cur, dom, vblk, lp, i);
+                                if c.target >= 0 && c.cost > p.cost {
+                                    p' = c;
+                                };
+                            }.p;
+                            if sr.target >= 0 {
+                                (blp', bp') = (idx_l, sr);
+                            };
+                        };
+                    };
+                    if hit.blp >= 0 {
+                        (wf, wd) = lfs_rewrite_scev_plan(cur, lps[hit.blp], hit.bp);
+                        (wf, wd, if wd > 0 then hit.bp.cost else 0)
+                    } else { (cur, 0, 0) }
+                },
+            },
+        };
+        (cur', ptrs', elim', go') = (nf, ptrs + dp, elim + de, dp > 0);
+    };
+    (st.cur, st.ptrs, st.elim)
+}
+
+/// Pass B: Adjacent counted producer-consumer loop fusion eliminating temporary flat-array traffic. Returns
+/// `(opt_fn, loops_fused, tmp_allocs_eliminated, tmp_mem_ops_eliminated)`.
+v11_fuse_producer_consumer_fn(f: IrFunc, exts: ExtPool, fn_cnt: int) -> (
+    IrFunc,
+    int,
+    int,
+    int,
+) = lfs_fuse_producer_consumer_fn(f, exts, fn_cnt);
+
+/// Runs both Pass B (producer-consumer loop fusion) and Pass A (2D affine SCEV running-pointer SR) on [f],
+/// skipping `@cryptosafe` functions verbatim and validating every rewrite fail-closed via `ir_validate`.
+optimize_v11_loop_fusion_scev_fn(f: IrFunc, exts: ExtPool, fn_cnt: int) -> (IrFunc, V11LoopFusionScevStats) {
+    z = v11_lfs_stats_zero();
+    if f.cryptosafe { (f, z with { fns_scanned = 1, fns_skipped_cryptosafe = 1 }) } else {
+        (f1, lf, ta, tm) = v11_fuse_producer_consumer_fn(f, exts, fn_cnt);
+        (f2, sp, se) = v11_scev_running_ptr_fn(f1);
+        tot = lf + sp;
+        st = V11LoopFusionScevStats(
+            fns_scanned: 1,
+            fns_optimized: if tot > 0 then 1 else 0,
+            fns_skipped_cryptosafe: 0,
+            scev_ptrs_promoted: sp,
+            scev_ops_eliminated: se,
+            loops_fused: lf,
+            tmp_allocs_eliminated: ta,
+            tmp_mem_ops_eliminated: tm,
+        );
+        (f2, st)
+    }
+}
+
+/// Runs the standalone `v22` loop-fusion + 2D SCEV running-pointer pass over every function in [irs].
+optimize_v11_loop_fusion_scev_workspace(irs: [IrFunc], exts: ExtPool) -> ([IrFunc], V11LoopFusionScevStats) {
+    fc = irs.len;
+    st = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = v11_lfs_stats_zero();
+        while i < fc;
+        (nf, s) = optimize_v11_loop_fusion_scev_fn(irs[i], exts, fc);
+        out*.push(nf);
+        tot' = v11_lfs_stats_add(tot, s);
+    };
+    (st.out, st.tot)
+}
