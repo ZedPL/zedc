@@ -293,13 +293,20 @@ export function initLandingShowcase(getPlayground) {
     }
   }
 
-  function renderPanel(idx) {
-    activeIdx = idx;
-    const ex = SHOWCASE_EXAMPLES[idx] || SHOWCASE_EXAMPLES[0];
+  function renderPanel(idx, { focusTab = false } = {}) {
+    activeIdx = ((idx % SHOWCASE_EXAMPLES.length) + SHOWCASE_EXAMPLES.length) % SHOWCASE_EXAMPLES.length;
+    const ex = SHOWCASE_EXAMPLES[activeIdx] || SHOWCASE_EXAMPLES[0];
+    let activeBtn = null;
     for (const btn of tabsRoot.querySelectorAll('[data-showcase-idx]')) {
-      const selected = Number(btn.getAttribute('data-showcase-idx')) === idx;
+      const selected = Number(btn.getAttribute('data-showcase-idx')) === activeIdx;
       btn.classList.toggle('is-active', selected);
       btn.setAttribute('aria-selected', String(selected));
+      btn.setAttribute('tabindex', selected ? '0' : '-1');
+      if (selected) activeBtn = btn;
+    }
+    panel.setAttribute('aria-labelledby', `showcase-tab-${activeIdx}`);
+    if (focusTab && activeBtn && typeof activeBtn.focus === 'function') {
+      activeBtn.focus();
     }
     if (kickerEl) kickerEl.textContent = ex.kicker;
     if (titleEl) titleEl.textContent = ex.title;
@@ -319,13 +326,30 @@ export function initLandingShowcase(getPlayground) {
 
   tabsRoot.innerHTML = SHOWCASE_EXAMPLES.map(
     (ex, i) =>
-      `<button class="showcase-tab${i === 0 ? ' is-active' : ''}" type="button" role="tab" aria-selected="${i === 0}" data-showcase-idx="${i}">${escapeHtml(ex.tab)}</button>`,
+      `<button id="showcase-tab-${i}" class="showcase-tab${i === 0 ? ' is-active' : ''}" type="button" role="tab" aria-selected="${i === 0}" aria-controls="showcase-panel" tabindex="${i === 0 ? 0 : -1}" data-showcase-idx="${i}">${escapeHtml(ex.tab)}</button>`,
   ).join('');
 
   tabsRoot.addEventListener('click', (ev) => {
     const btn = ev.target.closest('[data-showcase-idx]');
     if (!btn) return;
     renderPanel(Number(btn.getAttribute('data-showcase-idx')));
+  });
+
+  tabsRoot.addEventListener('keydown', (ev) => {
+    const count = SHOWCASE_EXAMPLES.length;
+    if (ev.key === 'ArrowRight') {
+      ev.preventDefault();
+      renderPanel((activeIdx + 1) % count, { focusTab: true });
+    } else if (ev.key === 'ArrowLeft') {
+      ev.preventDefault();
+      renderPanel((activeIdx - 1 + count) % count, { focusTab: true });
+    } else if (ev.key === 'Home') {
+      ev.preventDefault();
+      renderPanel(0, { focusTab: true });
+    } else if (ev.key === 'End') {
+      ev.preventDefault();
+      renderPanel(count - 1, { focusTab: true });
+    }
   });
 
   showValuesBtn?.addEventListener('click', () => {

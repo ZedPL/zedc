@@ -36,11 +36,74 @@ const state = {
   expandedTiers: new Set(),
   showValues: false,
   cleanupTopic: null,
+  topicLoadSeq: 0,
 };
 
 export const PLAYGROUND_TIMEOUT_MS = 2000;
 export const PLAYGROUND_TIMEOUT_MESSAGE =
-  'Evaluation timed out (>2s) — check for non-terminating recursion';
+  'Evaluation timed out (> 2s) — check for non-terminating recursion';
+export const CONTROL_DEBOUNCE_MS = 50;
+export const THEME_STORAGE_KEY = 'zed-docs-theme';
+
+/**
+ * Coalesces rapid playground evaluation requests (e.g. slider drags) using a
+ * light debounce plus single in-flight latest-wins scheduling so continuous
+ * input never piles up an unbounded backlog in the Web Worker.
+ */
+export function createCoalescedEvaluator(evalFn, { debounceMs = CONTROL_DEBOUNCE_MS } = {}) {
+  let timer = null;
+  let inFlight = false;
+  let hasQueued = false;
+  let queuedSource = '';
+  let generation = 0;
+
+  async function drain(source, gen) {
+    inFlight = true;
+    try {
+      await evalFn(source);
+    } finally {
+      inFlight = false;
+    }
+    if (gen === generation && hasQueued) {
+      const next = queuedSource;
+      hasQueued = false;
+      queuedSource = '';
+      drain(next, gen);
+    }
+  }
+
+  function trigger(source) {
+    const gen = generation;
+    if (inFlight) {
+      hasQueued = true;
+      queuedSource = source;
+      return;
+    }
+    drain(source, gen);
+  }
+
+  return {
+    schedule(source, { immediate = false, delayMs = debounceMs } = {}) {
+      clearTimeout(timer);
+      timer = null;
+      if (immediate || delayMs <= 0) {
+        trigger(source);
+      } else {
+        timer = setTimeout(() => {
+          timer = null;
+          trigger(source);
+        }, delayMs);
+      }
+    },
+    cancel() {
+      generation += 1;
+      clearTimeout(timer);
+      timer = null;
+      hasQueued = false;
+      queuedSource = '';
+    },
+  };
+}
 
 export function createWorkerPlaygroundRunner({
   workerFactory,
@@ -80,6 +143,10 @@ export function createWorkerPlaygroundRunner({
       active = null;
       clearTimeout(req.timer);
       if (data.ok) {
+        if (data.result?.trapped) {
+          // Dispose worker after a WASM trap so the next run starts with fresh linear memory.
+          disposeWorker();
+        }
         req.resolve(data.result);
       } else {
         req.reject(new Error(data.error || 'Playground worker evaluation failed'));
@@ -92,7 +159,21 @@ export function createWorkerPlaygroundRunner({
         const req = active;
         active = null;
         clearTimeout(req.timer);
-        req.reject(new Error(event?.message || 'Playground worker crashed'));
+        const message = String(event?.message || 'Playground worker crashed');
+        req.resolve({
+          ok: false,
+          trapped: true,
+          error: message,
+          diagnostics: [
+            {
+              severity: 'error',
+              code: 'E_WASM_TRAP',
+              line: 1,
+              col: 1,
+              message,
+            },
+          ],
+        });
       }
       pump();
     };
@@ -228,15 +309,17 @@ function renderTree(filterText = '') {
     });
     if (matched.length === 0) continue;
     const isOpen = query.length > 0 || state.expandedTiers.has(tier.id);
+    const listId = `tier-list-${tier.id}`;
     html += `<section class="toc-tier" data-tier="${escapeHtml(tier.id)}">`;
-    html += `<button class="tier-toggle" type="button" data-toggle-tier="${escapeHtml(tier.id)}" aria-expanded="${isOpen}">`;
+    html += `<button class="tier-toggle" type="button" data-toggle-tier="${escapeHtml(tier.id)}" aria-expanded="${isOpen}" aria-controls="${escapeHtml(listId)}">`;
     html += `<span>${isOpen ? '&#9662;' : '&#9699;'} ${escapeHtml(tier.title)}</span>`;
     html += `<span class="tier-badge">${escapeHtml(tier.badge)}</span>`;
     html += `</button>`;
-    html += `<ul class="tier-list" role="group"${isOpen ? '' : ' hidden'}>`;
+    html += `<ul id="${escapeHtml(listId)}" class="tier-list"${isOpen ? '' : ' hidden'}>`;
     for (const t of matched) {
-      const cls = t.id === activeId ? 'topic-link active' : 'topic-link';
-      html += `<li role="treeitem"><a class="${cls}" href="${escapeHtml(t.anchor)}" data-topic-id="${escapeHtml(t.id)}">${escapeHtml(t.title.replaceAll('`', ''))}</a></li>`;
+      const isActive = t.id === activeId;
+      const cls = isActive ? 'topic-link active' : 'topic-link';
+      html += `<li><a class="${cls}" href="${escapeHtml(t.anchor)}" data-topic-id="${escapeHtml(t.id)}"${isActive ? ' aria-current="page"' : ''}>${escapeHtml(t.title.replaceAll('`', ''))}</a></li>`;
     }
     html += `</ul></section>`;
   }
@@ -463,8 +546,29 @@ function mountVisualizer(container, vizSpec) {
   }
 }
 
-function renderTopic(index) {
+async function ensureTopicLoaded(topic) {
+  if (topic._loaded) return;
+  try {
+    const response = await fetch('pages/' + topic.id + '.json');
+    if (!response.ok) {
+      const msg = `Cannot load ${topic.id} (HTTP ${response.status})`;
+      topic.loadError = msg;
+      console.warn(`[Zed Docs] ${msg}`);
+      return;
+    }
+    Object.assign(topic, await response.json());
+    delete topic.loadError;
+    topic._loaded = true;
+  } catch (lessonErr) {
+    const msg = `Cannot load ${topic.id}: ${String(lessonErr?.message || lessonErr)}`;
+    topic.loadError = msg;
+    console.warn(`[Zed Docs] ${msg}`);
+  }
+}
+
+async function renderTopic(index, { unknownHash = '' } = {}) {
   if (index < 0 || index >= state.flatTopics.length) return;
+  const loadTicket = ++state.topicLoadSeq;
   state.cleanupTopic?.();
   state.cleanupTopic = null;
   state.activeIndex = index;
@@ -473,8 +577,19 @@ function renderTopic(index) {
 
   const view = document.getElementById('topic-view');
   if (!view) return;
+
+  if (!topic._loaded) {
+    await ensureTopicLoaded(topic);
+    if (loadTicket !== state.topicLoadSeq) return;
+  }
+
+  const unknownNoticeHtml = unknownHash
+    ? `<div class="card notice-banner" role="status" data-unknown-hash-notice><p>Unknown lesson <code>${escapeHtml(unknownHash)}</code> &mdash; showing the first lesson instead.</p></div>`
+    : '';
+
   if (topic.loadError || (!topic.example && (!Array.isArray(topic.examples) || topic.examples.length === 0))) {
     view.innerHTML = `
+      ${unknownNoticeHtml}
       <header class="topic-header">
         <span class="topic-kicker">${escapeHtml(tier.badge)} &middot; ${escapeHtml(tier.title)}</span>
         <h1>${richText(topic.title)}</h1>
@@ -511,6 +626,7 @@ function renderTopic(index) {
   const errorExps = experiments.filter((e) => e.mode === 'expected_error');
 
   view.innerHTML = `
+    ${unknownNoticeHtml}
     <header class="topic-header">
       <span class="topic-kicker">${escapeHtml(tier.badge)} &middot; ${escapeHtml(tier.title)}</span>
       <h1>${richText(topic.title)}</h1>
@@ -527,20 +643,22 @@ function renderTopic(index) {
           <button class="mini-btn" type="button" data-reset title="Reset example to initial code">Reset</button>
         </div>
       </div>
-      ${hasMultipleExamples ? `<div class="example-tabs" role="tablist" aria-label="Examples" data-example-tabs>${examples.map((e, i) => `<button type="button" role="tab" class="example-tab${i === 0 ? ' is-active' : ''}" aria-selected="${i === 0}" data-example-idx="${i}">${escapeHtml(e.title)}</button>`).join('')}</div>` : ''}
-      <p class="lesson-desc" data-description></p>
-      <div class="controls-bar" data-controls hidden></div>
-      <div data-editor-host></div>
-      <div class="output-pane">
-        <div class="output-label">Live Output</div>
-        <div data-output-panel></div>
-        <details class="types-details" data-types-wrap hidden>
-          <summary>Inferred types</summary>
-          <div class="types-list" data-inlays></div>
-        </details>
+      ${hasMultipleExamples ? `<div class="example-tabs" role="tablist" aria-label="Examples" data-example-tabs>${examples.map((e, i) => `<button id="example-tab-${i}" type="button" role="tab" class="example-tab${i === 0 ? ' is-active' : ''}" aria-selected="${i === 0}" aria-controls="example-tabpanel" tabindex="${i === 0 ? 0 : -1}" data-example-idx="${i}">${escapeHtml(e.title)}</button>`).join('')}</div>` : ''}
+      <div id="example-tabpanel"${hasMultipleExamples ? ' role="tabpanel" aria-labelledby="example-tab-0"' : ''} data-example-tabpanel>
+        <p class="lesson-desc" data-description></p>
+        <div class="controls-bar" data-controls hidden></div>
+        <div data-editor-host></div>
+        <div class="output-pane">
+          <div class="output-label">Live Output</div>
+          <div data-output-panel></div>
+          <details class="types-details" data-types-wrap hidden>
+            <summary>Inferred types</summary>
+            <div class="types-list" data-inlays></div>
+          </details>
+        </div>
       </div>
     </section>
-    ${topic.sections.map((s) => `<section class="card"><h2>${richText(s.heading)}</h2><p>${richText(s.body)}</p><ul>${s.keyPoints.map((k) => `<li>${richText(k)}</li>`).join('')}</ul>${s.surfaceCode ? `<p class="surface-note">Illustration (read-only):</p><pre class="lesson-code-block"><code>${highlightZed(s.surfaceCode)}</code></pre>` : ''}</section>`).join('')}
+    ${(topic.sections || []).map((s) => `<section class="card"><h2>${richText(s.heading)}</h2><p>${richText(s.body)}</p><ul>${s.keyPoints.map((k) => `<li>${richText(k)}</li>`).join('')}</ul>${s.surfaceCode ? `<p class="surface-note">Illustration (read-only):</p><pre class="lesson-code-block"><code>${highlightZed(s.surfaceCode)}</code></pre>` : ''}</section>`).join('')}
     ${errorExps.map((e, i) => `<details class="card"><summary>${richText(e.title)} &mdash; <code>${escapeHtml(e.expectedErrorCode)}</code></summary><p>${richText(e.prompt)}</p><pre class="lesson-code-block"><code>${highlightZed(parseDirectives(e.tryCode).visibleCode)}</code></pre><p class="experiment-hint"><strong>Why Zed catches this:</strong> ${richText(e.hint)}</p><button class="mini-btn" type="button" data-load-err="${i}">Try in Playground</button></details>`).join('')}
     ${runnableExp ? `<section class="card experiment-card">
       <div class="card-head">
@@ -558,29 +676,13 @@ function renderTopic(index) {
   const typesWrap = view.querySelector('[data-types-wrap]');
   const inlaysEl = view.querySelector('[data-inlays]');
   const description = view.querySelector('[data-description]');
+  const exampleTabsEl = view.querySelector('[data-example-tabs]');
+  const examplePanelEl = view.querySelector('[data-example-tabpanel]');
 
   let activeExampleIdx = 0;
   let activeSpec = parseDirectives(examples[0].code);
   let activeCtrlHandle = { syncFromCode() {} };
   let requestSeq = 0;
-  let debounceTimer = null;
-  state.cleanupTopic = () => {
-    clearTimeout(debounceTimer);
-    requestSeq += 1;
-  };
-
-  const editor = mountCodeEditor(editorHost, activeSpec.visibleCode, {
-    ariaLabel: 'Editable Zed code example',
-    showValues: state.showValues,
-    onChange(code) {
-      activeCtrlHandle.syncFromCode(code);
-      clearTimeout(debounceTimer);
-      debounceTimer = setTimeout(() => runEval(code), 140);
-    },
-    onRun() {
-      runEval(editor.getValue());
-    },
-  });
 
   async function runEval(sourceCode = editor.getValue()) {
     const ticket = ++requestSeq;
@@ -617,28 +719,59 @@ function renderTopic(index) {
     }
   }
 
+  const evalScheduler = createCoalescedEvaluator((code) => runEval(code), {
+    debounceMs: CONTROL_DEBOUNCE_MS,
+  });
+
+  state.cleanupTopic = () => {
+    evalScheduler.cancel();
+    requestSeq += 1;
+  };
+
+  const editor = mountCodeEditor(editorHost, activeSpec.visibleCode, {
+    ariaLabel: 'Editable Zed code example',
+    showValues: state.showValues,
+    onChange(code) {
+      activeCtrlHandle.syncFromCode(code);
+      evalScheduler.schedule(code, { delayMs: 140 });
+    },
+    onRun() {
+      evalScheduler.schedule(editor.getValue(), { immediate: true });
+    },
+  });
+
   function loadRawSource(rawCode, descText) {
     activeSpec = parseDirectives(rawCode);
     description.innerHTML = richText(descText || '');
     editor.setValue(activeSpec.visibleCode, { silent: true });
     activeCtrlHandle = renderControlsBar(controlsEl, activeSpec.controls, {
-      onControlChange(varName, literal) {
+      onControlChange(varName, literal, ctrl) {
         const updated = writeBindingValue(editor.getValue(), varName, literal);
         editor.setValue(updated, { silent: true });
-        runEval(updated);
+        const continuous = !ctrl || ctrl.kind === 'slider' || ctrl.kind === 'number' || ctrl.kind === 'text';
+        evalScheduler.schedule(updated, { immediate: !continuous, delayMs: CONTROL_DEBOUNCE_MS });
       },
     });
-    runEval(activeSpec.visibleCode);
+    evalScheduler.schedule(activeSpec.visibleCode, { immediate: true });
   }
 
-  function selectExample(idx) {
-    activeExampleIdx = idx;
+  function selectExample(idx, { focusTab = false } = {}) {
+    activeExampleIdx = ((idx % examples.length) + examples.length) % examples.length;
+    let activeBtn = null;
     for (const btn of view.querySelectorAll('[data-example-idx]')) {
-      const isCur = Number(btn.getAttribute('data-example-idx')) === idx;
+      const isCur = Number(btn.getAttribute('data-example-idx')) === activeExampleIdx;
       btn.classList.toggle('is-active', isCur);
       btn.setAttribute('aria-selected', String(isCur));
+      btn.setAttribute('tabindex', isCur ? '0' : '-1');
+      if (isCur) activeBtn = btn;
     }
-    loadRawSource(examples[idx].code, examples[idx].description);
+    if (hasMultipleExamples && examplePanelEl) {
+      examplePanelEl.setAttribute('aria-labelledby', `example-tab-${activeExampleIdx}`);
+    }
+    if (focusTab && activeBtn && typeof activeBtn.focus === 'function') {
+      activeBtn.focus();
+    }
+    loadRawSource(examples[activeExampleIdx].code, examples[activeExampleIdx].description);
   }
 
   selectExample(0);
@@ -646,7 +779,25 @@ function renderTopic(index) {
   for (const btn of view.querySelectorAll('[data-example-idx]')) {
     btn.addEventListener('click', () => selectExample(Number(btn.getAttribute('data-example-idx'))));
   }
-  view.querySelector('[data-run]')?.addEventListener('click', () => runEval(editor.getValue()));
+  exampleTabsEl?.addEventListener('keydown', (ev) => {
+    const count = examples.length;
+    if (ev.key === 'ArrowRight') {
+      ev.preventDefault();
+      selectExample((activeExampleIdx + 1) % count, { focusTab: true });
+    } else if (ev.key === 'ArrowLeft') {
+      ev.preventDefault();
+      selectExample((activeExampleIdx - 1 + count) % count, { focusTab: true });
+    } else if (ev.key === 'Home') {
+      ev.preventDefault();
+      selectExample(0, { focusTab: true });
+    } else if (ev.key === 'End') {
+      ev.preventDefault();
+      selectExample(count - 1, { focusTab: true });
+    }
+  });
+  view.querySelector('[data-run]')?.addEventListener('click', () => {
+    evalScheduler.schedule(editor.getValue(), { immediate: true });
+  });
   const showValuesBtn = view.querySelector('[data-show-values]');
   showValuesBtn?.addEventListener('click', () => {
     state.showValues = !state.showValues;
@@ -660,7 +811,7 @@ function renderTopic(index) {
       if (res.ok && typeof res.formatted === 'string') {
         editor.setValue(res.formatted, { silent: true });
         activeCtrlHandle.syncFromCode(res.formatted);
-        runEval(res.formatted);
+        evalScheduler.schedule(res.formatted, { immediate: true });
       } else {
         renderOutputPanel(outputPanel, res, []);
       }
@@ -716,15 +867,46 @@ function setViewMode(mode) {
   if (navDocs) navDocs.classList.toggle('is-active', !isHome);
 }
 
-function selectByHash() {
+function readSavedTheme() {
+  try {
+    const val = typeof localStorage !== 'undefined' ? localStorage.getItem(THEME_STORAGE_KEY) : null;
+    return val === 'light' || val === 'dark' ? val : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveTheme(theme) {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(THEME_STORAGE_KEY, theme);
+    }
+  } catch {
+    // Ignore storage errors in private browsing or restricted contexts.
+  }
+}
+
+function applyTheme(theme) {
+  const root = document.documentElement;
+  if (root) root.setAttribute('data-theme', theme);
+  const btn = document.getElementById('theme-toggle');
+  if (btn) btn.textContent = theme === 'dark' ? 'Light Mode' : 'Dark Mode';
+}
+
+async function selectByHash() {
   const hash = window.location.hash || '';
   if (!hash || hash === '#home' || hash === '#intro') {
     setViewMode('home');
     return;
   }
   setViewMode('docs');
+  if (state.flatTopics.length === 0) return;
   const idx = state.flatTopics.findIndex(({ topic, tier }) => topic.anchor === hash || tier.anchor === hash);
-  renderTopic(idx >= 0 ? idx : 0);
+  if (idx >= 0) {
+    await renderTopic(idx);
+  } else {
+    await renderTopic(0, { unknownHash: hash });
+  }
 }
 
 let globalHandlersAttached = false;
@@ -746,7 +928,7 @@ function attachGlobalHandlers(forceRebind = false) {
     if (link) {
       ev.preventDefault();
       const idx = state.flatTopics.findIndex(({ topic }) => topic.id === link.getAttribute('data-topic-id'));
-      if (idx >= 0) renderTopic(idx);
+      if (idx >= 0) void renderTopic(idx);
     }
   });
 
@@ -760,25 +942,36 @@ function attachGlobalHandlers(forceRebind = false) {
     state.expandedTiers.clear();
     renderTree(document.getElementById('toc-filter')?.value ?? '');
   });
-  document.getElementById('prev-topic')?.addEventListener('click', () => renderTopic(state.activeIndex - 1));
-  document.getElementById('next-topic')?.addEventListener('click', () => renderTopic(state.activeIndex + 1));
+  document.getElementById('prev-topic')?.addEventListener('click', () => {
+    void renderTopic(state.activeIndex - 1);
+  });
+  document.getElementById('next-topic')?.addEventListener('click', () => {
+    void renderTopic(state.activeIndex + 1);
+  });
   document.getElementById('sidebar-toggle')?.addEventListener('click', (e) => {
     const layout = document.querySelector('.layout');
     const hidden = layout?.classList.toggle('sidebar-hidden');
     e.currentTarget.setAttribute('aria-expanded', String(!hidden));
   });
-  document.getElementById('theme-toggle')?.addEventListener('click', (e) => {
+  document.getElementById('theme-toggle')?.addEventListener('click', () => {
     const root = document.documentElement;
     const next = root.getAttribute('data-theme') === 'dark' ? 'light' : 'dark';
-    root.setAttribute('data-theme', next);
-    e.currentTarget.textContent = next === 'dark' ? 'Light Mode' : 'Dark Mode';
+    applyTheme(next);
+    saveTheme(next);
   });
 
-  window.addEventListener('hashchange', selectByHash);
+  window.addEventListener('hashchange', () => {
+    void selectByHash();
+  });
   window.addEventListener('zed-runner-ready', updateRunnerBadge);
 }
 
 export async function init({ forceRebind = false } = {}) {
+  state.toc = null;
+  state.flatTopics = [];
+  state.topicLoadSeq += 1;
+  const savedTheme = readSavedTheme();
+  if (savedTheme) applyTheme(savedTheme);
   updateRunnerBadge();
   attachGlobalHandlers(forceRebind);
   initLandingShowcase(getPlayground);
@@ -789,29 +982,17 @@ export async function init({ forceRebind = false } = {}) {
     }
     state.toc = await resp.json();
     state.flatTopics = buildFlatTopics(state.toc);
-    await Promise.all(state.flatTopics.map(async ({ topic }) => {
-      try {
-        const response = await fetch('pages/' + topic.id + '.json');
-        if (!response.ok) {
-          topic.loadError = `Cannot load ${topic.id} (HTTP ${response.status})`;
-          return;
-        }
-        Object.assign(topic, await response.json());
-        delete topic.loadError;
-      } catch (lessonErr) {
-        topic.loadError = `Cannot load ${topic.id}: ${String(lessonErr?.message || lessonErr)}`;
-      }
-    }));
   } catch (err) {
+    console.warn(`[Zed Docs] Failed to load curriculum: ${String(err?.message || err)}`);
     const view = document.getElementById('topic-view');
     if (view) {
       view.innerHTML = `<section class="card"><h2>Curriculum Unavailable</h2><p style="color:var(--err)">${escapeHtml(String(err?.message || err))}</p></section>`;
     }
-    selectByHash();
+    await selectByHash();
     return;
   }
 
-  selectByHash();
+  await selectByHash();
 }
 
 if (typeof document !== 'undefined') {

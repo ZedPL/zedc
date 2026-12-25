@@ -56,6 +56,34 @@ export function validatePlaygroundInstanceExports(exports) {
   }
 }
 
+export function isWasmTrapError(err) {
+  if (!err) return false;
+  if (typeof WebAssembly !== 'undefined' && err instanceof WebAssembly.RuntimeError) {
+    return true;
+  }
+  const msg = String(err?.message ?? err);
+  return err?.name === 'RuntimeError' || /\bunreachable\b|memory access out of bounds|call stack exhausted/i.test(msg);
+}
+
+export function formatWasmTrapDiagnostic(err) {
+  const detail = String(err?.message || err || 'unreachable').trim();
+  const message = `WebAssembly runtime trap (${detail}) — check for deep recursion or stack overflow`;
+  return {
+    ok: false,
+    trapped: true,
+    error: message,
+    diagnostics: [
+      {
+        severity: 'error',
+        code: 'E_WASM_TRAP',
+        line: 1,
+        col: 1,
+        message,
+      },
+    ],
+  };
+}
+
 export async function loadPlaygroundCompiler(customUrl) {
   if (!customUrl && cachedInstancePromise) {
     return cachedInstancePromise;
@@ -81,6 +109,11 @@ export async function loadPlaygroundCompiler(customUrl) {
       try {
         new Uint8Array(exports.memory.buffer, inPtr, input.length).set(input);
         packed = BigInt(fn(inPtr, input.length));
+      } catch (err) {
+        if (isWasmTrapError(err)) {
+          return formatWasmTrapDiagnostic(err);
+        }
+        throw err;
       } finally {
         exports.dealloc(inPtr, input.length);
       }
@@ -166,18 +199,26 @@ export async function validatePlaygroundWasmArtifact(customUrl) {
  * canonical formatting right in the browser.
  */
 export function createPlaygroundRunner(loader = loadPlaygroundCompiler) {
+  async function runOp(op, source) {
+    try {
+      const compiler = await loader();
+      return compiler[op](source);
+    } catch (err) {
+      if (isWasmTrapError(err)) {
+        return formatWasmTrapDiagnostic(err);
+      }
+      throw err;
+    }
+  }
   return {
-    async evaluate(source) {
-      const compiler = await loader();
-      return compiler.evaluate(source);
+    evaluate(source) {
+      return runOp('evaluate', source);
     },
-    async check(source) {
-      const compiler = await loader();
-      return compiler.check(source);
+    check(source) {
+      return runOp('check', source);
     },
-    async format(source) {
-      const compiler = await loader();
-      return compiler.format(source);
+    format(source) {
+      return runOp('format', source);
     },
   };
 }

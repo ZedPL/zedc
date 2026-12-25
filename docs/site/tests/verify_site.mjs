@@ -5,7 +5,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { PROFILES, createReactiveRunner } from '../runtime/reactive_runner.js';
 import { loadPlaygroundCompiler } from '../runtime/playground_wasm.js';
 import { parseDirectives, readBindingValue, snapNumericLiteral, writeBindingValue } from '../runtime/directives.js';
 import { highlightZed, highlightZedWithSymbols } from '../highlight.js';
@@ -17,7 +16,6 @@ import {
 } from '../runtime/inspector_ui.js';
 import { siteSources } from './site_sources.mjs';
 import { SHOWCASE_EXAMPLES } from '../landing.js';
-import * as zed0Entry from '../runtime/zed0_runner.js';
 import {
   MAP_PRESETS,
   buildKeypathTree,
@@ -41,22 +39,20 @@ import {
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const siteDir = path.resolve(here, '..');
-const PROFILES_ORDER = ['#tiny', '#balanced', '#throughput', '#playground'];
 
-const SHARED_PLAYGROUND_PROG = `
-// Canonical cross-layer reactive playground workbench
-@static base_factor = 7;
-@initOnce cfg_scale = 100;
-@initOnce @cost(120) pre_table = cfg_scale * base_factor;
-@reactive slider = 42;
-@narrow @cost(180) band = bucket(slider, 10);
-@lut(16) @cost(180) mapped = lut_mix(band, 3);
-@cost(90) total = mapped + pre_table;
-@cryptosafe #secret key_sched = secret_mix(slider, 99);
-total
-`;
-
-const SHARED_WAVES = [42, 45, 73, 79, 12];
+const RETIRED_W2_SHADOW_FILES = [
+  'workbench.js',
+  'runtime/reactive_runner.js',
+  'runtime/reactive_parser.js',
+  'runtime/unit_algebra.js',
+  'runtime/zed0_runner.js',
+  'runtime/lesson_wasm.js',
+  'runtime/min_heap.js',
+  'runtime/diff_driver.mjs',
+  'runtime/bench_wave_scaling.mjs',
+  'runtime/test_reactive_runner.mjs',
+  'runtime/test_reactive_regressions.mjs',
+];
 
 function parseTableSection(html, tag) {
   const sec = html.match(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`));
@@ -487,10 +483,14 @@ function verifyAllVisualizersAndMapTables(pageRecords) {
   return { renderedVisualizers };
 }
 
-async function verifyReactivePlaygroundAndWasm() {
-  assert.equal(typeof zed0Entry.createReactiveRunner, 'function');
-  assert.equal(PROFILES.size, 4);
-  const runner = createReactiveRunner();
+async function verifyPlaygroundWasm() {
+  for (const rel of RETIRED_W2_SHADOW_FILES) {
+    assert.equal(
+      fs.existsSync(path.join(siteDir, rel)),
+      false,
+      `W2: retired unused JS shadow-evaluator file must not exist: ${rel}`,
+    );
+  }
   const compiler = await loadPlaygroundCompiler();
 
   // Verify every single shipped curriculum snippet compiles & evaluates live in zed_playground.wasm.
@@ -615,81 +615,11 @@ async function verifyReactivePlaygroundAndWasm() {
   for (const file of ['toc.json', ...fs.readdirSync(path.join(siteDir, 'pages')).map((f) => 'pages/' + f)]) {
     assert.doesNotMatch(fs.readFileSync(path.join(siteDir, file), 'utf8'), /\blocal\s|position(?:al)/);
   }
-  assert.doesNotMatch(fs.readFileSync(path.join(siteDir, 'runtime/reactive_runner.js'), 'utf8'), /DEFAULT_BROWSER_SHIM_WASM|zed_browser_eval/);
-
-  const wasmProfiles = {};
-  const profileOutputs = {};
-  const profileCutoffs = {};
-  const profileActions = {};
-
-  for (const prof of PROFILES_ORDER) {
-    const sid = `verify_${prof}`;
-    const init = runner.eval(SHARED_PLAYGROUND_PROG, { sessionId: sid, profile: prof });
-    assert.equal(init.ok, true, `${prof} init failed: ${init.error}`);
-
-    const toSafeNum = (v) => {
-      assert.equal(typeof v, 'bigint', `expected bigint wave value, got ${typeof v}`);
-      const n = Number(v);
-      assert.equal(Number.isSafeInteger(n), true, `unsafe integer ${v}`);
-      return n;
-    };
-    const values = [toSafeNum(init.value)];
-    let totalCutoffs = 0;
-    for (let i = 1; i < SHARED_WAVES.length; i += 1) {
-      const v = SHARED_WAVES[i];
-      const edited = SHARED_PLAYGROUND_PROG.replace('@reactive slider = 42;', `@reactive slider = ${v};`);
-      const wave = runner.waveEdit(sid, edited, prof);
-      const batch = runner.evalBatchFresh(edited, prof);
-      assert.equal(wave.ok, true, `${prof} wave@${v} failed: ${wave.error}`);
-      assert.equal(batch.ok, true, `${prof} batch@${v} failed: ${batch.error}`);
-      assert.equal(wave.output, batch.output, `${prof} wave != batch @ ${v}`);
-      assert.equal(wave.value, batch.value);
-      totalCutoffs += wave.dagViz.summary.earlyCutoffHits;
-      if (prof === '#playground' && (v === 45 || v === 79)) {
-        assert.equal(wave.dagViz.summary.earlyCutoffHits, 1, `expected early cutoff at slider=${v}`);
-        assert.equal(wave.dagViz.nodes.find((n) => n.name === 'band').evalStatus, 'cutoff_hit');
-        assert.equal(wave.dagViz.nodes.find((n) => n.name === 'total').evalStatus, 'cutoff_skipped');
-        assert.equal(wave.dagViz.nodes.find((n) => n.name === 'base_factor').evalStatus, 'cached_cold');
-        assert.equal(wave.dagViz.nodes.find((n) => n.name === 'pre_table').evalStatus, 'cached_cold');
-      }
-      values.push(toSafeNum(wave.value));
-    }
-
-    // Verify stratum coloring & security ceiling (`key_sched` is always SecretIsolated + InlineRecompute).
-    const secretNode = init.dagViz.nodes.find((n) => n.name === 'key_sched');
-    assert.equal(secretNode.isSecret, true);
-    assert.equal(secretNode.action, 'InlineRecompute');
-    assert.equal(secretNode.stroke, '#f7768e');
-    if (prof === '#tiny') assert.equal(init.dagViz.summary.memoCount, 0);
-
-    profileOutputs[prof] = values;
-    profileCutoffs[prof] = totalCutoffs;
-    profileActions[prof] = {
-      fold: init.dagViz.summary.foldCount,
-      lut: init.dagViz.summary.lutCount,
-      hoist: init.dagViz.summary.hoistCount,
-      memo: init.dagViz.summary.memoCount,
-    };
-    const reset = runner.resetSession(sid);
-    assert.equal(reset.ok, true);
-    assert.equal(reset.existed, true);
-  }
-
-  for (const prof of PROFILES_ORDER) {
-    assert.deepEqual(profileOutputs[prof], profileOutputs['#tiny'], `Profile output divergence: ${prof}`);
-  }
-
-  // Negative check: unknown profile MUST fail closed.
-  const badProf = runner.evalBatchFresh(SHARED_PLAYGROUND_PROG, '#bogusProfile');
-  assert.equal(badProf.ok, false);
 
   return {
-    waves: SHARED_WAVES,
-    outputs: profileOutputs['#tiny'],
-    profileOutputs,
-    profileCutoffs,
-    profileActions,
-    wasmModules: wasmFiles.length, wasmBytes: bytes, wasmProfiles,
+    snippetsVerified: seenSources.size,
+    wasmModules: wasmFiles.length,
+    wasmBytes: bytes,
   };
 }
 
@@ -971,7 +901,7 @@ async function main() {
   const dirInfo = verifyDocDirectives(siteInfo);
   const vizInfo = verifyAllVisualizersAndMapTables(siteInfo.pageRecords);
   verifyInspectorUi();
-  const pgInfo = await verifyReactivePlaygroundAndWasm();
+  const pgInfo = await verifyPlaygroundWasm();
   const uiInfo = await verifyLandingAndControls(siteInfo);
   const summary = {
     ok: true,
@@ -979,6 +909,7 @@ async function main() {
     exampleCount: siteInfo.exampleCount,
     experimentCount: siteInfo.experimentCount,
     snippetCount: siteInfo.snippetCount,
+    snippetsVerified: pgInfo.snippetsVerified,
     vizPages: siteInfo.vizPages,
     renderedVisualizers: vizInfo.renderedVisualizers,
     crossLinks: siteInfo.crossLinks,
@@ -986,11 +917,8 @@ async function main() {
     landingExamples: uiInfo.landingExamples,
     controlsChecked: uiInfo.controlsChecked,
     controlVariantsRun: uiInfo.variantsRun,
-    waves: pgInfo.waves,
-    outputs: pgInfo.outputs,
-    profileCutoffs: pgInfo.profileCutoffs,
-    profileActions: pgInfo.profileActions,
-    wasmModules: pgInfo.wasmModules, wasmBytes: pgInfo.wasmBytes, wasmProfiles: pgInfo.wasmProfiles,
+    wasmModules: pgInfo.wasmModules,
+    wasmBytes: pgInfo.wasmBytes,
   };
   console.log(`ZED_DOCS_VERIFY_JSON=${JSON.stringify(summary)}`);
 }

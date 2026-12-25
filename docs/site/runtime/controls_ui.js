@@ -41,7 +41,7 @@ export function renderControlsBar(container, controls, { onControlChange } = {})
         const snapped = snapNumericLiteral(input.value, ctrl);
         input.value = snapped;
         out.textContent = snapped + unitSuffix;
-        onControlChange?.(ctrl.name, snapped);
+        onControlChange?.(ctrl.name, snapped, ctrl);
       });
       syncers.push((code) => {
         const cur = readBindingValue(code, ctrl.name);
@@ -63,7 +63,7 @@ export function renderControlsBar(container, controls, { onControlChange } = {})
       input.addEventListener('input', () => {
         if (input.value === '' || !Number.isFinite(Number(input.value))) return;
         const snapped = snapNumericLiteral(input.value, ctrl);
-        onControlChange?.(ctrl.name, snapped);
+        onControlChange?.(ctrl.name, snapped, ctrl);
       });
       syncers.push((code) => {
         const cur = readBindingValue(code, ctrl.name);
@@ -79,7 +79,7 @@ export function renderControlsBar(container, controls, { onControlChange } = {})
       `;
       const input = field.querySelector('input');
       input.addEventListener('input', () => {
-        onControlChange?.(ctrl.name, encodeZedStringLiteral(input.value));
+        onControlChange?.(ctrl.name, encodeZedStringLiteral(input.value), ctrl);
       });
       syncers.push((code) => {
         const cur = readBindingValue(code, ctrl.name);
@@ -97,7 +97,7 @@ export function renderControlsBar(container, controls, { onControlChange } = {})
       `;
       const input = field.querySelector('input');
       input.addEventListener('change', () => {
-        onControlChange?.(ctrl.name, input.checked ? 'true' : 'false');
+        onControlChange?.(ctrl.name, input.checked ? 'true' : 'false', ctrl);
       });
       syncers.push((code) => {
         const cur = readBindingValue(code, ctrl.name);
@@ -125,7 +125,7 @@ export function renderControlsBar(container, controls, { onControlChange } = {})
       `;
       for (const radio of field.querySelectorAll('input[type="radio"]')) {
         radio.addEventListener('change', () => {
-          if (radio.checked) onControlChange?.(ctrl.name, radio.value);
+          if (radio.checked) onControlChange?.(ctrl.name, radio.value, ctrl);
         });
       }
       syncers.push((code) => {
@@ -149,7 +149,7 @@ export function renderControlsBar(container, controls, { onControlChange } = {})
       `;
       const select = field.querySelector('select');
       select.addEventListener('change', () => {
-        onControlChange?.(ctrl.name, select.value);
+        onControlChange?.(ctrl.name, select.value, ctrl);
       });
       syncers.push((code) => {
         const cur = readBindingValue(code, ctrl.name);
@@ -169,8 +169,16 @@ export function renderControlsBar(container, controls, { onControlChange } = {})
   };
 }
 
+const POSITIVE_ATOMS = new Set(['#ok', '#pass', '#valid', '#ready', '#done', '#true']);
+const FAILURE_ATOM_RE =
+  /^#(?:err|error|fail|invalid|divByZero|outOfBounds|notFound|notStocked|noSuch|empty|overflow|underflow|timeout|denied|missing|bad|illegal|broken|panic|trap|unsupported)/i;
+
+function isPositiveAtom(surface) {
+  return typeof surface === 'string' && POSITIVE_ATOMS.has(surface.toLowerCase());
+}
+
 function isFailureAtom(surface) {
-  return typeof surface === 'string' && surface.startsWith('#') && surface !== '#ok';
+  return typeof surface === 'string' && FAILURE_ATOM_RE.test(surface);
 }
 
 function splitTopLevelItems(inner) {
@@ -300,7 +308,7 @@ export function extractSparklineNumbers(surface, entry = null) {
   const isIdentStart = (c) => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c === '_';
   const isIdentCont = (c) => isIdentStart(c) || (c >= '0' && c <= '9');
   const isDigit = (c) => c >= '0' && c <= '9';
-  const numRe = /^[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?/;
+  const numRe = /^[+-]?\d(?:_?\d)*(?:\.\d(?:_?\d)*)?(?:[eE][+-]?\d(?:_?\d)*)?/;
 
   let i = 0;
   while (i < text.length) {
@@ -338,7 +346,7 @@ export function extractSparklineNumbers(surface, entry = null) {
           while (i < text.length && isIdentCont(text[i])) i += 1;
           continue;
         }
-        const n = Number(m[0]);
+        const n = Number(m[0].replaceAll('_', ''));
         if (Number.isFinite(n)) nums.push(n);
         i = end;
         continue;
@@ -349,7 +357,7 @@ export function extractSparklineNumbers(surface, entry = null) {
   return nums;
 }
 
-function renderSparklineWidget(label, surface, unit, entry = null) {
+export function renderSparklineWidget(label, surface, unit, entry = null) {
   const nums = extractSparklineNumbers(surface, entry);
   if (nums.length < 2) {
     return `
@@ -447,9 +455,9 @@ export function renderSingleOutputWidget(spec, entry, stdout) {
 
   if (spec.display === 'badge' || spec.display === 'status') {
     const tone =
-      entry.bool === false || isFailureAtom(surface)
+      entry.bool === false || entry.isError === true || isFailureAtom(surface)
         ? 'tone-warn'
-        : entry.bool === true || surface === '#ok'
+        : entry.bool === true || isPositiveAtom(surface)
           ? 'tone-ok'
           : 'tone-info';
     return `

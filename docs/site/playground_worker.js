@@ -1,7 +1,11 @@
 // Dedicated Web Worker for running the Zed playground WASM compiler off the
 // main UI thread so non-terminating user programs can be cancelled cleanly.
 
-import { loadPlaygroundCompiler } from './runtime/playground_wasm.js';
+import {
+  formatWasmTrapDiagnostic,
+  isWasmTrapError,
+  loadPlaygroundCompiler,
+} from './runtime/playground_wasm.js';
 
 export async function handleWorkerMessage(msg, postReply, loader = loadPlaygroundCompiler) {
   const { id, op, source } = msg || {};
@@ -19,6 +23,10 @@ export async function handleWorkerMessage(msg, postReply, loader = loadPlaygroun
     }
     postReply({ id, ok: true, result });
   } catch (err) {
+    if (isWasmTrapError(err)) {
+      postReply({ id, ok: true, result: formatWasmTrapDiagnostic(err) });
+      return;
+    }
     postReply({ id, ok: false, error: String(err?.message || err) });
   }
 }

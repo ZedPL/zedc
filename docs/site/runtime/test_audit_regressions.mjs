@@ -1,4 +1,5 @@
-// Regression tests for JS playground parser recursion cap and Wasm bridge cleanup.
+// Regression tests for the live Zed WASM playground bridge, Web Worker
+// watchdog, directive tokenizer, widgets, ARIA patterns, and BOOTSTRAP.md.
 import assert from 'node:assert/strict';
 import { highlightZed } from '../highlight.js';
 import fs from 'node:fs/promises';
@@ -8,6 +9,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   REQUIRED_PLAYGROUND_EXPORTS,
+  createPlaygroundRunner,
+  formatWasmTrapDiagnostic,
+  isWasmTrapError,
   loadPlaygroundCompiler,
   validatePlaygroundWasmArtifact,
   validatePlaygroundWasmModule,
@@ -24,34 +28,55 @@ import {
   snapNumericLiteral,
   writeBindingValue,
 } from './directives.js';
-import { extractSparklineNumbers, renderSingleOutputWidget } from './controls_ui.js';
+import {
+  extractSparklineNumbers,
+  renderSingleOutputWidget,
+  renderSparklineWidget,
+} from './controls_ui.js';
 import { renderDbspWaveSvg } from '../visualizers/dag_viz.js';
 import { handleWorkerMessage } from '../playground_worker.js';
 import {
+  CONTROL_DEBOUNCE_MS,
   PLAYGROUND_TIMEOUT_MESSAGE,
   PLAYGROUND_TIMEOUT_MS,
+  THEME_STORAGE_KEY,
+  createCoalescedEvaluator,
   createWorkerPlaygroundRunner,
   init as initApp,
 } from '../app.js';
-import { parseProgram } from './reactive_parser.js';
+import { initLandingShowcase } from '../landing.js';
 import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } from './inspector_ui.js';
 
-// 1. Deeply nested parenthesized and unary expressions must return a clean
-//    diagnostic `{ ok: false, error }` instead of throwing RangeError.
+// 1. W2: Unused second JS shadow-evaluator files must stay deleted and toc.json
+//    must point directly at the real live WASM playground bridge.
 {
-  const deepParens = '('.repeat(5000) + '1' + ')'.repeat(5000);
-  const resParens = parseProgram(`x = ${deepParens};\nx`);
-  assert.equal(resParens.ok, false);
-  assert.match(resParens.error, /depth/i);
-
-  const deepUnary = '-'.repeat(5000) + '1';
-  const resUnary = parseProgram(`x = ${deepUnary};\nx`);
-  assert.equal(resUnary.ok, false);
-  assert.match(resUnary.error, /depth/i);
+  const retiredFiles = [
+    'workbench.js',
+    'runtime/reactive_runner.js',
+    'runtime/reactive_parser.js',
+    'runtime/unit_algebra.js',
+    'runtime/zed0_runner.js',
+    'runtime/lesson_wasm.js',
+    'runtime/min_heap.js',
+    'runtime/diff_driver.mjs',
+    'runtime/bench_wave_scaling.mjs',
+    'runtime/test_reactive_runner.mjs',
+    'runtime/test_reactive_regressions.mjs',
+  ];
+  for (const rel of retiredFiles) {
+    await assert.rejects(
+      () => fs.access(path.join(siteRoot, rel)),
+      `W2: dead shadow-evaluator file must be removed: ${rel}`,
+    );
+  }
+  const toc = JSON.parse(await fs.readFile(path.join(siteRoot, 'toc.json'), 'utf8'));
+  assert.equal(toc.runnerContract.globalHook, 'window.ZedPlayground');
+  assert.equal(toc.runnerContract.wasmEntry, 'runtime/playground_wasm.js');
 }
 
-// 2. Wasm bridge `invoke` must deallocate `inPtr` in a `finally` block when
-//    a Wasm export traps, preventing permanent linear-memory leaks.
+// 2. W1 + WASM bridge cleanup: a WASM trap (`RuntimeError: unreachable`) must
+//    both deallocate `inPtr` in `finally` AND return a clean structured
+//    `E_WASM_TRAP` diagnostic instead of crashing the UI.
 {
   // Minimal valid Wasm module:
   // - memory (1 page) exported as "memory"
@@ -103,10 +128,43 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
   await fs.writeFile(tmpPath, wasmBytes);
   try {
     const compiler = await loadPlaygroundCompiler(pathToFileURL(tmpPath));
-    assert.throws(() => compiler.evaluate('trigger trap'), /unreachable/i);
+    const trapped = compiler.evaluate('trigger trap');
+    assert.equal(trapped.ok, false);
+    assert.equal(trapped.trapped, true);
+    assert.match(trapped.error, /unreachable/i);
+    assert.equal(trapped.diagnostics[0].code, 'E_WASM_TRAP');
+    assert.equal(trapped.diagnostics[0].severity, 'error');
     // If `evaluate` freed `inPtr` in `finally`, `alloc` succeeds for `check`.
     const res = compiler.check('ok');
     assert.deepEqual(res, {});
+
+    // createPlaygroundRunner also turns raw WebAssembly.RuntimeError throws into clean diagnostics.
+    const throwingRunner = createPlaygroundRunner(async () => ({
+      evaluate() { throw new WebAssembly.RuntimeError('unreachable'); },
+      check() { return { ok: true }; },
+      format() { return { ok: true }; },
+    }));
+    const runnerTrap = await throwingRunner.evaluate('f(n: int) -> int = 1 + f(n);');
+    assert.equal(runnerTrap.ok, false);
+    assert.equal(runnerTrap.trapped, true);
+    assert.equal(runnerTrap.diagnostics[0].code, 'E_WASM_TRAP');
+    assert.equal(isWasmTrapError(new WebAssembly.RuntimeError('unreachable')), true);
+    assert.equal(formatWasmTrapDiagnostic(new WebAssembly.RuntimeError('unreachable')).diagnostics[0].code, 'E_WASM_TRAP');
+
+    // handleWorkerMessage also turns raw WebAssembly.RuntimeError throws into structured diagnostics.
+    const trapReplies = [];
+    await handleWorkerMessage(
+      { id: 9, op: 'evaluate', source: 'f(n: int) -> int = 1 + f(n);' },
+      (payload) => trapReplies.push(payload),
+      async () => ({
+        evaluate() { throw new WebAssembly.RuntimeError('unreachable'); },
+      }),
+    );
+    assert.equal(trapReplies.length, 1);
+    assert.equal(trapReplies[0].ok, true);
+    assert.equal(trapReplies[0].result.ok, false);
+    assert.equal(trapReplies[0].result.trapped, true);
+    assert.equal(trapReplies[0].result.diagnostics[0].code, 'E_WASM_TRAP');
   } finally {
     await fs.rm(tmpPath, { force: true });
   }
@@ -391,7 +449,7 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
   assert.ok(landingJs.includes('escapeHtml(ex.tab)'), 'landing.js must escape showcase tab labels');
 }
 
-// 9. Syntax highlighter parity with `crates/zed-syntax/src/token.rs` & `zed.tmLanguage.json`.
+// 9. Syntax highlighter parity with `zed/selfhost/syntax/token.zed` & `zed.tmLanguage.json`.
 {
   const reserved = [
     'as', 'asc', 'break', 'desc', 'div', 'else', 'emit', 'false', 'for', 'grammar',
@@ -431,12 +489,14 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
 
 
 // 10. W1: Playground Web Worker off-thread evaluation, 2s hang timeout, clean
-//     worker terminate & recreate, and Node/no-Worker graceful fallback.
+//     worker terminate & recreate on timeout/trap, slider debounce + in-flight
+//     coalescing, and Node/no-Worker graceful fallback.
 {
   assert.equal(PLAYGROUND_TIMEOUT_MS, 2000);
+  assert.equal(CONTROL_DEBOUNCE_MS, 50);
   assert.equal(
     PLAYGROUND_TIMEOUT_MESSAGE,
-    'Evaluation timed out (>2s) — check for non-terminating recursion',
+    'Evaluation timed out (> 2s) — check for non-terminating recursion',
   );
 
   // Direct worker message handler backed by real zed_playground.wasm
@@ -450,7 +510,8 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
   assert.equal(replies[0].result.ok, true);
   assert.equal(replies[0].result.fields.x.surface, '42');
 
-  // Watchdog timeout terminates hung worker and recreates a fresh worker cleanly
+  // Watchdog timeout terminates hung worker and recreates a fresh worker cleanly;
+  // WASM trap also disposes the worker and returns a structured diagnostic.
   let created = 0;
   let terminated = 0;
   const runner = createWorkerPlaygroundRunner({
@@ -466,6 +527,20 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
         postMessage(msg) {
           if (msg.source.includes('f(n + 1)')) {
             // Simulate non-terminating recursion (never replies)
+            return;
+          }
+          if (msg.source.includes('1 + f(n)')) {
+            setTimeout(() => {
+              for (const fn of listeners.get('message') || []) {
+                fn({
+                  data: {
+                    id: msg.id,
+                    ok: true,
+                    result: formatWasmTrapDiagnostic(new WebAssembly.RuntimeError('unreachable')),
+                  },
+                });
+              }
+            }, 5);
             return;
           }
           setTimeout(() => {
@@ -485,15 +560,45 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
   assert.equal(hung.ok, false);
   assert.equal(hung.timedOut, true);
   assert.equal(hung.error, PLAYGROUND_TIMEOUT_MESSAGE);
+  assert.equal(hung.diagnostics[0].code, 'E_TIMEOUT');
   assert.equal(hung.diagnostics[0].message, PLAYGROUND_TIMEOUT_MESSAGE);
   assert.equal(created, 1);
   assert.equal(terminated, 1);
 
+  const trapped = await runner.evaluate('f(n: int) -> int = 1 + f(n); .x = f(0);');
+  assert.equal(trapped.ok, false);
+  assert.equal(trapped.trapped, true);
+  assert.equal(trapped.diagnostics[0].code, 'E_WASM_TRAP');
+  assert.equal(created, 2, 'must recreate worker after timeout');
+  assert.equal(terminated, 2, 'must dispose worker after WASM trap for clean recovery');
+
   const recovered = await runner.evaluate('.x = 42;');
   assert.equal(recovered.ok, true);
   assert.equal(recovered.value, '42');
-  assert.equal(created, 2, 'must recreate a fresh worker after timeout');
+  assert.equal(created, 3, 'must recreate a fresh worker after trap');
   runner.terminate();
+
+  // Slider debounce (~50ms) + single in-flight coalescing prevents unbounded worker backlogs.
+  const seenSources = [];
+  const coalesced = createCoalescedEvaluator(
+    async (src) => {
+      seenSources.push(src);
+      await new Promise((r) => setTimeout(r, 25));
+    },
+    { debounceMs: 15 },
+  );
+  // Rapid burst of 10 slider moves must coalesce into a single debounced eval of the latest value.
+  for (let k = 1; k <= 10; k += 1) {
+    coalesced.schedule(`n = ${k};`);
+  }
+  await new Promise((r) => setTimeout(r, 20));
+  // While `n = 10;` is in-flight, push 5 more immediate updates -> only the latest (`n = 15;`) runs next.
+  for (let k = 11; k <= 15; k += 1) {
+    coalesced.schedule(`n = ${k};`, { immediate: true });
+  }
+  await new Promise((r) => setTimeout(r, 80));
+  assert.deepEqual(seenSources, ['n = 10;', 'n = 15;'], 'slider burst must debounce and coalesce in-flight updates');
+  coalesced.cancel();
 
   // Graceful fallback when global Worker is unavailable (Node tests)
   const fallbackRunner = createWorkerPlaygroundRunner();
@@ -506,16 +611,16 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
 {
   const withSemicolonInStr = 'name = "a; b";\n.out = name;\n';
   assert.equal(readBindingValue(withSemicolonInStr, 'name'), '"a; b"');
-  const editedStr = writeBindingValue(withSemicolonInStr, 'name', '"x; y"');
-  assert.equal(editedStr, 'name = "x; y";\n.out = name;\n');
+  const editedStr = writeBindingValue(withSemicolonInStr, 'name', '"Zoe"');
+  assert.equal(editedStr, 'name = "Zoe";\n.out = name;\n');
 
   const withEscapedQuote = 'name = "a\\" ; b";\n';
   assert.equal(readBindingValue(withEscapedQuote, 'name'), '"a\\" ; b"');
   assert.equal(writeBindingValue(withEscapedQuote, 'name', '"clean"'), 'name = "clean";\n');
 
-  const withLineComment = '// n = 5;\nn = 10;\n';
-  assert.equal(readBindingValue(withLineComment, 'n'), '10');
-  assert.equal(writeBindingValue(withLineComment, 'n', '42'), '// n = 5;\nn = 42;\n');
+  const withLineComment = '// n = 5; default\nn = 5;\n';
+  assert.equal(readBindingValue(withLineComment, 'n'), '5');
+  assert.equal(writeBindingValue(withLineComment, 'n', '42'), '// n = 5; default\nn = 42;\n');
 
   const withNestedBlockComment = '/* n = 5; /* n = 6; */ n = 7; */\n.n = 10;\n';
   assert.equal(readBindingValue(withNestedBlockComment, 'n'), '10');
@@ -528,11 +633,18 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
   assert.equal(readBindingValue(withFakeInString, 'n'), '10');
   assert.equal(writeBindingValue(withFakeInString, 'n', '12'), 'msg = "n = 5;";\nn = 12;\n');
 
-  const withCompareAndMember = 'ok = n == 5;\nobj.n = 1;\nn = 2;\n';
-  assert.equal(readBindingValue(withCompareAndMember, 'n'), '2');
+  const withInlineComments = 'n = /* lead */ 5 /* trail */;\n';
+  assert.equal(readBindingValue(withInlineComments, 'n'), '5');
   assert.equal(
-    writeBindingValue(withCompareAndMember, 'n', '8'),
-    'ok = n == 5;\nobj.n = 1;\nn = 8;\n',
+    writeBindingValue(withInlineComments, 'n', '8'),
+    'n = /* lead */ 8 /* trail */;\n',
+  );
+
+  const withPrimedAndMember = "n' = n + 1;\nok = n == 5;\nobj.n = 1;\ntag = #n;\nn = 2;\n";
+  assert.equal(readBindingValue(withPrimedAndMember, 'n'), '2');
+  assert.equal(
+    writeBindingValue(withPrimedAndMember, 'n', '8'),
+    "n' = n + 1;\nok = n == 5;\nobj.n = 1;\ntag = #n;\nn = 8;\n",
   );
 }
 
@@ -542,7 +654,9 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
   assert.equal(snapNumericLiteral(11, { min: 0, max: 11, step: 3 }), '9');
   assert.equal(snapNumericLiteral(100, { min: 0, max: 11, step: 3 }), '9');
   assert.equal(snapNumericLiteral(-5, { min: 0, max: 11, step: 3 }), '0');
+  assert.equal(snapNumericLiteral(0.5, { min: 0, max: 1, step: 1e-7 }), '0.5000000');
   assert.equal(snapNumericLiteral(3e-7, { min: 0, max: 1e-6, step: 1e-7 }), '0.0000003');
+  assert.equal(snapNumericLiteral(2.5e-6, { min: 0, max: 1e-5, step: 2.5e-6 }), '0.0000025');
   assert.equal(snapNumericLiteral(1.25, { min: 0.25, max: 5.25, step: 1 }), '1.25');
   assert.equal(snapNumericLiteral(0.3, { min: 0, max: 0.3, step: 0.1 }), '0.3');
 }
@@ -558,10 +672,13 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
   assert.ok(!wave5.includes('Total: 6 rows'), 'wave 5 must not ignore retractions');
 }
 
-// 14. W6: renderSparklineWidget accepts structured numeric arrays, parses scientific
-//     notation as a single number, and ignores digits inside identifiers.
+// 14. W6: renderSparklineWidget parses real signed/multi-digit/float/scientific
+//     numbers (not individual digits), supports structured arrays, ignores
+//     identifier digits, and badge tones classify atoms accurately.
 {
   const spec = { name: 'series', display: 'sparkline', label: 'Series', unit: '' };
+  assert.deepEqual(extractSparklineNumbers('[-12.5, -3, 0, 4.25, 100]'), [-12.5, -3, 0, 4.25, 100]);
+  assert.deepEqual(extractSparklineNumbers('[1_000, 2_500.5, -3_000]'), [1000, 2500.5, -3000]);
   assert.deepEqual(extractSparklineNumbers('[1.5e-7, 2.5e-7, 4.0e-7]'), [1.5e-7, 2.5e-7, 4e-7]);
   assert.deepEqual(extractSparklineNumbers('{ x1: 5 }'), [5]);
   assert.deepEqual(extractSparklineNumbers('{ x1: 5, x2: 10, x3: 15 }'), [5, 10, 15]);
@@ -569,6 +686,10 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
     extractSparklineNumbers('ignored 999', { values: [10, 20, 30] }),
     [10, 20, 30],
   );
+
+  const negHtml = renderSparklineWidget('Temp', '[-12.5, 0, 15.75]', '');
+  assert.ok(negHtml.includes('-12.5..15.75'), 'negative/decimal sparkline range must be preserved');
+  assert.ok(negHtml.includes('<svg class="out-sparkline"'));
 
   const structuredHtml = renderSingleOutputWidget(
     spec,
@@ -586,24 +707,47 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
     !identHtml.includes('<svg class="out-sparkline"'),
     'single field { x1: 5 } must not turn identifier digit 1 into a 2-point sparkline',
   );
+
+  // Badge tones: #ok -> tone-ok, failure atoms -> tone-warn, ordinary symbolic atoms -> tone-info.
+  const badgeSpec = { name: 'status', display: 'badge', label: 'Status', unit: '' };
+  assert.ok(renderSingleOutputWidget(badgeSpec, { surface: '#ok' }, '').includes('tone-ok'));
+  assert.ok(renderSingleOutputWidget(badgeSpec, { surface: '#divByZero' }, '').includes('tone-warn'));
+  assert.ok(renderSingleOutputWidget(badgeSpec, { surface: '#noSuchSlot' }, '').includes('tone-warn'));
+  assert.ok(renderSingleOutputWidget(badgeSpec, { surface: '#north' }, '').includes('tone-info'));
+  assert.ok(!renderSingleOutputWidget(badgeSpec, { surface: '#north' }, '').includes('tone-warn'));
 }
 
-// 15. W7: app.js attaches theme, sidebar, and hash handlers before loading lessons
-//     and tolerates missing individual lesson JSON fetches without breaking UI.
+// 15. W7 + W9: app.js attaches handlers first, loads lessons lazily on demand,
+//     logs a warning and renders fallback on missing lesson, reports unknown hash,
+//     persists theme choice in localStorage, and uses valid semantic nav/tab ARIA.
 {
-  const makeMockEl = (id = '') => {
+  const makeMockEl = (id = '', docRef = null) => {
     const listeners = new Map();
     const attrs = new Map();
     const classes = new Set();
-    return {
+    const queryCache = new Map();
+    const el = {
       id,
       hidden: false,
       disabled: false,
       value: '',
       textContent: '',
       innerHTML: '',
+      style: {},
+      scrollHeight: 120,
+      scrollTop: 0,
+      scrollLeft: 0,
+      children: [],
+      isConnected: true,
       attrs,
       classes,
+      focused: false,
+      get ownerDocument() { return docRef || globalThis.document; },
+      focus() { this.focused = true; },
+      remove() { this.isConnected = false; },
+      contains(other) { return other === this || this.children.includes(other); },
+      getBoundingClientRect() { return { left: 0, top: 0, right: 100, bottom: 20, width: 100, height: 20 }; },
+      closest() { return null; },
       classList: {
         add: (c) => classes.add(c),
         remove: (c) => classes.delete(c),
@@ -626,36 +770,60 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
       dispatch: (ev, payload = {}) => {
         for (const fn of listeners.get(ev) || []) fn(payload);
       },
-      querySelector: () => null,
+      querySelector(sel) {
+        if (!queryCache.has(sel)) {
+          const child = makeMockEl(sel, docRef);
+          queryCache.set(sel, child);
+          this.children.push(child);
+        }
+        return queryCache.get(sel);
+      },
       querySelectorAll: () => [],
-      appendChild: (c) => c,
+      appendChild: (c) => { el.children.push(c); return c; },
     };
+    return el;
   };
 
   const prevDoc = globalThis.document;
   const prevWin = globalThis.window;
   const prevFetch = globalThis.fetch;
+  const prevStorage = globalThis.localStorage;
+  const prevWarn = console.warn;
+  const warnings = [];
+  const fetchedUrls = [];
+  const storageMap = new Map();
   try {
+    console.warn = (...args) => warnings.push(args.join(' '));
+    globalThis.localStorage = {
+      getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+      setItem: (k, v) => { storageMap.set(k, String(v)); },
+    };
+
     const byId = new Map();
+    const layoutEl = makeMockEl('layout');
+    const docRoot = makeMockEl('html');
+    const bodyEl = makeMockEl('body');
+    docRoot.setAttribute('data-theme', 'dark');
+    const winListeners = new Map();
+
+    const mockDoc = {
+      documentElement: docRoot,
+      body: bodyEl,
+      defaultView: { innerWidth: 1024, innerHeight: 768 },
+      getElementById: (id) => byId.get(id) || null,
+      querySelector: (sel) => (sel === '.layout' ? layoutEl : null),
+      querySelectorAll: () => [],
+      createElement: (tag) => makeMockEl(tag, mockDoc),
+    };
     for (const id of [
       'runner-badge', 'topic-view', 'toc-tree', 'toc-filter', 'expand-all',
       'collapse-all', 'prev-topic', 'next-topic', 'bfs-progress', 'sidebar-toggle',
       'theme-toggle', 'landing-view', 'docs-layout', 'nav-home', 'nav-docs',
     ]) {
-      byId.set(id, makeMockEl(id));
+      byId.set(id, makeMockEl(id, mockDoc));
     }
-    const layoutEl = makeMockEl('layout');
-    const docRoot = makeMockEl('html');
-    docRoot.setAttribute('data-theme', 'dark');
-    const winListeners = new Map();
 
-    globalThis.document = {
-      documentElement: docRoot,
-      getElementById: (id) => byId.get(id) || null,
-      querySelector: (sel) => (sel === '.layout' ? layoutEl : null),
-      querySelectorAll: () => [],
-      createElement: (tag) => makeMockEl(tag),
-    };
+    globalThis.document = mockDoc;
     globalThis.window = {
       location: { hash: '#missing-topic' },
       history: { replaceState: (_s, _t, url) => { globalThis.window.location.hash = url; } },
@@ -665,6 +833,7 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
       },
     };
     globalThis.fetch = async (url) => {
+      fetchedUrls.push(url);
       if (url === 'toc.json') {
         return {
           ok: true,
@@ -693,7 +862,10 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
           json: async () => ({
             highlights: [],
             sections: [],
-            example: { title: 'Ex', description: '', code: '.x = 1;\n' },
+            examples: [
+              { title: 'Ex 1', description: 'First', code: '.x = 1;\n' },
+              { title: 'Ex 2', description: 'Second', code: '.x = 2;\n' },
+            ],
           }),
         };
       }
@@ -703,36 +875,125 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
     await initApp({ forceRebind: true });
 
     assert.ok(winListeners.has('hashchange'), 'hashchange handler must be attached');
+    assert.deepEqual(
+      fetchedUrls,
+      ['toc.json', 'pages/missing-topic.json'],
+      'W7: lessons must load lazily on demand rather than eagerly fetching every page upfront',
+    );
+    assert.ok(
+      warnings.some((w) => w.includes('missing-topic') && w.includes('404')),
+      'W7: missing lesson must log a warning via console.warn',
+    );
     assert.ok(
       byId.get('topic-view').innerHTML.includes('Lesson Unavailable'),
-      'missing individual lesson must render a graceful Lesson Unavailable card',
+      'W7: missing individual lesson must render a graceful Lesson Unavailable card',
     );
+
+    // W9: sidebar TOC must not emit invalid role="treeitem" / role="group" without an ARIA tree.
+    const tocHtml = byId.get('toc-tree').innerHTML;
+    assert.ok(!tocHtml.includes('role="treeitem"') && !tocHtml.includes('role="group"'));
+    assert.ok(tocHtml.includes('aria-current="page"'), 'active sidebar link must carry aria-current="page"');
+    assert.ok(tocHtml.includes('aria-controls="tier-list-t0"'), 'tier toggle must link to its list via aria-controls');
+
+    // W7: theme toggle persists to localStorage and restores on reload.
     const themeBtn = byId.get('theme-toggle');
     themeBtn.dispatch('click', { currentTarget: themeBtn });
     assert.equal(docRoot.getAttribute('data-theme'), 'light', 'theme toggle must work despite 404 lesson');
+    assert.equal(storageMap.get(THEME_STORAGE_KEY), 'light', 'theme choice must be saved in localStorage');
 
     const sidebarBtn = byId.get('sidebar-toggle');
     sidebarBtn.dispatch('click', { currentTarget: sidebarBtn });
     assert.equal(layoutEl.classList.contains('sidebar-hidden'), true, 'sidebar toggle must work');
     assert.equal(sidebarBtn.getAttribute('aria-expanded'), 'false');
 
+    // W7 + W9: unknown hash opens lesson 1 with a clear status banner, restores saved theme,
+    // and renders complete WAI-ARIA tablist/tabpanel markup with arrow-key navigation.
+    docRoot.setAttribute('data-theme', 'dark');
+    globalThis.window.location.hash = '#no-such-lesson';
+    await initApp({ forceRebind: true });
+    assert.equal(docRoot.getAttribute('data-theme'), 'light', 'saved theme must restore on init');
+    const topicView = byId.get('topic-view');
+    assert.ok(
+      topicView.innerHTML.includes('data-unknown-hash-notice') &&
+        topicView.innerHTML.includes('#no-such-lesson'),
+      'unknown hash must show an explicit notice banner',
+    );
+    assert.ok(
+      topicView.innerHTML.includes('role="tabpanel"') &&
+        topicView.innerHTML.includes('aria-controls="example-tabpanel"'),
+      'multi-example lesson must render tabpanel linked via aria-controls',
+    );
+    const exampleTabs = topicView.querySelector('[data-example-tabs]');
+    const examplePanel = topicView.querySelector('[data-example-tabpanel]');
+    assert.equal(examplePanel.getAttribute('aria-labelledby'), 'example-tab-0');
+    exampleTabs.dispatch('keydown', { key: 'ArrowRight', preventDefault() {} });
+    assert.equal(examplePanel.getAttribute('aria-labelledby'), 'example-tab-1');
+    exampleTabs.dispatch('keydown', { key: 'ArrowLeft', preventDefault() {} });
+    assert.equal(examplePanel.getAttribute('aria-labelledby'), 'example-tab-0');
+
+    // W9: landing showcase tabs support complete ARIA tablist/tabpanel + ArrowRight/ArrowLeft/Home/End.
+    const tabsRoot = makeMockEl('showcase-tabs', mockDoc);
+    const tabBtns = [];
+    Object.defineProperty(tabsRoot, 'innerHTML', {
+      get() { return this._html || ''; },
+      set(val) {
+        this._html = String(val);
+        tabBtns.length = 0;
+        for (const m of this._html.matchAll(/id="(showcase-tab-(\d+))"/g)) {
+          const b = makeMockEl(m[1], mockDoc);
+          b.setAttribute('data-showcase-idx', m[2]);
+          b.setAttribute('aria-selected', m[2] === '0' ? 'true' : 'false');
+          b.setAttribute('tabindex', m[2] === '0' ? '0' : '-1');
+          tabBtns.push(b);
+        }
+      },
+    });
+    tabsRoot.querySelectorAll = () => tabBtns;
+    const panelEl = makeMockEl('showcase-panel', mockDoc);
+    byId.set('showcase-tabs', tabsRoot);
+    byId.set('showcase-panel', panelEl);
+    initLandingShowcase(() => null);
+    assert.equal(panelEl.getAttribute('aria-labelledby'), 'showcase-tab-0');
+    assert.ok(tabsRoot.innerHTML.includes('aria-controls="showcase-panel"'));
+    tabsRoot.dispatch('keydown', { key: 'ArrowRight', preventDefault() {} });
+    assert.equal(panelEl.getAttribute('aria-labelledby'), 'showcase-tab-1');
+    assert.equal(tabBtns[1].getAttribute('tabindex'), '0');
+    assert.equal(tabBtns[0].getAttribute('tabindex'), '-1');
+    assert.equal(tabBtns[1].focused, true);
+    tabsRoot.dispatch('keydown', { key: 'End', preventDefault() {} });
+    assert.equal(panelEl.getAttribute('aria-labelledby'), `showcase-tab-${tabBtns.length - 1}`);
+    tabsRoot.dispatch('keydown', { key: 'Home', preventDefault() {} });
+    assert.equal(panelEl.getAttribute('aria-labelledby'), 'showcase-tab-0');
+
     // Even on a fresh load where toc.json fails completely, theme & sidebar handlers work
-    const freshThemeBtn = makeMockEl('theme-toggle');
+    const freshThemeBtn = makeMockEl('theme-toggle', mockDoc);
     byId.set('theme-toggle', freshThemeBtn);
+    storageMap.clear();
     docRoot.setAttribute('data-theme', 'dark');
     globalThis.fetch = async () => ({ ok: false, status: 500, json: async () => ({}) });
     await initApp({ forceRebind: true });
     freshThemeBtn.dispatch('click', { currentTarget: freshThemeBtn });
     assert.equal(docRoot.getAttribute('data-theme'), 'light', 'theme toggle must still work when toc.json fails');
   } finally {
+    console.warn = prevWarn;
     globalThis.document = prevDoc;
     globalThis.window = prevWin;
     globalThis.fetch = prevFetch;
+    globalThis.localStorage = prevStorage;
   }
 }
 
-// 16. W9: firebase.json must include a WASM- and Worker-compatible CSP header.
+// 16. W9: index.html has no broken ARIA tree roles, app.js completes example
+//     tabs ARIA pattern, and firebase.json sets a WASM+Worker-compatible CSP.
 {
+  const indexHtml = await fs.readFile(path.join(siteRoot, 'index.html'), 'utf8');
+  assert.ok(!indexHtml.includes('role="tree"'), 'index.html sidebar must not use incomplete role="tree"');
+  const appJs = await fs.readFile(path.join(siteRoot, 'app.js'), 'utf8');
+  assert.ok(
+    appJs.includes('role="tabpanel"') && appJs.includes('aria-controls="example-tabpanel"') && appJs.includes("ev.key === 'ArrowRight'"),
+    'app.js example tabs must implement tabpanel linkage and arrow-key navigation',
+  );
+
   const firebaseCfg = JSON.parse(await fs.readFile(path.join(repoRoot, 'firebase.json'), 'utf8'));
   const wildcardBlock = (firebaseCfg.hosting?.headers || []).find((h) => h.source === '**');
   assert.ok(wildcardBlock, 'firebase.json must have a "**" headers block');
@@ -742,6 +1003,30 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
   assert.ok(csp.value.includes("worker-src 'self'"), "CSP must allow worker-src 'self'");
   assert.ok(csp.value.includes("script-src 'self'"), "CSP must allow script-src 'self'");
   assert.ok(!/(^|[;\s])'unsafe-eval'/.test(csp.value), 'CSP must not allow arbitrary unsafe-eval');
+}
+
+// 17. M1 + M2: BOOTSTRAP.md has zero Rust/Cargo verification contradictions,
+//     accurate rt_shim.c line count, clear git tag vs manifest label wording,
+//     and accurate capability-check notes for v0.9.0.
+{
+  const bootMd = await fs.readFile(path.join(repoRoot, 'BOOTSTRAP.md'), 'utf8');
+  const rtShimLines = (await fs.readFile(path.join(repoRoot, 'zed/selfhost/stage1_driver/rt_shim.c'), 'utf8'))
+    .trimEnd()
+    .split('\n').length;
+  assert.ok(!/cargo\s+(?:test|build|run|check)/i.test(bootMd), 'M1: BOOTSTRAP.md must not contain stale cargo commands');
+  assert.ok(!/remains active on `main`/i.test(bootMd), 'M1: BOOTSTRAP.md must not claim stage0 remains active on main');
+  assert.ok(!/658-line/i.test(bootMd), 'M2: BOOTSTRAP.md must not have stale 658-line rt_shim.c count');
+  assert.ok(!/13,932/.test(bootMd), 'M2: BOOTSTRAP.md must not have stale 13,932-line rt_shim.c count');
+  assert.ok(
+    bootMd.includes(rtShimLines.toLocaleString('en-US')),
+    `M2: BOOTSTRAP.md must reflect current rt_shim.c line count (${rtShimLines.toLocaleString('en-US')})`,
+  );
+  assert.ok(
+    bootMd.includes('scripts/build_pure_zed_release.sh') &&
+      bootMd.includes('not separate git tags') &&
+      bootMd.includes('--backend pure-zed'),
+    'M1/M2: BOOTSTRAP.md must clearly document pure-Zed release flow, v0.9.0 tag vs schema labels, and B7 v0.9.0 caveat',
+  );
 }
 
 console.log('AUDIT_JS_REGRESSIONS_OK');

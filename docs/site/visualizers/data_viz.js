@@ -289,17 +289,3 @@ export function renderUnitsSvg({ scenario = 'affine_ok' } = {}) {
     `</svg>`
   );
 }
-
-// Keep coordinates relative to the observed result range, including constant series.
-export function renderWaveHistory(history) {
-  if (!history?.length) return '';
-  const values = history.map((sample) => Number(sample)).filter((v) => Number.isFinite(v));
-  if (values.length === 0) return '';
-  const low = Math.min(...values), high = Math.max(...values);
-  const circles = values.map((value, i) => {
-    const x = 10 + 280 * i / Math.max(1, values.length - 1);
-    const y = high === low ? 24 : 40 - 32 * (value - low) / (high - low);
-    return `<circle cx="${x}" cy="${y}" r="3" fill="#7aa2f7"><title>Result ${value}</title></circle>`;
-  });
-  return `<svg viewBox="0 0 300 48" role="img" aria-label="Recent output values from ${low} to ${high}" data-viz="wave_history">${circles.join('')}</svg>`;
-}

@@ -123,6 +123,14 @@ function findBindingSpan(code, varName) {
       continue;
     }
 
+    if ((ch === '#' || ch === '@') && i + 1 < src.length && isIdentStart(src[i + 1])) {
+      i += 2;
+      while (i < src.length && isIdentCont(src[i])) i += 1;
+      prevCanDot = true;
+      prevWasDot = false;
+      continue;
+    }
+
     let identStart = -1;
     let identEnd = -1;
     let isMemberAccess = false;
@@ -130,10 +138,12 @@ function findBindingSpan(code, varName) {
       identStart = i + 1;
       identEnd = identStart + 1;
       while (identEnd < src.length && isIdentCont(src[identEnd])) identEnd += 1;
+      if (identEnd < src.length && src[identEnd] === "'") identEnd += 1;
     } else if (isIdentStart(ch)) {
       identStart = i;
       identEnd = i + 1;
       while (identEnd < src.length && isIdentCont(src[identEnd])) identEnd += 1;
+      if (identEnd < src.length && src[identEnd] === "'") identEnd += 1;
       isMemberAccess = prevWasDot;
     }
 
@@ -142,15 +152,18 @@ function findBindingSpan(code, varName) {
       if (!isMemberAccess && ident === varName) {
         const eqPos = skipTrivia(src, identEnd);
         if (src[eqPos] === '=' && src[eqPos + 1] !== '=' && src[eqPos + 1] !== '>') {
-          let valStart = eqPos + 1;
-          while (valStart < src.length && /\s/.test(src[valStart])) valStart += 1;
+          const valStart = skipTrivia(src, eqPos + 1);
           let j = valStart;
           let depth = 0;
           let semiIdx = -1;
+          let lastNonTriviaEnd = valStart;
           while (j < src.length) {
             const c = src[j];
-            if (c === '"') {
+            if (c === ' ' || c === '\t' || c === '\n' || c === '\r') {
+              j += 1;
+            } else if (c === '"') {
               j = skipStringLiteral(src, j);
+              lastNonTriviaEnd = j;
             } else if (c === '/' && src[j + 1] === '/') {
               j = skipLineComment(src, j + 2);
             } else if (c === '/' && src[j + 1] === '*') {
@@ -158,19 +171,21 @@ function findBindingSpan(code, varName) {
             } else if (c === '(' || c === '[' || c === '{') {
               depth += 1;
               j += 1;
+              lastNonTriviaEnd = j;
             } else if (c === ')' || c === ']' || c === '}') {
               if (depth > 0) depth -= 1;
               j += 1;
+              lastNonTriviaEnd = j;
             } else if (c === ';' && depth === 0) {
               semiIdx = j;
               break;
             } else {
               j += 1;
+              lastNonTriviaEnd = j;
             }
           }
           if (semiIdx !== -1) {
-            let valEnd = semiIdx;
-            while (valEnd > valStart && /\s/.test(src[valEnd - 1])) valEnd -= 1;
+            const valEnd = lastNonTriviaEnd;
             return { valStart, valEnd, semiIdx, value: src.slice(valStart, valEnd) };
           }
         }
@@ -344,9 +359,10 @@ function decimalPlaces(value) {
 export function snapNumericLiteral(rawVal, ctrl) {
   const num = Number(rawVal);
   const min = Number.isFinite(ctrl.min) ? ctrl.min : 0;
-  const max = Number.isFinite(ctrl.max) ? ctrl.max : min;
+  const rawMax = Number.isFinite(ctrl.max) ? ctrl.max : min;
+  const max = Math.max(min, rawMax);
   const step = ctrl.step > 0 && Number.isFinite(ctrl.step) ? ctrl.step : 1;
-  const decimals = Math.min(20, Math.max(decimalPlaces(step), decimalPlaces(min)));
+  const decimals = Math.min(100, Math.max(decimalPlaces(step), decimalPlaces(min)));
 
   const formatValue = (val) => {
     if (decimals === 0) {
@@ -362,7 +378,7 @@ export function snapNumericLiteral(rawVal, ctrl) {
   const clamped = Math.min(max, Math.max(min, num));
   const span = max - min;
   let maxStepIndex = span <= 0 ? 0 : Math.floor(span / step + 1e-12);
-  const tol = 1e-12 * Math.max(1, Math.abs(max), Math.abs(min));
+  const tol = 1e-12 * Math.max(Math.abs(max), Math.abs(min), step);
   while (maxStepIndex > 0 && min + maxStepIndex * step > max + tol) {
     maxStepIndex -= 1;
   }
