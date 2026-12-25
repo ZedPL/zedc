@@ -1,0 +1,461 @@
+//! Positive and negative control tests for Round-3 `x64_full` optimizations (`PortCaps = []`):
+//! 1) Constant div/rem Lemire magic-multiplier folding & extended 2-pass `u31`/`nonneg` propagation,
+//! 2) Single-compare unsigned range-check merges & `x64_emit_unsigned_range_guard`,
+//! 3) Whole-function `g_s1_bigint_active == 0` fast/slow cloning & post-call guards, and
+//! 4) Static hot-loop / cold-stub layout (`pgo_drive_static_hot_cold`, `x64_v3_plan_emit_order`,
+//!    `loop_align` + NOP compaction), with strict `@cryptosafe` fail-closed controls.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi};
+import decode.{decode_stream};
+import fast_rem_bounds.{
+    x64_emit_unsigned_range_guard,
+    x64_eval_lemire_div,
+    x64_eval_lemire_mod,
+    x64_frb_match_bounds,
+    x64_frb_value_props,
+    x64_lemire_div_plan,
+};
+import if_convert.{x64_count_val_uses};
+import inst.{CC, OP, REG, X64Inst};
+import ir.{IR, IrFunc, RegAllocPlan, TY};
+import ir_validate.{ir_build_block_map, ir_validate};
+import isa_tiers.{TIER_BASELINE_MASK, TIER_V3_PLUS_MASK};
+import loop_align.{align_unit_loop_headers, compact_unit_nop_sleds};
+import lower.{UnitImage, lower_plan, lower_plan_unopt};
+import lower_bigint.{BI_RELOC};
+import mop_verify.{VerifyReport, verify_machine_code};
+import opt_shrinkwrap_cmov.{x64_sw_cmov_analyze_ra};
+import pgo_hot_cold_driver.{PgoFuncDriverPlan, pgo_apply_hot_cold_layout, pgo_drive_static_hot_cold};
+import pgo_layout.{pgo_synth_static_profile, pgo_verify_layout_perm};
+import pipeline.{CertifiedUnit, compile_and_verify_fn};
+import pipeline_opt_stages.{x64_fast_rem_bounds_opt_ir};
+import regalloc.{regalloc_fn};
+import x64_abi_consts.{ABI};
+import x64_fast_lower.{is_frameless_leaf};
+import x64_v3_fastrem_clever_ext.{
+    x64_v3_bi_clone_eligible,
+    x64_v3_classify_cold_blocks,
+    x64_v3_is_bi_clobber_call,
+    x64_v3_need_post_call_bi_check,
+    x64_v3_plan_emit_order,
+};
+import x64_v3_fastrem_clever_ext2.{x64_v3_checked_div_mod_fast};
+
+local mk_ir(
+    cs: bool,
+    hf: int,
+    bs: [int],
+    bl: [int],
+    ops: [int],
+    a0: [int],
+    a1: [int],
+    a2: [int],
+    imm: [int],
+    ca: [int],
+    pd: [int],
+    ps: [int],
+) -> IrFunc = IrFunc(
+    cryptosafe: cs,
+    host_features: hf,
+    num_blocks: bl.len,
+    block_start: bs,
+    block_len: bl,
+    ops:,
+    types: fill_ints(ops.len, TY[#i64]),
+    a0:,
+    a1:,
+    a2:,
+    imm:,
+    secret: fill_ints(ops.len, 0),
+    call_args: ca,
+    phi_dsts: pd,
+    phi_srcs: ps,
+);
+
+local mk_b1(cs: bool, ops: [int], a0: [int], a1: [int], a2: [int], imm: [int]) -> IrFunc = mk_ir(
+    cs,
+    TIER_V3_PLUS_MASK,
+    [0],
+    [ops.len],
+    ops,
+    a0,
+    a1,
+    a2,
+    imm,
+    [],
+    [],
+    [],
+);
+
+local cnt_ir(fn: IrFunc, op: int) -> int = loop i {
+    initial .c = 0;
+    while i < fn.ops.len;
+    if gi(fn.ops, i, -1) == op {
+        c' = c + 1;
+    };
+}.c;
+
+local cnt_sym(u: UnitImage, sym: int) -> int = loop i {
+    initial .c = 0;
+    while i < u.reloc_syms.len;
+    if gi(u.reloc_syms, i, 0) == sym {
+        c' = c + 1;
+    };
+}.c;
+
+local cnt_x64(code: [int], op: int) -> int = match decode_stream(code) {
+    #decodeError -> -1,
+    xs -> loop i {
+        initial .c = 0;
+        while i < xs.len;
+        if xs[i].op == op {
+            c' = c + 1;
+        };
+    }.c,
+};
+
+local verify_u(u: UnitImage) -> bool = verify_machine_code(
+    u.code,
+    u.reloc_offs,
+    u.host_features,
+    u.cryptosafe,
+    0,
+    0,
+) is VerifyReport;
+
+local do_ra(fn: IrFunc) -> ([int], RegAllocPlan) {
+    vblk = match ir_build_block_map(fn) { #invalidIr -> @sentinel [], vb -> vb };
+    (vblk, regalloc_fn(fn, vblk, ABI[#ra_max_callee_gprs], ABI[#ra_max_caller_gprs], ABI[#ra_max_xmms]))
+}
+
+// --- 1. Constant Div/Rem Magic-Multiplier Folding & Extended Value Properties ---
+
+local check_lemire_math() -> bool {
+    ds = [1, 2, 3, 5, 7, 10, 16, 17, 100, 65537, 2147483647];
+    xs = [0, 1, 7, 100, 65536, 2147483647, -1, -17, -2147483647];
+    loop i {
+        initial .ok = !x64_lemire_div_plan(0).valid
+            && !x64_lemire_div_plan(-1).valid
+            && !x64_lemire_div_plan(4611686018427387905).valid;
+        while i < ds.len && ok;
+        d = gi(ds, i, 1);
+        p = x64_lemire_div_plan(d);
+        ok' = p.valid
+            && loop j {
+                initial .g = true;
+                while j < xs.len && g;
+                x = gi(xs, j, 0);
+                (ax, q0) = (if x < 0 then 0 - x else x, if x < 0 then 0 - (0 - x) div d else x div d);
+                g' = ax >= 0 && x64_eval_lemire_div(x, p) == q0 && x64_eval_lemire_mod(x, p) == x - q0 * d;
+            }.g;
+    }.ok
+}
+
+local test_lemire_and_value_props() -> bool {
+    math_ok = check_lemire_math();
+    // 2-pass phi propagation + select/or/sar/mod/add(u31,u31) -> Lemire fold with zero idiv.
+    (pm, bp, k, an, md, ad, jm, rt) = (
+        IR[#param],
+        IR[#block_param],
+        IR[#const_i64],
+        IR[#and],
+        IR[#mod],
+        IR[#add],
+        IR[#jmp],
+        IR[#ret],
+    );
+    phi_fn = mk_ir(
+        false,
+        TIER_V3_PLUS_MASK,
+        [0, 5],
+        [5, 5],
+        [pm, k, an, k, jm, bp, md, ad, k, rt],
+        [0, 0, 0, 0, 1, 0, 5, 6, 0, 7],
+        [0, 0, 1, 0, 0, 0, 3, 5, 0, 0],
+        [0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
+        [0, 1023, 0, 10, 0, 0, 0, 0, 7, 0],
+        [],
+        [5],
+        [2],
+    );
+    (_, nn, u31) = x64_frb_value_props(phi_fn);
+    prop_ok = gi(nn, 5, 0) == 1 && gi(u31, 5, 0) == 1 && gi(u31, 6, 0) == 1 && gi(nn, 7, 0) == 1;
+    opt_p = x64_fast_rem_bounds_opt_ir(phi_fn);
+    fold_ok = cnt_ir(opt_p, md) == 0
+        && match compile_and_verify_fn(
+            phi_fn,
+            ABI[#ra_max_callee_gprs],
+            ABI[#ra_max_caller_gprs],
+            ABI[#ra_max_xmms],
+            0,
+            0,
+        ) {
+            (c is CertifiedUnit) -> c.report.idiv_count == 0,
+            _ -> false,
+        };
+    // Negative controls: unchecked param without u31 bound gets guarded diamond; @cryptosafe untouched.
+    cs_fn = mk_b1(
+        true,
+        [pm, k, an, k, md, rt],
+        [0, 0, 0, 0, 2, 4],
+        [0, 0, 1, 0, 3, 0],
+        fill_ints(6, 0),
+        [0, 255, 0, 10, 0, 0],
+    );
+    cs_opt = x64_fast_rem_bounds_opt_ir(cs_fn);
+    // Checked pow2 div/mod strength-reduction avoids idiv; non-pow2 emits idiv.
+    (_, ra_c) = do_ra(phi_fn);
+    cok = [0, 1, 0, 1, 0, 0, 0, 0, 1, 0];
+    cv = [0, 8, 0, 1, 0, 0, 0, 0, 7, 0];
+    (b_p2, j_p2) = x64_v3_checked_div_mod_fast([], ra_c, cok, cv, 6, IR[#mod], 5, 1);
+    (b_d1, j_d1) = x64_v3_checked_div_mod_fast([], ra_c, cok, cv, 6, IR[#div], 5, 3);
+    (b_np, j_np) = x64_v3_checked_div_mod_fast([], ra_c, cok, cv, 6, IR[#div], 5, 8);
+    chk_ok = j_p2 == -1
+        && cnt_x64(b_p2, OP[#idiv_r]) == 0
+        && j_d1 == -1
+        && cnt_x64(b_d1, OP[#idiv_r]) == 0
+        && j_np >= 0
+        && cnt_x64(b_np, OP[#idiv_r]) == 1;
+    math_ok && prop_ok && fold_ok && cnt_ir(cs_opt, md) == 1 && chk_ok
+}
+
+// --- 2. Unsigned Range-Check Merges & Range Guard ---
+
+local test_unsigned_range_merges() -> bool {
+    (pm, k, cm, an, rt) = (IR[#param], IR[#const_i64], IR[#cmp], IR[#and], IR[#ret]);
+    // Positive: x > 9 && x <= 50 folds to (x - 10) <=u 40; x >= 0 && x < (y & 63) folds to x <u hi.
+    f_rng = mk_b1(
+        false,
+        [pm, k, k, cm, cm, an, rt],
+        [0, 0, 0, 0, 0, 3, 5],
+        [0, 0, 0, 1, 2, 4, 0],
+        [0, 0, 0, CC[#g], CC[#le], 0, 0],
+        [0, 9, 50, 0, 0, 0, 0],
+    );
+    (_, nn0, _) = x64_frb_value_props(f_rng);
+    (m_ok, xv, lo, hv, cc) = x64_frb_match_bounds(f_rng, nn0, 3, 4);
+    f_dyn = mk_b1(
+        false,
+        [pm, pm, k, an, k, cm, cm, an, rt],
+        [0, 0, 0, 1, 0, 0, 0, 5, 7],
+        [0, 0, 0, 2, 0, 4, 3, 6, 0],
+        [0, 0, 0, 0, 0, CC[#ge], CC[#l], 0, 0],
+        [0, 1, 63, 0, 0, 0, 0, 0, 0],
+    );
+    (_, nn1, _) = x64_frb_value_props(f_dyn);
+    (d_ok, dx, dlo, dhv, dcc) = x64_frb_match_bounds(f_dyn, nn1, 5, 6);
+    // Negative: checked cmp rejected; mismatched variables rejected; reversed bounds lo > hi rejected.
+    f_chk = f_rng with { imm = [0, 9, 50, BI_RELOC[#ir_int_checked], 0, 0, 0] };
+    f_mis = f_dyn with { a0 = [0, 0, 0, 1, 0, 0, 1, 5, 7] };
+    f_bad = f_rng with { imm = [0, 50, 9, 0, 0, 0, 0] };
+    (n1, _, _, _, _) = x64_frb_match_bounds(f_chk, nn0, 3, 4);
+    (n2, _, _, _, _) = x64_frb_match_bounds(f_mis, nn1, 5, 6);
+    (n3, _, _, _, _) = x64_frb_match_bounds(f_bad, nn0, 3, 4);
+    // Emitter positive & negative controls.
+    g0 = match x64_emit_unsigned_range_guard([], REG[#rdi], 0, 64, false, false) {
+        (b is [int]) -> cnt_x64(b, OP[#cmp_ri]) == 1
+            && cnt_x64(b, OP[#lea_mem]) == 0
+            && cnt_x64(b, OP[#ud2]) == 1,
+        _ -> false,
+    };
+    g1 = match x64_emit_unsigned_range_guard([], REG[#rsi], 10, 50, true, false) {
+        (b is [int]) -> cnt_x64(b, OP[#lea_mem]) == 1
+            && cnt_x64(b, OP[#cmp_ri]) == 1
+            && cnt_x64(b, OP[#ud2]) == 1,
+        _ -> false,
+    };
+    g_neg = x64_emit_unsigned_range_guard([], REG[#rdi], 0, 64, false, true) is #cryptosafeForbidden
+        && x64_emit_unsigned_range_guard([], REG[#rsp], 0, 64, false, false) is #invalidReg
+        && x64_emit_unsigned_range_guard([], REG[#r10], 0, 64, false, false) is #invalidReg
+        && x64_emit_unsigned_range_guard([], REG[#rdi], 10, 10, false, false) is #invalidRange
+        && x64_emit_unsigned_range_guard([], REG[#rdi], 20, 10, true, false) is #invalidRange;
+    m_ok
+        && xv == 0
+        && lo == 10
+        && hv == 2
+        && cc == CC[#be]
+        && d_ok
+        && dx == 0
+        && dlo == 0
+        && dhv == 3
+        && dcc == CC[#b]
+        && !n1
+        && !n2
+        && !n3
+        && cnt_ir(x64_fast_rem_bounds_opt_ir(f_rng), an) == 0
+        && cnt_ir(x64_fast_rem_bounds_opt_ir(f_dyn), an) == 1
+        && g0
+        && g1
+        && g_neg
+}
+
+// --- 3. BigInt Fast-Path Hoisting (Whole-Function Clone Mode & Post-Call Guards) ---
+
+local mk_bi_loop_clean(is_cs: bool) -> IrFunc {
+    (pm, bp, k, ad, cl, cm, br, jm, rt) = (
+        IR[#param],
+        IR[#block_param],
+        IR[#const_i64],
+        IR[#add],
+        IR[#call],
+        IR[#cmp],
+        IR[#br_if],
+        IR[#jmp],
+        IR[#ret],
+    );
+    chk = BI_RELOC[#ir_int_checked];
+    rcg = BI_RELOC[#ir_int_rc_guard];
+    // b0: param n (0), k=1 (1), jmp b1(acc=1); b1: bp acc (3), add chk (4), rc_guard(4) (5), cmp chk(4 < 0)
+    // (6), br_if 6 -> b2 else b3; b2: jmp b1(4); b3: ret 4.
+    mk_ir(
+        is_cs,
+        TIER_BASELINE_MASK,
+        [0, 3, 8, 9],
+        [3, 5, 1, 1],
+        [pm, k, jm, bp, ad, cl, cm, br, jm, rt],
+        [0, 0, 1, 0, 3, 1, 4, 6, 1, 4],
+        [0, 0, 0, 0, 1, 0, 0, 2, 1, 0],
+        [0, 0, 1, 0, 0, 1, CC[#l], 3, 1, 0],
+        [0, 1, 0, 0, chk, rcg, chk, 0, 0, 0],
+        [4],
+        [3, 3],
+        [1, 4],
+    )
+}
+
+local test_bigint_clone_hoisting() -> bool {
+    fn = mk_bi_loop_clean(false);
+    cs_fn = mk_bi_loop_clean(true);
+    (vblk, ra) = do_ra(fn);
+    (vblk_cs, ra_cs) = do_ra(cs_fn);
+    cp = x64_sw_cmov_analyze_ra(fn, vblk, ra, true);
+    cp_cs = x64_sw_cmov_analyze_ra(cs_fn, vblk_cs, ra_cs, true);
+    fl = !cp.early_has && is_frameless_leaf(fn, ra, true);
+    elig_pos = ir_validate(fn) is [int] && x64_v3_bi_clone_eligible(fn, ra, cp, fl, true);
+    elig_neg = !x64_v3_bi_clone_eligible(cs_fn, ra_cs, cp_cs, false, true)
+        && !x64_v3_bi_clone_eligible(fn, ra, cp, true, true)
+        && !x64_v3_bi_clone_eligible(fn, ra, cp, fl, false);
+    // Compare opt (clone: 1 hoisted entry guard) vs unopt (per-op guards >= 2).
+    hoist_ok = match lower_plan(fn, vblk, ra) {
+        #invalidIr -> false,
+        u_opt -> match lower_plan_unopt(fn, vblk, ra) {
+            #invalidIr -> false,
+            u_raw -> verify_u(u_opt)
+                && verify_u(u_raw)
+                && cnt_sym(u_opt, BI_RELOC[#sym_active]) == 1
+                && cnt_sym(u_raw, BI_RELOC[#sym_active]) >= 2,
+        },
+    };
+    // Post-call guard classifier: normal call mid-block needs check; rc_dup_inline & call-before-ret do not.
+    (pm, cl, ad, rt) = (IR[#param], IR[#call], IR[#add], IR[#ret]);
+    c_fn = mk_b1(
+        false,
+        [pm, cl, cl, ad, cl, rt],
+        [0, 7, 8, 0, 9, 3],
+        [0, 0, 0, 1, 0, 0],
+        [0, 1, 1, 0, 1, 0],
+        [0, 0, BI_RELOC[#ir_rc_dup_inline], 0, 0, 0],
+    ) with {
+        call_args = [0],
+    };
+    cu = x64_count_val_uses(c_fn);
+    call_ok = x64_v3_is_bi_clobber_call(c_fn, cu, 1)
+        && !x64_v3_is_bi_clobber_call(c_fn, cu, 2)
+        && x64_v3_need_post_call_bi_check(c_fn, cu, 1, 6)
+        && !x64_v3_need_post_call_bi_check(c_fn, cu, 2, 6)
+        && !x64_v3_need_post_call_bi_check(c_fn, cu, 4, 6);
+    elig_pos && elig_neg && hoist_ok && call_ok
+}
+
+// --- 4. Hot/Cold Layout, Static Profile Synthesis & Loop Alignment ---
+
+local mk_hot_cold_cfg(is_cs: bool) -> IrFunc {
+    (pm, k, cm, br, cl, ad, jm, rt) = (
+        IR[#param],
+        IR[#const_i64],
+        IR[#cmp],
+        IR[#br_if],
+        IR[#call],
+        IR[#add],
+        IR[#jmp],
+        IR[#ret],
+    );
+    // b0: cmp -> b1 (cold call + ret) or b2 (hot); b2: add -> jmp b3; b3: ret.
+    mk_ir(
+        is_cs,
+        TIER_BASELINE_MASK,
+        [0, 4, 6, 8],
+        [4, 2, 2, 2],
+        [pm, k, cm, br, cl, rt, ad, jm, IR[#block_param], rt],
+        [0, 0, 0, 2, 5, 4, 0, 3, 0, 8],
+        [0, 0, 1, 1, 0, 0, 1, 0, 0, 0],
+        [0, 0, CC[#e], 2, 1, 0, 0, 1, 0, 0],
+        [0, 0, 0, 0, BI_RELOC[#ir_cold_call], 0, 0, 0, 0, 0],
+        [0],
+        [8],
+        [6],
+    )
+}
+
+local test_hot_cold_layout_and_align() -> bool {
+    fn = mk_hot_cold_cfg(false);
+    cs_fn = mk_hot_cold_cfg(true);
+    u0 = x64_count_val_uses(fn);
+    cm = x64_v3_classify_cold_blocks(fn, fill_ints(4, 0), u0);
+    cm_cs = x64_v3_classify_cold_blocks(cs_fn, fill_ints(4, 0), u0);
+    (vblk, ra) = do_ra(fn);
+    cp = x64_sw_cmov_analyze_ra(fn, vblk, ra, true);
+    (ord, _) = x64_v3_plan_emit_order(fn, cp);
+    prof = pgo_synth_static_profile(fn, cm);
+    drv_ok = match pgo_drive_static_hot_cold(fn) {
+        (pl is PgoFuncDriverPlan) -> pl.applied
+            && !pl.cryptosafe_excluded
+            && pgo_verify_layout_perm(pl.block_order, 4, true)
+            && gi(pl.block_order, 3, -1) == 1
+            && pl.cold_stub_count >= 1
+            && pgo_apply_hot_cold_layout(fn, pl) is IrFunc,
+        _ -> false,
+    };
+    cs_ok = match pgo_drive_static_hot_cold(cs_fn) {
+        (pl is PgoFuncDriverPlan) -> !pl.applied
+            && pl.cryptosafe_excluded
+            && gi(pl.block_order, 1, -1) == 1
+            && pl.cold_stub_count == 0,
+        _ -> false,
+    };
+    // Loop alignment + NOP sled compaction preserve mop_verify on a real lowered loop unit.
+    lfn = mk_bi_loop_clean(false);
+    (lv, lra) = do_ra(lfn);
+    al_ok = match lower_plan(lfn, lv, lra) {
+        #invalidIr -> false,
+        u -> {
+            ua = align_unit_loop_headers(u, 32, 0);
+            uc = compact_unit_nop_sleds(ua);
+            verify_u(ua)
+                && align_unit_loop_headers(ua, 32, 0).code.len == ua.code.len
+                && uc.code.len == ua.code.len
+                && uc.reloc_offs.len == ua.reloc_offs.len
+        },
+    };
+    gi(cm, 0, -1) == 0
+        && gi(cm, 1, -1) == 1
+        && gi(cm, 2, -1) == 0
+        && gi(cm_cs, 1, -1) == 0
+        && gi(ord, 0, -1) == 0
+        && gi(ord, ord.len - 1, -1) == 1
+        && gi(prof.block_counts, 1, 0) == 1
+        && gi(prof.block_counts, 2, 0) == 100
+        && drv_ok
+        && cs_ok
+        && al_ok
+}
+
+main() -> int {
+    r1 = if test_lemire_and_value_props() then 0 else 1;
+    r2 = if test_unsigned_range_merges() then 0 else 2;
+    r3 = if test_bigint_clone_hoisting() then 0 else 4;
+    r4 = if test_hot_cold_layout_and_align() then 0 else 8;
+    r1 + r2 + r3 + r4
+}

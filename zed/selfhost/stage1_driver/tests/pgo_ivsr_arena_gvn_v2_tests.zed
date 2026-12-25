@@ -1,0 +1,436 @@
+//! Round-2 PGO-inline, `call_word`/`ret_word` inlining, hot-loop COW guard, cross-block SESE RC cancellation,
+//! and loop const-cache getter hoisting verification suite (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi};
+import inst.{CC};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import lower_bigint.{IR_RC_DROP_INLINE, IR_RC_DUP_INLINE};
+import pipeline.{compile_and_verify_fn};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_block_param,
+    irb_close_block,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_call_word,
+    irb_emit_jmp_placeholder,
+    irb_finish,
+    irb_new,
+    irb_open_block,
+    irb_param,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+    irb_push_call_args,
+};
+import stage1_driver.ir_opt_pgo_inline.{
+    InlineBudgetConfig,
+    plan_workspace_inlines_with_exts,
+    score_callsite_pgo,
+};
+import stage1_driver.ir_opt_pgo_v2_helpers.{
+    optimize_loop_const_cache_hoist_workspace,
+    optimize_sese_rc_cancel_fn,
+};
+import stage1_driver.ir_opt_pipeline.{optimize_pgo_inline_workspace, optimize_workspace_full};
+import stage1_driver.lower_frames.{ExtPool, ext_pool_intern, ext_pool_new};
+import stage1_driver.pgo_driver.{WorkspacePgoProfile};
+import stage1_driver.types.{FnSig, empty_fn_sig};
+import x64_abi_consts.{ABI};
+
+local CONST_TABLE: [int] = [3, 5, 7, 11, 13, 17, 19, 23];
+
+local is_valid(f: IrFunc) -> bool = ir_validate(f) is [int];
+
+local mop_ok(f: IrFunc) -> bool {
+    (g1, g2, xm) = (ABI[#ra_max_callee_gprs], ABI[#ra_max_caller_gprs], ABI[#ra_max_xmms]);
+    match compile_and_verify_fn(f, g1, g2, xm, 0, 0) {
+        (#invalidIr
+        | #cryptoViolation
+        | #decodeError
+        | #isaViolation
+        | #meetsViolation
+        | #ctViolation) -> false,
+        cu -> cu.report.inst_count > 0,
+    }
+}
+
+local mk_sig(idx: int, nm: Utf8String, cs: bool) -> FnSig = empty_fn_sig() with {
+    name = nm,
+    export_name = nm,
+    sym_idx = idx,
+    is_cryptosafe = cs,
+};
+
+local ints_eq(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .eq = true;
+        while i < a.len && eq;
+        eq' = gi(a, i, -1) == gi(b, i, -2);
+    }.eq;
+
+local ir_exact_eq(a: IrFunc, b: IrFunc) -> bool = a.cryptosafe == b.cryptosafe
+    && a.num_blocks == b.num_blocks
+    && ints_eq(a.block_start, b.block_start)
+    && ints_eq(a.block_len, b.block_len)
+    && ints_eq(a.ops, b.ops)
+    && ints_eq(a.types, b.types)
+    && ints_eq(a.a0, b.a0)
+    && ints_eq(a.a1, b.a1)
+    && ints_eq(a.a2, b.a2)
+    && ints_eq(a.imm, b.imm)
+    && ints_eq(a.secret, b.secret)
+    && ints_eq(a.call_args, b.call_args)
+    && ints_eq(a.phi_dsts, b.phi_dsts)
+    && ints_eq(a.phi_srcs, b.phi_srcs);
+
+local count_op(f: IrFunc, op: int) -> int = loop i {
+    initial .c = 0;
+    while i < f.ops.len;
+    c' = c + (if gi(f.ops, i, -1) == op then 1 else 0);
+}.c;
+
+local mk_exts(names: [Utf8String]) -> ExtPool = loop i {
+    initial .ex = ext_pool_new();
+    while i < names.len;
+    (ex', _) = ext_pool_intern(ex, 0, names[i]);
+}.ex;
+
+local emc(b: IrBuilder, sym: int, args: [int], fl: int) -> (IrBuilder, int) {
+    (b1, cs, ca) = irb_push_call_args(b, args);
+    irb_emit(b1, IR[#call], TY[#i64], sym, cs, ca, fl, 0)
+}
+
+local base_cfg() -> InlineBudgetConfig = InlineBudgetConfig(
+    hot_max_ops: 240,
+    warm_max_ops: 140,
+    cold_max_ops: 0,
+    max_caller_growth_ops: 1200,
+    rc_elision_bonus: 18,
+    const_arg_bonus: 28,
+    loop_depth_multiplier: 2,
+);
+
+local empty_prof() -> WorkspacePgoProfile = WorkspacePgoProfile(
+    funcs: Map(),
+    callgraph: #none,
+    valid_funcs: 0,
+);
+
+/// Builds a 1-block `call_word` caller invoking [sym] on `(param0, param1)` and summing `lo + hi`.
+local mk_cw_caller(sym: int) -> IrFunc {
+    (b0, x) = irb_param(irb_new(false), 0, 0);
+    (b1, y) = irb_param(b0, 1, 0);
+    (b2, lo, hi) = irb_emit_call_word(b1, sym, [x, y]);
+    (b3, sm) = irb_emit(b2, IR[#add], TY[#i64], lo, hi, 0, 0, 0);
+    (b4, _) = irb_emit(b3, IR[#ret], TY[#i64], sm, 0, 0, 0, 0);
+    irb_finish(irb_close_block(b4))
+}
+
+/// Test 1: 1-block and multi-block `call_word`/`ret_word` PGO inlining + mismatch negative controls.
+local test_call_word_pgo_inline() -> bool {
+    (g0, ga) = irb_param(irb_new(false), 0, 0);
+    (g1, gb) = irb_param(g0, 1, 0);
+    (g2, gs) = irb_emit(g1, IR[#add], TY[#i64], ga, gb, 0, 0, 0);
+    (g3, gd) = irb_emit(g2, IR[#sub], TY[#i64], ga, gb, 0, 0, 0);
+    (g4, _) = irb_emit(g3, IR[#ret_word], TY[#i64], gs, gd, 0, 0, 0);
+    fn_1b = irb_finish(irb_close_block(g4));
+    (m0, ma) = irb_param(irb_new(false), 0, 0);
+    (m1, mb) = irb_param(m0, 1, 0);
+    (m2, c0) = irb_const_i64(m1, 0);
+    (m3, cond) = irb_emit(m2, IR[#cmp], TY[#i64], ma, c0, CC[#g], 0, 0);
+    (m4, br) = irb_emit_br_placeholder(m3, cond, 1);
+    (m5, _bt) = irb_open_block(irb_close_block(m4));
+    (m6, ms) = irb_emit(m5, IR[#add], TY[#i64], ma, mb, 0, 0, 0);
+    (m7, _) = irb_emit(m6, IR[#ret_word], TY[#i64], ms, ma, 0, 0, 0);
+    (m8, be) = irb_open_block(irb_close_block(m7));
+    (m9, md) = irb_emit(m8, IR[#sub], TY[#i64], mb, ma, 0, 0, 0);
+    (m10, _) = irb_emit(m9, IR[#ret_word], TY[#i64], md, mb, 0, 0, 0);
+    fn_mb = irb_finish(irb_patch_br_else(irb_close_block(m10), br, be));
+    (s0, sa) = irb_param(irb_new(false), 0, 0);
+    (s1, sb) = irb_param(s0, 1, 0);
+    (s2, ss) = irb_emit(s1, IR[#add], TY[#i64], sa, sb, 0, 0, 0);
+    (s3, _) = irb_emit(s2, IR[#ret], TY[#i64], ss, 0, 0, 0, 0);
+    fn_ret = irb_finish(irb_close_block(s3));
+    (c0b, cx) = irb_param(irb_new(false), 0, 0);
+    (c1b, cy) = irb_param(c0b, 1, 0);
+    (c2b, cr) = emc(c1b, 0, [cx, cy], 0);
+    (c3b, _) = irb_emit(c2b, IR[#ret], TY[#i64], cr, 0, 0, 0, 0);
+    call_norm = irb_finish(irb_close_block(c3b));
+    c_1b = mk_cw_caller(0);
+    c_mb = mk_cw_caller(1);
+    sigs = [mk_sig(0, "w1", false), mk_sig(1, "wm", false), mk_sig(2, "c1", false), mk_sig(3, "cm", false)];
+    outs = optimize_pgo_inline_workspace(sigs, [fn_1b, fn_mb, c_1b, c_mb], ext_pool_new());
+    d_bad1 = score_callsite_pgo(call_norm, fn_1b, 2, empty_prof(), "cn", "w1", base_cfg());
+    d_bad2 = score_callsite_pgo(c_1b, fn_ret, 2, empty_prof(), "c1", "ret", base_cfg());
+    is_valid(outs[2])
+        && mop_ok(outs[2])
+        && count_op(outs[2], IR[#call_word]) == 0
+        && count_op(outs[2], IR[#word_hi]) == 0
+        && is_valid(outs[3])
+        && mop_ok(outs[3])
+        && count_op(outs[3], IR[#call_word]) == 0
+        && count_op(outs[3], IR[#word_hi]) == 0
+        && count_op(outs[3], IR[#block_param]) == 2
+        && d_bad1 is #denyCalleeUnsupported
+        && d_bad2 is #denyCalleeUnsupported
+}
+
+/// Builds a 3-param callee calling `sym_a`, `sym_b`, and optionally `sym_c` (`>= 0`).
+local mk_cow3(sym_a: int, sym_b: int, sym_c: int) -> IrFunc {
+    (b0, a) = irb_param(irb_new(false), 0, 0);
+    (b1, p1) = irb_param(b0, 1, 0);
+    (b2, p2) = irb_param(b1, 2, 0);
+    (b3, r1) = emc(b2, sym_a, [a, p1, p2], 0);
+    (b4, r2) = emc(b3, sym_b, [r1, p2, p1], 0);
+    (b5, r3) = if sym_c >= 0 then emc(b4, sym_c, [r2, p1], 0) else (b4, r2);
+    (b6, _) = irb_emit(b5, IR[#ret], TY[#i64], r3, 0, 0, 0, 0);
+    irb_finish(irb_close_block(b6))
+}
+
+/// Builds a loop caller calling [sym] with `(arr, k1, k2)` where `k1`/`k2` are constants iff [use_consts].
+local mk_loop_caller3(sym: int, use_consts: bool) -> IrFunc {
+    (b0, arr) = irb_param(irb_new(false), 0, 0);
+    (b1, n_p) = irb_param(b0, 1, 0);
+    (b2, d1) = irb_param(b1, 2, 0);
+    (b3, d2) = irb_param(b2, 3, 0);
+    (b4, c0) = irb_const_i64(b3, 0);
+    (b5, c1) = irb_const_i64(b4, 1);
+    (b6, c2) = irb_const_i64(b5, 2);
+    (b7, j0) = irb_emit_jmp_placeholder(b6);
+    (b8, bh) = irb_open_block(irb_close_block(b7));
+    (b9, iv) = irb_block_param(b8);
+    (b10, ac) = irb_block_param(b9);
+    (b11, cd) = irb_emit(b10, IR[#cmp], TY[#i64], iv, n_p, CC[#l], 0, 0);
+    (b12, br) = irb_emit_br_placeholder(b11, cd, bh + 1);
+    (b13, _bb) = irb_open_block(irb_close_block(b12));
+    (a1, a2) = if use_consts then (c1, c2) else (d1, d2);
+    (b14, nxt) = emc(b13, sym, [ac, a1, a2], 0);
+    (b15, ivn) = irb_emit(b14, IR[#add], TY[#i64], iv, c1, 0, 0, 0);
+    (b16, j1) = irb_emit_jmp_placeholder(b15);
+    (b17, bx) = irb_open_block(irb_close_block(b16));
+    (b18, _) = irb_emit(b17, IR[#ret], TY[#i64], ac, 0, 0, 0, 0);
+    b19 = irb_patch_jmp_phi(irb_close_block(b18), j0, bh, [iv, ac], [c0, arr]);
+    irb_finish(irb_patch_br_else(irb_patch_jmp_phi(b19, j1, bh, [iv, ac], [ivn, nxt]), br, bx))
+}
+
+/// Test 2: Hot-loop const-arg `s1_arr_set` COW inline allowance vs `s1_arr_push` / `s1_box_alloc` / non-const
+/// denials.
+local test_pgo_cow_hot_const_guard() -> bool {
+    exts = ["s1_arr_set", "s1_arr_push_rc", "s1_box_alloc"];
+    fn_set2 = mk_cow3(5, 5, -1);
+    fn_push = mk_cow3(5, 6, -1);
+    fn_box = mk_cow3(5, 5, 7);
+    c_ok = mk_loop_caller3(2, true);
+    c_dyn = mk_loop_caller3(2, false);
+    c_push = mk_loop_caller3(3, true);
+    c_box = mk_loop_caller3(4, true);
+    p1 = plan_workspace_inlines_with_exts(
+        ["c_ok", "c_dyn", "set2", "push2", "box2"],
+        [c_ok, c_dyn, fn_set2, fn_push, fn_box],
+        exts,
+        empty_prof(),
+        base_cfg(),
+    );
+    p2 = plan_workspace_inlines_with_exts(
+        ["c_push", "c_box", "set2", "push2", "box2"],
+        [c_push, c_box, fn_set2, fn_push, fn_box],
+        exts,
+        empty_prof(),
+        base_cfg(),
+    );
+    p1.len == 1 && p1[0].caller_name == "c_ok" && p1[0].callee_name == "set2" && p2.len == 0
+}
+
+/// Builds a diamond CFG with `dup(x)` in b0, RO/side-effect in b1/b2, and `drop(x)` in b3 (`mode`: 0=ok,
+/// 1=early-ret in b2, 2=self-loop on b3, 3=rc-hdr load `-16` in b1, 4=cryptosafe).
+local mk_sese_diamond(mode: int, dup_sym: int, drop_sym: int, ro_sym: int) -> IrFunc {
+    cs = mode == 4;
+    (b0, x) = irb_param(irb_new(cs), 0, 0);
+    (b1, cond) = irb_param(b0, 1, 0);
+    (b2, c0) = irb_const_i64(b1, 0);
+    (b3, _) = emc(b2, dup_sym, [x], IR_RC_DUP_INLINE);
+    (b4, br) = irb_emit_br_placeholder(b3, cond, 1);
+    (b5, _bt) = irb_open_block(irb_close_block(b4));
+    (b6, v1) = if mode == 3 { irb_emit(b5, IR[#load_i64], TY[#i64], x, 0, 0, -16, 0) } else {
+        emc(b5, ro_sym, [x, c0], 0)
+    };
+    (b7, j1) = irb_emit_jmp_placeholder(b6);
+    (b8, bf) = irb_open_block(irb_close_block(b7));
+    (b9, v2) = emc(b8, ro_sym, [x, c0], 0);
+    (b10, j2) = if mode == 1 { irb_emit(b9, IR[#ret], TY[#i64], v2, 0, 0, 0, 0) } else {
+        irb_emit_jmp_placeholder(b9)
+    };
+    (b11, bj) = irb_open_block(irb_close_block(b10));
+    (b12, res) = if mode == 1 { (b11, v1) } else { irb_block_param(b11) };
+    (b13, _) = emc(b12, drop_sym, [x], IR_RC_DROP_INLINE);
+    (b14, br_l) = if mode == 2 { irb_emit_br_placeholder(b13, cond, bj) } else {
+        irb_emit(b13, IR[#ret], TY[#i64], res, 0, 0, 0, 0)
+    };
+    b15 = if mode == 2 {
+        (b14b, bx) = irb_open_block(irb_close_block(b14));
+        (b14c, _) = irb_emit(b14b, IR[#ret], TY[#i64], res, 0, 0, 0, 0);
+        irb_patch_br_else(irb_close_block(b14c), br_l, bx)
+    } else { irb_close_block(b14) };
+    b16 = irb_patch_br_else(b15, br, bf);
+    b17 = if mode == 1 { irb_patch_jmp_phi(b16, j1, bj, [], []) } else {
+        irb_patch_jmp_phi(irb_patch_jmp_phi(b16, j1, bj, [res], [v1]), j2, bj, [res], [v2])
+    };
+    irb_finish(b17)
+}
+
+/// Test 3: Cross-block acyclic SESE balanced RC dup/drop cancellation + 4 adversarial negative controls.
+local test_sese_rc_cancel_and_negatives() -> bool {
+    ex = mk_exts(["s1_rc_dup", "s1_rc_drop", "s1_arr_get", "s1_int_dup", "s1_int_drop"]);
+    f_ok = mk_sese_diamond(0, 0, 1, 2);
+    f_int = mk_sese_diamond(0, 3, 4, 2);
+    f_exit = mk_sese_diamond(1, 0, 1, 2);
+    f_loop = mk_sese_diamond(2, 0, 1, 2);
+    f_rc_ld = mk_sese_diamond(3, 0, 1, 2);
+    f_cs = mk_sese_diamond(4, 0, 1, 2);
+    (o_ok, c_ok) = optimize_sese_rc_cancel_fn(f_ok, 0, ex.names);
+    (o_int, c_int) = optimize_sese_rc_cancel_fn(f_int, 0, ex.names);
+    (o_ex, c_ex) = optimize_sese_rc_cancel_fn(f_exit, 0, ex.names);
+    (o_lp, c_lp) = optimize_sese_rc_cancel_fn(f_loop, 0, ex.names);
+    (o_ld, c_ld) = optimize_sese_rc_cancel_fn(f_rc_ld, 0, ex.names);
+    (o_cs, c_cs) = optimize_sese_rc_cancel_fn(f_cs, 0, ex.names);
+    is_valid(o_ok)
+        && mop_ok(o_ok)
+        && c_ok == 2
+        && count_op(o_ok, IR[#call]) == 2
+        && is_valid(o_int)
+        && c_int == 2
+        && c_ex == 0
+        && ir_exact_eq(f_exit, o_ex)
+        && c_lp == 0
+        && ir_exact_eq(f_loop, o_lp)
+        && c_ld == 0
+        && ir_exact_eq(f_rc_ld, o_ld)
+        && c_cs == 0
+        && ir_exact_eq(f_cs, o_cs)
+}
+
+/// Builds a 0-arg `s1_const_cache_get` getter (`good == true`) or side-effecting 0-arg fn (`good == false`).
+local mk_cc_getter(fc: int, good: bool) -> IrFunc {
+    (b0, slot) = irb_const_i64(irb_new(false), 0);
+    (b1, hv) = emc(b0, fc, [slot], 0);
+    (b2, br) = irb_emit_br_placeholder(b1, hv, 1);
+    (b3, _bh) = irb_open_block(irb_close_block(b2));
+    (b4, _) = irb_emit(b3, IR[#ret], TY[#i64], hv, 0, 0, 0, 0);
+    (b5, bm) = irb_open_block(irb_close_block(b4));
+    (b6, arr) = emc(b5, if good then fc + 2 else fc + 4, [], 0);
+    (b7, put) = emc(b6, fc + 1, [slot, arr], 0);
+    (b8, _) = irb_emit(b7, IR[#ret], TY[#i64], put, 0, 0, 0, 0);
+    irb_finish(irb_patch_br_else(irb_close_block(b8), br, bm))
+}
+
+/// Builds a natural loop calling 0-arg getter [gsym] and dropping it (`mode`: 0=ok, 1=multi-exit, 2=cs).
+local mk_cc_loop(gsym: int, drop_sym: int, ro_sym: int, mode: int) -> IrFunc {
+    (b0, n_p) = irb_param(irb_new(mode == 2), 0, 0);
+    (b1, c0) = irb_const_i64(b0, 0);
+    (b2, c1) = irb_const_i64(b1, 1);
+    (b3, j0) = irb_emit_jmp_placeholder(b2);
+    (b4, bh) = irb_open_block(irb_close_block(b3));
+    (b5, iv) = irb_block_param(b4);
+    (b6, ac) = irb_block_param(b5);
+    (b7, cd) = irb_emit(b6, IR[#cmp], TY[#i64], iv, n_p, CC[#l], 0, 0);
+    (b8, br) = irb_emit_br_placeholder(b7, cd, bh + 1);
+    (b9, _bb) = irb_open_block(irb_close_block(b8));
+    (b10, tbl) = emc(b9, gsym, [], 0);
+    (b11, el) = emc(b10, ro_sym, [tbl, c0], 0);
+    (b12, _) = emc(b11, drop_sym, [tbl], IR_RC_DROP_INLINE);
+    (b13, sm) = irb_emit(b12, IR[#add], TY[#i64], ac, el, 0, 0, 0);
+    (b14, ivn) = irb_emit(b13, IR[#add], TY[#i64], iv, c1, 0, 0, 0);
+    (b15, j1) = if mode == 1 { irb_emit_br_placeholder(b14, iv, bh) } else { irb_emit_jmp_placeholder(b14) };
+    (b16, bx) = irb_open_block(irb_close_block(b15));
+    (b17, _) = irb_emit(b16, IR[#ret], TY[#i64], ac, 0, 0, 0, 0);
+    b18 = if mode == 1 {
+        (b17b, bx2) = irb_open_block(irb_close_block(b17));
+        (b17c, _) = irb_emit(b17b, IR[#ret], TY[#i64], sm, 0, 0, 0, 0);
+        irb_patch_br_else(irb_close_block(b17c), j1, bx2)
+    } else { irb_patch_jmp_phi(irb_close_block(b17), j1, bh, [iv, ac], [ivn, sm]) };
+    b19 = irb_patch_jmp_phi(b18, j0, bh, [iv, ac], [c0, c0]);
+    irb_finish(irb_patch_br_else(b19, br, bx))
+}
+
+/// Test 4: Loop-invariant 0-arg const-cache getter hoisting + non-getter, multi-exit, and `@cryptosafe`
+/// negative controls.
+local test_const_cache_hoist_and_negatives() -> bool {
+    ex = mk_exts(
+        ["s1_const_cache_get", "s1_const_cache_put", "s1_arr_empty", "s1_rc_drop", "s1_io_bad", "s1_arr_get"],
+    );
+    fc = 5;
+    g_ok = mk_cc_getter(fc, true);
+    g_bad = mk_cc_getter(fc, false);
+    l_ok = mk_cc_loop(0, fc + 3, fc + 5, 0);
+    l_badg = mk_cc_loop(1, fc + 3, fc + 5, 0);
+    l_cs = mk_cc_loop(0, fc + 3, fc + 5, 2);
+    (outs, tot) = optimize_loop_const_cache_hoist_workspace([g_ok, g_bad, l_ok, l_badg, l_cs], fc, ex.names);
+    b0_calls = loop k {
+        initial .c = 0;
+        while k < gi(outs[2].block_len, 0, 0);
+        c' = c + (if gi(outs[2].ops, gi(outs[2].block_start, 0, 0) + k, -1) == IR[#call] then 1 else 0);
+    }.c;
+    b3_calls = loop k {
+        initial .c = 0;
+        while k < gi(outs[2].block_len, 3, 0);
+        c' = c + (if gi(outs[2].ops, gi(outs[2].block_start, 3, 0) + k, -1) == IR[#call] then 1 else 0);
+    }.c;
+    tot == 1
+        && is_valid(outs[2])
+        && mop_ok(outs[2])
+        && b0_calls == 1
+        && b3_calls == 1
+        && ir_exact_eq(l_badg, outs[3])
+        && ir_exact_eq(l_cs, outs[4])
+}
+
+local word_helper(a: int, b: int) -> int | #neg = if a >= b then a - b else #neg;
+
+/// Test 5: Full v2 pipeline integration (`optimize_workspace_full`) + live native execution under strict RC.
+local test_full_pipeline_and_live_rt() -> bool {
+    ex = mk_exts(
+        ["s1_const_cache_get", "s1_const_cache_put", "s1_arr_empty", "s1_rc_drop", "s1_rc_dup", "s1_arr_get"],
+    );
+    fc = 3;
+    g_ok = mk_cc_getter(fc, true);
+    l_ok = mk_cc_loop(0, fc + 3, fc + 5, 0);
+    (s0, sx) = irb_param(irb_new(true), 0, 1);
+    (s1, sc0) = irb_const_i64(s0, 0);
+    (s2, sa) = irb_emit(s1, IR[#add], TY[#i64], sx, sc0, 0, 0, 1);
+    (s3, sb) = irb_emit(s2, IR[#xor], TY[#i64], sa, sx, 0, 0, 1);
+    (s4, _) = irb_emit(s3, IR[#ret], TY[#i64], sb, 0, 0, 0, 0);
+    cs_fn = irb_finish(irb_close_block(s4));
+    sigs = [mk_sig(0, "g_cc", false), mk_sig(1, "l_cc", false), mk_sig(2, "cs_d", true)];
+    outs = optimize_workspace_full(sigs, [g_ok, l_ok, cs_fn], ex);
+    live = loop i {
+        initial .acc = 0;
+        while i < 128;
+        v = gi(CONST_TABLE, i mod CONST_TABLE.len, 0);
+        d = match word_helper(v + i, 50) { #neg -> 1, n -> n };
+        box_a = [v, d];
+        t = if i mod 2 == 0 then gi(box_a, 0, 0) else gi(box_a, 1, 0);
+        acc' = acc + t;
+    }.acc;
+    exp = loop i {
+        initial .acc = 0;
+        while i < 128;
+        v = gi([3, 5, 7, 11, 13, 17, 19, 23], i mod 8, 0);
+        d = if v + i >= 50 then v + i - 50 else 1;
+        acc' = acc + (if i mod 2 == 0 then v else d);
+    }.acc;
+    is_valid(outs[1]) && mop_ok(outs[1]) && ir_exact_eq(cs_fn, outs[2]) && mop_ok(outs[2]) && live == exp
+}
+
+/// Runs all Round-2 PGO-inline, SESE RC cancel, and const-cache hoist tests (`0` on full pass).
+main() -> int {
+    r1 = if test_call_word_pgo_inline() then 0 else 1;
+    r2 = if test_pgo_cow_hot_const_guard() then 0 else 2;
+    r3 = if test_sese_rc_cancel_and_negatives() then 0 else 4;
+    r4 = if test_const_cache_hoist_and_negatives() then 0 else 8;
+    r5 = if test_full_pipeline_and_live_rt() then 0 else 16;
+    r1 + r2 + r3 + r4 + r5
+}

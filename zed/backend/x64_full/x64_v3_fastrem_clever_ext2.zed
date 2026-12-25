@@ -1,0 +1,483 @@
+//! Round-3 overflow helper split (`PortCaps = []`) for `lower.zed`, `lower_clever.zed`, `lower_bigint.zed`,
+//! `pgo_layout.zed`, `pgo_hot_cold_driver.zed`, and `x64_v3_fastrem_clever_ext.zed`.
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fits_i32, gi, patch_i32};
+import clever_opt.{BIT_IDIOM, X64BitIdiom};
+import inst.{CC, OP, REG, inst_mem, inst_ri, inst_rr, inst_zero, mk_inst};
+import ir.{IR, IrFunc, RegAllocPlan, TY};
+import isa_tiers.{FEAT, isa_has_features};
+import lower_abi.{marshal_call_args};
+import lower_bigint.{
+    BI_RELOC,
+    lower_checked_alu_no_bi,
+    lower_checked_cmp_no_bi,
+    lower_checked_div_mod_no_bi,
+    zero_checked_dst,
+};
+import lower_clever_helpers.{X64OptAuxPlan, x64_emit_rodata_op, x64_is_cold_word_hi_done};
+import lower_ops.{
+    emit_epilogue_teardown_opt,
+    emit_mem_folded_op,
+    emit_rotl32_fast,
+    emit_u32_mask_shifts,
+    lower_f64_mem_bitcast_op,
+    lower_f64_op,
+};
+import lower_ops_direct.{alloc_reg, direct_copy_vreg_gpr, gpr_or_remat, load_or_remat_gpr};
+import opt_shrinkwrap_cmov.{X64ShrinkCmovPlan, x64_sw_cmov_lower_load_i64};
+import par_copy.{
+    emit1,
+    emit_par_copy_pair,
+    load_gpr,
+    load_xmm,
+    spill_disp,
+    store_gpr,
+    store_xmm,
+    vreg_loc_id,
+};
+import superopt_peephole_core.{X64SuperoptAna};
+import x64_abi_consts.{ABI};
+import x64_cold_stubs.{LowerSt, lower_call_fast};
+import x64_enc_consts.{WIDTH};
+import x64_fast_lower.{fast_emit_store_i64, try_emit_self_tail_call};
+import x64_fp_lower.{FmaFusionPlan, fast_lower_f64_direct, fast_lower_vfmadd213sd};
+
+local EXT2_K = {
+    #none -> -1,
+    #abs64 -> 1,
+    #pc32 -> 2,
+    #plt32 -> 4,
+    #sym_rodata -> -1,
+    #sym_fma_f64 -> -2,
+    #xmm0 -> 0,
+    #xmm1 -> 1,
+    #xmm2 -> 2,
+    #trap_bounds -> 103,
+};
+
+// --- 1. Fast Checked Power-of-2 Div/Mod & Bit-Idiom Lowering ---
+
+local exact_pow2_k(d: int) -> int = if d < 2 || bitAnd(d, d - 1) != 0 { -1 } else {
+    loop k {
+        initial .v = d;
+        initial .s = 0;
+        while k < 63 && v > 1;
+        (v', s') = (v div 2, s + 1);
+    }.s
+};
+
+/// Lowers fast-path checked `IR_DIV`/`IR_MOD` assuming `g_s1_bigint_active == 0`, strength-reducing constant
+/// `1` and power-of-2 divisors before falling back to `lower_checked_div_mod_no_bi`.
+x64_v3_checked_div_mod_fast(
+    b: [int],
+    ra: RegAllocPlan,
+    cok: [int],
+    cv: [int],
+    i: int,
+    op: int,
+    u0: int,
+    u1: int,
+) -> ([int], int) {
+    (c1, dv) = (gi(cok, u1, 0) != 0, gi(cv, u1, 0));
+    pk = if c1 then exact_pow2_k(dv) else -1;
+    if c1 && dv == 1 {
+        (
+            if op == IR[#div] then direct_copy_vreg_gpr(b, ra, cok, cv, i, u0) else zero_checked_dst(
+                b,
+                ra,
+                i,
+            ),
+            -1,
+        )
+    } else if pk >= 1 && pk < 63 {
+        rd = alloc_reg(ra, i);
+        d = if rd >= 0 && rd != alloc_reg(ra, u0) then rd else REG[#rax];
+        b1 = emit1(
+            emit1(load_or_remat_gpr(b, ra, cok, cv, u0, d), inst_rr(OP[#mov_rr], REG[#r10], d)),
+            inst_ri(OP[#sar_ri], REG[#r10], 63),
+        );
+        b2 = emit1(emit1(b1, inst_ri(OP[#shr_ri], REG[#r10], 64 - pk)), inst_rr(OP[#add_rr], REG[#r10], d));
+        b2s = emit1(b2, inst_ri(OP[#sar_ri], REG[#r10], pk));
+        b3 = if op == IR[#div] { emit1(b2s, inst_rr(OP[#mov_rr], d, REG[#r10])) } else {
+            emit1(emit1(b2s, inst_ri(OP[#shl_ri], REG[#r10], pk)), inst_rr(OP[#sub_rr], d, REG[#r10]))
+        };
+        (if d == rd then b3 else store_gpr(b3, ra, i, d), -1)
+    } else { lower_checked_div_mod_no_bi(b, ra, i, op, u0, u1) }
+}
+
+/// Emits `test sx, sy` flags for a `#bit_test` [X64BitIdiom], returning `(buf, cc)`.
+x64_v3_emit_bit_test_flags(buf: [int], ra: RegAllocPlan, cok: [int], cval: [int], id: X64BitIdiom) -> (
+    [int],
+    int,
+) {
+    (b0, sx) = gpr_or_remat(buf, ra, cok, cval, id.x, REG[#r10]);
+    (b1, sy) = if id.y == id.x then (b0, sx) else gpr_or_remat(b0, ra, cok, cval, id.y, REG[#r11]);
+    (emit1(b1, inst_rr(OP[#test_rr], sx, sy)), id.rot_k)
+}
+
+/// Emits direct-register code for a validated [X64BitIdiom] into vreg [i].
+x64_v3_emit_bit_idiom(
+    buf: [int],
+    fn: IrFunc,
+    ra: RegAllocPlan,
+    cok: [int],
+    cval: [int],
+    i: int,
+    id: X64BitIdiom,
+) -> [int] {
+    (rd, k) = (alloc_reg(ra, i), id.kind);
+    d = if rd >= 0 then rd else REG[#rax];
+    b_res = if k == BIT_IDIOM[#rot32_in] || k == BIT_IDIOM[#rot32_out] {
+        (b0, sx) = gpr_or_remat(buf, ra, cok, cval, id.x, REG[#r11]);
+        match emit_rotl32_fast(
+            b0,
+            fn.host_features,
+            d,
+            sx,
+            id.rot_k,
+            id.is_sar,
+            id.x_u32,
+            k == BIT_IDIOM[#rot32_out],
+        ) {
+            #invalidReg -> b0,
+            b1 -> b1,
+        }
+    } else if k == BIT_IDIOM[#bit_test] {
+        (b1, cc) = x64_v3_emit_bit_test_flags(buf, ra, cok, cval, id);
+        emit1(emit1(b1, mk_inst(OP[#setcc], d, 0, 0, 0, cc, 0, 0)), inst_rr(OP[#movzx_r64_r8], d, d))
+    } else if k == BIT_IDIOM[#u32_mask] {
+        emit_u32_mask_shifts(load_or_remat_gpr(buf, ra, cok, cval, id.x, d), d)
+    } else {
+        (b0, sx) = gpr_or_remat(buf, ra, cok, cval, id.x, REG[#r10]);
+        if k == BIT_IDIOM[#ror64] {
+            emit1(b0, mk_inst(EXT_OP[#bmi_rorx], d, sx, 0, 0, 0, 0, id.rot_k))
+        } else if k == BIT_IDIOM[#andn] {
+            (b1, sy) = gpr_or_remat(b0, ra, cok, cval, id.y, REG[#r11]);
+            emit1(b1, mk_inst(EXT_OP[#bmi_andn], d, sx, sy, 0, 0, 0, 0))
+        } else if k == BIT_IDIOM[#tzcnt] { emit1(b0, inst_rr(OP[#tzcnt], d, sx)) } else {
+            mop = if k == BIT_IDIOM[#blsr] then EXT_OP[#bmi_blsr] else if k
+                == BIT_IDIOM[#blsi] then EXT_OP[#bmi_blsi] else EXT_OP[#bmi_blsmsk];
+            emit1(b0, inst_rr(mop, d, sx))
+        }
+    };
+    if rd >= 0 then b_res else store_gpr(b_res, ra, i, REG[#rax])
+}
+
+/// Shared checked-body no-BigInt lowering used by both segment dedup and whole-function clone mode.
+x64_v3_lower_chk_body_no_bi(
+    buf: [int],
+    fn: IrFunc,
+    ra: RegAllocPlan,
+    ana: X64SuperoptAna,
+    aux: X64OptAuxPlan,
+    i: int,
+) -> ([int], int, int) {
+    (op, ii) = (gi(fn.ops, i, -1), gi(aux.idiom_idx, i, -1));
+    if ii >= 0 {
+        (x64_v3_emit_bit_idiom(buf, fn, ra, ana.const_ok, ana.const_val, i, aux.idioms[ii]), -1, -1)
+    } else if op == IR[#cmp] {
+        (
+            lower_checked_cmp_no_bi(
+                buf,
+                ra,
+                ana.const_ok,
+                ana.const_val,
+                i,
+                gi(fn.a0, i, 0),
+                gi(fn.a1, i, 0),
+                gi(fn.a2, i, 0),
+            ),
+            -1,
+            -1,
+        )
+    } else {
+        (b1, fa, fb, _, _) = lower_checked_alu_no_bi(
+            buf,
+            ra,
+            ana.const_ok,
+            ana.const_val,
+            i,
+            op,
+            gi(fn.a0, i, 0),
+            gi(fn.a1, i, 0),
+        );
+        (b1, fa, fb)
+    }
+}
+
+// --- 2. Split Instruction Lowerers for `lower.zed` ---
+
+local lower_wipe_op(fn: IrFunc, ra: RegAllocPlan, buf: [int], u0: int) -> [int] {
+    r = gi(ra.vreg_reg, u0, -1);
+    b1 = if r >= 0 {
+        emit1(buf, inst_rr(if gi(fn.types, u0, 0) == TY[#f64] then OP[#xorpd] else OP[#xor_rr], r, r))
+    } else {
+        emit1(buf, inst_mem(OP[#store_zero_mem], REG[#rbp], 0, spill_disp(ra, gi(ra.vreg_spill, u0, 0))))
+    };
+    emit1(emit1(b1, inst_rr(OP[#xor_rr], REG[#r10], REG[#r10])), inst_rr(OP[#xor_rr], REG[#r11], REG[#r11]))
+}
+
+/// Emits memory, `.rodata`, symbol-address, call, `word_hi`, and `@cryptosafe` wipe instructions.
+x64_v3_lower_mem_call_op(
+    fn: IrFunc,
+    ra: RegAllocPlan,
+    ana: X64SuperoptAna,
+    cplan: X64ShrinkCmovPlan,
+    aux: X64OptAuxPlan,
+    buf: [int],
+    st: LowerSt,
+    i: int,
+) -> ([int], LowerSt) {
+    (op, u0, u1, u2, im) = (
+        gi(fn.ops, i, 0),
+        gi(fn.a0, i, 0),
+        gi(fn.a1, i, 0),
+        gi(fn.a2, i, 0),
+        gi(fn.imm, i, 0),
+    );
+    mb = if aux.active then gi(aux.mem_base, i, -1) else -1;
+    if mb >= 0 {
+        (emit_mem_folded_op(buf, ra, ana.const_ok, ana.const_val, i, op, mb, u1, gi(aux.mem_disp, i, 0)), st)
+    } else if op == IR[#load_i64] {
+        (x64_sw_cmov_lower_load_i64(buf, fn, ra, cplan, i, u0, u1, u2, im), st)
+    } else if op >= IR[#f64_to_bits] && op <= IR[#store_f64] {
+        (lower_f64_mem_bitcast_op(buf, ra, i, op, u0, u1, im), st)
+    } else if op == IR[#store_i64] {
+        b1 = if cplan.enable_opt { fast_emit_store_i64(buf, ra, ana, u0, u1, im) } else {
+            emit1(
+                load_gpr(load_gpr(buf, ra, u0, REG[#r10]), ra, u1, REG[#r11]),
+                inst_mem(OP[#store_mem], REG[#r10], REG[#r11], im),
+            )
+        };
+        (b1, st)
+    } else if op == IR[#rodata_addr] || op == IR[#rodata_f64] {
+        x64_emit_rodata_op(buf, st, ra, cplan.enable_opt, i, op == IR[#rodata_f64], im)
+    } else if op == IR[#rodata_lut_load] {
+        b1 = emit1(buf, inst_mem(OP[#lea_rip], REG[#r10], 0, 0));
+        st1 = st.add_reloc(
+            b1.len - WIDTH[#imm32_bytes],
+            EXT2_K[#pc32],
+            EXT2_K[#sym_rodata],
+            im + ABI[#reloc_pc32_addend],
+        );
+        b3 = emit1(
+            load_gpr(b1, ra, u0, REG[#r11]),
+            mk_inst(OP[#load_sib], REG[#rax], REG[#r10], REG[#r11], ABI[#sib_scale_8], 0, 0, 0),
+        );
+        (store_gpr(b3, ra, i, REG[#rax]), st1)
+    } else if op == IR[#sym_addr_abs64] || op == IR[#sym_addr_pc32] {
+        is_abs = op == IR[#sym_addr_abs64];
+        rd = gi(ra.vreg_reg, i, -1);
+        direct = cplan.enable_opt && rd >= 0;
+        d_r = if direct then rd else REG[#rax];
+        b1 = emit1(buf, if is_abs then inst_ri(OP[#movabs], d_r, 0) else inst_mem(OP[#lea_rip], d_r, 0, 0));
+        st1 = st.add_reloc(
+            b1.len - (if is_abs then WIDTH[#imm64_bytes] else WIDTH[#imm32_bytes]),
+            if is_abs then EXT2_K[#abs64] else EXT2_K[#pc32],
+            im,
+            if is_abs then 0 else ABI[#reloc_pc32_addend],
+        );
+        (if direct then b1 else store_gpr(b1, ra, i, REG[#rax]), st1)
+    } else if op == IR[#call] || op == IR[#call_word] || op == IR[#call_indirect] {
+        lower_call_fast(buf, st, fn, ra, cplan, i, op, u0, u1, u2, im)
+    } else if op == IR[#word_hi] {
+        if x64_is_cold_word_hi_done(fn, ra, cplan.enable_opt, i) then (buf, st) else (
+            store_gpr(buf, ra, i, REG[#rdx]),
+            st,
+        )
+    } else if op == IR[#wipe] { (lower_wipe_op(fn, ra, buf, u0), st) } else { (buf, st) }
+}
+
+/// Lowers `IR_RET`, `IR_RET_WORD`, `IR_TAIL_CALL` (including self-tail), and `IR_TAIL_CALL_INDIRECT`.
+x64_v3_lower_term_ret_tail(
+    fn: IrFunc,
+    ra: RegAllocPlan,
+    cplan: X64ShrinkCmovPlan,
+    frameless: bool,
+    buf: [int],
+    st: LowerSt,
+    i: int,
+    op: int,
+    u0: int,
+    u1: int,
+    u2: int,
+) -> ([int], LowerSt) {
+    if op == IR[#tail_call] && cplan.enable_opt && gi(fn.imm, i, 0) == BI_RELOC[#ir_tail_self] {
+        match try_emit_self_tail_call(buf, fn, ra, u1, u2, cplan.early_has) {
+            #noSelfTail -> {
+                b2 = emit_epilogue_teardown_opt(
+                    marshal_call_args(buf, fn, ra, u1, u2, -1),
+                    ra,
+                    fn.cryptosafe,
+                    false,
+                    true,
+                    frameless,
+                );
+                b3 = emit1(b2, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
+                (b3, st.add_reloc(b3.len - WIDTH[#imm32_bytes], EXT2_K[#plt32], u0, ABI[#reloc_pc32_addend]))
+            },
+            (b_tc, j_off) -> (b_tc, st.add_fixup(j_off, 0)),
+        }
+    } else {
+        (is_ret, is_word, is_ind) = (
+            op == IR[#ret] || op == IR[#ret_word],
+            op == IR[#ret_word],
+            op != IR[#tail_call],
+        );
+        b1 = if op == IR[#ret] {
+            if gi(fn.types, u0, 0) == TY[#f64] then load_xmm(buf, ra, u0, EXT2_K[#xmm0]) else load_gpr(
+                buf,
+                ra,
+                u0,
+                REG[#rax],
+            )
+        } else if is_word { load_gpr(load_gpr(buf, ra, u0, REG[#rax]), ra, u1, REG[#rdx]) } else {
+            marshal_call_args(buf, fn, ra, u1, u2, if is_ind then u0 else -1)
+        };
+        b2 = emit_epilogue_teardown_opt(b1, ra, fn.cryptosafe, is_word, !is_ret, frameless);
+        if is_ret { (emit1(b2, inst_zero(OP[#ret])), st) } else if !is_ind {
+            b2w = if fn.cryptosafe then emit1(b2, inst_rr(OP[#xor_rr], REG[#r11], REG[#r11])) else b2;
+            b3 = emit1(b2w, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
+            (b3, st.add_reloc(b3.len - WIDTH[#imm32_bytes], EXT2_K[#plt32], u0, ABI[#reloc_pc32_addend]))
+        } else { (emit1(b2, mk_inst(OP[#jmp_reg], 0, REG[#r11], 0, 0, 0, 0, 0)), st) }
+    }
+}
+
+/// Lowers `IR_FADD..=IR_FMA` including software `fma_f64` fallback and `vfmadd213sd` fusion.
+x64_v3_lower_f64_inst(
+    fn: IrFunc,
+    ra: RegAllocPlan,
+    fplan: FmaFusionPlan,
+    enable_opt: bool,
+    buf: [int],
+    st: LowerSt,
+    i: int,
+    op: int,
+) -> ([int], LowerSt) {
+    if op == IR[#fma] && !isa_has_features(fn.host_features, bitOr(FEAT[#avx], FEAT[#fma])) {
+        b0 = emit_par_copy_pair(
+            buf,
+            ra,
+            [],
+            [],
+            [EXT2_K[#xmm0], EXT2_K[#xmm1], EXT2_K[#xmm2]],
+            [
+                vreg_loc_id(ra, gi(fn.a0, i, 0)),
+                vreg_loc_id(ra, gi(fn.a1, i, 0)),
+                vreg_loc_id(ra, gi(fn.a2, i, 0)),
+            ],
+        );
+        b1 = emit1(b0, mk_inst(OP[#call_rel32], 0, 0, 0, 0, 0, 0, 0));
+        (
+            store_xmm(b1, ra, i, EXT2_K[#xmm0]),
+            st.add_reloc(
+                b1.len - WIDTH[#imm32_bytes],
+                EXT2_K[#plt32],
+                EXT2_K[#sym_fma_f64],
+                ABI[#reloc_pc32_addend],
+            ),
+        )
+    } else {
+        fm = gi(fplan.fused_mul, i, -1);
+        b1 = if fm >= 0 {
+            fast_lower_vfmadd213sd(
+                buf,
+                ra,
+                i,
+                gi(fn.a0, fm, 0),
+                gi(fn.a1, fm, 0),
+                gi(fplan.fused_addend, i, 0),
+            )
+        } else if enable_opt {
+            fast_lower_f64_direct(buf, ra, i, op, gi(fn.a0, i, 0), gi(fn.a1, i, 0), gi(fn.a2, i, 0))
+        } else {
+            lower_f64_op(buf, ra, fn.host_features, i, op, gi(fn.a0, i, 0), gi(fn.a1, i, 0), gi(fn.a2, i, 0))
+        };
+        (b1, st)
+    }
+}
+
+// --- 3. Unsigned Range Guard & PGO Text Tokenizing Helpers ---
+
+/// Emits a single unsigned range guard `lo <=s x <s hi` (or `<=s hi` when [inclusive] is `true`) via
+/// `(x - lo) <u (hi - lo)`, trapping with `#103` on out-of-range.
+x64_v3_emit_urg(buf: [int], r_x: int, lo: int, hi: int, inclusive: bool, cryptosafe: bool) -> [int]
+    | #cryptosafeForbidden
+    | #invalidReg
+    | #invalidRange {
+    span = hi - lo;
+    bad_r = r_x < REG[#rax] || r_x > REG[#r15] || r_x == REG[#rsp] || r_x == REG[#r10] || r_x == REG[#r11];
+    if cryptosafe { #cryptosafeForbidden } else if bad_r { #invalidReg } else if !fits_i32(lo)
+        || !fits_i32(0 - lo)
+        || !fits_i32(span)
+        || span < 0
+        || span == 0 && !inclusive { #invalidRange } else {
+        b0 = if lo == 0 { emit1(buf, inst_ri(OP[#cmp_ri], r_x, span)) } else {
+            emit1(
+                emit1(buf, inst_mem(OP[#lea_mem], REG[#r10], r_x, 0 - lo)),
+                inst_ri(OP[#cmp_ri], REG[#r10], span),
+            )
+        };
+        b1 = emit1(b0, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, if inclusive then CC[#be] else CC[#b], 0, 0));
+        ok_end = b1.len;
+        b2 = emit1(
+            emit1(b1, inst_ri(OP[#mov_eax_imm32], REG[#rax], EXT2_K[#trap_bounds])),
+            inst_zero(OP[#ud2]),
+        );
+        patch_i32(b2, ok_end - WIDTH[#imm32_bytes], b2.len - ok_end)
+    }
+}
+
+local zp_b(bs: Bytes, i: int, d: int) -> int = bs[i] else #outOfBounds -> @sentinel d;
+
+local zp_ws(c: int) -> bool = c == 32 || c == 9 || c == 13;
+
+/// Reads the next whitespace-delimited token from [bs] within `[pos, hi)`, returning `(tok, end_pos)`.
+x64_v3_zp_tok(bs: Bytes, pos: int, hi: int) -> (Utf8String, int) {
+    lo = loop {
+        initial .p = pos;
+        while p < hi && zp_ws(zp_b(bs, p, 32));
+        p' = p + 1;
+    }.p;
+    end = loop {
+        initial .q = lo;
+        while q < hi && !zp_ws(zp_b(bs, q, 32));
+        q' = q + 1;
+    }.q;
+    (if lo >= end then "" else (str_from_bytes(bs.slice(lo, end)) else #badEncoding -> @sentinel ""), end)
+}
+
+/// Parses unsigned decimal token [idx] from flat token-span array [tk] in [bs], or `-1` on error.
+x64_v3_zp_ti(bs: Bytes, tk: [int], idx: int) -> int {
+    (lo, len) = (gi(tk, idx * 2, 0), gi(tk, idx * 2 + 1, 0) - gi(tk, idx * 2, 0));
+    r = loop i {
+        initial .v = 0;
+        initial .ok = len > 0 && len <= 19 && (len < 19 || zp_b(bs, lo, 57) <= 56);
+        while i < len && ok;
+        c = zp_b(bs, lo + i, -1);
+        (ok', v') = (c >= 48 && c <= 57, if c >= 48 && c <= 57 then v * 10 + (c - 48) else v);
+    };
+    if r.ok then r.v else EXT2_K[#none]
+}
+
+/// Checks whether token [idx] in [tk] equals [lit].
+x64_v3_zp_eq(bs: Bytes, tk: [int], idx: int, lit: Utf8String) -> bool {
+    (lo, lb) = (gi(tk, idx * 2, 0), lit.bytes());
+    gi(tk, idx * 2 + 1, 0) - lo == lb.len && for k in 0..<lb.len { zp_b(bs, lo + k, -1) == lb[k] }.all(x -> x)
+}
+
+/// Splits line slice `[lo, hi)` of [bs] into flat `(start, end)` token span pairs.
+x64_v3_zp_toks(bs: Bytes, lo: int, hi: int) -> [int] = loop {
+    initial p = lo;
+    initial .tk: [int] = [];
+    while p < hi;
+    ws = zp_ws(zp_b(bs, p, 32));
+    e = if ws then p + 1 else loop {
+        initial .q = p;
+        while q < hi && !zp_ws(zp_b(bs, q, 32));
+        q' = q + 1;
+    }.q;
+    (tk', p') = (if ws then tk else tk.push(p).push(e), e);
+}.tk;

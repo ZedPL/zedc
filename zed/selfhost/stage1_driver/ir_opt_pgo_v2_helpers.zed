@@ -1,0 +1,497 @@
+//! Round-2 Low-ZIR PMU helpers (`PortCaps = []`): cross-block SESE RC cancellation, loop const-cache getter
+//! hoisting, and PGO inline bloat/multi-call/COW gating (all `@cryptosafe`-preserving).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_validate};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like, ir_remap_inst, ir_sl_has};
+import stage1_driver.ir_opt_str_bytes_scan.{NatLoop, ext_sym, find_natural_loops, sym_in};
+
+local SESE_RO = "|s1_arr_len|s1_arr_get|s1_arr_get_checked|s1_arr_get_unchecked|s1_bytes_len|s1_str_len|"
+    ++ "s1_str_byte_len|s1_str_char_len|s1_str_byte_at|s1_str_byte_at_unchecked|s1_str_char_at|"
+    ++ "s1_str_char_at_unchecked|s1_str_eq|s1_str_cmp|s1_str_contains|s1_box_get|s1_const_cache_get|"
+    ++ "s1_int_add_slow|s1_int_sub_slow|s1_int_mul_slow|s1_int_div_slow|s1_int_mod_slow|s1_int_neg_slow|"
+    ++ "s1_int_cmp_slow|";
+
+local CC_INIT = "|s1_const_cache_get|s1_const_cache_put|s1_heap_alloc|s1_arr_from_words_rc|s1_arr_empty|"
+    ++ "s1_arr_new|s1_arr_repeat_rc|s1_arr_push_rc|s1_box_alloc|s1_box_alloc_rc|s1_box_pair|"
+    ++ "s1_box_pair_rc|s1_str_from_bytes|s1_bytes_from_words|s1_rc_dup|s1_rc_drop|";
+
+local struct CcH { pre: int, ci: int, di: int, eb: int }
+
+local gop(f: IrFunc, i: int) -> int = gi(f.ops, i, -1);
+
+local bt(f: IrFunc, b: int) -> int = if gi(f.block_len, b, 0) <= 0 then -1 else gi(f.block_start, b, 0)
+    + gi(f.block_len, b, 0)
+    - 1;
+
+local pblk(a: IrFunc, ns: int) -> IrFunc = a with {
+    num_blocks = a.num_blocks + 1,
+    block_start = a.block_start.push(ns),
+    block_len = a.block_len.push(a.ops.len - ns),
+};
+
+local cfg_succs(f: IrFunc) -> ([int], [int]) {
+    nb = f.num_blocks;
+    st = loop b {
+        initial .s0 = fill_ints(nb, -1);
+        initial .s1 = fill_ints(nb, -1);
+        while b < nb;
+        (ti, op) = (bt(f, b), gop(f, bt(f, b)));
+        t0 = if op == IR[#jmp] then gi(f.a0, ti, -1) else if op == IR[#br_if] then gi(f.a1, ti, -1) else -1;
+        s0' = if t0 >= 0 then si(s0, b, t0) else s0;
+        s1' = if op == IR[#br_if] then si(s1, b, gi(f.a2, ti, -1)) else s1;
+    };
+    (st.s0, st.s1)
+}
+
+/// Counts total SSA uses of every vreg in [f].
+ir_count_uses(f: IrFunc) -> [int] {
+    n = f.ops.len;
+    loop i {
+        initial .c = fill_ints(n, 0);
+        while i < n;
+        (op, x0, x1, x2) = (gop(f, i), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+        c1 = if ir_uses_a0(op) && x0 >= 0 && x0 < n then si(c, x0, gi(c, x0, 0) + 1) else c;
+        c2 = if ir_uses_a1(op) && x1 >= 0 && x1 < n then si(c1, x1, gi(c1, x1, 0) + 1) else c1;
+        c3 = if ir_uses_a2(op) && x2 >= 0 && x2 < n then si(c2, x2, gi(c2, x2, 0) + 1) else c2;
+        arr = if op == IR[#jmp] then f.phi_srcs else f.call_args;
+        c' = loop k {
+            initial .cc = c3;
+            while (ir_uses_call_args(op) || op == IR[#jmp]) && k < x2;
+            v = gi(arr, x1 + k, -1);
+            cc' = if v >= 0 && v < n then si(cc, v, gi(cc, v, 0) + 1) else cc;
+        }.cc;
+    }.c
+}
+
+local compact_dead(f: IrFunc, dead: [int]) -> IrFunc {
+    (n, nb) = (f.ops.len, f.num_blocks);
+    vm = loop i {
+        initial .m = fill_ints(n, -1);
+        initial .cur = 0;
+        while i < n;
+        (m', cur') = if gi(dead, i, 0) == 0 then (si(m, i, cur), cur + 1) else (m, cur);
+    }.m;
+    loop b {
+        initial .acc = ir_empty_like(f);
+        while b < nb;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        acc' = pblk(
+            loop k {
+                initial .a = acc;
+                while k < bl;
+                idx = bs + k;
+                a' = if gi(dead, idx, 0) == 0 then ir_remap_inst(f, idx, vm, 0, nb, false, a) else a;
+            }.a,
+            ns,
+        );
+    }.acc
+}
+
+// --- 1. Cross-Block Acyclic SESE Balanced RC Dup/Drop Cancellation ---
+
+local sese_fwd(nb: int, s0: [int], s1: [int], bd: int, br: int) -> [int] {
+    (d0, d1) = (gi(s0, bd, -1), gi(s1, bd, -1));
+    if bd >= br || d0 <= bd || d1 >= 0 && d1 <= bd { [] } else {
+        st = loop hd {
+            initial .r = si(if d1 >= 0 then si(fill_ints(nb, 0), d1, 1) else fill_ints(nb, 0), d0, 1);
+            initial .q = if d1 >= 0 && d1 != d0 then [d0, d1] else [d0];
+            initial .ok = true;
+            while hd < q.len && ok;
+            u = gi(q, hd, -1);
+            if u != br {
+                (t0, t1) = (gi(s0, u, -1), gi(s1, u, -1));
+                if t0 <= u || t1 >= 0 && t1 <= u {
+                    ok' = false;
+                } else {
+                    (r1, q1) = if gi(r, t0, 0) == 0 then (si(r, t0, 1), q.push(t0)) else (r, q);
+                    (r', q') = if t1 >= 0 && gi(r1, t1, 0) == 0 then (si(r1, t1, 1), q1.push(t1)) else (
+                        r1,
+                        q1,
+                    );
+                };
+            };
+        };
+        (bt0, bt1) = (gi(s0, br, -1), gi(s1, br, -1));
+        ext = !st.ok
+            || gi(st.r, br, 0) == 0
+            || gi(st.r, bd, 0) != 0
+            || bt0 >= 0 && gi(st.r, bt0, 0) != 0
+            || bt1 >= 0 && gi(st.r, bt1, 0) != 0
+            || loop p {
+                initial .bad = false;
+                while p < nb && !bad;
+                if p != bd && gi(st.r, p, 0) == 0 {
+                    bad' = gi(st.r, gi(s0, p, -1), 0) != 0 || gi(st.r, gi(s1, p, -1), 0) != 0;
+                };
+            }.bad;
+        if ext then [] else st.r
+    }
+}
+
+local sese_ok(f: IrFunc, fc: int, ex: [Utf8String], lo: int, hi: int) -> bool = loop k {
+    initial .ok = true;
+    while lo + k < hi && ok;
+    (i, op) = (lo + k, gop(f, lo + k));
+    bad = gi(f.secret, i, 0) != 0
+        || op == IR[#wipe]
+        || op == IR[#store_i64]
+        || op == IR[#store_f64]
+        || op == IR[#load_i64] && gi(f.imm, i, 0) < 0
+        || op == IR[#call_indirect]
+        || op == IR[#tail_call]
+        || op == IR[#tail_call_indirect];
+    ok' = !bad
+        && (!(op == IR[#call] || op == IR[#call_word]) || sym_in(SESE_RO, ext_sym(ex, fc, gi(f.a0, i, -1))));
+}.ok;
+
+local is_1dc(f: IrFunc, uc: [int], i: int) -> bool = gop(f, i) == IR[#call]
+    && gi(f.a2, i, 0) == 1
+    && gi(f.secret, i, 0) == 0
+    && gi(uc, i, 1) == 0;
+
+local find_sese_drop(
+    fdv: (IrFunc, DomTree, [int], [int], [int]),
+    ud: ([int], [int], int, [Utf8String]),
+    d: int,
+    want: Utf8String,
+) -> int {
+    (f, dom, vb, s0, s1) = fdv;
+    (uc, dead, fc, ex) = ud;
+    (n, nb, xv, bd) = (f.ops.len, f.num_blocks, gi(f.call_args, gi(f.a1, d, 0), -1), gi(vb, d, -1));
+    loop r {
+        initial .m = -1;
+        while d + 1 + r < n && m < 0;
+        ri = d + 1 + r;
+        ok = gi(dead, ri, 0) == 0 && is_1dc(f, uc, ri) && gi(f.call_args, gi(f.a1, ri, 0), -1) == xv;
+        if ok && ext_sym(ex, fc, gi(f.a0, ri, -1)) == want {
+            br = gi(vb, ri, -1);
+            if br == bd {
+                m' = if sese_ok(f, fc, ex, d + 1, ri) then ri else -1;
+            } else if br > bd && ir_dom_dominates(dom, bd, br) {
+                reg = sese_fwd(nb, s0, s1, bd, br);
+                if reg.len == nb
+                    && sese_ok(f, fc, ex, d + 1, bt(f, bd) + 1)
+                    && sese_ok(f, fc, ex, gi(f.block_start, br, 0), ri)
+                    && loop b {
+                        initial .ok = true;
+                        while b < nb && ok;
+                        if b != br && gi(reg, b, 0) != 0 {
+                            bs = gi(f.block_start, b, 0);
+                            ok' = sese_ok(f, fc, ex, bs, bs + gi(f.block_len, b, 0));
+                        };
+                    }.ok {
+                    m' = ri;
+                };
+            };
+        };
+    }.m
+}
+
+local sese_rc_round(f: IrFunc, fc: int, ex: [Utf8String]) -> (IrFunc, int) = match (
+    ir_build_block_map(f),
+    ir_build_dom_tree(f),
+) {
+    ((vb is [int]), (dom is DomTree)) -> {
+        (n, uc) = (f.ops.len, ir_count_uses(f));
+        (s0, s1) = cfg_succs(f);
+        st = loop k {
+            initial .dead = fill_ints(n, 0);
+            initial .el = 0;
+            while k < n;
+            d = n - 1 - k;
+            nm = if gi(dead, d, 0) == 0 && is_1dc(f, uc, d) then ext_sym(ex, fc, gi(f.a0, d, -1)) else "";
+            w1 = if nm == "s1_int_dup" then "s1_int_drop" else "";
+            want = if nm == "s1_rc_dup" then "s1_rc_drop" else w1;
+            hit = if want.len > 0 then find_sese_drop(
+                (f, dom, vb, s0, s1),
+                (uc, dead, fc, ex),
+                d,
+                want,
+            ) else -1;
+            if hit >= 0 {
+                (dead', el') = (si(si(dead, d, 1), hit, 1), el + 2);
+            };
+        };
+        cand = if st.el > 0 then compact_dead(f, st.dead) else f;
+        if st.el > 0 && ir_validate(cand) is [int] then (cand, st.el) else (f, 0)
+    },
+    _ -> (f, 0),
+};
+
+/// Eliminates balanced cross-block SESE `s1_rc_dup`/`s1_rc_drop` and `s1_int_dup`/`s1_int_drop` pairs.
+optimize_sese_rc_cancel_fn(irf: IrFunc, fn_cnt: int, ext_names: [Utf8String]) -> (IrFunc, int) {
+    if irf.cryptosafe || irf.ops.len == 0 || irf.num_blocks <= 0 { (irf, 0) } else {
+        st = loop pass {
+            initial .cur = irf;
+            initial .tot = 0;
+            initial .go = true;
+            while pass < 4 && go;
+            (nxt, el) = sese_rc_round(cur, fn_cnt, ext_names);
+            (cur', tot', go') = if el > 0 then (nxt, tot + el, true) else (cur, tot, false);
+        };
+        (st.cur, st.tot)
+    }
+}
+
+/// Runs [optimize_sese_rc_cancel_fn] across all functions in [irs].
+optimize_sese_rc_cancel_workspace(irs: [IrFunc], fn_cnt: int, ext_names: [Utf8String]) -> ([IrFunc], int) {
+    st = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = 0;
+        while i < irs.len;
+        (f1, c1) = optimize_sese_rc_cancel_fn(irs[i], fn_cnt, ext_names);
+        (out', tot') = (out.push(f1), tot + c1);
+    };
+    (st.out, st.tot)
+}
+
+// --- 2. Loop-Invariant 0-Arg Const-Cache Getter Hoisting ---
+
+local is_cc_getter(g: IrFunc, fc: int, ex: [Utf8String]) -> bool {
+    ok0 = !g.cryptosafe && g.num_blocks >= 3 && g.ops.len > 0 && gop(g, 0) != IR[#param];
+    t0 = if ok0 then bt(g, 0) else -1;
+    if gop(g, t0) != IR[#br_if] { false } else {
+        (hv, bh) = (gi(g.a0, t0, -1), gi(g.a1, t0, -1));
+        rh = bt(g, bh);
+        h_ok = gop(g, hv) == IR[#call]
+            && gi(g.a2, hv, 0) == 1
+            && ext_sym(ex, fc, gi(g.a0, hv, -1)) == "s1_const_cache_get"
+            && gop(g, gi(g.call_args, gi(g.a1, hv, 0), -1)) == IR[#const_i64];
+        h_ok
+            && gop(g, rh) == IR[#ret]
+            && gi(g.a0, rh, -1) == hv
+            && loop i {
+                initial .ok = true;
+                while i < g.ops.len && ok;
+                op = gop(g, i);
+                bad = gi(g.secret, i, 0) != 0
+                    || op == IR[#wipe]
+                    || op == IR[#call_indirect]
+                    || op == IR[#tail_call]
+                    || op == IR[#tail_call_indirect]
+                    || op == IR[#ret_word];
+                ok' = !bad
+                    && (!(op == IR[#call] || op == IR[#call_word])
+                        || sym_in(CC_INIT, ext_sym(ex, fc, gi(g.a0, i, -1))));
+            }.ok
+    }
+}
+
+local unique_loop_exit(f: IrFunc, dom: DomTree, s0: [int], s1: [int], lp: NatLoop) -> int {
+    (nb, pre, hdr) = (f.num_blocks, lp.preheader, lp.header);
+    ok0 = pre >= 0 && pre < hdr && gop(f, bt(f, pre)) == IR[#jmp] && ir_dom_dominates(dom, pre, hdr);
+    st = loop b {
+        initial .ok = ok0;
+        initial .eb = -1;
+        while b < nb && ok;
+        if gi(lp.in_loop, b, 0) != 0 {
+            (top, t0, t1) = (gop(f, bt(f, b)), gi(s0, b, -1), gi(s1, b, -1));
+            e0 = if t0 >= 0 && gi(lp.in_loop, t0, 0) == 0 then t0 else -1;
+            e1 = if t1 >= 0 && gi(lp.in_loop, t1, 0) == 0 && t1 != e0 then t1 else -1;
+            dup = e0 >= 0 && eb >= 0 && eb != e0 || e1 >= 0 && (eb >= 0 && eb != e1 || e0 >= 0);
+            ok' = b >= hdr && ir_dom_dominates(dom, hdr, b) && (top == IR[#jmp] || top == IR[#br_if]) && !dup;
+            eb' = if e0 >= 0 then e0 else if e1 >= 0 then e1 else eb;
+        };
+    };
+    ok = st.ok
+        && st.eb > pre
+        && ir_dom_dominates(dom, pre, st.eb)
+        && loop p {
+            initial .pk = true;
+            while p < nb && pk;
+            pk' = !(gi(s0, p, -1) == st.eb || gi(s1, p, -1) == st.eb) || gi(lp.in_loop, p, 0) != 0;
+        }.pk;
+    if ok then st.eb else -1
+}
+
+local find_cc_hoist(f: IrFunc, dom: DomTree, vb: [int], is_cc: [int], fc: int, ex: [Utf8String]) -> CcH {
+    (lps, uc, n) = (find_natural_loops(f, dom), ir_count_uses(f), f.ops.len);
+    (s0, s1) = cfg_succs(f);
+    none = CcH(pre: -1, ci: -1, di: -1, eb: -1);
+    loop li {
+        initial .res = none;
+        while li < lps.len && res.pre < 0;
+        lp = lps[li];
+        eb = unique_loop_exit(f, dom, s0, s1, lp);
+        if eb >= 0 {
+            res' = loop i {
+                initial .r = none;
+                while i < n && r.pre < 0;
+                (bv, sym) = (gi(vb, i, -1), gi(f.a0, i, -1));
+                ok0 = gi(lp.in_loop, bv, 0) != 0 && gop(f, i) == IR[#call] && gi(f.a2, i, 0) == 0;
+                ok1 = ok0 && gi(f.imm, i, 0) == 0 && gi(f.secret, i, 0) == 0 && sym >= 0 && sym < fc;
+                if ok1 && gi(is_cc, sym, 0) != 0 {
+                    dr = loop d {
+                        initial .hit = -1;
+                        initial .cnt = 0;
+                        while d < n;
+                        ok_d = is_1dc(f, uc, d) && gi(f.call_args, gi(f.a1, d, 0), -1) == i;
+                        if ok_d && ext_sym(ex, fc, gi(f.a0, d, -1)) == "s1_rc_drop" {
+                            (hit', cnt') = (d, cnt + 1);
+                        };
+                    };
+                    if dr.cnt == 1
+                        && dr.hit > i
+                        && gi(vb, dr.hit, -1) == bv
+                        && loop j {
+                            initial .ok = true;
+                            while j < n && ok;
+                            (op, x0, x1, x2) = (gop(f, j), gi(f.a0, j, -1), gi(f.a1, j, -1), gi(f.a2, j, -1));
+                            u = ir_uses_a0(op) && x0 == i
+                                || ir_uses_a1(op) && x1 == i
+                                || ir_uses_a2(op) && x2 == i
+                                || ir_uses_call_args(op) && ir_sl_has(f.call_args, x1, x2, i);
+                            ok' = !(op == IR[#jmp] && ir_sl_has(f.phi_srcs, x1, x2, i))
+                                && (!u || gi(vb, j, -1) == bv && j > i && j <= dr.hit);
+                        }.ok {
+                        r' = CcH(pre: lp.preheader, ci: i, di: dr.hit, eb:);
+                    };
+                };
+            }.r;
+        };
+    }.res
+}
+
+local apply_cc_hoist(f: IrFunc, h: CcH) -> IrFunc {
+    (n, nb) = (f.ops.len, f.num_blocks);
+    vm = loop b {
+        initial .m = fill_ints(n, -1);
+        initial .cur = 0;
+        while b < nb;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        inn = loop k {
+            initial .mm = m;
+            initial .cc = cur;
+            initial .ins = false;
+            while k < bl;
+            idx = bs + k;
+            ep = b == h.eb && !ins && gop(f, idx) != IR[#block_param];
+            c1 = cc + (if ep then 1 else 0);
+            (mm1, c2) = if b == h.pre && k + 1 == bl then (si(mm, h.ci, c1), c1 + 1) else (mm, c1);
+            sk = idx == h.ci || idx == h.di;
+            (mm', cc', ins') = (if sk then mm1 else si(mm1, idx, c2), c2 + (if sk then 0 else 1), ins || ep);
+        };
+        (m', cur') = (inn.mm, inn.cc);
+    }.m;
+    loop b {
+        initial .acc = ir_empty_like(f);
+        while b < nb;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        acc' = pblk(
+            loop k {
+                initial .a = acc;
+                initial .ins = false;
+                while k < bl;
+                idx = bs + k;
+                ep = b == h.eb && !ins && gop(f, idx) != IR[#block_param];
+                a0 = if ep then ir_remap_inst(f, h.di, vm, 0, nb, false, a) else a;
+                a1 = if b == h.pre && k + 1 == bl then ir_remap_inst(f, h.ci, vm, 0, nb, false, a0) else a0;
+                a' = if idx == h.ci || idx == h.di then a1 else ir_remap_inst(f, idx, vm, 0, nb, false, a1);
+                ins' = ins || ep;
+            }.a,
+            ns,
+        );
+    }.acc
+}
+
+/// Hoists loop-invariant 0-arg `s1_const_cache_get` getter calls in [irf] to loop preheaders.
+optimize_loop_const_cache_hoist_fn(irf: IrFunc, irs: [IrFunc], fn_cnt: int, ext_names: [Utf8String]) -> (
+    IrFunc,
+    int,
+) {
+    if irf.cryptosafe || irf.num_blocks < 2 || irf.ops.len == 0 { (irf, 0) } else {
+        is_cc = for k in 0..<irs.len { if is_cc_getter(irs[k], fn_cnt, ext_names) then 1 else 0 };
+        st = loop step {
+            initial .cur = irf;
+            initial .cnt = 0;
+            initial .go = true;
+            while step < 8 && go;
+            stop = (cur, cnt, false);
+            (cur', cnt', go') = match (ir_build_block_map(cur), ir_build_dom_tree(cur)) {
+                ((vb is [int]), (dom is DomTree)) -> {
+                    h = find_cc_hoist(cur, dom, vb, is_cc, fn_cnt, ext_names);
+                    cand = if h.pre >= 0 then apply_cc_hoist(cur, h) else cur;
+                    if h.pre >= 0 && ir_validate(cand) is [int] then (cand, cnt + 1, true) else stop
+                },
+                _ -> stop,
+            };
+        };
+        (st.cur, st.cnt)
+    }
+}
+
+/// Hoists loop-invariant 0-arg const-cache getters across all functions in [irs].
+optimize_loop_const_cache_hoist_workspace(irs: [IrFunc], fn_cnt: int, ext_names: [Utf8String]) -> (
+    [IrFunc],
+    int,
+) {
+    any = loop k {
+        initial .h = false;
+        while k < irs.len && !h;
+        h' = is_cc_getter(irs[k], fn_cnt, ext_names);
+    }.h;
+    if !any { (irs, 0) } else {
+        st = loop i {
+            initial .out: [IrFunc] = [];
+            initial .tot = 0;
+            while i < irs.len;
+            (f1, c1) = optimize_loop_const_cache_hoist_fn(irs[i], irs, fn_cnt, ext_names);
+            (out', tot') = (out.push(f1), tot + c1);
+        };
+        (st.out, st.tot)
+    }
+}
+
+local is_dir_c(op: int) -> bool = op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call];
+
+/// Returns `true` iff inlining callee [g] into [fn] violates code-bloat, multi-call, or COW-array guards.
+pgo_site_deny(
+    fg: (IrFunc, IrFunc),
+    sd: (int, int, int, int, int, int),
+    exts: [Utf8String],
+    fl: (bool, bool, bool),
+) -> bool {
+    (fn, g) = fg;
+    (v, fn_cnt, fan, lv, ld, ca) = sd;
+    (is_cw, lf, is_h) = fl;
+    (bk, hot) = (g.num_blocks, ld >= 1 || is_h);
+    bloat = if lf && lv <= 28 && bk <= 4 { false } else if is_cw {
+        if hot { lv > 88 || bk > 12 || !lf && (lv > 48 || fan >= 3) || fan >= 6 && lv > 48 } else {
+            lv > 44 || bk > 6 || !lf && (lv > 24 || fan >= 2) || fan >= 4 && lv > 24
+        }
+    } else if hot {
+        if lf { ca < 2 && (fan >= 6 && lv > 96 || fan >= 10 && lv > 56) } else {
+            lv > 140 || bk > 18 || fan >= 3 && lv > 64 && ca < 2
+        }
+    } else if lf {
+        lv > 84 || bk > 12 || fan >= 2 && (lv > 56 || bk > 8) || fan >= 4 && (lv > 36 || bk > 5)
+    } else { lv > 48 || bk > 8 || fan >= 2 && (lv > 28 || bk > 5) };
+    if bloat { true } else {
+        st = loop i {
+            initial .pk = 0;
+            initial .sk = 0;
+            initial .bk_c = 0;
+            while exts.len > 0 && i < g.ops.len;
+            ei = (if is_dir_c(gop(g, i)) then gi(g.a0, i, -1) else -1) - fn_cnt;
+            nm = if ei >= 0 && ei < exts.len then exts[ei] else "";
+            ip = nm.starts_with("s1_arr_push") || nm.starts_with("s1_arr_concat") || nm == "zed_s1_arr_push";
+            pk' = pk + (if ip then 1 else 0);
+            sk' = sk + (if nm.starts_with("s1_arr_set") then 1 else 0);
+            bk_c' = bk_c + (if nm.starts_with("s1_box_alloc") then 1 else 0);
+        };
+        (c, hc) = (st.pk + st.sk, st.bk_c == 0 && ld >= 1 && ca >= 2);
+        if c == 0 || hc && c == 1 { false } else if c >= 2 { !(st.pk == 0 && st.sk <= 8 && hc) } else {
+            cs = loop i {
+                initial .s = 0;
+                while i < fn.ops.len && s < 2;
+                s' = s + (if is_dir_c(gop(fn, i)) && gi(fn.a0, i, -1) == v then 1 else 0);
+            }.s;
+            cs >= 2
+        }
+    }
+}
