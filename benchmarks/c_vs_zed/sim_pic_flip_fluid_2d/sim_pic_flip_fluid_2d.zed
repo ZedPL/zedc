@@ -1,0 +1,645 @@
+//! 2D PIC/FLIP Particle-in-Cell Incompressible Fluid Simulation Benchmark (`PortCaps = []`).
+//!
+//! 40x40 MAC staggered grid with 2,400 fluid particles (dam column + falling droplet):
+//!   - Cell classification (SOLID boundary ring, AIR free surface, FLUID interior)
+//!   - Bilinear Particle-to-Grid (P2G) velocity scatter onto staggered u/v faces
+//!   - Gravity forcing and solid-wall no-penetration boundary conditions
+//!   - In-place Gauss-Seidel SOR pressure projection (Dirichlet p=0 in AIR, Neumann on SOLID)
+//!   - Bilinear Grid-to-Particle (G2P) 92% FLIP / 8% PIC velocity transfer
+//!   - RK2 (midpoint) particle advection with domain clamping and wall restitution.
+
+PortCaps = [];
+
+local NX: int = 40;
+
+local NY: int = 40;
+
+local CELLS: int = 1600;
+
+local U_STRIDE: int = 41;
+
+local U_LEN: int = 1640;
+
+local V_LEN: int = 1640;
+
+local N_PART: int = 2400;
+
+local BASE_STEPS: int = 320;
+
+local GS_ITERS: int = 30;
+
+local CELL_AIR: int = 0;
+
+local CELL_FLUID: int = 1;
+
+local CELL_SOLID: int = 2;
+
+local U32_MASK: int = 4294967295;
+
+local H_CELL: f64 = 1.0 / 40.0;
+
+local INV_H: f64 = 40.0;
+
+local DT: f64 = 0.008;
+
+local HALF_DT: f64 = 0.004;
+
+local GRAV_Y: f64 = -9.81;
+
+local FLIP_ALPHA: f64 = 0.92;
+
+local PIC_ALPHA: f64 = 0.08;
+
+local SOR_OMEGA: f64 = 1.65;
+
+local RESTITUTION: f64 = 0.25;
+
+local WALL_MIN: f64 = 1.001 / 40.0;
+
+local WALL_MAX: f64 = 38.999 / 40.0;
+
+local HEX_CH: [Utf8String] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+
+/// Exact 64-bit FNV-1a accumulator split into unsigned 32-bit `(hi, lo)` halves.
+struct Hash64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// SoA particle state for 2D PIC/FLIP fluid simulation.
+struct Particles { px: [f64] = [], py: [f64] = [], vx: [f64] = [], vy: [f64] = [] }
+
+/// MAC staggered velocity, pressure, and cell-type buffers.
+struct Grid {
+    u: [f64] = [],
+    u_prev: [f64] = [],
+    u_w: [f64] = [],
+    v: [f64] = [],
+    v_prev: [f64] = [],
+    v_w: [f64] = [],
+    p: [f64] = [],
+    rhs: [f64] = [],
+    ctype: [int] = [],
+}
+
+/// Complete simulation state threaded across time steps.
+struct SimState { ps: Particles = Particles(), g: Grid = Grid() }
+
+/// Grid-level fluid cell count and post-projection max divergence.
+struct GridDiag { fluid_cells: int = 0, max_div: f64 = 0.0 }
+
+/// End-of-simulation kinetic energy, center of mass, and FNV-1a digest.
+struct Summary { ke: f64 = 0.0, com_x: f64 = 0.0, com_y: f64 = 0.0, h: Hash64 = Hash64() }
+
+local idx_c(i: int, j: int) -> int = j * NX + i;
+
+local idx_u(i: int, j: int) -> int = j * U_STRIDE + i;
+
+local idx_v(i: int, j: int) -> int = j * NX + i;
+
+local gf(a: [f64], i: int) -> f64 = a[i] else #outOfBounds -> @sentinel 0.0;
+
+local gi(a: [int], i: int) -> int = a[i] else #outOfBounds -> @sentinel 0;
+
+local sf(a: [f64], i: int, val: f64) -> [f64] = if i >= 0 && i < a.len { a.set(i, val) } else { a };
+
+local si(a: [int], i: int, val: int) -> [int] = if i >= 0 && i < a.len { a.set(i, val) } else { a };
+
+local dabs(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
+
+local dclamp(x: f64, lo: f64, hi: f64) -> f64 = if x < lo { lo } else if x > hi { hi } else { x };
+
+local iclamp(x: int, lo: int, hi: int) -> int = if x < lo { lo } else if x > hi { hi } else { x };
+
+local trunc_i64(v: f64) -> int = int(v) else #notFinite -> @sentinel 0;
+
+local round_i64(v: f64) -> int {
+    adj = if v >= 0.0 { v + 0.5 } else { v - 0.5 };
+    int(adj) else #notFinite -> @sentinel 0
+}
+
+local lcg_next(state: int) -> int = bitAnd(state * 1664525 + 1013904223, U32_MASK);
+
+local rand_from_state(state: int) -> f64 = f64(shr(state, 8)) * (1.0 / 16777216.0);
+
+local fnv64_byte(h: Hash64, b: int) -> Hash64 {
+    xlo = bitXor(h.lo, bitAnd(b, 255));
+    plo = xlo * 435;
+    nhi = bitAnd(h.hi * 435 + bitAnd(xlo, 16777215) * 256 + shr(plo, 32), U32_MASK);
+    Hash64(hi: nhi, lo: bitAnd(plo, U32_MASK))
+}
+
+local fnv64_i64(h0: Hash64, v: int) -> Hash64 = loop k {
+    initial .h = h0;
+    while k < 8;
+    h' = fnv64_byte(h, bitAnd(shr(v, k * 8), 255));
+}.h;
+
+local u32_hex(v: int) -> Utf8String {
+    parts = for k in 0..<8 { HEX_CH[bitAnd(shr(v, (7 - k) * 4), 15)] else #outOfBounds -> @sentinel "0" };
+    parts.concat("")
+}
+
+local parse_pos_int(s: Utf8String, def_val: int) -> int {
+    bs = s.bytes();
+    r = loop i {
+        initial .acc = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bs[i];
+        if b >= 48 && b <= 57 && acc * 10 + (b - 48) <= 1000000 {
+            acc' = acc * 10 + (b - 48);
+        } else {
+            ok' = false;
+        };
+    };
+    if r.ok && r.acc > 0 { r.acc } else { def_val }
+}
+
+local init_particles() -> Particles {
+    r1 = loop p {
+        initial .px: [f64] = [];
+        initial .py: [f64] = [];
+        initial .vx: [f64] = [];
+        initial .vy: [f64] = [];
+        initial .rng = 1369947887;
+        while p < 2000;
+        gx = p mod 40;
+        gy = p div 40;
+        rng1 = lcg_next(rng);
+        rng2 = lcg_next(rng1);
+        jx = (rand_from_state(rng1) - 0.5) * 0.15 * H_CELL;
+        jy = (rand_from_state(rng2) - 0.5) * 0.15 * H_CELL;
+        x = (1.5 + (f64(gx) + 0.5) * 0.375) * H_CELL + jx;
+        y = (1.5 + (f64(gy) + 0.5) * 0.50) * H_CELL + jy;
+        px' = px.push(dclamp(x, WALL_MIN, WALL_MAX));
+        py' = py.push(dclamp(y, WALL_MIN, WALL_MAX));
+        vx' = vx.push(0.15 * (y - 0.35));
+        vy' = vy.push((0.0 - 0.05) * (x - 0.2));
+        rng' = rng2;
+    };
+    r2 = loop k {
+        initial .px = r1.px;
+        initial .py = r1.py;
+        initial .vx = r1.vx;
+        initial .vy = r1.vy;
+        initial .rng = r1.rng;
+        while k < 400;
+        gx = k mod 20;
+        gy = k div 20;
+        rng1 = lcg_next(rng);
+        rng2 = lcg_next(rng1);
+        jx = (rand_from_state(rng1) - 0.5) * 0.15 * H_CELL;
+        jy = (rand_from_state(rng2) - 0.5) * 0.15 * H_CELL;
+        x = (22.0 + (f64(gx) + 0.5) * 0.45) * H_CELL + jx;
+        y = (24.0 + (f64(gy) + 0.5) * 0.40) * H_CELL + jy;
+        px' = px.push(dclamp(x, WALL_MIN, WALL_MAX));
+        py' = py.push(dclamp(y, WALL_MIN, WALL_MAX));
+        vx' = vx.push(0.0 - 0.35);
+        vy' = vy.push(0.0 - 0.60);
+        rng' = rng2;
+    };
+    Particles(px: r2.px, py: r2.py, vx: r2.vx, vy: r2.vy)
+}
+
+local init_grid() -> Grid = Grid(
+    u: for _i in 0..<U_LEN { 0.0 },
+    u_prev: for _i in 0..<U_LEN { 0.0 },
+    u_w: for _i in 0..<U_LEN { 0.0 },
+    v: for _i in 0..<V_LEN { 0.0 },
+    v_prev: for _i in 0..<V_LEN { 0.0 },
+    v_w: for _i in 0..<V_LEN { 0.0 },
+    p: for _i in 0..<CELLS { 0.0 },
+    rhs: for _i in 0..<CELLS { 0.0 },
+    ctype: for _i in 0..<CELLS { CELL_AIR },
+);
+
+local classify_cells(ps: Particles, ct0: [int]) -> [int] {
+    ct1 = loop c {
+        initial .ct = ct0;
+        while c < CELLS;
+        i = c mod NX;
+        j = c div NX;
+        is_wall = i == 0 || i == NX - 1 || j == 0 || j == NY - 1;
+        ct' = si(ct, c, if is_wall { CELL_SOLID } else { CELL_AIR });
+    }.ct;
+    loop p {
+        initial .ct = ct1;
+        while p < N_PART;
+        ci = iclamp(trunc_i64(gf(ps.px, p) * INV_H), 1, NX - 2);
+        cj = iclamp(trunc_i64(gf(ps.py, p) * INV_H), 1, NY - 2);
+        ct' = si(ct, idx_c(ci, cj), CELL_FLUID);
+    }.ct
+}
+
+local clear_f(a0: [f64], n: int) -> [f64] = loop i {
+    initial .a = a0;
+    while i < n;
+    a' = sf(a, i, 0.0);
+}.a;
+
+local scatter_u(ps: Particles, u0: [f64], uw0: [f64]) -> ([f64], [f64]) {
+    r = loop p {
+        initial .u = clear_f(u0, U_LEN);
+        initial .uw = clear_f(uw0, U_LEN);
+        while p < N_PART;
+        ux = dclamp(gf(ps.px, p) * INV_H, 0.0, f64(NX - 1) - 1.0e-6);
+        uy = dclamp(gf(ps.py, p) * INV_H - 0.5, 0.0, f64(NY - 2) + 0.999999);
+        ui = trunc_i64(ux);
+        uj = trunc_i64(uy);
+        fx = ux - f64(ui);
+        fy = uy - f64(uj);
+        w00 = (1.0 - fx) * (1.0 - fy);
+        w10 = fx * (1.0 - fy);
+        w01 = (1.0 - fx) * fy;
+        w11 = fx * fy;
+        vx = gf(ps.vx, p);
+        i00 = idx_u(ui, uj);
+        i10 = idx_u(ui + 1, uj);
+        i01 = idx_u(ui, uj + 1);
+        i11 = idx_u(ui + 1, uj + 1);
+        u1 = sf(u, i00, gf(u, i00) + w00 * vx);
+        u2 = sf(u1, i10, gf(u1, i10) + w10 * vx);
+        u3 = sf(u2, i01, gf(u2, i01) + w01 * vx);
+        u' = sf(u3, i11, gf(u3, i11) + w11 * vx);
+        uw1 = sf(uw, i00, gf(uw, i00) + w00);
+        uw2 = sf(uw1, i10, gf(uw1, i10) + w10);
+        uw3 = sf(uw2, i01, gf(uw2, i01) + w01);
+        uw' = sf(uw3, i11, gf(uw3, i11) + w11);
+    };
+    (r.u, r.uw)
+}
+
+local scatter_v(ps: Particles, v0: [f64], vw0: [f64]) -> ([f64], [f64]) {
+    r = loop p {
+        initial .v = clear_f(v0, V_LEN);
+        initial .vw = clear_f(vw0, V_LEN);
+        while p < N_PART;
+        vx_c = dclamp(gf(ps.px, p) * INV_H - 0.5, 0.0, f64(NX - 2) + 0.999999);
+        vy_c = dclamp(gf(ps.py, p) * INV_H, 0.0, f64(NY - 1) - 1.0e-6);
+        vi = trunc_i64(vx_c);
+        vj = trunc_i64(vy_c);
+        gx = vx_c - f64(vi);
+        gy = vy_c - f64(vj);
+        w00 = (1.0 - gx) * (1.0 - gy);
+        w10 = gx * (1.0 - gy);
+        w01 = (1.0 - gx) * gy;
+        w11 = gx * gy;
+        vy = gf(ps.vy, p);
+        j00 = idx_v(vi, vj);
+        j10 = idx_v(vi + 1, vj);
+        j01 = idx_v(vi, vj + 1);
+        j11 = idx_v(vi + 1, vj + 1);
+        v1 = sf(v, j00, gf(v, j00) + w00 * vy);
+        v2 = sf(v1, j10, gf(v1, j10) + w10 * vy);
+        v3 = sf(v2, j01, gf(v2, j01) + w01 * vy);
+        v' = sf(v3, j11, gf(v3, j11) + w11 * vy);
+        vw1 = sf(vw, j00, gf(vw, j00) + w00);
+        vw2 = sf(vw1, j10, gf(vw1, j10) + w10);
+        vw3 = sf(vw2, j01, gf(vw2, j01) + w01);
+        vw' = sf(vw3, j11, gf(vw3, j11) + w11);
+    };
+    (r.v, r.vw)
+}
+
+local normalize_faces(a0: [f64], prev0: [f64], w: [f64], n: int) -> ([f64], [f64]) {
+    r = loop i {
+        initial .a = a0;
+        initial .prev = prev0;
+        while i < n;
+        wi = gf(w, i);
+        val = if wi > 1.0e-12 { gf(a, i) / wi } else { 0.0 };
+        a' = sf(a, i, val);
+        prev' = sf(prev, i, val);
+    };
+    (r.a, r.prev)
+}
+
+local enforce_wall_bc(u0: [f64], v0: [f64]) -> ([f64], [f64]) {
+    u1 = loop j {
+        initial .u = u0;
+        while j < NY;
+        ua = sf(u, idx_u(0, j), 0.0);
+        ub = sf(ua, idx_u(1, j), 0.0);
+        uc = sf(ub, idx_u(NX - 1, j), 0.0);
+        u' = sf(uc, idx_u(NX, j), 0.0);
+    }.u;
+    v1 = loop i {
+        initial .v = v0;
+        while i < NX;
+        va = sf(v, idx_v(i, 0), 0.0);
+        vb = sf(va, idx_v(i, 1), 0.0);
+        vc = sf(vb, idx_v(i, NY - 1), 0.0);
+        v' = sf(vc, idx_v(i, NY), 0.0);
+    }.v;
+    (u1, v1)
+}
+
+local apply_gravity(v0: [f64], ct: [int]) -> [f64] {
+    dv = DT * GRAV_Y;
+    loop j {
+        initial .v = v0;
+        while j < NY - 1;
+        jj = j + 1;
+        v' = loop i {
+            initial .vi = v;
+            while i < NX - 2;
+            ii = i + 1;
+            cb = gi(ct, idx_c(ii, jj - 1));
+            c_top = gi(ct, idx_c(ii, jj));
+            vi' = if cb == CELL_FLUID || c_top == CELL_FLUID {
+                idx = idx_v(ii, jj);
+                sf(vi, idx, gf(vi, idx) + dv)
+            } else { vi };
+        }.vi;
+    }.v
+}
+
+local build_rhs(u: [f64], v: [f64], ct: [int], rhs0: [f64]) -> [f64] {
+    r0 = clear_f(rhs0, CELLS);
+    loop j {
+        initial .rhs = r0;
+        while j < NY - 2;
+        jj = j + 1;
+        rhs' = loop i {
+            initial .ri = rhs;
+            while i < NX - 2;
+            ii = i + 1;
+            c = idx_c(ii, jj);
+            ri' = if gi(ct, c) == CELL_FLUID {
+                div_val = gf(u, idx_u(ii + 1, jj))
+                    - gf(u, idx_u(ii, jj))
+                    + gf(v, idx_v(ii, jj + 1))
+                    - gf(v, idx_v(ii, jj));
+                sf(ri, c, 0.0 - div_val)
+            } else { ri };
+        }.ri;
+    }.rhs
+}
+
+local gs_sweep(p0: [f64], rhs: [f64], ct: [int]) -> [f64] = loop j {
+    initial .p = p0;
+    while j < NY - 2;
+    jj = j + 1;
+    p' = loop i {
+        initial .pi = p;
+        while i < NX - 2;
+        ii = i + 1;
+        c = idx_c(ii, jj);
+        pi' = if gi(ct, c) == CELL_FLUID {
+            cl = idx_c(ii - 1, jj);
+            cr = idx_c(ii + 1, jj);
+            cb = idx_c(ii, jj - 1);
+            c_t = idx_c(ii, jj + 1);
+            tl = gi(ct, cl);
+            tr = gi(ct, cr);
+            tb = gi(ct, cb);
+            tt = gi(ct, c_t);
+            d0 = if tl != CELL_SOLID { 1.0 } else { 0.0 };
+            s0 = if tl == CELL_FLUID { gf(pi, cl) } else { 0.0 };
+            d1 = d0 + if tr != CELL_SOLID { 1.0 } else { 0.0 };
+            s1 = s0 + if tr == CELL_FLUID { gf(pi, cr) } else { 0.0 };
+            d2 = d1 + if tb != CELL_SOLID { 1.0 } else { 0.0 };
+            s2 = s1 + if tb == CELL_FLUID { gf(pi, cb) } else { 0.0 };
+            diag = d2 + if tt != CELL_SOLID { 1.0 } else { 0.0 };
+            sum_p = s2 + if tt == CELL_FLUID { gf(pi, c_t) } else { 0.0 };
+            if diag > 0.0 {
+                pc = gf(pi, c);
+                p_gs = (sum_p + gf(rhs, c)) / diag;
+                sf(pi, c, pc + SOR_OMEGA * (p_gs - pc))
+            } else { pi }
+        } else { pi };
+    }.pi;
+}.p;
+
+local subtract_grad(u0: [f64], v0: [f64], p: [f64], ct: [int]) -> ([f64], [f64]) {
+    u1 = loop j {
+        initial .u = u0;
+        while j < NY - 2;
+        jj = j + 1;
+        u' = loop i {
+            initial .ui = u;
+            while i < NX - 3;
+            ii = i + 2;
+            cl = idx_c(ii - 1, jj);
+            cr = idx_c(ii, jj);
+            tl = gi(ct, cl);
+            tr = gi(ct, cr);
+            ui' = if tl == CELL_FLUID || tr == CELL_FLUID {
+                pl = if tl == CELL_FLUID { gf(p, cl) } else { 0.0 };
+                pr = if tr == CELL_FLUID { gf(p, cr) } else { 0.0 };
+                idx = idx_u(ii, jj);
+                sf(ui, idx, gf(ui, idx) - (pr - pl))
+            } else { ui };
+        }.ui;
+    }.u;
+    v1 = loop j {
+        initial .v = v0;
+        while j < NY - 3;
+        jj = j + 2;
+        v' = loop i {
+            initial .vi = v;
+            while i < NX - 2;
+            ii = i + 1;
+            cb = idx_c(ii, jj - 1);
+            c_t = idx_c(ii, jj);
+            tb = gi(ct, cb);
+            tt = gi(ct, c_t);
+            vi' = if tb == CELL_FLUID || tt == CELL_FLUID {
+                pb = if tb == CELL_FLUID { gf(p, cb) } else { 0.0 };
+                pt = if tt == CELL_FLUID { gf(p, c_t) } else { 0.0 };
+                idx = idx_v(ii, jj);
+                sf(vi, idx, gf(vi, idx) - (pt - pb))
+            } else { vi };
+        }.vi;
+    }.v;
+    (u1, v1)
+}
+
+local sample_u(u: [f64], x: f64, y: f64) -> f64 {
+    ux = dclamp(x * INV_H, 0.0, f64(NX - 1) - 1.0e-6);
+    uy = dclamp(y * INV_H - 0.5, 0.0, f64(NY - 2) + 0.999999);
+    ui = trunc_i64(ux);
+    uj = trunc_i64(uy);
+    fx = ux - f64(ui);
+    fy = uy - f64(uj);
+    a = gf(u, idx_u(ui, uj)) * (1.0 - fx) + gf(u, idx_u(ui + 1, uj)) * fx;
+    b = gf(u, idx_u(ui, uj + 1)) * (1.0 - fx) + gf(u, idx_u(ui + 1, uj + 1)) * fx;
+    a * (1.0 - fy) + b * fy
+}
+
+local sample_v(v: [f64], x: f64, y: f64) -> f64 {
+    vx = dclamp(x * INV_H - 0.5, 0.0, f64(NX - 2) + 0.999999);
+    vy = dclamp(y * INV_H, 0.0, f64(NY - 1) - 1.0e-6);
+    vi = trunc_i64(vx);
+    vj = trunc_i64(vy);
+    gx = vx - f64(vi);
+    gy = vy - f64(vj);
+    a = gf(v, idx_v(vi, vj)) * (1.0 - gx) + gf(v, idx_v(vi + 1, vj)) * gx;
+    b = gf(v, idx_v(vi, vj + 1)) * (1.0 - gx) + gf(v, idx_v(vi + 1, vj + 1)) * gx;
+    a * (1.0 - gy) + b * gy
+}
+
+local g2p_and_advect_rk2(ps: Particles, u: [f64], u_prev: [f64], v: [f64], v_prev: [f64]) -> Particles {
+    r = loop p {
+        initial .px = ps.px;
+        initial .py = ps.py;
+        initial .vx = ps.vx;
+        initial .vy = ps.vy;
+        while p < N_PART;
+        x = gf(px, p);
+        y = gf(py, p);
+        u_pic = sample_u(u, x, y);
+        v_pic = sample_v(v, x, y);
+        u_old = sample_u(u_prev, x, y);
+        v_old = sample_v(v_prev, x, y);
+        nvx0 = FLIP_ALPHA * (gf(vx, p) + (u_pic - u_old)) + PIC_ALPHA * u_pic;
+        nvy0 = FLIP_ALPHA * (gf(vy, p) + (v_pic - v_old)) + PIC_ALPHA * v_pic;
+        mx = dclamp(x + HALF_DT * u_pic, WALL_MIN, WALL_MAX);
+        my = dclamp(y + HALF_DT * v_pic, WALL_MIN, WALL_MAX);
+        u_mid = sample_u(u, mx, my);
+        v_mid = sample_v(v, mx, my);
+        nx0 = x + DT * u_mid;
+        ny0 = y + DT * v_mid;
+        nx = if nx0 < WALL_MIN { WALL_MIN } else if nx0 > WALL_MAX { WALL_MAX } else { nx0 };
+        nvx = if nx0 < WALL_MIN && nvx0 < 0.0 { (0.0 - RESTITUTION) * nvx0 } else if nx0 > WALL_MAX
+            && nvx0 > 0.0 { (0.0 - RESTITUTION) * nvx0 } else { nvx0 };
+        ny = if ny0 < WALL_MIN { WALL_MIN } else if ny0 > WALL_MAX { WALL_MAX } else { ny0 };
+        nvy = if ny0 < WALL_MIN && nvy0 < 0.0 { (0.0 - RESTITUTION) * nvy0 } else if ny0 > WALL_MAX
+            && nvy0 > 0.0 { (0.0 - RESTITUTION) * nvy0 } else { nvy0 };
+        px' = sf(px, p, nx);
+        py' = sf(py, p, ny);
+        vx' = sf(vx, p, nvx);
+        vy' = sf(vy, p, nvy);
+    };
+    Particles(px: r.px, py: r.py, vx: r.vx, vy: r.vy)
+}
+
+local run_sim(st0: SimState, steps: int) -> SimState {
+    fin = loop s {
+        initial .ps = st0.ps;
+        initial .u = st0.g.u;
+        initial .u_prev = st0.g.u_prev;
+        initial .u_w = st0.g.u_w;
+        initial .v = st0.g.v;
+        initial .v_prev = st0.g.v_prev;
+        initial .v_w = st0.g.v_w;
+        initial .p = st0.g.p;
+        initial .rhs = st0.g.rhs;
+        initial .ct = st0.g.ctype;
+        while s < steps;
+        ct1 = classify_cells(ps, ct);
+        (us, uws) = scatter_u(ps, u, u_w);
+        (vs, vws) = scatter_v(ps, v, v_w);
+        (un, up) = normalize_faces(us, u_prev, uws, U_LEN);
+        (vn, vp) = normalize_faces(vs, v_prev, vws, V_LEN);
+        vg = apply_gravity(vn, ct1);
+        (ub1, vb1) = enforce_wall_bc(un, vg);
+        rhs1 = build_rhs(ub1, vb1, ct1, rhs);
+        p1 = loop it {
+            initial .pp = clear_f(p, CELLS);
+            while it < GS_ITERS;
+            pp' = gs_sweep(pp, rhs1, ct1);
+        }.pp;
+        (upj, vpj) = subtract_grad(ub1, vb1, p1, ct1);
+        (ub2, vb2) = enforce_wall_bc(upj, vpj);
+        ps1 = g2p_and_advect_rk2(ps, ub2, up, vb2, vp);
+        ps' = ps1;
+        u' = ub2;
+        u_prev' = up;
+        u_w' = uws;
+        v' = vb2;
+        v_prev' = vp;
+        v_w' = vws;
+        p' = p1;
+        rhs' = rhs1;
+        ct' = ct1;
+    };
+    g_fin = Grid(
+        u: fin.u,
+        u_prev: fin.u_prev,
+        u_w: fin.u_w,
+        v: fin.v,
+        v_prev: fin.v_prev,
+        v_w: fin.v_w,
+        p: fin.p,
+        rhs: fin.rhs,
+        ctype: fin.ct,
+    );
+    SimState(ps: fin.ps, g: g_fin)
+}
+
+local grid_diag(g: Grid) -> GridDiag {
+    r = loop j {
+        initial .fc = 0;
+        initial .md = 0.0;
+        while j < NY - 2;
+        jj = j + 1;
+        row = loop i {
+            initial .rfc = fc;
+            initial .rmd = md;
+            while i < NX - 2;
+            ii = i + 1;
+            c = idx_c(ii, jj);
+            if gi(g.ctype, c) == CELL_FLUID {
+                div_val = dabs(
+                    gf(g.u, idx_u(ii + 1, jj))
+                        - gf(g.u, idx_u(ii, jj))
+                        + gf(g.v, idx_v(ii, jj + 1))
+                        - gf(g.v, idx_v(ii, jj)),
+                );
+                rfc' = rfc + 1;
+                rmd' = if div_val > rmd { div_val } else { rmd };
+            } else {
+                rfc' = rfc;
+                rmd' = rmd;
+            };
+        };
+        fc' = row.rfc;
+        md' = row.rmd;
+    };
+    GridDiag(fluid_cells: r.fc, max_div: r.md)
+}
+
+local summarize(st: SimState) -> Summary {
+    rp = loop p {
+        initial .ke = 0.0;
+        initial .sx = 0.0;
+        initial .sy = 0.0;
+        initial .h = Hash64();
+        while p < N_PART;
+        vx = gf(st.ps.vx, p);
+        vy = gf(st.ps.vy, p);
+        px = gf(st.ps.px, p);
+        py = gf(st.ps.py, p);
+        ke' = ke + 0.5 * (vx * vx + vy * vy);
+        sx' = sx + px;
+        sy' = sy + py;
+        h1 = fnv64_i64(h, round_i64(px * 1.0e6));
+        h2 = fnv64_i64(h1, round_i64(py * 1.0e6));
+        h3 = fnv64_i64(h2, round_i64(vx * 1.0e6));
+        h' = fnv64_i64(h3, round_i64(vy * 1.0e6));
+    };
+    h_fin = loop c {
+        initial .h = rp.h;
+        while c < CELLS;
+        h' = fnv64_i64(h, round_i64(gf(st.g.p, c) * 1.0e6));
+    }.h;
+    Summary(ke: rp.ke, com_x: rp.sx / f64(N_PART), com_y: rp.sy / f64(N_PART), h: h_fin)
+}
+
+/// CLI entrypoint for the deterministic 2D PIC/FLIP fluid benchmark.
+main(m: MainArgs) -> int {
+    scale = if m.args.len > 1 { parse_pos_int(m.args[1], 1) } else { 1 };
+    steps = scale * BASE_STEPS;
+    fin = run_sim(SimState(ps: init_particles(), g: init_grid()), steps);
+    gd = grid_diag(fin.g);
+    sm = summarize(fin);
+    l1 = "sim_pic_flip_fluid_2d scale=${scale} grid=${NX}x${NY} particles=${N_PART} steps=${steps}"
+        ++ " gs_iters=${GS_ITERS}\n";
+    l2 = "result fluid_cells=${gd.fluid_cells}"
+        ++ " max_div_e6=${round_i64(gd.max_div * 1.0e6)}"
+        ++ " ke_e6=${round_i64(sm.ke * 1.0e6)}"
+        ++ " com_x_e6=${round_i64(sm.com_x * 1.0e6)}"
+        ++ " com_y_e6=${round_i64(sm.com_y * 1.0e6)}"
+        ++ " checksum=${u32_hex(sm.h.hi) ++ u32_hex(sm.h.lo)}\n";
+    m.stdout <- l1 ++ l2;
+    0
+}

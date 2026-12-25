@@ -1,0 +1,960 @@
+//! GGUF Q4_K_M Super-Block Dequantization + Fused GEMV Multi-Layer LLM Inference Benchmark (Pure Zed).
+//!
+//! 4-layer Llama-style Transformer (D_MODEL=256, N_Q_HEADS=8, N_KV_HEADS=4, HEAD_DIM=32, D_FF=512, VOCAB=256,
+//! QK_K=256) with authentic GGUF Q4_K (144 B / 256 weights) and Q6_K (210 B / 256 weights) super-block
+//! quantization, RMSE verification, fused on-the-fly dequant-GEMV, RMSNorm, RoPE, GQA KV-cache attention, and
+//! SwiGLU FFN (`PortCaps = []`, bit-exact IEEE-754 parity with C99).
+
+PortCaps = [];
+
+local QK_K = 256;
+
+local Q4K_WORDS = 36;
+
+local Q6K_WORDS = 53;
+
+local N_LAYERS = 4;
+
+local D_MODEL = 256;
+
+local N_Q_HEADS = 8;
+
+local N_KV_HEADS = 4;
+
+local GQA_GROUP = 2;
+
+local HEAD_DIM = 32;
+
+local HALF_HD = 16;
+
+local KV_DIM = 128;
+
+local D_FF = 512;
+
+local VOCAB = 256;
+
+local PREFILL_LEN = 8;
+
+local MAX_SEQ = 32;
+
+local SEQS_PER_SCALE = 2;
+
+local Q4_LAYER_STRIDE = 1664;
+
+local Q4_TOTAL_BLOCKS = 6656;
+
+local Q6_LAYER_STRIDE = 640;
+
+local Q6_LM_OFF = 2560;
+
+local Q6_TOTAL_BLOCKS = 2816;
+
+local KV_LAYER_STRIDE = 4096;
+
+local KV_HEAD_STRIDE = 1024;
+
+local RMS_EPS = 1.0e-5;
+
+local NEG_INF = -1.0e30;
+
+local PIO2_HI = 1.57079632673412561417;
+
+local PIO2_LO = 6.07710050650619224932e-11;
+
+local INV_PIO2 = 0.63661977236758134308;
+
+local LN_10000 = 9.21034037197618273607;
+
+local HEX_CH: [Utf8String] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+
+local FP16_POW2: [f64] = [
+    5.9604644775390625e-08,
+    5.9604644775390625e-08,
+    1.1920928955078125e-07,
+    2.384185791015625e-07,
+    4.76837158203125e-07,
+    9.5367431640625e-07,
+    1.9073486328125e-06,
+    3.814697265625e-06,
+    7.62939453125e-06,
+    1.52587890625e-05,
+    3.0517578125e-05,
+    6.103515625e-05,
+    1.220703125e-04,
+    2.44140625e-04,
+    4.8828125e-04,
+    9.765625e-04,
+    1.953125e-03,
+    3.90625e-03,
+    7.8125e-03,
+    1.5625e-02,
+    3.125e-02,
+    6.25e-02,
+    1.25e-01,
+    2.5e-01,
+    5.0e-01,
+    1.0,
+    2.0,
+    4.0,
+    8.0,
+    16.0,
+    32.0,
+    64.0,
+];
+
+/// Quantized GGUF Q4_K_M model weights, FP64 norms/RoPE tables, and dequantization RMSEs.
+struct Model {
+    emb: [f64] = [],
+    rms: [f64] = [],
+    rcos: [f64] = [],
+    rsin: [f64] = [],
+    q4: [int] = [],
+    q6: [int] = [],
+    q4_rmse: f64 = 0.0,
+    q6_rmse: f64 = 0.0,
+}
+
+/// Aggregated decode counters, norms, and split 64-bit FNV-1a checksum.
+struct Stats {
+    decoded: int = 0,
+    tok_sum: int = 0,
+    sum_top_logit: f64 = 0.0,
+    sum_x_norm: f64 = 0.0,
+    hh: int = 3421674724,
+    hl: int = 2216829733,
+}
+
+local f64_to_int(x: f64) -> int = int(x) else #notFinite -> @sentinel 0;
+
+local round_i64(x: f64) -> int = f64_to_int(if x >= 0.0 { x + 0.5 } else { x - 0.5 });
+
+local clamp_i(v: int, lo: int, hi: int) -> int = if v < lo { lo } else if v > hi { hi } else { v };
+
+local fabs_d(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
+
+local lcg_next(s: int) -> int = bitAnd(bitAnd(s, 2147483647) * 1103515245 + 12345, 2147483647);
+
+local at_f(a: [f64], i: int) -> f64 = if i >= 0 && i < a.len { a[i] } else { 0.0 };
+
+local at_i(a: [int], i: int) -> int = if i >= 0 && i < a.len { a[i] } else { 0 };
+
+local set_f(a: [f64], i: int, v: f64) -> [f64] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local set_i(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local sext8(v: int) -> int {
+    b = bitAnd(v, 255);
+    if b >= 128 { b - 256 } else { b }
+}
+
+local fp16_to_f64(h: int) -> f64 {
+    sign = bitAnd(shr(h, 15), 1);
+    exp = bitAnd(shr(h, 10), 31);
+    mant = bitAnd(h, 1023);
+    val = if exp == 0 { f64(mant) * 5.9604644775390625e-08 } else if exp == 31 { 65504.0 } else {
+        f64(1024 + mant) * at_f(FP16_POW2, exp)
+    };
+    if sign != 0 { 0.0 - val } else { val }
+}
+
+local f64_to_fp16(x: f64) -> int {
+    sign = if x < 0.0 { 1 } else { 0 };
+    ax = fabs_d(x);
+    if ax == 0.0 { 0 } else if ax >= 65504.0 { bitOr(shl(sign, 15), 31743) } else if ax < 6.103515625e-5 {
+        m = clamp_i(round_i64(ax * 16777216.0), 0, 1023);
+        bitOr(shl(sign, 15), m)
+    } else {
+        dn = loop {
+            initial .norm = ax;
+            initial .e = 0;
+            while norm >= 2.0 && e < 16;
+            norm' = norm * 0.5;
+            e' = e + 1;
+        };
+        up = loop {
+            initial .norm = dn.norm;
+            initial .e = dn.e;
+            while norm < 1.0 && e > -14;
+            norm' = norm * 2.0;
+            e' = e - 1;
+        };
+        m0 = round_i64((up.norm - 1.0) * 1024.0);
+        m = if m0 >= 1024 { 0 } else { m0 };
+        e = if m0 >= 1024 { up.e + 1 } else { up.e };
+        if e > 15 { bitOr(shl(sign, 15), 31743) } else { bitOr(bitOr(shl(sign, 15), shl(e + 15, 10)), m) }
+    }
+}
+
+local fast_exp(x: f64) -> f64 = if x < -300.0 { 0.0 } else if x > 300.0 { 1.0e130 } else {
+    k = round_i64(x * 1.4426950408889634);
+    r = x - f64(k) * (2977044471.0 / 4294967296.0) - f64(k) * 1.9082149292705877e-10;
+    p1 = 1.0 / 362880.0 + r * (1.0 / 3628800.0 + r * (1.0 / 39916800.0 + r * (1.0 / 479001600.0)));
+    p2 = 1.0 / 120.0 + r * (1.0 / 720.0 + r * (1.0 / 5040.0 + r * (1.0 / 40320.0 + r * p1)));
+    p = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * p2))));
+    sc = loop {
+        initial .e = if k >= 0 { k } else { 0 - k };
+        initial .base = if k >= 0 { 2.0 } else { 0.5 };
+        initial .acc = 1.0;
+        while e > 0;
+        acc' = if bitAnd(e, 1) != 0 { acc * base } else { acc };
+        ne = shr(e, 1);
+        e' = ne;
+        base' = if ne > 0 { base * base } else { base };
+    }.acc;
+    p * sc
+};
+
+local fast_sincos(theta: f64) -> (f64, f64) {
+    k = round_i64(theta * INV_PIO2);
+    r = theta - f64(k) * PIO2_HI - f64(k) * PIO2_LO;
+    r2 = r * r;
+    sr_hi = 1.0 / 362880.0 + r2 * (-1.0 / 39916800.0 + r2 * (1.0 / 6227020800.0));
+    sr = r * (1.0 + r2 * (-1.0 / 6.0 + r2 * (1.0 / 120.0 + r2 * (-1.0 / 5040.0 + r2 * sr_hi))));
+    cr_hi = 1.0 / 40320.0 + r2 * (-1.0 / 3628800.0 + r2 * (1.0 / 479001600.0));
+    cr = 1.0 + r2 * (-0.5 + r2 * (1.0 / 24.0 + r2 * (-1.0 / 720.0 + r2 * cr_hi)));
+    q = bitAnd(k, 3);
+    if q == 0 { (cr, sr) } else if q == 1 { (0.0 - sr, cr) } else if q == 2 { (0.0 - cr, 0.0 - sr) } else {
+        (sr, 0.0 - cr)
+    }
+}
+
+local fnv64_mix(hi: int, lo: int, whi: int, wlo: int) -> (int, int) {
+    xlo = bitXor(lo, wlo);
+    plo = xlo * 435;
+    nhi = bitAnd(bitXor(hi, whi) * 435 + bitAnd(xlo, 16777215) * 256 + shr(plo, 32), 4294967295);
+    (nhi, bitAnd(plo, 4294967295))
+}
+
+local fnv64_range(hh: int, hl: int, a: [f64], off: int, len: int) -> (int, int) {
+    r = loop i {
+        initial .hi = hh;
+        initial .lo = hl;
+        while i < len && off >= 0 && off + i < a.len;
+        x = a[off + i];
+        ax = fabs_d(x);
+        small = ax < 0.0009765625 && ax > 0.0;
+        dn = loop {
+            initial .m = if small { ax * 1024.0 } else { ax };
+            initial .e = if small { 1013 } else { 1023 };
+            while m >= 2.0 && e < 2046;
+            m' = m * 0.5;
+            e' = e + 1;
+        };
+        up = loop {
+            initial .m = dn.m;
+            initial .e = dn.e;
+            while m > 0.0 && m < 1.0 && e > 0;
+            m' = m * 2.0;
+            e' = e - 1;
+        };
+        t = if up.e > 0 { up.m - 1.0 } else { up.m * 0.5 } * 1048576.0;
+        mhi = bitAnd(f64_to_int(t), 1048575);
+        whi = if x == 0.0 { 0 } else { if x < 0.0 { 2147483648 } else { 0 } + up.e * 1048576 + mhi };
+        wlo = if x == 0.0 { 0 } else { bitAnd(f64_to_int((t - f64(mhi)) * 4294967296.0), 4294967295) };
+        (hi', lo') = fnv64_mix(hi, lo, whi, wlo);
+    };
+    (r.hi, r.lo)
+}
+
+local u32_hex(v: int) -> Utf8String = loop i {
+    initial .out = "";
+    while i < 8;
+    nib = bitAnd(shr(v, (7 - i) * 4), 15);
+    out' = out ++ (HEX_CH[nib] else #outOfBounds -> @sentinel "0");
+}.out;
+
+local l2_norm(a: [f64], off: int, len: int) -> f64 = sqrt(
+    loop i {
+        initial .s = 0.0;
+        while i < len;
+        v = at_f(a, off + i);
+        s' = s + v * v;
+    }.s,
+);
+
+local fill_synth_block(seed0: int, scale: f64, w0: [f64]) -> (int, [f64]) {
+    r = loop i {
+        initial .s = seed0;
+        initial .w = w0;
+        while i < QK_K;
+        s1 = lcg_next(s);
+        a = bitAnd(s1, 1023);
+        s2 = lcg_next(s1);
+        b = bitAnd(s2, 1023);
+        s3 = lcg_next(s2);
+        c = bitAnd(s3, 1023);
+        s' = s3;
+        w' = set_f(w, i, f64(a + b + c - 1536) / 1536.0 * scale);
+    };
+    (r.s, r.w)
+}
+
+local pack_q4_k_block(
+    dst0: [int],
+    dst_off: int,
+    d_fp16: int,
+    dmin_fp16: int,
+    sc: [int],
+    mn: [int],
+    qv: [int],
+) -> [int] {
+    sw = loop j {
+        initial .w1 = 0;
+        initial .w2 = 0;
+        initial .w3 = 0;
+        while j < 4;
+        sc0 = at_i(sc, j);
+        sc4 = at_i(sc, j + 4);
+        mn0 = at_i(mn, j);
+        mn4 = at_i(mn, j + 4);
+        b0 = bitOr(sc0, shl(shr(sc4, 4), 6));
+        b1 = bitOr(mn0, shl(shr(mn4, 4), 6));
+        b2 = bitOr(bitAnd(sc4, 15), shl(bitAnd(mn4, 15), 4));
+        w1' = bitOr(w1, shl(b0, j * 8));
+        w2' = bitOr(w2, shl(b1, j * 8));
+        w3' = bitOr(w3, shl(b2, j * 8));
+    };
+    d0 = set_i(dst0, dst_off, bitOr(d_fp16, shl(dmin_fp16, 16)));
+    d1 = set_i(set_i(set_i(d0, dst_off + 1, sw.w1), dst_off + 2, sw.w2), dst_off + 3, sw.w3);
+    loop c {
+        initial .d_arr = d1;
+        while c < 4;
+        wb = c * 64;
+        d_arr' = loop u {
+            initial .da = d_arr;
+            while u < 8;
+            word = loop p {
+                initial .wd = 0;
+                while p < 4;
+                l = u * 4 + p;
+                byte = bitOr(at_i(qv, wb + l), shl(at_i(qv, wb + 32 + l), 4));
+                wd' = bitOr(wd, shl(byte, p * 8));
+            }.wd;
+            da' = set_i(da, dst_off + 4 + c * 8 + u, word);
+        }.da;
+    }.d_arr
+}
+
+local quantize_q4_k_block(w: [f64], dst0: [int], dst_off: int) -> [int] {
+    sub = loop j {
+        initial .ss = for _i in 0..<8 { 0.0 };
+        initial .sm = for _i in 0..<8 { 0.0 };
+        initial .ms = 0.0;
+        initial .mm = 0.0;
+        while j < 8;
+        base = j * 32;
+        mm_r = loop l {
+            initial .lo = 0.0;
+            initial .hi = 0.0;
+            while l < 32;
+            v = at_f(w, base + l);
+            lo' = if v < lo { v } else { lo };
+            hi' = if v > hi { v } else { hi };
+        };
+        s = (mm_r.hi - mm_r.lo) / 15.0;
+        m = 0.0 - mm_r.lo;
+        ss' = set_f(ss, j, s);
+        sm' = set_f(sm, j, m);
+        ms' = if s > ms { s } else { ms };
+        mm' = if m > mm { m } else { mm };
+    };
+    d_fp16 = f64_to_fp16(sub.ms / 63.0);
+    dmin_fp16 = f64_to_fp16(sub.mm / 63.0);
+    d = fp16_to_f64(d_fp16);
+    dmin = fp16_to_f64(dmin_fp16);
+    qres = loop j {
+        initial .sc = for _i in 0..<8 { 0 };
+        initial .mn = for _i in 0..<8 { 0 };
+        initial .qv = for _i in 0..<QK_K { 0 };
+        while j < 8;
+        scj = if d > 0.0 { clamp_i(round_i64(at_f(sub.ss, j) / d), 0, 63) } else { 0 };
+        mnj = if dmin > 0.0 { clamp_i(round_i64(at_f(sub.sm, j) / dmin), 0, 63) } else { 0 };
+        dj = d * f64(scj);
+        mj = dmin * f64(mnj);
+        base = j * 32;
+        nqv = loop l {
+            initial .q = qv;
+            while l < 32;
+            qi = if dj > 0.0 { clamp_i(round_i64((at_f(w, base + l) + mj) / dj), 0, 15) } else { 0 };
+            q' = set_i(q, base + l, qi);
+        }.q;
+        sc' = set_i(sc, j, scj);
+        mn' = set_i(mn, j, mnj);
+        qv' = nqv;
+    };
+    pack_q4_k_block(dst0, dst_off, d_fp16, dmin_fp16, qres.sc, qres.mn, qres.qv)
+}
+
+local pack_q6_k_block(dst0: [int], dst_off: int, d_fp16: int, sc: [int], qv: [int]) -> [int] {
+    d1 = loop c {
+        initial .da = dst0;
+        while c < 2;
+        wb = c * 128;
+        da1 = loop u {
+            initial .a = da;
+            while u < 16;
+            word = loop p {
+                initial .wd = 0;
+                while p < 4;
+                l = u * 4 + p;
+                byte = bitOr(bitAnd(at_i(qv, wb + l), 15), shl(bitAnd(at_i(qv, wb + 64 + l), 15), 4));
+                wd' = bitOr(wd, shl(byte, p * 8));
+            }.wd;
+            a' = set_i(a, dst_off + c * 16 + u, word);
+        }.a;
+        da' = loop u {
+            initial .a = da1;
+            while u < 8;
+            word = loop p {
+                initial .wd = 0;
+                while p < 4;
+                l = u * 4 + p;
+                b0 = bitAnd(shr(at_i(qv, wb + l), 4), 3);
+                b1 = shl(bitAnd(shr(at_i(qv, wb + 32 + l), 4), 3), 2);
+                b2 = shl(bitAnd(shr(at_i(qv, wb + 64 + l), 4), 3), 4);
+                b3 = shl(bitAnd(shr(at_i(qv, wb + 96 + l), 4), 3), 6);
+                wd' = bitOr(wd, shl(bitOr(bitOr(b0, b1), bitOr(b2, b3)), p * 8));
+            }.wd;
+            a' = set_i(a, dst_off + 32 + c * 8 + u, word);
+        }.a;
+    }.da;
+    d2 = loop u {
+        initial .a = d1;
+        while u < 4;
+        wsc = bitOr(
+            bitOr(at_i(sc, u * 4), shl(at_i(sc, u * 4 + 1), 8)),
+            bitOr(shl(at_i(sc, u * 4 + 2), 16), shl(at_i(sc, u * 4 + 3), 24)),
+        );
+        a' = set_i(a, dst_off + 48 + u, wsc);
+    }.a;
+    set_i(d2, dst_off + 52, d_fp16)
+}
+
+local quantize_q6_k_block(w: [f64], dst0: [int], dst_off: int) -> [int] {
+    sub = loop j {
+        initial .ss = for _i in 0..<16 { 0.0 };
+        initial .ms = 0.0;
+        while j < 16;
+        base = j * 16;
+        amax = loop l {
+            initial .am = 0.0;
+            while l < 16;
+            av = fabs_d(at_f(w, base + l));
+            am' = if av > am { av } else { am };
+        }.am;
+        s = amax / 31.0;
+        ss' = set_f(ss, j, s);
+        ms' = if s > ms { s } else { ms };
+    };
+    d_fp16 = f64_to_fp16(sub.ms / 127.0);
+    d = fp16_to_f64(d_fp16);
+    qres = loop j {
+        initial .sc = for _i in 0..<16 { 0 };
+        initial .qv = for _i in 0..<QK_K { 0 };
+        while j < 16;
+        s8 = if d > 0.0 { clamp_i(round_i64(at_f(sub.ss, j) / d), -128, 127) } else { 0 };
+        dj = d * f64(s8);
+        base = j * 16;
+        nqv = loop l {
+            initial .q = qv;
+            while l < 16;
+            qi = if dj > 0.0 { clamp_i(round_i64(at_f(w, base + l) / dj) + 32, 0, 63) } else { 32 };
+            q' = set_i(q, base + l, qi);
+        }.q;
+        sc' = set_i(sc, j, bitAnd(s8, 255));
+        qv' = nqv;
+    };
+    pack_q6_k_block(dst0, dst_off, d_fp16, qres.sc, qres.qv)
+}
+
+local dot_q4_k_block(q4: [int], blk: int, x: [f64], x_off: int) -> f64 {
+    base = blk * Q4K_WORDS;
+    hdr = at_i(q4, base);
+    d = fp16_to_f64(bitAnd(hdr, 65535));
+    dmin = fp16_to_f64(shr(hdr, 16));
+    sw0 = at_i(q4, base + 1);
+    sw1 = at_i(q4, base + 2);
+    sw2 = at_i(q4, base + 3);
+    loop c {
+        initial .total = 0.0;
+        while c < 4;
+        j0 = c * 2;
+        j1 = j0 + 1;
+        sh0 = if c < 2 { j0 * 8 } else { (j0 - 4) * 8 };
+        sh1 = if c < 2 { j1 * 8 } else { (j1 - 4) * 8 };
+        sc0 = if c < 2 { bitAnd(shr(sw0, sh0), 63) } else {
+            bitOr(bitAnd(shr(sw2, sh0), 15), shl(shr(bitAnd(shr(sw0, sh0), 255), 6), 4))
+        };
+        mn0 = if c < 2 { bitAnd(shr(sw1, sh0), 63) } else {
+            bitOr(bitAnd(shr(shr(sw2, sh0), 4), 15), shl(shr(bitAnd(shr(sw1, sh0), 255), 6), 4))
+        };
+        sc1 = if c < 2 { bitAnd(shr(sw0, sh1), 63) } else {
+            bitOr(bitAnd(shr(sw2, sh1), 15), shl(shr(bitAnd(shr(sw0, sh1), 255), 6), 4))
+        };
+        mn1 = if c < 2 { bitAnd(shr(sw1, sh1), 63) } else {
+            bitOr(bitAnd(shr(shr(sw2, sh1), 4), 15), shl(shr(bitAnd(shr(sw1, sh1), 255), 6), 4))
+        };
+        d0 = d * f64(sc0);
+        m0 = dmin * f64(mn0);
+        d1 = d * f64(sc1);
+        m1 = dmin * f64(mn1);
+        xl = x_off + c * 64;
+        xh = xl + 32;
+        wb = base + 4 + c * 8;
+        acc = loop u {
+            initial .sq0 = 0.0;
+            initial .sx0 = 0.0;
+            initial .sq1 = 0.0;
+            initial .sx1 = 0.0;
+            while u < 8;
+            w = at_i(q4, wb + u);
+            idx = u * 4;
+            a0 = at_f(x, xl + idx);
+            b0 = at_f(x, xh + idx);
+            a1 = at_f(x, xl + idx + 1);
+            b1 = at_f(x, xh + idx + 1);
+            a2 = at_f(x, xl + idx + 2);
+            b2 = at_f(x, xh + idx + 2);
+            a3 = at_f(x, xl + idx + 3);
+            b3 = at_f(x, xh + idx + 3);
+            sq0' = sq0
+                + f64(bitAnd(w, 15)) * a0
+                + f64(bitAnd(shr(w, 8), 15)) * a1
+                + f64(bitAnd(shr(w, 16), 15)) * a2
+                + f64(bitAnd(shr(w, 24), 15)) * a3;
+            sx0' = sx0 + a0 + a1 + a2 + a3;
+            sq1' = sq1
+                + f64(bitAnd(shr(w, 4), 15)) * b0
+                + f64(bitAnd(shr(w, 12), 15)) * b1
+                + f64(bitAnd(shr(w, 20), 15)) * b2
+                + f64(bitAnd(shr(w, 28), 15)) * b3;
+            sx1' = sx1 + b0 + b1 + b2 + b3;
+        };
+        total' = total + (d0 * acc.sq0 - m0 * acc.sx0) + (d1 * acc.sq1 - m1 * acc.sx1);
+    }.total
+}
+
+local dot_q6_k_block(q6: [int], blk: int, x: [f64], x_off: int) -> f64 {
+    base = blk * Q6K_WORDS;
+    d = fp16_to_f64(bitAnd(at_i(q6, base + 52), 65535));
+    total = loop c {
+        initial .tot = 0.0;
+        while c < 2;
+        sc_lo = at_i(q6, base + 48 + c * 2);
+        sc_hi = at_i(q6, base + 48 + c * 2 + 1);
+        xc = x_off + c * 128;
+        tot' = loop half {
+            initial .t = tot;
+            while half < 2;
+            s0 = f64(sext8(shr(sc_lo, half * 8)));
+            s2 = f64(sext8(shr(sc_lo, (half + 2) * 8)));
+            s4 = f64(sext8(shr(sc_hi, half * 8)));
+            s6 = f64(sext8(shr(sc_hi, (half + 2) * 8)));
+            acc = loop u {
+                initial .a0 = 0.0;
+                initial .a2 = 0.0;
+                initial .a4 = 0.0;
+                initial .a6 = 0.0;
+                while u < 4;
+                wl0 = at_i(q6, base + c * 16 + half * 4 + u);
+                wl1 = at_i(q6, base + c * 16 + 8 + half * 4 + u);
+                wh = at_i(q6, base + 32 + c * 8 + half * 4 + u);
+                r4 = loop p {
+                    initial .b0 = a0;
+                    initial .b2 = a2;
+                    initial .b4 = a4;
+                    initial .b6 = a6;
+                    while p < 4;
+                    l = half * 16 + u * 4 + p;
+                    sh = p * 8;
+                    bl0 = bitAnd(shr(wl0, sh), 255);
+                    bl1 = bitAnd(shr(wl1, sh), 255);
+                    bh = bitAnd(shr(wh, sh), 255);
+                    q1 = bitOr(bitAnd(bl0, 15), shl(bitAnd(bh, 3), 4)) - 32;
+                    q2 = bitOr(bitAnd(bl1, 15), shl(bitAnd(shr(bh, 2), 3), 4)) - 32;
+                    q3 = bitOr(shr(bl0, 4), shl(bitAnd(shr(bh, 4), 3), 4)) - 32;
+                    q4v = bitOr(shr(bl1, 4), shl(bitAnd(shr(bh, 6), 3), 4)) - 32;
+                    b0' = b0 + f64(q1) * at_f(x, xc + l);
+                    b2' = b2 + f64(q2) * at_f(x, xc + l + 32);
+                    b4' = b4 + f64(q3) * at_f(x, xc + l + 64);
+                    b6' = b6 + f64(q4v) * at_f(x, xc + l + 96);
+                };
+                a0' = r4.b0;
+                a2' = r4.b2;
+                a4' = r4.b4;
+                a6' = r4.b6;
+            };
+            t' = t + (s0 * acc.a0 + s2 * acc.a2 + s4 * acc.a4 + s6 * acc.a6);
+        }.t;
+    }.tot;
+    d * total
+}
+
+local q4_k_gemv(
+    q4: [int],
+    blk_off: int,
+    rows: int,
+    n_blks: int,
+    st0: [f64],
+    x_off: int,
+    y_off: int,
+) -> [f64] = loop r {
+    initial .st = st0;
+    while r < rows;
+    rb = blk_off + r * n_blks;
+    sum = loop b {
+        initial .s = 0.0;
+        while b < n_blks;
+        s' = s + dot_q4_k_block(q4, rb + b, st, x_off + b * QK_K);
+    }.s;
+    st' = set_f(st, y_off + r, sum);
+}.st;
+
+local q6_k_gemv(
+    q6: [int],
+    blk_off: int,
+    rows: int,
+    n_blks: int,
+    st0: [f64],
+    x_off: int,
+    y_off: int,
+) -> [f64] = loop r {
+    initial .st = st0;
+    while r < rows;
+    rb = blk_off + r * n_blks;
+    sum = loop b {
+        initial .s = 0.0;
+        while b < n_blks;
+        s' = s + dot_q6_k_block(q6, rb + b, st, x_off + b * QK_K);
+    }.s;
+    st' = set_f(st, y_off + r, sum);
+}.st;
+
+local rms_norm(st0: [f64], x_off: int, rms: [f64], g_off: int, y_off: int) -> [f64] {
+    ss = loop i {
+        initial .s = 0.0;
+        while i < D_MODEL;
+        v = at_f(st0, x_off + i);
+        s' = s + v * v;
+    }.s;
+    inv = 1.0 / sqrt(ss / f64(D_MODEL) + RMS_EPS);
+    loop i {
+        initial .st = st0;
+        while i < D_MODEL;
+        st' = set_f(st, y_off + i, at_f(st, x_off + i) * inv * at_f(rms, g_off + i));
+    }.st
+}
+
+local apply_rope(st0: [f64], v_off: int, n_heads: int, rcos: [f64], rsin: [f64], pos: int) -> [f64] {
+    rbase = pos * HALF_HD;
+    loop h {
+        initial .st = st0;
+        while h < n_heads;
+        hb = v_off + h * HEAD_DIM;
+        st' = loop p {
+            initial .s = st;
+            while p < HALF_HD;
+            x0 = at_f(s, hb + p * 2);
+            x1 = at_f(s, hb + p * 2 + 1);
+            c = at_f(rcos, rbase + p);
+            sn = at_f(rsin, rbase + p);
+            s1 = set_f(s, hb + p * 2, x0 * c - x1 * sn);
+            s' = set_f(s1, hb + p * 2 + 1, x0 * sn + x1 * c);
+        }.s;
+    }.st
+}
+
+local init_q4_blocks(seed0: int) -> (int, [int], [f64], f64) {
+    r = loop b {
+        initial .s = seed0;
+        initial .q4 = for _k in 0..<239616 { 0 };
+        initial .tmp = for _k in 0..<QK_K { 0.0 };
+        initial .err2 = 0.0;
+        while b < Q4_TOTAL_BLOCKS;
+        (ns, ntmp) = fill_synth_block(s, 0.12, tmp);
+        nq4 = quantize_q4_k_block(ntmp, q4, b * Q4K_WORDS);
+        ne = if b == 0 {
+            loop i {
+                initial .px = for _k in 0..<QK_K { 0.0 };
+                initial .e2 = err2;
+                while i < QK_K;
+                px1 = set_f(px, i, 1.0);
+                dq = dot_q4_k_block(nq4, 0, px1, 0);
+                diff = dq - at_f(ntmp, i);
+                px' = set_f(px1, i, 0.0);
+                e2' = e2 + diff * diff;
+            }.e2
+        } else { err2 };
+        s' = ns;
+        q4' = nq4;
+        tmp' = ntmp;
+        err2' = ne;
+    };
+    (r.s, r.q4, r.tmp, sqrt(r.err2 / f64(QK_K)))
+}
+
+local init_q6_blocks(seed0: int, tmp0: [f64]) -> ([int], f64) {
+    r = loop b {
+        initial .s = seed0;
+        initial .q6 = for _k in 0..<149248 { 0 };
+        initial .tmp = tmp0;
+        initial .err2 = 0.0;
+        while b < Q6_TOTAL_BLOCKS;
+        (ns, ntmp) = fill_synth_block(s, 0.12, tmp);
+        nq6 = quantize_q6_k_block(ntmp, q6, b * Q6K_WORDS);
+        ne = if b == 0 {
+            loop i {
+                initial .px = for _k in 0..<QK_K { 0.0 };
+                initial .e2 = err2;
+                while i < QK_K;
+                px1 = set_f(px, i, 1.0);
+                dq = dot_q6_k_block(nq6, 0, px1, 0);
+                diff = dq - at_f(ntmp, i);
+                px' = set_f(px1, i, 0.0);
+                e2' = e2 + diff * diff;
+            }.e2
+        } else { err2 };
+        s' = ns;
+        q6' = nq6;
+        tmp' = ntmp;
+        err2' = ne;
+    };
+    (r.q6, sqrt(r.err2 / f64(QK_K)))
+}
+
+local init_model() -> Model {
+    r_emb = loop i {
+        initial .s = 1337421;
+        initial .a = for _k in 0..<65536 { 0.0 };
+        while i < 65536;
+        ns = lcg_next(s);
+        s' = ns;
+        a' = set_f(a, i, (f64(bitAnd(ns, 65535)) / 32768.0 - 1.0) * 0.25);
+    };
+    r_rms = loop i {
+        initial .s = r_emb.s;
+        initial .a = for _k in 0..<2304 { 0.0 };
+        while i < 2304;
+        ns = lcg_next(s);
+        s' = ns;
+        a' = set_f(a, i, 0.85 + f64(bitAnd(ns, 4095)) / 4096.0 * 0.30);
+    };
+    r_rope = loop pos {
+        initial .rc = for _k in 0..<512 { 0.0 };
+        initial .rs = for _k in 0..<512 { 0.0 };
+        while pos < MAX_SEQ;
+        rp = loop p {
+            initial .c_arr = rc;
+            initial .s_arr = rs;
+            while p < HALF_HD;
+            theta = f64(pos) * fast_exp((0.0 - LN_10000) * (f64(p * 2) / f64(HEAD_DIM)));
+            (cv, sv) = fast_sincos(theta);
+            c_arr' = set_f(c_arr, pos * HALF_HD + p, cv);
+            s_arr' = set_f(s_arr, pos * HALF_HD + p, sv);
+        };
+        rc' = rp.c_arr;
+        rs' = rp.s_arr;
+    };
+    (s_q4, q4_arr, tmp_buf, q4_rmse) = init_q4_blocks(r_rms.s);
+    (q6_arr, q6_rmse) = init_q6_blocks(s_q4, tmp_buf);
+    Model(
+        emb: r_emb.a,
+        rms: r_rms.a,
+        rcos: r_rope.rc,
+        rsin: r_rope.rs,
+        q4: q4_arr,
+        q6: q6_arr,
+        q4_rmse:,
+        q6_rmse:,
+    )
+}
+
+local run_gqa_attention(st0: [f64], layer: int, pos: int, inv_sd: f64) -> [f64] {
+    kv_layer = layer * KV_LAYER_STRIDE;
+    s_kv = loop kh {
+        initial .st = st0;
+        while kh < N_KV_HEADS;
+        dst_off = kv_layer + kh * KV_HEAD_STRIDE + pos * HEAD_DIM;
+        st' = loop d {
+            initial .s = st;
+            while d < HEAD_DIM;
+            s1 = set_f(s, 2592 + dst_off + d, at_f(s, 768 + kh * HEAD_DIM + d));
+            s' = set_f(s1, 18976 + dst_off + d, at_f(s1, 896 + kh * HEAD_DIM + d));
+        }.s;
+    }.st;
+    loop qh {
+        initial .st = s_kv;
+        while qh < N_Q_HEADS;
+        kh = qh / GQA_GROUP;
+        k_base = 2592 + kv_layer + kh * KV_HEAD_STRIDE;
+        v_base = 18976 + kv_layer + kh * KV_HEAD_STRIDE;
+        q_base = 512 + qh * HEAD_DIM;
+        sc_r = loop t {
+            initial .s = st;
+            initial .ms = NEG_INF;
+            while t <= pos;
+            dot = loop d {
+                initial .acc = 0.0;
+                while d < HEAD_DIM;
+                acc' = acc + at_f(s, q_base + d) * at_f(s, k_base + t * HEAD_DIM + d);
+            }.acc;
+            sc = dot * inv_sd;
+            s' = set_f(s, 1280 + t, sc);
+            ms' = if sc > ms { sc } else { ms };
+        };
+        sm_r = loop t {
+            initial .s = sc_r.s;
+            initial .sw = 0.0;
+            while t <= pos;
+            wv = fast_exp(at_f(s, 1280 + t) - sc_r.ms);
+            s' = set_f(s, 1280 + t, wv);
+            sw' = sw + wv;
+        };
+        inv_w = 1.0 / sm_r.sw;
+        st' = loop d {
+            initial .s = sm_r.s;
+            while d < HEAD_DIM;
+            acc = loop t {
+                initial .a = 0.0;
+                while t <= pos;
+                a' = a + at_f(s, 1280 + t) * inv_w * at_f(s, v_base + t * HEAD_DIM + d);
+            }.a;
+            s' = set_f(s, 1024 + qh * HEAD_DIM + d, acc);
+        }.s;
+    }.st
+}
+
+local decode_token_step(m: Model, st0: [f64], tok: int, pos: int, inv_sd: f64) -> ([f64], int, f64) {
+    s_emb = loop i {
+        initial .st = st0;
+        while i < D_MODEL;
+        st' = set_f(st, i, at_f(m.emb, tok * D_MODEL + i));
+    }.st;
+    s_layers = loop l {
+        initial .st = s_emb;
+        while l < N_LAYERS;
+        q4b = l * Q4_LAYER_STRIDE;
+        q6b = l * Q6_LAYER_STRIDE;
+        s1 = rms_norm(st, 0, m.rms, l * 512, 256);
+        s2 = q4_k_gemv(m.q4, q4b, D_MODEL, 1, s1, 256, 512);
+        s3 = q4_k_gemv(m.q4, q4b + 256, KV_DIM, 1, s2, 256, 768);
+        s4 = q6_k_gemv(m.q6, q6b, KV_DIM, 1, s3, 256, 896);
+        s5 = apply_rope(s4, 512, N_Q_HEADS, m.rcos, m.rsin, pos);
+        s6 = apply_rope(s5, 768, N_KV_HEADS, m.rcos, m.rsin, pos);
+        s7 = run_gqa_attention(s6, l, pos, inv_sd);
+        s8 = q4_k_gemv(m.q4, q4b + 384, D_MODEL, 1, s7, 1024, 256);
+        s9 = loop i {
+            initial .s = s8;
+            while i < D_MODEL;
+            s' = set_f(s, i, at_f(s, i) + at_f(s, 256 + i));
+        }.s;
+        s10 = rms_norm(s9, 0, m.rms, l * 512 + D_MODEL, 256);
+        s11 = q4_k_gemv(m.q4, q4b + 640, D_FF, 1, s10, 256, 1312);
+        s12 = q4_k_gemv(m.q4, q4b + 1152, D_FF, 1, s11, 256, 1824);
+        s13 = loop i {
+            initial .s = s12;
+            while i < D_FF;
+            g = at_f(s, 1312 + i);
+            sig = 1.0 / (1.0 + fast_exp(0.0 - g));
+            s' = set_f(s, 1312 + i, g * sig * at_f(s, 1824 + i));
+        }.s;
+        s14 = q6_k_gemv(m.q6, q6b + 128, D_MODEL, 2, s13, 1312, 256);
+        st' = loop i {
+            initial .s = s14;
+            while i < D_MODEL;
+            s' = set_f(s, i, at_f(s, i) + at_f(s, 256 + i));
+        }.s;
+    }.st;
+    s_fn = rms_norm(s_layers, 0, m.rms, N_LAYERS * 512, 256);
+    s_lg = q6_k_gemv(m.q6, Q6_LM_OFF, VOCAB, 1, s_fn, 256, 2336);
+    am = loop v {
+        initial .best = 0;
+        initial .best_v = at_f(s_lg, 2336);
+        while v < VOCAB;
+        lv = at_f(s_lg, 2336 + v);
+        better = v > 0 && lv > best_v;
+        best' = if better { v } else { best };
+        best_v' = if better { lv } else { best_v };
+    };
+    (s_lg, am.best, am.best_v)
+}
+
+local run_sequence(m: Model, st0: [f64], acc0: Stats, seq: int, inv_sd: f64) -> ([f64], Stats) {
+    cleared = loop i {
+        initial .st = st0;
+        while i < st.len;
+        st' = st.set(i, 0.0);
+    }.st;
+    p0 = lcg_next(104729 + seq * 7919);
+    res = loop pos {
+        initial .st = cleared;
+        initial .pseed = p0;
+        initial .cur_tok = p0 mod VOCAB;
+        initial .dec = acc0.decoded;
+        initial .tsum = acc0.tok_sum;
+        initial .tlog = acc0.sum_top_logit;
+        initial .hh = acc0.hh;
+        initial .hl = acc0.hl;
+        while pos < MAX_SEQ;
+        (nst, pred_tok, top_logit) = decode_token_step(m, st, cur_tok, pos, inv_sd);
+        in_prefill = pos + 1 < PREFILL_LEN;
+        np = if in_prefill { lcg_next(pseed) } else { pseed };
+        (nhh, nhl) = if in_prefill { (hh, hl) } else { fnv64_mix(hh, hl, 0, pred_tok) };
+        st' = nst;
+        pseed' = np;
+        cur_tok' = if in_prefill { np mod VOCAB } else { pred_tok };
+        dec' = if in_prefill { dec } else { dec + 1 };
+        tsum' = if in_prefill { tsum } else { tsum + pred_tok };
+        tlog' = if in_prefill { tlog } else { tlog + top_logit };
+        hh' = nhh;
+        hl' = nhl;
+    };
+    (h1, l1) = fnv64_range(res.hh, res.hl, res.st, 2336, VOCAB);
+    (h2, l2) = fnv64_range(h1, l1, res.st, 0, D_MODEL);
+    nst = Stats(
+        decoded: res.dec,
+        tok_sum: res.tsum,
+        sum_top_logit: res.tlog,
+        sum_x_norm: acc0.sum_x_norm + l2_norm(res.st, 0, D_MODEL),
+        hh: h2,
+        hl: l2,
+    );
+    (res.st, nst)
+}
+
+local parse_pos_int(s: Utf8String, def_val: int) -> int {
+    bs = s.bytes();
+    r = loop i {
+        initial .acc = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bs[i];
+        d = b >= 48 && b <= 57 && acc <= 100000;
+        acc' = if d { acc * 10 + (b - 48) } else { acc };
+        ok' = d;
+    };
+    if r.ok && r.acc > 0 && r.acc <= 1000000 { r.acc } else { def_val }
+}
+
+/// CLI entrypoint for the GGUF Q4_K_M super-block dequantization + fused GEMV benchmark.
+main(m: MainArgs) -> int {
+    scale = if m.args.len > 1 { parse_pos_int(m.args[1], 1) } else { 1 };
+    n_seqs = SEQS_PER_SCALE * scale;
+    inv_sd = 1.0 / sqrt(f64(HEAD_DIM));
+    model = init_model();
+    st = loop seq {
+        initial .buf = for _i in 0..<35360 { 0.0 };
+        initial .s = Stats();
+        while seq < n_seqs;
+        (buf', s') = run_sequence(model, buf, s, seq, inv_sd);
+    }.s;
+    m.stdout <- "ml_q4_k_m_dequant_gemv scale=${scale} seqs=${n_seqs} layers=${N_LAYERS}"
+        ++ " d=${D_MODEL} ff=${D_FF} q4_blks=${Q4_TOTAL_BLOCKS} q6_blks=${Q6_TOTAL_BLOCKS}"
+        ++ " decoded=${st.decoded}\n"
+        ++ "stats tok_sum=${st.tok_sum} q4_rmse_e6=${round_i64(model.q4_rmse * 1.0e6)}"
+        ++ " q6_rmse_e6=${round_i64(model.q6_rmse * 1.0e6)}"
+        ++ " top_logit_e6=${round_i64(st.sum_top_logit * 1.0e6)}"
+        ++ " x_norm_e6=${round_i64(st.sum_x_norm * 1.0e6)}"
+        ++ " fnv64=${u32_hex(st.hh) ++ u32_hex(st.hl)}\n";
+    0
+}
