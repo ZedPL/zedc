@@ -88,11 +88,13 @@ check_playground_abi() {
   ' "$wasm_path" "$SITE_DIR/runtime/playground_wasm.js"
 }
 
-# D2 validator: checks required staged indexes and verifies every relative href/src and
-# local #anchor across all staged HTML files before atomically replacing docs/site/api/.
+# D2 validator: checks required API indexes, verifies every relative href/src and local #anchor,
+# blocks unsafe URI schemes and stale Rust/host paths, and confirms Playground back-links before
+# atomically replacing docs/site/api/ (or when auditing existing docs/site/api/).
 validate_staged_api_docs() {
   local stage_dir="$1"
   local has_libzed="$2"
+  local mode="${3:-staged}"
   node --input-type=module -e '
     import fs from "node:fs";
     import path from "node:path";
@@ -100,9 +102,12 @@ validate_staged_api_docs() {
     const stageDir = path.resolve(process.argv[1]);
     const siteDir = path.resolve(process.argv[2]);
     const hasLibzed = process.argv[3] === "1";
+    const mode = process.argv[4] || "staged";
 
-    const requiredIndexes = ["index.html", "prelude/index.html", "stdlib/index.html"];
-    if (hasLibzed) requiredIndexes.push("libzed/index.html");
+    const requiredIndexes = mode === "staged"
+      ? ["index.html", "prelude/index.html", "stdlib/index.html"]
+      : ["index.html"];
+    if (mode === "staged" && hasLibzed) requiredIndexes.push("libzed/index.html");
     const errors = [];
     for (const rel of requiredIndexes) {
       const full = path.join(stageDir, rel);
@@ -119,21 +124,43 @@ validate_staged_api_docs() {
         else if (ent.name.endsWith(".html")) htmlFiles.push(full);
       }
     };
-    walk(stageDir);
+    if (fs.existsSync(stageDir)) walk(stageDir);
 
     const idsByFile = new Map();
     const refsByFile = new Map();
     const idRe = /\bid\s*=\s*"([^"]+)"/gi;
     const refRe = /<(?:a|link|script|img)\b[^>]*(?:\bhref|\bsrc)\s*=\s*"([^"]*)"/gi;
+    const staleRustRe = /(?:crates\/zed(?:c|-)|target\/(?:release|debug)\/|cargo\s+(?:build|run|test)|\/(?:home|working_dir)\/)/i;
+    const symLinkRe = /<a\b[^>]*\bclass="[^"]*\b(?:doc-sym-link|zed-doc-link)\b[^"]*"[^>]*\bhref="/i;
+    let totalSymLinks = 0;
 
     for (const file of htmlFiles) {
+      const relSrc = path.relative(stageDir, file).split(path.sep).join("/");
       const txt = fs.readFileSync(file, "utf8");
+      if (staleRustRe.test(txt)) {
+        errors.push(`${relSrc}: stale Rust or host path detected`);
+      }
+      if (symLinkRe.test(txt)) totalSymLinks += 1;
       const ids = new Set();
       for (const m of txt.matchAll(idRe)) ids.add(m[1]);
       idsByFile.set(file, ids);
       const refs = [];
       for (const m of txt.matchAll(refRe)) refs.push(m[1]);
       refsByFile.set(file, refs);
+    }
+
+    const rootIndexPath = path.join(stageDir, "index.html");
+    if (refsByFile.has(rootIndexPath)) {
+      const rootRefs = refsByFile.get(rootIndexPath);
+      if (!rootRefs.some((r) => r === "../index.html" || r.startsWith("../index.html#"))) {
+        errors.push("index.html: missing link back to Playground (../index.html)");
+      }
+      if (mode === "staged" && hasLibzed && !rootRefs.includes("./libzed/index.html")) {
+        errors.push("index.html: missing ./libzed/index.html link");
+      }
+    }
+    if (mode === "existing" && totalSymLinks === 0) {
+      errors.push("existing docs/site/api/ contains 0 clickable [symbol] doc-sym-link hyperlinks");
     }
 
     for (const [file, refs] of refsByFile.entries()) {
@@ -145,7 +172,7 @@ validate_staged_api_docs() {
           errors.push(`${relSrc}: empty href/src attribute`);
           continue;
         }
-        if (low.startsWith("javascript:") || low.startsWith("data:")) {
+        if (low.startsWith("javascript:") || low.startsWith("vbscript:") || low.startsWith("data:")) {
           errors.push(`${relSrc}: unsafe URI scheme in ${rawRef}`);
           continue;
         }
@@ -190,7 +217,7 @@ validate_staged_api_docs() {
       for (const e of errors.slice(0, 40)) console.error(`API_STAGE_VALIDATION_FAIL: ${e}`);
       process.exit(1);
     }
-  ' "$stage_dir" "$SITE_DIR" "$has_libzed"
+  ' "$stage_dir" "$SITE_DIR" "$has_libzed" "$mode"
 }
 
 if [ -n "$PLAYGROUND_WASM" ]; then
@@ -254,19 +281,23 @@ if [ -n "$ZEDC_BIN" ]; then
   fi
 
   if [ ! -f "$API_STAGE/index.html" ]; then
+    SAFE_TAG="${TAG_NAME//&/&amp;}"
+    SAFE_TAG="${SAFE_TAG//</&lt;}"
+    SAFE_TAG="${SAFE_TAG//>/&gt;}"
+    SAFE_TAG="${SAFE_TAG//\"/&quot;}"
     cat > "$API_STAGE/index.html" <<EOF
 <!doctype html>
 <html lang="en">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>ZedPL API Documentation (${TAG_NAME})</title>
+    <title>ZedPL API Documentation (${SAFE_TAG})</title>
     <link rel="stylesheet" href="../styles.css" />
   </head>
   <body>
     <main class="api-index">
-      <h1>ZedPL API Documentation (${TAG_NAME})</h1>
-      <p>Compiled HTML API reference generated by <code>zedc doc</code> for release <code>${TAG_NAME}</code>.</p>
+      <h1>ZedPL API Documentation (${SAFE_TAG})</h1>
+      <p>Compiled HTML API reference generated by <code>zedc doc</code> for release <code>${SAFE_TAG}</code>.</p>
       <ul>
         <li><a href="./prelude/index.html">Zed Prelude</a></li>
         <li><a href="./stdlib/index.html">Zed Standard Library</a></li>
@@ -280,7 +311,7 @@ EOF
   fi
 
   echo "==> Validating staged API indexes and relative links before atomic swap..."
-  validate_staged_api_docs "$API_STAGE" "$HAS_LIBZED" \
+  validate_staged_api_docs "$API_STAGE" "$HAS_LIBZED" "staged" \
     || die "staged API docs failed index/link validation; existing $API_DIR untouched"
 
   if [ -d "$API_DIR" ]; then
@@ -300,7 +331,9 @@ EOF
   fi
   ls -la "$API_DIR"
 else
-  echo "==> --zedc-bin not provided; skipping zedc doc HTML API generation."
+  echo "==> --zedc-bin not provided; verifying existing $API_DIR..."
+  validate_staged_api_docs "$API_DIR" 0 "existing" \
+    || die "existing $API_DIR failed link/hygiene validation"
 fi
 
 # 3. Verify installer byte-identity contract (`docs/site/install.*` == `packaging/install.*`).
