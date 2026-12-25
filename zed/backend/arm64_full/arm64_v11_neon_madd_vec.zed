@@ -1,0 +1,490 @@
+//! Standalone AArch64 (`arm64_full`) `v11` super-optimization pass: NEON 2x-`f64` `LD1`/`FMLA.2D`/`FADDP`
+//! Dot/AXPY loop vectorizer + `MADD`/`FMADD`/`LDP`/`STP` B11-safe peephole (`PortCaps = []`).
+//!
+//! Skips `@cryptosafe` / `#secret` / `MSR DIT` verbatim; enforces S28 Perceus RC and BigInt guards; uses
+//! fail-closed `#invalidInst` encoding (zero sentinel fallback) and symbolic `A64_OP[...]` / `IR_OP[...]`
+//! masks; runs in `$O(B+E)` time; validates transformed IR with `validate_ir_func`.
+
+PortCaps = [];
+
+import arm64_full.consts.{A64_ENC, A64_OP, A64_REG, a64_op_is_direct_branch};
+import arm64_v11_neon_madd_vec_helpers.{
+    V11IrAnalysis,
+    V11LoopKind,
+    V11Reject,
+    V11_CFG,
+    v11_analyze_ir_loop,
+    v11_emit_neon_kernel,
+    v11_enc_inst,
+    v11_get_inst,
+    v11_has_secret_taint,
+    v11_is_b11_barrier,
+    v11_is_reg_dead,
+    v11_reads_gpr,
+    v11_writes_gpr,
+};
+import decode.{decode_word};
+import encode.{ArmInst, mk_inst, words_to_bytes};
+import ir.{IrFunc, validate_ir_func};
+import ir_consts.{IR_OP, VTY};
+import isa_tiers.{fill_i, gi, set_i};
+import neon_fma.{neon_verify_le32};
+
+/// Internal rewrite rule tags for peephole telemetry.
+local RULE = { #none -> 0, #ldp -> 1, #stp -> 2, #madd -> 3, #fmadd -> 4 };
+
+/// Telemetry counters for `arm64_v11_neon_madd_vec` peephole, IR fusion, and NEON vectorization.
+struct Arm64V11NeonMaddStats {
+    madd_fused: int,
+    fmadd_fused: int,
+    ldp_fused: int,
+    stp_fused: int,
+    ir_fmadd_rewritten: int,
+    neon_dot_emitted: bool,
+    neon_axpy_emitted: bool,
+    saved_words: int,
+    skipped_cryptosafe: bool,
+    reverted_invalid: bool,
+}
+
+/// Output of Low-ZIR `FMUL + FADD -> FMADD` pass.
+struct Arm64V11IrOptResult { opt_fn: IrFunc, valid_ir: bool, ir_fmadd_fused: int, skipped_cryptosafe: bool }
+
+/// Output of machine-word `MADD`/`FMADD`/`LDP`/`STP` B11-safe peephole pass.
+struct Arm64V11PeepResult { words: [int], reloc_offs: [int], stats: Arm64V11NeonMaddStats }
+
+/// Output of 2x-`f64` NEON Dot/AXPY loop vectorization.
+struct Arm64V11NeonKernelResult {
+    vectorized: bool,
+    kind: V11LoopKind,
+    reject: V11Reject,
+    words: [int],
+    bytes: [int],
+    uses_ld1: bool,
+    uses_fmla_2d: bool,
+    uses_faddp: bool,
+    skipped_cryptosafe: bool,
+}
+
+/// Unified output of `arm64_v11_neon_madd_superopt`.
+struct Arm64V11SuperOptResult {
+    opt_fn: IrFunc,
+    ir_valid: bool,
+    words: [int],
+    reloc_offs: [int],
+    neon_kernel: Arm64V11NeonKernelResult,
+    stats: Arm64V11NeonMaddStats,
+}
+
+local struct PeepMatch { tag: int, word: int, invalid: bool }
+
+local struct SweepRes { words: [int], o2n: [int], stats: Arm64V11NeonMaddStats, changed: bool, ok: bool }
+
+/// Returns zero-initialized [Arm64V11NeonMaddStats] with [skipped_cs] and [reverted] flags.
+arm64_v11_neon_madd_stats_zero(
+    skipped_cs: bool,
+    reverted: bool,
+) -> Arm64V11NeonMaddStats = Arm64V11NeonMaddStats(
+    madd_fused: 0,
+    fmadd_fused: 0,
+    ldp_fused: 0,
+    stp_fused: 0,
+    ir_fmadd_rewritten: 0,
+    neon_dot_emitted: false,
+    neon_axpy_emitted: false,
+    saved_words: 0,
+    skipped_cryptosafe: skipped_cs,
+    reverted_invalid: reverted,
+);
+
+/// Increments the telemetry counter matching [tag] and adds one saved word.
+local bump_stats(s: Arm64V11NeonMaddStats, tag: int) -> Arm64V11NeonMaddStats = s with {
+    ldp_fused = s.ldp_fused + (if tag == RULE[#ldp] then 1 else 0),
+    stp_fused = s.stp_fused + (if tag == RULE[#stp] then 1 else 0),
+    madd_fused = s.madd_fused + (if tag == RULE[#madd] then 1 else 0),
+    fmadd_fused = s.fmadd_fused + (if tag == RULE[#fmadd] then 1 else 0),
+    saved_words = s.saved_words + 1,
+};
+
+// --- 1. Low-ZIR `$O(V)` `FMUL + FADD -> FMADD` Rewriter (Validated via `validate_ir_func`) ---
+
+/// Increments SSA use count at index [v] when in range.
+local bump_use(u: [int], v: int) -> [int] = if v >= 0 && v < u.len then set_i(u, v, gi(u, v, 0) + 1) else u;
+
+/// Computes exact `$O(V+E)` SSA use counts across operands, call arguments, and phi edge sources.
+local compute_use_counts(fn: IrFunc) -> [int] {
+    u1 = loop i {
+        initial .u = fill_i(fn.ops.len, 0);
+        while i < fn.ops.len;
+        u' = bump_use(bump_use(bump_use(u, gi(fn.a0, i, -1)), gi(fn.a1, i, -1)), gi(fn.a2, i, -1));
+    }.u;
+    u2 = loop k {
+        initial .u = u1;
+        while k < fn.call_args.len;
+        u' = bump_use(u, gi(fn.call_args, k, -1));
+    }.u;
+    loop k {
+        initial .u = u2;
+        while k < fn.edge_srcs.len;
+        u' = bump_use(u, gi(fn.edge_srcs, k, -1));
+    }.u
+}
+
+/// Builds an [Arm64V11IrOptResult] record.
+local mk_ir_r(f: IrFunc, v: bool, n: int, cs: bool) -> Arm64V11IrOptResult = Arm64V11IrOptResult(
+    opt_fn: f,
+    valid_ir: v,
+    ir_fmadd_fused: n,
+    skipped_cryptosafe: cs,
+);
+
+/// Rewrites same-block single-use `FMUL + FADD` pairs into `IR_OP[#fmadd]` and validates with
+/// `validate_ir_func`.
+arm64_v11_opt_ir_fmadd(fn: IrFunc, allow_approx_fp: bool) -> Arm64V11IrOptResult {
+    if fn.cryptosafe || v11_has_secret_taint(fn) { mk_ir_r(fn, true, 0, true) } else if validate_ir_func(fn)
+        != 0 { mk_ir_r(fn, false, 0, false) } else if !allow_approx_fp { mk_ir_r(fn, true, 0, false) } else {
+        uses = compute_use_counts(fn);
+        st = loop i {
+            initial .ops = fn.ops;
+            initial .a0 = fn.a0;
+            initial .a1 = fn.a1;
+            initial .a2 = fn.a2;
+            initial .fused = 0;
+            while i < fn.ops.len;
+            if gi(ops, i, -1) == IR_OP[#fadd] && gi(fn.vty, i, -1) == VTY[#f64] {
+                (lhs, rhs, b) = (gi(a0, i, -1), gi(a1, i, -1), gi(fn.blk, i, -1));
+                lm = lhs >= 0
+                    && gi(ops, lhs, -1) == IR_OP[#fmul]
+                    && gi(fn.blk, lhs, -1) == b
+                    && gi(uses, lhs, 0) == 1;
+                rm = !lm
+                    && rhs >= 0
+                    && gi(ops, rhs, -1) == IR_OP[#fmul]
+                    && gi(fn.blk, rhs, -1) == b
+                    && gi(uses, rhs, 0) == 1;
+                if lm || rm {
+                    (mi, addend) = if lm then (lhs, rhs) else (rhs, lhs);
+                    ops' = set_i(ops, i, IR_OP[#fmadd]);
+                    a0' = set_i(a0, i, gi(fn.a0, mi, -1));
+                    a1' = set_i(a1, i, gi(fn.a1, mi, -1));
+                    a2' = set_i(a2, i, addend);
+                    fused' = fused + 1;
+                };
+            };
+        };
+        cand = fn with { ops = st.ops, a0 = st.a0, a1 = st.a1, a2 = st.a2 };
+        if st.fused == 0 { mk_ir_r(fn, true, 0, false) } else if validate_ir_func(cand) == 0 {
+            mk_ir_r(cand, true, st.fused, false)
+        } else { mk_ir_r(fn, false, 0, false) }
+    }
+}
+
+// --- 2. Fail-Closed Machine-Word Peephole (`MADD`, `FMADD`, `LDP`/`STP` + B11 Hop) ---
+
+/// Constructs a no-match [PeepMatch] marker.
+local no_m() -> PeepMatch = PeepMatch(tag: RULE[#none], word: 0, invalid: false);
+
+/// Wraps a fail-closed `#invalidInst` encoding into a [PeepMatch].
+local wrap_m(tag: int, enc: int | #invalidInst) -> PeepMatch = match enc {
+    #invalidInst -> PeepMatch(tag: RULE[#none], word: 0, invalid: true),
+    w -> PeepMatch(tag:, word: w, invalid: false),
+};
+
+/// Returns `true` iff all 3 GPR operands of [d] are non-SP architectural registers (`<= 30`).
+local is_gpr3(d: ArmInst) -> bool = d.rd <= V11_CFG[#max_gpr_id]
+    && d.rn <= V11_CFG[#max_gpr_id]
+    && d.rm <= V11_CFG[#max_gpr_id];
+
+/// Tries to fuse adjacent `LDR`/`LDUR` -> `LDP` or `STR`/`STUR` -> `STP` within `[-512, 504]`.
+local try_ldp_stp(a: ArmInst, b: ArmInst) -> PeepMatch {
+    is_ld = (a.op == A64_OP[#ldr_uoff] || a.op == A64_OP[#ldur])
+        && (b.op == A64_OP[#ldr_uoff] || b.op == A64_OP[#ldur]);
+    is_st = (a.op == A64_OP[#str_uoff] || a.op == A64_OP[#stur])
+        && (b.op == A64_OP[#str_uoff] || b.op == A64_OP[#stur]);
+    (s8, diff) = (V11_CFG[#word_bytes], b.imm - a.imm);
+    if !is_ld && !is_st || a.rn != b.rn || diff != s8 && diff != 0 - s8 { no_m() } else {
+        (off, rt1, rt2) = if diff == s8 then (a.imm, a.rd, b.rd) else (b.imm, b.rd, a.rd);
+        bad_off = off mod s8 != 0 || off < V11_CFG[#pair_min] || off > V11_CFG[#pair_max];
+        bad_ld = is_ld && (rt1 == rt2 || a.rn != A64_REG[#sp] && (a.rd == a.rn || b.rd == a.rn));
+        if bad_off || bad_ld { no_m() } else {
+            op = if is_ld then A64_OP[#ldp_off] else A64_OP[#stp_off];
+            wrap_m(
+                if is_ld then RULE[#ldp] else RULE[#stp],
+                v11_enc_inst(mk_inst(op, rt1, a.rn, 0, rt2, off, 0, 0)),
+            )
+        }
+    }
+}
+
+/// Checks B11 safety for hopping pure ALU [mid] across memory pair `([a], [b])`.
+local can_hop_b11(mid: ArmInst, a: ArmInst, b: ArmInst) -> bool = !v11_is_b11_barrier(mid.op)
+    && (a.rn == A64_REG[#sp] && mid.rd != A64_REG[#sp] || a.rn != A64_REG[#sp] && !v11_writes_gpr(mid, a.rn))
+    && !v11_reads_gpr(mid, a.rd)
+    && !v11_writes_gpr(mid, a.rd)
+    && !v11_reads_gpr(mid, b.rd)
+    && !v11_writes_gpr(mid, b.rd);
+
+/// Tries to fuse `MUL + ADD -> MADD` or (`allow_approx_fp`) `FMUL + FADD -> FMADD`.
+local try_madd_fmadd(insts: [ArmInst], i: int, approx_fp: bool) -> PeepMatch {
+    (a, b) = (v11_get_inst(insts, i), v11_get_inst(insts, i + 1));
+    uses_a = (b.rn == a.rd || b.rm == a.rd) && b.rn != b.rm;
+    if a.op == A64_OP[#mul]
+        && b.op == A64_OP[#add_reg]
+        && b.shift == 0
+        && is_gpr3(a)
+        && is_gpr3(b)
+        && uses_a
+        && (b.rd == a.rd || v11_is_reg_dead(insts, i + 2, false, a.rd)) {
+        xa = if b.rn == a.rd then b.rm else b.rn;
+        wrap_m(RULE[#madd], v11_enc_inst(mk_inst(A64_OP[#madd], b.rd, a.rn, a.rm, xa, 0, 0, 0)))
+    } else if approx_fp
+        && a.op == A64_OP[#fmul_d]
+        && b.op == A64_OP[#fadd_d]
+        && uses_a
+        && (b.rd == a.rd || v11_is_reg_dead(insts, i + 2, true, a.rd)) {
+        da = if b.rn == a.rd then b.rm else b.rn;
+        wrap_m(RULE[#fmadd], v11_enc_inst(mk_inst(A64_OP[#fmadd_d], b.rd, a.rn, a.rm, da, 0, 0, 0)))
+    } else { no_m() }
+}
+
+/// Decodes [words] in `$O(N)`, collecting branch targets, relocation barriers, `MSR DIT`, and decode
+/// validity.
+local decode_barriers(words: [int], reloc_offs: [int]) -> ([ArmInst], [int], [int], bool, bool) {
+    n = words.len;
+    st = loop i {
+        initial .ds: [ArmInst] = [];
+        initial .btgt = fill_i(n, 0);
+        initial .has_dit = false;
+        initial .all_ok = true;
+        while i < n;
+        d = decode_word(gi(words, i, -1));
+        ti = i + d.imm div A64_ENC[#insn_bytes];
+        ds*.push(d);
+        btgt' = if a64_op_is_direct_branch(d.op) && ti >= 0 && ti < n then set_i(btgt, ti, 1) else btgt;
+        has_dit' = has_dit || d.op == A64_OP[#msr_dit];
+        all_ok' = all_ok && d.op != A64_OP[#invalid];
+    };
+    rbar = loop k {
+        initial .rb = fill_i(n, 0);
+        while k < reloc_offs.len;
+        ri = gi(reloc_offs, k, -1) div A64_ENC[#insn_bytes];
+        rb' = if ri >= 0 && ri < n then set_i(rb, ri, 1) else rb;
+    }.rb;
+    (st.ds, st.btgt, rbar, st.has_dit, st.all_ok)
+}
+
+/// Remaps all direct branches in [out] using [o2n], failing closed on `#invalidInst`.
+local remap_branches(out: [int], src: [int], o2n: [int], old_n: int) -> ([int], bool) = if out.len == old_n {
+    (out, true)
+} else {
+    st = loop k {
+        initial .res: [int] = [];
+        initial .ok = true;
+        while k < out.len && ok;
+        w = gi(out, k, -1);
+        d = decode_word(w);
+        if a64_op_is_direct_branch(d.op) {
+            ot = gi(src, k, k) + d.imm div A64_ENC[#insn_bytes];
+            nt = if ot < 0 then ot else if ot <= old_n then gi(o2n, ot, out.len) else ot + (out.len - old_n);
+            enc = v11_enc_inst(
+                mk_inst(d.op, d.rd, d.rn, 0, 0, (nt - k) * A64_ENC[#insn_bytes], d.cond, d.shift),
+            );
+            if enc is int {
+                res*.push(enc);
+            } else {
+                ok' = false;
+            };
+        } else {
+            res*.push(w);
+        };
+    };
+    (st.res, st.ok)
+};
+
+/// Remaps byte relocation offsets [offs] through old-to-new instruction map [o2n].
+local remap_relocs(offs: [int], o2n: [int], new_n: int) -> [int] = loop k {
+    initial .out: [int] = [];
+    while k < offs.len;
+    oi = gi(offs, k, 0) div A64_ENC[#insn_bytes];
+    out*.push((if oi >= 0 && oi < o2n.len then gi(o2n, oi, new_n) else oi) * A64_ENC[#insn_bytes]);
+}.out;
+
+/// Executes one linear `$O(N)` peephole sweep over [words].
+local run_peep_sweep(
+    words: [int],
+    reloc_offs: [int],
+    approx_fp: bool,
+    s0: Arm64V11NeonMaddStats,
+) -> SweepRes {
+    n = words.len;
+    (ds, btgt, rbar, _dit, _ok) = decode_barriers(words, reloc_offs);
+    st = loop {
+        initial i = 0;
+        initial .out: [int] = [];
+        initial .src: [int] = [];
+        initial .o2n = fill_i(n + 1, 0);
+        initial .stats = s0;
+        initial .chg = false;
+        initial .bad = false;
+        while i < n && !bad;
+        cur = out.len;
+        r0 = gi(rbar, i, 0) == 0;
+        f1 = i + 1 < n && gi(rbar, i + 1, 0) == 0 && gi(btgt, i + 1, 0) == 0;
+        f2 = i + 2 < n && gi(rbar, i + 2, 0) == 0 && gi(btgt, i + 2, 0) == 0;
+        m1 = if r0 && f1 then try_ldp_stp(v11_get_inst(ds, i), v11_get_inst(ds, i + 1)) else no_m();
+        m = if m1.tag == RULE[#none] && !m1.invalid && r0 && f1 then try_madd_fmadd(ds, i, approx_fp) else m1;
+        mh = if m.tag == RULE[#none]
+            && !m.invalid
+            && r0
+            && f1
+            && f2
+            && can_hop_b11(v11_get_inst(ds, i + 1), v11_get_inst(ds, i), v11_get_inst(ds, i + 2)) {
+            try_ldp_stp(v11_get_inst(ds, i), v11_get_inst(ds, i + 2))
+        } else { no_m() };
+        if m.invalid || mh.invalid {
+            bad' = true;
+        } else if m.tag != RULE[#none] {
+            o2n' = set_i(set_i(o2n, i, cur), i + 1, cur);
+            out*.push(m.word);
+            src*.push(i);
+            stats' = bump_stats(stats, m.tag);
+            chg' = true;
+            i' = i + 2;
+        } else if mh.tag != RULE[#none] {
+            (mw, is_ld) = (gi(words, i + 1, -1), mh.tag == RULE[#ldp]);
+            out' = if is_ld then out.push(mh.word).push(mw) else out.push(mw).push(mh.word);
+            src' = if is_ld then src.push(i).push(i + 1) else src.push(i + 1).push(i);
+            o2n' = set_i(set_i(set_i(o2n, i, cur), i + 1, if is_ld then cur + 1 else cur), i + 2, cur);
+            stats' = bump_stats(stats, mh.tag);
+            chg' = true;
+            i' = i + 3;
+        } else {
+            o2n' = set_i(o2n, i, cur);
+            out*.push(gi(words, i, -1));
+            src*.push(i);
+            i' = i + 1;
+        };
+    };
+    if st.bad { SweepRes(words:, o2n: st.o2n, stats: s0, changed: false, ok: false) } else {
+        o2n_f = set_i(st.o2n, n, st.out.len);
+        (remapped, rok) = remap_branches(st.out, st.src, o2n_f, n);
+        SweepRes(words: remapped, o2n: o2n_f, stats: st.stats, changed: st.chg, ok: rok)
+    }
+}
+
+/// Runs up to 2 B11-safe peephole passes (`MADD`, `FMADD`, `LDP`/`STP`), skipping `@cryptosafe` verbatim.
+arm64_v11_peephole_words(
+    words: [int],
+    reloc_offs: [int],
+    allow_approx_fp: bool,
+    cryptosafe: bool,
+) -> Arm64V11PeepResult {
+    (_ds, _bt, _rb, has_dit, all_ok) = decode_barriers(words, reloc_offs);
+    if cryptosafe || has_dit {
+        Arm64V11PeepResult(words:, reloc_offs:, stats: arm64_v11_neon_madd_stats_zero(true, false))
+    } else if !all_ok {
+        Arm64V11PeepResult(words:, reloc_offs:, stats: arm64_v11_neon_madd_stats_zero(false, true))
+    } else {
+        st = loop pass {
+            initial .ws = words;
+            initial .ro = reloc_offs;
+            initial .stats = arm64_v11_neon_madd_stats_zero(false, false);
+            initial .cont = true;
+            initial .reverted = false;
+            while pass < V11_CFG[#max_passes] && cont;
+            sw = run_peep_sweep(ws, ro, allow_approx_fp, stats);
+            if !sw.ok {
+                reverted' = true;
+                cont' = false;
+            } else if !sw.changed {
+                cont' = false;
+            } else {
+                ws' = sw.words;
+                ro' = remap_relocs(ro, sw.o2n, sw.words.len);
+                stats' = sw.stats;
+            };
+        };
+        if st.reverted {
+            Arm64V11PeepResult(words:, reloc_offs:, stats: arm64_v11_neon_madd_stats_zero(false, true))
+        } else { Arm64V11PeepResult(words: st.ws, reloc_offs: st.ro, stats: st.stats) }
+    }
+}
+
+// --- 3. 2x-`f64` NEON Dot Product (`LD1`/`FMLA.2D`/`FADDP`) & AXPY (`DUP`/`LD1`/`FMLA.2D`/`ST1`) ---
+
+/// Builds a fallback [Arm64V11NeonKernelResult] preserving [fallback_words] verbatim.
+local mk_fb(reject: V11Reject, ws: [int], cs: bool) -> Arm64V11NeonKernelResult = Arm64V11NeonKernelResult(
+    vectorized: false,
+    kind: #none,
+    reject:,
+    words: ws,
+    bytes: words_to_bytes(ws),
+    uses_ld1: false,
+    uses_fmla_2d: false,
+    uses_faddp: false,
+    skipped_cryptosafe: cs,
+);
+
+/// Analyzes [fn] in `$O(B+E)` and emits a 2x-`f64` NEON Dot/AXPY kernel, or reverts to [fallback_words].
+arm64_v11_vectorize_f64_loop(
+    fn: IrFunc,
+    fallback_words: [int],
+    allow_approx_fp: bool,
+) -> Arm64V11NeonKernelResult {
+    ana: V11IrAnalysis = v11_analyze_ir_loop(fn, allow_approx_fp);
+    if ana.kind == #none { mk_fb(ana.reject, fallback_words, ana.reject == #cryptosafeSkipped) } else {
+        is_dot = ana.kind == #dotF64;
+        em = v11_emit_neon_kernel(is_dot);
+        if em is [int] && neon_verify_le32(em, words_to_bytes(em)) {
+            Arm64V11NeonKernelResult(
+                vectorized: true,
+                kind: ana.kind,
+                reject: #none,
+                words: em,
+                bytes: words_to_bytes(em),
+                uses_ld1: true,
+                uses_fmla_2d: true,
+                uses_faddp: is_dot,
+                skipped_cryptosafe: false,
+            )
+        } else { mk_fb(#unsupportedKernel, fallback_words, false) }
+    }
+}
+
+// --- 4. Unified Super-Optimization Entrypoint ---
+
+/// Runs IR `FMADD` fusion, 2x-`f64` NEON Dot/AXPY vectorization, and `MADD`/`FMADD`/`LDP`/`STP` peephole.
+arm64_v11_neon_madd_superopt(
+    fn: IrFunc,
+    words: [int],
+    reloc_offs: [int],
+    allow_approx_fp: bool,
+) -> Arm64V11SuperOptResult {
+    if fn.cryptosafe || v11_has_secret_taint(fn) {
+        Arm64V11SuperOptResult(
+            opt_fn: fn,
+            ir_valid: validate_ir_func(fn) == 0,
+            words:,
+            reloc_offs:,
+            neon_kernel: mk_fb(#cryptosafeSkipped, words, true),
+            stats: arm64_v11_neon_madd_stats_zero(true, false),
+        )
+    } else {
+        ir_res = arm64_v11_opt_ir_fmadd(fn, allow_approx_fp);
+        nk = arm64_v11_vectorize_f64_loop(ir_res.opt_fn, words, allow_approx_fp);
+        peep = arm64_v11_peephole_words(words, reloc_offs, allow_approx_fp, false);
+        st = peep.stats with {
+            ir_fmadd_rewritten = ir_res.ir_fmadd_fused,
+            neon_dot_emitted = nk.vectorized && nk.kind == #dotF64,
+            neon_axpy_emitted = nk.vectorized && nk.kind == #axpyF64,
+        };
+        Arm64V11SuperOptResult(
+            opt_fn: ir_res.opt_fn,
+            ir_valid: ir_res.valid_ir,
+            words: peep.words,
+            reloc_offs: peep.reloc_offs,
+            neon_kernel: nk,
+            stats: st,
+        )
+    }
+}

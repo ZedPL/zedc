@@ -1,0 +1,496 @@
+//! Pure-Zed helpers for `arm64_v11_neon_madd_vec.zed`: symbolic AArch64 register/B11 predicates, fail-closed
+//! `#invalidInst` NEON/scalar encoders, and `$O(B+E)` Low-ZIR S28/BigInt/alias legality analysis
+//! (`PortCaps = []`).
+
+PortCaps = [];
+
+import arm64_full.consts.{
+    A64_COND,
+    A64_ENC,
+    A64_OP,
+    A64_REG,
+    a64_op_is_gpr_mem,
+    a64_op_is_gpr_pair_load,
+    a64_op_writes_fp_rd,
+    a64_op_writes_gpr_rd,
+};
+import encode.{ArmInst, encode_inst, mk_inst};
+import ir.{IrFunc, ir_op_is_call, validate_ir_func};
+import ir_consts.{IR_OP, IR_RC, VTY, ir_op_is_checked_int};
+import isa_tiers.{gi, tier_has_features};
+import neon_fma.{NEON_FMA_MASK, enc_dup_2d_d0, enc_eor_16b, enc_fmla_2d, enc_ld1_2d, enc_st1_2d};
+import peephole_neon.{enc_f64x2_faddp_d};
+
+/// Symbolic configuration and architectural bounds for ARM64 v11 NEON/MADD/LDP/STP optimization.
+V11_CFG = {
+    #lanes_f64 -> 2,
+    #word_bytes -> 8,
+    #pair_min -> -512,
+    #pair_max -> 504,
+    #scan_limit -> 24,
+    #max_passes -> 2,
+    #shl_f64 -> 3,
+    #max_gpr_id -> 30,
+    #max_fp_id -> 31,
+    #fp_caller_lo -> 16,
+    #gpr_ret_hi -> 1,
+    #gpr_arg_hi -> 7,
+    #gpr_scratch_lo -> 8,
+    #gpr_scratch_hi -> 17,
+    #fast_ptr_floor -> 4096,
+};
+
+/// Recognized 2x-`f64` NEON inner-loop kernel kinds.
+type V11LoopKind = #dotF64 | #axpyF64 | #none;
+
+/// Fail-closed rejection codes for 2x-`f64` NEON vectorization and IR analysis.
+type V11Reject = #none
+    | #cryptosafeSkipped
+    | #invalidIr
+    | #unsupportedFeature
+    | #rcDropHazard
+    | #bigintUnguarded
+    | #aliasingHazard
+    | #noCountedLoop
+    | #nonUnitStride
+    | #disqualifyingOp
+    | #unsupportedKernel;
+
+/// Result of `$O(B+E)` Low-ZIR loop and safety analysis.
+struct V11IrAnalysis { kind: V11LoopKind, reject: V11Reject, hdr: int, latch: int }
+
+local struct BodyScan {
+    disqual: bool,
+    non_unit: bool,
+    unit_seen: bool,
+    alias_haz: bool,
+    rc_haz: bool,
+    big_haz: bool,
+    loads: int,
+    stores: int,
+    fmul_n: int,
+    fadd_n: int,
+    fmadd_n: int,
+    inv_fp: int,
+    f64_phi: int,
+    elem_vty: int,
+    ld_b0: int,
+    st_b: int,
+}
+
+/// Converts a `#invalidReg`-typed encoder result into fail-closed `int | #invalidInst`.
+local map_enc_reg(r: int | #invalidReg) -> int | #invalidInst = match r {
+    #invalidReg -> #invalidInst,
+    w -> w,
+};
+
+/// Encodes one scalar/memory [ArmInst], failing closed with `#invalidInst`.
+v11_enc_inst(inst: ArmInst) -> int | #invalidInst {
+    if inst.op == A64_OP[#invalid] { #invalidInst } else {
+        w = encode_inst(inst);
+        if w < 0 then #invalidInst else w
+    }
+}
+
+/// Encodes NEON `LD1 {Vt.2D}, [Xn]` (or post-index `#16`), failing closed with `#invalidInst`.
+v11_enc_ld1_2d(vt: int, xn: int, post: bool) -> int | #invalidInst = map_enc_reg(enc_ld1_2d(vt, xn, post));
+
+/// Encodes NEON `ST1 {Vt.2D}, [Xn]` (or post-index `#16`), failing closed with `#invalidInst`.
+v11_enc_st1_2d(vt: int, xn: int, post: bool) -> int | #invalidInst = map_enc_reg(enc_st1_2d(vt, xn, post));
+
+/// Encodes NEON `FMLA Vd.2D, Vn.2D, Vm.2D`, failing closed with `#invalidInst`.
+v11_enc_fmla_2d(vd: int, vn: int, vm: int) -> int | #invalidInst = map_enc_reg(enc_fmla_2d(vd, vn, vm));
+
+/// Encodes NEON horizontal reduction `FADDP Dd, Vn.2D`, failing closed with `#invalidInst`.
+v11_enc_faddp_d(dd: int, vn: int) -> int | #invalidInst {
+    r = enc_f64x2_faddp_d(dd, vn);
+    if r is int { r } else { #invalidInst }
+}
+
+/// Returns `true` iff [op] is a floating-point memory load or store opcode.
+v11_is_fp_mem_op(op: int) -> bool = op >= A64_OP[#ldr_d_uoff] && op <= A64_OP[#ldp_d_post];
+
+/// Returns `true` iff [op] is a control-flow, call, trap, or `MSR DIT` opcode.
+v11_is_ctrl_or_sync_op(op: int) -> bool = op >= A64_OP[#b] && op <= A64_OP[#msr_dit];
+
+/// Returns `true` iff [op] is a B11 memory-ordering barrier (any memory, call, branch, or unknown op).
+v11_is_b11_barrier(op: int) -> bool = op < 0
+    || a64_op_is_gpr_mem(op)
+    || v11_is_fp_mem_op(op)
+    || v11_is_ctrl_or_sync_op(op);
+
+/// Returns `true` iff [op] reads `rn` as a single GPR source operand.
+local op_reads_rn(op: int) -> bool = op >= A64_OP[#add_imm] && op <= A64_OP[#cmp_imm]
+    || op == A64_OP[#ldr_uoff]
+    || op == A64_OP[#ldur]
+    || op == A64_OP[#ldp_post]
+    || op == A64_OP[#ldp_off]
+    || op == A64_OP[#scvtf_dx]
+    || op == A64_OP[#fmov_dx]
+    || v11_is_fp_mem_op(op)
+    || op >= A64_OP[#clz_x] && op <= A64_OP[#rev_x]
+    || op == A64_OP[#br]
+    || op == A64_OP[#ubfx]
+    || op == A64_OP[#sbfx];
+
+/// Returns `true` iff [op] reads both `rn` and `rm` as GPR source operands.
+local op_reads_rn_rm(op: int) -> bool = op >= A64_OP[#add_reg] && op <= A64_OP[#cmp_reg]
+    || op == A64_OP[#mul]
+    || op >= A64_OP[#sdiv] && op <= A64_OP[#csel]
+    || op == A64_OP[#ldr_reg]
+    || op >= A64_OP[#bic_reg] && op <= A64_OP[#csinc]
+    || op == A64_OP[#extr];
+
+/// Returns `true` iff decoded instruction [d] reads architectural GPR [r].
+v11_reads_gpr(d: ArmInst, r: int) -> bool {
+    op = d.op;
+    if r < 0 || r > V11_CFG[#max_gpr_id] { false } else if op < 0 { true } else if op == A64_OP[#bl]
+        || op == A64_OP[#blr] { r <= V11_CFG[#gpr_arg_hi] || op == A64_OP[#blr] && d.rn == r } else if op
+        == A64_OP[#ret] { r <= V11_CFG[#gpr_ret_hi] || d.rn == r } else if op == A64_OP[#movk] {
+        d.rd == r
+    } else if op == A64_OP[#str_uoff] || op == A64_OP[#stur] { d.rd == r || d.rn == r } else if op
+        == A64_OP[#str_reg] { d.rd == r || d.rn == r || d.rm == r } else if op == A64_OP[#stp_off]
+        || op == A64_OP[#stp_pre] { d.rd == r || d.ra == r || d.rn == r } else if op == A64_OP[#madd] {
+        d.rn == r || d.rm == r || d.ra == r
+    } else if op == A64_OP[#cbz] || op == A64_OP[#cbnz] { d.rd == r } else if op == A64_OP[#neg] {
+        d.rm == r
+    } else if op_reads_rn(op) { d.rn == r } else if op_reads_rn_rm(op) { d.rn == r || d.rm == r } else {
+        false
+    }
+}
+
+/// Returns `true` iff decoded instruction [d] unconditionally overwrites architectural GPR [r].
+v11_writes_gpr(d: ArmInst, r: int) -> bool = r >= 0
+    && r <= V11_CFG[#max_gpr_id]
+    && (a64_op_writes_gpr_rd(d.op) && d.op != A64_OP[#movk] && d.rd == r
+        || a64_op_is_gpr_pair_load(d.op) && (d.rd == r || d.ra == r));
+
+/// Returns `true` iff decoded instruction [d] reads architectural FP/SIMD register [r].
+v11_reads_fp(d: ArmInst, r: int) -> bool {
+    op = d.op;
+    if r < 0 || r > V11_CFG[#max_fp_id] { false } else if op < 0 { true } else if op == A64_OP[#bl]
+        || op == A64_OP[#blr]
+        || op == A64_OP[#ret] { r <= V11_CFG[#gpr_arg_hi] } else if op >= A64_OP[#fadd_d]
+        && op <= A64_OP[#fdiv_d]
+        || op == A64_OP[#fcmp_d]
+        || op == A64_OP[#tbl_16b]
+        || op == A64_OP[#pmull_1d] { d.rn == r || d.rm == r } else if op == A64_OP[#fmadd_d] {
+        d.rn == r || d.rm == r || d.ra == r
+    } else if op == A64_OP[#sdot_4s] { d.rd == r || d.rn == r || d.rm == r } else if op >= A64_OP[#fsqrt_d]
+        && op <= A64_OP[#fmov_dd]
+        || op == A64_OP[#fcvtzs_xd]
+        || op == A64_OP[#fmov_xd]
+        || op >= A64_OP[#cnt_8b] && op <= A64_OP[#umov_w_b] { d.rn == r } else if op == A64_OP[#str_d_uoff] {
+        d.rd == r
+    } else if op == A64_OP[#stp_d_pre] { d.rd == r || d.ra == r } else { false }
+}
+
+/// Returns `true` iff decoded instruction [d] unconditionally overwrites FP/SIMD register [r].
+v11_writes_fp(d: ArmInst, r: int) -> bool = r >= 0
+    && r <= V11_CFG[#max_fp_id]
+    && (a64_op_writes_fp_rd(d.op) && d.op != A64_OP[#sdot_4s] && d.rd == r
+        || d.op == A64_OP[#ldp_d_post] && (d.rd == r || d.ra == r));
+
+/// Safely fetches decoded [ArmInst] at [idx], returning an invalid marker on out-of-bounds.
+v11_get_inst(insts: [ArmInst], idx: int) -> ArmInst {
+    inv = ArmInst(op: A64_OP[#invalid], rd: 0, rn: 0, rm: 0, ra: 0, imm: 0, cond: 0, shift: 0);
+    if idx >= 0 && idx < insts.len { insts[idx] else #outOfBounds -> inv } else { inv }
+}
+
+/// Bounded linear liveness check proving GPR (`!is_fp`) or FP (`is_fp`) register [r] is dead from [start].
+v11_is_reg_dead(insts: [ArmInst], start: int, is_fp: bool, r: int) -> bool {
+    max_r = if is_fp then V11_CFG[#max_fp_id] else V11_CFG[#max_gpr_id];
+    if r < 0 || r > max_r { false } else {
+        loop step {
+            initial idx = start;
+            initial .dead = false;
+            initial .done = false;
+            while !done && step < V11_CFG[#scan_limit];
+            if idx < 0 || idx >= insts.len {
+                done' = true;
+            } else {
+                d = v11_get_inst(insts, idx);
+                rd = if is_fp then v11_reads_fp(d, r) else v11_reads_gpr(d, r);
+                is_call = d.op == A64_OP[#bl] || d.op == A64_OP[#blr];
+                wr = if is_fp {
+                    v11_writes_fp(d, r) || (is_call || d.op == A64_OP[#ret]) && r >= V11_CFG[#fp_caller_lo]
+                } else {
+                    v11_writes_gpr(d, r)
+                        || d.op == A64_OP[#ret] && r > V11_CFG[#gpr_ret_hi] && r <= V11_CFG[#gpr_scratch_hi]
+                        || is_call && r >= V11_CFG[#gpr_scratch_lo] && r <= V11_CFG[#gpr_scratch_hi]
+                };
+                if rd {
+                    done' = true;
+                } else if wr {
+                    dead' = true;
+                    done' = true;
+                } else if d.op == A64_OP[#b] {
+                    ti = idx + d.imm div A64_ENC[#insn_bytes];
+                    if d.imm != 0 && ti >= 0 && ti < insts.len {
+                        idx' = ti;
+                    } else {
+                        done' = true;
+                    };
+                } else if v11_is_ctrl_or_sync_op(d.op) {
+                    done' = true;
+                } else {
+                    idx' = idx + 1;
+                };
+            };
+        }.dead
+    }
+}
+
+/// Returns `true` iff any SSA instruction in [fn] carries `#secret` taint.
+v11_has_secret_taint(fn: IrFunc) -> bool = loop i {
+    initial .sec = false;
+    while i < fn.is_secret.len && !sec;
+    sec' = gi(fn.is_secret, i, 0) != 0;
+}.sec;
+
+/// Finds the first natural loop backedge `(hdr, latch)` in `$O(V)` time, or `(-1, -1)` if none.
+v11_find_loop_bounds(fn: IrFunc) -> (int, int) {
+    st = loop i {
+        initial .hdr = -1;
+        initial .latch = -1;
+        while i < fn.ops.len && hdr < 0;
+        (op, b) = (gi(fn.ops, i, -1), gi(fn.blk, i, -1));
+        if op == IR_OP[#jmp] && gi(fn.a0, i, -1) >= 0 && gi(fn.a0, i, -1) <= b {
+            hdr' = gi(fn.a0, i, -1);
+            latch' = b;
+        } else if op == IR_OP[#br_if] {
+            (t1, t2) = (gi(fn.a1, i, -1), gi(fn.a2, i, -1));
+            if t1 >= 0 && t1 <= b {
+                hdr' = t1;
+                latch' = b;
+            } else if t2 >= 0 && t2 <= b {
+                hdr' = t2;
+                latch' = b;
+            };
+        };
+    };
+    (st.hdr, st.latch)
+}
+
+/// Checks if [fn] has an S28 RC drop hazard (`#rc_op` in loop or across `select`/`block_param`).
+v11_has_s28_rc_hazard(fn: IrFunc, hdr: int, latch: int) -> bool = loop i {
+    initial .haz = false;
+    initial .seen = false;
+    while i < fn.ops.len && !haz;
+    (op, b) = (gi(fn.ops, i, -1), gi(fn.blk, i, -1));
+    if op == IR_OP[#select] || op == IR_OP[#block_param] {
+        seen' = true;
+    };
+    if op == IR_OP[#rc_op] && (b >= hdr && b <= latch || seen && gi(fn.imm, i, -1) == IR_RC[#dec]) {
+        haz' = true;
+    };
+}.haz;
+
+/// Returns `true` iff [op] disqualifies inner-loop NEON vectorization.
+local is_disqual_ir_op(op: int) -> bool = ir_op_is_call(op)
+    || op >= IR_OP[#tail_call_direct] && op <= IR_OP[#tail_call_indirect]
+    || op == IR_OP[#fdiv]
+    || op == IR_OP[#fsqrt]
+    || op == IR_OP[#sdiv]
+    || op == IR_OP[#wipe]
+    || op == IR_OP[#switch]
+    || op == IR_OP[#intrin];
+
+/// Returns `true` iff [i] is a stride-1 `shl #3` byte-offset scaling op.
+local is_shl3(fn: IrFunc, i: int) -> bool {
+    a1 = gi(fn.a1, i, -1);
+    gi(fn.ops, i, -1) == IR_OP[#shl]
+        && (gi(fn.imm, i, 0) == V11_CFG[#shl_f64]
+            || a1 >= 0 && gi(fn.ops, a1, -1) == IR_OP[#const_i64] && gi(fn.imm, a1, 0) == V11_CFG[#shl_f64])
+}
+
+/// Returns `true` iff SSA value [idx] is a loop-invariant `f64` scalar.
+local is_inv_f64(fn: IrFunc, idx: int, hdr: int) -> bool = idx >= 0
+    && gi(fn.vty, idx, -1) == VTY[#f64]
+    && (gi(fn.blk, idx, -1) < hdr
+        || gi(fn.ops, idx, -1) == IR_OP[#fparam]
+        || gi(fn.ops, idx, -1) == IR_OP[#const_f64]);
+
+/// Scans loop blocks `[hdr ..= latch]` in `$O(V)` for dot/AXPY shape, B11 alias safety, and BigInt guards.
+local scan_loop_body(fn: IrFunc, hdr: int, latch: int) -> BodyScan {
+    pre = loop i {
+        initial .fl = false;
+        initial .f6 = false;
+        while i < fn.ops.len;
+        (b, op) = (gi(fn.blk, i, -1), gi(fn.ops, i, -1));
+        fl' = fl || b < hdr && op == IR_OP[#const_i64] && gi(fn.imm, i, 0) == V11_CFG[#fast_ptr_floor];
+        f6' = f6
+            || b >= hdr
+                && b <= latch
+                && (op == IR_OP[#bitcast_i2f]
+                    || op == IR_OP[#bitcast_f2i]
+                    || (op == IR_OP[#load_off] || op == IR_OP[#load_idx]) && gi(fn.vty, i, -1) == VTY[#f64]);
+    };
+    (has_floor, is_f64_mem) = (pre.fl, pre.f6);
+    init_s = BodyScan(
+        disqual: false,
+        non_unit: false,
+        unit_seen: false,
+        alias_haz: false,
+        rc_haz: false,
+        big_haz: false,
+        loads: 0,
+        stores: 0,
+        fmul_n: 0,
+        fadd_n: 0,
+        fmadd_n: 0,
+        inv_fp: 0,
+        f64_phi: 0,
+        elem_vty: VTY[#void],
+        ld_b0: -1,
+        st_b: -1,
+    );
+    loop i {
+        initial .s = init_s;
+        while i < fn.ops.len;
+        (op, im, b, vt) = (gi(fn.ops, i, -1), gi(fn.imm, i, 0), gi(fn.blk, i, -1), gi(fn.vty, i, -1));
+        in_l = b >= hdr && b <= latch;
+        u_hit = op == IR_OP[#const_i64] && im == V11_CFG[#word_bytes]
+            || is_shl3(fn, i)
+            || in_l && op == IR_OP[#load_idx];
+        s1 = s with { unit_seen = s.unit_seen || u_hit };
+        if in_l {
+            bad_st = op == IR_OP[#shl] && !is_shl3(fn, i)
+                || (op == IR_OP[#load_off] || op == IR_OP[#store_off]) && im != 0
+                || op == IR_OP[#mul];
+            is_ld = op == IR_OP[#load_off] || op == IR_OP[#load_idx];
+            is_st = op == IR_OP[#store_off];
+            big_hit = ir_op_is_checked_int(op, im) || (is_ld || is_st) && !is_f64_mem && !has_floor;
+            base = gi(fn.a0, i, -1);
+            inv_hit = (op == IR_OP[#fmul] || op == IR_OP[#fmadd])
+                && (is_inv_f64(fn, gi(fn.a0, i, -1), hdr) || is_inv_f64(fn, gi(fn.a1, i, -1), hdr));
+            ah_new = is_ld && s1.stores > 0 && s1.st_b == base || is_st && s1.loads >= 1 && s1.ld_b0 == base;
+            s' = s1 with {
+                disqual = s1.disqual || is_disqual_ir_op(op),
+                non_unit = s1.non_unit || bad_st,
+                alias_haz = s1.alias_haz || ah_new,
+                rc_haz = s1.rc_haz || op == IR_OP[#rc_op],
+                big_haz = s1.big_haz || big_hit,
+                loads = s1.loads + (if is_ld then 1 else 0),
+                stores = s1.stores + (if is_st then 1 else 0),
+                fmul_n = s1.fmul_n + (if op == IR_OP[#fmul] then 1 else 0),
+                fadd_n = s1.fadd_n + (if op == IR_OP[#fadd] then 1 else 0),
+                fmadd_n = s1.fmadd_n + (if op == IR_OP[#fmadd] then 1 else 0),
+                inv_fp = s1.inv_fp + (if inv_hit then 1 else 0),
+                f64_phi = s1.f64_phi + (if op == IR_OP[#block_param] && vt == VTY[#f64] then 1 else 0),
+                elem_vty = if is_ld
+                    && s1.elem_vty == VTY[#void] then if is_f64_mem then VTY[#f64] else vt else s1.elem_vty,
+                ld_b0 = if is_ld && s1.loads == 0 then base else s1.ld_b0,
+                st_b = if is_st then base else s1.st_b,
+            };
+        } else {
+            s' = s1;
+        };
+    }.s
+}
+
+/// Runs complete `$O(B+E)` safety and 2x-`f64` dot/AXPY loop classification on [fn].
+v11_analyze_ir_loop(fn: IrFunc, allow_approx_fp: bool) -> V11IrAnalysis {
+    if fn.cryptosafe || v11_has_secret_taint(fn) {
+        V11IrAnalysis(kind: #none, reject: #cryptosafeSkipped, hdr: -1, latch: -1)
+    } else if validate_ir_func(fn) != 0 {
+        V11IrAnalysis(kind: #none, reject: #invalidIr, hdr: -1, latch: -1)
+    } else if !tier_has_features(fn.host_feats, NEON_FMA_MASK) || !allow_approx_fp {
+        V11IrAnalysis(kind: #none, reject: #unsupportedFeature, hdr: -1, latch: -1)
+    } else {
+        (hdr, latch) = v11_find_loop_bounds(fn);
+        if hdr < 0 {
+            V11IrAnalysis(kind: #none, reject: #noCountedLoop, hdr: -1, latch: -1)
+        } else if v11_has_s28_rc_hazard(fn, hdr, latch) {
+            V11IrAnalysis(kind: #none, reject: #rcDropHazard, hdr:, latch:)
+        } else {
+            sc = scan_loop_body(fn, hdr, latch);
+            has_fma = sc.fmadd_n == 1 || sc.fmul_n == 1 && sc.fadd_n == 1;
+            if sc.rc_haz {
+                V11IrAnalysis(kind: #none, reject: #rcDropHazard, hdr:, latch:)
+            } else if sc.big_haz {
+                V11IrAnalysis(kind: #none, reject: #bigintUnguarded, hdr:, latch:)
+            } else if sc.disqual {
+                V11IrAnalysis(kind: #none, reject: #disqualifyingOp, hdr:, latch:)
+            } else if sc.non_unit || !sc.unit_seen {
+                V11IrAnalysis(kind: #none, reject: #nonUnitStride, hdr:, latch:)
+            } else if sc.alias_haz {
+                V11IrAnalysis(kind: #none, reject: #aliasingHazard, hdr:, latch:)
+            } else if sc.elem_vty == VTY[#f64]
+                && sc.loads == 2
+                && sc.stores == 0
+                && sc.f64_phi >= 1
+                && has_fma { V11IrAnalysis(kind: #dotF64, reject: #none, hdr:, latch:) } else if sc.elem_vty
+                == VTY[#f64]
+                && sc.loads == 2
+                && sc.stores == 1
+                && sc.inv_fp >= 1
+                && has_fma { V11IrAnalysis(kind: #axpyF64, reject: #none, hdr:, latch:) } else {
+                V11IrAnalysis(kind: #none, reject: #unsupportedKernel, hdr:, latch:)
+            }
+        }
+    }
+}
+
+/// Encodes a scalar AArch64 instruction via `v11_enc_inst` for NEON kernel control and scalar tail.
+local k_sc(op: int, rd: int, rn: int, rm: int, ra: int, imm: int, cond: int) -> int
+    | #invalidInst = v11_enc_inst(mk_inst(op, rd, rn, rm, ra, imm, cond, 0));
+
+/// Emits the exact 2x-`f64` NEON dot-product (`is_dot`) or AXPY (`!is_dot`) kernel with scalar tail.
+v11_emit_neon_kernel(is_dot: bool) -> [int] | #invalidInst {
+    ib = A64_ENC[#insn_bytes];
+    c2 = k_sc(A64_OP[#cmp_imm], A64_REG[#zr], 2, 0, 0, V11_CFG[#lanes_f64], 0);
+    s2 = k_sc(A64_OP[#sub_imm], 2, 2, 0, 0, V11_CFG[#lanes_f64], 0);
+    l1 = v11_enc_ld1_2d(1, 0, true);
+    ls1 = k_sc(A64_OP[#ldr_d_uoff], 1, 0, 0, 0, 0, 0);
+    ls2 = k_sc(A64_OP[#ldr_d_uoff], 2, 1, 0, 0, 0, 0);
+    rw = k_sc(A64_OP[#ret], 0, A64_REG[#lr], 0, 0, 0, 0);
+    xs: [int | #invalidInst] = if is_dot {
+        [
+            map_enc_reg(enc_eor_16b(0, 0, 0)),
+            c2,
+            k_sc(A64_OP[#b_cond], 0, 0, 0, 0, 6 * ib, A64_COND[#lt]),
+            l1,
+            v11_enc_ld1_2d(2, 1, true),
+            v11_enc_fmla_2d(0, 1, 2),
+            s2,
+            k_sc(A64_OP[#b], 0, 0, 0, 0, -6 * ib, 0),
+            v11_enc_faddp_d(0, 0),
+            k_sc(A64_OP[#cbz], 2, 0, 0, 0, 4 * ib, 0),
+            ls1,
+            ls2,
+            k_sc(A64_OP[#fmadd_d], 0, 1, 2, 0, 0, 0),
+            rw,
+        ]
+    } else {
+        [
+            map_enc_reg(enc_dup_2d_d0(3, 0)),
+            c2,
+            k_sc(A64_OP[#b_cond], 0, 0, 0, 0, 7 * ib, A64_COND[#lt]),
+            l1,
+            v11_enc_ld1_2d(2, 1, false),
+            v11_enc_fmla_2d(2, 1, 3),
+            v11_enc_st1_2d(2, 1, true),
+            s2,
+            k_sc(A64_OP[#b], 0, 0, 0, 0, -7 * ib, 0),
+            k_sc(A64_OP[#cbz], 2, 0, 0, 0, 5 * ib, 0),
+            ls1,
+            ls2,
+            k_sc(A64_OP[#fmadd_d], 2, 1, 0, 2, 0, 0),
+            k_sc(A64_OP[#str_d_uoff], 2, 1, 0, 0, 0, 0),
+            rw,
+        ]
+    };
+    st = loop i {
+        initial .out: [int] = [];
+        initial .ok = true;
+        while i < xs.len && ok;
+        v = xs[i] else #outOfBounds -> #invalidInst;
+        if v is int {
+            out*.push(v);
+        } else {
+            ok' = false;
+        };
+    };
+    if st.ok then st.out else #invalidInst
+}
