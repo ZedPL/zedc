@@ -11011,16 +11011,14 @@ int64_t s1_zset_distinct(int64_t z_ptr);
 static int64_t s1_zset_join_wave_altneu(int64_t da, int64_t b_prev, int64_t a_cur, int64_t db);
 
 static int s1_arr_is_zset_stream(const S1Arr *a) {
-    if (!s1_arr_elem_rc(a)) return 0;
-    int saw_zset = 0;
+    uint32_t erc = s1_arr_elem_rc(a);
     for (int64_t i = 0; i < a->len; ++i) {
         int64_t v = s1_arr_at(a, i);
         if (v == 0) continue;
-        if (!s1_is_heap_ptr(v)) return 0;
+        if (!erc || !s1_is_heap_ptr(v)) return 0;
         if (s1_hdr_kind(s1_chdr((const void *)(uintptr_t)v)) != S1_KIND_MAP_NODE) return 0;
-        saw_zset = 1;
     }
-    return saw_zset || a->len == 0;
+    return 1;
 }
 
 static int64_t s1_arr_dedup(int64_t arr_ptr) {
