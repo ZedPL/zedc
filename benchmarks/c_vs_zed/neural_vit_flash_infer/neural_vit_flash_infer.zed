@@ -1,0 +1,494 @@
+//! Vision Transformer (ViT) Forward Inference with Tiled FlashAttention Benchmark
+//! (`PortCaps = [#Process, #Console]`).
+//!
+//! Runs 2D patch embedding (3x24x24, 4x4 patches, 36 patches + 1 CLS = 37 tokens), sinusoidal positional
+//! encoding, 2 pre-LayerNorm Transformer blocks with 4-head tiled FlashAttention (online softmax, Br=8, Bc=8)
+//! and GELU MLP, and a 10-class linear head with bit-exact IEEE-754 parity against C99.
+
+PortCaps = [#Process, #Console];
+
+// Weights arena (19082 f64): W_PATCH=0 W_BPATCH=1536 W_CLS=1568 W_LAYERS=1600 (stride=8544: LN1=0/32
+// WQKV=64/3136 WO=3232/4256 LN2=4288/4320 WFC1=4352/6400 WFC2=6464/8512) LNF=18688/18720 HEAD=18752/19072.
+// Workspace arena (11242 f64): IMG=0 X=1728 XN=2912 Q=4096 K=5280 V=6464 AO=7648 MLP=8832 SC=11200 PV=11208
+// M=11216 L=11224 LOGITS=11232.
+
+local SEQ_LEN = 37;
+
+local D_MODEL = 32;
+
+local HEAD_D = 8;
+
+local MLP_DIM = 64;
+
+local NEG_INF = -1.0e30;
+
+local M32 = 4294967295;
+
+/// Split-32 unsigned 64-bit FNV-1a checksum accumulator.
+struct U64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// Aggregated inference metrics across all evaluated images.
+struct RunAgg {
+    ws: [f64] = [],
+    fnv: U64 = U64(),
+    l2_sum: f64 = 0.0,
+    last_l2: f64 = 0.0,
+    tiles: int = 0,
+    top1_sum: int = 0,
+}
+
+local gf(a: [f64], i: int) -> f64 = a[i] else #outOfBounds -> @sentinel 0.0;
+
+local sf(a: [f64], i: int, v: f64) -> [f64] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local gi(a: [int], i: int) -> int = a[i] else #outOfBounds -> @sentinel 0;
+
+local si(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local f64_to_int(x: f64) -> int = int(x) else #notFinite -> @sentinel 0;
+
+local round_i64(x: f64) -> int = f64_to_int(if x >= 0.0 { x + 0.5 } else { x - 0.5 });
+
+local fmax_d(a: f64, b: f64) -> f64 = if a > b { a } else { b };
+
+local lcg_next(s: int) -> int = bitAnd(bitAnd(s, 2147483647) * 1103515245 + 12345, 2147483647);
+
+local fast_exp(x: f64) -> f64 = if x < -300.0 { 0.0 } else if x > 300.0 { 1.0e130 } else {
+    k = round_i64(x * 1.4426950408889634);
+    r = x - f64(k) * (2977044471.0 / 4294967296.0) - f64(k) * 1.9082149292705877e-10;
+    p1 = 1.0 / 362880.0 + r * (1.0 / 3628800.0 + r * (1.0 / 39916800.0 + r * (1.0 / 479001600.0)));
+    p2 = 1.0 / 120.0 + r * (1.0 / 720.0 + r * (1.0 / 5040.0 + r * (1.0 / 40320.0 + r * p1)));
+    p = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * p2))));
+    sc = loop {
+        initial .e = if k >= 0 { k } else { 0 - k };
+        initial .base = if k >= 0 { 2.0 } else { 0.5 };
+        initial .acc = 1.0;
+        while e > 0;
+        acc' = if bitAnd(e, 1) != 0 { acc * base } else { acc };
+        ne = shr(e, 1);
+        (e', base') = (ne, if ne > 0 { base * base } else { base });
+    }.acc;
+    p * sc
+};
+
+local gelu(x: f64) -> f64 {
+    z = 0.7978845608028654 * (x + 0.044715 * x * x * x);
+    th = if z >= 0.0 {
+        e = fast_exp(0.0 - 2.0 * z);
+        (1.0 - e) / (1.0 + e)
+    } else {
+        e = fast_exp(2.0 * z);
+        (e - 1.0) / (e + 1.0)
+    };
+    0.5 * x * (1.0 + th)
+}
+
+local fast_sincos(angle: f64) -> (f64, f64) {
+    pi = 3.14159265358979323846;
+    two_pi = 6.28318530717958647692;
+    half_pi = 1.57079632679489661923;
+    r = angle - f64(round_i64(angle / two_pi)) * two_pi;
+    (u, cs) = if r > half_pi { (pi - r, -1.0) } else if r < 0.0 - half_pi { (0.0 - pi - r, -1.0) } else {
+        (r, 1.0)
+    };
+    u2 = u * u;
+    ps = 1.0 - u2 * (1.0 / 72.0) * (1.0 - u2 * (1.0 / 110.0));
+    pc = 1.0 - u2 * (1.0 / 56.0) * (1.0 - u2 * (1.0 / 90.0));
+    sv = u * (1.0 - u2 * (1.0 / 6.0) * (1.0 - u2 * (1.0 / 20.0) * (1.0 - u2 * (1.0 / 42.0) * ps)));
+    cv = cs * (1.0 - u2 * 0.5 * (1.0 - u2 * (1.0 / 12.0) * (1.0 - u2 * (1.0 / 30.0) * pc)));
+    (sv, cv)
+}
+
+local fnv_u32(h0: U64, v: int) -> U64 = loop k {
+    initial .h = h0;
+    while k < 4;
+    xlo = bitXor(h.lo, bitAnd(shr(v, k * 8), 255));
+    plo = xlo * 435;
+    nhi = bitAnd(h.hi * 435 + bitAnd(xlo, 16777215) * 256 + shr(plo, 32), M32);
+    h' = U64(hi: nhi, lo: bitAnd(plo, M32));
+}.h;
+
+local fnv_f64(h: U64, x: f64) -> U64 {
+    (whi, wlo) = if x == 0.0 { (0, 0) } else {
+        rg = loop {
+            initial .m = if x < 0.0 { 0.0 - x } else { x };
+            initial .e = 1023;
+            while m >= 2.0 && e < 2046 || m > 0.0 && m < 1.0 && e > 0;
+            up = m >= 2.0;
+            (m', e') = (if up { m * 0.5 } else { m * 2.0 }, if up { e + 1 } else { e - 1 });
+        };
+        t = if rg.e > 0 { rg.m - 1.0 } else { rg.m * 0.5 } * 1048576.0;
+        mhi = bitAnd(f64_to_int(t), 1048575);
+        sb = if x < 0.0 { 2147483648 } else { 0 };
+        (sb + rg.e * 1048576 + mhi, bitAnd(f64_to_int((t - f64(mhi)) * 4294967296.0), M32))
+    };
+    fnv_u32(fnv_u32(h, wlo), whi)
+}
+
+local fnv_hex(h: U64) -> Utf8String = loop i {
+    initial .o = "";
+    while i < 16;
+    d = bitAnd(shr(if i < 8 { h.hi } else { h.lo }, (7 - bitAnd(i, 7)) * 4), 15);
+    o' = o ++ "0123456789abcdef".slice(d, d + 1);
+}.o;
+
+local fmt_e6(x: f64) -> Utf8String {
+    v = round_i64(x * 1000000.0);
+    (sg, av) = if v < 0 { ("-", 0 - v) } else { ("", v) };
+    (w, f) = (av div 1000000, av mod 1000000);
+    "${sg}${w}.${f div 100000 mod 10}${f div 10000 mod 10}${f div 1000 mod 10}"
+        ++ "${f div 100 mod 10}${f div 10 mod 10}${f mod 10}"
+}
+
+local init_weights() -> [f64] {
+    w0 = loop i {
+        initial .a = for _ in 0..<19082 { 0.0 };
+        initial .s = 135792468;
+        while i < 19082;
+        ns = lcg_next(s);
+        (s', a') = (ns, sf(a, i, f64(ns mod 2001 - 1000) * 0.00018));
+    }.a;
+    w1 = loop l {
+        initial .a = w0;
+        while l < 2;
+        base = 1600 + l * 8544;
+        a' = loop d {
+            initial .b = a;
+            while d < D_MODEL;
+            b1 = sf(sf(b, base + d, 1.0), base + 32 + d, 0.0);
+            b' = sf(sf(b1, base + 4288 + d, 1.0), base + 4320 + d, 0.0);
+        }.b;
+    }.a;
+    loop d {
+        initial .a = w1;
+        while d < D_MODEL;
+        a' = sf(sf(a, 18688 + d, 1.0), 18720 + d, 0.0);
+    }.a
+}
+
+local init_pos_enc() -> [f64] = loop pos {
+    initial .pe = for _ in 0..<SEQ_LEN * D_MODEL { 0.0 };
+    while pos < SEQ_LEN;
+    pe' = loop k {
+        initial .a = pe;
+        while k < D_MODEL div 2;
+        inv_freq = fast_exp((0.0 - f64(2 * k) / f64(D_MODEL)) * 9.21034037197618273607);
+        (sv, cv) = fast_sincos(f64(pos) * inv_freq);
+        off = pos * D_MODEL + 2 * k;
+        a' = sf(sf(a, off, sv * 0.1), off + 1, cv * 0.1);
+    }.a;
+}.pe;
+
+local gen_image(ws0: [f64], img_idx: int) -> [f64] {
+    phase = f64(img_idx mod 7) * 0.35;
+    loop idx {
+        initial .ws = ws0;
+        initial .s = 424242 + img_idx * 10007;
+        while idx < 1728;
+        c = idx div 576;
+        rem = idx mod 576;
+        (y, x) = (rem div 24, rem mod 24);
+        ns = lcg_next(s);
+        noise = f64(ns mod 1001 - 500) * 0.001;
+        grad = f64(y) * 0.04 + f64(x) * 0.03 + f64(c) * 0.25 + phase - 0.8;
+        (s', ws') = (ns, sf(ws, idx, grad + noise));
+    }.ws
+}
+
+local patch_embed(ws0: [f64], w: [f64], pe: [f64]) -> [f64] {
+    ws1 = loop d {
+        initial .ws = ws0;
+        while d < D_MODEL;
+        ws' = sf(ws, 1728 + d, gf(w, 1568 + d) + gf(pe, d));
+    }.ws;
+    loop p {
+        initial .ws = ws1;
+        while p < 36;
+        (py, px, tok) = (p div 6, p mod 6, 1 + p);
+        ws' = loop d {
+            initial .wd = ws;
+            while d < D_MODEL;
+            acc = loop fi {
+                initial .a = gf(w, 1536 + d);
+                while fi < 48;
+                (c, rem) = (fi div 16, fi mod 16);
+                (dy, dx) = (rem div 4, rem mod 4);
+                pidx = (c * 24 + py * 4 + dy) * 24 + px * 4 + dx;
+                a' = a + gf(wd, pidx) * gf(w, d * 48 + fi);
+            }.a;
+            wd' = sf(wd, 1728 + tok * D_MODEL + d, acc + gf(pe, tok * D_MODEL + d));
+        }.wd;
+    }.ws
+}
+
+local layernorm_row(ws0: [f64], dst: int, src: int, w: [f64], g_off: int, b_off: int) -> [f64] {
+    mean = loop d {
+        initial .s = 0.0;
+        while d < D_MODEL;
+        s' = s + gf(ws0, src + d);
+    }.s
+        / f64(D_MODEL);
+    vs = loop d {
+        initial .s = 0.0;
+        while d < D_MODEL;
+        diff = gf(ws0, src + d) - mean;
+        s' = s + diff * diff;
+    }.s;
+    inv_std = 1.0 / sqrt(vs / f64(D_MODEL) + 1.0e-5);
+    loop d {
+        initial .ws = ws0;
+        while d < D_MODEL;
+        ws' = sf(ws, dst + d, (gf(ws, src + d) - mean) * inv_std * gf(w, g_off + d) + gf(w, b_off + d));
+    }.ws
+}
+
+local layernorm_all(ws0: [f64], w: [f64], g_off: int, b_off: int) -> [f64] = loop t {
+    initial .ws = ws0;
+    while t < SEQ_LEN;
+    ws' = layernorm_row(ws, 2912 + t * D_MODEL, 1728 + t * D_MODEL, w, g_off, b_off);
+}.ws;
+
+local dot_ws_w(ws: [f64], x_off: int, w: [f64], w_off: int, n: int, init: f64) -> f64 = loop d {
+    initial .acc = init;
+    while d < n;
+    acc' = acc + gf(ws, x_off + d) * gf(w, w_off + d);
+}.acc;
+
+local project_qkv(ws0: [f64], w: [f64], lbase: int) -> [f64] = loop t {
+    initial .ws = ws0;
+    while t < SEQ_LEN;
+    x_off = 2912 + t * D_MODEL;
+    ws' = loop o {
+        initial .wo = ws;
+        while o < D_MODEL * 3;
+        acc = dot_ws_w(wo, x_off, w, lbase + 64 + o * D_MODEL, D_MODEL, gf(w, lbase + 3136 + o));
+        dst = if o < D_MODEL { 4096 + t * D_MODEL + o } else if o < D_MODEL * 2 {
+            5280 + t * D_MODEL + o - D_MODEL
+        } else { 6464 + t * D_MODEL + o - D_MODEL * 2 };
+        wo' = sf(wo, dst, acc);
+    }.wo;
+}.ws;
+
+local flash_attn_row(ws0: [f64], gi: int, r: int, k0: int, bc: int, h_off: int, inv_sd: f64) -> [f64] {
+    q_off = 4096 + gi * D_MODEL + h_off;
+    sp = loop c {
+        initial .ws = ws0;
+        initial .mt = NEG_INF;
+        while c < bc;
+        k_off = 5280 + (k0 + c) * D_MODEL + h_off;
+        sc = loop d {
+            initial .a = 0.0;
+            while d < HEAD_D;
+            a' = a + gf(ws, q_off + d) * gf(ws, k_off + d);
+        }.a
+            * inv_sd;
+        (ws', mt') = (sf(ws, 11200 + c, sc), fmax_d(mt, sc));
+    };
+    m_prev = gf(sp.ws, 11216 + r);
+    m_new = fmax_d(m_prev, sp.mt);
+    alpha = if m_prev > NEG_INF * 0.5 { fast_exp(m_prev - m_new) } else { 0.0 };
+    pp = loop c {
+        initial .ws = sp.ws;
+        initial .rsum = 0.0;
+        while c < bc;
+        pv = fast_exp(gf(ws, 11200 + c) - m_new);
+        (ws', rsum') = (sf(ws, 11208 + c, pv), rsum + pv);
+    };
+    l_new = alpha * gf(pp.ws, 11224 + r) + pp.rsum;
+    o_off = 7648 + gi * D_MODEL + h_off;
+    ws1 = loop d {
+        initial .ws = pp.ws;
+        while d < HEAD_D;
+        acc = loop c {
+            initial .a = alpha * gf(ws, o_off + d);
+            while c < bc;
+            a' = a + gf(ws, 11208 + c) * gf(ws, 6464 + (k0 + c) * D_MODEL + h_off + d);
+        }.a;
+        ws' = sf(ws, o_off + d, acc);
+    }.ws;
+    sf(sf(ws1, 11216 + r, m_new), 11224 + r, l_new)
+}
+
+local flash_attn_all(ws0: [f64], inv_sd: f64) -> ([f64], int) {
+    res = loop hd {
+        initial .ws = ws0;
+        initial .tiles = 0;
+        while hd < 4;
+        h_off = hd * HEAD_D;
+        rt = loop ti {
+            initial .wt = ws;
+            initial .tc = tiles;
+            while ti < 5;
+            q0 = ti * 8;
+            br = if q0 + 8 <= SEQ_LEN { 8 } else { SEQ_LEN - q0 };
+            w1 = loop r {
+                initial .wr = wt;
+                while r < br;
+                wr1 = sf(sf(wr, 11216 + r, NEG_INF), 11224 + r, 0.0);
+                o_off = 7648 + (q0 + r) * D_MODEL + h_off;
+                wr' = loop d {
+                    initial .wd = wr1;
+                    while d < HEAD_D;
+                    wd' = sf(wd, o_off + d, 0.0);
+                }.wd;
+            }.wr;
+            kt = loop tj {
+                initial .wk = w1;
+                initial .tk = tc;
+                while tj < 5;
+                k0 = tj * 8;
+                bc = if k0 + 8 <= SEQ_LEN { 8 } else { SEQ_LEN - k0 };
+                wk' = loop r {
+                    initial .wr = wk;
+                    while r < br;
+                    wr' = flash_attn_row(wr, q0 + r, r, k0, bc, h_off, inv_sd);
+                }.wr;
+                tk' = tk + 1;
+            };
+            wt' = loop r {
+                initial .wr = kt.wk;
+                while r < br;
+                inv_l = 1.0 / gf(wr, 11224 + r);
+                o_off = 7648 + (q0 + r) * D_MODEL + h_off;
+                wr' = loop d {
+                    initial .wd = wr;
+                    while d < HEAD_D;
+                    wd' = sf(wd, o_off + d, gf(wd, o_off + d) * inv_l);
+                }.wd;
+            }.wr;
+            tc' = kt.tk;
+        };
+        (ws', tiles') = (rt.wt, rt.tc);
+    };
+    (res.ws, res.tiles)
+}
+
+local proj_out_residual(ws0: [f64], w: [f64], lbase: int) -> [f64] = loop t {
+    initial .ws = ws0;
+    while t < SEQ_LEN;
+    (a_off, x_off) = (7648 + t * D_MODEL, 1728 + t * D_MODEL);
+    ws' = loop o {
+        initial .wo = ws;
+        while o < D_MODEL;
+        acc = dot_ws_w(wo, a_off, w, lbase + 3232 + o * D_MODEL, D_MODEL, gf(w, lbase + 4256 + o));
+        wo' = sf(wo, x_off + o, gf(wo, x_off + o) + acc);
+    }.wo;
+}.ws;
+
+local mlp_block_residual(ws0: [f64], w: [f64], lbase: int) -> [f64] {
+    ws1 = loop t {
+        initial .ws = ws0;
+        while t < SEQ_LEN;
+        (x_off, h_off) = (2912 + t * D_MODEL, 8832 + t * MLP_DIM);
+        ws' = loop h {
+            initial .wh = ws;
+            while h < MLP_DIM;
+            acc = dot_ws_w(wh, x_off, w, lbase + 4352 + h * D_MODEL, D_MODEL, gf(w, lbase + 6400 + h));
+            wh' = sf(wh, h_off + h, gelu(acc));
+        }.wh;
+    }.ws;
+    loop t {
+        initial .ws = ws1;
+        while t < SEQ_LEN;
+        (h_off, x_off) = (8832 + t * MLP_DIM, 1728 + t * D_MODEL);
+        ws' = loop o {
+            initial .wo = ws;
+            while o < D_MODEL;
+            acc = dot_ws_w(wo, h_off, w, lbase + 6464 + o * MLP_DIM, MLP_DIM, gf(w, lbase + 8512 + o));
+            wo' = sf(wo, x_off + o, gf(wo, x_off + o) + acc);
+        }.wo;
+    }.ws
+}
+
+local classify_head(ws0: [f64], w: [f64]) -> [f64] {
+    ws1 = layernorm_row(ws0, 2912, 1728, w, 18688, 18720);
+    loop c {
+        initial .ws = ws1;
+        while c < 10;
+        ws' = sf(ws, 11232 + c, dot_ws_w(ws, 2912, w, 18752 + c * D_MODEL, D_MODEL, gf(w, 19072 + c)));
+    }.ws
+}
+
+local top3_indices(ws: [f64]) -> [int] = loop i {
+    initial .idx = for c in 0..<10 { c };
+    while i < 3;
+    best = loop j {
+        initial .b = i;
+        while j < 10;
+        b' = if j > i && gf(ws, 11232 + gi(idx, j)) > gf(ws, 11232 + gi(idx, b)) { j } else { b };
+    }.b;
+    ti = gi(idx, i);
+    idx' = si(si(idx, i, gi(idx, best)), best, ti);
+}.idx;
+
+local parse_pos_int(s: Utf8String, def_val: int) -> int {
+    bs = s.bytes();
+    r = loop i {
+        initial .acc = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bitAnd(bs[i], 255);
+        d = b >= 48 && b <= 57 && acc <= 100000;
+        (acc', ok') = (if d { acc * 10 + (b - 48) } else { acc }, d);
+    };
+    if r.ok && r.acc > 0 && r.acc <= 1000000 { r.acc } else { def_val }
+}
+
+local run_bench(scale: int) -> Utf8String {
+    (n_imgs, w, pe, inv_sd) = (16 * scale, init_weights(), init_pos_enc(), 1.0 / sqrt(f64(HEAD_D)));
+    agg = loop img {
+        initial .st = RunAgg(ws: for _ in 0..<11242 { 0.0 });
+        while img < n_imgs;
+        ws1 = patch_embed(gen_image(st.ws, img), w, pe);
+        lr = loop l {
+            initial .ws = ws1;
+            initial .tc = st.tiles;
+            while l < 2;
+            lb = 1600 + l * 8544;
+            wa = project_qkv(layernorm_all(ws, w, lb, lb + 32), w, lb);
+            (wb, dt) = flash_attn_all(wa, inv_sd);
+            wc = layernorm_all(proj_out_residual(wb, w, lb), w, lb + 4288, lb + 4320);
+            (ws', tc') = (mlp_block_residual(wc, w, lb), tc + dt);
+        };
+        ws_out = classify_head(lr.ws, w);
+        cr = loop c {
+            initial .sq = 0.0;
+            initial .bc = 0;
+            initial .bv = gf(ws_out, 11232);
+            initial .h = st.fnv;
+            while c < 10;
+            lv = gf(ws_out, 11232 + c);
+            (bc', bv') = if lv > bv { (c, lv) } else { (bc, bv) };
+            (sq', h') = (sq + lv * lv, fnv_f64(h, lv));
+        };
+        l2 = sqrt(cr.sq);
+        st' = RunAgg(
+            ws: ws_out,
+            fnv: fnv_u32(cr.h, cr.bc),
+            l2_sum: st.l2_sum + l2,
+            last_l2: l2,
+            tiles: lr.tc,
+            top1_sum: st.top1_sum + cr.bc,
+        );
+    }.st;
+    idx = top3_indices(agg.ws);
+    (c0, c1, c2) = (gi(idx, 0), gi(idx, 1), gi(idx, 2));
+    (b0, b1, b2) = (
+        fmt_e6(gf(agg.ws, 11232 + c0)),
+        fmt_e6(gf(agg.ws, 11232 + c1)),
+        fmt_e6(gf(agg.ws, 11232 + c2)),
+    );
+    "neural_vit_flash_infer scale=${scale} images=${n_imgs} seq=${SEQ_LEN} d_model=${D_MODEL}"
+        ++ " heads=4 layers=2 tiles=${agg.tiles}\n"
+        ++ "top_logits top1=c${c0}:${b0} top2=c${c1}:${b1} top3=c${c2}:${b2}"
+        ++ " top1_sum=${agg.top1_sum}\n"
+        ++ "metrics l2_norm=${fmt_e6(agg.last_l2)} l2_norm_sum=${fmt_e6(agg.l2_sum)}"
+        ++ " fnv64=${fnv_hex(agg.fnv)}\n"
+}
+
+/// CLI entrypoint for the Vision Transformer (ViT) forward inference with tiled FlashAttention benchmark.
+main(m: MainArgs) -> int {
+    scale = if m.args.len > 1 { parse_pos_int(m.args[1], 1) } else { 1 };
+    m.stdout <- run_bench(scale);
+    0
+}
