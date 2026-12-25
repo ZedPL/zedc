@@ -1,0 +1,471 @@
+//! Pure-Zed (`PortCaps = []`) RFC 7541 HTTP/2 HPACK header compression codec
+//! (`zed/lib/net/http2_hpack_codec.zed`): 61-entry Appendix A static table, FIFO dynamic table with size
+//! eviction and §4.2 size updates, §5.1 prefix integers, and Appendix B Huffman codec.
+
+PortCaps = [];
+
+import net.hpack_huffman.{HpackHuffTable, hpack_huff_decode_with, hpack_huff_encode_with, hpack_huff_table};
+import net.http2_hpack_codec_helpers.{hpack_bytes_of, hpack_static_name, hpack_static_value};
+
+/// Fail-closed RFC 7541 HPACK error atoms (zero silent sentinel defaults).
+type HpackErr = #invalidInput | #unexpectedEof | #outOfBounds | #overflow | #badHuffman | #tableOverflow;
+
+/// HTTP/2 header field name/value pair with RFC 7541 §6.2.3 `never_index` sensitivity flag.
+struct HpackHeader { name: Utf8String = "", value: Utf8String = "", never_index: bool = false }
+
+/// Decoded RFC 7541 §5.1 prefix integer [value] paired with next unread byte offset [next_off].
+struct HpackIntOut { value: int = 0, next_off: int = 0 }
+
+/// Decoded RFC 7541 §5.2 string literal [value], [huffman] flag, and next unread offset [next_off].
+struct HpackStrOut { value: Utf8String = "", huffman: bool = false, next_off: int = 0 }
+
+/// RFC 7541 §4 FIFO dynamic table (newest entry at back = index 62; oldest at [head]).
+struct HpackDynTable {
+    entries: [HpackHeader] = [],
+    head: int = 0,
+    cur_size: int = 0,
+    max_size: int = 4096,
+    max_protocol_size: int = 4096,
+    pending_min_size: int = -1,
+    pending_max_size: int = -1,
+}
+
+/// Encoded RFC 7541 header block [block] paired with updated dynamic table [table].
+struct HpackEncodeOut { table: HpackDynTable = HpackDynTable(), block: Bytes = Bytes() }
+
+/// Decoded RFC 7541 header list [headers] paired with updated dynamic table [table].
+struct HpackDecodeOut { table: HpackDynTable = HpackDynTable(), headers: [HpackHeader] = [] }
+
+/// Maps internal error code [c] (`1..=6`) to its fail-closed [HpackErr] atom.
+local to_err(c: int) -> HpackErr = if c == 1 { #invalidInput } else if c == 2 { #unexpectedEof } else if c
+    == 3 { #outOfBounds } else if c == 4 { #overflow } else if c == 5 { #badHuffman } else { #tableOverflow };
+
+/// Converts a raw `(octets, err_code)` pair into `Bytes | HpackErr`.
+local ok_bytes(p: ([int], int)) -> Bytes | HpackErr = if p[1] != 0 { to_err(p[1]) } else {
+    hpack_bytes_of(p[0])
+};
+
+/// Appends an RFC 7541 §5.1 prefix integer [val] with [pb] (`1..=8`) prefix bits and [pm] high mask.
+local enc_int_raw(dst: [int], pb: int, pm: int, val: int) -> ([int], int) {
+    if pb < 1 || pb > 8 || val < 0 { (dst, 1) } else if val > 0x00FFFFFFFFFFFFFF { (dst, 4) } else {
+        mp = shl(1, pb) - 1;
+        keep = bitAnd(pm, bitNot(mp));
+        if val < mp { (dst.push(bitOr(keep, val)), 0) } else {
+            lp = loop _k {
+                initial .out = dst.push(bitOr(keep, mp));
+                initial .rem = val - mp;
+                while rem >= 0x80;
+                out*.push(bitOr(bitAnd(rem, 0x7F), 0x80));
+                rem' = shr(rem, 7);
+            };
+            (lp.out.push(lp.rem), 0)
+        }
+    }
+}
+
+/// Decodes RFC 7541 §5.1 prefix int at [off] in [buf] with [pb] (`1..=8`), returning `(val, next, err)`.
+local dec_int_raw(buf: Bytes, off: int, pb: int) -> (int, int, int) {
+    if pb < 1 || pb > 8 { (0, off, 1) } else if off < 0 { (0, off, 3) } else if off >= buf.len {
+        (0, off, 2)
+    } else {
+        mp = shl(1, pb) - 1;
+        v0 = bitAnd(buf[off], mp);
+        if v0 < mp { (v0, off + 1, 0) } else {
+            lp = loop _k {
+                initial .pos = off + 1;
+                initial .val = v0;
+                initial .sh = 0;
+                initial .go = true;
+                initial .err = 0;
+                while go && err == 0;
+                b = if pos < buf.len { buf[pos] } else { 0 };
+                low = bitAnd(b, 0x7F);
+                nv = if sh < 56 { val + shl(low, sh) } else { val };
+                err' = if pos >= buf.len { 2 } else if sh >= 56 || nv > 0x00FFFFFFFFFFFFFF { 4 } else { 0 };
+                val' = nv;
+                sh' = sh + 7;
+                pos' = pos + 1;
+                go' = bitAnd(b, 0x80) != 0;
+            };
+            (lp.val, lp.pos, lp.err)
+        }
+    }
+}
+
+/// Appends an RFC 7541 §5.2 literal or Huffman-coded string [s] using prebuilt [ht].
+local enc_str_raw(dst: [int], ht: HpackHuffTable, s: Utf8String, huff: bool) -> ([int], int) {
+    bs = s.bytes();
+    raw = for i in 0..<bs.len { bs[i] };
+    pay = if huff { hpack_huff_encode_with(ht, raw) } else { raw };
+    hm = if huff { 0x80 } else { 0x00 };
+    (pre, err) = enc_int_raw(dst, 7, hm, pay.len);
+    if err != 0 { (dst, err) } else { (pre ++ pay, 0) }
+}
+
+/// Decodes an RFC 7541 §5.2 literal or Huffman-coded string at [off] in [buf] using prebuilt [ht].
+local dec_str_raw(buf: Bytes, off: int, ht: HpackHuffTable) -> (Utf8String, bool, int, int) {
+    (slen, no, ie) = dec_int_raw(buf, off, 7);
+    if ie != 0 { ("", false, off, ie) } else if no + slen > buf.len { ("", false, off, 2) } else {
+        is_h = bitAnd(buf[off], 0x80) != 0;
+        (bs, he) = if is_h {
+            match hpack_huff_decode_with(ht, for i in 0..<slen { buf[no + i] }) {
+                #hpackError -> (Bytes(), 5),
+                dec -> (hpack_bytes_of(dec), 0),
+            }
+        } else { (buf.slice(no, no + slen), 0) };
+        if he != 0 { ("", is_h, off, he) } else {
+            match str_from_bytes(bs) { #badEncoding -> ("", is_h, off, 1), s -> (s, is_h, no + slen, 0) }
+        }
+    }
+}
+
+/// Encodes non-negative integer [val] with RFC 7541 §5.1 [pb] (`1..=8`) prefix bits and [pm] high mask.
+hpack_encode_int(pb: int, pm: int, val: int) -> Bytes | HpackErr = ok_bytes(enc_int_raw([], pb, pm, val));
+
+/// Decodes an RFC 7541 §5.1 prefix integer at [off] in [buf] using [pb] (`1..=8`) prefix bits.
+hpack_decode_int(buf: Bytes, off: int, pb: int) -> HpackIntOut | HpackErr {
+    (v, no, err) = dec_int_raw(buf, off, pb);
+    if err != 0 { to_err(err) } else { HpackIntOut(value: v, next_off: no) }
+}
+
+/// Huffman-encodes raw octet buffer [data] using the RFC 7541 Appendix B canonical code table.
+hpack_huffman_encode(data: Bytes) -> Bytes {
+    raw = for i in 0..<data.len { data[i] };
+    hpack_bytes_of(hpack_huff_encode_with(hpack_huff_table(), raw))
+}
+
+/// Huffman-decodes [data] per RFC 7541 §5.2, rejecting EOS symbols, padding `> 7` bits, or non-`1` pad bits.
+hpack_huffman_decode(data: Bytes) -> Bytes | HpackErr {
+    raw = for i in 0..<data.len { data[i] };
+    match hpack_huff_decode_with(hpack_huff_table(), raw) {
+        #hpackError -> #badHuffman,
+        dec -> hpack_bytes_of(dec),
+    }
+}
+
+/// Encodes UTF-8 string [s] per RFC 7541 §5.2 with optional Appendix B [use_huffman] compression.
+hpack_encode_string(s: Utf8String, use_huffman: bool) -> Bytes | HpackErr = ok_bytes(
+    enc_str_raw([], hpack_huff_table(), s, use_huffman),
+);
+
+/// Decodes an RFC 7541 §5.2 literal or Huffman-coded string at [off] in [buf].
+hpack_decode_string(buf: Bytes, off: int) -> HpackStrOut | HpackErr {
+    (s, is_h, no, err) = dec_str_raw(buf, off, hpack_huff_table());
+    if err != 0 { to_err(err) } else { HpackStrOut(value: s, huffman: is_h, next_off: no) }
+}
+
+/// Computes RFC 7541 §4.1 header entry size in octets (`name.bytes().len + value.bytes().len + 32`).
+hpack_entry_size(name: Utf8String, value: Utf8String) -> int = name.bytes().len + value.bytes().len + 32;
+
+/// Internal static-table lookup returning `(hdr, err_code)` for 1-based [idx] (`1..=61`).
+local static_get_raw(idx: int) -> (HpackHeader, int) {
+    match hpack_static_name(idx) {
+        #outOfBounds -> (HpackHeader(), 3),
+        nm -> match hpack_static_value(idx) {
+            #outOfBounds -> (HpackHeader(), 3),
+            vl -> (HpackHeader(name: nm, value: vl, never_index: false), 0),
+        },
+    }
+}
+
+/// Returns the RFC 7541 Appendix A static-table entry at 1-based [idx] (`1..=61`), or `#outOfBounds`.
+hpack_static_get(idx: int) -> HpackHeader | HpackErr {
+    (h, e) = static_get_raw(idx);
+    if e != 0 { to_err(e) } else { h }
+}
+
+/// Searches RFC 7541 Appendix A static table (`1..=61`) for `(exact_idx, name_idx)` (`0` if absent).
+hpack_static_find(name: Utf8String, value: Utf8String) -> (int, int) {
+    lp = loop i {
+        initial .ex = 0;
+        initial .nm = 0;
+        while i < 61 && ex == 0;
+        (sh, _e) = static_get_raw(i + 1);
+        hit = sh.name == name;
+        ex' = if hit && sh.value == value { i + 1 } else { ex };
+        nm' = if hit && nm == 0 { i + 1 } else { nm };
+    };
+    (lp.ex, lp.nm)
+}
+
+/// Creates a new empty RFC 7541 dynamic table with protocol limit [max_protocol_size] (`>= 0`).
+hpack_table_new(max_protocol_size: int) -> HpackDynTable | HpackErr = if max_protocol_size < 0 {
+    #invalidInput
+} else {
+    HpackDynTable(
+        entries: [],
+        head: 0,
+        cur_size: 0,
+        max_size: max_protocol_size,
+        max_protocol_size:,
+        pending_min_size: -1,
+        pending_max_size: -1,
+    )
+};
+
+/// Returns the number of live entries currently stored in dynamic table [tbl].
+hpack_table_len(tbl: HpackDynTable) -> int = if tbl.entries.len > tbl.head {
+    tbl.entries.len - tbl.head
+} else { 0 };
+
+/// Evicts oldest FIFO entries from [tbl] until `cur_size <= target`, compacting when head grows large.
+local evict_to(tbl: HpackDynTable, target: int) -> HpackDynTable {
+    lp = loop _k {
+        initial .h = tbl.head;
+        initial .sz = tbl.cur_size;
+        while sz > target && h < tbl.entries.len;
+        e = tbl.entries[h];
+        sz' = sz - hpack_entry_size(e.name, e.value);
+        h' = h + 1;
+    };
+    if lp.h >= tbl.entries.len { tbl with { entries = [], head = 0, cur_size = 0 } } else if lp.h >= 64
+        && lp.h * 2 >= tbl.entries.len {
+        tbl with { entries = tbl.entries.slice(lp.h, tbl.entries.len), head = 0, cur_size = lp.sz }
+    } else { tbl with { head = lp.h, cur_size = lp.sz } }
+}
+
+/// Inserts `(name, value)` into [tbl] with RFC 7541 §4.4 FIFO eviction (oversized entry empties table).
+hpack_table_insert(tbl: HpackDynTable, name: Utf8String, value: Utf8String) -> HpackDynTable {
+    esz = hpack_entry_size(name, value);
+    if esz > tbl.max_size { tbl with { entries = [], head = 0, cur_size = 0 } } else {
+        t1 = evict_to(tbl, tbl.max_size - esz);
+        nh = HpackHeader(name:, value:, never_index: false);
+        t1 with { entries = t1.entries.push(nh), cur_size = t1.cur_size + esz }
+    }
+}
+
+/// Resizes [tbl] max size to [new_max] (`0..=max_protocol_size`), evicting and queueing §4.2 updates.
+hpack_table_set_max_size(tbl: HpackDynTable, new_max: int) -> HpackDynTable | HpackErr = if new_max < 0 {
+    #invalidInput
+} else if new_max > tbl.max_protocol_size { #tableOverflow } else {
+    t1 = evict_to(tbl, new_max);
+    pmin = if t1.pending_min_size < 0 || new_max < t1.pending_min_size { new_max } else {
+        t1.pending_min_size
+    };
+    t1 with { max_size = new_max, pending_min_size = pmin, pending_max_size = new_max }
+};
+
+/// Updates peer protocol limit (`SETTINGS_HEADER_TABLE_SIZE`) to [new_limit] (`>= 0`), clamping if needed.
+hpack_table_set_protocol_limit(tbl: HpackDynTable, new_limit: int) -> HpackDynTable | HpackErr = if new_limit
+    < 0 { #invalidInput } else if new_limit < tbl.max_size {
+    t1 = evict_to(tbl, new_limit);
+    pmin = if t1.pending_min_size < 0 || new_limit < t1.pending_min_size { new_limit } else {
+        t1.pending_min_size
+    };
+    t1 with {
+        max_protocol_size = new_limit,
+        max_size = new_limit,
+        pending_min_size = pmin,
+        pending_max_size = new_limit,
+    }
+} else { tbl with { max_protocol_size = new_limit } };
+
+/// Internal unified table lookup (`1..=61` static, `62..` dynamic), returning `(hdr, err_code)`.
+local table_get_raw(tbl: HpackDynTable, idx: int) -> (HpackHeader, int) {
+    if idx < 1 { (HpackHeader(), 3) } else if idx <= 61 { static_get_raw(idx) } else {
+        dlen = hpack_table_len(tbl);
+        k = idx - 61;
+        if k > dlen { (HpackHeader(), 3) } else { (tbl.entries[tbl.entries.len - k], 0) }
+    }
+}
+
+/// Looks up unified RFC 7541 index [idx] (`1..=61` static, `62..=61+len` dynamic), or `#outOfBounds`.
+hpack_table_get(tbl: HpackDynTable, idx: int) -> HpackHeader | HpackErr {
+    (h, e) = table_get_raw(tbl, idx);
+    if e != 0 { to_err(e) } else { h }
+}
+
+/// Searches static (`1..=61`) and dynamic (`62..`) tables for `(exact_idx, name_idx)` (`0` if absent).
+hpack_table_find(tbl: HpackDynTable, name: Utf8String, value: Utf8String) -> (int, int) {
+    (sex, snm) = hpack_static_find(name, value);
+    if sex > 0 { (sex, snm) } else {
+        dlen = hpack_table_len(tbl);
+        lp = loop i {
+            initial .ex = 0;
+            initial .nm = snm;
+            while i < dlen && ex == 0;
+            e = tbl.entries[tbl.entries.len - 1 - i];
+            idx = 62 + i;
+            hit = e.name == name;
+            ex' = if hit && e.value == value { idx } else { ex };
+            nm' = if hit && nm == 0 { idx } else { nm };
+        };
+        (lp.ex, lp.nm)
+    }
+}
+
+/// Emits pending RFC 7541 §4.2 dynamic table size update(s) into [dst] and clears pending markers.
+local flush_size_updates(dst: [int], tbl: HpackDynTable) -> ([int], HpackDynTable, int) {
+    if tbl.pending_max_size < 0 { (dst, tbl, 0) } else {
+        (d1, e1) = if tbl.pending_min_size >= 0 && tbl.pending_min_size < tbl.pending_max_size {
+            enc_int_raw(dst, 5, 0x20, tbl.pending_min_size)
+        } else { (dst, 0) };
+        if e1 != 0 { (dst, tbl, e1) } else {
+            (d2, e2) = enc_int_raw(d1, 5, 0x20, tbl.pending_max_size);
+            if e2 != 0 { (dst, tbl, e2) } else {
+                (d2, tbl with { pending_min_size = -1, pending_max_size = -1 }, 0)
+            }
+        }
+    }
+}
+
+/// Encodes one header field [hdr] into [dst] with [mode] (`0`=auto, `1`=no-index, `2`=never-index).
+local enc_one_header(
+    dst: [int],
+    tbl: HpackDynTable,
+    ht: HpackHuffTable,
+    hdr: HpackHeader,
+    huff: bool,
+    mode: int,
+) -> ([int], HpackDynTable, int) {
+    if mode < 0 || mode > 2 { (dst, tbl, 1) } else {
+        eff = if hdr.never_index { 2 } else { mode };
+        (ex, nm) = hpack_table_find(tbl, hdr.name, hdr.value);
+        if eff == 0 && ex > 0 {
+            (d1, e1) = enc_int_raw(dst, 7, 0x80, ex);
+            (d1, tbl, e1)
+        } else {
+            pb = if eff == 0 { 6 } else { 4 };
+            pm = if eff == 0 { 0x40 } else if eff == 2 { 0x10 } else { 0x00 };
+            (d1, e1) = enc_int_raw(dst, pb, pm, nm);
+            (d2, e2) = if e1 != 0 { (dst, e1) } else if nm == 0 { enc_str_raw(d1, ht, hdr.name, huff) } else {
+                (d1, 0)
+            };
+            (d3, e3) = if e2 != 0 { (dst, e2) } else { enc_str_raw(d2, ht, hdr.value, huff) };
+            nt = if e3 == 0 && eff == 0 { hpack_table_insert(tbl, hdr.name, hdr.value) } else { tbl };
+            (d3, nt, e3)
+        }
+    }
+}
+
+/// Encodes a single [hdr] using [index_mode] (`0`=auto/indexed, `1`=without-indexing, `2`=never-indexed).
+hpack_encode_header(
+    tbl: HpackDynTable,
+    hdr: HpackHeader,
+    use_huffman: bool,
+    index_mode: int,
+) -> HpackEncodeOut | HpackErr {
+    ht = hpack_huff_table();
+    (d0, t0, e0) = flush_size_updates([], tbl);
+    if e0 != 0 { to_err(e0) } else {
+        (d1, t1, e1) = enc_one_header(d0, t0, ht, hdr, use_huffman, index_mode);
+        if e1 != 0 { to_err(e1) } else { HpackEncodeOut(table: t1, block: hpack_bytes_of(d1)) }
+    }
+}
+
+/// Encodes a full RFC 7541 header block for [headers] (flushing any pending §4.2 size updates first).
+hpack_encode_block(tbl: HpackDynTable, headers: [HpackHeader], use_huffman: bool) -> HpackEncodeOut
+    | HpackErr {
+    ht = hpack_huff_table();
+    (d0, t0, e0) = flush_size_updates([], tbl);
+    if e0 != 0 { to_err(e0) } else {
+        lp = loop i {
+            initial .out = d0;
+            initial .cur = t0;
+            initial .err = 0;
+            while i < headers.len && err == 0;
+            (no, nt, ne) = enc_one_header(out, cur, ht, headers[i], use_huffman, 0);
+            out' = no;
+            cur' = nt;
+            err' = ne;
+        };
+        if lp.err != 0 { to_err(lp.err) } else {
+            HpackEncodeOut(table: lp.cur, block: hpack_bytes_of(lp.out))
+        }
+    }
+}
+
+/// Decodes a literal header field representation (`pb`=6 incremental, `pb`=4 without/never indexing).
+local dec_literal(
+    buf: Bytes,
+    off: int,
+    tbl: HpackDynTable,
+    ht: HpackHuffTable,
+    pb: int,
+    inc: bool,
+    never_idx: bool,
+) -> (HpackHeader, HpackDynTable, int, int) {
+    (nidx, p1, e1) = dec_int_raw(buf, off, pb);
+    if e1 != 0 { (HpackHeader(), tbl, off, e1) } else {
+        (nm, p2, e2) = if nidx == 0 {
+            (ns, _h, np, ne) = dec_str_raw(buf, p1, ht);
+            (ns, np, ne)
+        } else {
+            (th, te) = table_get_raw(tbl, nidx);
+            if te != 0 { ("", p1, te) } else { (th.name, p1, 0) }
+        };
+        if e2 != 0 { (HpackHeader(), tbl, off, e2) } else {
+            (val, _vh, p3, e3) = dec_str_raw(buf, p2, ht);
+            if e3 != 0 { (HpackHeader(), tbl, off, e3) } else {
+                hdr = HpackHeader(name: nm, value: val, never_index: never_idx);
+                nt = if inc { hpack_table_insert(tbl, nm, val) } else { tbl };
+                (hdr, nt, p3, 0)
+            }
+        }
+    }
+}
+
+/// Decodes a full RFC 7541 header block [block] against [tbl], enforcing §4.2 size-update ordering.
+hpack_decode_block(tbl: HpackDynTable, block: Bytes) -> HpackDecodeOut | HpackErr {
+    ht = hpack_huff_table();
+    lp = loop _step {
+        initial .pos = 0;
+        initial .cur = tbl;
+        initial .hs: [HpackHeader] = [];
+        initial .seen_hdr = false;
+        initial .err = 0;
+        while pos < block.len && err == 0;
+        b = block[pos];
+        if bitAnd(b, 0x80) != 0 {
+            (idx, np, ie) = dec_int_raw(block, pos, 7);
+            if ie != 0 {
+                err' = ie;
+            } else {
+                (th, te) = table_get_raw(cur, idx);
+                if te != 0 {
+                    err' = te;
+                } else {
+                    hs*.push(HpackHeader(name: th.name, value: th.value, never_index: false));
+                    seen_hdr' = true;
+                    pos' = np;
+                };
+            };
+        } else if bitAnd(b, 0x40) != 0 {
+            (h, nt, np, le) = dec_literal(block, pos, cur, ht, 6, true, false);
+            if le != 0 {
+                err' = le;
+            } else {
+                hs*.push(h);
+                cur' = nt;
+                seen_hdr' = true;
+                pos' = np;
+            };
+        } else if bitAnd(b, 0x20) != 0 {
+            if seen_hdr {
+                err' = 1;
+            } else {
+                (nsz, np, ie) = dec_int_raw(block, pos, 5);
+                if ie != 0 {
+                    err' = ie;
+                } else if nsz > cur.max_protocol_size {
+                    err' = 6;
+                } else {
+                    cur' = evict_to(cur, nsz) with { max_size = nsz };
+                    pos' = np;
+                };
+            };
+        } else {
+            nv = bitAnd(b, 0x10) != 0;
+            (h, nt, np, le) = dec_literal(block, pos, cur, ht, 4, false, nv);
+            if le != 0 {
+                err' = le;
+            } else {
+                hs*.push(h);
+                cur' = nt;
+                seen_hdr' = true;
+                pos' = np;
+            };
+        };
+    };
+    if lp.err != 0 { to_err(lp.err) } else { HpackDecodeOut(table: lp.cur, headers: lp.hs) }
+}
