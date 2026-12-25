@@ -1,0 +1,199 @@
+//! Analysis and remapping helpers for `wasm_opt_stack_tee.zed` (`PortCaps = []`).
+//!
+//! Provides deterministic `$O(N)` Low-ZIR local use-def counting, straight-line operand-stack effect
+//! classification, single-use forwarding window search, and dead-local index compaction maps.
+
+import leb128.{get_byte, set_byte};
+import lower_ir.{ZIR_OP, ZirFunc};
+
+/// Per-local occurrence counts across a `ZirFunc` instruction stream.
+///
+/// ## Fields
+/// - [gets]: Number of reads (`local.get`, plus `3` per `f64.canon_nan`) per local index.
+/// - [sets]: Number of `local.set` writes per local index.
+/// - [tees]: Number of `local.tee` writes per local index.
+struct WasmLocalCounts { gets: [int], sets: [int], tees: [int] }
+
+/// Exact operand-stack effect of a single Low-ZIR instruction.
+///
+/// ## Fields
+/// - [straight]: `true` for non-control-flow, non-call instructions with fixed stack arity.
+/// - [pops]: Number of stack values consumed by the instruction.
+/// - [pushes]: Number of stack values produced by the instruction.
+struct WasmStackEffect { straight: bool, pops: int, pushes: int }
+
+/// Result of dead-local liveness scan and dense index remapping.
+///
+/// ## Fields
+/// - [remap]: Maps old local index `0..P+L` to compacted local index (or `-1` if dead).
+/// - [local_types]: Compacted non-parameter `local_types` vector.
+/// - [dead_removed]: Number of dead non-parameter local slots eliminated.
+struct WasmLocalRemap { remap: [int], local_types: [int], dead_removed: int }
+
+/// Reference weight for `f64.canon_nan` (lowers to 3 `local.get` reads of `arg0`).
+local CANON_NAN_READS = 3;
+
+/// Returns a zero-initialized `[int]` vector of length [n].
+zeros_vec(n: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(0);
+}.out;
+
+/// Returns `true` iff Low-ZIR opcode [op] references a local slot index in `arg0`.
+zir_is_local_ref_op(op: int) -> bool = op == ZIR_OP[#localGet]
+    || op == ZIR_OP[#localSet]
+    || op == ZIR_OP[#localTee]
+    || op == ZIR_OP[#f64CanonNan];
+
+/// Returns `true` iff Low-ZIR opcode [op] is a bit-exact commutative integer binary operation.
+zir_is_commutative_binop(op: int) -> bool = match ZIR_OP.inv[op] {
+    (#i64Add | #i64Mul | #i64And | #i64Or | #i64Xor | #i64Eq | #i64Ne) -> true,
+    (#i32Add | #i32Mul | #i32And | #i32Or | #i32Eq) -> true,
+    _ -> false,
+};
+
+/// Returns `true` iff Low-ZIR opcode [op] pops 1 operand and pushes 1 result in straight-line code.
+local zir_is_unary_1_1(op: int) -> bool = match ZIR_OP.inv[op] {
+    (#localTee | #ctMaskFromBool | #i64Eqz | #i32Eqz | #i32WrapI64 | #i64ExtendI32S | #i64ExtendI32U) -> true,
+    (#f64Sqrt | #f64ConvertI64S | #i64TruncF64S | #i64Clz | #i64Ctz | #i64Popcnt | #i64Neg) -> true,
+    (#i64Load | #i32Load | #i32Load8U | #f64Load | #gcStructGet | #gcArrayNewDefault) -> true,
+    (#gcArrayLen | #gcI31New | #gcI31GetS | #gcRefTest | #gcRefCast) -> true,
+    _ -> false,
+};
+
+/// Returns `true` iff Low-ZIR opcode [op] pops 2 operands and pushes 1 result in straight-line code.
+local zir_is_binary_2_1(op: int) -> bool = match ZIR_OP.inv[op] {
+    (#i64Add | #i64Sub | #i64Mul | #i64DivS | #i64RemS | #i64And | #i64Or | #i64Xor) -> true,
+    (#i64Shl | #i64ShrS | #i64ShrU | #i64Eq | #i64Ne | #i64LtS | #i64GtS | #i64LeS | #i64GeS) -> true,
+    (#i32Add | #i32Sub | #i32Mul | #i32And | #i32Or | #i32Shl | #i32ShrU | #i32LtS | #i32LtU) -> true,
+    (#i32GeS | #i32Eq | #f64Add | #f64Sub | #f64Mul | #f64Div | #f64Lt | #f64Le | #f64Gt) -> true,
+    (#gcStructNew | #gcArrayGet | #gcArrayGetU | #i64Rotl | #i64Rotr) -> true,
+    _ -> false,
+};
+
+/// Returns the fixed straight-line operand-stack effect of Low-ZIR opcode [op], or `straight: false` for
+/// control-flow, call, or unknown opcodes.
+zir_stack_effect(op: int) -> WasmStackEffect = if zir_is_unary_1_1(op) {
+    WasmStackEffect(straight: true, pops: 1, pushes: 1)
+} else if zir_is_binary_2_1(op) { WasmStackEffect(straight: true, pops: 2, pushes: 1) } else {
+    match ZIR_OP.inv[op] {
+        (#i32Const | #i64Const | #f64Const | #localGet | #f64CanonNan) -> WasmStackEffect(
+            straight: true,
+            pops: 0,
+            pushes: 1,
+        ),
+        (#localSet | #drop) -> WasmStackEffect(straight: true, pops: 1, pushes: 0),
+        (#i64Store | #i32Store | #i32Store8 | #f64Store | #gcStructSet) -> WasmStackEffect(
+            straight: true,
+            pops: 2,
+            pushes: 0,
+        ),
+        #select -> WasmStackEffect(straight: true, pops: 3, pushes: 1),
+        #gcArraySet -> WasmStackEffect(straight: true, pops: 3, pushes: 0),
+        _ -> WasmStackEffect(straight: false, pops: 0, pushes: 0),
+    }
+};
+
+/// Counts `local.get`, `local.set`, `local.tee`, and `f64.canon_nan` local references in [f].
+count_zir_local_uses(f: ZirFunc) -> WasmLocalCounts {
+    total = f.param_types.len + f.local_types.len;
+    n = f.ops.len;
+    st = loop i {
+        initial .gets = zeros_vec(total);
+        initial .sets = zeros_vec(total);
+        initial .tees = zeros_vec(total);
+        while i < n;
+        op = get_byte(f.ops, i, -1);
+        loc = get_byte(f.arg0, i, -1);
+        if loc >= 0 && loc < total {
+            if op == ZIR_OP[#localGet] {
+                gets' = set_byte(gets, loc, get_byte(gets, loc, 0) + 1);
+            } else if op == ZIR_OP[#localSet] {
+                sets' = set_byte(sets, loc, get_byte(sets, loc, 0) + 1);
+            } else if op == ZIR_OP[#localTee] {
+                tees' = set_byte(tees, loc, get_byte(tees, loc, 0) + 1);
+            } else if op == ZIR_OP[#f64CanonNan] {
+                gets' = set_byte(gets, loc, get_byte(gets, loc, 0) + CANON_NAN_READS);
+            };
+        };
+    };
+    WasmLocalCounts(gets: st.gets, sets: st.sets, tees: st.tees)
+}
+
+/// Searches forward from `set_idx + 1` in straight-line code for the unique `local.get loc` where keeping the
+/// value on the operand stack preserves exact stack height, types, and evaluation semantics.
+///
+/// Matches when the intervening window never dips below relative depth `0` and ends at:
+/// - `cur_depth == 0` (exact top-of-stack match, including adjacent `set; get`), or
+/// - `cur_depth == 1` immediately followed by a bit-exact commutative integer binop.
+///
+/// Returns the matching `local.get` instruction index, or `-1` when forwarding is unsafe.
+find_single_use_forward_target(f: ZirFunc, set_idx: int, loc: int) -> int {
+    n = f.ops.len;
+    st = loop {
+        initial j = set_idx + 1;
+        initial cur_depth = 0;
+        initial .found = -1;
+        initial .done = false;
+        while j < n && !done;
+        op = get_byte(f.ops, j, -1);
+        a0 = get_byte(f.arg0, j, -1);
+        if op == ZIR_OP[#localGet] && a0 == loc {
+            if cur_depth == 0 {
+                found' = j;
+                done' = true;
+            } else if cur_depth == 1 && j + 1 < n && zir_is_commutative_binop(get_byte(f.ops, j + 1, -1)) {
+                found' = j;
+                done' = true;
+            } else {
+                done' = true;
+            };
+        } else {
+            eff = zir_stack_effect(op);
+            if !eff.straight || cur_depth < eff.pops {
+                done' = true;
+            } else {
+                cur_depth' = cur_depth - eff.pops + eff.pushes;
+                j' = j + 1;
+            };
+        };
+    };
+    st.found
+}
+
+/// Builds a dense dead-local compaction remap keeping all parameter slots `0..param_types.len` fixed and
+/// dropping unreferenced non-parameter local slots.
+build_live_local_remap(f: ZirFunc) -> WasmLocalRemap {
+    p_len = f.param_types.len;
+    l_len = f.local_types.len;
+    total = p_len + l_len;
+    n = f.ops.len;
+    used = loop i {
+        initial .u = zeros_vec(total);
+        while i < n;
+        op = get_byte(f.ops, i, -1);
+        loc = get_byte(f.arg0, i, -1);
+        if loc >= 0 && loc < total && zir_is_local_ref_op(op) {
+            u' = set_byte(u, loc, 1);
+        };
+    }.u;
+    st = loop k {
+        initial .remap: [int] = [];
+        initial .new_tys: [int] = [];
+        initial next_idx = p_len;
+        initial .dead = 0;
+        while k < total;
+        if k < p_len {
+            remap' = remap.push(k);
+        } else if get_byte(used, k, 0) != 0 {
+            remap' = remap.push(next_idx);
+            new_tys' = new_tys.push(get_byte(f.local_types, k - p_len, 0));
+            next_idx' = next_idx + 1;
+        } else {
+            remap' = remap.push(-1);
+            dead' = dead + 1;
+        };
+    };
+    WasmLocalRemap(remap: st.remap, local_types: st.new_tys, dead_removed: st.dead)
+}

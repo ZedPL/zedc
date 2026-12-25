@@ -1,0 +1,494 @@
+//! Wave O29 full 31-GPR (`x0..x28`) + 32-FP (`d0..d31`) ARM64 register allocator with loop-depth spill
+//! weights and cold-edge register-save splitting (`PortCaps = []`).
+//!
+//! Skips `@cryptosafe` functions verbatim (delegating directly to `regalloc.arm64_regalloc_cfg` with
+//! `#skippedCryptosafe` status) so secret-bearing code never performs weighted eviction or cold-edge save
+//! splitting.
+
+import arm64_opt_regalloc_31_helpers.{
+    ColdEdgeSaveSplit,
+    RA31_K,
+    Ra31Intervals,
+    compute_intervals_31,
+    detect_cold_blocks,
+    fp32_is_callee_saved,
+    fp32_slot_to_phys,
+    gpr31_is_callee_saved,
+    gpr31_slot_to_phys,
+    plan_bank_cold_splits,
+};
+import consts.{A64_ENC, A64_REG};
+import ir.{IrFunc, ir_op_is_fp_dst, ir_op_produces_val};
+import ir_consts.{IR_OP};
+import isa_tiers.{fill_i, gi, set_i};
+import regalloc.{RegAllocResult, arm64_regalloc_cfg};
+
+/// Outcome status of the Wave O29 31-GPR + 32-FP ARM64 register allocation pass.
+type RegAlloc31Status = #applied | #skippedCryptosafe | #skippedInvalid;
+
+/// Configuration for the Wave O29 31-GPR + 32-FP register allocator.
+struct RegAlloc31Config {
+    reserve_x18: bool,
+    enable_weighted_evict: bool,
+    enable_cold_split: bool,
+    gpr_budget: int,
+    fp_budget: int,
+    cold_blocks: [int],
+}
+
+/// Complete allocation result, cold-edge callee-save split plan, and spill telemetry.
+struct RegAlloc31Result {
+    status: RegAlloc31Status,
+    alloc: RegAllocResult,
+    cold_splits: [ColdEdgeSaveSplit],
+    vreg_weight: [int],
+    blk_depth: [int],
+    evictions: int,
+    hot_spills: int,
+    cold_spills: int,
+    gpr_budget_used: int,
+    fp_budget_used: int,
+}
+
+/// Per-bank linear-scan state (active end positions, current owner vregs, spill weights, and usage flags).
+local struct ScanBank { end: [int], own: [int], wt: [int], used: [int] }
+
+/// Initializes an empty [ScanBank] of capacity [cap].
+local mk_bank(cap: int) -> ScanBank = ScanBank(
+    end: fill_i(cap, -1),
+    own: fill_i(cap, -1),
+    wt: fill_i(cap, 0),
+    used: fill_i(cap, 0),
+);
+
+/// Updates [bank] after assigning [slot] to instruction [vreg] with end [my_end] and weight [my_wt].
+local bank_assign(bank: ScanBank, slot: int, vreg: int, my_end: int, my_wt: int) -> ScanBank = if slot < 0 {
+    bank
+} else {
+    ScanBank(
+        end: set_i(bank.end, slot, my_end),
+        own: set_i(bank.own, slot, vreg),
+        wt: set_i(bank.wt, slot, my_wt),
+        used: set_i(bank.used, slot, 1),
+    )
+};
+
+/// Returns the default Wave O29 configuration (29 allocatable GPRs `x0..x28` + 32 FPs `d0..d31`).
+arm64_regalloc_31_default_cfg() -> RegAlloc31Config = RegAlloc31Config(
+    reserve_x18: false,
+    enable_weighted_evict: true,
+    enable_cold_split: true,
+    gpr_budget: RA31_K[#gpr_max_budget],
+    fp_budget: RA31_K[#fp_max_budget],
+    cold_blocks: [],
+);
+
+/// Reclaims spill slots expiring at [pos] in `$O(1)` amortized time.
+local reclaim_spills_31(bhead: [int], snext: [int], fslots: [int], ftop: int, pos: int) -> (
+    [int],
+    int,
+) = if pos < 0 { (fslots, ftop) } else {
+    st = loop {
+        initial cur = gi(bhead, pos, -1);
+        initial .fs = fslots;
+        initial .ft = ftop;
+        while cur >= 0;
+        fs' = if ft < fs.len then set_i(fs, ft, cur) else fs.push(cur);
+        ft' = ft + 1;
+        cur' = gi(snext, cur, -1);
+    };
+    (st.fs, st.ft)
+};
+
+/// Allocates or reuses one 8-byte spill slot expiring at [exp_end] (`O(1)` amortized).
+local alloc_spill_31(rel_fs: [int], rel_ft: int, bhead: [int], snext: [int], spills: int, exp_end: int) -> (
+    int,
+    int,
+    [int],
+    [int],
+    int,
+) {
+    reuse = rel_ft > 0;
+    sp = if reuse then gi(rel_fs, rel_ft - 1, 0) else spills;
+    safe_end = if exp_end >= 0 && exp_end < bhead.len then exp_end else bhead.len - 1;
+    hd = gi(bhead, safe_end, -1);
+    nft = if reuse then rel_ft - 1 else 0;
+    nbh = set_i(bhead, safe_end, sp);
+    nsn = if reuse then set_i(snext, sp, hd) else snext.push(hd);
+    nsp = if reuse then spills else spills + 1;
+    (sp, nft, nbh, nsn, nsp)
+}
+
+/// Finds a free register slot in `[lo .. hi)` with `reg_end[r] < pos`, else `-1`.
+local find_free_31(reg_end: [int], lo: int, hi: int, pos: int) -> int = loop r {
+    initial .found = RA31_K[#none];
+    while r < hi && found < 0;
+    if r >= lo && gi(reg_end, r, RA31_K[#none]) < pos {
+        found' = r;
+    };
+}.found;
+
+/// Picks a free slot honoring ABI arg hints, or finds a strictly lower-weight active victim in [bank].
+local bank_pick_or_evict(
+    bank: ScanBank,
+    callee_cap: int,
+    total: int,
+    pos: int,
+    crosses: bool,
+    hint: int,
+    my_wt: int,
+    allow_evict: bool,
+) -> (int, bool, int, int) {
+    free_s = if crosses { find_free_31(bank.end, 0, callee_cap, pos) } else if hint >= callee_cap
+        && hint < total
+        && gi(bank.end, hint, RA31_K[#none]) < pos { hint } else {
+        s_call = find_free_31(bank.end, callee_cap, total, pos);
+        if s_call >= 0 then s_call else find_free_31(bank.end, 0, callee_cap, pos)
+    };
+    if free_s >= 0 || !allow_evict { (free_s, false, -1, pos) } else {
+        lim = if crosses then callee_cap else total;
+        ev_s = loop r {
+            initial .best = RA31_K[#none];
+            initial best_wt = my_wt;
+            initial best_end = -1;
+            while r < lim;
+            re = gi(bank.end, r, -1);
+            if re >= pos {
+                rw = gi(bank.wt, r, 0);
+                if rw < best_wt || rw == best_wt && best >= 0 && re > best_end {
+                    best' = r;
+                    best_wt' = rw;
+                    best_end' = re;
+                };
+            };
+        }.best;
+        if ev_s >= 0 { (ev_s, true, gi(bank.own, ev_s, -1), gi(bank.end, ev_s, pos)) } else {
+            (RA31_K[#none], false, -1, pos)
+        }
+    }
+}
+
+/// Counts active registers in `[0 .. lim)` at [pos].
+local count_active_31(reg_end: [int], lim: int, pos: int) -> int = loop r {
+    initial .c = 0;
+    while r < lim;
+    if gi(reg_end, r, -1) >= pos {
+        c' = c + 1;
+    };
+}.c;
+
+/// Collects sorted used callee-saved physical registers when cold-edge splitting is disabled.
+local collect_callee_31(used_arr: [int], count: int, is_fp: bool) -> [int] = loop r {
+    initial .out: [int] = [];
+    while r < count;
+    if gi(used_arr, r, 0) != 0 {
+        out*.push(if is_fp then fp32_slot_to_phys(r) else gpr31_slot_to_phys(r));
+    };
+}.out;
+
+/// Rebases GPR + FP cold-edge save-slot offsets by [cold_base_off].
+local rebase_cold_splits(
+    g_sp: [ColdEdgeSaveSplit],
+    f_sp: [ColdEdgeSaveSplit],
+    cold_base_off: int,
+) -> [ColdEdgeSaveSplit] = loop k {
+    initial .out: [ColdEdgeSaveSplit] = [];
+    while k < g_sp.len + f_sp.len;
+    s = if k < g_sp.len then g_sp[k] else f_sp[k - g_sp.len];
+    out*.push(
+        ColdEdgeSaveSplit(
+            phys_reg: s.phys_reg,
+            is_fp: s.is_fp,
+            entry_edge_src: s.entry_edge_src,
+            entry_edge_dst: s.entry_edge_dst,
+            exit_blk: s.exit_blk,
+            save_slot_off: cold_base_off + s.save_slot_off,
+        ),
+    );
+}.out;
+
+/// Finalizes 16-byte-aligned AAPCS64 frame layout and cold-edge callee-save splits.
+local finish_regalloc_31(
+    fn: IrFunc,
+    cfg: RegAlloc31Config,
+    iv: Ra31Intervals,
+    vphys: [int],
+    vis_fp: [int],
+    vspill: [int],
+    g_used: [int],
+    f_used: [int],
+    stats: [int],
+) -> RegAlloc31Result {
+    wb = A64_ENC[#word_bytes];
+    al = A64_ENC[#stack_align];
+    msk = RA31_K[#stack_align_mask];
+    out_stack_bytes = (iv.out_stack * wb + msk) div al * al;
+    fp_lr_off = out_stack_bytes;
+    save_gpr_off = fp_lr_off + al;
+    cold_blks = if cfg.enable_cold_split then detect_cold_blocks(fn, iv, cfg.cold_blocks) else fill_i(
+        fn.num_blocks,
+        0,
+    );
+    (cgprs, g_sp) = if cfg.enable_cold_split {
+        plan_bank_cold_splits(fn, iv, cold_blks, vphys, vis_fp, g_used, RA31_K[#gpr_callee_count], false, 0)
+    } else { (collect_callee_31(g_used, RA31_K[#gpr_callee_count], false), []) };
+    (cfps, f_sp) = if cfg.enable_cold_split {
+        plan_bank_cold_splits(
+            fn,
+            iv,
+            cold_blks,
+            vphys,
+            vis_fp,
+            f_used,
+            RA31_K[#fp_callee_count],
+            true,
+            g_sp.len * wb,
+        )
+    } else { (collect_callee_31(f_used, RA31_K[#fp_callee_count], true), []) };
+    save_fp_off = save_gpr_off + cgprs.len * wb;
+    spill_base_off = save_fp_off + cfps.len * wb;
+    spills = gi(stats, 0, 0);
+    cold_base_off = spill_base_off + spills * wb;
+    splits = rebase_cold_splits(g_sp, f_sp, cold_base_off);
+    frame_bytes = (cold_base_off + splits.len * wb + msk) div al * al;
+    alloc = RegAllocResult(
+        vreg_phys: vphys,
+        vreg_is_fp: vis_fp,
+        vreg_spill: vspill,
+        callee_gprs: cgprs,
+        callee_fps: cfps,
+        spill_slots: spills,
+        out_stack_bytes:,
+        spill_base_off:,
+        save_gpr_off:,
+        save_fp_off:,
+        fp_lr_off:,
+        frame_bytes:,
+        max_live: gi(stats, 1, 0),
+    );
+    RegAlloc31Result(
+        status: #applied,
+        alloc:,
+        cold_splits: splits,
+        vreg_weight: iv.vreg_weight,
+        blk_depth: iv.blk_depth,
+        evictions: gi(stats, 2, 0),
+        hot_spills: gi(stats, 3, 0),
+        cold_spills: gi(stats, 4, 0),
+        gpr_budget_used: gi(stats, 5, 0),
+        fp_budget_used: gi(stats, 6, 0),
+    )
+}
+
+/// Picks slot/eviction and ABI arg hint for instruction [i].
+local step_pick_31(
+    fn: IrFunc,
+    cfg: RegAlloc31Config,
+    iv: Ra31Intervals,
+    gb: ScanBank,
+    fb: ScanBank,
+    i: int,
+    gpr_cap: int,
+    fp_cap: int,
+) -> (bool, bool, int, int, bool, int, int) {
+    op = gi(fn.ops, i, 0);
+    im = gi(fn.imm, i, 0);
+    is_fp = ir_op_is_fp_dst(op, gi(fn.vty, i, -1));
+    prod = ir_op_produces_val(op, im);
+    my_end = gi(iv.ends, i, i);
+    my_wt = gi(iv.vreg_weight, i, 1);
+    c_s = gi(iv.call_pfx, i, 0);
+    crosses = (if my_end > i then gi(iv.call_pfx, my_end - 1, c_s) else c_s) > c_s;
+    hint = if im < 0 || im >= A64_REG[#arg_count] { RA31_K[#none] } else if !is_fp && op == IR_OP[#param] {
+        RA31_K[#gpr_caller_nonarg_end] + im
+    } else if is_fp && op == IR_OP[#fparam] { RA31_K[#fp_high_end] + im } else { RA31_K[#none] };
+    gpr_cc = if gpr_cap < RA31_K[#gpr_callee_count] then gpr_cap else RA31_K[#gpr_callee_count];
+    fp_cc = if fp_cap < RA31_K[#fp_callee_count] then fp_cap else RA31_K[#fp_callee_count];
+    (slot, did_ev, vic_id, vic_end) = if !prod { (RA31_K[#no_prod], false, -1, i) } else if !is_fp {
+        bank_pick_or_evict(gb, gpr_cc, gpr_cap, i, crosses, hint, my_wt, cfg.enable_weighted_evict)
+    } else { bank_pick_or_evict(fb, fp_cc, fp_cap, i, crosses, hint, my_wt, cfg.enable_weighted_evict) };
+    (is_fp, prod, my_end, slot, did_ev, vic_id, vic_end)
+}
+
+/// Core weighted linear-scan loop over full 31-GPR (`x0..x28`) and 32-FP (`d0..d31`) banks.
+local run_weighted_scan_31(
+    fn: IrFunc,
+    cfg: RegAlloc31Config,
+    iv: Ra31Intervals,
+    gpr_cap: int,
+    fp_cap: int,
+) -> RegAlloc31Result {
+    n = fn.ops.len;
+    st = loop i {
+        initial .vphys: [int] = [];
+        initial .vis_fp: [int] = [];
+        initial .vspill: [int] = [];
+        initial .gb = mk_bank(RA31_K[#gpr_max_budget]);
+        initial .fb = mk_bank(RA31_K[#fp_max_budget]);
+        initial fslots: [int] = [];
+        initial ftop = 0;
+        initial bhead = fill_i(n, -1);
+        initial snext: [int] = [];
+        initial .spills = 0;
+        initial .max_live = 0;
+        initial .evictions = 0;
+        initial .hot_spills = 0;
+        initial .cold_spills = 0;
+        while i < n;
+        (rel_fs, rel_ft) = reclaim_spills_31(bhead, snext, fslots, ftop, i - 1);
+        (is_fp, prod, my_end, slot, did_ev, vic_id, vic_end) = step_pick_31(
+            fn,
+            cfg,
+            iv,
+            gb,
+            fb,
+            i,
+            gpr_cap,
+            fp_cap,
+        );
+        cur_live = count_active_31(gb.end, gpr_cap, i)
+            + count_active_31(fb.end, fp_cap, i)
+            + (if prod then 1 else 0);
+        max_live' = if cur_live > max_live then cur_live else max_live;
+        (sp_id, nft, nbh, nsn, nsp) = if did_ev {
+            alloc_spill_31(rel_fs, rel_ft, bhead, snext, spills, vic_end)
+        } else if prod && slot < 0 { alloc_spill_31(rel_fs, rel_ft, bhead, snext, spills, my_end) } else {
+            (RA31_K[#none], rel_ft, bhead, snext, spills)
+        };
+        phys = if slot < 0 then RA31_K[#none] else if is_fp then fp32_slot_to_phys(
+            slot,
+        ) else gpr31_slot_to_phys(slot);
+        vphys' = (if did_ev && vic_id >= 0 then set_i(vphys, vic_id, RA31_K[#none]) else vphys).push(phys);
+        vis_fp*.push(if prod && is_fp then 1 else 0);
+        vspill' = (if did_ev && vic_id >= 0 then set_i(vspill, vic_id, sp_id) else vspill).push(
+            if did_ev then RA31_K[#none] else sp_id,
+        );
+        fslots' = rel_fs;
+        ftop' = nft;
+        bhead' = nbh;
+        snext' = nsn;
+        spills' = nsp;
+        if did_ev || prod && slot < 0 {
+            evictions' = evictions + (if did_ev then 1 else 0);
+            is_hot = gi(iv.vreg_depth, if did_ev then vic_id else i, 0) > 0;
+            hot_spills' = hot_spills + (if is_hot then 1 else 0);
+            cold_spills' = cold_spills + (if is_hot then 0 else 1);
+        };
+        my_wt = gi(iv.vreg_weight, i, 1);
+        if slot >= 0 && is_fp {
+            fb' = bank_assign(fb, slot, i, my_end, my_wt);
+        } else if slot >= 0 {
+            gb' = bank_assign(gb, slot, i, my_end, my_wt);
+        };
+    };
+    stats = [st.spills, st.max_live, st.evictions, st.hot_spills, st.cold_spills, gpr_cap, fp_cap];
+    finish_regalloc_31(fn, cfg, iv, st.vphys, st.vis_fp, st.vspill, st.gb.used, st.fb.used, stats)
+}
+
+/// Runs the Wave O29 31-GPR (`x0..x28`) + 32-FP (`d0..d31`) ARM64 register allocation pass with custom
+/// configuration [cfg]. Skips `@cryptosafe` functions verbatim (`#skippedCryptosafe`).
+arm64_opt_regalloc_31_with_cfg(fn: IrFunc, cfg: RegAlloc31Config) -> RegAlloc31Result {
+    if fn.ops.len <= 0 || fn.num_blocks <= 0 {
+        RegAlloc31Result(
+            status: #skippedInvalid,
+            alloc: arm64_regalloc_cfg(fn),
+            cold_splits: [],
+            vreg_weight: [],
+            blk_depth: [],
+            evictions: 0,
+            hot_spills: 0,
+            cold_spills: 0,
+            gpr_budget_used: 0,
+            fp_budget_used: 0,
+        )
+    } else if fn.cryptosafe {
+        RegAlloc31Result(
+            status: #skippedCryptosafe,
+            alloc: arm64_regalloc_cfg(fn),
+            cold_splits: [],
+            vreg_weight: [],
+            blk_depth: [],
+            evictions: 0,
+            hot_spills: 0,
+            cold_spills: 0,
+            gpr_budget_used: fn.max_gpr,
+            fp_budget_used: fn.max_fp,
+        )
+    } else {
+        g_lim = if cfg.reserve_x18 then RA31_K[#gpr_no_x18_budget] else RA31_K[#gpr_max_budget];
+        g_cap = if cfg.gpr_budget < 0 then 0 else if cfg.gpr_budget > g_lim then g_lim else cfg.gpr_budget;
+        f_lim = RA31_K[#fp_max_budget];
+        f_cap = if cfg.fp_budget < 0 then 0 else if cfg.fp_budget > f_lim then f_lim else cfg.fp_budget;
+        run_weighted_scan_31(fn, cfg, compute_intervals_31(fn), g_cap, f_cap)
+    }
+}
+
+/// Runs the Wave O29 31-GPR + 32-FP ARM64 register allocation pass with default configuration.
+arm64_opt_regalloc_31(fn: IrFunc) -> RegAlloc31Result = arm64_opt_regalloc_31_with_cfg(
+    fn,
+    arm64_regalloc_31_default_cfg(),
+);
+
+/// Independently verifies soundness of [res] for [fn] under [cfg]: zero register interference, ABI
+/// call-crossing preservation, reserved-register exclusion, 16-byte frame alignment, cold-split disjointness,
+/// and `@cryptosafe` skip invariants.
+verify_arm64_regalloc_31(fn: IrFunc, cfg: RegAlloc31Config, res: RegAlloc31Result) -> bool {
+    if fn.ops.len <= 0 || fn.num_blocks <= 0 { res.status == #skippedInvalid } else if fn.cryptosafe {
+        res.status == #skippedCryptosafe && res.evictions == 0 && res.cold_splits.len == 0
+    } else if res.status != #applied || res.alloc.frame_bytes < 16 || res.alloc.frame_bytes mod 16 != 0 {
+        false
+    } else {
+        n = fn.ops.len;
+        iv = compute_intervals_31(fn);
+        inst_ok = loop i {
+            initial .ok = res.alloc.vreg_phys.len == n && res.alloc.vreg_spill.len == n;
+            while i < n && ok;
+            prod = ir_op_produces_val(gi(fn.ops, i, 0), gi(fn.imm, i, 0));
+            p = gi(res.alloc.vreg_phys, i, -1);
+            sp = gi(res.alloc.vreg_spill, i, -1);
+            is_fp = gi(res.alloc.vreg_is_fp, i, 0) != 0;
+            if prod {
+                has_one = p >= 0 && sp < 0 || p < 0 && sp >= 0;
+                reg_ok = if p < 0 { true } else if is_fp { p >= 0 && p <= 31 } else {
+                    p >= 0 && p <= 28 && !(cfg.reserve_x18 && p == A64_REG[#x18])
+                };
+                e_i = gi(iv.ends, i, i);
+                c_s = gi(iv.call_pfx, i, 0);
+                crosses = (if e_i > i then gi(iv.call_pfx, e_i - 1, c_s) else c_s) > c_s;
+                call_ok = if p < 0 || !crosses { true } else if is_fp { fp32_is_callee_saved(p) } else {
+                    gpr31_is_callee_saved(p)
+                };
+                no_clash = if p < 0 { true } else {
+                    loop j {
+                        initial .nc = true;
+                        while j < i && nc;
+                        if gi(res.alloc.vreg_phys, j, -1) == p
+                            && (gi(res.alloc.vreg_is_fp, j, 0) != 0) == is_fp
+                            && gi(iv.ends, j, j) >= i {
+                            nc' = false;
+                        };
+                    }.nc
+                };
+                if !has_one || !reg_ok || !call_ok || !no_clash {
+                    ok' = false;
+                };
+            };
+        }.ok;
+        loop k {
+            initial .ok = inst_ok;
+            while k < res.cold_splits.len && ok;
+            s = res.cold_splits[k];
+            regs = if s.is_fp then res.alloc.callee_fps else res.alloc.callee_gprs;
+            in_pro = loop m {
+                initial .f = false;
+                while m < regs.len && !f;
+                if gi(regs, m, -1) == s.phys_reg {
+                    f' = true;
+                };
+            }.f;
+            if in_pro || s.entry_edge_src < 0 || s.entry_edge_dst <= 0 {
+                ok' = false;
+            };
+        }.ok
+    }
+}

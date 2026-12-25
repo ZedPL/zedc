@@ -1,0 +1,312 @@
+//! Pattern-matching helpers for WebAssembly bit-manipulation lowering (`i64.clz`, `i64.ctz`, `i64.popcnt`) in
+//! `zed/backend/wasm_full/` (`PortCaps = []`).
+//!
+//! Recognizes exact 64-bit Low-ZIR idioms (all `2^64` inputs including `0` and `INT64_MIN`):
+//! - `i64.ctz`: `popcnt(~x & (x - 1))`, `popcnt((x & (0 - x)) - 1)`, and bounded `cnt < 64` scan loops.
+//! - `i64.clz`: bounded `cnt < 64` MSB scan loops and 6-step unsigned right-shift smear + `popcnt(~y)`.
+//! - `i64.popcnt`: Brian Kernighan `cur &= cur - 1` loops, shift-and-add loops, and 64-bit SWAR popcount.
+//!
+//! Every multi-instruction rewrite checks `arg1 == 0` (unchecked `i64` mode) and verifies that scratch locals
+//! are distinct from the input and never read (`local.get`) after the matched idiom.
+
+import consts.{WASM_LIMITS, WASM_VAL};
+import leb128.{get_byte};
+import lower_ir.{ZIR_INT_MODE, ZIR_OP, ZirFunc};
+
+/// Matched Low-ZIR bit-manipulation rewrite plan carrying `(src_local, [k_or_n], consumed_ops)`.
+type BitopMatch = #noMatch
+    | #rotlConst(int, int, int)
+    | #rotrConst(int, int, int)
+    | #rotlDyn(int, int, int)
+    | #rotrDyn(int, int, int)
+    | #ctz(int, int)
+    | #clz(int, int)
+    | #popcnt(int, int);
+
+/// SWAR 64-bit popcount bitmasks (`0x5555...`, `0x3333...`, `0x0f0f...`, `0x0101...`) and final shift.
+local SWAR_K = {
+    #m55 -> 6148914691236517205,
+    #m33 -> 3689348814741910323,
+    #m0f -> 1085102592571150095,
+    #m01 -> 72340172838076673,
+    #sh56 -> 56,
+};
+
+/// Returns `true` iff `[start, start + count)` is in bounds and every op uses unchecked `i64` mode.
+bitop_unchecked_span(f: ZirFunc, start: int, count: int) -> bool = start >= 0
+    && count > 0
+    && start + count <= f.ops.len
+    && loop k {
+        initial .ok = true;
+        while k < count && ok;
+        ok' = get_byte(f.arg1, start + k, -1) == ZIR_INT_MODE[#unchecked];
+    }.ok;
+
+/// Returns `true` iff local [loc] is read by any `local.get` at index `>= from_idx` in [f].
+bitop_local_read_after(f: ZirFunc, from_idx: int, loc: int) -> bool = loop {
+    initial .p = from_idx;
+    initial .hit = false;
+    while p < f.ops.len && !hit;
+    if get_byte(f.ops, p, -1) == ZIR_OP[#localGet] && get_byte(f.arg0, p, -1) == loc {
+        hit' = true;
+    };
+    p' = p + 1;
+}.hit;
+
+/// Returns `true` iff `f.ops[idx] == op` and `f.arg0[idx] == a0`.
+local is_op1(f: ZirFunc, idx: int, op: int, a0: int) -> bool = get_byte(f.ops, idx, -1) == op
+    && get_byte(f.arg0, idx, -1) == a0;
+
+/// Returns `true` iff `f.ops[idx] == op` (zero-immediate check).
+local is_op0(f: ZirFunc, idx: int, op: int) -> bool = get_byte(f.ops, idx, -1) == op;
+
+/// Checks common 6-op loop header (`cur = x; cnt = 0; block void; loop void`) and scratch-local liveness.
+local match_loop_hdr(f: ZirFunc, i: int, span: int) -> (bool, int, int, int) {
+    x = get_byte(f.arg0, i, -1);
+    cur = get_byte(f.arg0, i + 1, -1);
+    cnt = get_byte(f.arg0, i + 3, -1);
+    bv = WASM_VAL[#blockVoid];
+    hdr_ok = x >= 0
+        && cur >= 0
+        && cnt >= 0
+        && cur != x
+        && cnt != x
+        && cur != cnt
+        && is_op1(f, i, ZIR_OP[#localGet], x)
+        && is_op1(f, i + 1, ZIR_OP[#localSet], cur)
+        && is_op1(f, i + 2, ZIR_OP[#i64Const], 0)
+        && is_op1(f, i + 3, ZIR_OP[#localSet], cnt)
+        && is_op1(f, i + 4, ZIR_OP[#block], bv)
+        && is_op1(f, i + 5, ZIR_OP[#loop], bv);
+    dead_ok = hdr_ok
+        && !bitop_local_read_after(f, i + span, cur)
+        && !bitop_local_read_after(f, i + span, cnt);
+    (dead_ok, x, cur, cnt)
+}
+
+/// Checks common 8-op loop tail (`cnt += 1; br 0; end; end; local.get cnt`) starting at [p].
+local match_cnt_inc_tail(f: ZirFunc, p: int, cnt: int) -> bool = is_op1(f, p, ZIR_OP[#localGet], cnt)
+    && is_op1(f, p + 1, ZIR_OP[#i64Const], 1)
+    && is_op0(f, p + 2, ZIR_OP[#i64Add])
+    && is_op1(f, p + 3, ZIR_OP[#localSet], cnt)
+    && is_op1(f, p + 4, ZIR_OP[#br], 0)
+    && is_op0(f, p + 5, ZIR_OP[#end])
+    && is_op0(f, p + 6, ZIR_OP[#end])
+    && is_op1(f, p + 7, ZIR_OP[#localGet], cnt);
+
+/// Matches branchless `popcnt((x ^ -1) & (x - 1))` or `popcnt((x & (0 - x)) - 1)` (8 ops -> `i64.ctz`).
+local match_ctz_branchless(f: ZirFunc, i: int) -> BitopMatch = if !bitop_unchecked_span(f, i, 8) {
+    #noMatch
+} else {
+    x = get_byte(f.arg0, i, -1);
+    ok_not = x >= 0
+        && is_op1(f, i, ZIR_OP[#localGet], x)
+        && is_op1(f, i + 1, ZIR_OP[#i64Const], -1)
+        && is_op0(f, i + 2, ZIR_OP[#i64Xor])
+        && is_op1(f, i + 3, ZIR_OP[#localGet], x)
+        && is_op1(f, i + 4, ZIR_OP[#i64Const], 1)
+        && is_op0(f, i + 5, ZIR_OP[#i64Sub])
+        && is_op0(f, i + 6, ZIR_OP[#i64And])
+        && is_op0(f, i + 7, ZIR_OP[#i64Popcnt]);
+    ok_neg = x >= 0
+        && is_op1(f, i, ZIR_OP[#localGet], x)
+        && is_op1(f, i + 1, ZIR_OP[#i64Const], 0)
+        && is_op1(f, i + 2, ZIR_OP[#localGet], x)
+        && is_op0(f, i + 3, ZIR_OP[#i64Sub])
+        && is_op0(f, i + 4, ZIR_OP[#i64And])
+        && is_op1(f, i + 5, ZIR_OP[#i64Const], 1)
+        && is_op0(f, i + 6, ZIR_OP[#i64Sub])
+        && is_op0(f, i + 7, ZIR_OP[#i64Popcnt]);
+    if ok_not || ok_neg then #ctz(x, 8) else #noMatch
+};
+
+/// Matches exact 28-op `ctz` bit-scan loop (`cnt < 64` guard, `(cur & 1) != 0` break, `cur >>=u 1`).
+local match_ctz_loop(f: ZirFunc, i: int) -> BitopMatch = if !bitop_unchecked_span(f, i, 28) {
+    #noMatch
+} else {
+    (hdr_ok, x, cur, cnt) = match_loop_hdr(f, i, 28);
+    if !hdr_ok { #noMatch } else {
+        guard_ok = is_op1(f, i + 6, ZIR_OP[#localGet], cnt)
+            && is_op1(f, i + 7, ZIR_OP[#i64Const], WASM_LIMITS[#i64Bits])
+            && is_op0(f, i + 8, ZIR_OP[#i64GeS])
+            && is_op1(f, i + 9, ZIR_OP[#brIf], 1);
+        test_ok = is_op1(f, i + 10, ZIR_OP[#localGet], cur)
+            && is_op1(f, i + 11, ZIR_OP[#i64Const], 1)
+            && is_op0(f, i + 12, ZIR_OP[#i64And])
+            && is_op1(f, i + 13, ZIR_OP[#i64Const], 0)
+            && is_op0(f, i + 14, ZIR_OP[#i64Ne])
+            && is_op1(f, i + 15, ZIR_OP[#brIf], 1);
+        step_ok = is_op1(f, i + 16, ZIR_OP[#localGet], cur)
+            && is_op1(f, i + 17, ZIR_OP[#i64Const], 1)
+            && is_op0(f, i + 18, ZIR_OP[#i64ShrU])
+            && is_op1(f, i + 19, ZIR_OP[#localSet], cur);
+        if guard_ok && test_ok && step_ok && match_cnt_inc_tail(f, i + 20, cnt) { #ctz(x, 28) } else {
+            #noMatch
+        }
+    }
+};
+
+/// Matches any exact 64-bit `i64.ctz` idiom at instruction index [i].
+match_bitop_ctz(f: ZirFunc, i: int) -> BitopMatch = match match_ctz_branchless(f, i) {
+    #noMatch -> match_ctz_loop(f, i),
+    m -> m,
+};
+
+/// Matches exact 26-op `clz` bit-scan loop (`cnt < 64` guard, `cur <s 0` break, `cur <<= 1`).
+local match_clz_loop(f: ZirFunc, i: int) -> BitopMatch = if !bitop_unchecked_span(f, i, 26) {
+    #noMatch
+} else {
+    (hdr_ok, x, cur, cnt) = match_loop_hdr(f, i, 26);
+    if !hdr_ok { #noMatch } else {
+        guard_ok = is_op1(f, i + 6, ZIR_OP[#localGet], cnt)
+            && is_op1(f, i + 7, ZIR_OP[#i64Const], WASM_LIMITS[#i64Bits])
+            && is_op0(f, i + 8, ZIR_OP[#i64GeS])
+            && is_op1(f, i + 9, ZIR_OP[#brIf], 1);
+        test_ok = is_op1(f, i + 10, ZIR_OP[#localGet], cur)
+            && is_op1(f, i + 11, ZIR_OP[#i64Const], 0)
+            && is_op0(f, i + 12, ZIR_OP[#i64LtS])
+            && is_op1(f, i + 13, ZIR_OP[#brIf], 1);
+        step_ok = is_op1(f, i + 14, ZIR_OP[#localGet], cur)
+            && is_op1(f, i + 15, ZIR_OP[#i64Const], 1)
+            && is_op0(f, i + 16, ZIR_OP[#i64Shl])
+            && is_op1(f, i + 17, ZIR_OP[#localSet], cur);
+        if guard_ok && test_ok && step_ok && match_cnt_inc_tail(f, i + 18, cnt) { #clz(x, 26) } else {
+            #noMatch
+        }
+    }
+};
+
+/// Matches exact 42-op branchless `clz` (`y = x; y |= y >>u 1..32; popcnt(y ^ -1)`).
+local match_clz_smear(f: ZirFunc, i: int) -> BitopMatch = if !bitop_unchecked_span(f, i, 42) {
+    #noMatch
+} else {
+    x = get_byte(f.arg0, i, -1);
+    y = get_byte(f.arg0, i + 1, -1);
+    init_ok = x >= 0
+        && y >= 0
+        && y != x
+        && is_op1(f, i, ZIR_OP[#localGet], x)
+        && is_op1(f, i + 1, ZIR_OP[#localSet], y)
+        && !bitop_local_read_after(f, i + 42, y);
+    if !init_ok { #noMatch } else {
+        shifts = [1, 2, 4, 8, 16, 32];
+        smear_ok = loop s {
+            initial .ok = true;
+            while s < shifts.len && ok;
+            p = i + 2 + s * 6;
+            ok' = is_op1(f, p, ZIR_OP[#localGet], y)
+                && is_op1(f, p + 1, ZIR_OP[#localGet], y)
+                && is_op1(f, p + 2, ZIR_OP[#i64Const], shifts[s])
+                && is_op0(f, p + 3, ZIR_OP[#i64ShrU])
+                && is_op0(f, p + 4, ZIR_OP[#i64Or])
+                && is_op1(f, p + 5, ZIR_OP[#localSet], y);
+        }.ok;
+        tail_ok = is_op1(f, i + 38, ZIR_OP[#localGet], y)
+            && is_op1(f, i + 39, ZIR_OP[#i64Const], -1)
+            && is_op0(f, i + 40, ZIR_OP[#i64Xor])
+            && is_op0(f, i + 41, ZIR_OP[#i64Popcnt]);
+        if smear_ok && tail_ok then #clz(x, 42) else #noMatch
+    }
+};
+
+/// Matches any exact 64-bit `i64.clz` idiom at instruction index [i].
+match_bitop_clz(f: ZirFunc, i: int) -> BitopMatch = match match_clz_loop(f, i) {
+    #noMatch -> match_clz_smear(f, i),
+    m -> m,
+};
+
+/// Matches exact 23-op Brian Kernighan `popcnt` loop (`while cur != 0 { cur &= cur - 1; cnt += 1 }`).
+local match_popcnt_kernighan(f: ZirFunc, i: int) -> BitopMatch = if !bitop_unchecked_span(f, i, 23) {
+    #noMatch
+} else {
+    (hdr_ok, x, cur, cnt) = match_loop_hdr(f, i, 23);
+    if !hdr_ok { #noMatch } else {
+        cond_ok = is_op1(f, i + 6, ZIR_OP[#localGet], cur)
+            && is_op0(f, i + 7, ZIR_OP[#i64Eqz])
+            && is_op1(f, i + 8, ZIR_OP[#brIf], 1);
+        step_ok = is_op1(f, i + 9, ZIR_OP[#localGet], cur)
+            && is_op1(f, i + 10, ZIR_OP[#localGet], cur)
+            && is_op1(f, i + 11, ZIR_OP[#i64Const], 1)
+            && is_op0(f, i + 12, ZIR_OP[#i64Sub])
+            && is_op0(f, i + 13, ZIR_OP[#i64And])
+            && is_op1(f, i + 14, ZIR_OP[#localSet], cur);
+        if cond_ok && step_ok && match_cnt_inc_tail(f, i + 15, cnt) { #popcnt(x, 23) } else { #noMatch }
+    }
+};
+
+/// Matches exact 23-op shift-and-add `popcnt` loop (`while cur != 0 { cnt += cur & 1; cur >>=u 1 }`).
+local match_popcnt_shift_loop(f: ZirFunc, i: int) -> BitopMatch = if !bitop_unchecked_span(f, i, 23) {
+    #noMatch
+} else {
+    (hdr_ok, x, cur, cnt) = match_loop_hdr(f, i, 23);
+    if !hdr_ok { #noMatch } else {
+        cond_ok = is_op1(f, i + 6, ZIR_OP[#localGet], cur)
+            && is_op0(f, i + 7, ZIR_OP[#i64Eqz])
+            && is_op1(f, i + 8, ZIR_OP[#brIf], 1);
+        add_ok = is_op1(f, i + 9, ZIR_OP[#localGet], cnt)
+            && is_op1(f, i + 10, ZIR_OP[#localGet], cur)
+            && is_op1(f, i + 11, ZIR_OP[#i64Const], 1)
+            && is_op0(f, i + 12, ZIR_OP[#i64And])
+            && is_op0(f, i + 13, ZIR_OP[#i64Add])
+            && is_op1(f, i + 14, ZIR_OP[#localSet], cnt);
+        shr_ok = is_op1(f, i + 15, ZIR_OP[#localGet], cur)
+            && is_op1(f, i + 16, ZIR_OP[#i64Const], 1)
+            && is_op0(f, i + 17, ZIR_OP[#i64ShrU])
+            && is_op1(f, i + 18, ZIR_OP[#localSet], cur);
+        end_ok = is_op1(f, i + 19, ZIR_OP[#br], 0)
+            && is_op0(f, i + 20, ZIR_OP[#end])
+            && is_op0(f, i + 21, ZIR_OP[#end])
+            && is_op1(f, i + 22, ZIR_OP[#localGet], cnt);
+        if cond_ok && add_ok && shr_ok && end_ok then #popcnt(x, 23) else #noMatch
+    }
+};
+
+/// Matches exact 29-op 64-bit SWAR branchless `popcnt` (`0x5555...`/`0x3333...`/`0x0f0f...`/`0x0101...`).
+local match_popcnt_swar(f: ZirFunc, i: int) -> BitopMatch = if !bitop_unchecked_span(f, i, 29) {
+    #noMatch
+} else {
+    x = get_byte(f.arg0, i, -1);
+    t = get_byte(f.arg0, i + 7, -1);
+    s1 = x >= 0
+        && t >= 0
+        && t != x
+        && !bitop_local_read_after(f, i + 29, t)
+        && is_op1(f, i, ZIR_OP[#localGet], x)
+        && is_op1(f, i + 1, ZIR_OP[#localGet], x)
+        && is_op1(f, i + 2, ZIR_OP[#i64Const], 1)
+        && is_op0(f, i + 3, ZIR_OP[#i64ShrU])
+        && is_op1(f, i + 4, ZIR_OP[#i64Const], SWAR_K[#m55])
+        && is_op0(f, i + 5, ZIR_OP[#i64And])
+        && is_op0(f, i + 6, ZIR_OP[#i64Sub])
+        && is_op1(f, i + 7, ZIR_OP[#localSet], t);
+    s2 = s1
+        && is_op1(f, i + 8, ZIR_OP[#localGet], t)
+        && is_op1(f, i + 9, ZIR_OP[#i64Const], SWAR_K[#m33])
+        && is_op0(f, i + 10, ZIR_OP[#i64And])
+        && is_op1(f, i + 11, ZIR_OP[#localGet], t)
+        && is_op1(f, i + 12, ZIR_OP[#i64Const], 2)
+        && is_op0(f, i + 13, ZIR_OP[#i64ShrU])
+        && is_op1(f, i + 14, ZIR_OP[#i64Const], SWAR_K[#m33])
+        && is_op0(f, i + 15, ZIR_OP[#i64And])
+        && is_op0(f, i + 16, ZIR_OP[#i64Add])
+        && is_op1(f, i + 17, ZIR_OP[#localSet], t);
+    s3 = s2
+        && is_op1(f, i + 18, ZIR_OP[#localGet], t)
+        && is_op1(f, i + 19, ZIR_OP[#localGet], t)
+        && is_op1(f, i + 20, ZIR_OP[#i64Const], 4)
+        && is_op0(f, i + 21, ZIR_OP[#i64ShrU])
+        && is_op0(f, i + 22, ZIR_OP[#i64Add])
+        && is_op1(f, i + 23, ZIR_OP[#i64Const], SWAR_K[#m0f])
+        && is_op0(f, i + 24, ZIR_OP[#i64And])
+        && is_op1(f, i + 25, ZIR_OP[#i64Const], SWAR_K[#m01])
+        && is_op0(f, i + 26, ZIR_OP[#i64Mul])
+        && is_op1(f, i + 27, ZIR_OP[#i64Const], SWAR_K[#sh56])
+        && is_op0(f, i + 28, ZIR_OP[#i64ShrU]);
+    if s3 then #popcnt(x, 29) else #noMatch
+};
+
+/// Matches any exact 64-bit `i64.popcnt` idiom at instruction index [i].
+match_bitop_popcnt(f: ZirFunc, i: int) -> BitopMatch = match match_popcnt_kernighan(f, i) {
+    #noMatch -> match match_popcnt_shift_loop(f, i) { #noMatch -> match_popcnt_swar(f, i), m -> m },
+    m -> m,
+};

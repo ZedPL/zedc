@@ -1,0 +1,350 @@
+//! Dense WebAssembly switch/opcode-chain lowering to compact `br_table` (`0x0E`) dispatch blocks
+//! (`zed/backend/wasm_full/wasm_opt_br_table.zed`, `PortCaps = []`).
+//!
+//! Recognizes nested `if`/`else` equality chains (`local.get L; i32.const K; i32.eq`, commuted
+//! `i32.const K; local.get L; i32.eq`, and `local.get L; i32.eqz`) sharing a single `i32` scrutinee local and
+//! uniform block result type, checks density/span profitability and branch-escape safety, and emits
+//! structured `block ... br_table ... end` dispatch while skipping `@cryptosafe` verbatim.
+
+import consts.{WASM_OP, WASM_VAL};
+import leb128.{append_bytes, get_byte, push_uleb_unchecked, set_byte};
+import wasm_opt_br_table_helpers.{
+    BrInst,
+    IfSpan,
+    SwitchCase,
+    WasmBrTableErr,
+    arm_has_no_escaping_br,
+    copy_byte_slice,
+    decode_wasm_stream,
+    emit_br_table_op,
+    emit_switch_index_expr,
+    find_if_span,
+    is_valid_block_ty,
+};
+
+/// Profitability thresholds controlling when an `if`/`else` switch chain lowers to `br_table` (`0x0E`).
+struct BrTableConfig { min_cases: int, max_span: int, min_density_pct: int }
+
+/// Result of dense switch-to-`br_table` lowering with rewrite audit counters.
+struct WasmBrTableOptResult {
+    code: [int],
+    switches_lowered: int,
+    cases_lowered: int,
+    table_entries_emitted: int,
+    bytes_before: int,
+    bytes_after: int,
+    verified: bool,
+    untouched_cryptosafe: bool,
+}
+
+local struct CmpIfMatch { loc: int, key: int, if_idx: int }
+
+local struct SwitchPlan {
+    loc: int,
+    block_ty: int,
+    min_key: int,
+    span: int,
+    cases: [SwitchCase],
+    def_s: int,
+    def_e: int,
+    next_idx: int,
+}
+
+local struct RewriteOut { bytes: [int], switches: int, cases: int, entries: int }
+
+/// Returns the default `br_table` lowering thresholds (`min_cases=3`, `max_span=256`, `min_density_pct=50`).
+br_table_default_config() -> BrTableConfig = BrTableConfig(min_cases: 3, max_span: 256, min_density_pct: 50);
+
+/// Matches `local.get L; i32.eqz; if`, `local.get L; i32.const K; i32.eq; if`, or commuted
+/// `i32.const K; local.get L; i32.eq; if` starting at `insts[i]` within `[i..limit)`.
+local match_cmp_if(insts: [BrInst], i: int, limit: int) -> CmpIfMatch | #noMatch = if i + 2 < limit
+    && insts[i].op == WASM_OP[#localGet]
+    && insts[i + 1].op == WASM_OP[#i32Eqz]
+    && insts[i + 2].op == WASM_OP[#if] { CmpIfMatch(loc: insts[i].imm0, key: 0, if_idx: i + 2) } else if i + 3
+    < limit
+    && insts[i].op == WASM_OP[#localGet]
+    && insts[i + 1].op == WASM_OP[#i32Const]
+    && insts[i + 2].op == WASM_OP[#i32Eq]
+    && insts[i + 3].op == WASM_OP[#if] {
+    CmpIfMatch(loc: insts[i].imm0, key: insts[i + 1].imm0, if_idx: i + 3)
+} else if i + 3 < limit
+    && insts[i].op == WASM_OP[#i32Const]
+    && insts[i + 1].op == WASM_OP[#localGet]
+    && insts[i + 2].op == WASM_OP[#i32Eq]
+    && insts[i + 3].op == WASM_OP[#if] {
+    CmpIfMatch(loc: insts[i + 1].imm0, key: insts[i].imm0, if_idx: i + 3)
+} else { #noMatch };
+
+/// Returns `true` iff [key] is already present in [cases].
+local has_case_key(cases: [SwitchCase], key: int) -> bool = loop i {
+    initial .found = false;
+    while i < cases.len && !found;
+    found' = cases[i].key == key;
+}.found;
+
+/// Computes `(min_key, max_key)` across non-empty [cases].
+local case_key_bounds(cases: [SwitchCase]) -> (int, int) {
+    k0 = cases[0].key;
+    st = loop i {
+        initial .lo = k0;
+        initial .hi = k0;
+        while i < cases.len;
+        k = cases[i].key;
+        lo' = if k < lo then k else lo;
+        hi' = if k > hi then k else hi;
+    };
+    (st.lo, st.hi)
+}
+
+/// Verifies every case arm and the default body have no escaping relative branches.
+local all_arms_safe(
+    code: [int],
+    insts: [BrInst],
+    cases: [SwitchCase],
+    def_s: int,
+    def_e: int,
+) -> bool = arm_has_no_escaping_br(code, insts, def_s, def_e)
+    && loop i {
+        initial .ok = true;
+        while i < cases.len && ok;
+        c = cases[i];
+        ok' = arm_has_no_escaping_br(code, insts, c.body_s, c.body_e);
+    }.ok;
+
+/// Attempts to extract a profitable, branch-safe dense switch chain starting at `insts[start]` in
+/// `[start..limit)`.
+local try_match_switch_chain(
+    code: [int],
+    insts: [BrInst],
+    start: int,
+    limit: int,
+    cfg: BrTableConfig,
+) -> SwitchPlan | #noMatch = match match_cmp_if(insts, start, limit) {
+    #noMatch -> #noMatch,
+    m0 -> match find_if_span(insts, m0.if_idx, limit) {
+        #noMatch -> #noMatch,
+        sp0 -> {
+            b0_end = if sp0.else_idx >= 0 then sp0.else_idx else sp0.end_idx;
+            c0 = [SwitchCase(key: m0.key, body_s: m0.if_idx + 1, body_e: b0_end)];
+            st = loop {
+                initial .cur = sp0;
+                initial .cs = c0;
+                initial .cont = sp0.else_idx >= 0;
+                while cont;
+                es = cur.else_idx + 1;
+                ee = cur.end_idx;
+                match match_cmp_if(insts, es, ee) {
+                    #noMatch -> {
+                        cont' = false;
+                    },
+                    mi -> if mi.loc != m0.loc {
+                        cont' = false;
+                    } else {
+                        match find_if_span(insts, mi.if_idx, ee) {
+                            #noMatch -> {
+                                cont' = false;
+                            },
+                            spi -> if spi.block_ty != sp0.block_ty || spi.end_idx != ee - 1 {
+                                cont' = false;
+                            } else {
+                                bi_end = if spi.else_idx >= 0 then spi.else_idx else spi.end_idx;
+                                if !has_case_key(cs, mi.key) {
+                                    cs' = cs.push(
+                                        SwitchCase(key: mi.key, body_s: mi.if_idx + 1, body_e: bi_end),
+                                    );
+                                };
+                                cur' = spi;
+                                cont' = spi.else_idx >= 0;
+                            },
+                        };
+                    },
+                };
+            };
+            def_s = if st.cur.else_idx >= 0 then st.cur.else_idx + 1 else 0;
+            def_e = if st.cur.else_idx >= 0 then st.cur.end_idx else 0;
+            m = st.cs.len;
+            min_req = if cfg.min_cases > 2 then cfg.min_cases else 2;
+            if m < min_req { #noMatch } else {
+                (lo, hi) = case_key_bounds(st.cs);
+                diff = hi - lo;
+                span = diff + 1;
+                if diff < 0 || span > cfg.max_span || m * 100 < span * cfg.min_density_pct {
+                    #noMatch
+                } else if !all_arms_safe(code, insts, st.cs, def_s, def_e) { #noMatch } else {
+                    SwitchPlan(
+                        loc: m0.loc,
+                        block_ty: sp0.block_ty,
+                        min_key: lo,
+                        span:,
+                        cases: st.cs,
+                        def_s:,
+                        def_e:,
+                        next_idx: sp0.end_idx + 1,
+                    )
+                }
+            }
+        },
+    },
+};
+
+/// Builds the dense `br_table` target-depth vector of length [plan.span], routing gaps to `plan.cases.len`.
+local build_target_table(plan: SwitchPlan) -> [int] {
+    def_tgt = plan.cases.len;
+    base = loop i {
+        initial .out: [int] = [];
+        while i < plan.span;
+        out' = out.push(def_tgt);
+    }.out;
+    loop k {
+        initial .tbl = base;
+        while k < plan.cases.len;
+        slot = plan.cases[k].key - plan.min_key;
+        tbl' = set_byte(tbl, slot, k);
+    }.tbl
+}
+
+/// Emits the opening `$exit` block, `m + 1` void dispatch blocks, index expression, and `br_table` op.
+local emit_dispatch_header(
+    out: [int],
+    loc: int,
+    block_ty: int,
+    min_key: int,
+    targets: [int],
+    num_cases: int,
+) -> [int] {
+    b0 = out.push(WASM_OP[#block]).push(block_ty);
+    b1 = loop k {
+        initial .buf = b0;
+        while k <= num_cases;
+        buf' = buf.push(WASM_OP[#block]).push(WASM_VAL[#blockVoid]);
+    }.buf;
+    b2 = emit_switch_index_expr(b1, loc, min_key);
+    emit_br_table_op(b2, targets, num_cases)
+}
+
+/// Rewrites `insts[s..e)` into optimized Wasm bytes, lowering every qualifying dense switch recursively.
+local rewrite_range(code: [int], insts: [BrInst], s: int, e: int, cfg: BrTableConfig) -> RewriteOut {
+    st = loop {
+        initial .p = s;
+        initial .out: [int] = [];
+        initial .sw = 0;
+        initial .cs = 0;
+        initial .ent = 0;
+        while p < e;
+        match try_match_switch_chain(code, insts, p, e, cfg) {
+            #noMatch -> {
+                ins = insts[p];
+                out' = copy_byte_slice(out, code, ins.s, ins.e);
+                p' = p + 1;
+            },
+            plan -> {
+                m = plan.cases.len;
+                targets = build_target_table(plan);
+                hdr = emit_dispatch_header(out, plan.loc, plan.block_ty, plan.min_key, targets, m);
+                arms = loop k {
+                    initial .ab = hdr;
+                    initial .asw = sw + 1;
+                    initial .acs = cs + m;
+                    initial .aent = ent + plan.span;
+                    while k < m;
+                    c = plan.cases[k];
+                    sub = rewrite_range(code, insts, c.body_s, c.body_e, cfg);
+                    b_body = append_bytes(ab.push(WASM_OP[#end]), sub.bytes);
+                    ab' = push_uleb_unchecked(b_body.push(WASM_OP[#br]), m - k);
+                    asw' = asw + sub.switches;
+                    acs' = acs + sub.cases;
+                    aent' = aent + sub.entries;
+                };
+                def_sub = rewrite_range(code, insts, plan.def_s, plan.def_e, cfg);
+                out' = append_bytes(arms.ab.push(WASM_OP[#end]), def_sub.bytes).push(WASM_OP[#end]);
+                sw' = arms.asw + def_sub.switches;
+                cs' = arms.acs + def_sub.cases;
+                ent' = arms.aent + def_sub.entries;
+                p' = plan.next_idx;
+            },
+        };
+    };
+    RewriteOut(bytes: st.out, switches: st.sw, cases: st.cs, entries: st.ent)
+}
+
+/// Lowers dense `if`/`else` switch chains in [code] into compact Wasm `br_table` (`0x0E`) dispatch blocks
+/// using [cfg], skipping `@cryptosafe` functions verbatim and verifying the output stream fail-closed.
+optimize_wasm_br_table_cfg(code: [int], cfg: BrTableConfig, cryptosafe: bool) -> WasmBrTableOptResult
+    | WasmBrTableErr = if cryptosafe {
+    WasmBrTableOptResult(
+        code:,
+        switches_lowered: 0,
+        cases_lowered: 0,
+        table_entries_emitted: 0,
+        bytes_before: code.len,
+        bytes_after: code.len,
+        verified: true,
+        untouched_cryptosafe: true,
+    )
+} else {
+    match decode_wasm_stream(code) {
+        #wasmDecodeError -> #wasmDecodeError,
+        insts -> {
+            rw = rewrite_range(code, insts, 0, insts.len, cfg);
+            match decode_wasm_stream(rw.bytes) {
+                #wasmDecodeError -> #wasmDecodeError,
+                _ -> WasmBrTableOptResult(
+                    code: rw.bytes,
+                    switches_lowered: rw.switches,
+                    cases_lowered: rw.cases,
+                    table_entries_emitted: rw.entries,
+                    bytes_before: code.len,
+                    bytes_after: rw.bytes.len,
+                    verified: true,
+                    untouched_cryptosafe: false,
+                ),
+            }
+        },
+    }
+};
+
+/// Lowers dense `if`/`else` switch chains in [code] into compact Wasm `br_table` (`0x0E`) dispatch blocks
+/// using the default profitability configuration (`min_cases=3`, `max_span=256`, `min_density_pct=50`).
+optimize_wasm_br_table(code: [int], cryptosafe: bool) -> WasmBrTableOptResult
+    | WasmBrTableErr = optimize_wasm_br_table_cfg(code, br_table_default_config(), cryptosafe);
+
+/// Directly emits a validated Wasm `br_table` (`0x0E`) dispatch block for scrutinee [local_idx], block result
+/// type [block_ty], base offset [min_key], [targets], case [bodies], and [default_body]. Rejects
+/// `@cryptosafe` calls fail-closed with `#cryptosafeViolation`.
+emit_wasm_br_table_dispatch(
+    local_idx: int,
+    block_ty: int,
+    min_key: int,
+    targets: [int],
+    bodies: [[int]],
+    default_body: [int],
+    cryptosafe: bool,
+) -> [int] | WasmBrTableErr = if cryptosafe { #cryptosafeViolation } else if local_idx < 0
+    || !is_valid_block_ty(block_ty)
+    || bodies.len == 0
+    || targets.len == 0 { #invalidBrTable } else {
+    m = bodies.len;
+    tgts_ok = loop i {
+        initial .ok = true;
+        while i < targets.len && ok;
+        t = get_byte(targets, i, -1);
+        ok' = t >= 0 && t <= m;
+    }.ok;
+    if !tgts_ok { #invalidBrTable } else {
+        hdr = emit_dispatch_header([], local_idx, block_ty, min_key, targets, m);
+        arms = loop k {
+            initial .buf = hdr;
+            while k < m;
+            b_body = append_bytes(buf.push(WASM_OP[#end]), bodies[k]);
+            buf' = push_uleb_unchecked(b_body.push(WASM_OP[#br]), m - k);
+        }.buf;
+        append_bytes(arms.push(WASM_OP[#end]), default_body).push(WASM_OP[#end])
+    }
+};
+
+/// Validates a raw WebAssembly 2.0 instruction byte stream, returning the decoded instruction count or a
+/// fail-closed `#wasmDecodeError`.
+validate_wasm_br_table_stream(code: [int]) -> int | WasmBrTableErr = match decode_wasm_stream(code) {
+    #wasmDecodeError -> #wasmDecodeError,
+    insts -> insts.len,
+};

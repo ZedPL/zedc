@@ -1,0 +1,366 @@
+//! Pure-Zed Wave O29 2-wide ARM64 NEON (`v.2d`) loop vectorization pass (`LD1`/`ST1`/`FADD.2D`/`FSUB.2D`/
+//! `FMUL.2D`/`ADD.2D`) for clean stride-1 `f64`/`i64` loops with scalar tail (`PortCaps = []`).
+//!
+//! Strictly skips `@cryptosafe` functions and `#secret`-tainted IR verbatim, preserving scalar fallback
+//! instruction streams byte-for-byte.
+
+import arm64_opt_neon_vec_helpers.{
+    LoopScanResult,
+    find_neon_loop_bounds,
+    has_secret_taint,
+    scan_neon_loop_body,
+    verify_neon_vec_structure,
+};
+import consts.{A64_COND, A64_ENC, A64_OP, A64_REG};
+import encode.{encode_inst, mk_inst, words_to_bytes};
+import ir.{IrFunc};
+import ir_consts.{VTY};
+import isa_tiers.{gi, tier_has_features};
+import neon_fma.{
+    NEON_FMA_MASK,
+    NEON_FMA_OP,
+    enc_add_2d,
+    enc_dup_2d_d0,
+    enc_fadd_2d,
+    enc_fmul_2d,
+    enc_fsub_2d,
+    enc_ld1_2d,
+    enc_st1_2d,
+    neon_verify_le32,
+};
+
+/// Architectural register indices and branch-displacement constants for emitted NEON + tail kernels.
+local VEC_CFG = {
+    #vec_lanes -> 2,
+    #tail_step -> 1,
+    #word_bytes -> 8,
+    #r_dst -> 0,
+    #r_a -> 1,
+    #r_b -> 2,
+    #r_n_bin -> 3,
+    #r_n_scale -> 2,
+    #r_tmp0 -> 9,
+    #r_tmp1 -> 10,
+    #bin_vec_idx -> 4,
+    #bin_tail_idx -> 11,
+    #bin_exit_idx -> 21,
+    #scl_vec_idx -> 5,
+    #scl_tail_idx -> 11,
+    #scl_exit_idx -> 19,
+};
+
+/// Supported 2-wide NEON `.2d` stride-1 loop kernel kinds.
+type NeonVecKernelKind = #mapFaddF64 | #mapFsubF64 | #mapFmulF64 | #mapAddI64 | #scaleFmulF64;
+
+/// Fail-closed rejection reasons for 2-wide NEON loop vectorization.
+type NeonVecReject = #cryptosafeSkipped
+    | #unsupportedFeature
+    | #noCountedLoop
+    | #disqualifyingOp
+    | #nonUnitStride
+    | #aliasingHazard
+    | #unsupportedKernelOp;
+
+/// Emission error reasons for 2-wide NEON loop code generation.
+type NeonVecEmitErr = #cryptosafeViolation | #unsupportedFeature | #encodingError;
+
+/// Verified stride-1 `f64`/`i64` loop descriptor extracted from Low-ZIR [IrFunc].
+struct NeonVecLoopDesc {
+    kind: NeonVecKernelKind,
+    loop_hdr: int,
+    loop_latch: int,
+    elem_vty: int,
+    neon_op: int,
+    scalar_op: int,
+    load_count: int,
+    store_count: int,
+    host_feats: int,
+}
+
+/// Emitted 32-bit AArch64 machine-code words and LE32 byte stream for a 2-wide NEON loop with scalar tail.
+struct NeonVecCode {
+    kind: NeonVecKernelKind,
+    words: [int],
+    bytes: [int],
+    vec_body_idx: int,
+    tail_body_idx: int,
+    vec_op_word: int,
+    ld1_count: int,
+    st1_count: int,
+}
+
+/// Output of `arm64_opt_neon_vec_pass` (falls back to `fallback_words` verbatim when skipped or rejected).
+struct NeonVecPassResult {
+    vectorized: bool,
+    skipped_cs: bool,
+    reject: NeonVecReject | #none,
+    words: [int],
+    bytes: [int],
+    vec_body_idx: int,
+    tail_body_idx: int,
+    vec_op_word: int,
+}
+
+// --- 1. Low-ZIR Stride-1 Loop Detection & Legality Gate ---
+
+local mk_desc(
+    kind: NeonVecKernelKind,
+    hdr: int,
+    latch: int,
+    ety: int,
+    nop: int,
+    sop: int,
+    lds: int,
+    sts: int,
+    hf: int,
+) -> NeonVecLoopDesc = NeonVecLoopDesc(
+    kind:,
+    loop_hdr: hdr,
+    loop_latch: latch,
+    elem_vty: ety,
+    neon_op: nop,
+    scalar_op: sop,
+    load_count: lds,
+    store_count: sts,
+    host_feats: hf,
+);
+
+local classify_loop_scan(sc: LoopScanResult, hdr: int, latch: int, hf: int) -> NeonVecLoopDesc
+    | NeonVecReject {
+    (f, i6) = (VTY[#f64], VTY[#i64]);
+    if sc.stores != 1 { #unsupportedKernelOp } else if sc.loads == 2
+        && sc.elem_vty == f
+        && sc.fadd == 1
+        && sc.fsub == 0
+        && sc.fmul == 0
+        && sc.iadd == 0 {
+        mk_desc(#mapFaddF64, hdr, latch, f, NEON_FMA_OP[#fadd_2d], A64_OP[#fadd_d], 2, 1, hf)
+    } else if sc.loads == 2
+        && sc.elem_vty == f
+        && sc.fsub == 1
+        && sc.fadd == 0
+        && sc.fmul == 0
+        && sc.iadd == 0 {
+        mk_desc(#mapFsubF64, hdr, latch, f, NEON_FMA_OP[#fsub_2d], A64_OP[#fsub_d], 2, 1, hf)
+    } else if sc.loads == 2
+        && sc.elem_vty == f
+        && sc.fmul == 1
+        && sc.fadd == 0
+        && sc.fsub == 0
+        && sc.iadd == 0 {
+        mk_desc(#mapFmulF64, hdr, latch, f, NEON_FMA_OP[#fmul_2d], A64_OP[#fmul_d], 2, 1, hf)
+    } else if sc.loads == 2
+        && sc.elem_vty == i6
+        && sc.iadd == 1
+        && sc.fadd == 0
+        && sc.fsub == 0
+        && sc.fmul == 0 {
+        mk_desc(#mapAddI64, hdr, latch, i6, NEON_FMA_OP[#add_2d], A64_OP[#add_reg], 2, 1, hf)
+    } else if sc.loads == 1
+        && sc.elem_vty == f
+        && sc.fmul == 1
+        && sc.inv_fp >= 1
+        && sc.fadd == 0
+        && sc.fsub == 0
+        && sc.iadd == 0 {
+        mk_desc(#scaleFmulF64, hdr, latch, f, NEON_FMA_OP[#fmul_2d], A64_OP[#fmul_d], 1, 1, hf)
+    } else { #unsupportedKernelOp }
+}
+
+/// Detects a clean stride-1 `f64`/`i64` counted loop in [fn] eligible for 2-wide NEON (`v.2d`) lowering.
+detect_arm64_neon_vec_loop(fn: IrFunc) -> NeonVecLoopDesc | NeonVecReject {
+    if fn.cryptosafe || has_secret_taint(fn) { #cryptosafeSkipped } else if !tier_has_features(
+        fn.host_feats,
+        NEON_FMA_MASK,
+    ) { #unsupportedFeature } else if fn.num_blocks < 2 || fn.ops.len == 0 { #noCountedLoop } else {
+        (hdr, latch) = find_neon_loop_bounds(fn);
+        if hdr < 0 { #noCountedLoop } else {
+            sc = scan_neon_loop_body(fn, hdr, latch);
+            if sc.disqual { #disqualifyingOp } else if sc.non_unit || !sc.has_unit_stride {
+                #nonUnitStride
+            } else if sc.alias_haz { #aliasingHazard } else {
+                classify_loop_scan(sc, hdr, latch, fn.host_feats)
+            }
+        }
+    }
+}
+
+// --- 2. Exact 32-Bit ARM64 NEON `.2d` Main Loop + Scalar Tail Emitter ---
+
+local enc_sc(op: int, rd: int, rn: int, rm: int, imm: int, cond: int) -> int {
+    encode_inst(mk_inst(op, rd, rn, rm, 0, imm, cond, 0))
+}
+
+local enc_cmp(rn: int, imm: int) -> int = enc_sc(A64_OP[#cmp_imm], A64_REG[#zr], rn, 0, imm, 0);
+
+local enc_bcond(cond: int, from_idx: int, to_idx: int) -> int {
+    enc_sc(A64_OP[#b_cond], 0, 0, 0, (to_idx - from_idx) * A64_ENC[#insn_bytes], cond)
+}
+
+local enc_cbz(rt: int, from_idx: int, to_idx: int) -> int {
+    enc_sc(A64_OP[#cbz], rt, 0, 0, (to_idx - from_idx) * A64_ENC[#insn_bytes], 0)
+}
+
+local unwrap_nv(r: int | #invalidReg) -> int = match r { (w is int) -> w, _ -> -1 };
+
+local all_valid_words(ws: [int]) -> bool = loop i {
+    initial .ok = true;
+    while i < ws.len && ok;
+    w = gi(ws, i, -1);
+    ok' = w >= 0 && w <= A64_ENC[#u32_max];
+}.ok;
+
+local emit_binary_kernel_words(kind: NeonVecKernelKind) -> ([int], int) {
+    (dst, ra, rb, rn) = (VEC_CFG[#r_dst], VEC_CFG[#r_a], VEC_CFG[#r_b], VEC_CFG[#r_n_bin]);
+    (vl, wb) = (VEC_CFG[#vec_lanes], VEC_CFG[#word_bytes]);
+    (vi, ti, ei) = (VEC_CFG[#bin_vec_idx], VEC_CFG[#bin_tail_idx], VEC_CFG[#bin_exit_idx]);
+    vec_op = if kind == #mapFaddF64 { unwrap_nv(enc_fadd_2d(0, 0, 1)) } else if kind == #mapFsubF64 {
+        unwrap_nv(enc_fsub_2d(0, 0, 1))
+    } else if kind == #mapFmulF64 { unwrap_nv(enc_fmul_2d(0, 0, 1)) } else { unwrap_nv(enc_add_2d(0, 0, 1)) };
+    is_i64 = kind == #mapAddI64;
+    (t0, t1) = (VEC_CFG[#r_tmp0], VEC_CFG[#r_tmp1]);
+    t_ld0 = if is_i64 then enc_sc(A64_OP[#ldr_uoff], t0, ra, 0, 0, 0) else enc_sc(
+        A64_OP[#ldr_d_uoff],
+        0,
+        ra,
+        0,
+        0,
+        0,
+    );
+    t_ld1 = if is_i64 then enc_sc(A64_OP[#ldr_uoff], t1, rb, 0, 0, 0) else enc_sc(
+        A64_OP[#ldr_d_uoff],
+        1,
+        rb,
+        0,
+        0,
+        0,
+    );
+    t_op = if is_i64 { enc_sc(A64_OP[#add_reg], t0, t0, t1, 0, 0) } else if kind == #mapFaddF64 {
+        enc_sc(A64_OP[#fadd_d], 0, 0, 1, 0, 0)
+    } else if kind == #mapFsubF64 { enc_sc(A64_OP[#fsub_d], 0, 0, 1, 0, 0) } else {
+        enc_sc(A64_OP[#fmul_d], 0, 0, 1, 0, 0)
+    };
+    t_st = if is_i64 then enc_sc(A64_OP[#str_uoff], t0, dst, 0, 0, 0) else enc_sc(
+        A64_OP[#str_d_uoff],
+        0,
+        dst,
+        0,
+        0,
+        0,
+    );
+    ws = [
+        enc_cmp(rn, 0),
+        enc_bcond(A64_COND[#le], 1, ei),
+        enc_cmp(rn, vl),
+        enc_bcond(A64_COND[#lt], 3, ti),
+        unwrap_nv(enc_ld1_2d(0, ra, true)),
+        unwrap_nv(enc_ld1_2d(1, rb, true)),
+        vec_op,
+        unwrap_nv(enc_st1_2d(0, dst, true)),
+        enc_sc(A64_OP[#sub_imm], rn, rn, 0, vl, 0),
+        enc_cmp(rn, vl),
+        enc_bcond(A64_COND[#ge], 10, vi),
+        enc_cbz(rn, ti, ei),
+        t_ld0,
+        t_ld1,
+        t_op,
+        t_st,
+        enc_sc(A64_OP[#add_imm], ra, ra, 0, wb, 0),
+        enc_sc(A64_OP[#add_imm], rb, rb, 0, wb, 0),
+        enc_sc(A64_OP[#add_imm], dst, dst, 0, wb, 0),
+        enc_sc(A64_OP[#subs_imm], rn, rn, 0, VEC_CFG[#tail_step], 0),
+        enc_bcond(A64_COND[#gt], 20, ti + 1),
+        enc_sc(A64_OP[#ret], 0, A64_REG[#lr], 0, 0, 0),
+    ];
+    (ws, vec_op)
+}
+
+local emit_scale_kernel_words() -> ([int], int) {
+    (dst, ra, rn) = (VEC_CFG[#r_dst], VEC_CFG[#r_a], VEC_CFG[#r_n_scale]);
+    (vl, wb) = (VEC_CFG[#vec_lanes], VEC_CFG[#word_bytes]);
+    (vi, ti, ei) = (VEC_CFG[#scl_vec_idx], VEC_CFG[#scl_tail_idx], VEC_CFG[#scl_exit_idx]);
+    vec_op = unwrap_nv(enc_fmul_2d(2, 2, 1));
+    ws = [
+        enc_cmp(rn, 0),
+        enc_bcond(A64_COND[#le], 1, ei),
+        enc_cmp(rn, vl),
+        enc_bcond(A64_COND[#lt], 3, ti),
+        unwrap_nv(enc_dup_2d_d0(1, 0)),
+        unwrap_nv(enc_ld1_2d(2, ra, true)),
+        vec_op,
+        unwrap_nv(enc_st1_2d(2, dst, true)),
+        enc_sc(A64_OP[#sub_imm], rn, rn, 0, vl, 0),
+        enc_cmp(rn, vl),
+        enc_bcond(A64_COND[#ge], 10, vi),
+        enc_cbz(rn, ti, ei),
+        enc_sc(A64_OP[#ldr_d_uoff], 2, ra, 0, 0, 0),
+        enc_sc(A64_OP[#fmul_d], 2, 2, 0, 0, 0),
+        enc_sc(A64_OP[#str_d_uoff], 2, dst, 0, 0, 0),
+        enc_sc(A64_OP[#add_imm], ra, ra, 0, wb, 0),
+        enc_sc(A64_OP[#add_imm], dst, dst, 0, wb, 0),
+        enc_sc(A64_OP[#subs_imm], rn, rn, 0, VEC_CFG[#tail_step], 0),
+        enc_bcond(A64_COND[#gt], 18, ti + 1),
+        enc_sc(A64_OP[#ret], 0, A64_REG[#lr], 0, 0, 0),
+    ];
+    (ws, vec_op)
+}
+
+/// Emits complete 2-wide NEON (`v.2d`) main loop + scalar tail AArch64 words for [kind].
+emit_arm64_neon_vec_kernel(kind: NeonVecKernelKind, host_feats: int, cryptosafe: bool) -> NeonVecCode
+    | NeonVecEmitErr {
+    if cryptosafe { #cryptosafeViolation } else if !tier_has_features(host_feats, NEON_FMA_MASK) {
+        #unsupportedFeature
+    } else {
+        is_scale = kind == #scaleFmulF64;
+        (ws, opw) = if is_scale then emit_scale_kernel_words() else emit_binary_kernel_words(kind);
+        if !all_valid_words(ws) { #encodingError } else {
+            NeonVecCode(
+                kind:,
+                words: ws,
+                bytes: words_to_bytes(ws),
+                vec_body_idx: if is_scale then VEC_CFG[#scl_vec_idx] else VEC_CFG[#bin_vec_idx],
+                tail_body_idx: if is_scale then VEC_CFG[#scl_tail_idx] else VEC_CFG[#bin_tail_idx],
+                vec_op_word: opw,
+                ld1_count: if is_scale then 1 else 2,
+                st1_count: 1,
+            )
+        }
+    }
+}
+
+/// Verifies exact LE32 byte serialization and architectural instruction/branch structure of [code].
+verify_arm64_neon_vec_code(code: NeonVecCode) -> bool = neon_verify_le32(code.words, code.bytes)
+    && verify_neon_vec_structure(code.words, code.vec_body_idx, code.tail_body_idx);
+
+local mk_fallback_res(fb: [int], cs: bool, rej: NeonVecReject) -> NeonVecPassResult = NeonVecPassResult(
+    vectorized: false,
+    skipped_cs: cs,
+    reject: rej,
+    words: fb,
+    bytes: words_to_bytes(fb),
+    vec_body_idx: -1,
+    tail_body_idx: -1,
+    vec_op_word: -1,
+);
+
+/// Runs the Wave O29 2-wide NEON loop vectorization pass, skipping `@cryptosafe` and `#secret` verbatim.
+arm64_opt_neon_vec_pass(fn: IrFunc, fallback_words: [int]) -> NeonVecPassResult {
+    match detect_arm64_neon_vec_loop(fn) {
+        (rej is NeonVecReject) -> mk_fallback_res(fallback_words, rej == #cryptosafeSkipped, rej),
+        lp -> match emit_arm64_neon_vec_kernel(lp.kind, lp.host_feats, fn.cryptosafe) {
+            (c is NeonVecCode) -> NeonVecPassResult(
+                vectorized: true,
+                skipped_cs: false,
+                reject: #none,
+                words: c.words,
+                bytes: c.bytes,
+                vec_body_idx: c.vec_body_idx,
+                tail_body_idx: c.tail_body_idx,
+                vec_op_word: c.vec_op_word,
+            ),
+            #cryptosafeViolation -> mk_fallback_res(fallback_words, true, #cryptosafeSkipped),
+            #unsupportedFeature -> mk_fallback_res(fallback_words, false, #unsupportedFeature),
+            #encodingError -> mk_fallback_res(fallback_words, false, #unsupportedKernelOp),
+        },
+    }
+}

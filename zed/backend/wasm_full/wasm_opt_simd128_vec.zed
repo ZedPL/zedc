@@ -1,0 +1,440 @@
+//! 2-Wide WebAssembly SIMD128 (`v128.load`/`f64x2.add`/`f64x2.sub`/`f64x2.mul`/`i64x2.add`) Loop Vectorizer
+//! with Scalar Tail and Strict IEEE-754 Parity (`zed/backend/wasm_full/wasm_opt_simd128_vec.zed`,
+//! `PortCaps = []`).
+//!
+//! Recognizes canonical unit-stride 8-byte (`f64`/`i64`) counted scalar `block; loop` bodies and rewrites
+//! them into a 2-wide `0xFD` SIMD128 vector loop (`idx += 2`, overflow-free `n - idx < 2` guard, optional
+//! zero-local runtime overlap guard) followed by the exact original scalar loop as a 0-or-1-element scalar
+//! tail. Preserves strict IEEE-754 binary64 bit-exactness (no reassociation, no FMA), rejects same-base
+//! shifted-offset loop-carried overlaps, and skips `@cryptosafe` functions verbatim.
+
+import consts.{WASM_ALIGN, WASM_OP, WASM_VAL};
+import leb128.{append_bytes, push_sleb_unchecked, push_uleb_unchecked};
+import wasm_opt_simd128_vec_helpers.{
+    DecodedInst,
+    LoopMatch,
+    SIMD128_VEC_OP,
+    WasmVecDecErr,
+    WasmVecLoopOp,
+    copy_byte_slice,
+    decode_wasm_stream,
+    emit_vec_simd_op,
+    emit_vec_v128_load,
+    emit_vec_v128_store,
+};
+
+/// Fail-closed error atoms returned by SIMD128 loop vectorization and stream validation.
+type WasmSimdVecErr = #cryptosafeViolation | WasmVecDecErr;
+
+/// Result of 2-wide Wasm SIMD128 loop vectorization with per-op audit counters and safety flags.
+struct WasmSimdVecResult {
+    code: [int],
+    loops_vectorized: int,
+    f64x2_add_loops: int,
+    f64x2_sub_loops: int,
+    f64x2_mul_loops: int,
+    i64x2_add_loops: int,
+    scalar_tails_emitted: int,
+    alias_guards_emitted: int,
+    strict_ieee754: bool,
+    branch_depth_ok: bool,
+    untouched_cryptosafe: bool,
+}
+
+local VEC_CFG = { #loopLen -> 30, #v128B -> 16, #elemShift -> 3, #aliasSpan -> 15, #aliasBound -> 31 };
+
+local clamp_align(al: int) -> int[0..=4] = if al < 0 { 0 } else if al > WASM_ALIGN[#a8] {
+    WASM_ALIGN[#a8]
+} else { al };
+
+local clamp_off(off: int) -> int[0..] = if off < 0 then 0 else off;
+
+local clamp_loc(loc: int) -> int[0..] = if loc < 0 then 0 else loc;
+
+local no_static_overlap(dst: int, d_off: int, src: int, s_off: int) -> bool {
+    diff = if d_off >= s_off then d_off - s_off else s_off - d_off;
+    dst != src || d_off == s_off || diff >= VEC_CFG[#v128B]
+}
+
+local is_local_get(ins: DecodedInst, loc: int) -> bool = ins.op == WASM_OP[#localGet] && ins.imm0 == loc;
+
+local is_i32_const(ins: DecodedInst, val: int) -> bool = ins.op == WASM_OP[#i32Const] && ins.imm0 == val;
+
+/// Classifies a `(load_a, load_b, arith, store)` opcode quadruple into a supported 2-wide SIMD128 op.
+local classify_vec_op(ld_a: int, ld_b: int, ar: int, st: int) -> WasmVecLoopOp | #none {
+    is_f64 = ld_a == WASM_OP[#f64Load] && ld_b == WASM_OP[#f64Load] && st == WASM_OP[#f64Store];
+    is_i64 = ld_a == WASM_OP[#i64Load] && ld_b == WASM_OP[#i64Load] && st == WASM_OP[#i64Store];
+    if is_f64 && ar == WASM_OP[#f64Add] { #f64x2Add } else if is_f64 && ar == WASM_OP[#f64Sub] {
+        #f64x2Sub
+    } else if is_f64 && ar == WASM_OP[#f64Mul] { #f64x2Mul } else if is_i64 && ar == WASM_OP[#i64Add] {
+        #i64x2Add
+    } else { #none }
+}
+
+/// Maps [kind] to its canonical `0xFD` SIMD128 sub-opcode.
+local simd_sub_for_kind(kind: WasmVecLoopOp) -> int[0..] = match kind {
+    #f64x2Add -> SIMD128_VEC_OP[#f64x2Add],
+    #f64x2Sub -> SIMD128_VEC_OP[#f64x2Sub],
+    #f64x2Mul -> SIMD128_VEC_OP[#f64x2Mul],
+    #i64x2Add -> SIMD128_VEC_OP[#i64x2Add],
+};
+
+/// Verifies loop header/step skeleton and local-index disjointness for a 30-inst counted scalar loop.
+local check_loop_skeleton(insts: [DecodedInst], i: int) -> bool {
+    idx = insts[i + 2].imm0;
+    n = insts[i + 3].imm0;
+    off = insts[i + 9].imm0;
+    dst = insts[i + 10].imm0;
+    a = insts[i + 13].imm0;
+    b = insts[i + 17].imm0;
+    hdr_ok = insts[i].op == WASM_OP[#block]
+        && insts[i].imm0 == WASM_VAL[#blockVoid]
+        && insts[i + 1].op == WASM_OP[#loop]
+        && insts[i + 1].imm0 == WASM_VAL[#blockVoid]
+        && insts[i + 2].op == WASM_OP[#localGet]
+        && insts[i + 3].op == WASM_OP[#localGet]
+        && (insts[i + 4].op == WASM_OP[#i32GeS] || insts[i + 4].op == WASM_OP[#i32GeU])
+        && insts[i + 5].op == WASM_OP[#brIf]
+        && insts[i + 5].imm0 == 1;
+    off_ok = is_local_get(insts[i + 6], idx)
+        && is_i32_const(insts[i + 7], VEC_CFG[#elemShift])
+        && insts[i + 8].op == WASM_OP[#i32Shl]
+        && insts[i + 9].op == WASM_OP[#localSet];
+    ea_ok = insts[i + 10].op == WASM_OP[#localGet]
+        && is_local_get(insts[i + 11], off)
+        && insts[i + 12].op == WASM_OP[#i32Add]
+        && insts[i + 13].op == WASM_OP[#localGet]
+        && is_local_get(insts[i + 14], off)
+        && insts[i + 15].op == WASM_OP[#i32Add]
+        && insts[i + 17].op == WASM_OP[#localGet]
+        && is_local_get(insts[i + 18], off)
+        && insts[i + 19].op == WASM_OP[#i32Add];
+    step_ok = is_local_get(insts[i + 23], idx)
+        && is_i32_const(insts[i + 24], 1)
+        && insts[i + 25].op == WASM_OP[#i32Add]
+        && insts[i + 26].op == WASM_OP[#localSet]
+        && insts[i + 26].imm0 == idx
+        && insts[i + 27].op == WASM_OP[#br]
+        && insts[i + 27].imm0 == 0
+        && insts[i + 28].op == WASM_OP[#end]
+        && insts[i + 29].op == WASM_OP[#end];
+    disj_ok = idx != n
+        && idx != off
+        && n != off
+        && off != dst
+        && off != a
+        && off != b
+        && idx != dst
+        && idx != a
+        && idx != b;
+    hdr_ok && off_ok && ea_ok && step_ok && disj_ok
+}
+
+/// Attempts to match a canonical unit-stride 8-byte scalar counted loop starting at `insts[i]`.
+local match_scalar_vec_loop(insts: [DecodedInst], i: int) -> LoopMatch | #none = if i + VEC_CFG[#loopLen]
+    > insts.len
+    || !check_loop_skeleton(insts, i) { #none } else {
+    ld_a = insts[i + 16];
+    ld_b = insts[i + 20];
+    ar = insts[i + 21];
+    st = insts[i + 22];
+    match classify_vec_op(ld_a.op, ld_b.op, ar.op, st.op) {
+        #none -> #none,
+        kind -> {
+            dst = insts[i + 10].imm0;
+            a = insts[i + 13].imm0;
+            b = insts[i + 17].imm0;
+            al_ok = ld_a.imm0 <= WASM_ALIGN[#a8]
+                && ld_b.imm0 <= WASM_ALIGN[#a8]
+                && st.imm0 <= WASM_ALIGN[#a8];
+            ov_ok = no_static_overlap(dst, st.imm1, a, ld_a.imm1)
+                && no_static_overlap(dst, st.imm1, b, ld_b.imm1);
+            if !al_ok || !ov_ok { #none } else {
+                LoopMatch(
+                    kind:,
+                    idx_loc: insts[i + 2].imm0,
+                    n_loc: insts[i + 3].imm0,
+                    off_loc: insts[i + 9].imm0,
+                    dst_loc: dst,
+                    a_loc: a,
+                    b_loc: b,
+                    d_al: st.imm0,
+                    d_off: st.imm1,
+                    a_al: ld_a.imm0,
+                    a_off: ld_a.imm1,
+                    b_al: ld_b.imm0,
+                    b_off: ld_b.imm1,
+                    is_unsigned: insts[i + 4].op == WASM_OP[#i32GeU],
+                    end_idx: i + VEC_CFG[#loopLen],
+                )
+            }
+        },
+    }
+};
+
+local emit_local_op(buf: [int], op: int, loc: int) -> [int] = push_uleb_unchecked(
+    buf.push(op),
+    clamp_loc(loc),
+);
+
+/// Emits `local.get base [; i32.const off; i32.add]` onto [buf].
+local emit_base_plus_off(buf: [int], base: int, off: int) -> [int] {
+    b0 = emit_local_op(buf, WASM_OP[#localGet], base);
+    if off == 0 { b0 } else { push_sleb_unchecked(b0.push(WASM_OP[#i32Const]), off).push(WASM_OP[#i32Add]) }
+}
+
+/// Emits a zero-local runtime overlap guard `((dst+d_off)-(src+s_off)+15 <u 31) && (dst+d_off != src+s_off)`
+/// branching out of the vector `block` (`br_if 0`) into the exact scalar tail loop.
+local emit_pair_alias_guard(buf: [int], dst: int, d_off: int, src: int, s_off: int) -> [int] {
+    b0 = emit_base_plus_off(emit_base_plus_off(buf, dst, d_off), src, s_off).push(WASM_OP[#i32Sub]);
+    b1 = append_bytes(
+        b0,
+        [
+            WASM_OP[#i32Const],
+            VEC_CFG[#aliasSpan],
+            WASM_OP[#i32Add],
+            WASM_OP[#i32Const],
+            VEC_CFG[#aliasBound],
+            WASM_OP[#i32LtU],
+        ],
+    );
+    b2 = emit_base_plus_off(emit_base_plus_off(b1, dst, d_off), src, s_off);
+    append_bytes(b2, [WASM_OP[#i32Ne], WASM_OP[#i32And], WASM_OP[#brIf], 0])
+}
+
+/// Emits the 2-wide SIMD128 vector loop followed by the exact original scalar loop as the scalar tail.
+local emit_vectorized_loop(
+    out: [int],
+    src: [int],
+    insts: [DecodedInst],
+    i: int,
+    lm: LoopMatch,
+    emit_alias_guard: bool,
+) -> ([int], int) {
+    ge_op = if lm.is_unsigned then WASM_OP[#i32GeU] else WASM_OP[#i32GeS];
+    lt_op = if lm.is_unsigned then WASM_OP[#i32LtU] else WASM_OP[#i32LtS];
+    need_a = emit_alias_guard && lm.dst_loc != lm.a_loc;
+    need_b = emit_alias_guard && lm.dst_loc != lm.b_loc && (lm.b_loc != lm.a_loc || lm.b_off != lm.a_off);
+    g_cnt = (if need_a then 1 else 0) + (if need_b then 1 else 0);
+    b0 = append_bytes(out, [WASM_OP[#block], WASM_VAL[#blockVoid]]);
+    b1 = if need_a then emit_pair_alias_guard(b0, lm.dst_loc, lm.d_off, lm.a_loc, lm.a_off) else b0;
+    b2 = if need_b then emit_pair_alias_guard(b1, lm.dst_loc, lm.d_off, lm.b_loc, lm.b_off) else b1;
+    // Overflow-free vector loop guard: exit if idx >= n OR (n - idx) < 2.
+    b3 = append_bytes(b2, [WASM_OP[#loop], WASM_VAL[#blockVoid]]);
+    b4 = emit_local_op(emit_local_op(b3, WASM_OP[#localGet], lm.idx_loc), WASM_OP[#localGet], lm.n_loc);
+    b5 = append_bytes(b4, [ge_op, WASM_OP[#brIf], 1]);
+    b6 = emit_local_op(emit_local_op(b5, WASM_OP[#localGet], lm.n_loc), WASM_OP[#localGet], lm.idx_loc);
+    b7 = append_bytes(b6, [WASM_OP[#i32Sub], WASM_OP[#i32Const], 2, lt_op, WASM_OP[#brIf], 1]);
+    // Byte offset = idx << 3
+    b8 = emit_local_op(
+        append_bytes(
+            emit_local_op(b7, WASM_OP[#localGet], lm.idx_loc),
+            [WASM_OP[#i32Const], VEC_CFG[#elemShift], WASM_OP[#i32Shl]],
+        ),
+        WASM_OP[#localSet],
+        lm.off_loc,
+    );
+    // dst + off; v128.load(a + off); v128.load(b + off); <simd_op>; v128.store(dst + off)
+    b9 = emit_local_op(
+        emit_local_op(b8, WASM_OP[#localGet], lm.dst_loc),
+        WASM_OP[#localGet],
+        lm.off_loc,
+    ).push(WASM_OP[#i32Add]);
+    b10 = emit_vec_v128_load(
+        emit_local_op(emit_local_op(b9, WASM_OP[#localGet], lm.a_loc), WASM_OP[#localGet], lm.off_loc).push(
+            WASM_OP[#i32Add],
+        ),
+        clamp_align(lm.a_al),
+        clamp_off(lm.a_off),
+    );
+    b11 = emit_vec_v128_load(
+        emit_local_op(emit_local_op(b10, WASM_OP[#localGet], lm.b_loc), WASM_OP[#localGet], lm.off_loc).push(
+            WASM_OP[#i32Add],
+        ),
+        clamp_align(lm.b_al),
+        clamp_off(lm.b_off),
+    );
+    b12 = emit_vec_v128_store(
+        emit_vec_simd_op(b11, simd_sub_for_kind(lm.kind)),
+        clamp_align(lm.d_al),
+        clamp_off(lm.d_off),
+    );
+    // idx += 2; br 0; end; end
+    b13 = emit_local_op(
+        append_bytes(
+            emit_local_op(b12, WASM_OP[#localGet], lm.idx_loc),
+            [WASM_OP[#i32Const], 2, WASM_OP[#i32Add]],
+        ),
+        WASM_OP[#localSet],
+        lm.idx_loc,
+    );
+    b14 = append_bytes(b13, [WASM_OP[#br], 0, WASM_OP[#end], WASM_OP[#end]]);
+    // Append the exact original scalar loop verbatim as the 0-or-1-element scalar tail.
+    tail_end = insts[lm.end_idx - 1].e;
+    (copy_byte_slice(b14, src, insts[i].s, tail_end), g_cnt)
+}
+
+local mk_empty_res(code: [int], cs: bool) -> WasmSimdVecResult = WasmSimdVecResult(
+    code:,
+    loops_vectorized: 0,
+    f64x2_add_loops: 0,
+    f64x2_sub_loops: 0,
+    f64x2_mul_loops: 0,
+    i64x2_add_loops: 0,
+    scalar_tails_emitted: 0,
+    alias_guards_emitted: 0,
+    strict_ieee754: true,
+    branch_depth_ok: true,
+    untouched_cryptosafe: cs,
+);
+
+/// Linearly scans decoded instructions [insts] and vectorizes every eligible counted scalar loop.
+local run_loop_vec_pass(src: [int], insts: [DecodedInst], emit_alias_guard: bool) -> WasmSimdVecResult {
+    st = loop {
+        initial i = 0;
+        initial .out: [int] = [];
+        initial .tot = 0;
+        initial .fa = 0;
+        initial .fs = 0;
+        initial .fm = 0;
+        initial .ia = 0;
+        initial .guards = 0;
+        while i < insts.len;
+        match match_scalar_vec_loop(insts, i) {
+            #none -> {
+                out' = copy_byte_slice(out, src, insts[i].s, insts[i].e);
+                i' = i + 1;
+            },
+            lm -> {
+                (nout, gc) = emit_vectorized_loop(out, src, insts, i, lm, emit_alias_guard);
+                out' = nout;
+                tot' = tot + 1;
+                fa' = fa + (if lm.kind is #f64x2Add then 1 else 0);
+                fs' = fs + (if lm.kind is #f64x2Sub then 1 else 0);
+                fm' = fm + (if lm.kind is #f64x2Mul then 1 else 0);
+                ia' = ia + (if lm.kind is #i64x2Add then 1 else 0);
+                guards' = guards + gc;
+                i' = lm.end_idx;
+            },
+        };
+    };
+    WasmSimdVecResult(
+        code: st.out,
+        loops_vectorized: st.tot,
+        f64x2_add_loops: st.fa,
+        f64x2_sub_loops: st.fs,
+        f64x2_mul_loops: st.fm,
+        i64x2_add_loops: st.ia,
+        scalar_tails_emitted: st.tot,
+        alias_guards_emitted: st.guards,
+        strict_ieee754: true,
+        branch_depth_ok: true,
+        untouched_cryptosafe: false,
+    )
+}
+
+/// Runs the 2-wide Wasm SIMD128 (`f64x2.{add,sub,mul}` / `i64x2.add`) loop vectorization pass with scalar
+/// tail over [code]. Skips `@cryptosafe` functions verbatim and fails closed on malformed bytecode.
+vectorize_wasm_simd128_loops(
+    code: [int],
+    simd128_enabled: bool,
+    cryptosafe: bool,
+    emit_alias_guard: bool,
+) -> WasmSimdVecResult | WasmSimdVecErr = if cryptosafe { mk_empty_res(code, true) } else {
+    match decode_wasm_stream(code) {
+        (e is WasmVecDecErr) -> e,
+        (ins0, _) -> if !simd128_enabled { mk_empty_res(code, false) } else {
+            res = run_loop_vec_pass(code, ins0, emit_alias_guard);
+            match decode_wasm_stream(res.code) { (e is WasmVecDecErr) -> e, _ -> res }
+        },
+    }
+};
+
+/// Convenience entry point enabling safe runtime alias guards by default.
+vectorize_wasm_f64x2_loops(code: [int], simd128_enabled: bool, cryptosafe: bool) -> WasmSimdVecResult
+    | WasmSimdVecErr = vectorize_wasm_simd128_loops(code, simd128_enabled, cryptosafe, true);
+
+/// Builds a canonical scalar counted loop body `(dst=0, a=1, b=2, n=3, idx=4, off=5)` for [kind] ending with
+/// `0x0b`, suitable for direct testing or lowering.
+build_canonical_scalar_loop(kind: WasmVecLoopOp, is_unsigned: bool) -> [int] {
+    (ld, ar, st) = match kind {
+        #f64x2Add -> (WASM_OP[#f64Load], WASM_OP[#f64Add], WASM_OP[#f64Store]),
+        #f64x2Sub -> (WASM_OP[#f64Load], WASM_OP[#f64Sub], WASM_OP[#f64Store]),
+        #f64x2Mul -> (WASM_OP[#f64Load], WASM_OP[#f64Mul], WASM_OP[#f64Store]),
+        #i64x2Add -> (WASM_OP[#i64Load], WASM_OP[#i64Add], WASM_OP[#i64Store]),
+    };
+    ge_op = if is_unsigned then WASM_OP[#i32GeU] else WASM_OP[#i32GeS];
+    [
+        WASM_OP[#block],
+        WASM_VAL[#blockVoid],
+        WASM_OP[#loop],
+        WASM_VAL[#blockVoid],
+        WASM_OP[#localGet],
+        4,
+        WASM_OP[#localGet],
+        3,
+        ge_op,
+        WASM_OP[#brIf],
+        1,
+        WASM_OP[#localGet],
+        4,
+        WASM_OP[#i32Const],
+        3,
+        WASM_OP[#i32Shl],
+        WASM_OP[#localSet],
+        5,
+        WASM_OP[#localGet],
+        0,
+        WASM_OP[#localGet],
+        5,
+        WASM_OP[#i32Add],
+        WASM_OP[#localGet],
+        1,
+        WASM_OP[#localGet],
+        5,
+        WASM_OP[#i32Add],
+        ld,
+        3,
+        0,
+        WASM_OP[#localGet],
+        2,
+        WASM_OP[#localGet],
+        5,
+        WASM_OP[#i32Add],
+        ld,
+        3,
+        0,
+        ar,
+        st,
+        3,
+        0,
+        WASM_OP[#localGet],
+        4,
+        WASM_OP[#i32Const],
+        1,
+        WASM_OP[#i32Add],
+        WASM_OP[#localSet],
+        4,
+        WASM_OP[#br],
+        0,
+        WASM_OP[#end],
+        WASM_OP[#end],
+        WASM_OP[#end],
+    ]
+}
+
+/// Emits a standalone 2-wide SIMD128 loop + scalar tail body for [kind], rejecting `@cryptosafe` fail-closed.
+emit_simd128_vec_loop_body(kind: WasmVecLoopOp, emit_alias_guard: bool, cryptosafe: bool) -> [int]
+    | WasmSimdVecErr = if cryptosafe { #cryptosafeViolation } else {
+    scalar = build_canonical_scalar_loop(kind, false);
+    match vectorize_wasm_simd128_loops(scalar, true, false, emit_alias_guard) {
+        (e is WasmSimdVecErr) -> e,
+        r -> r.code,
+    }
+};
+
+/// Validates a raw Wasm 2.0 + SIMD128 instruction byte stream, returning decoded instruction count or error.
+validate_wasm_vec_stream(code: [int]) -> int | WasmVecDecErr = match decode_wasm_stream(code) {
+    (e is WasmVecDecErr) -> e,
+    (insts, _) -> insts.len,
+};

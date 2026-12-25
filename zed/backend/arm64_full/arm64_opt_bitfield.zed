@@ -1,0 +1,304 @@
+//! Wave O29 ARM64 bitfield, rotate, extract, and byte-swap lowering pass (`PortCaps = []`).
+//!
+//! Collapses multi-instruction Low-ZIR shift+mask (`lsr+and`, `and+lsr`, `lsl+lsr`, `and+lsl`, `lsl+and`),
+//! sign-extending `lsl+asr`, single/double-word rotates (`(x<<k)|(x>>64-k)`, `(hi<<k)|(lo>>64-k)`), and
+//! 64-bit byte-swap idioms (intrinsic, 8-byte OR-tree, 3-stage SWAR) into single-instruction AArch64 `UBFX`,
+//! `SBFX`, `UBFIZ`, `ROR`, `EXTR`, and `REV` words. Skips `@cryptosafe` functions verbatim.
+
+import arm64_opt_bitfield_helpers.{
+    BF_CONST,
+    BF_KIND,
+    BitfieldAnalysis,
+    BitfieldMatch,
+    arm64_bf_val_avail,
+    arm64_bitfield_analyze,
+    arm64_encode_ubfiz,
+    bf_low_mask_width,
+    bf_low_mask_width_or_full,
+    bf_no_match,
+    match_and_const,
+    match_bswap_swar,
+    match_bswap_tree,
+    match_shift_const,
+};
+import consts.{A64_ENC, A64_OP, A64_REG};
+import encode.{encode_inst, mk_inst};
+import ir.{IrFunc};
+import ir_consts.{IR_INTRIN_ID, IR_OP, ir_op_is_checked_int};
+import isa_tiers.{gi};
+import lower_ops.{emit_load_vreg, emit_store_vreg};
+import regalloc.{RegAllocResult};
+import superopt.{arm64_encode_extr_ror, arm64_encode_sbfx, arm64_encode_ubfx};
+
+/// Per-idiom match counters for `arm64_opt_bitfield_scan`.
+struct BitfieldStats {
+    ubfx: int,
+    sbfx: int,
+    ubfiz: int,
+    ror: int,
+    extr: int,
+    rev: int,
+    total: int,
+    skipped_cs: bool,
+}
+
+/// Result of scanning and lowering all collapsible bitfield/rotate/byteswap idioms in an `IrFunc`.
+struct BitfieldLowerResult { words: [int], matched_vids: [int], stats: BitfieldStats }
+
+/// Matches multi-instruction unsigned bitfield extract (`lsr+and`, `and+lsr`, `lsl+lsr`) -> `UBFX`.
+local match_ubfx_multi(fn: IrFunc, an: BitfieldAnalysis, vid: int) -> BitfieldMatch {
+    op = gi(fn.ops, vid, BF_CONST[#none]);
+    if op == IR_OP[#and] {
+        (base, mask) = match_and_const(fn, an, vid);
+        w = bf_low_mask_width(mask);
+        (s, lsb) = match_shift_const(fn, an, base, IR_OP[#shr]);
+        if base >= 0 && w >= 1 && s >= 0 {
+            eff_w = if lsb + w > A64_ENC[#bit_width] then A64_ENC[#bit_width] - lsb else w;
+            BitfieldMatch(kind: BF_KIND[#ubfx], src: s, src2: BF_CONST[#none], lsb:, width: eff_w, imm: 0)
+        } else { bf_no_match() }
+    } else if op == IR_OP[#shr] {
+        (base, lsb) = match_shift_const(fn, an, vid, IR_OP[#shr]);
+        if base < 0 { bf_no_match() } else {
+            (ab, am) = match_and_const(fn, an, base);
+            if ab >= 0 {
+                w = bf_low_mask_width_or_full(shr(am, lsb));
+                if w >= 1 && lsb + w <= A64_ENC[#bit_width] {
+                    BitfieldMatch(
+                        kind: BF_KIND[#ubfx],
+                        src: ab,
+                        src2: BF_CONST[#none],
+                        lsb:,
+                        width: w,
+                        imm: 0,
+                    )
+                } else { bf_no_match() }
+            } else {
+                (lb, kl) = match_shift_const(fn, an, base, IR_OP[#shl]);
+                if lb >= 0 && lsb >= kl {
+                    BitfieldMatch(
+                        kind: BF_KIND[#ubfx],
+                        src: lb,
+                        src2: BF_CONST[#none],
+                        lsb: lsb - kl,
+                        width: A64_ENC[#bit_width] - lsb,
+                        imm: 0,
+                    )
+                } else { bf_no_match() }
+            }
+        }
+    } else { bf_no_match() }
+}
+
+/// Matches single-op low-mask zero-extension `IR_AND(x, (1 << w) - 1)` -> `UBFX(x, 0, w)`.
+local match_ubfx_zext(fn: IrFunc, an: BitfieldAnalysis, vid: int) -> BitfieldMatch {
+    (base, mask) = match_and_const(fn, an, vid);
+    w = bf_low_mask_width(mask);
+    if base >= 0 && w >= 1 {
+        BitfieldMatch(kind: BF_KIND[#ubfx], src: base, src2: BF_CONST[#none], lsb: 0, width: w, imm: 0)
+    } else { bf_no_match() }
+}
+
+/// Matches unsigned bitfield insert-in-zero (`and+lsl`, `lsl+and`) -> `UBFIZ`.
+local match_ubfiz_idiom(fn: IrFunc, an: BitfieldAnalysis, vid: int) -> BitfieldMatch {
+    op = gi(fn.ops, vid, BF_CONST[#none]);
+    if op == IR_OP[#shl] {
+        (base, lsb) = match_shift_const(fn, an, vid, IR_OP[#shl]);
+        (ab, am) = match_and_const(fn, an, base);
+        if base >= 0 && ab >= 0 {
+            rem = A64_ENC[#bit_width] - lsb;
+            eff_m = bitAnd(am, shl(1, rem) - 1);
+            w = bf_low_mask_width(eff_m);
+            if w >= 1 && lsb + w <= A64_ENC[#bit_width] {
+                BitfieldMatch(kind: BF_KIND[#ubfiz], src: ab, src2: BF_CONST[#none], lsb:, width: w, imm: 0)
+            } else { bf_no_match() }
+        } else { bf_no_match() }
+    } else if op == IR_OP[#and] {
+        (base, mask) = match_and_const(fn, an, vid);
+        (lb, lsb) = match_shift_const(fn, an, base, IR_OP[#shl]);
+        if base >= 0 && lb >= 0 {
+            w = bf_low_mask_width(shr(mask, lsb));
+            if w >= 1 && lsb + w <= A64_ENC[#bit_width] {
+                BitfieldMatch(kind: BF_KIND[#ubfiz], src: lb, src2: BF_CONST[#none], lsb:, width: w, imm: 0)
+            } else { bf_no_match() }
+        } else { bf_no_match() }
+    } else { bf_no_match() }
+}
+
+/// Matches signed bitfield extract `IR_SAR(IR_SHL(x, kl), kr)` (`kr >= kl`) -> `SBFX`.
+local match_sbfx_idiom(fn: IrFunc, an: BitfieldAnalysis, vid: int) -> BitfieldMatch {
+    (base, kr) = match_shift_const(fn, an, vid, IR_OP[#sar]);
+    (lb, kl) = match_shift_const(fn, an, base, IR_OP[#shl]);
+    if base >= 0 && lb >= 0 && kr >= kl {
+        BitfieldMatch(
+            kind: BF_KIND[#sbfx],
+            src: lb,
+            src2: BF_CONST[#none],
+            lsb: kr - kl,
+            width: A64_ENC[#bit_width] - kr,
+            imm: 0,
+        )
+    } else { bf_no_match() }
+}
+
+/// Matches 64-bit rotate (`ROR`) and 2-source funnel shift (`EXTR`) on `IR_OR`/`IR_XOR`/unchecked `IR_ADD`.
+local match_extr_ror_idiom(fn: IrFunc, an: BitfieldAnalysis, vid: int) -> BitfieldMatch {
+    op = gi(fn.ops, vid, BF_CONST[#none]);
+    im = gi(fn.imm, vid, 0);
+    is_combine = op == IR_OP[#or] || op == IR_OP[#xor] || op == IR_OP[#add] && !ir_op_is_checked_int(op, im);
+    if !is_combine { bf_no_match() } else {
+        u0 = gi(fn.a0, vid, BF_CONST[#none]);
+        u1 = gi(fn.a1, vid, BF_CONST[#none]);
+        (la, kl) = match_shift_const(fn, an, u0, IR_OP[#shl]);
+        (rb, kr) = match_shift_const(fn, an, u1, IR_OP[#shr]);
+        (ra2, kr2) = match_shift_const(fn, an, u0, IR_OP[#shr]);
+        (lb2, kl2) = match_shift_const(fn, an, u1, IR_OP[#shl]);
+        if la >= 0 && rb >= 0 && kl + kr == A64_ENC[#bit_width] {
+            k = if la == rb then BF_KIND[#ror] else BF_KIND[#extr];
+            BitfieldMatch(kind: k, src: la, src2: rb, lsb: 0, width: 0, imm: kr)
+        } else if ra2 >= 0 && lb2 >= 0 && kr2 + kl2 == A64_ENC[#bit_width] {
+            k = if lb2 == ra2 then BF_KIND[#ror] else BF_KIND[#extr];
+            BitfieldMatch(kind: k, src: lb2, src2: ra2, lsb: 0, width: 0, imm: kr2)
+        } else { bf_no_match() }
+    }
+}
+
+/// Matches 64-bit byte-swap (`IR_INTRIN[#bswap]`, 8-byte OR-tree, or 3-stage SWAR) -> `REV`.
+local match_rev_idiom(fn: IrFunc, an: BitfieldAnalysis, vid: int) -> BitfieldMatch {
+    op = gi(fn.ops, vid, BF_CONST[#none]);
+    if op == IR_OP[#intrin] && gi(fn.imm, vid, BF_CONST[#none]) == IR_INTRIN_ID[#bswap] {
+        s = gi(fn.a0, vid, BF_CONST[#none]);
+        if s >= 0 {
+            BitfieldMatch(kind: BF_KIND[#rev], src: s, src2: BF_CONST[#none], lsb: 0, width: 0, imm: 0)
+        } else { bf_no_match() }
+    } else {
+        s_tree = match_bswap_tree(fn, an, vid);
+        if s_tree >= 0 {
+            BitfieldMatch(kind: BF_KIND[#rev], src: s_tree, src2: BF_CONST[#none], lsb: 0, width: 0, imm: 0)
+        } else {
+            s_swar = match_bswap_swar(fn, an, vid);
+            if s_swar >= 0 {
+                BitfieldMatch(
+                    kind: BF_KIND[#rev],
+                    src: s_swar,
+                    src2: BF_CONST[#none],
+                    lsb: 0,
+                    width: 0,
+                    imm: 0,
+                )
+            } else { bf_no_match() }
+        }
+    }
+}
+
+/// Matches any collapsible bitfield, rotate, extract, or byte-swap idiom at instruction [vid].
+///
+/// Always returns `bf_no_match()` verbatim when [fn] is `@cryptosafe`.
+arm64_match_bitfield_idiom(fn: IrFunc, an: BitfieldAnalysis, vid: int) -> BitfieldMatch {
+    if fn.cryptosafe || an.skipped_cs || vid < 0 || vid >= fn.ops.len { bf_no_match() } else {
+        m_rev = match_rev_idiom(fn, an, vid);
+        if m_rev.kind != BF_KIND[#none] { m_rev } else {
+            m_ext = match_extr_ror_idiom(fn, an, vid);
+            if m_ext.kind != BF_KIND[#none] { m_ext } else {
+                m_sbfx = match_sbfx_idiom(fn, an, vid);
+                if m_sbfx.kind != BF_KIND[#none] { m_sbfx } else {
+                    m_ubfx = match_ubfx_multi(fn, an, vid);
+                    if m_ubfx.kind != BF_KIND[#none] { m_ubfx } else {
+                        m_ubfiz = match_ubfiz_idiom(fn, an, vid);
+                        if m_ubfiz.kind != BF_KIND[#none] { m_ubfiz } else { match_ubfx_zext(fn, an, vid) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Encodes the exact single 32-bit AArch64 instruction word for matched idiom [m] using `[rd, rn, rm]`.
+arm64_emit_bitfield_word(m: BitfieldMatch, rd: int, rn: int, rm: int) -> int {
+    if m.kind == BF_KIND[#ubfx] { arm64_encode_ubfx(rd, rn, m.lsb, m.width) } else if m.kind
+        == BF_KIND[#sbfx] { arm64_encode_sbfx(rd, rn, m.lsb, m.width) } else if m.kind == BF_KIND[#ubfiz] {
+        arm64_encode_ubfiz(rd, rn, m.lsb, m.width)
+    } else if m.kind == BF_KIND[#ror] { arm64_encode_extr_ror(rd, rn, m.imm) } else if m.kind
+        == BF_KIND[#extr] { encode_inst(mk_inst(A64_OP[#extr], rd, rn, rm, 0, 0, 0, m.imm)) } else if m.kind
+        == BF_KIND[#rev] { encode_inst(mk_inst(A64_OP[#rev_x], rd, rn, 0, 0, 0, 0, 0)) } else {
+        BF_CONST[#none]
+    }
+}
+
+/// Attempts single-instruction bitfield/rotate/extract/byteswap lowering for instruction [vid] of [fn].
+///
+/// Skips `@cryptosafe` functions verbatim and verifies source register availability in [ra] before emitting.
+arm64_try_lower_bitfield(ws: [int], fn: IrFunc, ra: RegAllocResult, an: BitfieldAnalysis, vid: int) -> (
+    [int],
+    bool,
+) {
+    if fn.cryptosafe || an.skipped_cs { (ws, false) } else {
+        m = arm64_match_bitfield_idiom(fn, an, vid);
+        if m.kind == BF_KIND[#none] { (ws, false) } else if !arm64_bf_val_avail(fn, ra, an, m.src, vid) {
+            (ws, false)
+        } else if m.kind == BF_KIND[#extr] {
+            if !arm64_bf_val_avail(fn, ra, an, m.src2, vid) { (ws, false) } else {
+                w = arm64_emit_bitfield_word(m, A64_REG[#x16], A64_REG[#x16], A64_REG[#x17]);
+                if w < 0 { (ws, false) } else {
+                    w0 = emit_load_vreg(
+                        emit_load_vreg(ws, ra, m.src, A64_REG[#x16]),
+                        ra,
+                        m.src2,
+                        A64_REG[#x17],
+                    );
+                    (emit_store_vreg(w0.push(w), ra, vid, A64_REG[#x16]), true)
+                }
+            }
+        } else {
+            w = arm64_emit_bitfield_word(m, A64_REG[#x16], A64_REG[#x16], A64_REG[#x16]);
+            if w < 0 { (ws, false) } else {
+                w0 = emit_load_vreg(ws, ra, m.src, A64_REG[#x16]);
+                (emit_store_vreg(w0.push(w), ra, vid, A64_REG[#x16]), true)
+            }
+        }
+    }
+}
+
+/// Updates [BitfieldStats] counters for a single lowered match kind [k].
+local bump_bf_stats(st: BitfieldStats, k: int) -> BitfieldStats = BitfieldStats(
+    ubfx: st.ubfx + (if k == BF_KIND[#ubfx] then 1 else 0),
+    sbfx: st.sbfx + (if k == BF_KIND[#sbfx] then 1 else 0),
+    ubfiz: st.ubfiz + (if k == BF_KIND[#ubfiz] then 1 else 0),
+    ror: st.ror + (if k == BF_KIND[#ror] then 1 else 0),
+    extr: st.extr + (if k == BF_KIND[#extr] then 1 else 0),
+    rev: st.rev + (if k == BF_KIND[#rev] then 1 else 0),
+    total: st.total + 1,
+    skipped_cs: st.skipped_cs,
+);
+
+/// Scans all instructions of [fn] in `$O(V)` and collects lowered words and per-idiom statistics.
+///
+/// Skips `@cryptosafe` functions verbatim (`skipped_cs == true`, `total == 0`, `words == []`).
+arm64_opt_bitfield_scan(fn: IrFunc, ra: RegAllocResult) -> BitfieldLowerResult {
+    empty_st = BitfieldStats(
+        ubfx: 0,
+        sbfx: 0,
+        ubfiz: 0,
+        ror: 0,
+        extr: 0,
+        rev: 0,
+        total: 0,
+        skipped_cs: fn.cryptosafe,
+    );
+    if fn.cryptosafe { BitfieldLowerResult(words: [], matched_vids: [], stats: empty_st) } else {
+        an = arm64_bitfield_analyze(fn);
+        res = loop i {
+            initial .ws: [int] = [];
+            initial .vids: [int] = [];
+            initial .st = empty_st;
+            while i < fn.ops.len;
+            m = arm64_match_bitfield_idiom(fn, an, i);
+            (ws2, ok) = arm64_try_lower_bitfield(ws, fn, ra, an, i);
+            if ok {
+                ws' = ws2;
+                vids' = vids.push(i);
+                st' = bump_bf_stats(st, m.kind);
+            };
+        };
+        BitfieldLowerResult(words: res.ws, matched_vids: res.vids, stats: res.st)
+    }
+}

@@ -1,0 +1,311 @@
+//! Deterministic `$O(N)` WebAssembly operand-stack forwarding, `local.tee` peephole fusion, and dead-local
+//! compaction pass for `zed/backend/wasm_full/` (`PortCaps = []`).
+//!
+//! Transformations over validated Low-ZIR (`ZirFunc` / `ZirModule`) streams:
+//! 1. Single-use local operand-stack forwarding: eliminates `local.set $x ... local.get $x` pairs directly on
+//!    the Wasm operand stack when `$x` has exactly one `local.set`, zero `local.tee`, and one `local.get` in
+//!    the same straight-line basic block (adjacent, net-0 stack-preserving window, or net-+1 window into a
+//!    bit-exact commutative integer binop).
+//! 2. `local.tee` peephole & dead-local-op cleanup: fuses `local.set $x; local.get $x` -> `local.tee $x`,
+//!    folds `local.tee $x; drop` -> `local.set $x`, drops `local.get $x; drop`, deletes dead `local.tee $x`,
+//!    and converts never-read `local.set $x` into `drop`.
+//! 3. Dead-local compaction: removes unreferenced non-parameter slots from `local_types` and densely remaps
+//!    all `local.get`, `local.set`, `local.tee`, and `f64.canon_nan` local indices while preserving parameter
+//!    indices `0..param_types.len`.
+//!
+//! Strictly skips `@cryptosafe` functions and modules verbatim (`untouched_cryptosafe: true`).
+
+import leb128.{get_byte, set_byte};
+import lower_ir.{ZIR_OP, ZirFunc, ZirModule, zb_new, zb_op, zb_op1, zb_op2};
+import wasm_opt_stack_tee_helpers.{
+    build_live_local_remap,
+    count_zir_local_uses,
+    find_single_use_forward_target,
+    zeros_vec,
+    zir_is_local_ref_op,
+};
+
+/// Bounded fixpoint iteration cap for nested single-use operand-stack forwarding.
+local STACK_TEE_CFG = { #maxFwdIters -> 6 };
+
+/// Result of running stack-tee optimization on a single [ZirFunc] with rewrite audit counters.
+///
+/// ## Fields
+/// - [func]: Resulting Low-ZIR function (verbatim when skipped under `@cryptosafe`).
+/// - [tee_fusions]: Count of `local.set $x; local.get $x` -> `local.tee $x` fusions.
+/// - [tee_drop_folds]: Count of `local.tee $x; drop` -> `local.set $x` folds.
+/// - [single_use_forwards]: Count of single-use locals forwarded directly on the operand stack.
+/// - [dead_local_ops_removed]: Count of dead `local.get; drop`, dead `local.tee`, or dead `local.set`
+///   rewrites.
+/// - [dead_locals_compacted]: Count of unused non-parameter local slots removed from `local_types`.
+/// - [untouched_cryptosafe]: `true` when skipped verbatim due to `@cryptosafe`.
+struct WasmStackTeeResult {
+    func: ZirFunc,
+    tee_fusions: int,
+    tee_drop_folds: int,
+    single_use_forwards: int,
+    dead_local_ops_removed: int,
+    dead_locals_compacted: int,
+    untouched_cryptosafe: bool,
+}
+
+/// Result of running stack-tee optimization across all functions in a [ZirModule].
+///
+/// ## Fields
+/// - [module]: Resulting Low-ZIR module (verbatim when `is_cryptosafe` is `true`).
+/// - [tee_fusions]: Total `local.set; local.get` -> `local.tee` fusions across the module.
+/// - [tee_drop_folds]: Total `local.tee; drop` -> `local.set` folds across the module.
+/// - [single_use_forwards]: Total single-use locals forwarded on the operand stack.
+/// - [dead_local_ops_removed]: Total dead local-op cleanups across the module.
+/// - [dead_locals_compacted]: Total dead non-parameter local slots compacted across the module.
+/// - [funcs_optimized]: Number of functions in [module] that received at least one rewrite.
+/// - [untouched_cryptosafe]: `true` when skipped verbatim due to `m.is_cryptosafe`.
+struct WasmStackTeeModResult {
+    module: ZirModule,
+    tee_fusions: int,
+    tee_drop_folds: int,
+    single_use_forwards: int,
+    dead_local_ops_removed: int,
+    dead_locals_compacted: int,
+    funcs_optimized: int,
+    untouched_cryptosafe: bool,
+}
+
+/// Builds a zero-rewrite [WasmStackTeeResult] preserving [f] verbatim.
+local mk_noop_res(f: ZirFunc, untouched_cs: bool) -> WasmStackTeeResult = WasmStackTeeResult(
+    func: f,
+    tee_fusions: 0,
+    tee_drop_folds: 0,
+    single_use_forwards: 0,
+    dead_local_ops_removed: 0,
+    dead_locals_compacted: 0,
+    untouched_cryptosafe: untouched_cs,
+);
+
+/// Returns `true` iff [f] has parallel `(ops, arg0, arg1)` streams of equal length.
+local zir_streams_aligned(f: ZirFunc) -> bool = f.ops.len == f.arg0.len && f.ops.len == f.arg1.len;
+
+/// Performs one disjoint-interval pass of single-use local operand-stack forwarding on [f].
+local forward_single_use_once(f: ZirFunc) -> (ZirFunc, int) {
+    n = f.ops.len;
+    total = f.param_types.len + f.local_types.len;
+    counts = count_zir_local_uses(f);
+    marked = loop i {
+        initial .del = zeros_vec(n);
+        initial lock_until = -1;
+        initial .fwds = 0;
+        while i < n;
+        op = get_byte(f.ops, i, -1);
+        loc = get_byte(f.arg0, i, -1);
+        is_single = loc >= 0
+            && loc < total
+            && get_byte(counts.sets, loc, 0) == 1
+            && get_byte(counts.tees, loc, 0) == 0
+            && get_byte(counts.gets, loc, 0) == 1;
+        if i > lock_until && op == ZIR_OP[#localSet] && is_single {
+            tgt = find_single_use_forward_target(f, i, loc);
+            if tgt > i {
+                del' = set_byte(set_byte(del, i, 1), tgt, 1);
+                lock_until' = tgt;
+                fwds' = fwds + 1;
+            };
+        };
+    };
+    if marked.fwds == 0 { (f, 0) } else {
+        rebuilt = loop i {
+            initial .b = zb_new();
+            while i < n;
+            if get_byte(marked.del, i, 0) == 0 {
+                b' = zb_op2(b, get_byte(f.ops, i, -1), get_byte(f.arg0, i, 0), get_byte(f.arg1, i, 0));
+            };
+        }.b;
+        (f with { ops = rebuilt.ops, arg0 = rebuilt.arg0, arg1 = rebuilt.arg1 }, marked.fwds)
+    }
+}
+
+/// Forwards single-use locals directly on the Wasm operand stack in [f] to bounded fixpoint.
+///
+/// Skips `@cryptosafe` functions verbatim.
+forward_single_use_locals_zir_func(f: ZirFunc, is_cryptosafe: bool) -> WasmStackTeeResult {
+    if is_cryptosafe { mk_noop_res(f, true) } else if !zir_streams_aligned(f) { mk_noop_res(f, false) } else {
+        st = loop iter {
+            initial .cur = f;
+            initial .total_fwds = 0;
+            initial .changed = true;
+            while iter < STACK_TEE_CFG[#maxFwdIters] && changed;
+            (nxt, df) = forward_single_use_once(cur);
+            cur' = nxt;
+            total_fwds' = total_fwds + df;
+            changed' = df > 0;
+        };
+        WasmStackTeeResult(
+            func: st.cur,
+            tee_fusions: 0,
+            tee_drop_folds: 0,
+            single_use_forwards: st.total_fwds,
+            dead_local_ops_removed: 0,
+            dead_locals_compacted: 0,
+            untouched_cryptosafe: false,
+        )
+    }
+}
+
+/// Applies `local.set $x; local.get $x -> local.tee $x`, `local.tee $x; drop -> local.set $x`,
+/// `local.get $x; drop -> (empty)`, dead `local.tee $x -> (empty)`, and dead `local.set $x -> drop`.
+///
+/// Skips `@cryptosafe` functions verbatim.
+peephole_local_tee_zir_func(f: ZirFunc, is_cryptosafe: bool) -> WasmStackTeeResult {
+    if is_cryptosafe { mk_noop_res(f, true) } else if !zir_streams_aligned(f) { mk_noop_res(f, false) } else {
+        n = f.ops.len;
+        total = f.param_types.len + f.local_types.len;
+        counts = count_zir_local_uses(f);
+        st = loop {
+            initial i = 0;
+            initial .b = zb_new();
+            initial .tees = 0;
+            initial .tdrops = 0;
+            initial .dops = 0;
+            while i < n;
+            o0 = get_byte(f.ops, i, -1);
+            a0 = get_byte(f.arg0, i, 0);
+            b0 = get_byte(f.arg1, i, 0);
+            o1 = if i + 1 < n then get_byte(f.ops, i + 1, -1) else -1;
+            a1 = if i + 1 < n then get_byte(f.arg0, i + 1, 0) else 0;
+            valid_loc = a0 >= 0 && a0 < total;
+            unread_loc = valid_loc && get_byte(counts.gets, a0, 1) == 0;
+            if i + 1 < n && o0 == ZIR_OP[#localGet] && o1 == ZIR_OP[#drop] {
+                dops' = dops + 1;
+                i' = i + 2;
+            } else if i + 1 < n && o0 == ZIR_OP[#localSet] && o1 == ZIR_OP[#localGet] && a0 == a1 {
+                b' = zb_op1(b, ZIR_OP[#localTee], a0);
+                tees' = tees + 1;
+                i' = i + 2;
+            } else if o0 == ZIR_OP[#localTee] && unread_loc {
+                dops' = dops + 1;
+                i' = i + 1;
+            } else if i + 1 < n && o0 == ZIR_OP[#localTee] && o1 == ZIR_OP[#drop] {
+                b' = zb_op1(b, ZIR_OP[#localSet], a0);
+                tdrops' = tdrops + 1;
+                i' = i + 2;
+            } else if o0 == ZIR_OP[#localSet] && unread_loc && get_byte(counts.tees, a0, 1) == 0 {
+                b' = zb_op(b, ZIR_OP[#drop]);
+                dops' = dops + 1;
+                i' = i + 1;
+            } else {
+                b' = zb_op2(b, o0, a0, b0);
+                i' = i + 1;
+            };
+        };
+        WasmStackTeeResult(
+            func: f with { ops = st.b.ops, arg0 = st.b.arg0, arg1 = st.b.arg1 },
+            tee_fusions: st.tees,
+            tee_drop_folds: st.tdrops,
+            single_use_forwards: 0,
+            dead_local_ops_removed: st.dops,
+            dead_locals_compacted: 0,
+            untouched_cryptosafe: false,
+        )
+    }
+}
+
+/// Removes unreferenced non-parameter locals from [f] and densely remaps all local operand indices.
+///
+/// Parameter indices `0..f.param_types.len` are preserved verbatim. Skips `@cryptosafe` functions verbatim.
+compact_dead_locals_zir_func(f: ZirFunc, is_cryptosafe: bool) -> WasmStackTeeResult {
+    if is_cryptosafe { mk_noop_res(f, true) } else if !zir_streams_aligned(f) || f.local_types.len == 0 {
+        mk_noop_res(f, false)
+    } else {
+        rm = build_live_local_remap(f);
+        if rm.dead_removed == 0 { mk_noop_res(f, false) } else {
+            n = f.ops.len;
+            new_arg0 = loop i {
+                initial .out: [int] = [];
+                while i < n;
+                op = get_byte(f.ops, i, -1);
+                a0 = get_byte(f.arg0, i, 0);
+                mapped = if zir_is_local_ref_op(op) then get_byte(rm.remap, a0, a0) else a0;
+                out' = out.push(mapped);
+            }.out;
+            WasmStackTeeResult(
+                func: f with { local_types = rm.local_types, arg0 = new_arg0 },
+                tee_fusions: 0,
+                tee_drop_folds: 0,
+                single_use_forwards: 0,
+                dead_local_ops_removed: 0,
+                dead_locals_compacted: rm.dead_removed,
+                untouched_cryptosafe: false,
+            )
+        }
+    }
+}
+
+/// Runs the complete stack-forwarding, `local.tee` peephole, and dead-local compaction pipeline on [f].
+///
+/// Skips `@cryptosafe` functions verbatim (`untouched_cryptosafe: true`).
+opt_wasm_stack_tee_func(f: ZirFunc, is_cryptosafe: bool) -> WasmStackTeeResult {
+    if is_cryptosafe { mk_noop_res(f, true) } else if !zir_streams_aligned(f) { mk_noop_res(f, false) } else {
+        r1 = forward_single_use_locals_zir_func(f, false);
+        r2 = peephole_local_tee_zir_func(r1.func, false);
+        r3 = compact_dead_locals_zir_func(r2.func, false);
+        WasmStackTeeResult(
+            func: r3.func,
+            tee_fusions: r2.tee_fusions,
+            tee_drop_folds: r2.tee_drop_folds,
+            single_use_forwards: r1.single_use_forwards,
+            dead_local_ops_removed: r2.dead_local_ops_removed,
+            dead_locals_compacted: r3.dead_locals_compacted,
+            untouched_cryptosafe: false,
+        )
+    }
+}
+
+/// Runs [opt_wasm_stack_tee_func] across every function in [m], skipping `@cryptosafe` modules verbatim.
+opt_wasm_stack_tee_module(m: ZirModule) -> WasmStackTeeModResult {
+    if m.is_cryptosafe {
+        WasmStackTeeModResult(
+            module: m,
+            tee_fusions: 0,
+            tee_drop_folds: 0,
+            single_use_forwards: 0,
+            dead_local_ops_removed: 0,
+            dead_locals_compacted: 0,
+            funcs_optimized: 0,
+            untouched_cryptosafe: true,
+        )
+    } else {
+        nf = m.funcs.len;
+        st = loop i {
+            initial .out: [ZirFunc] = [];
+            initial .tees = 0;
+            initial .tdrops = 0;
+            initial .fwds = 0;
+            initial .dops = 0;
+            initial .comp = 0;
+            initial .fopt = 0;
+            while i < nf;
+            r = opt_wasm_stack_tee_func(m.funcs[i], false);
+            changed = r.tee_fusions > 0
+                || r.tee_drop_folds > 0
+                || r.single_use_forwards > 0
+                || r.dead_local_ops_removed > 0
+                || r.dead_locals_compacted > 0;
+            out' = out.push(r.func);
+            tees' = tees + r.tee_fusions;
+            tdrops' = tdrops + r.tee_drop_folds;
+            fwds' = fwds + r.single_use_forwards;
+            dops' = dops + r.dead_local_ops_removed;
+            comp' = comp + r.dead_locals_compacted;
+            fopt' = fopt + (if changed then 1 else 0);
+        };
+        WasmStackTeeModResult(
+            module: m with { funcs = st.out },
+            tee_fusions: st.tees,
+            tee_drop_folds: st.tdrops,
+            single_use_forwards: st.fwds,
+            dead_local_ops_removed: st.dops,
+            dead_locals_compacted: st.comp,
+            funcs_optimized: st.fopt,
+            untouched_cryptosafe: false,
+        )
+    }
+}

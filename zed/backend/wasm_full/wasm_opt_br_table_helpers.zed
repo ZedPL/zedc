@@ -1,0 +1,279 @@
+//! Low-level WebAssembly 2.0 instruction decoder, structured `if`/`else`/`end` span matcher, branch-escape
+//! safety verifier, and `br_table` (`0x0E`) bytecode emitters for
+//! `zed/backend/wasm_full/wasm_opt_br_table.zed` (`PortCaps = []`).
+
+import consts.{WASM_ALIGN, WASM_OP, WASM_VAL};
+import leb128.{
+    decode_sleb32,
+    decode_sleb64,
+    decode_uleb32,
+    get_byte,
+    push_sleb_unchecked,
+    push_uleb_unchecked,
+};
+
+/// Fail-closed error atoms for `br_table` decoding, validation, and emission.
+type WasmBrTableErr = #cryptosafeViolation | #wasmDecodeError | #invalidBrTable;
+
+/// Decoded WebAssembly 2.0 instruction spanning raw bytes `[s..e)` in the source buffer.
+struct BrInst { op: int, sub: int, imm0: int, imm1: int, s: int, e: int }
+
+/// Matched structured `if ... [else ...] end` instruction-index span.
+struct IfSpan { if_idx: int, else_idx: int, end_idx: int, block_ty: int }
+
+/// Matched switch case arm pairing an `i32` discriminant [key] with instruction range `[body_s..body_e)`.
+struct SwitchCase { key: int, body_s: int, body_e: int }
+
+local HELPER_CFG = { #f32Bytes -> 4, #f64Bytes -> 8, #v128Bytes -> 16 };
+
+local mk_inst(op: int, sub: int, i0: int, i1: int, s: int, e: int) -> BrInst = BrInst(
+    op:,
+    sub:,
+    imm0: i0,
+    imm1: i1,
+    s:,
+    e:,
+);
+
+/// Returns `true` iff [bt] is a valid single-byte WebAssembly 2.0 block result type.
+is_valid_block_ty(bt: int) -> bool = bt == WASM_VAL[#blockVoid] || bt is int[0x7b..=0x7f];
+
+/// Appends bytes `[s..e)` from [src] onto [dst] in `O(e - s)` time (`RC=1`).
+copy_byte_slice(dst: [int], src: [int], s: int, e: int) -> [int] = loop {
+    initial .p = s;
+    initial .out = dst;
+    while p < e;
+    out' = out.push(get_byte(src, p, 0));
+    p' = p + 1;
+}.out;
+
+/// Appends a `br_table` (`0x0E`) instruction with target vector [targets] and [default_target] onto [buf].
+emit_br_table_op(buf: [int], targets: [int], default_target: int) -> [int] {
+    b0 = push_uleb_unchecked(buf.push(WASM_OP[#brTable]), targets.len);
+    b1 = loop i {
+        initial .out = b0;
+        while i < targets.len;
+        out' = push_uleb_unchecked(out, get_byte(targets, i, 0));
+    }.out;
+    push_uleb_unchecked(b1, default_target)
+}
+
+/// Appends the `i32` switch index expression (`local.get L`, minus [min_key] when non-zero) onto [buf].
+emit_switch_index_expr(buf: [int], local_idx: int, min_key: int) -> [int] {
+    b0 = push_uleb_unchecked(buf.push(WASM_OP[#localGet]), local_idx);
+    if min_key == 0 { b0 } else {
+        push_sleb_unchecked(b0.push(WASM_OP[#i32Const]), min_key).push(WASM_OP[#i32Sub])
+    }
+}
+
+/// Decodes a `0xFD`-prefixed SIMD128 instruction at [pos] in [code].
+local decode_simd_at(code: [int], pos: int) -> BrInst | #wasmDecodeError = match decode_uleb32(
+    code,
+    pos + 1,
+) {
+    #lebDecodeError -> #wasmDecodeError,
+    sd -> {
+        sub = sd.value;
+        p = sd.next_pos;
+        if sub == 0x00 || sub == 0x0b {
+            match decode_uleb32(code, p) {
+                #lebDecodeError -> #wasmDecodeError,
+                al -> if al.value > WASM_ALIGN[#a16] { #wasmDecodeError } else {
+                    match decode_uleb32(code, al.next_pos) {
+                        #lebDecodeError -> #wasmDecodeError,
+                        of -> mk_inst(0xfd, sub, al.value, of.value, pos, of.next_pos),
+                    }
+                },
+            }
+        } else if sub == 0x0c || sub == 0x0d {
+            if p + HELPER_CFG[#v128Bytes] > code.len { #wasmDecodeError } else {
+                mk_inst(0xfd, sub, 0, 0, pos, p + HELPER_CFG[#v128Bytes])
+            }
+        } else if sub is int[0x15..=0x22] {
+            if p >= code.len then #wasmDecodeError else mk_inst(
+                0xfd,
+                sub,
+                get_byte(code, p, 0),
+                0,
+                pos,
+                p + 1,
+            )
+        } else { mk_inst(0xfd, sub, 0, 0, pos, p) }
+    },
+};
+
+/// Scans a `br_table` (`0x0E`) at [pos], verifying every target depth `<= max_depth`, returning end byte
+/// offset.
+local scan_br_table_end(code: [int], pos: int, max_depth: int, strict_lt: bool) -> int
+    | #wasmDecodeError = match decode_uleb32(code, pos + 1) {
+    #lebDecodeError -> #wasmDecodeError,
+    cd -> {
+        st = loop k {
+            initial .cur = cd.next_pos;
+            initial .ok = true;
+            while k <= cd.value && ok;
+            match decode_uleb32(code, cur) {
+                #lebDecodeError -> {
+                    ok' = false;
+                },
+                td -> {
+                    in_rng = if strict_lt then td.value < max_depth else td.value <= max_depth;
+                    ok' = in_rng;
+                    cur' = td.next_pos;
+                },
+            };
+        };
+        if st.ok then st.cur else #wasmDecodeError
+    },
+};
+
+/// Decodes one non-`br_table` WebAssembly 2.0 instruction at [pos] in [code].
+local decode_one_wasm_inst(code: [int], pos: int) -> BrInst | #wasmDecodeError {
+    op = get_byte(code, pos, -1);
+    p = pos + 1;
+    if op is int[0x00..=0x01, 0x05, 0x0b, 0x0f, 0x1a..=0x1b, 0x45..=0xc4, 0xd1] {
+        mk_inst(op, 0, 0, 0, pos, p)
+    } else if op is int[0x02..=0x04] {
+        bt = get_byte(code, p, -1);
+        if p < code.len && is_valid_block_ty(bt) { mk_inst(op, 0, bt, 0, pos, p + 1) } else {
+            #wasmDecodeError
+        }
+    } else if op is int[0x0c..=0x0d, 0x10, 0x12, 0x20..=0x24, 0xd0, 0xd2] {
+        match decode_uleb32(code, p) {
+            #lebDecodeError -> #wasmDecodeError,
+            d -> mk_inst(op, 0, d.value, 0, pos, d.next_pos),
+        }
+    } else if op is int[0x11, 0x13, 0x28..=0x3e] {
+        match decode_uleb32(code, p) {
+            #lebDecodeError -> #wasmDecodeError,
+            d1 -> match decode_uleb32(code, d1.next_pos) {
+                #lebDecodeError -> #wasmDecodeError,
+                d2 -> mk_inst(op, 0, d1.value, d2.value, pos, d2.next_pos),
+            },
+        }
+    } else if op is int[0x3f..=0x40] {
+        if p < code.len && get_byte(code, p, -1) == 0 { mk_inst(op, 0, 0, 0, pos, p + 1) } else {
+            #wasmDecodeError
+        }
+    } else if op == WASM_OP[#i32Const] || op == WASM_OP[#i64Const] {
+        match if op == WASM_OP[#i32Const] then decode_sleb32(code, p) else decode_sleb64(code, p) {
+            #lebDecodeError -> #wasmDecodeError,
+            d -> mk_inst(op, 0, d.value, 0, pos, d.next_pos),
+        }
+    } else if op == WASM_OP[#f32Const] || op == WASM_OP[#f64Const] {
+        w = if op == WASM_OP[#f32Const] then HELPER_CFG[#f32Bytes] else HELPER_CFG[#f64Bytes];
+        if p + w <= code.len then mk_inst(op, 0, 0, 0, pos, p + w) else #wasmDecodeError
+    } else if op == WASM_OP[#prefixSimd] { decode_simd_at(code, pos) } else { #wasmDecodeError }
+}
+
+/// Decodes and validates a raw WebAssembly 2.0 instruction byte stream (including structured nesting & branch
+/// depths), failing closed on malformed or unbalanced bytecode.
+decode_wasm_stream(code: [int]) -> [BrInst] | #wasmDecodeError {
+    if code.len == 0 { #wasmDecodeError } else {
+        st = loop {
+            initial .pos = 0;
+            initial .depth = 0;
+            initial .out: [BrInst] = [];
+            initial .ok = true;
+            while pos < code.len && ok;
+            op = get_byte(code, pos, -1);
+            if op == WASM_OP[#brTable] {
+                match scan_br_table_end(code, pos, depth, false) {
+                    #wasmDecodeError -> {
+                        ok' = false;
+                    },
+                    ep -> {
+                        out' = out.push(mk_inst(op, 0, 0, 0, pos, ep));
+                        pos' = ep;
+                    },
+                };
+            } else {
+                match decode_one_wasm_inst(code, pos) {
+                    #wasmDecodeError -> {
+                        ok' = false;
+                    },
+                    ins -> {
+                        bad = ins.op == WASM_OP[#else] && depth < 1
+                            || ins.op == WASM_OP[#end] && depth == 0 && ins.e != code.len
+                            || (ins.op == WASM_OP[#br] || ins.op == WASM_OP[#brIf]) && ins.imm0 > depth;
+                        ok' = !bad;
+                        depth' = if ins.op is int[0x02..=0x04] then depth + 1 else if ins.op == WASM_OP[#end]
+                            && depth > 0 then depth - 1 else depth;
+                        out' = out.push(ins);
+                        pos' = ins.e;
+                    },
+                };
+            };
+        };
+        if st.ok && st.depth == 0 then st.out else #wasmDecodeError
+    }
+}
+
+/// Finds the matching `else` (if any) and `end` instruction indices for `insts[if_idx]` within
+/// `[if_idx..limit)`.
+find_if_span(insts: [BrInst], if_idx: int, limit: int) -> IfSpan | #noMatch {
+    if if_idx < 0 || if_idx >= limit || insts[if_idx].op != WASM_OP[#if] { #noMatch } else {
+        st = loop {
+            initial .p = if_idx + 1;
+            initial .nest = 0;
+            initial .else_i = -1;
+            initial .end_i = -1;
+            initial .bad = false;
+            while p < limit && end_i < 0 && !bad;
+            op = insts[p].op;
+            if op is int[0x02..=0x04] {
+                nest' = nest + 1;
+            } else if op == WASM_OP[#else] && nest == 0 {
+                if else_i >= 0 {
+                    bad' = true;
+                } else {
+                    else_i' = p;
+                };
+            } else if op == WASM_OP[#end] {
+                if nest == 0 {
+                    end_i' = p;
+                } else {
+                    nest' = nest - 1;
+                };
+            };
+            p' = p + 1;
+        };
+        if st.bad || st.end_i < 0 { #noMatch } else {
+            IfSpan(if_idx:, else_idx: st.else_i, end_idx: st.end_i, block_ty: insts[if_idx].imm0)
+        }
+    }
+}
+
+/// Returns `true` iff every branch (`br`, `br_if`, `br_table`) in `insts[s..e)` strictly targets a frame
+/// nested inside `[s..e)` (never escaping out to an enclosing switch or outer block).
+arm_has_no_escaping_br(code: [int], insts: [BrInst], s: int, e: int) -> bool {
+    st = loop {
+        initial .p = s;
+        initial .inner = 0;
+        initial .ok = true;
+        while p < e && ok;
+        ins = insts[p];
+        if ins.op is int[0x02..=0x04] {
+            inner' = inner + 1;
+        } else if ins.op == WASM_OP[#end] {
+            if inner == 0 {
+                ok' = false;
+            } else {
+                inner' = inner - 1;
+            };
+        } else if ins.op == WASM_OP[#br] || ins.op == WASM_OP[#brIf] {
+            if ins.imm0 >= inner {
+                ok' = false;
+            };
+        } else if ins.op == WASM_OP[#brTable] {
+            match scan_br_table_end(code, ins.s, inner, true) {
+                #wasmDecodeError -> {
+                    ok' = false;
+                },
+                _ -> {},
+            };
+        };
+        p' = p + 1;
+    };
+    st.ok && st.inner == 0
+}

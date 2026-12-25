@@ -1,0 +1,487 @@
+//! Helper bank mappers, loop-depth spill-weight analysis, and cold-edge save-splitting planner for the Wave
+//! O29 full 31-GPR (`x0..x28`) + 32-FP (`d0..d31`) ARM64 register allocator (`PortCaps = []`).
+
+import consts.{A64_ENC, A64_REG};
+import ir.{IrFunc, ir_op_is_call, ir_op_produces_val};
+import ir_consts.{IR_INTRIN_ID, IR_OP, IR_RC, ir_op_is_any_call, ir_op_is_checked_int};
+import isa_tiers.{fill_i, gi, set_i};
+
+/// Bank counts, loop-weight scaling constants, and sentinels for 31-GPR + 32-FP allocation.
+RA31_K = {
+    #none -> -1,
+    #no_prod -> -2,
+    #gpr_callee_count -> 10,
+    #gpr_caller_nonarg_end -> 17,
+    #gpr_arg_end -> 25,
+    #gpr_max_budget -> 29,
+    #gpr_no_x18_budget -> 28,
+    #fp_callee_count -> 8,
+    #fp_high_end -> 24,
+    #fp_max_budget -> 32,
+    #max_loop_depth -> 5,
+    #depth_shift -> 3,
+    #stack_align_mask -> 15,
+};
+
+/// Live-interval, call-prefix, loop-depth, spill-weight, and CFG-predecessor metadata for one `IrFunc`.
+struct Ra31Intervals {
+    ends: [int],
+    call_pfx: [int],
+    out_stack: int,
+    blk_depth: [int],
+    vreg_weight: [int],
+    vreg_depth: [int],
+    blk_preds: [int],
+    blk_pred_src: [int],
+}
+
+/// One callee-saved register split out of the hot prologue/epilogue onto a single cold entry edge.
+struct ColdEdgeSaveSplit {
+    phys_reg: int,
+    is_fp: bool,
+    entry_edge_src: int,
+    entry_edge_dst: int,
+    exit_blk: int,
+    save_slot_off: int,
+}
+
+/// Maps a 31-GPR allocator slot (`0..=28`) to its physical AArch64 GPR (`x19..x28`, `x9..x15`, `x0..x7`,
+/// `x8`, `x16`, `x17`, `x18`), returning `-1` if out of range.
+gpr31_slot_to_phys(slot: int) -> int = if slot >= 0 && slot < RA31_K[#gpr_callee_count] {
+    A64_REG[#callee_saved_lo] + slot
+} else if slot >= RA31_K[#gpr_callee_count] && slot < RA31_K[#gpr_caller_nonarg_end] {
+    9 + (slot - RA31_K[#gpr_callee_count])
+} else if slot >= RA31_K[#gpr_caller_nonarg_end] && slot < RA31_K[#gpr_arg_end] {
+    slot - RA31_K[#gpr_caller_nonarg_end]
+} else if slot == 25 { A64_REG[#x8] } else if slot == 26 { A64_REG[#x16] } else if slot == 27 {
+    A64_REG[#x17]
+} else if slot == 28 { A64_REG[#x18] } else { RA31_K[#none] };
+
+/// Maps a 32-FP allocator slot (`0..=31`) to its physical AArch64 `D`-register (`d8..d15`, `d16..d31`,
+/// `d0..d7`), returning `-1` if out of range.
+fp32_slot_to_phys(slot: int) -> int = if slot >= 0 && slot < RA31_K[#fp_callee_count] {
+    A64_REG[#simd_callee_lo] + slot
+} else if slot >= RA31_K[#fp_callee_count] && slot < RA31_K[#fp_high_end] {
+    16 + (slot - RA31_K[#fp_callee_count])
+} else if slot >= RA31_K[#fp_high_end] && slot < RA31_K[#fp_max_budget] { slot - RA31_K[#fp_high_end] } else {
+    RA31_K[#none]
+};
+
+/// Returns `true` iff physical GPR [reg] is AAPCS64 callee-saved (`x19..x28`).
+gpr31_is_callee_saved(reg: int) -> bool = reg >= A64_REG[#callee_saved_lo] && reg <= A64_REG[#callee_gpr_hi];
+
+/// Returns `true` iff physical FP register [reg] is AAPCS64 callee-saved (`d8..d15`).
+fp32_is_callee_saved(reg: int) -> bool = reg >= A64_REG[#simd_callee_lo] && reg <= A64_REG[#simd_callee_hi];
+
+/// Returns the loop-depth weight `8^clamp(depth, 0..=5)`.
+ra31_depth_weight(depth: int) -> int {
+    d = if depth < 0 then 0 else if depth > RA31_K[#max_loop_depth] then RA31_K[#max_loop_depth] else depth;
+    shl(1, d * RA31_K[#depth_shift])
+}
+
+/// Returns `true` iff [op] consumes operand `a0` directly.
+local op_reads_u0_31(op: int) -> bool = op >= IR_OP[#add] && op <= IR_OP[#load_idx]
+    || op == IR_OP[#call_indirect]
+    || op >= IR_OP[#tail_call_indirect] && op <= IR_OP[#wipe]
+    || op >= IR_OP[#br_if] && op <= IR_OP[#ret];
+
+/// Returns `true` iff [op] with immediate [im] consumes operand `a1` directly.
+local op_reads_u1_31(op: int, im: int) -> bool = op >= IR_OP[#add] && op <= IR_OP[#sar]
+    || op >= IR_OP[#cmp_eq] && op <= IR_OP[#fdiv]
+    || op == IR_OP[#fmadd]
+    || op == IR_OP[#fcmp_lt]
+    || op == IR_OP[#fcmp_eq]
+    || op == IR_OP[#store_off]
+    || op == IR_OP[#load_idx]
+    || op == IR_OP[#make_word_pair]
+    || op == IR_OP[#rc_op] && im == IR_RC[#closure_new]
+    || op == IR_OP[#intrin] && im >= IR_INTRIN_ID[#pmull] && im <= IR_INTRIN_ID[#tbl];
+
+/// Records one CFG edge `(src -> dst)` in predecessor counts, single-pred map, and backedge loop extents.
+local record_cfg_edge_31(
+    preds: [int],
+    pred_src: [int],
+    loop_ext: [int],
+    loop_blk_hi: [int],
+    src: int,
+    dst: int,
+    inst_i: int,
+    nb: int,
+) -> ([int], [int], [int], [int]) = if dst < 0 || dst >= nb {
+    (preds, pred_src, loop_ext, loop_blk_hi)
+} else {
+    pc = gi(preds, dst, 0) + 1;
+    p2 = set_i(preds, dst, pc);
+    ps2 = set_i(pred_src, dst, if pc == 1 then src else RA31_K[#none]);
+    le2 = if dst <= src && inst_i > gi(loop_ext, dst, -1) then set_i(loop_ext, dst, inst_i) else loop_ext;
+    bh2 = if dst <= src && src > gi(loop_blk_hi, dst, -1) then set_i(loop_blk_hi, dst, src) else loop_blk_hi;
+    (p2, ps2, le2, bh2)
+};
+
+/// Records all outgoing CFG edges of terminator [i] (`jmp`, `br_if`, or `switch`).
+local record_term_edges_31(
+    fn: IrFunc,
+    preds: [int],
+    pred_src: [int],
+    loop_ext: [int],
+    loop_blk_hi: [int],
+    b: int,
+    i: int,
+) -> ([int], [int], [int], [int]) {
+    op = gi(fn.ops, i, 0);
+    nb = fn.num_blocks;
+    if op == IR_OP[#jmp] {
+        record_cfg_edge_31(preds, pred_src, loop_ext, loop_blk_hi, b, gi(fn.a0, i, -1), i, nb)
+    } else if op == IR_OP[#br_if] {
+        (p1, ps1, le1, bh1) = record_cfg_edge_31(
+            preds,
+            pred_src,
+            loop_ext,
+            loop_blk_hi,
+            b,
+            gi(fn.a1, i, -1),
+            i,
+            nb,
+        );
+        record_cfg_edge_31(p1, ps1, le1, bh1, b, gi(fn.a2, i, -1), i, nb)
+    } else if op == IR_OP[#switch] {
+        im = gi(fn.imm, i, 0);
+        u2 = gi(fn.a2, i, 0);
+        (p0, ps0, le0, bh0) = record_cfg_edge_31(
+            preds,
+            pred_src,
+            loop_ext,
+            loop_blk_hi,
+            b,
+            gi(fn.a1, i, -1),
+            i,
+            nb,
+        );
+        sw = loop k {
+            initial .pp = p0;
+            initial .pps = ps0;
+            initial .lle = le0;
+            initial .lbh = bh0;
+            while k < im;
+            tb = gi(fn.switch_targets, u2 + k, -1);
+            (pn, psn, len, bhn) = record_cfg_edge_31(pp, pps, lle, lbh, b, tb, i, nb);
+            pp' = pn;
+            pps' = psn;
+            lle' = len;
+            lbh' = bhn;
+        };
+        (sw.pp, sw.pps, sw.lle, sw.lbh)
+    } else { (preds, pred_src, loop_ext, loop_blk_hi) }
+}
+
+/// Scans block metadata, call prefix counts, outgoing stack args, CFG predecessors, and backedge extents.
+local scan_cfg_and_calls_31(fn: IrFunc) -> ([int], [int], int, [int], [int], [int], [int]) {
+    n = fn.ops.len;
+    nb = fn.num_blocks;
+    st = loop i {
+        initial .phi_end = fill_i(nb, -1);
+        initial .call_pfx: [int] = [];
+        initial calls = 0;
+        initial .out_stack = 0;
+        initial .preds = fill_i(nb, 0);
+        initial .pred_src = fill_i(nb, RA31_K[#none]);
+        initial .loop_ext = fill_i(nb, -1);
+        initial .loop_blk_hi = fill_i(nb, -1);
+        while i < n;
+        op = gi(fn.ops, i, 0);
+        b = gi(fn.blk, i, 0);
+        if op == IR_OP[#block_param] {
+            phi_end' = set_i(phi_end, b, i);
+        };
+        is_bi = !fn.cryptosafe && ir_op_is_checked_int(op, gi(fn.imm, i, 0));
+        c_now = calls + (if ir_op_is_call(op) || is_bi then 1 else 0);
+        calls' = c_now;
+        call_pfx*.push(c_now);
+        if op == IR_OP[#call_direct] || op == IR_OP[#call_indirect] {
+            cnt = gi(fn.a1, i, 0);
+            extra = if cnt > A64_REG[#arg_count] then cnt - A64_REG[#arg_count] else 0;
+            if extra > out_stack {
+                out_stack' = extra;
+            };
+        };
+        (p1, ps1, le1, bh1) = record_term_edges_31(fn, preds, pred_src, loop_ext, loop_blk_hi, b, i);
+        preds' = p1;
+        pred_src' = ps1;
+        loop_ext' = le1;
+        loop_blk_hi' = bh1;
+    };
+    (st.phi_end, st.call_pfx, st.out_stack, st.preds, st.pred_src, st.loop_ext, st.loop_blk_hi)
+}
+
+/// Computes per-block loop nesting depth (`0..=5`) from natural loop header extents [loop_blk_hi].
+compute_block_loop_depths(num_blocks: int, loop_blk_hi: [int]) -> [int] = loop b {
+    initial .depths = fill_i(num_blocks, 0);
+    while b < num_blocks;
+    d = loop h {
+        initial .cnt = 0;
+        while h <= b;
+        hi = gi(loop_blk_hi, h, -1);
+        if hi >= b {
+            cnt' = cnt + 1;
+        };
+    }.cnt;
+    clamped = if d > RA31_K[#max_loop_depth] then RA31_K[#max_loop_depth] else d;
+    depths' = set_i(depths, b, clamped);
+}.depths;
+
+/// Updates live end, weighted use cost, and max loop depth for one operand [u] used at [pos] in [use_depth].
+local touch_use_weighted(
+    ends: [int],
+    weights: [int],
+    vdepths: [int],
+    u: int,
+    pos: int,
+    use_depth: int,
+    w_add: int,
+) -> ([int], [int], [int]) = if u < 0 || u >= ends.len { (ends, weights, vdepths) } else {
+    e2 = if pos > gi(ends, u, -1) then set_i(ends, u, pos) else ends;
+    w2 = set_i(weights, u, gi(weights, u, 0) + w_add);
+    d2 = if use_depth > gi(vdepths, u, 0) then set_i(vdepths, u, use_depth) else vdepths;
+    (e2, w2, d2)
+};
+
+/// Touches all phi-edge source operands on edge [eid] at branch position [pos].
+local touch_edge_weighted(
+    fn: IrFunc,
+    ends: [int],
+    weights: [int],
+    vdepths: [int],
+    eid: int,
+    pos: int,
+    use_depth: int,
+    w_add: int,
+) -> ([int], [int], [int]) {
+    st = gi(fn.edge_start, eid, 0);
+    ln = gi(fn.edge_len, eid, 0);
+    res = loop k {
+        initial .ee = ends;
+        initial .ww = weights;
+        initial .dd = vdepths;
+        while k < ln;
+        (e1, w1, d1) = touch_use_weighted(ee, ww, dd, gi(fn.edge_srcs, st + k, -1), pos, use_depth, w_add);
+        ee' = e1;
+        ww' = w1;
+        dd' = d1;
+    };
+    (res.ee, res.ww, res.dd)
+}
+
+/// Touches all direct, call-arg, return, and phi-edge operands of instruction [i].
+local touch_inst_weighted(
+    fn: IrFunc,
+    ends: [int],
+    weights: [int],
+    vdepths: [int],
+    i: int,
+    use_depth: int,
+) -> ([int], [int], [int]) {
+    op = gi(fn.ops, i, 0);
+    u0 = gi(fn.a0, i, -1);
+    u1 = gi(fn.a1, i, -1);
+    u2 = gi(fn.a2, i, -1);
+    im = gi(fn.imm, i, 0);
+    ax = gi(fn.aux, i, -1);
+    w_add = ra31_depth_weight(use_depth);
+    is_remat = op == IR_OP[#const_i64] || op == IR_OP[#const_f64];
+    def_w = if is_remat && use_depth == 0 then 1 else w_add;
+    e0 = if i > gi(ends, i, -1) then set_i(ends, i, i) else ends;
+    w0 = set_i(weights, i, gi(weights, i, 0) + def_w);
+    d0 = if use_depth > gi(vdepths, i, 0) then set_i(vdepths, i, use_depth) else vdepths;
+    (e1, w1, d1) = if op_reads_u0_31(op) then touch_use_weighted(e0, w0, d0, u0, i, use_depth, w_add) else (
+        e0,
+        w0,
+        d0,
+    );
+    (e2, w2, d2) = if op_reads_u1_31(op, im) then touch_use_weighted(
+        e1,
+        w1,
+        d1,
+        u1,
+        i,
+        use_depth,
+        w_add,
+    ) else (e1, w1, d1);
+    (e3, w3, d3) = if op == IR_OP[#select] || op == IR_OP[#fmadd] {
+        touch_use_weighted(e2, w2, d2, u2, i, use_depth, w_add)
+    } else { (e2, w2, d2) };
+    (e4, w4, d4) = if ir_op_is_any_call(op) {
+        cr = loop k {
+            initial .ee = e3;
+            initial .ww = w3;
+            initial .dd = d3;
+            while k < u1;
+            (ea, wa, da) = touch_use_weighted(ee, ww, dd, gi(fn.call_args, u2 + k, -1), i, use_depth, w_add);
+            ee' = ea;
+            ww' = wa;
+            dd' = da;
+        };
+        (cr.ee, cr.ww, cr.dd)
+    } else if op == IR_OP[#ret] {
+        (er1, wr1, dr1) = if u1 >= 0 then touch_use_weighted(e3, w3, d3, u1, i, use_depth, w_add) else (
+            e3,
+            w3,
+            d3,
+        );
+        if u0 >= 0 && gi(fn.ops, u0, -1) == IR_OP[#make_word_pair] {
+            (ea, wa, da) = touch_use_weighted(er1, wr1, dr1, gi(fn.a0, u0, -1), i, use_depth, w_add);
+            touch_use_weighted(ea, wa, da, gi(fn.a1, u0, -1), i, use_depth, w_add)
+        } else { (er1, wr1, dr1) }
+    } else { (e3, w3, d3) };
+    if op == IR_OP[#jmp] || op == IR_OP[#br_if] {
+        (ea, wa, da) = if im >= 0 then touch_edge_weighted(fn, e4, w4, d4, im, i, use_depth, w_add) else (
+            e4,
+            w4,
+            d4,
+        );
+        if op == IR_OP[#br_if] && ax >= 0 {
+            touch_edge_weighted(fn, ea, wa, da, ax, i, use_depth, w_add)
+        } else { (ea, wa, da) }
+    } else { (e4, w4, d4) }
+}
+
+/// Computes live intervals, loop nesting depths, and loop-depth spill weights for [fn].
+compute_intervals_31(fn: IrFunc) -> Ra31Intervals {
+    n = fn.ops.len;
+    nb = fn.num_blocks;
+    (phi_end, call_pfx, out_stack, preds, pred_src, loop_ext, loop_blk_hi) = scan_cfg_and_calls_31(fn);
+    blk_depth = compute_block_loop_depths(nb, loop_blk_hi);
+    scan = loop i {
+        initial .ee = fill_i(n, 0);
+        initial .ww = fill_i(n, 0);
+        initial .dd = fill_i(n, 0);
+        while i < n;
+        b_d = gi(blk_depth, gi(fn.blk, i, 0), 0);
+        (e1, w1, d1) = touch_inst_weighted(fn, ee, ww, dd, i, b_d);
+        ee' = e1;
+        ww' = w1;
+        dd' = d1;
+    };
+    hdr_end = loop b {
+        initial .out = fill_i(nb, -1);
+        initial cur_max = -1;
+        while b < nb;
+        v = gi(loop_ext, b, -1);
+        nx = if v > cur_max then v else cur_max;
+        cur_max' = nx;
+        out' = set_i(out, b, nx);
+    }.out;
+    final_ends = loop i {
+        initial .ee = scan.ee;
+        while i < n;
+        e0 = gi(ee, i, i);
+        phi_min = if gi(fn.ops, i, 0) == IR_OP[#block_param] then gi(phi_end, gi(fn.blk, i, 0), e0) else e0;
+        e_cur = if phi_min > e0 then phi_min else e0;
+        ext = gi(hdr_end, gi(fn.blk, e_cur, 0), -1);
+        best = if ext > e_cur then ext else e_cur;
+        if best > e0 {
+            ee' = set_i(ee, i, best);
+        };
+    }.ee;
+    Ra31Intervals(
+        ends: final_ends,
+        call_pfx:,
+        out_stack:,
+        blk_depth:,
+        vreg_weight: scan.ww,
+        vreg_depth: scan.dd,
+        blk_preds: preds,
+        blk_pred_src: pred_src,
+    )
+}
+
+/// Identifies cold single-entry blocks (`depth == 0`, `b > 0`, `preds == 1`, and either marked in [cold_mask]
+/// or a non-loop branch arm whose sibling enters a loop).
+detect_cold_blocks(fn: IrFunc, iv: Ra31Intervals, cold_mask: [int]) -> [int] {
+    nb = fn.num_blocks;
+    base = loop b {
+        initial .cm = fill_i(nb, 0);
+        while b < nb;
+        is_explicit = b > 0
+            && gi(iv.blk_depth, b, 0) == 0
+            && gi(iv.blk_preds, b, 0) == 1
+            && gi(cold_mask, b, 0) != 0;
+        if is_explicit {
+            cm' = set_i(cm, b, 1);
+        };
+    }.cm;
+    loop i {
+        initial .cm = base;
+        while i < fn.ops.len;
+        if gi(fn.ops, i, 0) == IR_OP[#br_if] {
+            t_b = gi(fn.a1, i, -1);
+            f_b = gi(fn.a2, i, -1);
+            t_hot = t_b >= 0 && gi(iv.blk_depth, t_b, 0) > 0;
+            f_hot = f_b >= 0 && gi(iv.blk_depth, f_b, 0) > 0;
+            if t_hot && !f_hot && f_b > 0 && gi(iv.blk_preds, f_b, 0) == 1 {
+                cm' = set_i(cm, f_b, 1);
+            } else if f_hot && !t_hot && t_b > 0 && gi(iv.blk_preds, t_b, 0) == 1 {
+                cm' = set_i(cm, t_b, 1);
+            };
+        };
+    }.cm
+}
+
+/// Plans cold-edge callee-save splits for one register bank (`is_fp = false` for `x19..x28`, `true` for
+/// `d8..d15`). Returns `(prologue_regs, splits)` where split registers are removed from the hot prologue.
+plan_bank_cold_splits(
+    fn: IrFunc,
+    iv: Ra31Intervals,
+    cold_blks: [int],
+    vphys: [int],
+    vis_fp: [int],
+    used_arr: [int],
+    callee_count: int,
+    is_fp: bool,
+    base_off: int,
+) -> ([int], [ColdEdgeSaveSplit]) {
+    n = fn.ops.len;
+    res = loop slot {
+        initial .pro: [int] = [];
+        initial .splits: [ColdEdgeSaveSplit] = [];
+        while slot < callee_count;
+        if gi(used_arr, slot, 0) != 0 {
+            phys = if is_fp then fp32_slot_to_phys(slot) else gpr31_slot_to_phys(slot);
+            chk = loop i {
+                initial .only_cold = true;
+                initial .cold_blk = RA31_K[#none];
+                initial .seen = false;
+                while i < n && only_cold;
+                v_fp = gi(vis_fp, i, 0) != 0;
+                if gi(vphys, i, -1) == phys && v_fp == is_fp {
+                    seen' = true;
+                    b0 = gi(fn.blk, i, 0);
+                    b1 = gi(fn.blk, gi(iv.ends, i, i), b0);
+                    if b0 != b1 || gi(cold_blks, b0, 0) == 0 {
+                        only_cold' = false;
+                    } else if cold_blk < 0 {
+                        cold_blk' = b0;
+                    } else if cold_blk != b0 {
+                        only_cold' = false;
+                    };
+                };
+            };
+            pred_b = if chk.cold_blk >= 0 then gi(iv.blk_pred_src, chk.cold_blk, -1) else -1;
+            if chk.seen && chk.only_cold && chk.cold_blk > 0 && pred_b >= 0 {
+                off = base_off + splits.len * A64_ENC[#word_bytes];
+                splits*.push(
+                    ColdEdgeSaveSplit(
+                        phys_reg: phys,
+                        is_fp:,
+                        entry_edge_src: pred_b,
+                        entry_edge_dst: chk.cold_blk,
+                        exit_blk: chk.cold_blk,
+                        save_slot_off: off,
+                    ),
+                );
+            } else {
+                pro*.push(phys);
+            };
+        };
+    };
+    (res.pro, res.splits)
+}

@@ -1,0 +1,470 @@
+//! Shifted-register ALU folding pass (`LSL`/`LSR`/`ASR` into `ADD`/`SUB`/`AND`/`ORR`/`EOR`) for
+//! `zed/backend/arm64_full/` (`PortCaps = []`).
+//!
+//! Algorithmically encodes and decodes 64-bit ARMv8-A shifted-register `ADD`, `SUB`, `AND`, `ORR`, and `EOR`
+//! instructions, folds single-block constant `IR_SHL`/`IR_SHR`/`IR_SAR` (`1..=63`) operands into the second
+//! source register (`Rm`), commutes `ADD`/`AND`/`ORR`/`EOR` when the shift is on the LHS, skips `@cryptosafe`
+//! functions verbatim, and fails closed on checked integer ops, non-commutative `SUB` LHS shifts, and
+//! clobbered base registers.
+
+import consts.{A64_ENC, A64_REG};
+import encode_ext.{bf, ok_r30};
+import ir.{IrFunc};
+import ir_consts.{IR_OP, VTY, ir_op_is_checked_int};
+import isa_tiers.{fill_i, gi, set_i};
+import lower_ops.{emit_load_vreg, emit_store_vreg};
+import phi_moves.{ir_op_uses_mask};
+import regalloc.{RegAllocResult};
+
+/// ARM64 shifted-register shift kind discriminants (`LSL=0`, `LSR=1`, `ASR=2`, bijective).
+A64_SHIFT_KIND = { #lsl <-> 0, #lsr <-> 1, #asr <-> 2 };
+
+/// ARM64 shifted-register ALU opcode discriminants (`ADD=0..EOR=4`, bijective).
+A64_SHIFTED_ALU_OP = { #add <-> 0, #sub <-> 1, #and <-> 2, #orr <-> 3, #eor <-> 4 };
+
+/// Bijective map from Low-ZIR shift opcodes to ARM64 shifted-register shift kinds.
+local IR_TO_SHIFT = {
+    IR_OP[#shl] <-> A64_SHIFT_KIND[#lsl],
+    IR_OP[#shr] <-> A64_SHIFT_KIND[#lsr],
+    IR_OP[#sar] <-> A64_SHIFT_KIND[#asr],
+};
+
+/// Bijective map from Low-ZIR ALU opcodes to ARM64 shifted-register ALU discriminants.
+local IR_TO_ALU = {
+    IR_OP[#add] <-> A64_SHIFTED_ALU_OP[#add],
+    IR_OP[#sub] <-> A64_SHIFTED_ALU_OP[#sub],
+    IR_OP[#and] <-> A64_SHIFTED_ALU_OP[#and],
+    IR_OP[#or] <-> A64_SHIFTED_ALU_OP[#orr],
+    IR_OP[#xor] <-> A64_SHIFTED_ALU_OP[#eor],
+};
+
+/// Architectural bitfield positions for 64-bit shifted-register `ADD`/`SUB`/`AND`/`ORR`/`EOR`.
+local BF_POS = {
+    #sf -> 31,
+    #op -> 30,
+    #s_flag -> 29,
+    #opc -> 29,
+    #grp5 -> 24,
+    #sh_kind -> 22,
+    #bit21 -> 21,
+    #rm -> 16,
+    #imm6 -> 10,
+    #rn -> 5,
+    #rd -> 0,
+};
+
+/// Architectural bitfield widths (bijective `#atom <-> width`).
+local BF_W = { #b1 <-> 1, #b2 <-> 2, #b5 <-> 5, #b6 <-> 6 };
+
+/// Fixed architectural encoding tags, masks, and sentinels.
+local ENC_TAG = {
+    #sf64 -> 1,
+    #add_sub_grp -> 11,
+    #logic_grp -> 10,
+    #logic_max_opc -> 2,
+    #zero -> 0,
+    #one -> 1,
+    #invalid -> -1,
+    #min_fold_shift -> 1,
+    #rt_shift_step -> 4,
+};
+
+/// Decoded 64-bit ARM64 shifted-register ALU instruction (`alu_op == -1` on invalid word).
+///
+/// ## Fields
+/// - [alu_op]: `A64_SHIFTED_ALU_OP` discriminant (`0..=4`), or `-1` on decode failure.
+/// - [rd]: Destination GPR (`0..=30`).
+/// - [rn]: First unshifted source GPR (`0..=30`).
+/// - [rm]: Second shifted source GPR (`0..=30`).
+/// - [shift_kind]: `A64_SHIFT_KIND` discriminant (`0=LSL`, `1=LSR`, `2=ASR`).
+/// - [shift_amt]: Shift immediate (`0..=63`).
+struct ShiftedAluInst { alu_op: int, rd: int, rn: int, rm: int, shift_kind: int, shift_amt: int }
+
+/// Single-pass `$O(V + E)` constant, liveness, and use-count summary for shifted-ALU folding.
+struct Arm64ShiftedAluInfo {
+    is_const: [int],
+    cval: [int],
+    last_use: [int],
+    use_count: [int],
+    cryptosafe: bool,
+}
+
+/// Result of matching a foldable shifted-register ALU pattern at one IR instruction.
+struct ShiftedAluMatch {
+    matched: bool,
+    alu_op: int,
+    lhs_vreg: int,
+    base_vreg: int,
+    shift_vreg: int,
+    shift_kind: int,
+    shift_amt: int,
+    commuted: bool,
+}
+
+/// Function-level shifted-ALU folding and single-use dead-shift elision plan.
+struct Arm64ShiftedAluPlan { folded_count: int, elidable_shifts: [int], folded_ops: [int] }
+
+/// Extracts an unsigned bitfield of width [w] starting at bit [pos] from [word].
+local ub(word: int, pos: int, w: int) -> int = bitAnd(shr(word, pos), shl(1, w) - 1);
+
+/// Constructs the canonical invalid [ShiftedAluInst] sentinel (`alu_op == -1`).
+local invalid_shifted_alu() -> ShiftedAluInst = ShiftedAluInst(
+    alu_op: ENC_TAG[#invalid],
+    rd: 0,
+    rn: 0,
+    rm: 0,
+    shift_kind: ENC_TAG[#invalid],
+    shift_amt: 0,
+);
+
+/// Constructs the canonical no-match [ShiftedAluMatch] sentinel (`matched == false`).
+local no_shifted_match() -> ShiftedAluMatch = ShiftedAluMatch(
+    matched: false,
+    alu_op: ENC_TAG[#invalid],
+    lhs_vreg: ENC_TAG[#invalid],
+    base_vreg: ENC_TAG[#invalid],
+    shift_vreg: ENC_TAG[#invalid],
+    shift_kind: ENC_TAG[#invalid],
+    shift_amt: 0,
+    commuted: false,
+);
+
+/// Packs the common lower 24 bits (`shift_kind`, `Rm`, `imm6`, `Rn`, `Rd`) of a shifted-register ALU word.
+local pack_shifted_body(rd: int, rn: int, rm: int, shift_kind: int, shift_amt: int) -> int = bitOr(
+    bf(shift_kind, BF_POS[#sh_kind], BF_W[#b2]),
+    bitOr(
+        bf(rm, BF_POS[#rm], BF_W[#b5]),
+        bitOr(
+            bf(shift_amt, BF_POS[#imm6], BF_W[#b6]),
+            bitOr(bf(rn, BF_POS[#rn], BF_W[#b5]), bf(rd, BF_POS[#rd], BF_W[#b5])),
+        ),
+    ),
+);
+
+/// Encodes a 64-bit ARMv8-A shifted-register `ADD`/`SUB`/`AND`/`ORR`/`EOR` instruction word.
+///
+/// Fails closed returning `-1` on any out-of-range register (`> 30`), unsupported `alu_op`, reserved/ROR
+/// `shift_kind` (`not in 0..=2`), or shift amount outside `0..=63`.
+///
+/// ## Params
+/// - [alu_op]: `A64_SHIFTED_ALU_OP` (`0=ADD, 1=SUB, 2=AND, 3=ORR, 4=EOR`).
+/// - [rd]: Destination GPR (`0..=30`).
+/// - [rn]: First unshifted source GPR (`0..=30`).
+/// - [rm]: Second shifted source GPR (`0..=30`).
+/// - [shift_kind]: `A64_SHIFT_KIND` (`0=LSL, 1=LSR, 2=ASR`).
+/// - [shift_amt]: Shift immediate (`0..=63`).
+///
+/// ## Returns
+/// Exact 32-bit unsigned AArch64 word, or `-1` on invalid operands.
+arm64_encode_shifted_alu(alu_op: int, rd: int, rn: int, rm: int, shift_kind: int, shift_amt: int) -> int {
+    if !ok_r30(rd)
+        || !ok_r30(rn)
+        || !ok_r30(rm)
+        || alu_op < A64_SHIFTED_ALU_OP[#add]
+        || alu_op > A64_SHIFTED_ALU_OP[#eor]
+        || shift_kind < A64_SHIFT_KIND[#lsl]
+        || shift_kind > A64_SHIFT_KIND[#asr]
+        || shift_amt < 0
+        || shift_amt > A64_ENC[#max_shift] { ENC_TAG[#invalid] } else {
+        body = pack_shifted_body(rd, rn, rm, shift_kind, shift_amt);
+        if alu_op == A64_SHIFTED_ALU_OP[#add] || alu_op == A64_SHIFTED_ALU_OP[#sub] {
+            op_bit = if alu_op == A64_SHIFTED_ALU_OP[#sub] then ENC_TAG[#one] else ENC_TAG[#zero];
+            bitOr(
+                bf(ENC_TAG[#sf64], BF_POS[#sf], BF_W[#b1]),
+                bitOr(
+                    bf(op_bit, BF_POS[#op], BF_W[#b1]),
+                    bitOr(bf(ENC_TAG[#add_sub_grp], BF_POS[#grp5], BF_W[#b5]), body),
+                ),
+            )
+        } else {
+            opc = alu_op - A64_SHIFTED_ALU_OP[#and];
+            bitOr(
+                bf(ENC_TAG[#sf64], BF_POS[#sf], BF_W[#b1]),
+                bitOr(
+                    bf(opc, BF_POS[#opc], BF_W[#b2]),
+                    bitOr(bf(ENC_TAG[#logic_grp], BF_POS[#grp5], BF_W[#b5]), body),
+                ),
+            )
+        }
+    }
+}
+
+/// Decodes a 32-bit AArch64 shifted-register `ADD`/`SUB`/`AND`/`ORR`/`EOR` word into [ShiftedAluInst].
+///
+/// Fails closed (`alu_op == -1`) on 32-bit (`sf=0`), flag-setting (`S=1`), inverted-logic (`N=1`),
+/// reserved/ROR shift (`shift == 3`), or `SP`/`XZR` (`reg == 31`) encodings.
+arm64_decode_shifted_alu(word: int) -> ShiftedAluInst {
+    if word < 0 || word > A64_ENC[#u32_max] { invalid_shifted_alu() } else {
+        sf = ub(word, BF_POS[#sf], BF_W[#b1]);
+        grp5 = ub(word, BF_POS[#grp5], BF_W[#b5]);
+        sh_kind = ub(word, BF_POS[#sh_kind], BF_W[#b2]);
+        bit21 = ub(word, BF_POS[#bit21], BF_W[#b1]);
+        rm = ub(word, BF_POS[#rm], BF_W[#b5]);
+        imm6 = ub(word, BF_POS[#imm6], BF_W[#b6]);
+        rn = ub(word, BF_POS[#rn], BF_W[#b5]);
+        rd = ub(word, BF_POS[#rd], BF_W[#b5]);
+        if sf != ENC_TAG[#sf64]
+            || bit21 != ENC_TAG[#zero]
+            || sh_kind > A64_SHIFT_KIND[#asr]
+            || !ok_r30(rd)
+            || !ok_r30(rn)
+            || !ok_r30(rm) { invalid_shifted_alu() } else if grp5 == ENC_TAG[#add_sub_grp] {
+            if ub(word, BF_POS[#s_flag], BF_W[#b1]) != ENC_TAG[#zero] { invalid_shifted_alu() } else {
+                op_b = ub(word, BF_POS[#op], BF_W[#b1]);
+                alu_op = if op_b == ENC_TAG[#one] then A64_SHIFTED_ALU_OP[#sub] else A64_SHIFTED_ALU_OP[#add];
+                ShiftedAluInst(alu_op:, rd:, rn:, rm:, shift_kind: sh_kind, shift_amt: imm6)
+            }
+        } else if grp5 == ENC_TAG[#logic_grp] {
+            opc = ub(word, BF_POS[#opc], BF_W[#b2]);
+            if opc > ENC_TAG[#logic_max_opc] { invalid_shifted_alu() } else {
+                ShiftedAluInst(
+                    alu_op: A64_SHIFTED_ALU_OP[#and] + opc,
+                    rd:,
+                    rn:,
+                    rm:,
+                    shift_kind: sh_kind,
+                    shift_amt: imm6,
+                )
+            }
+        } else { invalid_shifted_alu() }
+    }
+}
+
+/// Records one operand use [u] at instruction index [pos] into `(last_use, use_count)`.
+local record_use(lu: [int], uc: [int], u: int, pos: int, n: int) -> ([int], [int]) = if u >= 0 && u < n {
+    lu2 = if pos > gi(lu, u, ENC_TAG[#invalid]) then set_i(lu, u, pos) else lu;
+    uc2 = set_i(uc, u, gi(uc, u, 0) + 1);
+    (lu2, uc2)
+} else { (lu, uc) };
+
+/// Computes the `$O(V + E)` constant, last-use, and use-count summary for [fn].
+analyze_arm64_shifted_alu(fn: IrFunc) -> Arm64ShiftedAluInfo {
+    n = fn.ops.len;
+    r0 = loop i {
+        initial .ic = fill_i(n, ENC_TAG[#zero]);
+        initial .cv = fill_i(n, 0);
+        initial .lu = fill_i(n, ENC_TAG[#invalid]);
+        initial .uc = fill_i(n, 0);
+        while i < n;
+        op = gi(fn.ops, i, ENC_TAG[#invalid]);
+        if op == IR_OP[#const_i64] {
+            ic' = set_i(ic, i, ENC_TAG[#one]);
+            cv' = set_i(cv, i, gi(fn.imm, i, 0));
+        };
+        (n0, n1, n2) = ir_op_uses_mask(op, gi(fn.imm, i, 0));
+        (lu1, uc1) = if n0 then record_use(lu, uc, gi(fn.a0, i, ENC_TAG[#invalid]), i, n) else (lu, uc);
+        (lu2, uc2) = if n1 then record_use(lu1, uc1, gi(fn.a1, i, ENC_TAG[#invalid]), i, n) else (lu1, uc1);
+        (lu', uc') = if n2 then record_use(lu2, uc2, gi(fn.a2, i, ENC_TAG[#invalid]), i, n) else (lu2, uc2);
+    };
+    r1 = loop e {
+        initial .lu = r0.lu;
+        initial .uc = r0.uc;
+        while e < fn.edge_srcs.len;
+        (lu', uc') = record_use(lu, uc, gi(fn.edge_srcs, e, ENC_TAG[#invalid]), n, n);
+    };
+    r2 = loop c {
+        initial .lu = r1.lu;
+        initial .uc = r1.uc;
+        while c < fn.call_args.len;
+        (lu', uc') = record_use(lu, uc, gi(fn.call_args, c, ENC_TAG[#invalid]), n, n);
+    };
+    Arm64ShiftedAluInfo(
+        is_const: r0.ic,
+        cval: r0.cv,
+        last_use: r2.lu,
+        use_count: r2.uc,
+        cryptosafe: fn.cryptosafe,
+    )
+}
+
+/// Returns `true` iff vreg [v]'s home register or spill slot in [ra] is unclobbered at [pos].
+local is_val_avail(fn: IrFunc, ra: RegAllocResult, an: Arm64ShiftedAluInfo, v: int, pos: int) -> bool {
+    if v < 0 || v >= pos { false } else {
+        r = gi(ra.vreg_phys, v, ENC_TAG[#invalid]);
+        sp = gi(ra.vreg_spill, v, ENC_TAG[#invalid]);
+        if r < 0 && sp < 0 { false } else if gi(an.last_use, v, ENC_TAG[#invalid]) >= pos { true } else {
+            loop i {
+                initial .ok = true;
+                while v + 1 + i < pos && ok;
+                k = v + 1 + i;
+                op = gi(fn.ops, k, ENC_TAG[#invalid]);
+                if op == IR_OP[#call_direct]
+                    || op == IR_OP[#call_indirect]
+                    || op == IR_OP[#rc_op]
+                    || !fn.cryptosafe
+                        && ir_op_is_checked_int(op, gi(fn.imm, k, 0))
+                        && r >= 0
+                        && r < A64_REG[#callee_saved_lo]
+                    || op == IR_OP[#wipe] && gi(fn.a0, k, ENC_TAG[#invalid]) == v
+                    || op >= IR_OP[#jmp] && op <= IR_OP[#switch]
+                    || r >= 0 && gi(ra.vreg_phys, k, ENC_TAG[#invalid]) == r
+                    || sp >= 0 && gi(ra.vreg_spill, k, ENC_TAG[#invalid]) == sp {
+                    ok' = false;
+                };
+            }.ok
+        }
+    }
+}
+
+/// Matches [v] as a same-block constant shift `SHL`/`SHR`/`SAR(base, k)` (`k in 1..=63`) with available
+/// non-secret [base] at consumer [vid]; returns `(base, shift_kind, k)` or `(-1, -1, 0)`.
+local match_const_shift(fn: IrFunc, ra: RegAllocResult, an: Arm64ShiftedAluInfo, v: int, vid: int) -> (
+    int,
+    int,
+    int,
+) {
+    if v < 0
+        || v >= vid
+        || gi(fn.blk, v, ENC_TAG[#invalid]) != gi(fn.blk, vid, -2)
+        || gi(fn.is_secret, v, 0) != 0 { (ENC_TAG[#invalid], ENC_TAG[#invalid], 0) } else {
+        sop = gi(fn.ops, v, ENC_TAG[#invalid]);
+        match IR_TO_SHIFT[sop] {
+            #notFound -> (ENC_TAG[#invalid], ENC_TAG[#invalid], 0),
+            sk -> {
+                base = gi(fn.a0, v, ENC_TAG[#invalid]);
+                amt_v = gi(fn.a1, v, ENC_TAG[#invalid]);
+                k = gi(an.cval, amt_v, 0);
+                amt_ok = amt_v >= 0
+                    && gi(an.is_const, amt_v, 0) != 0
+                    && k >= ENC_TAG[#min_fold_shift]
+                    && k <= A64_ENC[#max_shift];
+                if amt_ok && gi(fn.is_secret, base, 0) == 0 && is_val_avail(fn, ra, an, base, vid) {
+                    (base, sk, k)
+                } else { (ENC_TAG[#invalid], ENC_TAG[#invalid], 0) }
+            },
+        }
+    }
+}
+
+/// Matches a foldable shifted-register ALU instruction at [vid] in [fn], skipping `@cryptosafe` verbatim.
+match_arm64_shifted_alu(
+    fn: IrFunc,
+    ra: RegAllocResult,
+    an: Arm64ShiftedAluInfo,
+    vid: int,
+) -> ShiftedAluMatch {
+    if fn.cryptosafe
+        || an.cryptosafe
+        || vid < 0
+        || vid >= fn.ops.len
+        || gi(fn.is_secret, vid, 0) != 0
+        || gi(fn.vty, vid, ENC_TAG[#invalid]) != VTY[#i64] { no_shifted_match() } else {
+        op = gi(fn.ops, vid, ENC_TAG[#invalid]);
+        if ir_op_is_checked_int(op, gi(fn.imm, vid, 0)) { no_shifted_match() } else {
+            match IR_TO_ALU[op] {
+                #notFound -> no_shifted_match(),
+                alu_op -> {
+                    u0 = gi(fn.a0, vid, ENC_TAG[#invalid]);
+                    u1 = gi(fn.a1, vid, ENC_TAG[#invalid]);
+                    (b1, sk1, k1) = match_const_shift(fn, ra, an, u1, vid);
+                    if b1 >= 0 {
+                        ShiftedAluMatch(
+                            matched: true,
+                            alu_op:,
+                            lhs_vreg: u0,
+                            base_vreg: b1,
+                            shift_vreg: u1,
+                            shift_kind: sk1,
+                            shift_amt: k1,
+                            commuted: false,
+                        )
+                    } else if op != IR_OP[#sub] {
+                        (b0, sk0, k0) = match_const_shift(fn, ra, an, u0, vid);
+                        if b0 >= 0 {
+                            ShiftedAluMatch(
+                                matched: true,
+                                alu_op:,
+                                lhs_vreg: u1,
+                                base_vreg: b0,
+                                shift_vreg: u0,
+                                shift_kind: sk0,
+                                shift_amt: k0,
+                                commuted: true,
+                            )
+                        } else { no_shifted_match() }
+                    } else { no_shifted_match() }
+                },
+            }
+        }
+    }
+}
+
+/// Attempts shifted-register ALU lowering for instruction [vid], folding `LSL`/`LSR`/`ASR` into `Rm`.
+///
+/// Skips `@cryptosafe` functions verbatim and returns `(ws, false)` on any non-matching or unsafe site.
+try_lower_arm64_shifted_alu(ws: [int], fn: IrFunc, ra: RegAllocResult, an: Arm64ShiftedAluInfo, vid: int) -> (
+    [int],
+    bool,
+) {
+    m = match_arm64_shifted_alu(fn, ra, an, vid);
+    if !m.matched { (ws, false) } else {
+        w_inst = arm64_encode_shifted_alu(
+            m.alu_op,
+            A64_REG[#x16],
+            A64_REG[#x16],
+            A64_REG[#x17],
+            m.shift_kind,
+            m.shift_amt,
+        );
+        if w_inst < 0 { (ws, false) } else {
+            w0 = emit_load_vreg(
+                emit_load_vreg(ws, ra, m.lhs_vreg, A64_REG[#x16]),
+                ra,
+                m.base_vreg,
+                A64_REG[#x17],
+            );
+            (emit_store_vreg(w0.push(w_inst), ra, vid, A64_REG[#x16]), true)
+        }
+    }
+}
+
+/// Computes a function-level shifted-ALU folding and single-use shift elision plan for [fn].
+///
+/// Returns an empty zero-fold plan verbatim when `fn.cryptosafe` is `true`.
+plan_arm64_shifted_alu(fn: IrFunc, ra: RegAllocResult) -> Arm64ShiftedAluPlan {
+    n = fn.ops.len;
+    if fn.cryptosafe {
+        Arm64ShiftedAluPlan(folded_count: 0, elidable_shifts: fill_i(n, 0), folded_ops: fill_i(n, 0))
+    } else {
+        an = analyze_arm64_shifted_alu(fn);
+        res = loop i {
+            initial .cnt = 0;
+            initial .el = fill_i(n, 0);
+            initial .fo = fill_i(n, 0);
+            while i < n;
+            m = match_arm64_shifted_alu(fn, ra, an, i);
+            if m.matched {
+                cnt' = cnt + 1;
+                fo' = set_i(fo, i, ENC_TAG[#one]);
+                if gi(an.use_count, m.shift_vreg, 0) == ENC_TAG[#one] {
+                    el' = set_i(el, m.shift_vreg, ENC_TAG[#one]);
+                };
+            };
+        };
+        Arm64ShiftedAluPlan(folded_count: res.cnt, elidable_shifts: res.el, folded_ops: res.fo)
+    }
+}
+
+/// Verifies canonical encode/decode round-trip across all 15 `(ADD/SUB/AND/ORR/EOR) x (LSL/LSR/ASR)` forms.
+arm64_shifted_alu_roundtrip_check() -> int = loop ai {
+    initial .ok = 0;
+    while ai <= A64_SHIFTED_ALU_OP[#eor];
+    row = loop si {
+        initial .rok = 0;
+        while si <= A64_SHIFT_KIND[#asr];
+        sh = (ai * ENC_TAG[#rt_shift_step] + si * ENC_TAG[#rt_shift_step] + 1) mod A64_ENC[#bit_width];
+        w = arm64_encode_shifted_alu(ai, A64_REG[#x16], A64_REG[#x16], A64_REG[#x17], si, sh);
+        d = arm64_decode_shifted_alu(w);
+        if w >= 0
+            && d.alu_op == ai
+            && d.rd == A64_REG[#x16]
+            && d.rn == A64_REG[#x16]
+            && d.rm == A64_REG[#x17]
+            && d.shift_kind == si
+            && d.shift_amt == sh
+            && arm64_encode_shifted_alu(d.alu_op, d.rd, d.rn, d.rm, d.shift_kind, d.shift_amt) == w {
+            rok' = rok + 1;
+        };
+    }.rok;
+    ok' = ok + row;
+}.ok;

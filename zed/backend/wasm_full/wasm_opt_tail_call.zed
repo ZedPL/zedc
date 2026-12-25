@@ -1,0 +1,439 @@
+//! WebAssembly Tail-Call Optimizer (`zed/backend/wasm_full/wasm_opt_tail_call.zed`, `PortCaps = []`).
+//!
+//! 1. Self-Tail Recursion Lowering: rewrites direct self-tail calls (`call $self` in implicit or explicit
+//!    tail position) into a function-level `loop <result_type> ... end` latch with reverse-order `local.set`
+//!    parallel parameter updates and `br <depth>`, while incrementing any pre-existing function-frame branch
+//!    targets (`br`, `br_if`, `br_table`) to preserve exact Wasm branch-depth semantics.
+//! 2. Sibling Tail-Call Lowering: rewrites signature-compatible sibling tail calls (`call $callee` where
+//!    `callee != self` and `fn_result_types[callee] == result_type`) to Wasm `return_call` (`0x12`) when
+//!    `tail_call_ext_enabled` is true.
+//! 3. `@cryptosafe` Protection: skips `@cryptosafe` functions verbatim (byte-for-byte identical, zero
+//!    rewrites) and rejects direct emission helpers fail-closed with `#cryptosafeViolation`.
+
+import consts.{WASM_OP};
+import leb128.{decode_sleb32, decode_sleb64, decode_uleb32, get_byte, push_uleb_unchecked};
+import opcodes_ext.{wasm_is_block_valtype};
+
+/// Fail-closed error atoms returned by Wasm tail-call decoding, configuration, and rewriting.
+type WasmTcoErr = #wasmDecodeError | #invalidTcoConfig | #cryptosafeViolation;
+
+/// Configuration for WebAssembly tail-call optimization of a single function body.
+struct WasmTcoConfig {
+    self_fn_idx: int,
+    param_count: int,
+    result_type: int,
+    fn_result_types: [int],
+    tail_call_ext_enabled: bool,
+    cryptosafe: bool,
+}
+
+/// Result of WebAssembly tail-call optimization with audit counters and verification flags.
+struct WasmTcoResult {
+    code: [int],
+    self_tail_loops: int,
+    sibling_return_calls: int,
+    redundant_returns_elided: int,
+    branch_depths_adjusted: int,
+    loop_wrapped: bool,
+    verified: bool,
+    untouched_cryptosafe: bool,
+}
+
+local struct TcoInst { op: int, imm0: int, imm1: int, depth: int, s: int, e: int }
+
+local TCO_ACT = { #keep <-> 0, #selfTail <-> 1, #siblingTail <-> 2 };
+
+local TCO_CFG = { #f32B -> 4, #f64B -> 8 };
+
+local mk_inst(op: int, i0: int, i1: int, depth: int, s: int, e: int) -> TcoInst = TcoInst(
+    op:,
+    imm0: i0,
+    imm1: i1,
+    depth:,
+    s:,
+    e:,
+);
+
+/// Appends `return_call <fn_idx>` (`0x12 <uleb32>`) onto [buf], rejecting `@cryptosafe` fail-closed.
+emit_wasm_return_call(buf: [int], fn_idx: int[0..], cryptosafe: bool) -> [int]
+    | #cryptosafeViolation = if cryptosafe { #cryptosafeViolation } else {
+    push_uleb_unchecked(buf.push(WASM_OP[#returnCall]), fn_idx)
+};
+
+/// Appends reverse-order `local.set (param_count - 1) .. local.set 0` followed by `br <loop_depth>` onto
+/// [buf] for parallel self-tail parameter reassignment, rejecting `@cryptosafe` fail-closed.
+emit_wasm_self_tail_latch(buf: [int], param_count: int[0..], loop_depth: int[0..], cryptosafe: bool) -> [int]
+    | #cryptosafeViolation = if cryptosafe { #cryptosafeViolation } else {
+    with_sets = loop k {
+        initial .out = buf;
+        while k < param_count;
+        idx = param_count - 1 - k;
+        out' = push_uleb_unchecked(out.push(WASM_OP[#localSet]), idx);
+    }.out;
+    push_uleb_unchecked(with_sets.push(WASM_OP[#br]), loop_depth)
+};
+
+/// Decodes `br_table` targets at [pos], verifying every target `<= depth` and returning the end offset.
+local scan_br_table(code: [int], pos: int, depth: int) -> int | #wasmDecodeError = match decode_uleb32(
+    code,
+    pos + 1,
+) {
+    #lebDecodeError -> #wasmDecodeError,
+    cd -> {
+        st = loop k {
+            initial .cur = cd.next_pos;
+            initial .ok = true;
+            while k <= cd.value && ok;
+            match decode_uleb32(code, cur) {
+                #lebDecodeError -> {
+                    ok' = false;
+                },
+                td -> {
+                    ok' = td.value <= depth;
+                    cur' = td.next_pos;
+                },
+            };
+        };
+        if st.ok then st.cur else #wasmDecodeError
+    },
+};
+
+/// Re-emits a `br_table` at [pos], incrementing any target equal to [depth] (the function frame) by 1.
+local rewrite_br_table(code: [int], pos: int, depth: int, out: [int]) -> ([int], int) {
+    match decode_uleb32(code, pos + 1) {
+        #lebDecodeError -> (out, 0),
+        cd -> {
+            b0 = push_uleb_unchecked(out.push(WASM_OP[#brTable]), cd.value);
+            st = loop k {
+                initial .cur = cd.next_pos;
+                initial .buf = b0;
+                initial .adj = 0;
+                while k <= cd.value;
+                match decode_uleb32(code, cur) {
+                    #lebDecodeError -> {
+                        cur' = code.len;
+                    },
+                    td -> {
+                        bump = td.value == depth;
+                        nv = if bump then td.value + 1 else td.value;
+                        buf' = push_uleb_unchecked(buf, nv);
+                        adj' = if bump then adj + 1 else adj;
+                        cur' = td.next_pos;
+                    },
+                };
+            };
+            (st.buf, st.adj)
+        },
+    }
+}
+
+/// Decodes one non-`br_table` core WebAssembly instruction at [pos] and nesting [depth].
+local decode_one_inst(code: [int], pos: int, depth: int) -> TcoInst | #wasmDecodeError {
+    op = get_byte(code, pos, -1);
+    p = pos + 1;
+    if op is int[0x00..=0x01, 0x05, 0x0b, 0x0f, 0x1a..=0x1b, 0x45..=0xc4, 0xd1] {
+        mk_inst(op, 0, 0, depth, pos, p)
+    } else if op is int[0x02..=0x04] {
+        bt = get_byte(code, p, -1);
+        if p < code.len && wasm_is_block_valtype(bt) then mk_inst(
+            op,
+            bt,
+            0,
+            depth,
+            pos,
+            p + 1,
+        ) else #wasmDecodeError
+    } else if op is int[0x0c..=0x0d, 0x10, 0x12, 0x20..=0x24, 0xd0, 0xd2] {
+        match decode_uleb32(code, p) {
+            #lebDecodeError -> #wasmDecodeError,
+            d -> mk_inst(op, d.value, 0, depth, pos, d.next_pos),
+        }
+    } else if op is int[0x11, 0x13, 0x28..=0x3e] {
+        match decode_uleb32(code, p) {
+            #lebDecodeError -> #wasmDecodeError,
+            d1 -> match decode_uleb32(code, d1.next_pos) {
+                #lebDecodeError -> #wasmDecodeError,
+                d2 -> mk_inst(op, d1.value, d2.value, depth, pos, d2.next_pos),
+            },
+        }
+    } else if op is int[0x3f..=0x40] {
+        if p < code.len && get_byte(code, p, -1) == 0 then mk_inst(
+            op,
+            0,
+            0,
+            depth,
+            pos,
+            p + 1,
+        ) else #wasmDecodeError
+    } else if op == 0x41 || op == 0x42 {
+        match if op == 0x41 then decode_sleb32(code, p) else decode_sleb64(code, p) {
+            #lebDecodeError -> #wasmDecodeError,
+            d -> mk_inst(op, d.value, 0, depth, pos, d.next_pos),
+        }
+    } else if op == 0x43 || op == 0x44 {
+        w = if op == 0x43 then TCO_CFG[#f32B] else TCO_CFG[#f64B];
+        if p + w <= code.len then mk_inst(op, 0, 0, depth, pos, p + w) else #wasmDecodeError
+    } else { #wasmDecodeError }
+}
+
+/// Decodes and verifies a WebAssembly function body instruction stream ending in the closing `end` (`0x0b`).
+local decode_and_verify(code: [int]) -> [TcoInst] | #wasmDecodeError = if code.len == 0 {
+    #wasmDecodeError
+} else {
+    st = loop {
+        initial .pos = 0;
+        initial .depth = 0;
+        initial .closed = false;
+        initial .out: [TcoInst] = [];
+        initial .ok = true;
+        while pos < code.len && ok;
+        op = get_byte(code, pos, -1);
+        if op == WASM_OP[#brTable] {
+            match scan_br_table(code, pos, depth) {
+                #wasmDecodeError -> {
+                    ok' = false;
+                },
+                ep -> {
+                    out' = out.push(mk_inst(op, 0, 0, depth, pos, ep));
+                    pos' = ep;
+                },
+            };
+        } else {
+            match decode_one_inst(code, pos, depth) {
+                #wasmDecodeError -> {
+                    ok' = false;
+                },
+                ins -> {
+                    bad_d = ins.op == WASM_OP[#else] && depth < 1
+                        || ins.op == WASM_OP[#end] && depth == 0 && ins.e != code.len
+                        || (ins.op == WASM_OP[#br] || ins.op == WASM_OP[#brIf]) && ins.imm0 > depth;
+                    ok' = !bad_d;
+                    closed' = if !bad_d && ins.op == WASM_OP[#end] && depth == 0 then true else closed;
+                    depth' = if ins.op is int[0x02..=0x04] then depth + 1 else if ins.op == WASM_OP[#end]
+                        && depth > 0 then depth - 1 else depth;
+                    out' = out.push(ins);
+                    pos' = ins.e;
+                },
+            };
+        };
+    };
+    if st.ok && st.depth == 0 && st.closed then st.out else #wasmDecodeError
+};
+
+/// Advances past an `else` (`0x05`) branch at [else_idx] to the index immediately after its matching `end`.
+local skip_else_branch(insts: [TcoInst], else_idx: int) -> int {
+    st = loop {
+        initial .k = else_idx + 1;
+        initial .nest = 0;
+        initial .done = false;
+        while k < insts.len && !done;
+        op = insts[k].op;
+        if op is int[0x02..=0x04] {
+            nest' = nest + 1;
+            k' = k + 1;
+        } else if op == WASM_OP[#end] {
+            if nest == 0 {
+                done' = true;
+                k' = k + 1;
+            } else {
+                nest' = nest - 1;
+                k' = k + 1;
+            };
+        } else {
+            k' = k + 1;
+        };
+    };
+    if st.done then st.k else insts.len
+}
+
+/// Checks whether the `call` at [call_idx] is in tail position, returning `(is_tail, term_idx)`.
+/// `term_idx >= 0` when immediately followed (ignoring `nop`s) by an explicit `return` or function `br`.
+local classify_tail_pos(insts: [TcoInst], call_idx: int) -> (bool, int) {
+    n = insts.len;
+    // First check for immediate explicit `return` or function-frame `br` (skipping `nop`s).
+    first_non_nop = loop {
+        initial .k = call_idx + 1;
+        while k < n && insts[k].op == WASM_OP[#nop];
+        k' = k + 1;
+    }.k;
+    if first_non_nop < n
+        && (insts[first_non_nop].op == WASM_OP[#return]
+            || insts[first_non_nop].op == WASM_OP[#br]
+                && insts[first_non_nop].imm0 == insts[first_non_nop].depth) { (true, first_non_nop) } else {
+        // Otherwise walk control-flow exits (nop, end, else-skip) to see if we fall through to function end.
+        st = loop {
+            initial .k = first_non_nop;
+            initial .res = 0;
+            while k < n && res == 0;
+            op = insts[k].op;
+            if op == WASM_OP[#nop] {
+                k' = k + 1;
+            } else if op == WASM_OP[#end] {
+                if k == n - 1 {
+                    res' = 1;
+                } else {
+                    k' = k + 1;
+                };
+            } else if op == WASM_OP[#else] {
+                k' = skip_else_branch(insts, k);
+            } else if op == WASM_OP[#return] || op == WASM_OP[#br] && insts[k].imm0 == insts[k].depth {
+                res' = 1;
+            } else {
+                res' = -1;
+            };
+        };
+        (st.res == 1, -1)
+    }
+}
+
+/// Plans per-instruction TCO actions and explicit terminator indices across [insts].
+local plan_tco_actions(insts: [TcoInst], cfg: WasmTcoConfig) -> ([int], [int], int, int) {
+    st = loop i {
+        initial .acts: [int] = [];
+        initial .terms: [int] = [];
+        initial .self_n = 0;
+        initial .sib_n = 0;
+        while i < insts.len;
+        ins = insts[i];
+        if ins.op == WASM_OP[#call] {
+            (is_tail, tidx) = classify_tail_pos(insts, i);
+            target = ins.imm0;
+            sib_ok = cfg.tail_call_ext_enabled
+                && target >= 0
+                && target < cfg.fn_result_types.len
+                && get_byte(cfg.fn_result_types, target, -1) == cfg.result_type;
+            if is_tail && target == cfg.self_fn_idx {
+                acts' = acts.push(TCO_ACT[#selfTail]);
+                terms' = terms.push(tidx);
+                self_n' = self_n + 1;
+            } else if is_tail && sib_ok {
+                acts' = acts.push(TCO_ACT[#siblingTail]);
+                terms' = terms.push(tidx);
+                sib_n' = sib_n + 1;
+            } else {
+                acts' = acts.push(TCO_ACT[#keep]);
+                terms' = terms.push(-1);
+            };
+        } else {
+            acts' = acts.push(TCO_ACT[#keep]);
+            terms' = terms.push(-1);
+        };
+    };
+    (st.acts, st.terms, st.self_n, st.sib_n)
+}
+
+local copy_slice(dst: [int], src: [int], s: int, e: int) -> [int] = loop {
+    initial .p = s;
+    initial .out = dst;
+    while p < e;
+    out' = out.push(get_byte(src, p, 0));
+    p' = p + 1;
+}.out;
+
+local emit_self_latch_raw(buf: [int], param_count: int, loop_depth: int) -> [int] {
+    with_sets = loop k {
+        initial .out = buf;
+        while k < param_count;
+        idx = param_count - 1 - k;
+        out' = push_uleb_unchecked(out.push(WASM_OP[#localSet]), idx);
+    }.out;
+    push_uleb_unchecked(with_sets.push(WASM_OP[#br]), loop_depth)
+}
+
+/// Emits the rewritten instruction stream given planned [acts], [terms], and whether to wrap in a `loop`.
+local emit_tco_body(
+    src: [int],
+    insts: [TcoInst],
+    acts: [int],
+    terms: [int],
+    cfg: WasmTcoConfig,
+    wrap_loop: bool,
+) -> ([int], int, int) {
+    init_buf = if wrap_loop then [WASM_OP[#loop], cfg.result_type] else [];
+    limit = insts.len - 1;
+    st = loop {
+        initial .i = 0;
+        initial .out = init_buf;
+        initial .elided = 0;
+        initial .adj = 0;
+        while i < limit;
+        ins = insts[i];
+        act = get_byte(acts, i, 0);
+        tidx = get_byte(terms, i, -1);
+        if act == TCO_ACT[#selfTail] {
+            out' = emit_self_latch_raw(out, cfg.param_count, ins.depth);
+            elided' = if tidx >= 0 then elided + 1 else elided;
+            i' = if tidx >= 0 then tidx + 1 else i + 1;
+        } else if act == TCO_ACT[#siblingTail] {
+            out' = push_uleb_unchecked(out.push(WASM_OP[#returnCall]), ins.imm0);
+            elided' = if tidx >= 0 then elided + 1 else elided;
+            i' = if tidx >= 0 then tidx + 1 else i + 1;
+        } else if wrap_loop && (ins.op == WASM_OP[#br] || ins.op == WASM_OP[#brIf]) && ins.imm0 == ins.depth {
+            out' = push_uleb_unchecked(out.push(ins.op), ins.imm0 + 1);
+            adj' = adj + 1;
+            i' = i + 1;
+        } else if wrap_loop && ins.op == WASM_OP[#brTable] {
+            (nb, da) = rewrite_br_table(src, ins.s, ins.depth, out);
+            out' = nb;
+            adj' = adj + da;
+            i' = i + 1;
+        } else {
+            out' = copy_slice(out, src, ins.s, ins.e);
+            i' = i + 1;
+        };
+    };
+    final_buf = if wrap_loop then st.out.push(WASM_OP[#end]).push(WASM_OP[#end]) else st.out.push(
+        WASM_OP[#end],
+    );
+    (final_buf, st.elided, st.adj)
+}
+
+local mk_untouched(code: [int], cs: bool) -> WasmTcoResult = WasmTcoResult(
+    code:,
+    self_tail_loops: 0,
+    sibling_return_calls: 0,
+    redundant_returns_elided: 0,
+    branch_depths_adjusted: 0,
+    loop_wrapped: false,
+    verified: true,
+    untouched_cryptosafe: cs,
+);
+
+/// Lowers self-tail recursion to Wasm `loop`/`br` latches and signature-compatible sibling tail calls to
+/// `return_call` (`0x12`), skipping `@cryptosafe` functions verbatim and re-verifying structured depth.
+optimize_wasm_tail_calls(code: [int], cfg: WasmTcoConfig) -> WasmTcoResult | WasmTcoErr = if cfg.cryptosafe {
+    mk_untouched(code, true)
+} else if cfg.self_fn_idx < 0 || cfg.param_count < 0 || !wasm_is_block_valtype(cfg.result_type) {
+    #invalidTcoConfig
+} else {
+    match decode_and_verify(code) {
+        #wasmDecodeError -> #wasmDecodeError,
+        insts -> {
+            (acts, terms, self_n, sib_n) = plan_tco_actions(insts, cfg);
+            if self_n == 0 && sib_n == 0 { mk_untouched(code, false) } else {
+                wrap_loop = self_n > 0;
+                (nc, elided, adj) = emit_tco_body(code, insts, acts, terms, cfg, wrap_loop);
+                match decode_and_verify(nc) {
+                    #wasmDecodeError -> #wasmDecodeError,
+                    _ -> WasmTcoResult(
+                        code: nc,
+                        self_tail_loops: self_n,
+                        sibling_return_calls: sib_n,
+                        redundant_returns_elided: elided,
+                        branch_depths_adjusted: adj,
+                        loop_wrapped: wrap_loop,
+                        verified: true,
+                        untouched_cryptosafe: false,
+                    ),
+                }
+            }
+        },
+    }
+};
+
+/// Validates a raw WebAssembly function-body instruction stream, returning the decoded instruction count or
+/// `#wasmDecodeError`.
+validate_wasm_tco_stream(code: [int]) -> int | #wasmDecodeError = match decode_and_verify(code) {
+    #wasmDecodeError -> #wasmDecodeError,
+    insts -> insts.len,
+};

@@ -1,0 +1,499 @@
+//! Q4_0 GEMV + GQA KV-Cache Speculative Decode Verification Benchmark (Pure Zed, `PortCaps = []`).
+//!
+//! 2-layer Q4_0 Target Transformer + 1-layer Q4_0 distilled Draft Transformer with Grouped-Query Attention
+//! (`8` Q heads, `2` KV heads, `head_dim = 16`), RoPE, RMSNorm, SwiGLU FFN, and Leviathan et al. speculative
+//! decoding (`K = 4` draft lookahead, target verification, residual resampling, bonus tokens, KV rollback).
+
+/// Quantized Target + Draft weights (FP64 embeddings/RMS/interleaved RoPE + Q4_0 scales and packed words).
+struct Model { emb: [f64] = [], rms: [f64] = [], rope: [f64] = [], qs: [f64] = [], qw: [int] = [] }
+
+/// Linearly threaded scratch buffers, combined GQA KV-cache (`K` then `V`), and speculative tables.
+struct InferState {
+    x: [f64] = [],
+    xb: [f64] = [],
+    t: [f64] = [],
+    t2: [f64] = [],
+    kv: [f64] = [],
+    pr: [f64] = [],
+    dt: [int] = [],
+}
+
+local f64_to_int(x: f64) -> int = int(x) else #notFinite -> @sentinel 0;
+
+local round_i64(x: f64) -> int = f64_to_int(if x >= 0.0 { x + 0.5 } else { x - 0.5 });
+
+local lcg_next(s: int) -> int = bitAnd(bitAnd(s, 2147483647) * 1103515245 + 12345, 2147483647);
+
+local gf(a: [f64], i: int) -> f64 = if i >= 0 && i < a.len { a[i] } else { 0.0 };
+
+local gi(a: [int], i: int) -> int = if i >= 0 && i < a.len { a[i] } else { 0 };
+
+local sf(a: [f64], i: int, v: f64) -> [f64] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local si(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local fast_exp(x: f64) -> f64 = if x < -300.0 { 0.0 } else if x > 300.0 { 1.0e130 } else {
+    k = round_i64(x * 1.4426950408889634);
+    r = x - f64(k) * (2977044471.0 / 4294967296.0) - f64(k) * 1.9082149292705877e-10;
+    p1 = 1.0 / 362880.0 + r * (1.0 / 3628800.0 + r * (1.0 / 39916800.0 + r * (1.0 / 479001600.0)));
+    p2 = 1.0 / 120.0 + r * (1.0 / 720.0 + r * (1.0 / 5040.0 + r * (1.0 / 40320.0 + r * p1)));
+    p = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * p2))));
+    sc = loop {
+        initial .e = if k >= 0 { k } else { 0 - k };
+        initial .base = if k >= 0 { 2.0 } else { 0.5 };
+        initial .acc = 1.0;
+        while e > 0;
+        acc' = if bitAnd(e, 1) != 0 { acc * base } else { acc };
+        ne = shr(e, 1);
+        (e', base') = (ne, if ne > 0 { base * base } else { base });
+    }.acc;
+    p * sc
+};
+
+local fast_sincos(x: f64) -> (f64, f64) {
+    q = round_i64(x * 0.6366197723675814);
+    r = x - f64(q) * (3373259426.0 / 2147483648.0) - f64(q) * 6.07710050650619225e-11;
+    m = 0.0 - r * r;
+    s1 = 1.0 / 362880.0 + m * (1.0 / 39916800.0 + m * (1.0 / 6227020800.0 + m * (1.0 / 1307674368000.0)));
+    sr = r * (1.0 + m * (1.0 / 6.0 + m * (1.0 / 120.0 + m * (1.0 / 5040.0 + m * s1))));
+    c1 = 1.0 / 3628800.0 + m * (1.0 / 479001600.0 + m * (1.0 / 87178291200.0 + m * (1.0 / 20922789888000.0)));
+    cr = 1.0 + m * (0.5 + m * (1.0 / 24.0 + m * (1.0 / 720.0 + m * (1.0 / 40320.0 + m * c1))));
+    quad = bitAnd(q, 3);
+    if quad == 0 { (sr, cr) } else if quad == 1 { (cr, 0.0 - sr) } else if quad == 2 {
+        (0.0 - sr, 0.0 - cr)
+    } else { (0.0 - cr, sr) }
+}
+
+local fnv64_f64_range(hh: int, hl: int, a: [f64], off: int, len: int) -> (int, int) {
+    r = loop i {
+        initial .hi = hh;
+        initial .lo = hl;
+        while i < len && off >= 0 && off + i < a.len;
+        x = a[off + i];
+        (whi, wlo) = if x == 0.0 { (0, 0) } else {
+            rg = loop {
+                initial .m = if x < 0.0 { 0.0 - x } else { x };
+                initial .e = 1023;
+                while m >= 2.0 && e < 2046 || m > 0.0 && m < 1.0 && e > 0;
+                up = m >= 2.0;
+                (m', e') = (if up { m * 0.5 } else { m * 2.0 }, if up { e + 1 } else { e - 1 });
+            };
+            t = if rg.e > 0 { rg.m - 1.0 } else { rg.m * 0.5 } * 1048576.0;
+            mhi = bitAnd(f64_to_int(t), 1048575);
+            sb = if x < 0.0 { 2147483648 } else { 0 };
+            (sb + rg.e * 1048576 + mhi, bitAnd(f64_to_int((t - f64(mhi)) * 4294967296.0), 4294967295))
+        };
+        xlo = bitXor(lo, wlo);
+        plo = xlo * 435;
+        hi' = bitAnd(bitXor(hi, whi) * 435 + bitAnd(xlo, 16777215) * 256 + shr(plo, 32), 4294967295);
+        lo' = bitAnd(plo, 4294967295);
+    };
+    (r.hi, r.lo)
+}
+
+local u32_hex(v: int) -> Utf8String = for k in 0..<8 {
+    d = bitAnd(shr(v, (7 - k) * 4), 15);
+    "0123456789abcdef".slice(d, d + 1)
+}.concat("");
+
+local parse_pos_int(s: Utf8String, def_val: int) -> int {
+    bs = s.bytes();
+    r = loop i {
+        initial .acc = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bs[i];
+        valid = b >= 48 && b <= 57 && acc <= 100000;
+        (acc', ok') = (if valid { acc * 10 + (b - 48) } else { acc }, valid);
+    };
+    if r.ok && r.acc > 0 && r.acc <= 1000000 { r.acc } else { def_val }
+}
+
+local quantize_blocks(s0: int) -> ([f64], [int]) {
+    qr = loop b {
+        initial .s = s0;
+        initial .buf = for _j in 0..<32 { 0.0 };
+        initial .scales = for _i in 0..<14080 { 0.0 };
+        initial .words = for _i in 0..<14080 * 4 { 0 };
+        while b < 14080;
+        src_b = if b >= 8704 && b < 13056 { b - 8704 } else if b >= 13568 { b - 512 } else { -1 };
+        g = loop j {
+            initial .st = s;
+            initial .bf = buf;
+            initial .am = 0.0;
+            while j < 32;
+            ns = lcg_next(st);
+            w = if src_b >= 0 {
+                sw = gi(words, src_b * 4 + shr(j, 3));
+                qv = bitAnd(shr(sw, bitAnd(j, 7) * 4), 15) - 8;
+                gf(scales, src_b) * f64(qv) + f64(ns mod 201 - 100) * 0.00025
+            } else { f64(ns mod 2001 - 1000) * 0.00025 };
+            aw = if w < 0.0 { 0.0 - w } else { w };
+            (st', bf', am') = (ns, sf(bf, j, w), if aw > am { aw } else { am });
+        };
+        sc = g.am / 7.0;
+        inv = if sc > 0.0 { 1.0 / sc } else { 0.0 };
+        ws = loop k {
+            initial .wa = words;
+            while k < 4;
+            word = loop lane {
+                initial .w = 0;
+                while lane < 8;
+                rq = round_i64(gf(g.bf, k * 8 + lane) * inv) + 8;
+                w' = bitOr(w, shl(if rq < 0 { 0 } else if rq > 15 { 15 } else { rq }, lane * 4));
+            }.w;
+            wa' = si(wa, b * 4 + k, word);
+        }.wa;
+        (s', buf', scales', words') = (g.st, g.bf, sf(scales, b, sc), ws);
+    };
+    (qr.scales, qr.words)
+}
+
+local init_model() -> Model {
+    er = loop i {
+        initial .s = 104729;
+        initial .emb = for _k in 0..<16384 { 0.0 };
+        while i < 16384;
+        ns = lcg_next(s);
+        (s', emb') = (ns, sf(emb, i, f64(ns mod 2001 - 1000) * 0.0005));
+    };
+    rr = loop i {
+        initial .s = er.s;
+        initial .rms = for _k in 0..<1024 { 0.0 };
+        while i < 1024;
+        ns = lcg_next(s);
+        (s', rms') = (ns, sf(rms, i, 0.9 + f64(ns mod 201) * 0.001));
+    };
+    rope = loop idx {
+        initial .rp = for _k in 0..<48 * 16 { 0.0 };
+        while idx < 48 * 8;
+        ang = f64(idx div 8) * fast_exp((0.0 - 9.210340371976184) * f64(2 * (idx mod 8)) / 16.0);
+        (sv, cv) = fast_sincos(ang);
+        rp' = sf(sf(rp, idx * 2, cv), idx * 2 + 1, sv);
+    }.rp;
+    (qs, qw) = quantize_blocks(rr.s);
+    Model(emb: er.emb, rms: rr.rms, rope:, qs:, qw:)
+}
+
+local rmsnorm(out0: [f64], x: [f64], w: [f64], w_off: int, n: int) -> [f64] {
+    ss = loop i {
+        initial .acc = 0.0;
+        while i < n && i < x.len;
+        acc' = acc + x[i] * x[i];
+    }.acc;
+    inv = 1.0 / sqrt(ss / f64(n) + 1.0e-5);
+    loop i {
+        initial .out = out0;
+        while i < n && i < out.len && i < x.len && w_off + i < w.len;
+        out' = out.set(i, x[i] * inv * w[w_off + i]);
+    }.out
+}
+
+local q4_gemv(out0: [f64], out_off: int, x: [f64], m: Model, blk_base: int, rows: int, cols: int) -> [f64] {
+    n_blks = cols div 32;
+    loop r {
+        initial .out = out0;
+        while r < rows;
+        row_blk = blk_base + r * n_blks;
+        acc = loop b {
+            initial .sum = 0.0;
+            while b < n_blks;
+            blk = row_blk + b;
+            bdot = loop k {
+                initial .bs = 0.0;
+                while k < 4;
+                w = gi(m.qw, blk * 4 + k);
+                xb = b * 32 + k * 8;
+                d8 = if xb >= 0 && xb + 7 < x.len {
+                    f64(bitAnd(w, 15) - 8) * x[xb]
+                        + f64(bitAnd(shr(w, 4), 15) - 8) * x[xb + 1]
+                        + f64(bitAnd(shr(w, 8), 15) - 8) * x[xb + 2]
+                        + f64(bitAnd(shr(w, 12), 15) - 8) * x[xb + 3]
+                        + f64(bitAnd(shr(w, 16), 15) - 8) * x[xb + 4]
+                        + f64(bitAnd(shr(w, 20), 15) - 8) * x[xb + 5]
+                        + f64(bitAnd(shr(w, 24), 15) - 8) * x[xb + 6]
+                        + f64(bitAnd(shr(w, 28), 15) - 8) * x[xb + 7]
+                } else { 0.0 };
+                bs' = bs + d8;
+            }.bs;
+            sum' = sum + gf(m.qs, blk) * bdot;
+        }.sum;
+        out' = sf(out, out_off + r, acc);
+    }.out
+}
+
+local apply_rope(vec0: [f64], off: int, rope: [f64], pos: int, n_heads: int) -> [f64] {
+    rbase = pos * 16;
+    loop h {
+        initial .vec = vec0;
+        while h < n_heads;
+        hbase = off + h * 16;
+        vec' = loop k {
+            initial .v = vec;
+            while k < 8;
+            c = gf(rope, rbase + k * 2);
+            s = gf(rope, rbase + k * 2 + 1);
+            i0 = hbase + k * 2;
+            (v0, v1) = (gf(v, i0), gf(v, i0 + 1));
+            v' = sf(sf(v, i0, v0 * c - v1 * s), i0 + 1, v0 * s + v1 * c);
+        }.v;
+    }.vec
+}
+
+local softmax_to(dst0: [f64], dst_off: int, logits: [f64], n: int, inv_temp: f64) -> [f64] {
+    mx = loop i {
+        initial .m = gf(logits, 0);
+        while i < n && i < logits.len;
+        m' = if i > 0 && logits[i] > m { logits[i] } else { m };
+    }.m;
+    ex = loop i {
+        initial .dst = dst0;
+        initial .se = 0.0;
+        while i < n && i < logits.len;
+        e = fast_exp((logits[i] - mx) * inv_temp);
+        (dst', se') = (sf(dst, dst_off + i, e), se + e);
+    };
+    inv_sum = 1.0 / ex.se;
+    loop i {
+        initial .dst = ex.dst;
+        while i < n;
+        dst' = sf(dst, dst_off + i, gf(dst, dst_off + i) * inv_sum);
+    }.dst
+}
+
+local gqa_attn(xb0: [f64], att0: [f64], q: [f64], kv: [f64], layer: int, pos: int) -> ([f64], [f64]) {
+    inv_sqrt_dh = 1.0 / sqrt(16.0);
+    lbase = layer * 48 * 32;
+    res = loop h {
+        initial .xb = xb0;
+        initial .att = att0;
+        while h < 8;
+        (qoff, kv_hoff) = (h * 16, h div 4 * 16);
+        sc = loop t {
+            initial .a = att;
+            while t <= pos;
+            dot = loop d {
+                initial .s = 0.0;
+                while d < 16;
+                s' = s + gf(q, qoff + d) * gf(kv, lbase + t * 32 + kv_hoff + d);
+            }.s;
+            a' = sf(a, t, dot * inv_sqrt_dh);
+        }.a;
+        probs = softmax_to(sc, 0, sc, pos + 1, 1.0);
+        xb1 = loop d {
+            initial .out = xb;
+            while d < 16;
+            acc = loop t {
+                initial .s = 0.0;
+                while t <= pos;
+                s' = s + gf(probs, t) * gf(kv, 4608 + lbase + t * 32 + kv_hoff + d);
+            }.s;
+            out' = sf(out, qoff + d, acc);
+        }.out;
+        (xb', att') = (xb1, probs);
+    };
+    (res.xb, res.att)
+}
+
+local vadd(a0: [f64], b: [f64], n: int) -> [f64] = loop i {
+    initial .a = a0;
+    while i < n && i < a.len && i < b.len;
+    a' = a.set(i, a[i] + b[i]);
+}.a;
+
+local forward_layer(st: InferState, m: Model, l: int, pos: int) -> InferState {
+    (lb, kv_off) = (l * 4352, (l * 48 + pos) * 32);
+    xb1 = rmsnorm(st.xb, st.x, m.rms, l * 256, 128);
+    q = apply_rope(q4_gemv(st.t, 0, xb1, m, lb, 128, 128), 0, m.rope, pos, 8);
+    kv1 = apply_rope(q4_gemv(st.kv, kv_off, xb1, m, lb + 512, 32, 128), kv_off, m.rope, pos, 2);
+    kv2 = q4_gemv(kv1, 4608 + kv_off, xb1, m, lb + 640, 32, 128);
+    (xb2, att) = gqa_attn(xb1, st.t2, q, kv2, l, pos);
+    wo = q4_gemv(q, 0, xb2, m, lb + 768, 128, 128);
+    x1 = vadd(st.x, wo, 128);
+    xb3 = rmsnorm(xb2, x1, m.rms, (l * 2 + 1) * 128, 128);
+    hb1 = q4_gemv(wo, 0, xb3, m, lb + 1280, 256, 128);
+    t2 = q4_gemv(att, 0, xb3, m, lb + 2304, 256, 128);
+    t = loop i {
+        initial .hb = hb1;
+        while i < 256 && i < hb.len && i < t2.len;
+        g = hb[i];
+        hb' = hb.set(i, g / (1.0 + fast_exp(0.0 - g)) * t2[i]);
+    }.hb;
+    xb = q4_gemv(xb3, 0, t, m, lb + 3328, 128, 256);
+    InferState(x: vadd(x1, xb, 128), xb:, t:, t2:, kv: kv2, pr: st.pr, dt: st.dt)
+}
+
+local forward_model(st0: InferState, m: Model, tok: int, pos: int, is_draft: bool) -> InferState {
+    eoff = tok * 128;
+    x0 = loop i {
+        initial .a = st0.x;
+        while i < 128 && i < a.len && eoff + i < m.emb.len;
+        a' = a.set(i, m.emb[eoff + i]);
+    }.a;
+    st1 = InferState(x: x0, xb: st0.xb, t: st0.t, t2: st0.t2, kv: st0.kv, pr: st0.pr, dt: st0.dt);
+    st = if is_draft { forward_layer(st1, m, 2, pos) } else {
+        forward_layer(forward_layer(st1, m, 0, pos), m, 1, pos)
+    };
+    xb = rmsnorm(st.xb, st.x, m.rms, if is_draft { 896 } else { 768 }, 128);
+    t = q4_gemv(st.t, 0, xb, m, if is_draft { 13568 } else { 13056 }, 128, 128);
+    InferState(x: st.x, xb:, t:, t2: st.t2, kv: st.kv, pr: st.pr, dt: st.dt)
+}
+
+local sample_dist(pr: [f64], off: int, n: int, u: f64) -> int = loop v {
+    initial .cdf = 0.0;
+    initial .picked = n - 1;
+    initial .done = false;
+    while v < n && !done;
+    nc = cdf + gf(pr, off + v);
+    hit = nc >= u;
+    (cdf', picked', done') = (nc, if hit { v } else { picked }, hit);
+}.picked;
+
+local sample_residual(pr: [f64], p_off: int, q_off: int, n: int, u: f64) -> int {
+    st = loop v {
+        initial .rsum = 0.0;
+        initial .best = 0;
+        initial .best_p = gf(pr, p_off);
+        while v < n;
+        pv = gf(pr, p_off + v);
+        diff = pv - gf(pr, q_off + v);
+        rsum' = if diff > 0.0 { rsum + diff } else { rsum };
+        better = v > 0 && pv > best_p;
+        (best', best_p') = (if better { v } else { best }, if better { pv } else { best_p });
+    };
+    if st.rsum <= 0.0 { st.best } else {
+        loop v {
+            initial .cdf = 0.0;
+            initial .picked = st.best;
+            initial .done = false;
+            while v < n && !done;
+            diff = gf(pr, p_off + v) - gf(pr, q_off + v);
+            nc = if diff > 0.0 { cdf + diff } else { cdf };
+            hit = diff > 0.0 && nc >= u * st.rsum;
+            (cdf', picked', done') = (nc, if hit { v } else { picked }, hit);
+        }.picked
+    }
+}
+
+local spec_step(st0: InferState, m: Model, sp: [int]) -> (InferState, [int]) {
+    (cur_pos, cur_tok) = (gi(sp, 9), gi(sp, 10));
+    dr = loop k {
+        initial .st = st0;
+        initial .d_in = cur_tok;
+        initial .rng = gi(sp, 11);
+        while k < 4;
+        s1 = forward_model(st, m, d_in, cur_pos + k, true);
+        pr = softmax_to(s1.pr, k * 128, s1.t, 128, 0.2);
+        nr = lcg_next(rng);
+        tok = sample_dist(pr, k * 128, 128, f64(nr) / 2147483648.0);
+        s2 = InferState(x: s1.x, xb: s1.xb, t: s1.t, t2: s1.t2, kv: s1.kv, pr:, dt: si(s1.dt, k, tok));
+        (st', d_in', rng') = (s2, tok, nr);
+    };
+    vr = loop k {
+        initial .st = dr.st;
+        initial .lh = gi(sp, 7);
+        initial .ll = gi(sp, 8);
+        while k <= 4;
+        t_in = if k == 0 { cur_tok } else { gi(st.dt, k - 1) };
+        s1 = forward_model(st, m, t_in, cur_pos + k, false);
+        (nh, nl) = fnv64_f64_range(lh, ll, s1.t, 0, 128);
+        pr = softmax_to(s1.pr, 512 + k * 128, s1.t, 128, 0.2);
+        s2 = InferState(x: s1.x, xb: s1.xb, t: s1.t, t2: s1.t2, kv: s1.kv, pr:, dt: s1.dt);
+        (st', lh', ll') = (s2, nh, nl);
+    };
+    ar = loop k {
+        initial .rng = dr.rng;
+        initial .acc = 0;
+        initial .ts = 0;
+        initial .rej = -1;
+        while k < 4 && rej < 0;
+        tok = gi(vr.st.dt, k);
+        pv = gf(vr.st.pr, 512 + k * 128 + tok);
+        qv = gf(vr.st.pr, k * 128 + tok);
+        nr = lcg_next(rng);
+        ok = qv <= 0.0 || f64(nr) / 2147483648.0 * qv <= pv;
+        (rng', rej') = (nr, if ok { -1 } else { k });
+        (acc', ts') = (if ok { acc + 1 } else { acc }, if ok { ts + tok } else { ts });
+    };
+    nr2 = lcg_next(ar.rng);
+    u2 = f64(nr2) / 2147483648.0;
+    (p0, a0, e0, s0) = (gi(sp, 0) + 4, gi(sp, 1) + ar.acc, gi(sp, 4) + ar.acc + 1, gi(sp, 5) + ar.ts);
+    if ar.rej >= 0 {
+        nt = sample_residual(vr.st.pr, 512 + ar.rej * 128, ar.rej * 128, 128, u2);
+        np = cur_pos + ar.rej + 1;
+        span = cur_pos + 4 - np + 1;
+        kv = loop idx {
+            initial .kv = vr.st.kv;
+            while idx < 3 * span * 32;
+            (l, rem) = (idx div (span * 32), idx mod (span * 32));
+            off = (l * 48 + np + rem div 32) * 32 + rem mod 32;
+            kv' = sf(sf(kv, off, 0.0), 4608 + off, 0.0);
+        }.kv;
+        s2 = InferState(x: vr.st.x, xb: vr.st.xb, t: vr.st.t, t2: vr.st.t2, kv:, pr: vr.st.pr, dt: vr.st.dt);
+        (s2, [p0, a0, gi(sp, 2), gi(sp, 3) + 1, e0, s0 + nt, nt, vr.lh, vr.ll, np, nt, nr2])
+    } else {
+        bt = sample_dist(vr.st.pr, 1024, 128, u2);
+        st_s = forward_model(vr.st, m, gi(vr.st.dt, 3), cur_pos + 4, true);
+        (st_s, [p0, a0, gi(sp, 2) + 1, gi(sp, 3), e0, s0 + bt, bt, vr.lh, vr.ll, cur_pos + 5, bt, nr2])
+    }
+}
+
+local run_rounds(m: Model, scale: int) -> ([int], f64) {
+    st_init = InferState(
+        x: for _i in 0..<128 { 0.0 },
+        xb: for _i in 0..<128 { 0.0 },
+        t: for _i in 0..<256 { 0.0 },
+        t2: for _i in 0..<256 { 0.0 },
+        kv: for _i in 0..<9216 { 0.0 },
+        pr: for _i in 0..<1152 { 0.0 },
+        dt: for _i in 0..<4 { 0 },
+    );
+    res = loop r {
+        initial .st = st_init;
+        initial .sp = [0, 0, 0, 0, 0, 0, 0, 3421674724, 2216829733, 0, 0, 0];
+        while r < scale;
+        kvz = for _i in 0..<9216 { 0.0 };
+        st_z = InferState(x: st.x, xb: st.xb, t: st.t, t2: st.t2, kv: kvz, pr: st.pr, dt: st.dt);
+        sp0 = si(si(si(sp, 9, 0), 10, (r * 17 + 3) mod 128), 11, 987654321 + r * 7919);
+        rr = loop step {
+            initial .s = st_z;
+            initial .sc = sp0;
+            while step < 8;
+            (s', sc') = spec_step(s, m, sc);
+        };
+        (st', sp') = (rr.s, rr.sc);
+    };
+    ss = loop v {
+        initial .acc = 0.0;
+        while v < 128 && v < res.st.t.len;
+        acc' = acc + res.st.t[v] * res.st.t[v];
+    }.acc;
+    (res.sp, sqrt(ss))
+}
+
+/// Entry point for `neural_q4_kv_speculative` (`argv[1]` = scale, default 1).
+main(m: MainArgs) -> int {
+    scale = if m.args.len > 1 { parse_pos_int(m.args[1], 1) } else { 1 };
+    model = init_model();
+    (qh0, ql0) = fnv64_f64_range(3421674724, 2216829733, model.qs, 0, 14080);
+    qw_h = loop i {
+        initial .hi = qh0;
+        initial .lo = ql0;
+        while i < 56320 && i < model.qw.len;
+        xlo = bitXor(lo, model.qw[i]);
+        plo = xlo * 435;
+        (hi', lo') = (
+            bitAnd(hi * 435 + bitAnd(xlo, 16777215) * 256 + shr(plo, 32), 4294967295),
+            bitAnd(plo, 4294967295),
+        );
+    };
+    (sp, last_norm) = run_rounds(model, scale);
+    m.stdout <- "neural_q4_kv_speculative scale=${scale} rounds=${scale} steps=${scale * 8}"
+        ++ " layers=2 D=128 Hq=8 Hkv=2 D_ff=256 vocab=128 k_draft=4 q4_blocks=14080\n"
+        ++ "spec proposed=${gi(sp, 0)} accepted=${gi(sp, 1)} bonus=${gi(sp, 2)}"
+        ++ " rollbacks=${gi(sp, 3)} emitted=${gi(sp, 4)} tok_sum=${gi(sp, 5)}"
+        ++ " last_tok=${gi(sp, 6)} last_norm_e6=${round_i64(last_norm * 1.0e6)}\n"
+        ++ "checksums q4_fnv64=${u32_hex(qw_h.hi) ++ u32_hex(qw_h.lo)}"
+        ++ " logits_fnv64=${u32_hex(gi(sp, 7)) ++ u32_hex(gi(sp, 8))}\n";
+    0
+}

@@ -1,0 +1,375 @@
+//! Pure-Zed helper analysis, `UBFIZ` codec, and byte-swap pattern matchers for Wave O29 ARM64 bitfield
+//! lowering (`zed/backend/arm64_full/arm64_opt_bitfield.zed`, `PortCaps = []`).
+
+import consts.{A64_ENC, A64_REG, DEC_IMM};
+import decode_mem_ctrl.{POS, W, b1, b2, r5, ub};
+import encode_ext.{bf, ok_r30};
+import ir.{IrFunc};
+import ir_consts.{IR_OP, ir_op_is_checked_int};
+import isa_tiers.{fill_i, gi, set_i};
+import phi_moves.{ir_op_uses_mask};
+import regalloc.{RegAllocResult};
+
+/// Bijective bitfield/rotate/byteswap idiom tags (`#none..=#rev`).
+BF_KIND = { #none <-> 0, #ubfx <-> 1, #sbfx <-> 2, #ubfiz <-> 3, #ror <-> 4, #extr <-> 5, #rev <-> 6 };
+
+/// Canonical 64-bit mask, shift, and byte-swap geometry constants.
+BF_CONST = {
+    #none -> -1,
+    #flag_no -> 0,
+    #flag_yes -> 1,
+    #byte_bits -> 8,
+    #byte_lanes -> 8,
+    #byte_mask -> 255,
+    #all_bytes_mask -> 255,
+    #max_tree_nodes -> 15,
+    #swar_sh8 -> 8,
+    #swar_sh16 -> 16,
+    #swar_sh32 -> 32,
+    #swar_done -> 7,
+    #swar_b8 -> 1,
+    #swar_b16 -> 2,
+    #swar_b32 -> 4,
+};
+
+/// Exact 64-bit unsigned mask (`2^64 - 1`) and SWAR byte/halfword lane masks.
+BF_U64_MASK = shl(1, A64_ENC[#bit_width]) - 1;
+
+local SWAR_M8_LO = bitOr(bitOr(0x00FF, shl(0x00FF, 16)), bitOr(shl(0x00FF, 32), shl(0x00FF, 48)));
+
+local SWAR_M8_HI = bitAnd(shl(SWAR_M8_LO, 8), BF_U64_MASK);
+
+local SWAR_M16_LO = bitOr(0x0000FFFF, shl(0x0000FFFF, 32));
+
+local SWAR_M16_HI = bitAnd(shl(SWAR_M16_LO, 16), BF_U64_MASK);
+
+/// Recognized single-instruction ARM64 bitfield, rotate, extract, or byte-swap idiom.
+struct BitfieldMatch { kind: int, src: int, src2: int, lsb: int, width: int, imm: int }
+
+/// Single-pass `$O(V)` constant and last-use analysis summary for bitfield lowering.
+struct BitfieldAnalysis { is_const: [int], cval: [int], last_use: [int], skipped_cs: bool }
+
+/// Constructs the canonical non-match sentinel (`kind == BF_KIND[#none]`).
+bf_no_match() -> BitfieldMatch = BitfieldMatch(
+    kind: BF_KIND[#none],
+    src: BF_CONST[#none],
+    src2: BF_CONST[#none],
+    lsb: 0,
+    width: 0,
+    imm: 0,
+);
+
+/// Normalizes any signed or unsigned 64-bit integer [v] to its exact unsigned 64-bit bit pattern.
+bf_to_u64(v: int) -> int = bitAnd(v, BF_U64_MASK);
+
+/// Returns `true` iff vreg [v] is a known `IR_CONST_I64` in [an].
+bf_has_c(an: BitfieldAnalysis, v: int) -> bool = v >= 0 && gi(an.is_const, v, 0) != 0;
+
+/// Returns the constant value of vreg [v] from [an] (or `0` if absent).
+bf_get_c(an: BitfieldAnalysis, v: int) -> int = gi(an.cval, v, 0);
+
+/// Computes `$O(V)` constant and last-use tables for [fn], skipping `@cryptosafe` functions verbatim.
+arm64_bitfield_analyze(fn: IrFunc) -> BitfieldAnalysis {
+    if fn.cryptosafe { BitfieldAnalysis(is_const: [], cval: [], last_use: [], skipped_cs: true) } else {
+        n = fn.ops.len;
+        res = loop i {
+            initial .ic = fill_i(n, BF_CONST[#flag_no]);
+            initial .cv = fill_i(n, 0);
+            initial .lu = fill_i(n, BF_CONST[#none]);
+            while i < n;
+            op = gi(fn.ops, i, BF_CONST[#none]);
+            if op == IR_OP[#const_i64] {
+                ic' = set_i(ic, i, BF_CONST[#flag_yes]);
+                cv' = set_i(cv, i, gi(fn.imm, i, 0));
+            };
+            (n0, n1, n2) = ir_op_uses_mask(op, gi(fn.imm, i, 0));
+            u0 = if n0 then gi(fn.a0, i, BF_CONST[#none]) else BF_CONST[#none];
+            u1 = if n1 then gi(fn.a1, i, BF_CONST[#none]) else BF_CONST[#none];
+            u2 = if n2 then gi(fn.a2, i, BF_CONST[#none]) else BF_CONST[#none];
+            lu1 = if u0 >= 0 && u0 < n && i > gi(lu, u0, BF_CONST[#none]) then set_i(lu, u0, i) else lu;
+            lu2 = if u1 >= 0 && u1 < n && i > gi(lu1, u1, BF_CONST[#none]) then set_i(lu1, u1, i) else lu1;
+            lu' = if u2 >= 0 && u2 < n && i > gi(lu2, u2, BF_CONST[#none]) then set_i(lu2, u2, i) else lu2;
+        };
+        BitfieldAnalysis(is_const: res.ic, cval: res.cv, last_use: res.lu, skipped_cs: false)
+    }
+}
+
+/// Returns `true` iff vreg [v]'s register or spill slot in [ra] is guaranteed unclobbered at [pos].
+arm64_bf_val_avail(fn: IrFunc, ra: RegAllocResult, an: BitfieldAnalysis, v: int, pos: int) -> bool {
+    if v < 0 || v >= pos { false } else if gi(an.last_use, v, BF_CONST[#none]) >= pos { true } else {
+        r = gi(ra.vreg_phys, v, BF_CONST[#none]);
+        sp = gi(ra.vreg_spill, v, BF_CONST[#none]);
+        if r < 0 && sp < 0 { false } else {
+            loop i {
+                initial .ok = true;
+                while v + 1 + i < pos && ok;
+                k = v + 1 + i;
+                op = gi(fn.ops, k, BF_CONST[#none]);
+                if op == IR_OP[#call_direct]
+                    || op == IR_OP[#call_indirect]
+                    || op == IR_OP[#rc_op]
+                    || !fn.cryptosafe
+                        && ir_op_is_checked_int(op, gi(fn.imm, k, 0))
+                        && r >= 0
+                        && r < A64_REG[#callee_saved_lo]
+                    || op == IR_OP[#wipe] && gi(fn.a0, k, BF_CONST[#none]) == v
+                    || op >= IR_OP[#jmp] && op <= IR_OP[#switch]
+                    || r >= 0 && gi(ra.vreg_phys, k, BF_CONST[#none]) == r
+                    || sp >= 0 && gi(ra.vreg_spill, k, BF_CONST[#none]) == sp {
+                    ok' = false;
+                };
+            }.ok
+        }
+    }
+}
+
+/// Returns bit width `w in 1..=63` iff unsigned 64-bit [m] equals `(1 << w) - 1`, else `-1`.
+bf_low_mask_width(m: int) -> int {
+    u = bf_to_u64(m);
+    if u <= 0 || u >= BF_U64_MASK || bitAnd(u, u + 1) != 0 { BF_CONST[#none] } else {
+        loop {
+            initial .w = 0;
+            initial v = u;
+            while v > 0 && w < A64_ENC[#bit_width];
+            v' = shr(v, 1);
+            w' = w + 1;
+        }.w
+    }
+}
+
+/// Returns `64` if `bf_to_u64(m) == 2^64 - 1`, else `bf_low_mask_width(m)`.
+bf_low_mask_width_or_full(m: int) -> int {
+    u = bf_to_u64(m);
+    if u == BF_U64_MASK then A64_ENC[#bit_width] else bf_low_mask_width(u)
+}
+
+/// Encodes 64-bit `UBFIZ Xd, Xn, #lsb, #width` (`UBFM Xd, Xn, #(64 - lsb), #(width - 1)`).
+arm64_encode_ubfiz(rd: int, rn: int, lsb: int, width: int) -> int {
+    if !ok_r30(rd)
+        || !ok_r30(rn)
+        || lsb < 1
+        || lsb > A64_ENC[#max_shift]
+        || width < 1
+        || lsb + width > A64_ENC[#bit_width] { BF_CONST[#none] } else {
+        immr = A64_ENC[#bit_width] - lsb;
+        imms = width - 1;
+        hi = bitOr(
+            bitOr(bf(1, POS[#p31], W[#b1]), bf(DEC_IMM[#bf_opc_ubfx], POS[#p29], W[#b2])),
+            bitOr(bf(DEC_IMM[#bitfield_fixed], POS[#p23], W[#b6]), bf(1, POS[#p22], W[#b1])),
+        );
+        lo = bitOr(
+            bitOr(bf(immr, POS[#p16], W[#b6]), bf(imms, POS[#p10], W[#b6])),
+            bitOr(bf(rn, POS[#p5], W[#b5]), bf(rd, POS[#p0], W[#b5])),
+        );
+        bitOr(hi, lo)
+    }
+}
+
+/// Decodes a 32-bit `UBFIZ` (`UBFM` with `imms < immr`) word into `(ok, rd, rn, lsb, width)`.
+arm64_decode_ubfiz(w: int) -> (bool, int, int, int, int) {
+    if w < 0 || w > A64_ENC[#u32_max] { (false, 0, 0, 0, 0) } else {
+        sf = b1(w, POS[#p31]);
+        opc = b2(w, POS[#p29]);
+        fix = ub(w, POS[#p23], W[#b6]);
+        n_bit = b1(w, POS[#p22]);
+        immr = ub(w, POS[#p16], W[#b6]);
+        imms = ub(w, POS[#p10], W[#b6]);
+        rn = r5(w, POS[#p5]);
+        rd = r5(w, POS[#p0]);
+        if sf == 1
+            && opc == DEC_IMM[#bf_opc_ubfx]
+            && fix == DEC_IMM[#bitfield_fixed]
+            && n_bit == 1
+            && immr >= 1
+            && imms < immr
+            && ok_r30(rd)
+            && ok_r30(rn) {
+            lsb = A64_ENC[#bit_width] - immr;
+            width = imms + 1;
+            if lsb + width <= A64_ENC[#bit_width] { (true, rd, rn, lsb, width) } else { (false, 0, 0, 0, 0) }
+        } else { (false, 0, 0, 0, 0) }
+    }
+}
+
+/// Matches `want_op(base, k)` (`IR_SHL`/`IR_SHR`/`IR_SAR`) with constant `k in 1..=63`.
+match_shift_const(fn: IrFunc, an: BitfieldAnalysis, v: int, want_op: int) -> (int, int) {
+    if v < 0 || gi(fn.ops, v, BF_CONST[#none]) != want_op { (BF_CONST[#none], 0) } else {
+        a = gi(fn.a0, v, BF_CONST[#none]);
+        b = gi(fn.a1, v, BF_CONST[#none]);
+        k = bf_get_c(an, b);
+        if bf_has_c(an, b) && k >= 1 && k <= A64_ENC[#max_shift] then (a, k) else (BF_CONST[#none], 0)
+    }
+}
+
+/// Matches `IR_AND(base, c)` or `IR_AND(c, base)` with constant [c], returning `(base, bf_to_u64(c))`.
+match_and_const(fn: IrFunc, an: BitfieldAnalysis, v: int) -> (int, int) {
+    if v < 0 || gi(fn.ops, v, BF_CONST[#none]) != IR_OP[#and] { (BF_CONST[#none], 0) } else {
+        a = gi(fn.a0, v, BF_CONST[#none]);
+        b = gi(fn.a1, v, BF_CONST[#none]);
+        if bf_has_c(an, b) { (a, bf_to_u64(bf_get_c(an, b))) } else if bf_has_c(an, a) {
+            (b, bf_to_u64(bf_get_c(an, a)))
+        } else { (BF_CONST[#none], 0) }
+    }
+}
+
+/// Returns byte lane index `b in 0..=7` iff unsigned 64-bit [u] equals `0xFF << (8 * b)`, else `-1`.
+local byte_lane_of_mask(u: int) -> int {
+    loop b {
+        initial .found = BF_CONST[#none];
+        while b < BF_CONST[#byte_lanes] && found < 0;
+        if u == shl(BF_CONST[#byte_mask], b * BF_CONST[#byte_bits]) {
+            found' = b;
+        };
+    }.found
+}
+
+/// Matches a single byte-extraction/placement leaf term into `(src, b_src, b_dst)` or `(-1, 0, 0)`.
+local match_bswap_leaf(fn: IrFunc, an: BitfieldAnalysis, v: int) -> (int, int, int) {
+    (sl_base, sl_k) = match_shift_const(fn, an, v, IR_OP[#shl]);
+    (sr_base, sr_k) = match_shift_const(fn, an, v, IR_OP[#shr]);
+    (an_base, an_m) = match_and_const(fn, an, v);
+    if sl_base >= 0 && sl_k mod BF_CONST[#byte_bits] == 0 {
+        d = sl_k div BF_CONST[#byte_bits];
+        (ab, am) = match_and_const(fn, an, sl_base);
+        lb = byte_lane_of_mask(am);
+        if ab >= 0 && lb >= 0 && lb + d < BF_CONST[#byte_lanes] { (ab, lb, lb + d) } else if ab >= 0
+            && lb == 0 {
+            (sb, sk) = match_shift_const(fn, an, ab, IR_OP[#shr]);
+            if sb >= 0 && sk mod BF_CONST[#byte_bits] == 0 { (sb, sk div BF_CONST[#byte_bits], d) } else {
+                (BF_CONST[#none], 0, 0)
+            }
+        } else if d == BF_CONST[#byte_lanes] - 1 { (sl_base, 0, d) } else { (BF_CONST[#none], 0, 0) }
+    } else if sr_base >= 0 && sr_k mod BF_CONST[#byte_bits] == 0 {
+        d = sr_k div BF_CONST[#byte_bits];
+        (ab, am) = match_and_const(fn, an, sr_base);
+        lb = byte_lane_of_mask(am);
+        if ab >= 0 && lb >= d { (ab, lb, lb - d) } else if d == BF_CONST[#byte_lanes] - 1 {
+            (sr_base, d, 0)
+        } else { (BF_CONST[#none], 0, 0) }
+    } else if an_base >= 0 {
+        lt = byte_lane_of_mask(an_m);
+        if lt < 0 { (BF_CONST[#none], 0, 0) } else {
+            (lb, lk) = match_shift_const(fn, an, an_base, IR_OP[#shl]);
+            (rb, rk) = match_shift_const(fn, an, an_base, IR_OP[#shr]);
+            if lb >= 0 && lk mod BF_CONST[#byte_bits] == 0 && lt >= lk div BF_CONST[#byte_bits] {
+                (lb, lt - lk div BF_CONST[#byte_bits], lt)
+            } else if rb >= 0
+                && rk mod BF_CONST[#byte_bits] == 0
+                && lt + rk div BF_CONST[#byte_bits] < BF_CONST[#byte_lanes] {
+                (rb, lt + rk div BF_CONST[#byte_bits], lt)
+            } else { (BF_CONST[#none], 0, 0) }
+        }
+    } else { (BF_CONST[#none], 0, 0) }
+}
+
+/// Matches an 8-byte shift-mask-OR byte-swap tree rooted at [vid], returning common `src` or `-1`.
+match_bswap_tree(fn: IrFunc, an: BitfieldAnalysis, vid: int) -> int {
+    if gi(fn.ops, vid, BF_CONST[#none]) != IR_OP[#or] { BF_CONST[#none] } else {
+        st = loop head {
+            initial .q = [vid];
+            initial .src = BF_CONST[#none];
+            initial .cov = 0;
+            initial .leaves = 0;
+            initial .ok = true;
+            while head < q.len && ok;
+            cur = gi(q, head, BF_CONST[#none]);
+            if gi(fn.ops, cur, BF_CONST[#none]) == IR_OP[#or] {
+                u0 = gi(fn.a0, cur, BF_CONST[#none]);
+                u1 = gi(fn.a1, cur, BF_CONST[#none]);
+                if q.len + 2 > BF_CONST[#max_tree_nodes] {
+                    ok' = false;
+                } else {
+                    q' = q.push(u0).push(u1);
+                };
+            } else {
+                (ls, bs, bt) = match_bswap_leaf(fn, an, cur);
+                bit = shl(1, bt);
+                if ls < 0
+                    || bs + bt != BF_CONST[#byte_lanes] - 1
+                    || bitAnd(cov, bit) != 0
+                    || src >= 0 && src != ls {
+                    ok' = false;
+                } else {
+                    src' = ls;
+                    cov' = bitOr(cov, bit);
+                    leaves' = leaves + 1;
+                };
+            };
+        };
+        if st.ok && st.leaves == BF_CONST[#byte_lanes] && st.cov == BF_CONST[#all_bytes_mask] {
+            st.src
+        } else { BF_CONST[#none] }
+    }
+}
+
+/// Matches a masked shift-left or shift-right SWAR half-step `(base & lo_m) << sh` or `(base << sh) & hi_m`.
+local match_swar_half(
+    fn: IrFunc,
+    an: BitfieldAnalysis,
+    v: int,
+    is_shl: bool,
+    sh: int,
+    lo_m: int,
+    hi_m: int,
+) -> int {
+    want_op = if is_shl then IR_OP[#shl] else IR_OP[#shr];
+    (sb, sk) = match_shift_const(fn, an, v, want_op);
+    if sb >= 0 && sk == sh {
+        (ab, am) = match_and_const(fn, an, sb);
+        want_m = if is_shl then lo_m else hi_m;
+        if ab >= 0 && am == want_m then ab else BF_CONST[#none]
+    } else {
+        (ab, am) = match_and_const(fn, an, v);
+        want_m = if is_shl then hi_m else lo_m;
+        if ab >= 0 && am == want_m {
+            (sb2, sk2) = match_shift_const(fn, an, ab, want_op);
+            if sb2 >= 0 && sk2 == sh then sb2 else BF_CONST[#none]
+        } else { BF_CONST[#none] }
+    }
+}
+
+/// Matches one SWAR lane-swap stage (`8`, `16`, or `32` bits), returning `(src, stage_bit)` or `(-1, 0)`.
+local match_swar_stage(fn: IrFunc, an: BitfieldAnalysis, v: int) -> (int, int) {
+    op = gi(fn.ops, v, BF_CONST[#none]);
+    if op != IR_OP[#or] && op != IR_OP[#xor] { (BF_CONST[#none], 0) } else {
+        u0 = gi(fn.a0, v, BF_CONST[#none]);
+        u1 = gi(fn.a1, v, BF_CONST[#none]);
+        (l0, lk0) = match_shift_const(fn, an, u0, IR_OP[#shl]);
+        (r1, rk1) = match_shift_const(fn, an, u1, IR_OP[#shr]);
+        (r0, rk0) = match_shift_const(fn, an, u0, IR_OP[#shr]);
+        (l1, lk1) = match_shift_const(fn, an, u1, IR_OP[#shl]);
+        if l0 >= 0 && l0 == r1 && lk0 == BF_CONST[#swar_sh32] && rk1 == BF_CONST[#swar_sh32] {
+            (l0, BF_CONST[#swar_b32])
+        } else if r0 >= 0 && r0 == l1 && rk0 == BF_CONST[#swar_sh32] && lk1 == BF_CONST[#swar_sh32] {
+            (r0, BF_CONST[#swar_b32])
+        } else {
+            l16a = match_swar_half(fn, an, u0, true, BF_CONST[#swar_sh16], SWAR_M16_LO, SWAR_M16_HI);
+            r16a = match_swar_half(fn, an, u1, false, BF_CONST[#swar_sh16], SWAR_M16_LO, SWAR_M16_HI);
+            l16b = match_swar_half(fn, an, u1, true, BF_CONST[#swar_sh16], SWAR_M16_LO, SWAR_M16_HI);
+            r16b = match_swar_half(fn, an, u0, false, BF_CONST[#swar_sh16], SWAR_M16_LO, SWAR_M16_HI);
+            if l16a >= 0 && l16a == r16a { (l16a, BF_CONST[#swar_b16]) } else if l16b >= 0 && l16b == r16b {
+                (l16b, BF_CONST[#swar_b16])
+            } else {
+                l8a = match_swar_half(fn, an, u0, true, BF_CONST[#swar_sh8], SWAR_M8_LO, SWAR_M8_HI);
+                r8a = match_swar_half(fn, an, u1, false, BF_CONST[#swar_sh8], SWAR_M8_LO, SWAR_M8_HI);
+                l8b = match_swar_half(fn, an, u1, true, BF_CONST[#swar_sh8], SWAR_M8_LO, SWAR_M8_HI);
+                r8b = match_swar_half(fn, an, u0, false, BF_CONST[#swar_sh8], SWAR_M8_LO, SWAR_M8_HI);
+                if l8a >= 0 && l8a == r8a { (l8a, BF_CONST[#swar_b8]) } else if l8b >= 0 && l8b == r8b {
+                    (l8b, BF_CONST[#swar_b8])
+                } else { (BF_CONST[#none], 0) }
+            }
+        }
+    }
+}
+
+/// Matches a 3-stage SWAR byte-swap (`swap8`/`swap16`/`swap32` in any order), returning base `src` or `-1`.
+match_bswap_swar(fn: IrFunc, an: BitfieldAnalysis, vid: int) -> int {
+    (v1, b1_) = match_swar_stage(fn, an, vid);
+    if v1 < 0 || b1_ == 0 { BF_CONST[#none] } else {
+        (v2, b2_) = match_swar_stage(fn, an, v1);
+        if v2 < 0 || b2_ == 0 || bitAnd(b1_, b2_) != 0 { BF_CONST[#none] } else {
+            (v3, b3_) = match_swar_stage(fn, an, v2);
+            if v3 >= 0 && bitOr(bitOr(b1_, b2_), b3_) == BF_CONST[#swar_done] { v3 } else { BF_CONST[#none] }
+        }
+    }
+}
