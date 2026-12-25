@@ -1,0 +1,455 @@
+//! Round-2 pure-Zed post-emit x86-64 peephole Pass 1 & exact 32-bit CFG liveness (`PortCaps = []`).
+//!
+//! 1. Non-escaping local `[rbp-disp]` global & intra-block dead-store elimination + extended EBB spill
+//!    forwarding across non-aliasing heap memory ops and callee-saved GPRs across calls, and
+//! 2. Exact `O(M)` 32-bit GPR+XMM CFG liveness (fail-closed on non-convergence) shared by
+//!    `x64_v2_opt_helpers_ext.zed`.
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, gi, si};
+import inst.{OP, REG, X64Inst, inst_rr, inst_zero};
+import x64_peephole.{PeepDecStream, PeepPinInfo, X64PeepOut, peep_reencode_and_remap};
+
+/// Bitmasks and iteration bounds shared by Round-2 post-emit peephole passes.
+V2_K = {
+    #no_slot -> 1,
+    #all32 -> 4294967295,
+    #call_arg -> 16712647,
+    #call_clob -> 4294905799,
+    #ret_use -> 258109,
+    #callee_gpr -> 61448,
+    #xmm_all -> 4294901760,
+    #fp_mask -> 48,
+    #max_bwd -> 24,
+    #df_iters -> 64,
+};
+
+/// Returns `true` iff [r] is `rbp` or `rsp`.
+v2_is_fp(r: int) -> bool = r == REG[#rbp] || r == REG[#rsp];
+
+/// Safe `RC=1` update for `X64Inst` arrays.
+v2_si_x(a: [X64Inst], i: int, v: X64Inst) -> [X64Inst] = if i >= 0 && i < a.len then a.set(i, v) else a;
+
+/// Safe indexed read for `X64Inst` arrays.
+v2_get_x(a: [X64Inst], i: int) -> X64Inst = a[i] else #outOfBounds -> @sentinel inst_zero(OP[#nop]);
+
+/// Returns the 32-bit liveness mask bit for GPR [r] (`0..=15`).
+v2_rbit(r: int) -> int = if r >= 0 && r < 16 then shl(1, r) else 0;
+
+/// Returns the 32-bit liveness mask bit for XMM register [r] (`0..=15`, shifted by `16`).
+v2_xbit(r: int) -> int = if r >= 0 && r < 16 then shl(1, 16 + r) else 0;
+
+local is_neg_slot(base: int, disp: int) -> bool = base == REG[#rbp] && disp < 0 && bitAnd(disp, 7) == 0;
+
+/// Returns exact conservative `(use_mask, def_mask)` over 16 GPRs (low 16) + 16 XMMs (high 16).
+v2_inst_use_def(ins: X64Inst) -> (int, int) {
+    (op, rd, rs, rs2) = (ins.op, v2_rbit(ins.dst), v2_rbit(ins.src), v2_rbit(ins.src2));
+    (xd, xs) = (v2_xbit(ins.dst), v2_xbit(ins.src));
+    if (op == OP[#xor_rr] || op == EXT_OP[#xor32_rr]) && ins.dst == ins.src { (0, rd) } else if op
+        == OP[#xorpd]
+        && ins.dst == ins.src { (0, xd) } else if op >= OP[#add_rr] && op <= OP[#xor_rr]
+        || op == EXT_OP[#xor32_rr] { (bitOr(rd, rs), rd) } else if op == OP[#cmp_rr]
+        || op == OP[#test_rr]
+        || op == OP[#store_mem] { (bitOr(rd, rs), 0) } else if op == OP[#mov_rr]
+        || op == OP[#movzx_r64_r8]
+        || op == OP[#load_mem]
+        || op == OP[#lea_mem]
+        || op >= OP[#popcnt] && op <= OP[#tzcnt]
+        || op >= EXT_OP[#bmi_blsi] && op <= EXT_OP[#bmi_rorx] { (rs, rd) } else if op == OP[#load_sib]
+        || op == EXT_OP[#lea_sib]
+        || op == EXT_OP[#bmi_andn]
+        || op == EXT_OP[#bmi_bzhi] { (bitOr(rs, rs2), rd) } else if op == OP[#cmp_ri]
+        || op == OP[#store_zero_mem] { (rd, 0) } else if op >= OP[#add_ri] && op <= OP[#neg_r]
+        || op >= OP[#shl_ri] && op <= OP[#shr_ri] { (rd, rd) } else if op == OP[#cqo] {
+        (v2_rbit(REG[#rax]), v2_rbit(REG[#rdx]))
+    } else if op == OP[#idiv_r] {
+        ax_dx = bitOr(v2_rbit(REG[#rax]), v2_rbit(REG[#rdx]));
+        (bitOr(ax_dx, rs), ax_dx)
+    } else if op >= OP[#shl_cl] && op <= OP[#shr_cl] { (bitOr(rd, v2_rbit(REG[#rcx])), rd) } else if op
+        >= OP[#movabs]
+        && op <= OP[#mov_eax_imm32]
+        || op == OP[#pop_r]
+        || op == OP[#lea_rip]
+        || op == EXT_OP[#load_rip] { (0, rd) } else if op == OP[#setcc] { (rd, 0) } else if op
+        == OP[#cmovcc] { (bitOr(rd, rs), 0) } else if op == OP[#push_r] { (rs, 0) } else if op >= OP[#addsd]
+        && op <= OP[#divsd]
+        || op == OP[#xorpd] { (bitOr(xd, xs), xd) } else if op == OP[#sqrtsd] || op == OP[#movsd_rr] {
+        (xs, xd)
+    } else if op == OP[#ucomisd] { (bitOr(xd, xs), 0) } else if op == OP[#cvtsi2sd]
+        || op == OP[#movq_xmm_gpr]
+        || op == OP[#movsd_load]
+        || op == EXT_OP[#movaps_load] { (rs, xd) } else if op == OP[#cvttsd2si] || op == OP[#movq_gpr_xmm] {
+        (xs, rd)
+    } else if op == OP[#movsd_store] || op == EXT_OP[#movaps_store] { (bitOr(rd, xs), 0) } else if op
+        == OP[#movsd_rip] { (0, xd) } else if op >= OP[#pclmulqdq] && op <= OP[#vpdpbusd_zmm] {
+        (V2_K[#xmm_all], 0)
+    } else if op == OP[#call_rel32] { (V2_K[#call_arg], V2_K[#call_clob]) } else if op == OP[#call_reg] {
+        (bitOr(V2_K[#call_arg], rs), V2_K[#call_clob])
+    } else if op == OP[#ret] { (V2_K[#ret_use], bitAnd(bitNot(V2_K[#ret_use]), V2_K[#all32])) } else if op
+        == OP[#ud2] { (v2_rbit(REG[#rax]), bitAnd(bitNot(v2_rbit(REG[#rax])), V2_K[#all32])) } else if op
+        == OP[#jmp_rel32]
+        || op == OP[#jcc_rel32]
+        || op == OP[#nop] { (0, 0) } else { (V2_K[#all32], 0) }
+}
+
+// --- 1. Non-Escaping Local `[rbp-disp]` Global/Intra-Block DSE & Extended EBB Forwarding ---
+
+local v2_check_frame_and_reads(insts: [X64Inst]) -> (bool, Map(int, int)) {
+    st = loop k {
+        initial .fp_cnt = 0;
+        initial .has_st = false;
+        initial .esc = false;
+        initial .rd: Map(int, int) = Map();
+        while k < insts.len && !esc;
+        (ins, op) = (insts[k], insts[k].op);
+        if op == OP[#mov_rr] && ins.dst == REG[#rbp] && ins.src == REG[#rsp] {
+            fp_cnt' = fp_cnt + 1;
+        } else if op == OP[#push_r] && ins.src == REG[#rbp]
+            || op == OP[#pop_r] && ins.dst == REG[#rbp]
+            || (op == OP[#add_ri] || op == OP[#sub_ri]) && ins.dst == REG[#rsp]
+            || op == OP[#ret]
+            || op == OP[#call_rel32]
+            || op == OP[#call_reg] && !v2_is_fp(ins.src)
+            || op == OP[#ud2]
+            || op == OP[#jmp_rel32]
+            || op == OP[#jcc_rel32]
+            || op == OP[#nop] {
+            fp_cnt' = fp_cnt;
+        } else if (op == OP[#load_mem] && !v2_is_fp(ins.dst) || op == OP[#movsd_load])
+            && ins.src == REG[#rbp] {
+            if ins.disp < 0 {
+                if bitAnd(ins.disp, 7) != 0 {
+                    esc' = true;
+                } else {
+                    rd*.set(ins.disp, 1);
+                };
+            };
+        } else if (op == OP[#store_mem] && !v2_is_fp(ins.src)
+            || op == OP[#store_zero_mem]
+            || op == OP[#movsd_store])
+            && (ins.dst == REG[#rbp] || ins.dst == REG[#rsp]) {
+            if ins.dst == REG[#rbp] && ins.disp < 0 {
+                if bitAnd(ins.disp, 7) != 0 {
+                    esc' = true;
+                } else {
+                    has_st' = true;
+                };
+            };
+        } else if (op == EXT_OP[#movaps_load] || op == EXT_OP[#movaps_store])
+            && (if op == EXT_OP[#movaps_load] then ins.src else ins.dst) == REG[#rbp] {
+            if bitAnd(ins.disp, 7) != 0 {
+                esc' = true;
+            } else {
+                rd' = rd.set(ins.disp, 1).set(ins.disp + 8, 1);
+            };
+        } else {
+            (iu, id) = v2_inst_use_def(ins);
+            if bitAnd(bitOr(iu, id), V2_K[#fp_mask]) != 0 {
+                esc' = true;
+            };
+        };
+    };
+    (st.fp_cnt == 1 && st.has_st && !st.esc, st.rd)
+}
+
+local find_reg_slot(arr: [int], d: int) -> int = loop r {
+    initial .hit = -1;
+    while r < 16 && hit < 0;
+    hit' = if gi(arr, r, V2_K[#no_slot]) == d then r else hit;
+}.hit;
+
+local inv_reg_slot(arr: [int], d: int) -> [int] = loop r {
+    initial .a = arr;
+    while r < 16;
+    a' = if gi(a, r, V2_K[#no_slot]) == d then si(a, r, V2_K[#no_slot]) else a;
+}.a;
+
+local clear_call_g(gs: [int]) -> [int] = loop r {
+    initial .a = gs;
+    while r < 16;
+    a' = if bitAnd(shr(V2_K[#callee_gpr], r), 1) != 0 then a else si(a, r, V2_K[#no_slot]);
+}.a;
+
+local rbp_writes_gpr(op: int) -> bool = op >= OP[#add_rr] && op <= OP[#xor_rr]
+    || op == EXT_OP[#xor32_rr]
+    || op >= OP[#add_ri] && op <= OP[#neg_r] && op != OP[#cmp_ri]
+    || op >= OP[#shl_cl] && op <= OP[#cmovcc]
+    || op == OP[#pop_r]
+    || op == OP[#load_mem]
+    || op == OP[#lea_mem]
+    || op == OP[#lea_rip]
+    || op == OP[#load_sib]
+    || op == EXT_OP[#lea_sib]
+    || op == EXT_OP[#load_rip]
+    || op == OP[#cvttsd2si]
+    || op == OP[#movq_gpr_xmm]
+    || op >= OP[#popcnt] && op <= OP[#tzcnt]
+    || op >= EXT_OP[#bmi_andn] && op <= EXT_OP[#bmi_rorx];
+
+local rbp_writes_xmm(op: int) -> bool = op >= OP[#addsd] && op <= OP[#cvtsi2sd] && op != OP[#ucomisd]
+    || op == OP[#movq_xmm_gpr]
+    || op == OP[#movsd_rr]
+    || op == OP[#movsd_load]
+    || op == OP[#movsd_rip]
+    || op == OP[#xorpd]
+    || op >= OP[#pclmulqdq] && op <= OP[#vpdpbusd_zmm]
+    || op == EXT_OP[#movaps_load];
+
+local step_other_cache(g0: [int], x0: [int], p0: Map(int, int), ins: X64Inst, is_st: bool, is_ld: bool) -> (
+    [int],
+    [int],
+    Map(int, int),
+) {
+    (op, ns, z16) = (ins.op, V2_K[#no_slot], fill_ints(16, V2_K[#no_slot]));
+    rsp_st = (op == OP[#store_mem]
+        || op == OP[#store_zero_mem]
+        || op == OP[#movsd_store]
+        || op == EXT_OP[#movaps_store])
+        && ins.dst == REG[#rsp];
+    full_bar = op == OP[#jmp_rel32]
+        || op == OP[#jmp_reg]
+        || op == OP[#ret]
+        || op == OP[#ud2]
+        || op == OP[#push_r]
+        || op == OP[#pop_r]
+        || op == EXT_OP[#movaps_store]
+        || op == EXT_OP[#movaps_load]
+        || rsp_st;
+    p_bar = op == OP[#jcc_rel32] || op == OP[#call_rel32] || op == OP[#call_reg];
+    p1 = if full_bar || p_bar { Map() } else if (is_ld || is_st) && p0.contains(ins.disp) {
+        p0.set(ins.disp, -1)
+    } else { p0 };
+    if full_bar { (z16, z16, p1) } else if op == OP[#call_rel32] || op == OP[#call_reg] {
+        (clear_call_g(g0), z16, p1)
+    } else if op == OP[#mov_rr] && !v2_is_fp(ins.dst) {
+        (si(g0, ins.dst, if v2_is_fp(ins.src) then ns else gi(g0, ins.src, ns)), x0, p1)
+    } else if op == OP[#movsd_rr] { (g0, si(x0, ins.dst, gi(x0, ins.src, ns)), p1) } else if op == OP[#cqo] {
+        (si(g0, REG[#rdx], ns), x0, p1)
+    } else if op == OP[#idiv_r] { (si(si(g0, REG[#rax], ns), REG[#rdx], ns), x0, p1) } else if rbp_writes_gpr(
+        op,
+    ) { (if v2_is_fp(ins.dst) then z16 else si(g0, ins.dst, ns), x0, p1) } else if rbp_writes_xmm(op) {
+        (g0, si(x0, ins.dst, ns), p1)
+    } else if is_st { (inv_reg_slot(g0, ins.disp), inv_reg_slot(x0, ins.disp), p1) } else { (g0, x0, p1) }
+}
+
+/// Eliminates globally/intra-block dead local `[rbp-disp]` frame stores and forwards reloads across heap ops.
+v2_peep_rbp_dse_and_ebb(ds: PeepDecStream, pi: PeepPinInfo, u: X64PeepOut) -> (X64PeepOut, int) {
+    (ok_f, rds) = v2_check_frame_and_reads(ds.insts);
+    if !ok_f { (u, 0) } else {
+        (m, ns, z16) = (ds.insts.len, V2_K[#no_slot], fill_ints(16, V2_K[#no_slot]));
+        st = loop k {
+            initial .kp = fill_ints(m, 1);
+            initial .out = ds.insts;
+            initial .gs = z16;
+            initial .xs = z16;
+            initial .pst: Map(int, int) = Map();
+            initial .sav = 0;
+            while k < m;
+            (ins, op, pin) = (ds.insts[k], ds.insts[k].op, gi(pi.pinned, k, 0) != 0);
+            (g0, x0, p0) = if gi(pi.is_lbl, k, 0) != 0 then (z16, z16, Map()) else (gs, xs, pst);
+            is_st = (op == OP[#store_mem] && !v2_is_fp(ins.src)
+                || op == OP[#store_zero_mem]
+                || op == OP[#movsd_store])
+                && is_neg_slot(ins.dst, ins.disp);
+            is_ld = (op == OP[#load_mem] && !v2_is_fp(ins.dst) || op == OP[#movsd_load])
+                && is_neg_slot(ins.src, ins.disp);
+            if is_st && !pin {
+                d = ins.disp;
+                same = op == OP[#store_mem] && gi(g0, ins.src, ns) == d
+                    || op == OP[#movsd_store] && gi(x0, ins.src, ns) == d;
+                if !rds.contains(d) || same {
+                    (kp', sav', gs', xs', pst') = (si(kp, k, 0), sav + 1, g0, x0, p0);
+                } else {
+                    prev = p0.get(d) else #notFound -> @sentinel -1;
+                    (kp', sav') = if prev >= 0 then (si(kp, prev, 0), sav + 1) else (kp, sav);
+                    (g1, x1) = (inv_reg_slot(g0, d), inv_reg_slot(x0, d));
+                    gs' = if op == OP[#store_mem] then si(g1, ins.src, d) else g1;
+                    xs' = if op == OP[#movsd_store] then si(x1, ins.src, d) else x1;
+                    pst' = p0.set(d, k);
+                };
+            } else if is_ld && !pin {
+                (d, ix) = (ins.disp, op == OP[#movsd_load]);
+                arr = if ix then x0 else g0;
+                r = find_reg_slot(arr, d);
+                if gi(arr, ins.dst, ns) == d {
+                    (kp', sav', gs', xs', pst') = (si(kp, k, 0), sav + 1, g0, x0, p0);
+                } else if r >= 0 {
+                    out' = v2_si_x(out, k, inst_rr(if ix then OP[#movsd_rr] else OP[#mov_rr], ins.dst, r));
+                    sav' = sav + 1;
+                    gs' = if ix then g0 else si(g0, ins.dst, d);
+                    xs' = if ix then si(x0, ins.dst, d) else x0;
+                    pst' = p0;
+                } else {
+                    gs' = if ix then g0 else si(g0, ins.dst, d);
+                    xs' = if ix then si(x0, ins.dst, d) else x0;
+                    pst' = if p0.contains(d) then p0.set(d, -1) else p0;
+                };
+            } else {
+                (gs', xs', pst') = step_other_cache(g0, x0, p0, ins, is_st, is_ld);
+            };
+        };
+        if st.sav == 0 { (u, 0) } else {
+            dfix = fill_ints(u.fix_blks.len, 0);
+            match peep_reencode_and_remap(ds, pi, st.kp, st.out, dfix, u, st.sav) {
+                #peepFail -> (u, 0),
+                po -> (po, st.sav),
+            }
+        }
+    }
+}
+
+// --- 2. Exact 32-bit GPR+XMM CFG Liveness (Fail-Closed on Non-Convergence) ---
+
+/// Resolves the decoded instruction index of a direct branch at [k], or `-1` if unresolved/relocated.
+v2_resolve_br_tgt(ds: PeepDecStream, pi: PeepPinInfo, u: X64PeepOut, k: int) -> int = if gi(
+    pi.rel_inst,
+    k,
+    -1,
+)
+    >= 0 { -1 } else {
+    fk = gi(pi.fix_inst, k, -1);
+    if fk >= 0 {
+        lo = gi(u.lbl_offs, gi(u.fix_blks, fk, -1), -1);
+        if lo >= 0 then gi(ds.pc_to_idx, lo, -1) else -1
+    } else { gi(pi.inline_tgt, k, -1) }
+};
+
+local struct CfgLiveBlk { bst: [int], bu: [int], bd: [int], s1: [int], s2: [int], unk: [int] }
+
+local build_cfg_blocks(ds: PeepDecStream, pi: PeepPinInfo, u: X64PeepOut) -> CfgLiveBlk {
+    m = ds.insts.len;
+    bg = loop k {
+        initial .bst: [int] = [];
+        initial .bid = fill_ints(m + 1, -1);
+        initial new_b = true;
+        while k < m;
+        starts = new_b || gi(pi.is_lbl, k, 0) != 0;
+        b = if starts then bst.len else bst.len - 1;
+        (bst', bid') = (if starts then bst.push(k) else bst, si(bid, k, b));
+        op = ds.insts[k].op;
+        new_b' = op == OP[#jmp_rel32]
+            || op == OP[#jcc_rel32]
+            || op == OP[#ret]
+            || op == OP[#ud2]
+            || op == OP[#jmp_reg];
+    };
+    nb = bg.bst.len;
+    bi = loop b {
+        initial .bu = fill_ints(nb, 0);
+        initial .bd = fill_ints(nb, 0);
+        initial .s1 = fill_ints(nb, -1);
+        initial .s2 = fill_ints(nb, -1);
+        initial .unk = fill_ints(nb, 0);
+        while b < nb;
+        (lo, hi) = (gi(bg.bst, b, 0), if b + 1 < nb then gi(bg.bst, b + 1, m) else m);
+        ud = loop k {
+            initial .um = 0;
+            initial .dm = 0;
+            while lo + k < hi;
+            (iu, id) = v2_inst_use_def(ds.insts[lo + k]);
+            (um', dm') = (bitOr(um, bitAnd(iu, bitNot(dm))), bitOr(dm, id));
+        };
+        (ti, op) = (hi - 1, ds.insts[hi - 1].op);
+        (t1, t2, uk) = if op == OP[#ret] || op == OP[#ud2] { (-1, -1, 0) } else if op == OP[#jmp_reg] {
+            (-1, -1, 1)
+        } else if op == OP[#jmp_rel32] {
+            t = v2_resolve_br_tgt(ds, pi, u, ti);
+            if t >= 0 && t < m then (gi(bg.bid, t, -1), -1, 0) else (-1, -1, 1)
+        } else if op == OP[#jcc_rel32] {
+            t = v2_resolve_br_tgt(ds, pi, u, ti);
+            ft = if b + 1 < nb then b + 1 else -1;
+            if t >= 0 && t < m then (ft, gi(bg.bid, t, -1), 0) else (ft, -1, 1)
+        } else if b + 1 < nb { (b + 1, -1, 0) } else { (-1, -1, 1) };
+        (bu', bd', s1', s2', unk') = (
+            si(bu, b, ud.um),
+            si(bd, b, ud.dm),
+            si(s1, b, t1),
+            si(s2, b, t2),
+            si(unk, b, uk),
+        );
+    };
+    CfgLiveBlk(bst: bg.bst, bu: bi.bu, bd: bi.bd, s1: bi.s1, s2: bi.s2, unk: bi.unk)
+}
+
+/// Returns `true` iff [op] is a bit-exact commutative register-register op for class [is_x].
+v2_is_comm_op(op: int, is_x: bool) -> bool = if is_x then op == OP[#addsd] || op == OP[#mulsd] else op
+    == OP[#add_rr]
+    || op == OP[#imul_rr]
+    || op == OP[#and_rr]
+    || op == OP[#or_rr]
+    || op == OP[#xor_rr];
+
+/// Returns `true` iff [ins] may safely have GPR/XMM operands renamed between a def and copy.
+v2_can_rename_inst(ins: X64Inst, src: int, dst: int, is_x: bool) -> bool {
+    op = ins.op;
+    bad = op >= OP[#jmp_rel32] && op <= OP[#ud2]
+        || op == OP[#setcc]
+        || op == OP[#movzx_r64_r8]
+        || op == OP[#push_r]
+        || op == OP[#pop_r]
+        || op == OP[#cqo]
+        || op == OP[#idiv_r]
+        || op == OP[#lea_rip]
+        || op == OP[#movsd_rip]
+        || op == EXT_OP[#load_rip]
+        || op >= OP[#pclmulqdq] && op <= OP[#vpdpbusd_zmm]
+        || op >= EXT_OP[#movaps_load];
+    !bad && !(!is_x && op >= OP[#shl_cl] && op <= OP[#shr_cl] && (src == REG[#rcx] || dst == REG[#rcx]))
+}
+
+/// Returns `true` iff [insts] contains any non-pinned, non-label, non-FP `mov_rr`/`movsd_rr` candidate.
+v2_has_bwd_cand(insts: [X64Inst], pi: PeepPinInfo) -> bool = loop k {
+    initial .hit = false;
+    while k < insts.len && !hit;
+    if gi(pi.pinned, k, 0) == 0 && gi(pi.is_lbl, k, 0) == 0 {
+        ins = insts[k];
+        hit' = ins.dst != ins.src
+            && (ins.op == OP[#movsd_rr] || ins.op == OP[#mov_rr] && !v2_is_fp(ins.dst) && !v2_is_fp(ins.src));
+    };
+}.hit;
+
+/// Computes exact per-instruction live-after 32-bit GPR+XMM bitmasks, failing closed to `all32` on non-conv.
+v2_compute_live_after_32(ds: PeepDecStream, pi: PeepPinInfo, u: X64PeepOut) -> [int] {
+    (m, cb) = (ds.insts.len, build_cfg_blocks(ds, pi, u));
+    nb = cb.bst.len;
+    df = loop it {
+        initial .lin = fill_ints(nb, 0);
+        initial .lout = fill_ints(nb, 0);
+        initial .chg = true;
+        while it < V2_K[#df_iters] && chg;
+        sw = loop k {
+            initial .li = lin;
+            initial .lo = lout;
+            initial .ch = false;
+            while k < nb;
+            b = nb - 1 - k;
+            (a, c) = (gi(cb.s1, b, -1), gi(cb.s2, b, -1));
+            no = if gi(cb.unk, b, 0) != 0 then V2_K[#all32] else bitOr(
+                if a >= 0 then gi(li, a, 0) else 0,
+                if c >= 0 then gi(li, c, 0) else 0,
+            );
+            ni = bitOr(gi(cb.bu, b, 0), bitAnd(no, bitNot(gi(cb.bd, b, 0))));
+            if ni != gi(li, b, 0) || no != gi(lo, b, 0) {
+                (li', lo', ch') = (si(li, b, ni), si(lo, b, no), true);
+            };
+        };
+        (lin', lout', chg') = (sw.li, sw.lo, sw.ch);
+    };
+    if df.chg { fill_ints(m, V2_K[#all32]) } else {
+        loop b {
+            initial .la = fill_ints(m, V2_K[#all32]);
+            while b < nb;
+            (lo, hi) = (gi(cb.bst, b, 0), if b + 1 < nb then gi(cb.bst, b + 1, m) else m);
+            la' = loop k {
+                initial .a = la;
+                initial .lv = gi(df.lout, b, V2_K[#all32]);
+                while hi - 1 - k >= lo;
+                idx = hi - 1 - k;
+                a' = si(a, idx, lv);
+                (iu, id) = v2_inst_use_def(ds.insts[idx]);
+                lv' = bitOr(iu, bitAnd(lv, bitNot(id)));
+            }.a;
+        }.la
+    }
+}

@@ -1,0 +1,476 @@
+//! Round-2 pure-Zed x86-64 helper passes (`PortCaps = []`):
+//! 1. Intra-block backward GPR & XMM copy coalescing + commutative accumulator flipping + orchestration,
+//! 2. Natural-loop depth, pure call-free loop tagging, and weighted use counts for `regalloc.zed`, and
+//! 3. Call-crossing non-zero `const_f64` inner-loop preheader rematerialization for `copy_coalesce.zed`.
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, fits_i32, gi, si};
+import if_convert.{x64_count_val_uses};
+import inst.{OP, REG, X64Inst, inst_ri};
+import ir.{IR, IrFunc, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2};
+import ir_dom.{DomTree, ir_dom_dominates};
+import isa_tiers.{FEAT, isa_has_features};
+import liveness.{LiveInfo, call_out_stack_slots, is_cold_preserving_call};
+import lower_bigint.{BI_RELOC};
+import x64_peephole.{
+    PeepDecStream,
+    PeepPinInfo,
+    X64PeepOut,
+    peep_build_pin_info,
+    peep_decode_with_pcs,
+    peep_reencode_and_remap,
+};
+import x64_v2_opt_helpers.{
+    V2_K,
+    v2_can_rename_inst,
+    v2_compute_live_after_32,
+    v2_get_x,
+    v2_has_bwd_cand,
+    v2_inst_use_def,
+    v2_is_comm_op,
+    v2_is_fp,
+    v2_peep_rbp_dse_and_ebb,
+    v2_rbit,
+    v2_si_x,
+    v2_xbit,
+};
+
+// --- 1. Intra-Block Backward Copy Coalescing & Commutative Accumulator Flipping ---
+
+local is_pure_full_def(ins: X64Inst, r: int, is_x: bool) -> bool {
+    op = ins.op;
+    if is_x {
+        ins.dst == r
+            && (op == OP[#movsd_load]
+                || op == OP[#movq_xmm_gpr]
+                || op == OP[#cvtsi2sd]
+                || op == OP[#xorpd] && ins.src == r
+                || (op == OP[#movsd_rr] || op == OP[#sqrtsd]) && ins.src != r)
+    } else {
+        ins.dst == r
+            && (op == OP[#mov_ri32]
+                || op == OP[#movabs]
+                || op == OP[#mov_eax_imm32]
+                || (op == OP[#xor_rr] || op == EXT_OP[#xor32_rr]) && ins.src == r
+                || (op == OP[#mov_rr]
+                    || op == OP[#load_mem]
+                    || op == OP[#lea_mem]
+                    || op >= OP[#popcnt] && op <= OP[#tzcnt]
+                    || op >= EXT_OP[#bmi_blsi] && op <= EXT_OP[#bmi_rorx])
+                    && ins.src != r
+                || (op == OP[#load_sib]
+                    || op == EXT_OP[#lea_sib]
+                    || op == EXT_OP[#bmi_andn]
+                    || op == EXT_OP[#bmi_bzhi])
+                    && ins.src != r
+                    && ins.src2 != r
+                || op == OP[#cvttsd2si]
+                || op == OP[#movq_gpr_xmm])
+    }
+}
+
+local rename_op_reg(ins: X64Inst, old_r: int, new_r: int, is_x: bool, dst_only: bool) -> X64Inst {
+    op = ins.op;
+    if is_x {
+        z_x = op == OP[#xorpd] && ins.dst == old_r && ins.src == old_r;
+        dx = op >= OP[#addsd] && op <= OP[#cvtsi2sd]
+            || op == OP[#movq_xmm_gpr]
+            || op == OP[#movsd_rr]
+            || op == OP[#movsd_load]
+            || op == OP[#xorpd];
+        sx = op >= OP[#addsd] && op <= OP[#ucomisd]
+            || op == OP[#cvttsd2si]
+            || op == OP[#movq_gpr_xmm]
+            || op == OP[#movsd_rr]
+            || op == OP[#movsd_store]
+            || op == OP[#xorpd];
+        ins with {
+            dst = if dx && ins.dst == old_r then new_r else ins.dst,
+            src = if (z_x || !dst_only && sx) && ins.src == old_r then new_r else ins.src,
+        }
+    } else if op == OP[#mov_eax_imm32] && ins.dst == old_r {
+        if ins.imm >= 0 && fits_i32(ins.imm) then inst_ri(OP[#mov_ri32], new_r, ins.imm) else inst_ri(
+            OP[#movabs],
+            new_r,
+            ins.imm,
+        )
+    } else if dst_only {
+        zg = (op == OP[#xor_rr] || op == EXT_OP[#xor32_rr]) && ins.dst == old_r && ins.src == old_r;
+        ins with { dst = if ins.dst == old_r then new_r else ins.dst, src = if zg then new_r else ins.src }
+    } else {
+        dg = !(op >= OP[#addsd] && op <= OP[#cvtsi2sd]
+            || op == OP[#movq_xmm_gpr]
+            || op == OP[#movsd_rr]
+            || op == OP[#movsd_load]
+            || op == OP[#movsd_rip]
+            || op == OP[#xorpd]);
+        sg = op <= OP[#mov_rr]
+            || op == OP[#cmovcc]
+            || op == OP[#load_mem]
+            || op == OP[#store_mem]
+            || op == OP[#lea_mem]
+            || op == OP[#load_sib]
+            || op == OP[#cvtsi2sd]
+            || op == OP[#movq_xmm_gpr]
+            || op == OP[#movsd_load]
+            || op >= OP[#popcnt] && op <= OP[#tzcnt]
+            || op >= EXT_OP[#lea_sib] && op <= EXT_OP[#bmi_rorx]
+            || op == EXT_OP[#xor32_rr];
+        s2 = op == OP[#load_sib]
+            || op == EXT_OP[#lea_sib]
+            || op == EXT_OP[#bmi_andn]
+            || op == EXT_OP[#bmi_bzhi];
+        ins with {
+            dst = if dg && ins.dst == old_r then new_r else ins.dst,
+            src = if sg && ins.src == old_r then new_r else ins.src,
+            src2 = if s2 && ins.src2 == old_r then new_r else ins.src2,
+        }
+    }
+}
+
+local try_bwd_one(out: [X64Inst], kp: [int], pi: PeepPinInfo, k: int, dst: int, src: int, is_x: bool) -> (
+    [X64Inst],
+    [int],
+    bool,
+) {
+    db = if is_x then v2_xbit(dst) else v2_rbit(dst);
+    sc = loop step {
+        initial .mode = 0;
+        initial .def_j = -1;
+        initial .stop = false;
+        while step < V2_K[#max_bwd] && k - 1 - step >= 0 && !stop;
+        j = k - 1 - step;
+        if gi(pi.is_lbl, j + 1, 0) != 0 {
+            stop' = true;
+        } else if gi(kp, j, 0) != 0 {
+            ins = v2_get_x(out, j);
+            (iu, id) = v2_inst_use_def(ins);
+            if gi(pi.pinned, j, 0) != 0 || !v2_can_rename_inst(ins, src, dst, is_x) {
+                stop' = true;
+            } else if v2_is_comm_op(ins.op, is_x) && ins.dst == src && ins.src == dst {
+                (mode', def_j', stop') = (2, j, true);
+            } else if is_pure_full_def(ins, src, is_x) {
+                (mode', def_j', stop') = (1, j, true);
+            } else if bitAnd(bitOr(iu, id), db) != 0 {
+                stop' = true;
+            };
+        };
+    };
+    if sc.mode == 0 { (out, kp, false) } else {
+        (dj, di) = (sc.def_j, v2_get_x(out, sc.def_j));
+        o1 = if sc.mode == 2 { v2_si_x(out, dj, di with { dst = dst, src = src }) } else {
+            v2_si_x(out, dj, rename_op_reg(di, src, dst, is_x, true))
+        };
+        drop_d = sc.mode == 1 && (di.op == OP[#mov_rr] || di.op == OP[#movsd_rr]) && di.src == dst;
+        o2 = loop t {
+            initial .oo = o1;
+            while dj + 1 + t < k;
+            idx = dj + 1 + t;
+            if gi(kp, idx, 0) != 0 {
+                oo' = v2_si_x(oo, idx, rename_op_reg(v2_get_x(oo, idx), src, dst, is_x, false));
+            };
+        }.oo;
+        kp1 = si(kp, k, 0);
+        (o2, if drop_d then si(kp1, dj, 0) else kp1, true)
+    }
+}
+
+/// Runs exact-liveness intra-block backward GPR & XMM copy coalescing and commutative accumulator flipping.
+v2_peep_backward_coalesce(ds: PeepDecStream, pi: PeepPinInfo, u: X64PeepOut) -> (X64PeepOut, int) {
+    if !v2_has_bwd_cand(ds.insts, pi) { (u, 0) } else {
+        (m, la) = (ds.insts.len, v2_compute_live_after_32(ds, pi, u));
+        st = loop k {
+            initial .out = ds.insts;
+            initial .kp = fill_ints(m, 1);
+            initial .sav = 0;
+            while k < m;
+            if gi(kp, k, 0) != 0 && gi(pi.pinned, k, 0) == 0 && gi(pi.is_lbl, k, 0) == 0 {
+                ins = v2_get_x(out, k);
+                is_g = ins.op == OP[#mov_rr]
+                    && ins.dst != ins.src
+                    && !v2_is_fp(ins.dst)
+                    && !v2_is_fp(ins.src);
+                is_x = ins.op == OP[#movsd_rr] && ins.dst != ins.src;
+                src_b = if is_x then v2_xbit(ins.src) else v2_rbit(ins.src);
+                if (is_g || is_x) && bitAnd(gi(la, k, V2_K[#all32]), src_b) == 0 {
+                    (o1, k1, hit) = try_bwd_one(out, kp, pi, k, ins.dst, ins.src, is_x);
+                    if hit {
+                        (out', kp', sav') = (o1, k1, sav + 1);
+                    };
+                };
+            };
+        };
+        if st.sav == 0 { (u, 0) } else {
+            dfix = fill_ints(u.fix_blks.len, 0);
+            match peep_reencode_and_remap(ds, pi, st.kp, st.out, dfix, u, st.sav) {
+                #peepFail -> (u, 0),
+                po -> (po, st.sav),
+            }
+        }
+    }
+}
+
+local run_v2_dec(u: X64PeepOut, mode: int) -> (X64PeepOut, int) {
+    ds = peep_decode_with_pcs(u.code);
+    if !ds.ok { (u, 0) } else {
+        pi = peep_build_pin_info(ds, u.lbl_offs, u.fix_offs, u.rel_offs);
+        if !pi.ok { (u, 0) } else if mode == 0 { v2_peep_rbp_dse_and_ebb(ds, pi, u) } else {
+            v2_peep_backward_coalesce(ds, pi, u)
+        }
+    }
+}
+
+/// Runs Round-2 `[rbp-disp]` DSE/EBB forwarding and exact-liveness backward copy coalescing on [u].
+v2_peep_post_passes(u: X64PeepOut) -> (X64PeepOut, int) {
+    (p1, s1) = run_v2_dec(u, 0);
+    (p2, s2) = run_v2_dec(p1, 1);
+    (p3, s3) = if s1 + s2 > 0 then run_v2_dec(p2, 0) else (p2, 0);
+    (p3, s1 + s2 + s3)
+}
+
+// --- 2. Natural-Loop Pure-Loop Weights for `regalloc.zed` ---
+
+local ra_depth_w(d: int) -> int = if d <= 0 then 1 else if d == 1 then 10 else if d == 2 then 100 else 1000;
+
+local ra_bump(u: [int], v: int, w: int) -> [int] = if v >= 0 && v < u.len { si(u, v, gi(u, v, 0) + w) } else {
+    u
+};
+
+local ra_is_shl_scale(fn: IrFunc, v: int) -> bool {
+    c = if v >= 0 && gi(fn.ops, v, -1) == IR[#shl] && gi(fn.imm, v, 0) == 0 then gi(fn.a1, v, -1) else -1;
+    c >= 0 && gi(fn.ops, c, -1) == IR[#const_i64] && gi(fn.imm, c, 0) >= 1 && gi(fn.imm, c, 0) <= 3
+}
+
+local struct RaLoopCfg { s1: [int], s2: [int], ml: [int], cold: [int], hc: [int] }
+
+local ra_scan_loop_cfg(fn: IrFunc) -> RaLoopCfg {
+    nb = fn.num_blocks;
+    g = loop b {
+        initial .s1 = fill_ints(nb, -1);
+        initial .s2 = fill_ints(nb, -1);
+        initial .ml = fill_ints(nb, -1);
+        initial .cold = fill_ints(nb, 0);
+        initial .hc = fill_ints(nb, 0);
+        while b < nb;
+        (st, bl) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+        fl = loop k {
+            initial .c = false;
+            initial .h = false;
+            while k < bl && !(c && h);
+            (op, im) = (gi(fn.ops, st + k, -1), gi(fn.imm, st + k, 0));
+            cc = (op == IR[#call] || op == IR[#call_word]) && im == BI_RELOC[#ir_cold_call];
+            c' = c || cc;
+            h' = h || cc || ir_is_call(op) && !(op == IR[#call] && im == BI_RELOC[#ir_rc_dup_inline]);
+        };
+        ti = st + bl - 1;
+        op = if bl > 0 then gi(fn.ops, ti, -1) else -1;
+        t1 = if op == IR[#jmp] then gi(fn.a0, ti, -1) else if op == IR[#br_if] then gi(fn.a1, ti, -1) else -1;
+        t2 = if op == IR[#br_if] then gi(fn.a2, ti, -1) else -1;
+        m1 = if t1 >= 0 && t1 <= b && b > gi(ml, t1, -1) then si(ml, t1, b) else ml;
+        ml' = if t2 >= 0 && t2 <= b && b > gi(m1, t2, -1) then si(m1, t2, b) else m1;
+        (s1', s2') = (si(s1, b, t1), si(s2, b, t2));
+        (cold', hc') = (if fl.c then si(cold, b, 1) else cold, if fl.h then si(hc, b, 1) else hc);
+    };
+    RaLoopCfg(s1: g.s1, s2: g.s2, ml: g.ml, cold: g.cold, hc: g.hc)
+}
+
+local ra_mark_natural_loops(nb: int, g: RaLoopCfg) -> ([int], [int]) {
+    lp = loop h {
+        initial .dp = fill_ints(nb, 0);
+        initial .pr = fill_ints(nb, 0);
+        initial .vis = fill_ints(nb, 0);
+        while h < nb;
+        ml = gi(g.ml, h, -1);
+        if ml >= h {
+            sid = h + 1;
+            vis' = loop it {
+                initial .v = si(vis, h, sid);
+                initial chg = true;
+                while chg && it < 4;
+                sw = loop k {
+                    initial .vv = v;
+                    initial .ch = false;
+                    while ml - k > h;
+                    u = ml - k;
+                    (a, c) = (gi(g.s1, u, -1), gi(g.s2, u, -1));
+                    hit = gi(vv, u, 0) != sid
+                        && (a >= h && gi(vv, a, 0) == sid || c >= h && gi(vv, c, 0) == sid);
+                    (vv', ch') = if hit then (si(vv, u, sid), true) else (vv, ch);
+                };
+                (v', chg') = (sw.vv, sw.ch);
+            }.v;
+            is_p = loop k {
+                initial .p = true;
+                while h + k <= ml && p;
+                p' = gi(vis', h + k, 0) != sid || gi(g.hc, h + k, 0) == 0;
+            }.p;
+            up = loop k {
+                initial .d = dp;
+                initial .q = pr;
+                while h + k <= ml;
+                if gi(vis', h + k, 0) == sid {
+                    (d', q') = (si(d, h + k, gi(d, h + k, 0) + 1), if is_p then si(q, h + k, 1) else q);
+                };
+            };
+            (dp', pr') = (up.d, up.q);
+        };
+    };
+    (lp.dp, lp.pr)
+}
+
+/// Computes natural-loop depth, cold-call flags, pure call-free loop flags, and weighted use counts.
+ra_compute_loop_use_weights(fn: IrFunc, vblk: [int]) -> ([int], [int], [int], [int]) {
+    (n, g) = (fn.ops.len, ra_scan_loop_cfg(fn));
+    (dp, pr) = ra_mark_natural_loops(fn.num_blocks, g);
+    u1 = loop i {
+        initial .u = fill_ints(n, 0);
+        while i < n;
+        (op, b, u0, u1v) = (gi(fn.ops, i, -1), gi(vblk, i, 0), gi(fn.a0, i, -1), gi(fn.a1, i, -1));
+        w0 = if gi(g.cold, b, 0) != 0 then 1 else ra_depth_w(gi(dp, b, 0));
+        w = if gi(pr, b, 0) != 0 then w0 * 4 else w0;
+        is_m = op == IR[#load_i64] || op == IR[#store_i64] || op == IR[#load_f64] || op == IR[#store_f64];
+        sib0 = op == IR[#add] && gi(fn.imm, i, 0) == 0 && ra_is_shl_scale(fn, u1v);
+        sib1 = op == IR[#add] && gi(fn.imm, i, 0) == 0 && !sib0 && ra_is_shl_scale(fn, u0);
+        ua = if ir_uses_a0(op) then ra_bump(u, u0, if is_m || sib0 then w * 3 else w) else u;
+        ub = if ir_uses_a1(op) then ra_bump(ua, u1v, if sib1 then w * 3 else w) else ua;
+        uc0 = if ir_uses_a2(op) then ra_bump(ub, gi(fn.a2, i, -1), w) else ub;
+        u' = if op == IR[#jmp] {
+            (ps, pl, pw) = (gi(fn.a1, i, 0), gi(fn.a2, i, 0), if u0 <= b then w * 2 else w);
+            loop k {
+                initial .x = uc0;
+                while k < pl;
+                x' = ra_bump(x, gi(fn.phi_srcs, ps + k, -1), pw);
+            }.x
+        } else { uc0 };
+    }.u;
+    uses = loop k {
+        initial .u = u1;
+        while k < fn.call_args.len;
+        u' = ra_bump(u, gi(fn.call_args, k, -1), 1);
+    }.u;
+    (uses, dp, g.cold, pr)
+}
+
+// --- 3. Call-Crossing Non-Zero `const_f64` Loop-Preheader Rematerialization ---
+
+/// Prefix sums of real call barriers in [fn] (excluding inline RC dup/drop/cold-preserving calls).
+cc_call_barrier_psum(fn: IrFunc) -> [int] {
+    uses = x64_count_val_uses(fn);
+    no_fma = !isa_has_features(fn.host_features, bitOr(FEAT[#avx], FEAT[#fma]));
+    loop i {
+        initial .ps = [0];
+        initial cur = 0;
+        while i < fn.ops.len;
+        (op, im) = (gi(fn.ops, i, -1), gi(fn.imm, i, 0));
+        bi_d = !fn.cryptosafe && im == BI_RELOC[#ir_int_checked] && (op == IR[#div] || op == IR[#mod]);
+        rc_k = op == IR[#call]
+            && gi(fn.a2, i, 0) == 1
+            && gi(uses, i, 1) == 0
+            && (im == BI_RELOC[#ir_rc_drop_inline] || im == BI_RELOC[#ir_int_rc_guard]);
+        cold = im == BI_RELOC[#ir_cold_call]
+            && is_cold_preserving_call(fn, i, op, im, call_out_stack_slots(fn, i));
+        skip = !fn.cryptosafe && (op == IR[#call] && im == BI_RELOC[#ir_rc_dup_inline] || rc_k || cold);
+        cur' = cur + (if ir_is_call(op) && !skip || op == IR[#fma] && no_fma || bi_d then 1 else 0);
+        ps*.push(cur');
+    }.ps
+}
+
+local cc_find_loop_preheader(
+    fn: IrFunc,
+    dom: DomTree,
+    ml: [int],
+    csum: [int],
+    def_b: int,
+    u_lo: int,
+    u_hi: int,
+    fu: int,
+    lu: int,
+) -> int {
+    nb = fn.num_blocks;
+    inner = loop h {
+        initial .bh = -1;
+        initial .bm = nb;
+        while h <= u_lo;
+        mh = gi(ml, h, -1);
+        if mh >= u_hi && mh - h < bm - bh {
+            (bh', bm') = (h, mh);
+        };
+    };
+    if inner.bh <= 0 { -1 } else {
+        (l_st, l_end) = (
+            gi(fn.block_start, inner.bh, 0),
+            gi(fn.block_start, inner.bm, 0) + gi(fn.block_len, inner.bm, 0) - 1,
+        );
+        if fu < l_st || lu > l_end || gi(csum, l_end, 0) != gi(csum, l_st, 0) { -1 } else {
+            loop k {
+                initial .f = -1;
+                while k < inner.bh && f < 0;
+                b = inner.bh - 1 - k;
+                (bs, bl) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+                ti = bs + bl - 1;
+                if b != def_b
+                    && bl > 0
+                    && ir_dom_dominates(dom, b, inner.bh)
+                    && ir_dom_dominates(dom, b, u_lo)
+                    && ir_dom_dominates(dom, b, u_hi)
+                    && gi(csum, l_end, 0) == gi(csum, ti, 0) {
+                    ins_p = if gi(fn.ops, ti, -1) == IR[#br_if]
+                        && ti > bs
+                        && gi(fn.ops, ti - 1, -1) == IR[#cmp] then ti - 1 else ti;
+                    f' = if gi(fn.ops, ins_p, -1) > IR[#block_param] then ins_p else -1;
+                };
+            }.f
+        }
+    }
+}
+
+/// Plans sinking call-crossing non-zero `const_f64` constants into call-free inner-loop preheaders.
+cc_plan_loop_f64_remat(
+    ctx: (IrFunc, [int], DomTree, [int], LiveInfo, [int]),
+    sp_arrs: ([int], [int], [int], [int]),
+    plan0: ([int], [int], [int], int),
+) -> ([int], [int], [int], int) {
+    (fn, vblk, dom, taint, live, csum) = ctx;
+    (ublk, first_u, last_u, wiped) = sp_arrs;
+    (hd0, nx0, dead0, cnt0) = plan0;
+    (n, nb) = (fn.ops.len, fn.num_blocks);
+    ml = loop b {
+        initial .m = fill_ints(nb, -1);
+        while b < nb;
+        ti = gi(fn.block_start, b, 0) + gi(fn.block_len, b, 0) - 1;
+        op = gi(fn.ops, ti, -1);
+        t1 = if op == IR[#jmp] then gi(fn.a0, ti, -1) else if op == IR[#br_if] then gi(fn.a1, ti, -1) else -1;
+        t2 = if op == IR[#br_if] then gi(fn.a2, ti, -1) else -1;
+        m1 = if t1 >= 0 && t1 <= b && b > gi(m, t1, -1) then si(m, t1, b) else m;
+        m' = if t2 >= 0 && t2 <= b && b > gi(m1, t2, -1) then si(m1, t2, b) else m1;
+    }.m;
+    res = loop c {
+        initial .hd = hd0;
+        initial .nx = nx0;
+        initial .dead = dead0;
+        initial .cnt = cnt0;
+        while c < n;
+        (fu, lu) = (gi(first_u, c, n), gi(last_u, c, -1));
+        if gi(dead, c, 0) == 0
+            && gi(fn.ops, c, -1) == IR[#const_f64]
+            && gi(fn.imm, c, 0) != 0
+            && fu <= lu
+            && gi(taint, c, 1) + gi(wiped, c, 0) == 0
+            && gi(live.crosses_call, c, 0) != 0 {
+            (u_lo, u_hi, db) = (gi(vblk, fu, -1), gi(vblk, lu, -1), gi(vblk, c, -1));
+            if u_lo > 0 && u_lo != db && gi(ublk, c, -1) != db {
+                ph = cc_find_loop_preheader(fn, dom, ml, csum, db, u_lo, u_hi, fu, lu);
+                if ph >= 0 {
+                    (nx', hd', dead', cnt') = (
+                        si(nx, c, gi(hd, ph, -1)),
+                        si(hd, ph, c),
+                        si(dead, c, 1),
+                        cnt + 1,
+                    );
+                };
+            };
+        };
+    };
+    (res.hd, res.nx, res.dead, res.cnt)
+}

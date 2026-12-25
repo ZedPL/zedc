@@ -4,14 +4,14 @@
 //! Pure module (`PortCaps = []`). Never modifies `@cryptosafe` functions or `#secret`-tainted ops, checks SSA
 //! dominance on every rewrite, and gates all IR edits via `ir_validate`.
 
+PortCaps = [];
+
 import bytes_util.{fill_ints, gi, si};
-import if_convert.{x64_count_val_uses};
-import ir.{IR, IrFunc, TY, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
 import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
 import ir_validate.{ir_build_block_map, ir_propagate_secret, ir_validate};
-import isa_tiers.{FEAT, isa_has_features};
-import liveness.{LiveInfo, call_out_stack_slots, compute_liveness, is_cold_preserving_call};
-import lower_bigint.{BI_RELOC};
+import liveness.{LiveInfo, compute_liveness};
+import x64_v2_opt_helpers_ext.{cc_call_barrier_psum, cc_plan_loop_f64_remat};
 
 local CK = { #multi -> -2, #max_iter -> 8 };
 
@@ -64,27 +64,6 @@ local is_c64(fn: IrFunc, taint: [int], v: int, want: int) -> bool = v >= 0
     && gi(fn.ops, v, -1) == IR[#const_i64]
     && gi(fn.imm, v, 0) == want
     && gi(taint, v, 1) == 0;
-
-local call_barrier_psum(fn: IrFunc) -> [int] {
-    uses = x64_count_val_uses(fn);
-    no_fma = !isa_has_features(fn.host_features, bitOr(FEAT[#avx], FEAT[#fma]));
-    loop i {
-        initial .ps = [0];
-        initial cur = 0;
-        while i < fn.ops.len;
-        (op, im) = (gi(fn.ops, i, -1), gi(fn.imm, i, 0));
-        bi_d = !fn.cryptosafe && im == BI_RELOC[#ir_int_checked] && (op == IR[#div] || op == IR[#mod]);
-        rc_k = op == IR[#call]
-            && gi(fn.a2, i, 0) == 1
-            && gi(uses, i, 1) == 0
-            && (im == BI_RELOC[#ir_rc_drop_inline] || im == BI_RELOC[#ir_int_rc_guard]);
-        cold = im == BI_RELOC[#ir_cold_call]
-            && is_cold_preserving_call(fn, i, op, im, call_out_stack_slots(fn, i));
-        skip = !fn.cryptosafe && (op == IR[#call] && im == BI_RELOC[#ir_rc_dup_inline] || rc_k || cold);
-        cur' = cur + (if ir_is_call(op) && !skip || op == IR[#fma] && no_fma || bi_d then 1 else 0);
-        ps*.push(cur');
-    }.ps
-}
 
 local struct OrdPlan { ord: [int], bs: [int], bl: [int], vm: [int] }
 
@@ -151,8 +130,10 @@ local rebuild_ir(fn: IrFunc, dead: [int], fwd: [int], hd: [int], nx: [int]) -> I
             }.c;
             (a1', a2') = (a1.push(if u2 > 0 then ca.len else 0), a2.push(u2));
         } else {
-            a1*.push(if ir_uses_a1(op) then gi(vm, u1, -1) else u1);
-            a2*.push(if ir_uses_a2(op) then gi(vm, u2, -1) else u2);
+            (a1', a2') = (
+                a1.push(if ir_uses_a1(op) then gi(vm, u1, -1) else u1),
+                a2.push(if ir_uses_a2(op) then gi(vm, u2, -1) else u2),
+            );
         };
     };
     fn with {
@@ -161,7 +142,8 @@ local rebuild_ir(fn: IrFunc, dead: [int], fwd: [int], hd: [int], nx: [int]) -> I
         ops = for oi in ord { gi(fn.ops, oi, 0) },
         types = for oi in ord { gi(fn.types, oi, 0) },
         a0 = for oi in ord {
-            if ir_uses_a0(gi(fn.ops, oi, 0)) then gi(vm, gi(fn.a0, oi, 0), -1) else gi(fn.a0, oi, 0)
+            v0 = gi(fn.a0, oi, 0);
+            if ir_uses_a0(gi(fn.ops, oi, 0)) then gi(vm, v0, -1) else v0
         },
         a1 = st.a1,
         a2 = st.a2,
@@ -272,10 +254,12 @@ local struct UseSpan { ublk: [int], first_u: [int], last_u: [int], wiped: [int] 
 
 local rec_use(sp: UseSpan, v: int, pos: int, blk: int) -> UseSpan = if v < 0 || v >= sp.ublk.len { sp } else {
     cb = gi(sp.ublk, v, -1);
+    fu = gi(sp.first_u, v, pos);
+    lu = gi(sp.last_u, v, -1);
     sp with {
         ublk = si(sp.ublk, v, if cb == -1 || cb == blk then blk else CK[#multi]),
-        first_u = if pos < gi(sp.first_u, v, pos) then si(sp.first_u, v, pos) else sp.first_u,
-        last_u = if pos > gi(sp.last_u, v, -1) then si(sp.last_u, v, pos) else sp.last_u,
+        first_u = if pos < fu then si(sp.first_u, v, pos) else sp.first_u,
+        last_u = if pos > lu then si(sp.last_u, v, pos) else sp.last_u,
     }
 };
 
@@ -301,9 +285,10 @@ local scan_use_spans(fn: IrFunc, vblk: [int]) -> UseSpan {
 
 local run_const_remat(fn: IrFunc, taint: [int]) -> (IrFunc, int) {
     vblk = ir_build_block_map(fn) else #invalidIr -> @sentinel [];
-    if vblk.len != fn.ops.len { (fn, 0) } else {
+    dom = ir_build_dom_tree(fn) else #invalidIr -> @sentinel DomTree(tin: [], tout: []);
+    if vblk.len != fn.ops.len || dom.tin.len != fn.num_blocks { (fn, 0) } else {
         (n, b0) = (fn.ops.len, gi(fn.block_len, 0, 0));
-        (live, sp, csum) = (compute_liveness(fn, vblk), scan_use_spans(fn, vblk), call_barrier_psum(fn));
+        (live, sp, csum) = (compute_liveness(fn, vblk), scan_use_spans(fn, vblk), cc_call_barrier_psum(fn));
         pl = loop k {
             initial .hd = fill_ints(n, -1);
             initial .nx = fill_ints(n, -1);
@@ -320,16 +305,24 @@ local run_const_remat(fn: IrFunc, taint: [int]) -> (IrFunc, int) {
                 in_b = fu >= ubs && fu <= lu && lu < ubs + gi(fn.block_len, ub, 0);
                 f_ok = fop != IR[#block_param] && fop != IR[#param] && fop != IR[#word_hi];
                 if in_b && f_ok && gi(csum, lu, 0) == gi(csum, fu, 0) {
-                    nx' = si(nx, c, gi(hd, fu, -1));
-                    hd' = si(hd, fu, c);
-                    dead' = si(dead, c, 1);
-                    cnt' = cnt + 1;
+                    (nx', hd', dead', cnt') = (
+                        si(nx, c, gi(hd, fu, -1)),
+                        si(hd, fu, c),
+                        si(dead, c, 1),
+                        cnt + 1,
+                    );
                 };
             };
         };
-        if pl.cnt == 0 { (fn, 0) } else {
-            cand = rebuild_ir(fn, pl.dead, fill_ints(n, -1), pl.hd, pl.nx);
-            if ir_validate(cand) is [int] then (cand, pl.cnt) else (fn, 0)
+        sp_a = (sp.ublk, sp.first_u, sp.last_u, sp.wiped);
+        (hd2, nx2, dead2, cnt2) = cc_plan_loop_f64_remat(
+            (fn, vblk, dom, taint, live, csum),
+            sp_a,
+            (pl.hd, pl.nx, pl.dead, pl.cnt),
+        );
+        if cnt2 == 0 { (fn, 0) } else {
+            cand = rebuild_ir(fn, dead2, fill_ints(n, -1), hd2, nx2);
+            if ir_validate(cand) is [int] then (cand, cnt2) else (fn, 0)
         }
     }
 }
@@ -463,11 +456,9 @@ compute_fwd_phi_hints(fn: IrFunc, vblk: [int], live: LiveInfo) -> [int] {
 compute_phi_coalesce_hints_fn(fn: IrFunc) -> PhiCoalesceHints {
     vb = if fn.cryptosafe || !(ir_validate(fn) is [int]) then [] else ir_build_block_map(fn)
         else #invalidIr -> @sentinel [];
-    if vb.len != fn.ops.len then empty_phi_hints(fn.ops.len) else compute_phi_coalesce_hints(
-        fn,
-        vb,
-        compute_liveness(fn, vb),
-    )
+    if vb.len != fn.ops.len { empty_phi_hints(fn.ops.len) } else {
+        compute_phi_coalesce_hints(fn, vb, compute_liveness(fn, vb))
+    }
 }
 
 /// Runs copy/phi forwarding, cheap-constant rematerialization across calls, and PHI coalescing hints.
