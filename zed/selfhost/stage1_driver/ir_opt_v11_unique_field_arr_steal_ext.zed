@@ -1,0 +1,409 @@
+//! Phase-2 dead-owner `s1_box_alloc -> s1_box_set` in-place collapse for standalone `v11` zero-alias unique
+//! struct-field array stealing (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY};
+import ir_dom.{DomTree};
+import ir_validate.{ir_build_block_map, ir_validate};
+import stage1_driver.ir_opt_field_steal_helpers.{fs_emit_raw, fs_is_rc_on};
+import stage1_driver.ir_opt_rc_coalesce.{
+    rc_clear_ops,
+    rc_count_uses,
+    rc_ext_name,
+    rc_find_ext_sym,
+    rc_inst_uses_vreg,
+    rc_push_inst,
+};
+import stage1_driver.ir_opt_sroa_fip_helpers.{fs_local_box_alloc_info};
+import stage1_driver.ir_opt_v11_unique_field_arr_steal_helpers.{
+    UFA_K,
+    UfaCtx,
+    ufa_dead_after,
+    ufa_is_pair_def,
+    ufa_match_take,
+};
+
+local MAX_REBUILD_STEPS = 32;
+
+local struct RebuildPlan {
+    ok: bool,
+    st: int,
+    alloc_i: int,
+    anchor_i: int,
+    nw: int,
+    upd_fps: [int],
+    upd_vals: [int],
+    del: [int],
+}
+
+local struct AllocScan { ok: bool, st_pos: [int], st_val: [int], st_f64: [int], anc: int, drp: int }
+
+local empty_plan() -> RebuildPlan = RebuildPlan(
+    ok: false,
+    st: -1,
+    alloc_i: -1,
+    anchor_i: -1,
+    nw: 0,
+    upd_fps: [],
+    upd_vals: [],
+    del: [],
+);
+
+/// Infers static `(nw, pm)` box metadata for vregs in [f], including loop-carried struct phis.
+local infer_box_layouts(f: IrFunc, en: [Utf8String], fc: int) -> ([int], [int]) {
+    n = f.ops.len;
+    s0 = loop i {
+        initial .nw = fill_ints(n, -1);
+        initial .pm = fill_ints(n, -1);
+        while i < n;
+        (w0, p0) = fs_local_box_alloc_info(f, en, fc, i);
+        if w0 >= 1 && p0 >= 0 {
+            (nw', pm') = (si(nw, i, w0), si(pm, i, p0));
+        };
+    };
+    fin = loop pass {
+        initial .nw = s0.nw;
+        initial .pm = s0.pm;
+        initial .ch = true;
+        while pass < 4 && ch;
+        st = loop i {
+            initial .an = nw;
+            initial .ap = pm;
+            initial .d = false;
+            while i < n;
+            op = gi(f.ops, i, -1);
+            if op == IR[#block_param] && gi(an, i, -1) < 0 {
+                ck = loop p {
+                    initial .wn = -1;
+                    initial .wp = -1;
+                    initial .ok = true;
+                    while p < f.phi_dsts.len && ok;
+                    if gi(f.phi_dsts, p, -1) == i {
+                        src = gi(f.phi_srcs, p, -1);
+                        if src != i {
+                            (sn, sp) = (gi(an, src, -1), gi(ap, src, -1));
+                            if sn >= 1 {
+                                (wn', wp', ok') = if wn < 0 { (sn, sp, true) } else {
+                                    (wn, wp, wn == sn && wp == sp)
+                                };
+                            } else if gi(f.ops, src, -1) != IR[#param] {
+                                ok' = false;
+                            };
+                        };
+                    };
+                };
+                if ck.ok && ck.wn >= 1 {
+                    (an', ap', d') = (si(an, i, ck.wn), si(ap, i, ck.wp), true);
+                };
+            } else if op == IR[#call] && gi(an, i, -1) < 0 && gi(f.a2, i, 0) >= 1 {
+                nm = rc_ext_name(en, fc, gi(f.a0, i, -1));
+                src = gi(f.call_args, gi(f.a1, i, 0), -1);
+                if (nm == "s1_box_set" || nm == "s1_box_clone") && gi(an, src, -1) >= 1 {
+                    (an', ap', d') = (si(an, i, gi(an, src, -1)), si(ap, i, gi(ap, src, -1)), true);
+                };
+            };
+        };
+        (nw', pm', ch') = (st.an, st.ap, st.d);
+    };
+    (fin.nw, fin.pm)
+}
+
+local find_untouched_rc_dup(f: IrFunc, dup_s: int, us: [int], bs: int, v: int, st_i: int) -> int {
+    r = loop ci {
+        initial .cnt = 0;
+        initial .di = -1;
+        initial .other = false;
+        while ci < f.ops.len && !other;
+        if ci != st_i && rc_inst_uses_vreg(f, ci, v) {
+            if ci >= bs && ci < st_i && fs_is_rc_on(f, ci, dup_s, v) && gi(us, ci, 1) == 0 {
+                (cnt', di') = (cnt + 1, ci);
+            } else {
+                other' = true;
+            };
+        };
+    };
+    if !r.other && r.cnt == 1 then r.di else -1
+}
+
+/// Scans block [b] after `s1_box_alloc` [ai] for full slot initialization and dead-owner `s1_rc_drop(st)`.
+local scan_alloc_init_drop(cx: UfaCtx, b: int, ai: int, st: int, nw: int) -> AllocScan {
+    (f, bs, bl) = (cx.f, gi(cx.f.block_start, b, 0), gi(cx.f.block_len, b, 0));
+    sc = loop k {
+        initial .ok = true;
+        initial .sp = fill_ints(nw, -1);
+        initial .sv = fill_ints(nw, -1);
+        initial .sf = fill_ints(nw, 0);
+        initial .anc = -1;
+        initial .drp = -1;
+        initial .seen_a = false;
+        while ai + 1 + k < bs + bl && ok;
+        (ci, op) = (ai + 1 + k, gi(f.ops, ai + 1 + k, -1));
+        u_ai = rc_inst_uses_vreg(f, ci, ai);
+        is_st = u_ai
+            && (op == IR[#store_i64] || op == IR[#store_f64])
+            && gi(f.a0, ci, -1) == ai
+            && gi(f.a1, ci, -1) != ai
+            && gi(f.secret, ci, 0) == 0;
+        (off, fp) = (gi(f.imm, ci, -1), gi(f.imm, ci, -1) div UFA_K[#wb]);
+        good_st = is_st && !seen_a && off >= 0 && fp * UFA_K[#wb] == off && fp < nw && gi(sp, fp, -1) < 0;
+        ok1 = !is_st || good_st;
+        if good_st {
+            (sp', sv', sf', anc') = (
+                si(sp, fp, ci),
+                si(sv, fp, gi(f.a1, ci, -1)),
+                si(sf, fp, if op == IR[#store_f64] then 1 else 0),
+                ci,
+            );
+        } else if u_ai && !is_st {
+            seen_a' = true;
+        };
+        u_st = rc_inst_uses_vreg(f, ci, st);
+        is_dr = u_st
+            && drp < 0
+            && cx.drp_s >= 0
+            && fs_is_rc_on(f, ci, cx.drp_s, st)
+            && gi(cx.us, ci, 1) == 0
+            && ufa_dead_after(f, cx.vb, b, ci, st);
+        if is_dr {
+            drp' = ci;
+        };
+        ok' = ok1 && (!u_st || drp < 0);
+    };
+    no_mid = sc.drp > sc.anc
+        && !loop j {
+            initial .u = false;
+            while sc.anc + 1 + j < sc.drp && !u;
+            u' = rc_inst_uses_vreg(f, sc.anc + 1 + j, st);
+        }.u;
+    AllocScan(
+        ok: sc.ok && sc.anc >= 0 && sc.drp >= 0 && no_mid,
+        st_pos: sc.sp,
+        st_val: sc.sv,
+        st_f64: sc.sf,
+        anc: sc.anc,
+        drp: sc.drp,
+    )
+}
+
+local has_oob_st_load(f: IrFunc, st: int, nw: int) -> bool = loop i {
+    initial .bad = false;
+    while i < f.ops.len && !bad;
+    op = gi(f.ops, i, -1);
+    if (op == IR[#load_i64] || op == IR[#load_f64]) && gi(f.a0, i, -1) == st {
+        bad' = gi(f.imm, i, 0) >= nw * UFA_K[#wb];
+    };
+}.bad;
+
+local classify_rebuild_slots(
+    cx: UfaCtx,
+    idup_s: int,
+    bs: int,
+    bl: int,
+    ai: int,
+    st: int,
+    nw: int,
+    pm: int,
+    stm: int,
+    sc: AllocScan,
+) -> (bool, [int], [int], [int]) {
+    f = cx.f;
+    cl = loop k {
+        initial .ok = true;
+        initial .ufps: [int] = [];
+        initial .uvals: [int] = [];
+        initial .del = si(si(fill_ints(f.ops.len, 0), ai, 1), sc.drp, 1);
+        while k < nw && ok;
+        (si_k, sv_k, is_f) = (gi(sc.st_pos, k, -1), gi(sc.st_val, k, -1), gi(sc.st_f64, k, 0) != 0);
+        if si_k < 0 || sv_k == st || sv_k == ai {
+            ok' = false;
+        } else {
+            d1 = if si_k != sc.anc then si(del, si_k, 1) else del;
+            is_copy = bitAnd(shr(stm, k), 1) == 0
+                && sv_k >= 0
+                && (gi(f.ops, sv_k, -1) == IR[#load_i64] || gi(f.ops, sv_k, -1) == IR[#load_f64])
+                && gi(f.a0, sv_k, -1) == st
+                && gi(f.imm, sv_k, -1) == k * UFA_K[#wb];
+            is_rc = bitAnd(shr(pm, k), 1) != 0;
+            if is_copy && !is_rc {
+                has_id = loop j {
+                    initial .h = false;
+                    while bs + j < bs + bl && !h;
+                    h' = idup_s >= 0 && fs_is_rc_on(f, bs + j, idup_s, sv_k)
+                        || fs_is_rc_on(f, bs + j, cx.dup_s, sv_k);
+                }.h;
+                (ok', del') = (!has_id, d1);
+            } else if is_copy && is_rc {
+                dk = find_untouched_rc_dup(f, cx.dup_s, cx.us, bs, sv_k, si_k);
+                (ok', del') = if dk >= 0 then (true, si(d1, dk, 1)) else (false, d1);
+            } else if is_f || gi(f.types, sv_k, -1) != TY[#i64] {
+                ok' = false;
+            } else {
+                (ufps', uvals', del') = (ufps.push(k), uvals.push(sv_k), d1);
+            };
+        };
+    };
+    (cl.ok, cl.ufps, cl.uvals, cl.del)
+}
+
+local plan_one_rebuild(
+    cx: UfaCtx,
+    idup_s: int,
+    bnw: [int],
+    bpm: [int],
+    b: int,
+    ai: int,
+    st: int,
+    stm: int,
+) -> RebuildPlan {
+    f = cx.f;
+    (nw, pm) = fs_local_box_alloc_info(f, cx.en, cx.fc, ai);
+    (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+    is_par = gi(bnw, st, -1) != nw && gi(f.ops, st, -1) == IR[#param];
+    layout_ok = nw >= 1
+        && pm >= 0
+        && shr(stm, nw) == 0
+        && bitAnd(pm, stm) == stm
+        && !ufa_is_pair_def(f, cx.en, cx.fc, st)
+        && gi(f.secret, ai, 0) == 0
+        && (gi(bnw, st, -1) == nw && gi(bpm, st, -1) == pm || is_par && !has_oob_st_load(f, st, nw));
+    if !layout_ok { empty_plan() } else {
+        sc = scan_alloc_init_drop(cx, b, ai, st, nw);
+        if !sc.ok { empty_plan() } else {
+            (cok, ufps, uvals, del) = classify_rebuild_slots(cx, idup_s, bs, bl, ai, st, nw, pm, stm, sc);
+            par_ok = !is_par
+                || ufps.len
+                    == loop k {
+                        initial .c = 0;
+                        while k < ufps.len;
+                        c' = c + bitAnd(shr(stm, gi(ufps, k, 0)), 1);
+                    }.c;
+            if cok && ufps.len >= 1 && par_ok {
+                RebuildPlan(
+                    ok: true,
+                    st:,
+                    alloc_i: ai,
+                    anchor_i: sc.anc,
+                    nw:,
+                    upd_fps: ufps,
+                    upd_vals: uvals,
+                    del:,
+                )
+            } else { empty_plan() }
+        }
+    }
+}
+
+local apply_rebuild_plan(f: IrFunc, set_s: int, pl: RebuildPlan) -> IrFunc {
+    (n, nb, m_cnt, emit_n) = (f.ops.len, f.num_blocks, pl.upd_fps.len, 1 + 2 * pl.upd_fps.len);
+    comp = loop b {
+        initial .vm = fill_ints(n, -1);
+        initial .nbs = fill_ints(nb, 0);
+        initial .nbl = fill_ints(nb, 0);
+        initial .pos = 0;
+        initial .fin_v = -1;
+        while b < nb;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        inn = loop k {
+            initial .m = vm;
+            initial .p = pos;
+            initial .fv = fin_v;
+            while k < bl;
+            i = bs + k;
+            if i == pl.anchor_i {
+                (m', p', fv') = (m, p + emit_n, p + emit_n - 1);
+            } else if gi(pl.del, i, 0) == 0 {
+                (m', p') = (si(m, i, p), p + 1);
+            };
+        };
+        (vm', nbs', nbl', pos', fin_v') = (inn.m, si(nbs, b, pos), si(nbl, b, inn.p - pos), inn.p, inn.fv);
+    };
+    vm = si(comp.vm, pl.alloc_i, comp.fin_v);
+    loop b {
+        initial .acc = rc_clear_ops(f) with { block_start = comp.nbs, block_len = comp.nbl };
+        while b < nb;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        acc' = loop k {
+            initial .a = acc;
+            while k < bl;
+            i = bs + k;
+            if i == pl.anchor_i {
+                (a0, v_nw) = fs_emit_raw(a, IR[#const_i64], 0, 0, 0, pl.nw);
+                ch = loop m {
+                    initial .ca = a0;
+                    initial .cur = gi(vm, pl.st, pl.st);
+                    while m < m_cnt;
+                    (c1, v_fp) = fs_emit_raw(ca, IR[#const_i64], 0, 0, 0, gi(pl.upd_fps, m, 0));
+                    vv = gi(vm, gi(pl.upd_vals, m, 0), 0);
+                    c2 = c1 with { call_args = c1.call_args.push(cur).push(v_nw).push(v_fp).push(vv) };
+                    (ca', cur') = fs_emit_raw(c2, IR[#call], set_s, c1.call_args.len, 4, 0);
+                };
+                a' = ch.ca;
+            } else if gi(pl.del, i, 0) == 0 {
+                a' = rc_push_inst(f, vm, a, i);
+            };
+        }.a;
+    }.acc
+}
+
+/// Phase-2 collapse of dead-owner `s1_box_alloc` rebuilds for boxes that had fields stolen in Phase 1.
+ufa_run_rebuild_collapse(
+    f0: IrFunc,
+    en: [Utf8String],
+    fc: int,
+    dup_s: int,
+    drp_s: int,
+    set_s: int,
+) -> IrFunc = if set_s < 0 { f0 } else {
+    idup_s = rc_find_ext_sym(en, fc, "s1_int_dup");
+    ed = DomTree(tin: [], tout: []);
+    loop step {
+        initial .cur = f0;
+        initial .go = true;
+        while step < MAX_REBUILD_STEPS && go;
+        match ir_build_block_map(cur) {
+            #invalidIr -> {
+                go' = false;
+            },
+            vb -> {
+                cx = UfaCtx(f: cur, en:, fc:, vb:, dom: ed, pc: [], us: rc_count_uses(cur), dup_s:, drp_s:);
+                (bnw, bpm) = infer_box_layouts(cur, en, fc);
+                sm = loop i {
+                    initial .m = fill_ints(cur.ops.len, 0);
+                    while i < cur.ops.len;
+                    (is_tk, tb, tfp) = ufa_match_take(cur, en, fc, i);
+                    if is_tk && tb >= 0 && tb < m.len && tfp >= 0 && tfp < UFA_K[#max_fp] {
+                        m' = si(m, tb, bitOr(gi(m, tb, 0), shl(1, tfp)));
+                    };
+                }.m;
+                hit = loop ai {
+                    initial .pl = empty_plan();
+                    while ai < cur.ops.len && !pl.ok;
+                    (nw0, pm0) = fs_local_box_alloc_info(cur, en, fc, ai);
+                    if nw0 >= 1 && pm0 >= 0 {
+                        b = gi(vb, ai, -1);
+                        pl' = loop st {
+                            initial .p = empty_plan();
+                            while st < cur.ops.len && !p.ok;
+                            stm = gi(sm, st, 0);
+                            if stm != 0 {
+                                p' = plan_one_rebuild(cx, idup_s, bnw, bpm, b, ai, st, stm);
+                            };
+                        }.p;
+                    };
+                }.pl;
+                if !hit.ok {
+                    go' = false;
+                } else {
+                    cand = apply_rebuild_plan(cur, set_s, hit);
+                    if ir_validate(cand) is [int] {
+                        cur' = cand;
+                    } else {
+                        go' = false;
+                    };
+                };
+            },
+        };
+    }.cur
+};

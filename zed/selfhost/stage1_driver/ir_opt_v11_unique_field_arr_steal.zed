@@ -1,0 +1,399 @@
+//! Standalone `v22` Zero-Alias Unique Struct-Field Array Stealing (`PortCaps = []`).
+//!
+//! Eliminates `RC == 2` `wtrie` demotion on uniquely-owned struct-field array updates across single-field,
+//! multi-field, cross-block, and loop-carried PHI structs by rewriting proven-sound `load + s1_rc_dup` array
+//! field extractions into `s1_box_take_field` and collapsing dead-owner `s1_box_alloc` rebuilds into in-place
+//! `s1_box_set` chains. Skips `@cryptosafe` functions verbatim and fails closed via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_validate};
+import stage1_driver.ir_opt_field_steal_helpers.{fs_emit_raw, fs_is_non_box_def, fs_is_rc_on};
+import stage1_driver.ir_opt_rc_coalesce.{
+    rc_arg0,
+    rc_clear_ops,
+    rc_count_uses,
+    rc_find_ext_sym,
+    rc_inst_uses_vreg,
+    rc_push_inst,
+};
+import stage1_driver.ir_opt_v11_unique_field_arr_steal_ext.{ufa_run_rebuild_collapse};
+import stage1_driver.ir_opt_v11_unique_field_arr_steal_helpers.{
+    UFA_K,
+    UfaCtx,
+    UfaStealCand,
+    ufa_arr_consumer_ok,
+    ufa_blk_succs,
+    ufa_dead_after,
+    ufa_match_box_set,
+    ufa_match_fast_with_jmp,
+    ufa_match_take,
+    ufa_pre_steal_ok,
+    ufa_pred_counts,
+};
+import stage1_driver.lower_frames.{ExtPool, ext_pool_intern};
+
+local MAX_STEPS = 32;
+
+local empty_cand() -> UfaStealCand = UfaStealCand(ok: false, blk: -1, ld: -1, dup: -1, st: -1, fp: 0);
+
+local post_other_ok(cx: UfaCtx, ci: int, cur: int, fp: int, off: int) -> bool {
+    (f, op) = (cx.f, gi(cx.f.ops, ci, -1));
+    if (op == IR[#load_i64] || op == IR[#load_f64])
+        && gi(f.a0, ci, -1) == cur
+        && gi(f.imm, ci, -1) >= 0
+        && gi(f.imm, ci, -1) != off { true } else if op == IR[#store_i64]
+        && gi(f.a0, ci, -1) == cur
+        && gi(f.a1, ci, -1) != cur
+        && gi(f.imm, ci, -1) >= 0
+        && gi(f.imm, ci, -1) != off { true } else {
+        (is_tk, tk_b, tk_fp) = ufa_match_take(f, cx.en, cx.fc, ci);
+        is_tk && tk_b == cur && tk_fp >= 0 && tk_fp != fp
+    }
+}
+
+/// Scans block [b] from [lo] checking post-steal uses of [cur0] for stolen field [fp].
+local scan_post_blk(cx: UfaCtx, b: int, lo: int, cur0: int, fp: int) -> (bool, bool, int, int) {
+    (f, bs, bl, off) = (cx.f, gi(cx.f.block_start, b, 0), gi(cx.f.block_len, b, 0), fp * UFA_K[#wb]);
+    r = loop j {
+        initial .ok = true;
+        initial .done = false;
+        initial .cur = cur0;
+        initial .jb = -1;
+        while lo + j < bs + bl && ok && !done && jb < 0;
+        ci = lo + j;
+        if rc_inst_uses_vreg(f, ci, cur) {
+            op = gi(f.ops, ci, -1);
+            if cx.drp_s >= 0 && fs_is_rc_on(f, ci, cx.drp_s, cur) && gi(cx.us, ci, 1) == 0 {
+                if ufa_dead_after(f, cx.vb, b, ci, cur) {
+                    done' = true;
+                } else {
+                    ok' = false;
+                };
+            } else {
+                (is_bs, _, fp_s) = ufa_match_box_set(f, cx.en, cx.fc, ci, cur);
+                if is_bs {
+                    if !ufa_dead_after(f, cx.vb, b, ci, cur) {
+                        ok' = false;
+                    } else if fp_s == fp {
+                        done' = true;
+                    } else {
+                        cur' = ci;
+                    };
+                } else if post_other_ok(cx, ci, cur, fp, off) {
+                    ok' = true;
+                } else if op == IR[#jmp] && ci == bs + bl - 1 {
+                    (fw, f_fp, mb, op_v) = ufa_match_fast_with_jmp(cx, ci, cur);
+                    if fw && ufa_dead_after(f, cx.vb, b, ci, cur) {
+                        if f_fp == fp {
+                            done' = true;
+                        } else {
+                            (cur', jb') = (op_v, mb);
+                        };
+                    } else {
+                        ok' = false;
+                    };
+                } else {
+                    ok' = false;
+                };
+            };
+        };
+    };
+    (r.ok, r.done, r.cur, r.jb)
+}
+
+local enq_one(qb: [int], qv: [int], vis: [int], b_dup: int, def_b: int, succ: int, cv: int) -> (
+    bool,
+    [int],
+    [int],
+    [int],
+) = if succ < 0 || succ >= vis.len || succ == b_dup || succ == def_b { (false, qb, qv, vis) } else {
+    prev = gi(vis, succ, -1);
+    if prev == -1 { (true, qb.push(succ), qv.push(cv), si(vis, succ, cv)) } else if prev == cv {
+        (true, qb, qv, vis)
+    } else { (false, qb, qv, vis) }
+};
+
+local enq_out(
+    f: IrFunc,
+    qb: [int],
+    qv: [int],
+    vis: [int],
+    b_dup: int,
+    db: int,
+    cb: int,
+    cv: int,
+    njb: int,
+) -> (bool, [int], [int], [int]) = if njb >= 0 { enq_one(qb, qv, vis, b_dup, db, njb, cv) } else {
+    (s0, s1) = ufa_blk_succs(f, cb);
+    if s0 < 0 { (false, qb, qv, vis) } else {
+        (e1, q1, v1, m1) = enq_one(qb, qv, vis, b_dup, db, s0, cv);
+        if !e1 { (false, q1, v1, m1) } else if s1 >= 0 { enq_one(q1, v1, m1, b_dup, db, s1, cv) } else {
+            (true, q1, v1, m1)
+        }
+    }
+};
+
+/// Exact forward CFG reachability verifying every path after `(b_dup, dup)` kills [st] or restores [fp].
+local post_steal_ok(cx: UfaCtx, b_dup: int, dup: int, st: int, fp: int) -> bool {
+    (ok0, done0, c0, jb0) = scan_post_blk(cx, b_dup, dup + 1, st, fp);
+    if !ok0 { false } else if done0 { true } else {
+        (ie_ok, ie_qb, ie_qv, ie_vis) = enq_out(
+            cx.f,
+            [],
+            [],
+            fill_ints(cx.f.num_blocks, -1),
+            b_dup,
+            gi(cx.vb, c0, -1),
+            b_dup,
+            c0,
+            jb0,
+        );
+        if !ie_ok { false } else {
+            wl = loop h {
+                initial .ok = true;
+                initial .qb = ie_qb;
+                initial .qv = ie_qv;
+                initial .vis = ie_vis;
+                while h < qb.len && ok && qb.len <= UFA_K[#max_wl];
+                (cb, cv) = (gi(qb, h, -1), gi(qv, h, -1));
+                (bok, bdn, nc, njb) = scan_post_blk(cx, cb, gi(cx.f.block_start, cb, 0), cv, fp);
+                if !bok {
+                    ok' = false;
+                } else if !bdn {
+                    (ok', qb', qv', vis') = enq_out(cx.f, qb, qv, vis, b_dup, gi(cx.vb, nc, -1), cb, nc, njb);
+                };
+            };
+            wl.ok && wl.qb.len <= UFA_K[#max_wl]
+        }
+    }
+}
+
+/// Scans [cx.f] for the next fail-closed struct-field array steal candidate starting from [scan].
+local find_next_steal(cx: UfaCtx, scan: int) -> UfaStealCand = loop k {
+    initial .hit = empty_cand();
+    while scan + k < cx.f.ops.len && !hit.ok;
+    (f, di) = (cx.f, scan + k);
+    is_dup = gi(f.ops, di, -1) == IR[#call]
+        && gi(f.a0, di, -1) == cx.dup_s
+        && gi(f.a2, di, 0) == 1
+        && gi(cx.us, di, 1) == 0
+        && gi(f.secret, di, 0) == 0;
+    ld = if is_dup then rc_arg0(f, di) else -1;
+    st = if ld >= 0
+        && gi(f.ops, ld, -1) == IR[#load_i64]
+        && gi(f.types, ld, -1) == TY[#i64]
+        && gi(f.secret, ld, 0) == 0 then gi(f.a0, ld, -1) else -1;
+    (b_dup, off) = (gi(cx.vb, di, -1), gi(f.imm, ld, -1));
+    fp = off div UFA_K[#wb];
+    pre = st >= 0
+        && b_dup >= 0
+        && off >= 0
+        && fp * UFA_K[#wb] == off
+        && fp < UFA_K[#max_fp]
+        && !fs_is_non_box_def(f, cx.en, cx.fc, st);
+    if pre
+        && ufa_pre_steal_ok(cx, b_dup, di, st, fp)
+        && ufa_arr_consumer_ok(cx, ld, di, b_dup, st, off)
+        && post_steal_ok(cx, b_dup, di, st, fp) {
+        hit' = UfaStealCand(ok: true, blk: b_dup, ld:, dup: di, st:, fp:);
+    };
+}.hit;
+
+/// Core `v11` zero-alias unique struct-field array stealing implementation using pre-resolved symbol IDs.
+local map_vsel(v: int, ut: bool, ld: int, tk_v: int, vm: [int]) -> int = if ut && v == ld { tk_v } else {
+    gi(vm, v, v)
+};
+
+local push_inst_sel(f: IrFunc, vm: [int], acc: IrFunc, idx: int, ut: bool, ld: int, tk_v: int) -> IrFunc {
+    (op, u0, u1, u2) = (gi(f.ops, idx, 0), gi(f.a0, idx, 0), gi(f.a1, idx, 0), gi(f.a2, idx, 0));
+    (ca, jm) = (ir_uses_call_args(op), op == IR[#jmp]);
+    acc with {
+        ops = acc.ops.push(op),
+        types = acc.types.push(gi(f.types, idx, 0)),
+        a0 = acc.a0.push(if ir_uses_a0(op) then map_vsel(u0, ut, ld, tk_v, vm) else u0),
+        a1 = acc.a1.push(
+            if ca { if u2 > 0 then acc.call_args.len else 0 } else if jm {
+                if u2 > 0 then acc.phi_dsts.len else 0
+            } else if ir_uses_a1(op) { map_vsel(u1, ut, ld, tk_v, vm) } else { u1 },
+        ),
+        a2 = acc.a2.push(
+            if ca || jm { u2 } else if ir_uses_a2(op) { map_vsel(u2, ut, ld, tk_v, vm) } else { u2 },
+        ),
+        imm = acc.imm.push(gi(f.imm, idx, 0)),
+        secret = acc.secret.push(gi(f.secret, idx, 0)),
+        call_args = if ca {
+            loop k {
+                initial .o = acc.call_args;
+                while k < u2;
+                o' = o.push(map_vsel(gi(f.call_args, u1 + k, -1), ut, ld, tk_v, vm));
+            }.o
+        } else { acc.call_args },
+        phi_dsts = if jm {
+            loop k {
+                initial .o = acc.phi_dsts;
+                while k < u2;
+                o' = o.push(gi(vm, gi(f.phi_dsts, u1 + k, -1), -1));
+            }.o
+        } else { acc.phi_dsts },
+        phi_srcs = if jm {
+            loop k {
+                initial .o = acc.phi_srcs;
+                while k < u2;
+                o' = o.push(map_vsel(gi(f.phi_srcs, u1 + k, -1), ut, ld, tk_v, vm));
+            }.o
+        } else { acc.phi_srcs },
+    }
+}
+
+/// Applies one Phase-1 steal rewrite (`load + dup` -> `const_i64(fp) + s1_box_take_field(st, fp)`).
+local rewrite_steal(f: IrFunc, dom: DomTree, take_s: int, c: UfaStealCand) -> IrFunc {
+    (n, nb) = (f.ops.len, f.num_blocks);
+    if c.dup == c.ld + 1 {
+        vm = for i in 0..<n { if i == c.ld then c.dup else i };
+        loop i {
+            initial .a = rc_clear_ops(f);
+            while i < n;
+            if i == c.ld {
+                (a', _) = fs_emit_raw(a, IR[#const_i64], 0, 0, 0, c.fp);
+            } else if i == c.dup {
+                a0 = a with { call_args = a.call_args.push(gi(vm, c.st, c.st)).push(c.ld) };
+                (a', _) = fs_emit_raw(a0, IR[#call], take_s, a.call_args.len, 2, 0);
+            } else {
+                a' = rc_push_inst(f, vm, a, i);
+            };
+        }.a
+    } else {
+        vm = for i in 0..<n { if i < c.dup then i else if i == c.dup then -1 else i + 1 };
+        (tk_v, st_m) = (c.dup + 1, gi(vm, c.st, c.st));
+        loop b {
+            initial .a = rc_clear_ops(f) with { block_start = [], block_len = [] };
+            while b < nb;
+            (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), a.ops.len);
+            dom_b = b != c.blk && ir_dom_dominates(dom, c.blk, b);
+            a2 = loop k {
+                initial .cur = a;
+                while k < bl;
+                i = bs + k;
+                if i == c.dup {
+                    (c1, cf) = fs_emit_raw(cur, IR[#const_i64], 0, 0, 0, c.fp);
+                    c2 = c1 with { call_args = c1.call_args.push(st_m).push(cf) };
+                    (cur', _) = fs_emit_raw(c2, IR[#call], take_s, c1.call_args.len, 2, 0);
+                } else {
+                    cur' = push_inst_sel(f, vm, cur, i, dom_b || b == c.blk && i > c.dup, c.ld, tk_v);
+                };
+            }.cur;
+            a' = a2 with {
+                block_start = a2.block_start.push(ns),
+                block_len = a2.block_len.push(a2.ops.len - ns),
+            };
+        }.a
+    }
+}
+
+/// Core `v11` zero-alias unique struct-field array stealing implementation using pre-resolved symbol IDs.
+local run_steal_core(
+    irf: IrFunc,
+    en: [Utf8String],
+    fc: int,
+    dup_s: int,
+    drp_s: int,
+    take_s: int,
+    set_s: int,
+) -> (IrFunc, int) {
+    st = loop step {
+        initial .cur = irf;
+        initial .cnt = 0;
+        initial .scan = 0;
+        while step < MAX_STEPS && scan < cur.ops.len;
+        match (ir_build_block_map(cur), ir_build_dom_tree(cur)) {
+            ((vb is [int]), (dom is DomTree)) -> {
+                cx = UfaCtx(
+                    f: cur,
+                    en:,
+                    fc:,
+                    vb:,
+                    dom:,
+                    pc: ufa_pred_counts(cur),
+                    us: rc_count_uses(cur),
+                    dup_s:,
+                    drp_s:,
+                );
+                c = find_next_steal(cx, scan);
+                if !c.ok {
+                    scan' = cur.ops.len;
+                } else {
+                    cand = rewrite_steal(cur, dom, take_s, c);
+                    if ir_validate(cand) is [int] {
+                        (cur', cnt', scan') = (cand, cnt + 1, 0);
+                    } else {
+                        scan' = c.dup + 1;
+                    };
+                };
+            },
+            _ -> {
+                scan' = cur.ops.len;
+            },
+        };
+    };
+    if st.cnt == 0 { (irf, 0) } else {
+        out = ufa_run_rebuild_collapse(st.cur, en, fc, dup_s, drp_s, set_s);
+        if ir_validate(out) is [int] then (out, st.cnt) else (st.cur, st.cnt)
+    }
+}
+
+/// Runs standalone `v11` zero-alias unique struct-field array stealing on [irf] at external symbol base
+/// [fn_cnt], requiring `"s1_box_take_field"` to be present in [exts] (and using `"s1_box_set"` if present).
+v11_unique_field_arr_steal_at(irf: IrFunc, exts: ExtPool, fn_cnt: int) -> (IrFunc, int) {
+    if irf.cryptosafe || irf.ops.len == 0 || irf.num_blocks <= 0 { (irf, 0) } else {
+        (dup_s, drp_s) = (
+            rc_find_ext_sym(exts.names, fn_cnt, "s1_rc_dup"),
+            rc_find_ext_sym(exts.names, fn_cnt, "s1_rc_drop"),
+        );
+        take_s = rc_find_ext_sym(exts.names, fn_cnt, "s1_box_take_field");
+        set_s = rc_find_ext_sym(exts.names, fn_cnt, "s1_box_set");
+        if dup_s < 0 || take_s < 0 || drp_s < 0 && set_s < 0 { (irf, 0) } else {
+            run_steal_core(irf, exts.names, fn_cnt, dup_s, drp_s, take_s, set_s)
+        }
+    }
+}
+
+/// Runs standalone `v11` zero-alias unique struct-field array stealing on [irf] (`fn_cnt = 0`).
+v11_unique_field_arr_steal(irf: IrFunc, exts: ExtPool) -> (IrFunc, int) = v11_unique_field_arr_steal_at(
+    irf,
+    exts,
+    0,
+);
+
+/// Runs `v11` zero-alias unique struct-field array stealing on [irf] at [fn_cnt], lazily interning
+/// `"s1_box_take_field"` and `"s1_box_set"` into [exts] whenever rewrites fire.
+v11_unique_field_arr_steal_ext(irf: IrFunc, exts: ExtPool, fn_cnt: int) -> (IrFunc, ExtPool, int) {
+    if irf.cryptosafe || irf.ops.len == 0 || irf.num_blocks <= 0 { (irf, exts, 0) } else {
+        (e1, take_s) = ext_pool_intern(exts, fn_cnt, "s1_box_take_field");
+        (e2, set_s) = ext_pool_intern(e1, fn_cnt, "s1_box_set");
+        (dup_s, drp_s) = (
+            rc_find_ext_sym(e2.names, fn_cnt, "s1_rc_dup"),
+            rc_find_ext_sym(e2.names, fn_cnt, "s1_rc_drop"),
+        );
+        if dup_s < 0 { (irf, exts, 0) } else {
+            (out, cnt) = run_steal_core(irf, e2.names, fn_cnt, dup_s, drp_s, take_s, set_s);
+            if cnt > 0 then (out, e2, cnt) else (irf, exts, 0)
+        }
+    }
+}
+
+/// Runs [v11_unique_field_arr_steal_ext] across every `IrFunc` in [irs], accumulating total stolen fields.
+v11_unique_field_arr_steal_workspace(irs: [IrFunc], exts: ExtPool, fn_cnt: int) -> ([IrFunc], ExtPool, int) {
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .ce = exts;
+        initial .tot = 0;
+        while i < irs.len;
+        (f1, ne, c1) = v11_unique_field_arr_steal_ext(irs[i], ce, fn_cnt);
+        (out', ce', tot') = (out.push(f1), ne, tot + c1);
+    };
+    (res.out, res.ce, res.tot)
+}

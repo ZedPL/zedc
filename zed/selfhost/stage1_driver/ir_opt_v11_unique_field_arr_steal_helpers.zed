@@ -1,0 +1,425 @@
+//! Analysis and exact CFG reachability helpers for standalone `v11` zero-alias unique struct-field array
+//! stealing (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc};
+import ir_dom.{DomTree, ir_dom_dominates};
+import stage1_driver.ir_opt_field_steal_helpers.{fs_is_rc_on};
+import stage1_driver.ir_opt_rc_coalesce.{
+    rc_bfs_succs_avoiding,
+    rc_ext_name,
+    rc_has_uncounted_alias,
+    rc_inst_uses_vreg,
+    rc_is_live_out,
+};
+
+/// ABI and bounded-search constants for `v11` unique struct-field array stealing.
+UFA_K = { #wb -> 8, #max_fp -> 48, #max_wl -> 128 };
+
+local ARR_UPD_SYMS = "|s1_arr_set|s1_arr_set_rc|s1_arr_set_i64|s1_arr_set_f64|s1_arr_set_checked|"
+    ++ "s1_arr_set_checked_rc|s1_arr_push_rc|zed_s1_arr_push|s1_farr_push|s1_arr_pop_checked|";
+
+local ARR_RO_SYMS = "|s1_arr_len|s1_arr_get|s1_arr_get_checked|s1_arr_get_unchecked|s1_arr_at|"
+    ++ "s1_arr_contains|";
+
+local BOX_RO_SYMS = "|s1_box_get|s1_box_get_rc_word|";
+
+/// Shared read-only per-function analysis context for `v11` struct-field array stealing.
+struct UfaCtx {
+    f: IrFunc,
+    en: [Utf8String],
+    fc: int,
+    vb: [int],
+    dom: DomTree,
+    pc: [int],
+    us: [int],
+    dup_s: int,
+    drp_s: int,
+}
+
+/// Matched fail-closed struct-field array steal candidate.
+struct UfaStealCand { ok: bool, blk: int, ld: int, dup: int, st: int, fp: int }
+
+local sym_in(tbl: Utf8String, nm: Utf8String) -> bool = nm.byte_len > 0 && tbl.contains("|" ++ nm ++ "|");
+
+/// Returns `(true, imm)` iff [v] is an `IR[#const_i64]` instruction in [f].
+ufa_const_i64(f: IrFunc, v: int) -> (bool, int) = if v >= 0
+    && v < f.ops.len
+    && gi(f.ops, v, -1) == IR[#const_i64] { (true, gi(f.imm, v, 0)) } else { (false, 0) };
+
+local is_zero_c(f: IrFunc, v: int) -> bool {
+    (ok, im) = ufa_const_i64(f, v);
+    ok && im == 0
+}
+
+local arg_other_has(f: IrFunc, cs: int, cl: int, v: int) -> bool = loop k {
+    initial .h = false;
+    while k + 1 < cl && !h;
+    h' = gi(f.call_args, cs + 1 + k, -1) == v;
+}.h;
+
+/// Returns `(succ0, succ1)` for block [b] in [f].
+ufa_blk_succs(f: IrFunc, b: int) -> (int, int) {
+    (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+    (ti, op) = (bs + bl - 1, if bl > 0 then gi(f.ops, bs + bl - 1, -1) else -1);
+    if op == IR[#jmp] { (gi(f.a0, ti, -1), -1) } else if op == IR[#br_if] {
+        (gi(f.a1, ti, -1), gi(f.a2, ti, -1))
+    } else { (-1, -1) }
+}
+
+/// Computes per-block CFG predecessor counts for [f].
+ufa_pred_counts(f: IrFunc) -> [int] = loop b {
+    initial .pc = fill_ints(f.num_blocks, 0);
+    while b < f.num_blocks;
+    (s0, s1) = ufa_blk_succs(f, b);
+    p1 = if s0 >= 0 && s0 < f.num_blocks then si(pc, s0, gi(pc, s0, 0) + 1) else pc;
+    pc' = if s1 >= 0 && s1 < f.num_blocks && s1 != s0 then si(p1, s1, gi(p1, s1, 0) + 1) else p1;
+}.pc;
+
+/// Returns `true` iff instruction [i] is a consuming array update call with `arg0 == arr` and no alias.
+ufa_is_arr_upd(f: IrFunc, en: [Utf8String], fc: int, i: int, arr: int) -> bool {
+    (op, cs, cl) = (gi(f.ops, i, -1), gi(f.a1, i, -1), gi(f.a2, i, 0));
+    (op == IR[#call] || op == IR[#call_word])
+        && gi(f.secret, i, 0) == 0
+        && cl >= 2
+        && cs >= 0
+        && cs + cl <= f.call_args.len
+        && gi(f.call_args, cs, -1) == arr
+        && !arg_other_has(f, cs, cl, arr)
+        && sym_in(ARR_UPD_SYMS, rc_ext_name(en, fc, gi(f.a0, i, -1)))
+}
+
+/// Returns `true` iff instruction [i] is a strictly read-only, non-escaping use of array [arr].
+ufa_is_arr_ro(f: IrFunc, en: [Utf8String], fc: int, i: int, arr: int) -> bool {
+    (op, a0, a1, a2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, 0));
+    if (op == IR[#load_i64] || op == IR[#load_f64]) && a0 == arr { true } else if op == IR[#cmp]
+        && (a0 == arr && is_zero_c(f, a1) || a1 == arr && is_zero_c(f, a0)) { true } else if op == IR[#br_if]
+        && a0 == arr { true } else if (op == IR[#call] || op == IR[#call_word])
+        && a2 >= 1
+        && a1 >= 0
+        && a1 + a2 <= f.call_args.len
+        && gi(f.call_args, a1, -1) == arr
+        && !arg_other_has(f, a1, a2, arr) { sym_in(ARR_RO_SYMS, rc_ext_name(en, fc, a0)) } else { false }
+}
+
+/// Matches `s1_box_take_field(box_ptr, fpos)` returning `(is_take, box_ptr, const_fpos_or_neg1)`.
+ufa_match_take(f: IrFunc, en: [Utf8String], fc: int, i: int) -> (bool, int, int) {
+    (op, cs, cl) = (gi(f.ops, i, -1), gi(f.a1, i, -1), gi(f.a2, i, 0));
+    if op == IR[#call]
+        && cl == 2
+        && cs >= 0
+        && cs + 2 <= f.call_args.len
+        && rc_ext_name(en, fc, gi(f.a0, i, -1)) == "s1_box_take_field" {
+        (ok_f, fp) = ufa_const_i64(f, gi(f.call_args, cs + 1, -1));
+        (true, gi(f.call_args, cs, -1), if ok_f && fp >= 0 then fp else -1)
+    } else { (false, -1, -1) }
+}
+
+/// Matches `s1_box_set(box_v, nw, fp, val)` with constant `nw`/`fp` and `box_v` not aliased in args 1..3.
+ufa_match_box_set(f: IrFunc, en: [Utf8String], fc: int, i: int, box_v: int) -> (bool, int, int) {
+    (op, cs, cl) = (gi(f.ops, i, -1), gi(f.a1, i, -1), gi(f.a2, i, 0));
+    ok = op == IR[#call]
+        && gi(f.secret, i, 0) == 0
+        && cl == 4
+        && cs >= 0
+        && cs + 4 <= f.call_args.len
+        && gi(f.call_args, cs, -1) == box_v
+        && !arg_other_has(f, cs, cl, box_v)
+        && rc_ext_name(en, fc, gi(f.a0, i, -1)) == "s1_box_set";
+    if !ok { (false, -1, -1) } else {
+        (kn, nw) = ufa_const_i64(f, gi(f.call_args, cs + 1, -1));
+        (kf, fp) = ufa_const_i64(f, gi(f.call_args, cs + 2, -1));
+        if kn && kf && nw > 0 && fp >= 0 && fp < nw then (true, nw, fp) else (false, -1, -1)
+    }
+}
+
+/// Returns `true` iff [v] is defined by a `s1_box_pair*` call (not valid for `s1_box_set`).
+ufa_is_pair_def(f: IrFunc, en: [Utf8String], fc: int, v: int) -> bool = v >= 0
+    && v < f.ops.len
+    && gi(f.ops, v, -1) == IR[#call]
+    && rc_ext_name(en, fc, gi(f.a0, v, -1)).starts_with("s1_box_pair");
+
+/// Checks whether [v] has no remaining uses in block [b] after [ci] and is not live-out of [b].
+ufa_dead_after(f: IrFunc, vb: [int], b: int, ci: int, v: int) -> bool {
+    bend = gi(f.block_start, b, 0) + gi(f.block_len, b, 0);
+    !rc_is_live_out(f, b, v, gi(vb, v, -1))
+        && !loop k {
+            initial .u = false;
+            while ci + 1 + k < bend && !u;
+            u' = rc_inst_uses_vreg(f, ci + 1 + k, v);
+        }.u
+}
+
+local pre_reach_mask(f: IrFunc, def_b: int, dst_b: int) -> [int] {
+    nb = f.num_blocks;
+    from_d = si(rc_bfs_succs_avoiding(f, def_b, -1), def_b, 1);
+    to_dst = loop h {
+        initial .vis = si(fill_ints(nb, 0), dst_b, 1);
+        initial .q = [dst_b];
+        while h < q.len;
+        cur = gi(q, h, -1);
+        st = loop u {
+            initial .v = vis;
+            initial .qq = q;
+            while u < nb;
+            if gi(v, u, 0) == 0 && gi(from_d, u, 0) != 0 && cur != def_b {
+                (s0, s1) = ufa_blk_succs(f, u);
+                if s0 == cur || s1 == cur {
+                    (v', qq') = (si(v, u, 1), qq.push(u));
+                };
+            };
+        };
+        (vis', q') = (st.v, st.qq);
+    }.vis;
+    for b in 0..<nb { if gi(from_d, b, 0) != 0 && gi(to_dst, b, 0) != 0 then 1 else 0 }
+}
+
+local pre_use_ok(cx: UfaCtx, ci: int, st: int, fp: int) -> bool {
+    (f, op, a0, a1) = (cx.f, gi(cx.f.ops, ci, -1), gi(cx.f.a0, ci, -1), gi(cx.f.a1, ci, -1));
+    if (op == IR[#load_i64] || op == IR[#load_f64]) && a0 == st { true } else if (op == IR[#store_i64]
+        || op == IR[#store_f64])
+        && a0 == st
+        && a1 != st { true } else if op == IR[#cmp]
+        && (a0 == st && is_zero_c(f, a1) || a1 == st && is_zero_c(f, a0)) { true } else if op == IR[#br_if]
+        && a0 == st { true } else {
+        (is_tk, tk_b, tk_fp) = ufa_match_take(f, cx.en, cx.fc, ci);
+        if is_tk && tk_b == st { tk_fp >= 0 && tk_fp != fp } else if op == IR[#call]
+            && gi(f.a2, ci, 0) >= 1
+            && gi(f.call_args, a1, -1) == st
+            && !arg_other_has(f, a1, gi(f.a2, ci, 0), st) {
+            sym_in(BOX_RO_SYMS, rc_ext_name(cx.en, cx.fc, a0))
+        } else { false }
+    }
+}
+
+/// Verifies [st] does not escape, drop, or double-steal [fp] on any path reaching `(b_dup, dup)`.
+ufa_pre_steal_ok(cx: UfaCtx, b_dup: int, dup: int, st: int, fp: int) -> bool {
+    (f, def_b) = (cx.f, gi(cx.vb, st, -1));
+    if def_b < 0 || rc_has_uncounted_alias(f, st) { false } else {
+        pm = pre_reach_mask(f, def_b, b_dup);
+        loop b {
+            initial .ok = true;
+            while b < f.num_blocks && ok;
+            if gi(pm, b, 0) != 0 {
+                (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+                (lo, hi) = (if b == def_b then st + 1 else bs, if b == b_dup then dup else bs + bl);
+                ok' = loop k {
+                    initial .g = true;
+                    while lo + k < hi && g;
+                    if rc_inst_uses_vreg(f, lo + k, st) {
+                        g' = pre_use_ok(cx, lo + k, st, fp);
+                    };
+                }.g;
+            };
+        }.ok
+    }
+}
+
+local jmp_single_phi_dst(f: IrFunc, i: int, v: int) -> int {
+    (ps, pl) = (gi(f.a1, i, 0), gi(f.a2, i, 0));
+    r = loop k {
+        initial .cnt = 0;
+        initial .dst = -1;
+        while k < pl;
+        if gi(f.phi_srcs, ps + k, -1) == v {
+            (cnt', dst') = (cnt + 1, gi(f.phi_dsts, ps + k, -1));
+        };
+    };
+    if r.cnt == 1 then r.dst else -1
+}
+
+local phi_chain_arr_upd(cx: UfaCtx, bp: int) -> bool {
+    (f, n) = (cx.f, cx.f.ops.len);
+    st = loop h {
+        initial .vis = si(fill_ints(n, 0), bp, 1);
+        initial .q = [bp];
+        initial .hit = false;
+        initial .bad = false;
+        while h < q.len && !bad && q.len <= 32;
+        v = gi(q, h, -1);
+        in_s = loop i {
+            initial .vv = vis;
+            initial .qq = q;
+            initial .ht = hit;
+            initial .bd = false;
+            while i < n && !bd;
+            if rc_inst_uses_vreg(f, i, v) {
+                if fs_is_rc_on(f, i, cx.dup_s, v) {
+                    bd' = true;
+                } else if ufa_is_arr_upd(f, cx.en, cx.fc, i, v) {
+                    ht' = true;
+                } else if gi(f.ops, i, -1) == IR[#jmp] {
+                    (ps, pl) = (gi(f.a1, i, 0), gi(f.a2, i, 0));
+                    ph = loop k {
+                        initial .v2 = vv;
+                        initial .q2 = qq;
+                        while k < pl;
+                        if gi(f.phi_srcs, ps + k, -1) == v {
+                            d = gi(f.phi_dsts, ps + k, -1);
+                            if d >= 0 && d < n && gi(v2, d, 1) == 0 {
+                                (v2', q2') = (si(v2, d, 1), q2.push(d));
+                            };
+                        };
+                    };
+                    (vv', qq') = (ph.v2, ph.q2);
+                };
+            };
+        };
+        (vis', q', hit', bad') = (in_s.vv, in_s.qq, in_s.ht, in_s.bd);
+    };
+    st.hit && !st.bad
+}
+
+local has_other_live_off(
+    cx: UfaCtx,
+    post_d: [int],
+    b_dup: int,
+    dup: int,
+    ld: int,
+    st: int,
+    off: int,
+) -> bool {
+    f = cx.f;
+    loop j {
+        initial .bad = false;
+        while j < f.ops.len && !bad;
+        if j != ld && gi(f.ops, j, -1) == IR[#load_i64] && gi(f.a0, j, -1) == st && gi(f.imm, j, -1) == off {
+            bad' = loop u {
+                initial .h = false;
+                while u < f.ops.len && !h;
+                if rc_inst_uses_vreg(f, u, j) {
+                    ub = gi(cx.vb, u, -1);
+                    h' = ub == b_dup && u > dup || ub != b_dup && gi(post_d, ub, 0) != 0;
+                };
+            }.h;
+        };
+    }.bad
+}
+
+/// Verifies array field [ld] is consumed by an array update after [dup] with zero post-consume uses or dups.
+ufa_arr_consumer_ok(cx: UfaCtx, ld: int, dup: int, b_dup: int, st: int, off: int) -> bool {
+    (f, def_ld) = (cx.f, gi(cx.vb, ld, -1));
+    post_d = rc_bfs_succs_avoiding(f, b_dup, def_ld);
+    if def_ld < 0
+        || rc_has_uncounted_alias(f, ld)
+        || gi(post_d, b_dup, 0) != 0
+        || has_other_live_off(cx, post_d, b_dup, dup, ld, st, off) { false } else {
+        sc = loop i {
+            initial .ok = true;
+            initial .cons: [int] = [];
+            initial .uses: [int] = [];
+            while i < f.ops.len && ok;
+            if i != dup && rc_inst_uses_vreg(f, i, ld) {
+                if fs_is_rc_on(f, i, cx.dup_s, ld) {
+                    ok' = false;
+                } else {
+                    bi = gi(cx.vb, i, -1);
+                    aft = bi == b_dup && i > dup || bi != b_dup && gi(post_d, bi, 0) != 0;
+                    if !aft {
+                        ok' = ufa_is_arr_ro(f, cx.en, cx.fc, i, ld);
+                    } else if bi != b_dup && !ir_dom_dominates(cx.dom, b_dup, bi) {
+                        ok' = false;
+                    } else if ufa_is_arr_upd(f, cx.en, cx.fc, i, ld) {
+                        (cons', uses') = (cons.push(i), uses.push(i));
+                    } else if gi(f.ops, i, -1) == IR[#jmp] {
+                        bp = jmp_single_phi_dst(f, i, ld);
+                        if bp >= 0 && phi_chain_arr_upd(cx, bp) {
+                            (cons', uses') = (cons.push(i), uses.push(i));
+                        } else {
+                            ok' = false;
+                        };
+                    } else if ufa_is_arr_ro(f, cx.en, cx.fc, i, ld)
+                        || cx.drp_s >= 0 && fs_is_rc_on(f, i, cx.drp_s, ld) {
+                        uses' = uses.push(i);
+                    } else {
+                        ok' = false;
+                    };
+                };
+            };
+        };
+        sc.ok
+            && sc.cons.len > 0
+            && loop k {
+                initial .ok = true;
+                while k < sc.cons.len && ok;
+                (c, cb) = (gi(sc.cons, k, -1), gi(cx.vb, gi(sc.cons, k, -1), -1));
+                ac = rc_bfs_succs_avoiding(f, cb, def_ld);
+                ok' = gi(ac, cb, 0) == 0
+                    && loop m {
+                        initial .g = true;
+                        while m < sc.uses.len && g;
+                        u = gi(sc.uses, m, -1);
+                        if u != c {
+                            ub = gi(cx.vb, u, -1);
+                            g' = !(ub == cb && u > c || ub != cb && gi(ac, ub, 0) != 0);
+                        };
+                    }.g;
+            }.ok
+    }
+}
+
+/// Matches a `lower_with` `emit_box_set_fast` diamond reached via `jmp` [ti] transferring [cur].
+ufa_match_fast_with_jmp(cx: UfaCtx, ti: int, cur: int) -> (bool, int, int, int) {
+    (f, ob, own_p) = (cx.f, gi(cx.f.a0, ti, -1), jmp_single_phi_dst(cx.f, ti, cur));
+    if ob <= 0 || own_p < 0 || gi(f.a2, ti, 0) != 1 || gi(cx.pc, ob, 0) != 1 { (false, -1, -1, -1) } else {
+        (rc_b, sl_b) = ufa_blk_succs(f, ob);
+        (fa_b, sl2) = if rc_b > 0 && gi(cx.pc, rc_b, 0) == 1 then ufa_blk_succs(f, rc_b) else (-1, -1);
+        ok_cfg = sl_b > 0 && sl2 == sl_b && fa_b > 0 && gi(cx.pc, fa_b, 0) == 1 && gi(cx.pc, sl_b, 0) == 2;
+        (m1, _) = if ok_cfg then ufa_blk_succs(f, fa_b) else (-1, -1);
+        (m2, _) = if ok_cfg then ufa_blk_succs(f, sl_b) else (-1, -1);
+        if !ok_cfg || m1 <= 0 || m1 != m2 || gi(cx.pc, m1, 0) != 2 { (false, -1, -1, -1) } else {
+            (ss, sl) = (gi(f.block_start, sl_b, 0), gi(f.block_len, sl_b, 0));
+            sbs = loop k {
+                initial .ci = -1;
+                initial .fp = -1;
+                while k < sl && ci < 0;
+                (ok_b, _, f0) = ufa_match_box_set(f, cx.en, cx.fc, ss + k, own_p);
+                if ok_b {
+                    (ci', fp') = (ss + k, f0);
+                };
+            };
+            (fs0, fl0) = (gi(f.block_start, fa_b, 0), gi(f.block_len, fa_b, 0));
+            (d1, d2) = (
+                jmp_single_phi_dst(f, fs0 + fl0 - 1, own_p),
+                jmp_single_phi_dst(f, ss + sl - 1, sbs.ci),
+            );
+            if sbs.ci < 0 || d1 < 0 || d1 != d2 { (false, -1, -1, -1) } else {
+                off = sbs.fp * UFA_K[#wb];
+                f_ok = loop k {
+                    initial .ok = true;
+                    initial .st_hit = false;
+                    while k < fl0 - 1 && ok;
+                    (i, op) = (fs0 + k, gi(f.ops, fs0 + k, -1));
+                    if rc_inst_uses_vreg(f, i, own_p) {
+                        if op == IR[#store_i64]
+                            && gi(f.a0, i, -1) == own_p
+                            && gi(f.a1, i, -1) != own_p
+                            && gi(f.imm, i, -1) == off {
+                            st_hit' = true;
+                        } else if op == IR[#load_i64]
+                            && gi(f.a0, i, -1) == own_p
+                            && gi(f.imm, i, -1) == off
+                            && i + 2 < fs0 + fl0 - 1
+                            && cx.drp_s >= 0
+                            && fs_is_rc_on(f, i + 2, cx.drp_s, i) {
+                            ok' = true;
+                        } else {
+                            ok' = false;
+                        };
+                    };
+                };
+                no_esc = loop i {
+                    initial .g = true;
+                    while i < f.ops.len && g;
+                    if rc_inst_uses_vreg(f, i, own_p) {
+                        b = gi(cx.vb, i, -1);
+                        g' = b == ob || b == rc_b || b == fa_b || b == sl_b;
+                    };
+                }.g;
+                if f_ok.ok && f_ok.st_hit && no_esc then (true, sbs.fp, m1, d1) else (false, -1, -1, -1)
+            }
+        }
+    }
+}
