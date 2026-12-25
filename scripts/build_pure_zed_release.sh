@@ -13,6 +13,7 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BOOT_MAIN="$REPO_ROOT/zed/selfhost/zedc_full/boot_main.zed"
 RT_SHIM="$REPO_ROOT/zed/selfhost/stage1_driver/rt_shim.c"
+MCP_TTY_BRIDGE="$REPO_ROOT/zed/selfhost/zedc_full/mcp_tty_bridge.c"
 DEFAULT_BOOTSTRAP_TAG="v0.9.0"
 
 die() {
@@ -301,8 +302,16 @@ EOF
 compile_rt_shim_zero_libm() {
   local cc_bin="$1"
   local out_obj="$2"
-  echo "==> Compiling rt_shim.c (zero -lm, strict -Wall -Wextra) with $cc_bin..."
+  echo "==> Compiling rt_shim.c (zero -lm, strict -Wall -Wextra -Werror) with $cc_bin..."
   "$cc_bin" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c "$RT_SHIM" -o "$out_obj"
+}
+
+compile_mcp_tty_bridge() {
+  local cc_bin="$1"
+  local out_obj="$2"
+  [ -f "$MCP_TTY_BRIDGE" ] || die "missing TTY bridge C source: $MCP_TTY_BRIDGE"
+  echo "==> Compiling mcp_tty_bridge.c (strict -Wall -Wextra -Werror) with $cc_bin..."
+  "$cc_bin" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c "$MCP_TTY_BRIDGE" -o "$out_obj"
 }
 
 link_stage_binary() {
@@ -310,18 +319,19 @@ link_stage_binary() {
   local target_id="$2"
   local entry_c="$3"
   local rt_obj="$4"
-  local zed_obj="$5"
-  local out_exe="$6"
+  local tty_obj="$5"
+  local zed_obj="$6"
+  local out_exe="$7"
 
-  # Strictly zero `-lm`: rt_shim.c has zero <math.h> dependencies.
+  # Strictly zero `-lm`: rt_shim.c and mcp_tty_bridge.c have zero <math.h> dependencies.
   if is_macos_target "$target_id"; then
-    "$cc_bin" -O2 -g0 -fno-strict-aliasing "$entry_c" "$rt_obj" "$zed_obj" -o "$out_exe"
+    "$cc_bin" -O2 -g0 -fno-strict-aliasing "$entry_c" "$rt_obj" "$tty_obj" "$zed_obj" -o "$out_exe"
     strip -x "$out_exe"
   elif is_windows_target "$target_id"; then
-    "$cc_bin" -O2 -g0 -fno-strict-aliasing -s "$entry_c" "$rt_obj" "$zed_obj" -o "$out_exe"
+    "$cc_bin" -O2 -g0 -fno-strict-aliasing -s "$entry_c" "$rt_obj" "$tty_obj" "$zed_obj" -o "$out_exe"
   else
     "$cc_bin" -O2 -g0 -no-pie -fno-strict-aliasing -Wl,--build-id=none -s \
-      "$entry_c" "$rt_obj" "$zed_obj" -o "$out_exe"
+      "$entry_c" "$rt_obj" "$tty_obj" "$zed_obj" -o "$out_exe"
   fi
 }
 
@@ -447,18 +457,20 @@ cmd_build_native() {
 
   local entry_c="$build_dir/s1_cli_entry.c"
   local rt_obj="$build_dir/rt_shim.o"
+  local tty_obj="$build_dir/mcp_tty_bridge.o"
   write_cli_entry_c "$entry_c"
   compile_rt_shim_zero_libm "$cc_bin" "$rt_obj"
+  compile_mcp_tty_bridge "$cc_bin" "$tty_obj"
 
   echo "==> Stage 2: compiling boot_main.zed for ${target_id} via bootstrap zedc (${boot_emit_mode})..."
   emit_boot_obj "$bootstrap_bin" "$target_id" "$build_dir/s2.o" 0 "$boot_emit_mode"
-  link_stage_binary "$cc_bin" "$target_id" "$entry_c" "$rt_obj" "$build_dir/s2.o" "$build_dir/s2_zedc${ext}"
+  link_stage_binary "$cc_bin" "$target_id" "$entry_c" "$rt_obj" "$tty_obj" "$build_dir/s2.o" "$build_dir/s2_zedc${ext}"
   local final_bin="$build_dir/s2_zedc${ext}"
 
   if [ "$run_fixpoint" -eq 1 ]; then
     echo "==> Stage 3 (hermetic): s2_zedc -> s3.o -> s3_zedc (ZED_S1_VERIFY_LIVE_ZERO=1)..."
     emit_boot_obj "$build_dir/s2_zedc${ext}" "$target_id" "$build_dir/s3.o" 1 "emit-obj"
-    link_stage_binary "$cc_bin" "$target_id" "$entry_c" "$rt_obj" "$build_dir/s3.o" "$build_dir/s3_zedc${ext}"
+    link_stage_binary "$cc_bin" "$target_id" "$entry_c" "$rt_obj" "$tty_obj" "$build_dir/s3.o" "$build_dir/s3_zedc${ext}"
 
     echo "==> Stage 4 (hermetic): s3_zedc -> s4.o (ZED_S1_VERIFY_LIVE_ZERO=1)..."
     emit_boot_obj "$build_dir/s3_zedc${ext}" "$target_id" "$build_dir/s4.o" 1 "emit-obj"
@@ -512,6 +524,54 @@ cmd_test_suite() {
     fi
   }
 
+  assert_exact_stdout() {
+    local label="$1"
+    local expected="$2"
+    shift 2
+    local actual
+    actual="$(run_tool "$@" | tr -d '\r')"
+    if ! printf '%s\n' "$actual" | grep -qx -- "$expected" || [ "$actual" != "$expected" ]; then
+      die "${label}: expected exact stdout '${expected}', got '${actual}'"
+    fi
+  }
+
+  local total_suite_files=0
+  local total_discovered_files=0
+
+  run_suite_dir_check_and_test() {
+    local dir="$1"
+    local pattern="${2:-*.zed}"
+    [ -d "$dir" ] || die "expected test suite directory is missing: $dir"
+    local count=0
+    local suite
+    while IFS= read -r suite; do
+      [ -n "$suite" ] || continue
+      run_tool "$bin" check --deny-warnings --dot-assign "$suite"
+      run_tool "$bin" test --no-cache --dot-assign "$suite"
+      count=$((count + 1))
+    done < <(find "$dir" -maxdepth 1 -type f -name "$pattern" | sort)
+    [ "$count" -gt 0 ] || die "expected test suite directory ran 0 files: ${dir} (${pattern})"
+    echo "  [suite] ${dir} (${pattern}): ${count} files checked+tested"
+    total_suite_files=$((total_suite_files + count))
+  }
+
+  run_discovered_check_targets() {
+    local label="$1"
+    local root_dir="$2"
+    shift 2
+    [ -d "$root_dir" ] || die "expected discovery suite root is missing: $root_dir"
+    local count=0
+    local target
+    while IFS= read -r target; do
+      [ -n "$target" ] || continue
+      run_tool "$bin" check --deny-warnings --dot-assign "$target"
+      count=$((count + 1))
+    done < <(find "$root_dir" "$@" -type f | sort)
+    [ "$count" -gt 0 ] || die "discovered check suite '${label}' ran 0 files under ${root_dir}"
+    echo "  [discover] ${label}: ${count} files checked"
+    total_discovered_files=$((total_discovered_files + count))
+  }
+
   cd "$REPO_ROOT"
   echo "==> Verifying multicall personas (zedc, zedi, zedsh)..."
   run_tool "$bin" --version
@@ -519,39 +579,48 @@ cmd_test_suite() {
   run_tool "$zedsh" --version
   run_tool "$bin" info --json
   run_tool "$bin" targets
-  run_tool "$zedi" -e '20 + 22' | grep -q "42"
-  run_tool "$zedsh" -c '6 * 7' | grep -q "42"
+  assert_exact_stdout "zedi -e '20 + 22'" "42" "$zedi" -e '20 + 22'
+  assert_exact_stdout "zedsh -c '6 * 7'" "42" "$zedsh" -c '6 * 7'
 
   echo "==> Running core ABI, arch, and cross-OS/ISA syscall suites..."
-  run_tool "$bin" check --deny-warnings --dot-assign zed/backend/abi/spec.zed
-  run_tool "$bin" check --deny-warnings --dot-assign zed/selfhost/span/types.zed
-  run_tool "$bin" check --deny-warnings --dot-assign zed/lib/arch/arch_test.zed
-  run_tool "$bin" test --no-cache --dot-assign zed/lib/arch/arch_test.zed
-  run_tool "$bin" check --deny-warnings --dot-assign zed/tests/cross_os_isa/syscalls_and_intrinsics_test.zed
-  run_tool "$bin" test --no-cache --dot-assign zed/tests/cross_os_isa/syscalls_and_intrinsics_test.zed
-  run_tool "$bin" check --deny-warnings --dot-assign zed/selfhost/rt/tests/win_path_tests.zed
-  run_tool "$bin" test --no-cache --dot-assign zed/selfhost/rt/tests/win_path_tests.zed
+  local core_check_only=0
+  local core_check_and_test=0
+  local core_f
+  for core_f in zed/backend/abi/spec.zed zed/selfhost/span/types.zed; do
+    [ -f "$core_f" ] || die "expected core check file missing: $core_f"
+    run_tool "$bin" check --deny-warnings --dot-assign "$core_f"
+    core_check_only=$((core_check_only + 1))
+  done
+  for core_f in \
+    zed/lib/arch/arch_test.zed \
+    zed/tests/cross_os_isa/syscalls_and_intrinsics_test.zed \
+    zed/selfhost/rt/tests/win_path_tests.zed; do
+    [ -f "$core_f" ] || die "expected core test file missing: $core_f"
+    run_tool "$bin" check --deny-warnings --dot-assign "$core_f"
+    run_tool "$bin" test --no-cache --dot-assign "$core_f"
+    core_check_and_test=$((core_check_and_test + 1))
+  done
+  echo "  [core] ${core_check_only} check-only + ${core_check_and_test} checked+tested"
 
   echo "==> Running full pure-Zed language and selfhost test suites..."
-  local suite selfhost_dir
-  for suite in \
-    zed/tests/syntax/*.zed \
-    zed/tests/types_domains/*.zed \
-    zed/tests/loops_gen/*.zed \
-    zed/tests/parallel_rc/*.zed \
-    zed/tests/stage_pe/*.zed \
-    zed/tests/ad_calculus/*.zed \
-    zed/tests/effects_caps/*.zed \
-    zed/tests/effects_caps/granted_ports/*.zed \
-    zed/tests/bench_pmu/*.zed \
-    zed/tests/bench_pmu/port_harness/*.zed \
-    zed/tests/diagnostics/repaired_*.zed \
-    zed/tests/*.zed; do
-    [ -f "$suite" ] || continue
-    run_tool "$bin" check --deny-warnings --dot-assign "$suite"
-    run_tool "$bin" test --no-cache --dot-assign "$suite"
+  local suite_dir
+  for suite_dir in \
+    zed/tests/syntax \
+    zed/tests/types_domains \
+    zed/tests/loops_gen \
+    zed/tests/parallel_rc \
+    zed/tests/stage_pe \
+    zed/tests/ad_calculus \
+    zed/tests/effects_caps \
+    zed/tests/effects_caps/granted_ports \
+    zed/tests/bench_pmu \
+    zed/tests/bench_pmu/port_harness \
+    zed/tests; do
+    run_suite_dir_check_and_test "$suite_dir" "*.zed"
   done
+  run_suite_dir_check_and_test "zed/tests/diagnostics" "repaired_*.zed"
 
+  local selfhost_dir
   for selfhost_dir in \
     zed/tests/selfhost_suite \
     zed/tests/selfhost_suite_part2 \
@@ -571,13 +640,32 @@ cmd_test_suite() {
     zed/tests/selfhost_bench_suite \
     zed/tests/pure_zed_gap_closure \
     zed/tests/pure_zed_pre_retire_parity; do
-    for suite in "$selfhost_dir"/*.zed; do
-      [ -f "$suite" ] || continue
-      run_tool "$bin" check --deny-warnings --dot-assign "$suite"
-      run_tool "$bin" test --no-cache --dot-assign "$suite"
-    done
+    run_suite_dir_check_and_test "$selfhost_dir" "*.zed"
   done
-  echo "==> Full pure-Zed test suite passed!"
+
+  echo "==> Running discovered RTG, stdlib, and falsification corpus check suites..."
+  run_discovered_check_targets "selfhost RTG tests" "zed/selfhost" -path '*/tests/*_rtg_tests.zed'
+  run_discovered_check_targets "backend RTG tests" "zed/backend" -path '*/tests/*_rtg_tests.zed'
+  run_discovered_check_targets "stdlib tests (zed/lib)" "zed/lib" -path '*/tests/*_tests.zed'
+
+  [ -d "zed/corpus" ] || die "expected corpus directory is missing: zed/corpus"
+  local corpus_count=0
+  local corpus_file
+  while IFS= read -r corpus_file; do
+    [ -n "$corpus_file" ] || continue
+    run_tool "$bin" check --deny-warnings --dot-assign "$corpus_file"
+    corpus_count=$((corpus_count + 1))
+  done < <(
+    {
+      find zed/corpus -maxdepth 1 -type f -name '*.zed'
+      find zed/corpus -mindepth 2 -maxdepth 2 -type f -name 'main.zed'
+    } | sort
+  )
+  [ "$corpus_count" -gt 0 ] || die "discovered check suite 'zed/corpus' ran 0 files"
+  echo "  [discover] zed/corpus entrypoints: ${corpus_count} files checked"
+  total_discovered_files=$((total_discovered_files + corpus_count))
+
+  echo "==> Full pure-Zed test suite passed! (suite_files=${total_suite_files}, discovered_checks=${total_discovered_files}, core_checks=$((core_check_only + core_check_and_test)))"
 }
 
 cmd_build_wasi() {

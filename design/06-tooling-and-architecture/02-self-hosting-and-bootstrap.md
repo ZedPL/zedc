@@ -12,7 +12,7 @@ Zed is designed from the beginning to compile itself. The initial implementation
 
 ### Structure of the Self-Hosted Compiler and `libzed` Standard Library
 
-The self-hosted codebase lives under `zed/selfhost/` (full 1-to-1 modular compiler package port mirroring the legacy Rust bootstrap crate DAG, including the `73`-module self-hosting driver `zed/selfhost/stage1_driver/main.zed` + `2,211`-line C99 bootstrap OS/I/O shim `rt_shim.c` (implementing exact deterministic Perceus RC with `rc == 1` in-place reuse and zero GC), the bootstrap verification harnesses in `zed/bootstrap/`, the compact mirror in `zed/compiler/`, and the `231`-module pure-Zed target emitters and `25`-module 7-target zero-external-SDK linkers in `zed/backend/` and `zed/backend/link/`), continuously validated by a **15-part, 95-module pure-Zed selfhost verification suite** (`zed/tests/selfhost_suite*`), a **15-module pure-Zed benchmark suite** (`zed/tests/selfhost_bench_suite`, `110` modules total, `PortCaps = []`), an **11-module pure-Zed gap-closure suite** (`zed/tests/pure_zed_gap_closure`, `t01`..`t11`), and a **25-module pre-retirement parity suite** (`zed/tests/pure_zed_pre_retire_parity`). It consumes both the minimal compiled standard prelude (`zed/prelude/core.zed`, `zed/prelude/math.zed`, `zed/prelude/text.zed`, `zed/prelude/algebras.zed`, `zed/prelude/linalg.zed`, `zed/prelude/codec*.zed`) and the standalone sibling **`libzed`** standard library repository ([`ZedPL/libzed`](https://github.com/ZedPL/libzed), resolved via `ZED_LIBZED_DIR` / `zed.manifest` using domain-qualified imports `import libzed.<domain>.<mod>` across `core`, `math`, `algo`, `text`, `sys`, `proto`, `codec`, and `vfs`, with flat `libzed.<mod>` imports rejected fail-closed).
+The self-hosted codebase lives under `zed/selfhost/` (full 1-to-1 modular compiler package port mirroring the legacy Rust bootstrap crate DAG, including the unified multicall driver `zed/selfhost/zedc_full/boot_main.zed`, the self-hosting driver `zed/selfhost/stage1_driver/main.zed`, the C99 runtime shim `zed/selfhost/stage1_driver/rt_shim.c` (implementing exact deterministic Perceus RC with `rc == 1` in-place reuse and zero GC) + raw-mode TTY bridge `zed/selfhost/zedc_full/mcp_tty_bridge.c`, the bootstrap verification harnesses in `zed/bootstrap/`, and the pure-Zed target emitters and 7-target zero-external-SDK linkers in `zed/backend/` and `zed/backend/link/`; the legacy prototype trees `zed/compiler/` and `zed/bootstrap_full/` have been retired), continuously validated by a **15-part, 95-module pure-Zed selfhost verification suite** (`zed/tests/selfhost_suite*`), a **15-module pure-Zed benchmark suite** (`zed/tests/selfhost_bench_suite`, `110` modules total, `PortCaps = []`), an **11-module pure-Zed gap-closure suite** (`zed/tests/pure_zed_gap_closure`, `t01`..`t11`), and a **25-module pre-retirement parity suite** (`zed/tests/pure_zed_pre_retire_parity`). It consumes both the minimal compiled standard prelude (`zed/prelude/core.zed`, `zed/prelude/math.zed`, `zed/prelude/text.zed`, `zed/prelude/algebras.zed`, `zed/prelude/linalg.zed`, `zed/prelude/codec*.zed`) and the in-tree standard library `zed/lib/` alongside the standalone sibling **`libzed`** standard library repository ([`ZedPL/libzed`](https://github.com/ZedPL/libzed), resolved via `ZED_LIBZED_DIR` / `zed.manifest` using domain-qualified imports `import libzed.<domain>.<mod>` across `core`, `math`, `algo`, `text`, `sys`, `proto`, `codec`, and `vfs`, with flat `libzed.<mod>` imports rejected fail-closed).
 
 **Normative Two-Stage `libzed` Standard-Library Strategy:**
 
@@ -30,7 +30,7 @@ Outside the normative prelude, the self-hosted system rests on **four minimal co
 
 ### Normative Self-Hosting Engineering Invariants
 
-Every unit inside `zed/selfhost/`, `zed/compiler/`, and `libzed` MUST satisfy four strict internal invariants:
+Every unit inside `zed/selfhost/`, `zed/backend/`, and `zed/lib/` (plus sibling `libzed`) MUST satisfy four strict internal invariants:
 
 1. **Mandatory complexity annotations (`@cost(#required);`):** Every compiler and runtime unit declares `@cost(#required);` at unit scope. Any pass whose inferred asymptotic cost exceeds its declared `O(n log n)` bound (or an explicitly justified structural exception) is rejected at compile time by Zed's own cost checker.
 2. **Broken-invariant atom discipline (`#bug(m)`):** Internal compiler impossibility branches (states expected to be ruled out by compiler invariants, not user errors) use the reserved failure atom `#bug(m)` carrying a diagnostic message `m`.
@@ -64,14 +64,14 @@ Bootstrapping correctness is established by two complementary end-to-end cryptog
 
 ```mermaid
 flowchart LR
-    RustSrc["Rust Bootstrap Compiler (Zed0)"] -->|"compiles zed/compiler"| Stage1["stage1 compiler binary"]
-    Stage1 -->|"compiles zed/compiler"| Stage2["stage2 compiler binary"]
-    Stage2 -->|"compiles zed/compiler"| Stage3["stage3 compiler binary"]
+    RustSrc["Rust Bootstrap Compiler (Zed0)"] -->|"compiles zed/selfhost"| Stage1["stage1 compiler binary"]
+    Stage1 -->|"compiles zed/selfhost"| Stage2["stage2 compiler binary"]
+    Stage2 -->|"compiles zed/selfhost"| Stage3["stage3 compiler binary"]
     Stage2 -->|"BLAKE3 compare"| Fixpoint{"stage2 == stage3 (byte-identical)"}
     Stage3 -->|"BLAKE3 compare"| Fixpoint
 
-    AltBackend["Independent Backend / Host Compiler"] -->|"compiles zed/compiler"| AltStage1["alt-stage1 binary"]
-    AltStage1 -->|"compiles zed/compiler"| AltStage2["alt-stage2 binary"]
+    AltBackend["Independent Backend / Host Compiler"] -->|"compiles zed/selfhost"| AltStage1["alt-stage1 binary"]
+    AltStage1 -->|"compiles zed/selfhost"| AltStage2["alt-stage2 binary"]
     AltStage2 -->|"DDC compare"| DDCCheck{"stage2 == alt-stage2 (byte-identical)"}
     Stage2 -->|"DDC compare"| DDCCheck
 ```
@@ -79,7 +79,7 @@ flowchart LR
 ### Normative Fixpoint, Hermeticity, and Determinism Checks
 
 1. **Three-stage fixpoint (`stage2 == stage3`):**
-   - `stage1` is built by compiling the pure-Zed self-hosting compiler (`zed/selfhost/stage1_driver/main.zed` + `zed/backend/` / `zed/compiler/`) with the Rust bootstrap compiler (`Zed₀` / `stage0`).
+   - `stage1` is built by compiling the pure-Zed self-hosting compiler (`zed/selfhost/zedc_full/boot_main.zed` + `zed/selfhost/stage1_driver/` + `zed/backend/`) with the Rust bootstrap compiler (`Zed₀` / `stage0`).
    - `stage2` is built by compiling the identical pure-Zed compiler source with `stage1`.
    - `stage3` is built by compiling the identical pure-Zed compiler source with `stage2`.
    - **Requirement:** Both the relocatable objects (`stage2.o == stage3.o`) and linked executables (`stage2 == stage3`) MUST be **bit-for-bit identical** (identical SHA-256 and BLAKE3-256 digests across the entire binary and all emitted metadata).
