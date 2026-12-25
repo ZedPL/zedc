@@ -1,0 +1,466 @@
+//! Order-16 B+Tree Key-Value Index with Append-Only WAL & Crash Replay Recovery.
+//!
+//! Implements an order-16 B+Tree (`MAX_KEYS=15`, `MAX_CHILD=16`) with preemptive leaf and internal splits,
+//! leaf-sibling linked range scans, point lookups, in-place updates, chained Castagnoli CRC32C (`0x82F63B78`)
+//! append-only WAL logging, torn-tail crash simulation + full replay recovery verification, and split-32
+//! FNV-1a 64-bit digest.
+
+PortCaps = [];
+
+local MAX_KEYS: int = 15;
+
+local MAX_CHILD: int = 16;
+
+local MAX_NODES: int = 512;
+
+local N_INS: int = 1024;
+
+local N_UPD: int = 512;
+
+local U32_MASK: int = 4294967295;
+
+/// Split-32 unsigned 64-bit FNV-1a accumulator.
+struct U64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// Arena-allocated Order-16 B+Tree (`hdr` stride 3: `[is_leaf, nkeys, next_leaf]`; `meta`:
+/// `[root, num_nodes, key_count, leaf_splits, int_splits, upd_hits]`).
+struct BTree { hdr: [int] = [], keys: [int] = [], vals: [int] = [], child: [int] = [], meta: [int] = [] }
+
+/// Append-only WAL buffer (stride 5: `[lsn, op, key, val, crc32c]`).
+struct WalLog { buf: [int] = [], count: int = 0, chain_crc: int = 0 }
+
+/// Cross-round benchmark totals (`st[0..12]`) and 64-bit FNV-1a checksum.
+struct Totals { st: [int] = [], checksum: U64 = U64() }
+
+local gi(a: [int], i: int) -> int = if i >= 0 && i < a.len { a[i] } else { 0 };
+
+local si(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local zeros_i(n: int) -> [int] = for _i in 0..<n { 0 };
+
+local lcg_next(s: int) -> int = bitAnd(s * 1103515245 + 12345, 2147483647);
+
+local build_crc_tab() -> [int] = for i in 0..<256 {
+    loop b {
+        initial .c = i;
+        while b < 8;
+        c' = if bitAnd(c, 1) != 0 { bitXor(shr(c, 1), 2197175160) } else { shr(c, 1) };
+    }.c
+};
+
+local crc32c_word(tab: [int], crc0: int, w: int) -> int = loop k {
+    initial .c = bitAnd(crc0, U32_MASK);
+    while k < 8;
+    byte = bitAnd(shr(w, k * 8), 255);
+    c' = bitAnd(bitXor(gi(tab, bitAnd(bitXor(c, byte), 255)), shr(c, 8)), U32_MASK);
+}.c;
+
+local crc32c_rec(tab: [int], prev: int, lsn: int, op: int, key: int, val: int) -> int {
+    c1 = crc32c_word(tab, bitXor(prev, U32_MASK), lsn);
+    c2 = crc32c_word(tab, crc32c_word(tab, c1, op), key);
+    bitAnd(bitXor(crc32c_word(tab, c2, val), U32_MASK), U32_MASK)
+}
+
+local fnv_u32(h: U64, v: int) -> U64 {
+    r = loop k {
+        initial .hi = h.hi;
+        initial .lo = h.lo;
+        while k < 4;
+        x = bitXor(lo, bitAnd(shr(v, k * 8), 255));
+        p = x * 435;
+        hi' = bitAnd(hi * 435 + shr(p, 32) + bitAnd(x, 16777215) * 256, U32_MASK);
+        lo' = bitAnd(p, U32_MASK);
+    };
+    U64(hi: r.hi, lo: r.lo)
+}
+
+local fnv_i64(h: U64, v: int) -> U64 = fnv_u32(fnv_u32(h, bitAnd(v, U32_MASK)), bitAnd(shr(v, 32), U32_MASK));
+
+local u32_hex(v: int) -> Utf8String = loop i {
+    initial .out = "";
+    while i < 8;
+    d = bitAnd(shr(v, (7 - i) * 4), 15);
+    out' = out ++ "0123456789abcdef".slice(d, d + 1);
+}.out;
+
+local parse_pos_int(s: Utf8String, def_val: int) -> int {
+    bs = s.bytes();
+    r = loop i {
+        initial .acc = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bitAnd(bs[i], 255);
+        d = b >= 48 && b <= 57 && acc <= 1000000;
+        ok' = d;
+        acc' = if d { acc * 10 + (b - 48) } else { acc };
+    };
+    if r.ok && r.acc > 0 && r.acc <= 1000000 { r.acc } else { def_val }
+}
+
+local btree_init() -> BTree {
+    h0 = for i in 0..<MAX_NODES * 3 { if i mod 3 == 2 { -1 } else { 0 } };
+    BTree(
+        hdr: si(h0, 0, 1),
+        keys: zeros_i(MAX_NODES * MAX_KEYS),
+        vals: zeros_i(MAX_NODES * MAX_KEYS),
+        child: zeros_i(MAX_NODES * MAX_CHILD),
+        meta: [0, 1, 0, 0, 0, 0],
+    )
+}
+
+local split_parent_ins(ks: [int], ch: [int], hdr: [int], parent: int, ci: int, sep: int, right: int) -> (
+    [int],
+    [int],
+    [int],
+) {
+    pn = gi(hdr, parent * 3 + 1);
+    pb_k = parent * MAX_KEYS;
+    pb_c = parent * MAX_CHILD;
+    sh = loop {
+        initial .j = pn;
+        initial .k = ks;
+        initial .c = ch;
+        while j > ci;
+        k' = si(k, pb_k + j, gi(k, pb_k + j - 1));
+        c' = si(c, pb_c + j + 1, gi(c, pb_c + j));
+        j' = j - 1;
+    };
+    (si(sh.k, pb_k + ci, sep), si(sh.c, pb_c + ci + 1, right), si(hdr, parent * 3 + 1, pn + 1))
+}
+
+local btree_split_child(bt: BTree, parent: int, ci: int) -> BTree {
+    full = gi(bt.child, parent * MAX_CHILD + ci);
+    right = gi(bt.meta, 1);
+    fb_k = full * MAX_KEYS;
+    rb_k = right * MAX_KEYS;
+    if gi(bt.hdr, full * 3) == 1 {
+        cp = loop j {
+            initial .k = bt.keys;
+            initial .v = bt.vals;
+            while j < 7;
+            k' = si(k, rb_k + j, gi(k, fb_k + 8 + j));
+            v' = si(v, rb_k + j, gi(v, fb_k + 8 + j));
+        };
+        sep = gi(cp.k, rb_k);
+        h1 = si(si(si(bt.hdr, right * 3, 1), full * 3 + 1, 8), right * 3 + 1, 7);
+        h2 = si(si(h1, right * 3 + 2, gi(h1, full * 3 + 2)), full * 3 + 2, right);
+        (k2, c2, h3) = split_parent_ins(cp.k, bt.child, h2, parent, ci, sep, right);
+        m1 = si(si(bt.meta, 1, right + 1), 3, gi(bt.meta, 3) + 1);
+        BTree(hdr: h3, keys: k2, vals: cp.v, child: c2, meta: m1)
+    } else {
+        sep = gi(bt.keys, fb_k + 7);
+        k1 = loop j {
+            initial .k = bt.keys;
+            while j < 7;
+            k' = si(k, rb_k + j, gi(k, fb_k + 8 + j));
+        }.k;
+        c1 = loop j {
+            initial .c = bt.child;
+            while j < 8;
+            c' = si(c, right * MAX_CHILD + j, gi(c, full * MAX_CHILD + 8 + j));
+        }.c;
+        h1 = si(si(si(bt.hdr, right * 3, 0), full * 3 + 1, 7), right * 3 + 1, 7);
+        (k2, c2, h2) = split_parent_ins(k1, c1, h1, parent, ci, sep, right);
+        m1 = si(si(bt.meta, 1, right + 1), 4, gi(bt.meta, 4) + 1);
+        BTree(hdr: h2, keys: k2, vals: bt.vals, child: c2, meta: m1)
+    }
+}
+
+local btree_leaf_insert(bt: BTree, cur: int, key: int, val: int) -> BTree {
+    n = gi(bt.hdr, cur * 3 + 1);
+    cb = cur * MAX_KEYS;
+    pos = loop {
+        initial .p = 0;
+        while p < n && gi(bt.keys, cb + p) < key;
+        p' = p + 1;
+    }.p;
+    if pos < n && gi(bt.keys, cb + pos) == key {
+        BTree(
+            hdr: bt.hdr,
+            keys: bt.keys,
+            vals: si(bt.vals, cb + pos, val),
+            child: bt.child,
+            meta: si(bt.meta, 5, gi(bt.meta, 5) + 1),
+        )
+    } else {
+        sh = loop {
+            initial .j = n;
+            initial .k = bt.keys;
+            initial .v = bt.vals;
+            while j > pos;
+            k' = si(k, cb + j, gi(k, cb + j - 1));
+            v' = si(v, cb + j, gi(v, cb + j - 1));
+            j' = j - 1;
+        };
+        BTree(
+            hdr: si(bt.hdr, cur * 3 + 1, n + 1),
+            keys: si(sh.k, cb + pos, key),
+            vals: si(sh.v, cb + pos, val),
+            child: bt.child,
+            meta: si(bt.meta, 2, gi(bt.meta, 2) + 1),
+        )
+    }
+}
+
+local btree_put(bt0: BTree, key: int, val: int) -> BTree {
+    rt0 = gi(bt0.meta, 0);
+    bt1 = if gi(bt0.hdr, rt0 * 3 + 1) == MAX_KEYS {
+        nr = gi(bt0.meta, 1);
+        h1 = si(si(bt0.hdr, nr * 3, 0), nr * 3 + 1, 0);
+        c1 = si(bt0.child, nr * MAX_CHILD, rt0);
+        m1 = si(si(bt0.meta, 0, nr), 1, nr + 1);
+        btree_split_child(BTree(hdr: h1, keys: bt0.keys, vals: bt0.vals, child: c1, meta: m1), nr, 0)
+    } else { bt0 };
+    walk = loop {
+        initial .b = bt1;
+        initial .cur = gi(bt1.meta, 0);
+        while gi(b.hdr, cur * 3) == 0;
+        n = gi(b.hdr, cur * 3 + 1);
+        ci0 = loop {
+            initial .i = 0;
+            while i < n && key >= gi(b.keys, cur * MAX_KEYS + i);
+            i' = i + 1;
+        }.i;
+        ch0 = gi(b.child, cur * MAX_CHILD + ci0);
+        (b1, ci1) = if gi(b.hdr, ch0 * 3 + 1) == MAX_KEYS {
+            bs = btree_split_child(b, cur, ci0);
+            (bs, if key >= gi(bs.keys, cur * MAX_KEYS + ci0) { ci0 + 1 } else { ci0 })
+        } else { (b, ci0) };
+        b' = b1;
+        cur' = gi(b1.child, cur * MAX_CHILD + ci1);
+    };
+    btree_leaf_insert(walk.b, walk.cur, key, val)
+}
+
+local btree_find_leaf(bt: BTree, key: int) -> int = loop {
+    initial .cur = gi(bt.meta, 0);
+    while gi(bt.hdr, cur * 3) == 0;
+    n = gi(bt.hdr, cur * 3 + 1);
+    ci = loop {
+        initial .i = 0;
+        while i < n && key >= gi(bt.keys, cur * MAX_KEYS + i);
+        i' = i + 1;
+    }.i;
+    cur' = gi(bt.child, cur * MAX_CHILD + ci);
+}.cur;
+
+local btree_get(bt: BTree, key: int) -> (bool, int) {
+    leaf = btree_find_leaf(bt, key);
+    n = gi(bt.hdr, leaf * 3 + 1);
+    lb = leaf * MAX_KEYS;
+    r = loop i {
+        initial .hit = false;
+        initial .val = 0;
+        initial .stop = false;
+        while i < n && !stop;
+        k = gi(bt.keys, lb + i);
+        hit' = if k == key { true } else { hit };
+        val' = if k == key { gi(bt.vals, lb + i) } else { val };
+        stop' = k >= key;
+    };
+    (r.hit, r.val)
+}
+
+local btree_range_scan(bt: BTree, lo: int, hi: int) -> (int, int) {
+    r = loop {
+        initial .leaf = btree_find_leaf(bt, lo);
+        initial .rows = 0;
+        initial .sum = 0;
+        initial .done = false;
+        while leaf >= 0 && !done;
+        n = gi(bt.hdr, leaf * 3 + 1);
+        lb = leaf * MAX_KEYS;
+        s = loop i {
+            initial .rc = rows;
+            initial .sm = sum;
+            initial .dn = false;
+            while i < n && !dn;
+            k = gi(bt.keys, lb + i);
+            dn' = k > hi;
+            rc' = if k >= lo && k <= hi { rc + 1 } else { rc };
+            sm' = if k >= lo && k <= hi { sm + gi(bt.vals, lb + i) } else { sm };
+        };
+        rows' = s.rc;
+        sum' = s.sm;
+        done' = s.dn;
+        leaf' = gi(bt.hdr, leaf * 3 + 2);
+    };
+    (r.rows, r.sum)
+}
+
+local btree_full_digest(bt: BTree) -> (int, int, U64) {
+    first = loop {
+        initial .cur = gi(bt.meta, 0);
+        while gi(bt.hdr, cur * 3) == 0;
+        cur' = gi(bt.child, cur * MAX_CHILD);
+    }.cur;
+    r = loop {
+        initial .cur = first;
+        initial .cnt = 0;
+        initial .sum = 0;
+        initial .h = U64();
+        while cur >= 0;
+        n = gi(bt.hdr, cur * 3 + 1);
+        lb = cur * MAX_KEYS;
+        s = loop i {
+            initial .cc = cnt;
+            initial .sm = sum;
+            initial .hh = h;
+            while i < n;
+            k = gi(bt.keys, lb + i);
+            v = gi(bt.vals, lb + i);
+            cc' = cc + 1;
+            sm' = sm + v;
+            hh' = fnv_i64(fnv_i64(hh, k), v);
+        };
+        cnt' = s.cc;
+        sum' = s.sm;
+        h' = s.hh;
+        cur' = gi(bt.hdr, cur * 3 + 2);
+    };
+    (r.cnt, r.sum, r.h)
+}
+
+local wal_append(wal: WalLog, tab: [int], op: int, key: int, val: int) -> WalLog {
+    idx = wal.count;
+    lsn = idx + 1;
+    crc = crc32c_rec(tab, wal.chain_crc, lsn, op, key, val);
+    b = idx * 5;
+    b1 = si(si(si(si(si(wal.buf, b, lsn), b + 1, op), b + 2, key), b + 3, val), b + 4, crc);
+    WalLog(buf: b1, count: idx + 1, chain_crc: crc)
+}
+
+local wal_replay(wal: WalLog, tab: [int]) -> (BTree, int, int, int) {
+    r = loop i {
+        initial .bt = btree_init();
+        initial .prev = 0;
+        initial .rep = 0;
+        initial .rej = 0;
+        initial .stop = false;
+        while i < wal.count && !stop;
+        b = i * 5;
+        lsn = gi(wal.buf, b);
+        op = gi(wal.buf, b + 1);
+        key = gi(wal.buf, b + 2);
+        val = gi(wal.buf, b + 3);
+        exp = crc32c_rec(tab, prev, lsn, op, key, val);
+        if exp != gi(wal.buf, b + 4) || lsn != i + 1 {
+            rej' = rej + 1;
+            stop' = true;
+        } else {
+            bt' = btree_put(bt, key, val);
+            prev' = exp;
+            rep' = rep + 1;
+        };
+    };
+    (r.bt, r.rep, r.rej, r.prev)
+}
+
+local run_writes(tab: [int], round_idx: int) -> (BTree, WalLog, [int], int) {
+    rng0 = bitAnd(135792468 + round_idx * 2654435761, 2147483647);
+    p1 = loop i {
+        initial .bt = btree_init();
+        initial .wal = WalLog(buf: zeros_i(8000));
+        initial .ik = zeros_i(N_INS);
+        initial .rng = rng0;
+        while i < N_INS;
+        r1 = lcg_next(rng);
+        k = if bitAnd(i, 7) == 0 { i * 11 + round_idx * 7 } else { bitAnd(shr(r1, 4), 16383) };
+        r2 = lcg_next(r1);
+        v = bitAnd(shr(r2, 3), 65535) + 1;
+        rng' = r2;
+        ik' = si(ik, i, k);
+        wal' = wal_append(wal, tab, 1, k, v);
+        bt' = btree_put(bt, k, v);
+    };
+    p2 = loop i {
+        initial .bt = p1.bt;
+        initial .wal = p1.wal;
+        initial .rng = p1.rng;
+        while i < N_UPD;
+        r1 = lcg_next(rng);
+        k = if bitAnd(i, 3) != 0 { gi(p1.ik, bitAnd(shr(r1, 4), N_INS - 1)) } else {
+            bitAnd(shr(r1, 4), 16383)
+        };
+        r2 = lcg_next(r1);
+        v = bitAnd(shr(r2, 3), 65535) + 100001;
+        rng' = r2;
+        wal' = wal_append(wal, tab, 2, k, v);
+        bt' = btree_put(bt, k, v);
+    };
+    (p2.bt, p2.wal, p1.ik, p2.rng)
+}
+
+local run_queries(bt: BTree, ik: [int], rng0: int) -> (int, int, int, int) {
+    q1 = loop i {
+        initial .ph = 0;
+        initial .ps = 0;
+        initial .rng = rng0;
+        while i < 1024;
+        r1 = lcg_next(rng);
+        k = if bitAnd(i, 1) == 0 { gi(ik, bitAnd(shr(r1, 4), N_INS - 1)) } else { bitAnd(shr(r1, 4), 16383) };
+        (hit, v) = btree_get(bt, k);
+        rng' = r1;
+        ph' = if hit { ph + 1 } else { ph };
+        ps' = if hit { ps + v } else { ps };
+    };
+    q2 = loop i {
+        initial .rr = 0;
+        initial .rs = 0;
+        initial .rng = q1.rng;
+        while i < 128;
+        r1 = lcg_next(rng);
+        lo = bitAnd(shr(r1, 4), 15871);
+        r2 = lcg_next(r1);
+        (rows, sum) = btree_range_scan(bt, lo, lo + 64 + bitAnd(shr(r2, 4), 511));
+        rng' = r2;
+        rr' = rr + rows;
+        rs' = rs + sum;
+    };
+    (q1.ph, q1.ps, q2.rr, q2.rs)
+}
+
+local run_round(tab: [int], round_idx: int, tot: Totals) -> Totals {
+    (bt, wal0, ik, rng2) = run_writes(tab, round_idx);
+    (ph, ps, rr, rs) = run_queries(bt, ik, rng2);
+    (c0, s0, h0) = btree_full_digest(bt);
+    ti = wal0.count;
+    tb = ti * 5;
+    wb0 = si(si(si(wal0.buf, tb, ti + 1), tb + 1, 2), tb + 2, 42);
+    wb = si(si(wb0, tb + 3, 999999), tb + 4, bitXor(wal0.chain_crc, 1));
+    wal1 = WalLog(buf: wb, count: ti + 1, chain_crc: wal0.chain_crc);
+    (rec, rep, rej, rep_crc) = wal_replay(wal1, tab);
+    (c1, s1, h1) = btree_full_digest(rec);
+    ok = if c0 == c1 && s0 == s1 && h0.hi == h1.hi && h0.lo == h1.lo && rep == N_INS + N_UPD && rej == 1 {
+        1
+    } else { 0 };
+    wc = bitAnd(bitXor(crc32c_word(tab, bitXor(gi(tot.st, 12), U32_MASK), rep_crc), U32_MASK), U32_MASK);
+    cs1 = fnv_i64(fnv_i64(tot.checksum, h1.lo), h1.hi);
+    cs2 = fnv_i64(fnv_i64(fnv_i64(fnv_i64(cs1, c1), rs), ps), rep_crc);
+    d = [c1, gi(bt.meta, 1), gi(bt.meta, 3), gi(bt.meta, 4), ph, ps, rr, rs, wal1.count, rep, rej, ok];
+    st1 = for i in 0..<13 { if i < 12 { gi(tot.st, i) + gi(d, i) } else { wc } };
+    Totals(st: st1, checksum: cs2)
+}
+
+/// CLI entrypoint for the Order-16 B+Tree + WAL crash-recovery engine benchmark.
+main(m: MainArgs) -> int {
+    scale = bitAnd(if m.args.len > 1 { parse_pos_int(m.args[1], 1) } else { 1 }, 1048575);
+    tab = build_crc_tab();
+    tot = loop r {
+        initial .acc = Totals(st: zeros_i(13));
+        while r < scale;
+        acc' = run_round(tab, r, acc);
+    }.acc;
+    s = tot.st;
+    wc_hex = u32_hex(gi(s, 12));
+    cs_hex = u32_hex(tot.checksum.hi) ++ u32_hex(tot.checksum.lo);
+    m.stdout <- "db_btree_wal_engine scale=${scale} rounds=${scale} order=16 "
+        ++ "inserts=${scale * N_INS} updates=${scale * N_UPD} lookups=${scale * 1024} "
+        ++ "scans=${scale * 128}\n"
+        ++ "btree key_count=${gi(s, 0)} nodes=${gi(s, 1)} leaf_splits=${gi(s, 2)} "
+        ++ "int_splits=${gi(s, 3)} point_hits=${gi(s, 4)} point_sum=${gi(s, 5)}\n"
+        ++ "scan range_rows=${gi(s, 6)} range_sum=${gi(s, 7)} wal_records=${gi(s, 8)} "
+        ++ "wal_replayed=${gi(s, 9)} wal_corrupt=${gi(s, 10)} recovery_ok=${gi(s, 11)}/${scale}\n"
+        ++ "digest wal_crc=${wc_hex} checksum=${cs_hex}\n";
+    0
+}
