@@ -1,0 +1,491 @@
+//! Relocatable `aarch64-windows` COFF64 `.obj` emitter (`IMAGE_FILE_MACHINE_ARM64 = 0xAA64`,
+//! `PortCaps = []`).
+//!
+//! Emits `.text`, `.rdata`, `.pdata`, and `.xdata` (Windows ARM64 SEH packed 1-word and full unwind records
+//! matching `zed/backend/abi/seh_arm64.zed`), COFF ARM64 relocations (`IMAGE_REL_ARM64_ADDR32NB`, `BRANCH26`,
+//! `PAGEBASE_REL21`, `PAGEOFFSET_12A`, `PAGEOFFSET_12L`, `ADDR64`), local `.rdata` offset symbols (for
+//! non-zero COFF addends), and COFF 18-byte symbol + string tables. Deterministic (`TimeDateStamp = 0`).
+
+import consts.{A64_ENC};
+import isa_tiers.{append_i, gi, push_u16, push_u32, push_zeros, set_i};
+import obj_emit_common.{
+    Arm64ObjInput,
+    OBJ_RELOC_EXT,
+    arm64_obj_input_valid,
+    dec_str,
+    is_rodata_sym,
+    pad_align,
+    push_utf8_cstr,
+};
+
+/// COFF64 header, section, symbol, relocation, and alignment constants (`IMAGE_FILE_MACHINE_ARM64 = 0xAA64`).
+COFF_A64 = {
+    #machine_arm64 -> 0xAA64,
+    #hdr_sz -> 20,
+    #shdr_sz -> 40,
+    #num_sections -> 4,
+    #reloc_sz -> 10,
+    #sym_sz -> 18,
+    #short_name_max -> 8,
+    #scn_text -> 0x60300020,
+    #scn_rdata -> 0x40400040,
+    #scn_pdata -> 0x40300040,
+    #scn_xdata -> 0x40300040,
+    #scn_nreloc_ovfl -> 0x01000000,
+    #max_u16_relocs -> 65534,
+    #u16_max -> 65535,
+    #dtype_func -> 0x20,
+    #cls_external -> 2,
+    #cls_static -> 3,
+    #sec_text -> 1,
+    #sec_rdata -> 2,
+    #sec_pdata -> 3,
+    #sec_xdata -> 4,
+    #sym_sec_base -> 4,
+    #rel_addr32nb -> 2,
+    #rel_branch26 -> 3,
+    #rel_pagebase21 -> 4,
+    #rel_pageoff12a -> 6,
+    #rel_pageoff12l -> 7,
+    #rel_addr64 -> 14,
+};
+
+/// Windows ARM64 SEH unwind opcodes and packed/unpacked `.pdata`/`.xdata` bitfield constants (bit-identical
+/// to `zed/backend/abi/seh_arm64.zed`).
+local SEH_K = {
+    #alloc_s_max -> 31,
+    #alloc_m_max -> 2047,
+    #alloc_m_base -> 0xC0,
+    #alloc_m_hi_mask -> 7,
+    #alloc_l -> 0xE0,
+    #save_fplr -> 0x40,
+    #save_fplr_x -> 0x80,
+    #save_regp -> 0xC8,
+    #save_reg -> 0xD0,
+    #save_fregp -> 0xD8,
+    #save_freg -> 0xDC,
+    #set_fp -> 0xE1,
+    #add_fp -> 0xE2,
+    #nop -> 0xE3,
+    #end -> 0xE4,
+    #off6_mask -> 0x3F,
+    #reg_lo_sh -> 6,
+    #reg2_mask -> 3,
+    #byte_mod -> 256,
+    #u16_div -> 65536,
+    #byte_mask -> 255,
+    #stp_max_off -> 504,
+    #pdata_max_words -> 2047,
+    #pdata_max_units -> 511,
+    #pdata_max_gprs -> 10,
+    #pdata_max_fps -> 8,
+    #pdata_cr_chained_sh -> 0x0060_0000,
+    #pdata_sh_words -> 2,
+    #pdata_sh_regf -> 13,
+    #pdata_sh_regi -> 16,
+    #pdata_sh_frame -> 23,
+    #xdata_words_mask -> 0x3FFFF,
+    #xdata_e_bit -> 0x0020_0000,
+    #xdata_cw_mul -> 0x0800_0000,
+    #xdata_rva_mask -> 0xFFFF_FFFC,
+};
+
+/// Map from internal relocation kind (`1..=8`) to COFF64 `IMAGE_REL_ARM64_*` codes.
+local COFF_RTYPE = {
+    OBJ_RELOC_EXT[#call26] -> COFF_A64[#rel_branch26],
+    OBJ_RELOC_EXT[#jump26] -> COFF_A64[#rel_branch26],
+    OBJ_RELOC_EXT[#page21] -> COFF_A64[#rel_pagebase21],
+    OBJ_RELOC_EXT[#pageoff12] -> COFF_A64[#rel_pageoff12a],
+    OBJ_RELOC_EXT[#got_page21] -> COFF_A64[#rel_pagebase21],
+    OBJ_RELOC_EXT[#got_pageoff12] -> COFF_A64[#rel_pageoff12l],
+    OBJ_RELOC_EXT[#abs64] -> COFF_A64[#rel_addr64],
+    OBJ_RELOC_EXT[#pageoff12l] -> COFF_A64[#rel_pageoff12l],
+};
+
+/// Per-function Windows ARM64 SEH frame metadata for `.pdata`/`.xdata` synthesis.
+struct Arm64CoffUnwind {
+    frame_bytes: int,
+    out_base: int,
+    saved_gpr_cnt: int,
+    saved_fp_cnt: int,
+    has_chkstk: bool,
+}
+
+/// Returns a standard chained-frame [Arm64CoffUnwind] descriptor for a function with [frame_bytes].
+arm64_coff_unwind_default(frame_bytes: int) -> Arm64CoffUnwind = Arm64CoffUnwind(
+    frame_bytes:,
+    out_base: 0,
+    saved_gpr_cnt: 0,
+    saved_fp_cnt: 0,
+    has_chkstk: frame_bytes >= A64_ENC[#page_size],
+);
+
+// --- 1. Windows ARM64 SEH `.pdata`/`.xdata` Synthesis (`seh_arm64.zed` Parity) ---
+
+/// Appends ARM64 `.xdata` stack-allocation unwind opcode (`alloc_s`/`alloc_m`/`alloc_l`) for [frame_bytes].
+local push_arm64_alloc_uw(codes: [int], frame_bytes: int) -> [int] {
+    units = frame_bytes div A64_ENC[#stack_align];
+    if units <= 0 { codes } else if units <= SEH_K[#alloc_s_max] { codes.push(units) } else if units
+        <= SEH_K[#alloc_m_max] {
+        codes
+            .push(bitOr(SEH_K[#alloc_m_base], bitAnd(units div SEH_K[#byte_mod], SEH_K[#alloc_m_hi_mask])))
+            .push(bitAnd(units, SEH_K[#byte_mask]))
+    } else {
+        codes
+            .push(SEH_K[#alloc_l])
+            .push(bitAnd(units div SEH_K[#u16_div], SEH_K[#byte_mask]))
+            .push(bitAnd(units div SEH_K[#byte_mod], SEH_K[#byte_mask]))
+            .push(bitAnd(units, SEH_K[#byte_mask]))
+    }
+}
+
+/// Builds ARM64 `.xdata` unwind codes in reverse prologue order matching `seh_arm64.zed`.
+local build_arm64_xdata_codes(uw: Arm64CoffUnwind) -> [int] {
+    out_z = uw.out_base div A64_ENC[#word_bytes];
+    gpr_steps = (uw.saved_gpr_cnt + 1) div 2;
+    fp_steps = (uw.saved_fp_cnt + 1) div 2;
+    fp_z0 = out_z + 2 + gpr_steps * 2;
+    c_fp = loop i {
+        initial .b: [int] = [];
+        while i < fp_steps;
+        k = fp_steps - 1 - i;
+        xr = k * 2;
+        z = bitAnd(fp_z0 + k * 2, SEH_K[#off6_mask]);
+        opc = if xr + 1 < uw.saved_fp_cnt then SEH_K[#save_fregp] else SEH_K[#save_freg];
+        b' = b
+            .push(bitOr(opc, bitAnd(xr div A64_ENC[#insn_bytes], 1)))
+            .push(bitOr(shl(bitAnd(xr, SEH_K[#reg2_mask]), SEH_K[#reg_lo_sh]), z));
+    }.b;
+    c_gpr = loop i {
+        initial .b = c_fp;
+        while i < gpr_steps;
+        k = gpr_steps - 1 - i;
+        xr = k * 2;
+        z = bitAnd(out_z + k * 2 + 2, SEH_K[#off6_mask]);
+        opc = if xr + 1 < uw.saved_gpr_cnt then SEH_K[#save_regp] else SEH_K[#save_reg];
+        b' = b
+            .push(bitOr(opc, bitAnd(xr div A64_ENC[#insn_bytes], SEH_K[#reg2_mask])))
+            .push(bitOr(shl(bitAnd(xr, SEH_K[#reg2_mask]), SEH_K[#reg_lo_sh]), z));
+    }.b;
+    c_setfp = if out_z == 0 { c_gpr.push(SEH_K[#set_fp]) } else {
+        c_gpr.push(SEH_K[#add_fp]).push(bitAnd(out_z, SEH_K[#byte_mask]))
+    };
+    c_alloc = if uw.has_chkstk || out_z > 0 || uw.frame_bytes > SEH_K[#stp_max_off] {
+        push_arm64_alloc_uw(
+            c_setfp.push(bitOr(SEH_K[#save_fplr], bitAnd(out_z, SEH_K[#off6_mask]))),
+            uw.frame_bytes,
+        )
+    } else if uw.frame_bytes >= A64_ENC[#stack_align] {
+        c_setfp.push(
+            bitOr(
+                SEH_K[#save_fplr_x],
+                bitAnd(uw.frame_bytes div A64_ENC[#word_bytes] - 1, SEH_K[#off6_mask]),
+            ),
+        )
+    } else { c_setfp };
+    c_alloc.push(SEH_K[#end])
+}
+
+/// Synthesizes Windows ARM64 SEH `(is_packed, pdata_8b, xdata_bytes)` bit-identical to `seh_arm64.zed`.
+arm64_build_seh_pdata_xdata(begin_rva: int, code_bytes: int, xdata_rva: int, uw: Arm64CoffUnwind) -> (
+    bool,
+    [int],
+    [int],
+) {
+    words = code_bytes div A64_ENC[#insn_bytes];
+    f_units = uw.frame_bytes div A64_ENC[#stack_align];
+    sz_ok = code_bytes >= 0
+        && uw.frame_bytes >= 0
+        && words <= SEH_K[#pdata_max_words]
+        && f_units <= SEH_K[#pdata_max_units]
+        && uw.frame_bytes <= SEH_K[#stp_max_off];
+    reg_ok = uw.saved_gpr_cnt >= 0
+        && uw.saved_gpr_cnt <= SEH_K[#pdata_max_gprs]
+        && uw.saved_fp_cnt >= 0
+        && uw.saved_fp_cnt != 1
+        && uw.saved_fp_cnt <= SEH_K[#pdata_max_fps];
+    if !uw.has_chkstk && uw.out_base == 0 && sz_ok && reg_ok {
+        reg_f = if uw.saved_fp_cnt == 0 then 0 else uw.saved_fp_cnt - 1;
+        p0 = bitOr(1, bitOr(shl(words, SEH_K[#pdata_sh_words]), shl(reg_f, SEH_K[#pdata_sh_regf])));
+        p1 = bitOr(shl(uw.saved_gpr_cnt, SEH_K[#pdata_sh_regi]), shl(f_units, SEH_K[#pdata_sh_frame]));
+        packed = bitOr(bitOr(p0, p1), SEH_K[#pdata_cr_chained_sh]);
+        (true, push_u32(push_u32([], begin_rva), packed), [])
+    } else {
+        c3 = build_arm64_xdata_codes(uw);
+        padded = loop {
+            initial .b = c3;
+            while b.len < c3.len + pad_align(c3.len, A64_ENC[#insn_bytes]);
+            b*.push(SEH_K[#nop]);
+        }.b;
+        hdr = bitOr(
+            bitAnd(words, SEH_K[#xdata_words_mask]),
+            bitOr(SEH_K[#xdata_e_bit], padded.len div A64_ENC[#insn_bytes] * SEH_K[#xdata_cw_mul]),
+        );
+        (
+            false,
+            push_u32(push_u32([], begin_rva), bitAnd(xdata_rva, SEH_K[#xdata_rva_mask])),
+            append_i(push_u32([], hdr), padded),
+        )
+    }
+}
+
+// --- 2. COFF64 Header, Section, Relocation, & Symbol Serializers ---
+
+/// Appends an 8-byte NUL-padded short ASCII name onto [buf].
+local push_fixed8(buf: [int], name: Utf8String) -> [int] = loop i {
+    initial .out = buf;
+    while i < COFF_A64[#short_name_max];
+    out*.push(if i < name.byte_len then name.byte_at(i) else 0);
+}.out;
+
+/// Appends one 40-byte `IMAGE_SECTION_HEADER` onto [buf].
+local emit_coff_shdr(
+    buf: [int],
+    name: Utf8String,
+    raw_sz: int,
+    raw_off: int,
+    rel_off: int,
+    nreloc: int,
+    chars: int,
+) -> [int] {
+    ovfl = nreloc > COFF_A64[#max_u16_relocs];
+    c_final = if ovfl then bitOr(chars, COFF_A64[#scn_nreloc_ovfl]) else chars;
+    n_hdr = if ovfl then COFF_A64[#u16_max] else nreloc;
+    b0 = push_u32(push_u32(push_fixed8(buf, name), 0), 0);
+    b1 = push_u32(push_u32(b0, raw_sz), if raw_sz > 0 then raw_off else 0);
+    b2 = push_u32(push_u32(b1, if nreloc > 0 then rel_off else 0), 0);
+    push_u32(push_u16(push_u16(b2, n_hdr), 0), c_final)
+}
+
+/// Appends one 10-byte COFF `IMAGE_RELOCATION` entry `(VirtualAddress, SymbolTableIndex, Type)`.
+local emit_coff_reloc(buf: [int], vaddr: int, sym_idx: int, rtype: int) -> [int] = push_u16(
+    push_u32(push_u32(buf, vaddr), sym_idx),
+    rtype,
+);
+
+/// Appends one 18-byte COFF `IMAGE_SYMBOL` entry and updates [strtab] for names longer than 8 bytes.
+local emit_coff_sym(
+    syms: [int],
+    strtab: [int],
+    name: Utf8String,
+    value: int,
+    sec_num: int,
+    sym_ty: int,
+    storage_cls: int,
+) -> ([int], [int]) {
+    (s0, st1) = if name.byte_len <= COFF_A64[#short_name_max] { (push_fixed8(syms, name), strtab) } else {
+        str_off = strtab.len;
+        (push_u32(push_u32(syms, 0), str_off), push_utf8_cstr(strtab, name, false))
+    };
+    s1 = push_u16(push_u16(push_u32(s0, value), sec_num), sym_ty).push(storage_cls).push(0);
+    (s1, st1)
+}
+
+/// Finds index of [val] in [xs], or `-1` if absent.
+local find_int(xs: [int], val: int) -> int = loop i {
+    initial .hit = -1;
+    while i < xs.len && hit < 0;
+    if gi(xs, i, -1) == val {
+        hit' = i;
+    };
+}.hit;
+
+/// Patches a 64-bit signed little-endian integer [val] at byte offset [off] inside [code].
+local patch_u64_le(code: [int], off: int, val: int) -> [int] = loop k {
+    initial .cur = code;
+    initial .v = val;
+    while k < A64_ENC[#word_bytes];
+    cur' = set_i(cur, off + k, bitAnd(v, SEH_K[#byte_mask]));
+    v' = shr(v, 8);
+}.cur;
+
+/// Collects distinct non-zero `.rdata` addends referenced by `.text` relocations, builds `.text` COFF
+/// relocations (plus inline `ADDR64` addend patches), and returns `(patched_code, rel_bytes, nrel, ro_offs)`.
+local build_text_coff_relocs(inp: Arm64ObjInput, ro_sym_base: int) -> ([int], [int], int, [int]) {
+    fn_cnt = inp.fn_offs.len;
+    ro_offs = loop i {
+        initial .out: [int] = [];
+        while i < inp.reloc_offs.len;
+        rs = gi(inp.reloc_syms, i, -999);
+        add = gi(inp.reloc_addends, i, 0);
+        rk = gi(inp.reloc_kinds, i, 1);
+        if is_rodata_sym(rs) && add > 0 && rk != OBJ_RELOC_EXT[#abs64] && find_int(out, add) < 0 {
+            out*.push(add);
+        };
+    }.out;
+    raw = loop i {
+        initial .c = inp.code;
+        initial .rb: [int] = [];
+        while i < inp.reloc_offs.len;
+        roff = gi(inp.reloc_offs, i, 0);
+        rk = gi(inp.reloc_kinds, i, 1);
+        rs = gi(inp.reloc_syms, i, -999);
+        add = gi(inp.reloc_addends, i, 0);
+        rt = if COFF_RTYPE.contains(rk) then COFF_RTYPE[rk] else COFF_A64[#rel_pageoff12a];
+        sidx = if is_rodata_sym(rs) {
+            if add > 0 && rk != OBJ_RELOC_EXT[#abs64] { ro_sym_base + find_int(ro_offs, add) } else { 1 }
+        } else { COFF_A64[#sym_sec_base] + rs };
+        if rk == OBJ_RELOC_EXT[#abs64] && add != 0 {
+            c' = patch_u64_le(c, roff, add);
+        };
+        rb' = emit_coff_reloc(rb, roff, sidx, rt);
+    };
+    cnt = inp.reloc_offs.len;
+    final_rb = if cnt > COFF_A64[#max_u16_relocs] {
+        append_i(emit_coff_reloc([], cnt + 1, 0, 0), raw.rb)
+    } else { raw.rb };
+    (raw.c, final_rb, if cnt > COFF_A64[#max_u16_relocs] then cnt + 1 else cnt, ro_offs)
+}
+
+/// Builds `.pdata`, `.xdata`, `.pdata` relocations, and local `$X*` symbol offsets for all functions.
+local build_coff_seh_sections(fn_lens: [int], unwinds: [Arm64CoffUnwind], xd_sym_base: int) -> (
+    [int],
+    [int],
+    [int],
+    int,
+    [int],
+) {
+    st = loop i {
+        initial .pd: [int] = [];
+        initial .xd: [int] = [];
+        initial .prel: [int] = [];
+        initial .pr_cnt = 0;
+        initial .xd_offs: [int] = [];
+        while i < fn_lens.len;
+        uw = if i < unwinds.len then unwinds[i] else arm64_coff_unwind_default(A64_ENC[#stack_align]);
+        pd_off = pd.len;
+        xd_off = xd.len;
+        (is_pk, pd_ent, xd_ent) = arm64_build_seh_pdata_xdata(0, gi(fn_lens, i, 4), 0, uw);
+        pd' = append_i(pd, pd_ent);
+        // Word 0: ADDR32NB targeting function symbol `COFF_A64[#sym_sec_base] + i`.
+        r0 = emit_coff_reloc(prel, pd_off, COFF_A64[#sym_sec_base] + i, COFF_A64[#rel_addr32nb]);
+        if is_pk {
+            prel' = r0;
+            pr_cnt' = pr_cnt + 1;
+        } else {
+            xd_sym = xd_sym_base + xd_offs.len;
+            xd_offs*.push(xd_off);
+            xd' = append_i(xd, xd_ent);
+            prel' = emit_coff_reloc(r0, pd_off + A64_ENC[#insn_bytes], xd_sym, COFF_A64[#rel_addr32nb]);
+            pr_cnt' = pr_cnt + 2;
+        };
+    };
+    (st.pd, st.xd, st.prel, st.pr_cnt, st.xd_offs)
+}
+
+/// Appends `n` local static COFF symbols `<pfx>0..<pfx>(n-1)` at [offs] in section [sec_num].
+local emit_coff_local_syms(syms: [int], strtab: [int], pfx: Utf8String, offs: [int], sec_num: int) -> (
+    [int],
+    [int],
+) {
+    st = loop k {
+        initial .sy = syms;
+        initial .st = strtab;
+        while k < offs.len;
+        (nsy, nst) = emit_coff_sym(
+            sy,
+            st,
+            pfx ++ dec_str(k),
+            gi(offs, k, 0),
+            sec_num,
+            0,
+            COFF_A64[#cls_static],
+        );
+        sy' = nsy;
+        st' = nst;
+    };
+    (st.sy, st.st)
+}
+
+/// Serializes the COFF64 symbol table (`4` section syms + fns + exts + `$R*` + `$X*`) and string table.
+local build_coff_symtab(inp: Arm64ObjInput, ro_offs: [int], xd_offs: [int]) -> ([int], [int], int) {
+    (s0, st1) = emit_coff_sym([], [0, 0, 0, 0], ".text", 0, COFF_A64[#sec_text], 0, COFF_A64[#cls_static]);
+    (s1, st2) = emit_coff_sym(s0, st1, ".rdata", 0, COFF_A64[#sec_rdata], 0, COFF_A64[#cls_static]);
+    (s2, st3) = emit_coff_sym(s1, st2, ".pdata", 0, COFF_A64[#sec_pdata], 0, COFF_A64[#cls_static]);
+    (s3, st4) = emit_coff_sym(s2, st3, ".xdata", 0, COFF_A64[#sec_xdata], 0, COFF_A64[#cls_static]);
+    fn_st = loop i {
+        initial .sy = s3;
+        initial .st = st4;
+        while i < inp.fn_names.len;
+        (nsy, nst) = emit_coff_sym(
+            sy,
+            st,
+            inp.fn_names[i],
+            gi(inp.fn_offs, i, 0),
+            COFF_A64[#sec_text],
+            COFF_A64[#dtype_func],
+            COFF_A64[#cls_external],
+        );
+        sy' = nsy;
+        st' = nst;
+    };
+    ex_st = loop j {
+        initial .sy = fn_st.sy;
+        initial .st = fn_st.st;
+        while j < inp.ext_names.len;
+        (nsy, nst) = emit_coff_sym(sy, st, inp.ext_names[j], 0, 0, 0, COFF_A64[#cls_external]);
+        sy' = nsy;
+        st' = nst;
+    };
+    (s_ro, st_ro) = emit_coff_local_syms(ex_st.sy, ex_st.st, "$R", ro_offs, COFF_A64[#sec_rdata]);
+    (s_xd, st_xd) = emit_coff_local_syms(s_ro, st_ro, "$X", xd_offs, COFF_A64[#sec_xdata]);
+    str_sz = st_xd.len;
+    st_fin = set_i(
+        set_i(
+            set_i(set_i(st_xd, 0, bitAnd(str_sz, 255)), 1, bitAnd(shr(str_sz, 8), 255)),
+            2,
+            bitAnd(shr(str_sz, 16), 255),
+        ),
+        3,
+        bitAnd(shr(str_sz, 24), 255),
+    );
+    total = COFF_A64[#sym_sec_base] + inp.fn_names.len + inp.ext_names.len + ro_offs.len + xd_offs.len;
+    (s_xd, st_fin, total)
+}
+
+/// Validates COFF64-specific constraints (`rodata` addends non-negative and in-bounds of `inp.rodata`).
+local coff_addends_valid(inp: Arm64ObjInput) -> bool = loop i {
+    initial .ok = true;
+    while i < inp.reloc_offs.len && ok;
+    rs = gi(inp.reloc_syms, i, -999);
+    add = gi(inp.reloc_addends, i, 0);
+    rk = gi(inp.reloc_kinds, i, 1);
+    if is_rodata_sym(rs) && rk != OBJ_RELOC_EXT[#abs64] && (add < 0 || add > inp.rodata.len) {
+        ok' = false;
+    } else if !is_rodata_sym(rs) && rk != OBJ_RELOC_EXT[#abs64] && add != 0 {
+        ok' = false;
+    };
+}.ok;
+
+/// Emits a relocatable `aarch64-windows` COFF64 `.obj` (`0xAA64`) with explicit per-function SEH [unwinds];
+/// returns `[]` fail-closed on malformed inputs.
+arm64_emit_coff64_with_unwind(
+    inp: Arm64ObjInput,
+    unwinds: [Arm64CoffUnwind],
+) -> [int] = if !arm64_obj_input_valid(inp) || !coff_addends_valid(inp) { [] } else {
+    ro_sym_base = COFF_A64[#sym_sec_base] + inp.fn_names.len + inp.ext_names.len;
+    (code_out, t_rel, t_nrel, ro_offs) = build_text_coff_relocs(inp, ro_sym_base);
+    xd_sym_base = ro_sym_base + ro_offs.len;
+    (pdata, xdata, p_rel, p_nrel, xd_offs) = build_coff_seh_sections(inp.fn_lens, unwinds, xd_sym_base);
+    (sym_bytes, str_bytes, sym_cnt) = build_coff_symtab(inp, ro_offs, xd_offs);
+    hdr_end = COFF_A64[#hdr_sz] + COFF_A64[#num_sections] * COFF_A64[#shdr_sz];
+    text_off = hdr_end;
+    t_rel_off = text_off + code_out.len;
+    rdata_off = t_rel_off + t_rel.len;
+    pdata_off = rdata_off + inp.rodata.len;
+    p_rel_off = pdata_off + pdata.len;
+    xdata_off = p_rel_off + p_rel.len;
+    sym_off = xdata_off + xdata.len;
+    fh0 = push_u16(push_u16([], COFF_A64[#machine_arm64]), COFF_A64[#num_sections]);
+    fh = push_u16(push_u16(push_u32(push_u32(push_u32(fh0, 0), sym_off), sym_cnt), 0), 0);
+    sh1 = emit_coff_shdr(fh, ".text", code_out.len, text_off, t_rel_off, t_nrel, COFF_A64[#scn_text]);
+    sh2 = emit_coff_shdr(sh1, ".rdata", inp.rodata.len, rdata_off, 0, 0, COFF_A64[#scn_rdata]);
+    sh3 = emit_coff_shdr(sh2, ".pdata", pdata.len, pdata_off, p_rel_off, p_nrel, COFF_A64[#scn_pdata]);
+    sh4 = emit_coff_shdr(sh3, ".xdata", xdata.len, xdata_off, 0, 0, COFF_A64[#scn_xdata]);
+    b1 = append_i(append_i(append_i(sh4, code_out), t_rel), inp.rodata);
+    b2 = append_i(append_i(append_i(b1, pdata), p_rel), xdata);
+    append_i(append_i(b2, sym_bytes), str_bytes)
+};
+
+/// Emits a relocatable `aarch64-windows` COFF64 `.obj` (`0xAA64`) with default chained-frame SEH `.pdata`.
+arm64_emit_coff64(inp: Arm64ObjInput) -> [int] = arm64_emit_coff64_with_unwind(inp, []);
