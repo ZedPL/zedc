@@ -1,0 +1,492 @@
+//! Pass A implementation (`v11_loop_unswitch_impl`) for `stage1_driver.ir_opt_v11_loop_unswitch_ipcp`
+//! (`PortCaps = []`).
+//!
+//! Clones small contiguous natural inner loops (`<= 24` insts) containing a loop-invariant `IR[#br_if]`
+//! predicate into two branch-free specialized loops (`if inv_cond { loop_true } else { loop_false }`),
+//! folding the invariant branch in each clone, omitting unreachable arms, threading live-out SSA values via
+//! exit trampolines, and gating every rewrite fail-closed via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_validate};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like, ir_push_mapped_slice};
+import stage1_driver.ir_opt_v10_hotspot_crush_helpers.{hc_blk_term};
+import stage1_driver.ir_opt_v11_loop_unswitch_ipcp_helpers.{
+    V11uLoop,
+    v11u_blk_hits,
+    v11u_find_loops,
+    v11u_val_dom_pre,
+};
+
+local UK = { #max_insts -> 24, #max_fn_ops -> 2048, #max_rounds -> 4 };
+
+local struct UnswitchCand {
+    ok: bool,
+    pre: int,
+    hdr: int,
+    loop_end: int,
+    exit_blk: int,
+    br_blk: int,
+    inv_cond: int,
+    t_blk: int,
+    f_blk: int,
+    reach_t: [int],
+    reach_f: [int],
+    live_out: [int],
+}
+
+local struct UnswitchMaps {
+    tr: int,
+    b_pre_t: int,
+    b_pre_f: int,
+    ex_new: int,
+    mps: [int],
+    base_vm: [int],
+    vm_t: [int],
+    vm_f: [int],
+    vm_af: [int],
+    bm_pre: [int],
+    bm_t: [int],
+    bm_f: [int],
+}
+
+local no_cand() -> UnswitchCand = UnswitchCand(
+    ok: false,
+    pre: -1,
+    hdr: -1,
+    loop_end: -1,
+    exit_blk: -1,
+    br_blk: -1,
+    inv_cond: -1,
+    t_blk: -1,
+    f_blk: -1,
+    reach_t: [],
+    reach_f: [],
+    live_out: [],
+);
+
+local term_targets(f: IrFunc, b: int) -> (int, int, int) {
+    ti = hc_blk_term(f, b);
+    op = gi(f.ops, ti, -1);
+    if op == IR[#jmp] { (op, gi(f.a0, ti, -1), -1) } else if op == IR[#br_if] {
+        (op, gi(f.a1, ti, -1), gi(f.a2, ti, -1))
+    } else { (op, -1, -1) }
+}
+
+local check_inner_loop(f: IrFunc, lp: V11uLoop) -> (bool, int) {
+    (nb, le) = (f.num_blocks, lp.hdr + lp.size - 1);
+    chk = loop b {
+        initial .ok = le < nb;
+        initial .cnt = 0;
+        while b < nb && ok;
+        in_r = b >= lp.hdr && b <= le;
+        if (gi(lp.body, b, 0) == 1) != in_r {
+            ok' = false;
+        } else if in_r {
+            (_, t0, t1) = term_targets(f, b);
+            bad_back = t0 >= 0 && t0 <= b && t0 != lp.hdr || t1 >= 0 && t1 <= b && t1 != lp.hdr;
+            if bad_back {
+                ok' = false;
+            } else {
+                cnt' = cnt + gi(f.block_len, b, 0);
+            };
+        };
+    };
+    (chk.ok && chk.cnt > 0 && chk.cnt <= UK[#max_insts], le)
+}
+
+local find_single_exit(f: IrFunc, hdr: int, le: int) -> (bool, int) {
+    res = loop k {
+        initial .ex = -1;
+        initial .ok = true;
+        while hdr + k <= le && ok;
+        (op, t0, t1) = term_targets(f, hdr + k);
+        if op == IR[#ret] || op == IR[#ret_word] || op == IR[#tail_call] || op == IR[#tail_call_indirect] {
+            ok' = false;
+        } else {
+            (o1, e1) = if t0 >= 0 && (t0 < hdr || t0 > le) {
+                if t0 <= le || ex >= 0 && ex != t0 then (false, ex) else (true, t0)
+            } else { (true, ex) };
+            (o2, e2) = if o1 && t1 >= 0 && (t1 < hdr || t1 > le) {
+                if t1 <= le || e1 >= 0 && e1 != t1 then (false, e1) else (true, t1)
+            } else { (o1, e1) };
+            (ok', ex') = (o2, e2);
+        };
+    };
+    (res.ok && res.ex > le, res.ex)
+}
+
+local collect_live_out(f: IrFunc, dom: DomTree, vblk: [int], hdr: int, le: int, ex: int) -> (bool, [int]) {
+    (lo_v, hi_v) = (gi(f.block_start, hdr, 0), gi(f.block_start, le, 0) + gi(f.block_len, le, 0));
+    used = loop i {
+        initial .u = fill_ints(f.ops.len, 0);
+        while i < f.ops.len;
+        if gi(vblk, i, -1) > le {
+            (op, x0, x1, x2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+            u0 = if ir_uses_a0(op) && x0 >= lo_v && x0 < hi_v then si(u, x0, 1) else u;
+            u1 = if ir_uses_a1(op) && x1 >= lo_v && x1 < hi_v then si(u0, x1, 1) else u0;
+            u2 = if ir_uses_a2(op) && x2 >= lo_v && x2 < hi_v then si(u1, x2, 1) else u1;
+            u3 = loop k {
+                initial .m = u2;
+                while ir_uses_call_args(op) && k < x2;
+                v = gi(f.call_args, x1 + k, -1);
+                m' = if v >= lo_v && v < hi_v then si(m, v, 1) else m;
+            }.m;
+            u' = loop k {
+                initial .m = u3;
+                while op == IR[#jmp] && k < x2;
+                v = gi(f.phi_srcs, x1 + k, -1);
+                m' = if v >= lo_v && v < hi_v then si(m, v, 1) else m;
+            }.m;
+        };
+    }.u;
+    lo = loop v {
+        initial .out: [int] = [];
+        while lo_v + v < hi_v;
+        if gi(used, lo_v + v, 0) != 0 {
+            out*.push(lo_v + v);
+        };
+    }.out;
+    if lo.len == 0 { (true, lo) } else {
+        ex_st = gi(f.block_start, ex, 0);
+        no_bp = gi(f.block_len, ex, 0) > 0 && gi(f.ops, ex_st, -1) != IR[#block_param];
+        only_in = loop b {
+            initial .ok = true;
+            while b < f.num_blocks && ok;
+            if (b < hdr || b > le) && v11u_blk_hits(f, b, ex) {
+                ok' = false;
+            };
+        }.ok;
+        dom_ok = loop k {
+            initial .ok = no_bp && only_in;
+            while k < lo.len && ok;
+            db = gi(vblk, gi(lo, k, -1), -1);
+            ok' = db >= hdr && db <= le && ir_dom_dominates(dom, db, ex);
+        }.ok;
+        (dom_ok, lo)
+    }
+}
+
+local loop_reach_folded(f: IrFunc, hdr: int, le: int, ex: int, br_blk: int, fold_tgt: int) -> ([int], bool) {
+    nb = f.num_blocks;
+    st = loop p {
+        initial .vis = si(fill_ints(nb, 0), hdr, 1);
+        initial .wl = [hdr];
+        initial .hits_ex = false;
+        while p < wl.len;
+        u = gi(wl, p, -1);
+        (_, tt0, tt1) = term_targets(f, u);
+        (t0, t1) = if u == br_blk then (fold_tgt, -1) else (tt0, tt1);
+        (v1, w1, h1) = if t0 == ex { (vis, wl, true) } else if t0 >= hdr && t0 <= le && gi(vis, t0, 0) == 0 {
+            (si(vis, t0, 1), wl.push(t0), hits_ex)
+        } else { (vis, wl, hits_ex) };
+        (vis', wl', hits_ex') = if t1 == ex { (v1, w1, true) } else if t1 >= hdr
+            && t1 <= le
+            && gi(v1, t1, 0) == 0 { (si(v1, t1, 1), w1.push(t1), h1) } else { (v1, w1, h1) };
+    };
+    ord = loop k {
+        initial .out: [int] = [];
+        while hdr + k <= le;
+        b = hdr + k;
+        if gi(st.vis, b, 0) != 0 {
+            out*.push(b);
+        };
+    }.out;
+    (ord, st.hits_ex)
+}
+
+local find_cand(f: IrFunc, dom: DomTree, vblk: [int], lp: V11uLoop) -> UnswitchCand {
+    (in_ok, le) = check_inner_loop(f, lp);
+    (ex_ok, ex) = if in_ok then find_single_exit(f, lp.hdr, le) else (false, -1);
+    (lo_ok, lo) = if ex_ok then collect_live_out(f, dom, vblk, lp.hdr, le, ex) else (false, []);
+    if !lo_ok { no_cand() } else {
+        loop k {
+            initial .found = no_cand();
+            while lp.hdr + k <= le && !found.ok;
+            b = lp.hdr + k;
+            ti = hc_blk_term(f, b);
+            if gi(f.ops, ti, -1) == IR[#br_if] && gi(f.secret, ti, 0) == 0 {
+                (cv, tb, fb) = (gi(f.a0, ti, -1), gi(f.a1, ti, -1), gi(f.a2, ti, -1));
+                inv_ok = tb != fb
+                    && (tb >= lp.hdr && tb <= le || tb == ex)
+                    && (fb >= lp.hdr && fb <= le || fb == ex)
+                    && gi(f.secret, cv, 0) == 0
+                    && gi(f.types, cv, -1) == TY[#i64]
+                    && v11u_val_dom_pre(dom, vblk, f, cv, lp.pre);
+                if inv_ok {
+                    (rt, ht) = loop_reach_folded(f, lp.hdr, le, ex, b, tb);
+                    (rf, hf) = loop_reach_folded(f, lp.hdr, le, ex, b, fb);
+                    if ht && hf && rt.len > 0 && rf.len > 0 {
+                        found' = UnswitchCand(
+                            ok: true,
+                            pre: lp.pre,
+                            hdr: lp.hdr,
+                            loop_end: le,
+                            exit_blk: ex,
+                            br_blk: b,
+                            inv_cond: cv,
+                            t_blk: tb,
+                            f_blk: fb,
+                            reach_t: rt,
+                            reach_f: rf,
+                            live_out: lo,
+                        );
+                    };
+                };
+            };
+        }.found
+    }
+}
+
+local emit_mapped_b(src: IrFunc, idx: int, vm: [int], bm: [int], acc: IrFunc) -> IrFunc {
+    (op, u0, u1, u2) = (gi(src.ops, idx, 0), gi(src.a0, idx, 0), gi(src.a1, idx, 0), gi(src.a2, idx, 0));
+    m0 = if ir_uses_a0(op) then gi(vm, u0, u0) else if op == IR[#jmp] then gi(bm, u0, u0) else u0;
+    m1 = if ir_uses_a1(op) then gi(vm, u1, u1) else if op == IR[#br_if] then gi(bm, u1, u1) else u1;
+    m2 = if ir_uses_a2(op) then gi(vm, u2, u2) else if op == IR[#br_if] then gi(bm, u2, u2) else u2;
+    (ca, jm) = (ir_uses_call_args(op), op == IR[#jmp]);
+    a1 = acc with {
+        ops = acc.ops.push(op),
+        types = acc.types.push(gi(src.types, idx, 0)),
+        a0 = acc.a0.push(m0),
+        a1 = acc.a1.push(if ca then acc.call_args.len else if jm then acc.phi_dsts.len else m1),
+        a2 = acc.a2.push(if ca || jm then u2 else m2),
+        imm = acc.imm.push(gi(src.imm, idx, 0)),
+        secret = acc.secret.push(gi(src.secret, idx, 0)),
+    };
+    a1 with {
+        call_args = if ca then ir_push_mapped_slice(
+            a1.call_args,
+            src.call_args,
+            vm,
+            u1,
+            u2,
+        ) else a1.call_args,
+        phi_dsts = if jm then ir_push_mapped_slice(a1.phi_dsts, src.phi_dsts, vm, u1, u2) else a1.phi_dsts,
+        phi_srcs = if jm then ir_push_mapped_slice(a1.phi_srcs, src.phi_srcs, vm, u1, u2) else a1.phi_srcs,
+    }
+}
+
+local push_simple(acc: IrFunc, op: int, ty: int, u0: int, u1: int, u2: int, sec: int) -> IrFunc {
+    acc with {
+        ops = acc.ops.push(op),
+        types = acc.types.push(ty),
+        a0 = acc.a0.push(u0),
+        a1 = acc.a1.push(u1),
+        a2 = acc.a2.push(u2),
+        imm = acc.imm.push(0),
+        secret = acc.secret.push(sec),
+    }
+}
+
+local close_blk(acc: IrFunc, ns: int) -> IrFunc = acc with {
+    num_blocks = acc.num_blocks + 1,
+    block_start = acc.block_start.push(ns),
+    block_len = acc.block_len.push(acc.ops.len - ns),
+};
+
+local map_clone_vregs(f: IrFunc, reach: [int], start_v: int, base_vm: [int]) -> ([int], int) {
+    st = loop k {
+        initial .vm = base_vm;
+        initial .cur = start_v;
+        while k < reach.len;
+        b = gi(reach, k, -1);
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        inner = loop j {
+            initial .m = vm;
+            initial .c = cur;
+            while j < bl;
+            (m', c') = (si(m, bs + j, c), c + 1);
+        };
+        (vm', cur') = (inner.m, inner.c);
+    };
+    (st.vm, st.cur)
+}
+
+local build_clone_bmap(nb: int, reach: [int], start_b: int, ex: int, ex_dst: int, sh: int, le: int) -> [int] {
+    bm0 = for b in 0..<nb { if b > le then b + sh else b };
+    bm1 = loop k {
+        initial .m = bm0;
+        while k < reach.len;
+        m' = si(m, gi(reach, k, 0), start_b + k);
+    }.m;
+    si(bm1, ex, ex_dst)
+}
+
+local compute_maps(f: IrFunc, c: UnswitchCand) -> UnswitchMaps {
+    (n, nb, tr) = (f.ops.len, f.num_blocks, if c.live_out.len > 0 then 1 else 0);
+    (b_pre_t, b_lt) = (c.hdr, c.hdr + 1);
+    b_ex_t = b_lt + c.reach_t.len;
+    (b_pre_f, b_lf) = (b_ex_t + tr, b_ex_t + tr + 1);
+    b_ex_f = b_lf + c.reach_f.len;
+    sh = b_ex_f + tr - (c.loop_end + 1);
+    ex_new = c.exit_blk + sh;
+    base_vm = for i in 0..<n { i };
+    (vm_t0, cur1) = map_clone_vregs(f, c.reach_t, gi(f.block_start, c.hdr, 0) + 1, base_vm);
+    (vm_f0, cur2) = map_clone_vregs(f, c.reach_f, cur1 + tr + 1, base_vm);
+    af = loop b {
+        initial .m = base_vm;
+        initial .cur = cur2 + tr;
+        initial .mps: [int] = [];
+        while b < nb;
+        if b > c.loop_end {
+            (c0, mps1) = if b == c.exit_blk && tr == 1 {
+                (cur + c.live_out.len, for k in 0..<c.live_out.len { cur + k })
+            } else { (cur, mps) };
+            (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+            inn = loop j {
+                initial .mm = m;
+                initial .cc = c0;
+                while j < bl;
+                (mm', cc') = (si(mm, bs + j, cc), cc + 1);
+            };
+            (m', cur', mps') = (inn.mm, inn.cc, mps1);
+        };
+    };
+    vm_af = loop k {
+        initial .m = af.m;
+        while k < c.live_out.len;
+        m' = si(m, gi(c.live_out, k, 0), gi(af.mps, k, 0));
+    }.m;
+    hi_v = gi(f.block_start, c.loop_end, 0) + gi(f.block_len, c.loop_end, 0);
+    vm_t = for i in 0..<n { if i >= hi_v then gi(vm_af, i, i) else gi(vm_t0, i, i) };
+    vm_f = for i in 0..<n { if i >= hi_v then gi(vm_af, i, i) else gi(vm_f0, i, i) };
+    bm_pre = for b in 0..<nb { if b > c.loop_end then b + sh else b };
+    ex_t_dst = if tr == 1 then b_ex_t else ex_new;
+    ex_f_dst = if tr == 1 then b_ex_f else ex_new;
+    bm_t = build_clone_bmap(nb, c.reach_t, b_lt, c.exit_blk, ex_t_dst, sh, c.loop_end);
+    bm_f = build_clone_bmap(nb, c.reach_f, b_lf, c.exit_blk, ex_f_dst, sh, c.loop_end);
+    UnswitchMaps(
+        tr:,
+        b_pre_t:,
+        b_pre_f:,
+        ex_new:,
+        mps: af.mps,
+        base_vm:,
+        vm_t:,
+        vm_f:,
+        vm_af:,
+        bm_pre:,
+        bm_t:,
+        bm_f:,
+    )
+}
+
+local emit_clone_blks(
+    f: IrFunc,
+    c: UnswitchCand,
+    reach: [int],
+    fold_tgt: int,
+    vm: [int],
+    bm: [int],
+    acc0: IrFunc,
+) -> IrFunc = loop k {
+    initial .acc = acc0;
+    while k < reach.len;
+    (b, ns) = (gi(reach, k, -1), acc.ops.len);
+    (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+    a1 = loop j {
+        initial .a = acc;
+        while j + 1 < bl;
+        a' = emit_mapped_b(f, bs + j, vm, bm, a);
+    }.a;
+    a2 = if b == c.br_blk {
+        push_simple(a1, IR[#jmp], TY[#i64], gi(bm, fold_tgt, fold_tgt), a1.phi_dsts.len, 0, 0)
+    } else { emit_mapped_b(f, bs + bl - 1, vm, bm, a1) };
+    acc' = close_blk(a2, ns);
+}.acc;
+
+local emit_tramp_blk(acc: IrFunc, ex_new: int, mp_ids: [int], lo: [int], vm: [int]) -> IrFunc {
+    (ns, ps) = (acc.ops.len, acc.phi_dsts.len);
+    a1 = push_simple(acc, IR[#jmp], TY[#i64], ex_new, ps, lo.len, 0);
+    a2 = loop k {
+        initial .a = a1;
+        while k < lo.len;
+        a' = a with {
+            phi_dsts = a.phi_dsts.push(gi(mp_ids, k, 0)),
+            phi_srcs = a.phi_srcs.push(gi(vm, gi(lo, k, 0), 0)),
+        };
+    }.a;
+    close_blk(a2, ns)
+}
+
+local emit_after_blks(f: IrFunc, c: UnswitchCand, mp: UnswitchMaps, acc0: IrFunc) -> IrFunc = loop b {
+    initial .acc = acc0;
+    while b < f.num_blocks;
+    if b > c.loop_end {
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        a1 = if b == c.exit_blk && mp.tr == 1 {
+            loop k {
+                initial .a = acc;
+                while k < c.live_out.len;
+                lv = gi(c.live_out, k, 0);
+                ty = gi(f.types, lv, 0);
+                a' = push_simple(a, IR[#block_param], ty, 0, 0, 0, gi(f.secret, lv, 0));
+            }.a
+        } else { acc };
+        a2 = loop j {
+            initial .a = a1;
+            while j < bl;
+            a' = emit_mapped_b(f, bs + j, mp.vm_af, mp.bm_pre, a);
+        }.a;
+        acc' = close_blk(a2, ns);
+    };
+}.acc;
+
+local apply_unswitch_once(f: IrFunc, c: UnswitchCand) -> IrFunc {
+    mp = compute_maps(f, c);
+    a_pre = loop b {
+        initial .acc = ir_empty_like(f);
+        while b < c.hdr;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        a1 = loop j {
+            initial .a = acc;
+            while j + 1 < bl;
+            a' = emit_mapped_b(f, bs + j, mp.base_vm, mp.bm_pre, a);
+        }.a;
+        a2 = if b == c.pre {
+            push_simple(a1, IR[#br_if], TY[#i64], c.inv_cond, mp.b_pre_t, mp.b_pre_f, 0)
+        } else { emit_mapped_b(f, bs + bl - 1, mp.base_vm, mp.bm_pre, a1) };
+        acc' = close_blk(a2, ns);
+    }.acc;
+    pti = hc_blk_term(f, c.pre);
+    a_t0 = close_blk(emit_mapped_b(f, pti, mp.vm_t, mp.bm_t, a_pre), a_pre.ops.len);
+    a_t1 = emit_clone_blks(f, c, c.reach_t, c.t_blk, mp.vm_t, mp.bm_t, a_t0);
+    a_t2 = if mp.tr == 1 then emit_tramp_blk(a_t1, mp.ex_new, mp.mps, c.live_out, mp.vm_t) else a_t1;
+    a_f0 = close_blk(emit_mapped_b(f, pti, mp.vm_f, mp.bm_f, a_t2), a_t2.ops.len);
+    a_f1 = emit_clone_blks(f, c, c.reach_f, c.f_blk, mp.vm_f, mp.bm_f, a_f0);
+    a_f2 = if mp.tr == 1 then emit_tramp_blk(a_f1, mp.ex_new, mp.mps, c.live_out, mp.vm_f) else a_f1;
+    emit_after_blks(f, c, mp, a_f2)
+}
+
+/// Pass A implementation: unswitches small natural inner loops (`<= 24` insts) on invariant `IR[#br_if]`.
+v11_loop_unswitch_impl(f: IrFunc) -> (IrFunc, int) = if f.cryptosafe || f.num_blocks < 3 { (f, 0) } else {
+    st = loop r {
+        initial .cur = f;
+        initial .cnt = 0;
+        initial .go = true;
+        while r < UK[#max_rounds] && go && cur.ops.len <= UK[#max_fn_ops];
+        (nf, did) = match ir_build_block_map(cur) {
+            #invalidIr -> (cur, 0),
+            vblk -> match ir_build_dom_tree(cur) {
+                #invalidIr -> (cur, 0),
+                dom -> {
+                    lps = v11u_find_loops(cur, dom);
+                    hit = loop li {
+                        initial .c = no_cand();
+                        while li < lps.len && !c.ok;
+                        c' = find_cand(cur, dom, vblk, lps[li]);
+                    }.c;
+                    if hit.ok {
+                        cand = apply_unswitch_once(cur, hit);
+                        if ir_validate(cand) is [int] then (cand, 1) else (cur, 0)
+                    } else { (cur, 0) }
+                },
+            },
+        };
+        (cur', cnt', go') = (nf, cnt + did, did > 0);
+    };
+    (st.cur, st.cnt)
+};

@@ -1,0 +1,355 @@
+//! Shared natural-loop discovery, pure-call verification, hoist compaction, and IPCP rewrite helpers for
+//! `stage1_driver.ir_opt_v11_loop_unswitch_ipcp` (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_dom_dominates};
+import ir_validate.{ir_validate};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like, ir_remap_inst, ir_sl_has};
+import stage1_driver.ir_opt_v10_hotspot_crush_helpers.{hc_blk_term};
+
+/// Telemetry counters returned by `optimize_v11_loop_unswitch_ipcp_workspace` and `_sigs`.
+struct V11UnswitchIpcpStats {
+    fns_scanned: int,
+    fns_optimized: int,
+    fns_skipped_cryptosafe: int,
+    loops_unswitched: int,
+    ipcp_params_propagated: int,
+    ipcp_fns_specialized: int,
+    pure_calls_hoisted: int,
+}
+
+/// Returns a zero-initialized [V11UnswitchIpcpStats].
+v11u_stats_zero() -> V11UnswitchIpcpStats = V11UnswitchIpcpStats(
+    fns_scanned: 0,
+    fns_optimized: 0,
+    fns_skipped_cryptosafe: 0,
+    loops_unswitched: 0,
+    ipcp_params_propagated: 0,
+    ipcp_fns_specialized: 0,
+    pure_calls_hoisted: 0,
+);
+
+/// Adds two [V11UnswitchIpcpStats] records field-wise.
+v11u_stats_add(a: V11UnswitchIpcpStats, b: V11UnswitchIpcpStats) -> V11UnswitchIpcpStats {
+    V11UnswitchIpcpStats(
+        fns_scanned: a.fns_scanned + b.fns_scanned,
+        fns_optimized: a.fns_optimized + b.fns_optimized,
+        fns_skipped_cryptosafe: a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+        loops_unswitched: a.loops_unswitched + b.loops_unswitched,
+        ipcp_params_propagated: a.ipcp_params_propagated + b.ipcp_params_propagated,
+        ipcp_fns_specialized: a.ipcp_fns_specialized + b.ipcp_fns_specialized,
+        pure_calls_hoisted: a.pure_calls_hoisted + b.pure_calls_hoisted,
+    )
+}
+
+/// Natural loop descriptor with canonical single-entry `IR[#jmp]` preheader [pre] (`pre < hdr`).
+struct V11uLoop { hdr: int, pre: int, size: int, body: [int] }
+
+/// Returns `true` iff block [u]'s terminator jumps or branches directly to block [v].
+v11u_blk_hits(f: IrFunc, u: int, v: int) -> bool {
+    ti = hc_blk_term(f, u);
+    op = gi(f.ops, ti, -1);
+    op == IR[#jmp] && gi(f.a0, ti, -1) == v
+        || op == IR[#br_if] && (gi(f.a1, ti, -1) == v || gi(f.a2, ti, -1) == v)
+}
+
+/// Returns `true` iff vreg [v] is defined strictly before [pre]'s terminator and dominates [pre].
+v11u_val_dom_pre(dom: DomTree, vblk: [int], f: IrFunc, v: int, pre: int) -> bool {
+    db = gi(vblk, v, -1);
+    ti = hc_blk_term(f, pre);
+    v >= 0 && db >= 0 && db <= pre && v < ti && ir_dom_dominates(dom, db, pre)
+}
+
+local collect_body(f: IrFunc, dom: DomTree, hdr: int) -> ([int], int) {
+    nb = f.num_blocks;
+    init = loop b {
+        initial .mask = si(fill_ints(nb, 0), hdr, 1);
+        initial .wl: [int] = [];
+        while b < nb;
+        if b != hdr && ir_dom_dominates(dom, hdr, b) && v11u_blk_hits(f, b, hdr) {
+            (mask', wl') = (si(mask, b, 1), wl.push(b));
+        };
+    };
+    if init.wl.len == 0 { (init.mask, 0) } else {
+        fin = loop p {
+            initial .mask = init.mask;
+            initial .wl = init.wl;
+            initial .sz = 1 + init.wl.len;
+            while p < wl.len;
+            cur = gi(wl, p, -1);
+            st = loop u {
+                initial .m = mask;
+                initial .q = wl;
+                initial .c = sz;
+                while u < nb;
+                if gi(m, u, 0) == 0 && ir_dom_dominates(dom, hdr, u) && v11u_blk_hits(f, u, cur) {
+                    (m', q', c') = (si(m, u, 1), q.push(u), c + 1);
+                };
+            };
+            (mask', wl', sz') = (st.m, st.q, st.c);
+        };
+        (fin.mask, fin.sz)
+    }
+}
+
+local find_preheader(f: IrFunc, dom: DomTree, hdr: int, body: [int]) -> int {
+    st = loop b {
+        initial .pre = -1;
+        initial .cnt = 0;
+        while b < f.num_blocks;
+        if gi(body, b, 0) == 0 && v11u_blk_hits(f, b, hdr) {
+            (pre', cnt') = (b, cnt + 1);
+        };
+    };
+    ti = hc_blk_term(f, st.pre);
+    ok = st.cnt == 1
+        && st.pre >= 0
+        && st.pre < hdr
+        && ir_dom_dominates(dom, st.pre, hdr)
+        && gi(f.ops, ti, -1) == IR[#jmp]
+        && gi(f.a0, ti, -1) == hdr;
+    if ok then st.pre else -1
+}
+
+/// Discovers all natural loops with canonical `IR[#jmp]` preheaders, ordered outermost-first (`hdr` asc).
+v11u_find_loops(f: IrFunc, dom: DomTree) -> [V11uLoop] = loop hdr {
+    initial .out: [V11uLoop] = [];
+    while hdr < f.num_blocks;
+    if hdr > 0 {
+        (body, sz) = collect_body(f, dom, hdr);
+        if sz > 0 {
+            pre = find_preheader(f, dom, hdr, body);
+            if pre >= 0 {
+                out*.push(V11uLoop(hdr:, pre:, size: sz, body:));
+            };
+        };
+    };
+}.out;
+
+/// Returns `true` iff external symbol [nm] is one of the 7 side-effect-free pure runtime math helpers.
+v11u_is_pure_math_ext(nm: Utf8String) -> bool = nm == "s1_f64_sqrt"
+    || nm == "s1_f64_exp"
+    || nm == "s1_f64_log"
+    || nm == "s1_f64_sin"
+    || nm == "s1_f64_cos"
+    || nm == "s1_f64_to_bits"
+    || nm == "s1_f64_from_bits";
+
+/// Returns `true` iff [h] is a proven-pure, total, non-trapping, memory-free single-block helper.
+v11u_is_pure_local_helper(h: IrFunc) -> bool {
+    n = h.ops.len;
+    if h.cryptosafe || h.num_blocks != 1 || n < 1 || n > 48 || gi(h.ops, n - 1, -1) != IR[#ret] {
+        false
+    } else {
+        loop i {
+            initial .ok = true;
+            while i + 1 < n && ok;
+            (op, im, sc) = (gi(h.ops, i, -1), gi(h.imm, i, 0), gi(h.secret, i, 0));
+            pure_i = op == IR[#param]
+                || op == IR[#const_i64]
+                || op == IR[#const_f64]
+                || op == IR[#rodata_f64]
+                || op == IR[#fadd]
+                || op == IR[#fsub]
+                || op == IR[#fmul]
+                || op == IR[#fdiv]
+                || op == IR[#fsqrt]
+                || op == IR[#fcmp]
+                || op == IR[#i2f]
+                || op == IR[#fma]
+                || op == IR[#f64_to_bits]
+                || op == IR[#f64_from_bits]
+                || im == 0
+                    && (op == IR[#add]
+                        || op == IR[#sub]
+                        || op == IR[#mul]
+                        || op >= IR[#and] && op <= IR[#select]
+                        || op >= IR[#popcnt] && op <= IR[#tzcnt]);
+            ok' = sc == 0 && pure_i;
+        }.ok
+    }
+}
+
+/// Collects all latch blocks of [lp] (`b` in `lp.body` with edge `b -> lp.hdr`).
+v11u_collect_latches(f: IrFunc, lp: V11uLoop) -> [int] = loop b {
+    initial .out: [int] = [];
+    while b < f.num_blocks;
+    if gi(lp.body, b, 0) == 1 && v11u_blk_hits(f, b, lp.hdr) {
+        out*.push(b);
+    };
+}.out;
+
+/// Returns `true` iff block [cb] dominates every latch in [latches] (`latches.len >= 1`).
+v11u_doms_all_latches(dom: DomTree, cb: int, latches: [int]) -> bool = latches.len > 0
+    && loop k {
+        initial .ok = true;
+        while k < latches.len && ok;
+        ok' = ir_dom_dominates(dom, cb, gi(latches, k, -1));
+    }.ok;
+
+/// Hoists instructions with `hoist_dst[i] >= 0` to just before `hoist_dst[i]`'s terminator.
+v11u_apply_hoist(f: IrFunc, hoist_dst: [int]) -> IrFunc {
+    (n, nb) = (f.ops.len, f.num_blocks);
+    vm = loop b {
+        initial .m = fill_ints(n, -1);
+        initial .cur = 0;
+        while b < nb;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        s1 = loop k {
+            initial .m1 = m;
+            initial .c1 = cur;
+            while k + 1 < bl;
+            idx = bs + k;
+            if gi(hoist_dst, idx, -1) < 0 {
+                (m1', c1') = (si(m1, idx, c1), c1 + 1);
+            };
+        };
+        s2 = loop h {
+            initial .m2 = s1.m1;
+            initial .c2 = s1.c1;
+            while h < n;
+            if gi(hoist_dst, h, -1) == b {
+                (m2', c2') = (si(m2, h, c2), c2 + 1);
+            };
+        };
+        (m', cur') = if bl > 0 then (si(s2.m2, bs + bl - 1, s2.c2), s2.c2 + 1) else (s2.m2, s2.c2);
+    }.m;
+    loop b {
+        initial .acc = ir_empty_like(f);
+        while b < nb;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        a1 = loop k {
+            initial .a = acc;
+            while k + 1 < bl;
+            idx = bs + k;
+            if gi(hoist_dst, idx, -1) < 0 {
+                a' = ir_remap_inst(f, idx, vm, 0, nb, false, a);
+            };
+        }.a;
+        a2 = loop h {
+            initial .a = a1;
+            while h < n;
+            if gi(hoist_dst, h, -1) == b {
+                a' = ir_remap_inst(f, h, vm, 0, nb, false, a);
+            };
+        }.a;
+        a3 = if bl > 0 then ir_remap_inst(f, bs + bl - 1, vm, 0, nb, false, a2) else a2;
+        acc' = a3 with {
+            num_blocks = a3.num_blocks + 1,
+            block_start = a3.block_start.push(ns),
+            block_len = a3.block_len.push(a3.ops.len - ns),
+        };
+    }.acc
+}
+
+/// Marks every internal function whose address is taken via `IR[#sym_addr_pc32]` / `IR[#sym_addr_abs64]`.
+v11u_collect_addr_taken(irs: [IrFunc]) -> [int] = loop u {
+    initial .at = fill_ints(irs.len, 0);
+    while u < irs.len;
+    f = irs[u];
+    at' = loop i {
+        initial .a = at;
+        while i < f.ops.len;
+        op = gi(f.ops, i, -1);
+        if op == IR[#sym_addr_pc32] || op == IR[#sym_addr_abs64] {
+            s = gi(f.imm, i, -1);
+            if s >= 0 && s < irs.len {
+                a' = si(a, s, 1);
+            };
+        };
+    }.a;
+}.at;
+
+/// Returns `true` iff [f] contains any indirect call (`IR[#call_indirect]` or `IR[#tail_call_indirect]`).
+v11u_has_indirect_call(f: IrFunc) -> bool = loop i {
+    initial .h = false;
+    while i < f.ops.len && !h;
+    op = gi(f.ops, i, -1);
+    h' = op == IR[#call_indirect] || op == IR[#tail_call_indirect];
+}.h;
+
+/// Counts leading `IR[#param]` instructions in block 0 of [g].
+v11u_param_count(g: IrFunc) -> int = loop k {
+    initial .c = 0;
+    while k < gi(g.block_len, 0, 0) && gi(g.ops, k, -1) == IR[#param];
+    c' = c + 1;
+}.c;
+
+local param_used(g: IrFunc, k: int) -> bool = loop i {
+    initial .u = false;
+    while i < g.ops.len && !u;
+    (op, u0, u1, u2) = (gi(g.ops, i, -1), gi(g.a0, i, -1), gi(g.a1, i, -1), gi(g.a2, i, -1));
+    u' = ir_uses_a0(op) && u0 == k
+        || ir_uses_a1(op) && u1 == k
+        || ir_uses_a2(op) && u2 == k
+        || ir_uses_call_args(op) && ir_sl_has(g.call_args, u1, u2, k)
+        || op == IR[#jmp] && ir_sl_has(g.phi_srcs, u1, u2, k);
+}.u;
+
+local emit_ipcp_consts(g: IrFunc, pc: int, kinds: [int], vals: [int], a0: IrFunc) -> IrFunc = loop k {
+    initial .a = a0;
+    while k < pc;
+    kd = gi(kinds, k, 0);
+    cty = if kd == 1 then TY[#i64] else TY[#f64];
+    if (kd == 1 || kd == 2) && gi(g.secret, k, 0) == 0 && gi(g.types, k, -1) == cty && param_used(g, k) {
+        cop = if kd == 1 then IR[#const_i64] else IR[#const_f64];
+        a' = a with {
+            ops = a.ops.push(cop),
+            types = a.types.push(cty),
+            a0 = a.a0.push(0),
+            a1 = a.a1.push(0),
+            a2 = a.a2.push(0),
+            imm = a.imm.push(gi(vals, k, 0)),
+            secret = a.secret.push(0),
+        };
+    };
+}.a;
+
+/// Rewrites uses of constant-specialized `IR[#param] k` (`kinds[k] == 1` for `i64`, `2` for `f64`) inside [g]
+/// to materialized constants right after the `IR[#param]` prologue, validated fail-closed.
+v11u_ipcp_rewrite_callee(g: IrFunc, kinds: [int], vals: [int]) -> (IrFunc, int) {
+    pc = v11u_param_count(g);
+    if g.cryptosafe || g.num_blocks <= 0 || pc == 0 || kinds.len != pc { (g, 0) } else {
+        ins = loop k {
+            initial .cnt = 0;
+            initial .vm = for i in 0..<g.ops.len { i };
+            while k < pc;
+            kd = gi(kinds, k, 0);
+            cty = if kd == 1 then TY[#i64] else TY[#f64];
+            if (kd == 1 || kd == 2)
+                && gi(g.secret, k, 0) == 0
+                && gi(g.types, k, -1) == cty
+                && param_used(g, k) {
+                (vm', cnt') = (si(vm, k, pc + cnt), cnt + 1);
+            };
+        };
+        if ins.cnt == 0 { (g, 0) } else {
+            vm = for i in 0..<g.ops.len { if i < pc then gi(ins.vm, i, i) else i + ins.cnt };
+            a0 = loop k {
+                initial .a = ir_empty_like(g);
+                while k < pc;
+                a' = ir_remap_inst(g, k, vm, 0, g.num_blocks, false, a);
+            }.a;
+            a1 = emit_ipcp_consts(g, pc, kinds, vals, a0);
+            res = loop b {
+                initial .acc = a1;
+                initial .bs: [int] = [];
+                initial .bl: [int] = [];
+                while b < g.num_blocks;
+                (obs, obl) = (gi(g.block_start, b, 0), gi(g.block_len, b, 0));
+                (k0, ns) = (if b == 0 then pc else 0, if b == 0 then 0 else acc.ops.len);
+                na = loop k {
+                    initial .a = acc;
+                    while k0 + k < obl;
+                    a' = ir_remap_inst(g, obs + k0 + k, vm, 0, g.num_blocks, false, a);
+                }.a;
+                (acc', bs', bl') = (na, bs.push(ns), bl.push(na.ops.len - ns));
+            };
+            cand = res.acc with { num_blocks = g.num_blocks, block_start = res.bs, block_len = res.bl };
+            if ir_validate(cand) is [int] then (cand, ins.cnt) else (g, 0)
+        }
+    }
+}
