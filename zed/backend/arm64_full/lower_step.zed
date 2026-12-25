@@ -1,32 +1,45 @@
-//! `RC=1` Pass-1 lowering step helpers for `.rodata` loads, direct/indirect/tail calls, Perceus `zed_rt_*`
-//! hooks, `Gamma` branches, `Theta` jumps, and jump-table switches (`PortCaps = []`).
+//! `RC=1` Pass-1 lowering step helpers for `.rodata` loads, `x0..x7`-safe direct/indirect/tail calls, Perceus
+//! `zed_rt_*` hooks, fused `CMP+B.cond`/`CBZ`/`CBNZ`/`TBZ`/`TBNZ` branches with fallthrough elision, `Theta`
+//! jumps, and jump-table switches (`PortCaps = []`).
 
-import consts.{A64_REG, A64_ENC, A64_OP};
+import branch_relax.{enc_tbz_word};
+import consts.{A64_ENC, A64_OP, A64_REG};
 import encode.{encode_inst, mk_inst};
-import ir.{IrFunc, ir_op_is_fp_dst};
+import ir.{IrFunc, ir_op_is_fp_dst, vty_word_pair};
 import ir_consts.{FX_KIND, IR_OP, IR_RC};
 import isa_tiers.{cond_cs, gi, set_i};
-import lower_ctrl.{emit_ret_inst, emit_wipe_inst};
+import lower_alu.{BR_FUSE, BrFuseSite, empty_br_fuse};
+import lower_ctrl.{emit_wipe_inst};
 import lower_ops.{
+    dst_reg_of,
     emit_edge_moves,
     emit_epilogue_ex,
     emit_load_vreg,
     emit_marshal_call_args,
     emit_mov_imm64,
+    emit_par_moves,
     emit_store_vreg,
     emit_w,
+    finish_dst_vreg,
     rc_kind_to_sym,
+    reg_or_load,
+    vreg_loc,
 };
 import regalloc.{RegAllocResult};
 
 /// Relocation kind discriminants for ELF64 / Mach-O 64 AArch64 relocations (bijective).
 RELOC_KIND = { #call26 <-> 1, #jump26 <-> 2, #page21 <-> 3, #pageoff12 <-> 4 };
 
+/// Extended Pass-2 fixup kinds for `TBZ`/`TBNZ` (`aux = reg * 64 + bit`, bijective).
+FX_EXTRA = { #tbz <-> 7, #tbnz <-> 8 };
+
 /// Dedicated section symbol IDs (`2000` for `.rodata` / `__const`).
 SYM_ID = { #rodata -> 2000 };
 
-/// Hot-patch site kind (`0` = `B26`, `1` = `BL26`, bijective).
+/// Hot-patch site kind (`0` = `B26`, `1` = `BL26`, bijective) and `TBZ` packing base.
 local PATCH_KIND = { #b26 <-> 0, #bl26 <-> 1 };
+
+local STEP_K = { #tbz_radix -> 64, #ret_single -> 1, #ret_pair -> 2 };
 
 /// Call relocation (`BL` 26-bit PC-rel, ELF `R_AARCH64_CALL26 = 283`, Mach-O `BRANCH26`).
 reloc_call26() -> int = RELOC_KIND[#call26];
@@ -61,7 +74,14 @@ struct FixupBuf {
 /// Compact lowering telemetry counters.
 struct EmitStats { csels: int, dits: int, wipes: int, brs: int, tails: int }
 
-/// Lowers `IR_RODATA_LOAD` using `ADRP + ADD + LDR` with `PAGE21`/`PAGEOFF12` relocs.
+local push_fx(fb: FixupBuf, w_i: int, k_i: int, t_i: int, a_i: int) -> FixupBuf = fb with {
+    w = fb.w.push(w_i),
+    k = fb.k.push(k_i),
+    t = fb.t.push(t_i),
+    a = fb.a.push(a_i),
+};
+
+/// Lowers `IR_RODATA_LOAD` using `ADRP+ADD` into `x16` + direct `LDR` into the allocated destination reg.
 local step_rodata(
     ws: [int],
     rb: RelocBuf,
@@ -76,23 +96,10 @@ local step_rodata(
     w1 = emit_w(ws, mk_inst(A64_OP[#adrp], A64_REG[#x16], 0, 0, 0, 0, 0, 0));
     w_add = w1.len;
     w2 = emit_w(w1, mk_inst(A64_OP[#add_imm], A64_REG[#x16], A64_REG[#x16], 0, 0, 0, 0, 0));
-    w3 = if is_fp {
-        emit_store_vreg(
-            emit_w(w2, mk_inst(A64_OP[#ldr_d_uoff], A64_REG[#fp_scratch0], A64_REG[#x16], 0, 0, 0, 0, 0)),
-            ra,
-            i,
-            A64_REG[#fp_scratch0],
-        )
-    } else {
-        emit_store_vreg(
-            emit_w(w2, mk_inst(A64_OP[#ldr_uoff], A64_REG[#x16], A64_REG[#x16], 0, 0, 0, 0, 0)),
-            ra,
-            i,
-            A64_REG[#x16],
-        )
-    };
+    rd = dst_reg_of(ra, i, if is_fp then A64_REG[#fp_scratch0] else A64_REG[#x16]);
+    ld_op = if is_fp then A64_OP[#ldr_d_uoff] else A64_OP[#ldr_uoff];
+    w3 = finish_dst_vreg(emit_w(w2, mk_inst(ld_op, rd, A64_REG[#x16], 0, 0, 0, 0, 0)), ra, i, rd);
     { off, knd, sym, add, poff, pbl } = rb;
-    { w, k, t, a, jt_s, jt_l, jt_a, jt_bytes } = fb;
     rb2 = RelocBuf(
         off: off.push(w_adrp * A64_ENC[#insn_bytes]).push(w_add * A64_ENC[#insn_bytes]),
         knd: knd.push(reloc_page21()).push(reloc_pageoff12()),
@@ -101,20 +108,11 @@ local step_rodata(
         poff:,
         pbl:,
     );
-    fb2 = FixupBuf(
-        w: w.push(w_adrp).push(w_add),
-        k: k.push(FX_KIND[#adrp]).push(FX_KIND[#add12]),
-        t: t.push(im).push(im),
-        a: a.push(0).push(0),
-        jt_s:,
-        jt_l:,
-        jt_a:,
-        jt_bytes:,
-    );
+    fb2 = push_fx(push_fx(fb, w_adrp, FX_KIND[#adrp], im, 0), w_add, FX_KIND[#add12], im, 0);
     (w3, rb2, fb2, es)
 }
 
-/// Lowers `IR_CALL_DIRECT`, `IR_CALL_INDIRECT`, and `IR_RC_OP`.
+/// Lowers `IR_CALL_DIRECT`, `IR_CALL_INDIRECT`, and `IR_RC_OP` safely when caller values live in `x0..x7`.
 local step_call(
     ws: [int],
     rb: RelocBuf,
@@ -124,22 +122,26 @@ local step_call(
     ra: RegAllocResult,
     i: int,
 ) -> ([int], RelocBuf, FixupBuf, EmitStats) {
-    op = gi(fn.ops, i, 0);
-    u0 = gi(fn.a0, i, 0);
-    u1 = gi(fn.a1, i, 0);
-    u2 = gi(fn.a2, i, 0);
-    im = gi(fn.imm, i, 0);
+    (op, u0, u1, u2, im) = (
+        gi(fn.ops, i, 0),
+        gi(fn.a0, i, 0),
+        gi(fn.a1, i, 0),
+        gi(fn.a2, i, 0),
+        gi(fn.imm, i, 0),
+    );
     w1 = if op == IR_OP[#rc_op] {
-        wa = emit_load_vreg(ws, ra, u0, A64_REG[#x0]);
-        if im == IR_RC[#closure_new] then emit_load_vreg(wa, ra, u1, A64_REG[#x1]) else wa
+        if im == IR_RC[#closure_new] {
+            emit_par_moves(ws, ra, [A64_REG[#x0], A64_REG[#x1]], [vreg_loc(ra, u0), vreg_loc(ra, u1)], false)
+        } else { emit_load_vreg(ws, ra, u0, A64_REG[#x0]) }
     } else {
-        wa = emit_marshal_call_args(ws, fn, ra, u2, u1);
-        if op == IR_OP[#call_indirect] then emit_load_vreg(wa, ra, u0, A64_REG[#x16]) else wa
+        // Save indirect target in x8 BEFORE marshaling args so x0..x7 moves never clobber the callee ptr.
+        wa = if op == IR_OP[#call_indirect] then emit_load_vreg(ws, ra, u0, A64_REG[#x8]) else ws;
+        emit_marshal_call_args(wa, fn, ra, u2, u1)
     };
     site = w1.len;
     w2 = if op == IR_OP[#call_indirect] then emit_w(
         w1,
-        mk_inst(A64_OP[#blr], 0, A64_REG[#x16], 0, 0, 0, 0, 0),
+        mk_inst(A64_OP[#blr], 0, A64_REG[#x8], 0, 0, 0, 0, 0),
     ) else emit_w(w1, mk_inst(A64_OP[#bl], 0, 0, 0, 0, 0, 0, 0));
     w3 = if fn.cryptosafe then emit_w(
         w2,
@@ -163,11 +165,10 @@ local step_call(
             pbl: pbl.push(PATCH_KIND[#bl26]),
         )
     } else { rb };
-    es2 = if fn.cryptosafe then es with { dits = es.dits + 1 } else es;
-    (w4, rb2, fb, es2)
+    (w4, rb2, fb, if fn.cryptosafe then es with { dits = es.dits + 1 } else es)
 }
 
-/// Lowers zero-frame tail calls (`IR_TAIL_CALL_DIRECT`, `IR_TAIL_CALL_INDIRECT`).
+/// Lowers zero-frame tail calls (`IR_TAIL_CALL_DIRECT`, `IR_TAIL_CALL_INDIRECT`) safely with `x0..x7`.
 local step_tail(
     ws: [int],
     rb: RelocBuf,
@@ -177,13 +178,18 @@ local step_tail(
     ra: RegAllocResult,
     i: int,
 ) -> ([int], RelocBuf, FixupBuf, EmitStats) {
-    op = gi(fn.ops, i, 0);
-    u0 = gi(fn.a0, i, 0);
-    u1 = gi(fn.a1, i, 0);
-    u2 = gi(fn.a2, i, 0);
-    im = gi(fn.imm, i, 0);
-    w1 = emit_marshal_call_args(ws, fn, ra, u2, u1);
-    w2 = if op == IR_OP[#tail_call_indirect] then emit_load_vreg(w1, ra, u0, A64_REG[#x16]) else w1;
+    (op, u0, u1, u2, im) = (
+        gi(fn.ops, i, 0),
+        gi(fn.a0, i, 0),
+        gi(fn.a1, i, 0),
+        gi(fn.a2, i, 0),
+        gi(fn.imm, i, 0),
+    );
+    w0 = if op == IR_OP[#tail_call_indirect] then emit_load_vreg(ws, ra, u0, A64_REG[#x8]) else ws;
+    w1 = emit_marshal_call_args(w0, fn, ra, u2, u1);
+    w2 = if op == IR_OP[#tail_call_indirect] {
+        emit_w(w1, mk_inst(A64_OP[#orr_reg], A64_REG[#x16], A64_REG[#zr], A64_REG[#x8], 0, 0, 0, 0))
+    } else { w1 };
     g_keep = loop k {
         initial .g = 0;
         while k < u1 && g < A64_REG[#arg_count];
@@ -244,8 +250,86 @@ step_rodata_or_call(
     ) else step_tail(ws, rb, fb, es, fn, ra, i)
 }
 
-/// Lowers `IR_BR_IF` with per-edge parallel phi moves via `CBZ` + `B` trampolines.
-local step_br_if(
+/// Lowers `IR_RET` using cycle-free parallel moves for 16-byte `WordPair` (`x0:x1`) so `x0..x7` never alias.
+local emit_ret_safe(ws: [int], fn: IrFunc, ra: RegAllocResult, u0: int, u1: int) -> [int] {
+    u0_op = gi(fn.ops, u0, 0);
+    is_pair = u0_op == IR_OP[#make_word_pair] || gi(fn.vty, u0, -1) == vty_word_pair();
+    w1 = if is_pair {
+        tag_v = if u0_op == IR_OP[#make_word_pair] then gi(fn.a0, u0, u0) else u0;
+        pay_v = if u0_op == IR_OP[#make_word_pair] then gi(fn.a1, u0, u0) else if u1 >= 0 then u1 else u0;
+        emit_par_moves(
+            ws,
+            ra,
+            [A64_REG[#x0], A64_REG[#x1]],
+            [vreg_loc(ra, tag_v), vreg_loc(ra, pay_v)],
+            false,
+        )
+    } else { emit_load_vreg(ws, ra, u0, A64_REG[#x0]) };
+    emit_epilogue_ex(
+        w1,
+        ra,
+        fn.cryptosafe,
+        true,
+        if is_pair then STEP_K[#ret_pair] else STEP_K[#ret_single],
+        true,
+    )
+}
+
+/// Encodes one conditional branch word (`B.cond`, `CBZ`, `CBNZ`, `TBZ`, or `TBNZ`) with byte [disp].
+encode_cond_br_word(fx_k: int, fx_a: int, disp: int) -> int = if fx_k == FX_KIND[#bcond] {
+    encode_inst(mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, disp, fx_a, 0))
+} else if fx_k == FX_KIND[#cbz] || fx_k == FX_KIND[#cbnz] {
+    encode_inst(
+        mk_inst(if fx_k == FX_KIND[#cbz] then A64_OP[#cbz] else A64_OP[#cbnz], fx_a, 0, 0, 0, disp, 0, 0),
+    )
+} else {
+    enc_tbz_word(fx_k == FX_EXTRA[#tbnz], fx_a div STEP_K[#tbz_radix], fx_a mod STEP_K[#tbz_radix], disp)
+};
+
+local invert_br_fx(fx_k: int, fx_a: int) -> (int, int) = if fx_k == FX_KIND[#bcond] {
+    (FX_KIND[#bcond], bitXor(fx_a, 1))
+} else if fx_k == FX_KIND[#cbz] { (FX_KIND[#cbnz], fx_a) } else if fx_k == FX_KIND[#cbnz] {
+    (FX_KIND[#cbz], fx_a)
+} else if fx_k == FX_EXTRA[#tbz] { (FX_EXTRA[#tbnz], fx_a) } else { (FX_EXTRA[#tbz], fx_a) };
+
+/// Emits prerequisite compare (if any) and returns `(ws, true_fx_kind, true_fx_aux)` for [bf].
+local emit_cond_setup(ws: [int], ra: RegAllocResult, bf: BrFuseSite, u0: int) -> (
+    [int],
+    int,
+    int,
+) = if bf.kind == BR_FUSE[#cmp_reg] {
+    (w0, rl) = reg_or_load(ws, ra, bf.lhs, A64_REG[#x16]);
+    (w1, rr) = reg_or_load(w0, ra, bf.rhs, A64_REG[#x17]);
+    (emit_w(w1, mk_inst(A64_OP[#cmp_reg], A64_REG[#zr], rl, rr, 0, 0, 0, 0)), FX_KIND[#bcond], bf.cond)
+} else if bf.kind == BR_FUSE[#cmp_imm] {
+    (w0, rl) = reg_or_load(ws, ra, bf.lhs, A64_REG[#x16]);
+    (emit_w(w0, mk_inst(A64_OP[#cmp_imm], A64_REG[#zr], rl, 0, 0, bf.aux, 0, 0)), FX_KIND[#bcond], bf.cond)
+} else if bf.kind == BR_FUSE[#fcmp] {
+    (w0, rl) = reg_or_load(ws, ra, bf.lhs, A64_REG[#fp_scratch0]);
+    (w1, rr) = reg_or_load(w0, ra, bf.rhs, A64_REG[#fp_scratch1]);
+    (emit_w(w1, mk_inst(A64_OP[#fcmp_d], 0, rl, rr, 0, 0, 0, 0)), FX_KIND[#bcond], bf.cond)
+} else if bf.kind == BR_FUSE[#cbz] || bf.kind == BR_FUSE[#cbnz] {
+    (w0, r) = reg_or_load(ws, ra, bf.lhs, A64_REG[#x16]);
+    (w0, if bf.kind == BR_FUSE[#cbz] then FX_KIND[#cbz] else FX_KIND[#cbnz], r)
+} else if bf.kind == BR_FUSE[#tbz] || bf.kind == BR_FUSE[#tbnz] {
+    (w0, r) = reg_or_load(ws, ra, bf.lhs, A64_REG[#x16]);
+    (
+        w0,
+        if bf.kind == BR_FUSE[#tbz] then FX_EXTRA[#tbz] else FX_EXTRA[#tbnz],
+        r * STEP_K[#tbz_radix] + bf.aux,
+    )
+} else {
+    (w0, r) = reg_or_load(ws, ra, u0, A64_REG[#x16]);
+    (w0, FX_KIND[#cbnz], r)
+};
+
+local emit_b_if_needed(ws: [int], fb: FixupBuf, tgt: int, next_b: int) -> ([int], FixupBuf) = if tgt
+    == next_b { (ws, fb) } else {
+    (emit_w(ws, mk_inst(A64_OP[#b], 0, 0, 0, 0, 0, 0, 0)), push_fx(fb, ws.len, FX_KIND[#b], tgt, 0))
+};
+
+/// Lowers `IR_BR_IF` with fused `CMP+B.cond`/`FCMP+B.cc`/`CBZ`/`CBNZ`/`TBZ`/`TBNZ` and fallthrough elision.
+local step_br_if_fused(
     ws: [int],
     rb: RelocBuf,
     fb: FixupBuf,
@@ -253,53 +337,44 @@ local step_br_if(
     fn: IrFunc,
     ra: RegAllocResult,
     i: int,
+    bf: BrFuseSite,
+    next_b: int,
 ) -> ([int], RelocBuf, FixupBuf, EmitStats) {
-    u0 = gi(fn.a0, i, 0);
-    u1 = gi(fn.a1, i, 0);
-    u2 = gi(fn.a2, i, 0);
-    im = gi(fn.imm, i, 0);
-    el_eid = gi(fn.aux, i, -1);
-    w1 = emit_load_vreg(ws, ra, u0, A64_REG[#x16]);
-    cbz_site = w1.len;
-    w2 = emit_w(w1, mk_inst(A64_OP[#cbz], A64_REG[#x16], 0, 0, 0, 0, 0, 0));
-    w3 = emit_edge_moves(w2, fn, ra, im);
-    b_then = w3.len;
-    w4 = emit_w(w3, mk_inst(A64_OP[#b], 0, 0, 0, 0, 0, 0, 0));
-    else_tramp = w4.len;
-    w4f = set_i(
-        w4,
-        cbz_site,
-        encode_inst(
-            mk_inst(
-                A64_OP[#cbz],
-                A64_REG[#x16],
-                0,
-                0,
-                0,
-                (else_tramp - cbz_site) * A64_ENC[#insn_bytes],
-                0,
-                0,
-            ),
-        ),
+    (u0, tb, eb, t_eid, e_eid) = (
+        gi(fn.a0, i, 0),
+        gi(fn.a1, i, 0),
+        gi(fn.a2, i, 0),
+        gi(fn.imm, i, -1),
+        gi(fn.aux, i, -1),
     );
-    w5 = emit_edge_moves(w4f, fn, ra, el_eid);
-    b_else = w5.len;
-    { w, k, t, a, jt_s, jt_l, jt_a, jt_bytes } = fb;
-    fb2 = FixupBuf(
-        w: w.push(b_then).push(b_else),
-        k: k.push(FX_KIND[#b]).push(FX_KIND[#b]),
-        t: t.push(u1).push(u2),
-        a: a.push(0).push(0),
-        jt_s:,
-        jt_l:,
-        jt_a:,
-        jt_bytes:,
-    );
-    (emit_w(w5, mk_inst(A64_OP[#b], 0, 0, 0, 0, 0, 0, 0)), rb, fb2, es with { brs = es.brs + 1 })
+    t_mv = t_eid >= 0 && gi(fn.edge_len, t_eid, 0) > 0;
+    e_mv = e_eid >= 0 && gi(fn.edge_len, e_eid, 0) > 0;
+    (w0, tk, ta) = emit_cond_setup(ws, ra, bf, u0);
+    (fk, fa) = invert_br_fx(tk, ta);
+    (wf, fb2) = if !t_mv && !e_mv {
+        if tb == next_b { (w0.push(encode_cond_br_word(fk, fa, 0)), push_fx(fb, w0.len, fk, eb, fa)) } else {
+            w1 = w0.push(encode_cond_br_word(tk, ta, 0));
+            emit_b_if_needed(w1, push_fx(fb, w0.len, tk, tb, ta), eb, next_b)
+        }
+    } else if !e_mv {
+        w1 = emit_edge_moves(w0.push(encode_cond_br_word(fk, fa, 0)), fn, ra, t_eid);
+        emit_b_if_needed(w1, push_fx(fb, w0.len, fk, eb, fa), tb, next_b)
+    } else if !t_mv {
+        w1 = emit_edge_moves(w0.push(encode_cond_br_word(tk, ta, 0)), fn, ra, e_eid);
+        emit_b_if_needed(w1, push_fx(fb, w0.len, tk, tb, ta), eb, next_b)
+    } else {
+        br_site = w0.len;
+        w1 = emit_edge_moves(w0.push(encode_cond_br_word(fk, fa, 0)), fn, ra, t_eid);
+        b_then = w1.len;
+        w2 = emit_w(w1, mk_inst(A64_OP[#b], 0, 0, 0, 0, 0, 0, 0));
+        w3 = set_i(w2, br_site, encode_cond_br_word(fk, fa, (w2.len - br_site) * A64_ENC[#insn_bytes]));
+        w4 = emit_edge_moves(w3, fn, ra, e_eid);
+        emit_b_if_needed(w4, push_fx(fb, b_then, FX_KIND[#b], tb, 0), eb, next_b)
+    };
+    (wf, rb, fb2, es with { brs = es.brs + 1 })
 }
 
-/// Lowers `IR_SWITCH` into bounds check + relocated `ADRP+ADD` + `LDR [x17, x16, LSL #3]` +
-/// position-independent `ADR x17, #0` anchor + `ADD` + `BR`.
+/// Lowers `IR_SWITCH` into bounds check + relocated `ADRP+ADD` + `LDR [x17, x16, LSL #3]` + `ADR` + `BR`.
 local step_switch(
     ws: [int],
     rb: RelocBuf,
@@ -309,10 +384,7 @@ local step_switch(
     ra: RegAllocResult,
     i: int,
 ) -> ([int], RelocBuf, FixupBuf, EmitStats) {
-    u0 = gi(fn.a0, i, 0);
-    u1 = gi(fn.a1, i, 0);
-    u2 = gi(fn.a2, i, 0);
-    im = gi(fn.imm, i, 0);
+    (u0, u1, u2, im) = (gi(fn.a0, i, 0), gi(fn.a1, i, 0), gi(fn.a2, i, 0), gi(fn.imm, i, 0));
     w1 = emit_mov_imm64(emit_load_vreg(ws, ra, u0, A64_REG[#x16]), A64_REG[#x17], im);
     w2 = emit_w(w1, mk_inst(A64_OP[#cmp_reg], A64_REG[#zr], A64_REG[#x16], A64_REG[#x17], 0, 0, 0, 0));
     bcs_site = w2.len;
@@ -334,17 +406,25 @@ local step_switch(
         poff:,
         pbl:,
     );
-    { w, k, t, a, jt_s, jt_l, jt_a, jt_bytes } = fb;
-    fb2 = FixupBuf(
-        w: w.push(bcs_site).push(adrp_site).push(add_site),
-        k: k.push(FX_KIND[#bcond]).push(FX_KIND[#adrp]).push(FX_KIND[#add12]),
-        t: t.push(u1).push(jt_bytes).push(jt_bytes),
-        a: a.push(cond_cs()).push(A64_REG[#x17]).push(A64_REG[#x17]),
-        jt_s: jt_s.push(u2),
-        jt_l: jt_l.push(im),
-        jt_a: jt_a.push(anchor_site),
-        jt_bytes: jt_bytes + im * A64_ENC[#word_bytes],
+    fb1 = push_fx(
+        push_fx(
+            push_fx(fb, bcs_site, FX_KIND[#bcond], u1, cond_cs()),
+            adrp_site,
+            FX_KIND[#adrp],
+            fb.jt_bytes,
+            A64_REG[#x17],
+        ),
+        add_site,
+        FX_KIND[#add12],
+        fb.jt_bytes,
+        A64_REG[#x17],
     );
+    fb2 = fb1 with {
+        jt_s = fb1.jt_s.push(u2),
+        jt_l = fb1.jt_l.push(im),
+        jt_a = fb1.jt_a.push(anchor_site),
+        jt_bytes = fb1.jt_bytes + im * A64_ENC[#word_bytes],
+    };
     (
         emit_w(w8, mk_inst(A64_OP[#br], 0, A64_REG[#x16], 0, 0, 0, 0, 0)),
         rb2,
@@ -353,40 +433,38 @@ local step_switch(
     )
 }
 
-/// Lowers `IR_WIPE`, `IR_JMP`, `IR_BR_IF`, `IR_SWITCH`, and `IR_RET`.
+/// Lowers `IR_WIPE`, `IR_JMP`, `IR_BR_IF`, `IR_SWITCH`, and `IR_RET` with fused branches & fallthrough.
+step_ctrl_opt(
+    ws: [int],
+    rb: RelocBuf,
+    fb: FixupBuf,
+    es: EmitStats,
+    fn: IrFunc,
+    ra: RegAllocResult,
+    i: int,
+    bf: BrFuseSite,
+    next_b: int,
+) -> ([int], RelocBuf, FixupBuf, EmitStats) {
+    op = gi(fn.ops, i, 0);
+    if op == IR_OP[#br_if] { step_br_if_fused(ws, rb, fb, es, fn, ra, i, bf, next_b) } else if op
+        == IR_OP[#switch] { step_switch(ws, rb, fb, es, fn, ra, i) } else {
+        (u0, u1, im) = (gi(fn.a0, i, 0), gi(fn.a1, i, 0), gi(fn.imm, i, 0));
+        if op == IR_OP[#wipe] {
+            (emit_wipe_inst(ws, ra, i, u0), rb, fb, es with { wipes = es.wipes + 1 })
+        } else if op == IR_OP[#jmp] {
+            (w2, fb2) = emit_b_if_needed(emit_edge_moves(ws, fn, ra, im), fb, u0, next_b);
+            (w2, rb, fb2, es)
+        } else {
+            es2 = if fn.cryptosafe then es with { dits = es.dits + 1 } else es;
+            (emit_ret_safe(ws, fn, ra, u0, u1), rb, fb, es2)
+        }
+    }
+}
+
+/// Compatibility wrapper lowering `IR_WIPE`, `IR_JMP`, `IR_BR_IF`, `IR_SWITCH`, and `IR_RET` without fusion.
 step_ctrl(ws: [int], rb: RelocBuf, fb: FixupBuf, es: EmitStats, fn: IrFunc, ra: RegAllocResult, i: int) -> (
     [int],
     RelocBuf,
     FixupBuf,
     EmitStats,
-) {
-    op = gi(fn.ops, i, 0);
-    if op == IR_OP[#br_if] { step_br_if(ws, rb, fb, es, fn, ra, i) } else if op == IR_OP[#switch] {
-        step_switch(ws, rb, fb, es, fn, ra, i)
-    } else {
-        u0 = gi(fn.a0, i, 0);
-        u1 = gi(fn.a1, i, 0);
-        im = gi(fn.imm, i, 0);
-        if op == IR_OP[#wipe] {
-            (emit_wipe_inst(ws, ra, i, u0), rb, fb, es with { wipes = es.wipes + 1 })
-        } else if op == IR_OP[#jmp] {
-            w1 = emit_edge_moves(ws, fn, ra, im);
-            site = w1.len;
-            { w, k, t, a, jt_s, jt_l, jt_a, jt_bytes } = fb;
-            fb2 = FixupBuf(
-                w: w.push(site),
-                k: k.push(FX_KIND[#b]),
-                t: t.push(u0),
-                a: a.push(0),
-                jt_s:,
-                jt_l:,
-                jt_a:,
-                jt_bytes:,
-            );
-            (emit_w(w1, mk_inst(A64_OP[#b], 0, 0, 0, 0, 0, 0, 0)), rb, fb2, es)
-        } else {
-            es2 = if fn.cryptosafe then es with { dits = es.dits + 1 } else es;
-            (emit_ret_inst(ws, fn, ra, u0, u1), rb, fb, es2)
-        }
-    }
-}
+) = step_ctrl_opt(ws, rb, fb, es, fn, ra, i, empty_br_fuse(), -1);

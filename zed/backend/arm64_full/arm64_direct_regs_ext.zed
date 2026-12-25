@@ -1,0 +1,441 @@
+//! P1 direct-register value-op fusion matchers, reverse-DCE fusion planner, and fused machine-code emitter
+//! for `zed/backend/arm64_full/` (`PortCaps = []`).
+//!
+//! Covers scalar `f64` direct offset / `[Xn, Xm, LSL #3]` loads and stores, `MADD`, `UMULL`, 32-bit `ROR W`,
+//! 64-bit `ROR X`, `UBFX`, `BFI`, `ADD`/`SUB` `imm12` and shifted-register `LSL`, and constant-multiplier
+//! lowering directly into allocated physical registers with zero scratch bouncing.
+
+import consts.{A64_ENC, A64_OP, A64_REG};
+import encode.{mk_inst};
+import if_convert.{A64_IF_CONV_K, Arm64IfConvPlan, arm64_count_val_uses};
+import ir.{IrFunc};
+import ir_consts.{IR_OP, ir_op_is_checked_int, ir_op_is_val_inst};
+import isa_tiers.{append_i, fill_i, gi, set_i};
+import lower_alu.{
+    BR_FUSE,
+    BrFuseSite,
+    P1_VAL,
+    P1ValMatch,
+    arm64_encode_bfi,
+    arm64_encode_ror32,
+    arm64_encode_umull,
+    arm64_match_br_fuse,
+    empty_br_fuse,
+    empty_p1_val,
+    mk_p1_vm,
+    p1_is_c64,
+    p1_match_addr_lsl3,
+    p1_match_and_c,
+    p1_match_sh_k,
+    p1_same_blk,
+    p1_val_avail,
+};
+import lower_ops.{
+    dst_reg_of,
+    emit_f64_mem_lsl3,
+    emit_f64_mem_uoff,
+    emit_store_vreg,
+    emit_w,
+    finish_dst_vreg,
+    reg_or_load,
+};
+import phi_moves.{ir_op_uses_mask};
+import regalloc.{RegAllocResult};
+import shrink_wrap.{Arm64EarlyReturnPlan};
+import superopt.{arm64_encode_add_sub_lsl, arm64_encode_extr_ror, arm64_encode_ubfx, arm64_lower_mul_const};
+
+/// P1 pattern constants (bit widths, 32-bit mask, max `f64` unsigned byte offset, and entry block ID).
+local P1_EXT = { #bits32 -> 32, #bits64 -> 64, #mask32 -> 4294967295, #max_uoff -> 32760, #entry_blk -> 0 };
+
+/// Precomputed P1 fused value-op, branch-fusion, and reverse-DCE dead-producer skip plan.
+struct P1Plan { val_m: [P1ValMatch], br_m: [BrFuseSite], skip: [int] }
+
+local low_mask_w(m: int) -> int = if m <= 0 || bitAnd(m, m + 1) != 0 { -1 } else {
+    loop {
+        initial .w = 0;
+        initial v = m;
+        while v > 0 && w < A64_ENC[#bit_width];
+        v' = shr(v, 1);
+        w' = w + 1;
+    }.w
+};
+
+local match_p1_f64_mem(
+    fn: IrFunc,
+    ra: RegAllocResult,
+    ends: [int],
+    uses: [int],
+    i: int,
+    op: int,
+    b: int,
+    u0: int,
+    u1: int,
+    im: int,
+) -> P1ValMatch {
+    if op == IR_OP[#bitcast_i2f] && p1_same_blk(fn, u0, b) && gi(uses, u0, 0) == 1 {
+        (uop, uim, a0u) = (gi(fn.ops, u0, -1), gi(fn.imm, u0, 0), gi(fn.a0, u0, -1));
+        if uop == IR_OP[#load_idx]
+            && p1_val_avail(fn, ra, ends, a0u, i)
+            && p1_val_avail(fn, ra, ends, gi(fn.a1, u0, -1), i) {
+            mk_p1_vm(P1_VAL[#f64_ld_lsl3], a0u, gi(fn.a1, u0, -1), -1, 0, 0)
+        } else if uop == IR_OP[#load_off]
+            && uim >= 0
+            && uim <= P1_EXT[#max_uoff]
+            && uim mod A64_ENC[#word_bytes] == 0 {
+            (bs, ix) = if uim == 0 then p1_match_addr_lsl3(fn, a0u, b) else (-1, -1);
+            if bs >= 0 && p1_val_avail(fn, ra, ends, bs, i) && p1_val_avail(fn, ra, ends, ix, i) {
+                mk_p1_vm(P1_VAL[#f64_ld_lsl3], bs, ix, -1, 0, 0)
+            } else if p1_val_avail(fn, ra, ends, a0u, i) {
+                mk_p1_vm(P1_VAL[#f64_ld_uoff], a0u, -1, -1, uim, 0)
+            } else { empty_p1_val() }
+        } else { empty_p1_val() }
+    } else if op == IR_OP[#store_off]
+        && p1_same_blk(fn, u1, b)
+        && gi(fn.ops, u1, -1) == IR_OP[#bitcast_f2i]
+        && p1_val_avail(fn, ra, ends, gi(fn.a0, u1, -1), i) {
+        fv = gi(fn.a0, u1, -1);
+        (bs, ix) = if im == 0 then p1_match_addr_lsl3(fn, u0, b) else (-1, -1);
+        if bs >= 0 && p1_val_avail(fn, ra, ends, bs, i) && p1_val_avail(fn, ra, ends, ix, i) {
+            mk_p1_vm(P1_VAL[#f64_st_lsl3], fv, bs, ix, 0, 0)
+        } else if im >= 0 && im <= P1_EXT[#max_uoff] && im mod A64_ENC[#word_bytes] == 0 {
+            mk_p1_vm(P1_VAL[#f64_st_uoff], fv, u0, -1, im, 0)
+        } else { empty_p1_val() }
+    } else { empty_p1_val() }
+}
+
+local match_p1_add_sub(
+    fn: IrFunc,
+    ra: RegAllocResult,
+    ends: [int],
+    i: int,
+    is_sub: bool,
+    b: int,
+    u0: int,
+    u1: int,
+) -> P1ValMatch {
+    m0 = !is_sub
+        && p1_same_blk(fn, u0, b)
+        && gi(fn.ops, u0, -1) == IR_OP[#mul]
+        && !ir_op_is_checked_int(IR_OP[#mul], gi(fn.imm, u0, 0));
+    m1 = !is_sub
+        && p1_same_blk(fn, u1, b)
+        && gi(fn.ops, u1, -1) == IR_OP[#mul]
+        && !ir_op_is_checked_int(IR_OP[#mul], gi(fn.imm, u1, 0));
+    (s1, k1) = p1_match_sh_k(fn, u1, b, IR_OP[#shl]);
+    (s0, k0) = if !is_sub then p1_match_sh_k(fn, u0, b, IR_OP[#shl]) else (-1, 0);
+    if m0
+        && p1_val_avail(fn, ra, ends, gi(fn.a0, u0, -1), i)
+        && p1_val_avail(fn, ra, ends, gi(fn.a1, u0, -1), i) {
+        mk_p1_vm(P1_VAL[#madd], gi(fn.a0, u0, -1), gi(fn.a1, u0, -1), u1, 0, 0)
+    } else if m1
+        && p1_val_avail(fn, ra, ends, gi(fn.a0, u1, -1), i)
+        && p1_val_avail(fn, ra, ends, gi(fn.a1, u1, -1), i) {
+        mk_p1_vm(P1_VAL[#madd], gi(fn.a0, u1, -1), gi(fn.a1, u1, -1), u0, 0, 0)
+    } else if s1 >= 0 && p1_val_avail(fn, ra, ends, s1, i) {
+        mk_p1_vm(if is_sub then P1_VAL[#sub_lsl] else P1_VAL[#add_lsl], u0, s1, -1, k1, 0)
+    } else if s0 >= 0 && p1_val_avail(fn, ra, ends, s0, i) {
+        mk_p1_vm(P1_VAL[#add_lsl], u1, s0, -1, k0, 0)
+    } else if p1_is_c64(fn, u1) && gi(fn.imm, u1, -1) > 0 && gi(fn.imm, u1, -1) <= A64_ENC[#imm12_mask] {
+        mk_p1_vm(if is_sub then P1_VAL[#sub_imm] else P1_VAL[#add_imm], u0, -1, -1, gi(fn.imm, u1, 0), 0)
+    } else if !is_sub
+        && p1_is_c64(fn, u0)
+        && gi(fn.imm, u0, -1) > 0
+        && gi(fn.imm, u0, -1) <= A64_ENC[#imm12_mask] {
+        mk_p1_vm(P1_VAL[#add_imm], u1, -1, -1, gi(fn.imm, u0, 0), 0)
+    } else { empty_p1_val() }
+}
+
+local match_p1_or(
+    fn: IrFunc,
+    ra: RegAllocResult,
+    ends: [int],
+    i: int,
+    b: int,
+    u0: int,
+    u1: int,
+) -> P1ValMatch {
+    (s0l, k0l) = p1_match_sh_k(fn, u0, b, IR_OP[#shl]);
+    (s1r, k1r) = p1_match_sh_k(fn, u1, b, IR_OP[#shr]);
+    (s0r, k0r) = p1_match_sh_k(fn, u0, b, IR_OP[#shr]);
+    (s1l, k1l) = p1_match_sh_k(fn, u1, b, IR_OP[#shl]);
+    if s0l >= 0 && s0l == s1r && k0l + k1r == P1_EXT[#bits64] && p1_val_avail(fn, ra, ends, s0l, i) {
+        mk_p1_vm(P1_VAL[#ror64], s0l, -1, -1, k1r, 0)
+    } else if s0r >= 0 && s0r == s1l && k0r + k1l == P1_EXT[#bits64] && p1_val_avail(fn, ra, ends, s0r, i) {
+        mk_p1_vm(P1_VAL[#ror64], s0r, -1, -1, k0r, 0)
+    } else {
+        (rx0, rm0) = p1_match_and_c(fn, s0r, b);
+        (lx1, lm1) = p1_match_and_c(fn, u1, b);
+        (lx1s, lk1) = if lx1 >= 0 && lm1 == P1_EXT[#mask32] then p1_match_sh_k(fn, lx1, b, IR_OP[#shl]) else (
+            -1,
+            0,
+        );
+        (rx1, rm1) = p1_match_and_c(fn, s1r, b);
+        (lx0, lm0) = p1_match_and_c(fn, u0, b);
+        (lx0s, lk0) = if lx0 >= 0 && lm0 == P1_EXT[#mask32] then p1_match_sh_k(fn, lx0, b, IR_OP[#shl]) else (
+            -1,
+            0,
+        );
+        if rx0 >= 0
+            && rm0 == P1_EXT[#mask32]
+            && (lx1s == rx0 || lx1s == s0r)
+            && k0r + lk1 == P1_EXT[#bits32]
+            && p1_val_avail(fn, ra, ends, rx0, i) {
+            mk_p1_vm(P1_VAL[#ror32], rx0, -1, -1, k0r, 0)
+        } else if rx1 >= 0
+            && rm1 == P1_EXT[#mask32]
+            && (lx0s == rx1 || lx0s == s1r)
+            && k1r + lk0 == P1_EXT[#bits32]
+            && p1_val_avail(fn, ra, ends, rx1, i) { mk_p1_vm(P1_VAL[#ror32], rx1, -1, -1, k1r, 0) } else {
+            (da, dm) = p1_match_and_c(fn, u0, b);
+            (db, dmb) = p1_match_and_c(fn, u1, b);
+            (dv, clr, ins) = if da >= 0 && bitXor(dm, -1) != 0 { (da, dm, u1) } else if db >= 0
+                && bitXor(dmb, -1) != 0 { (db, dmb, u0) } else { (-1, 0, -1) };
+            (sh_a, lsb_a) = if dv >= 0 then p1_match_sh_k(fn, ins, b, IR_OP[#shl]) else (-1, 0);
+            (fa, fm) = if sh_a >= 0 then p1_match_and_c(fn, sh_a, b) else (-1, 0);
+            (ib, im_b) = if dv >= 0 && fa < 0 then p1_match_and_c(fn, ins, b) else (-1, 0);
+            (fb, lsb_b) = if ib >= 0 then p1_match_sh_k(fn, ib, b, IR_OP[#shl]) else (-1, 0);
+            (src_v, lsb, fm_eff) = if fa >= 0 { (fa, lsb_a, fm) } else if fb >= 0 && lsb_b >= 0 {
+                (fb, lsb_b, shr(im_b, lsb_b))
+            } else { (-1, 0, 0) };
+            w = low_mask_w(fm_eff);
+            if src_v >= 0
+                && w >= 1
+                && lsb >= 0
+                && lsb + w <= P1_EXT[#bits64]
+                && clr == bitXor(-1, shl(fm_eff, lsb))
+                && p1_val_avail(fn, ra, ends, dv, i)
+                && p1_val_avail(fn, ra, ends, src_v, i) {
+                mk_p1_vm(P1_VAL[#bfi], dv, src_v, -1, lsb, w)
+            } else { empty_p1_val() }
+        }
+    }
+}
+
+/// Matches a P1 direct-register fused value op at instruction [i] (`f64` mem, `MADD`, `UMULL`, `ROR`, `UBFX`,
+/// `BFI`, `ADD/SUB imm12/LSL`, `MUL const`).
+arm64_match_p1_val(fn: IrFunc, ra: RegAllocResult, ends: [int], uses: [int], i: int) -> P1ValMatch {
+    (op, b, u0, u1, im) = (
+        gi(fn.ops, i, -1),
+        gi(fn.blk, i, 0),
+        gi(fn.a0, i, -1),
+        gi(fn.a1, i, -1),
+        gi(fn.imm, i, 0),
+    );
+    if fn.cryptosafe || ir_op_is_checked_int(op, im) { empty_p1_val() } else if op == IR_OP[#bitcast_i2f]
+        || op == IR_OP[#store_off] { match_p1_f64_mem(fn, ra, ends, uses, i, op, b, u0, u1, im) } else if op
+        == IR_OP[#add]
+        || op == IR_OP[#sub] { match_p1_add_sub(fn, ra, ends, i, op == IR_OP[#sub], b, u0, u1) } else if op
+        == IR_OP[#mul] {
+        (x0, m0) = p1_match_and_c(fn, u0, b);
+        (x1, m1) = p1_match_and_c(fn, u1, b);
+        if x0 >= 0
+            && m0 == P1_EXT[#mask32]
+            && x1 >= 0
+            && m1 == P1_EXT[#mask32]
+            && p1_val_avail(fn, ra, ends, x0, i)
+            && p1_val_avail(fn, ra, ends, x1, i) { mk_p1_vm(P1_VAL[#umull], x0, x1, -1, 0, 0) } else {
+            (xv, cv) = if p1_is_c64(fn, u1) then (u0, u1) else if p1_is_c64(fn, u0) then (u1, u0) else (
+                -1,
+                -1,
+            );
+            c = if cv >= 0 then gi(fn.imm, cv, 0) else 0;
+            if xv >= 0
+                && (c == 3 || c == 5 || c == 9 || c == 17 || c == 33 || c == 65 || c == 10 || c == 15) {
+                mk_p1_vm(P1_VAL[#mul_c], xv, -1, -1, c, 0)
+            } else { empty_p1_val() }
+        }
+    } else if op == IR_OP[#and] {
+        (x, m) = p1_match_and_c(fn, i, b);
+        w = low_mask_w(m);
+        (sx, lsb) = if x >= 0 && w >= 1 then p1_match_sh_k(fn, x, b, IR_OP[#shr]) else (-1, 0);
+        if sx >= 0 && lsb + w <= P1_EXT[#bits64] && p1_val_avail(fn, ra, ends, sx, i) {
+            mk_p1_vm(P1_VAL[#ubfx], sx, -1, -1, lsb, w)
+        } else if x >= 0 && w >= 1 && w < P1_EXT[#bits64] { mk_p1_vm(P1_VAL[#ubfx], x, -1, -1, 0, w) } else {
+            empty_p1_val()
+        }
+    } else if op == IR_OP[#or] { match_p1_or(fn, ra, ends, i, b, u0, u1) } else { empty_p1_val() }
+}
+
+local inc_u(u: [int], v: int) -> [int] = if v >= 0 && v < u.len then set_i(u, v, gi(u, v, 0) + 1) else u;
+
+local is_pure_elidable(fn: IrFunc, i: int) -> bool {
+    (op, im) = (gi(fn.ops, i, -1), gi(fn.imm, i, 0));
+    !ir_op_is_checked_int(op, im)
+        && (op == IR_OP[#const_i64]
+            || op == IR_OP[#const_f64]
+            || op >= IR_OP[#add] && op <= IR_OP[#mul]
+            || op >= IR_OP[#and] && op <= IR_OP[#cmp_gt]
+            || op == IR_OP[#fcmp_lt]
+            || op == IR_OP[#fcmp_eq]
+            || op == IR_OP[#bitcast_f2i])
+}
+
+local seed_p1_rem(fn: IrFunc, n: int) -> [int] {
+    r0 = loop k {
+        initial .u = fill_i(n, 0);
+        while k < fn.call_args.len;
+        u' = inc_u(u, gi(fn.call_args, k, -1));
+    }.u;
+    loop k {
+        initial .u = r0;
+        while k < fn.edge_srcs.len;
+        u' = inc_u(u, gi(fn.edge_srcs, k, -1));
+    }.u
+}
+
+local run_p1_rev_dce(
+    fn: IrFunc,
+    ifp: Arm64IfConvPlan,
+    early_has: bool,
+    early_plan: Arm64EarlyReturnPlan,
+    orig_u: [int],
+    vm: [P1ValMatch],
+    bm: [BrFuseSite],
+    sk0: [int],
+) -> [int] {
+    n = fn.ops.len;
+    loop step {
+        initial .rem = seed_p1_rem(fn, n);
+        initial .sk = sk0;
+        while step < n;
+        i = n - 1 - step;
+        b = gi(fn.blk, i, 0);
+        op = gi(fn.ops, i, -1);
+        im = gi(fn.imm, i, 0);
+        skip_pre = gi(sk, i, 0) != 0 || gi(ifp.skip_inst, i, 0) != 0 || early_has && i == early_plan.cmp_vreg;
+        if !skip_pre {
+            if gi(rem, i, 0) == 0
+                && gi(orig_u, i, 0) > 0
+                && is_pure_elidable(fn, i)
+                && gi(ifp.skip_blk, b, 0) == 0 {
+                sk' = set_i(sk, i, 1);
+            } else {
+                v = if i >= 0 && i < vm.len then vm[i] else empty_p1_val();
+                br = if i >= 0 && i < bm.len then bm[i] else empty_br_fuse();
+                if v.kind != P1_VAL[#none] {
+                    rem' = inc_u(inc_u(inc_u(rem, v.s0), v.s1), v.s2);
+                } else if br.kind != BR_FUSE[#none] {
+                    rem' = inc_u(inc_u(rem, br.lhs), br.rhs);
+                } else {
+                    (r0, r1, r2) = ir_op_uses_mask(op, im);
+                    u0 = if r0 then gi(fn.a0, i, -1) else -1;
+                    u1 = if r1 then gi(fn.a1, i, -1) else -1;
+                    u2 = if r2 then gi(fn.a2, i, -1) else -1;
+                    ra0 = inc_u(inc_u(inc_u(rem, u0), u1), u2);
+                    rem' = if op == IR_OP[#ret] && u0 >= 0 && gi(fn.ops, u0, -1) == IR_OP[#make_word_pair] {
+                        inc_u(inc_u(ra0, gi(fn.a0, u0, -1)), gi(fn.a1, u0, -1))
+                    } else if op == IR_OP[#ret] && gi(fn.a1, i, -1) >= 0 {
+                        inc_u(ra0, gi(fn.a1, i, -1))
+                    } else { ra0 };
+                };
+            };
+        };
+    }.sk
+}
+
+/// Computes fused value/branch matches and exact reverse-DCE dead-producer skip mask
+/// (`rem == 0 && orig > 0`).
+arm64_build_p1_plan(
+    fn: IrFunc,
+    ra: RegAllocResult,
+    ends: [int],
+    ifp: Arm64IfConvPlan,
+    early_has: bool,
+    early_plan: Arm64EarlyReturnPlan,
+    enable_opt: bool,
+) -> P1Plan {
+    n = fn.ops.len;
+    if !enable_opt || fn.cryptosafe { P1Plan(val_m: [], br_m: [], skip: fill_i(n, 0)) } else {
+        orig_u = arm64_count_val_uses(fn);
+        m0 = loop i {
+            initial .vm: [P1ValMatch] = [];
+            initial .bm: [BrFuseSite] = [];
+            initial .sk = fill_i(n, 0);
+            while i < n;
+            b = gi(fn.blk, i, 0);
+            op = gi(fn.ops, i, -1);
+            skip_b = early_has && b == early_plan.base_blk || gi(ifp.skip_blk, b, 0) != 0;
+            is_if = op == IR_OP[#br_if] && gi(ifp.site_idx, b, A64_IF_CONV_K[#none]) >= 0;
+            v = if !skip_b && gi(ifp.skip_inst, i, 0) == 0 && ir_op_is_val_inst(op) {
+                arm64_match_p1_val(fn, ra, ends, orig_u, i)
+            } else { empty_p1_val() };
+            br = if !skip_b && !is_if && op == IR_OP[#br_if] && !(early_has && b == P1_EXT[#entry_blk]) {
+                arm64_match_br_fuse(fn, ra, ends, i)
+            } else { empty_br_fuse() };
+            vm*.push(v);
+            bm*.push(br);
+            if v.kind == P1_VAL[#f64_ld_uoff] || v.kind == P1_VAL[#f64_ld_lsl3] {
+                sk' = set_i(sk, gi(fn.a0, i, -1), 1);
+            };
+        };
+        sk_fin = run_p1_rev_dce(fn, ifp, early_has, early_plan, orig_u, m0.vm, m0.bm, m0.sk);
+        P1Plan(val_m: m0.vm, br_m: m0.bm, skip: sk_fin)
+    }
+}
+
+/// Emits one matched P1 fused value operation directly into allocated physical registers.
+arm64_emit_p1_val(ws: [int], ra: RegAllocResult, i: int, m: P1ValMatch) -> [int] {
+    k = m.kind;
+    if k == P1_VAL[#f64_ld_uoff] { emit_f64_mem_uoff(ws, ra, true, i, m.s0, m.im0) } else if k
+        == P1_VAL[#f64_ld_lsl3] { emit_f64_mem_lsl3(ws, ra, true, i, m.s0, m.s1) } else if k
+        == P1_VAL[#f64_st_uoff] { emit_f64_mem_uoff(ws, ra, false, m.s0, m.s1, m.im0) } else if k
+        == P1_VAL[#f64_st_lsl3] { emit_f64_mem_lsl3(ws, ra, false, m.s0, m.s1, m.s2) } else if k
+        == P1_VAL[#madd] {
+        (w0, r0) = reg_or_load(ws, ra, m.s0, A64_REG[#x16]);
+        (w1, r1) = reg_or_load(w0, ra, m.s1, A64_REG[#x17]);
+        (w2, r2) = reg_or_load(w1, ra, m.s2, A64_REG[#x8]);
+        rd = dst_reg_of(ra, i, A64_REG[#x16]);
+        finish_dst_vreg(emit_w(w2, mk_inst(A64_OP[#madd], rd, r0, r1, r2, 0, 0, 0)), ra, i, rd)
+    } else if k == P1_VAL[#umull] {
+        (w0, r0) = reg_or_load(ws, ra, m.s0, A64_REG[#x16]);
+        (w1, r1) = reg_or_load(w0, ra, m.s1, A64_REG[#x17]);
+        rd = dst_reg_of(ra, i, A64_REG[#x16]);
+        finish_dst_vreg(w1.push(arm64_encode_umull(rd, r0, r1)), ra, i, rd)
+    } else if k == P1_VAL[#ror32] || k == P1_VAL[#ror64] || k == P1_VAL[#ubfx] {
+        (w0, r0) = reg_or_load(ws, ra, m.s0, A64_REG[#x16]);
+        rd = dst_reg_of(ra, i, A64_REG[#x16]);
+        w = if k == P1_VAL[#ror32] then arm64_encode_ror32(rd, r0, m.im0) else if k
+            == P1_VAL[#ror64] then arm64_encode_extr_ror(rd, r0, m.im0) else arm64_encode_ubfx(
+            rd,
+            r0,
+            m.im0,
+            m.im1,
+        );
+        finish_dst_vreg(w0.push(w), ra, i, rd)
+    } else if k == P1_VAL[#bfi] {
+        (w0, rdst) = reg_or_load(ws, ra, m.s0, A64_REG[#x16]);
+        (w1, rsrc) = reg_or_load(w0, ra, m.s1, A64_REG[#x17]);
+        rd = dst_reg_of(ra, i, A64_REG[#x16]);
+        if rd == rdst {
+            finish_dst_vreg(w1.push(arm64_encode_bfi(rd, rsrc, m.im0, m.im1)), ra, i, rd)
+        } else if rd == rsrc {
+            w2 = emit_w(w1, mk_inst(A64_OP[#orr_reg], A64_REG[#x8], A64_REG[#zr], rdst, 0, 0, 0, 0));
+            emit_store_vreg(w2.push(arm64_encode_bfi(A64_REG[#x8], rsrc, m.im0, m.im1)), ra, i, A64_REG[#x8])
+        } else {
+            w2 = emit_w(w1, mk_inst(A64_OP[#orr_reg], rd, A64_REG[#zr], rdst, 0, 0, 0, 0));
+            finish_dst_vreg(w2.push(arm64_encode_bfi(rd, rsrc, m.im0, m.im1)), ra, i, rd)
+        }
+    } else if k == P1_VAL[#add_imm] || k == P1_VAL[#sub_imm] {
+        (w0, r0) = reg_or_load(ws, ra, m.s0, A64_REG[#x16]);
+        rd = dst_reg_of(ra, i, A64_REG[#x16]);
+        aop = if k == P1_VAL[#sub_imm] then A64_OP[#sub_imm] else A64_OP[#add_imm];
+        finish_dst_vreg(emit_w(w0, mk_inst(aop, rd, r0, 0, 0, m.im0, 0, 0)), ra, i, rd)
+    } else if k == P1_VAL[#add_lsl] || k == P1_VAL[#sub_lsl] {
+        (w0, r0) = reg_or_load(ws, ra, m.s0, A64_REG[#x16]);
+        (w1, r1) = reg_or_load(w0, ra, m.s1, A64_REG[#x17]);
+        rd = dst_reg_of(ra, i, A64_REG[#x16]);
+        finish_dst_vreg(
+            w1.push(arm64_encode_add_sub_lsl(k == P1_VAL[#sub_lsl], rd, r0, r1, m.im0)),
+            ra,
+            i,
+            rd,
+        )
+    } else {
+        (w0, r0) = reg_or_load(ws, ra, m.s0, A64_REG[#x16]);
+        rd = dst_reg_of(ra, i, A64_REG[#x16]);
+        match arm64_lower_mul_const(rd, r0, m.im0) {
+            #noMatch -> w0,
+            mws -> finish_dst_vreg(append_i(w0, mws), ra, i, rd),
+        }
+    }
+}

@@ -1,22 +1,98 @@
-//! AArch64 ALU, scalar `f64` floating-point, and NEON/crypto intrinsic lowering helpers (`PortCaps = []`).
+//! Direct-register AArch64 ALU, scalar `f64` FP, NEON/crypto intrinsic lowering, computed bitfield encoders
+//! (`ROR W`, `BFI`, `UMULL`, `UMULH`, `f64` `[Xn, Xm, LSL #3]`), and P1 branch-fusion matchers
+//! (`PortCaps = []`).
 
 import consts.{A64_COND, A64_ENC, A64_OP, A64_REG};
 import encode.{ArmInst, encode_inst, mk_inst};
 import encode_clever.{A64_CLEVER_COND, A64_CLEVER_OP};
-import ir_consts.{IR_INTRIN_ID, IR_OP};
+import encode_ext.{bf, ok_r, ok_r30};
+import ir.{IrFunc, ir_op_is_call};
+import ir_consts.{IR_INTRIN_ID, IR_OP, ir_op_is_checked_int};
+import isa_tiers.{gi};
+import regalloc.{RegAllocResult};
 
-/// Signed division overflow guard branch-skip offset (3 words = 12 bytes) and `-1`/`INT64_MIN` check bump.
+/// Bijective P1 fused branch kinds (`0..=7`) and fused value-op kinds (`0..=15`).
+BR_FUSE = {
+    #none <-> 0,
+    #cmp_reg <-> 1,
+    #cmp_imm <-> 2,
+    #fcmp <-> 3,
+    #cbz <-> 4,
+    #cbnz <-> 5,
+    #tbz <-> 6,
+    #tbnz <-> 7,
+};
+
+P1_VAL = {
+    #none <-> 0,
+    #f64_ld_uoff <-> 1,
+    #f64_ld_lsl3 <-> 2,
+    #f64_st_uoff <-> 3,
+    #f64_st_lsl3 <-> 4,
+    #madd <-> 5,
+    #umull <-> 6,
+    #ror32 <-> 7,
+    #ror64 <-> 8,
+    #ubfx <-> 9,
+    #bfi <-> 10,
+    #add_imm <-> 11,
+    #sub_imm <-> 12,
+    #add_lsl <-> 13,
+    #sub_lsl <-> 14,
+    #mul_c <-> 15,
+};
+
+/// Fused conditional-branch descriptor (`kind == BR_FUSE[#none]` when unfused).
+struct BrFuseSite { kind: int, lhs: int, rhs: int, cond: int, aux: int }
+
+/// Fused direct-register value-op descriptor (`kind == P1_VAL[#none]` when unfused).
+struct P1ValMatch { kind: int, s0: int, s1: int, s2: int, im0: int, im1: int }
+
+/// Signed division guard offset and computed bitfield positions/widths/tags.
 local ALU_DIV = { #skip_trap -> 12, #neg_one_bump -> 1 };
 
-/// Grouped map from `IR_CMP_*` opcode to AArch64 architectural condition code (`EQ..LE`; `GT` via fallback).
+local EXT_POS = {
+    #rd -> 0,
+    #rn -> 5,
+    #imms -> 10,
+    #ra -> 10,
+    #rm -> 16,
+    #immr -> 16,
+    #op31 -> 21,
+    #n -> 22,
+    #fix6 -> 23,
+    #fix5 -> 24,
+    #vbit -> 26,
+    #top3 -> 27,
+    #opc -> 29,
+    #size2 -> 30,
+    #sf -> 31,
+};
+
+local EXT_W = { #b1 -> 1, #b2 -> 2, #b3 -> 3, #b5 -> 5, #b6 -> 6 };
+
+local EXT_TAG = {
+    #ror32_fix -> 39,
+    #bfm_fix -> 38,
+    #bfi_opc -> 1,
+    #mul_fix -> 27,
+    #umull_op31 -> 5,
+    #umulh_op31 -> 6,
+    #w32_max -> 31,
+    #bits64 -> 64,
+    #f64_sz -> 3,
+    #f64_top -> 7,
+    #f64_lo6 -> 30,
+};
+
 local CMP_COND = {
     IR_OP[#cmp_eq] -> A64_COND[#eq],
     IR_OP[#cmp_ne] -> A64_COND[#ne],
     IR_OP[#cmp_lt] -> A64_COND[#lt],
     IR_OP[#cmp_le] -> A64_COND[#le],
+    IR_OP[#cmp_gt] -> A64_COND[#gt],
 };
 
-/// Grouped map from binary integer ALU/bitwise/shift IR opcodes to AArch64 register opcodes.
 local ALU_REG_OP = {
     IR_OP[#add] -> A64_OP[#add_reg],
     IR_OP[#sub] -> A64_OP[#sub_reg],
@@ -28,7 +104,6 @@ local ALU_REG_OP = {
     IR_OP[#sar] -> A64_OP[#asrv],
 };
 
-/// Grouped map from binary scalar `f64` IR opcodes to AArch64 `D`-register opcodes (`FDIV` via fallback).
 local FP_BIN_OP = {
     IR_OP[#fadd] -> A64_OP[#fadd_d],
     IR_OP[#fsub] -> A64_OP[#fsub_d],
@@ -37,135 +112,363 @@ local FP_BIN_OP = {
 
 local ew(ws: [int], inst: ArmInst) -> [int] = ws.push(encode_inst(inst));
 
-/// Emits the 8-word `CCMP` trap guard before `SDIV x16, x16, x17` (`divByZero` + `i64::MIN / -1`):
-/// `cbnz x17, +12; movz; brk; cmn x17, #1; ccmp x16, #1, #0, eq; b.vc +12; movz; brk`.
-local emit_div_guard(ws: [int]) -> [int] {
-    w0 = ew(ws, mk_inst(A64_OP[#cbnz], A64_REG[#x17], 0, 0, 0, ALU_DIV[#skip_trap], 0, 0));
+/// Constructs a [P1ValMatch] descriptor.
+mk_p1_vm(kind: int, s0: int, s1: int, s2: int, im0: int, im1: int) -> P1ValMatch = P1ValMatch(
+    kind:,
+    s0:,
+    s1:,
+    s2:,
+    im0:,
+    im1:,
+);
+
+/// Returns an empty unfused [P1ValMatch].
+empty_p1_val() -> P1ValMatch = mk_p1_vm(P1_VAL[#none], -1, -1, -1, 0, 0);
+
+/// Returns an empty unfused [BrFuseSite].
+empty_br_fuse() -> BrFuseSite = BrFuseSite(kind: BR_FUSE[#none], lhs: -1, rhs: -1, cond: 0, aux: 0);
+
+/// Maps `IR_CMP_EQ..IR_CMP_GT` to its AArch64 architectural condition code, or `-1`.
+cmp_ir_to_a64_cond(op: int) -> int = if CMP_COND.contains(op) then CMP_COND[op] else -1;
+
+/// Encodes 32-bit `ROR Wd, Wn, #rot` (`EXTR Wd, Wn, Wn, #rot`, `rot in 0..=31`), or `-1` on invalid args.
+arm64_encode_ror32(rd: int, rn: int, rot: int) -> int = if !ok_r30(rd)
+    || !ok_r30(rn)
+    || rot < 0
+    || rot > EXT_TAG[#w32_max] { -1 } else {
+    bitOr(
+        bf(EXT_TAG[#ror32_fix], EXT_POS[#fix6], EXT_W[#b6]),
+        bitOr(
+            bf(rn, EXT_POS[#rm], EXT_W[#b5]),
+            bitOr(
+                bf(rot, EXT_POS[#imms], EXT_W[#b6]),
+                bitOr(bf(rn, EXT_POS[#rn], EXT_W[#b5]), bf(rd, EXT_POS[#rd], EXT_W[#b5])),
+            ),
+        ),
+    )
+};
+
+/// Encodes 64-bit `BFI Xd, Xn, #lsb, #width` (`BFM`, `lsb in 0..=63`, `width in 1..=64-lsb`), or `-1`.
+arm64_encode_bfi(rd: int, rn: int, lsb: int, width: int) -> int = if !ok_r30(rd)
+    || !ok_r30(rn)
+    || lsb < 0
+    || width < 1
+    || lsb + width > EXT_TAG[#bits64] { -1 } else {
+    immr = (EXT_TAG[#bits64] - lsb) mod EXT_TAG[#bits64];
+    hi = bitOr(
+        bf(1, EXT_POS[#sf], EXT_W[#b1]),
+        bitOr(
+            bf(EXT_TAG[#bfi_opc], EXT_POS[#opc], EXT_W[#b2]),
+            bf(EXT_TAG[#bfm_fix], EXT_POS[#fix6], EXT_W[#b6]),
+        ),
+    );
+    lo = bitOr(
+        bf(1, EXT_POS[#n], EXT_W[#b1]),
+        bitOr(
+            bf(immr, EXT_POS[#immr], EXT_W[#b6]),
+            bitOr(
+                bf(width - 1, EXT_POS[#imms], EXT_W[#b6]),
+                bitOr(bf(rn, EXT_POS[#rn], EXT_W[#b5]), bf(rd, EXT_POS[#rd], EXT_W[#b5])),
+            ),
+        ),
+    );
+    bitOr(hi, lo)
+};
+
+local enc_umul(is_hi: bool, rd: int, rn: int, rm: int) -> int = if !ok_r30(rd) || !ok_r30(rn) || !ok_r30(rm) {
+    -1
+} else {
+    op31 = if is_hi then EXT_TAG[#umulh_op31] else EXT_TAG[#umull_op31];
+    hi = bitOr(
+        bf(1, EXT_POS[#sf], EXT_W[#b1]),
+        bitOr(bf(EXT_TAG[#mul_fix], EXT_POS[#fix5], EXT_W[#b5]), bf(op31, EXT_POS[#op31], EXT_W[#b3])),
+    );
+    lo = bitOr(
+        bf(rm, EXT_POS[#rm], EXT_W[#b5]),
+        bitOr(
+            bf(A64_REG[#zr], EXT_POS[#ra], EXT_W[#b5]),
+            bitOr(bf(rn, EXT_POS[#rn], EXT_W[#b5]), bf(rd, EXT_POS[#rd], EXT_W[#b5])),
+        ),
+    );
+    bitOr(hi, lo)
+};
+
+/// Encodes 32x32->64 unsigned multiply `UMULL Xd, Wn, Wm`, or `-1` on invalid registers.
+arm64_encode_umull(rd: int, rn: int, rm: int) -> int = enc_umul(false, rd, rn, rm);
+
+/// Encodes 64x64->hi64 unsigned multiply `UMULH Xd, Xn, Xm`, or `-1` on invalid registers.
+arm64_encode_umulh(rd: int, rn: int, rm: int) -> int = enc_umul(true, rd, rn, rm);
+
+local enc_f64_reg_lsl3(is_load: bool, dt: int, xn: int, xm: int) -> int = if !ok_r(dt)
+    || !ok_r(xn)
+    || !ok_r30(xm) { -1 } else {
+    hdr = bitOr(
+        bitOr(
+            bf(EXT_TAG[#f64_sz], EXT_POS[#size2], EXT_W[#b2]),
+            bf(EXT_TAG[#f64_top], EXT_POS[#top3], EXT_W[#b3]),
+        ),
+        bitOr(
+            bf(1, EXT_POS[#vbit], EXT_W[#b1]),
+            bitOr(bf(if is_load then 1 else 0, EXT_POS[#n], EXT_W[#b2]), bf(1, EXT_POS[#op31], EXT_W[#b1])),
+        ),
+    );
+    bitOr(
+        bitOr(hdr, bf(xm, EXT_POS[#rm], EXT_W[#b5])),
+        bitOr(
+            bf(EXT_TAG[#f64_lo6], EXT_POS[#imms], EXT_W[#b6]),
+            bitOr(bf(xn, EXT_POS[#rn], EXT_W[#b5]), bf(dt, EXT_POS[#rd], EXT_W[#b5])),
+        ),
+    )
+};
+
+/// Encodes scalar `f64` scaled-index load `LDR Dt, [Xn, Xm, LSL #3]`, or `-1` on invalid registers.
+arm64_encode_f64_ldr_lsl3(dt: int, xn: int, xm: int) -> int = enc_f64_reg_lsl3(true, dt, xn, xm);
+
+/// Encodes scalar `f64` scaled-index store `STR Dt, [Xn, Xm, LSL #3]`, or `-1` on invalid registers.
+arm64_encode_f64_str_lsl3(dt: int, xn: int, xm: int) -> int = enc_f64_reg_lsl3(false, dt, xn, xm);
+
+/// Emits the 8-word `CCMP` trap guard before `SDIV rd, rn, rm` (`divByZero` + `i64::MIN / -1`).
+emit_div_guard_regs(ws: [int], rn: int, rm: int) -> [int] {
+    w0 = ew(ws, mk_inst(A64_OP[#cbnz], rm, 0, 0, 0, ALU_DIV[#skip_trap], 0, 0));
     w1 = ew(w0, mk_inst(A64_OP[#movz], A64_REG[#x0], 0, 0, 0, A64_ENC[#trap_div_zero], 0, 0));
     w2 = ew(w1, mk_inst(A64_OP[#brk], 0, 0, 0, 0, A64_ENC[#trap_div_zero], 0, 0));
-    w3 = ew(w2, mk_inst(A64_OP[#adds_imm], A64_REG[#x8], A64_REG[#x17], 0, 0, ALU_DIV[#neg_one_bump], 0, 0));
-    w4 = ew(
-        w3,
-        mk_inst(A64_CLEVER_OP[#ccmp_imm], 0, A64_REG[#x16], 0, 0, ALU_DIV[#neg_one_bump], A64_COND[#eq], 0),
-    );
+    w3 = ew(w2, mk_inst(A64_OP[#adds_imm], A64_REG[#x8], rm, 0, 0, ALU_DIV[#neg_one_bump], 0, 0));
+    w4 = ew(w3, mk_inst(A64_CLEVER_OP[#ccmp_imm], 0, rn, 0, 0, ALU_DIV[#neg_one_bump], A64_COND[#eq], 0));
     w5 = ew(w4, mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, ALU_DIV[#skip_trap], A64_CLEVER_COND[#vc], 0));
     w6 = ew(w5, mk_inst(A64_OP[#movz], A64_REG[#x0], 0, 0, 0, A64_ENC[#trap_div_overflow], 0, 0));
     ew(w6, mk_inst(A64_OP[#brk], 0, 0, 0, 0, A64_ENC[#trap_div_overflow], 0, 0))
 }
 
-/// Lowers the core instruction word(s) for a 64-bit integer ALU/compare/select op whose operands are
-/// pre-loaded in `x16`, `x17`, `x8`.
-emit_int_alu_body(w0: [int], op: int) -> [int] = if op == IR_OP[#neg] {
-    ew(w0, mk_inst(A64_OP[#neg], A64_REG[#x16], A64_REG[#zr], A64_REG[#x16], 0, 0, 0, 0))
+/// Lowers 64-bit integer ALU/compare/select directly onto physical registers `(rd, rn, rm, ra)`.
+emit_int_alu_regs(w0: [int], op: int, rd: int, rn: int, rm: int, ra: int) -> [int] = if op == IR_OP[#neg] {
+    ew(w0, mk_inst(A64_OP[#neg], rd, A64_REG[#zr], rn, 0, 0, 0, 0))
 } else if op == IR_OP[#select] {
-    w1 = ew(w0, mk_inst(A64_OP[#cmp_imm], A64_REG[#zr], A64_REG[#x16], 0, 0, 0, 0, 0));
-    ew(w1, mk_inst(A64_OP[#csel], A64_REG[#x16], A64_REG[#x17], A64_REG[#x8], 0, 0, A64_COND[#ne], 0))
+    w1 = ew(w0, mk_inst(A64_OP[#cmp_imm], A64_REG[#zr], rn, 0, 0, 0, 0, 0));
+    ew(w1, mk_inst(A64_OP[#csel], rd, rm, ra, 0, 0, A64_COND[#ne], 0))
 } else if op >= IR_OP[#cmp_eq] && op <= IR_OP[#cmp_gt] {
     cc = if CMP_COND.contains(op) then CMP_COND[op] else A64_COND[#gt];
     ew(
-        ew(w0, mk_inst(A64_OP[#cmp_reg], A64_REG[#zr], A64_REG[#x16], A64_REG[#x17], 0, 0, 0, 0)),
-        mk_inst(A64_OP[#cset], A64_REG[#x16], 0, 0, 0, 0, cc, 0),
+        ew(w0, mk_inst(A64_OP[#cmp_reg], A64_REG[#zr], rn, rm, 0, 0, 0, 0)),
+        mk_inst(A64_OP[#cset], rd, 0, 0, 0, 0, cc, 0),
     )
 } else if op == IR_OP[#sdiv] {
-    ew(emit_div_guard(w0), mk_inst(A64_OP[#sdiv], A64_REG[#x16], A64_REG[#x16], A64_REG[#x17], 0, 0, 0, 0))
-} else if op == IR_OP[#mul] {
-    ew(w0, mk_inst(A64_OP[#mul], A64_REG[#x16], A64_REG[#x16], A64_REG[#x17], A64_REG[#zr], 0, 0, 0))
-} else {
-    a_op = if ALU_REG_OP.contains(op) then ALU_REG_OP[op] else A64_OP[#asrv];
-    ew(w0, mk_inst(a_op, A64_REG[#x16], A64_REG[#x16], A64_REG[#x17], 0, 0, 0, 0))
+    ew(emit_div_guard_regs(w0, rn, rm), mk_inst(A64_OP[#sdiv], rd, rn, rm, 0, 0, 0, 0))
+} else if op == IR_OP[#mul] { ew(w0, mk_inst(A64_OP[#mul], rd, rn, rm, A64_REG[#zr], 0, 0, 0)) } else {
+    ew(w0, mk_inst(if ALU_REG_OP.contains(op) then ALU_REG_OP[op] else A64_OP[#asrv], rd, rn, rm, 0, 0, 0, 0))
 };
 
-/// Lowers the core instruction word(s) for scalar `f64` ALU, `FSQRT`/`FMADD`/`FABS`, `FCMP`, and `X<->D`.
-emit_fp_op_body(w0: [int], op: int) -> [int] = if op >= IR_OP[#fadd] && op <= IR_OP[#fdiv] {
-    ew(
-        w0,
-        mk_inst(
-            if FP_BIN_OP.contains(op) then FP_BIN_OP[op] else A64_OP[#fdiv_d],
-            A64_REG[#fp_scratch0],
-            A64_REG[#fp_scratch0],
-            A64_REG[#fp_scratch1],
-            0,
-            0,
-            0,
-            0,
-        ),
-    )
+/// Lowers scalar `f64` ALU, `FSQRT`/`FMADD`/`FABS`, `FCMP`, and `X<->D` directly onto `(rd, rn, rm, ra)`.
+emit_fp_op_regs(w0: [int], op: int, rd: int, rn: int, rm: int, ra: int) -> [int] = if op >= IR_OP[#fadd]
+    && op <= IR_OP[#fdiv] {
+    ew(w0, mk_inst(if FP_BIN_OP.contains(op) then FP_BIN_OP[op] else A64_OP[#fdiv_d], rd, rn, rm, 0, 0, 0, 0))
 } else if op == IR_OP[#fsqrt] || op == IR_OP[#fabs] {
-    a_op = if op == IR_OP[#fsqrt] then A64_OP[#fsqrt_d] else A64_OP[#fabs_d];
-    ew(w0, mk_inst(a_op, A64_REG[#fp_scratch0], A64_REG[#fp_scratch0], 0, 0, 0, 0, 0))
-} else if op == IR_OP[#fmadd] {
+    ew(w0, mk_inst(if op == IR_OP[#fsqrt] then A64_OP[#fsqrt_d] else A64_OP[#fabs_d], rd, rn, 0, 0, 0, 0, 0))
+} else if op == IR_OP[#fmadd] { ew(w0, mk_inst(A64_OP[#fmadd_d], rd, rn, rm, ra, 0, 0, 0)) } else if op
+    == IR_OP[#fcmp_lt]
+    || op == IR_OP[#fcmp_eq] {
+    cc = if op == IR_OP[#fcmp_lt] then A64_COND[#mi] else A64_COND[#eq];
+    ew(ew(w0, mk_inst(A64_OP[#fcmp_d], 0, rn, rm, 0, 0, 0, 0)), mk_inst(A64_OP[#cset], rd, 0, 0, 0, 0, cc, 0))
+} else if op == IR_OP[#itof] || op == IR_OP[#bitcast_i2f] {
+    ew(w0, mk_inst(if op == IR_OP[#itof] then A64_OP[#scvtf_dx] else A64_OP[#fmov_dx], rd, rn, 0, 0, 0, 0, 0))
+} else {
     ew(
         w0,
-        mk_inst(
-            A64_OP[#fmadd_d],
-            A64_REG[#fp_scratch0],
-            A64_REG[#fp_scratch0],
-            A64_REG[#fp_scratch1],
-            A64_REG[#fp_scratch2],
-            0,
-            0,
-            0,
-        ),
+        mk_inst(if op == IR_OP[#ftoi] then A64_OP[#fcvtzs_xd] else A64_OP[#fmov_xd], rd, rn, 0, 0, 0, 0, 0),
     )
-} else if op == IR_OP[#fcmp_lt] || op == IR_OP[#fcmp_eq] {
-    cc = if op == IR_OP[#fcmp_lt] then A64_COND[#mi] else A64_COND[#eq];
-    ew(
-        ew(w0, mk_inst(A64_OP[#fcmp_d], 0, A64_REG[#fp_scratch0], A64_REG[#fp_scratch1], 0, 0, 0, 0)),
-        mk_inst(A64_OP[#cset], A64_REG[#x16], 0, 0, 0, 0, cc, 0),
-    )
-} else if op == IR_OP[#itof] || op == IR_OP[#bitcast_i2f] {
-    a_op = if op == IR_OP[#itof] then A64_OP[#scvtf_dx] else A64_OP[#fmov_dx];
-    ew(w0, mk_inst(a_op, A64_REG[#fp_scratch0], A64_REG[#x16], 0, 0, 0, 0, 0))
-} else {
-    a_op = if op == IR_OP[#ftoi] then A64_OP[#fcvtzs_xd] else A64_OP[#fmov_xd];
-    ew(w0, mk_inst(a_op, A64_REG[#x16], A64_REG[#fp_scratch0], 0, 0, 0, 0, 0))
 };
 
-/// Lowers the core instruction word(s) for hardware bitwise, NEON, and ARMv8 Crypto intrinsics (`x16`/`x17`).
-emit_intrin_body(w0: [int], id: int) -> [int] = if id == IR_INTRIN_ID[#popcnt] {
-    a = ew(w0, mk_inst(A64_OP[#fmov_dx], A64_REG[#fp_scratch2], A64_REG[#x16], 0, 0, 0, 0, 0));
-    b = ew(a, mk_inst(A64_OP[#cnt_8b], A64_REG[#fp_scratch2], A64_REG[#fp_scratch2], 0, 0, 0, 0, 0));
-    c = ew(b, mk_inst(A64_OP[#addv_8b], A64_REG[#fp_scratch2], A64_REG[#fp_scratch2], 0, 0, 0, 0, 0));
-    ew(c, mk_inst(A64_OP[#umov_w_b], A64_REG[#x16], A64_REG[#fp_scratch2], 0, 0, 0, 0, 0))
-} else if id == IR_INTRIN_ID[#clz] {
-    ew(w0, mk_inst(A64_OP[#clz_x], A64_REG[#x16], A64_REG[#x16], 0, 0, 0, 0, 0))
-} else if id == IR_INTRIN_ID[#ctz] {
-    ew(
-        ew(w0, mk_inst(A64_OP[#rbit_x], A64_REG[#x16], A64_REG[#x16], 0, 0, 0, 0, 0)),
-        mk_inst(A64_OP[#clz_x], A64_REG[#x16], A64_REG[#x16], 0, 0, 0, 0, 0),
-    )
-} else if id == IR_INTRIN_ID[#bswap] {
-    ew(w0, mk_inst(A64_OP[#rev_x], A64_REG[#x16], A64_REG[#x16], 0, 0, 0, 0, 0))
-} else if id == IR_INTRIN_ID[#sdot] {
-    b0 = ew(w0, mk_inst(A64_OP[#fmov_dx], A64_REG[#fp_scratch0], A64_REG[#zr], 0, 0, 0, 0, 0));
-    b1 = ew(
-        ew(b0, mk_inst(A64_OP[#fmov_dx], A64_REG[#fp_scratch1], A64_REG[#x16], 0, 0, 0, 0, 0)),
-        mk_inst(A64_OP[#fmov_dx], A64_REG[#fp_scratch2], A64_REG[#x17], 0, 0, 0, 0, 0),
+/// Lowers hardware bitwise, NEON, and ARMv8 Crypto intrinsics directly onto `(rd, rn, rm)`.
+emit_intrin_regs(w0: [int], id: int, rd: int, rn: int, rm: int) -> [int] = if id == IR_INTRIN_ID[#popcnt] {
+    (s2, a) = (
+        A64_REG[#fp_scratch2],
+        ew(w0, mk_inst(A64_OP[#fmov_dx], A64_REG[#fp_scratch2], rn, 0, 0, 0, 0, 0)),
     );
-    ew(
-        ew(
-            b1,
-            mk_inst(
-                A64_OP[#sdot_4s],
-                A64_REG[#fp_scratch0],
-                A64_REG[#fp_scratch1],
-                A64_REG[#fp_scratch2],
-                0,
-                0,
-                0,
-                0,
-            ),
-        ),
-        mk_inst(A64_OP[#fmov_xd], A64_REG[#x16], A64_REG[#fp_scratch0], 0, 0, 0, 0, 0),
-    )
-} else {
     b = ew(
-        ew(w0, mk_inst(A64_OP[#fmov_dx], A64_REG[#fp_scratch0], A64_REG[#x16], 0, 0, 0, 0, 0)),
-        mk_inst(A64_OP[#fmov_dx], A64_REG[#fp_scratch1], A64_REG[#x17], 0, 0, 0, 0, 0),
+        ew(a, mk_inst(A64_OP[#cnt_8b], s2, s2, 0, 0, 0, 0, 0)),
+        mk_inst(A64_OP[#addv_8b], s2, s2, 0, 0, 0, 0, 0),
+    );
+    ew(b, mk_inst(A64_OP[#umov_w_b], rd, s2, 0, 0, 0, 0, 0))
+} else if id == IR_INTRIN_ID[#clz] { ew(w0, mk_inst(A64_OP[#clz_x], rd, rn, 0, 0, 0, 0, 0)) } else if id
+    == IR_INTRIN_ID[#ctz] {
+    ew(
+        ew(w0, mk_inst(A64_OP[#rbit_x], rd, rn, 0, 0, 0, 0, 0)),
+        mk_inst(A64_OP[#clz_x], rd, rd, 0, 0, 0, 0, 0),
+    )
+} else if id == IR_INTRIN_ID[#bswap] { ew(w0, mk_inst(A64_OP[#rev_x], rd, rn, 0, 0, 0, 0, 0)) } else if id
+    == IR_INTRIN_ID[#sdot] {
+    (s0, s1, s2) = (A64_REG[#fp_scratch0], A64_REG[#fp_scratch1], A64_REG[#fp_scratch2]);
+    b0 = ew(
+        ew(w0, mk_inst(A64_OP[#fmov_dx], s0, A64_REG[#zr], 0, 0, 0, 0, 0)),
+        mk_inst(A64_OP[#fmov_dx], s1, rn, 0, 0, 0, 0, 0),
+    );
+    b1 = ew(
+        ew(b0, mk_inst(A64_OP[#fmov_dx], s2, rm, 0, 0, 0, 0, 0)),
+        mk_inst(A64_OP[#sdot_4s], s0, s1, s2, 0, 0, 0, 0),
+    );
+    ew(b1, mk_inst(A64_OP[#fmov_xd], rd, s0, 0, 0, 0, 0, 0))
+} else {
+    (s0, s1) = (A64_REG[#fp_scratch0], A64_REG[#fp_scratch1]);
+    b = ew(
+        ew(w0, mk_inst(A64_OP[#fmov_dx], s0, rn, 0, 0, 0, 0, 0)),
+        mk_inst(A64_OP[#fmov_dx], s1, rm, 0, 0, 0, 0, 0),
     );
     v_op = if id == IR_INTRIN_ID[#pmull] then A64_OP[#pmull_1d] else A64_OP[#tbl_16b];
-    ew(
-        ew(b, mk_inst(v_op, A64_REG[#fp_scratch0], A64_REG[#fp_scratch0], A64_REG[#fp_scratch1], 0, 0, 0, 0)),
-        mk_inst(A64_OP[#fmov_xd], A64_REG[#x16], A64_REG[#fp_scratch0], 0, 0, 0, 0, 0),
-    )
+    ew(ew(b, mk_inst(v_op, s0, s0, s1, 0, 0, 0, 0)), mk_inst(A64_OP[#fmov_xd], rd, s0, 0, 0, 0, 0, 0))
 };
+
+/// Compatibility wrappers lowering ALU, scalar `f64`, and intrinsics over scratch regs.
+emit_int_alu_body(w0: [int], op: int) -> [int] = emit_int_alu_regs(
+    w0,
+    op,
+    A64_REG[#x16],
+    A64_REG[#x16],
+    A64_REG[#x17],
+    A64_REG[#x8],
+);
+
+emit_fp_op_body(w0: [int], op: int) -> [int] {
+    rd = if op == IR_OP[#fcmp_lt]
+        || op == IR_OP[#fcmp_eq]
+        || op == IR_OP[#ftoi]
+        || op == IR_OP[#bitcast_f2i] { A64_REG[#x16] } else { A64_REG[#fp_scratch0] };
+    rn = if op == IR_OP[#itof] || op == IR_OP[#bitcast_i2f] then A64_REG[#x16] else A64_REG[#fp_scratch0];
+    emit_fp_op_regs(w0, op, rd, rn, A64_REG[#fp_scratch1], A64_REG[#fp_scratch2])
+}
+
+emit_intrin_body(w0: [int], id: int) -> [int] = emit_intrin_regs(
+    w0,
+    id,
+    A64_REG[#x16],
+    A64_REG[#x16],
+    A64_REG[#x17],
+);
+
+// --- Shared P1 Direct-Register Liveness & Branch-Fusion Matchers ---
+
+/// Returns `true` iff [v] is an `IR_OP[#const_i64]` instruction in [fn].
+p1_is_c64(fn: IrFunc, v: int) -> bool = v >= 0 && gi(fn.ops, v, -1) == IR_OP[#const_i64];
+
+/// Returns `true` iff [v] is defined in basic block [b].
+p1_same_blk(fn: IrFunc, v: int, b: int) -> bool = v >= 0 && gi(fn.blk, v, -1) == b;
+
+/// Returns `true` iff vreg [v]'s register or spill slot is guaranteed unclobbered at instruction [pos].
+p1_val_avail(fn: IrFunc, ra: RegAllocResult, ends: [int], v: int, pos: int) -> bool = if v < 0 || v >= pos {
+    false
+} else if gi(ends, v, -1) >= pos { true } else {
+    (r, sp, isf) = (gi(ra.vreg_phys, v, -1), gi(ra.vreg_spill, v, -1), gi(ra.vreg_is_fp, v, 0));
+    caller = if isf != 0 { r < A64_REG[#simd_callee_lo] || r > A64_REG[#simd_callee_hi] } else {
+        r < A64_REG[#callee_saved_lo]
+    };
+    loop k {
+        initial .ok = r >= 0 || sp >= 0;
+        while v + 1 + k < pos && ok;
+        j = v + 1 + k;
+        op = gi(fn.ops, j, -1);
+        if op >= IR_OP[#jmp] && op <= IR_OP[#switch]
+            || caller && ir_op_is_call(op)
+            || op == IR_OP[#wipe] && gi(fn.a0, j, -1) == v
+            || r >= 0 && gi(ra.vreg_phys, j, -1) == r && gi(ra.vreg_is_fp, j, 0) == isf
+            || sp >= 0 && gi(ra.vreg_spill, j, -1) == sp {
+            ok' = false;
+        };
+    }.ok
+};
+
+local pow2_bit(c: int) -> int = if c == 0 || bitAnd(c, c - 1) != 0 { -1 } else if c < 0 {
+    A64_ENC[#max_shift]
+} else {
+    loop {
+        initial .k = 0;
+        initial v = c;
+        while v > 1 && k < A64_ENC[#max_shift];
+        v' = shr(v, 1);
+        k' = k + 1;
+    }.k
+};
+
+/// Matches same-block `sop(a, const_i64(k))` (`1 <= k <= 63`), returning `(a, k)` or `(-1, 0)`.
+p1_match_sh_k(fn: IrFunc, v: int, b: int, sop: int) -> (int, int) = if !p1_same_blk(fn, v, b)
+    || gi(fn.ops, v, -1) != sop { (-1, 0) } else {
+    (a, cv) = (gi(fn.a0, v, -1), gi(fn.a1, v, -1));
+    k = gi(fn.imm, cv, 0);
+    if p1_is_c64(fn, cv) && k >= 1 && k <= A64_ENC[#max_shift] then (a, k) else (-1, 0)
+};
+
+/// Matches same-block `and(a, const_i64(c))` (either operand order), returning `(a, c)` or `(-1, 0)`.
+p1_match_and_c(fn: IrFunc, v: int, b: int) -> (int, int) = if !p1_same_blk(fn, v, b)
+    || gi(fn.ops, v, -1) != IR_OP[#and] { (-1, 0) } else {
+    (a, c) = (gi(fn.a0, v, -1), gi(fn.a1, v, -1));
+    if p1_is_c64(fn, c) { (a, gi(fn.imm, c, 0)) } else if p1_is_c64(fn, a) { (c, gi(fn.imm, a, 0)) } else {
+        (-1, 0)
+    }
+};
+
+/// Matches same-block `add(base, shl(idx, 3))` (either order), returning `(base, idx)` or `(-1, -1)`.
+p1_match_addr_lsl3(fn: IrFunc, v: int, b: int) -> (int, int) = if !p1_same_blk(fn, v, b)
+    || gi(fn.ops, v, -1) != IR_OP[#add]
+    || ir_op_is_checked_int(IR_OP[#add], gi(fn.imm, v, 0)) { (-1, -1) } else {
+    (u0, u1) = (gi(fn.a0, v, -1), gi(fn.a1, v, -1));
+    (s1, k1) = p1_match_sh_k(fn, u1, b, IR_OP[#shl]);
+    (s0, k0) = p1_match_sh_k(fn, u0, b, IR_OP[#shl]);
+    if s1 >= 0 && k1 == 3 { (u0, s1) } else if s0 >= 0 && k0 == 3 { (u1, s0) } else { (-1, -1) }
+};
+
+local swap_cmp_cond(cc: int) -> int = if cc == A64_COND[#lt] then A64_COND[#gt] else if cc
+    == A64_COND[#gt] then A64_COND[#lt] else if cc == A64_COND[#le] then A64_COND[#ge] else if cc
+    == A64_COND[#ge] then A64_COND[#le] else cc;
+
+/// Matches a same-block fused branch (`TBZ`/`TBNZ`, `CBZ`/`CBNZ`, `CMP imm12/reg + B.cond`, `FCMP + B.cc`).
+arm64_match_br_fuse(fn: IrFunc, ra: RegAllocResult, ends: [int], ti: int) -> BrFuseSite {
+    (b, cv) = (gi(fn.blk, ti, 0), gi(fn.a0, ti, -1));
+    cop = gi(fn.ops, cv, -1);
+    if !p1_same_blk(fn, cv, b) || ir_op_is_checked_int(cop, gi(fn.imm, cv, 0)) { empty_br_fuse() } else if cop
+        == IR_OP[#fcmp_lt]
+        || cop == IR_OP[#fcmp_eq] {
+        (la, lb) = (gi(fn.a0, cv, -1), gi(fn.a1, cv, -1));
+        cc = if cop == IR_OP[#fcmp_lt] then A64_COND[#mi] else A64_COND[#eq];
+        if p1_val_avail(fn, ra, ends, la, ti) && p1_val_avail(fn, ra, ends, lb, ti) {
+            BrFuseSite(kind: BR_FUSE[#fcmp], lhs: la, rhs: lb, cond: cc, aux: 0)
+        } else { empty_br_fuse() }
+    } else if cop >= IR_OP[#cmp_eq] && cop <= IR_OP[#cmp_gt] {
+        (la, lb, cc) = (gi(fn.a0, cv, -1), gi(fn.a1, cv, -1), cmp_ir_to_a64_cond(cop));
+        (z_side, oth) = if p1_is_c64(fn, lb) && gi(fn.imm, lb, 1) == 0 { (lb, la) } else if p1_is_c64(fn, la)
+            && gi(fn.imm, la, 1) == 0 { (la, lb) } else { (-1, -1) };
+        if (cop == IR_OP[#cmp_eq] || cop == IR_OP[#cmp_ne]) && z_side >= 0 {
+            (ax, am) = p1_match_and_c(fn, oth, b);
+            (sx, sk) = if ax >= 0 && am == 1 then p1_match_sh_k(fn, ax, b, IR_OP[#shr]) else (-1, 0);
+            pb = if ax >= 0 && sx < 0 then pow2_bit(am) else -1;
+            tb_k = if cop == IR_OP[#cmp_eq] then BR_FUSE[#tbz] else BR_FUSE[#tbnz];
+            if sx >= 0 && p1_val_avail(fn, ra, ends, sx, ti) {
+                BrFuseSite(kind: tb_k, lhs: sx, rhs: -1, cond: 0, aux: sk)
+            } else if pb >= 0 && p1_val_avail(fn, ra, ends, ax, ti) {
+                BrFuseSite(kind: tb_k, lhs: ax, rhs: -1, cond: 0, aux: pb)
+            } else if p1_val_avail(fn, ra, ends, oth, ti) {
+                BrFuseSite(
+                    kind: if cop == IR_OP[#cmp_eq] then BR_FUSE[#cbz] else BR_FUSE[#cbnz],
+                    lhs: oth,
+                    rhs: -1,
+                    cond: 0,
+                    aux: 0,
+                )
+            } else { empty_br_fuse() }
+        } else if p1_is_c64(fn, lb)
+            && gi(fn.imm, lb, -1) >= 0
+            && gi(fn.imm, lb, -1) <= A64_ENC[#imm12_mask]
+            && p1_val_avail(fn, ra, ends, la, ti) {
+            BrFuseSite(kind: BR_FUSE[#cmp_imm], lhs: la, rhs: -1, cond: cc, aux: gi(fn.imm, lb, 0))
+        } else if p1_is_c64(fn, la)
+            && gi(fn.imm, la, -1) >= 0
+            && gi(fn.imm, la, -1) <= A64_ENC[#imm12_mask]
+            && p1_val_avail(fn, ra, ends, lb, ti) {
+            BrFuseSite(
+                kind: BR_FUSE[#cmp_imm],
+                lhs: lb,
+                rhs: -1,
+                cond: swap_cmp_cond(cc),
+                aux: gi(fn.imm, la, 0),
+            )
+        } else if p1_val_avail(fn, ra, ends, la, ti) && p1_val_avail(fn, ra, ends, lb, ti) {
+            BrFuseSite(kind: BR_FUSE[#cmp_reg], lhs: la, rhs: lb, cond: cc, aux: 0)
+        } else { empty_br_fuse() }
+    } else { empty_br_fuse() }
+}
