@@ -1,0 +1,367 @@
+//! AST-backed `W_BLOCK_TRAIL_REC_LIT` soundness gate and rewrite generator (`PortCaps = []`).
+//!
+//! Detects trailing anonymous record literals `{ f1: e1, ..., fk: ek }` at the end of a block, `for` body, or
+//! `loop` body, verifies all six normative soundness preconditions (`can_rewrite_block_record_to_dot`), and
+//! generates the verified `BehaviorPreserving` rewrite to Form 2 dot-exposed statements
+//! (`.f1 = e1; ... .fk = ek;`).
+
+import diag.text_util.{str_trim};
+import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
+import span.types.{Span, file_id_new};
+import syntax.ast.{AstArena, arena_expr, arena_expr_count, arena_expr_span, arena_stmt};
+import syntax.ast.dot_assign.{SyntaxMode};
+import syntax.ast.dot_assign_arena.{arena_is_stmt_exposed};
+import syntax.ast.expr.{ExprBlock};
+import syntax.ast.expr_ops.{CallArg, RecordField};
+import syntax.ast.ids.{ExprId, StmtId};
+import syntax.parser.{parse_module_with_mode};
+import zedc.core.text.{str_join, str_slice_bytes_safe};
+
+/// Verified `W_BLOCK_TRAIL_REC_LIT` replacement span and rewritten Form 2 dot-exposed statements.
+struct TrailRecFix { start_byte: int, end_byte: int, new_text: Utf8String }
+
+/// ASCII byte constants for line/indentation inspection.
+local IND_B = { #lf -> 10, #space -> 32, #tab -> 9 };
+
+/// Returns `true` iff any call argument in [args] mentions free symbol [sym_raw].
+local args_mention_sym(ast: AstArena, args: [CallArg], sym_raw: int) -> bool = loop i {
+    initial .hit = false;
+    while i < args.len && !hit;
+    arg = args[i];
+    hit' = match arg.value {
+        #none -> match arg.label { #none -> false, lbl -> lbl.raw == sym_raw },
+        vid -> expr_mentions_free_sym(ast, vid, sym_raw),
+    };
+}.hit;
+
+/// Returns `true` iff any expression in [xs] mentions free symbol [sym_raw].
+local exprs_mention_sym(ast: AstArena, xs: [ExprId], sym_raw: int) -> bool = loop i {
+    initial .hit = false;
+    while i < xs.len && !hit;
+    hit' = expr_mentions_free_sym(ast, xs[i], sym_raw);
+}.hit;
+
+/// Returns `true` iff statement [sid] mentions free symbol [sym_raw].
+local stmt_mentions_sym(ast: AstArena, sid: StmtId, sym_raw: int) -> bool = match arena_stmt(ast, sid) {
+    #none -> false,
+    #bind(b) -> expr_mentions_free_sym(ast, b.value, sym_raw),
+    #initial(ini) -> expr_mentions_free_sym(ast, ini.value, sym_raw),
+    #while(c) -> expr_mentions_free_sym(ast, c, sym_raw),
+    #until(c) -> expr_mentions_free_sym(ast, c, sym_raw),
+    #indexedDef(ix) -> expr_mentions_free_sym(ast, ix.value, sym_raw),
+    #return(rs) -> exprs_mention_sym(ast, rs, sym_raw),
+    #push(p) -> expr_mentions_free_sym(ast, p.value, sym_raw),
+    #emit(e) -> expr_mentions_free_sym(ast, e.value, sym_raw),
+    #expr(e) -> expr_mentions_free_sym(ast, e, sym_raw),
+    _ -> false,
+};
+
+/// Returns `true` iff statement [sid] binds [sym_raw] in the current block scope.
+local stmt_binds_sym(ast: AstArena, sid: StmtId, sym_raw: int) -> bool = match arena_stmt(ast, sid) {
+    #bind(b) -> loop i {
+        initial .hit = false;
+        while i < b.targets.len && !hit;
+        hit' = match b.targets[i] { #name(s) -> s.raw == sym_raw, #wild -> false };
+    }.hit,
+    _ -> false,
+};
+
+/// Returns `true` iff [sym_raw] appears free inside expression [eid] in [ast].
+local expr_mentions_free_sym(ast: AstArena, eid: ExprId, sym_raw: int) -> bool = match arena_expr(ast, eid) {
+    #none -> false,
+    #name(s) -> s.raw == sym_raw,
+    #unary(u) -> expr_mentions_free_sym(ast, u.operand, sym_raw),
+    #binary(b) -> expr_mentions_free_sym(ast, b.lhs, sym_raw) || expr_mentions_free_sym(ast, b.rhs, sym_raw),
+    #is(ix) -> expr_mentions_free_sym(ast, ix.expr, sym_raw),
+    #range(r) -> expr_mentions_free_sym(ast, r.start, sym_raw)
+        || match r.end { #none -> false, e -> expr_mentions_free_sym(ast, e, sym_raw) },
+    #call(c) -> expr_mentions_free_sym(ast, c.callee, sym_raw) || args_mention_sym(ast, c.args, sym_raw),
+    #infixCall(c) -> expr_mentions_free_sym(ast, c.lhs, sym_raw)
+        || expr_mentions_free_sym(ast, c.rhs, sym_raw),
+    #methodCall(m) -> expr_mentions_free_sym(ast, m.receiver, sym_raw)
+        || args_mention_sym(ast, m.args, sym_raw),
+    #mutMethodCall(m) -> expr_mentions_free_sym(ast, m.receiver, sym_raw)
+        || args_mention_sym(ast, m.args, sym_raw),
+    #field(f) -> expr_mentions_free_sym(ast, f.receiver, sym_raw),
+    #safeField(f) -> expr_mentions_free_sym(ast, f.receiver, sym_raw),
+    #readFacet(f) -> expr_mentions_free_sym(ast, f.receiver, sym_raw),
+    #index(ix) -> expr_mentions_free_sym(ast, ix.receiver, sym_raw)
+        || expr_mentions_free_sym(ast, ix.index, sym_raw),
+    #tuple(xs) -> exprs_mention_sym(ast, xs, sym_raw),
+    #array(xs) -> exprs_mention_sym(ast, xs, sym_raw),
+    #record(fs) -> loop i {
+        initial .hit = false;
+        while i < fs.len && !hit;
+        f = fs[i];
+        hit' = match f.value { #none -> f.name.raw == sym_raw, v -> expr_mentions_free_sym(ast, v, sym_raw) };
+    }.hit,
+    #block(blk) -> block_mentions_free_sym(ast, blk, sym_raw),
+    #lambda(lam) -> {
+        shadowed = lam.params.any(p -> p.name.raw == sym_raw);
+        if shadowed then false else expr_mentions_free_sym(ast, lam.body, sym_raw)
+    },
+    #if(iff) -> expr_mentions_free_sym(ast, iff.cond, sym_raw)
+        || expr_mentions_free_sym(ast, iff.then_branch, sym_raw)
+        || match iff.else_branch { #none -> false, e -> expr_mentions_free_sym(ast, e, sym_raw) },
+    #else(el) -> expr_mentions_free_sym(ast, el.expr, sym_raw)
+        || el.arms.any(a -> expr_mentions_free_sym(ast, a.body, sym_raw)),
+    #match(m) -> expr_mentions_free_sym(ast, m.scrutinee, sym_raw)
+        || m.arms.any(a -> expr_mentions_free_sym(ast, a.body, sym_raw)),
+    #with(w) -> expr_mentions_free_sym(ast, w.base, sym_raw)
+        || w.updates.any(u -> expr_mentions_free_sym(ast, u.value, sym_raw)),
+    #withFacet(wf) -> expr_mentions_free_sym(ast, wf.base, sym_raw)
+        || args_mention_sym(ast, wf.args, sym_raw),
+    #without(wo) -> expr_mentions_free_sym(ast, wo.base, sym_raw),
+    #for(fr) -> fr.gens.any(g -> expr_mentions_free_sym(ast, g.iter, sym_raw))
+        || expr_mentions_free_sym(ast, fr.body, sym_raw),
+    #loop(lp) -> expr_mentions_free_sym(ast, lp.body, sym_raw),
+    #parBool(pb) -> exprs_mention_sym(ast, pb.operands, sym_raw),
+    #annotated(an) -> expr_mentions_free_sym(ast, an.expr, sym_raw),
+    _ -> false,
+};
+
+/// Checks whether [sym_raw] is free in [blk], stopping if shadowed by an earlier block binding.
+local block_mentions_free_sym(ast: AstArena, blk: ExprBlock, sym_raw: int) -> bool {
+    st = loop i {
+        initial .hit = false;
+        initial .shadowed = false;
+        while i < blk.stmts.len && !hit && !shadowed;
+        sid = blk.stmts[i];
+        if stmt_mentions_sym(ast, sid, sym_raw) {
+            hit' = true;
+        } else if stmt_binds_sym(ast, sid, sym_raw) {
+            shadowed' = true;
+        };
+    };
+    if st.hit { true } else if st.shadowed { false } else {
+        match blk.tail { #none -> false, tid -> expr_mentions_free_sym(ast, tid, sym_raw) }
+    }
+}
+
+/// Returns `true` iff any call argument in [args] contains unguarded control flow.
+local args_have_ctrl(ast: AstArena, args: [CallArg], in_loop: bool) -> bool = loop i {
+    initial .hit = false;
+    while i < args.len && !hit;
+    hit' = match args[i].value { #none -> false, v -> expr_has_unguarded_ctrl(ast, v, in_loop) };
+}.hit;
+
+/// Returns `true` iff any expression in [xs] contains unguarded control flow.
+local exprs_have_ctrl(ast: AstArena, xs: [ExprId], in_loop: bool) -> bool = loop i {
+    initial .hit = false;
+    while i < xs.len && !hit;
+    hit' = expr_has_unguarded_ctrl(ast, xs[i], in_loop);
+}.hit;
+
+/// Returns `true` iff statement [sid] contains an unguarded `break` (when `!in_loop`) or `return`.
+local stmt_has_unguarded_ctrl(ast: AstArena, sid: StmtId, in_loop: bool) -> bool = match arena_stmt(
+    ast,
+    sid,
+) {
+    #none -> false,
+    #break -> !in_loop,
+    #return(_) -> true,
+    #bind(b) -> expr_has_unguarded_ctrl(ast, b.value, in_loop),
+    #initial(ini) -> expr_has_unguarded_ctrl(ast, ini.value, in_loop),
+    #while(c) -> expr_has_unguarded_ctrl(ast, c, in_loop),
+    #until(c) -> expr_has_unguarded_ctrl(ast, c, in_loop),
+    #indexedDef(ix) -> expr_has_unguarded_ctrl(ast, ix.value, in_loop),
+    #push(p) -> expr_has_unguarded_ctrl(ast, p.value, in_loop),
+    #emit(e) -> expr_has_unguarded_ctrl(ast, e.value, in_loop),
+    #expr(e) -> expr_has_unguarded_ctrl(ast, e, in_loop),
+    _ -> false,
+};
+
+/// Returns `true` iff expression [eid] contains an unguarded `break` or `return`.
+local expr_has_unguarded_ctrl(ast: AstArena, eid: ExprId, in_loop: bool) -> bool = match arena_expr(
+    ast,
+    eid,
+) {
+    #none -> false,
+    #unary(u) -> expr_has_unguarded_ctrl(ast, u.operand, in_loop),
+    #binary(b) -> expr_has_unguarded_ctrl(ast, b.lhs, in_loop)
+        || expr_has_unguarded_ctrl(ast, b.rhs, in_loop),
+    #is(ix) -> expr_has_unguarded_ctrl(ast, ix.expr, in_loop),
+    #range(r) -> expr_has_unguarded_ctrl(ast, r.start, in_loop)
+        || match r.end { #none -> false, e -> expr_has_unguarded_ctrl(ast, e, in_loop) },
+    #call(c) -> expr_has_unguarded_ctrl(ast, c.callee, in_loop) || args_have_ctrl(ast, c.args, in_loop),
+    #infixCall(c) -> expr_has_unguarded_ctrl(ast, c.lhs, in_loop)
+        || expr_has_unguarded_ctrl(ast, c.rhs, in_loop),
+    #methodCall(m) -> expr_has_unguarded_ctrl(ast, m.receiver, in_loop)
+        || args_have_ctrl(ast, m.args, in_loop),
+    #mutMethodCall(m) -> expr_has_unguarded_ctrl(ast, m.receiver, in_loop)
+        || args_have_ctrl(ast, m.args, in_loop),
+    #field(f) -> expr_has_unguarded_ctrl(ast, f.receiver, in_loop),
+    #safeField(f) -> expr_has_unguarded_ctrl(ast, f.receiver, in_loop),
+    #readFacet(f) -> expr_has_unguarded_ctrl(ast, f.receiver, in_loop),
+    #index(ix) -> expr_has_unguarded_ctrl(ast, ix.receiver, in_loop)
+        || expr_has_unguarded_ctrl(ast, ix.index, in_loop),
+    #tuple(xs) -> exprs_have_ctrl(ast, xs, in_loop),
+    #array(xs) -> exprs_have_ctrl(ast, xs, in_loop),
+    #record(fs) -> fs.any(
+        f -> match f.value { #none -> false, v -> expr_has_unguarded_ctrl(ast, v, in_loop) },
+    ),
+    #block(blk) -> blk.stmts.any(s -> stmt_has_unguarded_ctrl(ast, s, in_loop))
+        || match blk.tail { #none -> false, t -> expr_has_unguarded_ctrl(ast, t, in_loop) },
+    #lambda(_) -> false,
+    #if(iff) -> expr_has_unguarded_ctrl(ast, iff.cond, in_loop)
+        || expr_has_unguarded_ctrl(ast, iff.then_branch, in_loop)
+        || match iff.else_branch { #none -> false, e -> expr_has_unguarded_ctrl(ast, e, in_loop) },
+    #else(el) -> expr_has_unguarded_ctrl(ast, el.expr, in_loop)
+        || el.arms.any(a -> expr_has_unguarded_ctrl(ast, a.body, in_loop)),
+    #match(m) -> expr_has_unguarded_ctrl(ast, m.scrutinee, in_loop)
+        || m.arms.any(a -> expr_has_unguarded_ctrl(ast, a.body, in_loop)),
+    #with(w) -> expr_has_unguarded_ctrl(ast, w.base, in_loop)
+        || w.updates.any(u -> expr_has_unguarded_ctrl(ast, u.value, in_loop)),
+    #withFacet(wf) -> expr_has_unguarded_ctrl(ast, wf.base, in_loop) || args_have_ctrl(ast, wf.args, in_loop),
+    #without(wo) -> expr_has_unguarded_ctrl(ast, wo.base, in_loop),
+    #for(fr) -> fr.gens.any(g -> expr_has_unguarded_ctrl(ast, g.iter, in_loop))
+        || expr_has_unguarded_ctrl(ast, fr.body, true),
+    #loop(lp) -> expr_has_unguarded_ctrl(ast, lp.body, true),
+    #parBool(pb) -> exprs_have_ctrl(ast, pb.operands, in_loop),
+    #annotated(an) -> expr_has_unguarded_ctrl(ast, an.expr, in_loop),
+    _ -> false,
+};
+
+/// Evaluates the 6-condition soundness gate `canRewriteBlockRecordToDot` for [blk] and its trailing record
+/// [fields].
+can_rewrite_block_record_to_dot(ast: AstArena, blk: ExprBlock, fields: [RecordField]) -> bool {
+    if fields.len == 0 || blk.stmts.any(sid -> arena_is_stmt_exposed(ast, sid)) { false } else {
+        distinct_ok = loop i {
+            initial .ok = true;
+            while i < fields.len && ok;
+            fi = fields[i].name.raw;
+            dup = loop {
+                initial j = i + 1;
+                initial .found = false;
+                while j < fields.len && !found;
+                if fields[j].name.raw == fi {
+                    found' = true;
+                };
+                j' = j + 1;
+            }.found;
+            if dup {
+                ok' = false;
+            };
+        }.ok;
+        if !distinct_ok { false } else {
+            no_shadow = loop i {
+                initial .ok = true;
+                while i < fields.len && ok;
+                fi = fields[i].name.raw;
+                clash = loop {
+                    initial j = i + 1;
+                    initial .hit = false;
+                    while j < fields.len && !hit;
+                    hit' = match fields[j].value {
+                        #none -> false,
+                        vid -> expr_mentions_free_sym(ast, vid, fi),
+                    };
+                    j' = j + 1;
+                }.hit;
+                if clash {
+                    ok' = false;
+                };
+            }.ok;
+            no_shadow
+                && !fields.any(
+                    f -> match f.value { #none -> false, vid -> expr_has_unguarded_ctrl(ast, vid, false) },
+                )
+        }
+    }
+}
+
+/// Extracts the leading whitespace indentation on the line containing [byte_pos] in [src].
+local line_indent_at(src: Utf8String, byte_pos: int) -> Utf8String {
+    bs = src.bytes();
+    pos = min(max(byte_pos, 0), bs.len);
+    ls = loop {
+        initial .i = pos;
+        while i > 0 && bs[i - 1] != IND_B[#lf];
+        i' = i - 1;
+    }.i;
+    le = loop {
+        initial .j = ls;
+        while j < pos && (bs[j] == IND_B[#space] || bs[j] == IND_B[#tab]);
+        j' = j + 1;
+    }.j;
+    str_slice_bytes_safe(src, ls, le)
+}
+
+/// Returns `true` iff [src] contains a newline byte between [from_b] and [to_b].
+local has_newline_between(src: Utf8String, from_b: int, to_b: int) -> bool {
+    bs = src.bytes();
+    lo = min(max(from_b, 0), bs.len);
+    hi = min(max(to_b, lo), bs.len);
+    loop {
+        initial i = lo;
+        initial .hit = false;
+        while i < hi && !hit;
+        if bs[i] == IND_B[#lf] {
+            hit' = true;
+        };
+        i' = i + 1;
+    }.hit
+}
+
+/// Formats Form 2 dot-exposed statements `.f = v;` for trailing record [fields] at [tail_sp].
+local format_dot_exposed_stmts(
+    src: Utf8String,
+    ast: AstArena,
+    it: StringInterner,
+    blk_sp: Span,
+    tail_sp: Span,
+    fields: [RecordField],
+) -> Utf8String {
+    stmts = loop i {
+        initial .out: [Utf8String] = [];
+        while i < fields.len;
+        f = fields[i];
+        fnm = interner_resolve_or_empty(it, f.name);
+        vtxt = match f.value {
+            #none -> fnm,
+            vid -> match arena_expr_span(ast, vid) {
+                #none -> fnm,
+                vsp -> str_trim(str_slice_bytes_safe(src, vsp.start.raw, vsp.end.raw)),
+            },
+        };
+        out*.push("." ++ fnm ++ " = " ++ vtxt ++ ";");
+    }.out;
+    multiline = has_newline_between(src, blk_sp.start.raw, tail_sp.start.raw);
+    sep = if multiline then "\n" ++ line_indent_at(src, tail_sp.start.raw) else " ";
+    str_join(stmts, sep)
+}
+
+/// Scans [src] in [mode] for all sound `W_BLOCK_TRAIL_REC_LIT` rewrite sites.
+scan_trail_rec_lit_fixes(src: Utf8String, mode: SyntaxMode) -> [TrailRecFix] {
+    (it, parsed) = parse_module_with_mode(file_id_new(0), src, interner_new(), mode);
+    ast = parsed.arena;
+    ec = arena_expr_count(ast);
+    loop eid {
+        initial .out: [TrailRecFix] = [];
+        while eid < ec;
+        out' = match arena_expr(ast, eid) {
+            #block(blk) -> match blk.tail {
+                #none -> out,
+                tid -> match arena_expr(ast, tid) {
+                    #record(fields) -> if can_rewrite_block_record_to_dot(ast, blk, fields) {
+                        match (arena_expr_span(ast, eid), arena_expr_span(ast, tid)) {
+                            (bsp, tsp) -> {
+                                rep = format_dot_exposed_stmts(src, ast, it, bsp, tsp, fields);
+                                out.push(
+                                    TrailRecFix(
+                                        start_byte: tsp.start.raw,
+                                        end_byte: tsp.end.raw,
+                                        new_text: rep,
+                                    ),
+                                )
+                            },
+                            _ -> out,
+                        }
+                    } else { out },
+                    _ -> out,
+                },
+            },
+            _ -> out,
+        };
+    }.out
+}

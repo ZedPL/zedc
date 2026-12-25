@@ -1,0 +1,483 @@
+//! Wave O29 fail-closed cross-target static branch-probability basic-block layout & hot loop-header alignment
+//! pass for `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Estimates Wu-Larus static branch probabilities (`0..=1000` permille) and
+//! block frequencies, classifies cold Error/Trap, COW, and BigInt slow-path blocks, reorders basic blocks in
+//! a valid reducible-RPO topological order keeping entry `0` pinned, hot loop headers and bodies contiguous
+//! with high-probability fallthrough edges adjacent, and cold blocks sunk to function tail (COW/BigInt before
+//! terminal Error), computes cross-target (`#x64`, `#arm64`, `#wasm`) hot loop-header alignment plans, skips
+//! `@cryptosafe` functions verbatim, and gates fail-closed on `ir_validate` and bijection verification.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_validate};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like};
+import stage1_driver.ir_opt_v9_block_layout_helpers.{
+    CfgGraphV9,
+    LayoutTarget,
+    LoopInfoV9,
+    ProbModelV9,
+    V9_K,
+    analyze_loops_v9,
+    classify_blocks_v9,
+    compute_loop_align_plan,
+    estimate_branch_probs_v9,
+    extract_cfg_v9,
+};
+
+/// Summary counters returned by [optimize_block_layout_fn] and [optimize_block_layout_workspace].
+struct BlockLayoutStats {
+    fns_reordered: int,
+    blocks_moved: int,
+    cold_blocks_sunk: int,
+    cold_error_sunk: int,
+    cold_cow_sunk: int,
+    cold_bigint_sunk: int,
+    hot_loop_headers_aligned: int,
+    est_align_pad_bytes: int,
+    hot_fallthrough_before: int,
+    hot_fallthrough_after: int,
+    fns_skipped_cryptosafe: int,
+}
+
+/// Complete output of [optimize_block_layout_fn]: reordered `IrFunc`, permutation, alignment, and model.
+struct BlockLayoutResult {
+    irf: IrFunc,
+    order: [int],
+    block_align: [int],
+    prob_s0: [int],
+    prob_s1: [int],
+    block_freq: [int],
+    cold_kind: [int],
+    stats: BlockLayoutStats,
+}
+
+/// Returns a zeroed [BlockLayoutStats] record.
+block_layout_stats_zero() -> BlockLayoutStats = BlockLayoutStats(
+    fns_reordered: 0,
+    blocks_moved: 0,
+    cold_blocks_sunk: 0,
+    cold_error_sunk: 0,
+    cold_cow_sunk: 0,
+    cold_bigint_sunk: 0,
+    hot_loop_headers_aligned: 0,
+    est_align_pad_bytes: 0,
+    hot_fallthrough_before: 0,
+    hot_fallthrough_after: 0,
+    fns_skipped_cryptosafe: 0,
+);
+
+local add_stats_v9(a: BlockLayoutStats, b: BlockLayoutStats) -> BlockLayoutStats = BlockLayoutStats(
+    fns_reordered: a.fns_reordered + b.fns_reordered,
+    blocks_moved: a.blocks_moved + b.blocks_moved,
+    cold_blocks_sunk: a.cold_blocks_sunk + b.cold_blocks_sunk,
+    cold_error_sunk: a.cold_error_sunk + b.cold_error_sunk,
+    cold_cow_sunk: a.cold_cow_sunk + b.cold_cow_sunk,
+    cold_bigint_sunk: a.cold_bigint_sunk + b.cold_bigint_sunk,
+    hot_loop_headers_aligned: a.hot_loop_headers_aligned + b.hot_loop_headers_aligned,
+    est_align_pad_bytes: a.est_align_pad_bytes + b.est_align_pad_bytes,
+    hot_fallthrough_before: a.hot_fallthrough_before + b.hot_fallthrough_before,
+    hot_fallthrough_after: a.hot_fallthrough_after + b.hot_fallthrough_after,
+    fns_skipped_cryptosafe: a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+);
+
+local identity_order(nb: int) -> [int] = for i in 0..<nb { i };
+
+/// Independent `O(nb)` bijection verifier proving [order] is a permutation of `0..<nb` with entry `0` pinned
+/// at index `0`.
+verify_block_perm_v9(order: [int], nb: int) -> bool = if nb < 0 || order.len != nb { false } else if nb == 0 {
+    true
+} else if gi(order, 0, V9_K[#none]) != 0 { false } else {
+    loop i {
+        initial .seen = fill_ints(nb, 0);
+        initial .ok = true;
+        while i < nb && ok;
+        v = gi(order, i, V9_K[#none]);
+        if v < 0 || v >= nb || gi(seen, v, 1) != 0 {
+            ok' = false;
+        } else {
+            seen' = si(seen, v, 1);
+        };
+    }.ok
+};
+
+/// Verifies that [block_align] produces exact `align`-byte boundaries for every aligned hot loop header on
+/// `#x64`/`#arm64`, and strictly `1`-byte (zero-NOP) alignment on `#wasm`.
+verify_header_alignment_v9(irf: IrFunc, block_align: [int], target: LayoutTarget) -> bool {
+    if block_align.len != irf.num_blocks { false } else {
+        inst_sz = match target {
+            #x64 -> V9_K[#x64_inst_bytes],
+            #arm64 -> V9_K[#arm64_inst_bytes],
+            #wasm -> 1,
+        };
+        loop b {
+            initial .pc = 0;
+            initial .ok = true;
+            while b < irf.num_blocks && ok;
+            ab = gi(block_align, b, V9_K[#align_none]);
+            bl = gi(irf.block_len, b, 0);
+            if target is #wasm {
+                ok' = ab == V9_K[#align_none];
+                pc' = pc + bl;
+            } else if ab < 1 || ab != 1 && ab != V9_K[#align_16] && ab != V9_K[#align_32] {
+                ok' = false;
+            } else {
+                rem = if ab > 1 then pc mod ab else 0;
+                pad = if rem == 0 then 0 else ab - rem;
+                aligned_pc = pc + pad;
+                ok' = ab == 1 || aligned_pc mod ab == 0;
+                pc' = aligned_pc + bl * inst_sz;
+            };
+        }.ok
+    }
+}
+
+local block_in_loop_v9(lp: LoopInfoV9, nb: int, b: int, lh: int) -> bool = loop step {
+    initial .cur = gi(lp.ihdr, b, V9_K[#none]);
+    initial .hit = false;
+    while step < nb && cur >= 0 && !hit;
+    (hit', cur') = if cur == lh then (true, cur) else (false, gi(lp.ohdr, cur, V9_K[#none]));
+}.hit;
+
+local shared_loop_depth_v9(lp: LoopInfoV9, last: int, cand: int) -> int = if gi(lp.depth, last, 0) <= 0
+    || gi(lp.depth, cand, 0) <= 0 { 0 } else {
+    loop step {
+        initial .h = gi(lp.ihdr, last, V9_K[#none]);
+        initial .d = 0;
+        while step < lp.depth.len && h >= 0 && d == 0;
+        (d', h') = if block_in_loop_v9(lp, lp.depth.len, cand, h) { (gi(lp.depth, h, 1), h) } else {
+            (0, gi(lp.ohdr, h, V9_K[#none]))
+        };
+    }.d
+};
+
+local edge_prob_from(cfg: CfgGraphV9, pm: ProbModelV9, src: int, dst: int) -> int {
+    (t0, t1) = (gi(cfg.s0, src, V9_K[#none]), gi(cfg.s1, src, V9_K[#none]));
+    if dst == t0 { gi(pm.prob_s0, src, 0) } else if dst == t1 { gi(pm.prob_s1, src, 0) } else { 0 }
+}
+
+local cold_rank(ck: int) -> int = if ck == V9_K[#ck_hot] { 0 } else if ck == V9_K[#ck_cow] { 1 } else if ck
+    == V9_K[#ck_bigint] { 2 } else if ck == V9_K[#ck_prop] { 3 } else { 4 };
+
+/// Ranks ready block [cand] against [best]: loop contiguity first, then hot before cold (with COW/BigInt
+/// ahead of terminal Error), then highest branch probability from [last], then block frequency.
+local better_ready_block_v9(
+    cand: int,
+    best: int,
+    last: int,
+    cfg: CfgGraphV9,
+    lp: LoopInfoV9,
+    cold: [int],
+    pm: ProbModelV9,
+) -> bool = if best < 0 { true } else {
+    (sd_c, sd_b) = (shared_loop_depth_v9(lp, last, cand), shared_loop_depth_v9(lp, last, best));
+    if sd_c != sd_b { sd_c > sd_b } else {
+        (rc, rb) = (cold_rank(gi(cold, cand, 0)), cold_rank(gi(cold, best, 0)));
+        if rc != rb { rc < rb } else {
+            (pc, pb) = (edge_prob_from(cfg, pm, last, cand), edge_prob_from(cfg, pm, last, best));
+            if pc != pb { pc > pb } else {
+                (fc, fb) = (gi(pm.freq, cand, 0), gi(pm.freq, best, 0));
+                if fc != fb then fc > fb else cand < best
+            }
+        }
+    }
+};
+
+local dec_fwd_succs_v9(indeg: [int], dom: DomTree, u: int, t0: int, t1: int) -> [int] {
+    d1 = if t0 >= 0 && !ir_dom_dominates(dom, t0, u) then si(indeg, t0, gi(indeg, t0, 0) - 1) else indeg;
+    if t1 >= 0 && !ir_dom_dominates(dom, t1, u) then si(d1, t1, gi(d1, t1, 0) - 1) else d1
+}
+
+/// Computes a valid reducible-RPO block permutation (`order[new_b] = old_b`) guided by loop contiguity,
+/// hot/cold tiering, and static branch probabilities.
+local compute_prob_block_order(
+    cfg: CfgGraphV9,
+    dom: DomTree,
+    lp: LoopInfoV9,
+    cold: [int],
+    pm: ProbModelV9,
+) -> [int] {
+    indeg0 = loop u {
+        initial .d = fill_ints(cfg.nb, 0);
+        while u < cfg.nb;
+        (t0, t1) = (gi(cfg.s0, u, V9_K[#none]), gi(cfg.s1, u, V9_K[#none]));
+        d1 = if t0 >= 0 && !ir_dom_dominates(dom, t0, u) then si(d, t0, gi(d, t0, 0) + 1) else d;
+        d' = if t1 >= 0 && !ir_dom_dominates(dom, t1, u) then si(d1, t1, gi(d1, t1, 0) + 1) else d1;
+    }.d;
+    id0 = dec_fwd_succs_v9(indeg0, dom, 0, gi(cfg.s0, 0, V9_K[#none]), gi(cfg.s1, 0, V9_K[#none]));
+    loop step {
+        initial .order = [0];
+        initial .placed = si(fill_ints(cfg.nb, 0), 0, 1);
+        initial .indeg = id0;
+        initial .last = 0;
+        while step + 1 < cfg.nb;
+        nxt = loop b {
+            initial .best = V9_K[#none];
+            while b < cfg.nb;
+            if gi(placed, b, 1) == 0
+                && gi(indeg, b, 1) == 0
+                && better_ready_block_v9(b, best, last, cfg, lp, cold, pm) {
+                best' = b;
+            };
+        }.best;
+        if nxt >= 0 {
+            (order', placed', indeg', last') = (
+                order.push(nxt),
+                si(placed, nxt, 1),
+                dec_fwd_succs_v9(indeg, dom, nxt, gi(cfg.s0, nxt, V9_K[#none]), gi(cfg.s1, nxt, V9_K[#none])),
+                nxt,
+            );
+        };
+    }.order
+}
+
+/// Counts hot fallthrough edges where the immediately following block in [order] is a preferred successor
+/// (`prob >= 500` permille) of the current block.
+local count_hot_fallthroughs(cfg: CfgGraphV9, pm: ProbModelV9, order: [int]) -> int = loop i {
+    initial .cnt = 0;
+    while i + 1 < order.len;
+    u = gi(order, i, V9_K[#none]);
+    v = gi(order, i + 1, V9_K[#none]);
+    ep = edge_prob_from(cfg, pm, u, v);
+    cnt' = cnt + (if ep >= V9_K[#prob_half] then 1 else 0);
+}.cnt;
+
+local push_remapped_inst_v9(f: IrFunc, vm: [int], bm: [int], acc: IrFunc, idx: int) -> IrFunc {
+    (op, u0, u1, u2) = (gi(f.ops, idx, 0), gi(f.a0, idx, 0), gi(f.a1, idx, 0), gi(f.a2, idx, 0));
+    a0m = if ir_uses_a0(op) then gi(vm, u0, V9_K[#none]) else u0;
+    (ca, pd, ps, n0, n1, n2) = if op == IR[#jmp] {
+        base = acc.phi_dsts.len;
+        pr = loop k {
+            initial .ds = acc.phi_dsts;
+            initial .ss = acc.phi_srcs;
+            while k < u2;
+            (d, s) = (gi(f.phi_dsts, u1 + k, V9_K[#none]), gi(f.phi_srcs, u1 + k, V9_K[#none]));
+            (ds', ss') = (ds.push(gi(vm, d, V9_K[#none])), ss.push(gi(vm, s, V9_K[#none])));
+        };
+        (acc.call_args, pr.ds, pr.ss, gi(bm, u0, u0), if u2 > 0 then base else 0, u2)
+    } else if op == IR[#br_if] {
+        (acc.call_args, acc.phi_dsts, acc.phi_srcs, a0m, gi(bm, u1, u1), gi(bm, u2, u2))
+    } else if ir_uses_call_args(op) {
+        base = acc.call_args.len;
+        ca2 = loop k {
+            initial .c = acc.call_args;
+            while k < u2;
+            c' = c.push(gi(vm, gi(f.call_args, u1 + k, V9_K[#none]), V9_K[#none]));
+        }.c;
+        (ca2, acc.phi_dsts, acc.phi_srcs, a0m, if u2 > 0 then base else 0, u2)
+    } else {
+        (
+            acc.call_args,
+            acc.phi_dsts,
+            acc.phi_srcs,
+            a0m,
+            if ir_uses_a1(op) then gi(vm, u1, V9_K[#none]) else u1,
+            if ir_uses_a2(op) then gi(vm, u2, V9_K[#none]) else u2,
+        )
+    };
+    acc with {
+        ops = acc.ops.push(op),
+        types = acc.types.push(gi(f.types, idx, 0)),
+        a0 = acc.a0.push(n0),
+        a1 = acc.a1.push(n1),
+        a2 = acc.a2.push(n2),
+        imm = acc.imm.push(gi(f.imm, idx, 0)),
+        secret = acc.secret.push(gi(f.secret, idx, 0)),
+        call_args = ca,
+        phi_dsts = pd,
+        phi_srcs = ps,
+    }
+}
+
+/// Rebuilds [f] with basic blocks laid out in [order], remapping all block/vreg/call/phi indices.
+local rebuild_reordered_ir_v9(f: IrFunc, order: [int]) -> (IrFunc, [int]) {
+    (n, nb) = (f.ops.len, f.num_blocks);
+    maps = loop nb_i {
+        initial .vm = fill_ints(n, V9_K[#none]);
+        initial .bm = fill_ints(nb, V9_K[#none]);
+        initial .nv = 0;
+        while nb_i < nb;
+        ob = gi(order, nb_i, 0);
+        bm' = si(bm, ob, nb_i);
+        (bs, bl) = (gi(f.block_start, ob, 0), gi(f.block_len, ob, 0));
+        st = loop k {
+            initial .vv = vm;
+            initial .cc = nv;
+            while k < bl;
+            (vv', cc') = (si(vv, bs + k, cc), cc + 1);
+        };
+        (vm', nv') = (st.vv, st.cc);
+    };
+    out_fn = loop nb_i {
+        initial .acc = ir_empty_like(f);
+        while nb_i < nb;
+        ob = gi(order, nb_i, 0);
+        (bs, bl) = (gi(f.block_start, ob, 0), gi(f.block_len, ob, 0));
+        ns = acc.ops.len;
+        acc2 = loop k {
+            initial .ia = acc;
+            while k < bl;
+            ia' = push_remapped_inst_v9(f, maps.vm, maps.bm, ia, bs + k);
+        }.ia;
+        acc' = acc2 with {
+            num_blocks = acc2.num_blocks + 1,
+            block_start = acc2.block_start.push(ns),
+            block_len = acc2.block_len.push(bl),
+        };
+    }.acc;
+    (out_fn, maps.bm)
+}
+
+local unchanged_result(irf: IrFunc, skip_cs: int) -> BlockLayoutResult {
+    nb = irf.num_blocks;
+    st = block_layout_stats_zero() with { fns_skipped_cryptosafe = skip_cs };
+    BlockLayoutResult(
+        irf:,
+        order: identity_order(nb),
+        block_align: fill_ints(nb, V9_K[#align_none]),
+        prob_s0: fill_ints(nb, 0),
+        prob_s1: fill_ints(nb, 0),
+        block_freq: fill_ints(nb, V9_K[#freq_entry]),
+        cold_kind: fill_ints(nb, V9_K[#ck_hot]),
+        stats: st,
+    )
+}
+
+local tally_moves(nb: int, bmap: [int], cold: [int]) -> (int, int, int, int, int) {
+    res = loop ob {
+        initial .mv = 0;
+        initial .sk = 0;
+        initial .ce = 0;
+        initial .cc = 0;
+        initial .cb = 0;
+        while ob < nb;
+        nb_i = gi(bmap, ob, ob);
+        ck = gi(cold, ob, 0);
+        moved = nb_i != ob;
+        sunk = moved && ck != 0 && nb_i > ob;
+        mv' = mv + (if moved then 1 else 0);
+        sk' = sk + (if sunk then 1 else 0);
+        ce' = ce + (if sunk && (ck == V9_K[#ck_error] || ck == V9_K[#ck_prop]) then 1 else 0);
+        cc' = cc + (if sunk && ck == V9_K[#ck_cow] then 1 else 0);
+        cb' = cb + (if sunk && ck == V9_K[#ck_bigint] then 1 else 0);
+    };
+    (res.mv, res.sk, res.ce, res.cc, res.cb)
+}
+
+local finalize_layout_v9(
+    irf: IrFunc,
+    cfg: CfgGraphV9,
+    lp: LoopInfoV9,
+    cold: [int],
+    pm: ProbModelV9,
+    order: [int],
+    target: LayoutTarget,
+) -> BlockLayoutResult {
+    nb = irf.num_blocks;
+    id_ord = identity_order(nb);
+    ft_before = count_hot_fallthroughs(cfg, pm, id_ord);
+    changed = verify_block_perm_v9(order, nb)
+        && loop i {
+            initial .diff = false;
+            while i < nb && !diff;
+            diff' = gi(order, i, i) != i;
+        }.diff;
+    if !changed {
+        (bal, ah, ep) = compute_loop_align_plan(irf, id_ord, lp, cold, pm.freq, target);
+        st = block_layout_stats_zero() with {
+            hot_loop_headers_aligned = ah,
+            est_align_pad_bytes = ep,
+            hot_fallthrough_before = ft_before,
+            hot_fallthrough_after = ft_before,
+        };
+        BlockLayoutResult(
+            irf:,
+            order: id_ord,
+            block_align: bal,
+            prob_s0: pm.prob_s0,
+            prob_s1: pm.prob_s1,
+            block_freq: pm.freq,
+            cold_kind: cold,
+            stats: st,
+        )
+    } else {
+        (out_fn, bmap) = rebuild_reordered_ir_v9(irf, order);
+        if ir_validate(out_fn) is [int] {
+            (mv, sk, ce, cc, cb) = tally_moves(nb, bmap, cold);
+            (bal, ah, ep) = compute_loop_align_plan(out_fn, order, lp, cold, pm.freq, target);
+            ft_after = count_hot_fallthroughs(cfg, pm, order);
+            st = BlockLayoutStats(
+                fns_reordered: 1,
+                blocks_moved: mv,
+                cold_blocks_sunk: sk,
+                cold_error_sunk: ce,
+                cold_cow_sunk: cc,
+                cold_bigint_sunk: cb,
+                hot_loop_headers_aligned: ah,
+                est_align_pad_bytes: ep,
+                hot_fallthrough_before: ft_before,
+                hot_fallthrough_after: ft_after,
+                fns_skipped_cryptosafe: 0,
+            );
+            BlockLayoutResult(
+                irf: out_fn,
+                order:,
+                block_align: bal,
+                prob_s0: pm.prob_s0,
+                prob_s1: pm.prob_s1,
+                block_freq: pm.freq,
+                cold_kind: cold,
+                stats: st,
+            )
+        } else { unchanged_result(irf, 0) }
+    }
+}
+
+/// Runs the Wave O29 fail-closed static branch-probability basic-block layout and cross-target hot
+/// loop-header alignment pass on one `IrFunc` [irf]. Skips `@cryptosafe` functions verbatim.
+optimize_block_layout_fn(
+    irf: IrFunc,
+    fn_cnt: int,
+    ext_names: [Utf8String],
+    target: LayoutTarget,
+) -> BlockLayoutResult {
+    if irf.cryptosafe { unchanged_result(irf, 1) } else if irf.ops.len == 0 || irf.num_blocks <= 1 {
+        unchanged_result(irf, 0)
+    } else {
+        match ir_build_dom_tree(irf) {
+            #invalidIr -> unchanged_result(irf, 0),
+            dom -> {
+                cfg = extract_cfg_v9(irf);
+                lp = analyze_loops_v9(cfg, dom);
+                cold = classify_blocks_v9(irf, fn_cnt, ext_names, cfg, lp);
+                pm = estimate_branch_probs_v9(irf, cfg, lp, cold, dom);
+                order = if irf.num_blocks <= 2 { identity_order(irf.num_blocks) } else {
+                    compute_prob_block_order(cfg, dom, lp, cold, pm)
+                };
+                finalize_layout_v9(irf, cfg, lp, cold, pm, order, target)
+            },
+        }
+    }
+}
+
+/// Runs [optimize_block_layout_fn] across every `IrFunc` in [irs] for [target], returning the updated
+/// functions, per-function block alignment tables, and aggregated [BlockLayoutStats].
+optimize_block_layout_workspace(
+    irs: [IrFunc],
+    fn_cnt: int,
+    ext_names: [Utf8String],
+    target: LayoutTarget,
+) -> ([IrFunc], [[int]], BlockLayoutStats) {
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .aligns: [[int]] = [];
+        initial .tot = block_layout_stats_zero();
+        while i < irs.len;
+        r = optimize_block_layout_fn(irs[i], fn_cnt, ext_names, target);
+        (out', aligns', tot') = (out.push(r.irf), aligns.push(r.block_align), add_stats_v9(tot, r.stats));
+    };
+    (res.out, res.aligns, res.tot)
+}

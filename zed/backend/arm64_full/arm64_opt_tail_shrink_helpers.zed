@@ -1,0 +1,478 @@
+//! Shared CFG, SSA use-count, sibling tail-call IR rewriter, shrink-wrap dominator/BFS analysis, and AArch64
+//! prologue/epilogue emission helpers for `arm64_opt_tail_shrink.zed` (`PortCaps = []`).
+
+import consts.{A64_ENC, A64_OP, A64_REG};
+import encode.{mk_inst};
+import ir.{IrFunc, ir_op_is_call, ir_op_is_fp_dst};
+import ir_cfg_dom.{CfgDomInfo, dom_blk};
+import ir_consts.{IR_OP, VTY, ir_op_is_checked_int};
+import isa_tiers.{fill_i, gi, set_i};
+import lower_ops.{emit_w};
+import phi_moves.{ir_op_uses_mask};
+import regalloc.{RegAllocResult};
+
+/// Named sentinel, alignment, and register-bank constants for tail-call and shrink-wrap passes.
+TS_K = {
+    #none -> -1,
+    #stack_align_mask -> 15,
+    #keep_single -> 1,
+    #min_multi_pred -> 2,
+    #trivial_phi_ret_len -> 2,
+    #saved_frameless_insns -> 3,
+    #saved_compact_insns -> 1,
+    #save_restore_pair_insns -> 2,
+};
+
+/// Increments [arr[idx]] when [idx] is in bounds.
+local inc_at(arr: [int], idx: int) -> [int] = if idx >= 0 && idx < arr.len {
+    set_i(arr, idx, gi(arr, idx, 0) + 1)
+} else { arr };
+
+/// Computes per-block `(blk_start, blk_len, preds)` in a single `$O(N + E)` linear scan over [fn].
+arm64_ts_scan_cfg(fn: IrFunc) -> ([int], [int], [int]) {
+    nb = fn.num_blocks;
+    none = TS_K[#none];
+    st = loop i {
+        initial .bst = fill_i(nb, none);
+        initial .bln = fill_i(nb, 0);
+        initial .preds = fill_i(nb, 0);
+        while i < fn.ops.len;
+        b = gi(fn.blk, i, none);
+        if b >= 0 && b < nb {
+            if gi(bst, b, none) < 0 {
+                bst' = set_i(bst, b, i);
+            };
+            bln' = inc_at(bln, b);
+        };
+        op = gi(fn.ops, i, none);
+        if op == IR_OP[#jmp] {
+            preds' = inc_at(preds, gi(fn.a0, i, none));
+        } else if op == IR_OP[#br_if] {
+            preds' = inc_at(inc_at(preds, gi(fn.a1, i, none)), gi(fn.a2, i, none));
+        } else if op == IR_OP[#switch] {
+            (sw_st, sw_ln) = (gi(fn.a2, i, 0), gi(fn.imm, i, 0));
+            preds' = loop k {
+                initial .p = inc_at(preds, gi(fn.a1, i, none));
+                while k < sw_ln;
+                p' = inc_at(p, gi(fn.switch_targets, sw_st + k, none));
+            }.p;
+        };
+    };
+    (st.bst, st.bln, st.preds)
+}
+
+/// Increments use counts for all source vregs on phi edge [eid].
+local inc_edge_uses(fn: IrFunc, uses: [int], eid: int) -> [int] = if eid < 0 || eid >= fn.edge_start.len {
+    uses
+} else {
+    (st, ln) = (gi(fn.edge_start, eid, 0), gi(fn.edge_len, eid, 0));
+    loop k {
+        initial .uu = uses;
+        while k < ln;
+        uu' = inc_at(uu, gi(fn.edge_srcs, st + k, TS_K[#none]));
+    }.uu
+};
+
+/// Counts total SSA uses of every vreg across operands, call args, and phi edges in `$O(N + E)`.
+arm64_ts_count_uses(fn: IrFunc) -> [int] {
+    none = TS_K[#none];
+    loop i {
+        initial .uu = fill_i(fn.ops.len, 0);
+        while i < fn.ops.len;
+        (op, im) = (gi(fn.ops, i, none), gi(fn.imm, i, 0));
+        (n0, n1, n2) = ir_op_uses_mask(op, im);
+        u0 = if n0 then inc_at(uu, gi(fn.a0, i, none)) else uu;
+        u1 = if n1 || op == IR_OP[#ret] && gi(fn.a1, i, none) >= 0 then inc_at(
+            u0,
+            gi(fn.a1, i, none),
+        ) else u0;
+        u2 = if n2 then inc_at(u1, gi(fn.a2, i, none)) else u1;
+        u3 = if op >= IR_OP[#call_direct] && op <= IR_OP[#tail_call_indirect] {
+            (cnt, st) = (gi(fn.a1, i, 0), gi(fn.a2, i, 0));
+            loop k {
+                initial .uc = u2;
+                while k < cnt;
+                uc' = inc_at(uc, gi(fn.call_args, st + k, none));
+            }.uc
+        } else { u2 };
+        uu' = if op == IR_OP[#jmp] { inc_edge_uses(fn, u3, gi(fn.imm, i, none)) } else if op
+            == IR_OP[#br_if] {
+            inc_edge_uses(fn, inc_edge_uses(fn, u3, gi(fn.imm, i, none)), gi(fn.aux, i, none))
+        } else { u3 };
+    }.uu
+}
+
+/// Counts `(gpr_args, fp_args)` passed to call or tail-call instruction [ci].
+arm64_ts_count_call_arg_banks(fn: IrFunc, ci: int) -> (int, int) {
+    (cnt, st, none) = (gi(fn.a1, ci, 0), gi(fn.a2, ci, 0), TS_K[#none]);
+    res = loop k {
+        initial .g = 0;
+        initial .f = 0;
+        while k < cnt;
+        v = gi(fn.call_args, st + k, none);
+        is_fp = ir_op_is_fp_dst(gi(fn.ops, v, none), gi(fn.vty, v, none));
+        (g', f') = (g + (if is_fp then 0 else 1), f + (if is_fp then 1 else 0));
+    };
+    (res.g, res.f)
+}
+
+/// Finds the last `call_direct` or `call_indirect` instruction in `[b_st .. ti)`.
+arm64_ts_find_last_call(fn: IrFunc, b_st: int, ti: int) -> int = loop {
+    initial i = ti - 1;
+    initial .found = TS_K[#none];
+    while i >= b_st && found < 0;
+    op = gi(fn.ops, i, TS_K[#none]);
+    if op == IR_OP[#call_direct] || op == IR_OP[#call_indirect] {
+        found' = i;
+    };
+    i' = i - 1;
+}.found;
+
+/// Returns `true` iff [blk] appears in [blks].
+arm64_ts_blk_in_list(blks: [int], blk: int) -> bool = loop k {
+    initial .hit = false;
+    while k < blks.len && !hit;
+    if gi(blks, k, TS_K[#none]) == blk {
+        hit' = true;
+    };
+}.hit;
+
+/// Returns `true` iff [fn] contains any non-tail call (`call_direct`, `call_indirect`, `rc_op`, or
+/// checked-int).
+arm64_ts_has_non_tail_call(fn: IrFunc) -> bool = loop i {
+    initial .found = false;
+    while i < fn.ops.len && !found;
+    (op, im) = (gi(fn.ops, i, TS_K[#none]), gi(fn.imm, i, 0));
+    if ir_op_is_call(op) || !fn.cryptosafe && ir_op_is_checked_int(op, im) {
+        found' = true;
+    };
+}.found;
+
+/// Returns `true` iff [fn] contains any tail call (`tail_call_direct` or `tail_call_indirect`).
+arm64_ts_has_tail_call(fn: IrFunc) -> bool = loop i {
+    initial .found = false;
+    while i < fn.ops.len && !found;
+    op = gi(fn.ops, i, TS_K[#none]);
+    if op == IR_OP[#tail_call_direct] || op == IR_OP[#tail_call_indirect] {
+        found' = true;
+    };
+}.found;
+
+/// Remaps vreg index [v] via [mp], returning [v] untouched when [v < 0].
+local remap_v(mp: [int], v: int) -> int = if v < 0 then v else gi(mp, v, TS_K[#none]);
+
+/// Remaps phi edge arrays `(edge_start, edge_len, edge_dsts, edge_srcs)` after tail-call rewriting.
+local remap_edges(fn: IrFunc, mp: [int]) -> ([int], [int], [int], [int]) {
+    none = TS_K[#none];
+    st = loop e {
+        initial .es: [int] = [];
+        initial .el: [int] = [];
+        initial .ed: [int] = [];
+        initial .esrc: [int] = [];
+        while e < fn.edge_start.len;
+        (s0, l0) = (gi(fn.edge_start, e, 0), gi(fn.edge_len, e, 0));
+        keep = loop k {
+            initial .ok = true;
+            while k < l0 && ok;
+            if remap_v(mp, gi(fn.edge_dsts, s0 + k, none)) < 0
+                || remap_v(mp, gi(fn.edge_srcs, s0 + k, none)) < 0 {
+                ok' = false;
+            };
+        }.ok;
+        if keep {
+            es*.push(ed.len);
+            el*.push(l0);
+            copied = loop k {
+                initial .dd = ed;
+                initial .ss = esrc;
+                while k < l0;
+                dd*.push(remap_v(mp, gi(fn.edge_dsts, s0 + k, none)));
+                ss*.push(remap_v(mp, gi(fn.edge_srcs, s0 + k, none)));
+            };
+            (ed', esrc') = (copied.dd, copied.ss);
+        } else {
+            es*.push(0);
+            el*.push(0);
+        };
+    };
+    (st.es, st.el, st.ed, st.esrc)
+}
+
+/// Rewrites all eligible sibling call sites in [blk_tail_call] into `IR_OP[#tail_call_*]` terminators.
+arm64_ts_rewrite_tailcalls(fn: IrFunc, blk_tail_call: [int]) -> IrFunc {
+    none = TS_K[#none];
+    mp = loop i {
+        initial .m = fill_i(fn.ops.len, none);
+        initial nxt = 0;
+        while i < fn.ops.len;
+        tc = gi(blk_tail_call, gi(fn.blk, i, none), none);
+        if tc < 0 || i <= tc {
+            m' = set_i(m, i, nxt);
+            nxt' = nxt + 1;
+        };
+    }.m;
+    st = loop i {
+        initial .ops: [int] = [];
+        initial .vty: [int] = [];
+        initial .blk: [int] = [];
+        initial .a0: [int] = [];
+        initial .a1: [int] = [];
+        initial .a2: [int] = [];
+        initial .imm: [int] = [];
+        initial .aux: [int] = [];
+        initial .sec: [int] = [];
+        while i < fn.ops.len;
+        if gi(mp, i, none) >= 0 {
+            (b, op0, im0) = (gi(fn.blk, i, 0), gi(fn.ops, i, 0), gi(fn.imm, i, 0));
+            is_tc = gi(blk_tail_call, b, none) == i;
+            op1 = if !is_tc { op0 } else if op0 == IR_OP[#call_indirect] { IR_OP[#tail_call_indirect] } else {
+                IR_OP[#tail_call_direct]
+            };
+            (n0, n1, n2) = ir_op_uses_mask(op1, im0);
+            (r0, r1, r2) = (gi(fn.a0, i, 0), gi(fn.a1, i, 0), gi(fn.a2, i, 0));
+            ops*.push(op1);
+            vty*.push(if is_tc then VTY[#void] else gi(fn.vty, i, VTY[#void]));
+            blk*.push(b);
+            a0*.push(if n0 then remap_v(mp, r0) else r0);
+            a1*.push(if n1 || op1 == IR_OP[#ret] && r1 >= 0 then remap_v(mp, r1) else r1);
+            a2*.push(if n2 then remap_v(mp, r2) else r2);
+            imm*.push(im0);
+            aux*.push(gi(fn.aux, i, 0));
+            sec*.push(gi(fn.is_secret, i, 0));
+        };
+    };
+    cargs = loop k {
+        initial .out: [int] = [];
+        while k < fn.call_args.len;
+        out*.push(remap_v(mp, gi(fn.call_args, k, none)));
+    }.out;
+    (es, el, ed, esrc) = remap_edges(fn, mp);
+    IrFunc(
+        num_blocks: fn.num_blocks,
+        ops: st.ops,
+        vty: st.vty,
+        blk: st.blk,
+        a0: st.a0,
+        a1: st.a1,
+        a2: st.a2,
+        imm: st.imm,
+        aux: st.aux,
+        is_secret: st.sec,
+        call_args: cargs,
+        edge_start: es,
+        edge_len: el,
+        edge_dsts: ed,
+        edge_srcs: esrc,
+        switch_targets: fn.switch_targets,
+        rodata_words: fn.rodata_words,
+        cryptosafe: fn.cryptosafe,
+        host_feats: fn.host_feats,
+        max_gpr: fn.max_gpr,
+        max_fp: fn.max_fp,
+    )
+}
+
+/// Returns `true` iff vreg [v] uses a callee-saved register (`x19..x28`, `d8..d15`) or spill slot.
+local vreg_needs_frame(ra: RegAllocResult, v: int) -> bool = if v < 0 || v >= ra.vreg_phys.len {
+    false
+} else {
+    p = gi(ra.vreg_phys, v, TS_K[#none]);
+    if p < 0 { gi(ra.vreg_spill, v, TS_K[#none]) >= 0 } else if gi(ra.vreg_is_fp, v, 0) != 0 {
+        p >= A64_REG[#simd_callee_lo] && p <= A64_REG[#simd_callee_hi]
+    } else { p >= A64_REG[#callee_saved_lo] && p <= A64_REG[#callee_gpr_hi] }
+};
+
+/// Returns `true` iff phi edge [eid] reads or writes any callee-saved register or spill slot.
+local edge_needs_frame(fn: IrFunc, ra: RegAllocResult, eid: int) -> bool = if eid < 0
+    || eid >= fn.edge_start.len { false } else {
+    (st, ln) = (gi(fn.edge_start, eid, 0), gi(fn.edge_len, eid, 0));
+    loop k {
+        initial .hit = false;
+        while k < ln && !hit;
+        if vreg_needs_frame(ra, gi(fn.edge_dsts, st + k, TS_K[#none]))
+            || vreg_needs_frame(ra, gi(fn.edge_srcs, st + k, TS_K[#none])) {
+            hit' = true;
+        };
+    }.hit
+};
+
+/// Marks every basic block touching callee-saved registers, spills, non-tail calls, or stack params.
+arm64_ts_mark_dirty_blocks(fn: IrFunc, ra: RegAllocResult) -> ([int], int) {
+    none = TS_K[#none];
+    dirty = loop i {
+        initial .d = fill_i(fn.num_blocks, 0);
+        while i < fn.ops.len;
+        (b, op, im) = (gi(fn.blk, i, 0), gi(fn.ops, i, none), gi(fn.imm, i, 0));
+        (n0, n1, n2) = ir_op_uses_mask(op, im);
+        stk_p = (op == IR_OP[#param] || op == IR_OP[#fparam]) && im >= A64_REG[#arg_count];
+        call_d = ir_op_is_call(op) || !fn.cryptosafe && ir_op_is_checked_int(op, im);
+        op_d = vreg_needs_frame(ra, i)
+            || n0 && vreg_needs_frame(ra, gi(fn.a0, i, none))
+            || n1 && vreg_needs_frame(ra, gi(fn.a1, i, none))
+            || n2 && vreg_needs_frame(ra, gi(fn.a2, i, none))
+            || op == IR_OP[#ret] && vreg_needs_frame(ra, gi(fn.a1, i, none));
+        edge_d = op == IR_OP[#jmp] && edge_needs_frame(fn, ra, gi(fn.imm, i, none))
+            || op == IR_OP[#br_if]
+                && (edge_needs_frame(fn, ra, gi(fn.imm, i, none))
+                    || edge_needs_frame(fn, ra, gi(fn.aux, i, none)));
+        if stk_p || call_d || op_d || edge_d {
+            d' = set_i(d, b, 1);
+        };
+    }.d;
+    cnt = loop b {
+        initial .c = 0;
+        while b < fn.num_blocks;
+        c' = c + gi(dirty, b, 0);
+    }.c;
+    (dirty, cnt)
+}
+
+/// Computes the lowest common dominator of blocks [a] and [b] using [dom].
+local dom_lca(dom: CfgDomInfo, a: int, b: int) -> int = loop {
+    initial .x = a;
+    initial y = b;
+    while x != y && x >= 0 && y >= 0;
+    (dx, dy) = (gi(dom.dom_depth, x, 0), gi(dom.dom_depth, y, 0));
+    if dx > dy {
+        x' = gi(dom.idom, x, 0);
+    } else if dy > dx {
+        y' = gi(dom.idom, y, 0);
+    } else {
+        (x', y') = (gi(dom.idom, x, 0), gi(dom.idom, y, 0));
+    };
+}.x;
+
+/// Computes the lowest common dominator of all [dirty] blocks, hoisting out of enclosing loops.
+arm64_ts_compute_safe_save_blk(fn: IrFunc, dom: CfgDomInfo, dirty: [int]) -> int {
+    none = TS_K[#none];
+    sb0 = loop b {
+        initial .acc = none;
+        while b < fn.num_blocks;
+        if gi(dirty, b, 0) != 0 {
+            acc' = if acc < 0 then b else dom_lca(dom, acc, b);
+        };
+    }.acc;
+    if sb0 <= 0 { sb0 } else {
+        loop i {
+            initial .sb = sb0;
+            while i < fn.ops.len && sb > 0;
+            (b, op) = (gi(fn.blk, i, 0), gi(fn.ops, i, none));
+            if op == IR_OP[#jmp] {
+                t = gi(fn.a0, i, none);
+                if t >= 0 && dom_blk(dom.tin, dom.tout, t, b) && dom_blk(dom.tin, dom.tout, t, sb) {
+                    sb' = gi(dom.idom, t, 0);
+                };
+            } else if op == IR_OP[#br_if] {
+                (t1, t2) = (gi(fn.a1, i, none), gi(fn.a2, i, none));
+                s1 = if t1 >= 0 && dom_blk(dom.tin, dom.tout, t1, b) && dom_blk(dom.tin, dom.tout, t1, sb) {
+                    gi(dom.idom, t1, 0)
+                } else { sb };
+                sb' = if t2 >= 0 && dom_blk(dom.tin, dom.tout, t2, b) && dom_blk(dom.tin, dom.tout, t2, s1) {
+                    gi(dom.idom, t2, 0)
+                } else { s1 };
+            };
+        }.sb
+    }
+}
+
+/// Checks via BFS whether any block marked in [fast_mask] is reachable from [start_blk].
+arm64_ts_reaches_fast_exit(fn: IrFunc, bst: [int], bln: [int], start_blk: int, fast_mask: [int]) -> bool {
+    none = TS_K[#none];
+    loop {
+        initial q: [int] = [start_blk];
+        initial head = 0;
+        initial vis = set_i(fill_i(fn.num_blocks, 0), start_blk, 1);
+        initial .leak = false;
+        while head < q.len && !leak;
+        cur = gi(q, head, none);
+        head' = head + 1;
+        if gi(fast_mask, cur, 0) != 0 {
+            leak' = true;
+        } else {
+            ti = gi(bst, cur, none) + gi(bln, cur, 0) - 1;
+            op = gi(fn.ops, ti, none);
+            if op == IR_OP[#jmp] {
+                t = gi(fn.a0, ti, none);
+                if t >= 0 && gi(vis, t, 1) == 0 {
+                    vis' = set_i(vis, t, 1);
+                    q*.push(t);
+                };
+            } else if op == IR_OP[#br_if] {
+                (t1, t2) = (gi(fn.a1, ti, none), gi(fn.a2, ti, none));
+                (v1, q1) = if t1 >= 0 && gi(vis, t1, 1) == 0 { (set_i(vis, t1, 1), q.push(t1)) } else {
+                    (vis, q)
+                };
+                (vis', q') = if t2 >= 0 && gi(v1, t2, 1) == 0 { (set_i(v1, t2, 1), q1.push(t2)) } else {
+                    (v1, q1)
+                };
+            } else if op == IR_OP[#switch] {
+                (sw_st, sw_ln, def_b) = (gi(fn.a2, ti, 0), gi(fn.imm, ti, 0), gi(fn.a1, ti, none));
+                (v0, q0) = if def_b >= 0 && gi(vis, def_b, 1) == 0 {
+                    (set_i(vis, def_b, 1), q.push(def_b))
+                } else { (vis, q) };
+                sw = loop k {
+                    initial .vv = v0;
+                    initial .qq = q0;
+                    while k < sw_ln;
+                    tb = gi(fn.switch_targets, sw_st + k, none);
+                    if tb >= 0 && gi(vv, tb, 1) == 0 {
+                        vv' = set_i(vv, tb, 1);
+                        qq*.push(tb);
+                    };
+                };
+                (vis', q') = (sw.vv, sw.qq);
+            };
+        };
+    }.leak
+}
+
+/// Emits `SUB`/`ADD sp, sp, #bytes` supporting arbitrary 24-bit frame sizes (`0` insns when `bytes <= 0`).
+arm64_ts_emit_sp_adj(ws: [int], is_sub: bool, bytes: int) -> [int] = if bytes <= 0 { ws } else {
+    op = if is_sub then A64_OP[#sub_imm] else A64_OP[#add_imm];
+    (hi, lo) = (
+        bitAnd(bytes div A64_ENC[#page_size], A64_ENC[#imm12_mask]),
+        bitAnd(bytes, A64_ENC[#imm12_mask]),
+    );
+    w1 = if hi > 0 then emit_w(
+        ws,
+        mk_inst(op, A64_REG[#sp], A64_REG[#sp], 0, 0, hi, 0, A64_ENC[#add_imm_shift12]),
+    ) else ws;
+    if lo > 0 then emit_w(w1, mk_inst(op, A64_REG[#sp], A64_REG[#sp], 0, 0, lo, 0, 0)) else w1
+};
+
+/// Emits callee-saved GPR (`STR`) and FP (`STR D`) spills, or restores (`LDR D` / `LDR`) when [is_load].
+arm64_ts_emit_callee_mem(
+    ws: [int],
+    gprs: [int],
+    fps: [int],
+    gpr_off: int,
+    fp_off: int,
+    is_load: bool,
+) -> [int] {
+    wb = A64_ENC[#word_bytes];
+    (g_op, f_op) = if is_load { (A64_OP[#ldr_uoff], A64_OP[#ldr_d_uoff]) } else {
+        (A64_OP[#str_uoff], A64_OP[#str_d_uoff])
+    };
+    w1 = loop k {
+        initial .out = ws;
+        while k < gprs.len;
+        r = gi(gprs, k, A64_REG[#callee_saved_lo]);
+        out' = emit_w(out, mk_inst(g_op, r, A64_REG[#sp], 0, 0, gpr_off + k * wb, 0, 0));
+    }.out;
+    loop k {
+        initial .out = w1;
+        while k < fps.len;
+        r = gi(fps, k, A64_REG[#simd_callee_lo]);
+        out' = emit_w(out, mk_inst(f_op, r, A64_REG[#sp], 0, 0, fp_off + k * wb, 0, 0));
+    }.out
+}
+
+/// Emits a sibling tail-call branch (`BR x16` for indirect, `B #0` placeholder for direct `JUMP26`).
+arm64_ts_emit_tail_branch(ws: [int], is_indirect: bool) -> [int] = if is_indirect {
+    emit_w(ws, mk_inst(A64_OP[#br], 0, A64_REG[#x16], 0, 0, 0, 0, 0))
+} else { emit_w(ws, mk_inst(A64_OP[#b], 0, 0, 0, 0, 0, 0, 0)) };
+
+/// Rounds [bytes] up to the nearest 16-byte AAPCS64 stack alignment boundary.
+arm64_ts_align16(bytes: int) -> int = if bytes <= 0 { 0 } else {
+    (bytes + TS_K[#stack_align_mask]) div A64_ENC[#stack_align] * A64_ENC[#stack_align]
+};

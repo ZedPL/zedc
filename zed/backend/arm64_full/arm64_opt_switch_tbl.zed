@@ -1,0 +1,495 @@
+//! Wave O29 fail-closed Low-ZIR dense integer/enum switch dispatch optimizer for `zed/backend/arm64_full/`
+//! (`PortCaps = []`).
+//!
+//! Detects linear `K >= 4` `if x == k_i` dispatch chains in `arm64_full` `IrFunc`, classifies them into
+//! either dense `ADR + LDRSW + ADD + BR` jump-table dispatch (`IR_OP[#switch]`, `>= 50%` density,
+//! `span <= 256`) or balanced `O(log N)` binary search trees, and skips `@cryptosafe` functions verbatim.
+
+PortCaps = [];
+
+import arm64_opt_switch_tbl_helpers.{
+    A64_SW_K,
+    A64_SW_STRAT,
+    Arm64SwChain,
+    Arm64SwTableEmit,
+    Arm64SwTreeNode,
+    arm64_build_bsearch_nodes,
+    arm64_build_dense_table,
+    arm64_classify_switch_strategy,
+    arm64_decode_ldrsw_reg,
+    arm64_emit_switch_adr_ldrsw,
+    arm64_encode_ldrsw_reg,
+    arm64_sw_rebuild_ir,
+};
+import ir.{IrFunc, validate_ir_func};
+import ir_consts.{IR_OP, VTY, ir_op_is_any_call};
+import isa_tiers.{fill_i, gi, set_i};
+import phi_moves.{ir_op_uses_mask};
+
+/// Telemetry counters returned by [arm64_opt_switch_fn] and [arm64_opt_switch_workspace].
+struct Arm64SwitchOptStats {
+    chains_rewritten: int,
+    jump_tables_emitted: int,
+    bsearch_trees_emitted: int,
+    cases_dispatched: int,
+    tree_blocks_emitted: int,
+    fns_skipped_cryptosafe: int,
+}
+
+local mk_stats(
+    cr: int,
+    jt: int,
+    bt: int,
+    cd: int,
+    tb: int,
+    sk: int,
+) -> Arm64SwitchOptStats = Arm64SwitchOptStats(
+    chains_rewritten: cr,
+    jump_tables_emitted: jt,
+    bsearch_trees_emitted: bt,
+    cases_dispatched: cd,
+    tree_blocks_emitted: tb,
+    fns_skipped_cryptosafe: sk,
+);
+
+/// Returns a zeroed [Arm64SwitchOptStats] record.
+arm64_switch_opt_stats_zero() -> Arm64SwitchOptStats = mk_stats(0, 0, 0, 0, 0, 0);
+
+local struct EqBranch {
+    ok: bool,
+    scrut: int,
+    key: int,
+    ki: int,
+    tb: int,
+    teid: int,
+    fb: int,
+    feid: int,
+    drop: int,
+}
+
+local inc_i(a: [int], idx: int, lim: int) -> [int] = if idx >= 0 && idx < lim {
+    set_i(a, idx, gi(a, idx, 0) + 1)
+} else { a };
+
+local compute_block_spans(fn: IrFunc) -> ([int], [int]) {
+    nb = fn.num_blocks;
+    st = loop i {
+        initial .bs = fill_i(nb, A64_SW_K[#none]);
+        initial .bl = fill_i(nb, 0);
+        while i < fn.ops.len;
+        b = gi(fn.blk, i, A64_SW_K[#none]);
+        if b >= 0 && b < nb {
+            if gi(bs, b, A64_SW_K[#none]) < 0 {
+                bs' = set_i(bs, b, i);
+            };
+            bl' = set_i(bl, b, gi(bl, b, 0) + 1);
+        };
+    };
+    (st.bs, st.bl)
+}
+
+local compute_val_uses(fn: IrFunc) -> [int] {
+    n = fn.ops.len;
+    u1 = loop i {
+        initial .u = fill_i(n, 0);
+        while i < n;
+        op = gi(fn.ops, i, 0);
+        im = gi(fn.imm, i, 0);
+        (n0, n1, n2) = ir_op_uses_mask(op, im);
+        a = if n0 then inc_i(u, gi(fn.a0, i, -1), n) else u;
+        b = if n1 then inc_i(a, gi(fn.a1, i, -1), n) else a;
+        c = if n2 then inc_i(b, gi(fn.a2, i, -1), n) else b;
+        d = if op == IR_OP[#ret] && gi(fn.a1, i, -1) >= 0 then inc_i(c, gi(fn.a1, i, -1), n) else c;
+        u' = if ir_op_is_any_call(op) {
+            argc = gi(fn.a1, i, 0);
+            arg0 = gi(fn.a2, i, 0);
+            loop k {
+                initial .cu = d;
+                while k < argc;
+                cu' = inc_i(cu, gi(fn.call_args, arg0 + k, -1), n);
+            }.cu
+        } else { d };
+    }.u;
+    loop k {
+        initial .u = u1;
+        while k < fn.edge_srcs.len;
+        u' = inc_i(u, gi(fn.edge_srcs, k, -1), n);
+    }.u
+}
+
+local compute_pred_counts(fn: IrFunc, bs: [int], bl: [int]) -> [int] {
+    nb = fn.num_blocks;
+    loop b {
+        initial .p = if nb > 0 then set_i(fill_i(nb, 0), 0, 1) else [];
+        while b < nb;
+        s = gi(bs, b, -1);
+        l = gi(bl, b, 0);
+        if s >= 0 && l > 0 && s + l <= fn.ops.len {
+            ti = s + l - 1;
+            op = gi(fn.ops, ti, -1);
+            p' = if op == IR_OP[#jmp] { inc_i(p, gi(fn.a0, ti, -1), nb) } else if op == IR_OP[#br_if] {
+                inc_i(inc_i(p, gi(fn.a1, ti, -1), nb), gi(fn.a2, ti, -1), nb)
+            } else if op == IR_OP[#switch] {
+                p0 = inc_i(p, gi(fn.a1, ti, -1), nb);
+                t0 = gi(fn.a2, ti, 0);
+                cnt = gi(fn.imm, ti, 0);
+                loop k {
+                    initial .cp = p0;
+                    while k < cnt;
+                    cp' = inc_i(cp, gi(fn.switch_targets, t0 + k, -1), nb);
+                }.cp
+            } else { p };
+        };
+    }.p
+}
+
+local edge_has_moves(fn: IrFunc, eid: int) -> bool = eid >= 0 && gi(fn.edge_len, eid, 0) > 0;
+
+local match_eq_branch(fn: IrFunc, bs: [int], bl: [int], uses: [int], b: int, pure: bool) -> EqBranch {
+    no = EqBranch(ok: false, scrut: -1, key: 0, ki: -1, tb: -1, teid: -1, fb: -1, feid: -1, drop: 0);
+    s = gi(bs, b, -1);
+    l = gi(bl, b, 0);
+    if s < 0 || l < 2 || s + l > fn.ops.len { no } else {
+        ti = s + l - 1;
+        ci = s + l - 2;
+        cop = gi(fn.ops, ci, -1);
+        tb = gi(fn.a1, ti, -1);
+        fb = gi(fn.a2, ti, -1);
+        teid = gi(fn.imm, ti, -1);
+        feid = gi(fn.aux, ti, -1);
+        ok0 = gi(fn.ops, ti, -1) == IR_OP[#br_if]
+            && gi(fn.a0, ti, -1) == ci
+            && tb >= 0
+            && tb < fn.num_blocks
+            && fb >= 0
+            && fb < fn.num_blocks
+            && tb != fb
+            && (cop == IR_OP[#cmp_eq] || cop == IR_OP[#cmp_ne])
+            && gi(fn.imm, ci, 1) == 0
+            && gi(fn.is_secret, ci, 0) == 0
+            && gi(uses, ci, 0) == 1;
+        if !ok0 { no } else {
+            u0 = gi(fn.a0, ci, -1);
+            u1 = gi(fn.a1, ci, -1);
+            c0 = u0 >= 0 && gi(fn.ops, u0, -1) == IR_OP[#const_i64];
+            c1 = u1 >= 0 && gi(fn.ops, u1, -1) == IR_OP[#const_i64];
+            i_ok = u0 >= 0
+                && u1 >= 0
+                && gi(fn.vty, u0, -1) == VTY[#i64]
+                && gi(fn.vty, u1, -1) == VTY[#i64]
+                && gi(fn.is_secret, u0, 0) == 0
+                && gi(fn.is_secret, u1, 0) == 0;
+            if !i_ok || c0 == c1 { no } else {
+                (scrut, ki) = if c1 then (u0, u1) else (u1, u0);
+                drop = if ki == ci - 1 && ki >= s && gi(uses, ki, 0) == 1 then 3 else 2;
+                (etb, eteid, efb, efeid) = if cop == IR_OP[#cmp_eq] then (tb, teid, fb, feid) else (
+                    fb,
+                    feid,
+                    tb,
+                    teid,
+                );
+                pok = !pure
+                    || loop k {
+                        initial .g = true;
+                        while k < l - 2 && g;
+                        ix = s + k;
+                        g' = gi(fn.ops, ix, -1) == IR_OP[#const_i64] && gi(fn.is_secret, ix, 0) == 0;
+                    }.g;
+                if !pok || etb <= b || efb <= b { no } else {
+                    EqBranch(
+                        ok: true,
+                        scrut:,
+                        key: gi(fn.imm, ki, 0),
+                        ki:,
+                        tb: etb,
+                        teid: eteid,
+                        fb: efb,
+                        feid: efeid,
+                        drop:,
+                    )
+                }
+            }
+        }
+    }
+}
+
+local sort_cases3(keys: [int], tgts: [int], eids: [int]) -> ([int], [int], [int]) {
+    n = keys.len;
+    st = loop {
+        initial .ak = keys;
+        initial .at = tgts;
+        initial .ae = eids;
+        initial .w = 1;
+        while w < n;
+        pass = loop {
+            initial .bk = fill_i(n, 0);
+            initial .bt = fill_i(n, 0);
+            initial .be = fill_i(n, 0);
+            initial .lo = 0;
+            while lo < n;
+            mid = if lo + w < n then lo + w else n;
+            hi = if lo + w * 2 < n then lo + w * 2 else n;
+            mg = loop {
+                initial .i = lo;
+                initial .j = mid;
+                initial .k = lo;
+                initial .ok = bk;
+                initial .ot = bt;
+                initial .oe = be;
+                while k < hi;
+                tl = i < mid && (j >= hi || gi(ak, i, 0) <= gi(ak, j, 0));
+                s = if tl then i else j;
+                (ok', ot', oe') = (
+                    set_i(ok, k, gi(ak, s, 0)),
+                    set_i(ot, k, gi(at, s, 0)),
+                    set_i(oe, k, gi(ae, s, 0)),
+                );
+                (i', j', k') = (i + (if tl then 1 else 0), j + (if tl then 0 else 1), k + 1);
+            };
+            (bk', bt', be', lo') = (mg.ok, mg.ot, mg.oe, lo + w * 2);
+        };
+        (ak', at', ae', w') = (pass.bk, pass.bt, pass.be, w * 2);
+    };
+    (st.ak, st.at, st.ae)
+}
+
+local walk_chain(
+    fn: IrFunc,
+    bs: [int],
+    bl: [int],
+    uses: [int],
+    preds: [int],
+    clm: [int],
+    b: int,
+    m0: EqBranch,
+) -> (bool, [int], [int], [int], [int], [int], int, int) {
+    nb = fn.num_blocks;
+    wk = loop {
+        initial .cblks = [b];
+        initial .keys = [m0.key];
+        initial .tgts = [m0.tb];
+        initial .eids = [m0.teid];
+        initial .hoist: [int] = [];
+        initial .cur = m0.fb;
+        initial .cur_eid = m0.feid;
+        initial .sb = Map().set(b, 1);
+        initial .sk = Map().set(m0.key, 1);
+        initial .dup = false;
+        initial .go = !edge_has_moves(fn, m0.feid);
+        while go
+            && cur >= 0
+            && cur < nb
+            && gi(clm, cur, 0) == 0
+            && !sb.contains(cur)
+            && gi(preds, cur, 0) == 1;
+        mi = match_eq_branch(fn, bs, bl, uses, cur, true);
+        if !mi.ok || mi.scrut != m0.scrut || edge_has_moves(fn, cur_eid) {
+            go' = false;
+        } else if sk.contains(mi.key) {
+            dup' = true;
+            go' = false;
+        } else {
+            cblks*.push(cur);
+            keys*.push(mi.key);
+            tgts*.push(mi.tb);
+            eids*.push(mi.teid);
+            cs = gi(bs, cur, 0);
+            cl = gi(bl, cur, 0);
+            hoist' = loop k {
+                initial .h = hoist;
+                while k < cl - 2;
+                ix = cs + k;
+                if gi(uses, ix, 0) > (if ix == mi.ki then 1 else 0) {
+                    h*.push(ix);
+                };
+            }.h;
+            sb*.set(cur, 1);
+            sk*.set(mi.key, 1);
+            cur' = mi.fb;
+            cur_eid' = mi.feid;
+            if edge_has_moves(fn, mi.feid) {
+                go' = false;
+            };
+        };
+    };
+    ok = !wk.dup && wk.keys.len >= A64_SW_K[#min_cases];
+    (ok, wk.cblks, wk.keys, wk.tgts, wk.eids, wk.hoist, wk.cur, wk.cur_eid)
+}
+
+local plan_chain(
+    fn: IrFunc,
+    head: int,
+    m0: EqBranch,
+    keys: [int],
+    tgts: [int],
+    eids: [int],
+    hoist: [int],
+    def_b: int,
+    def_eid: int,
+) -> Arm64SwChain {
+    (sks, sts, ses) = sort_cases3(keys, tgts, eids);
+    has_phi = edge_has_moves(fn, def_eid)
+        || loop k {
+            initial .hp = false;
+            while k < ses.len && !hp;
+            if edge_has_moves(fn, gi(ses, k, -1)) {
+                hp' = true;
+            };
+        }.hp;
+    (strat, min_key, span) = arm64_classify_switch_strategy(sks, has_phi);
+    tbl_tgts = if strat == A64_SW_STRAT[#adr_ldrsw_table] then arm64_build_dense_table(
+        sks,
+        sts,
+        min_key,
+        span,
+        def_b,
+    ) else [];
+    nodes = if strat == A64_SW_STRAT[#bsearch_tree] then arm64_build_bsearch_nodes(
+        sks,
+        sts,
+        ses,
+        def_b,
+        def_eid,
+    ) else [];
+    Arm64SwChain(
+        head:,
+        scrut: m0.scrut,
+        drop: m0.drop,
+        ncases: sks.len,
+        strat:,
+        min_key:,
+        span:,
+        def_blk: def_b,
+        def_eid:,
+        tbl_tgts:,
+        hoist:,
+        nodes:,
+    )
+}
+
+local detect_chains(fn: IrFunc, bs: [int], bl: [int], uses: [int], preds: [int]) -> (
+    [Arm64SwChain],
+    [int],
+    [int],
+) {
+    nb = fn.num_blocks;
+    res = loop b {
+        initial .chains: [Arm64SwChain] = [];
+        initial .hmap = fill_i(nb, A64_SW_K[#none]);
+        initial .rem = fill_i(nb, 0);
+        initial .clm = fill_i(nb, 0);
+        while b < nb;
+        if gi(clm, b, 0) == 0 {
+            m0 = match_eq_branch(fn, bs, bl, uses, b, false);
+            if m0.ok {
+                (ok, cblks, keys, tgts, eids, hoist, def_b, def_eid) = walk_chain(
+                    fn,
+                    bs,
+                    bl,
+                    uses,
+                    preds,
+                    clm,
+                    b,
+                    m0,
+                );
+                if ok {
+                    hmap' = set_i(hmap, b, chains.len);
+                    chains*.push(plan_chain(fn, b, m0, keys, tgts, eids, hoist, def_b, def_eid));
+                    mk = loop k {
+                        initial .c = clm;
+                        initial .r = rem;
+                        while k < cblks.len;
+                        cb = gi(cblks, k, 0);
+                        (c', r') = (set_i(c, cb, 1), if k > 0 then set_i(r, cb, 1) else r);
+                    };
+                    (clm', rem') = (mk.c, mk.r);
+                };
+            };
+        };
+    };
+    (res.chains, res.hmap, res.rem)
+}
+
+/// Optimizes eligible `K >= 4` linear integer/enum switch chains in [fn] into either dense `ADR + LDRSW`
+/// jump-table `IR_OP[#switch]` dispatch or balanced `O(log N)` binary search trees. Skips `@cryptosafe`
+/// functions verbatim and fails closed if `validate_ir_func` rejects the rewrite.
+arm64_opt_switch_fn(fn: IrFunc) -> (IrFunc, Arm64SwitchOptStats) {
+    if fn.cryptosafe { (fn, mk_stats(0, 0, 0, 0, 0, 1)) } else if fn.ops.len == 0 || fn.num_blocks <= 0 {
+        (fn, arm64_switch_opt_stats_zero())
+    } else {
+        (bs, bl) = compute_block_spans(fn);
+        uses = compute_val_uses(fn);
+        preds = compute_pred_counts(fn, bs, bl);
+        (chains, hmap, rem) = detect_chains(fn, bs, bl, uses, preds);
+        if chains.len == 0 { (fn, arm64_switch_opt_stats_zero()) } else {
+            opt = arm64_sw_rebuild_ir(fn, bs, bl, chains, hmap, rem);
+            if validate_ir_func(opt) == 0 {
+                tot = loop i {
+                    initial .jt = 0;
+                    initial .bt = 0;
+                    initial .cd = 0;
+                    initial .tb = 0;
+                    while i < chains.len;
+                    ch = chains[i];
+                    if ch.strat == A64_SW_STRAT[#adr_ldrsw_table] {
+                        jt' = jt + 1;
+                    } else {
+                        bt' = bt + 1;
+                        tb' = tb + ch.nodes.len;
+                    };
+                    cd' = cd + ch.ncases;
+                };
+                (opt, mk_stats(chains.len, tot.jt, tot.bt, tot.cd, tot.tb, 0))
+            } else { (fn, arm64_switch_opt_stats_zero()) }
+        }
+    }
+}
+
+/// Runs [arm64_opt_switch_fn] across every `IrFunc` in [fns], aggregating [Arm64SwitchOptStats].
+arm64_opt_switch_workspace(fns: [IrFunc]) -> ([IrFunc], Arm64SwitchOptStats) {
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = arm64_switch_opt_stats_zero();
+        while i < fns.len;
+        (opt_fn, st) = arm64_opt_switch_fn(fns[i]);
+        out*.push(opt_fn);
+        tot' = mk_stats(
+            tot.chains_rewritten + st.chains_rewritten,
+            tot.jump_tables_emitted + st.jump_tables_emitted,
+            tot.bsearch_trees_emitted + st.bsearch_trees_emitted,
+            tot.cases_dispatched + st.cases_dispatched,
+            tot.tree_blocks_emitted + st.tree_blocks_emitted,
+            tot.fns_skipped_cryptosafe + st.fns_skipped_cryptosafe,
+        );
+    };
+    (res.out, res.tot)
+}
+
+/// Re-exports AArch64 `LDRSW Xt, [Xn, Xm, LSL #2]` algorithmic encoder (`-1` on invalid reg).
+arm64_switch_encode_ldrsw(rt: int, rn: int, rm: int) -> int = arm64_encode_ldrsw_reg(rt, rn, rm);
+
+/// Re-exports AArch64 `LDRSW Xt, [Xn, Xm, LSL #2]` decoder returning `(ok, rt, rn, rm)`.
+arm64_switch_decode_ldrsw(word: int) -> (bool, int, int, int) = arm64_decode_ldrsw_reg(word);
+
+/// Re-exports direct AArch64 `ADR + LDRSW + ADD + BR` jump-table emitter (skips `@cryptosafe`).
+arm64_switch_emit_adr_table(
+    scrut_reg: int,
+    min_key: int,
+    target_word_offs: [int],
+    default_word_off: int,
+    base_word_off: int,
+    cryptosafe: bool,
+) -> Arm64SwTableEmit = arm64_emit_switch_adr_ldrsw(
+    scrut_reg,
+    min_key,
+    target_word_offs,
+    default_word_off,
+    base_word_off,
+    cryptosafe,
+);
+
+/// Re-exports dense-vs-BST switch strategy classifier.
+arm64_switch_classify(keys: [int], has_edge_phis: bool) -> (int, int, int) = arm64_classify_switch_strategy(
+    keys,
+    has_edge_phis,
+);

@@ -1,0 +1,499 @@
+//! Wave O29 Low-ZIR cold slow-path classification, CFG/loop analysis, and block-outlining helpers for
+//! `zed/selfhost/stage1_driver/ir_opt_v9_cold_outline.zed`.
+//!
+//! Pure module (`PortCaps = []`). Classifies cold slow-path blocks across BigInt overflow, OOB/trap abort, RC
+//! slow drop, and COW clone paths; extracts CFG/natural-loop structure; computes reducible-RPO hot-first
+//! outlined block permutations; and remaps block/vreg/call/phi indices cleanly.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_dom_dominates};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like};
+
+/// Bijective cold slow-path category tags (`0..=5`) shared across x64, ARM64, and WASM regalloc hints.
+COLD_KIND = {
+    #hot <-> 0,
+    #bigint_overflow <-> 1,
+    #oob_abort <-> 2,
+    #rc_slow_drop <-> 3,
+    #cow_clone <-> 4,
+    #transitive_cold <-> 5,
+};
+
+/// Bijective cross-target backend identifiers (`#x64`, `#arm64`, `#wasm`) for cold-edge regalloc queries.
+COLD_TARGET = { #x64 <-> 0, #arm64 <-> 1, #wasm <-> 2 };
+
+/// Named flag, ABI, and propagation constants for Wave O29 cold-stub annotation and outlining.
+CO_K = {
+    #none -> -1,
+    #rc_dup_flag -> 2,
+    #rc_drop_flag -> 3,
+    #int_rc_guard_flag -> 4,
+    #cold_call_flag -> 5,
+    #max_gpr_args -> 6,
+    #prop_rounds -> 4,
+};
+
+/// CFG successor, predecessor, and natural-loop metadata extracted for one `IrFunc`.
+struct ColdOutlineCfg {
+    s0: [int],
+    s1: [int],
+    p_off: [int],
+    p_csr: [int],
+    br_preds: [int],
+    non_br_preds: [int],
+    is_hdr: [int],
+    depth: [int],
+    ihdr: [int],
+    ohdr: [int],
+}
+
+/// Cross-target cold-stub outline plan consumed by x64, ARM64, and WASM register allocators.
+struct ColdOutlinePlan {
+    cold_split_idx: int,
+    block_cold_kind: [int],
+    cold_edge_src: [int],
+    cold_edge_dst: [int],
+    cold_edge_kind: [int],
+    stub_blk: [int],
+    stub_rejoin: [int],
+    stub_preserves_regs: [int],
+}
+
+/// Summary counters returned by `optimize_cold_outline_fn` and `optimize_cold_outline_workspace`.
+struct ColdOutlineStats {
+    fns_transformed: int,
+    cold_blocks_found: int,
+    cold_blocks_outlined: int,
+    cold_calls_annotated: int,
+    cold_edges_annotated: int,
+    bigint_stubs: int,
+    oob_stubs: int,
+    rc_drop_stubs: int,
+    cow_clone_stubs: int,
+    fns_skipped_cryptosafe: int,
+}
+
+/// Returns an empty [ColdOutlinePlan] for an unchanged or skipped `IrFunc` with [nb] blocks.
+cold_outline_plan_empty(nb: int) -> ColdOutlinePlan = ColdOutlinePlan(
+    cold_split_idx: nb,
+    block_cold_kind: fill_ints(nb, COLD_KIND[#hot]),
+    cold_edge_src: [],
+    cold_edge_dst: [],
+    cold_edge_kind: [],
+    stub_blk: [],
+    stub_rejoin: [],
+    stub_preserves_regs: [],
+);
+
+/// Returns a zeroed [ColdOutlineStats] record.
+cold_outline_stats_zero() -> ColdOutlineStats = ColdOutlineStats(
+    fns_transformed: 0,
+    cold_blocks_found: 0,
+    cold_blocks_outlined: 0,
+    cold_calls_annotated: 0,
+    cold_edges_annotated: 0,
+    bigint_stubs: 0,
+    oob_stubs: 0,
+    rc_drop_stubs: 0,
+    cow_clone_stubs: 0,
+    fns_skipped_cryptosafe: 0,
+);
+
+/// Combines two [ColdOutlineStats] summaries component-wise.
+cold_outline_stats_add(a: ColdOutlineStats, b: ColdOutlineStats) -> ColdOutlineStats = ColdOutlineStats(
+    fns_transformed: a.fns_transformed + b.fns_transformed,
+    cold_blocks_found: a.cold_blocks_found + b.cold_blocks_found,
+    cold_blocks_outlined: a.cold_blocks_outlined + b.cold_blocks_outlined,
+    cold_calls_annotated: a.cold_calls_annotated + b.cold_calls_annotated,
+    cold_edges_annotated: a.cold_edges_annotated + b.cold_edges_annotated,
+    bigint_stubs: a.bigint_stubs + b.bigint_stubs,
+    oob_stubs: a.oob_stubs + b.oob_stubs,
+    rc_drop_stubs: a.rc_drop_stubs + b.rc_drop_stubs,
+    cow_clone_stubs: a.cow_clone_stubs + b.cow_clone_stubs,
+    fns_skipped_cryptosafe: a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+);
+
+/// Resolves external runtime symbol name for call target [sym], or `""` for internal functions.
+co_ext_name(ext_names: [Utf8String], fn_cnt: int, sym: int) -> Utf8String = if sym >= fn_cnt
+    && sym - fn_cnt < ext_names.len then ext_names[sym - fn_cnt] else "";
+
+local BIGINT_EXACT = "|s1_int_add_slow|s1_int_sub_slow|s1_int_mul_slow|s1_int_div_slow|"
+    ++ "s1_int_mod_slow|s1_int_neg_slow|s1_int_cmp_slow|s1_int_bitand|s1_int_bitor|"
+    ++ "s1_int_bitxor|s1_int_shl|s1_int_shr|s1_int_pow|s1_int_from_lit_str|";
+
+local OOB_EXACT = "|s1_arr_get_checked|s1_arr_set_checked|s1_arr_set_checked_rc|"
+    ++ "s1_arr_pop_checked|s1_str_byte_at|s1_str_char_at|s1_map_index_get|";
+
+local RC_DROP_EXACT = "|s1_rc_drop|s1_rc_drop_slow|s1_rc_drop_tagged|s1_rc_drop_taglist|"
+    ++ "s1_int_drop|s1_rc_free_node_slow|s1_flat_buf_free_slow|";
+
+local COW_CLONE_EXACT = "|s1_box_clone|s1_box_set|s1_arr_set|s1_arr_set_rc|s1_arr_push_rc|"
+    ++ "s1_arr_slice|s1_arr_concat|s1_map_set|s1_map_set_rc|s1_rc_alloc_raw_slow|"
+    ++ "s1_flat_buf_alloc_slow|s1_const_cache_put|";
+
+local has_suffix(s: Utf8String, suf: Utf8String) -> bool = s.byte_len >= suf.byte_len
+    && loop i {
+        initial .ok = true;
+        while i < suf.byte_len && ok;
+        ok' = s.byte_at(s.byte_len - suf.byte_len + i) == suf.byte_at(i);
+    }.ok;
+
+/// Classifies external runtime symbol [nm] into a [COLD_KIND] tag (`#hot` if not a cold slow path).
+co_classify_cold_sym(nm: Utf8String) -> int {
+    if nm.byte_len == 0 { COLD_KIND[#hot] } else {
+        k = "|" ++ nm ++ "|";
+        if BIGINT_EXACT.contains(k)
+            || nm.starts_with("s1_int_") && has_suffix(nm, "_slow")
+            || nm.starts_with("s1_bigint_") { COLD_KIND[#bigint_overflow] } else if OOB_EXACT.contains(k)
+            || nm.starts_with("s1_trap")
+            || nm.starts_with("s1_panic")
+            || nm.starts_with("s1_oob")
+            || nm.starts_with("s1_abort")
+            || nm.starts_with("s1_bounds")
+            || nm.starts_with("s1_strict_trap") { COLD_KIND[#oob_abort] } else if RC_DROP_EXACT.contains(k)
+            || nm.starts_with("s1_rc_drop_")
+            || nm.starts_with("s1_rc_free_") { COLD_KIND[#rc_slow_drop] } else if COW_CLONE_EXACT.contains(k)
+            || nm.starts_with("s1_cow_")
+            || nm.starts_with("s1_clone_") { COLD_KIND[#cow_clone] } else { COLD_KIND[#hot] }
+    }
+}
+
+/// Returns `true` iff all call arguments in `call_args[start .. start + len)` fit in `<= 6` `TY_I64` GPRs.
+co_call_args_gpr_only(irf: IrFunc, start: int, len: int) -> bool = start >= 0
+    && len >= 0
+    && len <= CO_K[#max_gpr_args]
+    && start + len <= irf.call_args.len
+    && loop k {
+        initial .ok = true;
+        while k < len && ok;
+        av = gi(irf.call_args, start + k, CO_K[#none]);
+        ok' = av >= 0 && av < irf.ops.len && gi(irf.types, av, CO_K[#none]) == TY[#i64];
+    }.ok;
+
+/// Returns `true` iff instruction [i] inside a cold block ending at [blk_end] can be annotated
+/// `IR_COLD_CALL`.
+co_can_annotate_cold_call(irf: IrFunc, fn_cnt: int, blk_end: int, i: int) -> bool {
+    op = gi(irf.ops, i, CO_K[#none]);
+    if gi(irf.imm, i, 0) != 0 || gi(irf.types, i, CO_K[#none]) != TY[#i64] { false } else {
+        sym = gi(irf.a0, i, CO_K[#none]);
+        args_ok = co_call_args_gpr_only(irf, gi(irf.a1, i, 0), gi(irf.a2, i, 0));
+        op_ok = op == IR[#call]
+            || op == IR[#call_word]
+                && i + 1 < blk_end
+                && gi(irf.ops, i + 1, CO_K[#none]) == IR[#word_hi]
+                && gi(irf.types, i + 1, CO_K[#none]) == TY[#i64]
+                && gi(irf.a0, i + 1, CO_K[#none]) == i;
+        sym >= fn_cnt && args_ok && op_ok
+    }
+}
+
+local inc_at(xs: [int], idx: int) -> [int] = si(xs, idx, gi(xs, idx, 0) + 1);
+
+local extract_cfg_edges(irf: IrFunc) -> ([int], [int], [int], [int]) {
+    (nb, n) = (irf.num_blocks, irf.ops.len);
+    st = loop b {
+        initial .s0 = fill_ints(nb, CO_K[#none]);
+        initial .s1 = fill_ints(nb, CO_K[#none]);
+        initial .brp = fill_ints(nb, 0);
+        initial .nbr = fill_ints(nb, 0);
+        while b < nb;
+        (bs, bl) = (gi(irf.block_start, b, 0), gi(irf.block_len, b, 0));
+        if bl > 0 && bs >= 0 && bs + bl <= n {
+            ti = bs + bl - 1;
+            op = gi(irf.ops, ti, CO_K[#none]);
+            if op == IR[#jmp] {
+                tgt = gi(irf.a0, ti, CO_K[#none]);
+                if tgt >= 0 && tgt < nb {
+                    (s0', nbr') = (si(s0, b, tgt), inc_at(nbr, tgt));
+                };
+            } else if op == IR[#br_if] {
+                (t0, t1) = (gi(irf.a1, ti, CO_K[#none]), gi(irf.a2, ti, CO_K[#none]));
+                (s0_a, br_a) = if t0 >= 0 && t0 < nb { (si(s0, b, t0), inc_at(brp, t0)) } else { (s0, brp) };
+                (s1_b, br_b) = if t1 >= 0 && t1 < nb {
+                    (if t1 != t0 then si(s1, b, t1) else s1, inc_at(br_a, t1))
+                } else { (s1, br_a) };
+                (s0', s1', brp') = (s0_a, s1_b, br_b);
+            };
+        };
+    };
+    (st.s0, st.s1, st.brp, st.nbr)
+}
+
+local build_preds_csr(nb: int, s0: [int], s1: [int]) -> ([int], [int]) {
+    cnt = loop b {
+        initial .c = fill_ints(nb + 1, 0);
+        while b < nb;
+        (t0, t1) = (gi(s0, b, CO_K[#none]), gi(s1, b, CO_K[#none]));
+        c1 = if t0 >= 0 then inc_at(c, t0 + 1) else c;
+        c' = if t1 >= 0 then inc_at(c1, t1 + 1) else c1;
+    }.c;
+    offs = loop v {
+        initial .o = cnt;
+        while v < nb;
+        o' = si(o, v + 1, gi(o, v + 1, 0) + gi(o, v, 0));
+    }.o;
+    csr = loop b {
+        initial .t = fill_ints(gi(offs, nb, 0), CO_K[#none]);
+        initial .cur = for i in 0..<offs.len { gi(offs, i, 0) };
+        while b < nb;
+        (t0, t1) = (gi(s0, b, CO_K[#none]), gi(s1, b, CO_K[#none]));
+        p0 = if t0 >= 0 then gi(cur, t0, 0) else CO_K[#none];
+        (t_a, c_a) = if t0 >= 0 then (si(t, p0, b), si(cur, t0, p0 + 1)) else (t, cur);
+        p1 = if t1 >= 0 then gi(c_a, t1, 0) else CO_K[#none];
+        (t', cur') = if t1 >= 0 then (si(t_a, p1, b), si(c_a, t1, p1 + 1)) else (t_a, c_a);
+    }.t;
+    (offs, csr)
+}
+
+local mark_natural_loop(
+    nb: int,
+    p_off: [int],
+    p_csr: [int],
+    dom: DomTree,
+    h: int,
+    depth0: [int],
+    ihdr0: [int],
+    ohdr0: [int],
+) -> ([int], [int], [int]) {
+    (lo0, hi0) = (gi(p_off, h, 0), gi(p_off, h + 1, 0));
+    wl0 = loop k {
+        initial .q: [int] = [];
+        while lo0 + k < hi0;
+        pr = gi(p_csr, lo0 + k, CO_K[#none]);
+        q' = if pr >= 0 && pr < nb && pr != h && ir_dom_dominates(dom, h, pr) then q.push(pr) else q;
+    }.q;
+    bfs = loop {
+        initial .vis = si(fill_ints(nb, 0), h, 1);
+        initial .wl = wl0;
+        initial .hd = 0;
+        while hd < wl.len;
+        (cur, hd') = (gi(wl, hd, CO_K[#none]), hd + 1);
+        if cur >= 0 && cur < nb && gi(vis, cur, 1) == 0 {
+            vis' = si(vis, cur, 1);
+            (lo, hi) = (gi(p_off, cur, 0), gi(p_off, cur + 1, 0));
+            wl' = loop k {
+                initial .q = wl;
+                while lo + k < hi;
+                pr = gi(p_csr, lo + k, CO_K[#none]);
+                q' = if pr >= 0 && pr < nb && gi(vis, pr, 1) == 0 then q.push(pr) else q;
+            }.q;
+        };
+    }.vis;
+    upd = loop b {
+        initial .dp = depth0;
+        initial .ih = ihdr0;
+        while b < nb;
+        (dp', ih') = if gi(bfs, b, 0) == 1 then (si(dp, b, gi(dp, b, 0) + 1), si(ih, b, h)) else (dp, ih);
+    };
+    (upd.dp, upd.ih, si(ohdr0, h, gi(ihdr0, h, CO_K[#none])))
+}
+
+/// Builds full CFG and natural-loop nesting metadata [ColdOutlineCfg] for [irf] using dominator tree [dom].
+co_analyze_cfg(irf: IrFunc, dom: DomTree) -> ColdOutlineCfg {
+    nb = irf.num_blocks;
+    (s0, s1, br_preds, non_br_preds) = extract_cfg_edges(irf);
+    (p_off, p_csr) = build_preds_csr(nb, s0, s1);
+    hdrs = loop u {
+        initial .ih = fill_ints(nb, 0);
+        initial .bt = fill_ints(nb + 1, CO_K[#none]);
+        while u < nb;
+        (t0, t1) = (gi(s0, u, CO_K[#none]), gi(s1, u, CO_K[#none]));
+        (ih1, bt1) = if t0 >= 0 && ir_dom_dominates(dom, t0, u) {
+            (si(ih, t0, 1), si(bt, gi(dom.tin, t0, 0), t0))
+        } else { (ih, bt) };
+        (ih', bt') = if t1 >= 0 && ir_dom_dominates(dom, t1, u) {
+            (si(ih1, t1, 1), si(bt1, gi(dom.tin, t1, 0), t1))
+        } else { (ih1, bt1) };
+    };
+    res = loop k {
+        initial .depth = fill_ints(nb, 0);
+        initial .ihdr = fill_ints(nb, CO_K[#none]);
+        initial .ohdr = fill_ints(nb, CO_K[#none]);
+        while k < nb;
+        h = gi(hdrs.bt, k + 1, CO_K[#none]);
+        if h >= 0 {
+            (depth', ihdr', ohdr') = mark_natural_loop(nb, p_off, p_csr, dom, h, depth, ihdr, ohdr);
+        };
+    };
+    ColdOutlineCfg(
+        s0:,
+        s1:,
+        p_off:,
+        p_csr:,
+        br_preds:,
+        non_br_preds:,
+        is_hdr: hdrs.ih,
+        depth: res.depth,
+        ihdr: res.ihdr,
+        ohdr: res.ohdr,
+    )
+}
+
+local shared_loop_depth(cfg: ColdOutlineCfg, last: int, cand: int) -> int = if gi(cfg.depth, last, 0) <= 0
+    || gi(cfg.depth, cand, 0) <= 0 { 0 } else {
+    nb = cfg.depth.len;
+    loop step {
+        initial .h = gi(cfg.ihdr, last, CO_K[#none]);
+        initial .d = 0;
+        while step < nb && h >= 0 && d == 0;
+        in_l = loop s2 {
+            initial .cur = gi(cfg.ihdr, cand, CO_K[#none]);
+            initial .hit = false;
+            while s2 < nb && cur >= 0 && !hit;
+            (hit', cur') = if cur == h then (true, cur) else (false, gi(cfg.ohdr, cur, CO_K[#none]));
+        }.hit;
+        (d', h') = if in_l then (gi(cfg.depth, h, 1), h) else (0, gi(cfg.ohdr, h, CO_K[#none]));
+    }.d
+};
+
+local better_outlined_block(
+    cand: int,
+    best: int,
+    last: int,
+    cfg: ColdOutlineCfg,
+    cold_kind: [int],
+) -> bool = if best < 0 { true } else {
+    (cc, cb) = (
+        if gi(cold_kind, cand, 0) != COLD_KIND[#hot] then 1 else 0,
+        if gi(cold_kind, best, 0) != COLD_KIND[#hot] then 1 else 0,
+    );
+    if cc != cb { cc < cb } else {
+        (sd_c, sd_b) = (shared_loop_depth(cfg, last, cand), shared_loop_depth(cfg, last, best));
+        if sd_c != sd_b { sd_c > sd_b } else {
+            (ls0, ls1) = (gi(cfg.s0, last, CO_K[#none]), gi(cfg.s1, last, CO_K[#none]));
+            c_sc = if cand == ls0 then 0 else if cand == ls1 then 1 else 2;
+            b_sc = if best == ls0 then 0 else if best == ls1 then 1 else 2;
+            if c_sc != b_sc then c_sc < b_sc else cand < best
+        }
+    }
+};
+
+local dec_fwd_succs(indeg: [int], dom: DomTree, u: int, t0: int, t1: int) -> [int] {
+    d1 = if t0 >= 0 && !ir_dom_dominates(dom, t0, u) then si(indeg, t0, gi(indeg, t0, 0) - 1) else indeg;
+    if t1 >= 0 && !ir_dom_dominates(dom, t1, u) then si(d1, t1, gi(d1, t1, 0) - 1) else d1
+}
+
+/// Computes a valid reducible-RPO block permutation (`order[new_b] = old_b`) sinking cold stubs to the tail.
+co_compute_outlined_order(nb: int, cfg: ColdOutlineCfg, dom: DomTree, cold_kind: [int]) -> [int] {
+    indeg0 = loop u {
+        initial .d = fill_ints(nb, 0);
+        while u < nb;
+        (t0, t1) = (gi(cfg.s0, u, CO_K[#none]), gi(cfg.s1, u, CO_K[#none]));
+        d1 = if t0 >= 0 && !ir_dom_dominates(dom, t0, u) then inc_at(d, t0) else d;
+        d' = if t1 >= 0 && !ir_dom_dominates(dom, t1, u) then inc_at(d1, t1) else d1;
+    }.d;
+    id0 = dec_fwd_succs(indeg0, dom, 0, gi(cfg.s0, 0, CO_K[#none]), gi(cfg.s1, 0, CO_K[#none]));
+    loop step {
+        initial .order = [0];
+        initial .placed = si(fill_ints(nb, 0), 0, 1);
+        initial .indeg = id0;
+        initial .last = 0;
+        while step + 1 < nb;
+        nxt = loop b {
+            initial .best = CO_K[#none];
+            while b < nb;
+            if gi(placed, b, 1) == 0
+                && gi(indeg, b, 1) == 0
+                && better_outlined_block(b, best, last, cfg, cold_kind) {
+                best' = b;
+            };
+        }.best;
+        if nxt >= 0 {
+            (order', placed', indeg', last') = (
+                order.push(nxt),
+                si(placed, nxt, 1),
+                dec_fwd_succs(indeg, dom, nxt, gi(cfg.s0, nxt, CO_K[#none]), gi(cfg.s1, nxt, CO_K[#none])),
+                nxt,
+            );
+        };
+    }.order
+}
+
+local push_remapped_inst(f: IrFunc, vm: [int], bm: [int], acc: IrFunc, idx: int) -> IrFunc {
+    (op, u0, u1, u2) = (gi(f.ops, idx, 0), gi(f.a0, idx, 0), gi(f.a1, idx, 0), gi(f.a2, idx, 0));
+    a0m = if ir_uses_a0(op) then gi(vm, u0, CO_K[#none]) else u0;
+    (ca, pd, ps, n0, n1, n2) = if op == IR[#jmp] {
+        base = acc.phi_dsts.len;
+        pr = loop k {
+            initial .ds = acc.phi_dsts;
+            initial .ss = acc.phi_srcs;
+            while k < u2;
+            (d, s) = (gi(f.phi_dsts, u1 + k, CO_K[#none]), gi(f.phi_srcs, u1 + k, CO_K[#none]));
+            (ds', ss') = (ds.push(gi(vm, d, CO_K[#none])), ss.push(gi(vm, s, CO_K[#none])));
+        };
+        (acc.call_args, pr.ds, pr.ss, gi(bm, u0, u0), if u2 > 0 then base else 0, u2)
+    } else if op == IR[#br_if] {
+        (acc.call_args, acc.phi_dsts, acc.phi_srcs, a0m, gi(bm, u1, u1), gi(bm, u2, u2))
+    } else if ir_uses_call_args(op) {
+        base = acc.call_args.len;
+        ca2 = loop k {
+            initial .c = acc.call_args;
+            while k < u2;
+            c' = c.push(gi(vm, gi(f.call_args, u1 + k, CO_K[#none]), CO_K[#none]));
+        }.c;
+        (ca2, acc.phi_dsts, acc.phi_srcs, a0m, if u2 > 0 then base else 0, u2)
+    } else {
+        (
+            acc.call_args,
+            acc.phi_dsts,
+            acc.phi_srcs,
+            a0m,
+            if ir_uses_a1(op) then gi(vm, u1, CO_K[#none]) else u1,
+            if ir_uses_a2(op) then gi(vm, u2, CO_K[#none]) else u2,
+        )
+    };
+    acc with {
+        ops = acc.ops.push(op),
+        types = acc.types.push(gi(f.types, idx, 0)),
+        a0 = acc.a0.push(n0),
+        a1 = acc.a1.push(n1),
+        a2 = acc.a2.push(n2),
+        imm = acc.imm.push(gi(f.imm, idx, 0)),
+        secret = acc.secret.push(gi(f.secret, idx, 0)),
+        call_args = ca,
+        phi_dsts = pd,
+        phi_srcs = ps,
+    }
+}
+
+/// Rebuilds [f] with basic blocks laid out in [order], returning `(rebuilt_fn, old_to_new_block_map)`.
+co_rebuild_outlined_ir(f: IrFunc, order: [int]) -> (IrFunc, [int]) {
+    (n, nb) = (f.ops.len, f.num_blocks);
+    maps = loop nb_i {
+        initial .vm = fill_ints(n, CO_K[#none]);
+        initial .bm = fill_ints(nb, CO_K[#none]);
+        initial .nv = 0;
+        while nb_i < nb;
+        ob = gi(order, nb_i, 0);
+        bm' = si(bm, ob, nb_i);
+        (bs, bl) = (gi(f.block_start, ob, 0), gi(f.block_len, ob, 0));
+        st = loop k {
+            initial .vv = vm;
+            initial .cc = nv;
+            while k < bl;
+            (vv', cc') = (si(vv, bs + k, cc), cc + 1);
+        };
+        (vm', nv') = (st.vv, st.cc);
+    };
+    out_fn = loop nb_i {
+        initial .acc = ir_empty_like(f);
+        while nb_i < nb;
+        ob = gi(order, nb_i, 0);
+        (bs, bl) = (gi(f.block_start, ob, 0), gi(f.block_len, ob, 0));
+        ns = acc.ops.len;
+        acc2 = loop k {
+            initial .ia = acc;
+            while k < bl;
+            ia' = push_remapped_inst(f, maps.vm, maps.bm, ia, bs + k);
+        }.ia;
+        acc' = acc2 with {
+            num_blocks = acc2.num_blocks + 1,
+            block_start = acc2.block_start.push(ns),
+            block_len = acc2.block_len.push(bl),
+        };
+    }.acc;
+    (out_fn, maps.bm)
+}

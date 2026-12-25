@@ -1,0 +1,481 @@
+//! Zero-alias AoS-to-SoA loop safety, escape analysis, and field-subset planning helpers (`PortCaps = []`)
+//! for `stage1_driver.ir_opt_v9_soa_split`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_dom_dominates};
+import stage1_driver.ir_opt_str_bytes_scan.{NatLoop, ext_sym, sym_in};
+
+/// Active AoS-to-SoA scalarized loop view mode.
+SOA_MODE = { #none -> 0, #invariant -> 1, #variant -> 2 };
+
+/// Fail-closed analysis status codes.
+SOA_REJ = { #ok -> 0, #escape -> 1, #aliased -> 2, #typeConflict -> 3 };
+
+local SOA_LIM = { #maxOff -> 512, #maxFields -> 8, #wordBytes -> 8, #dataOff -> 16 };
+
+local SOA_RO_SYMS = "|s1_arr_len|s1_arr_get|s1_arr_get_unchecked|s1_arr_get_checked|"
+    ++ "s1_f64_to_bits|s1_f64_from_bits|";
+
+local SOA_GET_SYMS = "|s1_arr_get|s1_arr_get_unchecked|s1_arr_get_checked|";
+
+/// Verified AoS-to-SoA scalarized loop view rewrite plan.
+struct SoaPlan {
+    mode: int,
+    status: int,
+    header: int,
+    preheader: int,
+    elem_blk: int,
+    buf: int,
+    idx: int,
+    canon_elem: int,
+    hoist_chain: [int],
+    elem_sites: [int],
+    field_offs: [int],
+    field_tys: [int],
+    load_idxs: [int],
+    load_slots: [int],
+    dead_adds: [int],
+    dup_elems: int,
+    dup_fields: int,
+    addr_folded: int,
+}
+
+/// Returns an empty [SoaPlan] carrying rejection or no-op [status].
+soa_empty_plan(status: int) -> SoaPlan {
+    z: [int] = [];
+    SoaPlan(
+        mode: SOA_MODE[#none],
+        status:,
+        header: -1,
+        preheader: -1,
+        elem_blk: -1,
+        buf: -1,
+        idx: -1,
+        canon_elem: -1,
+        hoist_chain: z,
+        elem_sites: z,
+        field_offs: z,
+        field_tys: z,
+        load_idxs: z,
+        load_slots: z,
+        dead_adds: z,
+        dup_elems: 0,
+        dup_fields: 0,
+        addr_folded: 0,
+    )
+}
+
+local mk_plan(
+    mode: int,
+    lp: NatLoop,
+    eb: int,
+    buf: int,
+    ix: int,
+    canon: int,
+    hc: [int],
+    sites: [int],
+    soffs: [int],
+    stys: [int],
+    lidxs: [int],
+    lslots: [int],
+    dadds: [int],
+    dup_e: int,
+    dup_f: int,
+    afold: int,
+) -> SoaPlan = SoaPlan(
+    mode:,
+    status: SOA_REJ[#ok],
+    header: lp.header,
+    preheader: lp.preheader,
+    elem_blk: eb,
+    buf:,
+    idx: ix,
+    canon_elem: canon,
+    hoist_chain: hc,
+    elem_sites: sites,
+    field_offs: soffs,
+    field_tys: stys,
+    load_idxs: lidxs,
+    load_slots: lslots,
+    dead_adds: dadds,
+    dup_elems: dup_e,
+    dup_fields: dup_f,
+    addr_folded: afold,
+);
+
+local gop(f: IrFunc, i: int) -> int = gi(f.ops, i, -1);
+
+local g0(f: IrFunc, i: int) -> int = gi(f.a0, i, -1);
+
+local g1(f: IrFunc, i: int) -> int = gi(f.a1, i, -1);
+
+local g2(f: IrFunc, i: int) -> int = gi(f.a2, i, -1);
+
+local is_c64(f: IrFunc, v: int) -> (bool, int) = if v >= 0 && gop(f, v) == IR[#const_i64] {
+    (true, gi(f.imm, v, 0))
+} else { (false, 0) };
+
+local is_inv(d: DomTree, vb: [int], lp: NatLoop, v: int) -> bool {
+    b = gi(vb, v, -1);
+    v >= 0 && b >= 0 && gi(lp.in_loop, b, 0) == 0 && ir_dom_dominates(d, b, lp.preheader)
+}
+
+local push_uniq(xs: [int], v: int) -> [int] {
+    has = loop k {
+        initial .h = false;
+        while k < xs.len && !h;
+        h' = gi(xs, k, -1) == v;
+    }.h;
+    if has { xs } else { xs.push(v) }
+}
+
+local sort_ints(xs: [int]) -> [int] = loop i {
+    initial .a = xs;
+    while i < a.len;
+    a' = loop j {
+        initial .c = a;
+        while j + 1 < c.len;
+        (u, w) = (gi(c, j, 0), gi(c, j + 1, 0));
+        c' = if u > w then si(si(c, j, w), j + 1, u) else c;
+    }.c;
+}.a;
+
+local mk_mask(n: int, idxs: [int]) -> [int] = loop k {
+    initial .m = fill_ints(n, 0);
+    while k < idxs.len;
+    m' = si(m, gi(idxs, k, 0), 1);
+}.m;
+
+/// Verifies [lp] has a valid preheader ordered before all loop blocks and zero aliasing writes/calls.
+soa_loop_alias_free(f: IrFunc, ex: [Utf8String], fc: int, lp: NatLoop) -> bool {
+    pb = lp.preheader;
+    if pb < 0 || pb >= f.num_blocks || pb >= lp.header { false } else {
+        loop b {
+            initial .ok = true;
+            while b < f.num_blocks && ok;
+            if gi(lp.in_loop, b, 0) != 0 {
+                if b <= pb {
+                    ok' = false;
+                } else {
+                    (st, ln) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+                    ok' = loop k {
+                        initial .bok = true;
+                        while k < ln && bok;
+                        i = st + k;
+                        op = gop(f, i);
+                        if op == IR[#store_i64]
+                            || op == IR[#store_f64]
+                            || op == IR[#call_indirect]
+                            || op == IR[#call_word]
+                            || op == IR[#tail_call]
+                            || op == IR[#tail_call_indirect] {
+                            bok' = false;
+                        } else if op == IR[#call] {
+                            nm = ext_sym(ex, fc, g0(f, i));
+                            bok' = sym_in(SOA_RO_SYMS, nm);
+                        };
+                    }.bok;
+                };
+            };
+        }.ok
+    }
+}
+
+local match_scaled(f: IrFunc, v: int, min_s: int, exact_w: bool) -> (bool, int, [int]) {
+    op = gop(f, v);
+    if op == IR[#shl] {
+        (ck, sh) = is_c64(f, g1(f, v));
+        ok = if exact_w then ck && sh == 3 else ck && sh >= 4 && sh <= 12;
+        if ok then (true, g0(f, v), [g1(f, v), v]) else (false, -1, [])
+    } else if op == IR[#mul] {
+        (c0, w0) = is_c64(f, g0(f, v));
+        (c1, w1) = is_c64(f, g1(f, v));
+        (ck, w, ix, cv) = if c1 { (true, w1, g0(f, v), g1(f, v)) } else if c0 {
+            (true, w0, g1(f, v), g0(f, v))
+        } else { (false, 0, -1, -1) };
+        ok = if exact_w then ck && w == SOA_LIM[#wordBytes] else ck && w >= min_s && w mod 8 == 0;
+        if ok then (true, ix, [cv, v]) else (false, -1, [])
+    } else { (false, -1, []) }
+}
+
+local match_base_datap(f: IrFunc, d: DomTree, vb: [int], lp: NatLoop, base: int) -> (int, [int]) {
+    if is_inv(d, vb, lp, base) { (base, []) } else if gop(f, base) == IR[#load_i64]
+        && gi(f.imm, base, -1) == SOA_LIM[#dataOff]
+        && gi(vb, base, -1) == lp.header
+        && is_inv(d, vb, lp, g0(f, base)) { (g0(f, base), [base]) } else { (-1, []) }
+}
+
+local match_elem_site(f: IrFunc, ex: [Utf8String], fc: int, d: DomTree, vb: [int], lp: NatLoop, i: int) -> (
+    int,
+    int,
+    [int],
+    [int],
+) {
+    op = gop(f, i);
+    if op == IR[#call] && g2(f, i) >= 2 && sym_in(SOA_GET_SYMS, ext_sym(ex, fc, g0(f, i))) {
+        (buf, ix) = (gi(f.call_args, g1(f, i), -1), gi(f.call_args, g1(f, i) + 1, -1));
+        if is_inv(d, vb, lp, buf) then (buf, ix, [], []) else (-1, -1, [], [])
+    } else if op == IR[#load_i64] && (gi(f.imm, i, -1) == 0 || gi(f.imm, i, -1) == 24) {
+        ad = g0(f, i);
+        if gop(f, ad) == IR[#add] {
+            (ok1, ix1, dp1) = match_scaled(f, g1(f, ad), 8, true);
+            (ok0, ix0, dp0) = match_scaled(f, g0(f, ad), 8, true);
+            (ok, base, ix, sdeps) = if ok1 { (true, g0(f, ad), ix1, dp1) } else if ok0 {
+                (true, g1(f, ad), ix0, dp0)
+            } else { (false, -1, -1, []) };
+            if ok {
+                (buf, bhoist) = match_base_datap(f, d, vb, lp, base);
+                if buf >= 0 then (buf, ix, bhoist, sdeps.push(ad)) else (-1, -1, [], [])
+            } else { (-1, -1, [], []) }
+        } else { (-1, -1, [], []) }
+    } else if op == IR[#add] {
+        (ok1, ix1, dp1) = match_scaled(f, g1(f, i), 16, false);
+        (ok0, ix0, dp0) = match_scaled(f, g0(f, i), 16, false);
+        (ok, base, ix, sdeps) = if ok1 { (true, g0(f, i), ix1, dp1) } else if ok0 {
+            (true, g1(f, i), ix0, dp0)
+        } else { (false, -1, -1, []) };
+        if ok && is_inv(d, vb, lp, base) then (base, ix, [], sdeps) else (-1, -1, [], [])
+    } else { (-1, -1, [], []) }
+}
+
+local is_field_load_op(op: int) -> bool = op == IR[#load_f64] || op == IR[#load_i64];
+
+local field_load_ty(op: int) -> int = if op == IR[#load_f64] then TY[#f64] else TY[#i64];
+
+local match_field_load(f: IrFunc, emask: [int], j: int) -> (bool, int, int, int) {
+    op = gop(f, j);
+    if !is_field_load_op(op) { (false, -1, -1, -1) } else {
+        (a0, dm) = (g0(f, j), gi(f.imm, j, -1));
+        if gi(emask, a0, 0) != 0 && dm >= 0 && dm <= SOA_LIM[#maxOff] && dm mod 8 == 0 {
+            (true, dm, field_load_ty(op), -1)
+        } else if gop(f, a0) == IR[#add] && dm >= 0 && dm mod 8 == 0 {
+            (e0, e1) = (g0(f, a0), g1(f, a0));
+            (c0, w0) = is_c64(f, e0);
+            (c1, w1) = is_c64(f, e1);
+            (ok, tot) = if gi(emask, e0, 0) != 0 && c1 { (true, w1 + dm) } else if gi(emask, e1, 0) != 0
+                && c0 { (true, w0 + dm) } else { (false, -1) };
+            if ok && tot >= 0 && tot <= SOA_LIM[#maxOff] && tot mod 8 == 0 {
+                (true, tot, field_load_ty(op), a0)
+            } else { (false, -1, -1, -1) }
+        } else { (false, -1, -1, -1) }
+    }
+}
+
+local escapes_outside(f: IrFunc, emask: [int], amask: [int], lmask: [int]) -> bool {
+    phi_esc = loop k {
+        initial .e = false;
+        while k < f.phi_srcs.len && !e;
+        sv = gi(f.phi_srcs, k, -1);
+        e' = gi(emask, sv, 0) != 0 || gi(amask, sv, 0) != 0;
+    }.e;
+    if phi_esc { true } else {
+        loop j {
+            initial .esc = false;
+            while j < f.ops.len && !esc;
+            if gi(lmask, j, 0) == 0 {
+                op = gop(f, j);
+                use_a = gi(amask, j, 0) != 0;
+                bad_a0 = ir_uses_a0(op)
+                    && (gi(amask, g0(f, j), 0) != 0 || !use_a && gi(emask, g0(f, j), 0) != 0);
+                bad_a1 = ir_uses_a1(op)
+                    && (gi(amask, g1(f, j), 0) != 0 || !use_a && gi(emask, g1(f, j), 0) != 0);
+                bad_a2 = ir_uses_a2(op) && (gi(amask, g2(f, j), 0) != 0 || gi(emask, g2(f, j), 0) != 0);
+                bad_c = if ir_uses_call_args(op) {
+                    loop m {
+                        initial .h = false;
+                        while m < g2(f, j) && !h;
+                        cv = gi(f.call_args, g1(f, j) + m, -1);
+                        h' = gi(emask, cv, 0) != 0 || gi(amask, cv, 0) != 0;
+                    }.h
+                } else { false };
+                esc' = bad_a0 || bad_a1 || bad_a2 || bad_c;
+            };
+        }.esc
+    }
+}
+
+local chain_hoistable(f: IrFunc, d: DomTree, vb: [int], lp: NatLoop, chain: [int]) -> bool {
+    in_c = mk_mask(f.ops.len, chain);
+    loop k {
+        initial .ok = true;
+        while k < chain.len && ok;
+        u = gi(chain, k, -1);
+        if u < 0 || gi(vb, u, -1) != lp.header {
+            ok' = false;
+        } else {
+            op = gop(f, u);
+            a0_ok = !ir_uses_a0(op) || is_inv(d, vb, lp, g0(f, u)) || gi(in_c, g0(f, u), 0) != 0;
+            a1_ok = !ir_uses_a1(op) || is_inv(d, vb, lp, g1(f, u)) || gi(in_c, g1(f, u), 0) != 0;
+            a2_ok = !ir_uses_a2(op) || is_inv(d, vb, lp, g2(f, u)) || gi(in_c, g2(f, u), 0) != 0;
+            c_ok = if ir_uses_call_args(op) {
+                loop m {
+                    initial .co = true;
+                    while m < g2(f, u) && co;
+                    cv = gi(f.call_args, g1(f, u) + m, -1);
+                    co' = is_inv(d, vb, lp, cv) || gi(in_c, cv, 0) != 0;
+                }.co
+            } else { true };
+            ok' = a0_ok && a1_ok && a2_ok && c_ok;
+        };
+    }.ok
+}
+
+local collect_fields(f: IrFunc, d: DomTree, vb: [int], lp: NatLoop, eb: int, canon: int, emask: [int]) -> (
+    bool,
+    [int],
+    [int],
+    [int],
+    [int],
+    [int],
+    int,
+) {
+    st = loop j {
+        initial .offs: [int] = [];
+        initial .tys: [int] = [];
+        initial .lidxs: [int] = [];
+        initial .loffs: [int] = [];
+        initial .dadds: [int] = [];
+        initial .conf = false;
+        initial .afold = 0;
+        while j < f.ops.len && !conf;
+        jb = gi(vb, j, -1);
+        if jb >= 0 && gi(lp.in_loop, jb, 0) != 0 && ir_dom_dominates(d, eb, jb) && (jb != eb || j > canon) {
+            (ok, off, ty, add_i) = match_field_load(f, emask, j);
+            if ok {
+                found = loop k {
+                    initial .fi = -1;
+                    while k < offs.len && fi < 0;
+                    fi' = if gi(offs, k, -1) == off then k else -1;
+                }.fi;
+                if found >= 0 && gi(tys, found, -1) != ty {
+                    conf' = true;
+                } else {
+                    (offs', tys') = if found < 0 then (offs.push(off), tys.push(ty)) else (offs, tys);
+                    (lidxs', loffs') = (lidxs.push(j), loffs.push(off));
+                    if add_i >= 0 {
+                        (dadds', afold') = (push_uniq(dadds, add_i), afold + 1);
+                    };
+                };
+            };
+        };
+    };
+    if st.conf || st.offs.len == 0 || st.offs.len > SOA_LIM[#maxFields] {
+        (st.conf, [], [], [], [], [], 0)
+    } else {
+        soffs = sort_ints(st.offs);
+        stys = for k in 0..<soffs.len {
+            off_k = gi(soffs, k, 0);
+            loop m {
+                initial .t = TY[#i64];
+                while m < st.offs.len;
+                t' = if gi(st.offs, m, -1) == off_k then gi(st.tys, m, TY[#i64]) else t;
+            }.t
+        };
+        lslots = for k in 0..<st.loffs.len {
+            off_k = gi(st.loffs, k, 0);
+            loop m {
+                initial .s = 0;
+                while m < soffs.len;
+                s' = if gi(soffs, m, -1) == off_k then m else s;
+            }.s
+        };
+        (false, soffs, stys, st.lidxs, lslots, st.dadds, st.afold)
+    }
+}
+
+local build_plan_for(
+    f: IrFunc,
+    ex: [Utf8String],
+    fc: int,
+    d: DomTree,
+    vb: [int],
+    lp: NatLoop,
+    canon: int,
+    buf: int,
+    ix: int,
+    bhoist: [int],
+    sdeps: [int],
+) -> SoaPlan {
+    (eb, n) = (gi(vb, canon, -1), f.ops.len);
+    es = loop j {
+        initial .sites = [canon];
+        initial .em = si(fill_ints(n, 0), canon, 1);
+        while j < n;
+        jb = gi(vb, j, -1);
+        if j > canon && jb >= 0 && gi(lp.in_loop, jb, 0) != 0 && ir_dom_dominates(d, eb, jb) {
+            (b2, x2, _, _) = match_elem_site(f, ex, fc, d, vb, lp, j);
+            if b2 == buf && x2 == ix {
+                (sites', em') = (sites.push(j), si(em, j, 1));
+            };
+        };
+    };
+    (conf, soffs, stys, lidxs, lslots, dadds, afold) = collect_fields(f, d, vb, lp, eb, canon, es.em);
+    if conf { soa_empty_plan(SOA_REJ[#typeConflict]) } else if soffs.len == 0 {
+        soa_empty_plan(SOA_REJ[#ok])
+    } else if escapes_outside(f, es.em, mk_mask(n, dadds), mk_mask(n, lidxs)) {
+        soa_empty_plan(SOA_REJ[#escape])
+    } else {
+        (dup_e, dup_f) = (es.sites.len - 1, lidxs.len - soffs.len);
+        raw_hc = loop k {
+            initial .hc = bhoist;
+            while k < sdeps.len;
+            u = gi(sdeps, k, -1);
+            ub = gi(vb, u, -1);
+            hc' = if u >= 0 && ub >= 0 && gi(lp.in_loop, ub, 0) != 0 then push_uniq(hc, u) else hc;
+        }.hc;
+        inv_hc = sort_ints(push_uniq(raw_hc, canon));
+        can_inv = is_inv(d, vb, lp, ix) && eb == lp.header && chain_hoistable(f, d, vb, lp, inv_hc);
+        var_hc = if bhoist.len > 0 && chain_hoistable(f, d, vb, lp, bhoist) then sort_ints(bhoist) else [];
+        (md, hc) = if can_inv { (SOA_MODE[#invariant], inv_hc) } else if var_hc.len > 0
+            || dup_e > 0
+            || dup_f > 0
+            || afold > 0 { (SOA_MODE[#variant], var_hc) } else { (SOA_MODE[#none], []) };
+        if md == SOA_MODE[#none] { soa_empty_plan(SOA_REJ[#ok]) } else {
+            mk_plan(
+                md,
+                lp,
+                eb,
+                buf,
+                ix,
+                canon,
+                hc,
+                es.sites,
+                soffs,
+                stys,
+                lidxs,
+                lslots,
+                dadds,
+                dup_e,
+                dup_f,
+                afold,
+            )
+        }
+    }
+}
+
+/// Scans [lp] for the first profitable, zero-alias, non-escaping `[Struct]` AoS-to-SoA scalarized view plan.
+soa_find_plan(f: IrFunc, d: DomTree, vb: [int], ex: [Utf8String], fc: int, lp: NatLoop) -> SoaPlan {
+    if !soa_loop_alias_free(f, ex, fc, lp) { soa_empty_plan(SOA_REJ[#aliased]) } else {
+        res = loop i {
+            initial .best = soa_empty_plan(SOA_REJ[#ok]);
+            initial .rej = SOA_REJ[#ok];
+            while i < f.ops.len && best.mode == SOA_MODE[#none];
+            ib = gi(vb, i, -1);
+            if ib >= 0 && gi(lp.in_loop, ib, 0) != 0 {
+                (buf, ix, bhoist, sdeps) = match_elem_site(f, ex, fc, d, vb, lp, i);
+                if buf >= 0 {
+                    p = build_plan_for(f, ex, fc, d, vb, lp, i, buf, ix, bhoist, sdeps);
+                    if p.mode != SOA_MODE[#none] {
+                        best' = p;
+                    } else if p.status != SOA_REJ[#ok] && rej == SOA_REJ[#ok] {
+                        rej' = p.status;
+                    };
+                };
+            };
+        };
+        if res.best.mode != SOA_MODE[#none] then res.best else soa_empty_plan(res.rej)
+    }
+}

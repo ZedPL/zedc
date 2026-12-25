@@ -1,0 +1,487 @@
+//! Helpers for `arm64_opt_switch_tbl`: AArch64 `ADR + LDRSW + ADD + BR` jump-table encoding/lowering,
+//! switch-strategy classification, balanced `O(log N)` BST construction, and `IrFunc` rewriting
+//! (`PortCaps = []`).
+
+PortCaps = [];
+
+import consts.{A64_COND, A64_ENC, A64_OP, A64_REG};
+import encode.{encode_inst, mk_inst};
+import encode_ext.{bf, in_signed, ok_r30};
+import ir.{IrFunc};
+import ir_consts.{IR_OP, VTY};
+import isa_tiers.{fill_i, gi, set_i};
+import lower_ops.{emit_mov_imm64, emit_w};
+import phi_moves.{ir_op_uses_mask};
+
+/// Switch optimization thresholds, encoding bitfield positions, and sentinels.
+A64_SW_K = {
+    #none -> -1,
+    #ok -> 0,
+    #err -> -1,
+    #min_cases -> 4,
+    #max_dense_span -> 256,
+    #dense_key_lim -> 1048576,
+    #imm12_max -> 4095,
+    #node_insts -> 3,
+    #ldrsw_size -> 2,
+    #ldrsw_top3 -> 7,
+    #ldrsw_opc -> 2,
+    #ldrsw_opt_lsl -> 3,
+    #ldrsw_lo_fix -> 2,
+    #pos_rn -> 5,
+    #pos_lo -> 10,
+    #pos_s -> 12,
+    #pos_opt -> 13,
+    #pos_rm -> 16,
+    #pos_reg_bit -> 21,
+    #pos_opc -> 22,
+    #pos_top3 -> 27,
+    #pos_size -> 30,
+};
+
+/// Switch dispatch strategy discriminants (`0..=2`, bijective).
+A64_SW_STRAT = { #none <-> 0, #adr_ldrsw_table <-> 1, #bsearch_tree <-> 2 };
+
+/// Balanced `O(log N)` binary-search decision-tree node for `arm64_opt_switch_tbl`.
+struct Arm64SwTreeNode {
+    key: int,
+    op: int,
+    t_is_node: bool,
+    t_tgt: int,
+    t_eid: int,
+    f_is_node: bool,
+    f_tgt: int,
+    f_eid: int,
+}
+
+/// Detected linear integer/enum switch chain planned for `ADR+LDRSW` table or `O(log N)` BST lowering.
+struct Arm64SwChain {
+    head: int,
+    scrut: int,
+    drop: int,
+    ncases: int,
+    strat: int,
+    min_key: int,
+    span: int,
+    def_blk: int,
+    def_eid: int,
+    tbl_tgts: [int],
+    hoist: [int],
+    nodes: [Arm64SwTreeNode],
+}
+
+/// Result of direct AArch64 `ADR + LDRSW + ADD + BR` PC-relative jump-table emission.
+struct Arm64SwTableEmit {
+    status: int,
+    words: [int],
+    table_word_off: int,
+    adr_word_off: int,
+    ldrsw_word_off: int,
+    br_word_off: int,
+    entry_count: int,
+}
+
+local struct IrAcc {
+    ops: [int],
+    vty: [int],
+    blk: [int],
+    a0: [int],
+    a1: [int],
+    a2: [int],
+    imm: [int],
+    aux: [int],
+    sec: [int],
+    sw_t: [int],
+}
+
+local empty_emit_err() -> Arm64SwTableEmit = Arm64SwTableEmit(
+    status: -1,
+    words: [],
+    table_word_off: -1,
+    adr_word_off: -1,
+    ldrsw_word_off: -1,
+    br_word_off: -1,
+    entry_count: 0,
+);
+
+/// Algorithmically encodes AArch64 `LDRSW Xt, [Xn, Xm, LSL #2]` from architectural bitfields. Returns `-1`
+/// fail-closed on invalid register indices (`rt/rn/rm` must be in `0..=30`).
+arm64_encode_ldrsw_reg(rt: int, rn: int, rm: int) -> int = if !ok_r30(rt) || !ok_r30(rn) || !ok_r30(rm) {
+    A64_SW_K[#err]
+} else {
+    bf(A64_SW_K[#ldrsw_size], A64_SW_K[#pos_size], 2)
+        + bf(A64_SW_K[#ldrsw_top3], A64_SW_K[#pos_top3], 3)
+        + bf(A64_SW_K[#ldrsw_opc], A64_SW_K[#pos_opc], 2)
+        + bf(1, A64_SW_K[#pos_reg_bit], 1)
+        + bf(rm, A64_SW_K[#pos_rm], 5)
+        + bf(A64_SW_K[#ldrsw_opt_lsl], A64_SW_K[#pos_opt], 3)
+        + bf(1, A64_SW_K[#pos_s], 1)
+        + bf(A64_SW_K[#ldrsw_lo_fix], A64_SW_K[#pos_lo], 2)
+        + bf(rn, A64_SW_K[#pos_rn], 5)
+        + bf(rt, 0, 5)
+};
+
+/// Decodes an AArch64 `LDRSW Xt, [Xn, Xm, LSL #2]` word, returning `(ok, rt, rn, rm)`.
+arm64_decode_ldrsw_reg(word: int) -> (bool, int, int, int) {
+    if word < 0 || word > A64_ENC[#u32_max] { (false, -1, -1, -1) } else {
+        rt = bitAnd(word, 31);
+        rn = bitAnd(shr(word, A64_SW_K[#pos_rn]), 31);
+        rm = bitAnd(shr(word, A64_SW_K[#pos_rm]), 31);
+        ok = ok_r30(rt) && ok_r30(rn) && ok_r30(rm) && arm64_encode_ldrsw_reg(rt, rn, rm) == word;
+        if ok then (true, rt, rn, rm) else (false, -1, -1, -1)
+    }
+}
+
+/// Emits AArch64 range-checked `ADR + LDRSW + ADD + BR` dispatch with inline 32-bit signed offset table.
+/// Fails closed (returns `status == -1`) for `@cryptosafe`, invalid registers, empty/oversized tables, or
+/// PC-relative range overflow.
+arm64_emit_switch_adr_ldrsw(
+    scrut_reg: int,
+    min_key: int,
+    target_word_offs: [int],
+    default_word_off: int,
+    base_word_off: int,
+    cryptosafe: bool,
+) -> Arm64SwTableEmit {
+    span = target_word_offs.len;
+    if cryptosafe
+        || !ok_r30(scrut_reg)
+        || span <= 0
+        || span > A64_SW_K[#max_dense_span]
+        || base_word_off < 0
+        || default_word_off < 0 { empty_emit_err() } else {
+        w1 = if min_key == 0 {
+            emit_w([], mk_inst(A64_OP[#orr_reg], A64_REG[#x16], A64_REG[#zr], scrut_reg, 0, 0, 0, 0))
+        } else if min_key > 0 && min_key <= A64_SW_K[#imm12_max] {
+            emit_w([], mk_inst(A64_OP[#sub_imm], A64_REG[#x16], scrut_reg, 0, 0, min_key, 0, 0))
+        } else {
+            w0 = emit_mov_imm64([], A64_REG[#x17], min_key);
+            emit_w(w0, mk_inst(A64_OP[#sub_reg], A64_REG[#x16], scrut_reg, A64_REG[#x17], 0, 0, 0, 0))
+        };
+        w2 = emit_w(w1, mk_inst(A64_OP[#cmp_imm], A64_REG[#zr], A64_REG[#x16], 0, 0, span, 0, 0));
+        bcs_rel = w2.len;
+        bcs_delta = (default_word_off - (base_word_off + bcs_rel)) * A64_ENC[#insn_bytes];
+        bcs_w = encode_inst(mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, bcs_delta, A64_COND[#cs], 0));
+        adr_rel = bcs_rel + 1;
+        tbl_rel = adr_rel + 4;
+        adr_w = encode_inst(
+            mk_inst(A64_OP[#adr], A64_REG[#x17], 0, 0, 0, (tbl_rel - adr_rel) * A64_ENC[#insn_bytes], 0, 0),
+        );
+        ldrsw_w = arm64_encode_ldrsw_reg(A64_REG[#x8], A64_REG[#x17], A64_REG[#x16]);
+        add_w = encode_inst(
+            mk_inst(A64_OP[#add_reg], A64_REG[#x16], A64_REG[#x17], A64_REG[#x8], 0, 0, 0, 0),
+        );
+        br_w = encode_inst(mk_inst(A64_OP[#br], 0, A64_REG[#x16], 0, 0, 0, 0, 0));
+        if bcs_w < 0 || adr_w < 0 || ldrsw_w < 0 || add_w < 0 || br_w < 0 { empty_emit_err() } else {
+            w3 = w2.push(bcs_w).push(adr_w).push(ldrsw_w).push(add_w).push(br_w);
+            tbl_abs = base_word_off + tbl_rel;
+            st = loop k {
+                initial .ws = w3;
+                initial .ok = true;
+                while k < span && ok;
+                tgt_w = gi(target_word_offs, k, -1);
+                db = (tgt_w - tbl_abs) * A64_ENC[#insn_bytes];
+                if tgt_w < 0 || !in_signed(db, 32) {
+                    ok' = false;
+                } else {
+                    ws*.push(bitAnd(db, A64_ENC[#u32_max]));
+                };
+            };
+            if !st.ok { empty_emit_err() } else {
+                Arm64SwTableEmit(
+                    status: A64_SW_K[#ok],
+                    words: st.ws,
+                    table_word_off: tbl_abs,
+                    adr_word_off: base_word_off + adr_rel,
+                    ldrsw_word_off: base_word_off + adr_rel + 1,
+                    br_word_off: base_word_off + adr_rel + 3,
+                    entry_count: span,
+                )
+            }
+        }
+    }
+}
+
+/// Classifies sorted distinct switch [keys] (`len >= 4`) as `#adr_ldrsw_table` (dense, `>= 50%` density,
+/// `span <= 256`, no edge-phi moves) or `#bsearch_tree` (`O(log N)` balanced BST). Returns
+/// `(strategy, min_key, span)`.
+arm64_classify_switch_strategy(keys: [int], has_edge_phis: bool) -> (int, int, int) {
+    n = keys.len;
+    if n < A64_SW_K[#min_cases] { (A64_SW_STRAT[#none], 0, 0) } else {
+        k0 = gi(keys, 0, 0);
+        kn = gi(keys, n - 1, 0);
+        lim = A64_SW_K[#dense_key_lim];
+        in_rng = k0 >= 0 - lim && kn <= lim && kn >= k0;
+        span = if in_rng then kn - k0 + 1 else 0;
+        is_dense = !has_edge_phis && in_rng && span > 0 && span <= A64_SW_K[#max_dense_span] && n * 2 >= span;
+        if is_dense then (A64_SW_STRAT[#adr_ldrsw_table], k0, span) else (
+            A64_SW_STRAT[#bsearch_tree],
+            k0,
+            span,
+        )
+    }
+}
+
+/// Builds a dense jump-table target array of length [span] indexed by `key - min_key`, filling gaps with
+/// [def_b].
+arm64_build_dense_table(keys: [int], tgts: [int], min_key: int, span: int, def_b: int) -> [int] = loop i {
+    initial .tbl = fill_i(span, def_b);
+    while i < keys.len;
+    idx = gi(keys, i, min_key) - min_key;
+    if idx >= 0 && idx < span {
+        tbl' = set_i(tbl, idx, gi(tgts, i, def_b));
+    };
+}.tbl;
+
+local put_nd(ns: [Arm64SwTreeNode], i: int, nd: Arm64SwTreeNode) -> ([Arm64SwTreeNode], int) = (
+    ns.set(i, nd) else #outOfBounds -> @sentinel ns,
+    i,
+);
+
+local build_bst_rec(
+    ns: [Arm64SwTreeNode],
+    keys: [int],
+    tgts: [int],
+    eids: [int],
+    def_b: int,
+    def_eid: int,
+    lo: int,
+    hi: int,
+) -> ([Arm64SwTreeNode], int) {
+    n = hi - lo;
+    idx = ns.len;
+    z = Arm64SwTreeNode(
+        key: 0,
+        op: IR_OP[#cmp_eq],
+        t_is_node: false,
+        t_tgt: def_b,
+        t_eid: def_eid,
+        f_is_node: false,
+        f_tgt: def_b,
+        f_eid: def_eid,
+    );
+    n0 = ns.push(z);
+    if n <= 1 {
+        put_nd(
+            n0,
+            idx,
+            z with { key = gi(keys, lo, 0), t_tgt = gi(tgts, lo, def_b), t_eid = gi(eids, lo, def_eid) },
+        )
+    } else if n == 2 {
+        (n1, ri) = build_bst_rec(n0, keys, tgts, eids, def_b, def_eid, lo + 1, hi);
+        put_nd(
+            n1,
+            idx,
+            z with {
+                key = gi(keys, lo, 0),
+                t_tgt = gi(tgts, lo, def_b),
+                t_eid = gi(eids, lo, def_eid),
+                f_is_node = true,
+                f_tgt = ri,
+                f_eid = -1,
+            },
+        )
+    } else {
+        mid = lo + n div 2;
+        (n1, li) = build_bst_rec(n0, keys, tgts, eids, def_b, def_eid, lo, mid);
+        (n2, ri) = build_bst_rec(n1, keys, tgts, eids, def_b, def_eid, mid, hi);
+        put_nd(
+            n2,
+            idx,
+            Arm64SwTreeNode(
+                key: gi(keys, mid, 0),
+                op: IR_OP[#cmp_lt],
+                t_is_node: true,
+                t_tgt: li,
+                t_eid: -1,
+                f_is_node: true,
+                f_tgt: ri,
+                f_eid: -1,
+            ),
+        )
+    }
+}
+
+/// Builds a pre-order balanced `O(log N)` binary-search tree over sorted `(keys, tgts, eids)`. Pre-order
+/// allocation ensures `parent_idx < child_idx` so canonical reducible RPO layout holds.
+arm64_build_bsearch_nodes(
+    keys: [int],
+    tgts: [int],
+    eids: [int],
+    def_b: int,
+    def_eid: int,
+) -> [Arm64SwTreeNode] = if keys.len == 0 { [] } else {
+    (tns, _) = build_bst_rec([], keys, tgts, eids, def_b, def_eid, 0, keys.len);
+    tns
+};
+
+local push_ir(
+    a: IrAcc,
+    op: int,
+    vt: int,
+    bk: int,
+    u0: int,
+    u1: int,
+    u2: int,
+    im: int,
+    ax: int,
+    sc: int,
+) -> IrAcc = a with {
+    ops = a.ops.push(op),
+    vty = a.vty.push(vt),
+    blk = a.blk.push(bk),
+    a0 = a.a0.push(u0),
+    a1 = a.a1.push(u1),
+    a2 = a.a2.push(u2),
+    imm = a.imm.push(im),
+    aux = a.aux.push(ax),
+    sec = a.sec.push(sc),
+};
+
+local compute_remap(fn: IrFunc, bs: [int], bl: [int], chains: [Arm64SwChain], hmap: [int], rem: [int]) -> (
+    [int],
+    [int],
+    int,
+) {
+    st = loop b {
+        initial .bm = fill_i(fn.num_blocks, -1);
+        initial .o2n = fill_i(fn.ops.len, -1);
+        initial .nb_i = 0;
+        initial .ni = 0;
+        while b < fn.num_blocks;
+        if gi(rem, b, 0) == 0 {
+            (s, l, ci) = (gi(bs, b, 0), gi(bl, b, 0), gi(hmap, b, -1));
+            bm' = set_i(bm, b, nb_i);
+            keep = if ci >= 0 then l - chains[ci].drop else l;
+            m1 = loop k {
+                initial .m = o2n;
+                while k < keep;
+                m' = set_i(m, s + k, ni + k);
+            }.m;
+            if ci >= 0 {
+                ch = chains[ci];
+                hs = ch.hoist;
+                o2n' = loop k {
+                    initial .m = m1;
+                    while k < hs.len;
+                    m' = set_i(m, gi(hs, k, 0), ni + keep + k);
+                }.m;
+                if ch.strat == A64_SW_STRAT[#adr_ldrsw_table] {
+                    nb_i' = nb_i + 1;
+                    ni' = ni + keep + hs.len + (if ch.min_key == 0 then 1 else 3);
+                } else {
+                    nb_i' = nb_i + ch.nodes.len;
+                    ni' = ni + keep + hs.len + ch.nodes.len * A64_SW_K[#node_insts];
+                };
+            } else {
+                (o2n', nb_i', ni') = (m1, nb_i + 1, ni + keep);
+            };
+        };
+    };
+    (st.bm, st.o2n, st.nb_i)
+}
+
+local emit_mapped_inst(a: IrAcc, fn: IrFunc, oi: int, bk: int, o2n: [int], bmap: [int]) -> IrAcc {
+    (op, im, ax) = (gi(fn.ops, oi, 0), gi(fn.imm, oi, 0), gi(fn.aux, oi, 0));
+    (v0, v1, v2) = (gi(fn.a0, oi, 0), gi(fn.a1, oi, 0), gi(fn.a2, oi, 0));
+    (n0, n1, n2) = ir_op_uses_mask(op, im);
+    r0 = if op == IR_OP[#jmp] then gi(bmap, v0, -1) else if n0 then gi(o2n, v0, -1) else v0;
+    r1 = if op == IR_OP[#br_if] || op == IR_OP[#switch] { gi(bmap, v1, -1) } else if op == IR_OP[#ret] {
+        if v1 >= 0 then gi(o2n, v1, -1) else v1
+    } else if n1 { gi(o2n, v1, -1) } else { v1 };
+    r2 = if op == IR_OP[#br_if] then gi(bmap, v2, -1) else if n2 then gi(o2n, v2, -1) else v2;
+    push_ir(a, op, gi(fn.vty, oi, 0), bk, r0, r1, r2, im, ax, gi(fn.is_secret, oi, 0))
+}
+
+local emit_chain_tail(a: IrAcc, ch: Arm64SwChain, head_nb: int, o2n: [int], bmap: [int]) -> IrAcc {
+    sc = gi(o2n, ch.scrut, -1);
+    if ch.strat == A64_SW_STRAT[#adr_ldrsw_table] {
+        (a1, idx_v) = if ch.min_key == 0 { (a, sc) } else {
+            ki = a.ops.len;
+            a0_ = push_ir(a, IR_OP[#const_i64], VTY[#i64], head_nb, 0, 0, 0, ch.min_key, 0, 0);
+            (push_ir(a0_, IR_OP[#sub], VTY[#i64], head_nb, sc, ki, 0, 0, 0, 0), a0_.ops.len)
+        };
+        t_st = a1.sw_t.len;
+        sw2 = loop k {
+            initial .st = a1.sw_t;
+            while k < ch.tbl_tgts.len;
+            st*.push(gi(bmap, gi(ch.tbl_tgts, k, ch.def_blk), -1));
+        }.st;
+        push_ir(
+            a1 with { sw_t = sw2 },
+            IR_OP[#switch],
+            VTY[#void],
+            head_nb,
+            idx_v,
+            gi(bmap, ch.def_blk, -1),
+            t_st,
+            ch.span,
+            0,
+            0,
+        )
+    } else {
+        loop k {
+            initial .cur = a;
+            while k < ch.nodes.len;
+            (nd, bk, ki) = (ch.nodes[k], head_nb + k, cur.ops.len);
+            c1 = push_ir(cur, IR_OP[#const_i64], VTY[#i64], bk, 0, 0, 0, nd.key, 0, 0);
+            c2 = push_ir(c1, nd.op, VTY[#i64], bk, sc, ki, 0, 0, 0, 0);
+            tb = if nd.t_is_node then head_nb + nd.t_tgt else gi(bmap, nd.t_tgt, -1);
+            fb = if nd.f_is_node then head_nb + nd.f_tgt else gi(bmap, nd.f_tgt, -1);
+            cur' = push_ir(c2, IR_OP[#br_if], VTY[#void], bk, c1.ops.len, tb, fb, nd.t_eid, nd.f_eid, 0);
+        }.cur
+    }
+}
+
+/// Rebuilds [fn] with all planned dense `IR_OP[#switch]` tables and balanced `O(log N)` BST chains.
+arm64_sw_rebuild_ir(
+    fn: IrFunc,
+    bs: [int],
+    bl: [int],
+    chains: [Arm64SwChain],
+    hmap: [int],
+    rem: [int],
+) -> IrFunc {
+    (bmap, o2n, new_nb) = compute_remap(fn, bs, bl, chains, hmap, rem);
+    sw0 = for k in 0..<fn.switch_targets.len { gi(bmap, gi(fn.switch_targets, k, -1), -1) };
+    e: [int] = [];
+    acc0 = IrAcc(ops: e, vty: e, blk: e, a0: e, a1: e, a2: e, imm: e, aux: e, sec: e, sw_t: sw0);
+    fin = loop b {
+        initial .a = acc0;
+        while b < fn.num_blocks;
+        if gi(rem, b, 0) == 0 {
+            (s, l, ci, nb_b) = (gi(bs, b, 0), gi(bl, b, 0), gi(hmap, b, -1), gi(bmap, b, 0));
+            keep = if ci >= 0 then l - chains[ci].drop else l;
+            a1 = loop k {
+                initial .cur = a;
+                while k < keep;
+                cur' = emit_mapped_inst(cur, fn, s + k, nb_b, o2n, bmap);
+            }.cur;
+            a' = if ci >= 0 {
+                ch = chains[ci];
+                a2 = loop k {
+                    initial .cur = a1;
+                    while k < ch.hoist.len;
+                    cur' = emit_mapped_inst(cur, fn, gi(ch.hoist, k, 0), nb_b, o2n, bmap);
+                }.cur;
+                emit_chain_tail(a2, ch, nb_b, o2n, bmap)
+            } else { a1 };
+        };
+    }.a;
+    fn with {
+        num_blocks = new_nb,
+        ops = fin.ops,
+        vty = fin.vty,
+        blk = fin.blk,
+        a0 = fin.a0,
+        a1 = fin.a1,
+        a2 = fin.a2,
+        imm = fin.imm,
+        aux = fin.aux,
+        is_secret = fin.sec,
+        call_args = for k in 0..<fn.call_args.len { gi(o2n, gi(fn.call_args, k, -1), -1) },
+        edge_dsts = for k in 0..<fn.edge_dsts.len { gi(o2n, gi(fn.edge_dsts, k, -1), -1) },
+        edge_srcs = for k in 0..<fn.edge_srcs.len { gi(o2n, gi(fn.edge_srcs, k, -1), -1) },
+        switch_targets = fin.sw_t,
+    }
+}

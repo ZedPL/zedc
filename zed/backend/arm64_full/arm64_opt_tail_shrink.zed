@@ -1,0 +1,496 @@
+//! Wave O29 ARM64 lowering optimizations: sibling tail-call `B` optimization, leaf-function `x29/x30` frame
+//! elision, and CFG callee-save shrink-wrapping off hot fast paths (`PortCaps = []`).
+//!
+//! Skips `@cryptosafe` functions verbatim across all three passes and fails closed on invalid Low-ZIR.
+
+import arm64_opt_tail_shrink_helpers.{
+    TS_K,
+    arm64_ts_align16,
+    arm64_ts_blk_in_list,
+    arm64_ts_compute_safe_save_blk,
+    arm64_ts_count_call_arg_banks,
+    arm64_ts_count_uses,
+    arm64_ts_emit_callee_mem,
+    arm64_ts_emit_sp_adj,
+    arm64_ts_emit_tail_branch,
+    arm64_ts_find_last_call,
+    arm64_ts_has_non_tail_call,
+    arm64_ts_has_tail_call,
+    arm64_ts_mark_dirty_blocks,
+    arm64_ts_reaches_fast_exit,
+    arm64_ts_rewrite_tailcalls,
+    arm64_ts_scan_cfg,
+};
+import consts.{A64_ENC, A64_OP, A64_REG};
+import encode.{mk_inst};
+import ir.{IrFunc, validate_ir_func};
+import ir_cfg_dom.{build_cfg_dom, dom_blk};
+import ir_consts.{IR_OP};
+import isa_tiers.{fill_i, gi, set_i};
+import lower_ops.{emit_epilogue_ex, emit_prologue, emit_w};
+import regalloc.{RegAllocResult, arm64_regalloc_cfg};
+
+/// Eligibility / rejection reason for a candidate sibling tail-call site.
+type Arm64TailcallReason = #eligibleDirect
+    | #eligibleIndirect
+    | #skippedCryptosafe
+    | #skippedInvalidIr
+    | #skippedNotRetTerm
+    | #skippedPostCallInst
+    | #skippedPostCallRcOp
+    | #skippedPostCallStore
+    | #skippedResultNotReturned
+    | #skippedMultiUseResult
+    | #skippedTooManyGprArgs
+    | #skippedTooManyFpArgs
+    | #skippedWordPairPartial;
+
+/// Per-block sibling tail-call evaluation record.
+struct Arm64TailcallSite {
+    block_idx: int,
+    call_idx: int,
+    term_idx: int,
+    is_indirect: bool,
+    gpr_args: int,
+    fp_args: int,
+    eligible: bool,
+    reason: Arm64TailcallReason,
+}
+
+/// Summary telemetry for sibling tail-call analysis and rewriting.
+struct Arm64TailcallReport {
+    valid_ir: bool,
+    cryptosafe_skipped: bool,
+    candidate_calls: int,
+    eligible_direct: int,
+    eligible_indirect: int,
+    rewritten_count: int,
+    existing_tailcalls: int,
+    skipped_post_call: int,
+    skipped_arg_overflow: int,
+    skipped_other: int,
+    sites: [Arm64TailcallSite],
+}
+
+/// Leaf-function `x29/x30` frame-elision mode.
+type Arm64LeafFrameMode = #fullFrame | #compactLeafNoFpLr | #framelessLeaf;
+
+/// Verified leaf-function `x29/x30` frame-elision plan.
+struct Arm64LeafFramePlan {
+    mode: Arm64LeafFrameMode,
+    cryptosafe_skipped: bool,
+    is_leaf: bool,
+    has_tailcalls: bool,
+    fp_lr_elided: bool,
+    orig_frame_bytes: int,
+    opt_frame_bytes: int,
+    saved_frame_bytes: int,
+    saved_insns: int,
+}
+
+/// Decision status for CFG callee-save shrink-wrapping.
+type Arm64ShrinkWrapReason = #applied
+    | #skippedCryptosafe
+    | #skippedInvalidIr
+    | #skippedNoCalleeSaves
+    | #skippedEntryDirty
+    | #skippedNoCleanFastExit
+    | #skippedLoopUnsafe
+    | #skippedUnbalancedExit;
+
+/// Verified CFG callee-save shrink-wrapping plan placing spills at [save_blk].
+struct Arm64CalleeShrinkPlan {
+    applied: bool,
+    reason: Arm64ShrinkWrapReason,
+    save_blk: int,
+    restore_blks: [int],
+    fast_exit_blks: [int],
+    dirty_blk_count: int,
+    callee_gpr_count: int,
+    callee_fp_count: int,
+    spill_slots: int,
+    fast_path_saved_insns: int,
+}
+
+/// Combined output of Wave O29 sibling tail-call, leaf frame-elision, and shrink-wrap passes.
+struct Arm64TailShrinkResult {
+    opt_fn: IrFunc,
+    ra: RegAllocResult,
+    tail_report: Arm64TailcallReport,
+    leaf_plan: Arm64LeafFramePlan,
+    shrink_plan: Arm64CalleeShrinkPlan,
+}
+
+/// Builds an empty [Arm64TailcallReport] for early exits.
+local empty_tc_report(valid_ir: bool, cryptosafe_skipped: bool) -> Arm64TailcallReport = Arm64TailcallReport(
+    valid_ir:,
+    cryptosafe_skipped:,
+    candidate_calls: 0,
+    eligible_direct: 0,
+    eligible_indirect: 0,
+    rewritten_count: 0,
+    existing_tailcalls: 0,
+    skipped_post_call: 0,
+    skipped_arg_overflow: 0,
+    skipped_other: 0,
+    sites: [],
+);
+
+/// Classifies any non-dead instructions between [ci] and [ti].
+local check_post_call_gap(fn: IrFunc, uses: [int], ci: int, ti: int) -> (bool, Arm64TailcallReason) {
+    res = loop {
+        initial k = ci + 1;
+        initial .ok = true;
+        initial .has_rc = false;
+        initial .has_st = false;
+        while k < ti;
+        op = gi(fn.ops, k, TS_K[#none]);
+        dead_c = (op == IR_OP[#const_i64] || op == IR_OP[#const_f64]) && gi(uses, k, 1) == 0;
+        if !dead_c {
+            (ok', has_rc', has_st') = (
+                false,
+                has_rc || op == IR_OP[#rc_op],
+                has_st || op == IR_OP[#store_off],
+            );
+        };
+        k' = k + 1;
+    };
+    if res.ok { (true, #eligibleDirect) } else if res.has_rc {
+        (false, #skippedPostCallRcOp)
+    } else if res.has_st { (false, #skippedPostCallStore) } else { (false, #skippedPostCallInst) }
+}
+
+/// Checks whether terminator [ti] directly returns [ci] (or jumps to a multi-pred trivial return join).
+local term_returns_call(fn: IrFunc, bst: [int], bln: [int], preds: [int], ci: int, ti: int) -> (
+    bool,
+    Arm64TailcallReason,
+) {
+    (none, top) = (TS_K[#none], gi(fn.ops, ti, TS_K[#none]));
+    if top == IR_OP[#ret] {
+        (u0, u1) = (gi(fn.a0, ti, none), gi(fn.a1, ti, none));
+        if u0 == ci && u1 < 0 { (true, #eligibleDirect) } else if u0 == ci || u1 == ci {
+            (false, #skippedWordPairPartial)
+        } else { (false, #skippedResultNotReturned) }
+    } else if top == IR_OP[#jmp] {
+        (tgt, eid) = (gi(fn.a0, ti, none), gi(fn.imm, ti, none));
+        (tbs, tbl) = (gi(bst, tgt, none), gi(bln, tgt, 0));
+        if tgt <= 0 || gi(preds, tgt, 0) < TS_K[#min_multi_pred] || tbs < 0 {
+            (false, #skippedNotRetTerm)
+        } else if tbl == 1
+            && eid < 0
+            && gi(fn.ops, tbs, none) == IR_OP[#ret]
+            && gi(fn.a0, tbs, none) == ci
+            && gi(fn.a1, tbs, none) < 0 { (true, #eligibleDirect) } else if tbl == TS_K[#trivial_phi_ret_len]
+            && eid >= 0
+            && gi(fn.edge_len, eid, 0) == 1
+            && gi(fn.ops, tbs, none) == IR_OP[#block_param]
+            && gi(fn.ops, tbs + 1, none) == IR_OP[#ret]
+            && gi(fn.a0, tbs + 1, none) == tbs
+            && gi(fn.a1, tbs + 1, none) < 0 {
+            est = gi(fn.edge_start, eid, 0);
+            if gi(fn.edge_dsts, est, none) == tbs && gi(fn.edge_srcs, est, none) == ci {
+                (true, #eligibleDirect)
+            } else { (false, #skippedResultNotReturned) }
+        } else { (false, #skippedNotRetTerm) }
+    } else { (false, #skippedNotRetTerm) }
+}
+
+/// Evaluates one candidate sibling tail-call site at [ci] in block [b].
+local eval_tailcall_site(
+    fn: IrFunc,
+    bst: [int],
+    bln: [int],
+    preds: [int],
+    uses: [int],
+    b: int,
+    ci: int,
+    ti: int,
+) -> Arm64TailcallSite {
+    is_ind = gi(fn.ops, ci, TS_K[#none]) == IR_OP[#call_indirect];
+    (ga, fa) = arm64_ts_count_call_arg_banks(fn, ci);
+    (gap_ok, gap_rsn) = check_post_call_gap(fn, uses, ci, ti);
+    (ret_ok, ret_rsn) = term_returns_call(fn, bst, bln, preds, ci, ti);
+    rsn = if !ret_ok { ret_rsn } else if !gap_ok { gap_rsn } else if gi(uses, ci, 0) != 1 {
+        #skippedMultiUseResult
+    } else if ga > A64_REG[#arg_count] { #skippedTooManyGprArgs } else if fa > A64_REG[#arg_count] {
+        #skippedTooManyFpArgs
+    } else if is_ind { #eligibleIndirect } else { #eligibleDirect };
+    Arm64TailcallSite(
+        block_idx: b,
+        call_idx: ci,
+        term_idx: ti,
+        is_indirect: is_ind,
+        gpr_args: ga,
+        fp_args: fa,
+        eligible: rsn == #eligibleDirect || rsn == #eligibleIndirect,
+        reason: rsn,
+    )
+}
+
+/// Analyzes [fn] for eligible sibling tail-call `B`/`BR` sites (`PortCaps = []`, skips `@cryptosafe`).
+arm64_analyze_sibling_tailcalls(fn: IrFunc) -> (Arm64TailcallReport, [int]) {
+    none = TS_K[#none];
+    empty_map = fill_i(fn.num_blocks, none);
+    if fn.cryptosafe { (empty_tc_report(true, true), empty_map) } else if validate_ir_func(fn) != 0 {
+        (empty_tc_report(false, false), empty_map)
+    } else {
+        (bst, bln, preds) = arm64_ts_scan_cfg(fn);
+        uses = arm64_ts_count_uses(fn);
+        st = loop b {
+            initial .bmap = empty_map;
+            initial .sites: [Arm64TailcallSite] = [];
+            initial .cand = 0;
+            initial .ed = 0;
+            initial .ei = 0;
+            initial .ex = 0;
+            initial .sp = 0;
+            initial .sa = 0;
+            initial .so = 0;
+            while b < fn.num_blocks;
+            (b_st, b_ln) = (gi(bst, b, none), gi(bln, b, 0));
+            if b_st >= 0 && b_ln > 0 {
+                ti = b_st + b_ln - 1;
+                top = gi(fn.ops, ti, none);
+                if top == IR_OP[#tail_call_direct] || top == IR_OP[#tail_call_indirect] {
+                    ex' = ex + 1;
+                } else {
+                    ci = arm64_ts_find_last_call(fn, b_st, ti);
+                    if ci >= 0 {
+                        cand' = cand + 1;
+                        site = eval_tailcall_site(fn, bst, bln, preds, uses, b, ci, ti);
+                        sites*.push(site);
+                        if site.eligible {
+                            bmap' = set_i(bmap, b, ci);
+                            (ed', ei') = (
+                                ed + (if site.is_indirect then 0 else 1),
+                                ei + (if site.is_indirect then 1 else 0),
+                            );
+                        } else if site.reason == #skippedPostCallInst
+                            || site.reason == #skippedPostCallRcOp
+                            || site.reason == #skippedPostCallStore {
+                            sp' = sp + 1;
+                        } else if site.reason == #skippedTooManyGprArgs
+                            || site.reason == #skippedTooManyFpArgs {
+                            sa' = sa + 1;
+                        } else {
+                            so' = so + 1;
+                        };
+                    };
+                };
+            };
+        };
+        rep = Arm64TailcallReport(
+            valid_ir: true,
+            cryptosafe_skipped: false,
+            candidate_calls: st.cand,
+            eligible_direct: st.ed,
+            eligible_indirect: st.ei,
+            rewritten_count: 0,
+            existing_tailcalls: st.ex,
+            skipped_post_call: st.sp,
+            skipped_arg_overflow: st.sa,
+            skipped_other: st.so,
+            sites: st.sites,
+        );
+        (rep, st.bmap)
+    }
+}
+
+/// Rewrites all eligible sibling tail-call sites in [fn] to `IR_OP[#tail_call_*]`, verifying IR validity.
+arm64_opt_sibling_tailcalls(fn: IrFunc) -> (IrFunc, Arm64TailcallReport) {
+    (rep, bmap) = arm64_analyze_sibling_tailcalls(fn);
+    elig_tot = rep.eligible_direct + rep.eligible_indirect;
+    if rep.cryptosafe_skipped || !rep.valid_ir || elig_tot == 0 { (fn, rep) } else {
+        out_fn = arm64_ts_rewrite_tailcalls(fn, bmap);
+        if validate_ir_func(out_fn) != 0 { (fn, rep) } else {
+            (out_fn, rep with { rewritten_count = elig_tot })
+        }
+    }
+}
+
+/// Analyzes whether [fn] with register allocation [ra] can elide `x29/x30` frame setup/teardown.
+arm64_analyze_leaf_frame_elision(fn: IrFunc, ra: RegAllocResult) -> Arm64LeafFramePlan {
+    (has_tc, is_leaf) = (arm64_ts_has_tail_call(fn), !arm64_ts_has_non_tail_call(fn));
+    full = fn.cryptosafe || !is_leaf || ra.out_stack_bytes > 0;
+    frameless = !full && ra.spill_slots == 0 && ra.callee_gprs.len == 0 && ra.callee_fps.len == 0;
+    raw_b = (ra.spill_slots + ra.callee_gprs.len + ra.callee_fps.len) * A64_ENC[#word_bytes];
+    opt_b = if full { ra.frame_bytes } else if frameless { 0 } else { arm64_ts_align16(raw_b) };
+    Arm64LeafFramePlan(
+        mode: if full then #fullFrame else if frameless then #framelessLeaf else #compactLeafNoFpLr,
+        cryptosafe_skipped: fn.cryptosafe,
+        is_leaf:,
+        has_tailcalls: has_tc,
+        fp_lr_elided: !full,
+        orig_frame_bytes: ra.frame_bytes,
+        opt_frame_bytes: opt_b,
+        saved_frame_bytes: if ra.frame_bytes > opt_b then ra.frame_bytes - opt_b else 0,
+        saved_insns: if full { 0 } else if frameless { TS_K[#saved_frameless_insns] } else {
+            TS_K[#saved_compact_insns]
+        },
+    )
+}
+
+/// Applies [plan] to [ra], tightening stack offsets and `frame_bytes` when `x29/x30` is elided.
+arm64_apply_leaf_frame_plan(
+    ra: RegAllocResult,
+    plan: Arm64LeafFramePlan,
+) -> RegAllocResult = if !plan.fp_lr_elided { ra } else {
+    wb = A64_ENC[#word_bytes];
+    ra with {
+        out_stack_bytes = 0,
+        spill_base_off = 0,
+        save_gpr_off = ra.spill_slots * wb,
+        save_fp_off = (ra.spill_slots + ra.callee_gprs.len) * wb,
+        fp_lr_off = TS_K[#none],
+        frame_bytes = plan.opt_frame_bytes,
+    }
+};
+
+/// Emits the AArch64 prologue respecting [plan] (`0` insns for `#framelessLeaf`, no `STP x29, x30`).
+arm64_emit_leaf_prologue(
+    ws: [int],
+    ra: RegAllocResult,
+    plan: Arm64LeafFramePlan,
+    cryptosafe: bool,
+) -> [int] = if cryptosafe || !plan.fp_lr_elided { emit_prologue(ws, ra, cryptosafe) } else if plan.mode
+    == #framelessLeaf { ws } else {
+    arm64_ts_emit_callee_mem(
+        arm64_ts_emit_sp_adj(ws, true, plan.opt_frame_bytes),
+        ra.callee_gprs,
+        ra.callee_fps,
+        ra.save_gpr_off,
+        ra.save_fp_off,
+        false,
+    )
+};
+
+/// Emits the AArch64 epilogue respecting [plan] (direct `RET`/empty for `#framelessLeaf`, no `LDP x29, x30`).
+arm64_emit_leaf_epilogue(
+    ws: [int],
+    ra: RegAllocResult,
+    plan: Arm64LeafFramePlan,
+    cryptosafe: bool,
+    with_ret: bool,
+) -> [int] = if cryptosafe || !plan.fp_lr_elided {
+    emit_epilogue_ex(ws, ra, cryptosafe, with_ret, TS_K[#keep_single], with_ret)
+} else if plan.mode == #framelessLeaf {
+    if with_ret then emit_w(ws, mk_inst(A64_OP[#ret], 0, A64_REG[#lr], 0, 0, 0, 0, 0)) else ws
+} else {
+    w1 = arm64_ts_emit_callee_mem(ws, ra.callee_gprs, ra.callee_fps, ra.save_gpr_off, ra.save_fp_off, true);
+    w2 = arm64_ts_emit_sp_adj(w1, false, plan.opt_frame_bytes);
+    if with_ret then emit_w(w2, mk_inst(A64_OP[#ret], 0, A64_REG[#lr], 0, 0, 0, 0, 0)) else w2
+};
+
+/// Builds a non-applied [Arm64CalleeShrinkPlan] with the given rejection [reason].
+local empty_shrink_plan(
+    reason: Arm64ShrinkWrapReason,
+    ra: RegAllocResult,
+) -> Arm64CalleeShrinkPlan = Arm64CalleeShrinkPlan(
+    applied: false,
+    reason:,
+    save_blk: TS_K[#none],
+    restore_blks: [],
+    fast_exit_blks: [],
+    dirty_blk_count: 0,
+    callee_gpr_count: ra.callee_gprs.len,
+    callee_fp_count: ra.callee_fps.len,
+    spill_slots: ra.spill_slots,
+    fast_path_saved_insns: 0,
+);
+
+/// Analyzes [fn] + [ra] to shrink-wrap callee-save spills and `x29/x30` off hot fast paths.
+arm64_analyze_callee_shrinkwrap(fn: IrFunc, ra: RegAllocResult) -> Arm64CalleeShrinkPlan {
+    if fn.cryptosafe { empty_shrink_plan(#skippedCryptosafe, ra) } else if validate_ir_func(fn) != 0 {
+        empty_shrink_plan(#skippedInvalidIr, ra)
+    } else if ra.callee_gprs.len == 0
+        && ra.callee_fps.len == 0
+        && ra.spill_slots == 0
+        && !arm64_ts_has_non_tail_call(fn) { empty_shrink_plan(#skippedNoCalleeSaves, ra) } else {
+        dom = build_cfg_dom(fn.num_blocks, fn.ops, fn.blk, fn.a0, fn.a1, fn.a2, fn.imm, fn.switch_targets);
+        (dirty, dcnt) = arm64_ts_mark_dirty_blocks(fn, ra);
+        if !dom.ok || dcnt == 0 { empty_shrink_plan(#skippedInvalidIr, ra) } else if gi(dirty, 0, 0) != 0 {
+            empty_shrink_plan(#skippedEntryDirty, ra)
+        } else {
+            save_blk = arm64_ts_compute_safe_save_blk(fn, dom, dirty);
+            if save_blk <= 0 { empty_shrink_plan(#skippedLoopUnsafe, ra) } else {
+                (bst, bln, _preds) = arm64_ts_scan_cfg(fn);
+                ex = loop b {
+                    initial .rblks: [int] = [];
+                    initial .fblks: [int] = [];
+                    initial .fmask = fill_i(fn.num_blocks, 0);
+                    while b < fn.num_blocks;
+                    ti = gi(bst, b, TS_K[#none]) + gi(bln, b, 0) - 1;
+                    top = gi(fn.ops, ti, TS_K[#none]);
+                    if top == IR_OP[#ret]
+                        || top == IR_OP[#tail_call_direct]
+                        || top == IR_OP[#tail_call_indirect] {
+                        if dom_blk(dom.tin, dom.tout, save_blk, b) {
+                            rblks*.push(b);
+                        } else {
+                            fblks*.push(b);
+                            fmask' = set_i(fmask, b, 1);
+                        };
+                    };
+                };
+                if ex.fblks.len == 0 || ex.rblks.len == 0 {
+                    empty_shrink_plan(#skippedNoCleanFastExit, ra)
+                } else if arm64_ts_reaches_fast_exit(fn, bst, bln, save_blk, ex.fmask) {
+                    empty_shrink_plan(#skippedUnbalancedExit, ra)
+                } else {
+                    saved = TS_K[#saved_frameless_insns]
+                        + TS_K[#save_restore_pair_insns] * (ra.callee_gprs.len + ra.callee_fps.len);
+                    Arm64CalleeShrinkPlan(
+                        applied: true,
+                        reason: #applied,
+                        save_blk:,
+                        restore_blks: ex.rblks,
+                        fast_exit_blks: ex.fblks,
+                        dirty_blk_count: dcnt,
+                        callee_gpr_count: ra.callee_gprs.len,
+                        callee_fp_count: ra.callee_fps.len,
+                        spill_slots: ra.spill_slots,
+                        fast_path_saved_insns: saved,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Emits the deferred callee-save prologue at [plan.save_blk] entry.
+arm64_emit_shrinkwrapped_save_block(
+    ws: [int],
+    ra: RegAllocResult,
+    plan: Arm64CalleeShrinkPlan,
+) -> [int] = if !plan.applied { ws } else { emit_prologue(ws, ra, false) };
+
+/// Emits a shrink-wrapped exit for [blk]: zero-teardown `RET`/`B`/`BR` on fast paths, full epilogue on slow.
+arm64_emit_shrinkwrapped_exit(
+    ws: [int],
+    ra: RegAllocResult,
+    plan: Arm64CalleeShrinkPlan,
+    blk: int,
+    is_tail: bool,
+    is_indirect: bool,
+) -> [int] = if plan.applied && arm64_ts_blk_in_list(plan.fast_exit_blks, blk) {
+    if is_tail { arm64_ts_emit_tail_branch(ws, is_indirect) } else {
+        emit_w(ws, mk_inst(A64_OP[#ret], 0, A64_REG[#lr], 0, 0, 0, 0, 0))
+    }
+} else if is_tail {
+    arm64_ts_emit_tail_branch(
+        emit_epilogue_ex(ws, ra, false, false, TS_K[#keep_single], !is_indirect),
+        is_indirect,
+    )
+} else { emit_epilogue_ex(ws, ra, false, true, TS_K[#keep_single], true) };
+
+/// Runs the combined Wave O29 pass pipeline: sibling tail-call `B`, leaf `x29/x30` elision, and shrink-wrap.
+arm64_run_tail_shrink_opt(fn: IrFunc) -> Arm64TailShrinkResult {
+    (opt_fn, tail_report) = arm64_opt_sibling_tailcalls(fn);
+    ra0 = arm64_regalloc_cfg(opt_fn);
+    leaf_plan = arm64_analyze_leaf_frame_elision(opt_fn, ra0);
+    ra = arm64_apply_leaf_frame_plan(ra0, leaf_plan);
+    shrink_plan = if leaf_plan.fp_lr_elided { empty_shrink_plan(#skippedNoCalleeSaves, ra0) } else {
+        arm64_analyze_callee_shrinkwrap(opt_fn, ra0)
+    };
+    Arm64TailShrinkResult(opt_fn:, ra:, tail_report:, leaf_plan:, shrink_plan:)
+}

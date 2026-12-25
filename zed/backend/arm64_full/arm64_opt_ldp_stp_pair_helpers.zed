@@ -1,0 +1,261 @@
+//! Architectural predicates, hazard checks, and statistics helpers for ARM64 `LDP`/`STP` pair fusion
+//! (`PortCaps = []`).
+
+import consts.{A64_ENC, A64_OP, A64_REG};
+import encode.{ArmInst, encode_inst, mk_inst};
+import encode_ext.{ok_r};
+import lower.{Arm64UnitImage};
+import neon_slp_ldp.{LDP_STP_LIM, enc_ldp_d_off, enc_stp_d_off};
+
+/// Memory-access class discriminants for 64-bit load/store pair matching.
+local PAIR_CLS = { #none -> 0, #ld_gpr -> 1, #st_gpr -> 2, #ld_fp -> 3, #st_fp -> 4 };
+
+/// Fused ARM64 pair instruction kind.
+type PairFusionKind = #ldpOff | #stpOff | #ldpDOff | #stpDOff | #stpPre | #ldpPost;
+
+/// Soundness rejection reason when a pair candidate cannot be fused.
+type PairRejectReason = #cryptosafe
+    | #notPairable
+    | #differentKind
+    | #differentBase
+    | #nonContiguous
+    | #unaligned
+    | #outOfRange
+    | #baseClobber
+    | #duplicateLoadTarget
+    | #writebackHazard
+    | #branchTargetBarrier
+    | #relocBarrier
+    | #interveningHazard;
+
+/// Feature toggles controlling `arm64_opt_ldp_stp_pair` fusion scope.
+struct PairOptConfig { fuse_fp: bool, fuse_sp_writeback: bool, allow_window_hop: bool }
+
+/// Validated ARM64 `LDP`/`STP` fusion candidate with exact 32-bit machine word.
+struct PairFusionCand {
+    kind: PairFusionKind,
+    rt1: int,
+    rt2: int,
+    rn: int,
+    imm: int,
+    reversed: bool,
+    is_callee_spill: bool,
+    word: int,
+}
+
+/// Telemetry counters produced by `arm64_opt_ldp_stp_words_ex` and `arm64_opt_ldp_stp_image`.
+struct PairFusionStats {
+    ldp_gpr: int,
+    stp_gpr: int,
+    ldp_fp: int,
+    stp_fp: int,
+    stp_pre: int,
+    ldp_post: int,
+    callee_stp: int,
+    callee_ldp: int,
+    reversed: int,
+    hopped: int,
+    saved_words: int,
+    skipped_cryptosafe: bool,
+}
+
+/// Output of raw instruction-stream `LDP`/`STP` pair fusion.
+struct PairStreamResult { words: [int], stats: PairFusionStats }
+
+/// Output of full [Arm64UnitImage] `LDP`/`STP` pair fusion.
+struct PairImageResult { image: Arm64UnitImage, stats: PairFusionStats }
+
+/// Default configuration: fuses GPR + FP pairs, `SP` writeback pairs, and 1-slot ALU hops.
+pair_opt_default_config() -> PairOptConfig = PairOptConfig(
+    fuse_fp: true,
+    fuse_sp_writeback: true,
+    allow_window_hop: true,
+);
+
+/// GPR-only configuration (all emitted words decode via `decode_word` and verify under `verify_meets`).
+pair_opt_gpr_only_config() -> PairOptConfig = PairOptConfig(
+    fuse_fp: false,
+    fuse_sp_writeback: true,
+    allow_window_hop: true,
+);
+
+/// Constructs zeroed [PairFusionStats] with the given [skipped_cryptosafe] flag.
+pair_empty_stats(skipped_cryptosafe: bool) -> PairFusionStats = PairFusionStats(
+    ldp_gpr: 0,
+    stp_gpr: 0,
+    ldp_fp: 0,
+    stp_fp: 0,
+    stp_pre: 0,
+    ldp_post: 0,
+    callee_stp: 0,
+    callee_ldp: 0,
+    reversed: 0,
+    hopped: 0,
+    saved_words: 0,
+    skipped_cryptosafe:,
+);
+
+/// Returns `true` iff [r] is an AAPCS64 callee-saved GPR (`x19..x30`, including `fp`/`lr`).
+is_callee_gpr_reg(r: int) -> bool = r >= A64_REG[#callee_saved_lo] && r <= A64_REG[#callee_saved_hi];
+
+/// Returns `true` iff [r] is an AAPCS64 callee-saved FP register (`d8..d15`).
+is_callee_fp_reg(r: int) -> bool = r >= A64_REG[#simd_callee_lo] && r <= A64_REG[#simd_callee_hi];
+
+/// Returns `true` iff any decoded instruction in [insts] is `MSR DIT` (`@cryptosafe` marker).
+stream_has_dit(insts: [ArmInst]) -> bool = loop i {
+    initial .found = false;
+    while i < insts.len && !found;
+    found' = insts[i].op == A64_OP[#msr_dit];
+}.found;
+
+/// Classifies a 64-bit load/store opcode into `PAIR_CLS`, respecting `cfg.fuse_fp`.
+local pair_mem_cls(op: int, fuse_fp: bool) -> int = if op == A64_OP[#ldr_uoff] || op == A64_OP[#ldur] {
+    PAIR_CLS[#ld_gpr]
+} else if op == A64_OP[#str_uoff] || op == A64_OP[#stur] { PAIR_CLS[#st_gpr] } else if fuse_fp
+    && op == A64_OP[#ldr_d_uoff] { PAIR_CLS[#ld_fp] } else if fuse_fp && op == A64_OP[#str_d_uoff] {
+    PAIR_CLS[#st_fp]
+} else { PAIR_CLS[#none] };
+
+/// Encodes a signed-offset `LDP`/`STP` word for memory class [cls].
+local enc_pair_for_cls(cls: int, rt1: int, rt2: int, rn: int, imm: int) -> (PairFusionKind, int) = if cls
+    == PAIR_CLS[#ld_gpr] {
+    (#ldpOff, encode_inst(mk_inst(A64_OP[#ldp_off], rt1, rn, 0, rt2, imm, 0, 0)))
+} else if cls == PAIR_CLS[#st_gpr] {
+    (#stpOff, encode_inst(mk_inst(A64_OP[#stp_off], rt1, rn, 0, rt2, imm, 0, 0)))
+} else if cls == PAIR_CLS[#ld_fp] { (#ldpDOff, enc_ldp_d_off(rt1, rt2, rn, imm)) } else {
+    (#stpDOff, enc_stp_d_off(rt1, rt2, rn, imm))
+};
+
+/// Validates whether two decoded 64-bit loads or stores `(i0, i1)` can fuse into `LDP`/`STP`.
+check_adj_pair_insts(i0: ArmInst, i1: ArmInst, cfg: PairOptConfig) -> PairFusionCand | PairRejectReason {
+    c0 = pair_mem_cls(i0.op, cfg.fuse_fp);
+    c1 = pair_mem_cls(i1.op, cfg.fuse_fp);
+    s8 = LDP_STP_LIM[#s8];
+    diff = i1.imm - i0.imm;
+    if c0 == PAIR_CLS[#none] || c1 == PAIR_CLS[#none] { #notPairable } else if c0 != c1 {
+        #differentKind
+    } else if i0.rn != i1.rn { #differentBase } else if !ok_r(i0.rd) || !ok_r(i1.rd) || !ok_r(i0.rn) {
+        #notPairable
+    } else if diff != s8 && diff != 0 - s8 { #nonContiguous } else {
+        rev = diff == 0 - s8;
+        (bimm, rt1, rt2) = if rev then (i1.imm, i1.rd, i0.rd) else (i0.imm, i0.rd, i1.rd);
+        is_ld = c0 == PAIR_CLS[#ld_gpr] || c0 == PAIR_CLS[#ld_fp];
+        is_gpr = c0 == PAIR_CLS[#ld_gpr] || c0 == PAIR_CLS[#st_gpr];
+        if bimm mod s8 != 0 { #unaligned } else if bimm < LDP_STP_LIM[#min] || bimm > LDP_STP_LIM[#max] {
+            #outOfRange
+        } else if c0 == PAIR_CLS[#ld_gpr] && (i0.rd == i0.rn || i1.rd == i0.rn) { #baseClobber } else if is_ld
+            && i0.rd == i1.rd { #duplicateLoadTarget } else {
+            (k, w) = enc_pair_for_cls(c0, rt1, rt2, i0.rn, bimm);
+            cs_spill = i0.rn == A64_REG[#sp]
+                && (if is_gpr then is_callee_gpr_reg(rt1) && is_callee_gpr_reg(rt2) else is_callee_fp_reg(rt1)
+                    && is_callee_fp_reg(rt2));
+            if w < 0 then #outOfRange else PairFusionCand(
+                kind: k,
+                rt1:,
+                rt2:,
+                rn: i0.rn,
+                imm: bimm,
+                reversed: rev,
+                is_callee_spill: cs_spill,
+                word: w,
+            )
+        }
+    }
+}
+
+/// Checks prologue `SUB sp, sp, #imm; STP_OFF rt1, rt2, [sp, #0]` -> `STP_PRE` and epilogue
+/// `LDP_OFF rt1, rt2, [sp, #0]; ADD sp, sp, #imm` -> `LDP_POST` writeback fusion.
+check_sp_writeback_pair(i0: ArmInst, i1: ArmInst) -> PairFusionCand | PairRejectReason {
+    sp = A64_REG[#sp];
+    max_f = A64_ENC[#stp_pre_max_frame];
+    al = A64_ENC[#stack_align];
+    if i0.op == A64_OP[#sub_imm]
+        && i0.rd == sp
+        && i0.rn == sp
+        && i0.shift == 0
+        && i1.op == A64_OP[#stp_off]
+        && i1.rn == sp
+        && i1.imm == 0 {
+        if i0.imm <= 0 || i0.imm > max_f || i0.imm mod al != 0 { #writebackHazard } else {
+            w = encode_inst(mk_inst(A64_OP[#stp_pre], i1.rd, sp, 0, i1.ra, 0 - i0.imm, 0, 0));
+            if w < 0 then #writebackHazard else PairFusionCand(
+                kind: #stpPre,
+                rt1: i1.rd,
+                rt2: i1.ra,
+                rn: sp,
+                imm: 0 - i0.imm,
+                reversed: false,
+                is_callee_spill: is_callee_gpr_reg(i1.rd) && is_callee_gpr_reg(i1.ra),
+                word: w,
+            )
+        }
+    } else if i0.op == A64_OP[#ldp_off]
+        && i0.rn == sp
+        && i0.imm == 0
+        && i1.op == A64_OP[#add_imm]
+        && i1.rd == sp
+        && i1.rn == sp
+        && i1.shift == 0 {
+        if i1.imm <= 0 || i1.imm > max_f || i1.imm mod al != 0 || i0.rd == i0.ra { #writebackHazard } else {
+            w = encode_inst(mk_inst(A64_OP[#ldp_post], i0.rd, sp, 0, i0.ra, i1.imm, 0, 0));
+            if w < 0 then #writebackHazard else PairFusionCand(
+                kind: #ldpPost,
+                rt1: i0.rd,
+                rt2: i0.ra,
+                rn: sp,
+                imm: i1.imm,
+                reversed: false,
+                is_callee_spill: is_callee_gpr_reg(i0.rd) && is_callee_gpr_reg(i0.ra),
+                word: w,
+            )
+        }
+    } else { #notPairable }
+}
+
+/// Returns `true` iff [mid] is a pure non-flag-setting GPR ALU/move op independent of GPR pair `(i0, i2)`.
+can_hop_intervening(mid: ArmInst, i0: ArmInst, i2: ArmInst) -> bool {
+    op = mid.op;
+    is_imm_alu = op == A64_OP[#add_imm] || op == A64_OP[#sub_imm];
+    is_reg_alu = op == A64_OP[#add_reg]
+        || op == A64_OP[#sub_reg]
+        || op == A64_OP[#and_reg]
+        || op == A64_OP[#orr_reg]
+        || op == A64_OP[#eor_reg]
+        || op == A64_OP[#mul];
+    is_un_alu = op == A64_OP[#neg];
+    is_mov_imm = op == A64_OP[#movz] || op == A64_OP[#movn];
+    is_gpr_pair = pair_mem_cls(i0.op, false) != PAIR_CLS[#none];
+    if !is_gpr_pair || mid.rd == A64_REG[#sp] { false } else if is_imm_alu {
+        mid.rd != i0.rd && mid.rd != i2.rd && mid.rd != i0.rn && mid.rn != i0.rd && mid.rn != i2.rd
+    } else if is_reg_alu {
+        mid.rd != i0.rd
+            && mid.rd != i2.rd
+            && mid.rd != i0.rn
+            && mid.rn != i0.rd
+            && mid.rn != i2.rd
+            && mid.rm != i0.rd
+            && mid.rm != i2.rd
+    } else if is_un_alu {
+        mid.rd != i0.rd && mid.rd != i2.rd && mid.rd != i0.rn && mid.rm != i0.rd && mid.rm != i2.rd
+    } else if is_mov_imm { mid.rd != i0.rd && mid.rd != i2.rd && mid.rd != i0.rn } else { false }
+}
+
+/// Increments [s] for one accepted fusion candidate [c].
+bump_pair_stats(s: PairFusionStats, c: PairFusionCand, hopped: bool) -> PairFusionStats {
+    is_ld_cs = c.is_callee_spill && (c.kind == #ldpOff || c.kind == #ldpDOff || c.kind == #ldpPost);
+    is_st_cs = c.is_callee_spill && (c.kind == #stpOff || c.kind == #stpDOff || c.kind == #stpPre);
+    PairFusionStats(
+        ldp_gpr: s.ldp_gpr + (if c.kind == #ldpOff then 1 else 0),
+        stp_gpr: s.stp_gpr + (if c.kind == #stpOff then 1 else 0),
+        ldp_fp: s.ldp_fp + (if c.kind == #ldpDOff then 1 else 0),
+        stp_fp: s.stp_fp + (if c.kind == #stpDOff then 1 else 0),
+        stp_pre: s.stp_pre + (if c.kind == #stpPre then 1 else 0),
+        ldp_post: s.ldp_post + (if c.kind == #ldpPost then 1 else 0),
+        callee_stp: s.callee_stp + (if is_st_cs then 1 else 0),
+        callee_ldp: s.callee_ldp + (if is_ld_cs then 1 else 0),
+        reversed: s.reversed + (if c.reversed then 1 else 0),
+        hopped: s.hopped + (if hopped then 1 else 0),
+        saved_words: s.saved_words + 1,
+        skipped_cryptosafe: false,
+    )
+}

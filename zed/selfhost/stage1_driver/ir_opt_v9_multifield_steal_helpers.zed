@@ -1,0 +1,354 @@
+//! Analysis, batch grouping, and inline Low-ZIR emitters for multi-field struct rebuild stealing
+//! (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY};
+import lower_bigint.{IR_RC_DUP_INLINE};
+import stage1_driver.ir_opt_field_steal_helpers.{fs_can_steal_dup, fs_emit_raw};
+import stage1_driver.ir_opt_rc_coalesce.{rc_clear_ops, rc_inst_uses_vreg, rc_push_inst};
+import stage1_driver.ir_opt_sroa_fip_helpers.{
+    fs_can_reach_exit_avoid,
+    fs_local_box_alloc_info,
+    fs_push_rng_d,
+};
+
+local MF_K = { #wb -> 8, #max_fp -> 47, #kind_box -> 5, #meta_off -> -8, #rc_off -> -16 };
+
+/// Co-stealable batch of RC field loads on a dead-owner multi-field box in a single block.
+struct MultiStealBatch {
+    blk: int,
+    ba: int,
+    anchor: int,
+    lds: [int],
+    dups: [int],
+    fps: [int],
+    mask_hi: int,
+    batch_pm: int,
+    untouched_cnt: int,
+}
+
+/// Returns an empty [MultiStealBatch] sentinel (`anchor = -1`).
+mf_empty_batch() -> MultiStealBatch = MultiStealBatch(
+    blk: -1,
+    ba: -1,
+    anchor: -1,
+    lds: [],
+    dups: [],
+    fps: [],
+    mask_hi: 0,
+    batch_pm: 0,
+    untouched_cnt: 0,
+);
+
+/// Returns `true` iff any `IR_STORE_I64` in [f] already mutates the header `meta` word (`-8`) of [ba].
+mf_has_meta_store(f: IrFunc, ba: int) -> bool = loop i {
+    initial .hit = false;
+    while i < f.ops.len && !hit;
+    hit' = gi(f.ops, i, -1) == IR[#store_i64] && gi(f.a0, i, -1) == ba && gi(f.imm, i, 0) == MF_K[#meta_off];
+}.hit;
+
+/// Counts distinct non-negative word-aligned field offsets (`0 ..< 47`) read from [ba] across [f].
+mf_count_distinct_fields(f: IrFunc, ba: int) -> int {
+    st = loop i {
+        initial .seen = 0;
+        initial .cnt = 0;
+        while i < f.ops.len;
+        op = gi(f.ops, i, -1);
+        if (op == IR[#load_i64] || op == IR[#load_f64]) && gi(f.a0, i, -1) == ba {
+            off = gi(f.imm, i, -1);
+            fp = off div MF_K[#wb];
+            if off >= 0 && fp * MF_K[#wb] == off && fp < MF_K[#max_fp] {
+                bit = shl(1, fp);
+                if bitAnd(seen, bit) == 0 {
+                    (seen', cnt') = (bitOr(seen, bit), cnt + 1);
+                };
+            };
+        };
+    };
+    st.cnt
+}
+
+/// Returns `true` iff [ld] is stored verbatim into a freshly allocated box at offset `fp * 8`.
+mf_is_untouched_rebuild_field(f: IrFunc, en: [Utf8String], fc: int, ld: int, fp: int) -> bool = loop i {
+    initial .hit = false;
+    while i < f.ops.len && !hit;
+    if gi(f.ops, i, -1) == IR[#store_i64] && gi(f.a1, i, -1) == ld && gi(f.imm, i, -1) == fp * MF_K[#wb] {
+        (nw, _) = fs_local_box_alloc_info(f, en, fc, gi(f.a0, i, -1));
+        hit' = nw >= 2 && fp < nw;
+    };
+}.hit;
+
+local can_join_batch(f: IrFunc, ba: int, anchor: int, ld: int, di: int, fp: int) -> bool {
+    off = fp * MF_K[#wb];
+    loop ci {
+        initial .ok = true;
+        while anchor + ci < di && ok;
+        idx = anchor + ci;
+        if idx != ld && rc_inst_uses_vreg(f, idx, ba) {
+            op = gi(f.ops, idx, -1);
+            im = gi(f.imm, idx, -1);
+            is_load_same = (op == IR[#load_i64] || op == IR[#load_f64])
+                && gi(f.a0, idx, -1) == ba
+                && im == off;
+            is_store_bad = (op == IR[#store_i64] || op == IR[#store_f64])
+                && gi(f.a0, idx, -1) == ba
+                && (im == off || im == MF_K[#meta_off] || im == MF_K[#rc_off]);
+            is_other_bad = op != IR[#load_i64]
+                && op != IR[#load_f64]
+                && op != IR[#store_i64]
+                && op != IR[#store_f64];
+            ok' = !is_load_same && !is_store_bad && !is_other_bad;
+        };
+    }.ok
+}
+
+/// Scans [f] from [scan] for the next multi-field dead-owner steal batch in a single basic block.
+mf_find_batch(
+    f: IrFunc,
+    en: [Utf8String],
+    fc: int,
+    dup: int,
+    drp: int,
+    vblk: [int],
+    us: [int],
+    scan: int,
+) -> MultiStealBatch {
+    first = loop k {
+        initial .fdi = -1;
+        initial .fb = -1;
+        initial .fld = -1;
+        initial .fba = -1;
+        initial .ffp = 0;
+        while scan + k < f.ops.len && fdi < 0;
+        di = scan + k;
+        (ok, b, ld, ba, fp, dm) = fs_can_steal_dup(f, en, fc, dup, drp, vblk, us, di);
+        if ok
+            && fp < MF_K[#max_fp]
+            && !fs_can_reach_exit_avoid(f, b, dm)
+            && mf_count_distinct_fields(f, ba) >= 2 {
+            (fdi', fb', fld', fba', ffp') = (di, b, ld, ba, fp);
+        };
+    };
+    if first.fdi < 0 { mf_empty_batch() } else {
+        (fb, fba, anchor, ffp) = (first.fb, first.fba, first.fdi, first.ffp);
+        bend = gi(f.block_start, fb, 0) + gi(f.block_len, fb, 0);
+        u0 = if mf_is_untouched_rebuild_field(f, en, fc, first.fld, ffp) then 1 else 0;
+        g = loop j {
+            initial .lds = [first.fld];
+            initial .dups = [anchor];
+            initial .fps = [ffp];
+            initial .mhi = shl(1, 16 + ffp);
+            initial .bpm = shl(1, ffp);
+            initial .uc = u0;
+            while anchor + 1 + j < bend;
+            ci = anchor + 1 + j;
+            (ok2, b2, ld2, ba2, fp2, dm2) = fs_can_steal_dup(f, en, fc, dup, drp, vblk, us, ci);
+            if ok2
+                && b2 == fb
+                && ba2 == fba
+                && fp2 < MF_K[#max_fp]
+                && bitAnd(bpm, shl(1, fp2)) == 0
+                && !fs_can_reach_exit_avoid(f, b2, dm2)
+                && can_join_batch(f, fba, anchor, ld2, ci, fp2) {
+                du = if mf_is_untouched_rebuild_field(f, en, fc, ld2, fp2) then 1 else 0;
+                (lds', dups', fps', mhi', bpm', uc') = (
+                    lds.push(ld2),
+                    dups.push(ci),
+                    fps.push(fp2),
+                    bitOr(mhi, shl(1, 16 + fp2)),
+                    bitOr(bpm, shl(1, fp2)),
+                    uc + du,
+                );
+            };
+        };
+        MultiStealBatch(
+            blk: fb,
+            ba: fba,
+            anchor:,
+            lds: g.lds,
+            dups: g.dups,
+            fps: g.fps,
+            mask_hi: g.mhi,
+            batch_pm: g.bpm,
+            untouched_cnt: g.uc,
+        )
+    }
+}
+
+local build_batch_maps(f: IrFunc, batch: MultiStealBatch, vblk: [int], emit_n: int) -> (
+    [int],
+    [int],
+    [int],
+    [int],
+) {
+    (n, sb, anc) = (f.ops.len, batch.blk, batch.anchor);
+    hl = loop k {
+        initial .hlds: [int] = [];
+        initial .hfps: [int] = [];
+        initial .del = fill_ints(n, 0);
+        while k < batch.dups.len;
+        (ld, di, fp) = (gi(batch.lds, k, -1), gi(batch.dups, k, -1), gi(batch.fps, k, 0));
+        d1 = si(del, di, 1);
+        if ld > anc && gi(vblk, ld, -1) == sb {
+            (hlds', hfps', del') = (hlds.push(ld), hfps.push(fp), si(d1, ld, 1));
+        } else {
+            del' = d1;
+        };
+    };
+    vm0 = loop i {
+        initial .m = fill_ints(n, -1);
+        while i < anc;
+        m' = si(m, i, i);
+    }.m;
+    vm1 = loop h {
+        initial .m = vm0;
+        while h < hl.hlds.len;
+        m' = si(m, gi(hl.hlds, h, 0), anc + h);
+    }.m;
+    vm2 = loop i {
+        initial .m = vm1;
+        initial .cur = anc + hl.hlds.len + emit_n;
+        while anc + i < n;
+        idx = anc + i;
+        if gi(hl.del, idx, 0) == 0 {
+            (m', cur') = (si(m, idx, cur), cur + 1);
+        };
+    }.m;
+    (vm2, hl.del, hl.hlds, hl.hfps)
+}
+
+local emit_hoisted_loads(acc0: IrFunc, s_ba: int, hfps: [int]) -> IrFunc = loop h {
+    initial .a = acc0;
+    while h < hfps.len;
+    (a', _) = fs_emit_raw(a, IR[#load_i64], s_ba, 0, 0, gi(hfps, h, 0) * MF_K[#wb]);
+}.a;
+
+local push_filtered_tail(
+    f: IrFunc,
+    vm: [int],
+    del: [int],
+    a0: IrFunc,
+    lo: int,
+    hi: int,
+    sb: int,
+    delta: int,
+) -> IrFunc = loop j {
+    initial .a = a0;
+    while lo + j < hi;
+    idx = lo + j;
+    if gi(del, idx, 0) == 0 {
+        a' = fs_push_rng_d(f, vm, a, idx, idx + 1, sb, delta);
+    };
+}.a;
+
+/// Emits a zero-branch direct batch steal for a statically unique `S1_KIND_BOX` [batch].
+mf_emit_batch_direct(f: IrFunc, vblk: [int], batch: MultiStealBatch, nw: int, clear_all: bool) -> IrFunc {
+    (k_cnt, sb, anc) = (batch.fps.len, batch.blk, batch.anchor);
+    emit_n = k_cnt + (if clear_all then 3 else 5);
+    (vm, del, _, hfps) = build_batch_maps(f, batch, vblk, emit_n);
+    s_ba = gi(vm, batch.ba, batch.ba);
+    loop b {
+        initial .acc = rc_clear_ops(f) with { block_start = [], block_len = [] };
+        while b < f.num_blocks;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        a2 = if b != sb { fs_push_rng_d(f, vm, acc, bs, bs + bl, sb, 0) } else {
+            h0 = emit_hoisted_loads(fs_push_rng_d(f, vm, acc, bs, anc, sb, 0), s_ba, hfps);
+            (h1, v_z0) = fs_emit_raw(h0, IR[#const_i64], 0, 0, 0, 0);
+            h2 = loop k {
+                initial .a = h1;
+                while k < k_cnt;
+                (a', _) = fs_emit_raw(a, IR[#store_i64], s_ba, v_z0, 0, gi(batch.fps, k, 0) * MF_K[#wb]);
+            }.a;
+            h3 = if clear_all {
+                (q1, v_cm) = fs_emit_raw(h2, IR[#const_i64], 0, 0, 0, bitOr(shl(nw, 3), MF_K[#kind_box]));
+                (q2, _) = fs_emit_raw(q1, IR[#store_i64], s_ba, v_cm, 0, MF_K[#meta_off]);
+                q2
+            } else {
+                (q1, v_mt) = fs_emit_raw(h2, IR[#load_i64], s_ba, 0, 0, MF_K[#meta_off]);
+                (q2, v_bt) = fs_emit_raw(q1, IR[#const_i64], 0, 0, 0, batch.mask_hi);
+                (q3, v_nm) = fs_emit_raw(q2, IR[#xor], v_mt, v_bt, 0, 0);
+                (q4, _) = fs_emit_raw(q3, IR[#store_i64], s_ba, v_nm, 0, MF_K[#meta_off]);
+                q4
+            };
+            push_filtered_tail(f, vm, del, h3, anc, bs + bl, sb, 0)
+        };
+        acc' = a2 with {
+            block_start = a2.block_start.push(ns),
+            block_len = a2.block_len.push(a2.ops.len - ns),
+        };
+    }.acc
+}
+
+local emit_diamond_body(h0: IrFunc, dup: int, vm: [int], batch: MultiStealBatch, s_ba: int) -> (
+    IrFunc,
+    int,
+    int,
+    int,
+) {
+    (sb, mhi) = (batch.blk, batch.mask_hi);
+    (h1, v_rc) = fs_emit_raw(h0, IR[#load_i64], s_ba, 0, 0, MF_K[#rc_off]);
+    (h2, v_c1) = fs_emit_raw(h1, IR[#const_i64], 0, 0, 0, 1);
+    (h3, v_mt) = fs_emit_raw(h2, IR[#load_i64], s_ba, 0, 0, MF_K[#meta_off]);
+    (h4, v_mk) = fs_emit_raw(h3, IR[#const_i64], 0, 0, 0, bitOr(7, mhi));
+    (h5, v_mv) = fs_emit_raw(h4, IR[#and], v_mt, v_mk, 0, 0);
+    (h6, v_wt) = fs_emit_raw(h5, IR[#const_i64], 0, 0, 0, bitOr(MF_K[#kind_box], mhi));
+    (h7, v_z0) = fs_emit_raw(h6, IR[#const_i64], 0, 0, 0, 0);
+    (h8, v_d1) = fs_emit_raw(h7, IR[#xor], v_rc, v_c1, 0, 0);
+    (h9, v_d2) = fs_emit_raw(h8, IR[#xor], v_mv, v_wt, 0, 0);
+    (h10, v_or) = fs_emit_raw(h9, IR[#or], v_d1, v_d2, 0, 0);
+    (h11, v_ok) = fs_emit_raw(h10, IR[#cmp], v_or, v_z0, CC[#e], 0);
+    (h12, _) = fs_emit_raw(h11, IR[#br_if], v_ok, sb + 1, sb + 2, 0);
+    s1 = h12.ops.len;
+    t1 = loop k {
+        initial .a = h12;
+        while k < batch.fps.len;
+        (a', _) = fs_emit_raw(a, IR[#store_i64], s_ba, v_z0, 0, gi(batch.fps, k, 0) * MF_K[#wb]);
+    }.a;
+    (t2, v_bt) = fs_emit_raw(t1, IR[#const_i64], 0, 0, 0, mhi);
+    (t3, v_nm) = fs_emit_raw(t2, IR[#xor], v_mt, v_bt, 0, 0);
+    (t4, _) = fs_emit_raw(t3, IR[#store_i64], s_ba, v_nm, 0, MF_K[#meta_off]);
+    (t5, _) = fs_emit_raw(t4, IR[#jmp], sb + 3, 0, 0, 0);
+    s2 = t5.ops.len;
+    d1 = loop k {
+        initial .a = t5;
+        while k < batch.lds.len;
+        ld_v = gi(vm, gi(batch.lds, k, 0), 0);
+        a0 = a with { call_args = a.call_args.push(ld_v) };
+        (a', _) = fs_emit_raw(a0, IR[#call], dup, a.call_args.len, 1, IR_RC_DUP_INLINE);
+    }.a;
+    (d2, _) = fs_emit_raw(d1, IR[#jmp], sb + 3, 0, 0, 0);
+    (d2, s1, s2, d2.ops.len)
+}
+
+/// Emits a single-guard inline `rc == 1` batch steal diamond for [batch] on [f].
+mf_emit_batch_diamond(f: IrFunc, dup: int, vblk: [int], batch: MultiStealBatch) -> IrFunc {
+    (k_cnt, sb, anc) = (batch.fps.len, batch.blk, batch.anchor);
+    emit_n = 2 * k_cnt + 17;
+    (vm, del, _, hfps) = build_batch_maps(f, batch, vblk, emit_n);
+    s_ba = gi(vm, batch.ba, batch.ba);
+    loop b {
+        initial .acc = rc_clear_ops(f) with { num_blocks = 0, block_start = [], block_len = [] };
+        while b < f.num_blocks;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        if b != sb {
+            a2 = fs_push_rng_d(f, vm, acc, bs, bs + bl, sb, 3);
+            acc' = a2 with {
+                num_blocks = a2.num_blocks + 1,
+                block_start = a2.block_start.push(ns),
+                block_len = a2.block_len.push(a2.ops.len - ns),
+            };
+        } else {
+            h0 = emit_hoisted_loads(fs_push_rng_d(f, vm, acc, bs, anc, sb, 3), s_ba, hfps);
+            (d2, s1, s2, s3) = emit_diamond_body(h0, dup, vm, batch, s_ba);
+            tl = push_filtered_tail(f, vm, del, d2, anc, bs + bl, sb, 3);
+            acc' = tl with {
+                num_blocks = tl.num_blocks + 4,
+                block_start = tl.block_start.push(ns).push(s1).push(s2).push(s3),
+                block_len = tl.block_len.push(s1 - ns).push(s2 - s1).push(s3 - s2).push(tl.ops.len - s3),
+            };
+        };
+    }.acc
+}

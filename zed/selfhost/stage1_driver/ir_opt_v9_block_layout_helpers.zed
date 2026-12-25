@@ -1,0 +1,418 @@
+//! Wave O29 cross-target branch-probability & loop-header alignment helpers for
+//! `zed/selfhost/stage1_driver/ir_opt_v9_block_layout.zed`.
+//!
+//! Pure module (`PortCaps = []`). Provides CFG successor/CSR-predecessor extraction, natural-loop analysis,
+//! cold-block classification across Error/Trap, COW, and BigInt slow paths, Wu-Larus static
+//! branch-probability and block-frequency estimation, and cross-target (`#x64`, `#arm64`, `#wasm`) hot
+//! loop-header alignment planning.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, ir_is_call};
+import ir_dom.{DomTree, ir_dom_dominates};
+import stage1_driver.s1_types.{atom_tag_id};
+
+/// Cross-target lowering architecture selector for basic-block layout and loop-header alignment.
+type LayoutTarget = #x64 | #arm64 | #wasm;
+
+/// Named integer constants for cold-kind tiers, static branch probabilities (permille), and alignment.
+V9_K = {
+    #none -> -1,
+    #cold_call_flag -> 5,
+    #ck_hot -> 0,
+    #ck_cow -> 1,
+    #ck_bigint -> 2,
+    #ck_error -> 3,
+    #ck_prop -> 4,
+    #prob_scale -> 1000,
+    #prob_cold -> 20,
+    #prob_hot_vs_cold -> 980,
+    #prob_loop_stay -> 900,
+    #prob_loop_exit -> 100,
+    #prob_ret -> 350,
+    #prob_cont -> 650,
+    #prob_half -> 500,
+    #freq_entry -> 1000,
+    #freq_loop_mul -> 8,
+    #freq_cap -> 1000000,
+    #freq_hot_hdr_32 -> 4000,
+    #align_none -> 1,
+    #align_16 -> 16,
+    #align_32 -> 32,
+    #max_pad_16 -> 15,
+    #max_pad_32 -> 31,
+    #x64_inst_bytes -> 5,
+    #arm64_inst_bytes -> 4,
+};
+
+/// Extracted CFG successor and CSR predecessor adjacency tables for one `IrFunc`.
+struct CfgGraphV9 { nb: int, s0: [int], s1: [int], p_off: [int], p_csr: [int] }
+
+/// Natural-loop analysis result over a reducible CFG.
+struct LoopInfoV9 { is_hdr: [int], depth: [int], ihdr: [int], ohdr: [int] }
+
+/// Static Wu-Larus branch probabilities (`0..=1000` permille) and propagated block frequencies.
+struct ProbModelV9 { prob_s0: [int], prob_s1: [int], freq: [int] }
+
+local str_match_at(s: Utf8String, pat: Utf8String, off: int) -> bool = off >= 0
+    && off + pat.byte_len <= s.byte_len
+    && loop i {
+        initial .ok = true;
+        while i < pat.byte_len && ok;
+        ok' = s.byte_at(off + i) == pat.byte_at(i);
+    }.ok;
+
+local has_prefix(s: Utf8String, p: Utf8String) -> bool = str_match_at(s, p, 0);
+
+local has_suffix(s: Utf8String, p: Utf8String) -> bool = str_match_at(s, p, s.byte_len - p.byte_len);
+
+local ERR_EXACT = "|s1_arr_get_checked|s1_arr_set_checked|s1_arr_set_checked_rc|"
+    ++ "s1_str_byte_at_checked|s1_f64_from_bits|s1_const_cache_put|";
+
+local COW_EXACT = "|s1_arr_set|s1_arr_set_rc|s1_arr_get|s1_arr_clone|s1_arr_grow|"
+    ++ "s1_arr_realloc|s1_map_rehash|s1_str_concat|";
+
+local BIGINT_EXACT = "|s1_int_bitand|s1_int_bitor|s1_int_bitxor|s1_int_shl|s1_int_shr|";
+
+/// Classifies an external runtime symbol into `V9_K[#ck_hot | #ck_cow | #ck_bigint | #ck_error]`.
+classify_sym_cold_kind(nm: Utf8String) -> int = if nm.byte_len == 0 {
+    V9_K[#ck_hot]
+} else if ERR_EXACT.contains("|" ++ nm ++ "|")
+    || has_prefix(nm, "s1_trap")
+    || has_prefix(nm, "s1_panic")
+    || has_prefix(nm, "s1_stderr_")
+    || has_prefix(nm, "s1_bounds_")
+    || has_prefix(nm, "s1_err_")
+    || has_prefix(nm, "s1_div_by_zero") { V9_K[#ck_error] } else if has_prefix(nm, "s1_bi_")
+    || has_prefix(nm, "s1_bigint_")
+    || BIGINT_EXACT.contains("|" ++ nm ++ "|")
+    || has_prefix(nm, "s1_int_") && has_suffix(nm, "_slow") { V9_K[#ck_bigint] } else if COW_EXACT.contains(
+    "|" ++ nm ++ "|",
+)
+    || has_prefix(nm, "s1_arr_cow")
+    || has_prefix(nm, "s1_arr_clone")
+    || has_prefix(nm, "s1_arr_realloc")
+    || has_prefix(nm, "s1_bytes_cow")
+    || has_prefix(nm, "s1_bytes_clone")
+    || has_prefix(nm, "s1_str_cow")
+    || has_prefix(nm, "s1_map_cow")
+    || has_prefix(nm, "s1_set_cow")
+    || has_prefix(nm, "s1_cow_")
+    || has_prefix(nm, "s1_rc_slow")
+    || has_prefix(nm, "s1_rc_drop_slow") { V9_K[#ck_cow] } else { V9_K[#ck_hot] };
+
+local ext_name_v9(ext_names: [Utf8String], fn_cnt: int, sym: int) -> Utf8String = if sym >= fn_cnt
+    && sym - fn_cnt < ext_names.len then ext_names[sym - fn_cnt] else "";
+
+/// Builds CSR predecessor lists `(offs, csr)` from successor arrays `(s0, s1)`.
+local build_preds_csr_v9(nb: int, s0: [int], s1: [int]) -> ([int], [int]) {
+    cnt = loop b {
+        initial .c = fill_ints(nb + 1, 0);
+        while b < nb;
+        (t0, t1) = (gi(s0, b, V9_K[#none]), gi(s1, b, V9_K[#none]));
+        c1 = if t0 >= 0 then si(c, t0 + 1, gi(c, t0 + 1, 0) + 1) else c;
+        c' = if t1 >= 0 then si(c1, t1 + 1, gi(c1, t1 + 1, 0) + 1) else c1;
+    }.c;
+    offs = loop v {
+        initial .o = cnt;
+        while v < nb;
+        o' = si(o, v + 1, gi(o, v + 1, 0) + gi(o, v, 0));
+    }.o;
+    csr = loop b {
+        initial .t = fill_ints(gi(offs, nb, 0), V9_K[#none]);
+        initial .cur = for i in 0..<offs.len { gi(offs, i, 0) };
+        while b < nb;
+        (t0, t1) = (gi(s0, b, V9_K[#none]), gi(s1, b, V9_K[#none]));
+        p0 = if t0 >= 0 then gi(cur, t0, 0) else V9_K[#none];
+        (ta, ca) = if t0 >= 0 then (si(t, p0, b), si(cur, t0, p0 + 1)) else (t, cur);
+        p1 = if t1 >= 0 then gi(ca, t1, 0) else V9_K[#none];
+        (t', cur') = if t1 >= 0 then (si(ta, p1, b), si(ca, t1, p1 + 1)) else (ta, ca);
+    }.t;
+    (offs, csr)
+}
+
+/// Extracts outgoing block successors `(s0, s1)` and CSR predecessors for every basic block in [irf].
+extract_cfg_v9(irf: IrFunc) -> CfgGraphV9 {
+    (nb, n) = (irf.num_blocks, irf.ops.len);
+    st = loop b {
+        initial .s0 = fill_ints(nb, V9_K[#none]);
+        initial .s1 = fill_ints(nb, V9_K[#none]);
+        while b < nb;
+        (bs, bl) = (gi(irf.block_start, b, 0), gi(irf.block_len, b, 0));
+        if bl > 0 && bs >= 0 && bs + bl <= n {
+            ti = bs + bl - 1;
+            op = gi(irf.ops, ti, V9_K[#none]);
+            if op == IR[#jmp] {
+                tgt = gi(irf.a0, ti, V9_K[#none]);
+                s0' = if tgt >= 0 && tgt < nb then si(s0, b, tgt) else s0;
+            } else if op == IR[#br_if] {
+                (t0, t1) = (gi(irf.a1, ti, V9_K[#none]), gi(irf.a2, ti, V9_K[#none]));
+                s0' = if t0 >= 0 && t0 < nb then si(s0, b, t0) else s0;
+                s1' = if t1 >= 0 && t1 < nb && t1 != t0 then si(s1, b, t1) else s1;
+            };
+        };
+    };
+    (p_off, p_csr) = build_preds_csr_v9(nb, st.s0, st.s1);
+    CfgGraphV9(nb:, s0: st.s0, s1: st.s1, p_off:, p_csr:)
+}
+
+local mark_nat_loop_v9(cfg: CfgGraphV9, dom: DomTree, h: int, depth0: [int], ihdr0: [int], ohdr0: [int]) -> (
+    [int],
+    [int],
+    [int],
+) {
+    (lo0, hi0) = (gi(cfg.p_off, h, 0), gi(cfg.p_off, h + 1, 0));
+    wl0 = loop k {
+        initial .q: [int] = [];
+        while lo0 + k < hi0;
+        pr = gi(cfg.p_csr, lo0 + k, V9_K[#none]);
+        q' = if pr >= 0 && pr < cfg.nb && pr != h && ir_dom_dominates(dom, h, pr) then q.push(pr) else q;
+    }.q;
+    bfs = loop {
+        initial .vis = si(fill_ints(cfg.nb, 0), h, 1);
+        initial .wl = wl0;
+        initial .hd = 0;
+        while hd < wl.len;
+        (cur, hd') = (gi(wl, hd, V9_K[#none]), hd + 1);
+        if cur >= 0 && cur < cfg.nb && gi(vis, cur, 1) == 0 {
+            vis' = si(vis, cur, 1);
+            (lo, hi) = (gi(cfg.p_off, cur, 0), gi(cfg.p_off, cur + 1, 0));
+            wl' = loop k {
+                initial .q = wl;
+                while lo + k < hi;
+                pr = gi(cfg.p_csr, lo + k, V9_K[#none]);
+                q' = if pr >= 0 && pr < cfg.nb && gi(vis, pr, 1) == 0 then q.push(pr) else q;
+            }.q;
+        };
+    }.vis;
+    upd = loop b {
+        initial .dp = depth0;
+        initial .ih = ihdr0;
+        while b < cfg.nb;
+        (dp', ih') = if gi(bfs, b, 0) == 1 then (si(dp, b, gi(dp, b, 0) + 1), si(ih, b, h)) else (dp, ih);
+    };
+    (upd.dp, upd.ih, si(ohdr0, h, gi(ihdr0, h, V9_K[#none])))
+}
+
+/// Computes natural-loop headers, loop depths, and inner/outer header links in dominator order.
+analyze_loops_v9(cfg: CfgGraphV9, dom: DomTree) -> LoopInfoV9 {
+    hdrs = loop u {
+        initial .ih = fill_ints(cfg.nb, 0);
+        initial .bt = fill_ints(cfg.nb + 1, V9_K[#none]);
+        while u < cfg.nb;
+        (t0, t1) = (gi(cfg.s0, u, V9_K[#none]), gi(cfg.s1, u, V9_K[#none]));
+        (ih1, bt1) = if t0 >= 0 && ir_dom_dominates(dom, t0, u) {
+            (si(ih, t0, 1), si(bt, gi(dom.tin, t0, 0), t0))
+        } else { (ih, bt) };
+        (ih', bt') = if t1 >= 0 && ir_dom_dominates(dom, t1, u) {
+            (si(ih1, t1, 1), si(bt1, gi(dom.tin, t1, 0), t1))
+        } else { (ih1, bt1) };
+    };
+    res = loop k {
+        initial .depth = fill_ints(cfg.nb, 0);
+        initial .ihdr = fill_ints(cfg.nb, V9_K[#none]);
+        initial .ohdr = fill_ints(cfg.nb, V9_K[#none]);
+        while k < cfg.nb;
+        h = gi(hdrs.bt, k + 1, V9_K[#none]);
+        if h >= 0 {
+            (depth', ihdr', ohdr') = mark_nat_loop_v9(cfg, dom, h, depth, ihdr, ohdr);
+        };
+    };
+    LoopInfoV9(is_hdr: hdrs.ih, depth: res.depth, ihdr: res.ihdr, ohdr: res.ohdr)
+}
+
+local is_err_atom_vreg_v9(irf: IrFunc, v: int, tags: [int]) -> bool = v >= 0
+    && v < irf.ops.len
+    && gi(irf.ops, v, V9_K[#none]) == IR[#const_i64]
+    && {
+        im = gi(irf.imm, v, 0);
+        loop k {
+            initial .hit = false;
+            while k < tags.len && !hit;
+            hit' = im == gi(tags, k, -1);
+        }.hit
+    };
+
+local merge_cold_tier(a: int, b: int) -> int = if b > a then b else a;
+
+local propagate_cold_v9(cfg: CfgGraphV9, lp: LoopInfoV9, cold0: [int]) -> [int] = loop rd {
+    initial .c = cold0;
+    initial .chg = true;
+    while rd < 4 && chg;
+    step = loop b {
+        initial .cc = c;
+        initial .did = false;
+        while b < cfg.nb;
+        (lo, hi) = (gi(cfg.p_off, b, 0), gi(cfg.p_off, b + 1, 0));
+        if b > 0 && gi(lp.is_hdr, b, 0) == 0 && gi(cc, b, 0) == 0 {
+            all_p = hi > lo
+                && loop k {
+                    initial .ok = true;
+                    while lo + k < hi && ok;
+                    pr = gi(cfg.p_csr, lo + k, V9_K[#none]);
+                    ok' = pr >= 0 && gi(cc, pr, 0) != 0;
+                }.ok;
+            (t0, t1) = (gi(cfg.s0, b, V9_K[#none]), gi(cfg.s1, b, V9_K[#none]));
+            all_s = t0 >= 0 && gi(cc, t0, 0) != 0 && (t1 < 0 || gi(cc, t1, 0) != 0);
+            if all_p || all_s {
+                (cc', did') = (si(cc, b, V9_K[#ck_prop]), true);
+            };
+        };
+    };
+    (c', chg') = (step.cc, step.did);
+}.c;
+
+/// Classifies every basic block into hot (`0`), COW (`1`), BigInt (`2`), Error (`3`), or propagated cold
+/// (`4`); entry block `0` and loop headers are always pinned hot.
+classify_blocks_v9(
+    irf: IrFunc,
+    fn_cnt: int,
+    ext_names: [Utf8String],
+    cfg: CfgGraphV9,
+    lp: LoopInfoV9,
+) -> [int] {
+    tags = [
+        atom_tag_id("outOfBounds"),
+        atom_tag_id("notFound"),
+        atom_tag_id("divByZero"),
+        atom_tag_id("notFinite"),
+        atom_tag_id("overflow"),
+        atom_tag_id("invalidArg"),
+    ];
+    base = loop b {
+        initial .ck = fill_ints(cfg.nb, V9_K[#ck_hot]);
+        while b < cfg.nb;
+        if b > 0 && gi(lp.is_hdr, b, 0) == 0 {
+            (bs, bl) = (gi(irf.block_start, b, 0), gi(irf.block_len, b, 0));
+            tier = loop k {
+                initial .best = V9_K[#ck_hot];
+                while k < bl;
+                idx = bs + k;
+                (op, im, sym) = (gi(irf.ops, idx, V9_K[#none]), gi(irf.imm, idx, 0), gi(irf.a0, idx, -1));
+                t_flag = if ir_is_call(op) && im == V9_K[#cold_call_flag] { V9_K[#ck_error] } else {
+                    V9_K[#ck_hot]
+                };
+                t_sym = if (op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call])
+                    && sym >= fn_cnt { classify_sym_cold_kind(ext_name_v9(ext_names, fn_cnt, sym)) } else {
+                    V9_K[#ck_hot]
+                };
+                t_ret = if (op == IR[#ret] || op == IR[#ret_word]) && is_err_atom_vreg_v9(irf, sym, tags) {
+                    V9_K[#ck_error]
+                } else { V9_K[#ck_hot] };
+                best' = merge_cold_tier(merge_cold_tier(best, t_flag), merge_cold_tier(t_sym, t_ret));
+            }.best;
+            if tier != V9_K[#ck_hot] {
+                ck' = si(ck, b, tier);
+            };
+        };
+    }.ck;
+    propagate_cold_v9(cfg, lp, base)
+}
+
+local is_ret_block(irf: IrFunc, b: int) -> bool {
+    (bs, bl) = (gi(irf.block_start, b, 0), gi(irf.block_len, b, 0));
+    if bl <= 0 { false } else {
+        op = gi(irf.ops, bs + bl - 1, V9_K[#none]);
+        op == IR[#ret] || op == IR[#ret_word] || op == IR[#tail_call] || op == IR[#tail_call_indirect]
+    }
+}
+
+/// Computes static Wu-Larus edge probabilities (`0..=1000` permille) and propagated block frequencies.
+estimate_branch_probs_v9(
+    irf: IrFunc,
+    cfg: CfgGraphV9,
+    lp: LoopInfoV9,
+    cold: [int],
+    dom: DomTree,
+) -> ProbModelV9 {
+    edges = loop b {
+        initial .p0 = fill_ints(cfg.nb, 0);
+        initial .p1 = fill_ints(cfg.nb, 0);
+        while b < cfg.nb;
+        (t0, t1) = (gi(cfg.s0, b, V9_K[#none]), gi(cfg.s1, b, V9_K[#none]));
+        if t0 >= 0 && t1 < 0 {
+            p0' = si(p0, b, V9_K[#prob_scale]);
+        } else if t0 >= 0 && t1 >= 0 {
+            (c0, c1) = (gi(cold, t0, 0) != 0, gi(cold, t1, 0) != 0);
+            (db, d0, d1) = (gi(lp.depth, b, 0), gi(lp.depth, t0, 0), gi(lp.depth, t1, 0));
+            (bk0, bk1) = (ir_dom_dominates(dom, t0, b), ir_dom_dominates(dom, t1, b));
+            w0 = if c0 && !c1 { V9_K[#prob_cold] } else if !c0 && c1 { V9_K[#prob_hot_vs_cold] } else if bk0
+                && !bk1 { V9_K[#prob_loop_stay] } else if !bk0 && bk1 { V9_K[#prob_loop_exit] } else if db > 0
+                && d0 >= db
+                && d1 < db { V9_K[#prob_loop_stay] } else if db > 0 && d1 >= db && d0 < db {
+                V9_K[#prob_loop_exit]
+            } else if is_ret_block(irf, t0) && !is_ret_block(irf, t1) {
+                V9_K[#prob_ret]
+            } else if !is_ret_block(irf, t0) && is_ret_block(irf, t1) { V9_K[#prob_cont] } else {
+                V9_K[#prob_half]
+            };
+            (p0', p1') = (si(p0, b, w0), si(p1, b, V9_K[#prob_scale] - w0));
+        };
+    };
+    freq = loop b {
+        initial .fr = fill_ints(cfg.nb, 0);
+        while b < cfg.nb;
+        base = if gi(cold, b, 0) != 0 { 20 } else { V9_K[#freq_entry] };
+        dp = gi(lp.depth, b, 0);
+        mul = loop d {
+            initial .m = base;
+            while d < dp && m < V9_K[#freq_cap];
+            nxt = m * V9_K[#freq_loop_mul];
+            m' = if nxt > V9_K[#freq_cap] then V9_K[#freq_cap] else nxt;
+        }.m;
+        fr' = si(fr, b, mul);
+    }.fr;
+    ProbModelV9(prob_s0: edges.p0, prob_s1: edges.p1, freq:)
+}
+
+/// Returns `(align_bytes, max_pad_bytes)` for a block on [target] given loop header status, depth, and freq.
+target_loop_align_bytes(target: LayoutTarget, is_hdr: bool, is_cold: bool, depth: int, freq: int) -> (
+    int,
+    int,
+) = if !is_hdr || is_cold { (V9_K[#align_none], 0) } else {
+    match target {
+        #x64 -> if depth >= 2 || freq >= V9_K[#freq_hot_hdr_32] {
+            (V9_K[#align_32], V9_K[#max_pad_32])
+        } else { (V9_K[#align_16], V9_K[#max_pad_16]) },
+        #arm64 -> (V9_K[#align_16], V9_K[#max_pad_16]),
+        #wasm -> (V9_K[#align_none], 0),
+    }
+};
+
+/// Computes per-block alignment requirements (`block_align[new_b]`), aligned header count, and estimated pad
+/// bytes across `#x64`, `#arm64`, and `#wasm` for an ordered `IrFunc`.
+compute_loop_align_plan(
+    out_fn: IrFunc,
+    order: [int],
+    lp: LoopInfoV9,
+    cold: [int],
+    freq: [int],
+    target: LayoutTarget,
+) -> ([int], int, int) {
+    inst_sz = match target { #x64 -> V9_K[#x64_inst_bytes], #arm64 -> V9_K[#arm64_inst_bytes], #wasm -> 1 };
+    st = loop nb_i {
+        initial .al = fill_ints(out_fn.num_blocks, V9_K[#align_none]);
+        initial .hdrs = 0;
+        initial .pads = 0;
+        initial .pc = 0;
+        while nb_i < out_fn.num_blocks;
+        ob = gi(order, nb_i, nb_i);
+        (ab, mp) = target_loop_align_bytes(
+            target,
+            gi(lp.is_hdr, ob, 0) != 0,
+            gi(cold, ob, 0) != 0,
+            gi(lp.depth, ob, 0),
+            gi(freq, ob, 0),
+        );
+        rem = if ab > 1 then pc mod ab else 0;
+        raw_pad = if rem == 0 then 0 else ab - rem;
+        pad = if ab > 1 && raw_pad <= mp then raw_pad else 0;
+        bl_bytes = gi(out_fn.block_len, nb_i, 0) * inst_sz;
+        al' = si(al, nb_i, ab);
+        hdrs' = hdrs + (if ab > 1 then 1 else 0);
+        pads' = pads + pad;
+        pc' = pc + pad + bl_bytes;
+    };
+    (st.al, st.hdrs, st.pads)
+}

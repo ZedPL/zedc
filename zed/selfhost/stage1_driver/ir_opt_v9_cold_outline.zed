@@ -1,0 +1,419 @@
+//! Wave O29 fail-closed cross-target Low-ZIR cold slow-path annotation and stub-outlining pass for
+//! `zed/selfhost/stage1_driver/`.
+//!
+//! Pure module (`PortCaps = []`). Identifies cold slow-path blocks across BigInt overflow, OOB/trap abort, RC
+//! slow drop, and COW clone paths; annotates eligible cold calls with `IR_COLD_CALL` (`imm = 5`) so x64,
+//! ARM64, and WASM register allocators never spill hot loop registers for cold stubs; outlines cold blocks to
+//! the function tail in reducible-RPO order while keeping block `0` fixed and hot loops contiguous; emits a
+//! cross-target [ColdOutlinePlan]; skips `@cryptosafe` functions verbatim; and gates fail-closed on
+//! `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, ir_is_call};
+import ir_dom.{ir_build_dom_tree};
+import ir_validate.{ir_validate};
+import stage1_driver.ir_opt_v9_cold_outline_helpers.{
+    COLD_KIND,
+    COLD_TARGET,
+    CO_K,
+    ColdOutlineCfg,
+    ColdOutlinePlan,
+    ColdOutlineStats,
+    co_analyze_cfg,
+    co_can_annotate_cold_call,
+    co_classify_cold_sym,
+    co_compute_outlined_order,
+    co_ext_name,
+    co_rebuild_outlined_ir,
+    cold_outline_plan_empty,
+    cold_outline_stats_add,
+    cold_outline_stats_zero,
+};
+import stage1_driver.s1_types.{atom_tag_id};
+
+local is_err_atom_vreg(irf: IrFunc, v: int, tags: [int]) -> bool = v >= 0
+    && v < irf.ops.len
+    && gi(irf.ops, v, CO_K[#none]) == IR[#const_i64]
+    && {
+        im = gi(irf.imm, v, 0);
+        im == gi(tags, 0, CO_K[#none])
+            || im == gi(tags, 1, CO_K[#none])
+            || im == gi(tags, 2, CO_K[#none])
+            || im == gi(tags, 3, CO_K[#none])
+    };
+
+local is_inline_rc_imm(op: int, im: int) -> bool = op == IR[#call]
+    && (im == CO_K[#rc_dup_flag] || im == CO_K[#rc_drop_flag] || im == CO_K[#int_rc_guard_flag]);
+
+local block_has_hot_call(irf: IrFunc, fn_cnt: int, ext_names: [Utf8String], b: int) -> bool {
+    (bs, bl) = (gi(irf.block_start, b, 0), gi(irf.block_len, b, 0));
+    loop k {
+        initial .hot = false;
+        while k < bl && !hot;
+        idx = bs + k;
+        (op, im, sym) = (gi(irf.ops, idx, CO_K[#none]), gi(irf.imm, idx, 0), gi(irf.a0, idx, CO_K[#none]));
+        if ir_is_call(op) || op == IR[#tail_call] || op == IR[#tail_call_indirect] {
+            is_cold_mark = ir_is_call(op) && im == CO_K[#cold_call_flag];
+            is_ext_cold = (op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call])
+                && sym >= fn_cnt
+                && co_classify_cold_sym(co_ext_name(ext_names, fn_cnt, sym)) != COLD_KIND[#hot];
+            if !is_cold_mark && !is_ext_cold && !is_inline_rc_imm(op, im) {
+                hot' = true;
+            };
+        };
+    }.hot
+}
+
+/// Scans basic block [b] and returns its direct [COLD_KIND] classification (`#hot` if not a cold stub).
+local classify_single_block(
+    irf: IrFunc,
+    fn_cnt: int,
+    ext_names: [Utf8String],
+    cfg: ColdOutlineCfg,
+    tags: [int],
+    b: int,
+) -> int {
+    if b <= 0 || gi(cfg.is_hdr, b, 0) != 0 { COLD_KIND[#hot] } else {
+        (bs, bl) = (gi(irf.block_start, b, 0), gi(irf.block_len, b, 0));
+        sc = loop k {
+            initial .kind = COLD_KIND[#hot];
+            initial .has_hot = false;
+            while k < bl;
+            idx = bs + k;
+            (op, im, sym) = (
+                gi(irf.ops, idx, CO_K[#none]),
+                gi(irf.imm, idx, 0),
+                gi(irf.a0, idx, CO_K[#none]),
+            );
+            is_ret_err = (op == IR[#ret] || op == IR[#ret_word]) && is_err_atom_vreg(irf, sym, tags);
+            if is_ret_err {
+                kind' = COLD_KIND[#oob_abort];
+            } else if ir_is_call(op) || op == IR[#tail_call] || op == IR[#tail_call_indirect] {
+                sk = if (op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call]) && sym >= fn_cnt {
+                    co_classify_cold_sym(co_ext_name(ext_names, fn_cnt, sym))
+                } else { COLD_KIND[#hot] };
+                rc_slow = op == IR[#call] && (im == CO_K[#rc_drop_flag] || im == CO_K[#int_rc_guard_flag]);
+                pre_cold = ir_is_call(op) && im == CO_K[#cold_call_flag];
+                eff_k = if sk != COLD_KIND[#hot] { sk } else if rc_slow {
+                    COLD_KIND[#rc_slow_drop]
+                } else if pre_cold { COLD_KIND[#transitive_cold] } else { COLD_KIND[#hot] };
+                if eff_k != COLD_KIND[#hot] {
+                    if kind == COLD_KIND[#hot] || eff_k == COLD_KIND[#oob_abort] {
+                        kind' = eff_k;
+                    };
+                } else if !is_inline_rc_imm(op, im) {
+                    has_hot' = true;
+                };
+            };
+        };
+        cond_entered = gi(cfg.br_preds, b, 0) >= 1 && gi(cfg.non_br_preds, b, 0) == 0;
+        if sc.kind == COLD_KIND[#oob_abort] { COLD_KIND[#oob_abort] } else if sc.kind != COLD_KIND[#hot]
+            && cond_entered
+            && !sc.has_hot { sc.kind } else { COLD_KIND[#hot] }
+    }
+}
+
+/// Propagates `#transitive_cold` across blocks whose predecessors or successors are all cold.
+local propagate_cold_kinds(
+    irf: IrFunc,
+    fn_cnt: int,
+    ext_names: [Utf8String],
+    cfg: ColdOutlineCfg,
+    cold0: [int],
+) -> [int] {
+    nb = irf.num_blocks;
+    loop rd {
+        initial .c = cold0;
+        initial .chg = true;
+        while rd < CO_K[#prop_rounds] && chg;
+        step = loop b {
+            initial .cc = c;
+            initial .did = false;
+            while b < nb;
+            (lo, hi) = (gi(cfg.p_off, b, 0), gi(cfg.p_off, b + 1, 0));
+            if b > 0 && gi(cfg.is_hdr, b, 0) == 0 && gi(cc, b, 0) == COLD_KIND[#hot] {
+                all_p = hi > lo
+                    && loop k {
+                        initial .ok = true;
+                        while lo + k < hi && ok;
+                        pr = gi(cfg.p_csr, lo + k, CO_K[#none]);
+                        ok' = pr >= 0 && gi(cc, pr, 0) != COLD_KIND[#hot];
+                    }.ok;
+                (t0, t1) = (gi(cfg.s0, b, CO_K[#none]), gi(cfg.s1, b, CO_K[#none]));
+                all_s = t0 >= 0
+                    && gi(cc, t0, 0) != COLD_KIND[#hot]
+                    && (t1 < 0 || gi(cc, t1, 0) != COLD_KIND[#hot])
+                    && !block_has_hot_call(irf, fn_cnt, ext_names, b);
+                if all_p || all_s {
+                    (cc', did') = (si(cc, b, COLD_KIND[#transitive_cold]), true);
+                };
+            };
+        };
+        (c', chg') = (step.cc, step.did);
+    }.c
+}
+
+/// Classifies every basic block in [irf] into a [COLD_KIND] category; entry `0` and loop headers stay hot.
+local classify_cold_blocks(irf: IrFunc, fn_cnt: int, ext_names: [Utf8String], cfg: ColdOutlineCfg) -> [int] {
+    nb = irf.num_blocks;
+    tags = [
+        atom_tag_id("outOfBounds"),
+        atom_tag_id("notFound"),
+        atom_tag_id("divByZero"),
+        atom_tag_id("notFinite"),
+    ];
+    base = loop b {
+        initial .ck = fill_ints(nb, COLD_KIND[#hot]);
+        while b < nb;
+        k = classify_single_block(irf, fn_cnt, ext_names, cfg, tags, b);
+        ck' = if k != COLD_KIND[#hot] then si(ck, b, k) else ck;
+    }.ck;
+    propagate_cold_kinds(irf, fn_cnt, ext_names, cfg, base)
+}
+
+/// Annotates all eligible calls inside cold blocks of [irf] with `IR_COLD_CALL` (`imm = 5`).
+local annotate_cold_calls(irf: IrFunc, fn_cnt: int, cold_kind: [int]) -> (IrFunc, int) {
+    nb = irf.num_blocks;
+    res = loop b {
+        initial .imm = irf.imm;
+        initial .cnt = 0;
+        while b < nb;
+        if gi(cold_kind, b, 0) != COLD_KIND[#hot] {
+            (bs, bl) = (gi(irf.block_start, b, 0), gi(irf.block_len, b, 0));
+            blk_end = bs + bl;
+            inn = loop k {
+                initial .im = imm;
+                initial .mc = cnt;
+                while k < bl;
+                idx = bs + k;
+                if co_can_annotate_cold_call(irf, fn_cnt, blk_end, idx) {
+                    (im', mc') = (si(im, idx, CO_K[#cold_call_flag]), mc + 1);
+                };
+            };
+            (imm', cnt') = (inn.im, inn.mc);
+        };
+    };
+    if res.cnt == 0 then (irf, 0) else (irf with { imm = res.imm }, res.cnt)
+}
+
+local block_calls_all_preserving(irf: IrFunc, b: int) -> bool {
+    (bs, bl) = (gi(irf.block_start, b, 0), gi(irf.block_len, b, 0));
+    loop k {
+        initial .ok = true;
+        while k < bl && ok;
+        idx = bs + k;
+        (op, im) = (gi(irf.ops, idx, CO_K[#none]), gi(irf.imm, idx, 0));
+        if ir_is_call(op) {
+            ok' = im == CO_K[#cold_call_flag] || is_inline_rc_imm(op, im);
+        };
+    }.ok
+}
+
+local block_rejoin_target(irf: IrFunc, cold_kind: [int], b: int) -> int {
+    (bs, bl) = (gi(irf.block_start, b, 0), gi(irf.block_len, b, 0));
+    if bl <= 0 { CO_K[#none] } else {
+        ti = bs + bl - 1;
+        op = gi(irf.ops, ti, CO_K[#none]);
+        if op == IR[#jmp] {
+            tgt = gi(irf.a0, ti, CO_K[#none]);
+            if tgt >= 0 && tgt < irf.num_blocks && gi(cold_kind, tgt, 0) == COLD_KIND[#hot] { tgt } else {
+                CO_K[#none]
+            }
+        } else { CO_K[#none] }
+    }
+}
+
+/// Builds a cross-target [ColdOutlinePlan] describing cold edges, stub blocks, and regalloc preservation.
+local build_cold_outline_plan(out_fn: IrFunc, new_ck: [int]) -> ColdOutlinePlan {
+    nb = out_fn.num_blocks;
+    split = loop {
+        initial .sp = nb;
+        while sp > 0 && gi(new_ck, sp - 1, 0) != COLD_KIND[#hot];
+        sp' = sp - 1;
+    }.sp;
+    edges = loop b {
+        initial .es: [int] = [];
+        initial .ed: [int] = [];
+        initial .ek: [int] = [];
+        while b < nb;
+        if gi(new_ck, b, 0) == COLD_KIND[#hot] {
+            (bs, bl) = (gi(out_fn.block_start, b, 0), gi(out_fn.block_len, b, 0));
+            if bl > 0 {
+                ti = bs + bl - 1;
+                op = gi(out_fn.ops, ti, CO_K[#none]);
+                (t0, t1) = if op == IR[#jmp] { (gi(out_fn.a0, ti, CO_K[#none]), CO_K[#none]) } else if op
+                    == IR[#br_if] { (gi(out_fn.a1, ti, CO_K[#none]), gi(out_fn.a2, ti, CO_K[#none])) } else {
+                    (CO_K[#none], CO_K[#none])
+                };
+                k0 = if t0 >= 0 && t0 < nb then gi(new_ck, t0, 0) else COLD_KIND[#hot];
+                (es1, ed1, ek1) = if k0 != COLD_KIND[#hot] { (es.push(b), ed.push(t0), ek.push(k0)) } else {
+                    (es, ed, ek)
+                };
+                k1 = if t1 >= 0 && t1 < nb && t1 != t0 then gi(new_ck, t1, 0) else COLD_KIND[#hot];
+                (es', ed', ek') = if k1 != COLD_KIND[#hot] {
+                    (es1.push(b), ed1.push(t1), ek1.push(k1))
+                } else { (es1, ed1, ek1) };
+            };
+        };
+    };
+    stubs = loop b {
+        initial .sb: [int] = [];
+        initial .sr: [int] = [];
+        initial .sp: [int] = [];
+        while b < nb;
+        if gi(new_ck, b, 0) != COLD_KIND[#hot] {
+            (sb', sr', sp') = (
+                sb.push(b),
+                sr.push(block_rejoin_target(out_fn, new_ck, b)),
+                sp.push(if block_calls_all_preserving(out_fn, b) then 1 else 0),
+            );
+        };
+    };
+    ColdOutlinePlan(
+        cold_split_idx: split,
+        block_cold_kind: new_ck,
+        cold_edge_src: edges.es,
+        cold_edge_dst: edges.ed,
+        cold_edge_kind: edges.ek,
+        stub_blk: stubs.sb,
+        stub_rejoin: stubs.sr,
+        stub_preserves_regs: stubs.sp,
+    )
+}
+
+/// Returns `true` iff basic block [blk] is classified as an outlined cold stub in [plan].
+cold_block_is_outlined(plan: ColdOutlinePlan, blk: int) -> bool = blk >= 0
+    && blk < plan.block_cold_kind.len
+    && gi(plan.block_cold_kind, blk, 0) != COLD_KIND[#hot];
+
+/// Returns `true` iff CFG edge `[src] -> [dst]` is recorded as a cold edge in [plan].
+cold_edge_is_outlined(plan: ColdOutlinePlan, src: int, dst: int) -> bool = loop k {
+    initial .hit = false;
+    while k < plan.cold_edge_src.len && !hit;
+    hit' = gi(plan.cold_edge_src, k, CO_K[#none]) == src && gi(plan.cold_edge_dst, k, CO_K[#none]) == dst;
+}.hit;
+
+/// Returns `true` iff hot loop registers are preserved without spilling across cold edge `[src] -> [dst]` for
+/// backend [target] (`COLD_TARGET[#x64]`, `COLD_TARGET[#arm64]`, or `COLD_TARGET[#wasm]`).
+cold_edge_preserves_hot_regs(plan: ColdOutlinePlan, target: int, src: int, dst: int) -> bool {
+    tgt_ok = target == COLD_TARGET[#x64] || target == COLD_TARGET[#arm64] || target == COLD_TARGET[#wasm];
+    if !tgt_ok || !cold_edge_is_outlined(plan, src, dst) { false } else {
+        loop k {
+            initial .ok = false;
+            while k < plan.stub_blk.len && !ok;
+            if gi(plan.stub_blk, k, CO_K[#none]) == dst {
+                ok' = gi(plan.stub_preserves_regs, k, 0) == 1
+                    || dst >= plan.cold_split_idx && gi(plan.stub_rejoin, k, CO_K[#none]) == CO_K[#none];
+            };
+        }.ok
+    }
+}
+
+local build_stats(
+    transformed: int,
+    new_ck: [int],
+    outlined: int,
+    calls_ann: int,
+    plan: ColdOutlinePlan,
+) -> ColdOutlineStats {
+    cnt = loop b {
+        initial .tot = 0;
+        initial .bi = 0;
+        initial .oo = 0;
+        initial .rc = 0;
+        initial .cw = 0;
+        while b < new_ck.len;
+        k = gi(new_ck, b, 0);
+        if k != COLD_KIND[#hot] {
+            (tot', bi', oo', rc', cw') = (
+                tot + 1,
+                bi + (if k == COLD_KIND[#bigint_overflow] then 1 else 0),
+                oo + (if k == COLD_KIND[#oob_abort] then 1 else 0),
+                rc + (if k == COLD_KIND[#rc_slow_drop] then 1 else 0),
+                cw + (if k == COLD_KIND[#cow_clone] then 1 else 0),
+            );
+        };
+    };
+    ColdOutlineStats(
+        fns_transformed: transformed,
+        cold_blocks_found: cnt.tot,
+        cold_blocks_outlined: outlined,
+        cold_calls_annotated: calls_ann,
+        cold_edges_annotated: plan.cold_edge_src.len,
+        bigint_stubs: cnt.bi,
+        oob_stubs: cnt.oo,
+        rc_drop_stubs: cnt.rc,
+        cow_clone_stubs: cnt.cw,
+        fns_skipped_cryptosafe: 0,
+    )
+}
+
+/// Runs the fail-closed Wave O29 cold slow-path annotation and stub-outlining pass on one `IrFunc` [irf].
+optimize_cold_outline_fn(irf: IrFunc, fn_cnt: int, ext_names: [Utf8String]) -> (
+    IrFunc,
+    ColdOutlinePlan,
+    ColdOutlineStats,
+) {
+    nb = irf.num_blocks;
+    if irf.cryptosafe {
+        (irf, cold_outline_plan_empty(nb), cold_outline_stats_zero() with { fns_skipped_cryptosafe = 1 })
+    } else if irf.ops.len == 0 || nb <= 1 {
+        (irf, cold_outline_plan_empty(nb), cold_outline_stats_zero())
+    } else {
+        match ir_build_dom_tree(irf) {
+            #invalidIr -> (irf, cold_outline_plan_empty(nb), cold_outline_stats_zero()),
+            dom -> {
+                cfg = co_analyze_cfg(irf, dom);
+                ck = classify_cold_blocks(irf, fn_cnt, ext_names, cfg);
+                (f_ann, n_ann) = annotate_cold_calls(irf, fn_cnt, ck);
+                order = co_compute_outlined_order(nb, cfg, dom, ck);
+                reordered = order.len == nb
+                    && loop i {
+                        initial .diff = false;
+                        while i < nb && !diff;
+                        diff' = gi(order, i, i) != i;
+                    }.diff;
+                (out_fn, new_ck, n_out) = if reordered {
+                    (rf, bmap) = co_rebuild_outlined_ir(f_ann, order);
+                    nc = loop i {
+                        initial .a = fill_ints(nb, COLD_KIND[#hot]);
+                        while i < nb;
+                        a' = si(a, i, gi(ck, gi(order, i, i), COLD_KIND[#hot]));
+                    }.a;
+                    mo = loop ob {
+                        initial .c = 0;
+                        while ob < nb;
+                        nb_i = gi(bmap, ob, ob);
+                        c' = c + (if gi(ck, ob, 0) != COLD_KIND[#hot] && nb_i > ob then 1 else 0);
+                    }.c;
+                    (rf, nc, mo)
+                } else { (f_ann, ck, 0) };
+                plan = build_cold_outline_plan(out_fn, new_ck);
+                changed = if n_ann > 0 || reordered then 1 else 0;
+                st = build_stats(changed, new_ck, n_out, n_ann, plan);
+                if changed == 0 { (irf, plan, st) } else if ir_validate(out_fn) is [int] {
+                    (out_fn, plan, st)
+                } else { (irf, cold_outline_plan_empty(nb), cold_outline_stats_zero()) }
+            },
+        }
+    }
+}
+
+/// Runs [optimize_cold_outline_fn] across every `IrFunc` in [irs], returning `(outs, plans, stats)`.
+optimize_cold_outline_workspace(irs: [IrFunc], fn_cnt: int, ext_names: [Utf8String]) -> (
+    [IrFunc],
+    [ColdOutlinePlan],
+    ColdOutlineStats,
+) {
+    res = loop i {
+        initial .outs: [IrFunc] = [];
+        initial .plans: [ColdOutlinePlan] = [];
+        initial .tot = cold_outline_stats_zero();
+        while i < irs.len;
+        (ofn, pl, st) = optimize_cold_outline_fn(irs[i], fn_cnt, ext_names);
+        (outs', plans', tot') = (outs.push(ofn), plans.push(pl), cold_outline_stats_add(tot, st));
+    };
+    (res.outs, res.plans, res.tot)
+}

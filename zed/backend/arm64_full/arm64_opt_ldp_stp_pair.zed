@@ -1,0 +1,327 @@
+//! ARM64 `LDP`/`STP` adjacent 64-bit load/store and prologue/epilogue callee-saved spill pair fusion
+//! (`PortCaps = []`), preserving `@cryptosafe` functions verbatim.
+
+import arm64_opt_ldp_stp_pair_helpers.{
+    PairFusionCand,
+    PairFusionStats,
+    PairImageResult,
+    PairOptConfig,
+    PairRejectReason,
+    PairStreamResult,
+    bump_pair_stats,
+    can_hop_intervening,
+    check_adj_pair_insts,
+    check_sp_writeback_pair,
+    pair_empty_stats,
+    pair_opt_default_config,
+    stream_has_dit,
+};
+import consts.{A64_ENC, A64_OP, A64_REG, a64_op_is_direct_branch};
+import decode.{decode_word, invalid_inst};
+import encode.{ArmInst, encode_inst, mk_inst, words_to_bytes};
+import isa_tiers.{fill_i, gi, set_i};
+import lower.{Arm64UnitImage};
+import lower_ops.{emit_epilogue_ex, emit_prologue, emit_w};
+import neon_slp_ldp.{LDP_STP_LIM, enc_ldp_d_off, enc_stp_d_off};
+import regalloc.{RegAllocResult};
+
+local struct PassOut { words: [int], o2n: [int], stats: PairFusionStats }
+
+local gi_inst(xs: [ArmInst], i: int) -> ArmInst = xs[i] else #outOfBounds -> @sentinel invalid_inst();
+
+/// Decodes [words] and builds branch-target (`btgt`) and relocation-site (`rbar`) barrier bitmaps.
+local decode_and_mark_barriers(words: [int], reloc_offs: [int]) -> ([ArmInst], [int], [int]) {
+    n = words.len;
+    st = loop i {
+        initial .ds: [ArmInst] = [];
+        initial .btgt = fill_i(n, 0);
+        while i < n;
+        d = decode_word(gi(words, i, -1));
+        ti = i + d.imm div A64_ENC[#insn_bytes];
+        ds*.push(d);
+        btgt' = if a64_op_is_direct_branch(d.op) && ti >= 0 && ti < n then set_i(btgt, ti, 1) else btgt;
+    };
+    rbar = loop k {
+        initial .rb = fill_i(n, 0);
+        while k < reloc_offs.len;
+        ri = gi(reloc_offs, k, -1) div A64_ENC[#insn_bytes];
+        rb' = if ri >= 0 && ri < n then set_i(rb, ri, 1) else rb;
+    }.rb;
+    (st.ds, st.btgt, rbar)
+}
+
+/// Remaps direct PC-relative branches (`B`, `BL`, `B.cond`, `CBZ`, `CBNZ`) after stream compaction.
+local remap_branches(out: [int], src: [int], o2n: [int], old_n: int) -> [int] = if out.len == old_n {
+    out
+} else {
+    loop k {
+        initial .res: [int] = [];
+        while k < out.len;
+        w = gi(out, k, -1);
+        d = decode_word(w);
+        ot = gi(src, k, k) + d.imm div A64_ENC[#insn_bytes];
+        nt = if ot < 0 then ot else if ot <= old_n then gi(o2n, ot, out.len) else ot + (out.len - old_n);
+        rw = if a64_op_is_direct_branch(d.op) then encode_inst(
+            mk_inst(d.op, d.rd, d.rn, 0, 0, (nt - k) * A64_ENC[#insn_bytes], d.cond, d.shift),
+        ) else -1;
+        res*.push(if rw >= 0 then rw else w);
+    }.res
+};
+
+/// Remaps byte-offset tables (`reloc_offs`, `patch_offs`) through old-to-new word-index map [o2n].
+local remap_byte_offs(offs: [int], o2n: [int], new_n: int) -> [int] = loop k {
+    initial .out: [int] = [];
+    while k < offs.len;
+    oi = gi(offs, k, 0) div A64_ENC[#insn_bytes];
+    ni = if oi >= 0 && oi < o2n.len then gi(o2n, oi, new_n) else oi;
+    out*.push(ni * A64_ENC[#insn_bytes]);
+}.out;
+
+/// Composes two old-to-new word-index maps (`o2n2[o2n1[i]]`).
+local compose_o2n(o2n1: [int], o2n2: [int], new_n: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < o2n1.len;
+    mid = gi(o2n1, i, o2n2.len - 1);
+    out*.push(if mid >= 0 && mid < o2n2.len then gi(o2n2, mid, new_n) else new_n);
+}.out;
+
+/// Checks adjacent pair (`LDR`/`STR` or `SP` writeback) at `(i0, i1)`, preserving specific rejections.
+local check_adj_or_wb(i0: ArmInst, i1: ArmInst, cfg: PairOptConfig) -> PairFusionCand | PairRejectReason {
+    match check_adj_pair_insts(i0, i1, cfg) {
+        (c is PairFusionCand) -> c,
+        rej -> if cfg.fuse_sp_writeback {
+            match check_sp_writeback_pair(i0, i1) {
+                (wb is PairFusionCand) -> wb,
+                #writebackHazard -> #writebackHazard,
+                _ -> rej,
+            }
+        } else { rej },
+    }
+}
+
+/// Checks whether `(i, i+2)` can fuse across independent intervening instruction `i+1`.
+local try_hop_cand(
+    insts: [ArmInst],
+    btgt: [int],
+    rbar: [int],
+    i: int,
+    n: int,
+    cfg: PairOptConfig,
+    wb_only: bool,
+) -> PairFusionCand | PairRejectReason {
+    can_hop = !wb_only
+        && cfg.allow_window_hop
+        && i + 2 < n
+        && gi(rbar, i, 0) == 0
+        && gi(rbar, i + 1, 0) == 0
+        && gi(rbar, i + 2, 0) == 0
+        && gi(btgt, i + 1, 0) == 0
+        && gi(btgt, i + 2, 0) == 0;
+    if can_hop && can_hop_intervening(gi_inst(insts, i + 1), gi_inst(insts, i), gi_inst(insts, i + 2)) {
+        check_adj_pair_insts(gi_inst(insts, i), gi_inst(insts, i + 2), cfg)
+    } else { #notPairable }
+}
+
+/// Runs one linear fusion sweep over [words] (adjacent pairs, optional 1-slot hop, optional SP writeback).
+local run_pair_sweep(
+    words: [int],
+    reloc_offs: [int],
+    cfg: PairOptConfig,
+    s0: PairFusionStats,
+    wb_only: bool,
+) -> PassOut {
+    n = words.len;
+    (insts, btgt, rbar) = decode_and_mark_barriers(words, reloc_offs);
+    st = loop {
+        initial i = 0;
+        initial .out: [int] = [];
+        initial .src: [int] = [];
+        initial .o2n = fill_i(n + 1, 0);
+        initial .stats = s0;
+        while i < n;
+        cur = out.len;
+        can_adj = i + 1 < n && gi(rbar, i, 0) == 0 && gi(rbar, i + 1, 0) == 0 && gi(btgt, i + 1, 0) == 0;
+        adj_c = if !can_adj { #notPairable } else if wb_only {
+            check_sp_writeback_pair(gi_inst(insts, i), gi_inst(insts, i + 1))
+        } else { check_adj_or_wb(gi_inst(insts, i), gi_inst(insts, i + 1), cfg) };
+        match adj_c {
+            (c is PairFusionCand) -> {
+                o2n' = set_i(set_i(o2n, i, cur), i + 1, cur);
+                out*.push(c.word);
+                src*.push(i);
+                stats' = bump_pair_stats(stats, c, false);
+                i' = i + 2;
+            },
+            _ -> match try_hop_cand(insts, btgt, rbar, i, n, cfg, wb_only) {
+                (c is PairFusionCand) -> {
+                    is_ld = c.kind == #ldpOff || c.kind == #ldpDOff;
+                    mw = gi(words, i + 1, -1);
+                    if is_ld {
+                        out*.push(c.word);
+                        out*.push(mw);
+                        src*.push(i);
+                        src*.push(i + 1);
+                        o2n' = set_i(set_i(set_i(o2n, i, cur), i + 1, cur + 1), i + 2, cur);
+                    } else {
+                        out*.push(mw);
+                        out*.push(c.word);
+                        src*.push(i + 1);
+                        src*.push(i + 2);
+                        o2n' = set_i(set_i(set_i(o2n, i, cur), i + 1, cur), i + 2, cur + 1);
+                    };
+                    stats' = bump_pair_stats(stats, c, true);
+                    i' = i + 3;
+                },
+                _ -> {
+                    o2n' = set_i(o2n, i, cur);
+                    out*.push(gi(words, i, -1));
+                    src*.push(i);
+                    i' = i + 1;
+                },
+            },
+        };
+    };
+    o2n_f = set_i(st.o2n, n, st.out.len);
+    PassOut(words: remap_branches(st.out, st.src, o2n_f, n), o2n: o2n_f, stats: st.stats)
+}
+
+/// Checks whether two raw 32-bit instruction words `(w0, w1)` can fuse into `LDP`/`STP`.
+arm64_check_ldp_stp_pair(w0: int, w1: int, cfg: PairOptConfig) -> PairFusionCand | PairRejectReason {
+    check_adj_or_wb(decode_word(w0), decode_word(w1), cfg)
+}
+
+/// Internal driver returning both compacted words and final `o2n` word-index map.
+local opt_words_with_map(words: [int], reloc_offs: [int], cryptosafe: bool, cfg: PairOptConfig) -> PassOut {
+    id_o2n = loop i {
+        initial .m: [int] = [];
+        while i <= words.len;
+        m*.push(i);
+    }.m;
+    if cryptosafe { PassOut(words:, o2n: id_o2n, stats: pair_empty_stats(true)) } else {
+        (insts, _, _) = decode_and_mark_barriers(words, []);
+        if stream_has_dit(insts) { PassOut(words:, o2n: id_o2n, stats: pair_empty_stats(true)) } else {
+            p1 = run_pair_sweep(words, reloc_offs, cfg, pair_empty_stats(false), false);
+            if cfg.fuse_sp_writeback && p1.words.len < words.len {
+                r1 = remap_byte_offs(reloc_offs, p1.o2n, p1.words.len);
+                p2 = run_pair_sweep(p1.words, r1, cfg, p1.stats, true);
+                PassOut(words: p2.words, o2n: compose_o2n(p1.o2n, p2.o2n, p2.words.len), stats: p2.stats)
+            } else { p1 }
+        }
+    }
+}
+
+/// Optimizes a 32-bit AArch64 instruction stream with relocation barriers and explicit config. Preserves
+/// `@cryptosafe` streams (and any stream containing `MSR DIT`) verbatim.
+arm64_opt_ldp_stp_words_ex(
+    words: [int],
+    reloc_offs: [int],
+    cryptosafe: bool,
+    cfg: PairOptConfig,
+) -> PairStreamResult {
+    p = opt_words_with_map(words, reloc_offs, cryptosafe, cfg);
+    PairStreamResult(words: p.words, stats: p.stats)
+}
+
+/// Optimizes a 32-bit AArch64 instruction stream using [pair_opt_default_config].
+arm64_opt_ldp_stp_words(words: [int], cryptosafe: bool) -> PairStreamResult {
+    arm64_opt_ldp_stp_words_ex(words, [], cryptosafe, pair_opt_default_config())
+}
+
+/// Optimizes a compiled [Arm64UnitImage], remapping direct branches, `reloc_offs`, `patch_offs`, `code`, and
+/// `rodata_base`. Preserves `@cryptosafe` and error images (`status != 0`) verbatim.
+arm64_opt_ldp_stp_image(img: Arm64UnitImage, cryptosafe: bool, cfg: PairOptConfig) -> PairImageResult {
+    if img.status != 0 || cryptosafe {
+        PairImageResult(image: img, stats: pair_empty_stats(cryptosafe))
+    } else {
+        p = opt_words_with_map(img.words, img.reloc_offs, false, cfg);
+        if p.stats.skipped_cryptosafe || p.stats.saved_words == 0 {
+            PairImageResult(image: img, stats: p.stats)
+        } else {
+            new_n = p.words.len;
+            new_rodata_base = (new_n * A64_ENC[#insn_bytes] + A64_ENC[#imm12_mask])
+                div A64_ENC[#page_size]
+                * A64_ENC[#page_size];
+            img2 = img with {
+                words = p.words,
+                code = words_to_bytes(p.words),
+                rodata_base = new_rodata_base,
+                reloc_offs = remap_byte_offs(img.reloc_offs, p.o2n, new_n),
+                patch_offs = remap_byte_offs(img.patch_offs, p.o2n, new_n),
+            };
+            PairImageResult(image: img2, stats: p.stats)
+        }
+    }
+}
+
+/// Emits paired `STP`/`STR` (or `LDP`/`LDR`) saves/restores for callee-saved GPR or FP registers.
+local emit_callee_regs_paired(
+    ws: [int],
+    regs: [int],
+    base_off: int,
+    is_fp: bool,
+    is_load: bool,
+    allow_pair: bool,
+) -> [int] {
+    sp = A64_REG[#sp];
+    s8 = A64_ENC[#word_bytes];
+    def_r = if is_fp then A64_REG[#simd_callee_lo] else A64_REG[#callee_saved_lo];
+    s_op = if is_fp { if is_load then A64_OP[#ldr_d_uoff] else A64_OP[#str_d_uoff] } else {
+        if is_load then A64_OP[#ldr_uoff] else A64_OP[#str_uoff]
+    };
+    loop {
+        initial k = 0;
+        initial .out = ws;
+        while k < regs.len;
+        off = base_off + k * s8;
+        r0 = gi(regs, k, def_r);
+        r1 = if k + 1 < regs.len then gi(regs, k + 1, def_r) else -1;
+        can_p = allow_pair
+            && k + 1 < regs.len
+            && off >= LDP_STP_LIM[#min]
+            && off <= LDP_STP_LIM[#max]
+            && (!is_load || r0 != r1);
+        if can_p {
+            pw = if is_fp {
+                if is_load then enc_ldp_d_off(r0, r1, sp, off) else enc_stp_d_off(r0, r1, sp, off)
+            } else {
+                p_op = if is_load then A64_OP[#ldp_off] else A64_OP[#stp_off];
+                encode_inst(mk_inst(p_op, r0, sp, 0, r1, off, 0, 0))
+            };
+            out*.push(pw);
+            k' = k + 2;
+        } else {
+            out' = emit_w(out, mk_inst(s_op, r0, sp, 0, 0, off, 0, 0));
+            k' = k + 1;
+        };
+    }.out
+}
+
+/// Emits a 16-byte-aligned AAPCS64 prologue using `STP` pairs for callee-saved GPRs (and FPs when [fuse_fp]
+/// is `true`). Delegates verbatim to `emit_prologue` when [cryptosafe] is `true`.
+arm64_emit_prologue_paired(ws: [int], ra: RegAllocResult, cryptosafe: bool, fuse_fp: bool) -> [int] {
+    if cryptosafe { emit_prologue(ws, ra, true) } else {
+        ra_hdr = ra with { callee_gprs = [], callee_fps = [] };
+        w0 = emit_prologue(ws, ra_hdr, false);
+        w1 = emit_callee_regs_paired(w0, ra.callee_gprs, ra.save_gpr_off, false, false, true);
+        emit_callee_regs_paired(w1, ra.callee_fps, ra.save_fp_off, true, false, fuse_fp)
+    }
+}
+
+/// Emits an AAPCS64 epilogue using `LDP` pairs for callee-saved FPs (when [fuse_fp]) and GPRs. Delegates
+/// verbatim to `emit_epilogue_ex` when [cryptosafe] is `true`.
+arm64_emit_epilogue_paired(
+    ws: [int],
+    ra: RegAllocResult,
+    cryptosafe: bool,
+    with_ret: bool,
+    keep_gprs: int,
+    scrub_x16: bool,
+    fuse_fp: bool,
+) -> [int] {
+    if cryptosafe { emit_epilogue_ex(ws, ra, true, with_ret, keep_gprs, scrub_x16) } else {
+        w1 = emit_callee_regs_paired(ws, ra.callee_fps, ra.save_fp_off, true, true, fuse_fp);
+        w2 = emit_callee_regs_paired(w1, ra.callee_gprs, ra.save_gpr_off, false, true, true);
+        ra_tail = ra with { callee_gprs = [], callee_fps = [] };
+        emit_epilogue_ex(w2, ra_tail, false, with_ret, keep_gprs, scrub_x16)
+    }
+}

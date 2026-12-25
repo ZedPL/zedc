@@ -1,0 +1,347 @@
+//! Pure-Zed LSP quick-fix engine for `E_EMPTY_STMT` and `W_BLOCK_TRAIL_REC_LIT` plus JSON-RPC 2.0 encoders
+//! for `textDocument/codeAction`, `textDocument/definition`, and `textDocument/hover` (`PortCaps = []`).
+
+import intern.interner.{interner_new};
+import lsp.doc_links_resolve.{DocLinkHover, DocLinkLocation};
+import lsp.quickfix_trail_rec.{scan_trail_rec_lit_fixes};
+import span.types.{file_id_new};
+import syntax.ast.dot_assign.{SyntaxMode};
+import syntax.lexer.{lex_recovering};
+import syntax.lexer.scanner.{utf8_char_at};
+import zedc.core.json_writer.{
+    JsonWriter,
+    jw_begin_field_arr,
+    jw_begin_field_obj,
+    jw_begin_obj,
+    jw_end_arr,
+    jw_end_obj,
+    jw_field_bool,
+    jw_field_int,
+    jw_field_raw,
+    jw_field_str,
+    jw_finish,
+    jw_new,
+};
+import zedc.core.text.{str_slice_bytes_safe};
+
+/// ASCII and UTF-16 constants.
+local QF_K = { #semi -> 59, #lf -> 10, #cr -> 13, #bmp_max -> 65535, #u16_bmp -> 1, #u16_sur -> 2 };
+
+/// Single byte-span text replacement edit emitted inside a [QuickFixAction].
+struct QuickFixEdit { start_byte: int, end_byte: int, new_text: Utf8String }
+
+/// LSP 3.17 quick-fix code action for grammar diagnostics (`E_EMPTY_STMT`, `W_BLOCK_TRAIL_REC_LIT`).
+struct QuickFixAction {
+    title: Utf8String,
+    kind: Utf8String,
+    diagnostic_code: Utf8String,
+    safety: Utf8String,
+    is_preferred: bool,
+    edits: [QuickFixEdit],
+}
+
+/// Diagnostic input record passed into [quickfix_for_diag] or [collect_quickfixes_with_diags].
+struct QuickFixDiag { start_byte: int, end_byte: int, code: Utf8String, message: Utf8String }
+
+/// Converts a UTF-8 [byte_offset] inside [src] into a 0-based UTF-16 `(line, character)` pair.
+byte_offset_to_utf16_lc(src: Utf8String, byte_offset: int) -> (int, int) {
+    bs = src.bytes();
+    limit = min(max(byte_offset, 0), bs.len);
+    st = loop {
+        initial pos = 0;
+        initial .line = 0;
+        initial .col = 0;
+        while pos < limit;
+        (cp, clen) = utf8_char_at(bs, pos);
+        step = if clen > 0 then clen else 1;
+        if pos + step > limit {
+            pos' = limit;
+        } else if cp == QF_K[#lf] {
+            line' = line + 1;
+            col' = 0;
+            pos' = pos + step;
+        } else if cp == QF_K[#cr] {
+            pos' = pos + step;
+        } else {
+            w = if cp > QF_K[#bmp_max] then QF_K[#u16_sur] else QF_K[#u16_bmp];
+            col' = col + w;
+            pos' = pos + step;
+        };
+    };
+    (st.line, st.col)
+}
+
+/// Builds one `E_EMPTY_STMT` `FormatOnly` quick-fix deleting the stray `;` at `[start_byte, end_byte)`.
+local make_empty_stmt_action(start_byte: int, end_byte: int) -> QuickFixAction = QuickFixAction(
+    title: "Delete stray `;`",
+    kind: "quickfix",
+    diagnostic_code: "E_EMPTY_STMT",
+    safety: "FormatOnly",
+    is_preferred: true,
+    edits: [QuickFixEdit(start_byte:, end_byte:, new_text: "")],
+);
+
+/// Builds one `W_BLOCK_TRAIL_REC_LIT` `BehaviorPreserving` quick-fix rewriting `{ f: v }` to `.f = v;`.
+local make_trail_rec_action(
+    start_byte: int,
+    end_byte: int,
+    new_text: Utf8String,
+) -> QuickFixAction = QuickFixAction(
+    title: "Rewrite trailing record literal to dot-exposed fields",
+    kind: "quickfix",
+    diagnostic_code: "W_BLOCK_TRAIL_REC_LIT",
+    safety: "BehaviorPreserving",
+    is_preferred: true,
+    edits: [QuickFixEdit(start_byte:, end_byte:, new_text:)],
+);
+
+/// Lexer-backed detector for all stray empty `;` (`E_EMPTY_STMT`) sites in [src].
+///
+/// Ignores strings, char literals, and `//` / `/* */` comments; flags `;` at start of unit, immediately after
+/// `{`, or immediately after another `;` (including `;;` after `if`/`for`).
+scan_empty_stmt_quickfixes(src: Utf8String) -> [QuickFixAction] {
+    (_, lexed) = lex_recovering(file_id_new(0), src, interner_new());
+    toks = lexed.tokens;
+    loop i {
+        initial .out: [QuickFixAction] = [];
+        while i < toks.len;
+        tok = toks[i];
+        is_stray = if tok.kind is #semi {
+            if i == 0 { true } else {
+                pk = toks[i - 1].kind;
+                pk is #lBrace || pk is #semi
+            }
+        } else { false };
+        if is_stray {
+            out*.push(make_empty_stmt_action(tok.span.start.raw, tok.span.end.raw));
+        };
+    }.out
+}
+
+/// AST-backed detector for all verified `W_BLOCK_TRAIL_REC_LIT` quick-fixes in [src].
+scan_trail_rec_quickfixes(src: Utf8String, mode: SyntaxMode) -> [QuickFixAction] {
+    fixes = scan_trail_rec_lit_fixes(src, mode);
+    loop i {
+        initial .out: [QuickFixAction] = [];
+        while i < fixes.len;
+        fx = fixes[i];
+        out*.push(make_trail_rec_action(fx.start_byte, fx.end_byte, fx.new_text));
+    }.out
+}
+
+/// Finds the first `;` byte offset within `[start_b, end_b]` of [src], or `-1` if absent.
+local find_semi_in_range(src: Utf8String, start_b: int, end_b: int) -> int {
+    bs = src.bytes();
+    lo = min(max(start_b, 0), bs.len);
+    hi = min(max(end_b, lo + 1), bs.len);
+    loop {
+        initial i = lo;
+        initial .hit = -1;
+        while i < hi && hit < 0;
+        if bs[i] == QF_K[#semi] {
+            hit' = i;
+        };
+        i' = i + 1;
+    }.hit
+}
+
+/// Returns the quick-fix action for a single explicit diagnostic [diag], or `#none` if unsupported.
+quickfix_for_diag(src: Utf8String, diag: QuickFixDiag, mode: SyntaxMode) -> QuickFixAction | #none {
+    if diag.code == "E_EMPTY_STMT" {
+        pos = find_semi_in_range(src, diag.start_byte, diag.end_byte);
+        if pos >= 0 then make_empty_stmt_action(pos, pos + 1) else #none
+    } else if diag.code == "W_BLOCK_TRAIL_REC_LIT" {
+        fixes = scan_trail_rec_lit_fixes(src, mode);
+        loop i {
+            initial .hit: QuickFixAction | #none = #none;
+            while i < fixes.len && hit is #none;
+            fx = fixes[i];
+            if fx.start_byte <= diag.end_byte && fx.end_byte >= diag.start_byte {
+                hit' = make_trail_rec_action(fx.start_byte, fx.end_byte, fx.new_text);
+            };
+        }.hit
+    } else { #none }
+}
+
+/// Returns `true` iff any edit in [action] overlaps byte range `[start_byte, end_byte]`.
+local action_overlaps(action: QuickFixAction, start_byte: int, end_byte: int) -> bool = action.edits.any(
+    ed -> ed.start_byte <= end_byte && ed.end_byte >= start_byte,
+);
+
+/// Returns `true` iff [actions] already contains an action with the same code and first-edit span.
+local has_duplicate_action(actions: [QuickFixAction], cand: QuickFixAction) -> bool = if cand.edits.len == 0 {
+    false
+} else {
+    ce = cand.edits[0];
+    actions.any(
+        a -> a.diagnostic_code == cand.diagnostic_code
+            && a.edits.len > 0
+            && a.edits[0].start_byte == ce.start_byte
+            && a.edits[0].end_byte == ce.end_byte,
+    )
+};
+
+/// Collects all `E_EMPTY_STMT` and `W_BLOCK_TRAIL_REC_LIT` quick-fixes overlapping `[start_byte, end_byte]`.
+collect_grammar_quickfixes(
+    src: Utf8String,
+    start_byte: int,
+    end_byte: int,
+    mode: SyntaxMode,
+) -> [QuickFixAction] {
+    empties = scan_empty_stmt_quickfixes(src);
+    trails = scan_trail_rec_quickfixes(src, mode);
+    a1 = loop i {
+        initial .out: [QuickFixAction] = [];
+        while i < empties.len;
+        if action_overlaps(empties[i], start_byte, end_byte) {
+            out*.push(empties[i]);
+        };
+    }.out;
+    loop i {
+        initial .out = a1;
+        while i < trails.len;
+        if action_overlaps(trails[i], start_byte, end_byte) && !has_duplicate_action(out, trails[i]) {
+            out*.push(trails[i]);
+        };
+    }.out
+}
+
+/// Collects deduplicated quick-fixes from explicit [diags] plus source-detected grammar diagnostics.
+collect_quickfixes_with_diags(
+    src: Utf8String,
+    diags: [QuickFixDiag],
+    start_byte: int,
+    end_byte: int,
+    mode: SyntaxMode,
+) -> [QuickFixAction] {
+    from_diags = loop i {
+        initial .out: [QuickFixAction] = [];
+        while i < diags.len;
+        d = diags[i];
+        if d.start_byte <= end_byte && d.end_byte >= start_byte {
+            match quickfix_for_diag(src, d, mode) {
+                #none -> {},
+                act -> if !has_duplicate_action(out, act) {
+                    out*.push(act);
+                },
+            };
+        };
+    }.out;
+    scanned = collect_grammar_quickfixes(src, start_byte, end_byte, mode);
+    loop i {
+        initial .out = from_diags;
+        while i < scanned.len;
+        if !has_duplicate_action(out, scanned[i]) {
+            out*.push(scanned[i]);
+        };
+    }.out
+}
+
+/// Inserts [ed] into [xs] sorted descending by `start_byte` so sequential edits never shift earlier offsets.
+local insert_edit_desc(xs: [QuickFixEdit], ed: QuickFixEdit) -> [QuickFixEdit] {
+    pos = loop {
+        initial .i = 0;
+        while i < xs.len && xs[i].start_byte > ed.start_byte;
+        i' = i + 1;
+    }.i;
+    built = loop i {
+        initial .out: [QuickFixEdit] = [];
+        while i < xs.len;
+        out' = if i == pos then out.push(ed).push(xs[i]) else out.push(xs[i]);
+    }.out;
+    if pos == xs.len then built.push(ed) else built
+}
+
+/// Applies non-overlapping [edits] to [src] in descending byte-offset order and returns the rewritten source.
+apply_quickfix_edits(src: Utf8String, edits: [QuickFixEdit]) -> Utf8String {
+    sorted = loop i {
+        initial .acc: [QuickFixEdit] = [];
+        while i < edits.len;
+        acc' = insert_edit_desc(acc, edits[i]);
+    }.acc;
+    loop i {
+        initial .cur = src;
+        while i < sorted.len;
+        ed = sorted[i];
+        lo = min(max(ed.start_byte, 0), cur.byte_len);
+        hi = min(max(ed.end_byte, lo), cur.byte_len);
+        cur' = str_slice_bytes_safe(cur, 0, lo) ++ ed.new_text ++ str_slice_bytes_safe(cur, hi, cur.byte_len);
+    }.cur
+}
+
+/// Writes one LSP `TextEdit` object for [ed] into [w].
+local write_qf_text_edit(w: JsonWriter, src: Utf8String, ed: QuickFixEdit) -> JsonWriter {
+    (sl, sc) = byte_offset_to_utf16_lc(src, ed.start_byte);
+    (el, ec) = byte_offset_to_utf16_lc(src, max(ed.end_byte, ed.start_byte));
+    w1 = jw_begin_field_obj(jw_begin_obj(w), "range");
+    w2 = jw_end_obj(jw_field_int(jw_field_int(jw_begin_field_obj(w1, "start"), "line", sl), "character", sc));
+    w3 = jw_end_obj(jw_field_int(jw_field_int(jw_begin_field_obj(w2, "end"), "line", el), "character", ec));
+    jw_end_obj(jw_field_str(jw_end_obj(w3), "newText", ed.new_text))
+}
+
+/// Encodes [actions] as an LSP 3.17 `textDocument/codeAction` JSON-RPC 2.0 response string.
+encode_quickfix_code_actions_rpc(
+    id_json: Utf8String,
+    uri: Utf8String,
+    src: Utf8String,
+    actions: [QuickFixAction],
+) -> Utf8String {
+    r0 = jw_field_raw(jw_field_str(jw_begin_obj(jw_new()), "jsonrpc", "2.0"), "id", id_json);
+    w1 = loop i {
+        initial .w = jw_begin_field_arr(r0, "result");
+        while i < actions.len;
+        a = actions[i];
+        a0 = jw_field_bool(
+            jw_field_str(jw_field_str(jw_begin_obj(w), "title", a.title), "kind", a.kind),
+            "isPreferred",
+            a.is_preferred,
+        );
+        a1 = jw_field_str(jw_field_str(a0, "diagnosticCode", a.diagnostic_code), "safety", a.safety);
+        a2 = jw_begin_field_arr(jw_begin_field_obj(jw_begin_field_obj(a1, "edit"), "changes"), uri);
+        a3 = loop ei {
+            initial .ew = a2;
+            while ei < a.edits.len;
+            ew' = write_qf_text_edit(ew, src, a.edits[ei]);
+        }.ew;
+        w' = jw_end_obj(jw_end_obj(jw_end_obj(jw_end_arr(a3))));
+    }.w;
+    jw_finish(jw_end_obj(jw_end_arr(w1)))
+}
+
+/// Encodes a resolved [DocLinkLocation] as an LSP 3.17 `textDocument/definition` JSON-RPC 2.0 response.
+encode_doc_link_def_rpc(
+    id_json: Utf8String,
+    loc: DocLinkLocation | #none,
+    target_src: Utf8String,
+) -> Utf8String {
+    r0 = jw_field_raw(jw_field_str(jw_begin_obj(jw_new()), "jsonrpc", "2.0"), "id", id_json);
+    match loc {
+        #none -> jw_finish(jw_end_obj(jw_field_raw(r0, "result", "null"))),
+        l -> {
+            (sl, sc) = byte_offset_to_utf16_lc(target_src, l.start_byte);
+            (el, ec) = byte_offset_to_utf16_lc(target_src, max(l.end_byte, l.start_byte));
+            w1 = jw_field_str(jw_begin_field_obj(r0, "result"), "uri", l.uri);
+            w2 = jw_begin_field_obj(w1, "range");
+            w3 = jw_end_obj(
+                jw_field_int(jw_field_int(jw_begin_field_obj(w2, "start"), "line", sl), "character", sc),
+            );
+            w4 = jw_end_obj(
+                jw_field_int(jw_field_int(jw_begin_field_obj(w3, "end"), "line", el), "character", ec),
+            );
+            jw_finish(jw_end_obj(jw_end_obj(jw_end_obj(w4))))
+        },
+    }
+}
+
+/// Encodes a resolved [DocLinkHover] as an LSP 3.17 `textDocument/hover` JSON-RPC 2.0 response.
+encode_doc_link_hover_rpc(id_json: Utf8String, hover: DocLinkHover | #none) -> Utf8String {
+    r0 = jw_field_raw(jw_field_str(jw_begin_obj(jw_new()), "jsonrpc", "2.0"), "id", id_json);
+    match hover {
+        #none -> jw_finish(jw_end_obj(jw_field_raw(r0, "result", "null"))),
+        h -> {
+            w1 = jw_begin_field_obj(jw_begin_field_obj(r0, "result"), "contents");
+            w2 = jw_field_str(jw_field_str(w1, "kind", "markdown"), "value", h.markdown);
+            jw_finish(jw_end_obj(jw_end_obj(jw_end_obj(w2))))
+        },
+    }
+}

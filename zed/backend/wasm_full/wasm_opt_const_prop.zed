@@ -1,0 +1,436 @@
+//! WebAssembly 2.0 Constant Folding, Intra-Block Constant Propagation, Algebraic Identity Elimination, and
+//! Power-of-Two Strength Reduction Pass (`zed/backend/wasm_full/wasm_opt_const_prop.zed`, `PortCaps = []`).
+//!
+//! Operates directly on validated WebAssembly 2.0 instruction byte streams to fixpoint:
+//! 1. Constant Folding: evaluates pure `i32`/`i64` unary/binary arithmetic, bitwise, shift, conversion, and
+//!    comparison ops while strictly preserving WebAssembly division/remainder traps.
+//! 2. Intra-Block Constant Propagation: propagates `const -> local.{set,tee} -> local.get` within
+//!    straight-line blocks, conservatively clearing state at every control-flow boundary.
+//! 3. Algebraic Identities: eliminates `x+0`, `x-0`, `x*1`, `x/1`, `x&(-1)`, `x|0`, `x^0`, `x<<0`, `x>>0`,
+//!    commutative left-constant identities, absorbing `x*0`/`x&0`/`x|(-1)`/`x%1`, and same-local `x-x`,
+//!    `x^x`, `x&x`, `x|x`.
+//! 4. Power-of-Two Strength Reduction: rewrites `x * 2^k -> x << k`, `x /u 2^k -> x >>u k`, and
+//!    `x %u 2^k -> x & (2^k - 1)` for `i32`/`i64` while never rewriting signed `div_s`/`rem_s`.
+//! 5. `@cryptosafe` Invariant: skips `@cryptosafe` functions verbatim (byte-for-byte identical output).
+
+import consts.{WASM_OP};
+import leb128.{get_byte};
+import wasm_opt_const_prop_helpers.{
+    CP_BOUNDS,
+    WASM_CP_OP,
+    WasmCpDecErr,
+    WasmCpInst,
+    WasmFoldRes,
+    cp_copy_slice,
+    cp_decode_and_verify,
+    cp_emit_i32_const,
+    cp_emit_i64_const,
+    cp_fold_i32_binary,
+    cp_fold_i32_unary,
+    cp_fold_i64_binary,
+    cp_fold_i64_unary,
+    cp_ints_eq,
+    cp_pow2_mask,
+    cp_pow2_shift,
+    cp_wrap_i32,
+};
+
+/// Fail-closed error atoms returned by `optimize_wasm_const_prop` and `validate_wasm_const_prop_stream`.
+type WasmConstPropErr = WasmCpDecErr;
+
+/// Result of Wasm-level constant folding, propagation, identity, and strength-reduction optimization.
+struct WasmConstPropResult {
+    code: [int],
+    consts_folded: int,
+    consts_propagated: int,
+    identities_eliminated: int,
+    strength_reductions: int,
+    iters: int,
+    branch_depth_ok: bool,
+    untouched_cryptosafe: bool,
+}
+
+/// Local constant-tracking kind tags (`0=unknown`, `1=i32`, `2=i64`) and local table cap.
+local LOC_CFG = { #unknown -> 0, #i32 -> 1, #i64 -> 2, #maxTrackLocals -> 1024 };
+
+/// Straight-line local constant propagation table (`kinds[idx]` + `vals[idx]`).
+local struct LocEnv { kinds: [int], vals: [int] }
+
+/// Same-local algebraic identity classification (`x-x`, `x^x`, `x&x`, `x|x`).
+local type SameLocId = #none | #zeroI32 | #zeroI64 | #keepSelf;
+
+/// Power-of-two strength-reduction plan decoupled from emission.
+local type SrPlan = #noSr
+    | #shlI32(int)
+    | #shlI64(int)
+    | #shrUI32(int)
+    | #shrUI64(int)
+    | #andI32(int)
+    | #andI64(int);
+
+/// One step outcome of the linear instruction-window matcher.
+local struct StepOut { out: [int], env: LocEnv, adv: int, cf: int, cp: int, id: int, sr: int }
+
+/// Accumulated state across one full linear pass over a decoded instruction stream.
+local struct PassOut { code: [int], cf: int, cp: int, id: int, sr: int, changed: bool }
+
+local env_empty() -> LocEnv = LocEnv(kinds: [], vals: []);
+
+local env_kind(e: LocEnv, idx: int) -> int = get_byte(e.kinds, idx, LOC_CFG[#unknown]);
+
+local env_val(e: LocEnv, idx: int) -> int = get_byte(e.vals, idx, 0);
+
+/// Sets local [idx] in [e] to `(kind, val)`, growing dense tracking arrays up to `#maxTrackLocals`.
+local env_set(e: LocEnv, idx: int, kind: int, val: int) -> LocEnv = if idx < 0
+    || idx >= LOC_CFG[#maxTrackLocals] { e } else {
+    grown = loop {
+        initial .ks = e.kinds;
+        initial .vs = e.vals;
+        while ks.len <= idx;
+        ks' = ks.push(LOC_CFG[#unknown]);
+        vs' = vs.push(0);
+    };
+    LocEnv(kinds: grown.ks.set(idx, kind), vals: grown.vs.set(idx, val))
+};
+
+local is_ctrl_boundary(op: int) -> bool = op is int[0x00, 0x02..=0x05, 0x0b..=0x0f];
+
+local is_const_op(op: int) -> bool = op == WASM_OP[#i32Const] || op == WASM_OP[#i64Const];
+
+local is_pure_get(op: int) -> bool = op == WASM_OP[#localGet] || op == WASM_OP[#globalGet];
+
+/// Emits a folded `i32` or `i64` constant onto [buf].
+local emit_fold(buf: [int], res: WasmFoldRes) -> [int] = match res {
+    #foldI32(v) -> cp_emit_i32_const(buf, v),
+    #foldI64(v) -> cp_emit_i64_const(buf, v),
+    #noFold -> buf,
+};
+
+/// Returns `true` iff `(c_op c_val; op)` is a right-hand algebraic identity (`+0`, `-0`, `*1`, `/1`, `&(-1)`,
+/// `|0`, `^0`, `<<0`, `>>s0`, `>>u0`).
+local is_right_identity(c_op: int, c_val: int, op: int) -> bool = if c_op == WASM_OP[#i32Const] {
+    cv = cp_wrap_i32(c_val);
+    cv == 0
+        && (op == WASM_OP[#i32Add]
+            || op == WASM_OP[#i32Sub]
+            || op == WASM_OP[#i32Or]
+            || op == WASM_OP[#i32Xor])
+        || cv == 1 && (op == WASM_OP[#i32Mul] || op == WASM_CP_OP[#i32DivS] || op == WASM_CP_OP[#i32DivU])
+        || cv == -1 && op == WASM_OP[#i32And]
+        || bitAnd(cv, CP_BOUNDS[#i32ShiftMask]) == 0
+            && (op == WASM_OP[#i32Shl] || op == WASM_OP[#i32ShrS] || op == WASM_OP[#i32ShrU])
+} else if c_op == WASM_OP[#i64Const] {
+    c_val == 0
+        && (op == WASM_OP[#i64Add]
+            || op == WASM_OP[#i64Sub]
+            || op == WASM_OP[#i64Or]
+            || op == WASM_OP[#i64Xor])
+        || c_val == 1 && (op == WASM_OP[#i64Mul] || op == WASM_OP[#i64DivS] || op == WASM_OP[#i64DivU])
+        || c_val == -1 && op == WASM_OP[#i64And]
+        || bitAnd(c_val, CP_BOUNDS[#i64ShiftMask]) == 0
+            && (op == WASM_OP[#i64Shl] || op == WASM_OP[#i64ShrS] || op == WASM_OP[#i64ShrU])
+} else { false };
+
+/// Returns `true` iff `(c_op c_val; x; op)` is a commutative left-hand algebraic identity (`0+x`, `1*x`,
+/// `(-1)&x`, `0|x`, `0^x`).
+local is_comm_left_identity(c_op: int, c_val: int, op: int) -> bool = if c_op == WASM_OP[#i32Const] {
+    cv = cp_wrap_i32(c_val);
+    cv == 0 && (op == WASM_OP[#i32Add] || op == WASM_OP[#i32Or] || op == WASM_OP[#i32Xor])
+        || cv == 1 && op == WASM_OP[#i32Mul]
+        || cv == -1 && op == WASM_OP[#i32And]
+} else if c_op == WASM_OP[#i64Const] {
+    c_val == 0 && (op == WASM_OP[#i64Add] || op == WASM_OP[#i64Or] || op == WASM_OP[#i64Xor])
+        || c_val == 1 && op == WASM_OP[#i64Mul]
+        || c_val == -1 && op == WASM_OP[#i64And]
+} else { false };
+
+/// Classifies right-hand absorbing-element operations (`x*0`, `x&0`, `x|(-1)`, `x%u1`, `x%s1`).
+local absorb_right_const(c_op: int, c_val: int, op: int) -> WasmFoldRes = if c_op == WASM_OP[#i32Const] {
+    cv = cp_wrap_i32(c_val);
+    if cv == 0 && (op == WASM_OP[#i32Mul] || op == WASM_OP[#i32And]) then #foldI32(0) else if cv == -1
+        && op == WASM_OP[#i32Or] then #foldI32(-1) else if cv == 1
+        && (op == WASM_CP_OP[#i32RemU] || op == WASM_CP_OP[#i32RemS]) then #foldI32(0) else #noFold
+} else if c_op == WASM_OP[#i64Const] {
+    if c_val == 0 && (op == WASM_OP[#i64Mul] || op == WASM_OP[#i64And]) then #foldI64(0) else if c_val == -1
+        && op == WASM_OP[#i64Or] then #foldI64(-1) else if c_val == 1
+        && (op == WASM_CP_OP[#i64RemU] || op == WASM_OP[#i64RemS]) then #foldI64(0) else #noFold
+} else { #noFold };
+
+/// Classifies commutative left-hand absorbing-element operations (`0*x`, `0&x`, `(-1)|x`).
+local absorb_comm_left(c_op: int, c_val: int, op: int) -> WasmFoldRes = if c_op == WASM_OP[#i32Const] {
+    cv = cp_wrap_i32(c_val);
+    if cv == 0 && (op == WASM_OP[#i32Mul] || op == WASM_OP[#i32And]) then #foldI32(0) else if cv == -1
+        && op == WASM_OP[#i32Or] then #foldI32(-1) else #noFold
+} else if c_op == WASM_OP[#i64Const] {
+    if c_val == 0 && (op == WASM_OP[#i64Mul] || op == WASM_OP[#i64And]) then #foldI64(0) else if c_val == -1
+        && op == WASM_OP[#i64Or] then #foldI64(-1) else #noFold
+} else { #noFold };
+
+/// Classifies same-local algebraic identities (`local.get L; local.get L; op`).
+local classify_same_local(op: int) -> SameLocId = if op == WASM_OP[#i32Sub] || op == WASM_OP[#i32Xor] {
+    #zeroI32
+} else if op == WASM_OP[#i64Sub] || op == WASM_OP[#i64Xor] { #zeroI64 } else if op == WASM_OP[#i32And]
+    || op == WASM_OP[#i32Or]
+    || op == WASM_OP[#i64And]
+    || op == WASM_OP[#i64Or] { #keepSelf } else { #none };
+
+/// Plans power-of-two strength reduction for `mul`, `div_u`, and `rem_u` (`div_s`/`rem_s` are never
+/// rewritten).
+local plan_sr(c_op: int, c_val: int, op: int) -> SrPlan {
+    is64 = c_op == WASM_OP[#i64Const];
+    k = cp_pow2_shift(if is64 then c_val else cp_wrap_i32(c_val), is64);
+    if k < 1 { #noSr } else if !is64 && op == WASM_OP[#i32Mul] { #shlI32(k) } else if is64
+        && op == WASM_OP[#i64Mul] { #shlI64(k) } else if !is64 && op == WASM_CP_OP[#i32DivU] {
+        #shrUI32(k)
+    } else if is64 && op == WASM_OP[#i64DivU] { #shrUI64(k) } else if !is64 && op == WASM_CP_OP[#i32RemU] {
+        #andI32(cp_pow2_mask(k, false))
+    } else if is64 && op == WASM_CP_OP[#i64RemU] { #andI64(cp_pow2_mask(k, true)) } else { #noSr }
+}
+
+/// Emits the strength-reduced shift or bitmask sequence for [plan] onto [buf].
+local emit_sr(buf: [int], plan: SrPlan) -> [int] = match plan {
+    #shlI32(k) -> cp_emit_i32_const(buf, k).push(WASM_OP[#i32Shl]),
+    #shlI64(k) -> cp_emit_i64_const(buf, k).push(WASM_OP[#i64Shl]),
+    #shrUI32(k) -> cp_emit_i32_const(buf, k).push(WASM_OP[#i32ShrU]),
+    #shrUI64(k) -> cp_emit_i64_const(buf, k).push(WASM_OP[#i64ShrU]),
+    #andI32(m) -> cp_emit_i32_const(buf, m).push(WASM_OP[#i32And]),
+    #andI64(m) -> cp_emit_i64_const(buf, m).push(WASM_OP[#i64And]),
+    #noSr -> buf,
+};
+
+local mk_step(out: [int], env: LocEnv, adv: int, cf: int, cp: int, id: int, sr: int) -> StepOut = StepOut(
+    out:,
+    env:,
+    adv:,
+    cf:,
+    cp:,
+    id:,
+    sr:,
+);
+
+/// Attempts 3-instruction constant-fold, same-local, and commutative-left rewrites at `insts[i..i+3]`.
+local try_win3(code: [int], insts: [WasmCpInst], i: int, out: [int], env: LocEnv) -> StepOut | #noMatch {
+    i0 = insts[i];
+    i1 = insts[i + 1];
+    i2 = insts[i + 2];
+    if i0.op == WASM_OP[#i32Const] && i1.op == WASM_OP[#i32Const] {
+        match cp_fold_i32_binary(i2.op, i0.imm0, i1.imm0) {
+            #noFold -> #noMatch,
+            res -> mk_step(emit_fold(out, res), env, 3, 1, 0, 0, 0),
+        }
+    } else if i0.op == WASM_OP[#i64Const] && i1.op == WASM_OP[#i64Const] {
+        match cp_fold_i64_binary(i2.op, i0.imm0, i1.imm0) {
+            #noFold -> #noMatch,
+            res -> mk_step(emit_fold(out, res), env, 3, 1, 0, 0, 0),
+        }
+    } else if i0.op == WASM_OP[#localGet]
+        && i1.op == WASM_OP[#localGet]
+        && i0.imm0 == i1.imm0
+        && env_kind(env, i0.imm0) == LOC_CFG[#unknown] {
+        match classify_same_local(i2.op) {
+            #zeroI32 -> mk_step(cp_emit_i32_const(out, 0), env, 3, 0, 0, 1, 0),
+            #zeroI64 -> mk_step(cp_emit_i64_const(out, 0), env, 3, 0, 0, 1, 0),
+            #keepSelf -> mk_step(cp_copy_slice(out, code, i0.s, i0.e), env, 3, 0, 0, 1, 0),
+            #none -> #noMatch,
+        }
+    } else if is_pure_get(i0.op)
+        && !(i0.op == WASM_OP[#localGet] && env_kind(env, i0.imm0) != LOC_CFG[#unknown])
+        && is_const_op(i1.op) {
+        match absorb_right_const(i1.op, i1.imm0, i2.op) {
+            #noFold -> #noMatch,
+            res -> mk_step(emit_fold(out, res), env, 3, 0, 0, 1, 0),
+        }
+    } else if is_const_op(i0.op)
+        && is_pure_get(i1.op)
+        && !(i1.op == WASM_OP[#localGet] && env_kind(env, i1.imm0) != LOC_CFG[#unknown]) {
+        if is_comm_left_identity(i0.op, i0.imm0, i2.op) {
+            mk_step(cp_copy_slice(out, code, i1.s, i1.e), env, 3, 0, 0, 1, 0)
+        } else {
+            match absorb_comm_left(i0.op, i0.imm0, i2.op) {
+                #noFold -> {
+                    is_mul = i0.op == WASM_OP[#i32Const] && i2.op == WASM_OP[#i32Mul]
+                        || i0.op == WASM_OP[#i64Const] && i2.op == WASM_OP[#i64Mul];
+                    if !is_mul { #noMatch } else {
+                        match plan_sr(i0.op, i0.imm0, i2.op) {
+                            #noSr -> #noMatch,
+                            pl -> mk_step(
+                                emit_sr(cp_copy_slice(out, code, i1.s, i1.e), pl),
+                                env,
+                                3,
+                                0,
+                                0,
+                                0,
+                                1,
+                            ),
+                        }
+                    }
+                },
+                res -> mk_step(emit_fold(out, res), env, 3, 0, 0, 1, 0),
+            }
+        }
+    } else { #noMatch }
+}
+
+/// Attempts 2-instruction unary fold, const-local tracking, right-identity, absorbing, and strength
+/// reduction.
+local try_win2(code: [int], insts: [WasmCpInst], i: int, out: [int], env: LocEnv) -> StepOut | #noMatch {
+    i0 = insts[i];
+    i1 = insts[i + 1];
+    if !is_const_op(i0.op) { #noMatch } else {
+        uf = if i0.op == WASM_OP[#i32Const] then cp_fold_i32_unary(i1.op, i0.imm0) else cp_fold_i64_unary(
+            i1.op,
+            i0.imm0,
+        );
+        match uf {
+            #noFold -> if i1.op == WASM_OP[#localSet] || i1.op == WASM_OP[#localTee] {
+                k = if i0.op == WASM_OP[#i32Const] then LOC_CFG[#i32] else LOC_CFG[#i64];
+                o1 = cp_copy_slice(cp_copy_slice(out, code, i0.s, i0.e), code, i1.s, i1.e);
+                mk_step(o1, env_set(env, i1.imm0, k, i0.imm0), 2, 0, 0, 0, 0)
+            } else if is_right_identity(i0.op, i0.imm0, i1.op) { mk_step(out, env, 2, 0, 0, 1, 0) } else {
+                match absorb_right_const(i0.op, i0.imm0, i1.op) {
+                    #noFold -> match plan_sr(i0.op, i0.imm0, i1.op) {
+                        #noSr -> #noMatch,
+                        pl -> mk_step(emit_sr(out, pl), env, 2, 0, 0, 0, 1),
+                    },
+                    res -> mk_step(emit_fold(out.push(WASM_OP[#drop]), res), env, 2, 0, 0, 1, 0),
+                }
+            },
+            res -> mk_step(emit_fold(out, res), env, 2, 1, 0, 0, 0),
+        }
+    }
+}
+
+/// Executes one fallback single-instruction step (control boundary reset, `local.get` propagation, or copy).
+local step_one(code: [int], i0: WasmCpInst, out: [int], env: LocEnv) -> StepOut = if is_ctrl_boundary(i0.op) {
+    mk_step(cp_copy_slice(out, code, i0.s, i0.e), env_empty(), 1, 0, 0, 0, 0)
+} else if i0.op == WASM_OP[#localGet] && env_kind(env, i0.imm0) != LOC_CFG[#unknown] {
+    k = env_kind(env, i0.imm0);
+    v = env_val(env, i0.imm0);
+    o1 = if k == LOC_CFG[#i32] then cp_emit_i32_const(out, v) else cp_emit_i64_const(out, v);
+    mk_step(o1, env, 1, 0, 1, 0, 0)
+} else if i0.op == WASM_OP[#localSet] || i0.op == WASM_OP[#localTee] {
+    mk_step(cp_copy_slice(out, code, i0.s, i0.e), env_set(env, i0.imm0, LOC_CFG[#unknown], 0), 1, 0, 0, 0, 0)
+} else { mk_step(cp_copy_slice(out, code, i0.s, i0.e), env, 1, 0, 0, 0, 0) };
+
+/// Runs one full linear pass over decoded [insts], returning rewritten bytes and rewrite counts.
+local run_const_prop_once(code: [int], insts: [WasmCpInst]) -> PassOut {
+    n = insts.len;
+    st = loop {
+        initial i = 0;
+        initial .out: [int] = [];
+        initial .env = env_empty();
+        initial .cf = 0;
+        initial .cp = 0;
+        initial .id = 0;
+        initial .sr = 0;
+        while i < n;
+        step = if i + 2 < n {
+            match try_win3(code, insts, i, out, env) {
+                #noMatch -> match try_win2(code, insts, i, out, env) {
+                    #noMatch -> step_one(code, insts[i], out, env),
+                    s2 -> s2,
+                },
+                s3 -> s3,
+            }
+        } else if i + 1 < n {
+            match try_win2(code, insts, i, out, env) {
+                #noMatch -> step_one(code, insts[i], out, env),
+                s2 -> s2,
+            }
+        } else { step_one(code, insts[i], out, env) };
+        out' = step.out;
+        env' = step.env;
+        cf' = cf + step.cf;
+        cp' = cp + step.cp;
+        id' = id + step.id;
+        sr' = sr + step.sr;
+        i' = i + step.adv;
+    };
+    PassOut(
+        code: st.out,
+        cf: st.cf,
+        cp: st.cp,
+        id: st.id,
+        sr: st.sr,
+        changed: st.cf + st.cp + st.id + st.sr > 0,
+    )
+}
+
+/// Constructs a [WasmConstPropResult] audit record.
+local mk_res(
+    code: [int],
+    cf: int,
+    cp: int,
+    id: int,
+    sr: int,
+    iters: int,
+    cs: bool,
+) -> WasmConstPropResult = WasmConstPropResult(
+    code:,
+    consts_folded: cf,
+    consts_propagated: cp,
+    identities_eliminated: id,
+    strength_reductions: sr,
+    iters:,
+    branch_depth_ok: true,
+    untouched_cryptosafe: cs,
+);
+
+/// Runs the fixpoint Wasm-level constant folding, constant propagation, algebraic identity elimination, and
+/// power-of-two strength-reduction pass over [code], skipping `@cryptosafe` functions verbatim.
+optimize_wasm_const_prop(code: [int], cryptosafe: bool) -> WasmConstPropResult
+    | WasmConstPropErr = if cryptosafe { mk_res(code, 0, 0, 0, 0, 0, true) } else {
+    match cp_decode_and_verify(code) {
+        (e is WasmCpDecErr) -> e,
+        (_, sig0) -> {
+            fp = loop k {
+                initial .cur = code;
+                initial .cf = 0;
+                initial .cp = 0;
+                initial .id = 0;
+                initial .sr = 0;
+                initial .iters = 0;
+                initial .done = false;
+                initial .err: #ok | WasmCpDecErr = #ok;
+                while k < CP_BOUNDS[#maxIters] && !done && err is #ok;
+                match cp_decode_and_verify(cur) {
+                    (e is WasmCpDecErr) -> {
+                        err' = e;
+                    },
+                    (ins, _) -> {
+                        p = run_const_prop_once(cur, ins);
+                        cur' = p.code;
+                        cf' = cf + p.cf;
+                        cp' = cp + p.cp;
+                        id' = id + p.id;
+                        sr' = sr + p.sr;
+                        iters' = iters + 1;
+                        done' = !p.changed;
+                    },
+                };
+            };
+            match fp.err {
+                (e is WasmCpDecErr) -> e,
+                #ok -> match cp_decode_and_verify(fp.cur) {
+                    (e is WasmCpDecErr) -> e,
+                    (_, sig1) -> if !cp_ints_eq(sig0, sig1) then #wasmDecodeError else mk_res(
+                        fp.cur,
+                        fp.cf,
+                        fp.cp,
+                        fp.id,
+                        fp.sr,
+                        fp.iters,
+                        false,
+                    ),
+                },
+            }
+        },
+    }
+};
+
+/// Validates a WebAssembly 2.0 instruction byte stream, returning the decoded instruction count or a
+/// fail-closed error atom.
+validate_wasm_const_prop_stream(code: [int]) -> int | WasmConstPropErr = match cp_decode_and_verify(code) {
+    (e is WasmCpDecErr) -> e,
+    (insts, _) -> insts.len,
+};
