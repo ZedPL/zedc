@@ -1,0 +1,450 @@
+//! Audit #16 P0 WebAssembly backend parity extensions (`zed/backend/wasm_full/`, `PortCaps = []`).
+//!
+//! Closes five `wasm_full` P0 safety and feature-parity gaps without modifying existing files:
+//! 1. Trap-safe guarded unchecked and checked `i64.div_s` / `i64.rem_s` (`#101` div-by-zero, `#102` unchecked
+//!    `INT64_MIN / -1` overflow, BigInt slow-path promotion for checked `INT64_MIN / -1`).
+//! 2. Non-trapping WebAssembly 2.0 saturating truncation `i64.trunc_sat_f64_s` (`0xFC 0x06`) and
+//!    `i32.trunc_sat_f64_s` (`0xFC 0x02`) replacing trapping `i64.trunc_f64_s` (`0xB0`).
+//! 3. `@cryptosafe` secret-local zeroing (`i64.const 0; local.set $k`) on function exit plus a post-emit
+//!    `validate_ct.verify_wasm_module_ct` enforcement helper.
+//! 4. Multi-value `(result i64 i64)` function signature emission, return marshaling, and call capture.
+//! 5. Checked BigInt lowering for the 5 bitwise/shift ops (`and`, `or`, `xor`, `shl`, `sar`).
+
+import consts.{WASM_EXT, WASM_FLAGS, WASM_OP, WASM_VAL};
+import leb128.{WASM_INT_BOUNDS, append_bytes, get_byte, push_sleb_unchecked, push_uleb_unchecked};
+import lower_ir.{ZIR_INT_MODE, ZIR_OP};
+import sections.{
+    emit_code_section,
+    emit_export_section,
+    emit_function_section,
+    emit_import_section,
+    emit_type_section,
+    encode_code_body,
+    encode_export_entry,
+    encode_func_import,
+    encode_func_type,
+    encode_wasm_name,
+    wasm_core_header,
+};
+import validate_ct.{verify_wasm_module_ct};
+
+/// Structured fail-closed error atoms returned by parity extension helpers.
+type WasmParityErr = #cryptosafeViolation | #wasmInvalidArg | #wasmMissingWipe | #wasmInvalidModule;
+
+/// Canonical Zed structured trap codes matching `x64_full` and `arm64_full` (`#101`, `#102`).
+WASM_TRAP_CODE = { #divZero <-> 101, #divOverflow <-> 102 };
+
+/// WebAssembly 2.0 `0xFC` saturating float-to-int truncation sub-opcodes (`0x00..=0x07`).
+WASM_TRUNC_SAT_OP = {
+    #i32TruncSatF32S <-> 0x00,
+    #i32TruncSatF32U <-> 0x01,
+    #i32TruncSatF64S <-> 0x02,
+    #i32TruncSatF64U <-> 0x03,
+    #i64TruncSatF32S <-> 0x04,
+    #i64TruncSatF32U <-> 0x05,
+    #i64TruncSatF64S <-> 0x06,
+    #i64TruncSatF64U <-> 0x07,
+};
+
+/// Extended `"env"` imported function indices (`0..=6` match `lower_bigint.WASM_BI_FN`; `7..=12` add checked
+/// bitwise/shift helpers and `zed_rt_trap`).
+WASM_BI_EXT_FN = {
+    #add <-> 0,
+    #sub <-> 1,
+    #mul <-> 2,
+    #neg <-> 3,
+    #div <-> 4,
+    #mod <-> 5,
+    #cmp <-> 6,
+    #bitand <-> 7,
+    #bitor <-> 8,
+    #bitxor <-> 9,
+    #shl <-> 10,
+    #shr <-> 11,
+    #trap <-> 12,
+};
+
+/// Layout constants for the extended BigInt + trap import table and checked-shift bounds.
+WASM_BI_EXT_CFG = {
+    #importFnCount -> 13,
+    #extraTypeCount -> 4,
+    #scratchLocals -> 3,
+    #globalActive -> 0,
+    #shiftLim -> 63,
+};
+
+/// Sentinel `ret_type` code denoting a WebAssembly 2.0 multi-value `(result i64 i64)` return.
+ZIR_RET_WORD_PAIR = -100;
+
+/// Bitwise Low-ZIR opcode atom domain for checked BigInt lowering.
+local type ZirBitOp = #i64And | #i64Or | #i64Xor;
+
+// --- 1. Low-Level Instruction Bytecode Helpers ---
+
+local push_lget(buf: [int], idx: int) -> [int] = push_uleb_unchecked(buf.push(WASM_OP[#localGet]), idx);
+
+local push_lset(buf: [int], idx: int) -> [int] = push_uleb_unchecked(buf.push(WASM_OP[#localSet]), idx);
+
+local push_ltee(buf: [int], idx: int) -> [int] = push_uleb_unchecked(buf.push(WASM_OP[#localTee]), idx);
+
+local push_call(buf: [int], fn_idx: int) -> [int] = push_uleb_unchecked(buf.push(WASM_OP[#call]), fn_idx);
+
+local push_i32c(buf: [int], v: int) -> [int] = push_sleb_unchecked(buf.push(WASM_OP[#i32Const]), v);
+
+local push_i64c(buf: [int], v: int) -> [int] = push_sleb_unchecked(buf.push(WASM_OP[#i64Const]), v);
+
+local push_bi_active_if(buf: [int], res_ty: int) -> [int] = push_uleb_unchecked(
+    buf.push(WASM_OP[#globalGet]),
+    WASM_BI_EXT_CFG[#globalActive],
+)
+    .push(WASM_OP[#if])
+    .push(res_ty);
+
+/// Appends structured trap sequence `i32.const <code>; call <trap_fn>; unreachable` onto [buf].
+emit_trap_call(buf: [int], trap_fn_idx: int, trap_code: int) -> [int] = push_call(
+    push_i32c(buf, trap_code),
+    trap_fn_idx,
+).push(WASM_OP[#unreachable]);
+
+/// Appends `local.get sb; i64.eqz; if (void) <trap #101> end` onto [buf].
+local push_div_zero_guard(buf: [int], sb: int, trap_fn_idx: int) -> [int] {
+    b0 = push_lget(buf, sb).push(WASM_OP[#i64Eqz]).push(WASM_OP[#if]).push(WASM_VAL[#blockVoid]);
+    emit_trap_call(b0, trap_fn_idx, WASM_TRAP_CODE[#divZero]).push(WASM_OP[#end])
+}
+
+/// Appends condition `(sb == -1) & (sa == INT64_MIN)` leaving an `i32` predicate on the stack.
+local push_min_div_neg1_cond(buf: [int], sa: int, sb: int) -> [int] {
+    b0 = push_i64c(push_lget(buf, sb), -1).push(WASM_OP[#i64Eq]);
+    push_i64c(push_lget(b0, sa), WASM_INT_BOUNDS[#minI64]).push(WASM_OP[#i64Eq]).push(WASM_OP[#i32And])
+}
+
+// --- 2. Guarded Unchecked & Checked i64.div_s / i64.rem_s ---
+
+/// Emits trap-guarded unchecked `i64.div_s` or `i64.rem_s` from stack `[a, b]` using `(sa, sb)`.
+///
+/// Guards `b == 0` with structured trap `#101` and `a == INT64_MIN && b == -1` with structured trap `#102`
+/// before executing `i64.div_s` / `i64.rem_s` so raw host VM traps never fire.
+emit_guarded_i64_div_rem(buf: [int], is_div: bool, sa: int, sb: int, trap_fn_idx: int) -> [int] {
+    wop = if is_div then WASM_OP[#i64DivS] else WASM_OP[#i64RemS];
+    b0 = push_div_zero_guard(push_lset(push_lset(buf, sb), sa), sb, trap_fn_idx);
+    b1 = push_min_div_neg1_cond(b0, sa, sb).push(WASM_OP[#if]).push(WASM_VAL[#blockVoid]);
+    b2 = emit_trap_call(b1, trap_fn_idx, WASM_TRAP_CODE[#divOverflow]).push(WASM_OP[#end]);
+    push_lget(push_lget(b2, sa), sb).push(wop)
+}
+
+/// Emits trap-guarded unchecked `i64.div_s` using scratch locals `(sa, sb)` and [trap_fn_idx].
+emit_guarded_i64_div_s(buf: [int], sa: int, sb: int, trap_fn_idx: int) -> [int] = emit_guarded_i64_div_rem(
+    buf,
+    true,
+    sa,
+    sb,
+    trap_fn_idx,
+);
+
+/// Emits trap-guarded unchecked `i64.rem_s` using scratch locals `(sa, sb)` and [trap_fn_idx].
+emit_guarded_i64_rem_s(buf: [int], sa: int, sb: int, trap_fn_idx: int) -> [int] = emit_guarded_i64_div_rem(
+    buf,
+    false,
+    sa,
+    sb,
+    trap_fn_idx,
+);
+
+/// Emits overflow-checked & div-by-zero-guarded `i64.div_s` or `i64.rem_s` using `(sa, sb)`.
+///
+/// Dispatches to [slow_fn_idx] when `g_s1_bigint_active != 0`, traps `#101` on `b == 0` in the fast path,
+/// promotes `INT64_MIN / -1` to [slow_fn_idx] without trapping, and otherwise executes native `i64.div_s` /
+/// `i64.rem_s`.
+emit_checked_guarded_i64_div_mod(
+    buf: [int],
+    is_div: bool,
+    sa: int,
+    sb: int,
+    trap_fn_idx: int,
+    slow_fn_idx: int,
+) -> [int] {
+    wop = if is_div then WASM_OP[#i64DivS] else WASM_OP[#i64RemS];
+    b0 = push_bi_active_if(push_lset(push_lset(buf, sb), sa), WASM_VAL[#i64]);
+    b1 = push_call(push_lget(push_lget(b0, sa), sb), slow_fn_idx).push(WASM_OP[#else]);
+    b2 = push_div_zero_guard(b1, sb, trap_fn_idx);
+    b3 = push_min_div_neg1_cond(b2, sa, sb).push(WASM_OP[#if]).push(WASM_VAL[#i64]);
+    b4 = push_call(push_lget(push_lget(b3, sa), sb), slow_fn_idx).push(WASM_OP[#else]);
+    push_lget(push_lget(b4, sa), sb).push(wop).push(WASM_OP[#end]).push(WASM_OP[#end])
+}
+
+// --- 3. Non-Trapping Saturating Float-to-Int Truncation (0xFC) ---
+
+/// Emits non-trapping `i64.trunc_sat_f64_s` (`0xFC 0x06`), failing closed under `@cryptosafe`.
+emit_i64_trunc_sat_f64_s(buf: [int], is_cryptosafe: bool) -> [int] | #cryptosafeViolation = if is_cryptosafe {
+    #cryptosafeViolation
+} else { buf.push(WASM_OP[#prefixMisc]).push(WASM_TRUNC_SAT_OP[#i64TruncSatF64S]) };
+
+/// Emits non-trapping `i32.trunc_sat_f64_s` (`0xFC 0x02`), failing closed under `@cryptosafe`.
+emit_i32_trunc_sat_f64_s(buf: [int], is_cryptosafe: bool) -> [int] | #cryptosafeViolation = if is_cryptosafe {
+    #cryptosafeViolation
+} else { buf.push(WASM_OP[#prefixMisc]).push(WASM_TRUNC_SAT_OP[#i32TruncSatF64S]) };
+
+// --- 4. @cryptosafe Secret-Local Zeroing & validate_ct Enforcement ---
+
+/// Emits explicit constant-zero wipe (`i64.const 0; local.set $k` or `i32.const 0; local.set $k`).
+emit_wipe_local(buf: [int], local_idx: int, val_type: int) -> [int] | #wasmInvalidArg = if local_idx < 0 {
+    #wasmInvalidArg
+} else if val_type == WASM_VAL[#i64] { push_lset(push_i64c(buf, 0), local_idx) } else if val_type
+    == WASM_VAL[#i32] { push_lset(push_i32c(buf, 0), local_idx) } else { #wasmInvalidArg };
+
+/// Emits epilogue zeroing for every local index in [secret_locals] before function `end`, preserving any
+/// return value(s) already sitting on the Wasm operand stack.
+emit_ct_epilogue_wipe(buf: [int], secret_locals: [int], local_types: [int]) -> [int] | #wasmInvalidArg {
+    st = loop i {
+        initial .out = buf;
+        initial .ok = true;
+        while i < secret_locals.len && ok;
+        loc = get_byte(secret_locals, i, -1);
+        vt = get_byte(local_types, loc, WASM_VAL[#i64]);
+        match emit_wipe_local(out, loc, vt) {
+            #wasmInvalidArg -> {
+                ok' = false;
+            },
+            nxt -> {
+                out' = nxt;
+            },
+        };
+    };
+    if st.ok then st.out else #wasmInvalidArg
+}
+
+/// Returns `true` iff exact byte sequence [pat] occurs inside [hay].
+local has_byte_seq(hay: [int], pat: [int]) -> bool {
+    if pat.len == 0 || pat.len > hay.len { false } else {
+        lim = hay.len - pat.len;
+        loop i {
+            initial .found = false;
+            while i <= lim && !found;
+            ok = loop j {
+                initial .m = true;
+                while j < pat.len && m;
+                if get_byte(hay, i + j, -1) != get_byte(pat, j, -2) {
+                    m' = false;
+                };
+            }.m;
+            if ok {
+                found' = true;
+            };
+        }.found
+    }
+}
+
+/// Returns `true` iff [instrs] contains an explicit zero-wipe (`const 0; local.set $local_idx`).
+has_local_zero_wipe(instrs: [int], local_idx: int, val_type: int) -> bool = match emit_wipe_local(
+    [],
+    local_idx,
+    val_type,
+) {
+    #wasmInvalidArg -> false,
+    pat -> has_byte_seq(instrs, pat),
+};
+
+/// Returns `true` iff every secret local in [secret_locals] is explicitly zeroed in [instrs].
+verify_ct_epilogue_wipes(instrs: [int], secret_locals: [int], local_types: [int]) -> bool = loop i {
+    initial .ok = true;
+    while i < secret_locals.len && ok;
+    loc = get_byte(secret_locals, i, -1);
+    vt = get_byte(local_types, loc, WASM_VAL[#i64]);
+    if !has_local_zero_wipe(instrs, loc, vt) {
+        ok' = false;
+    };
+}.ok;
+
+/// Post-emit `@cryptosafe` enforcement helper: runs `validate_ct.verify_wasm_module_ct` on [wasm_bytes] and
+/// verifies that all declared [secret_locals] are explicitly zeroed before exit.
+enforce_wasm_module_ct(
+    wasm_bytes: [int],
+    secret_param_mask: int,
+    secret_locals: [int],
+    local_types: [int],
+) -> int | WasmParityErr = match verify_wasm_module_ct(wasm_bytes, secret_param_mask) {
+    #cryptosafeViolation -> #cryptosafeViolation,
+    n_funcs -> if verify_ct_epilogue_wipes(wasm_bytes, secret_locals, local_types) { n_funcs } else {
+        #wasmMissingWipe
+    },
+};
+
+// --- 5. Multi-Value (result i64 i64) Return & Call Capture ---
+
+/// Encodes a WebAssembly 2.0 multi-value function signature `0x60 <params> <results>`.
+encode_multival_func_type(param_types: [int], ret_types: [int]) -> [int] = encode_func_type(
+    param_types,
+    ret_types,
+);
+
+/// Encodes a WebAssembly 2.0 `(param ...) (result i64 i64)` 2-word return function signature.
+encode_word_pair_func_type(param_types: [int]) -> [int] = encode_func_type(
+    param_types,
+    [WASM_VAL[#i64], WASM_VAL[#i64]],
+);
+
+/// Emits multi-value `(i64, i64)` return marshaling (`local.get $lo_loc; local.get $hi_loc`).
+emit_ret_word_pair(buf: [int], lo_loc: int, hi_loc: int) -> [int] = push_lget(push_lget(buf, lo_loc), hi_loc);
+
+/// Emits multi-value `(i64, i64)` call and stack-top capture (`call $fn; local.set $hi; local.set $lo`).
+emit_call_word_pair(buf: [int], fn_idx: int, lo_loc: int, hi_loc: int) -> [int] = push_lset(
+    push_lset(push_call(buf, fn_idx), hi_loc),
+    lo_loc,
+);
+
+/// Encodes a Code-section local declarations header from [local_types].
+local encode_local_header(local_types: [int]) -> [int] = loop i {
+    initial .out = push_uleb_unchecked([], local_types.len);
+    while i < local_types.len;
+    out' = out.push(1).push(get_byte(local_types, i, WASM_VAL[#i64]));
+}.out;
+
+/// Builds a complete core WebAssembly 2.0 module exporting one `(param ...) (result i64 i64)` function.
+build_multival_i64_pair_module(
+    export_name: Utf8String,
+    param_types: [int],
+    local_types: [int],
+    body_instrs: [int],
+) -> [int] {
+    sec_ty = emit_type_section(1, encode_word_pair_func_type(param_types));
+    sec_fn = emit_function_section([0]);
+    sec_ex = emit_export_section(1, encode_export_entry(export_name, WASM_EXT[#func], 0));
+    code_body = encode_code_body(
+        append_bytes(encode_local_header(local_types), body_instrs.push(WASM_OP[#end])),
+    );
+    sec_cd = emit_code_section(1, code_body);
+    append_bytes(append_bytes(append_bytes(append_bytes(wasm_core_header(), sec_ty), sec_fn), sec_ex), sec_cd)
+}
+
+// --- 6. Checked Bitwise/Shift Ops (and/or/xor/shl/sar) & Extended BigInt Imports ---
+
+/// Returns `true` iff `(op, a1)` is one of the 5 checked bitwise/shift ops (`and/or/xor/shl/sar`).
+zir_op_is_checked_bitshift(op: int, a1: int) -> bool = a1 == ZIR_INT_MODE[#checked] && op is int[15..=19];
+
+/// Returns `true` iff `(op, a1)` is any of the 12 checked BigInt integer ops (parity with `x64_full`).
+zir_op_is_checked_int_ext(op: int, a1: int) -> bool = a1 == ZIR_INT_MODE[#checked]
+    && op is int[10..=19, 22..=27, 97];
+
+/// Encodes the 4 extended helper types: `(i64,i64)->i64`, `(i64)->i64`, `(i64,i64,i32)->i32`, `(i32)->()`.
+emit_bigint_ext_type_entries() -> [int] {
+    t_bin = encode_func_type([WASM_VAL[#i64], WASM_VAL[#i64]], [WASM_VAL[#i64]]);
+    t_un = encode_func_type([WASM_VAL[#i64]], [WASM_VAL[#i64]]);
+    t_cmp = encode_func_type([WASM_VAL[#i64], WASM_VAL[#i64], WASM_VAL[#i32]], [WASM_VAL[#i32]]);
+    t_trap = encode_func_type([WASM_VAL[#i32]], []);
+    append_bytes(append_bytes(append_bytes(t_bin, t_un), t_cmp), t_trap)
+}
+
+/// Encodes the mutable `i32` global import `("env", "g_s1_bigint_active", (mut i32))`.
+local encode_bi_active_global_imp() -> [int] {
+    b0 = append_bytes(encode_wasm_name("env"), encode_wasm_name("g_s1_bigint_active"));
+    b0.push(WASM_EXT[#global]).push(WASM_VAL[#i32]).push(WASM_FLAGS[#mutVar])
+}
+
+/// Emits the Wasm Import section declaring all 13 `"env"` BigInt + trap helpers plus `g_s1_bigint_active`.
+emit_bigint_ext_import_section(bi_ty_base: int[0..]) -> [int] {
+    tb = bi_ty_base;
+    tu = bi_ty_base + 1;
+    tc = bi_ty_base + 2;
+    tt = bi_ty_base + 3;
+    e0 = append_bytes(
+        encode_func_import("env", "s1_int_add_slow", tb),
+        encode_func_import("env", "s1_int_sub_slow", tb),
+    );
+    e1 = append_bytes(
+        append_bytes(e0, encode_func_import("env", "s1_int_mul_slow", tb)),
+        encode_func_import("env", "s1_int_neg_slow", tu),
+    );
+    e2 = append_bytes(
+        append_bytes(e1, encode_func_import("env", "s1_int_div_slow", tb)),
+        encode_func_import("env", "s1_int_mod_slow", tb),
+    );
+    e3 = append_bytes(
+        append_bytes(e2, encode_func_import("env", "s1_int_cmp_slow", tc)),
+        encode_func_import("env", "s1_int_bitand", tb),
+    );
+    e4 = append_bytes(
+        append_bytes(e3, encode_func_import("env", "s1_int_bitor", tb)),
+        encode_func_import("env", "s1_int_bitxor", tb),
+    );
+    e5 = append_bytes(
+        append_bytes(e4, encode_func_import("env", "s1_int_shl", tb)),
+        encode_func_import("env", "s1_int_shr", tb),
+    );
+    e6 = append_bytes(
+        append_bytes(e5, encode_func_import("env", "zed_rt_trap", tt)),
+        encode_bi_active_global_imp(),
+    );
+    emit_import_section(WASM_BI_EXT_CFG[#importFnCount] + 1, e6)
+}
+
+/// Appends shift-count range predicate `(sb < 0) | (sb >= 63)` leaving an `i32` on the stack.
+local push_shift_oob_cond(buf: [int], sb: int) -> [int] {
+    b0 = push_i64c(push_lget(buf, sb), 0).push(WASM_OP[#i64LtS]);
+    push_i64c(push_lget(b0, sb), WASM_BI_EXT_CFG[#shiftLim]).push(WASM_OP[#i64GeS]).push(WASM_OP[#i32Or])
+}
+
+/// Lowers checked `i64.and` / `i64.or` / `i64.xor` using scratch locals `(sa, sb)`.
+local lower_checked_bitop(buf: [int], k: ZirBitOp, sa: int, sb: int) -> [int] {
+    slow_fn = match k {
+        #i64And -> WASM_BI_EXT_FN[#bitand],
+        #i64Or -> WASM_BI_EXT_FN[#bitor],
+        #i64Xor -> WASM_BI_EXT_FN[#bitxor],
+    };
+    b0 = push_bi_active_if(push_lset(push_lset(buf, sb), sa), WASM_VAL[#i64]);
+    b1 = push_call(push_lget(push_lget(b0, sa), sb), slow_fn).push(WASM_OP[#else]);
+    push_lget(push_lget(b1, sa), sb).push(WASM_OP[k]).push(WASM_OP[#end])
+}
+
+/// Lowers checked `i64.shr_s` (`sar`) guarding shift count `0 <= sb < 63`.
+local lower_checked_sar(buf: [int], sa: int, sb: int) -> [int] {
+    b0 = push_bi_active_if(push_lset(push_lset(buf, sb), sa), WASM_VAL[#i64]);
+    b1 = push_call(push_lget(push_lget(b0, sa), sb), WASM_BI_EXT_FN[#shr]).push(WASM_OP[#else]);
+    b2 = push_shift_oob_cond(b1, sb).push(WASM_OP[#if]).push(WASM_VAL[#i64]);
+    b3 = push_call(push_lget(push_lget(b2, sa), sb), WASM_BI_EXT_FN[#shr]).push(WASM_OP[#else]);
+    push_lget(push_lget(b3, sa), sb).push(WASM_OP[#i64ShrS]).push(WASM_OP[#end]).push(WASM_OP[#end])
+}
+
+/// Lowers checked `i64.shl` guarding shift count `0 <= sb < 63` and round-trip `((sa << sb) >> sb) == sa`.
+local lower_checked_shl(buf: [int], sa: int, sb: int, sr: int) -> [int] {
+    b0 = push_bi_active_if(push_lset(push_lset(buf, sb), sa), WASM_VAL[#i64]);
+    b1 = push_call(push_lget(push_lget(b0, sa), sb), WASM_BI_EXT_FN[#shl]).push(WASM_OP[#else]);
+    b2 = push_shift_oob_cond(b1, sb).push(WASM_OP[#if]).push(WASM_VAL[#i64]);
+    b3 = push_call(push_lget(push_lget(b2, sa), sb), WASM_BI_EXT_FN[#shl]).push(WASM_OP[#else]);
+    b4 = push_ltee(push_lget(push_lget(b3, sa), sb).push(WASM_OP[#i64Shl]), sr);
+    b5 = push_lget(b4, sb).push(WASM_OP[#i64ShrS]);
+    b6 = push_lget(b5, sa).push(WASM_OP[#i64Ne]).push(WASM_OP[#if]).push(WASM_VAL[#i64]);
+    b7 = push_call(push_lget(push_lget(b6, sa), sb), WASM_BI_EXT_FN[#shl]).push(WASM_OP[#else]);
+    push_lget(b7, sr).push(WASM_OP[#end]).push(WASM_OP[#end]).push(WASM_OP[#end])
+}
+
+/// Lowers one of the 5 checked bitwise/shift Low-ZIR ops (`and/or/xor/shl/sar`) using `scratch_base..+2`.
+lower_wasm_checked_bitshift_op(buf: [int], op: int, scratch_base: int) -> [int] {
+    sa = scratch_base;
+    sb = scratch_base + 1;
+    sr = scratch_base + 2;
+    match ZIR_OP.inv[op] {
+        (k is ZirBitOp) -> lower_checked_bitop(buf, k, sa, sb),
+        #i64Shl -> lower_checked_shl(buf, sa, sb, sr),
+        #i64ShrS -> lower_checked_sar(buf, sa, sb),
+        _ -> buf,
+    }
+}
+
+/// Builds a complete core Wasm module with the extended BigInt + trap import table and one exported
+/// `(i64, i64) -> i64` function body [body_instrs] (using 3 `i64` scratch locals `2, 3, 4`).
+build_checked_parity_binop_module(export_name: Utf8String, body_instrs: [int]) -> [int] {
+    fn_ty = encode_func_type([WASM_VAL[#i64], WASM_VAL[#i64]], [WASM_VAL[#i64]]);
+    sec_ty = emit_type_section(
+        1 + WASM_BI_EXT_CFG[#extraTypeCount],
+        append_bytes(fn_ty, emit_bigint_ext_type_entries()),
+    );
+    sec_imp = emit_bigint_ext_import_section(1);
+    sec_fn = emit_function_section([0]);
+    fn_idx = WASM_BI_EXT_CFG[#importFnCount];
+    sec_ex = emit_export_section(1, encode_export_entry(export_name, WASM_EXT[#func], fn_idx));
+    loc_hdr = [1, WASM_BI_EXT_CFG[#scratchLocals], WASM_VAL[#i64]];
+    code_body = encode_code_body(append_bytes(loc_hdr, body_instrs.push(WASM_OP[#end])));
+    sec_cd = emit_code_section(1, code_body);
+    b0 = append_bytes(append_bytes(append_bytes(wasm_core_header(), sec_ty), sec_imp), sec_fn);
+    append_bytes(append_bytes(b0, sec_ex), sec_cd)
+}

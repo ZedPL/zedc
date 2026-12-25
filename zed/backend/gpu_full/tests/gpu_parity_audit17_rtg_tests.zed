@@ -1,0 +1,321 @@
+//! Audit #17 P1 Red-then-Green regression suite for GPU spec/verifier fixes
+//! (`zed/backend/gpu_full/tests/gpu_parity_audit17_rtg_tests.zed`, `PortCaps = []`).
+//!
+//! Covers:
+//! 1. DLPack v1.1 `DLDataTypeCode` enum codes `13..=17` (FP8 E5M2FNUZ/E8M0FNU vs FP6/FP4 collision fix).
+//! 2. Vulkan GLSL 450 `memoryBarrierShared()` emission and 64-bit `int64_t` Ozaki II K-loop accumulator.
+//! 3. SPIR-V binary verifier `OpCapability Shader` enforcement and divergent `OpReturn` barrier checks.
+//! 4. PTX verifier target-arch derivation (`sm_80`/`sm_86`/`sm_89`/`sm_90`/`sm_100` + per-arch SMEM caps).
+//! 5. 3-way `sku = 5` (`Unverified`) rejection across `gpu_verify`, `approx_quant`, and
+//!    `approx_quant/ozaki_ii`.
+
+import dlpack.{
+    DlDataType,
+    DlDevice,
+    DlManagedTensor,
+    dlp_build_managed,
+    dlp_encode_managed_words,
+    dlp_lookup_descriptor_o1,
+    dlp_validate_dtype,
+    dlp_verify_encoded_words,
+};
+import kernel_verify.{KvSpirvAudit, kv_verify_spirv_words};
+import ptx_cuda_verify.{kv_verify_ptx_text};
+import spirv_emit.{
+    SpvKernelSpec,
+    spv_emit_ozaki_residue_gemm_glsl,
+    spv_emit_quant_i4_gemm_glsl,
+    spv_emit_tiled_gemm_glsl,
+    spv_emit_workgroup_reduce_glsl,
+};
+import approx_quant.{ApproxQuantPlan, approx_quant_plan_dispatch};
+import approx_quant.ozaki_ii.{ozaki_check_hw_accum};
+import gpu_verify.{
+    GpuVerifyConfig,
+    gpu_verify_pre_emission_check,
+    gpu_verify_sku_accum_bits,
+    gpu_verify_sku_matrix_count,
+};
+
+/// Encodes a SPIR-V instruction header word `(wc << 16) | op`.
+local spv_op(wc: int, op: int) -> int = shl(wc, 16) + op;
+
+/// Returns `true` when [needle] occurs as a byte substring in [hay].
+local has_sub(hay: Utf8String, needle: Utf8String) -> bool {
+    hb = hay.bytes();
+    nb = needle.bytes();
+    if nb.len == 0 { true } else if hb.len < nb.len { false } else {
+        lim = hb.len - nb.len;
+        loop i {
+            initial .found = false;
+            while i <= lim && !found;
+            m = loop k {
+                initial .ok = true;
+                while k < nb.len && ok;
+                ok' = hb[i + k] == nb[k];
+            }.ok;
+            if m {
+                found' = true;
+            };
+        }.found
+    }
+}
+
+/// 1. Verifies DLPack v1.1 `DLDataTypeCode` codes 13..=17 (no FP4/FP6 vs FP8 collision).
+test_dlpack_v11_codes() -> bool {
+    cuda = DlDevice(device_type: 2, device_id: 0);
+    // Code 13 = FP8 E5M2FNUZ (8-bit, NOT 4-bit FP4); Code 14 = FP8 E8M0FNU (8-bit, NOT 6-bit FP6).
+    fp8_ok = match dlp_validate_dtype(cuda, DlDataType(code: 13, bits: 8, lanes: 1)) { 1 -> true, _ -> false }
+        && match dlp_validate_dtype(cuda, DlDataType(code: 13, bits: 4, lanes: 1)) {
+            #invalidDtype -> true,
+            _ -> false,
+        }
+        && match dlp_validate_dtype(cuda, DlDataType(code: 14, bits: 8, lanes: 1)) { 1 -> true, _ -> false }
+        && match dlp_validate_dtype(cuda, DlDataType(code: 14, bits: 6, lanes: 1)) {
+            #invalidDtype -> true,
+            _ -> false,
+        };
+    // Code 15 = FP6 E2M3FN (6-bit), Code 16 = FP6 E3M2FN (6-bit), Code 17 = FP4 E2M1FN (4-bit), 18 = invalid.
+    fp64_ok = match dlp_validate_dtype(cuda, DlDataType(code: 15, bits: 6, lanes: 1)) {
+        1 -> true,
+        _ -> false,
+    }
+        && match dlp_validate_dtype(cuda, DlDataType(code: 15, bits: 8, lanes: 1)) {
+            #invalidDtype -> true,
+            _ -> false,
+        }
+        && match dlp_validate_dtype(cuda, DlDataType(code: 16, bits: 6, lanes: 1)) { 1 -> true, _ -> false }
+        && match dlp_validate_dtype(cuda, DlDataType(code: 16, bits: 4, lanes: 1)) {
+            #invalidDtype -> true,
+            _ -> false,
+        }
+        && match dlp_validate_dtype(cuda, DlDataType(code: 17, bits: 4, lanes: 1)) { 1 -> true, _ -> false }
+        && match dlp_validate_dtype(cuda, DlDataType(code: 17, bits: 8, lanes: 1)) {
+            #invalidDtype -> true,
+            _ -> false,
+        }
+        && match dlp_validate_dtype(cuda, DlDataType(code: 18, bits: 8, lanes: 1)) {
+            #invalidDtype -> true,
+            _ -> false,
+        };
+    // Wire roundtrip for FP4 (code=17, bits=4) and O(1) lookup across all 18 codes.
+    fp4 = DlDataType(code: 17, bits: 4, lanes: 1);
+    rt_ok = match dlp_build_managed(cuda, fp4, [8], [], 0, 16, 0) {
+        (mt is DlManagedTensor) -> match dlp_verify_encoded_words(dlp_encode_managed_words(mt), 16) {
+            4 -> true,
+            _ -> false,
+        },
+        _ -> false,
+    };
+    o1_ok = loop i {
+        initial .ok = true;
+        while i < 18 && ok;
+        ok' = dlp_lookup_descriptor_o1(i) > 0;
+    }.ok;
+    fp8_ok && fp64_ok && rt_ok && o1_ok
+}
+
+/// 2. Verifies `spirv_emit` emits `memoryBarrierShared()` and 64-bit `int64_t` K-loop accumulator.
+test_spirv_emit_barriers_and_i64_acc() -> bool {
+    sp = SpvKernelSpec(
+        local_x: 16,
+        local_y: 16,
+        tile_k: 16,
+        pad_smem: 1,
+        reduce_local_x: 128,
+        ozaki_cert_verified: true,
+        ozaki_modulus: 251,
+    );
+    gemm_ok = match spv_emit_tiled_gemm_glsl(sp) {
+        (s is Utf8String) -> has_sub(s, "memoryBarrierShared();") && has_sub(s, "barrier();"),
+        _ -> false,
+    };
+    i4_ok = match spv_emit_quant_i4_gemm_glsl(sp) {
+        (s is Utf8String) -> has_sub(s, "memoryBarrierShared();") && has_sub(s, "barrier();"),
+        _ -> false,
+    };
+    red_ok = match spv_emit_workgroup_reduce_glsl(sp) {
+        (s is Utf8String) -> has_sub(s, "memoryBarrierShared();") && has_sub(s, "barrier();"),
+        _ -> false,
+    };
+    oz_ok = match spv_emit_ozaki_residue_gemm_glsl(sp) {
+        (s is Utf8String) -> has_sub(s, "memoryBarrierShared();")
+            && has_sub(s, "GL_EXT_shader_explicit_arithmetic_types_int64")
+            && has_sub(s, "int64_t acc = 0l;")
+            && !has_sub(s, "int acc = 0;"),
+        _ -> false,
+    };
+    gemm_ok && i4_ok && red_ok && oz_ok
+}
+
+/// 3. Verifies `kernel_verify` enforces `OpCapability Shader` and catches divergent `OpReturn` before
+///    barrier.
+test_kernel_verify_cap_and_div_return() -> bool {
+    // Missing OpCapability Shader must fail closed.
+    no_cap = [
+        119734787,
+        66048,
+        0,
+        16,
+        0,
+        spv_op(3, 14),
+        0,
+        1,
+        spv_op(4, 15),
+        5,
+        1,
+        1852400175,
+        spv_op(6, 16),
+        1,
+        17,
+        32,
+        1,
+        1,
+    ];
+    with_cap = [
+        119734787,
+        66048,
+        0,
+        16,
+        0,
+        spv_op(2, 17),
+        1,
+        spv_op(3, 14),
+        0,
+        1,
+        spv_op(4, 15),
+        5,
+        1,
+        1852400175,
+        spv_op(6, 16),
+        1,
+        17,
+        32,
+        1,
+        1,
+    ];
+    cap_ok = match kv_verify_spirv_words(no_cap) {
+        #invalidWorkgroupSpec -> true,
+        #invalidSpirvBody -> true,
+        _ -> false,
+    }
+        && match kv_verify_spirv_words(with_cap) { (a is KvSpirvAudit) -> a.local_threads == 32, _ -> false };
+    // Divergent `if (lid < 16) return; barrier();`: OpReturn (253) inside divergent merge, barrier after
+    // merge.
+    div_ret_body = [
+        spv_op(4, 71),
+        3,
+        11,
+        27,
+        spv_op(2, 248),
+        2,
+        spv_op(3, 247),
+        5,
+        0,
+        spv_op(4, 250),
+        3,
+        4,
+        5,
+        spv_op(2, 248),
+        4,
+        spv_op(1, 253),
+        spv_op(2, 248),
+        5,
+        spv_op(4, 224),
+        1,
+        1,
+        1,
+    ];
+    // Uniform `OpReturn` without divergent branch before it must pass.
+    uni_ret_body = [spv_op(2, 248), 2, spv_op(4, 224), 1, 1, 1, spv_op(1, 253)];
+    ret_ok = match kv_verify_spirv_words(with_cap.concat(div_ret_body)) {
+        #divergentBarrier -> true,
+        _ -> false,
+    }
+        && match kv_verify_spirv_words(with_cap.concat(uni_ret_body)) {
+            (a is KvSpirvAudit) -> a.barrier_count == 1,
+            _ -> false,
+        };
+    cap_ok && ret_ok
+}
+
+/// 4. Verifies `ptx_cuda_verify` derives target arch (`sm_80..sm_100a`) and per-arch `.shared` limits.
+test_ptx_target_arch_derivation() -> bool {
+    body = ".entry k() {\n .shared .align 4 .f32 s[64];\n bar.sync 0;\n}\n";
+    arch_ok = match kv_verify_ptx_text(".version 8.0\n.target sm_80\n.address_size 64\n" ++ body) {
+        1 -> true,
+        _ -> false,
+    }
+        && match kv_verify_ptx_text(".target sm_86\n" ++ body) { 1 -> true, _ -> false }
+        && match kv_verify_ptx_text(".target sm_89\n" ++ body) { 1 -> true, _ -> false }
+        && match kv_verify_ptx_text(".target sm_90\n" ++ body) { 1 -> true, _ -> false }
+        && match kv_verify_ptx_text(".target sm_90a\n" ++ body) { 1 -> true, _ -> false }
+        && match kv_verify_ptx_text(".target sm_100\n" ++ body) { 1 -> true, _ -> false }
+        && match kv_verify_ptx_text(".target sm_100a\n" ++ body) { 1 -> true, _ -> false };
+    rej_ok = match kv_verify_ptx_text(".target sm_70\n" ++ body) { #invalidPtxTarget -> true, _ -> false }
+        && match kv_verify_ptx_text(".target sm_75\n" ++ body) { #invalidPtxTarget -> true, _ -> false }
+        && match kv_verify_ptx_text(".target sm_xx\n" ++ body) { #invalidPtxTarget -> true, _ -> false }
+        && match kv_verify_ptx_text(body) { #invalidPtxTarget -> true, _ -> false }
+        && match kv_verify_ptx_text(".target sm_90\n.address_size 32\n" ++ body) {
+            #invalidPtxTarget -> true,
+            _ -> false,
+        };
+    // Per-arch SMEM caps: sm_86 (48 KB) rejects 64 KB; sm_90 (96 KB) accepts 64 KB, rejects 104 KB; sm_100
+    // (128 KB) accepts 104 KB.
+    sm64 = ".entry k() {\n .shared .align 8 .f64 s[8000];\n bar.sync 0;\n}\n";
+    sm104 = ".entry k() {\n .shared .align 8 .f64 s[13000];\n bar.sync 0;\n}\n";
+    sm136 = ".entry k() {\n .shared .align 8 .f64 s[17000];\n bar.sync 0;\n}\n";
+    smem_ok = match kv_verify_ptx_text(".target sm_86\n" ++ sm64) { #smemLimitExceeded -> true, _ -> false }
+        && match kv_verify_ptx_text(".target sm_90\n" ++ sm64) { 1 -> true, _ -> false }
+        && match kv_verify_ptx_text(".target sm_90\n" ++ sm104) { #smemLimitExceeded -> true, _ -> false }
+        && match kv_verify_ptx_text(".target sm_100\n" ++ sm104) { 1 -> true, _ -> false }
+        && match kv_verify_ptx_text(".target sm_100\n" ++ sm136) { #smemLimitExceeded -> true, _ -> false };
+    arch_ok && rej_ok && smem_ok
+}
+
+/// 5. Verifies 3-way `sku = 5` (`Unverified`) rejection across `gpu_verify`, `approx_quant`, `ozaki_ii`.
+test_sku5_unverified_three_way_parity() -> bool {
+    cfg5 = GpuVerifyConfig(
+        target_sku: 5,
+        alphabet_id: 1,
+        explicit_opt_in: true,
+        is_cryptosafe: false,
+        debug_nan_origin: false,
+        rel_budget: 0.001,
+        abs_budget: 0.0,
+        num_devices: 1,
+    );
+    gv_ok = match gpu_verify_sku_accum_bits(5, 1) { #targetBlocker -> true, _ -> false }
+        && match gpu_verify_sku_accum_bits(5, 0) { #targetBlocker -> true, _ -> false }
+        && match gpu_verify_pre_emission_check(cfg5) { #targetBlocker -> true, _ -> false }
+        && gpu_verify_sku_matrix_count() == 8
+        && match gpu_verify_sku_accum_bits(1, 1) { 31 -> true, _ -> false }
+        && match gpu_verify_sku_accum_bits(4, 1) { 31 -> true, _ -> false };
+    aq_ok = match approx_quant_plan_dispatch(1, 5, 1, true, false, 0.001, 256, 0) {
+        #targetBlocker -> true,
+        _ -> false,
+    }
+        && match approx_quant_plan_dispatch(3, 5, 1, true, false, 0.0, 64, 0) {
+            #targetBlocker -> true,
+            _ -> false,
+        }
+        && match approx_quant_plan_dispatch(1, 1, 1, true, false, 0.001, 256, 0) {
+            (p is ApproxQuantPlan) -> p.mode == 1,
+            _ -> false,
+        };
+    oz_ok = match ozaki_check_hw_accum(5, 1) { #targetBlocker -> true, _ -> false }
+        && match ozaki_check_hw_accum(1, 3) { #targetBlocker -> true, _ -> false }
+        && match ozaki_check_hw_accum(1, 1) { 31 -> true, _ -> false }
+        && match ozaki_check_hw_accum(4, 1) { 31 -> true, _ -> false };
+    gv_ok && aq_ok && oz_ok
+}
+
+/// CLI entrypoint running all 5 Audit #17 P1 GPU parity tests; returns `0` on pass, non-zero bitmask on fail.
+main() -> int {
+    r1 = if test_dlpack_v11_codes() then 0 else 1;
+    r2 = if test_spirv_emit_barriers_and_i64_acc() then 0 else 2;
+    r3 = if test_kernel_verify_cap_and_div_return() then 0 else 4;
+    r4 = if test_ptx_target_arch_derivation() then 0 else 8;
+    r5 = if test_sku5_unverified_three_way_parity() then 0 else 16;
+    r1 + r2 + r3 + r4 + r5
+}

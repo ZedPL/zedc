@@ -1,0 +1,470 @@
+//! Extended AArch64 parity encoders, decoders, core Low-ZIR lowerers, and post-emit `ct_verify`/`mop_verify`
+//! enforcement wrapper for `zed/backend/arm64_full/` (`PortCaps = []`).
+
+PortCaps = [];
+
+import consts.{A64_COND, A64_ENC, A64_OP, A64_REG, CT_ERR, MEETS_ERR};
+import ct_verify.{verify_ct_dit_with_relocs};
+import encode.{ArmInst, mk_inst};
+import encode_clever.{A64_CLEVER_COND, A64_CLEVER_OP};
+import encode_ext.{bf, in_unsigned, ok_r, ok_r30};
+import ir.{IrFunc};
+import ir_consts.{FX_KIND, IR_OP};
+import isa_tiers.{gi};
+import lower.{Arm64UnitImage, arm64_compile_cfg_fn};
+import lower_ops.{emit_load_vreg, emit_marshal_call_args, emit_store_vreg, emit_w};
+import lower_step.{EmitStats, FixupBuf, RelocBuf, reloc_call26, reloc_page21, reloc_pageoff12, sym_rodata};
+import mop_verify.{verify_meets_with_relocs};
+import regalloc.{RegAllocResult};
+
+/// Extended AArch64 parity machine opcodes (`92..=98`, following `A64_CLEVER_OP[#max] == 91`).
+A64_PARITY_OP = {
+    #msub -> 92,
+    #ldrb_uoff -> 93,
+    #strb_uoff -> 94,
+    #ldrsw_uoff -> 95,
+    #strw_uoff -> 96,
+    #ldr_d_reg -> 97,
+    #str_d_reg -> 98,
+    #max -> 98,
+};
+
+/// Additional unsigned AArch64 condition codes (`CC/LO=3`, `HS=2`).
+A64_PARITY_COND = { #hs -> 2, #cc -> 3, #lo -> 3 };
+
+/// Extended Low-ZIR parity opcodes (`51..=73`, following `IR_OP[#max] == 50`).
+IR_PARITY_OP = {
+    #srem -> 51,
+    #cmp_ge -> 52,
+    #cmp_ult -> 53,
+    #cmp_ule -> 54,
+    #cmp_ugt -> 55,
+    #cmp_uge -> 56,
+    #fcmp_le -> 57,
+    #fcmp_gt -> 58,
+    #fcmp_ge -> 59,
+    #fcmp_ne -> 60,
+    #load_f64 -> 61,
+    #store_f64 -> 62,
+    #store_idx -> 63,
+    #load_f64_idx -> 64,
+    #store_f64_idx -> 65,
+    #load_u8 -> 66,
+    #store_u8 -> 67,
+    #load_i32 -> 68,
+    #store_i32 -> 69,
+    #rodata_addr -> 70,
+    #sym_addr -> 71,
+    #call_word -> 72,
+    #word_hi -> 73,
+};
+
+local P_K = {
+    #madd_top5 -> 27,
+    #mem_top3 -> 7,
+    #sz_w32 -> 2,
+    #sz_64 -> 3,
+    #opc_ldrsw -> 2,
+    #opt_lsl -> 3,
+    #reg_lo -> 2,
+    #stride_i32 -> 4,
+    #div_skip -> 12,
+};
+
+local CMP_EXT_CC = {
+    IR_PARITY_OP[#cmp_ge] -> A64_COND[#ge],
+    IR_PARITY_OP[#cmp_ult] -> A64_PARITY_COND[#cc],
+    IR_PARITY_OP[#cmp_ule] -> A64_CLEVER_COND[#ls],
+    IR_PARITY_OP[#cmp_ugt] -> A64_CLEVER_COND[#hi],
+    IR_PARITY_OP[#cmp_uge] -> A64_COND[#cs],
+};
+
+local FCMP_EXT_CC = {
+    IR_OP[#fcmp_lt] -> A64_COND[#mi],
+    IR_OP[#fcmp_eq] -> A64_COND[#eq],
+    IR_PARITY_OP[#fcmp_le] -> A64_CLEVER_COND[#ls],
+    IR_PARITY_OP[#fcmp_gt] -> A64_COND[#gt],
+    IR_PARITY_OP[#fcmp_ge] -> A64_COND[#ge],
+    IR_PARITY_OP[#fcmp_ne] -> A64_COND[#ne],
+};
+
+local or4(a: int, b: int, c: int, d: int) -> int = bitOr(bitOr(a, b), bitOr(c, d));
+
+local pack_rr(rn: int, rd: int) -> int = bitOr(bf(rn, 5, 5), bf(rd, 0, 5));
+
+local pack_rrr(rm: int, rn: int, rd: int) -> int = bitOr(bf(rm, 16, 5), pack_rr(rn, rd));
+
+local ubits(w: int, shift: int, width: int) -> int = bitAnd(shr(w, shift), shl(1, width) - 1);
+
+local mi(op: int, rd: int, rn: int, rm: int, imm: int) -> ArmInst = mk_inst(op, rd, rn, rm, 0, imm, 0, 0);
+
+local ep(ws: [int], inst: ArmInst) -> [int] = ws.push(encode_parity_inst(inst));
+
+/// Encodes `MSUB`, `LDRB`/`STRB`, `LDRSW`/`STRW`, or D-reg indexed `LDR`/`STR` into a 32-bit word.
+encode_parity_inst(inst: ArmInst) -> int {
+    op = inst.op;
+    if op == A64_PARITY_OP[#msub] {
+        if !ok_r(inst.rd) || !ok_r(inst.rn) || !ok_r(inst.rm) || !ok_r30(inst.ra) { A64_OP[#invalid] } else {
+            hdr = bitOr(bf(1, 31, 1), bf(P_K[#madd_top5], 24, 5));
+            or4(hdr, bf(1, 15, 1), bf(inst.ra, 10, 5), pack_rrr(inst.rm, inst.rn, inst.rd))
+        }
+    } else if op >= A64_PARITY_OP[#ldrb_uoff] && op <= A64_PARITY_OP[#strw_uoff] {
+        is_w32 = op == A64_PARITY_OP[#ldrsw_uoff] || op == A64_PARITY_OP[#strw_uoff];
+        stride = if is_w32 then P_K[#stride_i32] else 1;
+        if !ok_r(inst.rd)
+            || !ok_r(inst.rn)
+            || inst.imm < 0
+            || inst.imm mod stride != 0
+            || !in_unsigned(inst.imm div stride, 12) { A64_OP[#invalid] } else {
+            sz = if is_w32 then P_K[#sz_w32] else 0;
+            opc = if op == A64_PARITY_OP[#ldrsw_uoff] { P_K[#opc_ldrsw] } else if op
+                == A64_PARITY_OP[#ldrb_uoff] { 1 } else { 0 };
+            hi = or4(bf(sz, 30, 2), bf(P_K[#mem_top3], 27, 3), bf(1, 24, 2), bf(opc, 22, 2));
+            or4(hi, bf(inst.imm div stride, 10, 12), pack_rr(inst.rn, inst.rd), 0)
+        }
+    } else if op == A64_PARITY_OP[#ldr_d_reg] || op == A64_PARITY_OP[#str_d_reg] {
+        if !ok_r(inst.rd) || !ok_r(inst.rn) || !ok_r(inst.rm) { A64_OP[#invalid] } else {
+            opc = if op == A64_PARITY_OP[#ldr_d_reg] then 1 else 0;
+            hi = or4(bf(P_K[#sz_64], 30, 2), bf(P_K[#mem_top3], 27, 3), bf(1, 26, 1), bf(opc, 22, 2));
+            mid = or4(bf(1, 21, 1), bf(P_K[#opt_lsl], 13, 3), bf(1, 12, 1), bf(P_K[#reg_lo], 10, 2));
+            or4(hi, mid, pack_rrr(inst.rm, inst.rn, inst.rd), 0)
+        }
+    } else { A64_OP[#invalid] }
+}
+
+/// Decodes an extended parity AArch64 word (`MSUB`, `LDRB`/`STRB`, `LDRSW`/`STRW`, D-reg `LDR`/`STR`).
+decode_parity_word(w: int) -> ArmInst {
+    inv = mi(A64_OP[#invalid], 0, 0, 0, 0);
+    if w < 0 || w > A64_ENC[#u32_max] { inv } else {
+        (rd, rn, rm) = (ubits(w, 0, 5), ubits(w, 5, 5), ubits(w, 16, 5));
+        if ubits(w, 31, 1) == 1
+            && ubits(w, 24, 5) == P_K[#madd_top5]
+            && ubits(w, 15, 1) == 1
+            && ubits(w, 29, 2) == 0
+            && ubits(w, 21, 3) == 0 {
+            mk_inst(A64_PARITY_OP[#msub], rd, rn, rm, ubits(w, 10, 5), 0, 0, 0)
+        } else if ubits(w, 27, 3) == P_K[#mem_top3] {
+            (sz, v, mode, opc) = (ubits(w, 30, 2), ubits(w, 26, 1), ubits(w, 24, 2), ubits(w, 22, 2));
+            if v == 0 && mode == 1 {
+                im = ubits(w, 10, 12);
+                if sz == 0 && opc == 1 { mi(A64_PARITY_OP[#ldrb_uoff], rd, rn, 0, im) } else if sz == 0
+                    && opc == 0 { mi(A64_PARITY_OP[#strb_uoff], rd, rn, 0, im) } else if sz == P_K[#sz_w32]
+                    && opc == P_K[#opc_ldrsw] {
+                    mi(A64_PARITY_OP[#ldrsw_uoff], rd, rn, 0, im * P_K[#stride_i32])
+                } else if sz == P_K[#sz_w32] && opc == 0 {
+                    mi(A64_PARITY_OP[#strw_uoff], rd, rn, 0, im * P_K[#stride_i32])
+                } else { inv }
+            } else if v == 1
+                && sz == P_K[#sz_64]
+                && mode == 0
+                && ubits(w, 21, 1) == 1
+                && ubits(w, 13, 3) == P_K[#opt_lsl]
+                && ubits(w, 12, 1) == 1
+                && ubits(w, 10, 2) == P_K[#reg_lo]
+                && (opc == 1 || opc == 0) {
+                mi(if opc == 1 then A64_PARITY_OP[#ldr_d_reg] else A64_PARITY_OP[#str_d_reg], rd, rn, rm, 0)
+            } else { inv }
+        } else { inv }
+    }
+}
+
+/// Returns `true` iff [inst] round-trips bit-identically through `encode_parity_inst` and
+/// `decode_parity_word`.
+parity_roundtrip_ok(inst: ArmInst) -> bool {
+    w = encode_parity_inst(inst);
+    if w < 0 { false } else {
+        d = decode_parity_word(w);
+        d.op == inst.op
+            && d.rd == inst.rd
+            && d.rn == inst.rn
+            && d.rm == inst.rm
+            && d.ra == inst.ra
+            && d.imm == inst.imm
+            && d.cond == inst.cond
+            && d.shift == inst.shift
+    }
+}
+
+/// Emits the 8-word `CCMP` signed-division trap guard (`BRK #101` on `/0`, `BRK #102` on `i64::MIN / -1`).
+local emit_srem_div_guard(ws: [int]) -> [int] {
+    w0 = emit_w(ws, mi(A64_OP[#cbnz], A64_REG[#x17], 0, 0, P_K[#div_skip]));
+    w1 = emit_w(w0, mi(A64_OP[#movz], A64_REG[#x0], 0, 0, A64_ENC[#trap_div_zero]));
+    w2 = emit_w(w1, mi(A64_OP[#brk], 0, 0, 0, A64_ENC[#trap_div_zero]));
+    w3 = emit_w(w2, mi(A64_OP[#adds_imm], A64_REG[#x8], A64_REG[#x17], 0, 1));
+    w4 = emit_w(w3, mk_inst(A64_CLEVER_OP[#ccmp_imm], 0, A64_REG[#x16], 0, 0, 1, A64_COND[#eq], 0));
+    w5 = emit_w(w4, mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, P_K[#div_skip], A64_CLEVER_COND[#vc], 0));
+    w6 = emit_w(w5, mi(A64_OP[#movz], A64_REG[#x0], 0, 0, A64_ENC[#trap_div_overflow]));
+    emit_w(w6, mi(A64_OP[#brk], 0, 0, 0, A64_ENC[#trap_div_overflow]))
+}
+
+/// Lowers unchecked `#srem`/`#mod` (`x16 % x17`) via guarded `SDIV x8, x16, x17` + `MSUB x16, x8, x17, x16`.
+lower_srem_op(ws: [int], ra: RegAllocResult, vid: int, u0: int, u1: int) -> [int] {
+    w0 = emit_load_vreg(emit_load_vreg(ws, ra, u0, A64_REG[#x16]), ra, u1, A64_REG[#x17]);
+    w1 = emit_w(emit_srem_div_guard(w0), mi(A64_OP[#sdiv], A64_REG[#x8], A64_REG[#x16], A64_REG[#x17], 0));
+    w2 = ep(
+        w1,
+        mk_inst(A64_PARITY_OP[#msub], A64_REG[#x16], A64_REG[#x8], A64_REG[#x17], A64_REG[#x16], 0, 0, 0),
+    );
+    emit_store_vreg(w2, ra, vid, A64_REG[#x16])
+}
+
+/// Lowers `#cmp_ge` and unsigned `#cmp_ult`/`#cmp_ule`/`#cmp_ugt`/`#cmp_uge` via `CMP` + `CSET`.
+lower_cmp_ext_op(
+    ws: [int],
+    ra: RegAllocResult,
+    vid: int,
+    op: int,
+    u0: int,
+    u1: int,
+) -> [int] = if !CMP_EXT_CC.contains(op) { ws.push(A64_OP[#invalid]) } else {
+    w0 = emit_load_vreg(emit_load_vreg(ws, ra, u0, A64_REG[#x16]), ra, u1, A64_REG[#x17]);
+    w1 = emit_w(w0, mi(A64_OP[#cmp_reg], A64_REG[#zr], A64_REG[#x16], A64_REG[#x17], 0));
+    emit_store_vreg(
+        emit_w(w1, mk_inst(A64_OP[#cset], A64_REG[#x16], 0, 0, 0, 0, CMP_EXT_CC[op], 0)),
+        ra,
+        vid,
+        A64_REG[#x16],
+    )
+};
+
+/// Lowers NaN-safe `#fcmp_{le,gt,ge,ne}` (and `lt`/`eq`) via `FCMP d29, d30` + `CSET x16, <cc>`.
+lower_fcmp_ext_op(
+    ws: [int],
+    ra: RegAllocResult,
+    vid: int,
+    op: int,
+    u0: int,
+    u1: int,
+) -> [int] = if !FCMP_EXT_CC.contains(op) { ws.push(A64_OP[#invalid]) } else {
+    w0 = emit_load_vreg(emit_load_vreg(ws, ra, u0, A64_REG[#fp_scratch0]), ra, u1, A64_REG[#fp_scratch1]);
+    w1 = emit_w(w0, mi(A64_OP[#fcmp_d], 0, A64_REG[#fp_scratch0], A64_REG[#fp_scratch1], 0));
+    emit_store_vreg(
+        emit_w(w1, mk_inst(A64_OP[#cset], A64_REG[#x16], 0, 0, 0, 0, FCMP_EXT_CC[op], 0)),
+        ra,
+        vid,
+        A64_REG[#x16],
+    )
+};
+
+/// Lowers `#load_f64`, `#store_f64`, `#store_idx`, `#load_f64_idx`, `#store_f64_idx`, and `u8`/`i32` mem ops.
+lower_mem_ext_op(
+    ws: [int],
+    ra: RegAllocResult,
+    vid: int,
+    op: int,
+    u0: int,
+    u1: int,
+    u2: int,
+    im: int,
+) -> [int] {
+    (x16, x17, d0) = (A64_REG[#x16], A64_REG[#x17], A64_REG[#fp_scratch0]);
+    if op == IR_PARITY_OP[#load_f64] {
+        emit_store_vreg(
+            emit_w(emit_load_vreg(ws, ra, u0, x16), mi(A64_OP[#ldr_d_uoff], d0, x16, 0, im)),
+            ra,
+            vid,
+            d0,
+        )
+    } else if op == IR_PARITY_OP[#store_f64] {
+        emit_w(
+            emit_load_vreg(emit_load_vreg(ws, ra, u0, x16), ra, u1, d0),
+            mi(A64_OP[#str_d_uoff], d0, x16, 0, im),
+        )
+    } else if op == IR_PARITY_OP[#store_idx] {
+        w0 = emit_load_vreg(
+            emit_load_vreg(emit_load_vreg(ws, ra, u0, x16), ra, u1, x17),
+            ra,
+            u2,
+            A64_REG[#x8],
+        );
+        emit_w(w0, mi(A64_OP[#str_reg], A64_REG[#x8], x16, x17, 0))
+    } else if op == IR_PARITY_OP[#load_f64_idx] {
+        w0 = emit_load_vreg(emit_load_vreg(ws, ra, u0, x16), ra, u1, x17);
+        emit_store_vreg(ep(w0, mi(A64_PARITY_OP[#ldr_d_reg], d0, x16, x17, 0)), ra, vid, d0)
+    } else if op == IR_PARITY_OP[#store_f64_idx] {
+        w0 = emit_load_vreg(emit_load_vreg(emit_load_vreg(ws, ra, u0, x16), ra, u1, x17), ra, u2, d0);
+        ep(w0, mi(A64_PARITY_OP[#str_d_reg], d0, x16, x17, 0))
+    } else if op == IR_PARITY_OP[#load_u8] || op == IR_PARITY_OP[#load_i32] {
+        a_op = if op == IR_PARITY_OP[#load_u8] then A64_PARITY_OP[#ldrb_uoff] else A64_PARITY_OP[#ldrsw_uoff];
+        emit_store_vreg(ep(emit_load_vreg(ws, ra, u0, x16), mi(a_op, x16, x16, 0, im)), ra, vid, x16)
+    } else if op == IR_PARITY_OP[#store_u8] || op == IR_PARITY_OP[#store_i32] {
+        a_op = if op == IR_PARITY_OP[#store_u8] then A64_PARITY_OP[#strb_uoff] else A64_PARITY_OP[#strw_uoff];
+        ep(emit_load_vreg(emit_load_vreg(ws, ra, u0, x16), ra, u1, x17), mi(a_op, x17, x16, 0, im))
+    } else { ws.push(A64_OP[#invalid]) }
+}
+
+/// Lowers `#rodata_addr` or `#sym_addr` via relocated `ADRP x16 + ADD x16, x16, #0` (no dereference).
+lower_addr_op(ws: [int], rb: RelocBuf, fb: FixupBuf, ra: RegAllocResult, vid: int, op: int, im: int) -> (
+    [int],
+    RelocBuf,
+    FixupBuf,
+) {
+    is_ro = op == IR_PARITY_OP[#rodata_addr];
+    w_adrp = ws.len;
+    w1 = emit_w(ws, mi(A64_OP[#adrp], A64_REG[#x16], 0, 0, 0));
+    w_add = w1.len;
+    w2 = emit_store_vreg(
+        emit_w(w1, mi(A64_OP[#add_imm], A64_REG[#x16], A64_REG[#x16], 0, 0)),
+        ra,
+        vid,
+        A64_REG[#x16],
+    );
+    (sym_id, addend) = if is_ro then (sym_rodata(), im) else (im, 0);
+    { off, knd, sym, add, poff, pbl } = rb;
+    rb2 = RelocBuf(
+        off: off.push(w_adrp * A64_ENC[#insn_bytes]).push(w_add * A64_ENC[#insn_bytes]),
+        knd: knd.push(reloc_page21()).push(reloc_pageoff12()),
+        sym: sym.push(sym_id).push(sym_id),
+        add: add.push(addend).push(addend),
+        poff:,
+        pbl:,
+    );
+    fb2 = if is_ro {
+        { w, k, t, a, jt_s, jt_l, jt_a, jt_bytes } = fb;
+        FixupBuf(
+            w: w.push(w_adrp).push(w_add),
+            k: k.push(FX_KIND[#adrp]).push(FX_KIND[#add12]),
+            t: t.push(im).push(im),
+            a: a.push(0).push(0),
+            jt_s:,
+            jt_l:,
+            jt_a:,
+            jt_bytes:,
+        )
+    } else { fb };
+    (w2, rb2, fb2)
+}
+
+/// Lowers `#call_word` (`x0:x1` 2-word ABI): emits `BL`/`BLR`, stores `x0` into [vid], keeping `x1` live.
+lower_call_word_op(
+    ws: [int],
+    rb: RelocBuf,
+    es: EmitStats,
+    fn: IrFunc,
+    ra: RegAllocResult,
+    vid: int,
+    arg_start: int,
+    arg_cnt: int,
+    sym_id: int,
+    is_indirect: bool,
+    callee_vreg: int,
+) -> ([int], RelocBuf, EmitStats) {
+    wa = emit_marshal_call_args(ws, fn, ra, arg_start, arg_cnt);
+    w1 = if is_indirect then emit_load_vreg(wa, ra, callee_vreg, A64_REG[#x16]) else wa;
+    site = w1.len;
+    w2 = emit_w(
+        w1,
+        if is_indirect then mi(A64_OP[#blr], 0, A64_REG[#x16], 0, 0) else mi(A64_OP[#bl], 0, 0, 0, 0),
+    );
+    w3 = if fn.cryptosafe then emit_w(w2, mi(A64_OP[#msr_dit], 0, 0, 0, A64_ENC[#dit_enable])) else w2;
+    w4 = emit_store_vreg(w3, ra, vid, A64_REG[#x0]);
+    rb2 = if !is_indirect {
+        { off, knd, sym, add, poff, pbl } = rb;
+        RelocBuf(
+            off: off.push(site * A64_ENC[#insn_bytes]),
+            knd: knd.push(reloc_call26()),
+            sym: sym.push(sym_id),
+            add: add.push(0),
+            poff: poff.push(site * A64_ENC[#insn_bytes]),
+            pbl: pbl.push(1),
+        )
+    } else { rb };
+    (w4, rb2, if fn.cryptosafe then es with { dits = es.dits + 1 } else es)
+}
+
+/// Lowers `#word_hi` by capturing the AAPCS64 second return register `x1` into [vid].
+lower_word_hi_op(ws: [int], ra: RegAllocResult, vid: int) -> [int] = emit_store_vreg(
+    ws,
+    ra,
+    vid,
+    A64_REG[#x1],
+);
+
+/// Combined post-emit `Meets` + `@cryptosafe` ARMv8.4-DIT verification report.
+struct Arm64VerifyReport {
+    ok: bool,
+    meets_ok: bool,
+    meets_err: int,
+    ct_ok: bool,
+    ct_err: int,
+    mop_count: int,
+    div_guarded_count: int,
+    dit_enable_count: int,
+    dit_disable_count: int,
+    csel_count: int,
+}
+
+/// Extracts the 8-bit `x0..x7` secret argument taint bitmask from `IR_OP[#param]` nodes in [irf].
+arm64_secret_arg_mask(irf: IrFunc) -> int = loop i {
+    initial .mask = 0;
+    while i < irf.ops.len;
+    if gi(irf.ops, i, -1) == IR_OP[#param] && gi(irf.is_secret, i, 0) != 0 {
+        p_idx = gi(irf.imm, i, -1);
+        if p_idx >= 0 && p_idx < A64_REG[#arg_count] {
+            mask' = bitOr(mask, shl(1, p_idx));
+        };
+    };
+}.mask;
+
+/// Enforces `mop_verify` on every function and `ct_verify` on every `@cryptosafe` function over [code].
+arm64_verify_ct_and_mop_with_relocs(irf: IrFunc, code: [int], reloc_offs: [int]) -> Arm64VerifyReport {
+    mr = verify_meets_with_relocs(code, reloc_offs);
+    if irf.cryptosafe {
+        cr = verify_ct_dit_with_relocs(code, reloc_offs, arm64_secret_arg_mask(irf));
+        Arm64VerifyReport(
+            ok: mr.ok && cr.ok,
+            meets_ok: mr.ok,
+            meets_err: mr.error_code,
+            ct_ok: cr.ok,
+            ct_err: cr.error_code,
+            mop_count: mr.mop_count,
+            div_guarded_count: mr.div_guarded_count,
+            dit_enable_count: cr.dit_enable_count,
+            dit_disable_count: cr.dit_disable_count,
+            csel_count: cr.csel_count,
+        )
+    } else {
+        Arm64VerifyReport(
+            ok: mr.ok,
+            meets_ok: mr.ok,
+            meets_err: mr.error_code,
+            ct_ok: true,
+            ct_err: CT_ERR[#ok],
+            mop_count: mr.mop_count,
+            div_guarded_count: mr.div_guarded_count,
+            dit_enable_count: 0,
+            dit_disable_count: 0,
+            csel_count: 0,
+        )
+    }
+}
+
+/// Enforces `mop_verify` + `ct_verify` over [code] (32-bit AArch64 words) for [irf] without relocations.
+arm64_verify_ct_and_mop(irf: IrFunc, code: [int]) -> Arm64VerifyReport = arm64_verify_ct_and_mop_with_relocs(
+    irf,
+    code,
+    [],
+);
+
+/// Compiles [irf] via `arm64_compile_cfg_fn` and enforces both `mop_verify` and `ct_verify` fail-closed.
+arm64_compile_and_verify(irf: IrFunc) -> (Arm64UnitImage, Arm64VerifyReport) {
+    img = arm64_compile_cfg_fn(irf);
+    if img.status != 0 {
+        rep = Arm64VerifyReport(
+            ok: false,
+            meets_ok: false,
+            meets_err: MEETS_ERR[#cfg],
+            ct_ok: !irf.cryptosafe,
+            ct_err: if irf.cryptosafe then CT_ERR[#dit_frame] else CT_ERR[#ok],
+            mop_count: 0,
+            div_guarded_count: 0,
+            dit_enable_count: 0,
+            dit_disable_count: 0,
+            csel_count: 0,
+        );
+        (img, rep)
+    } else {
+        rep = arm64_verify_ct_and_mop_with_relocs(irf, img.words, img.reloc_offs);
+        if rep.ok then (img, rep) else (img with { status = -1 }, rep)
+    }
+}
