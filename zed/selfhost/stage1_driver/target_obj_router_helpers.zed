@@ -1,0 +1,419 @@
+//! Pure PE/COFF64 4-section packer and Win64 (`x86_64-windows`) `sret` ABI lowering (`PortCaps = []`) for
+//! `stage1_driver/target_obj_router.zed`.
+
+PortCaps = [];
+
+import bytes_util as bu;
+import inst.{OP, inst_mem, inst_ri, inst_rr, inst_zero, mk_inst};
+import ir.{IR, IrFunc, RegAllocPlan, TY, ir_is_call};
+import ir_validate.{ir_build_block_map, ir_validate};
+import lower.{RELOC, UnitImage};
+import lower_bigint.{BI_RELOC};
+import macho64_helpers.{macho_to_u8_bytes};
+import par_copy as pc;
+import regalloc.{regalloc_fn};
+import x64_abi_consts.{ABI};
+
+/// Shared PE/COFF64 machine IDs and Windows `__chkstk` sentinel symbol IDs.
+COFF_K = { #amd64 -> 0x8664, #arm64 -> 0xAA64, #chkstk_ms -> -16, #chkstk -> -17 };
+
+local W64_ARGS = [1, 2, 8, 9];
+
+local W64_CG = [3, 7, 6, 12, 13, 14, 15];
+
+local W64_CX = [6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+// --- 1. Shared PE/COFF64 Serializers & 4-Section Packer (`0x8664` & `0xAA64`) ---
+
+local coff_name8(b: [int], nm: Utf8String) -> [int] {
+    lim = if nm.byte_len < 8 then nm.byte_len else 8;
+    bu.push_zeros(
+        loop i {
+            initial .o = b;
+            while i < lim;
+            o*.push(nm.byte_at(i));
+        }.o,
+        8 - lim,
+    )
+}
+
+/// Appends an 18-byte COFF `IMAGE_SYMBOL` record, interning names `> 8` bytes into [st0].
+coff_emit_sym(b: [int], st0: [int], nm: Utf8String, val: int, sec: int, sty: int, cls: int, naux: int) -> (
+    [int],
+    [int],
+) {
+    (bn, st) = if nm.byte_len <= 8 { (coff_name8(b, nm), st0) } else {
+        s1 = loop i {
+            initial .s = st0;
+            while i < nm.byte_len;
+            s*.push(nm.byte_at(i));
+        }.s.push(0);
+        (bu.push_u32(bu.push_u32(b, 0), st0.len), s1)
+    };
+    (bu.push_u16(bu.push_u16(bu.push_u32(bn, val), sec), sty).push(cls).push(naux), st)
+}
+
+/// Appends a batch of COFF symbols with [nms] and per-symbol [vals] (default `0`).
+coff_emit_sym_list(sy0: [int], st0: [int], nms: [Utf8String], vals: [int], sec: int, sty: int, cls: int) -> (
+    [int],
+    [int],
+) {
+    r = loop i {
+        initial .sy = sy0;
+        initial .st = st0;
+        while i < nms.len;
+        (sy', st') = coff_emit_sym(sy, st, nms[i], bu.gi(vals, i, 0), sec, sty, cls, 0);
+    };
+    (r.sy, r.st)
+}
+
+/// Appends one 10-byte COFF `IMAGE_RELOCATION` entry `(VirtualAddress, SymbolTableIndex, Type)`.
+coff_emit_reloc(b: [int], va: int, sym: int, rty: int) -> [int] = bu.push_u16(
+    bu.push_u32(bu.push_u32(b, va), sym),
+    rty,
+);
+
+local coff_shdr(b: [int], nm: Utf8String, rsz: int, ro: int, relo: int, rc: int, fl: int) -> [int] {
+    ov = rc >= 0xFFFF;
+    b0 = bu.push_u32(bu.push_u32(bu.push_u32(coff_name8(b, nm), 0), 0), rsz);
+    b1 = bu.push_u32(bu.push_u32(bu.push_u32(b0, if rsz > 0 then ro else 0), if rc > 0 then relo else 0), 0);
+    bu.push_u32(
+        bu.push_u16(bu.push_u16(b1, if ov then 0xFFFF else rc), 0),
+        if ov then bitOr(fl, 0x01000000) else fl,
+    )
+}
+
+/// Packs a complete 4-section PE/COFF64 `.obj` (`.text`, `.rdata`, `.pdata`, `.xdata`) for [mach].
+pack_coff64_4sec(
+    mach: int,
+    is_a64: bool,
+    txt: ([int], [int], int),
+    rdata: [int],
+    pdat: ([int], [int], int),
+    xd: [int],
+    symt: ([int], int, [int]),
+) -> [int[0..=255]] | #coffErr {
+    (tcode, trels, t_nrel) = txt;
+    (pd, prels, p_nrel) = pdat;
+    (syms, sym_cnt, strs) = symt;
+    tp = bu.align_pad(180, 16);
+    (to, tro) = (180 + tp, 180 + tp + tcode.len);
+    rp = bu.align_pad(tro + trels.len, 16);
+    (ro, ar) = (tro + trels.len + rp, tro + trels.len + rp + rdata.len);
+    pp = bu.align_pad(ar, 4);
+    (po, pro) = (ar + pp, ar + pp + pd.len);
+    (xp, xo) = (bu.align_pad(pro + prels.len, 4), pro + prels.len + bu.align_pad(pro + prels.len, 4));
+    fh0 = bu.push_u32(bu.push_u32(bu.push_u16(bu.push_u16([], mach), 4), 0), xo + xd.len);
+    fh = bu.push_u16(bu.push_u16(bu.push_u32(fh0, sym_cnt), 0), 0);
+    s1 = coff_shdr(fh, ".text", tcode.len, to, tro, t_nrel, if is_a64 then 0x60300020 else 0x60500020);
+    s2 = coff_shdr(s1, ".rdata", rdata.len, ro, 0, 0, if is_a64 then 0x40400040 else 0x40500040);
+    s3 = coff_shdr(s2, ".pdata", pd.len, po, pro, p_nrel, 0x40300040);
+    s4 = coff_shdr(s3, ".xdata", xd.len, xo, 0, 0, 0x40300040);
+    b1 = bu.append_ints(bu.append_ints(bu.push_zeros(s4, tp), tcode), trels);
+    b2 = bu.append_ints(bu.push_zeros(bu.append_ints(bu.push_zeros(b1, rp), rdata), pp), pd);
+    b3 = bu.append_ints(bu.push_zeros(bu.append_ints(b2, prels), xp), xd);
+    out = macho_to_u8_bytes(bu.append_ints(bu.append_ints(b3, syms), strs));
+    if out.len == 0 then #coffErr else out
+}
+
+// --- 2. Win64 x64 ABI Lowering (31 `S1Word` `sret` Syms, 4 Shared Slots, `xmm6..15`, `__chkstk`) ---
+
+/// Returns `true` iff C runtime symbol [name] is one of the 31 exported `S1Word` `sret` functions.
+win64_sym_uses_sret(name: Utf8String) -> bool = match name {
+    ("s1_box_get_rc_word" | "s1_str_byte_at" | "s1_str_char_at" | "s1_str_from_bytes") -> true,
+    ("s1_arr_get_checked" | "s1_arr_set_checked_rc" | "s1_arr_set_checked" | "s1_arr_pop_checked") -> true,
+    ("s1_map_get" | "s1_map_index_get" | "s1_fs_read_file" | "s1_fs_file_exists") -> true,
+    ("s1_arr_only" | "s1_arr_find" | "s1_arr_find_last" | "s1_arr_find_key" | "s1_arr_find_entry") -> true,
+    ("s1_char32_checked" | "s1_arr_reduce" | "s1_str_to_int" | "s1_str_to_f64" | "s1_arr_find_map") -> true,
+    ("s1_arr_only_pred" | "s1_coll_reduce" | "s1_wave_advance_checked") -> true,
+    ("s1_wave_validate_graph_checked" | "s1_nested_fix_checked" | "s1_any_index") -> true,
+    ("s1_any_field" | "s1_unbox_any_tagged" | "s1_rat_div_checked") -> true,
+    _ -> false,
+};
+
+/// Returns `true` iff [fn] is eligible for direct single-block native Win64 ABI + `sret` lowering.
+win64_ir_supports_native(fn: IrFunc) -> bool = fn.num_blocks == 1
+    && !fn.cryptosafe
+    && loop i {
+        initial .ok = true;
+        while i < fn.ops.len && ok;
+        (op, im) = (bu.gi(fn.ops, i, -1), bu.gi(fn.imm, i, 0));
+        chk = im == BI_RELOC[#ir_int_checked] && op >= IR[#add] && op <= IR[#mul];
+        ok' = !chk && (op <= IR[#param] || op >= IR[#add] && op <= IR[#mul])
+            || op >= IR[#fadd] && op <= IR[#fmul]
+            || op >= IR[#load_i64] && op <= IR[#rodata_addr]
+            || op >= IR[#sym_addr_abs64] && op <= IR[#word_hi]
+            || op == IR[#ret]
+            || op == IR[#ret_word];
+    }.ok;
+
+local struct W64Frame { cg: [int], cx: [int], sret_o: int, xmm_b: int, sub: int, chk: bool }
+
+local struct W64St { buf: [int], ro: [int], rk: [int], rs: [int], ra: [int] }
+
+local is_sret(op: int, sid: int, fc: int, exts: [Utf8String]) -> bool = op == IR[#call_word]
+    && sid >= fc
+    && sid - fc < exts.len
+    && win64_sym_uses_sret(exts[sid - fc]);
+
+local plan_w64(fn: IrFunc, vblk: [int], fc: int, exts: [Utf8String], extra: int) -> (RegAllocPlan, W64Frame) {
+    ra0 = regalloc_fn(fn, vblk, 5, 4, 13);
+    sc = loop i {
+        initial .gm = bu.fill_ints(16, 0);
+        initial .xm = bu.fill_ints(16, 0);
+        initial .hc = false;
+        initial .ms = 0;
+        initial .hs = false;
+        while i < fn.ops.len;
+        r = bu.gi(ra0.vreg_reg, i, -1);
+        if r >= 0 && r < 16 {
+            f = bu.gi(fn.types, i, 0) == TY[#f64];
+            (gm', xm') = (if !f then bu.si(gm, r, 1) else gm, if f then bu.si(xm, r, 1) else xm);
+        };
+        op = bu.gi(fn.ops, i, 0);
+        if ir_is_call(op) {
+            sr = is_sret(op, bu.gi(fn.a0, i, 0), fc, exts);
+            stk = bu.gi(fn.a2, i, 0) + (if sr then 1 else 0) - 4;
+            (hc', hs', ms') = (true, hs || sr, if stk > ms then stk else ms);
+        };
+    };
+    (cg, cx) = (W64_CG.filter(r -> bu.gi(sc.gm, r, 0) != 0), W64_CX.filter(r -> bu.gi(sc.xm, r, 0) != 0));
+    oa = (if sc.hc || sc.hs || sc.ms > 0 then 32 else 0) + sc.ms * 8;
+    so = if sc.hs then oa + bu.align_pad(oa, 16) else -1;
+    a1 = if sc.hs then so + 16 else oa;
+    xb = a1 + bu.align_pad(a1, 16);
+    ms = xb + cx.len * 16 + ra0.spill_slots * 8 + (if extra > 0 then extra else 0);
+    sub = cg.len * 8 + ms + bu.align_pad(cg.len * 8 + ms, 16) - cg.len * 8;
+    ra1 = RegAllocPlan(
+        vreg_reg: ra0.vreg_reg,
+        vreg_spill: ra0.vreg_spill,
+        callee_regs: cg,
+        callee_count: cg.len,
+        spill_slots: ra0.spill_slots,
+        max_out_stack: sc.ms,
+        sub_rsp: sub,
+    );
+    (ra1, W64Frame(cg:, cx:, sret_o: so, xmm_b: xb, sub:, chk: sub >= 4096))
+}
+
+local emit_w64_prolog(fn: IrFunc, ra: RegAllocPlan, fp: W64Frame) -> ([int], int) {
+    b0 = pc.emit1(pc.emit1([], mk_inst(OP[#push_r], 0, 5, 0, 0, 0, 0, 0)), inst_rr(OP[#mov_rr], 5, 4));
+    b1 = loop k {
+        initial .b = b0;
+        while k < fp.cg.len;
+        b' = pc.emit1(b, mk_inst(OP[#push_r], 0, bu.gi(fp.cg, k, 3), 0, 0, 0, 0, 0));
+    }.b;
+    (b2, chk) = if fp.sub <= 0 { (b1, -1) } else if !fp.chk {
+        (pc.emit1(b1, inst_ri(OP[#sub_ri], 4, fp.sub)), -1)
+    } else {
+        bc = pc.emit1(
+            pc.emit1(b1, inst_ri(OP[#mov_eax_imm32], 0, fp.sub)),
+            mk_inst(OP[#call_rel32], 0, 0, 0, 0, 0, 0, 0),
+        );
+        (pc.emit1(bc, inst_rr(OP[#sub_rr], 4, 0)), bc.len - 4)
+    };
+    b3 = loop k {
+        initial .b = b2;
+        while k < fp.cx.len;
+        b' = pc.emit1(b, inst_mem(bu.EXT_OP[#movaps_store], 4, bu.gi(fp.cx, k, 6), fp.xmm_b + k * 16));
+    }.b;
+    pm = loop k {
+        initial .gd: [int] = [];
+        initial .gs: [int] = [];
+        initial .xd: [int] = [];
+        initial .xs: [int] = [];
+        initial sl = 0;
+        while k < bu.gi(fn.block_len, 0, 0);
+        if bu.gi(fn.ops, k, -1) == IR[#param] {
+            if sl < 4 && (bu.gi(ra.vreg_reg, k, -1) >= 0 || bu.gi(ra.vreg_spill, k, -1) >= 0) {
+                if bu.gi(fn.types, k, 0) == TY[#f64] {
+                    (xd', xs') = (xd.push(pc.vreg_loc_id(ra, k)), xs.push(sl));
+                } else {
+                    (gd', gs') = (gd.push(pc.vreg_loc_id(ra, k)), gs.push(bu.gi(W64_ARGS, sl, 1)));
+                };
+            };
+            sl' = sl + 1;
+        };
+    };
+    b4 = pc.emit_par_copy_pair(b3, ra, pm.gd, pm.gs, pm.xd, pm.xs);
+    b5 = loop k {
+        initial .b = b4;
+        initial sl = 0;
+        while k < bu.gi(fn.block_len, 0, 0);
+        if bu.gi(fn.ops, k, -1) == IR[#param] {
+            (r, f) = (bu.gi(ra.vreg_reg, k, -1), bu.gi(fn.types, k, 0) == TY[#f64]);
+            if sl >= 4 && (r >= 0 || bu.gi(ra.vreg_spill, k, -1) >= 0) {
+                (lo, t) = if f then (OP[#movsd_load], ABI[#xmm_scratch0]) else (OP[#load_mem], 11);
+                bt = pc.emit1(b, inst_mem(lo, if r >= 0 then r else t, 5, 48 + (sl - 4) * 8));
+                b' = if r >= 0 { bt } else if f { pc.store_xmm(bt, ra, k, t) } else {
+                    pc.store_gpr(bt, ra, k, t)
+                };
+            };
+            sl' = sl + 1;
+        };
+    }.b;
+    (b5, chk)
+}
+
+local emit_w64_epilog(buf: [int], fp: W64Frame) -> [int] {
+    b0 = loop k {
+        initial .b = buf;
+        while k < fp.cx.len;
+        b' = pc.emit1(b, inst_mem(bu.EXT_OP[#movaps_load], bu.gi(fp.cx, k, 6), 4, fp.xmm_b + k * 16));
+    }.b;
+    b1 = if fp.sub > 0 then pc.emit1(b0, inst_ri(OP[#add_ri], 4, fp.sub)) else b0;
+    b2 = loop k {
+        initial .b = b1;
+        while k < fp.cg.len;
+        b' = pc.emit1(b, mk_inst(OP[#pop_r], bu.gi(fp.cg, fp.cg.len - 1 - k, 3), 0, 0, 0, 0, 0, 0));
+    }.b;
+    pc.emit1(pc.emit1(b2, mk_inst(OP[#pop_r], 5, 0, 0, 0, 0, 0, 0)), inst_zero(OP[#ret]))
+}
+
+local emit_w64_call(
+    buf: [int],
+    fn: IrFunc,
+    ra: RegAllocPlan,
+    fp: W64Frame,
+    a0: int,
+    n: int,
+    sr: bool,
+    fpv: int,
+) -> ([int], int) {
+    (bias, ind) = (if sr then 1 else 0, fpv >= 0);
+    m = loop k {
+        initial .b = buf;
+        initial .gd: [int] = [];
+        initial .gs: [int] = [];
+        initial .xd: [int] = [];
+        initial .xs: [int] = [];
+        while k < n;
+        (av, ws) = (bu.gi(fn.call_args, a0 + k, 0), k + bias);
+        f = bu.gi(fn.types, av, 0) == TY[#f64];
+        if ws < 4 && f {
+            (xd', xs') = (xd.push(ws), xs.push(pc.vreg_loc_id(ra, av)));
+        } else if ws < 4 {
+            (gd', gs') = (gd.push(bu.gi(W64_ARGS, ws, 1)), gs.push(pc.vreg_loc_id(ra, av)));
+        } else {
+            r = bu.gi(ra.vreg_reg, av, -1);
+            (so, t) = if f then (OP[#movsd_store], ABI[#xmm_scratch0]) else (OP[#store_mem], 11);
+            bl = if r >= 0 then b else if f then pc.load_xmm(b, ra, av, t) else pc.load_gpr(b, ra, av, t);
+            b' = pc.emit1(bl, inst_mem(so, 4, if r >= 0 then r else t, 32 + (ws - 4) * 8));
+        };
+    };
+    (gd2, gs2) = if ind then (m.gd.push(11), m.gs.push(pc.vreg_loc_id(ra, fpv))) else (m.gd, m.gs);
+    bp = pc.emit_par_copy_pair(m.b, ra, gd2, gs2, m.xd, m.xs);
+    bs = if sr then pc.emit1(bp, inst_mem(OP[#lea_mem], 1, 4, fp.sret_o)) else bp;
+    (bc, ro) = if ind { (pc.emit1(bs, mk_inst(OP[#call_reg], 0, 11, 0, 0, 0, 0, 0)), -1) } else {
+        b1 = pc.emit1(bs, mk_inst(OP[#call_rel32], 0, 0, 0, 0, 0, 0, 0));
+        (b1, b1.len - 4)
+    };
+    if !sr { (bc, ro) } else {
+        b_lo = pc.emit1(bc, inst_mem(OP[#load_mem], 0, 4, fp.sret_o));
+        (pc.emit1(b_lo, inst_mem(OP[#load_mem], 2, 4, fp.sret_o + 8)), ro)
+    }
+}
+
+local push_rel(s: W64St, b: [int], o: int, k: int, sym: int, a: int) -> W64St = W64St(
+    buf: b,
+    ro: s.ro.push(o),
+    rk: s.rk.push(k),
+    rs: s.rs.push(sym),
+    ra: s.ra.push(a),
+);
+
+local const_gpr(b: [int], d: int, im: int) -> [int] = if d == 0 && bu.fits_u32(im) {
+    pc.emit1(b, inst_ri(OP[#mov_eax_imm32], 0, im))
+} else if bu.fits_i32(im) { pc.emit1(b, inst_ri(OP[#mov_ri32], d, im)) } else {
+    pc.emit1(b, inst_ri(OP[#movabs], d, im))
+};
+
+local step_w64_alu(ra: RegAllocPlan, b: [int], i: int, op: int, u0: int, u1: int, im: int) -> [int] {
+    (s0, s1) = (ABI[#xmm_scratch0], ABI[#xmm_scratch1]);
+    if op == IR[#const_i64] { pc.store_gpr(const_gpr(b, 0, im), ra, i, 0) } else if op == IR[#const_f64] {
+        pc.store_xmm(pc.emit1(const_gpr(b, 10, im), inst_rr(OP[#movq_xmm_gpr], s0, 10)), ra, i, s0)
+    } else if op >= IR[#add] && op <= IR[#mul] {
+        m = if op == IR[#add] then OP[#add_rr] else if op == IR[#sub] then OP[#sub_rr] else OP[#imul_rr];
+        b1 = pc.load_gpr(pc.load_gpr(b, ra, u0, 0), ra, u1, 11);
+        pc.store_gpr(pc.emit1(b1, inst_rr(m, 0, 11)), ra, i, 0)
+    } else if op >= IR[#fadd] && op <= IR[#fmul] {
+        m = if op == IR[#fadd] then OP[#addsd] else if op == IR[#fsub] then OP[#subsd] else OP[#mulsd];
+        b1 = pc.load_xmm(pc.load_xmm(b, ra, u0, s0), ra, u1, s1);
+        pc.store_xmm(pc.emit1(b1, inst_rr(m, s0, s1)), ra, i, s0)
+    } else if op == IR[#load_i64] {
+        pc.store_gpr(pc.emit1(pc.load_gpr(b, ra, u0, 10), inst_mem(OP[#load_mem], 0, 10, im)), ra, i, 0)
+    } else {
+        b1 = pc.load_gpr(pc.load_gpr(b, ra, u0, 10), ra, u1, 0);
+        pc.emit1(b1, inst_mem(OP[#store_mem], 10, 0, im))
+    }
+}
+
+local step_w64(
+    fn: IrFunc,
+    ra: RegAllocPlan,
+    fp: W64Frame,
+    fc: int,
+    ex: [Utf8String],
+    st: W64St,
+    i: int,
+) -> W64St {
+    (op, u0, u1) = (bu.gi(fn.ops, i, 0), bu.gi(fn.a0, i, 0), bu.gi(fn.a1, i, 0));
+    (u2, im) = (bu.gi(fn.a2, i, 0), bu.gi(fn.imm, i, 0));
+    if op == IR[#param] { st } else if op <= IR[#store_i64] {
+        st with { buf = step_w64_alu(ra, st.buf, i, op, u0, u1, im) }
+    } else if op == IR[#rodata_addr] || op == IR[#sym_addr_abs64] || op == IR[#sym_addr_pc32] {
+        abs = op == IR[#sym_addr_abs64];
+        b1 = pc.emit1(st.buf, if abs then inst_ri(OP[#movabs], 0, 0) else inst_mem(OP[#lea_rip], 0, 0, 0));
+        rs = if op == IR[#rodata_addr] then RELOC[#sym_rodata] else im;
+        ad = if abs then 0 else (if op == IR[#rodata_addr] then im else 0) - 4;
+        ro = b1.len - (if abs then 8 else 4);
+        push_rel(st, pc.store_gpr(b1, ra, i, 0), ro, if abs then 1 else 2, rs, ad)
+    } else if ir_is_call(op) {
+        ind = op == IR[#call_indirect];
+        sr = !ind && is_sret(op, u0, fc, ex);
+        (b1, co) = emit_w64_call(st.buf, fn, ra, fp, u1, u2, sr, if ind then u0 else -1);
+        is_f = bu.gi(fn.types, i, 0) == TY[#f64];
+        b2 = if is_f then pc.store_xmm(b1, ra, i, 0) else pc.store_gpr(b1, ra, i, 0);
+        if co >= 0 then push_rel(st, b2, co, RELOC[#plt32], u0, -4) else st with { buf = b2 }
+    } else if op == IR[#word_hi] { st with { buf = pc.store_gpr(st.buf, ra, i, 2) } } else if op == IR[#ret] {
+        is_f = bu.gi(fn.types, u0, 0) == TY[#f64];
+        b1 = if is_f then pc.load_xmm(st.buf, ra, u0, 0) else pc.load_gpr(st.buf, ra, u0, 0);
+        st with { buf = emit_w64_epilog(b1, fp) }
+    } else { st with { buf = emit_w64_epilog(pc.load_gpr(pc.load_gpr(st.buf, ra, u0, 0), ra, u1, 2), fp) } }
+}
+
+/// Compiles a validated single-block Win64 `IrFunc` (with 31-symbol `sret` and `__chkstk`) to `UnitImage`.
+win64_compile_single_block(fn: IrFunc, fn_cnt: int, exts: [Utf8String], extra: int, mingw: bool) -> UnitImage
+    | #invalidIr = match ir_validate(fn) {
+    (#invalidIr | #cryptoViolation) -> #invalidIr,
+    _ -> if !win64_ir_supports_native(fn) { #invalidIr } else {
+        match ir_build_block_map(fn) {
+            #invalidIr -> #invalidIr,
+            vblk -> {
+                (ra, fp) = plan_w64(fn, vblk, fn_cnt, exts, extra);
+                if !bu.fits_i32(fp.sub) { #invalidIr } else {
+                    (pbuf, chk) = emit_w64_prolog(fn, ra, fp);
+                    cs = if mingw then COFF_K[#chkstk_ms] else COFF_K[#chkstk];
+                    s0 = W64St(buf: pbuf, ro: [], rk: [], rs: [], ra: []);
+                    fin = loop i {
+                        initial .s = if chk >= 0 then push_rel(s0, pbuf, chk, 4, cs, -4) else s0;
+                        while i < fn.ops.len;
+                        s' = step_w64(fn, ra, fp, fn_cnt, exts, s, i);
+                    }.s;
+                    UnitImage(
+                        code: fin.buf,
+                        reloc_offs: fin.ro,
+                        reloc_kinds: fin.rk,
+                        reloc_syms: fin.rs,
+                        reloc_addends: fin.ra,
+                        callee_count: ra.callee_count,
+                        spill_slots: ra.spill_slots,
+                        sub_rsp: fp.sub,
+                        cryptosafe: false,
+                        host_features: fn.host_features,
+                    )
+                }
+            },
+        }
+    },
+};

@@ -1,0 +1,226 @@
+//! Unified pure-Zed 7-OS x ISA relocatable object / Wasm32 emitter router (`PortCaps = []`).
+//!
+//! Parses target triples into typed [TargetObjKind] (`#unsupportedTarget` fail-closed) and routes x86-64
+//! `UnitImage`s and Low-ZIR `IrFunc`s to Linux/macOS/Windows x86-64, Linux/macOS/Windows ARM64, & Wasm32.
+
+PortCaps = [];
+
+import bytes_util as bu;
+import elf64.{ComposedText, Elf64Input, compose_units, elf64_emit_object};
+import ir.{IrFunc};
+import loop_align.{compact_unit_nop_sleds};
+import lower.{RELOC, UnitImage};
+import lower_bigint.{RELOC_SYM_BI_MIN};
+import macho64.{macho64_emit_object};
+import macho64_helpers as mh;
+import stage1_driver.arm64_elf64_emit.{emit_units_arm64_elf64};
+import stage1_driver.lower_frames.{ExtPool};
+import stage1_driver.rc_interior_borrow.{ir_verify_no_interior_uaf};
+import stage1_driver.rodata.{RodataPool};
+import stage1_driver.target_obj_router_emit as re;
+import stage1_driver.target_obj_router_helpers as rh;
+import stage1_driver.types.{CompileErr, FnSig, empty_fn_sig, err_backend};
+import stage1_driver.verify_unit.{compile_one_verified_unit};
+import stage1_driver.wasm_wasi_emit.{emit_units_wasm32_wasi};
+
+/// Unified typed OS x ISA relocatable object / Wasm32 target selector.
+type TargetObjKind = #x64LinuxElf
+    | #x64MacosMacho
+    | #x64WindowsCoff
+    | #arm64LinuxElf
+    | #arm64MacosMacho
+    | #arm64WindowsCoff
+    | #riscv64LinuxElf
+    | #wasm32Wasi;
+
+// --- 1. Target Triple Parser & Metadata Helpers ---
+
+/// Parses a target triple or alias into [TargetObjKind], rejecting unknowns `#unsupportedTarget`.
+parse_target_obj_kind(triple: Utf8String) -> TargetObjKind | #unsupportedTarget = match triple {
+    ("x86_64-linux" | "x86_64-unknown-linux-gnu" | "x86_64-unknown-linux-musl") -> #x64LinuxElf,
+    ("linux-x86_64" | "linux-x64") -> #x64LinuxElf,
+    ("x86_64-macos" | "x86_64-apple-darwin" | "macos-x86_64" | "macos-x64") -> #x64MacosMacho,
+    ("x86_64-windows" | "x86_64-pc-windows-msvc" | "x86_64-pc-windows-gnu") -> #x64WindowsCoff,
+    ("windows-x86_64" | "windows-x64") -> #x64WindowsCoff,
+    ("aarch64-linux" | "aarch64-unknown-linux-gnu" | "aarch64-unknown-linux-musl") -> #arm64LinuxElf,
+    ("linux-aarch64" | "arm64-linux") -> #arm64LinuxElf,
+    ("aarch64-macos" | "aarch64-apple-darwin" | "macos-aarch64" | "arm64-macos") -> #arm64MacosMacho,
+    ("aarch64-windows" | "aarch64-pc-windows-msvc" | "aarch64-pc-windows-gnu") -> #arm64WindowsCoff,
+    ("windows-aarch64" | "arm64-windows") -> #arm64WindowsCoff,
+    ("riscv64-linux" | "riscv64-unknown-linux-gnu" | "riscv64-unknown-linux-musl") -> #riscv64LinuxElf,
+    ("wasm32-wasi" | "wasm32-wasip1" | "wasm32-unknown-unknown") -> #wasm32Wasi,
+    _ -> #unsupportedTarget,
+};
+
+/// Returns the canonical triple string for [kind].
+target_obj_canonical_triple(kind: TargetObjKind) -> Utf8String = match kind {
+    #x64LinuxElf -> "x86_64-unknown-linux-gnu",
+    #x64MacosMacho -> "x86_64-apple-darwin",
+    #x64WindowsCoff -> "x86_64-pc-windows-msvc",
+    #arm64LinuxElf -> "aarch64-unknown-linux-gnu",
+    #arm64MacosMacho -> "aarch64-apple-darwin",
+    #arm64WindowsCoff -> "aarch64-pc-windows-msvc",
+    #riscv64LinuxElf -> "riscv64-unknown-linux-gnu",
+    #wasm32Wasi -> "wasm32-wasi",
+};
+
+/// Returns `true` iff [kind] requires the Darwin leading `_` prefix on C/Zed symbols.
+target_obj_uses_leading_underscore(kind: TargetObjKind) -> bool = kind == #x64MacosMacho
+    || kind == #arm64MacosMacho;
+
+/// Returns the canonical output file extension (`".o"`, `".obj"`, or `".wasm"`) for [kind].
+target_obj_file_ext(kind: TargetObjKind) -> Utf8String = if kind == #x64WindowsCoff
+    || kind == #arm64WindowsCoff then ".obj" else if kind == #wasm32Wasi then ".wasm" else ".o";
+
+/// Returns `true` iff Windows target [triple] selects MinGW `___chkstk_ms` (else MSVC `__chkstk`).
+target_obj_uses_mingw_chkstk(triple: Utf8String) -> bool = triple == "x86_64-pc-windows-gnu";
+
+// --- 2. Compiled x86-64 `UnitImage` Routing ---
+
+local validate_x64_relocs(comp: ComposedText, tot_g: int, allow_chk: bool) -> bool {
+    n = comp.reloc_offs.len;
+    min_s = if allow_chk then -17 else RELOC_SYM_BI_MIN;
+    comp.reloc_syms.len == n
+        && comp.reloc_kinds.len == n
+        && comp.reloc_addends.len == n
+        && loop i {
+            initial .ok = true;
+            while i < n && ok;
+            ro = bu.gi(comp.reloc_offs, i, -1);
+            rk = bu.gi(comp.reloc_kinds, i, 0);
+            rs = bu.gi(comp.reloc_syms, i, -99);
+            w = if rk == RELOC[#abs64] then 8 else 4;
+            ok' = ro >= 0 && ro + w <= comp.code.len && (rs >= min_s && rs <= -1 || rs >= 0 && rs < tot_g);
+        }.ok
+}
+
+/// Routes pre-compiled x86-64 [UnitImage]s to Linux ELF64, macOS Mach-O 64, or Windows COFF64 `.obj` + SEH.
+route_x64_units_to_obj(
+    kind: TargetObjKind,
+    units: [UnitImage],
+    fn_names: [Utf8String],
+    ext_names: [Utf8String],
+    rodata: [int],
+) -> [int[0..=255]] | CompileErr = if units.len != fn_names.len {
+    err_backend("x64 unit/name count mismatch")
+} else if kind != #x64LinuxElf && kind != #x64MacosMacho && kind != #x64WindowsCoff {
+    err_backend("x64 UnitImage cannot route to `" ++ target_obj_canonical_triple(kind) ++ "`")
+} else {
+    comp = compose_units(units);
+    if !validate_x64_relocs(comp, fn_names.len + ext_names.len, kind == #x64WindowsCoff) {
+        err_backend("invalid x64 composed relocation offset or symbol index")
+    } else {
+        inp = Elf64Input(
+            code: comp.code,
+            rodata:,
+            fn_offs: comp.fn_offs,
+            fn_lens: comp.fn_lens,
+            fn_names:,
+            ext_names:,
+            ro_sym_names: [],
+            ro_sym_offs: [],
+            ro_sym_lens: [],
+            reloc_offs: comp.reloc_offs,
+            reloc_kinds: comp.reloc_kinds,
+            reloc_syms: comp.reloc_syms,
+            reloc_addends: comp.reloc_addends,
+        );
+        if kind == #x64LinuxElf {
+            match elf64_emit_object(inp) {
+                #elfError -> err_backend("elf64_emit_object rejected composed x64 object"),
+                raw -> {
+                    bs = mh.macho_to_u8_bytes(raw);
+                    if bs.len == 0 && raw.len > 0 then err_backend("ELF64 byte out of 0..=255") else bs
+                },
+            }
+        } else if kind == #x64MacosMacho {
+            bs = macho64_emit_object(inp);
+            if bs.len == 0 then err_backend("macho64_emit_object rejected composed x64 object") else bs
+        } else { re.emit_x64_coff64_inp(inp) }
+    }
+};
+
+// --- 3. Unified 7-OS x ISA Low-ZIR `IrFunc` Router ---
+
+local compile_x64_ir_units(fns: [FnSig], irs: [IrFunc], exts: ExtPool, is_win: bool, mingw: bool) -> (
+    [UnitImage],
+    [Utf8String],
+)
+    | CompileErr {
+    st = loop i {
+        initial .units: [UnitImage] = [];
+        initial .names: [Utf8String] = [];
+        initial .err: CompileErr | #none = #none;
+        while i < irs.len && match err { #none -> true, _ -> false };
+        (sig, irf) = (if i < fns.len then fns[i] else empty_fn_sig(), irs[i]);
+        if !ir_verify_no_interior_uaf(irf, exts, fns.len) {
+            err' = err_backend("interior-pointer UAF detected in `" ++ sig.name ++ "`");
+        } else if is_win && rh.win64_ir_supports_native(irf) {
+            match rh.win64_compile_single_block(irf, fns.len, exts.names, 0, mingw) {
+                #invalidIr -> {
+                    err' = err_backend("Win64 ABI lowering failed in `" ++ sig.name ++ "`");
+                },
+                u -> {
+                    (units', names') = (units.push(u), names.push(sig.export_name));
+                },
+            };
+        } else {
+            match compile_one_verified_unit(irf, sig, 5, 4, 13) {
+                #err(e) -> {
+                    err' = #err(e);
+                },
+                u -> {
+                    (units', names') = (units.push(compact_unit_nop_sleds(u)), names.push(sig.export_name));
+                },
+            };
+        };
+    };
+    match st.err { #err(e) -> #err(e), #none -> (st.units, st.names) }
+}
+
+/// Routes Low-ZIR [IrFunc]s with [fns], [exts], and [rd] to any of the 7 verified OS x ISA object emitters.
+route_ir_to_target_obj_opt(
+    kind: TargetObjKind,
+    fns: [FnSig],
+    irs: [IrFunc],
+    exts: ExtPool,
+    rd: RodataPool,
+    mingw_chkstk: bool,
+) -> [int[0..=255]] | CompileErr = match kind {
+    (#x64LinuxElf | #x64MacosMacho | #x64WindowsCoff) -> match compile_x64_ir_units(
+        fns,
+        irs,
+        exts,
+        kind == #x64WindowsCoff,
+        mingw_chkstk,
+    ) {
+        #err(e) -> #err(e),
+        (units, names) -> route_x64_units_to_obj(kind, units, names, exts.names, rd.bytes),
+    },
+    #arm64LinuxElf -> emit_units_arm64_elf64(fns, irs, exts, rd),
+    #arm64MacosMacho -> re.emit_arm64_macho64_units(fns, irs, exts, rd),
+    #arm64WindowsCoff -> re.emit_arm64_coff64_units(fns, irs, exts, rd),
+    #wasm32Wasi -> emit_units_wasm32_wasi(fns, irs, exts, rd),
+    #riscv64LinuxElf -> err_backend("riscv64-linux Low-ZIR lowering bridge is not yet wired"),
+};
+
+/// Routes Low-ZIR [IrFunc]s to [kind] using default MSVC `__chkstk` on Windows x64.
+route_ir_to_target_obj(
+    kind: TargetObjKind,
+    fns: [FnSig],
+    irs: [IrFunc],
+    exts: ExtPool,
+    rd: RodataPool,
+) -> [int[0..=255]] | CompileErr = route_ir_to_target_obj_opt(kind, fns, irs, exts, rd, false);
+
+/// Parses [triple] fail-closed (`#unsupportedTarget`) and routes Low-ZIR [IrFunc]s to the target emitter.
+route_ir_to_triple_obj(
+    triple: Utf8String,
+    fns: [FnSig],
+    irs: [IrFunc],
+    exts: ExtPool,
+    rd: RodataPool,
+) -> [int[0..=255]] | CompileErr | #unsupportedTarget = match parse_target_obj_kind(triple) {
+    #unsupportedTarget -> #unsupportedTarget,
+    kind -> route_ir_to_target_obj_opt(kind, fns, irs, exts, rd, target_obj_uses_mingw_chkstk(triple)),
+};
