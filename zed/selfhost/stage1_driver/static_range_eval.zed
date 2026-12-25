@@ -1,0 +1,456 @@
+//! Sound integer interval evaluation, condition narrowing, and pattern binding (`PortCaps = []`) for
+//! `static_range_check.zed`, `static_ext.zed`, and `static_check.zed`.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_pat, arena_stmt, arena_ty};
+import syntax.ast.expr_ops.{BinOp, CallArg};
+import syntax.ast.ids.{ExprId, PatId};
+import syntax.ast.ty_pat.{PatField};
+import stage1_driver.static_facets.{
+    FnFacetInfo,
+    I64_MAX,
+    I64_MIN,
+    StaticTypeMeta,
+    empty_type_meta,
+    extract_type_meta,
+    meta_hi_incl,
+    parse_static_int_str,
+};
+import stage1_driver.types.{err_check};
+
+local type Str = Utf8String;
+
+local type Sym = StringInterner;
+
+local type Env = Map(Utf8String, StaticTypeMeta);
+
+local type Fns = Map(Utf8String, FnFacetInfo);
+
+local type Iv = (bool, int, int);
+
+local UNK: Iv = (false, I64_MIN, I64_MAX);
+
+local MAX_LEN_BND = 1099511627776;
+
+local in_lim(a: int, b: int, m: int) -> bool = a >= 0 - m && b <= m;
+
+local min2(a: int, b: int) -> int = if a < b then a else b;
+
+local max2(a: int, b: int) -> int = if a > b then a else b;
+
+local join_iv(a: Iv, b: Iv) -> Iv = if a[0] && b[0] then (true, min2(a[1], b[1]), max2(a[2], b[2])) else UNK;
+
+/// Constructs a [StaticTypeMeta] carrying the closed integer interval `[lo..=hi]`.
+iv_m(lo: int, hi: int) -> StaticTypeMeta = empty_type_meta() with {
+    has_range = true,
+    range_lo = lo,
+    range_hi = hi,
+    range_incl = true,
+};
+
+local isect_m(c: StaticTypeMeta, lo: int, hi: int) -> StaticTypeMeta {
+    nlo = max2(if c.has_range then c.range_lo else I64_MIN, lo);
+    nhi = min2(if c.has_range then meta_hi_incl(c) else I64_MAX, hi);
+    if nlo <= nhi then c with { has_range = true, range_lo = nlo, range_hi = nhi, range_incl = true } else c
+}
+
+/// Immutable context for sound static integer interval evaluation.
+struct RangeCtx { arena: AstArena, it: Sym, fns: Fns, env: Env }
+
+local path_key(a: AstArena, it: Sym, eid: ExprId) -> Str = match arena_expr(a, eid) {
+    #name(s) -> interner_resolve_or_empty(it, s),
+    #field(ef) -> {
+        p = path_key(a, it, ef.receiver);
+        if p != "" then p ++ "." ++ interner_resolve_or_empty(it, ef.field) else ""
+    },
+    #annotated(an) -> path_key(a, it, an.expr),
+    #withFacet(wf) -> path_key(a, it, wf.base),
+    #without(wo) -> path_key(a, it, wo.base),
+    _ -> "",
+};
+
+local push_pf(it: Sym, e0: Env, s0: [PatId], fs: [PatField], m: StaticTypeMeta) -> (Env, [PatId]) {
+    st = loop i {
+        initial .e = e0;
+        initial .s = s0;
+        while i < fs.len;
+        (e', s') = match fs[i].pat {
+            #none -> (e.set(interner_resolve_or_empty(it, fs[i].name), m), s),
+            sp -> (e, s.push(sp)),
+        };
+    };
+    (st.e, st.s)
+}
+
+/// Binds every variable introduced by pattern [pid] into [env0] with metadata [m] (iterative `O(1)` stack).
+bind_pat_meta_env(a: AstArena, it: Sym, env0: Env, pid: PatId, m: StaticTypeMeta) -> Env = loop {
+    initial .env = env0;
+    initial .stk: [PatId] = [pid];
+    while stk.len > 0;
+    top = gi(stk, stk.len - 1, -1);
+    rest = stk.slice(0, stk.len - 1);
+    (env', stk') = match arena_pat(a, top) {
+        #name(s) -> (env.set(interner_resolve_or_empty(it, s), m), rest),
+        (#tuple(ps) | #or(ps)) -> (env, rest ++ ps),
+        #list(pl) -> (
+            match pl.rest { #none -> env, rs -> env.set(interner_resolve_or_empty(it, rs), m) },
+            rest ++ pl.items,
+        ),
+        #is(pi) -> (
+            match pi.binder { #none -> env, bs -> env.set(interner_resolve_or_empty(it, bs), m) },
+            rest,
+        ),
+        #atom(pa) -> push_pf(it, env, rest ++ pa.ordered, pa.fields, m),
+        #ctor(pc) -> push_pf(it, env, rest, pc.fields, m),
+        #record(fs) -> push_pf(it, env, rest, fs, m),
+        _ -> (env, rest),
+    };
+}.env;
+
+local narrow_one(env: Env, k: Str, cc: int, lo: int, hi: int) -> Env = if k == "" || cc < 0 || cc == 5 {
+    env
+} else {
+    cur = env.get(k) else #notFound -> @sentinel empty_type_meta();
+    nm = if cc == 0 && hi > I64_MIN { isect_m(cur, I64_MIN, hi - 1) } else if cc == 1 {
+        isect_m(cur, I64_MIN, hi)
+    } else if cc == 2 && lo < I64_MAX { isect_m(cur, lo + 1, I64_MAX) } else if cc == 3 {
+        isect_m(cur, lo, I64_MAX)
+    } else if cc == 4 { isect_m(cur, lo, hi) } else { cur };
+    env.set(k, nm)
+};
+
+/// Narrows variable intervals in [rc.env] assuming boolean condition [cond] evaluates to [truth].
+narrow_env_for_cond(rc: RangeCtx, cond: ExprId, truth: bool) -> Env = match arena_expr(rc.arena, cond) {
+    #annotated(an) -> narrow_env_for_cond(rc, an.expr, truth),
+    #unary(u) -> if u.op is #not then narrow_env_for_cond(rc, u.operand, !truth) else rc.env,
+    #binary(b) -> if b.op is #and && truth {
+        narrow_env_for_cond(rc with { env = narrow_env_for_cond(rc, b.lhs, true) }, b.rhs, true)
+    } else if b.op is #or && !truth {
+        narrow_env_for_cond(rc with { env = narrow_env_for_cond(rc, b.lhs, false) }, b.rhs, false)
+    } else {
+        c0 = match b.op { #lt -> 0, #le -> 1, #gt -> 2, #ge -> 3, #eq -> 4, #ne -> 5, _ -> -1 };
+        if c0 < 0 { rc.env } else {
+            cc = if truth then c0 else match c0 { 0 -> 3, 1 -> 2, 2 -> 1, 3 -> 0, 4 -> 5, _ -> 4 };
+            sw = match cc { 0 -> 2, 1 -> 3, 2 -> 0, 3 -> 1, _ -> cc };
+            (lk, rk) = (path_key(rc.arena, rc.it, b.lhs), path_key(rc.arena, rc.it, b.rhs));
+            (liv, riv) = (eval_expr_int_interval(rc, b.lhs), eval_expr_int_interval(rc, b.rhs));
+            e1 = if lk != "" && riv[0] then narrow_one(rc.env, lk, cc, riv[1], riv[2]) else rc.env;
+            if rk != "" && liv[0] then narrow_one(e1, rk, sw, liv[1], liv[2]) else e1
+        }
+    },
+    #is(ei) -> if truth == !ei.negated {
+        k = path_key(rc.arena, rc.it, ei.expr);
+        match if k == "" then #err(err_check("")) else extract_type_meta(rc.arena, rc.it, ei.ty) {
+            #err(_) -> rc.env,
+            tm -> if tm.has_range then rc.env.set(
+                k,
+                isect_m(
+                    rc.env.get(k) else #notFound -> @sentinel empty_type_meta(),
+                    tm.range_lo,
+                    meta_hi_incl(tm),
+                ),
+            ) else rc.env,
+        }
+    } else { rc.env },
+    _ -> rc.env,
+};
+
+local eval_bin_iv(op: BinOp, l: Iv, r: Iv) -> Iv {
+    (lok, llo, lhi) = l;
+    (rok, rlo, rhi) = r;
+    h = 4611686018427387903;
+    if op is #add && lok && rok {
+        hi_sat = lhi == I64_MAX && rlo >= 0 && llo <= I64_MAX - rlo
+            || rhi == I64_MAX && llo >= 0 && rlo <= I64_MAX - llo;
+        lo_sat = llo == I64_MIN && rhi <= 0 && lhi >= I64_MIN - rhi
+            || rlo == I64_MIN && lhi <= 0 && rhi >= I64_MIN - lhi;
+        if hi_sat { (true, llo + rlo, I64_MAX) } else if lo_sat { (true, I64_MIN, lhi + rhi) } else if in_lim(
+            llo,
+            lhi,
+            h,
+        )
+            && in_lim(rlo, rhi, h) { (true, llo + rlo, lhi + rhi) } else { UNK }
+    } else if op is #sub && lok && rok {
+        if lhi == I64_MAX && (rhi <= 0 && llo <= I64_MAX + rhi || rlo >= 0 && rhi <= llo) {
+            (true, llo - rhi, I64_MAX)
+        } else if in_lim(llo, lhi, h) && in_lim(rlo, rhi, h) { (true, llo - rhi, lhi - rlo) } else { UNK }
+    } else if op is #mul && lok && rok && in_lim(llo, lhi, 3037000499) && in_lim(rlo, rhi, 3037000499) {
+        (p1, p2, p3, p4) = (llo * rlo, llo * rhi, lhi * rlo, lhi * rhi);
+        (true, min2(min2(p1, p2), min2(p3, p4)), max2(max2(p1, p2), max2(p3, p4)))
+    } else if (op is #intDiv || op is #div) && lok && rok && llo >= 0 && rlo > 0 {
+        (true, llo div rhi, lhi div rlo)
+    } else if op is #mod && rok && rlo > 0 { (true, 0, rhi - 1) } else { UNK }
+}
+
+/// Returns `true` iff [cn] is a range-preserving scalar builtin (`bitAnd`/`min`/`max`/`abs`/`clamp`).
+is_range_bi(cn: Str) -> bool = cn == "bitAnd" || cn == "min" || cn == "max" || cn == "abs" || cn == "clamp";
+
+local arg_eid(args: [CallArg], i: int) -> ExprId = match args[i] {
+    #outOfBounds -> -1,
+    ca -> ca.value else #none -> @sentinel -1,
+};
+
+local eval_call_iv(rc: RangeCtx, callee: ExprId, args: [CallArg]) -> Iv = match arena_expr(rc.arena, callee) {
+    #name(s) -> {
+        cn = interner_resolve_or_empty(rc.it, s);
+        (e0, e1) = (arg_eid(args, 0), arg_eid(args, 1));
+        l = if e0 >= 0 then eval_expr_int_interval(rc, e0) else UNK;
+        r = if e1 >= 0 then eval_expr_int_interval(rc, e1) else UNK;
+        if cn == "bitAnd" && e0 >= 0 && e1 >= 0 {
+            if l[0] && l[1] >= 0 && r[0] && r[1] >= 0 { (true, 0, min2(l[2], r[2])) } else if l[0]
+                && l[1] >= 0 { (true, 0, l[2]) } else if r[0] && r[1] >= 0 { (true, 0, r[2]) } else { UNK }
+        } else if cn == "min" && l[0] && r[0] { (true, min2(l[1], r[1]), min2(l[2], r[2])) } else if cn
+            == "max"
+            && l[0]
+            && r[0] { (true, max2(l[1], r[1]), max2(l[2], r[2])) } else if cn == "abs"
+            && l[0]
+            && l[1] > I64_MIN {
+            (
+                true,
+                if l[1] >= 0 then l[1] else if l[2] <= 0 then 0 - l[2] else 0,
+                max2(if l[1] < 0 then 0 - l[1] else l[1], if l[2] < 0 then 0 - l[2] else l[2]),
+            )
+        } else if cn == "clamp" && args.len >= 3 {
+            h = eval_expr_int_interval(rc, arg_eid(args, 2));
+            if r[0] && h[0] && r[2] <= h[1] then (true, r[1], h[2]) else UNK
+        } else {
+            match rc.fns.get(cn) {
+                #notFound -> UNK,
+                fi -> if fi.ret_meta.has_range then (
+                    true,
+                    fi.ret_meta.range_lo,
+                    meta_hi_incl(fi.ret_meta),
+                ) else UNK,
+            }
+        }
+    },
+    _ -> UNK,
+};
+
+/// Evaluates the non-failure payload interval of an `else`-base expression [eid] under [rc].
+eval_else_base_iv(rc: RangeCtx, eid: ExprId) -> Iv {
+    iv0 = eval_expr_int_interval(rc, eid);
+    if iv0[0] { iv0 } else {
+        cn = match arena_expr(rc.arena, eid) {
+            #call(c) -> match arena_expr(rc.arena, c.callee) {
+                #name(s) -> interner_resolve_or_empty(rc.it, s),
+                _ -> "",
+            },
+            _ -> "",
+        };
+        rtid = if cn == "" { -1 } else {
+            loop d {
+                initial .t = -1;
+                while d < rc.arena.decls.len && t < 0;
+                t' = match match arena_decl(rc.arena, d) {
+                    #annotated(da) -> arena_decl(rc.arena, da.decl),
+                    x -> x,
+                } {
+                    #function(f) -> if interner_resolve_or_empty(rc.it, f.name) == cn then (f.ret_ty
+                        else #none -> @sentinel -1) else t,
+                    _ -> t,
+                };
+            }.t
+        };
+        match if rtid < 0 then #error else arena_ty(rc.arena, rtid) {
+            #or(ms) -> {
+                st = loop k {
+                    initial .acc = UNK;
+                    initial .saw = false;
+                    initial .ok = true;
+                    while k < ms.len && ok;
+                    mt = arena_ty(rc.arena, ms[k]);
+                    if !(mt is #atom(_) || mt is #atomApply(_)) {
+                        match extract_type_meta(rc.arena, rc.it, ms[k]) {
+                            #err(_) -> {
+                                ok' = false;
+                            },
+                            tm -> if !tm.has_range {
+                                ok' = false;
+                            } else {
+                                miv = (true, tm.range_lo, meta_hi_incl(tm));
+                                (acc', saw') = (if saw then join_iv(acc, miv) else miv, true);
+                            },
+                        };
+                    };
+                };
+                if st.ok && st.saw then st.acc else UNK
+            },
+            _ -> UNK,
+        }
+    }
+}
+
+local bind_iv_meta(rc: RangeCtx, e: Env, nm: Str, tid: int, val_id: ExprId) -> Env {
+    dm = if tid < 0 { empty_type_meta() } else {
+        match extract_type_meta(rc.arena, rc.it, tid) { #err(_) -> empty_type_meta(), m -> m }
+    };
+    if dm.has_range { e.set(nm, dm) } else {
+        viv = eval_expr_int_interval(rc, val_id);
+        e.set(nm, if viv[0] then iv_m(viv[1], viv[2]) else empty_type_meta())
+    }
+}
+
+local eval_block_iv(rc: RangeCtx, stmts: [int], tail: ExprId | #none) -> Iv {
+    benv = loop i {
+        initial .e = rc.env;
+        while i < stmts.len;
+        rc1 = rc with { env = e };
+        e' = match arena_stmt(rc.arena, gi(stmts, i, -1)) {
+            #bind(sb) -> if sb.targets.len == 1 {
+                match sb.targets[0] {
+                    #name(s) -> bind_iv_meta(
+                        rc1,
+                        e,
+                        interner_resolve_or_empty(rc.it, s),
+                        sb.ty else #none -> @sentinel -1,
+                        sb.value,
+                    ),
+                    _ -> e,
+                }
+            } else {
+                tup = match arena_expr(rc.arena, sb.value) { #tuple(es) -> es, _ -> [] };
+                loop k {
+                    initial .e2 = e;
+                    while k < sb.targets.len;
+                    e2' = match sb.targets[k] {
+                        #name(s) -> {
+                            viv = if k < tup.len then eval_expr_int_interval(rc1, tup[k]) else UNK;
+                            e2.set(
+                                interner_resolve_or_empty(rc.it, s),
+                                if viv[0] then iv_m(viv[1], viv[2]) else empty_type_meta(),
+                            )
+                        },
+                        _ -> e2,
+                    };
+                }.e2
+            },
+            #initial(si) -> match si.target {
+                #typed(itd) -> bind_iv_meta(
+                    rc1,
+                    e,
+                    interner_resolve_or_empty(rc.it, itd.name),
+                    itd.ty,
+                    si.value,
+                ),
+                #names(ss) -> match ss[0] {
+                    #outOfBounds -> e,
+                    s -> bind_iv_meta(rc1, e, interner_resolve_or_empty(rc.it, s), -1, si.value),
+                },
+                _ -> e,
+            },
+            _ -> e,
+        };
+    }.e;
+    match tail { #none -> UNK, te -> eval_expr_int_interval(rc with { env = benv }, te) }
+}
+
+local eval_access_iv(rc: RangeCtx, eid: ExprId) -> Iv = match arena_expr(rc.arena, eid) {
+    #field(ef) -> {
+        fnm = interner_resolve_or_empty(rc.it, ef.field);
+        if fnm == "len" || fnm == "byte_len" || fnm == "count" { (true, 0, MAX_LEN_BND) } else {
+            pk = path_key(rc.arena, rc.it, eid);
+            match if pk == "" then #notFound else rc.env.get(pk) {
+                #notFound -> UNK,
+                m -> if m.has_range then (true, m.range_lo, meta_hi_incl(m)) else UNK,
+            }
+        }
+    },
+    #methodCall(mc) -> {
+        mnm = interner_resolve_or_empty(rc.it, mc.method);
+        if mnm == "byte_at" { (true, 0, 255) } else if mc.args.len == 0
+            && (mnm == "len" || mnm == "byte_len" || mnm == "count") { (true, 0, MAX_LEN_BND) } else { UNK }
+    },
+    #index(ix) -> match arena_expr(rc.arena, ix.receiver) {
+        #name(rs) -> {
+            rnm = interner_resolve_or_empty(rc.it, rs);
+            match arena_expr(rc.arena, ix.index) {
+                #atom(asym) -> {
+                    ak = rnm ++ "[#" ++ interner_resolve_or_empty(rc.it, asym) ++ "]";
+                    match rc.env.get(ak) {
+                        #notFound -> UNK,
+                        m -> if m.has_range then (true, m.range_lo, meta_hi_incl(m)) else UNK,
+                    }
+                },
+                _ -> match rc.env.get(rnm) {
+                    #notFound -> UNK,
+                    m -> if m.elem_has_range then (true, m.elem_lo, m.elem_hi) else UNK,
+                },
+            }
+        },
+        _ -> UNK,
+    },
+    _ -> UNK,
+};
+
+/// Evaluates a sound integer interval `(known, lo, hi)` for expression [eid] under [rc].
+eval_expr_int_interval(rc: RangeCtx, eid: ExprId) -> Iv = match arena_expr(rc.arena, eid) {
+    #int(s) -> {
+        (ok, v) = parse_static_int_str(interner_resolve_or_empty(rc.it, s));
+        if ok then (true, v, v) else UNK
+    },
+    #name(s) -> match rc.env.get(interner_resolve_or_empty(rc.it, s)) {
+        #notFound -> UNK,
+        m -> if m.has_range then (true, m.range_lo, meta_hi_incl(m)) else UNK,
+    },
+    #unary(u) -> if u.op is #neg {
+        match arena_expr(rc.arena, u.operand) {
+            #int(s) -> {
+                (ok, v) = parse_static_int_str("-" ++ interner_resolve_or_empty(rc.it, s));
+                if ok then (true, v, v) else UNK
+            },
+            _ -> {
+                (ok, lo, hi) = eval_expr_int_interval(rc, u.operand);
+                if !ok || lo == I64_MIN then UNK else (true, 0 - hi, 0 - lo)
+            },
+        }
+    } else if u.op is #pos { eval_expr_int_interval(rc, u.operand) } else { UNK },
+    #binary(b) -> eval_bin_iv(b.op, eval_expr_int_interval(rc, b.lhs), eval_expr_int_interval(rc, b.rhs)),
+    #if(ief) -> {
+        tiv = eval_expr_int_interval(
+            rc with { env = narrow_env_for_cond(rc, ief.cond, true) },
+            ief.then_branch,
+        );
+        match ief.else_branch {
+            #none -> UNK,
+            eb -> join_iv(
+                tiv,
+                eval_expr_int_interval(rc with { env = narrow_env_for_cond(rc, ief.cond, false) }, eb),
+            ),
+        }
+    },
+    #match(m) -> if m.arms.len == 0 { UNK } else {
+        siv = eval_expr_int_interval(rc, m.scrutinee);
+        loop k {
+            initial .acc = UNK;
+            while k < m.arms.len && (k == 0 || acc[0]);
+            pm = match arena_pat(rc.arena, m.arms[k].pat) {
+                #name(_) -> if siv[0] then iv_m(siv[1], siv[2]) else empty_type_meta(),
+                _ -> empty_type_meta(),
+            };
+            aiv = eval_expr_int_interval(
+                rc with { env = bind_pat_meta_env(rc.arena, rc.it, rc.env, m.arms[k].pat, pm) },
+                m.arms[k].body,
+            );
+            acc' = if k == 0 then aiv else join_iv(acc, aiv);
+        }.acc
+    },
+    #else(ee) -> loop k {
+        initial .acc = eval_else_base_iv(rc, ee.expr);
+        while k < ee.arms.len && acc[0];
+        ae = match ee.arms[k].pat {
+            #none -> rc.env,
+            p -> bind_pat_meta_env(rc.arena, rc.it, rc.env, p, empty_type_meta()),
+        };
+        acc' = join_iv(acc, eval_expr_int_interval(rc with { env = ae }, ee.arms[k].body));
+    }.acc,
+    #call(c) -> eval_call_iv(rc, c.callee, c.args),
+    #annotated(an) -> eval_expr_int_interval(rc, an.expr),
+    #withFacet(wf) -> eval_expr_int_interval(rc, wf.base),
+    #without(wo) -> eval_expr_int_interval(rc, wo.base),
+    #block(blk) -> eval_block_iv(rc, blk.stmts, blk.tail),
+    _ -> eval_access_iv(rc, eid),
+};

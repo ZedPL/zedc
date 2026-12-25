@@ -1,0 +1,447 @@
+//! Exact symbolic AST lifting and differentiation (`grad`/`jvp`/`vjp`/`hvp`/`derivative`/`diff`)
+//! (`PortCaps = []`) for `stage1_driver`.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+import num.float.{f64_from_bits};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt, arena_ty};
+import syntax.ast.decl_item.{DeclFunction};
+import syntax.ast.expr.{ExprBlock, ExprIf};
+import syntax.ast.expr_ops.{CallArg};
+import syntax.ast.ids.{ExprId, TypeId};
+import stage1_driver.parse_f64.{parse_f64_lit_bits};
+import stage1_driver.types.{CompileErr, err_lower};
+
+local type Str = Utf8String;
+
+local type Sym = StringInterner;
+
+local type SEnv = Map(Str, int);
+
+/// Exact symbolic expression node for AST differentiation and closed-form integration.
+type SymNode = #sF64(f64)
+    | #sRat(int, int)
+    | #sVar(Str)
+    | #sNeg(int)
+    | #sAdd(int, int)
+    | #sSub(int, int)
+    | #sMul(int, int)
+    | #sDiv(int, int)
+    | #sPow(int, int)
+    | #sCall1(Str, int)
+    | #sIf(int, int, int, int, int);
+
+/// Flat symbolic expression arena (`nodes[id]`).
+struct SymAst { nodes: [SymNode] }
+
+/// Normalizes rational `(n0, d0)` to reduced lowest terms with positive denominator.
+q_norm(n0: int, d0: int) -> (int, int) = if d0 == 0 { (0, 0) } else if n0 == 0 { (0, 1) } else {
+    (n, d) = if d0 < 0 then (0 - n0, 0 - d0) else (n0, d0);
+    g = loop {
+        initial .a = if n < 0 then 0 - n else n;
+        initial .b = d;
+        while b != 0;
+        (a', b') = (b, a mod b);
+    }.a;
+    (n div g, d div g)
+};
+
+/// Adds two reduced rationals `an/ad + bn/bd`.
+q_add(an: int, ad: int, bn: int, bd: int) -> (int, int) = q_norm(an * bd + bn * ad, ad * bd);
+
+/// Multiplies two reduced rationals `(an/ad) * (bn/bd)`.
+q_mul(an: int, ad: int, bn: int, bd: int) -> (int, int) = q_norm(an * bn, ad * bd);
+
+/// Raises rational `n0/d0` to integer power [k0].
+q_pow(n0: int, d0: int, k0: int) -> (int, int) {
+    (bn, bd, k) = if k0 < 0 then (d0, n0, 0 - k0) else (n0, d0, k0);
+    st = loop i {
+        initial .rn = 1;
+        initial .rd = 1;
+        while i < k;
+        (rn', rd') = q_mul(rn, rd, bn, bd);
+    };
+    q_norm(st.rn, st.rd)
+}
+
+/// Raises IEEE-754 `f64` value [x] to integer power [k0].
+f_pow(x: f64, k0: int) -> f64 {
+    p = loop i {
+        initial .acc = 1.0;
+        while i < (if k0 < 0 then 0 - k0 else k0);
+        acc' = acc * x;
+    }.acc;
+    if k0 < 0 then 1.0 / p else p
+}
+
+/// Reads symbolic node [id] from [sa], defaulting to `0/1` on out-of-bounds.
+sa_get(sa: SymAst, id: int) -> SymNode = sa.nodes[id] else #outOfBounds -> @sentinel #sRat(0, 1);
+
+/// Appends symbolic node [n] to [sa], returning `(sa', id)`.
+sa_push(sa: SymAst, n: SymNode) -> (SymAst, int) = (SymAst(nodes: sa.nodes.push(n)), sa.nodes.len);
+
+local sa_z(sa: SymAst, id: int) -> bool = match sa_get(sa, id) {
+    #sRat(0, _) -> true,
+    #sF64(f) -> f == 0.0,
+    _ -> false,
+};
+
+local sa_one(sa: SymAst, id: int) -> bool = match sa_get(sa, id) {
+    #sRat(n, d) -> n == d && d != 0,
+    #sF64(f) -> f == 1.0,
+    _ -> false,
+};
+
+/// Negates symbolic node [u] in [sa] with zero/double-negation simplification.
+sa_neg(sa: SymAst, u: int) -> (SymAst, int) = if sa_z(sa, u) then (sa, u) else match sa_get(sa, u) {
+    #sNeg(x) -> (sa, x),
+    _ -> sa_push(sa, #sNeg(u)),
+};
+
+/// Adds symbolic nodes [u] and [v] in [sa] with zero simplification.
+sa_add(sa: SymAst, u: int, v: int) -> (SymAst, int) = if sa_z(sa, u) then (sa, v) else if sa_z(sa, v) then (
+    sa,
+    u,
+) else sa_push(sa, #sAdd(u, v));
+
+local sa_sub(sa: SymAst, u: int, v: int) -> (SymAst, int) = if sa_z(sa, v) then (sa, u) else if sa_z(
+    sa,
+    u,
+) then sa_neg(sa, v) else sa_push(sa, #sSub(u, v));
+
+/// Multiplies symbolic nodes [u] and [v] in [sa] with zero/one simplification.
+sa_mul(sa: SymAst, u: int, v: int) -> (SymAst, int) = if sa_z(sa, u) then (sa, u) else if sa_z(sa, v) then (
+    sa,
+    v,
+) else if sa_one(sa, u) then (sa, v) else if sa_one(sa, v) then (sa, u) else sa_push(sa, #sMul(u, v));
+
+local parse_int(raw: Str) -> (bool, int) = if raw.byte_len == 0 { (false, 0) } else {
+    b0 = raw.byte_at(0) else #outOfBounds -> @sentinel 0;
+    neg = b0 == 45;
+    st = loop i {
+        initial .idx = if neg || b0 == 43 then 1 else 0;
+        initial .acc = 0;
+        initial .saw = false;
+        initial .ok = true;
+        while idx < raw.byte_len && ok;
+        b = raw.byte_at(idx) else #outOfBounds -> @sentinel 0;
+        if b == 95 {
+            idx' = idx + 1;
+        } else if b >= 48 && b <= 57 {
+            (acc', saw', idx') = (acc * 10 + (b - 48), true, idx + 1);
+        } else {
+            ok' = false;
+        };
+    };
+    if st.ok && st.saw then (true, if neg then 0 - st.acc else st.acc) else (false, 0)
+};
+
+local const_int_ast(a: AstArena, it: Sym, eid: ExprId) -> (bool, int) = match arena_expr(a, eid) {
+    #int(s) -> parse_int(interner_resolve_or_empty(it, s)),
+    #unary(u) -> if u.op is #neg {
+        (ok, v) = const_int_ast(a, it, u.operand);
+        (ok, 0 - v)
+    } else if u.op is #pos { const_int_ast(a, it, u.operand) } else { (false, 0) },
+    _ -> (false, 0),
+};
+
+local find_fn(a: AstArena, it: Sym, nm: Str) -> DeclFunction | #none = loop d {
+    initial .hit: DeclFunction | #none = #none;
+    while d < a.decls.len && hit is #none;
+    hit' = match match arena_decl(a, d) { #annotated(da) -> arena_decl(a, da.decl), x -> x } {
+        #function(f) -> if interner_resolve_or_empty(it, f.name) == nm then f else hit,
+        _ -> hit,
+    };
+}.hit;
+
+local is_rat_ty(a: AstArena, it: Sym, to: TypeId | #none) -> bool = match to {
+    #none -> false,
+    tid -> match arena_ty(a, tid) {
+        #name(ps) -> ps.len == 1 && interner_resolve_or_empty(it, ps[0]) == "rat",
+        _ -> false,
+    },
+};
+
+local is_elem1(nm: Str) -> bool = nm == "log" || nm == "sqrt" || nm == "exp" || nm == "sin" || nm == "cos";
+
+local arg_at(args: [CallArg], i: int) -> ExprId = match args[i] {
+    #outOfBounds -> -1,
+    ca -> ca.value else #none -> @sentinel -1,
+};
+
+local lift2(a: AstArena, it: Sym, sa: SymAst, env: SEnv, e1: ExprId, e2: ExprId, d: int) -> (SymAst, int, int)
+    | CompileErr = match sym_lift_expr(a, it, sa, env, e1, d - 1) {
+    #err(e) -> #err(e),
+    (s1, u) -> match sym_lift_expr(a, it, s1, env, e2, d - 1) { #err(e) -> #err(e), (s2, v) -> (s2, u, v) },
+};
+
+local lift_call(a: AstArena, it: Sym, sa: SymAst, env: SEnv, callee: ExprId, args: [CallArg], d: int) -> (
+    SymAst,
+    int,
+)
+    | CompileErr = match arena_expr(a, callee) {
+    #name(s) -> {
+        cn = interner_resolve_or_empty(it, s);
+        a0 = arg_at(args, 0);
+        if is_elem1(cn) && a0 >= 0 {
+            match sym_lift_expr(a, it, sa, env, a0, d - 1) {
+                #err(e) -> #err(e),
+                (s1, u) -> sa_push(s1, #sCall1(cn, u)),
+            }
+        } else if cn == "pow" && a0 >= 0 {
+            (ok, k) = const_int_ast(a, it, arg_at(args, 1));
+            if !ok { err_lower("E_AD_UNSUPPORTED: non-const pow") } else {
+                match sym_lift_expr(a, it, sa, env, a0, d - 1) {
+                    #err(e) -> #err(e),
+                    (s1, u) -> sa_push(s1, #sPow(u, k)),
+                }
+            }
+        } else {
+            match find_fn(a, it, cn) {
+                #none -> err_lower("E_AD_UNSUPPORTED: cannot differentiate `" ++ cn ++ "`"),
+                df -> if df.params.len == 1 && a0 >= 0 {
+                    match sym_lift_expr(a, it, sa, env, a0, d - 1) {
+                        #err(e) -> #err(e),
+                        (s1, av) -> sym_lift_expr(
+                            a,
+                            it,
+                            s1,
+                            Map().set(interner_resolve_or_empty(it, df.params[0].name), av),
+                            df.body,
+                            d - 1,
+                        ),
+                    }
+                } else { err_lower("E_AD_UNSUPPORTED: cannot inline `" ++ cn ++ "`") },
+            }
+        }
+    },
+    _ -> err_lower("E_AD_UNSUPPORTED: dynamic callee"),
+};
+
+local lift_if(a: AstArena, it: Sym, sa: SymAst, env: SEnv, ief: ExprIf, d: int) -> (SymAst, int)
+    | CompileErr = match ief.else_branch {
+    #none -> err_lower("E_AD_UNSUPPORTED: if without else"),
+    eb -> match arena_expr(a, ief.cond) {
+        #binary(cb) -> {
+            cop = match cb.op { #lt -> 0, #le -> 1, #gt -> 2, #ge -> 3, #eq -> 4, #ne -> 5, _ -> -1 };
+            if cop < 0 { err_lower("E_AD_UNSUPPORTED: non-cmp if") } else {
+                match lift2(a, it, sa, env, cb.lhs, cb.rhs, d) {
+                    #err(e) -> #err(e),
+                    (s2, cl, cr) -> match lift2(a, it, s2, env, ief.then_branch, eb, d) {
+                        #err(e) -> #err(e),
+                        (s4, tb, eb2) -> sa_push(s4, #sIf(cop, cl, cr, tb, eb2)),
+                    },
+                }
+            }
+        },
+        _ -> err_lower("E_AD_UNSUPPORTED: if cond"),
+    },
+};
+
+local lift_block(a: AstArena, it: Sym, sa: SymAst, env: SEnv, blk: ExprBlock, d: int) -> (SymAst, int)
+    | CompileErr {
+    st = loop i {
+        initial .cs = sa;
+        initial .ce = env;
+        initial .err: CompileErr | #none = #none;
+        while i < blk.stmts.len && err is #none;
+        (cs', ce', err') = match arena_stmt(a, gi(blk.stmts, i, -1)) {
+            #bind(sb) -> if sb.targets.len == 1 {
+                match sb.targets[0] {
+                    #name(s) -> match sym_lift_expr(a, it, cs, ce, sb.value, d - 1) {
+                        #err(e) -> (cs, ce, #err(e)),
+                        (s1, vid) -> (s1, ce.set(interner_resolve_or_empty(it, s), vid), err),
+                    },
+                    _ -> (cs, ce, err),
+                }
+            } else { (cs, ce, err_lower("E_AD_UNSUPPORTED: block destruct")) },
+            _ -> (cs, ce, err_lower("E_AD_UNSUPPORTED: block stmt")),
+        };
+    };
+    match st.err {
+        #err(e) -> #err(e),
+        #none -> match blk.tail {
+            #none -> err_lower("E_AD_UNSUPPORTED: empty block"),
+            te -> sym_lift_expr(a, it, st.cs, st.ce, te, d - 1),
+        },
+    }
+}
+
+local sym_lift_expr(a: AstArena, it: Sym, sa: SymAst, env: SEnv, eid: ExprId, d: int) -> (SymAst, int)
+    | CompileErr = if d <= 0 { err_lower("E_AD_UNSUPPORTED: depth exceeded") } else {
+    match arena_expr(a, eid) {
+        #int(s) -> {
+            (ok, v) = parse_int(interner_resolve_or_empty(it, s));
+            if ok then sa_push(sa, #sRat(v, 1)) else err_lower("E_AD_UNSUPPORTED: int")
+        },
+        #rat(s) -> {
+            raw = interner_resolve_or_empty(it, s);
+            n = raw.byte_len;
+            lb = raw.byte_at(n - 1) else #outOfBounds -> @sentinel 0;
+            (ok, v) = parse_int(raw.slice(0, if lb == 114 || lb == 82 then n - 1 else n));
+            if ok then sa_push(sa, #sRat(v, 1)) else err_lower("E_AD_UNSUPPORTED: rat")
+        },
+        #float(s) -> match parse_f64_lit_bits(interner_resolve_or_empty(it, s)) {
+            #badFloat -> err_lower("E_AD_UNSUPPORTED: float"),
+            bits -> sa_push(sa, #sF64(f64_from_bits(bits))),
+        },
+        #name(s) -> {
+            nm = interner_resolve_or_empty(it, s);
+            match env.get(nm) { #notFound -> sa_push(sa, #sVar(nm)), id -> (sa, id) }
+        },
+        #unary(u) -> match sym_lift_expr(a, it, sa, env, u.operand, d - 1) {
+            #err(e) -> #err(e),
+            (s1, id) -> if u.op is #neg then sa_neg(s1, id) else if u.op is #pos then (s1, id) else err_lower(
+                "E_AD_UNSUPPORTED: unary",
+            ),
+        },
+        #binary(b) -> if b.op is #pow {
+            (ok, k) = const_int_ast(a, it, b.rhs);
+            if !ok { err_lower("E_AD_UNSUPPORTED: non-const pow") } else {
+                match sym_lift_expr(a, it, sa, env, b.lhs, d - 1) {
+                    #err(e) -> #err(e),
+                    (s1, l) -> sa_push(s1, #sPow(l, k)),
+                }
+            }
+        } else {
+            match lift2(a, it, sa, env, b.lhs, b.rhs, d) {
+                #err(e) -> #err(e),
+                (s2, l, r) -> match b.op {
+                    #add -> sa_add(s2, l, r),
+                    #sub -> sa_sub(s2, l, r),
+                    #mul -> sa_mul(s2, l, r),
+                    #div -> sa_push(s2, #sDiv(l, r)),
+                    _ -> err_lower("E_AD_UNSUPPORTED: binop"),
+                },
+            }
+        },
+        #call(c) -> lift_call(a, it, sa, env, c.callee, c.args, d),
+        #if(ief) -> lift_if(a, it, sa, env, ief, d),
+        #block(blk) -> lift_block(a, it, sa, env, blk, d),
+        #annotated(an) -> sym_lift_expr(a, it, sa, env, an.expr, d - 1),
+        #withFacet(wf) -> sym_lift_expr(a, it, sa, env, wf.base, d - 1),
+        #without(wo) -> sym_lift_expr(a, it, sa, env, wo.base, d - 1),
+        _ -> err_lower("E_AD_UNSUPPORTED: unsupported expr"),
+    }
+};
+
+local diff2(sa: SymAst, u: int, v: int, var: Str) -> (SymAst, int, int) | CompileErr = match sym_diff_node(
+    sa,
+    u,
+    var,
+) {
+    #err(e) -> #err(e),
+    (s1, du) -> match sym_diff_node(s1, v, var) { #err(e) -> #err(e), (s2, dv) -> (s2, du, dv) },
+};
+
+/// Symbolically differentiates node [nid] in [sa] w.r.t. [var] using exact calculus rules.
+sym_diff_node(sa: SymAst, nid: int, var: Str) -> (SymAst, int) | CompileErr = match sa_get(sa, nid) {
+    (#sF64(_) | #sRat(_, _)) -> sa_push(sa, #sRat(0, 1)),
+    #sVar(v) -> sa_push(sa, #sRat(if v == var then 1 else 0, 1)),
+    #sNeg(u) -> match sym_diff_node(sa, u, var) { #err(e) -> #err(e), (s1, du) -> sa_neg(s1, du) },
+    #sAdd(u, v) -> match diff2(sa, u, v, var) { #err(e) -> #err(e), (s2, du, dv) -> sa_add(s2, du, dv) },
+    #sSub(u, v) -> match diff2(sa, u, v, var) { #err(e) -> #err(e), (s2, du, dv) -> sa_sub(s2, du, dv) },
+    #sMul(u, v) -> match diff2(sa, u, v, var) {
+        #err(e) -> #err(e),
+        (s2, du, dv) -> {
+            (s3, t1) = sa_mul(s2, du, v);
+            (s4, t2) = sa_mul(s3, u, dv);
+            sa_add(s4, t1, t2)
+        },
+    },
+    #sDiv(u, v) -> match diff2(sa, u, v, var) {
+        #err(e) -> #err(e),
+        (s2, du, dv) -> {
+            (s3, t1) = sa_mul(s2, du, v);
+            (s4, t2) = sa_mul(s3, u, dv);
+            (s5, num) = sa_sub(s4, t1, t2);
+            (s6, den) = sa_mul(s5, v, v);
+            sa_push(s6, #sDiv(num, den))
+        },
+    },
+    #sPow(u, k) -> if k == 0 { sa_push(sa, #sRat(0, 1)) } else {
+        match sym_diff_node(sa, u, var) {
+            #err(e) -> #err(e),
+            (s1, du) -> if k == 1 { (s1, du) } else {
+                (s2, ck) = sa_push(s1, #sRat(k, 1));
+                (s3, pw) = if k == 2 then (s2, u) else sa_push(s2, #sPow(u, k - 1));
+                (s4, p1) = sa_mul(s3, ck, pw);
+                sa_mul(s4, p1, du)
+            },
+        }
+    },
+    #sCall1(nm, u) -> match sym_diff_node(sa, u, var) {
+        #err(e) -> #err(e),
+        (s1, du) -> if nm == "log" { sa_push(s1, #sDiv(du, u)) } else if nm == "sqrt" {
+            (s2, c2) = sa_push(s1, #sRat(2, 1));
+            (s3, sq) = sa_push(s2, #sCall1("sqrt", u));
+            (s4, den) = sa_mul(s3, c2, sq);
+            sa_push(s4, #sDiv(du, den))
+        } else if nm == "exp" {
+            (s2, ex) = sa_push(s1, #sCall1("exp", u));
+            sa_mul(s2, ex, du)
+        } else if nm == "sin" {
+            (s2, cs) = sa_push(s1, #sCall1("cos", u));
+            sa_mul(s2, cs, du)
+        } else if nm == "cos" {
+            (s2, sn) = sa_push(s1, #sCall1("sin", u));
+            (s3, pr) = sa_mul(s2, sn, du);
+            sa_neg(s3, pr)
+        } else { err_lower("E_AD_UNSUPPORTED: fn `" ++ nm ++ "`") },
+    },
+    #sIf(cop, cl, cr, tb, eb) -> match diff2(sa, tb, eb, var) {
+        #err(e) -> #err(e),
+        (s2, dtb, deb) -> sa_push(s2, #sIf(cop, cl, cr, dtb, deb)),
+    },
+};
+
+/// Lifts a callable AST [fn_eid] into `(SymAst, root_id, param_name, is_rat)` up to depth [d].
+sym_lift_callable(a: AstArena, it: Sym, fn_eid: ExprId, d: int) -> (SymAst, int, Str, bool)
+    | CompileErr = if d <= 0 { err_lower("E_AD_UNSUPPORTED: depth") } else {
+    match arena_expr(a, fn_eid) {
+        #name(s) -> {
+            nm = interner_resolve_or_empty(it, s);
+            if is_elem1(nm) { (SymAst(nodes: [#sVar("x"), #sCall1(nm, 0)]), 1, "x", false) } else {
+                match find_fn(a, it, nm) {
+                    #none -> err_lower("E_AD_UNSUPPORTED: unknown `" ++ nm ++ "`"),
+                    df -> if df.params.len != 1 { err_lower("E_AD_UNSUPPORTED: unary only") } else {
+                        pnm = interner_resolve_or_empty(it, df.params[0].name);
+                        isr = is_rat_ty(a, it, df.params[0].ty) || is_rat_ty(a, it, df.ret_ty);
+                        match sym_lift_expr(a, it, SymAst(nodes: []), Map(), df.body, 32) {
+                            #err(e) -> #err(e),
+                            (sa, rid) -> (sa, rid, pnm, isr),
+                        }
+                    },
+                }
+            }
+        },
+        #lambda(lam) -> if lam.params.len != 1 { err_lower("E_AD_UNSUPPORTED: unary lambda") } else {
+            pnm = interner_resolve_or_empty(it, lam.params[0].name);
+            isr = is_rat_ty(a, it, lam.params[0].ty);
+            match sym_lift_expr(a, it, SymAst(nodes: []), Map(), lam.body, 32) {
+                #err(e) -> #err(e),
+                (sa, rid) -> (sa, rid, pnm, isr),
+            }
+        },
+        #call(c) -> match arena_expr(a, c.callee) {
+            #name(s) -> {
+                cn = interner_resolve_or_empty(it, s);
+                a0 = arg_at(c.args, 0);
+                if (cn == "grad" || cn == "derivative" || cn == "diff") && a0 >= 0 {
+                    match sym_lift_callable(a, it, a0, d - 1) {
+                        #err(e) -> #err(e),
+                        (sa, rid, pnm, isr) -> match sym_diff_node(sa, rid, pnm) {
+                            #err(e) -> #err(e),
+                            (sa2, did) -> (sa2, did, pnm, isr),
+                        },
+                    }
+                } else { err_lower("E_AD_UNSUPPORTED: callable") }
+            },
+            _ -> err_lower("E_AD_UNSUPPORTED: callable"),
+        },
+        #annotated(an) -> sym_lift_callable(a, it, an.expr, d - 1),
+        _ -> err_lower("E_AD_UNSUPPORTED: callable"),
+    }
+};
