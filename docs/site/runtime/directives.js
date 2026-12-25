@@ -388,19 +388,33 @@ function decimalPlaces(value) {
 const ZED_NUMERIC_LITERAL_RE = /^[+-]?\d(?:_?\d)*(?:\.\d(?:_?\d)*)?(?:[eE][+-]?\d(?:_?\d)*)?$/;
 
 /**
+ * Parses a Zed numeric literal (supporting `_` digit separators) into a finite
+ * JS number, returning `NaN` for empty/whitespace or invalid inputs.
+ */
+export function parseZedNumericLiteral(rawVal) {
+  if (typeof rawVal === 'number') return rawVal;
+  if (typeof rawVal === 'string') {
+    const trimmed = rawVal.trim();
+    if (trimmed === '') return NaN;
+    if (ZED_NUMERIC_LITERAL_RE.test(trimmed)) {
+      return Number(trimmed.replaceAll('_', ''));
+    }
+    return Number(trimmed);
+  }
+  return NaN;
+}
+
+/**
  * Formats a numeric slider/number value snapped cleanly to `step` within
  * `[min, lastValidStep <= max]` using precision derived from both `min` and `step`.
  */
-export function snapNumericLiteral(rawVal, ctrl) {
-  const normalizedVal =
-    typeof rawVal === 'string' && ZED_NUMERIC_LITERAL_RE.test(rawVal.trim())
-      ? rawVal.trim().replaceAll('_', '')
-      : rawVal;
-  const num = Number(normalizedVal);
-  const min = Number.isFinite(ctrl.min) ? ctrl.min : 0;
-  const rawMax = Number.isFinite(ctrl.max) ? ctrl.max : min;
+export function snapNumericLiteral(rawVal, ctrl = {}) {
+  const cfg = ctrl && typeof ctrl === 'object' ? ctrl : {};
+  const num = parseZedNumericLiteral(rawVal);
+  const min = Number.isFinite(cfg.min) ? cfg.min : 0;
+  const rawMax = Number.isFinite(cfg.max) ? cfg.max : min;
   const max = Math.max(min, rawMax);
-  const step = ctrl.step > 0 && Number.isFinite(ctrl.step) ? ctrl.step : 1;
+  const step = cfg.step > 0 && Number.isFinite(cfg.step) ? cfg.step : 1;
   const decimals = Math.min(100, Math.max(decimalPlaces(step), decimalPlaces(min)));
 
   const formatValue = (val) => {
@@ -418,7 +432,10 @@ export function snapNumericLiteral(rawVal, ctrl) {
   const span = max - min;
   let maxStepIndex = span <= 0 ? 0 : Math.floor(span / step + 1e-12);
   const tol = 1e-12 * Math.max(Math.abs(max), Math.abs(min), step);
-  while (maxStepIndex > 0 && min + maxStepIndex * step > max + tol) {
+  while (
+    maxStepIndex > 0 &&
+    (min + maxStepIndex * step > max + tol || Number(formatValue(min + maxStepIndex * step)) > max)
+  ) {
     maxStepIndex -= 1;
   }
   const rawStepIndex = Math.round((clamped - min) / step);

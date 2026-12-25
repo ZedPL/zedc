@@ -6,6 +6,7 @@ import { escapeHtml } from '../visualizers/map_table.js';
 import {
   decodeZedStringLiteral,
   encodeZedStringLiteral,
+  parseZedNumericLiteral,
   readBindingValue,
   snapNumericLiteral,
 } from './directives.js';
@@ -45,7 +46,7 @@ export function renderControlsBar(container, controls, { onControlChange } = {})
       });
       syncers.push((code) => {
         const cur = readBindingValue(code, ctrl.name);
-        if (cur !== null && Number.isFinite(Number(cur))) {
+        if (cur !== null && Number.isFinite(parseZedNumericLiteral(cur))) {
           const snapped = snapNumericLiteral(cur, ctrl);
           input.value = snapped;
           out.textContent = snapped + unitSuffix;
@@ -67,7 +68,7 @@ export function renderControlsBar(container, controls, { onControlChange } = {})
       });
       syncers.push((code) => {
         const cur = readBindingValue(code, ctrl.name);
-        if (cur !== null && Number.isFinite(Number(cur)) && document.activeElement !== input) {
+        if (cur !== null && Number.isFinite(parseZedNumericLiteral(cur)) && document.activeElement !== input) {
           input.value = snapNumericLiteral(cur, ctrl);
         }
       });

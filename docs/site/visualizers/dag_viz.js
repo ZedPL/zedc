@@ -237,15 +237,36 @@ export function renderFrameRingSvg({ capacity = 4, windowDepth = 3, currentTick 
   );
 }
 
-export function renderDbspWaveSvg({ waveIndex = 1 } = {}) {
+/**
+ * Computes the net live row count from a sequence of signed DBSP row deltas
+ * (`{ weight }` objects or numeric weights), accounting for both `+` inserts
+ * and `-` retractions.
+ */
+export function computeDbspLiveRowTotal(deltas = []) {
+  if (!Array.isArray(deltas)) return 0;
+  let total = 0;
+  for (const entry of deltas) {
+    const weight =
+      typeof entry === 'number'
+        ? entry
+        : entry && typeof entry === 'object'
+          ? Number(entry.weight)
+          : 0;
+    if (Number.isFinite(weight)) {
+      total += Math.trunc(weight);
+    }
+  }
+  return Math.max(0, total);
+}
+
+export function renderDbspWaveSvg({ waveIndex = 1, deltas = null } = {}) {
   const wave = clamp(waveIndex, 0, 999);
   const deltaInsert = `+1 ("k${wave}")`;
   const deltaDelete = wave > 0 ? `-1 ("k${wave - 1}")` : '0 (init)';
-  let liveRows = 0;
-  for (let w = 0; w <= wave; w += 1) {
-    liveRows += 1;
-    if (w > 0) liveRows -= 1;
-  }
+  const effectiveDeltas = Array.isArray(deltas)
+    ? deltas
+    : Array.from({ length: wave + 1 }, (_, w) => (w === 0 ? [1] : [1, -1])).flat();
+  const liveRows = computeDbspLiveRowTotal(effectiveDeltas);
   const rowLabel = liveRows === 1 ? '1 row' : `${liveRows} rows`;
 
   const stages = [
@@ -264,7 +285,7 @@ export function renderDbspWaveSvg({ waveIndex = 1 } = {}) {
   ];
 
   return (
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 644 166" role="img" aria-label="Incremental stream update propagation" data-viz="dbsp" data-wave="${wave}">` +
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 644 166" role="img" aria-label="Incremental stream update propagation" data-viz="dbsp" data-wave="${wave}" data-total-rows="${liveRows}">` +
     svgDefs('dbsp') +
     `<rect x="0" y="0" width="644" height="166" rx="10" fill="#101520"/>` +
     `<text x="20" y="28" fill="#e6edf6" font-size="11.5" font-weight="600" font-family="sans-serif">${escapeXml(`Incremental Stream Update #${wave}: work scales with changed rows, not total size`)}</text>` +

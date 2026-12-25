@@ -53,6 +53,7 @@ export const PLAYGROUND_LOADING_STATUS = 'Loading compiler…';
 export const PLAYGROUND_READY_STATUS = 'Live Zed Compiler';
 export const PLAYGROUND_ERROR_STATUS = 'Compiler failed to load';
 export const CONTROL_DEBOUNCE_MS = 50;
+export const EDITOR_DEBOUNCE_MS = 140;
 export const THEME_STORAGE_KEY = 'zed-docs-theme';
 
 /**
@@ -66,12 +67,18 @@ export function createCoalescedEvaluator(evalFn, { debounceMs = CONTROL_DEBOUNCE
   let hasQueued = false;
   let queuedSource = '';
   let generation = 0;
+  let activeController = null;
 
   async function drain(source, gen) {
     inFlight = true;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    activeController = controller;
     try {
-      await evalFn(source);
+      await evalFn(source, { signal: controller?.signal });
     } finally {
+      if (activeController === controller) {
+        activeController = null;
+      }
       inFlight = false;
     }
     if (gen === generation && hasQueued) {
@@ -111,6 +118,10 @@ export function createCoalescedEvaluator(evalFn, { debounceMs = CONTROL_DEBOUNCE
       timer = null;
       hasQueued = false;
       queuedSource = '';
+      if (activeController) {
+        activeController.abort();
+        activeController = null;
+      }
     },
   };
 }
@@ -399,13 +410,62 @@ export function createWorkerPlaygroundRunner({
     );
   }
 
-  function invoke(op, source) {
+  function makeCanceledResult() {
+    return { ok: false, canceled: true, diagnostics: [] };
+  }
+
+  function detachAbortListener(req) {
+    if (req?.signal && req?.onAbort) {
+      req.signal.removeEventListener('abort', req.onAbort);
+      req.onAbort = null;
+    }
+  }
+
+  function invoke(op, source, { signal, terminateOnAbort = false } = {}) {
     return new Promise((resolve, reject) => {
       if (disposed) {
         reject(new Error('Playground runner terminated'));
         return;
       }
-      queue.push({ id: nextId++, op, source, resolve, reject, timer: null });
+      if (signal?.aborted) {
+        resolve(makeCanceledResult());
+        return;
+      }
+      const req = {
+        id: nextId++,
+        op,
+        source,
+        signal: signal || null,
+        onAbort: null,
+        resolve(val) {
+          detachAbortListener(req);
+          resolve(val);
+        },
+        reject(err) {
+          detachAbortListener(req);
+          reject(err);
+        },
+        timer: null,
+      };
+      if (signal) {
+        req.onAbort = () => {
+          const qIdx = queue.indexOf(req);
+          if (qIdx >= 0) {
+            queue.splice(qIdx, 1);
+            req.resolve(makeCanceledResult());
+            return;
+          }
+          if (active === req && terminateOnAbort) {
+            active = null;
+            clearTimeout(req.timer);
+            disposeWorker();
+            req.resolve(makeCanceledResult());
+            pump();
+          }
+        };
+        signal.addEventListener('abort', req.onAbort, { once: true });
+      }
+      queue.push(req);
       pump();
     });
   }
@@ -415,14 +475,27 @@ export function createWorkerPlaygroundRunner({
     getStatus() {
       return status;
     },
-    evaluate(source) {
-      return invoke('evaluate', source);
+    evaluate(source, options) {
+      return invoke('evaluate', source, options);
     },
-    check(source) {
-      return invoke('check', source);
+    check(source, options) {
+      return invoke('check', source, options);
     },
-    format(source) {
-      return invoke('format', source);
+    format(source, options) {
+      return invoke('format', source, options);
+    },
+    cancelPending({ abortActive = false } = {}) {
+      while (queue.length > 0) {
+        const queued = queue.shift();
+        queued.resolve(makeCanceledResult());
+      }
+      if (abortActive && active) {
+        const req = active;
+        active = null;
+        clearTimeout(req.timer);
+        disposeWorker();
+        req.resolve(makeCanceledResult());
+      }
     },
     terminate() {
       disposed = true;
@@ -767,7 +840,11 @@ async function ensureTopicLoaded(topic) {
       console.warn(`[Zed Docs] ${msg}`);
       return;
     }
-    Object.assign(topic, await response.json());
+    const payload = await response.json();
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      throw new Error('Invalid lesson JSON payload');
+    }
+    Object.assign(topic, payload);
     delete topic.loadError;
     topic._loaded = true;
   } catch (lessonErr) {
@@ -806,11 +883,19 @@ async function renderTopic(index, { unknownHash = '' } = {}) {
         <h1>${richText(topic.title)}</h1>
         <p class="topic-summary">${richText(topic.summary || '')}</p>
       </header>
-      <section class="card">
-        <h2>Lesson Unavailable</h2>
+      <section class="card" data-lesson-error-card>
+        <div class="card-head">
+          <h2>Lesson Unavailable</h2>
+          <button class="mini-btn" type="button" data-retry-lesson>Retry</button>
+        </div>
         <p style="color:var(--err)">${escapeHtml(topic.loadError || 'Unable to load this lesson.')}</p>
       </section>
     `;
+    view.querySelector('[data-retry-lesson]')?.addEventListener('click', () => {
+      delete topic.loadError;
+      topic._loaded = false;
+      void renderTopic(index);
+    });
     const prevBtn = document.getElementById('prev-topic');
     const nextBtn = document.getElementById('next-topic');
     const progress = document.getElementById('bfs-progress');
@@ -895,7 +980,7 @@ async function renderTopic(index, { unknownHash = '' } = {}) {
   let activeCtrlHandle = { syncFromCode() {} };
   let requestSeq = 0;
 
-  async function runEval(sourceCode = editor.getValue()) {
+  async function runEval(sourceCode = editor.getValue(), { signal } = {}) {
     const ticket = ++requestSeq;
     try {
       const playground = getPlayground();
@@ -903,8 +988,8 @@ async function renderTopic(index, { unknownHash = '' } = {}) {
       if (st && (st.state === 'idle' || st.state === 'loading')) {
         outputPanel.innerHTML = `<div class="out-empty" data-compiler-loading>${escapeHtml(PLAYGROUND_LOADING_STATUS)}</div>`;
       }
-      const res = await playground.evaluate(sourceCode);
-      if (ticket !== requestSeq) return;
+      const res = await playground.evaluate(sourceCode, { signal });
+      if (ticket !== requestSeq || res?.canceled) return;
       renderOutputPanel(outputPanel, res, activeSpec.outputs);
       if (res.ok) {
         editor.setInspection(res.symbols || [], res.lines || []);
@@ -934,7 +1019,7 @@ async function renderTopic(index, { unknownHash = '' } = {}) {
     }
   }
 
-  const evalScheduler = createCoalescedEvaluator((code) => runEval(code), {
+  const evalScheduler = createCoalescedEvaluator((code, opts) => runEval(code, opts), {
     debounceMs: CONTROL_DEBOUNCE_MS,
   });
 
@@ -948,7 +1033,7 @@ async function renderTopic(index, { unknownHash = '' } = {}) {
     showValues: state.showValues,
     onChange(code) {
       activeCtrlHandle.syncFromCode(code);
-      evalScheduler.schedule(code, { delayMs: 140 });
+      evalScheduler.schedule(code, { delayMs: EDITOR_DEBOUNCE_MS });
     },
     onRun() {
       evalScheduler.schedule(editor.getValue(), { immediate: true });
