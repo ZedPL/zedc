@@ -1050,4 +1050,524 @@ theorem neg_unchecked_i64_wraps_on_public_overflow :
   · decide
   · exact pubFast64_exact_math_equiv .add I64_MAX 1
 
+
+/-! ============================================================================
+    PART 7: EXPLICIT TAINT LATTICE (Public < Secret), BIJECTION, AND UNIQUENESS
+    ============================================================================ -/
+
+/-- Two-point dataflow taint lattice: `tPublic < tSecret`. -/
+inductive Taint where
+  | tPublic
+  | tSecret
+  deriving DecidableEq, Repr
+
+/-- Lattice partial order `Public ≤ Public`, `Public ≤ Secret`, `Secret ≤ Secret`. -/
+def Taint.le : Taint → Taint → Prop
+  | .tPublic, _ => True
+  | .tSecret, .tSecret => True
+  | .tSecret, .tPublic => False
+
+/-- Strict taint order `Public < Secret`. -/
+def Taint.lt (a b : Taint) : Prop := Taint.le a b ∧ a ≠ b
+
+/-- Lattice join (least upper bound): `tSecret` dominates `tPublic`. -/
+def Taint.join : Taint → Taint → Taint
+  | .tPublic, b => b
+  | .tSecret, _ => .tSecret
+
+/-- Lattice meet (greatest lower bound): `tPublic` dominates `tSecret`. -/
+def Taint.meet : Taint → Taint → Taint
+  | .tSecret, b => b
+  | .tPublic, _ => .tPublic
+
+/-- Order-isomorphism from `Taint` to `Bool` (`tPublic ↦ false`, `tSecret ↦ true`). -/
+def Taint.toBool : Taint → Bool
+  | .tPublic => false
+  | .tSecret => true
+
+/-- Inverse isomorphism from `Bool` to `Taint` (`false ↦ tPublic`, `true ↦ tSecret`). -/
+def Taint.ofBool : Bool → Taint
+  | false => .tPublic
+  | true => .tSecret
+
+theorem Taint.toBool_ofBool (b : Bool) : (Taint.ofBool b).toBool = b := by
+  cases b <;> rfl
+
+theorem Taint.ofBool_toBool (t : Taint) : Taint.ofBool t.toBool = t := by
+  cases t <;> rfl
+
+theorem Taint.public_lt_secret : Taint.lt .tPublic .tSecret := by
+  refine ⟨trivial, ?_⟩
+  intro h
+  cases h
+
+theorem Taint.le_refl (a : Taint) : Taint.le a a := by
+  cases a <;> trivial
+
+theorem Taint.le_trans {a b c : Taint} (hab : Taint.le a b) (hbc : Taint.le b c) :
+    Taint.le a c := by
+  cases a <;> cases b <;> cases c <;> simp [Taint.le] at hab hbc ⊢
+
+theorem Taint.le_antisymm {a b : Taint} (hab : Taint.le a b) (hba : Taint.le b a) :
+    a = b := by
+  cases a <;> cases b <;> simp [Taint.le] at hab hba ⊢
+
+theorem Taint.join_comm (a b : Taint) : a.join b = b.join a := by
+  cases a <;> cases b <;> rfl
+
+theorem Taint.join_assoc (a b c : Taint) : (a.join b).join c = a.join (b.join c) := by
+  cases a <;> cases b <;> cases c <;> rfl
+
+theorem Taint.join_idem (a : Taint) : a.join a = a := by
+  cases a <;> rfl
+
+theorem Taint.le_join_left (a b : Taint) : Taint.le a (a.join b) := by
+  cases a <;> cases b <;> trivial
+
+theorem Taint.le_join_right (a b : Taint) : Taint.le b (a.join b) := by
+  cases a <;> cases b <;> trivial
+
+theorem Taint.join_least {a b c : Taint} (ha : Taint.le a c) (hb : Taint.le b c) :
+    Taint.le (a.join b) c := by
+  cases a <;> cases b <;> cases c <;> simp [Taint.le, Taint.join] at ha hb ⊢
+
+theorem Taint.le_iff_toBool_le (a b : Taint) :
+    Taint.le a b ↔ (a.toBool = true → b.toBool = true) := by
+  cases a <;> cases b <;> simp [Taint.le, Taint.toBool]
+
+theorem Taint.toBool_join (a b : Taint) :
+    (a.join b).toBool = (a.toBool || b.toBool) := by
+  cases a <;> cases b <;> rfl
+
+/-- Pointwise taint assignment over `n` loop variables. -/
+abbrev TaintMap (n : Nat) := Fin n → Taint
+
+/-- Convert a `TaintMap n` to a `SecSet n`. -/
+def TaintMap.toSecSet {n : Nat} (m : TaintMap n) : SecSet n :=
+  fun v => (m v).toBool
+
+/-- Convert a `SecSet n` to a `TaintMap n`. -/
+def TaintMap.ofSecSet {n : Nat} (s : SecSet n) : TaintMap n :=
+  fun v => Taint.ofBool (s v)
+
+theorem TaintMap.toSecSet_ofSecSet {n : Nat} (s : SecSet n) :
+    TaintMap.toSecSet (TaintMap.ofSecSet s) = s := by
+  funext v
+  exact Taint.toBool_ofBool (s v)
+
+theorem TaintMap.ofSecSet_toSecSet {n : Nat} (m : TaintMap n) :
+    TaintMap.ofSecSet (TaintMap.toSecSet m) = m := by
+  funext v
+  exact Taint.ofBool_toBool (m v)
+
+/-- Uniqueness of the least fixpoint: any pre-fixpoint `f` containing `g.seed` that is
+    minimal among all pre-fixpoints containing `g.seed` is extensionally equal to
+    `computeSecretFixpoint g`. -/
+theorem computeSecretFixpoint_unique_least_fixpoint {n : Nat} (g : LoopDepGraph n)
+    (f : SecSet n)
+    (hSeed : SecSet.subset g.seed f)
+    (hPre : SecSet.subset (step g f) f)
+    (hMin : ∀ s : SecSet n, SecSet.subset g.seed s → SecSet.subset (step g s) s →
+      SecSet.subset f s) :
+    f = computeSecretFixpoint g := by
+  have h1 : SecSet.subset (computeSecretFixpoint g) f :=
+    computeSecretFixpoint_least_fixpoint g hSeed hPre
+  have hFixPre : SecSet.subset (step g (computeSecretFixpoint g)) (computeSecretFixpoint g) := by
+    rw [computeSecretFixpoint_is_fixpoint g]
+    exact SecSet.subset_refl _
+  have h2 : SecSet.subset f (computeSecretFixpoint g) :=
+    hMin (computeSecretFixpoint g) (computeSecretFixpoint_contains_seed g) hFixPre
+  exact SecSet.subset_antisymm h2 h1
+
+/-! ============================================================================
+    PART 8: LOOP ACCUMULATOR (`acc := 0; acc := bitXor(bitAnd(acc, 255), s)`)
+            PRE-MARKING SOUNDNESS & ELIMINATION OF FALSE VARIABLE-TIME CALLS
+    ============================================================================ -/
+
+/-- General accumulator pre-marking theorem: for ANY loop dependency graph `g` over `n`
+    variables, if accumulator `acc` has a loop-body dataflow dependency on `s`
+    (`g.deps acc s = true`) and `s` is transitively secret (`BackDepReach g s`), then
+    `computeSecretFixpoint g` pre-marks `acc` as `Secret` (`true`) BEFORE lowering —
+    even when `acc` is initialized from a public constant (`g.seed acc = false`). -/
+theorem accumulator_init_public_updated_from_secret_premarked {n : Nat}
+    (g : LoopDepGraph n) (acc s : Fin n)
+    (hDep : g.deps acc s = true) (hSec : BackDepReach g s) :
+    computeSecretFixpoint g acc = true := by
+  have hReach : BackDepReach g acc := BackDepReach.edge hDep hSec
+  exact (o1_lookup_iff_backDepReach g acc).mpr hReach
+
+/-- Direct-secret 1-round pre-marking: when `s` is directly a `#secret` seed and
+    `acc` depends on `s`, a single `step` already marks `acc` secret and the fixpoint
+    preserves it. -/
+theorem accumulator_direct_secret_marked_in_one_step {n : Nat}
+    (g : LoopDepGraph n) (acc s : Fin n)
+    (hDep : g.deps acc s = true) (hSeedS : g.seed s = true) :
+    step g g.seed acc = true ∧ computeSecretFixpoint g acc = true := by
+  constructor
+  · unfold step
+    have hAny : anyFin n (fun u => g.deps acc u && g.seed u) = true := by
+      rw [anyFin_true_iff]
+      exact ⟨s, by simp [hDep, hSeedS]⟩
+    simp [hAny]
+  · exact accumulator_init_public_updated_from_secret_premarked g acc s hDep
+      (BackDepReach.seed hSeedS)
+
+/-- Eliminating false variable-time calls on the accumulator update
+    `bitXor(bitAnd(acc, mask), s)`: when lowering with `computeSecretFixpoint g`,
+    BOTH the `bitAnd(acc, mask)` step and the `bitXor(acc, s)` step are strictly
+    lowered to constant-time `.ctInlineI64` (never `.pubFast64`). -/
+theorem accumulator_bitAnd_bitXor_lowered_ct {n : Nat}
+    (g : LoopDepGraph n) (acc s mask : Fin n)
+    (hDep : g.deps acc s = true) (hSec : BackDepReach g s) :
+    lowerCsOp (computeSecretFixpoint g) .band acc mask true = .ctInlineI64 ∧
+    lowerCsOp (computeSecretFixpoint g) .bxor acc s true = .ctInlineI64 ∧
+    lowerCsOp (computeSecretFixpoint g) .band acc mask true ≠ .pubFast64 := by
+  have hAccSec : computeSecretFixpoint g acc = true :=
+    accumulator_init_public_updated_from_secret_premarked g acc s hDep hSec
+  have hAnd : lowerCsOp (computeSecretFixpoint g) .band acc mask true = .ctInlineI64 := by
+    simp [lowerCsOp, hAccSec, CsOp.isDivMod]
+  have hXor : lowerCsOp (computeSecretFixpoint g) .bxor acc s true = .ctInlineI64 := by
+    simp [lowerCsOp, hAccSec, CsOp.isDivMod]
+  refine ⟨hAnd, hXor, ?_⟩
+  rw [hAnd]
+  intro h
+  cases h
+
+/-- Concrete 3-variable accumulator loop graph modeling:
+    - `v0 = s` (secret seed, `seed 0 = true`, invariant across iterations)
+    - `v1 = acc` (initialized from public constant `0`, `seed 1 = false`, updated via
+      `acc := bitXor(bitAnd(acc, mask255), s)`, so `deps 1 0 = true`, `deps 1 1 = true`,
+      `deps 1 2 = true`)
+    - `v2 = mask255` (public constant `255`, `seed 2 = false`, invariant) -/
+def accXorGraph : LoopDepGraph 3 where
+  deps := fun v u =>
+    (v.val == 0 && u.val == 0) ||
+    (v.val == 1 && (u.val == 0 || u.val == 1 || u.val == 2)) ||
+    (v.val == 2 && u.val == 2)
+  seed := fun v => v.val == 0
+
+/-- Concrete loop body executing `acc' = bitXor(bitAnd(acc, mask255), s)`. -/
+def accXorBody (env : LoopEnv 3) : LoopEnv 3 :=
+  fun v =>
+    match v.val with
+    | 0 => env ⟨0, by omega⟩
+    | 1 => exactBit .bxor (exactBit .band (env ⟨1, by omega⟩) (env ⟨2, by omega⟩))
+             (env ⟨0, by omega⟩)
+    | _ => env ⟨2, by omega⟩
+
+theorem accXorBody_respects_deps : BodyRespectsDeps accXorGraph accXorBody := by
+  intro v env1 env2 hDeps
+  rcases v with ⟨val, hlt⟩
+  match val with
+  | 0 =>
+    exact hDeps ⟨0, by omega⟩ (by simp [accXorGraph])
+  | 1 =>
+    have h0 : env1 ⟨0, by omega⟩ = env2 ⟨0, by omega⟩ :=
+      hDeps ⟨0, by omega⟩ (by simp [accXorGraph])
+    have h1 : env1 ⟨1, by omega⟩ = env2 ⟨1, by omega⟩ :=
+      hDeps ⟨1, by omega⟩ (by simp [accXorGraph])
+    have h2 : env1 ⟨2, by omega⟩ = env2 ⟨2, by omega⟩ :=
+      hDeps ⟨2, by omega⟩ (by simp [accXorGraph])
+    change exactBit .bxor (exactBit .band (env1 ⟨1, by omega⟩) (env1 ⟨2, by omega⟩))
+        (env1 ⟨0, by omega⟩) =
+      exactBit .bxor (exactBit .band (env2 ⟨1, by omega⟩) (env2 ⟨2, by omega⟩))
+        (env2 ⟨0, by omega⟩)
+    rw [h0, h1, h2]
+  | 2 =>
+    exact hDeps ⟨2, by omega⟩ (by simp [accXorGraph])
+  | k + 3 => omega
+
+theorem accXorGraph_fixpoint_marks_acc_secret :
+    computeSecretFixpoint accXorGraph ⟨0, by omega⟩ = true ∧
+    computeSecretFixpoint accXorGraph ⟨1, by omega⟩ = true ∧
+    computeSecretFixpoint accXorGraph ⟨2, by omega⟩ = false ∧
+    fixpointIters accXorGraph 3 accXorGraph.seed ≤ 3 := by
+  decide
+
+theorem accXorGraph_eliminates_false_vt_calls :
+    lowerCsOp (computeSecretFixpoint accXorGraph) .band
+      ⟨1, by omega⟩ ⟨2, by omega⟩ true = .ctInlineI64 ∧
+    lowerCsOp (computeSecretFixpoint accXorGraph) .bxor
+      ⟨1, by omega⟩ ⟨0, by omega⟩ true = .ctInlineI64 ∧
+    lowerCsOp (computeSecretFixpoint accXorGraph) .add
+      ⟨2, by omega⟩ ⟨2, by omega⟩ true = .pubFast64 := by
+  decide
+
+theorem accXorGraph_public_mask_preserves_noninterference
+    (k : Nat) (env1 env2 : LoopEnv 3)
+    (hMask : env1 ⟨2, by omega⟩ = env2 ⟨2, by omega⟩) :
+    execLoop accXorBody k env1 ⟨2, by omega⟩ =
+      execLoop accXorBody k env2 ⟨2, by omega⟩ := by
+  have hFix := accXorGraph_fixpoint_marks_acc_secret
+  have h0True : computeSecretFixpoint accXorGraph ⟨0, by omega⟩ = true := hFix.1
+  have h1True : computeSecretFixpoint accXorGraph ⟨1, by omega⟩ = true := hFix.2.1
+  have h2False : computeSecretFixpoint accXorGraph ⟨2, by omega⟩ = false := hFix.2.2.1
+  have hLow : lowEquiv (computeSecretFixpoint accXorGraph) env1 env2 := by
+    intro v hPub
+    rcases v with ⟨val, hlt⟩
+    match val with
+    | 0 =>
+      rw [h0True] at hPub
+      cases hPub
+    | 1 =>
+      rw [h1True] at hPub
+      cases hPub
+    | 2 => exact hMask
+    | m + 3 => omega
+  have hK := loop_k_iters_preserves_lowEquiv accXorGraph accXorBody
+    accXorBody_respects_deps k hLow
+  exact hK ⟨2, by omega⟩ h2False
+
+/-- Negative Control 4: Without pre-marking `acc` via the monotone fixpoint (using only
+    the initial `seed` where `acc = 0` is public), lowering `bitAnd(acc, 255)` emits
+    a false variable-time `.pubFast64` call on a secret-tainted accumulator! -/
+theorem neg_unmarked_acc_causes_false_vt_call :
+    lowerCsOp accXorGraph.seed .band ⟨1, by omega⟩ ⟨2, by omega⟩ true = .pubFast64 ∧
+    lowerCsOp (computeSecretFixpoint accXorGraph) .band
+      ⟨1, by omega⟩ ⟨2, by omega⟩ true = .ctInlineI64 := by
+  decide
+
+/-! ============================================================================
+    PART 9: PERCEUS BIGINT DROP OBLIGATIONS & PUBLIC 64-BIT FAST-PATH RC INVARIANT
+    ============================================================================ -/
+
+/-- Perceus reference-counting heap state tracking live BigInt objects, cumulative
+    BigInt heap allocations, and cumulative Perceus drop obligations executed. -/
+structure PerceusState where
+  liveBigInts : Nat
+  totalAllocs : Nat
+  totalDrops : Nat
+  deriving DecidableEq, Repr
+
+/-- Result of executing a lowered `@cryptosafe` operation with Perceus RC accounting. -/
+structure PerceusStepResult where
+  value : EvalRes
+  obs : ObsEvent
+  allocsThisOp : Nat
+  dropsThisOp : Nat
+  state : PerceusState
+  deriving DecidableEq, Repr
+
+/-- Predicate matching the exact 64-bit fast-path guard in `evalLowered .pubFast64`. -/
+def fastPathHit (op : CsOp) (a b : Int) : Bool :=
+  fitsI64b a && fitsI64b b && resFitsI64 op a b
+
+/-- Execute a lowered `@cryptosafe` operation with explicit Perceus BigInt allocation
+    and drop obligations:
+    - `.pubFast64` when `fastPathHit op a b = true`: 64-bit register fast path,
+      `0` BigInt allocations, `0` drop obligations, exact `evalI64` (= `evalMath`) value.
+    - `.pubFast64` when `fastPathHit op a b = false`: BigInt fallback allocates `1`
+      BigInt (`liveBigInts + 1`) and emits a matching Perceus drop obligation
+      (`liveBigInts + 1 - 1 = liveBigInts`) at scope exit, preserving zero leaks.
+    - `.ctInlineI64`: constant-time inline 64-bit path, `0` BigInt allocations,
+      `0` drop obligations (no heap-allocation timing side channel).
+    - `.rejected`: compile-time rejected, `0` allocations, `0` drops. -/
+def execWithPerceus (mode : LoweredMode) (op : CsOp) (a b : Int)
+    (st : PerceusState) : PerceusStepResult :=
+  match mode with
+  | .pubFast64 =>
+    if fastPathHit op a b then
+      { value := evalI64 op a b
+        obs := .pubFastHitEvent op
+        allocsThisOp := 0
+        dropsThisOp := 0
+        state := st }
+    else
+      { value := evalMath op a b
+        obs := .pubSlowBigIntEvent op
+        allocsThisOp := 1
+        dropsThisOp := 1
+        state :=
+          { liveBigInts := (st.liveBigInts + 1) - 1
+            totalAllocs := st.totalAllocs + 1
+            totalDrops := st.totalDrops + 1 } }
+  | .ctInlineI64 =>
+    { value := evalI64 op a b
+      obs := .ctAluEvent op
+      allocsThisOp := 0
+      dropsThisOp := 0
+      state := st }
+  | .rejected =>
+    { value := .errVal
+      obs := .compileRejectEvent
+      allocsThisOp := 0
+      dropsThisOp := 0
+      state := st }
+
+theorem execWithPerceus_agrees_with_evalLowered (mode : LoweredMode) (op : CsOp)
+    (a b : Int) (st : PerceusState) :
+    ((execWithPerceus mode op a b st).value, (execWithPerceus mode op a b st).obs) =
+      evalLowered mode op a b := by
+  cases mode with
+  | pubFast64 =>
+    unfold execWithPerceus evalLowered fastPathHit
+    by_cases h : (fitsI64b a && fitsI64b b && resFitsI64 op a b) = true
+    · simp [h]
+    · simp [h]
+  | ctInlineI64 => rfl
+  | rejected => rfl
+
+theorem pubFast64_fast_path_zero_alloc_zero_drop (op : CsOp) (a b : Int)
+    (st : PerceusState) (hHit : fastPathHit op a b = true) :
+    let r := execWithPerceus .pubFast64 op a b st
+    r.value = evalMath op a b ∧
+    r.obs = .pubFastHitEvent op ∧
+    r.allocsThisOp = 0 ∧
+    r.dropsThisOp = 0 ∧
+    r.state = st := by
+  have hEq : (execWithPerceus .pubFast64 op a b st).value = evalMath op a b := by
+    have hAg := execWithPerceus_agrees_with_evalLowered .pubFast64 op a b st
+    have hVal : (execWithPerceus .pubFast64 op a b st).value =
+        (evalLowered .pubFast64 op a b).1 := congrArg Prod.fst hAg
+    rw [hVal]
+    exact pubFast64_exact_math_equiv op a b
+  refine ⟨hEq, ?_⟩
+  simp [execWithPerceus, hHit]
+
+theorem pubFast64_overflow_fallback_balanced_perceus_drop (op : CsOp) (a b : Int)
+    (st : PerceusState) (hNoHit : fastPathHit op a b = false) :
+    let r := execWithPerceus .pubFast64 op a b st
+    r.value = evalMath op a b ∧
+    r.obs = .pubSlowBigIntEvent op ∧
+    r.allocsThisOp = 1 ∧
+    r.dropsThisOp = 1 ∧
+    r.state.liveBigInts = st.liveBigInts ∧
+    r.state.totalAllocs = st.totalAllocs + 1 ∧
+    r.state.totalDrops = st.totalDrops + 1 := by
+  simp [execWithPerceus, hNoHit]
+
+theorem ctInlineI64_zero_bigint_alloc_zero_drop (op : CsOp) (a b : Int)
+    (st : PerceusState) :
+    let r := execWithPerceus .ctInlineI64 op a b st
+    r.obs = .ctAluEvent op ∧
+    r.allocsThisOp = 0 ∧
+    r.dropsThisOp = 0 ∧
+    r.state = st := by
+  simp [execWithPerceus]
+
+theorem execWithPerceus_preserves_live_count (mode : LoweredMode) (op : CsOp)
+    (a b : Int) (st : PerceusState) :
+    (execWithPerceus mode op a b st).state.liveBigInts = st.liveBigInts ∧
+    (execWithPerceus mode op a b st).allocsThisOp =
+      (execWithPerceus mode op a b st).dropsThisOp := by
+  cases mode with
+  | pubFast64 =>
+    by_cases hHit : fastPathHit op a b = true
+    · simp [execWithPerceus, hHit]
+    · have hF : fastPathHit op a b = false := by cases h : fastPathHit op a b <;> simp_all
+      simp [execWithPerceus, hF]
+  | ctInlineI64 => simp [execWithPerceus]
+  | rejected => simp [execWithPerceus]
+
+theorem execWithPerceus_preserves_rc_balance (mode : LoweredMode) (op : CsOp)
+    (a b : Int) (st : PerceusState)
+    (hBal : st.totalAllocs = st.totalDrops) :
+    (execWithPerceus mode op a b st).state.totalAllocs =
+      (execWithPerceus mode op a b st).state.totalDrops := by
+  cases mode with
+  | pubFast64 =>
+    by_cases hHit : fastPathHit op a b = true
+    · simp [execWithPerceus, hHit, hBal]
+    · have hF : fastPathHit op a b = false := by cases h : fastPathHit op a b <;> simp_all
+      simp [execWithPerceus, hF, hBal]
+  | ctInlineI64 => simp [execWithPerceus, hBal]
+  | rejected => simp [execWithPerceus, hBal]
+
+/-- Execute `k` loop iterations of a lowered operation, threading both the loop
+    environment and Perceus RC state. -/
+def execLoopPerceus {n : Nat} (mode : LoweredMode) (op : CsOp)
+    (vl vr : Fin n) (body : LoopEnv n → LoopEnv n) :
+    Nat → LoopEnv n → PerceusState → PerceusState
+  | 0, _, st => st
+  | k + 1, env, st =>
+    let r := execWithPerceus mode op (env vl) (env vr) st
+    execLoopPerceus mode op vl vr body k (body env) r.state
+
+/-- Inductive Perceus RC invariant across arbitrary `k` loop iterations: live BigInt
+    count and allocation/drop balance are preserved for every lowering mode (including
+    public 64-bit fast-path hits and overflow BigInt fallbacks). -/
+theorem loop_k_iters_preserves_perceus_rc {n : Nat} (mode : LoweredMode) (op : CsOp)
+    (vl vr : Fin n) (body : LoopEnv n → LoopEnv n) :
+    ∀ (k : Nat) (env : LoopEnv n) (st : PerceusState),
+      st.liveBigInts = 0 →
+      st.totalAllocs = st.totalDrops →
+      (execLoopPerceus mode op vl vr body k env st).liveBigInts = 0 ∧
+      (execLoopPerceus mode op vl vr body k env st).totalAllocs =
+        (execLoopPerceus mode op vl vr body k env st).totalDrops
+  | 0, _, st, hLive, hBal => ⟨hLive, hBal⟩
+  | k + 1, env, st, hLive, hBal => by
+    unfold execLoopPerceus
+    have hStepLive :
+        (execWithPerceus mode op (env vl) (env vr) st).state.liveBigInts = 0 := by
+      rw [(execWithPerceus_preserves_live_count mode op (env vl) (env vr) st).1]
+      exact hLive
+    have hStepBal :
+        (execWithPerceus mode op (env vl) (env vr) st).state.totalAllocs =
+          (execWithPerceus mode op (env vl) (env vr) st).state.totalDrops :=
+      execWithPerceus_preserves_rc_balance mode op (env vl) (env vr) st hBal
+    exact loop_k_iters_preserves_perceus_rc mode op vl vr body k (body env) _
+      hStepLive hStepBal
+
+/-- Buggy public BigInt fallback that omits the Perceus drop obligation. -/
+def execPubFallbackMissingDrop (op : CsOp) (a b : Int) (st : PerceusState) : PerceusState :=
+  if fastPathHit op a b then st
+  else
+    { liveBigInts := st.liveBigInts + 1
+      totalAllocs := st.totalAllocs + 1
+      totalDrops := st.totalDrops }
+
+/-- Negative Control 5: Omitting the Perceus BigInt drop obligation on a statically
+    public overflow (`I64_MAX + 1`) leaks a live BigInt (`liveBigInts = 1 ≠ 0`),
+    whereas `execWithPerceus .pubFast64` preserves `liveBigInts = 0`. -/
+theorem neg_missing_perceus_drop_leaks_bigint_on_public_overflow :
+    let clean : PerceusState := { liveBigInts := 0, totalAllocs := 0, totalDrops := 0 }
+    (execPubFallbackMissingDrop .add I64_MAX 1 clean).liveBigInts = 1 ∧
+    (execWithPerceus .pubFast64 .add I64_MAX 1 clean).state.liveBigInts = 0 := by
+  decide
+
+/-! ============================================================================
+    PART 10: COMBINED W56 MASTER SOUNDNESS THEOREM
+    ============================================================================ -/
+
+/-- **W56 Master Theorem (`s49_w56_lattice_acc_perceus_master_sound`)**:
+    Combines:
+    1. Taint lattice order-isomorphism (`tPublic < tSecret`, bijection with `SecSet`).
+    2. Uniqueness of the least fixpoint (`computeSecretFixpoint g`) and `<= n` termination.
+    3. Exact `O(1)` lookup equivalence to transitive backward reachability (`BackDepReach`).
+    4. Pre-marking of every public-initialized loop accumulator updated from a secret
+       (`bitXor(bitAnd(acc, mask), s)`) as `Secret`, strictly selecting `.ctInlineI64`.
+    5. Preservation of the public 64-bit fast-path zero-alloc property AND Perceus
+       BigInt drop RC balance (`liveBigInts = 0`, `totalAllocs = totalDrops`) across
+       arbitrary `k` loop iterations. -/
+theorem s49_w56_lattice_acc_perceus_master_sound {n : Nat}
+    (g : LoopDepGraph n) (body : LoopEnv n → LoopEnv n) :
+    (Taint.lt .tPublic .tSecret ∧
+      (∀ s : SecSet n, TaintMap.toSecSet (TaintMap.ofSecSet s) = s)) ∧
+    (fixpointIters g n g.seed ≤ n ∧
+      ∀ f : SecSet n, SecSet.subset g.seed f → SecSet.subset (step g f) f →
+        (∀ s : SecSet n, SecSet.subset g.seed s → SecSet.subset (step g s) s →
+          SecSet.subset f s) →
+        f = computeSecretFixpoint g) ∧
+    (∀ v : Fin n, computeSecretFixpoint g v = true ↔ BackDepReach g v) ∧
+    (∀ (acc s mask : Fin n), g.deps acc s = true → BackDepReach g s →
+      computeSecretFixpoint g acc = true ∧
+      lowerCsOp (computeSecretFixpoint g) .band acc mask true = .ctInlineI64 ∧
+      lowerCsOp (computeSecretFixpoint g) .bxor acc s true = .ctInlineI64) ∧
+    (∀ (mode : LoweredMode) (op : CsOp) (vl vr : Fin n) (k : Nat) (env : LoopEnv n),
+      let clean : PerceusState := { liveBigInts := 0, totalAllocs := 0, totalDrops := 0 }
+      (execLoopPerceus mode op vl vr body k env clean).liveBigInts = 0 ∧
+      (execLoopPerceus mode op vl vr body k env clean).totalAllocs =
+        (execLoopPerceus mode op vl vr body k env clean).totalDrops) := by
+  refine ⟨⟨Taint.public_lt_secret, fun s => TaintMap.toSecSet_ofSecSet s⟩, ?_⟩
+  refine ⟨⟨fixpointIters_le_vars g, fun f hs hp hm =>
+    computeSecretFixpoint_unique_least_fixpoint g f hs hp hm⟩, ?_⟩
+  refine ⟨fun v => o1_lookup_iff_backDepReach g v, ?_⟩
+  refine ⟨fun acc s mask hDep hSec => ?_, ?_⟩
+  · have hPre := accumulator_init_public_updated_from_secret_premarked g acc s hDep hSec
+    have hCt := accumulator_bitAnd_bitXor_lowered_ct g acc s mask hDep hSec
+    exact ⟨hPre, hCt.1, hCt.2.1⟩
+  · intro mode op vl vr k env
+    exact loop_k_iters_preserves_perceus_rc mode op vl vr body k env
+      { liveBigInts := 0, totalAllocs := 0, totalDrops := 0 } rfl rfl
+
 end ZedVerify.Stage1S49CryptosafeLoopSecretFixpointSound
