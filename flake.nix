@@ -26,11 +26,35 @@
           aarch64-macos = "8f733aa7fa909dacd48fea2ca631bce135a4cca8805e644078a8f6f5359ba79e";
         };
         bootstrapSha256 = bootstrapHashes.${targetId};
-        bootstrapBin = pkgs.fetchurl {
+        bootstrapBinRaw = pkgs.fetchurl {
           url = "https://github.com/ZedPL/zedc/releases/download/${bootstrapTag}/zedc-${targetId}";
           sha256 = bootstrapSha256;
           executable = true;
         };
+        bootstrapBin =
+          if pkgs.stdenv.isLinux then
+            pkgs.stdenv.mkDerivation {
+              pname = "zedc-bootstrap";
+              version = bootstrapTag;
+              dontUnpack = true;
+              dontConfigure = true;
+              dontBuild = true;
+              dontStrip = true;
+              nativeBuildInputs = pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.autoPatchelfHook ];
+              buildInputs = pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.stdenv.cc.cc.lib ];
+              installPhase = ''
+                runHook preInstall
+                install -Dm755 "${bootstrapBinRaw}" "$out/bin/zedc-${targetId}"
+                runHook postInstall
+              '';
+            }
+          else
+            bootstrapBinRaw;
+        bootstrapBinPath =
+          if pkgs.stdenv.isLinux then
+            "${bootstrapBin}/bin/zedc-${targetId}"
+          else
+            "${bootstrapBin}";
       in
       {
         devShells.default = pkgs.mkShell {
@@ -56,13 +80,17 @@
             buildPhase = ''
               runHook preBuild
               bootstrap_bin="$TMPDIR/zedc-bootstrap-${targetId}"
-              cp "${bootstrapBin}" "$bootstrap_bin"
-              chmod +x "$bootstrap_bin"
+              cp "${bootstrapBinPath}" "$bootstrap_bin"
+              chmod 0755 "$bootstrap_bin"
+              bootstrap_sha256="${bootstrapSha256}"
+              ${pkgs.lib.optionalString pkgs.stdenv.isLinux ''
+                bootstrap_sha256="$(sha256sum "$bootstrap_bin" | cut -d' ' -f1)"
+              ''}
               bash scripts/build_pure_zed_release.sh build-native \
                 --target "${targetId}" \
                 --tag "${releaseTag}" \
                 --bootstrap-bin "$bootstrap_bin" \
-                --bootstrap-sha256 "${bootstrapSha256}" \
+                --bootstrap-sha256 "$bootstrap_sha256" \
                 --stage-dir "$PWD/dist/stage/zedpl-${releaseTag}-${targetId}" \
                 --out-dir "$PWD/dist/out" \
                 --fixpoint
