@@ -1,32 +1,28 @@
-//! Named/punned call-argument slot planning, default-parameter evaluation, and overload resolution
-//! (`CLAUDE_AUDIT.md` `S27`, `PortCaps = []`) for `zed/selfhost/stage1_driver/lower_call.zed`.
+//! Named/punned call-argument slot planning, default-parameter lowering, and overload resolution
+//! (`CLAUDE_AUDIT.md` `S27`/`S41`, `PortCaps = []`) for `zed/selfhost/stage1_driver/lower_call.zed`.
 
 PortCaps = [];
 
 import bytes_util.{gi};
 import intern.interner.{interner_resolve_or_empty};
-import syntax.ast.{arena_decl, arena_expr};
+import syntax.ast.{AstArena, arena_decl};
 import syntax.ast.expr_ops.{CallArg, Param};
-import syntax.ast.ids.{ExprId};
 import stage1_driver.call_arg_reorder.{
     ArgMapPlan,
     arg_to_param_index,
     plan_call_arg_slots,
     plan_method_call_arg_slots,
 };
-import stage1_driver.const_map.{resolve_const_map_index_key};
-import stage1_driver.ir_build.{irb_const_i64};
-import stage1_driver.ir_build_ext.{irb_const_f64};
 import stage1_driver.lower_box.{
     coerce_and_box_word,
     coerce_val_to_type,
-    emit_rt_call,
     lookup_struct_layout,
     s1_struct_is_scalarized,
     unbox_word_to_val,
     val_type_of,
 };
 import stage1_driver.lower_builtins_ext.{coerce_f64_vreg};
+import stage1_driver.lower_call_defaults.{lower_default_expr};
 import stage1_driver.lower_call_typecheck.{
     check_call_arg_sound,
     s1_types_coerce_compat,
@@ -34,9 +30,9 @@ import stage1_driver.lower_call_typecheck.{
 };
 import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal};
 import stage1_driver.lower_util.{flatten_lower_val};
-import stage1_driver.parse_f64.{parse_f64_lit_bits};
-import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_type_describe, s1_type_is_tagged};
-import stage1_driver.types.{CompileErr, FnSig, ModuleEnv, err_check, err_lower, parse_int_lit_signed};
+import stage1_driver.mod_graph.{ParsedUnit};
+import stage1_driver.s1_types.{S1Type, s1_type_describe, s1_type_is_tagged};
+import stage1_driver.types.{CompileErr, FnSig, ModuleEnv, err_check, err_lower};
 
 /// Marshaled flat IR call-argument registers paired with updated [Emit].
 struct MarshalRes { em: Emit, flat: [int] }
@@ -46,9 +42,6 @@ local OVL_EXACT_SCORE = 2;
 
 /// Overload resolution score awarded for a sound or coercible parameter-type match.
 local OVL_ASSIGN_SCORE = 1;
-
-/// Maximum expression nesting depth for folding constant integer default parameter expressions.
-local DEF_INT_MAX_DEPTH = 8;
 
 /// Extracts written call-site argument labels (`""` for positional, parameter name for named/punned).
 extract_call_arg_labels(ro: LowerRo, args: [CallArg]) -> [Utf8String] = loop k {
@@ -70,185 +63,114 @@ local sig_param_names(sig: FnSig) -> [Utf8String] = if sig.param_names.len == si
     }.out
 };
 
-/// Returns `(decl_params, slot_offset)` when [sig] belongs to the active compilation unit [ro.unit_idx].
-local sig_decl_params(ro: LowerRo, sig: FnSig) -> ([Param], int) = if sig.unit_idx != ro.unit_idx
-    || sig.decl_id < 0 { ([], 0) } else {
-    match arena_decl(ro.arena, sig.decl_id) {
+/// Extracts `(decl_params, slot_offset)` for [sig] from its owning [arena].
+local decl_params_in_arena(arena: AstArena, sig: FnSig) -> ([Param], int) = if sig.decl_id < 0 {
+    ([], 0)
+} else {
+    match arena_decl(arena, sig.decl_id) {
         #function(f) -> (f.params, 0),
         #method(md) -> (md.params, 1),
         _ -> ([], 0),
     }
 };
 
-/// Returns per-slot default availability flags of length `sig.arity` for [sig].
+/// Returns `(decl_params, slot_offset)` when [sig] belongs to the active compilation unit [ro.unit_idx].
+local sig_decl_params(ro: LowerRo, sig: FnSig) -> ([Param], int) = if sig.unit_idx != ro.unit_idx {
+    ([], 0)
+} else { decl_params_in_arena(ro.arena, sig) };
+
+/// Returns `(decl_params, slot_offset)` by resolving [sig] in its owning compilation unit within [units]
+/// (supporting both local and imported module callees).
+sig_decl_params_in_units(units: [ParsedUnit], sig: FnSig) -> ([Param], int) = match units[sig.unit_idx] {
+    #outOfBounds -> ([], 0),
+    u -> decl_params_in_arena(u.arena, sig),
+};
+
+/// Computes per-slot default availability flags of length `sig.arity` from `(params, off)`.
+local default_flags_from_params(arity: int, params: [Param], off: int) -> [bool] = loop p {
+    initial .out: [bool] = [];
+    while p < arity;
+    has = p >= off && p - off < params.len && !(params[p - off].default is #none);
+    out' = out.push(has);
+}.out;
+
+/// Returns per-slot default availability flags of length `sig.arity` for [sig] in active unit [ro].
 sig_has_default_flags(ro: LowerRo, sig: FnSig) -> [bool] {
     (params, off) = sig_decl_params(ro, sig);
-    loop p {
-        initial .out: [bool] = [];
-        while p < sig.arity;
-        has = p >= off && p - off < params.len && !(params[p - off].default is #none);
-        out' = out.push(has);
-    }.out
+    default_flags_from_params(sig.arity, params, off)
 }
 
-/// Emits a zero fallback default value of type [pty].
-local eval_default_zero(em: Emit, pty: S1Type) -> (Emit, LowerVal) {
-    (b1, zv) = irb_const_i64(em.b, 0);
-    (Emit(b: b1, exts: em.exts), #val(zv, pty))
+/// Returns per-slot default availability flags of length `sig.arity` for [sig] across workspace [units].
+sig_has_default_flags_in_units(units: [ParsedUnit], sig: FnSig) -> [bool] {
+    (params, off) = sig_decl_params_in_units(units, sig);
+    default_flags_from_params(sig.arity, params, off)
 }
 
-/// Folds a static signed 64-bit integer default expression (`int`, `-x`, const name/map-index, simple binop).
-local eval_static_default_int(ro: LowerRo, eid: ExprId, depth: int) -> (bool, int) = if depth <= 0 {
-    (false, 0)
-} else {
-    match arena_expr(ro.arena, eid) {
-        #int(sym) -> match parse_int_lit_signed(interner_resolve_or_empty(ro.it, sym), false) {
-            #badInt -> (false, 0),
-            v -> (true, v),
-        },
-        #unary(u) -> if u.op is #neg {
-            match arena_expr(ro.arena, u.operand) {
-                #int(sym) -> match parse_int_lit_signed(interner_resolve_or_empty(ro.it, sym), true) {
-                    #badInt -> (false, 0),
-                    v -> (true, v),
-                },
-                _ -> {
-                    (ok, v) = eval_static_default_int(ro, u.operand, depth - 1);
-                    if ok then (true, 0 - v) else (false, 0)
-                },
-            }
-        } else { (false, 0) },
-        #name(sym) -> match ro.mod_env.consts.get(interner_resolve_or_empty(ro.it, sym)) {
-            #notFound -> (false, 0),
-            cv -> (true, cv),
-        },
-        #index(ix) -> {
-            me = ro.mod_env;
-            fk = resolve_const_map_index_key(
-                ro.arena,
-                ro.it,
-                me.consts,
-                me.str_consts,
-                me.f64_consts,
-                false,
-                ix.receiver,
-                ix.index,
-            );
-            if fk == "" { (false, 0) } else {
-                match me.consts.get(fk) { #notFound -> (false, 0), cv -> (true, cv) }
-            }
-        },
-        #annotated(an) -> eval_static_default_int(ro, an.expr, depth - 1),
-        #binary(b) -> {
-            (lok, lv) = eval_static_default_int(ro, b.lhs, depth - 1);
-            (rok, rv) = eval_static_default_int(ro, b.rhs, depth - 1);
-            if !lok || !rok { (false, 0) } else {
-                match b.op {
-                    #add -> (true, lv + rv),
-                    #sub -> (true, lv - rv),
-                    #mul -> (true, lv * rv),
-                    #intDiv -> if rv != 0 then (true, lv div rv) else (false, 0),
-                    #mod -> if rv != 0 then (true, lv mod rv) else (false, 0),
-                    _ -> (false, 0),
-                }
-            }
-        },
-        _ -> (false, 0),
-    }
-};
-
-/// Emits a negated float literal default value (`-1.5`) when [operand] is `#float`.
-local eval_neg_float_default(ro: LowerRo, em: Emit, operand: ExprId, pty: S1Type) -> (
-    Emit,
-    LowerVal,
-) = match arena_expr(ro.arena, operand) {
-    #float(sym) -> {
-        bits = parse_f64_lit_bits("-" ++ interner_resolve_or_empty(ro.it, sym)) else #badFloat -> @sentinel 0;
-        (b1, v) = irb_const_f64(em.b, bits);
-        (Emit(b: b1, exts: em.exts), #val(v, #f64))
-    },
-    _ -> eval_default_zero(em, pty),
-};
-
-/// Evaluates a callee default parameter expression [eid] of expected type [pty] into a lowered [LowerVal].
-local eval_default_expr(ro: LowerRo, em: Emit, eid: ExprId, pty: S1Type) -> (
-    Emit,
-    LowerVal,
-) = match arena_expr(ro.arena, eid) {
-    #int(sym) -> {
-        iv = parse_int_lit_signed(interner_resolve_or_empty(ro.it, sym), false) else #badInt -> @sentinel 0;
-        (b1, v) = irb_const_i64(em.b, iv);
-        (Emit(b: b1, exts: em.exts), #val(v, #int))
-    },
-    #bool(flag) -> {
-        (b1, v) = irb_const_i64(em.b, if flag then 1 else 0);
-        (Emit(b: b1, exts: em.exts), #val(v, #bool))
-    },
-    #float(sym) -> {
-        bits = parse_f64_lit_bits(interner_resolve_or_empty(ro.it, sym)) else #badFloat -> @sentinel 0;
-        (b1, v) = irb_const_f64(em.b, bits);
-        (Emit(b: b1, exts: em.exts), #val(v, #f64))
-    },
-    #atom(sym) -> {
-        anm = interner_resolve_or_empty(ro.it, sym);
-        (b1, tv) = irb_const_i64(em.b, atom_tag_id(anm));
-        (b2, zv) = irb_const_i64(b1, 0);
-        (Emit(b: b2, exts: em.exts), #tagged(tv, zv, #atom(anm)))
-    },
-    #array(es) -> if es.len == 0 {
-        ety = match pty { #array(e) -> e, _ -> #any };
-        (em1, ptr) = emit_rt_call(ro.mod_env.fns.len, em, "s1_arr_empty", []);
-        (em1, #arr(ptr, ety, 0))
-    } else { eval_default_zero(em, pty) },
-    #unary(u) -> if u.op is #neg {
-        (ok, iv) = eval_static_default_int(ro, eid, DEF_INT_MAX_DEPTH);
-        if ok {
-            (b1, v) = irb_const_i64(em.b, iv);
-            (Emit(b: b1, exts: em.exts), #val(v, #int))
-        } else { eval_neg_float_default(ro, em, u.operand, pty) }
-    } else { eval_default_zero(em, pty) },
-    #name(sym) -> {
-        nm = interner_resolve_or_empty(ro.it, sym);
-        match ro.mod_env.consts.get(nm) {
-            #notFound -> match ro.mod_env.f64_consts.get(nm) {
-                #notFound -> eval_default_zero(em, pty),
-                ftxt -> {
-                    bits = parse_f64_lit_bits(ftxt) else #badFloat -> @sentinel 0;
-                    (b1, v) = irb_const_f64(em.b, bits);
-                    (Emit(b: b1, exts: em.exts), #val(v, #f64))
-                },
-            },
-            cv -> {
-                (b1, v) = irb_const_i64(em.b, cv);
-                (Emit(b: b1, exts: em.exts), #val(v, #int))
-            },
-        }
-    },
-    #annotated(an) -> eval_default_expr(ro, em, an.expr, pty),
-    _ -> {
-        (ok, iv) = eval_static_default_int(ro, eid, DEF_INT_MAX_DEPTH);
-        if ok {
-            (b1, v) = irb_const_i64(em.b, iv);
-            (Emit(b: b1, exts: em.exts), #val(v, #int))
-        } else { eval_default_zero(em, pty) }
-    },
-};
-
-/// Evaluates the default expression for formal parameter slot [slot] of [sig] after explicit written args.
-local eval_sig_default_slot(ro: LowerRo, em: Emit, sig: FnSig, slot: int) -> (Emit, LowerVal) {
-    (params, off) = sig_decl_params(ro, sig);
+/// Evaluates the default expression for formal parameter slot [slot] of [sig] in callee context [owner_ro]
+/// with earlier parameter values bound in [penv]. Never falls back to `0`; fails closed with [CompileErr].
+local eval_sig_default_slot(
+    owner_ro: LowerRo,
+    em: Emit,
+    penv: Map(Utf8String, LowerVal),
+    sig: FnSig,
+    params: [Param],
+    off: int,
+    slot: int,
+) -> (Emit, LowerVal) | CompileErr {
     pty = if slot >= 0 && slot < sig.param_types.len then sig.param_types[slot] else #any;
     if slot >= off && slot - off < params.len {
         match params[slot - off].default {
-            #none -> eval_default_zero(em, pty),
-            deid -> eval_default_expr(ro, em, deid, pty),
+            #none -> err_check("E_CALL_MISSING_ARG: missing default expression for `" ++ sig.name ++ "`"),
+            deid -> lower_default_expr(owner_ro, em, penv, deid, pty),
         }
-    } else { eval_default_zero(em, pty) }
+    } else { err_lower("missing parameter declaration for default slot in `" ++ sig.name ++ "`") }
 }
 
+/// Executes validated [plan] by permuting [avs] into formal parameter order and lowering omitted default
+/// slots in callee context [owner_ro] with earlier formal parameter values bound in scope.
+local fill_planned_call_args(
+    owner_ro: LowerRo,
+    em: Emit,
+    sig: FnSig,
+    pnames: [Utf8String],
+    params: [Param],
+    off: int,
+    plan: ArgMapPlan,
+    avs: [LowerVal],
+) -> (Emit, [LowerVal]) | CompileErr = if !plan.needs_reorder
+    && plan.default_count == 0
+    && avs.len == plan.slot_from_arg.len { (em, avs) } else {
+    res = loop p {
+        initial .cur = em;
+        initial .out: [LowerVal] = [];
+        initial .penv: Map(Utf8String, LowerVal) = Map();
+        initial .err: CompileErr | #none = #none;
+        while p < plan.slot_from_arg.len && err is #none;
+        src = plan.slot_from_arg[p];
+        pnm = if p < pnames.len then pnames[p] else "";
+        if src >= 0 && src < avs.len {
+            v = avs[src];
+            out' = out.push(v);
+            penv' = if pnm != "" then penv.set(pnm, v) else penv;
+        } else {
+            match eval_sig_default_slot(owner_ro, cur, penv, sig, params, off, p) {
+                #err(e) -> {
+                    err' = #err(e);
+                },
+                (em1, dv) -> {
+                    cur' = em1;
+                    out' = out.push(dv);
+                    penv' = if pnm != "" then penv.set(pnm, dv) else penv;
+                },
+            };
+        };
+    };
+    match res.err { #none -> (res.cur, res.out), e -> e }
+};
+
 /// Validates call-site [args] via [plan_call_arg_slots] / [plan_method_call_arg_slots], permutes already
-/// evaluated written-order [avs] into formal parameter order (`0..sig.arity-1`), and evaluates omitted
-/// default parameter slots after explicit written arguments.
+/// evaluated written-order [avs] into formal parameter order (`0..sig.arity-1`), and lowers omitted default
+/// parameter slots after explicit written arguments.
 reorder_and_fill_call_args(
     ro: LowerRo,
     em: Emit,
@@ -258,30 +180,49 @@ reorder_and_fill_call_args(
     is_method: bool,
 ) -> (Emit, [LowerVal]) | CompileErr {
     pnames = sig_param_names(sig);
-    hdefs = sig_has_default_flags(ro, sig);
+    (params, off) = sig_decl_params(ro, sig);
+    hdefs = default_flags_from_params(sig.arity, params, off);
     labels = extract_call_arg_labels(ro, args);
     plan_res = if is_method { plan_method_call_arg_slots(pnames, hdefs, labels) } else {
         plan_call_arg_slots(pnames, hdefs, labels)
     };
     match plan_res {
         #err(msg) -> err_check(msg),
-        plan -> if !plan.needs_reorder && plan.default_count == 0 && avs.len == plan.slot_from_arg.len {
-            (em, avs)
-        } else {
-            res = loop p {
-                initial .cur = em;
-                initial .out: [LowerVal] = [];
-                while p < plan.slot_from_arg.len;
-                src = plan.slot_from_arg[p];
-                if src >= 0 && src < avs.len {
-                    out' = out.push(avs[src]);
-                } else {
-                    (em1, dv) = eval_sig_default_slot(ro, cur, sig, p);
-                    (cur', out') = (em1, out.push(dv));
-                };
-            };
-            (res.cur, res.out)
+        plan -> fill_planned_call_args(ro, em, sig, pnames, params, off, plan, avs),
+    }
+}
+
+/// Workspace-aware variant of [reorder_and_fill_call_args] that resolves [sig] in its owning compilation unit
+/// inside [units], enabling default parameter lookup and lowering for imported module functions.
+reorder_and_fill_call_args_in_units(
+    ro: LowerRo,
+    units: [ParsedUnit],
+    em: Emit,
+    sig: FnSig,
+    args: [CallArg],
+    avs: [LowerVal],
+    is_method: bool,
+) -> (Emit, [LowerVal]) | CompileErr {
+    pnames = sig_param_names(sig);
+    (owner_ro, params, off) = match units[sig.unit_idx] {
+        #outOfBounds -> {
+            (ps, o) = sig_decl_params(ro, sig);
+            (ro, ps, o)
         },
+        u -> {
+            oro = ro with { arena = u.arena, it = u.it, mod_env = u.scope, unit_idx = sig.unit_idx };
+            (ps, o) = decl_params_in_arena(u.arena, sig);
+            (oro, ps, o)
+        },
+    };
+    hdefs = default_flags_from_params(sig.arity, params, off);
+    labels = extract_call_arg_labels(ro, args);
+    plan_res = if is_method { plan_method_call_arg_slots(pnames, hdefs, labels) } else {
+        plan_call_arg_slots(pnames, hdefs, labels)
+    };
+    match plan_res {
+        #err(msg) -> err_check(msg),
+        plan -> fill_planned_call_args(owner_ro, em, sig, pnames, params, off, plan, avs),
     }
 }
 

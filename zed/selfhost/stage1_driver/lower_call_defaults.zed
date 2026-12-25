@@ -1,0 +1,496 @@
+//! Real default-argument expression lowerer (`CLAUDE_AUDIT.md` `S41`, `PortCaps = []`). Evaluates defaults in
+//! callee context with earlier params in [penv]; fails closed on unsupported forms.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import inst.{CC_E};
+import intern.interner.{interner_resolve_or_empty};
+import ir.{IR_CALL, IR_CMP, IR_FADD, IR_FDIV, IR_FMUL, IR_FSUB, IR_NEG, TY_F64, TY_I64};
+import lower_bigint.{IR_INT_CHECKED};
+import syntax.ast.{arena_expr};
+import syntax.ast.expr_ops.{BinOp, CallArg, UnaryOp};
+import syntax.ast.ids.{ExprId};
+import stage1_driver.call_arg_reorder.{plan_call_arg_slots};
+import stage1_driver.ir_build.{irb_const_i64, irb_emit, irb_emit_call_word_imm, irb_push_call_args};
+import stage1_driver.ir_build_ext.{irb_const_f64};
+import stage1_driver.lower_agg.{emit_atom_ctor, finish_array_lit, finish_field_or_prop, finish_index_access};
+import stage1_driver.lower_agg.{finish_struct_ctor, finish_tuple_lit_em, make_struct_agg};
+import stage1_driver.lower_box.{coerce_and_box_word, coerce_val_to_type, emit_rt_call, lookup_struct_layout};
+import stage1_driver.lower_box.{s1_struct_is_scalarized, unbox_word_to_val, val_type_of};
+import stage1_driver.lower_builtins_ext.{coerce_f64_vreg};
+import stage1_driver.lower_call_typecheck.{check_call_arg_sound, cs_call_imm_for_sig};
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal};
+import stage1_driver.lower_num_fast.{emit_f64_neg_fast};
+import stage1_driver.lower_ret.{emit_mark_pair_fields};
+import stage1_driver.lower_util.{bin_op_to_arith_ir, bin_op_to_cmp_cc, expect_bool_vreg, expect_int_vreg};
+import stage1_driver.lower_util.{flatten_lower_val};
+import stage1_driver.lower_v4_pat_union_ext.{v4_emit_euc_div, v4_emit_euc_mod};
+import stage1_driver.parse_f64.{parse_f64_lit_bits};
+import stage1_driver.rc_lower.{emit_mark_word_ty, emit_temp_words_buf};
+import stage1_driver.rodata.{decode_str_lit};
+import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_type_is_tagged};
+import stage1_driver.types.{CompileErr, FnSig, ModuleEnv, err_check, err_lower, err_parse};
+import stage1_driver.types.{parse_int_lit_signed};
+
+/// Allocates a Perceus-managed UTF-8 string from raw bytes [s].
+local emit_str_bytes(fc: int, em: Emit, s: Utf8String) -> (Emit, int) = if s.byte_len == 0 {
+    emit_rt_call(fc, em, "s1_str_empty", [])
+} else {
+    st = loop i {
+        initial .b = em.b;
+        initial .ws: [int] = [];
+        while i < s.byte_len;
+        (b1, bv) = irb_const_i64(b, s.byte_at(i));
+        (b', ws') = (b1, ws.push(bv));
+    };
+    (e1, buf) = emit_temp_words_buf(fc, Emit(b: st.b, exts: em.exts), st.ws);
+    (b2, nv) = irb_const_i64(e1.b, s.byte_len);
+    emit_rt_call(fc, Emit(b: b2, exts: e1.exts), "s1_bytes_from_words", [buf, nv])
+};
+
+/// Lowers an integer literal [raw] (with sign [is_neg]), promoting overflow literals to heap BigInt.
+local emit_int_lit(fc: int, em: Emit, raw: Utf8String, is_neg: bool) -> (
+    Emit,
+    LowerVal,
+) = match parse_int_lit_signed(raw, is_neg) {
+    #badInt -> {
+        (e1, sp) = emit_str_bytes(fc, em, if is_neg then "-" ++ raw else raw);
+        (e2, iv) = emit_rt_call(fc, e1, "s1_int_from_lit_str", [sp]);
+        (e2, #val(iv, #int))
+    },
+    iv -> {
+        (b1, v) = irb_const_i64(em.b, iv);
+        (Emit(b: b1, exts: em.exts), #val(v, #int))
+    },
+};
+
+/// Marshals one argument for a function call inside a default expression.
+local marshal_def_arg(me: ModuleEnv, em: Emit, cn: Utf8String, k: int, lv: LowerVal, wt: S1Type) -> (
+    Emit,
+    [int],
+)
+    | CompileErr = match check_call_arg_sound(me, cn, k, val_type_of(lv), wt) {
+    #err(e) -> #err(e),
+    #ok -> if s1_type_is_tagged(wt) {
+        match coerce_val_to_type(me, em, lv, wt) {
+            #err(e) -> #err(e),
+            (e1, #tagged(tv, pv, _)) -> (e1, [tv, pv]),
+            _ -> err_lower("internal tagged default-call arg error"),
+        }
+    } else if match wt { #struct(sn) -> s1_struct_is_scalarized(lookup_struct_layout(me, sn)), _ -> false } {
+        match coerce_val_to_type(me, em, lv, wt) {
+            #err(e) -> #err(e),
+            (e1, cv) -> (e1, flatten_lower_val(cv)),
+        }
+    } else if wt is #f64 {
+        match coerce_f64_vreg(me.fns.len, em, lv, "default call arg") {
+            #err(e) -> #err(e),
+            (e1, f) -> (e1, [f]),
+        }
+    } else { match coerce_and_box_word(me, em, lv, wt) { #err(e) -> #err(e), (e1, w) -> (e1, [w]) } },
+};
+
+/// Emits a direct call to [sig] with marshaled [flat] args inside a default expression.
+local emit_def_fn_call(ro: LowerRo, em: Emit, sig: FnSig, flat: [int]) -> (Emit, LowerVal) {
+    (me, rt, im) = (ro.mod_env, sig.ret_type, cs_call_imm_for_sig(ro.mod_env, ro.is_cryptosafe, sig));
+    if s1_type_is_tagged(rt) {
+        (b1, lo, hi) = irb_emit_call_word_imm(em.b, sig.sym_idx, flat, im);
+        (Emit(b: b1, exts: em.exts), #tagged(lo, hi, rt))
+    } else {
+        is_pair = match rt {
+            #struct(sn) -> s1_struct_is_scalarized(lookup_struct_layout(me, sn))
+                && lookup_struct_layout(me, sn).fields.len == 2,
+            _ -> false,
+        };
+        if is_pair {
+            sl = match rt { #struct(sn) -> lookup_struct_layout(me, sn), _ -> lookup_struct_layout(me, "") };
+            (b1, lo, hi) = irb_emit_call_word_imm(em.b, sig.sym_idx, flat, im);
+            (
+                Emit(b: emit_mark_pair_fields(me, b1, sl, lo, hi), exts: em.exts),
+                #agg(make_struct_agg(sl, [lo, hi])),
+            )
+        } else {
+            (b1, astart, alen) = irb_push_call_args(em.b, flat);
+            (b2, cid) = irb_emit(
+                b1,
+                IR_CALL,
+                if rt is #f64 then TY_F64 else TY_I64,
+                sig.sym_idx,
+                astart,
+                alen,
+                im,
+                0,
+            );
+            e1 = Emit(b: b2, exts: em.exts);
+            match rt {
+                #struct(sn) -> {
+                    sl = lookup_struct_layout(me, sn);
+                    if !s1_struct_is_scalarized(sl) { (e1, #boxed(cid, rt)) } else if sl.fields.len >= 3 {
+                        unbox_word_to_val(me, e1, cid, rt)
+                    } else { (e1, #agg(make_struct_agg(sl, if sl.fields.len == 0 then [] else [cid]))) }
+                },
+                #tuple(ts) -> (e1, if ts.len == 0 then #val(cid, #unit) else #boxed(cid, rt)),
+                #record(_, _) -> (e1, #boxed(cid, rt)),
+                #array(ety) -> (e1, #arr(cid, ety, -1)),
+                _ -> (Emit(b: emit_mark_word_ty(me, b2, cid, rt), exts: em.exts), #val(cid, rt)),
+            }
+        }
+    }
+}
+
+/// Resolves an identifier [nm] inside a default expression from earlier params [penv] or [ro.mod_env].
+local lower_def_name(ro: LowerRo, em: Emit, penv: Map(Utf8String, LowerVal), nm: Utf8String) -> (
+    Emit,
+    LowerVal,
+)
+    | CompileErr = match penv.get(nm) {
+    #notFound -> match ro.mod_env.consts.get(nm) {
+        #notFound -> match ro.mod_env.str_consts.get(nm) {
+            #notFound -> match ro.mod_env.f64_consts.get(nm) {
+                #notFound -> match ro.mod_env.const_fns.get(nm) {
+                    #notFound -> err_check("unresolved identifier `" ++ nm ++ "` in default argument"),
+                    ci -> emit_def_fn_call(ro, em, ro.mod_env.fns[ci], []),
+                },
+                ftxt -> match parse_f64_lit_bits(ftxt) {
+                    #badFloat -> err_parse("malformed float constant `" ++ nm ++ "`"),
+                    bits -> {
+                        (b1, v) = irb_const_f64(em.b, bits);
+                        (Emit(b: b1, exts: em.exts), #val(v, #f64))
+                    },
+                },
+            },
+            sv -> {
+                (e1, sp) = emit_str_bytes(ro.mod_env.fns.len, em, sv);
+                (e1, #val(sp, #str))
+            },
+        },
+        cv -> {
+            (b1, v) = irb_const_i64(em.b, cv);
+            (Emit(b: b1, exts: em.exts), #val(v, #int))
+        },
+    },
+    lv -> (em, lv),
+};
+
+local lower_def_bin_num(fc: int, em: Emit, op: BinOp, l: LowerVal, r: LowerVal, is_rat: bool) -> (
+    Emit,
+    LowerVal,
+)
+    | CompileErr = if is_rat {
+    sym = match op {
+        #add -> "s1_rat_add",
+        #sub -> "s1_rat_sub",
+        #mul -> "s1_rat_mul",
+        #div -> "s1_rat_div",
+        _ -> "",
+    };
+    match (l, r) {
+        (#val(vl, _), #val(vr, _)) -> if sym == "" { err_check("unsupported `rat` op in default") } else {
+            (e1, out) = emit_rt_call(fc, em, sym, [vl, vr]);
+            (e1, #val(out, #rat))
+        },
+        _ -> err_check("type mismatch in `rat` default"),
+    }
+} else {
+    fop = match op { #add -> IR_FADD, #sub -> IR_FSUB, #mul -> IR_FMUL, #div -> IR_FDIV, _ -> -1 };
+    if fop < 0 { err_check("unsupported `f64` op in default") } else {
+        match coerce_f64_vreg(fc, em, l, "default f64 lhs") {
+            #err(e) -> #err(e),
+            (e1, vl) -> match coerce_f64_vreg(fc, e1, r, "default f64 rhs") {
+                #err(e) -> #err(e),
+                (e2, vr) -> {
+                    (b1, out) = irb_emit(e2.b, fop, TY_F64, vl, vr, 0, 0, 0);
+                    (Emit(b: b1, exts: e2.exts), #val(out, #f64))
+                },
+            },
+        }
+    }
+};
+
+/// Lowers binary operator [op] on `(l, r)` with BigInt-overflow-checked `int`, `f64`, `rat`, and `++`.
+local lower_def_bin_op(ro: LowerRo, em: Emit, op: BinOp, l: LowerVal, r: LowerVal) -> (Emit, LowerVal)
+    | CompileErr {
+    (lt, rt, fc) = (val_type_of(l), val_type_of(r), ro.mod_env.fns.len);
+    if op is #concat {
+        match (l, r) {
+            (#arr(pl, ety, _), #arr(pr, _, _)) -> {
+                (e1, np) = emit_rt_call(fc, em, "s1_arr_concat", [pl, pr]);
+                (e1, #arr(np, ety, -1))
+            },
+            (#val(pl, #str), #val(pr, #str)) -> {
+                (e1, ns) = emit_rt_call(fc, em, "s1_str_concat", [pl, pr]);
+                (e1, #val(ns, #str))
+            },
+            _ -> err_check("unsupported `++` operands in default"),
+        }
+    } else if lt is #rat || rt is #rat { lower_def_bin_num(fc, em, op, l, r, true) } else if lt is #f64
+        || rt is #f64 { lower_def_bin_num(fc, em, op, l, r, false) } else {
+        match (expect_int_vreg(l, "default int lhs"), expect_int_vreg(r, "default int rhs")) {
+            (#err(e), _) -> #err(e),
+            (_, #err(e)) -> #err(e),
+            (vl, vr) -> {
+                (chk, cc, ar) = (
+                    if ro.is_cryptosafe then 0 else IR_INT_CHECKED,
+                    bin_op_to_cmp_cc(op),
+                    bin_op_to_arith_ir(op),
+                );
+                if cc >= 0 {
+                    (b1, out) = irb_emit(em.b, IR_CMP, TY_I64, vl, vr, cc, chk, 0);
+                    (Emit(b: b1, exts: em.exts), #val(out, #bool))
+                } else if op is #intDiv || op is #div {
+                    (b1, out) = v4_emit_euc_div(em.b, vl, vr);
+                    (Emit(b: b1, exts: em.exts), #val(out, #int))
+                } else if op is #mod {
+                    (b1, out) = v4_emit_euc_mod(em.b, vl, vr);
+                    (Emit(b: b1, exts: em.exts), #val(out, #int))
+                } else if ar >= 0 {
+                    (b1, out) = irb_emit(em.b, ar, TY_I64, vl, vr, 0, chk, 0);
+                    (Emit(b: b1, exts: em.exts), #val(out, #int))
+                } else { err_check("unsupported binary op in default") }
+            },
+        }
+    }
+}
+
+local lower_def_unary(
+    ro: LowerRo,
+    em: Emit,
+    penv: Map(Utf8String, LowerVal),
+    op: UnaryOp,
+    operand: ExprId,
+    depth: int,
+) -> (Emit, LowerVal) | CompileErr = match op {
+    #neg -> match arena_expr(ro.arena, operand) {
+        #int(sym) -> emit_int_lit(ro.mod_env.fns.len, em, interner_resolve_or_empty(ro.it, sym), true),
+        _ -> match lower_def_rec(ro, em, penv, operand, #any, depth - 1) {
+            #err(e) -> #err(e),
+            (e1, lv) -> match (val_type_of(lv), lv) {
+                (#rat, #val(rv, _)) -> {
+                    (e2, o) = emit_rt_call(ro.mod_env.fns.len, e1, "s1_rat_neg", [rv]);
+                    (e2, #val(o, #rat))
+                },
+                (#f64, _) -> match coerce_f64_vreg(ro.mod_env.fns.len, e1, lv, "default unary `-`") {
+                    #err(e) -> #err(e),
+                    (e2, fv) -> {
+                        (b1, o) = emit_f64_neg_fast(e2.b, fv);
+                        (Emit(b: b1, exts: e2.exts), #val(o, #f64))
+                    },
+                },
+                _ -> match expect_int_vreg(lv, "default unary `-`") {
+                    #err(e) -> #err(e),
+                    iv -> {
+                        chk = if ro.is_cryptosafe then 0 else IR_INT_CHECKED;
+                        (b1, o) = irb_emit(e1.b, IR_NEG, TY_I64, iv, 0, 0, chk, 0);
+                        (Emit(b: b1, exts: e1.exts), #val(o, #int))
+                    },
+                },
+            },
+        },
+    },
+    #not -> match lower_def_rec(ro, em, penv, operand, #bool, depth - 1) {
+        #err(e) -> #err(e),
+        (e1, lv) -> match expect_bool_vreg(lv, "default unary `!`") {
+            #err(e) -> #err(e),
+            bv -> {
+                (b1, z) = irb_const_i64(e1.b, 0);
+                (b2, o) = irb_emit(b1, IR_CMP, TY_I64, bv, z, CC_E, 0, 0);
+                (Emit(b: b2, exts: e1.exts), #val(o, #bool))
+            },
+        },
+    },
+};
+
+local lower_def_fn_apply(ro: LowerRo, em: Emit, sig: FnSig, lbls: [Utf8String], avs: [LowerVal]) -> (
+    Emit,
+    LowerVal,
+)
+    | CompileErr = match plan_call_arg_slots(sig.param_names, [], lbls) {
+    #err(msg) -> err_check(msg),
+    plan -> {
+        st = loop p {
+            initial .cur = em;
+            initial .flat: [int] = [];
+            initial .err: CompileErr | #none = #none;
+            while p < plan.slot_from_arg.len && err is #none;
+            wt = if p < sig.param_types.len then sig.param_types[p] else #any;
+            (cur', flat', err') = match marshal_def_arg(
+                ro.mod_env,
+                cur,
+                sig.name,
+                p,
+                avs[plan.slot_from_arg[p]],
+                wt,
+            ) {
+                #err(e) -> (cur, flat, #err(e)),
+                (e2, ws) -> (e2, flat ++ ws, err),
+            };
+        };
+        match st.err { #err(e) -> #err(e), #none -> emit_def_fn_call(ro, st.cur, sig, st.flat) }
+    },
+};
+
+/// Lowers `#call(callee, args)` inside a default expression (atom ctor, struct ctor, or module function).
+local lower_def_call(
+    ro: LowerRo,
+    em: Emit,
+    penv: Map(Utf8String, LowerVal),
+    callee: ExprId,
+    args: [CallArg],
+    depth: int,
+) -> (Emit, LowerVal) | CompileErr {
+    ar = loop k {
+        initial .cur = em;
+        initial .avs: [LowerVal] = [];
+        initial .lbls: [Utf8String] = [];
+        initial .err: CompileErr | #none = #none;
+        while k < args.len && err is #none;
+        ca = args[k];
+        lbl = match ca.label { #none -> "", lsym -> interner_resolve_or_empty(ro.it, lsym) };
+        step = match ca.value {
+            #none -> lower_def_name(ro, cur, penv, lbl),
+            v -> lower_def_rec(ro, cur, penv, v, #any, depth - 1),
+        };
+        (cur', avs', lbls', err') = match step {
+            #err(e) -> (cur, avs, lbls, #err(e)),
+            (e1, lv) -> (e1, avs.push(lv), lbls.push(lbl), err),
+        };
+    };
+    match ar.err {
+        #err(e) -> #err(e),
+        #none -> match arena_expr(ro.arena, callee) {
+            #atom(sym) -> emit_atom_ctor(ro, ar.cur, interner_resolve_or_empty(ro.it, sym), args, ar.avs),
+            #name(sym) -> {
+                cn = interner_resolve_or_empty(ro.it, sym);
+                canon = match ro.mod_env.struct_canon.get(cn) { #notFound -> cn, s -> s };
+                match ro.mod_env.struct_by_name.get(canon) {
+                    #notFound -> match ro.mod_env.fn_by_name.get(cn) {
+                        #notFound -> err_check("unknown callee `" ++ cn ++ "` in default"),
+                        fi -> lower_def_fn_apply(ro, ar.cur, ro.mod_env.fns[fi], ar.lbls, ar.avs),
+                    },
+                    si -> finish_struct_ctor(ro, ar.cur, ro.mod_env.structs[si], args, ar.avs, Map()),
+                }
+            },
+            _ -> err_lower("unsupported callee expression in default"),
+        },
+    }
+}
+
+local lower_def_list(ro: LowerRo, em: Emit, penv: Map(Utf8String, LowerVal), es: [ExprId], depth: int) -> (
+    Emit,
+    [LowerVal],
+)
+    | CompileErr {
+    res = loop k {
+        initial .cur = em;
+        initial .vals: [LowerVal] = [];
+        initial .err: CompileErr | #none = #none;
+        while k < es.len && err is #none;
+        (cur', vals', err') = match lower_def_rec(ro, cur, penv, gi(es, k, -1), #any, depth - 1) {
+            #err(e) -> (cur, vals, #err(e)),
+            (e1, lv) -> (e1, vals.push(lv), err),
+        };
+    };
+    match res.err { #none -> (res.cur, res.vals), e -> e }
+}
+
+local lower_def_compound(
+    ro: LowerRo,
+    em: Emit,
+    penv: Map(Utf8String, LowerVal),
+    eid: ExprId,
+    pty: S1Type,
+    depth: int,
+) -> (Emit, LowerVal) | CompileErr = match arena_expr(ro.arena, eid) {
+    #array(es) -> if es.len == 0 {
+        (e1, ptr) = emit_rt_call(ro.mod_env.fns.len, em, "s1_arr_empty", []);
+        (e1, #arr(ptr, match pty { #array(e) -> e, _ -> #any }, 0))
+    } else {
+        match lower_def_list(ro, em, penv, es, depth) {
+            #err(e) -> #err(e),
+            (e1, vs) -> finish_array_lit(ro, e1, vs),
+        }
+    },
+    #tuple(es) -> match lower_def_list(ro, em, penv, es, depth) {
+        #err(e) -> #err(e),
+        (e1, vs) -> finish_tuple_lit_em(ro, e1, vs),
+    },
+    #call(ec) -> lower_def_call(ro, em, penv, ec.callee, ec.args, depth),
+    #field(ef) -> match lower_def_rec(ro, em, penv, ef.receiver, #any, depth - 1) {
+        #err(e) -> #err(e),
+        (e1, lv) -> match finish_field_or_prop(ro, e1, lv, ef.field) {
+            #err(e) -> #err(e),
+            #tryPropMethod(_, _) -> err_lower("unsupported property method in default"),
+            pair -> pair,
+        },
+    },
+    #index(ix) -> match lower_def_rec(ro, em, penv, ix.receiver, #any, depth - 1) {
+        #err(e) -> #err(e),
+        (e1, rlv) -> match lower_def_rec(ro, e1, penv, ix.index, #any, depth - 1) {
+            #err(e) -> #err(e),
+            (e2, ilv) -> finish_index_access(ro, e2, Map(), rlv, ilv, ix.index, false),
+        },
+    },
+    _ -> err_lower("unsupported default parameter expression"),
+};
+
+local lower_def_rec(
+    ro: LowerRo,
+    em: Emit,
+    penv: Map(Utf8String, LowerVal),
+    eid: ExprId,
+    pty: S1Type,
+    depth: int,
+) -> (Emit, LowerVal) | CompileErr = if depth <= 0 {
+    err_lower("default expression nesting depth exceeded")
+} else {
+    fc = ro.mod_env.fns.len;
+    match arena_expr(ro.arena, eid) {
+        #int(sym) -> emit_int_lit(fc, em, interner_resolve_or_empty(ro.it, sym), false),
+        #float(sym) -> match parse_f64_lit_bits(interner_resolve_or_empty(ro.it, sym)) {
+            #badFloat -> err_parse("malformed float literal in default"),
+            bits -> {
+                (b1, v) = irb_const_f64(em.b, bits);
+                (Emit(b: b1, exts: em.exts), #val(v, #f64))
+            },
+        },
+        #rat(sym) -> {
+            (e1, sp) = emit_str_bytes(fc, em, interner_resolve_or_empty(ro.it, sym));
+            (e2, rv) = emit_rt_call(fc, e1, "s1_rat_from_str", [sp]);
+            (e2, #val(rv, #rat))
+        },
+        #bool(flag) -> {
+            (b1, v) = irb_const_i64(em.b, if flag then 1 else 0);
+            (Emit(b: b1, exts: em.exts), #val(v, #bool))
+        },
+        #string(sym) -> {
+            (e1, sp) = emit_str_bytes(fc, em, decode_str_lit(interner_resolve_or_empty(ro.it, sym)));
+            (e1, #val(sp, #str))
+        },
+        #atom(sym) -> {
+            anm = interner_resolve_or_empty(ro.it, sym);
+            (b1, tv) = irb_const_i64(em.b, atom_tag_id(anm));
+            (b2, zv) = irb_const_i64(b1, 0);
+            (Emit(b: b2, exts: em.exts), #tagged(tv, zv, #atom(anm)))
+        },
+        #this -> lower_def_name(ro, em, penv, "this"),
+        #name(sym) -> lower_def_name(ro, em, penv, interner_resolve_or_empty(ro.it, sym)),
+        #unary(u) -> lower_def_unary(ro, em, penv, u.op, u.operand, depth),
+        #binary(bin) -> match lower_def_rec(ro, em, penv, bin.lhs, #any, depth - 1) {
+            #err(e) -> #err(e),
+            (e1, lv) -> match lower_def_rec(ro, e1, penv, bin.rhs, #any, depth - 1) {
+                #err(e) -> #err(e),
+                (e2, rv) -> lower_def_bin_op(ro, e2, bin.op, lv, rv),
+            },
+        },
+        #annotated(an) -> lower_def_rec(ro, em, penv, an.expr, pty, depth - 1),
+        _ -> lower_def_compound(ro, em, penv, eid, pty, depth),
+    }
+};
+
+/// Lowers default expression [eid] of type [pty] in callee context [ro] with [penv]; never emits `0`.
+lower_default_expr(ro: LowerRo, em: Emit, penv: Map(Utf8String, LowerVal), eid: ExprId, pty: S1Type) -> (
+    Emit,
+    LowerVal,
+)
+    | CompileErr = lower_def_rec(ro, em, penv, eid, pty, 32);
