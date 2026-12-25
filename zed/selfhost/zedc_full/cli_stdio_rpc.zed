@@ -1,0 +1,413 @@
+//! Pure streaming & batch stdio JSON-RPC servers for `zedc mcp` (newline-delimited) and `zedc lsp`
+//! (`Content-Length`-framed) with persistent workspace session state and lazy OS file loading
+//! (`PortCaps = []`, zero `driver.workspace_loader` / `zir.rc_verify` dependencies).
+
+import diag.text_util.{str_trim};
+import syntax.ast.dot_assign.{SyntaxMode};
+import syntax.format.text_util.{join_balanced};
+import zedc.core.text.{parse_uint_dec};
+import zedc.lsp_commands.{lsp_handle_message, lsp_server_enable_live_patch, lsp_server_new};
+import zedc.lsp_framing.{
+    MAX_LSP_FRAME_BYTES,
+    read_bounded_line_bytes,
+    read_lsp_frame_bytes,
+    write_lsp_frame_bytes,
+};
+import zedc.lsp_json.{read_lsp_frame_at, write_lsp_frame_str};
+import zedc.lsp_reflow.{json_rpc_error};
+import zedc.protocol_commands.{handle_mcp_request_session, mcp_server_session_new};
+import zedc_full.cli_stdio_frame as csf;
+import zedc_full.mcp_install_types.{McpCliOutcome, McpFsBridge, mcp_cli_fail, mcp_cli_ok};
+
+/// Re-exported injectable single-message streaming stdio transport.
+type StdioStream = csf.StdioStream;
+
+/// Protocol defaults, exit codes, and JSON-RPC error code constants.
+local RPC_K = { #errCode -> 1, #usageCode -> 2, #lspWidth -> 110, #rpcParseErr -> -32700 };
+
+/// Default JSON-RPC 2.0 `initialize` request used by batch transcript helpers when stdin is empty.
+local DEFAULT_INIT_RPC = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}";
+
+/// Parsed CLI options for `zedc lsp` stdio serving.
+local struct LspCliOpts { once: bool, dot: bool, live: bool, width: int, err: Utf8String }
+
+/// Parsed CLI options for `zedc mcp` stdio serving.
+local struct McpCliOpts { once: bool, root: Utf8String, err: Utf8String }
+
+/// Re-exported streaming single-line reader.
+read_stream_line(read_byte: () -> int, max_bytes: int) -> #eof
+    | #ok(Utf8String)
+    | #err(Utf8String) = csf.read_stream_line(read_byte, max_bytes);
+
+/// Re-exported streaming single `Content-Length` LSP frame reader.
+read_stream_lsp_frame(read_byte: () -> int) -> #eof
+    | #ok(Utf8String)
+    | #err(Utf8String) = csf.read_stream_lsp_frame(read_byte);
+
+/// Parses `zedc lsp` stdio flags (`--once`, `--dot-assign`, `--legacy`, `--live-patch`, `--max-width`).
+local parse_lsp_opts(args: [Utf8String]) -> LspCliOpts {
+    st = loop {
+        initial .i: int[0..] = 2;
+        initial .once = false;
+        initial .dot = true;
+        initial .live = false;
+        initial .width = RPC_K[#lspWidth];
+        initial .err = "";
+        while i < args.len && err == "";
+        tok = args[i];
+        if tok == "--once" {
+            once' = true;
+            i' = i + 1;
+        } else if tok == "--dot-assign" {
+            dot' = true;
+            i' = i + 1;
+        } else if tok == "--legacy" {
+            dot' = false;
+            i' = i + 1;
+        } else if tok == "--live-patch" {
+            live' = true;
+            i' = i + 1;
+        } else if tok == "--max-width" {
+            if i + 1 >= args.len {
+                err' = "missing integer after `--max-width`";
+            } else {
+                match parse_uint_dec(args[i + 1]) {
+                    #none -> {
+                        err' = "invalid `--max-width`: `" ++ args[i + 1] ++ "`";
+                    },
+                    w -> {
+                        width' = w;
+                        i' = i + 2;
+                    },
+                };
+            };
+        } else {
+            err' = "unknown `lsp` flag `" ++ tok ++ "`";
+        };
+    };
+    LspCliOpts(once: st.once, dot: st.dot, live: st.live, width: st.width, err: st.err)
+}
+
+/// Parses `zedc mcp` stdio flags (`--once`, `--dot-assign`, `--root <DIR>`).
+local parse_mcp_opts(args: [Utf8String]) -> McpCliOpts {
+    st = loop {
+        initial .i: int[0..] = 2;
+        initial .once = false;
+        initial .root = "";
+        initial .err = "";
+        while i < args.len && err == "";
+        tok = args[i];
+        if tok == "--once" {
+            once' = true;
+            i' = i + 1;
+        } else if tok == "--dot-assign" {
+            i' = i + 1;
+        } else if tok == "--root" {
+            if i + 1 >= args.len {
+                err' = "missing directory after `--root`";
+            } else {
+                root' = args[i + 1];
+                i' = i + 2;
+            };
+        } else {
+            err' = "unknown `mcp` flag `" ++ tok ++ "`";
+        };
+    };
+    McpCliOpts(once: st.once, root: st.root, err: st.err)
+}
+
+/// Serves live newline-delimited MCP JSON-RPC one request per iteration over [io], flushing stdout
+/// immediately after every response and threading persistent session & workspace documents across requests.
+run_mcp_stdio_stream(args: [Utf8String], fs: McpFsBridge, io: StdioStream) -> McpCliOutcome {
+    opts = parse_mcp_opts(args);
+    if opts.err != "" { mcp_cli_fail(RPC_K[#usageCode], opts.err ++ "\n") } else {
+        root_opt: Utf8String | #none = if opts.root != "" then opts.root else #none;
+        write_fn = io.write_stdout;
+        flush_fn = io.flush_stdout;
+        st = loop {
+            initial .sess = mcp_server_session_new(root_opt, Map());
+            initial .done = false;
+            initial .err = "";
+            while !done;
+            match csf.read_stream_line(io.read_byte, MAX_LSP_FRAME_BYTES) {
+                #eof -> {
+                    done' = true;
+                },
+                #err(msg) -> {
+                    err_resp = json_rpc_error(#rpcNull, RPC_K[#rpcParseErr], msg);
+                    _ = write_fn(err_resp ++ "\n");
+                    _ = flush_fn();
+                    err' = "error: " ++ msg ++ "\n";
+                    done' = true;
+                },
+                #ok(raw_line) -> {
+                    line = str_trim(raw_line);
+                    if line.byte_len > 0 {
+                        s1 = csf.preload_mcp_request_files(line, root_opt, fs, sess);
+                        (s2, resp) = handle_mcp_request_session(line, s1);
+                        sess' = s2;
+                        if resp.byte_len > 0 {
+                            _ = write_fn(resp ++ "\n");
+                            _ = flush_fn();
+                        };
+                        if opts.once {
+                            done' = true;
+                        };
+                    };
+                },
+            };
+        };
+        if st.err != "" then mcp_cli_fail(RPC_K[#errCode], st.err) else mcp_cli_ok("")
+    }
+}
+
+/// Serves live `Content-Length`-framed LSP JSON-RPC one frame per iteration over [io], flushing stdout
+/// immediately after every response and threading persistent [LspServer] state across requests.
+run_lsp_stdio_stream(args: [Utf8String], fs: McpFsBridge, io: StdioStream) -> McpCliOutcome {
+    opts = parse_lsp_opts(args);
+    if opts.err != "" { mcp_cli_fail(RPC_K[#usageCode], opts.err ++ "\n") } else {
+        mode: SyntaxMode = if opts.dot then #dotAssign else #legacy;
+        raw0 = lsp_server_new(opts.width, mode);
+        srv0 = if opts.live then lsp_server_enable_live_patch(raw0) else raw0;
+        write_fn = io.write_stdout;
+        flush_fn = io.flush_stdout;
+        st = loop {
+            initial .srv = srv0;
+            initial .clean = true;
+            initial .done = false;
+            while !done;
+            match csf.read_stream_lsp_frame(io.read_byte) {
+                #eof -> {
+                    done' = true;
+                },
+                #err(msg) -> {
+                    _ = write_fn(write_lsp_frame_bytes(json_rpc_error(#rpcNull, RPC_K[#rpcParseErr], msg)));
+                    _ = flush_fn();
+                    clean' = false;
+                    done' = true;
+                },
+                #ok(body) -> {
+                    s1 = csf.preload_lsp_doc(body, fs, srv);
+                    (s2, opt_resp) = lsp_handle_message(s1, body);
+                    srv' = s2;
+                    if opt_resp is Utf8String {
+                        _ = write_fn(write_lsp_frame_bytes(opt_resp));
+                        _ = flush_fn();
+                    };
+                    if s2.exited {
+                        clean' = s2.shutdown_requested;
+                        done' = true;
+                    } else if opts.once {
+                        done' = true;
+                    };
+                },
+            };
+        };
+        if st.clean { mcp_cli_ok("") } else {
+            mcp_cli_fail(RPC_K[#errCode], "error: malformed LSP JSON-RPC frame\n")
+        }
+    }
+}
+
+/// Runs a pure stateful MCP batch transcript over [stdin_text] and [fs] (defaulting to `initialize` when
+/// empty) for deterministic unit tests.
+run_mcp_transcript_with_fs(args: [Utf8String], fs: McpFsBridge, stdin_text: Utf8String) -> McpCliOutcome {
+    opts = parse_mcp_opts(args);
+    if opts.err != "" { mcp_cli_fail(RPC_K[#usageCode], opts.err ++ "\n") } else {
+        root_opt: Utf8String | #none = if opts.root != "" then opts.root else #none;
+        raw_lines = stdin_text.split("\n");
+        reqs = loop j {
+            initial .acc: [Utf8String] = [];
+            while j < raw_lines.len;
+            t = str_trim(raw_lines[j]);
+            if t.byte_len > 0 {
+                acc*.push(t);
+            };
+        }.acc;
+        eff_reqs: [Utf8String] = if reqs.len > 0 { if opts.once { [reqs[0]] } else { reqs } } else {
+            [DEFAULT_INIT_RPC]
+        };
+        fin = loop k {
+            initial .sess = mcp_server_session_new(root_opt, Map());
+            initial .parts: [Utf8String] = [];
+            while k < eff_reqs.len;
+            s1 = csf.preload_mcp_request_files(eff_reqs[k], root_opt, fs, sess);
+            (s2, resp) = handle_mcp_request_session(eff_reqs[k], s1);
+            sess' = s2;
+            if resp.byte_len > 0 {
+                parts*.push(resp ++ "\n");
+            };
+        };
+        mcp_cli_ok(join_balanced(fin.parts))
+    }
+}
+
+/// Runs a pure stateful LSP batch transcript over [stdin_text] and [fs] (defaulting to `initialize` when
+/// empty) for deterministic unit tests.
+run_lsp_transcript_with_fs(args: [Utf8String], fs: McpFsBridge, stdin_text: Utf8String) -> McpCliOutcome {
+    opts = parse_lsp_opts(args);
+    if opts.err != "" { mcp_cli_fail(RPC_K[#usageCode], opts.err ++ "\n") } else {
+        mode: SyntaxMode = if opts.dot then #dotAssign else #legacy;
+        has_in = str_trim(stdin_text).byte_len > 0;
+        stream = if has_in then stdin_text else write_lsp_frame_bytes(DEFAULT_INIT_RPC);
+        once_eff = if has_in then opts.once else true;
+        raw0 = lsp_server_new(opts.width, mode);
+        srv0 = if opts.live then lsp_server_enable_live_patch(raw0) else raw0;
+        st = loop {
+            initial .srv = srv0;
+            initial .off = 0;
+            initial .frames: [Utf8String] = [];
+            initial .clean = true;
+            initial .done = false;
+            while !done;
+            match read_lsp_frame_at(stream, off) {
+                #eof -> {
+                    done' = true;
+                },
+                #err(msg) -> {
+                    frames*.push(write_lsp_frame_str(json_rpc_error(#rpcNull, RPC_K[#rpcParseErr], msg)));
+                    clean' = false;
+                    done' = true;
+                },
+                #ok((body, next_off)) -> {
+                    s1 = csf.preload_lsp_doc(body, fs, srv);
+                    (s2, opt_resp) = lsp_handle_message(s1, body);
+                    srv' = s2;
+                    off' = next_off;
+                    frames' = match opt_resp { #none -> frames, r -> frames.push(write_lsp_frame_str(r)) };
+                    if s2.exited {
+                        clean' = s2.shutdown_requested;
+                        done' = true;
+                    } else if once_eff {
+                        done' = true;
+                    };
+                },
+            };
+        };
+        out_txt = join_balanced(st.frames);
+        if st.clean { mcp_cli_ok(out_txt) } else {
+            McpCliOutcome(
+                exit_code: RPC_K[#errCode],
+                stdout: out_txt,
+                stderr: "error: malformed LSP JSON-RPC frame\n",
+                artifact_bytes: [],
+            )
+        }
+    }
+}
+
+/// Converts raw byte list [xs] into a `Bytes` buffer for scripted byte-stream testing.
+local ints_to_bytes(xs: [int]) -> Bytes = loop i {
+    initial .out = Bytes();
+    while i < xs.len;
+    v = xs[i];
+    out' = out ++ Bytes(if v >= 0 && v <= 255 then v else 0);
+}.out;
+
+/// Pure scripted streaming MCP runner reading ONE `\n`-delimited line per iteration from [input_bytes] and
+/// returning `(outcome, flushed_responses)` with one entry per flushed reply (never reading past `--once`).
+run_mcp_stream_scripted(args: [Utf8String], fs: McpFsBridge, input_bytes: [int]) -> (
+    McpCliOutcome,
+    [Utf8String],
+) {
+    opts = parse_mcp_opts(args);
+    if opts.err != "" { (mcp_cli_fail(RPC_K[#usageCode], opts.err ++ "\n"), []) } else {
+        root_opt: Utf8String | #none = if opts.root != "" then opts.root else #none;
+        raw_bs = ints_to_bytes(input_bytes);
+        st = loop {
+            initial .off = 0;
+            initial .sess = mcp_server_session_new(root_opt, Map());
+            initial .flushed: [Utf8String] = [];
+            initial .done = false;
+            initial .err = "";
+            while !done;
+            match read_bounded_line_bytes(raw_bs, off, MAX_LSP_FRAME_BYTES) {
+                #eof -> {
+                    done' = true;
+                },
+                #err(msg) -> {
+                    flushed*.push(json_rpc_error(#rpcNull, RPC_K[#rpcParseErr], msg) ++ "\n");
+                    err' = "error: " ++ msg ++ "\n";
+                    done' = true;
+                },
+                #ok((raw_line, next_off)) -> {
+                    off' = next_off;
+                    line = str_trim(raw_line);
+                    if line.byte_len > 0 {
+                        s1 = csf.preload_mcp_request_files(line, root_opt, fs, sess);
+                        (s2, resp) = handle_mcp_request_session(line, s1);
+                        sess' = s2;
+                        if resp.byte_len > 0 {
+                            flushed*.push(resp ++ "\n");
+                        };
+                        if opts.once {
+                            done' = true;
+                        };
+                    };
+                },
+            };
+        };
+        out = if st.err != "" then mcp_cli_fail(RPC_K[#errCode], st.err) else mcp_cli_ok(
+            join_balanced(st.flushed),
+        );
+        (out, st.flushed)
+    }
+}
+
+/// Pure scripted streaming LSP runner reading ONE `Content-Length` frame per iteration from [input_bytes] and
+/// returning `(outcome, flushed_frames)` with one entry per flushed frame (never reading past `--once`).
+run_lsp_stream_scripted(args: [Utf8String], fs: McpFsBridge, input_bytes: [int]) -> (
+    McpCliOutcome,
+    [Utf8String],
+) {
+    opts = parse_lsp_opts(args);
+    if opts.err != "" { (mcp_cli_fail(RPC_K[#usageCode], opts.err ++ "\n"), []) } else {
+        mode: SyntaxMode = if opts.dot then #dotAssign else #legacy;
+        raw0 = lsp_server_new(opts.width, mode);
+        srv0 = if opts.live then lsp_server_enable_live_patch(raw0) else raw0;
+        raw_bs = ints_to_bytes(input_bytes);
+        st = loop {
+            initial .off = 0;
+            initial .srv = srv0;
+            initial .flushed: [Utf8String] = [];
+            initial .clean = true;
+            initial .done = false;
+            while !done;
+            match read_lsp_frame_bytes(raw_bs, off) {
+                #eof -> {
+                    done' = true;
+                },
+                #err(msg) -> {
+                    flushed*.push(write_lsp_frame_bytes(json_rpc_error(#rpcNull, RPC_K[#rpcParseErr], msg)));
+                    clean' = false;
+                    done' = true;
+                },
+                #ok((body, next_off)) -> {
+                    off' = next_off;
+                    s1 = csf.preload_lsp_doc(body, fs, srv);
+                    (s2, opt_resp) = lsp_handle_message(s1, body);
+                    srv' = s2;
+                    if opt_resp is Utf8String {
+                        flushed*.push(write_lsp_frame_bytes(opt_resp));
+                    };
+                    if s2.exited {
+                        clean' = s2.shutdown_requested;
+                        done' = true;
+                    } else if opts.once {
+                        done' = true;
+                    };
+                },
+            };
+        };
+        out_txt = join_balanced(st.flushed);
+        out = if st.clean { mcp_cli_ok(out_txt) } else {
+            McpCliOutcome(
+                exit_code: RPC_K[#errCode],
+                stdout: out_txt,
+                stderr: "error: malformed LSP JSON-RPC frame\n",
+                artifact_bytes: [],
+            )
+        };
+        (out, st.flushed)
+    }
+}

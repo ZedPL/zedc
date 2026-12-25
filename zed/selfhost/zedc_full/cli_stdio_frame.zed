@@ -1,0 +1,328 @@
+//! Pure streaming byte-level line & `Content-Length` LSP frame readers and lazy workspace document preloaders
+//! (`PortCaps = []`, zero `driver.workspace_loader` / `zir.rc_verify` dependencies).
+
+import diag.text_util.{diag_int_dec, str_trim};
+import syntax.format.text_util.{str_starts_with};
+import syntax.lexer.scanner.{bytes_text};
+import zedc.core.json_writer.{jw_begin_field_obj, jw_begin_obj, jw_end_obj, jw_field_str, jw_finish, jw_new};
+import zedc.core.text.{eq_ascii_ci, parse_uint_dec, str_split_once, str_trim_end_crlf};
+import zedc.lsp_commands.{LspServer, lsp_handle_message};
+import zedc.lsp_framing.{
+    MAX_LSP_FRAME_BYTES,
+    MAX_LSP_HEADER_LINE_BYTES,
+    MAX_LSP_HEADER_LINES,
+    is_valid_utf8_bytes,
+};
+import zedc.lsp_json_lex.{json_as_arr, json_as_str, json_get};
+import zedc.lsp_json_parse.{parse_json};
+import zedc.lsp_workspace.{file_uri_to_path};
+import zedc.mcp_patch_rpc.{confine_mcp_virtual_path};
+import zedc.protocol_commands.{McpServerSession, mcp_server_session_put_file};
+import zedc_full.mcp_install_types.{McpFsBridge, mcp_fs_read};
+
+/// Injectable single-message streaming stdio transport (`read_byte` returns `0..=255` or `-1` on EOF).
+struct StdioStream { read_byte: () -> int, write_stdout: Utf8String -> (), flush_stdout: () -> () }
+
+/// ASCII newline and balanced-chunk constants.
+local FR_K = { #lf -> 10, #chunkSize -> 128 };
+
+/// Joins byte chunks in balanced `O(N log N)` order.
+local join_chunks_bal(chunks: [Bytes]) -> Bytes = if chunks.len == 0 { Bytes() } else {
+    fin = loop {
+        initial .cs = chunks;
+        while cs.len > 1;
+        cs' = loop {
+            initial .i = 0;
+            initial .acc: [Bytes] = [];
+            while i < cs.len;
+            acc' = acc.push(if i + 1 < cs.len then cs[i] ++ cs[i + 1] else cs[i]);
+            i' = i + (if i + 1 < cs.len then 2 else 1);
+        }.acc;
+    }.cs;
+    fin[0] else #outOfBounds -> @sentinel Bytes()
+};
+
+/// Reads ONE `\n`-delimited line from streaming [read_byte] up to [max_bytes] without reading past `\n`.
+read_stream_line(read_byte: () -> int, max_bytes: int) -> #eof | #ok(Utf8String) | #err(Utf8String) {
+    st = loop {
+        initial .chunks: [Bytes] = [];
+        initial .cur = Bytes();
+        initial .total = 0;
+        initial .done = false;
+        initial .eof = false;
+        initial .overflow = false;
+        while !done;
+        b = read_byte();
+        if b < 0 {
+            eof' = total == 0;
+            done' = true;
+        } else {
+            next_tot = total + 1;
+            total' = next_tot;
+            if next_tot > max_bytes {
+                overflow' = true;
+                done' = true;
+            } else {
+                c2 = cur ++ Bytes(if b >= 0 && b <= 255 then b else 0);
+                if c2.len >= FR_K[#chunkSize] {
+                    chunks*.push(c2);
+                    cur' = Bytes();
+                } else {
+                    cur' = c2;
+                };
+                if b == FR_K[#lf] {
+                    done' = true;
+                };
+            };
+        };
+    };
+    if st.eof { #eof } else if st.overflow {
+        #err("input line exceeds maximum allowed size (" ++ diag_int_dec(max_bytes) ++ " bytes)")
+    } else {
+        all = if st.cur.len > 0 then st.chunks.push(st.cur) else st.chunks;
+        bs = join_chunks_bal(all);
+        if !is_valid_utf8_bytes(bs, 0, bs.len) { #err("non-utf8 input line") } else {
+            #ok(bytes_text(bs, 0, bs.len))
+        }
+    }
+}
+
+/// Reads exact [n] UTF-8 bytes from streaming [read_byte] without reading byte `n + 1`.
+local read_stream_exact_utf8(read_byte: () -> int, n: int) -> #ok(Utf8String) | #err(Utf8String) {
+    st = loop i {
+        initial .chunks: [Bytes] = [];
+        initial .cur = Bytes();
+        initial .eof = false;
+        while i < n && !eof;
+        b = read_byte();
+        if b < 0 {
+            eof' = true;
+        } else {
+            c2 = cur ++ Bytes(if b >= 0 && b <= 255 then b else 0);
+            if c2.len >= FR_K[#chunkSize] {
+                chunks*.push(c2);
+                cur' = Bytes();
+            } else {
+                cur' = c2;
+            };
+        };
+    };
+    if st.eof { #err("unexpected eof in lsp body") } else {
+        all = if st.cur.len > 0 then st.chunks.push(st.cur) else st.chunks;
+        bs = join_chunks_bal(all);
+        if !is_valid_utf8_bytes(bs, 0, bs.len) { #err("non-utf8 lsp body") } else {
+            #ok(bytes_text(bs, 0, bs.len))
+        }
+    }
+}
+
+/// Parses one non-empty LSP header line [trimmed], returning `(next_content_len, err_opt)`.
+local parse_stream_hdr_line(trimmed: Utf8String, cur_len: int | #none) -> (
+    int | #none,
+    Utf8String | #none,
+) = match str_split_once(trimmed, ":") {
+    #none -> (cur_len, #none),
+    (hname, hval) -> if !eq_ascii_ci(str_trim(hname), "Content-Length") { (cur_len, #none) } else {
+        match cur_len {
+            #none -> match parse_uint_dec(str_trim(hval)) {
+                #none -> (cur_len, "invalid Content-Length"),
+                parsed -> (parsed, #none),
+            },
+            _ -> (cur_len, "duplicate Content-Length header"),
+        }
+    },
+};
+
+/// Reads ONE `Content-Length`-framed LSP message directly from streaming [read_byte] without waiting for EOF.
+read_stream_lsp_frame(read_byte: () -> int) -> #eof | #ok(Utf8String) | #err(Utf8String) {
+    hdr = loop {
+        initial .saw_any = false;
+        initial .lines_seen = 0;
+        initial .content_len: int | #none = #none;
+        initial .done = false;
+        initial .eof = false;
+        initial .err: Utf8String | #none = #none;
+        while !done;
+        match read_stream_line(read_byte, MAX_LSP_HEADER_LINE_BYTES) {
+            #eof -> {
+                if saw_any {
+                    err' = "unexpected eof in lsp headers";
+                } else {
+                    eof' = true;
+                };
+                done' = true;
+            },
+            #err(e) -> {
+                err' = e;
+                done' = true;
+            },
+            #ok(line) -> {
+                next_l = lines_seen + 1;
+                lines_seen' = next_l;
+                if next_l > MAX_LSP_HEADER_LINES {
+                    err' = "too many lsp header lines";
+                    done' = true;
+                } else {
+                    trimmed = str_trim_end_crlf(line);
+                    if trimmed.byte_len == 0 {
+                        if saw_any {
+                            done' = true;
+                        };
+                    } else {
+                        saw_any' = true;
+                        (cl_next, herr) = parse_stream_hdr_line(trimmed, content_len);
+                        content_len' = cl_next;
+                        if herr is Utf8String {
+                            err' = herr;
+                            done' = true;
+                        };
+                    };
+                };
+            },
+        };
+    };
+    if hdr.eof { #eof } else {
+        match hdr.err {
+            #none -> match hdr.content_len {
+                #none -> #err("missing Content-Length header"),
+                clen -> if clen > MAX_LSP_FRAME_BYTES {
+                    #err("Content-Length exceeds maximum frame size")
+                } else { read_stream_exact_utf8(read_byte, clen) },
+            },
+            e -> #err(e),
+        }
+    }
+}
+
+/// Loads confined virtual path [raw_path] into [sess] via [fs] only when absent from `sess.files`.
+local preload_one_mcp_file(
+    raw_path: Utf8String,
+    root_opt: Utf8String | #none,
+    fs: McpFsBridge,
+    sess: McpServerSession,
+) -> McpServerSession {
+    clean_p = if str_starts_with(raw_path, "file://") {
+        file_uri_to_path(raw_path) else #none -> @sentinel raw_path
+    } else { raw_path };
+    match confine_mcp_virtual_path(root_opt, clean_p) {
+        #err(_) -> sess,
+        #ok(cf) -> if sess.files.contains(cf) { sess } else {
+            match mcp_fs_read(fs, cf) {
+                #ok(src) -> mcp_server_session_put_file(sess, cf, src),
+                #err(_) -> if root_opt is #none && raw_path != cf {
+                    match mcp_fs_read(fs, raw_path) {
+                        #ok(src) -> mcp_server_session_put_file(sess, cf, src),
+                        #err(_) -> sess,
+                    }
+                } else { sess },
+            }
+        },
+    }
+}
+
+/// Lazily loads workspace `.zed` files referenced by MCP `tools/call` [req] from [fs] into [sess] without
+/// overwriting any in-session edits or overlays.
+preload_mcp_request_files(
+    req: Utf8String,
+    root_opt: Utf8String | #none,
+    fs: McpFsBridge,
+    sess: McpServerSession,
+) -> McpServerSession = match parse_json(req) {
+    #err(_) -> sess,
+    #ok(doc) -> match json_get(doc, doc.root, "method") {
+        #none -> sess,
+        mid -> if (json_as_str(doc, mid) else #none -> @sentinel "") != "tools/call" { sess } else {
+            match json_get(doc, doc.root, "params") {
+                #none -> sess,
+                pid -> {
+                    tool = match json_get(doc, pid, "name") {
+                        #none -> "",
+                        nid -> json_as_str(doc, nid) else #none -> @sentinel "",
+                    };
+                    s1 = match json_get(doc, pid, "arguments") {
+                        #none -> sess,
+                        aid -> {
+                            has_ov = match json_get(doc, aid, "content") {
+                                #none -> false,
+                                cid -> json_as_str(doc, cid) is not #none,
+                            };
+                            sa = if !has_ov {
+                                match json_get(doc, aid, "file") {
+                                    #none -> sess,
+                                    fid -> match json_as_str(doc, fid) {
+                                        #none -> sess,
+                                        f -> preload_one_mcp_file(f, root_opt, fs, sess),
+                                    },
+                                }
+                            } else { sess };
+                            match json_get(doc, aid, "files") {
+                                #none -> sa,
+                                flid -> match json_as_arr(doc, flid) {
+                                    #none -> sa,
+                                    items -> loop i {
+                                        initial .cur = sa;
+                                        while i < items.len;
+                                        cur' = match json_as_str(doc, items[i]) {
+                                            #none -> cur,
+                                            fp -> preload_one_mcp_file(fp, root_opt, fs, cur),
+                                        };
+                                    }.cur,
+                                },
+                            }
+                        },
+                    };
+                    if tool == "lsp_workspace_symbols" && s1.files.keys().len == 0 {
+                        preload_one_mcp_file("main.zed", root_opt, fs, s1)
+                    } else { s1 }
+                },
+            }
+        },
+    },
+};
+
+/// Lazily loads an unopened `file://` document referenced by LSP [body] via [fs] into [srv] without
+/// overwriting any open document buffer or unsaved `didChange` overlay.
+preload_lsp_doc(body: Utf8String, fs: McpFsBridge, srv: LspServer) -> LspServer = match parse_json(body) {
+    #err(_) -> srv,
+    #ok(doc) -> {
+        method = match json_get(doc, doc.root, "method") {
+            #none -> "",
+            mid -> json_as_str(doc, mid) else #none -> @sentinel "",
+        };
+        if method == "textDocument/didOpen" || method == "textDocument/didClose" { srv } else {
+            uri_opt: Utf8String | #none = match json_get(doc, doc.root, "params") {
+                #none -> #none,
+                pid -> match json_get(doc, pid, "textDocument") {
+                    #none -> match json_get(doc, pid, "uri") { #none -> #none, u -> json_as_str(doc, u) },
+                    td -> match json_get(doc, td, "uri") { #none -> #none, u -> json_as_str(doc, u) },
+                },
+            };
+            match uri_opt {
+                #none -> srv,
+                uri -> if srv.docs.contains(uri) { srv } else {
+                    match file_uri_to_path(uri) {
+                        #none -> srv,
+                        path -> match mcp_fs_read(fs, path) {
+                            #err(_) -> srv,
+                            #ok(src) -> {
+                                w0 = jw_field_str(jw_begin_obj(jw_new()), "jsonrpc", "2.0");
+                                w1 = jw_begin_field_obj(
+                                    jw_field_str(w0, "method", "textDocument/didOpen"),
+                                    "params",
+                                );
+                                w2 = jw_field_str(
+                                    jw_field_str(jw_begin_field_obj(w1, "textDocument"), "uri", uri),
+                                    "text",
+                                    src,
+                                );
+                                msg = jw_finish(jw_end_obj(jw_end_obj(jw_end_obj(w2))));
+                                (srv2, _) = lsp_handle_message(srv, msg);
+                                srv2
+                            },
+                        },
+                    }
+                },
+            }
+        }
+    },
+};

@@ -1,0 +1,323 @@
+//! Pure AST-backed `ports` call-graph capability audit and `cover` branch/function/failure-exit probe
+//! analysis for `zedc mcp` (`PortCaps = []`).
+
+import ds.id.{fill_bools, fill_ints, set_bool, set_int};
+import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
+import span.line_index.{line_index_from_bytes};
+import span.source_file.{SourceFile};
+import span.types.{Span, file_id_new, span_synthetic};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span};
+import syntax.ast.decl.{PushTarget};
+import syntax.ast.ids.{ExprId};
+import syntax.parser.{parse_module_with_mode};
+import zedc.cover_and_ports.{PortAuditEntry, render_ports_json};
+import zedc.cover_and_ports.probes.{CoverSite, DeclOwner, OwnersIndex, owners_at, owners_of};
+import zedc.cover_and_ports.runtime.{FailureExitSite, render_cover_report};
+import zedc.doc_commands.{unwrap_annotated_id};
+
+/// Capability-gated builtin name to `(port_name, op_label)` audit table for `ports` analysis.
+local BUILTIN_PORT_MAP = {
+    "readLine" -> ("stdin", "read"),
+    "readStdinBytes" -> ("stdin", "read"),
+    "writeStdout" -> ("stdout", "push"),
+    "writeStderr" -> ("stderr", "push"),
+    "logWrite" -> ("stderr", "push"),
+    "readFile" -> ("fs", "read"),
+    "fileExists" -> ("fs", "read"),
+    "writeFile" -> ("fs", "push"),
+    "wallTime" -> ("clock", "read"),
+    "now" -> ("clock", "read"),
+    "netTcpListen" -> ("net", "sync"),
+};
+
+/// Formats a [PushTarget] (`m.stdout`, `main::out`, etc.) into a canonical dotted port name.
+local push_target_port_name(it: StringInterner, tgt: PushTarget) -> Utf8String {
+    base = loop i {
+        initial .acc = "";
+        while i < tgt.path.len;
+        seg = interner_resolve_or_empty(it, tgt.path[i]);
+        acc' = if i == 0 then seg else acc ++ "." ++ seg;
+    }.acc;
+    match tgt.port {
+        #none -> if base == "" then "port" else base,
+        ps -> {
+            pn = interner_resolve_or_empty(it, ps);
+            if base == "" then pn else base ++ "::" ++ pn
+        },
+    }
+}
+
+/// Finds the index of enclosing callable owner for [sp] in [owners], or `-1` when outside callables.
+local owner_index_at(owners: OwnersIndex, idx_map: Map(Utf8String, int), sp: Span) -> int = match owners_at(
+    owners,
+    sp,
+) {
+    #none -> -1,
+    own -> idx_map.get(own.name) else #notFound -> @sentinel -1,
+};
+
+/// Reconstructs the shortest call chain from root to [leaf] via [parent] (`-1` = root).
+local reconstruct_port_path(decls: [DeclOwner], parent: [int], leaf: int) -> [Utf8String] {
+    rev = loop {
+        initial .cur = leaf;
+        initial .acc: [Utf8String] = [];
+        initial .steps = 0;
+        while cur >= 0 && steps <= parent.len;
+        (acc', cur') = if cur < decls.len {
+            p = parent[cur] else #outOfBounds -> @sentinel -1;
+            (acc.push(decls[cur].name), p)
+        } else { (acc, -1) };
+        steps' = steps + 1;
+    }.acc;
+    loop {
+        initial .i = rev.len - 1;
+        initial .out: [Utf8String] = [];
+        while i >= 0;
+        out*.push(rev[i]);
+        i' = i - 1;
+    }.out
+}
+
+/// Builds `(owner_index_map, root_queue, visited)` for call-graph BFS over [arena] and [owners].
+local seed_ast_port_bfs(arena: AstArena, top_decls: [int], it: StringInterner, owners: OwnersIndex) -> (
+    Map(Utf8String, int),
+    [int],
+    [bool],
+) {
+    n = owners.decls.len;
+    idx_map = loop i {
+        initial .m: Map(Utf8String, int) = Map();
+        while i < n;
+        m' = m.set(owners.decls[i].name, i);
+    }.m;
+    vis0 = fill_bools(n, false);
+    match idx_map.get("main") {
+        #notFound -> {
+            st = loop i {
+                initial .q: [int] = [];
+                initial .vis = vis0;
+                while i < top_decls.len;
+                did = unwrap_annotated_id(arena, top_decls[i]);
+                nm_opt: Utf8String | #none = match arena_decl(arena, did) {
+                    #function(f) -> if !f.is_local then interner_resolve_or_empty(it, f.name) else #none,
+                    #method(m) -> if !m.is_local {
+                        interner_resolve_or_empty(it, m.receiver)
+                            ++ "."
+                            ++ interner_resolve_or_empty(it, m.name)
+                    } else { #none },
+                    _ -> #none,
+                };
+                (q', vis') = match nm_opt {
+                    #none -> (q, vis),
+                    nm -> match idx_map.get(nm) {
+                        #notFound -> (q, vis),
+                        fid -> if fid >= 0 && fid < n && !vis[fid] {
+                            (q.push(fid), set_bool(vis, fid, true))
+                        } else { (q, vis) },
+                    },
+                };
+            };
+            (idx_map, st.q, st.vis)
+        },
+        mid -> (idx_map, [mid], set_bool(vis0, mid, true)),
+    }
+}
+
+/// Scans AST statements and expressions in [arena] to build per-owner callees and port operations.
+local scan_ast_calls_and_ports(
+    arena: AstArena,
+    it: StringInterner,
+    owners: OwnersIndex,
+    idx_map: Map(Utf8String, int),
+) -> ([[int]], [[(Utf8String, Utf8String)]]) {
+    n = owners.decls.len;
+    callees0 = loop i {
+        initial .cs: [[int]] = [];
+        while i < n;
+        cs*.push([]);
+    }.cs;
+    ports0 = loop i {
+        initial .ps: [[(Utf8String, Utf8String)]] = [];
+        while i < n;
+        ps*.push([]);
+    }.ps;
+    p1 = loop si {
+        initial .ps = ports0;
+        while si < arena.stmts.len;
+        sp = arena.stmt_spans[si] else #outOfBounds -> @sentinel span_synthetic();
+        oi = owner_index_at(owners, idx_map, sp);
+        ps' = if oi >= 0 && oi < n {
+            port_opt: (Utf8String, Utf8String) | #none = match arena.stmts[si] {
+                #push(pt) -> (push_target_port_name(it, pt.target), "push"),
+                #emit(em) -> match em.target { #none -> #none, t -> (push_target_port_name(it, t), "push") },
+                _ -> #none,
+            };
+            match port_opt {
+                #none -> ps,
+                pair -> ps.set(oi, ps[oi].push(pair)) else #outOfBounds -> @sentinel ps,
+            }
+        } else { ps };
+    }.ps;
+    st = loop ei {
+        initial .cs = callees0;
+        initial .ps = p1;
+        while ei < arena.exprs.len;
+        sp = arena.expr_spans[ei] else #outOfBounds -> @sentinel span_synthetic();
+        oi = owner_index_at(owners, idx_map, sp);
+        (cs', ps') = if oi >= 0 && oi < n {
+            match arena.exprs[ei] {
+                #call(ec) -> match arena_expr(arena, ec.callee) {
+                    #name(sym) -> {
+                        nm = interner_resolve_or_empty(it, sym);
+                        match idx_map.get(nm) {
+                            #notFound -> match BUILTIN_PORT_MAP.get(nm) {
+                                #notFound -> (cs, ps),
+                                pair -> (cs, ps.set(oi, ps[oi].push(pair)) else #outOfBounds -> @sentinel ps),
+                            },
+                            dst -> (cs.set(oi, cs[oi].push(dst)) else #outOfBounds -> @sentinel cs, ps),
+                        }
+                    },
+                    _ -> (cs, ps),
+                },
+                _ -> (cs, ps),
+            }
+        } else { (cs, ps) };
+    };
+    (st.cs, st.ps)
+}
+
+/// Runs real `O(|V| + |E|)` call-graph capability & port reachability audit on `(file, src)` and renders
+/// `zedc.ports.v1` JSON via `zedc.cover_and_ports.render_ports_json`.
+run_ports_tool_pure(file: Utf8String, src: Utf8String) -> #ok(Utf8String) | #err(Utf8String) {
+    (it, parsed) = parse_module_with_mode(file_id_new(0), src, interner_new(), #dotAssign);
+    if parsed.errors.len > 0 { #err("parse error in `" ++ file ++ "`") } else {
+        owners = owners_of(parsed.arena, parsed.top_decls, it, src.byte_len);
+        n = owners.decls.len;
+        (idx_map, q0, vis0) = seed_ast_port_bfs(parsed.arena, parsed.top_decls, it, owners);
+        (callees, fports) = scan_ast_calls_and_ports(parsed.arena, it, owners, idx_map);
+        bfs = loop {
+            initial .q = q0;
+            initial .head = 0;
+            initial .vis = vis0;
+            initial .parent = fill_ints(n, -1);
+            while head < q.len;
+            cur = q[head];
+            empty_adj: [int] = [];
+            adj = callees[cur] else #outOfBounds -> @sentinel empty_adj;
+            step = loop k {
+                initial .qq = q;
+                initial .vv = vis;
+                initial .pp = parent;
+                while k < adj.len;
+                dst = adj[k];
+                (vv', pp', qq') = match vv[dst] {
+                    false -> (set_bool(vv, dst, true), set_int(pp, dst, cur), qq.push(dst)),
+                    _ -> (vv, pp, qq),
+                };
+            };
+            q' = step.qq;
+            vis' = step.vv;
+            parent' = step.pp;
+            head' = head + 1;
+        };
+        entries = loop fid {
+            initial .out: [PortAuditEntry] = [];
+            while fid < fports.len;
+            ps = fports[fid];
+            if match bfs.vis[fid] { true -> ps.len > 0, _ -> false } {
+                path = reconstruct_port_path(owners.decls, bfs.parent, fid);
+                out' = loop pi {
+                    initial .acc = out;
+                    while pi < ps.len;
+                    (pname, op) = ps[pi];
+                    acc*.push(PortAuditEntry(port: pname, op:, shortest_path: path));
+                }.acc;
+            };
+        }.out;
+        #ok(render_ports_json(file, entries))
+    }
+}
+
+/// Constructs a single [CoverSite] from source file [sf], enclosing function [func], [kind], [arm], and [sp].
+local mk_cover_site(sf: SourceFile, func: Utf8String, kind: Utf8String, arm: int, sp: Span) -> CoverSite {
+    lc_s = sf.line_col(sp.start);
+    lc_e = sf.line_col(sp.end);
+    CoverSite(
+        func:,
+        file: sf.name,
+        kind:,
+        arm:,
+        line: lc_s.line,
+        end_line: lc_e.line,
+        start_byte: sp.start.raw,
+        end_byte: sp.end.raw,
+        hits: 0,
+    )
+}
+
+/// Resolves expression [eid]'s span inside [arena], falling back to [fb].
+local expr_span_or(arena: AstArena, eid: ExprId, fb: Span) -> Span = arena_expr_span(arena, eid)
+    else #none -> @sentinel fb;
+
+/// Runs real AST function/branch coverage site & failure-atom exit analysis on `(file, src)` and renders
+/// `zedc.cover.v1` JSON via `zedc.cover_and_ports.runtime.render_cover_report`.
+run_cover_tool_pure(file: Utf8String, src: Utf8String) -> #ok(Utf8String) | #err(Utf8String) {
+    fid = file_id_new(0);
+    (it, parsed) = parse_module_with_mode(fid, src, interner_new(), #dotAssign);
+    if parsed.errors.len > 0 { #err("parse error in `" ++ file ++ "`") } else {
+        raw_bytes = src.bytes();
+        sf = SourceFile(id: fid, name: file, text: src, raw_bytes:, lines: line_index_from_bytes(raw_bytes));
+        owners = owners_of(parsed.arena, parsed.top_decls, it, src.byte_len);
+        fn_sites = loop i {
+            initial .acc: [CoverSite] = [];
+            while i < owners.decls.len;
+            d = owners.decls[i];
+            acc*.push(mk_cover_site(sf, d.name, "function", 0, d.span));
+        }.acc;
+        scanned = loop i {
+            initial .sites = fn_sites;
+            initial .atoms: [FailureExitSite] = [];
+            while i < parsed.arena.exprs.len;
+            sp = parsed.arena.expr_spans[i] else #outOfBounds -> @sentinel span_synthetic();
+            (sites', atoms') = match owners_at(owners, sp) {
+                #none -> (sites, atoms),
+                own -> match parsed.arena.exprs[i] {
+                    #if(ei) -> {
+                        t_sp = expr_span_or(parsed.arena, ei.then_branch, sp);
+                        e_sp = match ei.else_branch { #none -> sp, eb -> expr_span_or(parsed.arena, eb, sp) };
+                        (
+                            sites
+                                .push(mk_cover_site(sf, own.name, "branch", 0, t_sp))
+                                .push(mk_cover_site(sf, own.name, "branch", 1, e_sp)),
+                            atoms,
+                        )
+                    },
+                    #match(em) -> {
+                        s2 = loop k {
+                            initial .acc = sites;
+                            while k < em.arms.len;
+                            a_sp = expr_span_or(parsed.arena, em.arms[k].body, sp);
+                            acc*.push(mk_cover_site(sf, own.name, "branch", k, a_sp));
+                        }.acc;
+                        (s2, atoms)
+                    },
+                    #else(ee) -> {
+                        s2 = loop k {
+                            initial .acc = sites;
+                            while k < ee.arms.len;
+                            a_sp = expr_span_or(parsed.arena, ee.arms[k].body, sp);
+                            acc*.push(mk_cover_site(sf, own.name, "branch", k, a_sp));
+                        }.acc;
+                        (s2, atoms)
+                    },
+                    #atom(sym) -> (
+                        sites,
+                        atoms.push(FailureExitSite(func: own.name, atom: interner_resolve_or_empty(it, sym))),
+                    ),
+                    _ -> (sites, atoms),
+                },
+            };
+        };
+        #ok(render_cover_report(file, scanned.sites, scanned.atoms, 0, true))
+    }
+}
