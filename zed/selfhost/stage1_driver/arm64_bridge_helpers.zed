@@ -1,0 +1,494 @@
+//! Algorithmic 32-bit ARMv8-A instruction encoder, AAPCS64 prologue/epilogue, stack-slot accessors,
+//! ALU/FP/intrin/memory lowering, and parallel phi-move emitter (`PortCaps = []`) for `stage1_driver/`.
+//!
+//! Directly reuses `arm64_full.consts`, `arm64_full.encode_ext`, and `arm64_full.encode_clever` bitfield
+//! encoders so every emitted 32-bit AArch64 word matches `zed/backend/arm64_full/` bit-for-bit.
+
+PortCaps = [];
+
+import arm64_full.consts.{A64_COND, A64_ENC, A64_OP, A64_REG, DEC_IMM, DEC_MEM, DEC_REG};
+import arm64_full.encode_clever.{A64_CLEVER_COND, A64_CLEVER_OP, enc_clever_fields};
+import arm64_full.encode_ext.{
+    bf,
+    enc_ctrl_fields,
+    enc_fp_fields,
+    enc_intrin_fields,
+    in_signed,
+    in_unsigned,
+    ok_r,
+    ok_r30,
+    sbf,
+};
+import arm64_full.ir_consts.{IR_INTRIN_ID, IR_LIMIT, IR_OP, VTY};
+import bytes_util.{fill_ints, gi, si};
+import stage1_driver.arm64_bridge.{Arm64IrFunc, Arm64RegAlloc};
+
+/// Lookup table mapping `IR_OP[#add..#sar]` (`5..=14`) to AArch64 GPR ALU opcodes (`A64_OP`).
+local INT_ALU_TBL = [5, 6, 11, 13, 15, 16, 17, 18, 19, 20];
+
+/// Lookup table mapping `IR_OP[#fadd..#fdiv]` (`22..=25`) to AArch64 scalar `f64` opcodes.
+local FP_BIN_TBL = [38, 39, 40, 41];
+
+local or4(a: int, b: int, c: int, d: int) -> int = bitOr(bitOr(a, b), bitOr(c, d));
+
+local pack_rr(rn: int, rd: int) -> int = bitOr(bf(rn, 5, 5), bf(rd, 0, 5));
+
+local pack_rrr(rm: int, rn: int, rd: int) -> int = bitOr(bf(rm, 16, 5), pack_rr(rn, rd));
+
+/// Encodes `ADD`/`SUB`/`ADDS`/`SUBS`/`CMP` immediate and shifted-register `ADD..NEG`.
+local enc_alu(op: int, rd0: int, rn0: int, rm: int, imm: int, sh: int) -> int = if op <= A64_OP[#cmp_imm] {
+    is_sub = if op == 1 || op == 3 || op == 4 then 1 else 0;
+    set_f = if op >= 2 then 1 else 0;
+    rd = if op == 4 then 31 else rd0;
+    rd_ok = if op == 4 then rd0 == 31 else if op == 3 then ok_r30(rd0) else ok_r(rd0);
+    if !rd_ok || !ok_r(rn0) || !in_unsigned(imm, 12) || sh != 0 && sh != 12 { -1 } else {
+        or4(
+            or4(bf(1, 31, 1), bf(is_sub, 30, 1), bf(set_f, 29, 1), bf(DEC_IMM[#addsub_fixed], 23, 6)),
+            bf(sh div 12, 22, 1),
+            bf(imm, 10, 12),
+            pack_rr(rn0, rd),
+        )
+    }
+} else {
+    is_sub = if op == 6 || op >= 8 then 1 else 0;
+    set_f = if op >= 7 && op <= 9 then 1 else 0;
+    (rd, rn) = (if op == 9 then 31 else rd0, if op == 10 then 31 else rn0);
+    rd_ok = if op == 9 then rd0 == 31 else if op == 8 then ok_r30(rd0) else ok_r(rd0);
+    rn_ok = if op == 10 then rn0 == 31 else if op == 6 then ok_r30(rn0) else ok_r(rn0);
+    if !rd_ok || !rn_ok || !ok_r(rm) || sh != 0 { -1 } else {
+        or4(
+            or4(bf(1, 31, 1), bf(is_sub, 30, 1), bf(set_f, 29, 1), bf(DEC_REG[#addsub_tag], 24, 5)),
+            0,
+            pack_rrr(rm, rn, rd),
+            0,
+        )
+    }
+};
+
+/// Encodes `MUL`/`SDIV`/logical/shifts and `CSEL`/`CSET`/`MOVZ`/`MOVK`/`MOVN`/`ADRP`.
+local enc_dp_mov(op: int, rd: int, rn: int, rm: int, ra: int, imm: int, cond: int, sh: int) -> int {
+    if op <= A64_OP[#asrv] {
+        if !ok_r(rd) || !ok_r(rn) || !ok_r(rm) { -1 } else if op == A64_OP[#mul] {
+            if ra != 31 then -1 else or4(bf(1, 31, 1), bf(27, 24, 5), bf(31, 10, 5), pack_rrr(rm, rn, rd))
+        } else if op == A64_OP[#sdiv] || op >= A64_OP[#lslv] {
+            opc6 = if op == 13 then 3 else if op == 18 then 8 else if op == 19 then 9 else 10;
+            or4(bf(1, 31, 1), bf(DEC_REG[#dp2_tag], 21, 8), bf(opc6, 10, 6), pack_rrr(rm, rn, rd))
+        } else { or4(bf(1, 31, 1), bf(op - 15, 29, 2), bf(DEC_REG[#logic_tag], 24, 5), pack_rrr(rm, rn, rd)) }
+    } else if op == A64_OP[#csel] {
+        if !ok_r(rd) || !ok_r(rn) || !ok_r(rm) || cond < 0 || cond > 14 { -1 } else {
+            or4(bf(1, 31, 1), bf(DEC_REG[#csel_tag], 21, 8), bf(cond, 12, 4), pack_rrr(rm, rn, rd))
+        }
+    } else if op == A64_OP[#cset] {
+        if !ok_r(rd) || cond < 0 || cond > 13 { -1 } else {
+            or4(
+                bitOr(bf(1, 31, 1), bf(DEC_REG[#csel_tag], 21, 8)),
+                bf(bitXor(cond, 1), 12, 4),
+                bf(1, 10, 2),
+                pack_rrr(31, 31, rd),
+            )
+        }
+    } else if op >= A64_OP[#movz] && op <= A64_OP[#movn] {
+        if !ok_r(rd) || !in_unsigned(imm, 16) || sh != 0 && sh != 16 && sh != 32 && sh != 48 { -1 } else {
+            opc = if op == 25 then 0 else if op == 23 then 2 else 3;
+            or4(
+                bitOr(bf(1, 31, 1), bitOr(bf(opc, 29, 2), bf(DEC_IMM[#mov_wide_fixed], 23, 6))),
+                bf(sh div 16, 21, 2),
+                bf(imm, 5, 16),
+                bf(rd, 0, 5),
+            )
+        }
+    } else if !ok_r(rd) || !in_signed(imm, 21) { -1 } else {
+        u = if imm < 0 then imm + shl(1, 21) else imm;
+        or4(
+            bitOr(bf(if op == A64_OP[#adrp] then 1 else 0, 31, 1), bf(bitAnd(u, 3), 29, 2)),
+            bf(DEC_IMM[#adr_fixed], 24, 5),
+            bf(bitAnd(shr(u, 2), 524287), 5, 19),
+            bf(rd, 0, 5),
+        )
+    }
+}
+
+/// Encodes GPR & FP single-register and pair loads/stores (`LDR`/`STR`/`LDUR`/`STUR`/`STP`/`LDP`).
+local enc_mem(op: int, rd: int, rn: int, rm: int, ra: int, imm: int) -> int = if op == 28
+    || op == 29
+    || op == 52
+    || op == 53 {
+    (is_ld, is_f) = (if op == 28 || op == 52 then 1 else 0, if op >= 52 then 1 else 0);
+    if !ok_r(rd) || !ok_r(rn) || imm mod 8 != 0 || !in_unsigned(imm div 8, 12) { -1 } else {
+        or4(
+            or4(bf(3, 30, 2), bf(7, 27, 3), bf(is_f, 26, 1), bf(1, 24, 2)),
+            bf(is_ld, 22, 2),
+            bf(imm div 8, 10, 12),
+            pack_rr(rn, rd),
+        )
+    }
+} else if op == A64_OP[#ldr_reg] {
+    if !ok_r(rd) || !ok_r(rn) || !ok_r(rm) { -1 } else {
+        or4(
+            or4(bf(3, 30, 2), bf(7, 27, 3), bf(1, 22, 2), bf(1, 21, 1)),
+            bitOr(bf(3, 13, 3), bitOr(bf(1, 12, 1), bf(2, 10, 2))),
+            pack_rrr(rm, rn, rd),
+            0,
+        )
+    }
+} else if op == A64_OP[#ldur] || op == A64_OP[#stur] {
+    if !ok_r(rd) || !ok_r(rn) || !in_signed(imm, 9) { -1 } else {
+        or4(
+            bitOr(bf(3, 30, 2), bf(7, 27, 3)),
+            bf(if op == A64_OP[#ldur] then 1 else 0, 22, 2),
+            sbf(imm, 12, 9),
+            pack_rr(rn, rd),
+        )
+    }
+} else {
+    is_ld = if op == A64_OP[#ldp_post] || op == A64_OP[#ldp_off] then 1 else 0;
+    mode = if op == A64_OP[#stp_pre] then 3 else if op == A64_OP[#ldp_post] then 1 else 2;
+    if !ok_r(rd)
+        || !ok_r(ra)
+        || !ok_r(rn)
+        || is_ld == 1 && rd == ra
+        || imm mod 8 != 0
+        || !in_signed(imm div 8, 7) { -1 } else {
+        or4(
+            or4(bf(2, 30, 2), bf(DEC_MEM[#pair_top3], 27, 3), bf(mode, 23, 3), bf(is_ld, 22, 1)),
+            sbf(imm div 8, 15, 7),
+            bf(ra, 10, 5),
+            pack_rr(rn, rd),
+        )
+    }
+};
+
+/// Encodes any canonical AArch64 instruction into its exact 32-bit unsigned word, or `-1` on error.
+a64_enc(op: int, rd: int, rn: int, rm: int, ra: int, imm: int, cond: int, sh: int) -> int = if op <= 10 {
+    enc_alu(op, rd, rn, rm, imm, sh)
+} else if op <= 27 { enc_dp_mov(op, rd, rn, rm, ra, imm, cond, sh) } else if op <= 37
+    || op == 52
+    || op == 53 { enc_mem(op, rd, rn, rm, ra, imm) } else if op >= 38 && op <= 51 {
+    enc_fp_fields(op, rd, rn, rm, ra)
+} else if op >= 56 && op <= 64 { enc_intrin_fields(op, rd, rn, rm) } else if op >= 65 && op <= 75 {
+    enc_ctrl_fields(op, rd, rn, imm, cond)
+} else if op >= A64_CLEVER_OP[#ccmp_imm] && op <= A64_CLEVER_OP[#smulh] {
+    enc_clever_fields(op, rd, rn, rm, ra, imm, cond)
+} else { -1 };
+
+/// Appends one encoded 3-register instruction `op rd, rn, rm` onto [ws].
+ew3(ws: [int], op: int, rd: int, rn: int, rm: int) -> [int] = ws.push(a64_enc(op, rd, rn, rm, 0, 0, 0, 0));
+
+/// Appends one encoded register-immediate instruction `op rd, rn, #imm` onto [ws].
+ewi(ws: [int], op: int, rd: int, rn: int, imm: int) -> [int] = ws.push(a64_enc(op, rd, rn, 0, 0, imm, 0, 0));
+
+/// Appends one encoded conditional instruction (`CSET`, `CSEL`, `B.cond`, `CCMP`) onto [ws].
+ewc(ws: [int], op: int, rd: int, rn: int, rm: int, imm: int, cond: int) -> [int] = ws.push(
+    a64_enc(op, rd, rn, rm, 0, imm, cond, 0),
+);
+
+/// Materializes an arbitrary 64-bit signed or unsigned integer [imm] into GPR [rd].
+a64_mov_imm64(ws: [int], rd: int, imm: int) -> [int] {
+    (c0, c1) = (bitAnd(imm, 65535), bitAnd(shr(imm, 16), 65535));
+    (c2, c3) = (bitAnd(shr(imm, 32), 65535), bitAnd(shr(imm, 48), 65535));
+    if imm < 0 && c1 == 65535 && c2 == 65535 && c3 == 65535 {
+        ewi(ws, A64_OP[#movn], rd, 0, bitXor(c0, 65535))
+    } else {
+        w0 = ewi(ws, A64_OP[#movz], rd, 0, c0);
+        w1 = if c1 != 0 then w0.push(a64_enc(24, rd, 0, 0, 0, c1, 0, 16)) else w0;
+        w2 = if c2 != 0 then w1.push(a64_enc(24, rd, 0, 0, 0, c2, 0, 32)) else w1;
+        if c3 != 0 then w2.push(a64_enc(24, rd, 0, 0, 0, c3, 0, 48)) else w2
+    }
+}
+
+local emit_sp_adj(ws: [int], is_sub: bool, bytes: int) -> [int] {
+    op = if is_sub then A64_OP[#sub_imm] else A64_OP[#add_imm];
+    (hi, lo) = (bitAnd(bytes div 4096, 4095), bitAnd(bytes, 4095));
+    w1 = if hi > 0 then ws.push(a64_enc(op, 31, 31, 0, 0, hi, 0, 12)) else ws;
+    if lo > 0 then ewi(w1, op, 31, 31, lo) else w1
+}
+
+local emit_add_sp(ws: [int], rd: int, bytes: int) -> [int] {
+    (hi, lo) = (bitAnd(bytes div 4096, 4095), bitAnd(bytes, 4095));
+    if hi == 0 { ewi(ws, A64_OP[#add_imm], rd, 31, lo) } else {
+        w1 = ws.push(a64_enc(A64_OP[#add_imm], rd, 31, 0, 0, hi, 0, 12));
+        if lo > 0 then ewi(w1, A64_OP[#add_imm], rd, rd, lo) else w1
+    }
+}
+
+/// Emits `[sp + off]` 64-bit GPR/FP load or store, automatically handling offsets `> 32760` via `x8`.
+a64_sp_mem_op(ws: [int], is_ld: bool, is_f: bool, reg: int, off: int) -> [int] {
+    op = if is_f { if is_ld then 52 else 53 } else if is_ld { 28 } else { 29 };
+    if off >= 0 && off <= 32760 && off mod 8 == 0 { ewi(ws, op, reg, 31, off) } else {
+        ewi(emit_add_sp(ws, 8, off), op, reg, 8, 0)
+    }
+}
+
+/// Loads SSA vreg [vid] into physical GPR/FP register [dst_reg].
+a64_load_vreg(ws: [int], ra: Arm64RegAlloc, vid: int, dst_reg: int) -> [int] {
+    (phys, is_f) = (gi(ra.vreg_phys, vid, -1), gi(ra.vreg_is_fp, vid, 0) != 0);
+    if phys >= 0 {
+        if phys == dst_reg { ws } else if is_f { ew3(ws, A64_OP[#fmov_dd], dst_reg, phys, 0) } else {
+            ew3(ws, A64_OP[#orr_reg], dst_reg, 31, phys)
+        }
+    } else { a64_sp_mem_op(ws, true, is_f, dst_reg, ra.spill_base_off + gi(ra.vreg_spill, vid, 0) * 8) }
+}
+
+/// Stores physical GPR/FP register [src_reg] into SSA vreg [vid]'s register or spill slot.
+a64_store_vreg(ws: [int], ra: Arm64RegAlloc, vid: int, src_reg: int) -> [int] {
+    (phys, is_f) = (gi(ra.vreg_phys, vid, -1), gi(ra.vreg_is_fp, vid, 0) != 0);
+    if phys >= 0 {
+        if phys == src_reg { ws } else if is_f { ew3(ws, A64_OP[#fmov_dd], phys, src_reg, 0) } else {
+            ew3(ws, A64_OP[#orr_reg], phys, 31, src_reg)
+        }
+    } else { a64_sp_mem_op(ws, false, is_f, src_reg, ra.spill_base_off + gi(ra.vreg_spill, vid, 0) * 8) }
+}
+
+/// Saves or restores callee-saved GPRs (`x19..x28`) and FP regs (`d8..d15`).
+local emit_callee_sr(ws: [int], ra: Arm64RegAlloc, is_ld: bool) -> [int] {
+    w1 = loop k {
+        initial .o = ws;
+        while k < ra.callee_gprs.len;
+        o' = a64_sp_mem_op(o, is_ld, false, gi(ra.callee_gprs, k, 19), ra.save_gpr_off + k * 8);
+    }.o;
+    loop k {
+        initial .o = w1;
+        while k < ra.callee_fps.len;
+        o' = a64_sp_mem_op(o, is_ld, true, gi(ra.callee_fps, k, 8), ra.save_fp_off + k * 8);
+    }.o
+}
+
+/// Emits 16-byte-aligned AAPCS64 function prologue (`STP`, callee saves, optional `MSR DIT, #1`).
+a64_emit_prologue(ws: [int], ra: Arm64RegAlloc, cryptosafe: bool) -> [int] {
+    w0 = if ra.fp_lr_off == 0 && ra.frame_bytes <= A64_ENC[#stp_pre_max_frame] {
+        ewi(ws.push(a64_enc(34, 29, 31, 0, 30, 0 - ra.frame_bytes, 0, 0)), A64_OP[#add_imm], 29, 31, 0)
+    } else {
+        w_sub = emit_sp_adj(ws, true, ra.frame_bytes);
+        w_fp = if ra.fp_lr_off <= A64_ENC[#stp_off_max_imm] {
+            w_sub.push(a64_enc(36, 29, 31, 0, 30, ra.fp_lr_off, 0, 0))
+        } else {
+            a64_sp_mem_op(
+                a64_sp_mem_op(w_sub, false, false, 29, ra.fp_lr_off),
+                false,
+                false,
+                30,
+                ra.fp_lr_off + 8,
+            )
+        };
+        emit_add_sp(w_fp, 29, ra.fp_lr_off)
+    };
+    w1 = emit_callee_sr(w0, ra, false);
+    if cryptosafe then ewi(w1, A64_OP[#msr_dit], 0, 0, 1) else w1
+}
+
+/// Emits AAPCS64 epilogue preserving `x0..x{keep_gprs-1}`, optional `@cryptosafe` scrub, and optional `RET`.
+a64_emit_epilogue(
+    ws: [int],
+    ra: Arm64RegAlloc,
+    cryptosafe: bool,
+    with_ret: bool,
+    keep_gprs: int,
+    scrub_x16: bool,
+) -> [int] {
+    w0 = if !cryptosafe { ws } else {
+        w_sp = loop s {
+            initial .o = ws;
+            while s < ra.spill_slots;
+            o' = a64_sp_mem_op(o, false, false, 31, ra.spill_base_off + s * 8);
+        }.o;
+        w_sc = loop r {
+            initial .o = w_sp;
+            while r < 18;
+            if r >= keep_gprs && r != 16 {
+                o' = ew3(o, A64_OP[#eor_reg], r, r, r);
+            };
+        }.o;
+        ewi(if scrub_x16 then ew3(w_sc, A64_OP[#eor_reg], 16, 16, 16) else w_sc, A64_OP[#msr_dit], 0, 0, 0)
+    };
+    w2 = emit_callee_sr(w0, ra, true);
+    w3 = if ra.fp_lr_off == 0 && ra.frame_bytes <= A64_ENC[#stp_pre_max_frame] {
+        w2.push(a64_enc(35, 29, 31, 0, 30, ra.frame_bytes, 0, 0))
+    } else {
+        w_fp = if ra.fp_lr_off <= A64_ENC[#stp_off_max_imm] {
+            w2.push(a64_enc(37, 29, 31, 0, 30, ra.fp_lr_off, 0, 0))
+        } else {
+            a64_sp_mem_op(a64_sp_mem_op(w2, true, false, 29, ra.fp_lr_off), true, false, 30, ra.fp_lr_off + 8)
+        };
+        emit_sp_adj(w_fp, false, ra.frame_bytes)
+    };
+    if with_ret then ew3(w3, A64_OP[#ret], 0, 30, 0) else w3
+}
+
+/// Lowers unchecked integer ALU, `select` (GPR & FP), scalar `f64`, intrinsics, and memory ops.
+a64_emit_alu_fp_mem(ws: [int], fn: Arm64IrFunc, ra: Arm64RegAlloc, i: int) -> [int] {
+    (op, im, ax) = (gi(fn.ops, i, 0), gi(fn.imm, i, 0), gi(fn.aux, i, 0));
+    (u0, u1, u2) = (gi(fn.a0, i, 0), gi(fn.a1, i, 0), gi(fn.a2, i, 0));
+    if op == IR_OP[#load_off] || op == IR_OP[#store_off] {
+        (is_ld, is_f) = (op == IR_OP[#load_off], ax != 0);
+        w0 = a64_load_vreg(ws, ra, u0, 16);
+        vr = if is_f then 29 else 17;
+        w1 = if is_ld then w0 else a64_load_vreg(w0, ra, u1, vr);
+        uop = if is_f { if is_ld then 52 else 53 } else if is_ld { 28 } else { 29 };
+        dr = if is_ld && !is_f then 16 else vr;
+        w2 = if im >= 0 && im <= 32760 && im mod 8 == 0 { ewi(w1, uop, dr, 16, im) } else if !is_f
+            && im >= -256
+            && im <= 255 { ewi(w1, if is_ld then 32 else 33, dr, 16, im) } else {
+            ewi(ew3(a64_mov_imm64(w1, 8, im), 5, 16, 16, 8), uop, dr, 16, 0)
+        };
+        if is_ld then a64_store_vreg(w2, ra, i, dr) else w2
+    } else if op == IR_OP[#select] {
+        is_f = gi(fn.vty, i, VTY[#i64]) == VTY[#f64];
+        w0 = a64_load_vreg(ws, ra, u0, 16);
+        w1 = if is_f {
+            wa = a64_load_vreg(a64_load_vreg(w0, ra, u1, 29), ra, u2, 30);
+            ew3(ew3(wa, 51, 17, 29, 0), 51, 8, 30, 0)
+        } else { a64_load_vreg(a64_load_vreg(w0, ra, u1, 17), ra, u2, 8) };
+        w3 = ewc(ewi(w1, 4, 31, 16, 0), 21, 16, 17, 8, 0, A64_COND[#ne]);
+        if is_f then a64_store_vreg(ew3(w3, 50, 29, 16, 0), ra, i, 29) else a64_store_vreg(w3, ra, i, 16)
+    } else if op <= IR_OP[#cmp_gt] {
+        w0 = if op == 15 then a64_load_vreg(ws, ra, u0, 16) else a64_load_vreg(
+            a64_load_vreg(ws, ra, u0, 16),
+            ra,
+            u1,
+            17,
+        );
+        w1 = if op == 15 { ew3(w0, 10, 16, 31, 16) } else if op >= 16 {
+            ewc(ew3(w0, 9, 31, 16, 17), 22, 16, 0, 0, 0, ax)
+        } else if op == 8 {
+            g0 = ewi(ewi(ewi(w0, 69, 17, 0, 12), 23, 0, 0, 101), 73, 0, 0, 101);
+            g1 = ewc(ewi(g0, 2, 8, 17, 1), A64_CLEVER_OP[#ccmp_imm], 0, 16, 0, 1, 0);
+            wg = ewi(ewi(ewc(g1, 67, 0, 0, 0, 12, A64_CLEVER_COND[#vc]), 23, 0, 0, 102), 73, 0, 0, 102);
+            if ax != 0 {
+                ew3(ew3(wg, 13, 8, 16, 17).push(a64_enc(11, 8, 8, 17, 31, 0, 0, 0)), 6, 16, 16, 8)
+            } else { ew3(wg, 13, 16, 16, 17) }
+        } else if op == 7 { w0.push(a64_enc(11, 16, 16, 17, 31, 0, 0, 0)) } else {
+            ew3(w0, gi(INT_ALU_TBL, op - 5, 20), 16, 16, 17)
+        };
+        a64_store_vreg(w1, ra, i, 16)
+    } else if op >= IR_OP[#fadd] && op <= IR_OP[#fdiv] {
+        w0 = a64_load_vreg(a64_load_vreg(ws, ra, u0, 29), ra, u1, 30);
+        a64_store_vreg(ew3(w0, gi(FP_BIN_TBL, op - 22, 41), 29, 29, 30), ra, i, 29)
+    } else if op == IR_OP[#fsqrt] {
+        a64_store_vreg(ew3(a64_load_vreg(ws, ra, u0, 29), 42, 29, 29, 0), ra, i, 29)
+    } else if op == IR_OP[#fmadd] {
+        w0 = a64_load_vreg(a64_load_vreg(a64_load_vreg(ws, ra, u0, 29), ra, u1, 30), ra, u2, 31);
+        a64_store_vreg(w0.push(a64_enc(46, 29, 29, 30, 31, 0, 0, 0)), ra, i, 29)
+    } else if op == IR_OP[#fcmp_lt] || op == IR_OP[#fcmp_eq] {
+        w0 = a64_load_vreg(a64_load_vreg(ws, ra, u0, 29), ra, u1, 30);
+        a64_store_vreg(ewc(ew3(w0, 47, 0, 29, 30), 22, 16, 0, 0, 0, ax), ra, i, 16)
+    } else if op == IR_OP[#itof] || op == IR_OP[#bitcast_i2f] {
+        a64_store_vreg(ew3(a64_load_vreg(ws, ra, u0, 16), if op == 31 then 48 else 50, 29, 16, 0), ra, i, 29)
+    } else if op == IR_OP[#ftoi] || op == IR_OP[#bitcast_f2i] {
+        a64_store_vreg(ew3(a64_load_vreg(ws, ra, u0, 29), if op == 32 then 49 else 51, 16, 29, 0), ra, i, 16)
+    } else {
+        w0 = a64_load_vreg(ws, ra, u0, 16);
+        w1 = if im == IR_INTRIN_ID[#popcnt] {
+            ew3(ew3(ew3(ew3(w0, 50, 31, 16, 0), 59, 31, 31, 0), 60, 31, 31, 0), 61, 16, 31, 0)
+        } else if im == IR_INTRIN_ID[#clz] { ew3(w0, 56, 16, 16, 0) } else {
+            ew3(ew3(w0, 57, 16, 16, 0), 56, 16, 16, 0)
+        };
+        a64_store_vreg(w1, ra, i, 16)
+    }
+}
+
+local emit_one_mv(ws: [int], ra: Arm64RegAlloc, dst: int, src: int, is_f: bool) -> [int] {
+    base = IR_LIMIT[#loc_spill_base];
+    (dm, sm) = (dst >= base, src >= base);
+    (dof, sof) = (
+        if dm then ra.spill_base_off + (dst - base) * 8 else 0,
+        if sm then ra.spill_base_off + (src - base) * 8 else 0,
+    );
+    if !dm && !sm { if is_f then ew3(ws, 45, dst, src, 0) else ew3(ws, 16, dst, 31, src) } else if !dm && sm {
+        a64_sp_mem_op(ws, true, is_f, dst, sof)
+    } else if dm && !sm { a64_sp_mem_op(ws, false, is_f, src, dof) } else {
+        t = if is_f then 30 else 17;
+        a64_sp_mem_op(a64_sp_mem_op(ws, true, is_f, t, sof), false, is_f, t, dof)
+    }
+}
+
+local emit_par_bank(ws: [int], ra: Arm64RegAlloc, raw_d: [int], raw_s: [int], is_f: bool) -> [int] {
+    scr = if is_f then 31 else 16;
+    ini = loop k {
+        initial .pd: [int] = [];
+        initial .ps: [int] = [];
+        initial .mx = 32;
+        while k < raw_d.len;
+        (d, s) = (gi(raw_d, k, -1), gi(raw_s, k, -1));
+        if d >= 0 && s >= 0 && d != s {
+            pd*.push(d);
+            ps*.push(s);
+            m1 = if d + 1 > mx then d + 1 else mx;
+            mx' = if s + 1 > m1 then s + 1 else m1;
+        };
+    };
+    (pd, m) = (ini.pd, ini.pd.len);
+    if m == 0 { ws } else {
+        sd0 = loop k {
+            initial .sd = fill_ints(ini.mx, 0);
+            while k < m;
+            s = gi(ini.ps, k, 0);
+            sd' = si(sd, s, gi(sd, s, 0) + 1);
+        }.sd;
+        loop {
+            initial .o = ws;
+            initial ps = ini.ps;
+            initial sdeg = sd0;
+            initial done = fill_ints(m, 0);
+            initial rem = m;
+            while rem > 0;
+            rdy = loop k {
+                initial .f = -1;
+                while k < m && f < 0;
+                if gi(done, k, 1) == 0 && gi(sdeg, gi(pd, k, 0), 0) == 0 {
+                    f' = k;
+                };
+            }.f;
+            if rdy >= 0 {
+                (d, s) = (gi(pd, rdy, 0), gi(ps, rdy, 0));
+                o' = emit_one_mv(o, ra, d, s, is_f);
+                done' = si(done, rdy, 1);
+                rem' = rem - 1;
+                if s != scr {
+                    sdeg' = si(sdeg, s, gi(sdeg, s, 1) - 1);
+                };
+            } else {
+                c = loop k {
+                    initial .f = 0;
+                    while k < m && gi(done, k, 1) != 0;
+                    f' = k + 1;
+                }.f;
+                sv = gi(pd, c, 0);
+                o' = emit_one_mv(o, ra, scr, sv, is_f);
+                ps' = loop k {
+                    initial .np = ps;
+                    while k < m;
+                    if gi(done, k, 1) == 0 && gi(np, k, -1) == sv {
+                        np' = si(np, k, scr);
+                    };
+                }.np;
+                sdeg' = si(sdeg, sv, 0);
+            };
+        }.o
+    }
+}
+
+/// Emits cycle-free parallel phi moves for CFG edge [eid] across both GPR and FP banks.
+a64_emit_edge_moves(ws: [int], fn: Arm64IrFunc, ra: Arm64RegAlloc, eid: int) -> [int] = if eid < 0
+    || eid >= fn.edge_start.len { ws } else {
+    (st, ln) = (gi(fn.edge_start, eid, 0), gi(fn.edge_len, eid, 0));
+    sp = loop k {
+        initial .gd: [int] = [];
+        initial .gs: [int] = [];
+        initial .fd: [int] = [];
+        initial .fs: [int] = [];
+        while k < ln;
+        (dv, sv) = (gi(fn.edge_dsts, st + k, 0), gi(fn.edge_srcs, st + k, 0));
+        dl = if gi(ra.vreg_phys, dv, -1) >= 0 then gi(ra.vreg_phys, dv, 0) else 100
+            + gi(ra.vreg_spill, dv, 0);
+        sl = if gi(ra.vreg_phys, sv, -1) >= 0 then gi(ra.vreg_phys, sv, 0) else 100
+            + gi(ra.vreg_spill, sv, 0);
+        if gi(ra.vreg_is_fp, dv, 0) != 0 {
+            fd*.push(dl);
+            fs*.push(sl);
+        } else {
+            gd*.push(dl);
+            gs*.push(sl);
+        };
+    };
+    emit_par_bank(emit_par_bank(ws, ra, sp.gd, sp.gs, false), ra, sp.fd, sp.fs, true)
+};

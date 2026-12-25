@@ -1,0 +1,304 @@
+//! Pure `x64_full.ir.IrFunc` -> `Arm64IrFunc` bridge and AAPCS64 linear-scan register allocator
+//! (`PortCaps = []`) for `zed/selfhost/stage1_driver/`.
+//!
+//! Converts every Low-ZIR opcode (`0..=51`), SSA block parameter, PHI edge move, `.rodata` pool reference,
+//! external/internal symbol, checked-int flag, and `@cryptosafe` flag into the exact `arm64_full` CFG IR
+//! layout while preserving 1:1 SSA instruction indexing.
+
+PortCaps = [];
+
+import arm64_full.consts.{A64_COND};
+import arm64_full.ir_consts.{IR_INTRIN_ID, IR_LIMIT, IR_OP, VTY};
+import bytes_util.{gi};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_build_block_map};
+import lower_bigint.{BI_RELOC, is_checked_int_op, reloc_helper_sym_name};
+
+/// Modes encoded in `Arm64IrFunc.aux` for `IR_OP[#rodata_load]` instructions.
+A64_RO_MODE = { #f64_load <-> 0, #addr <-> 1, #lut_load <-> 2, #sym_addr <-> 3 };
+
+/// Modes encoded in `Arm64IrFunc.aux` for 128-bit `Word` pair calls and returns.
+A64_CALL_MODE = { #normal <-> 0, #word_pair <-> 1 };
+
+/// Lookup table mapping x86-64 integer `CC` (`0..=15`) to AArch64 condition code (`0..=13`).
+local X64_CC_TBL = [6, 7, 3, 2, 0, 1, 9, 8, 4, 5, 6, 7, 11, 10, 13, 12];
+
+/// Lookup table mapping x86-64 `IR_FCMP` `CC` (`0..=15`) to NaN-safe AArch64 `FCMP` `CSET` code.
+local X64_FCC_TBL = [6, 7, 4, 10, 0, 1, 9, 12, 4, 5, 6, 7, 4, 10, 9, 12];
+
+/// Direct table mapping all 52 `x64_full.ir.IR` opcodes (`0..=51`) to `arm64_full.ir_consts.IR_OP`.
+local X64_OP_TBL = [
+    0,
+    1,
+    2,
+    4,
+    5,
+    6,
+    7,
+    8,
+    8,
+    9,
+    10,
+    11,
+    15,
+    12,
+    14,
+    13,
+    16,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    29,
+    31,
+    32,
+    27,
+    35,
+    35,
+    35,
+    36,
+    37,
+    39,
+    39,
+    39,
+    39,
+    39,
+    40,
+    41,
+    40,
+    45,
+    46,
+    47,
+    48,
+    50,
+    50,
+    42,
+    43,
+    34,
+    33,
+    36,
+    37,
+];
+
+/// Flat-arena multi-block ARM64 Low-ZIR function mirroring `zed/backend/arm64_full/ir.zed::IrFunc`.
+struct Arm64IrFunc {
+    num_blocks: int,
+    ops: [int],
+    vty: [int],
+    blk: [int],
+    a0: [int],
+    a1: [int],
+    a2: [int],
+    imm: [int],
+    aux: [int],
+    is_secret: [int],
+    call_args: [int],
+    edge_start: [int],
+    edge_len: [int],
+    edge_dsts: [int],
+    edge_srcs: [int],
+    switch_targets: [int],
+    rodata_words: [int],
+    cryptosafe: bool,
+    host_feats: int,
+    max_gpr: int,
+    max_fp: int,
+}
+
+/// AAPCS64 linear-scan register allocation and 16-byte-aligned stack frame layout.
+struct Arm64RegAlloc {
+    vreg_phys: [int],
+    vreg_is_fp: [int],
+    vreg_spill: [int],
+    callee_gprs: [int],
+    callee_fps: [int],
+    spill_slots: int,
+    out_stack_bytes: int,
+    spill_base_off: int,
+    save_gpr_off: int,
+    save_fp_off: int,
+    fp_lr_off: int,
+    frame_bytes: int,
+    max_live: int,
+}
+
+/// Maps an x86-64 integer `CC` (`0..=15`) to its exact AArch64 condition code (`0..=13`).
+x64_cc_to_a64(cc: int) -> int = gi(X64_CC_TBL, cc, A64_COND[#eq]);
+
+/// Maps an x86-64 `IR_FCMP` `CC` to its exact NaN-safe AArch64 `FCMP` `CSET` condition code.
+x64_fcc_to_a64(cc: int) -> int = gi(X64_FCC_TBL, cc, A64_COND[#eq]);
+
+/// Returns `true` iff bridged ARM64 `(op, imm)` uses overflow-checked `S1BigInt` slow-path lowering.
+arm64_is_checked_op(op: int, im: int) -> bool = if im == IR_LIMIT[#int_checked] {
+    op >= IR_OP[#add] && op <= IR_OP[#sar] && op != IR_OP[#shr]
+        || op == IR_OP[#neg]
+        || op >= IR_OP[#cmp_eq] && op <= IR_OP[#cmp_gt]
+} else { op == IR_OP[#sdiv] && im == IR_LIMIT[#int_checked_mod] };
+
+/// Returns `true` iff bridged ARM64 [op] produces an SSA value in a register or spill slot.
+arm64_op_produces_val(op: int) -> bool = op != IR_OP[#store_off]
+    && op != IR_OP[#tail_call_direct]
+    && op != IR_OP[#tail_call_indirect]
+    && op != IR_OP[#wipe]
+    && op < IR_OP[#jmp];
+
+local x64_to_a64_op(xop: int) -> int = gi(X64_OP_TBL, xop, IR_OP[#nop]);
+
+/// Maps one non-param `x64_full.ir.IR` instruction into `(aop, a0, a1, a2, imm, aux)`.
+local bridge_one_op(xop: int, xty: int, u0: int, u1: int, u2: int, im: int, eid: int, cryptosafe: bool) -> (
+    int,
+    int,
+    int,
+    int,
+    int,
+    int,
+) {
+    aop = x64_to_a64_op(xop);
+    chk = !cryptosafe && im == BI_RELOC[#ir_int_checked] && is_checked_int_op(xop);
+    ci = if chk then IR_LIMIT[#int_checked] else 0;
+    if xop == IR[#const_i64] || xop == IR[#const_f64] { (aop, 0, 0, 0, im, 0) } else if xop == IR[#mod] {
+        (aop, u0, u1, 0, if chk then IR_LIMIT[#int_checked_mod] else 0, 1)
+    } else if xop == IR[#cmp] { (aop, u0, u1, u2, ci, x64_cc_to_a64(u2)) } else if xop == IR[#fcmp] {
+        (aop, u0, u1, u2, 0, x64_fcc_to_a64(u2))
+    } else if xop >= IR[#popcnt] && xop <= IR[#tzcnt] {
+        (aop, u0, 0, 0, xop - IR[#popcnt] + IR_INTRIN_ID[#popcnt], 0)
+    } else if xop == IR[#load_i64] || xop == IR[#load_f64] {
+        (aop, u0, 0, 0, im, if xop == IR[#load_f64] || xty == TY[#f64] then 1 else 0)
+    } else if xop == IR[#store_i64] || xop == IR[#store_f64] {
+        (aop, u0, u1, 0, im, if xop == IR[#store_f64] then 1 else 0)
+    } else if xop == IR[#rodata_addr] || xop == IR[#rodata_f64] || xop == IR[#rodata_lut_load] {
+        rm = if xop == IR[#rodata_addr] then 1 else if xop == IR[#rodata_lut_load] then 2 else 0;
+        (aop, if xop == IR[#rodata_lut_load] then u0 else 0, 0, 0, im, rm)
+    } else if xop == IR[#sym_addr_abs64] || xop == IR[#sym_addr_pc32] {
+        (aop, 0, 0, 0, im, A64_RO_MODE[#sym_addr])
+    } else if xop == IR[#call] || xop == IR[#call_word] || xop == IR[#tail_call] {
+        (aop, 0, u2, u1, u0, if xop == IR[#call_word] then 1 else 0)
+    } else if xop == IR[#call_indirect] || xop == IR[#tail_call_indirect] {
+        (aop, u0, u2, u1, 0, 0)
+    } else if xop == IR[#word_hi] { (aop, u0, 0, 0, 0, 1) } else if xop == IR[#jmp] {
+        (aop, u0, 0, 0, eid, -1)
+    } else if xop == IR[#br_if] { (aop, u0, u1, u2, -1, -1) } else if xop == IR[#ret]
+        || xop == IR[#ret_word] {
+        (aop, u0, if xop == IR[#ret_word] then u1 else -1, 0, 0, if xop == IR[#ret_word] then 1 else 0)
+    } else { (aop, u0, u1, u2, ci, 0) }
+}
+
+local copy_phi_slice(xf: IrFunc, ed0: [int], es0: [int], ps: int, pl: int) -> ([int], [int]) {
+    res = loop k {
+        initial .d = ed0;
+        initial .s = es0;
+        while k < pl;
+        d*.push(gi(xf.phi_dsts, ps + k, 0));
+        s*.push(gi(xf.phi_srcs, ps + k, 0));
+    };
+    (res.d, res.s)
+}
+
+local bridge_vty(xop: int, xty: int, aop: int) -> int = if !arm64_op_produces_val(aop) {
+    VTY[#void]
+} else if xty == TY[#f64] || xop == IR[#rodata_f64] || xop == IR[#load_f64] { VTY[#f64] } else if xty
+    == TY[#word_ptr] { VTY[#ptr] } else { VTY[#i64] };
+
+/// Materializes negative BigInt helper sentinel relocations (`-3..=-15`) into explicit undefined externs.
+arm64_materialize_helpers(fn_cnt: int, exts0: [Utf8String], rsyms0: [int]) -> ([Utf8String], [int]) {
+    res = loop k {
+        initial .exts = exts0;
+        initial .rs = rsyms0;
+        while BI_RELOC[#sym_active] - k >= BI_RELOC[#sym_min];
+        sid = BI_RELOC[#sym_active] - k;
+        if rs.any(v -> v == sid) {
+            nm = reloc_helper_sym_name(sid);
+            ex = loop j {
+                initial .f = -1;
+                while j < exts.len && f < 0;
+                if exts[j] == nm {
+                    f' = j;
+                };
+            }.f;
+            sym_idx = fn_cnt + (if ex >= 0 then ex else exts.len);
+            exts' = if ex >= 0 then exts else exts.push(nm);
+            rs' = loop j {
+                initial .o: [int] = [];
+                while j < rs.len;
+                v = gi(rs, j, 0);
+                o*.push(if v == sid then sym_idx else v);
+            }.o;
+        };
+    };
+    (res.exts, res.rs)
+}
+
+/// Converts a validated `x64_full.ir.IrFunc` into a full-fidelity [Arm64IrFunc] preserving all opcodes,
+/// PHI/edge moves, `.rodata` references, external symbols, and `@cryptosafe` taint flags.
+bridge_x64_to_arm64_ir(xf: IrFunc) -> Arm64IrFunc | #bridgeErr = match ir_build_block_map(xf) {
+    #invalidIr -> #bridgeErr,
+    vblk -> {
+        st = loop i {
+            initial .ops: [int] = [];
+            initial .vty: [int] = [];
+            initial .a0: [int] = [];
+            initial .a1: [int] = [];
+            initial .a2: [int] = [];
+            initial .imm: [int] = [];
+            initial .aux: [int] = [];
+            initial .es_st: [int] = [];
+            initial .es_ln: [int] = [];
+            initial .edsts: [int] = [];
+            initial .esrcs: [int] = [];
+            initial g_idx = 0;
+            initial f_idx = 0;
+            initial stk_idx = 0;
+            while i < xf.ops.len;
+            (xop, xty) = (gi(xf.ops, i, 0), gi(xf.types, i, TY[#i64]));
+            (u0, u1, u2, im) = (gi(xf.a0, i, 0), gi(xf.a1, i, 0), gi(xf.a2, i, 0), gi(xf.imm, i, 0));
+            (is_p, is_f) = (xop == IR[#param], xty == TY[#f64]);
+            eid = if xop == IR[#jmp] && u2 > 0 then es_st.len else -1;
+            if eid >= 0 {
+                es_st*.push(edsts.len);
+                es_ln*.push(u2);
+                (edsts', esrcs') = copy_phi_slice(xf, edsts, esrcs, u1, u2);
+            };
+            pidx = if is_f then f_idx else g_idx;
+            (aop, b0, b1, b2, bim, bax) = if is_p {
+                (if is_f then 3 else 2, 0, 0, 0, pidx, if pidx >= 8 then stk_idx else -1)
+            } else { bridge_one_op(xop, xty, u0, u1, u2, im, eid, xf.cryptosafe) };
+            ops*.push(aop);
+            vty*.push(bridge_vty(xop, xty, aop));
+            a0*.push(b0);
+            a1*.push(b1);
+            a2*.push(b2);
+            imm*.push(bim);
+            aux*.push(bax);
+            if is_p {
+                f_idx' = f_idx + (if is_f then 1 else 0);
+                g_idx' = g_idx + (if is_f then 0 else 1);
+                stk_idx' = stk_idx + (if pidx >= 8 then 1 else 0);
+            };
+        };
+        Arm64IrFunc(
+            num_blocks: xf.num_blocks,
+            ops: st.ops,
+            vty: st.vty,
+            blk: vblk,
+            a0: st.a0,
+            a1: st.a1,
+            a2: st.a2,
+            imm: st.imm,
+            aux: st.aux,
+            is_secret: xf.secret,
+            call_args: xf.call_args,
+            edge_start: st.es_st,
+            edge_len: st.es_ln,
+            edge_dsts: st.edsts,
+            edge_srcs: st.esrcs,
+            switch_targets: [],
+            rodata_words: [],
+            cryptosafe: xf.cryptosafe,
+            host_feats: if xf.cryptosafe then 67 else 3,
+            max_gpr: 17,
+            max_fp: 21,
+        )
+    },
+};
