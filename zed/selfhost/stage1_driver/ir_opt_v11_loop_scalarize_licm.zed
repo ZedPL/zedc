@@ -1,0 +1,463 @@
+//! Standalone `v22` Low-ZIR Nested-Loop Affine Strength Reduction, Small-Struct Scalarization + Dead-Field
+//! DCE, Constant-Modulus Barrett Narrowing, and Nested-Loop Array-Header LICM (`PortCaps = []`).
+//!
+//! Pure plug-in module (`agy23r`) targeting the top empirical PMU hotspots of `bvh_pbr_mis`,
+//! `push_relabel_maxflow`, `transformer_lora_adamw`, `fft_audio_eq`, and `dilithium_ntt`:
+//! - Pass A (`v11_hoist_affine_row_ptr_fn`): nested-loop 2D affine index reassociation, row-offset
+//!   (`i * stride`) & row-pointer (`base + (row_off << k)`) hoisting to outer/inner preheaders.
+//! - Pass B (`v11_scalarize_small_struct_fn`): non-escaping immutable `<= 4`-field zero-RC scalar
+//!   struct/tuple scalarization (`s1_box_alloc*`/`s1_box_pair*` -> SSA vregs) + dead-field load DCE.
+//! - Pass C (`v11_narrow_const_divmod_fn`, in `_ext`): fail-closed non-negative `2^k` shift/mask and exact
+//!   64-bit Barrett multiply-shift for odd primes (`q = 8380417`) when `0 <= x < 2^31`.
+//! - Pass D (`v11_hoist_nested_arr_hdr_fn`, in `_ext`): multi-level nested-loop hoisting & CSE of read-only
+//!   array flat-tag (`-8`), length (`0`), and data-ptr (`16`) reloads. Skips `@cryptosafe` functions verbatim
+//!   and fails closed via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_validate};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like, ir_remap_inst};
+import stage1_driver.ir_opt_v10_hotspot_crush_helpers.{hc_const_i64, hc_ext_name};
+import stage1_driver.ir_opt_v11_loop_scalarize_licm_ext.{
+    v11_hoist_nested_arr_hdr_fn,
+    v11_narrow_const_divmod_fn,
+};
+import stage1_driver.ir_opt_v11_loop_scalarize_licm_helpers.{
+    V11Loop,
+    V11LoopScalStats,
+    v11_apply_hoist_rep,
+    v11_dce_dead_field_loads,
+    v11_dce_pure_unused,
+    v11_find_loops,
+    v11_inst_uses_vreg,
+    v11_loop_scal_stats_add,
+    v11_loop_scal_stats_zero,
+    v11_push_i64,
+    v11_val_dom_pre,
+};
+import stage1_driver.lower_frames.{ExtPool};
+
+local K = { #max_fields -> 4, #kind_reassoc -> 1, #kind_rowptr -> 2 };
+
+local struct AffineHit { kind: int, found: int, a: int, b: int, vr: int, shk: int }
+
+// --- Pass A: Nested-Loop Affine Index Strength Reduction & 2D Row-Pointer Hoisting ---
+
+local is_pure_affine(f: IrFunc, i: int) -> bool {
+    (op, im, sc) = (gi(f.ops, i, -1), gi(f.imm, i, 0), gi(f.secret, i, 0));
+    sc == 0
+        && gi(f.types, i, TY[#i64]) == TY[#i64]
+        && (op == IR[#const_i64]
+            || im == 0 && (op == IR[#add] || op == IR[#sub] || op == IR[#mul] || op == IR[#shl]))
+}
+
+local op_inv_in_loop(f: IrFunc, dom: DomTree, vblk: [int], lp: V11Loop, hoist: [int], v: int) -> bool {
+    (vb, hb) = (gi(vblk, v, -1), gi(hoist, v, -1));
+    eb = if hb >= 0 then hb else vb;
+    v >= 0 && gi(lp.body, eb, 0) == 0 && v11_val_dom_pre(dom, vblk, f, v, lp.pre)
+        || hb >= 0 && gi(lp.body, hb, 0) == 0 && hb <= lp.pre && ir_dom_dominates(dom, hb, lp.pre)
+}
+
+local split_inv_var(f: IrFunc, dom: DomTree, vblk: [int], lp: V11Loop, i: int) -> (int, int) {
+    (u0, u1) = (gi(f.a0, i, -1), gi(f.a1, i, -1));
+    i0 = v11_val_dom_pre(dom, vblk, f, u0, lp.pre);
+    i1 = v11_val_dom_pre(dom, vblk, f, u1, lp.pre);
+    v0 = gi(lp.body, gi(vblk, u0, -1), 0) == 1;
+    v1 = gi(lp.body, gi(vblk, u1, -1), 0) == 1;
+    if i0 && v1 then (u0, u1) else if i1 && v0 then (u1, u0) else (-1, -1)
+}
+
+local match_affine_hit(f: IrFunc, dom: DomTree, vblk: [int], lp: V11Loop) -> AffineHit {
+    n = f.ops.len;
+    r = loop i {
+        initial .kd = 0;
+        initial .fd = -1;
+        initial .pa = -1;
+        initial .pb = -1;
+        initial .vr = -1;
+        initial .sk = 0;
+        while i < n && fd < 0;
+        if gi(lp.body, gi(vblk, i, -1), 0) == 1
+            && gi(f.ops, i, -1) == IR[#add]
+            && gi(f.imm, i, 0) == 0
+            && gi(f.secret, i, 0) == 0 {
+            (inv_o, var_o) = split_inv_var(f, dom, vblk, lp, i);
+            vo_op = gi(f.ops, var_o, -1);
+            if inv_o >= 0 && gi(f.imm, var_o, 0) == 0 && gi(f.secret, var_o, 0) == 0 {
+                if vo_op == IR[#add] {
+                    (inv_i, var_i) = split_inv_var(f, dom, vblk, lp, var_o);
+                    if inv_i >= 0 {
+                        (kd', fd', pa', pb', vr', sk') = (K[#kind_reassoc], i, inv_i, inv_o, var_i, 0);
+                    };
+                } else if vo_op == IR[#shl] {
+                    (idx, kv) = (gi(f.a0, var_o, -1), gi(f.a1, var_o, -1));
+                    (kk, kval) = hc_const_i64(f, kv);
+                    if kk
+                        && kval >= 1
+                        && kval <= 6
+                        && gi(lp.body, gi(vblk, idx, -1), 0) == 1
+                        && gi(f.ops, idx, -1) == IR[#add]
+                        && gi(f.imm, idx, 0) == 0
+                        && gi(f.secret, idx, 0) == 0 {
+                        (inv_i, var_i) = split_inv_var(f, dom, vblk, lp, idx);
+                        if inv_i >= 0 {
+                            (kd', fd', pa', pb', vr', sk') = (K[#kind_rowptr], i, inv_o, inv_i, var_i, kval);
+                        };
+                    };
+                };
+            };
+        };
+    };
+    AffineHit(kind: r.kd, found: r.fd, a: r.pa, b: r.pb, vr: r.vr, shk: r.sk)
+}
+
+local rewrite_affine_hit(f: IrFunc, lp: V11Loop, hit: AffineHit) -> (IrFunc, int) {
+    (n, nb, is_rp) = (f.ops.len, f.num_blocks, hit.kind == K[#kind_rowptr]);
+    (pre_add, rep_len) = if is_rp then (3, 2) else (1, 1);
+    vm = loop b {
+        initial .m = fill_ints(n, -1);
+        initial .cur = 0;
+        while b < nb;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        s1 = loop j {
+            initial .m1 = m;
+            initial .c1 = cur;
+            while j + 1 < bl;
+            idx = bs + j;
+            step = if idx == hit.found then rep_len else 1;
+            (m1', c1') = (si(m1, idx, c1 + step - 1), c1 + step);
+        };
+        cp = if b == lp.pre then s1.c1 + pre_add else s1.c1;
+        (m', cur') = if bl > 0 then (si(s1.m1, bs + bl - 1, cp), cp + 1) else (s1.m1, cp);
+    }.m;
+    st = loop b {
+        initial .acc = ir_empty_like(f);
+        initial .ck = -1;
+        initial .hv = -1;
+        while b < nb;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        a1 = loop j {
+            initial .a = acc;
+            while j + 1 < bl;
+            idx = bs + j;
+            if idx == hit.found {
+                v_var = gi(vm, hit.vr, 0);
+                if is_rp {
+                    vb = a.ops.len;
+                    a' = v11_push_i64(v11_push_i64(a, IR[#shl], v_var, ck, 0), IR[#add], hv, vb, 0);
+                } else {
+                    a' = v11_push_i64(a, IR[#add], hv, v_var, 0);
+                };
+            } else {
+                a' = ir_remap_inst(f, idx, vm, 0, nb, false, a);
+            };
+        }.a;
+        (a2, ck2, hv2) = if b == lp.pre {
+            (cid, va, vb) = (a1.ops.len, gi(vm, hit.a, 0), gi(vm, hit.b, 0));
+            if is_rp {
+                ap = v11_push_i64(
+                    v11_push_i64(v11_push_i64(a1, IR[#const_i64], 0, 0, hit.shk), IR[#shl], vb, cid, 0),
+                    IR[#add],
+                    va,
+                    cid + 1,
+                    0,
+                );
+                (ap, cid, cid + 2)
+            } else { (v11_push_i64(a1, IR[#add], va, vb, 0), ck, cid) }
+        } else { (a1, ck, hv) };
+        a3 = if bl > 0 then ir_remap_inst(f, bs + bl - 1, vm, 0, nb, false, a2) else a2;
+        acc' = a3 with {
+            num_blocks = a3.num_blocks + 1,
+            block_start = a3.block_start.push(ns),
+            block_len = a3.block_len.push(a3.ops.len - ns),
+        };
+        (ck', hv') = (ck2, hv2);
+    };
+    if ir_validate(st.acc) is [int] then (st.acc, 1) else (f, 0)
+}
+
+local hoist_pure_affine_licm(f: IrFunc) -> (IrFunc, int) = match ir_build_block_map(f) {
+    #invalidIr -> (f, 0),
+    vblk -> match ir_build_dom_tree(f) {
+        #invalidIr -> (f, 0),
+        dom -> {
+            loops = v11_find_loops(f, dom);
+            if loops.len == 0 { (f, 0) } else {
+                n = f.ops.len;
+                st = loop r {
+                    initial .hoist = fill_ints(n, -1);
+                    initial .cnt = 0;
+                    initial .chg = true;
+                    while r < 4 && chg;
+                    step = loop i {
+                        initial .h = hoist;
+                        initial .c = cnt;
+                        initial .d = false;
+                        while i < n;
+                        if gi(h, i, -1) < 0 && is_pure_affine(f, i) {
+                            (op, u0, u1) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1));
+                            ib = gi(vblk, i, -1);
+                            dst = loop li {
+                                initial .best = -1;
+                                while li < loops.len && best < 0;
+                                lp = loops[li];
+                                if gi(lp.body, ib, 0) == 1 {
+                                    ok0 = !ir_uses_a0(op) || op_inv_in_loop(f, dom, vblk, lp, h, u0);
+                                    ok1 = !ir_uses_a1(op) || op_inv_in_loop(f, dom, vblk, lp, h, u1);
+                                    if ok0 && ok1 {
+                                        best' = lp.pre;
+                                    };
+                                };
+                            }.best;
+                            if dst >= 0 {
+                                (h', c', d') = (si(h, i, dst), c + 1, true);
+                            };
+                        };
+                    };
+                    (hoist', cnt', chg') = (step.h, step.c, step.d);
+                };
+                if st.cnt == 0 { (f, 0) } else {
+                    cand = v11_apply_hoist_rep(f, st.hoist, fill_ints(n, -1), fill_ints(n, 0));
+                    if ir_validate(cand) is [int] then (cand, st.cnt) else (f, 0)
+                }
+            }
+        },
+    },
+};
+
+/// Pass A: Nested-loop affine index strength reduction (`i * stride` LICM, 3-term reassociation, and 2D
+/// row-pointer hoisting `base + ((row_off + j) << k)` -> preheader `row_ptr = base + (row_off << k)`).
+v11_hoist_affine_row_ptr_fn(f: IrFunc) -> (IrFunc, int) = if f.cryptosafe { (f, 0) } else {
+    (f1, c1) = hoist_pure_affine_licm(f);
+    st = loop r {
+        initial .cur = f1;
+        initial .tot = c1;
+        initial .go = true;
+        while r < 6 && go;
+        (nf, did) = match ir_build_block_map(cur) {
+            #invalidIr -> (cur, 0),
+            vblk -> match ir_build_dom_tree(cur) {
+                #invalidIr -> (cur, 0),
+                dom -> {
+                    loops = v11_find_loops(cur, dom);
+                    lr = loop li {
+                        initial .cf = cur;
+                        initial .d = 0;
+                        while li < loops.len && d == 0;
+                        hit = match_affine_hit(cf, dom, vblk, loops[li]);
+                        if hit.found >= 0 {
+                            (wf, wd) = rewrite_affine_hit(cf, loops[li], hit);
+                            (cf', d') = (wf, wd);
+                        };
+                    };
+                    (lr.cf, lr.d)
+                },
+            },
+        };
+        (cur', tot', go') = (nf, tot + did, did > 0);
+    };
+    fin = if st.tot > 0 then v11_dce_pure_unused(st.cur) else st.cur;
+    (fin, st.tot)
+};
+
+// --- Pass B: Small Immutable Scalar-Struct / Tuple Scalarization + Dead-Field Load DCE ---
+
+local match_small_scalar_box(f: IrFunc, exts: ExtPool, fn_cnt: int, i: int) -> (int, bool, int, int) {
+    (op, cs, cl) = (gi(f.ops, i, -1), gi(f.a1, i, 0), gi(f.a2, i, 0));
+    if op != IR[#call] || gi(f.secret, i, 0) != 0 || cs < 0 || cl <= 0 || cs + cl > f.call_args.len {
+        (0, false, -1, -1)
+    } else {
+        nm = hc_ext_name(exts, fn_cnt, gi(f.a0, i, -1));
+        a0 = gi(f.call_args, cs, -1);
+        (k0, nw) = hc_const_i64(f, a0);
+        if nm == "s1_box_alloc" && cl == 2 {
+            (k1, pm) = hc_const_i64(f, gi(f.call_args, cs + 1, -1));
+            if k0 && nw >= 1 && nw <= K[#max_fields] && k1 && pm == 0 then (nw, false, -1, -1) else (
+                0,
+                false,
+                -1,
+                -1,
+            )
+        } else if nm == "s1_box_alloc_rc" && cl == 3 {
+            (k1, pm) = hc_const_i64(f, gi(f.call_args, cs + 1, -1));
+            (k2, im) = hc_const_i64(f, gi(f.call_args, cs + 2, -1));
+            if k0 && nw >= 1 && nw <= K[#max_fields] && k1 && pm == 0 && k2 && im == 0 then (
+                nw,
+                false,
+                -1,
+                -1,
+            ) else (0, false, -1, -1)
+        } else if nm == "zed_s1_alloc" && cl == 1 && k0 && nw >= 1 && nw <= K[#max_fields] {
+            (nw, false, -1, -1)
+        } else if nm == "s1_box_pair" && cl == 2 { (2, true, a0, gi(f.call_args, cs + 1, -1)) } else if nm
+            == "s1_box_pair_rc"
+            && cl == 3 {
+            (k2, enc) = hc_const_i64(f, gi(f.call_args, cs + 2, -1));
+            if k2 && enc == 0 then (2, true, a0, gi(f.call_args, cs + 1, -1)) else (0, false, -1, -1)
+        } else { (0, false, -1, -1) }
+    }
+}
+
+local try_plan_scalarize(
+    f: IrFunc,
+    dom: DomTree,
+    vblk: [int],
+    exts: ExtPool,
+    fn_cnt: int,
+    av: int,
+    nw: int,
+    is_pair: bool,
+    p0: int,
+    p1: int,
+) -> (bool, [int], [int]) {
+    (n, ab) = (f.ops.len, gi(vblk, av, -1));
+    sv0 = if is_pair then si(si(fill_ints(nw, -1), 0, p0), 1, p1) else fill_ints(nw, -1);
+    st0 = if is_pair then si(
+        si(fill_ints(nw, -1), 0, gi(f.types, p0, TY[#i64])),
+        1,
+        gi(f.types, p1, TY[#i64]),
+    ) else fill_ints(nw, -1);
+    si0 = if is_pair then si(si(fill_ints(nw, -1), 0, av), 1, av) else fill_ints(nw, -1);
+    sc = loop j {
+        initial .ok = true;
+        initial .sv = sv0;
+        initial .st = st0;
+        initial .sidx = si0;
+        initial .del = si(fill_ints(n, 0), av, 1);
+        initial .rep = fill_ints(n, -1);
+        initial .saw = fill_ints(nw, 0);
+        while j < n && ok;
+        (uses_v, in_ca) = v11_inst_uses_vreg(f, j, av);
+        if uses_v {
+            (op, u0, u1, u2) = (gi(f.ops, j, -1), gi(f.a0, j, -1), gi(f.a1, j, -1), gi(f.a2, j, -1));
+            im = gi(f.imm, j, 0);
+            slot = if im >= 0 && bitAnd(im, 7) == 0 then shr(im, 3) else -1;
+            is_st = (op == IR[#store_i64] || op == IR[#store_f64]) && u0 == av && u1 != av;
+            is_ld = (op == IR[#load_i64] || op == IR[#load_f64]) && u0 == av;
+            nm = if op == IR[#call] then hc_ext_name(exts, fn_cnt, u0) else "";
+            if is_st
+                && gi(vblk, j, -1) == ab
+                && slot >= 0
+                && slot < nw
+                && gi(sv, slot, -1) < 0
+                && gi(saw, slot, 0) == 0
+                && gi(f.secret, j, 0) == 0 {
+                sty = if op == IR[#store_f64] then TY[#f64] else TY[#i64];
+                (sv', st', sidx', del') = (
+                    si(sv, slot, u1),
+                    si(st, slot, sty),
+                    si(sidx, slot, j),
+                    si(del, j, 1),
+                );
+            } else if is_ld && slot >= 0 && slot < nw && gi(f.secret, j, 0) == 0 {
+                (val, lty) = (gi(sv, slot, -1), if op == IR[#load_f64] then TY[#f64] else TY[#i64]);
+                dok = val >= 0
+                    && gi(sidx, slot, n) < j
+                    && ir_dom_dominates(dom, ab, gi(vblk, j, -1))
+                    && gi(st, slot, -1) == lty;
+                if dok {
+                    (del', rep', saw') = (si(del, j, 1), si(rep, j, val), si(saw, slot, 1));
+                } else {
+                    ok' = false;
+                };
+            } else if op == IR[#call] && (nm == "s1_rc_dup" || nm == "s1_rc_drop") && u2 == 1 && in_ca {
+                del' = si(del, j, 1);
+            } else {
+                ok' = false;
+            };
+        };
+    };
+    (sc.ok, sc.del, sc.rep)
+}
+
+/// Pass B: Scalarizes non-escaping immutable `<= 4`-field zero-RC structs/tuples into SSA scalar vregs and
+/// eliminates dead field projection loads (`bvh_pbr_mis` `Vec3`/`Ray`, `fft_audio_eq` `Complex`).
+v11_scalarize_small_struct_fn(f: IrFunc, exts: ExtPool, fn_cnt: int) -> (IrFunc, int, int) = if f.cryptosafe {
+    (f, 0, 0)
+} else {
+    sc = loop r {
+        initial .cur = f;
+        initial .s_cnt = 0;
+        initial .go = true;
+        while r < 8 && go;
+        (nf, did) = match ir_build_block_map(cur) {
+            #invalidIr -> (cur, 0),
+            vblk -> match ir_build_dom_tree(cur) {
+                #invalidIr -> (cur, 0),
+                dom -> {
+                    n = cur.ops.len;
+                    sr = loop i {
+                        initial .cf = cur;
+                        initial .d = 0;
+                        while i < n && d == 0;
+                        (nw, is_p, p0, p1) = match_small_scalar_box(cur, exts, fn_cnt, i);
+                        if nw > 0 {
+                            (ok, del, rep) = try_plan_scalarize(
+                                cur,
+                                dom,
+                                vblk,
+                                exts,
+                                fn_cnt,
+                                i,
+                                nw,
+                                is_p,
+                                p0,
+                                p1,
+                            );
+                            if ok {
+                                cand = v11_apply_hoist_rep(cur, fill_ints(n, -1), rep, del);
+                                if ir_validate(cand) is [int] {
+                                    (cf', d') = (cand, 1);
+                                };
+                            };
+                        };
+                    };
+                    (sr.cf, sr.d)
+                },
+            },
+        };
+        (cur', s_cnt', go') = (nf, s_cnt + did, did > 0);
+    };
+    (f2, d_cnt) = v11_dce_dead_field_loads(sc.cur);
+    (f2, sc.s_cnt, d_cnt)
+};
+
+/// Runs all 4 fail-closed `v11` optimization passes on [f], skipping `@cryptosafe` functions verbatim.
+optimize_v11_loop_scalarize_licm_fn(f: IrFunc, exts: ExtPool, fn_cnt: int) -> (IrFunc, V11LoopScalStats) {
+    z = v11_loop_scal_stats_zero();
+    if f.cryptosafe { (f, z with { fns_scanned = 1, fns_skipped_cryptosafe = 1 }) } else {
+        (f1, sc_c, df_c) = v11_scalarize_small_struct_fn(f, exts, fn_cnt);
+        (f2, hdr_c) = v11_hoist_nested_arr_hdr_fn(f1, exts, fn_cnt);
+        (f3, aff_c) = v11_hoist_affine_row_ptr_fn(f2);
+        (f4, dm_c) = v11_narrow_const_divmod_fn(f3);
+        tot = sc_c + df_c + hdr_c + aff_c + dm_c;
+        st = V11LoopScalStats(
+            fns_scanned: 1,
+            fns_optimized: if tot > 0 then 1 else 0,
+            fns_skipped_cryptosafe: 0,
+            affine_ops_hoisted: aff_c,
+            structs_scalarized: sc_c,
+            dead_fields_elided: df_c,
+            divmods_narrowed: dm_c,
+            nested_hdr_loads_hoisted: hdr_c,
+        );
+        (f4, st)
+    }
+}
+
+/// Runs the standalone `v11` loop-scalarize-LICM-divmod pass over every function in [irs].
+optimize_v11_loop_scalarize_licm_workspace(irs: [IrFunc], exts: ExtPool) -> ([IrFunc], V11LoopScalStats) {
+    fc = irs.len;
+    st = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = v11_loop_scal_stats_zero();
+        while i < fc;
+        (nf, s) = optimize_v11_loop_scalarize_licm_fn(irs[i], exts, fc);
+        out*.push(nf);
+        tot' = v11_loop_scal_stats_add(tot, s);
+    };
+    (st.out, st.tot)
+}

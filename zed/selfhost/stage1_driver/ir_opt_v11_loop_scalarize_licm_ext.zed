@@ -1,0 +1,446 @@
+//! Extended sub-passes for `stage1_driver.ir_opt_v11_loop_scalarize_licm` (`PortCaps = []`):
+//! - Pass C (`v11_narrow_const_divmod_fn`): fail-closed non-negative `2^k` shift/mask and exact 64-bit
+//!   Barrett multiply-shift for odd primes (`q = 8380417`) when `0 <= x < 2^31`.
+//! - Pass D (`v11_hoist_nested_arr_hdr_fn`): multi-level nested-loop hoisting & CSE of read-only array length
+//!   (`0`), flat-tag (`-8`), and data-ptr (`16`) reloads. Skips `@cryptosafe` functions verbatim and fails
+//!   closed via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_validate};
+import lower_bigint.{IR_INT_CHECKED};
+import span.types.{span_int_to_dec};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like, ir_remap_inst};
+import stage1_driver.ir_opt_v10_hotspot_crush_helpers.{
+    hc_blk_term,
+    hc_build_preds,
+    hc_const_i64,
+    hc_ext_name,
+    hc_is_ro_call,
+};
+import stage1_driver.ir_opt_v11_loop_scalarize_licm_helpers.{
+    V11Loop,
+    v11_apply_hoist_rep,
+    v11_find_loops,
+    v11_push_i64,
+    v11_val_dom_pre,
+};
+import stage1_driver.lower_frames.{ExtPool};
+
+local V11_K = {
+    #u31 -> 2147483647,
+    #i63 -> 9223372036854775807,
+    #k_none -> 0,
+    #k_div1 -> 1,
+    #k_mod1 -> 2,
+    #k_p2_div -> 3,
+    #k_p2_mod -> 4,
+    #k_bar_div -> 5,
+    #k_bar_mod -> 6,
+};
+
+local struct DivModPlan { ks: [int], ds: [int], ms: [int], shs: [int], cnt: int }
+
+// --- Pass C: Fail-Closed Non-Negative Power-of-2 & Exact Barrett Constant `div`/`mod` Narrowing ---
+
+local pow2_k(d: int) -> int = if d < 2 || d > 1073741824 || bitAnd(d, d - 1) != 0 { -1 } else {
+    loop {
+        initial .v = d;
+        initial .k = 0;
+        while v > 1;
+        (v', k') = (shr(v, 1), k + 1);
+    }.k
+};
+
+/// Solves exact unsigned Barrett `(ok, mult, shift)` for `0 <= x <= xmax <= 2^31 - 1` and non-pow2
+/// `3 <= d <= 2^31 - 1` such that `shr(x * mult, shift) == x div d` with `x * mult <= 2^63 - 1`.
+v11_find_barrett_magic(d: int, xmax: int) -> (bool, int, int) {
+    if d < 3 || d > V11_K[#u31] || xmax < 0 || xmax > V11_K[#u31] { (false, 0, 0) } else {
+        st = loop {
+            initial .sh = 32;
+            initial .ok = false;
+            initial .bm = 0;
+            initial .bs = 0;
+            while sh <= 59 && !ok;
+            pow2 = shl(1, sh);
+            m = (pow2 + d - 1) div d;
+            r = m * d - pow2;
+            fp = xmax == 0 || m <= V11_K[#i63] div xmax;
+            fr = xmax == 0 || r == 0 || xmax <= (pow2 - 1) div r;
+            if fp && fr {
+                (ok', bm', bs') = (true, m, sh);
+            };
+            sh' = sh + 1;
+        };
+        (st.ok, st.bm, st.bs)
+    }
+}
+
+local prove_vreg_nonneg(f: IrFunc) -> ([int], [int]) {
+    (n, lim) = (f.ops.len, V11_K[#u31]);
+    st = loop i {
+        initial .nn = fill_ints(n, 0);
+        initial .hi = fill_ints(n, lim);
+        while i < n;
+        (op, im, sc) = (gi(f.ops, i, -1), gi(f.imm, i, 0), gi(f.secret, i, 0));
+        (u0, u1, u2) = (gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+        if sc == 0 && gi(f.types, i, TY[#i64]) == TY[#i64] {
+            if op == IR[#const_i64] && im >= 0 && im <= lim {
+                (nn', hi') = (si(nn, i, 1), si(hi, i, im));
+            } else if op == IR[#cmp] || op == IR[#fcmp] {
+                (nn', hi') = (si(nn, i, 1), si(hi, i, 1));
+            } else if op == IR[#and] && im == 0 {
+                (k0, c0) = hc_const_i64(f, u0);
+                (k1, c1) = hc_const_i64(f, u1);
+                if k1 && c1 >= 0 && c1 <= lim {
+                    (nn', hi') = (si(nn, i, 1), si(hi, i, c1));
+                } else if k0 && c0 >= 0 && c0 <= lim {
+                    (nn', hi') = (si(nn, i, 1), si(hi, i, c0));
+                };
+            } else if op == IR[#shr] && im == 0 {
+                (k1, c1) = hc_const_i64(f, u1);
+                if k1 && c1 >= 33 && c1 <= 63 {
+                    ub = shl(1, 64 - c1) - 1;
+                    (nn', hi') = (si(nn, i, 1), si(hi, i, if ub < lim then ub else lim));
+                } else if k1 && c1 >= 0 && c1 <= 63 && gi(nn, u0, 0) == 1 {
+                    (nn', hi') = (si(nn, i, 1), si(hi, i, shr(gi(hi, u0, lim), c1)));
+                };
+            } else if op == IR[#add]
+                && (im == 0 || im == IR_INT_CHECKED)
+                && gi(nn, u0, 0) == 1
+                && gi(nn, u1, 0) == 1 {
+                s = gi(hi, u0, lim) + gi(hi, u1, lim);
+                if s <= lim {
+                    (nn', hi') = (si(nn, i, 1), si(hi, i, s));
+                };
+            } else if op == IR[#select] && gi(nn, u1, 0) == 1 && gi(nn, u2, 0) == 1 {
+                (a, b) = (gi(hi, u1, lim), gi(hi, u2, lim));
+                (nn', hi') = (si(nn, i, 1), si(hi, i, if a >= b then a else b));
+            } else if op == IR[#mod] && (im == 0 || im == IR_INT_CHECKED) && gi(nn, u0, 0) == 1 {
+                (k1, d) = hc_const_i64(f, u1);
+                if k1 && d >= 1 && d <= lim {
+                    (nn', hi') = (si(nn, i, 1), si(hi, i, d - 1));
+                };
+            };
+        };
+    };
+    (st.nn, st.hi)
+}
+
+local query_guarded_bounds(
+    f: IrFunc,
+    dom: DomTree,
+    pc: [int],
+    sp: [int],
+    blk: int,
+    x: int,
+    nn0: bool,
+    hi0: int,
+) -> (bool, bool, int) {
+    lim = V11_K[#u31];
+    st = loop b {
+        initial .hlo = nn0;
+        initial .hhi = nn0;
+        initial .ub = hi0;
+        while b < f.num_blocks;
+        if b > 0 && gi(pc, b, 0) == 1 && ir_dom_dominates(dom, b, blk) {
+            p = gi(sp, b, -1);
+            ti = hc_blk_term(f, p);
+            if p >= 0 && gi(f.ops, ti, -1) == IR[#br_if] {
+                (tb, fb, cv) = (gi(f.a1, ti, -1), gi(f.a2, ti, -1), gi(f.a0, ti, -1));
+                if tb != fb && gi(f.ops, cv, -1) == IR[#cmp] && gi(f.a0, cv, -1) == x {
+                    (ck, cval) = hc_const_i64(f, gi(f.a1, cv, -1));
+                    (cc, is_t) = (gi(f.a2, cv, -1), b == tb);
+                    if ck && (is_t && cc == CC[#ge] && cval >= 0 || !is_t && cc == CC[#l] && cval >= 0) {
+                        hlo' = true;
+                    } else if ck && is_t && cc == CC[#b] && cval >= 1 && cval <= lim + 1 {
+                        (hlo', hhi', ub') = (true, true, if cval - 1 < ub then cval - 1 else ub);
+                    } else if ck && is_t && cc == CC[#l] && cval >= 1 && cval <= lim + 1 {
+                        (hhi', ub') = (true, if cval - 1 < ub then cval - 1 else ub);
+                    } else if ck && is_t && cc == CC[#le] && cval >= 0 && cval <= lim {
+                        (hhi', ub') = (true, if cval < ub then cval else ub);
+                    };
+                };
+            };
+        };
+    };
+    (st.hlo, st.hhi, st.ub)
+}
+
+local emit_narrow_divmod(a: IrFunc, kind: int, x: int, d: int, m: int, sh: int) -> IrFunc {
+    c0 = a.ops.len;
+    if kind == V11_K[#k_mod1] { v11_push_i64(a, IR[#const_i64], 0, 0, 0) } else if kind == V11_K[#k_p2_div] {
+        v11_push_i64(v11_push_i64(a, IR[#const_i64], 0, 0, sh), IR[#shr], x, c0, 0)
+    } else if kind == V11_K[#k_p2_mod] {
+        v11_push_i64(v11_push_i64(a, IR[#const_i64], 0, 0, d - 1), IR[#and], x, c0, 0)
+    } else if kind == V11_K[#k_bar_div] {
+        a1 = v11_push_i64(v11_push_i64(a, IR[#const_i64], 0, 0, m), IR[#const_i64], 0, 0, sh);
+        v11_push_i64(v11_push_i64(a1, IR[#mul], x, c0, 0), IR[#shr], c0 + 2, c0 + 1, 0)
+    } else {
+        a1 = v11_push_i64(v11_push_i64(a, IR[#const_i64], 0, 0, m), IR[#const_i64], 0, 0, sh);
+        a2 = v11_push_i64(a1, IR[#const_i64], 0, 0, d);
+        a3 = v11_push_i64(v11_push_i64(a2, IR[#mul], x, c0, 0), IR[#shr], c0 + 3, c0 + 1, 0);
+        v11_push_i64(v11_push_i64(a3, IR[#mul], c0 + 4, c0 + 2, 0), IR[#sub], x, c0 + 5, 0)
+    }
+}
+
+local dm_len(k: int) -> int = if k == V11_K[#k_none] || k == V11_K[#k_mod1] { 1 } else if k
+    == V11_K[#k_div1] { 0 } else if k == V11_K[#k_p2_div] || k == V11_K[#k_p2_mod] { 2 } else if k
+    == V11_K[#k_bar_div] { 4 } else { 7 };
+
+local plan_divmod_fn(f: IrFunc, vblk: [int], dom: DomTree) -> DivModPlan {
+    (n, lim) = (f.ops.len, V11_K[#u31]);
+    (nn, hi) = prove_vreg_nonneg(f);
+    (pc, sp) = hc_build_preds(f);
+    r = loop i {
+        initial .ks = fill_ints(n, 0);
+        initial .ds = fill_ints(n, 0);
+        initial .ms = fill_ints(n, 0);
+        initial .shs = fill_ints(n, 0);
+        initial .cnt = 0;
+        while i < n;
+        (op, im, sc) = (gi(f.ops, i, -1), gi(f.imm, i, 0), gi(f.secret, i, 0));
+        if (op == IR[#div] || op == IR[#mod])
+            && sc == 0
+            && (im == 0 || im == IR_INT_CHECKED)
+            && gi(f.types, i, TY[#i64]) == TY[#i64] {
+            (x, dv, blk) = (gi(f.a0, i, -1), gi(f.a1, i, -1), gi(vblk, i, -1));
+            (dk, d) = hc_const_i64(f, dv);
+            if dk && d >= 1 && d <= lim && x >= 0 && blk >= 0 {
+                (hlo, hhi, ub) = query_guarded_bounds(
+                    f,
+                    dom,
+                    pc,
+                    sp,
+                    blk,
+                    x,
+                    gi(nn, x, 0) == 1,
+                    gi(hi, x, lim),
+                );
+                pk = pow2_k(d);
+                (k, bm, bs) = if d == 1 && hlo && hhi {
+                    (if op == IR[#div] then V11_K[#k_div1] else V11_K[#k_mod1], 0, 0)
+                } else if pk >= 1 && hlo && (im == 0 || hhi) {
+                    (if op == IR[#div] then V11_K[#k_p2_div] else V11_K[#k_p2_mod], 0, pk)
+                } else if pk < 0 && hlo && hhi && ub <= lim {
+                    (ok, m, sh) = v11_find_barrett_magic(d, ub);
+                    if ok { (if op == IR[#div] then V11_K[#k_bar_div] else V11_K[#k_bar_mod], m, sh) } else {
+                        (0, 0, 0)
+                    }
+                } else { (0, 0, 0) };
+                if k != 0 {
+                    (ks', ds', ms', shs', cnt') = (
+                        si(ks, i, k),
+                        si(ds, i, d),
+                        si(ms, i, bm),
+                        si(shs, i, bs),
+                        cnt + 1,
+                    );
+                };
+            };
+        };
+    };
+    DivModPlan(ks: r.ks, ds: r.ds, ms: r.ms, shs: r.shs, cnt: r.cnt)
+}
+
+local rewrite_divmod_fn(f: IrFunc, pl: DivModPlan) -> IrFunc {
+    n = f.ops.len;
+    vm = loop i {
+        initial .m = fill_ints(n, -1);
+        initial .cur = 0;
+        while i < n;
+        (k, el) = (gi(pl.ks, i, 0), dm_len(gi(pl.ks, i, 0)));
+        nv = if k == V11_K[#k_div1] then gi(m, gi(f.a0, i, 0), 0) else cur + el - 1;
+        (m', cur') = (si(m, i, nv), cur + el);
+    }.m;
+    loop b {
+        initial .acc = ir_empty_like(f);
+        while b < f.num_blocks;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        a2 = loop j {
+            initial .a = acc;
+            while j < bl;
+            idx = bs + j;
+            k = gi(pl.ks, idx, 0);
+            if k == V11_K[#k_none] {
+                a' = ir_remap_inst(f, idx, vm, 0, f.num_blocks, false, a);
+            } else if k != V11_K[#k_div1] {
+                a' = emit_narrow_divmod(
+                    a,
+                    k,
+                    gi(vm, gi(f.a0, idx, 0), 0),
+                    gi(pl.ds, idx, 1),
+                    gi(pl.ms, idx, 0),
+                    gi(pl.shs, idx, 0),
+                );
+            };
+        }.a;
+        acc' = a2 with {
+            num_blocks = a2.num_blocks + 1,
+            block_start = a2.block_start.push(ns),
+            block_len = a2.block_len.push(a2.ops.len - ns),
+        };
+    }.acc
+}
+
+/// Pass C: Fail-closed constant-modulus & power-of-2 non-negative `div`/`mod` narrowing (`2^k` -> shift/mask,
+/// odd primes such as Dilithium `q = 8380417` -> exact 64-bit Barrett multiply-shift when `0 <= x < 2^31`).
+v11_narrow_const_divmod_fn(f: IrFunc) -> (IrFunc, int) = if f.cryptosafe { (f, 0) } else {
+    match ir_build_block_map(f) {
+        #invalidIr -> (f, 0),
+        vblk -> match ir_build_dom_tree(f) {
+            #invalidIr -> (f, 0),
+            dom -> {
+                pl = plan_divmod_fn(f, vblk, dom);
+                if pl.cnt == 0 { (f, 0) } else {
+                    cand = rewrite_divmod_fn(f, pl);
+                    if ir_validate(cand) is [int] then (cand, pl.cnt) else (f, 0)
+                }
+            },
+        },
+    }
+};
+
+// --- Pass D: Multi-Level Nested-Loop Array-Length, Flat-Tag & Data-Ptr Reload Hoisting ---
+
+local is_flat_data_ptr(f: IrFunc, v: int) -> bool {
+    op = gi(f.ops, v, -1);
+    if op == IR[#load_i64] && gi(f.imm, v, 0) == 16 { true } else if op == IR[#add] {
+        (u0, u1) = (gi(f.a0, v, -1), gi(f.a1, v, -1));
+        gi(f.ops, u0, -1) == IR[#load_i64] && gi(f.imm, u0, 0) == 16
+            || gi(f.ops, u1, -1) == IR[#load_i64] && gi(f.imm, u1, 0) == 16
+    } else { false }
+}
+
+local loop_has_hdr_clobber(f: IrFunc, exts: ExtPool, fn_cnt: int, lp: V11Loop) -> bool = loop b {
+    initial .bad = false;
+    while b < f.num_blocks && !bad;
+    if gi(lp.body, b, 0) == 1 {
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        bad' = loop k {
+            initial .cl = false;
+            while k < bl && !cl;
+            idx = bs + k;
+            op = gi(f.ops, idx, -1);
+            if op == IR[#call] || op == IR[#call_word] {
+                nm = hc_ext_name(exts, fn_cnt, gi(f.a0, idx, -1));
+                cl' = !hc_is_ro_call(f, exts, fn_cnt, idx) && nm != "s1_rc_dup";
+            } else if op == IR[#call_indirect] || op == IR[#tail_call] || op == IR[#tail_call_indirect] {
+                cl' = true;
+            } else if op == IR[#store_i64] || op == IR[#store_f64] {
+                cl' = !is_flat_data_ptr(f, gi(f.a0, idx, -1));
+            };
+        }.cl;
+    };
+}.bad;
+
+local ptr_nonnull_at(f: IrFunc, dom: DomTree, vblk: [int], pc: [int], sp: [int], ptr: int, pre: int) -> bool {
+    ti_p = hc_blk_term(f, pre);
+    has_ld = loop i {
+        initial .ok = false;
+        while i < f.ops.len && !ok;
+        (op, ib) = (gi(f.ops, i, -1), gi(vblk, i, -1));
+        if (op == IR[#load_i64] || op == IR[#load_f64])
+            && gi(f.a0, i, -1) == ptr
+            && ib >= 0
+            && ib <= pre
+            && i < ti_p
+            && ir_dom_dominates(dom, ib, pre) {
+            ok' = true;
+        };
+    }.ok;
+    if has_ld { true } else {
+        loop b {
+            initial .ok = false;
+            while b < f.num_blocks && !ok;
+            if b > 0 && gi(pc, b, 0) == 1 && ir_dom_dominates(dom, b, pre) {
+                p = gi(sp, b, -1);
+                ti = hc_blk_term(f, p);
+                if p >= 0 && gi(f.ops, ti, -1) == IR[#br_if] {
+                    (tb, fb, cv) = (gi(f.a1, ti, -1), gi(f.a2, ti, -1), gi(f.a0, ti, -1));
+                    is_t = b == tb;
+                    if tb != fb {
+                        if is_t && cv == ptr {
+                            ok' = true;
+                        } else if gi(f.ops, cv, -1) == IR[#cmp] && gi(f.a0, cv, -1) == ptr {
+                            (k1, c1) = hc_const_i64(f, gi(f.a1, cv, -1));
+                            cc = gi(f.a2, cv, -1);
+                            ok' = k1 && c1 == 0 && (is_t && cc == CC[#ne] || !is_t && cc == CC[#e]);
+                        };
+                    };
+                };
+            };
+        }.ok
+    }
+}
+
+/// Pass D: Hoists and deduplicates invariant array length (`0`), flat-tag (`-8`), and data-ptr (`16`) loads
+/// out of ALL nested non-mutating loops to the outermost safe preheader.
+v11_hoist_nested_arr_hdr_fn(f: IrFunc, exts: ExtPool, fn_cnt: int) -> (IrFunc, int) = if f.cryptosafe {
+    (f, 0)
+} else {
+    match ir_build_block_map(f) {
+        #invalidIr -> (f, 0),
+        vblk -> match ir_build_dom_tree(f) {
+            #invalidIr -> (f, 0),
+            dom -> {
+                loops = v11_find_loops(f, dom);
+                if loops.len == 0 { (f, 0) } else {
+                    (pc, sp) = hc_build_preds(f);
+                    clobs = for lp in loops { if loop_has_hdr_clobber(f, exts, fn_cnt, lp) then 1 else 0 };
+                    n = f.ops.len;
+                    st = loop i {
+                        initial .hoist = fill_ints(n, -1);
+                        initial .rep = fill_ints(n, -1);
+                        initial .dead = fill_ints(n, 0);
+                        initial .seen: Map(Utf8String, int) = Map();
+                        initial .cnt = 0;
+                        while i < n;
+                        (op, im, sc) = (gi(f.ops, i, -1), gi(f.imm, i, 0), gi(f.secret, i, 0));
+                        if op == IR[#load_i64] && sc == 0 && (im == -8 || im == 0 || im == 16) {
+                            (arr, ib) = (gi(f.a0, i, -1), gi(vblk, i, -1));
+                            dst = loop li {
+                                initial .best = -1;
+                                while li < loops.len && best < 0;
+                                lp = loops[li];
+                                if gi(lp.body, ib, 0) == 1
+                                    && gi(clobs, li, 1) == 0
+                                    && v11_val_dom_pre(dom, vblk, f, arr, lp.pre)
+                                    && ptr_nonnull_at(f, dom, vblk, pc, sp, arr, lp.pre) {
+                                    best' = lp.pre;
+                                };
+                            }.best;
+                            if dst >= 0 {
+                                key = span_int_to_dec(dst)
+                                    ++ ":"
+                                    ++ span_int_to_dec(arr)
+                                    ++ ":"
+                                    ++ span_int_to_dec(im);
+                                match seen.get(key) {
+                                    #notFound -> {
+                                        (hoist', seen', cnt') = (
+                                            si(hoist, i, dst),
+                                            seen.set(key, i),
+                                            cnt + 1,
+                                        );
+                                    },
+                                    prev -> {
+                                        (rep', dead', cnt') = (si(rep, i, prev), si(dead, i, 1), cnt + 1);
+                                    },
+                                };
+                            };
+                        };
+                    };
+                    if st.cnt == 0 { (f, 0) } else {
+                        cand = v11_apply_hoist_rep(f, st.hoist, st.rep, st.dead);
+                        if ir_validate(cand) is [int] then (cand, st.cnt) else (f, 0)
+                    }
+                }
+            },
+        },
+    }
+};
