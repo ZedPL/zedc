@@ -1,0 +1,499 @@
+//! Unit, boundary, and positive/negative-control tests for v2 exact-liveness machine superopt (DSE/DCE/STLF/
+//! coalescing/fusion), cold-block island sinking, branch-site threading/unsorted reloc remapping, IR superopt
+//! v2, and static natural-loop/cold-dominated PGO layout (`PortCaps = []`).
+
+PortCaps = [];
+
+import branch_relax.{X64BrSite, x64_prune_branch_sites};
+import bytes_util.{EXT_OP, append_ints, fill_ints, gi, push_u32, si};
+import encode.{encode_inst};
+import inst.{CC, OP, REG, X64Inst, inst_mem, inst_ri, inst_rr, mk_inst};
+import ir.{IR, IrFunc, RegAllocPlan, TY};
+import ir_validate.{ir_validate};
+import isa_tiers.{TIER_BASELINE_MASK};
+import lower_bigint.{BI_RELOC};
+import mach_relax.{finalize_branch_fixups, mach_relax_fixups, x64_sink_cold_blocks};
+import mop_checks.{decode_with_pcs};
+import mop_verify.{verify_machine_code};
+import pgo_func_layout.{pgo_apply_static_hot_cold_layout, pgo_static_hot_cold_loop_order};
+import pipeline.{compile_and_verify_fn};
+import superopt.{x64_lower_mul_const};
+import superopt_peephole_core.{analyze_x64_superopt_core, try_lower_x64_superopt_core};
+import x64_abi_consts.{ABI};
+import x64_enc_consts.{OPC, OPC_0F, PFX};
+import x64_peephole.{X64PeepOut, peep_build_pin_info, peep_decode_with_pcs};
+import x64_superopt_mach.{build_real_tgts, compute_mach_liveness, is_slot_dead};
+
+local enc_seq(insts: [X64Inst]) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < insts.len;
+    b = encode_inst(insts[i]) else #invalidInst -> @sentinel [];
+    out' = append_ints(out, b);
+}.out;
+
+local dec_ins(code: [int]) -> [X64Inst] = match decode_with_pcs(code) { #decodeError -> [], ds -> ds.insts };
+
+local cnt_op(ins: [X64Inst], op: int) -> int = loop i {
+    initial .c = 0;
+    while i < ins.len;
+    c' = c + (if ins[i].op == op then 1 else 0);
+}.c;
+
+local verify_raw(code: [int], rel_offs: [int], cs: bool) -> bool = match verify_machine_code(
+    code,
+    rel_offs,
+    TIER_BASELINE_MASK,
+    cs,
+    0,
+    0,
+) {
+    (#decodeError | #isaViolation | #meetsViolation | #ctViolation) -> false,
+    r -> r.inst_count > 0,
+};
+
+local wrap_frame(body: [X64Inst]) -> [X64Inst] {
+    pre = [
+        mk_inst(OP[#push_r], 0, REG[#rbp], 0, 0, 0, 0, 0),
+        inst_rr(OP[#mov_rr], REG[#rbp], REG[#rsp]),
+        inst_ri(OP[#sub_ri], REG[#rsp], 32),
+    ];
+    epi = [
+        inst_ri(OP[#add_ri], REG[#rsp], 32),
+        mk_inst(OP[#pop_r], REG[#rbp], 0, 0, 0, 0, 0, 0),
+        mk_inst(OP[#ret], 0, 0, 0, 0, 0, 0, 0),
+    ];
+    s1 = loop i {
+        initial .a = pre;
+        while i < body.len;
+        a*.push(body[i]);
+    }.a;
+    loop i {
+        initial .a = s1;
+        while i < epi.len;
+        a*.push(epi[i]);
+    }.a
+}
+
+local run_opt_raw(insts: [X64Inst]) -> [int] | #fail = match finalize_branch_fixups(
+    true,
+    enc_seq(insts),
+    [0],
+    [],
+    [],
+    [],
+) {
+    #invalidIr -> #fail,
+    (code, _) -> code,
+};
+
+/// Verifies exact CFG liveness DSE/DCE positive controls and escape/live-slot negative controls.
+test_liveness_dse_dce_and_escape_neg() -> bool {
+    // Positive: dead [rbp-8] store + dead movabs r10 + self-mov eliminated; live mov eax, 7 shortened.
+    pos_body = [
+        inst_mem(OP[#store_mem], REG[#rbp], REG[#rdi], -8),
+        inst_ri(OP[#movabs], REG[#r10], 123456789),
+        inst_rr(OP[#mov_rr], REG[#rsi], REG[#rsi]),
+        inst_ri(OP[#mov_ri32], REG[#rax], 7),
+    ];
+    pos_ok = match run_opt_raw(wrap_frame(pos_body)) {
+        #fail -> false,
+        code -> {
+            ins = dec_ins(code);
+            cnt_op(ins, OP[#store_mem]) == 0
+                && cnt_op(ins, OP[#movabs]) == 0
+                && cnt_op(ins, OP[#mov_eax_imm32]) == 1
+                && verify_raw(code, [], false)
+        },
+    };
+    // Negative control 1: [rbp-8] address escapes via `lea r11, [rbp-8]` -> lv.esc=true, store preserved!
+    esc_ins = wrap_frame(
+        [
+            inst_mem(OP[#store_mem], REG[#rbp], REG[#rdi], -8),
+            inst_mem(OP[#lea_mem], REG[#r11], REG[#rbp], -8),
+            inst_mem(OP[#load_mem], REG[#rax], REG[#r11], 0),
+        ],
+    );
+    esc_code = enc_seq(esc_ins);
+    ds = peep_decode_with_pcs(esc_code);
+    u_esc = X64PeepOut(
+        code: esc_code,
+        lbl_offs: [0],
+        fix_offs: [],
+        fix_blks: [],
+        rel_offs: [],
+        insts_saved: 0,
+    );
+    pi = peep_build_pin_info(ds, u_esc.lbl_offs, [], []);
+    lv = compute_mach_liveness(ds, pi, u_esc, build_real_tgts(ds, u_esc, pi.inline_tgt));
+    esc_neg_ok = lv.esc
+        && !is_slot_dead(lv, 3, -8)
+        && match run_opt_raw(esc_ins) { #fail -> false, code -> cnt_op(dec_ins(code), OP[#store_mem]) == 1 };
+    // Negative control 2: live GPR in rax at ret MUST NOT be DCE'd.
+    live_ok = match run_opt_raw(wrap_frame([inst_ri(OP[#movabs], REG[#rax], 9876543210)])) {
+        #fail -> false,
+        code -> cnt_op(dec_ins(code), OP[#movabs]) == 1 && verify_raw(code, [], false),
+    };
+    pos_ok && esc_neg_ok && live_ok
+}
+
+/// Verifies general `[base+disp]` STLF (GPR + XMM), heap alias invalidation, and call cache flush.
+test_stlf_general_and_alias_controls() -> bool {
+    // Positive: heap [rdi+16] store->load forwards to mov, XMM [rbp-16] redundant store/load drops.
+    pos_ins = wrap_frame(
+        [
+            inst_mem(OP[#store_mem], REG[#rdi], REG[#rsi], 16),
+            inst_mem(OP[#load_mem], REG[#rax], REG[#rdi], 16),
+            inst_mem(OP[#movsd_store], REG[#rbp], 1, -16),
+            inst_mem(OP[#movsd_load], 0, REG[#rbp], -16),
+            inst_mem(OP[#movsd_store], REG[#rbp], 1, -16),
+            inst_rr(OP[#addsd], 0, 1),
+        ],
+    );
+    pos_ok = match run_opt_raw(pos_ins) {
+        #fail -> false,
+        code -> {
+            ins = dec_ins(code);
+            cnt_op(ins, OP[#load_mem]) == 0
+                && cnt_op(ins, OP[#movsd_load]) == 0
+                && cnt_op(ins, OP[#movsd_store]) == 0
+                && verify_raw(code, [], false)
+        },
+    };
+    // Negative control: unknown heap store `[rdx+16]` MAY alias `[rdi+16]` -> load MUST remain!
+    alias_ins = wrap_frame(
+        [
+            inst_mem(OP[#store_mem], REG[#rdi], REG[#rsi], 16),
+            inst_mem(OP[#store_mem], REG[#rdx], REG[#rcx], 16),
+            inst_mem(OP[#load_mem], REG[#rax], REG[#rdi], 16),
+        ],
+    );
+    alias_neg_ok = match run_opt_raw(alias_ins) {
+        #fail -> false,
+        code -> cnt_op(dec_ins(code), OP[#load_mem]) == 1 && verify_raw(code, [], false),
+    };
+    // Negative controls: partial-register `setcc` & conditional `cmovcc` MUST prune STLF cache on dst!
+    setcc_clob = wrap_frame(
+        [
+            inst_mem(OP[#store_mem], REG[#rbp], REG[#rax], -8),
+            inst_rr(OP[#cmp_rr], REG[#rdi], REG[#rsi]),
+            mk_inst(OP[#setcc], REG[#rax], 0, 0, 0, CC[#e], 0, 0),
+            inst_rr(OP[#movzx_r64_r8], REG[#r9], REG[#rax]),
+            inst_mem(OP[#load_mem], REG[#r10], REG[#rbp], -8),
+            inst_rr(OP[#and_rr], REG[#r9], REG[#r10]),
+            inst_rr(OP[#mov_rr], REG[#rax], REG[#r9]),
+        ],
+    );
+    cmov_clob = wrap_frame(
+        [
+            inst_mem(OP[#store_mem], REG[#rbp], REG[#rax], -8),
+            inst_rr(OP[#cmp_rr], REG[#rdi], REG[#rsi]),
+            mk_inst(OP[#cmovcc], REG[#rax], REG[#rdx], 0, 0, CC[#e], 0, 0),
+            inst_mem(OP[#load_mem], REG[#r10], REG[#rbp], -8),
+            inst_rr(OP[#add_rr], REG[#rax], REG[#r10]),
+        ],
+    );
+    clob_neg_ok = [setcc_clob, cmov_clob].all(
+        seq -> match run_opt_raw(seq) {
+            #fail -> false,
+            code -> {
+                ins = dec_ins(code);
+                cnt_op(ins, OP[#store_mem]) == 1
+                    && cnt_op(ins, OP[#load_mem]) == 1
+                    && verify_raw(code, [], false)
+            },
+        },
+    );
+    pos_ok && alias_neg_ok && clob_neg_ok
+}
+
+/// Verifies `setcc+jcc` fusion, `imul->lea/shl`, `lea+add`, shift merge, spill-swap, and back-coalesce.
+test_mach_rewrites_and_coalesce() -> bool {
+    // Positive 1: imul by 5 -> lea_sib; lea+add -> folded lea; shl+shl -> single shl; back-coalesce!
+    alg_ins = wrap_frame(
+        [
+            inst_ri(OP[#mov_ri32], REG[#r10], 5),
+            inst_rr(OP[#imul_rr], REG[#rdi], REG[#r10]),
+            inst_mem(OP[#lea_mem], REG[#r11], REG[#rdi], 8),
+            inst_ri(OP[#add_ri], REG[#r11], 16),
+            inst_ri(OP[#shl_ri], REG[#r11], 2),
+            inst_ri(OP[#shl_ri], REG[#r11], 3),
+            inst_rr(OP[#mov_rr], REG[#rax], REG[#r11]),
+        ],
+    );
+    alg_ok = match run_opt_raw(alg_ins) {
+        #fail -> false,
+        code -> {
+            ins = dec_ins(code);
+            cnt_op(ins, OP[#imul_rr]) == 0
+                && cnt_op(ins, EXT_OP[#lea_sib]) == 1
+                && cnt_op(ins, OP[#shl_ri]) == 1
+                && cnt_op(ins, OP[#add_ri]) == 1
+                && verify_raw(code, [], false)
+        },
+    };
+    // Negative control: `r10` (mul const 5) is STILL live into `add rax, r10` -> MUST keep `mov r10, 5`!
+    live_c_ins = wrap_frame(
+        [
+            inst_ri(OP[#mov_ri32], REG[#r10], 5),
+            inst_rr(OP[#imul_rr], REG[#rdi], REG[#r10]),
+            inst_rr(OP[#mov_rr], REG[#rax], REG[#rdi]),
+            inst_rr(OP[#add_rr], REG[#rax], REG[#r10]),
+        ],
+    );
+    live_c_neg = match run_opt_raw(live_c_ins) {
+        #fail -> false,
+        code -> cnt_op(dec_ins(code), OP[#imul_rr]) == 1 && verify_raw(code, [], false),
+    };
+    // Positive 2: `setl r10; movzx r10, r10; test r10, r10; je L_end` -> fused `jge L_end`!
+    b0 = enc_seq(
+        [
+            inst_rr(OP[#cmp_rr], REG[#rdi], REG[#rsi]),
+            mk_inst(OP[#setcc], REG[#r10], 0, 0, 0, CC[#l], 0, 0),
+            inst_rr(OP[#movzx_r64_r8], REG[#r10], REG[#r10]),
+            inst_rr(OP[#test_rr], REG[#r10], REG[#r10]),
+        ],
+    );
+    b1 = append_ints(b0, push_u32([PFX[#esc_0f], OPC_0F[#jcc_rel32_base] + CC[#e]], 0));
+    fix_o = b1.len - 4;
+    b2 = append_ints(b1, enc_seq([inst_ri(OP[#mov_ri32], REG[#rax], 1)]));
+    end_o = b2.len;
+    raw_sf = append_ints(b2, enc_seq([mk_inst(OP[#ret], 0, 0, 0, 0, 0, 0, 0)]));
+    sf_ok = match finalize_branch_fixups(true, raw_sf, [0, end_o], [fix_o], [1], []) {
+        #invalidIr -> false,
+        (code, _) -> {
+            ins = dec_ins(code);
+            cnt_op(ins, OP[#setcc]) == 0
+                && cnt_op(ins, OP[#test_rr]) == 0
+                && cnt_op(ins, OP[#jcc_rel32]) == 1
+                && verify_raw(code, [], false)
+        },
+    };
+    // Positive 3: commutative spill-swap eliminates redundant reload from `[rbp-8]` while keeping slot live.
+    sw_ins = wrap_frame(
+        [
+            inst_mem(OP[#store_mem], REG[#rbp], REG[#rdi], -16),
+            inst_mem(OP[#store_mem], REG[#rbp], REG[#rsi], -8),
+            inst_mem(OP[#load_mem], REG[#rsi], REG[#rbp], -16),
+            inst_mem(OP[#load_mem], REG[#r10], REG[#rbp], -8),
+            inst_rr(OP[#add_rr], REG[#rsi], REG[#r10]),
+            inst_mem(OP[#load_mem], REG[#rax], REG[#rbp], -8),
+            inst_rr(OP[#add_rr], REG[#rax], REG[#rsi]),
+        ],
+    );
+    sw_ok = match run_opt_raw(sw_ins) {
+        #fail -> false,
+        code -> {
+            ins = dec_ins(code);
+            cnt_op(ins, OP[#load_mem]) <= 1 && verify_raw(code, [], false)
+        },
+    };
+    alg_ok && live_c_neg && sf_ok && sw_ok
+}
+
+/// Verifies `x64_sink_cold_blocks`, jump-chain threading, and unsorted `rel_offs` remapping.
+test_cold_sink_threading_and_unsorted_relocs() -> bool {
+    // Build prologue + jcc -> cold call island (reloc) + hot jmp -> join epilogue.
+    pre = enc_seq(
+        [
+            mk_inst(OP[#push_r], 0, REG[#rbp], 0, 0, 0, 0, 0),
+            inst_rr(OP[#mov_rr], REG[#rbp], REG[#rsp]),
+            inst_ri(OP[#sub_ri], REG[#rsp], 16),
+            inst_rr(OP[#test_rr], REG[#rdi], REG[#rdi]),
+        ],
+    );
+    p_jcc = append_ints(pre, push_u32([PFX[#esc_0f], OPC_0F[#jcc_rel32_base] + CC[#e]], 0));
+    fix_c = p_jcc.len - 4;
+    hot_o = p_jcc.len;
+    p_hot = append_ints(
+        append_ints(p_jcc, enc_seq([inst_ri(OP[#mov_eax_imm32], REG[#rax], 1)])),
+        push_u32([OPC[#jmp_rel32]], 0),
+    );
+    fix_j = p_hot.len - 4;
+    cold_o = p_hot.len;
+    p_call = append_ints(p_hot, push_u32([232], 0));
+    rel_c = p_call.len - 4;
+    p_cold = append_ints(p_call, enc_seq([inst_ri(OP[#add_ri], REG[#rax], 2)]));
+    join_o = p_cold.len;
+    raw = append_ints(
+        p_cold,
+        enc_seq(
+            [
+                inst_ri(OP[#add_ri], REG[#rsp], 16),
+                mk_inst(OP[#pop_r], REG[#rbp], 0, 0, 0, 0, 0, 0),
+                mk_inst(OP[#ret], 0, 0, 0, 0, 0, 0, 0),
+            ],
+        ),
+    );
+    u_in = X64PeepOut(
+        code: raw,
+        lbl_offs: [0, hot_o, cold_o, join_o],
+        fix_offs: [fix_c, fix_j],
+        fix_blks: [2, 3],
+        rel_offs: [rel_c],
+        insts_saved: 0,
+    );
+    u_sk = x64_sink_cold_blocks(u_in);
+    sink_pos_ok = u_sk.insts_saved == 1
+        && gi(u_sk.rel_offs, 0, -1) > rel_c
+        && match mach_relax_fixups(u_sk.code, u_sk.lbl_offs, u_sk.fix_offs, u_sk.fix_blks, u_sk.rel_offs) {
+            #invalidIr -> false,
+            rx -> rx.bytes_saved > 0
+                && gi(rx.reloc_offs, 0, -1) > 0
+                && verify_raw(rx.code, rx.reloc_offs, false),
+        };
+    // Negative control: branchless (no jcc) function is strictly skipped by x64_sink_cold_blocks.
+    bl_code = enc_seq(wrap_frame([inst_ri(OP[#mov_eax_imm32], REG[#rax], 42)]));
+    u_bl = X64PeepOut(code: bl_code, lbl_offs: [0], fix_offs: [], fix_blks: [], rel_offs: [], insts_saved: 0);
+    sink_neg_ok = x64_sink_cold_blocks(u_bl).insts_saved == 0;
+    // Branch-site jump-chain threading + jcc(L); jmp(L) fold + unsorted rel_offs binary-search remap.
+    sites = [
+        X64BrSite(s: 0, e: 6, j: 1, c: CC[#e], b: 1, t: 11, drop: false),
+        X64BrSite(s: 6, e: 11, j: 0, c: 0, b: 2, t: 16, drop: false),
+        X64BrSite(s: 11, e: 16, j: 0, c: 0, b: 2, t: 16, drop: false),
+    ];
+    (ps, dsav) = x64_prune_branch_sites(sites, 20);
+    thread_ok = ps[0].t == 16 && ps[0].drop && ps[2].drop && dsav == 11;
+    c0 = push_u32([OPC[#jmp_rel32]], 0);
+    c1 = append_ints(c0.push(OPC[#nop]), push_u32([PFX[#esc_0f], OPC_0F[#jcc_rel32_base] + CC[#ne]], 0));
+    raw_u = c1.push(OPC[#nop]).push(OPC[#ret]);
+    unsorted_ok = match mach_relax_fixups(raw_u, [0, 5, 12, 13], [1, 8], [1, 3], [13, 5]) {
+        #invalidIr -> false,
+        rx -> gi(rx.reloc_offs, 0, -1) == 4
+            && gi(rx.reloc_offs, 1, -1) == 0
+            && verify_raw(rx.code, [], false),
+    };
+    sink_pos_ok && sink_neg_ok && thread_ok && unsorted_ok
+}
+
+/// Verifies IR superopt v2 rules, static natural-loop/cold-dominated PGO layout, and `@cryptosafe` skip.
+test_ir_superopt_v2_and_static_pgo() -> bool {
+    // Extended LEA+SHL mul constants (192, 288, 320, 576).
+    mul_ext_ok = [192, 288, 320, 576].all(
+        k -> match x64_lower_mul_const(REG[#rax], REG[#rdi], k) {
+            (#noMatch | #invalidInst) -> false,
+            b -> b.len > 0 && verify_raw(append_ints(b, [OPC[#ret]]), [], false),
+        },
+    );
+    // IR superopt v2: (a+b)-c -> lea_sib, neg(neg(x)), and-combine, shl-combine, cmp(x,x), checked neg ctrl.
+    ops = [
+        IR[#param],
+        IR[#param],
+        IR[#const_i64],
+        IR[#const_i64],
+        IR[#const_i64],
+        IR[#add],
+        IR[#neg],
+        IR[#and],
+        IR[#shl],
+        IR[#neg],
+        IR[#const_i64],
+    ];
+    a0 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    a1 = [0, 0, 0, 0, 0, 1, 0, 3, 2, 0, 0];
+    imm = [0, 1, 3, 255, 15, 0, 0, 0, 0, BI_RELOC[#ir_int_checked], 2];
+    fn = IrFunc(
+        cryptosafe: false,
+        host_features: TIER_BASELINE_MASK,
+        num_blocks: 1,
+        block_start: [0],
+        block_len: [ops.len],
+        ops:,
+        types: fill_ints(ops.len, TY[#i64]),
+        a0:,
+        a1:,
+        a2: fill_ints(ops.len, 0),
+        imm:,
+        secret: fill_ints(ops.len, 0),
+        call_args: [],
+        phi_dsts: [],
+        phi_srcs: [],
+    );
+    ra = RegAllocPlan(
+        vreg_reg: si(si(si(fill_ints(ops.len, REG[#rbx]), 0, REG[#r12]), 1, REG[#r13]), 10, REG[#r14]),
+        vreg_spill: fill_ints(ops.len, -1),
+        callee_regs: [REG[#rbx], REG[#r12], REG[#r13], REG[#r14]],
+        callee_count: 4,
+        spill_slots: 0,
+        max_out_stack: 0,
+        sub_rsp: 8,
+    );
+    ana = analyze_x64_superopt_core(fn, fill_ints(ops.len, 0));
+    ir_sopt_ok = try_lower_x64_superopt_core([], fn, ra, ana, 10, IR[#sub], 5, 2, 0) is not #noMatch
+        && try_lower_x64_superopt_core([], fn, ra, ana, 10, IR[#neg], 6, 0, 0) is not #noMatch
+        && try_lower_x64_superopt_core([], fn, ra, ana, 10, IR[#and], 7, 4, 0) is not #noMatch
+        && try_lower_x64_superopt_core([], fn, ra, ana, 10, IR[#shl], 8, 2, 0) is not #noMatch
+        && try_lower_x64_superopt_core([], fn, ra, ana, 10, IR[#cmp], 0, 0, CC[#e]) is not #noMatch
+        && try_lower_x64_superopt_core([], fn, ra, ana, 10, IR[#neg], 9, 0, 0) is #noMatch;
+    // Static natural-loop + cold-dominated tail layout: b0 -> b1(hdr) -> {b4(body) -> {b1, b5(hot exit)},
+    // b2(cold call) -> b3(cold-dom ret)}. Both b2 & b3 sink to tail; @cryptosafe stays identity!
+    mk_lfn = cs -> IrFunc(
+        cryptosafe: cs,
+        host_features: TIER_BASELINE_MASK,
+        num_blocks: 6,
+        block_start: [0, 3, 5, 7, 8, 11],
+        block_len: [3, 2, 2, 1, 3, 1],
+        ops: [
+            IR[#param],
+            IR[#const_i64],
+            IR[#jmp],
+            IR[#cmp],
+            IR[#br_if],
+            IR[#call],
+            IR[#jmp],
+            IR[#ret],
+            IR[#sub],
+            IR[#cmp],
+            IR[#br_if],
+            IR[#ret],
+        ],
+        types: fill_ints(12, TY[#i64]),
+        a0: [0, 0, 1, 0, 3, 0, 3, 0, 0, 8, 9, 8],
+        a1: [0, 0, 0, 1, 4, 0, 0, 0, 1, 1, 1, 0],
+        a2: [0, 0, 0, CC[#g], 2, 0, 0, 0, 0, CC[#g], 5, 0],
+        imm: [0, 1, 0, 0, 0, BI_RELOC[#ir_cold_call], 0, 0, 0, 0, 0, 0],
+        secret: fill_ints(12, if cs then 1 else 0),
+        call_args: [],
+        phi_dsts: [],
+        phi_srcs: [],
+    );
+    lfn = mk_lfn(false);
+    ord = pgo_static_hot_cold_loop_order(lfn);
+    lfn2 = pgo_apply_static_hot_cold_layout(lfn);
+    cs_ord = pgo_static_hot_cold_loop_order(mk_lfn(true));
+    pgo_ok = gi(ord, 0, -1) == 0
+        && gi(ord, 1, -1) == 1
+        && gi(ord, 2, -1) == 4
+        && gi(ord, 3, -1) == 5
+        && gi(ord, 4, -1) == 2
+        && gi(ord, 5, -1) == 3
+        && gi(cs_ord, 2, -1) == 2
+        && gi(cs_ord, 5, -1) == 5
+        && match ir_validate(lfn2) { (#invalidIr | #cryptoViolation) -> false, _ -> true }
+        && match compile_and_verify_fn(
+            lfn2,
+            ABI[#ra_max_callee_gprs],
+            ABI[#ra_max_caller_gprs],
+            ABI[#ra_max_xmms],
+            0,
+            0,
+        ) {
+            (#invalidIr
+            | #cryptoViolation
+            | #decodeError
+            | #isaViolation
+            | #meetsViolation
+            | #ctViolation) -> false,
+            cert -> cert.report.inst_count > 0,
+        };
+    mul_ext_ok && ir_sopt_ok && pgo_ok
+}
+
+/// Standalone native test entrypoint returning `0` on complete pass.
+main() -> int {
+    r0 = if test_liveness_dse_dce_and_escape_neg() then 0 else 1;
+    r1 = if test_stlf_general_and_alias_controls() then 0 else 2;
+    r2 = if test_mach_rewrites_and_coalesce() then 0 else 4;
+    r3 = if test_cold_sink_threading_and_unsorted_relocs() then 0 else 8;
+    r4 = if test_ir_superopt_v2_and_static_pgo() then 0 else 16;
+    r0 + r1 + r2 + r3 + r4
+}

@@ -1,0 +1,427 @@
+//! Exact global bitvector CFG liveness (`GPR`, `XMM`, `RFLAGS`, and up to 120 local `[rbp-off]` spill slots)
+//! for `zed/backend/x64_full/` (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, gi, si};
+import inst.{OP, REG, X64Inst, inst_zero};
+import x64_peephole.{PeepDecStream, PeepPinInfo, X64PeepOut};
+
+/// Bitmasks and solver limits for exact machine-level liveness and STLF analysis.
+MK = {
+    #fl_bit -> 4294967296,
+    #all_gpr -> 65535,
+    #all_xmm -> 4294901760,
+    #all_reg -> 8589934591,
+    #ret_use -> 127037,
+    #call_use -> 16712694,
+    #call_def -> 8589873095,
+    #all60 -> 1152921504606846975,
+    #max_slots -> 120,
+    #max_iters -> 16,
+    #max_cache -> 16,
+    #max_coal -> 16,
+    #u31_max -> 2147483647,
+};
+
+/// Per-instruction exact post-liveness bitmasks (`reg_after`: GPR/XMM/RFLAGS; `slo`/`shi`: 120 spill slots).
+struct MachLive { reg_after: [int], slo_after: [int], shi_after: [int], esc: bool, smap: Map(int, int) }
+
+/// Rewrite step outcome returned by machine peephole rules.
+struct RwStep { kp: [int], out: [X64Inst], md: [int], sav: int, adv: int }
+
+local struct CfgSum {
+    bs: [int],
+    be: [int],
+    s0: [int],
+    s1: [int],
+    ru: [int],
+    rd: [int],
+    lu: [int],
+    ld: [int],
+    hu: [int],
+    hd: [int],
+}
+
+gb(r: int) -> int = if r >= 0 && r <= 15 then shl(1, r) else 0;
+
+xb(r: int) -> int = if r >= 0 && r <= 15 then shl(1, 16 + r) else 0;
+
+has_m(mask: int, bit: int) -> bool = bitAnd(mask, bit) != 0;
+
+is_fp(r: int) -> bool = r == REG[#rbp] || r == REG[#rsp];
+
+get_i(a: [X64Inst], i: int) -> X64Inst = a[i] else #outOfBounds -> @sentinel inst_zero(OP[#nop]);
+
+set_i(a: [X64Inst], i: int, v: X64Inst) -> [X64Inst] = if i >= 0 && i < a.len then a.set(i, v) else a;
+
+unpin(rt: [int], pin: [int], j: int) -> bool = j >= 0
+    && j < pin.len
+    && gi(rt, j, 0) == 0
+    && gi(pin, j, 0) == 0;
+
+is_term_op(op: int) -> bool = op == OP[#jmp_rel32]
+    || op == OP[#jcc_rel32]
+    || op == OP[#ret]
+    || op == OP[#jmp_reg]
+    || op == OP[#ud2];
+
+mk_rw(kp: [int], out: [X64Inst], md: [int], sav: int, adv: int) -> RwStep = RwStep(
+    kp:,
+    out:,
+    md:,
+    sav:,
+    adv:,
+);
+
+mark_md(md: [int], lo: int, hi: int) -> [int] = loop i {
+    initial .a = md;
+    while lo + i < hi;
+    a' = si(a, lo + i, 1);
+}.a;
+
+local inst_ud_gpr(ins: X64Inst, nxt: X64Inst, nxt_cont: bool) -> (int, int) {
+    (op, fl) = (ins.op, MK[#fl_bit]);
+    (gd, gs, gs2) = (gb(ins.dst), gb(ins.src), gb(ins.src2));
+    if (op == OP[#xor_rr] || op == EXT_OP[#xor32_rr]) && ins.dst == ins.src { (0, bitOr(gd, fl)) } else if op
+        >= OP[#add_rr]
+        && op <= OP[#xor_rr]
+        || op == EXT_OP[#xor32_rr] { (bitOr(gd, gs), bitOr(gd, fl)) } else if op == OP[#cmp_rr]
+        || op == OP[#test_rr] { (bitOr(gd, gs), fl) } else if op == OP[#mov_rr] || op == OP[#movzx_r64_r8] {
+        (gs, gd)
+    } else if op == OP[#cmp_ri] { (gd, fl) } else if op >= OP[#add_ri] && op <= OP[#neg_r] {
+        (gd, bitOr(gd, fl))
+    } else if op == OP[#cqo] { (gb(REG[#rax]), gb(REG[#rdx])) } else if op == OP[#idiv_r] {
+        axd = bitOr(gb(REG[#rax]), gb(REG[#rdx]));
+        (bitOr(axd, gs), bitOr(axd, fl))
+    } else if op >= OP[#shl_cl] && op <= OP[#shr_cl] { (bitOr(gd, gb(REG[#rcx])), gd) } else if op
+        >= OP[#shl_ri]
+        && op <= OP[#shr_ri] { (gd, if ins.imm != 0 then bitOr(gd, fl) else gd) } else if op >= OP[#movabs]
+        && op <= OP[#mov_eax_imm32]
+        || op == OP[#lea_rip]
+        || op == EXT_OP[#load_rip] { (0, gd) } else if op == OP[#setcc] {
+        pair = nxt_cont && nxt.op == OP[#movzx_r64_r8] && nxt.dst == ins.dst && nxt.src == ins.dst;
+        if pair then (fl, gd) else (bitOr(gd, fl), gd)
+    } else if op == OP[#cmovcc] { (bitOr(bitOr(gd, gs), fl), gd) } else if op == OP[#push_r] {
+        (bitOr(gs, gb(REG[#rsp])), gb(REG[#rsp]))
+    } else if op == OP[#pop_r] { (gb(REG[#rsp]), bitOr(gd, gb(REG[#rsp]))) } else if op == OP[#load_mem]
+        || op == OP[#lea_mem] { (gs, gd) } else if op == OP[#store_mem] { (bitOr(gd, gs), 0) } else if op
+        == OP[#store_zero_mem] { (gd, 0) } else { (bitOr(gs, gs2), gd) }
+}
+
+/// Computes exact `(use_mask, def_mask)` over GPR `0..15`, XMM `16..31`, and `RFLAGS` `32` for any `X64Inst`.
+inst_ud(ins: X64Inst, nxt: X64Inst, nxt_cont: bool, is_rel: bool) -> (int, int) {
+    (op, fl) = (ins.op, MK[#fl_bit]);
+    if op <= OP[#load_sib] || op == EXT_OP[#lea_sib] || op == EXT_OP[#load_rip] || op == EXT_OP[#xor32_rr] {
+        inst_ud_gpr(ins, nxt, nxt_cont)
+    } else {
+        (gd, gs, gs2, xd, xs, xs2) = (
+            gb(ins.dst),
+            gb(ins.src),
+            gb(ins.src2),
+            xb(ins.dst),
+            xb(ins.src),
+            xb(ins.src2),
+        );
+        if op >= OP[#addsd] && op <= OP[#divsd] || op == OP[#pclmulqdq] || op == OP[#pshufb] {
+            (bitOr(xd, xs), xd)
+        } else if op == OP[#sqrtsd] || op == OP[#movsd_rr] { (xs, xd) } else if op == OP[#ucomisd] {
+            (bitOr(xd, xs), fl)
+        } else if op == OP[#cvtsi2sd] || op == OP[#movq_xmm_gpr] { (gs, xd) } else if op == OP[#cvttsd2si]
+            || op == OP[#movq_gpr_xmm] { (xs, gd) } else if op == OP[#movsd_load]
+            || op == EXT_OP[#movaps_load] { (gs, xd) } else if op == OP[#movsd_store]
+            || op == EXT_OP[#movaps_store] { (bitOr(gd, xs), 0) } else if op == OP[#movsd_rip] {
+            (0, xd)
+        } else if op == OP[#xorpd] { (if ins.dst == ins.src then 0 else bitOr(xd, xs), xd) } else if op
+            >= OP[#popcnt]
+            && op <= OP[#tzcnt] { (gs, bitOr(gd, fl)) } else if op == OP[#vxorpd] {
+            (if ins.src == ins.src2 then 0 else bitOr(xs, xs2), xd)
+        } else if op >= OP[#vfmadd213sd] && op <= OP[#vpdpbusd_zmm] {
+            (bitOr(bitOr(xd, xs), xs2), xd)
+        } else if op == OP[#jmp_rel32] {
+            if is_rel then (bitOr(MK[#all_gpr], MK[#all_xmm]), fl) else (0, 0)
+        } else if op == OP[#jcc_rel32] { (fl, 0) } else if op == OP[#call_rel32] || op == OP[#call_reg] {
+            (bitOr(MK[#call_use], if op == OP[#call_reg] then gs else 0), MK[#call_def])
+        } else if op == OP[#jmp_reg] { (bitOr(MK[#all_gpr], MK[#all_xmm]), fl) } else if op == OP[#ret] {
+            (MK[#ret_use], fl)
+        } else if op == OP[#ud2] { (gb(REG[#rax]), MK[#all_reg]) } else if op == EXT_OP[#bmi_andn]
+            || op == EXT_OP[#bmi_bzhi] { (bitOr(gs, gs2), bitOr(gd, fl)) } else if op >= EXT_OP[#bmi_blsi]
+            && op <= EXT_OP[#bmi_blsmsk] { (gs, bitOr(gd, fl)) } else if op == EXT_OP[#bmi_rorx] {
+            (gs, gd)
+        } else { (0, 0) }
+    }
+}
+
+local collect_rbp_slots(ds: PeepDecStream) -> (bool, Map(int, int)) {
+    st = loop k {
+        initial .esc = false;
+        initial .sm: Map(int, int) = Map();
+        initial .cnt = 0;
+        while k < ds.insts.len && !esc;
+        (ins, op) = (ds.insts[k], ds.insts[k].op);
+        sp_s = is_fp(ins.src);
+        is_ld = op == OP[#load_mem] || op == OP[#movsd_load] || op == EXT_OP[#movaps_load];
+        is_st = op == OP[#store_mem]
+            || op == OP[#movsd_store]
+            || op == OP[#store_zero_mem]
+            || op == EXT_OP[#movaps_store];
+        bad_esc = op == OP[#lea_mem] && sp_s
+            || (op == EXT_OP[#lea_sib] || op == OP[#load_sib]) && (sp_s || is_fp(ins.src2))
+            || op == OP[#mov_rr] && sp_s && !is_fp(ins.dst)
+            || is_ld && ins.src == REG[#rsp];
+        breg = if is_ld then ins.src else if is_st then ins.dst else -1;
+        if bad_esc || breg == REG[#rbp] && ins.disp < 0 && bitAnd(ins.disp, 7) != 0 {
+            esc' = true;
+        } else if breg == REG[#rbp] && ins.disp < 0 && cnt < MK[#max_slots] {
+            d0 = ins.disp;
+            (sm1, c1) = if sm.contains(d0) then (sm, cnt) else (sm.set(d0, cnt), cnt + 1);
+            is16 = op == EXT_OP[#movaps_load] || op == EXT_OP[#movaps_store];
+            (sm', cnt') = if is16 && d0 + 8 < 0 && c1 < MK[#max_slots] && !sm1.contains(d0 + 8) {
+                (sm1.set(d0 + 8, c1), c1 + 1)
+            } else { (sm1, c1) };
+        };
+    };
+    (st.esc, st.sm)
+}
+
+local slot_bit_pair(s: int) -> (int, int) = if s >= 0 && s < 60 { (shl(1, s), 0) } else if s >= 60
+    && s < MK[#max_slots] { (0, shl(1, s - 60)) } else { (0, 0) };
+
+local slot_bits(sm: Map(int, int), d: int, is16: bool) -> (int, int) {
+    (lo0, hi0) = slot_bit_pair(sm.get(d) else #notFound -> @sentinel -1);
+    if !is16 { (lo0, hi0) } else {
+        (lo1, hi1) = slot_bit_pair(sm.get(d + 8) else #notFound -> @sentinel -1);
+        (bitOr(lo0, lo1), bitOr(hi0, hi1))
+    }
+}
+
+local inst_slot_ud(ins: X64Inst, sm: Map(int, int)) -> (int, int, int, int) {
+    op = ins.op;
+    is_ld = op == OP[#load_mem] || op == OP[#movsd_load] || op == EXT_OP[#movaps_load];
+    is_st = op == OP[#store_mem]
+        || op == OP[#movsd_store]
+        || op == OP[#store_zero_mem]
+        || op == EXT_OP[#movaps_store];
+    if is_ld && ins.src == REG[#rbp] && ins.disp < 0 {
+        (lo, hi) = slot_bits(sm, ins.disp, op == EXT_OP[#movaps_load]);
+        (lo, hi, 0, 0)
+    } else if is_st && ins.dst == REG[#rbp] && ins.disp < 0 {
+        (lo, hi) = slot_bits(sm, ins.disp, op == EXT_OP[#movaps_store]);
+        (0, 0, lo, hi)
+    } else { (0, 0, 0, 0) }
+}
+
+/// Resolves intra-function branch instruction [k] to its decoded target instruction index, or `-1`.
+br_tgt_idx(ds: PeepDecStream, pi: PeepPinInfo, u: X64PeepOut, k: int) -> int = if gi(pi.rel_inst, k, -1)
+    >= 0 { -1 } else {
+    fk = gi(pi.fix_inst, k, -1);
+    if fk >= 0 {
+        lo = gi(u.lbl_offs, gi(u.fix_blks, fk, -1), -1);
+        if lo >= 0 && lo < ds.pc_to_idx.len then gi(ds.pc_to_idx, lo, -1) else -1
+    } else { gi(pi.inline_tgt, k, -1) }
+};
+
+/// Partitions decoded machine stream [ds] into basic blocks `(starts, ends, inst_to_blk)`.
+split_cfg_blks(ds: PeepDecStream, rt: [int], is_lbl: [int], use_lbl: bool) -> ([int], [int], [int]) {
+    m = ds.insts.len;
+    if m == 0 { ([], [], []) } else {
+        blks = loop k {
+            initial .bs: [int] = [];
+            initial .be: [int] = [];
+            initial .i2b = fill_ints(m, 0);
+            initial .cs = 0;
+            while k < m;
+            is_hd = gi(rt, k, 0) != 0 || use_lbl && gi(is_lbl, k, 0) != 0 || is_term_op(ds.insts[k - 1].op);
+            (bs1, be1, cs1) = if k > cs && is_hd then (bs.push(cs), be.push(k), k) else (bs, be, cs);
+            (bs', be', cs', i2b') = (bs1, be1, cs1, si(i2b, k, bs1.len));
+        };
+        (blks.bs.push(blks.cs), blks.be.push(m), blks.i2b)
+    }
+}
+
+local build_cfg_summary(
+    ds: PeepDecStream,
+    pi: PeepPinInfo,
+    u: X64PeepOut,
+    rt: [int],
+    esc: bool,
+    sm: Map(int, int),
+) -> CfgSum {
+    m = ds.insts.len;
+    (bs, be, i2b) = split_cfg_blks(ds, rt, pi.is_lbl, false);
+    nb = bs.len;
+    st = loop b {
+        initial .s0 = fill_ints(nb, -1);
+        initial .s1 = fill_ints(nb, -1);
+        initial .ru = fill_ints(nb, 0);
+        initial .rd = fill_ints(nb, 0);
+        initial .lu = fill_ints(nb, 0);
+        initial .ld = fill_ints(nb, 0);
+        initial .hu = fill_ints(nb, 0);
+        initial .hd = fill_ints(nb, 0);
+        while b < nb;
+        (lo, hi) = (gi(bs, b, 0), gi(be, b, 0));
+        inn = loop j {
+            initial .ur = 0;
+            initial .dr = 0;
+            initial .ul = 0;
+            initial .dl = 0;
+            initial .uh = 0;
+            initial .dh = 0;
+            while lo + j < hi;
+            k = lo + j;
+            nc = k + 1 < hi && gi(rt, k + 1, 0) == 0;
+            (u1, d1) = inst_ud(ds.insts[k], get_i(ds.insts, k + 1), nc, gi(pi.rel_inst, k, -1) >= 0);
+            (l1, h1, l2, h2) = if esc then (0, 0, 0, 0) else inst_slot_ud(ds.insts[k], sm);
+            (ur', dr') = (bitOr(ur, bitAnd(u1, bitXor(MK[#all_reg], dr))), bitOr(dr, d1));
+            (ul', dl') = (bitOr(ul, bitAnd(l1, bitXor(MK[#all60], dl))), bitOr(dl, l2));
+            (uh', dh') = (bitOr(uh, bitAnd(h1, bitXor(MK[#all60], dh))), bitOr(dh, h2));
+        };
+        (ru', rd') = (si(ru, b, inn.ur), si(rd, b, inn.dr));
+        (lu', ld', hu', hd') = (si(lu, b, inn.ul), si(ld, b, inn.dl), si(hu, b, inn.uh), si(hd, b, inn.dh));
+        (lk, lop) = (hi - 1, ds.insts[hi - 1].op);
+        ti = if lop == OP[#jmp_rel32] || lop == OP[#jcc_rel32] then br_tgt_idx(ds, pi, u, lk) else -1;
+        tb = if ti >= 0 && ti < m then gi(i2b, ti, -1) else -1;
+        ft = if !is_term_op(lop) || lop == OP[#jcc_rel32] then if b + 1 < nb then b + 1 else -1 else -1;
+        (s0', s1') = (si(s0, b, if ft >= 0 then ft else tb), si(s1, b, if ft >= 0 then tb else -1));
+    };
+    CfgSum(bs:, be:, s0: st.s0, s1: st.s1, ru: st.ru, rd: st.rd, lu: st.lu, ld: st.ld, hu: st.hu, hd: st.hd)
+}
+
+local solve_liveness_fp(cs: CfgSum) -> (bool, [int], [int], [int]) {
+    nb = cs.bs.len;
+    fp = loop it {
+        initial .ri = cs.ru;
+        initial .ro = fill_ints(nb, 0);
+        initial .li = cs.lu;
+        initial .lo_o = fill_ints(nb, 0);
+        initial .hi_i = cs.hu;
+        initial .hi_o = fill_ints(nb, 0);
+        initial .chg = true;
+        while it < MK[#max_iters] && chg;
+        st = loop rev {
+            initial .nri = ri;
+            initial .nro = ro;
+            initial .nli = li;
+            initial .nlo = lo_o;
+            initial .nhi = hi_i;
+            initial .nho = hi_o;
+            initial .c = false;
+            while rev < nb;
+            b = nb - 1 - rev;
+            (a, c2) = (gi(cs.s0, b, -1), gi(cs.s1, b, -1));
+            or_v = bitOr(if a >= 0 then gi(nri, a, 0) else 0, if c2 >= 0 then gi(nri, c2, 0) else 0);
+            ol_v = bitOr(if a >= 0 then gi(nli, a, 0) else 0, if c2 >= 0 then gi(nli, c2, 0) else 0);
+            oh_v = bitOr(if a >= 0 then gi(nhi, a, 0) else 0, if c2 >= 0 then gi(nhi, c2, 0) else 0);
+            ir_v = bitOr(gi(cs.ru, b, 0), bitAnd(or_v, bitXor(MK[#all_reg], gi(cs.rd, b, 0))));
+            il_v = bitOr(gi(cs.lu, b, 0), bitAnd(ol_v, bitXor(MK[#all60], gi(cs.ld, b, 0))));
+            ih_v = bitOr(gi(cs.hu, b, 0), bitAnd(oh_v, bitXor(MK[#all60], gi(cs.hd, b, 0))));
+            if or_v != gi(nro, b, 0)
+                || ir_v != gi(nri, b, 0)
+                || ol_v != gi(nlo, b, 0)
+                || il_v != gi(nli, b, 0)
+                || oh_v != gi(nho, b, 0)
+                || ih_v != gi(nhi, b, 0) {
+                (nri', nro') = (si(nri, b, ir_v), si(nro, b, or_v));
+                (nli', nlo') = (si(nli, b, il_v), si(nlo, b, ol_v));
+                (nhi', nho', c') = (si(nhi, b, ih_v), si(nho, b, oh_v), true);
+            };
+        };
+        (ri', ro', li', lo_o', hi_i', hi_o', chg') = (st.nri, st.nro, st.nli, st.nlo, st.nhi, st.nho, st.c);
+    };
+    (!fp.chg, fp.ro, fp.lo_o, fp.hi_o)
+}
+
+/// Computes exact per-instruction post-liveness bitmasks (`MachLive`) over decoded machine CFG [ds].
+compute_mach_liveness(ds: PeepDecStream, pi: PeepPinInfo, u: X64PeepOut, rt: [int]) -> MachLive {
+    m = ds.insts.len;
+    (esc, sm) = collect_rbp_slots(ds);
+    cs = build_cfg_summary(ds, pi, u, rt, esc, sm);
+    (ok, ro, lo_o, hi_o) = solve_liveness_fp(cs);
+    if !ok {
+        MachLive(
+            reg_after: fill_ints(m, MK[#all_reg]),
+            slo_after: fill_ints(m, MK[#all60]),
+            shi_after: fill_ints(m, MK[#all60]),
+            esc: true,
+            smap: sm,
+        )
+    } else {
+        fin = loop b {
+            initial .ra = fill_ints(m, 0);
+            initial .la = fill_ints(m, 0);
+            initial .ha = fill_ints(m, 0);
+            while b < cs.bs.len;
+            (lo, hi) = (gi(cs.bs, b, 0), gi(cs.be, b, 0));
+            bk = loop step {
+                initial .r = gi(ro, b, 0);
+                initial .l = gi(lo_o, b, 0);
+                initial .h = gi(hi_o, b, 0);
+                initial .oa = ra;
+                initial .ol = la;
+                initial .oh = ha;
+                while step < hi - lo;
+                k = hi - 1 - step;
+                (oa', ol', oh') = (si(oa, k, r), si(ol, k, l), si(oh, k, h));
+                nc = k + 1 < hi && gi(rt, k + 1, 0) == 0;
+                (ur, dr) = inst_ud(ds.insts[k], get_i(ds.insts, k + 1), nc, gi(pi.rel_inst, k, -1) >= 0);
+                (ul, uh, dl, dh) = if esc then (0, 0, 0, 0) else inst_slot_ud(ds.insts[k], sm);
+                r' = bitOr(ur, bitAnd(r, bitXor(MK[#all_reg], dr)));
+                (l', h') = (
+                    bitOr(ul, bitAnd(l, bitXor(MK[#all60], dl))),
+                    bitOr(uh, bitAnd(h, bitXor(MK[#all60], dh))),
+                );
+            };
+            (ra', la', ha') = (bk.oa, bk.ol, bk.oh);
+        };
+        MachLive(reg_after: fin.ra, slo_after: fin.la, shi_after: fin.ha, esc:, smap: sm)
+    }
+}
+
+/// Returns `true` iff local `[rbp + disp]` stack slot (`disp < 0`) is provably dead after instruction [k].
+is_slot_dead(lv: MachLive, k: int, disp: int) -> bool = if lv.esc || disp >= 0 { false } else {
+    s = lv.smap.get(disp) else #notFound -> @sentinel -1;
+    if s < 0 || s >= MK[#max_slots] { false } else if s < 60 {
+        !has_m(gi(lv.slo_after, k, MK[#all60]), shl(1, s))
+    } else { !has_m(gi(lv.shi_after, k, MK[#all60]), shl(1, s - 60)) }
+};
+
+/// Returns `true` iff pure value-producing [ins] writes a dead register (preserves wipes & flag ops).
+is_dead_pure(ins: X64Inst, live_m: int) -> bool {
+    op = ins.op;
+    is_g = (op == OP[#mov_rr]
+        || op == OP[#mov_ri32]
+        || op == OP[#movabs]
+        || op == OP[#mov_eax_imm32]
+        || op == OP[#lea_mem]
+        || op == EXT_OP[#lea_sib]
+        || op == OP[#movzx_r64_r8]
+        || op == OP[#setcc]
+        || op == OP[#movq_gpr_xmm]
+        || op == OP[#cvttsd2si]
+        || op == EXT_OP[#bmi_rorx])
+        && !is_fp(ins.dst);
+    is_x = op == OP[#movsd_rr]
+        || op == OP[#movq_xmm_gpr]
+        || op == OP[#cvtsi2sd]
+        || op == OP[#xorpd] && ins.dst != ins.src;
+    is_g && !has_m(live_m, gb(ins.dst)) || is_x && !has_m(live_m, xb(ins.dst))
+}
+
+/// Builds real branch-target array `rt` (block fixup targets + inline branch targets).
+build_real_tgts(ds: PeepDecStream, u: X64PeepOut, inline_tgt: [int]) -> [int] {
+    m = ds.insts.len;
+    rt0 = loop k {
+        initial .t = si(si(fill_ints(m + 1, 0), 0, 1), m, 1);
+        while k < u.fix_blks.len;
+        lo = gi(u.lbl_offs, gi(u.fix_blks, k, -1), -1);
+        idx = if lo >= 0 && lo < ds.pc_to_idx.len then gi(ds.pc_to_idx, lo, -1) else -1;
+        t' = if idx >= 0 then si(t, idx, 1) else t;
+    }.t;
+    loop k {
+        initial .t = rt0;
+        while k < m;
+        it = gi(inline_tgt, k, -1);
+        t' = if it >= 0 then si(t, it, 1) else t;
+    }.t
+}

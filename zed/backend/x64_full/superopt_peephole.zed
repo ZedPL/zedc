@@ -1,19 +1,35 @@
-//! Facade and round-trip verifier for x86-64 instruction-level superoptimization (`Wave O5-A`).
-//!
-//! Keeps `decode`-dependent round-trip verification (`x64_superopt_roundtrip_check`) separated from
-//! `superopt_peephole_core` so `lower.zed` does not transitively pull the x86-64 decoder into AOT ELFs.
+//! Facade, round-trip verifier, and exact-liveness machine superopt rewrite rules (`PortCaps = []`,
+//! `@cryptosafe`-safe).
 
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fits_i32, gi, si};
 import decode.{decode_inst};
 import encode.{encode_inst};
-import bytes_util.{EXT_OP};
-import inst.{REG, X64Inst, inst_rr, mk_inst, x64_inst_eq};
+import inst.{CC, OP, REG, X64Inst, inst_mem, inst_ri, inst_rr, mk_inst, x64_inst_eq};
 import ir.{IrFunc, RegAllocPlan};
 import superopt_peephole_core.{X64SuperoptAna, analyze_x64_superopt_core, try_lower_x64_superopt_core};
+import x64_peephole.{PeepPinInfo};
+import x64_superopt_mach.{
+    MK,
+    MachLive,
+    RwStep,
+    gb,
+    get_i,
+    has_m,
+    inst_ud,
+    is_fp,
+    is_term_op,
+    mark_md,
+    mk_rw,
+    set_i,
+    unpin,
+    xb,
+};
+import x64_superopt_relax_ext.{rename_use_inst};
 
-/// Sample operand constants for `x64_superopt_roundtrip_check`.
 local SAMPLE_K = { #scale_4 -> 2, #disp16 -> 16, #ror13 -> 13 };
 
-/// Total boolean-to-integer map for branchless pass counting.
 local BOOL_BIT = { false -> 0, true -> 1 };
 
 /// Single-pass `O(N)` constant-propagation and liveness summary for x64 superopt matching.
@@ -46,27 +62,410 @@ x64_superopt_roundtrip_one(inst: X64Inst) -> bool = match encode_inst(inst) {
 
 /// Verifies `decode(encode(inst)) == inst` across all 7 superopt opcodes (`70..=76`), returning `7` on pass.
 x64_superopt_roundtrip_check() -> int {
+    (s4, d16, r13) = (SAMPLE_K[#scale_4], SAMPLE_K[#disp16], SAMPLE_K[#ror13]);
     samples = [
-        mk_inst(
-            EXT_OP[#lea_sib],
-            REG[#rax],
-            REG[#r10],
-            REG[#r11],
-            SAMPLE_K[#scale_4],
-            0,
-            SAMPLE_K[#disp16],
-            0,
-        ),
+        mk_inst(EXT_OP[#lea_sib], REG[#rax], REG[#r10], REG[#r11], s4, 0, d16, 0),
         mk_inst(EXT_OP[#bmi_andn], REG[#rax], REG[#r10], REG[#r11], 0, 0, 0, 0),
         inst_rr(EXT_OP[#bmi_blsi], REG[#rax], REG[#r10]),
         inst_rr(EXT_OP[#bmi_blsr], REG[#rax], REG[#r10]),
         inst_rr(EXT_OP[#bmi_blsmsk], REG[#rax], REG[#r10]),
         mk_inst(EXT_OP[#bmi_bzhi], REG[#rax], REG[#r10], REG[#r11], 0, 0, 0, 0),
-        mk_inst(EXT_OP[#bmi_rorx], REG[#rax], REG[#r10], 0, 0, 0, 0, SAMPLE_K[#ror13]),
+        mk_inst(EXT_OP[#bmi_rorx], REG[#rax], REG[#r10], 0, 0, 0, 0, r13),
     ];
     loop k {
         initial .ok = 0;
         while k < samples.len;
         ok' = ok + BOOL_BIT[x64_superopt_roundtrip_one(samples[k])];
     }.ok
+}
+
+// --- Post-Emit Exact-Liveness Machine Superopt Rewrites ---
+
+local is_bw(op: int) -> bool = op == OP[#and_rr]
+    || op == OP[#and_ri]
+    || op == OP[#or_rr]
+    || op == OP[#xor_rr]
+    || op == OP[#xor_ri]
+    || op == EXT_OP[#xor32_rr];
+
+local is_comm_rr(op: int) -> bool = op == OP[#add_rr]
+    || op == OP[#imul_rr]
+    || op == OP[#and_rr]
+    || op == OP[#or_rr]
+    || op == OP[#xor_rr];
+
+local exact_pow2_i32(c: int) -> int = if c <= 1 || bitAnd(c, c - 1) != 0 { -1 } else {
+    loop k {
+        initial .v = c;
+        initial .sh = 0;
+        while k < 30 && v > 1;
+        (v', sh') = (v div 2, sh + 1);
+    }.sh
+};
+
+local is_set_mzx(ins: [X64Inst], rt: [int], pin: [int], i: int) -> bool = i + 1 < ins.len
+    && ins[i].op == OP[#setcc]
+    && !is_fp(ins[i].dst)
+    && unpin(rt, pin, i + 1)
+    && ins[i + 1].op == OP[#movzx_r64_r8]
+    && ins[i + 1].dst == ins[i].dst
+    && ins[i + 1].src == ins[i].dst;
+
+local fuse_setcc_tail(
+    ins: [X64Inst],
+    rt: [int],
+    pi: PeepPinInfo,
+    lv: MachLive,
+    kp: [int],
+    out: [X64Inst],
+    md: [int],
+    k: int,
+    t: int,
+    has_mv: bool,
+    has_st: bool,
+) -> RwStep {
+    (r1, cc, ji, noop) = (ins[k].dst, ins[k].cc, ins[t + 1], mk_rw(kp, out, md, 0, 0));
+    ez = ji.cc == CC[#e] || ji.cc == CC[#ne];
+    ncc = if ji.cc == CC[#ne] then cc else bitXor(cc, 1);
+    if ji.op == OP[#jcc_rel32] && ez && gi(pi.rel_inst, t + 1, -1) < 0 {
+        la = gi(lv.reg_after, t + 1, MK[#all_reg]);
+        fl_d = !has_m(la, MK[#fl_bit]);
+        all_d = fl_d && !has_st && !has_m(la, gb(r1)) && (!has_mv || !has_m(la, gb(ins[k + 2].dst)));
+        if all_d {
+            k1 = si(si(si(kp, k, 0), k + 1, 0), t, 0);
+            k2 = if has_mv then si(k1, k + 2, 0) else k1;
+            mk_rw(k2, set_i(out, t + 1, ji with { cc = ncc }), mark_md(md, k, t + 2), t + 1 - k, t + 2 - k)
+        } else if fl_d {
+            mk_rw(si(kp, t, 0), set_i(out, t + 1, ji with { cc = ncc }), mark_md(md, t, t + 2), 1, t + 2 - k)
+        } else { noop }
+    } else if unpin(rt, pi.pinned, t + 1) && is_set_mzx(ins, rt, pi.pinned, t + 1) && ez {
+        (la, r2) = (gi(lv.reg_after, t + 2, MK[#all_reg]), ji.dst);
+        if has_m(la, MK[#fl_bit]) { noop } else if !has_st && !has_mv && (r1 == r2 || !has_m(la, gb(r1))) {
+            o1 = set_i(
+                set_i(out, k, ins[k] with { dst = r2, cc = ncc }),
+                k + 1,
+                inst_rr(OP[#movzx_r64_r8], r2, r2),
+            );
+            mk_rw(si(si(si(kp, t, 0), t + 1, 0), t + 2, 0), o1, mark_md(md, k, t + 3), 3, t + 3 - k)
+        } else if ji.cc == CC[#ne] && !has_mv {
+            if r2 == r1 then mk_rw(
+                si(si(si(kp, t, 0), t + 1, 0), t + 2, 0),
+                out,
+                mark_md(md, t, t + 3),
+                3,
+                t + 3 - k,
+            ) else mk_rw(
+                si(si(kp, t + 1, 0), t + 2, 0),
+                set_i(out, t, inst_rr(OP[#mov_rr], r2, r1)),
+                mark_md(md, t, t + 3),
+                2,
+                t + 3 - k,
+            )
+        } else { noop }
+    } else { noop }
+}
+
+local try_setcc_fuse(
+    ins: [X64Inst],
+    rt: [int],
+    pi: PeepPinInfo,
+    lv: MachLive,
+    kp: [int],
+    out: [X64Inst],
+    md: [int],
+    k: int,
+) -> RwStep {
+    noop = mk_rw(kp, out, md, 0, 0);
+    if !is_set_mzx(ins, rt, pi.pinned, k) { noop } else {
+        (r1, i2) = (ins[k].dst, get_i(ins, k + 2));
+        u2 = unpin(rt, pi.pinned, k + 2);
+        has_mv = u2 && i2.op == OP[#mov_rr] && i2.src == r1 && !is_fp(i2.dst);
+        has_st = u2 && i2.op == OP[#store_mem] && i2.dst == REG[#rbp] && i2.src == r1;
+        t = k + (if has_mv || has_st then 3 else 2);
+        (it, r_tst) = (get_i(ins, t), if has_mv then i2.dst else r1);
+        ok = unpin(rt, pi.pinned, t)
+            && it.op == OP[#test_rr]
+            && it.dst == it.src
+            && (it.dst == r_tst || it.dst == r1)
+            && t + 1 < ins.len
+            && gi(rt, t + 1, 0) == 0;
+        if ok then fuse_setcc_tail(ins, rt, pi, lv, kp, out, md, k, t, has_mv, has_st) else noop
+    }
+}
+
+local try_spill_swap(
+    ins: [X64Inst],
+    rt: [int],
+    pin: [int],
+    lv: MachLive,
+    kp: [int],
+    out: [X64Inst],
+    md: [int],
+    k: int,
+) -> RwStep {
+    noop = mk_rw(kp, out, md, 0, 0);
+    (i0, i1, i2) = (ins[k], get_i(ins, k + 1), get_i(ins, k + 2));
+    ok = unpin(rt, pin, k + 1)
+        && unpin(rt, pin, k + 2)
+        && i0.op == OP[#store_mem]
+        && i0.dst == REG[#rbp]
+        && i0.disp < 0
+        && !is_fp(i0.src)
+        && i1.op == OP[#load_mem]
+        && i1.src == REG[#rbp]
+        && i1.dst == i0.src
+        && i1.disp != i0.disp
+        && i2.op == OP[#load_mem]
+        && i2.src == REG[#rbp]
+        && i2.disp == i0.disp
+        && !is_fp(i2.dst)
+        && i2.dst != i0.src;
+    if !ok { noop } else {
+        i3 = get_i(ins, k + 3);
+        comm = unpin(rt, pin, k + 3)
+            && is_comm_rr(i3.op)
+            && i3.dst == i0.src
+            && i3.src == i2.dst
+            && !has_m(gi(lv.reg_after, k + 3, MK[#all_reg]), gb(i2.dst));
+        if comm {
+            mk_rw(
+                si(kp, k + 2, 0),
+                set_i(out, k + 1, inst_mem(OP[#load_mem], i2.dst, REG[#rbp], i1.disp)),
+                mark_md(md, k, k + 4),
+                1,
+                4,
+            )
+        } else {
+            o1 = set_i(set_i(out, k + 1, inst_rr(OP[#mov_rr], i2.dst, i0.src)), k + 2, i1);
+            mk_rw(kp, o1, mark_md(md, k, k + 3), 1, 3)
+        }
+    }
+}
+
+local try_fwd_copy(c: X64Inst, n: X64Inst, la: int) -> X64Inst | #none {
+    (tmp, src, op, dead) = (c.dst, c.src, n.op, !has_m(la, gb(c.dst)));
+    (nd, ns) = (if n.dst == tmp then src else n.dst, if n.src == tmp then src else n.src);
+    if (op == OP[#load_mem] || op == OP[#lea_mem]) && n.src == tmp && (n.dst == tmp || dead) {
+        inst_mem(op, n.dst, src, n.disp)
+    } else if op == OP[#movsd_load] && n.src == tmp && dead { inst_mem(op, n.dst, src, n.disp) } else if (op
+        == OP[#load_sib]
+        || op == EXT_OP[#lea_sib])
+        && (n.src == tmp || n.src2 == tmp)
+        && !(n.src2 == tmp && src == REG[#rsp])
+        && (n.dst == tmp || dead) {
+        n with { src = ns, src2 = if n.src2 == tmp then src else n.src2 }
+    } else if dead
+        && op == OP[#store_mem]
+        && (n.dst == tmp || n.src == tmp)
+        && !(n.src == tmp && is_fp(src)) { inst_mem(op, nd, ns, n.disp) } else if dead
+        && op == OP[#movsd_store]
+        && n.dst == tmp { inst_mem(op, src, n.src, n.disp) } else if dead
+        && (op == OP[#cmp_rr] || op == OP[#test_rr])
+        && (n.dst == tmp || n.src == tmp)
+        && !is_fp(src) { inst_rr(op, nd, ns) } else if dead
+        && op == OP[#cmp_ri]
+        && n.dst == tmp
+        && !is_fp(src) { inst_ri(OP[#cmp_ri], src, n.imm) } else if dead
+        && (op == OP[#movq_xmm_gpr]
+            || op == OP[#cvtsi2sd]
+            || op >= OP[#add_rr] && op <= OP[#xor_rr] && n.dst != tmp)
+        && n.src == tmp
+        && !is_fp(src) { inst_rr(op, n.dst, src) } else { #none }
+}
+
+local try_mov_pair(ins: [X64Inst], lv: MachLive, kp: [int], out: [X64Inst], md: [int], k: int) -> RwStep {
+    (c, n, noop) = (ins[k], ins[k + 1], mk_rw(kp, out, md, 0, 0));
+    la = gi(lv.reg_after, k + 1, MK[#all_reg]);
+    ok3 = !is_fp(c.src) && n.dst == c.dst && !has_m(la, MK[#fl_bit]);
+    bg8 = n.op == OP[#sub_ri]
+        && n.dst == REG[#r10]
+        && n.imm == 8
+        && k + 2 < ins.len
+        && ins[k + 2].op == OP[#cmp_rr];
+    lea_i = if ok3 && n.op == OP[#add_ri] && fits_i32(n.imm) {
+        inst_mem(OP[#lea_mem], c.dst, c.src, n.imm)
+    } else if ok3 && n.op == OP[#sub_ri] && !bg8 && fits_i32(0 - n.imm) {
+        inst_mem(OP[#lea_mem], c.dst, c.src, 0 - n.imm)
+    } else if ok3 && n.op == OP[#shl_ri] && n.imm == 1 {
+        mk_inst(EXT_OP[#lea_sib], c.dst, c.src, c.src, 0, 0, 0, 0)
+    } else if ok3 && n.op == OP[#add_rr] && !is_fp(n.src) && n.src != c.dst {
+        mk_inst(EXT_OP[#lea_sib], c.dst, c.src, n.src, 0, 0, 0, 0)
+    } else { #none };
+    match lea_i {
+        #none -> match try_fwd_copy(c, n, la) {
+            #none -> noop,
+            ni -> mk_rw(si(kp, k, 0), set_i(out, k + 1, ni), mark_md(md, k, k + 2), 1, 2),
+        },
+        li -> mk_rw(si(kp, k + 1, 0), set_i(out, k, li), mark_md(md, k, k + 2), 1, 2),
+    }
+}
+
+local try_alg_pair(
+    ins: [X64Inst],
+    rt: [int],
+    pin: [int],
+    lv: MachLive,
+    kp: [int],
+    out: [X64Inst],
+    md: [int],
+    k: int,
+) -> RwStep {
+    (c, n, noop) = (ins[k], ins[k + 1], mk_rw(kp, out, md, 0, 0));
+    la = gi(lv.reg_after, k + 1, MK[#all_reg]);
+    fl_d = !has_m(la, MK[#fl_bit]);
+    if is_bw(c.op) && !(c.op == EXT_OP[#xor32_rr] && c.dst != c.src) {
+        r0 = c.dst;
+        p1 = if n.op == OP[#store_mem] && n.dst == REG[#rbp] && n.src == r0 then k + 2 else k + 1;
+        if unpin(rt, pin, p1) {
+            i1 = ins[p1];
+            mv = i1.op == OP[#mov_rr] && i1.src == r0 && !is_fp(i1.dst);
+            (p2, r2) = if mv then (p1 + 1, i1.dst) else (p1, r0);
+            if unpin(rt, pin, p2) && ins[p2].op == OP[#test_rr] && ins[p2].dst == r2 && ins[p2].src == r2 {
+                mk_rw(si(kp, p2, 0), out, mark_md(md, p2, p2 + 1), 1, p2 + 1 - k)
+            } else { noop }
+        } else { noop }
+    } else if (c.op == OP[#mov_ri32] || c.op == OP[#mov_eax_imm32])
+        && n.op == OP[#imul_rr]
+        && c.dst == n.src
+        && n.dst != c.dst
+        && !is_fp(n.dst)
+        && fl_d
+        && !has_m(la, gb(c.dst)) {
+        sc = if c.imm == 3 then 1 else if c.imm == 5 then 2 else if c.imm == 9 then 3 else 0;
+        sh = exact_pow2_i32(c.imm);
+        if sc > 0 {
+            li = mk_inst(EXT_OP[#lea_sib], n.dst, n.dst, n.dst, sc, 0, 0, 0);
+            mk_rw(si(kp, k, 0), set_i(out, k + 1, li), mark_md(md, k, k + 2), 1, 2)
+        } else if sh >= 1 {
+            si1 = inst_ri(OP[#shl_ri], n.dst, sh);
+            mk_rw(si(kp, k, 0), set_i(out, k + 1, si1), mark_md(md, k, k + 2), 1, 2)
+        } else { noop }
+    } else if c.op == OP[#mov_rr] && c.dst != c.src && !is_fp(c.dst) {
+        try_mov_pair(ins, lv, kp, out, md, k)
+    } else if (c.op == OP[#lea_mem] || c.op == EXT_OP[#lea_sib])
+        && (n.op == OP[#add_ri] || n.op == OP[#sub_ri])
+        && n.dst == c.dst
+        && fl_d
+        && fits_i32(c.disp + (if n.op == OP[#add_ri] then n.imm else 0 - n.imm)) {
+        nd = c.disp + (if n.op == OP[#add_ri] then n.imm else 0 - n.imm);
+        mk_rw(si(kp, k + 1, 0), set_i(out, k, c with { disp = nd }), mark_md(md, k, k + 2), 1, 2)
+    } else if (c.op == OP[#shl_ri] || c.op == OP[#shr_ri] || c.op == OP[#sar_ri])
+        && n.op == c.op
+        && n.dst == c.dst
+        && fl_d
+        && c.imm + n.imm <= 63 {
+        mk_rw(si(kp, k + 1, 0), set_i(out, k, c with { imm = c.imm + n.imm }), mark_md(md, k, k + 2), 1, 2)
+    } else if c.op == OP[#movzx_r64_r8]
+        && c.dst == c.src
+        && n.dst == c.dst
+        && (n.op == OP[#movzx_r64_r8] && n.src == c.dst
+            || n.op == OP[#and_ri] && bitAnd(n.imm, 255) == 255 && fl_d) {
+        mk_rw(si(kp, k + 1, 0), out, mark_md(md, k + 1, k + 2), 1, 2)
+    } else { noop }
+}
+
+local is_full_def_reg(ins: X64Inst, r: int, dst: int, is_x: bool) -> bool {
+    op = ins.op;
+    ins.dst == r
+        && if is_x {
+            op == OP[#movsd_rr] && ins.src != r
+                || op == OP[#movsd_load]
+                || op == OP[#movsd_rip]
+                || op == OP[#movq_xmm_gpr]
+                || op == OP[#cvtsi2sd]
+                || op == OP[#xorpd] && ins.src == r
+        } else {
+            op == OP[#mov_rr] && ins.src != r && !is_fp(ins.src)
+                || op == OP[#lea_mem]
+                || op == EXT_OP[#lea_sib]
+                || op == OP[#load_mem]
+                || op == OP[#load_sib]
+                || op == OP[#mov_ri32]
+                || op == OP[#movabs]
+                || op == OP[#mov_eax_imm32] && dst == REG[#rax]
+                || op == OP[#movq_gpr_xmm]
+                || op == OP[#cvttsd2si]
+                || op == OP[#movzx_r64_r8]
+                || op >= OP[#popcnt] && op <= OP[#tzcnt]
+                || op == EXT_OP[#bmi_rorx]
+        }
+}
+
+local try_back_coalesce(
+    ins: [X64Inst],
+    rt: [int],
+    pin: [int],
+    lv: MachLive,
+    kp: [int],
+    out: [X64Inst],
+    md: [int],
+    j: int,
+) -> RwStep {
+    (cj, noop) = (ins[j], mk_rw(kp, out, md, 0, 0));
+    (is_x, is_g) = (cj.op == OP[#movsd_rr], cj.op == OP[#mov_rr] && !is_fp(cj.dst) && !is_fp(cj.src));
+    (d, s) = (cj.dst, cj.src);
+    (sbit, dbit) = (if is_x then xb(s) else gb(s), if is_x then xb(d) else gb(d));
+    if !(is_x || is_g) || d == s || has_m(gi(lv.reg_after, j, MK[#all_reg]), sbit) || gi(rt, j, 0) != 0 {
+        noop
+    } else {
+        sc = loop step {
+            initial .def_i = -1;
+            initial .ok = true;
+            while step < MK[#max_coal] && def_i < 0 && ok && j - 1 - step >= 0;
+            p = j - 1 - step;
+            ip = ins[p];
+            if gi(pin, p, 0) != 0
+                || gi(md, p, 0) != 0
+                || gi(kp, p, 1) == 0
+                || is_term_op(ip.op)
+                || ip.op == OP[#call_rel32]
+                || ip.op == OP[#call_reg] {
+                ok' = false;
+            } else if is_full_def_reg(ip, s, d, is_x) {
+                def_i' = p;
+            } else {
+                (up, dp) = inst_ud(ip, get_i(ins, p + 1), false, false);
+                rn_ok = !has_m(bitOr(up, dp), sbit) || !(rename_use_inst(ip, s, d, is_x) is #no);
+                if has_m(bitOr(up, dp), dbit) || !rn_ok || gi(rt, p, 0) != 0 {
+                    ok' = false;
+                };
+            };
+        };
+        if !sc.ok || sc.def_i < 0 { noop } else {
+            (di, id0) = (sc.def_i, ins[sc.def_i]);
+            id1 = if id0.op == OP[#xorpd] && id0.dst == id0.src then inst_rr(OP[#xorpd], d, d) else id0 with {
+                dst = d,
+            };
+            rw = loop p {
+                initial .o = set_i(out, di, id1);
+                while di + 1 + p < j;
+                idx = di + 1 + p;
+                (up, dp) = inst_ud(ins[idx], get_i(ins, idx + 1), false, false);
+                if has_m(bitOr(up, dp), sbit) {
+                    o' = match rename_use_inst(ins[idx], s, d, is_x) { #no -> o, ni -> set_i(o, idx, ni) };
+                };
+            }.o;
+            mk_rw(si(kp, j, 0), rw, mark_md(md, di, j + 1), 1, 1)
+        }
+    }
+}
+
+/// Dispatches exact-liveness multi-instruction machine superopt rules (`setcc`, spill-swap, algebraic,
+/// coalesce).
+try_mach_rewrite_at(
+    ins: [X64Inst],
+    rt: [int],
+    pi: PeepPinInfo,
+    lv: MachLive,
+    kp: [int],
+    out: [X64Inst],
+    md: [int],
+    k: int,
+) -> RwStep {
+    s1 = try_setcc_fuse(ins, rt, pi, lv, kp, out, md, k);
+    s2 = if s1.adv == 0 then try_spill_swap(ins, rt, pi.pinned, lv, kp, out, md, k) else s1;
+    s3 = if s2.adv == 0 && unpin(rt, pi.pinned, k + 1) {
+        try_alg_pair(ins, rt, pi.pinned, lv, kp, out, md, k)
+    } else { s2 };
+    if s3.adv == 0 { try_back_coalesce(ins, rt, pi.pinned, lv, kp, out, md, k) } else { s3 }
 }

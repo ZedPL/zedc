@@ -1,0 +1,446 @@
+//! Post-emit x86-64 peephole v2: inline `s1_rc_drop` cmp/sub fusion, straight-line non-null RC/guard elision,
+//! 48-inst CFG bool & NaN-safe FP equality branch fusion, dead pure GPR & negative `[rbp-disp]` spill-store
+//! elimination, non-adjacent LEA retargeting, and XMM accumulator coalescing (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, gi, si};
+import inst.{CC, OP, REG, X64Inst, inst_ri, inst_rr, mk_inst};
+import x64_lower_opt_ext3.{
+    V2Ctx,
+    v2_br_tgt,
+    v2_cok,
+    v2_fp,
+    v2_gx,
+    v2_hm,
+    v2_jok,
+    v2_mhas,
+    v2_nn_step,
+    v2_rgpr,
+    v2_rxmm,
+    v2_scan_frame,
+    v2_sdead,
+    v2_sx,
+};
+import x64_peephole.{
+    PeepPinInfo,
+    X64PeepOut,
+    peep_build_pin_info,
+    peep_decode_with_pcs,
+    peep_reencode_and_remap,
+};
+
+/// Statistics reported by `x64_peephole_v2_stream`.
+struct X64PeepV2Stats {
+    rc_drop_fused: int,
+    nonnull_elided: int,
+    bool_br_fused: int,
+    dead_stores: int,
+    xmm_coalesced: int,
+    insts_saved: int,
+}
+
+local mk_v2s(rc: int, nel: int, bf: int, ds: int, xm: int, sv: int) -> X64PeepV2Stats = X64PeepV2Stats(
+    rc_drop_fused: rc,
+    nonnull_elided: nel,
+    bool_br_fused: bf,
+    dead_stores: ds,
+    xmm_coalesced: xm,
+    insts_saved: sv,
+);
+
+/// Returns zero-initialized peephole v2 statistics.
+x64_peep_v2_stats_zero() -> X64PeepV2Stats = mk_v2s(0, 0, 0, 0, 0, 0);
+
+local struct V2Rw {
+    pi: PeepPinInfo,
+    kp: [int],
+    out: [X64Inst],
+    dfix: [int],
+    nn: int,
+    st: X64PeepV2Stats,
+    step: int,
+}
+
+local try_rc_drop(cx: V2Ctx, pi: PeepPinInfo, kp: [int], out: [X64Inst], k: int) -> ([int], [X64Inst], bool) {
+    (m, i0) = (out.len, v2_gx(out, k));
+    a = k + 4 < m && i0.op == OP[#cmp_ri] && i0.dst == REG[#r10] && i0.imm == 1 && gi(pi.pinned, k, 0) == 0;
+    b = a
+        && v2_jok(m, pi, kp, k + 1)
+        && v2_jok(m, pi, kp, k + 2)
+        && v2_cok(m, pi, kp, k + 3)
+        && v2_jok(m, pi, kp, k + 4);
+    if !b { (kp, out, false) } else {
+        (i1, i2, i3, i4) = (v2_gx(out, k + 1), v2_gx(out, k + 2), v2_gx(out, k + 3), v2_gx(out, k + 4));
+        p1 = i1.op == OP[#jcc_rel32] && i1.cc == CC[#be] && i2.op == OP[#jcc_rel32] && i2.cc == CC[#l];
+        p2 = i3.op == OP[#sub_ri] && i3.dst == REG[#r10] && i3.imm == 1;
+        p3 = i4.op == OP[#store_mem] && i4.src == REG[#r10] && i4.dst != REG[#r10] && i4.disp == -16;
+        (t1, t2) = if p1 && p2 && p3 then (v2_br_tgt(cx, pi, k + 1), v2_br_tgt(cx, pi, k + 2)) else (-1, -1);
+        d_ok = t1 >= 0 && t2 >= 0 && v2_sdead(cx, pi, kp, out, t1, 32, 2, 10, 2);
+        if d_ok && v2_sdead(cx, pi, kp, out, t2, 32, 1, 10, 2) {
+            (si(kp, k + 3, 0), v2_sx(out, k, inst_ri(OP[#sub_ri], REG[#r10], 1)), true)
+        } else { (kp, out, false) }
+    }
+}
+
+local try_fp_eq(cx: V2Ctx, pi: PeepPinInfo, kp: [int], out: [X64Inst], k: int) -> (
+    PeepPinInfo,
+    [int],
+    [X64Inst],
+    int,
+    int,
+) {
+    (m, i0, i1) = (out.len, v2_gx(out, k), v2_gx(out, k + 1));
+    (r1, r2, np) = (i0.dst, i1.dst, i0.cc == CC[#np]);
+    hdr = (np || i0.cc == CC[#p]) && i1.op == OP[#setcc] && r2 != r1 && !v2_fp(r2);
+    ok0 = hdr
+        && i1.cc == (if np then CC[#e] else CC[#ne])
+        && v2_cok(m, pi, kp, k + 2)
+        && v2_cok(m, pi, kp, k + 3)
+        && v2_cok(m, pi, kp, k + 4)
+        && v2_jok(m, pi, kp, k + 5);
+    if !ok0 { (pi, kp, out, 0, 0) } else {
+        (i2, i3, i4, i5) = (v2_gx(out, k + 2), v2_gx(out, k + 3), v2_gx(out, k + 4), v2_gx(out, k + 5));
+        p1 = i2.op == (if np then OP[#and_rr] else OP[#or_rr]) && i2.dst == r1 && i2.src == r2;
+        p2 = i3.op == OP[#movzx_r64_r8] && i3.dst == r1 && i3.src == r1 && i4.op == OP[#test_rr];
+        p3 = i4.dst == r1 && i4.src == r1 && i5.op == OP[#jcc_rel32] && i5.cc == (if np then 5 else 4);
+        t5 = if p1 && p2 && p3 then v2_br_tgt(cx, pi, k + 5) else -1;
+        d1 = t5 >= 0
+            && v2_sdead(cx, pi, kp, out, k + 6, 48, 0, 0, 3)
+            && v2_sdead(cx, pi, kp, out, t5, 48, 0, 0, 3);
+        d2 = d1
+            && v2_sdead(cx, pi, kp, out, k + 6, 48, 1, r1, 3)
+            && v2_sdead(cx, pi, kp, out, t5, 48, 1, r1, 3);
+        if d2
+            && v2_sdead(cx, pi, kp, out, k + 6, 48, 1, r2, 3)
+            && v2_sdead(cx, pi, kp, out, t5, 48, 1, r2, 3) {
+            pi1 = pi with { inline_tgt = si(pi.inline_tgt, k, k + 6), is_lbl = si(pi.is_lbl, k + 6, 1) };
+            kp1 = si(si(si(si(kp, k + 1, 0), k + 2, 0), k + 3, 0), k + 4, 0);
+            jp = mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#p], 0, 0);
+            (pi1, kp1, v2_sx(v2_sx(out, k, jp), k + 5, i5 with { cc = CC[#e] }), 4, 6)
+        } else { (pi, kp, out, 0, 0) }
+    }
+}
+
+local try_bool_fp(cx: V2Ctx, pi: PeepPinInfo, kp: [int], out: [X64Inst], k: int) -> (
+    PeepPinInfo,
+    [int],
+    [X64Inst],
+    int,
+    int,
+) {
+    (m, i0) = (out.len, v2_gx(out, k));
+    if i0.op != OP[#setcc] || v2_fp(i0.dst) || gi(pi.pinned, k, 0) != 0 || !v2_cok(m, pi, kp, k + 1) {
+        (pi, kp, out, 0, 0)
+    } else {
+        (r1, i1) = (i0.dst, v2_gx(out, k + 1));
+        if i1.op == OP[#movzx_r64_r8]
+            && i1.dst == r1
+            && i1.src == r1
+            && v2_cok(m, pi, kp, k + 2)
+            && v2_jok(m, pi, kp, k + 3) {
+            (i2, i3) = (v2_gx(out, k + 2), v2_gx(out, k + 3));
+            p = i2.op == OP[#test_rr] && i2.dst == r1 && i2.src == r1 && i3.op == OP[#jcc_rel32];
+            t3 = if p && (i3.cc == CC[#e] || i3.cc == CC[#ne]) then v2_br_tgt(cx, pi, k + 3) else -1;
+            d1 = t3 >= 0
+                && v2_sdead(cx, pi, kp, out, k + 4, 48, 0, 0, 3)
+                && v2_sdead(cx, pi, kp, out, t3, 48, 0, 0, 3);
+            if d1
+                && v2_sdead(cx, pi, kp, out, k + 4, 48, 1, r1, 3)
+                && v2_sdead(cx, pi, kp, out, t3, 48, 1, r1, 3) {
+                ncc = if i3.cc == CC[#ne] then i0.cc else bitXor(i0.cc, 1);
+                (pi, si(si(si(kp, k, 0), k + 1, 0), k + 2, 0), v2_sx(out, k + 3, i3 with { cc = ncc }), 3, 4)
+            } else { (pi, kp, out, 0, 0) }
+        } else { try_fp_eq(cx, pi, kp, out, k) }
+    }
+}
+
+local try_lea_retgt(cx: V2Ctx, pi: PeepPinInfo, kp: [int], out: [X64Inst], k: int) -> (
+    [int],
+    [X64Inst],
+    bool,
+) {
+    (m, cur) = (out.len, v2_gx(out, k));
+    is_l = cur.op == OP[#lea_mem] || cur.op == EXT_OP[#lea_sib];
+    bk = is_l || cur.op == OP[#load_mem] || cur.op == OP[#load_sib] || cur.op == OP[#movq_gpr_xmm];
+    if !bk || gi(pi.pinned, k, 0) != 0 || v2_fp(cur.dst) { (kp, out, false) } else {
+        (tmp, lim) = (cur.dst, if is_l then 12 else 1);
+        hit = loop d {
+            initial .f = -1;
+            initial .stop = false;
+            while d < lim && !stop && k + 1 + d < m;
+            j = k + 1 + d;
+            if gi(pi.is_lbl, j, 0) != 0 {
+                stop' = true;
+            } else if gi(kp, j, 1) != 0 {
+                (ins, op) = (v2_gx(out, j), v2_gx(out, j).op);
+                mv = op == OP[#mov_rr] && ins.src == tmp && ins.dst != tmp && !v2_fp(ins.dst);
+                if mv && gi(pi.pinned, j, 0) == 0 {
+                    (f', stop') = (j, true);
+                } else if v2_rgpr(ins, tmp)
+                    || v2_hm(4, op) && ins.dst == tmp
+                    || op >= OP[#jmp_rel32] && op <= OP[#ud2] {
+                    stop' = true;
+                };
+            };
+        }.f;
+        if hit < 0 || !v2_sdead(cx, pi, kp, out, hit + 1, 48, 1, tmp, 3) { (kp, out, false) } else {
+            tgt = v2_gx(out, hit).dst;
+            clr = loop p {
+                initial .ok = true;
+                while k + 1 + p < hit && ok;
+                j = k + 1 + p;
+                if gi(kp, j, 1) != 0 {
+                    ins = v2_gx(out, j);
+                    w = v2_hm(4, ins.op) && ins.dst == tgt
+                        || ins.op == OP[#cqo] && tgt == 2
+                        || ins.op == OP[#idiv_r] && (tgt == 0 || tgt == 2);
+                    ok' = !v2_rgpr(ins, tgt) && !w;
+                };
+            }.ok;
+            if clr then (si(kp, hit, 0), v2_sx(out, k, cur with { dst = tgt }), true) else (kp, out, false)
+        }
+    }
+}
+
+local try_xmm_coal(cx: V2Ctx, pi: PeepPinInfo, kp: [int], out: [X64Inst], k: int) -> (
+    [int],
+    [X64Inst],
+    bool,
+) {
+    (m, cur) = (out.len, v2_gx(out, k));
+    is_c = (cur.op == OP[#addsd] || cur.op == OP[#mulsd]) && cur.dst != cur.src;
+    is_f = cur.op == OP[#movsd_rr]
+        || cur.op == OP[#movsd_load]
+        || cur.op == OP[#movsd_rip]
+        || cur.op == OP[#cvtsi2sd]
+        || cur.op == OP[#movq_xmm_gpr]
+        || cur.op == OP[#sqrtsd];
+    if !(is_c || is_f) || gi(pi.pinned, k, 0) != 0 { (kp, out, false) } else {
+        xt = cur.dst;
+        hit = loop d {
+            initial .f = -1;
+            initial .stop = false;
+            while d < 20 && !stop && k + 1 + d < m;
+            j = k + 1 + d;
+            if gi(pi.is_lbl, j, 0) != 0 {
+                stop' = true;
+            } else if gi(kp, j, 1) != 0 {
+                (ins, op) = (v2_gx(out, j), v2_gx(out, j).op);
+                mv = op == OP[#movsd_rr] && ins.src == xt && ins.dst != xt && (!is_c || ins.dst == cur.src);
+                alu = op >= OP[#addsd] && op <= OP[#divsd] || op == OP[#movsd_rr] && ins.dst != xt;
+                if mv && gi(pi.pinned, j, 0) == 0 {
+                    (f', stop') = (j, true);
+                } else if op >= OP[#jmp_rel32] && op <= OP[#ud2]
+                    || !alu && (v2_rxmm(ins, xt) || ins.dst == xt) {
+                    stop' = true;
+                };
+            };
+        }.f;
+        xa = if hit >= 0 then v2_gx(out, hit).dst else -1;
+        bad_s = is_f && (cur.op == OP[#movsd_rr] || cur.op == OP[#sqrtsd]) && cur.src == xa;
+        if hit < 0 || bad_s || !v2_sdead(cx, pi, kp, out, hit + 1, 48, 3, xt, 3) { (kp, out, false) } else {
+            ok = loop p {
+                initial .g = true;
+                while k + 1 + p < hit && g;
+                j = k + 1 + p;
+                if gi(kp, j, 1) != 0 {
+                    (ins, op) = (v2_gx(out, j), v2_gx(out, j).op);
+                    xw = v2_hm(14, op)
+                        || op >= OP[#addsd] && op <= OP[#divsd]
+                        || op == OP[#xorpd]
+                        || op == OP[#vxorpd];
+                    g' = !(v2_rxmm(ins, xa) || xw && ins.dst == xa)
+                        && (!(v2_rxmm(ins, xt) || xw && ins.dst == xt) || gi(pi.pinned, j, 0) == 0);
+                };
+            }.g;
+            if !ok { (kp, out, false) } else {
+                o0 = v2_sx(out, k, if is_c then inst_rr(cur.op, xa, xt) else cur with { dst = xa });
+                o1 = loop p {
+                    initial .o = o0;
+                    while k + 1 + p < hit;
+                    j = k + 1 + p;
+                    if gi(kp, j, 1) != 0 {
+                        (ins, op) = (v2_gx(o, j), v2_gx(o, j).op);
+                        fa = op >= OP[#addsd] && op <= OP[#divsd];
+                        nd = if ins.dst == xt && fa then xa else ins.dst;
+                        ns = if ins.src == xt && (fa || op == OP[#movsd_rr]) then xa else ins.src;
+                        if nd != ins.dst || ns != ins.src {
+                            o' = v2_sx(o, j, ins with { dst = nd, src = ns });
+                        };
+                    };
+                }.o;
+                (si(kp, hit, 0), o1, true)
+            }
+        }
+    }
+}
+
+local dead_prod(pi: PeepPinInfo, cur: X64Inst, k: int) -> bool {
+    op = cur.op;
+    gi(pi.pinned, k, 0) == 0
+        && !v2_fp(cur.dst)
+        && (op == OP[#mov_eax_imm32]
+            || op == OP[#mov_ri32]
+            || op == OP[#movabs]
+            || op == OP[#mov_rr]
+            || op == OP[#lea_mem]
+            || op == EXT_OP[#lea_sib]
+            || op == OP[#load_mem] && cur.src == REG[#rbp])
+}
+
+local rbp_neg_st(esc: bool, pi: PeepPinInfo, cur: X64Inst, k: int) -> bool = !esc
+    && gi(pi.pinned, k, 0) == 0
+    && (cur.op == OP[#store_mem] || cur.op == OP[#movsd_store] || cur.op == OP[#store_zero_mem])
+    && cur.dst == REG[#rbp]
+    && cur.disp < 0
+    && bitAnd(cur.disp, 7) == 0;
+
+local step_v2(cx: V2Ctx, r: V2Rw, k: int) -> V2Rw {
+    (pi, kp, out, s, m) = (r.pi, r.kp, r.out, r.st, r.out.len);
+    nn0 = if gi(pi.is_lbl, k, 0) != 0 then 0 else r.nn;
+    if gi(kp, k, 1) == 0 { r with { nn = nn0, step = 1 } } else {
+        cur = v2_gx(out, k);
+        (kp_r, out_r, hit_r) = try_rc_drop(cx, pi, kp, out, k);
+        is_tz = cur.op == OP[#test_rr]
+            && cur.dst == cur.src
+            && !v2_fp(cur.dst)
+            && gi(pi.pinned, k, 0) == 0
+            && v2_jok(m, pi, kp, k + 1)
+            && v2_gx(out, k + 1).op == OP[#jcc_rel32]
+            && v2_gx(out, k + 1).cc == CC[#e];
+        if hit_r {
+            ns = s with { rc_drop_fused = s.rc_drop_fused + 1, insts_saved = s.insts_saved + 1 };
+            r with { kp = kp_r, out = out_r, st = ns, nn = v2_nn_step(nn0, v2_gx(out_r, k + 4)), step = 5 }
+        } else if is_tz {
+            if bitAnd(shr(nn0, cur.dst), 1) != 0 && v2_sdead(cx, pi, kp, out, k + 2, 48, 0, 0, 2) {
+                fi = gi(pi.fix_inst, k + 1, -1);
+                ns = s with { nonnull_elided = s.nonnull_elided + 1, insts_saved = s.insts_saved + 2 };
+                r with {
+                    kp = si(si(kp, k, 0), k + 1, 0),
+                    dfix = if fi >= 0 then si(r.dfix, fi, 1) else r.dfix,
+                    st = ns,
+                    nn = nn0,
+                    step = 2,
+                }
+            } else { r with { nn = bitOr(nn0, shl(1, cur.dst)), step = 2 } }
+        } else {
+            (pi_b, kp_b, out_b, sv_b, st_b) = try_bool_fp(cx, pi, kp, out, k);
+            if st_b > 0 {
+                ns = s with { bool_br_fused = s.bool_br_fused + 1, insts_saved = s.insts_saved + sv_b };
+                r with { pi = pi_b, kp = kp_b, out = out_b, st = ns, nn = 0, step = st_b }
+            } else if dead_prod(pi, cur, k) && v2_sdead(cx, pi, kp, out, k + 1, 48, 1, cur.dst, 3) {
+                r with {
+                    kp = si(kp, k, 0),
+                    st = s with { insts_saved = s.insts_saved + 1 },
+                    nn = nn0,
+                    step = 1,
+                }
+            } else if rbp_neg_st(cx.esc, pi, cur, k)
+                && (!v2_mhas(cx.lds, cur.disp) || v2_sdead(cx, pi, kp, out, k + 1, 64, 4, cur.disp, 3)) {
+                ns = s with { dead_stores = s.dead_stores + 1, insts_saved = s.insts_saved + 1 };
+                r with { kp = si(kp, k, 0), st = ns, nn = nn0, step = 1 }
+            } else {
+                (kp_l, out_l, hit_l) = try_lea_retgt(cx, pi, kp, out, k);
+                if hit_l {
+                    ns = s with { insts_saved = s.insts_saved + 1 };
+                    r with {
+                        kp = kp_l,
+                        out = out_l,
+                        st = ns,
+                        nn = v2_nn_step(nn0, v2_gx(out_l, k)),
+                        step = 1,
+                    }
+                } else {
+                    (kp_x, out_x, hit_x) = try_xmm_coal(cx, pi, kp, out, k);
+                    if hit_x {
+                        ns = s with { xmm_coalesced = s.xmm_coalesced + 1, insts_saved = s.insts_saved + 1 };
+                        r with {
+                            kp = kp_x,
+                            out = out_x,
+                            st = ns,
+                            nn = v2_nn_step(nn0, v2_gx(out_x, k)),
+                            step = 1,
+                        }
+                    } else { r with { nn = v2_nn_step(nn0, cur), step = 1 } }
+                }
+            }
+        }
+    }
+}
+
+local run_v2_pass(u: X64PeepOut) -> (X64PeepOut, X64PeepV2Stats) {
+    (z, ds) = (x64_peep_v2_stats_zero(), peep_decode_with_pcs(u.code));
+    pi0 = if ds.ok then peep_build_pin_info(ds, u.lbl_offs, u.fix_offs, u.rel_offs) else PeepPinInfo(
+        ok: false,
+        is_lbl: [],
+        pinned: [],
+        fix_inst: [],
+        rel_inst: [],
+        rel_delta: [],
+        inline_tgt: [],
+    );
+    if !ds.ok || !pi0.ok { (u, z) } else {
+        (esc, lds) = v2_scan_frame(ds.insts);
+        cx = V2Ctx(ds:, u:, esc:, lds:);
+        r0 = V2Rw(
+            pi: pi0,
+            kp: fill_ints(ds.insts.len, 1),
+            out: ds.insts,
+            dfix: fill_ints(u.fix_blks.len, 0),
+            nn: 0,
+            st: z,
+            step: 1,
+        );
+        fin = loop {
+            initial k = 0;
+            initial .r = r0;
+            while k < ds.insts.len;
+            rn = step_v2(cx, r, k);
+            (r', k') = (rn, k + rn.step);
+        }.r;
+        if fin.st.insts_saved == 0 { (u, z) } else {
+            match peep_reencode_and_remap(ds, fin.pi, fin.kp, fin.out, fin.dfix, u, fin.st.insts_saved) {
+                #peepFail -> (u, z),
+                po -> (po, fin.st),
+            }
+        }
+    }
+}
+
+/// Runs up to 3 post-emit peephole v2 passes; skips `@cryptosafe` verbatim and fails closed on error.
+x64_peephole_v2_stream(
+    code: [int],
+    lbl_offs: [int],
+    fix_offs: [int],
+    fix_blks: [int],
+    rel_offs: [int],
+    is_cryptosafe: bool,
+) -> (X64PeepOut, X64PeepV2Stats) {
+    unch = X64PeepOut(code:, lbl_offs:, fix_offs:, fix_blks:, rel_offs:, insts_saved: 0);
+    z = x64_peep_v2_stats_zero();
+    if is_cryptosafe || code.len == 0 { (unch, z) } else {
+        r = loop pass {
+            initial .po = unch;
+            initial .st = z;
+            initial go = true;
+            while pass < 3 && go;
+            (p1, s1) = run_v2_pass(po);
+            if s1.insts_saved == 0 {
+                go' = false;
+            } else {
+                tot = st.insts_saved + s1.insts_saved;
+                po' = p1 with { insts_saved = tot };
+                st' = mk_v2s(
+                    st.rc_drop_fused + s1.rc_drop_fused,
+                    st.nonnull_elided + s1.nonnull_elided,
+                    st.bool_br_fused + s1.bool_br_fused,
+                    st.dead_stores + s1.dead_stores,
+                    st.xmm_coalesced + s1.xmm_coalesced,
+                    tot,
+                );
+            };
+        };
+        (r.po, r.st)
+    }
+}

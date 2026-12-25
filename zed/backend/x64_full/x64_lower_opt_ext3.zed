@@ -1,0 +1,401 @@
+//! Helper analyses for `x64_lower_opt_ext` and `x64_lower_opt_ext2`: inner-loop CFG/safety check, single-use
+//! `rax` spill-forwarding analysis, and peephole v2 register/frame/deadness queries (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, gi, si};
+import inst.{CC, OP, REG, X64Inst, inst_zero};
+import ir.{IR, IrFunc, RegAllocPlan, TY, ir_is_call, ir_uses_a2};
+import isa_tiers.{FEAT, isa_has_features};
+import lower_abi.{X64BiSeg, is_bi_ovf_op, is_bi_rc_guard};
+import lower_bigint.{BI_RELOC, is_checked_int_op};
+import lower_ops.{LOWER_OPT_FLAG};
+import lower_ops_direct.{alloc_reg};
+import opt_shrinkwrap_cmov.{X64ShrinkCmovPlan};
+import superopt_peephole_core.{X64SuperoptAna};
+import x64_peephole.{PeepDecStream, PeepPinInfo, X64PeepOut};
+
+local RAX_PROD_OPS = IntervalSet([4..=6, 9..=16, 25, 27..=29, 48]);
+
+local RAX_CONS_MEM = IntervalSet([24, 31, 49..=51]);
+
+local RAX_CONS_ALU = IntervalSet([4..=6, 9..=16, 27..=29]);
+
+local RAX_SOPT_IN = IntervalSet([4..=6, 11, 13, 15]);
+
+local RAX_SOPT_OUT = IntervalSet([4, 5, 9, 10, 17]);
+
+// 81-opcode `(lo, hi)` masks: 0:fk 2:sd 4:wg 6:rn 8:rd 10:rs 12:rs2 14:xow 16:xrn 18:xrs 20:xrds.
+local M = [
+    4398046543611,
+    262576,
+    31613281995063552,
+    523264,
+    31613282338895679,
+    523264,
+    1120507799940366336,
+    131999,
+    562958550728192,
+    1048576,
+    31850672831856896,
+    618592,
+    68719476736,
+    35840,
+    1594291860275200,
+    524288,
+    32976690179211263,
+    1048572,
+    793847395254272,
+    1048576,
+    110344650501390336,
+    0,
+];
+
+/// Read-only decoded stream and frame-escape summary shared across peephole v2 helpers.
+struct V2Ctx { ds: PeepDecStream, u: X64PeepOut, esc: bool, lds: Map(int, int) }
+
+local oa(f: IrFunc, i: int) -> int = gi(f.ops, i, -1);
+
+local bs(f: IrFunc, b: int) -> int = gi(f.block_start, b, 0);
+
+local be(f: IrFunc, b: int) -> int = gi(f.block_start, b, 0) + gi(f.block_len, b, 0);
+
+/// Validates a single-entry, call-free inner loop `[h..=l]` and reports entry/clobber flags.
+x64_chk_loop(f: IrFunc, h: int, l: int) -> (bool, int, int, bool, bool, bool) {
+    cfg = loop b {
+        initial .ok = h > 0 && h <= l && l < f.num_blocks;
+        initial .ec = 0;
+        initial .eb = -1;
+        initial .bc = 0;
+        while b < f.num_blocks && ok;
+        bl = gi(f.block_len, b, 0);
+        if bl > 0 {
+            (ti, inl, top) = (bs(f, b) + bl - 1, b >= h && b <= l, oa(f, bs(f, b) + bl - 1));
+            if top == IR[#jmp] {
+                t = gi(f.a0, ti, -1);
+                if inl && b == l && t == h {
+                    bc' = bc + 1;
+                } else if inl && t <= b || !inl && (t > h && t <= l || t == h && b >= h) {
+                    ok' = false;
+                } else if !inl && t == h {
+                    (ec', eb') = (ec + 1, b);
+                };
+            } else if top == IR[#br_if] {
+                (t1, t2) = (gi(f.a1, ti, -1), gi(f.a2, ti, -1));
+                if !inl && (t1 >= h && t1 <= l || t2 >= h && t2 <= l) || inl && (t1 <= b || t2 <= b) {
+                    ok' = false;
+                };
+            };
+        };
+    };
+    if !cfg.ok || cfg.ec == 0 || cfg.bc != 1 { (false, 0, -1, false, false, false) } else {
+        (hs, le, hfma) = (
+            bs(f, h),
+            be(f, l),
+            isa_has_features(f.host_features, bitOr(FEAT[#avx], FEAT[#fma])),
+        );
+        sc = loop k {
+            initial .ok = true;
+            initial .cx = false;
+            initial .dx = false;
+            initial .fm = false;
+            while hs + k < le && ok;
+            (i, o) = (hs + k, oa(f, hs + k));
+            chk = gi(f.imm, i, 0) == BI_RELOC[#ir_int_checked] && is_checked_int_op(o);
+            ok' = !(ir_is_call(o)
+                || o == IR[#tail_call]
+                || o == IR[#tail_call_indirect]
+                || chk
+                || o == IR[#fma] && !hfma
+                || o == IR[#wipe]);
+            is_sh = o == IR[#shl] || o == IR[#sar] || o == IR[#shr];
+            is_eqf = o == IR[#fcmp] && (gi(f.a2, i, -1) == CC[#e] || gi(f.a2, i, -1) == CC[#ne]);
+            sh_c = gi(f.a1, i, -1);
+            sh_imm = oa(f, sh_c) == IR[#const_i64] && gi(f.imm, sh_c, -1) >= 0 && gi(f.imm, sh_c, -1) <= 63;
+            cx' = cx
+                || o == IR[#div]
+                || o == IR[#mod]
+                || is_sh && !sh_imm
+                || is_eqf && gi(f.a0, i, -1) != gi(f.a1, i, -2);
+            (dx', fm') = (dx || o == IR[#div] || o == IR[#mod], fm || o == IR[#fma]);
+        };
+        (sc.ok, cfg.ec, cfg.eb, sc.cx, sc.dx, sc.fm)
+    }
+}
+
+local rax_cons_ok(
+    f: IrFunc,
+    ra: RegAllocPlan,
+    ana: X64SuperoptAna,
+    cp: X64ShrinkCmovPlan,
+    aux: ([int], [int], [int], [X64BiSeg]),
+    bd: bool,
+    vc: (int, int),
+) -> bool {
+    (hsk, iidx, sof, segs) = aux;
+    (v, c) = vc;
+    (op, im, a0, a1) = (gi(f.ops, c, -1), gi(f.imm, c, 0), gi(f.a0, c, -1), gi(f.a1, c, -1));
+    (sid, chk) = (gi(sof, c, -1), im == BI_RELOC[#ir_int_checked] && is_checked_int_op(op));
+    if sid >= 0 && c == segs[sid].seg_s { false } else if gi(iidx, c, -1) >= 0 { true } else if chk {
+        ok_a = op == IR[#cmp] || op == IR[#sar] && a1 != v || a1 != v || a0 == v || alloc_reg(ra, c) >= 0;
+        bd && !is_bi_ovf_op(f, ana, cp, c) && op != IR[#div] && op != IR[#mod] && ok_a
+    } else if op == IR[#call] {
+        gi(f.a2, c, 0) == 1 && im == BI_RELOC[#ir_rc_dup_inline] && gi(cp.uses, c, 1) == 0
+    } else if op == IR[#ret] { gi(f.types, v, 0) != TY[#f64] } else if op == IR[#load_i64] {
+        gi(f.a2, c, 0) != LOWER_OPT_FLAG[#bounds_guard_8]
+    } else if op in RAX_CONS_MEM { true } else if op in RAX_CONS_ALU {
+        if op == IR[#sub] && a1 == v && a0 != v { false } else if op in RAX_SOPT_IN {
+            be_c = be(f, gi(ana.vblk, c, 0));
+            loop k {
+                initial .ok = true;
+                while c + 1 + k < be_c && ok;
+                (j, oj) = (c + 1 + k, gi(f.ops, c + 1 + k, -1));
+                u = gi(f.a0, j, -1) == c || gi(f.a1, j, -1) == c || ir_uses_a2(oj) && gi(f.a2, j, -1) == c;
+                sk0 = gi(cp.skip_inst, j, 0) == 0 && gi(hsk, j, 0) == 0 && gi(iidx, j, -1) < 0;
+                ok' = !(u && oj in RAX_SOPT_OUT && sk0);
+            }.ok
+        } else { true }
+    } else { false }
+}
+
+/// Computes single-use adjacent spill-store/reload forwarding in `rax` (`(rax_skip_st, rax_in_v)`).
+x64_analyze_rax_fwd_raw_impl(
+    f: IrFunc,
+    ra: RegAllocPlan,
+    ana: X64SuperoptAna,
+    cp: X64ShrinkCmovPlan,
+    aux: ([int], [int], [int], [X64BiSeg]),
+    bd: bool,
+) -> ([int], [int]) {
+    (hsk, iidx, sof, _) = aux;
+    n = f.ops.len;
+    stlu = loop k {
+        initial .u = fill_ints(n, 0);
+        while k < n;
+        fv = gi(cp.stl_fwd, k, -1);
+        u' = if fv >= 0 && fv < n then si(u, fv, 1) else u;
+    }.u;
+    res = loop v {
+        initial .sk = fill_ints(n, 0);
+        initial .iv = fill_ints(n, -1);
+        while v < n;
+        (b, op, im) = (gi(ana.vblk, v, -1), gi(f.ops, v, -1), gi(f.imm, v, 0));
+        chk = im == BI_RELOC[#ir_int_checked] && is_checked_int_op(op);
+        ld = op == IR[#load_i64]
+            && gi(cp.stl_fwd, v, -1) < 0
+            && gi(f.a2, v, 0) != LOWER_OPT_FLAG[#bounds_guard_8];
+        p1 = if chk then bd && !is_bi_ovf_op(f, ana, cp, v) && op != IR[#div] && op != IR[#mod] else ld
+            || op in RAX_PROD_OPS;
+        sp = gi(f.types, v, 0) != TY[#f64] && alloc_reg(ra, v) < 0 && gi(ra.vreg_spill, v, -1) >= 0;
+        ok = b >= 0 && gi(cp.skip_blk, b, 0) == 0 && gi(cp.skip_inst, v, 0) == 0 && gi(hsk, v, 0) == 0;
+        if ok && sp && gi(stlu, v, 0) == 0 && (gi(iidx, v, -1) >= 0 || p1) {
+            be_v = be(f, b);
+            c = loop k {
+                initial .f_ = -1;
+                while v + 1 + k < be_v && f_ < 0;
+                j = v + 1 + k;
+                skj = gi(cp.skip_inst, j, 0) != 0
+                    || gi(hsk, j, 0) != 0
+                    || (bd || gi(sof, j, -1) >= 0) && is_bi_rc_guard(f, cp, j);
+                f_' = if !skj then j else f_;
+            }.f_;
+            if c > v
+                && gi(ana.live_end, v, -1) == c
+                && gi(iv, c, -1) < 0
+                && rax_cons_ok(f, ra, ana, cp, aux, bd, (v, c)) {
+                (sk', iv') = (si(sk, v, 1), si(iv, c, v));
+            };
+        };
+    };
+    (res.sk, res.iv)
+}
+
+/// Returns `true` iff [r] is `rbp` or `rsp`.
+v2_fp(r: int) -> bool = r == REG[#rbp] || r == REG[#rsp];
+
+/// Tests bit [op] in the 81-opcode mask pair at [idx].
+v2_hm(idx: int, op: int) -> bool = if op >= 0 && op < 60 { bitAnd(shr(M[idx], op), 1) != 0 } else {
+    op >= 60 && op < 81 && bitAnd(shr(M[idx + 1], op - 60), 1) != 0
+};
+
+/// Bounds-safe [X64Inst] read defaulting to `nop`.
+v2_gx(a: [X64Inst], i: int) -> X64Inst = a[i] else #outOfBounds -> @sentinel inst_zero(OP[#nop]);
+
+/// Bounds-safe [X64Inst] update returning [a] unchanged on out-of-bounds [i].
+v2_sx(a: [X64Inst], i: int, v: X64Inst) -> [X64Inst] = if i >= 0 && i < a.len then a.set(i, v) else a;
+
+/// Returns `true` iff key [k] is present with a non-zero value in [m].
+v2_mhas(m: Map(int, int), k: int) -> bool = (m.get(k) else #notFound -> @sentinel 0) != 0;
+
+local clr_b(m: int, r: int) -> int = bitAnd(m, bitXor(65535, shl(1, r)));
+
+/// Returns `true` iff instruction [i] is kept, unlabelled, and unpinned.
+v2_cok(m: int, pi: PeepPinInfo, kp: [int], i: int) -> bool = i < m
+    && gi(kp, i, 1) != 0
+    && gi(pi.is_lbl, i, 0) == 0
+    && gi(pi.pinned, i, 0) == 0;
+
+/// Returns `true` iff branch instruction [i] is kept, unlabelled, and has no relocation.
+v2_jok(m: int, pi: PeepPinInfo, kp: [int], i: int) -> bool = i < m
+    && gi(kp, i, 1) != 0
+    && gi(pi.is_lbl, i, 0) == 0
+    && gi(pi.rel_inst, i, -1) < 0;
+
+/// Resolves intra-function branch target index of instruction [j], or `-1`.
+v2_br_tgt(cx: V2Ctx, pi: PeepPinInfo, j: int) -> int = if gi(pi.rel_inst, j, -1) >= 0 { -1 } else {
+    fk = gi(pi.fix_inst, j, -1);
+    if fk >= 0 {
+        lo = gi(cx.u.lbl_offs, gi(cx.u.fix_blks, fk, -1), -1);
+        if lo >= 0 then gi(cx.ds.pc_to_idx, lo, -1) else -1
+    } else { gi(pi.inline_tgt, j, -1) }
+};
+
+/// Scans [insts] for frame-pointer escapes and negative `[rbp-disp]` load offsets.
+v2_scan_frame(insts: [X64Inst]) -> (bool, Map(int, int)) {
+    st = loop k {
+        initial .esc = false;
+        initial .lds: Map(int, int) = Map();
+        while k < insts.len;
+        (ins, op) = (insts[k], insts[k].op);
+        if op == OP[#lea_mem] && v2_fp(ins.src)
+            || (op == EXT_OP[#lea_sib] || op == OP[#load_sib]) && (v2_fp(ins.src) || v2_fp(ins.src2))
+            || op == OP[#mov_rr] && v2_fp(ins.src) && !v2_fp(ins.dst) {
+            esc' = true;
+        } else if (op == OP[#load_mem] || op == OP[#movsd_load]) && ins.src == REG[#rbp] && ins.disp < 0 {
+            lds*.set(ins.disp, 1);
+        } else if op == EXT_OP[#movaps_load] && ins.src == REG[#rbp] && ins.disp < 0 {
+            lds*.set(ins.disp, 1);
+            lds*.set(ins.disp + 8, 1);
+        };
+    };
+    (st.esc, st.lds)
+}
+
+/// Returns `true` iff [ins] may read GPR [r].
+v2_rgpr(ins: X64Inst, r: int) -> bool {
+    op = ins.op;
+    if (op == EXT_OP[#xor32_rr] || op == OP[#xor_rr]) && ins.dst == ins.src || v2_hm(6, op) {
+        false
+    } else if v2_hm(8, op) { ins.dst == r } else if v2_hm(10, op) { ins.src == r } else if v2_hm(12, op) {
+        ins.src == r || ins.src2 == r
+    } else if op == OP[#cqo] { r == REG[#rax] } else if op == OP[#idiv_r] {
+        r == REG[#rax] || r == REG[#rdx] || ins.src == r
+    } else if op >= OP[#shl_cl] && op <= OP[#shr_cl] { r == REG[#rcx] || ins.dst == r } else {
+        ins.dst == r || ins.src == r
+    }
+}
+
+/// Returns `true` iff [ins] may read XMM register [x].
+v2_rxmm(ins: X64Inst, x: int) -> bool {
+    op = ins.op;
+    if op == OP[#xorpd] && ins.dst == ins.src || v2_hm(16, op) { false } else if v2_hm(18, op) {
+        ins.src == x
+    } else if v2_hm(20, op) { ins.dst == x || ins.src == x } else if op == OP[#vxorpd] {
+        ins.src != ins.src2 && (ins.src == x || ins.src2 == x)
+    } else { ins.dst == x || ins.src == x || ins.src2 == x }
+}
+
+local eval_dead(pi: PeepPinInfo, kp: [int], out: [X64Inst], j: int, kd: int, arg: int) -> int {
+    (ins, op) = (v2_gx(out, j), v2_gx(out, j).op);
+    is_c = op == OP[#call_rel32] || op == OP[#call_reg];
+    if kd == 0 {
+        if op == OP[#setcc] || op == OP[#cmovcc] || op == OP[#jcc_rel32] || op == OP[#jmp_reg] {
+            -1
+        } else if v2_hm(0, op) { 1 } else { 0 }
+    } else if kd == 1 || kd == 2 {
+        if op == OP[#ud2] { 1 } else if op == OP[#ret] || is_c {
+            in_m = arg >= 0 && arg < 16 && bitAnd(shr(if op == OP[#ret] then 4034 else 3072, arg), 1) != 0;
+            c_ok = !(op == OP[#call_reg] && ins.src == arg)
+                && (if kd == 2 then in_m else arg == 10 || arg == 11);
+            if op == OP[#ret] && in_m || is_c && c_ok then 1 else -1
+        } else if op == OP[#setcc] && ins.dst == arg {
+            nx = v2_gx(out, j + 1);
+            ok_s = j + 1 < out.len && gi(kp, j + 1, 1) != 0 && gi(pi.is_lbl, j + 1, 0) == 0;
+            if ok_s && nx.op == OP[#movzx_r64_r8] && nx.dst == arg && nx.src == arg then 1 else -1
+        } else if v2_rgpr(ins, arg) || op == OP[#jmp_reg] { -1 } else if v2_hm(2, op) && ins.dst == arg
+            || op == OP[#xor_rr] && ins.dst == arg && ins.src == arg { 1 } else { 0 }
+    } else if kd == 3 {
+        if op == OP[#ud2] { 1 } else if op == OP[#ret] { if arg != 0 then 1 else -1 } else if is_c {
+            if arg >= 8 then 1 else -1
+        } else if v2_rxmm(ins, arg) || op == OP[#jmp_reg] { -1 } else if (v2_hm(14, op)
+            || op == OP[#xorpd]
+            || op == OP[#vxorpd])
+            && ins.dst == arg { 1 } else { 0 }
+    } else {
+        is_ld = op == OP[#load_mem] || op == OP[#movsd_load] || op == EXT_OP[#movaps_load];
+        is_st = op == OP[#store_mem] || op == OP[#movsd_store] || op == OP[#store_zero_mem];
+        if op == OP[#ret] || op == OP[#ud2] { 1 } else if is_c || op == OP[#jmp_reg] { -1 } else if is_ld
+            && ins.src == REG[#rbp]
+            && ins.disp < arg + 8
+            && arg < ins.disp + (if op == EXT_OP[#movaps_load] then 16 else 8) { -1 } else if is_st
+            && ins.dst == REG[#rbp]
+            && ins.disp == arg { 1 } else { 0 }
+    }
+}
+
+/// Bounded CFG forward deadness query for flags (`kd=0`), GPR (`1`/`2`), XMM (`3`), or spill (`4`).
+v2_sdead(
+    cx: V2Ctx,
+    pi: PeepPinInfo,
+    kp: [int],
+    out: [X64Inst],
+    st0: int,
+    lim: int,
+    kd: int,
+    arg: int,
+    dp: int,
+) -> bool = !(kd == 1 && v2_fp(arg))
+    && loop {
+        initial j = st0;
+        initial steps = 0;
+        initial .done = false;
+        initial .dead = false;
+        while steps < lim && !done;
+        m = out.len;
+        if j >= m {
+            done' = true;
+        } else if gi(kp, j, 1) == 0 {
+            j' = j + 1;
+        } else {
+            op = v2_gx(out, j).op;
+            if op == OP[#jmp_rel32] {
+                t = if dp > 0 then v2_br_tgt(cx, pi, j) else -1;
+                (dead', done') = (
+                    t >= 0 && t < m && v2_sdead(cx, pi, kp, out, t, lim, kd, arg, dp - 1),
+                    true,
+                );
+            } else if op == OP[#jcc_rel32] && kd != 0 {
+                t = if dp > 0 && kd != 2 then v2_br_tgt(cx, pi, j) else -1;
+                ok2 = t >= 0 && t < m && v2_sdead(cx, pi, kp, out, j + 1, lim, kd, arg, dp - 1);
+                (dead', done') = (ok2 && v2_sdead(cx, pi, kp, out, t, lim, kd, arg, dp - 1), true);
+            } else {
+                r = eval_dead(pi, kp, out, j, kd, arg);
+                if r != 0 {
+                    (dead', done') = (r > 0, true);
+                } else {
+                    (j', steps') = (j + 1, steps + 1);
+                };
+            };
+        };
+    }.dead;
+
+/// Advances the straight-line known-nonnull GPR bitmask [nn] across instruction [ins].
+v2_nn_step(nn: int, ins: X64Inst) -> int {
+    op = ins.op;
+    if op >= OP[#jmp_rel32] && op <= OP[#ud2] && op != OP[#jcc_rel32] { 0 } else {
+        dok = ins.disp >= -256 && ins.disp <= 4096;
+        ld = op == OP[#load_mem] || op == OP[#movsd_load] || op == EXT_OP[#movaps_load];
+        st = op == OP[#store_mem]
+            || op == OP[#store_zero_mem]
+            || op == OP[#movsd_store]
+            || op == EXT_OP[#movaps_store];
+        n1 = if dok && ld && !v2_fp(ins.src) { bitOr(nn, shl(1, ins.src)) } else if dok
+            && st
+            && !v2_fp(ins.dst) { bitOr(nn, shl(1, ins.dst)) } else { nn };
+        if op == OP[#lea_rip] { bitOr(n1, shl(1, ins.dst)) } else if op == OP[#mov_rr] && !v2_fp(ins.dst) {
+            if bitAnd(shr(n1, ins.src), 1) != 0 then bitOr(n1, shl(1, ins.dst)) else clr_b(n1, ins.dst)
+        } else if op == OP[#cqo] { clr_b(n1, REG[#rdx]) } else if op == OP[#idiv_r] {
+            bitAnd(n1, bitXor(65535, 5))
+        } else if v2_hm(4, op) && !v2_fp(ins.dst) { clr_b(n1, ins.dst) } else { n1 }
+    }
+}

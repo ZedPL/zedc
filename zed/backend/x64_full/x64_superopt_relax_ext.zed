@@ -1,0 +1,480 @@
+//! Machine cold-block island sinking, basic-block `[base+disp]` STLF cache, back-coalescing operand renamer,
+//! and DOIT-select / power-of-2 div-mod superopt helpers (`PortCaps = []`, `@cryptosafe`-safe).
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, fits_i32, gi, patch_i32, push_u32, si};
+import inst.{CC, OP, REG, X64Inst, inst_mem, inst_rr, inst_zero, mk_inst};
+import ir.{IR, IrFunc, RegAllocPlan};
+import lower_bigint.{BI_RELOC};
+import par_copy.{emit1, load_gpr, spill_disp, store_gpr};
+import superopt.{
+    x64_lower_doit_abs,
+    x64_lower_doit_max,
+    x64_lower_doit_min,
+    x64_lower_sdiv_pow2,
+    x64_lower_smod_pow2,
+};
+import x64_enc_consts.{OPC, OPC_0F, PFX, WIDTH};
+import x64_peephole.{PeepDecStream, PeepPinInfo, X64PeepOut};
+import x64_superopt_mach.{
+    MK,
+    br_tgt_idx,
+    build_real_tgts,
+    gb,
+    has_m,
+    inst_ud,
+    is_fp,
+    is_term_op,
+    set_i,
+    split_cfg_blks,
+    xb,
+};
+
+/// Basic-block `[base + disp]` memory-to-register forwarding cache (`<= 16` active entries).
+struct StlfC { bs: [int], ds: [int], xs: [int], rs: [int] }
+
+/// CFG block summary used by cold-block island sinking.
+struct SinkBlks { bs: [int], be: [int], i2b: [int], safe: [int], call_b: [int], utgt: [int], ft: [int] }
+
+local struct ReordEmit { buf: [int], nro: [int], poff: [int], ptgt: [int], pnpc: [int], ok: bool }
+
+// --- Basic-Block `[base + disp]` STLF Cache ---
+
+sc_empty() -> StlfC = StlfC(bs: [], ds: [], xs: [], rs: []);
+
+local sc_prune_mem(c: StlfC, base: int, disp: int, sz: int, esc: bool) -> StlfC {
+    st = loop k {
+        initial .bs: [int] = [];
+        initial .ds: [int] = [];
+        initial .xs: [int] = [];
+        initial .rs: [int] = [];
+        while k < c.bs.len;
+        (eb, ed) = (gi(c.bs, k, -1), gi(c.ds, k, 0));
+        hit = if esc || base == REG[#rsp] || eb == REG[#rsp] { true } else if base == REG[#rbp] && disp < 0 {
+            eb == REG[#rbp] && disp < ed + 8 && ed < disp + sz
+        } else if base == REG[#rbp] { true } else { !(eb == REG[#rbp] && ed < 0) };
+        if !hit {
+            (bs', ds') = (bs.push(eb), ds.push(ed));
+            (xs', rs') = (xs.push(gi(c.xs, k, 0)), rs.push(gi(c.rs, k, -1)));
+        };
+    };
+    StlfC(bs: st.bs, ds: st.ds, xs: st.xs, rs: st.rs)
+}
+
+local sc_prune_regs(c: StlfC, def_m: int) -> StlfC = if def_m == 0 { c } else {
+    st = loop k {
+        initial .bs: [int] = [];
+        initial .ds: [int] = [];
+        initial .xs: [int] = [];
+        initial .rs: [int] = [];
+        while k < c.bs.len;
+        (eb, ex, er) = (gi(c.bs, k, -1), gi(c.xs, k, 0), gi(c.rs, k, -1));
+        rb = if ex != 0 then xb(er) else gb(er);
+        if !has_m(def_m, gb(eb)) && !has_m(def_m, rb) {
+            (bs', ds', xs', rs') = (bs.push(eb), ds.push(gi(c.ds, k, 0)), xs.push(ex), rs.push(er));
+        };
+    };
+    StlfC(bs: st.bs, ds: st.ds, xs: st.xs, rs: st.rs)
+};
+
+local sc_put(c: StlfC, b: int, d: int, x: int, r: int) -> StlfC = if c.bs.len >= MK[#max_cache] { c } else {
+    StlfC(bs: c.bs.push(b), ds: c.ds.push(d), xs: c.xs.push(x), rs: c.rs.push(r))
+};
+
+local sc_lookup(c: StlfC, b: int, d: int, x: int) -> int = loop k {
+    initial .hit = -1;
+    while k < c.bs.len && hit < 0;
+    if gi(c.bs, k, -1) == b && gi(c.ds, k, 0) == d && gi(c.xs, k, -1) == x {
+        hit' = gi(c.rs, k, -1);
+    };
+}.hit;
+
+/// Advances basic-block `[base + disp]` STLF cache [c] across instruction [ins].
+sc_step(c: StlfC, ins: X64Inst, is_rel: bool, esc: bool) -> StlfC {
+    op = ins.op;
+    clr = is_term_op(op) && op != OP[#jcc_rel32]
+        || op == OP[#call_rel32]
+        || op == OP[#call_reg]
+        || op == OP[#push_r]
+        || op == OP[#pop_r];
+    if clr { sc_empty() } else if op == OP[#store_mem] {
+        c1 = sc_prune_mem(c, ins.dst, ins.disp, 8, esc);
+        if !is_fp(ins.src) then sc_put(c1, ins.dst, ins.disp, 0, ins.src) else c1
+    } else if op == OP[#store_zero_mem] { sc_prune_mem(c, ins.dst, ins.disp, 8, esc) } else if op
+        == OP[#movsd_store]
+        || op == EXT_OP[#movaps_store] {
+        sz = if op == OP[#movsd_store] then 8 else 16;
+        c1 = sc_prune_mem(c, ins.dst, ins.disp, sz, esc);
+        if sz == 8 then sc_put(c1, ins.dst, ins.disp, 1, ins.src) else c1
+    } else if op == OP[#load_mem] && !is_fp(ins.dst) {
+        c1 = sc_prune_regs(c, gb(ins.dst));
+        if ins.dst != ins.src then sc_put(c1, ins.src, ins.disp, 0, ins.dst) else c1
+    } else if op == OP[#movsd_load] {
+        sc_put(sc_prune_regs(c, xb(ins.dst)), ins.src, ins.disp, 1, ins.dst)
+    } else if is_rel && op != EXT_OP[#load_rip] { sc_empty() } else {
+        (_, dm) = inst_ud(ins, inst_zero(OP[#nop]), false, is_rel);
+        if has_m(dm, gb(REG[#rsp])) || has_m(dm, gb(REG[#rbp])) then sc_empty() else sc_prune_regs(c, dm)
+    }
+}
+
+/// Attempts general `[base + disp]` STLF / redundant-load / redundant-store elimination at index [k].
+try_stlf_at(c: StlfC, cur: X64Inst, kp: [int], out: [X64Inst], md: [int], k: int) -> (
+    bool,
+    [int],
+    [X64Inst],
+    [int],
+    StlfC,
+) {
+    op = cur.op;
+    is_ld = op == OP[#load_mem] && !is_fp(cur.dst) || op == OP[#movsd_load];
+    if is_ld {
+        (ix, db, mv) = if op == OP[#movsd_load] then (1, xb(cur.dst), OP[#movsd_rr]) else (
+            0,
+            gb(cur.dst),
+            OP[#mov_rr],
+        );
+        hit = sc_lookup(c, cur.src, cur.disp, ix);
+        if hit == cur.dst { (true, si(kp, k, 0), out, si(md, k, 1), c) } else if hit >= 0
+            && (ix != 0 || !is_fp(hit)) {
+            c1 = sc_prune_regs(c, db);
+            c2 = if ix != 0 || cur.dst != cur.src then sc_put(c1, cur.src, cur.disp, ix, cur.dst) else c1;
+            (true, kp, set_i(out, k, inst_rr(mv, cur.dst, hit)), si(md, k, 1), c2)
+        } else { (false, kp, out, md, c) }
+    } else if (op == OP[#store_mem] && !is_fp(cur.src) || op == OP[#movsd_store])
+        && cur.dst == REG[#rbp]
+        && cur.disp < 0
+        && sc_lookup(c, cur.dst, cur.disp, if op == OP[#movsd_store] then 1 else 0) == cur.src {
+        (true, si(kp, k, 0), out, si(md, k, 1), c)
+    } else { (false, kp, out, md, c) }
+}
+
+// --- Machine-Level Cold-Block Island Sinking Helpers ---
+
+/// Builds per-block safety, call, and fallthrough summaries for cold-block island sinking.
+build_sink_blks(ds: PeepDecStream, pi: PeepPinInfo, u: X64PeepOut, body_s: int) -> SinkBlks {
+    m = ds.insts.len;
+    (bs, be, i2b) = split_cfg_blks(ds, build_real_tgts(ds, u, pi.inline_tgt), pi.is_lbl, true);
+    nb = bs.len;
+    st = loop b {
+        initial .safe = fill_ints(nb, 0);
+        initial .call_b = fill_ints(nb, 0);
+        initial .utgt = fill_ints(nb, -1);
+        initial .ft = fill_ints(nb, 0);
+        while b < nb;
+        (lo, hi) = (gi(bs, b, 0), gi(be, b, 0));
+        sc = loop j {
+            initial .ok = b > 0 && lo >= body_s;
+            initial .hc = 0;
+            while lo + j < hi;
+            k = lo + j;
+            (op, dst, rel) = (ds.insts[k].op, ds.insts[k].dst, gi(pi.rel_inst, k, -1) >= 0);
+            bad = op == OP[#push_r]
+                || op == OP[#pop_r]
+                || op == OP[#ret]
+                || op == OP[#jmp_reg]
+                || op == OP[#ud2]
+                || (op == OP[#add_ri] || op == OP[#sub_ri]) && dst == REG[#rsp]
+                || op == OP[#jmp_rel32] && rel;
+            (ok', hc') = (ok && !bad, if op == OP[#call_rel32] || op == OP[#call_reg] then 1 else hc);
+        };
+        lop = ds.insts[hi - 1].op;
+        ti = if lop == OP[#jmp_rel32] then br_tgt_idx(ds, pi, u, hi - 1) else -1;
+        tb = if ti >= 0 && ti < m then gi(i2b, ti, -1) else -1;
+        (safe', call_b') = (si(safe, b, if sc.ok then 1 else 0), si(call_b, b, sc.hc));
+        (utgt', ft') = (
+            si(utgt, b, tb),
+            si(ft, b, if !is_term_op(lop) || lop == OP[#jcc_rel32] then 1 else 0),
+        );
+    };
+    SinkBlks(bs:, be:, i2b:, safe: st.safe, call_b: st.call_b, utgt: st.utgt, ft: st.ft)
+}
+
+local emit_one_reordered_blk(
+    code: [int],
+    ds: PeepDecStream,
+    pi: PeepPinInfo,
+    u: X64PeepOut,
+    sb: SinkBlks,
+    st0: ReordEmit,
+    b: int,
+    ej: int,
+) -> ReordEmit {
+    (lo, hi) = (gi(sb.bs, b, 0), gi(sb.be, b, 0));
+    inn = loop j {
+        initial .bf = st0.buf;
+        initial .ro = st0.nro;
+        initial .po = st0.poff;
+        initial .pt = st0.ptgt;
+        initial .pn = st0.pnpc;
+        initial .iok = st0.ok;
+        while lo + j < hi && iok;
+        k = lo + j;
+        (ins, ri, off0) = (ds.insts[k], gi(pi.rel_inst, k, -1), bf.len);
+        if (ins.op == OP[#jmp_rel32] || ins.op == OP[#jcc_rel32]) && ri < 0 {
+            ti = br_tgt_idx(ds, pi, u, k);
+            tb = if ti >= 0 && ti < ds.insts.len then gi(sb.i2b, ti, -1) else -1;
+            if tb < 0 {
+                iok' = false;
+            } else {
+                ij = ins.op == OP[#jcc_rel32];
+                b0 = if ij then bf.push(PFX[#esc_0f]).push(OPC_0F[#jcc_rel32_base] + ins.cc) else bf.push(
+                    OPC[#jmp_rel32],
+                );
+                b1 = push_u32(b0, 0);
+                po' = po.push(off0 + (if ij then 2 else 1));
+                (bf', pt', pn') = (b1, pt.push(tb), pn.push(b1.len));
+            };
+        } else {
+            (s0, e0) = (gi(ds.starts, k, 0), gi(ds.starts, k + 1, 0));
+            bf' = loop q {
+                initial .x = bf;
+                while s0 + q < e0;
+                x*.push(gi(code, s0 + q, 0));
+            }.x;
+            ro' = if ri >= 0 then si(ro, ri, off0 + gi(pi.rel_delta, ri, 0)) else ro;
+        };
+    };
+    if !inn.iok {
+        ReordEmit(buf: inn.bf, nro: inn.ro, poff: inn.po, ptgt: inn.pt, pnpc: inn.pn, ok: false)
+    } else if ej >= 0 {
+        b2 = push_u32(inn.bf.push(OPC[#jmp_rel32]), 0);
+        ReordEmit(
+            buf: b2,
+            nro: inn.ro,
+            poff: inn.po.push(inn.bf.len + 1),
+            ptgt: inn.pt.push(ej),
+            pnpc: inn.pn.push(b2.len),
+            ok: true,
+        )
+    } else { ReordEmit(buf: inn.bf, nro: inn.ro, poff: inn.po, ptgt: inn.pt, pnpc: inn.pn, ok: true) }
+}
+
+/// Re-emits decoded machine blocks in order [ord], inserting explicit `jmp`s from [ejmp] and remapping
+/// relocs.
+emit_reordered_blks(
+    code: [int],
+    ds: PeepDecStream,
+    pi: PeepPinInfo,
+    u: X64PeepOut,
+    sb: SinkBlks,
+    ord: [int],
+    ejmp: [int],
+) -> X64PeepOut {
+    em = loop idx {
+        initial .st = ReordEmit(buf: [], nro: u.rel_offs, poff: [], ptgt: [], pnpc: [], ok: true);
+        initial .bpc = fill_ints(sb.bs.len, 0);
+        while idx < ord.len && st.ok;
+        b = gi(ord, idx, 0);
+        bpc' = si(bpc, b, st.buf.len);
+        st' = emit_one_reordered_blk(code, ds, pi, u, sb, st, b, gi(ejmp, b, -1));
+    };
+    if !em.st.ok { u } else {
+        pt = loop p {
+            initial .bf = em.st.buf;
+            initial .ok = true;
+            while p < em.st.poff.len && ok;
+            d = gi(em.bpc, gi(em.st.ptgt, p, 0), 0) - gi(em.st.pnpc, p, 0);
+            if fits_i32(d) {
+                bf' = patch_i32(bf, gi(em.st.poff, p, 0), d);
+            } else {
+                ok' = false;
+            };
+        };
+        if !pt.ok then u else X64PeepOut(
+            code: pt.bf,
+            lbl_offs: [0],
+            fix_offs: [],
+            fix_blks: [],
+            rel_offs: em.st.nro,
+            insts_saved: 1,
+        )
+    }
+}
+
+/// Selects eligible inline cold call islands to sink to the function tail.
+plan_cold_sink(sb: SinkBlks, body_s: int) -> ([int], [int], [int]) {
+    nb = sb.bs.len;
+    pl = loop prev {
+        initial .sunk = fill_ints(nb, 0);
+        initial .ejmp = fill_ints(nb, -1);
+        initial .cold_o: [int] = [];
+        while prev + 2 < nb;
+        jn = gi(sb.utgt, prev, -1);
+        cand = gi(sunk, prev, 0) == 0
+            && gi(sb.bs, prev, 0) >= body_s
+            && gi(sb.call_b, prev, 0) == 0
+            && jn > prev + 1
+            && jn < nb
+            && jn - (prev + 1) <= 8;
+        if cand {
+            chk = loop j {
+                initial .ok = true;
+                initial .hc = false;
+                while prev + 1 + j < jn && ok;
+                b = prev + 1 + j;
+                (ok', hc') = (gi(sunk, b, 0) == 0 && gi(sb.safe, b, 0) != 0, hc || gi(sb.call_b, b, 0) != 0);
+            };
+            if chk.ok && chk.hc {
+                upd = loop j {
+                    initial .sk = sunk;
+                    initial .co = cold_o;
+                    while prev + 1 + j < jn;
+                    (sk', co') = (si(sk, prev + 1 + j, 1), co.push(prev + 1 + j));
+                };
+                (sunk', cold_o') = (upd.sk, upd.co);
+                eb = jn - 1;
+                ejmp' = if gi(sb.ft, eb, 0) != 0 then si(ejmp, eb, jn) else ejmp;
+            };
+        };
+    };
+    (pl.sunk, pl.ejmp, pl.cold_o)
+}
+
+// --- Back-Coalescing Register Renamer & IR DOIT/Div-Mod Superopt Helpers ---
+
+/// Renames register [s] to [d] across all operand slots of [ins], returning `#no` if unsupported.
+rename_use_inst(ins: X64Inst, s: int, d: int, is_x: bool) -> X64Inst | #no {
+    op = ins.op;
+    if is_x {
+        if op == OP[#movsd_rr] || op >= OP[#addsd] && op <= OP[#ucomisd] || op == OP[#xorpd] {
+            ins with { dst = if ins.dst == s then d else ins.dst, src = if ins.src == s then d else ins.src }
+        } else if op == OP[#movsd_store]
+            || op == EXT_OP[#movaps_store]
+            || op == OP[#cvttsd2si]
+            || op == OP[#movq_gpr_xmm] { ins with { src = if ins.src == s then d else ins.src } } else if op
+            == OP[#vfmadd213sd] {
+            ins with {
+                dst = if ins.dst == s then d else ins.dst,
+                src = if ins.src == s then d else ins.src,
+                src2 = if ins.src2 == s then d else ins.src2,
+            }
+        } else { #no }
+    } else if op >= OP[#add_rr] && op <= OP[#mov_rr]
+        || op == OP[#movzx_r64_r8]
+        || op == OP[#store_mem]
+        || op == OP[#load_mem]
+        || op == OP[#lea_mem] {
+        ins with { dst = if ins.dst == s then d else ins.dst, src = if ins.src == s then d else ins.src }
+    } else if op >= OP[#add_ri] && op <= OP[#neg_r]
+        || op >= OP[#shl_ri] && op <= OP[#shr_ri]
+        || op == OP[#store_zero_mem]
+        || op == OP[#movsd_store]
+        || op == OP[#movq_gpr_xmm]
+        || op == OP[#cvttsd2si] { ins with { dst = if ins.dst == s then d else ins.dst } } else if op
+        == OP[#movsd_load]
+        || op == OP[#movq_xmm_gpr]
+        || op == OP[#cvtsi2sd] { ins with { src = if ins.src == s then d else ins.src } } else if op
+        == OP[#load_sib]
+        || op == EXT_OP[#lea_sib] {
+        ins with {
+            dst = if ins.dst == s then d else ins.dst,
+            src = if ins.src == s then d else ins.src,
+            src2 = if ins.src2 == s then d else ins.src2,
+        }
+    } else { #no }
+}
+
+local emit_inst_seq(buf: [int], insts: [X64Inst]) -> [int] = loop k {
+    initial .b = buf;
+    while k < insts.len;
+    b' = emit1(b, insts[k]);
+}.b;
+
+local mov_vr(buf: [int], ra: RegAllocPlan, src: int, dst: int) -> [int] {
+    (rd, rs) = (gi(ra.vreg_reg, dst, -1), gi(ra.vreg_reg, src, -1));
+    if rd >= 0 { load_gpr(buf, ra, src, rd) } else if rs >= 0 { store_gpr(buf, ra, dst, rs) } else {
+        store_gpr(load_gpr(buf, ra, src, REG[#rax]), ra, dst, REG[#rax])
+    }
+}
+
+/// Lowers branchless `@cryptosafe` DOIT `select(cmp, u1, u2)` into `min`/`max`/`abs` `CMOVcc` sequences.
+try_doit_select_ext(
+    buf: [int],
+    fn: IrFunc,
+    ra: RegAllocPlan,
+    c_ok: [int],
+    c_val: [int],
+    dst: int,
+    u0: int,
+    u1: int,
+    u2: int,
+) -> [int] | #noMatch {
+    if u1 == u2 { mov_vr(buf, ra, u1, dst) } else if gi(c_ok, u0, 0) != 0 {
+        mov_vr(buf, ra, if gi(c_val, u0, 0) != 0 then u1 else u2, dst)
+    } else if gi(fn.ops, u0, -1) != IR[#cmp]
+        || !fn.cryptosafe && gi(fn.imm, u0, 0) == BI_RELOC[#ir_int_checked] { #noMatch } else {
+        (ca, cb, cc) = (gi(fn.a0, u0, -1), gi(fn.a1, u0, -1), gi(fn.a2, u0, -1));
+        (lt, gt) = (cc == CC[#l] || cc == CC[#le], cc == CC[#g] || cc == CC[#ge]);
+        s_min = lt && ca == u1 && cb == u2 || gt && ca == u2 && cb == u1;
+        s_max = gt && ca == u1 && cb == u2 || lt && ca == u2 && cb == u1;
+        chk1 = !fn.cryptosafe && gi(fn.imm, u1, 0) == BI_RELOC[#ir_int_checked];
+        chk2 = !fn.cryptosafe && gi(fn.imm, u2, 0) == BI_RELOC[#ir_int_checked];
+        is_abs = !chk1
+            && !chk2
+            && gi(c_ok, cb, 0) != 0
+            && gi(c_val, cb, 0) == 0
+            && (lt && ca == u2 && gi(fn.ops, u1, -1) == IR[#neg] && gi(fn.a0, u1, -1) == u2
+                || gt && ca == u1 && gi(fn.ops, u2, -1) == IR[#neg] && gi(fn.a0, u2, -1) == u1);
+        rd = gi(ra.vreg_reg, dst, -1);
+        if s_min || s_max {
+            (r1, r2) = (gi(ra.vreg_reg, u1, -1), gi(ra.vreg_reg, u2, -1));
+            dir = rd >= 0 && r1 >= 0 && r2 >= 0 && rd != r1;
+            (d, a, b) = if dir then (rd, r1, r2) else (REG[#rax], REG[#r10], REG[#r11]);
+            b1 = if dir then buf else load_gpr(load_gpr(buf, ra, u1, REG[#r10]), ra, u2, REG[#r11]);
+            b2 = emit_inst_seq(
+                b1,
+                if s_min then x64_lower_doit_min(d, a, b) else x64_lower_doit_max(d, a, b),
+            );
+            if dir then b2 else store_gpr(b2, ra, dst, REG[#rax])
+        } else if is_abs {
+            rc = gi(ra.vreg_reg, ca, -1);
+            dir = rd >= 0 && rc >= 0 && rd != rc;
+            (d, s) = if dir then (rd, rc) else (REG[#rax], REG[#r10]);
+            b1 = if dir then buf else load_gpr(buf, ra, ca, REG[#r10]);
+            b2 = emit_inst_seq(b1, x64_lower_doit_abs(d, s));
+            if dir then b2 else store_gpr(b2, ra, dst, REG[#rax])
+        } else { #noMatch }
+    }
+}
+
+/// Lowers signed power-of-2 `div`/`mod` without `idiv` for non-`@cryptosafe` functions.
+try_div_mod_ext(
+    b: [int],
+    fn: IrFunc,
+    ra: RegAllocPlan,
+    c_ok: [int],
+    c_val: [int],
+    dst: int,
+    op: int,
+    u0: int,
+    u1: int,
+) -> [int] | #noMatch = if fn.cryptosafe || gi(c_ok, u1, 0) == 0 { #noMatch } else {
+    c = gi(c_val, u1, 0);
+    if c == 1 {
+        if op == IR[#div] { mov_vr(b, ra, u0, dst) } else {
+            rd = gi(ra.vreg_reg, dst, -1);
+            if rd >= 0 then emit1(b, inst_rr(EXT_OP[#xor32_rr], rd, rd)) else emit1(
+                b,
+                inst_mem(OP[#store_zero_mem], REG[#rbp], 0, spill_disp(ra, gi(ra.vreg_spill, dst, 0))),
+            )
+        }
+    } else if c <= 1 || bitAnd(c, c - 1) != 0 { #noMatch } else {
+        k = loop step {
+            initial .v = c;
+            initial .sh = 0;
+            while step < WIDTH[#shift_mask_64] && v > 1;
+            (v', sh') = (v div 2, sh + 1);
+        }.sh;
+        (rd, r0) = (gi(ra.vreg_reg, dst, -1), gi(ra.vreg_reg, u0, -1));
+        (d, s) = (if rd >= 0 then rd else REG[#rax], if r0 >= 0 then r0 else REG[#r10]);
+        t = if d != REG[#r11] && s != REG[#r11] then REG[#r11] else REG[#r10];
+        match if op == IR[#div] then x64_lower_sdiv_pow2(d, s, t, k) else x64_lower_smod_pow2(d, s, t, k) {
+            #noMatch -> #noMatch,
+            ins -> {
+                b1 = emit_inst_seq(if r0 >= 0 then b else load_gpr(b, ra, u0, REG[#r10]), ins);
+                if rd >= 0 then b1 else store_gpr(b1, ra, dst, REG[#rax])
+            },
+        }
+    }
+};

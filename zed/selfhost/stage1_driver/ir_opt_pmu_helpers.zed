@@ -1,0 +1,439 @@
+//! Shared pure PMU optimization helpers (`PortCaps = []`) for `ir_opt_inline`, `ir_opt_scalar`, and
+//! `ir_opt_gvn_cse`.
+//!
+//! Provides `IR[#call_word]`/`IR[#ret_word]` splicing, COW bloat & loop classifiers, sound intra-block
+//! `drop(v)..dup(v)` RC cancellation, and algebraic/select-tag/negated-`br_if` folding (memory/address
+//! helpers live in `ir_opt_pmu_helpers_ext.zed`).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import lower_bigint.{IR_INT_CHECKED, IR_INT_RC_GUARD, IR_RC_DROP_INLINE, IR_RC_DUP_INLINE};
+import stage1_driver.ir_opt_inline_multi.{inline_callee_param_count, inline_callee_targets_blk0};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like, ir_remap_inst};
+import stage1_driver.ir_opt_rc_coalesce.{rc_count_uses, rc_rebuild_delete};
+import stage1_driver.lower_frames.{ExtPool};
+
+local MASK_U32 = 4294967295;
+
+/// Counts direct calls in [g] to COW array-push/concat helpers and `s1_arr_set*` helpers.
+callee_cow_counts(g: IrFunc, exts: ExtPool, fn_cnt: int) -> (int, int) {
+    res = loop i {
+        initial .pushes = 0;
+        initial .sets = 0;
+        while i < g.ops.len;
+        op = gi(g.ops, i, -1);
+        if op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call] {
+            ei = gi(g.a0, i, -1) - fn_cnt;
+            if ei >= 0 && ei < exts.names.len {
+                nm = exts.names[ei];
+                if nm.starts_with("s1_arr_push")
+                    || nm.starts_with("s1_arr_concat")
+                    || nm == "zed_s1_arr_push" {
+                    pushes' = pushes + 1;
+                } else if nm.starts_with("s1_arr_set") {
+                    sets' = sets + 1;
+                };
+            };
+        };
+    };
+    (res.pushes, res.sets)
+}
+
+/// Returns `true` iff [g] contains any backward CFG edge (`target <= block`), indicating a loop.
+callee_has_loop(g: IrFunc) -> bool = loop b {
+    initial .hit = false;
+    while b < g.num_blocks && !hit;
+    ti = gi(g.block_start, b, 0) + gi(g.block_len, b, 0) - 1;
+    op = if ti >= 0 && ti < g.ops.len then gi(g.ops, ti, -1) else -1;
+    hit' = op == IR[#jmp] && gi(g.a0, ti, 0) <= b
+        || op == IR[#br_if] && (gi(g.a1, ti, 0) <= b || gi(g.a2, ti, 0) <= b);
+}.hit;
+
+/// Counts direct calls (`call`/`call_word`/`tail_call`) in [f] targeting workspace symbol [sym].
+caller_site_count(f: IrFunc, sym: int) -> int = loop i {
+    initial .c = 0;
+    while i < f.ops.len;
+    op = gi(f.ops, i, -1);
+    if (op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call]) && gi(f.a0, i, -1) == sym {
+        c' = c + 1;
+    };
+}.c;
+
+local emit_raw_op(acc: IrFunc, op: int, ty: int, u0: int, u1: int, u2: int) -> IrFunc = acc with {
+    ops = acc.ops.push(op),
+    types = acc.types.push(ty),
+    a0 = acc.a0.push(u0),
+    a1 = acc.a1.push(u1),
+    a2 = acc.a2.push(u2),
+    imm = acc.imm.push(0),
+    secret = acc.secret.push(0),
+};
+
+local inline_word_1blk(f: IrFunc, cb: int, ci: int, g: IrFunc) -> (IrFunc, int, int) {
+    (p, ast, bend) = (inline_callee_param_count(g), gi(f.a1, ci, 0), g.ops.len - 1);
+    delta = bend - p - 2;
+    gv = for k in 0..<g.ops.len { if k < p then gi(f.call_args, ast + k, 0) else ci + (k - p) };
+    (lo_v, hi_v) = (gi(gv, gi(g.a0, bend, 0), 0), gi(gv, gi(g.a1, bend, 0), 0));
+    fv = for v in 0..<f.ops.len {
+        if v < ci { v } else if v == ci { lo_v } else if v == ci + 1 { hi_v } else { v + delta }
+    };
+    a1 = loop i {
+        initial .a = ir_empty_like(f);
+        while i < ci;
+        a' = ir_remap_inst(f, i, fv, 0, f.num_blocks, false, a);
+    }.a;
+    a2 = loop k {
+        initial .a = a1;
+        while p + k < bend;
+        a' = ir_remap_inst(g, p + k, gv, 0, 0, true, a);
+    }.a;
+    a3 = loop i {
+        initial .a = a2;
+        while ci + 2 + i < f.ops.len;
+        a' = ir_remap_inst(f, ci + 2 + i, fv, 0, f.num_blocks, false, a);
+    }.a;
+    bs = for b in 0..<f.num_blocks { gi(f.block_start, b, 0) + (if b <= cb then 0 else delta) };
+    bl = for b in 0..<f.num_blocks { gi(f.block_len, b, 0) + (if b == cb then delta else 0) };
+    (a3 with { num_blocks = f.num_blocks, block_start = bs, block_len = bl }, ci + bend - p, 0)
+}
+
+local inline_word_mblk(f: IrFunc, cb: int, ci: int, g: IrFunc) -> (IrFunc, int, int) {
+    (kb, p, ast) = (g.num_blocks, inline_callee_param_count(g), gi(f.a1, ci, 0));
+    m = if inline_callee_targets_blk0(g) then 1 else 0;
+    (g_emit, cont_b, bp0) = (g.ops.len - p, cb + kb + m, ci + m + g.ops.len - p);
+    (bp1, delta) = (bp0 + 1, g_emit + m);
+    gv = for k in 0..<g.ops.len { if k < p then gi(f.call_args, ast + k, 0) else ci + m + (k - p) };
+    fv = for v in 0..<f.ops.len {
+        if v < ci { v } else if v == ci { bp0 } else if v == ci + 1 { bp1 } else { v + delta }
+    };
+    a1 = loop i {
+        initial .a = ir_empty_like(f);
+        while i < ci;
+        a' = ir_remap_inst(f, i, fv, kb + m, cb, false, a);
+    }.a;
+    a2 = if m == 1 then emit_raw_op(a1, IR[#jmp], TY[#i64], cb + 1, a1.phi_dsts.len, 0) else a1;
+    a3 = loop k {
+        initial .a = a2;
+        while p + k < g.ops.len;
+        gi_i = p + k;
+        a' = if gi(g.ops, gi_i, -1) == IR[#ret_word] {
+            (rlo, rhi) = (gi(gv, gi(g.a0, gi_i, 0), 0), gi(gv, gi(g.a1, gi_i, 0), 0));
+            ap = a with {
+                phi_dsts = a.phi_dsts.push(bp0).push(bp1),
+                phi_srcs = a.phi_srcs.push(rlo).push(rhi),
+            };
+            emit_raw_op(ap, IR[#jmp], TY[#i64], cont_b, a.phi_dsts.len, 2)
+        } else { ir_remap_inst(g, gi_i, gv, cb + m, 0, true, a) };
+    }.a;
+    a4 = emit_raw_op(
+        emit_raw_op(a3, IR[#block_param], gi(f.types, ci, 0), 0, 0, 0),
+        IR[#block_param],
+        gi(f.types, ci + 1, 0),
+        0,
+        0,
+        0,
+    );
+    a5 = loop i {
+        initial .a = a4;
+        while ci + 2 + i < f.ops.len;
+        a' = ir_remap_inst(f, ci + 2 + i, fv, kb + m, cb, false, a);
+    }.a;
+    (cbs, cbl, gb0) = (gi(f.block_start, cb, 0), gi(f.block_len, cb, 0), 1 - m);
+    pre_l = if m == 1 then ci - cbs + 1 else ci - cbs + gi(g.block_len, 0, 0) - p;
+    bm = loop k {
+        initial .bs = for b in 0..<cb { gi(f.block_start, b, 0) }.push(cbs);
+        initial .bl = for b in 0..<cb { gi(f.block_len, b, 0) }.push(pre_l);
+        while gb0 + k < kb;
+        gb = gb0 + k;
+        (gs, gl) = (gi(g.block_start, gb, 0), gi(g.block_len, gb, 0));
+        (bs', bl') = (
+            bs.push(if gb == 0 then ci + 1 else ci + m + gs - p),
+            bl.push(if gb == 0 then gl - p else gl),
+        );
+    };
+    bf = loop b {
+        initial .bs = bm.bs.push(bp0);
+        initial .bl = bm.bl.push(cbs + cbl - ci);
+        while cb + 1 + b < f.num_blocks;
+        ob = cb + 1 + b;
+        (bs', bl') = (bs.push(gi(f.block_start, ob, 0) + delta), bl.push(gi(f.block_len, ob, 0)));
+    };
+    (a5 with { num_blocks = f.num_blocks + kb + m, block_start = bf.bs, block_len = bf.bl }, bp1 + 1, kb + m)
+}
+
+/// Splices single- or multi-block `IR[#ret_word]` callee [g] into `IR[#call_word]` + `IR[#word_hi]` at [ci].
+inline_word_call_site(f: IrFunc, cb: int, ci: int, g: IrFunc) -> (IrFunc, int, int) = if g.num_blocks == 1 {
+    inline_word_1blk(f, cb, ci, g)
+} else { inline_word_mblk(f, cb, ci, g) };
+
+local ext_sym(exts: ExtPool, fc: int, nm: Utf8String) -> int = match exts.by_name.get(nm) {
+    #notFound -> -1,
+    i -> fc + i,
+};
+
+local rc_pair_kind(f: IrFunc, syms: [int], i: int, is_dup: bool) -> int = if gi(f.ops, i, -1) != IR[#call]
+    || gi(f.a2, i, 0) != 1
+    || gi(f.secret, i, 0) != 0 { 0 } else {
+    (sym, im) = (gi(f.a0, i, -1), gi(f.imm, i, 0));
+    (rc_s, int_s, hint) = if is_dup { (gi(syms, 0, -1), gi(syms, 2, -1), IR_RC_DUP_INLINE) } else {
+        (gi(syms, 1, -1), gi(syms, 3, -1), IR_RC_DROP_INLINE)
+    };
+    if im == hint || rc_s >= 0 && sym == rc_s { 1 } else if int_s >= 0 && sym == int_s { 2 } else { 0 }
+};
+
+/// Returns `true` iff instruction [j] cannot observe or alter `rc(v)` between `drop(v)` and `dup(v)` of kind
+/// [dk] (`1` = heap RC, `2` = int RC).
+pmu_drop_dup_cross_ok(f: IrFunc, syms: [int], dk: int, v: int, j: int) -> bool {
+    (op, im) = (gi(f.ops, j, -1), gi(f.imm, j, 0));
+    if gi(f.secret, j, 0) != 0 { false } else if op >= IR[#const_i64] && op <= IR[#const_f64]
+        || im == 0
+            && (op >= IR[#add] && op <= IR[#mul] || op >= IR[#and] && op <= IR[#cmp] || op == IR[#select])
+        || op >= IR[#fadd] && op <= IR[#tzcnt]
+        || op >= IR[#rodata_addr] && op <= IR[#rodata_f64]
+        || op >= IR[#sym_addr_abs64] && op <= IR[#sym_addr_pc32]
+        || op == IR[#f64_to_bits]
+        || op == IR[#f64_from_bits] { true } else if dk == 1 {
+        chk_alu = im == IR_INT_CHECKED
+            && (op >= IR[#add] && op <= IR[#mul] || op >= IR[#and] && op <= IR[#sar] || op == IR[#cmp]);
+        a0c = if op == IR[#call] && gi(f.a2, j, 0) == 1 then gi(f.call_args, gi(f.a1, j, 0), -1) else -1;
+        int_rc = op == IR[#call]
+            && gi(f.a2, j, 0) == 1
+            && (im == IR_INT_RC_GUARD
+                || rc_pair_kind(f, syms, j, true) == 2
+                || rc_pair_kind(f, syms, j, false) == 2);
+        other_dup = rc_pair_kind(f, syms, j, true) == 1 && a0c != v;
+        chk_alu || int_rc || other_dup
+    } else { false }
+}
+
+/// Cancels sound intra-block `drop(v) .. dup(v)` pairs (skipping `@cryptosafe` verbatim, fail-closed via
+/// `ir_validate`).
+pmu_cancel_drop_dup(f: IrFunc, exts: ExtPool, fn_cnt: int) -> IrFunc = if f.cryptosafe
+    || f.ops.len <= 1
+    || f.num_blocks <= 0 { f } else {
+    syms = [
+        ext_sym(exts, fn_cnt, "s1_rc_dup"),
+        ext_sym(exts, fn_cnt, "s1_rc_drop"),
+        ext_sym(exts, fn_cnt, "s1_int_dup"),
+        ext_sym(exts, fn_cnt, "s1_int_drop"),
+    ];
+    (n, uses) = (f.ops.len, rc_count_uses(f));
+    st = loop rd {
+        initial .dd = fill_ints(n, 0);
+        initial .any = false;
+        initial .go = true;
+        while rd < 4 && go;
+        br = loop b {
+            initial .d = dd;
+            initial .chg = false;
+            while b < f.num_blocks;
+            (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+            inn = loop k {
+                initial .di = d;
+                initial .ch = chg;
+                while k < bl;
+                i = bs + k;
+                dk = if gi(di, i, 0) == 0 && gi(uses, i, 1) == 0 then rc_pair_kind(f, syms, i, false) else 0;
+                if dk != 0 {
+                    v = gi(f.call_args, gi(f.a1, i, 0), -1);
+                    if v >= 0 && v < n && gi(f.secret, v, 0) == 0 {
+                        hit = loop m {
+                            initial .fd = -1;
+                            initial .stop = false;
+                            while k + 1 + m < bl && !stop;
+                            j = i + 1 + m;
+                            if gi(di, j, 0) == 0 {
+                                is_m = gi(uses, j, 1) == 0
+                                    && rc_pair_kind(f, syms, j, true) == dk
+                                    && gi(f.call_args, gi(f.a1, j, 0), -1) == v;
+                                (fd', stop') = if is_m { (j, true) } else {
+                                    (fd, !pmu_drop_dup_cross_ok(f, syms, dk, v, j))
+                                };
+                            };
+                        }.fd;
+                        if hit >= 0 {
+                            (di', ch') = (si(si(di, i, 1), hit, 1), true);
+                        };
+                    };
+                };
+            };
+            (d', chg') = (inn.di, inn.ch);
+        };
+        (dd', any', go') = (br.d, any || br.chg, br.chg);
+    };
+    if !st.any { f } else {
+        cand = rc_rebuild_delete(f, st.dd);
+        if ir_validate(cand) is [int] then cand else f
+    }
+};
+
+/// Canonicalizes commutative/relational `IR[#cmp]` and `IR[#fcmp]` operands so `u0 <= u1` with flipped cc.
+pmu_canon_cmp(op: int, u0: int, u1: int, cc: int) -> (int, int, int) = if (op == IR[#cmp] || op == IR[#fcmp])
+    && u0 > u1 {
+    sw = if cc == CC[#e] || cc == CC[#ne] { cc } else if cc == CC[#l] { CC[#g] } else if cc == CC[#g] {
+        CC[#l]
+    } else if cc == CC[#le] { CC[#ge] } else if cc == CC[#ge] { CC[#le] } else if cc == CC[#b] {
+        CC[#a]
+    } else if cc == CC[#a] { CC[#b] } else if cc == CC[#be] { CC[#ae] } else if cc == CC[#ae] {
+        CC[#be]
+    } else { -1 };
+    if sw >= 0 then (u1, u0, sw) else (u0, u1, cc)
+} else { (u0, u1, cc) };
+
+local res_a(al: [int], v: int) -> int = if al.len > 0 && gi(al, v, -1) >= 0 then gi(al, v, v) else v;
+
+local same_v_or_c(ic: [int], cv: [int], a: int, b: int) -> bool = a == b
+    || gi(ic, a, 0) != 0 && gi(ic, b, 0) != 0 && gi(cv, a, 0) == gi(cv, b, 0);
+
+local is_bool_def(ops: [int], v: int) -> bool {
+    op = gi(ops, v, -1);
+    op == IR[#cmp] || op == IR[#fcmp]
+}
+
+/// Simplifies redundant tag-guard
+/// `select(cmp(select(sc, ca, cb), cb, e), y, select(sc, v, y)) -> select(...)` and nested
+/// `select(c, select(c, v, f), f)` in both `ir_opt_scalar` and `ir_opt_gvn_cse`; returns `-1` if unchanged.
+pmu_fold_select_raw(
+    ops: [int],
+    a0: [int],
+    a1: [int],
+    a2: [int],
+    imm: [int],
+    ic: [int],
+    cv: [int],
+    al: [int],
+    r0: int,
+    r1: int,
+    r2: int,
+) -> int {
+    if r1 == r2 { r1 } else if gi(ops, r1, -1) == IR[#select]
+        && res_a(al, gi(a0, r1, -1)) == r0
+        && same_v_or_c(ic, cv, res_a(al, gi(a2, r1, -1)), r2) { r1 } else if gi(ops, r2, -1) == IR[#select]
+        && res_a(al, gi(a0, r2, -1)) == r0
+        && same_v_or_c(ic, cv, res_a(al, gi(a1, r2, -1)), r1) { r2 } else if gi(ops, r0, -1) == IR[#cmp]
+        && (gi(imm, r0, 0) == 0 || gi(imm, r0, 0) == IR_INT_CHECKED) {
+        (cc, ca0, ca1) = (gi(a2, r0, -1), res_a(al, gi(a0, r0, -1)), res_a(al, gi(a1, r0, -1)));
+        (sel_v, kv) = if gi(ic, ca1, 0) != 0 && gi(ops, ca0, -1) == IR[#select] {
+            (ca0, gi(cv, ca1, 0))
+        } else if gi(ic, ca0, 0) != 0 && gi(ops, ca1, -1) == IR[#select] { (ca1, gi(cv, ca0, 0)) } else {
+            (-1, 0)
+        };
+        if sel_v < 0 { -1 } else {
+            (sc, st, sf) = (
+                res_a(al, gi(a0, sel_v, -1)),
+                res_a(al, gi(a1, sel_v, -1)),
+                res_a(al, gi(a2, sel_v, -1)),
+            );
+            if gi(ic, st, 0) == 0 || gi(ic, sf, 0) == 0 { -1 } else {
+                (vt, vf) = (gi(cv, st, 0), gi(cv, sf, 0));
+                inv_c = cc == CC[#e] && vt != kv && vf == kv || cc == CC[#ne] && vt == kv && vf != kv;
+                dir_c = cc == CC[#e] && vt == kv && vf != kv || cc == CC[#ne] && vt != kv && vf == kv;
+                if inv_c
+                    && gi(ops, r2, -1) == IR[#select]
+                    && res_a(al, gi(a0, r2, -1)) == sc
+                    && same_v_or_c(ic, cv, res_a(al, gi(a2, r2, -1)), r1) { r2 } else if dir_c
+                    && gi(ops, r1, -1) == IR[#select]
+                    && res_a(al, gi(a0, r1, -1)) == sc
+                    && same_v_or_c(ic, cv, res_a(al, gi(a1, r1, -1)), r2) { r1 } else { -1 }
+            }
+        }
+    } else { -1 }
+}
+
+local fold_and_ext(f: IrFunc, ops: [int], ic: [int], cv: [int], al: [int], r0: int, r1: int) -> (
+    int,
+    int,
+    int,
+) {
+    (rx, m2) = if gi(ic, r1, 0) != 0 { (r0, gi(cv, r1, 0)) } else if gi(ic, r0, 0) != 0 {
+        (r1, gi(cv, r0, 0))
+    } else { (-1, 0) };
+    if rx < 0 || gi(f.imm, rx, 0) != 0 { (0, 0, 0) } else {
+        (rop, x0, x1) = (gi(ops, rx, -1), res_a(al, gi(f.a0, rx, -1)), res_a(al, gi(f.a1, rx, -1)));
+        if rop == IR[#and] {
+            has_m1 = gi(ic, x1, 0) != 0 || gi(ic, x0, 0) != 0;
+            m1 = if gi(ic, x1, 0) != 0 then gi(cv, x1, 0) else gi(cv, x0, 0);
+            if has_m1 && bitAnd(m1, m2) == 0 then (1, 0, 0) else (0, 0, 0)
+        } else if rop == IR[#shr] && gi(ic, x1, 0) != 0 {
+            kv = gi(cv, x1, -1);
+            if m2 == MASK_U32 && kv >= 32 && kv <= 63 { (2, rx, 0) } else if kv >= 1
+                && kv <= 63
+                && gi(ops, x0, -1) == IR[#and]
+                && gi(f.imm, x0, 0) == 0 {
+                (y0, y1) = (res_a(al, gi(f.a0, x0, -1)), res_a(al, gi(f.a1, x0, -1)));
+                (hm, m1) = if gi(ic, y1, 0) != 0 { (true, gi(cv, y1, 0)) } else if gi(ic, y0, 0) != 0 {
+                    (true, gi(cv, y0, 0))
+                } else { (false, 0) };
+                sm = if hm && m1 >= 0 then shr(m1, kv) else -1;
+                if hm && m1 >= 0 && bitAnd(sm, m2) == sm then (2, rx, 0) else (0, 0, 0)
+            } else { (0, 0, 0) }
+        } else if rop == IR[#sar] && m2 == MASK_U32 && gi(ic, x1, 0) != 0 {
+            kv = gi(cv, x1, -1);
+            (y0, y1) = (res_a(al, gi(f.a0, x0, -1)), res_a(al, gi(f.a1, x0, -1)));
+            ok_x = kv >= 0
+                && kv <= 31
+                && gi(ops, x0, -1) == IR[#and]
+                && gi(f.imm, x0, 0) == 0
+                && (gi(ic, y1, 0) != 0 && gi(cv, y1, 0) == MASK_U32
+                    || gi(ic, y0, 0) != 0 && gi(cv, y0, 0) == MASK_U32);
+            if ok_x then (2, rx, 0) else (0, 0, 0)
+        } else { (0, 0, 0) }
+    }
+}
+
+/// Folds extra unchecked integer/bitcast/select-tag/negated-`br_if` scalar patterns for `ir_opt_scalar`.
+pmu_fold_scalar_ext(
+    f: IrFunc,
+    ops: [int],
+    ic: [int],
+    cv: [int],
+    al: [int],
+    i: int,
+    r0: int,
+    r1: int,
+    r2: int,
+) -> (int, int, int) {
+    (op, im) = (gi(f.ops, i, 0), gi(f.imm, i, 0));
+    if op == IR[#br_if] {
+        (cop, c0, c1, c2) = (
+            gi(ops, r0, -1),
+            res_a(al, gi(f.a0, r0, -1)),
+            res_a(al, gi(f.a1, r0, -1)),
+            gi(f.a2, r0, -1),
+        );
+        is_inv = gi(f.imm, r0, 0) == 0 && (cop == IR[#cmp] && c2 == CC[#e] || cop == IR[#xor]);
+        tgt_c = if cop == IR[#cmp] then 0 else 1;
+        if is_inv && gi(ic, c1, 0) != 0 && gi(cv, c1, -1) == tgt_c && is_bool_def(ops, c0) {
+            (7, c0, 0)
+        } else if is_inv && gi(ic, c0, 0) != 0 && gi(cv, c0, -1) == tgt_c && is_bool_def(ops, c1) {
+            (7, c1, 0)
+        } else { (0, 0, 0) }
+    } else if op == IR[#f64_to_bits] && gi(ops, r0, -1) == IR[#f64_from_bits]
+        || op == IR[#f64_from_bits] && gi(ops, r0, -1) == IR[#f64_to_bits] {
+        (2, res_a(al, gi(f.a0, r0, -1)), 0)
+    } else if op == IR[#select] {
+        hit = pmu_fold_select_raw(ops, f.a0, f.a1, f.a2, f.imm, ic, cv, al, r0, r1, r2);
+        if hit >= 0 then (2, hit, 0) else (0, 0, 0)
+    } else if im != 0 { (0, 0, 0) } else if op == IR[#xor] {
+        if gi(ops, r0, -1) == IR[#xor] && gi(f.imm, r0, 0) == 0 {
+            (x0, x1) = (res_a(al, gi(f.a0, r0, -1)), res_a(al, gi(f.a1, r0, -1)));
+            if x1 == r1 then (2, x0, 0) else if x0 == r1 then (2, x1, 0) else (0, 0, 0)
+        } else if gi(ops, r1, -1) == IR[#xor] && gi(f.imm, r1, 0) == 0 {
+            (x0, x1) = (res_a(al, gi(f.a0, r1, -1)), res_a(al, gi(f.a1, r1, -1)));
+            if x1 == r0 then (2, x0, 0) else if x0 == r0 then (2, x1, 0) else (0, 0, 0)
+        } else { (0, 0, 0) }
+    } else if op == IR[#sub] && gi(ops, r0, -1) == IR[#add] && gi(f.imm, r0, 0) == 0 {
+        (x0, x1) = (res_a(al, gi(f.a0, r0, -1)), res_a(al, gi(f.a1, r0, -1)));
+        if x1 == r1 then (2, x0, 0) else if x0 == r1 then (2, x1, 0) else (0, 0, 0)
+    } else if op == IR[#add] {
+        if gi(ops, r0, -1) == IR[#sub] && gi(f.imm, r0, 0) == 0 && res_a(al, gi(f.a1, r0, -1)) == r1 {
+            (2, res_a(al, gi(f.a0, r0, -1)), 0)
+        } else if gi(ops, r1, -1) == IR[#sub] && gi(f.imm, r1, 0) == 0 && res_a(al, gi(f.a1, r1, -1)) == r0 {
+            (2, res_a(al, gi(f.a0, r1, -1)), 0)
+        } else { (0, 0, 0) }
+    } else if op == IR[#and] { fold_and_ext(f, ops, ic, cv, al, r0, r1) } else { (0, 0, 0) }
+}
