@@ -1,0 +1,500 @@
+//! Algorithmic 4-wide VEX-128/256 encoders, `g_s1_fast_ptr_floor` + BigInt handle guards, and fail-closed
+//! byte-stream verifier for `x64_v11_avx2_flat_vec` (`zed/backend/x64_full/`, `PortCaps = []`).
+//!
+//! Fail-closed encoding: every invalid operand, budget overflow, or malformed byte returns `#invalidInst`.
+//! All opcodes, masks, and ABI offsets use symbolic maps (`OP[...]`, `VEX[...]`, `FLAT_OPC`, `FLAT_ABI`).
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fits_i32, patch_i32};
+import decode.{decode_inst};
+import decode_mem.{byte_at, decode_mem_op};
+import encode.{encode_inst_into};
+import encode_simd.{calc_modrm_rr, emit_modrm_mem, reg_ok};
+import inst.{CC, OP, REG, X64Inst, inst_mem, inst_ri, inst_rr, inst_zero, mk_inst};
+import isa_tiers.{FEAT};
+import loop_align.{emit_nop_pad};
+import lower.{RELOC, UnitImage};
+import x64_abi_consts.{ABI};
+import x64_enc_consts.{EVEX, MODRM, REGBITS, VEX};
+
+/// Supported 4-wide AVX2+FMA flat-array inner-loop kernel classes (`f64` and proven-small/guarded `i64`).
+type FlatVecKind = #axpyF64Fma | #mapAddF64 | #mapAddI64 | #dotF64Fma | #sumF64 | #sumI64;
+
+/// Fail-closed status / rejection tags for `x64_v11_avx2_flat_vec`.
+type FlatVecErr = #invalidInst
+    | #unsupportedFeature
+    | #cryptosafeViolation
+    | #rejectedAliasing
+    | #rejectedElemRc
+    | #rejectedRcBarrier
+    | #rejectedUnguardedInt
+    | #rejectedStrictFp
+    | #rejectedStride
+    | #noVectorizableLoop;
+
+/// Safety, aliasing, FP associativity, and BigInt-guard policy for `x64_v11_avx2_flat_vec`.
+struct FlatVecPolicy {
+    elem_rc_zero: bool,
+    no_alias: bool,
+    allow_approx_fp: bool,
+    proven_small_i64: bool,
+    emit_ptr_floor_guard: bool,
+}
+
+/// Analyzed 4-wide AVX2+FMA flat-array loop plan returned by `analyze_v11_avx2_flat_vec`.
+struct FlatVecPlan {
+    kind: FlatVecKind,
+    hdr: int,
+    body: int,
+    ex: int,
+    vec_width: int,
+    is_i64: bool,
+    uses_fma: bool,
+    uses_ptr_floor_guard: bool,
+    host_features: int,
+}
+
+/// Byte-exact verified metrics returned by `verify_v11_flat_vec_stream`.
+struct FlatVecStats {
+    total_bytes: int,
+    ymm_insts: int,
+    vmovupd_insts: int,
+    vfmadd231pd_insts: int,
+    vaddpd_insts: int,
+    vpaddq_insts: int,
+    scalar_tail_insts: int,
+    ptr_floor_guards: int,
+    bigint_tag_guards: int,
+    has_vzeroupper: bool,
+}
+
+/// Sticky fail-closed machine-code and relocation accumulator.
+struct FvBuf { b: [int], ro: [int], rk: [int], rs: [int], ra: [int], ok: bool }
+
+/// Composite ISA mask required for AVX2+FMA `f64` kernels (`AVX2 | FMA`).
+FLAT_AVX2_FMA_MASK = bitOr(FEAT[#avx2], FEAT[#fma]);
+
+/// External relocation symbol index for `g_s1_fast_ptr_floor` in emitted `UnitImage`s (`ext_names[0]`).
+FLAT_SYM_PTR_FLOOR = 0;
+
+/// Symbolic ABI, vector-width, and `rt_shim.c` BigInt tag constants (`S1_BI_TAG_VAL >> 32 == 0x5A454442`).
+FLAT_ABI = {
+    #vec_lanes -> 4,
+    #vec_bytes -> 32,
+    #elem_bytes -> 8,
+    #tail_mask -> 3,
+    #alias_max -> 31,
+    #bi_hi32_shift -> 32,
+    #bi_hi32_prefix -> 1514488898,
+};
+
+/// Symbolic wire opcodes and canonical multi-byte NOP constants for `x64_v11_avx2_flat_vec`.
+FLAT_OPC = {
+    #vmov_ld -> 16,
+    #vmov_st -> 17,
+    #vbc_extf -> 25,
+    #vexti -> 57,
+    #vxorpd -> 87,
+    #vaddpd -> 88,
+    #vmovdqu_ld -> 111,
+    #vpshufd -> 112,
+    #vzeroupper -> 119,
+    #vhaddpd -> 124,
+    #vmovq_st -> 126,
+    #vmovdqu_st -> 127,
+    #vfmadd231pd -> 184,
+    #vfmadd231sd -> 185,
+    #vpaddq -> 212,
+    #vpxor -> 239,
+    #vzu_p1 -> 248,
+    #pp_f3 -> 2,
+    #shuf_hi64 -> 238,
+    #nop_1b -> 144,
+    #nop_66 -> 102,
+    #nop_0f -> 15,
+    #nop_1f -> 31,
+    #nop_m40 -> 64,
+    #nop_m44 -> 68,
+    #nop_m80 -> 128,
+    #nop_m84 -> 132,
+};
+
+// --- 1. Canonical Shortest 2/3-Byte VEX-128 & VEX-256 Encoders ---
+
+/// Emits shortest canonical 2-byte (`C5`) or 3-byte (`C4`) VEX prefix into [buf].
+local emit_vex_c(buf: [int], reg: int, vvvv: int, rm: int, map: int, w: int, l: int, pp: int) -> [int] {
+    (r_inv, b_inv) = (1 - reg div REGBITS[#hi_step], 1 - rm div REGBITS[#hi_step]);
+    v_inv = REGBITS[#reg4_mask] - bitAnd(vvvv, REGBITS[#reg4_mask]);
+    l_bit = l * EVEX[#p1_fixed_bit];
+    if map == VEX[#map_0f] && w == 0 && b_inv == 1 {
+        buf.push(VEX[#vex2]).push(r_inv * VEX[#bit7] + v_inv * MODRM[#reg_step] + l_bit + pp)
+    } else {
+        p1 = r_inv * VEX[#bit7] + VEX[#bit6] + b_inv * VEX[#bit5] + map;
+        buf.push(VEX[#vex3]).push(p1).push(w * VEX[#bit7] + v_inv * MODRM[#reg_step] + l_bit + pp)
+    }
+}
+
+/// Encodes VEX `0F` memory load/store `[base + disp]` with fail-closed register/disp checks.
+local enc_vex_mem(buf: [int], l: int, pp: int, opc: int, reg: int, base: int, disp: int) -> [int]
+    | #invalidInst = if !reg_ok(reg) || !reg_ok(base) || !fits_i32(disp) { #invalidInst } else {
+    emit_modrm_mem(emit_vex_c(buf, reg, 0, base, VEX[#map_0f], 0, l, pp).push(opc), reg, base, disp)
+};
+
+/// Encodes unchecked VEX `0F` reg-reg op for internal fixed-register horizontal reduction helpers.
+local vex_rr(b: [int], w: int, l: int, op: int, d: int, s1: int, s2: int) -> [int] = emit_vex_c(
+    b,
+    d,
+    s1,
+    s2,
+    VEX[#map_0f],
+    w,
+    l,
+    VEX[#pp_66],
+)
+    .push(op)
+    .push(calc_modrm_rr(d, s2));
+
+/// Encodes 256-bit `vmovupd ymm, [base + disp]` (`is_store=false`) or store (`is_store=true`).
+fv_enc_vmovupd(buf: [int], reg: int, base: int, disp: int, is_store: bool) -> [int] | #invalidInst {
+    op = if is_store then FLAT_OPC[#vmov_st] else FLAT_OPC[#vmov_ld];
+    enc_vex_mem(buf, 1, VEX[#pp_66], op, reg, base, disp)
+}
+
+/// Encodes 256-bit `vmovdqu ymm, [base + disp]` (`is_store=false`) or store (`is_store=true`).
+fv_enc_vmovdqu(buf: [int], reg: int, base: int, disp: int, is_store: bool) -> [int] | #invalidInst {
+    op = if is_store then FLAT_OPC[#vmovdqu_st] else FLAT_OPC[#vmovdqu_ld];
+    enc_vex_mem(buf, 1, FLAT_OPC[#pp_f3], op, reg, base, disp)
+}
+
+/// Encodes VEX-128 `vmovsd xmm, [base + disp]` (`is_store=false`) or store (`is_store=true`).
+fv_enc_vmovsd(buf: [int], xmm: int, base: int, disp: int, is_store: bool) -> [int] | #invalidInst {
+    op = if is_store then FLAT_OPC[#vmov_st] else FLAT_OPC[#vmov_ld];
+    enc_vex_mem(buf, 0, VEX[#pp_f2], op, xmm, base, disp)
+}
+
+/// Encodes 3-operand VEX `0F` reg-reg op (`vaddpd`, `vaddsd`, `vxorpd`, `vhaddpd`, `vpaddq`, `vpxor`).
+fv_enc_vex_0f_rrr(buf: [int], l: int, pp: int, opc: int, dst: int, s1: int, s2: int) -> [int]
+    | #invalidInst = if !reg_ok(dst) || !reg_ok(s1) || !reg_ok(s2) { #invalidInst } else {
+    emit_vex_c(buf, dst, s1, s2, VEX[#map_0f], 0, l, pp).push(opc).push(calc_modrm_rr(dst, s2))
+};
+
+/// Encodes `vfmadd231pd` (`l=1`) or `vfmadd231sd` (`l=0`) (`VEX.{256|128}.66.0F38.W1 B8|B9 /r`).
+fv_enc_vfmadd231(buf: [int], l: int, dst: int, s1: int, s2: int) -> [int] | #invalidInst = if !reg_ok(dst)
+    || !reg_ok(s1)
+    || !reg_ok(s2) { #invalidInst } else {
+    opc = if l == 1 then FLAT_OPC[#vfmadd231pd] else FLAT_OPC[#vfmadd231sd];
+    emit_vex_c(buf, dst, s1, s2, VEX[#map_0f38], 1, l, VEX[#pp_66]).push(opc).push(calc_modrm_rr(dst, s2))
+};
+
+/// Encodes `vbroadcastsd ymm[dst], xmm[src]` (`VEX.256.66.0F38.W0 19 /r`).
+fv_enc_vbroadcastsd(buf: [int], dst: int, src: int) -> [int] | #invalidInst = if !reg_ok(dst)
+    || !reg_ok(src) { #invalidInst } else {
+    emit_vex_c(buf, dst, 0, src, VEX[#map_0f38], 0, 1, VEX[#pp_66])
+        .push(FLAT_OPC[#vbc_extf])
+        .push(calc_modrm_rr(dst, src))
+};
+
+/// Encodes `vextractf128` (`is_int=false`) or `vextracti128` (`is_int=true`) `xmm[dst], ymm[src], imm8`.
+fv_enc_vextract128(buf: [int], dst_xmm: int, src_ymm: int, imm8: int, is_int: bool) -> [int]
+    | #invalidInst = if !reg_ok(dst_xmm) || !reg_ok(src_ymm) || imm8 < 0 || imm8 > 1 { #invalidInst } else {
+    opc = if is_int then FLAT_OPC[#vexti] else FLAT_OPC[#vbc_extf];
+    emit_vex_c(buf, src_ymm, 0, dst_xmm, VEX[#map_0f3a], 0, 1, VEX[#pp_66])
+        .push(opc)
+        .push(calc_modrm_rr(src_ymm, dst_xmm))
+        .push(imm8)
+};
+
+/// Appends 4-lane `f64` horizontal reduction tree `ymm0 -> xmm0` (`vextractf128`, `vaddpd`, `vhaddpd`).
+fv_enc_hred_f64(buf: [int]) -> [int] {
+    b1 = emit_vex_c(buf, 0, 0, 1, VEX[#map_0f3a], 0, 1, VEX[#pp_66])
+        .push(FLAT_OPC[#vbc_extf])
+        .push(calc_modrm_rr(0, 1))
+        .push(1);
+    vex_rr(vex_rr(b1, 0, 0, FLAT_OPC[#vaddpd], 0, 0, 1), 0, 0, FLAT_OPC[#vhaddpd], 0, 0, 0)
+}
+
+/// Appends 4-lane `i64` horizontal reduction tree `ymm0 -> rax` (`vextracti128`, `vpaddq`, `vpshufd`,
+/// `vmovq`).
+fv_enc_hred_i64(buf: [int]) -> [int] {
+    b1 = emit_vex_c(buf, 0, 0, 1, VEX[#map_0f3a], 0, 1, VEX[#pp_66])
+        .push(FLAT_OPC[#vexti])
+        .push(calc_modrm_rr(0, 1))
+        .push(1);
+    b2 = vex_rr(b1, 0, 0, FLAT_OPC[#vpaddq], 0, 0, 1);
+    b3 = vex_rr(b2, 0, 0, FLAT_OPC[#vpshufd], 1, 0, 0).push(FLAT_OPC[#shuf_hi64]);
+    vex_rr(vex_rr(b3, 0, 0, FLAT_OPC[#vpaddq], 0, 0, 1), 1, 0, FLAT_OPC[#vmovq_st], 0, 0, REG[#rax])
+}
+
+// --- 2. Fail-Closed Code Buffer, Alignment, Alias, & `g_s1_fast_ptr_floor` BigInt Guards ---
+
+/// Creates a fresh, empty fail-closed [FvBuf].
+fv_buf_new() -> FvBuf = FvBuf(b: [], ro: [], rk: [], rs: [], ra: [], ok: true);
+
+/// Appends canonical GPR instructions onto [a], sticking `ok = false` on any `#invalidInst`.
+fv_gpr(a: FvBuf, xs: [X64Inst]) -> FvBuf = if !a.ok { a } else {
+    r = loop i {
+        initial .out = a.b;
+        initial .ok = true;
+        while i < xs.len && ok;
+        (out', ok') = match encode_inst_into(out, xs[i]) { #invalidInst -> (out, false), b1 -> (b1, true) };
+    };
+    a with { b = r.out, ok = r.ok }
+};
+
+/// Updates [a] with a fallible VEX encoding result [res], sticking `ok = false` on `#invalidInst`.
+fv_vex(a: FvBuf, res: [int] | #invalidInst) -> FvBuf = if !a.ok { a } else {
+    match res { #invalidInst -> a with { ok = false }, nb -> a with { b = nb } }
+};
+
+/// Appends a `jcc rel32` placeholder onto [a] and returns `(a', end_off)`.
+fv_jcc(a: FvBuf, cc: int) -> (FvBuf, int) {
+    a1 = fv_gpr(a, [mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, cc, 0, 0)]);
+    (a1, a1.b.len)
+}
+
+/// Patches a 32-bit PC-relative displacement ending at [je] to jump to [tgt].
+fv_p32(a: FvBuf, je: int, tgt: int) -> FvBuf = if !a.ok || je < 4 || je > a.b.len {
+    a with { ok = false }
+} else { a with { b = patch_i32(a.b, je - 4, tgt - je) } };
+
+/// Aligns [a.b] to a 32-byte boundary using canonical multi-byte NOPs, sticking `ok = false` on error.
+fv_align32(a: FvBuf) -> FvBuf = if !a.ok { a } else {
+    rem = a.b.len mod FLAT_ABI[#vec_bytes];
+    match emit_nop_pad(a.b, if rem == 0 then 0 else FLAT_ABI[#vec_bytes] - rem) {
+        #invalidBudget -> a with { ok = false },
+        (out, _) -> a with { b = out },
+    }
+};
+
+/// Emits runtime overlap guard `0 < (out_r - src_r) < 32` (`jb rel32`) branching to scalar fallback.
+fv_alias_guard(a: FvBuf, out_r: int, src_r: int) -> (FvBuf, int) {
+    xs = [
+        inst_rr(OP[#mov_rr], REG[#r10], out_r),
+        inst_rr(OP[#sub_rr], REG[#r10], src_r),
+        inst_ri(OP[#sub_ri], REG[#r10], 1),
+        inst_ri(OP[#cmp_ri], REG[#r10], FLAT_ABI[#alias_max]),
+    ];
+    fv_jcc(fv_gpr(a, xs), CC[#b])
+}
+
+/// Emits `g_s1_fast_ptr_floor` pointer guard (`cmp ptr_r, [rip+sym]; jle .tail`) with `RELOC[#pc32]`.
+fv_ptr_floor_guard(a: FvBuf, ptr_r: int) -> (FvBuf, int) {
+    a1 = fv_gpr(a, [mk_inst(EXT_OP[#load_rip], REG[#r11], 0, 0, 0, 0, 0, 0)]);
+    if !a1.ok { (a1, a1.b.len) } else {
+        a2 = a1 with {
+            ro = a1.ro.push(a1.b.len - ABI[#rel32_bytes]),
+            rk = a1.rk.push(RELOC[#pc32]),
+            rs = a1.rs.push(FLAT_SYM_PTR_FLOOR),
+            ra = a1.ra.push(ABI[#reloc_pc32_addend]),
+        };
+        fv_jcc(fv_gpr(a2, [inst_rr(OP[#cmp_rr], ptr_r, REG[#r11])]), CC[#le])
+    }
+}
+
+/// Emits BigInt handle tag guard peeking `[ptr_r]` (`shr 32; cmp 0x5A454442; je .scalar_tail`).
+fv_bigint_elem_guard(a: FvBuf, ptr_r: int) -> (FvBuf, int) {
+    xs = [
+        inst_mem(OP[#load_mem], REG[#r11], ptr_r, 0),
+        inst_ri(OP[#shr_ri], REG[#r11], FLAT_ABI[#bi_hi32_shift]),
+        inst_ri(OP[#cmp_ri], REG[#r11], FLAT_ABI[#bi_hi32_prefix]),
+    ];
+    fv_jcc(fv_gpr(a, xs), CC[#e])
+}
+
+/// Appends canonical `vzeroupper` (`C5 F8 77`) + `ret` (`C3`), returning `#invalidInst` if `!a.ok`.
+fv_vz_ret(a: FvBuf) -> FvBuf | #invalidInst = if !a.ok { #invalidInst } else {
+    b1 = a.b.push(VEX[#vex2]).push(FLAT_OPC[#vzu_p1]).push(FLAT_OPC[#vzeroupper]);
+    a1 = fv_gpr(a with { b = b1 }, [inst_zero(OP[#ret])]);
+    if a1.ok then a1 else #invalidInst
+};
+
+/// Constructs a frameless SysV AMD64 [UnitImage] preserving relocations from [a].
+fv_mk_unit(a: FvBuf, host_features: int) -> UnitImage = UnitImage(
+    code: a.b,
+    reloc_offs: a.ro,
+    reloc_kinds: a.rk,
+    reloc_syms: a.rs,
+    reloc_addends: a.ra,
+    callee_count: 0,
+    spill_slots: 0,
+    sub_rsp: 0,
+    cryptosafe: false,
+    host_features:,
+);
+
+// --- 3. Byte-Exact VEX-128/256 + Canonical NOP + `decode_inst` Stream Verifier ---
+
+/// Safe byte lookup returning `-1` on out-of-bounds.
+local b_at(buf: [int], off: int) -> int = match byte_at(buf, off) { #decodeError -> -1, v -> v };
+
+/// Returns `true` iff [cnt] consecutive zero bytes appear starting at [off].
+local zeros_ok(buf: [int], off: int, cnt: int) -> bool = loop k {
+    initial .ok = true;
+    while k < cnt && ok;
+    ok' = b_at(buf, off + k) == 0;
+}.ok;
+
+/// Returns byte length of a canonical Intel multi-byte NOP at [off], or `0` if not a NOP.
+local dec_canon_nop_len(buf: [int], off: int) -> int {
+    (b0, b1, b2) = (b_at(buf, off), b_at(buf, off + 1), b_at(buf, off + 2));
+    if b0 == FLAT_OPC[#nop_1b] { 1 } else if b0 == FLAT_OPC[#nop_66] && b1 == FLAT_OPC[#nop_1b] { 2 } else {
+        p = if b0 == FLAT_OPC[#nop_66] && b1 == FLAT_OPC[#nop_0f] && b2 == FLAT_OPC[#nop_1f] { 1 } else if b0
+            == FLAT_OPC[#nop_0f]
+            && b1 == FLAT_OPC[#nop_1f] { 0 } else { -1 };
+        if p < 0 { 0 } else {
+            (m, z) = (b_at(buf, off + p + 2), off + p + 3);
+            if m == 0 && p == 0 { 3 } else if m == FLAT_OPC[#nop_m40] && p == 0 && zeros_ok(buf, z, 1) {
+                4
+            } else if m == FLAT_OPC[#nop_m44] && zeros_ok(buf, z, 2) { 5 + p } else if m == FLAT_OPC[#nop_m80]
+                && p == 0
+                && zeros_ok(buf, z, 4) { 7 } else if m == FLAT_OPC[#nop_m84] && zeros_ok(buf, z, 5) {
+                8 + p
+            } else { 0 }
+        }
+    }
+}
+
+/// Classifies one `0F` VEX instruction (`1`=ymm_alu, `3`=vmovupd, `4`=vaddpd, `5`=vpaddq, `7`=xmm_scalar).
+local classify_vex_0f(buf: [int], nx: int, rr: bool, w: int, l: int, pp: int, op: int) -> (int, int) {
+    if w == 0 && l == 1 && pp == VEX[#pp_66] {
+        c = if (op == FLAT_OPC[#vmov_ld] || op == FLAT_OPC[#vmov_st]) && !rr { 3 } else if op
+            == FLAT_OPC[#vaddpd]
+            && rr { 4 } else if op == FLAT_OPC[#vpaddq] && rr { 5 } else if (op == FLAT_OPC[#vxorpd]
+            || op == FLAT_OPC[#vpxor])
+            && rr { 1 } else { 0 };
+        if c > 0 then (nx, c) else (-1, 0)
+    } else if w == 0
+        && l == 1
+        && pp == FLAT_OPC[#pp_f3]
+        && (op == FLAT_OPC[#vmovdqu_ld] || op == FLAT_OPC[#vmovdqu_st])
+        && !rr { (nx, 1) } else if w == 0 && l == 0 && pp == VEX[#pp_66] {
+        if op == FLAT_OPC[#vpaddq] && rr { (nx, 5) } else if (op == FLAT_OPC[#vaddpd]
+            || op == FLAT_OPC[#vhaddpd])
+            && rr { (nx, 7) } else if op == FLAT_OPC[#vpshufd] && rr && b_at(buf, nx) >= 0 {
+            (nx + 1, 7)
+        } else { (-1, 0) }
+    } else if w == 1 && l == 0 && pp == VEX[#pp_66] && op == FLAT_OPC[#vmovq_st] && rr { (nx, 7) } else if w
+        == 0
+        && l == 0
+        && pp == VEX[#pp_f2] {
+        if (op == FLAT_OPC[#vmov_ld] || op == FLAT_OPC[#vmov_st]) && !rr || op == FLAT_OPC[#vaddpd] && rr {
+            (nx, 7)
+        } else { (-1, 0) }
+    } else { (-1, 0) }
+}
+
+/// Decodes one shortest-canonical VEX-128/256 instruction (`1`..`9` class code).
+local dec_fv_vex(buf: [int], off: int, allow_fma: bool) -> (int, int) {
+    v2 = b_at(buf, off) == VEX[#vex2];
+    (q1, q2, op, mo) = if v2 { (b_at(buf, off + 1), 0, b_at(buf, off + 2), off + 3) } else {
+        (b_at(buf, off + 1), b_at(buf, off + 2), b_at(buf, off + 3), off + 4)
+    };
+    if v2 && q1 == FLAT_OPC[#vzu_p1] && op == FLAT_OPC[#vzeroupper] {
+        return (off + 3, 9);
+    };
+    m = b_at(buf, mo);
+    if q1 < 0 || q2 < 0 || op < 0 || m < 0 {
+        return (-1, 0);
+    };
+    (mp, r, x, b) = if v2 { (VEX[#map_0f], 1 - q1 div VEX[#bit7], 0, 0) } else {
+        (
+            bitAnd(q1, VEX[#map_mask]),
+            1 - q1 div VEX[#bit7],
+            1 - bitAnd(q1 div VEX[#bit6], 1),
+            1 - bitAnd(q1 div VEX[#bit5], 1),
+        )
+    };
+    (w, l, pp) = if v2 { (0, bitAnd(q1 div EVEX[#p1_fixed_bit], 1), bitAnd(q1, VEX[#pp_mask])) } else {
+        (q2 div VEX[#bit7], bitAnd(q2 div EVEX[#p1_fixed_bit], 1), bitAnd(q2, VEX[#pp_mask]))
+    };
+    if !v2 && mp == VEX[#map_0f] && w == 0 && x == 0 && b == 0 {
+        return (-1, 0);
+    };
+    rr = m div MODRM[#mod_disp8] == MODRM[#mod_reg_val];
+    nx = if rr { mo + 1 } else {
+        match decode_mem_op(buf, mo, r, x, b) { #decodeError -> -1, md -> md.next_off }
+    };
+    if nx < 0 { (-1, 0) } else if mp == VEX[#map_0f] { classify_vex_0f(buf, nx, rr, w, l, pp, op) } else if mp
+        == VEX[#map_0f38]
+        && pp == VEX[#pp_66]
+        && rr {
+        if w == 1 && l == 1 && op == FLAT_OPC[#vfmadd231pd] && allow_fma { (nx, 2) } else if w == 1
+            && l == 0
+            && op == FLAT_OPC[#vfmadd231sd]
+            && allow_fma { (nx, 8) } else if w == 0 && l == 1 && op == FLAT_OPC[#vbc_extf] { (nx, 1) } else {
+            (-1, 0)
+        }
+    } else if mp == VEX[#map_0f3a]
+        && pp == VEX[#pp_66]
+        && w == 0
+        && l == 1
+        && (op == FLAT_OPC[#vbc_extf] || op == FLAT_OPC[#vexti])
+        && rr
+        && b_at(buf, nx) >= 0
+        && b_at(buf, nx) <= 1 { (nx + 1, 6) } else { (-1, 0) }
+}
+
+/// Verifies every byte of emitted `x64_v11_avx2_flat_vec` machine code, enforcing shortest VEX, FMA
+/// licensing, canonical `decode_inst` on all GPR bytes, and `vzeroupper` before `ret`.
+verify_v11_flat_vec_stream(buf: [int], allow_fma: bool, ptr_guards: int, bi_guards: int) -> FlatVecStats
+    | #invalidInst {
+    if buf.len == 0 {
+        return #invalidInst;
+    };
+    st = loop {
+        initial .off = 0;
+        initial .ym = 0;
+        initial .vm = 0;
+        initial .fm = 0;
+        initial .va = 0;
+        initial .vp = 0;
+        initial .sc = 0;
+        initial .vz = false;
+        initial .dirty = false;
+        initial .bad = false;
+        while off < buf.len && !bad;
+        b0 = b_at(buf, off);
+        nl = dec_canon_nop_len(buf, off);
+        if nl > 0 {
+            off' = off + nl;
+        } else if b0 == VEX[#vex2] || b0 == VEX[#vex3] {
+            (nx, c) = dec_fv_vex(buf, off, allow_fma);
+            if nx <= off {
+                bad' = true;
+            } else {
+                is_ym = c >= 1 && c <= 6;
+                (off', ym', vm', fm', va', vp', sc', vz', dirty') = (
+                    nx,
+                    ym + (if is_ym then 1 else 0),
+                    vm + (if c == 3 then 1 else 0),
+                    fm + (if c == 2 then 1 else 0),
+                    va + (if c == 4 then 1 else 0),
+                    vp + (if c == 5 then 1 else 0),
+                    sc + (if c == 7 || c == 8 then 1 else 0),
+                    vz || c == 9,
+                    if c == 9 then false else if is_ym then true else dirty,
+                );
+            };
+        } else {
+            (off', bad') = match decode_inst(buf, off) {
+                #decodeError -> (off, true),
+                dr -> (dr.next_off, false),
+            };
+        };
+    };
+    if st.bad || st.dirty { #invalidInst } else {
+        FlatVecStats(
+            total_bytes: buf.len,
+            ymm_insts: st.ym,
+            vmovupd_insts: st.vm,
+            vfmadd231pd_insts: st.fm,
+            vaddpd_insts: st.va,
+            vpaddq_insts: st.vp,
+            scalar_tail_insts: st.sc,
+            ptr_floor_guards: ptr_guards,
+            bigint_tag_guards: bi_guards,
+            has_vzeroupper: st.vz,
+        )
+    }
+}

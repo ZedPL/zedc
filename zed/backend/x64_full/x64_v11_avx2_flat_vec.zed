@@ -1,0 +1,500 @@
+//! Standalone x86-64 Inner-Loop 4x-f64 / 4x-i64 AVX2+FMA Flat-Array Vectorizer (`PortCaps = []`). Vectorizes
+//! counted inner loops (AXPY, map, dot, sum) into AVX2+FMA (`vmovupd`, `vfmadd231pd`, `vaddpd`, `vpaddq`) +
+//! scalar tail + `vzeroupper` + `g_s1_fast_ptr_floor` BigInt guard. Skips `@cryptosafe`/`#secret`, enforces
+//! S28 RC barriers, rejects unguarded `int` arrays, fail-closed `#invalidInst`, `O(B+E)`, `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, gi};
+import inst.{CC, OP, REG, inst_mem, inst_ri, inst_rr};
+import ir.{IR, IrFunc, TY, ir_is_call};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_propagate_secret, ir_validate};
+import isa_tiers.{FEAT, isa_has_features};
+import lower.{UnitImage};
+import x64_enc_consts.{VEX};
+import x64_v11_avx2_flat_vec_helpers.{
+    FLAT_ABI,
+    FLAT_AVX2_FMA_MASK,
+    FLAT_OPC,
+    FlatVecErr,
+    FlatVecKind,
+    FlatVecPlan,
+    FlatVecPolicy,
+    FlatVecStats,
+    FvBuf,
+    fv_alias_guard,
+    fv_align32,
+    fv_bigint_elem_guard,
+    fv_buf_new,
+    fv_enc_hred_f64,
+    fv_enc_hred_i64,
+    fv_enc_vbroadcastsd,
+    fv_enc_vex_0f_rrr,
+    fv_enc_vfmadd231,
+    fv_enc_vmovdqu,
+    fv_enc_vmovsd,
+    fv_enc_vmovupd,
+    fv_gpr,
+    fv_jcc,
+    fv_mk_unit,
+    fv_p32,
+    fv_ptr_floor_guard,
+    fv_vex,
+    fv_vz_ret,
+    verify_v11_flat_vec_stream,
+};
+
+/// Combined result of analyzing, emitting, and verifying a 4x-f64 / 4x-i64 AVX2+FMA flat-array kernel.
+struct FlatVecResult { plan: FlatVecPlan, unit: UnitImage, stats: FlatVecStats, ir: IrFunc }
+
+/// Emits shared store-loop prologue (`rax=0; test n; jle; mov rax,n; cmp n,4; jl; alias(out,src)`).
+local store_pro(n_reg: int, src_reg: int) -> (FvBuf, int, int, int) {
+    a0 = fv_gpr(
+        fv_buf_new(),
+        [inst_rr(EXT_OP[#xor32_rr], REG[#rax], REG[#rax]), inst_rr(OP[#test_rr], n_reg, n_reg)],
+    );
+    (a1, j_le) = fv_jcc(a0, CC[#le]);
+    a2 = fv_gpr(
+        a1,
+        [inst_rr(OP[#mov_rr], REG[#rax], n_reg), inst_ri(OP[#cmp_ri], n_reg, FLAT_ABI[#vec_lanes])],
+    );
+    (a3, j_lt4) = fv_jcc(a2, CC[#l]);
+    (a4, j_al) = fv_alias_guard(a3, REG[#rdi], src_reg);
+    (a4, j_le, j_lt4, j_al)
+}
+
+/// Computes `dst = src >> 2` (4-wide iteration count) and aligns the upcoming loop head to 32 bytes.
+local align_cnt(a: FvBuf, dst: int, src: int) -> FvBuf = fv_align32(
+    fv_gpr(a, [inst_rr(OP[#mov_rr], dst, src), inst_ri(OP[#shr_ri], dst, 2)]),
+);
+
+/// Emits scalar-tail remainder check (`and n_reg, 3; je .done`).
+local tail_chk(a: FvBuf, n_reg: int) -> (FvBuf, int) = fv_jcc(
+    fv_gpr(a, [inst_ri(OP[#and_ri], n_reg, FLAT_ABI[#tail_mask])]),
+    CC[#e],
+);
+
+/// Appends `vmovupd` (`mode=0`), `vmovdqu` (`mode=1`), or `vmovsd` (`mode=2`) load/store onto [a].
+local fv_mem(a: FvBuf, mode: int, reg: int, base: int, st: bool) -> FvBuf = fv_vex(
+    a,
+    if mode == 0 { fv_enc_vmovupd(a.b, reg, base, 0, st) } else if mode == 1 {
+        fv_enc_vmovdqu(a.b, reg, base, 0, st)
+    } else { fv_enc_vmovsd(a.b, reg, base, 0, st) },
+);
+
+/// Appends 3-operand VEX `0F` reg-reg op onto [a].
+local fv_alu(a: FvBuf, l: int, pp: int, op: int, d: int, s1: int, s2: int) -> FvBuf = fv_vex(
+    a,
+    fv_enc_vex_0f_rrr(a.b, l, pp, op, d, s1, s2),
+);
+
+/// Advances pointers [ptrs] by [step], decrements [cnt], and emits patched `jne lp` back-edge.
+local step_jnz(a: FvBuf, ptrs: [int], step: int, cnt: int, lp: int) -> FvBuf {
+    a1 = loop k {
+        initial .c = a;
+        while k < ptrs.len;
+        c' = fv_gpr(c, [inst_ri(OP[#add_ri], gi(ptrs, k, 0), step)]);
+    }.c;
+    (a2, j_lp) = fv_jcc(fv_gpr(a1, [inst_ri(OP[#sub_ri], cnt, 1)]), CC[#ne]);
+    fv_p32(a2, j_lp, lp)
+}
+
+/// Emits optional `g_s1_fast_ptr_floor` + BigInt handle tag guards when [en] is true.
+local opt_bi_guards(a: FvBuf, en: bool, ptr_r: int) -> (FvBuf, int, int) {
+    (a1, j_pf) = if en then fv_ptr_floor_guard(a, ptr_r) else (a, -1);
+    (a2, j_bi) = if en then fv_bigint_elem_guard(a1, ptr_r) else (a1, -1);
+    (a2, j_pf, j_bi)
+}
+
+/// Patches a list of optional forward-jump offsets [js] (skipping `<= 0`) to target [tgt].
+local patch_all(a: FvBuf, js: [int], tgt: int) -> FvBuf = loop k {
+    initial .c = a;
+    while k < js.len;
+    j = gi(js, k, -1);
+    c' = if j > 0 then fv_p32(c, j, tgt) else c;
+}.c;
+
+/// Emits 4-wide `f64` AXPY (`y: rdi, x: rsi, n: rdx, alpha: xmm0 -> rax=n`) using `vmovupd` + `vfmadd231pd`.
+local emit_flat_axpy_f64() -> FvBuf | #invalidInst {
+    (a0, j_le, j_lt4, j_al) = store_pro(REG[#rdx], REG[#rsi]);
+    a1 = align_cnt(fv_vex(a0, fv_enc_vbroadcastsd(a0.b, 0, 0)), REG[#rcx], REG[#rdx]);
+    (lp, ptrs) = (a1.b.len, [REG[#rdi], REG[#rsi]]);
+    v2 = fv_mem(fv_mem(a1, 0, 1, REG[#rsi], false), 0, 2, REG[#rdi], false);
+    v3 = fv_mem(fv_vex(v2, fv_enc_vfmadd231(v2.b, 1, 2, 0, 1)), 0, 2, REG[#rdi], true);
+    (a2, j_tz) = tail_chk(step_jnz(v3, ptrs, FLAT_ABI[#vec_bytes], REG[#rcx], lp), REG[#rdx]);
+    tlp = a2.b.len;
+    t2 = fv_mem(fv_mem(patch_all(a2, [j_lt4, j_al], tlp), 2, 1, REG[#rsi], false), 2, 2, REG[#rdi], false);
+    t3 = fv_mem(fv_vex(t2, fv_enc_vfmadd231(t2.b, 0, 2, 0, 1)), 2, 2, REG[#rdi], true);
+    a3 = step_jnz(t3, ptrs, FLAT_ABI[#elem_bytes], REG[#rdx], tlp);
+    fv_vz_ret(patch_all(a3, [j_tz, j_le], a3.b.len))
+}
+
+/// Emits 4-wide elementwise map `z[i] = a[i] + b[i]` (`f64` `vaddpd` or `i64` `vpaddq` with BigInt guards).
+local emit_flat_map_add(is_i64: bool, guard_bi: bool) -> FvBuf | #invalidInst {
+    (a0, j_le, j_lt4, j_a1) = store_pro(REG[#rcx], REG[#rsi]);
+    (a1, j_a2) = fv_alias_guard(a0, REG[#rdi], REG[#rdx]);
+    (a1b, j_pf, j_bi) = opt_bi_guards(a1, is_i64 && guard_bi, REG[#rsi]);
+    a2 = align_cnt(a1b, REG[#r8], REG[#rcx]);
+    (lp, ptrs, md, op) = (
+        a2.b.len,
+        [REG[#rdi], REG[#rsi], REG[#rdx]],
+        if is_i64 then 1 else 0,
+        if is_i64 then FLAT_OPC[#vpaddq] else FLAT_OPC[#vaddpd],
+    );
+    v2 = fv_mem(fv_mem(a2, md, 0, REG[#rsi], false), md, 1, REG[#rdx], false);
+    v3 = fv_mem(fv_alu(v2, 1, VEX[#pp_66], op, 0, 0, 1), md, 0, REG[#rdi], true);
+    (a4, j_tz) = tail_chk(step_jnz(v3, ptrs, FLAT_ABI[#vec_bytes], REG[#r8], lp), REG[#rcx]);
+    tlp = a4.b.len;
+    a4p = patch_all(a4, [j_lt4, j_a1, j_a2, j_pf, j_bi], tlp);
+    tb = if is_i64 {
+        fv_gpr(
+            a4p,
+            [
+                inst_mem(OP[#load_mem], REG[#r9], REG[#rsi], 0),
+                inst_mem(OP[#load_mem], REG[#r10], REG[#rdx], 0),
+                inst_rr(OP[#add_rr], REG[#r9], REG[#r10]),
+                inst_mem(OP[#store_mem], REG[#rdi], REG[#r9], 0),
+            ],
+        )
+    } else {
+        t2 = fv_mem(fv_mem(a4p, 2, 0, REG[#rsi], false), 2, 1, REG[#rdx], false);
+        fv_mem(fv_alu(t2, 0, VEX[#pp_f2], FLAT_OPC[#vaddpd], 0, 0, 1), 2, 0, REG[#rdi], true)
+    };
+    a5 = step_jnz(tb, ptrs, FLAT_ABI[#elem_bytes], REG[#rcx], tlp);
+    fv_vz_ret(patch_all(a5, [j_tz, j_le], a5.b.len))
+}
+
+/// Emits shared reduction prologue (`test n; jle .done; cmp n, 4; jl .tail`).
+local red_pro(a0: FvBuf, n_reg: int) -> (FvBuf, int, int) {
+    (a1, j_le) = fv_jcc(fv_gpr(a0, [inst_rr(OP[#test_rr], n_reg, n_reg)]), CC[#le]);
+    (a2, j_lt4) = fv_jcc(fv_gpr(a1, [inst_ri(OP[#cmp_ri], n_reg, FLAT_ABI[#vec_lanes])]), CC[#l]);
+    (a2, j_le, j_lt4)
+}
+
+/// Emits 4-wide `f64` dot-product (`is_dot=true`: `vfmadd231pd`) or sum (`is_dot=false`: `vaddpd`).
+local emit_flat_red_f64(is_dot: bool) -> FvBuf | #invalidInst {
+    (n_reg, ptrs) = if is_dot { (REG[#rdx], [REG[#rdi], REG[#rsi]]) } else { (REG[#rsi], [REG[#rdi]]) };
+    (a2, j_le, j_lt4) = red_pro(fv_alu(fv_buf_new(), 1, VEX[#pp_66], FLAT_OPC[#vxorpd], 0, 0, 0), n_reg);
+    a3 = align_cnt(a2, REG[#rcx], n_reg);
+    lp = a3.b.len;
+    v1 = fv_mem(a3, 0, 1, REG[#rdi], false);
+    v2 = if is_dot {
+        v1b = fv_mem(v1, 0, 2, REG[#rsi], false);
+        fv_vex(v1b, fv_enc_vfmadd231(v1b.b, 1, 0, 1, 2))
+    } else { fv_alu(v1, 1, VEX[#pp_66], FLAT_OPC[#vaddpd], 0, 0, 1) };
+    a4 = step_jnz(v2, ptrs, FLAT_ABI[#vec_bytes], REG[#rcx], lp);
+    a5 = a4 with { b = fv_enc_hred_f64(a4.b) };
+    (a6, j_tz) = tail_chk(fv_p32(a5, j_lt4, a5.b.len), n_reg);
+    tlp = a6.b.len;
+    t1 = fv_mem(a6, 2, 1, REG[#rdi], false);
+    t2 = if is_dot {
+        t1b = fv_mem(t1, 2, 2, REG[#rsi], false);
+        fv_vex(t1b, fv_enc_vfmadd231(t1b.b, 0, 0, 1, 2))
+    } else { fv_alu(t1, 0, VEX[#pp_f2], FLAT_OPC[#vaddpd], 0, 0, 1) };
+    a7 = step_jnz(t2, ptrs, FLAT_ABI[#elem_bytes], n_reg, tlp);
+    fv_vz_ret(patch_all(a7, [j_tz, j_le], a7.b.len))
+}
+
+/// Emits 4-wide `i64` sum reduction (`a: rdi, n: rsi -> rax`) with optional `g_s1_fast_ptr_floor` + BigInt
+/// guards, `vpaddq`, horizontal reduction tree, scalar tail, and `vzeroupper; ret`.
+local emit_flat_sum_i64(guard_bi: bool) -> FvBuf | #invalidInst {
+    (a2, j_le, j_lt4) = red_pro(
+        fv_gpr(fv_buf_new(), [inst_rr(EXT_OP[#xor32_rr], REG[#rax], REG[#rax])]),
+        REG[#rsi],
+    );
+    (a2b, j_pf, j_bi) = opt_bi_guards(a2, guard_bi, REG[#rdi]);
+    a3 = align_cnt(fv_alu(a2b, 1, VEX[#pp_66], FLAT_OPC[#vpxor], 0, 0, 0), REG[#rcx], REG[#rsi]);
+    lp = a3.b.len;
+    v2 = fv_alu(fv_mem(a3, 1, 1, REG[#rdi], false), 1, VEX[#pp_66], FLAT_OPC[#vpaddq], 0, 0, 1);
+    a4 = step_jnz(v2, [REG[#rdi]], FLAT_ABI[#vec_bytes], REG[#rcx], lp);
+    a5 = a4 with { b = fv_enc_hred_i64(a4.b) };
+    (a6, j_tz) = tail_chk(fv_p32(a5, j_lt4, a5.b.len), REG[#rsi]);
+    tlp = a6.b.len;
+    xs = [inst_mem(OP[#load_mem], REG[#r8], REG[#rdi], 0), inst_rr(OP[#add_rr], REG[#rax], REG[#r8])];
+    a7 = step_jnz(
+        fv_gpr(patch_all(a6, [j_pf, j_bi], tlp), xs),
+        [REG[#rdi]],
+        FLAT_ABI[#elem_bytes],
+        REG[#rsi],
+        tlp,
+    );
+    fv_vz_ret(patch_all(a7, [j_tz, j_le], a7.b.len))
+}
+
+/// Loop analysis context threaded across pure O(1) pattern matchers.
+local struct FvCx { f: IrFunc, d: DomTree, vb: [int], hdr: int, body: int, iv: int, hf: int }
+
+/// Safe indexed IR field lookup returning `-1` when [v] is negative or out of bounds.
+local iv_at(xs: [int], v: int) -> int = if v >= 0 then gi(xs, v, -1) else -1;
+
+/// Returns `true` iff [v] is `IR[#const_i64]` equal to [k].
+local is_c64(f: IrFunc, v: int, k: int) -> bool = iv_at(f.ops, v) == IR[#const_i64] && gi(f.imm, v, 0) == k;
+
+/// Returns `true` iff [v] is strictly loop-invariant (dominates header and outside header/body).
+local is_inv(cx: FvCx, v: int) -> bool {
+    b = iv_at(cx.vb, v);
+    b >= 0 && b != cx.hdr && b != cx.body && ir_dom_dominates(cx.d, b, cx.hdr)
+}
+
+/// Returns `true` iff [v] computes `iv * 8` (`shl iv, 3` or `mul iv, 8`).
+local is_s8(f: IrFunc, v: int, iv: int) -> bool = gi(f.imm, v, 0) == 0
+    && (iv_at(f.ops, v) == IR[#shl] && iv_at(f.a0, v) == iv && is_c64(f, iv_at(f.a1, v), 3)
+        || iv_at(f.ops, v) == IR[#mul]
+            && (iv_at(f.a0, v) == iv && is_c64(f, iv_at(f.a1, v), 8)
+                || iv_at(f.a1, v) == iv && is_c64(f, iv_at(f.a0, v), 8)));
+
+/// Extracts loop-invariant base pointer from unit-stride address `base + iv * 8`, or `-1`.
+local u8_base(cx: FvCx, v: int) -> int {
+    (x, y) = (iv_at(cx.f.a0, v), iv_at(cx.f.a1, v));
+    if iv_at(cx.f.ops, v) != IR[#add] || gi(cx.f.imm, v, 0) != 0 { -1 } else if is_s8(cx.f, y, cx.iv)
+        && is_inv(cx, x) { x } else if is_s8(cx.f, x, cx.iv) && is_inv(cx, y) { y } else { -1 }
+}
+
+/// Extracts base pointer from unit-stride `load_f64` (`want_f64=true`) or `load_i64` (`want_f64=false`).
+local ld_base(cx: FvCx, v: int, want_f64: bool) -> int {
+    m = if want_f64 && iv_at(cx.f.ops, v) == IR[#f64_from_bits] then iv_at(cx.f.a0, v) else v;
+    o = iv_at(cx.f.ops, m);
+    ok = if want_f64 { o == IR[#load_f64] && m == v || o == IR[#load_i64] && m != v } else {
+        o == IR[#load_i64] && gi(cx.f.types, m, -1) == TY[#i64]
+    };
+    if ok && gi(cx.f.imm, m, 0) == 0 then u8_base(cx, iv_at(cx.f.a0, m)) else -1
+}
+
+/// Finds incoming phi value for [dst] on jump instruction [ji], or `-1`.
+local phi_src(f: IrFunc, ji: int, dst: int) -> int = loop k {
+    initial .hit = -1;
+    while k < iv_at(f.a2, ji) && hit < 0;
+    if gi(f.phi_dsts, iv_at(f.a1, ji) + k, -1) == dst {
+        hit' = gi(f.phi_srcs, iv_at(f.a1, ji) + k, -1);
+    };
+}.hit;
+
+/// Classifies a single-store loop body into `#axpyF64Fma`, `#mapAddF64`, or `#mapAddI64`.
+local classify_store_loop(cx: FvCx, sti: int, pol: FlatVecPolicy) -> FlatVecKind | FlatVecErr {
+    if !pol.no_alias {
+        return #rejectedAliasing;
+    };
+    (f, o, ob, sv) = (cx.f, iv_at(cx.f.ops, sti), u8_base(cx, iv_at(cx.f.a0, sti)), iv_at(cx.f.a1, sti));
+    if ob < 0 || sv < 0 || gi(f.imm, sti, 0) != 0 { #rejectedStride } else if o == IR[#store_i64] {
+        ok_i = iv_at(f.ops, sv) == IR[#add]
+            && gi(f.imm, sv, 0) == 0
+            && ld_base(cx, iv_at(f.a0, sv), false) >= 0
+            && ld_base(cx, iv_at(f.a1, sv), false) >= 0;
+        if !ok_i { #rejectedStride } else if !pol.proven_small_i64 && !pol.emit_ptr_floor_guard {
+            #rejectedUnguardedInt
+        } else { #mapAddI64 }
+    } else if o == IR[#store_f64]
+        && iv_at(f.ops, sv) == IR[#fma]
+        && ld_base(cx, iv_at(f.a2, sv), true) == ob {
+        ok_a = ld_base(cx, iv_at(f.a0, sv), true) >= 0 && is_inv(cx, iv_at(f.a1, sv))
+            || ld_base(cx, iv_at(f.a1, sv), true) >= 0 && is_inv(cx, iv_at(f.a0, sv));
+        if !ok_a { #rejectedStride } else if isa_has_features(cx.hf, FEAT[#fma]) { #axpyF64Fma } else {
+            #unsupportedFeature
+        }
+    } else if o == IR[#store_f64]
+        && iv_at(f.ops, sv) == IR[#fadd]
+        && ld_base(cx, iv_at(f.a0, sv), true) >= 0
+        && ld_base(cx, iv_at(f.a1, sv), true) >= 0 { #mapAddF64 } else { #rejectedStride }
+}
+
+/// Classifies a single-accumulator reduction loop into `#dotF64Fma`, `#sumF64`, or `#sumI64`.
+local classify_red_loop(cx: FvCx, acc: int, anx: int, pol: FlatVecPolicy) -> FlatVecKind | FlatVecErr {
+    (f, o, x, y, z) = (
+        cx.f,
+        iv_at(cx.f.ops, anx),
+        iv_at(cx.f.a0, anx),
+        iv_at(cx.f.a1, anx),
+        iv_at(cx.f.a2, anx),
+    );
+    if gi(f.types, acc, -1) == TY[#i64] {
+        rhs = if o == IR[#add] && gi(f.imm, anx, 0) == 0 {
+            if x == acc then y else if y == acc then x else -1
+        } else { -1 };
+        if rhs < 0 || ld_base(cx, rhs, false) < 0 { #rejectedStride } else if !pol.proven_small_i64
+            && !pol.emit_ptr_floor_guard { #rejectedUnguardedInt } else { #sumI64 }
+    } else if o == IR[#fma] && z == acc && ld_base(cx, x, true) >= 0 && ld_base(cx, y, true) >= 0 {
+        if !pol.allow_approx_fp { #rejectedStrictFp } else if isa_has_features(cx.hf, FEAT[#fma]) {
+            #dotF64Fma
+        } else { #unsupportedFeature }
+    } else if o == IR[#fadd] && (x == acc || y == acc) {
+        rhs = if x == acc then y else x;
+        if ld_base(cx, rhs, true) >= 0 {
+            if pol.allow_approx_fp then #sumF64 else #rejectedStrictFp
+        } else if iv_at(f.ops, rhs) == IR[#fmul]
+            && ld_base(cx, iv_at(f.a0, rhs), true) >= 0
+            && ld_base(cx, iv_at(f.a1, rhs), true) >= 0 {
+            if !pol.allow_approx_fp { #rejectedStrictFp } else if isa_has_features(cx.hf, FEAT[#fma]) {
+                #dotF64Fma
+            } else { #unsupportedFeature }
+        } else { #rejectedStride }
+    } else { #rejectedStride }
+}
+
+/// Scans loop body `[bs .. bs + bl - 1)` in O(bl), enforcing `#secret` taint and S28 RC barriers.
+local scan_fv_body(f: IrFunc, taint: [int], bs: int, bl: int) -> (int, int, int) {
+    r = loop k {
+        initial .er = 0;
+        initial .stc = 0;
+        initial .sti = -1;
+        while k + 1 < bl && er == 0;
+        (i, o) = (bs + k, iv_at(f.ops, bs + k));
+        bar = o == IR[#select]
+            || o == IR[#block_param]
+            || ir_is_call(o)
+            || o == IR[#tail_call]
+            || o == IR[#tail_call_indirect];
+        ok = o == IR[#const_i64]
+            || o == IR[#const_f64]
+            || o == IR[#load_i64]
+            || o == IR[#load_f64]
+            || o == IR[#f64_from_bits]
+            || o == IR[#fadd]
+            || o == IR[#fmul]
+            || o == IR[#fma]
+            || (o == IR[#add] || o == IR[#mul] || o == IR[#shl]) && gi(f.imm, i, 0) == 0;
+        (er', stc', sti') = if gi(taint, i, 0) != 0 { (1, stc, sti) } else if bar { (3, stc, sti) } else if o
+            == IR[#store_f64]
+            || o == IR[#store_i64] { (if stc >= 1 then 2 else 0, stc + 1, i) } else if !ok {
+            (2, stc, sti)
+        } else { (0, stc, sti) };
+    };
+    (r.er, r.stc, r.sti)
+}
+
+/// Analyzes candidate natural-loop header block `cx0.hdr` in O(header + body) time.
+local analyze_hdr(cx0: FvCx, tn: [int], pol: FlatVecPolicy) -> FlatVecPlan | FlatVecErr {
+    (f, d, h) = (cx0.f, cx0.d, cx0.hdr);
+    (hs, hl) = (gi(f.block_start, h, 0), gi(f.block_len, h, 0));
+    (ci, bi, nb) = (hs + hl - 2, hs + hl - 1, hl - 2);
+    bp_ok = (nb == 1 || nb == 2)
+        && iv_at(f.ops, hs) == IR[#block_param]
+        && (nb == 1 || iv_at(f.ops, hs + 1) == IR[#block_param]);
+    if !bp_ok || iv_at(f.ops, ci) != IR[#cmp] || iv_at(f.ops, bi) != IR[#br_if] || iv_at(f.a0, bi) != ci {
+        return #noVectorizableLoop;
+    };
+    if gi(tn, ci, 0) != 0 {
+        return #cryptosafeViolation;
+    };
+    (t1, t2) = (iv_at(f.a1, bi), iv_at(f.a2, bi));
+    (body, ex) = if ir_dom_dominates(d, h, t1) && t1 != h && !ir_dom_dominates(d, t1, h) {
+        (t1, t2)
+    } else if ir_dom_dominates(d, h, t2) && t2 != h { (t2, t1) } else { (-1, -1) };
+    (bs, bl) = if body >= 0 then (gi(f.block_start, body, 0), gi(f.block_len, body, 0)) else (0, 0);
+    j2 = bs + bl - 1;
+    if body < 0 || bl < 2 || iv_at(f.ops, j2) != IR[#jmp] || iv_at(f.a0, j2) != h || iv_at(f.a2, j2) != nb {
+        return #noVectorizableLoop;
+    };
+    (c0, c1) = (iv_at(f.a0, ci), iv_at(f.a1, ci));
+    iv = if nb == 1 || c0 == hs || c1 == hs { hs } else if c0 == hs + 1 || c1 == hs + 1 { hs + 1 } else {
+        -1
+    };
+    acc = if nb == 1 || iv < 0 then -1 else if iv == hs then hs + 1 else hs;
+    inx = if iv >= 0 then phi_src(f, j2, iv) else -1;
+    step1 = iv_at(f.ops, inx) == IR[#add]
+        && gi(f.imm, inx, 0) == 0
+        && (iv_at(f.a0, inx) == iv && is_c64(f, iv_at(f.a1, inx), 1)
+            || iv_at(f.a1, inx) == iv && is_c64(f, iv_at(f.a0, inx), 1));
+    if iv < 0 || !step1 {
+        return #rejectedStride;
+    };
+    (ber, stc, sti) = scan_fv_body(f, tn, bs, bl);
+    if ber == 1 { #cryptosafeViolation } else if ber == 3 { #rejectedRcBarrier } else if ber != 0 {
+        #noVectorizableLoop
+    } else {
+        cx = cx0 with { body = body, iv = iv };
+        kind_r = if acc >= 0 && stc == 0 { classify_red_loop(cx, acc, phi_src(f, j2, acc), pol) } else if acc
+            < 0
+            && stc == 1 { classify_store_loop(cx, sti, pol) } else { #noVectorizableLoop };
+        match kind_r {
+            (e is FlatVecErr) -> e,
+            k -> FlatVecPlan(
+                kind: k,
+                hdr: h,
+                body:,
+                ex:,
+                vec_width: FLAT_ABI[#vec_lanes],
+                is_i64: k is #mapAddI64 || k is #sumI64,
+                uses_fma: k is #axpyF64Fma || k is #dotF64Fma,
+                uses_ptr_floor_guard: (k is #mapAddI64 || k is #sumI64) && !pol.proven_small_i64,
+                host_features: cx0.hf,
+            ),
+        }
+    }
+}
+
+/// Analyzes [fn] in O(B+E) time for a vectorizable 4x-f64 / 4x-i64 AVX2+FMA flat-array inner loop.
+analyze_v11_avx2_flat_vec(fn: IrFunc, host_features: int, policy: FlatVecPolicy) -> FlatVecPlan | FlatVecErr {
+    has_v = isa_has_features(host_features, FEAT[#avx2]);
+    if fn.cryptosafe { #cryptosafeViolation } else if !has_v {
+        #unsupportedFeature
+    } else if !policy.elem_rc_zero { #rejectedElemRc } else if fn.num_blocks < 3 || fn.ops.len < 6 {
+        #noVectorizableLoop
+    } else if !(ir_validate(fn) is [int]) { #invalidInst } else {
+        match (ir_build_dom_tree(fn), ir_build_block_map(fn)) {
+            ((d is DomTree), (vb is [int])) -> {
+                tn = ir_propagate_secret(fn);
+                loop h {
+                    initial .hit: FlatVecPlan | FlatVecErr = #noVectorizableLoop;
+                    while h < fn.num_blocks && hit is #noVectorizableLoop;
+                    if h > 0 && gi(d.tin, h, 0) > 0 {
+                        hit' = analyze_hdr(
+                            FvCx(f: fn, d:, vb:, hdr: h, body: -1, iv: -1, hf: host_features),
+                            tn,
+                            policy,
+                        );
+                    };
+                }.hit
+            },
+            _ -> #noVectorizableLoop,
+        }
+    }
+}
+
+/// Emits and self-verifies a standalone SysV AMD64 4-wide AVX2+FMA flat-array `UnitImage`.
+emit_v11_avx2_flat_vec_unit(
+    kind: FlatVecKind,
+    host_features: int,
+    cryptosafe: bool,
+    policy: FlatVecPolicy,
+) -> (UnitImage, FlatVecStats) | FlatVecErr {
+    is_i64 = kind is #mapAddI64 || kind is #sumI64;
+    is_fma = kind is #axpyF64Fma || kind is #dotF64Fma;
+    guard_bi = is_i64 && !policy.proven_small_i64;
+    req = if is_fma then FLAT_AVX2_FMA_MASK else FEAT[#avx2];
+    if cryptosafe { #cryptosafeViolation } else if !isa_has_features(host_features, req) {
+        #unsupportedFeature
+    } else if !policy.elem_rc_zero { #rejectedElemRc } else if (kind is #axpyF64Fma
+        || kind is #mapAddF64
+        || kind is #mapAddI64)
+        && !policy.no_alias { #rejectedAliasing } else if (kind is #dotF64Fma || kind is #sumF64)
+        && !policy.allow_approx_fp { #rejectedStrictFp } else if guard_bi && !policy.emit_ptr_floor_guard {
+        #rejectedUnguardedInt
+    } else {
+        pg = if guard_bi then 1 else 0;
+        match match kind {
+            #axpyF64Fma -> emit_flat_axpy_f64(),
+            #mapAddF64 -> emit_flat_map_add(false, false),
+            #mapAddI64 -> emit_flat_map_add(true, guard_bi),
+            #dotF64Fma -> emit_flat_red_f64(true),
+            #sumF64 -> emit_flat_red_f64(false),
+            #sumI64 -> emit_flat_sum_i64(guard_bi),
+        } {
+            #invalidInst -> #invalidInst,
+            fb -> match verify_v11_flat_vec_stream(fb.b, is_fma, pg, pg) {
+                #invalidInst -> #invalidInst,
+                stats -> (fv_mk_unit(fb, host_features), stats),
+            },
+        }
+    }
+}
+
+/// End-to-end 4x-f64 / 4x-i64 AVX2+FMA flat-array vectorizer pass over [fn] preserving `ir_validate`.
+optimize_v11_avx2_flat_vec_fn(fn: IrFunc, host_features: int, policy: FlatVecPolicy) -> FlatVecResult
+    | FlatVecErr = match analyze_v11_avx2_flat_vec(fn, host_features, policy) {
+    (e is FlatVecErr) -> e,
+    plan -> match emit_v11_avx2_flat_vec_unit(plan.kind, host_features, fn.cryptosafe, policy) {
+        (e is FlatVecErr) -> e,
+        (unit, stats) -> FlatVecResult(plan:, unit:, stats:, ir: fn),
+    },
+};
