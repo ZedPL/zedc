@@ -1,17 +1,81 @@
-//! Shared RISC-V 64 LP64D calling-convention argument location planner (`PortCaps = []`).
+//! Shared RISC-V 64 LP64D calling-convention argument location planner and linear-scan register-allocator
+//! core (`PortCaps = []`).
 //!
 //! Single source of truth used by RV64 call marshaling, callee prologue parameter moves, frame outgoing-stack
-//! slot sizing, parameter register hinting, and tail-call register-limit validation. Under LP64D, scalar
-//! `f64` arguments use `fa0..fa7` first, then overflow into any remaining free integer argument registers
-//! `a0..a7` before spilling to 8-byte stack slots.
+//! slot sizing, parameter register hinting, tail-call register-limit validation, and linear-scan allocation
+//! over the 24-GPR (`s0..s11`, `a0..a7`, `t0..t3`) and 30-FPR (`fs0..fs11`, `fa0..fa7`, `ft0..ft9`) banks.
 
 PortCaps = [];
 
 import bytes_util.{fill_ints, gi, si};
-import ir.{IR, IrFunc, TY};
+import ir.{IR, IrFunc, TY, ir_is_call, ir_produces_val};
+import liveness.{compute_liveness};
+import lower_bigint.{BI_RELOC, is_checked_int_op};
 
 /// Argument placement classes produced by [plan_lp64d_args].
 LP64D_LOC = { #gpr -> 0, #fpr -> 1, #f64_in_gpr -> 2, #stk -> 3 };
+
+/// Allocatable RV64 GPR pool (`s0..s11`, `a0..a7`, `t0..t3`; 24 regs, excluding `t4..t6` scratch).
+local RV_GPR_POOL = [
+    8,
+    9,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    5,
+    6,
+    7,
+    28,
+];
+
+/// Allocatable RV64 FPR pool (`fs0..fs11`, `fa0..fa7`, `ft0..ft9`; 30 regs, excluding `ft10..ft11`).
+local RV_FPR_POOL = [
+    8,
+    9,
+    18,
+    19,
+    20,
+    21,
+    22,
+    23,
+    24,
+    25,
+    26,
+    27,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    28,
+    29,
+];
 
 /// Complete LP64D placement plan for an ordered call or parameter type list.
 struct Lp64dPlan { kinds: [int], slots: [int], gpr_used: int, fpr_used: int, stk_count: int }
@@ -86,9 +150,11 @@ lp64d_tail_call_ok(fn: IrFunc, st: int, ln: int) -> bool = st >= 0
     && st + ln <= fn.call_args.len
     && plan_lp64d_call(fn, st, ln).stk_count == 0;
 
-/// Maps LP64D allocatable pool slot (`0..=23` GPR, `0..=29` FPR) to physical register index.
-rv_pool_reg(sl: int, f64: bool) -> int = if sl < 2 then 8 + sl else if sl < 12 then 16 + sl else if sl
-    < 20 then sl - 2 else if !f64 then if sl < 23 then sl - 15 else 28 else if sl < 28 then sl - 20 else sl;
+/// Maps LP64D allocatable pool slot (`0..=23` GPR, `0..=29` FPR) to physical register index, or `-1`.
+rv_pool_reg(sl: int, f64: bool) -> int {
+    pool = if f64 then RV_FPR_POOL else RV_GPR_POOL;
+    pool[sl] else #outOfBounds -> @sentinel -1
+}
 
 /// Reuses a dead spill slot ending strictly before [s_p] or allocates a new slot ending at [e_p].
 rv_alloc_spill(sp: [int], s_p: int, e_p: int) -> ([int], int) {
@@ -125,4 +191,151 @@ rv_collect_cal(fn: IrFunc, vr: [int], f64: bool, n_cal: int) -> ([int], int) {
         };
     };
     (res.o, res.cm)
+}
+
+// --- 2. Fused-Compare Detection, Call-Crossing Liveness, & Bank Linear Scan ---
+
+local rv_inl_dup(fn: IrFunc, uses: [int], i: int) -> bool = !fn.cryptosafe
+    && gi(fn.ops, i, -1) == IR[#call]
+    && gi(fn.a2, i, 0) == 1
+    && gi(uses, i, 1) == 0
+    && gi(fn.imm, i, 0) == BI_RELOC[#ir_rc_dup_inline];
+
+local has_call_in(cs: [int], s: int, e: int) -> bool = cs.len > 0
+    && e > s
+    && {
+        lo = loop {
+            initial .l = 0;
+            initial h = cs.len;
+            while l < h;
+            m = (l + h) div 2;
+            (l', h') = if gi(cs, m, 0) <= s then (m + 1, h) else (l, m);
+        }.l;
+        lo < cs.len && gi(cs, lo, 0) <= e
+    };
+
+/// Detects single-use `cmp` instructions eligible to fuse into their block-ending `br_if` terminator.
+rv64_detect_fused(fn: IrFunc, vblk: [int], uses: [int]) -> ([int], [int]) {
+    r = loop b {
+        initial .fc = fill_ints(fn.num_blocks, -1);
+        initial .fs = fill_ints(fn.ops.len, 0);
+        while b < fn.num_blocks;
+        (bs, bl) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+        ti = bs + bl - 1;
+        cv = if bl >= 2 && gi(fn.ops, ti, -1) == IR[#br_if] then gi(fn.a0, ti, -1) else -1;
+        ok = cv >= bs
+            && cv < ti
+            && gi(fn.ops, cv, -1) == IR[#cmp]
+            && gi(vblk, cv, -1) == b
+            && gi(uses, cv, 0) == 1;
+        if ok && (cv == ti - 1 || gi(fn.imm, cv, 0) == 0) {
+            (fc', fs') = (si(fc, b, cv), si(fs, cv, 1));
+        };
+    };
+    (r.fc, r.fs)
+}
+
+/// Computes fused-extended end positions, call-crossing flags, max outgoing stack slots, and call presence.
+rv64_call_info(fn: IrFunc, vblk: [int], uses: [int], fc: [int], fs: [int]) -> ([int], [int], int, bool) {
+    n = fn.ops.len;
+    ep1 = loop b {
+        initial .ep = compute_liveness(fn, vblk).end_pos;
+        while b < fn.num_blocks;
+        cv = gi(fc, b, -1);
+        if cv >= 0 {
+            ti = gi(fn.block_start, b, 0) + gi(fn.block_len, b, 0) - 1;
+            (u0, u1) = (gi(fn.a0, cv, -1), gi(fn.a1, cv, -1));
+            e1 = if u0 >= 0 && ti > gi(ep, u0, u0) then si(ep, u0, ti) else ep;
+            ep' = if u1 >= 0 && ti > gi(e1, u1, u1) then si(e1, u1, ti) else e1;
+        };
+    }.ep;
+    sc = loop i {
+        initial .ep = ep1;
+        initial .cs: [int] = [];
+        initial .ms = 0;
+        initial .htc = false;
+        while i < n;
+        (op, im) = (gi(fn.ops, i, 0), gi(fn.imm, i, 0));
+        lv = if op == IR[#load_i64] && !fn.cryptosafe && gi(fn.a2, i, 0) == 1 then gi(fn.a1, i, -1) else -1;
+        ep' = if lv >= 0 && i > gi(ep, lv, lv) then si(ep, lv, i) else ep;
+        htc' = htc || op == IR[#tail_call_indirect];
+        cv = if op == IR[#br_if] then gi(fc, gi(vblk, i, 0), -1) else -1;
+        chk = !fn.cryptosafe
+            && (cv >= 0 && gi(fn.imm, cv, 0) == BI_RELOC[#ir_int_checked]
+                || gi(fs, i, 0) == 0 && im == BI_RELOC[#ir_int_checked] && is_checked_int_op(op));
+        isc = ir_is_call(op) && !rv_inl_dup(fn, uses, i);
+        if isc || chk {
+            cs*.push(i);
+        };
+        if isc {
+            stk = plan_lp64d_call(fn, gi(fn.a1, i, 0), gi(fn.a2, i, 0)).stk_count;
+            ms' = if stk > ms then stk else ms;
+        };
+    };
+    cc = for i in 0..<n {
+        if ir_produces_val(gi(fn.ops, i, 0)) && has_call_in(sc.cs, i, gi(sc.ep, i, i)) then 1 else 0
+    };
+    (sc.ep, cc, sc.ms, sc.cs.len > 0 || sc.htc)
+}
+
+/// Runs linear-scan register allocation over one register bank (`24` GPRs or `30` FPRs).
+rv64_scan_bank(
+    fn: IrFunc,
+    ep: [int],
+    cc: [int],
+    fs: [int],
+    ph: [int],
+    f64: bool,
+    n_cal: int,
+    st0: ([int], [int], [int]),
+) -> ([int], [int], [int]) {
+    (vr0, vs0, sp0) = st0;
+    (n, psz) = (fn.ops.len, if f64 then 30 else 24);
+    r = loop i {
+        initial .vr = vr0;
+        initial .vs = vs0;
+        initial .sp = sp0;
+        initial .av = fill_ints(psz, -1);
+        initial .ae = fill_ints(psz, -1);
+        while i < n;
+        op = gi(fn.ops, i, 0);
+        if ir_produces_val(op) && (gi(fn.types, i, 0) == TY[#f64]) == f64 && gi(fs, i, 0) == 0 {
+            ex = loop s {
+                initial .v = av;
+                initial .e = ae;
+                while s < psz;
+                if gi(v, s, -1) >= 0 && gi(e, s, -1) < i {
+                    (v', e') = (si(v, s, -1), si(e, s, -1));
+                };
+            };
+            (ei, ci, hp) = (gi(ep, i, i), gi(cc, i, 0), gi(ph, i, -1));
+            h = if op == IR[#param] && ci == 0 && hp >= 0 && gi(ex.v, n_cal + hp, -1) < 0 {
+                n_cal + hp
+            } else { -1 };
+            fc = if h >= 0 then h else if ci == 0 then rv_find_free(ex.v, n_cal, psz) else -1;
+            sl = if fc >= 0 then fc else rv_find_free(ex.v, 0, n_cal);
+            if sl >= 0 {
+                (vr', av', ae') = (si(vr, i, rv_pool_reg(sl, f64)), si(ex.v, sl, i), si(ex.e, sl, ei));
+            } else {
+                vic = loop s {
+                    initial .bs = -1;
+                    initial .be = ei;
+                    while s < (if ci == 0 then psz else n_cal);
+                    if gi(ex.v, s, -1) >= 0 && gi(ex.e, s, -1) > be {
+                        (bs', be') = (s, gi(ex.e, s, -1));
+                    };
+                }.bs;
+                if vic >= 0 {
+                    ov = gi(ex.v, vic, 0);
+                    (sp1, sid) = rv_alloc_spill(sp, ov, gi(ep, ov, ov));
+                    (vr', vs', sp') = (si(si(vr, ov, -1), i, rv_pool_reg(vic, f64)), si(vs, ov, sid), sp1);
+                    (av', ae') = (si(ex.v, vic, i), si(ex.e, vic, ei));
+                } else {
+                    (sp1, sid) = rv_alloc_spill(sp, i, ei);
+                    (vs', sp', av', ae') = (si(vs, i, sid), sp1, ex.v, ex.e);
+                };
+            };
+        };
+    };
+    (r.vr, r.vs, r.sp)
 }
