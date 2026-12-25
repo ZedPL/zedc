@@ -1,0 +1,478 @@
+//! Pure-Zed (`PortCaps = []`) persistent copy-on-write B+Tree key-value map (`zed/lib/db/bplus_tree_kv.zed`).
+//!
+//! Maps arbitrary `Bytes` keys to `Bytes` values in unsigned lexicographic byte order ([kv_cmp_bytes]). All
+//! key-value pairs reside exclusively in leaf nodes (`#kvLeaf`) while internal nodes (`#kvInternal`) store
+//! routing separators. Every mutation ([kv_put], [kv_insert], [kv_update], [kv_delete], [kv_delete_checked])
+//! copies only the `O(log N)` root-to-leaf path, preserving prior [BPlusKv] snapshots unchanged. Supports
+//! `O(log N)` point lookup ([kv_get], [kv_contains]), extrema ([kv_min], [kv_max]), pruned sorted range and
+//! prefix scans ([kv_range], [kv_range_limit], [kv_prefix_scan], [kv_entries]), and fail-closed structural
+//! invariant verification ([kv_verify_invariants]).
+
+PortCaps = [];
+
+/// Default maximum key capacity per node (`8`) used by [kv_new].
+BPLUS_KV_DEFAULT_ORDER = 8;
+
+/// Minimum permitted maximum key capacity per node (`3`) accepted by [kv_with_order].
+BPLUS_KV_MIN_ORDER = 3;
+
+/// Maximum permitted maximum key capacity per node (`64`) accepted by [kv_with_order].
+BPLUS_KV_MAX_ORDER = 64;
+
+/// Fail-closed error atoms returned by [BPlusKv] constructors, mutations, queries, scans, and verifiers.
+type KvErr = #empty
+    | #notFound
+    | #duplicateKey
+    | #invalidOrder
+    | #invalidRange
+    | #invalidLimit
+    | #corruptTree;
+
+/// Key-value pair stored in a persistent [BPlusKv], ordered by ascending unsigned [key] bytes.
+struct KvEntry { key: Bytes, val: Bytes }
+
+/// Persistent copy-on-write B+Tree node (`#kvEmpty`, `#kvLeaf`, or `#kvInternal`).
+type KvNode = #kvEmpty | #kvLeaf([Bytes], [Bytes]) | #kvInternal([Bytes], [KvNode]);
+
+/// Persistent copy-on-write B+Tree key-value map storing [root], node capacity [order], [size], and [height].
+struct BPlusKv { root: KvNode, order: int, size: int, height: int }
+
+/// Output of [kv_delete_checked], pairing the removed [entry] with the updated persistent [tree].
+struct KvDeleteOut { entry: KvEntry, tree: BPlusKv }
+
+/// Structural and fill-factor census returned by [kv_verify_invariants].
+struct KvStats { size: int, height: int, leaf_count: int, internal_count: int, min_leaf_fill: int }
+
+local type InsRes = (KvNode, bool, Bytes, KvNode, bool);
+
+local type DelRes = (KvNode, bool, KvEntry);
+
+local type Bnd = (bool, Bytes, bool, Bytes);
+
+local gb(xs: [Bytes], i: int) -> Bytes = if i >= 0 && i < xs.len { xs[i] } else { Bytes() };
+
+local gn(xs: [KvNode], i: int) -> KvNode = if i >= 0 && i < xs.len { xs[i] } else { #kvEmpty };
+
+local sl_b(xs: [Bytes], lo: int, hi: int) -> [Bytes] = for i in lo..<hi { gb(xs, i) };
+
+local sl_n(xs: [KvNode], lo: int, hi: int) -> [KvNode] = for i in lo..<hi { gn(xs, i) };
+
+local ins_b(xs: [Bytes], p: int, v: Bytes) -> [Bytes] = for i in 0..<xs.len + 1 {
+    if i < p { gb(xs, i) } else if i == p { v } else { gb(xs, i - 1) }
+};
+
+local del_b(xs: [Bytes], p: int) -> [Bytes] = for i in 0..<xs.len - 1 {
+    if i < p { gb(xs, i) } else { gb(xs, i + 1) }
+};
+
+local ins_n(xs: [KvNode], p: int, v: KvNode) -> [KvNode] = for i in 0..<xs.len + 1 {
+    if i < p { gn(xs, i) } else if i == p { v } else { gn(xs, i - 1) }
+};
+
+local del_n(xs: [KvNode], p: int) -> [KvNode] = for i in 0..<xs.len - 1 {
+    if i < p { gn(xs, i) } else { gn(xs, i + 1) }
+};
+
+local cat_b(a: [Bytes], b: [Bytes]) -> [Bytes] = for i in 0..<a.len + b.len {
+    if i < a.len { gb(a, i) } else { gb(b, i - a.len) }
+};
+
+local cat_n(a: [KvNode], b: [KvNode]) -> [KvNode] = for i in 0..<a.len + b.len {
+    if i < a.len { gn(a, i) } else { gn(b, i - a.len) }
+};
+
+/// Compares [a] and [b] lexicographically as unsigned bytes, returning `-1`, `0`, or `1`.
+kv_cmp_bytes(a: Bytes, b: Bytes) -> int {
+    d = loop i {
+        initial .r = 0;
+        while i < a.len && i < b.len && r == 0;
+        r' = if a[i] < b[i] { -1 } else if a[i] > b[i] { 1 } else { 0 };
+    }.r;
+    if d != 0 { d } else if a.len < b.len { -1 } else if a.len > b.len { 1 } else { 0 }
+}
+
+local has_prefix(key: Bytes, pfx: Bytes) -> bool = key.len >= pfx.len
+    && loop i {
+        initial .ok = true;
+        while i < pfx.len && ok;
+        ok' = key[i] == pfx[i];
+    }.ok;
+
+local bsearch(ks: [Bytes], key: Bytes, upper: bool) -> int = loop {
+    initial .lo = 0;
+    initial .hi = ks.len;
+    while lo < hi;
+    m = (lo + hi) div 2;
+    c = kv_cmp_bytes(gb(ks, m), key);
+    if if upper { c <= 0 } else { c < 0 } {
+        lo' = m + 1;
+    } else {
+        hi' = m;
+    };
+}.lo;
+
+local node_fill(n: KvNode, ord: int) -> (int, int) = match n {
+    #kvEmpty -> (0, 0),
+    #kvLeaf(ks, _vs) -> (ks.len, (ord + 1) div 2),
+    #kvInternal(ks, _cs) -> (ks.len, ord div 2),
+};
+
+local put_rec(n: KvNode, key: Bytes, val: Bytes, ord: int) -> InsRes = match n {
+    #kvEmpty -> (#kvLeaf([key], [val]), false, Bytes(), #kvEmpty, true),
+    #kvLeaf(ks, vs) -> {
+        p = bsearch(ks, key, false);
+        if p < ks.len && kv_cmp_bytes(gb(ks, p), key) == 0 {
+            (#kvLeaf(ks, vs.set(p, val)), false, Bytes(), #kvEmpty, false)
+        } else {
+            k1 = ins_b(ks, p, key);
+            v1 = ins_b(vs, p, val);
+            if k1.len <= ord { (#kvLeaf(k1, v1), false, Bytes(), #kvEmpty, true) } else {
+                m = (ord + 1) div 2;
+                rk = sl_b(k1, m, k1.len);
+                ln = #kvLeaf(sl_b(k1, 0, m), sl_b(v1, 0, m));
+                rn = #kvLeaf(rk, sl_b(v1, m, v1.len));
+                (ln, true, gb(rk, 0), rn, true)
+            }
+        }
+    },
+    #kvInternal(ks, cs) -> {
+        ci = bsearch(ks, key, true);
+        (nc, sp, sk, rc, ins) = put_rec(gn(cs, ci), key, val, ord);
+        c0 = cs.set(ci, nc);
+        if !sp { (#kvInternal(ks, c0), false, Bytes(), #kvEmpty, ins) } else {
+            k1 = ins_b(ks, ci, sk);
+            c1 = ins_n(c0, ci + 1, rc);
+            if k1.len <= ord { (#kvInternal(k1, c1), false, Bytes(), #kvEmpty, ins) } else {
+                m = ord div 2;
+                ln = #kvInternal(sl_b(k1, 0, m), sl_n(c1, 0, m + 1));
+                rn = #kvInternal(sl_b(k1, m + 1, k1.len), sl_n(c1, m + 1, c1.len));
+                (ln, true, gb(k1, m), rn, ins)
+            }
+        }
+    },
+};
+
+local borrow_left(l: KvNode, r: KvNode, sep: Bytes) -> (KvNode, Bytes, KvNode) = match (l, r) {
+    (#kvLeaf(lk, lv), #kvLeaf(rk, rv)) -> {
+        i = lk.len - 1;
+        k = gb(lk, i);
+        (#kvLeaf(sl_b(lk, 0, i), sl_b(lv, 0, i)), k, #kvLeaf(ins_b(rk, 0, k), ins_b(rv, 0, gb(lv, i))))
+    },
+    (#kvInternal(lk, lc), #kvInternal(rk, rc)) -> {
+        i = lk.len - 1;
+        (
+            #kvInternal(sl_b(lk, 0, i), sl_n(lc, 0, lc.len - 1)),
+            gb(lk, i),
+            #kvInternal(ins_b(rk, 0, sep), ins_n(rc, 0, gn(lc, lc.len - 1))),
+        )
+    },
+    _ -> (l, sep, r),
+};
+
+local borrow_right(l: KvNode, r: KvNode, sep: Bytes) -> (KvNode, Bytes, KvNode) = match (l, r) {
+    (#kvLeaf(lk, lv), #kvLeaf(rk, rv)) -> {
+        n_rk = sl_b(rk, 1, rk.len);
+        (#kvLeaf(lk.push(gb(rk, 0)), lv.push(gb(rv, 0))), gb(n_rk, 0), #kvLeaf(n_rk, sl_b(rv, 1, rv.len)))
+    },
+    (#kvInternal(lk, lc), #kvInternal(rk, rc)) -> (
+        #kvInternal(lk.push(sep), lc.push(gn(rc, 0))),
+        gb(rk, 0),
+        #kvInternal(sl_b(rk, 1, rk.len), sl_n(rc, 1, rc.len)),
+    ),
+    _ -> (l, sep, r),
+};
+
+local merge_nodes(l: KvNode, r: KvNode, sep: Bytes) -> KvNode = match (l, r) {
+    (#kvLeaf(lk, lv), #kvLeaf(rk, rv)) -> #kvLeaf(cat_b(lk, rk), cat_b(lv, rv)),
+    (#kvInternal(lk, lc), #kvInternal(rk, rc)) -> #kvInternal(cat_b(lk.push(sep), rk), cat_n(lc, rc)),
+    _ -> l,
+};
+
+local rebalance(ks: [Bytes], cs: [KvNode], ci: int, ord: int) -> KvNode {
+    (cnt, mn) = node_fill(gn(cs, ci), ord);
+    if cnt >= mn { #kvInternal(ks, cs) } else {
+        can_l = ci > 0
+            && {
+                (lc, lmn) = node_fill(gn(cs, ci - 1), ord);
+                lc > lmn
+            };
+        can_r = !can_l
+            && ci + 1 < cs.len
+            && {
+                (rc, rmn) = node_fill(gn(cs, ci + 1), ord);
+                rc > rmn
+            };
+        if can_l {
+            (nl, ns, nr) = borrow_left(gn(cs, ci - 1), gn(cs, ci), gb(ks, ci - 1));
+            #kvInternal(ks.set(ci - 1, ns), cs.set(ci - 1, nl).set(ci, nr))
+        } else if can_r {
+            (nl, ns, nr) = borrow_right(gn(cs, ci), gn(cs, ci + 1), gb(ks, ci));
+            #kvInternal(ks.set(ci, ns), cs.set(ci, nl).set(ci + 1, nr))
+        } else if ci > 0 {
+            m = merge_nodes(gn(cs, ci - 1), gn(cs, ci), gb(ks, ci - 1));
+            #kvInternal(del_b(ks, ci - 1), del_n(cs, ci).set(ci - 1, m))
+        } else {
+            m = merge_nodes(gn(cs, 0), gn(cs, 1), gb(ks, 0));
+            #kvInternal(del_b(ks, 0), del_n(cs, 1).set(0, m))
+        }
+    }
+}
+
+local del_rec(n: KvNode, key: Bytes, ord: int) -> DelRes = match n {
+    #kvEmpty -> (#kvEmpty, false, KvEntry(key: Bytes(), val: Bytes())),
+    #kvLeaf(ks, vs) -> {
+        p = bsearch(ks, key, false);
+        if p < ks.len && kv_cmp_bytes(gb(ks, p), key) == 0 {
+            (#kvLeaf(del_b(ks, p), del_b(vs, p)), true, KvEntry(key: gb(ks, p), val: gb(vs, p)))
+        } else { (n, false, KvEntry(key: Bytes(), val: Bytes())) }
+    },
+    #kvInternal(ks, cs) -> {
+        ci = bsearch(ks, key, true);
+        (nc, ok, ent) = del_rec(gn(cs, ci), key, ord);
+        if !ok { (n, false, ent) } else { (rebalance(ks, cs.set(ci, nc), ci, ord), true, ent) }
+    },
+};
+
+local get_rec(n: KvNode, key: Bytes) -> Bytes | KvErr = match n {
+    #kvEmpty -> #notFound,
+    #kvLeaf(ks, vs) -> {
+        p = bsearch(ks, key, false);
+        if p < ks.len && kv_cmp_bytes(gb(ks, p), key) == 0 { gb(vs, p) } else { #notFound }
+    },
+    #kvInternal(ks, cs) -> get_rec(gn(cs, bsearch(ks, key, true)), key),
+};
+
+local min_rec(n: KvNode) -> KvEntry | KvErr = match n {
+    #kvEmpty -> #empty,
+    #kvLeaf(ks, vs) -> if ks.len > 0 { KvEntry(key: gb(ks, 0), val: gb(vs, 0)) } else { #empty },
+    #kvInternal(_ks, cs) -> min_rec(gn(cs, 0)),
+};
+
+local max_rec(n: KvNode) -> KvEntry | KvErr = match n {
+    #kvEmpty -> #empty,
+    #kvLeaf(ks, vs) -> if ks.len > 0 { KvEntry(key: gb(ks, ks.len - 1), val: gb(vs, vs.len - 1)) } else {
+        #empty
+    },
+    #kvInternal(_ks, cs) -> max_rec(gn(cs, cs.len - 1)),
+};
+
+local range_rec(
+    n: KvNode,
+    lo_on: bool,
+    lo: Bytes,
+    hi_on: bool,
+    hi: Bytes,
+    pfx_on: bool,
+    pfx: Bytes,
+    lim_on: bool,
+    lim: int,
+    acc: [KvEntry],
+) -> [KvEntry] = if lim_on && acc.len >= lim { acc } else {
+    match n {
+        #kvEmpty -> acc,
+        #kvLeaf(ks, vs) -> {
+            st = if lo_on { bsearch(ks, lo, false) } else { 0 };
+            loop {
+                initial .i = st;
+                initial .out = acc;
+                while i < ks.len
+                    && (!lim_on || out.len < lim)
+                    && (!hi_on || kv_cmp_bytes(gb(ks, i), hi) <= 0)
+                    && (!pfx_on || has_prefix(gb(ks, i), pfx));
+                out' = out.push(KvEntry(key: gb(ks, i), val: gb(vs, i)));
+                i' = i + 1;
+            }.out
+        },
+        #kvInternal(ks, cs) -> {
+            st = if lo_on { bsearch(ks, lo, true) } else { 0 };
+            loop {
+                initial .ci = st;
+                initial .out = acc;
+                while ci < cs.len
+                    && (!lim_on || out.len < lim)
+                    && (ci == 0 || !hi_on || kv_cmp_bytes(gb(ks, ci - 1), hi) <= 0)
+                    && (ci == 0
+                        || !pfx_on
+                        || has_prefix(gb(ks, ci - 1), pfx)
+                        || kv_cmp_bytes(gb(ks, ci - 1), pfx) < 0);
+                out' = range_rec(gn(cs, ci), lo_on && ci == st, lo, hi_on, hi, pfx_on, pfx, lim_on, lim, out);
+                ci' = ci + 1;
+            }.out
+        },
+    }
+};
+
+local keys_sorted_in_bounds(ks: [Bytes], bnd: Bnd) -> bool {
+    (has_lo, lo, has_hi, hi) = bnd;
+    loop i {
+        initial .ok = true;
+        while i < ks.len && ok;
+        k = gb(ks, i);
+        o1 = !has_lo || kv_cmp_bytes(k, lo) >= 0;
+        o2 = !has_hi || kv_cmp_bytes(k, hi) < 0;
+        o3 = i == 0 || kv_cmp_bytes(gb(ks, i - 1), k) < 0;
+        ok' = o1 && o2 && o3;
+    }.ok
+}
+
+local verify_rec(n: KvNode, ord: int, is_root: bool, bnd: Bnd) -> (bool, int, int, int, int, int) {
+    (has_lo, lo, has_hi, hi) = bnd;
+    match n {
+        #kvEmpty -> (is_root, 0, 0, 0, 0, 0),
+        #kvLeaf(ks, vs) -> {
+            mn = if is_root { 1 } else { (ord + 1) div 2 };
+            ok = ks.len == vs.len && ks.len >= mn && ks.len <= ord && keys_sorted_in_bounds(ks, bnd);
+            (ok, ks.len, 1, 1, 0, ks.len)
+        },
+        #kvInternal(ks, cs) -> {
+            mn = if is_root { 1 } else { ord div 2 };
+            ok0 = cs.len == ks.len + 1 && ks.len >= mn && ks.len <= ord && keys_sorted_in_bounds(ks, bnd);
+            if !ok0 { (false, 0, 0, 0, 0, 0) } else {
+                st = loop ci {
+                    initial .ok = true;
+                    initial .sz = 0;
+                    initial .ch = -1;
+                    initial .lc = 0;
+                    initial .ic = 1;
+                    initial .mf = ord + 1;
+                    while ci < cs.len && ok;
+                    c_lo_on = if ci == 0 { has_lo } else { true };
+                    c_lo = if ci == 0 { lo } else { gb(ks, ci - 1) };
+                    c_hi_on = if ci < ks.len { true } else { has_hi };
+                    c_hi = if ci < ks.len { gb(ks, ci) } else { hi };
+                    (cok, csz, cd, clc, cic, cmf) = verify_rec(
+                        gn(cs, ci),
+                        ord,
+                        false,
+                        (c_lo_on, c_lo, c_hi_on, c_hi),
+                    );
+                    ok' = cok && cd >= 1 && (ch == -1 || ch == cd);
+                    sz' = sz + csz;
+                    ch' = if ch == -1 { cd } else { ch };
+                    lc' = lc + clc;
+                    ic' = ic + cic;
+                    mf' = if cmf < mf { cmf } else { mf };
+                };
+                (st.ok, st.sz, st.ch + 1, st.lc, st.ic, st.mf)
+            }
+        },
+    }
+}
+
+/// Creates an empty persistent [BPlusKv] with the default node order ([BPLUS_KV_DEFAULT_ORDER]).
+kv_new() -> BPlusKv = BPlusKv(root: #kvEmpty, order: BPLUS_KV_DEFAULT_ORDER, size: 0, height: 0);
+
+/// Creates an empty persistent [BPlusKv] with custom node capacity [order], returning `#invalidOrder` when
+/// [order] is outside `[BPLUS_KV_MIN_ORDER, BPLUS_KV_MAX_ORDER]`.
+kv_with_order(order: int) -> BPlusKv | KvErr = if order < BPLUS_KV_MIN_ORDER || order > BPLUS_KV_MAX_ORDER {
+    #invalidOrder
+} else { BPlusKv(root: #kvEmpty, order:, size: 0, height: 0) };
+
+/// Returns the number of live key-value entries stored in [tree].
+kv_len(tree: BPlusKv) -> int = tree.size;
+
+/// Returns `true` iff [tree] contains zero entries.
+kv_is_empty(tree: BPlusKv) -> bool = tree.size == 0;
+
+/// Returns the current height of [tree] (`0` when empty, `1` for a single leaf root).
+kv_height(tree: BPlusKv) -> int = tree.height;
+
+/// Returns the configured maximum key capacity per node of [tree].
+kv_order(tree: BPlusKv) -> int = tree.order;
+
+/// Looks up [key] in [tree] in `O(log N)` time, returning its associated `Bytes` value or `#notFound`.
+kv_get(tree: BPlusKv, key: Bytes) -> Bytes | KvErr = get_rec(tree.root, key);
+
+/// Returns `true` iff [key] is present in [tree].
+kv_contains(tree: BPlusKv, key: Bytes) -> bool = match kv_get(tree, key) { #notFound -> false, _ -> true };
+
+/// Returns the lexicographically smallest [KvEntry] in [tree], or `#empty` if [tree] is empty.
+kv_min(tree: BPlusKv) -> KvEntry | KvErr = min_rec(tree.root);
+
+/// Returns the lexicographically largest [KvEntry] in [tree], or `#empty` if [tree] is empty.
+kv_max(tree: BPlusKv) -> KvEntry | KvErr = max_rec(tree.root);
+
+/// Persistently inserts or overwrites `(key, val)` in [tree], returning a new [BPlusKv] snapshot.
+kv_put(tree: BPlusKv, key: Bytes, val: Bytes) -> BPlusKv {
+    (nr, sp, sk, rc, ins) = put_rec(tree.root, key, val, tree.order);
+    nsz = if ins { tree.size + 1 } else { tree.size };
+    if sp {
+        BPlusKv(root: #kvInternal([sk], [nr, rc]), order: tree.order, size: nsz, height: tree.height + 1)
+    } else {
+        nh = if tree.height == 0 { 1 } else { tree.height };
+        BPlusKv(root: nr, order: tree.order, size: nsz, height: nh)
+    }
+}
+
+/// Persistently inserts `(key, val)` into [tree], failing with `#duplicateKey` if [key] already exists.
+kv_insert(tree: BPlusKv, key: Bytes, val: Bytes) -> BPlusKv | KvErr = if kv_contains(tree, key) {
+    #duplicateKey
+} else { kv_put(tree, key, val) };
+
+/// Persistently updates the value of existing [key] to [val] in [tree], failing with `#notFound` if absent.
+kv_update(tree: BPlusKv, key: Bytes, val: Bytes) -> BPlusKv | KvErr = if kv_contains(tree, key) {
+    kv_put(tree, key, val)
+} else { #notFound };
+
+/// Persistently removes [key] from [tree], returning [KvDeleteOut] with the removed [KvEntry] and new
+/// [BPlusKv] snapshot, or `#notFound` if [key] is absent.
+kv_delete_checked(tree: BPlusKv, key: Bytes) -> KvDeleteOut | KvErr {
+    (nr, ok, ent) = del_rec(tree.root, key, tree.order);
+    if !ok { #notFound } else {
+        nt = match nr {
+            #kvEmpty -> BPlusKv(root: #kvEmpty, order: tree.order, size: 0, height: 0),
+            #kvLeaf(ks, _vs) -> if ks.len == 0 {
+                BPlusKv(root: #kvEmpty, order: tree.order, size: 0, height: 0)
+            } else { BPlusKv(root: nr, order: tree.order, size: tree.size - 1, height: tree.height) },
+            #kvInternal(ks, cs) -> if ks.len == 0 {
+                BPlusKv(root: gn(cs, 0), order: tree.order, size: tree.size - 1, height: tree.height - 1)
+            } else { BPlusKv(root: nr, order: tree.order, size: tree.size - 1, height: tree.height) },
+        };
+        KvDeleteOut(entry: ent, tree: nt)
+    }
+}
+
+/// Persistently removes [key] from [tree], returning the updated [BPlusKv] snapshot or `#notFound`.
+kv_delete(tree: BPlusKv, key: Bytes) -> BPlusKv | KvErr = match kv_delete_checked(tree, key) {
+    KvDeleteOut(entry: _, tree: nt) -> nt,
+    _ -> #notFound,
+};
+
+/// Returns all [KvEntry] records in [tree] with `lo <= key <= hi` in ascending byte order, or `#invalidRange`
+/// when `lo > hi`.
+kv_range(tree: BPlusKv, lo: Bytes, hi: Bytes) -> [KvEntry] | KvErr = if kv_cmp_bytes(lo, hi) > 0 {
+    #invalidRange
+} else { range_rec(tree.root, true, lo, true, hi, false, Bytes(), false, 0, []) };
+
+/// Returns up to [limit] [KvEntry] records in [tree] with `lo <= key <= hi` in ascending byte order, failing
+/// with `#invalidRange` if `lo > hi` or `#invalidLimit` if `limit < 0`.
+kv_range_limit(tree: BPlusKv, lo: Bytes, hi: Bytes, limit: int) -> [KvEntry] | KvErr = if kv_cmp_bytes(lo, hi)
+    > 0 { #invalidRange } else if limit < 0 { #invalidLimit } else {
+    range_rec(tree.root, true, lo, true, hi, false, Bytes(), true, limit, [])
+};
+
+/// Returns up to [limit] [KvEntry] records in [tree] whose keys begin with [prefix] in ascending order,
+/// failing with `#invalidLimit` when `limit < 0`.
+kv_prefix_scan(tree: BPlusKv, prefix: Bytes, limit: int) -> [KvEntry] | KvErr = if limit < 0 {
+    #invalidLimit
+} else { range_rec(tree.root, true, prefix, false, Bytes(), true, prefix, true, limit, []) };
+
+/// Returns all [KvEntry] records stored in [tree] in ascending unsigned byte order.
+kv_entries(tree: BPlusKv) -> [KvEntry] {
+    z = Bytes();
+    range_rec(tree.root, false, z, false, z, false, z, false, 0, [])
+}
+
+/// Verifies all B+Tree structural, ordering, separator-bound, uniform-depth, and fill-factor invariants of
+/// [tree], returning [KvStats] on success or `#corruptTree` on any violation.
+kv_verify_invariants(tree: BPlusKv) -> KvStats | KvErr {
+    if tree.order < BPLUS_KV_MIN_ORDER
+        || tree.order > BPLUS_KV_MAX_ORDER
+        || tree.size < 0
+        || tree.height < 0 { #corruptTree } else {
+        (ok, sz, h, lc, ic, mf) = verify_rec(tree.root, tree.order, true, (false, Bytes(), false, Bytes()));
+        if ok && sz == tree.size && h == tree.height {
+            KvStats(size: sz, height: h, leaf_count: lc, internal_count: ic, min_leaf_fill: mf)
+        } else { #corruptTree }
+    }
+}
