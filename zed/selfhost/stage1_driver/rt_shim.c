@@ -223,7 +223,10 @@ static int64_t s1_os_write_all_fd(int fd, const void *buf, size_t len) {
             if (errno == EINTR) continue;
             return -1;
         }
-        if (n == 0) return -1;
+        if (n == 0) {
+            errno = EIO;
+            return -1;
+        }
         off += (size_t)n;
     }
     return 0;
@@ -7883,10 +7886,22 @@ static char *s1_cpath_copy(const S1Str *p, char *stk, size_t stk_cap) {
     return heap;
 }
 
+static int g_s1_last_io_errno = 0;
+
+int64_t s1_last_io_errno(void) { return (int64_t)g_s1_last_io_errno; }
+
 static int64_t s1_write_fd(int fd, int64_t s_ptr) {
     const S1Str *s = s1_as_str(s_ptr);
-    if (s->len <= 0) return 0;
-    return s1_os_write_all_fd(fd, s->bytes, (size_t)s->len);
+    if (s->len <= 0) {
+        g_s1_last_io_errno = 0;
+        return 0;
+    }
+    if (s1_os_write_all_fd(fd, s->bytes, (size_t)s->len) != 0) {
+        g_s1_last_io_errno = errno;
+        return -1;
+    }
+    g_s1_last_io_errno = 0;
+    return 0;
 }
 
 int64_t s1_stdout_write(int64_t s_ptr) { return s1_write_fd(1, s_ptr); }
@@ -7933,14 +7948,19 @@ int64_t s1_os_sleep_ms(int64_t ms) {
 
 S1Word s1_fs_read_file(int64_t path_ptr, int64_t nf_tag, int64_t perm_tag, int64_t utf8_tag, int64_t io_tag) {
     const S1Str *p = s1_as_str(path_ptr);
-    if (p->len <= 0 || memchr(p->bytes, 0, (size_t)p->len) != NULL) { S1Word w = {nf_tag, 0}; return w; }
+    if (p->len <= 0 || memchr(p->bytes, 0, (size_t)p->len) != NULL) {
+        g_s1_last_io_errno = ENOENT;
+        S1Word w = {nf_tag, 0};
+        return w;
+    }
     char stk[512];
     char *cpath = s1_cpath_copy(p, stk, sizeof(stk));
-    if (cpath == NULL) abort();
+    if (cpath == NULL) s1_oom_abort("s1_fs_read_file");
     int fd = s1_os_open_ro(cpath);
     if (cpath != stk) free(cpath);
     if (fd < 0) {
         int e = errno;
+        g_s1_last_io_errno = e;
         int is_nf = (e == ENOENT
 #ifdef ENOTDIR
             || e == ENOTDIR
@@ -7951,26 +7971,46 @@ S1Word s1_fs_read_file(int64_t path_ptr, int64_t nf_tag, int64_t perm_tag, int64
     }
     size_t cap = 4096u, len = 0u;
     uint8_t *buf = (uint8_t *)malloc(cap);
-    if (buf == NULL) { s1_os_close_fd(fd); abort(); }
+    if (buf == NULL) { (void)s1_os_close_fd(fd); s1_oom_abort("s1_fs_read_file"); }
     for (;;) {
         if (len + 4096u > cap) {
-            if (cap > SIZE_MAX / 2u) { free(buf); (void)s1_os_close_fd(fd); abort(); }
+            if (cap > SIZE_MAX / 2u) { free(buf); (void)s1_os_close_fd(fd); s1_oom_abort("s1_fs_read_file"); }
             cap *= 2u;
             uint8_t *nb = (uint8_t *)realloc(buf, cap);
-            if (nb == NULL) { free(buf); (void)s1_os_close_fd(fd); abort(); }
+            if (nb == NULL) { free(buf); (void)s1_os_close_fd(fd); s1_oom_abort("s1_fs_read_file"); }
             buf = nb;
         }
         int64_t n = s1_os_read_fd(fd, buf + len, cap - len);
-        if (n < 0) { if (errno == EINTR) continue; free(buf); (void)s1_os_close_fd(fd); S1Word w = {io_tag, 0}; return w; }
+        if (n < 0) {
+            int e = errno;
+            if (e == EINTR) continue;
+            g_s1_last_io_errno = e;
+            free(buf);
+            (void)s1_os_close_fd(fd);
+            S1Word w = {(e == EACCES || e == EPERM) ? perm_tag : io_tag, 0};
+            return w;
+        }
         if (n == 0) break;
         len += (size_t)n;
     }
-    if (s1_os_close_fd(fd) != 0) { free(buf); S1Word w = {io_tag, 0}; return w; }
+    if (s1_os_close_fd(fd) != 0) {
+        g_s1_last_io_errno = errno;
+        free(buf);
+        S1Word w = {io_tag, 0};
+        return w;
+    }
+    if (len > (size_t)INT64_MAX) { free(buf); s1_oom_abort("s1_fs_read_file"); }
     int u8 = s1_valid_utf8(buf, (int64_t)len);
-    if (u8 == 0) { free(buf); S1Word w = {utf8_tag, 0}; return w; }
+    if (u8 == 0) {
+        g_s1_last_io_errno = EILSEQ;
+        free(buf);
+        S1Word w = {utf8_tag, 0};
+        return w;
+    }
     S1Str *out = (u8 == 2) ? s1_str_alloc_ascii((int64_t)len) : s1_str_alloc((int64_t)len);
     if (len > 0u) memcpy(out->bytes, buf, len);
     free(buf);
+    g_s1_last_io_errno = 0;
     S1Word w = {0, (int64_t)(uintptr_t)out};
     return w;
 }
@@ -7984,6 +8024,7 @@ S1Word s1_fs_write_file(
 ) {
     const S1Str *ps = s1_as_str(path_ptr), *ds = s1_as_str(data_ptr);
     if (ps->len <= 0 || ds->len < 0 || memchr(ps->bytes, 0, (size_t)ps->len) != NULL) {
+        g_s1_last_io_errno = ENOENT;
         S1Word w = {nf_tag, 0};
         return w;
     }
@@ -7994,6 +8035,7 @@ S1Word s1_fs_write_file(
     if (cpath != stk) free(cpath);
     if (fd < 0) {
         int e = errno;
+        g_s1_last_io_errno = e;
         int is_nf = (e == ENOENT
 #ifdef ENOTDIR
             || e == ENOTDIR
@@ -8012,10 +8054,12 @@ S1Word s1_fs_write_file(
     int crc = s1_os_close_fd(fd);
     int cerr = crc != 0 ? errno : 0;
     if (wrc == 0 && crc == 0) {
+        g_s1_last_io_errno = 0;
         S1Word w = {0, 0};
         return w;
     }
     int e = wrc != 0 ? werr : cerr;
+    g_s1_last_io_errno = e;
     int is_perm = (e == EACCES || e == EPERM
 #ifdef EROFS
         || e == EROFS
@@ -8442,15 +8486,15 @@ static uint8_t g_s1_stdin_buf[4096];
 static size_t g_s1_stdin_pos = 0u;
 static size_t g_s1_stdin_end = 0u;
 
-int64_t s1_stdin_lines(void) {
+S1Word s1_stdin_lines_word(int64_t perm_tag, int64_t utf8_tag, int64_t io_tag) {
     size_t cap = 4096u, len = 0u;
     uint8_t *buf = (uint8_t *)malloc(cap);
-    if (!buf) return s1_arr_empty();
+    if (!buf) s1_oom_abort("s1_stdin_lines_word");
     if (g_s1_stdin_pos < g_s1_stdin_end) {
         size_t rem = g_s1_stdin_end - g_s1_stdin_pos;
         if (rem > cap) {
             uint8_t *nb = (uint8_t *)realloc(buf, rem);
-            if (!nb) { free(buf); return s1_arr_empty(); }
+            if (!nb) { free(buf); s1_oom_abort("s1_stdin_lines_word"); }
             buf = nb;
             cap = rem;
         }
@@ -8461,26 +8505,42 @@ int64_t s1_stdin_lines(void) {
     }
     for (;;) {
         if (len + 4096u > cap) {
-            if (cap > SIZE_MAX / 2u) { free(buf); return s1_arr_empty(); }
+            if (cap > SIZE_MAX / 2u) { free(buf); s1_oom_abort("s1_stdin_lines_word"); }
             cap *= 2u;
             uint8_t *nb = (uint8_t *)realloc(buf, cap);
-            if (!nb) { free(buf); return s1_arr_empty(); }
+            if (!nb) { free(buf); s1_oom_abort("s1_stdin_lines_word"); }
             buf = nb;
         }
         int64_t n = s1_os_read_fd(0, buf + len, cap - len);
-        if (n < 0) { if (errno == EINTR) continue; break; }
+        if (n < 0) {
+            int e = errno;
+            if (e == EINTR) continue;
+            g_s1_last_io_errno = e;
+            free(buf);
+            S1Word w = {(e == EACCES || e == EPERM) ? perm_tag : io_tag, 0};
+            return w;
+        }
         if (n == 0) break;
         len += (size_t)n;
+    }
+    if (len > (size_t)INT64_MAX) { free(buf); s1_oom_abort("s1_stdin_lines_word"); }
+    int u8 = s1_valid_utf8(buf, (int64_t)len);
+    if (u8 == 0) {
+        g_s1_last_io_errno = EILSEQ;
+        free(buf);
+        S1Word w = {utf8_tag, 0};
+        return w;
     }
     int64_t acc = s1_arr_empty();
     size_t start = 0u;
     for (size_t i = 0u; i < len; ++i) {
         if (buf[i] == '\n') {
             size_t end = (i > start && buf[i - 1u] == '\r') ? (i - 1u) : i;
-            S1Str *line = s1_str_alloc((int64_t)(end - start));
+            S1Str *line = (u8 == 2) ? s1_str_alloc_ascii((int64_t)(end - start))
+                                    : s1_str_alloc((int64_t)(end - start));
             if (end > start) {
                 memcpy(line->bytes, buf + start, end - start);
-                s1_str_finalize_ascii(line);
+                if (u8 != 2) s1_str_finalize_ascii(line);
             }
             acc = s1_arr_push_rc(acc, (int64_t)(uintptr_t)line, 1);
             start = i + 1u;
@@ -8488,15 +8548,23 @@ int64_t s1_stdin_lines(void) {
     }
     if (start < len) {
         size_t end = (buf[len - 1u] == '\r') ? (len - 1u) : len;
-        S1Str *line = s1_str_alloc((int64_t)(end - start));
+        S1Str *line = (u8 == 2) ? s1_str_alloc_ascii((int64_t)(end - start))
+                                : s1_str_alloc((int64_t)(end - start));
         if (end > start) {
             memcpy(line->bytes, buf + start, end - start);
-            s1_str_finalize_ascii(line);
+            if (u8 != 2) s1_str_finalize_ascii(line);
         }
         acc = s1_arr_push_rc(acc, (int64_t)(uintptr_t)line, 1);
     }
     free(buf);
-    return acc;
+    g_s1_last_io_errno = 0;
+    S1Word w = {0, acc};
+    return w;
+}
+
+int64_t s1_stdin_lines(void) {
+    S1Word w = s1_stdin_lines_word(1, 2, 3);
+    return w.tag == 0 ? w.val : s1_arr_empty();
 }
 
 /* --- 6b. Exact Arbitrary-Precision Perceus-RC BigInt (Zero GC) --- */
@@ -10588,6 +10656,10 @@ double s1_f64_atan2(double y, double x) {
     return yneg ? -a : a;
 }
 
+double s1_f64_abs(double x) {
+    if (s1_f64_isnan(x)) return s1_f64_qnan();
+    return s1_f64_fabs_bits(x);
+}
 double s1_f64_min(double a, double b) {
     if (s1_f64_isnan(a) || s1_f64_isnan(b)) return s1_f64_qnan();
     if (a < b) return a;
@@ -12046,6 +12118,7 @@ int64_t s1_heap_alloc_bytes(void) { return g_s1_alloc_bytes; }
 #define S1_PMU_OK 0
 #define S1_PMU_ERR_UNAVAILABLE (-1)
 #define S1_PMU_ERR_MULTIPLEXED (-2)
+#define S1_PMU_KIND_ELAPSED_NS 8
 
 #ifdef __linux__
 #define S1_PMU_MAX_SLOTS 64u
@@ -12055,11 +12128,18 @@ typedef struct S1PmuSlot {
     int reset_on_next_start;
     uint32_t gen;
     int64_t kind;
+    uint64_t base_enabled;
+    uint64_t base_running;
     uint64_t last_enabled;
     uint64_t last_running;
 } S1PmuSlot;
 static S1PmuSlot g_s1_pmu_slots[S1_PMU_MAX_SLOTS];
 static int g_s1_pmu_init = 0;
+
+static int s1_pmu_env_disabled(void) {
+    const char *v = getenv("ZED_PMU_DISABLE");
+    return v != NULL && v[0] != '\0' && strcmp(v, "0") != 0 && strcmp(v, "false") != 0;
+}
 
 static void s1_pmu_init_once(void) {
     if (g_s1_pmu_init) return;
@@ -12070,6 +12150,8 @@ static void s1_pmu_init_once(void) {
         g_s1_pmu_slots[i].reset_on_next_start = 0;
         g_s1_pmu_slots[i].gen = 1u;
         g_s1_pmu_slots[i].kind = -1;
+        g_s1_pmu_slots[i].base_enabled = 0ULL;
+        g_s1_pmu_slots[i].base_running = 0ULL;
         g_s1_pmu_slots[i].last_enabled = 0ULL;
         g_s1_pmu_slots[i].last_running = 0ULL;
     }
@@ -12083,6 +12165,8 @@ static void s1_pmu_atexit_close(void) {
             g_s1_pmu_slots[i].fd = -1;
             g_s1_pmu_slots[i].running = 0;
             g_s1_pmu_slots[i].reset_on_next_start = 0;
+            g_s1_pmu_slots[i].base_enabled = 0ULL;
+            g_s1_pmu_slots[i].base_running = 0ULL;
             g_s1_pmu_slots[i].last_enabled = 0ULL;
             g_s1_pmu_slots[i].last_running = 0ULL;
         }
@@ -12098,6 +12182,19 @@ static S1PmuSlot *s1_pmu_lookup(int64_t handle) {
     S1PmuSlot *sl = &g_s1_pmu_slots[idx1 - 1u];
     if (sl->fd < 0 || sl->gen != gen) return NULL;
     return sl;
+}
+
+static void s1_pmu_snapshot_baseline(S1PmuSlot *sl) {
+    uint64_t buf[3] = { 0ULL, 0ULL, 0ULL };
+    for (;;) {
+        ssize_t n = read(sl->fd, buf, sizeof(buf));
+        if (n < 0 && errno == EINTR) continue;
+        if (n == (ssize_t)sizeof(buf)) {
+            sl->base_enabled = buf[1];
+            sl->base_running = buf[2];
+        }
+        break;
+    }
 }
 
 static int s1_pmu_read_raw(
@@ -12119,8 +12216,8 @@ static int s1_pmu_read_raw(
         break;
     }
     uint64_t val = buf[0];
-    uint64_t time_enabled = buf[1];
-    uint64_t time_running = buf[2];
+    uint64_t time_enabled = buf[1] >= sl->base_enabled ? (buf[1] - sl->base_enabled) : buf[1];
+    uint64_t time_running = buf[2] >= sl->base_running ? (buf[2] - sl->base_running) : buf[2];
     sl->last_enabled = time_enabled;
     sl->last_running = time_running;
     if (out_enabled != NULL) *out_enabled = time_enabled;
@@ -12155,16 +12252,24 @@ S1Word s1_pmu_classify_sample(
 
 int64_t s1_pmu_open(int64_t kind) {
 #ifdef __linux__
-    uint64_t hw_cfg = 0ULL;
+    if (s1_pmu_env_disabled()) return -1;
+    uint32_t ev_type = PERF_TYPE_HARDWARE;
+    uint64_t ev_cfg = 0ULL;
+    int excl_khv = 1;
     switch (kind) {
-        case 0: hw_cfg = PERF_COUNT_HW_INSTRUCTIONS; break;
-        case 1: hw_cfg = PERF_COUNT_HW_CPU_CYCLES; break;
-        case 2: hw_cfg = PERF_COUNT_HW_BRANCH_MISSES; break;
-        case 3: hw_cfg = PERF_COUNT_HW_CACHE_MISSES; break;
-        case 4: hw_cfg = PERF_COUNT_HW_CACHE_REFERENCES; break;
-        case 5: hw_cfg = PERF_COUNT_HW_BRANCH_INSTRUCTIONS; break;
-        case 6: hw_cfg = PERF_COUNT_HW_BUS_CYCLES; break;
-        case 7: hw_cfg = PERF_COUNT_HW_REF_CPU_CYCLES; break;
+        case 0: ev_cfg = PERF_COUNT_HW_INSTRUCTIONS; break;
+        case 1: ev_cfg = PERF_COUNT_HW_CPU_CYCLES; break;
+        case 2: ev_cfg = PERF_COUNT_HW_BRANCH_MISSES; break;
+        case 3: ev_cfg = PERF_COUNT_HW_CACHE_MISSES; break;
+        case 4: ev_cfg = PERF_COUNT_HW_CACHE_REFERENCES; break;
+        case 5: ev_cfg = PERF_COUNT_HW_BRANCH_INSTRUCTIONS; break;
+        case 6: ev_cfg = PERF_COUNT_HW_BUS_CYCLES; break;
+        case 7: ev_cfg = PERF_COUNT_HW_REF_CPU_CYCLES; break;
+        case S1_PMU_KIND_ELAPSED_NS:
+            ev_type = PERF_TYPE_SOFTWARE;
+            ev_cfg = PERF_COUNT_SW_TASK_CLOCK;
+            excl_khv = 0;
+            break;
         default: return -1;
     }
     s1_pmu_init_once();
@@ -12176,20 +12281,20 @@ int64_t s1_pmu_open(int64_t kind) {
     if (free_idx == S1_PMU_MAX_SLOTS) return -1;
     struct perf_event_attr attr;
     memset(&attr, 0, sizeof(attr));
-    attr.type = PERF_TYPE_HARDWARE;
+    attr.type = ev_type;
     attr.size = (uint32_t)sizeof(attr);
-    attr.config = hw_cfg;
+    attr.config = ev_cfg;
     attr.read_format = PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING;
     attr.disabled = 1;
-    attr.exclude_kernel = 1;
-    attr.exclude_hv = 1;
+    attr.exclude_kernel = excl_khv ? 1u : 0u;
+    attr.exclude_hv = excl_khv ? 1u : 0u;
     unsigned long flags = 0UL;
 #ifdef PERF_FLAG_FD_CLOEXEC
     flags = PERF_FLAG_FD_CLOEXEC;
 #endif
     long fd = syscall(SYS_perf_event_open, &attr, (pid_t)0, -1, -1, flags);
-    if (fd < 0 && errno == EINVAL) {
-        attr.exclude_hv = 0;
+    if (fd < 0 && errno == EINVAL && excl_khv) {
+        attr.exclude_hv = 0u;
         fd = syscall(SYS_perf_event_open, &attr, (pid_t)0, -1, -1, flags);
     }
     if (fd < 0) return -1;
@@ -12202,6 +12307,8 @@ int64_t s1_pmu_open(int64_t kind) {
     sl->running = 0;
     sl->reset_on_next_start = 0;
     sl->kind = kind;
+    sl->base_enabled = 0ULL;
+    sl->base_running = 0ULL;
     sl->last_enabled = 0ULL;
     sl->last_running = 0ULL;
     if (sl->gen == 0u) sl->gen = 1u;
@@ -12218,6 +12325,7 @@ int64_t s1_pmu_start(int64_t handle) {
     if (sl == NULL) return -1;
     if (sl->reset_on_next_start) {
         if (ioctl(sl->fd, PERF_EVENT_IOC_RESET, 0) < 0) return -1;
+        s1_pmu_snapshot_baseline(sl);
         sl->reset_on_next_start = 0;
     }
     if (ioctl(sl->fd, PERF_EVENT_IOC_ENABLE, 0) < 0) return -1;
@@ -12248,6 +12356,7 @@ int64_t s1_pmu_reset(int64_t handle) {
     S1PmuSlot *sl = s1_pmu_lookup(handle);
     if (sl == NULL) return -1;
     if (ioctl(sl->fd, PERF_EVENT_IOC_RESET, 0) < 0) return -1;
+    s1_pmu_snapshot_baseline(sl);
     sl->reset_on_next_start = 0;
     sl->last_enabled = 0ULL;
     sl->last_running = 0ULL;
@@ -12267,6 +12376,8 @@ int64_t s1_pmu_close(int64_t handle) {
     sl->running = 0;
     sl->reset_on_next_start = 0;
     sl->kind = -1;
+    sl->base_enabled = 0ULL;
+    sl->base_running = 0ULL;
     sl->last_enabled = 0ULL;
     sl->last_running = 0ULL;
     sl->gen = (sl->gen >= 0x7FFFFFFFu) ? 1u : (sl->gen + 1u);
@@ -16757,7 +16868,19 @@ int64_t s1_rt_triple(int64_t a, int64_t b, int64_t c) {
     return p;
 }
 
-int64_t s1_flush_stdout(void) { return fflush(stdout) == 0 ? 0 : -1; }
+int64_t s1_flush_stdout(void) {
+    if (fflush(stdout) != 0) {
+        g_s1_last_io_errno = errno;
+        return -1;
+    }
+    if (ferror(stdout)) {
+        g_s1_last_io_errno = EIO;
+        clearerr(stdout);
+        return -1;
+    }
+    g_s1_last_io_errno = 0;
+    return 0;
+}
 S1Word s1_read_line_word(int64_t eof_tag, int64_t perm_tag, int64_t utf8_tag, int64_t io_tag) {
     size_t cap = 256u;
     size_t len = 0u;
@@ -16774,6 +16897,7 @@ S1Word s1_read_line_word(int64_t eof_tag, int64_t perm_tag, int64_t utf8_tag, in
             }
             if (nr < 0) {
                 int e = errno;
+                g_s1_last_io_errno = e;
                 free(line);
                 S1Word w = {(e == EACCES || e == EPERM) ? perm_tag : io_tag, 0};
                 return w;
@@ -16810,12 +16934,14 @@ S1Word s1_read_line_word(int64_t eof_tag, int64_t perm_tag, int64_t utf8_tag, in
         g_s1_stdin_pos = g_s1_stdin_end;
     }
     if (!got_any) {
+        g_s1_last_io_errno = 0;
         free(line);
         S1Word w = {eof_tag, 0};
         return w;
     }
     if (len > 0u && line[len - 1u] == '\r') len -= 1u;
     if (len == 0u) {
+        g_s1_last_io_errno = 0;
         free(line);
         S1Word w = {0, s1_str_empty()};
         return w;
@@ -16823,6 +16949,7 @@ S1Word s1_read_line_word(int64_t eof_tag, int64_t perm_tag, int64_t utf8_tag, in
     if (len > (size_t)INT64_MAX) { free(line); s1_oom_abort("s1_read_line_word"); }
     int u8 = s1_valid_utf8(line, (int64_t)len);
     if (u8 == 0) {
+        g_s1_last_io_errno = EILSEQ;
         free(line);
         S1Word w = {utf8_tag, 0};
         return w;
@@ -16830,6 +16957,7 @@ S1Word s1_read_line_word(int64_t eof_tag, int64_t perm_tag, int64_t utf8_tag, in
     S1Str *s = (u8 == 2) ? s1_str_alloc_ascii((int64_t)len) : s1_str_alloc((int64_t)len);
     memcpy(s->bytes, line, len);
     free(line);
+    g_s1_last_io_errno = 0;
     S1Word w = {0, (int64_t)(uintptr_t)s};
     return w;
 }
