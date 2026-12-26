@@ -1,0 +1,980 @@
+//! Dual Simplex LP Solver with Steepest-Edge Pricing and Forrest-Tomlin Eta-File LU Updates (Pure Zed).
+//!
+//! Solves standard-form minimization linear programs: minimize c^T x subject to A x + s = b, x >= 0, s >= 0
+//! where c >= 0 (initial slack basis B = I_m is dual-feasible) and covering rows have b_i < 0.
+//!
+//! Algorithmic components:
+//!   - Dual steepest-edge row pricing (Forrest-Goldfarb 1992 exact beta_i = ||rho_i||_2^2 updates)
+//!   - Dual ratio test with deterministic smallest-index tie-breaking
+//!   - Dense P*B = L*U factorization with partial pivoting
+//!   - Forrest-Tomlin (1972) cyclic row/column shift + row-spike elimination eta-file updates
+//!   - Periodic LU refactorization + primal/dual residual & strong-duality verification
+//!
+//! Bit-exact IEEE-754 f64 parity with C99 (`opt_dual_simplex_eta_lu.c`) and zero leaks under
+//! `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1`.
+
+PortCaps = [];
+
+local LP_M: int = 48;
+
+local LP_N: int = 72;
+
+local LP_TOT: int = 120;
+
+local LP_M_COV: int = 32;
+
+local BASE_INSTANCES: int = 64;
+
+local MAX_PIVOTS: int = 2048;
+
+local MAX_ETA: int = 12;
+
+local LCG_MASK: int = 2147483647;
+
+local LCG_MUL: int = 1103515245;
+
+local LCG_INC: int = 12345;
+
+local EPS_FEAS: f64 = 1.0e-8;
+
+local EPS_PIV: f64 = 1.0e-9;
+
+local EPS_U_PIV: f64 = 1.0e-7;
+
+local EPS_BETA: f64 = 1.0e-12;
+
+local EPS_DUAL_CLAMP: f64 = 1.0e-10;
+
+local SCALE_E6: f64 = 1.0e6;
+
+local SCALE_E9: f64 = 1.0e9;
+
+/// Exact 64-bit FNV-1a accumulator split into unsigned 32-bit `(hi, lo)` halves.
+struct Hash64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// LU factorization and Forrest-Tomlin eta-file state.
+struct LuState {
+    lu_l: [f64] = [],
+    lu_u: [f64] = [],
+    eta_mu: [f64] = [],
+    eta_s: [int] = [],
+    row_perm: [int] = [],
+    col_perm: [int] = [],
+    inv_col_perm: [int] = [],
+    n_eta: int = 0,
+}
+
+/// Dual Simplex primal/dual vectors and scratch buffers.
+struct SimplexState {
+    basis: [int] = [],
+    is_basic: [int] = [],
+    xb: [f64] = [],
+    beta: [f64] = [],
+    rc: [f64] = [],
+    y: [f64] = [],
+    rho: [f64] = [],
+    tau: [f64] = [],
+    alpha: [f64] = [],
+    u_spike: [f64] = [],
+    piv_row: [f64] = [],
+    tmp: [f64] = [],
+    x_sol: [f64] = [],
+}
+
+struct ProbBuf { a: [f64] = [], b: [f64] = [], c: [f64] = [] }
+
+struct SolveRes {
+    lu: LuState = LuState(),
+    st: SimplexState = SimplexState(),
+    status: int = 2,
+    pivots: int = 0,
+    ft_updates: int = 0,
+    refacts: int = 0,
+    obj_p: f64 = 0.0,
+    obj_d: f64 = 0.0,
+    dual_gap: f64 = 0.0,
+    max_pviol: f64 = 0.0,
+    max_dviol: f64 = 0.0,
+}
+
+local gf(a: [f64], i: int) -> f64 = if i >= 0 && i < a.len { a[i] } else { 0.0 };
+
+local gi(a: [int], i: int) -> int = if i >= 0 && i < a.len { a[i] } else { 0 };
+
+local sf(a: [f64], i: int, v: f64) -> [f64] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local si(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local fabs_f64(v: f64) -> f64 = if v < 0.0 { 0.0 - v } else { v };
+
+local lcg_next(s: int) -> int = bitAnd(s * LCG_MUL + LCG_INC, LCG_MASK);
+
+local lcg_unit(s: int) -> f64 = f64(bitAnd(s, 65535)) / 65536.0;
+
+local round_i64(v: f64) -> int = int(if v >= 0.0 { v + 0.5 } else { v - 0.5 }) else #notFinite -> @sentinel 0;
+
+local fnv64_step(h: Hash64, v: int) -> Hash64 {
+    r = loop k {
+        initial .hi = h.hi;
+        initial .lo = h.lo;
+        while k < 8;
+        x = bitXor(lo, bitAnd(shr(v, k * 8), 255));
+        p = x * 435;
+        nhi = bitAnd(hi * 435 + bitAnd(x, 16777215) * 256 + shr(p, 32), 4294967295);
+        (hi', lo') = (nhi, bitAnd(p, 4294967295));
+    };
+    Hash64(hi: r.hi, lo: r.lo)
+}
+
+local fnv_hex(h: Hash64) -> Utf8String = loop i {
+    initial .out = "";
+    while i < 16;
+    d = bitAnd(shr(if i < 8 { h.hi } else { h.lo }, (7 - bitAnd(i, 7)) * 4), 15);
+    out' = out ++ "0123456789abcdef".slice(d, d + 1);
+}.out;
+
+local col_cost(n: int, c: [f64], var_id: int) -> f64 = if var_id < n { gf(c, var_id) } else { 0.0 };
+
+local get_col(m: int, n: int, a: [f64], var_id: int, dst: [f64]) -> [f64] {
+    if var_id < n {
+        base = var_id * m;
+        loop i {
+            initial .out = dst;
+            while i < m;
+            out' = sf(out, i, gf(a, base + i));
+        }.out
+    } else {
+        row = var_id - n;
+        loop i {
+            initial .out = dst;
+            while i < m;
+            out' = sf(out, i, if i == row { 1.0 } else { 0.0 });
+        }.out
+    }
+}
+
+local lu_init_mat(m: int, n: int, a: [f64], basis: [int], lu: LuState) -> LuState {
+    r0 = loop i {
+        initial .rp = lu.row_perm;
+        initial .cp = lu.col_perm;
+        initial .icp = lu.inv_col_perm;
+        initial .ll = lu.lu_l;
+        initial .uu = lu.lu_u;
+        while i < m;
+        row_off = i * m;
+        r1 = loop j {
+            initial .l2 = ll;
+            initial .u2 = uu;
+            while j < m;
+            l2' = sf(l2, row_off + j, if i == j { 1.0 } else { 0.0 });
+            u2' = sf(u2, row_off + j, 0.0);
+        };
+        rp' = si(rp, i, i);
+        cp' = si(cp, i, i);
+        icp' = si(icp, i, i);
+        ll' = r1.l2;
+        uu' = r1.u2;
+    };
+    u_filled = loop k {
+        initial .uu = r0.uu;
+        while k < m;
+        var_id = gi(basis, k);
+        uu' = if var_id < n {
+            base = var_id * m;
+            loop i {
+                initial .u2 = uu;
+                while i < m;
+                u2' = sf(u2, i * m + k, gf(a, base + i));
+            }.u2
+        } else { sf(uu, (var_id - n) * m + k, 1.0) };
+    }.uu;
+    lu with { row_perm = r0.rp, col_perm = r0.cp, inv_col_perm = r0.icp, lu_l = r0.ll, lu_u = u_filled }
+}
+
+local lu_find_pivot(m: int, k: int, uu: [f64]) -> (int, f64) {
+    r = loop i {
+        initial .piv = k;
+        initial .best = fabs_f64(gf(uu, k * m + k));
+        while i < m;
+        (piv', best') = if i > k {
+            v = fabs_f64(gf(uu, i * m + k));
+            if v > best { (i, v) } else { (piv, best) }
+        } else { (piv, best) };
+    };
+    (r.piv, r.best)
+}
+
+local lu_swap_rows(m: int, k: int, piv: int, rp: [int], ll: [f64], uu: [f64]) -> ([int], [f64], [f64]) {
+    tp = gi(rp, k);
+    rp1 = si(si(rp, k, gi(rp, piv)), piv, tp);
+    uu1 = loop c {
+        initial .u2 = uu;
+        while c < m;
+        u2' = if c >= k {
+            tu = gf(u2, k * m + c);
+            sf(sf(u2, k * m + c, gf(u2, piv * m + c)), piv * m + c, tu)
+        } else { u2 };
+    }.u2;
+    ll1 = loop c {
+        initial .l2 = ll;
+        while c < k;
+        tl = gf(l2, k * m + c);
+        l2' = sf(sf(l2, k * m + c, gf(l2, piv * m + c)), piv * m + c, tl);
+    }.l2;
+    (rp1, ll1, uu1)
+}
+
+local lu_elim_col(m: int, k: int, ll: [f64], uu: [f64]) -> ([f64], [f64]) {
+    k_off = k * m;
+    diag = gf(uu, k_off + k);
+    cnt = m - 1 - k;
+    r = loop si0 {
+        initial .l2 = ll;
+        initial .u2 = uu;
+        while si0 < cnt;
+        i = k + 1 + si0;
+        i_off = i * m;
+        mult = gf(u2, i_off + k) / diag;
+        l3 = sf(l2, i_off + k, mult);
+        u3 = sf(u2, i_off + k, 0.0);
+        u4 = loop sc {
+            initial .uc = u3;
+            while sc < cnt;
+            c = k + 1 + sc;
+            uc' = sf(uc, i_off + c, gf(uc, i_off + c) - mult * gf(uc, k_off + c));
+        }.uc;
+        (l2', u2') = (l3, u4);
+    };
+    (r.l2, r.u2)
+}
+
+local lu_refactor(m: int, n: int, a: [f64], basis: [int], lu0: LuState) -> LuState {
+    lu1 = lu_init_mat(m, n, a, basis, lu0);
+    r = loop k {
+        initial .rp = lu1.row_perm;
+        initial .ll = lu1.lu_l;
+        initial .uu = lu1.lu_u;
+        initial .ok = true;
+        while k < m && ok;
+        (piv, best) = lu_find_pivot(m, k, uu);
+        (rp', ll', uu', ok') = if best < 1.0e-12 { (rp, ll, uu, false) } else {
+            (rp2, ll2, uu2) = if piv != k { lu_swap_rows(m, k, piv, rp, ll, uu) } else { (rp, ll, uu) };
+            (ll3, uu3) = lu_elim_col(m, k, ll2, uu2);
+            (rp2, ll3, uu3, true)
+        };
+    };
+    lu1 with { row_perm = r.rp, lu_l = r.ll, lu_u = r.uu, n_eta = 0 }
+}
+
+local ftran_apply_l_etas(m: int, lu_l: [f64], eta_s: [int], eta_mu: [f64], n_eta: int, w0: [f64]) -> [f64] {
+    w1 = loop i {
+        initial .w = w0;
+        while i < m;
+        row_off = i * m;
+        s = loop j {
+            initial .acc = gf(w, i);
+            while j < i;
+            acc' = acc - gf(lu_l, row_off + j) * gf(w, j);
+        }.acc;
+        w' = sf(w, i, s);
+    }.w;
+    loop t {
+        initial .w = w1;
+        while t < n_eta;
+        s_idx = gi(eta_s, t);
+        t0 = gf(w, s_idx);
+        ws1 = loop j {
+            initial .wj = w;
+            while j < m - 1;
+            wj' = if j >= s_idx { sf(wj, j, gf(wj, j + 1)) } else { wj };
+        }.wj;
+        mu_off = t * m;
+        acc = loop j {
+            initial .a0 = t0;
+            while j < m - 1;
+            a0' = if j >= s_idx { a0 - gf(eta_mu, mu_off + j) * gf(ws1, j) } else { a0 };
+        }.a0;
+        w' = sf(ws1, m - 1, acc);
+    }.w
+}
+
+local ftran_back_u(m: int, lu_u: [f64], w0: [f64]) -> [f64] = loop step {
+    initial .w = w0;
+    while step < m;
+    i = m - 1 - step;
+    row_off = i * m;
+    s = loop sc {
+        initial .acc = gf(w, i);
+        while sc < step;
+        c = i + 1 + sc;
+        acc' = acc - gf(lu_u, row_off + c) * gf(w, c);
+    }.acc;
+    w' = sf(w, i, s / gf(lu_u, row_off + i));
+}.w;
+
+local ftran_solve(m: int, lu: LuState, rhs: [f64], tmp0: [f64], dst: [f64]) -> ([f64], [f64]) {
+    w0 = loop i {
+        initial .w = tmp0;
+        while i < m;
+        w' = sf(w, i, gf(rhs, gi(lu.row_perm, i)));
+    }.w;
+    w1 = ftran_apply_l_etas(m, lu.lu_l, lu.eta_s, lu.eta_mu, lu.n_eta, w0);
+    w2 = ftran_back_u(m, lu.lu_u, w1);
+    sol1 = loop c {
+        initial .so = dst;
+        while c < m;
+        so' = sf(so, gi(lu.col_perm, c), gf(w2, c));
+    }.so;
+    (w2, sol1)
+}
+
+local ftran_solve_spike(m: int, lu: LuState, rhs: [f64], tmp0: [f64], sp0: [f64], dst: [f64]) -> (
+    [f64],
+    [f64],
+    [f64],
+) {
+    w0 = loop i {
+        initial .w = tmp0;
+        while i < m;
+        w' = sf(w, i, gf(rhs, gi(lu.row_perm, i)));
+    }.w;
+    w1 = ftran_apply_l_etas(m, lu.lu_l, lu.eta_s, lu.eta_mu, lu.n_eta, w0);
+    sp1 = loop i {
+        initial .sp = sp0;
+        while i < m;
+        sp' = sf(sp, i, gf(w1, i));
+    }.sp;
+    w2 = ftran_back_u(m, lu.lu_u, w1);
+    sol1 = loop c {
+        initial .so = dst;
+        while c < m;
+        so' = sf(so, gi(lu.col_perm, c), gf(w2, c));
+    }.so;
+    (w2, sp1, sol1)
+}
+
+local btran_solve(m: int, lu: LuState, rhs: [f64], tmp0: [f64], dst: [f64]) -> ([f64], [f64]) {
+    w0 = loop c {
+        initial .w = tmp0;
+        while c < m;
+        w' = sf(w, c, gf(rhs, gi(lu.col_perm, c)));
+    }.w;
+    w1 = loop j {
+        initial .w = w0;
+        while j < m;
+        row_off = j * m;
+        vj = gf(w, j) / gf(lu.lu_u, row_off + j);
+        w_j = sf(w, j, vj);
+        rem = m - 1 - j;
+        w' = loop sc {
+            initial .wc = w_j;
+            while sc < rem;
+            c = j + 1 + sc;
+            wc' = sf(wc, c, gf(wc, c) - gf(lu.lu_u, row_off + c) * vj);
+        }.wc;
+    }.w;
+    w2 = loop step {
+        initial .w = w1;
+        while step < lu.n_eta;
+        t = lu.n_eta - 1 - step;
+        s_idx = gi(lu.eta_s, t);
+        mu_off = t * m;
+        vm = gf(w, m - 1);
+        wa = loop j {
+            initial .wj = w;
+            while j < m - 1;
+            wj' = if j >= s_idx { sf(wj, j, gf(wj, j) - gf(lu.eta_mu, mu_off + j) * vm) } else { wj };
+        }.wj;
+        wb = loop k {
+            initial .wk = wa;
+            while k < m - 1 - s_idx;
+            j = m - 1 - k;
+            wk' = sf(wk, j, gf(wk, j - 1));
+        }.wk;
+        w' = sf(wb, s_idx, vm);
+    }.w;
+    w3 = loop step {
+        initial .w = w2;
+        while step < m;
+        i = m - 1 - step;
+        vi = gf(w, i);
+        row_off = i * m;
+        w' = loop j {
+            initial .wj = w;
+            while j < i;
+            wj' = sf(wj, j, gf(wj, j) - gf(lu.lu_l, row_off + j) * vi);
+        }.wj;
+    }.w;
+    sol1 = loop i {
+        initial .so = dst;
+        while i < m;
+        so' = sf(so, gi(lu.row_perm, i), gf(w3, i));
+    }.so;
+    (w3, sol1)
+}
+
+local ft_shift_cols(m: int, s: int, r: int, u_spike: [f64], lu: LuState) -> LuState {
+    uu1 = loop i {
+        initial .uu = lu.lu_u;
+        while i < m;
+        row_off = i * m;
+        rem = m - 1 - s;
+        u2 = loop sc {
+            initial .uc = uu;
+            while sc < rem;
+            c = s + sc;
+            uc' = sf(uc, row_off + c, gf(uc, row_off + c + 1));
+        }.uc;
+        uu' = sf(u2, row_off + (m - 1), gf(u_spike, i));
+    }.uu;
+    pc = loop c {
+        initial .cp = lu.col_perm;
+        initial .icp = lu.inv_col_perm;
+        while c < m - 1;
+        (cp', icp') = if c >= s {
+            bidx = gi(cp, c + 1);
+            (si(cp, c, bidx), si(icp, bidx, c))
+        } else { (cp, icp) };
+    };
+    cp1 = si(pc.cp, m - 1, r);
+    icp1 = si(pc.icp, r, m - 1);
+    lu with { lu_u = uu1, col_perm = cp1, inv_col_perm = icp1 }
+}
+
+local ft_shift_rows(m: int, s: int, uu0: [f64], tmp0: [f64]) -> ([f64], [f64]) {
+    t1 = loop c {
+        initial .tp = tmp0;
+        while c < m;
+        tp' = sf(tp, c, gf(uu0, s * m + c));
+    }.tp;
+    rem_r = m - 1 - s;
+    u1 = loop sr {
+        initial .uu = uu0;
+        while sr < rem_r;
+        i = s + sr;
+        dst = i * m;
+        src = (i + 1) * m;
+        uu' = loop c {
+            initial .uc = uu;
+            while c < m;
+            uc' = sf(uc, dst + c, gf(uc, src + c));
+        }.uc;
+    }.uu;
+    last_off = (m - 1) * m;
+    u2 = loop c {
+        initial .uu = u1;
+        while c < m;
+        uu' = sf(uu, last_off + c, gf(t1, c));
+    }.uu;
+    (u2, t1)
+}
+
+local forrest_tomlin_update(m: int, lu0: LuState, u_spike: [f64], tmp0: [f64], r: int) -> (
+    LuState,
+    [f64],
+    bool,
+) {
+    if lu0.n_eta >= MAX_ETA { (lu0, tmp0, false) } else {
+        s = gi(lu0.inv_col_perm, r);
+        lu1 = ft_shift_cols(m, s, r, u_spike, lu0);
+        (uu2, tmp2) = ft_shift_rows(m, s, lu1.lu_u, tmp0);
+        t = lu1.n_eta;
+        mu_off = t * m;
+        last_off = (m - 1) * m;
+        es1 = si(lu1.eta_s, t, s);
+        em0 = loop j {
+            initial .em = lu1.eta_mu;
+            while j < s;
+            em' = sf(em, mu_off + j, 0.0);
+        }.em;
+        elim = loop j {
+            initial .uu = uu2;
+            initial .em = em0;
+            while j < m - 1;
+            (uu', em') = if j >= s {
+                mult = gf(uu, last_off + j) / gf(uu, j * m + j);
+                em2 = sf(em, mu_off + j, mult);
+                u3 = sf(uu, last_off + j, 0.0);
+                j_off = j * m;
+                u4 = loop c {
+                    initial .uc = u3;
+                    while c < m;
+                    uc' = if c > j {
+                        sf(uc, last_off + c, gf(uc, last_off + c) - mult * gf(uc, j_off + c))
+                    } else { uc };
+                }.uc;
+                (u4, em2)
+            } else { (uu, em) };
+        };
+        em1 = sf(elim.em, mu_off + (m - 1), 0.0);
+        ok = fabs_f64(gf(elim.uu, last_off + (m - 1))) >= EPS_U_PIV;
+        (lu1 with { lu_u = elim.uu, eta_s = es1, eta_mu = em1, n_eta = t + 1 }, tmp2, ok)
+    }
+}
+
+local refresh_state(
+    m: int,
+    n: int,
+    a: [f64],
+    b: [f64],
+    c: [f64],
+    lu: LuState,
+    st0: SimplexState,
+) -> SimplexState {
+    tot = n + m;
+    (tmp1, xb1) = ftran_solve(m, lu, b, st0.tmp, st0.xb);
+    cb = loop i {
+        initial .al = st0.alpha;
+        while i < m;
+        al' = sf(al, i, col_cost(n, c, gi(st0.basis, i)));
+    }.al;
+    (tmp2, y1) = btran_solve(m, lu, cb, tmp1, st0.y);
+    rc1 = loop j {
+        initial .rc = st0.rc;
+        while j < tot;
+        rc' = if gi(st0.is_basic, j) != 0 { sf(rc, j, 0.0) } else {
+            dot = if j < n {
+                base = j * m;
+                loop i {
+                    initial .acc = 0.0;
+                    while i < m;
+                    acc' = acc + gf(y1, i) * gf(a, base + i);
+                }.acc
+            } else { gf(y1, j - n) };
+            dj0 = col_cost(n, c, j) - dot;
+            dj = if dj0 < 0.0 && dj0 > 0.0 - EPS_DUAL_CLAMP { 0.0 } else { dj0 };
+            sf(rc, j, dj)
+        };
+    }.rc;
+    st0 with { tmp = tmp2, xb = xb1, alpha = cb, y = y1, rc = rc1 }
+}
+
+local select_leaving_row(m: int, xb: [f64], beta: [f64]) -> int {
+    r = loop i {
+        initial .leave_r = -1;
+        initial .best_score = -1.0;
+        while i < m;
+        xi = gf(xb, i);
+        (leave_r', best_score') = if xi < 0.0 - EPS_FEAS {
+            bi = gf(beta, i);
+            denom = if bi > EPS_BETA { bi } else { EPS_BETA };
+            score = xi * xi / denom;
+            if score > best_score { (i, score) } else { (leave_r, best_score) }
+        } else { (leave_r, best_score) };
+    };
+    r.leave_r
+}
+
+local dual_ratio_test(m: int, n: int, a: [f64], rho: [f64], is_basic: [int], rc: [f64], piv_row0: [f64]) -> (
+    int,
+    [f64],
+) {
+    tot = n + m;
+    r = loop j {
+        initial .enter_q = -1;
+        initial .best_theta = 1.0e300;
+        initial .pr = piv_row0;
+        while j < tot;
+        (enter_q', best_theta', pr') = if gi(is_basic, j) != 0 {
+            (enter_q, best_theta, sf(pr, j, 0.0))
+        } else {
+            arj = if j < n {
+                base = j * m;
+                loop i {
+                    initial .acc = 0.0;
+                    while i < m;
+                    acc' = acc + gf(rho, i) * gf(a, base + i);
+                }.acc
+            } else { gf(rho, j - n) };
+            pr1 = sf(pr, j, arj);
+            if arj < 0.0 - EPS_PIV {
+                dj0 = gf(rc, j);
+                dj = if dj0 < 0.0 { 0.0 } else { dj0 };
+                theta = dj / (0.0 - arj);
+                if theta < best_theta { (j, theta, pr1) } else { (enter_q, best_theta, pr1) }
+            } else { (enter_q, best_theta, pr1) }
+        };
+    };
+    (r.enter_q, r.pr)
+}
+
+local apply_pivot_updates(
+    m: int,
+    tot: int,
+    leave_r: int,
+    enter_q: int,
+    piv_val: f64,
+    beta_r: f64,
+    st: SimplexState,
+) -> SimplexState {
+    delta_x = gf(st.xb, leave_r) / piv_val;
+    th0 = (0.0 - gf(st.rc, enter_q)) / piv_val;
+    theta_step = if th0 < 0.0 { 0.0 } else { th0 };
+    inv_piv = 1.0 / piv_val;
+    pb = loop i {
+        initial .xb = st.xb;
+        initial .bt = st.beta;
+        while i < m;
+        (xb', bt') = if i == leave_r {
+            nb0 = beta_r * inv_piv * inv_piv;
+            nb = if nb0 > EPS_BETA { nb0 } else { EPS_BETA };
+            (sf(xb, i, delta_x), sf(bt, i, nb))
+        } else {
+            ai = gf(st.alpha, i);
+            ratio = ai * inv_piv;
+            nb0 = gf(bt, i) - 2.0 * ratio * gf(st.tau, i) + ratio * ratio * beta_r;
+            nb = if nb0 > EPS_BETA { nb0 } else { EPS_BETA };
+            (sf(xb, i, gf(xb, i) - delta_x * ai), sf(bt, i, nb))
+        };
+    };
+    leave_var = gi(st.basis, leave_r);
+    rc1 = loop j {
+        initial .rc = st.rc;
+        while j < tot;
+        rc' = if gi(st.is_basic, j) == 0 {
+            dj0 = gf(rc, j) + theta_step * gf(st.piv_row, j);
+            dj = if dj0 < 0.0 && dj0 > 0.0 - EPS_DUAL_CLAMP { 0.0 } else { dj0 };
+            sf(rc, j, dj)
+        } else { rc };
+    }.rc;
+    rc2 = sf(sf(rc1, enter_q, 0.0), leave_var, theta_step);
+    ib1 = si(si(st.is_basic, leave_var, 0), enter_q, 1);
+    bs1 = si(st.basis, leave_r, enter_q);
+    st with { xb = pb.xb, beta = pb.bt, rc = rc2, is_basic = ib1, basis = bs1 }
+}
+
+local dual_simplex_step(m: int, n: int, a: [f64], b: [f64], c: [f64], lu0: LuState, st0: SimplexState) -> (
+    LuState,
+    SimplexState,
+    int,
+    int,
+    int,
+    int,
+) {
+    leave_r = select_leaving_row(m, st0.xb, st0.beta);
+    if leave_r < 0 { (lu0, st0, 0, 0, 0, 0) } else {
+        rhs_e = loop i {
+            initial .al = st0.alpha;
+            while i < m;
+            al' = sf(al, i, if i == leave_r { 1.0 } else { 0.0 });
+        }.al;
+        (tmp1, rho1) = btran_solve(m, lu0, rhs_e, st0.tmp, st0.rho);
+        br0 = loop i {
+            initial .acc = 0.0;
+            while i < m;
+            ri = gf(rho1, i);
+            acc' = acc + ri * ri;
+        }.acc;
+        beta_r = if br0 < EPS_BETA { EPS_BETA } else { br0 };
+        bt1 = sf(st0.beta, leave_r, beta_r);
+        (enter_q, pr1) = dual_ratio_test(m, n, a, rho1, st0.is_basic, st0.rc, st0.piv_row);
+        if enter_q < 0 {
+            st1 = st0 with { alpha = rhs_e, tmp = tmp1, rho = rho1, beta = bt1, piv_row = pr1 };
+            (lu0, st1, 1, 0, 0, 0)
+        } else {
+            col_q = get_col(m, n, a, enter_q, st0.y);
+            (tmp2, sp1, al1) = ftran_solve_spike(m, lu0, col_q, tmp1, st0.u_spike, rhs_e);
+            piv_val = gf(al1, leave_r);
+            if fabs_f64(piv_val) < EPS_PIV {
+                st1 = st0 with {
+                    y = col_q,
+                    tmp = tmp2,
+                    u_spike = sp1,
+                    alpha = al1,
+                    rho = rho1,
+                    beta = bt1,
+                    piv_row = pr1,
+                };
+                lu_r = lu_refactor(m, n, a, st1.basis, lu0);
+                st_r = refresh_state(m, n, a, b, c, lu_r, st1);
+                (lu_r, st_r, -1, 0, 0, 1)
+            } else {
+                (tmp3, tau1) = ftran_solve(m, lu0, rho1, tmp2, st0.tau);
+                st1 = st0 with {
+                    y = col_q,
+                    tmp = tmp3,
+                    u_spike = sp1,
+                    alpha = al1,
+                    rho = rho1,
+                    tau = tau1,
+                    beta = bt1,
+                    piv_row = pr1,
+                };
+                st2 = apply_pivot_updates(m, n + m, leave_r, enter_q, piv_val, beta_r, st1);
+                (lu1, tmp4, ft_ok) = forrest_tomlin_update(m, lu0, st2.u_spike, st2.tmp, leave_r);
+                st3 = st2 with { tmp = tmp4 };
+                if ft_ok { (lu1, st3, -1, 1, 1, 0) } else {
+                    lu_r = lu_refactor(m, n, a, st3.basis, lu1);
+                    st_r = refresh_state(m, n, a, b, c, lu_r, st3);
+                    (lu_r, st_r, -1, 1, 0, 1)
+                }
+            }
+        }
+    }
+}
+
+local solve_dual_simplex(
+    m: int,
+    n: int,
+    a: [f64],
+    b: [f64],
+    c: [f64],
+    lu0: LuState,
+    st0: SimplexState,
+) -> SolveRes {
+    tot = n + m;
+    init_m = loop i {
+        initial .bs = st0.basis;
+        initial .xb = st0.xb;
+        initial .bt = st0.beta;
+        while i < m;
+        bs' = si(bs, i, n + i);
+        xb' = sf(xb, i, gf(b, i));
+        bt' = sf(bt, i, 1.0);
+    };
+    init_t = loop j {
+        initial .ib = st0.is_basic;
+        initial .rc = st0.rc;
+        while j < tot;
+        ib' = si(ib, j, if j >= n { 1 } else { 0 });
+        rc' = sf(rc, j, if j < n { gf(c, j) } else { 0.0 });
+    };
+    st1 = st0 with {
+        basis = init_m.bs,
+        xb = init_m.xb,
+        beta = init_m.bt,
+        is_basic = init_t.ib,
+        rc = init_t.rc,
+    };
+    lu1 = lu_refactor(m, n, a, st1.basis, lu0);
+    run = loop iter {
+        initial .lu = lu1;
+        initial .st = st1;
+        initial .status = 2;
+        initial .pivots = 0;
+        initial .ft_updates = 0;
+        initial .refacts = 1;
+        initial .done = false;
+        while iter < MAX_PIVOTS && !done;
+        (lu_n, st_n, step_st, dp, dft, dref) = dual_simplex_step(m, n, a, b, c, lu, st);
+        lu' = lu_n;
+        st' = st_n;
+        pivots' = pivots + dp;
+        ft_updates' = ft_updates + dft;
+        refacts' = refacts + dref;
+        (status', done') = if step_st >= 0 { (step_st, true) } else { (status, false) };
+    };
+    lu_fin = lu_refactor(m, n, a, run.st.basis, run.lu);
+    st_fin = refresh_state(m, n, a, b, c, lu_fin, run.st);
+    xs0 = loop j {
+        initial .xs = st_fin.x_sol;
+        while j < n;
+        xs' = sf(xs, j, 0.0);
+    }.xs;
+    p_chk = loop i {
+        initial .xs = xs0;
+        initial .mpv = 0.0;
+        initial .op = 0.0;
+        while i < m;
+        xi = gf(st_fin.xb, i);
+        mpv' = if xi < 0.0 && 0.0 - xi > mpv { 0.0 - xi } else { mpv };
+        var_id = gi(st_fin.basis, i);
+        (xs', op') = if var_id < n { (sf(xs, var_id, xi), op + gf(c, var_id) * xi) } else { (xs, op) };
+    };
+    obj_d = loop i {
+        initial .od = 0.0;
+        while i < m;
+        od' = od + gf(st_fin.y, i) * gf(b, i);
+    }.od;
+    max_dviol = loop j {
+        initial .mdv = 0.0;
+        while j < tot;
+        rcj = gf(st_fin.rc, j);
+        mdv' = if gi(st_fin.is_basic, j) == 0 && rcj < 0.0 && 0.0 - rcj > mdv { 0.0 - rcj } else { mdv };
+    }.mdv;
+    SolveRes(
+        lu: lu_fin,
+        st: st_fin with { x_sol = p_chk.xs },
+        status: run.status,
+        pivots: run.pivots,
+        ft_updates: run.ft_updates,
+        refacts: run.refacts,
+        obj_p: p_chk.op,
+        obj_d:,
+        dual_gap: fabs_f64(p_chk.op - obj_d),
+        max_pviol: p_chk.mpv,
+        max_dviol:,
+    )
+}
+
+local generate_instance(inst: int, m: int, n: int, a0: [f64], b0: [f64], c0: [f64]) -> ProbBuf {
+    rng0 = bitAnd((inst + 1) * 104729 + 987654321, LCG_MASK);
+    w0 = loop j {
+        initial .rng = rng0;
+        initial .xw = for _ in 0..<n { 0.0 };
+        initial .cc = c0;
+        while j < n;
+        r1 = lcg_next(rng);
+        xw1 = sf(xw, j, 0.6 + 1.4 * lcg_unit(r1));
+        r2 = lcg_next(r1);
+        cc1 = sf(cc, j, 1.0 + 9.0 * lcg_unit(r2));
+        rng' = r2;
+        xw' = xw1;
+        cc' = cc1;
+    };
+    am = loop j {
+        initial .rng = w0.rng;
+        initial .aa = a0;
+        while j < n;
+        base = j * m;
+        col = loop i {
+            initial .r = rng;
+            initial .a2 = aa;
+            while i < m;
+            r1 = lcg_next(r);
+            mask = bitAnd(r1, 7);
+            (r', a2') = if mask < 3 || (i + j + inst) mod 11 == 0 {
+                r2 = lcg_next(r1);
+                mag = 0.25 + 2.25 * lcg_unit(r2);
+                v = if i < LP_M_COV { 0.0 - mag } else { mag };
+                (r2, sf(a2, base + i, v))
+            } else { (r1, sf(a2, base + i, 0.0)) };
+        };
+        rng' = col.r;
+        aa' = col.a2;
+    };
+    ab = loop i {
+        initial .rng = am.rng;
+        initial .aa = am.aa;
+        initial .bb = b0;
+        while i < m;
+        j_diag = (i * 3 + inst) mod n;
+        aa1 = if fabs_f64(gf(aa, j_diag * m + i)) < 0.5 {
+            sf(aa, j_diag * m + i, if i < LP_M_COV { -1.5 } else { 1.5 })
+        } else { aa };
+        row_sum = loop j {
+            initial .acc = 0.0;
+            while j < n;
+            acc' = acc + gf(aa1, j * m + i) * gf(w0.xw, j);
+        }.acc;
+        r1 = lcg_next(rng);
+        bi = if i < LP_M_COV { row_sum * (0.40 + 0.35 * lcg_unit(r1)) } else {
+            row_sum * (1.10 + 0.40 * lcg_unit(r1))
+        };
+        rng' = r1;
+        aa' = aa1;
+        bb' = sf(bb, i, bi);
+    };
+    ProbBuf(a: ab.aa, b: ab.bb, c: w0.cc)
+}
+
+local parse_scale(args: [Utf8String]) -> int {
+    bs = if args.len > 1 { args[1].bytes() } else { "1".bytes() };
+    ps = loop i {
+        initial .a = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        d = bitAnd(bs[i], 255) - 48;
+        (a', ok') = if d >= 0 && d <= 9 && a <= 1000000 { (a * 10 + d, true) } else { (a, false) };
+    };
+    if ps.ok && ps.a > 0 && ps.a <= 1000000 { ps.a } else { 1 }
+}
+
+local make_lu() -> LuState = LuState(
+    lu_l: for _ in 0..<LP_M * LP_M { 0.0 },
+    lu_u: for _ in 0..<LP_M * LP_M { 0.0 },
+    eta_mu: for _ in 0..<MAX_ETA * LP_M { 0.0 },
+    eta_s: for _ in 0..<MAX_ETA { 0 },
+    row_perm: for _ in 0..<LP_M { 0 },
+    col_perm: for _ in 0..<LP_M { 0 },
+    inv_col_perm: for _ in 0..<LP_M { 0 },
+    n_eta: 0,
+);
+
+local make_st() -> SimplexState = SimplexState(
+    basis: for _ in 0..<LP_M { 0 },
+    is_basic: for _ in 0..<LP_TOT { 0 },
+    xb: for _ in 0..<LP_M { 0.0 },
+    beta: for _ in 0..<LP_M { 0.0 },
+    rc: for _ in 0..<LP_TOT { 0.0 },
+    y: for _ in 0..<LP_M { 0.0 },
+    rho: for _ in 0..<LP_M { 0.0 },
+    tau: for _ in 0..<LP_M { 0.0 },
+    alpha: for _ in 0..<LP_M { 0.0 },
+    u_spike: for _ in 0..<LP_M { 0.0 },
+    piv_row: for _ in 0..<LP_TOT { 0.0 },
+    tmp: for _ in 0..<LP_M { 0.0 },
+    x_sol: for _ in 0..<LP_N { 0.0 },
+);
+
+/// CLI entrypoint for the Dual Simplex steepest-edge + Forrest-Tomlin eta-LU benchmark.
+main(m: MainArgs) -> int {
+    scale = parse_scale(m.args);
+    n_inst = BASE_INSTANCES * scale;
+    run = loop inst {
+        initial .lu = make_lu();
+        initial .st = make_st();
+        initial .a_buf = for _ in 0..<LP_M * LP_N { 0.0 };
+        initial .b_buf = for _ in 0..<LP_M { 0.0 };
+        initial .c_buf = for _ in 0..<LP_N { 0.0 };
+        initial .h = Hash64();
+        initial .opt_count = 0;
+        initial .total_pivots = 0;
+        initial .total_ft = 0;
+        initial .total_refacts = 0;
+        initial .obj_sum = 0.0;
+        initial .max_gap = 0.0;
+        initial .max_pviol = 0.0;
+        initial .max_dviol = 0.0;
+        while inst < n_inst;
+
+        prob = generate_instance(inst, LP_M, LP_N, a_buf, b_buf, c_buf);
+        sol = solve_dual_simplex(LP_M, LP_N, prob.a, prob.b, prob.c, lu, st);
+
+        h1 = fnv64_step(
+            fnv64_step(
+                fnv64_step(
+                    fnv64_step(fnv64_step(fnv64_step(h, sol.status), sol.pivots), sol.ft_updates),
+                    sol.refacts,
+                ),
+                round_i64(sol.obj_p * SCALE_E6),
+            ),
+            round_i64(sol.obj_d * SCALE_E6),
+        );
+        h2 = loop i {
+            initial .hh = h1;
+            while i < LP_M;
+            hh' = fnv64_step(hh, gi(sol.st.basis, i));
+        }.hh;
+        h3 = loop j {
+            initial .hh = h2;
+            while j < LP_N;
+            hh' = fnv64_step(hh, round_i64(gf(sol.st.x_sol, j) * SCALE_E6));
+        }.hh;
+
+        lu' = sol.lu;
+        st' = sol.st;
+        a_buf' = prob.a;
+        b_buf' = prob.b;
+        c_buf' = prob.c;
+        h' = h3;
+        opt_count' = if sol.status == 0 { opt_count + 1 } else { opt_count };
+        total_pivots' = total_pivots + sol.pivots;
+        total_ft' = total_ft + sol.ft_updates;
+        total_refacts' = total_refacts + sol.refacts;
+        obj_sum' = obj_sum + sol.obj_p;
+        max_gap' = if sol.dual_gap > max_gap { sol.dual_gap } else { max_gap };
+        max_pviol' = if sol.max_pviol > max_pviol { sol.max_pviol } else { max_pviol };
+        max_dviol' = if sol.max_dviol > max_dviol { sol.max_dviol } else { max_dviol };
+    };
+    line = "opt_dual_simplex_eta_lu scale=${scale} inst=${n_inst} dim=${LP_M}x${LP_N}"
+        ++ " opt=${run.opt_count} pivots=${run.total_pivots}"
+        ++ " ft_eta=${run.total_ft} refacts=${run.total_refacts}"
+        ++ " obj_sum_e6=${round_i64(run.obj_sum * SCALE_E6)}"
+        ++ " max_gap_e9=${round_i64(run.max_gap * SCALE_E9)}"
+        ++ " max_pviol_e9=${round_i64(run.max_pviol * SCALE_E9)}"
+        ++ " max_dviol_e9=${round_i64(run.max_dviol * SCALE_E9)}"
+        ++ " chk=${fnv_hex(run.h)}\n";
+    m.stdout <- line;
+    0
+}
