@@ -7168,7 +7168,10 @@ static int s1_val_cmp(int64_t a, int64_t b) {
                 if (w1_rc_a != w1_rc_b) { res = w1_rc_a ? 1 : -1; goto done; }
                 if (pa[1] != pb[1]) {
                     if (!w1_rc_a) {
-                        int c1 = s1_scalar_cmp(pa[1], pb[1]);
+                        int is_f64 = !w0_rc_a && pa[0] == S1_TAG_NA_F64
+                            && s1_pair_is_tagged_union_shape(ha)
+                            && s1_pair_is_tagged_union_shape(hb);
+                        int c1 = is_f64 ? s1_f64_bits_cmp(pa[1], pb[1]) : s1_scalar_cmp(pa[1], pb[1]);
                         if (c1 != 0) { res = c1; goto done; }
                     } else {
                         ca = pa[1];
@@ -7932,7 +7935,7 @@ int64_t s1_map_invert(int64_t m_ptr, int64_t vkind, int64_t vk_rc) {
     }
     int was_disp = src != NULL && (saux & 8u) != 0u;
     int64_t inv = s1_m_inv_walk(src, 0, vkind, vk_rc);
-    if (was_disp && inv != 0) inv = s1_map_mark_display(inv, vkind == 0 ? 1 : 0);
+    if (was_disp && inv != 0) inv = s1_map_mark_display(inv, 0);
     if (is_const && inv != 0) {
         if (g_inv_cache_len == g_inv_cache_cap) {
             size_t ncap = g_inv_cache_cap == 0u ? 32u : g_inv_cache_cap * 2u;
@@ -11197,6 +11200,19 @@ int64_t s1_arr_sort_dir(int64_t arr_ptr, int64_t key_spec, int64_t desc) {
         sort_kind = key_spec < 0 ? S1_SORT_KIND_VAL : (key_spec & 15LL);
         fmask = key_spec < 0 ? 0ULL : ((uint64_t)key_spec >> 4);
     }
+    if (erc != 0u && eq_desc == NULL && fmask == 0ULL) {
+        if (sort_kind == S1_SORT_KIND_F64) {
+            sort_kind = S1_SORT_KIND_VAL;
+        } else if (sort_kind == S1_SORT_KIND_RAT) {
+            int64_t e0 = s1_arr_at(a, 0);
+            if (e0 != 0 && s1_is_heap_ptr(e0)) {
+                const S1RcHdr *h0 = s1_chdr((const void *)(uintptr_t)e0);
+                if (s1_hdr_kind(h0) != S1_KIND_STR || s1_hdr_aux(h0) != S1_AUX_RAT) {
+                    sort_kind = S1_SORT_KIND_VAL;
+                }
+            }
+        }
+    }
     if ((uint64_t)a->len > SIZE_MAX / sizeof(int64_t)) abort();
     int64_t *tmp = (int64_t *)malloc((size_t)a->len * sizeof(int64_t));
     if (!tmp) abort();
@@ -11204,7 +11220,7 @@ int64_t s1_arr_sort_dir(int64_t arr_ptr, int64_t key_spec, int64_t desc) {
     s1_merge_sort_words(tmp, a->len, sort_kind, fmask, eq_desc, erc, desc);
     int64_t out = s1_arr_empty();
     for (int64_t i = 0; i < a->len; ++i) {
-        if (sort_kind != S1_SORT_KIND_F64) s1_dup_elem(tmp[i], erc);
+        if (erc != 0u || sort_kind != S1_SORT_KIND_F64) s1_dup_elem(tmp[i], erc);
         out = s1_arr_push_rc(out, tmp[i], (int64_t)erc);
     }
     free(tmp);
