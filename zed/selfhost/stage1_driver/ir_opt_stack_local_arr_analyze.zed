@@ -1,0 +1,412 @@
+//! Candidate use-graph scanning and promotion plan synthesis for fixed-size local arrays (`1..=64`) and
+//! multi-field scalar structs (`1..=16`) (`stage1_driver.ir_opt_stack_local_arr`, `PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY};
+import ir_dom.{ir_dom_dominates};
+import stage1_driver.ir_opt_stack_local_arr_escape.{
+    sla_classify_escape,
+    sla_enclosing_loop_mask,
+    sla_verify_rc_balance,
+};
+import stage1_driver.ir_opt_stack_local_arr_helpers.{
+    SLA_ACT,
+    SLA_K,
+    SLA_KIND,
+    STACK_LOCAL_ESC,
+    SlaCand,
+    SlaCtx,
+    SlaPlan,
+    sla_const_i64,
+    sla_is_non_bi,
+    sla_mux_cost,
+};
+import stage1_driver.ir_opt_v11_beyond_perceus_helpers.{bp_ext_name, bp_inst_uses, bp_slice_cnt};
+
+local struct ScanEnv { f: IrFunc, cx: SlaCtx, cd: SlaCand, lp: [int], nbi: bool }
+
+local struct ArrAcc {
+    ok: bool,
+    esc: int,
+    acts: ([int], [int], [int], [int]),
+    dlt: [int],
+    use_m: [int],
+    cnts: (int, int, int, int, int, int),
+}
+
+local mk_acc(n: int) -> ArrAcc = ArrAcc(
+    ok: true,
+    esc: 0,
+    acts: (fill_ints(n, 0), fill_ints(n, -1), fill_ints(n, -1), fill_ints(n, 0)),
+    dlt: fill_ints(n, 0),
+    use_m: fill_ints(n, 0),
+    cnts: (0, 0, 0, 0, 0, 0),
+);
+
+local bad_plan(esc: int) -> SlaPlan {
+    e: [int] = [];
+    SlaPlan(
+        ok: false,
+        esc:,
+        kind: 0,
+        nw: 0,
+        sv: e,
+        acts: (e, e, e, e),
+        idrop_vs: e,
+        cnts: (0, 0, 0, 0, 0, 0, 0),
+    )
+}
+
+local set_act(s: ArrAcc, i: int, ak: int, v0: int, v1: int, fl: int) -> ArrAcc {
+    (ac, a0, a1, af) = s.acts;
+    s with { acts = (si(ac, i, ak), si(a0, i, v0), si(a1, i, v1), si(af, i, fl)) }
+}
+
+local bump_c(s: ArrAcc, d: (int, int, int, int, int, int)) -> ArrAcc {
+    (r, l, u, p, m, id) = s.cnts;
+    s with { cnts = (r + d[0], l + d[1], u + d[2], p + d[3], m + d[4], id + d[5]) }
+}
+
+local fail_s(s: ArrAcc, code: int) -> ArrAcc = s with { ok = false, esc = code };
+
+local is_zero_c64(f: IrFunc, v: int) -> bool {
+    (ok, k) = sla_const_i64(f, v);
+    ok && k == 0
+}
+
+local match_shl3_idx(f: IrFunc, v: int) -> int {
+    bad = v < 0 || v >= f.ops.len || gi(f.ops, v, -1) != IR[#shl];
+    if bad || gi(f.imm, v, 0) != 0 || gi(f.secret, v, 0) != 0 {
+        return -1;
+    };
+    (idx, sh) = (gi(f.a0, v, -1), gi(f.a1, v, -1));
+    (sk, sv) = sla_const_i64(f, sh);
+    ok_i = sk && sv == 3 && idx >= 0 && gi(f.types, idx, -1) == TY[#i64] && gi(f.secret, idx, 0) == 0;
+    if ok_i then idx else -1
+}
+
+local step_rc_use(s: ArrAcc, j: int, is_du: bool) -> ArrAcc {
+    d = if is_du then (0, 0, 1, 0, 0, 0) else (0, 0, 0, 1, 0, 0);
+    s1 = bump_c(s with { dlt = si(s.dlt, j, if is_du then 1 else -1) }, d);
+    set_act(s1, j, SLA_ACT[#del], -1, -1, 0)
+}
+
+local apply_dp_load(e: ScanEnv, s: ArrAcc, li: int, is_c: bool, iv: int, is_f64: bool) -> ArrAcc {
+    nw = e.cd.meta[3];
+    if is_c {
+        if iv < 0 || iv >= nw {
+            return fail_s(s, STACK_LOCAL_ESC[#e4_call]);
+        };
+        sv_k = gi(e.cd.sv, iv, -1);
+        s1 = bump_c(s with { use_m = si(s.use_m, li, 1) }, (1, 0, 0, 0, 0, 0));
+        is_fb = is_f64 && gi(e.f.ops, sv_k, -1) == IR[#f64_to_bits];
+        if is_fb && gi(e.f.types, gi(e.f.a0, sv_k, -1), -1) == TY[#f64] {
+            set_act(s1, li, SLA_ACT[#alias], gi(e.f.a0, sv_k, -1), -1, 0)
+        } else if is_f64 { set_act(s1, li, SLA_ACT[#f64_from_bits], sv_k, -1, 0) } else {
+            set_act(s1, li, SLA_ACT[#alias], sv_k, -1, 0)
+        }
+    } else {
+        mc = sla_mux_cost(e.cd.sv);
+        if s.cnts[4] + mc > SLA_K[#max_mux] {
+            return fail_s(s, STACK_LOCAL_ESC[#e4_call]);
+        };
+        s1 = bump_c(s with { use_m = si(s.use_m, li, 1) }, (1, 0, 0, 0, mc, 0));
+        set_act(s1, li, if is_f64 then SLA_ACT[#mux_f64] else SLA_ACT[#mux_i64], iv, -1, 0)
+    }
+}
+
+local scan_ea(e: ScanEnv, ea: int, is_c: bool, iv: int, s0: ArrAcc) -> ArrAcc = loop k {
+    initial .s = set_act(s0, ea, SLA_ACT[#del], -1, -1, 0);
+    while k < e.f.ops.len && s.ok;
+    if bp_inst_uses(e.f, k, ea) {
+        op = gi(e.f.ops, k, -1);
+        l1 = (op == IR[#load_i64] || op == IR[#load_f64]) && gi(e.f.a0, k, -1) == ea && k > ea;
+        l2 = l1 && gi(e.f.imm, k, -1) == 0 && gi(e.f.secret, k, 0) == 0;
+        ok_ld = l2 && (e.lp.len == 0 || gi(e.lp, gi(e.cx.vb, k, -1), 0) != 0);
+        s' = if ok_ld then apply_dp_load(e, s, k, is_c, iv, op == IR[#load_f64]) else fail_s(
+            s,
+            sla_classify_escape(e.f, e.cx, ea, e.lp, k),
+        );
+    };
+}.s;
+
+local scan_dp(e: ScanEnv, dp: int, s0: ArrAcc) -> ArrAcc = loop k {
+    initial .s = set_act(s0, dp, SLA_ACT[#del], -1, -1, 0);
+    while k < e.f.ops.len && s.ok;
+    if bp_inst_uses(e.f, k, dp) {
+        (op, u0, u1, im) = (gi(e.f.ops, k, -1), gi(e.f.a0, k, -1), gi(e.f.a1, k, -1), gi(e.f.imm, k, -1));
+        if gi(e.f.secret, k, 0) != 0 || k <= dp {
+            s' = fail_s(s, STACK_LOCAL_ESC[#secret_or_invalid]);
+        } else if (op == IR[#load_i64] || op == IR[#load_f64]) && u0 == dp && im >= 0 && im mod 8 == 0 {
+            s' = apply_dp_load(e, s, k, true, im div 8, op == IR[#load_f64]);
+        } else if op == IR[#add] && im == 0 && (u0 == dp || u1 == dp) && u0 != u1 {
+            off = if u0 == dp then u1 else u0;
+            (ck, cv) = sla_const_i64(e.f, off);
+            sh_i = if ck then -1 else match_shl3_idx(e.f, off);
+            if ck && cv >= 0 && cv mod 8 == 0 {
+                s' = scan_ea(e, k, true, cv div 8, s);
+            } else if sh_i >= 0 && sh_i != e.cd.meta[1] && sh_i != dp {
+                s' = scan_ea(e, k, false, sh_i, s);
+            } else {
+                s' = fail_s(s, STACK_LOCAL_ESC[#e4_call]);
+            };
+        } else {
+            s' = fail_s(s, sla_classify_escape(e.f, e.cx, dp, e.lp, k));
+        };
+    };
+}.s;
+
+local step_arr_cw(e: ScanEnv, s: ArrAcc, j: int) -> ArrAcc {
+    (f, cx, av, nw) = (e.f, e.cx, e.cd.meta[1], e.cd.meta[3]);
+    (u0, cs, cl) = (gi(f.a0, j, -1), gi(f.a1, j, 0), gi(f.a2, j, 0));
+    (a0, iv, toob) = (gi(f.call_args, cs, -1), gi(f.call_args, cs + 1, -1), gi(f.call_args, cs + 2, -1));
+    c1 = bp_ext_name(cx.en, cx.fc, u0) == "s1_arr_get_checked" && cl == 3 && a0 == av;
+    c2 = c1 && iv >= 0 && toob >= 0 && iv != av && toob != av;
+    if !(c2 && gi(f.types, iv, -1) == TY[#i64] && gi(f.types, toob, -1) == TY[#i64]) {
+        return fail_s(s, sla_classify_escape(f, cx, av, e.lp, j));
+    };
+    hi = j + 1 < f.ops.len && gi(f.ops, j + 1, -1) == IR[#word_hi] && gi(f.a0, j + 1, -1) == j;
+    (ck, cv) = sla_const_i64(f, iv);
+    if ck && cv >= 0 && cv < nw {
+        sv_k = gi(e.cd.sv, cv, -1);
+        nd = if hi && cx.isyms[0] >= 0 && !sla_is_non_bi(f, sv_k, TY[#i64]) then 1 else 0;
+        s1 = set_act(bump_c(s, (1, 0, 0, 0, 0, nd)), j, SLA_ACT[#const_i64], 0, -1, 0);
+        if hi then set_act(s1, j + 1, SLA_ACT[#alias], sv_k, -1, nd) else s1
+    } else if ck {
+        s1 = set_act(bump_c(s, (1, 0, 0, 0, 0, 0)), j, SLA_ACT[#alias], toob, -1, 0);
+        if hi then set_act(s1, j + 1, SLA_ACT[#const_i64], 0, -1, 0) else s1
+    } else {
+        mc = if hi then sla_mux_cost(e.cd.sv) else 0;
+        if s.cnts[4] + mc > SLA_K[#max_mux] {
+            return fail_s(s, STACK_LOCAL_ESC[#e4_call]);
+        };
+        nd = if hi && e.nbi && cx.isyms[0] >= 0 then 1 else 0;
+        s2 = set_act(bump_c(s, (1, 0, 0, 0, mc, nd)), j, SLA_ACT[#chk_tag], iv, toob, 0);
+        if hi then set_act(s2, j + 1, SLA_ACT[#chk_pay], iv, -1, nd) else s2
+    }
+}
+
+local step_arr_call(e: ScanEnv, s: ArrAcc, j: int) -> ArrAcc {
+    (f, cx, av, nw) = (e.f, e.cx, e.cd.meta[1], e.cd.meta[3]);
+    (u0, cs, cl) = (gi(f.a0, j, -1), gi(f.a1, j, 0), gi(f.a2, j, 0));
+    (nm, a0) = (bp_ext_name(cx.en, cx.fc, u0), if cl >= 1 then gi(f.call_args, cs, -1) else -1);
+    if cl == 1 && a0 == av && gi(cx.us, j, 1) == 0 && (nm == "s1_rc_dup" || nm == "s1_rc_drop") {
+        return step_rc_use(s, j, nm == "s1_rc_dup");
+    };
+    if cl == 1 && a0 == av && nm == "s1_arr_len" {
+        return set_act(bump_c(s, (0, 1, 0, 0, 0, 0)), j, SLA_ACT[#const_i64], nw, -1, 0);
+    };
+    is_g = nm == "s1_arr_get_unchecked"
+        || nm == "s1_arr_get"
+        || nm == "s1_arr_at"
+        || nm == "s1_arr_get_checked";
+    if !(cl == 2 && a0 == av && is_g) {
+        return fail_s(s, sla_classify_escape(f, cx, av, e.lp, j));
+    };
+    iv = gi(f.call_args, cs + 1, -1);
+    (ck, cv) = sla_const_i64(f, iv);
+    if iv == av || iv < 0 || gi(f.types, iv, -1) != TY[#i64] {
+        return fail_s(s, STACK_LOCAL_ESC[#e4_call]);
+    };
+    if ck && cv >= 0 && cv < nw {
+        sv_k = gi(e.cd.sv, cv, -1);
+        nd = if cx.isyms[0] >= 0 && !sla_is_non_bi(f, sv_k, TY[#i64]) then 1 else 0;
+        set_act(bump_c(s, (1, 0, 0, 0, 0, nd)), j, SLA_ACT[#alias], sv_k, -1, nd)
+    } else if !ck && nm != "s1_arr_get_checked" && s.cnts[4] + sla_mux_cost(e.cd.sv) <= SLA_K[#max_mux] {
+        nd = if e.nbi && cx.isyms[0] >= 0 then 1 else 0;
+        set_act(bump_c(s, (1, 0, 0, 0, sla_mux_cost(e.cd.sv), nd)), j, SLA_ACT[#mux_i64], iv, -1, nd)
+    } else { fail_s(s, STACK_LOCAL_ESC[#e4_call]) }
+}
+
+local step_arr_use(e: ScanEnv, s: ArrAcc, j: int) -> ArrAcc {
+    (f, cx, av, nw) = (e.f, e.cx, e.cd.meta[1], e.cd.meta[3]);
+    (op, u0, u1, u2) = (gi(f.ops, j, -1), gi(f.a0, j, -1), gi(f.a1, j, -1), gi(f.a2, j, -1));
+    if gi(f.secret, j, 0) != 0 || j <= av {
+        return fail_s(s, STACK_LOCAL_ESC[#secret_or_invalid]);
+    };
+    if e.lp.len > 0 && gi(e.lp, gi(cx.vb, j, -1), 0) == 0 {
+        return fail_s(s, STACK_LOCAL_ESC[#e6_loop]);
+    };
+    if op == IR[#load_i64] && u0 == av {
+        im = gi(f.imm, j, -1);
+        if im == 0 {
+            return set_act(bump_c(s, (0, 1, 0, 0, 0, 0)), j, SLA_ACT[#const_i64], nw, -1, 0);
+        };
+        if im == -8 {
+            return set_act(s, j, SLA_ACT[#const_i64], SLA_K[#flat_meta], -1, 0);
+        };
+        return if im == 16 then scan_dp(e, j, s) else fail_s(s, STACK_LOCAL_ESC[#e4_call]);
+    };
+    z_pair = u0 == av && is_zero_c64(f, u1) || u1 == av && is_zero_c64(f, u0);
+    if op == IR[#cmp] && gi(f.imm, j, 0) == 0 && (u2 == CC[#ne] || u2 == CC[#e]) && z_pair {
+        return set_act(s, j, SLA_ACT[#const_i64], if u2 == CC[#ne] then 1 else 0, -1, 0);
+    };
+    if op == IR[#and] && gi(f.imm, j, 0) == 0 && z_pair {
+        return set_act(s, j, SLA_ACT[#const_i64], 0, -1, 0);
+    };
+    if op == IR[#call] && bp_slice_cnt(f.call_args, u1, u2, av) == 1 {
+        return step_arr_call(e, s, j);
+    };
+    if op == IR[#call_word] && bp_slice_cnt(f.call_args, u1, u2, av) == 1 {
+        return step_arr_cw(e, s, j);
+    };
+    fail_s(s, sla_classify_escape(f, cx, av, e.lp, j))
+}
+
+local step_struct_inst(e: ScanEnv, sv: [int], st: [int], s: ArrAcc, j: int, same_b: bool) -> (
+    [int],
+    [int],
+    ArrAcc,
+) {
+    (f, cx, av, ab, nw) = (e.f, e.cx, e.cd.meta[1], e.cd.meta[2], e.cd.meta[3]);
+    if !bp_inst_uses(f, j, av) {
+        return (sv, st, s);
+    };
+    if gi(f.secret, j, 0) != 0 || j <= av {
+        return (sv, st, fail_s(s, STACK_LOCAL_ESC[#secret_or_invalid]));
+    };
+    if e.lp.len > 0 && gi(e.lp, gi(cx.vb, j, -1), 0) == 0 {
+        return (sv, st, fail_s(s, STACK_LOCAL_ESC[#e6_loop]));
+    };
+    (op, u0, u1, u2) = (gi(f.ops, j, -1), gi(f.a0, j, -1), gi(f.a1, j, -1), gi(f.a2, j, -1));
+    im = gi(f.imm, j, -1);
+    sl = im div 8;
+    sl_ok = im >= 0 && sl * 8 == im && sl < nw;
+    if (op == IR[#store_i64] || op == IR[#store_f64]) && u0 == av && u1 != av {
+        ty = if op == IR[#store_f64] then TY[#f64] else TY[#i64];
+        prev = if sl_ok then gi(sv, sl, -1) else -1;
+        ovw = prev < 0 || cx.isyms[1] < 0 || sla_is_non_bi(f, prev, gi(st, sl, ty));
+        t1 = same_b && gi(cx.vb, j, -1) == ab && sl_ok && ovw && u1 >= 0 && u1 < j;
+        tok = t1 && gi(f.secret, u1, 0) == 0 && gi(f.types, u1, -1) == ty;
+        u1r = if gi(s.acts[0], u1, 0) == SLA_ACT[#alias] then gi(s.acts[1], u1, u1) else u1;
+        if tok {
+            return (si(sv, sl, u1r), si(st, sl, ty), set_act(s, j, SLA_ACT[#del], -1, -1, 0));
+        };
+        return (sv, st, fail_s(s, STACK_LOCAL_ESC[#e4_call]));
+    };
+    if (op == IR[#load_i64] || op == IR[#load_f64]) && u0 == av {
+        ty = if op == IR[#load_f64] then TY[#f64] else TY[#i64];
+        (val, jb) = (if sl_ok then gi(sv, sl, -1) else -1, gi(cx.vb, j, -1));
+        dom_ok = jb == ab || !same_b && jb >= 0 && ir_dom_dominates(cx.dom, ab, jb);
+        lok = sl_ok && dom_ok && val >= 0 && val < j && gi(st, sl, -1) == ty && gi(f.types, j, -1) == ty;
+        if lok {
+            return (sv, st, set_act(bump_c(s, (1, 0, 0, 0, 0, 0)), j, SLA_ACT[#alias], val, -1, 0));
+        };
+        return (sv, st, fail_s(s, STACK_LOCAL_ESC[#e4_call]));
+    };
+    if op == IR[#call] && bp_slice_cnt(f.call_args, u1, u2, av) == 1 {
+        (nm, a0) = (bp_ext_name(cx.en, cx.fc, u0), gi(f.call_args, u1, -1));
+        if u2 == 1 && a0 == av && gi(cx.us, j, 1) == 0 && (nm == "s1_rc_dup" || nm == "s1_rc_drop") {
+            return (sv, st, step_rc_use(s, j, nm == "s1_rc_dup"));
+        };
+        if u2 == 2 && a0 == av && nm == "s1_box_get" {
+            (ki, ksl) = sla_const_i64(f, gi(f.call_args, u1 + 1, -1));
+            (val, jb) = (if ki && ksl >= 0 && ksl < nw then gi(sv, ksl, -1) else -1, gi(cx.vb, j, -1));
+            dom_ok = jb == ab || !same_b && jb >= 0 && ir_dom_dominates(cx.dom, ab, jb);
+            gok = dom_ok
+                && val >= 0
+                && val < j
+                && gi(st, ksl, -1) == TY[#i64]
+                && gi(f.types, j, -1) == TY[#i64];
+            if gok {
+                return (sv, st, set_act(bump_c(s, (1, 0, 0, 0, 0, 0)), j, SLA_ACT[#alias], val, -1, 0));
+            };
+            return (sv, st, fail_s(s, STACK_LOCAL_ESC[#e4_call]));
+        };
+    };
+    (sv, st, fail_s(s, sla_classify_escape(f, cx, av, e.lp, j)))
+}
+
+local finalize_plan(e: ScanEnv, sv: [int], st: [int], s: ArrAcc) -> SlaPlan {
+    (kind, av, ab, nw, is_ba) = e.cd.meta;
+    (rds, lns, dus, drs, _, aidu) = s.cnts;
+    if !s.ok {
+        return bad_plan(s.esc);
+    };
+    if drs <= 0 {
+        return bad_plan(STACK_LOCAL_ESC[#rc_unbalanced]);
+    };
+    (bal_ok, fm, e6) = sla_verify_rc_balance(e.f, e.cx, av, ab, e.lp, s.dlt, s.use_m);
+    if !bal_ok {
+        return bad_plan(if e6 then STACK_LOCAL_ESC[#e6_loop] else STACK_LOCAL_ESC[#rc_unbalanced]);
+    };
+    idrops = if !is_ba || e.cx.isyms[1] < 0 { [] } else {
+        loop k {
+            initial .o: [int] = [];
+            while k < nw;
+            v = gi(sv, k, -1);
+            if v >= 0 && !sla_is_non_bi(e.f, v, gi(st, k, TY[#i64])) {
+                o' = o.push(v);
+            };
+        }.o
+    };
+    (ac0, a0, a1, af) = s.acts;
+    ac1 = loop k {
+        initial .a = si(ac0, av, SLA_ACT[#del]);
+        while k < e.cd.dels.len;
+        a' = si(a, gi(e.cd.dels, k, 0), SLA_ACT[#del]);
+    }.a;
+    fin = loop i {
+        initial .a = ac1;
+        initial .nf = 0;
+        while i < e.f.ops.len;
+        if gi(fm, i, 0) != 0 && idrops.len > 0 {
+            (a', nf') = (si(a, i, SLA_ACT[#fin_drop]), nf + 1);
+        };
+    };
+    he = if kind == SLA_KIND[#arr] then 2 else 1;
+    SlaPlan(
+        ok: true,
+        esc: 0,
+        kind:,
+        nw:,
+        sv:,
+        acts: (fin.a, a0, a1, af),
+        idrop_vs: idrops,
+        cnts: (rds, lns, he, dus, drs, aidu, fin.nf * idrops.len),
+    )
+}
+
+/// Analyzes every use of candidate [cd] in [f] under [cx], producing a verified [SlaPlan] or escape code.
+sla_analyze_cand(f: IrFunc, cx: SlaCtx, cd: SlaCand) -> SlaPlan {
+    (kind, av, ab, _, _) = cd.meta;
+    (n, lp) = (f.ops.len, sla_enclosing_loop_mask(cx, f.num_blocks, ab));
+    nbi = loop k {
+        initial .h = false;
+        while k < cd.sv.len && !h;
+        v = gi(cd.sv, k, -1);
+        h' = v >= 0 && !sla_is_non_bi(f, v, gi(cd.st, k, TY[#i64]));
+    }.h;
+    env = ScanEnv(f:, cx:, cd:, lp:, nbi:);
+    if kind == SLA_KIND[#arr] {
+        sc = loop j {
+            initial .s = mk_acc(n);
+            while j < n && s.ok;
+            if bp_inst_uses(f, j, av) {
+                s' = step_arr_use(env, s, j);
+            };
+        }.s;
+        return finalize_plan(env, cd.sv, cd.st, sc);
+    };
+    (abs, abl) = (gi(f.block_start, ab, 0), gi(f.block_len, ab, 0));
+    p1 = loop k {
+        initial .sv = cd.sv;
+        initial .st = cd.st;
+        initial .s = mk_acc(n);
+        while k < abl && s.ok;
+        (sv', st', s') = step_struct_inst(env, sv, st, s, abs + k, true);
+    };
+    p2 = loop j {
+        initial .sv = p1.sv;
+        initial .st = p1.st;
+        initial .s = p1.s;
+        while j < n && s.ok;
+        if j < abs || j >= abs + abl {
+            (sv', st', s') = step_struct_inst(env, sv, st, s, j, false);
+        };
+    };
+    finalize_plan(env, p2.sv, p2.st, p2.s)
+}
