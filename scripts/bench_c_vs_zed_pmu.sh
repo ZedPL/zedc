@@ -17,10 +17,12 @@
 #       * Group B: L1-dcache-load-misses:u, <LLC miss event auto-probed>
 #     plus clean wall-clock ms (`CLOCK_MONOTONIC` native C launcher) and exact cumulative
 #     heap bytes + peak RSS (`LD_PRELOAD` counting allocator pass isolated from PMU runs).
-#   - Checks `1x -> 8x` scaling gates (`<= 9.0x` preferred, `< 10.5x` hard cap; `O(1) <= 1.5x`;
-#     `O(log n) <= 2.0x`) aligned with `zed/tooling/zed_benchkit/measure.zed`.
+#   - Checks `1x -> 8x` scaling gates (`O(1) <= 1.5x`, `O(log n) <= 2.0x`, `O(n) <= 10.5x`,
+#     `O(n log n) <= 16.0x`, `O(n^2) <= 75.0x`, `O(n^3) <= 600.0x`), rejecting unknown
+#     complexity labels fail-closed, plus fair relative Zed-vs-C growth bound
+#     (`zed_growth <= max(cap, c_growth * 1.15)`).
 #   - Prints a Markdown scorecard explicitly flagging EVERY benchmark where Zed retired
-#     instructions > C, alongside `perf record` / `perf report` top-5 hotspot functions.
+#     instructions or cycles > C, alongside `perf record` / `perf report` top-5 hotspot functions.
 #
 # Usage:
 #   scripts/bench_c_vs_zed_pmu.sh --compiler <path> [OPTIONS]
@@ -185,6 +187,10 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# Validate explicit compiler requirement first (fail-closed; never fallback to PATH zedc)
+[[ -n "$ZEDC" ]] || die "--compiler <path> is required (refusing silent fallback to ambient PATH zedc). Usage: $0 --compiler <path> [OPTIONS]"
+[[ -f "$ZEDC" && -x "$ZEDC" ]] || die "pure-Zed compiler binary not found or not executable: $ZEDC"
+
 # Validate scalar options
 [[ "$CC_NAME" == "gcc" || "$CC_NAME" == "clang" ]] || die "--cc must be 'gcc' or 'clang'"
 [[ "$ZED_MODE" == "auto" || "$ZED_MODE" == "build" || "$ZED_MODE" == "emit-obj" ]] \
@@ -198,7 +204,7 @@ done
 [[ "$SAMPLES" =~ ^[1-9][0-9]*$ ]] || die "--samples must be a positive integer"
 [[ "$TOP_HOTSPOTS" =~ ^[1-9][0-9]*$ ]] || die "--top-hotspots must be a positive integer"
 [[ -d "$BENCH_DIR" ]] || die "benchmark directory not found: $BENCH_DIR"
-BENCH_DIR="${BENCH_DIR%/}"
+BENCH_DIR="$(cd "$BENCH_DIR" && pwd)"
 
 if [[ "$ZED_MODE" == "emit-obj" ]]; then
     if [[ -n "$ZED_FLAGS" ]]; then
@@ -210,7 +216,7 @@ if [[ "$ZED_MODE" == "emit-obj" ]]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Require explicit compiler & verify host tools
+# Verify host tools
 # ---------------------------------------------------------------------------
 command -v "$CC_NAME" >/dev/null 2>&1 || die "C99 compiler '$CC_NAME' not found in PATH"
 command -v taskset >/dev/null 2>&1 || die "'taskset' (util-linux) not found in PATH"
@@ -220,9 +226,6 @@ command -v awk >/dev/null 2>&1 || die "'awk' not found in PATH"
 if [[ "$CC_NAME" == "clang" && "$C_PGO" -eq 1 ]]; then
     command -v llvm-profdata >/dev/null 2>&1 || die "clang PGO requires 'llvm-profdata' in PATH"
 fi
-
-[[ -n "$ZEDC" ]] || die "--compiler <path> is required (refusing silent fallback to PATH zedc)"
-[[ -x "$ZEDC" ]] || die "pure-Zed compiler binary not found or not executable: $ZEDC"
 
 # Verify Core pinning works
 taskset -c "$PIN_CORE" true 2>/dev/null || die "cannot pin process to CPU core $PIN_CORE via taskset"
@@ -237,7 +240,13 @@ NMI_WATCHDOG="$(cat /proc/sys/kernel/nmi_watchdog 2>/dev/null || echo unknown)"
 CPU_GOV="$(cat "/sys/devices/system/cpu/cpu${PIN_CORE}/cpufreq/scaling_governor" 2>/dev/null || echo unknown)"
 LOAD1="$(awk '{print $1}' /proc/loadavg 2>/dev/null || echo 0.00)"
 CC_VERSION="$("$CC_NAME" --version 2>&1 | head -n 1)"
-ZEDC_VERSION="$("$ZEDC" version 2>&1 | head -n 1 || "$ZEDC" --version 2>&1 | head -n 1 || echo unknown)"
+if zver_out="$("$ZEDC" version 2>&1)"; then
+    ZEDC_VERSION="$(printf '%s\n' "$zver_out" | head -n 1)"
+elif zver_out="$("$ZEDC" --version 2>&1)"; then
+    ZEDC_VERSION="$(printf '%s\n' "$zver_out" | head -n 1)"
+else
+    ZEDC_VERSION="unknown"
+fi
 
 if [[ "$CPU_GOV" != "performance" && "$CPU_GOV" != "unknown" ]]; then
     warn "CPU${PIN_CORE} governor is '${CPU_GOV}' (not 'performance'); cycles/wall-ms may drift under DVFS (instructions:u stays frequency-invariant)"
@@ -257,6 +266,7 @@ L1_EVENT="L1-dcache-load-misses:u"
 LLC_EVENT=""
 LLC_EVENT_DESC=""
 HAVE_L1_EVENT=0
+GROUP_B_SPLIT=1
 HAVE_PERF_RECORD=0
 
 probe_perf_events_non_mux() {
@@ -610,9 +620,10 @@ bench_rel_key() {
 
 bench_slug() {
     local key="$1"
-    local s="${key//_/__}"
-    s="${s//\//_}"
-    s="${s//./_}"
+    # Injective slug encoding over [A-Za-z0-9_./-]: _ -> _u, / -> __, . -> _d
+    local s="${key//_/_u}"
+    s="${s//\//__}"
+    s="${s//./_d}"
     printf '%s' "$s"
 }
 
@@ -777,7 +788,7 @@ reduce_int_series() {
     local mode="$1"
     local file="$2"
     sort -n "$file" | awk -v mode="$mode" '
-        NF > 0 { a[++n] = $1 }
+        NF > 0 && $1 ~ /^[0-9]+$/ { a[++n] = $1 }
         END {
             if (n == 0) { print "n/a"; exit }
             if (mode == "min") { printf "%.0f\n", a[1]; exit }
@@ -1130,6 +1141,10 @@ measure_binary_scale() {
             vc="$(parse_perf_csv_val "$csv" '^cycles')"
             vb="$(parse_perf_csv_val "$csv" '^branches')"
             vm="$(parse_perf_csv_val "$csv" '^branch-misses')"
+            if [[ ! "${vi%%|*}" =~ ^[0-9]+$ || ! "${vc%%|*}" =~ ^[0-9]+$ || ! "${vb%%|*}" =~ ^[0-9]+$ || ! "${vm%%|*}" =~ ^[0-9]+$ ]]; then
+                M_PMU_ERR=2
+                return 2
+            fi
             echo "${vi%%|*}" >> "$ins_list"
             echo "${vc%%|*}" >> "$cyc_list"
             echo "${vb%%|*}" >> "$br_list"
@@ -1205,7 +1220,17 @@ measure_binary_scale() {
     ZED_HEAP_PROBE_OUT="$heap_out" LD_PRELOAD="$HEAP_PROBE_SO" \
         taskset -c "$PIN_CORE" "$bin" $arg_str >/dev/null 2>"$heap_err" || heap_rc=$?
     if [[ "$heap_rc" -eq 0 && -s "$heap_out" ]]; then
-        read -r M_HEAP_BYTES M_HEAP_CALLS M_RSS_KIB < "$heap_out"
+        local hb_raw hc_raw rss_raw
+        read -r hb_raw hc_raw rss_raw < "$heap_out"
+        if [[ "$hb_raw" =~ ^[0-9]+$ && "$hc_raw" =~ ^[0-9]+$ && "$rss_raw" =~ ^[0-9]+$ ]]; then
+            M_HEAP_BYTES="$hb_raw"
+            M_HEAP_CALLS="$hc_raw"
+            M_RSS_KIB="$rss_raw"
+        else
+            M_PROBE_ERR=1
+            M_PROBE_MSG="LD_PRELOAD heap probe wrote malformed output: '$hb_raw $hc_raw $rss_raw'"
+            warn "[${tag}] ${M_PROBE_MSG}"
+        fi
     else
         M_PROBE_ERR=1
         local heap_detail
@@ -1301,65 +1326,94 @@ profile_top_hotspots() {
     return 0
 }
 
-# Canonicalize and validate COMPLEXITY strings strictly (fail closed on unknown classes).
+# Canonicalize and validate COMPLEXITY strings strictly (case-insensitive normalized;
+# fail closed on unknown classes instead of silently defaulting to O(n)).
 canonicalize_complexity_class() {
     local raw="$1"
     local norm
-    norm="$(printf '%s' "$raw" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s/[[:space:]]+/ /g')"
+    norm="$(printf '%s' "$raw" \
+        | tr '[:upper:]' '[:lower:]' \
+        | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//; s/[[:space:]]+/ /g; s/\([[:space:]]+/(/g; s/[[:space:]]+\)/)/g')"
     case "$norm" in
-        "O(1)")                     echo "O(1)" ;;
-        "O(log n)"|"O(log N)")      echo "O(log n)" ;;
-        "O(n)"|"O(N)")              echo "O(n)" ;;
-        "O(n log n)"|"O(N log N)")  echo "O(n log n)" ;;
-        "O(n^2)"|"O(N^2)")          echo "O(n^2)" ;;
-        "O(n^3)"|"O(N^3)")          echo "O(n^3)" ;;
-        *)                          return 1 ;;
+        "o(1)")       echo "O(1)" ;;
+        "o(log n)")   echo "O(log n)" ;;
+        "o(n)")       echo "O(n)" ;;
+        "o(n log n)") echo "O(n log n)" ;;
+        "o(n^2)")     echo "O(n^2)" ;;
+        "o(n^3)")     echo "O(n^3)" ;;
+        *)            return 1 ;;
     esac
 }
 
-# Evaluate `1x -> 8x` scaling gate aligned with `zed/tooling/zed_benchkit/measure.zed`.
-# Rejects unknown complexity classes fail-closed instead of silently falling back to O(n).
+# Evaluate `1x -> 8x` scaling gate with canonical thresholds:
+#   O(1) <= 1.5x, O(log n) <= 2.0x, O(n) <= 10.5x, O(n log n) <= 16.0x,
+#   O(n^2) <= 75.0x, O(n^3) <= 600.0x.
+# When optional C99 reference counts (ref_v1, ref_v8) are supplied, also applies the fair
+# relative Zed-vs-C growth bound `zed_growth <= max(cap, c_growth * 1.15)` so benchmarks whose
+# C baseline legitimately grows faster than the nominal label pass if Zed tracks C, while still
+# failing closed whenever Zed grows super-linearly faster than C.
+# Rejects unknown complexity classes fail-closed.
+# Output format: "<ratio>|<rel_vs_c>|<verdict>"
 eval_scale_gate() {
     local raw_complexity="$1"
     local v1="$2"
     local v8="$3"
+    local ref_v1="${4:-}"
+    local ref_v8="${5:-}"
     local complexity
     if ! complexity="$(canonicalize_complexity_class "$raw_complexity")"; then
         echo "error: unknown complexity class '$raw_complexity'" >&2
-        echo "n/a|FAIL (UNKNOWN COMPLEXITY: $raw_complexity)"
+        echo "n/a|n/a|FAIL (UNKNOWN COMPLEXITY: $raw_complexity)"
         return 1
     fi
     if [[ ! "$v1" =~ ^[0-9]+$ || ! "$v8" =~ ^[0-9]+$ || "$v1" -le 0 ]]; then
-        echo "n/a|n/a"
+        echo "n/a|n/a|n/a"
         return 0
     fi
-    awk -v c="$complexity" -v a="$v1" -v b="$v8" 'BEGIN {
-        r = b / a
-        rstr = sprintf("%.2fx", r)
-        if (c == "O(1)") {
-            print rstr "|" (r <= 1.5 ? "PASS (<=1.5x)" : "FAIL (>1.5x)")
-        } else if (c == "O(log n)") {
-            print rstr "|" (r <= 2.0 ? "PASS (<=2.0x)" : "FAIL (>2.0x)")
-        } else if (c == "O(n)") {
-            if (r <= 9.0) print rstr "|PASS (<=9.0x)"
-            else if (r < 10.5) print rstr "|WARN (9.0-10.5x)"
-            else print rstr "|FAIL (>=10.5x)"
-        } else if (c == "O(n log n)") {
-            if (r <= 14.0) print rstr "|PASS (<=14.0x)"
-            else if (r < 18.0) print rstr "|WARN (14.0-18.0x)"
-            else print rstr "|FAIL (>=18.0x)"
-        } else if (c == "O(n^2)") {
-            if (r <= 72.0) print rstr "|PASS (<=72.0x)"
-            else if (r < 84.0) print rstr "|WARN (72.0-84.0x)"
-            else print rstr "|FAIL (>=84.0x)"
-        } else if (c == "O(n^3)") {
-            if (r <= 576.0) print rstr "|PASS (<=576.0x)"
-            else if (r < 672.0) print rstr "|WARN (576.0-672.0x)"
-            else print rstr "|FAIL (>=672.0x)"
-        } else {
+    awk -v c="$complexity" -v a="$v1" -v b="$v8" -v ref_a="$ref_v1" -v ref_b="$ref_v8" 'BEGIN {
+        if (c == "O(1)")           { pref = 1.5;   cap = 1.5;   pref_s = "1.5x";   cap_s = "1.5x" }
+        else if (c == "O(log n)")  { pref = 2.0;   cap = 2.0;   pref_s = "2.0x";   cap_s = "2.0x" }
+        else if (c == "O(n)")      { pref = 9.0;   cap = 10.5;  pref_s = "9.0x";   cap_s = "10.5x" }
+        else if (c == "O(n log n)"){ pref = 14.0;  cap = 16.0;  pref_s = "14.0x";  cap_s = "16.0x" }
+        else if (c == "O(n^2)")    { pref = 70.0;  cap = 75.0;  pref_s = "70.0x";  cap_s = "75.0x" }
+        else if (c == "O(n^3)")    { pref = 576.0; cap = 600.0; pref_s = "576.0x"; cap_s = "600.0x" }
+        else {
             print "error: unknown complexity class: " c > "/dev/stderr"
             exit 2
         }
+
+        r = b / a
+        rstr = sprintf("%.2fx", r)
+        has_ref = (ref_a ~ /^[0-9]+$/ && ref_b ~ /^[0-9]+$/ && ref_a > 0 && ref_b > 0)
+        rel_str = "n/a"
+        eff_cap = cap
+        c_relaxed = 0
+
+        if (has_ref) {
+            c_r = ref_b / ref_a
+            rel = r / c_r
+            rel_str = sprintf("%.2fx", rel)
+            c_bound = c_r * 1.15
+            if (c_bound > eff_cap) {
+                eff_cap = c_bound
+                c_relaxed = 1
+            }
+        }
+
+        if (r <= pref) {
+            verdict = sprintf("PASS (<=%s)", pref_s)
+        } else if (r <= cap) {
+            verdict = sprintf("WARN (%s-%s)", pref_s, cap_s)
+        } else if (c_relaxed && r <= eff_cap) {
+            verdict = sprintf("PASS (<=1.15x C growth: %s, C=%.2fx)", rel_str, c_r)
+        } else if (c_relaxed) {
+            verdict = sprintf("FAIL (>%.2fx; >1.15x C growth: %s, C=%.2fx)", eff_cap, rel_str, c_r)
+        } else if (has_ref) {
+            verdict = sprintf("FAIL (>%s; Zed/C growth=%s)", cap_s, rel_str)
+        } else {
+            verdict = sprintf("FAIL (>%s)", cap_s)
+        }
+        print rstr "|" rel_str "|" verdict
     }'
 }
 
@@ -1371,10 +1425,14 @@ FLAGGED_ROWS="$WORK_DIR/out/flagged_rows.md"
 SCALING_ROWS="$WORK_DIR/out/scaling_rows.md"
 HOTSPOTS_MD="$WORK_DIR/out/hotspots.md"
 JSON_ROWS="$WORK_DIR/out/results.jsonl"
-: > "$SCORECARD_ROWS"; : > "$FLAGGED_ROWS"; : > "$SCALING_ROWS"; : > "$HOTSPOTS_MD"; : > "$JSON_ROWS"
+JSON_SCALING_ROWS="$WORK_DIR/out/scaling.jsonl"
+: > "$SCORECARD_ROWS"; : > "$FLAGGED_ROWS"; : > "$SCALING_ROWS"; : > "$HOTSPOTS_MD"
+: > "$JSON_ROWS"; : > "$JSON_SCALING_ROWS"
 
 TOTAL_BENCHES="${#BENCH_NAMES[@]}"
+EXPECTED_PAIRS=$((TOTAL_BENCHES * 2))
 TOTAL_HARD_FAILS=0
+TOTAL_MEASURED_PAIRS=0
 TOTAL_MEASURED_INSNS=0
 TOTAL_MEASURED_CYCLES=0
 TOTAL_FLAGGED_ZED_SLOWER=0
@@ -1402,7 +1460,7 @@ while [[ "$idx" -lt "$TOTAL_BENCHES" ]]; do
         warn "[$bname] unsupported COMPLEXITY '$BENCH_COMPLEXITY' (supported: O(1), O(log n), O(n), O(n log n), O(n^2), O(n^3))"
         printf '| `%s` | `1x`/`8x` | config | **FAIL** | - | - | - | - | - | - | - | - | - | - | - | - | FAIL (BAD-COMPLEXITY) |\n' \
             "$bname" >> "$SCORECARD_ROWS"
-        printf '| `%s` | `%s` -> `%s` | `%s` | n/a | n/a | **FAIL (UNKNOWN COMPLEXITY)** | n/a | n/a |\n' \
+        printf '| `%s` | `%s` -> `%s` | `%s` | n/a | n/a | n/a | **FAIL (UNKNOWN COMPLEXITY)** | n/a | n/a |\n' \
             "$bname" "$BENCH_SCALE_1X" "$BENCH_SCALE_8X" "$BENCH_COMPLEXITY" >> "$SCALING_ROWS"
         if [[ "$FAIL_FAST" -eq 1 ]]; then exit 1; fi
         idx=$((idx + 1))
@@ -1528,9 +1586,12 @@ while [[ "$idx" -lt "$TOTAL_BENCHES" ]]; do
         zed_slower_insns=0
         zed_slower_cycles=0
         zed_slower=0
+        pair_has_insns=0
+        pair_has_cycles=0
         delta_ins="0"
         delta_cyc="0"
-        if [[ "$Z_INS" =~ ^[0-9]+$ && "$C_INS" =~ ^[0-9]+$ && "$C_INS" -gt 0 ]]; then
+        if [[ "$Z_INS" =~ ^[0-9]+$ && "$C_INS" =~ ^[0-9]+$ && "$C_INS" -gt 0 && "$Z_INS" -gt 0 ]]; then
+            pair_has_insns=1
             TOTAL_MEASURED_INSNS=$((TOTAL_MEASURED_INSNS + 1))
             zed_c_ratio="$(awk -v z="$Z_INS" -v c="$C_INS" 'BEGIN { printf "%.3fx", z / c }')"
             delta_ins="$((Z_INS - C_INS))"
@@ -1539,7 +1600,8 @@ while [[ "$idx" -lt "$TOTAL_BENCHES" ]]; do
                 TOTAL_FLAGGED_ZED_SLOWER_INSNS=$((TOTAL_FLAGGED_ZED_SLOWER_INSNS + 1))
             fi
         fi
-        if [[ "$Z_CYC" =~ ^[0-9]+$ && "$C_CYC" =~ ^[0-9]+$ && "$C_CYC" -gt 0 ]]; then
+        if [[ "$Z_CYC" =~ ^[0-9]+$ && "$C_CYC" =~ ^[0-9]+$ && "$C_CYC" -gt 0 && "$Z_CYC" -gt 0 ]]; then
+            pair_has_cycles=1
             TOTAL_MEASURED_CYCLES=$((TOTAL_MEASURED_CYCLES + 1))
             zed_c_cyc_ratio="$(awk -v z="$Z_CYC" -v c="$C_CYC" 'BEGIN { printf "%.3fx", z / c }')"
             delta_cyc="$((Z_CYC - C_CYC))"
@@ -1547,6 +1609,9 @@ while [[ "$idx" -lt "$TOTAL_BENCHES" ]]; do
                 zed_slower_cycles=1
                 TOTAL_FLAGGED_ZED_SLOWER_CYCLES=$((TOTAL_FLAGGED_ZED_SLOWER_CYCLES + 1))
             fi
+        fi
+        if [[ "$pair_has_insns" -eq 1 && "$pair_has_cycles" -eq 1 ]]; then
+            TOTAL_MEASURED_PAIRS=$((TOTAL_MEASURED_PAIRS + 1))
         fi
         if [[ "$zed_slower_insns" -eq 1 || "$zed_slower_cycles" -eq 1 ]]; then
             zed_slower=1
@@ -1559,10 +1624,10 @@ while [[ "$idx" -lt "$TOTAL_BENCHES" ]]; do
             status_cell="**FLAG (Zed>C insns)**"
         elif [[ "$zed_slower_cycles" -eq 1 ]]; then
             status_cell="**FLAG (Zed>C cycles)**"
-        elif [[ "$zed_c_ratio" != "n/a" && "$zed_c_cyc_ratio" != "n/a" ]]; then
+        elif [[ "$pair_has_insns" -eq 1 && "$pair_has_cycles" -eq 1 ]]; then
             status_cell="PASS (<=C insns+cycles)"
-        elif [[ "$zed_c_ratio" != "n/a" ]]; then
-            status_cell="PASS (<=C insns)"
+        elif [[ "$PMU_OK" -eq 1 ]]; then
+            status_cell="**FAIL (INCOMPLETE-PMU)**"
         else
             status_cell="NO_PMU (wall-only)"
         fi
@@ -1574,11 +1639,13 @@ while [[ "$idx" -lt "$TOTAL_BENCHES" ]]; do
         c_hot_tsv="$WORK_DIR/perf/${bslug}_${sc_label}_c.hot.tsv"
         z_hot_tsv="$WORK_DIR/perf/${bslug}_${sc_label}_zed.hot.tsv"
         c_top1="n/a"; z_top1="n/a"
+        profile_failed=0
         if [[ "$DO_PROFILE" -eq 1 ]] && [[ "$sc_label" == "8x" || "$PROFILE_BOTH" -eq 1 || "$zed_slower" -eq 1 ]]; then
             c_prof_ok=1; z_prof_ok=1
             profile_top_hotspots "${bslug}_${sc_label}_c" "$c_bin" "$sc_arg" "$C_INS" "$c_hot_tsv" || c_prof_ok=0
             profile_top_hotspots "${bslug}_${sc_label}_zed" "$z_bin" "$sc_arg" "$Z_INS" "$z_hot_tsv" || z_prof_ok=0
             if [[ "$c_prof_ok" -eq 0 || "$z_prof_ok" -eq 0 ]]; then
+                profile_failed=1
                 TOTAL_PROFILE_FAILS=$((TOTAL_PROFILE_FAILS + 1))
                 status_cell="${status_cell} + **FAIL (PROFILE)**"
                 [[ "$c_prof_ok" -eq 0 ]] && c_top1="PROFILE-FAIL"
@@ -1653,12 +1720,13 @@ while [[ "$idx" -lt "$TOTAL_BENCHES" ]]; do
         fi
 
         # Machine-readable JSONL row
-        printf '{"benchmark":"%s","scale":"%s","arg":"%s","sha256":"%s","zed_slower_insns":%s,"zed_slower_cycles":%s,"zed_over_c_insns":"%s","zed_over_c_cycles":"%s","probe_failed":%s,"c":{"instructions":%s,"cycles":%s,"ipc":"%s","branches":%s,"branch_misses":%s,"l1d_misses":%s,"llc_misses":%s,"heap_bytes":%s,"peak_rss_kib":%s,"wall_ms":%s},"zed":{"instructions":%s,"cycles":%s,"ipc":"%s","branches":%s,"branch_misses":%s,"l1d_misses":%s,"llc_misses":%s,"heap_bytes":%s,"peak_rss_kib":%s,"wall_ms":%s}}\n' \
+        printf '{"benchmark":"%s","scale":"%s","arg":"%s","sha256":"%s","zed_slower_insns":%s,"zed_slower_cycles":%s,"zed_over_c_insns":"%s","zed_over_c_cycles":"%s","probe_failed":%s,"profile_failed":%s,"c":{"instructions":%s,"cycles":%s,"ipc":"%s","branches":%s,"branch_misses":%s,"l1d_misses":%s,"llc_misses":%s,"heap_bytes":%s,"peak_rss_kib":%s,"wall_ms":%s},"zed":{"instructions":%s,"cycles":%s,"ipc":"%s","branches":%s,"branch_misses":%s,"l1d_misses":%s,"llc_misses":%s,"heap_bytes":%s,"peak_rss_kib":%s,"wall_ms":%s}}\n' \
             "$(json_escape "$bname")" "$sc_label" "$(json_escape "$sc_arg")" "$c_sha" \
             "$([[ "$zed_slower_insns" -eq 1 ]] && echo true || echo false)" \
             "$([[ "$zed_slower_cycles" -eq 1 ]] && echo true || echo false)" \
             "$zed_c_ratio" "$zed_c_cyc_ratio" \
             "$([[ "$probe_failed" -eq 1 ]] && echo true || echo false)" \
+            "$([[ "$profile_failed" -eq 1 ]] && echo true || echo false)" \
             "$([[ "$C_INS" =~ ^[0-9]+$ ]] && echo "$C_INS" || echo null)" \
             "$([[ "$C_CYC" =~ ^[0-9]+$ ]] && echo "$C_CYC" || echo null)" "$C_IPC" \
             "$([[ "$C_BR" =~ ^[0-9]+$ ]] && echo "$C_BR" || echo null)" \
@@ -1680,21 +1748,32 @@ while [[ "$idx" -lt "$TOTAL_BENCHES" ]]; do
             >> "$JSON_ROWS"
     done
 
-    # 6. `1x -> 8x` scaling gate verification (`zed_benchkit` thresholds)
+    # 6. `1x -> 8x` scaling gate verification (nominal complexity cap + fair Zed-vs-C relative growth check)
     c_sc="$(eval_scale_gate "$BENCH_COMPLEXITY_CANON" "$C_INS_1X" "$C_INS_8X")"
-    z_sc="$(eval_scale_gate "$BENCH_COMPLEXITY_CANON" "$Z_INS_1X" "$Z_INS_8X")"
+    z_sc="$(eval_scale_gate "$BENCH_COMPLEXITY_CANON" "$Z_INS_1X" "$Z_INS_8X" "$C_INS_1X" "$C_INS_8X")"
     c_h_sc="$(eval_scale_gate "$BENCH_COMPLEXITY_CANON" "$C_HEAP_1X" "$C_HEAP_8X")"
-    z_h_sc="$(eval_scale_gate "$BENCH_COMPLEXITY_CANON" "$Z_HEAP_1X" "$Z_HEAP_8X")"
+    z_h_sc="$(eval_scale_gate "$BENCH_COMPLEXITY_CANON" "$Z_HEAP_1X" "$Z_HEAP_8X" "$C_HEAP_1X" "$C_HEAP_8X")"
 
-    z_sc_verdict="${z_sc#*|}"
+    IFS='|' read -r c_sc_ratio _c_sc_rel _c_sc_verdict <<< "$c_sc"
+    IFS='|' read -r z_sc_ratio z_sc_rel z_sc_verdict <<< "$z_sc"
+    IFS='|' read -r c_h_ratio _c_h_rel _c_h_verdict <<< "$c_h_sc"
+    IFS='|' read -r z_h_ratio _z_h_rel _z_h_verdict <<< "$z_h_sc"
+
     if [[ "$z_sc_verdict" == FAIL* ]]; then
         TOTAL_SCALE_FAILS=$((TOTAL_SCALE_FAILS + 1))
     fi
 
-    printf '| `%s` | `%s` -> `%s` | `%s` | %s | %s | **%s** | %s | %s |\n' \
+    printf '| `%s` | `%s` -> `%s` | `%s` | %s | %s | %s | **%s** | %s | %s |\n' \
         "$bname" "$BENCH_SCALE_1X" "$BENCH_SCALE_8X" "$BENCH_COMPLEXITY_CANON" \
-        "${c_sc%%|*}" "${z_sc%%|*}" "$z_sc_verdict" "${c_h_sc%%|*}" "${z_h_sc%%|*}" \
+        "$c_sc_ratio" "$z_sc_ratio" "$z_sc_rel" "$z_sc_verdict" "$c_h_ratio" "$z_h_ratio" \
         >> "$SCALING_ROWS"
+
+    printf '{"benchmark":"%s","complexity":"%s","c_insns_growth":"%s","zed_insns_growth":"%s","zed_over_c_growth":"%s","verdict":"%s","c_heap_growth":"%s","zed_heap_growth":"%s"}\n' \
+        "$(json_escape "$bname")" "$(json_escape "$BENCH_COMPLEXITY_CANON")" \
+        "$(json_escape "$c_sc_ratio")" "$(json_escape "$z_sc_ratio")" \
+        "$(json_escape "$z_sc_rel")" "$(json_escape "$z_sc_verdict")" \
+        "$(json_escape "$c_h_ratio")" "$(json_escape "$z_h_ratio")" \
+        >> "$JSON_SCALING_ROWS"
 
     idx=$((idx + 1))
 done
@@ -1723,19 +1802,23 @@ REPORT_FILE="$WORK_DIR/out/scorecard.md"
 ## Flagged Benchmarks (\`Zed Retired Instructions or Cycles > C99\`)
 
 EOF
-    if [[ "$TOTAL_MEASURED_INSNS" -eq 0 ]]; then
-        printf '> **no instruction counts measured** (0 benchmark/scale pairs produced verified hardware PMU instruction counts).\n\n'
+    if [[ "$TOTAL_MEASURED_PAIRS" -eq 0 ]]; then
+        printf '> **no instruction counts measured** (0/%d benchmark/scale pairs produced verified C + Zed hardware PMU instruction & cycle counters).\n\n' "$EXPECTED_PAIRS"
     elif [[ -s "$FLAGGED_ROWS" ]]; then
         cat <<EOF
-> **${TOTAL_FLAGGED_ZED_SLOWER} benchmark/scale case(s) flagged** (insns_gt_c=${TOTAL_FLAGGED_ZED_SLOWER_INSNS}, cycles_gt_c=${TOTAL_FLAGGED_ZED_SLOWER_CYCLES} across ${TOTAL_MEASURED_INSNS} measured pair(s)):
+> **${TOTAL_FLAGGED_ZED_SLOWER} benchmark/scale case(s) flagged** (insns_gt_c=${TOTAL_FLAGGED_ZED_SLOWER_INSNS}, cycles_gt_c=${TOTAL_FLAGGED_ZED_SLOWER_CYCLES} across ${TOTAL_MEASURED_PAIRS}/${EXPECTED_PAIRS} measured pair(s)):
 
 | Benchmark | Scale | C99 Insns | Zed Insns | Zed/C Insns | Δ Insns | C99 Cycles | Zed Cycles | Zed/C Cycles | Δ Cycles | C99 Top-1 Hotspot | Zed Top-1 Hotspot |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|
 EOF
         cat "$FLAGGED_ROWS"
         printf '\n'
+    elif [[ "$TOTAL_MEASURED_PAIRS" -lt "$EXPECTED_PAIRS" ]]; then
+        printf '> **0 benchmarks flagged across %d/%d measured pair(s)** (%d pair(s) did not produce verified C + Zed instruction & cycle counters).\n\n' \
+            "$TOTAL_MEASURED_PAIRS" "$EXPECTED_PAIRS" "$((EXPECTED_PAIRS - TOTAL_MEASURED_PAIRS))"
     else
-        printf '> **0 benchmarks flagged across %d measured pair(s):** Pure-Zed matched or beat C99 retired instructions and cycles across every verified run.\n\n' "$TOTAL_MEASURED_INSNS"
+        printf '> **0 benchmarks flagged across %d/%d measured pair(s):** Pure-Zed matched or beat C99 retired instructions and cycles across every verified run.\n\n' \
+            "$TOTAL_MEASURED_PAIRS" "$EXPECTED_PAIRS"
     fi
 
     cat <<EOF
@@ -1748,10 +1831,10 @@ EOF
 
     cat <<EOF
 
-## \`1x -> 8x\` Scaling Verification (\`zed_benchkit\` Gates)
+## \`1x -> 8x\` Scaling Verification (Nominal Class Cap + Fair Zed-vs-C Growth Check)
 
-| Benchmark | Scale \`1x -> 8x\` | Complexity | C99 Insns \`8x/1x\` | Zed Insns \`8x/1x\` | Zed Scale Gate | C99 Heap \`8x/1x\` | Zed Heap \`8x/1x\` |
-|---|---|---|---:|---:|---|---:|---:|
+| Benchmark | Scale \`1x -> 8x\` | Complexity | C99 Insns \`8x/1x\` | Zed Insns \`8x/1x\` | Zed/C Growth | Zed Scale Gate | C99 Heap \`8x/1x\` | Zed Heap \`8x/1x\` |
+|---|---|---|---:|---:|---:|---|---:|---:|
 EOF
     cat "$SCALING_ROWS"
 
@@ -1766,7 +1849,7 @@ EOF
 
     cat <<EOF
 ---
-*Summary: benchmarks=${TOTAL_BENCHES}, measured_insns_pairs=${TOTAL_MEASURED_INSNS}, measured_cycles_pairs=${TOTAL_MEASURED_CYCLES}, hard_failures=${TOTAL_HARD_FAILS}, probe_failures=${TOTAL_PROBE_FAILS}, profile_failures=${TOTAL_PROFILE_FAILS}, flagged_zed_gt_c=${TOTAL_FLAGGED_ZED_SLOWER} (insns=${TOTAL_FLAGGED_ZED_SLOWER_INSNS}, cycles=${TOTAL_FLAGGED_ZED_SLOWER_CYCLES}), scale_gate_failures=${TOTAL_SCALE_FAILS}.*
+*Summary: benchmarks=${TOTAL_BENCHES}, measured_pairs=${TOTAL_MEASURED_PAIRS}/${EXPECTED_PAIRS}, measured_insns_pairs=${TOTAL_MEASURED_INSNS}, measured_cycles_pairs=${TOTAL_MEASURED_CYCLES}, hard_failures=${TOTAL_HARD_FAILS}, probe_failures=${TOTAL_PROBE_FAILS}, profile_failures=${TOTAL_PROFILE_FAILS}, flagged_zed_gt_c=${TOTAL_FLAGGED_ZED_SLOWER} (insns=${TOTAL_FLAGGED_ZED_SLOWER_INSNS}, cycles=${TOTAL_FLAGGED_ZED_SLOWER_CYCLES}), scale_gate_failures=${TOTAL_SCALE_FAILS}.*
 EOF
 } > "$REPORT_FILE"
 
@@ -1784,20 +1867,27 @@ if [[ -n "$OUT_JSON" ]]; then
         printf '  "host": {"cpu":"%s","kernel":"%s","core":%d,"governor":"%s","load1":"%s","perf_event_paranoid":"%s","llc_event":"%s"},\n' \
             "$(json_escape "$CPU_MODEL")" "$(json_escape "$KERNEL_REL")" "$PIN_CORE" \
             "$(json_escape "$CPU_GOV")" "$LOAD1" "$PARANOID" "$(json_escape "${LLC_EVENT:-}")"
-        printf '  "summary": {"benchmarks":%d,"measured_insns_pairs":%d,"measured_cycles_pairs":%d,"hard_failures":%d,"probe_failures":%d,"profile_failures":%d,"flagged_zed_gt_c":%d,"flagged_zed_gt_c_insns":%d,"flagged_zed_gt_c_cycles":%d,"scale_gate_failures":%d},\n' \
-            "$TOTAL_BENCHES" "$TOTAL_MEASURED_INSNS" "$TOTAL_MEASURED_CYCLES" "$TOTAL_HARD_FAILS" "$TOTAL_PROBE_FAILS" "$TOTAL_PROFILE_FAILS" "$TOTAL_FLAGGED_ZED_SLOWER" "$TOTAL_FLAGGED_ZED_SLOWER_INSNS" "$TOTAL_FLAGGED_ZED_SLOWER_CYCLES" "$TOTAL_SCALE_FAILS"
+        printf '  "summary": {"benchmarks":%d,"expected_pairs":%d,"measured_pairs":%d,"measured_insns_pairs":%d,"measured_cycles_pairs":%d,"hard_failures":%d,"probe_failures":%d,"profile_failures":%d,"flagged_zed_gt_c":%d,"flagged_zed_gt_c_insns":%d,"flagged_zed_gt_c_cycles":%d,"scale_gate_failures":%d},\n' \
+            "$TOTAL_BENCHES" "$EXPECTED_PAIRS" "$TOTAL_MEASURED_PAIRS" "$TOTAL_MEASURED_INSNS" "$TOTAL_MEASURED_CYCLES" "$TOTAL_HARD_FAILS" "$TOTAL_PROBE_FAILS" "$TOTAL_PROFILE_FAILS" "$TOTAL_FLAGGED_ZED_SLOWER" "$TOTAL_FLAGGED_ZED_SLOWER_INSNS" "$TOTAL_FLAGGED_ZED_SLOWER_CYCLES" "$TOTAL_SCALE_FAILS"
         printf '  "results": [\n'
         awk 'NR > 1 { printf ",\n" } { printf "    %s", $0 } END { printf "\n" }' "$JSON_ROWS"
+        printf '  ],\n'
+        printf '  "scaling": [\n'
+        awk 'NR > 1 { printf ",\n" } { printf "    %s", $0 } END { printf "\n" }' "$JSON_SCALING_ROWS"
         printf '  ]\n}\n'
     } > "$OUT_JSON"
 fi
 
+if [[ "$TOTAL_MEASURED_PAIRS" -eq 0 ]]; then
+    echo "error: no instruction counts measured (measured_pairs=0/${EXPECTED_PAIRS}, insns_pairs=${TOTAL_MEASURED_INSNS}, cycles_pairs=${TOTAL_MEASURED_CYCLES})" >&2
+    exit 1
+fi
 if [[ "$TOTAL_HARD_FAILS" -gt 0 || "$TOTAL_SCALE_FAILS" -gt 0 || "$TOTAL_PROBE_FAILS" -gt 0 || "$TOTAL_PROFILE_FAILS" -gt 0 ]]; then
     exit 1
 fi
 if [[ "$FAIL_ON_ZED_SLOWER" -eq 1 ]]; then
-    if [[ "$TOTAL_MEASURED_INSNS" -eq 0 || "$TOTAL_MEASURED_CYCLES" -eq 0 ]]; then
-        echo "error: --fail-on-zed-slower failed: no instruction counts measured (insns_pairs=${TOTAL_MEASURED_INSNS}, cycles_pairs=${TOTAL_MEASURED_CYCLES})" >&2
+    if [[ "$TOTAL_MEASURED_PAIRS" -lt "$EXPECTED_PAIRS" ]]; then
+        echo "error: --fail-on-zed-slower failed: incomplete hardware PMU coverage (measured_pairs=${TOTAL_MEASURED_PAIRS}/${EXPECTED_PAIRS}, insns_pairs=${TOTAL_MEASURED_INSNS}, cycles_pairs=${TOTAL_MEASURED_CYCLES})" >&2
         exit 1
     fi
     if [[ "$TOTAL_FLAGGED_ZED_SLOWER" -gt 0 ]]; then

@@ -1308,50 +1308,257 @@ if not files:
 
 nonzero_success = []
 gt_125_fail = []
-for f in files:
-    txt = open(f, encoding="utf-8", errors="replace").read()
-    m = re.search(r'(?m)^main\s*\([^)]*\)\s*->\s*int\b', txt)
-    if not m:
-        continue
-    rest = txt[m.start():]
-    m2 = re.search(r'\n(?=[a-zA-Z_][a-zA-Z0-9_]*\s*\(|///|//!|local |struct |type |const |@)', rest[1:])
-    body = rest[:m2.start() + 1] if m2 else rest
-    norm = re.sub(r'//[^\n]*', '', body)
-    norm = re.sub(r'\s+', ' ', norm).strip()
-    if re.search(r'(?:then|\{)\s*[1-9]\d*\s*(?:\}\s*)?else\s*\{?\s*0\b', norm) and '!' not in norm:
-        nonzero_success.append(f)
 
+fn_hdr_re = re.compile(
+    r'(?m)^(?:local\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*\([^)]*\)\s*->\s*([a-zA-Z0-9_\[\] |#]+?)\s*(?=[={])'
+)
+next_decl_re = re.compile(
+    r'\n(?=(?:local\s+)?[a-zA-Z_][a-zA-Z0-9_]*\s*\(|///|//!|struct\s+|type\s+|const\s+|@)'
+)
+
+
+def extract_int_functions(txt):
+    fns = {}
+    matches = list(fn_hdr_re.finditer(txt))
+    for i, m in enumerate(matches):
+        name = m.group(1)
+        ret = m.group(2).strip()
+        if not re.match(r'^int\b', ret):
+            continue
+        start = m.start()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(txt)
+        chunk = txt[start:end]
+        m2 = next_decl_re.search(chunk[1:])
+        body = chunk[:m2.start() + 1] if m2 else chunk
+        # Keep only the part after `-> <ret>`
+        body = body[m.end() - m.start():]
+        norm = re.sub(r'//[^\n]*', '', body)
+        norm = re.sub(r'\s+', ' ', norm).strip()
+        fns[name] = norm
+    return fns
+
+
+def find_uncompared_calls(norm, callee_set, self_name):
+    calls = []
+    n = len(norm)
+    for m in re.finditer(r'\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\(', norm):
+        name = m.group(1)
+        if name == self_name or name not in callee_set:
+            continue
+        # Walk balanced parens
+        depth = 0
+        pos = m.end() - 1
+        while pos < n:
+            ch = norm[pos]
+            if ch == '(':
+                depth += 1
+            elif ch == ')':
+                depth -= 1
+                if depth == 0:
+                    pos += 1
+                    break
+            pos += 1
+        before = norm[:m.start()].rstrip()
+        after = norm[pos:].lstrip()
+        # Ignore calls that are operands of relational/equality comparisons (produce bool, not exit code)
+        if re.search(r'(?:==|!=|<=|>=|<|>)\s*$', before) or re.match(r'^(?:==|!=|<=|>=|<|>)', after):
+            continue
+        calls.append((name, m.start(), pos, before, after))
+    return calls
+
+
+def split_top_level_stmts(body):
+    s = body.strip()
+    if s.startswith("="):
+        expr = s[1:].strip()
+        if expr.endswith(";"):
+            expr = expr[:-1].strip()
+        return [expr] if expr else []
+    if s.startswith("{"):
+        # Extract balanced outer block `{ ... }`
+        depth = 0
+        end = -1
+        for i, ch in enumerate(s):
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = i
+                    break
+        inner = s[1:end].strip() if end != -1 else s[1:].strip()
+    else:
+        inner = s
+    stmts = []
+    cur = []
+    b_depth = 0
+    p_depth = 0
+    sq_depth = 0
+    in_str = False
+    esc = False
+    for ch in inner:
+        if in_str:
+            cur.append(ch)
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+            cur.append(ch)
+        elif ch == "{":
+            b_depth += 1
+            cur.append(ch)
+        elif ch == "}":
+            b_depth = max(0, b_depth - 1)
+            cur.append(ch)
+        elif ch == "(":
+            p_depth += 1
+            cur.append(ch)
+        elif ch == ")":
+            p_depth = max(0, p_depth - 1)
+            cur.append(ch)
+        elif ch == "[":
+            sq_depth += 1
+            cur.append(ch)
+        elif ch == "]":
+            sq_depth = max(0, sq_depth - 1)
+            cur.append(ch)
+        elif ch == ";" and b_depth == 0 and p_depth == 0 and sq_depth == 0:
+            part = "".join(cur).strip()
+            if part:
+                stmts.append(part)
+            cur = []
+        else:
+            cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        stmts.append(tail)
+    return stmts
+
+
+def collect_return_slice(norm):
+    stmts = split_top_level_stmts(norm)
+    if not stmts:
+        return "", {}
+    ret_expr = stmts[-1]
+    bindings = {}
+    for st in stmts[:-1]:
+        m = re.match(r'^([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*(.+)$', st)
+        if m:
+            bindings[m.group(1)] = m.group(2).strip()
+    # Transitively collect only local bindings referenced by ret_expr (exclude unrelated setup vars).
+    # Only follow bindings that look like integer/code/array accumulators (not boolean conditions).
+    used = {}
+    queue = re.findall(r'\b([a-zA-Z_][a-zA-Z0-9_]*)\b', ret_expr)
+    seen = set()
+    while queue:
+        v = queue.pop(0)
+        if v in seen or v not in bindings:
+            continue
+        seen.add(v)
+        rhs = bindings[v]
+        # Skip boolean predicate variables (e.g. `ok_all = ... && ...`) whose setup isn't an exit code.
+        if re.search(r'\b(?:true|false)\b', rhs) and not re.search(r'(?:then|\{|else\s*\{?)\s*[1-9]\d*\s*\}', rhs):
+            continue
+        used[v] = rhs
+        for dep in re.findall(r'\b([a-zA-Z_][a-zA-Z0-9_]*)\b', rhs):
+            if dep not in seen:
+                queue.append(dep)
+    return ret_expr, used
+
+
+def analyze_int_fn(fn_name, fns, memo, visiting):
+    if fn_name in memo:
+        return memo[fn_name]
+    if fn_name in visiting or fn_name not in fns:
+        return 0
+    visiting.add(fn_name)
+    norm = fns[fn_name]
+    ret_expr, used_bindings = collect_return_slice(norm)
+    # Relevant source slice: return expression + only the local bindings that feed into it.
+    relevant_parts = [f"{k} = {v}" for k, v in used_bindings.items()] + [ret_expr]
+    rel_norm = " ; ".join(relevant_parts)
     max_code = 0
-    # 1. Check summed / bitmasked failure codes.
+
+    # 1. Check summed / bitmasked failure codes in return slice (both `else { W }` and `if !ok { W } else { 0 }`).
     is_sum = (
-        ('bitOr(' in norm)
-        or bool(re.search(r'[a-zA-Z]\d+\s*\+\s*[a-zA-Z]\d+', norm))
-        or ('} + if ' in norm)
-        or ('else { r' in norm)
-        or bool(re.search(r'm\d+\s*\+\s*if ', norm))
+        ('bitOr(' in rel_norm)
+        or bool(re.search(r'[a-zA-Z]\d+\s*\+\s*[a-zA-Z]\d+', rel_norm))
+        or ('} + if ' in rel_norm)
+        or bool(re.search(r'\+\s*if\s+', rel_norm))
+        or ('else { r' in rel_norm)
+        or bool(re.search(r'm\d+\s*\+\s*if ', rel_norm))
+        or bool(re.search(r'\b[a-zA-Z_][a-zA-Z0-9_]*\s*\+\s*[a-zA-Z_][a-zA-Z0-9_]*\b', ret_expr))
     )
     if is_sum:
-        weights = [
+        else_weights = [
             int(x)
-            for x in re.findall(r'else\s*\{?\s*(?:[a-zA-Z0-9_]+\s*\+\s*)?(\d+)\s*\}?', norm)
-            if int(x) > 0
+            for x in re.findall(r'else\s*\{?\s*(?:[a-zA-Z0-9_]+\s*\+\s*)?([1-9]\d*)\s*\}?', rel_norm)
         ]
+        then_weights = [
+            int(x)
+            for x in re.findall(r'(?:\{|then)\s*([1-9]\d*)\s*\}?\s*else\s*\{?\s*0\s*\}?', rel_norm)
+        ]
+        weights = else_weights + then_weights
         if weights:
             max_code = max(max_code, sum(weights))
 
-    # 2. Check any direct branch returning a literal exit code > 125 (e.g. `{ 128 }` or `else { 255 }`).
-    branch_lits = [
-        int(x)
-        for grp in re.findall(
-            r'(?:then|\{|else\s*\{?)\s*(\d+)\s*\}|else\s+(\d+)\b',
-            norm,
-        )
-        for x in grp
-        if x
-    ]
-    if branch_lits:
-        max_code = max(max_code, max(branch_lits))
+    # 2. Check direct branch or constant return literals in ret_expr (and directly returned single-var binding).
+    lit_targets = [ret_expr]
+    if ret_expr in used_bindings:
+        lit_targets.append(used_bindings[ret_expr])
+    for lt in lit_targets:
+        branch_lits = [
+            int(x)
+            for grp in re.findall(
+                r'(?:then|\{|else\s*\{?)\s*(\d+)\s*\}|else\s+(\d+)\b|^(\d+)$',
+                lt,
+            )
+            for x in grp
+            if x
+        ]
+        if branch_lits:
+            max_code = max(max_code, max(branch_lits))
 
+    # 3. Follow same-file `-> int` helper calls referenced by the return slice (B12).
+    calls = find_uncompared_calls(rel_norm, fns, fn_name)
+    summed_helper_total = 0
+    summed_helper_count = 0
+    for callee, _s, _e, before, after in calls:
+        c_max = analyze_int_fn(callee, fns, memo, visiting)
+        max_code = max(max_code, c_max)
+        in_plus = before.endswith('+') or after.startswith('+') or before.endswith('bitOr(')
+        if not in_plus:
+            vm = re.search(r'\b([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*$', before)
+            if vm:
+                vname = vm.group(1)
+                if re.search(rf'(?:\b{re.escape(vname)}\s*\+|\+\s*{re.escape(vname)}\b|bitOr\([^)]*\b{re.escape(vname)}\b)', rel_norm):
+                    in_plus = True
+        if in_plus and c_max > 0:
+            summed_helper_total += c_max
+            summed_helper_count += 1
+    if summed_helper_count >= 2:
+        max_code = max(max_code, summed_helper_total)
+
+    visiting.remove(fn_name)
+    memo[fn_name] = max_code
+    return max_code
+
+
+for f in files:
+    txt = open(f, encoding="utf-8", errors="replace").read()
+    fns = extract_int_functions(txt)
+    if "main" not in fns:
+        continue
+    norm = fns["main"]
+    if re.search(r'(?:then|\{)\s*[1-9]\d*\s*(?:\}\s*)?else\s*\{?\s*0\b', norm) and '!' not in norm:
+        nonzero_success.append(f)
+
+    max_code = analyze_int_fn("main", fns, {}, set())
     if max_code > 125:
         gt_125_fail.append((f, max_code))
 
@@ -1441,13 +1648,48 @@ main() -> int {
     if !t0() { 256 } else { 0 }
 }
 EOF
-  cat > "$ec_good/tests/good_idx_tests.zed" <<'EOF'
-main() -> int {
-    if !t0() { 1 } else if !t1() { 2 } else { 0 }
+  local ec_bad_helper="$TMP_DIR/ec_bad_helper"
+  mkdir -p "$ec_bad_helper/tests"
+  cat > "$ec_bad_helper/tests/bad_helper_sum_tests.zed" <<'EOF'
+local run_all_checks() -> int {
+    b0 = if !t0() { 1 } else { 0 };
+    b1 = if !t1() { 2 } else { 0 };
+    b2 = if !t2() { 4 } else { 0 };
+    b3 = if !t3() { 8 } else { 0 };
+    b4 = if !t4() { 16 } else { 0 };
+    b5 = if !t5() { 32 } else { 0 };
+    b6 = if !t6() { 64 } else { 0 };
+    b0 + b1 + b2 + b3 + b4 + b5 + b6
 }
+main() -> int = run_all_checks();
+EOF
+  local ec_bad_split_helper="$TMP_DIR/ec_bad_split_helper"
+  mkdir -p "$ec_bad_split_helper/tests"
+  cat > "$ec_bad_split_helper/tests/bad_split_helper_tests.zed" <<'EOF'
+local part_a() -> int {
+    if !t0() { 64 } else { 0 }
+}
+local part_b() -> int {
+    if !t1() { 64 } else { 0 }
+}
+main() -> int = part_a() + part_b();
+EOF
+  cat > "$ec_good/tests/good_idx_tests.zed" <<'EOF'
+local run_good() -> int {
+    sz = if true { 300 } else { 0 };
+    ok = sz == 300 && t0();
+    if !ok { 1 } else if !t1() { 2 } else { 0 }
+}
+main() -> int = run_good();
 EOF
   if bash "$SCRIPT_DIR/check_all_test_suites.sh" --check-exit-codes --exit-codes-dir "$ec_bad" >/dev/null 2>&1; then
     die "self-test failed: --check-exit-codes did not fail closed on >125 exit codes"
+  fi
+  if bash "$SCRIPT_DIR/check_all_test_suites.sh" --check-exit-codes --exit-codes-dir "$ec_bad_helper" >/dev/null 2>&1; then
+    die "self-test failed: --check-exit-codes did not catch >125 sum computed in helper function"
+  fi
+  if bash "$SCRIPT_DIR/check_all_test_suites.sh" --check-exit-codes --exit-codes-dir "$ec_bad_split_helper" >/dev/null 2>&1; then
+    die "self-test failed: --check-exit-codes did not catch >125 sum across two helper functions"
   fi
   bash "$SCRIPT_DIR/check_all_test_suites.sh" --check-exit-codes --exit-codes-dir "$ec_good" >/dev/null
 
