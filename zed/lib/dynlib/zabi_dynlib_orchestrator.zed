@@ -1,0 +1,493 @@
+//! Pure-Zed (`PortCaps = []`) End-to-End `ZABI v1` Dynamic Library Orchestrator composing all 13 landed
+//! `zed/lib/dynlib/zabi_*.zed` modules: `(libzed_be_<isa>, libzed_os_<os> | #none)`, default-hidden C export
+//! isolation, BLAKE3 `ZABI v1` headers, W^X `.zed_got` callsites, ELF/Mach-O/PE, lazy/eager RELRO & RC.
+
+PortCaps = [];
+
+import dynlib.zabi_be_os_split_matrix as mat;
+import dynlib.zabi_callsite_thunk_arm64 as ta64;
+import dynlib.zabi_callsite_thunk_arm64_helpers as ta64h;
+import dynlib.zabi_callsite_thunk_rv64 as trv64;
+import dynlib.zabi_callsite_thunk_x64 as tx64;
+import dynlib.zabi_elf_so_emitter as elf;
+import dynlib.zabi_header_v1 as hdr;
+import dynlib.zabi_header_v1_helpers as hdrh;
+import dynlib.zabi_lazy_singleton_loader as lazy;
+import dynlib.zabi_lazy_singleton_loader_helpers as lazyh;
+import dynlib.zabi_macho_dylib_emitter as macho;
+import dynlib.zabi_pe_dll_emitter as pe;
+import dynlib.zabi_rt_context_bridge as rt;
+import dynlib.zabi_rt_context_bridge_helpers as rth;
+import dynlib.zabi_type_hash_canon as thc;
+import dynlib.zabi_visibility_export as vis;
+import dynlib.zabi_wx_got_slots as got;
+
+local TEXT_VA = 4194304;
+
+/// Platform-native binary format emitted by `orch_build_module`.
+type BinaryFormat = #elf64So | #machoDylib | #peDll | #wasmWasi | #bareMetalStatic;
+
+/// Arch-native `.zed_got` callsite/trampoline ISA kind.
+type ThunkArch = #thunkX64 | #thunkArm64 | #thunkRv64 | #thunkNone;
+
+/// Fail-closed end-to-end error taxonomy across all composed `ZABI v1` dynlib modules.
+type OrchErr = #errBareMetal | #errCAbiLeak | #errAbiSkew | #errRelro | #errRcMismatch | #errCycle | #errFail;
+
+/// Exported or internal symbol descriptor pairing `vis.DylibSymbolSpec` with a `ZABI v1` signature.
+struct OrchExport { sym: vis.DylibSymbolSpec, sig: thc.ZabiSignature, off: int, sz: int }
+
+/// Imported Zed symbol descriptor bound through a `.zed_got` indirect call slot.
+struct OrchImport { lib_id: Utf8String, sym: Utf8String, sig: thc.ZabiSignature }
+
+/// Complete compilation unit specification for `orch_build_module`.
+struct OrchSpec {
+    name: Utf8String,
+    target: mat.TargetSpec,
+    arena: thc.TypeArena,
+    exports: [OrchExport],
+    imports: [OrchImport],
+    text: [int],
+    flags: int,
+}
+
+/// Verified summary of arch-native W^X-safe `.zed_got` callsites and lazy stubs.
+struct OrchThunkInfo { arch: ThunkArch, count: int, bytes: int }
+
+/// Exported symbol name paired with its canonical 64/256-bit `ZABI v1` structural digest.
+struct OrchDigestEntry { lib_id: Utf8String, sym: Utf8String, digest: thc.ZabiDigest }
+
+/// Complete verified end-to-end build artifact produced by `orch_build_module`.
+struct OrchArtifact {
+    pair: mat.DylibPair,
+    os_dylib: Utf8String | #none,
+    fmt: BinaryFormat,
+    vis_plan: vis.VisibilityPlan,
+    blake3: [int],
+    zabi_blob: [int],
+    image: [int],
+    digests: [OrchDigestEntry],
+    thunks: OrchThunkInfo,
+    got: got.GotTable,
+}
+
+/// Eager startup `DynLibs = [...]` entry with pinned 32-byte BLAKE3 digest and Perceus RC layout handshake.
+struct OrchEagerLib { lib_id: Utf8String, digest: [int], dylib_id: int, rc: rth.RcLayoutDesc }
+
+/// Runtime `.zed_got` symbol binding entry verified against caller-expected canonical `ZabiDigest`.
+struct OrchBinding { lib_id: Utf8String, sym: Utf8String, digest: thc.ZabiDigest, addr: int }
+
+/// Result of a lazy singleton `orch_lazy_load` call.
+struct OrchLazyOut { sess: OrchSession, handle: lazy.DynLibHandle, cached: bool }
+
+/// Cohesive runtime session combining lazy/eager loader, `.zed_got` RELRO table, and shared `ZedRtContext`.
+struct OrchSession {
+    loader: lazy.DynLibLoader,
+    got: got.GotTable,
+    rt: rth.ZedRtContext,
+    digests: [OrchDigestEntry],
+    handles: [int],
+}
+
+local struct DigestOut { vs: [vis.DylibSymbolSpec], sigs: [hdrh.ZabiTypeSigEntry], ds: [OrchDigestEntry] }
+
+/// Maps a canonical `ZabiDigest` to a non-zero 64-bit `.zed_got` ABI hash word.
+orch_digest_hash(d: thc.ZabiDigest) -> int {
+    h = bitOr(shl(d.digest64_hi, 32), d.digest64_lo);
+    if h == 0 { 1 } else { h }
+}
+
+local map_got_err(e: got.GotErr) -> OrchErr = if e == #relroLocked
+    || e == #relroAlreadyLocked
+    || e == #textPatchForbidden { #errRelro } else if e == #abiMismatch { #errAbiSkew } else { #errFail };
+
+local map_ldr_err(e: lazyh.DynLibErr) -> OrchErr = if e == #cycleDetected { #errCycle } else if e
+    == #digestMismatch
+    || e == #incompatibleAbi { #errAbiSkew } else { #errFail };
+
+local sort_sigs(xs: [hdrh.ZabiTypeSigEntry]) -> [hdrh.ZabiTypeSigEntry] = loop i {
+    initial .arr = xs;
+    while i < arr.len;
+    key = arr[i];
+    sh = loop {
+        initial .a = arr;
+        initial .j = i;
+        while j > 0 && hdrh.zabi_str_cmp_lex(a[j - 1].sym_name, key.sym_name) > 0;
+        a' = a.set(j, a[j - 1]);
+        j' = j - 1;
+    };
+    arr' = sh.a.set(sh.j, key);
+}.arr;
+
+local digest_exports(s: OrchSpec) -> DigestOut | OrchErr {
+    st = loop i {
+        initial .vs: [vis.DylibSymbolSpec] = [];
+        initial .ts: [hdrh.ZabiTypeSigEntry] = [];
+        initial .ds: [OrchDigestEntry] = [];
+        initial .ok = true;
+        while i < s.exports.len && ok;
+        e = s.exports[i];
+        d = thc.digest_signature(s.arena, e.sig);
+        ok' = d is thc.ZabiDigest;
+        if d is thc.ZabiDigest {
+            hx = d.digest256_hex;
+            vs*.push(e.sym with { type_sig = hx });
+            if e.sym.export_kind == #exportC || e.sym.export_kind == #zedNative {
+                nm = e.sym.zed_name;
+                tf = if e.sym.export_kind == #exportC { 1 } else { 2 };
+                ts*.push(hdrh.ZabiTypeSigEntry(sym_name: nm, sig_canonical: hx, type_flags: tf));
+                ds*.push(OrchDigestEntry(lib_id: s.name, sym: nm, digest: d));
+            };
+        };
+    };
+    if !st.ok { #errAbiSkew } else { DigestOut(vs: st.vs, sigs: sort_sigs(st.ts), ds: st.ds) }
+}
+
+local enc_hdr(s: OrchSpec, sg: [hdrh.ZabiTypeSigEntry], va: [int]) -> ([int], [int]) | OrchErr {
+    b3 = hdrh.zabi_typesig_hash_entries(sg);
+    hi = hdrh.zabi_isa_from_id(mat.isa_index(s.target.isa) + 1);
+    ho = hdrh.zabi_os_from_id(mat.os_index(s.target.os) + 1);
+    if b3 is hdrh.ZabiHeaderErr { #errFail } else if !(hi is hdrh.ZabiIsa) || !(ho is hdrh.ZabiOs) {
+        (b3, va)
+    } else if !hdrh.zabi_target_pair_valid(hi, ho) { (b3, va) } else {
+        bl = if va.len >= sg.len * 24 { va.len } else { sg.len * 24 };
+        h = hdr.zabi_header_new(hi, ho, s.flags, if sg.len > 0 { 80 } else { 0 }, sg.len, 80 + bl, b3);
+        hb = if h is hdrh.ZabiHeaderErr { h } else { hdr.zabi_header_encode(h) };
+        if hb is hdrh.ZabiHeaderErr { #errFail } else {
+            blob = hb.concat(va).concat(for _k in 0..<bl - va.len { 0 });
+            dh = hdr.zabi_header_decode_bounded(blob, blob.len);
+            vr = if dh is hdrh.ZabiHeaderErr { dh } else { hdr.zabi_header_verify_typesig_entries(dh, sg) };
+            if vr is hdrh.ZabiHeaderErr { #errFail } else { (b3, blob) }
+        }
+    }
+}
+
+local build_x64_thunks(n: int) -> OrchThunkInfo | OrchErr {
+    tb = TEXT_VA;
+    t = tx64.SectionRegion(base: tb, size: 65536, readable: true, writable: false, executable: true);
+    g = tx64.SectionRegion(base: tb * 2, size: 65536, readable: true, writable: true, executable: false);
+    lay = tx64.WxSectionLayout(text: t, zed_got: g, resolver_addr: tb + 49152);
+    ok = loop i {
+        initial .v = true;
+        while i < n && v;
+        ca = tb + i * 16;
+        sa = ca + 16384;
+        p = tx64.plan_callsite_thunk(lay, ca, sa, i);
+        v' = if p is tx64.CallsiteThunkPlan {
+            v1 = tx64.verify_callsite_thunk_pair(lay, p.callsite.bytes, ca, p.stub.bytes, sa, p.got_slot);
+            v2 = tx64.verify_no_text_mutation(lay, p.got_slot.slot_addr, 8);
+            !(v1 is tx64.ThunkErr) && !(v2 is tx64.ThunkErr)
+        } else { false };
+    }.v;
+    if !ok { #errFail } else { OrchThunkInfo(arch: #thunkX64, count: n, bytes: n * 20) }
+}
+
+local a64_seg(r: ta64h.Arm64SegRole, b: int, p: int, w: bool, x: bool) -> ta64h.Arm64SegLayout {
+    s = 65536;
+    ta64h.Arm64SegLayout(role: r, base_va: b, size_bytes: s, page_size: p, perm_r: true, perm_w: w, perm_x: x)
+}
+
+local build_arm64_thunks(n: int, os: mat.TargetOs) -> OrchThunkInfo | OrchErr {
+    pg = if os == #macos { ta64h.arm64_page_size_16k() } else { ta64h.arm64_page_size_4k() };
+    gb = TEXT_VA * 2;
+    qs = loop i {
+        initial .q: [ta64h.Arm64ThunkSequence] = [];
+        while i < n;
+        gva = gb + i * 8;
+        cs = ta64.zabi_arm64_encode_callsite(TEXT_VA + i * 32, gva, false, true);
+        ls = ta64.zabi_arm64_encode_lazy_indexed_stub(TEXT_VA + 16384 + i * 32, i, gva, gb + 65528);
+        q' = if cs is ta64h.Arm64ThunkSequence && ls is ta64h.Arm64ThunkSequence {
+            q.push(cs).push(ls)
+        } else { q };
+    }.q;
+    c = a64_seg(#codeRx, TEXT_VA, pg, false, true);
+    g = a64_seg(#gotRw, gb, pg, true, false);
+    if qs.len != n * 2 || ta64.zabi_arm64_validate_thunk_table(qs, c, g) is ta64h.Arm64ThunkErr {
+        #errFail
+    } else { OrchThunkInfo(arch: #thunkArm64, count: n, bytes: n * 36) }
+}
+
+local build_rv64_thunks(n: int) -> OrchThunkInfo | OrchErr {
+    reg = trv64.rv64_default_scratch_reg();
+    gb = TEXT_VA * 2;
+    ok = loop i {
+        initial .v = true;
+        while i < n && v;
+        ca = TEXT_VA + i * 16;
+        ga = gb + i * 8;
+        v' = match trv64.rv64_encode_got_slot_thunk(ca, gb, i, #call) {
+            #thunkErr(_) -> false,
+            #thunkOk(tw) -> {
+                r1 = trv64.rv64_validate_got_thunk_bytes(ca, ga, #call, trv64.rv64_thunk_to_bytes(tw));
+                r2 = trv64.rv64_verify_thunk_roundtrip(ca + 16384, ga, #tailTrampoline, reg);
+                r1 is #verifyOk && r2 is #verifyOk
+            },
+        };
+    }.v;
+    if !ok { #errFail } else { OrchThunkInfo(arch: #thunkRv64, count: n, bytes: n * 24) }
+}
+
+local emit_elf_img(s: OrchSpec, isa: mat.TargetIsa, cc: int, txt: [int], za: [int]) -> [int] | OrchErr {
+    mach = match isa { #x64 -> 62, #arm64 -> 183, _ -> 243 };
+    ex = for i in 0..<s.exports.len {
+        e = s.exports[i];
+        c = e.sym.export_kind == #exportC;
+        ab: elf.ExportAbi = if c { #cExport } else { #zedInternal };
+        nm = if c { e.sym.c_export_name } else { e.sym.zed_name };
+        elf.SoExport(name: nm, abi: ab, kind: #func, section_offset: e.off, size: e.sz)
+    };
+    gs = for i in 0..<s.imports.len { TEXT_VA + 16384 + i * 16 };
+    sp = elf.elf_so_default_spec(mach, s.name ++ ".so", txt);
+    img = elf.emit_elf64_so(sp with { zed_abi_payload = za, got_slots = gs, exports = ex });
+    if img is elf.ElfSoErr { #errFail } else if img.layout.c_export_count != cc {
+        #errCAbiLeak
+    } else if elf.verify_elf64_so_bytes(img.bytes) is elf.ElfSoErr { #errFail } else { img.bytes }
+}
+
+local emit_macho_img(s: OrchSpec, p: mat.DylibPair, sc: Utf8String, t: [int], z: [int]) -> [int] | OrchErr {
+    a: macho.MachoArch = if p.target.isa == #arm64 { #arm64 } else { #x86_64 };
+    pg = if p.target.isa == #arm64 { macho.macho_arm64_page_size() } else { 4096 };
+    v = macho.macho_pack_version(1, 0, 0);
+    if v is macho.MachoDylibErr { #errFail } else {
+        sb = sc.bytes();
+        d1 = macho.macho_dylib_dep("@rpath/" ++ p.backend_stem ++ ".dylib", v, v);
+        d2 = macho.macho_dylib_dep("@rpath/" ++ p.os_stem ++ ".dylib", v, v);
+        ms = macho.MachoDylibSpec(
+            arch: a,
+            page_size: pg,
+            base_vmaddr: 0,
+            install_name: "@rpath/" ++ s.name ++ ".dylib",
+            current_version: v,
+            compat_version: v,
+            deps: [d1, d2],
+            text_bytes: t,
+            got_bytes: for _k in 0..<s.imports.len * 8 { 0 },
+            abi_bytes: z,
+            linkedit_bytes: for k in 0..<sb.len { sb[k] },
+        );
+        img = macho.macho_emit_dylib(ms);
+        if img is macho.MachoDylibErr { #errFail } else if macho.macho_verify_dylib(
+            img,
+            a,
+        ) is macho.MachoDylibErr { #errFail } else { img }
+    }
+}
+
+local emit_pe_img(s: OrchSpec, p: mat.DylibPair, cc: int, txt: [int], za: [int]) -> [int] | OrchErr {
+    pm: pe.PeMachine = if p.target.isa == #arm64 { #arm64 } else { #amd64 };
+    ex = for i in 0..<s.exports.len {
+        e = s.exports[i];
+        k = e.sym.export_kind;
+        kd: pe.PeSymbolExportKind = if k == #exportC { #exportC } else if k == #zedNative {
+            #exportZed
+        } else { #internal };
+        nm = if kd == #exportC { e.sym.c_export_name } else { e.sym.zed_name };
+        pe.PeExportSym(name: nm, code_offset: e.off, ordinal_hint: i, kind: kd)
+    };
+    i1 = pe.PeImportSym(dll_name: p.backend_stem ++ ".dll", func_name: "zabi_be_init", hint: 0);
+    i2 = pe.PeImportSym(dll_name: p.os_stem ++ ".dll", func_name: "zabi_os_init", hint: 1);
+    sp = pe.pe_dll_spec_default(s.name ++ ".dll", pm);
+    n = s.imports.len;
+    ps = sp with { text_bytes = txt, zedabi_bytes = za, zedgot_slots = n, exports = ex, imports = [i1, i2] };
+    lay = pe.pe_emit_dll(ps);
+    if lay is pe.PeDllErr { #errFail } else if lay.exported_c_names.len != cc {
+        #errCAbiLeak
+    } else if pe.pe_verify_dll_alignment(lay) is pe.PeDllErr { #errFail } else { lay.image_bytes }
+}
+
+local build_got_table(s: OrchSpec) -> got.GotTable | OrchErr {
+    pg = if s.target.isa == #arm64 && s.target.os == #macos { 16384 } else { 4096 };
+    cap = if s.imports.len > 0 { s.imports.len } else { 1 };
+    gt0 = got.got_table_new(TEXT_VA * 2, pg, cap, TEXT_VA, 65536, 73310942);
+    gt1 = if gt0 is got.GotErr { gt0 } else { got.got_begin_relro_init(gt0) };
+    if gt1 is got.GotErr { map_got_err(gt1) } else {
+        st = loop i {
+            initial .cur = gt1;
+            initial .err: OrchErr | #ok = #ok;
+            while i < s.imports.len && err == #ok;
+            imp = s.imports[i];
+            d = thc.digest_signature(s.arena, imp.sig);
+            h = if d is thc.ZabiDigest { orch_digest_hash(d) } else { 0 };
+            nx = got.got_reserve_symbol(cur, imp.sym, h);
+            err' = if nx is got.GotErr { map_got_err(nx) } else { err };
+            cur' = if nx is got.GotTable { nx } else { cur };
+        };
+        chk = got.got_check_wx_invariants(st.cur);
+        if st.err is OrchErr { st.err } else if chk is got.GotErr { #errFail } else { st.cur }
+    }
+}
+
+/// Runs the full compile-time `ZABI v1` pipeline for [s] across hosted and bare-metal targets.
+orch_build_module(s: OrchSpec) -> OrchArtifact | OrchErr {
+    p = mat.resolve_dylib_pair(s.target);
+    ed = digest_exports(s);
+    gt = build_got_table(s);
+    if s.name.byte_len == 0 { #errFail } else if p is mat.MatrixErr {
+        if p == #errBareMetalRequiresOsNone { #errBareMetal } else { #errFail }
+    } else if ed is OrchErr { ed } else if gt is OrchErr { gt } else {
+        isa = p.target.isa;
+        os = p.target.os;
+        vk: vis.DylibTarget = match os { #macos -> #machO, #windows -> #peCoff, _ -> #elf64 };
+        vp = vis.plan_dylib_visibility(vk, ed.vs);
+        n = s.imports.len;
+        thk = if isa == #x64 { build_x64_thunks(n) } else if isa == #arm64 {
+            build_arm64_thunks(n, os)
+        } else if isa == #riscv64 { build_rv64_thunks(n) } else {
+            OrchThunkInfo(arch: #thunkNone, count: 0, bytes: 0)
+        };
+        if vp is vis.VisPlanErr {
+            if vp == #symbolBudgetExceeded { #errFail } else { #errCAbiLeak }
+        } else if thk is OrchErr { thk } else {
+            ok = loop i {
+                initial .v = vis.verify_plan_invariants(vp);
+                while i < s.exports.len && v;
+                e = s.exports[i].sym;
+                v' = e.export_kind == #exportC || !vis.is_dlsym_visible(vp, e.zed_name);
+            }.v;
+            vb = vis.emit_zed_abi_section_bytes(vp);
+            hb = if !ok { #errCAbiLeak } else { enc_hdr(s, ed.sigs, for k in 0..<vb.len { vb[k] }) };
+            if hb is OrchErr { hb } else {
+                (h3, zb) = hb;
+                txt = if s.text.len > 0 { s.text } else { [144, 144, 144, 195] };
+                cc = vp.c_exports.len;
+                img = if os == #linux { emit_elf_img(s, isa, cc, txt, zb) } else if os == #macos {
+                    emit_macho_img(s, p, vis.emit_os_export_script(vp), txt, zb)
+                } else if os == #windows { emit_pe_img(s, p, cc, txt, zb) } else { zb.concat(txt) };
+                odl: Utf8String | #none = if os == #none { #none } else { p.os_stem };
+                bf: BinaryFormat = if os == #linux { #elf64So } else if os == #macos {
+                    #machoDylib
+                } else if os == #windows { #peDll } else if os == #wasi { #wasmWasi } else {
+                    #bareMetalStatic
+                };
+                if img is OrchErr { img } else {
+                    OrchArtifact(
+                        pair: p,
+                        os_dylib: odl,
+                        fmt: bf,
+                        vis_plan: vp,
+                        blake3: h3,
+                        zabi_blob: zb,
+                        image: img,
+                        digests: ed.ds,
+                        thunks: thk,
+                        got: gt,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Creates a fresh runtime loader, `.zed_got` RELRO table, and shared host `ZedRtContext` session.
+orch_session_new(maj: int, min: int, min_m: int, gt: got.GotTable) -> OrchSession | OrchErr {
+    ldr = lazy.dynlib_loader_new(maj, min, min_m);
+    if ldr is lazyh.DynLibErr { map_ldr_err(ldr) } else {
+        OrchSession(loader: ldr, got: gt, rt: rt.rt_context_new(1001, 2001), digests: [], handles: [])
+    }
+}
+
+/// Registers built [a] in [s]'s lazy/eager catalog using its canonical BLAKE3 digest and exports.
+orch_register(s: OrchSession, id: Utf8String, m: int, a: OrchArtifact, d: [Utf8String]) -> OrchSession
+    | OrchErr {
+    syms = for i in 0..<a.digests.len { a.digests[i].sym };
+    ldr = lazy.dynlib_register(s.loader, id, m, 0, a.blake3, d, syms);
+    if ldr is lazyh.DynLibErr { map_ldr_err(ldr) } else {
+        ds = s.digests.concat(for i in 0..<a.digests.len { a.digests[i] with { lib_id = id } });
+        s with { loader = ldr, digests = ds }
+    }
+}
+
+local attach_loaded(s: OrchSession, r: lazy.DynLibLoadResult, d: int, rc: rth.RcLayoutDesc) -> OrchSession
+    | OrchErr {
+    req = rth.DylibHandshakeReq(dylib_id: d, layout: rc, wants_cow_fastpath: true);
+    if r.from_cache { s with { loader = r.loader } } else {
+        (rt1, hr) = rt.handshake_register_audited(s.rt, req);
+        match hr {
+            #err(e) -> if e == #invalidDylibId || e == #duplicateDylibId { #errFail } else { #errRcMismatch },
+            #ok(_) -> s with { loader = r.loader, rt = rt1, handles = s.handles.push(r.handle.handle_id) },
+        }
+    }
+}
+
+/// Simulates lazy singleton `DynLib.load(id)` + shared `ZedRtContext` Perceus RC handshake.
+orch_lazy_load(s: OrchSession, id: Utf8String, did: int, rc: rth.RcLayoutDesc) -> OrchLazyOut | OrchErr {
+    r = lazy.dynlib_load(s.loader, id);
+    if r is lazyh.DynLibErr { map_ldr_err(r) } else {
+        nx = attach_loaded(s, r, did, rc);
+        if nx is OrchErr { nx } else { OrchLazyOut(sess: nx, handle: r.handle, cached: r.from_cache) }
+    }
+}
+
+/// Verifies canonical `ZABI v1` structural digests, binds `.zed_got` slots, and optionally locks `Zed-RELRO`.
+orch_bind_and_lock(s: OrchSession, bs: [OrchBinding], lock: bool) -> OrchSession | OrchErr {
+    st = loop i {
+        initial .gt = s.got;
+        initial .err: OrchErr | #ok = #ok;
+        while i < bs.len && err == #ok;
+        b = bs[i];
+        act = loop j {
+            initial .f: thc.ZabiDigest | #none = #none;
+            while j < s.digests.len && f == #none;
+            d = s.digests[j];
+            f' = if d.lib_id == b.lib_id && d.sym == b.sym { d.digest } else { f };
+        }.f;
+        ok_d = !(act is #none) && !(thc.verify_digest_binding(b.digest, act) is thc.BindErr);
+        nx = got.got_bind_slot(gt, b.sym, b.addr, if ok_d { orch_digest_hash(b.digest) } else { 0 });
+        err' = if nx is got.GotErr { map_got_err(nx) } else { err };
+        gt' = if nx is got.GotTable { nx } else { gt };
+    };
+    gf = if st.err is OrchErr { #invalidState } else if lock { got.got_lock_relro(st.gt) } else { st.gt };
+    if st.err is OrchErr { st.err } else if gf is got.GotErr { map_got_err(gf) } else {
+        match got.got_check_wx_invariants(gf) {
+            (e is got.GotErr) -> map_got_err(e),
+            _ -> s with { got = gf },
+        }
+    }
+}
+
+/// Simulates eager startup `DynLibs = [...]` pinned linking + `ZedRtContext` handshakes + `Zed-RELRO` lock.
+orch_eager_link(s: OrchSession, ls: [OrchEagerLib], bs: [OrchBinding]) -> OrchSession | OrchErr {
+    st = loop i {
+        initial .cur = s;
+        initial .err: OrchErr | #ok = #ok;
+        while i < ls.len && err == #ok;
+        dl = ls[i];
+        r = lazy.dynlib_load_pinned(cur.loader, dl.lib_id, dl.digest);
+        nx = if r is lazyh.DynLibErr { map_ldr_err(r) } else { attach_loaded(cur, r, dl.dylib_id, dl.rc) };
+        err' = if nx is OrchErr { nx } else { err };
+        cur' = if nx is OrchSession { nx } else { cur };
+    };
+    lk = if st.err is OrchErr { st.err } else { orch_bind_and_lock(st.cur, bs, true) };
+    if lk is OrchErr { lk } else if !rth.rt_context_invariants_ok(lk.rt) { #errFail } else { lk }
+}
+
+/// Resolves a sealed indirect call through the RELRO-locked `.zed_got` table with ABI hash verification.
+orch_resolve_call(s: OrchSession, sym: Utf8String, exp: thc.ZabiDigest) -> got.GotCallTarget | OrchErr {
+    r = got.got_resolve_indirect_call(s.got, sym, orch_digest_hash(exp));
+    if r is got.GotErr { map_got_err(r) } else { r }
+}
+
+/// Attempts a `.text` patch (always fails closed with `#errRelro` under zero-`.text`-patching invariant).
+orch_attempt_text_patch(s: OrchSession, off: int, len: int) -> OrchErr {
+    r = got.got_attempt_text_patch(s.got, TEXT_VA + off, len);
+    if r is got.GotErr { map_got_err(r) } else { #errFail }
+}
+
+/// Simulates cross-dylib Perceus RC alloc, owned move, zero-RC-bump borrow, COW in-place & clone, and drain.
+orch_sim_perceus(s: OrchSession, src: int, dst: int, iv: int, cv: int) -> OrchSession | OrchErr {
+    r0 = rt.ctx_alloc(s.rt, src, 64, iv);
+    (o1, c1, o, g) = match r0 { #ok((c, i, n)) -> (true, c, i, n), _ -> (false, s.rt, 0, 0) };
+    (o2, c2) = match rt.transfer_owned(c1, src, dst, o, g) { #ok(c) -> (o1, c), _ -> (false, c1) };
+    zt = rth.BorrowToken(obj_id: 0, generation: 0, lender_dylib: 0, borrower_dylib: 0, active: false);
+    rb = rt.transfer_borrow_begin(c2, dst, src, o, g);
+    (o3, c3, tk) = match rb { #ok((c, t)) -> (o2, c, t), _ -> (false, c2, zt) };
+    o4 = match rt.ctx_read_payload(c3, src, o, g) { #ok(v) -> o3 && v == iv, _ -> false };
+    (o5, c4) = match rt.transfer_borrow_end(c3, tk) { #ok(c) -> (o4, c), _ -> (false, c3) };
+    m1 = rt.cow_mutate(c4, dst, o, g, cv);
+    (o6, c5, i1, g1) = match m1 { #ok((c, i, n, p)) -> (o5 && p, c, i, n), _ -> (false, c4, 0, 0) };
+    (o7, c6) = match rt.transfer_shared_dup(c5, dst, src, i1, g1) { #ok(c) -> (o6, c), _ -> (false, c5) };
+    m2 = rt.cow_mutate(c6, src, i1, g1, cv + 1);
+    (o8, c7, i2, g2) = match m2 { #ok((c, i, n, p)) -> (o7 && !p, c, i, n), _ -> (false, c6, 0, 0) };
+    (o9, c8) = match rt.ctx_rc_drop(c7, dst, i1, g1) { #ok((c, f)) -> (o8 && f, c), _ -> (false, c7) };
+    (ok, c9) = match rt.ctx_rc_drop(c8, src, i2, g2) { #ok((c, f)) -> (o9 && f, c), _ -> (false, c8) };
+    if ok && rth.rt_context_invariants_ok(c9) { s with { rt = c9 } } else { #errFail }
+}
