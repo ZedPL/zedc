@@ -89,26 +89,30 @@ export function createCoalescedEvaluator(evalFn, { debounceMs = CONTROL_DEBOUNCE
     }
   }
 
-  function trigger(source) {
+  function trigger(source, { abortInFlight = false } = {}) {
     const gen = generation;
     if (inFlight) {
       hasQueued = true;
       queuedSource = source;
+      if (abortInFlight && activeController) {
+        activeController.abort();
+        activeController = null;
+      }
       return;
     }
     drain(source, gen);
   }
 
   return {
-    schedule(source, { immediate = false, delayMs = debounceMs } = {}) {
+    schedule(source, { immediate = false, delayMs = debounceMs, abortInFlight = false } = {}) {
       clearTimeout(timer);
       timer = null;
       if (immediate || delayMs <= 0) {
-        trigger(source);
+        trigger(source, { abortInFlight });
       } else {
         timer = setTimeout(() => {
           timer = null;
-          trigger(source);
+          trigger(source, { abortInFlight });
         }, delayMs);
       }
     },
@@ -990,7 +994,8 @@ async function renderTopic(index, { unknownHash = '' } = {}) {
       }
       const res = await playground.evaluate(sourceCode, { signal, terminateOnAbort: true });
       if (ticket !== requestSeq || res?.canceled) return;
-      const retryEval = () => evalScheduler.schedule(editor.getValue(), { immediate: true });
+      const retryEval = () =>
+        evalScheduler.schedule(editor.getValue(), { immediate: true, abortInFlight: true });
       renderOutputPanel(outputPanel, res, activeSpec.outputs, { onRetry: retryEval });
       if (res.ok) {
         editor.setInspection(res.symbols || [], res.lines || []);
@@ -1024,7 +1029,7 @@ async function renderTopic(index, { unknownHash = '' } = {}) {
           downloadTimedOut: err?.downloadTimedOut === true,
         },
         [],
-        { onRetry: () => evalScheduler.schedule(editor.getValue(), { immediate: true }) },
+        { onRetry: () => evalScheduler.schedule(editor.getValue(), { immediate: true, abortInFlight: true }) },
       );
       typesWrap.hidden = true;
     }
@@ -1035,6 +1040,7 @@ async function renderTopic(index, { unknownHash = '' } = {}) {
   });
 
   state.cleanupTopic = () => {
+    if (typeof window !== 'undefined') window.ZedPlayground?.cancelPending?.();
     evalScheduler.cancel();
     requestSeq += 1;
   };
@@ -1044,10 +1050,10 @@ async function renderTopic(index, { unknownHash = '' } = {}) {
     showValues: state.showValues,
     onChange(code) {
       activeCtrlHandle.syncFromCode(code);
-      evalScheduler.schedule(code, { delayMs: EDITOR_DEBOUNCE_MS });
+      evalScheduler.schedule(code, { delayMs: EDITOR_DEBOUNCE_MS, abortInFlight: true });
     },
     onRun() {
-      evalScheduler.schedule(editor.getValue(), { immediate: true });
+      evalScheduler.schedule(editor.getValue(), { immediate: true, abortInFlight: true });
     },
   });
 
@@ -1063,7 +1069,7 @@ async function renderTopic(index, { unknownHash = '' } = {}) {
         evalScheduler.schedule(updated, { immediate: !continuous, delayMs: CONTROL_DEBOUNCE_MS });
       },
     });
-    evalScheduler.schedule(activeSpec.visibleCode, { immediate: true });
+    evalScheduler.schedule(activeSpec.visibleCode, { immediate: true, abortInFlight: true });
   }
 
   function selectExample(idx, { focusTab = false } = {}) {
@@ -1107,7 +1113,7 @@ async function renderTopic(index, { unknownHash = '' } = {}) {
     }
   });
   view.querySelector('[data-run]')?.addEventListener('click', () => {
-    evalScheduler.schedule(editor.getValue(), { immediate: true });
+    evalScheduler.schedule(editor.getValue(), { immediate: true, abortInFlight: true });
   });
   const showValuesBtn = view.querySelector('[data-show-values]');
   showValuesBtn?.addEventListener('click', () => {
@@ -1122,7 +1128,7 @@ async function renderTopic(index, { unknownHash = '' } = {}) {
       if (res.ok && typeof res.formatted === 'string') {
         editor.setValue(res.formatted, { silent: true });
         activeCtrlHandle.syncFromCode(res.formatted);
-        evalScheduler.schedule(res.formatted, { immediate: true });
+        evalScheduler.schedule(res.formatted, { immediate: true, abortInFlight: true });
       } else {
         renderOutputPanel(outputPanel, res, []);
       }
