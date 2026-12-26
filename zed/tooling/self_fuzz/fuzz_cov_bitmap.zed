@@ -1,0 +1,460 @@
+//! Pure-Zed AFL-style 64 KiB edge-coverage bitmap, 8-bucket hit-count classifier
+//! (`1,2,3,4..7,8..15,16..31,32..127,128+`), global virgin-map novelty detector, and deterministic
+//! energy-weighted corpus seed scheduler (`PortCaps = []`).
+
+PortCaps = [];
+
+import self_fuzz.fuzz_cov_bitmap_helpers.{
+    cov_afl_edge_idx,
+    cov_afl_next_prev,
+    cov_alloc_words,
+    cov_bucket_index,
+    cov_bucket_mask,
+    cov_clamp,
+    cov_classify_word,
+    cov_fill_words,
+    cov_hash_init,
+    cov_hash_mix,
+    cov_pow2_small,
+    cov_prng_step,
+    cov_words_get_byte,
+    cov_words_nonzero_count,
+    cov_words_set_byte,
+};
+
+local COV_MAP_SIZE = 65536;
+
+local COV_WORDS = 16384;
+
+local COV_WORD_MASK = 4294967295;
+
+local COV_VIRGIN_WORD = 4294967295;
+
+local COV_MAX_HIT = 255;
+
+local SCHED_BASE_ENERGY = 100;
+
+local SCHED_MIN_ENERGY = 10;
+
+local SCHED_MAX_ENERGY = 1600;
+
+/// AFL-style 64 KiB edge-coverage trace bitmap (65,536 8-bit saturating counters packed into 16,384 words).
+struct CovBitmap { words: [int], prev_loc: int, total_hits: int, touched_edges: int }
+
+/// Global virgin-bits map tracking unseen `(edge, hit_bucket)` pairs (`0xFF` = all 8 buckets unseen).
+struct VirginMap { words: [int], discovered_edges: int, discovered_buckets: int }
+
+/// AFL `has_new_bits` novelty classification for a trace against the global virgin map.
+type NoveltyKind = #novNone | #novHitBucket | #novNewEdge;
+
+/// Summary of coverage novelty detected when comparing one trace bitmap against a `VirginMap`.
+struct NoveltyReport {
+    kind: NoveltyKind,
+    new_edges: int,
+    new_buckets: int,
+    trace_edges: int,
+    trace_hash: int,
+}
+
+/// Result of atomically evaluating and merging a trace into a `VirginMap`.
+struct VirginUpdate { virgin: VirginMap, report: NoveltyReport }
+
+/// Power schedule strategy controlling how seed fuzzing energy decays with execution count.
+type PowerSchedule = #schedExplore | #schedFast | #schedCoe;
+
+/// Metadata for one interesting corpus seed tracked by the energy-weighted scheduler.
+struct SeedEntry {
+    id: int,
+    exec_us: int,
+    input_len: int,
+    depth: int,
+    edge_count: int,
+    new_edges: int,
+    fuzz_count: int,
+    favored: bool,
+    trace_hash: int,
+}
+
+/// Deterministic energy-weighted corpus seed scheduler.
+struct CorpusScheduler {
+    seeds: [SeedEntry],
+    schedule: PowerSchedule,
+    rng_state: int,
+    total_picks: int,
+    avg_exec_us: int,
+    avg_edges: int,
+}
+
+/// Outcome of selecting the next corpus seed to fuzz.
+struct SchedulePick { scheduler: CorpusScheduler, seed_idx: int, seed_id: int, energy: int, valid: bool }
+
+local struct WordScanRes { new_edges: int, new_buckets: int, trace_edges: int, trace_hash: int }
+
+/// Returns the fixed AFL bitmap size in byte slots (`65536` = 64 KiB).
+cov_map_size() -> int = COV_MAP_SIZE;
+
+/// Creates an empty 64 KiB `CovBitmap` with all 65,536 edge counters set to `0`.
+cov_bitmap_new() -> CovBitmap = CovBitmap(
+    words: cov_alloc_words(0),
+    prev_loc: 0,
+    total_hits: 0,
+    touched_edges: 0,
+);
+
+/// Resets a `CovBitmap` back to all zeros and `prev_loc = 0`.
+cov_bitmap_reset(bm: CovBitmap) -> CovBitmap = CovBitmap(
+    words: cov_fill_words(bm.words, 0),
+    prev_loc: 0,
+    total_hits: 0,
+    touched_edges: 0,
+);
+
+/// Computes canonical AFL 16-bit edge index `(cur_loc ^ prev_loc) & 0xFFFF`.
+cov_edge_index(prev_loc: int, cur_loc: int) -> int = cov_afl_edge_idx(prev_loc, cur_loc);
+
+/// Computes canonical AFL next `prev_loc` state `(cur_loc & 0xFFFF) >> 1`.
+cov_next_prev_loc(cur_loc: int) -> int = cov_afl_next_prev(cur_loc);
+
+/// Reads the 8-bit hit count (`0..255`) at `edge_idx` (`0..65535`); returns `0` if out of range.
+cov_bitmap_get(bm: CovBitmap, edge_idx: int) -> int = cov_words_get_byte(bm.words, edge_idx);
+
+/// Sets raw saturating hit count (`0..255`) at `edge_idx`, keeping `touched_edges` consistent.
+cov_bitmap_set_raw(bm: CovBitmap, edge_idx: int, count: int) -> CovBitmap {
+    if edge_idx < 0 || edge_idx >= COV_MAP_SIZE { bm } else {
+        old = cov_words_get_byte(bm.words, edge_idx);
+        clamped = cov_clamp(count, 0, COV_MAX_HIT);
+        dt = if old == 0 && clamped > 0 { 1 } else if old > 0 && clamped == 0 { -1 } else { 0 };
+        CovBitmap(
+            words: cov_words_set_byte(bm.words, edge_idx, clamped),
+            prev_loc: bm.prev_loc,
+            total_hits: bm.total_hits + clamped - old,
+            touched_edges: bm.touched_edges + dt,
+        )
+    }
+}
+
+/// Records one basic-block location `cur_loc` using AFL edge hashing with 8-bit saturating increment.
+cov_bitmap_record_loc(bm: CovBitmap, cur_loc: int) -> CovBitmap {
+    edge = cov_afl_edge_idx(bm.prev_loc, cur_loc);
+    old = cov_words_get_byte(bm.words, edge);
+    nxt = if old >= COV_MAX_HIT { COV_MAX_HIT } else { old + 1 };
+    dt = if old == 0 { 1 } else { 0 };
+    CovBitmap(
+        words: cov_words_set_byte(bm.words, edge, nxt),
+        prev_loc: cov_afl_next_prev(cur_loc),
+        total_hits: bm.total_hits + 1,
+        touched_edges: bm.touched_edges + dt,
+    )
+}
+
+/// Records a full sequence of basic-block location IDs into `bm`.
+cov_bitmap_record_trace(bm: CovBitmap, locs: [int]) -> CovBitmap = loop i {
+    initial .cur = bm;
+    while i < locs.len;
+    loc = locs[i] else #outOfBounds -> 0;
+    cur' = cov_bitmap_record_loc(cur, loc);
+}.cur;
+
+/// Counts exact non-zero edges across all 65,536 slots of `bm`.
+cov_bitmap_nonzero_count(bm: CovBitmap) -> int = cov_words_nonzero_count(bm.words);
+
+/// Maps a raw hit count to its AFL 8-bucket bitmask (`1,2,3,4..7,8..15,16..31,32..127,128+`).
+cov_hit_bucket_mask(hits: int) -> int = cov_bucket_mask(hits);
+
+/// Maps a raw hit count to its AFL bucket index `0..7` (`-1` if `hits <= 0`).
+cov_hit_bucket_index(hits: int) -> int = cov_bucket_index(hits);
+
+/// Returns a new 64 KiB `CovBitmap` with every counter replaced by its AFL bucket bitmask.
+cov_classify_counts(bm: CovBitmap) -> CovBitmap {
+    out_words = loop i {
+        initial .acc: [int] = [];
+        while i < COV_WORDS;
+        w = bm.words[i] else #outOfBounds -> 0;
+        acc' = acc.push(cov_classify_word(w));
+    }.acc;
+    CovBitmap(
+        words: out_words,
+        prev_loc: bm.prev_loc,
+        total_hits: bm.total_hits,
+        touched_edges: bm.touched_edges,
+    )
+}
+
+/// Creates a fresh 64 KiB `VirginMap` initialized to `0xFF` (all edges and hit buckets unseen).
+cov_virgin_new() -> VirginMap = VirginMap(
+    words: cov_alloc_words(COV_VIRGIN_WORD),
+    discovered_edges: 0,
+    discovered_buckets: 0,
+);
+
+/// Reads the virgin bitmask byte (`0..255`) for `edge_idx` (`255` = unseen; `0` if out of range).
+cov_virgin_byte(vm: VirginMap, edge_idx: int) -> int = cov_words_get_byte(vm.words, edge_idx);
+
+local scan_word_novelty(wi: int, cw: int, vw: int, h_in: int) -> WordScanRes {
+    r = loop lane {
+        initial .ne = 0;
+        initial .nb = 0;
+        initial .te = 0;
+        initial .h = h_in;
+        while lane < 4;
+        sh = shl(lane, 3);
+        cb = bitAnd(shr(cw, sh), 255);
+        vb = bitAnd(shr(vw, sh), 255);
+        hit_new = cb != 0 && bitAnd(cb, vb) != 0;
+        te' = te + if cb != 0 { 1 } else { 0 };
+        h' = if cb != 0 { cov_hash_mix(h, shl(wi, 2) + lane, cb) } else { h };
+        nb' = nb + if hit_new { 1 } else { 0 };
+        ne' = ne + if hit_new && vb == COV_MAX_HIT { 1 } else { 0 };
+    };
+    WordScanRes(new_edges: r.ne, new_buckets: r.nb, trace_edges: r.te, trace_hash: r.h)
+}
+
+local classify_novelty_kind(new_edges: int, new_buckets: int) -> NoveltyKind = if new_edges > 0 {
+    #novNewEdge
+} else if new_buckets > 0 { #novHitBucket } else { #novNone };
+
+/// Evaluates a raw trace bitmap against `vm` without mutating `vm`, returning a `NoveltyReport`.
+cov_detect_novelty(vm: VirginMap, trace: CovBitmap) -> NoveltyReport {
+    res = loop i {
+        initial .ne = 0;
+        initial .nb = 0;
+        initial .te = 0;
+        initial .h = cov_hash_init();
+        while i < COV_WORDS;
+        tw = trace.words[i] else #outOfBounds -> 0;
+        step = if tw == 0 { WordScanRes(new_edges: 0, new_buckets: 0, trace_edges: 0, trace_hash: h) } else {
+            vw = vm.words[i] else #outOfBounds -> COV_VIRGIN_WORD;
+            scan_word_novelty(i, cov_classify_word(tw), vw, h)
+        };
+        ne' = ne + step.new_edges;
+        nb' = nb + step.new_buckets;
+        te' = te + step.trace_edges;
+        h' = step.trace_hash;
+    };
+    NoveltyReport(
+        kind: classify_novelty_kind(res.ne, res.nb),
+        new_edges: res.ne,
+        new_buckets: res.nb,
+        trace_edges: res.te,
+        trace_hash: res.h,
+    )
+}
+
+/// Evaluates novelty of `trace` against `vm` and atomically clears discovered bucket bits in `vm`.
+cov_virgin_merge(vm: VirginMap, trace: CovBitmap) -> VirginUpdate {
+    res = loop i {
+        initial .w = vm.words;
+        initial .ne = 0;
+        initial .nb = 0;
+        initial .te = 0;
+        initial .h = cov_hash_init();
+        while i < COV_WORDS;
+        tw = trace.words[i] else #outOfBounds -> 0;
+        cw = if tw == 0 { 0 } else { cov_classify_word(tw) };
+        vw = if cw == 0 { COV_VIRGIN_WORD } else { w[i] else #outOfBounds -> COV_VIRGIN_WORD };
+        step = if cw == 0 { WordScanRes(new_edges: 0, new_buckets: 0, trace_edges: 0, trace_hash: h) } else {
+            scan_word_novelty(i, cw, vw, h)
+        };
+        new_vw = if cw == 0 { vw } else { bitAnd(vw, bitXor(COV_WORD_MASK, cw)) };
+        w' = if cw != 0 && new_vw != vw { w.set(i, new_vw) else #outOfBounds -> w } else { w };
+        ne' = ne + step.new_edges;
+        nb' = nb + step.new_buckets;
+        te' = te + step.trace_edges;
+        h' = step.trace_hash;
+    };
+    VirginUpdate(
+        virgin: VirginMap(
+            words: res.w,
+            discovered_edges: vm.discovered_edges + res.ne,
+            discovered_buckets: vm.discovered_buckets + res.nb,
+        ),
+        report: NoveltyReport(
+            kind: classify_novelty_kind(res.ne, res.nb),
+            new_edges: res.ne,
+            new_buckets: res.nb,
+            trace_edges: res.te,
+            trace_hash: res.h,
+        ),
+    )
+}
+
+/// Returns discovered edge coverage in basis points (`0..10000`, i.e., `100.00% = 10000`).
+cov_coverage_bps(vm: VirginMap) -> int = vm.discovered_edges * 10000 div COV_MAP_SIZE;
+
+/// Creates an empty deterministic `CorpusScheduler` with power schedule `schedule` and PRNG seed.
+sched_new(schedule: PowerSchedule, seed_rng: int) -> CorpusScheduler = CorpusScheduler(
+    seeds: [],
+    schedule:,
+    rng_state: cov_prng_step(if seed_rng <= 0 { 1337 } else { seed_rng }),
+    total_picks: 0,
+    avg_exec_us: 1000,
+    avg_edges: 1,
+);
+
+/// Adds one interesting seed to the scheduler and recomputes corpus-wide average speed and edges.
+sched_add_seed(
+    sc: CorpusScheduler,
+    id: int,
+    exec_us: int,
+    input_len: int,
+    depth: int,
+    report: NoveltyReport,
+    favored: bool,
+) -> CorpusScheduler {
+    eu = if exec_us < 1 { 1 } else { exec_us };
+    il = if input_len < 1 { 1 } else { input_len };
+    dp = if depth < 0 { 0 } else { depth };
+    entry = SeedEntry(
+        id:,
+        exec_us: eu,
+        input_len: il,
+        depth: dp,
+        edge_count: report.trace_edges,
+        new_edges: report.new_edges,
+        fuzz_count: 0,
+        favored:,
+        trace_hash: report.trace_hash,
+    );
+    next_seeds = sc.seeds.push(entry);
+    n = next_seeds.len;
+    sums = loop i {
+        initial .se = 0;
+        initial .scov = 0;
+        while i < n;
+        s = next_seeds[i] else #outOfBounds -> entry;
+        se' = se + s.exec_us;
+        scov' = scov + s.edge_count;
+    };
+    CorpusScheduler(
+        seeds: next_seeds,
+        schedule: sc.schedule,
+        rng_state: sc.rng_state,
+        total_picks: sc.total_picks,
+        avg_exec_us: if sums.se div n < 1 { 1 } else { sums.se div n },
+        avg_edges: if sums.scov div n < 1 { 1 } else { sums.scov div n },
+    )
+}
+
+local empty_seed() -> SeedEntry = SeedEntry(
+    id: -1,
+    exec_us: 1,
+    input_len: 1,
+    depth: 0,
+    edge_count: 0,
+    new_edges: 0,
+    fuzz_count: 0,
+    favored: false,
+    trace_hash: 0,
+);
+
+local avg_fuzz_count(seeds: [SeedEntry]) -> int = if seeds.len == 0 { 0 } else {
+    tot = loop i {
+        initial .sum = 0;
+        while i < seeds.len;
+        s = seeds[i] else #outOfBounds -> empty_seed();
+        sum' = sum + s.fuzz_count;
+    }.sum;
+    tot div seeds.len
+};
+
+local apply_power_schedule(
+    base_e: int,
+    schedule: PowerSchedule,
+    fuzz_count: int,
+    avg_fc: int,
+) -> int = match schedule {
+    #schedExplore -> base_e,
+    #schedFast -> {
+        denom = cov_pow2_small(cov_clamp(fuzz_count, 0, 5));
+        base_e * 2 div denom
+    },
+    #schedCoe -> if fuzz_count > avg_fc { SCHED_MIN_ENERGY } else {
+        boost = cov_pow2_small(cov_clamp(avg_fc - fuzz_count, 0, 3));
+        base_e * boost
+    },
+};
+
+/// Computes deterministic scheduling energy (`10..1600`) for seed at `idx` (`0` if out of range).
+sched_seed_energy(sc: CorpusScheduler, idx: int) -> int {
+    if idx < 0 || idx >= sc.seeds.len { 0 } else {
+        s = sc.seeds[idx] else #outOfBounds -> empty_seed();
+        e1 = if s.exec_us * 2 <= sc.avg_exec_us { SCHED_BASE_ENERGY * 2 } else if s.exec_us
+            <= sc.avg_exec_us { SCHED_BASE_ENERGY * 3 div 2 } else if s.exec_us > sc.avg_exec_us * 4 {
+            SCHED_BASE_ENERGY div 4
+        } else if s.exec_us > sc.avg_exec_us * 2 { SCHED_BASE_ENERGY div 2 } else { SCHED_BASE_ENERGY };
+        e2 = if s.edge_count >= sc.avg_edges * 2 { e1 * 2 } else if s.edge_count >= sc.avg_edges {
+            e1 * 5 div 4
+        } else if s.edge_count * 2 < sc.avg_edges { e1 * 3 div 4 } else { e1 };
+        e3 = if s.depth >= 5 { e2 * 3 div 2 } else if s.depth >= 2 { e2 * 5 div 4 } else { e2 };
+        e4 = if s.new_edges > 0 { e3 * 3 div 2 } else { e3 };
+        e5 = if s.favored { e4 * 2 } else { e4 };
+        e6 = apply_power_schedule(e5, sc.schedule, s.fuzz_count, avg_fuzz_count(sc.seeds));
+        cov_clamp(e6, SCHED_MIN_ENERGY, SCHED_MAX_ENERGY)
+    }
+}
+
+/// Sums scheduling energy across all seeds in `sc`.
+sched_total_energy(sc: CorpusScheduler) -> int = loop i {
+    initial .tot = 0;
+    while i < sc.seeds.len;
+    tot' = tot + sched_seed_energy(sc, i);
+}.tot;
+
+/// Returns index of the highest-energy seed (deterministic lowest-index tie-break, `-1` if empty).
+sched_top_seed_index(sc: CorpusScheduler) -> int = if sc.seeds.len == 0 { -1 } else {
+    loop i {
+        initial .best_i = 0;
+        initial .best_e = sched_seed_energy(sc, 0);
+        while i < sc.seeds.len;
+        e = sched_seed_energy(sc, i);
+        (best_i', best_e') = if e > best_e { (i, e) } else { (best_i, best_e) };
+    }.best_i
+};
+
+/// Deterministically selects the next corpus seed weighted by energy and increments its `fuzz_count`.
+sched_next_seed(sc: CorpusScheduler) -> SchedulePick {
+    tot = sched_total_energy(sc);
+    if sc.seeds.len == 0 || tot <= 0 {
+        SchedulePick(scheduler: sc, seed_idx: -1, seed_id: -1, energy: 0, valid: false)
+    } else {
+        nxt_rng = cov_prng_step(sc.rng_state);
+        roll = nxt_rng mod tot;
+        picked = loop i {
+            initial .acc = 0;
+            initial .chosen = sc.seeds.len - 1;
+            initial .ce = sched_seed_energy(sc, sc.seeds.len - 1);
+            while i < sc.seeds.len && acc <= roll;
+            e = sched_seed_energy(sc, i);
+            acc' = acc + e;
+            (chosen', ce') = if acc' > roll { (i, e) } else { (chosen, ce) };
+        };
+        old = sc.seeds[picked.chosen] else #outOfBounds -> empty_seed();
+        upd = SeedEntry(
+            id: old.id,
+            exec_us: old.exec_us,
+            input_len: old.input_len,
+            depth: old.depth,
+            edge_count: old.edge_count,
+            new_edges: old.new_edges,
+            fuzz_count: old.fuzz_count + 1,
+            favored: old.favored,
+            trace_hash: old.trace_hash,
+        );
+        next_seeds = sc.seeds.set(picked.chosen, upd) else #outOfBounds -> sc.seeds;
+        next_sc = CorpusScheduler(
+            seeds: next_seeds,
+            schedule: sc.schedule,
+            rng_state: nxt_rng,
+            total_picks: sc.total_picks + 1,
+            avg_exec_us: sc.avg_exec_us,
+            avg_edges: sc.avg_edges,
+        );
+        SchedulePick(
+            scheduler: next_sc,
+            seed_idx: picked.chosen,
+            seed_id: old.id,
+            energy: picked.ce,
+            valid: true,
+        )
+    }
+}
