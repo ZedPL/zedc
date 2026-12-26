@@ -1,0 +1,413 @@
+//! Standalone V12 SROA Non-Escaping Record/Tuple/Struct Unboxing Pass (`PortCaps = []`).
+//!
+//! Replaces non-escaping `s1_box_alloc` and `s1_pair_new` allocations accessed exclusively via constant-index
+//! `box_get`/`box_set` (or word-aligned typed loads/stores) with scalar SSA vregs and eliminates dead
+//! allocations, updates, reads, and balanced RC ops. Preserves `ir_validate` and Perceus `rc_balance`, and
+//! skips `@cryptosafe` functions verbatim.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_inst_dominates};
+import ir_validate.{ir_build_block_map, ir_validate};
+import stage1_driver.ir_opt_rc_coalesce.{rc_count_uses, rc_ext_name, rc_inst_uses_vreg};
+import stage1_driver.ir_opt_v11_beyond_perceus_helpers.{bp_is_c64, bp_unary_ext_arg, bp_verify_rc_balance};
+import stage1_driver.ir_opt_v11_sroa_fip_helpers.{sf_build_rc_taint, sf_mark_idxs, sf_rebuild_compact};
+
+/// Symbolic pass bounds and allocation-kind tags (no bare magic numbers).
+local V12_K = {
+    #max_fields -> 16,
+    #word_bytes -> 8,
+    #max_steps -> 32,
+    #kind_none -> 0,
+    #kind_alloc -> 1,
+    #kind_pair -> 2,
+    #pair_words -> 2,
+};
+
+/// Rewrite summary counters returned by the V12 SROA record/tuple unboxing pass.
+struct V12SroaRecordUnboxStats {
+    records_unboxed: int,
+    pairs_unboxed: int,
+    box_gets_eliminated: int,
+    box_sets_eliminated: int,
+    rc_ops_eliminated: int,
+    fns_skipped_cryptosafe: int,
+    fail_closed_reverts: int,
+}
+
+/// Returns a zeroed [V12SroaRecordUnboxStats] record.
+v12_sroa_record_unbox_stats_zero() -> V12SroaRecordUnboxStats = V12SroaRecordUnboxStats(
+    records_unboxed: 0,
+    pairs_unboxed: 0,
+    box_gets_eliminated: 0,
+    box_sets_eliminated: 0,
+    rc_ops_eliminated: 0,
+    fns_skipped_cryptosafe: 0,
+    fail_closed_reverts: 0,
+);
+
+/// Component-wise sum of two [V12SroaRecordUnboxStats] records.
+local stats_add(
+    a: V12SroaRecordUnboxStats,
+    b: V12SroaRecordUnboxStats,
+) -> V12SroaRecordUnboxStats = V12SroaRecordUnboxStats(
+    records_unboxed: a.records_unboxed + b.records_unboxed,
+    pairs_unboxed: a.pairs_unboxed + b.pairs_unboxed,
+    box_gets_eliminated: a.box_gets_eliminated + b.box_gets_eliminated,
+    box_sets_eliminated: a.box_sets_eliminated + b.box_sets_eliminated,
+    rc_ops_eliminated: a.rc_ops_eliminated + b.rc_ops_eliminated,
+    fns_skipped_cryptosafe: a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+    fail_closed_reverts: a.fail_closed_reverts + b.fail_closed_reverts,
+);
+
+/// Mutable scan state while tracing one non-escaping record/pair allocation chain.
+local struct UnboxScan {
+    ok: bool,
+    cur: int,
+    seen_rc: bool,
+    chain: [int],
+    prev: [int],
+    sv: [int],
+    st: [int],
+    sdef: [int],
+    lds: [int],
+    lvs: [int],
+    sts: [int],
+    rcs: [int],
+    al: [int],
+    dl: [int],
+    ndrp: int,
+}
+
+/// Returns `true` iff `call_args[idx]` is a constant `i64` zero.
+local is_const_zero(f: IrFunc, idx: int) -> bool = bp_is_c64(f, gi(f.call_args, idx, -1))
+    && gi(f.imm, gi(f.call_args, idx, -1), -1) == 0;
+
+/// Returns `true` iff [v] appears in array [xs].
+local has_vreg(xs: [int], v: int) -> bool = loop k {
+    initial .hit = false;
+    while k < xs.len && !hit;
+    hit' = gi(xs, k, -1) == v;
+}.hit;
+
+/// Returns `true` iff instruction [j] uses any vreg listed in [xs].
+local uses_any(f: IrFunc, j: int, xs: [int]) -> bool = loop k {
+    initial .hit = false;
+    while k < xs.len && !hit;
+    hit' = rc_inst_uses_vreg(f, j, gi(xs, k, -1));
+}.hit;
+
+/// Returns slot index `0..<nw` for aligned byte offset [d], or `-1` when out of range or unaligned.
+local slot_of_off(d: int, nw: int) -> int {
+    sl = d div V12_K[#word_bytes];
+    if d >= 0 && sl * V12_K[#word_bytes] == d && sl < nw then sl else -1
+}
+
+/// Returns `true` iff vreg [v] is a non-secret, non-RC/BigInt-tainted scalar matching optional [exp_ty].
+local ok_scalar_val(f: IrFunc, tn: [int], v: int, exp_ty: int) -> bool {
+    ty = gi(f.types, v, -1);
+    ok_ty = (exp_ty < 0 || ty == exp_ty) && (ty == TY[#f64] || ty == TY[#i64] && gi(tn, v, 1) == 0);
+    v >= 0 && v < f.ops.len && gi(f.secret, v, 0) == 0 && ok_ty
+}
+
+/// Matches pure-scalar `s1_box_alloc*` and `s1_pair_new`/`s1_box_pair*` allocations at [i].
+local match_alloc(f: IrFunc, fc: int, en: [Utf8String], i: int) -> (int, int) {
+    (op, cs, cl) = (gi(f.ops, i, -1), gi(f.a1, i, 0), gi(f.a2, i, 0));
+    nm = if op == IR[#call] && gi(f.secret, i, 0) == 0 && cl >= 1 && cs >= 0 && cs + cl <= f.call_args.len {
+        rc_ext_name(en, fc, gi(f.a0, i, -1))
+    } else { "" };
+    if nm == "" { (V12_K[#kind_none], 0) } else if (nm == "s1_pair_new" || nm == "s1_box_pair") && cl == 2 {
+        (V12_K[#kind_pair], V12_K[#pair_words])
+    } else if nm == "s1_box_pair_rc" && cl == 3 && is_const_zero(f, cs + 2) {
+        (V12_K[#kind_pair], V12_K[#pair_words])
+    } else {
+        a0 = gi(f.call_args, cs, -1);
+        nw = gi(f.imm, a0, 0);
+        ba = nm == "s1_box_alloc"
+            || nm == "s1_alloc_box"
+            || nm == "s1_alloc_struct"
+            || nm == "s1_alloc_tuple";
+        ok_a = bp_is_c64(f, a0)
+            && nw >= 1
+            && nw <= V12_K[#max_fields]
+            && (ba && cl == 1
+                || ba && cl == 2 && is_const_zero(f, cs + 1)
+                || nm == "s1_box_alloc_rc"
+                    && cl == 3
+                    && is_const_zero(f, cs + 1)
+                    && is_const_zero(f, cs + 2));
+        if ok_a then (V12_K[#kind_alloc], nw) else (V12_K[#kind_none], 0)
+    }
+}
+
+/// Initializes `(ok, sv, st, sdef)` for allocation [av] of kind [kind] and width [nw].
+local init_slots(f: IrFunc, tn: [int], av: int, kind: int, nw: int) -> (bool, [int], [int], [int]) = if kind
+    != V12_K[#kind_pair] { (true, fill_ints(nw, -1), fill_ints(nw, -1), fill_ints(nw, -1)) } else {
+    cs = gi(f.a1, av, 0);
+    (v0, v1) = (gi(f.call_args, cs, -1), gi(f.call_args, cs + 1, -1));
+    ok0 = v0 != av && v1 != av && ok_scalar_val(f, tn, v0, -1) && ok_scalar_val(f, tn, v1, -1);
+    if !ok0 { (false, [], [], []) } else {
+        (true, [v0, v1], [gi(f.types, v0, TY[#i64]), gi(f.types, v1, TY[#i64])], [av, av])
+    }
+};
+
+/// Matches constant-index `s1_box_get`/`box_get` or typed `load_i64`/`load_f64` on [bv] at [j].
+local match_box_get(f: IrFunc, fc: int, en: [Utf8String], j: int, bv: int, nw: int) -> (bool, int, int) {
+    (op, u0, u1, u2) = (gi(f.ops, j, -1), gi(f.a0, j, -1), gi(f.a1, j, -1), gi(f.a2, j, -1));
+    if (op == IR[#load_i64] || op == IR[#load_f64]) && u0 == bv {
+        sl = slot_of_off(gi(f.imm, j, -1), nw);
+        ty = if op == IR[#load_f64] then TY[#f64] else TY[#i64];
+        if sl >= 0 then (true, sl, ty) else (false, -1, -1)
+    } else if op == IR[#call] && u2 == 2 && u1 >= 0 && u1 + 2 <= f.call_args.len {
+        nm = rc_ext_name(en, fc, u0);
+        iv = gi(f.call_args, u1 + 1, -1);
+        k = gi(f.imm, iv, -1);
+        ok_g = (nm == "s1_box_get" || nm == "box_get")
+            && gi(f.call_args, u1, -1) == bv
+            && bp_is_c64(f, iv)
+            && k >= 0
+            && k < nw;
+        if ok_g then (true, k, gi(f.types, j, TY[#i64])) else (false, -1, -1)
+    } else { (false, -1, -1) }
+}
+
+/// Matches constant-index `s1_box_set`/`box_set` or typed `store_i64`/`store_f64` on [bv] at [j]. Returns
+/// `(ok, slot, val_vreg, exp_ty, is_call)`.
+local match_box_set(f: IrFunc, fc: int, en: [Utf8String], j: int, bv: int, nw: int) -> (
+    bool,
+    int,
+    int,
+    int,
+    bool,
+) {
+    (op, u0, u1, u2) = (gi(f.ops, j, -1), gi(f.a0, j, -1), gi(f.a1, j, -1), gi(f.a2, j, -1));
+    if (op == IR[#store_i64] || op == IR[#store_f64]) && u0 == bv && u1 != bv {
+        sl = slot_of_off(gi(f.imm, j, -1), nw);
+        ty = if op == IR[#store_f64] then TY[#f64] else TY[#i64];
+        if sl >= 0 then (true, sl, u1, ty, false) else (false, -1, -1, -1, false)
+    } else if op == IR[#call] && (u2 == 3 || u2 == 4) && u1 >= 0 && u1 + u2 <= f.call_args.len {
+        nm = rc_ext_name(en, fc, u0);
+        is_nm = (nm == "s1_box_set" || nm == "box_set") && gi(f.call_args, u1, -1) == bv;
+        nw_ok = u2 == 3
+            || bp_is_c64(f, gi(f.call_args, u1 + 1, -1)) && gi(f.imm, gi(f.call_args, u1 + 1, -1), -1) == nw;
+        iv = gi(f.call_args, u1 + (if u2 == 4 then 2 else 1), -1);
+        vv = gi(f.call_args, u1 + (if u2 == 4 then 3 else 2), -1);
+        k = gi(f.imm, iv, -1);
+        ok_s = is_nm && nw_ok && bp_is_c64(f, iv) && k >= 0 && k < nw && vv >= 0 && vv != bv;
+        if ok_s then (true, k, vv, -1, true) else (false, -1, -1, -1, false)
+    } else { (false, -1, -1, -1, false) }
+}
+
+/// Returns RC delta (`-1` drop, `1` dup, `0` other) for an unused RC call on [v] at [j].
+local rc_delta(f: IrFunc, fc: int, en: [Utf8String], us: [int], j: int, v: int) -> int = if gi(us, j, 1)
+    != 0 { 0 } else if bp_unary_ext_arg(f, fc, en, j, "s1_rc_drop") == v { -1 } else if bp_unary_ext_arg(
+    f,
+    fc,
+    en,
+    j,
+    "s1_rc_dup",
+)
+    == v { 1 } else { 0 };
+
+/// Applies one verified `box_get`/`load` on `s.cur` at instruction [j].
+local apply_get(f: IrFunc, vb: [int], dom: DomTree, s: UnboxScan, j: int, sl: int, ty: int) -> UnboxScan {
+    (val, sdi) = (gi(s.sv, sl, -1), gi(s.sdef, sl, -1));
+    ok_g = val >= 0
+        && gi(s.st, sl, -1) == ty
+        && gi(f.types, j, -1) == ty
+        && ir_dom_inst_dominates(dom, vb, sdi, j);
+    if !ok_g { s with { ok = false } } else {
+        s with { lds = s.lds.push(j), lvs = s.lvs.push(val), al = si(s.al, j, val) }
+    }
+}
+
+/// Applies one verified in-block `box_set`/`store` on `s.cur` at instruction [j].
+local apply_set(
+    f: IrFunc,
+    tn: [int],
+    us: [int],
+    s: UnboxScan,
+    j: int,
+    sl: int,
+    vv: int,
+    exp_ty: int,
+    is_call: bool,
+) -> UnboxScan {
+    rv = if vv >= 0 && vv < s.al.len && gi(s.al, vv, -1) >= 0 then gi(s.al, vv, -1) else vv;
+    ok_v = !has_vreg(s.chain, rv) && ok_scalar_val(f, tn, rv, exp_ty);
+    is_func = is_call && gi(us, j, 0) > 0;
+    if !ok_v || is_func && s.seen_rc { s with { ok = false } } else {
+        ty = if exp_ty >= 0 then exp_ty else gi(f.types, rv, TY[#i64]);
+        s with {
+            cur = if is_func then j else s.cur,
+            chain = if is_func then s.chain.push(j) else s.chain,
+            prev = if is_func then s.prev.push(s.cur) else s.prev,
+            sv = si(s.sv, sl, rv),
+            st = si(s.st, sl, ty),
+            sdef = si(s.sdef, sl, j),
+            sts = s.sts.push(j),
+        }
+    }
+}
+
+/// Applies one verified RC op (`s1_rc_dup` or `s1_rc_drop`) with delta [rd] at [j].
+local apply_rc(s: UnboxScan, j: int, rd: int) -> UnboxScan = s with {
+    seen_rc = true,
+    rcs = s.rcs.push(j),
+    dl = si(s.dl, j, rd),
+    ndrp = s.ndrp + (if rd < 0 then 1 else 0),
+};
+
+/// Processes one instruction [j] during in-block (`in_blk == true`) or out-of-block scanning.
+local step_scan(
+    f: IrFunc,
+    ctx: (int, [Utf8String], [int], DomTree, [int], [int]),
+    nw: int,
+    in_blk: bool,
+    s: UnboxScan,
+    j: int,
+) -> UnboxScan {
+    (fc, en, vb, dom, us, tn) = ctx;
+    if uses_any(f, j, s.prev) { s with { ok = false } } else if !rc_inst_uses_vreg(f, j, s.cur) {
+        s
+    } else if j <= s.cur || gi(f.secret, j, 0) != 0 { s with { ok = false } } else {
+        (gok, gsl, gty) = match_box_get(f, fc, en, j, s.cur, nw);
+        if gok { apply_get(f, vb, dom, s, j, gsl, gty) } else {
+            (sok, ssl, svv, sty, isc) = if in_blk then match_box_set(f, fc, en, j, s.cur, nw) else (
+                false,
+                -1,
+                -1,
+                -1,
+                false,
+            );
+            if sok { apply_set(f, tn, us, s, j, ssl, svv, sty, isc) } else {
+                rd = rc_delta(f, fc, en, us, j, s.cur);
+                if rd != 0 then apply_rc(s, j, rd) else s with { ok = false }
+            }
+        }
+    }
+}
+
+/// Gates candidate [cand] via `ir_validate`, reverting fail-closed on `#invalidInst` or invalid IR.
+local gate_cand(cur: IrFunc, cand: IrFunc | #invalidInst, st: V12SroaRecordUnboxStats) -> (
+    bool,
+    IrFunc,
+    V12SroaRecordUnboxStats,
+) {
+    rv = v12_sroa_record_unbox_stats_zero() with { fail_closed_reverts = 1 };
+    match cand {
+        #invalidInst -> (false, cur, rv),
+        nf -> if ir_validate(nf) is [int] then (true, nf, st) else (false, cur, rv),
+    }
+}
+
+/// Attempts to unbox one non-escaping record or pair allocation [av] into scalar SSA vregs.
+local try_unbox_alloc(f: IrFunc, ctx: (int, [Utf8String], [int], DomTree, [int], [int]), av: int) -> (
+    bool,
+    IrFunc,
+    V12SroaRecordUnboxStats,
+) {
+    (fc, en, vb, dom, _, tn) = ctx;
+    (kind, nw) = match_alloc(f, fc, en, av);
+    ab = gi(vb, av, -1);
+    (iok, sv0, st0, si0) = if kind != V12_K[#kind_none] && ab >= 0 { init_slots(f, tn, av, kind, nw) } else {
+        (false, [], [], [])
+    };
+    if !iok { (false, f, v12_sroa_record_unbox_stats_zero()) } else {
+        (n, ab_end) = (f.ops.len, gi(f.block_start, ab, 0) + gi(f.block_len, ab, 0));
+        e: [int] = [];
+        s0 = UnboxScan(
+            ok: true,
+            cur: av,
+            seen_rc: false,
+            chain: [av],
+            prev: e,
+            sv: sv0,
+            st: st0,
+            sdef: si0,
+            lds: e,
+            lvs: e,
+            sts: e,
+            rcs: e,
+            al: fill_ints(n, -1),
+            dl: fill_ints(n, 0),
+            ndrp: 0,
+        );
+        s1 = loop k {
+            initial .s = s0;
+            while av + 1 + k < ab_end && s.ok;
+            s' = step_scan(f, ctx, nw, true, s, av + 1 + k);
+        }.s;
+        s2 = loop j {
+            initial .s = s1;
+            while j < n && s.ok;
+            s' = if gi(vb, j, -1) == ab then s else step_scan(f, ctx, nw, false, s, j);
+        }.s;
+        if !(s2.ok && s2.ndrp > 0 && bp_verify_rc_balance(f, dom, s2.cur, ab, s2.cur + 1, s2.dl)) {
+            (false, f, v12_sroa_record_unbox_stats_zero())
+        } else {
+            dd = sf_mark_idxs(
+                sf_mark_idxs(sf_mark_idxs(si(fill_ints(n, 0), av, 1), s2.sts, 1), s2.lds, 1),
+                s2.rcs,
+                1,
+            );
+            ok_st = v12_sroa_record_unbox_stats_zero() with {
+                records_unboxed = if kind == V12_K[#kind_alloc] then 1 else 0,
+                pairs_unboxed = if kind == V12_K[#kind_pair] then 1 else 0,
+                box_gets_eliminated = s2.lds.len,
+                box_sets_eliminated = s2.sts.len,
+                rc_ops_eliminated = s2.rcs.len,
+            };
+            gate_cand(f, sf_rebuild_compact(f, dd, s2.al), ok_st)
+        }
+    }
+}
+
+/// Runs V12 SROA non-escaping record/tuple/struct unboxing to fixed point on [fn] with function offset [fc].
+run_ir_opt_v12_sroa_record_unbox_fc(fn: IrFunc, fc: int, exts: [Utf8String]) -> (
+    IrFunc,
+    V12SroaRecordUnboxStats,
+) = if fn.cryptosafe {
+    (fn, v12_sroa_record_unbox_stats_zero() with { fns_skipped_cryptosafe = 1 })
+} else if fn.ops.len == 0 || fn.num_blocks <= 0 || !(ir_validate(fn) is [int]) {
+    (fn, v12_sroa_record_unbox_stats_zero())
+} else {
+    fp = loop step {
+        initial .cur = fn;
+        initial .tot = v12_sroa_record_unbox_stats_zero();
+        initial .go = true;
+        while step < V12_K[#max_steps] && go;
+        (vbm, dm) = (ir_build_block_map(cur), ir_build_dom_tree(cur));
+        if !(vbm is [int]) || !(dm is DomTree) {
+            go' = false;
+        } else {
+            ctx = (fc, exts, vbm, dm, rc_count_uses(cur), sf_build_rc_taint(cur, fc, exts));
+            hit = loop i {
+                initial .fd = false;
+                initial .nf = cur;
+                initial .st = v12_sroa_record_unbox_stats_zero();
+                while i < cur.ops.len && !fd;
+                if gi(cur.ops, i, -1) == IR[#call] {
+                    (o1, f1, s1) = try_unbox_alloc(cur, ctx, i);
+                    (fd', nf', st') = (o1, f1, stats_add(st, s1));
+                };
+            };
+            (cur', tot', go') = (hit.nf, stats_add(tot, hit.st), hit.fd);
+        };
+    };
+    (fp.cur, fp.tot)
+};
+
+/// Runs V12 SROA non-escaping record/tuple/struct unboxing on [fn] (0-based [exts]), returning stats.
+run_ir_opt_v12_sroa_record_unbox_with_stats(fn: IrFunc, exts: [Utf8String]) -> (
+    IrFunc,
+    V12SroaRecordUnboxStats,
+) = run_ir_opt_v12_sroa_record_unbox_fc(fn, 0, exts);
+
+/// Runs V12 SROA non-escaping record/tuple/struct unboxing on [fn] (0-based [exts]), returning optimized IR.
+run_ir_opt_v12_sroa_record_unbox(fn: IrFunc, exts: [Utf8String]) -> IrFunc {
+    (out, _) = run_ir_opt_v12_sroa_record_unbox_fc(fn, 0, exts);
+    out
+}

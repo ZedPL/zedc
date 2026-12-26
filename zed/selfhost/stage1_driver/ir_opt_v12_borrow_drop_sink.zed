@@ -1,0 +1,475 @@
+//! Beyond-Perceus V12 Borrow-Window Drop Sinking & Dup-Drop Elision (`PortCaps = []`).
+//!
+//! Computes per-block RC liveness, elides balanced inner read-only `s1_rc_dup`/`s1_rc_drop` borrow windows,
+//! cancels split dead-branch drops, and sinks dead-branch drops across CFG splits (skipping `@cryptosafe`).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, fits_i32, gi, si};
+import ir.{IR, IrFunc, TY, ir_is_call, ir_is_term, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_block_term_targets, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_validate};
+import lower_bigint.{IR_RC_DROP_INLINE, IR_RC_DUP_INLINE};
+import stage1_driver.ir_opt_v11_beyond_perceus_helpers.{
+    bp_count_uses,
+    bp_ext_name,
+    bp_find_ext,
+    bp_inst_uses,
+    bp_is_ro_runtime,
+    bp_live_after_masked,
+    bp_slice_cnt,
+    bp_unary_ext_arg,
+};
+
+local V12_K = { #max_window -> 64, #max_steps -> 24, #max_sinks -> 16 };
+
+local struct V12Ctx { fc: int, en: [Utf8String], dup_s: int, drp_s: int }
+
+/// Aggregate rewrite statistics returned by the Beyond-Perceus V12 borrow-window & drop-sinking pass.
+struct V12BorrowDropSinkStats {
+    borrow_windows_elided: int,
+    split_dead_drops_elided: int,
+    dups_sunk: int,
+    drops_sunk: int,
+    dups_elided: int,
+    drops_elided: int,
+    skipped_cryptosafe: bool,
+}
+
+/// Returns a zeroed [V12BorrowDropSinkStats] record with [skipped_cs] recorded.
+v12_bds_stats_zero(skipped_cs: bool) -> V12BorrowDropSinkStats = V12BorrowDropSinkStats(
+    borrow_windows_elided: 0,
+    split_dead_drops_elided: 0,
+    dups_sunk: 0,
+    drops_sunk: 0,
+    dups_elided: 0,
+    drops_elided: 0,
+    skipped_cryptosafe: skipped_cs,
+);
+
+/// Computes exact per-block backward liveness `(live_in, live_out)` (`0`/`1` per block) for SSA vreg [v].
+v12_compute_vreg_liveness(fn: IrFunc, vb: [int], v: int) -> ([int], [int]) {
+    nb = fn.num_blocks;
+    if nb <= 0 || v < 0 || v >= fn.ops.len {
+        return ([], []);
+    };
+    (db, is_p) = (gi(vb, v, -1), gi(fn.ops, v, -1) == IR[#param]);
+    has_u = for b in 0..<nb {
+        (bs, bl) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+        if loop k {
+            initial .h = false;
+            while k < bl && !h;
+            h' = bp_inst_uses(fn, bs + k, v);
+        }.h then 1 else 0
+    };
+    fp = loop it {
+        initial .li = fill_ints(nb, 0);
+        initial .lo = fill_ints(nb, 0);
+        initial .ch = true;
+        while it <= nb && ch;
+        st = loop k {
+            initial .nli = li;
+            initial .nlo = lo;
+            initial .c = false;
+            while k < nb;
+            b = nb - 1 - k;
+            (_, s0, s1) = ir_dom_block_term_targets(fn, b);
+            ov = if s0 >= 0 && gi(nli, s0, 0) != 0 || s1 >= 0 && gi(nli, s1, 0) != 0 then 1 else 0;
+            iv = if b == db && !is_p { 0 } else if gi(has_u, b, 0) != 0 || ov != 0 { 1 } else { 0 };
+            if ov != gi(nlo, b, 0) || iv != gi(nli, b, 0) {
+                (nli', nlo', c') = (si(nli, b, iv), si(nlo, b, ov), true);
+            };
+        };
+        (li', lo', ch') = (st.nli, st.nlo, st.c);
+    };
+    (fp.li, fp.lo)
+}
+
+local rc_arg(fn: IrFunc, ctx: V12Ctx, us: [int], i: int, nm: Utf8String) -> int = if gi(us, i, 1) == 0 {
+    bp_unary_ext_arg(fn, ctx.fc, ctx.en, i, nm)
+} else { -1 };
+
+local sim_rc(fn: IrFunc, ctx: V12Ctx, us: [int], b: int, s0: int, v: int, c0: int) -> (bool, int) {
+    be = gi(fn.block_start, b, 0) + gi(fn.block_len, b, 0);
+    r = loop k {
+        initial .ok = true;
+        initial .c = c0;
+        while s0 + k < be && ok;
+        idx = s0 + k;
+        d = (if rc_arg(fn, ctx, us, idx, "s1_rc_dup") == v then 1 else 0)
+            - (if rc_arg(fn, ctx, us, idx, "s1_rc_drop") == v then 1 else 0);
+        (ok', c') = (if d != 0 then c >= 1 else !bp_inst_uses(fn, idx, v) || c >= 1, c + d);
+    };
+    (r.ok && r.c >= 0, r.c)
+}
+
+/// Verifies path-wise RC non-negativity, live-use safety, and join-point balance for SSA vreg [v].
+v12_verify_rc_balance(fn: IrFunc, dom: DomTree, fc: int, exts: [Utf8String], v: int, db: int) -> bool {
+    if v < 0 || v >= fn.ops.len || db < 0 || db >= fn.num_blocks {
+        return false;
+    };
+    (ctx, us) = (V12Ctx(fc:, en: exts, dup_s: -1, drp_s: -1), bp_count_uses(fn));
+    (ok0, c0) = sim_rc(fn, ctx, us, db, v + 1, v, 1);
+    if !ok0 { false } else {
+        nb = fn.num_blocks;
+        loop q {
+            initial .ok = true;
+            initial .rin = si(fill_ints(nb, -1), db, 0);
+            initial .rout = si(fill_ints(nb, -1), db, c0);
+            initial .wl = [db];
+            while ok && q < wl.len;
+            cb = gi(wl, q, -1);
+            co = gi(rout, cb, 0);
+            (_, s0, s1) = ir_dom_block_term_targets(fn, cb);
+            st = loop e {
+                initial .o = ok;
+                initial .ri = rin;
+                initial .ro = rout;
+                initial .w = wl;
+                while e < 2 && o;
+                sb = if e == 0 then s0 else s1;
+                if sb >= 0 && sb < nb {
+                    if sb == db || !ir_dom_dominates(dom, db, sb) {
+                        o' = co >= 0;
+                    } else if gi(ri, sb, -1) == -1 {
+                        (ob, cb2) = sim_rc(fn, ctx, us, sb, gi(fn.block_start, sb, 0), v, co);
+                        (o', ri', ro', w') = (ob, si(ri, sb, co), si(ro, sb, cb2), w.push(sb));
+                    } else {
+                        o' = gi(ri, sb, -1) == co;
+                    };
+                };
+            };
+            (ok', rin', rout', wl') = (st.o, st.ri, st.ro, st.w);
+        }.ok
+    }
+}
+
+local inst_ok(fn: IrFunc, ctx: V12Ctx, v: int, i: int, ro: bool) -> bool {
+    op = gi(fn.ops, i, -1);
+    if gi(fn.secret, i, 0) != 0
+        || op == IR[#store_i64]
+        || op == IR[#store_f64]
+        || op == IR[#wipe]
+        || ir_is_term(op) { false } else if !ro {
+        !bp_inst_uses(fn, i, v) && !ir_is_call(op)
+    } else if ir_is_call(op) {
+        op == IR[#call] && bp_is_ro_runtime(bp_ext_name(ctx.en, ctx.fc, gi(fn.a0, i, -1)))
+    } else if !bp_inst_uses(fn, i, v) { true } else if op == IR[#load_i64] || op == IR[#load_f64] {
+        im = gi(fn.imm, i, -16);
+        gi(fn.a0, i, -1) == v && im >= -8 && fits_i32(im)
+    } else { op == IR[#cmp] }
+}
+
+local pred_counts(fn: IrFunc) -> [int] = loop b {
+    initial .pc = fill_ints(fn.num_blocks, 0);
+    while b < fn.num_blocks;
+    (_, s0, s1) = ir_dom_block_term_targets(fn, b);
+    p1 = if s0 >= 0 && s0 < fn.num_blocks then si(pc, s0, gi(pc, s0, 0) + 1) else pc;
+    pc' = if s1 >= 0 && s1 < fn.num_blocks then si(p1, s1, gi(p1, s1, 0) + 1) else p1;
+}.pc;
+
+local map_sl(dst: [int], src: [int], lm: [int], s: int, l: int) -> [int] = loop k {
+    initial .o = dst;
+    while k < l;
+    o' = o.push(gi(lm, gi(src, s + k, -1), -1));
+}.o;
+
+local emit_mapped(fn: IrFunc, lm: [int], acc: IrFunc, i: int) -> IrFunc {
+    (op, u0, u1, u2) = (gi(fn.ops, i, 0), gi(fn.a0, i, 0), gi(fn.a1, i, 0), gi(fn.a2, i, 0));
+    (ca, jm) = (ir_uses_call_args(op), op == IR[#jmp]);
+    acc with {
+        ops = acc.ops.push(op),
+        types = acc.types.push(gi(fn.types, i, 0)),
+        a0 = acc.a0.push(if ir_uses_a0(op) then gi(lm, u0, -1) else u0),
+        a1 = acc.a1.push(
+            if ca { if u2 > 0 then acc.call_args.len else 0 } else if jm {
+                if u2 > 0 then acc.phi_dsts.len else 0
+            } else if ir_uses_a1(op) { gi(lm, u1, -1) } else { u1 },
+        ),
+        a2 = acc.a2.push(if ca || jm then u2 else if ir_uses_a2(op) then gi(lm, u2, -1) else u2),
+        imm = acc.imm.push(gi(fn.imm, i, 0)),
+        secret = acc.secret.push(gi(fn.secret, i, 0)),
+        call_args = if ca then map_sl(acc.call_args, fn.call_args, lm, u1, u2) else acc.call_args,
+        phi_dsts = if jm then map_sl(acc.phi_dsts, fn.phi_dsts, lm, u1, u2) else acc.phi_dsts,
+        phi_srcs = if jm then map_sl(acc.phi_srcs, fn.phi_srcs, lm, u1, u2) else acc.phi_srcs,
+    }
+}
+
+local emit_u1(acc: IrFunc, sym: int, av: int, im: int) -> IrFunc = acc with {
+    ops = acc.ops.push(IR[#call]),
+    types = acc.types.push(TY[#i64]),
+    a0 = acc.a0.push(sym),
+    a1 = acc.a1.push(acc.call_args.len),
+    a2 = acc.a2.push(1),
+    imm = acc.imm.push(im),
+    secret = acc.secret.push(0),
+    call_args = acc.call_args.push(av),
+};
+
+local rebuild_ir(fn: IrFunc, dead: [int], ib: [int], iv: int, isym: int, iim: int) -> (IrFunc, [int]) {
+    lm = loop b {
+        initial .m = fill_ints(fn.ops.len, -1);
+        initial .cur = 0;
+        while b < fn.num_blocks;
+        (bs, bl) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+        add = bp_slice_cnt(ib, 0, ib.len, b);
+        st = loop k {
+            initial .mm = m;
+            initial .c = cur;
+            initial .did = false;
+            while k < bl;
+            idx = bs + k;
+            op = gi(fn.ops, idx, -1);
+            (c1, did1) = if !did && op != IR[#param] && op != IR[#block_param] then (c + add, true) else (
+                c,
+                did,
+            );
+            kp = gi(dead, idx, 0) == 0;
+            (mm', c', did') = (if kp then si(mm, idx, c1) else mm, c1 + (if kp then 1 else 0), did1);
+        };
+        (m', cur') = (st.mm, st.c);
+    }.m;
+    z: [int] = [];
+    ef = fn with {
+        block_start = z,
+        block_len = z,
+        ops = z,
+        types = z,
+        a0 = z,
+        a1 = z,
+        a2 = z,
+        imm = z,
+        secret = z,
+        call_args = z,
+        phi_dsts = z,
+        phi_srcs = z,
+    };
+    out = loop b {
+        initial .acc = ef;
+        while b < fn.num_blocks;
+        (bs, bl, ns) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0), acc.ops.len);
+        a2 = loop k {
+            initial .a = acc;
+            initial .did = false;
+            while k < bl;
+            idx = bs + k;
+            op = gi(fn.ops, idx, -1);
+            (a1, did1) = if !did && op != IR[#param] && op != IR[#block_param] {
+                ins_a = loop r {
+                    initial .x = a;
+                    while r < ib.len;
+                    x' = if gi(ib, r, -1) == b then emit_u1(x, isym, gi(lm, iv, -1), iim) else x;
+                }.x;
+                (ins_a, true)
+            } else { (a, did) };
+            (a', did') = (if gi(dead, idx, 0) == 0 then emit_mapped(fn, lm, a1, idx) else a1, did1);
+        }.a;
+        acc' = a2 with {
+            block_start = a2.block_start.push(ns),
+            block_len = a2.block_len.push(a2.ops.len - ns),
+        };
+    }.acc;
+    (out, lm)
+}
+
+local verify_cand(c: IrFunc, ctx: V12Ctx, nv: int) -> bool = ir_validate(c) is [int]
+    && match (ir_build_block_map(c), ir_build_dom_tree(c)) {
+        ((vb is [int]), (dm is DomTree)) -> v12_verify_rc_balance(c, dm, ctx.fc, ctx.en, nv, gi(vb, nv, -1)),
+        _ -> false,
+    };
+
+local scan_drop(fn: IrFunc, ctx: V12Ctx, us: [int], s: int, e: int, v: int) -> int = loop k {
+    initial .hit = -1;
+    initial .ok = true;
+    while s + k < e && k <= V12_K[#max_window] && hit < 0 && ok;
+    idx = s + k;
+    if rc_arg(fn, ctx, us, idx, "s1_rc_drop") == v {
+        hit' = idx;
+    } else if !inst_ok(fn, ctx, v, idx, true) {
+        ok' = false;
+    };
+}.hit;
+
+local excl_br(fn: IrFunc, pc: [int], b: int) -> (int, int, int) {
+    ti = gi(fn.block_start, b, 0) + gi(fn.block_len, b, 0) - 1;
+    (s0, s1) = if ti >= 0 && gi(fn.ops, ti, -1) == IR[#br_if] {
+        (gi(fn.a1, ti, -1), gi(fn.a2, ti, -1))
+    } else { (-1, -1) };
+    if s0 >= 0 && s1 >= 0 && s0 != s1 && gi(pc, s0, 0) == 1 && gi(pc, s1, 0) == 1 { (ti, s0, s1) } else {
+        (-1, -1, -1)
+    }
+}
+
+local tail_ok(fn: IrFunc, ctx: V12Ctx, v: int, s: int, e: int, ro: bool) -> bool = e - s <= V12_K[#max_window]
+    && loop k {
+        initial .ok = true;
+        while s + k < e && ok;
+        ok' = inst_ok(fn, ctx, v, s + k, ro);
+    }.ok;
+
+local step_borrow(cur: IrFunc, ctx: V12Ctx, vb: [int], dom: DomTree) -> (bool, IrFunc) {
+    (n, us) = (cur.ops.len, bp_count_uses(cur));
+    h = loop di {
+        initial .found = false;
+        initial .nf = cur;
+        while di < n && !found;
+        v = rc_arg(cur, ctx, us, di, "s1_rc_dup");
+        b = if v >= 0 && gi(cur.secret, v, 0) == 0 then gi(vb, di, -1) else -1;
+        be = if b >= 0 then gi(cur.block_start, b, 0) + gi(cur.block_len, b, 0) else 0;
+        dri = if b >= 0 && v12_verify_rc_balance(cur, dom, ctx.fc, ctx.en, v, gi(vb, v, -1)) {
+            scan_drop(cur, ctx, us, di + 1, be, v)
+        } else { -1 };
+        if dri >= 0 {
+            (cand, lm) = rebuild_ir(cur, si(si(fill_ints(n, 0), di, 1), dri, 1), [], -1, -1, 0);
+            if verify_cand(cand, ctx, gi(lm, v, -1)) {
+                (found', nf') = (true, cand);
+            };
+        };
+    };
+    (h.found, h.nf)
+}
+
+local step_split_dup(cur: IrFunc, ctx: V12Ctx, vb: [int], dom: DomTree) -> (bool, IrFunc, int, int, int) {
+    (n, us, pc) = (cur.ops.len, bp_count_uses(cur), pred_counts(cur));
+    h = loop di {
+        initial .found = false;
+        initial .nf = cur;
+        initial .r = (0, 0, 0);
+        while di < n && !found;
+        v = rc_arg(cur, ctx, us, di, "s1_rc_dup");
+        b = if v >= 0 && gi(cur.secret, v, 0) == 0 then gi(vb, di, -1) else -1;
+        (ti, s0, s1) = if b >= 0 then excl_br(cur, pc, b) else (-1, -1, -1);
+        if ti >= 0
+            && tail_ok(cur, ctx, v, di + 1, ti, true)
+            && v12_verify_rc_balance(cur, dom, ctx.fc, ctx.en, v, gi(vb, v, -1)) {
+            (bs0, bs1) = (gi(cur.block_start, s0, 0), gi(cur.block_start, s1, 0));
+            r0 = scan_drop(cur, ctx, us, bs0, bs0 + gi(cur.block_len, s0, 0), v);
+            r1 = scan_drop(cur, ctx, us, bs1, bs1 + gi(cur.block_len, s1, 0), v);
+            d0 = if r0 >= 0 && !bp_live_after_masked(cur, vb, s0, r0, v, []) then r0 else -1;
+            d1 = if r1 >= 0 && !bp_live_after_masked(cur, vb, s1, r1, v, []) then r1 else -1;
+            if d0 >= 0 || d1 >= 0 {
+                both = d0 >= 0 && d1 >= 0;
+                (dr_i, lb) = if d0 >= 0 then (d0, s1) else (d1, s0);
+                dd0 = si(si(fill_ints(n, 0), di, 1), dr_i, 1);
+                dd = if both then si(dd0, d1, 1) else dd0;
+                ib = if both then [] else [lb];
+                (cand, lm) = rebuild_ir(cur, dd, ib, v, ctx.dup_s, IR_RC_DUP_INLINE);
+                if verify_cand(cand, ctx, gi(lm, v, -1)) {
+                    (found', nf', r') = (true, cand, if both then (2, 0, 1) else (1, 1, 0));
+                };
+            };
+        };
+    };
+    (h.found, h.nf, h.r[0], h.r[1], h.r[2])
+}
+
+local step_sink_drop(cur: IrFunc, ctx: V12Ctx, vb: [int], dom: DomTree) -> (bool, IrFunc) {
+    (n, us, pc) = (cur.ops.len, bp_count_uses(cur), pred_counts(cur));
+    h = loop dri {
+        initial .found = false;
+        initial .nf = cur;
+        while dri < n && !found;
+        v = rc_arg(cur, ctx, us, dri, "s1_rc_drop");
+        b = if v >= 0 && gi(cur.secret, v, 0) == 0 then gi(vb, dri, -1) else -1;
+        (ti, s0, s1) = if b >= 0 then excl_br(cur, pc, b) else (-1, -1, -1);
+        if ti >= 0 && tail_ok(cur, ctx, v, dri + 1, ti, false) {
+            (li, _) = v12_compute_vreg_liveness(cur, vb, v);
+            if gi(li, s0, 1) == 0
+                && gi(li, s1, 1) == 0
+                && v12_verify_rc_balance(cur, dom, ctx.fc, ctx.en, v, gi(vb, v, -1)) {
+                (cand, lm) = rebuild_ir(
+                    cur,
+                    si(fill_ints(n, 0), dri, 1),
+                    [s0, s1],
+                    v,
+                    ctx.drp_s,
+                    IR_RC_DROP_INLINE,
+                );
+                if verify_cand(cand, ctx, gi(lm, v, -1)) {
+                    (found', nf') = (true, cand);
+                };
+            };
+        };
+    };
+    (h.found, h.nf)
+}
+
+/// Runs V12 borrow-window elision and dead-branch drop sinking on [fn] (`fn_cnt`, [exts]) with stats.
+run_ir_opt_v12_borrow_drop_sink_with_stats_fc(fn: IrFunc, fn_cnt: int, exts: [Utf8String]) -> (
+    IrFunc,
+    V12BorrowDropSinkStats,
+) {
+    if fn.cryptosafe || fn.ops.len == 0 || fn.num_blocks <= 0 || !(ir_validate(fn) is [int]) {
+        return (fn, v12_bds_stats_zero(fn.cryptosafe));
+    };
+    ctx = V12Ctx(
+        fc: fn_cnt,
+        en: exts,
+        dup_s: bp_find_ext(exts, fn_cnt, "s1_rc_dup"),
+        drp_s: bp_find_ext(exts, fn_cnt, "s1_rc_drop"),
+    );
+    st = loop step {
+        initial .cur = fn;
+        initial .bw = 0;
+        initial .sde = 0;
+        initial .dus = 0;
+        initial .sdu = 0;
+        initial .drs = 0;
+        initial .go = true;
+        while step < V12_K[#max_steps] && go;
+        match (ir_build_block_map(cur), ir_build_dom_tree(cur)) {
+            ((vb is [int]), (dom is DomTree)) -> {
+                (ok1, f1) = step_borrow(cur, ctx, vb, dom);
+                (ok2, f2, a, b2, c) = if !ok1 && ctx.dup_s >= 0 then step_split_dup(cur, ctx, vb, dom) else (
+                    false,
+                    cur,
+                    0,
+                    0,
+                    0,
+                );
+                (ok3, f3) = if !ok1 && !ok2 && ctx.drp_s >= 0 && drs < V12_K[#max_sinks] then step_sink_drop(
+                    cur,
+                    ctx,
+                    vb,
+                    dom,
+                ) else (false, cur);
+                if ok1 {
+                    (cur', bw') = (f1, bw + 1);
+                } else if ok2 {
+                    (cur', sde', dus', sdu') = (f2, sde + a, dus + b2, sdu + c);
+                } else if ok3 {
+                    (cur', drs') = (f3, drs + 1);
+                } else {
+                    go' = false;
+                };
+            },
+            _ -> {
+                go' = false;
+            },
+        };
+    };
+    (
+        st.cur,
+        V12BorrowDropSinkStats(
+            borrow_windows_elided: st.bw,
+            split_dead_drops_elided: st.sde,
+            dups_sunk: st.dus,
+            drops_sunk: st.drs,
+            dups_elided: st.bw + st.sdu,
+            drops_elided: st.bw + st.sde,
+            skipped_cryptosafe: false,
+        ),
+    )
+}
+
+/// Runs V12 borrow-window elision and dead-branch drop sinking on standalone [fn] (`fn_cnt = 0`) with stats.
+run_ir_opt_v12_borrow_drop_sink_with_stats(fn: IrFunc, exts: [Utf8String]) -> (
+    IrFunc,
+    V12BorrowDropSinkStats,
+) = run_ir_opt_v12_borrow_drop_sink_with_stats_fc(fn, 0, exts);
+
+/// Runs V12 borrow-window elision and dead-branch drop sinking on [fn] using [exts] (skips `@cryptosafe`).
+run_ir_opt_v12_borrow_drop_sink(
+    fn: IrFunc,
+    exts: [Utf8String],
+) -> IrFunc = run_ir_opt_v12_borrow_drop_sink_with_stats(fn, exts)[0];
