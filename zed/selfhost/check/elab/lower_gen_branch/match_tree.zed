@@ -1,0 +1,226 @@
+//! Iterative `match` decision-chain lowering with linear port-token threading for `lower_gen_branch`.
+//!
+//! Mirrors: crates/zed-check/src/elab/lower_gen_branch.rs (ZED-024 match-arm port threading)
+
+import span.types.{Span};
+import syntax.ast.expr_ops.{MatchArm};
+import syntax.ast.ids.{ExprId};
+import types.arena_node.{TypeId};
+import zir.facts.{EdgeFact, edge_fact_typed};
+import zir.ir_ids.{RegionId, ValueId};
+import check.elab.block_elab.stdio_push.{emit_multi_gamma_with_ports, inherit_parent_port_states};
+import check.elab.lower_expr_pat.{emit_pat_predicate};
+import check.elab.lower_expr_pat_bind.{bind_pat_value};
+import check.elab.lower_expr_pat_pred.{emit_zir_pat_and};
+import check.elab.lower_expr_step.{
+    ZirLowerer,
+    zir_create_region,
+    zir_emit_prim,
+    zir_rollback_scope,
+    zir_scope_mark,
+    zir_set_region_results,
+};
+import check.elab.lower_gen_branch.helpers.{GenIfFrame, GenMatchFrame, MatchTreePhase, emit_gamma_for_if};
+import check.s4_core.util.{get_int_or};
+
+/// Sentinel invalid ZIR region or value handle.
+local INVALID_ID = -1;
+
+/// Action returned by `match_tree` helpers back to `lower_gen_branch` without circular imports.
+type MatchStep = #evalExpr(ExprId) | #enterNode(ExprId, [ValueId]) | #done([ValueId]);
+
+/// Constructs a fresh [GenMatchFrame] positioned to evaluate `scrut_expr` in `ctx.cur_region`.
+gen_match_frame_new(
+    ctx: ZirLowerer,
+    entry_vals: [ValueId],
+    scrut_expr: ExprId,
+    arms: [MatchArm],
+) -> GenMatchFrame = GenMatchFrame(
+    parent: ctx.cur_region,
+    cur_owner: ctx.cur_region,
+    entry_vals:,
+    scrut_expr:,
+    scrut_val: 0,
+    arms:,
+    arm_idx: 0,
+    arm_mark: zir_scope_mark(ctx),
+    br_hit: INVALID_ID,
+    br_miss: INVALID_ID,
+    gammas: [],
+    phase: #scrut,
+);
+
+/// Handles a newly lowered expression value [val] for an active [GenMatchFrame] (`#scrut` or `#armGuard`).
+handle_gen_match_val(
+    ctx: ZirLowerer,
+    mf: GenMatchFrame,
+    val: ValueId,
+    default_vals: [ValueId],
+    facts: [EdgeFact],
+    span: Span,
+) -> (ZirLowerer, GenMatchFrame | #none, MatchStep) = match mf.phase {
+    #scrut -> open_match_arm(ctx, mf with { scrut_val = val }, default_vals, facts, span),
+    #armGuard(pat_pred) -> {
+        c1 = zir_rollback_scope(ctx, mf.arm_mark);
+        (c2, joined) = emit_zir_pat_and(c1, pat_pred, val, span);
+        enter_match_arm_body(c2, mf, joined, span)
+    },
+    #armBody -> (ctx, mf, #done(mf.entry_vals)),
+};
+
+/// Completes the active arm body of [mf], advances to the next arm, or unwinds all `Gamma` merges.
+step_gen_match_frame(
+    ctx: ZirLowerer,
+    mf: GenMatchFrame,
+    arm_vals: [ValueId],
+    default_vals: [ValueId],
+    facts: [EdgeFact],
+    span: Span,
+) -> (ZirLowerer, GenMatchFrame | #none, MatchStep) = match mf.phase {
+    #armBody -> {
+        c1 = zir_rollback_scope(zir_set_region_results(ctx, mf.br_hit, arm_vals), mf.arm_mark);
+        c2 = c1 with { cur_region = mf.br_miss };
+        mf1 = mf with { cur_owner = mf.br_miss, arm_idx = mf.arm_idx + 1 };
+        open_match_arm(c2, mf1, default_vals, facts, span)
+    },
+    _ -> (ctx, mf, #done(arm_vals)),
+};
+
+/// Evaluates the next arm predicate/guard or finishes and unwinds the match `Gamma` chain.
+local open_match_arm(
+    ctx: ZirLowerer,
+    mf: GenMatchFrame,
+    default_vals: [ValueId],
+    facts: [EdgeFact],
+    span: Span,
+) -> (ZirLowerer, GenMatchFrame | #none, MatchStep) {
+    if mf.arm_idx >= mf.arms.len {
+        c1 = zir_set_region_results(ctx, mf.cur_owner, default_vals);
+        (c2, outs) = unwind_match_gammas(c1, mf, facts, span);
+        (c2 with { cur_region = mf.parent }, #none, #done(outs))
+    } else {
+        arm = mf.arms[mf.arm_idx];
+        (c1, pat_pred) = emit_pat_predicate(ctx, arm.pat, mf.scrut_val, span);
+        match arm.guard {
+            #none -> enter_match_arm_body(c1, mf, pat_pred, span),
+            g_expr -> {
+                mark = zir_scope_mark(c1);
+                scrut_ty = c1.typed.expr_types.get(mf.scrut_expr) else #notFound -> @sentinel TypeId(raw: 0);
+                c2 = bind_pat_value(c1, arm.pat, mf.scrut_val, scrut_ty, span);
+                mf1 = mf with { arm_mark = mark, phase = #armGuard(pat_pred) };
+                (c2, mf1, #evalExpr(g_expr))
+            },
+        }
+    }
+}
+
+/// Opens `(br_hit, br_miss)` inheriting `cur_owner` port tokens, binds arm pattern vars, and enters body.
+local enter_match_arm_body(ctx: ZirLowerer, mf: GenMatchFrame, pred: ValueId, span: Span) -> (
+    ZirLowerer,
+    GenMatchFrame | #none,
+    MatchStep,
+) {
+    arm = mf.arms[mf.arm_idx];
+    (c1, br_hit, _) = zir_create_region(ctx, #gammaBranch, []);
+    c2 = inherit_parent_port_states(c1, mf.cur_owner, br_hit);
+    (c3, br_miss, _) = zir_create_region(c2, #gammaBranch, []);
+    c4 = inherit_parent_port_states(c3, mf.cur_owner, br_miss);
+    mark = zir_scope_mark(c4);
+    scrut_ty = c4.typed.expr_types.get(mf.scrut_expr) else #notFound -> @sentinel TypeId(raw: 0);
+    c5 = bind_pat_value(c4 with { cur_region = br_hit }, arm.pat, mf.scrut_val, scrut_ty, span);
+    mf1 = mf with {
+        arm_mark = mark,
+        br_hit = br_hit,
+        br_miss = br_miss,
+        gammas = mf.gammas.push((mf.cur_owner, pred, br_miss, br_hit)),
+        phase = #armBody,
+    };
+    (c5, mf1, #enterNode(arm.body, mf.entry_vals))
+}
+
+/// Unwinds match arm `Gamma`s from innermost to outermost, joining mutated linear port tokens at each level.
+local unwind_match_gammas(ctx: ZirLowerer, mf: GenMatchFrame, facts: [EdgeFact], span: Span) -> (
+    ZirLowerer,
+    [ValueId],
+) {
+    res = loop {
+        initial .c = ctx;
+        initial gs = mf.gammas;
+        initial .outs = mf.entry_vals;
+        while gs.len > 0;
+        (rest, item) = gs.pop();
+        (owner, pred, br_miss, br_hit) = item;
+        (c1, merged) = emit_multi_gamma_with_ports(
+            c with { cur_region = owner },
+            owner,
+            pred,
+            [br_miss, br_hit],
+            facts,
+            mf.entry_vals,
+            span,
+        );
+        c2 = if rest.len > 0 then zir_set_region_results(c1, owner, merged) else c1;
+        c' = c2;
+        gs' = rest;
+        outs' = merged;
+    };
+    (res.c, if res.outs.len > 0 then res.outs else [get_int_or(mf.entry_vals, 0, 0)])
+}
+
+/// Handles the lowered condition value [val] for an active [GenIfFrame], inheriting port states.
+handle_gen_if_cond_impl(ctx: ZirLowerer, iff: GenIfFrame, val: ValueId, span: Span) -> (
+    ZirLowerer,
+    GenIfFrame | #none,
+    MatchStep,
+) = match iff.fast {
+    #directThen -> (ctx, #none, #done([val])),
+    #directElse -> {
+        (c1, inv) = zir_emit_prim(ctx, iff.parent, #not, [val], edge_fact_typed(#bool), span);
+        (c1, #none, #done([inv]))
+    },
+    #full -> {
+        (c1, br_f, _) = zir_create_region(ctx, #gammaBranch, []);
+        c1p = inherit_parent_port_states(c1, iff.parent, br_f);
+        (c2, br_t, _) = zir_create_region(c1p, #gammaBranch, []);
+        c2p = inherit_parent_port_states(c2, iff.parent, br_t);
+        iff1 = iff with {
+            cond_val = val,
+            br_false = br_f,
+            br_true = br_t,
+            branch_mark = zir_scope_mark(c2p),
+            phase = #thenPhase,
+        };
+        (c2p with { cur_region = br_t }, iff1, #enterNode(iff.then_branch, iff.entry_vals))
+    },
+};
+
+/// Advances an active [GenIfFrame] across `#thenPhase` and `#elsePhase`, merging via `Gamma`.
+step_gen_if_frame_impl(
+    ctx: ZirLowerer,
+    iff: GenIfFrame,
+    cur_vals: [ValueId],
+    default_vals: [ValueId],
+    facts: [EdgeFact],
+    span: Span,
+) -> (ZirLowerer, GenIfFrame | #none, MatchStep) = match iff.phase {
+    #thenPhase -> {
+        c1 = zir_rollback_scope(zir_set_region_results(ctx, iff.br_true, cur_vals), iff.branch_mark);
+        match iff.else_branch {
+            #none -> {
+                c2 = zir_set_region_results(c1, iff.br_false, default_vals) with { cur_region = iff.parent };
+                (c3, outs) = emit_gamma_for_if(c2, iff, facts, span);
+                (c3, #none, #done(outs))
+            },
+            eb -> {
+                iff1 = iff with { branch_mark = zir_scope_mark(c1), phase = #elsePhase };
+                (c1 with { cur_region = iff.br_false }, iff1, #enterNode(eb, iff.entry_vals))
+            },
+        }
+    },
+    #elsePhase -> {
+        c1 = zir_rollback_scope(zir_set_region_results(ctx, iff.br_false, cur_vals), iff.branch_mark);
+        (c2, outs) = emit_gamma_for_if(c1 with { cur_region = iff.parent }, iff, facts, span);
+        (c2, #none, #done(outs))
+    },
+    #cond -> (ctx, #none, #done(cur_vals)),
+};

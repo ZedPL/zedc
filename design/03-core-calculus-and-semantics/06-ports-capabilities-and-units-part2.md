@@ -208,6 +208,42 @@ store, or self-declared port (ports passed as call arguments need no grant).
 
 ---
 
+## 6.12 Linear Port-Token Threading Across Nested Control Flow (ZED-024)
+
+Every side-effecting port operation (`m.stdout <- v`, `m.stderr <- v`, `emit`, and capability port calls)
+elaborates in RVSDG ZIR into a `PortCall` that consumes the active linear `ZirType::State(port)` token for
+its current region and produces a fresh linear token. To prevent nested writes inside `loop { ... }` from
+being silently dropped or disconnected from the enclosing capability stream, elaboration enforces five
+invariants across arbitrarily nested `match`, `if`/`else`, short-circuit blocks, and `loop` bodies:
+
+1. **Activity & backward liveness (`lower_gen_branch/deps_active.zed`, `deps.zed`):** Inside non-break-only
+   generation branch trees, `Stmt::Push` and `Stmt::Emit` statements are always marked active and live;
+   backward dependency collection retains all identifier symbols referenced by their payload expression so
+   branch-local bindings feeding nested `m.stdout <-` / `m.stderr <-` writes are never dead-eliminated.
+2. **Branch-region inheritance (`inherit_parent_port_states`):** Whenever a `GammaBranch` region is opened
+   inside a `loop` body—for `if`/`else` (`handle_gen_if_cond_impl`), `match` arm hit/miss decision chains
+   (`enter_match_arm_body`), break short-circuit blocks (`open_block_short_circuit`), or checkpoint
+   barriers (`open_simple_barrier_regions`)—every active `(parent, port)` token in `port_states` is copied
+   into the child region before lowering its body.
+3. **Multi-output `Gamma` port joins (`emit_multi_gamma_with_ports`):** When closing any `if`/`else` or
+   `match` arm `Gamma` inside a `loop` body, every port whose token changed in at least one branch region
+   is appended to all branch region result lists (carrying forward the parent token on untouched branches),
+   declared with `EdgeFact::typed(#state(port))` on the `Gamma` outputs, and written back into
+   `port_states` on the enclosing parent region via `store_region_port_outs`.
+4. **Iterative `match` decision chains (`lower_gen_branch/match_tree.zed`, `lower_gen_parse.zed`):**
+   `match` expressions containing `break;`, primed state updates, or port pushes inside a `loop` are
+   lowered iteratively as nested binary `(br_miss, br_hit)` `Gamma` frames, unwinding innermost-to-outermost
+   through `emit_multi_gamma_with_ports` so every arm's updated port token joins cleanly into the enclosing
+   region and loop backedge PHI.
+5. **Loop `Theta` backedge PHI & post-loop restoration (`lower_gen_finish.zed`):** `finish_all_primed_updates`
+   appends the final `st.cur_reg` tokens for `st.port_syms` onto the `ThetaBody` result vector and, after
+   emitting the `Theta` node into `st.parent`, restores the `Theta` output port tokens
+   (`outs[1 + st.primed_vals.len ..]`) into `port_states` on `st.parent` so subsequent statements after the
+   loop (e.g., `m.stdout <- "AFTER:${n}
+"`) consume the exact post-loop linear port token.
+
+---
+
 ## Cross-References
 
 - Kernel `port` generator, `T-Port`, Law 23, and pure-region context:
