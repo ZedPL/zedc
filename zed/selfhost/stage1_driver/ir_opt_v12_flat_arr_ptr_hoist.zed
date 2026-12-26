@@ -1,0 +1,463 @@
+//! Standalone `v12` Flat-Array Data-Pointer/Length Loop Preheader Hoist & BCE Pass (`PortCaps = []`).
+//!
+//! Hoists loop-invariant `s1_arr_len` (`[arr + 0]`) and `data_ptr` (`[arr + 16]`) loads to single-latch loop
+//! preheaders and replaces bounds-checked `s1_arr_get` / `s1_farr_get` calls inside proven `0 <= i < len`
+//! loops with unchecked indexed `IR_LOAD_I64` / `IR_LOAD_F64`. Preserves `ir_validate` and Perceus RC
+//! balance, fails closed on aliasing, escape, overflow, or secret taint, and skips `@cryptosafe` functions.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_validate};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_close_block,
+    irb_emit,
+    irb_finish,
+    irb_new,
+    irb_open_block,
+    irb_patch_jmp_phi,
+};
+import stage1_driver.ir_opt_int_licm_analysis.{
+    INT_LICM_SAFE_LIM,
+    int_licm_bti,
+    int_licm_is_inv0,
+    int_licm_phi_src,
+};
+import stage1_driver.ir_opt_mem_licm_helpers.{
+    LicmEdges,
+    irb_copy_inst,
+    licm_build_bmap,
+    licm_build_edges,
+    licm_collect_nat_loop,
+    licm_find_preheader,
+    licm_has_edge,
+};
+
+/// Rewrite counters produced by [run_ir_opt_v12_flat_arr_ptr_hoist_with_stats].
+struct V12FlatArrHoistStats {
+    fns_scanned: int,
+    fns_optimized: int,
+    fns_skipped_cryptosafe: int,
+    loops_hoisted: int,
+    lens_hoisted: int,
+    dptrs_hoisted: int,
+    bce_gets_i64: int,
+    bce_gets_f64: int,
+}
+
+local struct V12Site { inst_idx: int, kind: int, arr_slot: int, idx_vreg: int }
+
+local struct V12LoopPlan {
+    ok: bool,
+    pre: int,
+    arrs: [int],
+    need_len: [int],
+    need_dptr: [int],
+    need_c3: bool,
+    sites: [V12Site],
+}
+
+local mk_st(v: [int]) -> V12FlatArrHoistStats = V12FlatArrHoistStats(
+    fns_scanned: v[0],
+    fns_optimized: v[1],
+    fns_skipped_cryptosafe: v[2],
+    loops_hoisted: v[3],
+    lens_hoisted: v[4],
+    dptrs_hoisted: v[5],
+    bce_gets_i64: v[6],
+    bce_gets_f64: v[7],
+);
+
+/// Returns a zero-initialized [V12FlatArrHoistStats] record.
+v12_flat_arr_hoist_stats_zero() -> V12FlatArrHoistStats = mk_st([0, 0, 0, 0, 0, 0, 0, 0]);
+
+/// Adds two [V12FlatArrHoistStats] records field-wise.
+v12_flat_arr_hoist_stats_add(
+    a: V12FlatArrHoistStats,
+    b: V12FlatArrHoistStats,
+) -> V12FlatArrHoistStats = mk_st(
+    [
+        a.fns_scanned + b.fns_scanned,
+        a.fns_optimized + b.fns_optimized,
+        a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+        a.loops_hoisted + b.loops_hoisted,
+        a.lens_hoisted + b.lens_hoisted,
+        a.dptrs_hoisted + b.dptrs_hoisted,
+        a.bce_gets_i64 + b.bce_gets_i64,
+        a.bce_gets_f64 + b.bce_gets_f64,
+    ],
+);
+
+local empty_plan() -> V12LoopPlan = V12LoopPlan(
+    ok: false,
+    pre: -1,
+    arrs: [],
+    need_len: [],
+    need_dptr: [],
+    need_c3: false,
+    sites: [],
+);
+
+local em(b: IrBuilder, o: int, ty: int, x0: int, x1: int, x2: int, w: int) -> (IrBuilder, int) = irb_emit(
+    b,
+    o,
+    ty,
+    x0,
+    x1,
+    x2,
+    w,
+    0,
+);
+
+local ext_name(exts: [Utf8String], sym: int) -> Utf8String = if sym >= 0 && sym < exts.len {
+    exts[sym]
+} else { "" };
+
+local call_arg(f: IrFunc, ci: int, k: int) -> int {
+    (cs, cl) = (gi(f.a1, ci, 0), gi(f.a2, ci, 0));
+    if k >= 0 && k < cl then gi(f.call_args, cs + k, -1) else -1
+}
+
+local is_arr_len_op(f: IrFunc, exts: [Utf8String], i: int) -> int {
+    o = gi(f.ops, i, -1);
+    if o == IR[#load_i64] && gi(f.imm, i, -1) == 0 { gi(f.a0, i, -1) } else if o == IR[#call]
+        && gi(f.a2, i, 0) == 1
+        && ext_name(exts, gi(f.a0, i, -1)) == "s1_arr_len" { call_arg(f, i, 0) } else { -1 }
+}
+
+local is_prederef(
+    f: IrFunc,
+    dom: DomTree,
+    vb: [int],
+    pre: int,
+    exts: [Utf8String],
+    arr: int,
+) -> bool = loop i {
+    initial .ok = false;
+    while i < f.ops.len && !ok;
+    b = gi(vb, i, -1);
+    if b >= 0 && b <= pre && ir_dom_dominates(dom, b, pre) {
+        (o, im) = (gi(f.ops, i, -1), gi(f.imm, i, -1));
+        ok' = o == IR[#load_i64] && gi(f.a0, i, -1) == arr && (im == 0 || im == 16)
+            || is_arr_len_op(f, exts, i) == arr;
+    };
+}.ok;
+
+local find_or_add_arr(pl: V12LoopPlan, arr: int) -> (V12LoopPlan, int) {
+    pos = loop k {
+        initial .q = -1;
+        while k < pl.arrs.len && q < 0;
+        q' = if gi(pl.arrs, k, -1) == arr then k else q;
+    }.q;
+    if pos >= 0 { (pl, pos) } else {
+        (
+            pl with {
+                arrs = pl.arrs.push(arr),
+                need_len = pl.need_len.push(0),
+                need_dptr = pl.need_dptr.push(0),
+            },
+            pl.arrs.len,
+        )
+    }
+}
+
+local cfg_and_body_ok(
+    f: IrFunc,
+    dom: DomTree,
+    vb: [int],
+    e: LicmEdges,
+    exts: [Utf8String],
+    hdr: int,
+    pre: int,
+    lat: int,
+    in_lp: [int],
+) -> (bool, int, int) {
+    ti = int_licm_bti(f, hdr);
+    if gi(f.ops, ti, -1) != IR[#br_if] { (false, -1, -1) } else {
+        (cmp, t1, t2) = (gi(f.a0, ti, -1), gi(f.a1, ti, -1), gi(f.a2, ti, -1));
+        cc = gi(f.a2, cmp, -1);
+        ok_br = cmp >= 0
+            && gi(vb, cmp, -1) == hdr
+            && gi(f.ops, cmp, -1) == IR[#cmp]
+            && gi(in_lp, t1, 0) == 1
+            && gi(in_lp, t2, 0) == 0
+            && (cc == CC[#l] || cc == CC[#b]);
+        (iv, bnd) = (gi(f.a0, cmp, -1), gi(f.a1, cmp, -1));
+        ok_iv = ok_br && iv >= 0 && gi(vb, iv, -1) == hdr && gi(f.ops, iv, -1) == IR[#block_param];
+        (pre_ti, lat_ti) = (int_licm_bti(f, pre), int_licm_bti(f, lat));
+        (iv0, iv_nx) = if ok_iv { (int_licm_phi_src(f, pre_ti, iv), int_licm_phi_src(f, lat_ti, iv)) } else {
+            (-1, -1)
+        };
+        ok_iv0 = iv0 >= 0
+            && gi(f.ops, iv0, -1) == IR[#const_i64]
+            && gi(f.imm, iv0, -1) >= 0
+            && gi(f.imm, iv0, -1) < INT_LICM_SAFE_LIM;
+        ok_add = iv_nx >= 0 && gi(f.ops, iv_nx, -1) == IR[#add] && gi(f.imm, iv_nx, 1) == 0;
+        step = if ok_add {
+            (u0, u1) = (gi(f.a0, iv_nx, -1), gi(f.a1, iv_nx, -1));
+            if u0 == iv then u1 else if u1 == iv then u0 else -1
+        } else { -1 };
+        ok_step = step >= 0
+            && gi(f.ops, step, -1) == IR[#const_i64]
+            && gi(f.imm, step, 0) >= 1
+            && gi(f.imm, step, 0) <= 8;
+        body_ok = ok_iv0
+            && ok_step
+            && int_licm_is_inv0(dom, vb, pre, in_lp, bnd)
+            && gi(e.top, pre, -1) == IR[#jmp]
+            && gi(e.top, lat, -1) == IR[#jmp]
+            && loop i {
+                initial .ok = true;
+                while i < f.ops.len && ok;
+                if gi(in_lp, gi(vb, i, -1), 0) == 1 {
+                    o = gi(f.ops, i, -1);
+                    bad = gi(f.secret, i, 0) != 0
+                        || o == IR[#store_i64]
+                        || o == IR[#store_f64]
+                        || o == IR[#wipe]
+                        || o == IR[#call_indirect]
+                        || o == IR[#call_word]
+                        || o == IR[#tail_call]
+                        || o == IR[#tail_call_indirect];
+                    nm = if o == IR[#call] then ext_name(exts, gi(f.a0, i, -1)) else "";
+                    ok_cl = o != IR[#call]
+                        || nm == "s1_arr_len" && gi(f.a2, i, 0) == 1
+                        || (nm == "s1_arr_get" || nm == "s1_farr_get") && gi(f.a2, i, 0) == 2;
+                    ok' = !bad && ok_cl;
+                };
+            }.ok;
+        if body_ok then (true, iv, bnd) else (false, -1, -1)
+    }
+}
+
+local collect_sites(
+    f: IrFunc,
+    dom: DomTree,
+    vb: [int],
+    exts: [Utf8String],
+    pre: int,
+    iv: int,
+    bnd_arr: int,
+    in_lp: [int],
+) -> V12LoopPlan {
+    pl = loop i {
+        initial .acc = empty_plan() with { pre = pre };
+        while i < f.ops.len;
+        if gi(in_lp, gi(vb, i, -1), 0) == 1 {
+            o = gi(f.ops, i, -1);
+            len_a = is_arr_len_op(f, exts, i);
+            if len_a >= 0
+                && int_licm_is_inv0(dom, vb, pre, in_lp, len_a)
+                && (len_a == bnd_arr || is_prederef(f, dom, vb, pre, exts, len_a)) {
+                (a1, slot) = find_or_add_arr(acc, len_a);
+                acc' = a1 with {
+                    need_len = si(a1.need_len, slot, 1),
+                    sites = a1.sites.push(V12Site(inst_idx: i, kind: 1, arr_slot: slot, idx_vreg: -1)),
+                };
+            } else if o == IR[#load_i64]
+                && gi(f.imm, i, -1) == 16
+                && int_licm_is_inv0(dom, vb, pre, in_lp, gi(f.a0, i, -1))
+                && (gi(f.a0, i, -1) == bnd_arr || is_prederef(f, dom, vb, pre, exts, gi(f.a0, i, -1))) {
+                (a1, slot) = find_or_add_arr(acc, gi(f.a0, i, -1));
+                acc' = a1 with {
+                    need_dptr = si(a1.need_dptr, slot, 1),
+                    sites = a1.sites.push(V12Site(inst_idx: i, kind: 2, arr_slot: slot, idx_vreg: -1)),
+                };
+            } else if o == IR[#call] && gi(f.a2, i, 0) == 2 {
+                nm = ext_name(exts, gi(f.a0, i, -1));
+                (ca, cx) = (call_arg(f, i, 0), call_arg(f, i, 1));
+                if bnd_arr >= 0 && ca == bnd_arr && cx == iv && (nm == "s1_arr_get" || nm == "s1_farr_get") {
+                    (a1, slot) = find_or_add_arr(acc, ca);
+                    knd = if nm == "s1_farr_get" then 4 else 3;
+                    acc' = a1 with {
+                        need_dptr = si(a1.need_dptr, slot, 1),
+                        need_c3 = true,
+                        sites = a1.sites.push(V12Site(inst_idx: i, kind: knd, arr_slot: slot, idx_vreg: cx)),
+                    };
+                };
+            };
+        };
+    }.acc;
+    pl with { ok = pl.sites.len > 0 }
+}
+
+local analyze_loop(
+    f: IrFunc,
+    dom: DomTree,
+    vb: [int],
+    e: LicmEdges,
+    exts: [Utf8String],
+    hdr: int,
+) -> V12LoopPlan {
+    (bc, lat) = loop t {
+        initial .st = (0, -1);
+        while t < f.num_blocks;
+        hit = t >= hdr && gi(dom.tin, t, 0) > 0 && licm_has_edge(e, t, hdr) && ir_dom_dominates(dom, hdr, t);
+        st' = if hit then (st[0] + 1, t) else st;
+    }.st;
+    if hdr <= 0 || bc != 1 { empty_plan() } else {
+        (in_lp, ok_lp) = licm_collect_nat_loop(f.num_blocks, dom, e, hdr);
+        pre = if ok_lp then licm_find_preheader(f, dom, e, hdr, in_lp, true) else -1;
+        if pre < 0 || pre >= hdr { empty_plan() } else {
+            (ok_b, iv, bnd) = cfg_and_body_ok(f, dom, vb, e, exts, hdr, pre, lat, in_lp);
+            if !ok_b { empty_plan() } else {
+                ba0 = is_arr_len_op(f, exts, bnd);
+                bnd_arr = if ba0 >= 0 && int_licm_is_inv0(dom, vb, pre, in_lp, ba0) then ba0 else -1;
+                collect_sites(f, dom, vb, exts, pre, iv, bnd_arr, in_lp)
+            }
+        }
+    }
+}
+
+local emit_pre_hoists(b0: IrBuilder, vm: [int], pl: V12LoopPlan) -> (IrBuilder, int, [int], [int]) {
+    (b1, c3) = if pl.need_c3 then em(b0, IR[#const_i64], TY[#i64], 0, 0, 0, 3) else (b0, -1);
+    st = loop k {
+        initial .b = b1;
+        initial .hl = fill_ints(pl.arrs.len, -1);
+        initial .hd = fill_ints(pl.arrs.len, -1);
+        while k < pl.arrs.len;
+        am = gi(vm, gi(pl.arrs, k, 0), 0);
+        (ba, hl1) = if gi(pl.need_len, k, 0) != 0 {
+            (bx, lv) = em(b, IR[#load_i64], TY[#i64], am, 0, 0, 0);
+            (bx, si(hl, k, lv))
+        } else { (b, hl) };
+        (bb, hd1) = if gi(pl.need_dptr, k, 0) != 0 {
+            (bx, dv) = em(ba, IR[#load_i64], TY[#i64], am, 0, 0, 16);
+            (bx, si(hd, k, dv))
+        } else { (ba, hd) };
+        (b', hl', hd') = (bb, hl1, hd1);
+    };
+    (st.b, c3, st.hl, st.hd)
+}
+
+local emit_site_rewrite(b0: IrBuilder, vm: [int], s: V12Site, c3: int, hl: [int], hd: [int]) -> (
+    IrBuilder,
+    [int],
+) = if s.kind == 1 { (b0, si(vm, s.inst_idx, gi(hl, s.arr_slot, 0))) } else if s.kind == 2 {
+    (b0, si(vm, s.inst_idx, gi(hd, s.arr_slot, 0)))
+} else {
+    (b1, sh) = em(b0, IR[#shl], TY[#i64], gi(vm, s.idx_vreg, 0), c3, 0, 0);
+    (b2, ea) = em(b1, IR[#add], TY[#i64], gi(hd, s.arr_slot, 0), sh, 0, 0);
+    (lo, lt) = if s.kind == 4 then (IR[#load_f64], TY[#f64]) else (IR[#load_i64], TY[#i64]);
+    (b3, lv) = em(b2, lo, lt, ea, 0, 0, 0);
+    (b3, si(vm, s.inst_idx, lv))
+};
+
+local rewrite_in_place(f: IrFunc, pl: V12LoopPlan) -> (IrFunc, int, int, int, int) {
+    smap = loop k {
+        initial .m = fill_ints(f.ops.len, -1);
+        while k < pl.sites.len;
+        m' = si(m, pl.sites[k].inst_idx, k);
+    }.m;
+    st = loop blk {
+        initial .b = irb_new(f.cryptosafe);
+        initial .vm = fill_ints(f.ops.len, 0);
+        initial .js: ([int], [int]) = ([], []);
+        initial .hs: (int, [int], [int]) = (-1, [], []);
+        while blk < f.num_blocks;
+        (b0, _) = if blk == 0 then (b, 0) else irb_open_block(b);
+        (s0, l0) = (gi(f.block_start, blk, 0), gi(f.block_len, blk, 0));
+        sb = loop k {
+            initial .bb = b0;
+            initial .v = vm;
+            initial .j = js;
+            initial .h = hs;
+            while k < l0;
+            (idx, o, sk) = (s0 + k, gi(f.ops, s0 + k, -1), gi(smap, s0 + k, -1));
+            if blk == pl.pre && k == l0 - 1 && o == IR[#jmp] {
+                (bh, nc3, nhl, nhd) = emit_pre_hoists(bb, v, pl);
+                (bj, ji) = em(bh, IR[#jmp], TY[#i64], gi(f.a0, idx, 0), 0, 0, 0);
+                (bb', v', j', h') = (bj, si(v, idx, ji), (j[0].push(ji), j[1].push(idx)), (nc3, nhl, nhd));
+            } else if sk >= 0 {
+                (bb', v') = emit_site_rewrite(bb, v, pl.sites[sk], h[0], h[1], h[2]);
+            } else if o == IR[#jmp] {
+                (bj, ji) = em(bb, IR[#jmp], TY[#i64], gi(f.a0, idx, 0), 0, 0, 0);
+                (bb', v', j') = (bj, si(v, idx, ji), (j[0].push(ji), j[1].push(idx)));
+            } else {
+                (bb', v') = irb_copy_inst(bb, v, f, idx, gi(f.imm, idx, 0));
+            };
+        };
+        (b', vm', js', hs') = (irb_close_block(sb.bb), sb.v, sb.j, sb.h);
+    };
+    bp = loop j {
+        initial .b = st.b;
+        while j < st.js[0].len;
+        (nj, oj) = (gi(st.js[0], j, 0), gi(st.js[1], j, 0));
+        (ps, pln) = (gi(f.a1, oj, 0), gi(f.a2, oj, 0));
+        dsts = for k in 0..<pln { gi(st.vm, gi(f.phi_dsts, ps + k, 0), 0) };
+        srcs = for k in 0..<pln { gi(st.vm, gi(f.phi_srcs, ps + k, 0), 0) };
+        b' = irb_patch_jmp_phi(b, nj, gi(f.a0, oj, 0), dsts, srcs);
+    }.b;
+    cnts = loop k {
+        initial .c = (0, 0, 0, 0);
+        while k < pl.sites.len;
+        kd = pl.sites[k].kind;
+        c' = (
+            c[0] + (if kd == 1 then 1 else 0),
+            c[1] + (if kd == 2 then 1 else 0),
+            c[2] + (if kd == 3 then 1 else 0),
+            c[3] + (if kd == 4 then 1 else 0),
+        );
+    }.c;
+    (irb_finish(bp), cnts[0], cnts[1], cnts[2], cnts[3])
+}
+
+/// Runs the `v12` flat-array preheader hoist & BCE pass on [fn], returning `(optimized_fn, stats)`.
+run_ir_opt_v12_flat_arr_ptr_hoist_with_stats(fn: IrFunc, exts: [Utf8String]) -> (
+    IrFunc,
+    V12FlatArrHoistStats,
+) {
+    z = v12_flat_arr_hoist_stats_zero() with { fns_scanned = 1 };
+    if fn.cryptosafe { (fn, z with { fns_skipped_cryptosafe = 1 }) } else if !(ir_validate(fn) is [int]) {
+        (fn, z)
+    } else {
+        res = loop iter {
+            initial .cur = fn;
+            initial .st = z;
+            initial .done = false;
+            while iter < 8 && !done;
+            match ir_build_dom_tree(cur) {
+                #invalidIr -> {
+                    done' = true;
+                },
+                dom -> {
+                    (vb, e) = (licm_build_bmap(cur), licm_build_edges(cur));
+                    pl = loop h {
+                        initial .p = empty_plan();
+                        while h < cur.num_blocks && !p.ok;
+                        p' = analyze_loop(cur, dom, vb, e, exts, h);
+                    }.p;
+                    if !pl.ok {
+                        done' = true;
+                    } else {
+                        (cand, nl, nd, bi, bf) = rewrite_in_place(cur, pl);
+                        if ir_validate(cand) is [int] {
+                            cur' = cand;
+                            st' = st with {
+                                fns_optimized = 1,
+                                loops_hoisted = st.loops_hoisted + 1,
+                                lens_hoisted = st.lens_hoisted + nl,
+                                dptrs_hoisted = st.dptrs_hoisted + nd,
+                                bce_gets_i64 = st.bce_gets_i64 + bi,
+                                bce_gets_f64 = st.bce_gets_f64 + bf,
+                            };
+                        } else {
+                            done' = true;
+                        };
+                    };
+                },
+            };
+        };
+        (res.cur, res.st)
+    }
+}
+
+/// Runs the `v12` flat-array preheader hoist & BCE pass on [fn], returning the transformed [IrFunc].
+run_ir_opt_v12_flat_arr_ptr_hoist(
+    fn: IrFunc,
+    exts: [Utf8String],
+) -> IrFunc = run_ir_opt_v12_flat_arr_ptr_hoist_with_stats(fn, exts)[0];
