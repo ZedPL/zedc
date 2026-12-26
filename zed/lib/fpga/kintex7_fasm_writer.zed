@@ -1,0 +1,485 @@
+//! OpenXC7 / Project X-Ray Kintex-7 FASM feature serializer (`CLBLL_L_X*Y*.SLICEL_X*.ALUT.INIT[63:0]`) with
+//! canonical deterministic sorting, deduplication, and fail-closed conflict/range validation
+//! (`zed/lib/fpga/kintex7_fasm_writer.zed`, `PortCaps = []`).
+
+PortCaps = [];
+
+import fpga.openxc7_kintex7_types.{
+    BelSlot,
+    FfBel,
+    Lut6Init,
+    RtlCell,
+    RtlNetlist,
+    rtl_bel_name,
+    rtl_ff_bel_name,
+    rtl_int_to_str,
+    rtl_valid_lut6_init,
+};
+
+local FASM_HALF_MASK = 4294967295;
+
+local FASM_MAX_WIDTH = 64;
+
+/// Fail-closed error atoms returned by Kintex-7 FASM serialization and validation.
+type FasmErr = #invalidTile
+    | #invalidFeature
+    | #invalidCoord
+    | #invalidSlice
+    | #invalidBitRange
+    | #valueOverflow
+    | #featureConflict
+    | #invalidPlacement;
+
+/// Project X-Ray / OpenXC7 Kintex-7 CLB tile variants.
+type FasmClbKind = #clbllL | #clbllR | #clblmL | #clblmR;
+
+/// Kintex-7 `CARRY4` `PRECYINIT` mux configuration modes.
+type FasmPreCyInit = #c0 | #c1 | #ax;
+
+/// Resolved Project X-Ray CLB tile and slice site pair (e.g. `CLBLL_L_X2Y10`, `SLICEL_X0`).
+struct FasmSite { tile: Utf8String, site: Utf8String }
+
+/// Configuration options for a Kintex-7 `FDRE` flip-flop BEL.
+struct FasmFdreCfg {
+    ff_bel: FfBel,
+    ff_init: int,
+    srval: int,
+    sync_rst: bool,
+    use_ce: bool,
+    use_sr: bool,
+    clk_inv: bool,
+}
+
+/// Single Project X-Ray FASM feature record (scalar 1-bit flag or 1..64-bit vector slice).
+struct FasmFeature {
+    tile: Utf8String,
+    feature: Utf8String,
+    is_vector: bool,
+    bit_lo: int,
+    bit_width: int,
+    val_lo: int,
+    val_hi: int,
+}
+
+/// Accumulator holding validated FASM features prior to canonical deterministic sorting.
+struct FasmWriter { features: [FasmFeature] }
+
+/// Summary statistics produced by [fasm_emit_stats] after canonicalization.
+struct FasmEmitStats {
+    raw_count: int,
+    canonical_count: int,
+    dedup_count: int,
+    elided_zero_count: int,
+    tile_count: int,
+}
+
+local is_id_c(c: int, digits: bool) -> bool = c >= 65 && c <= 90
+    || c >= 97 && c <= 122
+    || c == 95
+    || digits && c >= 48 && c <= 57;
+
+local valid_ident(s: Utf8String) -> bool {
+    cps = s.codepoints;
+    cps.len > 0
+        && is_id_c(cps[0], false)
+        && loop i {
+            initial .ok = true;
+            while ok && i < cps.len;
+            ok' = is_id_c(cps[i], true);
+        }.ok
+}
+
+local valid_feature_path(s: Utf8String) -> bool {
+    cps = s.codepoints;
+    st = loop i {
+        initial .ok = cps.len > 0;
+        initial .seg = 0;
+        while ok && i < cps.len;
+        c = cps[i];
+        ok' = if c == 46 { seg > 0 } else { is_id_c(c, true) };
+        seg' = if c == 46 { 0 } else { seg + 1 };
+    };
+    st.ok && st.seg > 0
+}
+
+local valid_bitvec_val(w: int, lo: int, hi: int) -> bool = if lo < 0
+    || lo > FASM_HALF_MASK
+    || hi < 0
+    || hi > FASM_HALF_MASK { false } else if w <= 32 { hi == 0 && (w == 32 || shr(lo, w) == 0) } else {
+    w == 64 || shr(hi, w - 32) == 0
+};
+
+local mk_flag(tile: Utf8String, feature: Utf8String) -> FasmFeature = FasmFeature(
+    tile:,
+    feature:,
+    is_vector: false,
+    bit_lo: 0,
+    bit_width: 1,
+    val_lo: 1,
+    val_hi: 0,
+);
+
+local mk_vec(
+    tile: Utf8String,
+    feature: Utf8String,
+    bit_lo: int,
+    bit_width: int,
+    val_lo: int,
+    val_hi: int,
+) -> FasmFeature = FasmFeature(tile:, feature:, is_vector: true, bit_lo:, bit_width:, val_lo:, val_hi:);
+
+local push_if(fs: [FasmFeature], cond: bool, tile: Utf8String, feat: Utf8String) -> [FasmFeature] = if cond {
+    fs.push(mk_flag(tile, feat))
+} else { fs };
+
+local cmp_str(a: Utf8String, b: Utf8String) -> int {
+    ac = a.codepoints;
+    bc = b.codepoints;
+    lim = if ac.len < bc.len { ac.len } else { bc.len };
+    d = loop i {
+        initial .res = 0;
+        while res == 0 && i < lim;
+        res' = if ac[i] < bc[i] { -1 } else if ac[i] > bc[i] { 1 } else { 0 };
+    }.res;
+    if d != 0 { d } else if ac.len < bc.len { -1 } else if ac.len > bc.len { 1 } else { 0 }
+}
+
+local cmp_feature_key(a: FasmFeature, b: FasmFeature) -> int {
+    ct = cmp_str(a.tile, b.tile);
+    if ct != 0 { ct } else {
+        cf = cmp_str(a.feature, b.feature);
+        if cf != 0 { cf } else if a.is_vector != b.is_vector {
+            if !a.is_vector { -1 } else { 1 }
+        } else if a.bit_lo != b.bit_lo { if a.bit_lo < b.bit_lo { -1 } else { 1 } } else if a.bit_width
+            != b.bit_width { if a.bit_width < b.bit_width { -1 } else { 1 } } else { 0 }
+    }
+}
+
+local merge_features(left: [FasmFeature], right: [FasmFeature]) -> [FasmFeature] = loop {
+    initial .i = 0;
+    initial .j = 0;
+    initial .out: [FasmFeature] = [];
+    while i < left.len || j < right.len;
+    take_l = j >= right.len || i < left.len && cmp_feature_key(left[i], right[j]) <= 0;
+    out' = out.push(if take_l { left[i] } else { right[j] });
+    i' = if take_l { i + 1 } else { i };
+    j' = if take_l { j } else { j + 1 };
+}.out;
+
+local sort_features(xs: [FasmFeature]) -> [FasmFeature] = if xs.len <= 1 { xs } else {
+    mid = xs.len div 2;
+    merge_features(sort_features(for i in 0..<mid { xs[i] }), sort_features(for i in mid..<xs.len { xs[i] }))
+};
+
+local format_bits_msb(width: int, val_lo: int, val_hi: int) -> Utf8String = loop i {
+    initial .out: [Utf8String] = [];
+    while i < width;
+    bidx = width - 1 - i;
+    b = if bidx >= 32 { bitAnd(shr(val_hi, bidx - 32), 1) } else { bitAnd(shr(val_lo, bidx), 1) };
+    out*.push(if b == 1 { "1" } else { "0" });
+}.out.concat("");
+
+/// Returns an empty [FasmWriter].
+fasm_writer_new() -> FasmWriter = FasmWriter(features: []);
+
+/// Builds a canonical Kintex-7 CLB tile name (e.g., `CLBLL_L_X2Y10`, `CLBLM_R_X15Y42`).
+fasm_clb_tile_name(kind: FasmClbKind, tile_x: int, tile_y: int) -> Utf8String | FasmErr = if tile_x < 0
+    || tile_y < 0 { #invalidCoord } else {
+    pfx = match kind {
+        #clbllL -> "CLBLL_L_X",
+        #clbllR -> "CLBLL_R_X",
+        #clblmL -> "CLBLM_L_X",
+        #clblmR -> "CLBLM_R_X",
+    };
+    pfx ++ rtl_int_to_str(tile_x) ++ "Y" ++ rtl_int_to_str(tile_y)
+};
+
+/// Builds a canonical Project X-Ray slice site name (`SLICEL_X0`, `SLICEL_X1`, or `SLICEM_X0`).
+fasm_slice_site_name(kind: FasmClbKind, slice_idx: int) -> Utf8String | FasmErr = if slice_idx < 0
+    || slice_idx > 1 { #invalidSlice } else {
+    is_m = match kind { #clblmL -> true, #clblmR -> true, _ -> false };
+    if slice_idx == 0 && is_m { "SLICEM_X0" } else if slice_idx == 0 { "SLICEL_X0" } else { "SLICEL_X1" }
+};
+
+/// Resolves both CLB tile name and slice site name, failing closed on invalid coordinates or slice.
+fasm_resolve_site(kind: FasmClbKind, tx: int, ty: int, sidx: int) -> FasmSite
+    | FasmErr = match fasm_clb_tile_name(kind, tx, ty) {
+    (tile is Utf8String) -> match fasm_slice_site_name(kind, sidx) {
+        (site is Utf8String) -> FasmSite(tile:, site:),
+        e -> e,
+    },
+    e -> e,
+};
+
+/// Builds a canonical Kintex-7 interconnect tile name (`INT_L_X<x>Y<y>` or `INT_R_X<x>Y<y>`).
+fasm_int_tile_name(is_right: bool, tile_x: int, tile_y: int) -> Utf8String | FasmErr = if tile_x < 0
+    || tile_y < 0 { #invalidCoord } else {
+    if is_right { "INT_R_X" } else { "INT_L_X" } ++ rtl_int_to_str(tile_x) ++ "Y" ++ rtl_int_to_str(tile_y)
+};
+
+/// Appends a validated 1-bit boolean FASM feature (`<tile>.<feature>`) to [w].
+fasm_add_flag(w: FasmWriter, tile: Utf8String, feature: Utf8String) -> FasmWriter | FasmErr = if !valid_ident(
+    tile,
+) { #invalidTile } else if !valid_feature_path(feature) { #invalidFeature } else {
+    FasmWriter(features: w.features.push(mk_flag(tile, feature)))
+};
+
+/// Appends a validated bit-vector FASM feature (`<tile>.<feature>[hi:lo] = W'b...`) to [w].
+fasm_add_bitvec(
+    w: FasmWriter,
+    tile: Utf8String,
+    feature: Utf8String,
+    bit_lo: int,
+    bit_width: int,
+    val_lo: int,
+    val_hi: int,
+) -> FasmWriter | FasmErr = if !valid_ident(tile) { #invalidTile } else if !valid_feature_path(feature) {
+    #invalidFeature
+} else if bit_lo < 0 || bit_width < 1 || bit_width > FASM_MAX_WIDTH {
+    #invalidBitRange
+} else if !valid_bitvec_val(bit_width, val_lo, val_hi) { #valueOverflow } else {
+    FasmWriter(features: w.features.push(mk_vec(tile, feature, bit_lo, bit_width, val_lo, val_hi)))
+};
+
+local add_lut(
+    w: FasmWriter,
+    kind: FasmClbKind,
+    tx: int,
+    ty: int,
+    sidx: int,
+    slot: BelSlot,
+    init: Lut6Init,
+    dual: bool,
+) -> FasmWriter | FasmErr = if !rtl_valid_lut6_init(init) { #valueOverflow } else {
+    match fasm_resolve_site(kind, tx, ty, sidx) {
+        (s is FasmSite) -> {
+            bn = rtl_bel_name(slot);
+            f = mk_vec(s.tile, s.site ++ "." ++ bn ++ "LUT.INIT", 0, FASM_MAX_WIDTH, init.lo, init.hi);
+            FasmWriter(
+                features: push_if(w.features.push(f), dual, s.tile, s.site ++ "." ++ bn ++ "OUTMUX.O5"),
+            )
+        },
+        e -> e,
+    }
+};
+
+/// Appends a Kintex-7 `LUT6` truth-table feature (`<CLB>.<SLICE>.<BEL>LUT.INIT[63:0] = 64'b...`).
+fasm_add_lut6(
+    w: FasmWriter,
+    k: FasmClbKind,
+    tx: int,
+    ty: int,
+    sx: int,
+    sl: BelSlot,
+    init: Lut6Init,
+) -> FasmWriter | FasmErr = add_lut(w, k, tx, ty, sx, sl, init, false);
+
+/// Appends a Kintex-7 `LUT6_2` dual-output truth-table feature plus `<BEL>OUTMUX.O5`.
+fasm_add_lut6_2(
+    w: FasmWriter,
+    k: FasmClbKind,
+    tx: int,
+    ty: int,
+    sx: int,
+    sl: BelSlot,
+    init: Lut6Init,
+) -> FasmWriter | FasmErr = add_lut(w, k, tx, ty, sx, sl, init, true);
+
+/// Appends Kintex-7 `FDRE` flip-flop configuration features (`FFSYNC`, `CEUSEDMUX`, `SRUSEDMUX`, `<FF>.ZINI`,
+/// `<FF>.ZRST`, and `CLKINV`).
+fasm_add_fdre(w: FasmWriter, kind: FasmClbKind, tx: int, ty: int, sidx: int, cfg: FasmFdreCfg) -> FasmWriter
+    | FasmErr = if cfg.ff_init < 0 || cfg.ff_init > 1 || cfg.srval < 0 || cfg.srval > 1 {
+    #valueOverflow
+} else {
+    match fasm_resolve_site(kind, tx, ty, sidx) {
+        (s is FasmSite) -> {
+            ffn = rtl_ff_bel_name(cfg.ff_bel);
+            f1 = push_if(w.features, cfg.sync_rst, s.tile, s.site ++ ".FFSYNC");
+            f2 = push_if(f1, cfg.use_ce, s.tile, s.site ++ ".CEUSEDMUX");
+            f3 = push_if(f2, cfg.use_sr, s.tile, s.site ++ ".SRUSEDMUX");
+            f4 = push_if(f3, cfg.ff_init == 0, s.tile, s.site ++ "." ++ ffn ++ ".ZINI");
+            f5 = push_if(f4, cfg.srval == 0, s.tile, s.site ++ "." ++ ffn ++ ".ZRST");
+            FasmWriter(features: push_if(f5, cfg.clk_inv, s.tile, s.site ++ ".CLKINV"))
+        },
+        e -> e,
+    }
+};
+
+/// Appends Kintex-7 `CARRY4` features (`ACY0`..`DCY0` from 4-bit `cy0_mask` and `PRECYINIT`).
+fasm_add_carry4(
+    w: FasmWriter,
+    kind: FasmClbKind,
+    tx: int,
+    ty: int,
+    sidx: int,
+    cy0_mask: int,
+    precy: FasmPreCyInit,
+) -> FasmWriter | FasmErr = if cy0_mask < 0 || cy0_mask > 15 { #valueOverflow } else {
+    match fasm_resolve_site(kind, tx, ty, sidx) {
+        (s is FasmSite) -> {
+            pre = match precy { #c0 -> ".PRECYINIT.C0", #c1 -> ".PRECYINIT.C1", #ax -> ".PRECYINIT.AX" };
+            fs0 = w.features.push(mk_flag(s.tile, s.site ++ pre));
+            fs1 = loop k {
+                initial .acc = fs0;
+                while k < 4;
+                bn = if k == 0 { "A" } else if k == 1 { "B" } else if k == 2 { "C" } else { "D" };
+                cf = s.site ++ ".CARRY4." ++ bn ++ "CY0";
+                acc' = push_if(acc, bitAnd(shr(cy0_mask, k), 1) == 1, s.tile, cf);
+            }.acc;
+            FasmWriter(features: fs1)
+        },
+        e -> e,
+    }
+};
+
+/// Appends a Kintex-7 interconnect PIP feature (`INT_{L,R}_X<x>Y<y>.<dst_wire>.<src_wire>`).
+fasm_add_pip(
+    w: FasmWriter,
+    is_right: bool,
+    tx: int,
+    ty: int,
+    dst_wire: Utf8String,
+    src_wire: Utf8String,
+) -> FasmWriter | FasmErr = if !valid_ident(dst_wire) || !valid_ident(src_wire) { #invalidFeature } else {
+    match fasm_int_tile_name(is_right, tx, ty) {
+        (tile is Utf8String) -> fasm_add_flag(w, tile, dst_wire ++ "." ++ src_wire),
+        e -> e,
+    }
+};
+
+local add_tile_flag(w: FasmWriter, kind: FasmClbKind, tx: int, ty: int, feat: Utf8String) -> FasmWriter
+    | FasmErr = match fasm_clb_tile_name(kind, tx, ty) {
+    (tile is Utf8String) -> fasm_add_flag(w, tile, feat),
+    e -> e,
+};
+
+local add_rtl_cell(w: FasmWriter, c: RtlCell, kind: FasmClbKind) -> FasmWriter | FasmErr {
+    loc = c.loc;
+    if !loc.placed { #invalidPlacement } else {
+        match c.kind {
+            #lut6 -> fasm_add_lut6(w, kind, loc.tile_x, loc.tile_y, loc.slice_idx, loc.bel_slot, c.init),
+            #lut6_2 -> fasm_add_lut6_2(w, kind, loc.tile_x, loc.tile_y, loc.slice_idx, loc.bel_slot, c.init),
+            #fdre -> {
+                cfg = FasmFdreCfg(
+                    ff_bel: loc.ff_bel,
+                    ff_init: c.ff_init,
+                    srval: 0,
+                    sync_rst: true,
+                    use_ce: true,
+                    use_sr: true,
+                    clk_inv: c.is_c_inverted,
+                );
+                fasm_add_fdre(w, kind, loc.tile_x, loc.tile_y, loc.slice_idx, cfg)
+            },
+            #carry4 -> fasm_add_carry4(w, kind, loc.tile_x, loc.tile_y, loc.slice_idx, 15, #c0),
+            #muxf7 -> match fasm_resolve_site(kind, loc.tile_x, loc.tile_y, loc.slice_idx) {
+                (s is FasmSite) -> fasm_add_flag(w, s.tile, s.site ++ ".F7AMUX"),
+                e -> e,
+            },
+            #ibuf -> add_tile_flag(w, kind, loc.tile_x, loc.tile_y, "IOB_IBUF"),
+            #obuf -> add_tile_flag(w, kind, loc.tile_x, loc.tile_y, "IOB_OBUF"),
+            #bufg -> add_tile_flag(w, kind, loc.tile_x, loc.tile_y, "BUFGCTRL_ENABLE"),
+        }
+    }
+}
+
+/// Converts all cells in a placed Kintex-7 [RtlNetlist] into a [FasmWriter] (`#invalidPlacement` if
+/// unplaced).
+fasm_from_netlist(nl: RtlNetlist, kind: FasmClbKind) -> FasmWriter | FasmErr {
+    st = loop i {
+        initial .w = fasm_writer_new();
+        initial .err: #ok | FasmErr = #ok;
+        while err == #ok && i < nl.cells.len;
+        r = add_rtl_cell(w, nl.cells[i], kind);
+        w' = match r { (w2 is FasmWriter) -> w2, _ -> w };
+        err' = match r { (w2 is FasmWriter) -> #ok, e -> e };
+    };
+    match st.err { #ok -> st.w, e -> e }
+}
+
+local same_exact(a: FasmFeature, b: FasmFeature) -> bool = a.is_vector == b.is_vector
+    && a.bit_lo == b.bit_lo
+    && a.bit_width == b.bit_width
+    && a.val_lo == b.val_lo
+    && a.val_hi == b.val_hi;
+
+local features_conflict(prev: FasmFeature, cur: FasmFeature) -> bool = if prev.tile != cur.tile
+    || prev.feature != cur.feature { false } else if same_exact(prev, cur) { false } else if !prev.is_vector
+    || !cur.is_vector { true } else { cur.bit_lo <= prev.bit_lo + prev.bit_width - 1 };
+
+/// Canonically sorts all non-zero features in [w], deduplicates exact duplicates, and fails closed with
+/// `#featureConflict` on conflicting or overlapping bit-range definitions.
+fasm_canonicalize(w: FasmWriter) -> [FasmFeature] | FasmErr {
+    nz = loop i {
+        initial .acc: [FasmFeature] = [];
+        while i < w.features.len;
+        acc' = if w.features[i].val_lo == 0 && w.features[i].val_hi == 0 { acc } else {
+            acc.push(w.features[i])
+        };
+    }.acc;
+    sorted = sort_features(nz);
+    st = loop i {
+        initial .out: [FasmFeature] = [];
+        initial .conflict = false;
+        while !conflict && i < sorted.len;
+        cur = sorted[i];
+        dup = out.len > 0
+            && out[out.len - 1].tile == cur.tile
+            && out[out.len - 1].feature == cur.feature
+            && same_exact(out[out.len - 1], cur);
+        bad = out.len > 0 && !dup && features_conflict(out[out.len - 1], cur);
+        out' = if dup || bad { out } else { out.push(cur) };
+        conflict' = bad;
+    };
+    if st.conflict { #featureConflict } else { st.out }
+}
+
+/// Formats a single canonical [FasmFeature] into its Project X-Ray FASM text line.
+fasm_format_feature(f: FasmFeature) -> Utf8String {
+    base = f.tile ++ "." ++ f.feature;
+    if !f.is_vector { base } else if f.bit_width == 1 {
+        base ++ "[" ++ rtl_int_to_str(f.bit_lo) ++ "]"
+    } else {
+        rng = "[" ++ rtl_int_to_str(f.bit_lo + f.bit_width - 1) ++ ":" ++ rtl_int_to_str(f.bit_lo) ++ "]";
+        val = rtl_int_to_str(f.bit_width) ++ "'b" ++ format_bits_msb(f.bit_width, f.val_lo, f.val_hi);
+        base ++ rng ++ " = " ++ val
+    }
+}
+
+/// Emits canonically sorted, deduplicated Project X-Ray FASM lines for [w].
+fasm_emit_lines(w: FasmWriter) -> [Utf8String] | FasmErr = match fasm_canonicalize(w) {
+    (fs is [FasmFeature]) -> for i in 0..<fs.len { fasm_format_feature(fs[i]) },
+    e -> e,
+};
+
+/// Emits newline-joined canonical Project X-Ray FASM text for [w].
+fasm_emit_text(w: FasmWriter) -> Utf8String | FasmErr = match fasm_emit_lines(w) {
+    (ls is [Utf8String]) -> ls.concat("\n"),
+    e -> e,
+};
+
+/// Computes canonicalization statistics (raw, canonical, deduplicated, zero-elided, distinct tiles).
+fasm_emit_stats(w: FasmWriter) -> FasmEmitStats | FasmErr {
+    elided = loop i {
+        initial .z = 0;
+        while i < w.features.len;
+        z' = if w.features[i].val_lo == 0 && w.features[i].val_hi == 0 { z + 1 } else { z };
+    }.z;
+    match fasm_canonicalize(w) {
+        (fs is [FasmFeature]) -> {
+            tiles = loop i {
+                initial .cnt = 0;
+                while i < fs.len;
+                cnt' = if i == 0 || fs[i].tile != fs[i - 1].tile { cnt + 1 } else { cnt };
+            }.cnt;
+            FasmEmitStats(
+                raw_count: w.features.len,
+                canonical_count: fs.len,
+                dedup_count: w.features.len - elided - fs.len,
+                elided_zero_count: elided,
+                tile_count: tiles,
+            )
+        },
+        e -> e,
+    }
+}
