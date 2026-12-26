@@ -1,0 +1,476 @@
+//! Pure-Zed (`PortCaps = []`) VROOOM Temporal Anti-Aliasing (TAA) jitter and history clamping module.
+//!
+//! Implements low-discrepancy Halton(2, 3) subpixel camera jitter ([halton_radical_inv],
+//! [taa_halton23_sample], [taa_halton23_sequence], [taa_unjitter_uv]), exact reversible YCoCg color-space
+//! transforms ([rgb_to_ycocg], [ycocg_to_rgb]), Karis HDR luminance tonemapping ([karis_tonemap],
+//! [karis_inv_tonemap]), 3x3 neighborhood YCoCg AABB and Salvi variance-clipped bounding boxes
+//! ([taa_ycocg_neighborhood_box], [taa_clamp_ycocg_aabb], [taa_clip_ycocg_aabb]), motion-vector reprojection
+//! with bilinear history sampling ([taa_reproject_pixel], [taa_sample_bilinear]), and
+//! disocclusion/velocity-adaptive temporal resolve ([taa_resolve_pixel], [taa_resolve_frame]).
+
+PortCaps = [];
+
+/// Default Halton(2, 3) temporal jitter cycle length in frames.
+TAA_DEFAULT_PERIOD = 16;
+
+/// Default stationary temporal blend factor (5% current frame, 95% history).
+TAA_DEFAULT_ALPHA = 0.05;
+
+/// Default Salvi variance-clipping standard deviation multiplier (`gamma`).
+TAA_DEFAULT_GAMMA = 1.25;
+
+/// Default depth discontinuity threshold triggering full history rejection.
+TAA_DEFAULT_DEPTH_EPS = 0.01;
+
+/// Default per-pixel velocity blend ramp scaling factor.
+TAA_DEFAULT_VEL_SCALE = 0.04;
+
+local HALTON_BASE_X = 2;
+
+local HALTON_BASE_Y = 3;
+
+local KERNEL_3X3_LEN = 9;
+
+local LUMA_R = 0.2126;
+
+local LUMA_G = 0.7152;
+
+local LUMA_B = 0.0722;
+
+local CLIP_EPS = 1e-12;
+
+local TONEMAP_MAX_LUMA = 0.999999;
+
+local NINE_F = 9.0;
+
+/// Fail-closed error atoms returned by TAA validation, jitter, neighborhood, and resolve APIs.
+type TaaErr = #invalidDimensions
+    | #invalidFrameIndex
+    | #invalidKernel
+    | #invalidConfig
+    | #nonFiniteInput
+    | #invalidBuffer;
+
+/// Linear HDR/LDR RGB color triplet.
+struct Rgb { r: f64 = 0.0, g: f64 = 0.0, b: f64 = 0.0 }
+
+/// Perceptual opponent luminance-chrominance (`Y`, `Co`, `Cg`) color triplet.
+struct YCoCg { y: f64 = 0.0, co: f64 = 0.0, cg: f64 = 0.0 }
+
+/// 2D normalized texture coordinate `(u, v)`.
+struct Uv2 { u: f64 = 0.0, v: f64 = 0.0 }
+
+/// Single frame entry in the Halton(2, 3) subpixel jitter sequence.
+struct JitterSample {
+    frame_index: int = 0,
+    u: f64 = 0.0,
+    v: f64 = 0.0,
+    offset_px_x: f64 = 0.0,
+    offset_px_y: f64 = 0.0,
+    ndc_x: f64 = 0.0,
+    ndc_y: f64 = 0.0,
+}
+
+/// 3x3 YCoCg neighborhood bounding box with first- and second-moment statistics.
+struct YCoCgBox {
+    min_c: YCoCg = YCoCg(),
+    max_c: YCoCg = YCoCg(),
+    mean: YCoCg = YCoCg(),
+    stddev: YCoCg = YCoCg(),
+}
+
+/// Configuration parameters for temporal anti-aliasing resolve and history rejection.
+struct TaaConfig {
+    blend_alpha: f64 = 0.05,
+    variance_gamma: f64 = 1.25,
+    use_clip_aabb: bool = true,
+    use_variance_clamp: bool = true,
+    use_karis_luma_weight: bool = true,
+    disocclusion_depth_eps: f64 = 0.01,
+    velocity_reject_scale: f64 = 0.04,
+}
+
+/// Motion-vector reprojection result in previous-frame pixel coordinates.
+struct MotionReproj { prev_x: f64 = 0.0, prev_y: f64 = 0.0, in_bounds: bool = false, speed_px: f64 = 0.0 }
+
+/// Resolved TAA output for a single pixel, including clamped history and rejection telemetry.
+struct TaaPixelResult {
+    resolved: Rgb = Rgb(),
+    clamped_history: Rgb = Rgb(),
+    effective_alpha: f64 = 1.0,
+    disoccluded: bool = false,
+    clipped: bool = false,
+}
+
+local fin(x: f64) -> bool = x == x && x - x == 0.0;
+
+local fin_rgb(c: Rgb) -> bool = fin(c.r) && fin(c.g) && fin(c.b);
+
+local abs_f(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
+
+local min_f(a: f64, b: f64) -> f64 = if a < b { a } else { b };
+
+local max_f(a: f64, b: f64) -> f64 = if a > b { a } else { b };
+
+local clamp_f(x: f64, lo: f64, hi: f64) -> f64 = min_f(hi, max_f(lo, x));
+
+local clamp_i(x: int, lo: int, hi: int) -> int = if x < lo { lo } else if x > hi { hi } else { x };
+
+local rgb_lerp(a: Rgb, b: Rgb, t: f64) -> Rgb {
+    u = 1.0 - t;
+    Rgb(r: a.r * u + b.r * t, g: a.g * u + b.g * t, b: a.b * u + b.b * t)
+}
+
+local ycocg_min(a: YCoCg, b: YCoCg) -> YCoCg = YCoCg(
+    y: min_f(a.y, b.y),
+    co: min_f(a.co, b.co),
+    cg: min_f(a.cg, b.cg),
+);
+
+local ycocg_max(a: YCoCg, b: YCoCg) -> YCoCg = YCoCg(
+    y: max_f(a.y, b.y),
+    co: max_f(a.co, b.co),
+    cg: max_f(a.cg, b.cg),
+);
+
+local ycocg_dist_linf(a: YCoCg, b: YCoCg) -> f64 = max_f(
+    abs_f(a.y - b.y),
+    max_f(abs_f(a.co - b.co), abs_f(a.cg - b.cg)),
+);
+
+/// Constructs a linear [Rgb] triplet.
+rgb(r: f64, g: f64, b: f64) -> Rgb = Rgb(r:, g:, b:);
+
+/// Constructs a [YCoCg] triplet.
+ycocg(y: f64, co: f64, cg: f64) -> YCoCg = YCoCg(y:, co:, cg:);
+
+/// Constructs a 2D texture coordinate [Uv2].
+uv2(u: f64, v: f64) -> Uv2 = Uv2(u:, v:);
+
+/// Returns the default production [TaaConfig] (5% blend, Salvi variance clipping `gamma = 1.25`).
+taa_default_config() -> TaaConfig = TaaConfig(
+    blend_alpha: TAA_DEFAULT_ALPHA,
+    variance_gamma: TAA_DEFAULT_GAMMA,
+    use_clip_aabb: true,
+    use_variance_clamp: true,
+    use_karis_luma_weight: true,
+    disocclusion_depth_eps: TAA_DEFAULT_DEPTH_EPS,
+    velocity_reject_scale: TAA_DEFAULT_VEL_SCALE,
+);
+
+/// Returns `true` iff all scalar parameters of [cfg] are finite and within valid operating bounds.
+taa_validate_config(cfg: TaaConfig) -> bool = fin(cfg.blend_alpha)
+    && fin(cfg.variance_gamma)
+    && fin(cfg.disocclusion_depth_eps)
+    && fin(cfg.velocity_reject_scale)
+    && cfg.blend_alpha > 0.0
+    && cfg.blend_alpha <= 1.0
+    && cfg.variance_gamma >= 0.0
+    && cfg.disocclusion_depth_eps >= 0.0
+    && cfg.velocity_reject_scale >= 0.0;
+
+/// Evaluates the radical inverse of non-negative [index] in integer [base] (`>= 2`), returning `[0, 1)`.
+halton_radical_inv(index: int, base: int) -> f64 = if index <= 0 || base < 2 { 0.0 } else {
+    bf = f64(base);
+    loop {
+        initial .n = index;
+        initial .f = 1.0 / bf;
+        initial .acc = 0.0;
+        while n > 0;
+        q = n / base;
+        acc' = acc + f64(n - q * base) * f;
+        n' = q;
+        f' = f / bf;
+    }.acc
+};
+
+/// Computes the 1-based Halton(2, 3) subpixel jitter for [frame_index] over cycle [period] and viewport.
+taa_halton23_sample(frame_index: int, period: int, width: int, height: int) -> JitterSample
+    | TaaErr = if width < 1 || height < 1 { #invalidDimensions } else if frame_index < 0 || period < 1 {
+    #invalidFrameIndex
+} else {
+    h_idx = frame_index - frame_index / period * period + 1;
+    (u, v) = (halton_radical_inv(h_idx, HALTON_BASE_X), halton_radical_inv(h_idx, HALTON_BASE_Y));
+    (ox, oy) = (u - 0.5, v - 0.5);
+    JitterSample(
+        frame_index:,
+        u:,
+        v:,
+        offset_px_x: ox,
+        offset_px_y: oy,
+        ndc_x: 2.0 * ox / f64(width),
+        ndc_y: 2.0 * oy / f64(height),
+    )
+};
+
+/// Generates the full deterministic [period]-frame Halton(2, 3) subpixel jitter table.
+taa_halton23_sequence(period: int, width: int, height: int) -> [JitterSample] | TaaErr = if width < 1
+    || height < 1 { #invalidDimensions } else if period < 1 { #invalidFrameIndex } else {
+    loop i {
+        initial .out: [JitterSample] = [];
+        while i < period;
+        s = taa_halton23_sample(i, period, width, height);
+        out' = if s is JitterSample { out.push(s) } else { out };
+    }.out
+};
+
+/// Removes subpixel camera [jitter] from a jittered normalized screen coordinate [uv].
+taa_unjitter_uv(uv: Uv2, jitter: JitterSample, width: int, height: int) -> Uv2 | TaaErr = if width < 1
+    || height < 1 { #invalidDimensions } else if !fin(uv.u)
+    || !fin(uv.v)
+    || !fin(jitter.offset_px_x)
+    || !fin(jitter.offset_px_y) { #nonFiniteInput } else {
+    Uv2(u: uv.u - jitter.offset_px_x / f64(width), v: uv.v - jitter.offset_px_y / f64(height))
+};
+
+/// Converts linear [Rgb] to reversible opponent [YCoCg] color space.
+rgb_to_ycocg(c: Rgb) -> YCoCg = YCoCg(
+    y: 0.25 * c.r + 0.5 * c.g + 0.25 * c.b,
+    co: 0.5 * c.r - 0.5 * c.b,
+    cg: -0.25 * c.r + 0.5 * c.g - 0.25 * c.b,
+);
+
+/// Converts [YCoCg] back to linear [Rgb] (exact inverse of [rgb_to_ycocg]).
+ycocg_to_rgb(c: YCoCg) -> Rgb {
+    tmp = c.y - c.cg;
+    Rgb(r: tmp + c.co, g: c.y + c.cg, b: tmp - c.co)
+}
+
+/// Computes Rec.709 relative luminance clamped to non-negative values.
+rgb_luma(c: Rgb) -> f64 = max_f(0.0, LUMA_R * c.r + LUMA_G * c.g + LUMA_B * c.b);
+
+/// Applies Karis luminance-weighted Reinhard HDR tonemapping `c / (1 + luma(c))`.
+karis_tonemap(c: Rgb) -> Rgb {
+    inv = 1.0 / (1.0 + rgb_luma(c));
+    Rgb(r: c.r * inv, g: c.g * inv, b: c.b * inv)
+}
+
+/// Applies the inverse Karis Reinhard tonemap `c / (1 - luma(c))` with high-luminance floor protection.
+karis_inv_tonemap(c: Rgb) -> Rgb {
+    inv = 1.0 / (1.0 - min_f(rgb_luma(c), TONEMAP_MAX_LUMA));
+    Rgb(r: c.r * inv, g: c.g * inv, b: c.b * inv)
+}
+
+local all_rgb_finite(xs: [Rgb]) -> bool = loop i {
+    initial .ok = true;
+    while i < xs.len && ok;
+    ok' = fin_rgb(xs[i]);
+}.ok;
+
+local all_f64_finite(xs: [f64]) -> bool = loop i {
+    initial .ok = true;
+    while i < xs.len && ok;
+    ok' = fin(xs[i]);
+}.ok;
+
+/// Computes the 3x3 YCoCg neighborhood AABB and optional Salvi variance-clipped box (`mean +/- gamma*sigma`).
+taa_ycocg_neighborhood_box(neighbors: [Rgb], gamma: f64, use_variance: bool) -> YCoCgBox
+    | TaaErr = if neighbors.len != KERNEL_3X3_LEN { #invalidKernel } else if !fin(gamma) || gamma < 0.0 {
+    #invalidConfig
+} else if !all_rgb_finite(neighbors) { #nonFiniteInput } else {
+    c0 = rgb_to_ycocg(neighbors[0]);
+    st = loop i {
+        initial .lo = c0;
+        initial .hi = c0;
+        initial .m1y = 0.0;
+        initial .m1co = 0.0;
+        initial .m1cg = 0.0;
+        while i < KERNEL_3X3_LEN;
+        ci = rgb_to_ycocg(neighbors[i]);
+        lo' = ycocg_min(lo, ci);
+        hi' = ycocg_max(hi, ci);
+        m1y' = m1y + ci.y;
+        m1co' = m1co + ci.co;
+        m1cg' = m1cg + ci.cg;
+    };
+    mean = YCoCg(y: st.m1y / NINE_F, co: st.m1co / NINE_F, cg: st.m1cg / NINE_F);
+    v2 = loop i {
+        initial .vy = 0.0;
+        initial .vco = 0.0;
+        initial .vcg = 0.0;
+        while i < KERNEL_3X3_LEN;
+        ci = rgb_to_ycocg(neighbors[i]);
+        (dy, dco, dcg) = (ci.y - mean.y, ci.co - mean.co, ci.cg - mean.cg);
+        vy' = vy + dy * dy;
+        vco' = vco + dco * dco;
+        vcg' = vcg + dcg * dcg;
+    };
+    sd = YCoCg(y: sqrt(v2.vy / NINE_F), co: sqrt(v2.vco / NINE_F), cg: sqrt(v2.vcg / NINE_F));
+    v_lo = YCoCg(y: mean.y - gamma * sd.y, co: mean.co - gamma * sd.co, cg: mean.cg - gamma * sd.cg);
+    v_hi = YCoCg(y: mean.y + gamma * sd.y, co: mean.co + gamma * sd.co, cg: mean.cg + gamma * sd.cg);
+    min_c = if use_variance { ycocg_max(st.lo, v_lo) } else { st.lo };
+    max_c = if use_variance { ycocg_min(st.hi, v_hi) } else { st.hi };
+    YCoCgBox(min_c:, max_c:, mean:, stddev: sd)
+};
+
+/// Component-wise clamps [history] into the YCoCg bounds of [box].
+taa_clamp_ycocg_aabb(history: YCoCg, box: YCoCgBox) -> YCoCg = YCoCg(
+    y: clamp_f(history.y, box.min_c.y, box.max_c.y),
+    co: clamp_f(history.co, box.min_c.co, box.max_c.co),
+    cg: clamp_f(history.cg, box.min_c.cg, box.max_c.cg),
+);
+
+/// Ray-clips [history] toward the center of [box] in YCoCg space to suppress color-corner ghosting.
+taa_clip_ycocg_aabb(history: YCoCg, box: YCoCgBox) -> YCoCg {
+    (py, pco, pcg) = (
+        0.5 * (box.max_c.y + box.min_c.y),
+        0.5 * (box.max_c.co + box.min_c.co),
+        0.5 * (box.max_c.cg + box.min_c.cg),
+    );
+    (ey, eco, ecg) = (
+        0.5 * (box.max_c.y - box.min_c.y) + CLIP_EPS,
+        0.5 * (box.max_c.co - box.min_c.co) + CLIP_EPS,
+        0.5 * (box.max_c.cg - box.min_c.cg) + CLIP_EPS,
+    );
+    (vy, vco, vcg) = (history.y - py, history.co - pco, history.cg - pcg);
+    au = max_f(abs_f(vy / ey), max_f(abs_f(vco / eco), abs_f(vcg / ecg)));
+    if au > 1.0 {
+        inv = 1.0 / au;
+        YCoCg(y: py + vy * inv, co: pco + vco * inv, cg: pcg + vcg * inv)
+    } else { history }
+}
+
+/// Reprojects pixel `(x, y)` back into previous-frame coordinates via pixel velocity `(vel_x, vel_y)`.
+taa_reproject_pixel(x: int, y: int, vel_x: f64, vel_y: f64, width: int, height: int) -> MotionReproj
+    | TaaErr = if width < 1 || height < 1 || x < 0 || x >= width || y < 0 || y >= height {
+    #invalidDimensions
+} else if !fin(vel_x) || !fin(vel_y) { #nonFiniteInput } else {
+    (px, py) = (f64(x) - vel_x, f64(y) - vel_y);
+    in_b = px >= 0.0 && px <= f64(width - 1) && py >= 0.0 && py <= f64(height - 1);
+    MotionReproj(prev_x: px, prev_y: py, in_bounds: in_b, speed_px: sqrt(vel_x * vel_x + vel_y * vel_y))
+};
+
+/// Computes the effective temporal blend factor, rejecting history on disocclusion or off-screen motion.
+taa_effective_alpha(cfg: TaaConfig, speed_px: f64, depth_delta: f64, in_bounds: bool) -> f64 = if !in_bounds
+    || abs_f(depth_delta) > cfg.disocclusion_depth_eps { 1.0 } else {
+    clamp_f(cfg.blend_alpha + max_f(0.0, speed_px) * cfg.velocity_reject_scale, cfg.blend_alpha, 1.0)
+};
+
+/// Bilinearly samples a flat row-major `[Rgb]` frame buffer at clamped pixel coordinates `(px, py)`.
+taa_sample_bilinear(buf: [Rgb], width: int, height: int, px: f64, py: f64) -> Rgb | TaaErr = if width < 1
+    || height < 1 { #invalidDimensions } else if buf.len != width * height { #invalidBuffer } else if !fin(px)
+    || !fin(py) { #nonFiniteInput } else {
+    (cx, cy) = (clamp_f(px, 0.0, f64(width - 1)), clamp_f(py, 0.0, f64(height - 1)));
+    (x0, y0) = (clamp_i(int(cx), 0, width - 1), clamp_i(int(cy), 0, height - 1));
+    (x1, y1) = (clamp_i(x0 + 1, 0, width - 1), clamp_i(y0 + 1, 0, height - 1));
+    (fx, fy) = (cx - f64(x0), cy - f64(y0));
+    top = rgb_lerp(buf[y0 * width + x0], buf[y0 * width + x1], fx);
+    bot = rgb_lerp(buf[y1 * width + x0], buf[y1 * width + x1], fx);
+    rgb_lerp(top, bot, fy)
+};
+
+local map_karis_neighbors(neighbors: [Rgb], enabled: bool) -> [Rgb] = if !enabled { neighbors } else {
+    loop i {
+        initial .out: [Rgb] = [];
+        while i < neighbors.len;
+        out' = out.push(karis_tonemap(neighbors[i]));
+    }.out
+};
+
+/// Resolves a single pixel via YCoCg 3x3 neighborhood clamping/clipping and adaptive temporal blending.
+taa_resolve_pixel(
+    current: Rgb,
+    history: Rgb,
+    neighbors: [Rgb],
+    vel_x: f64,
+    vel_y: f64,
+    depth_delta: f64,
+    in_bounds: bool,
+    cfg: TaaConfig,
+) -> TaaPixelResult | TaaErr = if !taa_validate_config(cfg) { #invalidConfig } else if neighbors.len
+    != KERNEL_3X3_LEN { #invalidKernel } else if !fin_rgb(current)
+    || !fin_rgb(history)
+    || !fin(vel_x)
+    || !fin(vel_y)
+    || !fin(depth_delta)
+    || !all_rgb_finite(neighbors) { #nonFiniteInput } else {
+    cur_w = if cfg.use_karis_luma_weight { karis_tonemap(current) } else { current };
+    hist_w = if cfg.use_karis_luma_weight { karis_tonemap(history) } else { history };
+    box_res = taa_ycocg_neighborhood_box(
+        map_karis_neighbors(neighbors, cfg.use_karis_luma_weight),
+        cfg.variance_gamma,
+        cfg.use_variance_clamp,
+    );
+    if box_res is TaaErr { box_res } else {
+        hist_y = rgb_to_ycocg(hist_w);
+        clamped_y = if cfg.use_clip_aabb { taa_clip_ycocg_aabb(hist_y, box_res) } else {
+            taa_clamp_ycocg_aabb(hist_y, box_res)
+        };
+        clipped = ycocg_dist_linf(hist_y, clamped_y) > CLIP_EPS;
+        clamped_w = ycocg_to_rgb(clamped_y);
+        spd = sqrt(vel_x * vel_x + vel_y * vel_y);
+        disocc = !in_bounds || abs_f(depth_delta) > cfg.disocclusion_depth_eps;
+        alpha = taa_effective_alpha(cfg, spd, depth_delta, in_bounds);
+        blended_w = rgb_lerp(clamped_w, cur_w, alpha);
+        resolved = if cfg.use_karis_luma_weight { karis_inv_tonemap(blended_w) } else { blended_w };
+        clamped_out = if cfg.use_karis_luma_weight { karis_inv_tonemap(clamped_w) } else { clamped_w };
+        TaaPixelResult(
+            resolved:,
+            clamped_history: clamped_out,
+            effective_alpha: alpha,
+            disoccluded: disocc,
+            clipped:,
+        )
+    }
+};
+
+local gather_3x3(buf: [Rgb], width: int, height: int, cx: int, cy: int) -> [Rgb] = loop dy {
+    initial .out: [Rgb] = [];
+    while dy < 3;
+    ny = clamp_i(cy + dy - 1, 0, height - 1);
+    out' = loop dx {
+        initial .row = out;
+        while dx < 3;
+        nx = clamp_i(cx + dx - 1, 0, width - 1);
+        idx = ny * width + nx;
+        row' = if idx >= 0 && idx < buf.len { row.push(buf[idx]) } else { row };
+    }.row;
+}.out;
+
+/// Resolves an entire `width x height` frame using reprojected bilinear history and 3x3 YCoCg clamping.
+taa_resolve_frame(
+    current: [Rgb],
+    history: [Rgb],
+    vel_x: [f64],
+    vel_y: [f64],
+    depth_delta: [f64],
+    width: int,
+    height: int,
+    cfg: TaaConfig,
+) -> [Rgb] | TaaErr = if width < 1 || height < 1 { #invalidDimensions } else if !taa_validate_config(cfg) {
+    #invalidConfig
+} else {
+    n = width * height;
+    if current.len != n || history.len != n || vel_x.len != n || vel_y.len != n || depth_delta.len != n {
+        #invalidBuffer
+    } else if !all_rgb_finite(current)
+        || !all_rgb_finite(history)
+        || !all_f64_finite(vel_x)
+        || !all_f64_finite(vel_y)
+        || !all_f64_finite(depth_delta) { #nonFiniteInput } else {
+        loop i {
+            initial .out: [Rgb] = [];
+            while i < n;
+            y = i / width;
+            x = i - y * width;
+            rep = taa_reproject_pixel(x, y, vel_x[i], vel_y[i], width, height);
+            out' = if rep is MotionReproj {
+                hs = taa_sample_bilinear(history, width, height, rep.prev_x, rep.prev_y);
+                if hs is Rgb {
+                    nb = gather_3x3(current, width, height, x, y);
+                    pr = taa_resolve_pixel(
+                        current[i],
+                        hs,
+                        nb,
+                        vel_x[i],
+                        vel_y[i],
+                        depth_delta[i],
+                        rep.in_bounds,
+                        cfg,
+                    );
+                    if pr is TaaPixelResult { out.push(pr.resolved) } else { out.push(current[i]) }
+                } else { out.push(current[i]) }
+            } else { out.push(current[i]) };
+        }.out
+    }
+};
