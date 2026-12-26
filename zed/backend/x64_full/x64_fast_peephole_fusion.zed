@@ -1,0 +1,494 @@
+//! Single-pass `O(N)` x86-64 peephole fusion & fast encoder over decoded `MachStream` / encoded bytes
+//! (`zed/backend/x64_full/`, `PortCaps = []`). Performs all 5 peephole classes in ONE linear scan: (1)
+//! self-moves & algebraic identities (`mov r,r`, `add/sub/xor/shift r,0`, `imul r,1`), (2) `mov r,0` -> 2/3B
+//! `xor32 r,r`, (3) store-reload drop/forward, (4) fallthrough `jmp` elision & branch-over-`jmp` inversion,
+//! (5) `cmp r,0`/`test r,r` elision after flag-setting ALU ops. Preserves `@cryptosafe` verbatim.
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, fits_i32, fits_i8, gi, patch_i32, si};
+import encode.{encode_branch_short_into, encode_inst_into};
+import inst.{OP, REG, X64Inst, inst_ri, inst_rr};
+import mop_checks.{decode_with_pcs};
+import mop_lower.{mop_inst_liveness};
+import x64_sib_peep_core.{SibDecMeta, sib_build_dec_meta};
+
+local NO_SLOT = 1;
+
+local ALL16 = 65535;
+
+local ALL32 = 4294967295;
+
+local CALLEE_M = 61496;
+
+/// Per-class rewrite and single-pass telemetry for `x64_fast_peephole_fusion`.
+struct FastPeepStats {
+    scan_passes: int,
+    encode_count: int,
+    self_alg_elim: int,
+    zero_xor_fold: int,
+    store_reload_elim: int,
+    jmp_next_elim: int,
+    branch_invert_fold: int,
+    cmp_zero_elided: int,
+    short_rel8_emitted: int,
+    insts_before: int,
+    insts_after: int,
+    skipped_cryptosafe: int,
+}
+
+/// Output of single-pass `O(N)` peephole fusion over decoded `[X64Inst]` stream ops.
+struct FastPeepOpsOut { ins: [X64Inst], keep: [int], bt: [int], stats: FastPeepStats, changed: bool }
+
+/// Output of single-decode, single-scan, single-encode peephole fusion on encoded x86-64 bytes.
+struct FastPeepCodeOut { code: [int], reloc_offs: [int], stats: FastPeepStats, changed: bool }
+
+local struct ScanCtx { ins: [X64Inst], hr: [int], it: [int], bt: [int], priv: bool }
+
+local struct ScanSt {
+    out: [X64Inst],
+    keep: [int],
+    nbt: [int],
+    kd: (int, int, int),
+    sm: int,
+    sl: [int],
+    ls: (int, int, int, int),
+    fl: (int, int),
+    cnt: [int],
+}
+
+local mk_stats(sp: int, c: [int], ib: int, cs: int) -> FastPeepStats = FastPeepStats(
+    scan_passes: sp,
+    encode_count: 0,
+    self_alg_elim: gi(c, 0, 0),
+    zero_xor_fold: gi(c, 1, 0),
+    store_reload_elim: gi(c, 2, 0),
+    jmp_next_elim: gi(c, 3, 0),
+    branch_invert_fold: gi(c, 4, 0),
+    cmp_zero_elided: gi(c, 5, 0),
+    short_rel8_emitted: 0,
+    insts_before: ib,
+    insts_after: ib - gi(c, 6, 0),
+    skipped_cryptosafe: cs,
+);
+
+/// Returns a zero-initialized [FastPeepStats] record.
+fast_peep_stats_zero() -> FastPeepStats = mk_stats(0, [], 0, 0);
+
+local rb(r: int) -> int = if r >= 0 && r <= 15 then shl(1, r) else 0;
+
+local is_fp(r: int) -> bool = r == REG[#rbp] || r == REG[#rsp];
+
+local is_br(op: int) -> bool = op == OP[#jmp_rel32] || op == OP[#jcc_rel32];
+
+local is_fslot(b: int, d: int) -> bool = b == REG[#rbp] && d < 0 && bitAnd(d, 7) == 0;
+
+local is_zsp(cc: int) -> bool = cc >= 0 && cc <= 15 && bitAnd(shr(3888, cc), 1) != 0;
+
+local si_x(a: [X64Inst], i: int, v: X64Inst) -> [X64Inst] = if i >= 0 && i < a.len then a.set(i, v) else a;
+
+local inc_c(a: [int], i: int) -> [int] = si(a, i, gi(a, i, 0) + 1);
+
+local is_st(op: int) -> bool = op == OP[#store_mem]
+    || op == OP[#store_zero_mem]
+    || op == OP[#movsd_store]
+    || op == EXT_OP[#movaps_store]
+    || op >= EXT_OP[#store_sib] && op <= EXT_OP[#vmovsd_store_sib];
+
+// --- 1. O(1) Bounded Liveness & Flag Lookahead ---
+
+local fl_safe(cx: ScanCtx, start: int, depth: int, zsp: bool) -> bool = loop s {
+    initial .done = false;
+    initial .ok = false;
+    while s < 8 && !done && start + s < cx.ins.len;
+    j = start + s;
+    (ci, rj, op) = (cx.ins[j], gi(cx.hr, j, 0) != 0, cx.ins[j].op);
+    (_, _, _, _, rf, wf, dk) = mop_inst_liveness(ci, rj, false);
+    may = (op == OP[#add_ri] || op == OP[#sub_ri] || op == OP[#xor_ri]) && ci.imm == 0
+        || op == OP[#and_ri] && ci.imm == -1
+        || op == OP[#imul_rr]
+        || op == OP[#cmp_ri] && ci.imm == 0
+        || op == OP[#test_rr] && ci.dst == ci.src;
+    if op == OP[#ret] || op == OP[#ud2] || op == OP[#call_rel32] || op == OP[#call_reg] {
+        (ok', done') = (true, true);
+    } else if is_br(op) {
+        t = if !rj && depth > 0 && (op == OP[#jmp_rel32] || zsp && is_zsp(ci.cc)) then gi(
+            cx.bt,
+            j,
+            -1,
+        ) else -1;
+        o1 = t >= 0 && t < cx.ins.len && fl_safe(cx, t, depth - 1, zsp);
+        (ok', done') = (o1 && (op == OP[#jmp_rel32] || fl_safe(cx, j + 1, depth - 1, true)), true);
+    } else if op == OP[#setcc] || op == OP[#cmovcc] {
+        done' = !zsp || !is_zsp(ci.cc);
+    } else {
+        (ok', done') = if op == OP[#jmp_reg] || dk == 4 || rf != 0 then (false, true) else if wf != 0
+            && !may then (true, true) else (ok, done);
+    };
+}.ok;
+
+local gpr_dead(cx: ScanCtx, k: int, r: int) -> bool = !is_fp(r)
+    && loop s {
+        initial .done = false;
+        initial .dead = false;
+        while s < 8 && !done && k + 1 + s < cx.ins.len;
+        j = k + 1 + s;
+        (ci, rj, op, b) = (cx.ins[j], gi(cx.hr, j, 0) != 0, cx.ins[j].op, rb(r));
+        (rg, wg, _, _, _, _, dk) = mop_inst_liveness(ci, rj, false);
+        c_ok = (r == REG[#r10] || r == REG[#r11]) && !(op == OP[#call_reg] && ci.src == r);
+        r_ok = bitAnd(CALLEE_M, b) == 0 && r != REG[#rax] && r != REG[#rdx];
+        (dead', done') = if op == OP[#ud2] then (true, true) else if op == OP[#ret] then (
+            r_ok,
+            true,
+        ) else if op == OP[#call_rel32] || op == OP[#call_reg] then (c_ok, true) else if is_br(op)
+            || op == OP[#jmp_reg]
+            || dk == 4
+            || bitAnd(rg, b) != 0 then (false, true) else if bitAnd(wg, b) != 0 then (true, true) else (
+            dead,
+            done,
+        );
+    }.dead;
+
+local is_ft_jmp(cx: ScanCtx, k: int) -> bool {
+    t = gi(cx.bt, k, -1);
+    t > k
+        && t < cx.ins.len
+        && (t == k + 1
+            || t - k <= 4
+                && loop j {
+                    initial .ok = true;
+                    while k + 1 + j < t && ok;
+                    ok' = gi(cx.hr, k + 1 + j, 0) == 0
+                        && cx.ins[k + 1 + j].op == OP[#jmp_rel32]
+                        && gi(cx.bt, k + 1 + j, -1) == t;
+                }.ok)
+}
+
+// --- 2. Single-Pass O(N) Block State Machine ---
+
+local rst(s: ScanSt) -> ScanSt = s with { kd = (0, -1, -1), sm = 0, ls = (-1, 0, -1, 0), fl = (-1, 0) };
+
+local drop_k(s: ScanSt, k: int, ci: int) -> (ScanSt, int) = (
+    s with { keep = si(s.keep, k, 0), cnt = inc_c(inc_c(s.cnt, ci), 6) },
+    k + 1,
+);
+
+local inv_ov(sm: int, sl: [int], off: int, sz: int) -> int = if sm == 0 then 0 else loop i {
+    initial .m = sm;
+    while i < 32;
+    (b, v) = (shl(1, i), gi(sl, i, NO_SLOT));
+    m' = if bitAnd(m, b) != 0 && off < v + 8 && v < off + sz then bitAnd(m, bitXor(ALL32, b)) else m;
+}.m;
+
+local find_reg(sm: int, sl: [int], b16: int, disp: int) -> int = if bitAnd(shr(sm, b16), ALL16)
+    == 0 then -1 else loop r {
+    initial .hit = -1;
+    while r < 16 && hit < 0;
+    ok = bitAnd(sm, shl(1, b16 + r)) != 0 && (b16 != 0 || !is_fp(r)) && gi(sl, b16 + r, NO_SLOT) == disp;
+    hit' = if ok then r else hit;
+}.hit;
+
+local step_fl(fl: (int, int), ci: X64Inst, wg: int, wf: int, dk: int) -> (int, int) {
+    (fr, _) = fl;
+    op = ci.op;
+    bw = op >= OP[#and_rr] && op <= OP[#xor_rr]
+        || op == OP[#and_ri]
+        || op == OP[#xor_ri]
+        || op == EXT_OP[#xor32_rr]
+        || (op == OP[#cmp_ri] && ci.imm == 0 || op == OP[#test_rr] && ci.dst == ci.src) && !is_fp(ci.dst);
+    ar = (op == OP[#add_rr] || op == OP[#sub_rr] || op == OP[#add_ri] || op == OP[#sub_ri]) && !is_fp(ci.dst);
+    if dk == 4 || op == OP[#ret] || op == OP[#jmp_rel32] || op == OP[#jmp_reg] || op == OP[#ud2] then (
+        -1,
+        0,
+    ) else if bw then (ci.dst, 1) else if ar then (ci.dst, 2) else if wf != 0
+        || fr >= 0 && bitAnd(wg, rb(fr)) != 0 then (-1, 0) else fl
+}
+
+local step_slots(sm: int, sl: [int], ci: X64Inst, hr: bool, wm: int, priv: bool) -> (int, [int]) {
+    (op, sm0) = (ci.op, bitAnd(sm, bitXor(ALL32, wm)));
+    if op == OP[#call_rel32] || op == OP[#call_reg] {
+        (if priv then bitAnd(sm, CALLEE_M) else 0, sl)
+    } else if !hr && (op == OP[#mov_rr] || op == OP[#movsd_rr]) {
+        b16 = if op == OP[#movsd_rr] then 16 else 0;
+        hit = bitAnd(sm, shl(rb(ci.src), b16)) != 0;
+        if hit then (
+            bitOr(sm0, shl(rb(ci.dst), b16)),
+            si(sl, b16 + ci.dst, gi(sl, b16 + ci.src, NO_SLOT)),
+        ) else (sm0, sl)
+    } else if !hr && priv && (op == OP[#load_mem] || op == OP[#movsd_load]) && is_fslot(ci.src, ci.disp) {
+        b16 = if op == OP[#movsd_load] then 16 else 0;
+        (bitOr(sm0, shl(rb(ci.dst), b16)), si(sl, b16 + ci.dst, ci.disp))
+    } else if !is_st(op) { (sm0, sl) } else if !priv
+        || ci.dst == REG[#rsp]
+        || op >= EXT_OP[#store_sib] && op <= EXT_OP[#vmovsd_store_sib] { (0, sl) } else if ci.dst
+        == REG[#rbp] {
+        sa = inv_ov(sm0, sl, ci.disp, if op == EXT_OP[#movaps_store] then 16 else 8);
+        ok_s = !hr
+            && is_fslot(ci.dst, ci.disp)
+            && (op == OP[#store_mem] && !is_fp(ci.src) || op == OP[#movsd_store]);
+        b16 = if op == OP[#movsd_store] then 16 else 0;
+        if ok_s then (bitOr(sa, shl(rb(ci.src), b16)), si(sl, b16 + ci.src, ci.disp)) else (sa, sl)
+    } else { (sm0, sl) }
+}
+
+local step_st(cx: ScanCtx, s: ScanSt, ci: X64Inst, hr: bool, k: int) -> ScanSt {
+    op = ci.op;
+    (om0, _, _) = s.kd;
+    (_, wg, _, wx, _, wf, dk) = mop_inst_liveness(ci, hr, cx.priv);
+    fl1 = step_fl(s.fl, ci, wg, wf, dk);
+    if dk == 4 || op == OP[#ret] || op == OP[#jmp_rel32] || op == OP[#jmp_reg] || op == OP[#ud2] {
+        rst(s)
+    } else if bitAnd(wg, bitOr(rb(REG[#rbp]), rb(REG[#rsp]))) != 0 {
+        s with { kd = (bitAnd(om0, bitXor(ALL16, wg)), -1, -1), sm = 0, ls = (-1, 0, -1, 0), fl = fl1 }
+    } else {
+        omb = bitAnd(om0, bitXor(ALL16, wg));
+        c1 = !hr && (op == OP[#mov_ri32] || op == OP[#movabs] || op == OP[#mov_eax_imm32]) && ci.imm == 1;
+        rd1 = if op == OP[#mov_eax_imm32] then REG[#rax] else ci.dst;
+        kd1 = if c1 then (bitOr(omb, rb(rd1)), rd1, k) else if !hr
+            && op == OP[#mov_rr]
+            && bitAnd(om0, rb(ci.src)) != 0 then (bitOr(omb, rb(ci.dst)), -1, -1) else (omb, -1, -1);
+        (sm1, sl1) = step_slots(s.sm, s.sl, ci, hr, bitOr(wg, shl(wx, 16)), cx.priv);
+        (lb, _, lr, lx) = s.ls;
+        lh = lb >= 0 && (bitAnd(wg, rb(lb)) != 0 || bitAnd(if lx == 0 then wg else wx, rb(lr)) != 0);
+        ls1 = if !hr && op == OP[#store_mem] && !is_fp(ci.src) then (ci.dst, ci.disp, ci.src, 0) else if !hr
+            && op == OP[#movsd_store] then (ci.dst, ci.disp, ci.src, 1) else if is_st(op)
+            || op == OP[#call_rel32]
+            || op == OP[#call_reg]
+            || lh then (-1, 0, -1, 0) else s.ls;
+        s with { kd = kd1, sm = sm1, sl = sl1, ls = ls1, fl = fl1 }
+    }
+}
+
+local rep_k(cx: ScanCtx, s: ScanSt, k: int, ni: X64Inst, cidx: int) -> (ScanSt, int) = (
+    step_st(cx, s with { out = si_x(s.out, k, ni), cnt = inc_c(s.cnt, cidx) }, ni, false, k),
+    k + 1,
+);
+
+// --- 3. Five Peephole Class Rewriters (Single O(N) Scan) ---
+
+local try_srl(cx: ScanCtx, s: ScanSt, ci: X64Inst) -> (int, X64Inst) {
+    (lb, ld, lr, lx) = s.ls;
+    (op, ix) = (ci.op, ci.op == OP[#movsd_load]);
+    if !(op == OP[#load_mem] && !is_fp(ci.dst) || ix) { (0, ci) } else {
+        (b16, mop) = if ix then (16, OP[#movsd_rr]) else (0, OP[#mov_rr]);
+        if lb >= 0 && lx == (if ix then 1 else 0) && ci.src == lb && ci.disp == ld {
+            fw = ix || !is_fp(lr);
+            if ci.dst == lr then (1, ci) else if fw then (2, inst_rr(mop, ci.dst, lr)) else (0, ci)
+        } else if cx.priv && is_fslot(ci.src, ci.disp) {
+            hit = bitAnd(s.sm, shl(rb(ci.dst), b16)) != 0 && gi(s.sl, b16 + ci.dst, NO_SLOT) == ci.disp;
+            r = if hit then -1 else find_reg(s.sm, s.sl, b16, ci.disp);
+            if hit then (1, ci) else if r >= 0 then (2, inst_rr(mop, ci.dst, r)) else (0, ci)
+        } else { (0, ci) }
+    }
+}
+
+local try_br_opt(cx: ScanCtx, s: ScanSt, k: int) -> (ScanSt, int) {
+    (ci, op, n) = (cx.ins[k], cx.ins[k].op, cx.ins.len);
+    t2 = if k + 1 < n then gi(cx.bt, k + 1, -1) else -1;
+    i0 = op == OP[#jcc_rel32] && ci.cc >= 0 && ci.cc <= 15 && k + 2 < n && gi(cx.bt, k, -1) == k + 2;
+    i1 = gi(cx.it, k + 1, 0) == 0 && gi(cx.hr, k + 1, 0) == 0 && cx.ins[k + 1].op == OP[#jmp_rel32];
+    if op == OP[#jmp_rel32] && is_ft_jmp(cx, k) {
+        (rst(s with { keep = si(s.keep, k, 0), cnt = inc_c(inc_c(s.cnt, 3), 6) }), k + 1)
+    } else if op == OP[#jcc_rel32] && gi(cx.bt, k, -1) == k + 1 && k + 1 < n { drop_k(s, k, 3) } else if !(i0
+        && i1
+        && t2 >= 0
+        && t2 < n) { (s, -1) } else if t2 == k + 2 {
+        c2 = si(inc_c(inc_c(s.cnt, 3), 4), 6, gi(s.cnt, 6, 0) + 2);
+        (s with { keep = si(si(s.keep, k, 0), k + 1, 0), cnt = c2 }, k + 2)
+    } else {
+        ni = ci with { cc = bitXor(ci.cc, 1) };
+        c1 = inc_c(inc_c(s.cnt, 4), 6);
+        s1 = s with {
+            out = si_x(s.out, k, ni),
+            keep = si(s.keep, k + 1, 0),
+            nbt = si(s.nbt, k, t2),
+            cnt = c1,
+        };
+        (s1, k + 2)
+    }
+}
+
+local try_alu_zero_cmp(cx: ScanCtx, s: ScanSt, k: int) -> (ScanSt, int) {
+    (ci, op) = (cx.ins[k], cx.ins[k].op);
+    is_id = op >= OP[#shl_ri] && op <= OP[#shr_ri] && ci.imm == 0
+        || ((op == OP[#add_ri] || op == OP[#sub_ri] || op == OP[#xor_ri]) && ci.imm == 0
+            || op == OP[#and_ri] && ci.imm == -1)
+            && fl_safe(cx, k + 1, 1, false);
+    if (op == OP[#mov_rr] && !is_fp(ci.dst) || op == OP[#movsd_rr]) && ci.dst == ci.src
+        || !is_fp(ci.dst) && is_id { drop_k(s, k, 0) } else if op == OP[#imul_rr]
+        && !is_fp(ci.dst)
+        && fl_safe(cx, k + 1, 1, false) {
+        (om, kdr, kdi) = s.kd;
+        if bitAnd(om, rb(ci.src)) != 0 {
+            d0 = ci.src != ci.dst && kdr == ci.src && kdi == k - 1 && k > 0 && gi(s.keep, k - 1, 0) != 0;
+            dd = d0 && gi(cx.it, k, 0) == 0 && gi(cx.hr, k - 1, 0) == 0 && gpr_dead(cx, k, ci.src);
+            kp1 = if dd then si(si(s.keep, k, 0), k - 1, 0) else si(s.keep, k, 0);
+            kd1 = if dd then (bitAnd(om, bitXor(ALL16, rb(ci.src))), -1, -1) else s.kd;
+            c1 = si(inc_c(s.cnt, 0), 6, gi(s.cnt, 6, 0) + (if dd then 2 else 1));
+            (s with { keep = kp1, kd = kd1, cnt = c1 }, k + 1)
+        } else if bitAnd(om, rb(ci.dst)) != 0 && ci.dst != ci.src && !is_fp(ci.src) {
+            rep_k(cx, s, k, inst_rr(OP[#mov_rr], ci.dst, ci.src), 0)
+        } else { (s, -1) }
+    } else if (op == OP[#mov_ri32] || op == OP[#mov_eax_imm32] || op == OP[#movabs]) && ci.imm == 0 {
+        rd = if op == OP[#mov_eax_imm32] then REG[#rax] else ci.dst;
+        x32 = inst_rr(EXT_OP[#xor32_rr], rd, rd);
+        z_f = inst_ri(if rd == REG[#rax] then OP[#mov_eax_imm32] else OP[#mov_ri32], rd, 0);
+        if !is_fp(rd) && fl_safe(cx, k + 1, 1, false) then rep_k(cx, s, k, x32, 1) else if op == OP[#movabs]
+            && !is_fp(rd) then rep_k(cx, s, k, z_f, 1) else (s, -1)
+    } else if (op == OP[#cmp_ri] && ci.imm == 0 || op == OP[#test_rr] && ci.dst == ci.src) && !is_fp(ci.dst) {
+        (fr, fk) = s.fl;
+        ok_c = fr == ci.dst && (fk == 1 || fk == 2 && fl_safe(cx, k + 1, 2, true));
+        if ok_c then drop_k(s, k, 5) else (s, -1)
+    } else { (s, -1) }
+}
+
+local scan_step(cx: ScanCtx, s: ScanSt, k: int) -> (ScanSt, int) {
+    ci = cx.ins[k];
+    if gi(cx.hr, k, 0) != 0 { (step_st(cx, s, ci, true, k), k + 1) } else {
+        (s1, k1) = if is_br(ci.op) then try_br_opt(cx, s, k) else (s, -1);
+        (s2, k2) = if k1 >= 0 then (s1, k1) else try_alu_zero_cmp(cx, s, k);
+        if k2 >= 0 { (s2, k2) } else {
+            (sm, sr) = try_srl(cx, s, ci);
+            if sm == 1 then drop_k(s, k, 2) else if sm == 2 then rep_k(cx, s, k, sr, 2) else (
+                step_st(cx, s, ci, false, k),
+                k + 1,
+            )
+        }
+    }
+}
+
+/// Runs ALL 5 peephole classes in ONE `O(N)` linear scan directly over decoded `MachStream` fields. Preserves
+/// `@cryptosafe` verbatim (`scan_passes == 0`, `changed == false`).
+x64_fast_peephole_fuse_ops(
+    ins: [X64Inst],
+    hr: [int],
+    it: [int],
+    bt: [int],
+    esc: bool,
+    hf: bool,
+    cs: bool,
+) -> FastPeepOpsOut {
+    n = ins.len;
+    if cs || n == 0 {
+        st_z = mk_stats(0, [], n, if cs then 1 else 0);
+        FastPeepOpsOut(ins:, keep: fill_ints(n, 1), bt:, stats: st_z, changed: false)
+    } else {
+        cx = ScanCtx(ins:, hr:, it:, bt:, priv: !esc && hf);
+        fin = loop {
+            initial k = 0;
+            initial .st = ScanSt(
+                out: ins,
+                keep: fill_ints(n, 1),
+                nbt: bt,
+                kd: (0, -1, -1),
+                sm: 0,
+                sl: fill_ints(32, NO_SLOT),
+                ls: (-1, 0, -1, 0),
+                fl: (-1, 0),
+                cnt: fill_ints(7, 0),
+            );
+            while k < n;
+            (st', k') = scan_step(cx, if gi(it, k, 0) != 0 then rst(st) else st, k);
+        }.st;
+        c = fin.cnt;
+        tot = gi(c, 0, 0) + gi(c, 1, 0) + gi(c, 2, 0) + gi(c, 3, 0) + gi(c, 4, 0) + gi(c, 5, 0);
+        st_o = mk_stats(1, c, n, 0);
+        FastPeepOpsOut(ins: fin.out, keep: fin.keep, bt: fin.nbt, stats: st_o, changed: tot > 0)
+    }
+}
+
+// --- 4. Single-Pass Fast Encoder & End-to-End Byte-Stream Entrypoint ---
+
+local enc_one(buf: [int], ci: X64Inst, k: int, t: int, no: [int]) -> ([int], int, int, bool) {
+    (bwd, fwd) = (is_br(ci.op) && t >= 0 && t <= k, is_br(ci.op) && t > k);
+    toff = if t == k then buf.len else gi(no, t, 0);
+    (d8, use8) = (toff - (buf.len + 2), bwd && fits_i8(toff - (buf.len + 2)));
+    d32 = toff - (buf.len + (if ci.op == OP[#jcc_rel32] then 6 else 5));
+    res = if use8 then encode_branch_short_into(buf, ci with { disp = d8 }) else encode_inst_into(
+        buf,
+        if bwd then ci with { disp = d32 } else if fwd then ci with { disp = 0 } else ci,
+    );
+    match res {
+        #invalidInst -> (buf, 0, -1, false),
+        b1 -> (b1, if use8 then 1 else 0, if fwd then b1.len else -1, true),
+    }
+}
+
+/// Encodes kept instructions ONCE in `O(N)`, emitting 2B `rel8` backward branches inline and patching forward
+/// `rel32` branches + [relocs] in one pass.
+x64_fast_machstream_encode(orig: [int], relocs: [int], m: SibDecMeta, r: FastPeepOpsOut) -> (
+    [int],
+    [int],
+    int,
+    bool,
+) {
+    n = m.ds.insts.len;
+    em = loop k {
+        initial .buf: [int] = [];
+        initial .no = fill_ints(n + 1, 0);
+        initial .fb: [(int, int)] = [];
+        initial .r8 = 0;
+        initial .ok = true;
+        while k < n && ok;
+        no' = si(no, k, buf.len);
+        if gi(r.keep, k, 0) != 0 {
+            if gi(m.hr, k, 0) != 0 {
+                (s0, e0) = (gi(m.ds.pcs, k, 0), gi(m.ds.next_pcs, k, 0));
+                buf' = loop j {
+                    initial .b = buf;
+                    while s0 + j < e0;
+                    b*.push(gi(orig, s0 + j, 0));
+                }.b;
+            } else {
+                t = gi(r.bt, k, -1);
+                (b1, dr8, fpos, eok) = enc_one(buf, r.ins[k], k, t, no);
+                (buf', r8', ok') = (b1, r8 + dr8, eok);
+                if fpos >= 0 {
+                    fb*.push((fpos, t));
+                };
+            };
+        };
+    };
+    no_all = si(em.no, n, em.buf.len);
+    pat = loop j {
+        initial .buf = em.buf;
+        initial .ok = em.ok;
+        while j < em.fb.len && ok;
+        (eo, t) = em.fb[j];
+        d = gi(no_all, t, 0) - eo;
+        ok1 = t >= 0 && t < n && fits_i32(d);
+        (buf', ok') = if ok1 then (patch_i32(buf, eo - 4, d), ok) else (buf, false);
+    };
+    nrel = for i in 0..<relocs.len {
+        fi = gi(m.ri, i, 0);
+        gi(no_all, fi, 0) + (gi(relocs, i, 0) - gi(m.ds.pcs, fi, 0))
+    };
+    if !pat.ok then ([], [], 0, false) else (pat.buf, nrel, em.r8, true)
+}
+
+/// Runs single-decode, single-`O(N)`-scan, single-encode peephole fusion on raw x86-64 bytes [code].
+/// Preserves `@cryptosafe` verbatim (0 scans/encodes); skips encode when zero rewrites apply.
+x64_fast_peephole_fuse_code(code: [int], reloc_offs: [int], cryptosafe: bool) -> FastPeepCodeOut {
+    unch = FastPeepCodeOut(code:, reloc_offs:, stats: fast_peep_stats_zero(), changed: false);
+    if cryptosafe { unch with { stats = mk_stats(0, [], 0, 1) } } else if code.len == 0 { unch } else {
+        match decode_with_pcs(code) {
+            #decodeError -> unch,
+            ds -> {
+                m = sib_build_dec_meta(code, reloc_offs, ds);
+                if !m.ok || ds.insts.len == 0 { unch } else {
+                    r = x64_fast_peephole_fuse_ops(ds.insts, m.hr, m.it, m.bt, m.esc, m.hf, false);
+                    if !r.changed { unch with { stats = r.stats } } else {
+                        (nb, nr, r8, eok) = x64_fast_machstream_encode(code, reloc_offs, m, r);
+                        st1 = r.stats with { encode_count = 1, short_rel8_emitted = r8 };
+                        if !eok then unch with { stats = r.stats } else FastPeepCodeOut(
+                            code: nb,
+                            reloc_offs: nr,
+                            stats: st1,
+                            changed: true,
+                        )
+                    }
+                }
+            },
+        }
+    }
+}
