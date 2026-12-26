@@ -1,0 +1,444 @@
+//! Pure-Zed (`PortCaps = []`) eager startup `DynLibs = [...]` manifest verifier, topological pre-entry
+//! linker, `.zed_got` resolver, and RELRO read-only locker (`zed/lib/dynlib/zabi_eager_startup_linker.zed`).
+//!
+//! Exports [VerifiedClosure], [GotReadOk], [zabi_default_config], [zabi_collect_and_verify_closure],
+//! [zabi_resolve_got], [zabi_lock_got_relro], [zabi_got_write], [zabi_got_read], [zabi_can_enter_main], and
+//! [zabi_verify_and_link_startup].
+
+PortCaps = [];
+
+import dynlib.zabi_eager_startup_linker_helpers.{
+    DynLibExport,
+    DynLibImage,
+    DynLibManifestEntry,
+    GotSlotReq,
+    GotTable,
+    OkUnit,
+    StartupLinkErr,
+    StartupLinkResult,
+    StartupLinkerConfig,
+    TopoOrder,
+    VerifiedDigest,
+    ZABI_GOT_PROT_RO,
+    ZABI_GOT_PROT_RW,
+    ZABI_MAX_DYLIBS,
+    ZABI_MAX_GOT_SLOTS,
+    ZABI_PAGE_SIZE,
+    ZABI_PHASE_MAIN_READY,
+    ZABI_SLOT_BYTES,
+    zabi_find_lib_index,
+    zabi_topo_sort,
+    zabi_verify_image,
+};
+
+/// Wrapper holding a verified closure of dynamic library images.
+struct VerifiedClosure { libs: [DynLibImage] }
+
+/// Wrapper holding a successfully read `.zed_got` virtual address.
+struct GotReadOk { vaddr: int }
+
+/// Internal output of manifest validation and transitive closure verification.
+local struct ClosureBuild { libs: [DynLibImage], digests: [int] }
+
+/// Internal result of searching a symbol across verified libraries.
+local struct SymLookup { found: bool, vaddr: int, sig_hash: int, ambiguous: bool }
+
+/// Constructs a fail-closed default [StartupLinkerConfig] with duplicate-symbol rejection enabled.
+zabi_default_config(
+    host_arch: int,
+    trust_key: int,
+    got_base_vaddr: int,
+    got_slot_count: int,
+) -> StartupLinkerConfig = StartupLinkerConfig(
+    host_arch:,
+    trust_key:,
+    got_base_vaddr:,
+    got_slot_count:,
+    allow_duplicate_symbols: false,
+);
+
+/// Validates `DynLibs = [...]` manifest entries for non-empty unique names and capacity bounds.
+local validate_manifest(manifest: [DynLibManifestEntry]) -> OkUnit | StartupLinkErr {
+    if manifest.len > ZABI_MAX_DYLIBS { #capacityExceeded } else {
+        st = loop i {
+            initial .has_err = false;
+            initial .err: StartupLinkErr = #emptyManifestName;
+            while i < manifest.len && !has_err;
+            nm = manifest[i].name;
+            dup = if nm.byte_len == 0 { false } else {
+                loop j {
+                    initial .found = false;
+                    while j < i && !found;
+                    found' = manifest[j].name == nm;
+                }.found
+            };
+            if nm.byte_len == 0 {
+                has_err' = true;
+                err' = #emptyManifestName;
+            } else if dup {
+                has_err' = true;
+                err' = #duplicateManifestEntry;
+            } else {
+                has_err' = false;
+                err' = err;
+            }
+        };
+        if st.has_err { st.err } else { OkUnit(ok: true) }
+    }
+}
+
+/// Verifies all direct manifest entries against [catalog] and returns initial closure lists.
+local seed_manifest_closure(
+    cfg: StartupLinkerConfig,
+    manifest: [DynLibManifestEntry],
+    catalog: [DynLibImage],
+) -> ClosureBuild | StartupLinkErr {
+    seeded = loop i {
+        initial .libs: [DynLibImage] = [];
+        initial .digs: [int] = [];
+        initial .has_err = false;
+        initial .err: StartupLinkErr = #missingDynLib;
+        while i < manifest.len && !has_err;
+        ent = manifest[i];
+        c_idx = zabi_find_lib_index(catalog, ent.name);
+        if c_idx < 0 {
+            (libs', digs', has_err', err') = (libs, digs, true, #missingDynLib);
+        } else if ent.expected_arch != cfg.host_arch {
+            (libs', digs', has_err', err') = (libs, digs, true, #archMismatch);
+        } else {
+            img = catalog[c_idx];
+            vr = zabi_verify_image(
+                img,
+                ent.min_abi_minor,
+                ent.expected_arch,
+                ent.expected_digest,
+                cfg.trust_key,
+            );
+            match vr {
+                VerifiedDigest(digest: d) -> {
+                    (libs', digs', has_err', err') = (libs.push(img), digs.push(d), false, err);
+                },
+                e -> {
+                    (libs', digs', has_err', err') = (libs, digs, true, e);
+                },
+            }
+        }
+    };
+    if seeded.has_err { seeded.err } else { ClosureBuild(libs: seeded.libs, digests: seeded.digs) }
+}
+
+/// Expands transitive dependencies of [seed] via BFS worklist, verifying each image with ZABI v1.
+local expand_transitive_deps(
+    cfg: StartupLinkerConfig,
+    seed: ClosureBuild,
+    catalog: [DynLibImage],
+) -> ClosureBuild | StartupLinkErr {
+    res = loop {
+        initial .qi = 0;
+        initial .libs = seed.libs;
+        initial .digs = seed.digests;
+        initial .has_err = false;
+        initial .err: StartupLinkErr = #missingTransitiveDep;
+        while qi < libs.len && !has_err;
+        deps = libs[qi].deps;
+        step = loop j {
+            initial .ls = libs;
+            initial .ds = digs;
+            initial .he = false;
+            initial .e: StartupLinkErr = #missingTransitiveDep;
+            while j < deps.len && !he;
+            dep_name = deps[j];
+            if zabi_find_lib_index(ls, dep_name) >= 0 {
+                (ls', ds', he', e') = (ls, ds, false, e);
+            } else if ls.len >= ZABI_MAX_DYLIBS {
+                (ls', ds', he', e') = (ls, ds, true, #capacityExceeded);
+            } else {
+                c_idx = zabi_find_lib_index(catalog, dep_name);
+                if c_idx < 0 {
+                    (ls', ds', he', e') = (ls, ds, true, #missingTransitiveDep);
+                } else {
+                    dimg = catalog[c_idx];
+                    match zabi_verify_image(dimg, 0, cfg.host_arch, 0, cfg.trust_key) {
+                        VerifiedDigest(digest: d) -> {
+                            (ls', ds', he', e') = (ls.push(dimg), ds.push(d), false, e);
+                        },
+                        ve -> {
+                            (ls', ds', he', e') = (ls, ds, true, ve);
+                        },
+                    }
+                }
+            }
+        };
+        (qi', libs', digs', has_err', err') = (qi + 1, step.ls, step.ds, step.he, step.e);
+    };
+    if res.has_err { res.err } else { ClosureBuild(libs: res.libs, digests: res.digs) }
+}
+
+/// Validates [manifest], verifies all declared and transitive dylibs in [catalog], and returns closure.
+zabi_collect_and_verify_closure(
+    cfg: StartupLinkerConfig,
+    manifest: [DynLibManifestEntry],
+    catalog: [DynLibImage],
+) -> VerifiedClosure | StartupLinkErr {
+    match validate_manifest(manifest) {
+        OkUnit(ok: _) -> match seed_manifest_closure(cfg, manifest, catalog) {
+            ClosureBuild(libs: ls, digests: ds) -> match expand_transitive_deps(
+                cfg,
+                ClosureBuild(libs: ls, digests: ds),
+                catalog,
+            ) {
+                ClosureBuild(libs: full_libs, digests: _) -> VerifiedClosure(libs: full_libs),
+                e -> e,
+            },
+            e -> e,
+        },
+        e -> e,
+    }
+}
+
+/// Searches [exports] of a single library for [symbol], returning its index or `-1`.
+local find_export_in_lib(exports: [DynLibExport], symbol: Utf8String) -> int = loop i {
+    initial .idx = -1;
+    while i < exports.len && idx < 0;
+    idx' = if exports[i].symbol == symbol { i } else { -1 };
+}.idx;
+
+/// Looks up [symbol] across [ordered_libs], respecting optional [provider_lib] and weak/strong rules.
+local resolve_symbol(
+    ordered_libs: [DynLibImage],
+    provider_lib: Utf8String,
+    symbol: Utf8String,
+    allow_dup: bool,
+) -> SymLookup | StartupLinkErr {
+    if provider_lib.byte_len > 0 {
+        p_idx = zabi_find_lib_index(ordered_libs, provider_lib);
+        if p_idx < 0 { #missingDynLib } else {
+            ex_idx = find_export_in_lib(ordered_libs[p_idx].exports, symbol);
+            if ex_idx < 0 { SymLookup(found: false, vaddr: 0, sig_hash: 0, ambiguous: false) } else {
+                ex = ordered_libs[p_idx].exports[ex_idx];
+                SymLookup(found: true, vaddr: ex.vaddr, sig_hash: ex.sig_hash, ambiguous: false)
+            }
+        }
+    } else {
+        scan = loop i {
+            initial .found = false;
+            initial .strong_count = 0;
+            initial .vaddr = 0;
+            initial .sig_hash = 0;
+            while i < ordered_libs.len;
+            ex_idx = find_export_in_lib(ordered_libs[i].exports, symbol);
+            if ex_idx < 0 {
+                (found', strong_count', vaddr', sig_hash') = (found, strong_count, vaddr, sig_hash);
+            } else {
+                ex = ordered_libs[i].exports[ex_idx];
+                is_strong = !ex.is_weak;
+                take = !found || is_strong && strong_count == 0;
+                found' = true;
+                strong_count' = if is_strong { strong_count + 1 } else { strong_count };
+                vaddr' = if take { ex.vaddr } else { vaddr };
+                sig_hash' = if take { ex.sig_hash } else { sig_hash };
+            }
+        };
+        ambig = !allow_dup && scan.strong_count > 1;
+        SymLookup(found: scan.found, vaddr: scan.vaddr, sig_hash: scan.sig_hash, ambiguous: ambig)
+    }
+}
+
+/// Allocates and eagerly resolves all `.zed_got` slots for [ordered_libs] before RELRO locking.
+zabi_resolve_got(cfg: StartupLinkerConfig, ordered_libs: [DynLibImage], got_reqs: [GotSlotReq]) -> GotTable
+    | StartupLinkErr {
+    if cfg.got_base_vaddr <= 0 || cfg.got_base_vaddr mod ZABI_PAGE_SIZE != 0 {
+        #invalidGotBase
+    } else if cfg.got_slot_count < 0 || cfg.got_slot_count > ZABI_MAX_GOT_SLOTS { #capacityExceeded } else {
+        slots0 = for _i in 0..<cfg.got_slot_count { 0 };
+        filled = loop i {
+            initial .slots = slots0;
+            initial .cnt = 0;
+            initial .has_err = false;
+            initial .err: StartupLinkErr = #invalidGotSlotIndex;
+            while i < got_reqs.len && !has_err;
+            req = got_reqs[i];
+            if req.slot_index < 0 || req.slot_index >= cfg.got_slot_count {
+                (slots', cnt', has_err', err') = (slots, cnt, true, #invalidGotSlotIndex);
+            } else if slots[req.slot_index] != 0 {
+                (slots', cnt', has_err', err') = (slots, cnt, true, #duplicateGotSlot);
+            } else {
+                match resolve_symbol(
+                    ordered_libs,
+                    req.provider_lib,
+                    req.symbol,
+                    cfg.allow_duplicate_symbols,
+                ) {
+                    SymLookup(found: f, vaddr: va, sig_hash: sh, ambiguous: amb) -> if !f {
+                        (slots', cnt', has_err', err') = (slots, cnt, true, #unresolvedSymbol);
+                    } else if amb {
+                        (slots', cnt', has_err', err') = (slots, cnt, true, #duplicateExportSymbol);
+                    } else if sh != req.expected_sig_hash {
+                        (slots', cnt', has_err', err') = (slots, cnt, true, #symbolSigMismatch);
+                    } else {
+                        (slots', cnt', has_err', err') = (slots.set(req.slot_index, va), cnt + 1, false, err);
+                    },
+                    e -> {
+                        (slots', cnt', has_err', err') = (slots, cnt, true, e);
+                    },
+                }
+            }
+        };
+        if filled.has_err { filled.err } else if filled.cnt != cfg.got_slot_count {
+            #uninitializedGotSlot
+        } else {
+            GotTable(
+                base_vaddr: cfg.got_base_vaddr,
+                slot_size: ZABI_SLOT_BYTES,
+                slots: filled.slots,
+                prot: ZABI_GOT_PROT_RW,
+                relro_locked: false,
+                resolved_count: filled.cnt,
+            )
+        }
+    }
+}
+
+/// Locks `.zed_got` read-only (RELRO) after verifying every slot is resolved and non-zero.
+zabi_lock_got_relro(got: GotTable) -> GotTable | StartupLinkErr {
+    all_set = got.resolved_count == got.slots.len
+        && loop i {
+            initial .ok = true;
+            while i < got.slots.len && ok;
+            ok' = got.slots[i] > 0;
+        }.ok;
+    if !all_set { #uninitializedGotSlot } else {
+        GotTable(
+            base_vaddr: got.base_vaddr,
+            slot_size: got.slot_size,
+            slots: got.slots,
+            prot: ZABI_GOT_PROT_RO,
+            relro_locked: true,
+            resolved_count: got.resolved_count,
+        )
+    }
+}
+
+/// Attempts to write [vaddr] to [slot_index] in [got]; fails closed with `#relroWriteFault` if locked.
+zabi_got_write(got: GotTable, slot_index: int, vaddr: int) -> GotTable | StartupLinkErr {
+    if got.relro_locked || got.prot != ZABI_GOT_PROT_RW { #relroWriteFault } else if slot_index < 0
+        || slot_index >= got.slots.len { #invalidGotSlotIndex } else if vaddr <= 0
+        || vaddr mod ZABI_SLOT_BYTES != 0 { #invalidExportVaddr } else {
+        was_zero = got.slots[slot_index] == 0;
+        new_cnt = if was_zero { got.resolved_count + 1 } else { got.resolved_count };
+        GotTable(
+            base_vaddr: got.base_vaddr,
+            slot_size: got.slot_size,
+            slots: got.slots.set(slot_index, vaddr),
+            prot: got.prot,
+            relro_locked: false,
+            resolved_count: new_cnt,
+        )
+    }
+}
+
+/// Reads the resolved virtual address from `.zed_got` at [slot_index].
+zabi_got_read(got: GotTable, slot_index: int) -> GotReadOk | StartupLinkErr {
+    if slot_index < 0 || slot_index >= got.slots.len { #invalidGotSlotIndex } else {
+        va = got.slots[slot_index];
+        if va <= 0 { #uninitializedGotSlot } else { GotReadOk(vaddr: va) }
+    }
+}
+
+/// Verifies every pre-entry invariant required before handing control to `main()`.
+zabi_can_enter_main(res: StartupLinkResult) -> bool {
+    g = res.got;
+    slots_ok = g.resolved_count == g.slots.len
+        && loop i {
+            initial .ok = true;
+            while i < g.slots.len && ok;
+            ok' = g.slots[i] > 0;
+        }.ok;
+    res.phase == ZABI_PHASE_MAIN_READY
+        && res.main_entry_allowed
+        && g.relro_locked
+        && g.prot == ZABI_GOT_PROT_RO
+        && slots_ok
+}
+
+/// Locks resolved [got] under RELRO and builds the final [StartupLinkResult].
+local finalize_startup_result(
+    got: GotTable,
+    load_order: [Utf8String],
+    digests: [int],
+    inits: [int],
+) -> StartupLinkResult | StartupLinkErr = match zabi_lock_got_relro(got) {
+    GotTable(
+        base_vaddr: b,
+        slot_size: ss,
+        slots: sl,
+        prot: pr,
+        relro_locked: rl,
+        resolved_count: rc,
+    ) -> StartupLinkResult(
+        phase: ZABI_PHASE_MAIN_READY,
+        load_order:,
+        verified_digests: digests,
+        got: GotTable(
+            base_vaddr: b,
+            slot_size: ss,
+            slots: sl,
+            prot: pr,
+            relro_locked: rl,
+            resolved_count: rc,
+        ),
+        init_addrs: inits,
+        main_entry_allowed: true,
+    ),
+    e -> e,
+};
+
+/// Executes the full eager startup `DynLibs` verification, topological link, `.zed_got` resolution, and RELRO
+/// lock pipeline prior to entering `main()`.
+zabi_verify_and_link_startup(
+    cfg: StartupLinkerConfig,
+    manifest: [DynLibManifestEntry],
+    catalog: [DynLibImage],
+    got_reqs: [GotSlotReq],
+) -> StartupLinkResult | StartupLinkErr {
+    match zabi_collect_and_verify_closure(cfg, manifest, catalog) {
+        VerifiedClosure(libs: closure) -> match zabi_topo_sort(closure) {
+            TopoOrder(indices: ord) -> {
+                ordered_libs = for i in 0..<ord.len { closure[ord[i]] };
+                load_order = for i in 0..<ordered_libs.len { ordered_libs[i].name };
+                digests = for i in 0..<ordered_libs.len { ordered_libs[i].payload_digest };
+                inits = loop i {
+                    initial .addrs: [int] = [];
+                    while i < ordered_libs.len;
+                    va = ordered_libs[i].init_vaddr;
+                    addrs' = if va > 0 { addrs.push(va) } else { addrs };
+                }.addrs;
+                match zabi_resolve_got(cfg, ordered_libs, got_reqs) {
+                    GotTable(
+                        base_vaddr: b,
+                        slot_size: ss,
+                        slots: sl,
+                        prot: pr,
+                        relro_locked: rl,
+                        resolved_count: rc,
+                    ) -> finalize_startup_result(
+                        GotTable(
+                            base_vaddr: b,
+                            slot_size: ss,
+                            slots: sl,
+                            prot: pr,
+                            relro_locked: rl,
+                            resolved_count: rc,
+                        ),
+                        load_order,
+                        digests,
+                        inits,
+                    ),
+                    e -> e,
+                }
+            },
+            e -> e,
+        },
+        e -> e,
+    }
+}
