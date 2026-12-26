@@ -1,0 +1,651 @@
+//! Deterministic Causal FlashAttention-2 + RoPE + SwiGLU MLP + KV-Cache Decode Benchmark (`PortCaps = []`).
+//!
+//! 2-layer Llama-style decoder-only Transformer (D_MODEL=64, N_HEADS=4, D_HEAD=16, D_FF=128):
+//!   - Prefill (T=96): RMSNorm -> QKV -> RoPE -> KV-cache -> Causal FlashAttention-2 tiled online softmax
+//!     (16x16 tiles, upper-triangle causal tile skip) -> Wo + residual -> SwiGLU MLP
+//!   - Autoregressive decode (48 steps, cache len 96..144): single-token QKV + RoPE -> KV-cache append ->
+//!     tiled online softmax attention -> Wo + SwiGLU MLP -> greedy argmax feedback
+//!
+//! Bit-exact IEEE-754 parity with
+//! `benchmarks/c_vs_zed/transformer_flash_attn_kv/transformer_flash_attn_kv.c`.
+
+PortCaps = [];
+
+local N_LAYERS: int = 2;
+
+local D_MODEL: int = 64;
+
+local N_HEADS: int = 4;
+
+local D_HEAD: int = 16;
+
+local HALF_HEAD: int = 8;
+
+local D_FF: int = 128;
+
+local PREFILL_LEN: int = 96;
+
+local DECODE_STEPS: int = 48;
+
+local MAX_SEQ: int = 144;
+
+local TILE_Q: int = 16;
+
+local TILE_KV: int = 16;
+
+local N_ROUNDS: int = 2;
+
+local PI_VAL: f64 = 3.14159265358979323846;
+
+local TWO_PI: f64 = 6.28318530717958647692;
+
+local HALF_PI: f64 = 1.57079632679489661923;
+
+local NEG_INF: f64 = -1.0e30;
+
+local NEG_INF_GUARD: f64 = -1.0e29;
+
+/// Split-32 unsigned 64-bit FNV-1a accumulator.
+struct Hash64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// Concatenated layer weights across all transformer layers.
+struct ModelWeights {
+    wq: [f64] = [],
+    wk: [f64] = [],
+    wv: [f64] = [],
+    wo: [f64] = [],
+    wgate: [f64] = [],
+    wup: [f64] = [],
+    wdown: [f64] = [],
+    rms_attn: [f64] = [],
+    rms_mlp: [f64] = [],
+}
+
+/// Precomputed RoPE cosine and sine lookup tables.
+struct RopeTables { cos_tbl: [f64] = [], sin_tbl: [f64] = [] }
+
+/// Mutable runtime buffers and telemetry carried across rounds.
+struct RunState {
+    seed: int = 20261226,
+    k_cache: [f64] = [],
+    v_cache: [f64] = [],
+    x_seq: [f64] = [],
+    q_all: [f64] = [],
+    attn_all: [f64] = [],
+    hash: Hash64 = Hash64(),
+    tiles_computed: int = 0,
+    tiles_skipped: int = 0,
+    tok_sum: int = 0,
+    energy_sum: f64 = 0.0,
+    peak_abs: f64 = 0.0,
+}
+
+local gf(a: [f64], i: int) -> f64 = a[i] else #outOfBounds -> @sentinel 0.0;
+
+local sf(a: [f64], i: int, v: f64) -> [f64] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local zeros_f(n: int) -> [f64] = for _i in 0..<n { 0.0 };
+
+local round_i64(v: f64) -> int = int(if v >= 0.0 { v + 0.5 } else { v - 0.5 }) else #notFinite -> @sentinel 0;
+
+local floor_i64(v: f64) -> int {
+    k = int(v) else #notFinite -> @sentinel 0;
+    if f64(k) > v { k - 1 } else { k }
+}
+
+local sin_a(x: f64) -> f64 {
+    r = x - f64(floor_i64((x + PI_VAL) / TWO_PI)) * TWO_PI;
+    u = if r > HALF_PI { PI_VAL - r } else if r < 0.0 - HALF_PI { 0.0 - PI_VAL - r } else { r };
+    u2 = u * u;
+    p = (0.0 - 1.0) / 39916800.0 + u2 * (1.0 / 6227020800.0);
+    p2 = 1.0 / 362880.0 + u2 * p;
+    p3 = (0.0 - 1.0) / 5040.0 + u2 * p2;
+    p4 = 1.0 / 120.0 + u2 * p3;
+    u * (1.0 + u2 * ((0.0 - 1.0) / 6.0 + u2 * p4))
+}
+
+local cos_a(x: f64) -> f64 = sin_a(HALF_PI - x);
+
+local exp_a(x: f64) -> f64 = if x < -60.0 { 0.0 } else {
+    xc = if x > 60.0 { 60.0 } else { x };
+    k = round_i64(xc * 1.44269504088896340736);
+    r = xc - f64(k) * 0.69314718055994530942;
+    p2 = 1.0 / 720.0 + r * (1.0 / 5040.0);
+    p3 = 1.0 / 120.0 + r * p2;
+    p4 = 1.0 / 24.0 + r * p3;
+    p5 = 1.0 / 6.0 + r * p4;
+    er = 1.0 + r * (1.0 + r * (0.5 + r * p5));
+    scale = loop _i {
+        initial .sc = 1.0;
+        initial .bs = if k >= 0 { 2.0 } else { 0.5 };
+        initial .e = if k >= 0 { k } else { 0 - k };
+        while e > 0;
+        sc' = if bitAnd(e, 1) != 0 { sc * bs } else { sc };
+        bs' = bs * bs;
+        e' = shr(e, 1);
+    }.sc;
+    er * scale
+};
+
+local fnv64_i64(h0: Hash64, v: int) -> Hash64 = loop k {
+    initial .h = h0;
+    while k < 8;
+    xlo = bitXor(h.lo, bitAnd(shr(v, k * 8), 255));
+    plo = xlo * 435;
+    nhi = bitAnd(h.hi * 435 + bitAnd(xlo, 16777215) * 256 + shr(plo, 32), 4294967295);
+    h' = Hash64(hi: nhi, lo: bitAnd(plo, 4294967295));
+}.h;
+
+local hex_nib(d: int) -> Utf8String = if d < 10 { "${d}" } else if d == 10 { "a" } else if d == 11 {
+    "b"
+} else if d == 12 { "c" } else if d == 13 { "d" } else if d == 14 { "e" } else { "f" };
+
+local u32_hex(v: int) -> Utf8String = for k in 0..<8 { hex_nib(bitAnd(shr(v, (7 - k) * 4), 15)) }.concat("");
+
+local fill_rand_slice(buf0: [f64], off: int, n: int, scale: f64, seed0: int) -> ([f64], int) {
+    res = loop i {
+        initial .b = buf0;
+        initial .s = seed0;
+        while i < n;
+        s' = bitAnd(s * 1103515245 + 12345, 2147483647);
+        b' = sf(b, off + i, (f64(bitAnd(s', 65535)) / 32768.0 - 1.0) * scale);
+    };
+    (res.b, res.s)
+}
+
+local init_weights(seed0: int) -> (ModelWeights, int) {
+    mm = D_MODEL * D_MODEL;
+    fm = D_FF * D_MODEL;
+    w0 = ModelWeights(
+        wq: zeros_f(N_LAYERS * mm),
+        wk: zeros_f(N_LAYERS * mm),
+        wv: zeros_f(N_LAYERS * mm),
+        wo: zeros_f(N_LAYERS * mm),
+        wgate: zeros_f(N_LAYERS * fm),
+        wup: zeros_f(N_LAYERS * fm),
+        wdown: zeros_f(N_LAYERS * fm),
+        rms_attn: zeros_f(N_LAYERS * D_MODEL),
+        rms_mlp: zeros_f(N_LAYERS * D_MODEL),
+    );
+    res = loop l {
+        initial .w = w0;
+        initial .s = seed0;
+        while l < N_LAYERS;
+        (wq1, s1) = fill_rand_slice(w.wq, l * mm, mm, 0.125, s);
+        (wk1, s2) = fill_rand_slice(w.wk, l * mm, mm, 0.125, s1);
+        (wv1, s3) = fill_rand_slice(w.wv, l * mm, mm, 0.125, s2);
+        (wo1, s4) = fill_rand_slice(w.wo, l * mm, mm, 0.125, s3);
+        (wg1, s5) = fill_rand_slice(w.wgate, l * fm, fm, 0.125, s4);
+        (wu1, s6) = fill_rand_slice(w.wup, l * fm, fm, 0.125, s5);
+        (wd1, s7) = fill_rand_slice(w.wdown, l * fm, fm, 0.125, s6);
+        rn = loop i {
+            initial .ra = w.rms_attn;
+            initial .rm = w.rms_mlp;
+            while i < D_MODEL;
+            ra' = sf(ra, l * D_MODEL + i, 0.9 + 0.2 * (f64(bitAnd(i * 7 + l * 3, 15)) / 16.0));
+            rm' = sf(rm, l * D_MODEL + i, 0.9 + 0.2 * (f64(bitAnd(i * 5 + l * 11, 15)) / 16.0));
+        };
+        w' = ModelWeights(
+            wq: wq1,
+            wk: wk1,
+            wv: wv1,
+            wo: wo1,
+            wgate: wg1,
+            wup: wu1,
+            wdown: wd1,
+            rms_attn: rn.ra,
+            rms_mlp: rn.rm,
+        );
+        s' = s7;
+    };
+    (res.w, res.s)
+}
+
+local build_rope_tables() -> RopeTables {
+    inv_step = 1.0 / sqrt(10.0);
+    inv_freq = loop k {
+        initial .arr = zeros_f(HALF_HEAD);
+        initial .f = 1.0;
+        while k < HALF_HEAD;
+        arr' = sf(arr, k, f);
+        f' = f * inv_step;
+    }.arr;
+    res = loop pos {
+        initial .ct = zeros_f(MAX_SEQ * HALF_HEAD);
+        initial .st = zeros_f(MAX_SEQ * HALF_HEAD);
+        while pos < MAX_SEQ;
+        row = loop k {
+            initial .c = ct;
+            initial .s = st;
+            while k < HALF_HEAD;
+            ang = f64(pos) * gf(inv_freq, k);
+            idx = pos * HALF_HEAD + k;
+            c' = sf(c, idx, cos_a(ang));
+            s' = sf(s, idx, sin_a(ang));
+        };
+        ct' = row.c;
+        st' = row.s;
+    };
+    RopeTables(cos_tbl: res.ct, sin_tbl: res.st)
+}
+
+local rms_norm_slice(x: [f64], x_off: int, gamma: [f64], g_off: int) -> [f64] {
+    ssq = loop i {
+        initial .s = 0.0;
+        while i < D_MODEL;
+        v = gf(x, x_off + i);
+        s' = s + v * v;
+    }.s;
+    inv_rms = 1.0 / sqrt(ssq / f64(D_MODEL) + 1.0e-6);
+    for i in 0..<D_MODEL { gf(x, x_off + i) * inv_rms * gf(gamma, g_off + i) }
+}
+
+local matvec_off(
+    w: [f64],
+    w_off: int,
+    x: [f64],
+    x_off: int,
+    rows: int,
+    cols: int,
+) -> [f64] = for r in 0..<rows {
+    rb = w_off + r * cols;
+    loop c {
+        initial .acc = 0.0;
+        while c < cols;
+        acc' = acc + gf(w, rb + c) * gf(x, x_off + c);
+    }.acc
+};
+
+local apply_rope_vec(v0: [f64], pos: int, rope: RopeTables) -> [f64] {
+    p_off = pos * HALF_HEAD;
+    loop h {
+        initial .v = v0;
+        while h < N_HEADS;
+        v' = loop k {
+            initial .a = v;
+            while k < HALF_HEAD;
+            i0 = h * D_HEAD + 2 * k;
+            x0 = gf(a, i0);
+            x1 = gf(a, i0 + 1);
+            c = gf(rope.cos_tbl, p_off + k);
+            s = gf(rope.sin_tbl, p_off + k);
+            a' = sf(sf(a, i0, x0 * c - x1 * s), i0 + 1, x0 * s + x1 * c);
+        }.a;
+    }.v
+}
+
+local write_vec(dst0: [f64], dst_off: int, src: [f64], n: int) -> [f64] = loop i {
+    initial .d = dst0;
+    while i < n;
+    d' = sf(d, dst_off + i, gf(src, i));
+}.d;
+
+local dot_head(a: [f64], a_off: int, b: [f64], b_off: int) -> f64 = loop d {
+    initial .acc = 0.0;
+    while d < D_HEAD;
+    acc' = acc + gf(a, a_off + d) * gf(b, b_off + d);
+}.acc;
+
+local scale_head(o0: [f64], off: int, alpha: f64) -> [f64] = loop d {
+    initial .o = o0;
+    while d < D_HEAD;
+    o' = sf(o, off + d, gf(o, off + d) * alpha);
+}.o;
+
+local axpy_head(o0: [f64], o_off: int, v: [f64], v_off: int, p: f64) -> [f64] = loop d {
+    initial .o = o0;
+    while d < D_HEAD;
+    o' = sf(o, o_off + d, gf(o, o_off + d) + p * gf(v, v_off + d));
+}.o;
+
+local flash_tile_row(
+    q_all: [f64],
+    k_cache: [f64],
+    v_cache: [f64],
+    layer_off: int,
+    hoff: int,
+    qi: int,
+    kj0: int,
+    m_old: f64,
+    l_old: f64,
+    o_tile0: [f64],
+    r_off: int,
+) -> (f64, f64, [f64]) {
+    q_base = qi * D_MODEL + hoff;
+    sc = loop c {
+        initial .sr = zeros_f(TILE_KV);
+        initial .rm = NEG_INF;
+        while c < TILE_KV;
+        kj = kj0 + c;
+        (sr', rm') = if kj > qi { (sf(sr, c, NEG_INF), rm) } else {
+            sv = dot_head(q_all, q_base, k_cache, layer_off + kj * D_MODEL + hoff) * 0.25;
+            (sf(sr, c, sv), if sv > rm { sv } else { rm })
+        };
+    };
+    if sc.rm <= NEG_INF_GUARD { (m_old, l_old, o_tile0) } else {
+        m_new = if sc.rm > m_old { sc.rm } else { m_old };
+        alpha = if m_old > NEG_INF_GUARD { exp_a(m_old - m_new) } else { 0.0 };
+        upd = loop c {
+            initial .ln = alpha * l_old;
+            initial .ot = scale_head(o_tile0, r_off, alpha);
+            while c < TILE_KV;
+            sv = gf(sc.sr, c);
+            (ln', ot') = if sv > NEG_INF_GUARD {
+                p = exp_a(sv - m_new);
+                (ln + p, axpy_head(ot, r_off, v_cache, layer_off + (kj0 + c) * D_MODEL + hoff, p))
+            } else { (ln, ot) };
+        };
+        (m_new, upd.ln, upd.ot)
+    }
+}
+
+local flash_attn2_qtile(
+    q_all: [f64],
+    k_cache: [f64],
+    v_cache: [f64],
+    layer_off: int,
+    hoff: int,
+    qi0: int,
+    attn0: [f64],
+    tc0: int,
+    ts0: int,
+) -> ([f64], int, int) {
+    kv = loop kt {
+        initial .mr = for _r in 0..<TILE_Q { NEG_INF };
+        initial .lr = zeros_f(TILE_Q);
+        initial .ot = zeros_f(TILE_Q * D_HEAD);
+        initial .tc = tc0;
+        initial .ts = ts0;
+        while kt < PREFILL_LEN / TILE_KV;
+        kj0 = kt * TILE_KV;
+        (mr', lr', ot', tc', ts') = if kj0 >= qi0 + TILE_Q { (mr, lr, ot, tc, ts + 1) } else {
+            rw = loop r {
+                initial .m = mr;
+                initial .l = lr;
+                initial .o = ot;
+                while r < TILE_Q;
+                (mn, ln, on) = flash_tile_row(
+                    q_all,
+                    k_cache,
+                    v_cache,
+                    layer_off,
+                    hoff,
+                    qi0 + r,
+                    kj0,
+                    gf(m, r),
+                    gf(l, r),
+                    o,
+                    r * D_HEAD,
+                );
+                m' = sf(m, r, mn);
+                l' = sf(l, r, ln);
+                o' = on;
+            };
+            (rw.m, rw.l, rw.o, tc + 1, ts)
+        };
+    };
+    attn1 = loop r {
+        initial .a = attn0;
+        while r < TILE_Q;
+        inv_l = 1.0 / gf(kv.lr, r);
+        a' = loop d {
+            initial .dst = a;
+            while d < D_HEAD;
+            dst' = sf(dst, (qi0 + r) * D_MODEL + hoff + d, gf(kv.ot, r * D_HEAD + d) * inv_l);
+        }.dst;
+    }.a;
+    (attn1, kv.tc, kv.ts)
+}
+
+local flash_attn2_prefill(
+    q_all: [f64],
+    k_cache: [f64],
+    v_cache: [f64],
+    layer: int,
+    attn0: [f64],
+    tc0: int,
+    ts0: int,
+) -> ([f64], int, int) {
+    layer_off = layer * MAX_SEQ * D_MODEL;
+    res = loop h {
+        initial .att = attn0;
+        initial .tc = tc0;
+        initial .ts = ts0;
+        while h < N_HEADS;
+        hr = loop qt {
+            initial .a = att;
+            initial .c = tc;
+            initial .s = ts;
+            while qt < PREFILL_LEN / TILE_Q;
+            (a', c', s') = flash_attn2_qtile(
+                q_all,
+                k_cache,
+                v_cache,
+                layer_off,
+                h * D_HEAD,
+                qt * TILE_Q,
+                a,
+                c,
+                s,
+            );
+        };
+        att' = hr.a;
+        tc' = hr.c;
+        ts' = hr.s;
+    };
+    (res.att, res.tc, res.ts)
+}
+
+local kv_decode_head(
+    q_vec: [f64],
+    k_cache: [f64],
+    v_cache: [f64],
+    layer_off: int,
+    hoff: int,
+    kv_len: int,
+) -> [f64] {
+    fin = loop kt {
+        initial .mc = NEG_INF;
+        initial .lc = 0.0;
+        initial .oa = zeros_f(D_HEAD);
+        while kt < (kv_len + TILE_KV - 1) / TILE_KV;
+        kj0 = kt * TILE_KV;
+        tlen = if kj0 + TILE_KV <= kv_len { TILE_KV } else { kv_len - kj0 };
+        sc = loop c {
+            initial .st = zeros_f(TILE_KV);
+            initial .tm = NEG_INF;
+            while c < tlen;
+            sv = dot_head(q_vec, hoff, k_cache, layer_off + (kj0 + c) * D_MODEL + hoff) * 0.25;
+            st' = sf(st, c, sv);
+            tm' = if sv > tm { sv } else { tm };
+        };
+        m_new = if sc.tm > mc { sc.tm } else { mc };
+        alpha = if mc > NEG_INF_GUARD { exp_a(mc - m_new) } else { 0.0 };
+        upd = loop c {
+            initial .ln = alpha * lc;
+            initial .o = scale_head(oa, 0, alpha);
+            while c < tlen;
+            p = exp_a(gf(sc.st, c) - m_new);
+            o' = axpy_head(o, 0, v_cache, layer_off + (kj0 + c) * D_MODEL + hoff, p);
+            ln' = ln + p;
+        };
+        mc' = m_new;
+        lc' = upd.ln;
+        oa' = upd.o;
+    };
+    inv_l = 1.0 / fin.lc;
+    for d in 0..<D_HEAD { gf(fin.oa, d) * inv_l }
+}
+
+local swiglu_mlp_vec(w: ModelWeights, layer: int, x_in: [f64]) -> [f64] {
+    fm = D_FF * D_MODEL;
+    xn = rms_norm_slice(x_in, 0, w.rms_mlp, layer * D_MODEL);
+    gate = matvec_off(w.wgate, layer * fm, xn, 0, D_FF, D_MODEL);
+    up = matvec_off(w.wup, layer * fm, xn, 0, D_FF, D_MODEL);
+    act = for i in 0..<D_FF {
+        g = gf(gate, i);
+        g / (1.0 + exp_a(0.0 - g)) * gf(up, i)
+    };
+    down = matvec_off(w.wdown, layer * fm, act, 0, D_MODEL, D_FF);
+    for i in 0..<D_MODEL { gf(x_in, i) + gf(down, i) }
+}
+
+local run_prefill_layer(w: ModelWeights, rope: RopeTables, l: int, st0: RunState) -> RunState {
+    mm = D_MODEL * D_MODEL;
+    layer_off = l * MAX_SEQ * D_MODEL;
+    qkv = loop t {
+        initial .qa = st0.q_all;
+        initial .kc = st0.k_cache;
+        initial .vc = st0.v_cache;
+        while t < PREFILL_LEN;
+        xn = rms_norm_slice(st0.x_seq, t * D_MODEL, w.rms_attn, l * D_MODEL);
+        qt = apply_rope_vec(matvec_off(w.wq, l * mm, xn, 0, D_MODEL, D_MODEL), t, rope);
+        kt = apply_rope_vec(matvec_off(w.wk, l * mm, xn, 0, D_MODEL, D_MODEL), t, rope);
+        vt = matvec_off(w.wv, l * mm, xn, 0, D_MODEL, D_MODEL);
+        qa' = write_vec(qa, t * D_MODEL, qt, D_MODEL);
+        kc' = write_vec(kc, layer_off + t * D_MODEL, kt, D_MODEL);
+        vc' = write_vec(vc, layer_off + t * D_MODEL, vt, D_MODEL);
+    };
+    (att1, tc1, ts1) = flash_attn2_prefill(
+        qkv.qa,
+        qkv.kc,
+        qkv.vc,
+        l,
+        st0.attn_all,
+        st0.tiles_computed,
+        st0.tiles_skipped,
+    );
+    x1 = loop t {
+        initial .xs = st0.x_seq;
+        while t < PREFILL_LEN;
+        proj = matvec_off(w.wo, l * mm, att1, t * D_MODEL, D_MODEL, D_MODEL);
+        x_mid = for i in 0..<D_MODEL { gf(xs, t * D_MODEL + i) + gf(proj, i) };
+        xs' = write_vec(xs, t * D_MODEL, swiglu_mlp_vec(w, l, x_mid), D_MODEL);
+    }.xs;
+    st0 with {
+        q_all = qkv.qa,
+        k_cache = qkv.kc,
+        v_cache = qkv.vc,
+        attn_all = att1,
+        x_seq = x1,
+        tiles_computed = tc1,
+        tiles_skipped = ts1,
+    }
+}
+
+local run_decode_step(w: ModelWeights, rope: RopeTables, pos: int, h0: [f64], st0: RunState) -> (
+    [f64],
+    RunState,
+) {
+    mm = D_MODEL * D_MODEL;
+    lres = loop l {
+        initial .hc = h0;
+        initial .kc = st0.k_cache;
+        initial .vc = st0.v_cache;
+        while l < N_LAYERS;
+        layer_off = l * MAX_SEQ * D_MODEL;
+        xn = rms_norm_slice(hc, 0, w.rms_attn, l * D_MODEL);
+        qv = apply_rope_vec(matvec_off(w.wq, l * mm, xn, 0, D_MODEL, D_MODEL), pos, rope);
+        kt = apply_rope_vec(matvec_off(w.wk, l * mm, xn, 0, D_MODEL, D_MODEL), pos, rope);
+        vt = matvec_off(w.wv, l * mm, xn, 0, D_MODEL, D_MODEL);
+        kc' = write_vec(kc, layer_off + pos * D_MODEL, kt, D_MODEL);
+        vc' = write_vec(vc, layer_off + pos * D_MODEL, vt, D_MODEL);
+        att = loop h {
+            initial .out = zeros_f(D_MODEL);
+            while h < N_HEADS;
+            out' = write_vec(
+                out,
+                h * D_HEAD,
+                kv_decode_head(qv, kc', vc', layer_off, h * D_HEAD, pos + 1),
+                D_HEAD,
+            );
+        }.out;
+        proj = matvec_off(w.wo, l * mm, att, 0, D_MODEL, D_MODEL);
+        hc' = swiglu_mlp_vec(w, l, for i in 0..<D_MODEL { gf(hc, i) + gf(proj, i) });
+    };
+    tok = loop i {
+        initial .bi = 0;
+        initial .bv = gf(lres.hc, 0);
+        while i < D_MODEL;
+        v = gf(lres.hc, i);
+        bi' = if v > bv { i } else { bi };
+        bv' = if v > bv { v } else { bv };
+    }.bi;
+    tel = loop i {
+        initial .en = st0.energy_sum;
+        initial .pk = st0.peak_abs;
+        initial .hh = fnv64_i64(st0.hash, tok);
+        while i < D_MODEL;
+        v = gf(lres.hc, i);
+        av = if v < 0.0 { 0.0 - v } else { v };
+        en' = en + v * v;
+        pk' = if av > pk { av } else { pk };
+        hh' = if bitAnd(i, 7) == 0 { fnv64_i64(hh, round_i64(v * 1000000.0)) } else { hh };
+    };
+    bias = (f64(tok) - 31.5) * 0.01;
+    h_next = for i in 0..<D_MODEL {
+        gf(lres.hc, i) * 0.5 + bias * gf(rope.cos_tbl, pos * HALF_HEAD + bitAnd(i, HALF_HEAD - 1))
+    };
+    (
+        h_next,
+        st0 with {
+            k_cache = lres.kc,
+            v_cache = lres.vc,
+            tok_sum = st0.tok_sum + tok,
+            energy_sum = tel.en,
+            peak_abs = tel.pk,
+            hash = tel.hh,
+        },
+    )
+}
+
+local run_bench() -> Utf8String {
+    (w, seed1) = init_weights(20261226);
+    rope = build_rope_tables();
+    st0 = RunState(
+        seed: seed1,
+        k_cache: zeros_f(N_LAYERS * MAX_SEQ * D_MODEL),
+        v_cache: zeros_f(N_LAYERS * MAX_SEQ * D_MODEL),
+        x_seq: zeros_f(PREFILL_LEN * D_MODEL),
+        q_all: zeros_f(PREFILL_LEN * D_MODEL),
+        attn_all: zeros_f(PREFILL_LEN * D_MODEL),
+    );
+    fin = loop rd {
+        initial .st = st0;
+        while rd < N_ROUNDS;
+        (xs0, s_rd) = fill_rand_slice(st.x_seq, 0, PREFILL_LEN * D_MODEL, 0.5, st.seed);
+        st_pf = loop l {
+            initial .s = st with { x_seq = xs0, seed = s_rd };
+            while l < N_LAYERS;
+            s' = run_prefill_layer(w, rope, l, s);
+        }.s;
+        h_init = for i in 0..<D_MODEL { gf(st_pf.x_seq, (PREFILL_LEN - 1) * D_MODEL + i) };
+        st' = loop step {
+            initial .hc = h_init;
+            initial .s = st_pf;
+            while step < DECODE_STEPS;
+            (hc', s') = run_decode_step(w, rope, PREFILL_LEN + step, hc, s);
+        }.s;
+    }.st;
+    energy_e4 = round_i64(fin.energy_sum * 10000.0);
+    peak_e6 = round_i64(fin.peak_abs * 1000000.0);
+    hf = fnv64_i64(
+        fnv64_i64(
+            fnv64_i64(fnv64_i64(fnv64_i64(fin.hash, fin.tok_sum), energy_e4), peak_e6),
+            fin.tiles_computed,
+        ),
+        fin.tiles_skipped,
+    );
+    hex = u32_hex(hf.hi) ++ u32_hex(hf.lo);
+    "transformer_flash_attn_kv layers=${N_LAYERS} d_model=${D_MODEL} heads=${N_HEADS}"
+        ++ " d_head=${D_HEAD} d_ff=${D_FF} prefill=${PREFILL_LEN} decode=${DECODE_STEPS}"
+        ++ " tile=${TILE_Q}x${TILE_KV} rounds=${N_ROUNDS}\n"
+        ++ "result tiles_computed=${fin.tiles_computed} tiles_skipped=${fin.tiles_skipped}"
+        ++ " tok_sum=${fin.tok_sum} energy_e4=${energy_e4} peak_e6=${peak_e6} fnv64=${hex}\n"
+}
+
+/// Entrypoint for the deterministic Causal FlashAttention-2 + RoPE + SwiGLU + KV-cache decode benchmark.
+main() -> int {
+    _ = writeStdout(run_bench());
+    0
+}
