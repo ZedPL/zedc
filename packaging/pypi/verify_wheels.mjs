@@ -5,7 +5,7 @@
 // exceeds the declared manylinux_<major>_<minor> wheel tag.
 //
 // Usage:
-//   node packaging/pypi/verify_wheels.mjs <VERSION> <WHEELS_DIR> [--require-elf]
+//   node packaging/pypi/verify_wheels.mjs <VERSION> <WHEELS_DIR> [--require-elf] [--require-rt-shim]
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -15,15 +15,20 @@ import { execFileSync } from "node:child_process";
 
 const args = process.argv.slice(2);
 let requireElf = false;
+let requireRtShimFlag = process.env.ZED_REQUIRE_RT_SHIM === "1";
 const positional = [];
 for (const a of args) {
   if (a === "--require-elf") requireElf = true;
+  else if (a === "--require-rt-shim") requireRtShimFlag = true;
   else positional.push(a);
 }
+const requireRtShim = requireRtShimFlag || requireElf;
 
 const [versionArg, wheelsDir] = positional;
 if (!versionArg || !wheelsDir) {
-  console.error("Usage: node packaging/pypi/verify_wheels.mjs <VERSION> <WHEELS_DIR> [--require-elf]");
+  console.error(
+    "Usage: node packaging/pypi/verify_wheels.mjs <VERSION> <WHEELS_DIR> [--require-elf] [--require-rt-shim]",
+  );
   process.exit(2);
 }
 
@@ -196,6 +201,7 @@ const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "zed-verify-whl-"));
 try {
   const distInfo = `zedpl-${version}.dist-info`;
   const dataScripts = `zedpl-${version}.data/scripts`;
+  const dataRoot = `zedpl-${version}.data/data`;
 
   for (const spec of EXPECTED) {
     const whlName = `zedpl-${version}-py3-none-${spec.tag}.whl`;
@@ -260,6 +266,18 @@ try {
       if (spec.linuxArch) {
         const ver = checkElfGlibc(whlName, scriptName, ent.data, spec, tmpDir);
         if (ver && (!maxGlibc || cmpVer(ver, maxGlibc) > 0)) maxGlibc = ver;
+      }
+    }
+    const rtObjName = `${dataRoot}/lib/zed/rt_shim.o`;
+    const rtCName = `${dataRoot}/share/zed/rt_shim.c`;
+    const rtObjEnt = entries.get(rtObjName);
+    const rtCEnt = entries.get(rtCName);
+    if (requireRtShim || rtObjEnt || rtCEnt) {
+      if (!rtObjEnt || rtObjEnt.data.length === 0) {
+        fail(`${whlName}: missing or empty packaged runtime shim ${rtObjName}`);
+      }
+      if (!rtCEnt || rtCEnt.data.length === 0) {
+        fail(`${whlName}: missing or empty packaged runtime shim ${rtCName}`);
       }
     }
     if (spec.linuxArch) {

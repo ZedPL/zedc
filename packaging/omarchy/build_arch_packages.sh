@@ -7,7 +7,7 @@
 #
 # Usage:
 #   packaging/omarchy/build_arch_packages.sh --tag <tag> --bundle-dir <dir> --out-dir <dir> \
-#     [--license <path>] [--mode docker|local] [--arch-image <ref>] [--arch-archive-date <YYYY/MM/DD>] [--require-repo-add]
+#     [--license <path>] [--mode docker|local] [--arch-image <ref>] [--arch-archive-date <YYYY/MM/DD>] [--require-repo-add] [--require-rt-shim]
 #
 # Environment:
 #   ARCH_IMAGE_REF     Pinned Arch Linux container image reference with a full @sha256:<64-hex>
@@ -27,6 +27,7 @@ OUT_DIR=""
 LICENSE_PATH=""
 MODE="docker"
 REQUIRE_REPO_ADD=0
+REQUIRE_RT_SHIM="${ZED_REQUIRE_RT_SHIM:-0}"
 # P7: Pinned official library/archlinux base image (2026-12-20 OCI index digest)
 ARCH_IMAGE_REF="${ARCH_IMAGE_REF:-archlinux:base-20261220.0.641360@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334}"
 # P7: Dated Arch Linux Archive snapshot matching the pinned base image date
@@ -42,6 +43,7 @@ while [ $# -gt 0 ]; do
     --arch-image) ARCH_IMAGE_REF="$2"; shift 2 ;;
     --arch-archive-date) ARCH_ARCHIVE_DATE="$2"; shift 2 ;;
     --require-repo-add) REQUIRE_REPO_ADD=1; shift 1 ;;
+    --require-rt-shim) REQUIRE_RT_SHIM=1; shift 1 ;;
     *) die "unknown argument: $1" ;;
   esac
 done
@@ -96,6 +98,7 @@ if [ "$MODE" = "docker" ]; then
       exec bash /work/build_arch_packages.sh \
         --mode local \
         --require-repo-add \
+        --require-rt-shim \
         --tag "$1" \
         --bundle-dir /work/bundle \
         --license /work/LICENSE \
@@ -127,6 +130,12 @@ build_pkg() {
   install -m755 "${src}/bin/zedc" "${pkgroot}/usr/bin/zedc"
   ln -sf zedc "${pkgroot}/usr/bin/zedi"
   ln -sf zedc "${pkgroot}/usr/bin/zedsh"
+  if [ -s "${src}/lib/zed/rt_shim.o" ] || [ -s "${src}/share/zed/rt_shim.c" ] || [ "$REQUIRE_RT_SHIM" = "1" ]; then
+    [ -s "${src}/lib/zed/rt_shim.o" ] || die "missing rt_shim.o for ${arch}: ${src}/lib/zed/rt_shim.o"
+    [ -s "${src}/share/zed/rt_shim.c" ] || die "missing rt_shim.c for ${arch}: ${src}/share/zed/rt_shim.c"
+    install -Dm644 "${src}/lib/zed/rt_shim.o" "${pkgroot}/usr/lib/zed/rt_shim.o"
+    install -Dm644 "${src}/share/zed/rt_shim.c" "${pkgroot}/usr/share/zed/rt_shim.c"
+  fi
   install -m644 "$LICENSE_PATH" "${pkgroot}/usr/share/licenses/zedpl-bin/LICENSE"
 
   local sz

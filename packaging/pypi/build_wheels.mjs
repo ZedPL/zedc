@@ -1,14 +1,24 @@
 #!/usr/bin/env node
 // Zero-dependency PEP 427 native binary wheel builder for PyPI (`uv tool install zedpl` / `pipx install zedpl`).
-// Produces 6 platform wheels shipping zedc, zedi, and zedsh native executables directly in zedpl.data/scripts/.
+// Produces 6 platform wheels shipping zedc, zedi, and zedsh native executables in zedpl.data/scripts/
+// plus runtime shims in zedpl.data/data/{lib/zed/rt_shim.o,share/zed/rt_shim.c}.
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 
-const [versionArg, binariesRoot, outDir] = process.argv.slice(2);
+const rawArgs = process.argv.slice(2);
+let requireRtShim = process.env.ZED_REQUIRE_RT_SHIM === "1";
+const positional = [];
+for (const a of rawArgs) {
+  if (a === "--require-rt-shim") requireRtShim = true;
+  else positional.push(a);
+}
+const [versionArg, binariesRoot, outDir] = positional;
 if (!versionArg || !binariesRoot || !outDir) {
-  console.error("Usage: node packaging/pypi/build_wheels.mjs <VERSION> <BINARIES_ROOT> <OUT_DIR>");
+  console.error(
+    "Usage: node packaging/pypi/build_wheels.mjs <VERSION> <BINARIES_ROOT> <OUT_DIR> [--require-rt-shim]",
+  );
   process.exit(2);
 }
 
@@ -105,6 +115,7 @@ function makeZip(entries) {
 fs.mkdirSync(outDir, { recursive: true });
 const distInfo = `zedpl-${version}.dist-info`;
 const dataScripts = `zedpl-${version}.data/scripts`;
+const dataRoot = `zedpl-${version}.data/data`;
 
 const metadata = Buffer.from(
   [
@@ -151,6 +162,30 @@ for (const w of WHEELS) {
       name: `${dataScripts}/${bin}${w.ext}`,
       data: fs.readFileSync(src),
       mode: 0o100755,
+    });
+  }
+  const rtObjSrc = path.join(binariesRoot, w.dir, "lib", "zed", "rt_shim.o");
+  const rtCSrc = path.join(binariesRoot, w.dir, "share", "zed", "rt_shim.c");
+  const hasRtObj = fs.existsSync(rtObjSrc) && fs.statSync(rtObjSrc).size > 0;
+  const hasRtC = fs.existsSync(rtCSrc) && fs.statSync(rtCSrc).size > 0;
+  if (requireRtShim || hasRtObj || hasRtC) {
+    if (!hasRtObj) {
+      console.error(`build_wheels: ERROR: missing lib/zed/rt_shim.o for ${w.dir}: ${rtObjSrc}`);
+      process.exit(1);
+    }
+    if (!hasRtC) {
+      console.error(`build_wheels: ERROR: missing share/zed/rt_shim.c for ${w.dir}: ${rtCSrc}`);
+      process.exit(1);
+    }
+    entries.push({
+      name: `${dataRoot}/lib/zed/rt_shim.o`,
+      data: fs.readFileSync(rtObjSrc),
+      mode: 0o100644,
+    });
+    entries.push({
+      name: `${dataRoot}/share/zed/rt_shim.c`,
+      data: fs.readFileSync(rtCSrc),
+      mode: 0o100644,
     });
   }
   const recordLines = entries.map((e) => `${e.name},sha256=${sha256B64Url(e.data)},${e.data.length}`);

@@ -98,8 +98,9 @@
             '';
             installPhase = ''
               runHook preInstall
+              stage_root="$PWD/dist/stage/zedpl-${releaseTag}-${targetId}"
               stage_bin="$PWD/dist/stage/zedpl-${releaseTag}-${targetId}/bin"
-              mkdir -p "$out/bin"
+              mkdir -p "$out/bin" "$out/lib/zed" "$out/share/zed"
               cp "$stage_bin/zedc" "$out/bin/zedc"
               chmod +x "$out/bin/zedc"
               for tool in zedi zedsh; do
@@ -112,6 +113,10 @@
                   ln -s zedc "$out/bin/$tool"
                 fi
               done
+              cp "$stage_root/lib/zed/rt_shim.o" "$out/lib/zed/rt_shim.o"
+              chmod 0644 "$out/lib/zed/rt_shim.o"
+              cp "$stage_root/share/zed/rt_shim.c" "$out/share/zed/rt_shim.c"
+              chmod 0644 "$out/share/zed/rt_shim.c"
               runHook postInstall
             '';
             meta = with pkgs.lib; {

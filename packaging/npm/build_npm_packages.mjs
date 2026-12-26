@@ -4,9 +4,18 @@
 import fs from "node:fs";
 import path from "node:path";
 
-const [versionArg, binariesRoot, outDir] = process.argv.slice(2);
+const rawArgs = process.argv.slice(2);
+let requireRtShim = process.env.ZED_REQUIRE_RT_SHIM === "1";
+const positional = [];
+for (const a of rawArgs) {
+  if (a === "--require-rt-shim") requireRtShim = true;
+  else positional.push(a);
+}
+const [versionArg, binariesRoot, outDir] = positional;
 if (!versionArg || !binariesRoot || !outDir) {
-  console.error("Usage: node packaging/npm/build_npm_packages.mjs <VERSION> <BINARIES_ROOT> <OUT_DIR>");
+  console.error(
+    "Usage: node packaging/npm/build_npm_packages.mjs <VERSION> <BINARIES_ROOT> <OUT_DIR> [--require-rt-shim]",
+  );
   process.exit(2);
 }
 
@@ -32,6 +41,30 @@ for (const p of PLATFORMS) {
     fs.copyFileSync(src, dst);
     if (!p.ext) fs.chmodSync(dst, 0o755);
   }
+  const rtObjSrc = path.join(binariesRoot, p.dir, "lib", "zed", "rt_shim.o");
+  const rtCSrc = path.join(binariesRoot, p.dir, "share", "zed", "rt_shim.c");
+  const hasRtObj = fs.existsSync(rtObjSrc) && fs.statSync(rtObjSrc).size > 0;
+  const hasRtC = fs.existsSync(rtCSrc) && fs.statSync(rtCSrc).size > 0;
+  if (requireRtShim || hasRtObj || hasRtC) {
+    if (!hasRtObj) {
+      console.error(`build_npm_packages: ERROR: missing lib/zed/rt_shim.o for ${p.pkg}: ${rtObjSrc}`);
+      process.exit(1);
+    }
+    if (!hasRtC) {
+      console.error(`build_npm_packages: ERROR: missing share/zed/rt_shim.c for ${p.pkg}: ${rtCSrc}`);
+      process.exit(1);
+    }
+    const libZedDir = path.join(pkgDir, "lib", "zed");
+    const shareZedDir = path.join(pkgDir, "share", "zed");
+    fs.mkdirSync(libZedDir, { recursive: true });
+    fs.mkdirSync(shareZedDir, { recursive: true });
+    const rtObjDst = path.join(libZedDir, "rt_shim.o");
+    const rtCDst = path.join(shareZedDir, "rt_shim.c");
+    fs.copyFileSync(rtObjSrc, rtObjDst);
+    fs.chmodSync(rtObjDst, 0o644);
+    fs.copyFileSync(rtCSrc, rtCDst);
+    fs.chmodSync(rtCDst, 0o644);
+  }
   const manifest = {
     name: p.pkg,
     version,
@@ -41,7 +74,7 @@ for (const p of PLATFORMS) {
     repository: { type: "git", url: "git+https://github.com/ZedPL/zedc.git" },
     os: [p.os],
     cpu: [p.cpu],
-    files: ["bin/"],
+    files: ["bin/", "lib/", "share/"],
     publishConfig: { access: "public" },
   };
   fs.writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify(manifest, null, 2) + "\n");

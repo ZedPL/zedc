@@ -81,13 +81,31 @@ try {
 
   # Preflight all three binaries in the extracted archive before touching $InstallDir.
   $Bins = @("zedc.exe", "zedi.exe", "zedsh.exe")
-  $SrcBinDir = Join-Path $ExtractDir "zedpl-$Version-$Target\bin"
+  $SrcRoot = Join-Path $ExtractDir "zedpl-$Version-$Target"
+  $SrcBinDir = Join-Path $SrcRoot "bin"
+  $SrcRtObj = Join-Path $SrcRoot "lib\zed\rt_shim.o"
+  $SrcRtC = Join-Path $SrcRoot "share\zed\rt_shim.c"
   foreach ($Bin in $Bins) {
     $Src = Join-Path $SrcBinDir $Bin
     if (-not (Test-Path -Path $Src -PathType Leaf)) {
       throw "Expected binary missing from archive: $Bin"
     }
   }
+  $HasRtObj = (Test-Path -Path $SrcRtObj -PathType Leaf) -and ((Get-Item $SrcRtObj).Length -gt 0)
+  $HasRtC = (Test-Path -Path $SrcRtC -PathType Leaf) -and ((Get-Item $SrcRtC).Length -gt 0)
+  if ($env:ZED_REQUIRE_RT_SHIM -eq "1" -and (-not $HasRtObj -or -not $HasRtC)) {
+    throw "Expected runtime shim files (lib\zed\rt_shim.o, share\zed\rt_shim.c) missing from archive."
+  }
+
+  $TrimmedInstallDir = $InstallDir.TrimEnd('\', '/')
+  $InstallLeaf = Split-Path -Path $TrimmedInstallDir -Leaf
+  if ([string]::Equals($InstallLeaf, "bin", [System.StringComparison]::OrdinalIgnoreCase)) {
+    $PrefixDir = Split-Path -Path $TrimmedInstallDir -Parent
+  } else {
+    $PrefixDir = $TrimmedInstallDir
+  }
+  $RtLibDir = Join-Path $PrefixDir "lib\zed"
+  $RtShareDir = Join-Path $PrefixDir "share\zed"
 
   New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
   $StageDir = Join-Path $InstallDir (".zedpl-stage-" + [System.Guid]::NewGuid().ToString("N"))
@@ -97,6 +115,12 @@ try {
 
   foreach ($Bin in $Bins) {
     Copy-Item -Path (Join-Path $SrcBinDir $Bin) -Destination (Join-Path $StageDir $Bin) -Force
+  }
+  if ($HasRtObj) {
+    Copy-Item -Path $SrcRtObj -Destination (Join-Path $StageDir "rt_shim.o") -Force
+  }
+  if ($HasRtC) {
+    Copy-Item -Path $SrcRtC -Destination (Join-Path $StageDir "rt_shim.c") -Force
   }
 
   # Verify --version exit code on every staged binary before swapping into $InstallDir.
@@ -114,8 +138,16 @@ try {
     }
   }
 
-  # Rollback-safe swap: back up existing binaries first, then move staged binaries into place.
+  # Rollback-safe swap: back up existing binaries first, then move staged binaries and runtime shims into place.
   $BackedUp = @()
+  $BackedUpRt = @()
+  $RtSwaps = @()
+  if ($HasRtObj) {
+    $RtSwaps += @{ Name = "rt_shim.o"; Dir = $RtLibDir; Dest = (Join-Path $RtLibDir "rt_shim.o") }
+  }
+  if ($HasRtC) {
+    $RtSwaps += @{ Name = "rt_shim.c"; Dir = $RtShareDir; Dest = (Join-Path $RtShareDir "rt_shim.c") }
+  }
   try {
     foreach ($Bin in $Bins) {
       $Dest = Join-Path $InstallDir $Bin
@@ -124,8 +156,18 @@ try {
         $BackedUp += $Bin
       }
     }
+    foreach ($Rt in $RtSwaps) {
+      New-Item -ItemType Directory -Path $Rt.Dir -Force | Out-Null
+      if (Test-Path -Path $Rt.Dest -PathType Leaf) {
+        Move-Item -Path $Rt.Dest -Destination (Join-Path $BackupDir $Rt.Name) -Force
+        $BackedUpRt += $Rt
+      }
+    }
     foreach ($Bin in $Bins) {
       Move-Item -Path (Join-Path $StageDir $Bin) -Destination (Join-Path $InstallDir $Bin) -Force
+    }
+    foreach ($Rt in $RtSwaps) {
+      Move-Item -Path (Join-Path $StageDir $Rt.Name) -Destination $Rt.Dest -Force
     }
   } catch {
     foreach ($Bin in $Bins) {
@@ -134,10 +176,21 @@ try {
         Remove-Item -Path $Dest -Force -ErrorAction SilentlyContinue
       }
     }
+    foreach ($Rt in $RtSwaps) {
+      if (Test-Path -Path $Rt.Dest -PathType Leaf) {
+        Remove-Item -Path $Rt.Dest -Force -ErrorAction SilentlyContinue
+      }
+    }
     foreach ($Bin in $BackedUp) {
       $BackupPath = Join-Path $BackupDir $Bin
       if (Test-Path -Path $BackupPath -PathType Leaf) {
         Move-Item -Path $BackupPath -Destination (Join-Path $InstallDir $Bin) -Force -ErrorAction SilentlyContinue
+      }
+    }
+    foreach ($Rt in $BackedUpRt) {
+      $BackupPath = Join-Path $BackupDir $Rt.Name
+      if (Test-Path -Path $BackupPath -PathType Leaf) {
+        Move-Item -Path $BackupPath -Destination $Rt.Dest -Force -ErrorAction SilentlyContinue
       }
     }
     throw

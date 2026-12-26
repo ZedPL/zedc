@@ -3,7 +3,7 @@
 # and pre-publish smoke testing @zedpl/cli + 6 platform npm packages (P1 & P14).
 #
 # Usage:
-#   packaging/npm/pack_and_smoke_test_npm.sh <tag> <extracted_binaries_dir> <out_npm_dir> <out_tarballs_dir>
+#   packaging/npm/pack_and_smoke_test_npm.sh <tag> <extracted_binaries_dir> <out_npm_dir> <out_tarballs_dir> [--require-rt-shim]
 set -euo pipefail
 
 die() {
@@ -11,16 +11,29 @@ die() {
   exit 1
 }
 
-[ $# -eq 4 ] || die "Usage: $0 <tag> <extracted_binaries_dir> <out_npm_dir> <out_tarballs_dir>"
+REQUIRE_RT_SHIM="${ZED_REQUIRE_RT_SHIM:-0}"
+POSITIONAL=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --require-rt-shim) REQUIRE_RT_SHIM=1; shift ;;
+    *) POSITIONAL+=("$1"); shift ;;
+  esac
+done
 
-TAG_NAME="$1"
-BINARIES_ROOT="$2"
-OUT_NPM_DIR="$3"
-OUT_TARBALLS_DIR="$4"
+[ "${#POSITIONAL[@]}" -eq 4 ] || die "Usage: $0 <tag> <extracted_binaries_dir> <out_npm_dir> <out_tarballs_dir> [--require-rt-shim]"
+
+TAG_NAME="${POSITIONAL[0]}"
+BINARIES_ROOT="${POSITIONAL[1]}"
+OUT_NPM_DIR="${POSITIONAL[2]}"
+OUT_TARBALLS_DIR="${POSITIONAL[3]}"
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 
-node "$REPO_ROOT/packaging/npm/build_npm_packages.mjs" "$TAG_NAME" "$BINARIES_ROOT" "$OUT_NPM_DIR"
+BUILD_ARGS=("$TAG_NAME" "$BINARIES_ROOT" "$OUT_NPM_DIR")
+if [ "$REQUIRE_RT_SHIM" = "1" ]; then
+  BUILD_ARGS+=(--require-rt-shim)
+fi
+node "$REPO_ROOT/packaging/npm/build_npm_packages.mjs" "${BUILD_ARGS[@]}"
 
 mkdir -p "${OUT_TARBALLS_DIR}/platforms" "${OUT_TARBALLS_DIR}/cli"
 OUT_TARBALLS_ABS="$(cd "$OUT_TARBALLS_DIR" && pwd)"
@@ -39,15 +52,16 @@ ls -lh "${OUT_TARBALLS_ABS}/platforms" "${OUT_TARBALLS_ABS}/cli"
 HOST_OS="$(uname -s)"
 HOST_ARCH="$(uname -m)"
 case "$HOST_OS" in
-  Linux)  NPM_OS="linux" ;;
-  Darwin) NPM_OS="darwin" ;;
+  Linux)  NPM_OS="linux"; HOST_OS_TAG="linux" ;;
+  Darwin) NPM_OS="darwin"; HOST_OS_TAG="macos" ;;
   *)      die "unsupported host OS for npm tarball smoke test: ${HOST_OS}" ;;
 esac
 case "$HOST_ARCH" in
-  x86_64|amd64)   NPM_ARCH="x64" ;;
-  aarch64|arm64)  NPM_ARCH="arm64" ;;
+  x86_64|amd64)   NPM_ARCH="x64"; HOST_ARCH_TAG="x86_64" ;;
+  aarch64|arm64)  NPM_ARCH="arm64"; HOST_ARCH_TAG="aarch64" ;;
   *)              die "unsupported host arch for npm tarball smoke test: ${HOST_ARCH}" ;;
 esac
+HOST_BIN_DIR="${BINARIES_ROOT}/${HOST_ARCH_TAG}-${HOST_OS_TAG}"
 
 CLI_TGZ_LIST=("${OUT_TARBALLS_ABS}/cli"/zedpl-cli-*.tgz)
 HOST_TGZ_LIST=("${OUT_TARBALLS_ABS}/platforms"/zedpl-cli-"${NPM_OS}"-"${NPM_ARCH}"-*.tgz)
@@ -65,6 +79,17 @@ for bin in zedc zedi zedsh; do
   fi
 done
 
+CHECK_RT_SHIM=0
+if [ "$REQUIRE_RT_SHIM" = "1" ] || [ -s "${HOST_BIN_DIR}/lib/zed/rt_shim.o" ] || [ -s "${HOST_BIN_DIR}/share/zed/rt_shim.c" ]; then
+  CHECK_RT_SHIM=1
+  if ! printf '%s\n' "$TAR_LISTING" | grep -Eq "package/lib/zed/rt_shim\.o$"; then
+    die "expected package/lib/zed/rt_shim.o in ${HOST_TGZ}"
+  fi
+  if ! printf '%s\n' "$TAR_LISTING" | grep -Eq "package/share/zed/rt_shim\.c$"; then
+    die "expected package/share/zed/rt_shim.c in ${HOST_TGZ}"
+  fi
+fi
+
 SMOKE_DIR="$(mktemp -d)"
 trap 'exit 129' HUP
 trap 'exit 130' INT
@@ -75,4 +100,18 @@ npm --prefix "$SMOKE_DIR" install --no-audit --no-fund --omit=optional "$HOST_TG
 "$SMOKE_DIR/node_modules/.bin/zedc" --version
 "$SMOKE_DIR/node_modules/.bin/zedi" --version
 "$SMOKE_DIR/node_modules/.bin/zedsh" --version
+if [ "$CHECK_RT_SHIM" -eq 1 ]; then
+  HOST_PKG_DIR="${SMOKE_DIR}/node_modules/@zedpl/cli-${NPM_OS}-${NPM_ARCH}"
+  [ -s "${HOST_PKG_DIR}/lib/zed/rt_shim.o" ] || die "installed npm package missing lib/zed/rt_shim.o"
+  [ -s "${HOST_PKG_DIR}/share/zed/rt_shim.c" ] || die "installed npm package missing share/zed/rt_shim.c"
+  # If installed zedc is a real native binary (not a mock shell script), smoke-test native build.
+  if [ "$(head -c 2 "${HOST_PKG_DIR}/bin/zedc" 2>/dev/null || true)" != "#!" ]; then
+    WORK_DIR="${SMOKE_DIR}/work"
+    mkdir -p "$WORK_DIR"
+    printf 'main(m: MainArgs) { m.stdout <- "hello"; }\n' > "${WORK_DIR}/one.zed"
+    (cd "$WORK_DIR" && "$SMOKE_DIR/node_modules/.bin/zedc" build one.zed -o one.bin)
+    BUILD_OUT="$("${WORK_DIR}/one.bin" | tr -d '\r\n')"
+    [ "$BUILD_OUT" = "hello" ] || die "npm-installed zedc build output mismatch: expected 'hello', got '${BUILD_OUT}'"
+  fi
+fi
 echo "==> Packed and smoke-tested npm tarballs for ${TAG_NAME} (${NPM_OS}-${NPM_ARCH})" >&2

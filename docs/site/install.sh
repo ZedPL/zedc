@@ -108,11 +108,35 @@ main() {
   mkdir -p "$EXTRACT_DIR"
   tar -xJf "${ZED_TMPDIR}/${ARCHIVE}" -C "$EXTRACT_DIR"
 
-  SRC_BIN_DIR="${EXTRACT_DIR}/zedpl-${VERSION}-${TARGET}/bin"
+  SRC_ROOT="${EXTRACT_DIR}/zedpl-${VERSION}-${TARGET}"
+  SRC_BIN_DIR="${SRC_ROOT}/bin"
+  SRC_RT_OBJ="${SRC_ROOT}/lib/zed/rt_shim.o"
+  SRC_RT_C="${SRC_ROOT}/share/zed/rt_shim.c"
   for bin in zedc zedi zedsh; do
     SRC="${SRC_BIN_DIR}/${bin}"
     [ -e "$SRC" ] || die "expected binary missing from archive: ${bin}"
   done
+  if [ "${ZED_REQUIRE_RT_SHIM:-0}" = "1" ]; then
+    [ -s "$SRC_RT_OBJ" ] || die "expected runtime shim missing from archive: lib/zed/rt_shim.o"
+    [ -s "$SRC_RT_C" ] || die "expected runtime shim missing from archive: share/zed/rt_shim.c"
+  fi
+
+  NORM_INSTALL_DIR="${INSTALL_DIR%/}"
+  [ -n "$NORM_INSTALL_DIR" ] || NORM_INSTALL_DIR="/"
+  case "$(basename "$NORM_INSTALL_DIR")" in
+    bin) PREFIX_DIR="$(dirname "$NORM_INSTALL_DIR")" ;;
+    *)   PREFIX_DIR="$NORM_INSTALL_DIR" ;;
+  esac
+  case "$PREFIX_DIR" in
+    /)
+      RT_LIB_DIR="/lib/zed"
+      RT_SHARE_DIR="/share/zed"
+      ;;
+    *)
+      RT_LIB_DIR="${PREFIX_DIR}/lib/zed"
+      RT_SHARE_DIR="${PREFIX_DIR}/share/zed"
+      ;;
+  esac
 
   mkdir -p "$INSTALL_DIR"
   STAGE_DIR="$(mktemp -d "${INSTALL_DIR}/.zedpl-stage.XXXXXX")"
@@ -125,6 +149,16 @@ main() {
       install -m 0755 "$SRC" "${STAGE_DIR}/${bin}"
     fi
   done
+  HAS_RT_OBJ=0
+  HAS_RT_C=0
+  if [ -s "$SRC_RT_OBJ" ]; then
+    install -m 0644 "$SRC_RT_OBJ" "${STAGE_DIR}/rt_shim.o"
+    HAS_RT_OBJ=1
+  fi
+  if [ -s "$SRC_RT_C" ]; then
+    install -m 0644 "$SRC_RT_C" "${STAGE_DIR}/rt_shim.c"
+    HAS_RT_C=1
+  fi
 
   for bin in zedc zedi zedsh; do
     [ -x "${STAGE_DIR}/${bin}" ] || die "staged binary is not executable: ${bin}"
@@ -146,12 +180,18 @@ main() {
   for bin in zedc zedi zedsh; do
     mv -f "${STAGE_DIR}/${bin}" "${INSTALL_DIR}/${bin}"
   done
+  if [ "$HAS_RT_OBJ" -eq 1 ]; then
+    mkdir -p "$RT_LIB_DIR"
+    mv -f "${STAGE_DIR}/rt_shim.o" "${RT_LIB_DIR}/rt_shim.o"
+  fi
+  if [ "$HAS_RT_C" -eq 1 ]; then
+    mkdir -p "$RT_SHARE_DIR"
+    mv -f "${STAGE_DIR}/rt_shim.c" "${RT_SHARE_DIR}/rt_shim.c"
+  fi
   rmdir "$STAGE_DIR" 2>/dev/null || true
   STAGE_DIR=""
 
   say "Installed zedc, zedi, and zedsh to ${INSTALL_DIR}"
-  NORM_INSTALL_DIR="${INSTALL_DIR%/}"
-  [ -n "$NORM_INSTALL_DIR" ] || NORM_INSTALL_DIR="/"
   IN_PATH=0
   OLD_IFS="$IFS"
   set -f

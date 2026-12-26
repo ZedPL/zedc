@@ -33,6 +33,9 @@
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
 #ifdef __linux__
 #include <linux/perf_event.h>
 #include <sys/ioctl.h>
@@ -575,6 +578,7 @@ S1_INLINE int s1_buf_cache_push(void **hot, S1Slab *sl, void *p) {
     return 0;
 }
 static int g_atexit_reg = 0;
+static char *g_s1_self_exe_heap = NULL;
 static void s1_rc_atexit(void);
 #ifdef __linux__
 static void s1_pmu_atexit_close(void);
@@ -971,6 +975,10 @@ static S1_NOINLINE void s1_rt_fatal(const char *ctx, const char *msg) {
 }
 
 static void s1_rc_atexit(void) {
+    if (g_s1_self_exe_heap != NULL) {
+        free(g_s1_self_exe_heap);
+        g_s1_self_exe_heap = NULL;
+    }
     if (g_inv_cache != NULL) {
         for (size_t i = 0u; i < g_inv_cache_len; ++i) {
             int64_t iv = g_inv_cache[i].inv;
@@ -8061,6 +8069,110 @@ int64_t s1_argv_get(void) {
         arr = s1_arr_push_rc(arr, (int64_t)(uintptr_t)s, 1);
     }
     return arr;
+}
+
+#if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
+static char g_s1_self_exe_buf[4096];
+
+static char *s1_self_exe_alloc_heap(size_t cap) {
+    if (!g_atexit_reg) {
+        g_atexit_reg = 1;
+        atexit(s1_rc_atexit);
+    }
+    char *nb = (char *)realloc(g_s1_self_exe_heap, cap);
+    if (nb == NULL) {
+        return NULL;
+    }
+    g_s1_self_exe_heap = nb;
+    return nb;
+}
+#endif
+
+const char *s1_self_exe_path(void) {
+#if defined(_WIN32)
+    wchar_t wstk[1024];
+    wchar_t *wbuf = wstk;
+    DWORD wcap = (DWORD)(sizeof(wstk) / sizeof(wstk[0]));
+    DWORD wlen = 0u;
+    for (;;) {
+        wlen = GetModuleFileNameW(NULL, wbuf, wcap);
+        if (wlen == 0u) {
+            if (wbuf != wstk) free(wbuf);
+            return "";
+        }
+        if (wlen < wcap) break;
+        if (wcap >= 32768u) {
+            if (wbuf != wstk) free(wbuf);
+            return "";
+        }
+        DWORD ncap = wcap * 2u;
+        wchar_t *nw = (wchar_t *)malloc((size_t)ncap * sizeof(wchar_t));
+        if (wbuf != wstk) free(wbuf);
+        if (nw == NULL) return "";
+        wbuf = nw;
+        wcap = ncap;
+    }
+    int need = WideCharToMultiByte(CP_UTF8, 0, wbuf, (int)wlen, NULL, 0, NULL, NULL);
+    if (need <= 0 || need > 65536) {
+        if (wbuf != wstk) free(wbuf);
+        return "";
+    }
+    char *dst = g_s1_self_exe_buf;
+    if ((size_t)need >= sizeof(g_s1_self_exe_buf)) {
+        dst = s1_self_exe_alloc_heap((size_t)need + 1u);
+        if (dst == NULL) {
+            if (wbuf != wstk) free(wbuf);
+            return "";
+        }
+    }
+    int wrote = WideCharToMultiByte(CP_UTF8, 0, wbuf, (int)wlen, dst, need, NULL, NULL);
+    if (wbuf != wstk) free(wbuf);
+    if (wrote <= 0) {
+        dst[0] = '\0';
+        return "";
+    }
+    dst[wrote] = '\0';
+    return dst;
+#elif defined(__APPLE__)
+    uint32_t sz = (uint32_t)sizeof(g_s1_self_exe_buf);
+    if (_NSGetExecutablePath(g_s1_self_exe_buf, &sz) == 0) {
+        g_s1_self_exe_buf[sizeof(g_s1_self_exe_buf) - 1u] = '\0';
+        return g_s1_self_exe_buf;
+    }
+    if (sz == 0u || sz > 65536u) return "";
+    char *heap = s1_self_exe_alloc_heap((size_t)sz + 1u);
+    if (heap == NULL) return "";
+    uint32_t sz2 = sz + 1u;
+    if (_NSGetExecutablePath(heap, &sz2) != 0) {
+        heap[0] = '\0';
+        return "";
+    }
+    heap[sz] = '\0';
+    return heap;
+#elif defined(__linux__)
+    ssize_t n = readlink("/proc/self/exe", g_s1_self_exe_buf, sizeof(g_s1_self_exe_buf) - 1u);
+    if (n <= 0) return "";
+    if ((size_t)n < sizeof(g_s1_self_exe_buf) - 1u) {
+        g_s1_self_exe_buf[n] = '\0';
+        return g_s1_self_exe_buf;
+    }
+    for (size_t cap = sizeof(g_s1_self_exe_buf) * 2u; cap <= 65536u; cap *= 2u) {
+        char *heap = s1_self_exe_alloc_heap(cap);
+        if (heap == NULL) return "";
+        n = readlink("/proc/self/exe", heap, cap - 1u);
+        if (n <= 0) {
+            heap[0] = '\0';
+            return "";
+        }
+        if ((size_t)n < cap - 1u) {
+            heap[n] = '\0';
+            return heap;
+        }
+    }
+    return "";
+#else
+    return "";
+#endif
 }
 
 static char *s1_cpath_copy(const S1Str *p, char *stk, size_t stk_cap) {
