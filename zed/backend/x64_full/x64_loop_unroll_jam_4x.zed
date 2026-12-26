@@ -1,0 +1,489 @@
+//! x86-64 4x loop unroll-and-jam pass for nested counted reduction, GEMM, and stencil Low-ZIR loops
+//! (`zed/backend/x64_full/`, `PortCaps = []`): trip-count peeling, trailing epilogue, GPR/XMM register
+//! pressure guard, and strict `@cryptosafe` + `#secret` taint preservation.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR_ADD, IR_AND, IR_BLOCK_PARAM, IR_BR_IF, IR_CMP, IR_CONST_I64, IR_DIV, IR_FADD, IR_FDIV};
+import ir.{IR_FMA, IR_FMUL, IR_JMP, IR_LOAD_F64, IR_LOAD_I64, IR_MOD, IR_MUL, IR_SELECT, IR_STORE_F64};
+import ir.{IR_STORE_I64, IR_SUB, IR_WIPE, IrFunc, TY_F64, TY_I64, ir_is_call, ir_produces_val};
+import ir.{ir_uses_a0, ir_uses_a1, ir_uses_a2};
+import ir_validate.{IrValidInfo, ir_validate_with_dom};
+
+local UJ_FACTOR = 4;
+
+local UJ_NONE = -1;
+
+/// Recognized nested counted loop kernel class for 4x unroll-and-jam.
+type UnrollJamKind = #reduction | #gemm | #stencil;
+
+/// Outcome status returned by `x64_loop_unroll_jam_4x` and `x64_analyze_unroll_jam_4x`.
+type UnrollJamStatus = #transformed
+    | #cryptosafeBlocked
+    | #secretTaintBlocked
+    | #invalidIr
+    | #noNestedLoop
+    | #unsafeLoopOp
+    | #regPressureTooHigh
+    | #bodyTooLarge
+    | #validateFailed;
+
+/// Configuration knobs for `x64_loop_unroll_jam_4x_with_config`.
+struct UnrollJamConfig {
+    enable_peel: bool,
+    enable_epilogue: bool,
+    max_live_gpr: int,
+    max_live_xmm: int,
+    max_body_ops: int,
+}
+
+/// Verified 2-level nested counted loop descriptor (`b_oh = b_pre + 1 .. b_exit = b_pre + 6`).
+struct UnrollJamPlan {
+    kind: UnrollJamKind,
+    b_pre: int,
+    outer_iv: int,
+    inner_iv: int,
+    est_live_gpr: int,
+    est_live_xmm: int,
+    body_ops: int,
+}
+
+/// Summary statistics emitted alongside the rewritten `IrFunc`.
+struct UnrollJamStats {
+    status: UnrollJamStatus,
+    kind: UnrollJamKind,
+    peeled: bool,
+    epilogue_emitted: bool,
+    est_live_gpr: int,
+    est_live_xmm: int,
+    jammed_inner_ops: int,
+}
+
+/// Output of `x64_loop_unroll_jam_4x`: rewritten (or fail-closed original) `IrFunc` plus statistics.
+struct UnrollJamOut { fn: IrFunc, stats: UnrollJamStats }
+
+local struct NestCtx { fn: IrFunc, pl: UnrollJamPlan, bm: [int] }
+
+local struct HeadOut { f: IrFunc, b_oh: int, o_ps: [int], i_ps: [int], op_ms: [[int]] }
+
+/// Returns the default x86-64 4x unroll-and-jam configuration (peel + epilogue, 12 GPR / 14 XMM).
+x64_unroll_jam_default_config() -> UnrollJamConfig = UnrollJamConfig(
+    enable_peel: true,
+    enable_epilogue: true,
+    max_live_gpr: 12,
+    max_live_xmm: 14,
+    max_body_ops: 24,
+);
+
+local add_op(f: IrFunc, op: int, ty: int, u0: int, u1: int, u2: int, im: int, sc: int) -> (IrFunc, int) = (
+    f with {
+        ops = f.ops.push(op),
+        types = f.types.push(ty),
+        a0 = f.a0.push(u0),
+        a1 = f.a1.push(u1),
+        a2 = f.a2.push(u2),
+        imm = f.imm.push(im),
+        secret = f.secret.push(sc),
+    },
+    f.ops.len,
+);
+
+local opi(f: IrFunc, op: int, u0: int, u1: int, u2: int, im: int) -> (IrFunc, int) = add_op(
+    f,
+    op,
+    TY_I64,
+    u0,
+    u1,
+    u2,
+    im,
+    0,
+);
+
+local end_b(f: IrFunc, s: int) -> IrFunc = f with {
+    num_blocks = f.num_blocks + 1,
+    block_start = f.block_start.push(s),
+    block_len = f.block_len.push(f.ops.len - s),
+};
+
+local end_jmp(f: IrFunc, s: int, tgt: int, ds: [int], ss: [int]) -> IrFunc {
+    f1 = f with { phi_dsts = f.phi_dsts ++ ds, phi_srcs = f.phi_srcs ++ ss };
+    (f2, _) = opi(f1, IR_JMP, tgt, f.phi_dsts.len, ds.len, 0);
+    end_b(f2, s)
+}
+
+local bs(fn: IrFunc, blk: int) -> int = gi(fn.block_start, blk, 0);
+
+local bt(fn: IrFunc, blk: int) -> int = bs(fn, blk) + gi(fn.block_len, blk, 0) - 1;
+
+local is_jmp(fn: IrFunc, t: int, tgt: int) -> bool = gi(fn.ops, t, UJ_NONE) == IR_JMP
+    && gi(fn.a0, t, UJ_NONE) == tgt;
+
+local is_br(fn: IrFunc, t: int, b1: int, b2: int) -> bool = gi(fn.ops, t, UJ_NONE) == IR_BR_IF
+    && gi(fn.a1, t, UJ_NONE) == b1
+    && gi(fn.a2, t, UJ_NONE) == b2;
+
+local is_lt(fn: IrFunc, c: int, iv: int) -> bool = gi(fn.ops, c, UJ_NONE) == IR_CMP
+    && gi(fn.a0, c, UJ_NONE) == iv
+    && gi(fn.a2, c, UJ_NONE) == 12;
+
+local blk_params(fn: IrFunc, blk: int) -> [int] = loop k {
+    initial .out: [int] = [];
+    initial .go = true;
+    while k < gi(fn.block_len, blk, 0) && go;
+    if gi(fn.ops, bs(fn, blk) + k, UJ_NONE) == IR_BLOCK_PARAM {
+        out*.push(bs(fn, blk) + k);
+    } else {
+        go' = false;
+    };
+}.out;
+
+local phi_src(fn: IrFunc, ji: int, dv: int) -> int = loop k {
+    initial .hit = UJ_NONE;
+    while k < gi(fn.a2, ji, 0) && hit < 0;
+    if gi(fn.phi_dsts, gi(fn.a1, ji, 0) + k, UJ_NONE) == dv {
+        hit' = gi(fn.phi_srcs, gi(fn.a1, ji, 0) + k, UJ_NONE);
+    };
+}.hit;
+
+local is_unit_inc(fn: IrFunc, v: int, iv: int) -> bool {
+    (u0, u1) = (gi(fn.a0, v, UJ_NONE), gi(fn.a1, v, UJ_NONE));
+    o0 = u0 >= 0 && gi(fn.ops, u0, UJ_NONE) == IR_CONST_I64 && gi(fn.imm, u0, 0) == 1;
+    o1 = u1 >= 0 && gi(fn.ops, u1, UJ_NONE) == IR_CONST_I64 && gi(fn.imm, u1, 0) == 1;
+    v >= 0 && gi(fn.ops, v, UJ_NONE) == IR_ADD && (u0 == iv && o1 || u1 == iv && o0)
+}
+
+local check_safety(fn: IrFunc, taint: [int], bp: int) -> UnrollJamStatus = loop i {
+    initial .st: UnrollJamStatus = #transformed;
+    while bs(fn, bp + 1) + i <= bt(fn, bp + 5) && st is #transformed;
+    (idx, op) = (bs(fn, bp + 1) + i, gi(fn.ops, bs(fn, bp + 1) + i, UJ_NONE));
+    if gi(taint, idx, 0) != 0 {
+        st' = #secretTaintBlocked;
+    } else if ir_is_call(op) || op == IR_WIPE || op == IR_DIV || op == IR_MOD || op == IR_FDIV {
+        st' = #unsafeLoopOp;
+    };
+}.st;
+
+local cnt_f64(fn: IrFunc, ps: [int]) -> int = loop k {
+    initial .c = 0;
+    while k + 1 < ps.len;
+    c' = c + (if gi(fn.types, gi(ps, k + 1, 0), TY_I64) == TY_F64 then 1 else 0);
+}.c;
+
+local classify_and_pressure(fn: IrFunc, bp: int) -> (UnrollJamKind, int, int, int, bool) {
+    (oh_ps, ih_ps) = (blk_params(fn, bp + 1), blk_params(fn, bp + 3));
+    ib = loop i {
+        initial .lds = 0;
+        initial .sts = 0;
+        initial .ar = 0;
+        initial .ml = 0;
+        initial .xv = 0;
+        while bs(fn, bp + 4) + i < bt(fn, bp + 4);
+        (op, ty) = (gi(fn.ops, bs(fn, bp + 4) + i, UJ_NONE), gi(fn.types, bs(fn, bp + 4) + i, TY_I64));
+        lds' = lds + (if op == IR_LOAD_I64 || op == IR_LOAD_F64 then 1 else 0);
+        sts' = sts + (if op == IR_STORE_I64 || op == IR_STORE_F64 then 1 else 0);
+        ar' = ar + (if op == IR_ADD || op == IR_FADD || op == IR_FMA then 1 else 0);
+        ml' = ml + (if op == IR_MUL || op == IR_FMUL || op == IR_FMA then 1 else 0);
+        xv' = xv + (if ty == TY_F64 && ir_produces_val(op) then 1 else 0);
+    };
+    op_t = loop i {
+        initial .g = 0;
+        initial .x = 0;
+        while bs(fn, bp + 2) + i < bt(fn, bp + 2);
+        (pv, f) = (
+            ir_produces_val(gi(fn.ops, bs(fn, bp + 2) + i, UJ_NONE)),
+            gi(fn.types, bs(fn, bp + 2) + i, TY_I64) == TY_F64,
+        );
+        (x', g') = (x + (if pv && f then 1 else 0), g + (if pv && !f then 1 else 0));
+    };
+    (ix_a, ox_a) = (cnt_f64(fn, ih_ps), cnt_f64(fn, oh_ps));
+    bops = gi(fn.block_len, bp + 2, 0) + gi(fn.block_len, bp + 4, 0) + gi(fn.block_len, bp + 5, 0) - 3;
+    eg = 3 + (oh_ps.len - 1 - ox_a) + UJ_FACTOR * (op_t.g + (ih_ps.len - 1 - ix_a));
+    ex = ox_a + UJ_FACTOR * (op_t.x + ix_a) + (if ib.xv > 0 then 2 else 0);
+    is_g = ib.ml > 0 && ib.lds >= 2 && ib.ar > 0 && ih_ps.len >= 2;
+    kind = if ib.sts > 0 then #stencil else if is_g then #gemm else #reduction;
+    (kind, eg, ex, bops, ib.sts > 0 || is_g || ih_ps.len >= 2 && (ib.ar > 0 || ib.ml > 0))
+}
+
+local match_nest_at(fn: IrFunc, taint: [int], bp: int, cfg: UnrollJamConfig) -> UnrollJamPlan
+    | UnrollJamStatus {
+    (t0, t1, t2) = (bt(fn, bp), bt(fn, bp + 1), bt(fn, bp + 2));
+    (t3, t4, t5) = (bt(fn, bp + 3), bt(fn, bp + 4), bt(fn, bp + 5));
+    cfg_ok = is_jmp(fn, t0, bp + 1)
+        && is_br(fn, t1, bp + 2, bp + 6)
+        && is_jmp(fn, t2, bp + 3)
+        && is_br(fn, t3, bp + 4, bp + 5)
+        && is_jmp(fn, t4, bp + 3)
+        && is_jmp(fn, t5, bp + 1);
+    (oh_ps, ih_ps) = if cfg_ok then (blk_params(fn, bp + 1), blk_params(fn, bp + 3)) else ([], []);
+    if !cfg_ok || oh_ps.len == 0 || ih_ps.len == 0 { #noNestedLoop } else {
+        (o_iv, i_iv) = (gi(oh_ps, 0, UJ_NONE), gi(ih_ps, 0, UJ_NONE));
+        iv_ok = gi(fn.types, o_iv, UJ_NONE) == TY_I64
+            && gi(fn.types, i_iv, UJ_NONE) == TY_I64
+            && is_lt(fn, gi(fn.a0, t1, UJ_NONE), o_iv)
+            && is_lt(fn, gi(fn.a0, t3, UJ_NONE), i_iv)
+            && phi_src(fn, t0, o_iv) >= 0
+            && is_unit_inc(fn, phi_src(fn, t5, o_iv), o_iv)
+            && phi_src(fn, t4, i_iv) >= 0;
+        if !iv_ok { #noNestedLoop } else {
+            safe = check_safety(fn, taint, bp);
+            if !(safe is #transformed) { safe } else {
+                (kind, eg, ex, bops, kok) = classify_and_pressure(fn, bp);
+                if !kok { #noNestedLoop } else if bops > cfg.max_body_ops { #bodyTooLarge } else if eg
+                    > cfg.max_live_gpr
+                    || ex > cfg.max_live_xmm { #regPressureTooHigh } else {
+                    UnrollJamPlan(
+                        kind:,
+                        b_pre: bp,
+                        outer_iv: o_iv,
+                        inner_iv: i_iv,
+                        est_live_gpr: eg,
+                        est_live_xmm: ex,
+                        body_ops: bops,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// Analyzes [fn] for an eligible 4x unroll-and-jam nested counted loop under [cfg].
+x64_analyze_unroll_jam_4x(fn: IrFunc, cfg: UnrollJamConfig) -> UnrollJamPlan | UnrollJamStatus {
+    if fn.cryptosafe { #cryptosafeBlocked } else if fn.num_blocks < 7 { #noNestedLoop } else {
+        match ir_validate_with_dom(fn) {
+            #invalidIr -> #invalidIr,
+            #cryptoViolation -> #cryptosafeBlocked,
+            (info is IrValidInfo) -> loop b {
+                initial .hit: UnrollJamPlan | UnrollJamStatus = #noNestedLoop;
+                while b < fn.num_blocks - 6 && hit is #noNestedLoop;
+                hit' = match_nest_at(fn, info.taint, b, cfg);
+            }.hit,
+        }
+    }
+}
+
+local clone_rng(f: IrFunc, fn: IrFunc, s: int, e: int, sk: int, rm: [int]) -> (IrFunc, [int]) {
+    st = loop i {
+        initial .xf = f;
+        initial .xm = rm;
+        while s + i < e;
+        idx = s + i;
+        if idx != sk {
+            (op, u0, u1, u2) = (gi(fn.ops, idx, 0), gi(fn.a0, idx, 0), gi(fn.a1, idx, 0), gi(fn.a2, idx, 0));
+            r0 = if ir_uses_a0(op) then gi(xm, u0, u0) else u0;
+            r1 = if ir_uses_a1(op) then gi(xm, u1, u1) else u1;
+            r2 = if ir_uses_a2(op) then gi(xm, u2, u2) else u2;
+            (xf', nid) = add_op(
+                xf,
+                op,
+                gi(fn.types, idx, TY_I64),
+                r0,
+                r1,
+                r2,
+                gi(fn.imm, idx, 0),
+                gi(fn.secret, idx, 0),
+            );
+            xm' = si(xm, idx, nid);
+        };
+    };
+    (st.xf, st.xm)
+}
+
+local clone_blks(f: IrFunc, fn: IrFunc, rm: [int], sb: int, eb: int) -> (IrFunc, [int]) {
+    st = loop k {
+        initial .xf = f;
+        initial .xm = rm;
+        while sb + k < eb;
+        (cb, s0) = (sb + k, xf.ops.len);
+        (xf1, xm') = clone_rng(xf, fn, bs(fn, cb), bt(fn, cb) + 1, UJ_NONE, xm);
+        xf' = end_b(xf1, s0);
+    };
+    (st.xf, st.xm)
+}
+
+local set_vs(rm: [int], ks: [int], vs: [int]) -> [int] = loop k {
+    initial .m = rm;
+    while k < ks.len;
+    m' = si(m, gi(ks, k, 0), gi(vs, k, 0));
+}.m;
+
+local emit_bps(f: IrFunc, fn: IrFunc, orig_ps: [int]) -> (IrFunc, [int]) {
+    st = loop k {
+        initial .xf = f;
+        initial .ps: [int] = [];
+        while k < orig_ps.len;
+        (xf', nid) = add_op(xf, IR_BLOCK_PARAM, gi(fn.types, gi(orig_ps, k, 0), TY_I64), 0, 0, 0, 0, 0);
+        ps*.push(nid);
+    };
+    (st.xf, st.ps)
+}
+
+local seq(b: int, n: int) -> [int] = for k in 0..<n { b + k };
+
+local psrcs(fn: IrFunc, ji: int, ps: [int], m: [int]) -> [int] = for p in ps { gi(m, phi_src(fn, ji, p), 0) };
+
+local bind_ih(op_m: [int], pl: UnrollJamPlan, ih_ps: [int], i_ps: [int], u: int) -> [int] = loop k {
+    initial .m = si(op_m, pl.inner_iv, gi(i_ps, 0, 0));
+    while k + 1 < ih_ps.len;
+    m' = si(m, gi(ih_ps, k + 1, 0), gi(i_ps, 1 + u * (ih_ps.len - 1) + k, 0));
+}.m;
+
+local emit_nest_head(f0: IrFunc, cx: NestCtx, bnd: int, uf: int) -> HeadOut {
+    (fn, pl, bp, b_oh) = (cx.fn, cx.pl, cx.pl.b_pre, f0.num_blocks);
+    (oh_ps, ih_ps, s0) = (blk_params(fn, bp + 1), blk_params(fn, bp + 3), f0.ops.len);
+    ibnd = gi(fn.a1, gi(fn.a0, bt(fn, bp + 3), 0), 0);
+    (f1, o_ps) = emit_bps(f0, fn, oh_ps);
+    (f2, oc) = opi(f1, IR_CMP, gi(o_ps, 0, 0), bnd, 12, 0);
+    (f3, _) = opi(f2, IR_BR_IF, oc, b_oh + 1, b_oh + 5, 0);
+    (f3c, iv0) = (end_b(f3, s0), gi(o_ps, 0, 0));
+    s1 = f3c.ops.len;
+    (f3d, c1) = if uf > 1 then opi(f3c, IR_CONST_I64, 0, 0, 0, 1) else (f3c, UJ_NONE);
+    (m_oh, s_op, t_op) = (set_vs(cx.bm, oh_ps, o_ps), bs(fn, bp + 2), bt(fn, bp + 2));
+    i_accs = for k in 1..<ih_ps.len { gi(ih_ps, k, 0) };
+    op_l = loop u {
+        initial .xf = f3d;
+        initial .iv = iv0;
+        initial .ms: [[int]] = [];
+        initial .ins: [int] = [];
+        while u < uf;
+        (xf0, ivu) = if u == 0 then (xf, iv0) else opi(xf, IR_ADD, iv, c1, 0, 0);
+        (xf', mu) = clone_rng(xf0, fn, s_op, t_op, UJ_NONE, si(m_oh, pl.outer_iv, ivu));
+        (iv', ms') = (ivu, ms.push(mu));
+        ins' = (if u == 0 then [gi(mu, phi_src(fn, t_op, pl.inner_iv), 0)] else ins)
+            ++ psrcs(fn, t_op, i_accs, mu);
+    };
+    f5 = end_jmp(op_l.xf, s1, b_oh + 2, seq(op_l.xf.ops.len + 1, 1 + uf * i_accs.len), op_l.ins);
+    s2 = f5.ops.len;
+    (f5a, j_m) = opi(f5, IR_BLOCK_PARAM, 0, 0, 0, 0);
+    ph_i = loop u {
+        initial .xf = f5a;
+        initial .ps = [j_m];
+        while u < uf;
+        (xf', lp) = emit_bps(xf, fn, i_accs);
+        ps' = ps ++ lp;
+    };
+    (f6, ic) = opi(ph_i.xf, IR_CMP, j_m, gi(op_l.ms[0], ibnd, 0), 12, 0);
+    (f7, _) = opi(f6, IR_BR_IF, ic, b_oh + 3, b_oh + 4, 0);
+    HeadOut(f: end_b(f7, s2), b_oh:, o_ps:, i_ps: ph_i.ps, op_ms: op_l.ms)
+}
+
+local emit_nest_tail(hd: HeadOut, cx: NestCtx, uf: int, nx_b: int, pnx: bool) -> (IrFunc, [int], int) {
+    (fn, pl, bp) = (cx.fn, cx.pl, cx.pl.b_pre);
+    (oh_ps, ih_ps) = (blk_params(fn, bp + 1), blk_params(fn, bp + 3));
+    (s_ib, t_ib, s_ol, t_ol) = (bs(fn, bp + 4), bt(fn, bp + 4), bs(fn, bp + 5), bt(fn, bp + 5));
+    (istep, ostep, ib_s) = (phi_src(fn, t_ib, pl.inner_iv), phi_src(fn, t_ol, pl.outer_iv), hd.f.ops.len);
+    i_accs = for k in 1..<ih_ps.len { gi(ih_ps, k, 0) };
+    o_accs = for k in 1..<oh_ps.len { gi(oh_ps, k, 0) };
+    ib_l = loop u {
+        initial .xf = hd.f;
+        initial .bk: [int] = [];
+        initial .jn = UJ_NONE;
+        while u < uf;
+        m1 = bind_ih(hd.op_ms[u], pl, ih_ps, hd.i_ps, u);
+        (sk, m2) = if u == 0 then (UJ_NONE, m1) else (istep, si(m1, istep, jn));
+        (xf', mu) = clone_rng(xf, fn, s_ib, t_ib, sk, m2);
+        jn' = if u == 0 then gi(mu, istep, 0) else jn;
+        bk' = (if u == 0 then [jn'] else bk) ++ psrcs(fn, t_ib, i_accs, mu);
+    };
+    (jops, f10) = (ib_l.xf.ops.len - ib_s, end_jmp(ib_l.xf, ib_s, hd.b_oh + 2, hd.i_ps, ib_l.bk));
+    ol_s = f10.ops.len;
+    ol_st = loop u {
+        initial .xf = f10;
+        initial .oa = for k in 1..<oh_ps.len { gi(hd.o_ps, k, 0) };
+        while u < uf;
+        m2 = set_vs(bind_ih(hd.op_ms[u], pl, ih_ps, hd.i_ps, u), o_accs, oa);
+        (xf', mu) = clone_rng(xf, fn, s_ol, t_ol, ostep, m2);
+        oa' = psrcs(fn, t_ol, o_accs, mu);
+    };
+    (f11a, c_uf) = opi(ol_st.xf, IR_CONST_I64, 0, 0, 0, uf);
+    (f11b, iv_n) = opi(f11a, IR_ADD, gi(hd.o_ps, 0, 0), c_uf, 0, 0);
+    f12 = end_jmp(f11b, ol_s, hd.b_oh, hd.o_ps, [iv_n] ++ ol_st.oa);
+    nx_d = if pnx then seq(f12.ops.len + 1, oh_ps.len) else [];
+    (end_jmp(f12, f12.ops.len, nx_b, nx_d, if pnx then hd.o_ps else []), hd.o_ps, jops)
+}
+
+local run_nest(f: IrFunc, cx: NestCtx, bnd: int, uf: int, nx: int, pnx: bool) -> (
+    IrFunc,
+    [int],
+    int,
+) = emit_nest_tail(emit_nest_head(f, cx, bnd, uf), cx, uf, nx, pnx);
+
+local apply_unroll_jam_4x(fn: IrFunc, pl: UnrollJamPlan, cfg: UnrollJamConfig) -> (IrFunc, int) {
+    blank = fn with {
+        num_blocks = 0,
+        block_start = [],
+        block_len = [],
+        ops = [],
+        types = [],
+        a0 = [],
+        a1 = [],
+        a2 = [],
+        imm = [],
+        secret = [],
+        phi_dsts = [],
+        phi_srcs = [],
+    };
+    (fp, mp) = clone_blks(blank, fn, fill_ints(fn.ops.len, UJ_NONE), 0, pl.b_pre);
+    (oh_ps, t_pre, ps0) = (blk_params(fn, pl.b_pre + 1), bt(fn, pl.b_pre), fp.ops.len);
+    (f0, m0) = clone_rng(fp, fn, bs(fn, pl.b_pre), t_pre, UJ_NONE, mp);
+    o_init = gi(m0, phi_src(fn, t_pre, pl.outer_iv), 0);
+    o_bnd = gi(m0, gi(fn.a1, gi(fn.a0, bt(fn, pl.b_pre + 1), 0), 0), 0);
+    (f0a, c0) = opi(f0, IR_CONST_I64, 0, 0, 0, 0);
+    (f0b, c3) = opi(f0a, IR_CONST_I64, 0, 0, 0, UJ_FACTOR - 1);
+    (f0c, diff) = opi(f0b, IR_SUB, o_bnd, o_init, 0, 0);
+    (f0d, is_pos) = opi(f0c, IR_CMP, diff, c0, 15, 0);
+    (f0e, pdiff) = opi(f0d, IR_SELECT, is_pos, diff, c0, 0);
+    (f0f, rem) = opi(f0e, IR_AND, pdiff, c3, 0, 0);
+    (f0g, peel_end) = opi(f0f, IR_ADD, o_init, rem, 0, 0);
+    (f0h, main_lim) = opi(f0g, IR_SUB, o_bnd, c3, 0, 0);
+    f1 = end_jmp(f0h, ps0, pl.b_pre + 1, seq(f0h.ops.len + 1, oh_ps.len), psrcs(fn, t_pre, oh_ps, m0));
+    use_epi = cfg.enable_epilogue || !cfg.enable_peel;
+    (cx, jam_b) = (NestCtx(fn:, pl:, bm: m0), pl.b_pre + 1 + (if cfg.enable_peel then 6 else 0));
+    (epi_b, ex_b) = (jam_b + 6, jam_b + 6 + (if use_epi then 6 else 0));
+    (f2, _, _) = if cfg.enable_peel then run_nest(f1, cx, peel_end, 1, jam_b, true) else (f1, [], 0);
+    (f3, jam_o, jops) = run_nest(f2, cx, main_lim, UJ_FACTOR, if use_epi then epi_b else ex_b, use_epi);
+    (f4, fin_o, _) = if use_epi then run_nest(f3, cx, o_bnd, 1, ex_b, false) else (f3, jam_o, 0);
+    (f5, _) = clone_blks(f4, fn, set_vs(m0, oh_ps, fin_o), pl.b_pre + 6, fn.num_blocks);
+    (f5, jops)
+}
+
+/// Runs 4x unroll-and-jam on [fn] under [cfg], failing closed on `@cryptosafe`, `#secret`, or pressure.
+x64_loop_unroll_jam_4x_with_config(fn: IrFunc, cfg: UnrollJamConfig) -> UnrollJamOut {
+    (out_fn, st, kind, eg, ex, jops) = match x64_analyze_unroll_jam_4x(fn, cfg) {
+        (s is UnrollJamStatus) -> (fn, s, #reduction, 0, 0, 0),
+        (pl is UnrollJamPlan) -> {
+            (cand, j) = apply_unroll_jam_4x(fn, pl, cfg);
+            ok = ir_validate_with_dom(cand) is IrValidInfo;
+            (
+                if ok then cand else fn,
+                if ok then #transformed else #validateFailed,
+                pl.kind,
+                pl.est_live_gpr,
+                pl.est_live_xmm,
+                if ok then j else 0,
+            )
+        },
+    };
+    (ok, use_epi) = (st is #transformed, cfg.enable_epilogue || !cfg.enable_peel);
+    UnrollJamOut(
+        fn: out_fn,
+        stats: UnrollJamStats(
+            status: st,
+            kind:,
+            peeled: ok && cfg.enable_peel,
+            epilogue_emitted: ok && use_epi,
+            est_live_gpr: eg,
+            est_live_xmm: ex,
+            jammed_inner_ops: jops,
+        ),
+    )
+}
+
+/// Runs the x86-64 4x loop unroll-and-jam pass on [fn] with default profitability and safety limits.
+x64_loop_unroll_jam_4x(fn: IrFunc) -> UnrollJamOut = x64_loop_unroll_jam_4x_with_config(
+    fn,
+    x64_unroll_jam_default_config(),
+);
+
+/// Convenience `IrFunc -> IrFunc` pipeline hook returning the 4x unroll-and-jammed IR or [fn] unchanged.
+x64_loop_unroll_jam_4x_ir(fn: IrFunc) -> IrFunc = x64_loop_unroll_jam_4x(fn).fn;
