@@ -1,0 +1,468 @@
+//! Beyond-Perceus V12 Loop-Carried COW Uniqueness Preheader Hoist pass (`PortCaps = []`).
+//!
+//! Detects single-preheader counted loops where a loop-carried array or box PHI is updated only by
+//! `.set`/`.push` calls with zero external escape, zero secondary `s1_rc_dup`, and overflow-safe induction
+//! bounds. Hoists `ensure_unique` into the loop preheader and rewrites in-loop COW updates to unique in-place
+//! runtime ops, gating every rewrite fail-closed via `ir_validate` and skipping `@cryptosafe`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2};
+import ir_dom.{DomTree, ir_dom_dominates};
+import ir_validate.{IrValidInfo, ir_validate, ir_validate_with_dom};
+import stage1_driver.ir_opt_str_bytes_scan.{NatLoop, find_strict_loop};
+import stage1_driver.ir_opt_v11_beyond_perceus_helpers.{
+    bp_ext_name,
+    bp_find_ext,
+    bp_inst_uses,
+    bp_is_c64,
+    bp_is_ro_runtime,
+    bp_live_after,
+    bp_slice_cnt,
+};
+
+local KIND = { #none -> 0, #arr -> 1, #farr -> 2, #box -> 3 };
+
+local LIMIT = { #max_pass -> 16, #max_chain -> 32, #max_step -> 64, #safe_bnd -> 1073741824 };
+
+/// Rewrite telemetry counters returned by [run_ir_opt_v12_loop_cow_hoist_with_stats].
+struct V12LoopCowHoistStats {
+    loops_analyzed: int,
+    loops_hoisted: int,
+    phis_hoisted: int,
+    ensure_unique_hoisted: int,
+    updates_rewritten: int,
+    fns_skipped_cryptosafe: int,
+}
+
+/// Returns a zeroed [V12LoopCowHoistStats] record.
+v12_loop_cow_hoist_stats_zero() -> V12LoopCowHoistStats = V12LoopCowHoistStats(
+    loops_analyzed: 0,
+    loops_hoisted: 0,
+    phis_hoisted: 0,
+    ensure_unique_hoisted: 0,
+    updates_rewritten: 0,
+    fns_skipped_cryptosafe: 0,
+);
+
+local struct CowPlan {
+    ok: bool,
+    pre: int,
+    phi_v: int,
+    init_v: int,
+    ensure_sym: int,
+    upd_idx: [int],
+    upd_sym: [int],
+}
+
+local bti(f: IrFunc, b: int) -> int {
+    bl = gi(f.block_len, b, 0);
+    if b < 0 || bl <= 0 then -1 else gi(f.block_start, b, 0) + bl - 1
+}
+
+local phi_src_for(f: IrFunc, ti: int, dst: int) -> int = if ti < 0 || gi(f.ops, ti, -1) != IR[#jmp] {
+    -1
+} else {
+    (ps, pl) = (gi(f.a1, ti, 0), gi(f.a2, ti, 0));
+    loop k {
+        initial .v = -1;
+        while k < pl && v < 0;
+        v' = if gi(f.phi_dsts, ps + k, -1) == dst then gi(f.phi_srcs, ps + k, -1) else v;
+    }.v
+};
+
+local is_loop_inv(f: IrFunc, dom: DomTree, vb: [int], lp: NatLoop, v: int) -> bool {
+    db = gi(vb, v, -1);
+    v >= 0
+        && v < f.ops.len
+        && db >= 0
+        && gi(lp.in_loop, db, 0) == 0
+        && ir_dom_dominates(dom, db, lp.preheader)
+}
+
+local ensure_sym_for_kind(en: [Utf8String], fc: int, k: int) -> int = if k == KIND[#arr] {
+    bp_find_ext(en, fc, "s1_arr_ensure_unique")
+} else if k == KIND[#farr] {
+    s = bp_find_ext(en, fc, "s1_farr_ensure_unique");
+    if s >= 0 then s else bp_find_ext(en, fc, "s1_arr_ensure_unique")
+} else if k == KIND[#box] { bp_find_ext(en, fc, "s1_box_ensure_unique") } else { -1 };
+
+local cow_call_kind_and_name(nm: Utf8String) -> (int, Utf8String) = if nm == "s1_arr_set" {
+    (KIND[#arr], "s1_arr_set_unique")
+} else if nm == "s1_arr_set_rc" { (KIND[#arr], "s1_arr_set_rc_unique") } else if nm == "s1_arr_push" {
+    (KIND[#arr], "s1_arr_push_unique")
+} else if nm == "s1_arr_push_rc" { (KIND[#arr], "s1_arr_push_rc_unique") } else if nm == "s1_farr_set" {
+    (KIND[#farr], "s1_farr_set_unique")
+} else if nm == "s1_farr_push" { (KIND[#farr], "s1_farr_push_unique") } else if nm == "s1_box_set" {
+    (KIND[#box], "s1_box_set_unique")
+} else if nm == "s1_box_set_rc" { (KIND[#box], "s1_box_set_rc_unique") } else { (KIND[#none], "") };
+
+local cow_upd_info(f: IrFunc, fc: int, en: [Utf8String], i: int) -> (int, int, int) {
+    (op, cl, nm) = (gi(f.ops, i, -1), gi(f.a2, i, 0), bp_ext_name(en, fc, gi(f.a0, i, -1)));
+    if i < 0 || i >= f.ops.len || gi(f.secret, i, 0) != 0 { (KIND[#none], -1, -1) } else if op == IR[#call]
+        && cl >= 2 {
+        (k, tnm) = cow_call_kind_and_name(nm);
+        if k != KIND[#none] then (k, bp_find_ext(en, fc, tnm), i) else (KIND[#none], -1, -1)
+    } else if op == IR[#call_word]
+        && cl >= 3
+        && i + 1 < f.ops.len
+        && gi(f.ops, i + 1, -1) == IR[#word_hi]
+        && gi(f.a0, i + 1, -1) == i
+        && gi(f.secret, i + 1, 0) == 0 {
+        if nm == "s1_arr_set_checked" {
+            (KIND[#arr], bp_find_ext(en, fc, "s1_arr_set_checked_unique"), i + 1)
+        } else if nm == "s1_arr_set_checked_rc" {
+            (KIND[#arr], bp_find_ext(en, fc, "s1_arr_set_checked_rc_unique"), i + 1)
+        } else { (KIND[#none], -1, -1) }
+    } else { (KIND[#none], -1, -1) }
+}
+
+local detect_counted_iv(f: IrFunc, dom: DomTree, vb: [int], lp: NatLoop) -> int {
+    hti = bti(f, lp.header);
+    if hti < 0 || gi(f.ops, hti, -1) != IR[#br_if] || gi(f.secret, hti, 0) != 0 {
+        return -1;
+    };
+    (cv, tb, fb) = (gi(f.a0, hti, -1), gi(f.a1, hti, -1), gi(f.a2, hti, -1));
+    cc = gi(f.a2, cv, -1);
+    if gi(lp.in_loop, tb, 0) == 0
+        || gi(lp.in_loop, fb, 0) != 0
+        || gi(f.ops, cv, -1) != IR[#cmp]
+        || gi(f.secret, cv, 0) != 0
+        || cc != CC[#l] && cc != CC[#le] {
+        return -1;
+    };
+    (iv, bnd) = (gi(f.a0, cv, -1), gi(f.a1, cv, -1));
+    (iv0, iv_nx) = (phi_src_for(f, bti(f, lp.preheader), iv), phi_src_for(f, bti(f, lp.latch), iv));
+    bnd_inv = is_loop_inv(f, dom, vb, lp, bnd) || bp_is_c64(f, bnd);
+    if gi(f.ops, iv, -1) != IR[#block_param]
+        || gi(vb, iv, -1) != lp.header
+        || gi(f.types, iv, -1) != TY[#i64]
+        || gi(f.secret, iv, 0) != 0
+        || !bnd_inv
+        || !is_loop_inv(f, dom, vb, lp, iv0)
+        || iv_nx < 0
+        || gi(f.ops, iv_nx, -1) != IR[#add]
+        || gi(f.imm, iv_nx, 0) != 0
+        || gi(f.secret, iv_nx, 0) != 0 {
+        return -1;
+    };
+    sv = if gi(f.a0, iv_nx, -1) == iv then gi(f.a1, iv_nx, -1) else if gi(f.a1, iv_nx, -1) == iv then gi(
+        f.a0,
+        iv_nx,
+        -1,
+    ) else -1;
+    step = if bp_is_c64(f, sv) then gi(f.imm, sv, 0) else 0;
+    if step < 1 || step > LIMIT[#max_step] {
+        return -1;
+    };
+    no_ovf = cc == CC[#l] && step == 1
+        || bp_is_c64(f, bnd) && gi(f.imm, bnd, -1) >= 0 && gi(f.imm, bnd, 0) <= LIMIT[#safe_bnd] - step;
+    if no_ovf then iv else -1
+}
+
+local trace_phi_lineage(
+    f: IrFunc,
+    fc: int,
+    en: [Utf8String],
+    vb: [int],
+    lp: NatLoop,
+    phi_v: int,
+    back_v: int,
+) -> (bool, int, [int], [int], [int]) {
+    st = loop step {
+        initial .cur = back_v;
+        initial .kind = KIND[#none];
+        initial .lin = [back_v];
+        initial .uids: [int] = [];
+        initial .usyms: [int] = [];
+        initial .ok = back_v != phi_v && back_v >= 0;
+        while step < LIMIT[#max_chain] && ok && cur != phi_v;
+        ci = if gi(f.ops, cur, -1) == IR[#word_hi] then gi(f.a0, cur, -1) else cur;
+        (k, tsym, out_v) = cow_upd_info(f, fc, en, ci);
+        (cs, cl) = (gi(f.a1, ci, 0), gi(f.a2, ci, 0));
+        src = if k != KIND[#none] && cs >= 0 && cs + cl <= f.call_args.len { gi(f.call_args, cs, -1) } else {
+            -1
+        };
+        step_ok = k != KIND[#none]
+            && tsym >= 0
+            && out_v == cur
+            && (kind == KIND[#none] || kind == k)
+            && gi(lp.in_loop, gi(vb, ci, -1), 0) != 0
+            && src >= 0
+            && src != cur
+            && bp_slice_cnt(f.call_args, cs, cl, src) == 1
+            && (src == phi_v || gi(lp.in_loop, gi(vb, src, -1), 0) != 0);
+        if step_ok {
+            (cur', kind', lin', uids', usyms') = (src, k, lin.push(src), uids.push(ci), usyms.push(tsym));
+        } else {
+            ok' = false;
+        };
+    };
+    (st.ok && st.cur == phi_v && st.uids.len > 0, st.kind, st.lin, st.uids, st.usyms)
+}
+
+local is_safe_ro_use(f: IrFunc, fc: int, en: [Utf8String], i: int, v: int) -> bool {
+    op = gi(f.ops, i, -1);
+    if op == IR[#load_i64] || op == IR[#load_f64] { gi(f.a0, i, -1) == v && gi(f.imm, i, -1) >= 0 } else if op
+        == IR[#call]
+        || op == IR[#call_word] { bp_is_ro_runtime(bp_ext_name(en, fc, gi(f.a0, i, -1))) } else { false }
+}
+
+local check_lineage_safety(
+    f: IrFunc,
+    fc: int,
+    en: [Utf8String],
+    vb: [int],
+    lp: NatLoop,
+    phi_v: int,
+    init_v: int,
+    lin: [int],
+    uids: [int],
+) -> bool {
+    (n, pre_ti, lat_ti) = (f.ops.len, bti(f, lp.preheader), bti(f, lp.latch));
+    if bp_slice_cnt(f.phi_srcs, gi(f.a1, pre_ti, 0), gi(f.a2, pre_ti, 0), init_v) != 1
+        || bp_slice_cnt(f.phi_srcs, gi(f.a1, lat_ti, 0), gi(f.a2, lat_ti, 0), gi(lin, 0, -1)) != 1 {
+        return false;
+    };
+    uof = loop k {
+        initial .u = fill_ints(n, -1);
+        while k < lin.len;
+        u' = si(u, gi(lin, k, -1), if k == 0 then lat_ti else gi(uids, k - 1, -1));
+    }.u;
+    live_ok = loop k {
+        initial .ok = true;
+        while k < lin.len && ok;
+        v = gi(lin, k, -1);
+        ui = gi(uof, v, -1);
+        ub = gi(vb, ui, -1);
+        ok' = ui >= 0 && ub >= 0 && (k == 0 || !bp_live_after(f, vb, ub, ui, v));
+    }.ok;
+    live_ok
+        && loop i {
+            initial .ok = true;
+            while i < n && ok;
+            ib = gi(vb, i, -1);
+            in_lp = ib >= 0 && gi(lp.in_loop, ib, 0) != 0;
+            ok' = if in_lp && bp_inst_uses(f, i, init_v) { false } else {
+                loop k {
+                    initial .g = true;
+                    while k < lin.len && g;
+                    v = gi(lin, k, -1);
+                    if bp_inst_uses(f, i, v) {
+                        ui = gi(uof, v, -1);
+                        g' = gi(f.secret, i, 0) == 0
+                            && if !in_lp { v == phi_v } else if i == ui { true } else {
+                                is_safe_ro_use(f, fc, en, i, v)
+                                    && i < ui
+                                    && !bp_live_after(f, vb, gi(vb, ui, -1), ui, v)
+                            };
+                    };
+                }.g
+            };
+        }.ok
+}
+
+local analyze_loop_phi(
+    f: IrFunc,
+    fc: int,
+    en: [Utf8String],
+    dom: DomTree,
+    vb: [int],
+    lp: NatLoop,
+    iv: int,
+) -> CowPlan {
+    (hs, hl) = (gi(f.block_start, lp.header, 0), gi(f.block_len, lp.header, 0));
+    (pre_ti, lat_ti) = (bti(f, lp.preheader), bti(f, lp.latch));
+    z: [int] = [];
+    bad = CowPlan(ok: false, pre: -1, phi_v: -1, init_v: -1, ensure_sym: -1, upd_idx: z, upd_sym: z);
+    loop k {
+        initial .pl = bad;
+        while k < hl && !pl.ok;
+        v = hs + k;
+        if gi(f.ops, v, -1) == IR[#block_param]
+            && v != iv
+            && gi(f.types, v, -1) == TY[#i64]
+            && gi(f.secret, v, 0) == 0 {
+            (init_v, back_v) = (phi_src_for(f, pre_ti, v), phi_src_for(f, lat_ti, v));
+            if is_loop_inv(f, dom, vb, lp, init_v) && gi(f.secret, init_v, 0) == 0 {
+                (tok, kind, lin, uids, usyms) = trace_phi_lineage(f, fc, en, vb, lp, v, back_v);
+                esym = if tok then ensure_sym_for_kind(en, fc, kind) else -1;
+                if tok && esym >= 0 && check_lineage_safety(f, fc, en, vb, lp, v, init_v, lin, uids) {
+                    pl' = CowPlan(
+                        ok: true,
+                        pre: lp.preheader,
+                        phi_v: v,
+                        init_v:,
+                        ensure_sym: esym,
+                        upd_idx: uids,
+                        upd_sym: usyms,
+                    );
+                };
+            };
+        };
+    }.pl
+}
+
+local mv(v: int, pos: int) -> int = if v >= pos then v + 1 else v;
+
+local push_remapped_inst(f: IrFunc, acc: IrFunc, idx: int, pos: int, rew: [int]) -> IrFunc {
+    (op, u0, u1, u2) = (gi(f.ops, idx, 0), gi(f.a0, idx, 0), gi(f.a1, idx, 0), gi(f.a2, idx, 0));
+    nsym = gi(rew, idx, -1);
+    acc with {
+        ops = acc.ops.push(op),
+        types = acc.types.push(gi(f.types, idx, 0)),
+        a0 = acc.a0.push(if nsym >= 0 then nsym else if ir_uses_a0(op) then mv(u0, pos) else u0),
+        a1 = acc.a1.push(if ir_uses_a1(op) then mv(u1, pos) else u1),
+        a2 = acc.a2.push(if ir_uses_a2(op) then mv(u2, pos) else u2),
+        imm = acc.imm.push(gi(f.imm, idx, 0)),
+        secret = acc.secret.push(gi(f.secret, idx, 0)),
+    }
+}
+
+local apply_cow_plan(f: IrFunc, pl: CowPlan) -> IrFunc {
+    (n, pos) = (f.ops.len, bti(f, pl.pre));
+    rew = loop k {
+        initial .m = fill_ints(n, -1);
+        while k < pl.upd_idx.len;
+        m' = si(m, gi(pl.upd_idx, k, 0), gi(pl.upd_sym, k, -1));
+    }.m;
+    ca_rem = for k in 0..<f.call_args.len { mv(gi(f.call_args, k, -1), pos) };
+    (ca_idx, pre_ps, pre_pl) = (ca_rem.len, gi(f.a1, pos, 0), gi(f.a2, pos, 0));
+    z: [int] = [];
+    base = f with {
+        block_start = z,
+        block_len = z,
+        ops = z,
+        types = z,
+        a0 = z,
+        a1 = z,
+        a2 = z,
+        imm = z,
+        secret = z,
+        call_args = ca_rem.push(mv(pl.init_v, pos)),
+        phi_dsts = for k in 0..<f.phi_dsts.len { mv(gi(f.phi_dsts, k, -1), pos) },
+        phi_srcs = for k in 0..<f.phi_srcs.len {
+            if k >= pre_ps && k < pre_ps + pre_pl && gi(f.phi_dsts, k, -1) == pl.phi_v { pos } else {
+                mv(gi(f.phi_srcs, k, -1), pos)
+            }
+        },
+    };
+    loop b {
+        initial .acc = base;
+        while b < f.num_blocks;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        a2 = loop k {
+            initial .a = acc;
+            while k < bl;
+            idx = bs + k;
+            a1 = if idx == pos {
+                a with {
+                    ops = a.ops.push(IR[#call]),
+                    types = a.types.push(TY[#i64]),
+                    a0 = a.a0.push(pl.ensure_sym),
+                    a1 = a.a1.push(ca_idx),
+                    a2 = a.a2.push(1),
+                    imm = a.imm.push(0),
+                    secret = a.secret.push(0),
+                }
+            } else { a };
+            a' = push_remapped_inst(f, a1, idx, pos, rew);
+        }.a;
+        acc' = a2 with {
+            block_start = a2.block_start.push(ns),
+            block_len = a2.block_len.push(a2.ops.len - ns),
+        };
+    }.acc
+}
+
+/// Runs V12 loop-carried COW uniqueness preheader hoisting at workspace offset [fn_cnt], returning the
+/// transformed [IrFunc] and [V12LoopCowHoistStats]. Skips `@cryptosafe` verbatim and validates fail-closed.
+run_ir_opt_v12_loop_cow_hoist_at(fn: IrFunc, fn_cnt: int, exts: [Utf8String]) -> (
+    IrFunc,
+    V12LoopCowHoistStats,
+) {
+    if fn.cryptosafe {
+        return (fn, v12_loop_cow_hoist_stats_zero() with { fns_skipped_cryptosafe = 1 });
+    };
+    if fn.num_blocks < 3 || fn.ops.len == 0 || !(ir_validate(fn) is [int]) {
+        return (fn, v12_loop_cow_hoist_stats_zero());
+    };
+    fp = loop step {
+        initial .cur = fn;
+        initial .la = 0;
+        initial .lh = 0;
+        initial .ph = 0;
+        initial .eu = 0;
+        initial .ur = 0;
+        initial .go = true;
+        initial .hit_hdrs: Set(int) = Set();
+        while step < LIMIT[#max_pass] && go;
+        match ir_validate_with_dom(cur) {
+            (vi is IrValidInfo) -> {
+                sc = loop h {
+                    initial .found = false;
+                    initial .nf = cur;
+                    initial .nla = 0;
+                    initial .nur = 0;
+                    initial .fhdr = -1;
+                    while h < cur.num_blocks && !found;
+                    lp = find_strict_loop(cur, vi.dom, h);
+                    iv = if lp.header >= 0 then detect_counted_iv(cur, vi.dom, vi.vblk, lp) else -1;
+                    if iv >= 0 {
+                        nla' = if step == 0 then nla + 1 else nla;
+                        pl = analyze_loop_phi(cur, fn_cnt, exts, vi.dom, vi.vblk, lp, iv);
+                        if pl.ok {
+                            cand = apply_cow_plan(cur, pl);
+                            if ir_validate(cand) is [int] {
+                                (found', nf', nur', fhdr') = (true, cand, pl.upd_idx.len, h);
+                            };
+                        };
+                    };
+                };
+                if sc.found {
+                    nh = if !hit_hdrs.contains(sc.fhdr) then 1 else 0;
+                    (cur', la', lh', ph', eu', ur', hit_hdrs') = (
+                        sc.nf,
+                        la + sc.nla,
+                        lh + nh,
+                        ph + 1,
+                        eu + 1,
+                        ur + sc.nur,
+                        hit_hdrs.insert(sc.fhdr),
+                    );
+                } else {
+                    (la', go') = (la + sc.nla, false);
+                };
+            },
+            _ -> {
+                go' = false;
+            },
+        };
+    };
+    (
+        fp.cur,
+        V12LoopCowHoistStats(
+            loops_analyzed: fp.la,
+            loops_hoisted: fp.lh,
+            phis_hoisted: fp.ph,
+            ensure_unique_hoisted: fp.eu,
+            updates_rewritten: fp.ur,
+            fns_skipped_cryptosafe: 0,
+        ),
+    )
+}
+
+/// Runs V12 loop-carried COW uniqueness preheader hoisting on [fn] with external symbol table [exts],
+/// returning both the transformed [IrFunc] and [V12LoopCowHoistStats].
+run_ir_opt_v12_loop_cow_hoist_with_stats(fn: IrFunc, exts: [Utf8String]) -> (
+    IrFunc,
+    V12LoopCowHoistStats,
+) = run_ir_opt_v12_loop_cow_hoist_at(fn, 0, exts);
+
+/// Runs V12 loop-carried COW uniqueness preheader hoisting on [fn] with external symbol table [exts].
+run_ir_opt_v12_loop_cow_hoist(fn: IrFunc, exts: [Utf8String]) -> IrFunc {
+    (out, _) = run_ir_opt_v12_loop_cow_hoist_at(fn, 0, exts);
+    out
+}
