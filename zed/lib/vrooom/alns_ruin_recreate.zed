@@ -1,0 +1,492 @@
+//! Pure-Zed (`PortCaps = []`) VROOOM Adaptive Large Neighborhood Search (ALNS) destroy-and-repair engine.
+//!
+//! Implements a deterministic seeded PRNG ([alns_rng_init], [alns_rng_next], [alns_rng_bound]), Shaw
+//! relatedness destroy ([alns_destroy_shaw]), dynamic worst-removal destroy ([alns_destroy_worst]), parallel
+//! regret-2 and regret-3 repair ([alns_repair_regret]), and adaptive roulette-wheel ALNS search
+//! ([alns_solve_from], [alns_solve]) over [CvrpProblem].
+
+PortCaps = [];
+
+import vrooom.cvrp_local_search.{
+    CvrpErr,
+    CvrpProblem,
+    CvrpSolution,
+    cvrp_clarke_wright,
+    cvrp_eval_route,
+    cvrp_local_search,
+    cvrp_verify_solution,
+};
+
+local PRNG_MOD = 2147483647;
+
+local PRNG_MUL = 48271;
+
+local PRNG_FALLBACK_SEED = 1234567;
+
+local BIAS_SCALE = 10000;
+
+local INF_COST = 1000000000;
+
+local WEIGHT_INIT = 1000;
+
+local WEIGHT_MIN = 100;
+
+local WEIGHT_DECAY_PCT = 20;
+
+local SCORE_GLOBAL_BEST = 3300;
+
+local SCORE_BETTER = 1500;
+
+local SCORE_ACCEPTED = 900;
+
+local PCT_DENOM = 100;
+
+local REGRET_TWO = 2;
+
+local REGRET_THREE = 3;
+
+/// Fail-closed error atoms returned by ALNS validation, destroy, repair, and solver APIs.
+type AlnsErr = CvrpErr | #invalidConfig | #invalidRegretK | #repairInfeasible;
+
+/// Deterministic Park-Miller-Carta LCG state (`1 .. 2^31 - 2`, unboxed scalar arithmetic).
+struct AlnsRng { state: int = 1234567 }
+
+/// Single step output of the deterministic PRNG.
+struct RngStep { value: int = 0, rng: AlnsRng = AlnsRng() }
+
+/// Configuration parameters for ALNS destroy, repair, simulated-annealing acceptance, and polish.
+struct AlnsConfig {
+    seed: int = 42,
+    max_iters: int = 32,
+    remove_count: int = 3,
+    determinism_p: int = 3,
+    shaw_dist_w: int = 9,
+    shaw_time_w: int = 3,
+    shaw_demand_w: int = 2,
+    shaw_route_bonus: int = 5,
+    sa_init_temp: int = 20,
+    sa_cooling_pct: int = 92,
+    polish_iters: int = 4,
+}
+
+/// Output of a destroy operator containing compacted partial routes, removed customers, and next RNG.
+struct DestroyResult { routes: [[int]] = [], removed: [int] = [], rng: AlnsRng = AlnsRng() }
+
+/// Output of a parallel regret-k repair operator.
+struct RepairResult { routes: [[int]] = [], total_cost: int = 0 }
+
+/// Complete ALNS solver result including best routes, cost trace, and final adaptive operator weights.
+struct AlnsSolution {
+    routes: [[int]] = [],
+    total_cost: int = 0,
+    init_cost: int = 0,
+    best_history: [int] = [],
+    iterations: int = 0,
+    accepted: int = 0,
+    improvements: int = 0,
+    destroy_weights: [int] = [],
+    repair_weights: [int] = [],
+    final_seed: int = 0,
+}
+
+local struct ScoredCust { cid: int = 0, score: int = 0 }
+
+local struct CustInsert { cid: int = 0, d1: int = 1000000000, reg: int = -1, ri: int = -1, r: [int] = [] }
+
+local struct RouteBest { feasible: bool = false, delta: int = 1000000000, route: [int] = [] }
+
+local abs_i(x: int) -> int = if x < 0 { 0 - x } else { x };
+
+/// Initializes a deterministic PRNG from any integer seed (normalizing zero/negative seeds).
+alns_rng_init(seed: int) -> AlnsRng {
+    s0 = (seed mod PRNG_MOD + PRNG_MOD) mod PRNG_MOD;
+    AlnsRng(state: if s0 == 0 { PRNG_FALLBACK_SEED } else { s0 })
+}
+
+/// Advances the PRNG one step, returning the next positive integer and updated state.
+alns_rng_next(rng: AlnsRng) -> RngStep {
+    cur = if rng.state <= 0 || rng.state >= PRNG_MOD { PRNG_FALLBACK_SEED } else { rng.state };
+    nxt = cur * PRNG_MUL mod PRNG_MOD;
+    RngStep(value: nxt, rng: AlnsRng(state: nxt))
+}
+
+/// Samples a deterministic integer in `[0, bound - 1]` (or `0` when `bound <= 1`).
+alns_rng_bound(rng: AlnsRng, bound: int) -> RngStep {
+    st = alns_rng_next(rng);
+    RngStep(value: if bound <= 1 { 0 } else { st.value mod bound }, rng: st.rng)
+}
+
+/// Returns a default [AlnsConfig] for the given seed, iteration budget, and removal count.
+alns_default_config(seed: int, max_iters: int, remove_count: int) -> AlnsConfig = AlnsConfig(
+    seed:,
+    max_iters:,
+    remove_count:,
+);
+
+local validate_config(p: CvrpProblem, cfg: AlnsConfig) -> #ok | AlnsErr {
+    bad_w = cfg.shaw_dist_w < 0 || cfg.shaw_time_w < 0 || cfg.shaw_demand_w < 0 || cfg.shaw_route_bonus < 0;
+    bad_sa = cfg.sa_init_temp < 0 || cfg.sa_cooling_pct < 1 || cfg.sa_cooling_pct > PCT_DENOM;
+    if cfg.max_iters < 0
+        || cfg.remove_count <= 0
+        || cfg.remove_count >= p.n
+        || cfg.determinism_p <= 0
+        || cfg.polish_iters < 0
+        || bad_w
+        || bad_sa { #invalidConfig } else { #ok }
+}
+
+local biased_index(rng: AlnsRng, len: int, det_p: int) -> RngStep {
+    st = alns_rng_next(rng);
+    if len <= 1 { RngStep(value: 0, rng: st.rng) } else {
+        u = st.value mod BIAS_SCALE;
+        pw = loop k {
+            initial .acc = BIAS_SCALE;
+            while k < det_p;
+            acc' = acc * u div BIAS_SCALE;
+        }.acc;
+        raw = pw * len div BIAS_SCALE;
+        RngStep(value: if raw >= len { len - 1 } else if raw < 0 { 0 } else { raw }, rng: st.rng)
+    }
+}
+
+local make_filled(n: int, v: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out*.push(v);
+}.out;
+
+local insert_at(r: [int], pos: int, cid: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i <= r.len;
+    out*.push(if i < pos { r[i] } else if i == pos { cid } else { r[i - 1] });
+}.out;
+
+local remove_at(r: [int], pos: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < r.len;
+    out' = if i == pos { out } else { out.push(r[i]) };
+}.out;
+
+local compact_routes(routes: [[int]]) -> [[int]] = loop i {
+    initial .out: [[int]] = [];
+    while i < routes.len;
+    out' = if routes[i].len > 0 { out.push(routes[i]) } else { out };
+}.out;
+
+local sort_scored(xs: [ScoredCust], ascending: bool) -> [ScoredCust] = loop i {
+    initial .arr = xs;
+    while i < arr.len;
+    key = arr[i];
+    st = loop k {
+        initial .a = arr;
+        initial .pos = i;
+        initial .done = false;
+        while pos > 0 && !done;
+        prev = a[pos - 1];
+        better = if ascending { key.score < prev.score } else { key.score > prev.score };
+        mv = better || key.score == prev.score && key.cid < prev.cid;
+        a' = if mv { a.set(pos, prev) } else { a };
+        pos' = if mv { pos - 1 } else { pos };
+        done' = !mv;
+    };
+    arr' = st.a.set(st.pos, key);
+}.arr;
+
+local route_owner_map(n: int, routes: [[int]]) -> [int] = loop ri {
+    initial .owners = make_filled(n, -1);
+    while ri < routes.len;
+    r = routes[ri];
+    owners' = loop j {
+        initial .o = owners;
+        while j < r.len;
+        o' = o.set(r[j], ri);
+    }.o;
+}.owners;
+
+local strip_removed_routes(routes: [[int]], is_rem: [int]) -> [[int]] = loop ri {
+    initial .out: [[int]] = [];
+    while ri < routes.len;
+    r = routes[ri];
+    nr = loop j {
+        initial .acc: [int] = [];
+        while j < r.len;
+        acc' = if is_rem[r[j]] == 0 { acc.push(r[j]) } else { acc };
+    }.acc;
+    out' = if nr.len > 0 { out.push(nr) } else { out };
+}.out;
+
+local shaw_relatedness(p: CvrpProblem, cfg: AlnsConfig, owners: [int], ci: int, cj: int) -> int {
+    ni = p.nodes[ci];
+    nj = p.nodes[cj];
+    d_cost = p.cost_matrix[ci * p.n + cj] + p.cost_matrix[cj * p.n + ci];
+    d_time = abs_i(ni.tw_open - nj.tw_open) + abs_i(ni.tw_close - nj.tw_close);
+    d_dem = abs_i(ni.demand - nj.demand);
+    d_route = if owners[ci] == owners[cj] { 0 } else { cfg.shaw_route_bonus };
+    cfg.shaw_dist_w * d_cost + cfg.shaw_time_w * d_time + cfg.shaw_demand_w * d_dem + d_route
+}
+
+/// Destroys [q] related customers using Ropke-Pisinger Shaw relatedness.
+alns_destroy_shaw(p: CvrpProblem, rs: [[int]], q: int, cfg: AlnsConfig, rng: AlnsRng) -> DestroyResult
+    | AlnsErr {
+    ver = cvrp_verify_solution(p, rs);
+    if ver is int {
+        if q <= 0 || q >= p.n || cfg.determinism_p <= 0 { #invalidConfig } else {
+            owners = route_owner_map(p.n, rs);
+            s0 = alns_rng_bound(rng, p.n - 1);
+            first_c = s0.value + 1;
+            st = loop step {
+                initial .rem: [int] = [first_c];
+                initial .is_rem = make_filled(p.n, 0).set(first_c, 1);
+                initial .r = s0.rng;
+                while rem.len < q;
+                pick_ref = alns_rng_bound(r, rem.len);
+                ref_c = rem[pick_ref.value];
+                cands = loop c {
+                    initial .cs: [ScoredCust] = [];
+                    while c < p.n - 1;
+                    cid = c + 1;
+                    cs' = if is_rem[cid] == 0 {
+                        cs.push(ScoredCust(cid:, score: shaw_relatedness(p, cfg, owners, ref_c, cid)))
+                    } else { cs };
+                }.cs;
+                sorted = sort_scored(cands, true);
+                pick = biased_index(pick_ref.rng, sorted.len, cfg.determinism_p);
+                chosen = sorted[pick.value].cid;
+                rem' = rem.push(chosen);
+                is_rem' = is_rem.set(chosen, 1);
+                r' = pick.rng;
+            };
+            DestroyResult(routes: strip_removed_routes(rs, st.is_rem), removed: st.rem, rng: st.r)
+        }
+    } else { ver }
+}
+
+local score_worst_cands(p: CvrpProblem, rs: [[int]]) -> [ScoredCust] = loop ri {
+    initial .cs: [ScoredCust] = [];
+    while ri < rs.len;
+    r = rs[ri];
+    base_c = cvrp_eval_route(p, r).cost;
+    cs' = loop j {
+        initial .acc = cs;
+        while j < r.len;
+        acc*.push(ScoredCust(cid: r[j], score: base_c - cvrp_eval_route(p, remove_at(r, j)).cost));
+    }.acc;
+}.cs;
+
+/// Destroys [q] customers dynamically biased toward highest removal cost savings.
+alns_destroy_worst(p: CvrpProblem, init_r: [[int]], q: int, cfg: AlnsConfig, rng: AlnsRng) -> DestroyResult
+    | AlnsErr {
+    ver = cvrp_verify_solution(p, init_r);
+    if ver is int {
+        if q <= 0 || q >= p.n || cfg.determinism_p <= 0 { #invalidConfig } else {
+            st = loop step {
+                initial .rs = compact_routes(init_r);
+                initial .rem: [int] = [];
+                initial .r = rng;
+                while rem.len < q;
+                sorted = sort_scored(score_worst_cands(p, rs), false);
+                pick = biased_index(r, sorted.len, cfg.determinism_p);
+                chosen = sorted[pick.value].cid;
+                rs' = strip_removed_routes(rs, make_filled(p.n, 0).set(chosen, 1));
+                rem' = rem.push(chosen);
+                r' = pick.rng;
+            };
+            DestroyResult(routes: st.rs, removed: st.rem, rng: st.r)
+        }
+    } else { ver }
+}
+
+local best_pos_in_route(p: CvrpProblem, r: [int], base_cost: int, cid: int) -> RouteBest = loop pos {
+    initial .best = RouteBest();
+    while pos <= r.len;
+    cand = insert_at(r, pos, cid);
+    ev = cvrp_eval_route(p, cand);
+    delta = ev.cost - base_cost;
+    best' = if ev.feasible && delta < best.delta { RouteBest(feasible: true, delta:, route: cand) } else {
+        best
+    };
+}.best;
+
+local eval_customer_regret(p: CvrpProblem, rs: [[int]], rc: [int], cid: int, regret_k: int) -> CustInsert {
+    st = loop ri {
+        initial .d1 = INF_COST;
+        initial .d2 = INF_COST;
+        initial .d3 = INF_COST;
+        initial .b_ri = -1;
+        initial .b_route: [int] = [];
+        while ri <= rs.len;
+        rb = if ri < rs.len { best_pos_in_route(p, rs[ri], rc[ri], cid) } else {
+            ev_new = cvrp_eval_route(p, [cid]);
+            if ev_new.feasible { RouteBest(feasible: true, delta: ev_new.cost, route: [cid]) } else {
+                RouteBest()
+            }
+        };
+        is_b1 = rb.feasible && rb.delta < d1;
+        is_b2 = rb.feasible && !is_b1 && rb.delta < d2;
+        is_b3 = rb.feasible && !is_b1 && !is_b2 && rb.delta < d3;
+        d3' = if is_b1 { d2 } else if is_b2 { d2 } else if is_b3 { rb.delta } else { d3 };
+        d2' = if is_b1 { d1 } else if is_b2 { rb.delta } else { d2 };
+        d1' = if is_b1 { rb.delta } else { d1 };
+        b_ri' = if is_b1 { ri } else { b_ri };
+        b_route' = if is_b1 { rb.route } else { b_route };
+    };
+    reg = if st.b_ri < 0 { -1 } else if regret_k == REGRET_THREE { st.d2 - st.d1 + (st.d3 - st.d1) } else {
+        st.d2 - st.d1
+    };
+    CustInsert(cid:, d1: st.d1, reg:, ri: st.b_ri, r: st.b_route)
+}
+
+local verify_partial_partition(p: CvrpProblem, partial: [[int]], removed: [int]) -> int | CvrpErr {
+    ext = loop k {
+        initial .rs = partial;
+        while k < removed.len;
+        rs*.push([removed[k]]);
+    }.rs;
+    cvrp_verify_solution(p, ext)
+}
+
+/// Repairs a partial solution by parallel regret-2 or regret-3 insertion across all routes.
+alns_repair_regret(p: CvrpProblem, partial_routes: [[int]], removed: [int], regret_k: int) -> RepairResult
+    | AlnsErr {
+    pv = verify_partial_partition(p, partial_routes, removed);
+    if pv is int {
+        if regret_k != REGRET_TWO && regret_k != REGRET_THREE { #invalidRegretK } else {
+            init_rs = compact_routes(partial_routes);
+            init_rc = loop i {
+                initial .cs: [int] = [];
+                while i < init_rs.len;
+                cs*.push(cvrp_eval_route(p, init_rs[i]).cost);
+            }.cs;
+            st = loop step {
+                initial .rs = init_rs;
+                initial .rc = init_rc;
+                initial .rem = removed;
+                initial .failed = false;
+                while rem.len > 0 && !failed;
+                pick = loop j {
+                    initial .best = CustInsert();
+                    initial .best_idx = -1;
+                    while j < rem.len;
+                    ci = eval_customer_regret(p, rs, rc, rem[j], regret_k);
+                    take = ci.ri >= 0
+                        && (best_idx < 0
+                            || ci.reg > best.reg
+                            || ci.reg == best.reg
+                                && (ci.d1 < best.d1 || ci.d1 == best.d1 && ci.cid < best.cid));
+                    best' = if take { ci } else { best };
+                    best_idx' = if take { j } else { best_idx };
+                };
+                failed' = pick.best_idx < 0;
+                rs' = if pick.best_idx < 0 { rs } else if pick.best.ri < rs.len {
+                    rs.set(pick.best.ri, pick.best.r)
+                } else { rs.push(pick.best.r) };
+                rc' = if pick.best_idx < 0 { rc } else if pick.best.ri < rc.len {
+                    rc.set(pick.best.ri, rc[pick.best.ri] + pick.best.d1)
+                } else { rc.push(pick.best.d1) };
+                rem' = if pick.best_idx < 0 { rem } else { remove_at(rem, pick.best_idx) };
+            };
+            if st.failed { #repairInfeasible } else {
+                ver = cvrp_verify_solution(p, st.rs);
+                if ver is int { RepairResult(routes: st.rs, total_cost: ver) } else { ver }
+            }
+        }
+    } else { pv }
+}
+
+local update_weight(w: int, reward: int) -> int {
+    nw = (w * (PCT_DENOM - WEIGHT_DECAY_PCT) + reward * WEIGHT_DECAY_PCT) div PCT_DENOM;
+    if nw < WEIGHT_MIN { WEIGHT_MIN } else { nw }
+}
+
+local select_op(rng: AlnsRng, ws: [int]) -> RngStep {
+    st = alns_rng_bound(rng, ws[0] + ws[1]);
+    RngStep(value: if st.value < ws[0] { 0 } else { 1 }, rng: st.rng)
+}
+
+local sa_accept(rng: AlnsRng, delta: int, temp: int) -> RngStep {
+    st = alns_rng_bound(rng, BIAS_SCALE);
+    ok = temp > 0 && delta <= temp && st.value * (temp + 1) < (temp - delta + 1) * BIAS_SCALE;
+    RngStep(value: if ok { 1 } else { 0 }, rng: st.rng)
+}
+
+/// Runs deterministic adaptive large neighborhood search starting from [init_routes].
+alns_solve_from(p: CvrpProblem, init_routes: [[int]], cfg: AlnsConfig) -> AlnsSolution | AlnsErr {
+    ver0 = cvrp_verify_solution(p, init_routes);
+    if ver0 is int {
+        match validate_config(p, cfg) {
+            #ok -> {
+                st = loop it {
+                    initial .best_r = compact_routes(init_routes);
+                    initial .best_c = ver0;
+                    initial .cur_r = compact_routes(init_routes);
+                    initial .cur_c = ver0;
+                    initial .hist: [int] = [ver0];
+                    initial .acc_cnt = 0;
+                    initial .imp_cnt = 0;
+                    initial .dw: [int] = [WEIGHT_INIT, WEIGHT_INIT];
+                    initial .rw: [int] = [WEIGHT_INIT, WEIGHT_INIT];
+                    initial .temp = cfg.sa_init_temp;
+                    initial .rng = alns_rng_init(cfg.seed);
+                    while it < cfg.max_iters;
+                    ds = select_op(rng, dw);
+                    rs_sel = select_op(ds.rng, rw);
+                    des = if ds.value == 0 {
+                        alns_destroy_shaw(p, cur_r, cfg.remove_count, cfg, rs_sel.rng)
+                    } else { alns_destroy_worst(p, cur_r, cfg.remove_count, cfg, rs_sel.rng) };
+                    rk = if rs_sel.value == 0 { REGRET_TWO } else { REGRET_THREE };
+                    rep = if des is DestroyResult {
+                        alns_repair_regret(p, des.routes, des.removed, rk)
+                    } else { #repairInfeasible };
+                    rng1 = if des is DestroyResult { des.rng } else { rs_sel.rng };
+                    cand_ok = rep is RepairResult;
+                    raw_r = if rep is RepairResult { rep.routes } else { cur_r };
+                    raw_c = if rep is RepairResult { rep.total_cost } else { cur_c };
+                    pol = if cand_ok && raw_c < best_c && cfg.polish_iters > 0 {
+                        cvrp_local_search(p, raw_r, cfg.polish_iters)
+                    } else { #invalidProblem };
+                    cand_r = if pol is CvrpSolution { pol.routes } else { raw_r };
+                    cand_c = if pol is CvrpSolution { pol.total_cost } else { raw_c };
+                    is_gbest = cand_ok && cand_c < best_c;
+                    is_better = cand_ok && !is_gbest && cand_c < cur_c;
+                    sa = if cand_ok && !is_gbest && !is_better {
+                        sa_accept(rng1, cand_c - cur_c, temp)
+                    } else { RngStep(value: 0, rng: rng1) };
+                    is_acc = is_gbest || is_better || sa.value == 1;
+                    rew = if is_gbest { SCORE_GLOBAL_BEST } else if is_better {
+                        SCORE_BETTER
+                    } else if is_acc { SCORE_ACCEPTED } else { 0 };
+                    best_r' = if is_gbest { cand_r } else { best_r };
+                    best_c' = if is_gbest { cand_c } else { best_c };
+                    cur_r' = if is_acc { cand_r } else { cur_r };
+                    cur_c' = if is_acc { cand_c } else { cur_c };
+                    hist' = if is_gbest { hist.push(cand_c) } else { hist };
+                    acc_cnt' = if is_acc { acc_cnt + 1 } else { acc_cnt };
+                    imp_cnt' = if is_gbest { imp_cnt + 1 } else { imp_cnt };
+                    dw' = dw.set(ds.value, update_weight(dw[ds.value], rew));
+                    rw' = rw.set(rs_sel.value, update_weight(rw[rs_sel.value], rew));
+                    temp' = temp * cfg.sa_cooling_pct div PCT_DENOM;
+                    rng' = sa.rng;
+                };
+                AlnsSolution(
+                    routes: st.best_r,
+                    total_cost: st.best_c,
+                    init_cost: ver0,
+                    best_history: st.hist,
+                    iterations: cfg.max_iters,
+                    accepted: st.acc_cnt,
+                    improvements: st.imp_cnt,
+                    destroy_weights: st.dw,
+                    repair_weights: st.rw,
+                    final_seed: st.rng.state,
+                )
+            },
+            e -> e,
+        }
+    } else { ver0 }
+}
+
+/// Solves a CVRP/VRPTW instance using Clarke-Wright initialization followed by ALNS.
+alns_solve(p: CvrpProblem, cfg: AlnsConfig) -> AlnsSolution | AlnsErr {
+    cw = cvrp_clarke_wright(p);
+    if cw is CvrpSolution { alns_solve_from(p, cw.routes, cfg) } else { cw }
+}
