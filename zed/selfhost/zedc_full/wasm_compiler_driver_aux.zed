@@ -1,0 +1,399 @@
+//! Zed AST parsing, function collection, and AST-to-ZIR lowering helpers (`PortCaps = []`, scalar constants)
+//! backing `zedc_full.wasm_compiler_driver`.
+
+PortCaps = [];
+
+import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
+import lower_ir.{ZIR_OP, ZirBuilder, ZirFunc, zb_finish, zb_new, zb_op, zb_op1};
+import span.types.{file_id_new};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+import syntax.ast.decl_annot.{BindTarget};
+import syntax.ast.decl_item.{DeclFunction};
+import syntax.ast.expr.{ExprLoop};
+import syntax.ast.expr_ops.{BinOp};
+import syntax.ast.ids.{ExprId};
+import syntax.parser.{parse_module_with_mode};
+
+local WASM_VAL_I64: int = 126;
+
+local WASM_VAL_VOID: int = 64;
+
+local MAX_DEPTH: int = 64;
+
+local struct LCx { b: ZirBuilder, env: Map(Utf8String, int), nxt: int, ltys: [int], err: Utf8String }
+
+/// Parsed Zed top-level function retained with its AST arena and string interner for Wasm lowering.
+struct ParsedWasmFn {
+    arena: AstArena,
+    it: StringInterner,
+    name: Utf8String,
+    exp: Utf8String,
+    df: DeclFunction,
+}
+
+local parse_int_lit(raw: Utf8String) -> int | #badInt {
+    st = loop i {
+        initial .a = 0;
+        initial .d = 0;
+        initial .ok = true;
+        while i < raw.byte_len && ok;
+        b = raw.byte_at(i);
+        (a', d', ok') = if b >= 48 && b <= 57 { (a * 10 + b - 48, d + 1, ok) } else { (a, d, b == 95) };
+    };
+    if st.ok && st.d > 0 then st.a else #badInt
+}
+
+local alloc_loc(cx: LCx, nm: Utf8String) -> (LCx, int) {
+    sl = cx.nxt;
+    e2 = if nm == "" then cx.env else cx.env.set(nm, sl);
+    (cx with { env = e2, nxt = sl + 1, ltys = cx.ltys.push(WASM_VAL_I64) }, sl)
+}
+
+local emit_binop(b: ZirBuilder, op: BinOp) -> ZirBuilder | Utf8String = match op {
+    #add -> zb_op(b, ZIR_OP[#i64Add]),
+    #sub -> zb_op(b, ZIR_OP[#i64Sub]),
+    #mul -> zb_op(b, ZIR_OP[#i64Mul]),
+    (#intDiv | #div) -> zb_op(b, ZIR_OP[#i64DivS]),
+    #mod -> zb_op(b, ZIR_OP[#i64RemS]),
+    #eq -> zb_op(zb_op(b, ZIR_OP[#i64Eq]), ZIR_OP[#i64ExtendI32U]),
+    #ne -> zb_op(zb_op(b, ZIR_OP[#i64Ne]), ZIR_OP[#i64ExtendI32U]),
+    #lt -> zb_op(zb_op(b, ZIR_OP[#i64LtS]), ZIR_OP[#i64ExtendI32U]),
+    #le -> zb_op(zb_op(b, ZIR_OP[#i64LeS]), ZIR_OP[#i64ExtendI32U]),
+    #gt -> zb_op(zb_op(b, ZIR_OP[#i64GtS]), ZIR_OP[#i64ExtendI32U]),
+    #ge -> zb_op(zb_op(b, ZIR_OP[#i64GeS]), ZIR_OP[#i64ExtendI32U]),
+    #and -> zb_op(zb_op(zb_op(b, ZIR_OP[#i64And]), ZIR_OP[#i64Eqz]), ZIR_OP[#i32Eqz]),
+    #or -> zb_op(zb_op(zb_op(b, ZIR_OP[#i64Or]), ZIR_OP[#i64Eqz]), ZIR_OP[#i32Eqz]),
+    _ -> "E_UNSUPPORTED_BINOP",
+};
+
+local lower_bind(
+    ast: AstArena,
+    it: StringInterner,
+    fns: Map(Utf8String, (int, int)),
+    ts: [BindTarget],
+    ve: ExprId,
+    cx: LCx,
+    d: int,
+) -> LCx = if ts.len != 1 { cx with { err = "E_BIND_SHAPE" } } else {
+    c1 = lower_expr(ast, it, fns, ve, cx, d);
+    if c1.err != "" { c1 } else {
+        match ts[0] {
+            #wild -> c1 with { b = zb_op(c1.b, ZIR_OP[#drop]) },
+            #name(sym) -> {
+                nm = interner_resolve_or_empty(it, sym);
+                if nm.byte_len > 1 && nm.byte_at(nm.byte_len - 1) == 39 {
+                    base = str_from_bytes(nm.bytes().slice(0, nm.byte_len - 1))
+                        else #badEncoding -> @sentinel nm;
+                    match c1.env.get(base) {
+                        #notFound -> c1 with { err = "E_UNDEF_LOOP_VAR:" ++ base },
+                        sl -> c1 with { b = zb_op1(c1.b, ZIR_OP[#localSet], sl) },
+                    }
+                } else {
+                    (c2, sl) = alloc_loc(c1, nm);
+                    c2 with { b = zb_op1(c2.b, ZIR_OP[#localSet], sl) }
+                }
+            },
+        }
+    }
+};
+
+local lower_loop_field(
+    ast: AstArena,
+    it: StringInterner,
+    fns: Map(Utf8String, (int, int)),
+    lp: ExprLoop,
+    fnm: Utf8String,
+    cx0: LCx,
+    d: int,
+) -> LCx = match arena_expr(ast, lp.body) {
+    #block(blk) -> {
+        (cx1, step_sl) = match lp.step_var {
+            #none -> (cx0, -1),
+            sv -> {
+                (c, sl) = alloc_loc(cx0, interner_resolve_or_empty(it, sv));
+                (c with { b = zb_op1(zb_op1(c.b, ZIR_OP[#i64Const], 0), ZIR_OP[#localSet], sl) }, sl)
+            },
+        };
+        icx = loop i {
+            initial .cx = cx1;
+            while i < blk.stmts.len && cx.err == "";
+            cx' = match arena_stmt(ast, blk.stmts[i]) {
+                #initial(si) -> {
+                    vnm = match si.target {
+                        #names(ns) -> if ns.len > 0 then interner_resolve_or_empty(it, ns[0]) else "",
+                        #typed(ti) -> interner_resolve_or_empty(it, ti.name),
+                        _ -> "",
+                    };
+                    c1 = if vnm == "" then cx with { err = "E_LOOP_INIT" } else lower_expr(
+                        ast,
+                        it,
+                        fns,
+                        si.value,
+                        cx,
+                        d - 1,
+                    );
+                    if c1.err != "" { c1 } else {
+                        (c2, sl) = alloc_loc(c1, vnm);
+                        c2 with { b = zb_op1(c2.b, ZIR_OP[#localSet], sl) }
+                    }
+                },
+                _ -> cx,
+            };
+        }.cx;
+        if icx.err != "" { icx } else {
+            b0 = zb_op1(zb_op1(icx.b, ZIR_OP[#block], WASM_VAL_VOID), ZIR_OP[#loop], WASM_VAL_VOID);
+            bcx = loop i {
+                initial .cx = icx with { b = b0 };
+                while i < blk.stmts.len && cx.err == "";
+                cx' = match arena_stmt(ast, blk.stmts[i]) {
+                    #initial(_) -> cx,
+                    #while(wc) -> {
+                        c1 = lower_expr(ast, it, fns, wc, cx, d - 1);
+                        if c1.err != "" then c1 else c1 with {
+                            b = zb_op1(zb_op(c1.b, ZIR_OP[#i64Eqz]), ZIR_OP[#brIf], 1),
+                        }
+                    },
+                    #break -> cx with { b = zb_op1(cx.b, ZIR_OP[#br], 1) },
+                    #bind(sb) -> lower_bind(ast, it, fns, sb.targets, sb.value, cx, d - 1),
+                    #expr(e) -> {
+                        c1 = lower_expr(ast, it, fns, e, cx, d - 1);
+                        if c1.err != "" then c1 else c1 with { b = zb_op(c1.b, ZIR_OP[#drop]) }
+                    },
+                    _ -> cx with { err = "E_LOOP_STMT" },
+                };
+            }.cx;
+            if bcx.err != "" { bcx } else {
+                bi = if step_sl >= 0 {
+                    zb_op1(
+                        zb_op(
+                            zb_op1(zb_op1(bcx.b, ZIR_OP[#localGet], step_sl), ZIR_OP[#i64Const], 1),
+                            ZIR_OP[#i64Add],
+                        ),
+                        ZIR_OP[#localSet],
+                        step_sl,
+                    )
+                } else { bcx.b };
+                be = zb_op(zb_op(zb_op1(bi, ZIR_OP[#br], 0), ZIR_OP[#end]), ZIR_OP[#end]);
+                match bcx.env.get(fnm) {
+                    #notFound -> bcx with { err = "E_LOOP_FIELD:" ++ fnm },
+                    fsl -> bcx with { b = zb_op1(be, ZIR_OP[#localGet], fsl) },
+                }
+            }
+        }
+    },
+    _ -> cx0 with { err = "E_LOOP_BODY" },
+};
+
+local lower_ctrl(
+    ast: AstArena,
+    it: StringInterner,
+    fns: Map(Utf8String, (int, int)),
+    eid: ExprId,
+    cx0: LCx,
+    d: int,
+) -> LCx = match arena_expr(ast, eid) {
+    #block(blk) -> {
+        cm = loop i {
+            initial .cx = cx0;
+            while i < blk.stmts.len && cx.err == "";
+            cx' = match arena_stmt(ast, blk.stmts[i]) {
+                #bind(sb) -> lower_bind(ast, it, fns, sb.targets, sb.value, cx, d - 1),
+                #return(es) -> {
+                    c1 = if es.len == 0 then cx with {
+                        b = zb_op1(cx.b, ZIR_OP[#i64Const], 0),
+                    } else lower_expr(ast, it, fns, es[0], cx, d - 1);
+                    if c1.err != "" then c1 else c1 with { b = zb_op(c1.b, ZIR_OP[#return]) }
+                },
+                #expr(e) -> {
+                    c1 = lower_expr(ast, it, fns, e, cx, d - 1);
+                    if c1.err != "" then c1 else c1 with { b = zb_op(c1.b, ZIR_OP[#drop]) }
+                },
+                _ -> cx with { err = "E_STMT" },
+            };
+        }.cx;
+        if cm.err != "" { cm } else {
+            match blk.tail {
+                #none -> cm with { b = zb_op1(cm.b, ZIR_OP[#i64Const], 0) },
+                tid -> lower_expr(ast, it, fns, tid, cm, d - 1),
+            }
+        }
+    },
+    #if(fi) -> {
+        c1 = lower_expr(ast, it, fns, fi.cond, cx0, d - 1);
+        if c1.err != "" { c1 } else {
+            b1 = zb_op1(zb_op(zb_op1(c1.b, ZIR_OP[#i64Const], 0), ZIR_OP[#i64Ne]), ZIR_OP[#if], WASM_VAL_I64);
+            c2 = lower_expr(ast, it, fns, fi.then_branch, c1 with { b = b1 }, d - 1);
+            if c2.err != "" { c2 } else {
+                c3 = c2 with { b = zb_op(c2.b, ZIR_OP[#else]) };
+                c4 = match fi.else_branch {
+                    #none -> c3 with { b = zb_op1(c3.b, ZIR_OP[#i64Const], 0) },
+                    eb -> lower_expr(ast, it, fns, eb, c3, d - 1),
+                };
+                if c4.err != "" then c4 else c4 with { b = zb_op(c4.b, ZIR_OP[#end]) }
+            }
+        }
+    },
+    _ -> cx0 with { err = "E_CTRL" },
+};
+
+local lower_expr(
+    ast: AstArena,
+    it: StringInterner,
+    fns: Map(Utf8String, (int, int)),
+    eid: ExprId,
+    cx: LCx,
+    d: int,
+) -> LCx = if d <= 0 { cx with { err = "E_DEPTH_LIMIT" } } else {
+    match arena_expr(ast, eid) {
+        #int(sym) -> match parse_int_lit(interner_resolve_or_empty(it, sym)) {
+            #badInt -> cx with { err = "E_INT_LIT" },
+            v -> cx with { b = zb_op1(cx.b, ZIR_OP[#i64Const], v) },
+        },
+        #bool(bv) -> cx with { b = zb_op1(cx.b, ZIR_OP[#i64Const], if bv then 1 else 0) },
+        #name(sym) -> match cx.env.get(interner_resolve_or_empty(it, sym)) {
+            #notFound -> cx with { err = "E_UNDEF_IDENT" },
+            sl -> cx with { b = zb_op1(cx.b, ZIR_OP[#localGet], sl) },
+        },
+        #unary(u) -> {
+            c1 = lower_expr(ast, it, fns, u.operand, cx, d - 1);
+            if c1.err != "" { c1 } else if u.op is #not {
+                c1 with { b = zb_op(zb_op(c1.b, ZIR_OP[#i64Eqz]), ZIR_OP[#i64ExtendI32U]) }
+            } else {
+                (c2, tmp) = alloc_loc(c1, "");
+                b1 = zb_op1(c2.b, ZIR_OP[#localSet], tmp);
+                c2 with {
+                    b = zb_op(
+                        zb_op1(zb_op1(b1, ZIR_OP[#i64Const], 0), ZIR_OP[#localGet], tmp),
+                        ZIR_OP[#i64Sub],
+                    ),
+                }
+            }
+        },
+        #binary(bi) -> {
+            c1 = lower_expr(ast, it, fns, bi.lhs, cx, d - 1);
+            c2 = if c1.err != "" then c1 else lower_expr(ast, it, fns, bi.rhs, c1, d - 1);
+            if c2.err != "" { c2 } else {
+                match emit_binop(c2.b, bi.op) {
+                    (e is Utf8String) -> c2 with { err = e },
+                    b2 -> c2 with {
+                        b = if bi.op is #and || bi.op is #or then zb_op(b2, ZIR_OP[#i64ExtendI32U]) else b2,
+                    },
+                }
+            }
+        },
+        (#block(_) | #if(_)) -> lower_ctrl(ast, it, fns, eid, cx, d),
+        #call(cl) -> match arena_expr(ast, cl.callee) {
+            #name(sym) -> match fns.get(interner_resolve_or_empty(it, sym)) {
+                #notFound -> cx with { err = "E_UNDEF_FN" },
+                (idx, ar) -> if cl.args.len != ar { cx with { err = "E_ARITY_MISMATCH" } } else {
+                    ca = loop i {
+                        initial .c = cx;
+                        while i < cl.args.len && c.err == "";
+                        c' = match cl.args[i].value {
+                            #none -> c with { err = "E_CALL_ARG" },
+                            ve -> lower_expr(ast, it, fns, ve, c, d - 1),
+                        };
+                    }.c;
+                    if ca.err != "" then ca else ca with { b = zb_op1(ca.b, ZIR_OP[#call], idx) }
+                },
+            },
+            _ -> cx with { err = "E_CALL_CALLEE" },
+        },
+        #field(f) -> match arena_expr(ast, f.receiver) {
+            #loop(lp) -> lower_loop_field(ast, it, fns, lp, interner_resolve_or_empty(it, f.field), cx, d),
+            _ -> cx with { err = "E_FIELD" },
+        },
+        #annotated(a) -> lower_expr(ast, it, fns, a.expr, cx, d - 1),
+        _ -> cx with { err = "E_TYPE_MISMATCH: unsupported expression for wasm" },
+    }
+};
+
+/// Parses Zed module source [src] and appends its top-level functions to [acc0], enforcing unique names.
+collect_wasm_fns(src: Utf8String, is_entry: bool, acc0: [ParsedWasmFn], seen0: Set(Utf8String)) -> (
+    [ParsedWasmFn],
+    Set(Utf8String),
+)
+    | Utf8String {
+    (it, parsed) = parse_module_with_mode(file_id_new(0), src, interner_new(), #dotAssign);
+    if parsed.errors.len > 0 { "E_SYNTAX_ERROR: syntax error parsing Zed source" } else {
+        st = loop i {
+            initial .out = acc0;
+            initial .seen = seen0;
+            initial .err = "";
+            while i < parsed.top_decls.len && err == "";
+            did = loop {
+                initial .cur = parsed.top_decls[i];
+                initial .done = false;
+                while !done;
+                match arena_decl(parsed.arena, cur) {
+                    #annotated(a) -> {
+                        cur' = a.decl;
+                    },
+                    _ -> {
+                        done' = true;
+                    },
+                };
+            }.cur;
+            match arena_decl(parsed.arena, did) {
+                #function(df) -> {
+                    nm = interner_resolve_or_empty(it, df.name);
+                    if seen.contains(nm) {
+                        err' = "E_DUP_FN:" ++ nm;
+                    } else {
+                        exp = if is_entry && nm == "main" then "zed_main" else nm;
+                        (out', seen') = (
+                            out.push(ParsedWasmFn(arena: parsed.arena, it:, name: nm, exp:, df:)),
+                            seen.insert(nm),
+                        );
+                    };
+                },
+                (#bind(_) | #import(_) | #typeAlias(_) | #struct(_)) -> {},
+                _ -> {
+                    err' = "E_UNSUPPORTED_DECL";
+                },
+            };
+        };
+        if st.err != "" then st.err else (st.out, st.seen)
+    }
+}
+
+/// Lowers parsed functions [pfns] starting at function index [base] into `(zir_funcs, main_func_idx)`.
+lower_all_fns_to_zir(pfns: [ParsedWasmFn], base: int) -> ([ZirFunc], int) | Utf8String {
+    fn_map = loop i {
+        initial .m: Map(Utf8String, (int, int)) = Map();
+        while i < pfns.len;
+        m' = m.set(pfns[i].name, (base + i, pfns[i].df.params.len));
+    }.m;
+    st = loop i {
+        initial .zfs: [ZirFunc] = [];
+        initial .mi = -1;
+        initial .err = "";
+        while i < pfns.len && err == "";
+        pf = pfns[i];
+        ps = pf.df.params;
+        pe = loop j {
+            initial .e: Map(Utf8String, int) = Map();
+            while j < ps.len;
+            e' = e.set(interner_resolve_or_empty(pf.it, ps[j].name), j);
+        }.e;
+        c1 = lower_expr(
+            pf.arena,
+            pf.it,
+            fn_map,
+            pf.df.body,
+            LCx(b: zb_new(), env: pe, nxt: ps.len, ltys: [], err: ""),
+            MAX_DEPTH,
+        );
+        if c1.err != "" {
+            err' = c1.err;
+        } else {
+            zfs' = zfs.push(
+                zb_finish(pf.exp, for _k in 0..<ps.len { WASM_VAL_I64 }, WASM_VAL_I64, c1.ltys, c1.b),
+            );
+            if pf.exp == "zed_main" {
+                mi' = base + i;
+            };
+        };
+    };
+    if st.err != "" then st.err else (st.zfs, st.mi)
+}
