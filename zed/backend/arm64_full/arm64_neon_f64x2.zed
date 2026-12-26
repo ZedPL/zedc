@@ -1,0 +1,359 @@
+//! Verified AArch64 NEON 2-wide `f64x2` (`v.2d`) computed bitfield encoders (`LDR Q`, `STR Q`, `FADD.2D`,
+//! `FSUB.2D`, `FMUL.2D`, `@approx`-gated `FMLA.2D`), exact 32-bit word decoder, and strictly IEEE-754
+//! non-contracting (`-ffp-contract=off`) vector loop lowering helpers (`PortCaps = []`).
+
+PortCaps = [];
+
+import arm64_full.consts.{A64_COND, A64_ENC, A64_OP, A64_REG};
+import decode.{decode_word};
+import decode_mem_ctrl.{r5, ub};
+import encode.{encode_inst, mk_inst, words_to_bytes};
+import encode_ext.{bf, ok_r};
+import isa_tiers.{append_i, gi, read_u32_le, tier_has_features};
+import neon_fma.{NEON_FMA_MASK};
+
+/// Bijective NEON 2-wide `f64x2` (`v.2d`) opcode discriminants (`1..=10`).
+V2D_OP = {
+    #ldr_q <-> 1,
+    #str_q <-> 2,
+    #fadd_2d <-> 3,
+    #fsub_2d <-> 4,
+    #fmul_2d <-> 5,
+    #fmla_2d <-> 6,
+    #faddp_d <-> 7,
+    #dup_2d_d0 <-> 8,
+    #dup_d_lane1 <-> 9,
+    #eor_16b <-> 10,
+};
+
+/// Computed ARMv8-A AdvSIMD bitfield opcode headers (`NoCompiler` bitfield composition).
+local V2D_HDR = {
+    #ldr_q -> bf(0x0F7, 22, 10),
+    #str_q -> bf(0x0F6, 22, 10),
+    #fadd_2d -> bitOr(bf(0x273, 21, 11), bf(0x35, 10, 6)),
+    #fsub_2d -> bitOr(bf(0x277, 21, 11), bf(0x35, 10, 6)),
+    #fmul_2d -> bitOr(bf(0x373, 21, 11), bf(0x37, 10, 6)),
+    #fmla_2d -> bitOr(bf(0x273, 21, 11), bf(0x33, 10, 6)),
+    #faddp_d -> bitOr(bf(0x7E70, 16, 16), bf(0x36, 10, 6)),
+    #dup_2d_d0 -> bitOr(bf(0x4E08, 16, 16), bf(0x01, 10, 6)),
+    #dup_d_lane1 -> bitOr(bf(0x5E18, 16, 16), bf(0x01, 10, 6)),
+    #eor_16b -> bitOr(bf(0x371, 21, 11), bf(0x07, 10, 6)),
+};
+
+local V2D_DEC = {
+    #ldr_q_top10 -> 0x0F7,
+    #str_q_top10 -> 0x0F6,
+    #fadd_hi11 -> 0x273,
+    #fsub_hi11 -> 0x277,
+    #fmul_hi11 -> 0x373,
+    #eor_hi11 -> 0x371,
+    #fadd_lo6 -> 0x35,
+    #fmul_lo6 -> 0x37,
+    #fmla_lo6 -> 0x33,
+    #eor_lo6 -> 0x07,
+    #faddp_hi22 -> 0x1F9C36,
+    #dup0_hi22 -> 0x138201,
+    #dup1_hi22 -> 0x178601,
+    #q_stride -> 16,
+    #q_max_off -> 65520,
+};
+
+/// Decoded 32-bit NEON 2-wide `f64x2` instruction word.
+struct NeonV2dInst { op: int, vd: int, vn: int, vm: int, uimm: int }
+
+/// Fail-closed error reasons for NEON `f64x2` encoding and loop lowering.
+type NeonV2dErr = #invalidReg
+    | #unalignedOffset
+    | #strictFpContractForbidden
+    | #cryptosafeViolation
+    | #unsupportedFeature;
+
+/// Supported 2-wide NEON `f64x2` inner-loop kernels.
+type NeonV2dLoopKind = #dotF64 | #stencilF64 | #axpyF64 | #mapAddSubF64;
+
+/// Lowered 2-wide NEON `f64x2` vector loop + scalar tail image with contraction audit flags.
+struct NeonV2dLoopImage {
+    kind: NeonV2dLoopKind,
+    words: [int],
+    bytes: [int],
+    allow_approx: bool,
+    vec_body_words: int,
+    scalar_2x_ref_words: int,
+    has_fma: bool,
+}
+
+// --- 1. Computed 32-Bit NEON `f64x2` Encoders & Exact Round-Trip Decoder ---
+
+local pack_v2(hdr: int, vd: int, vn: int) -> int | NeonV2dErr = if !ok_r(vd) || !ok_r(vn) {
+    #invalidReg
+} else { bitOr(hdr, bitOr(bf(vn, 5, 5), bf(vd, 0, 5))) };
+
+local pack_v3(hdr: int, vd: int, vn: int, vm: int) -> int | NeonV2dErr = if !ok_r(vd)
+    || !ok_r(vn)
+    || !ok_r(vm) { #invalidReg } else { bitOr(hdr, bitOr(bf(vm, 16, 5), bitOr(bf(vn, 5, 5), bf(vd, 0, 5)))) };
+
+local pack_vq(hdr: int, vt: int, xn: int, uimm: int) -> int | NeonV2dErr = if !ok_r(vt) || !ok_r(xn) {
+    #invalidReg
+} else if uimm < 0 || uimm > V2D_DEC[#q_max_off] || uimm mod V2D_DEC[#q_stride] != 0 {
+    #unalignedOffset
+} else { bitOr(hdr, bitOr(bf(uimm div V2D_DEC[#q_stride], 10, 12), bitOr(bf(xn, 5, 5), bf(vt, 0, 5)))) };
+
+/// Encodes 128-bit `LDR Qt, [Xn, #uimm]` (`uimm` 16-byte aligned in `0..=65520`).
+enc_v2d_ldr_q(vt: int, xn: int, uimm: int) -> int | NeonV2dErr = pack_vq(V2D_HDR[#ldr_q], vt, xn, uimm);
+
+/// Encodes 128-bit `STR Qt, [Xn, #uimm]` (`uimm` 16-byte aligned in `0..=65520`).
+enc_v2d_str_q(vt: int, xn: int, uimm: int) -> int | NeonV2dErr = pack_vq(V2D_HDR[#str_q], vt, xn, uimm);
+
+/// Encodes `FADD Vd.2D, Vn.2D, Vm.2D`.
+enc_v2d_fadd(vd: int, vn: int, vm: int) -> int | NeonV2dErr = pack_v3(V2D_HDR[#fadd_2d], vd, vn, vm);
+
+/// Encodes `FSUB Vd.2D, Vn.2D, Vm.2D`.
+enc_v2d_fsub(vd: int, vn: int, vm: int) -> int | NeonV2dErr = pack_v3(V2D_HDR[#fsub_2d], vd, vn, vm);
+
+/// Encodes `FMUL Vd.2D, Vn.2D, Vm.2D`.
+enc_v2d_fmul(vd: int, vn: int, vm: int) -> int | NeonV2dErr = pack_v3(V2D_HDR[#fmul_2d], vd, vn, vm);
+
+/// Encodes `FMLA Vd.2D, Vn.2D, Vm.2D`, failing closed with `#strictFpContractForbidden` unless
+/// [allow_approx].
+enc_v2d_fmla(vd: int, vn: int, vm: int, allow_approx: bool) -> int | NeonV2dErr = if !allow_approx {
+    #strictFpContractForbidden
+} else { pack_v3(V2D_HDR[#fmla_2d], vd, vn, vm) };
+
+/// Encodes horizontal reduction `FADDP Dd, Vn.2D` (allowed only under [allow_approx]).
+enc_v2d_faddp_d(dd: int, vn: int, allow_approx: bool) -> int | NeonV2dErr = if !allow_approx {
+    #strictFpContractForbidden
+} else { pack_v2(V2D_HDR[#faddp_d], dd, vn) };
+
+/// Encodes scalar broadcast `DUP Vd.2D, Vn.D[0]`.
+enc_v2d_dup_d0(vd: int, vn: int) -> int | NeonV2dErr = pack_v2(V2D_HDR[#dup_2d_d0], vd, vn);
+
+/// Encodes lane-1 extraction `DUP Dd, Vn.D[1]` for exact left-to-right IEEE-754 reduction.
+enc_v2d_dup_lane1(dd: int, vn: int) -> int | NeonV2dErr = pack_v2(V2D_HDR[#dup_d_lane1], dd, vn);
+
+/// Encodes `EOR Vd.16B, Vn.16B, Vm.16B` (register zeroing when `vd == vn == vm`).
+enc_v2d_eor_16b(vd: int, vn: int, vm: int) -> int | NeonV2dErr = pack_v3(V2D_HDR[#eor_16b], vd, vn, vm);
+
+/// Decodes a 32-bit NEON 2-wide `f64x2` instruction word back into its exact architectural fields.
+dec_v2d_word(w: int) -> NeonV2dInst | #notV2dInst {
+    if w < 0 || w > A64_ENC[#u32_max] { #notV2dInst } else {
+        (vd, vn, vm) = (r5(w, 0), r5(w, 5), r5(w, 16));
+        (top10, hi11, lo6, hi22) = (ub(w, 22, 10), ub(w, 21, 11), ub(w, 10, 6), ub(w, 10, 22));
+        if top10 == V2D_DEC[#ldr_q_top10] {
+            NeonV2dInst(op: V2D_OP[#ldr_q], vd:, vn:, vm: 0, uimm: ub(w, 10, 12) * V2D_DEC[#q_stride])
+        } else if top10 == V2D_DEC[#str_q_top10] {
+            NeonV2dInst(op: V2D_OP[#str_q], vd:, vn:, vm: 0, uimm: ub(w, 10, 12) * V2D_DEC[#q_stride])
+        } else if hi11 == V2D_DEC[#fadd_hi11] && lo6 == V2D_DEC[#fadd_lo6] {
+            NeonV2dInst(op: V2D_OP[#fadd_2d], vd:, vn:, vm:, uimm: 0)
+        } else if hi11 == V2D_DEC[#fsub_hi11] && lo6 == V2D_DEC[#fadd_lo6] {
+            NeonV2dInst(op: V2D_OP[#fsub_2d], vd:, vn:, vm:, uimm: 0)
+        } else if hi11 == V2D_DEC[#fmul_hi11] && lo6 == V2D_DEC[#fmul_lo6] {
+            NeonV2dInst(op: V2D_OP[#fmul_2d], vd:, vn:, vm:, uimm: 0)
+        } else if hi11 == V2D_DEC[#fadd_hi11] && lo6 == V2D_DEC[#fmla_lo6] {
+            NeonV2dInst(op: V2D_OP[#fmla_2d], vd:, vn:, vm:, uimm: 0)
+        } else if hi11 == V2D_DEC[#eor_hi11] && lo6 == V2D_DEC[#eor_lo6] {
+            NeonV2dInst(op: V2D_OP[#eor_16b], vd:, vn:, vm:, uimm: 0)
+        } else if hi22 == V2D_DEC[#faddp_hi22] {
+            NeonV2dInst(op: V2D_OP[#faddp_d], vd:, vn:, vm: 0, uimm: 0)
+        } else if hi22 == V2D_DEC[#dup0_hi22] {
+            NeonV2dInst(op: V2D_OP[#dup_2d_d0], vd:, vn:, vm: 0, uimm: 0)
+        } else if hi22 == V2D_DEC[#dup1_hi22] {
+            NeonV2dInst(op: V2D_OP[#dup_d_lane1], vd:, vn:, vm: 0, uimm: 0)
+        } else { #notV2dInst }
+    }
+}
+
+/// Returns `true` iff [words] contains any contracting FMA instruction (`FMLA.2D` or scalar `FMADD D`).
+v2d_stream_has_fma(words: [int]) -> bool = loop i {
+    initial .hit = false;
+    while i < words.len && !hit;
+    w = gi(words, i, -1);
+    is_v = match dec_v2d_word(w) { (d is NeonV2dInst) -> d.op == V2D_OP[#fmla_2d], _ -> false };
+    hit' = is_v || decode_word(w).op == A64_OP[#fmadd_d];
+}.hit;
+
+/// Verifies every word in [words] decodes as a valid AArch64 scalar or NEON `f64x2` instruction, matches
+/// [bytes] in LE32, and contains ZERO contracting FMA (`FMLA.2D`/`FMADD D`) when `!allow_approx`.
+verify_v2d_non_contracting(words: [int], bytes: [int], allow_approx: bool) -> bool {
+    len_ok = bytes.len == words.len * A64_ENC[#insn_bytes];
+    fma_ok = allow_approx || !v2d_stream_has_fma(words);
+    dec_ok = loop i {
+        initial .ok = len_ok && fma_ok;
+        while i < words.len && ok;
+        w = gi(words, i, -1);
+        v_ok = match dec_v2d_word(w) { (d is NeonV2dInst) -> d.op > 0, _ -> false };
+        s_ok = decode_word(w).op >= 0;
+        ok' = w >= 0
+            && w <= A64_ENC[#u32_max]
+            && (v_ok || s_ok)
+            && read_u32_le(bytes, i * A64_ENC[#insn_bytes]) == w;
+    }.ok;
+    dec_ok
+}
+
+// --- 2. Non-Contracting 2-Wide NEON `f64x2` Vector Loop Lowering Helper ---
+
+local u_w(r: int | NeonV2dErr) -> int = match r { (w is int) -> w, _ -> -1 };
+
+local sc(op: int, rd: int, rn: int, rm: int, ra: int, imm: int, cond: int, sh: int) -> int {
+    encode_inst(mk_inst(op, rd, rn, rm, ra, imm, cond, sh))
+}
+
+local build_v2d_loop(nr: int, init: [int], pre: [int], vb: [int], post: [int], tb: [int]) -> [int] {
+    ib = A64_ENC[#insn_bytes];
+    c0 = sc(A64_OP[#cmp_imm], A64_REG[#zr], nr, 0, 0, 0, 0, 0);
+    b0 = sc(A64_OP[#b_cond], 0, 0, 0, 0, (pre.len + vb.len + post.len + tb.len + 7) * ib, A64_COND[#le], 0);
+    w0 = append_i(init.push(c0).push(b0), pre);
+    w1 = append_i(
+        w0
+            .push(sc(A64_OP[#ubfx], 5, nr, 0, 0, 1, 0, 63))
+            .push(sc(A64_OP[#cbz], 5, 0, 0, 0, (vb.len + post.len + 3) * ib, 0, 0)),
+        vb,
+    );
+    w2 = append_i(
+        w1
+            .push(sc(A64_OP[#sub_imm], 5, 5, 0, 0, 1, 0, 0))
+            .push(sc(A64_OP[#cbnz], 5, 0, 0, 0, (0 - vb.len - 1) * ib, 0, 0)),
+        post,
+    );
+    w3 = append_i(
+        w2
+            .push(sc(A64_OP[#ubfx], 6, nr, 0, 0, 0, 0, 1))
+            .push(sc(A64_OP[#cbz], 6, 0, 0, 0, (tb.len + 1) * ib, 0, 0)),
+        tb,
+    );
+    w3.push(sc(A64_OP[#ret], 0, A64_REG[#lr], 0, 0, 0, 0, 0))
+}
+
+local emit_dot_v2d(allow_approx: bool) -> ([int], int, int) {
+    (ld, fa, fm, fma) = (A64_OP[#ldr_d_uoff], A64_OP[#fadd_d], A64_OP[#fmul_d], A64_OP[#fmadd_d]);
+    vc = if allow_approx { [u_w(enc_v2d_fmla(0, 1, 2, true))] } else {
+        [
+            u_w(enc_v2d_fmul(1, 1, 2)),
+            sc(fa, 0, 0, 1, 0, 0, 0, 0),
+            u_w(enc_v2d_dup_lane1(2, 1)),
+            sc(fa, 0, 0, 2, 0, 0, 0, 0),
+        ]
+    };
+    vb = append_i([u_w(enc_v2d_ldr_q(1, 0, 0)), u_w(enc_v2d_ldr_q(2, 1, 0))], vc)
+        .push(sc(A64_OP[#add_imm], 0, 0, 0, 0, 16, 0, 0))
+        .push(sc(A64_OP[#add_imm], 1, 1, 0, 0, 16, 0, 0));
+    post = if allow_approx then [u_w(enc_v2d_faddp_d(0, 0, true))] else [];
+    tc = if allow_approx { [sc(fma, 0, 1, 2, 0, 0, 0, 0)] } else {
+        [sc(fm, 1, 1, 2, 0, 0, 0, 0), sc(fa, 0, 0, 1, 0, 0, 0, 0)]
+    };
+    tb = append_i([sc(ld, 1, 0, 0, 0, 0, 0, 0), sc(ld, 2, 1, 0, 0, 0, 0, 0)], tc);
+    // 2x scalar dot inner body = 2 * (2 ldr_d + fmul_d + fadd_d + 2 add_imm) = 12 words.
+    (build_v2d_loop(2, [u_w(enc_v2d_eor_16b(0, 0, 0))], [], vb, post, tb), vb.len, 12)
+}
+
+local emit_stencil_v2d(allow_approx: bool) -> ([int], int, int) {
+    (ld, st, fa, fs, fm, fma) = (
+        A64_OP[#ldr_d_uoff],
+        A64_OP[#str_d_uoff],
+        A64_OP[#fadd_d],
+        A64_OP[#fsub_d],
+        A64_OP[#fmul_d],
+        A64_OP[#fmadd_d],
+    );
+    vc = if allow_approx { [u_w(enc_v2d_fmla(2, 1, 0, true)), u_w(enc_v2d_fsub(2, 2, 3))] } else {
+        [u_w(enc_v2d_fmul(1, 1, 0)), u_w(enc_v2d_fadd(2, 1, 2)), u_w(enc_v2d_fsub(2, 2, 3))]
+    };
+    vb = append_i([u_w(enc_v2d_ldr_q(1, 1, 0)), u_w(enc_v2d_ldr_q(2, 2, 0)), u_w(enc_v2d_ldr_q(3, 3, 0))], vc)
+        .push(u_w(enc_v2d_str_q(2, 0, 0)))
+        .push(sc(A64_OP[#add_imm], 0, 0, 0, 0, 16, 0, 0))
+        .push(sc(A64_OP[#add_imm], 1, 1, 0, 0, 16, 0, 0))
+        .push(sc(A64_OP[#add_imm], 2, 2, 0, 0, 16, 0, 0))
+        .push(sc(A64_OP[#add_imm], 3, 3, 0, 0, 16, 0, 0));
+    tc = if allow_approx { [sc(fma, 2, 1, 0, 2, 0, 0, 0), sc(fs, 2, 2, 3, 0, 0, 0, 0)] } else {
+        [sc(fm, 1, 1, 0, 0, 0, 0, 0), sc(fa, 2, 1, 2, 0, 0, 0, 0), sc(fs, 2, 2, 3, 0, 0, 0, 0)]
+    };
+    tb = append_i(
+        [sc(ld, 1, 1, 0, 0, 0, 0, 0), sc(ld, 2, 2, 0, 0, 0, 0, 0), sc(ld, 3, 3, 0, 0, 0, 0, 0)],
+        tc,
+    ).push(sc(st, 2, 0, 0, 0, 0, 0, 0));
+    // 2x scalar stencil body = 2 * (3 ldr_d + fmul + fadd + fsub + str_d + 4 add_imm) = 22 words.
+    (build_v2d_loop(4, [], [u_w(enc_v2d_dup_d0(0, 0))], vb, [], tb), vb.len, 22)
+}
+
+local emit_axpy_or_map_v2d(kind: NeonV2dLoopKind, allow_approx: bool) -> ([int], int, int) {
+    (ld, st, fa, fs, fm, fma) = (
+        A64_OP[#ldr_d_uoff],
+        A64_OP[#str_d_uoff],
+        A64_OP[#fadd_d],
+        A64_OP[#fsub_d],
+        A64_OP[#fmul_d],
+        A64_OP[#fmadd_d],
+    );
+    if kind == #axpyF64 {
+        vc = if allow_approx { [u_w(enc_v2d_fmla(2, 0, 1, true))] } else {
+            [u_w(enc_v2d_fmul(1, 0, 1)), u_w(enc_v2d_fadd(2, 2, 1))]
+        };
+        vb = append_i([u_w(enc_v2d_ldr_q(1, 1, 0)), u_w(enc_v2d_ldr_q(2, 0, 0))], vc)
+            .push(u_w(enc_v2d_str_q(2, 0, 0)))
+            .push(sc(A64_OP[#add_imm], 0, 0, 0, 0, 16, 0, 0))
+            .push(sc(A64_OP[#add_imm], 1, 1, 0, 0, 16, 0, 0));
+        tc = if allow_approx { [sc(fma, 2, 0, 1, 2, 0, 0, 0)] } else {
+            [sc(fm, 1, 0, 1, 0, 0, 0, 0), sc(fa, 2, 2, 1, 0, 0, 0, 0)]
+        };
+        tb = append_i([sc(ld, 1, 1, 0, 0, 0, 0, 0), sc(ld, 2, 0, 0, 0, 0, 0, 0)], tc).push(
+            sc(st, 2, 0, 0, 0, 0, 0, 0),
+        );
+        // 2x scalar AXPY body = 2 * (2 ldr_d + fmul + fadd + str_d + 2 add_imm) = 14 words.
+        (build_v2d_loop(2, [], [u_w(enc_v2d_dup_d0(0, 0))], vb, [], tb), vb.len, 14)
+    } else {
+        vb = [
+            u_w(enc_v2d_ldr_q(1, 1, 0)),
+            u_w(enc_v2d_ldr_q(2, 2, 0)),
+            u_w(enc_v2d_ldr_q(3, 3, 0)),
+            u_w(enc_v2d_fadd(1, 1, 2)),
+            u_w(enc_v2d_fsub(1, 1, 3)),
+            u_w(enc_v2d_str_q(1, 0, 0)),
+            sc(A64_OP[#add_imm], 0, 0, 0, 0, 16, 0, 0),
+            sc(A64_OP[#add_imm], 1, 1, 0, 0, 16, 0, 0),
+            sc(A64_OP[#add_imm], 2, 2, 0, 0, 16, 0, 0),
+            sc(A64_OP[#add_imm], 3, 3, 0, 0, 16, 0, 0),
+        ];
+        tb = [
+            sc(ld, 1, 1, 0, 0, 0, 0, 0),
+            sc(ld, 2, 2, 0, 0, 0, 0, 0),
+            sc(ld, 3, 3, 0, 0, 0, 0, 0),
+            sc(fa, 1, 1, 2, 0, 0, 0, 0),
+            sc(fs, 1, 1, 3, 0, 0, 0, 0),
+            sc(st, 1, 0, 0, 0, 0, 0, 0),
+        ];
+        // 2x scalar mapAddSub body = 2 * (3 ldr_d + fadd + fsub + str_d + 4 add_imm) = 20 words.
+        (build_v2d_loop(4, [], [], vb, [], tb), vb.len, 20)
+    }
+}
+
+/// Lowers a verified 2-wide NEON `f64x2` (`v.2d`) inner loop + scalar tail for [kind].
+///
+/// Strictly IEEE-754 non-contracting when `allow_approx == false` (NEVER emits `FMLA.2D` or `FMADD D`). Fails
+/// closed on `@cryptosafe` or missing `FP+NEON` features.
+arm64_lower_v2d_loop(
+    kind: NeonV2dLoopKind,
+    allow_approx: bool,
+    host_feats: int,
+    cryptosafe: bool,
+) -> NeonV2dLoopImage | NeonV2dErr = if cryptosafe { #cryptosafeViolation } else if !tier_has_features(
+    host_feats,
+    NEON_FMA_MASK,
+) { #unsupportedFeature } else {
+    (ws, vb_len, sc2_len) = match kind {
+        #dotF64 -> emit_dot_v2d(allow_approx),
+        #stencilF64 -> emit_stencil_v2d(allow_approx),
+        (#axpyF64 | #mapAddSubF64) -> emit_axpy_or_map_v2d(kind, allow_approx),
+    };
+    bs = words_to_bytes(ws);
+    if !verify_v2d_non_contracting(ws, bs, allow_approx) { #strictFpContractForbidden } else {
+        NeonV2dLoopImage(
+            kind:,
+            words: ws,
+            bytes: bs,
+            allow_approx:,
+            vec_body_words: vb_len,
+            scalar_2x_ref_words: sc2_len,
+            has_fma: v2d_stream_has_fma(ws),
+        )
+    }
+};

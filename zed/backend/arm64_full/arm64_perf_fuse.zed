@@ -1,0 +1,485 @@
+//! Live ARM64 (`arm64_full`) performance fusion pass: GPR/FP scaled-index `[Xn, Xm, lsl #3]` lowering,
+//! adjacent-offset `LDP`/`STP` pair fusion, and redundant-move elimination (`PortCaps = []`).
+//!
+//! Enforces `Xm != 31` (`sp`/`xzr`), signed 7-bit scaled `[-512, +504]` 8-byte alignment, `r1 != r2` and
+//! `base != r1/r2` `LDP` guards, `CODEX B11` intervening-write barriers, full `B`/`B.cond`/`CBZ`/`TBZ` +
+//! relocation + `.rodata` remapping, and verbatim `@cryptosafe` / `MSR DIT` preservation.
+
+PortCaps = [];
+
+import arm64_full.consts.{A64_ENC, A64_OP, A64_REG, a64_op_is_direct_branch};
+import branch_relax.{enc_tbz_word};
+import decode.{decode_word, invalid_inst};
+import decode_mem_ctrl.{b1, b2, r5, sb, ub};
+import encode.{ArmInst, encode_inst, mk_inst};
+import encode_ext.{ok_r, ok_r30};
+import ir.{IrFunc};
+import ir_consts.{FX_KIND, IR_OP, VTY, ir_op_is_checked_int};
+import isa_tiers.{append_i, fill_i, gi, set_i};
+import lower_alu.{
+    P1_VAL,
+    P1ValMatch,
+    arm64_encode_f64_ldr_lsl3,
+    arm64_encode_f64_str_lsl3,
+    empty_p1_val,
+    mk_p1_vm,
+    p1_is_c64,
+    p1_match_addr_lsl3,
+    p1_same_blk,
+    p1_val_avail,
+};
+import lower_ops.{dst_reg_of, emit_w, finish_dst_vreg, reg_or_load};
+import lower_step.{FixupBuf, RelocBuf};
+import regalloc.{RegAllocResult};
+
+local PERF_LIM = { #pair_min -> -512, #pair_max -> 504, #s8 -> 8, #tbz_op -> 27, #top5 -> 31, #lo6 -> 30 };
+
+/// Decoded 64-bit scaled-index `[Xn, Xm, LSL #3]` load/store (`is_fp = false` for `Xt`, `true` for `Dt`).
+struct PerfLsl3Inst { is_load: bool, is_fp: bool, rt: int, rn: int, rm: int }
+
+/// Validated `LDP`/`STP` pair fusion candidate.
+struct PerfPairCand { is_load: bool, rt1: int, rt2: int, rn: int, imm: int, reversed: bool, word: int }
+
+/// Structured rejection reason for adjacent `LDP`/`STP` pair fusion.
+type PerfPairReject = #notMemPair
+    | #differentOp
+    | #differentBase
+    | #nonContiguous
+    | #unalignedOffset
+    | #offsetOutOfRange
+    | #baseClobber
+    | #duplicateLoadTarget
+    | #spDisallowed
+    | #invalidReg;
+
+/// Telemetry counters produced by `arm64_perf_peephole_words`.
+struct PerfPeepStats {
+    mov_elided: int,
+    noop_alu_elided: int,
+    ldp_fused: int,
+    stp_fused: int,
+    hopped: int,
+    words_saved: int,
+    skipped_cs: bool,
+}
+
+/// Output of `arm64_perf_peephole_words`.
+struct PerfPeepResult { words: [int], stats: PerfPeepStats }
+
+local struct PerfSweepOut { words: [int], o2n: [int], stats: PerfPeepStats, ok: bool }
+
+// --- 1. Scaled-Index `[Xn, Xm, LSL #3]` Encoder, Decoder, & Live IR Matcher/Emitter ---
+
+/// Encodes 64-bit `LDR`/`STR` `Xt` or `Dt` `[Xn, Xm, LSL #3]`, strictly rejecting `Xm == 31` (`sp`/`xzr`).
+perf_enc_lsl3(is_load: bool, is_fp: bool, rt: int, rn: int, rm: int) -> int = if !ok_r(rt)
+    || !ok_r(rn)
+    || !ok_r30(rm) { A64_OP[#invalid] } else if is_fp {
+    if is_load then arm64_encode_f64_ldr_lsl3(rt, rn, rm) else arm64_encode_f64_str_lsl3(rt, rn, rm)
+} else {
+    encode_inst(mk_inst(if is_load then A64_OP[#ldr_reg] else A64_OP[#str_reg], rt, rn, rm, 0, 0, 0, 0))
+};
+
+/// Decodes a 32-bit `LDR`/`STR` `Xt`/`Dt, [Xn, Xm, LSL #3]` word, rejecting `Xm == 31`.
+perf_dec_lsl3(w: int) -> PerfLsl3Inst | #notLsl3 {
+    if w < 0
+        || w > A64_ENC[#u32_max]
+        || ub(w, 27, 5) != PERF_LIM[#top5]
+        || b2(w, 24) != 0
+        || b1(w, 21) != 1
+        || ub(w, 10, 6) != PERF_LIM[#lo6] { #notLsl3 } else {
+        opc = b2(w, 22);
+        rm = r5(w, 16);
+        if opc > 1 || !ok_r30(rm) { #notLsl3 } else {
+            PerfLsl3Inst(is_load: opc == 1, is_fp: b1(w, 26) == 1, rt: r5(w, 0), rn: r5(w, 5), rm:)
+        }
+    }
+}
+
+/// Matches same-block unchecked `mul(idx, const_i64(8))` (either operand order), returning `idx` or `-1`.
+local match_mul8(fn: IrFunc, v: int, b: int) -> int = if !p1_same_blk(fn, v, b)
+    || gi(fn.ops, v, -1) != IR_OP[#mul]
+    || ir_op_is_checked_int(IR_OP[#mul], gi(fn.imm, v, 0)) { -1 } else {
+    (a, c) = (gi(fn.a0, v, -1), gi(fn.a1, v, -1));
+    if p1_is_c64(fn, c) && gi(fn.imm, c, 0) == PERF_LIM[#s8] { a } else if p1_is_c64(fn, a)
+        && gi(fn.imm, a, 0) == PERF_LIM[#s8] { c } else { -1 }
+};
+
+/// Matches same-block unchecked `add(base, shl(idx, 3))` or `add(base, mul(idx, 8))` (either order).
+perf_match_addr_lsl3(fn: IrFunc, v: int, b: int) -> (int, int) {
+    (bs0, ix0) = p1_match_addr_lsl3(fn, v, b);
+    if bs0 >= 0 { (bs0, ix0) } else if !p1_same_blk(fn, v, b)
+        || gi(fn.ops, v, -1) != IR_OP[#add]
+        || ir_op_is_checked_int(IR_OP[#add], gi(fn.imm, v, 0)) { (-1, -1) } else {
+        (u0, u1) = (gi(fn.a0, v, -1), gi(fn.a1, v, -1));
+        (m1, m0) = (match_mul8(fn, u1, b), match_mul8(fn, u0, b));
+        if m1 >= 0 { (u0, m1) } else if m0 >= 0 { (u1, m0) } else { (-1, -1) }
+    }
+}
+
+/// Matches live GPR scaled-index `load_off(ptr, 0)` / `store_off(ptr, val, 0)` where `ptr` is single-use
+/// `base + (idx << 3)` or `base + (idx * 8)`, enforcing `Xm != 31` (`sp`) and `p1_val_avail`.
+perf_match_gpr_lsl3(
+    fn: IrFunc,
+    ra: RegAllocResult,
+    ends: [int],
+    uses: [int],
+    i: int,
+    op: int,
+    b: int,
+    u0: int,
+    u1: int,
+    im: int,
+) -> P1ValMatch {
+    if fn.cryptosafe || im != 0 || gi(uses, u0, 0) != 1 { empty_p1_val() } else {
+        (bs, ix) = perf_match_addr_lsl3(fn, u0, b);
+        ok_addr = bs >= 0
+            && gi(ra.vreg_phys, bs, 0) != A64_REG[#sp]
+            && gi(ra.vreg_phys, ix, 0) != A64_REG[#sp]
+            && p1_val_avail(fn, ra, ends, bs, i)
+            && p1_val_avail(fn, ra, ends, ix, i);
+        if !ok_addr { empty_p1_val() } else if op == IR_OP[#load_off]
+            && gi(fn.vty, i, VTY[#void]) != VTY[#f64] {
+            mk_p1_vm(P1_VAL[#gpr_ld_lsl3], bs, ix, -1, 0, 0)
+        } else if op == IR_OP[#store_off]
+            && u1 >= 0
+            && gi(fn.vty, u1, VTY[#void]) != VTY[#f64]
+            && p1_val_avail(fn, ra, ends, u1, i) { mk_p1_vm(P1_VAL[#gpr_st_lsl3], bs, ix, u1, 0, 0) } else {
+            empty_p1_val()
+        }
+    }
+}
+
+/// Emits 1-instruction GPR `LDR`/`STR Xt, [Xn, Xm, LSL #3]` directly on allocated physical registers.
+perf_emit_gpr_lsl3(ws: [int], ra: RegAllocResult, i: int, m: P1ValMatch) -> [int] {
+    (w0, rb) = reg_or_load(ws, ra, m.s0, A64_REG[#x16]);
+    (w1, ri) = reg_or_load(w0, ra, m.s1, A64_REG[#x17]);
+    if m.kind == P1_VAL[#gpr_ld_lsl3] {
+        rd = dst_reg_of(ra, i, A64_REG[#x16]);
+        finish_dst_vreg(emit_w(w1, mk_inst(A64_OP[#ldr_reg], rd, rb, ri, 0, 0, 0, 0)), ra, i, rd)
+    } else {
+        (w2, rv) = reg_or_load(w1, ra, m.s2, A64_REG[#x8]);
+        emit_w(w2, mk_inst(A64_OP[#str_reg], rv, rb, ri, 0, 0, 0, 0))
+    }
+}
+
+// --- 2. Adjacent-Offset `LDP`/`STP` Pair Fusion & Redundant-Move Elimination ---
+
+local gi_inst(xs: [ArmInst], i: int) -> ArmInst = xs[i] else #outOfBounds -> @sentinel invalid_inst();
+
+local empty_peep_stats(cs: bool) -> PerfPeepStats = PerfPeepStats(
+    mov_elided: 0,
+    noop_alu_elided: 0,
+    ldp_fused: 0,
+    stp_fused: 0,
+    hopped: 0,
+    words_saved: 0,
+    skipped_cs: cs,
+);
+
+/// Returns `true` iff [d] is a redundant self-move (`mov xD, xD` or `fmov dD, dD`).
+perf_is_redundant_mov(d: ArmInst) -> bool = d.op == A64_OP[#orr_reg]
+    && d.rn == A64_REG[#zr]
+    && d.shift == 0
+    && d.rd == d.rm
+    || d.op == A64_OP[#fmov_dd] && d.rd == d.rn;
+
+/// Returns `true` iff [d] is a pure no-op `add/sub xD, xD, #0` with `rd != 31` (`sp` preserved).
+perf_is_noop_add_sub_zero(d: ArmInst) -> bool = (d.op == A64_OP[#add_imm] || d.op == A64_OP[#sub_imm])
+    && d.imm == 0
+    && d.rd == d.rn
+    && d.rd != A64_REG[#sp];
+
+/// Validates adjacent 64-bit GPR load/store pair fusion `(i0, i1)` into `LDP`/`STP`.
+arm64_perf_check_pair_insts(i0: ArmInst, i1: ArmInst, allow_sp: bool) -> PerfPairCand | PerfPairReject {
+    ld0 = i0.op == A64_OP[#ldr_uoff] || i0.op == A64_OP[#ldur];
+    st0 = i0.op == A64_OP[#str_uoff] || i0.op == A64_OP[#stur];
+    ld1 = i1.op == A64_OP[#ldr_uoff] || i1.op == A64_OP[#ldur];
+    st1 = i1.op == A64_OP[#str_uoff] || i1.op == A64_OP[#stur];
+    (s8, diff) = (PERF_LIM[#s8], i1.imm - i0.imm);
+    if !(ld0 || st0) || !(ld1 || st1) { #notMemPair } else if ld0 != ld1 { #differentOp } else if i0.rn
+        != i1.rn { #differentBase } else if !allow_sp && i0.rn == A64_REG[#sp] {
+        #spDisallowed
+    } else if !ok_r(i0.rd) || !ok_r(i1.rd) || !ok_r(i0.rn) { #invalidReg } else if diff != s8
+        && diff != 0 - s8 { #nonContiguous } else {
+        rev = diff == 0 - s8;
+        (bimm, rt1, rt2) = if rev then (i1.imm, i1.rd, i0.rd) else (i0.imm, i0.rd, i1.rd);
+        if bimm mod s8 != 0 { #unalignedOffset } else if bimm < PERF_LIM[#pair_min]
+            || bimm > PERF_LIM[#pair_max] { #offsetOutOfRange } else if ld0
+            && (i0.rd == i0.rn || i1.rd == i0.rn) { #baseClobber } else if ld0 && i0.rd == i1.rd {
+            #duplicateLoadTarget
+        } else {
+            w = encode_inst(
+                mk_inst(if ld0 then A64_OP[#ldp_off] else A64_OP[#stp_off], rt1, i0.rn, 0, rt2, bimm, 0, 0),
+            );
+            if w < 0 { #offsetOutOfRange } else {
+                PerfPairCand(is_load: ld0, rt1:, rt2:, rn: i0.rn, imm: bimm, reversed: rev, word: w)
+            }
+        }
+    }
+}
+
+/// Validates adjacent 64-bit GPR load/store pair fusion on raw 32-bit words `(w0, w1)`.
+arm64_perf_check_pair(w0: int, w1: int) -> PerfPairCand | PerfPairReject {
+    arm64_perf_check_pair_insts(decode_word(w0), decode_word(w1), true)
+}
+
+/// Returns `true` iff [mid] is a pure non-memory, non-control, non-flag-setting GPR ALU op independent of
+/// `(i0, i2)` (strict `CODEX B11` guard: NEVER hops across stores, loads, calls, branches, or barriers).
+local can_hop_pure_alu(mid: ArmInst, i0: ArmInst, i2: ArmInst) -> bool {
+    op = mid.op;
+    is_reg = op == A64_OP[#add_reg]
+        || op == A64_OP[#sub_reg]
+        || op == A64_OP[#and_reg]
+        || op == A64_OP[#orr_reg]
+        || op == A64_OP[#eor_reg]
+        || op == A64_OP[#mul];
+    if mid.rd == A64_REG[#sp] || mid.rd == i0.rd || mid.rd == i2.rd || mid.rd == i0.rn { false } else if op
+        == A64_OP[#add_imm]
+        || op == A64_OP[#sub_imm] { mid.rn != i0.rd && mid.rn != i2.rd } else if is_reg {
+        mid.rn != i0.rd && mid.rn != i2.rd && mid.rm != i0.rd && mid.rm != i2.rd
+    } else if op == A64_OP[#neg] { mid.rm != i0.rd && mid.rm != i2.rd } else {
+        op == A64_OP[#movz] || op == A64_OP[#movn]
+    }
+}
+
+local is_tbz_word(w: int) -> bool = w >= 0 && ub(w, 25, 6) == PERF_LIM[#tbz_op];
+
+local mark_barriers(words: [int], rbar: [int], extra_tgts: [int]) -> ([ArmInst], [int], bool) {
+    n = words.len;
+    st = loop i {
+        initial .ds: [ArmInst] = [];
+        initial .btgt = fill_i(n, 0);
+        initial .has_dit = false;
+        while i < n;
+        w = gi(words, i, -1);
+        d = decode_word(w);
+        ds*.push(d);
+        has_dit' = has_dit || d.op == A64_OP[#msr_dit];
+        ti = if gi(rbar, i, 0) != 0 { -1 } else if a64_op_is_direct_branch(d.op)
+            || d.op == A64_OP[#bl] && d.imm != 0 { i + d.imm div A64_ENC[#insn_bytes] } else if is_tbz_word(
+            w,
+        ) { i + sb(w, 5, 14) } else { -1 };
+        btgt' = if ti >= 0 && ti < n then set_i(btgt, ti, 1) else btgt;
+    };
+    bt2 = loop k {
+        initial .t = st.btgt;
+        while k < extra_tgts.len;
+        ti = gi(extra_tgts, k, -1);
+        t' = if ti >= 0 && ti < n then set_i(t, ti, 1) else t;
+    }.t;
+    (st.ds, bt2, st.has_dit)
+}
+
+local remap_one_br(w: int, oi: int, k: int, o2n: [int], old_n: int, m: int) -> int {
+    d = decode_word(w);
+    if a64_op_is_direct_branch(d.op) || d.op == A64_OP[#bl] && d.imm != 0 {
+        ot = oi + d.imm div A64_ENC[#insn_bytes];
+        nt = if ot < 0 then ot else if ot <= old_n then gi(o2n, ot, m) else ot + (m - old_n);
+        encode_inst(mk_inst(d.op, d.rd, d.rn, 0, 0, (nt - k) * A64_ENC[#insn_bytes], d.cond, d.shift))
+    } else if is_tbz_word(w) {
+        ot = oi + sb(w, 5, 14);
+        nt = if ot < 0 then ot else if ot <= old_n then gi(o2n, ot, m) else ot + (m - old_n);
+        enc_tbz_word(b1(w, 24) == 1, r5(w, 0), b1(w, 31) * 32 + ub(w, 19, 5), (nt - k) * A64_ENC[#insn_bytes])
+    } else { w }
+}
+
+local remap_branches_all(out: [int], src: [int], o2n: [int], rbar: [int], old_n: int) -> ([int], bool) {
+    if out.len == old_n { (out, true) } else {
+        m = out.len;
+        st = loop k {
+            initial .res: [int] = [];
+            initial .ok = true;
+            while k < m && ok;
+            (w, oi) = (gi(out, k, -1), gi(src, k, k));
+            rw = if gi(rbar, oi, 0) != 0 then w else remap_one_br(w, oi, k, o2n, old_n, m);
+            if rw < 0 {
+                ok' = false;
+            } else {
+                res*.push(rw);
+            };
+        };
+        (st.res, st.ok)
+    }
+}
+
+/// Checks adjacent (`step = 2`) or B11-safe 1-slot ALU hop (`step = 3`) pair fusion at [i].
+local match_pair_at(ds: [ArmInst], rbar: [int], btgt: [int], i: int, n: int, allow_sp: bool) -> (
+    int,
+    bool,
+    int,
+) {
+    can1 = gi(rbar, i, 0) == 0 && i + 1 < n && gi(rbar, i + 1, 0) == 0 && gi(btgt, i + 1, 0) == 0;
+    if !can1 { (1, false, -1) } else {
+        d0 = gi_inst(ds, i);
+        match arm64_perf_check_pair_insts(d0, gi_inst(ds, i + 1), allow_sp) {
+            (c is PerfPairCand) -> (2, c.is_load, c.word),
+            _ -> {
+                can2 = i + 2 < n
+                    && gi(rbar, i + 2, 0) == 0
+                    && gi(btgt, i + 2, 0) == 0
+                    && can_hop_pure_alu(gi_inst(ds, i + 1), d0, gi_inst(ds, i + 2));
+                if !can2 { (1, false, -1) } else {
+                    match arm64_perf_check_pair_insts(d0, gi_inst(ds, i + 2), allow_sp) {
+                        (c is PerfPairCand) -> (3, c.is_load, c.word),
+                        _ -> (1, false, -1),
+                    }
+                }
+            },
+        }
+    }
+}
+
+local run_perf_sweep(words: [int], rbar: [int], extra_tgts: [int], allow_sp: bool) -> PerfSweepOut {
+    n = words.len;
+    (ds, btgt, has_dit) = mark_barriers(words, rbar, extra_tgts);
+    id_o2n = loop k {
+        initial .m: [int] = [];
+        while k <= n;
+        m*.push(k);
+    }.m;
+    if has_dit { PerfSweepOut(words:, o2n: id_o2n, stats: empty_peep_stats(true), ok: true) } else {
+        st = loop {
+            initial i = 0;
+            initial .out: [int] = [];
+            initial .src: [int] = [];
+            initial .o2n = fill_i(n + 1, 0);
+            initial .s = empty_peep_stats(false);
+            while i < n;
+            (cur, d0, r0) = (out.len, gi_inst(ds, i), gi(rbar, i, 0) == 0);
+            is_mv = r0 && perf_is_redundant_mov(d0);
+            is_nz = !is_mv && r0 && perf_is_noop_add_sub_zero(d0);
+            if is_mv || is_nz {
+                o2n' = set_i(o2n, i, cur);
+                s' = s with {
+                    mov_elided = s.mov_elided + (if is_mv then 1 else 0),
+                    noop_alu_elided = s.noop_alu_elided + (if is_nz then 1 else 0),
+                    words_saved = s.words_saved + 1,
+                };
+                i' = i + 1;
+            } else {
+                (step, is_ld, pw) = match_pair_at(ds, rbar, btgt, i, n, allow_sp);
+                if step == 2 {
+                    o2n' = set_i(set_i(o2n, i, cur), i + 1, cur);
+                    (out', src') = (out.push(pw), src.push(i));
+                    s' = s with {
+                        ldp_fused = s.ldp_fused + (if is_ld then 1 else 0),
+                        stp_fused = s.stp_fused + (if is_ld then 0 else 1),
+                        words_saved = s.words_saved + 1,
+                    };
+                    i' = i + 2;
+                } else if step == 3 {
+                    mw = gi(words, i + 1, -1);
+                    out' = if is_ld then out.push(pw).push(mw) else out.push(mw).push(pw);
+                    src' = if is_ld then src.push(i).push(i + 1) else src.push(i + 1).push(i);
+                    o2n' = set_i(
+                        set_i(set_i(o2n, i, cur), i + 1, if is_ld then cur + 1 else cur),
+                        i + 2,
+                        if is_ld then cur else cur + 1,
+                    );
+                    s' = s with {
+                        ldp_fused = s.ldp_fused + (if is_ld then 1 else 0),
+                        stp_fused = s.stp_fused + (if is_ld then 0 else 1),
+                        hopped = s.hopped + 1,
+                        words_saved = s.words_saved + 1,
+                    };
+                    i' = i + 3;
+                } else {
+                    o2n' = set_i(o2n, i, cur);
+                    (out', src') = (out.push(gi(words, i, -1)), src.push(i));
+                    i' = i + 1;
+                };
+            };
+        };
+        o2n_f = set_i(st.o2n, n, st.out.len);
+        (remapped, rok) = remap_branches_all(st.out, st.src, o2n_f, rbar, n);
+        if rok then PerfSweepOut(words: remapped, o2n: o2n_f, stats: st.s, ok: true) else PerfSweepOut(
+            words:,
+            o2n: id_o2n,
+            stats: empty_peep_stats(false),
+            ok: false,
+        )
+    }
+}
+
+/// Runs the `$O(N)` ARM64 `LDP`/`STP` pair-fusion and redundant-move elimination peephole over [words].
+/// Preserves `@cryptosafe` streams (and any stream containing `MSR DIT`) verbatim.
+arm64_perf_peephole_words(words: [int], cryptosafe: bool) -> PerfPeepResult {
+    if cryptosafe { PerfPeepResult(words:, stats: empty_peep_stats(true)) } else {
+        sw = run_perf_sweep(words, fill_i(words.len, 0), [], true);
+        PerfPeepResult(words: sw.words, stats: sw.stats)
+    }
+}
+
+local mark_idx_bar(rb0: [int], xs: [int], div_b: int, n: int) -> [int] = loop k {
+    initial .rb = rb0;
+    while k < xs.len;
+    ri = gi(xs, k, -1) div div_b;
+    rb' = if ri >= 0 && ri < n then set_i(rb, ri, 1) else rb;
+}.rb;
+
+local remap_idx_vec(xs: [int], o2n: [int], new_n: int, scale: int) -> [int] = loop k {
+    initial .out: [int] = [];
+    while k < xs.len;
+    v = gi(xs, k, -1);
+    oi = if scale > 1 then v div scale else v;
+    nv = if oi >= 0 && oi < o2n.len then gi(o2n, oi, new_n) else oi;
+    out*.push(if scale > 1 then nv * scale else nv);
+}.out;
+
+local repatch_rodata_fixups(ws: [int], o2n: [int], fb: FixupBuf) -> ([int], bool) {
+    (ib, ps) = (A64_ENC[#insn_bytes], A64_ENC[#page_size]);
+    ro_b = (ws.len * ib + A64_ENC[#imm12_mask]) div ps * ps;
+    st = loop k {
+        initial .out = ws;
+        initial .ok = true;
+        while k < fb.w.len && ok;
+        (fk, ft, fa) = (gi(fb.k, k, -1), gi(fb.t, k, 0), gi(fb.a, k, 0));
+        if fk == FX_KIND[#adrp] || fk == FX_KIND[#add12] || fk == FX_KIND[#adr] {
+            ns = gi(o2n, gi(fb.w, k, 0), -1);
+            (sb_o, rd) = (ns * ib, if fa == 0 then A64_REG[#x16] else fa);
+            nw = if ns < 0 || ns >= out.len { -1 } else if fk == FX_KIND[#adrp] {
+                encode_inst(mk_inst(A64_OP[#adrp], rd, 0, 0, 0, (ro_b + ft) div ps - sb_o div ps, 0, 0))
+            } else if fk == FX_KIND[#add12] {
+                encode_inst(mk_inst(A64_OP[#add_imm], rd, rd, 0, 0, (ro_b + ft) mod ps, 0, 0))
+            } else { encode_inst(mk_inst(A64_OP[#adr], A64_REG[#x17], 0, 0, 0, ro_b + ft - sb_o, 0, 0)) };
+            (out', ok') = if nw < 0 then (out, false) else (set_i(out, ns, nw), ok);
+        };
+    };
+    (st.out, st.ok)
+}
+
+/// Live post-fixup peephole wired into `lower.zed::finalize_unit_image` (`enable_opt && !cryptosafe`). Remaps
+/// all direct/TBZ branches, `blk_off`, jump-table anchors, relocations, and `.rodata` fixups.
+arm64_perf_finalize_peephole(words: [int], blk_off: [int], rb: RelocBuf, fb: FixupBuf) -> (
+    [int],
+    [int],
+    [int],
+    [int],
+    [int],
+) {
+    (n, ib) = (words.len, A64_ENC[#insn_bytes]);
+    r1 = mark_idx_bar(mark_idx_bar(fill_i(n, 0), rb.off, ib, n), rb.poff, ib, n);
+    r2 = loop k {
+        initial .bar = mark_idx_bar(r1, fb.jt_a, 1, n);
+        while k < fb.w.len;
+        (fk, wi) = (gi(fb.k, k, -1), gi(fb.w, k, -1));
+        is_ro = fk == FX_KIND[#adrp] || fk == FX_KIND[#add12] || fk == FX_KIND[#adr];
+        bar' = if is_ro && wi >= 0 && wi < n then set_i(bar, wi, 1) else bar;
+    }.bar;
+    sw = run_perf_sweep(words, r2, append_i(blk_off, fb.jt_a), false);
+    if !sw.ok || sw.stats.skipped_cs || sw.words.len == n {
+        (words, blk_off, fb.jt_a, rb.off, rb.poff)
+    } else {
+        (w_fin, ro_ok) = repatch_rodata_fixups(sw.words, sw.o2n, fb);
+        if !ro_ok { (words, blk_off, fb.jt_a, rb.off, rb.poff) } else {
+            nn = w_fin.len;
+            (
+                w_fin,
+                remap_idx_vec(blk_off, sw.o2n, nn, 1),
+                remap_idx_vec(fb.jt_a, sw.o2n, nn, 1),
+                remap_idx_vec(rb.off, sw.o2n, nn, ib),
+                remap_idx_vec(rb.poff, sw.o2n, nn, ib),
+            )
+        }
+    }
+}
