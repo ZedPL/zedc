@@ -1,0 +1,468 @@
+//! Pure UTF-8 codepoint editing, word motion, kill/yank ring, char/word transposition (`Ctrl-T`/`Alt-T`),
+//! case transforms (`Alt-U`/`Alt-L`/`Alt-C`), bounded undo stack, incremental reverse history search
+//! (`Ctrl-R`), and `Tab` meta-command completion for `zedi` / `zedsh` (`PortCaps = []`).
+
+PortCaps = [];
+
+import span.source_file.{utf8_byte_slice};
+import syntax.format.text_util.{str_starts_with};
+import zedc.core.text.{str_contains, str_join};
+
+/// Snapshot of buffer lines and cursor position stored on the bounded undo stack.
+struct ReplUndoSnap { lines: [Utf8String], row: int, col: int }
+
+/// State for `Ctrl-R` incremental reverse history search across single and multi-line history.
+struct ReplSearchState {
+    active: bool,
+    query: Utf8String,
+    match_idx: int,
+    saved_lines: [Utf8String],
+    saved_row: int,
+    saved_col: int,
+}
+
+/// Complete pure state of the multi-line Unix/Readline/Emacs REPL editor.
+struct ReplEditor {
+    lines: [Utf8String],
+    row: int,
+    col: int,
+    preferred_col: int,
+    history: [Utf8String],
+    hist_idx: int,
+    draft_lines: [Utf8String],
+    draft_row: int,
+    draft_col: int,
+    kill_ring: Utf8String,
+    undo_stack: [ReplUndoSnap],
+    search: ReplSearchState,
+    clear_requested: bool,
+}
+
+/// ASCII character and undo stack limit constants.
+local EK = {
+    #maxUndo -> 64,
+    #digit0 -> 48,
+    #digit9 -> 57,
+    #upperA -> 65,
+    #upperZ -> 90,
+    #underscore -> 95,
+    #lowerA -> 97,
+    #lowerZ -> 122,
+    #caseDiff -> 32,
+    #contLo -> 128,
+    #contHi -> 192,
+};
+
+/// Slices UTF-8 byte range `[lo..hi)` of [s], falling back to `""` on invalid bounds.
+local safe_slice(s: Utf8String, lo: int, hi: int) -> Utf8String = if hi <= lo { "" } else {
+    utf8_byte_slice(s, lo, hi) else #none -> @sentinel ""
+};
+
+/// Returns byte offsets of every UTF-8 codepoint boundary in [s] (length `cp_len(s) + 1`).
+utf8_cp_offsets(s: Utf8String) -> [int] {
+    n = s.byte_len;
+    offs = loop i {
+        initial .acc: [int] = [];
+        while i < n;
+        b = s.byte_at(i);
+        if b < EK[#contLo] || b >= EK[#contHi] {
+            acc*.push(i);
+        };
+    }.acc;
+    offs.push(n)
+}
+
+/// Returns the number of UTF-8 codepoints in [s].
+utf8_cp_len(s: Utf8String) -> int {
+    n = s.byte_len;
+    loop i {
+        initial .cnt = 0;
+        while i < n;
+        b = s.byte_at(i);
+        if b < EK[#contLo] || b >= EK[#contHi] {
+            cnt' = cnt + 1;
+        };
+    }.cnt
+}
+
+/// Extracts UTF-8 codepoint slice `[lo..hi)` from [s] using precomputed [offs].
+local cp_slice_offs(s: Utf8String, offs: [int], lo: int, hi: int) -> Utf8String {
+    n = offs.len - 1;
+    a = min(max(0, lo), n);
+    b = min(max(a, hi), n);
+    safe_slice(s, offs[a], offs[b])
+}
+
+/// Extracts UTF-8 codepoint slice `[lo..hi)` from [s].
+utf8_cp_slice(s: Utf8String, lo: int, hi: int) -> Utf8String = cp_slice_offs(s, utf8_cp_offsets(s), lo, hi);
+
+/// Splits [text] on `\n`, guaranteeing at least one element (`[""]` for empty input).
+split_lines_nonempty(text: Utf8String) -> [Utf8String] {
+    xs = text.split("\n");
+    if xs.len == 0 then [""] else xs
+}
+
+/// Replaces element at [idx] in [xs] with [val].
+replace_line(xs: [Utf8String], idx: int, val: Utf8String) -> [Utf8String] = loop i {
+    initial .out: [Utf8String] = [];
+    while i < xs.len;
+    out*.push(if i == idx then val else xs[i]);
+}.out;
+
+/// Joins `ls[idx]` and `ls[idx + 1]` into one line, removing `idx + 1`.
+local join_adj_lines(ls: [Utf8String], idx: int) -> [Utf8String] = loop i {
+    initial .out: [Utf8String] = [];
+    while i < ls.len;
+    if i == idx {
+        out*.push(ls[idx] ++ ls[idx + 1]);
+    } else if i != idx + 1 {
+        out*.push(ls[i]);
+    };
+}.out;
+
+/// Deletes the codepoint before cursor, or joins onto the end of `row - 1` at col 0 (`Backspace`/`Ctrl-H`).
+ed_op_backspace(ed: ReplEditor) -> ReplEditor = if ed.col > 0 {
+    ed1 = ed_push_undo(ed);
+    line = ed.lines[ed.row];
+    nl = utf8_cp_slice(line, 0, ed.col - 1) ++ utf8_cp_slice(line, ed.col, utf8_cp_len(line));
+    ed1 with { lines = replace_line(ed.lines, ed.row, nl), col = ed.col - 1, preferred_col = -1 }
+} else if ed.row > 0 {
+    ed1 = ed_push_undo(ed);
+    pl = utf8_cp_len(ed.lines[ed.row - 1]);
+    ed1 with { lines = join_adj_lines(ed.lines, ed.row - 1), row = ed.row - 1, col = pl, preferred_col = -1 }
+} else { ed };
+
+/// Deletes codepoint under cursor, or joins `row + 1` at EOL (`Delete` / non-empty `Ctrl-D`).
+ed_op_delete_under(ed: ReplEditor) -> ReplEditor {
+    line = ed.lines[ed.row];
+    n = utf8_cp_len(line);
+    if ed.col < n {
+        ed1 = ed_push_undo(ed);
+        nl = utf8_cp_slice(line, 0, ed.col) ++ utf8_cp_slice(line, ed.col + 1, n);
+        ed1 with { lines = replace_line(ed.lines, ed.row, nl), preferred_col = -1 }
+    } else if ed.row + 1 < ed.lines.len {
+        ed_push_undo(ed) with { lines = join_adj_lines(ed.lines, ed.row), preferred_col = -1 }
+    } else { ed }
+}
+
+/// Converts `(lines, row, col)` to `(flat_text, flat_cp_pos)`.
+ed_to_flat(lines: [Utf8String], row: int, col: int) -> (Utf8String, int) {
+    full = str_join(lines, "\n");
+    pos = loop i {
+        initial .acc = 0;
+        while i < row && i < lines.len;
+        acc' = acc + utf8_cp_len(lines[i]) + 1;
+    }.acc
+        + col;
+    (full, pos)
+}
+
+/// Converts `(flat_text, flat_cp_pos)` back to `(lines, row, col)`.
+ed_from_flat(full: Utf8String, pos: int) -> ([Utf8String], int, int) {
+    lines = split_lines_nonempty(full);
+    st = loop i {
+        initial .rem = max(0, pos);
+        initial .r = 0;
+        initial .c = 0;
+        initial .done = false;
+        while i < lines.len && !done;
+        ln_len = utf8_cp_len(lines[i]);
+        if rem <= ln_len || i + 1 == lines.len {
+            r' = i;
+            c' = min(rem, ln_len);
+            done' = true;
+        } else {
+            rem' = rem - (ln_len + 1);
+        };
+    };
+    (lines, st.r, st.c)
+}
+
+/// Returns `true` when UTF-8 codepoint [ch] is a word constituent (alphanumeric, `_`, or non-ASCII).
+local is_word_cp(ch: Utf8String) -> bool = if ch.byte_len == 0 { false } else if ch.byte_len > 1 {
+    true
+} else {
+    b = ch.byte_at(0);
+    b >= EK[#digit0] && b <= EK[#digit9]
+        || b >= EK[#upperA] && b <= EK[#upperZ]
+        || b >= EK[#lowerA] && b <= EK[#lowerZ]
+        || b == EK[#underscore]
+};
+
+/// Returns the codepoint index of the start of the previous word from [pos] across line boundaries.
+local word_back_pos(s: Utf8String, offs: [int], pos: int) -> int {
+    p1 = loop {
+        initial .p = pos;
+        while p > 0 && !is_word_cp(cp_slice_offs(s, offs, p - 1, p));
+        p' = p - 1;
+    }.p;
+    loop {
+        initial .p = p1;
+        while p > 0 && is_word_cp(cp_slice_offs(s, offs, p - 1, p));
+        p' = p - 1;
+    }.p
+}
+
+/// Returns the codepoint index past the end of the next word from [pos] across line boundaries.
+local word_fwd_pos(s: Utf8String, offs: [int], pos: int) -> int {
+    n = offs.len - 1;
+    p1 = loop {
+        initial .p = pos;
+        while p < n && !is_word_cp(cp_slice_offs(s, offs, p, p + 1));
+        p' = p + 1;
+    }.p;
+    loop {
+        initial .p = p1;
+        while p < n && is_word_cp(cp_slice_offs(s, offs, p, p + 1));
+        p' = p + 1;
+    }.p
+}
+
+/// Pushes current `(lines, row, col)` onto the bounded undo stack (`<= 64` snapshots).
+ed_push_undo(ed: ReplEditor) -> ReplEditor {
+    snap = ReplUndoSnap(lines: ed.lines, row: ed.row, col: ed.col);
+    stk = if ed.undo_stack.len >= EK[#maxUndo] {
+        loop i {
+            initial .out: [ReplUndoSnap] = [];
+            while i + 1 < ed.undo_stack.len;
+            out*.push(ed.undo_stack[i + 1]);
+        }.out.push(snap)
+    } else { ed.undo_stack.push(snap) };
+    ed with { undo_stack = stk }
+}
+
+/// Restores the most recent undo snapshot (`Ctrl-_` / `Ctrl-X Ctrl-U`).
+ed_op_undo(ed: ReplEditor) -> ReplEditor = if ed.undo_stack.len == 0 { ed } else {
+    last = ed.undo_stack[ed.undo_stack.len - 1];
+    rest = loop i {
+        initial .out: [ReplUndoSnap] = [];
+        while i + 1 < ed.undo_stack.len;
+        out*.push(ed.undo_stack[i]);
+    }.out;
+    ed with { lines = last.lines, row = last.row, col = last.col, preferred_col = -1, undo_stack = rest }
+};
+
+/// Moves cursor one word backward (`Ctrl-Left` / `Alt-B`) or forward (`Ctrl-Right` / `Alt-F`) across lines.
+ed_op_word_move(ed: ReplEditor, forward: bool) -> ReplEditor {
+    (full, pos) = ed_to_flat(ed.lines, ed.row, ed.col);
+    offs = utf8_cp_offsets(full);
+    npos = if forward then word_fwd_pos(full, offs, pos) else word_back_pos(full, offs, pos);
+    (ls, r, c) = ed_from_flat(full, npos);
+    ed with { lines = ls, row = r, col = c, preferred_col = -1 }
+}
+
+/// Kills word backward (`Ctrl-W`/`Alt-Backspace`) or forward (`Alt-D`) into `kill_ring`.
+ed_op_kill_word(ed: ReplEditor, forward: bool) -> ReplEditor {
+    (full, pos) = ed_to_flat(ed.lines, ed.row, ed.col);
+    offs = utf8_cp_offsets(full);
+    n = offs.len - 1;
+    npos = if forward then word_fwd_pos(full, offs, pos) else word_back_pos(full, offs, pos);
+    lo = min(pos, npos);
+    hi = max(pos, npos);
+    if lo == hi { ed } else {
+        ed1 = ed_push_undo(ed);
+        killed = cp_slice_offs(full, offs, lo, hi);
+        next_full = cp_slice_offs(full, offs, 0, lo) ++ cp_slice_offs(full, offs, hi, n);
+        (ls, r, c) = ed_from_flat(next_full, lo);
+        ed1 with { lines = ls, row = r, col = c, preferred_col = -1, kill_ring = killed }
+    }
+}
+
+/// Kills from cursor to EOL (or joins next line at EOL) into `kill_ring` (`Ctrl-K`).
+ed_op_kill_to_end(ed: ReplEditor) -> ReplEditor {
+    line = ed.lines[ed.row];
+    offs = utf8_cp_offsets(line);
+    n = offs.len - 1;
+    if ed.col < n {
+        ed1 = ed_push_undo(ed);
+        killed = cp_slice_offs(line, offs, ed.col, n);
+        kept = cp_slice_offs(line, offs, 0, ed.col);
+        ed1 with { lines = replace_line(ed.lines, ed.row, kept), preferred_col = -1, kill_ring = killed }
+    } else if ed.row + 1 < ed.lines.len {
+        ed1 = ed_push_undo(ed);
+        ed1 with { lines = join_adj_lines(ed.lines, ed.row), preferred_col = -1, kill_ring = "\n" }
+    } else { ed }
+}
+
+/// Kills from start of current line to cursor into `kill_ring` (`Ctrl-U`).
+ed_op_kill_to_start(ed: ReplEditor) -> ReplEditor = if ed.col <= 0 { ed } else {
+    ed1 = ed_push_undo(ed);
+    line = ed.lines[ed.row];
+    offs = utf8_cp_offsets(line);
+    n = offs.len - 1;
+    killed = cp_slice_offs(line, offs, 0, ed.col);
+    kept = cp_slice_offs(line, offs, ed.col, n);
+    ed1 with { lines = replace_line(ed.lines, ed.row, kept), col = 0, preferred_col = -1, kill_ring = killed }
+};
+
+/// Yanks `kill_ring` text (supporting multi-line killed text) at `(row, col)` (`Ctrl-Y`).
+ed_op_yank(ed: ReplEditor) -> ReplEditor = if ed.kill_ring == "" { ed } else {
+    ed1 = ed_push_undo(ed);
+    (full, pos) = ed_to_flat(ed.lines, ed.row, ed.col);
+    offs = utf8_cp_offsets(full);
+    n = offs.len - 1;
+    next_full = cp_slice_offs(full, offs, 0, pos) ++ ed.kill_ring ++ cp_slice_offs(full, offs, pos, n);
+    (ls, r, c) = ed_from_flat(next_full, pos + utf8_cp_len(ed.kill_ring));
+    ed1 with { lines = ls, row = r, col = c, preferred_col = -1 }
+};
+
+/// GNU Readline `Ctrl-T` UTF-8 codepoint transposition around cursor on current line.
+ed_op_transpose_char(ed: ReplEditor) -> ReplEditor {
+    line = ed.lines[ed.row];
+    offs = utf8_cp_offsets(line);
+    n = offs.len - 1;
+    if n < 2 { ed } else {
+        ed1 = ed_push_undo(ed);
+        (i0, new_col) = if ed.col >= n { (n - 2, n) } else if ed.col == 0 { (0, 2) } else {
+            (ed.col - 1, ed.col + 1)
+        };
+        c0 = cp_slice_offs(line, offs, i0, i0 + 1);
+        c1 = cp_slice_offs(line, offs, i0 + 1, i0 + 2);
+        next_line = cp_slice_offs(line, offs, 0, i0) ++ c1 ++ c0 ++ cp_slice_offs(line, offs, i0 + 2, n);
+        ed1 with { lines = replace_line(ed.lines, ed.row, next_line), col = new_col, preferred_col = -1 }
+    }
+}
+
+/// Finds the two word spans `(s1, e1, s2, e2)` around [pos] for `Alt-T`, or `(-1, -1, -1, -1)`.
+local find_transpose_word_spans(s: Utf8String, offs: [int], pos: int) -> (int, int, int, int) {
+    n = offs.len - 1;
+    // Collect all word spans `(start, end)` in the buffer (`O(N)`).
+    ws = loop {
+        initial .i = 0;
+        initial .spans: [(int, int)] = [];
+        while i < n;
+        if !is_word_cp(cp_slice_offs(s, offs, i, i + 1)) {
+            i' = i + 1;
+        } else {
+            st = i;
+            e = loop {
+                initial .j = i;
+                while j < n && is_word_cp(cp_slice_offs(s, offs, j, j + 1));
+                j' = j + 1;
+            }.j;
+            spans*.push((st, e));
+            i' = e;
+        };
+    }.spans;
+    if ws.len < 2 { (-1, -1, -1, -1) } else {
+        // Choose second word index `k` (`1 <= k < ws.len`): first word whose end >= pos (clamped to >= 1).
+        k = loop {
+            initial .idx = 0;
+            while idx < ws.len && match ws[idx] { (_, e) -> e <= pos };
+            idx' = idx + 1;
+        }.idx;
+        w2_i = if k == 0 { 1 } else if k >= ws.len { ws.len - 1 } else { k };
+        (s1, e1) = ws[w2_i - 1];
+        (s2, e2) = ws[w2_i];
+        (s1, e1, s2, e2)
+    }
+}
+
+/// GNU Readline `Alt-T` word transposition swapping the two words around cursor.
+ed_op_transpose_word(ed: ReplEditor) -> ReplEditor {
+    (full, pos) = ed_to_flat(ed.lines, ed.row, ed.col);
+    offs = utf8_cp_offsets(full);
+    n = offs.len - 1;
+    (s1, e1, s2, e2) = find_transpose_word_spans(full, offs, pos);
+    if s1 < 0 { ed } else {
+        ed1 = ed_push_undo(ed);
+        w1 = cp_slice_offs(full, offs, s1, e1);
+        mid = cp_slice_offs(full, offs, e1, s2);
+        w2 = cp_slice_offs(full, offs, s2, e2);
+        next_full = cp_slice_offs(full, offs, 0, s1) ++ w2 ++ mid ++ w1 ++ cp_slice_offs(full, offs, e2, n);
+        (ls, r, c) = ed_from_flat(next_full, e2);
+        ed1 with { lines = ls, row = r, col = c, preferred_col = -1 }
+    }
+}
+
+/// Converts ASCII single-byte codepoint [ch] to uppercase (`to_up = true`) or lowercase (`false`).
+local ascii_case_ch(ch: Utf8String, to_up: bool) -> Utf8String = if ch.byte_len != 1 { ch } else {
+    b = ch.byte_at(0);
+    if to_up && b >= 97 && b <= 122 { from_codepoint(b - 32) } else if !to_up && b >= 65 && b <= 90 {
+        from_codepoint(b + 32)
+    } else { ch }
+};
+
+/// Case-transforms the word from cursor (`kind`: `0` = upper `Alt-U`, `1` = lower `Alt-L`, `2` = cap `Alt-C`)
+/// and advances past it.
+ed_op_case_word(ed: ReplEditor, kind: int) -> ReplEditor {
+    (full, pos) = ed_to_flat(ed.lines, ed.row, ed.col);
+    offs = utf8_cp_offsets(full);
+    n = offs.len - 1;
+    ws = loop {
+        initial .p = pos;
+        while p < n && !is_word_cp(cp_slice_offs(full, offs, p, p + 1));
+        p' = p + 1;
+    }.p;
+    if ws >= n { ed } else {
+        we = loop {
+            initial .p = ws;
+            while p < n && is_word_cp(cp_slice_offs(full, offs, p, p + 1));
+            p' = p + 1;
+        }.p;
+        ed1 = ed_push_undo(ed);
+        tr = loop {
+            initial .i = ws;
+            initial .acc = "";
+            while i < we;
+            ch = cp_slice_offs(full, offs, i, i + 1);
+            up = kind == 0 || kind == 2 && i == ws;
+            acc' = acc ++ ascii_case_ch(ch, up);
+            i' = i + 1;
+        }.acc;
+        next_full = cp_slice_offs(full, offs, 0, ws) ++ tr ++ cp_slice_offs(full, offs, we, n);
+        (ls, r, c) = ed_from_flat(next_full, we);
+        ed1 with { lines = ls, row = r, col = c, preferred_col = -1 }
+    }
+}
+
+/// Finds the newest history entry at index `<= start_idx` containing [query], or `-1` if none.
+ed_search_history_back(history: [Utf8String], start_idx: int, query: Utf8String) -> int = loop {
+    initial .i = min(start_idx, history.len - 1);
+    initial .hit = -1;
+    while i >= 0 && hit < 0;
+    if query == "" || str_contains(history[i], query) {
+        hit' = i;
+    } else {
+        i' = i - 1;
+    };
+}.hit;
+
+/// Applies matched history entry [idx] as live preview in [ed] when `idx >= 0`.
+ed_apply_search_preview(ed: ReplEditor, idx: int) -> ReplEditor = if idx < 0 || idx >= ed.history.len {
+    ed
+} else {
+    ls = split_lines_nonempty(ed.history[idx]);
+    lr = ls.len - 1;
+    ed with { lines = ls, row = lr, col = utf8_cp_len(ls[lr]), preferred_col = -1 }
+};
+
+/// Completes colon meta-commands (`:help`, `:type`, `:defs`, `:vars`, `:mode`, `:reset`, `:quit`) at start of
+/// row 0, otherwise inserts 4 spaces (`Tab`).
+ed_op_tab(ed: ReplEditor) -> ReplEditor {
+    line = ed.lines[ed.row];
+    n = utf8_cp_len(line);
+    if ed.row == 0 && ed.col == n && str_starts_with(line, ":") {
+        cmds = [":help", ":type", ":defs", ":vars", ":mode", ":reset", ":quit"];
+        hits = loop i {
+            initial .acc: [Utf8String] = [];
+            while i < cmds.len;
+            if str_starts_with(cmds[i], line) {
+                acc*.push(cmds[i]);
+            };
+        }.acc;
+        if hits.len == 1 && hits[0] != line {
+            ed1 = ed_push_undo(ed);
+            ed1 with {
+                lines = replace_line(ed.lines, 0, hits[0]),
+                col = utf8_cp_len(hits[0]),
+                preferred_col = -1,
+            }
+        } else { ed }
+    } else {
+        ed1 = ed_push_undo(ed);
+        offs = utf8_cp_offsets(line);
+        next_line = cp_slice_offs(line, offs, 0, ed.col) ++ "    " ++ cp_slice_offs(line, offs, ed.col, n);
+        ed1 with { lines = replace_line(ed.lines, ed.row, next_line), col = ed.col + 4, preferred_col = -1 }
+    }
+}

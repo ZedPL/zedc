@@ -1,0 +1,478 @@
+//! Complete pure-Zed multi-line Unix / GNU Readline / Emacs commandline editor state machine backing
+//! interactive `zedi` and `zedsh` sessions (`PortCaps = []`).
+//!
+//! Coordinates cursor motion across multi-line buffers with sticky `preferred_col`, multi-line history recall
+//! with live draft preservation, `MultiLineBuffer` delimiter balancing on `Enter`, `Alt-Enter`/
+//! `Shift-Enter`/`Ctrl-J` line splitting, `Ctrl-R` incremental reverse search, and full Readline/Emacs
+//! editing operations from `zedc_full.repl_editor_ops`.
+
+PortCaps = [];
+
+import diag.text_util.{str_trim};
+import intern.interner.{interner_new, interner_resolve_or_empty};
+import span.source_file.{utf8_byte_slice};
+import span.types.{file_id_new};
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr_span};
+import syntax.ast.ids.{DeclId};
+import syntax.parser.{parse_expr_with_mode, parse_module_with_mode};
+import zedc.core.text.{str_join};
+import zedc.repl_multiline.{multi_line_buffer_new, multi_line_buffer_push_line};
+import zedc_full.repl_editor_ops.{
+    ReplEditor,
+    ReplSearchState,
+    ed_apply_search_preview,
+    ed_op_backspace,
+    ed_op_case_word,
+    ed_op_delete_under,
+    ed_op_kill_to_end,
+    ed_op_kill_to_start,
+    ed_op_kill_word,
+    ed_op_tab,
+    ed_op_transpose_char,
+    ed_op_transpose_word,
+    ed_op_undo,
+    ed_op_word_move,
+    ed_op_yank,
+    ed_push_undo,
+    ed_search_history_back,
+    replace_line,
+    split_lines_nonempty,
+    utf8_cp_len,
+    utf8_cp_slice,
+};
+import zedc_full.repl_key_decode.{ReplKey, ReplRenderFrame, render_repl_ansi_raw};
+
+/// Step outcome returned by [repl_editor_step].
+type ReplEditorAction = #cont | #submit(Utf8String) | #cancel | #eof | #clearScreen;
+
+/// Default empty reverse-search state.
+local empty_search() -> ReplSearchState = ReplSearchState(
+    active: false,
+    query: "",
+    match_idx: -1,
+    saved_lines: [""],
+    saved_row: 0,
+    saved_col: 0,
+);
+
+/// Creates a fresh empty [ReplEditor] with optional initial [history].
+repl_editor_new(history: [Utf8String]) -> ReplEditor = ReplEditor(
+    lines: [""],
+    row: 0,
+    col: 0,
+    preferred_col: -1,
+    history:,
+    hist_idx: history.len,
+    draft_lines: [""],
+    draft_row: 0,
+    draft_col: 0,
+    kill_ring: "",
+    undo_stack: [],
+    search: empty_search(),
+    clear_requested: false,
+);
+
+/// Returns the full multi-line buffer contents of [ed] joined by `\n`.
+repl_editor_text(ed: ReplEditor) -> Utf8String = str_join(ed.lines, "\n");
+
+/// Clears the active editing buffer while preserving `history` and `kill_ring`.
+repl_editor_clear_buffer(ed: ReplEditor) -> ReplEditor = ed with {
+    lines = [""],
+    row = 0,
+    col = 0,
+    preferred_col = -1,
+    hist_idx = ed.history.len,
+    draft_lines = [""],
+    draft_row = 0,
+    draft_col = 0,
+    undo_stack = [],
+    search = empty_search(),
+    clear_requested = false,
+};
+
+/// Appends non-empty [entry] to [ed.history] (deduplicating consecutive identical entries).
+repl_editor_push_history(ed: ReplEditor, entry: Utf8String) -> ReplEditor {
+    trimmed = str_trim(entry);
+    if trimmed == "" { ed } else {
+        dup = ed.history.len > 0 && ed.history[ed.history.len - 1] == trimmed;
+        hist2 = if dup then ed.history else ed.history.push(trimmed);
+        ed with { history = hist2, hist_idx = hist2.len }
+    }
+}
+
+/// Checks whether multi-line [lines] are lexically balanced according to `MultiLineBuffer`, returning
+/// `#complete(chunk)` when ready to submit or `#incomplete` when more lines are needed.
+repl_editor_check_balanced(lines: [Utf8String]) -> #incomplete | #complete(Utf8String) {
+    joined = str_join(lines, "\n");
+    if str_trim(joined) == "" { #complete("") } else {
+        st = loop i {
+            initial .buf = multi_line_buffer_new();
+            initial .done_txt = "";
+            initial .is_complete = false;
+            while i < lines.len;
+            (b2, status) = multi_line_buffer_push_line(buf, lines[i]);
+            buf' = b2;
+            (done_txt', is_complete') = match status {
+                #incomplete -> ("", false),
+                #complete(chunk) -> (chunk, true),
+            };
+        };
+        if st.is_complete { #complete(str_trim(joined)) } else { #incomplete }
+    }
+}
+
+/// Computes auto-indentation spaces for a newly opened continuation line after [left].
+local compute_cont_indent(left: Utf8String) -> Utf8String {
+    n = left.byte_len;
+    lead = loop {
+        initial .i = 0;
+        while i < n && left.byte_at(i) == 32;
+        i' = i + 1;
+    }.i;
+    tr = str_trim(left);
+    last_b = if tr.byte_len > 0 then tr.byte_at(tr.byte_len - 1) else 0;
+    extra = if last_b == 91 || last_b == 40 || last_b == 123 || last_b == 61 then 2 else 0;
+    total = min(lead + extra, 32);
+    loop k {
+        initial .s = "";
+        while k < total;
+        s' = s ++ " ";
+    }.s
+}
+
+/// Splits line `ed.row` at `ed.col`, optionally auto-indenting the continuation line.
+local op_split_line(ed: ReplEditor, auto_indent: bool) -> ReplEditor {
+    ed1 = ed_push_undo(ed);
+    line = ed.lines[ed.row];
+    n = utf8_cp_len(line);
+    left = utf8_cp_slice(line, 0, ed.col);
+    right = utf8_cp_slice(line, ed.col, n);
+    ind = if auto_indent then compute_cont_indent(left) else "";
+    ls = loop i {
+        initial .out: [Utf8String] = [];
+        while i < ed.lines.len;
+        if i == ed.row {
+            out' = out.push(left).push(ind ++ right);
+        } else {
+            out*.push(ed.lines[i]);
+        };
+    }.out;
+    ed1 with { lines = ls, row = ed.row + 1, col = utf8_cp_len(ind), preferred_col = -1 }
+}
+
+/// Inserts UTF-8 codepoint [ch] at `(ed.row, ed.col)` and advances `col` by 1.
+local op_insert_char(ed: ReplEditor, ch: Utf8String) -> ReplEditor {
+    ed1 = ed_push_undo(ed);
+    line = ed.lines[ed.row];
+    n = utf8_cp_len(line);
+    next_line = utf8_cp_slice(line, 0, ed.col) ++ ch ++ utf8_cp_slice(line, ed.col, n);
+    ed1 with { lines = replace_line(ed.lines, ed.row, next_line), col = ed.col + 1, preferred_col = -1 }
+}
+
+/// Moves cursor left by 1 codepoint, wrapping from col 0 to end of `row - 1` (`Left`/`Ctrl-B`).
+local op_move_left(ed: ReplEditor) -> ReplEditor = if ed.col > 0 {
+    ed with { col = ed.col - 1, preferred_col = -1 }
+} else if ed.row > 0 {
+    nr = ed.row - 1;
+    ed with { row = nr, col = utf8_cp_len(ed.lines[nr]), preferred_col = -1 }
+} else { ed with { preferred_col = -1 } };
+
+/// Moves cursor right by 1 codepoint, wrapping from EOL to col 0 of `row + 1` (`Right`/`Ctrl-F`).
+local op_move_right(ed: ReplEditor) -> ReplEditor {
+    n = utf8_cp_len(ed.lines[ed.row]);
+    if ed.col < n { ed with { col = ed.col + 1, preferred_col = -1 } } else if ed.row + 1 < ed.lines.len {
+        ed with { row = ed.row + 1, col = 0, preferred_col = -1 }
+    } else { ed with { preferred_col = -1 } }
+}
+
+/// Moves up to `row - 1` (preserving sticky `preferred_col`), or recalls previous history entry at
+/// `row == 0`.
+local op_move_up(ed: ReplEditor) -> ReplEditor = if ed.row > 0 {
+    pcol = if ed.preferred_col >= 0 then ed.preferred_col else ed.col;
+    nr = ed.row - 1;
+    ed with { row = nr, col = min(pcol, utf8_cp_len(ed.lines[nr])), preferred_col = pcol }
+} else if ed.hist_idx > 0 && ed.history.len > 0 {
+    on_draft = ed.hist_idx == ed.history.len;
+    nidx = ed.hist_idx - 1;
+    ls = split_lines_nonempty(ed.history[nidx]);
+    lr = ls.len - 1;
+    ed with {
+        lines = ls,
+        row = lr,
+        col = utf8_cp_len(ls[lr]),
+        preferred_col = -1,
+        hist_idx = nidx,
+        draft_lines = if on_draft then ed.lines else ed.draft_lines,
+        draft_row = if on_draft then ed.row else ed.draft_row,
+        draft_col = if on_draft then ed.col else ed.draft_col,
+    }
+} else { ed };
+
+/// Moves down to `row + 1` (preserving sticky `preferred_col`), or advances history / restores draft at EOL.
+local op_move_down(ed: ReplEditor) -> ReplEditor = if ed.row + 1 < ed.lines.len {
+    pcol = if ed.preferred_col >= 0 then ed.preferred_col else ed.col;
+    nr = ed.row + 1;
+    ed with { row = nr, col = min(pcol, utf8_cp_len(ed.lines[nr])), preferred_col = pcol }
+} else if ed.hist_idx < ed.history.len {
+    nidx = ed.hist_idx + 1;
+    if nidx == ed.history.len {
+        ed with {
+            lines = ed.draft_lines,
+            row = ed.draft_row,
+            col = ed.draft_col,
+            preferred_col = -1,
+            hist_idx = nidx,
+        }
+    } else {
+        ls = split_lines_nonempty(ed.history[nidx]);
+        lr = ls.len - 1;
+        ed with { lines = ls, row = lr, col = utf8_cp_len(ls[lr]), preferred_col = -1, hist_idx = nidx }
+    }
+} else { ed };
+
+local restore_saved_search(ed: ReplEditor, sr: ReplSearchState) -> ReplEditor = ed with {
+    lines = sr.saved_lines,
+    row = sr.saved_row,
+    col = sr.saved_col,
+    preferred_col = -1,
+    search = empty_search(),
+};
+
+/// Handles keys while `Ctrl-R` incremental reverse history search is active.
+local step_reverse_search(ed: ReplEditor, key: ReplKey) -> (ReplEditor, ReplEditorAction) {
+    sr = ed.search;
+    match key {
+        #keyReverseSearch -> {
+            hit = if sr.match_idx > 0 then ed_search_history_back(
+                ed.history,
+                sr.match_idx - 1,
+                sr.query,
+            ) else -1;
+            if hit >= 0 then (
+                ed_apply_search_preview(ed with { search = sr with { match_idx = hit } }, hit),
+                #cont,
+            ) else (ed, #cont)
+        },
+        #keyChar(ch) -> {
+            nq = sr.query ++ ch;
+            hit = ed_search_history_back(
+                ed.history,
+                if sr.match_idx >= 0 then sr.match_idx else ed.history.len - 1,
+                nq,
+            );
+            (
+                ed_apply_search_preview(ed with { search = sr with { query = nq, match_idx = hit } }, hit),
+                #cont,
+            )
+        },
+        #keyBackspace -> {
+            qn = utf8_cp_len(sr.query);
+            nq = if qn > 0 then utf8_cp_slice(sr.query, 0, qn - 1) else "";
+            hit = ed_search_history_back(ed.history, ed.history.len - 1, nq);
+            (
+                ed_apply_search_preview(ed with { search = sr with { query = nq, match_idx = hit } }, hit),
+                #cont,
+            )
+        },
+        #keyEnter -> (
+            if sr.match_idx >= 0 then ed with { search = empty_search() } else restore_saved_search(ed, sr),
+            #cont,
+        ),
+        (#keyCancelSearch | #keyEsc | #keyCancel) -> (restore_saved_search(ed, sr), #cont),
+        #keyClearScreen -> (ed with { clear_requested = true }, #clearScreen),
+        #keyEof -> (ed with { search = empty_search() }, #eof),
+        other -> step_normal(ed with { search = empty_search() }, other),
+    }
+}
+
+/// Starts `Ctrl-R` incremental reverse history search, saving current buffer for cancel restore.
+local start_reverse_search(ed: ReplEditor) -> ReplEditor {
+    hit = ed_search_history_back(ed.history, ed.history.len - 1, "");
+    sr = ReplSearchState(
+        active: true,
+        query: "",
+        match_idx: hit,
+        saved_lines: ed.lines,
+        saved_row: ed.row,
+        saved_col: ed.col,
+    );
+    ed_apply_search_preview(ed with { search = sr }, hit)
+}
+
+/// Handles `Enter` (`\r`): submits balanced buffer (appending to history) or inserts auto-indented newline.
+local step_enter(ed: ReplEditor) -> (ReplEditor, ReplEditorAction) = match repl_editor_check_balanced(
+    ed.lines,
+) {
+    #incomplete -> (op_split_line(ed, true), #cont),
+    #complete(chunk) -> {
+        ed1 = repl_editor_push_history(ed, chunk);
+        (repl_editor_clear_buffer(ed1), #submit(chunk))
+    },
+};
+
+/// Dispatches one decoded [key] in normal (non-search) editing mode.
+local step_normal(ed: ReplEditor, key: ReplKey) -> (ReplEditor, ReplEditorAction) = match key {
+    #keyChar(ch) -> (op_insert_char(ed, ch), #cont),
+    #keyLeft -> (op_move_left(ed), #cont),
+    #keyRight -> (op_move_right(ed), #cont),
+    #keyUp -> (op_move_up(ed), #cont),
+    #keyDown -> (op_move_down(ed), #cont),
+    #keyHome -> (ed with { col = 0, preferred_col = -1 }, #cont),
+    #keyEnd -> (ed with { col = utf8_cp_len(ed.lines[ed.row]), preferred_col = -1 }, #cont),
+    #keyBufStart -> (ed with { row = 0, col = 0, preferred_col = -1 }, #cont),
+    #keyBufEnd -> {
+        lr = ed.lines.len - 1;
+        (ed with { row = lr, col = utf8_cp_len(ed.lines[lr]), preferred_col = -1 }, #cont)
+    },
+    #keyWordLeft -> (ed_op_word_move(ed, false), #cont),
+    #keyWordRight -> (ed_op_word_move(ed, true), #cont),
+    #keyBackspace -> (ed_op_backspace(ed), #cont),
+    #keyDelete -> (ed_op_delete_under(ed), #cont),
+    #keyCtrlD -> if ed.lines.len == 1 && ed.lines[0] == "" { (ed, #eof) } else {
+        (ed_op_delete_under(ed), #cont)
+    },
+    #keyKillToEnd -> (ed_op_kill_to_end(ed), #cont),
+    #keyKillToStart -> (ed_op_kill_to_start(ed), #cont),
+    #keyKillWordBack -> (ed_op_kill_word(ed, false), #cont),
+    #keyKillWordFwd -> (ed_op_kill_word(ed, true), #cont),
+    #keyYank -> (ed_op_yank(ed), #cont),
+    #keyTransposeChar -> (ed_op_transpose_char(ed), #cont),
+    #keyTransposeWord -> (ed_op_transpose_word(ed), #cont),
+    #keyUpperWord -> (ed_op_case_word(ed, 0), #cont),
+    #keyLowerWord -> (ed_op_case_word(ed, 1), #cont),
+    #keyCapWord -> (ed_op_case_word(ed, 2), #cont),
+    #keyUndo -> (ed_op_undo(ed), #cont),
+    #keyReverseSearch -> (start_reverse_search(ed), #cont),
+    #keyClearScreen -> (ed with { clear_requested = true }, #clearScreen),
+    #keyCancel -> (repl_editor_clear_buffer(ed), #cancel),
+    #keyTab -> (ed_op_tab(ed), #cont),
+    #keyNewline -> (op_split_line(ed, false), #cont),
+    #keyEnter -> step_enter(ed),
+    #keyEof -> (ed, #eof),
+    (#keyCancelSearch | #keyEsc | #keyNone) -> (ed, #cont),
+};
+
+/// Applies one decoded [ReplKey] to [ed], returning `(next_editor, action)`.
+repl_editor_step(ed: ReplEditor, key: ReplKey) -> (ReplEditor, ReplEditorAction) {
+    ed0 = ed with { clear_requested = false };
+    if ed0.search.active then step_reverse_search(ed0, key) else step_normal(ed0, key)
+}
+
+/// Feeds a sequence of [ReplKey] events through [repl_editor_step], returning the final editor and last
+/// action.
+repl_editor_feed_keys(ed0: ReplEditor, keys: [ReplKey]) -> (ReplEditor, ReplEditorAction) {
+    st = loop i {
+        initial .ed = ed0;
+        initial .act: ReplEditorAction = #cont;
+        while i < keys.len;
+        (e2, a2) = repl_editor_step(ed, keys[i]);
+        ed' = e2;
+        act' = a2;
+    };
+    (st.ed, st.act)
+}
+
+/// Renders [ed] as a wrapped-row ANSI frame starting from [prev_cursor_vrow].
+render_repl_tty_frame(
+    ed: ReplEditor,
+    prompt: Utf8String,
+    cont_prompt: Utf8String,
+    cols: int,
+    prev_cursor_vrow: int,
+) -> ReplRenderFrame {
+    p0 = if !ed.search.active { prompt } else if ed.search.match_idx >= 0 {
+        "(reverse-i-search)`" ++ ed.search.query ++ "': "
+    } else { "(failed reverse-i-search)`" ++ ed.search.query ++ "': " };
+    render_repl_ansi_raw(
+        ed.lines,
+        ed.row,
+        ed.col,
+        ed.clear_requested,
+        p0,
+        cont_prompt,
+        cols,
+        prev_cursor_vrow,
+    )
+}
+
+/// Classification of one balanced REPL input chunk (`#chunkBind`, `#chunkDecls`, or `#chunkExpr`).
+type ReplChunkKind = #chunkBind(Utf8String, Utf8String, Utf8String)
+    | #chunkDecls([(Utf8String, Utf8String)])
+    | #chunkExpr;
+
+local unwrap_decl_id(a: AstArena, raw_id: DeclId) -> DeclId = loop {
+    initial .cur = raw_id;
+    initial .done = false;
+    while !done;
+    match arena_decl(a, cur) {
+        #annotated(da) -> {
+            cur' = da.decl;
+        },
+        _ -> {
+            done' = true;
+        },
+    };
+}.cur;
+
+/// Classifies trimmed balanced REPL chunk [ln] into a single binding, named declaration(s), or expression.
+classify_repl_chunk(ln: Utf8String) -> ReplChunkKind {
+    src0 = ln ++ "\n";
+    (it0, p0) = parse_module_with_mode(file_id_new(0), src0, interner_new(), #dotAssign);
+    last_b = if ln.byte_len > 0 then ln.byte_at(ln.byte_len - 1) else 0;
+    (src, it, parsed) = if p0.errors.len == 0 && p0.top_decls.len > 0 { (src0, it0, p0) } else if last_b
+        != 59 {
+        (_, _, _, e_errs) = parse_expr_with_mode(file_id_new(0), ln, interner_new(), #dotAssign);
+        if e_errs.len == 0 { (src0, it0, p0) } else {
+            s1 = ln ++ ";\n";
+            (it1, p1) = parse_module_with_mode(file_id_new(0), s1, interner_new(), #dotAssign);
+            (s1, it1, p1)
+        }
+    } else { (src0, it0, p0) };
+    if parsed.errors.len > 0 || parsed.top_decls.len == 0 { #chunkExpr } else {
+        st = loop i {
+            initial .items: [(Utf8String, Utf8String)] = [];
+            initial .bind_init = "";
+            initial .ok = true;
+            while i < parsed.top_decls.len && ok;
+            rid = parsed.top_decls[i];
+            inn = unwrap_decl_id(parsed.arena, rid);
+            (nm, bi) = match arena_decl(parsed.arena, inn) {
+                #function(f) -> (interner_resolve_or_empty(it, f.name), ""),
+                #struct(s) -> (interner_resolve_or_empty(it, s.name), ""),
+                #typeAlias(t) -> (interner_resolve_or_empty(it, t.name), ""),
+                #bind(b) -> if b.targets.len == 1 {
+                    match b.targets[0] {
+                        #name(sym) -> (
+                            interner_resolve_or_empty(it, sym),
+                            match arena_expr_span(parsed.arena, b.value) {
+                                #none -> "",
+                                esp -> utf8_byte_slice(src, esp.start.raw, esp.end.raw)
+                                    else #none -> @sentinel "",
+                            },
+                        ),
+                        _ -> ("", ""),
+                    }
+                } else { ("", "") },
+                _ -> ("", ""),
+            };
+            match arena_decl_span(parsed.arena, rid) {
+                #none -> {
+                    ok' = false;
+                },
+                sp -> if nm == "" {
+                    ok' = false;
+                } else {
+                    sl = utf8_byte_slice(src, sp.start.raw, sp.end.raw) else #none -> @sentinel "";
+                    items*.push((nm, str_trim(sl)));
+                    if parsed.top_decls.len == 1 {
+                        bind_init' = bi;
+                    };
+                },
+            };
+        };
+        if !st.ok || st.items.len == 0 { #chunkExpr } else if st.items.len == 1 && st.bind_init != "" {
+            (bn, bd) = st.items[0];
+            #chunkBind(bn, bd, st.bind_init)
+        } else { #chunkDecls(st.items) }
+    }
+}

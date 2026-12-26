@@ -1,0 +1,484 @@
+//! Lean raw-mode TTY event loop and `MultiLineBuffer` session evaluator for `zedi` and `zedsh`, wiring
+//! `mcp_tty_bridge.c` (`s1_tty_*`) into `ReplEditor`, `MultiLineBuffer`, and `eval_inline_snippet_core` (zero
+//! `full_pipeline`, `cli_parse`, or `os_fs` dependency).
+
+import diag.text_util.{str_trim};
+import span.source_file.{utf8_byte_slice};
+import syntax.format.text_util.{str_starts_with, str_strip_prefix};
+import zedc.core.text.{str_join};
+import zedc.repl_multiline.{multi_line_buffer_flush_eof, multi_line_buffer_new, multi_line_buffer_push_line};
+import zedc.version_info.{repl_welcome_banner};
+import zedc_full.multicall_core.{
+    desugar_shell_pipeline_core,
+    eval_inline_snippet_core,
+    render_eval_result_core,
+};
+import zedc_full.repl_editor.{classify_repl_chunk, render_repl_tty_frame, repl_editor_new, repl_editor_step};
+import zedc_full.repl_editor_ops.{ReplEditor};
+import zedc_full.repl_key_decode.{
+    ReplKey,
+    ReplRenderFrame,
+    desugar_reduce_for_eval,
+    repl_finish_frame_ansi,
+    repl_key_decode_byte,
+    repl_key_decoder_new,
+    repl_key_flush_pending,
+};
+import zedc_full.ws_eval_run.{eval_sources_main_with_args, ws_eval_engine_name};
+import zedc_full.ws_eval_val.{WsVal};
+
+/// Foreign C raw-mode TTY and buffer allocation primitives (`mcp_tty_bridge.c` + libc).
+@foreign("c", "malloc")
+c_repl_malloc: (n: i64) -> i64 | #lost;
+
+@foreign("c", "free")
+c_repl_free: (p: i64) -> () | #lost;
+
+@foreign("c", "memset")
+c_repl_memset: (dst: i64, val: i32, n: i64) -> i64 | #lost;
+
+@foreign("c", "s1_tty_is_tty")
+c_repl_tty_is_tty: () -> i64 | #lost;
+
+@foreign("c", "s1_tty_enter_raw")
+c_repl_tty_enter_raw: () -> i64 | #lost;
+
+@foreign("c", "s1_tty_leave_raw")
+c_repl_tty_leave_raw: () -> i64 | #lost;
+
+@foreign("c", "s1_tty_read_byte")
+c_repl_tty_read_byte: () -> i64 | #lost;
+
+@foreign("c", "s1_tty_cols")
+c_repl_tty_cols: () -> i64 | #lost;
+
+@foreign("c", "s1_tty_write_stdout")
+c_repl_tty_write_stdout: (buf: i64, len: i64) -> i64 | #lost;
+
+local REPL_I64_MAX = 9223372036854775807;
+
+local REPL_I64_MIN = -9223372036854775807;
+
+local TTY_K = { #defaultCols -> 80, #crByte -> 13 };
+
+/// Pure REPL session bindings and execution mode carried across submissions.
+struct ReplLiveState { defs_map: Map(Utf8String, Utf8String), def_order: [Utf8String], interp: bool }
+
+/// Injectable terminal I/O boundary for live and headless interactive `zedi`/`zedsh` REPL loops.
+struct ReplTtyIo {
+    is_tty: () -> bool,
+    enter_raw: () -> bool,
+    leave_raw: () -> (),
+    term_cols: () -> int,
+    read_byte: () -> int,
+    write_stdout: Utf8String -> (),
+}
+
+/// Lean REPL execution outcome `(exit_code, stdout, stderr)` with zero `cli_parse` dependency.
+struct ReplTtyOutcome { exit_code: int, stdout: Utf8String, stderr: Utf8String }
+
+/// Creates a fresh empty [ReplLiveState].
+repl_live_state_new(init_interp: bool) -> ReplLiveState = ReplLiveState(
+    defs_map: Map(),
+    def_order: [],
+    interp: init_interp,
+);
+
+local tty_unwrap_i64(res: i64 | #lost, fb: i64) -> i64 = match res { #lost -> @sentinel fb, v -> v };
+
+local tty_ignore_u(res: () | #lost) -> () = match res { #lost -> (), _ -> () };
+
+local tty_clamp_i64(x: int) -> i64 = if x >= REPL_I64_MIN && x <= REPL_I64_MAX then x else 0;
+
+local tty_clamp_u8(b: int) -> i32 = if b >= 0 && b <= 255 then b else 0;
+
+local tty_slice(s: Utf8String, lo: int, hi: int) -> Utf8String = if hi <= lo { "" } else {
+    utf8_byte_slice(s, lo, hi) else #none -> @sentinel ""
+};
+
+local ws_val_leaf_ty(v: WsVal) -> Utf8String = match v {
+    #vInt(_) -> "int",
+    #vF64(_) -> "f64",
+    #vRat(_) -> "rat",
+    #vBool(_) -> "bool",
+    #vStr(_) -> "Utf8String",
+    (#vAtom(a) | #vFail(a)) -> "#" ++ a,
+    #vUnit -> "()",
+    #vArray(_) -> "[any]",
+    #vTuple(_) -> "tuple",
+    #vRecord(_) -> "record",
+    #vMap(_) -> "Map",
+    #vSet(_) -> "Set",
+    (#vFn(_, _) | #vClosure(_, _, _, _)) -> "fn",
+    #vUnavailableStream(_) -> "stream",
+};
+
+local ws_val_ty(v: WsVal) -> Utf8String = match v {
+    #vArray(xs) -> if xs.len == 0 then "[any]" else "[" ++ ws_val_leaf_ty(xs[0]) ++ "]",
+    #vTuple(xs) -> "(" ++ str_join(xs.map(ws_val_leaf_ty), ", ") ++ ")",
+    #vMap(es) -> if es.len == 0 { "Map(any, any)" } else {
+        (k0, v0) = es[0];
+        "Map(" ++ ws_val_leaf_ty(k0) ++ ", " ++ ws_val_leaf_ty(v0) ++ ")"
+    },
+    #vSet(es) -> if es.len == 0 then "Set(any)" else "Set(" ++ ws_val_leaf_ty(es[0]) ++ ")",
+    other -> ws_val_leaf_ty(other),
+};
+
+local eval_repl_ws_val(raw_code: Utf8String, defs_src: Utf8String, allow_pipes: bool) -> #ok(
+    (WsVal, Utf8String),
+)
+    | #err(Utf8String) {
+    trimmed = str_trim(raw_code);
+    if trimmed == "" { #ok((#vUnit, ws_eval_engine_name())) } else {
+        match if allow_pipes then desugar_shell_pipeline_core(trimmed) else #ok(trimmed) {
+            #err(e) -> #err(e),
+            #ok(c0) -> {
+                src = defs_src ++ "\nmain() {\n" ++ desugar_reduce_for_eval(c0) ++ "\n}\n";
+                match eval_sources_main_with_args("eval", ["eval"], Map().set("eval", src), []) {
+                    #err(msg) -> #err(msg),
+                    #ok(rep) -> #ok((rep.value, rep.engine)),
+                }
+            },
+        }
+    }
+}
+
+local render_live_defs(lst: ReplLiveState) -> Utf8String {
+    parts = loop i {
+        initial .acc: [Utf8String] = [];
+        while i < lst.def_order.len;
+        v = lst.defs_map.get(lst.def_order[i]) else #notFound -> @sentinel "";
+        if v != "" {
+            acc*.push(v);
+        };
+    }.acc;
+    str_join(parts, "\n")
+}
+
+local upsert_live_def(lst: ReplLiveState, name: Utf8String, decl_src: Utf8String) -> ReplLiveState {
+    ord = if lst.defs_map.contains(name) then lst.def_order else lst.def_order.push(name);
+    lst with { defs_map = lst.defs_map.set(name, decl_src), def_order = ord }
+}
+
+/// Evaluates one balanced REPL chunk against [lst], preserving list syntax, echoing binding values, and
+/// supporting `:help`, `:type`, `:defs`, `:vars`, `:mode`, `:reset`, `:quit`.
+step_repl_live_chunk(
+    tool: Utf8String,
+    is_zedsh: bool,
+    json: bool,
+    lst: ReplLiveState,
+    raw_chunk: Utf8String,
+) -> (ReplLiveState, Utf8String, Utf8String, bool) {
+    ln = str_trim(raw_chunk);
+    if ln == "" { (lst, "", "", false) } else if ln == ":quit" || ln == ":q" {
+        (lst, "", "", true)
+    } else if ln == ":help" {
+        (lst, "commands: :help :type <expr> :defs :vars :mode <auto|interp|jit> :reset :quit\n", "", false)
+    } else if ln == ":reset" { (repl_live_state_new(lst.interp), "reset ok\n", "", false) } else if ln
+        == ":mode" { (lst, if lst.interp then "mode=interp\n" else "mode=auto\n", "", false) } else if ln
+        == ":mode interp" { (lst with { interp = true }, "mode=interp\n", "", false) } else if ln
+        == ":mode jit"
+        || ln == ":mode auto" {
+        (lst with { interp = false }, if ln == ":mode jit" then "mode=jit\n" else "mode=auto\n", "", false)
+    } else if ln == ":defs" || ln == ":vars" {
+        joined = render_live_defs(lst);
+        (lst, if joined == "" then "" else joined ++ "\n", "", false)
+    } else if str_starts_with(ln, ":type ") {
+        rest = str_strip_prefix(ln, ":type ") else #none -> @sentinel "";
+        match eval_repl_ws_val(rest, render_live_defs(lst), is_zedsh) {
+            #err(m) -> (lst, "", "Error: " ++ m ++ "\n", false),
+            #ok((v, eng)) -> (lst, render_eval_result_core(tool, ws_val_ty(v), eng, json), "", false),
+        }
+    } else if str_starts_with(ln, ":") {
+        (lst, "", "Error: unknown REPL command " ++ ln ++ "\n", false)
+    } else {
+        defs_src = render_live_defs(lst);
+        match classify_repl_chunk(ln) {
+            #chunkBind(nm, decl_src, init_expr) -> match eval_inline_snippet_core(
+                desugar_reduce_for_eval(init_expr),
+                defs_src,
+                is_zedsh,
+            ) {
+                #err(m) -> (lst, "", "Error: " ++ m ++ "\n", false),
+                #ok((v, eng)) -> (
+                    upsert_live_def(lst, nm, decl_src),
+                    render_eval_result_core(tool, v, eng, json),
+                    "",
+                    false,
+                ),
+            },
+            #chunkDecls(items) -> (
+                loop i {
+                    initial .cur = lst;
+                    while i < items.len;
+                    (nm, dsrc) = items[i];
+                    cur' = upsert_live_def(cur, nm, dsrc);
+                }.cur,
+                "",
+                "",
+                false,
+            ),
+            #chunkExpr -> match eval_inline_snippet_core(desugar_reduce_for_eval(ln), defs_src, is_zedsh) {
+                #err(m) -> (lst, "", "Error: " ++ m ++ "\n", false),
+                #ok((v, eng)) -> (lst, render_eval_result_core(tool, v, eng, json), "", false),
+            },
+        }
+    }
+}
+
+/// Runs a piped or batch multi-line REPL transcript over [stdin_text] via `MultiLineBuffer`.
+run_repl_session_core(
+    tool: Utf8String,
+    stdin_text: Utf8String,
+    is_zedsh: bool,
+    init_interp: bool,
+    batch: bool,
+    json: bool,
+) -> ReplTtyOutcome {
+    if str_trim(stdin_text) == "" {
+        b = if json { "{\"tool\":\"" ++ tool ++ "\",\"mode\":\"repl\",\"ok\":true}\n" } else if batch {
+            ""
+        } else { repl_welcome_banner(tool) };
+        ReplTtyOutcome(exit_code: 0, stdout: b, stderr: "")
+    } else {
+        raw_lines = stdin_text.split("\n");
+        st = loop i {
+            initial .mlb = multi_line_buffer_new();
+            initial .lst = repl_live_state_new(init_interp);
+            initial .out = "";
+            initial .err = "";
+            initial .quit = false;
+            while i < raw_lines.len && err == "" && !quit;
+            rln = raw_lines[i];
+            clean = if rln.byte_len > 0 && rln.byte_at(rln.byte_len - 1) == TTY_K[#crByte] {
+                tty_slice(rln, 0, rln.byte_len - 1)
+            } else { rln };
+            (mlb2, status) = multi_line_buffer_push_line(mlb, clean);
+            mlb' = mlb2;
+            match status {
+                #incomplete -> {},
+                #complete(chunk) -> if chunk != "" {
+                    (l2, o2, e2, q2) = step_repl_live_chunk(tool, is_zedsh, json, lst, chunk);
+                    (lst', out', err', quit') = (l2, out ++ o2, e2, q2);
+                },
+            };
+        };
+        (fo, fe) = if st.err != "" || st.quit { (st.out, st.err) } else {
+            (_, tail) = multi_line_buffer_flush_eof(st.mlb);
+            match tail {
+                #none -> (st.out, st.err),
+                chunk -> {
+                    (_, o2, e2, _) = step_repl_live_chunk(tool, is_zedsh, json, st.lst, chunk);
+                    (st.out ++ o2, e2)
+                },
+            }
+        };
+        if fe != "" then ReplTtyOutcome(exit_code: 1, stdout: "", stderr: fe) else ReplTtyOutcome(
+            exit_code: 0,
+            stdout: fo,
+            stderr: "",
+        )
+    }
+}
+
+/// Live OS TTY wrappers backed by `mcp_tty_bridge.c` (`s1_tty_*`).
+os_repl_tty_is_live() -> bool = tty_unwrap_i64(c_repl_tty_is_tty(), 0) == 1;
+
+local os_repl_enter_raw() -> bool = os_repl_tty_is_live() && tty_unwrap_i64(c_repl_tty_enter_raw(), -1) == 0;
+
+local os_repl_leave_raw() -> () {
+    _ = tty_unwrap_i64(c_repl_tty_leave_raw(), 0);
+    ()
+}
+
+/// Queries live terminal width via `s1_tty_cols()`, falling back to `80`.
+os_repl_tty_cols() -> int {
+    if !os_repl_tty_is_live() { TTY_K[#defaultCols] } else {
+        c = tty_unwrap_i64(c_repl_tty_cols(), TTY_K[#defaultCols]);
+        if c > 0 then c else TTY_K[#defaultCols]
+    }
+}
+
+local os_repl_read_byte() -> int = tty_unwrap_i64(c_repl_tty_read_byte(), -1);
+
+/// Writes UTF-8 [s] directly to `stdout` via `s1_tty_write_stdout` with deterministic cleanup.
+os_repl_write_stdout(s: Utf8String) -> () {
+    n = s.byte_len;
+    if n > 0 {
+        buf = tty_unwrap_i64(c_repl_malloc(tty_clamp_i64(n)), 0);
+        if buf > 0 {
+            if buf <= REPL_I64_MAX - n {
+                ok = loop i {
+                    initial .good = true;
+                    while i < n && good;
+                    good' = tty_unwrap_i64(
+                        c_repl_memset(tty_clamp_i64(buf + i), tty_clamp_u8(s.byte_at(i)), 1),
+                        0,
+                    )
+                        != 0;
+                }.good;
+                if ok {
+                    _ = tty_unwrap_i64(c_repl_tty_write_stdout(buf, tty_clamp_i64(n)), -1);
+                };
+            };
+            _ = tty_ignore_u(c_repl_free(buf));
+        };
+    };
+    ()
+}
+
+/// Returns live OS [ReplTtyIo] backed by `mcp_tty_bridge.c` (`s1_tty_*`).
+os_repl_tty_io() -> ReplTtyIo = ReplTtyIo(
+    is_tty: os_repl_tty_is_live,
+    enter_raw: os_repl_enter_raw,
+    leave_raw: os_repl_leave_raw,
+    term_cols: os_repl_tty_cols,
+    read_byte: os_repl_read_byte,
+    write_stdout: os_repl_write_stdout,
+);
+
+/// Returns a pure headless [ReplTtyIo] (`is_tty = false`, zero side effects).
+repl_tty_headless() -> ReplTtyIo = ReplTtyIo(
+    is_tty: () -> false,
+    enter_raw: () -> false,
+    leave_raw: () -> (),
+    term_cols: () -> TTY_K[#defaultCols],
+    read_byte: () -> -1,
+    write_stdout: _s -> (),
+);
+
+local repl_tty_apply_key(
+    tool: Utf8String,
+    is_zedsh: bool,
+    ed: ReplEditor,
+    lst: ReplLiveState,
+    frame: ReplRenderFrame,
+    prompt: Utf8String,
+    cont_prompt: Utf8String,
+    cols: int,
+    key: ReplKey,
+) -> (ReplEditor, ReplLiveState, ReplRenderFrame, Utf8String, bool) = if key is #keyNone {
+    (ed, lst, frame, "", false)
+} else {
+    (ed1, act) = repl_editor_step(ed, key);
+    match act {
+        (#cont | #clearScreen) -> {
+            fr1 = render_repl_tty_frame(ed1, prompt, cont_prompt, cols, frame.cursor_vrow);
+            (ed1, lst, fr1, fr1.ansi, false)
+        },
+        #cancel -> {
+            fin = repl_finish_frame_ansi(frame) ++ "^C\r\n";
+            fr1 = render_repl_tty_frame(ed1, prompt, cont_prompt, cols, 0);
+            (ed1, lst, fr1, fin ++ fr1.ansi, false)
+        },
+        #eof -> (ed1, lst, frame, repl_finish_frame_ansi(frame), true),
+        #submit(chunk) -> {
+            fin = repl_finish_frame_ansi(frame);
+            if chunk == "" {
+                fr1 = render_repl_tty_frame(ed1, prompt, cont_prompt, cols, 0);
+                (ed1, lst, fr1, fin ++ fr1.ansi, false)
+            } else {
+                (lst1, out_s, err_s, quit) = step_repl_live_chunk(tool, is_zedsh, false, lst, chunk);
+                payload = out_s ++ err_s;
+                if quit { (ed1, lst1, frame, fin ++ payload, true) } else {
+                    fr1 = render_repl_tty_frame(ed1, prompt, cont_prompt, cols, 0);
+                    (ed1, lst1, fr1, fin ++ payload ++ fr1.ansi, false)
+                }
+            }
+        },
+    }
+};
+
+/// Executes the live raw-mode interactive REPL loop against [io], always restoring terminal attributes.
+run_repl_tty_loop(tool: Utf8String, is_zedsh: bool, init_interp: bool, io: ReplTtyIo) -> ReplTtyOutcome {
+    is_tty_fn = io.is_tty;
+    enter_fn = io.enter_raw;
+    leave_fn = io.leave_raw;
+    cols_fn = io.term_cols;
+    read_fn = io.read_byte;
+    write_fn = io.write_stdout;
+    if !is_tty_fn() || !enter_fn() {
+        ReplTtyOutcome(exit_code: 1, stdout: "", stderr: "Error: interactive TTY unavailable\n")
+    } else {
+        (prompt, cont_prompt) = (tool ++ "> ", if is_zedsh then ".....> " else "....> ");
+        ed0 = repl_editor_new([]);
+        fr0 = render_repl_tty_frame(ed0, prompt, cont_prompt, cols_fn(), 0);
+        _ = write_fn(repl_welcome_banner(tool) ++ fr0.ansi);
+        _ = loop {
+            initial .ed = ed0;
+            initial .lst = repl_live_state_new(init_interp);
+            initial .dec = repl_key_decoder_new();
+            initial .fr = fr0;
+            initial .quit = false;
+            while !quit;
+            (dec1, k) = repl_key_decode_byte(dec, read_fn());
+            dec' = dec1;
+            (ed1, lst1, fr1, co, q) = repl_tty_apply_key(
+                tool,
+                is_zedsh,
+                ed,
+                lst,
+                fr,
+                prompt,
+                cont_prompt,
+                cols_fn(),
+                k,
+            );
+            if co != "" {
+                _ = write_fn(co);
+            };
+            (ed', lst', fr', quit') = (ed1, lst1, fr1, q);
+        };
+        _ = leave_fn();
+        ReplTtyOutcome(exit_code: 0, stdout: "", stderr: "")
+    }
+}
+
+/// Runs the interactive raw-mode REPL state machine over scripted terminal [raw_bytes] at width [cols].
+run_repl_tty_scripted(tool: Utf8String, is_zedsh: bool, cols: int, raw_bytes: [int]) -> (
+    ReplTtyOutcome,
+    Utf8String,
+) {
+    (prompt, cont_prompt) = (tool ++ "> ", if is_zedsh then ".....> " else "....> ");
+    ed0 = repl_editor_new([]);
+    fr0 = render_repl_tty_frame(ed0, prompt, cont_prompt, cols, 0);
+    st = loop i {
+        initial .ed = ed0;
+        initial .lst = repl_live_state_new(false);
+        initial .dec = repl_key_decoder_new();
+        initial .fr = fr0;
+        initial .out = repl_welcome_banner(tool) ++ fr0.ansi;
+        initial .quit = false;
+        while i < raw_bytes.len && !quit;
+        (dec1, k) = repl_key_decode_byte(dec, raw_bytes[i]);
+        dec' = dec1;
+        (ed1, lst1, fr1, co, q) = repl_tty_apply_key(
+            tool,
+            is_zedsh,
+            ed,
+            lst,
+            fr,
+            prompt,
+            cont_prompt,
+            cols,
+            k,
+        );
+        (ed', lst', fr', out', quit') = (ed1, lst1, fr1, out ++ co, q);
+    };
+    fin_out = if st.quit { st.out } else {
+        (_, tk) = repl_key_flush_pending(st.dec);
+        (_, _, _, co2, _) = repl_tty_apply_key(
+            tool,
+            is_zedsh,
+            st.ed,
+            st.lst,
+            st.fr,
+            prompt,
+            cont_prompt,
+            cols,
+            tk,
+        );
+        st.out ++ co2
+    };
+    (ReplTtyOutcome(exit_code: 0, stdout: "", stderr: ""), fin_out)
+}

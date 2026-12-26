@@ -93,6 +93,52 @@ int64_t s1_tty_rows(void) {
     return 24;
 }
 
+int64_t s1_tty_cols(void) {
+    if (!s1_tty_is_tty()) {
+        return 80;
+    }
+    HANDLE hout = GetStdHandle(STD_OUTPUT_HANDLE);
+    CONSOLE_SCREEN_BUFFER_INFO info;
+    if (hout != INVALID_HANDLE_VALUE && GetConsoleScreenBufferInfo(hout, &info)) {
+        int cols = (int)(info.srWindow.Right - info.srWindow.Left + 1);
+        if (cols > 0) {
+            return (int64_t)cols;
+        }
+    }
+    HANDLE herr = GetStdHandle(STD_ERROR_HANDLE);
+    if (herr != INVALID_HANDLE_VALUE && GetConsoleScreenBufferInfo(herr, &info)) {
+        int cols = (int)(info.srWindow.Right - info.srWindow.Left + 1);
+        if (cols > 0) {
+            return (int64_t)cols;
+        }
+    }
+    return 80;
+}
+
+int64_t s1_tty_write_stdout(const char *buf, int64_t len) {
+    if (buf == NULL || len <= 0) {
+        return 0;
+    }
+    HANDLE hout = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (hout == INVALID_HANDLE_VALUE) {
+        return -1;
+    }
+    int64_t off = 0;
+    while (off < len) {
+        int64_t rem = len - off;
+        DWORD chunk = rem > 0x7FFF0000 ? (DWORD)0x7FFF0000 : (DWORD)rem;
+        DWORD written = 0;
+        if (!WriteFile(hout, buf + off, chunk, &written, NULL)) {
+            return -1;
+        }
+        if (written == 0) {
+            break;
+        }
+        off += (int64_t)written;
+    }
+    return off;
+}
+
 int64_t s1_tty_write_stderr(const char *buf, int64_t len) {
     if (buf == NULL || len <= 0) {
         return 0;
@@ -217,6 +263,58 @@ int64_t s1_tty_rows(void) {
         }
         return 24;
     }
+}
+
+int64_t s1_tty_cols(void) {
+    if (!s1_tty_is_tty()) {
+        return 80;
+    }
+    struct winsize ws;
+    for (;;) {
+        if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0) {
+            if (ws.ws_col > 0) {
+                return (int64_t)ws.ws_col;
+            }
+            break;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        break;
+    }
+    for (;;) {
+        if (ioctl(STDERR_FILENO, TIOCGWINSZ, &ws) == 0) {
+            if (ws.ws_col > 0) {
+                return (int64_t)ws.ws_col;
+            }
+            return 80;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        return 80;
+    }
+}
+
+int64_t s1_tty_write_stdout(const char *buf, int64_t len) {
+    if (buf == NULL || len <= 0) {
+        return 0;
+    }
+    int64_t off = 0;
+    while (off < len) {
+        ssize_t n = write(STDOUT_FILENO, buf + off, (size_t)(len - off));
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return -1;
+        }
+        if (n == 0) {
+            break;
+        }
+        off += (int64_t)n;
+    }
+    return off;
 }
 
 int64_t s1_tty_write_stderr(const char *buf, int64_t len) {
