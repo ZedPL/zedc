@@ -1,0 +1,440 @@
+//! Unified ARM64 (`arm64_full`) optimization pipeline bridge wiring the `w95` NEON 128-bit SLP
+//! auto-vectorizer (`arm64_neon_fma_autovec`), `$O(N)` machine-word peepholes (`peephole_neon`,
+//! `arm64_neon_ldpstp_csel_opt`), and the 11-pass `arm64_opt_pipeline` (`PortCaps = []`).
+//!
+//! Enforces strict IEEE-754 `-ffp-contract=off` by default (explicit `@approx` opt-in required for
+//! `FMLA.2D`), PC-relative branch safety guards across peephole stages, fail-closed invalid-IR handling, and
+//! verbatim `@cryptosafe` preservation.
+
+PortCaps = [];
+
+import arm64_full.consts.{A64_ENC, A64_OP};
+import arm64_neon_fma_autovec.{
+    NeonAutoVecErr,
+    NeonDecKind,
+    SlpEmitResult,
+    SlpKernel,
+    SlpLoopSpec,
+    SlpPackPlan,
+    autovec_f64_kernel_4x,
+    autovec_slp_inner_loop,
+    dec_neon_autovec_word,
+    stream_has_fmla_2d,
+    verify_neon_autovec_stream,
+    words_to_le32_bytes,
+};
+import arm64_neon_ldpstp_csel_opt.{OptPassResult, arm64_opt_neon_ldpstp_csel};
+import arm64_opt_branch_csel_helpers.{arm64_decode_tbz_word};
+import arm64_opt_pipeline.{
+    Arm64OptPipelineConfig,
+    Arm64OptPipelineStats,
+    arm64_opt_pipeline_default_config,
+    arm64_opt_pipeline_empty_stats,
+    arm64_opt_pipeline_none_config,
+    arm64_opt_pipeline_run_with_cfg,
+    arm64_opt_pipeline_words,
+};
+import decode.{decode_word};
+import encode.{words_to_bytes};
+import ir.{IrFunc, validate_ir_func};
+import isa_tiers.{gi};
+import lower.{Arm64UnitImage, arm64_compile_cfg_fn};
+import peephole_neon.{
+    NeonKernelMatch,
+    arm64_peephole_words,
+    match_exact_neon_f64x2,
+    neon_stream_contains_fma,
+};
+
+/// Configuration controlling all bridged `arm64_full` optimization stages and strict-IEEE FMA policy.
+struct Arm64OptBridgeConfig {
+    pipe_cfg: Arm64OptPipelineConfig,
+    enable_w95_slp_autovec: bool,
+    enable_peephole_neon: bool,
+    enable_ldpstp_csel_madd: bool,
+    allow_approx_fma: bool,
+}
+
+/// Verified result of `w95` ARM64 NEON `.2d` SLP / 4-wide kernel auto-vectorization through the bridge.
+struct Arm64SlpBridgeResult {
+    vectorized: bool,
+    err: NeonAutoVecErr | #none,
+    words: [int],
+    bytes: [int],
+    plan: SlpPackPlan,
+    strict_ieee_ok: bool,
+    uses_fmla: bool,
+    fmul_2d_n: int,
+    fadd_2d_n: int,
+    fsub_2d_n: int,
+    fmla_2d_n: int,
+    ldp_q_n: int,
+    stp_q_n: int,
+    cryptosafe_skipped: bool,
+}
+
+/// Result of running the composed ARM64 machine-word peephole bridge with PC-rel and strict-IEEE guards.
+struct Arm64BridgePeepResult {
+    words: [int],
+    bytes: [int],
+    csel_madd_ldp_fused: int,
+    neon_vec_pairs: int,
+    peep_mov_zero: int,
+    peep_ldp_stp: int,
+    peep_cbz: int,
+    pipe_word_saved: int,
+    total_words_saved: int,
+    strict_ieee_ok: bool,
+    cryptosafe_skipped: bool,
+}
+
+/// End-to-end result of running the bridged ARM64 optimization pipeline on one Low-ZIR [IrFunc].
+struct Arm64BridgeIrResult {
+    opt_fn: IrFunc,
+    image: Arm64UnitImage,
+    pipe_stats: Arm64OptPipelineStats,
+    peep_saved: int,
+    w95_autovec_applied: bool,
+    w95_uses_fmla: bool,
+    w95_lanes: int,
+    w95_kernel: SlpKernel | #none,
+    strict_ieee_ok: bool,
+    cryptosafe_skipped: bool,
+    invalid_ir: bool,
+}
+
+/// Returns the canonical backend identifier for `arm64_full`.
+arm64_bridge_backend_id() -> Utf8String = "zed/backend/arm64_full";
+
+/// Returns the ordered canonical pipeline stages wired through `arm64_opt_pipeline_bridge`.
+arm64_bridge_pipeline_stages() -> [Utf8String] = [
+    "arm64_opt_pipeline",
+    "arm64_neon_fma_autovec",
+    "arm64_neon_ldpstp_csel_opt",
+    "peephole_neon",
+];
+
+/// Returns the strict IEEE-754 (`-ffp-contract=off`) ARM64 bridge configuration with all stages enabled.
+arm64_bridge_config_strict() -> Arm64OptBridgeConfig = Arm64OptBridgeConfig(
+    pipe_cfg: arm64_opt_pipeline_default_config() with { allow_fp_fma_approx = false },
+    enable_w95_slp_autovec: true,
+    enable_peephole_neon: true,
+    enable_ldpstp_csel_madd: true,
+    allow_approx_fma: false,
+);
+
+/// Returns the explicit `@approx` ARM64 bridge configuration permitting NEON `FMLA.2D` contraction.
+arm64_bridge_config_approx() -> Arm64OptBridgeConfig = Arm64OptBridgeConfig(
+    pipe_cfg: arm64_opt_pipeline_default_config() with { allow_fp_fma_approx = true },
+    enable_w95_slp_autovec: true,
+    enable_peephole_neon: true,
+    enable_ldpstp_csel_madd: true,
+    allow_approx_fma: true,
+);
+
+/// Returns a baseline ARM64 bridge configuration with all optional optimization stages disabled.
+arm64_bridge_config_baseline() -> Arm64OptBridgeConfig = Arm64OptBridgeConfig(
+    pipe_cfg: arm64_opt_pipeline_none_config(),
+    enable_w95_slp_autovec: false,
+    enable_peephole_neon: false,
+    enable_ldpstp_csel_madd: false,
+    allow_approx_fma: false,
+);
+
+local empty_plan() -> SlpPackPlan = SlpPackPlan(
+    kernel: #fmulMap,
+    lanes: 0,
+    use_fmla: false,
+    fmul_n: 0,
+    fadd_n: 0,
+    fmla_n: 0,
+    ldp_q_n: 0,
+    stp_q_n: 0,
+    scalar_tail: 0,
+);
+
+local mk_slp_err(err: NeonAutoVecErr, cs: bool) -> Arm64SlpBridgeResult = Arm64SlpBridgeResult(
+    vectorized: false,
+    err:,
+    words: [],
+    bytes: [],
+    plan: empty_plan(),
+    strict_ieee_ok: true,
+    uses_fmla: false,
+    fmul_2d_n: 0,
+    fadd_2d_n: 0,
+    fsub_2d_n: 0,
+    fmla_2d_n: 0,
+    ldp_q_n: 0,
+    stp_q_n: 0,
+    cryptosafe_skipped: cs,
+);
+
+local count_neon_kind(words: [int], want: NeonDecKind) -> int = loop i {
+    initial .n = 0;
+    while i < words.len;
+    .n' = n + if dec_neon_autovec_word(gi(words, i, -1)).kind == want { 1 } else { 0 };
+}.n;
+
+local finish_slp_bridge(res: SlpEmitResult, eff_approx: bool) -> Arm64SlpBridgeResult {
+    ok = res.strict_ieee_ok && verify_neon_autovec_stream(res.words, res.bytes, eff_approx);
+    has_fma = stream_has_fmla_2d(res.words);
+    if !ok || !eff_approx && has_fma { mk_slp_err(#strictFpContractForbidden, false) } else {
+        Arm64SlpBridgeResult(
+            vectorized: true,
+            err: #none,
+            words: res.words,
+            bytes: res.bytes,
+            plan: res.plan,
+            strict_ieee_ok: ok,
+            uses_fmla: has_fma,
+            fmul_2d_n: count_neon_kind(res.words, #fmul2d),
+            fadd_2d_n: count_neon_kind(res.words, #fadd2d),
+            fsub_2d_n: count_neon_kind(res.words, #fsub2d),
+            fmla_2d_n: count_neon_kind(res.words, #fmla2d),
+            ldp_q_n: count_neon_kind(res.words, #ldpQ),
+            stp_q_n: count_neon_kind(res.words, #stpQ),
+            cryptosafe_skipped: false,
+        )
+    }
+}
+
+/// Runs `w95` `arm64_neon_fma_autovec.autovec_slp_inner_loop` through the bridge with strict-IEEE gating.
+///
+/// Forces non-contracting `FMUL.2D + FADD.2D` unless BOTH [spec.allow_approx] and [cfg.allow_approx_fma] are
+/// true, skips `@cryptosafe` fail-closed, and verifies LE32 + decoder round-trip integrity.
+arm64_bridge_slp_autovec(spec: SlpLoopSpec, cfg: Arm64OptBridgeConfig) -> Arm64SlpBridgeResult {
+    if spec.is_cryptosafe { mk_slp_err(#cryptosafeSkipped, true) } else if !cfg.enable_w95_slp_autovec {
+        mk_slp_err(#noSlpBundle, false)
+    } else {
+        eff_approx = spec.allow_approx && cfg.allow_approx_fma;
+        eff_spec = spec with { allow_approx = eff_approx };
+        match autovec_slp_inner_loop(eff_spec) {
+            (err is NeonAutoVecErr) -> mk_slp_err(err, err == #cryptosafeSkipped),
+            (res is SlpEmitResult) -> finish_slp_bridge(res, eff_approx),
+        }
+    }
+}
+
+/// Runs `w95` 4-wide (`ldp q`/`stp q`) AXPY or dot-product NEON kernel lowering through the bridge.
+arm64_bridge_f64_kernel_4x(
+    is_dot: bool,
+    base_a: int,
+    base_b: int,
+    aux_v: int,
+    cnt_reg: int,
+    allow_approx: bool,
+    is_cryptosafe: bool,
+    isa_features: int,
+    cfg: Arm64OptBridgeConfig,
+) -> Arm64SlpBridgeResult {
+    if is_cryptosafe { mk_slp_err(#cryptosafeSkipped, true) } else if !cfg.enable_w95_slp_autovec {
+        mk_slp_err(#noSlpBundle, false)
+    } else {
+        eff_approx = allow_approx && cfg.allow_approx_fma;
+        match autovec_f64_kernel_4x(is_dot, base_a, base_b, aux_v, cnt_reg, eff_approx, false, isa_features) {
+            (err is NeonAutoVecErr) -> mk_slp_err(err, err == #cryptosafeSkipped),
+            (res is SlpEmitResult) -> finish_slp_bridge(res, eff_approx),
+        }
+    }
+}
+
+/// Checks for PC-relative instructions outside `{B, B.cond}` (`CBZ`/`CBNZ`/`TBZ`/`TBNZ`/`BL`/`ADR`/`ADRP`).
+local has_pcrel_for_opt_pass(words: [int], allow_cbz: bool) -> bool = loop i {
+    initial .hit = false;
+    while i < words.len && !hit;
+    w = gi(words, i, -1);
+    op = decode_word(w).op;
+    (is_tbz, _, _, _, _) = arm64_decode_tbz_word(w);
+    is_cbz = op == A64_OP[#cbz] || op == A64_OP[#cbnz];
+    is_other = op == A64_OP[#bl] || op == A64_OP[#adr] || op == A64_OP[#adrp];
+    .hit' = is_tbz || is_other || !allow_cbz && is_cbz;
+}.hit;
+
+/// Checks for `BL`/`ADR`/`ADRP` instructions that cannot be safely shifted without relocation updates.
+local has_bl_or_adr(words: [int]) -> bool = loop i {
+    initial .hit = false;
+    while i < words.len && !hit;
+    op = decode_word(gi(words, i, -1)).op;
+    .hit' = op == A64_OP[#bl] || op == A64_OP[#adr] || op == A64_OP[#adrp];
+}.hit;
+
+local has_any_fma(words: [int]) -> bool = stream_has_fmla_2d(words) || neon_stream_contains_fma(words);
+
+local sum_opt_fusions(r: OptPassResult) -> int = r.ldp_fused
+    + r.stp_fused
+    + r.csel_fused
+    + r.madd_fused
+    + r.msub_fused;
+
+/// Runs the composed ARM64 machine-word peephole bridge: `arm64_neon_ldpstp_csel_opt` -> `peephole_neon` ->
+/// `arm64_opt_pipeline_words`.
+///
+/// Skips `@cryptosafe` verbatim, gates each stage on PC-relative branch safety, and rejects any unexpected
+/// FMA contraction when `!cfg.allow_approx_fma`.
+arm64_bridge_peephole_words(
+    words: [int],
+    cryptosafe: bool,
+    cfg: Arm64OptBridgeConfig,
+) -> Arm64BridgePeepResult {
+    if cryptosafe {
+        Arm64BridgePeepResult(
+            words:,
+            bytes: words_to_bytes(words),
+            csel_madd_ldp_fused: 0,
+            neon_vec_pairs: 0,
+            peep_mov_zero: 0,
+            peep_ldp_stp: 0,
+            peep_cbz: 0,
+            pipe_word_saved: 0,
+            total_words_saved: 0,
+            strict_ieee_ok: cfg.allow_approx_fma || !has_any_fma(words),
+            cryptosafe_skipped: true,
+        )
+    } else {
+        orig_n = words.len;
+        orig_fma = has_any_fma(words);
+        (w1, cm_f, nv_p) = if cfg.enable_ldpstp_csel_madd && !has_pcrel_for_opt_pass(words, false) {
+            r1 = arm64_opt_neon_ldpstp_csel(words, false);
+            fma_bad = !cfg.allow_approx_fma && !orig_fma && has_any_fma(r1.words);
+            if fma_bad { (words, 0, 0) } else { (r1.words, sum_opt_fusions(r1), r1.neon_vec_pairs) }
+        } else { (words, 0, 0) };
+        (w2, pmz, pls, pcbz) = if cfg.enable_peephole_neon && !has_pcrel_for_opt_pass(w1, true) {
+            r2 = arm64_peephole_words(w1, false);
+            fma_bad = !cfg.allow_approx_fma && !orig_fma && has_any_fma(r2.words);
+            if fma_bad { (w1, 0, 0, 0) } else {
+                (r2.words, r2.stats.mov + r2.stats.add_sub_zero, r2.stats.ldp + r2.stats.stp, r2.stats.cbz)
+            }
+        } else { (w1, 0, 0, 0) };
+        (w3, p_sv) = if !has_bl_or_adr(w2) {
+            r3 = arm64_opt_pipeline_words(w2, false, cfg.pipe_cfg);
+            fma_bad = !cfg.allow_approx_fma && !orig_fma && has_any_fma(r3.words);
+            if fma_bad { (w2, 0) } else { (r3.words, r3.total_words_saved) }
+        } else { (w2, 0) };
+        saved = if orig_n > w3.len { orig_n - w3.len } else { 0 };
+        Arm64BridgePeepResult(
+            words: w3,
+            bytes: words_to_le32_bytes(w3),
+            csel_madd_ldp_fused: cm_f,
+            neon_vec_pairs: nv_p,
+            peep_mov_zero: pmz,
+            peep_ldp_stp: pls,
+            peep_cbz: pcbz,
+            pipe_word_saved: p_sv,
+            total_words_saved: saved,
+            strict_ieee_ok: cfg.allow_approx_fma || !has_any_fma(w3),
+            cryptosafe_skipped: false,
+        )
+    }
+}
+
+local calc_rodata_base(word_count: int) -> int = (word_count * A64_ENC[#insn_bytes] + A64_ENC[#imm12_mask])
+    div A64_ENC[#page_size]
+    * A64_ENC[#page_size];
+
+local replace_img(img: Arm64UnitImage, words: [int], bytes: [int], clear_relocs: bool) -> Arm64UnitImage {
+    e: [int] = [];
+    if clear_relocs {
+        img with {
+            words = words,
+            code = bytes,
+            rodata_base = calc_rodata_base(words.len),
+            reloc_offs = e,
+            reloc_kinds = e,
+            reloc_syms = e,
+            reloc_addends = e,
+            patch_offs = e,
+            patch_is_bl = e,
+        }
+    } else { img with { words = words, code = bytes, rodata_base = calc_rodata_base(words.len) } }
+}
+
+local try_w95_ir_autovec(fn: IrFunc, cfg: Arm64OptBridgeConfig) -> Arm64SlpBridgeResult
+    | #none = if !cfg.enable_w95_slp_autovec { #none } else {
+    match match_exact_neon_f64x2(fn, !cfg.allow_approx_fma) {
+        (m is NeonKernelMatch) -> if m.kind == #dotF64 {
+            arm64_bridge_f64_kernel_4x(true, 0, 1, 0, 2, cfg.allow_approx_fma, false, fn.host_feats, cfg)
+        } else if m.kind == #axpyF64 {
+            arm64_bridge_f64_kernel_4x(false, 1, 0, 0, 2, cfg.allow_approx_fma, false, fn.host_feats, cfg)
+        } else { #none },
+        _ -> #none,
+    }
+};
+
+local mk_ir_res(
+    opt_fn: IrFunc,
+    image: Arm64UnitImage,
+    pipe_stats: Arm64OptPipelineStats,
+    peep_saved: int,
+    w95_ok: bool,
+    w95_fma: bool,
+    w95_lanes: int,
+    w95_kernel: SlpKernel | #none,
+    strict_ieee_ok: bool,
+    cryptosafe_skipped: bool,
+    invalid_ir: bool,
+) -> Arm64BridgeIrResult = Arm64BridgeIrResult(
+    opt_fn:,
+    image:,
+    pipe_stats:,
+    peep_saved:,
+    w95_autovec_applied: w95_ok,
+    w95_uses_fmla: w95_fma,
+    w95_lanes:,
+    w95_kernel:,
+    strict_ieee_ok:,
+    cryptosafe_skipped:,
+    invalid_ir:,
+);
+
+/// Compiles and optimizes Low-ZIR [fn] through the bridged `arm64_full` pipeline (`arm64_opt_pipeline` +
+/// `w95` NEON 4-wide auto-vectorizer + `peephole_neon`/`arm64_neon_ldpstp_csel_opt`).
+///
+/// Strictly skips `@cryptosafe` functions verbatim and fails closed on invalid IR.
+arm64_bridge_compile_and_opt_ir(fn: IrFunc, cfg: Arm64OptBridgeConfig) -> Arm64BridgeIrResult {
+    if validate_ir_func(fn) != 0 {
+        b = arm64_compile_cfg_fn(fn);
+        st = arm64_opt_pipeline_empty_stats(false, true, b.words.len, b.words.len);
+        mk_ir_res(fn, b, st, 0, false, false, 0, #none, true, false, true)
+    } else if fn.cryptosafe {
+        b = arm64_compile_cfg_fn(fn);
+        st = arm64_opt_pipeline_empty_stats(true, false, b.words.len, b.words.len);
+        mk_ir_res(fn, b, st, 0, false, false, 0, #none, true, true, false)
+    } else {
+        pr = arm64_opt_pipeline_run_with_cfg(
+            fn,
+            cfg.pipe_cfg with { allow_fp_fma_approx = cfg.allow_approx_fma },
+        );
+        match try_w95_ir_autovec(pr.opt_fn, cfg) {
+            (vr is Arm64SlpBridgeResult) -> if vr.vectorized && vr.strict_ieee_ok {
+                img_v = replace_img(pr.image, vr.words, vr.bytes, true);
+                mk_ir_res(
+                    pr.opt_fn,
+                    img_v,
+                    pr.stats,
+                    0,
+                    true,
+                    vr.uses_fmla,
+                    vr.plan.lanes,
+                    vr.plan.kernel,
+                    vr.strict_ieee_ok,
+                    false,
+                    false,
+                )
+            } else {
+                si_ok = cfg.allow_approx_fma || !has_any_fma(pr.image.words);
+                mk_ir_res(pr.opt_fn, pr.image, pr.stats, 0, false, false, 0, #none, si_ok, false, false)
+            },
+            #none -> {
+                rf = pr.image.status == 0 && pr.image.reloc_offs.len == 0 && pr.image.patch_offs.len == 0;
+                (img_f, ps, si_ok) = if rf {
+                    pp = arm64_bridge_peephole_words(pr.image.words, false, cfg);
+                    if pp.total_words_saved > 0 && pp.strict_ieee_ok {
+                        (replace_img(pr.image, pp.words, pp.bytes, false), pp.total_words_saved, true)
+                    } else { (pr.image, 0, pp.strict_ieee_ok) }
+                } else { (pr.image, 0, cfg.allow_approx_fma || !has_any_fma(pr.image.words)) };
+                mk_ir_res(pr.opt_fn, img_f, pr.stats, ps, false, false, 0, #none, si_ok, false, false)
+            },
+        }
+    }
+}

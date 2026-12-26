@@ -1,0 +1,472 @@
+//! Unified RISC-V 64 (`riscv64_full`) optimization pipeline bridge wiring the `w95` RVV 1.0 / `Zba` / `Zbb`
+//! auto-vectorizer & folder (`rv64_rvv_zba_zbb_autovec`), Zba/Zbb loop peepholes (`rv64_zba_zbb_loop_peep`,
+//! `rv64_v11_zba_zbb_loop_opt`, `peephole_rvv`), exact-SSA RVV IR lowering (`peephole_rvv.RvIrFunc`), and
+//! verified ELF64 `EM_RISCV` emission (`elf64_rv64`) (`PortCaps = []`).
+//!
+//! Translates canonical `isa_tiers` feature masks (`feat_zba=64`, `feat_zbb=128`, `feat_rvv10=1024`) to
+//! `peephole_rvv` masks, enforces strict IEEE-754 `-ffp-contract=off` by default, guards branch/relocation
+//! offsets fail-closed, and skips `@cryptosafe` functions verbatim.
+
+PortCaps = [];
+
+import riscv64_full.elf64_rv64.{elf64_rv64_emit_object, mk_rv64_elf_input, verify_rv64_elf64_obj};
+import riscv64_full.elf64_rv64_relocs.{Rv64UnitImage, gi};
+import riscv64_full.isa_tiers as rv_isa;
+import riscv64_full.peephole_rvv as prv;
+import riscv64_full.peephole_rvv_helpers.{RV_FEAT, Rv64PeepStats};
+import riscv64_full.rv64_rvv_zba_zbb_autovec as rv_av;
+import riscv64_full.rv64_v11_zba_zbb_loop_opt as rv_v11;
+import riscv64_full.rv64_zba_zbb_loop_peep as rv_lp;
+
+/// Configuration governing all bridged `riscv64_full` optimization stages and strict-IEEE FMA policy.
+struct Rv64OptBridgeConfig {
+    feat_mask: int,
+    enable_w95_rvv_autovec: bool,
+    enable_loop_peep: bool,
+    enable_v11_opt: bool,
+    enable_peephole_rvv: bool,
+    allow_fma_contract: bool,
+}
+
+/// Decoded RVV/Zba instruction counts for one `w95` auto-vectorized kernel stream.
+struct Rv64AutovecCounts {
+    vsetvli: int,
+    vle64: int,
+    vse64: int,
+    vfadd: int,
+    vfmul: int,
+    vfmacc: int,
+    sh3add: int,
+}
+
+/// Verified output of `w95` RVV 1.0 + `Zba` `f64` inner-loop auto-vectorization through the bridge.
+struct Rv64AutovecBridgeResult {
+    vectorized: bool,
+    reject: rv_av.RvVecReject,
+    words: [int],
+    bytes: [int],
+    vtypei: int,
+    uses_zba_stride: bool,
+    uses_fma: bool,
+    strict_ieee_ok: bool,
+    roundtrip_ok: bool,
+    counts: Rv64AutovecCounts,
+    skipped_cryptosafe: bool,
+}
+
+/// Result of branch-safe `w95` Zba/Zbb `[RvInst]` folding through the bridge.
+struct Rv64W95FoldBridgeResult {
+    insts: [rv_av.RvInst],
+    words: [int],
+    bytes: [int],
+    stats: rv_av.RvZbaZbbStats,
+    blocked_by_branch: bool,
+    roundtrip_ok: bool,
+}
+
+/// Aggregated rewrite telemetry across the composed Zba/Zbb/RVV peephole pipeline.
+struct Rv64PeepBridgeStats { zba: int, zbb: int, br_nc: int, relocs: int, saved: int }
+
+/// Result of running the composed RV64 Zba/Zbb/RVV machine-word peephole bridge.
+struct Rv64BridgePeepResult {
+    words: [int],
+    bytes: [int],
+    reloc_offs: [int],
+    stats: Rv64PeepBridgeStats,
+    strict_ieee_ok: bool,
+    skipped_cryptosafe: bool,
+}
+
+/// Result of optimizing an [Rv64UnitImage] through the composed Zba/Zbb/RVV bridge.
+struct Rv64BridgeUnitResult {
+    unit: Rv64UnitImage,
+    stats: Rv64PeepBridgeStats,
+    strict_ieee_ok: bool,
+    skipped_cryptosafe: bool,
+}
+
+/// End-to-end result of lowering exact-SSA [prv.RvIrFunc] + unit optimization through the bridge.
+struct Rv64BridgeIrResult {
+    unit: Rv64UnitImage,
+    peep_stats: Rv64PeepBridgeStats,
+    e_flags: int,
+    rvv_ir_applied: bool,
+    rvv_uses_fma: bool,
+    strict_ieee_ok: bool,
+    skipped_cryptosafe: bool,
+}
+
+/// Returns the canonical backend identifier for `riscv64_full`.
+rv64_opt_bridge_backend_id() -> Utf8String = "zed/backend/riscv64_full";
+
+/// Returns the ordered canonical pipeline stages wired through `rv64_opt_pipeline_bridge`.
+rv64_opt_bridge_pipeline_stages() -> [Utf8String] = [
+    "rv64_rvv_zba_zbb_autovec",
+    "rv64_zba_zbb_loop_peep",
+    "rv64_v11_zba_zbb_loop_opt",
+    "peephole_rvv",
+    "elf64_rv64",
+];
+
+/// Converts canonical `isa_tiers` bitmask (`feat_zba=64`, `feat_zbb=128`, `feat_rvv10=1024`) to
+/// `peephole_rvv_helpers.RV_FEAT` (`#rv64gc=1`, `#zba=2`, `#rvv10=4`, `#zbb=8`).
+rv64_isa_feats_to_peep_feats(isa_feats: int) -> int {
+    m0 = RV_FEAT[#rv64gc];
+    m1 = if rv_isa.tier_has_features(isa_feats, rv_isa.feat_zba()) { bitOr(m0, RV_FEAT[#zba]) } else { m0 };
+    m2 = if rv_isa.tier_has_features(isa_feats, rv_isa.feat_zbb()) { bitOr(m1, RV_FEAT[#zbb]) } else { m1 };
+    if rv_isa.tier_has_features(isa_feats, rv_isa.feat_rvv10()) { bitOr(m2, RV_FEAT[#rvv10]) } else { m2 }
+}
+
+local mk_cfg(feat_mask: int, allow_fma_contract: bool) -> Rv64OptBridgeConfig = Rv64OptBridgeConfig(
+    feat_mask:,
+    enable_w95_rvv_autovec: true,
+    enable_loop_peep: true,
+    enable_v11_opt: true,
+    enable_peephole_rvv: true,
+    allow_fma_contract:,
+);
+
+/// Baseline RV64GC configuration (Zba/Zbb/RVV absent in feature mask).
+rv64_opt_bridge_config_rv64gc() -> Rv64OptBridgeConfig = mk_cfg(rv_isa.tier_rv64gc(), false);
+
+/// RV64GC + Zba + Zbb configuration with strict IEEE-754 non-contraction.
+rv64_opt_bridge_config_zba_zbb() -> Rv64OptBridgeConfig = mk_cfg(rv_isa.tier_rv64gc_zba_zbb(), false);
+
+/// Full RV64GCV (`RV64GC` + `Zba` + `Zbb` + `Zbs` + `Zkt` + `RVV 1.0`) strict IEEE-754 configuration.
+rv64_opt_bridge_config_gcv_strict() -> Rv64OptBridgeConfig = mk_cfg(rv_isa.tier_rv64gcv(), false);
+
+/// Full RV64GCV configuration permitting explicit `@approx` RVV `vfmacc.vv` contraction.
+rv64_opt_bridge_config_gcv_approx() -> Rv64OptBridgeConfig = mk_cfg(rv_isa.tier_rv64gcv(), true);
+
+local z_cnt() -> Rv64AutovecCounts = Rv64AutovecCounts(
+    vsetvli: 0,
+    vle64: 0,
+    vse64: 0,
+    vfadd: 0,
+    vfmul: 0,
+    vfmacc: 0,
+    sh3add: 0,
+);
+
+local z_ps() -> Rv64PeepBridgeStats = Rv64PeepBridgeStats(zba: 0, zbb: 0, br_nc: 0, relocs: 0, saved: 0);
+
+local count_rv_op(ws: [int], target: rv_av.RvOp) -> int = loop i {
+    initial .n = 0;
+    while i < ws.len;
+    n' = match rv_av.rv64_dec_word(gi(ws, i, 0)) {
+        #unknownWord -> n,
+        d -> if d.op == target { n + 1 } else { n },
+    };
+}.n;
+
+local all_rv_rt(ws: [int], bs: [int]) -> bool {
+    if bs.len != ws.len * 4 { false } else {
+        dec_ws = rv_av.rv64_le32_to_words(bs);
+        dec_ws.len == ws.len
+            && loop i {
+                initial .ok = true;
+                while i < ws.len && ok;
+                w = gi(ws, i, -1);
+                rt = match rv_av.rv64_dec_word(w) {
+                    #unknownWord -> false,
+                    d -> match rv_av.rv64_enc_inst(d) { #enc32(rw) -> rw == w, #encErr(_) -> false },
+                };
+                ok' = rt && gi(dec_ws, i, -2) == w;
+            }.ok
+    }
+}
+
+local mk_av_rej(reject: rv_av.RvVecReject, cs: bool) -> Rv64AutovecBridgeResult = Rv64AutovecBridgeResult(
+    vectorized: false,
+    reject:,
+    words: [],
+    bytes: [],
+    vtypei: 0,
+    uses_zba_stride: false,
+    uses_fma: false,
+    strict_ieee_ok: true,
+    roundtrip_ok: true,
+    counts: z_cnt(),
+    skipped_cryptosafe: cs,
+);
+
+/// Runs `w95` `rv64_rvv_zba_zbb_autovec.rv64_autovec_loop` through the bridge with strict-IEEE and round-trip
+/// verification.
+rv64_bridge_autovec_loop(spec: rv_av.RvLoopSpec, cfg: Rv64OptBridgeConfig) -> Rv64AutovecBridgeResult {
+    if spec.is_cryptosafe { mk_av_rej(#cryptosafeSkipped, true) } else if !cfg.enable_w95_rvv_autovec {
+        mk_av_rej(#missingRvv, false)
+    } else {
+        eff_fma = spec.allow_fma_contract && cfg.allow_fma_contract;
+        r = rv_av.rv64_autovec_loop(spec with { allow_fma_contract = eff_fma }, cfg.feat_mask);
+        if !r.vectorized { mk_av_rej(r.reject, r.skipped_cryptosafe) } else {
+            rt_ok = all_rv_rt(r.words, r.bytes);
+            has_fma = prv.rvv_stream_contains_fma(r.words);
+            si_ok = eff_fma || !has_fma;
+            if !rt_ok || !si_ok { mk_av_rej(#encodeFailed, false) } else {
+                cnts = Rv64AutovecCounts(
+                    vsetvli: count_rv_op(r.words, #vsetvli),
+                    vle64: count_rv_op(r.words, #vle64V),
+                    vse64: count_rv_op(r.words, #vse64V),
+                    vfadd: count_rv_op(r.words, #vfaddVv),
+                    vfmul: count_rv_op(r.words, #vfmulVv),
+                    vfmacc: count_rv_op(r.words, #vfmaccVv),
+                    sh3add: count_rv_op(r.words, #sh3add),
+                );
+                Rv64AutovecBridgeResult(
+                    vectorized: true,
+                    reject: #none,
+                    words: r.words,
+                    bytes: r.bytes,
+                    vtypei: r.vtypei,
+                    uses_zba_stride: r.uses_zba_stride,
+                    uses_fma: has_fma,
+                    strict_ieee_ok: si_ok,
+                    roundtrip_ok: rt_ok,
+                    counts: cnts,
+                    skipped_cryptosafe: false,
+                )
+            }
+        }
+    }
+}
+
+local has_ext_br(insts: [rv_av.RvInst]) -> bool = loop i {
+    initial .hit = false;
+    while i < insts.len && !hit;
+    ins = insts[i];
+    hit' = ins.op == #bne || (ins.op == #blt || ins.op == #bge) && ins.imm != 8;
+}.hit;
+
+/// Runs `w95` `rv64_fold_zba_zbb_insts` (`slli{1,2,3}+add -> sh{1,2,3}add`, Zbb `min`/`max`) guarded against
+/// external branches and `@cryptosafe`.
+rv64_bridge_fold_w95_insts(
+    insts: [rv_av.RvInst],
+    cfg: Rv64OptBridgeConfig,
+    is_cryptosafe: bool,
+) -> Rv64W95FoldBridgeResult {
+    blocked = !is_cryptosafe && has_ext_br(insts);
+    r = rv_av.rv64_fold_zba_zbb_insts(insts, if blocked { 0 } else { cfg.feat_mask }, is_cryptosafe);
+    bs = rv_av.rv64_words_to_le32(r.words);
+    Rv64W95FoldBridgeResult(
+        insts: r.insts,
+        words: r.words,
+        bytes: bs,
+        stats: r.stats,
+        blocked_by_branch: blocked,
+        roundtrip_ok: all_rv_rt(r.words, bs),
+    )
+}
+
+/// Lowers one scalar `Zba`/`Zbb` intrinsic (`sh{1,2,3}add`/`min`/`max`/`clz`/`cpop`) gated by [cfg].
+rv64_bridge_lower_intrinsic(
+    kind: rv_av.RvScalarIntrinsic,
+    rd: int,
+    rs1: int,
+    rs2: int,
+    cfg: Rv64OptBridgeConfig,
+    is_cryptosafe: bool,
+) -> rv_av.RvEncRes | #skippedCryptosafe | #missingFeature = rv_av.rv64_lower_zba_zbb_intrinsic(
+    kind,
+    rd,
+    rs1,
+    rs2,
+    cfg.feat_mask,
+    is_cryptosafe,
+);
+
+local lp_zbb(s: rv_lp.RvLoopPeepStats) -> int = s.zbb_bitcnt_fused
+    + s.zbb_minmax_fused
+    + s.zbb_rot_fused
+    + s.zbb_logic_fused;
+
+local v11_zbb(s: rv_v11.Rv64V11OptStats) -> int = s.zbb_andn_orn_fused
+    + s.zbb_min_max_fused
+    + s.zbb_rot_fused;
+
+local peep_nc(s: Rv64PeepStats) -> int = s.nop_elim + s.copy_fold + s.br_fuse + s.sd_ld_fwd + s.lui_cleanup;
+
+/// Runs the composed RV64 Zba/Zbb/RVV machine-word peephole bridge: `rv64_zba_zbb_loop_peep` ->
+/// `rv64_v11_zba_zbb_loop_opt` -> `peephole_rvv` (when relocation-free).
+rv64_bridge_peephole_words(
+    words: [int],
+    reloc_offs: [int],
+    cfg: Rv64OptBridgeConfig,
+    cryptosafe: bool,
+) -> Rv64BridgePeepResult {
+    if cryptosafe {
+        si = cfg.allow_fma_contract || !prv.rvv_stream_contains_fma(words);
+        Rv64BridgePeepResult(
+            words:,
+            bytes: rv_lp.rv64_peep_words_to_bytes(words),
+            reloc_offs:,
+            stats: z_ps(),
+            strict_ieee_ok: si,
+            skipped_cryptosafe: true,
+        )
+    } else {
+        orig_n = words.len;
+        orig_fma = prv.rvv_stream_contains_fma(words);
+        (w1, ro1, zb1, zbb1, rm1) = if cfg.enable_loop_peep {
+            r1 = rv_lp.rv64_opt_zba_zbb_words(words, reloc_offs, cfg.feat_mask, false);
+            (r1.words, r1.reloc_offs, r1.stats.zba_fused, lp_zbb(r1.stats), r1.stats.relocs_remapped)
+        } else { (words, reloc_offs, 0, 0, 0) };
+        (w2, ro2, zb2, zbb2, rm2) = if cfg.enable_v11_opt {
+            r2 = rv_v11.rv64_v11_zba_zbb_opt_words(w1, ro1, cfg.feat_mask, false);
+            (r2.words, r2.reloc_offs, r2.stats.zba_fused, v11_zbb(r2.stats), r2.stats.relocs_remapped)
+        } else { (w1, ro1, 0, 0, 0) };
+        (w3, zb3, zbb3, bnc) = if cfg.enable_peephole_rvv && ro2.len == 0 {
+            r3 = prv.rv64_peephole_words_feats(w2, rv64_isa_feats_to_peep_feats(cfg.feat_mask), false);
+            if !cfg.allow_fma_contract && !orig_fma && prv.rvv_stream_contains_fma(r3.words) {
+                (w2, 0, 0, 0)
+            } else { (r3.words, r3.stats.zba_fuse, r3.stats.zbb_fuse, peep_nc(r3.stats)) }
+        } else { (w2, 0, 0, 0) };
+        sv = if orig_n > w3.len { orig_n - w3.len } else { 0 };
+        st = Rv64PeepBridgeStats(
+            zba: zb1 + zb2 + zb3,
+            zbb: zbb1 + zbb2 + zbb3,
+            br_nc: bnc,
+            relocs: rm1 + rm2,
+            saved: sv,
+        );
+        Rv64BridgePeepResult(
+            words: w3,
+            bytes: rv_lp.rv64_peep_words_to_bytes(w3),
+            reloc_offs: ro2,
+            stats: st,
+            strict_ieee_ok: cfg.allow_fma_contract || !prv.rvv_stream_contains_fma(w3),
+            skipped_cryptosafe: false,
+        )
+    }
+}
+
+/// Optimizes an [Rv64UnitImage] through `rv64_zba_zbb_loop_peep`, `rv64_v11_zba_zbb_loop_opt`, and
+/// relocation-free `peephole_rvv`, remapping every relocation and skipping `@cryptosafe` verbatim.
+rv64_bridge_optimize_unit(
+    unit: Rv64UnitImage,
+    cfg: Rv64OptBridgeConfig,
+    cryptosafe: bool,
+) -> Rv64BridgeUnitResult {
+    if cryptosafe || unit.code.len mod 4 != 0 {
+        Rv64BridgeUnitResult(unit:, stats: z_ps(), strict_ieee_ok: true, skipped_cryptosafe: cryptosafe)
+    } else {
+        orig_w = unit.code.len div 4;
+        (u1, zb1, zbb1, rm1) = if cfg.enable_loop_peep {
+            r1 = rv_lp.rv64_opt_zba_zbb_unit(unit, cfg.feat_mask, false);
+            (r1.unit, r1.stats.zba_fused, lp_zbb(r1.stats), r1.stats.relocs_remapped)
+        } else { (unit, 0, 0, 0) };
+        (u2, zb2, zbb2, rm2) = if cfg.enable_v11_opt {
+            r2 = rv_v11.rv64_v11_zba_zbb_opt_unit(u1, cfg.feat_mask, false);
+            (r2.unit, r2.stats.zba_fused, v11_zbb(r2.stats), r2.stats.relocs_remapped)
+        } else { (u1, 0, 0, 0) };
+        (u3, zb3, zbb3, bnc) = if cfg.enable_peephole_rvv && u2.relocs.len == 0 {
+            ws = rv_lp.rv64_peep_bytes_to_words(u2.code);
+            r3 = prv.rv64_peephole_words_feats(ws, rv64_isa_feats_to_peep_feats(cfg.feat_mask), false);
+            u_r = Rv64UnitImage(code: rv_lp.rv64_peep_words_to_bytes(r3.words), relocs: []);
+            (u_r, r3.stats.zba_fuse, r3.stats.zbb_fuse, peep_nc(r3.stats))
+        } else { (u2, 0, 0, 0) };
+        fin_w = u3.code.len div 4;
+        sv = if orig_w > fin_w { orig_w - fin_w } else { 0 };
+        si = cfg.allow_fma_contract || !prv.rvv_stream_contains_fma(rv_lp.rv64_peep_bytes_to_words(u3.code));
+        st = Rv64PeepBridgeStats(
+            zba: zb1 + zb2 + zb3,
+            zbb: zbb1 + zbb2 + zbb3,
+            br_nc: bnc,
+            relocs: rm1 + rm2,
+            saved: sv,
+        );
+        Rv64BridgeUnitResult(unit: u3, stats: st, strict_ieee_ok: si, skipped_cryptosafe: false)
+    }
+}
+
+local try_rvv_ir(fn: prv.RvIrFunc, cfg: Rv64OptBridgeConfig) -> (
+    [int],
+    bool,
+    bool,
+) = if !cfg.enable_w95_rvv_autovec { ([], false, false) } else {
+    pf = rv64_isa_feats_to_peep_feats(cfg.feat_mask);
+    match prv.match_exact_rvv_f64(
+        fn with { host_feats = bitAnd(fn.host_feats, pf) },
+        !cfg.allow_fma_contract,
+    ) {
+        (m is prv.RvvKernelMatch) -> if m.kind == #dotF64 {
+            match prv.emit_rvv_f64_kernel(#dotF64, !cfg.allow_fma_contract, pf, false) {
+                (im is prv.RvvKernelImage) -> (im.bytes, true, im.uses_fma),
+                _ -> ([], false, false),
+            }
+        } else {
+            vk: rv_av.RvVecKernel = if m.kind == #mapAddF64 { #vaddF64 } else if m.kind == #mapMulF64 {
+                #vmulF64
+            } else if cfg.allow_fma_contract { #vfmaccF64 } else { #vmulAddF64 };
+            sp = rv_av.RvLoopSpec(
+                kind: vk,
+                elem_bytes: 8,
+                stride_a: 8,
+                stride_b: 8,
+                stride_c: 8,
+                aliases_store: false,
+                has_side_effect: false,
+                is_cryptosafe: false,
+                allow_fma_contract: cfg.allow_fma_contract,
+                vlmul: 0,
+            );
+            ar = rv64_bridge_autovec_loop(sp, cfg);
+            if ar.vectorized { (ar.bytes, true, ar.uses_fma) } else { ([], false, false) }
+        },
+        _ -> ([], false, false),
+    }
+};
+
+/// Lowers exact-SSA [prv.RvIrFunc] via `w95` RVV 1.0 auto-vectorization or
+/// `peephole_rvv.emit_rvv_f64_kernel`, falling back to `rv64_bridge_optimize_unit` on [fallback_unit] and
+/// skipping `@cryptosafe` verbatim.
+rv64_bridge_opt_rv_ir_unit(
+    fn: prv.RvIrFunc,
+    fallback_unit: Rv64UnitImage,
+    cfg: Rv64OptBridgeConfig,
+) -> Rv64BridgeIrResult {
+    ef = rv_isa.elf_e_flags_for_mask(cfg.feat_mask);
+    if fn.cryptosafe {
+        Rv64BridgeIrResult(
+            unit: fallback_unit,
+            peep_stats: z_ps(),
+            e_flags: ef,
+            rvv_ir_applied: false,
+            rvv_uses_fma: false,
+            strict_ieee_ok: true,
+            skipped_cryptosafe: true,
+        )
+    } else {
+        (vb, v_ok, v_fma) = try_rvv_ir(fn, cfg);
+        use_v = v_ok && (cfg.allow_fma_contract || !v_fma);
+        uo = if use_v {
+            Rv64BridgeUnitResult(
+                unit: Rv64UnitImage(code: vb, relocs: []),
+                stats: z_ps(),
+                strict_ieee_ok: cfg.allow_fma_contract || !v_fma,
+                skipped_cryptosafe: false,
+            )
+        } else { rv64_bridge_optimize_unit(fallback_unit, cfg, false) };
+        Rv64BridgeIrResult(
+            unit: uo.unit,
+            peep_stats: uo.stats,
+            e_flags: ef,
+            rvv_ir_applied: use_v,
+            rvv_uses_fma: use_v && v_fma,
+            strict_ieee_ok: uo.strict_ieee_ok,
+            skipped_cryptosafe: false,
+        )
+    }
+}
+
+/// Emits and verifies a standalone ELF64 `EM_RISCV` (`243`) object for one optimized [Rv64UnitImage].
+rv64_bridge_emit_elf64_unit(unit: Rv64UnitImage, fn_name: Utf8String, cfg: Rv64OptBridgeConfig) -> #ok([int])
+    | #err(Utf8String) {
+    ef = rv_isa.elf_e_flags_for_mask(cfg.feat_mask);
+    inp = mk_rv64_elf_input(unit.code, [], ef, [0], [unit.code.len], [fn_name], [], [], [], [], unit.relocs);
+    match elf64_rv64_emit_object(inp) {
+        #elfError -> #err("rv64_opt_pipeline_bridge: elf64_rv64_emit_object failed"),
+        elf -> if verify_rv64_elf64_obj(elf) { #ok(elf) } else {
+            #err("rv64_opt_pipeline_bridge: ELF64 verification failed")
+        },
+    }
+}
