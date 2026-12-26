@@ -132,7 +132,7 @@ Rather than relying on slow whole-program LLVM bitcode LTO, Zed performs cross-u
 **Normative:** Every valid Zed program has one mathematical semantics across all targets; targets differ only in their supported port kinds (Section 5), resource limits, and target-specific lowering strategies.
 
 ### 4.1 Target 1: Native Multicore CPU (`#cpu`)
-- **Architectures:** `x86_64` and `aarch64` active across Linux, macOS, and Windows (6 native release targets); `riscv64` supported via Cranelift in the Rust bootstrap host (pure-Zed `zed/backend/` `riscv64` emitter planned post-`v0.0.1`).
+- **Architectures:** `x86_64`, `aarch64`, and `riscv64` across Linux, macOS, and Windows (pure-Zed `zed/backend/{x64_full,arm64_full,riscv64_full}/` emitters and native ELF64/Mach-O/PE32+ linkers).
 - **Vectorization:** Canonical-tree vectorization over `Fam`/`Fold`/Weld loops targeting AVX2, AVX-512, NEON, SVE, and RVV.
 - **Opt-in quantized kernels:** `Quant(...)`, `i4`, and ternary `t1_58` weights lower to SIMD byte-shuffle lookup tables (`vpshufb` / `vtbl`) and dot-product instructions (`vpdpbusd` / `sdot`) only when explicitly requested via type/facet annotations.
 - **Parallelism:** Heartbeat work-stealing runtime with share-analyzed RC ([05-runtime-and-parallelism.md](./05-runtime-and-parallelism.md)).
@@ -144,7 +144,7 @@ Rather than relying on slow whole-program LLVM bitcode LTO, Zed performs cross-u
 - **Execution:** Deterministic single-thread cooperative runtime by default, with optional Wasm threads + shared-memory atomics when enabled.
 
 ### 4.3 Target 3: GPU (`#gpu`)
-- **Backends:** Active in `v0.0.1`: **CUDA PTX** (`--gpu-backend cuda`) and **Vulkan SPIR-V** (`--gpu-backend spirv`, GLSL 450 via `glslc` + `spirv-val` + live Vulkan 1.2 compute execution), with DLPack/Ozaki-II target profiles for CUDA, Vulkan, and Metal; **WebGPU WGSL**, **ROCm/AMDGPU**, and **Apple Metal Shading Language (MSL)** kernel emitters are planned post-`v0.0.1`.
+- **Backends:** Active: **CUDA PTX** (`--gpu-backend cuda`) and **Vulkan SPIR-V** (`--gpu-backend spirv`, GLSL 450 via `glslc` + `spirv-val` + live Vulkan 1.2 compute execution), with DLPack/Ozaki-II target profiles for CUDA, Vulkan, and Metal; **WebGPU WGSL**, **ROCm/AMDGPU**, and **Apple Metal Shading Language (MSL)** kernel emitters are planned.
 - **Multi-versioned segmented flattening (NESL / Futhark style):** Arbitrarily nested data-parallel `Fam` and `Fold` expressions undergo **incremental segmented flattening**, emitting multiple kernel versions (intra-warp, intra-workgroup, and multi-kernel segmented scan) selected dynamically at launch based on input dimensions and occupancy.
 - **Recursion-free device tree folds:** Algebraic tree reductions on GPU sort nodes by **height and constructor tag** and execute level-by-level bottom-up parallel sweeps—eliminating device call-stack recursion completely.
 - **Target-layout-aware host-to-GPU structural encoding (`DeviceTypeEncoder`):** Host-to-device argument marshaling computes struct field offsets, alignment, and flattened single-field capture layouts strictly against the **target device ABI** rather than host C ABI rules, preventing cross-architecture padding/alignment corruption (e.g., `i128` or vector alignment divergence between x86-64 hosts and PTX/SPIR-V/Metal kernels).
@@ -362,7 +362,7 @@ Compiler optimization passes can accidentally convert branchless IR back into co
 
 ### 7.1 The Seven Release Targets (6 Native + `wasm32-wasip1`) and Host-Independent Determinism
 
-| # | Target Triple | Published `v0.0.1` Artifact | OS / Runtime Substrate | ISA | Output Binary Format | External SDK |
+| # | Target Triple | Published Release Artifact | OS / Runtime Substrate | ISA | Output Binary Format | External SDK |
 |---|---|---|---|---|---|---|
 | 1 | `x86_64-linux` | `zedc-x86_64-linux` | Linux syscalls (static default; optional dynamic glibc/musl) | `x86_64` | ELF64 (`ET_EXEC` / static `ET_DYN` PIE, `536 B` Tier-0 fast path) | **None** |
 | 2 | `aarch64-linux` | `zedc-aarch64-linux` | Linux syscalls (static default; optional dynamic glibc/musl) | `aarch64` | ELF64 (`ET_EXEC` / static `ET_DYN` PIE, `536 B` Tier-0 fast path) | **None** |

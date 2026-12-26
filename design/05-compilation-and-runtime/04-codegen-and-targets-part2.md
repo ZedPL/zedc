@@ -59,9 +59,9 @@ Implemented as the pure-Zed package **`zed/backend/link/`** (`PortCaps = []`, `2
    - Sections: `.text` (RX), `.rdata` (RO: `.rodata` constants, `.xdata` SEH unwind tables, and synthesized Import Directory Table / ILT / IAT / Hint-Name entries importing strictly standard OS DLLs `kernel32.dll`, `ws2_32.dll`, `bcrypt.dll`, `ntdll.dll`), `.pdata` (RO: address-sorted `RUNTIME_FUNCTION` array registered in Data Directory #3 `Exception Table`), `.data` (RW), and `.reloc` (RO: base relocation directory enabling full 64-bit ASLR).
    - Emits indirect IAT call thunks (`call [rip + iat_rva]` on x64; `adrp + ldr + blr` on ARM64) directly from declarative OS import tables — requiring zero Windows SDK `.lib` files, zero `link.exe`, and zero MinGW toolchain.
 4. **Wasm32 / WASI Preview 1 Emitter (`wasm32-wasip1` / `wasm32-wasi`):**
-   - Emits validated Wasm32 binaries directly from structured RVSDG `Gamma`/`Theta` regions (Type, Import `wasi_snapshot_preview1`, Function, Table, Memory, Global `$__stack_pointer`, Export `memory`/`_start`, Element, Code, and Data sections) with Wasm SIMD128 vector lowering (CLI `--simd128` flag planned post-`v0.0.1`) and zero external `wasm-ld` invocation.
+   - Emits validated Wasm32 binaries directly from structured RVSDG `Gamma`/`Theta` regions (Type, Import `wasi_snapshot_preview1`, Function, Table, Memory, Global `$__stack_pointer`, Export `memory`/`_start`, Element, Code, and Data sections) with Wasm SIMD128 vector lowering (CLI `--simd128` flag planned) and zero external `wasm-ld` invocation.
 
-### 7.6 Native vs. WASI (`zedc-wasm32-wasi.wasm`) PMU Benchmark Methodology and 7-Artifact CI Release Pipeline (`v0.0.1`)
+### 7.6 Native vs. WASI (`zedc-wasm32-wasi.wasm`) PMU Benchmark Methodology and 7-Artifact CI Release Pipeline
 
 #### Empirical Native vs. WASI (`zedc-wasm32-wasi.wasm`) Compile-Speed PMU Decision Benchmark
 
@@ -75,9 +75,9 @@ Because self-hosted `zedc` compiles to `wasm32-wasip1` (`wasm32-wasi`, published
    - Executed on a quiet, CPU-pinned host with `ZED_BENCH_REQUIRE_PMU=1` (failing closed on counter multiplexing), recording wall-clock time, hardware `RetiredInstructions`, peak RSS, cold startup latency, and **multi-core scaling at `1, 2, 4, 8, 12, 16` cores** (`Speedup(p)` and parallel efficiency vs. single-threaded WASI Preview 1).
    - **Distribution policy:** Native hosts receive minimal peak RSS (`~2.4 MiB` vs. `~21 MiB` for Wasm runtimes), full 1-to-16 core work-stealing speed, and zero external runtime dependency via the 6 native release binaries, while **`zedc-wasm32-wasi.wasm`** ships alongside them as the universal zero-install portable compiler, interactive browser playground compiler, and independent Diverse Double-Compiling (DDC) cross-check host.
 
-#### Seven-Artifact CI Release Pipeline (`v0.0.1`)
+#### Seven-Artifact CI Release Pipeline
 
-Every tagged release (`v0.0.1` onward) executes a deterministic, self-tested 5-stage release pipeline:
+Every tagged release executes a deterministic, self-tested 5-stage release pipeline:
 
 1. **Hermetic Fixpoint & Wheeler DDC Verification:** Build `stage1 -> stage2 == stage3` on Linux `x86_64` under `env -i PATH=/nonexistent SOURCE_DATE_EPOCH=0` across distinct directories (`dir_a` vs. `dir_b`), assert bit-for-bit SHA-256 and BLAKE3 equality (`stage2.o == stage3.o` and `stage2 == stage3`), and verify Wheeler DDC (`stage2_A == stage2_B` via diverse host compilation and `zedc-wasm32-wasi.wasm`).
 2. **Seven-Target Build & Zero-SDK Cross-Compilation (`6 Native + wasm32-wasip1`):** Produce and validate all **7 release binaries** with zero external platform SDKs:

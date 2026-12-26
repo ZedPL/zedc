@@ -32,32 +32,30 @@
    singleton bounds (`int[4..=4]`).
 
 Before (avoid — flat integer cluster, magic numbers, redundant `else #notFound`):
-```text
-REG_FP = 29; REG_LR = 30; REG_SP = 31;
-is_frame(r: int) -> bool = r == 29 || r == 30 || r == 31;
-```
+
+<pre><code>REG_FP = 29; REG_LR = 30; REG_SP = 31;
+is_frame(r: <b>int</b>) -&gt; <b>bool</b> = r == 29 || r == 30 || r == 31;</code></pre>
 
 After (idiomatic — `#atom` union, total map, bijective `K <-> V` with `.inv`):
-```zed
-/// Internal ALU logic operation (no wire integers needed).
-type LogicOp = #bic | #orn | #eon;
 
-/// Grouped ABI opcode table: statically total on [LogicOp].
-ALU_OP = { #bic -> 0, #orn -> 1, #eon -> 2 };
+<pre><code><i>/// Internal ALU logic operation (no wire integers needed).</i>
+<b>type</b> LogicOp = <b>#bic</b> | <b>#orn</b> | <b>#eon</b>;
 
-/// First-class bijective register map: forward and `.inv` are statically total.
-FRAME_REG = { #fp <-> 29, #lr <-> 30, #sp <-> 31 };
+<i>/// Grouped ABI opcode table: statically total on [LogicOp].</i>
+ALU_OP = { <b>#bic</b> -&gt; 0, <b>#orn</b> -&gt; 1, <b>#eon</b> -&gt; 2 };
 
-is_frame_reg(reg: int[0..=31]) -> bool {
-    reg == FRAME_REG[#fp] || reg == FRAME_REG[#lr] || reg == FRAME_REG[#sp]
+<i>/// First-class bijective register map: forward and `.inv` are statically total.</i>
+FRAME_REG = { <b>#fp</b> &lt;-&gt; 29, <b>#lr</b> &lt;-&gt; 30, <b>#sp</b> &lt;-&gt; 31 };
+
+is_frame_reg(reg: <b>int</b>[0..=31]) -&gt; <b>bool</b> {
+    reg == FRAME_REG[<b>#fp</b>] || reg == FRAME_REG[<b>#lr</b>] || reg == FRAME_REG[<b>#sp</b>]
 }
 
-main() -> int {
+main() -&gt; <b>int</b> {
     inv_sym = FRAME_REG.inv[30];
-    bonus = if is_frame_reg(FRAME_REG[#sp]) then 10 else 0;
-    ALU_OP[#orn] + FRAME_REG[inv_sym] + bonus
-}
-```
+    bonus = <b>if</b> is_frame_reg(FRAME_REG[<b>#sp</b>]) <b>then</b> 10 <b>else</b> 0;
+    ALU_OP[<b>#orn</b>] + FRAME_REG[inv_sym] + bonus
+}</code></pre>
 
 ## 2. Dot-Assignment (`x*.method()`), Block Polarity, & Loop Read-Out Forms
 
@@ -93,22 +91,21 @@ main() -> int {
    ...;` bindings), and never write empty `;` statements.
 
 Before (avoid — redundant `x' = x;`, trailing `;` on non-bound `if`, manual tuple plumbing):
-```text
-c_next = Counter(n: c.n + d, step: c.step);
-if keep { c' = c_next; } else { c' = c; };
-```
+
+<pre><code>c_next = Counter(n: c.n + d, step: c.step);
+<b>if</b> keep { c' = c_next; } <b>else</b> { c' = c; };</code></pre>
 
 After (idiomatic — pure methods, `c*.method()`, `.field = val;` in blocks/`for`/`loop`, no `;` after non-bound `if`):
-```zed
-struct Counter { n: int, step: int }
 
-Counter.bump(d: int) -> Counter = this with { n = this.n + d };
+<pre><code><b>struct</b> Counter { n: <b>int</b>, step: <b>int</b> }
 
-Counter.take(d: int) -> (Counter, int) = (this with { n = this.n + d }, this.n);
+Counter.bump(d: <b>int</b>) -&gt; Counter = <b>this</b> <b>with</b> { n = <b>this</b>.n + d };
 
-/// Form 2 dot-setting in a block and `for` comprehension.
-mk_grid(n: int[0..=16]) {
-    rows = for i in 0..<n {
+Counter.take(d: <b>int</b>) -&gt; (Counter, <b>int</b>) = (<b>this</b> <b>with</b> { n = <b>this</b>.n + d }, <b>this</b>.n);
+
+<i>/// Form 2 dot-setting in a block and `for` comprehension.</i>
+mk_grid(n: <b>int</b>[0..=16]) {
+    rows = <b>for</b> i <b>in</b> 0..&lt;n {
         .idx = i;
         .sq = i * i;
     };
@@ -116,12 +113,12 @@ mk_grid(n: int[0..=16]) {
     .rows = rows;
 }
 
-/// Form 3: private `initial c`, `c*.bump(...)`, trailing `c'` returns final state.
-run_tail(k: int[0..=100]) -> int {
-    end_c = loop i {
-        initial c = Counter(n: 0, step: 3);
-        while i < k;
-        if i mod 2 == 0 {
+<i>/// Form 3: private `initial c`, `c*.bump(...)`, trailing `c'` returns final state.</i>
+run_tail(k: <b>int</b>[0..=100]) -&gt; <b>int</b> {
+    end_c = <b>loop</b> i {
+        <b>initial</b> c = Counter(n: 0, step: 3);
+        <b>while</b> i &lt; k;
+        <b>if</b> i <b>mod</b> 2 == 0 {
             c*.bump(c.step);
         }
         c'
@@ -129,20 +126,19 @@ run_tail(k: int[0..=100]) -> int {
     end_c.n
 }
 
-/// Form 2: dot-exposed final frame (`initial .c` + top-level `.seen'`).
-run_frame(k: int[0..=100]) -> int {
-    r = loop i {
-        initial .c = Counter(n: 0, step: 3);
-        initial seen = 0;
-        while i < k;
+<i>/// Form 2: dot-exposed final frame (`initial .c` + top-level `.seen'`).</i>
+run_frame(k: <b>int</b>[0..=100]) -&gt; <b>int</b> {
+    r = <b>loop</b> i {
+        <b>initial</b> .c = Counter(n: 0, step: 3);
+        <b>initial</b> seen = 0;
+        <b>while</b> i &lt; k;
         old = c*.take(c.step);
         .seen' = seen + old;
     };
     r.c.n + r.seen'
 }
 
-main() -> int = run_tail(5) + run_frame(4) + mk_grid(3).count;
-```
+main() -&gt; <b>int</b> = run_tail(5) + run_frame(4) + mk_grid(3).count;</code></pre>
 
 ## 3. Declarative Pipelines: `.where(...)` / `.whereMap(...)`, Ranges, & `><` Reductions
 
@@ -165,24 +161,22 @@ main() -> int = run_tail(5) + run_frame(4) + mk_grid(3).count;
    ascending slot order (`live_objects() == 0`), and falls back sequentially below the work quantum.
 
 Before (avoid — `.filter(` and manual temporary accumulator loops):
-```text
-evens = xs.filter(x -> x mod 2 == 0);
-```
+
+<pre><code>evens = xs.filter(x -&gt; x <b>mod</b> 2 == 0);</code></pre>
 
 After (idiomatic — `for` range comprehension, `.where`, `.map`, `.foldl`, `><`):
-```zed
-/// Keep positive even numbers and square them via `.where` + `.map` + `.foldl`.
-sum_even_squares(n: int[0..=100]) -> int {
-    nums = for i in 0..<n { i + 1 };
-    evens = nums.where(x -> x mod 2 == 0).orderedValues;
-    evens.map(x -> x * x).orderedValues.foldl(0, (a, b) -> a + b)
+
+<pre><code><i>/// Keep positive even numbers and square them via `.where` + `.map` + `.foldl`.</i>
+sum_even_squares(n: <b>int</b>[0..=100]) -&gt; <b>int</b> {
+    nums = <b>for</b> i <b>in</b> 0..&lt;n { i + 1 };
+    evens = nums.where(x -&gt; x <b>mod</b> 2 == 0).orderedValues;
+    evens.map(x -&gt; x * x).orderedValues.foldl(0, (a, b) -&gt; a + b)
 }
 
-main() -> int {
-    total = [1, 2, 3, 4] >< (+);
+main() -&gt; <b>int</b> {
+    total = [1, 2, 3, 4] &gt;&lt; (+);
     sum_even_squares(6) + total
-}
-```
+}</code></pre>
 
 ## 4. Declarative Bijective Codecs (`struct ... grammar`)
 
@@ -193,24 +187,22 @@ automatically enforcing round-trip fidelity and failing with `#syntaxError(...)`
 input. Never mix binary and text grammar items in the same struct.
 
 Before (avoid — manual byte offset slicing, bit-shifting, and ad-hoc magic checks):
-```text
-if raw[0] != 0x5A || raw[1] != 0x45 { #err(#badMagic) } else { ... }
-```
+
+<pre><code><b>if</b> raw[0] != 0x5A || raw[1] != 0x45 { <b>#err</b>(<b>#badMagic</b>) } <b>else</b> { ... }</code></pre>
 
 After (idiomatic — declarative binary `struct ... grammar` with explicit `#syntaxError`):
-```zed
-struct FrameHdr grammar { bytes(0x5A, 0x45) kind: u8 seq: u16 with endian(#big) }
 
-decode_sum(raw: Bytes) -> int | #badFrame {
-    decoded = FrameHdr.parseBytes(raw) else #syntaxError(_) -> #badFrame;
-    match decoded { #badFrame -> #badFrame, h -> h.kind + h.seq }
+<pre><code><b>struct</b> FrameHdr <b>grammar</b> { bytes(0x5A, 0x45) kind: <b>u8</b> seq: <b>u16</b> <b>with</b> <b>endian</b>(<b>#big</b>) }
+
+decode_sum(raw: <b>Bytes</b>) -&gt; <b>int</b> | <b>#badFrame</b> {
+    decoded = FrameHdr.parseBytes(raw) <b>else</b> <b>#syntaxError</b>(_) -&gt; <b>#badFrame</b>;
+    <b>match</b> decoded { <b>#badFrame</b> -&gt; <b>#badFrame</b>, h -&gt; h.kind + h.seq }
 }
 
-main() -> int | #badFrame {
+main() -&gt; <b>int</b> | <b>#badFrame</b> {
     raw = FrameHdr(kind: 7, seq: 512).serializeBytes;
     decode_sum(raw)
-}
-```
+}</code></pre>
 
 ## 5. Algebraic Error Atoms, `@sentinel`, & Explicit `else #err -> ...`
 
@@ -240,35 +232,33 @@ main() -> int | #badFrame {
    Use `x is #atom` (never `x == #atom`) on sum types containing non-finite/payload variants
    (`E_NON_FINITE_OP`), and `(v is T) -> ...` for concise union-forwarding arms.
 
-```zed
-type Err = #empty | #big;
+<pre><code><b>type</b> Err = <b>#empty</b> | <b>#big</b>;
 
-checked_half(n: int) -> #ok(int) | #err(Err) {
-    if n <= 0 { #err(#empty) } else if n > 1000 { #err(#big) } else { #ok(n div 2) }
+checked_half(n: <b>int</b>) -&gt; <b>#ok</b>(<b>int</b>) | <b>#err</b>(Err) {
+    <b>if</b> n &lt;= 0 { <b>#err</b>(<b>#empty</b>) } <b>else</b> <b>if</b> n &gt; 1000 { <b>#err</b>(<b>#big</b>) } <b>else</b> { <b>#ok</b>(n <b>div</b> 2) }
 }
 
-safe_div(a: int, b: int) -> int | #zeroDivisor = a div b else #divByZero -> #zeroDivisor;
+safe_div(a: <b>int</b>, b: <b>int</b>) -&gt; <b>int</b> | <b>#zeroDivisor</b> = a <b>div</b> b <b>else</b> <b>#divByZero</b> -&gt; <b>#zeroDivisor</b>;
 
-find_or_sentinel(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> @sentinel -1;
+find_or_sentinel(xs: [<b>int</b>], i: <b>int</b>) -&gt; <b>int</b> = xs[i] <b>else</b> <b>#outOfBounds</b> -&gt; <b><i>@sentinel</i></b> -1;
 
-clamp_sentinel(xs: [int], i: int) -> int = xs[i]
-    else #outOfBounds -> if i < 0 then @sentinel -1 else @sentinel 999;
+clamp_sentinel(xs: [<b>int</b>], i: <b>int</b>) -&gt; <b>int</b> = xs[i]
+    <b>else</b> <b>#outOfBounds</b> -&gt; <b>if</b> i &lt; 0 <b>then</b> <b><i>@sentinel</i></b> -1 <b>else</b> <b><i>@sentinel</i></b> 999;
 
-lookup_user(m: int ->? int, uid: int) -> int | #userNotFound {
-    m.get(uid) else #notFound -> #userNotFound
+lookup_user(m: <b>int</b> -&gt;? <b>int</b>, uid: <b>int</b>) -&gt; <b>int</b> | <b>#userNotFound</b> {
+    m.get(uid) <b>else</b> <b>#notFound</b> -&gt; <b>#userNotFound</b>
 }
 
-main() -> int | #zeroDivisor | #userNotFound {
-    a = match checked_half(42) { #ok(v) -> v, #err(#empty) -> 0, #err(#big) -> 1000 };
+main() -&gt; <b>int</b> | <b>#zeroDivisor</b> | <b>#userNotFound</b> {
+    a = <b>match</b> checked_half(42) { <b>#ok</b>(v) -&gt; v, <b>#err</b>(<b>#empty</b>) -&gt; 0, <b>#err</b>(<b>#big</b>) -&gt; 1000 };
     s = find_or_sentinel([10, 20], 5);
-    m: int ->? int = Map();
+    m: <b>int</b> -&gt;? <b>int</b> = <b>Map</b>();
     u = lookup_user(m.set(1, 7), 1);
-    match u {
-        #userNotFound -> #userNotFound,
-        uv -> match safe_div(20, 4) { #zeroDivisor -> #zeroDivisor, dv -> a + dv + s + uv },
+    <b>match</b> u {
+        <b>#userNotFound</b> -&gt; <b>#userNotFound</b>,
+        uv -&gt; <b>match</b> safe_div(20, 4) { <b>#zeroDivisor</b> -&gt; <b>#zeroDivisor</b>, dv -&gt; a + dv + s + uv },
     }
-}
-```
+}</code></pre>
 
 ## 6. Relational Bounds, Static Totality, & Zero Silent `#outOfBounds` Swallowers
 
@@ -295,32 +285,30 @@ main() -> int | #zeroDivisor | #userNotFound {
    `zed/prelude/text.zed` (`hex_nibble`, `dec_digit`, `byte_to_hex`, `int_to_dec`).
 
 Before (avoid — unbounded `int` + silent `#outOfBounds` swallower + 16-arm hex ladder):
-```text
-bad_hex(n: int) -> Utf8String = match n { 0 -> "0", ..., 14 -> "e", _ -> "f" };
-bad_get(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> 0;
-```
+
+<pre><code>bad_hex(n: <b>int</b>) -&gt; <b>Utf8String</b> = <b>match</b> n { 0 -&gt; "0", ..., 14 -&gt; "e", _ -&gt; "f" };
+bad_get(xs: [<b>int</b>], i: <b>int</b>) -&gt; <b>int</b> = xs[i] <b>else</b> <b>#outOfBounds</b> -&gt; 0;</code></pre>
 
 After (idiomatic — relational loop bound `while i < xs.len` & total bounded arithmetic):
-```zed
-/// Statically total indexing inside a relational loop bound (zero `#outOfBounds`).
-sum_proven(xs: [int]) -> int = loop i {
-    initial acc = 0;
-    while i < xs.len;
+
+<pre><code><i>/// Statically total indexing inside a relational loop bound (zero `#outOfBounds`).</i>
+sum_proven(xs: [<b>int</b>]) -&gt; <b>int</b> = <b>loop</b> i {
+    <b>initial</b> acc = 0;
+    <b>while</b> i &lt; xs.len;
     acc' = acc + xs[i];
     acc'
 };
 
-/// Statically total nibble-to-ASCII byte (zero catch-alls, zero match ladders).
-nibble_ascii(n: int[0..=15]) -> int[0..=255] = if n < 10 then 48 + n else 87 + n;
+<i>/// Statically total nibble-to-ASCII byte (zero catch-alls, zero match ladders).</i>
+nibble_ascii(n: <b>int</b>[0..=15]) -&gt; <b>int</b>[0..=255] = <b>if</b> n &lt; 10 <b>then</b> 48 + n <b>else</b> 87 + n;
 
-/// Statically total Euclidean quotient: `d` excludes zero (`int[1..]`).
-pos_div(n: int, d: int[1..]) -> int = n div d;
+<i>/// Statically total Euclidean quotient: `d` excludes zero (`int[1..]`).</i>
+pos_div(n: <b>int</b>, d: <b>int</b>[1..]) -&gt; <b>int</b> = n <b>div</b> d;
 
-main() -> int {
+main() -&gt; <b>int</b> {
     xs = [10, 20, 30];
     sum_proven(xs) + nibble_ascii(10) + pos_div(27, 3)
-}
-```
+}</code></pre>
 
 ## 7. Perceus `RC == 1` Zero-Copy Idioms & Arena Discipline
 
@@ -341,23 +329,21 @@ main() -> int {
    for module aliases).
 
 Before (avoid — aliases `xs` in `else`, forcing `RC == 2` full-array copy on every step):
-```text
-bad_set(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
-```
+
+<pre><code>bad_set(xs: [<b>int</b>], i: <b>int</b>, v: <b>int</b>) -&gt; [<b>int</b>] = xs.set(i, v) <b>else</b> <b>#outOfBounds</b> -&gt; xs;</code></pre>
 
 After (idiomatic — `RC == 1` in-place reuse with bounds check before `.set`):
-```zed
-/// Updates [xs] at [idx] in O(1) via Perceus `RC == 1` in-place reuse (statically total).
-set_unique(xs: [int], idx: int, val: int) -> [int] {
-    if idx >= 0 && idx < xs.len { xs.set(idx, val) } else { xs }
+
+<pre><code><i>/// Updates [xs] at [idx] in O(1) via Perceus `RC == 1` in-place reuse (statically total).</i>
+set_unique(xs: [<b>int</b>], idx: <b>int</b>, val: <b>int</b>) -&gt; [<b>int</b>] {
+    <b>if</b> idx &gt;= 0 &amp;&amp; idx &lt; xs.len { xs.set(idx, val) } <b>else</b> { xs }
 }
 
-main() -> int {
-    base = for i in 0..<4 { i * 10 };
+main() -&gt; <b>int</b> {
+    base = <b>for</b> i <b>in</b> 0..&lt;4 { i * 10 };
     out = set_unique(base, 2, 99);
-    if out.len > 2 then out[2] else 0
-}
-```
+    <b>if</b> out.len &gt; 2 <b>then</b> out[2] <b>else</b> 0
+}</code></pre>
 
 ## 8. `IntervalSet`, Exact Numerics, & Physical Units
 
@@ -368,21 +354,19 @@ main() -> int {
    `f64`/`Rat`, `f64[finite]` to ban NaN/Inf at boundaries, and `with units("...")` so unit
    mismatches fail at compile time with zero runtime overhead.
 
-```zed
-ESCAPE_CP = IntervalSet([0..<32, 34, 92, 127]);
+<pre><code>ESCAPE_CP = <b>IntervalSet</b>([0..&lt;32, 34, 92, 127]);
 
-needs_escape(cp: int[0..=0x10FFFF]) -> bool = cp in ESCAPE_CP;
+needs_escape(cp: <b>int</b>[0..=0x10FFFF]) -&gt; <b>bool</b> = cp <b>in</b> ESCAPE_CP;
 
-speed(dist: f64 with units("m"), time: f64 with units("s")) -> f64 with units("m/s") {
+speed(dist: <b>f64</b> <b>with</b> <b>units</b>("m"), time: <b>f64</b> <b>with</b> <b>units</b>("s")) -&gt; <b>f64</b> <b>with</b> <b>units</b>("m/s") {
     dist / time
 }
 
-main() -> int {
-    v = speed(100.0 with units("m"), 4.0 with units("s"));
-    esc = if needs_escape(92) && 65 not in ESCAPE_CP then 1 else 0;
-    if v > 20.0 with units("m/s") then esc + 25 else esc
-}
-```
+main() -&gt; <b>int</b> {
+    v = speed(100.0 <b>with</b> <b>units</b>("m"), 4.0 <b>with</b> <b>units</b>("s"));
+    esc = <b>if</b> needs_escape(92) &amp;&amp; 65 <b>not</b> <b>in</b> ESCAPE_CP <b>then</b> 1 <b>else</b> 0;
+    <b>if</b> v &gt; 20.0 <b>with</b> <b>units</b>("m/s") <b>then</b> esc + 25 <b>else</b> esc
+}</code></pre>
 
 ## 9. Software-Engineering Durability Standards
 

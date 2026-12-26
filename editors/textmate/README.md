@@ -1,7 +1,7 @@
-# Zed TextMate Grammar & Editor Package (`v0.0.1`)
+# Zed TextMate Grammar & Editor Package
 
 Official GitHub-Linguist-compliant TextMate grammar, language configuration,
-and snippet package (`zedpl.zed-language`, `v0.0.1`) for the
+and snippet package (`zedpl.zed-language`) for the
 [Zed programming language](https://github.com/ZedPL/zedc) (`*.zed`, `*.znb`,
 `*.zmd`, `scopeName: "source.zed"`).
 
@@ -26,7 +26,7 @@ and snippet package (`zedpl.zed-language`, `v0.0.1`) for the
   disjoint `else #atom -> #domainAtom`, `is #atom(...)`, generational `loop` /
   `initial` / `while`, inline `test { ... }`, `with prop: val` shell pipelines,
   `//!` / `///` ZedDoc comments, and `${var:kind}` / `$var:kind` AST search slots.
-- `package.json` — VS Code grammar/snippet contribution manifest (`version: "0.0.1"`,
+- `package.json` — VS Code grammar/snippet contribution manifest (
   `publisher: "zedpl"`, `firstLine` shebang detection for `zedc`, `zedi`, and
   `zedsh`; also required for GitHub Linguist grammar validation).
 - `verify_grammar.mjs` — Zero-dependency Node.js TextMate state-stack tokenizer,
@@ -56,7 +56,7 @@ The official `zedpl` toolchain ships three tightly integrated binaries:
 ### VS Code
 
 Copy or symlink `editors/textmate` into your VS Code extensions directory
-(`~/.vscode/extensions/zed-language-0.0.1`) and reload the window, or package
+(`~/.vscode/extensions/zed-language`) and reload the window, or package
 it directly with `vsce package`.
 
 For full `zedc lsp` diagnostics, hover, go-to-definition, completion,

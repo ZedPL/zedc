@@ -4,12 +4,12 @@ This document enumerates every external account, repository, signing certificate
 
 ---
 
-## 0. Pure-Zed Zero-Rust Bootstrap & Multicall Architecture (`v0.9.1+`)
+## 0. Pure-Zed Zero-Rust Bootstrap & Multicall Architecture
 
-Starting with `v0.9.1`, `.github/workflows/release.yml` requires **zero Rust toolchain** (`dtolnay/rust-toolchain` and `cargo` are retired):
+`.github/workflows/release.yml` requires **zero Rust toolchain** (`dtolnay/rust-toolchain` and `cargo` are retired):
 
 1. **Zero-Rust Bootstrap ([`scripts/build_pure_zed_release.sh`](../scripts/build_pure_zed_release.sh)):**
-   - Downloads the prior GitHub Release `zedc` binary for the host OS/arch (`latest`, falling back to `v0.9.0`, or an explicit `bootstrap_tag` workflow dispatch input).
+   - Downloads the pinned prior pure-Zed GitHub Release `zedc` binary for the host OS/arch (or an explicit `bootstrap_tag` workflow dispatch input).
    - Compiles `zed/selfhost/stage1_driver/rt_shim.c` with strict `-O2 -Wall -Wextra -Werror` and **zero `-lm`**.
    - Compiles `zed/selfhost/zedc_full/boot_main.zed` → `s2.o` → `s2_zedc` (Stage 2), then runs hermetic Stage 3 (`s2_zedc` → `s3.o` → `s3_zedc`) and Stage 4 (`s3_zedc` → `s4.o`) with `ZED_S1_VERIFY_LIVE_ZERO=1` and asserts `sha256(s3.o) == sha256(s4.o)`.
 2. **Single-Binary Multicall Shrink:**
@@ -61,7 +61,7 @@ Windows binaries are signed with **Azure Artifact Signing** (already set up). Gi
 Create these empty public GitHub repos under `https://github.com/ZedPL/`:
 1. `ZedPL/homebrew-tap` (receives `Formula/zedpl.rb` → `brew install zedpl/tap/zedpl`)
 2. `ZedPL/scoop-bucket` (receives `bucket/zedpl.json` → `scoop bucket add zedpl https://github.com/ZedPL/scoop-bucket && scoop install zedpl`)
-3. `ZedPL/setup-zed` (receives `action.yml` → `uses: ZedPL/setup-zed@v0.9.1`)
+3. `ZedPL/setup-zed` (receives `action.yml` → `uses: ZedPL/setup-zed@<tag>`)
 4. *(Optional)* `ZedPL/asdf-zedpl` (copy `packaging/mise-asdf/` → `mise use asdf:ZedPL/asdf-zedpl`)
 
 Create a **Fine-Grained GitHub PAT** with `Contents: Read and write` scoped to `ZedPL/homebrew-tap`, `ZedPL/scoop-bucket`, `ZedPL/setup-zed`, and `ZedPL/zedpl.github.io`, and save it as secret:
@@ -93,10 +93,10 @@ Every external publisher below skips cleanly if its secret is unset, so you can 
 ## 4. Dry-Run Testing & Cutting a Release
 
 1. **Test everything safely with zero external publishing:**
-   Go to **GitHub Actions → Release & Publish All Channels → Run workflow** with `dry_run = true`, `release_tag = v0.9.1` (and optional `bootstrap_tag = v0.9.0`). This verifies all 6 native OS×ISA runners, hermetic Stage 2 → Stage 3 → Stage 4 fixpoint (`sha256(s3.o) == sha256(s4.o)`), QEMU `riscv64`, WASI, `.deb`/`.rpm`, npm, PyPI wheels, and channel manifests end-to-end with zero Rust.
-2. **Never run `vsce unpublish`:** `vsce unpublish` cannot remove a single version; it deletes the entire VS Code extension permanently. Always release forward with a higher SemVer version (`0.9.0`, `0.9.1`, …) in lockstep with `zedc`.
+   Go to **GitHub Actions → Release & Publish All Channels → Run workflow** with `dry_run = true`, `release_tag = <release-tag>` (and optional `bootstrap_tag = <seed-tag>`). This verifies all 6 native OS×ISA runners, hermetic Stage 2 → Stage 3 → Stage 4 fixpoint (`sha256(s3.o) == sha256(s4.o)`), QEMU `riscv64`, WASI, `.deb`/`.rpm`, npm, PyPI wheels, and channel manifests end-to-end with zero Rust.
+2. **Never run `vsce unpublish`:** `vsce unpublish` cannot remove a single version; it deletes the entire VS Code extension permanently. Always release forward with a higher SemVer version in lockstep with `zedc`.
 3. **Cut the real release (single action pushes ALL 16 channels after every test passes):**
    ```bash
-   git tag -a v0.9.1 -m "Zed v0.9.1"
-   git push origin v0.9.1
+   git tag -a <release-tag> -m "Zed <release-tag>"
+   git push origin <release-tag>
    ```

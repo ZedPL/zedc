@@ -1,6 +1,6 @@
 # 5.2 Interleaved Check–PE Compilation DAG, Staging, and Totality
 
-This chapter specifies Zed's **fact-level interleaved checking and partial-evaluation compilation DAG** (`zed-stage`), the **zero-duplication PE-blocker barrier**, the **unified `mix` partial evaluator and staging system**, and the **`@total` (plus planned post-`v0.0.1` `--total` CLI flag) termination and resource-bound framework**.
+This chapter specifies Zed's **fact-level interleaved checking and partial-evaluation compilation DAG** (`zed-stage`), the **zero-duplication PE-blocker barrier**, the **unified `mix` partial evaluator and staging system**, and the **`@total` (plus planned `--total` CLI flag) termination and resource-bound framework**.
 
 ---
 

@@ -1,6 +1,6 @@
 # Zed Programming Language for Visual Studio Code
 
-Official language support, TextMate syntax grammar, snippets, and `zedc lsp` / `zedc mcp` client (`zedpl.zed-language-server`, v0.0.1) for the [Zed programming language](https://github.com/ZedPL/zedc).
+Official language support, TextMate syntax grammar, snippets, and `zedc lsp` / `zedc mcp` client (`zedpl.zed-language-server`) for the [Zed programming language](https://github.com/ZedPL/zedc).
 
 - **Live Documentation & Interactive Playground:** <https://zedpl.org/>
 - **Source Repository & Spec:** <https://github.com/ZedPL/zedc>

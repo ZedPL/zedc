@@ -13,12 +13,12 @@
   <a href="https://zedpl.org/benchmarks.html">Benchmarks</a> ·
   <a href="design/README.md">Language Spec</a> ·
   <a href="design/ZED_AUTHORING_PROMPT.md">Authoring Prompt</a> ·
-  <a href="docs/RELEASE_NOTES_v0.9.0.md">Release Notes</a>
+  <a href="https://github.com/ZedPL/zedc/releases">Releases</a>
 </p>
 
 ---
 
-# Zed Compiler & Runtime (`v0.9.0`)
+# Zed Compiler & Runtime
 
 **Zed** is a general-purpose dataflow programming language built on a single foundational premise: **removing the ability to read the "current" value of a mutable place turns every program's source text into an explicit, acyclic value-dependency DAG**.
 
@@ -76,28 +76,27 @@ New to Zed? Here is a complete walkthrough from a blank file to a standalone nat
    ```
 
 2. **Save your first Zed program as `hello.zed`:**
-   ```zed
-   //! First Zed program: bounded domain, inline unit tests, parallel fold, and stdout output.
 
-   /// Maps a 0..=15 nibble to its ASCII hex character.
-   hex_digit(n: int[0..=15]) -> Utf8String {
-       code = if n < 10 then 48 + n else 87 + n;
+   <pre><code><i>//! First Zed program: bounded domain, inline unit tests, parallel fold, and stdout output.</i>
+
+   <i>/// Maps a 0..=15 nibble to its ASCII hex character.</i>
+   hex_digit(n: <b>int</b>[0..=15]) -&gt; <b>Utf8String</b> {
+       code = <b>if</b> n &lt; 10 <b>then</b> 48 + n <b>else</b> 87 + n;
        from_codepoint(code)
-   } test { 0 -> "0", 9 -> "9", 10 -> "a", 15 -> "f" }
+   } <b>test</b> { 0 -&gt; "0", 9 -&gt; "9", 10 -&gt; "a", 15 -&gt; "f" }
 
-   /// Sums an array using deterministic parallel tree reduction (`><`), or `0` if empty.
-   sum_all(xs: [int]) -> int = xs >< (+) else #empty -> @sentinel 0 test {
-       [] -> 0,
-       [1, 2, 3, 4] -> 10,
+   <i>/// Sums an array using deterministic parallel tree reduction (`&gt;&lt;`), or `0` if empty.</i>
+   sum_all(xs: [<b>int</b>]) -&gt; <b>int</b> = xs &gt;&lt; (+) <b>else</b> <b>#empty</b> -&gt; <b><i>@sentinel</i></b> 0 <b>test</b> {
+       [] -&gt; 0,
+       [1, 2, 3, 4] -&gt; 10,
    }
 
-   /// Entry point: writes to stdout via the explicit `MainArgs` capability.
-   main(m: MainArgs) {
+   <i>/// Entry point: writes to stdout via the explicit `MainArgs` capability.</i>
+   main(m: <b>MainArgs</b>) {
        hex = hex_digit(10);
        total = sum_all([1, 2, 3, 4]);
-       m.stdout <- "Hello from Zed!\n10 in hex is ${hex}; sum is ${total}\n";
-   }
-   ```
+       m.stdout &lt;- "Hello from Zed!\n10 in hex is ${hex}; sum is ${total}\n";
+   }</code></pre>
    A few things to notice right away:
    - **`int[0..=15]`** is a compile-time bounded integer domain — calling `hex_digit(16)` is rejected statically, with zero runtime overhead.
    - **`test { ... }`** attaches inline unit tests directly to any function.
@@ -286,7 +285,7 @@ For reproducible self-rebuilding, hermetic fixpoint verification, and Wheeler Di
 7. **[Unified Memory Plan](https://github.com/ZedPL/zedc/wiki/Unified-Memory-Plan)** — Unified compile-time Perceus elision, certified RC specialization, inter-procedural SROA, scoped bump `RegionArena`, and allocation-eliding fusion.
 8. **[Motivations and Design Philosophy Behind Zed](https://github.com/ZedPL/zedc/wiki/Motivations-and-Design-Philosophy-Behind-Zed)** — Architectural walkthrough of design goals `G1`–`G10`, Three-Tier Acyclic DDGs, `PerceusResource`, set-theoretic refinement types, EOP without monads, and CWE/CVE elimination.
 9. **[Tooling & MCP](https://github.com/ZedPL/zedc/wiki/Tooling-and-MCP)** — Developer tooling, canonical formatter, checked docs, whole-codebase AST search, RP-DAG incremental LSP, and the 20-tool LSP-backed MCP server (`zedc mcp`).
-10. **[Verification & Formal Proofs](https://github.com/ZedPL/zedc/wiki/Verification)** — 432 top-level Lean 4 (`--trust=0`) modules (`569` `.lean` files total) providing zero-trust formal proofs of compiler pass models, kernel soundness rules, and runtime invariants (not full compiler-source extraction from Lean), paired with compile-time/runtime `ir_validate` and `mop_verify` checking every compiled function, `zed-verify` certificate replay, 4-way differential parity, and adversarial SMT fuzzing.
+10. **[Verification & Formal Proofs](https://github.com/ZedPL/zedc/wiki/Verification)** — `667` top-level Lean 4 (`--trust=0`) modules (`804` `.lean` files total) providing zero-trust formal proofs of compiler pass models, kernel soundness rules, and runtime invariants (not full compiler-source extraction from Lean), paired with compile-time/runtime `ir_validate` and `mop_verify` checking every compiled function, `zed-verify` certificate replay, 4-way differential parity, and adversarial SMT fuzzing.
 11. **[Bootstrapping](https://github.com/ZedPL/zedc/wiki/Bootstrapping)** — Reproducible self-rebuild (6 native targets + `wasm32-wasip1`), zero-SDK cross-compilation, and hermetic Wheeler-DDC fixpoint verification.
 12. **[Fuzzing & Concolic Testing](https://github.com/ZedPL/zedc/wiki/Fuzzing-and-Concolic-Testing)** — Structure-aware compiler and binary-format fuzzing, deterministic VOPR simulation (`zedc sim`), and pure-Zed concolic SMT testing.
 
@@ -312,7 +311,7 @@ For reproducible self-rebuilding, hermetic fixpoint verification, and Wheeler Di
 - [`design/`](design/README.md) — complete 7-part language specification, compiler architecture, and authoring prompt ([`design/ZED_AUTHORING_PROMPT.md`](design/ZED_AUTHORING_PROMPT.md))
 - [`docs/`](docs/README.md) — CLI reference ([`docs/CLI_REFERENCE.md`](docs/CLI_REFERENCE.md)), style guide ([`docs/ZED_STYLE_GUIDE.md`](docs/ZED_STYLE_GUIDE.md)), release notes, bootstrapping guide, and the live playground site ([`docs/site/`](docs/site/))
 - [`editors/textmate/`](editors/textmate/README.md) & [`zed/tooling/vscode_ext/`](zed/tooling/vscode_ext/) — official VS Code / Open VSX extension (`zedpl.zed-language-server`) and standalone GitHub-Linguist-compliant TextMate grammar
-- [`verify/lean/`](verify/lean/) — 432 top-level Lean 4 (`--trust=0`) modules (`569` `.lean` files total; `2,241` axiom-guarded core theorems in [`verify/lean/ZedVerify.lean`](verify/lean/ZedVerify.lean)) providing zero-trust formal proofs of compiler pass models, kernel soundness rules, certificate replay rules, and runtime invariants (not compiler-source extraction from Lean), paired with compile-time/runtime `ir_validate` and `mop_verify` checking every compiled function and 4-way differential parity
+- [`verify/lean/`](verify/lean/) — `667` top-level Lean 4 (`--trust=0`) modules (`804` `.lean` files total; `2,241` axiom-guarded core theorems in [`verify/lean/ZedVerify.lean`](verify/lean/ZedVerify.lean)) providing zero-trust formal proofs of compiler pass models, kernel soundness rules, certificate replay rules, and runtime invariants (not compiler-source extraction from Lean), paired with compile-time/runtime `ir_validate` and `mop_verify` checking every compiled function and 4-way differential parity
 
 ---
 

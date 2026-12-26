@@ -49,15 +49,13 @@ Zed extends the core language (across all three binaries: `zedc`, `zedi`, and `z
 
 **Normative.** Backtick literals (`` `...` ``, free in Zed's lexical grammar since infix operators use `~op~`) denote external OS executables executed through `port(Process)`:
 
-```zed
-// Bare command (zero arguments) or explicit `[Utf8String]` argument array:
-(out1, err1) = `ls` else #exit(code:, stdout:, stderr:) -> ("", stderr);
-(out2, err2) = `ls`["-l", "mydir"] else #_ -> ("", "");
+<pre><code><i>// Bare command (zero arguments) or explicit `[Utf8String]` argument array:</i>
+(out1, err1) = `ls` <b>else</b> <b>#exit</b>(code:, stdout:, stderr:) -&gt; ("", stderr);
+(out2, err2) = `ls`["-l", "mydir"] <b>else</b> <b>#_</b> -&gt; ("", "");
 
-// Dynamic arguments compose naturally with spread `...` (zero shell injection!):
+<i>// Dynamic arguments compose naturally with spread `...` (zero shell injection!):</i>
 flags = ["-n", "--color=never"];
-(hits, gerr) = `rg`[...flags, pattern, ...files] else #_ -> ("", "");
-```
+(hits, gerr) = `rg`[...flags, pattern, ...files] <b>else</b> <b>#_</b> -&gt; ("", "");</code></pre>
 
 - **Lexical form:** `` `name` `` where `name` is an executable name (resolved via `PATH`) or explicit path (containing `/`, e.g., `` `/usr/bin/env` `` or `` `./build/app` ``). No implicit glob expansion or whitespace splitting occurs inside argument strings; globs are explicit pure-Zed calls (`fs::glob("*.zed")`).
 - **Capability & purity:** Evaluating `` `cmd` `` requires `port(Process)` and carries `writesExternal` / `readsOrderDependentExternal` by default; it is **statically rejected** inside `@pure` and `@cryptosafe` functions.
@@ -87,19 +85,17 @@ flags = ["-n", "--color=never"];
 | `` `cmd` with stderr: fs["e.log"]::append `` | Appends `stderr` to file | `2>> e.log` |
 | `` `cmd` with stderr: => errVar `` | Captures `stderr` into an immutable block-local binding `errVar: Utf8String` while `stdout` streams concurrently into `\|`! | *(impossible cleanly in Bash)* |
 
-```zed
-// Pipe a Zed string or file directly into a command (no `cat` needed!):
-lines = fs["notes.txt"] | `wc`["-l"] with stderr: #drop else #_ -> "0";
+<pre><code><i>// Pipe a Zed string or file directly into a command (no `cat` needed!):</i>
+lines = fs["notes.txt"] | `wc`["-l"] <b>with</b> stderr: <b>#drop</b> <b>else</b> <b>#_</b> -&gt; "0";
 
-// Multi-stage pipeline capturing each stage's stderr into immutable Zed bindings:
-`rg`["WARN", "src/"] with stderr: => rg_err
-  | `sort` with stderr: m.stderr
-  | `uniq`["-c"] with stderr: #drop
-  => summary;
+<i>// Multi-stage pipeline capturing each stage's stderr into immutable Zed bindings:</i>
+`rg`["WARN", "src/"] <b>with</b> stderr: =&gt; rg_err
+  | `sort` <b>with</b> stderr: m.stderr
+  | `uniq`["-c"] <b>with</b> stderr: <b>#drop</b>
+  =&gt; summary;
 
-// Merge stderr into stdout in line arrival order and feed into a Zed function:
-report = `zedc`["test", "app.zed"] with stderr: #merge | parse_test_summary;
-```
+<i>// Merge stderr into stdout in line arrival order and feed into a Zed function:</i>
+report = `zedc`["test", "app.zed"] <b>with</b> stderr: <b>#merge</b> | parse_test_summary;</code></pre>
 
 - **Additional standard `with` options on commands (`with prop: val`):** `with cwd: path`, `with env: { ...m.env, "RUST_LOG" -> "info" }`, `with timeout: 30s`, `with stdin: s`, `with exit: #capture`, `with bytes: true`. Multiple clauses combine cleanly in one `with`: `` `cmd`[args] with cwd: dir, stderr: #merge, timeout: 10s ``. Because structural AST search ([`06-06 §6.1.2`](./06-ast-pattern-and-type-signature-matching.md#612-complete-inventory-of-conflicts-eliminated-by-self-delimited-)) uses braced `${var:kind}` slots (`with ${prop:with_opt}: $val`), `with prop: val` has **zero grammatical conflict** with `zedc query --ast-match`.
 
@@ -143,14 +139,12 @@ Prefixing a backtick command with Zed's existing `@annotation` syntax refines it
 | `@exclusive` | Explicit global execution barrier (runs strictly alone, zero sibling processes) | Explicit documentation of global-state mutators (e.g., `git rebase`) |
 | `@stateful` | Depends on or mutates ambient session state (`cwd`, `env`, TTY raw mode) | Forbids reordering or parallel execution across state boundary |
 
-```zed
-// Parallel read-only searches + named lock serialization for builds:
-(hits_a, hits_b) = (@readOnly `rg`["WARN", "crates/"] with stderr: #drop)
-  &&& (@readOnly `rg`["WARN", "zed/"] with stderr: #drop);
+<pre><code><i>// Parallel read-only searches + named lock serialization for builds:</i>
+(hits_a, hits_b) = (<b><i>@readOnly</i></b> `rg`["WARN", "crates/"] <b>with</b> stderr: <b>#drop</b>)
+  &amp;&amp;&amp; (<b><i>@readOnly</i></b> `rg`["WARN", "zed/"] <b>with</b> stderr: <b>#drop</b>);
 
-@idempotent `mkdir`["-p", out_dir] with stderr: #drop => _;
-@serial(lock: "gpu0") `bench_gpu`["--iters", "100"] => (gpu_out, m.stderr);
-```
+<b><i>@idempotent</i></b> `mkdir`["-p", out_dir] <b>with</b> stderr: <b>#drop</b> =&gt; _;
+<b><i>@serial</i></b>(lock: "gpu0") `bench_gpu`["--iters", "100"] =&gt; (gpu_out, m.stderr);</code></pre>
 
 ---
 

@@ -1,6 +1,6 @@
 # 7. Event Loops, Multiplexed I/O, Supervision, and Backpressure
 
-> **Implementation Status (Post-`v0.0.1` — Planned):** `EventLoop`, `LoopGroup`, `Channel`, `BiChannel`, `libzed.sys.event_loop`, and the `E_EVENT_LOOP_*` diagnostics specified in this chapter are planned post-`v0.0.1` features and are not yet implemented in `crates/` or `zed/selfhost/`.
+> **Implementation Status (Planned):** `EventLoop`, `LoopGroup`, `Channel`, `BiChannel`, `libzed.sys.event_loop`, and the `E_EVENT_LOOP_*` diagnostics specified in this chapter are planned features and are not yet implemented in `zed/selfhost/`.
 
 **Related chapters:** [Kernel Calculus](./01-kernel-calculus.md) · [Streams, Waves & DBSP](./05-streams-waves-and-dbsp.md) · [Ports, Capabilities & Units](./06-ports-capabilities-and-units.md) · [Perceus Resources & `idempotentWrite`](../05-compilation-and-runtime/09-perceus-resources-and-idempotency.md) · [Code Generation & Targets](../05-compilation-and-runtime/04-codegen-and-targets.md) · [Runtime & Parallelism](../05-compilation-and-runtime/05-runtime-and-parallelism.md)
 

@@ -56,7 +56,7 @@ diff -u /tmp/c_8x.out /tmp/z_8x.out && sha256sum /tmp/c_8x.out /tmp/z_8x.out
 
 ## Checksum & SHA-256 Parity Log
 
-Verified bit-identical across C99 (`gcc 12.2.0 -std=c99 -O3 -march=native -ffp-contract=off`) and Pure-Zed (`zed-stage1 0.1.0`, `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1`, 0 RC leaks, 0 traps):
+Verified bit-identical across C99 (`gcc 12.2.0 -std=c99 -O3 -march=native -ffp-contract=off`) and Pure-Zed (`zedc`, `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1`, 0 RC leaks, 0 traps):
 
 ### `1x` Scale (`scale=1`)
 ```text

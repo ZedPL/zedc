@@ -8,14 +8,14 @@ This guide documents how to independently reproduce the fast, pure-Zed self-host
 
 ---
 
-## 1. Pinned Bootstrap Anchor (`rust-bootstrap-v0.1`)
+## 1. Pinned Rust Genesis Anchor
 
-Compiled executables are never committed to Git history. The complete trust chain is anchored to an immutable, signed source tag in [`ZedPL/zedc`](https://github.com/ZedPL/zedc):
+Compiled executables are never committed to Git history. The complete trust chain is anchored to an immutable, signed genesis source tag in [`ZedPL/zedc`](https://github.com/ZedPL/zedc):
 
-| Anchor Tag | Pinned Git Commit | Role |
+| Anchor | Pinned Git Commit | Role |
 | --- | --- | --- |
-| `rust-bootstrap-v0.1` | `96d04e55267b5d28ba0c5eeb716d9fdf40fb6660` | Genesis Rust bootstrap compiler (`stage0` / `zedc-Rust`) |
-| `zed0-v0.1` | `96d04e55267b5d28ba0c5eeb716d9fdf40fb6660` | Initial sealed self-hosted `stage2 == stage3` Wheeler-DDC compiler chain |
+| `<rust-genesis-tag>` | `96d04e55267b5d28ba0c5eeb716d9fdf40fb6660` | Genesis Rust bootstrap compiler (`stage0` / `zedc-Rust`) |
+| `<zed0-seal-tag>` | `96d04e55267b5d28ba0c5eeb716d9fdf40fb6660` | Initial sealed self-hosted `stage2 == stage3` Wheeler-DDC compiler chain |
 
 ### Check Out and Verify the Pinned Anchor
 
@@ -23,7 +23,7 @@ Compiled executables are never committed to Git history. The complete trust chai
 git clone https://github.com/ZedPL/zedc.git
 git clone https://github.com/ZedPL/libzed.git
 cd zedc
-git checkout rust-bootstrap-v0.1
+git checkout <rust-genesis-tag>
 test "$(git rev-parse HEAD)" = "96d04e55267b5d28ba0c5eeb716d9fdf40fb6660"
 ```
 
@@ -114,7 +114,7 @@ b3sum build/bootstrap/out/stage2.o build/bootstrap/out/stage3.o \
       build/bootstrap/out/stage2   build/bootstrap/out/stage3
 ```
 
-Reference verified `x86_64-linux` fixpoint digests from `zed0-v0.1`:
+Reference verified `x86_64-linux` fixpoint digests from the initial `zed0` seal:
 
 | Artifact | Size (bytes) | SHA-256 | BLAKE3-256 |
 | --- | ---: | --- | --- |
@@ -122,7 +122,7 @@ Reference verified `x86_64-linux` fixpoint digests from `zed0-v0.1`:
 | `stage2.o == stage3.o` (`s1->s2`: `16.50s`, `s2->s3`: `7.93s`, `1,397` fns) | `1,840,720` | `c9f23b1a4acbbe443c207b103c4985d2476902c77d4ab88c73b934d32d315138` | deterministic per-stage seal |
 | `stage2 == stage3` (stripped ELF64) | `1,349,776` | `e1d02d6d0fefad357b18f9c9381240a1b7ef7c5134dac4b340bd83252b053288` | `8838ba2074fa83174181470ea408d2393b238c7155d89f7d591b77d3fcc1efd7` |
 
-Self-compiled `stage2` / `stage3` (`zed-stage1 0.1.0`) also natively supports `--version`, `targets`, `fmt [--check] <in.zed>`, `check [--deny-warnings] [--dot-assign] <in.zed>`, and hermetic `emit-obj <in.zed> <out.o>` without invoking `stage0` (`zedc-Rust`).
+Self-compiled `stage2` / `stage3` (`zedc`) also natively supports `--version`, `targets`, `fmt [--check] <in.zed>`, `check [--deny-warnings] [--dot-assign] <in.zed>`, and hermetic `emit-obj <in.zed> <out.o>` without invoking `stage0` (`zedc-Rust`).
 
 ### Wheeler Diverse Double-Compiling (DDC) Verification
 

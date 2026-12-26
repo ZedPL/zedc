@@ -10,7 +10,7 @@ All official **`zedpl`** releases publish signed binaries for **`zedc`** (compil
   ```bash
   curl -fsSL https://zedpl.org/install.sh | sh
   ```
-  Installs `zedc`, `zedi`, and `zedsh` into `~/.local/bin` (override with `ZED_INSTALL_DIR=/usr/local/bin` or pin a version with `ZED_VERSION=v0.9.0`).
+  Installs `zedc`, `zedi`, and `zedsh` into `~/.local/bin` (override with `ZED_INSTALL_DIR=/usr/local/bin` or pin a specific release tag with `ZED_VERSION=<tag>`).
 
 - **Windows (`x86_64` & `ARM64`, Authenticode-signed via Azure Artifact Signing):**
   ```powershell
@@ -43,17 +43,17 @@ All official **`zedpl`** releases publish signed binaries for **`zedc`** (compil
   sudo dnf copr enable zedpl/zedpl
   sudo dnf install zedpl
   ```
-- **Debian / Ubuntu (`.deb` from [GitHub Releases](https://github.com/ZedPL/zedc/releases)):**
+- **Debian / Ubuntu (`.deb` from [GitHub Releases](https://github.com/ZedPL/zedc/releases/latest)):**
   ```bash
-  # Replace amd64 with arm64 on aarch64
-  curl -fsSLO https://github.com/ZedPL/zedc/releases/download/v0.9.0/zedpl_0.9.0_amd64.deb
-  sudo apt install ./zedpl_0.9.0_amd64.deb
+  # Replace <version> with the latest release version and amd64 with arm64 on aarch64
+  curl -fsSLO https://github.com/ZedPL/zedc/releases/latest/download/zedpl_<version>_amd64.deb
+  sudo apt install ./zedpl_<version>_amd64.deb
   ```
-- **Arch Linux & Omarchy (`.pkg.tar.zst` from [GitHub Releases](https://github.com/ZedPL/zedc/releases)):**
+- **Arch Linux & Omarchy (`.pkg.tar.zst` from [GitHub Releases](https://github.com/ZedPL/zedc/releases/latest)):**
   ```bash
-  # Replace x86_64 with aarch64 on ARM64
-  curl -fsSLO https://github.com/ZedPL/zedc/releases/download/v0.9.0/zedpl-bin-0.9.0-1-x86_64.pkg.tar.zst
-  sudo pacman -U ./zedpl-bin-0.9.0-1-x86_64.pkg.tar.zst
+  # Replace <version> with the latest release version and x86_64 with aarch64 on ARM64
+  curl -fsSLO https://github.com/ZedPL/zedc/releases/latest/download/zedpl-bin-<version>-1-x86_64.pkg.tar.zst
+  sudo pacman -U ./zedpl-bin-<version>-1-x86_64.pkg.tar.zst
   ```
   *(Omarchy upstream recipe `omarchy pkg add zedpl-bin` is submitted in [`omacom/omarchy-pkgs#6532`](https://github.com/omacom/omarchy-pkgs/pull/6532).)*
 - **Nix Flakes:**
@@ -76,7 +76,7 @@ All official **`zedpl`** releases publish signed binaries for **`zedc`** (compil
   ```powershell
   winget install ZedPL.Zed
   ```
-- **Chocolatey** *(initial `0.9.0` community moderation in progress)*:
+- **Chocolatey** *(community moderation in progress)*:
   ```powershell
   choco install zedpl
   ```
@@ -96,15 +96,15 @@ All official **`zedpl`** releases publish signed binaries for **`zedc`** (compil
   ```
 - **GitHub Actions:**
   ```yaml
-  - uses: ZedPL/setup-zed@v0.9.0
+  - uses: ZedPL/setup-zed@main
   ```
 - **Portable WebAssembly (`wasm32-wasip1`, runs on any OS/ISA with `wasmtime`):**
   ```bash
-  curl -fsSLO https://github.com/ZedPL/zedc/releases/download/v0.9.0/zedc-wasm32-wasi.wasm
+  curl -fsSLO https://github.com/ZedPL/zedc/releases/latest/download/zedc-wasm32-wasi.wasm
   wasmtime --dir=. zedc-wasm32-wasi.wasm --version
   ```
-- **Direct Tarballs / Zips & Checksums:** Download platform archives (`zedpl-v0.9.0-<arch>-<os>.{tar.xz,zip}`) and verify against `SHA256SUMS.txt` on the [`ZedPL/zedc` Releases](https://github.com/ZedPL/zedc/releases) page.
-- **npm (`@zedpl/cli`):** Planned to go live starting with `v0.9.1+` (`npm i -g @zedpl/cli` / `npx @zedpl/cli`).
+- **Direct Tarballs / Zips & Checksums:** Download platform archives (`zedpl-<tag>-<arch>-<os>.{tar.xz,zip}`) and verify against `SHA256SUMS.txt` on the [`ZedPL/zedc` Releases](https://github.com/ZedPL/zedc/releases) page.
+- **npm (`@zedpl/cli`):** `npm i -g @zedpl/cli` / `npx @zedpl/cli`.
 
 ---
 
@@ -128,14 +128,14 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 # macOS alternative: shasum -a 256 -c --ignore-missing SHA256SUMS.txt
 
 # 2. Verify cryptographic SLSA build provenance attestation
-gh attestation verify zedpl-v0.9.0-x86_64-linux.tar.xz --repo ZedPL/zedc
+gh attestation verify zedpl-<tag>-x86_64-linux.tar.xz --repo ZedPL/zedc
 ```
 
 On Windows (PowerShell):
 
 ```powershell
-Get-FileHash .\zedpl-v0.9.0-x86_64-windows.zip -Algorithm SHA256
-gh attestation verify .\zedpl-v0.9.0-x86_64-windows.zip --repo ZedPL/zedc
+Get-FileHash .\zedpl-<tag>-x86_64-windows.zip -Algorithm SHA256
+gh attestation verify .\zedpl-<tag>-x86_64-windows.zip --repo ZedPL/zedc
 ```
 
 ---

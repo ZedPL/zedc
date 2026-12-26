@@ -2,7 +2,7 @@
 
 # 2. Self-Hosting and Bootstrap
 
-Zed is designed from the beginning to compile itself. The initial genesis implementation (`Zed₀`, preserved at git tag `v0.9.0`; see [`BOOTSTRAP.md`](../../BOOTSTRAP.md)) was written in a disciplined, bootstrap-ready subset of Rust ("Zed-esque Rust"; see [Compiler Architecture](03-compiler-architecture.md)) so that every front-end, verification, partial-evaluation, optimization, runtime, and lowering pass translated cleanly and mechanically into pure Zed itself.
+Zed is designed from the beginning to compile itself. The initial genesis implementation (`Zed₀`, preserved at the archived genesis tag in git history; see [`BOOTSTRAP.md`](../../BOOTSTRAP.md)) was written in a disciplined, bootstrap-ready subset of Rust ("Zed-esque Rust"; see [Compiler Architecture](03-compiler-architecture.md)) so that every front-end, verification, partial-evaluation, optimization, runtime, and lowering pass translated cleanly and mechanically into pure Zed itself.
 
 ---
 
@@ -93,7 +93,7 @@ flowchart LR
 
 ### Rust Compiler Retirement Criteria
 
-The Rust bootstrap compiler (`Zed₀` / `stage0`, pinned at tag `rust-bootstrap-v0.1` alongside the initial self-hosted Wheeler-DDC seal `zed0-v0.1` in [`BOOTSTRAP.md`](../../BOOTSTRAP.md)) remains active on `main` and is retired to the archived `rust-bootstrap` tag/branch only when **all seven conditions** pass simultaneously on the unified pure-Zed self-hosted compiler:
+The Rust bootstrap compiler (`Zed₀` / `stage0`, archived in git history alongside the initial self-hosted Wheeler-DDC seal in [`BOOTSTRAP.md`](../../BOOTSTRAP.md)) was retired from `main` once **all seven conditions** passed simultaneously on the unified pure-Zed self-hosted compiler:
 
 | # | Retirement Condition | Verification Criterion |
 | --- | --- | --- |
@@ -144,18 +144,18 @@ Building on the anti-cheating pure-Zed Lean `kernel_gate` (`zed/selfhost/verify/
 
 ## 2.5 Bootstrap Chain, Tagged Releases, and Multi-Platform Targets
 
-### Verifiable Release Chain (`BOOTSTRAP.md`) and `v0.0.1` Two-Path Bootstrap
+### Verifiable Release Chain (`BOOTSTRAP.md`) and Two-Path Bootstrap
 
 **Normative Repository Hygiene:** Compiled binaries MUST NEVER be committed to git history. Instead, [`BOOTSTRAP.md`](../../BOOTSTRAP.md) and [`docs/BOOTSTRAPPING.md`](../../docs/BOOTSTRAPPING.md) define two complementary, reproducible bootstrap workflows:
 
-1. **Zero-Rust `v0.0.1` Self-Rebuild from Prebuilt 6-Target Native + `wasm32-wasip1` Release Binaries:**
-   - Every tagged release (`v0.0.1` onward) publishes **7 self-tested release artifacts** outside git — 6 native executables (`zedc-x86_64-linux`, `zedc-aarch64-linux`, `zedc-x86_64-macos`, `zedc-aarch64-macos`, `zedc-x86_64-windows.exe`, `zedc-aarch64-windows.exe`) plus universal portable **`zedc-wasm32-wasi.wasm`** (`--target wasm32-wasip1 --wasi`) — verified against a deterministic `SHA256SUMS.txt` manifest.
+1. **Zero-Rust Self-Rebuild from Prebuilt 6-Target Native + `wasm32-wasip1` Release Binaries:**
+   - Every tagged release publishes **7 self-tested release artifacts** outside git — 6 native executables (`zedc-x86_64-linux`, `zedc-aarch64-linux`, `zedc-x86_64-macos`, `zedc-aarch64-macos`, `zedc-x86_64-windows.exe`, `zedc-aarch64-windows.exe`) plus universal portable **`zedc-wasm32-wasi.wasm`** (`--target wasm32-wasip1 --wasi`) — verified against a deterministic `SHA256SUMS.txt` manifest.
    - **Path A (Native Seed Self-Rebuild):** On a machine with **zero Rust toolchain installed**, any prebuilt native `zedc` seed binary hermetically compiles the pure-Zed self-hosting compiler across distinct directories (`dir_a -> zedc_next`, `dir_b -> zedc_verify` under `env -i PATH=/nonexistent SOURCE_DATE_EPOCH=0`) and verifies byte-for-byte fixpoint convergence (`zedc_next.o == zedc_verify.o` and `zedc_next == zedc_verify`).
    - **Path B (Universal Portable WASI Bootstrap & DDC Cross-Check):** On OS distributions without a preinstalled native `zedc` binary — or as an independent Wheeler DDC cross-check against a native host binary — `zedc-wasm32-wasi.wasm` executes inside any WASI Preview 1 runtime (`wasmtime`) to emit `zedc_from_wasi.o`, converging bit-identically with the native self-compiled binary (`zedc_from_wasi.o == zedc_verify.o`).
-2. **From-Scratch Genesis Chain (`rust-bootstrap-v0.1` -> `zed0-v0.1`):**
-   - The Rust genesis bootstrap compiler (`Zed₀` / `stage0`) is permanently anchored at immutable signed tag `rust-bootstrap-v0.1` (and preserved on an archived `rust-bootstrap` tag/branch upon full retirement from `main`), with the initial sealed self-hosted Wheeler-DDC chain tagged `zed0-v0.1`.
+2. **From-Scratch Genesis Chain (Rust Genesis -> `zed0` Seal):**
+   - The Rust genesis bootstrap compiler (`Zed₀` / `stage0`) is permanently preserved at its immutable signed genesis tag in git history, alongside the initial sealed self-hosted Wheeler-DDC chain.
    - Every release publishes source archives, human-readable canonical ZIR artifacts, and a machine-verifiable `zed.bootstrap.zed0.v1` JSON manifest in [`BOOTSTRAP.md`](../../BOOTSTRAP.md) recording full 256-bit BLAKE3 digests in a linear append-only chain mapping each release `Zed_{k}` to the exact prior release `Zed_{k-1}` back to `stage0`.
-   - Anyone auditing the toolchain can replay the full linear chain from `rust-bootstrap-v0.1` (including `lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean`) or verify any single link via Wheeler DDC and reproduce identical SHA-256 and BLAKE3 hashes.
+   - Anyone auditing the toolchain can replay the full linear chain from the Rust genesis tag (including `lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean`) or verify any single link via Wheeler DDC and reproduce identical SHA-256 and BLAKE3 hashes.
 
 ### Multi-Platform Target and Security Rules
 

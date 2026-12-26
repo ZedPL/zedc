@@ -47,21 +47,20 @@ Inside any block (`{ ... }`, braced function/lambda, `if`/`else`, `match` arm, `
 
 Inside blocks, every local must be bound above its use (top-down order), and same-block reads always use un-dotted `x` (never `.x`). Suppress intentional discards with `_ = expr;` or `_name = expr;`.
 
-```zed
-// Top-level `local` marks a private helper; inside blocks bare `x = e;` is already local.
-local scale_factor() -> int = 2;
+<pre><code><i>// Top-level `local` marks a private helper; inside blocks bare `x = e;` is already local.</i>
+<b>local</b> scale_factor() -&gt; <b>int</b> = 2;
 
-pair(n: int) -> (int, int) = (n + 1, n + 2);
+pair(n: <b>int</b>) -&gt; (<b>int</b>, <b>int</b>) = (n + 1, n + 2);
 
-// Form 2 record block: `h` is private; `.a` and `.b` expose fields on the returned record.
-mk_pair(n: int) {
+<i>// Form 2 record block: `h` is private; `.a` and `.b` expose fields on the returned record.</i>
+mk_pair(n: <b>int</b>) {
     h = n * scale_factor();
     .a = h;
-    .b: int = h + 1;
+    .b: <b>int</b> = h + 1;
 }
 
-// Mixed local/exposed comma, tuple, and record destructuring inside a Form 2 block.
-combine(n: int) {
+<i>// Mixed local/exposed comma, tuple, and record destructuring inside a Form 2 block.</i>
+combine(n: <b>int</b>) {
     .p, q = pair(n);
     (.r, s) = pair(q);
     .(u, v) = pair(s);
@@ -70,38 +69,36 @@ combine(n: int) {
     .total = p + r + u + v + rx + ry + a + b;
 }
 
-// Form 3 bare-return function consuming Form 2 records with zero `local` boilerplate.
-main() -> int {
+<i>// Form 3 bare-return function consuming Form 2 records with zero `local` boilerplate.</i>
+main() -&gt; <b>int</b> {
     w = combine(3);
     s = {
         .v = w.total + 7;
-    };  // single-binding Form 2 block shorthand
+    };  <i>// single-binding Form 2 block shorthand</i>
     { v } = s;
-    _ = v;  // explicit discard suppresses W_UNUSED_VALUE
+    _ = v;  <i>// explicit discard suppresses W_UNUSED_VALUE</i>
     v
-}
-```
-```zed
-// ✗ Rejected (exact diagnostics):
-main() -> int { local x = 1; x }                  // ✗ E_RETIRED_LOCAL_BINDING
-.C = 1; main() -> int = 0;                        // ✗ E_TOP_LEVEL_DOT_BINDING
-main() -> int { { .x = 1; }; 0 }                  // ✗ E_DOT_EXPOSED_UNBOUND_BLOCK
-f(c: bool) -> int { if c { .x = 1; } else { .x = 2; }; 0 } // ✗ E_DOT_EXPOSED_UNBOUND_BLOCK
-// ✗ E_DOT_EXPOSED_UNBOUND_BLOCK
-f(c: bool) -> int { v = if c { .x = 1; return 0; } else { 5 }; v }
-main() -> int { for i in 0..<3 { .x = i; }; 0 }   // ✗ E_DOT_EXPOSED_UNBOUND_BLOCK
-// ✗ E_DOT_EXPOSED_UNBOUND_BLOCK
-main() -> int { loop i { initial .x = 0; while i < 3; x' = x + 1; }; 0 }
-main() -> int { .x = 1; x }                       // ✗ E_BLOCK_BARE_WITH_EXPOSED
-main() -> int { x = 1; y = .x; y }                // ✗ E_LEADING_DOT_EXPR
-main() -> int { ._ = 1; 0 }                       // ✗ E_DOT_WILDCARD
-main() -> int { .(.a, b) = (1, 2); a + b }        // ✗ E_REDUNDANT_DOT_EXPOSURE
-main() -> int { .(_, _) = (1, 2); 0 }             // ✗ E_EMPTY_DOT_EXPOSURE
-main() -> int = { x = 1 };                        // ✗ E_DEAD_EFFECTLESS_BLOCK
-f(m) { r = { m.stdout <- "a"; }; _ = r; }         // ✗ E_EMPTY_BLOCK_VALUE
-main() -> int { 1; 2 }                            // ✗ E_MULTIPLE_BARE_EXPRESSIONS
-main() -> int { dead = 1 + 2; 0 }                 // ✗ W_UNUSED_VALUE
-```
+}</code></pre>
+
+<pre><code><i>// ✗ Rejected (exact diagnostics):</i>
+main() -&gt; <b>int</b> { <b>local</b> x = 1; x }                  <i>// ✗ E_RETIRED_LOCAL_BINDING</i>
+.C = 1; main() -&gt; <b>int</b> = 0;                        <i>// ✗ E_TOP_LEVEL_DOT_BINDING</i>
+main() -&gt; <b>int</b> { { .x = 1; }; 0 }                  <i>// ✗ E_DOT_EXPOSED_UNBOUND_BLOCK</i>
+f(c: <b>bool</b>) -&gt; <b>int</b> { <b>if</b> c { .x = 1; } <b>else</b> { .x = 2; }; 0 } <i>// ✗ E_DOT_EXPOSED_UNBOUND_BLOCK</i>
+<i>// ✗ E_DOT_EXPOSED_UNBOUND_BLOCK</i>
+f(c: <b>bool</b>) -&gt; <b>int</b> { v = <b>if</b> c { .x = 1; <b>return</b> 0; } <b>else</b> { 5 }; v }
+main() -&gt; <b>int</b> { <b>for</b> i <b>in</b> 0..&lt;3 { .x = i; }; 0 }   <i>// ✗ E_DOT_EXPOSED_UNBOUND_BLOCK</i>
+<i>// ✗ E_DOT_EXPOSED_UNBOUND_BLOCK</i>
+main() -&gt; <b>int</b> { <b>loop</b> i { <b>initial</b> .x = 0; <b>while</b> i &lt; 3; x' = x + 1; }; 0 }
+main() -&gt; <b>int</b> { .x = 1; x }                       <i>// ✗ E_BLOCK_BARE_WITH_EXPOSED</i>
+main() -&gt; <b>int</b> { x = 1; y = .x; y }                <i>// ✗ E_LEADING_DOT_EXPR</i>
+main() -&gt; <b>int</b> { ._ = 1; 0 }                       <i>// ✗ E_DOT_WILDCARD</i>
+main() -&gt; <b>int</b> { .(.a, b) = (1, 2); a + b }        <i>// ✗ E_REDUNDANT_DOT_EXPOSURE</i>
+main() -&gt; <b>int</b> { .(_, _) = (1, 2); 0 }             <i>// ✗ E_EMPTY_DOT_EXPOSURE</i>
+main() -&gt; <b>int</b> = { x = 1 };                        <i>// ✗ E_DEAD_EFFECTLESS_BLOCK</i>
+f(m) { r = { m.stdout &lt;- "a"; }; _ = r; }         <i>// ✗ E_EMPTY_BLOCK_VALUE</i>
+main() -&gt; <b>int</b> { 1; 2 }                            <i>// ✗ E_MULTIPLE_BARE_EXPRESSIONS</i>
+main() -&gt; <b>int</b> { dead = 1 + 2; 0 }                 <i>// ✗ W_UNUSED_VALUE</i></code></pre>
 
 ## 2. Brace-Less `if..then..else`, Block `if`, & Branch Trichotomy ([`03-05b §4`](./03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks-part3.md#4-nested-ifelse-tree-trichotomy-x-lifting-and-union-of-return-types-typing))
 
@@ -110,54 +107,51 @@ main() -> int { dead = 1 + 2; 0 }                 // ✗ W_UNUSED_VALUE
 - **Strict branch-form symmetry:** Mixing `then expr` with `else { ... }` fails with `E_MIXED_IF_BRANCH_FORM`.
 - **Three-form trichotomy (`if` and `match`):** Every reachable arm in a nested `if..else` or `match` must agree on one shape: all **Form 0** (effect-only), all **Form 2** with identical lifted `.x` field sets (`E_BRANCH_EXPOSED_MISMATCH`), or all **Form 1 / Form 3** yielding union `T1 | T2 | ...` (`E_BRANCH_SHAPE_MISMATCH`). Statically dead arms are excluded.
 
-```zed
-// Brace-less `if..then..else` expression chain mapping any int into four sign buckets.
-bucket(x: int) -> int = if x < 0 then -1 else if x == 0 then 0 else if x > 10 then 2 else 1;
+<pre><code><i>// Brace-less `if..then..else` expression chain mapping any int into four sign buckets.</i>
+bucket(x: <b>int</b>) -&gt; <b>int</b> = <b>if</b> x &lt; 0 <b>then</b> -1 <b>else</b> <b>if</b> x == 0 <b>then</b> 0 <b>else</b> <b>if</b> x &gt; 10 <b>then</b> 2 <b>else</b> 1;
 
-// Nested Form 2 `if`: `base` stays private; all reachable arms lift identical `{ a, b }`.
-pick_fields(c1: bool, c2: bool) = if c1 {
+<i>// Nested Form 2 `if`: `base` stays private; all reachable arms lift identical `{ a, b }`.</i>
+pick_fields(c1: <b>bool</b>, c2: <b>bool</b>) = <b>if</b> c1 {
     base = 2;
-    if c2 {
+    <b>if</b> c2 {
         .a = base + 1;
         .b = base * 3;
-    } else {
+    } <b>else</b> {
         .a = base * 4;
         .b = 5;
     }
-} else {
+} <b>else</b> {
     .a = 7;
     .b = 8;
 };
 
-// Form 1 bare-expr `if` returning `int | #neg`, plus Form 2 discriminated record union.
-describe(x: int) -> int | #neg = if x < 0 { #neg } else if x == 0 { 0 } else { x * 2 };
+<i>// Form 1 bare-expr `if` returning `int | #neg`, plus Form 2 discriminated record union.</i>
+describe(x: <b>int</b>) -&gt; <b>int</b> | <b>#neg</b> = <b>if</b> x &lt; 0 { <b>#neg</b> } <b>else</b> <b>if</b> x == 0 { 0 } <b>else</b> { x * 2 };
 
-tagged(c: bool) = if c {
+tagged(c: <b>bool</b>) = <b>if</b> c {
     .tag = 1;
     .val = 33;
-} else {
+} <b>else</b> {
     .tag = 2;
     .val = "txt";
 };
 
-// Consume Form 2 lifted records and narrow `#neg` and tagged record unions exhaustively.
-main() -> int {
-    r = pick_fields(true, false);
+<i>// Consume Form 2 lifted records and narrow `#neg` and tagged record unions exhaustively.</i>
+main() -&gt; <b>int</b> {
+    r = pick_fields(<b>true</b>, <b>false</b>);
     d = describe(4);
-    n = match d { #neg -> @sentinel 0, v -> v };
-    t = tagged(true);
-    k = match t { { tag: 1, val: x } -> x, { tag: 2, val: _ } -> 0 };
+    n = <b>match</b> d { <b>#neg</b> -&gt; <b><i>@sentinel</i></b> 0, v -&gt; v };
+    t = tagged(<b>true</b>);
+    k = <b>match</b> t { { tag: 1, val: x } -&gt; x, { tag: 2, val: _ } -&gt; 0 };
     bucket(-3) + r.a + r.b + n + k
-}
-```
-```zed
-// ✗ Rejected (exact diagnostics):
-main() -> int = if true then 1;                          // ✗ E_IF_THEN_MISSING_ELSE
-main() -> int = if true then 1 else { x = 1; x };        // ✗ E_MIXED_IF_BRANCH_FORM
-f(c: bool) -> int { if c { 42 }; 0 }                     // ✗ E_BRANCH_SHAPE_MISMATCH
-f(c: bool) = if c { .a = 1; .b = 2; } else { .a = 3; };  // ✗ E_BRANCH_EXPOSED_MISMATCH
-f(c: bool) = if c { .a = 1; } else { 0 };                // ✗ E_BRANCH_SHAPE_MISMATCH
-```
+}</code></pre>
+
+<pre><code><i>// ✗ Rejected (exact diagnostics):</i>
+main() -&gt; <b>int</b> = <b>if</b> <b>true</b> <b>then</b> 1;                          <i>// ✗ E_IF_THEN_MISSING_ELSE</i>
+main() -&gt; <b>int</b> = <b>if</b> <b>true</b> <b>then</b> 1 <b>else</b> { x = 1; x };        <i>// ✗ E_MIXED_IF_BRANCH_FORM</i>
+f(c: <b>bool</b>) -&gt; <b>int</b> { <b>if</b> c { 42 }; 0 }                     <i>// ✗ E_BRANCH_SHAPE_MISMATCH</i>
+f(c: <b>bool</b>) = <b>if</b> c { .a = 1; .b = 2; } <b>else</b> { .a = 3; };  <i>// ✗ E_BRANCH_EXPOSED_MISMATCH</i>
+f(c: <b>bool</b>) = <b>if</b> c { .a = 1; } <b>else</b> { 0 };                <i>// ✗ E_BRANCH_SHAPE_MISMATCH</i></code></pre>
 
 ## 3. Functions, Punning, UFCS, Operators, & Overloads ([`02-02 §2–§3`](./02-lexical-and-syntax/02-grammar-and-surface.md#2-top-level-units-declarations-and-scoping), [`04-03 §4`](./04-type-system-and-verification/03-checking-and-narrowing.md#4-ufcs-infix-precedence-and-overload-coherence))
 
@@ -169,28 +163,26 @@ f(c: bool) = if c { .a = 1; } else { 0 };                // ✗ E_BRANCH_SHAPE_M
 - **Operators, tuples, & lambdas:** One-tuples retain trailing comma: `(a,)`. `&&`/`||` are sequential short-circuit; `&&&`/`|||` are parallel-eligible temporal short-circuit (never mix `&&`/`&&&` or `||`/`|||` unparenthesized). `/` is float/rat; Euclidean integer division/modulus are `div`/`mod` (`b == 0 -> #divByZero`). Concatenation is `++`. `^` is right-assoc tighter than unary `-` (write `(-1).abs`, never `-1.abs`). Single simple lambda param omits parens (`x -> x + 1`); multi/typed params take parens (`(a, b) -> a + b`).
 - **Overloads & recursion:** Order-independent by parameter domain/names (`E_OVERLOAD_OVERLAP`); recursion uses structural/numeric descent, `@measure(e)`, or `@fuel(n)`.
 
-```zed
-// Parameter with default value (`step = 1`); callers may pass positionally or by name.
-step_add(base: int, step: int = 1) -> int = base + step;
+<pre><code><i>// Parameter with default value (`step = 1`); callers may pass positionally or by name.</i>
+step_add(base: <b>int</b>, step: <b>int</b> = 1) -&gt; <b>int</b> = base + step;
 
-// Curried function returning a closure `(int) -> int`.
-make_adder(k: int) -> int -> int = x -> k + x;
+<i>// Curried function returning a closure `(int) -&gt; int`.</i>
+make_adder(k: <b>int</b>) -&gt; <b>int</b> -&gt; <b>int</b> = x -&gt; k + x;
 
-apply_twice(x: int, f: int -> int) -> int = f(f(x));
+apply_twice(x: <b>int</b>, f: <b>int</b> -&gt; <b>int</b>) -&gt; <b>int</b> = f(f(x));
 
-// Bounded `int[0..=20]` prevents negative recursion and guarantees 64-bit factorial safety.
-fact(n: int[0..=20]) -> int = if n <= 1 then 1 else n * fact(n - 1);
+<i>// Bounded `int[0..=20]` prevents negative recursion and guarantees 64-bit factorial safety.</i>
+fact(n: <b>int</b>[0..=20]) -&gt; <b>int</b> = <b>if</b> n &lt;= 1 <b>then</b> 1 <b>else</b> n * fact(n - 1);
 
-main() -> int {
+main() -&gt; <b>int</b> {
     step = 4;
-    a = step_add(10, step:);  // canonical punning (`step: step` -> `step:`)
-    b = 5.step_add(step: 3);  // UFCS (`step_add(5, step: 3)`)
-    add10 = make_adder(10);  // curried closure `(int) -> int`
+    a = step_add(10, step:);  <i>// canonical punning (`step: step` -&gt; `step:`)</i>
+    b = 5.step_add(step: 3);  <i>// UFCS (`step_add(5, step: 3)`)</i>
+    add10 = make_adder(10);  <i>// curried closure `(int) -&gt; int`</i>
     c = add10(add10(1));
-    d = apply_twice(2, x -> x * 3);  // inline lambda
+    d = apply_twice(2, x -&gt; x * 3);  <i>// inline lambda</i>
     a + b + c + d + fact(5)
-}
-```
+}</code></pre>
 
 ## 4. Set-Theoretic Types, Bounded Domains, `match`, & Failure Atoms ([`04-01 §1–§4`](./04-type-system-and-verification/01-set-theoretic-types.md#1-type-language-and-precedence), [`04-03 §2–§3`](./04-type-system-and-verification/03-checking-and-narrowing.md#2-occurrence-narrowing-and-failure-atom-bubbling), [`05-04 §5c`](./05-compilation-and-runtime/04-codegen-and-targets.md#5c-interval-sets-range-membership-and-switch-lowering))
 
@@ -200,107 +192,99 @@ main() -> int {
 - **Failure atoms, typed `?` holes, & algebraic unions:** Fallible ops (`a div b`, `xs[i]`, `m.get(k)`) yield `#divByZero`, `#outOfBounds`, `#notFound`. Algebraic results use bare or payload atoms (`#ok(V) | #err(E)`; reject `#e()`; use `#e(..)` in type position for any payload). Handle locally via `else #atom -> #domainErr`, `else #atom -> @sentinel val` (including same-domain fallback chains `f() else #err -> @sentinel g()`), or `else (#a | #b) -> @sentinel val` (bare `e else val` is `E_SYN_BARE_ELSE`; unannotated same-domain fallbacks trigger `W_SILENT_SENTINEL`; prefer explicit `#atom`, direct `match`, or positive bounds guards `if xs.len > 0` / `if stk.len > 0 { (stk', v) = stk.pop(); }` over `@sentinel`), or let atoms bubble in return unions. Use `?` in expression or type-annotation positions for compiler-assisted typed holes (`E_TYPED_HOLE`), queried with sorted subtype-compatible in-scope candidates and verified repairs via `zedc query --holes --json [--dot-assign]`.
 - **Exhaustive `match`:** Operator patterns **MUST** be parenthesized: `(a | b)`, `(0..=9)`, `(n is T)`, `(is T)`. Or-patterns (`#a | #b`) cannot bind variables. Put `#atom` arms before value binders (`#outOfBounds -> @sentinel 0, n -> n`), use `x is #atom` (never `==`) on non-finite payload unions (`E_NON_FINITE_OP`), narrow tagged records with `{ tag: 1, val: x } -> x`, and omit `_ ->` on closed domains.
 
-```zed
-// Exact bounded domain aliases (zero sentinel values; compile-time range enforcement).
-type Nibble = int[0..=15];
+<pre><code><i>// Exact bounded domain aliases (zero sentinel values; compile-time range enforcement).</i>
+<b>type</b> Nibble = <b>int</b>[0..=15];
 
-type Byte = int[0..=255];
+<b>type</b> Byte = <b>int</b>[0..=255];
 
-type Scalar = int[0..=0xD7FF, 0xE000..=0x10FFFF];
+<b>type</b> Scalar = <b>int</b>[0..=0xD7FF, 0xE000..=0x10FFFF];
 
-// Structural record with a unit-private field (`local`) and two statically bounded fields.
-struct Config { local secret_tag: int, port: int[1..=65535], retries: int[0..=10] }
+<i>// Structural record with a unit-private field (`local`) and two statically bounded fields.</i>
+<b>struct</b> Config { <b>local</b> secret_tag: <b>int</b>, port: <b>int</b>[1..=65535], retries: <b>int</b>[0..=10] }
 
-// Multi-range membership set folded at compile time into bitmasks / binary search.
-ESCAPE_SET = IntervalSet([0..<32, 92, 127, 128..=159]);
+<i>// Multi-range membership set folded at compile time into bitmasks / binary search.</i>
+ESCAPE_SET = <b>IntervalSet</b>([0..&lt;32, 92, 127, 128..=159]);
 
-needs_escape(cp: Scalar) -> bool = cp is int[0..<32, 92, 127, 128..=159];
+needs_escape(cp: Scalar) -&gt; <b>bool</b> = cp <b>is</b> <b>int</b>[0..&lt;32, 92, 127, 128..=159];
 
-in_escape_set(cp: int) -> bool = cp in ESCAPE_SET;
+in_escape_set(cp: <b>int</b>) -&gt; <b>bool</b> = cp <b>in</b> ESCAPE_SET;
 
-// Bounded `Nibble` maps 0..=15 to lowercase ASCII hex byte with zero catch-alls.
-nibble_to_ascii(n: Nibble) -> Byte = if n < 10 then 48 + n else 87 + n;
+<i>// Bounded `Nibble` maps 0..=15 to lowercase ASCII hex byte with zero catch-alls.</i>
+nibble_to_ascii(n: Nibble) -&gt; Byte = <b>if</b> n &lt; 10 <b>then</b> 48 + n <b>else</b> 87 + n;
 
-// Bind bounded field to a local so occurrence narrowing proves `r + 1` stays in `0..=10`.
-bump_retries(c: Config) -> Config {
+<i>// Bind bounded field to a local so occurrence narrowing proves `r + 1` stays in `0..=10`.</i>
+bump_retries(c: Config) -&gt; Config {
     r = c.retries;
-    if r < 10 then c with { retries = r + 1 } else c
+    <b>if</b> r &lt; 10 <b>then</b> c <b>with</b> { retries = r + 1 } <b>else</b> c
 }
 
-main() -> int {
+main() -&gt; <b>int</b> {
     cfg = bump_retries(Config(secret_tag: 7, port: 8080, retries: 2));
-    c1 = if needs_escape(92) && in_escape_set(10) && 65 not in ESCAPE_SET then 1 else 0;
+    c1 = <b>if</b> needs_escape(92) &amp;&amp; in_escape_set(10) &amp;&amp; 65 <b>not</b> <b>in</b> ESCAPE_SET <b>then</b> 1 <b>else</b> 0;
     c1 + nibble_to_ascii(10) + cfg.retries
-}
-```
+}</code></pre>
 
 ### Idiomatic Constants, Maps, & Boundedness Summary (Full Guide: [`docs/ZED_STYLE_GUIDE.md`](../docs/ZED_STYLE_GUIDE.md) / `zed://docs/style-guide`)
 
 - **Zero magic numbers or flat integer clusters:** Use bare `#atom`s for internal tags, total maps `{ #k -> v }` or bijective maps `K <-> V` (`.inv`) for wire/ABI tables, and `IntervalSet` / `is int[...]` over disjunction chains.
 - **Singleton constants, bounded totality, & explicit sentinels:** Omit `: int` on top-level integer constants so singleton bounds survive flattening; constrain params (`int[0..=15]`, `int[0..=255]`, `int[0..<n]`) and prove loop bounds (`while i < s.len;` -> direct statically total `s.byte_at(i)` / `s.char_at(i)` with zero `#outOfBounds`). In `else` failure arms, rewrite to a disjoint domain atom (`user = users[uid] else #notFound -> #userNotFound`, 0 warnings) or mark intentional in-domain defaults with `@sentinel` (`x = xs[i] else #outOfBounds -> @sentinel -1`, including double-ended `if c then @sentinel a else @sentinel b`; unannotated swallowers emit `W_SILENT_SENTINEL`; `OutcomeDisjointRestitution` preserves `RC == 1` reuse). Drill down into `zed://docs/style-guide` (§§1, 5, 6, 8) for full rules and before/after patterns.
 
-```zed
-// Prefer bare atoms when an internal discriminant needs no wire integer encoding.
-type LogicOp = #bic | #orn | #eon;
+<pre><code><i>// Prefer bare atoms when an internal discriminant needs no wire integer encoding.</i>
+<b>type</b> LogicOp = <b>#bic</b> | <b>#orn</b> | <b>#eon</b>;
 
-// Group related wire constants into auto-total maps (zero `#notFound` on domain keys!).
-A64_LOGIC = { #bic -> 0, #orn -> 1, #eon -> 2 };
+<i>// Group related wire constants into auto-total maps (zero `#notFound` on domain keys!).</i>
+A64_LOGIC = { <b>#bic</b> -&gt; 0, <b>#orn</b> -&gt; 1, <b>#eon</b> -&gt; 2 };
 
-// Bijective map (`K <-> V`) makes forward and `.inv` inverse lookup statically total.
-A64_REG = { #fp <-> 29, #lr <-> 30, #sp <-> 31 };
+<i>// Bijective map (`K &lt;-&gt; V`) makes forward and `.inv` inverse lookup statically total.</i>
+A64_REG = { <b>#fp</b> &lt;-&gt; 29, <b>#lr</b> &lt;-&gt; 30, <b>#sp</b> &lt;-&gt; 31 };
 
-// Name every hardware/domain constant instead of scattering bare magic integers.
-is_frame_reg(reg: int[0..=31]) -> bool {
-    fp = A64_REG[#fp];
-    lr = A64_REG[#lr];
-    sp = A64_REG[#sp];
+<i>// Name every hardware/domain constant instead of scattering bare magic integers.</i>
+is_frame_reg(reg: <b>int</b>[0..=31]) -&gt; <b>bool</b> {
+    fp = A64_REG[<b>#fp</b>];
+    lr = A64_REG[<b>#lr</b>];
+    sp = A64_REG[<b>#sp</b>];
     reg == fp || reg == lr || reg == sp
 }
 
-logic_code(op: LogicOp) -> int = A64_LOGIC[op];
+logic_code(op: LogicOp) -&gt; <b>int</b> = A64_LOGIC[op];
 
-main() -> int {
+main() -&gt; <b>int</b> {
     inv_reg = A64_REG.inv[30];
-    logic_code(#orn) + A64_REG[inv_reg] + (if is_frame_reg(A64_REG[#sp]) then 10 else 0)
-}
-```
-```zed
-// ✓ IDIOMATIC: bounded `int[0..=15]` + total `from_codepoint` (zero error union!)
-my_hex(n: int[0..=15]) -> Utf8String = from_codepoint(if n < 10 then 48 + n else 87 + n);
+    logic_code(<b>#orn</b>) + A64_REG[inv_reg] + (<b>if</b> is_frame_reg(A64_REG[<b>#sp</b>]) <b>then</b> 10 <b>else</b> 0)
+}</code></pre>
 
-// ✓ IDIOMATIC: constant literal `char_at` is statically total for `n: int[0..=15]`
-my_hex_lut(n: int[0..=15]) -> Utf8String = "0123456789abcdef".char_at(n);
+<pre><code><i>// ✓ IDIOMATIC: bounded `int[0..=15]` + total `from_codepoint` (zero error union!)</i>
+my_hex(n: <b>int</b>[0..=15]) -&gt; <b>Utf8String</b> = from_codepoint(<b>if</b> n &lt; 10 <b>then</b> 48 + n <b>else</b> 87 + n);
 
-// ✓ IDIOMATIC: compose bounded nibble/digit primitives
-format_byte(b: int[0..=255]) -> Utf8String = my_hex(shr(b, 4)) ++ my_hex(bitAnd(b, 15));
+<i>// ✓ IDIOMATIC: constant literal `char_at` is statically total for `n: int[0..=15]`</i>
+my_hex_lut(n: <b>int</b>[0..=15]) -&gt; <b>Utf8String</b> = "0123456789abcdef".char_at(n);
 
-format_digit(d: int[0..=9]) -> Utf8String = from_codepoint(48 + d);
-```
-```zed
-// Closed 3-value domain: exhaustive `match` needs zero `_ ->` catch-all.
-type Tri = int[-1..=1];
+<i>// ✓ IDIOMATIC: compose bounded nibble/digit primitives</i>
+format_byte(b: <b>int</b>[0..=255]) -&gt; <b>Utf8String</b> = my_hex(shr(b, 4)) ++ my_hex(bitAnd(b, 15));
 
-tri_score(t: Tri) -> int = match t { -1 -> 10, 0 -> 20, 1 -> 30 };
+format_digit(d: <b>int</b>[0..=9]) -&gt; <b>Utf8String</b> = from_codepoint(48 + d);</code></pre>
 
-// Failure bubbles (`#outOfBounds`) vs. explicit `@sentinel` fallback.
-lookup_or_bubble(xs: [int], i: int) -> int | #outOfBounds = xs[i];
+<pre><code><i>// Closed 3-value domain: exhaustive `match` needs zero `_ -&gt;` catch-all.</i>
+<b>type</b> Tri = <b>int</b>[-1..=1];
 
-safe_ratio(a: int, b: int) -> int = a div b else #divByZero -> @sentinel 0;
+tri_score(t: Tri) -&gt; <b>int</b> = <b>match</b> t { -1 -&gt; 10, 0 -&gt; 20, 1 -&gt; 30 };
 
-// Handle `#outOfBounds` before the value binder so `n` narrows strictly to `int`.
-main() -> int {
-    v = match lookup_or_bubble([4, 8, 12], 1) { #outOfBounds -> @sentinel 0, n -> n };
+<i>// Failure bubbles (`#outOfBounds`) vs. explicit `@sentinel` fallback.</i>
+lookup_or_bubble(xs: [<b>int</b>], i: <b>int</b>) -&gt; <b>int</b> | <b>#outOfBounds</b> = xs[i];
+
+safe_ratio(a: <b>int</b>, b: <b>int</b>) -&gt; <b>int</b> = a <b>div</b> b <b>else</b> <b>#divByZero</b> -&gt; <b><i>@sentinel</i></b> 0;
+
+<i>// Handle `#outOfBounds` before the value binder so `n` narrows strictly to `int`.</i>
+main() -&gt; <b>int</b> {
+    v = <b>match</b> lookup_or_bubble([4, 8, 12], 1) { <b>#outOfBounds</b> -&gt; <b><i>@sentinel</i></b> 0, n -&gt; n };
     tri_score(1) + v + safe_ratio(20, 0)
-}
-```
+}</code></pre>
 
-```zed
-// ✗ Rejected (exact diagnostics):
-bad_match(t: int[0..=2]) -> int = match t { 0 -> 1, 1 -> 2 };  // ✗ E_NON_EXHAUSTIVE_MATCH
-bad_div(a: int, b: int) -> int = a div b;                      // ✗ E_UNHANDLED_FAILURE
-bad_else(a: int, b: int) -> int = a div b else 0;              // ✗ E_SYN_BARE_ELSE
-bad_hole(x: int) -> int = ?;                                   // ✗ E_TYPED_HOLE
-```
+<pre><code><i>// ✗ Rejected (exact diagnostics):</i>
+bad_match(t: <b>int</b>[0..=2]) -&gt; <b>int</b> = <b>match</b> t { 0 -&gt; 1, 1 -&gt; 2 };  <i>// ✗ E_NON_EXHAUSTIVE_MATCH</i>
+bad_div(a: <b>int</b>, b: <b>int</b>) -&gt; <b>int</b> = a <b>div</b> b;                      <i>// ✗ E_UNHANDLED_FAILURE</i>
+bad_else(a: <b>int</b>, b: <b>int</b>) -&gt; <b>int</b> = a <b>div</b> b <b>else</b> 0;              <i>// ✗ E_SYN_BARE_ELSE</i>
+bad_hole(x: <b>int</b>) -&gt; <b>int</b> = ?;                                   <i>// ✗ E_TYPED_HOLE</i></code></pre>
 
 ## 5. Loops, Generations, Mutating Methods (`*.`), & `::frames` Lookback ([`03-04 §4.1–§4.6`](./03-core-calculus-and-semantics/04-generations-and-recursion.md#41-mutable-state-as-gen---t), [`03-05b §3`](./03-core-calculus-and-semantics/05-default-local-and-dot-exposed-blocks-part2.md#3-path-sensitive-single-mutation-per-loop-iteration-enforcement))
 
@@ -314,81 +298,75 @@ bad_hole(x: int) -> int = ?;                                   // ✗ E_TYPED_HO
 - **Carry-forward, single-write, & loop pitfalls:** Unwritten state carries forward automatically — **never** write `x' = x;` (`W_REDUNDANT_SELF_NEXT_ASSIGN`; shadowed local `x = f(); x' = x;` is clean) and never write empty Form 0 `{}` arms (`E_DEAD_EFFECTLESS_BLOCK` — use value-returning `match` or one-armed `if c { x' = v; };`). Writing `x'` twice on one path fails (`E_DUPLICATE_NEXT_STATE_ASSIGN`), as does nested/non-loop `.x' = ...;` (`E_DOT_ON_STATE_UPDATE`). **Never combine `x' = v;` with `break;` on the same path** (use an explicit `done` flag when the final update must commit). Annotate tuple accumulators (`initial .acc: (int, int) = (0, 0);`) and flatten nested LHS tuple destructuring (`(rest, (a, b)) = ...` is rejected). `for x in xs { ... }` also supports `while`/`until`/`break;` stops.
 - **Lookback, retention, & injective `for` waves:** Inside a named loop `w = loop t { ... }`, read earlier steps with proved lag `k >= 1` via `w::frames[t - k].x` and seed negative sentinels via `initial w::frames[-2].p = -1;`. Outside the loop, bound retained history with `w::frames with bound(k)` (`O(k)` ring; zero history allocated unless `::frames` is demanded in runtime code). `break;` checkpoints tag skipped step fields with `#skippedByBreak`. Disjoint batch mutation uses `xs*.push(v)` / `g[j]*.relax(d)` with static injectivity proofs.
 
-```zed
-// Transition helper returning `(prev_doubled, next_cur)` for multi-target loop update.
-step(x: int) -> (int, int) = (x * 2, x + 3);
+<pre><code><i>// Transition helper returning `(prev_doubled, next_cur)` for multi-target loop update.</i>
+step(x: <b>int</b>) -&gt; (<b>int</b>, <b>int</b>) = (x * 2, x + 3);
 
-// Form 3 loop summing even `0..<n`; odd steps carry `acc` forward automatically.
-sum_evens(n: int) -> int = loop i {
-    initial acc = 0;
-    while i < n;
-    if i mod 2 == 0 {
+<i>// Form 3 loop summing even `0..&lt;n`; odd steps carry `acc` forward automatically.</i>
+sum_evens(n: <b>int</b>) -&gt; <b>int</b> = <b>loop</b> i {
+    <b>initial</b> acc = 0;
+    <b>while</b> i &lt; n;
+    <b>if</b> i <b>mod</b> 2 == 0 {
         acc' = acc + i;
     };
     acc'
 };
 
-// Form 2 loop exposing `.total` while keeping `cur` private; `break` exits at `i == 3`.
-sum_record(n: int) = loop i {
-    initial .total = 0;
-    initial cur = 1;
-    while i < n;
-    if i == 3 {
-        break;
+<i>// Form 2 loop exposing `.total` while keeping `cur` private; `break` exits at `i == 3`.</i>
+sum_record(n: <b>int</b>) = <b>loop</b> i {
+    <b>initial</b> .total = 0;
+    <b>initial</b> cur = 1;
+    <b>while</b> i &lt; n;
+    <b>if</b> i == 3 {
+        <b>break</b>;
     };
     total' = total + cur;
-    _, cur' = step(cur);  // discard doubled value, advance only `cur'`
+    _, cur' = step(cur);  <i>// discard doubled value, advance only `cur'`</i>
 };
 
-main() -> int {
+main() -&gt; <b>int</b> {
     r = sum_record(6);
     sum_evens(6) + r.total
-}
-```
+}</code></pre>
 
-```zed
-struct Counter { n: int, step: int }
+<pre><code><b>struct</b> Counter { n: <b>int</b>, step: <b>int</b> }
 
-// Pure methods (no `mut`): return `Counter` (`-> S`) or `(Counter, int)` (`-> (S, R)`).
-Counter.bump(d: int) -> Counter = this with { n = this.n + d };
+<i>// Pure methods (no `mut`): return `Counter` (`-&gt; S`) or `(Counter, int)` (`-&gt; (S, R)`).</i>
+Counter.bump(d: <b>int</b>) -&gt; Counter = <b>this</b> <b>with</b> { n = <b>this</b>.n + d };
 
-Counter.take(d: int) -> (Counter, int) = (this with { n = this.n + d }, this.n);
+Counter.take(d: <b>int</b>) -&gt; (Counter, <b>int</b>) = (<b>this</b> <b>with</b> { n = <b>this</b>.n + d }, <b>this</b>.n);
 
-// Readout 1 (Form 3): private `initial c`, bare trailing `c'` returns final state.
-count_tail(k: int) -> int {
-    final_c = loop i {
-        initial c = Counter(n: 0, step: 2);
-        while i < k;
+<i>// Readout 1 (Form 3): private `initial c`, bare trailing `c'` returns final state.</i>
+count_tail(k: <b>int</b>) -&gt; <b>int</b> {
+    final_c = <b>loop</b> i {
+        <b>initial</b> c = Counter(n: 0, step: 2);
+        <b>while</b> i &lt; k;
         c*.bump(c.step);
         c'
     };
     final_c.n
 }
 
-// Readout 2 (Form 2): dot-exposed final frame (`initial .c` -> `r.c`, `.seen'`).
-count_frame(k: int) -> int {
-    r = loop i {
-        initial .c = Counter(n: 0, step: 2);
-        initial seen = 0;
-        while i < k;
+<i>// Readout 2 (Form 2): dot-exposed final frame (`initial .c` -&gt; `r.c`, `.seen'`).</i>
+count_frame(k: <b>int</b>) -&gt; <b>int</b> {
+    r = <b>loop</b> i {
+        <b>initial</b> .c = Counter(n: 0, step: 2);
+        <b>initial</b> seen = 0;
+        <b>while</b> i &lt; k;
         old = c*.take(c.step);
         .seen' = seen + old;
     };
     r.c.n + r.seen'
 }
 
-main() -> int = count_tail(4) + count_frame(4);
-```
+main() -&gt; <b>int</b> = count_tail(4) + count_frame(4);</code></pre>
 
-```zed
-// ✗ Rejected (exact diagnostics):
-// ✗ E_DUPLICATE_NEXT_STATE_ASSIGN
-f() -> int = loop i { initial x = 0; while i < 3; x' = x + 1; x' = x + 2; x' };
-// ✗ W_REDUNDANT_SELF_NEXT_ASSIGN
-f(c: bool) = loop i { initial x = 0; while i < 2; if c { x' = 1; } else { x' = x; }; x' };
-// ✗ E_DOT_ON_STATE_UPDATE
-f(c: bool) -> int = loop i { initial x = 0; while i < 3; if c { .x' = x + 1; }; x' };
-```
+<pre><code><i>// ✗ Rejected (exact diagnostics):</i>
+<i>// ✗ E_DUPLICATE_NEXT_STATE_ASSIGN</i>
+f() -&gt; <b>int</b> = <b>loop</b> i { <b>initial</b> x = 0; <b>while</b> i &lt; 3; x' = x + 1; x' = x + 2; x' };
+<i>// ✗ W_REDUNDANT_SELF_NEXT_ASSIGN</i>
+f(c: <b>bool</b>) = <b>loop</b> i { <b>initial</b> x = 0; <b>while</b> i &lt; 2; <b>if</b> c { x' = 1; } <b>else</b> { x' = x; }; x' };
+<i>// ✗ E_DOT_ON_STATE_UPDATE</i>
+f(c: <b>bool</b>) -&gt; <b>int</b> = <b>loop</b> i { <b>initial</b> x = 0; <b>while</b> i &lt; 3; <b>if</b> c { .x' = x + 1; }; x' };</code></pre>
 
 ## 6. Collections, `as`/`into` Remaps, `><` Reductions, `.patch`/`.splice`, & `Stream`/DBSP ([`03-03 §3.1–§3.5`](./03-core-calculus-and-semantics/03-collections-and-remapping.md#31-the-remap-conservation-law), [`03-04 §4.5`](./03-core-calculus-and-semantics/04-generations-and-recursion.md#45-batch-mutation-patch-and-positional-edits-splice), [`03-05 §5.1–§5.3`](./03-core-calculus-and-semantics/05-streams-waves-and-dbsp.md#51-unbounded-streams-and-hierarchical-wave-stamps))
 
@@ -397,28 +375,26 @@ f(c: bool) -> int = loop i { initial x = 0; while i < 3; if c { .x' = x + 1; }; 
 - **Deterministic parallel reductions (`><`):** `xs >< (+) [policy]` where policy is `tree` (default canonical balanced binary tree — bit-identical floats across core counts, `O(ε log n)` error), `compensated` (Neumaier compensated sum on canonical tree, `O(ε)`), or `unordered` (opt-in reassociation). Operators never silently lift over loose failure atoms; split valid/failed entries with `.where` before folding.
 - **Batch edits & streaming (DBSP):** `m.patch({ k -> #set(v) | #insert(v) | #delete })` performs atomic keyed updates; `xs.splice({ i -> [#set(v), #insert(w), #delete] })` performs positional edits without mid-wave index shifting. `Stream(T)` pipelines with `.window(width: 10, time: r -> r.t, lateness: 5, late: #drop)` run identically over finite files and live streams via incremental DBSP deltas.
 
-```zed
-// Declarative pipeline: square elements, extract ordered values, compute prefix sums.
-prefix_squares() -> [int] {
-    sq = [1, 2, 3, 4].map(v -> v * v).orderedValues;
-    sq.scan(0, (a, b) -> a + b)
+<pre><code><i>// Declarative pipeline: square elements, extract ordered values, compute prefix sums.</i>
+prefix_squares() -&gt; [<b>int</b>] {
+    sq = [1, 2, 3, 4].map(v -&gt; v * v).orderedValues;
+    sq.scan(0, (a, b) -&gt; a + b)
 }
 
-lookup_or_zero(m: int ->? int, k: int) -> int = m.get(k) else #notFound -> @sentinel 0;
+lookup_or_zero(m: <b>int</b> -&gt;? <b>int</b>, k: <b>int</b>) -&gt; <b>int</b> = m.get(k) <b>else</b> <b>#notFound</b> -&gt; <b><i>@sentinel</i></b> 0;
 
-main() -> int {
-    // Comprehension (`for`) builds a dense table; `Map()` handles sparse key-value lookups.
-    sq = for i in 0..<4 { i * i };
+main() -&gt; <b>int</b> {
+    <i>// Comprehension (`for`) builds a dense table; `Map()` handles sparse key-value lookups.</i>
+    sq = <b>for</b> i <b>in</b> 0..&lt;4 { i * i };
     ps = prefix_squares();
-    m: int ->? int = Map();
+    m: <b>int</b> -&gt;? <b>int</b> = <b>Map</b>();
     m1 = m.set(1, 10).set(2, 20);
-    // Guard array indices with relational bounds; mark map defaults `@sentinel`.
+    <i>// Guard array indices with relational bounds; mark map defaults `@sentinel`.</i>
     got = lookup_or_zero(m1, 2);
-    s3 = if sq.len > 3 then sq[3] else 0;
-    p3 = if ps.len > 3 then ps[3] else 0;
+    s3 = <b>if</b> sq.len &gt; 3 <b>then</b> sq[3] <b>else</b> 0;
+    p3 = <b>if</b> ps.len &gt; 3 <b>then</b> ps[3] <b>else</b> 0;
     s3 + p3 + got
-}
-```
+}</code></pre>
 
 ## 7. Advanced Constructs: Memoization, Grammars, Stores, Theories, Contracts, Intrinsics, FFI, & Resources
 
@@ -444,52 +420,48 @@ main() -> int {
 
 Prefer `@intrinsic("<id>")`-backed prelude functions (`popcount`, `clz`, `ctz`, `rotl`, `rotr`, `bswap`, `bitreverse`, `fabs`, `sqrt`, `fma`, `min`, `max`, `abs`) over manual bit/float loops, and compile portable multi-microarchitecture binaries with `zedc build --cpu-tiers <baseline,v2+,v3,v3+,crypto,v4,v4+|multi>` (x86-64 `X86_V4` & `v4+` decouple `SHA`, which is probed independently / in `crypto`; AArch64 supports `baseline`, `crypto`, and `sve2` via `ARM_SVE2` / `AARCH64_SVE2`). Gate `target::has_intrinsic("...")` strictly inside `@equivalent if ... { ... } else { ... }`:
 
-```zed
-// Branchless SWAR 8-bit popcount (exact for all `x: int[0..=255]`, result in `0..=8`).
-popcount_swar8(x: int[0..=255]) -> int {
-    // Sum 1-bit pairs (mask 0x55 = 85), then 2-bit pairs (mask 0x33 = 51), then nibbles.
+<pre><code><i>// Branchless SWAR 8-bit popcount (exact for all `x: int[0..=255]`, result in `0..=8`).</i>
+popcount_swar8(x: <b>int</b>[0..=255]) -&gt; <b>int</b> {
+    <i>// Sum 1-bit pairs (mask 0x55 = 85), then 2-bit pairs (mask 0x33 = 51), then nibbles.</i>
     a = x - bitAnd(shr(x, 1), 85);
     b = bitAnd(a, 51) + bitAnd(shr(a, 2), 51);
     bitAnd(b + shr(b, 4), 15)
 }
 
-// Portable 8-bit shift-and-count loop (identical to `popcount_swar8` on `0..=255`).
-popcount_loop8(x: int[0..=255]) -> int = loop i {
-    initial acc = 0;
-    while i < 8;
+<i>// Portable 8-bit shift-and-count loop (identical to `popcount_swar8` on `0..=255`).</i>
+popcount_loop8(x: <b>int</b>[0..=255]) -&gt; <b>int</b> = <b>loop</b> i {
+    <b>initial</b> acc = 0;
+    <b>while</b> i &lt; 8;
     acc' = acc + bitAnd(shr(x, i), 1);
     acc'
 };
 
-// Target-adaptive dispatch verified equivalent across both distinct implementations.
-bit_weight(x: int[0..=255]) -> int = @equivalent if target::has_intrinsic("bit.popcount") {
+<i>// Target-adaptive dispatch verified equivalent across both distinct implementations.</i>
+bit_weight(x: <b>int</b>[0..=255]) -&gt; <b>int</b> = <b><i>@equivalent</i></b> <b>if</b> target::has_intrinsic("bit.popcount") {
     popcount_swar8(x)
-} else { popcount_loop8(x) };
+} <b>else</b> { popcount_loop8(x) };
 
-main() -> int = bit_weight(181);  // 181 = 0b10110101 -> 5 set bits
-```
+main() -&gt; <b>int</b> = bit_weight(181);  <i>// 181 = 0b10110101 -&gt; 5 set bits</i></code></pre>
 
 ## 8. Pure-Zed Performance (`<= O(n log n)`), UMP / Perceus `RC=1` Idioms, & Anti-Patterns ([`05-01 §2.4`](./05-compilation-and-runtime/01-zir-and-memory.md#24-perceus-exact-rc-borrow-inference-and-in-place-reuse))
 
 1. **The #1 Pure-Zed Perf Trap — UMP (Unified Memory Plan) & Perceus `RC=2` `.set` Copying:** Under UMP (compile-time Perceus elision, certified `RC=1` reuse, `Theta` SROA, scoped `RegionArena`, and zero-RAM fusion), referencing `xs` inside the `else` fallback of `xs.set(i, v)` (`✗ xs.set(i, v) else #outOfBounds -> xs`) keeps `xs` alive at `RC=2`, forcing an `O(n)` full-array copy on every update (`O(n^2)` in loops!). Always bounds-check **before** `.set` so `zedc` proves `xs.set(idx, val)` statically total with `xs` uniquely owned (`RC=1`, `O(1)` in-place reuse; never alias `xs` in a fallback):
 
-```zed
-// ✓ IDIOMATIC (RC=1 -> O(1) Perceus in-place reuse; statically total under guard):
-set_int(xs: [int], idx: int, val: int) -> [int] {
-    if idx >= 0 && idx < xs.len { xs.set(idx, val) } else { xs }
+<pre><code><i>// ✓ IDIOMATIC (RC=1 -&gt; O(1) Perceus in-place reuse; statically total under guard):</i>
+set_int(xs: [<b>int</b>], idx: <b>int</b>, val: <b>int</b>) -&gt; [<b>int</b>] {
+    <b>if</b> idx &gt;= 0 &amp;&amp; idx &lt; xs.len { xs.set(idx, val) } <b>else</b> { xs }
 }
 
-// Build a length-n table iteratively in O(n) with zero RC=2 copies and zero recursion.
-main() -> int {
-    arr = loop i {
-        initial .out: [int] = [];
-        while i < 4;
+<i>// Build a length-n table iteratively in O(n) with zero RC=2 copies and zero recursion.</i>
+main() -&gt; <b>int</b> {
+    arr = <b>loop</b> i {
+        <b>initial</b> .out: [<b>int</b>] = [];
+        <b>while</b> i &lt; 4;
         out' = out.push(i);
     }.out;
     updated = set_int(arr, 2, 99);
-    if updated.len > 2 then updated[2] else 0
-}
-```
+    <b>if</b> updated.len &gt; 2 <b>then</b> updated[2] <b>else</b> 0
+}</code></pre>
 
 2. **Strictly iterative `<= O(n log n)` data structures:** Store AST/ZIR/type/graph nodes in flat `[Node]` arenas addressed by `int` / `NodeId` handles and traverse with explicit worklist loops (`initial stack = [root]; while stack.len > 0; ...`) — zero unbounded recursion, zero recursive `type` aliases where an arena belongs. Use `Map(K, V)` / `Set(T)` / `FastHashMap` / dense `[T]` tables / binary search / LSD radix sort (`ds.radix`) instead of nested `O(n^2)` scans. Never iterate unordered hash buckets in order-sensitive code without canonical sorting.
 3. **Idiomatic Style & Pitfall Summary (Full Guide: [`docs/ZED_STYLE_GUIDE.md`](../docs/ZED_STYLE_GUIDE.md) / `zed://docs/style-guide`):**
@@ -524,27 +496,23 @@ main() -> int {
   - Use selective package imports (`import syntax.token.{Token, TokenKind};` — acyclic, zero wildcards) and domain-qualified `import libzed.<domain>.<mod>;`.
   - Include concise `//!` module doc headers documenting pure-Zed invariants and ownership under `zed/selfhost/`, `zed/backend/`, or `zed/lib/` with zero shims or incomplete code; return updated state by value `(next_state, out)` or `#ok(val) | #err(Err)`; keep **100%** of modules transitively reachable from tests; verify **4-way differential parity** (`zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF < 1 MB`, `0` debug bytes, `0` RPATH, `0` compiler symbols, `live_objects() == 0`) and `1x -> 8x` PMU scaling (`<= 9.0x`).
 
-```zed
-// Form 0 effect-only helper taking explicit capability handle `m`; zero ambient I/O.
-log_msg(m, flag: bool, msg: Utf8String) {
-    if flag {
-        m.stdout <- msg;
+<pre><code><i>// Form 0 effect-only helper taking explicit capability handle `m`; zero ambient I/O.</i>
+log_msg(m, flag: <b>bool</b>, msg: <b>Utf8String</b>) {
+    <b>if</b> flag {
+        m.stdout &lt;- msg;
     };
 }
 
-// Capability port enters at `main(m)` and flows explicitly into effectful helpers.
+<i>// Capability port enters at `main(m)` and flows explicitly into effectful helpers.</i>
 main(m) {
-    log_msg(m, true, "ok\n");
-}
-```
+    log_msg(m, <b>true</b>, "ok\n");
+}</code></pre>
 
-```zed
-// Canonical standalone CLI entry point receiving argv + raw UTF-8 stdout capability port.
-main(m: MainArgs) {
-    raw_n = if m.args.len > 1 then m.args[1] else "10";
-    m.stdout <- raw_n;
-}
-```
+<pre><code><i>// Canonical standalone CLI entry point receiving argv + raw UTF-8 stdout capability port.</i>
+main(m: <b>MainArgs</b>) {
+    raw_n = <b>if</b> m.args.len &gt; 1 <b>then</b> m.args[1] <b>else</b> "10";
+    m.stdout &lt;- raw_n;
+}</code></pre>
 
 ## 10. Durable Software Engineering Standards (Moderate-to-Large Codebases)
 

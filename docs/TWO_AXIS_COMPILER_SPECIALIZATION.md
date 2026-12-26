@@ -1,6 +1,6 @@
 # §10.0 Two-Axis Compiler Specialization (`HostSpec × TargetProfile`)
 
-> **Status:** Authoritative Executable Architecture Specification (Pre-v0.0.1)
+> **Status:** Authoritative Executable Architecture Specification
 > **Normative References:**
 > - `design/05-compilation-and-runtime/04-codegen-and-targets-part2.md` (§7.7 Two-Axis `S0` Compiler Specialization)
 > - `docs/TODO.md` (§10.0 Two-Axis Compiler Specialization, §14.1–§14.3 Release Matrix & Zero-SDK Cross-Compilation)
@@ -41,8 +41,7 @@ The repository already defines a per-target *hardware capability* struct named `
 
 Target module: `zed/lib/arch/host_spec.zed` (pure `SyntaxMode::DotAssign`, `PortCaps = []`).
 
-```zed
-import lib.arch.target.{
+<pre><code><b>import</b> lib.arch.target.{
   AbiKind,
   ArchTarget,
   IsaKind,
@@ -54,27 +53,26 @@ import lib.arch.target.{
   TargetInfo,
 };
 
-/// Host parallel execution budget (mirrors `strategy::target_spec::CoreBudget`).
-type HostCoreBudget = #unbounded | #singleCore | #maxCores(int[1..=1024]);
+<i>/// Host parallel execution budget (mirrors `strategy::target_spec::CoreBudget`).</i>
+<b>type</b> HostCoreBudget = <b>#unbounded</b> | <b>#singleCore</b> | <b>#maxCores</b>(<b>int</b>[1..=1024]);
 
-/// Host reference-counting atomicity mode derived at S0 from `HostSpec`.
-type HostRcMode = #nonAtomicRc | #atomicRc;
+<i>/// Host reference-counting atomicity mode derived at S0 from `HostSpec`.</i>
+<b>type</b> HostRcMode = <b>#nonAtomicRc</b> | <b>#atomicRc</b>;
 
-/// Host SIMD tier available to the compiler itself (lexer, UTF-8 scan, hashing, bitsets).
-type HostSimdTier = #scalarOnly | #x64Sse42 | #x64Avx2 | #arm64Neon | #wasmSimd128;
+<i>/// Host SIMD tier available to the compiler itself (lexer, UTF-8 scan, hashing, bitsets).</i>
+<b>type</b> HostSimdTier = <b>#scalarOnly</b> | <b>#x64Sse42</b> | <b>#x64Avx2</b> | <b>#arm64Neon</b> | <b>#wasmSimd128</b>;
 
-/// Host numeric representation policy for internal compiler passes.
-type HostNumericPolicy = #nativeF64AndI64 | #deterministicSoftF64;
+<i>/// Host numeric representation policy for internal compiler passes.</i>
+<b>type</b> HostNumericPolicy = <b>#nativeF64AndI64</b> | <b>#deterministicSoftF64</b>;
 
-/// Axis 1: Compile-time specification of the platform on which `zedc` executes.
-struct HostSpec {
+<i>/// Axis 1: Compile-time specification of the platform on which `zedc` executes.</i>
+<b>struct</b> HostSpec {
   arch: ArchTarget,
   runtime: RuntimeProfile,
   core_budget: HostCoreBudget,
   simd_tier: HostSimdTier,
   numeric_policy: HostNumericPolicy,
-}
-```
+}</code></pre>
 
 ### 2.2 Derived `S0` Host Invariants & Folding Rules
 
@@ -82,22 +80,20 @@ Every `HostSpec` resolves at `S0` time to a deterministic set of boolean/enum co
 
 1. **Scheduler Collapse (`SerialCooperative` vs. `HeartbeatWorkStealing`):**
    Consistent with `zed/selfhost/codegen/strategy/target_spec.zed` (`TargetSpec::single_core`, `ThreadSupport::Forbidden`, `HostEnv::Freestanding`), the host scheduler collapses to `SerialInline` whenever:
-   ```zed
-   host_is_serial(h: HostSpec) -> bool =
+
+   <pre><code>host_is_serial(h: HostSpec) -&gt; <b>bool</b> =
      h.runtime.single_core
      || !h.runtime.threads_allowed
      || h.runtime.kernel_mode
-     || h.core_budget == #singleCore
-     || h.arch == #wasm32Wasip1;
-   ```
+     || h.core_budget == <b>#singleCore</b>
+     || h.arch == <b>#wasm32Wasip1</b>;</code></pre>
    When `host_is_serial(h) == true`:
    - `PeSubsystemMask.include_threads = false` and `PeSubsystemMask.include_scheduler = false`.
    - Every `ParFork`, `ParBool`, `DagSchedule`, and `ParFold` inside the compiler itself (e.g., parallel module checking or parallel function codegen) lowers inline with **zero** thread-pool, work-stealing deque, or mutex runtime calls.
 2. **Non-Atomic RC Collapse (`HostRcMode`):**
-   ```zed
-   host_rc_mode(h: HostSpec) -> HostRcMode =
-     if host_is_serial(h) then #nonAtomicRc else #atomicRc;
-   ```
+
+   <pre><code>host_rc_mode(h: HostSpec) -&gt; HostRcMode =
+     <b>if</b> host_is_serial(h) <b>then</b> <b>#nonAtomicRc</b> <b>else</b> <b>#atomicRc</b>;</code></pre>
    On single-core or `wasm32-wasi` compiler builds, every compiler-internal heap object (`UnitImage`, `ZirModule`, AST arenas, interner tables) uses plain non-atomic `inc`/`dec` instead of `lock xadd` (x86-64) or `ldaddal` (AArch64), eliminating atomic bus traffic and cutting code size in hot compiler loops.
 3. **OS Substrate Selection (`zed/lib/arch/{linux,macos,windows,wasi}.zed`):**
    Matching `h.arch` selects exactly one OS substrate module; the other three OS modules become dead code and are pruned to 0 bytes:
@@ -149,59 +145,57 @@ A direct audit of `zed/backend/**` (at base commit `origin/main`) yields **18 ba
 
 Target module: `zed/selfhost/zedc/zedc_profiles.zed` (pure `SyntaxMode::DotAssign`, `PortCaps = []`).
 
-```zed
-import lib.arch.target.{ArchTarget};
+<pre><code><b>import</b> lib.arch.target.{ArchTarget};
 
-/// Exact closed bitset-as-struct of output targets compiled into `zedc`.
-/// Every field is an S0 constant when constructed by a profile preset.
-struct TargetEnableSet {
-  // Canonical 7 release targets (`pure_zed_cmd.zed::ReleaseTargetTriple`)
-  x86_64_linux: bool,
-  aarch64_linux: bool,
-  x86_64_macos: bool,
-  aarch64_macos: bool,
-  x86_64_windows: bool,
-  aarch64_windows: bool,
-  wasm32_wasi: bool,
-  // Accelerators, HDL, and IR bridges (`zed/backend/{gpu_full,hdl,mlir_llvm}`)
-  gpu_cuda: bool,
-  gpu_spirv: bool,
-  gpu_metal: bool,
-  hdl_verilog: bool,
-  mlir_llvm: bool,
-  // Embedded MCU targets (`zed/backend/mcu/targets.zed` + extensibility)
-  mcu_cortex_m0: bool,
-  mcu_cortex_m4: bool,
-  mcu_rv32im: bool,
-  mcu_avr: bool,
-  mcu_xtensa: bool,
+<i>/// Exact closed bitset-as-struct of output targets compiled into `zedc`.</i>
+<i>/// Every field is an S0 constant when constructed by a profile preset.</i>
+<b>struct</b> TargetEnableSet {
+  <i>// Canonical 7 release targets (`pure_zed_cmd.zed::ReleaseTargetTriple`)</i>
+  x86_64_linux: <b>bool</b>,
+  aarch64_linux: <b>bool</b>,
+  x86_64_macos: <b>bool</b>,
+  aarch64_macos: <b>bool</b>,
+  x86_64_windows: <b>bool</b>,
+  aarch64_windows: <b>bool</b>,
+  wasm32_wasi: <b>bool</b>,
+  <i>// Accelerators, HDL, and IR bridges (`zed/backend/{gpu_full,hdl,mlir_llvm}`)</i>
+  gpu_cuda: <b>bool</b>,
+  gpu_spirv: <b>bool</b>,
+  gpu_metal: <b>bool</b>,
+  hdl_verilog: <b>bool</b>,
+  mlir_llvm: <b>bool</b>,
+  <i>// Embedded MCU targets (`zed/backend/mcu/targets.zed` + extensibility)</i>
+  mcu_cortex_m0: <b>bool</b>,
+  mcu_cortex_m4: <b>bool</b>,
+  mcu_rv32im: <b>bool</b>,
+  mcu_avr: <b>bool</b>,
+  mcu_xtensa: <b>bool</b>,
 }
 
-/// Optional compiler & CLI subsystems compiled into `zedc`.
-/// Maps 1-to-1 onto `zed/selfhost/zedc/zedc_lib_types.zed::SubcommandKind`.
-struct CompilerSubsystemMask {
-  jit: bool,
-  lsp: bool,
-  mcp: bool,
-  repl: bool,
-  dwarf: bool,
-  gpu_verify: bool,
-  mop_verify: bool,
-  numeric_emulation: bool,
-  dist_exec: bool,
-  live_debug: bool,
-  bench_pmu: bool,
-  doc_and_diff: bool,
-  proof_and_abi: bool,
+<i>/// Optional compiler &amp; CLI subsystems compiled into `zedc`.</i>
+<i>/// Maps 1-to-1 onto `zed/selfhost/zedc/zedc_lib_types.zed::SubcommandKind`.</i>
+<b>struct</b> CompilerSubsystemMask {
+  jit: <b>bool</b>,
+  lsp: <b>bool</b>,
+  mcp: <b>bool</b>,
+  repl: <b>bool</b>,
+  dwarf: <b>bool</b>,
+  gpu_verify: <b>bool</b>,
+  mop_verify: <b>bool</b>,
+  numeric_emulation: <b>bool</b>,
+  dist_exec: <b>bool</b>,
+  live_debug: <b>bool</b>,
+  bench_pmu: <b>bool</b>,
+  doc_and_diff: <b>bool</b>,
+  proof_and_abi: <b>bool</b>,
 }
 
-/// Axis 2: Complete compiler-build target and subsystem profile.
-struct CompilerTargetProfile {
-  profile_id: Utf8String,
+<i>/// Axis 2: Complete compiler-build target and subsystem profile.</i>
+<b>struct</b> CompilerTargetProfile {
+  profile_id: <b>Utf8String</b>,
   targets: TargetEnableSet,
   subsystems: CompilerSubsystemMask,
-}
-```
+}</code></pre>
 
 ### 3.3 Standard Profile Presets
 
@@ -221,20 +215,18 @@ struct CompilerTargetProfile {
 
 When a specialized `zedc` binary is asked to compile for an excluded target (e.g., `zedc-x86_64-linux-self build --target aarch64-macos app.zed`) or invoke an excluded subsystem (e.g., `zedc-x86_64-linux-self lsp`), it MUST fail closed at argument validation time—**before** reading or lowering the program—with a deterministic diagnostic:
 
-```zed
-/// Fail-closed specialization error returned before any compilation stage runs.
-type ProfileGateError = #targetNotCompiledIn(
-    requested: Utf8String,
-    profile_id: Utf8String,
-    enabled_targets: [Utf8String],
-    suggested_profile: Utf8String,
+<pre><code><i>/// Fail-closed specialization error returned before any compilation stage runs.</i>
+<b>type</b> ProfileGateError = <b>#targetNotCompiledIn</b>(
+    requested: <b>Utf8String</b>,
+    profile_id: <b>Utf8String</b>,
+    enabled_targets: [<b>Utf8String</b>],
+    suggested_profile: <b>Utf8String</b>,
   )
-  | #subsystemNotCompiledIn(
-    subsystem: Utf8String,
-    profile_id: Utf8String,
-    suggested_profile: Utf8String,
-  );
-```
+  | <b>#subsystemNotCompiledIn</b>(
+    subsystem: <b>Utf8String</b>,
+    profile_id: <b>Utf8String</b>,
+    suggested_profile: <b>Utf8String</b>,
+  );</code></pre>
 
 - **Exit Code:** `2` (usage/capability mismatch, distinct from `1` compile error and `0` success).
 - **Plain-Text Diagnostic Format:**
@@ -286,84 +278,80 @@ Currently, `zed/selfhost/zedc/zedc_entry.zed` defines `zedc_entry_smoke()`, whic
 
 Under §10.0, **every production entry point passes constant `(HostSpec, CompilerTargetProfile)` values into `run_cli_with_profile` and `compile_with_profile`**, while `zedc_entry_smoke` remains strictly a test-only root excluded from production `--entry` roots:
 
-```zed
-// zed/selfhost/zedc/zedc_profiles.zed (pure S0-specializable entry points)
+<pre><code><i>// zed/selfhost/zedc/zedc_profiles.zed (pure S0-specializable entry points)</i>
 
-/// Core parameterized CLI driver. All target & subsystem branches depend ONLY on
-/// S0-known `host` and `profile` fields so `pipeline_pe.zed` folds them statically.
+<i>/// Core parameterized CLI driver. All target &amp; subsystem branches depend ONLY on</i>
+<i>/// S0-known `host` and `profile` fields so `pipeline_pe.zed` folds them statically.</i>
 run_cli_with_profile(
   host: HostSpec,
   profile: CompilerTargetProfile,
-  argv: [Utf8String],
-) -> CliRunOutcome {
-  // 1. Parse argv (lightweight, shared across all profiles)
-  // 2. Gate subcommand against `profile.subsystems` -> #subsystemNotCompiledIn
-  // 3. Gate requested target against `profile.targets` -> #targetNotCompiledIn
-  // 4. Dispatch ONLY to statically-enabled backend / linker / subsystem arms
+  argv: [<b>Utf8String</b>],
+) -&gt; CliRunOutcome {
+  <i>// 1. Parse argv (lightweight, shared across all profiles)</i>
+  <i>// 2. Gate subcommand against `profile.subsystems` -&gt; #subsystemNotCompiledIn</i>
+  <i>// 3. Gate requested target against `profile.targets` -&gt; #targetNotCompiledIn</i>
+  <i>// 4. Dispatch ONLY to statically-enabled backend / linker / subsystem arms</i>
   ...
 }
 
-/// Core parameterized compilation entry point (used by CLI, library API, and self-hosting).
+<i>/// Core parameterized compilation entry point (used by CLI, library API, and self-hosting).</i>
 compile_with_profile(
   host: HostSpec,
   profile: CompilerTargetProfile,
   req: CompileRequest,
-) -> CompileOutcome | ProfileGateError { ... }
+) -&gt; CompileOutcome | ProfileGateError { ... }
 
-/// Zero-arg entry points selectable via `zedc build --entry <name> --target <host>`.
-/// `BuildEnv.host_spec` is injected as an S0 constant from `--target <host>` + host flags.
-main() -> int = run_entry_exit(HOST_FROM_BUILD_ENV, PROFILE_ALL);
-main_full() -> int = run_entry_exit(HOST_FROM_BUILD_ENV, PROFILE_ALL);
-main_self() -> int =
+<i>/// Zero-arg entry points selectable via `zedc build --entry &lt;name&gt; --target &lt;host&gt;`.</i>
+<i>/// `BuildEnv.host_spec` is injected as an S0 constant from `--target &lt;host&gt;` + host flags.</i>
+main() -&gt; <b>int</b> = run_entry_exit(HOST_FROM_BUILD_ENV, PROFILE_ALL);
+main_full() -&gt; <b>int</b> = run_entry_exit(HOST_FROM_BUILD_ENV, PROFILE_ALL);
+main_self() -&gt; <b>int</b> =
   run_entry_exit(HOST_FROM_BUILD_ENV, profile_self_for(HOST_FROM_BUILD_ENV));
-main_cpu_only() -> int = run_entry_exit(HOST_FROM_BUILD_ENV, PROFILE_CPU_ONLY);
-main_wasm_only() -> int = run_entry_exit(HOST_FROM_BUILD_ENV, PROFILE_WASM_ONLY);
-main_linux_x64_only() -> int = run_entry_exit(HOST_FROM_BUILD_ENV, PROFILE_LINUX_X64_ONLY);
-main_darwin_arm64_only() -> int =
+main_cpu_only() -&gt; <b>int</b> = run_entry_exit(HOST_FROM_BUILD_ENV, PROFILE_CPU_ONLY);
+main_wasm_only() -&gt; <b>int</b> = run_entry_exit(HOST_FROM_BUILD_ENV, PROFILE_WASM_ONLY);
+main_linux_x64_only() -&gt; <b>int</b> = run_entry_exit(HOST_FROM_BUILD_ENV, PROFILE_LINUX_X64_ONLY);
+main_darwin_arm64_only() -&gt; <b>int</b> =
   run_entry_exit(HOST_FROM_BUILD_ENV, PROFILE_DARWIN_ARM64_ONLY);
-main_mcu_cortex_m() -> int = run_entry_exit(HOST_FROM_BUILD_ENV, PROFILE_MCU_CORTEX_M);
-main_mcu_rv32im() -> int = run_entry_exit(HOST_FROM_BUILD_ENV, PROFILE_MCU_RV32IM);
-main_mcu_avr() -> int = run_entry_exit(HOST_FROM_BUILD_ENV, PROFILE_MCU_AVR);
+main_mcu_cortex_m() -&gt; <b>int</b> = run_entry_exit(HOST_FROM_BUILD_ENV, PROFILE_MCU_CORTEX_M);
+main_mcu_rv32im() -&gt; <b>int</b> = run_entry_exit(HOST_FROM_BUILD_ENV, PROFILE_MCU_RV32IM);
+main_mcu_avr() -&gt; <b>int</b> = run_entry_exit(HOST_FROM_BUILD_ENV, PROFILE_MCU_AVR);
 
-/// Generic custom host x profile factory for programmatic / CI matrix builds.
-main_target_spec(host: HostSpec, profile: CompilerTargetProfile) -> int =
-  run_entry_exit(host, profile);
-```
+<i>/// Generic custom host x profile factory for programmatic / CI matrix builds.</i>
+main_target_spec(host: HostSpec, profile: CompilerTargetProfile) -&gt; <b>int</b> =
+  run_entry_exit(host, profile);</code></pre>
 
 ### 4.2 Profile-Guarded Linker & Backend Dispatch (`zed/backend/link/dispatch.zed`)
 
 In `zed/backend/link/dispatch.zed`, `link_for_target` and `build_program_image` currently match all 7 `TargetTriple` variants unconditionally. Adding a profile-specialized wrapper `link_for_target_profiled` ensures that when `profile.targets.<triple> == false`, `S0` partial evaluation replaces the arm with `#targetNotCompiledIn` and **severs the static call edge** to `elf64_link`, `macho64_link`, `pe_coff_link`, or `wasm32_wasi_link`:
 
-```zed
-link_for_target_profiled(
+<pre><code>link_for_target_profiled(
   profile: CompilerTargetProfile,
   target: TargetTriple,
   img: UnitImage,
-  ident: Utf8String,
-) -> [int] | #linkError | ProfileGateError = match target {
-  #x86_64Linux ->
-    if profile.targets.x86_64_linux then elf64_link(target, img, ident)
-    else target_not_compiled_in("x86_64-linux", profile),
-  #aarch64Linux ->
-    if profile.targets.aarch64_linux then elf64_link(target, img, ident)
-    else target_not_compiled_in("aarch64-linux", profile),
-  #x86_64Macos ->
-    if profile.targets.x86_64_macos then macho64_link(target, img, ident)
-    else target_not_compiled_in("x86_64-macos", profile),
-  #aarch64Macos ->
-    if profile.targets.aarch64_macos then macho64_link(target, img, ident)
-    else target_not_compiled_in("aarch64-macos", profile),
-  #x86_64Windows ->
-    if profile.targets.x86_64_windows then pe_coff_link(target, img, ident)
-    else target_not_compiled_in("x86_64-windows", profile),
-  #aarch64Windows ->
-    if profile.targets.aarch64_windows then pe_coff_link(target, img, ident)
-    else target_not_compiled_in("aarch64-windows", profile),
-  #wasm32Wasi ->
-    if profile.targets.wasm32_wasi then wasm32_wasi_link(img, ident)
-    else target_not_compiled_in("wasm32-wasi", profile),
-};
-```
+  ident: <b>Utf8String</b>,
+) -&gt; [<b>int</b>] | <b>#linkError</b> | ProfileGateError = <b>match</b> target {
+  <b>#x86_64Linux</b> -&gt;
+    <b>if</b> profile.targets.x86_64_linux <b>then</b> elf64_link(target, img, ident)
+    <b>else</b> target_not_compiled_in("x86_64-linux", profile),
+  <b>#aarch64Linux</b> -&gt;
+    <b>if</b> profile.targets.aarch64_linux <b>then</b> elf64_link(target, img, ident)
+    <b>else</b> target_not_compiled_in("aarch64-linux", profile),
+  <b>#x86_64Macos</b> -&gt;
+    <b>if</b> profile.targets.x86_64_macos <b>then</b> macho64_link(target, img, ident)
+    <b>else</b> target_not_compiled_in("x86_64-macos", profile),
+  <b>#aarch64Macos</b> -&gt;
+    <b>if</b> profile.targets.aarch64_macos <b>then</b> macho64_link(target, img, ident)
+    <b>else</b> target_not_compiled_in("aarch64-macos", profile),
+  <b>#x86_64Windows</b> -&gt;
+    <b>if</b> profile.targets.x86_64_windows <b>then</b> pe_coff_link(target, img, ident)
+    <b>else</b> target_not_compiled_in("x86_64-windows", profile),
+  <b>#aarch64Windows</b> -&gt;
+    <b>if</b> profile.targets.aarch64_windows <b>then</b> pe_coff_link(target, img, ident)
+    <b>else</b> target_not_compiled_in("aarch64-windows", profile),
+  <b>#wasm32Wasi</b> -&gt;
+    <b>if</b> profile.targets.wasm32_wasi <b>then</b> wasm32_wasi_link(img, ident)
+    <b>else</b> target_not_compiled_in("wasm32-wasi", profile),
+};</code></pre>
 
 The identical pattern applies to ISA lowering (`x64_full`, `arm64_full`, `wasm_full`, `gpu_full`, `hdl`, `mlir_llvm`, `mcu`) and to CLI subcommand dispatch in `zed/selfhost/zedc/zedc_lib.zed` (`#toolLsp` gated by `profile.subsystems.lsp`, `#toolMcp` by `profile.subsystems.mcp`, `#toolProof`/`#toolAbi` by `profile.subsystems.proof_and_abi`, etc.).
 

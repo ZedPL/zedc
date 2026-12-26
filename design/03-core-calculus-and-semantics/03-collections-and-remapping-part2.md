@@ -29,7 +29,7 @@ into four invertibility tiers:
   and `lower_remap.rs`. Demand-driven runtime Tier 4 (`Backlinked`) secondary
   index materialization and **Option A** (pure collection/graph-scoped backlinks
   with Perceus reader tracking + wave-scoped QSBR reclamation, zero cycle
-  collector) are **planned post-`v0.0.1`** ([`docs/TODO.md` §13](../../docs/TODO.md)).
+  collector) are **planned** ([`docs/TODO.md` §13](../../docs/TODO.md)).
 
 ### 3.7.1 Auto-Total Map Literals (`{ k -> v }`) and First-Class Bijective Maps (`K <-> V`, `K <->? V`, `.inv`)
 
@@ -219,15 +219,13 @@ textLines = utf8Text().then(lines());</code></pre>
 
 Inside `[...]` and `{...}` literals, an `if` element may omit `else` (emitting 0 elements when false), and `if`/`for` elements compose freely with `...` and `...?`:
 
-```zed
-include_extras = true;
+<pre><code>include_extras = <b>true</b>;
 items = [
   "base",
-  if include_extras then ...["one", "two"],
-  if debug then "trace" else "release",
-  for x in xs where x > 0 then x * 2,
-];
-```
+  <b>if</b> include_extras <b>then</b> ...["one", "two"],
+  <b>if</b> debug <b>then</b> "trace" <b>else</b> "release",
+  <b>for</b> x <b>in</b> xs <b>where</b> x &gt; 0 <b>then</b> x * 2,
+];</code></pre>
 
 ### 3. Atom-Aware Spread (`...?expr` — Generalizing Null-Aware Spread to Atoms)
 
@@ -235,11 +233,10 @@ Zed has no `null`; absence and exceptional outcomes are typed **atoms** in a uni
 
 - **Typing rule:** `expr` MUST have type `C | A` where `C` is a valid collection type for the enclosing literal and `A` is a union of atoms (non-atom union members are a static type error).
 - **Bare (payload-less) atoms (`#none`, `#notFound`, `#empty`, `#missing`, or any user zero-payload atom):** Any bare atom arm is skipped cleanly (contributing `0` elements, matching `...expr else #a -> []` / `{}`):
-  ```zed
-  groups = { "a" -> [1, 2] };
-  // `groups["b"]` has type `[int] | #notFound`; `...?` skips bare `#notFound` cleanly:
-  combined = [0, ...?groups["a"], ...?groups["b"], 5];  // [0, 1, 2, 5]
-  ```
+
+  <pre><code>groups = { "a" -&gt; [1, 2] };
+  <i>// `groups["b"]` has type `[int] | #notFound`; `...?` skips bare `#notFound` cleanly:</i>
+  combined = [0, ...?groups["a"], ...?groups["b"], 5];  <i>// [0, 1, 2, 5]</i></code></pre>
 - **Payload-bearing error atoms (`#ioErr(IoErr)`, `#permDenied(path:)`, etc.) FAIL CLOSED:** `...?expr` **SHALL NOT** silently discard payload-bearing error atoms (`E_SPREAD_PAYLOAD_ATOM` with repair suggestions: handle explicitly via `...expr else #ioErr(_) -> []` or propagate).
 - **Redundant-`?` lint:** If `expr` statically contains no atom arms (`expr : C`), the checker emits a fixable lint suggesting plain `...expr`.
 
