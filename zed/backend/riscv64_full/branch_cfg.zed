@@ -1,0 +1,355 @@
+//! `O(1)` indexed block-offset CFG conditional branch lowering and fail-closed B-type/J-type patcher for
+//! `zed/backend/riscv64_full/` (`CODEX_AUDIT B8`, `PortCaps = []`).
+//!
+//! Replaces quadratic per-`br_if` block-list scanning with a single pre-allocated `block_offs` array indexed
+//! in `O(1)` per branch, lowering multi-thousand-block conditional chains in linear `O(N + B)` time with
+//! automatic `b!cc +8; jal` long-branch relaxation and fail-closed range/alignment verification.
+
+PortCaps = [];
+
+import riscv64_full.encode_rv64gc.{RV_K, RV_OPC, enc_b_type, enc_j_type};
+import riscv64_full.lp64d_abi.{rv64_validate_ir_with_dom};
+import x64_full.bytes_util.{fill_ints, gi, si};
+import x64_full.if_convert.{x64_count_val_uses};
+import x64_full.inst.{CC};
+import x64_full.ir.{IR, IrFunc};
+
+/// Architectural RV64 B-type (`±4 KiB`) and J-type (`±1 MiB`) signed byte displacement limits.
+RV64_BR_LIMIT = {
+    #b_min -> -4096,
+    #b_max -> 4094,
+    #j_min -> -1048576,
+    #j_max -> 1048574,
+    #nop_w -> 0x00000013,
+    #ret_w -> 0x00008067,
+    #auipc_t1 -> 0x00000317,
+    #jalr_t1 -> 0x00030067,
+};
+
+/// Fail-closed CFG branch lowering and offset-patching error atoms.
+type Rv64BranchErr = #invalidIr
+    | #cryptoViolation
+    | #jumpRangeExceeded(int)
+    | #misalignedTarget(int)
+    | #invalidBlock(int)
+    | #unsupportedCond(int);
+
+/// Output of `O(N + B)` CFG branch lowering with per-block byte offsets and diagnostic counters.
+struct Rv64CfgBranchImage {
+    words: [int],
+    block_offs: [int],
+    fixups_patched: int,
+    relaxed_branches: int,
+    fallthrough_elided: int,
+    lookups: int,
+}
+
+local struct BrAcc { ws: [int], fix_w: [int], fix_b: [int], relx: int, elid: int, lkups: int }
+
+local ub(w: int, sh: int, m: int) -> int = bitAnd(shr(w, sh), m);
+
+local sext(u: int, bits: int) -> int = if u >= shl(1, bits - 1) then u - shl(1, bits) else u;
+
+/// `O(1)` direct indexed lookup of basic-block byte offset in [block_offs] (`-1` if not yet emitted or OOB).
+rv64_blk_off_lookup(block_offs: [int], blk: int) -> int = if blk >= 0 && blk < block_offs.len {
+    gi(block_offs, blk, -1)
+} else { -1 };
+
+/// Maps canonical Low-ZIR comparison code [cc] to RV64 B-type `(funct3, swap_operands)` fail-closed.
+rv64_cc_to_br_f3(cc: int) -> (int, bool) | Rv64BranchErr = if cc == CC[#e] { (0, false) } else if cc
+    == CC[#ne] { (1, false) } else if cc == CC[#l] { (4, false) } else if cc == CC[#ge] {
+    (5, false)
+} else if cc == CC[#g] { (4, true) } else if cc == CC[#le] { (5, true) } else if cc == CC[#b] {
+    (6, false)
+} else if cc == CC[#ae] { (7, false) } else if cc == CC[#a] { (6, true) } else if cc == CC[#be] {
+    (7, true)
+} else { #unsupportedCond(cc) };
+
+/// Encodes one RV64 B-type branch with strict 4-byte alignment and `[-4096, 4094]` range checks.
+rv64_encode_br_checked(f3: int, rs1: int, rs2: int, rel_bytes: int) -> int | Rv64BranchErr = if rel_bytes
+    mod 4
+    != 0 { #misalignedTarget(rel_bytes) } else if rel_bytes < RV64_BR_LIMIT[#b_min]
+    || rel_bytes > RV64_BR_LIMIT[#b_max] { #jumpRangeExceeded(rel_bytes) } else {
+    match enc_b_type(f3, rs1, rs2, rel_bytes) {
+        #enc32(w) -> w,
+        #encErr(#misalignedImm) -> #misalignedTarget(rel_bytes),
+        #encErr(#badImm) -> #jumpRangeExceeded(rel_bytes),
+        #encErr(_) -> #unsupportedCond(f3),
+    }
+};
+
+/// Encodes one RV64 J-type `jal` with strict 4-byte alignment and `[-1048576, 1048574]` range checks.
+rv64_encode_jal_checked(rd: int, rel_bytes: int) -> int | Rv64BranchErr = if rel_bytes mod 4 != 0 {
+    #misalignedTarget(rel_bytes)
+} else if rel_bytes < RV64_BR_LIMIT[#j_min] || rel_bytes > RV64_BR_LIMIT[#j_max] {
+    #jumpRangeExceeded(rel_bytes)
+} else {
+    match enc_j_type(rd, rel_bytes) {
+        #enc32(w) -> w,
+        #encErr(#misalignedImm) -> #misalignedTarget(rel_bytes),
+        #encErr(#badImm) -> #jumpRangeExceeded(rel_bytes),
+        #encErr(_) -> #invalidBlock(rd),
+    }
+};
+
+/// Patches word index [patch_word] in [words] to branch/jump to byte offset [target_byte_off] fail-closed.
+rv64_patch_branch_or_jump(
+    words: [int],
+    patch_word: int,
+    target_byte_off: int,
+    is_cond: bool,
+    f3: int,
+    rs1: int,
+    rs2: int,
+) -> [int] | Rv64BranchErr = if patch_word < 0 || patch_word >= words.len {
+    #invalidBlock(patch_word)
+} else if target_byte_off < 0 || target_byte_off mod 4 != 0 { #misalignedTarget(target_byte_off) } else {
+    rel = target_byte_off - patch_word * 4;
+    enc = if is_cond then rv64_encode_br_checked(f3, rs1, rs2, rel) else rv64_encode_jal_checked(0, rel);
+    match enc { (e is Rv64BranchErr) -> e, w -> si(words, patch_word, w) }
+};
+
+/// Detects single-use `IR[#cmp]` ops eligible to fuse into their block's `IR[#br_if]` terminator in `O(N)`.
+local detect_fused_cmp(fn: IrFunc, vblk: [int]) -> ([int], [int]) {
+    uses = x64_count_val_uses(fn);
+    r = loop b {
+        initial .fc = fill_ints(fn.num_blocks, -1);
+        initial .fs = fill_ints(fn.ops.len, 0);
+        while b < fn.num_blocks;
+        (bs, bl) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+        ti = bs + bl - 1;
+        cv = if bl >= 2 && gi(fn.ops, ti, -1) == IR[#br_if] then gi(fn.a0, ti, -1) else -1;
+        ok = cv >= bs
+            && cv < ti
+            && gi(fn.ops, cv, -1) == IR[#cmp]
+            && gi(vblk, cv, -1) == b
+            && gi(uses, cv, 0) == 1;
+        if ok {
+            (fc', fs') = (si(fc, b, cv), si(fs, cv, 1));
+        };
+    };
+    (r.fc, r.fs)
+}
+
+local reg_or(vreg_reg: [int], v: int, fallback: int) -> int {
+    r = gi(vreg_reg, v, -1);
+    if r >= 0 && r <= RV_K[#maxReg] then r else fallback
+}
+
+local emit_cond_edge(acc: BrAcc, f3: int, lhs: int, rhs: int, tgt_blk: int, tgt_off: int) -> BrAcc {
+    cur_off = acc.ws.len * 4;
+    rel = tgt_off - cur_off;
+    fits = tgt_off >= 0 && rel mod 4 == 0 && rel >= RV64_BR_LIMIT[#b_min] && rel <= RV64_BR_LIMIT[#b_max];
+    if fits {
+        w = match enc_b_type(f3, lhs, rhs, rel) { #enc32(x) -> x, _ -> RV64_BR_LIMIT[#nop_w] };
+        acc with { ws = acc.ws.push(w), lkups = acc.lkups + 1 }
+    } else {
+        wb = match enc_b_type(bitXor(f3, 1), lhs, rhs, 8) { #enc32(x) -> x, _ -> RV64_BR_LIMIT[#nop_w] };
+        wj = match enc_j_type(0, 0) { #enc32(x) -> x, _ -> RV64_BR_LIMIT[#nop_w] };
+        jal_idx = acc.ws.len + 1;
+        acc with {
+            ws = acc.ws.push(wb).push(wj),
+            fix_w = acc.fix_w.push(jal_idx),
+            fix_b = acc.fix_b.push(tgt_blk),
+            relx = acc.relx + 1,
+            lkups = acc.lkups + 1,
+        }
+    }
+}
+
+local emit_uncond_edge(acc: BrAcc, tgt_blk: int, nxt_blk: int, tgt_off: int) -> BrAcc = if tgt_blk
+    == nxt_blk { acc with { elid = acc.elid + 1 } } else {
+    cur_off = acc.ws.len * 4;
+    rel = tgt_off - cur_off;
+    fits = tgt_off >= 0 && rel mod 4 == 0 && rel >= RV64_BR_LIMIT[#j_min] && rel <= RV64_BR_LIMIT[#j_max];
+    if fits {
+        wj = match enc_j_type(0, rel) { #enc32(x) -> x, _ -> RV64_BR_LIMIT[#nop_w] };
+        acc with { ws = acc.ws.push(wj), lkups = acc.lkups + 1 }
+    } else {
+        wj = match enc_j_type(0, 0) { #enc32(x) -> x, _ -> RV64_BR_LIMIT[#nop_w] };
+        acc with {
+            ws = acc.ws.push(wj),
+            fix_w = acc.fix_w.push(acc.ws.len),
+            fix_b = acc.fix_b.push(tgt_blk),
+            lkups = acc.lkups + 1,
+        }
+    }
+};
+
+local lower_br_if_term(
+    acc: BrAcc,
+    fn: IrFunc,
+    vreg_reg: [int],
+    blk_offs: [int],
+    ti: int,
+    cv: int,
+    nxt: int,
+) -> BrAcc | Rv64BranchErr {
+    (tb, fb) = (gi(fn.a1, ti, -1), gi(fn.a2, ti, -1));
+    cond_res = if cv >= 0 {
+        match rv64_cc_to_br_f3(gi(fn.a2, cv, -1)) {
+            (e is Rv64BranchErr) -> e,
+            (f3, sw) -> {
+                (r0, r1) = (reg_or(vreg_reg, gi(fn.a0, cv, 0), 10), reg_or(vreg_reg, gi(fn.a1, cv, 0), 11));
+                (f3, if sw then r1 else r0, if sw then r0 else r1)
+            },
+        }
+    } else { (1, reg_or(vreg_reg, gi(fn.a0, ti, 0), 10), 0) };
+    match cond_res {
+        (e is Rv64BranchErr) -> e,
+        (f3, lhs, rhs) -> {
+            t_off = rv64_blk_off_lookup(blk_offs, tb);
+            f_off = rv64_blk_off_lookup(blk_offs, fb);
+            if fb == nxt {
+                emit_cond_edge(acc with { elid = acc.elid + 1 }, f3, lhs, rhs, tb, t_off)
+            } else if tb == nxt {
+                emit_cond_edge(acc with { elid = acc.elid + 1 }, bitXor(f3, 1), lhs, rhs, fb, f_off)
+            } else {
+                a1 = emit_cond_edge(acc, f3, lhs, rhs, tb, t_off);
+                emit_uncond_edge(a1, fb, nxt, f_off)
+            }
+        },
+    }
+}
+
+/// Lowers an entire validated multi-block `IrFunc` CFG into 32-bit RV64 branch/jump words in strict
+/// `O(N + B)` time using ONE `O(1)`-indexed `block_offs` table (eliminating `CODEX B8`'s `O(N^2)` scan).
+rv64_lower_cfg_branches(fn: IrFunc, vreg_reg: [int]) -> Rv64CfgBranchImage
+    | Rv64BranchErr = match rv64_validate_ir_with_dom(fn) {
+    #invalidIr -> #invalidIr,
+    #cryptoViolation -> #cryptoViolation,
+    vi -> {
+        (fc, fs) = detect_fused_cmp(fn, vi.vblk);
+        nb = fn.num_blocks;
+        p1 = loop b {
+            initial .acc = BrAcc(ws: [], fix_w: [], fix_b: [], relx: 0, elid: 0, lkups: 0);
+            initial .bo = fill_ints(nb, -1);
+            initial .err: Rv64BranchErr | #none = #none;
+            while b < nb && err == #none;
+            (bs, bl, nxt) = (
+                gi(fn.block_start, b, 0),
+                gi(fn.block_len, b, 0),
+                if b + 1 < nb then b + 1 else -1,
+            );
+            bo1 = si(bo, b, acc.ws.len * 4);
+            ws_body = loop k {
+                initial .w = acc.ws;
+                while k < bl - 1;
+                idx = bs + k;
+                op = gi(fn.ops, idx, -1);
+                skip = gi(fs, idx, 0) != 0 || op == IR[#param] || op == IR[#block_param];
+                w' = if skip then w else w.push(RV64_BR_LIMIT[#nop_w]);
+            }.w;
+            a_body = acc with { ws = ws_body };
+            ti = bs + bl - 1;
+            top = gi(fn.ops, ti, -1);
+            bo' = bo1;
+            if top == IR[#jmp] {
+                tgt = gi(fn.a0, ti, -1);
+                acc' = emit_uncond_edge(a_body, tgt, nxt, rv64_blk_off_lookup(bo1, tgt));
+            } else if top == IR[#br_if] {
+                match lower_br_if_term(a_body, fn, vreg_reg, bo1, ti, gi(fc, b, -1), nxt) {
+                    (e is Rv64BranchErr) -> {
+                        err' = e;
+                    },
+                    na -> {
+                        acc' = na;
+                    },
+                };
+            } else if top == IR[#ret] || top == IR[#ret_word] {
+                acc' = a_body with { ws = a_body.ws.push(RV64_BR_LIMIT[#ret_w]) };
+            } else if top == IR[#tail_call] || top == IR[#tail_call_indirect] {
+                acc' = a_body with {
+                    ws = a_body.ws.push(RV64_BR_LIMIT[#auipc_t1]).push(RV64_BR_LIMIT[#jalr_t1]),
+                };
+            } else {
+                err' = #invalidBlock(b);
+            };
+        };
+        match p1.err {
+            (e is Rv64BranchErr) -> e,
+            #none -> {
+                p2 = loop k {
+                    initial .ws = p1.acc.ws;
+                    initial .err: Rv64BranchErr | #none = #none;
+                    while k < p1.acc.fix_w.len && err == #none;
+                    pw = gi(p1.acc.fix_w, k, -1);
+                    tb = gi(p1.acc.fix_b, k, -1);
+                    toff = rv64_blk_off_lookup(p1.bo, tb);
+                    if toff < 0 {
+                        err' = #invalidBlock(tb);
+                    } else {
+                        match rv64_patch_branch_or_jump(ws, pw, toff, false, 0, 0, 0) {
+                            (e is Rv64BranchErr) -> {
+                                err' = e;
+                            },
+                            nws -> {
+                                ws' = nws;
+                            },
+                        };
+                    };
+                };
+                match p2.err {
+                    (e is Rv64BranchErr) -> e,
+                    #none -> Rv64CfgBranchImage(
+                        words: p2.ws,
+                        block_offs: p1.bo,
+                        fixups_patched: p1.acc.fix_w.len,
+                        relaxed_branches: p1.acc.relx,
+                        fallthrough_elided: p1.acc.elid,
+                        lookups: p1.acc.lkups + p1.acc.fix_w.len,
+                    ),
+                }
+            },
+        }
+    },
+};
+
+local decode_b_off(w: int) -> int = sext(
+    bitOr(
+        bitOr(shl(ub(w, 31, 1), 12), shl(ub(w, 7, 1), 11)),
+        bitOr(shl(ub(w, 25, 63), 5), shl(ub(w, 8, 15), 1)),
+    ),
+    13,
+);
+
+local decode_j_off(w: int) -> int = sext(
+    bitOr(
+        bitOr(shl(ub(w, 31, 1), 20), shl(ub(w, 12, 255), 12)),
+        bitOr(shl(ub(w, 20, 1), 11), shl(ub(w, 21, 1023), 1)),
+    ),
+    21,
+);
+
+/// Verifies every emitted B-type/J-type instruction in [img] targets an exact 4B-aligned in-bounds offset
+/// matching either a recorded block entry or the next-instruction `+8` skip of a relaxed long branch.
+rv64_verify_cfg_branch_targets(img: Rv64CfgBranchImage) -> bool {
+    tot_b = img.words.len * 4;
+    bset = loop b {
+        initial .m: Map(int, int) = Map();
+        while b < img.block_offs.len;
+        o = gi(img.block_offs, b, -1);
+        if o >= 0 {
+            m*.set(o, 1);
+        };
+    }.m;
+    loop i {
+        initial .ok = img.block_offs.len > 0 && img.words.len > 0;
+        while i < img.words.len && ok;
+        w = gi(img.words, i, 0);
+        opc = bitAnd(w, RV_K[#m7]);
+        pc = i * 4;
+        if opc == RV_OPC[#branch] {
+            d = decode_b_off(w);
+            tgt = pc + d;
+            is_skip = d == 8
+                && i + 1 < img.words.len
+                && bitAnd(gi(img.words, i + 1, 0), RV_K[#m7]) == RV_OPC[#jal];
+            ok' = d mod 4 == 0 && tgt >= 0 && tgt < tot_b && (is_skip || bset.contains(tgt));
+        } else if opc == RV_OPC[#jal] {
+            d = decode_j_off(w);
+            tgt = pc + d;
+            ok' = d mod 4 == 0 && tgt >= 0 && tgt < tot_b && bset.contains(tgt);
+        };
+    }.ok
+}

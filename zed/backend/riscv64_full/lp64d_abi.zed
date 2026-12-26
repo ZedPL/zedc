@@ -1,0 +1,413 @@
+//! Unified RISC-V 64 LP64D calling-convention ABI planner, caller/callee parameter marshaling emitters, and
+//! target-specific RV64 LP64D IR validator (`CODEX_AUDIT B7`, `PortCaps = []`).
+//!
+//! Single source of truth shared across `riscv64_full` liveness, register allocation, frame stack-slot
+//! sizing, parameter marshaling/unpacking, and IR validation:
+//! - Integer (`i64`/`ptr`) args use `a0..a7`, then stack slots (`sn * 8`).
+//! - Floating (`f64`) args use `fa0..fa7`; when `fa0..fa7` are exhausted and integer `a0..a7` remain, they
+//!   fall back to `#f64_in_gpr` (`a0..a7` via `fmv.x.d`/`fmv.d.x`), spilling to stack ONLY when both banks
+//!   are full.
+//! - Tail calls (`tail_call` / `tail_call_indirect`) are validated against LP64D (`stk_count == 0`, e.g.
+//!   7-int, 8-int, 9..16-f64, 6-int+10-f64, 8-int+8-f64), never SysV x86-64's 6-GPR / 8-XMM cap.
+
+PortCaps = [];
+
+import riscv64_full.isa_tiers.{RV64_GPR, feat_zbb, tier_has_features};
+import riscv64_full.lower_ops.{enc_i, enc_r, enc_s, fits_imm12, lower_const_i64};
+import x64_full.bytes_util.{fill_ints, gi, si};
+import x64_full.ir.{IR, IrFunc, TY, ir_produces_val};
+import x64_full.ir_dom.{ir_dom_inst_dominates};
+import x64_full.ir_validate.{IrValidInfo, ir_cryptosafe_reason, ir_validate_with_dom};
+
+/// LP64D argument placement classes produced by [rv64_plan_lp64d_args].
+LP64D_LOC = { #gpr -> 0, #fpr -> 1, #f64_in_gpr -> 2, #stk -> 3 };
+
+/// Architectural opcodes, scratch registers (`t4=29`, `t5=30`, `t6=31`, `ft10=30`, `ft11=31`), and x64 masks.
+local ABI_K = {
+    #a0 -> 10,
+    #arg_regs -> 8,
+    #sp -> 2,
+    #t4 -> 29,
+    #t5 -> 30,
+    #t6 -> 31,
+    #ft10 -> 30,
+    #ft11 -> 31,
+    #opc_ld -> 0x03,
+    #opc_fld -> 0x07,
+    #opc_imm -> 0x13,
+    #opc_sd -> 0x23,
+    #opc_fsd -> 0x27,
+    #opc_op -> 0x33,
+    #opc_fp -> 0x53,
+    #f7_fsgnj -> 0x11,
+    #f7_fmv_xd -> 0x71,
+    #f7_fmv_dx -> 0x79,
+    #x64_bitcnt_mask -> 56,
+};
+
+/// Complete LP64D register/stack placement plan for an ordered call or parameter type list.
+struct Lp64dPlan { kinds: [int], slots: [int], gpr_used: int, fpr_used: int, stk_count: int }
+
+// --- 1. Single-Source-of-Truth LP64D Argument & Parameter Planner ---
+
+/// Plans exact RISC-V LP64D register/stack placements for ordered argument types [is_f64s].
+rv64_plan_lp64d_args(is_f64s: [bool]) -> Lp64dPlan {
+    r = loop k {
+        initial .kinds: [int] = [];
+        initial .slots: [int] = [];
+        initial .gn = 0;
+        initial .fn = 0;
+        initial .sn = 0;
+        while k < is_f64s.len;
+        isf = is_f64s[k] else #outOfBounds -> false;
+        if isf {
+            if fn < ABI_K[#arg_regs] {
+                (kinds', slots', fn') = (kinds.push(LP64D_LOC[#fpr]), slots.push(ABI_K[#a0] + fn), fn + 1);
+            } else if gn < ABI_K[#arg_regs] {
+                (kinds', slots', gn') = (
+                    kinds.push(LP64D_LOC[#f64_in_gpr]),
+                    slots.push(ABI_K[#a0] + gn),
+                    gn + 1,
+                );
+            } else {
+                (kinds', slots', sn') = (kinds.push(LP64D_LOC[#stk]), slots.push(sn), sn + 1);
+            };
+        } else if gn < ABI_K[#arg_regs] {
+            (kinds', slots', gn') = (kinds.push(LP64D_LOC[#gpr]), slots.push(ABI_K[#a0] + gn), gn + 1);
+        } else {
+            (kinds', slots', sn') = (kinds.push(LP64D_LOC[#stk]), slots.push(sn), sn + 1);
+        };
+    };
+    Lp64dPlan(kinds: r.kinds, slots: r.slots, gpr_used: r.gn, fpr_used: r.fn, stk_count: r.sn)
+}
+
+/// Plans LP64D outgoing argument locations for `fn.call_args[start .. start + len]`.
+rv64_plan_lp64d_call(fn: IrFunc, start: int, len: int) -> Lp64dPlan {
+    if start < 0 || len <= 0 || start + len > fn.call_args.len {
+        Lp64dPlan(kinds: [], slots: [], gpr_used: 0, fpr_used: 0, stk_count: 0)
+    } else {
+        fs = for k in 0..<len { gi(fn.types, gi(fn.call_args, start + k, 0), 0) == TY[#f64] };
+        rv64_plan_lp64d_args(fs)
+    }
+}
+
+/// Plans LP64D incoming parameter locations for block-0 `IR[#param]` instructions; returns `(plan, vregs)`.
+rv64_plan_lp64d_params(fn: IrFunc) -> (Lp64dPlan, [int]) {
+    bs0 = gi(fn.block_start, 0, 0);
+    bl0 = gi(fn.block_len, 0, 0);
+    p = loop k {
+        initial .vs: [int] = [];
+        initial .fs: [bool] = [];
+        while k < bl0;
+        idx = bs0 + k;
+        if gi(fn.ops, idx, -1) == IR[#param] {
+            (vs', fs') = (vs.push(idx), fs.push(gi(fn.types, idx, 0) == TY[#f64]));
+        };
+    };
+    (rv64_plan_lp64d_args(p.fs), p.vs)
+}
+
+/// Counts outgoing LP64D stack argument slots for call instruction [call_idx] (with `f64`-in-GPR fallback).
+rv64_lp64d_out_stack_slots(fn: IrFunc, call_idx: int) -> int = rv64_plan_lp64d_call(
+    fn,
+    gi(fn.a1, call_idx, 0),
+    gi(fn.a2, call_idx, 0),
+).stk_count;
+
+/// Builds per-vreg incoming LP64D physical register hints (`10..=17` for `a0..a7`/`fa0..fa7`, else `-1`).
+rv64_lp64d_param_hints(fn: IrFunc) -> [int] {
+    (plan, pvs) = rv64_plan_lp64d_params(fn);
+    loop k {
+        initial .h = fill_ints(fn.ops.len, -1);
+        while k < pvs.len;
+        (kd, sl) = (gi(plan.kinds, k, 0), gi(plan.slots, k, 0));
+        if kd == LP64D_LOC[#gpr] || kd == LP64D_LOC[#fpr] {
+            h' = si(h, gi(pvs, k, 0), sl);
+        };
+    }.h
+}
+
+/// Returns `true` iff sibling tail call `fn.call_args[st .. st + ln]` fits strictly in LP64D registers.
+rv64_lp64d_tail_call_ok(fn: IrFunc, st: int, ln: int) -> bool = st >= 0
+    && ln >= 0
+    && st + ln <= fn.call_args.len
+    && rv64_plan_lp64d_call(fn, st, ln).stk_count == 0;
+
+// --- 2. Unified LP64D Caller/Callee Parameter Placement Emitters ---
+
+local ok_reg(r: int) -> bool = r >= 0 && r <= 31;
+
+local emit_sp_mem(ws: [int], is_st: bool, is_fp: bool, reg: int, off: int) -> [int] {
+    (sp, t4) = (ABI_K[#sp], ABI_K[#t4]);
+    opc = if is_st { if is_fp then ABI_K[#opc_fsd] else ABI_K[#opc_sd] } else if is_fp {
+        ABI_K[#opc_fld]
+    } else { ABI_K[#opc_ld] };
+    if fits_imm12(off) {
+        ws.push(if is_st then enc_s(opc, 3, sp, reg, off) else enc_i(opc, reg, 3, sp, off))
+    } else {
+        w1 = lower_const_i64(ws, t4, off).push(enc_r(ABI_K[#opc_op], t4, 0, sp, t4, 0));
+        w1.push(if is_st then enc_s(opc, 3, t4, reg, 0) else enc_i(opc, reg, 3, t4, 0))
+    }
+}
+
+local emit_reg_mv(ws: [int], dst: int, src: int, is_fp: bool) -> [int] = if dst == src { ws } else if is_fp {
+    ws.push(enc_r(ABI_K[#opc_fp], dst, 0, src, src, ABI_K[#f7_fsgnj]))
+} else { ws.push(enc_i(ABI_K[#opc_imm], dst, 0, src, 0)) };
+
+local emit_loc_mv(ws: [int], dst: int, src: int, is_fp: bool) -> [int] {
+    tmp = if is_fp then ABI_K[#ft11] else ABI_K[#t6];
+    if dst == src { ws } else if dst < 32 && src < 32 { emit_reg_mv(ws, dst, src, is_fp) } else if dst < 32 {
+        emit_sp_mem(ws, false, is_fp, dst, src - 32)
+    } else if src < 32 { emit_sp_mem(ws, true, is_fp, src, dst - 32) } else {
+        emit_sp_mem(emit_sp_mem(ws, false, is_fp, tmp, src - 32), true, is_fp, tmp, dst - 32)
+    }
+}
+
+local find_cyc_next(cdn: [int], dsts: [int], sc: int, fallback: int) -> int = loop j {
+    initial .nx = fallback;
+    while j < dsts.len;
+    nx' = if gi(cdn, j, 1) == 0 && gi(dsts, j, 0) == sc then j else nx;
+}.nx;
+
+/// Emits simultaneous parallel moves `dsts <- srcs` (`<32` = phys reg, `>=32` = byte offset `loc - 32(sp)`),
+/// breaking pure register cycles via `t5` (30) / `ft10` (30).
+rv64_emit_lp64d_par_copy(ws: [int], dsts: [int], srcs: [int], is_fp: bool) -> [int] {
+    k = dsts.len;
+    cyc_tmp = if is_fp then ABI_K[#ft10] else ABI_K[#t5];
+    if k <= 1 { if k == 1 then emit_loc_mv(ws, gi(dsts, 0, 0), gi(srcs, 0, 0), is_fp) else ws } else {
+        loop {
+            initial .w = ws;
+            initial .dn = for j in 0..<k { if gi(dsts, j, 0) == gi(srcs, j, 0) then 1 else 0 };
+            initial .go = true;
+            while go;
+            pk = loop j {
+                initial .r = -1;
+                initial .m = -1;
+                while j < k && r < 0;
+                if gi(dn, j, 1) == 0 {
+                    m' = if m < 0 then j else m;
+                    blk = loop x {
+                        initial .h = false;
+                        while x < k && !h;
+                        h' = gi(dn, x, 1) == 0 && gi(srcs, x, 0) == gi(dsts, j, 0);
+                    }.h;
+                    r' = if !blk then j else r;
+                };
+            };
+            if pk.m < 0 {
+                go' = false;
+            } else if pk.r >= 0 {
+                (w', dn') = (emit_loc_mv(w, gi(dsts, pk.r, 0), gi(srcs, pk.r, 0), is_fp), si(dn, pk.r, 1));
+            } else {
+                sv = gi(dsts, pk.m, 0);
+                cw = loop step {
+                    initial .cw = emit_loc_mv(w, cyc_tmp, sv, is_fp);
+                    initial .cdn = dn;
+                    initial cur = pk.m;
+                    initial cg = true;
+                    while cg && step < k;
+                    (dc, sc) = (gi(dsts, cur, 0), gi(srcs, cur, 0));
+                    cdn' = si(cdn, cur, 1);
+                    if sc == sv {
+                        (cw', cg') = (emit_loc_mv(cw, dc, cyc_tmp, is_fp), false);
+                    } else {
+                        cw' = emit_loc_mv(cw, dc, sc, is_fp);
+                        cur' = find_cyc_next(cdn', dsts, sc, pk.m);
+                    };
+                };
+                (w', dn') = (cw.cw, cw.cdn);
+            };
+        }.w
+    }
+}
+
+local vreg_loc(vreg_reg: [int], vreg_spill: [int], spill_base: int, v: int) -> int | #encOutOfBounds {
+    if v < 0 || v >= vreg_reg.len || v >= vreg_spill.len { #encOutOfBounds } else {
+        r = gi(vreg_reg, v, -1);
+        if ok_reg(r) { r } else {
+            sl = gi(vreg_spill, v, -1);
+            if sl >= 0 && spill_base >= 0 then 32 + spill_base + sl * 8 else #encOutOfBounds
+        }
+    }
+}
+
+/// Emits callee-side LP64D parameter unpacking words (`fa0..fa7`, `f64_in_gpr` via `fmv.d.x`, `a0..a7`, and
+/// caller stack args at `frame_bytes + sn * 8(sp)`) into allocated registers/spill slots.
+rv64_emit_lp64d_callee_params(
+    ws: [int],
+    fn: IrFunc,
+    vreg_reg: [int],
+    vreg_spill: [int],
+    spill_base: int,
+    frame_bytes: int,
+) -> [int] | #encOutOfBounds {
+    if frame_bytes < 0 || spill_base < 0 { #encOutOfBounds } else {
+        (plan, pvs) = rv64_plan_lp64d_params(fn);
+        pm = loop k {
+            initial .gd: [int] = [];
+            initial .gs: [int] = [];
+            initial .fd: [int] = [];
+            initial .fs: [int] = [];
+            initial .fg_dst: [int] = [];
+            initial .fg_gpr: [int] = [];
+            initial .ok = true;
+            while k < pvs.len && ok;
+            v = gi(pvs, k, -1);
+            if gi(vreg_reg, v, -1) >= 0 || gi(vreg_spill, v, -1) >= 0 {
+                (kd, sl, isf) = (gi(plan.kinds, k, 0), gi(plan.slots, k, 0), gi(fn.types, v, 0) == TY[#f64]);
+                match vreg_loc(vreg_reg, vreg_spill, spill_base, v) {
+                    #encOutOfBounds -> {
+                        ok' = false;
+                    },
+                    dst -> if kd == LP64D_LOC[#f64_in_gpr] {
+                        (fg_dst', fg_gpr') = (fg_dst.push(dst), fg_gpr.push(sl));
+                    } else {
+                        src = if kd == LP64D_LOC[#stk] then 32 + frame_bytes + sl * 8 else sl;
+                        if isf {
+                            (fd', fs') = (fd.push(dst), fs.push(src));
+                        } else {
+                            (gd', gs') = (gd.push(dst), gs.push(src));
+                        };
+                    },
+                };
+            };
+        };
+        if !pm.ok { #encOutOfBounds } else {
+            w1 = rv64_emit_lp64d_par_copy(ws, pm.fd, pm.fs, true);
+            w2 = loop k {
+                initial .w = w1;
+                while k < pm.fg_dst.len;
+                (dst, sg) = (gi(pm.fg_dst, k, 0), gi(pm.fg_gpr, k, ABI_K[#a0]));
+                w' = if dst < 32 then w.push(
+                    enc_r(ABI_K[#opc_fp], dst, 0, sg, 0, ABI_K[#f7_fmv_dx]),
+                ) else emit_sp_mem(w, true, false, sg, dst - 32);
+            }.w;
+            rv64_emit_lp64d_par_copy(w2, pm.gd, pm.gs, false)
+        }
+    }
+}
+
+/// Emits caller-side LP64D argument marshaling words (`#stk` -> `sn * 8(sp)`, `#gpr` -> `a0..a7`,
+/// `#f64_in_gpr` -> `a0..a7` via `fmv.x.d`/`ld`, `#fpr` -> `fa0..fa7`) using the same planner.
+rv64_emit_lp64d_call_args(
+    ws: [int],
+    fn: IrFunc,
+    call_idx: int,
+    vreg_reg: [int],
+    vreg_spill: [int],
+    spill_base: int,
+) -> [int] | #encOutOfBounds {
+    (st, ln) = (gi(fn.a1, call_idx, -1), gi(fn.a2, call_idx, -1));
+    if spill_base < 0 || st < 0 || ln < 0 || st + ln > fn.call_args.len { #encOutOfBounds } else {
+        plan = rv64_plan_lp64d_call(fn, st, ln);
+        if spill_base < plan.stk_count * 8 { #encOutOfBounds } else {
+            res = loop k {
+                initial .w = ws;
+                initial .gd: [int] = [];
+                initial .gs: [int] = [];
+                initial .fd: [int] = [];
+                initial .fs: [int] = [];
+                initial .fg_gpr: [int] = [];
+                initial .fg_src: [int] = [];
+                initial .ok = true;
+                while k < ln && ok;
+                av = gi(fn.call_args, st + k, -1);
+                (kd, sl, isf) = (gi(plan.kinds, k, 0), gi(plan.slots, k, 0), gi(fn.types, av, 0) == TY[#f64]);
+                match vreg_loc(vreg_reg, vreg_spill, spill_base, av) {
+                    #encOutOfBounds -> {
+                        ok' = false;
+                    },
+                    loc -> if kd == LP64D_LOC[#gpr] {
+                        (gd', gs') = (gd.push(sl), gs.push(loc));
+                    } else if kd == LP64D_LOC[#fpr] {
+                        (fd', fs') = (fd.push(sl), fs.push(loc));
+                    } else if kd == LP64D_LOC[#f64_in_gpr] {
+                        (fg_gpr', fg_src') = (fg_gpr.push(sl), fg_src.push(loc));
+                    } else {
+                        w' = emit_loc_mv(w, 32 + sl * 8, loc, isf);
+                    },
+                };
+            };
+            if !res.ok { #encOutOfBounds } else {
+                w1 = rv64_emit_lp64d_par_copy(res.w, res.gd, res.gs, false);
+                w2 = loop k {
+                    initial .w = w1;
+                    while k < res.fg_gpr.len;
+                    (dg, sloc) = (gi(res.fg_gpr, k, ABI_K[#a0]), gi(res.fg_src, k, 0));
+                    w' = if sloc < 32 then w.push(
+                        enc_r(ABI_K[#opc_fp], dg, 0, sloc, 0, ABI_K[#f7_fmv_xd]),
+                    ) else emit_sp_mem(w, false, false, dg, sloc - 32);
+                }.w;
+                rv64_emit_lp64d_par_copy(w2, res.fd, res.fs, true)
+            }
+        }
+    }
+}
+
+// --- 3. Unified Target-Specific RV64 LP64D IR Validator ---
+
+/// Validates LP64D tail-call arg slices (`stk_count == 0`) and SSA dominance for every tail call in [fn].
+local rv64_tail_calls_ok(fn: IrFunc, vi: IrValidInfo) -> bool {
+    n = fn.ops.len;
+    loop i {
+        initial .ok = true;
+        while i < n && ok;
+        op = gi(fn.ops, i, -1);
+        if op == IR[#tail_call] || op == IR[#tail_call_indirect] {
+            (st, ln) = (gi(fn.a1, i, -1), gi(fn.a2, i, -1));
+            ok' = rv64_lp64d_tail_call_ok(fn, st, ln)
+                && loop k {
+                    initial .aok = true;
+                    while k < ln && aok;
+                    av = gi(fn.call_args, st + k, -1);
+                    aok' = av >= 0
+                        && av < i
+                        && ir_produces_val(gi(fn.ops, av, -1))
+                        && ir_dom_inst_dominates(vi.dom, vi.vblk, av, i);
+                }.aok;
+        };
+    }.ok
+}
+
+/// Maps RV64 `Zbb` feature gating cleanly onto the shared structural validator's bitcount feature slots.
+local rv64_mapped_feats(host_features: int) -> int = if tier_has_features(host_features, feat_zbb()) {
+    bitOr(host_features, ABI_K[#x64_bitcnt_mask])
+} else { bitAnd(host_features, bitNot(ABI_K[#x64_bitcnt_mask])) };
+
+/// Validates [fn] structurally and under `@cryptosafe` using RV64 LP64D tail-call rules (`stk_count == 0`)
+/// and RV64 `Zbb` feature gating (never SysV x86-64's 6-GPR/8-XMM tail-call cap or x64 CPUID bit collision).
+rv64_validate_ir_with_dom(fn: IrFunc) -> IrValidInfo | #invalidIr | #cryptoViolation {
+    n = fn.ops.len;
+    mf = rv64_mapped_feats(fn.host_features);
+    has_tc = loop i {
+        initial .hit = false;
+        while i < n && !hit;
+        op = gi(fn.ops, i, -1);
+        hit' = op == IR[#tail_call] || op == IR[#tail_call_indirect];
+    }.hit;
+    if !has_tc { ir_validate_with_dom(fn with { host_features = mf }) } else {
+        a2_s = loop i {
+            initial .out: [int] = [];
+            while i < fn.a2.len;
+            op = gi(fn.ops, i, -1);
+            is_tc = op == IR[#tail_call] || op == IR[#tail_call_indirect];
+            out*.push(if is_tc then 0 else gi(fn.a2, i, 0));
+        }.out;
+        match ir_validate_with_dom(fn with { a2 = a2_s, host_features = mf, cryptosafe = false }) {
+            #invalidIr -> #invalidIr,
+            #cryptoViolation -> #cryptoViolation,
+            vi -> if !rv64_tail_calls_ok(fn, vi) { #invalidIr } else if fn.cryptosafe
+                && ir_cryptosafe_reason(fn) != "" { #cryptoViolation } else { vi },
+        }
+    }
+}
+
+/// Validates [fn] under RV64 LP64D ABI + `Zbb` + `@cryptosafe` rules and returns its `#secret` taint vector.
+rv64_validate_ir(fn: IrFunc) -> [int] | #invalidIr | #cryptoViolation = match rv64_validate_ir_with_dom(fn) {
+    #invalidIr -> #invalidIr,
+    #cryptoViolation -> #cryptoViolation,
+    vi -> vi.taint,
+};
+
+/// Returns `true` iff [r] is one of the 8 LP64D integer/FP argument registers (`a0..a7` / `fa0..fa7`).
+rv64_is_lp64d_arg_reg(r: int) -> bool = r >= RV64_GPR[#a0] && r <= RV64_GPR[#a7];
