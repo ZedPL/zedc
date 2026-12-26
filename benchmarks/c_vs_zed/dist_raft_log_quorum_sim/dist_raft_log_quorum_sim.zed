@@ -1,0 +1,665 @@
+//! Deterministic 7-Node Raft Log Replication, Leader Election, Snapshot Compaction & Quorum Commit Simulator
+//! (Pure Zed, `PortCaps = []`).
+//!
+//! Self-contained flat-arena Raft engine with Castagnoli CRC32C (0x82F63B78) WAL entry chaining, Raft §5.4.1
+//! log up-to-date RequestVote elections, §8 leader no-op entries, AppendEntries with conflict backtracking
+//! and suffix truncation, §5.4.2 quorum commit advancement, 128-key state machine (SET/ADD/XOR/XFER),
+//! snapshot compaction with InstallSnapshot RPCs, and bit-exact 64-bit FNV-1a parity with its C99 reference
+//! counterpart.
+
+PortCaps = [];
+
+local N_NODES: int = 7;
+
+local QUORUM: int = 4;
+
+local SM_KEYS: int = 128;
+
+local LOG_CAP: int = 128;
+
+local ENTRY_WORDS: int = 6;
+
+local SNAP_THRESHOLD: int = 32;
+
+local MAX_BATCH: int = 6;
+
+local TICKS_PER_ROUND: int = 240;
+
+local ACTIVE_TICKS: int = 192;
+
+local BASE_ROUNDS: int = 160;
+
+local NODE_STRIDE: int = 27;
+
+local ST_LEN: int = 14;
+
+local ROLE_FOLLOWER: int = 0;
+
+local ROLE_CANDIDATE: int = 1;
+
+local ROLE_LEADER: int = 2;
+
+local OP_SET: int = 0;
+
+local OP_ADD: int = 1;
+
+local OP_XOR: int = 2;
+
+local OP_XFER: int = 3;
+
+local OP_NOOP: int = 4;
+
+local FRAME_MAGIC: int = 1380009556;
+
+local CRC32C_POLY: int = 2197175160;
+
+local U32_MASK: int = 4294967295;
+
+local I31_MASK: int = 2147483647;
+
+/// Split-limb 64-bit FNV-1a digest state.
+struct Hash64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// Flat integer arenas for the deterministic 7-node Raft cluster.
+struct Cluster {
+    meta: [int] = [],
+    log: [int] = [],
+    kv: [int] = [],
+    snap_kv: [int] = [],
+    part: [int] = [],
+    st: [int] = [],
+}
+
+local zeros_i(n: int) -> [int] = for _i in 0..<n { 0 };
+
+local gi(a: [int], i: int) -> int = if i >= 0 && i < a.len { a[i] } else { 0 };
+
+local si(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local add_st(st: [int], i: int, d: int) -> [int] = si(st, i, gi(st, i) + d);
+
+local lcg_next(s: int) -> int = bitAnd(s * 1103515245 + 12345, I31_MASK);
+
+local meta_off(n: int, f: int) -> int = n * NODE_STRIDE + f;
+
+local log_off(n: int, slot: int) -> int = (n * LOG_CAP + slot) * ENTRY_WORDS;
+
+local init_crc32c_table() -> [int] {
+    for i in 0..<256 {
+        loop b {
+            initial .c = i;
+            while b < 8;
+            c' = if bitAnd(c, 1) != 0 { bitAnd(bitXor(shr(c, 1), CRC32C_POLY), U32_MASK) } else {
+                bitAnd(shr(c, 1), U32_MASK)
+            };
+        }.c
+    }
+}
+
+local crc32c_u32(tab: [int], crc: int, w: int) -> int {
+    c1 = bitAnd(bitXor(shr(crc, 8), gi(tab, bitAnd(bitXor(crc, bitAnd(w, 255)), 255))), U32_MASK);
+    c2 = bitAnd(bitXor(shr(c1, 8), gi(tab, bitAnd(bitXor(c1, bitAnd(shr(w, 8), 255)), 255))), U32_MASK);
+    c3 = bitAnd(bitXor(shr(c2, 8), gi(tab, bitAnd(bitXor(c2, bitAnd(shr(w, 16), 255)), 255))), U32_MASK);
+    bitAnd(bitXor(shr(c3, 8), gi(tab, bitAnd(bitXor(c3, bitAnd(shr(w, 24), 255)), 255))), U32_MASK)
+}
+
+local entry_crc(tab: [int], idx: int, term: int, op: int, key: int, val: int, prev_crc: int) -> int {
+    c0 = crc32c_u32(tab, U32_MASK, FRAME_MAGIC);
+    c1 = crc32c_u32(tab, c0, idx);
+    c2 = crc32c_u32(tab, c1, term);
+    c3 = crc32c_u32(tab, c2, op);
+    c4 = crc32c_u32(tab, c3, key);
+    c5 = crc32c_u32(tab, c4, val);
+    c6 = crc32c_u32(tab, c5, prev_crc);
+    bitAnd(bitXor(c6, U32_MASK), U32_MASK)
+}
+
+local state_crc(tab: [int], snap_idx: int, snap_term: int, kv: [int], base_off: int) -> int {
+    c0 = crc32c_u32(tab, crc32c_u32(tab, crc32c_u32(tab, U32_MASK, FRAME_MAGIC), snap_idx), snap_term);
+    cf = loop i {
+        initial .c = c0;
+        while i < SM_KEYS;
+        c' = crc32c_u32(tab, c, bitAnd(gi(kv, base_off + i), U32_MASK));
+    }.c;
+    bitAnd(bitXor(cf, U32_MASK), U32_MASK)
+}
+
+local fnv64_u32(h: Hash64, v: int) -> Hash64 {
+    x = bitAnd(v, U32_MASK);
+    r = loop k {
+        initial .hi = h.hi;
+        initial .lo = h.lo;
+        while k < 4;
+        b = bitAnd(shr(x, k * 8), 255);
+        lo1 = bitAnd(bitXor(lo, b), U32_MASK);
+        p0 = lo1 * 435;
+        carry = bitAnd(shr(p0, 32), U32_MASK);
+        nhi = bitAnd(hi * 435 + bitAnd(lo1, 16777215) * 256 + carry, U32_MASK);
+        (hi', lo') = (nhi, bitAnd(p0, U32_MASK));
+    };
+    Hash64(hi: r.hi, lo: r.lo)
+}
+
+local fnv64_hex(h: Hash64) -> Utf8String = loop i {
+    initial .out = "";
+    while i < 16;
+    d = bitAnd(shr(if i < 8 { h.hi } else { h.lo }, (7 - bitAnd(i, 7)) * 4), 15);
+    out' = out ++ "0123456789abcdef".slice(d, d + 1);
+}.out;
+
+local parse_scale(s: Utf8String) -> int {
+    bs = s.bytes();
+    r = loop i {
+        initial .acc = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bitAnd(bs[i], 255);
+        valid = b >= 48 && b <= 57;
+        next_acc = if valid {
+            cand = acc * 10 + (b - 48);
+            if cand > 64 { 64 } else { cand }
+        } else { acc };
+        (ok', acc') = (valid, next_acc);
+    };
+    if r.ok && r.acc >= 1 { r.acc } else { 1 }
+}
+
+local last_log_idx(meta: [int], n: int) -> int = gi(meta, meta_off(n, 6)) + gi(meta, meta_off(n, 9));
+
+local term_at(meta: [int], log: [int], n: int, idx: int) -> int {
+    base = gi(meta, meta_off(n, 6));
+    len = gi(meta, meta_off(n, 9));
+    if idx == base { gi(meta, meta_off(n, 7)) } else if idx > base && idx <= base + len {
+        gi(log, log_off(n, idx - base - 1) + 1)
+    } else { -1 }
+}
+
+local crc_at(meta: [int], log: [int], n: int, idx: int) -> int {
+    base = gi(meta, meta_off(n, 6));
+    len = gi(meta, meta_off(n, 9));
+    if idx == base { gi(meta, meta_off(n, 26)) } else if idx > base && idx <= base + len {
+        gi(log, log_off(n, idx - base - 1) + 5)
+    } else { 0 }
+}
+
+local write_entry(
+    log: [int],
+    n: int,
+    slot: int,
+    idx: int,
+    term: int,
+    op: int,
+    key: int,
+    val: int,
+    ecrc: int,
+) -> [int] {
+    o = log_off(n, slot);
+    l0 = si(log, o, idx);
+    l1 = si(l0, o + 1, term);
+    l2 = si(l1, o + 2, op);
+    l3 = si(l2, o + 3, key);
+    l4 = si(l3, o + 4, val);
+    si(l4, o + 5, ecrc)
+}
+
+local init_cluster(tab: [int], r: int) -> Cluster {
+    kv0 = zeros_i(N_NODES * SM_KEYS);
+    init_crc = state_crc(tab, 0, 0, kv0, 0);
+    meta1 = loop n {
+        initial .m = zeros_i(N_NODES * NODE_STRIDE);
+        while n < N_NODES;
+        m1 = si(
+            si(si(m, meta_off(n, 1), -1), meta_off(n, 2), ROLE_FOLLOWER),
+            meta_off(n, 4),
+            10 + (r * 5 + n * 7) mod 13,
+        );
+        m2 = si(si(m1, meta_off(n, 8), init_crc), meta_off(n, 26), init_crc);
+        m' = loop p {
+            initial .mm = m2;
+            while p < N_NODES;
+            mm' = si(mm, meta_off(n, 12 + p), 1);
+        }.mm;
+    }.m;
+    Cluster(
+        meta: meta1,
+        log: zeros_i(N_NODES * LOG_CAP * ENTRY_WORDS),
+        kv: kv0,
+        snap_kv: zeros_i(N_NODES * SM_KEYS),
+        part: zeros_i(N_NODES),
+        st: zeros_i(ST_LEN),
+    )
+}
+
+local run_election(tab: [int], cl: Cluster, n: int, sd: int) -> (Cluster, int) {
+    new_term = gi(cl.meta, meta_off(n, 0)) + 1;
+    sd1 = lcg_next(sd);
+    m0 = si(cl.meta, meta_off(n, 0), new_term);
+    m1 = si(si(m0, meta_off(n, 1), n), meta_off(n, 2), ROLE_CANDIDATE);
+    m2 = si(si(m1, meta_off(n, 3), 0), meta_off(n, 4), 12 + bitAnd(shr(sd1, 12), 15));
+    st1 = add_st(cl.st, 0, 1);
+    my_last = last_log_idx(m2, n);
+    my_term = term_at(m2, cl.log, n, my_last);
+    my_part = gi(cl.part, n);
+    vr = loop p {
+        initial .mm = m2;
+        initial .votes = 1;
+        while p < N_NODES;
+        if p == n || gi(cl.part, p) != my_part {
+            (mm', votes') = (mm, votes);
+        } else {
+            p_term = gi(mm, meta_off(p, 0));
+            mm1 = if new_term > p_term {
+                si(si(si(mm, meta_off(p, 0), new_term), meta_off(p, 1), -1), meta_off(p, 2), ROLE_FOLLOWER)
+            } else { mm };
+            vf = gi(mm1, meta_off(p, 1));
+            can_vote = gi(mm1, meta_off(p, 0)) == new_term && (vf == -1 || vf == n);
+            if can_vote {
+                p_last = last_log_idx(mm1, p);
+                p_lterm = term_at(mm1, cl.log, p, p_last);
+                if my_term > p_lterm || my_term == p_lterm && my_last >= p_last {
+                    (mm', votes') = (si(si(mm1, meta_off(p, 1), n), meta_off(p, 3), 0), votes + 1);
+                } else {
+                    (mm', votes') = (mm1, votes);
+                }
+            } else {
+                (mm', votes') = (mm1, votes);
+            }
+        }
+    };
+    if vr.votes >= QUORUM {
+        m_lead = si(si(vr.mm, meta_off(n, 2), ROLE_LEADER), meta_off(n, 5), 0);
+        slot = gi(m_lead, meta_off(n, 9));
+        (m_no, log_no, st_no, n_last) = if slot < LOG_CAP {
+            idx = my_last + 1;
+            prev_c = crc_at(m_lead, cl.log, n, my_last);
+            ecrc = entry_crc(tab, idx, new_term, OP_NOOP, 0, 0, prev_c);
+            (
+                si(m_lead, meta_off(n, 9), slot + 1),
+                write_entry(cl.log, n, slot, idx, new_term, OP_NOOP, 0, 0, ecrc),
+                add_st(st1, 12, 1),
+                idx,
+            )
+        } else { (m_lead, cl.log, st1, my_last) };
+        m_fin = loop j {
+            initial .mm = m_no;
+            while j < N_NODES;
+            mm1 = si(mm, meta_off(n, 12 + j), n_last + 1);
+            mm' = si(mm1, meta_off(n, 19 + j), if j == n { n_last } else { 0 });
+        }.mm;
+        (cl with { meta = m_fin, log = log_no, st = add_st(st_no, 1, 1) }, sd1)
+    } else { (cl with { meta = vr.mm, st = st1 }, sd1) }
+}
+
+local find_leader(meta: [int]) -> int = loop n {
+    initial .lead = -1;
+    while n < N_NODES && lead < 0;
+    lead' = if gi(meta, meta_off(n, 2)) == ROLE_LEADER && gi(meta, meta_off(n, 9)) < LOG_CAP - 4 { n } else {
+        -1
+    };
+}.lead;
+
+local propose_batch(tab: [int], cl: Cluster, sd: int) -> (Cluster, int) {
+    leader = find_leader(cl.meta);
+    if leader < 0 { (cl, sd) } else {
+        l_term = gi(cl.meta, meta_off(leader, 0));
+        res = loop k {
+            initial .mm = cl.meta;
+            initial .lg = cl.log;
+            initial .st = cl.st;
+            initial .cur_sd = sd;
+            while k < 2;
+            s1 = lcg_next(cur_sd);
+            op = bitAnd(shr(s1, 16), 3);
+            key = bitAnd(shr(s1, 9), 127);
+            val = bitAnd(shr(s1, 2), 32767) + 1;
+            idx = last_log_idx(mm, leader) + 1;
+            prev_c = crc_at(mm, lg, leader, idx - 1);
+            ecrc = entry_crc(tab, idx, l_term, op, key, val, prev_c);
+            slot = gi(mm, meta_off(leader, 9));
+            lg' = write_entry(lg, leader, slot, idx, l_term, op, key, val, ecrc);
+            m1 = si(mm, meta_off(leader, 9), slot + 1);
+            mm' = si(si(m1, meta_off(leader, 19 + leader), idx), meta_off(leader, 12 + leader), idx + 1);
+            st' = add_st(add_st(st, 2, 1), 12, 1);
+            cur_sd' = s1;
+        };
+        (cl with { meta = res.mm, log = res.lg, st = res.st }, res.cur_sd)
+    }
+}
+
+local install_snapshot(tab: [int], cl: Cluster, l: int, p: int) -> Cluster {
+    l_snap = gi(cl.meta, meta_off(l, 6));
+    l_sterm = gi(cl.meta, meta_off(l, 7));
+    l_scrc = gi(cl.meta, meta_off(l, 8));
+    check_c = state_crc(tab, l_snap, l_sterm, cl.snap_kv, l * SM_KEYS);
+    st1 = add_st(cl.st, 12, 1);
+    (m1, kv1, skv1, st2) = if check_c == l_scrc && l_snap > gi(cl.meta, meta_off(p, 6)) {
+        cp = loop i {
+            initial .k = cl.kv;
+            initial .sk = cl.snap_kv;
+            while i < SM_KEYS;
+            v = gi(sk, l * SM_KEYS + i);
+            (k', sk') = (si(k, p * SM_KEYS + i, v), si(sk, p * SM_KEYS + i, v));
+        };
+        ma = si(si(cl.meta, meta_off(p, 6), l_snap), meta_off(p, 7), l_sterm);
+        mb = si(si(ma, meta_off(p, 8), l_scrc), meta_off(p, 26), gi(cl.meta, meta_off(l, 26)));
+        mc = si(mb, meta_off(p, 9), 0);
+        p_comm = gi(mc, meta_off(p, 10));
+        md = si(
+            si(mc, meta_off(p, 10), if l_snap > p_comm { l_snap } else { p_comm }),
+            meta_off(p, 11),
+            l_snap,
+        );
+        (md, cp.k, cp.sk, add_st(st1, 11, 1))
+    } else { (cl.meta, cl.kv, cl.snap_kv, st1) };
+    m2 = si(si(m1, meta_off(l, 19 + p), l_snap), meta_off(l, 12 + p), l_snap + 1);
+    cl with { meta = m2, kv = kv1, snap_kv = skv1, st = st2 }
+}
+
+local replicate_entries(tab: [int], cl: Cluster, l: int, p: int, prev_idx: int, to_send: int) -> Cluster {
+    l_snap = gi(cl.meta, meta_off(l, 6));
+    p_snap = gi(cl.meta, meta_off(p, 6));
+    p_len = gi(cl.meta, meta_off(p, 9));
+    rep = loop k {
+        initial .lg = cl.log;
+        initial .st = cl.st;
+        initial .trunc = 0;
+        initial .ok = 1;
+        while k < to_send && ok == 1;
+        eidx = prev_idx + 1 + k;
+        lo = log_off(l, eidx - l_snap - 1);
+        eterm = gi(lg, lo + 1);
+        eop = gi(lg, lo + 2);
+        ekey = gi(lg, lo + 3);
+        eval = gi(lg, lo + 4);
+        ecrc = gi(lg, lo + 5);
+        prev_c = crc_at(cl.meta, lg, l, eidx - 1);
+        expect_c = entry_crc(tab, eidx, eterm, eop, ekey, eval, prev_c);
+        st1 = add_st(st, 12, 1);
+        if expect_c != ecrc {
+            (lg', st', trunc', ok') = (lg, st1, trunc, 0);
+        } else {
+            p_slot = eidx - p_snap - 1;
+            po = log_off(p, p_slot);
+            t1 = if p_slot < p_len && gi(lg, po + 1) != eterm { 1 } else { trunc };
+            (lg', st', trunc', ok') = (
+                write_entry(lg, p, p_slot, eidx, eterm, eop, ekey, eval, ecrc),
+                add_st(st1, 4, 1),
+                t1,
+                1,
+            );
+        }
+    };
+    end_len = prev_idx - p_snap + to_send;
+    m1 = if rep.trunc != 0 || end_len > p_len { si(cl.meta, meta_off(p, 9), end_len) } else { cl.meta };
+    p_new_last = last_log_idx(m1, p);
+    l_comm = gi(m1, meta_off(l, 10));
+    cand_c = if l_comm < p_new_last { l_comm } else { p_new_last };
+    m2 = if cand_c > gi(m1, meta_off(p, 10)) { si(m1, meta_off(p, 10), cand_c) } else { m1 };
+    m3 = si(si(m2, meta_off(l, 19 + p), prev_idx + to_send), meta_off(l, 12 + p), prev_idx + to_send + 1);
+    cl with { meta = m3, log = rep.lg, st = rep.st }
+}
+
+local replicate_peer(tab: [int], cl: Cluster, l: int, p: int) -> Cluster {
+    l_term = gi(cl.meta, meta_off(l, 0));
+    p_term = gi(cl.meta, meta_off(p, 0));
+    if p_term > l_term {
+        m1 = si(si(cl.meta, meta_off(l, 0), p_term), meta_off(l, 1), -1);
+        m2 = si(si(m1, meta_off(l, 2), ROLE_FOLLOWER), meta_off(l, 3), 0);
+        cl with { meta = m2 }
+    } else {
+        m0 = if l_term > p_term {
+            si(si(si(cl.meta, meta_off(p, 0), l_term), meta_off(p, 1), -1), meta_off(p, 2), ROLE_FOLLOWER)
+        } else { cl.meta };
+        m1 = si(m0, meta_off(p, 3), 0);
+        cl1 = cl with { meta = m1 };
+        ni = gi(m1, meta_off(l, 12 + p));
+        l_snap = gi(m1, meta_off(l, 6));
+        if ni <= l_snap { install_snapshot(tab, cl1, l, p) } else {
+            st1 = add_st(cl1.st, 3, 1);
+            prev_idx = ni - 1;
+            prev_term = term_at(m1, cl1.log, l, prev_idx);
+            p_snap = gi(m1, meta_off(p, 6));
+            p_last = last_log_idx(m1, p);
+            if prev_idx < p_snap {
+                cl1 with { meta = si(m1, meta_off(l, 12 + p), p_snap + 1), st = add_st(st1, 5, 1) }
+            } else if prev_idx > p_last || term_at(m1, cl1.log, p, prev_idx) != prev_term {
+                back = if ni - 4 >= 1 { ni - 4 } else { 1 };
+                cl1 with { meta = si(m1, meta_off(l, 12 + p), back), st = add_st(st1, 5, 1) }
+            } else {
+                l_last = last_log_idx(m1, l);
+                raw_send = l_last - prev_idx;
+                s1 = if raw_send > MAX_BATCH { MAX_BATCH } else { raw_send };
+                avail0 = LOG_CAP - (prev_idx - p_snap);
+                avail = if avail0 < 0 { 0 } else { avail0 };
+                to_send = if s1 > avail { avail } else { s1 };
+                replicate_entries(tab, cl1 with { st = st1 }, l, p, prev_idx, to_send)
+            }
+        }
+    }
+}
+
+local advance_commit(cl: Cluster, l: int) -> Cluster {
+    old_c = gi(cl.meta, meta_off(l, 10));
+    l_last = last_log_idx(cl.meta, l);
+    l_term = gi(cl.meta, meta_off(l, 0));
+    res = loop step {
+        initial .found = old_c;
+        while step < l_last - old_c && found == old_c;
+        cand = l_last - step;
+        if term_at(cl.meta, cl.log, l, cand) == l_term {
+            cnt = loop j {
+                initial .c = 0;
+                while j < N_NODES;
+                c' = if gi(cl.meta, meta_off(l, 19 + j)) >= cand { c + 1 } else { c };
+            }.c;
+            found' = if cnt >= QUORUM { cand } else { old_c };
+        } else {
+            found' = old_c;
+        }
+    }.found;
+    if res > old_c {
+        cl with { meta = si(cl.meta, meta_off(l, 10), res), st = add_st(cl.st, 6, res - old_c) }
+    } else { cl }
+}
+
+local compact_node(tab: [int], cl: Cluster, n: int, app: int) -> Cluster {
+    snap_idx = gi(cl.meta, meta_off(n, 6));
+    base = n * SM_KEYS;
+    new_sterm = term_at(cl.meta, cl.log, n, app);
+    new_ecrc = crc_at(cl.meta, cl.log, n, app);
+    skv1 = loop i {
+        initial .sk = cl.snap_kv;
+        while i < SM_KEYS;
+        sk' = si(sk, base + i, gi(cl.kv, base + i));
+    }.sk;
+    new_scrc = state_crc(tab, app, new_sterm, cl.kv, base);
+    drop = app - snap_idx;
+    old_len = gi(cl.meta, meta_off(n, 9));
+    rem = if old_len - drop > 0 { old_len - drop } else { 0 };
+    lg1 = loop i {
+        initial .lg = cl.log;
+        while i < rem;
+        src = log_off(n, drop + i);
+        dst = log_off(n, i);
+        lg' = loop w {
+            initial .a = lg;
+            while w < ENTRY_WORDS;
+            a' = si(a, dst + w, gi(a, src + w));
+        }.a;
+    }.lg;
+    m1 = si(si(cl.meta, meta_off(n, 6), app), meta_off(n, 7), new_sterm);
+    m2 = si(si(si(m1, meta_off(n, 8), new_scrc), meta_off(n, 26), new_ecrc), meta_off(n, 9), rem);
+    cl with { meta = m2, log = lg1, snap_kv = skv1, st = add_st(add_st(cl.st, 12, 1), 10, 1) }
+}
+
+local apply_and_compact(tab: [int], cl: Cluster, n: int) -> Cluster {
+    snap_idx = gi(cl.meta, meta_off(n, 6));
+    comm = gi(cl.meta, meta_off(n, 10));
+    app0 = gi(cl.meta, meta_off(n, 11));
+    start_app = if app0 < snap_idx { snap_idx } else { app0 };
+    base = n * SM_KEYS;
+    ap = loop _step {
+        initial .app = start_app;
+        initial .kv = cl.kv;
+        initial .st = cl.st;
+        initial .ok = 1;
+        while app < comm && ok == 1;
+        nxt = app + 1;
+        o = log_off(n, nxt - snap_idx - 1);
+        eterm = gi(cl.log, o + 1);
+        op = gi(cl.log, o + 2);
+        key = gi(cl.log, o + 3);
+        val = gi(cl.log, o + 4);
+        ecrc = gi(cl.log, o + 5);
+        prev_c = crc_at(cl.meta, cl.log, n, nxt - 1);
+        expect_c = entry_crc(tab, nxt, eterm, op, key, val, prev_c);
+        st1 = add_st(st, 12, 1);
+        if expect_c != ecrc {
+            (app', kv', st', ok') = (app, kv, st1, 0);
+        } else {
+            k = bitAnd(key, 127);
+            (kv1, st2) = if op == OP_SET { (si(kv, base + k, bitAnd(val, I31_MASK)), st1) } else if op
+                == OP_ADD { (si(kv, base + k, bitAnd(gi(kv, base + k) + val, I31_MASK)), st1) } else if op
+                == OP_XOR {
+                (si(kv, base + k, bitAnd(bitXor(gi(kv, base + k), val), I31_MASK)), st1)
+            } else if op == OP_XFER {
+                amt = bitAnd(val, 255) + 1;
+                k2 = bitAnd(k + 1 + shr(val, 8), 127);
+                cur = gi(kv, base + k);
+                if cur >= amt {
+                    kv_a = si(kv, base + k, bitAnd(cur - amt, I31_MASK));
+                    kv_b = si(kv_a, base + k2, bitAnd(gi(kv_a, base + k2) + amt, I31_MASK));
+                    (kv_b, add_st(st1, 8, 1))
+                } else { (kv, add_st(st1, 9, 1)) }
+            } else { (kv, st1) };
+            (app', kv', st', ok') = (nxt, kv1, add_st(st2, 7, 1), 1);
+        }
+    };
+    cl1 = cl with { meta = si(cl.meta, meta_off(n, 11), ap.app), kv = ap.kv, st = ap.st };
+    if ap.app - snap_idx >= SNAP_THRESHOLD { compact_node(tab, cl1, n, ap.app) } else { cl1 }
+}
+
+local update_partitions(cl: Cluster, tick: int, sd: int) -> (Cluster, int) {
+    if tick >= ACTIVE_TICKS { (cl with { part = zeros_i(N_NODES) }, sd) } else if tick > 0
+        && tick mod 48 == 0 {
+        sd1 = lcg_next(sd);
+        p1 = shr(sd1, 16) mod N_NODES;
+        p2 = (p1 + 1 + shr(sd1, 8) mod (N_NODES - 1)) mod N_NODES;
+        pt = for i in 0..<N_NODES { if i == p1 || i == p2 { 1 } else { 0 } };
+        (cl with { part = pt }, sd1)
+    } else if tick mod 48 == 28 { (cl with { part = zeros_i(N_NODES) }, sd) } else { (cl, sd) }
+}
+
+local run_tick(tab: [int], cl0: Cluster, tick: int, sd0: int) -> (Cluster, int) {
+    (cl1, sd1) = update_partitions(cl0, tick, sd0);
+    el = loop n {
+        initial .c = cl1;
+        initial .s = sd1;
+        while n < N_NODES;
+        if gi(c.meta, meta_off(n, 2)) != ROLE_LEADER {
+            et = gi(c.meta, meta_off(n, 3)) + 1;
+            c_et = c with { meta = si(c.meta, meta_off(n, 3), et) };
+            if et >= gi(c_et.meta, meta_off(n, 4)) {
+                (c', s') = run_election(tab, c_et, n, s);
+            } else {
+                (c', s') = (c_et, s);
+            }
+        } else {
+            (c', s') = (c, s);
+        }
+    };
+    (cl2, sd2) = if tick < ACTIVE_TICKS { propose_batch(tab, el.c, el.s) } else { (el.c, el.s) };
+    cl3 = loop l {
+        initial .c = cl2;
+        while l < N_NODES;
+        if gi(c.meta, meta_off(l, 2)) == ROLE_LEADER {
+            hb = gi(c.meta, meta_off(l, 5)) + 1;
+            if hb >= 2 || tick >= ACTIVE_TICKS {
+                c_hb = c with { meta = si(c.meta, meta_off(l, 5), 0) };
+                c_rep = loop p {
+                    initial .cr = c_hb;
+                    while p < N_NODES;
+                    if p == l
+                        || gi(cr.part, p) != gi(cr.part, l)
+                        || gi(cr.meta, meta_off(l, 2)) != ROLE_LEADER {
+                        cr' = cr;
+                    } else {
+                        cr' = replicate_peer(tab, cr, l, p);
+                    }
+                }.cr;
+                c' = if gi(c_rep.meta, meta_off(l, 2)) == ROLE_LEADER { advance_commit(c_rep, l) } else {
+                    c_rep
+                };
+            } else {
+                c' = c with { meta = si(c.meta, meta_off(l, 5), hb) };
+            }
+        } else {
+            c' = c;
+        }
+    }.c;
+    cl4 = loop n {
+        initial .c = cl3;
+        while n < N_NODES;
+        c' = apply_and_compact(tab, c, n);
+    }.c;
+    (cl4, sd2)
+}
+
+local run_round(tab: [int], r: int, tot0: [int], app_sum0: int, h0: Hash64) -> ([int], int, Hash64) {
+    cl0 = init_cluster(tab, r);
+    sd0 = bitAnd(987654321 + r * 2654435761, I31_MASK);
+    sim = loop tick {
+        initial .c = cl0;
+        initial .sd = sd0;
+        while tick < TICKS_PER_ROUND;
+        (c', sd') = run_tick(tab, c, tick, sd);
+    };
+    cl = sim.c;
+    ref_app = gi(cl.meta, meta_off(0, 11));
+    ref_crc = state_crc(tab, ref_app, term_at(cl.meta, cl.log, 0, ref_app), cl.kv, 0);
+    conv = loop n {
+        initial .ok = 1;
+        while n < N_NODES;
+        app_n = gi(cl.meta, meta_off(n, 11));
+        nc = state_crc(tab, app_n, term_at(cl.meta, cl.log, n, app_n), cl.kv, n * SM_KEYS);
+        ok' = if nc != ref_crc || app_n != ref_app { 0 } else { ok };
+    }.ok;
+    stf = si(cl.st, 13, conv);
+    h1 = fnv64_u32(fnv64_u32(h0, ref_crc), ref_app);
+    fin = loop i {
+        initial .tot = tot0;
+        initial .h = h1;
+        while i < ST_LEN;
+        v = gi(stf, i);
+        (tot', h') = (si(tot, i, gi(tot, i) + v), fnv64_u32(h, v));
+    };
+    (fin.tot, app_sum0 + ref_app, fin.h)
+}
+
+/// CLI entrypoint for the 7-node Raft log replication, election, compaction & quorum commit benchmark.
+main(m: MainArgs) -> int {
+    argv = m.args;
+    scale = if argv.len > 1 { parse_scale(argv[1]) } else { 1 };
+    rounds = scale * BASE_ROUNDS;
+    tab = init_crc32c_table();
+    agg = loop r {
+        initial .tot = zeros_i(ST_LEN);
+        initial .app_sum = 0;
+        initial .h = Hash64();
+        while r < rounds;
+        (tot', app_sum', h') = run_round(tab, r, tot, app_sum, h);
+    };
+    t = agg.tot;
+    conv_ok = if gi(t, 13) == rounds { 1 } else { 0 };
+    m.stdout <- "dist_raft_log_quorum_sim scale=${scale} rounds=${rounds}"
+        ++ " nodes=${N_NODES} quorum=${QUORUM} ticks=${rounds * TICKS_PER_ROUND}\n"
+        ++ "raft elections=${gi(t, 0)} leaders=${gi(t, 1)} proposals=${gi(t, 2)}"
+        ++ " ae_rpcs=${gi(t, 3)} ae_entries=${gi(t, 4)} conflicts=${gi(t, 5)}\n"
+        ++ "commit quorum_commits=${gi(t, 6)} applied=${gi(t, 7)}"
+        ++ " xfer_hits=${gi(t, 8)} xfer_misses=${gi(t, 9)}\n"
+        ++ "snap compactions=${gi(t, 10)} install_snaps=${gi(t, 11)}"
+        ++ " crc_checks=${gi(t, 12)}\n"
+        ++ "verify converged=${gi(t, 13)}/${rounds} ok=${conv_ok}"
+        ++ " applied_sum=${agg.app_sum} fnv64=${fnv64_hex(agg.h)}\n";
+    0
+}
