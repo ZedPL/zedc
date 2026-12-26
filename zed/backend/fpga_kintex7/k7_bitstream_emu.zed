@@ -1,0 +1,495 @@
+//! Pure-Zed (`PortCaps = []`) cycle-accurate Kintex-7 `.bit` frame-level simulator
+//! (`zed/backend/fpga_kintex7/k7_bitstream_emu.zed`): decodes raw `.bit` TLV + sync + Type-1/Type-2 packets
+//! + 37-bit `CRC32-C` + word-50 13-bit Hamming ECC + 101-word frame bits into executable `LUT6`, `CARRY4`,
+//!   `FDRE`, `DSP48E1`, and `RAMB36E1` hardware state, steps arbitrary clock cycles, and exports VCD traces.
+
+PortCaps = [];
+
+import fpga_kintex7.k7_bitstream_verifier.{
+    BitTlvHeader,
+    K7_ECC_WORD_IDX,
+    K7_EXPECTED_IDCODE,
+    K7_FRAME_WORDS,
+    K7_NOOP_WORD,
+    K7_SYNC_WORD,
+    k7_compute_frame_ecc,
+    k7_crc32c_step_37,
+    k7_is_zero_frame,
+    k7_parse_bit_header,
+    k7_verify_frame_ecc,
+};
+import fpga_kintex7.kintex7_silicon_bit_format_helpers.{k7_be_bytes_to_words};
+import fpga_kintex7.kintex7_silicon_fasm_rules_helpers.{k7_uint_str};
+
+local MASK32 = 4294967295;
+
+local MASK48 = 281474976710655;
+
+/// Fail-closed error atoms for Kintex-7 bitstream decoding and simulation.
+type K7EmuErr = #badHeader
+    | #missingSync
+    | #badPacket
+    | #idcodeMismatch
+    | #missingWcfg
+    | #badFrameLen
+    | #eccMismatch
+    | #crcMismatch
+    | #missingCrc
+    | #missingDesync
+    | #postDesyncPacket;
+
+/// Executable `LUT6` primitive (`o5_net = 255` disables fractured `O5` output).
+struct K7Lut6 { init_lo: int = 0, init_hi: int = 0, in_nets: [int] = [], out_net: int = 0, o5_net: int = 255 }
+
+/// Executable `CARRY4` 4-bit carry chain (`m`: `0=C0, 1=C1, 2=CIN_NET`; `255` = unrouted).
+struct K7Carry4 { m: int = 0, ci: int = 255, s: [int] = [], di: [int] = [], o: [int] = [], co: [int] = [] }
+
+/// Executable `FDRE` flip-flop (`ce=63` -> `VCC`, `r=63` -> `GND`; `init_v` from `1 - ZINI`).
+struct K7Fdre { d: int = 0, q: int = 0, ce: int = 63, r: int = 63, init_v: int = 0, q_v: int = 0 }
+
+/// Executable `DSP48E1` 25x18 signed MAC slice (`cfg`: b0=AREG, b1=BREG, b2=MREG, b3=PREG, b5:4=opmode).
+struct K7Dsp48e1 { cfg: int = -1, a: int = 0, b: int = 0, m: int = 0, p: int = 0, c: int = 0 }
+
+/// Executable `RAMB36E1` synchronous dual-port block RAM (`wf`: `true=WRITE_FIRST`).
+struct K7Ramb36e1 { en: bool = false, wf: bool = false, mem: [int] = [], da: int = 0, db: int = 0 }
+
+/// Waveform sample recorded at one simulated clock cycle.
+struct K7WaveSample { cyc: int = 0, nets: int = 0, ffs: int = 0, dsp_p: int = 0, da: int = 0, db: int = 0 }
+
+/// Per-cycle external stimulus for primary nets, `DSP48E1`, and `RAMB36E1`.
+struct K7CycleStim {
+    drive_mask: int = 0,
+    drive_vals: int = 0,
+    dsp_a: int = 0,
+    dsp_b: int = 0,
+    dsp_c: int = 0,
+    dsp_use_c: bool = false,
+    dsp_ce: bool = false,
+    dsp_rst: bool = false,
+    bram_en_a: bool = false,
+    bram_we_a: bool = false,
+    bram_addr_a: int = 0,
+    bram_din_a: int = 0,
+    bram_en_b: bool = false,
+    bram_addr_b: int = 0,
+}
+
+/// Full executable Kintex-7 hardware state decoded from a `.bit` bitstream.
+struct K7EmuState {
+    idcode: int = 0,
+    frame_count: int = 0,
+    crc_checks: int = 0,
+    cycle: int = 0,
+    nets_mask: int = 0,
+    luts: [K7Lut6] = [],
+    carries: [K7Carry4] = [],
+    ffs: [K7Fdre] = [],
+    dsp: K7Dsp48e1 = K7Dsp48e1(),
+    bram: K7Ramb36e1 = K7Ramb36e1(),
+    trace: [K7WaveSample] = [],
+}
+
+local struct DecAcc {
+    pos: int = 0,
+    crc: int = 0,
+    idcode_seen: bool = false,
+    wcfg_seen: bool = false,
+    desynced: bool = false,
+    expect_t2: bool = false,
+    t1_reg: int = -1,
+    cur_far: int = 0,
+    emu: K7EmuState = K7EmuState(),
+    err: K7EmuErr | #ok = #ok,
+}
+
+/// Returns an idle default [K7CycleStim] with all enables deasserted.
+k7_emu_default_stim() -> K7CycleStim = K7CycleStim();
+
+local sext(v: int, bits: int) -> int {
+    full = shl(1, bits);
+    m = bitAnd(v, full - 1);
+    if m >= shl(1, bits - 1) { m - full } else { m }
+}
+
+local get_bit(mask: int, idx: int) -> int = if idx < 0 || idx > 60 { 0 } else { bitAnd(shr(mask, idx), 1) };
+
+local set_bit(mask: int, idx: int, val: int) -> int = if idx < 0 || idx > 60 { mask } else if val != 0 {
+    bitOr(mask, shl(1, idx))
+} else { bitAnd(mask, bitXor(MASK48, shl(1, idx))) };
+
+local set_word(arr: [int], idx: int, v: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < arr.len;
+    out' = out.push(if i == idx { bitAnd(v, MASK32) } else { arr[i] });
+}.out;
+
+local unpack4_u8(w: int) -> [int] = [
+    bitAnd(w, 255),
+    bitAnd(shr(w, 8), 255),
+    bitAnd(shr(w, 16), 255),
+    bitAnd(shr(w, 24), 255),
+];
+
+local fold_crc(crc: int, reg: int, words: [int], base: int, wc: int) -> int = loop k {
+    initial .c = crc;
+    while k < wc;
+    c' = k7_crc32c_step_37(c, reg, words[base + k]);
+}.c;
+
+/// Stamps the 13-bit word-50 Hamming SEC-DED `icap_ecc` onto a 101-word Series-7 frame.
+k7_emu_make_frame_ecc(frame: [int]) -> [int] {
+    clean = set_word(frame, K7_ECC_WORD_IDX, bitAnd(frame[K7_ECC_WORD_IDX], 4294959104));
+    set_word(clean, K7_ECC_WORD_IDX, bitOr(clean[K7_ECC_WORD_IDX], k7_compute_frame_ecc(clean, 0)))
+}
+
+local dec_clb_frame(st: DecAcc, words: [int], base: int, h0: int) -> DecAcc {
+    kind = bitAnd(shr(h0, 28), 15);
+    e = st.emu;
+    if kind == 1 {
+        luts2 = loop k {
+            initial .acc = e.luts;
+            while k < bitAnd(h0, 15) && k < 4;
+            b = base + 1 + k * 4;
+            ins = loop j {
+                initial .a: [int] = [];
+                while j < 6;
+                a' = a.push(bitAnd(shr(words[b + 2], j * 5), 31));
+            }.a;
+            ow = words[b + 3];
+            l = K7Lut6(
+                init_lo: words[b],
+                init_hi: words[b + 1],
+                in_nets: ins,
+                out_net: bitAnd(ow, 255),
+                o5_net: bitAnd(shr(ow, 8), 255),
+            );
+            acc' = acc.push(l);
+        }.acc;
+        st with { cur_far = st.cur_far + 1, emu = e with { luts = luts2 } }
+    } else if kind == 2 {
+        s_n = unpack4_u8(words[base + 1]);
+        di_n = unpack4_u8(words[base + 2]);
+        o_n = unpack4_u8(words[base + 3]);
+        co_n = unpack4_u8(words[base + 4]);
+        c = K7Carry4(m: bitAnd(h0, 15), ci: bitAnd(shr(h0, 4), 255), s: s_n, di: di_n, o: o_n, co: co_n);
+        st with { cur_far = st.cur_far + 1, emu = e with { carries = e.carries.push(c) } }
+    } else if kind == 3 {
+        ffs2 = loop k {
+            initial .acc = e.ffs;
+            while k < bitAnd(h0, 15) && k < 8;
+            w = words[base + 1 + k];
+            iv = if bitAnd(shr(w, 22), 1) == 0 { 1 } else { 0 };
+            ce = bitAnd(shr(w, 10), 63);
+            r = bitAnd(shr(w, 16), 63);
+            acc' = acc.push(K7Fdre(d: bitAnd(w, 31), q: bitAnd(shr(w, 5), 31), ce:, r:, init_v: iv, q_v: iv));
+        }.acc;
+        st with { cur_far = st.cur_far + 1, emu = e with { ffs = ffs2 } }
+    } else if kind == 4 {
+        c48 = bitOr(words[base + 1], shl(bitAnd(words[base + 2], 65535), 32));
+        d = K7Dsp48e1(cfg: bitAnd(h0, 63), c: sext(c48, 48));
+        st with { cur_far = st.cur_far + 1, emu = e with { dsp = d } }
+    } else { st with { cur_far = st.cur_far + 1 } }
+}
+
+local decode_frame_into(st: DecAcc, words: [int], base: int) -> DecAcc {
+    if k7_is_zero_frame(words, base) { st } else if bitAnd(shr(st.cur_far, 23), 7) == 1 {
+        h0 = words[base];
+        n = bitAnd(shr(h0, 1), 127);
+        mem = loop i {
+            initial .m: [int] = [];
+            while i < if n > 64 { 64 } else { n };
+            m' = m.push(words[base + if i < 49 { i + 1 } else { i + 2 }]);
+        }.m;
+        br = K7Ramb36e1(en: true, wf: bitAnd(h0, 1) != 0, mem:);
+        st with { cur_far = st.cur_far + 1, emu = st.emu with { bram = br } }
+    } else { dec_clb_frame(st, words, base, words[base]) }
+}
+
+local apply_emu_reg(words: [int], st: DecAcc, reg: int, base: int, wc: int, exp_id: int) -> DecAcc {
+    if reg == 2 {
+        if !st.wcfg_seen { st with { err = #missingWcfg } } else if wc <= 0 || wc mod K7_FRAME_WORDS != 0 {
+            st with { err = #badFrameLen }
+        } else {
+            loop f {
+                initial .s = st;
+                while s.err == #ok && f < wc div K7_FRAME_WORDS;
+                fb = base + f * K7_FRAME_WORDS;
+                s' = if !k7_verify_frame_ecc(words, fb) { s with { err = #eccMismatch } } else {
+                    d = decode_frame_into(s, words, fb);
+                    e1 = d.emu with { frame_count = d.emu.frame_count + 1 };
+                    d with { crc = fold_crc(s.crc, 2, words, fb, K7_FRAME_WORDS), emu = e1 }
+                };
+            }.s
+        }
+    } else if (reg == 0 || reg == 1 || reg == 4 || reg == 12) && wc != 1 {
+        st with { err = #badPacket }
+    } else if reg == 0 {
+        w = words[base];
+        if w != st.crc || k7_crc32c_step_37(st.crc, 0, w) != 0 { st with { err = #crcMismatch } } else {
+            st with { crc = 0, emu = st.emu with { crc_checks = st.emu.crc_checks + 1 } }
+        }
+    } else if reg == 1 {
+        w = words[base];
+        st with { crc = k7_crc32c_step_37(st.crc, 1, w), cur_far = w }
+    } else if reg == 4 {
+        cmd = words[base];
+        if cmd == 7 { st with { crc = 0 } } else {
+            st with {
+                crc = k7_crc32c_step_37(st.crc, 4, cmd),
+                wcfg_seen = st.wcfg_seen || cmd == 1,
+                desynced = st.desynced || cmd == 13,
+            }
+        }
+    } else if reg == 12 {
+        w = words[base];
+        if w != exp_id { st with { err = #idcodeMismatch } } else {
+            e1 = st.emu with { idcode = w };
+            st with { crc = k7_crc32c_step_37(st.crc, 12, w), idcode_seen = true, emu = e1 }
+        }
+    } else { st with { crc = fold_crc(st.crc, reg, words, base, wc) } }
+}
+
+local step_dec_pkt(words: [int], st: DecAcc, exp_id: int) -> DecAcc {
+    hdr = words[st.pos];
+    if st.desynced {
+        if hdr != K7_NOOP_WORD { st with { err = #postDesyncPacket } } else { st with { pos = st.pos + 1 } }
+    } else {
+        htype = bitAnd(shr(hdr, 29), 7);
+        op = bitAnd(shr(hdr, 27), 3);
+        if st.expect_t2 && htype != 2 { st with { err = #badPacket } } else if htype == 1 {
+            reg = bitAnd(shr(hdr, 13), 31);
+            wc = bitAnd(hdr, 2047);
+            if op == 0 { st with { pos = st.pos + 1, expect_t2 = false } } else if op == 2 {
+                if wc == 0 { st with { pos = st.pos + 1, expect_t2 = true, t1_reg = reg } } else if st.pos
+                    + 1
+                    + wc
+                    > words.len { st with { err = #badPacket } } else {
+                    a = apply_emu_reg(words, st, reg, st.pos + 1, wc, exp_id);
+                    a with { pos = st.pos + 1 + wc, expect_t2 = false, t1_reg = reg }
+                }
+            } else { st with { err = #badPacket } }
+        } else if htype == 2 {
+            wc = bitAnd(hdr, 134217727);
+            if !st.expect_t2 || op != 2 || wc <= 0 || st.pos + 1 + wc > words.len {
+                st with { err = #badPacket }
+            } else {
+                a = apply_emu_reg(words, st, st.t1_reg, st.pos + 1, wc, exp_id);
+                a with { pos = st.pos + 1 + wc, expect_t2 = false }
+            }
+        } else { st with { err = #badPacket } }
+    }
+}
+
+/// Decodes raw `.bit` bytes (TLV + sync + Type-1/2 + `CRC32-C` + word-50 ECC + frames) into hardware state.
+k7_emu_load_bitstream_id(bytes: [int], expected_idcode: int) -> K7EmuState
+    | K7EmuErr = match k7_parse_bit_header(bytes) {
+    (hdr is BitTlvHeader) -> match k7_be_bytes_to_words(bytes, hdr.payload_offset, hdr.payload_len) {
+        (words is [int]) -> {
+            sync_idx = loop i {
+                initial .idx = -1;
+                while idx < 0 && i < words.len;
+                idx' = if words[i] == K7_SYNC_WORD { i } else { -1 };
+            }.idx;
+            if sync_idx < 0 { #missingSync } else {
+                st = loop {
+                    initial .s = DecAcc(pos: sync_idx + 1);
+                    while s.err == #ok && s.pos < words.len;
+                    s' = step_dec_pkt(words, s, expected_idcode);
+                }.s;
+                match st.err {
+                    #ok -> if !st.idcode_seen { #idcodeMismatch } else if st.emu.crc_checks == 0 {
+                        #missingCrc
+                    } else if !st.desynced { #missingDesync } else {
+                        st.emu with { nets_mask = k7_emu_eval_comb(st.emu, 0, 0) }
+                    },
+                    e -> e,
+                }
+            }
+        },
+        _ -> #badHeader,
+    },
+    _ -> #badHeader,
+};
+
+/// Decodes raw Kintex-7 `.bit` bytes against default `IDCODE` (`0x03647093`).
+k7_emu_load_bitstream(bytes: [int]) -> K7EmuState | K7EmuErr = k7_emu_load_bitstream_id(
+    bytes,
+    K7_EXPECTED_IDCODE,
+);
+
+local eval_lut6(l: K7Lut6, nets: int) -> int {
+    idx = loop j {
+        initial .a = 0;
+        while j < 6;
+        a' = bitOr(a, shl(get_bit(nets, l.in_nets[j]), j));
+    }.a;
+    o6 = if idx < 32 { bitAnd(shr(l.init_lo, idx), 1) } else { bitAnd(shr(l.init_hi, idx - 32), 1) };
+    n1 = set_bit(nets, l.out_net, o6);
+    if l.o5_net < 60 { set_bit(n1, l.o5_net, bitAnd(shr(l.init_lo, bitAnd(idx, 31)), 1)) } else { n1 }
+}
+
+local eval_carry4(c: K7Carry4, nets: int) -> int {
+    c0 = if c.m == 1 { 1 } else if c.m == 2 { get_bit(nets, c.ci) } else { 0 };
+    loop k {
+        initial .n = nets;
+        initial .ci = c0;
+        while k < 4;
+        s = get_bit(n, c.s[k]);
+        di = if c.di[k] >= 60 { 1 } else { get_bit(n, c.di[k]) };
+        co_bit = if s != 0 { ci } else { di };
+        n1 = if c.o[k] < 60 { set_bit(n, c.o[k], bitXor(s, ci)) } else { n };
+        n' = if c.co[k] < 60 { set_bit(n1, c.co[k], co_bit) } else { n1 };
+        ci' = co_bit;
+    }.n
+}
+
+/// Settles combinational `LUT6` and `CARRY4` nets to a fixed point given current `FDRE` Q and primary drives.
+k7_emu_eval_comb(st: K7EmuState, drive_mask: int, drive_vals: int) -> int {
+    base = loop i {
+        initial .m = bitOr(bitAnd(st.nets_mask, bitXor(MASK48, drive_mask)), bitAnd(drive_vals, drive_mask));
+        while i < st.ffs.len;
+        m' = set_bit(m, st.ffs[i].q, st.ffs[i].q_v);
+    }.m;
+    loop it {
+        initial .cur = base;
+        initial .changed = true;
+        while changed && it < st.luts.len + st.carries.len + 2;
+        n1 = loop i {
+            initial .m = cur;
+            while i < st.luts.len;
+            m' = eval_lut6(st.luts[i], m);
+        }.m;
+        n2 = loop i {
+            initial .m = n1;
+            while i < st.carries.len;
+            m' = eval_carry4(st.carries[i], m);
+        }.m;
+        n3 = bitOr(bitAnd(n2, bitXor(MASK48, drive_mask)), bitAnd(drive_vals, drive_mask));
+        changed' = n3 != cur;
+        cur' = n3;
+    }.cur
+}
+
+local step_dsp(d: K7Dsp48e1, stim: K7CycleStim) -> K7Dsp48e1 {
+    if d.cfg < 0 { d } else if stim.dsp_rst { d with { a = 0, b = 0, m = 0, p = 0 } } else if !stim.dsp_ce {
+        d
+    } else {
+        a_in = sext(stim.dsp_a, 25);
+        b_in = sext(stim.dsp_b, 18);
+        a_en = bitAnd(d.cfg, 1) != 0;
+        b_en = bitAnd(d.cfg, 2) != 0;
+        m_en = bitAnd(d.cfg, 4) != 0;
+        prod = if a_en { d.a } else { a_in } * if b_en { d.b } else { b_in };
+        m_eff = if m_en { d.m } else { prod };
+        c_eff = if stim.dsp_use_c { sext(stim.dsp_c, 48) } else { d.c };
+        alu = match bitAnd(shr(d.cfg, 4), 3) {
+            1 -> sext(d.p + m_eff, 48),
+            2 -> sext(d.p - m_eff, 48),
+            3 -> sext(c_eff + m_eff, 48),
+            _ -> sext(m_eff, 48),
+        };
+        d with {
+            a = if a_en { a_in } else { d.a },
+            b = if b_en { b_in } else { d.b },
+            m = if m_en { prod } else { d.m },
+            p = alu,
+        }
+    }
+}
+
+local step_bram(b: K7Ramb36e1, stim: K7CycleStim) -> K7Ramb36e1 {
+    if !b.en || b.mem.len == 0 { b } else {
+        aa = if stim.bram_addr_a >= 0 && stim.bram_addr_a < b.mem.len { stim.bram_addr_a } else { 0 };
+        ab = if stim.bram_addr_b >= 0 && stim.bram_addr_b < b.mem.len { stim.bram_addr_b } else { 0 };
+        old_a = b.mem[aa];
+        old_b = b.mem[ab];
+        din = bitAnd(stim.bram_din_a, MASK32);
+        mem2 = if stim.bram_en_a && stim.bram_we_a { set_word(b.mem, aa, din) } else { b.mem };
+        da = if !stim.bram_en_a { b.da } else if stim.bram_we_a && b.wf { din } else { old_a };
+        b with { mem = mem2, da = da, db = if stim.bram_en_b { old_b } else { b.db } }
+    }
+}
+
+/// Advances the Kintex-7 hardware state by one cycle (combinational settle + NBA rising clock edge + trace).
+k7_emu_step_cycle(st: K7EmuState, stim: K7CycleStim) -> K7EmuState {
+    pre = k7_emu_eval_comb(st, stim.drive_mask, stim.drive_vals);
+    ffs2 = loop i {
+        initial .out: [K7Fdre] = [];
+        while i < st.ffs.len;
+        ff = st.ffs[i];
+        r = if ff.r >= 60 { 0 } else { get_bit(pre, ff.r) };
+        ce = if ff.ce >= 60 { 1 } else { get_bit(pre, ff.ce) };
+        qn = if r != 0 { 0 } else if ce != 0 { get_bit(pre, ff.d) } else { ff.q_v };
+        out' = out.push(ff with { q_v = qn });
+    }.out;
+    dsp2 = step_dsp(st.dsp, stim);
+    bram2 = step_bram(st.bram, stim);
+    s1 = st with { cycle = st.cycle + 1, ffs = ffs2, dsp = dsp2, bram = bram2 };
+    post = k7_emu_eval_comb(s1, stim.drive_mask, stim.drive_vals);
+    ff_m = loop i {
+        initial .m = 0;
+        while i < ffs2.len;
+        m' = set_bit(m, i, ffs2[i].q_v);
+    }.m;
+    samp = K7WaveSample(cyc: s1.cycle, nets: post, ffs: ff_m, dsp_p: dsp2.p, da: bram2.da, db: bram2.db);
+    s1 with { nets_mask = post, trace = st.trace.push(samp) }
+}
+
+/// Runs a sequence of per-cycle stimuli [stims] and records every clock cycle in `trace`.
+k7_emu_run_cycles(st: K7EmuState, stims: [K7CycleStim]) -> K7EmuState = loop i {
+    initial .s = st;
+    while i < stims.len;
+    s' = k7_emu_step_cycle(s, stims[i]);
+}.s;
+
+local vcd_id(idx: int) -> Utf8String = match idx {
+    0 -> "!",
+    1 -> "\"",
+    2 -> "#",
+    3 -> "$",
+    4 -> "%",
+    5 -> "&",
+    6 -> "'",
+    7 -> "(",
+    8 -> ")",
+    _ -> "z",
+};
+
+local bin_str(val: int, width: int) -> Utf8String = loop i {
+    initial .s = "b";
+    while i < width;
+    s' = s ++ if bitAnd(shr(val, width - 1 - i), 1) != 0 { "1" } else { "0" };
+}.s;
+
+/// Exports recorded simulation cycles as an IEEE 1364 Value Change Dump (`.vcd`) waveform string.
+k7_emu_export_vcd(st: K7EmuState, num_nets: int) -> Utf8String {
+    nn = if num_nets > 8 { 8 } else if num_nets < 0 { 0 } else { num_nets };
+    hdr0 = "$version Zed K7 Bitstream Emulator $end\n$timescale 1ns $end\n$scope module k7_top $end\n"
+        ++ "$var wire 1 ! clk $end\n";
+    hdr1 = loop i {
+        initial .s = hdr0;
+        while i < nn;
+        s' = s ++ "$var wire 1 " ++ vcd_id(i + 1) ++ " net" ++ k7_uint_str(i) ++ " $end\n";
+    }.s;
+    hdr2 = hdr1
+        ++ "$var reg 48 * dsp_p $end\n$var reg 32 + bram_a $end\n$var reg 32 , bram_b $end\n"
+        ++ "$upscope $end\n$enddefinitions $end\n#0\n$dumpvars\n0!\n$end\n";
+    loop t {
+        initial .s = hdr2;
+        while t < st.trace.len;
+        w = st.trace[t];
+        s1 = s ++ "#" ++ k7_uint_str(w.cyc * 10 - 5) ++ "\n1!\n";
+        s2 = loop i {
+            initial .acc = s1;
+            while i < nn;
+            acc' = acc ++ if get_bit(w.nets, i) != 0 { "1" } else { "0" } ++ vcd_id(i + 1) ++ "\n";
+        }.acc;
+        s3 = s2 ++ bin_str(bitAnd(w.dsp_p, MASK48), 48) ++ " *\n" ++ bin_str(bitAnd(w.da, MASK32), 32);
+        s' = s3
+            ++ " +\n"
+            ++ bin_str(bitAnd(w.db, MASK32), 32)
+            ++ " ,\n#"
+            ++ k7_uint_str(w.cyc * 10)
+            ++ "\n0!\n";
+    }.s
+}
