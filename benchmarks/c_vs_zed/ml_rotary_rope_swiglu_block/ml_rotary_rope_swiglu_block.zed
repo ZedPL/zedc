@@ -1,0 +1,548 @@
+//! Transformer RoPE + RMSNorm + Causal MHA + SwiGLU FFN Block Benchmark (Pure Zed).
+//!
+//! Deterministic workload (fixed LCG seed, zero external inputs):
+//!   - SEQ_LEN = 256, D_MODEL = 128, HIDDEN_DIM = 256, N_HEADS = 4, HEAD_DIM = 32, HALF_HD = 16, N_LAYERS = 2
+//!   - Precomputed RoPE rotary cos/sin tables (theta = 10000.0)
+//!   - Per-layer forward pass:
+//!       1. Pre-Attention RMSNorm over all tokens
+//!       2. Q, K, V linear projections (128 -> 128)
+//!       3. Split-half RoPE rotary position embedding on Q and K
+//!       4. Causal Multi-Head Self-Attention with numerically-stable softmax
+//!       5. Output projection (128 -> 128) + residual add
+//!       6. Pre-FFN RMSNorm + SwiGLU FFN (128 -> 256 -> 128) + residual add
+//!   - Final RMSNorm over all tokens
+//!   - Strict IEEE-754 non-contracting f64 arithmetic
+//!   - Exact IEEE-754 bit-cast uint64 FNV-1a checksum and bit-cast L2 norm
+//!
+//! Bit-exact parity with C99 (`ml_rotary_rope_swiglu_block.c`).
+
+PortCaps = [];
+
+local SEQ_LEN: int[1..] = 256;
+
+local D_MODEL: int[1..] = 128;
+
+local HIDDEN_DIM: int[1..] = 256;
+
+local N_HEADS: int[1..] = 4;
+
+local HEAD_DIM: int[1..] = 32;
+
+local HALF_HD: int[1..] = 16;
+
+local N_LAYERS: int[1..] = 2;
+
+local X_LEN: int[1..] = 32768;
+
+local ROPE_LEN: int[1..] = 4096;
+
+local RMS_LAYER_LEN: int[1..] = 256;
+
+local PROJ_LEN: int[1..] = 16384;
+
+local FFN_LEN: int[1..] = 32768;
+
+local RMS_EPS: f64 = 1.0e-6;
+
+local INV_D_MODEL: f64 = 1.0 / 128.0;
+
+local INV_SQRT_HD: f64 = 0.17677669529663687;
+
+local LN_ROPE_THETA: f64 = 9.210340371976184;
+
+local PI_VAL: f64 = 3.14159265358979323846;
+
+local TWO_PI: f64 = 6.28318530717958647692;
+
+local HALF_PI: f64 = 1.57079632679489661923;
+
+local FNV_HI: int[1..] = 3421674724;
+
+local FNV_LO: int[1..] = 2216829733;
+
+local U32_MASK: int[1..] = 4294967295;
+
+local LCG_MASK: int[1..] = 2147483647;
+
+local LCG_MUL: int[1..] = 1103515245;
+
+local LCG_INC: int[1..] = 12345;
+
+local INIT_SEED: int[1..] = 75109;
+
+local HEX_CH: [Utf8String] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+
+/// Split 64-bit unsigned accumulator for bit-exact FNV-1a hashing.
+struct Hash64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// Deterministic Transformer RoPE + RMSNorm + SwiGLU model weights.
+struct BlockModel {
+    cos_tab: [f64],
+    sin_tab: [f64],
+    rms_attn: [f64],
+    rms_ffn: [f64],
+    rms_final: [f64],
+    w_q: [f64],
+    w_k: [f64],
+    w_v: [f64],
+    w_o: [f64],
+    w_gate: [f64],
+    w_up: [f64],
+    w_down: [f64],
+}
+
+/// Reusable linear workspace buffers and running checksums across layers.
+struct BlockWork {
+    x: [f64],
+    xn: [f64],
+    q: [f64],
+    k: [f64],
+    v: [f64],
+    ctx: [f64],
+    scores: [f64],
+    vec_d: [f64],
+    gate: [f64],
+    up: [f64],
+    h: [f64],
+    l2_sum: f64 = 0.0,
+    hh: Hash64 = Hash64(),
+}
+
+local f64_to_int(x: f64) -> int = int(x) else #notFinite -> @sentinel 0;
+
+local round_i64(x: f64) -> int = f64_to_int(if x >= 0.0 { x + 0.5 } else { x - 0.5 });
+
+local fabs_d(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
+
+local lcg_next(s: int) -> int = bitAnd(bitAnd(s, LCG_MASK) * LCG_MUL + LCG_INC, LCG_MASK);
+
+local gf(a: [f64], i: int) -> f64 = a[i] else #outOfBounds -> @sentinel 0.0;
+
+local gs(a: [Utf8String], i: int) -> Utf8String = a[i] else #outOfBounds -> @sentinel "0";
+
+local sf(a: [f64], i: int, v: f64) -> [f64] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local fast_exp(x: f64) -> f64 = if x < -300.0 { 0.0 } else if x > 300.0 { 1.0e130 } else {
+    k = round_i64(x * 1.4426950408889634);
+    r = x - f64(k) * (2977044471.0 / 4294967296.0) - f64(k) * 1.9082149292705877e-10;
+    p1 = 1.0 / 362880.0 + r * (1.0 / 3628800.0 + r * (1.0 / 39916800.0 + r * (1.0 / 479001600.0)));
+    p2 = 1.0 / 120.0 + r * (1.0 / 720.0 + r * (1.0 / 5040.0 + r * (1.0 / 40320.0 + r * p1)));
+    p = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * p2))));
+    sc = loop {
+        initial .e = if k >= 0 { k } else { 0 - k };
+        initial .base = if k >= 0 { 2.0 } else { 0.5 };
+        initial .acc = 1.0;
+        while e > 0;
+        acc' = if bitAnd(e, 1) != 0 { acc * base } else { acc };
+        ne = shr(e, 1);
+        e' = ne;
+        base' = if ne > 0 { base * base } else { base };
+    }.acc;
+    p * sc
+};
+
+local trig_reduce(x: f64) -> f64 {
+    q = round_i64(x / TWO_PI);
+    r = x - f64(q) * TWO_PI;
+    if r > PI_VAL { r - TWO_PI } else if r < 0.0 - PI_VAL { r + TWO_PI } else { r }
+}
+
+local fast_sin(x: f64) -> f64 {
+    r0 = trig_reduce(x);
+    sign = if r0 < 0.0 { -1.0 } else { 1.0 };
+    r1 = if r0 < 0.0 { 0.0 - r0 } else { r0 };
+    r = if r1 > HALF_PI { PI_VAL - r1 } else { r1 };
+    r2 = r * r;
+    t1 = -1.0 / 39916800.0 + r2 * (1.0 / 6227020800.0);
+    t2 = 1.0 / 120.0 + r2 * (-1.0 / 5040.0 + r2 * (1.0 / 362880.0 + r2 * t1));
+    sign * r * (1.0 + r2 * (-1.0 / 6.0 + r2 * t2))
+}
+
+local fast_cos(x: f64) -> f64 {
+    r0 = fabs_d(trig_reduce(x));
+    sign = if r0 > HALF_PI { -1.0 } else { 1.0 };
+    r = if r0 > HALF_PI { PI_VAL - r0 } else { r0 };
+    r2 = r * r;
+    t1 = 1.0 / 479001600.0;
+    t2 = 1.0 / 24.0 + r2 * (-1.0 / 720.0 + r2 * (1.0 / 40320.0 + r2 * (-1.0 / 3628800.0 + r2 * t1)));
+    sign * (1.0 + r2 * (-0.5 + r2 * t2))
+}
+
+local f64_bits_hl(x: f64) -> (int, int) = if x == 0.0 { (0, 0) } else {
+    ax = fabs_d(x);
+    small = ax < 0.0009765625 && ax > 0.0;
+    dn = loop {
+        initial .m = if small { ax * 1024.0 } else { ax };
+        initial .e = if small { 1013 } else { 1023 };
+        while m >= 2.0 && e < 2046;
+        m' = m * 0.5;
+        e' = e + 1;
+    };
+    up = loop {
+        initial .m = dn.m;
+        initial .e = dn.e;
+        while m > 0.0 && m < 1.0 && e > 0;
+        m' = m * 2.0;
+        e' = e - 1;
+    };
+    t = if up.e > 0 { up.m - 1.0 } else { up.m * 0.5 } * 1048576.0;
+    mhi = bitAnd(f64_to_int(t), 1048575);
+    whi = if x < 0.0 { 2147483648 } else { 0 } + up.e * 1048576 + mhi;
+    wlo = bitAnd(f64_to_int((t - f64(mhi)) * 4294967296.0), U32_MASK);
+    (whi, wlo)
+};
+
+local fnv64_mix(h: Hash64, whi: int, wlo: int) -> Hash64 {
+    xlo = bitXor(h.lo, wlo);
+    plo = xlo * 435;
+    nhi = bitAnd(bitXor(h.hi, whi) * 435 + bitAnd(xlo, 16777215) * 256 + shr(plo, 32), U32_MASK);
+    Hash64(hi: nhi, lo: bitAnd(plo, U32_MASK))
+}
+
+local fnv64_f64(h: Hash64, x: f64) -> Hash64 {
+    (whi, wlo) = f64_bits_hl(x);
+    fnv64_mix(h, whi, wlo)
+}
+
+local fnv64_slice(h: Hash64, a: [f64], n: int) -> Hash64 = loop i {
+    initial .acc = h;
+    while i < n;
+    acc' = fnv64_f64(acc, gf(a, i));
+}.acc;
+
+local u32_hex(v: int) -> Utf8String = loop k {
+    initial .s = "";
+    while k < 8;
+    s' = s ++ gs(HEX_CH, bitAnd(shr(v, (7 - k) * 4), 15));
+}.s;
+
+local fill_weights(n: int, seed: int, scale: f64) -> ([f64], int) {
+    res = loop i {
+        initial .a = for _j in 0..<n { 0.0 };
+        initial .s = seed;
+        while i < n;
+        ns = lcg_next(s);
+        u = f64(bitAnd(ns, 65535)) * (1.0 / 32768.0) - 1.0;
+        a' = sf(a, i, u * scale);
+        s' = ns;
+    };
+    (res.a, res.s)
+}
+
+local fill_rms(n: int, seed: int) -> ([f64], int) {
+    res = loop i {
+        initial .a = for _j in 0..<n { 0.0 };
+        initial .s = seed;
+        while i < n;
+        ns = lcg_next(s);
+        u = f64(bitAnd(ns, 4095)) * (1.0 / 4096.0);
+        a' = sf(a, i, 0.85 + u * 0.30);
+        s' = ns;
+    };
+    (res.a, res.s)
+}
+
+local init_rope_tables() -> ([f64], [f64]) {
+    res = loop pos {
+        initial .ct = for _i in 0..<ROPE_LEN { 0.0 };
+        initial .st = for _i in 0..<ROPE_LEN { 0.0 };
+        while pos < SEQ_LEN;
+        base = pos * HALF_HD;
+        row = loop p {
+            initial .c_arr = ct;
+            initial .s_arr = st;
+            while p < HALF_HD;
+            inv_freq = fast_exp(0.0 - LN_ROPE_THETA * (f64(p) * 0.0625));
+            angle = f64(pos) * inv_freq;
+            c_arr' = sf(c_arr, base + p, fast_cos(angle));
+            s_arr' = sf(s_arr, base + p, fast_sin(angle));
+        };
+        ct' = row.c_arr;
+        st' = row.s_arr;
+    };
+    (res.ct, res.st)
+}
+
+local init_model() -> (BlockModel, int) {
+    (cos_tab, sin_tab) = init_rope_tables();
+    (rms_attn, s1) = fill_rms(RMS_LAYER_LEN, INIT_SEED);
+    (rms_ffn, s2) = fill_rms(RMS_LAYER_LEN, s1);
+    (rms_final, s3) = fill_rms(D_MODEL, s2);
+    (w_q, s4) = fill_weights(PROJ_LEN, s3, 0.0625);
+    (w_k, s5) = fill_weights(PROJ_LEN, s4, 0.0625);
+    (w_v, s6) = fill_weights(PROJ_LEN, s5, 0.0625);
+    (w_o, s7) = fill_weights(PROJ_LEN, s6, 0.0625);
+    (w_gate, s8) = fill_weights(FFN_LEN, s7, 0.046875);
+    (w_up, s9) = fill_weights(FFN_LEN, s8, 0.046875);
+    (w_down, s10) = fill_weights(FFN_LEN, s9, 0.046875);
+    (
+        BlockModel(
+            cos_tab:,
+            sin_tab:,
+            rms_attn:,
+            rms_ffn:,
+            rms_final:,
+            w_q:,
+            w_k:,
+            w_v:,
+            w_o:,
+            w_gate:,
+            w_up:,
+            w_down:,
+        ),
+        s10,
+    )
+}
+
+local rmsnorm_seq(x: [f64], rms_w: [f64], out: [f64], rms_off: int) -> [f64] = loop t {
+    initial .oa = out;
+    while t < SEQ_LEN;
+    x_off = t * D_MODEL;
+    ss = loop i {
+        initial .acc = 0.0;
+        while i < D_MODEL;
+        xi = gf(x, x_off + i);
+        acc' = acc + xi * xi;
+    }.acc;
+    inv_rms = 1.0 / sqrt(ss * INV_D_MODEL + RMS_EPS);
+    oa' = loop i {
+        initial .ob = oa;
+        while i < D_MODEL;
+        ob' = sf(ob, x_off + i, gf(x, x_off + i) * inv_rms * gf(rms_w, rms_off + i));
+    }.ob;
+}.oa;
+
+local matmul_seq(inp: [f64], w: [f64], out: [f64], out_dim: int, in_dim: int) -> [f64] = loop t {
+    initial .oa = out;
+    while t < SEQ_LEN;
+    x_off = t * in_dim;
+    y_off = t * out_dim;
+    oa' = loop r {
+        initial .ob = oa;
+        while r < out_dim;
+        w_off = r * in_dim;
+        acc = loop c {
+            initial .sum = 0.0;
+            while c < in_dim;
+            sum' = sum + gf(w, w_off + c) * gf(inp, x_off + c);
+        }.sum;
+        ob' = sf(ob, y_off + r, acc);
+    }.ob;
+}.oa;
+
+local apply_rope(tensor: [f64], cos_tab: [f64], sin_tab: [f64]) -> [f64] = loop t {
+    initial .ta = tensor;
+    while t < SEQ_LEN;
+    rope_off = t * HALF_HD;
+    ta' = loop h {
+        initial .tb = ta;
+        while h < N_HEADS;
+        head_off = t * D_MODEL + h * HEAD_DIM;
+        tb' = loop p {
+            initial .tc = tb;
+            while p < HALF_HD;
+            c = gf(cos_tab, rope_off + p);
+            s = gf(sin_tab, rope_off + p);
+            x0 = gf(tc, head_off + p);
+            x1 = gf(tc, head_off + HALF_HD + p);
+            tc1 = sf(tc, head_off + p, x0 * c - x1 * s);
+            tc' = sf(tc1, head_off + HALF_HD + p, x0 * s + x1 * c);
+        }.tc;
+    }.tb;
+}.ta;
+
+local causal_mha(q: [f64], k: [f64], v: [f64], scores: [f64], ctx: [f64]) -> ([f64], [f64]) {
+    res = loop h {
+        initial .sc_a = scores;
+        initial .ct_a = ctx;
+        while h < N_HEADS;
+        h_off = h * HEAD_DIM;
+        h_res = loop t {
+            initial .sc_b = sc_a;
+            initial .ct_b = ct_a;
+            while t < SEQ_LEN;
+            q_off = t * D_MODEL + h_off;
+            sc_pass = loop j {
+                initial .sc_c = sc_b;
+                initial .mx = -1.0e30;
+                while j <= t;
+                k_off = j * D_MODEL + h_off;
+                dot = loop d {
+                    initial .acc = 0.0;
+                    while d < HEAD_DIM;
+                    acc' = acc + gf(q, q_off + d) * gf(k, k_off + d);
+                }.acc;
+                sv = dot * INV_SQRT_HD;
+                sc_c' = sf(sc_c, j, sv);
+                mx' = if sv > mx { sv } else { mx };
+            };
+            exp_pass = loop j {
+                initial .sc_c = sc_pass.sc_c;
+                initial .sp = 0.0;
+                while j <= t;
+                p = fast_exp(gf(sc_c, j) - sc_pass.mx);
+                sc_c' = sf(sc_c, j, p);
+                sp' = sp + p;
+            };
+            inv_sum = 1.0 / exp_pass.sp;
+            sc_norm = loop j {
+                initial .sc_c = exp_pass.sc_c;
+                while j <= t;
+                sc_c' = sf(sc_c, j, gf(sc_c, j) * inv_sum);
+            }.sc_c;
+            ct_next = loop d {
+                initial .ct_c = ct_b;
+                while d < HEAD_DIM;
+                acc = loop j {
+                    initial .sum = 0.0;
+                    while j <= t;
+                    sum' = sum + gf(sc_norm, j) * gf(v, j * D_MODEL + h_off + d);
+                }.sum;
+                ct_c' = sf(ct_c, q_off + d, acc);
+            }.ct_c;
+            sc_b' = sc_norm;
+            ct_b' = ct_next;
+        };
+        sc_a' = h_res.sc_b;
+        ct_a' = h_res.ct_b;
+    };
+    (res.sc_a, res.ct_a)
+}
+
+local matvec(w: [f64], x: [f64], y: [f64], x_off: int, rows: int, cols: int) -> [f64] = loop r {
+    initial .out = y;
+    while r < rows;
+    base = r * cols;
+    acc = loop c {
+        initial .sum = 0.0;
+        while c < cols;
+        sum' = sum + gf(w, base + c) * gf(x, x_off + c);
+    }.sum;
+    out' = sf(out, r, acc);
+}.out;
+
+local slice_l2(a: [f64], n: int) -> f64 = loop i {
+    initial .acc = 0.0;
+    while i < n;
+    ai = gf(a, i);
+    acc' = acc + ai * ai;
+}.acc;
+
+local run_layer(m: BlockModel, w: BlockWork, layer: int) -> BlockWork {
+    rms_off = layer * D_MODEL;
+    xn1 = rmsnorm_seq(w.x, m.rms_attn, w.xn, rms_off);
+    q1 = matmul_seq(xn1, m.w_q, w.q, D_MODEL, D_MODEL);
+    k1 = matmul_seq(xn1, m.w_k, w.k, D_MODEL, D_MODEL);
+    v1 = matmul_seq(xn1, m.w_v, w.v, D_MODEL, D_MODEL);
+
+    q2 = apply_rope(q1, m.cos_tab, m.sin_tab);
+    k2 = apply_rope(k1, m.cos_tab, m.sin_tab);
+
+    (sc1, ctx1) = causal_mha(q2, k2, v1, w.scores, w.ctx);
+
+    attn_res = loop t {
+        initial .xa = w.x;
+        initial .vd = w.vec_d;
+        while t < SEQ_LEN;
+        off = t * D_MODEL;
+        vd1 = matvec(m.w_o, ctx1, vd, off, D_MODEL, D_MODEL);
+        xa' = loop i {
+            initial .xb = xa;
+            while i < D_MODEL;
+            idx = off + i;
+            xb' = sf(xb, idx, gf(xb, idx) + gf(vd1, i));
+        }.xb;
+        vd' = vd1;
+    };
+
+    xn2 = rmsnorm_seq(attn_res.xa, m.rms_ffn, xn1, rms_off);
+
+    ffn_res = loop t {
+        initial .xa = attn_res.xa;
+        initial .vd = attn_res.vd;
+        initial .ga = w.gate;
+        initial .ua = w.up;
+        initial .ha = w.h;
+        while t < SEQ_LEN;
+        off = t * D_MODEL;
+        g1 = matvec(m.w_gate, xn2, ga, off, HIDDEN_DIM, D_MODEL);
+        u1 = matvec(m.w_up, xn2, ua, off, HIDDEN_DIM, D_MODEL);
+        h1 = loop j {
+            initial .hb = ha;
+            while j < HIDDEN_DIM;
+            gv = gf(g1, j);
+            sig = 1.0 / (1.0 + fast_exp(0.0 - gv));
+            silu = gv * sig;
+            hb' = sf(hb, j, silu * gf(u1, j));
+        }.hb;
+        vd1 = matvec(m.w_down, h1, vd, 0, D_MODEL, HIDDEN_DIM);
+        xa' = loop i {
+            initial .xb = xa;
+            while i < D_MODEL;
+            idx = off + i;
+            xb' = sf(xb, idx, gf(xb, idx) + gf(vd1, i));
+        }.xb;
+        vd' = vd1;
+        ga' = g1;
+        ua' = u1;
+        ha' = h1;
+    };
+
+    l2 = slice_l2(ffn_res.xa, X_LEN);
+    BlockWork(
+        x: ffn_res.xa,
+        xn: xn2,
+        q: q2,
+        k: k2,
+        v: v1,
+        ctx: ctx1,
+        scores: sc1,
+        vec_d: ffn_res.vd,
+        gate: ffn_res.ga,
+        up: ffn_res.ua,
+        h: ffn_res.ha,
+        l2_sum: w.l2_sum + l2,
+        hh: fnv64_f64(w.hh, l2),
+    )
+}
+
+/// CLI entrypoint for the Transformer RoPE + RMSNorm + SwiGLU block benchmark.
+main(m: MainArgs) -> int {
+    (model, seed) = init_model();
+    (x0, _seed_end) = fill_weights(X_LEN, seed, 0.25);
+    w0 = BlockWork(
+        x: x0,
+        xn: for _i in 0..<X_LEN { 0.0 },
+        q: for _i in 0..<X_LEN { 0.0 },
+        k: for _i in 0..<X_LEN { 0.0 },
+        v: for _i in 0..<X_LEN { 0.0 },
+        ctx: for _i in 0..<X_LEN { 0.0 },
+        scores: for _i in 0..<SEQ_LEN { 0.0 },
+        vec_d: for _i in 0..<D_MODEL { 0.0 },
+        gate: for _i in 0..<HIDDEN_DIM { 0.0 },
+        up: for _i in 0..<HIDDEN_DIM { 0.0 },
+        h: for _i in 0..<HIDDEN_DIM { 0.0 },
+        l2_sum: 0.0,
+        hh: Hash64(hi: FNV_HI, lo: FNV_LO),
+    );
+
+    w1 = loop layer {
+        initial .cur = w0;
+        while layer < N_LAYERS;
+        cur' = run_layer(model, cur, layer);
+    }.cur;
+
+    xn_final = rmsnorm_seq(w1.x, model.rms_final, w1.xn, 0);
+    final_l2 = slice_l2(xn_final, X_LEN);
+    l2_total = w1.l2_sum + final_l2;
+    h1 = fnv64_f64(w1.hh, final_l2);
+    hf = fnv64_slice(h1, xn_final, X_LEN);
+
+    (l2_hi, l2_lo) = f64_bits_hl(l2_total);
+    l2_hex = u32_hex(l2_hi) ++ u32_hex(l2_lo);
+    chk_hex = u32_hex(hf.hi) ++ u32_hex(hf.lo);
+
+    m.stdout <- "ml_rotary_rope_swiglu_block seq=${SEQ_LEN} d=${D_MODEL} hidden=${HIDDEN_DIM} "
+        ++ "heads=${N_HEADS} layers=${N_LAYERS} l2_bits=${l2_hex} checksum=${chk_hex}\n";
+    0
+}

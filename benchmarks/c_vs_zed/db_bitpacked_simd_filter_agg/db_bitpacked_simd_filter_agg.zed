@@ -1,0 +1,395 @@
+//! Columnar Bitpacked Dictionary-Encoded Table Scan + Multi-Predicate SIMD-Style Filter + Grouped SUM/MIN/MAX
+//! Open-Addressing Hash Aggregation Benchmark (Pure Zed).
+//!
+//! Deterministic workload (fixed LCG seed, zero external inputs):
+//!   - N_ROWS = 65536 rows stored in 5 bitpacked dictionary-encoded columns:
+//!       * col_region : 4-bit codes (0..15), 8 lanes/word (8192 words)
+//!       * col_category : 6-bit codes (0..63), 8 lanes/word (8192 words)
+//!       * col_status : 5-bit codes (0..31), 8 lanes/word (8192 words)
+//!       * col_discount : 4-bit codes (0..15), 8 lanes/word (8192 words)
+//!       * col_amount : 12-bit codes (0..4095), 4 lanes/word (16384 words)
+//!   - N_QUERIES = 64 distinct multi-predicate analytical queries:
+//!       1. 8-lane vectorized bitpack unpack + 3 code-level predicates producing an 8-bit selection bitmask
+//!          with fast-skip when mask == 0.
+//!       2. Late-materialized dictionary decode of amount/discount/region_adj and 4th revenue threshold
+//!          predicate.
+//!       3. Open-addressing linear-probing hash aggregation (4096 slots) computing per-group COUNT, SUM, MIN,
+//!          and MAX on composite (region, cat, status) keys, folded into a split-u32 FNV-1a 64-bit checksum.
+//!
+//! Bit-exact parity with C99 (`db_bitpacked_simd_filter_agg.c`).
+
+PortCaps = [];
+
+local N_ROWS: int[1..] = 65536;
+
+local N_WORDS8: int[1..] = 8192;
+
+local N_WORDS4: int[1..] = 16384;
+
+local N_QUERIES: int[1..] = 64;
+
+local HT_SIZE: int[1..] = 4096;
+
+local HT_MASK: int[1..] = 4095;
+
+local PRICE_DICT_LEN: int[1..] = 4096;
+
+local SMALL_DICT_LEN: int[1..] = 16;
+
+local INIT_SEED: int[1..] = 75013;
+
+local LCG_MASK: int[1..] = 2147483647;
+
+local LCG_MUL: int[1..] = 1103515245;
+
+local LCG_INC: int[1..] = 12345;
+
+local U32_MASK: int[1..] = 4294967295;
+
+local FNV_INIT_HI: int[1..] = 3421674724;
+
+local FNV_INIT_LO: int[1..] = 2216829733;
+
+local HASH_MULT: int[1..] = 2654435761;
+
+local INF_VAL: int[1..] = 9000000000000000000;
+
+local HEX_CH: [Utf8String] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+
+/// Split 64-bit unsigned accumulator for bit-exact FNV-1a hashing.
+struct Hash64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// Bitpacked dictionary-encoded columnar table (65536 rows).
+struct Table {
+    col_region: [int],
+    col_category: [int],
+    col_status: [int],
+    col_discount: [int],
+    col_amount: [int],
+    dict_price: [int],
+    dict_disc: [int],
+    dict_region_adj: [int],
+}
+
+/// Structure-of-arrays open-addressing hash table for grouped SUM/MIN/MAX/COUNT.
+struct HashTable { key: [int], cnt: [int], sum: [int], mn: [int], mx: [int] }
+
+/// Multi-query predicate parameters.
+struct QueryPred {
+    r_lo: int = 0,
+    r_hi: int = 0,
+    cat_mask: int = 0,
+    cat_cap: int = 0,
+    excl_status: int = 0,
+    min_net_rev: int = 0,
+}
+
+/// Running benchmark accumulators across all queries.
+struct BenchStats {
+    matched: int = 0,
+    groups: int = 0,
+    probes: int = 0,
+    sum: int = 0,
+    mn: int = 9000000000000000000,
+    mx: int = -9000000000000000000,
+    hh: Hash64 = Hash64(),
+}
+
+local lcg_next(s: int) -> int = bitAnd(bitAnd(s, LCG_MASK) * LCG_MUL + LCG_INC, LCG_MASK);
+
+local gi(a: [int], i: int) -> int = a[i] else #outOfBounds -> @sentinel 0;
+
+local gs(a: [Utf8String], i: int) -> Utf8String = a[i] else #outOfBounds -> @sentinel "0";
+
+local si(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local fill_i(n: int, v: int) -> [int] = for _ in 0..<n { v };
+
+local fnv64_mix_u32(h: Hash64, w: int) -> Hash64 {
+    xlo = bitAnd(bitXor(h.lo, bitAnd(w, U32_MASK)), U32_MASK);
+    plo = xlo * 435;
+    nhi = bitAnd(h.hi * 435 + bitAnd(xlo, 16777215) * 256 + shr(plo, 32), U32_MASK);
+    Hash64(hi: nhi, lo: bitAnd(plo, U32_MASK))
+}
+
+local fnv64_mix_i64(h: Hash64, v: int) -> Hash64 {
+    lo = bitAnd(v, U32_MASK);
+    hi = bitAnd(shr(v, 32), U32_MASK);
+    fnv64_mix_u32(fnv64_mix_u32(h, lo), hi)
+}
+
+local u32_hex(w: int) -> Utf8String = loop k {
+    initial .acc = "";
+    while k < 8;
+    nib = bitAnd(shr(w, (7 - k) * 4), 15);
+    acc' = acc ++ gs(HEX_CH, nib);
+}.acc;
+
+local build_table() -> Table {
+    d_adj = for i in 0..<SMALL_DICT_LEN { (i * 31 + 17) mod 451 - 150 };
+    d_disc = for i in 0..<SMALL_DICT_LEN { (i * 7 + 3) mod 31 };
+    dp = loop i {
+        initial .s = INIT_SEED;
+        initial .arr = fill_i(PRICE_DICT_LEN, 0);
+        while i < PRICE_DICT_LEN;
+        s1 = lcg_next(s);
+        s' = s1;
+        arr' = si(arr, i, 50 + shr(s1, 10) mod 5000);
+    };
+    cols = loop w {
+        initial .s = dp.s;
+        initial .cr = fill_i(N_WORDS8, 0);
+        initial .cc = fill_i(N_WORDS8, 0);
+        initial .cs = fill_i(N_WORDS8, 0);
+        initial .cd = fill_i(N_WORDS8, 0);
+        initial .ca = fill_i(N_WORDS4, 0);
+        while w < N_WORDS8;
+        pk = loop lane {
+            initial .ls = s;
+            initial .wr = 0;
+            initial .wc = 0;
+            initial .ws = 0;
+            initial .wd = 0;
+            initial .wa0 = 0;
+            initial .wa1 = 0;
+            while lane < 8;
+            s1 = lcg_next(ls);
+            rc = bitAnd(shr(s1, 16), 15);
+            cat = if bitAnd(lane, 1) == 0 { bitAnd(shr(s1, 12), 31) } else { bitAnd(shr(s1, 12), 63) };
+            s2 = lcg_next(s1);
+            sc = bitAnd(shr(s2, 15), 31);
+            dc = bitAnd(shr(s2, 17), 15);
+            ac = bitAnd(shr(s2, 10), 4095);
+            ls' = s2;
+            wr' = bitOr(wr, shl(rc, lane * 4));
+            wc' = bitOr(wc, shl(cat, lane * 6));
+            ws' = bitOr(ws, shl(sc, lane * 5));
+            wd' = bitOr(wd, shl(dc, lane * 4));
+            wa0' = if lane < 4 { bitOr(wa0, shl(ac, lane * 12)) } else { wa0 };
+            wa1' = if lane >= 4 { bitOr(wa1, shl(ac, (lane - 4) * 12)) } else { wa1 };
+        };
+        s' = pk.ls;
+        cr' = si(cr, w, pk.wr);
+        cc' = si(cc, w, pk.wc);
+        cs' = si(cs, w, pk.ws);
+        cd' = si(cd, w, pk.wd);
+        ca' = si(si(ca, w * 2, pk.wa0), w * 2 + 1, pk.wa1);
+    };
+    Table(
+        col_region: cols.cr,
+        col_category: cols.cc,
+        col_status: cols.cs,
+        col_discount: cols.cd,
+        col_amount: cols.ca,
+        dict_price: dp.arr,
+        dict_disc: d_disc,
+        dict_region_adj: d_adj,
+    )
+}
+
+local ht_insert(ht: HashTable, gkey: int, val: int) -> (HashTable, int, int) {
+    slot0 = bitAnd(shr(gkey * HASH_MULT, 20), HT_MASK);
+    pr = loop {
+        initial .slot = slot0;
+        initial .probes = 1;
+        while gi(ht.key, slot) != -1 && gi(ht.key, slot) != gkey;
+        slot' = bitAnd(slot + 1, HT_MASK);
+        probes' = probes + 1;
+    };
+    sl = pr.slot;
+    if gi(ht.key, sl) == -1 {
+        ht1 = HashTable(
+            key: si(ht.key, sl, gkey),
+            cnt: si(ht.cnt, sl, 1),
+            sum: si(ht.sum, sl, val),
+            mn: si(ht.mn, sl, val),
+            mx: si(ht.mx, sl, val),
+        );
+        (ht1, pr.probes, 1)
+    } else {
+        old_mn = gi(ht.mn, sl);
+        old_mx = gi(ht.mx, sl);
+        ht1 = HashTable(
+            key: ht.key,
+            cnt: si(ht.cnt, sl, gi(ht.cnt, sl) + 1),
+            sum: si(ht.sum, sl, gi(ht.sum, sl) + val),
+            mn: if val < old_mn { si(ht.mn, sl, val) } else { ht.mn },
+            mx: if val > old_mx { si(ht.mx, sl, val) } else { ht.mx },
+        );
+        (ht1, pr.probes, 0)
+    }
+}
+
+local eval_chunk_mask(wr: int, wc: int, ws: int, p: QueryPred) -> int = loop lane {
+    initial .mask = 0;
+    while lane < 8;
+    rc = bitAnd(shr(wr, lane * 4), 15);
+    cc = bitAnd(shr(wc, lane * 6), 63);
+    sc = bitAnd(shr(ws, lane * 5), 31);
+    cat_ok = cc < p.cat_cap && bitAnd(shr(p.cat_mask, bitAnd(cc, 31)), 1) != 0;
+    reg_ok = rc >= p.r_lo && rc <= p.r_hi;
+    st_ok = sc != p.excl_status && bitAnd(sc, 3) != 0;
+    mask' = if reg_ok && cat_ok && st_ok { bitOr(mask, shl(1, lane)) } else { mask };
+}.mask;
+
+local materialize_chunk(
+    t: Table,
+    ht0: HashTable,
+    w: int,
+    wr: int,
+    wc: int,
+    ws: int,
+    sel_mask: int,
+    min_net_rev: int,
+) -> (HashTable, int, int, int) {
+    wd = gi(t.col_discount, w);
+    wa0 = gi(t.col_amount, w * 2);
+    wa1 = gi(t.col_amount, w * 2 + 1);
+    res = loop lane {
+        initial .ht = ht0;
+        initial .m = 0;
+        initial .g = 0;
+        initial .pr = 0;
+        while lane < 8;
+        if bitAnd(shr(sel_mask, lane), 1) != 0 {
+            rc = bitAnd(shr(wr, lane * 4), 15);
+            cc = bitAnd(shr(wc, lane * 6), 63);
+            sc = bitAnd(shr(ws, lane * 5), 31);
+            dc = bitAnd(shr(wd, lane * 4), 15);
+            ac = if lane < 4 { bitAnd(shr(wa0, lane * 12), 4095) } else {
+                bitAnd(shr(wa1, (lane - 4) * 12), 4095)
+            };
+            net_rev = gi(t.dict_price, ac) * (100 - gi(t.dict_disc, dc)) + gi(t.dict_region_adj, rc);
+            if net_rev >= min_net_rev {
+                gkey = bitOr(bitOr(shl(rc, 8), shl(cc, 2)), bitAnd(sc, 3));
+                (ht1, p1, ng) = ht_insert(ht, gkey, net_rev);
+                ht' = ht1;
+                m' = m + 1;
+                g' = g + ng;
+                pr' = pr + p1;
+            } else {
+                ht' = ht;
+                m' = m;
+                g' = g;
+                pr' = pr;
+            };
+        } else {
+            ht' = ht;
+            m' = m;
+            g' = g;
+            pr' = pr;
+        };
+    };
+    (res.ht, res.m, res.g, res.pr)
+}
+
+local run_query(t: Table, ht0: HashTable, q: int, st: BenchStats) -> (HashTable, BenchStats) {
+    r_lo = q mod 5;
+    qmix = bitAnd(q * LCG_MUL + LCG_INC, 65535);
+    pred = QueryPred(
+        r_lo:,
+        r_hi: r_lo + 7 + q mod 4,
+        cat_mask: bitAnd(bitOr(1431655765, shl(qmix, q mod 16)), U32_MASK),
+        cat_cap: 40 + q mod 24,
+        excl_status: (q * 7 + 3) mod 32,
+        min_net_rev: 50000 + q mod 17 * 12500,
+    );
+    scan = loop w {
+        initial .ht = ht0;
+        initial .qm = 0;
+        initial .qg = 0;
+        initial .qp = 0;
+        while w < N_WORDS8;
+        wr = gi(t.col_region, w);
+        wc = gi(t.col_category, w);
+        ws = gi(t.col_status, w);
+        sel_mask = eval_chunk_mask(wr, wc, ws, pred);
+        if sel_mask != 0 {
+            (ht1, dm, dg, dp) = materialize_chunk(t, ht, w, wr, wc, ws, sel_mask, pred.min_net_rev);
+            ht' = ht1;
+            qm' = qm + dm;
+            qg' = qg + dg;
+            qp' = qp + dp;
+        } else {
+            ht' = ht;
+            qm' = qm;
+            qg' = qg;
+            qp' = qp;
+        };
+    };
+    fold = loop slot {
+        initial .hk = scan.ht.key;
+        initial .hh = fnv64_mix_i64(st.hh, q);
+        initial .gsum = st.sum;
+        initial .gmn = st.mn;
+        initial .gmx = st.mx;
+        while slot < HT_SIZE;
+        k = gi(hk, slot);
+        if k != -1 {
+            c = gi(scan.ht.cnt, slot);
+            sm = gi(scan.ht.sum, slot);
+            mn = gi(scan.ht.mn, slot);
+            mx = gi(scan.ht.mx, slot);
+            h1 = fnv64_mix_i64(fnv64_mix_i64(fnv64_mix_i64(hh, k), c), sm);
+            hh' = fnv64_mix_i64(fnv64_mix_i64(h1, mn), mx);
+            gsum' = gsum + sm;
+            gmn' = if mn < gmn { mn } else { gmn };
+            gmx' = if mx > gmx { mx } else { gmx };
+            hk' = si(hk, slot, -1);
+        } else {
+            hk' = hk;
+            hh' = hh;
+            gsum' = gsum;
+            gmn' = gmn;
+            gmx' = gmx;
+        };
+    };
+    ht_out = HashTable(key: fold.hk, cnt: scan.ht.cnt, sum: scan.ht.sum, mn: scan.ht.mn, mx: scan.ht.mx);
+    st_out = BenchStats(
+        matched: st.matched + scan.qm,
+        groups: st.groups + scan.qg,
+        probes: st.probes + scan.qp,
+        sum: fold.gsum,
+        mn: fold.gmn,
+        mx: fold.gmx,
+        hh: fold.hh,
+    );
+    (ht_out, st_out)
+}
+
+/// CLI entrypoint for the columnar bitpacked SIMD filter + grouped hash aggregation benchmark.
+main(m: MainArgs) -> int {
+    tbl = build_table();
+    ht0 = HashTable(
+        key: fill_i(HT_SIZE, -1),
+        cnt: fill_i(HT_SIZE, 0),
+        sum: fill_i(HT_SIZE, 0),
+        mn: fill_i(HT_SIZE, 0),
+        mx: fill_i(HT_SIZE, 0),
+    );
+    st0 = BenchStats(
+        matched: 0,
+        groups: 0,
+        probes: 0,
+        sum: 0,
+        mn: INF_VAL,
+        mx: 0 - INF_VAL,
+        hh: Hash64(hi: FNV_INIT_HI, lo: FNV_INIT_LO),
+    );
+    res = loop q {
+        initial .ht = ht0;
+        initial .st = st0;
+        while q < N_QUERIES;
+        (ht1, st1) = run_query(tbl, ht, q, st);
+        ht' = ht1;
+        st' = st1;
+    };
+    s = res.st;
+    ok = s.matched > 0 && s.groups > 0 && s.probes >= s.matched && s.mn <= s.mx;
+    ok_i = if ok { 1 } else { 0 };
+    chk = u32_hex(s.hh.hi) ++ u32_hex(s.hh.lo);
+    m.stdout <- "db_bitpacked_simd_filter_agg rows=${N_ROWS} queries=${N_QUERIES}"
+        ++ " matched=${s.matched} groups=${s.groups} probes=${s.probes}"
+        ++ " sum=${s.sum} min=${s.mn} max=${s.mx} ok=${ok_i} checksum=${chk}\n";
+    if ok { 0 } else { 1 }
+}
