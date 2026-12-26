@@ -29,13 +29,14 @@ From that single premise follow automatic multicore and GPU parallelization, zer
 
 ---
 
-## The Zed Toolchain (`zedc`, `zedi`, `zedsh`)
+## The Zed Toolchain (`zedc`, `zedc-cross`, `zedi`, `zedsh`)
 
-Installing `zedpl` gives you three standalone binaries (see [Command-Line Options](https://github.com/ZedPL/zedc/wiki/Command-Line-Options) and the [`zedi` & `zedsh` Scripting & Shell Guide](https://github.com/ZedPL/zedc/wiki/Zedi-and-Zedsh) with 12 Bash-to-Zed examples):
+Installing `zedpl` gives you the **two-binary compiler toolchain** (`zedc` host-only static + `zedc-cross` `ZABI v1` dynamic cross-compiler) plus the `zedi` and `zedsh` multicall personas (see [Command-Line Options](https://github.com/ZedPL/zedc/wiki/Command-Line-Options) and the [`zedi` & `zedsh` Scripting & Shell Guide](https://github.com/ZedPL/zedc/wiki/Zedi-and-Zedsh) with 12 Bash-to-Zed examples):
 
 | Binary | What It Is | Typical Usage |
 | --- | --- | --- |
-| **`zedc`** | **Compiler, Verifier, Formatter, Test/Benchmark Runner, LSP & MCP Server.** Fast pure-Zed native compiler with **zero LLVM, zero Cargo/Rust, zero C++, zero Xcode, and zero Windows SDK** (delivering tiny build times and standalone `< 1 MB` stripped executables) across all 6 native OS × CPU-architecture pairs (`{linux, macos, windows} × {x86_64, aarch64}`) + `riscv64-linux` + WebAssembly (`wasm32-wasip1` & standalone) + CUDA/SPIR-V GPUs + **native pure-Zed Xilinx Kintex-7 FPGA direct `.bit` bitstreams (`--target=kintex7 --part=xc7k70t`)**; runs static domain/failure/unit/taint/`@cryptosafe` verification, unit & hardware performance-counter (PMU) scaling tests, 110-column canonical formatting, checked documentation, and serves both the IDE Language Server Protocol (`zedc lsp`) and the 20-tool AI agent Model Context Protocol server (`zedc mcp`). | `zedc build app.zed -o app`<br>`zedc check --deny-warnings app.zed`<br>`zedc test app.zed` · `zedc fmt app.zed`<br>`zedc lsp` · `zedc mcp install` |
+| **`zedc`** | **Self-Contained Host-Only Static Compiler, Verifier, Formatter, Test/Benchmark Runner, LSP & MCP Server.** Fast pure-Zed host-target native compiler with **zero runtime shared-library dependencies, zero LLVM, zero Cargo/Rust, zero C++, zero Xcode, and zero Windows SDK** (delivering tiny build times and standalone `< 1 MB` stripped executables); runs static domain/failure/unit/taint/`@cryptosafe` verification, unit & hardware performance-counter (PMU) scaling tests, 110-column canonical formatting, checked documentation, and serves both the IDE Language Server Protocol (`zedc lsp`) and the 20-tool AI agent Model Context Protocol server (`zedc mcp`). | `zedc build app.zed -o app`<br>`zedc check --deny-warnings app.zed`<br>`zedc test app.zed` · `zedc fmt app.zed`<br>`zedc lsp` · `zedc mcp install` |
+| **`zedc-cross`** | **Multi-Target `ZABI v1` Dynamic Cross-Compiler.** Loads orthogonal **`ZABI v1`** dynamic libraries (`libzed_be_<isa>` × `libzed_os_<os>`, with strict default-hidden C isolation, shared `ZedRtContextV1` Perceus RC conservation, and W^X Zed-RELRO `.zed_got` locking) automatically from sibling non-`bin/lib` paths (`~/.local/lib/zed/backends/`, `/usr/lib/zed/backends/`, `/usr/lib64/zed/backends/`) with **zero `LD_LIBRARY_PATH`** — targeting all 6 native OS × CPU-architecture pairs (`{linux, macos, windows} × {x86_64, aarch64}`) + `riscv64-linux` + WebAssembly (`wasm32-wasip1` & standalone) + CUDA PTX / SPIR-V GPUs + bare-metal MCUs + **native pure-Zed Xilinx Kintex-7 FPGA direct `.bit` bitstreams (`--target=kintex7 --part=xc7k70t`)**. Also ships as portable WebAssembly (`zedc.wasm` + `zedc-cross.wasm` + `libzed_{be,os}_*.wasm`). | `zedc-cross build --target aarch64-macos app.zed -o app-macos`<br>`zedc-cross build --target x86_64-windows app.zed -o app.exe`<br>`zedc-cross build --target wasm32-wasip1 --wasi app.zed -o app.wasm`<br>`zedc-cross build --target=kintex7 --part=xc7k70t design.zed -o design.bit` |
 | **`zedi`** (*"Jedi"*) | **Standalone Interpreter, JIT Script Runner & Interactive REPL.** Evaluates Zed expressions, scripts, stdin pipelines, and multi-line interactive REPL sessions directly with no explicit build step (JIT-compiled by default, or `--interp` for the reference kernel interpreter). | `zedi` *(interactive REPL)*<br>`zedi -e '1 + 2 * 3'`<br>`zedi script.zed arg1 arg2`<br>`zedi --interp script.zed` · `zedi -` *(stdin)* |
 | **`zedsh`** | **Zed-Syntax Interactive & Scripting Shell.** A `/etc/shells`-compatible interactive and scripting shell powered by Zed syntax (`#!/usr/bin/env zedsh`), featuring backtick external commands (`` `git status` ``), structured `with prop: val` options, single-stream `\|` pipelines, and failure-as-data error handling instead of silent exit-code swallowing. | `zedsh` *(interactive shell)*<br>`zedsh -c '<code...>'`<br>`zedsh deploy.zed arg1` |
 
@@ -43,7 +44,7 @@ Installing `zedpl` gives you three standalone binaries (see [Command-Line Option
 
 ## Installation
 
-Install signed binaries for **`zedc`**, **`zedi`**, and **`zedsh`** with one command (SHA-256 verified):
+Install signed binaries for **`zedc`**, **`zedc-cross`**, **`zedi`**, and **`zedsh`** — along with self-contained `rt_shim` and **`ZABI v1`** `libzed_{be,os}_*` dynamic libraries under `<prefix>/lib/zed/backends/` (zero `LD_LIBRARY_PATH` required, never `bin/lib/`) — with one command (SHA-256 verified):
 
 - **macOS & Linux (`x86_64` & `aarch64`):**
   ```bash
@@ -57,10 +58,10 @@ Install signed binaries for **`zedc`**, **`zedi`**, and **`zedsh`** with one com
 Verify your installation:
 
 ```bash
-zedc --version && zedi --version && zedsh --version
+zedc --version && zedc-cross --version && zedi --version && zedsh --version
 ```
 
-For all **16 automated distribution channels** — **GitHub Releases + SLSA provenance (direct archives, Debian/Ubuntu `.deb`, Fedora/RHEL `.rpm`, Arch/Omarchy `.pkg.tar.zst`, portable WASI `wasm32-wasip1`), Docker/GHCR OCI, Homebrew, Scoop, `zedpl.org` one-line installers (`install.sh`/`install.ps1`), GitHub Actions (`ZedPL/setup-zed`), `mise`/`asdf`, WinGet, Arch Linux & Omarchy `pacman` repo, Fedora/RHEL COPR, npm (`@zedpl/cli`), PyPI (`zedpl` via `uv`/`pip`), Chocolatey, VS Code Marketplace, Open VSX Registry, and `zedpl.org` live playground & `libzed` API docs** (plus Nix Flakes, all bundling self-contained `rt_shim` for zero-config native compilation) — see **[INSTALL.md](INSTALL.md)** (and [`docs/RELEASE_DISTRIBUTION_SETUP.md`](docs/RELEASE_DISTRIBUTION_SETUP.md)).
+For all **16 automated distribution channels** — **GitHub Releases + SLSA provenance (direct archives, Debian/Ubuntu `.deb`, Fedora/RHEL `.rpm`, Arch/Omarchy `.pkg.tar.zst`, portable WASI `zedc.wasm` + `zedc-cross.wasm` + `libzed_{be,os}_*.wasm`), Docker/GHCR OCI, Homebrew, Scoop, `zedpl.org` one-line installers (`install.sh`/`install.ps1`), GitHub Actions (`ZedPL/setup-zed`), `mise`/`asdf`, WinGet, Arch Linux & Omarchy `pacman` repo, Fedora/RHEL COPR, npm (`@zedpl/cli`), PyPI (`zedpl` via `uv`/`pip`), Chocolatey, VS Code Marketplace, Open VSX Registry, and `zedpl.org` live playground & `libzed` API docs** (plus Nix Flakes, all bundling self-contained `rt_shim` and non-`bin/lib` `ZABI v1` `lib/zed/backends/` libraries for zero-config native & cross compilation) — see **[INSTALL.md](INSTALL.md)** (and [`docs/RELEASE_DISTRIBUTION_SETUP.md`](docs/RELEASE_DISTRIBUTION_SETUP.md)).
 
 ---
 

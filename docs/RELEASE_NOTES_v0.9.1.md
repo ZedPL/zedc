@@ -1,6 +1,6 @@
 # Zed `v0.9.1` Release Notes (`zedpl`)
 
-Zed `v0.9.1` is the first pure self-hosted **`zedc-Zed`** multi-platform release of the single-binary multicall **`zedpl`** toolchain — **`zedc`** (compiler / LSP / MCP / formatter / doc generator), **`zedi`** (*"Jedi"* — interpreter / JIT / REPL), and **`zedsh`** (shell) — shipping together with the lockstep `v0.9.1` VS Code extension (`zedpl.zed-language-server`) across **7 targets** and **16 distribution channels** with **zero Rust toolchain dependency** (`s3 == s4` hermetic self-hosting fixpoint).
+Zed `v0.9.1` is the first pure self-hosted **`zedc-Zed`** multi-platform release of the **two-binary `zedpl` toolchain** — **`zedc`** (self-contained **host-only static** compiler / LSP / MCP / formatter / doc generator, with **`zedi`** *"Jedi"* interpreter/JIT/REPL and **`zedsh`** shell as multicall links to `zedc`) plus **`zedc-cross`** (multi-target **dynlib cross-compiler** dynamically loading orthogonal **`ZABI v1`** `libzed_be_<isa>` × `libzed_os_<os>` libraries with **zero `LD_LIBRARY_PATH`**) and WebAssembly artifacts (**`zedc.wasm`** + **`zedc-cross.wasm`** + **`libzed_{be,os}_*.wasm`**) — shipping together with the lockstep `v0.9.1` VS Code extension (`zedpl.zed-language-server`) across **7 targets** and **16 distribution channels** with **zero Rust toolchain dependency** (`s3 == s4` hermetic self-hosting fixpoint).
 
 - **Website, Playground & API Docs:** <https://zedpl.org/> & <https://zedpl.org/api/>
 - **Compiler Repository:** <https://github.com/ZedPL/zedc>
@@ -15,35 +15,47 @@ Zed `v0.9.1` is the first pure self-hosted **`zedc-Zed`** multi-platform release
 
 Every release artifact is built from the pinned `v0.9.0` bootstrap seed with SHA-256 verification before execution, verified via hermetic pure-Zed `s3 == s4` fixpoint, code-signed (Apple Developer ID + notarization on macOS; Azure Artifact Signing + timestamp on Windows x64 and ARM64), and validated across native targets, `qemu-riscv64`, and `wasmtime` before publishing:
 
-| # | Target | Artifact | Format & Signing |
+| # | Target | Artifacts | Format & Signing |
 | --- | --- | --- | --- |
-| 1 | `x86_64-linux` | `zedc-x86_64-linux` | ELF64 (SysV AMD64) + `.tar.xz`, `.deb`, `.rpm`, `.pkg.tar.zst`, npm, PyPI (`manylinux_2_34`) |
-| 2 | `aarch64-linux` | `zedc-aarch64-linux` | ELF64 (AAPCS64 Linux) + `.tar.xz`, `.deb`, `.rpm`, `.pkg.tar.zst`, npm, PyPI (`manylinux_2_34`) |
-| 3 | `x86_64-macos` | `zedc-x86_64-macos` | Mach-O 64 (SysV AMD64) — Apple Developer ID signed & notarized |
-| 4 | `aarch64-macos` | `zedc-aarch64-macos` | Mach-O 64 (Apple ARM64) — Apple Developer ID signed & notarized |
-| 5 | `x86_64-windows` | `zedc-x86_64-windows.exe` | PE32+ (Win64 x64) — Azure Artifact Signed & timestamped |
-| 6 | `aarch64-windows` | `zedc-aarch64-windows.exe` | PE32+ (Windows ARM64) — Azure Artifact Signed & timestamped |
-| 7 | `wasm32-wasi` | `zedc-wasm32-wasi.wasm` | Wasm32 / WASI Preview 1 (`wasi_snapshot_preview1`) |
+| 1 | `x86_64-linux` | `zedc-x86_64-linux`, `zedc-cross-x86_64-linux`, `lib/zed/backends/libzed_{be,os}_*.so` | ELF64 (SysV AMD64) + `.tar.xz`, `.deb`, `.rpm`, `.pkg.tar.zst`, npm, PyPI (`manylinux_2_34`) |
+| 2 | `aarch64-linux` | `zedc-aarch64-linux`, `zedc-cross-aarch64-linux`, `lib/zed/backends/libzed_{be,os}_*.so` | ELF64 (AAPCS64 Linux) + `.tar.xz`, `.deb`, `.rpm`, `.pkg.tar.zst`, npm, PyPI (`manylinux_2_34`) |
+| 3 | `x86_64-macos` | `zedc-x86_64-macos`, `zedc-cross-x86_64-macos`, `lib/zed/backends/libzed_{be,os}_*.dylib` | Mach-O 64 (SysV AMD64) — Apple Developer ID signed & notarized (`zedc`, `zedc-cross`, & all `.dylib`s) |
+| 4 | `aarch64-macos` | `zedc-aarch64-macos`, `zedc-cross-aarch64-macos`, `lib/zed/backends/libzed_{be,os}_*.dylib` | Mach-O 64 (Apple ARM64) — Apple Developer ID signed & notarized (`zedc`, `zedc-cross`, & all `.dylib`s) |
+| 5 | `x86_64-windows` | `zedc-x86_64-windows.exe`, `zedc-cross-x86_64-windows.exe`, `lib/zed/backends/libzed_{be,os}_*.dll` | PE32+ (Win64 x64) — Azure Artifact Signed & timestamped (`*.exe` & `*.dll`) |
+| 6 | `aarch64-windows` | `zedc-aarch64-windows.exe`, `zedc-cross-aarch64-windows.exe`, `lib/zed/backends/libzed_{be,os}_*.dll` | PE32+ (Windows ARM64) — Azure Artifact Signed & timestamped (`*.exe` & `*.dll`) |
+| 7 | `wasm32-wasi` | `zedc-wasm32-wasi.wasm` (`zedc.wasm`), `zedc-cross-wasm32-wasi.wasm` (`zedc-cross.wasm`), `zedpl-v0.9.1-wasm32-wasi.tar.xz` (`libzed_{be,os}_*.wasm`) | Wasm32 / WASI Preview 1 (`wasi_snapshot_preview1`) — `wasm-validate` & `wasmtime` verified |
 | — | Checksums | `SHA256SUMS.txt` | Deterministic SHA-256 manifest + SLSA build provenance |
 
 ### Quick Install & Verification
 
 ```bash
-# macOS / Linux universal installer
+# macOS / Linux universal installer (installs bin/{zedc,zedc-cross,zedi,zedsh} + ~/.local/lib/zed/backends/)
 curl -fsSL https://zedpl.org/install.sh | sh
 
 # Homebrew (macOS & Linux)
 brew install zedpl/tap/zedpl
 
-# Verify checksums, multicall personas, and standalone native build (Issue #18)
+# Verify checksums, two-binary toolchain + multicall personas (zero LD_LIBRARY_PATH), and WASM modules
 sha256sum -c SHA256SUMS.txt
-zedc --version && zedi --version && zedsh --version
-wasm-validate zedc-wasm32-wasi.wasm && wasmtime run zedc-wasm32-wasi.wasm version
+zedc --version && zedc-cross --version && zedi --version && zedsh --version
+wasm-validate zedc-wasm32-wasi.wasm zedc-cross-wasm32-wasi.wasm
+wasmtime run zedc-wasm32-wasi.wasm version && wasmtime run zedc-cross-wasm32-wasi.wasm version
 ```
 
 ---
 
 ## 2. Release Highlights in `v0.9.1`
+
+### Two-Binary Release Architecture (`zedc` Static + `zedc-cross` `ZABI v1` Dynamic Backends)
+- **`zedc` (Self-Contained Host-Only Static Binary + Multicall `zedi` / `zedsh`):** Fast, standalone host-target compiler/LSP/MCP/formatter/doc generator with **zero runtime shared-library dependencies**, hermetic pure-Zed `s3 == s4` fixpoint verification, and bundled `lib/zed/rt_shim.o` + `share/zed/rt_shim.c`.
+- **`zedc-cross` (Orthogonal `libzed_be_*` × `libzed_os_*` `ZABI v1` Cross-Compiler):** Dynamically loads orthogonal ISA backend (`libzed_be_{x64,arm64,riscv64,wasm,kintex7,ptx,spirv,mcu}`) and OS-intrinsic (`libzed_os_{linux,macos,windows,wasi,none}`) shared libraries (`16` valid target pairs across the `8 × 5` matrix, enforcing `libzed_os_none` for bare-metal MCU, Kintex-7 FPGA, GPU PTX/SPIR-V, and standalone Wasm targets).
+- **Zero `LD_LIBRARY_PATH` & Exact Non-`bin/lib` Backend Search Paths Across All 16 Channels:** `zed/selfhost/zedc_full/os_dynlib.zed` resolves backends from its own executable path (`/proc/self/exe`, `_NSGetExecutablePath`, `GetModuleFileNameW`) in strict priority order — `--backend-dir`, `$ZED_BACKEND_DIR`, `<prefix>/lib64/zed/backends` (e.g., `/usr/lib64/zed/backends/` on Fedora/RHEL COPR), `<prefix>/lib/zed/backends` (e.g., `~/.local/lib/zed/backends/`, `/usr/lib/zed/backends/`, `/usr/local/lib/zed/backends/`), and `<exe_dir>/backends` — stripping any trailing `/bin` component so packages and installers **never** create `bin/lib/`.
+- **`ZABI v1` Binary Safety & Formal Verification (`zed/lib/dynlib/` + 6 Lean 4 `--trust=0` Proofs):**
+  - 80-byte fail-closed `ZabiHeaderV1` + canonical SHA-256 / BLAKE3 structural type-signature hashing (`zabi_header_v1.zed`, `zabi_type_hash_canon.zed`).
+  - Strict default-hidden OS symbol visibility (`zabi_visibility_export.zed`): only explicit `@export("c", ...)` entrypoints enter `.dynsym` / PE Export Directory.
+  - Single host-owned `ZedRtContextV1` Perceus RC & allocator handshake (`__zed_zabi_v1_init`, `__zed_zabi_v1_manifest` via `rt_shim.c` and `zabi_rt_context_bridge.zed`) preserving exact cross-dylib RC conservation and zero-leak execution.
+  - Strict W^X `.zed_got` indirect call-slot thunks (`x86_64` RIP-relative + CET `endbr64`, `ARM64` 16 KiB Apple Silicon `ADRP`/`LDR`/`BLR` + `BTI c`, `RV64` `AUIPC`/`LD`/`JALR`) locked read-only via monotonic `PROT_NONE -> PROT_RW -> PROT_RO` Zed-RELRO (`s1_mprotect_ro`), paired with pure-Zed `ELF64 ET_DYN`, `Mach-O MH_DYLIB`, and `PE32+ IMAGE_FILE_DLL` emitters.
+- **Two-Binary WebAssembly (`wasm32-wasi`) Release Bundle:** Ships **`zedc.wasm`** (`zedc-wasm32-wasi.wasm`), **`zedc-cross.wasm`** (`zedc-cross-wasm32-wasi.wasm`), and **`libzed_{be,os}_*.wasm`** inside `zedpl-v0.9.1-wasm32-wasi.tar.xz` (`bin/zedc.wasm`, `bin/zedc-cross.wasm`, `lib/zed/backends/libzed_{be,os}_*.wasm`), all verified via `wasm-validate` and `wasmtime`.
 
 ### Full Audit Closure, 100% Pure-Zed Test Discovery & Hermetic Bootstrap
 - **Complete Audit Closure:** Closed `10/10` `CLAUDE_AUDIT` Top-10 findings (soundness, range/taint/failure-atom checking, strict zero-leak runtime parity, fail-closed `zedc proof --audit`, multi-file `fmt --check`, `zedc run` dispatch, and MCP optimistic-lock editing) and `64/64` `CODEX_AUDIT` findings (immutable seed SHA-256 verification before execution, `O(n)` / overflow-safe runtime windows with OOM checks, supply-chain SHA-pinned CI workflows on Node 24, and atomic docs-site publishing).

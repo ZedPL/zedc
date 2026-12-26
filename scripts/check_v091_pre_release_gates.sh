@@ -16,15 +16,17 @@ usage() {
 Usage: scripts/check_v091_pre_release_gates.sh [OPTIONS]
 
 Runs all non-network pre-v0.9.1 release invariants and CI packaging-and-scripts checks:
-  1. Release notes existence & non-empty check (docs/RELEASE_NOTES_v0.9.1.md)
+  1. Release notes existence & two-binary/ZABI v1 documentation check (docs/RELEASE_NOTES_v0.9.1.md)
   2. Pre-publish bootstrap seed safety (DEFAULT_BOOTSTRAP_TAG="v0.9.0") & version sync
   3. Zero leftover legacy branding outside @ZedLang handle
-  4. Shell script syntax checks (bash -n / sh -n across packaging/ and scripts/)
-  5. Packaging test suites (packaging/tests/test_*.mjs + mise-asdf/test_list_all.sh)
-  6. Script test suites (scripts/tests/test_*.{sh,mjs} + test_codemod_v091_grammar.py)
-  7. TextMate grammar verification & byte-identical VS Code extension sync
-  8. Offline docs/site test suite (ZED_OFFLINE=1 npm test)
-  9. Fail-closed test discovery manifest, exit-code audit, and script self-tests
+  4. ZABI v1 dynlib modules (zed/lib/dynlib/), OS dynlib bridge (os_dynlib.zed),
+     packaging/install.sh non-bin/lib prefix normalization, & release.yml YAML validity
+  5. Shell script syntax checks (bash -n / sh -n across packaging/ and scripts/)
+  6. Packaging test suites (packaging/tests/test_*.mjs + mise-asdf/test_list_all.sh)
+  7. Script test suites (scripts/tests/test_*.{sh,mjs} + test_codemod_v091_grammar.py)
+  8. TextMate grammar verification & byte-identical VS Code extension sync
+  9. Offline docs/site test suite (ZED_OFFLINE=1 npm test)
+ 10. Fail-closed test discovery manifest, exit-code audit, and script self-tests
 
 Options:
   --with-lean   Also execute scripts/tests/test_lean_audit_l2_l3.mjs (requires Lean 4)
@@ -96,7 +98,241 @@ check_release_notes() {
   [ -s "$notes" ] || { echo "missing or empty: docs/RELEASE_NOTES_v0.9.1.md" >&2; return 1; }
   grep -Fq 'v0.9.1' "$notes" || { echo "docs/RELEASE_NOTES_v0.9.1.md does not reference v0.9.1" >&2; return 1; }
   grep -Eq '^# ' "$notes" || { echo "docs/RELEASE_NOTES_v0.9.1.md missing top-level markdown heading" >&2; return 1; }
-  echo "verified docs/RELEASE_NOTES_v0.9.1.md ($(wc -c < "$notes" | tr -d ' ') bytes)"
+  local token
+  for token in 'zedc-cross' 'ZABI v1' 'libzed_be_' 'libzed_os_' 'zedc.wasm' 'zedc-cross.wasm'; do
+    grep -Fq "$token" "$notes" || {
+      echo "docs/RELEASE_NOTES_v0.9.1.md missing required two-binary/ZABI v1 documentation token: ${token}" >&2
+      return 1
+    }
+  done
+  echo "verified docs/RELEASE_NOTES_v0.9.1.md ($(wc -c < "$notes" | tr -d ' ') bytes, two-binary + ZABI v1 documented)"
+}
+
+check_zabi_dynlib_modules() {
+  local dynlib_dir="${REPO_ROOT}/zed/lib/dynlib"
+  local tests_dir="${dynlib_dir}/tests"
+  [ -d "$dynlib_dir" ] || { echo "missing directory: zed/lib/dynlib" >&2; return 1; }
+  [ -d "$tests_dir" ] || { echo "missing directory: zed/lib/dynlib/tests" >&2; return 1; }
+  local core_mods=(
+    zabi_be_os_split_matrix
+    zabi_callsite_thunk_arm64
+    zabi_callsite_thunk_rv64
+    zabi_callsite_thunk_x64
+    zabi_eager_startup_linker
+    zabi_elf_so_emitter
+    zabi_header_v1
+    zabi_lazy_singleton_loader
+    zabi_macho_dylib_emitter
+    zabi_pe_dll_emitter
+    zabi_rt_context_bridge
+    zabi_type_hash_canon
+    zabi_visibility_export
+    zabi_wx_got_slots
+  )
+  local mod src tst
+  for mod in "${core_mods[@]}"; do
+    src="${dynlib_dir}/${mod}.zed"
+    tst="${tests_dir}/${mod}_tests.zed"
+    [ -s "$src" ] || { echo "missing or empty ZABI v1 module: ${src}" >&2; return 1; }
+    [ -s "$tst" ] || { echo "missing or empty ZABI v1 module test: ${tst}" >&2; return 1; }
+    grep -Fq 'PortCaps = [];' "$src" || { echo "ZABI v1 module missing pure PortCaps = []: ${src}" >&2; return 1; }
+  done
+  grep -Fq 'struct ZabiHeaderV1' "${dynlib_dir}/zabi_header_v1.zed" || { echo "zabi_header_v1.zed missing ZabiHeaderV1" >&2; return 1; }
+  grep -Fq 'ZABI_MATRIX_ABI_VERSION = 1;' "${dynlib_dir}/zabi_be_os_split_matrix.zed" || { echo "zabi_be_os_split_matrix.zed missing ABI v1 constant" >&2; return 1; }
+  grep -Fq '"libzed_be_"' "${dynlib_dir}/zabi_be_os_split_matrix.zed" || { echo "zabi_be_os_split_matrix.zed missing libzed_be_ stem" >&2; return 1; }
+  grep -Fq '"libzed_os_"' "${dynlib_dir}/zabi_be_os_split_matrix.zed" || { echo "zabi_be_os_split_matrix.zed missing libzed_os_ stem" >&2; return 1; }
+  grep -Fq '@export("c"' "${dynlib_dir}/zabi_visibility_export.zed" || { echo "zabi_visibility_export.zed missing @export(\"c\") rule" >&2; return 1; }
+  grep -Fq '#lockedRo' "${dynlib_dir}/zabi_wx_got_slots.zed" || { echo "zabi_wx_got_slots.zed missing #lockedRo RELRO state" >&2; return 1; }
+  grep -Fq 'ZedRtContext' "${dynlib_dir}/zabi_rt_context_bridge.zed" || { echo "zabi_rt_context_bridge.zed missing ZedRtContext" >&2; return 1; }
+  local lean_mod
+  for lean_mod in \
+    zed_zabi_be_os_orthogonal.lean \
+    zed_zabi_hidden_c_isolation.lean \
+    zed_zabi_perceus_cross_dylib.lean \
+    zed_zabi_segment_alignment.lean \
+    zed_zabi_singleton_init_linear.lean \
+    zed_zabi_wx_relro_monotonic.lean; do
+    [ -s "${REPO_ROOT}/verify/lean/${lean_mod}" ] || { echo "missing ZABI v1 Lean proof: verify/lean/${lean_mod}" >&2; return 1; }
+  done
+  echo "verified ${#core_mods[@]} ZABI v1 modules + tests in zed/lib/dynlib/ and 6 Lean 4 proof modules"
+}
+
+check_os_dynlib_bridge() {
+  local bridge="${REPO_ROOT}/zed/selfhost/zedc_full/os_dynlib.zed"
+  local rt_shim="${REPO_ROOT}/zed/selfhost/stage1_driver/rt_shim.c"
+  [ -s "$bridge" ] || { echo "missing or empty: zed/selfhost/zedc_full/os_dynlib.zed" >&2; return 1; }
+  [ -s "$rt_shim" ] || { echo "missing or empty: zed/selfhost/stage1_driver/rt_shim.c" >&2; return 1; }
+  local sym
+  for sym in \
+    s1_self_exe_path \
+    s1_dl_open \
+    s1_dl_sym \
+    s1_dl_close \
+    s1_dl_last_error \
+    s1_rt_context_ptr \
+    s1_zabi_call_init \
+    s1_zabi_call_backend_v1 \
+    s1_mprotect_ro; do
+    grep -Fq "\"${sym}\"" "$bridge" || { echo "os_dynlib.zed missing @foreign binding: ${sym}" >&2; return 1; }
+    grep -Fq "${sym}(" "$rt_shim" || { echo "rt_shim.c missing ZABI v1 primitive: ${sym}" >&2; return 1; }
+  done
+  grep -Fq 'typedef struct ZedRtContextV1' "$rt_shim" || { echo "rt_shim.c missing ZedRtContextV1 struct" >&2; return 1; }
+  for sym in \
+    backend_prefix_from_exe_dir \
+    collect_backend_search_dirs_from_exe_dir \
+    resolve_backend_dylib_path \
+    os_load_zabi_v1_dylib \
+    '__zed_zabi_v1_init' \
+    '__zed_zabi_v1_manifest' \
+    'lib64/zed/backends' \
+    'lib/zed/backends' \
+    'str_ends_with(d, "/bin")'; do
+    grep -Fq "$sym" "$bridge" || { echo "os_dynlib.zed missing required ZABI v1 loader symbol/path: ${sym}" >&2; return 1; }
+  done
+  echo "verified zed/selfhost/zedc_full/os_dynlib.zed and rt_shim.c ZABI v1 primitives + non-bin/lib search paths"
+}
+
+check_install_sh_prefix_normalization() {
+  local inst_sh="${REPO_ROOT}/packaging/install.sh"
+  local site_sh="${REPO_ROOT}/docs/site/install.sh"
+  local inst_ps1="${REPO_ROOT}/packaging/install.ps1"
+  local site_ps1="${REPO_ROOT}/docs/site/install.ps1"
+  [ -s "$inst_sh" ] || { echo "missing packaging/install.sh" >&2; return 1; }
+  cmp -s "$inst_sh" "$site_sh" || { echo "packaging/install.sh differs from docs/site/install.sh" >&2; return 1; }
+  cmp -s "$inst_ps1" "$site_ps1" || { echo "packaging/install.ps1 differs from docs/site/install.ps1" >&2; return 1; }
+
+  # Static check: trailing slash stripping + trailing /bin leaf -> dirname prefix (never bin/lib)
+  grep -Fq 'NORM_INSTALL_DIR="${INSTALL_DIR%/}"' "$inst_sh" || { echo "install.sh missing trailing-slash normalization" >&2; return 1; }
+  grep -Fq 'case "$(basename "$NORM_INSTALL_DIR")" in' "$inst_sh" || { echo "install.sh missing basename bin normalization" >&2; return 1; }
+  grep -Fq 'bin) PREFIX_DIR="$(dirname "$NORM_INSTALL_DIR")" ;;' "$inst_sh" || { echo "install.sh missing dirname prefix extraction for bin" >&2; return 1; }
+  grep -Fq '$PrefixDir = Split-Path -Path $TrimmedInstallDir -Parent' "$inst_ps1" || { echo "install.ps1 missing parent prefix extraction for bin" >&2; return 1; }
+
+  # Empirical check: installing into ~/.local/bin and custom/bin/ places lib/zed under sibling prefix, NEVER bin/lib
+  local sandbox="${TMP_LOG_DIR}/install_prefix_sandbox"
+  rm -rf "$sandbox"
+  mkdir -p "$sandbox/pkg" "$sandbox/srv"
+  local os_tag arch_tag dylib_ext target archive_name
+  case "$(uname -s)" in
+    Linux)  os_tag="linux"; dylib_ext=".so" ;;
+    Darwin) os_tag="macos"; dylib_ext=".dylib" ;;
+    *)      echo "unsupported host OS for install.sh sandbox check: $(uname -s)" >&2; return 1 ;;
+  esac
+  case "$(uname -m)" in
+    x86_64|amd64)  arch_tag="x86_64" ;;
+    aarch64|arm64) arch_tag="aarch64" ;;
+    *)             echo "unsupported host arch for install.sh sandbox check: $(uname -m)" >&2; return 1 ;;
+  esac
+  target="${arch_tag}-${os_tag}"
+  archive_name="zedpl-v0.9.1-${target}.tar.xz"
+  local stage_root="${sandbox}/pkg/zedpl-v0.9.1-${target}"
+  mkdir -p "${stage_root}/bin" "${stage_root}/lib/zed/backends" "${stage_root}/share/zed"
+  local bin_name
+  for bin_name in zedc zedc-cross zedi zedsh; do
+    printf '#!/usr/bin/env sh\necho "%s 0.9.1"\n' "$bin_name" > "${stage_root}/bin/${bin_name}"
+    chmod 0755 "${stage_root}/bin/${bin_name}"
+  done
+  printf 'MOCK_RT_OBJ' > "${stage_root}/lib/zed/rt_shim.o"
+  printf '/* mock rt_shim.c */\n' > "${stage_root}/share/zed/rt_shim.c"
+  printf 'MOCK_BE' > "${stage_root}/lib/zed/backends/libzed_be_x64${dylib_ext}"
+  printf 'MOCK_OS' > "${stage_root}/lib/zed/backends/libzed_os_linux${dylib_ext}"
+  tar -C "${sandbox}/pkg" -cJf "${sandbox}/srv/${archive_name}" "zedpl-v0.9.1-${target}"
+  local sha
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha="$(sha256sum "${sandbox}/srv/${archive_name}" | awk '{print $1}')"
+  else
+    sha="$(shasum -a 256 "${sandbox}/srv/${archive_name}" | awk '{print $1}')"
+  fi
+  printf '%s  %s\n' "$sha" "$archive_name" > "${sandbox}/srv/SHA256SUMS.txt"
+
+  local case_spec inst_dir expected_prefix
+  for case_spec in \
+    "${sandbox}/home/.local/bin:${sandbox}/home/.local" \
+    "${sandbox}/custom/bin/:${sandbox}/custom"; do
+    inst_dir="${case_spec%%:*}"
+    expected_prefix="${case_spec##*:}"
+    HOME="${sandbox}/home" \
+    ZED_VERSION="v0.9.1" \
+    ZED_INSTALL_DIR="$inst_dir" \
+    ZED_DOWNLOAD_BASE_URL="file://${sandbox}/srv" \
+    ZED_REQUIRE_RT_SHIM=1 \
+      sh "$inst_sh" >/dev/null
+    [ -x "${expected_prefix}/bin/zedc" ] || { echo "missing installed ${expected_prefix}/bin/zedc" >&2; return 1; }
+    [ -s "${expected_prefix}/lib/zed/rt_shim.o" ] || { echo "missing sibling ${expected_prefix}/lib/zed/rt_shim.o" >&2; return 1; }
+    [ -s "${expected_prefix}/share/zed/rt_shim.c" ] || { echo "missing sibling ${expected_prefix}/share/zed/rt_shim.c" >&2; return 1; }
+    [ ! -e "${expected_prefix}/bin/lib" ] || { echo "FORBIDDEN bin/lib directory created under ${expected_prefix}/bin/lib" >&2; return 1; }
+    [ ! -e "${expected_prefix}/bin/lib64" ] || { echo "FORBIDDEN bin/lib64 directory created under ${expected_prefix}/bin/lib64" >&2; return 1; }
+    if [ -d "${expected_prefix}/lib/zed/backends" ]; then
+      [ -s "${expected_prefix}/lib/zed/backends/libzed_be_x64${dylib_ext}" ] || { echo "missing installed backend in ${expected_prefix}/lib/zed/backends" >&2; return 1; }
+      [ -s "${expected_prefix}/lib/zed/backends/libzed_os_linux${dylib_ext}" ] || { echo "missing installed OS dylib in ${expected_prefix}/lib/zed/backends" >&2; return 1; }
+    fi
+  done
+  echo "verified packaging/install.sh non-bin/lib prefix normalization (~/.local/bin -> ~/.local/lib/zed, custom/bin/ -> custom/lib/zed)"
+}
+
+check_release_workflow_yaml() {
+  python3 - "$REPO_ROOT" <<'PY'
+import glob, os, re, subprocess, sys, yaml
+
+repo = sys.argv[1]
+wf_paths = sorted(glob.glob(os.path.join(repo, ".github/workflows/*.yml")))
+assert wf_paths, "no workflow YAML files found"
+for p in wf_paths:
+    doc = yaml.safe_load(open(p, "r", encoding="utf-8"))
+    assert isinstance(doc, dict) and "jobs" in doc, f"invalid workflow YAML: {p}"
+
+rel_path = os.path.join(repo, ".github/workflows/release.yml")
+rel_raw = open(rel_path, "r", encoding="utf-8").read()
+rel_doc = yaml.safe_load(rel_raw)
+
+expected_jobs = [
+    "cross_os_isa_qemu",
+    "build",
+    "sign_windows",
+    "verify_windows",
+    "package_channels",
+    "publish_github_release",
+    "publish_oci",
+    "publish_homebrew_scoop_site",
+    "publish_winget",
+    "publish_omarchy",
+    "publish_aur",
+    "publish_copr",
+    "publish_npm",
+    "publish_pypi",
+    "publish_chocolatey",
+    "publish_vscode_extension",
+    "publish_docs_playground",
+]
+for j in expected_jobs:
+    assert j in rel_doc["jobs"], f"release.yml missing required job: {j}"
+
+required_tokens = [
+    "zedc-cross",
+    "libzed_be_",
+    "libzed_os_",
+    "lib/zed/backends",
+    "zedc.wasm",
+    "zedc-cross.wasm",
+    "zedc-cross-wasm32-wasi.wasm",
+    ".local/lib/zed/backends",
+    "/usr/lib64/zed/backends",
+    "/usr/lib/zed/backends",
+    "bin/lib",
+]
+for tok in required_tokens:
+    assert tok in rel_raw, f"release.yml missing required two-binary/ZABI v1 token: {tok}"
+
+bash_steps = 0
+for jname, job in rel_doc["jobs"].items():
+    for idx, step in enumerate(job.get("steps") or []):
+        if step.get("shell") == "bash" and isinstance(step.get("run"), str):
+            sanitized = re.sub(r"\$\{\{[^}]*\}\}", "GHA_EXPR", step["run"])
+            res = subprocess.run(["bash", "-n"], input=sanitized, text=True, capture_output=True)
+            assert res.returncode == 0, f"release.yml bash -n error in {jname}[{idx}] ({step.get('name')}): {res.stderr}"
+            bash_steps += 1
+
+print(f"verified {len(wf_paths)} workflow YAML files + release.yml ({len(rel_doc['jobs'])} jobs, {bash_steps} bash steps syntax-checked)")
+PY
 }
 
 check_bootstrap_tag_safety() {
@@ -186,11 +422,15 @@ check_docs_site() {
   (cd "${REPO_ROOT}/docs/site" && ZED_OFFLINE=1 npm test)
 }
 
-# 1-4. Core pre-v0.9.1 invariants & syntax checks
+# 1-5. Core pre-v0.9.1 invariants, ZABI v1 dynlib/prefix/YAML gates & syntax checks
 run_gate "release-notes:docs/RELEASE_NOTES_v0.9.1.md" check_release_notes
 run_gate "bootstrap-safety:DEFAULT_BOOTSTRAP_TAG=v0.9.0" check_bootstrap_tag_safety
 run_gate "version-sync:build_pure_zed_release.sh" bash "${REPO_ROOT}/scripts/build_pure_zed_release.sh" check-version-sync
 run_gate "branding:zedpl-only" check_branding
+run_gate "zabi:zed/lib/dynlib-v1-modules" check_zabi_dynlib_modules
+run_gate "zabi:zed/selfhost/zedc_full/os_dynlib.zed" check_os_dynlib_bridge
+run_gate "packaging:install.sh-non-bin-lib-prefix" check_install_sh_prefix_normalization
+run_gate "ci:release.yml-yaml-and-two-binary-gates" check_release_workflow_yaml
 run_gate "shell-syntax:packaging+scripts" check_shell_syntax
 
 # 5. Packaging test suites (dynamic glob)
