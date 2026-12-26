@@ -1,0 +1,297 @@
+//! Pure-Zed single-module compiler-backed evaluator entrypoint for the browser playground (`PortCaps = []`,
+//! scalar `local` constants ONLY, zero module-level heap maps, zero leaks).
+
+PortCaps = [];
+
+import intern.interner.{interner_resolve_or_empty};
+import syntax.ast.{arena_decl, arena_ty};
+import syntax.ast.decl_item.{DeclFunction, DeclStruct};
+import syntax.ast.dot_assign_arena.{arena_decl_dot_meta, exposed_bind_names};
+import syntax.ast.ids.{DeclId, ExprId, TypeId};
+import zedc_full.ws_eval_mod_core.{EvalModule, EvalProgram, unwrap_eval_decl};
+import zedc_full.ws_eval_ops.{WsVal, bind_ws_targets, render_ws_val};
+import zedc_full.ws_eval_step.{cur_module};
+import playground_compiler_bridge.{PgParsedUnit, pg_check_report};
+import playground_eval_step.{pg_exposed_record, pg_run_machine};
+import playground_inspect.{pg_populate_sym_values};
+import playground_json.{pg_make_diag, pg_render_err_json, pg_render_ok_json};
+
+/// Structured evaluation outcome returned before JSON serialization.
+local struct PgExecRes {
+    ok: bool,
+    val: WsVal,
+    stdout_txt: Utf8String,
+    env: Map(Utf8String, WsVal),
+    err_code: Utf8String,
+    err_msg: Utf8String,
+}
+
+/// Threaded script execution accumulator across top-level script declarations.
+local struct PgScriptAcc {
+    prog: EvalProgram,
+    env: Map(Utf8String, WsVal),
+    out: [Utf8String],
+    exp_names: [Utf8String],
+    last_v: WsVal,
+    has_tail: bool,
+    ec: Utf8String,
+    emg: Utf8String,
+}
+
+/// Indexes parsed [unit] directly into a single-module [EvalProgram] without reparsing.
+local pg_build_eval_program(unit: PgParsedUnit) -> EvalProgram {
+    ast = unit.arena;
+    it = unit.interner;
+    st = loop i {
+        initial .fns: Map(Utf8String, DeclFunction) = Map();
+        initial .fn_list: [(Utf8String, DeclFunction)] = [];
+        initial .structs: Map(Utf8String, DeclStruct) = Map();
+        initial .t_aliases: Map(Utf8String, TypeId) = Map();
+        initial .c_list: [(Utf8String, ExprId)] = [];
+        while i < unit.top_decls.len;
+        did = unwrap_eval_decl(ast, unit.top_decls[i]);
+        (fns', fn_list', structs', t_aliases', c_list') = match arena_decl(ast, did) {
+            #function(df) -> {
+                nm = interner_resolve_or_empty(it, df.name);
+                (fns.set(nm, df), fn_list.push((nm, df)), structs, t_aliases, c_list)
+            },
+            #struct(ds) -> (
+                fns,
+                fn_list,
+                structs.set(interner_resolve_or_empty(it, ds.name), ds),
+                t_aliases,
+                c_list,
+            ),
+            #typeAlias(ta) -> (
+                fns,
+                fn_list,
+                structs,
+                t_aliases.set(interner_resolve_or_empty(it, ta.name), ta.ty),
+                c_list,
+            ),
+            #bind(db) -> if db.targets.len == 1 {
+                match db.targets[0] {
+                    #name(sym) -> (
+                        fns,
+                        fn_list,
+                        structs,
+                        t_aliases,
+                        c_list.push((interner_resolve_or_empty(it, sym), db.value)),
+                    ),
+                    #wild -> (fns, fn_list, structs, t_aliases, c_list),
+                }
+            } else { (fns, fn_list, structs, t_aliases, c_list) },
+            _ -> (fns, fn_list, structs, t_aliases, c_list),
+        };
+    };
+    em = EvalModule(
+        mod_name: "playground",
+        arena: ast,
+        interner: it,
+        funcs: st.fns,
+        func_list: st.fn_list,
+        structs: st.structs,
+        type_aliases: st.t_aliases,
+        const_list: st.c_list,
+        imports: Map(),
+        aliases: Map(),
+    );
+    EvalProgram(
+        entry_mod: "playground",
+        compile_order: ["playground"],
+        mod_list: [em],
+        modules: Map().set("playground", em),
+        mod_consts: Map(),
+    )
+}
+
+/// Maps a runtime failure atom [atom] into `(diag_code, message)`.
+local pg_fail_atom_info(atom: Utf8String) -> (Utf8String, Utf8String) = if atom == "divByZero" {
+    ("E_DIV_BY_ZERO", "division by zero")
+} else if atom == "outOfBounds" { ("E_OUT_OF_BOUNDS", "index out of bounds") } else {
+    ("E_RUNTIME_FAILURE", "unhandled failure #" ++ atom)
+};
+
+/// Builds initial `main` parameter environment (`0`-arg, `[Utf8String]`, or `MainArgs`).
+local pg_main_param_env(em: EvalModule, df: DeclFunction) -> Map(Utf8String, WsVal) = if df.params.len == 1 {
+    pnm = interner_resolve_or_empty(em.interner, df.params[0].name);
+    is_arr = match df.params[0].ty { #none -> false, tid -> arena_ty(em.arena, tid) is #array(_) };
+    pv: WsVal = if is_arr { #vArray([]) } else {
+        #vRecord(
+            Map()
+                .set("args", #vArray([]))
+                .set("stdin", #vUnavailableStream("stdin"))
+                .set("stdout", #vUnavailableStream("stdout"))
+                .set("stderr", #vUnavailableStream("stderr")),
+        )
+    };
+    Map().set(pnm, pv)
+} else { Map() };
+
+/// Evaluates `main` entrypoint when present in [em].
+local pg_exec_main_fn(prog0: EvalProgram, em: EvalModule, df: DeclFunction) -> PgExecRes {
+    cs = loop i {
+        initial .p = prog0;
+        initial .mc: Map(Utf8String, WsVal) = Map();
+        initial .out: [Utf8String] = [];
+        initial .err = "";
+        while i < em.const_list.len && err == "";
+        (cn, ce) = em.const_list[i];
+        (v, o2, e2) = pg_run_machine(p, Map(), [#evalExpr(ce)], out);
+        out' = o2;
+        if e2 != "" {
+            err' = e2;
+        } else {
+            mc2 = mc.set(cn, v);
+            mc' = mc2;
+            p' = p with { mod_consts = p.mod_consts.set("playground", mc2) };
+        };
+    };
+    if cs.err != "" {
+        PgExecRes(ok: false, val: #vUnit, stdout_txt: "", env: cs.mc, err_code: "E_RUNTIME", err_msg: cs.err)
+    } else {
+        (val, out2, err) = pg_run_machine(cs.p, pg_main_param_env(em, df), [#evalExpr(df.body)], cs.out);
+        if err != "" {
+            PgExecRes(ok: false, val: #vUnit, stdout_txt: "", env: cs.mc, err_code: "E_RUNTIME", err_msg: err)
+        } else {
+            match val {
+                #vFail(atom) -> {
+                    (cd, mg) = pg_fail_atom_info(atom);
+                    PgExecRes(ok: false, val:, stdout_txt: "", env: cs.mc, err_code: cd, err_msg: mg)
+                },
+                _ -> PgExecRes(
+                    ok: true,
+                    val:,
+                    stdout_txt: out2.concat(""),
+                    env: cs.mc,
+                    err_code: "",
+                    err_msg: "",
+                ),
+            }
+        }
+    }
+}
+
+/// Evaluates one unwrapped top-level declaration [raw_did] against [acc].
+local pg_step_script_decl(
+    em: EvalModule,
+    dot_exps: Set(int),
+    acc: PgScriptAcc,
+    raw_did: DeclId,
+) -> PgScriptAcc {
+    did = unwrap_eval_decl(em.arena, raw_did);
+    match arena_decl(em.arena, did) {
+        #bind(db) -> {
+            (v, o2, e2) = pg_run_machine(acc.prog, acc.env, [#evalExpr(db.value)], acc.out);
+            if e2 != "" { acc with { out = o2, ec = "E_RUNTIME", emg = e2 } } else {
+                match v {
+                    #vFail(atom) -> {
+                        (cd, mg) = pg_fail_atom_info(atom);
+                        acc with { out = o2, ec = cd, emg = mg }
+                    },
+                    _ -> {
+                        env2 = bind_ws_targets(em.interner, db.targets, v, acc.env);
+                        p2 = acc.prog with { mod_consts = acc.prog.mod_consts.set("playground", env2) };
+                        en1 = match arena_decl_dot_meta(em.arena, did) {
+                            #none -> acc.exp_names,
+                            meta -> {
+                                esyms = exposed_bind_names(meta, db.targets);
+                                loop j {
+                                    initial .a = acc.exp_names;
+                                    while j < esyms.len;
+                                    a*.push(interner_resolve_or_empty(em.interner, esyms[j]));
+                                }.a
+                            },
+                        };
+                        en2 = if dot_exps.contains(did) {
+                            loop j {
+                                initial .a = en1;
+                                while j < db.targets.len;
+                                a' = match db.targets[j] {
+                                    #name(sym) -> a.push(interner_resolve_or_empty(em.interner, sym)),
+                                    #wild -> a,
+                                };
+                            }.a
+                        } else { en1 };
+                        acc with { prog = p2, env = env2, out = o2, exp_names = en2, last_v = v }
+                    },
+                }
+            }
+        },
+        #push(dp) -> {
+            (v, o2, e2) = pg_run_machine(acc.prog, acc.env, [#evalExpr(dp.value)], acc.out);
+            if e2 != "" { acc with { out = o2, ec = "E_RUNTIME", emg = e2 } } else {
+                match v {
+                    #vFail(atom) -> {
+                        (cd, mg) = pg_fail_atom_info(atom);
+                        acc with { out = o2, ec = cd, emg = mg }
+                    },
+                    _ -> acc with { out = o2.push(render_ws_val(v)) },
+                }
+            }
+        },
+        #expr(eid) -> {
+            (v, o2, e2) = pg_run_machine(acc.prog, acc.env, [#evalExpr(eid)], acc.out);
+            if e2 != "" { acc with { out = o2, ec = "E_RUNTIME", emg = e2 } } else {
+                match v {
+                    #vFail(atom) -> {
+                        (cd, mg) = pg_fail_atom_info(atom);
+                        acc with { out = o2, ec = cd, emg = mg }
+                    },
+                    _ -> acc with { out = o2, last_v = v, has_tail = true },
+                }
+            }
+        },
+        _ -> acc,
+    }
+}
+
+/// Evaluates an unwrapped playground script (`#bind`, `#push`, `#expr` decls in source order).
+local pg_exec_script(prog0: EvalProgram, em: EvalModule, unit: PgParsedUnit) -> PgExecRes {
+    init = PgScriptAcc(
+        prog: prog0,
+        env: Map(),
+        out: [],
+        exp_names: [],
+        last_v: #vUnit,
+        has_tail: false,
+        ec: "",
+        emg: "",
+    );
+    st = loop i {
+        initial .acc = init;
+        while i < unit.top_decls.len && acc.ec == "";
+        acc' = pg_step_script_decl(em, unit.dot_exposed_decls, acc, unit.top_decls[i]);
+    }.acc;
+    if st.ec != "" {
+        PgExecRes(ok: false, val: #vUnit, stdout_txt: "", env: st.env, err_code: st.ec, err_msg: st.emg)
+    } else {
+        fv = if !st.has_tail && st.exp_names.len > 0 { pg_exposed_record(st.env, st.exp_names) } else {
+            st.last_v
+        };
+        PgExecRes(ok: true, val: fv, stdout_txt: st.out.concat(""), env: st.env, err_code: "", err_msg: "")
+    }
+}
+
+/// Parses, checks, and evaluates [source] via the real pure-Zed compiler + evaluator and returns JSON.
+pg_eval_source(source: Utf8String) -> Utf8String {
+    rep = pg_check_report(source);
+    if !rep.ok { pg_render_err_json(rep.diags) } else {
+        prog = pg_build_eval_program(rep.unit);
+        match cur_module(prog, "playground") {
+            #err(e) -> pg_render_err_json([pg_make_diag("E_RUNTIME", "error", e, 1, 1, 1, 2)]),
+            #ok(em) -> {
+                res = match em.funcs.get("main") {
+                    #notFound -> pg_exec_script(prog, em, rep.unit),
+                    df -> pg_exec_main_fn(prog, em, df),
+                };
+                if !res.ok {
+                    pg_render_err_json([pg_make_diag(res.err_code, "error", res.err_msg, 1, 1, 1, 2)])
+                } else {
+                    syms2 = pg_populate_sym_values(rep.syms, res.env, res.val);
+                    pg_render_ok_json(res.val, res.stdout_txt, rep.inlays, [], syms2, false)
+                }
+            },
+        }
+    }
+}

@@ -1,0 +1,486 @@
+//! Pure-Zed compiler bridge wiring `syntax.parser`, `syntax.format.canon`, `syntax.diag_convert`, and
+//! `zedc_full.mcp_patch_check_sem` into `docs/site/wasm/playground_main.zed` (`PortCaps = []`, scalar `local`
+//! constants ONLY, zero module-level heap maps, zero leaks).
+
+PortCaps = [];
+
+import diag.model.{DiagDoc};
+import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
+import span.source_file.{utf8_byte_slice};
+import span.types.{file_id_new, span_synthetic};
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_expr_span};
+import syntax.ast.expr_ops.{CallArg};
+import syntax.ast.ids.{DeclId, ExprId};
+import syntax.diag_convert.{syntax_errors_to_diags};
+import syntax.error.{SyntaxError};
+import syntax.format.canon.{CanonicalFormatOutput, format_source_canonical_with_options};
+import syntax.format.options.{format_options_for_mode};
+import syntax.parser.{parse_module_with_mode};
+import zedc_full.mcp_patch_check_sem.{collect_semantic_check_diags};
+import zedc_full.mcp_patch_sem_ctx.{
+    SemCtx,
+    SimpleTy,
+    bind_pat_vars,
+    check_binop_ty,
+    check_ident_ref,
+    collect_sem_ctx,
+    simple_ty_name,
+    simple_ty_of_type,
+    unwrap_decl,
+};
+import playground_inspect.{pg_collect_syms_and_inlays, pg_infer_simple_lit};
+import playground_json.{
+    PgDiagEntry,
+    PgSymEntry,
+    pg_make_diag,
+    pg_offset_to_line_col,
+    pg_render_err_json,
+    pg_render_format_ok_json,
+    pg_render_ok_json,
+};
+
+/// Scalar ASCII whitespace and AST depth constants (no module-level heap maps).
+local PG_WS_SP = 32;
+
+local PG_WS_TAB = 9;
+
+local PG_WS_LF = 10;
+
+local PG_WS_CR = 13;
+
+local PG_ASCII_SEMI = 59;
+
+local PG_MAX_CHECK_DEPTH = 48;
+
+/// Parsed playground compilation unit (preserving original source offsets even when a bare tail `;` was
+/// added).
+struct PgParsedUnit {
+    orig_source: Utf8String,
+    parsed_source: Utf8String,
+    added_semi: bool,
+    arena: AstArena,
+    interner: StringInterner,
+    top_decls: [DeclId],
+    dot_exposed_decls: Set(int),
+    parse_diags: [PgDiagEntry],
+}
+
+/// Complete parse + static semantic check + inspector symbol/inlay report.
+struct PgCheckReport {
+    ok: bool,
+    unit: PgParsedUnit,
+    diags: [PgDiagEntry],
+    inlays: [Utf8String],
+    syms: [PgSymEntry],
+}
+
+/// Returns `true` iff [source] contains only ASCII whitespace bytes.
+pg_is_blank_source(source: Utf8String) -> bool {
+    bs = source.bytes();
+    loop i {
+        initial .blank = true;
+        while i < bs.len && blank;
+        b = bs[i];
+        if b != PG_WS_SP && b != PG_WS_TAB && b != PG_WS_LF && b != PG_WS_CR {
+            blank' = false;
+        };
+    }.blank
+}
+
+/// Converts parser/lexer [SyntaxError] list into [PgDiagEntry] records with 1-based line/col coordinates.
+pg_syntax_errors_to_diags(source: Utf8String, errs: [SyntaxError]) -> [PgDiagEntry] {
+    sdiags = syntax_errors_to_diags(errs);
+    loop i {
+        initial .out: [PgDiagEntry] = [];
+        while i < sdiags.len;
+        sd = sdiags[i];
+        sp = if sd.labels.len > 0 then sd.labels[0].span else span_synthetic();
+        (sl, sc) = pg_offset_to_line_col(source, sp.start.raw);
+        (el, ec) = pg_offset_to_line_col(source, sp.end.raw);
+        out*.push(pg_make_diag(sd.code, "error", sd.headline, sl, sc, el, ec));
+    }.out
+}
+
+/// Normalizes semantic diagnostic code so binary-op type mismatches emit `E_INVALID_OPERATOR`.
+local pg_norm_sem_code(raw_code: Utf8String, msg: Utf8String) -> Utf8String = if raw_code == "E_TYPE_MISMATCH"
+    && (msg.contains("operand types")
+        || msg.contains("operator requires")
+        || msg.contains("condition must have type bool")) { "E_INVALID_OPERATOR" } else { raw_code };
+
+/// Converts compiler [DiagDoc] records into [PgDiagEntry] entries anchored to [source].
+local pg_diag_docs_to_diags(source: Utf8String, docs: [DiagDoc]) -> [PgDiagEntry] = loop i {
+    initial .out: [PgDiagEntry] = [];
+    while i < docs.len;
+    d = docs[i];
+    sp = if d.labels.len > 0 then d.labels[0].span else span_synthetic();
+    (sl, sc) = pg_offset_to_line_col(source, sp.start.raw);
+    (el, ec) = pg_offset_to_line_col(source, sp.end.raw);
+    code = pg_norm_sem_code(d.code.raw, d.headline);
+    out*.push(pg_make_diag(code, "error", d.headline, sl, sc, el, ec));
+}.out;
+
+/// Returns `true` iff every syntax error in [errs] is `#topLevelDotBinding` (allowed in unwrapped scripts).
+local pg_only_top_dot_errs(errs: [SyntaxError]) -> bool = errs.len > 0
+    && loop i {
+        initial .ok = true;
+        while i < errs.len && ok;
+        ok' = match errs[i] { #topLevelDotBinding(_) -> true, _ -> false };
+    }.ok;
+
+/// Collects `DeclId` handles whose span covers any `#topLevelDotBinding` error in [errs].
+local pg_top_dot_decl_set(ast: AstArena, top_decls: [DeclId], errs: [SyntaxError]) -> Set(int) = loop i {
+    initial .ds: Set(int) = Set();
+    while i < errs.len;
+    ds' = match errs[i] {
+        #topLevelDotBinding(tb) -> loop j {
+            initial .s = ds;
+            while j < top_decls.len;
+            did = unwrap_decl(ast, top_decls[j]);
+            sp = arena_decl_span(ast, did) else #none -> @sentinel span_synthetic();
+            if tb.dot_span.start.raw >= sp.start.raw && tb.dot_span.start.raw <= sp.end.raw {
+                s' = s.insert(did);
+            };
+        }.s,
+        _ -> ds,
+    };
+}.ds;
+
+/// Parses [source] in `#dotAssign` mode, supporting unwrapped bare-tail expressions and script `.x = ...;`
+/// exposed bindings with zero coordinate drift.
+pg_parse_unit(source: Utf8String) -> PgParsedUnit = if pg_is_blank_source(source) {
+    (it0, p0) = parse_module_with_mode(file_id_new(0), "", interner_new(), #dotAssign);
+    PgParsedUnit(
+        orig_source: source,
+        parsed_source: source,
+        added_semi: false,
+        arena: p0.arena,
+        interner: it0,
+        top_decls: [],
+        dot_exposed_decls: Set(),
+        parse_diags: [pg_make_diag("E_EMPTY_SOURCE", "error", "empty playground source", 1, 1, 1, 2)],
+    )
+} else {
+    (it0, p0) = parse_module_with_mode(file_id_new(0), source, interner_new(), #dotAssign);
+    if p0.errors.len == 0 || pg_only_top_dot_errs(p0.errors) {
+        PgParsedUnit(
+            orig_source: source,
+            parsed_source: source,
+            added_semi: false,
+            arena: p0.arena,
+            interner: it0,
+            top_decls: p0.top_decls,
+            dot_exposed_decls: pg_top_dot_decl_set(p0.arena, p0.top_decls, p0.errors),
+            parse_diags: [],
+        )
+    } else {
+        alt = source ++ "\n;";
+        (it1, p1) = parse_module_with_mode(file_id_new(0), alt, interner_new(), #dotAssign);
+        if p1.errors.len == 0 || pg_only_top_dot_errs(p1.errors) {
+            PgParsedUnit(
+                orig_source: source,
+                parsed_source: alt,
+                added_semi: true,
+                arena: p1.arena,
+                interner: it1,
+                top_decls: p1.top_decls,
+                dot_exposed_decls: pg_top_dot_decl_set(p1.arena, p1.top_decls, p1.errors),
+                parse_diags: [],
+            )
+        } else {
+            PgParsedUnit(
+                orig_source: source,
+                parsed_source: source,
+                added_semi: false,
+                arena: p0.arena,
+                interner: it0,
+                top_decls: p0.top_decls,
+                dot_exposed_decls: Set(),
+                parse_diags: pg_syntax_errors_to_diags(source, p0.errors),
+            )
+        }
+    }
+};
+
+/// Removes a synthetic trailing semicolon before final `\n` when formatting unwrapped bare-tail scripts.
+local pg_strip_synthetic_semi(formatted: Utf8String) -> Utf8String {
+    n = formatted.byte_len;
+    if n >= 2 && formatted.byte_at(n - 1) == PG_WS_LF && formatted.byte_at(n - 2) == PG_ASCII_SEMI {
+        pfx = utf8_byte_slice(formatted, 0, n - 2) else #none -> @sentinel formatted;
+        pfx ++ "\n"
+    } else { formatted }
+}
+
+/// Formats [source] using the real pure-Zed canonical formatter (`syntax.format.canon`), returning JSON.
+pg_format_source(source: Utf8String) -> Utf8String = if pg_is_blank_source(source) {
+    pg_render_err_json([pg_make_diag("E_EMPTY_SOURCE", "error", "empty playground source", 1, 1, 1, 2)])
+} else {
+    opts = format_options_for_mode(#dotAssign);
+    match format_source_canonical_with_options(file_id_new(0), source, opts) {
+        CanonicalFormatOutput(formatted:, changed: _) -> pg_render_format_ok_json(formatted),
+        #parseFailed(errs) -> match format_source_canonical_with_options(
+            file_id_new(0),
+            source ++ "\n;",
+            opts,
+        ) {
+            CanonicalFormatOutput(formatted:, changed: _) -> pg_render_format_ok_json(
+                pg_strip_synthetic_semi(formatted),
+            ),
+            _ -> pg_render_err_json(pg_syntax_errors_to_diags(source, errs)),
+        },
+        #reparseFailed(rf) -> pg_render_err_json(pg_syntax_errors_to_diags(source, rf.errors)),
+        #astMismatch(_) -> pg_render_err_json(
+            [pg_make_diag("E_FORMAT_AST", "error", "canonical formatter AST check failed", 1, 1, 1, 2)],
+        ),
+        #commentRelocated(_) -> pg_render_err_json(
+            [
+                pg_make_diag(
+                    "E_FORMAT_COMMENT",
+                    "error",
+                    "canonical formatter comment check failed",
+                    1,
+                    1,
+                    1,
+                    2,
+                ),
+            ],
+        ),
+    }
+};
+
+/// Checks control-flow supplemental expressions (`#if`, `#else`, `#match`, `#tuple`, `#array`).
+local pg_check_ctrl_suppl(
+    ast: AstArena,
+    it: StringInterner,
+    eid: ExprId,
+    ctx: SemCtx,
+    env: Map(Utf8String, SimpleTy),
+    ds0: [DiagDoc],
+    depth: int,
+) -> (SimpleTy, [DiagDoc]) = match arena_expr(ast, eid) {
+    #if(fi) -> {
+        (_, d1) = pg_check_expr_suppl(ast, it, fi.cond, ctx, env, ds0, depth - 1);
+        (tt, d2) = pg_check_expr_suppl(ast, it, fi.then_branch, ctx, env, d1, depth - 1);
+        match fi.else_branch {
+            #none -> (#stUnit, d2),
+            eb -> {
+                (et, d3) = pg_check_expr_suppl(ast, it, eb, ctx, env, d2, depth - 1);
+                if simple_ty_name(tt) == simple_ty_name(et) then (tt, d3) else (#stUnknown, d3)
+            },
+        }
+    },
+    #else(el) -> {
+        (_, d1) = pg_check_expr_suppl(ast, it, el.expr, ctx, env, ds0, depth - 1);
+        d2 = loop i {
+            initial .d = d1;
+            while i < el.arms.len;
+            arm = el.arms[i];
+            aenv = match arm.pat { #none -> env, pid -> bind_pat_vars(ast, it, pid, env, depth - 1) };
+            (_, da) = pg_check_expr_suppl(ast, it, arm.body, ctx, aenv, d, depth - 1);
+            d' = da;
+        }.d;
+        (#stUnknown, d2)
+    },
+    #match(m) -> {
+        (_, d1) = pg_check_expr_suppl(ast, it, m.scrutinee, ctx, env, ds0, depth - 1);
+        d2 = loop i {
+            initial .d = d1;
+            while i < m.arms.len;
+            arm = m.arms[i];
+            aenv = bind_pat_vars(ast, it, arm.pat, env, depth - 1);
+            (_, da) = pg_check_expr_suppl(ast, it, arm.body, ctx, aenv, d, depth - 1);
+            d' = da;
+        }.d;
+        (#stUnknown, d2)
+    },
+    (#tuple(es) | #array(es)) -> {
+        d1 = loop i {
+            initial .d = ds0;
+            while i < es.len;
+            (_, de) = pg_check_expr_suppl(ast, it, es[i], ctx, env, d, depth - 1);
+            d' = de;
+        }.d;
+        (#stUnknown, d1)
+    },
+    _ -> (#stUnknown, ds0),
+};
+
+/// Checks supplemental script expressions (top-level `#expr`, `#push`, and `#with` updates) via
+/// `mcp_patch_sem_ctx`.
+local pg_check_expr_suppl(
+    ast: AstArena,
+    it: StringInterner,
+    eid: ExprId,
+    ctx: SemCtx,
+    env: Map(Utf8String, SimpleTy),
+    ds0: [DiagDoc],
+    depth: int,
+) -> (SimpleTy, [DiagDoc]) = if depth <= 0 { (#stUnknown, ds0) } else {
+    sp = arena_expr_span(ast, eid) else #none -> @sentinel span_synthetic();
+    match arena_expr(ast, eid) {
+        #int(_) -> (#stInt, ds0),
+        #float(_) -> (#stFloat, ds0),
+        #bool(_) -> (#stBool, ds0),
+        (#string(_) | #stringInterp(_)) -> (#stStr, ds0),
+        #name(sym) -> check_ident_ref(interner_resolve_or_empty(it, sym), sp, ctx, env, ds0),
+        #unary(u) -> {
+            (ot, d1) = pg_check_expr_suppl(ast, it, u.operand, ctx, env, ds0, depth - 1);
+            match u.op { #neg -> (ot, d1), #not -> (#stBool, d1) }
+        },
+        #binary(b) -> {
+            (lt, d1) = pg_check_expr_suppl(ast, it, b.lhs, ctx, env, ds0, depth - 1);
+            (rt, d2) = pg_check_expr_suppl(ast, it, b.rhs, ctx, env, d1, depth - 1);
+            check_binop_ty(b.op, lt, rt, sp, d2)
+        },
+        #with(w) -> {
+            (_, d1) = pg_check_expr_suppl(ast, it, w.base, ctx, env, ds0, depth - 1);
+            d2 = loop i {
+                initial .d = d1;
+                while i < w.updates.len;
+                (_, du) = pg_check_expr_suppl(ast, it, w.updates[i].value, ctx, env, d, depth - 1);
+                d' = du;
+            }.d;
+            (#stUnknown, d2)
+        },
+        #field(f) -> {
+            (_, d1) = pg_check_expr_suppl(ast, it, f.receiver, ctx, env, ds0, depth - 1);
+            (#stUnknown, d1)
+        },
+        #index(ix) -> {
+            (_, d1) = pg_check_expr_suppl(ast, it, ix.receiver, ctx, env, ds0, depth - 1);
+            (_, d2) = pg_check_expr_suppl(ast, it, ix.index, ctx, env, d1, depth - 1);
+            (#stUnknown, d2)
+        },
+        #call(cl) -> pg_check_call_suppl(ast, it, cl.callee, cl.args, ctx, env, ds0, depth - 1),
+        #methodCall(mc) -> {
+            (_, d1) = pg_check_expr_suppl(ast, it, mc.receiver, ctx, env, ds0, depth - 1);
+            d2 = loop i {
+                initial .d = d1;
+                while i < mc.args.len;
+                d' = match mc.args[i].value {
+                    #none -> d,
+                    ve -> match pg_check_expr_suppl(ast, it, ve, ctx, env, d, depth - 1) { (_, da) -> da },
+                };
+            }.d;
+            (#stUnknown, d2)
+        },
+        #annotated(a) -> pg_check_expr_suppl(ast, it, a.expr, ctx, env, ds0, depth - 1),
+        #withFacet(wf) -> pg_check_expr_suppl(ast, it, wf.base, ctx, env, ds0, depth - 1),
+        #without(wo) -> pg_check_expr_suppl(ast, it, wo.base, ctx, env, ds0, depth - 1),
+        (#if(_) | #else(_) | #match(_) | #tuple(_) | #array(_)) -> pg_check_ctrl_suppl(
+            ast,
+            it,
+            eid,
+            ctx,
+            env,
+            ds0,
+            depth,
+        ),
+        _ -> (#stUnknown, ds0),
+    }
+};
+
+/// Supplemental call checker for top-level script expressions.
+local pg_check_call_suppl(
+    ast: AstArena,
+    it: StringInterner,
+    callee: ExprId,
+    args: [CallArg],
+    ctx: SemCtx,
+    env: Map(Utf8String, SimpleTy),
+    ds0: [DiagDoc],
+    depth: int,
+) -> (SimpleTy, [DiagDoc]) {
+    (_, d1) = pg_check_expr_suppl(ast, it, callee, ctx, env, ds0, depth);
+    d2 = loop i {
+        initial .d = d1;
+        while i < args.len;
+        d' = match args[i].value {
+            #none -> d,
+            ve -> match pg_check_expr_suppl(ast, it, ve, ctx, env, d, depth) { (_, da) -> da },
+        };
+    }.d;
+    rty = match arena_expr(ast, callee) {
+        #name(sym) -> match ctx.fn_sigs.get(interner_resolve_or_empty(it, sym)) {
+            #notFound -> #stUnknown,
+            sig -> sig.ret_ty,
+        },
+        _ -> #stUnknown,
+    };
+    (rty, d2)
+}
+
+/// Runs supplemental checks on top-level script `#expr`, `#push`, and `#with`-valued `#bind` decls.
+local pg_collect_script_extra_diags(ast: AstArena, top_decls: [DeclId], it: StringInterner) -> [DiagDoc] {
+    (ctx, _) = collect_sem_ctx(ast, top_decls, it);
+    loop i {
+        initial .env: Map(Utf8String, SimpleTy) = Map();
+        initial .ds: [DiagDoc] = [];
+        while i < top_decls.len;
+        did = unwrap_decl(ast, top_decls[i]);
+        match arena_decl(ast, did) {
+            #bind(db) -> {
+                (vty, d1) = match arena_expr(ast, db.value) {
+                    #with(_) -> pg_check_expr_suppl(ast, it, db.value, ctx, env, ds, PG_MAX_CHECK_DEPTH),
+                    _ -> (
+                        match db.ty {
+                            #none -> pg_infer_simple_lit(ast, db.value),
+                            tid -> simple_ty_of_type(ast, it, tid),
+                        },
+                        ds,
+                    ),
+                };
+                ds' = d1;
+                env' = loop j {
+                    initial .e = env;
+                    while j < db.targets.len;
+                    e' = match db.targets[j] {
+                        #name(sym) -> e.set(
+                            interner_resolve_or_empty(it, sym),
+                            if db.targets.len == 1 then vty else #stUnknown,
+                        ),
+                        #wild -> e,
+                    };
+                }.e;
+            },
+            #expr(eid) -> {
+                (_, d1) = pg_check_expr_suppl(ast, it, eid, ctx, env, ds, PG_MAX_CHECK_DEPTH);
+                ds' = d1;
+            },
+            #push(dp) -> {
+                (_, d1) = pg_check_expr_suppl(ast, it, dp.value, ctx, env, ds, PG_MAX_CHECK_DEPTH);
+                ds' = d1;
+            },
+            _ -> {},
+        };
+    }.ds
+}
+
+/// Runs full parse + static semantic check + symbol/inlay collection on [source].
+pg_check_report(source: Utf8String) -> PgCheckReport {
+    unit = pg_parse_unit(source);
+    if unit.parse_diags.len > 0 {
+        PgCheckReport(ok: false, unit:, diags: unit.parse_diags, inlays: [], syms: [])
+    } else {
+        d_sem = collect_semantic_check_diags(unit.arena, unit.top_decls, unit.interner);
+        d_ext = pg_collect_script_extra_diags(unit.arena, unit.top_decls, unit.interner);
+        all_docs = d_sem.concat(d_ext);
+        diags = pg_diag_docs_to_diags(unit.orig_source, all_docs);
+        if diags.len > 0 { PgCheckReport(ok: false, unit:, diags:, inlays: [], syms: []) } else {
+            (inlays, syms) = pg_collect_syms_and_inlays(
+                unit.arena,
+                unit.interner,
+                unit.top_decls,
+                unit.orig_source,
+            );
+            PgCheckReport(ok: true, unit:, diags: [], inlays:, syms:)
+        }
+    }
+}
+
+/// Checks [source] via real pure-Zed parser + semantic checker and returns `check_zed` JSON.
+pg_check_source(source: Utf8String) -> Utf8String {
+    rep = pg_check_report(source);
+    if !rep.ok { pg_render_err_json(rep.diags) } else {
+        pg_render_ok_json(#vUnit, "", rep.inlays, [], rep.syms, true)
+    }
+}

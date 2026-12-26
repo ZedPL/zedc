@@ -1,0 +1,399 @@
+//! Iterative continuation stepper for the pure-Zed browser playground evaluator (`PortCaps = []`, scalar
+//! `local` constants ONLY, zero module-level heap maps, zero leaks).
+//!
+//! Extends `zedc_full.ws_eval_*` with catchable `#vFail("divByZero")`, `m.stdout <- expr;` capture, Form-2
+//! dot-exposed block records, and `#withFacet` / `#without` runtime projection.
+
+PortCaps = [];
+
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+import syntax.ast.{arena_expr, arena_stmt};
+import syntax.ast.dot_assign_arena.{arena_stmt_exposed_names};
+import syntax.ast.expr_ops.{BinOp, FieldUpdate};
+import syntax.ast.ids.{StmtId};
+import zedc_full.ws_eval_coll.{ws_map_get};
+import zedc_full.ws_eval_ctrl.{propagate_primed_to_loop, step_cont_ctrl, step_match_or_else};
+import zedc_full.ws_eval_expr.{
+    step_eval_expr,
+    step_field_access,
+    step_indirect_args,
+    step_indirect_call,
+    step_method_call,
+    step_run_block,
+};
+import zedc_full.ws_eval_hof.{
+    start_ws_reduce,
+    step_apply_is,
+    step_call_defaults,
+    step_display_map,
+    step_display_set,
+    step_eval_interp,
+    step_hof_next,
+};
+import zedc_full.ws_eval_mod_core.{EvalModule, EvalProgram};
+import zedc_full.ws_eval_ops.{WsVal, apply_ws_binary, apply_ws_unary, build_ws_range, render_ws_val};
+import zedc_full.ws_eval_step.{
+    Cont,
+    EvState,
+    EvalArgVal,
+    cur_module,
+    invoke_resolved_call,
+    pc,
+    start_call_arg,
+};
+
+/// Step limit enforcing bounded browser playground execution (scalar constant, no module-level heap map).
+local PG_EVAL_MAX_STEPS = 200000;
+
+/// Playground-specific continuation mark keyed by stack depth `rest.len`.
+local type PgMark = #pgCaptureStdout | #pgBlockExposed([Utf8String]);
+
+/// Extended machine state threading `EvState`, captured `stdout` chunks, and depth-keyed marks.
+local struct PgMach { s: EvState, out: [Utf8String], marks: [(int, PgMark)] }
+
+/// Drops stale marks whose recorded stack depth exceeds [cur_depth] after early `return` or failure unwind.
+local pg_trim_marks(marks: [(int, PgMark)], cur_depth: int) -> [(int, PgMark)] = loop {
+    initial .ms = marks;
+    initial .done = false;
+    while ms.len > 0 && !done;
+    (d, _) = ms[ms.len - 1];
+    if d > cur_depth {
+        ms' = match ms.pop() { #empty -> [], (r, _) -> r };
+    } else {
+        done' = true;
+    };
+}.ms;
+
+/// Collects dot-exposed variable names across block statements [stmts].
+local pg_block_exposed_names(em: EvalModule, stmts: [StmtId]) -> [Utf8String] = loop i {
+    initial .out: [Utf8String] = [];
+    while i < stmts.len;
+    syms = arena_stmt_exposed_names(em.arena, stmts[i]);
+    out' = loop j {
+        initial .a = out;
+        while j < syms.len;
+        a*.push(interner_resolve_or_empty(em.interner, syms[j]));
+    }.a;
+}.out;
+
+/// Resolves leading field name of a `with` record update [u].
+local pg_upd_field_name(it: StringInterner, u: FieldUpdate) -> Utf8String = if u.path.len > 0 {
+    interner_resolve_or_empty(it, u.path[0])
+} else { "" };
+
+/// Builds a `#vRecord` from [names] looked up in [env].
+pg_exposed_record(env: Map(Utf8String, WsVal), names: [Utf8String]) -> WsVal {
+    m = loop i {
+        initial .acc: Map(Utf8String, WsVal) = Map();
+        while i < names.len;
+        nm = names[i];
+        v = env.get(nm) else #notFound -> @sentinel #vUnit;
+        acc' = acc.set(nm, v);
+    }.acc;
+    #vRecord(m)
+}
+
+/// Steps `match`, `else`, call, method, and control-flow continuation frames.
+local pg_step_call_or_ctrl(
+    prog: EvalProgram,
+    em: EvalModule,
+    s: EvState,
+    rest: [Cont],
+    frame: Cont,
+) -> EvState {
+    it = em.interner;
+    match frame {
+        #handleElse(arms, benv) -> step_match_or_else(em, s, rest, true, arms, [], benv),
+        #evalMatch(arms, benv) -> step_match_or_else(em, s, rest, false, [], arms, benv),
+        #evalCallArgs(qual, fn_nm, args, idx, prev_lbl, acc) -> if idx > 0 && s.val is #vFail(_) {
+            s with { stack = rest }
+        } else {
+            a2 = if idx > 0 { acc.push(EvalArgVal(label: prev_lbl, val: s.val)) } else { acc };
+            if idx < args.len {
+                lbl = match args[idx].label { #none -> "", ls -> interner_resolve_or_empty(it, ls) };
+                start_call_arg(it, s, #evalCallArgs(qual, fn_nm, args, idx + 1, lbl, a2), args[idx], rest)
+            } else { invoke_resolved_call(prog, em, qual, fn_nm, a2, s, rest) }
+        },
+        #evalCallDefaults(defs, idx, body_eid) -> step_call_defaults(s, rest, defs, idx, body_eid),
+        #evalIndirectCall(args) -> step_indirect_call(prog, em, s, rest, args),
+        #evalIndirectArgs(cv, args, idx, prev_lbl, acc) -> step_indirect_args(
+            prog,
+            em,
+            s,
+            rest,
+            cv,
+            args,
+            idx,
+            prev_lbl,
+            acc,
+        ),
+        #evalMethodArgs(meth, args, idx, prev_lbl, recv, acc) -> step_method_call(
+            prog,
+            em,
+            s,
+            rest,
+            meth,
+            args,
+            idx,
+            prev_lbl,
+            recv,
+            acc,
+        ),
+        #hofNext(k, items, idx, fv, acc_arr, fold_acc) -> step_hof_next(
+            prog,
+            s,
+            rest,
+            k,
+            items,
+            idx,
+            fv,
+            acc_arr,
+            fold_acc,
+        ),
+        other -> step_cont_ctrl(em, s, rest, other),
+    }
+}
+
+/// Steps collection, record, `with`, and range continuation frames.
+local pg_step_data(prog: EvalProgram, em: EvalModule, s: EvState, rest: [Cont], frame: Cont) -> EvState {
+    it = em.interner;
+    match frame {
+        #evalSeq(is_tup, xs, idx, acc) -> if s.val is #vFail(_) { s with { stack = rest } } else {
+            a2 = acc.push(s.val);
+            if idx < xs.len {
+                s with { stack = pc(pc(rest, #evalSeq(is_tup, xs, idx + 1, a2)), #evalExpr(xs[idx])) }
+            } else { s with { val = if is_tup then #vTuple(a2) else #vArray(a2), stack = rest } }
+        },
+        #evalInterp(parts, idx, acc) -> step_eval_interp(em, s, rest, parts, idx, acc),
+        #evalDisplaySet(es, idx, acc) -> step_display_set(s, rest, es, idx, acc),
+        #evalDisplayMap(ps, idx, gv, ck, acc) -> step_display_map(s, rest, ps, idx, gv, ck, acc),
+        #evalRec(fs, idx, prev_nm, acc) -> if s.val is #vFail(_) { s with { stack = rest } } else {
+            a2 = acc.set(prev_nm, s.val);
+            if idx < fs.len {
+                f = fs[idx];
+                fnm = interner_resolve_or_empty(it, f.name);
+                match f.value {
+                    #none -> match s.env.get(fnm) {
+                        #notFound -> s with { err = "unbound punned field `" ++ fnm ++ "`" },
+                        fv -> s with { val = fv, stack = pc(rest, #evalRec(fs, idx + 1, fnm, a2)) },
+                    },
+                    ve -> s with { stack = pc(pc(rest, #evalRec(fs, idx + 1, fnm, a2)), #evalExpr(ve)) },
+                }
+            } else { s with { val = #vRecord(a2), stack = rest } }
+        },
+        #evalWithBase(upds) -> match s.val {
+            #vFail(_) -> s with { stack = rest },
+            #vRecord(m) -> if upds.len > 0 {
+                nm0 = pg_upd_field_name(it, upds[0]);
+                s with { stack = pc(pc(rest, #evalWithField(m, upds, 1, nm0)), #evalExpr(upds[0].value)) }
+            } else { s with { val = #vRecord(m), stack = rest } },
+            _ -> s with { err = "`with` expects a struct/record value" },
+        },
+        #evalWithField(m, upds, idx, prev_nm) -> if s.val is #vFail(_) { s with { stack = rest } } else {
+            m2 = m.set(prev_nm, s.val);
+            if idx < upds.len {
+                nm = pg_upd_field_name(it, upds[idx]);
+                s with {
+                    stack = pc(pc(rest, #evalWithField(m2, upds, idx + 1, nm)), #evalExpr(upds[idx].value)),
+                }
+            } else { s with { val = #vRecord(m2), stack = rest } }
+        },
+        #evalRangeHi(kind, end_e) -> if s.val is #vFail(_) { s with { stack = rest } } else {
+            s with { stack = pc(pc(rest, #applyRange(kind, s.val)), #evalExpr(end_e)) }
+        },
+        #applyRange(kind, lo_v) -> if s.val is #vFail(_) { s with { stack = rest } } else {
+            match (lo_v, s.val) {
+                (#vInt(lo), #vInt(hi)) -> match build_ws_range(lo, kind, hi) {
+                    #err(e) -> s with { err = e },
+                    #ok(arr) -> s with { val = arr, stack = rest },
+                },
+                _ -> s with { err = "range bounds must be int" },
+            }
+        },
+        other -> pg_step_call_or_ctrl(prog, em, s, rest, other),
+    }
+}
+
+/// Unwinds continuation stack [rest] to enclosing `#popFrame` on `return`.
+local pg_unwind_return(s: EvState, rest: [Cont]) -> EvState {
+    uw = loop {
+        initial .stk = rest;
+        initial .pm = s.cur_mod;
+        initial .pe = s.env;
+        initial .found = false;
+        while stk.len > 0 && !found;
+        (r1, top) = match stk.pop() { (r, f) -> (r, f) };
+        stk' = r1;
+        (pm', pe', found') = match top { #popFrame(m0, e0) -> (m0, e0, true), _ -> (pm, pe, found) };
+    };
+    if uw.found {
+        s with { cur_mod = uw.pm, env = uw.pe, depth = max(0, s.depth - 1), stack = uw.stk }
+    } else { s with { stack = [] } }
+}
+
+/// Returns `true` iff binary operation [op] divides or takes modulus by zero (`int` `0` or `rat` `0r`).
+local pg_is_div_zero(op: BinOp, lv: WsVal, rv: WsVal) -> bool = match (op, lv, rv) {
+    ((#intDiv | #mod), #vInt(_), #vInt(b)) -> b == 0,
+    (#div, #vRat(_), #vRat(b)) -> b == 0r,
+    _ -> false,
+};
+
+/// Steps core non-intercepted continuation frames (raising `#vFail("divByZero")` on div/mod by zero).
+local pg_step_core_frame(
+    prog: EvalProgram,
+    em: EvalModule,
+    s: EvState,
+    rest: [Cont],
+    frame: Cont,
+) -> EvState = match frame {
+    #applyUnary(op) -> if s.val is #vFail(_) { s with { stack = rest } } else {
+        match apply_ws_unary(op, s.val) {
+            #err(e) -> s with { err = e },
+            #ok(v) -> s with { val = v, stack = rest },
+        }
+    },
+    #evalBinRhs(op, rhs) -> if s.val is #vFail(_) { s with { stack = rest } } else {
+        match op {
+            #and -> match s.val {
+                #vBool(lv) -> if !lv then s with { val = #vBool(false), stack = rest } else s with {
+                    stack = pc(pc(rest, #applyBin(op, s.val)), #evalExpr(rhs)),
+                },
+                _ -> s with { err = "`&&` expects bool" },
+            },
+            #or -> match s.val {
+                #vBool(lv) -> if lv then s with { val = #vBool(true), stack = rest } else s with {
+                    stack = pc(pc(rest, #applyBin(op, s.val)), #evalExpr(rhs)),
+                },
+                _ -> s with { err = "`||` expects bool" },
+            },
+            _ -> s with { stack = pc(pc(rest, #applyBin(op, s.val)), #evalExpr(rhs)) },
+        }
+    },
+    #applyBin(op, lv) -> if s.val is #vFail(_) { s with { stack = rest } } else if pg_is_div_zero(
+        op,
+        lv,
+        s.val,
+    ) { s with { val = #vFail("divByZero"), stack = rest } } else if op is #reduce {
+        start_ws_reduce(prog, lv, s.val, s, rest)
+    } else {
+        match apply_ws_binary(op, lv, s.val) {
+            #err(e) -> s with { err = e },
+            #ok(v) -> s with { val = v, stack = rest },
+        }
+    },
+    #applyIs(neg, tid) -> step_apply_is(em, s, rest, neg, tid),
+    #branchIf(tb, eb) -> match s.val {
+        #vFail(_) -> s with { stack = rest },
+        #vBool(cond) -> if cond { s with { stack = pc(rest, #evalExpr(tb)) } } else {
+            match eb {
+                #none -> s with { val = #vUnit, stack = rest },
+                e2 -> s with { stack = pc(rest, #evalExpr(e2)) },
+            }
+        },
+        _ -> s with { err = "`if` condition must be bool" },
+    },
+    #bindBlock(tgs) -> propagate_primed_to_loop(em.interner, tgs, s.val, s, rest),
+    #evalField(fnm) -> step_field_access(prog, em, s, rest, fnm),
+    #evalIdxKey(keid) -> if s.val is #vFail(_) { s with { stack = rest } } else {
+        s with { stack = pc(pc(rest, #applyIdx(s.val)), #evalExpr(keid)) }
+    },
+    #applyIdx(rv) -> if s.val is #vFail(_) { s with { stack = rest } } else {
+        match (rv, s.val) {
+            (#vArray(xs), #vInt(idx)) -> if idx >= 0 && idx < xs.len {
+                s with { val = xs[idx], stack = rest }
+            } else { s with { val = #vFail("outOfBounds"), stack = rest } },
+            (#vTuple(xs), #vInt(idx)) -> if idx >= 0 && idx < xs.len {
+                s with { val = xs[idx], stack = rest }
+            } else { s with { err = "tuple index out of bounds" } },
+            (#vMap(entries), key) -> s with { val = ws_map_get(entries, key), stack = rest },
+            _ -> s with { err = "indexing expects array, tuple, or Map" },
+        }
+    },
+    #popEnv(pe) -> s with { env = pe, stack = rest },
+    #popFrame(pm, pe) -> s with { cur_mod = pm, env = pe, depth = max(0, s.depth - 1), stack = rest },
+    #unwindReturn -> pg_unwind_return(s, rest),
+    other -> pg_step_data(prog, em, s, rest, other),
+};
+
+/// Steps one frame on [mach], intercepting `#withFacet`, `#without`, dot-exposed `#block`, and `#push`
+/// stdout.
+local pg_step_mach(prog: EvalProgram, em: EvalModule, mach: PgMach, rest: [Cont], frame: Cont) -> PgMach {
+    ms = pg_trim_marks(mach.marks, rest.len);
+    s = mach.s;
+    match frame {
+        #evalExpr(eid) -> match arena_expr(em.arena, eid) {
+            #withFacet(wf) -> mach with { s = s with { stack = pc(rest, #evalExpr(wf.base)) }, marks = ms },
+            #without(wo) -> mach with { s = s with { stack = pc(rest, #evalExpr(wo.base)) }, marks = ms },
+            #block(blk) -> if blk.tail is #none {
+                exps = pg_block_exposed_names(em, blk.stmts);
+                ms2 = if exps.len > 0 then ms.push((rest.len, #pgBlockExposed(exps))) else ms;
+                mach with { s = s with { stack = pc(rest, #runBlock(blk.stmts, 0, #none)) }, marks = ms2 }
+            } else { mach with { s = step_eval_expr(prog, em, s, rest, eid), marks = ms } },
+            _ -> mach with { s = step_eval_expr(prog, em, s, rest, eid), marks = ms },
+        },
+        #runBlock(stmts, idx, tail) -> if idx < stmts.len {
+            match arena_stmt(em.arena, stmts[idx]) {
+                #push(sp) -> {
+                    s_next = pc(rest, #runBlock(stmts, idx + 1, tail));
+                    stk = pc(pc(s_next, #dropStmt), #evalExpr(sp.value));
+                    mach with { s = s with { stack = stk }, marks = ms.push((s_next.len, #pgCaptureStdout)) }
+                },
+                _ -> mach with { s = step_run_block(em, s, rest, stmts, idx, tail), marks = ms },
+            }
+        } else if tail is #none && ms.len > 0 {
+            (md, mk) = ms[ms.len - 1];
+            match mk {
+                #pgBlockExposed(exps) -> if md == rest.len {
+                    ms2 = match ms.pop() { #empty -> [], (r, _) -> r };
+                    rv = pg_exposed_record(s.env, exps);
+                    mach with { s = s with { val = rv, stack = rest }, marks = ms2 }
+                } else { mach with { s = step_run_block(em, s, rest, stmts, idx, tail), marks = ms } },
+                _ -> mach with { s = step_run_block(em, s, rest, stmts, idx, tail), marks = ms },
+            }
+        } else { mach with { s = step_run_block(em, s, rest, stmts, idx, tail), marks = ms } },
+        #dropStmt -> if ms.len > 0 {
+            (md, mk) = ms[ms.len - 1];
+            match mk {
+                #pgCaptureStdout -> if md == rest.len {
+                    ms2 = match ms.pop() { #empty -> [], (r, _) -> r };
+                    out2 = if s.val is #vFail(_) then mach.out else mach.out.push(render_ws_val(s.val));
+                    mach with { s = s with { stack = rest }, out = out2, marks = ms2 }
+                } else { mach with { s = s with { stack = rest }, marks = ms } },
+                _ -> mach with { s = s with { stack = rest }, marks = ms },
+            }
+        } else { mach with { s = s with { stack = rest }, marks = ms } },
+        other -> mach with { s = pg_step_core_frame(prog, em, s, rest, other), marks = ms },
+    }
+}
+
+/// Runs the iterative playground continuation machine from [init_stack] and returns `(val, stdout, err)`.
+pg_run_machine(
+    prog: EvalProgram,
+    init_env: Map(Utf8String, WsVal),
+    init_stack: [Cont],
+    out0: [Utf8String],
+) -> (WsVal, [Utf8String], Utf8String) {
+    fin = loop step {
+        initial .m = PgMach(
+            s: EvState(
+                stack: init_stack,
+                val: #vUnit,
+                cur_mod: prog.entry_mod,
+                env: init_env,
+                depth: 0,
+                err: "",
+            ),
+            out: out0,
+            marks: [],
+        );
+        while m.s.stack.len > 0 && m.s.err == "" && step < PG_EVAL_MAX_STEPS;
+        (rest, frame) = match m.s.stack.pop() { (r, f) -> (r, f) };
+        m' = match cur_module(prog, m.s.cur_mod) {
+            #err(e) -> m with { s = m.s with { err = e } },
+            #ok(em) -> pg_step_mach(prog, em, m, rest, frame),
+        };
+    }.m;
+    if fin.s.err != "" { (#vUnit, fin.out, fin.s.err) } else if fin.s.stack.len > 0 {
+        (#vUnit, fin.out, "evaluation step limit exceeded")
+    } else { (fin.s.val, fin.out, "") }
+}
