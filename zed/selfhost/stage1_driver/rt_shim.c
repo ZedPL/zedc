@@ -323,7 +323,7 @@ static inline int s1_tag_in_list(int64_t tag, uint64_t list_ptr) {
 static int64_t g_s1_live_objects = 0;
 static int64_t g_s1_alloc_bytes = 0;
 int64_t g_s1_bigint_active = 0;
-static uint8_t g_s1_slow_flags = 1u; /* bit 0: strict/uninit, bit 1: bigint/zset active, bit 2: nf streams, bit 3: zsets active */
+static uint8_t g_s1_slow_flags = 1u; /* bit 0: strict/uninit, bit 1: bigint active, bit 2: nf streams */
 static uint8_t g_s1_rt_strict_nz = 1u; /* 0u iff g_s1_rt_strict == 0, else 1u (enables 2-insn cmpb+jne guard) */
 static int64_t g_s1_fast_ptr_floor = INT64_MAX; /* 0 iff g_s1_slow_flags == 0u, else INT64_MAX (merges p==0 & slow_flags) */
 static int64_t g_s1_strict_ptr_floor = INT64_MAX; /* 0 iff g_s1_rt_strict_nz == 0u, else INT64_MAX */
@@ -922,10 +922,6 @@ S1_INLINE void s1_flat_buf_free(int64_t *data, int64_t cap) {
 
 static inline S1ArrNode *s1_arr_root(const S1Arr *a) { return (S1ArrNode *)(a->u.t.rs); }
 
-static int64_t *g_zset_tab = NULL;
-static size_t g_zset_cap = 0u;
-static size_t g_zset_cnt = 0u;
-static size_t g_zset_used = 0u;
 static int64_t *g_nf_streams = NULL;
 static size_t g_nf_streams_len = 0u;
 static size_t g_nf_streams_cap = 0u;
@@ -962,86 +958,6 @@ static S1_NOINLINE void s1_oom_abort(const char *ctx) {
     fflush(stdout);
     fflush(stderr);
     abort();
-}
-
-static void s1_zset_rehash(size_t ncap) {
-    if (ncap == 0u || (ncap & (ncap - 1u)) != 0u || ncap > SIZE_MAX / sizeof(int64_t)) {
-        s1_oom_abort("s1_zset_rehash");
-    }
-    int64_t *nt = (int64_t *)calloc(ncap, sizeof(int64_t));
-    if (nt == NULL) s1_oom_abort("s1_zset_rehash");
-    size_t mask = ncap - 1u;
-    for (size_t i = 0u; i < g_zset_cap; ++i) {
-        int64_t k = g_zset_tab[i];
-        if (k != 0 && k != 1) {
-            size_t h = ((uint64_t)k >> 3) & mask;
-            while (nt[h] != 0) h = (h + 1u) & mask;
-            nt[h] = k;
-        }
-    }
-    free(g_zset_tab);
-    g_zset_tab = nt;
-    g_zset_cap = ncap;
-    g_zset_used = g_zset_cnt;
-}
-
-static int64_t s1_zset_track(int64_t p) {
-    if (p == 0 || p == 1) return p;
-    if (g_zset_cap == 0u) {
-        s1_zset_rehash(64u);
-    } else if ((g_zset_used + 1u) * 4u >= g_zset_cap * 3u) {
-        size_t ncap = (g_zset_cnt * 2u < g_zset_cap) ? g_zset_cap : (g_zset_cap * 2u);
-        if (ncap < g_zset_cap) s1_oom_abort("s1_zset_track");
-        s1_zset_rehash(ncap);
-    }
-    size_t mask = g_zset_cap - 1u;
-    size_t h = ((uint64_t)p >> 3) & mask;
-    size_t first_tomb = (size_t)-1;
-    while (g_zset_tab[h] != 0) {
-        if (g_zset_tab[h] == p) return p;
-        if (g_zset_tab[h] == 1 && first_tomb == (size_t)-1) first_tomb = h;
-        h = (h + 1u) & mask;
-    }
-    if (first_tomb != (size_t)-1) { g_zset_tab[first_tomb] = p; }
-    else { g_zset_tab[h] = p; g_zset_used++; }
-    if (g_zset_cnt == 0u) {
-        g_s1_bigint_active += 1;
-        g_s1_slow_flags |= (uint8_t)(2u | 8u);
-        s1_sync_fast_floors();
-    }
-    g_zset_cnt++;
-    return p;
-}
-
-static int s1_zset_is_tracked(int64_t p) {
-    if (g_zset_cnt == 0u || !s1_is_heap_ptr(p)) return 0;
-    size_t mask = g_zset_cap - 1u;
-    size_t h = ((uint64_t)p >> 3) & mask;
-    while (g_zset_tab[h] != 0) {
-        if (g_zset_tab[h] == p) return 1;
-        h = (h + 1u) & mask;
-    }
-    return 0;
-}
-
-static void s1_zset_untrack(int64_t p) {
-    if (g_zset_cnt == 0u || !s1_is_heap_ptr(p)) return;
-    size_t mask = g_zset_cap - 1u;
-    size_t h = ((uint64_t)p >> 3) & mask;
-    while (g_zset_tab[h] != 0) {
-        if (g_zset_tab[h] == p) {
-            g_zset_tab[h] = 1;
-            g_zset_cnt--;
-            if (g_zset_cnt == 0u) {
-                g_s1_bigint_active -= 1;
-                g_s1_slow_flags &= (uint8_t)~8u;
-                if (g_s1_bigint_active == 0) g_s1_slow_flags &= (uint8_t)~2u;
-                s1_sync_fast_floors();
-            }
-            return;
-        }
-        h = (h + 1u) & mask;
-    }
 }
 
 static void s1_rc_atexit(void) {
@@ -1115,18 +1031,6 @@ static void s1_rc_atexit(void) {
         g_const_immortal_len = 0u;
         g_const_immortal_cap = 0u;
     }
-    if (g_zset_cnt != 0u) {
-        g_zset_cnt = 0u;
-        if (g_s1_bigint_active > 0) g_s1_bigint_active -= 1;
-        g_s1_slow_flags &= (uint8_t)~8u;
-        if (g_s1_bigint_active == 0) g_s1_slow_flags &= (uint8_t)~2u;
-        s1_sync_fast_floors();
-    }
-    free(g_zset_tab);
-    g_zset_tab = NULL;
-    g_zset_cap = 0u;
-    g_zset_cnt = 0u;
-    g_zset_used = 0u;
     for (size_t i = 0u; i < S1_QUARANTINE_CAP; ++i) {
         if (g_strict_quarantine[i] != NULL) {
             free(g_strict_quarantine[i]);
@@ -1770,10 +1674,6 @@ static inline void s1_drop_push_bi(
     size_t *sp,
     int *use_heap
 ) {
-    if (__builtin_expect(g_zset_cnt != 0u && s1_zset_is_tracked(v), 0)) {
-        s1_drop_push_child(v, next_p, small_wl, sp, use_heap);
-        return;
-    }
     S1BigInt *bi = s1_bi_lookup(v);
     if (bi != NULL) s1_drop_push_child((int64_t)(uintptr_t)bi, next_p, small_wl, sp, use_heap);
 }
@@ -1866,7 +1766,6 @@ static S1_NOINLINE void s1_rc_drop_iter(void *root_p) {
                 if (slots[i] != 0) s1_drop_push_child(slots[i], &next, small_wl, &sp, &use_heap);
             }
         } else if (kind == S1_KIND_MAP_NODE) {
-            if (g_zset_cnt != 0u) s1_zset_untrack((int64_t)(uintptr_t)p);
             const S1MapNode *m = (const S1MapNode *)p;
             if ((aux & 1u) != 0u) s1_drop_push_child(m->key, &next, small_wl, &sp, &use_heap);
             else if (g_s1_bigint_active != 0) s1_drop_push_bi(m->key, &next, small_wl, &sp, &use_heap);
@@ -2461,7 +2360,7 @@ static S1_NOINLINE void s1_rc_drop_zero_other(void *root_p, uint64_t meta0) {
         s1_rc_free_node_cls_nostrict(root_p, h0, (uint32_t)(sizeof(S1ArrNode) / 8u));
         return;
     }
-    if (k0 == S1_KIND_MAP_NODE && (a0 & 3u) == 0u && g_zset_cnt == 0u) {
+    if (k0 == S1_KIND_MAP_NODE && (a0 & 3u) == 0u) {
         const S1MapNode *m = (const S1MapNode *)root_p;
         if (m->left == NULL && m->right == NULL) {
             s1_rc_free_node_cls_nostrict(root_p, h0, 5u);
@@ -4978,11 +4877,6 @@ int64_t zed_s1_arr_push(int64_t a_ptr, int64_t val) {
 static S1_NOINLINE int64_t s1_arr_from_words_rc_slow(int64_t buf_ptr, int64_t len, int64_t elem_rc) {
     if (len <= 0) { s1_rc_drop(buf_ptr); return s1_arr_empty(); }
     const int64_t *ws = (const int64_t *)(uintptr_t)buf_ptr;
-    if (elem_rc == 0 && g_zset_cnt != 0u) {
-        for (int64_t i = 0; i < len; ++i) {
-            if (s1_zset_is_tracked(ws[i])) { elem_rc = 1; break; }
-        }
-    }
     S1Arr *na = s1_arr_alloc_flat(len, s1_arr_next_cap(len), elem_rc != 0 ? 1u : 0u, 0u);
     s1_copy_i64_fast(na->u.f.data, ws, (size_t)len);
     s1_rc_drop(buf_ptr);
@@ -4996,7 +4890,7 @@ static S1_NOINLINE int64_t s1_arr_from_words_drop_buf_slow(int64_t na_ptr, int64
 
 int64_t s1_arr_from_words_rc(int64_t buf_ptr, int64_t len, int64_t elem_rc) {
     if (__builtin_expect(
-            buf_ptr > g_s1_fast_ptr_floor && (uint64_t)(len - 1) < S1_BUF_SLAB_MAX_CAP && g_zset_cnt == 0u,
+            buf_ptr > g_s1_fast_ptr_floor && (uint64_t)(len - 1) < S1_BUF_SLAB_MAX_CAP,
             1)) {
         uint64_t bi = len <= 4 ? 2u : (uint64_t)(64 - __builtin_clzll((uint64_t)(len - 1)));
         S1Arr *na = (S1Arr *)s1_cache_pop(&g_s1_farr_hot[bi], &g_s1_farr_slab[bi]);
@@ -6618,6 +6512,7 @@ int64_t s1_arr_eq_f64(int64_t a_ptr, int64_t b_ptr) {
 }
 
 static int s1_val_eq_scalar_vs_rc(int64_t sc, int64_t rc);
+static int s1_val_eq_desc_id(int64_t a, int64_t b, const int64_t *desc, int64_t root_id);
 
 static int s1_box_eq_fmask(int64_t a, int64_t b, uint64_t fmask) {
     if (a == 0 || b == 0) return a == b ? 1 : 0;
@@ -6675,6 +6570,9 @@ static inline int s1_elem_eq_typed(int64_t a, int64_t b, int64_t mode, uint32_t 
     if (mode == 3) return auto_rc ? (s1_val_eq(a, b) != 0) : (s1_scalar_eq(a, b) != 0);
     if (mode == 4) return s1_arr_eq_f64(a, b) != 0;
     if ((mode & 15LL) == 5LL) return s1_box_eq_fmask(a, b, (uint64_t)mode >> 4);
+    if ((mode & 7LL) == 6LL) {
+        return s1_val_eq_desc_id(a, b, (const int64_t *)(uintptr_t)(mode & ~7LL), 2);
+    }
     return auto_rc ? (s1_val_eq(a, b) != 0) : (s1_scalar_eq(a, b) != 0);
 }
 
@@ -7571,7 +7469,6 @@ static S1MapNode *s1_m_pop_min_owned(S1MapNode *n, int64_t *out_k, int64_t *out_
         *out_v = u->val;
         S1MapNode *r = u->right;
         u->key = 0; u->val = 0; u->right = NULL;
-        if (g_zset_cnt != 0u) s1_zset_untrack((int64_t)(uintptr_t)u);
         s1_rc_free_node_cls(u, (uint32_t)(sizeof(S1MapNode) / 8u));
         return r;
     }
@@ -7600,13 +7497,11 @@ static S1MapNode *s1_m_remove_owned(S1MapNode *n, int64_t k, int64_t kkind, uint
     s1_drop_elem(u->val, (kv_rc >> 1) & 1u);
     if (u->left == NULL) {
         S1MapNode *r = u->right;
-        if (g_zset_cnt != 0u) s1_zset_untrack((int64_t)(uintptr_t)u);
         s1_rc_free_node_cls(u, (uint32_t)(sizeof(S1MapNode) / 8u));
         return r;
     }
     if (u->right == NULL) {
         S1MapNode *l = u->left;
-        if (g_zset_cnt != 0u) s1_zset_untrack((int64_t)(uintptr_t)u);
         s1_rc_free_node_cls(u, (uint32_t)(sizeof(S1MapNode) / 8u));
         return l;
     }
@@ -7644,10 +7539,6 @@ static inline int64_t s1_map_set_impl(
         return (int64_t)(uintptr_t)s1_m_insert_owned(m, k, v, kkind, kv_rc);
     }
     if (__builtin_expect(kkind == -1, 0)) kv_rc |= 1u;
-    if (__builtin_expect(g_zset_cnt != 0u, 0)) {
-        if ((kv_rc & 1u) == 0u && s1_zset_is_tracked(k)) kv_rc |= 1u;
-        if ((kv_rc & 2u) == 0u && s1_zset_is_tracked(v)) kv_rc |= 2u;
-    }
     if (__builtin_expect(kkind == 0 && (kv_rc & 1u) != 0u, 0)) kkind = -1;
     return (int64_t)(uintptr_t)s1_m_insert_owned(m, k, v, kkind, kv_rc);
 }
@@ -7669,9 +7560,7 @@ int64_t s1_map_remove(int64_t m_ptr, int64_t k, int64_t kkind) {
     S1MapNode *m = (S1MapNode *)(uintptr_t)m_ptr;
     if (m == NULL) return 0;
     uint32_t kv_rc = s1_m_flags(m);
-    if (__builtin_expect(
-            kkind == 0 && ((kv_rc & 1u) != 0u || (g_zset_cnt != 0u && s1_zset_is_tracked(k))),
-            0)) {
+    if (__builtin_expect(kkind == 0 && (kv_rc & 1u) != 0u, 0)) {
         kkind = -1;
     }
     return (int64_t)(uintptr_t)s1_m_remove_owned(m, k, kkind, kv_rc);
@@ -7685,9 +7574,7 @@ static inline const S1MapNode *s1_map_find_node(
     int64_t kkind
 ) {
     if (cur == NULL) return NULL;
-    if (__builtin_expect(
-            kkind == 0 && ((s1_m_flags(cur) & 1u) != 0u || (g_zset_cnt != 0u && s1_zset_is_tracked(k))),
-            0)) {
+    if (__builtin_expect(kkind == 0 && (s1_m_flags(cur) & 1u) != 0u, 0)) {
         kkind = -1;
     }
     if (__builtin_expect(kkind == 0 && g_s1_bigint_active == 0, 1)) {
@@ -8642,10 +8529,6 @@ static inline int s1_bi_fits_i64(const S1BigInt *bi, int64_t *out) {
 }
 
 static S1_NOINLINE void s1_int_dup_slow(int64_t v) {
-    if (__builtin_expect(g_zset_cnt != 0u && s1_zset_is_tracked(v), 0)) {
-        s1_rc_dup(v);
-        return;
-    }
     if (__builtin_expect(g_s1_rt_strict_nz == 0u, 1)) {
         if (__builtin_expect(!s1_val_has_bi_tag(v), 1)) return;
         uint32_t sl = (uint32_t)((uint64_t)v & S1_BI_SLOT_MAX);
@@ -8686,10 +8569,6 @@ dup_act:;
 }
 
 static S1_NOINLINE void s1_int_drop_slow(int64_t v) {
-    if (__builtin_expect(g_zset_cnt != 0u && s1_zset_is_tracked(v), 0)) {
-        s1_rc_drop(v);
-        return;
-    }
     if (__builtin_expect(g_s1_rt_strict_nz == 0u, 1)) {
         if (__builtin_expect(!s1_val_has_bi_tag(v), 1)) return;
         uint32_t sl = (uint32_t)((uint64_t)v & S1_BI_SLOT_MAX);
@@ -9103,21 +8982,7 @@ static int64_t s1_bi_add_views(const S1BiView *a, const S1BiView *b, int32_t b_s
     return res;
 }
 
-int64_t s1_zset_add(int64_t a_ptr, int64_t b_ptr);
-int64_t s1_zset_negate(int64_t z_ptr);
-
 static S1_NOINLINE int64_t s1_int_add_bi_slow(int64_t a, int64_t b) {
-    if (__builtin_expect(g_zset_cnt != 0u, 0)) {
-        int az = s1_zset_is_tracked(a);
-        int bz = s1_zset_is_tracked(b);
-        if (az || bz) {
-            if ((az || a == 0) && (bz || b == 0)) return s1_zset_add(a, b);
-            fprintf(stderr, "zed-s1-rt: invalid `+` between ZSet and non-ZSet\n");
-            fflush(stdout);
-            fflush(stderr);
-            abort();
-        }
-    }
     if (s1_both_plain_i64(a, b)) {
         int64_t r;
         if (__builtin_expect(!__builtin_add_overflow(a, b, &r), 1)) return s1_bi_sanitize_i64(r);
@@ -9143,22 +9008,6 @@ int64_t s1_int_add_slow(int64_t a, int64_t b) {
 }
 
 static S1_NOINLINE int64_t s1_int_sub_bi_slow(int64_t a, int64_t b) {
-    if (__builtin_expect(g_zset_cnt != 0u, 0)) {
-        int az = s1_zset_is_tracked(a);
-        int bz = s1_zset_is_tracked(b);
-        if (az || bz) {
-            if ((az || a == 0) && (bz || b == 0)) {
-                int64_t nb = s1_zset_negate(b);
-                int64_t out = s1_zset_add(a, nb);
-                s1_rc_drop(nb);
-                return out;
-            }
-            fprintf(stderr, "zed-s1-rt: invalid `-` between ZSet and non-ZSet\n");
-            fflush(stdout);
-            fflush(stderr);
-            abort();
-        }
-    }
     if (s1_both_plain_i64(a, b)) {
         int64_t r;
         if (__builtin_expect(!__builtin_sub_overflow(a, b, &r), 1)) return s1_bi_sanitize_i64(r);
@@ -9184,9 +9033,6 @@ int64_t s1_int_sub_slow(int64_t a, int64_t b) {
 }
 
 static S1_NOINLINE int64_t s1_int_neg_bi_slow(int64_t a) {
-    if (__builtin_expect(g_zset_cnt != 0u && s1_zset_is_tracked(a), 0)) {
-        return s1_zset_negate(a);
-    }
     if (__builtin_expect(!s1_val_has_bi_tag(a), 1)) {
         if (__builtin_expect(a != INT64_MIN, 1)) return s1_bi_sanitize_i64(-a);
 #if defined(__SIZEOF_INT128__)
@@ -9210,12 +9056,6 @@ int64_t s1_int_neg_slow(int64_t a) {
 }
 
 static S1_NOINLINE int64_t s1_int_mul_bi_slow(int64_t a, int64_t b) {
-    if (__builtin_expect(g_zset_cnt != 0u && (s1_zset_is_tracked(a) || s1_zset_is_tracked(b)), 0)) {
-        fprintf(stderr, "zed-s1-rt: invalid `*` on ZSet operand\n");
-        fflush(stdout);
-        fflush(stderr);
-        abort();
-    }
     if (s1_both_plain_i64(a, b)) {
         int64_t r;
         if (__builtin_expect(!__builtin_mul_overflow(a, b, &r), 1)) return s1_bi_sanitize_i64(r);
@@ -9329,12 +9169,6 @@ static int64_t s1_bi_divmod_slow(int64_t a, int64_t b, int want_rem) {
 }
 
 static S1_NOINLINE int64_t s1_bi_divmod_noinline(int64_t a, int64_t b, int want_rem) {
-    if (__builtin_expect(g_zset_cnt != 0u && (s1_zset_is_tracked(a) || s1_zset_is_tracked(b)), 0)) {
-        fprintf(stderr, "zed-s1-rt: invalid `div`/`mod` on ZSet operand\n");
-        fflush(stdout);
-        fflush(stderr);
-        abort();
-    }
     if (s1_both_plain_i64(a, b) && __builtin_expect(b != 0 && !(a == INT64_MIN && b == -1), 1)) {
         return s1_bi_sanitize_i64(want_rem ? (a % b) : (a / b));
     }
@@ -9355,14 +9189,6 @@ int64_t s1_int_mod_slow(int64_t a, int64_t b) {
 }
 
 static S1_NOINLINE int64_t s1_int_cmp_bi_slow(int64_t a, int64_t b, int64_t cc) {
-    if (__builtin_expect(g_zset_cnt != 0u && (s1_zset_is_tracked(a) || s1_zset_is_tracked(b)), 0)) {
-        if (cc == 4) return s1_val_eq(a, b) ? 1 : 0;
-        if (cc == 5) return s1_val_eq(a, b) ? 0 : 1;
-        fprintf(stderr, "zed-s1-rt: invalid ordering comparison on ZSet operand\n");
-        fflush(stdout);
-        fflush(stderr);
-        abort();
-    }
     if (s1_both_plain_i64(a, b)) {
         switch (cc) {
             case 4:  return a == b ? 1 : 0; /* CC_E  */
@@ -13005,6 +12831,358 @@ int64_t s1_tagged_eq_taglist(
     return s1_val_eq(pl, pr);
 }
 
+typedef struct S1DescEqFrame {
+    uint8_t kind; /* 1=ARR, 2=BOX, 3=MAP */
+    uint8_t flag; /* ARR: erc_a | (erc_b << 1) */
+    int64_t child_id;
+    size_t idx;
+    size_t lim;
+    const void *pa;
+    const void *pb;
+    const S1RcHdr *ha;
+    const S1RcHdr *hb;
+    const int64_t *node;
+    S1MapWalk *walk;
+} S1DescEqFrame;
+
+static S1DescEqFrame *s1_df_push(
+    S1DescEqFrame **stk, size_t *sp, size_t *cap, S1DescEqFrame *inl
+) {
+    if (*sp == *cap) {
+        if (*cap > SIZE_MAX / 2u || *cap * 2u > SIZE_MAX / sizeof(S1DescEqFrame)) {
+            s1_oom_abort("s1_val_eq_desc");
+        }
+        size_t ncap = *cap * 2u;
+        S1DescEqFrame *ns;
+        if (*stk == inl) {
+            ns = (S1DescEqFrame *)malloc(ncap * sizeof(S1DescEqFrame));
+            if (ns == NULL) s1_oom_abort("s1_val_eq_desc");
+            memcpy(ns, inl, *sp * sizeof(S1DescEqFrame));
+        } else {
+            ns = (S1DescEqFrame *)realloc(*stk, ncap * sizeof(S1DescEqFrame));
+            if (ns == NULL) s1_oom_abort("s1_val_eq_desc");
+        }
+        *stk = ns;
+        *cap = ncap;
+    }
+    return &(*stk)[(*sp)++];
+}
+
+static int s1_val_eq_desc_id(int64_t a, int64_t b, const int64_t *desc, int64_t root_id) {
+    if (desc == NULL) return s1_val_eq(a, b) != 0 ? 1 : 0;
+    int64_t n_nodes = desc[0];
+    S1DescEqFrame inl_stk[64];
+    S1DescEqFrame *stk = inl_stk;
+    size_t sp = 0u, cap = 64u;
+    S1MapWalk inl_walk;
+    int inl_walk_used = 0;
+    int64_t ca = a, cb = b, cid = root_id;
+    int have_pair = 1;
+    int res = 1;
+
+    for (;;) {
+        if (have_pair) {
+            have_pair = 0;
+            if (cid == 1) {
+                if (!s1_f64_bits_eq(ca, cb)) { res = 0; goto done; }
+                continue;
+            }
+            if (cid == -1) {
+                if (ca != cb && !s1_val_eq(ca, cb)) { res = 0; goto done; }
+                continue;
+            }
+            if (cid == 0) {
+                if (!s1_scalar_eq(ca, cb)) { res = 0; goto done; }
+                continue;
+            }
+            int64_t nidx = cid - 2;
+            if (nidx < 0 || nidx >= n_nodes) {
+                if (ca != cb && !s1_val_eq(ca, cb)) { res = 0; goto done; }
+                continue;
+            }
+            int64_t off = desc[1 + nidx];
+            int64_t nkind = desc[off];
+            if (nkind == 1) {
+                const S1Arr *aa = ca != 0 ? (const S1Arr *)(uintptr_t)ca : g_empty_arr_ptr;
+                const S1Arr *ab = cb != 0 ? (const S1Arr *)(uintptr_t)cb : g_empty_arr_ptr;
+                if (aa->len != ab->len) { res = 0; goto done; }
+                if (aa->len == 0) continue;
+                S1DescEqFrame *f = s1_df_push(&stk, &sp, &cap, inl_stk);
+                f->kind = 1u;
+                f->flag = (uint8_t)(s1_arr_elem_rc(aa) | (s1_arr_elem_rc(ab) << 1));
+                f->child_id = desc[off + 1];
+                f->idx = 0u;
+                f->lim = (size_t)aa->len;
+                f->pa = aa;
+                f->pb = ab;
+                f->ha = NULL;
+                f->hb = NULL;
+                f->node = NULL;
+                f->walk = NULL;
+                continue;
+            }
+            if (nkind == 2) {
+                if (ca == 0 && cb == 0) continue;
+                if (ca == 0 || cb == 0) { res = 0; goto done; }
+                const S1MapNode *ma = (const S1MapNode *)(uintptr_t)ca;
+                const S1MapNode *mb = (const S1MapNode *)(uintptr_t)cb;
+                if (s1_m_sz(ma) != s1_m_sz(mb)) { res = 0; goto done; }
+                if (s1_m_sz(ma) == 0) continue;
+                S1MapWalk *w;
+                if (!inl_walk_used) {
+                    w = &inl_walk;
+                    inl_walk_used = 1;
+                    s1_map_walk_init(w, ma, mb, 0u);
+                } else {
+                    w = (S1MapWalk *)malloc(sizeof(S1MapWalk));
+                    if (w == NULL) s1_oom_abort("s1_val_eq_desc");
+                    s1_map_walk_init(w, ma, mb, 1u);
+                }
+                S1DescEqFrame *f = s1_df_push(&stk, &sp, &cap, inl_stk);
+                f->kind = 3u;
+                f->flag = 0u;
+                f->child_id = desc[off + 1];
+                f->idx = 0u;
+                f->lim = 0u;
+                f->pa = NULL;
+                f->pb = NULL;
+                f->ha = NULL;
+                f->hb = NULL;
+                f->node = NULL;
+                f->walk = w;
+                continue;
+            }
+            if (nkind == 3) {
+                if (ca == 0 || cb == 0) {
+                    if (ca != cb) { res = 0; goto done; }
+                    continue;
+                }
+                const S1RcHdr *ha = s1_chdr((const void *)(uintptr_t)ca);
+                const S1RcHdr *hb = s1_chdr((const void *)(uintptr_t)cb);
+                uint32_t ka = s1_hdr_kind(ha), kb = s1_hdr_kind(hb);
+                if (ka != kb) { res = 0; goto done; }
+                if (ka != S1_KIND_BOX && ka != S1_KIND_BOX_BIG) {
+                    if (ca != cb && !s1_val_eq(ca, cb)) { res = 0; goto done; }
+                    continue;
+                }
+                size_t nw = (ka == S1_KIND_BOX) ? (size_t)s1_hdr_aux(ha) : (size_t)s1_hdr_hi48(ha);
+                size_t nwb = (kb == S1_KIND_BOX) ? (size_t)s1_hdr_aux(hb) : (size_t)s1_hdr_hi48(hb);
+                if (nw != nwb) { res = 0; goto done; }
+                S1DescEqFrame *f = s1_df_push(&stk, &sp, &cap, inl_stk);
+                f->kind = 2u;
+                f->flag = 0u;
+                f->child_id = (int64_t)ka;
+                f->idx = 0u;
+                f->lim = nw;
+                f->pa = (const int64_t *)(uintptr_t)ca;
+                f->pb = (const int64_t *)(uintptr_t)cb;
+                f->ha = ha;
+                f->hb = hb;
+                f->node = desc + off + 1;
+                f->walk = NULL;
+                continue;
+            }
+            if (nkind == 4) {
+                if (ca == 0 || cb == 0) {
+                    if (ca != cb) { res = 0; goto done; }
+                    continue;
+                }
+                const S1RcHdr *ha = s1_chdr((const void *)(uintptr_t)ca);
+                const S1RcHdr *hb = s1_chdr((const void *)(uintptr_t)cb);
+                if (s1_hdr_kind(ha) != S1_KIND_PAIR || s1_hdr_kind(hb) != S1_KIND_PAIR) {
+                    if (ca != cb && !s1_val_eq(ca, cb)) { res = 0; goto done; }
+                    continue;
+                }
+                const int64_t *pa = (const int64_t *)(uintptr_t)ca;
+                const int64_t *pb = (const int64_t *)(uintptr_t)cb;
+                if (pa[0] != pb[0]) { res = 0; goto done; }
+                int64_t nent = desc[off + 1];
+                int matched = 0;
+                for (int64_t k = 0; k < nent; ++k) {
+                    if (desc[off + 2 + k * 2] == pa[0]) {
+                        ca = pa[1];
+                        cb = pb[1];
+                        cid = desc[off + 3 + k * 2];
+                        have_pair = 1;
+                        matched = 1;
+                        break;
+                    }
+                }
+                if (matched) continue;
+                int w1a = s1_pair_w1_is_rc(ha, pa);
+                int w1b = s1_pair_w1_is_rc(hb, pb);
+                if (w1a && w1b) {
+                    if (pa[1] != pb[1] && (pa[1] == 0 || pb[1] == 0 || !s1_val_eq(pa[1], pb[1]))) {
+                        res = 0; goto done;
+                    }
+                } else if (!w1a && !w1b) {
+                    if (!s1_scalar_eq(pa[1], pb[1])) { res = 0; goto done; }
+                } else {
+                    int ok = w1a ? s1_val_eq_scalar_vs_rc(pb[1], pa[1])
+                                 : s1_val_eq_scalar_vs_rc(pa[1], pb[1]);
+                    if (!ok) { res = 0; goto done; }
+                }
+                continue;
+            }
+            if (ca != cb && !s1_val_eq(ca, cb)) { res = 0; goto done; }
+            continue;
+        }
+        if (sp == 0u) break;
+        S1DescEqFrame *f = &stk[sp - 1u];
+        if (f->kind == 1u) {
+            const S1Arr *aa = (const S1Arr *)f->pa;
+            const S1Arr *ab = (const S1Arr *)f->pb;
+            uint32_t erc_a = (uint32_t)(f->flag & 1u);
+            uint32_t erc_b = (uint32_t)((f->flag >> 1) & 1u);
+            while (f->idx < f->lim) {
+                int64_t ea = s1_arr_at(aa, (int64_t)f->idx);
+                int64_t eb = s1_arr_at(ab, (int64_t)f->idx);
+                f->idx += 1u;
+                if (f->child_id == 1) {
+                    if (!s1_f64_bits_eq(ea, eb)) { res = 0; goto done; }
+                } else if (f->child_id == -1) {
+                    if (ea != eb && !s1_val_eq(ea, eb)) { res = 0; goto done; }
+                } else if (f->child_id >= 2) {
+                    ca = ea; cb = eb; cid = f->child_id; have_pair = 1; break;
+                } else if (erc_a && erc_b) {
+                    if (ea != eb && !s1_val_eq(ea, eb)) { res = 0; goto done; }
+                } else if (!erc_a && !erc_b) {
+                    if (!s1_scalar_eq(ea, eb)) { res = 0; goto done; }
+                } else {
+                    int ok = erc_a ? s1_val_eq_scalar_vs_rc(eb, ea) : s1_val_eq_scalar_vs_rc(ea, eb);
+                    if (!ok) { res = 0; goto done; }
+                }
+            }
+            if (!have_pair) sp -= 1u;
+            continue;
+        }
+        if (f->kind == 2u) {
+            const int64_t *pa = (const int64_t *)f->pa;
+            const int64_t *pb = (const int64_t *)f->pb;
+            const S1RcHdr *ha = f->ha;
+            const S1RcHdr *hb = f->hb;
+            size_t nf = (size_t)f->node[0];
+            uint32_t bkind = (uint32_t)f->child_id;
+            while (f->idx < f->lim) {
+                size_t i = f->idx++;
+                int64_t fid = i < nf ? f->node[1u + i] : 0;
+                if (fid == 1) {
+                    if (!s1_f64_bits_eq(pa[i], pb[i])) { res = 0; goto done; }
+                } else if (fid == -1) {
+                    if (pa[i] != pb[i] && !s1_val_eq(pa[i], pb[i])) { res = 0; goto done; }
+                } else if (fid >= 2) {
+                    ca = pa[i]; cb = pb[i]; cid = fid; have_pair = 1; break;
+                } else {
+                    if (pa[i] == pb[i]) continue;
+                    int ra, rb;
+                    if (bkind == S1_KIND_BOX) {
+                        uint64_t ma = s1_hdr_hi48(ha), mb = s1_hdr_hi48(hb);
+                        ra = i < 48u && (((ma >> i) & 1ULL) != 0ULL);
+                        rb = i < 48u && (((mb >> i) & 1ULL) != 0ULL);
+                    } else {
+                        const uint64_t *bma = (const uint64_t *)(pa + f->lim);
+                        const uint64_t *bmb = (const uint64_t *)(pb + f->lim);
+                        uint64_t bm = 1ULL << (i & 63u);
+                        ra = (bma[i >> 6] & bm) != 0ULL;
+                        rb = (bmb[i >> 6] & bm) != 0ULL;
+                    }
+                    if (ra && rb) {
+                        if (!s1_val_eq(pa[i], pb[i])) { res = 0; goto done; }
+                    } else if (!ra && !rb) {
+                        if (!s1_scalar_eq(pa[i], pb[i])) { res = 0; goto done; }
+                    } else {
+                        int ok = ra ? s1_val_eq_scalar_vs_rc(pb[i], pa[i])
+                                    : s1_val_eq_scalar_vs_rc(pa[i], pb[i]);
+                        if (!ok) { res = 0; goto done; }
+                    }
+                }
+            }
+            if (!have_pair) sp -= 1u;
+            continue;
+        }
+        if (f->kind == 3u) {
+            S1MapWalk *w = f->walk;
+            for (;;) {
+                while (w->ca != NULL) {
+                    s1_map_walk_push(&w->stka, &w->ta, &w->capa, w->inline_a, w->ca);
+                    w->ca = w->ca->left;
+                }
+                while (w->cb != NULL) {
+                    s1_map_walk_push(&w->stkb, &w->tb, &w->capb, w->inline_b, w->cb);
+                    w->cb = w->cb->left;
+                }
+                if (w->ta == 0u && w->tb == 0u) {
+                    if (!w->heap_self) inl_walk_used = 0;
+                    s1_map_walk_free(w);
+                    sp -= 1u;
+                    break;
+                }
+                if (w->ta == 0u || w->tb == 0u) { res = 0; goto done; }
+                const S1MapNode *na = w->stka[--w->ta];
+                const S1MapNode *nb = w->stkb[--w->tb];
+                w->ca = na->right;
+                w->cb = nb->right;
+                if (na->key != nb->key) {
+                    if (w->krc == 3u) {
+                        if (!s1_val_eq(na->key, nb->key)) { res = 0; goto done; }
+                    } else if (w->krc == 0u) {
+                        if (!s1_scalar_eq(na->key, nb->key)) { res = 0; goto done; }
+                    } else {
+                        int ok = (w->krc == 1u) ? s1_val_eq_scalar_vs_rc(nb->key, na->key)
+                                                : s1_val_eq_scalar_vs_rc(na->key, nb->key);
+                        if (!ok) { res = 0; goto done; }
+                    }
+                }
+                if (f->child_id == 1) {
+                    if (!s1_f64_bits_eq(na->val, nb->val)) { res = 0; goto done; }
+                } else if (f->child_id == -1) {
+                    if (na->val != nb->val && !s1_val_eq(na->val, nb->val)) { res = 0; goto done; }
+                } else if (f->child_id >= 2) {
+                    ca = na->val; cb = nb->val; cid = f->child_id; have_pair = 1; break;
+                } else if (na->val != nb->val) {
+                    if (w->vrc == 3u) {
+                        if (!s1_val_eq(na->val, nb->val)) { res = 0; goto done; }
+                    } else if (w->vrc == 0u) {
+                        if (!s1_scalar_eq(na->val, nb->val)) { res = 0; goto done; }
+                    } else {
+                        int ok = (w->vrc == 1u) ? s1_val_eq_scalar_vs_rc(nb->val, na->val)
+                                                : s1_val_eq_scalar_vs_rc(na->val, nb->val);
+                        if (!ok) { res = 0; goto done; }
+                    }
+                }
+            }
+            continue;
+        }
+    }
+done:
+    for (size_t i = 0u; i < sp; ++i) {
+        if (stk[i].kind == 3u && stk[i].walk != NULL) {
+            s1_map_walk_free(stk[i].walk);
+        }
+    }
+    if (stk != inl_stk) free(stk);
+    return res;
+}
+
+int64_t s1_tagged_eq_desc(int64_t tl, int64_t pl, int64_t tr, int64_t pr, int64_t desc_ptr) {
+    if (tl != tr) return 0;
+    const int64_t *desc = (const int64_t *)(uintptr_t)desc_ptr;
+    if (desc == NULL || desc[0] <= 0) return s1_scalar_eq(pl, pr) ? 1 : 0;
+    int64_t off = desc[1];
+    if (desc[off] != 4) return s1_scalar_eq(pl, pr) ? 1 : 0;
+    int64_t nent = desc[off + 1];
+    for (int64_t k = 0; k < nent; ++k) {
+        if (desc[off + 2 + k * 2] == tl) {
+            int64_t pid = desc[off + 3 + k * 2];
+            if (pid == 1) return s1_f64_bits_eq(pl, pr) ? 1 : 0;
+            if (pid == -1) return (pl == pr || (pl != 0 && pr != 0 && s1_val_eq(pl, pr))) ? 1 : 0;
+            if (pid >= 2) return s1_val_eq_desc_id(pl, pr, desc, pid) ? 1 : 0;
+            return s1_scalar_eq(pl, pr) ? 1 : 0;
+        }
+    }
+    return s1_scalar_eq(pl, pr) ? 1 : 0;
+}
+
 int64_t s1_str_starts_with(int64_t s_ptr, int64_t p_ptr) {
     const S1Str *s = s1_as_str(s_ptr), *p = s1_as_str(p_ptr);
     if (p->len < 0 || s->len < 0 || p->len > s->len) return 0;
@@ -14243,7 +14421,7 @@ static int64_t s1_zset_insert_rc(int64_t z_ptr, int64_t k, int64_t w, int k_is_r
 int64_t s1_zset_from_arr(int64_t arr_ptr) {
     const S1Arr *a = arr_ptr != 0 ? (const S1Arr *)(uintptr_t)arr_ptr : g_empty_arr_ptr;
     int64_t m = 0;
-    if (!s1_arr_elem_rc(a)) return s1_zset_track(m);
+    if (!s1_arr_elem_rc(a)) return m;
     for (int64_t i = 0; i < a->len; ++i) {
         int64_t item = s1_arr_at(a, i);
         if (item != 0) {
@@ -14266,7 +14444,7 @@ int64_t s1_zset_from_arr(int64_t arr_ptr) {
             }
         }
     }
-    return s1_zset_track(m);
+    return m;
 }
 
 static void s1_nf_collect_pairs(
@@ -14751,9 +14929,9 @@ static int64_t s1_zset_insert_with_kind(int64_t z_ptr, int64_t k, int64_t w, int
     int64_t nw = s1_int_add_slow(old_w, w);
     if (prev.tag == 0) s1_int_drop(old_w);
     if (z_ptr) s1_rc_dup(z_ptr);
-    if (nw == 0) return s1_zset_track(s1_map_remove(z_ptr, k, kkind));
+    if (nw == 0) return s1_map_remove(z_ptr, k, kkind);
     s1_dup_elem(k, (uint32_t)krc);
-    return s1_zset_track(s1_map_set_rc(z_ptr, k, nw, kkind, krc));
+    return s1_map_set_rc(z_ptr, k, nw, kkind, krc);
 }
 
 static int64_t s1_zset_insert_rc(int64_t z_ptr, int64_t k, int64_t w, int k_is_rc) {
@@ -14789,7 +14967,7 @@ int64_t s1_zset_negate(int64_t z_ptr) {
     if (z_ptr == 0) return 0;
     int64_t kkind = s1_zset_kkind(z_ptr, 0);
     int64_t krc = (kkind != 0) ? 1 : 0;
-    return s1_zset_track(s1_zset_neg_rec((const S1MapNode *)(uintptr_t)z_ptr, 0, kkind, krc));
+    return s1_zset_neg_rec((const S1MapNode *)(uintptr_t)z_ptr, 0, kkind, krc);
 }
 
 static int64_t s1_zset_add_rec(const S1MapNode *n, int64_t acc, int k_is_rc) {
@@ -14806,7 +14984,7 @@ int64_t s1_zset_add(int64_t a_ptr, int64_t b_ptr) {
     s1_rc_dup(a_ptr);
     const S1MapNode *bn = (const S1MapNode *)(uintptr_t)b_ptr;
     int k_is_rc = (s1_m_flags(bn) & 1u) != 0u ? 1 : 0;
-    return s1_zset_track(s1_zset_add_rec(bn, a_ptr, k_is_rc));
+    return s1_zset_add_rec(bn, a_ptr, k_is_rc);
 }
 
 static int64_t s1_zset_dist_rec(const S1MapNode *n, int64_t acc, int64_t kkind, int64_t krc) {
@@ -14823,7 +15001,7 @@ int64_t s1_zset_distinct(int64_t z_ptr) {
     if (z_ptr == 0) return 0;
     int64_t kkind = s1_zset_kkind(z_ptr, 0);
     int64_t krc = (kkind != 0) ? 1 : 0;
-    return s1_zset_track(s1_zset_dist_rec((const S1MapNode *)(uintptr_t)z_ptr, 0, kkind, krc));
+    return s1_zset_dist_rec((const S1MapNode *)(uintptr_t)z_ptr, 0, kkind, krc);
 }
 
 int64_t s1_zset_insert_triple(int64_t z_ptr, int64_t tup_ptr) {
@@ -14894,9 +15072,7 @@ int64_t s1_zset_filter(int64_t z_ptr, int64_t pred_tag, int64_t param) {
     int64_t krc = (kkind != 0) ? 1 : 0;
     int kv_krc = 0, kv_vrc = 0;
     s1_zset_kv_rc_flags(z_ptr, kkind, &kv_krc, &kv_vrc);
-    return s1_zset_track(
-        s1_zset_filter_rec((const S1MapNode *)(uintptr_t)z_ptr, 0, kkind, krc, kv_krc, kv_vrc, pred_tag, param)
-    );
+    return s1_zset_filter_rec((const S1MapNode *)(uintptr_t)z_ptr, 0, kkind, krc, kv_krc, kv_vrc, pred_tag, param);
 }
 
 static int64_t s1_zset_map_rec(
@@ -14934,9 +15110,7 @@ int64_t s1_zset_map(int64_t z_ptr, int64_t map_tag, int64_t param) {
     int64_t kkind = s1_zset_kkind(z_ptr, 0);
     int kv_krc = 0, kv_vrc = 0;
     s1_zset_kv_rc_flags(z_ptr, kkind, &kv_krc, &kv_vrc);
-    return s1_zset_track(
-        s1_zset_map_rec((const S1MapNode *)(uintptr_t)z_ptr, 0, kkind, kv_krc, kv_vrc, map_tag, param)
-    );
+    return s1_zset_map_rec((const S1MapNode *)(uintptr_t)z_ptr, 0, kkind, kv_krc, kv_vrc, map_tag, param);
 }
 
 static void s1_zset_collect_triples(
