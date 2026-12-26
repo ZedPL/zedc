@@ -1,0 +1,484 @@
+//! Architecture-neutral union-typed `O(k)` symbolic parallel-copy and edge-transfer verification core shared
+//! by `zed/backend/x64_full/par_copy_verify.zed` and `zed/backend/arm64_full/phi_moves_verify.zed`.
+//!
+//! Pure module (`PortCaps = []`, zero imports). Models storage locations (`MoveLoc`) and symbolic cell values
+//! (`SymVal`) using compiler-checked Zed union types, enforces fail-closed live-through preservation
+//! (refusing any live-through overwrite unless it is a self-move), rejects unaligned or overlapping 8-byte
+//! stack slots (`[off, off + 8)`), and provides an `O(N)` bucketed live-through table builder for CFG edges.
+
+PortCaps = [];
+
+/// Typed machine move location (GPR, XMM/FP vector reg, 8-byte stack slot, immediate, flags, or invalid).
+type MoveLoc = #gpr(int) | #vec(int) | #slot(int) | #imm(int) | #flags | #badLoc;
+
+/// Typed symbolic value stored in one machine location cell during edge-transfer verification.
+type SymVal = #initGpr(int)
+    | #initVec(int)
+    | #initSlot(int)
+    | #initFlags
+    | #constVal(int)
+    | #uninit
+    | #clobbered;
+
+/// Fail-closed verification error union returned by parallel-copy and phi-move verifiers.
+type MoveVerifyErr = #err(Utf8String);
+
+/// Architecture register limits and scratch-register policy parameterized per backend (`x64` / `arm64`).
+struct MoveArch {
+    gpr_max: int,
+    vec_max: int,
+    forbid_gpr_a: int,
+    forbid_gpr_b: int,
+    scratch_locs: [MoveLoc],
+    aux_scratch_locs: [MoveLoc],
+    allow_aux_scratch: bool,
+}
+
+/// Symbolic machine state stepped across decoded edge-transfer moves or machine instructions.
+struct SymState {
+    locs: [MoveLoc],
+    vals: [SymVal],
+    idx_of: Map(int, int),
+    slot_offs: [int],
+    touched: [int],
+    err: Utf8String,
+}
+
+/// Validated edge specification pairing destination key set with initial symbolic state.
+struct MoveSpec { dst_set: Map(int, int), st: SymState }
+
+/// Packed per-edge live-through location table built in `O(N)` via bucketed interval expiration.
+struct EdgeLiveTable { starts: [int], lens: [int], locs: [MoveLoc] }
+
+/// Looks up integer key [k] in [m], returning [def] when absent.
+local mget(m: Map(int, int), k: int, def: int) -> int = m.get(k) else #notFound -> @sentinel def;
+
+/// Bounds-checked integer array read returning [def] when [i] is out of bounds.
+arr_gi(xs: [int], i: int, def: int) -> int = if i >= 0 && i < xs.len then xs[i] else def;
+
+/// Bounds-checked integer array write preserving `RC=1` ownership.
+arr_si(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len then xs.set(i, v) else xs;
+
+/// Allocates a flat integer array of length [n] filled with [v].
+arr_fill(n: int, v: int) -> [int] = for _ in 0..<n { v };
+
+/// Encodes any signed integer bijectively onto non-negative integers via ZigZag mapping.
+local zigzag(x: int) -> int = if x >= 0 then x * 2 else -x * 2 - 1;
+
+/// Returns `true` iff 8-byte stack slots `[a, a + 8)` and `[b, b + 8)` overlap at distinct offsets.
+slots_overlap(a: int, b: int) -> bool = a != b && a < b + 8 && b < a + 8;
+
+/// Returns `true` iff stack byte offset [off] is strictly 8-byte aligned (`(off & 7) == 0`).
+is_slot_aligned8(off: int) -> bool = bitAnd(off, 7) == 0;
+
+/// Returns `true` iff [a] and [b] denote the exact same [MoveLoc].
+move_loc_eq(a: MoveLoc, b: MoveLoc) -> bool = match a {
+    #gpr(ra) -> match b { #gpr(rb) -> ra == rb, _ -> false },
+    #vec(va) -> match b { #vec(vb) -> va == vb, _ -> false },
+    #slot(sa) -> match b { #slot(sb) -> sa == sb, _ -> false },
+    #imm(ia) -> match b { #imm(ib) -> ia == ib, _ -> false },
+    #flags -> b is #flags,
+    #badLoc -> b is #badLoc,
+};
+
+/// Returns `true` iff [a] and [b] represent the exact same symbolic value.
+sym_val_eq(a: SymVal, b: SymVal) -> bool = match a {
+    #initGpr(ra) -> match b { #initGpr(rb) -> ra == rb, _ -> false },
+    #initVec(va) -> match b { #initVec(vb) -> va == vb, _ -> false },
+    #initSlot(sa) -> match b { #initSlot(sb) -> sa == sb, _ -> false },
+    #initFlags -> b is #initFlags,
+    #constVal(ca) -> match b { #constVal(cb) -> ca == cb, _ -> false },
+    #uninit -> b is #uninit,
+    #clobbered -> b is #clobbered,
+};
+
+/// Maps a [MoveLoc] to its exact initial symbolic value (or `#constVal` for immediates).
+loc_to_init_sym(loc: MoveLoc) -> SymVal = match loc {
+    #gpr(r) -> #initGpr(r),
+    #vec(r) -> #initVec(r),
+    #slot(off) -> #initSlot(off),
+    #imm(v) -> #constVal(v),
+    #flags -> #initFlags,
+    #badLoc -> #uninit,
+};
+
+/// Maps a storage [MoveLoc] injectively onto a non-negative map lookup key, or `-1` for `#imm`/`#badLoc`.
+local loc_map_key(arch: MoveArch, loc: MoveLoc) -> int = match loc {
+    #gpr(r) -> if r >= 0 && r <= arch.gpr_max then r else -1,
+    #vec(r) -> if r >= 0 && r <= arch.vec_max then 32 + r else -1,
+    #flags -> 64,
+    #slot(off) -> 128 + zigzag(off),
+    _ -> -1,
+};
+
+/// Returns `true` iff [loc] is a valid writable storage destination under [arch] (8-byte aligned slots).
+is_valid_dst(arch: MoveArch, loc: MoveLoc) -> bool = match loc {
+    #gpr(r) -> r >= 0 && r <= arch.gpr_max && r != arch.forbid_gpr_a && r != arch.forbid_gpr_b,
+    #vec(r) -> r >= 0 && r <= arch.vec_max,
+    #slot(off) -> is_slot_aligned8(off),
+    _ -> false,
+};
+
+/// Returns `true` iff [loc] is a valid source operand under [arch] (storage or immediate, excluding
+/// `#flags`).
+is_valid_src(arch: MoveArch, loc: MoveLoc) -> bool = match loc {
+    #gpr(r) -> r >= 0 && r <= arch.gpr_max,
+    #vec(r) -> r >= 0 && r <= arch.vec_max,
+    #slot(off) -> is_slot_aligned8(off),
+    #imm(_) -> true,
+    _ -> false,
+};
+
+/// Returns `true` iff [loc] is a valid live-through storage location under [arch] (including `#flags`).
+is_valid_live(arch: MoveArch, loc: MoveLoc) -> bool = match loc {
+    #gpr(r) -> r >= 0 && r <= arch.gpr_max,
+    #vec(r) -> r >= 0 && r <= arch.vec_max,
+    #slot(off) -> is_slot_aligned8(off),
+    #flags -> true,
+    _ -> false,
+};
+
+/// Returns `true` iff [off] overlaps any distinct stack offset already recorded in [offs].
+local has_slot_overlap(offs: [int], off: int) -> bool = loop j {
+    initial .hit = false;
+    while j < offs.len && !hit;
+    if slots_overlap(arr_gi(offs, j, off), off) {
+        hit' = true;
+    };
+}.hit;
+
+/// Validates and records a `#slot(off)` into [offs] (no-op for non-slots), rejecting misaligned/overlapping
+/// slots.
+local track_slot(offs: [int], loc: MoveLoc) -> ([int], bool) = match loc {
+    #slot(off) -> if !is_slot_aligned8(off) || has_slot_overlap(offs, off) { (offs, false) } else {
+        seen = loop j {
+            initial .hit = false;
+            while j < offs.len && !hit;
+            if arr_gi(offs, j, off + 1) == off {
+                hit' = true;
+            };
+        }.hit;
+        (if seen then offs else offs.push(off), true)
+    },
+    _ -> (offs, true),
+};
+
+/// Returns `true` iff [loc] appears in [list].
+local loc_in_list(list: [MoveLoc], loc: MoveLoc) -> bool = loop j {
+    initial .hit = false;
+    while j < list.len && !hit;
+    if move_loc_eq(list[j], loc) {
+        hit' = true;
+    };
+}.hit;
+
+/// Returns `true` iff [loc] is an authorized scratch register under [arch].
+is_allowed_scratch(arch: MoveArch, loc: MoveLoc) -> bool = loc_in_list(arch.scratch_locs, loc)
+    || arch.allow_aux_scratch && loc_in_list(arch.aux_scratch_locs, loc);
+
+/// Peeks the current [SymVal] of storage location [loc] in [st] without mutating state.
+sym_peek(st: SymState, arch: MoveArch, loc: MoveLoc) -> SymVal {
+    k = loc_map_key(arch, loc);
+    if k < 0 { #uninit } else {
+        cid = mget(st.idx_of, k, -1);
+        if cid >= 0 && cid < st.vals.len then st.vals[cid] else loc_to_init_sym(loc)
+    }
+}
+
+/// Reads the symbolic value at [loc], returning `(val, ok)` and failing closed on `#uninit`, `#clobbered`,
+/// invalid registers, or unaligned/overlapping stack slots.
+sym_read(st: SymState, arch: MoveArch, loc: MoveLoc) -> (SymVal, bool) {
+    slot_bad = match loc {
+        #slot(off) -> !is_slot_aligned8(off) || has_slot_overlap(st.slot_offs, off),
+        _ -> false,
+    };
+    k = loc_map_key(arch, loc);
+    if slot_bad || k < 0 { (#uninit, false) } else {
+        v = sym_peek(st, arch, loc);
+        ok = match v { #uninit -> false, #clobbered -> false, _ -> true };
+        (v, ok)
+    }
+}
+
+/// Writes [val] into [loc] in [st], recording touched cell ID and failing closed on forbidden registers or
+/// unaligned/overlapping stack slots.
+sym_write(st: SymState, arch: MoveArch, loc: MoveLoc, val: SymVal) -> SymState {
+    can_write = match loc { #flags -> true, _ -> is_valid_dst(arch, loc) };
+    if !can_write { st with { err = "edge transfer writes forbidden or invalid location" } } else {
+        (offs1, slot_ok) = track_slot(st.slot_offs, loc);
+        if !slot_ok { st with { err = "edge transfer writes unaligned or overlapping stack slot" } } else {
+            k = loc_map_key(arch, loc);
+            cid = mget(st.idx_of, k, -1);
+            if cid >= 0 && cid < st.vals.len {
+                st with { vals = st.vals.set(cid, val), slot_offs = offs1, touched = st.touched.push(cid) }
+            } else {
+                nid = st.locs.len;
+                st with {
+                    locs = st.locs.push(loc),
+                    vals = st.vals.push(val),
+                    idx_of = st.idx_of.set(k, nid),
+                    slot_offs = offs1,
+                    touched = st.touched.push(nid),
+                }
+            }
+        }
+    }
+}
+
+/// Copies the symbolic value from storage [src] to writable [dst], failing closed on invalid/uninit reads.
+sym_copy(st: SymState, arch: MoveArch, dst: MoveLoc, src: MoveLoc) -> SymState {
+    (v, ok) = sym_read(st, arch, src);
+    if !ok { st with { err = "edge move reads uninitialized, clobbered, or overlapping location" } } else {
+        sym_write(st, arch, dst, v)
+    }
+}
+
+/// Seeds unused scratch locations from [sc_list] into `(locs, vals, idx_of)` as `#uninit`.
+local seed_uninit_scratches(
+    arch: MoveArch,
+    used: Map(int, int),
+    sc_list: [MoveLoc],
+    locs0: [MoveLoc],
+    vals0: [SymVal],
+    idx0: Map(int, int),
+) -> ([MoveLoc], [SymVal], Map(int, int)) {
+    res = loop j {
+        initial .ls = locs0;
+        initial .vs = vals0;
+        initial .ix = idx0;
+        while j < sc_list.len;
+        sl = sc_list[j];
+        sk = loc_map_key(arch, sl);
+        if sk >= 0 && !used.contains(sk) && !ix.contains(sk) {
+            nid = ls.len;
+            ls*.push(sl);
+            vs*.push(#uninit);
+            ix*.set(sk, nid);
+        };
+    };
+    (res.ls, res.vs, res.ix)
+}
+
+/// Validates `(dsts <- srcs)` and [live_through] (rejecting duplicate dsts, unaligned/overlapping stack
+/// slots, and ANY live-through overwrite unless it is a self-move) and seeds unused scratch registers.
+init_move_spec(arch: MoveArch, dsts: [MoveLoc], srcs: [MoveLoc], live_through: [MoveLoc]) -> MoveSpec {
+    empty_st = SymState(locs: [], vals: [], idx_of: Map(), slot_offs: [], touched: [], err: "");
+    if dsts.len != srcs.len {
+        MoveSpec(dst_set: Map(), st: empty_st with { err = "edge spec dsts/srcs length mismatch" })
+    } else {
+        sp = loop j {
+            initial .ds: Map(int, int) = Map();
+            initial .used: Map(int, int) = Map();
+            initial .offs: [int] = [];
+            initial .err = "";
+            while j < dsts.len && err.byte_len == 0;
+            (d, s) = (dsts[j], srcs[j]);
+            dk = loc_map_key(arch, d);
+            (offs1, d_sl_ok) = track_slot(offs, d);
+            (offs2, s_sl_ok) = if d_sl_ok then track_slot(offs1, s) else (offs1, false);
+            if !is_valid_dst(arch, d) || dk < 0 {
+                err' = "invalid, reserved, or unaligned destination location";
+            } else if ds.contains(dk) {
+                err' = "duplicate destination in parallel-copy spec";
+            } else if !is_valid_src(arch, s) {
+                err' = "invalid or unaligned source location in parallel-copy spec";
+            } else if !d_sl_ok || !s_sl_ok {
+                err' = "overlapping stack slots in parallel-copy spec";
+            } else {
+                ds*.set(dk, j);
+                offs' = offs2;
+                sk = loc_map_key(arch, s);
+                if sk >= 0 {
+                    used*.set(sk, 1);
+                };
+            };
+        };
+        lt = loop j {
+            initial .used = sp.used;
+            initial .offs = sp.offs;
+            initial .err = sp.err;
+            while j < live_through.len && err.byte_len == 0;
+            lv = live_through[j];
+            lk = loc_map_key(arch, lv);
+            (offs1, l_sl_ok) = track_slot(offs, lv);
+            if !is_valid_live(arch, lv) || lk < 0 {
+                err' = "invalid or unaligned live-through location";
+            } else if !l_sl_ok {
+                err' = "overlapping stack slot in live-through set";
+            } else if sp.ds.contains(lk) {
+                dj = mget(sp.ds, lk, -1);
+                if dj < 0 || dj >= srcs.len || !move_loc_eq(dsts[dj], srcs[dj]) {
+                    err' = "live-through location overwritten by parallel-copy destination";
+                } else {
+                    used*.set(lk, 1);
+                    offs' = offs1;
+                };
+            } else {
+                used*.set(lk, 1);
+                offs' = offs1;
+            };
+        };
+        (ls1, vs1, ix1) = seed_uninit_scratches(arch, lt.used, arch.scratch_locs, [], [], Map());
+        (ls2, vs2, ix2) = seed_uninit_scratches(arch, lt.used, arch.aux_scratch_locs, ls1, vs1, ix1);
+        MoveSpec(
+            dst_set: sp.ds,
+            st: SymState(locs: ls2, vals: vs2, idx_of: ix2, slot_offs: lt.offs, touched: [], err: lt.err),
+        )
+    }
+}
+
+/// Checks exact destination values, UNCONDITIONAL live-through/Flags preservation (never skipping `dst_set`),
+/// and zero stray non-scratch clobbers.
+check_move_post(
+    arch: MoveArch,
+    dsts: [MoveLoc],
+    srcs: [MoveLoc],
+    live_through: [MoveLoc],
+    dst_set: Map(int, int),
+    st: SymState,
+) -> #ok | MoveVerifyErr {
+    d_err = loop j {
+        initial .e = "";
+        while j < dsts.len && e.byte_len == 0;
+        if !sym_val_eq(sym_peek(st, arch, dsts[j]), loc_to_init_sym(srcs[j])) {
+            e' = "destination does not hold exact initial symbolic source value";
+        };
+    }.e;
+    if d_err.byte_len > 0 { #err(d_err) } else {
+        l_err = loop j {
+            initial .e = "";
+            while j < live_through.len && e.byte_len == 0;
+            lv = live_through[j];
+            if !sym_val_eq(sym_peek(st, arch, lv), loc_to_init_sym(lv)) {
+                e' = if lv is #flags { "live-through flags clobbered by edge transfer" } else {
+                    "live-through location clobbered by edge transfer"
+                };
+            };
+        }.e;
+        if l_err.byte_len > 0 { #err(l_err) } else {
+            t_err = loop j {
+                initial .e = "";
+                while j < st.touched.len && e.byte_len == 0;
+                cid = arr_gi(st.touched, j, -1);
+                if cid >= 0 && cid < st.locs.len {
+                    loc = st.locs[cid];
+                    tk = loc_map_key(arch, loc);
+                    if tk >= 0
+                        && !dst_set.contains(tk)
+                        && !is_allowed_scratch(arch, loc)
+                        && !(loc is #flags)
+                        && !sym_val_eq(st.vals[cid], loc_to_init_sym(loc)) {
+                        e' = "non-destination non-scratch location clobbered";
+                    };
+                };
+            }.e;
+            if t_err.byte_len > 0 then #err(t_err) else #ok
+        }
+    }
+}
+
+/// Removes all vregs in expiry bucket [head] from active set `(act, act_len, act_pos)` in `O(1)` per vreg.
+local expire_bucket(act: [int], act_len: int, act_pos: [int], exp_next: [int], head: int) -> (
+    [int],
+    int,
+    [int],
+) {
+    res = loop {
+        initial .a = act;
+        initial .al = act_len;
+        initial .ap = act_pos;
+        initial cur = head;
+        while cur >= 0;
+        pos = arr_gi(ap, cur, -1);
+        if pos >= 0 && pos < al {
+            last_idx = al - 1;
+            last_v = arr_gi(a, last_idx, -1);
+            a' = if pos != last_idx then arr_si(a, pos, last_v) else a;
+            ap1 = if pos != last_idx then arr_si(ap, last_v, pos) else ap;
+            (al', ap') = (last_idx, arr_si(ap1, cur, -1));
+        };
+        cur' = arr_gi(exp_next, cur, -1);
+    };
+    (res.a, res.al, res.ap)
+}
+
+/// Appends all active live-through [MoveLoc]s at terminator [i] targeting [tgt_start] onto [out_locs].
+local append_edge_live_locs(
+    vreg_locs: [MoveLoc],
+    live_end: [int],
+    act: [int],
+    act_len: int,
+    i: int,
+    tgt_start: int,
+    out_locs: [MoveLoc],
+) -> [MoveLoc] = loop k {
+    initial .out = out_locs;
+    while k < act_len;
+    v = arr_gi(act, k, -1);
+    if v >= 0 && v < vreg_locs.len {
+        ev = arr_gi(live_end, v, -1);
+        keep = if tgt_start > i then v < i && ev >= tgt_start else v < tgt_start && ev >= i;
+        if keep {
+            out*.push(vreg_locs[v]);
+        };
+    };
+}.out;
+
+/// Builds per-edge live-through location slices for all [num_edges] CFG edges in a single `O(N)` bucketed
+/// sweep over `0..<vreg_locs.len`.
+build_edge_live_table(
+    vreg_locs: [MoveLoc],
+    live_end: [int],
+    num_edges: int,
+    term_edge_head: [int],
+    edge_next: [int],
+    edge_tgt_start: [int],
+) -> EdgeLiveTable {
+    n = vreg_locs.len;
+    exp = loop v {
+        initial .eh = arr_fill(n, -1);
+        initial .en = arr_fill(n, -1);
+        while v < n;
+        ev = arr_gi(live_end, v, -1);
+        if !(vreg_locs[v] is #badLoc) && !(vreg_locs[v] is #imm(_)) && ev >= v && ev < n {
+            (en', eh') = (arr_si(en, v, arr_gi(eh, ev, -1)), arr_si(eh, ev, v));
+        };
+    };
+    sw = loop i {
+        initial .act = arr_fill(n, -1);
+        initial .al = 0;
+        initial .ap = arr_fill(n, -1);
+        initial .starts = arr_fill(num_edges, 0);
+        initial .lens = arr_fill(num_edges, 0);
+        initial .locs: [MoveLoc] = [];
+        while i < n;
+        ed = loop {
+            initial .st = starts;
+            initial .ln = lens;
+            initial .ls = locs;
+            initial e = arr_gi(term_edge_head, i, -1);
+            while e >= 0;
+            s0 = ls.len;
+            ls1 = append_edge_live_locs(vreg_locs, live_end, act, al, i, arr_gi(edge_tgt_start, e, 0), ls);
+            (st', ln', ls', e') = (
+                arr_si(st, e, s0),
+                arr_si(ln, e, ls1.len - s0),
+                ls1,
+                arr_gi(edge_next, e, -1),
+            );
+        };
+        (starts', lens', locs') = (ed.st, ed.ln, ed.ls);
+        ev = arr_gi(live_end, i, -1);
+        (a1, al1, ap1) = if !(vreg_locs[i] is #badLoc) && !(vreg_locs[i] is #imm(_)) && ev >= i && ev < n {
+            (arr_si(act, al, i), al + 1, arr_si(ap, i, al))
+        } else { (act, al, ap) };
+        (act', al', ap') = expire_bucket(a1, al1, ap1, exp.en, arr_gi(exp.eh, i, -1));
+    };
+    EdgeLiveTable(starts: sw.starts, lens: sw.lens, locs: sw.locs)
+}
+
+/// Extracts the live-through [MoveLoc] slice for edge [edge_id] from [tbl].
+edge_live_slice(tbl: EdgeLiveTable, edge_id: int) -> [MoveLoc] {
+    (st, ln) = (arr_gi(tbl.starts, edge_id, 0), arr_gi(tbl.lens, edge_id, 0));
+    if ln <= 0 || st < 0 || st + ln > tbl.locs.len then [] else tbl.locs.slice(st, st + ln)
+}

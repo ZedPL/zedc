@@ -1,79 +1,96 @@
 //! `O(k)` symbolic parallel-move and edge-transfer verifier for `zed/backend/arm64_full/phi_moves.zed`.
 //!
-//! Pure module (`PortCaps = []`). Models every AArch64 machine location (`x0..=x30`, `d0..=d31`, stack spill
-//! slots, immediates, and `NZCV` flags) holding an exact symbolic value ID before edge transfer. Enforces
-//! strict `x16`/`x17` (GPR) and `d30`/`d31` (FP) scratch discipline, live-through preservation, exact cycle
-//! breaking, and zero reads from uninitialized or clobbered scratch locations across both `SeqMoves`
-//! schedules and encoded 32-bit AArch64 instruction word streams.
+//! Pure module (`PortCaps = []`). Built on the shared union-typed core (`x64_full.par_copy_sym`), modeling
+//! `MoveLoc` (`#gpr`, `#vec`, `#slot`, `#imm`, `#flags`) and `SymVal` with exhaustive pattern matching.
+//! Enforces strict `x16`/`x17` (GPR) and `d30`/`d31` (FP) scratch discipline, unconditional live-through
+//! preservation (refusing live-through overwrites unless moved to self), 8-byte aligned non-overlapping stack
+//! slots, exact cycle breaking, and zero uninitialized scratch reads across both `SeqMoves` and 32-bit
+//! AArch64 instruction word streams.
 
 PortCaps = [];
 
 import arm64_full.consts.{A64_ENC, A64_OP, A64_REG, DEC_CTRL, DEC_FP, DEC_IMM, DEC_MEM, DEC_REG};
-import arm64_full.ir_consts.{IR_LIMIT};
-import arm64_full.isa_tiers.{gi};
+import arm64_full.ir_consts.{IR_LIMIT, IR_OP, IR_RC};
 import arm64_full.phi_moves.{SeqMoves};
+import x64_full.par_copy_sym.{
+    EdgeLiveTable,
+    MoveArch,
+    MoveLoc,
+    MoveVerifyErr,
+    SymState,
+    arr_fill,
+    arr_gi,
+    arr_si,
+    build_edge_live_table,
+    check_move_post,
+    edge_live_slice,
+    init_move_spec,
+    is_valid_dst,
+    sym_copy,
+    sym_read,
+    sym_write,
+};
 
-/// Fail-closed diagnostic payload returned by ARM64 symbolic phi-move verification.
-struct A64VerifyErr { msg: Utf8String }
+local fill_i(n: int, v: int) -> [int] = arr_fill(n, v);
 
-/// AArch64 machine location kind tags (`Gpr`, `Fp`, `SpillSlot`, `Imm`, `Flags`).
-A64_LOC = { #gpr <-> 0, #fp <-> 1, #spill <-> 2, #imm <-> 3, #flags <-> 4 };
+local gi(xs: [int], i: int, d: int) -> int = arr_gi(xs, i, d);
 
-/// AArch64 machine location descriptor (`x0..=x30`, `d0..=d31`, `SpillSlot(off)`, `Imm(v)`, `Flags`).
-struct A64Loc { kind: int, val: int }
+local set_i(xs: [int], i: int, v: int) -> [int] = arr_si(xs, i, v);
 
-/// Symbolic value kinds tracked per canonical AArch64 location key.
-local SYM_K = { #init -> 0, #imm -> 1, #uninit -> 2, #clobbered -> 3 };
+/// Typed AArch64 machine move location alias (`#gpr | #vec | #slot | #imm | #flags | #badLoc`).
+type A64Loc = MoveLoc;
 
-/// Disjoint canonical integer key namespaces for GPR (`0..30`), FP (`32..63`), `Flags` (`64`), spills.
-local KEY_K = { #fp_base -> 32, #flags -> 64, #spill_base -> 128, #bad -> -1, #u16_mask -> 65535 };
+/// Fail-closed verification error union (`#err(Utf8String)`).
+type A64VerifyErr = MoveVerifyErr;
+
+/// 16-bit lane mask used by `MOVK` symbolic updates.
+local U16_MASK = 65535;
 
 /// Decoded edge-transfer AArch64 instruction fields (`op == -1` on invalid/unsupported encoding).
 local struct EdgeOp { op: int, rd: int, rn: int, rm: int, imm: int, shift: int }
 
-/// Mutable symbolic interpreter state stepped across AArch64 phi moves or machine words.
-local struct A64SymSt { vk: Map(int, int), vv: Map(int, int), touched: [int], err: Utf8String }
+/// Constructs the canonical AArch64 [MoveArch] (`x0..=x30` GPR, `d0..=d31` FP, `x16`/`d31` cycle scratch, and
+/// `x17`/`d30` mem-to-mem temp enabled when [allow_mem_tmp] is `true`).
+local a64_arch(allow_mem_tmp: bool) -> MoveArch = MoveArch(
+    gpr_max: A64_REG[#lr],
+    vec_max: A64_REG[#fp_scratch2],
+    forbid_gpr_a: -1,
+    forbid_gpr_b: -1,
+    scratch_locs: [#gpr(A64_REG[#x16]), #vec(A64_REG[#fp_scratch2])],
+    aux_scratch_locs: [#gpr(A64_REG[#x17]), #vec(A64_REG[#fp_scratch1])],
+    allow_aux_scratch: allow_mem_tmp,
+);
 
 /// Constructs an AArch64 GPR location (`x0..=x30`).
-a64_loc_gpr(r: int) -> A64Loc = A64Loc(kind: A64_LOC[#gpr], val: r);
+a64_loc_gpr(r: int) -> A64Loc = #gpr(r);
 
 /// Constructs an AArch64 FP/SIMD `D`-register location (`d0..=d31`).
-a64_loc_fp(r: int) -> A64Loc = A64Loc(kind: A64_LOC[#fp], val: r);
+a64_loc_fp(r: int) -> A64Loc = #vec(r);
 
-/// Constructs an `sp`-relative stack spill slot location (`[sp + off]`).
-a64_loc_spill(off: int) -> A64Loc = A64Loc(kind: A64_LOC[#spill], val: off);
+/// Constructs an `sp`-relative 8-byte stack spill slot location (`[sp + off]`).
+a64_loc_spill(off: int) -> A64Loc = #slot(off);
 
 /// Constructs an immediate constant source value (`Imm(v)`).
-a64_loc_imm(v: int) -> A64Loc = A64Loc(kind: A64_LOC[#imm], val: v);
+a64_loc_imm(v: int) -> A64Loc = #imm(v);
 
 /// Constructs the architectural `NZCV` flags location (folded branch condition state).
-a64_loc_flags() -> A64Loc = A64Loc(kind: A64_LOC[#flags], val: 0);
+a64_loc_flags() -> A64Loc = #flags;
 
 /// Converts a `lower_ops.zed` location code (`0..31` reg, `100+slot` spill) into an [A64Loc].
 a64_loc_from_id(spill_base_off: int, loc_id: int, is_fp: bool) -> A64Loc = if loc_id < 0 {
-    A64Loc(kind: KEY_K[#bad], val: loc_id)
-} else if loc_id < IR_LIMIT[#loc_spill_base] {
-    if is_fp then a64_loc_fp(loc_id) else a64_loc_gpr(loc_id)
-} else {
-    off = spill_base_off + (loc_id - IR_LIMIT[#loc_spill_base]) * A64_ENC[#word_bytes];
-    a64_loc_spill(off)
+    #badLoc
+} else if loc_id < IR_LIMIT[#loc_spill_base] { if is_fp then #vec(loc_id) else #gpr(loc_id) } else {
+    #slot(spill_base_off + (loc_id - IR_LIMIT[#loc_spill_base]) * A64_ENC[#word_bytes])
 };
 
-/// Converts a `resolve_parallel_moves` logical location ID (`0..30` GPR, `0..31` FP, `>= 32` spill) to
-/// [A64Loc].
-local seq_loc_to_a64(loc_id: int, is_fp_bank: int) -> A64Loc = if loc_id < 0 {
-    A64Loc(kind: KEY_K[#bad], val: loc_id)
-} else if is_fp_bank != 0 {
-    if loc_id <= A64_REG[#fp_scratch2] then a64_loc_fp(loc_id) else a64_loc_spill(loc_id)
-} else if loc_id <= A64_REG[#lr] { a64_loc_gpr(loc_id) } else if loc_id == A64_REG[#sp] {
-    A64Loc(kind: KEY_K[#bad], val: loc_id)
-} else { a64_loc_spill(loc_id) };
-
-/// Looks up key [k] in [m], returning [def] when absent.
-local mget(m: Map(int, int), k: int, def: int) -> int = m.get(k) else #notFound -> @sentinel def;
-
-/// Bijectively encodes signed [x] onto non-negative integers via ZigZag mapping.
-local zigzag(x: int) -> int = if x >= 0 then x * 2 else -x * 2 - 1;
+/// Converts a `resolve_parallel_moves` logical location ID (`0..30` GPR, `0..31` FP, `>= 32` spill scaled by
+/// 8 bytes) to [A64Loc].
+local seq_loc_to_a64(loc_id: int, is_fp_bank: int) -> A64Loc = if loc_id < 0 { #badLoc } else if is_fp_bank
+    != 0 {
+    if loc_id <= A64_REG[#fp_scratch2] then #vec(loc_id) else #slot(loc_id * A64_ENC[#word_bytes])
+} else if loc_id <= A64_REG[#lr] { #gpr(loc_id) } else if loc_id == A64_REG[#sp] { #badLoc } else {
+    #slot(loc_id * A64_ENC[#word_bytes])
+};
 
 /// Extracts unsigned [width]-bit field starting at bit [shift] of [w].
 local ub(w: int, shift: int, width: int) -> int = bitAnd(shr(w, shift), shl(1, width) - 1);
@@ -84,31 +101,6 @@ local sb(w: int, shift: int, width: int) -> int {
     half = shl(1, width - 1);
     if u >= half then u - shl(1, width) else u
 }
-
-/// Maps a storage [A64Loc] injectively onto a canonical non-negative key, or `-1` if invalid/imm.
-local loc_key(loc: A64Loc) -> int = if loc.kind == A64_LOC[#gpr] {
-    if loc.val >= 0 && loc.val <= A64_REG[#lr] then loc.val else KEY_K[#bad]
-} else if loc.kind == A64_LOC[#fp] {
-    if loc.val >= 0 && loc.val <= A64_REG[#fp_scratch2] then KEY_K[#fp_base] + loc.val else KEY_K[#bad]
-} else if loc.kind == A64_LOC[#flags] { KEY_K[#flags] } else if loc.kind == A64_LOC[#spill] {
-    KEY_K[#spill_base] + zigzag(loc.val)
-} else { KEY_K[#bad] };
-
-/// Returns `true` iff [loc] is a valid writable destination (`x0..=x30`, `d0..=d31`, or `SpillSlot`).
-local is_valid_dst(loc: A64Loc) -> bool = if loc.kind == A64_LOC[#gpr] {
-    loc.val >= 0 && loc.val <= A64_REG[#lr]
-} else if loc.kind == A64_LOC[#fp] { loc.val >= 0 && loc.val <= A64_REG[#fp_scratch2] } else {
-    loc.kind == A64_LOC[#spill]
-};
-
-/// Returns `true` iff [loc] is a valid source operand (`x0..=x30`, `d0..=d31`, `SpillSlot`, or `Imm`).
-local is_valid_src(loc: A64Loc) -> bool = loc.kind != A64_LOC[#flags]
-    && (loc.kind == A64_LOC[#imm] || loc_key(loc) >= 0);
-
-/// Returns `true` iff canonical key [k] is in the allowed scratch set ([allow_mem_tmp] enables `x17`/`d30`).
-local is_scratch_key(k: int, allow_mem_tmp: bool) -> bool = k == A64_REG[#x16]
-    || k == KEY_K[#fp_base] + A64_REG[#fp_scratch2]
-    || allow_mem_tmp && (k == A64_REG[#x17] || k == KEY_K[#fp_base] + A64_REG[#fp_scratch1]);
 
 /// Decodes one 32-bit AArch64 edge-transfer word using canonical `arm64_full.consts` bitfields.
 local dec_a64_edge_word(w: int) -> EdgeOp {
@@ -182,179 +174,33 @@ local dec_a64_edge_word(w: int) -> EdgeOp {
     }
 }
 
-/// Reads symbolic `(kind, val)` at [k], returning `ok = false` if `#uninit` or `#clobbered`.
-local sym_read(st: A64SymSt, k: int) -> (int, int, bool) {
-    kd = mget(st.vk, k, SYM_K[#init]);
-    vl = mget(st.vv, k, k);
-    (kd, vl, kd != SYM_K[#uninit] && kd != SYM_K[#clobbered])
-}
-
-/// Writes symbolic `(kd, vl)` into canonical key [k] and records [k] in `touched`.
-local sym_write(st: A64SymSt, k: int, kd: int, vl: int) -> A64SymSt = A64SymSt(
-    vk: st.vk.set(k, kd),
-    vv: st.vv.set(k, vl),
-    touched: st.touched.push(k),
-    err: st.err,
-);
-
-/// Copies symbolic value from storage key [sk] to [dk], failing closed on uninitialized/clobbered reads.
-local step_copy(st: A64SymSt, dk: int, sk: int) -> A64SymSt {
-    (kd, vl, ok) = sym_read(st, sk);
-    if !ok { st with { err = "arm64 move reads uninitialized or clobbered location" } } else {
-        sym_write(st, dk, kd, vl)
-    }
-}
-
-/// Validates [dsts]/[srcs]/[live_through] and seeds unused `x16`/`x17`/`d30`/`d31` scratch keys with
-/// `#uninit`.
-local init_a64_spec(dsts: [A64Loc], srcs: [A64Loc], live_through: [A64Loc]) -> {
-    dst_set: Map(int, int),
-    st: A64SymSt,
-} {
-    if dsts.len != srcs.len {
-        {
-            .dst_set = Map();
-            .st = A64SymSt(vk: Map(), vv: Map(), touched: [], err: "arm64 dsts/srcs length mismatch");
-        }
-    } else {
-        sp = loop j {
-            initial .ds: Map(int, int) = Map();
-            initial .used: Map(int, int) = Map();
-            initial .err = "";
-            while j < dsts.len && err.byte_len == 0;
-            d = dsts[j];
-            s = srcs[j];
-            dk = loc_key(d);
-            if !is_valid_dst(d) || dk < 0 {
-                err' = "arm64 invalid or reserved destination location";
-            } else if ds.contains(dk) {
-                err' = "arm64 duplicate destination in phi-move spec";
-            } else if !is_valid_src(s) {
-                err' = "arm64 invalid source location in phi-move spec";
-            } else {
-                ds*.set(dk, 1);
-                sk = loc_key(s);
-                if sk >= 0 {
-                    used*.set(sk, 1);
-                };
-            };
-        };
-        lt = loop j {
-            initial .used = sp.used;
-            initial .err = sp.err;
-            while j < live_through.len && err.byte_len == 0;
-            lk = loc_key(live_through[j]);
-            if lk < 0 {
-                err' = "arm64 invalid live-through location";
-            } else {
-                used*.set(lk, 1);
-            };
-        };
-        sc_keys = [
-            A64_REG[#x16],
-            A64_REG[#x17],
-            KEY_K[#fp_base] + A64_REG[#fp_scratch1],
-            KEY_K[#fp_base] + A64_REG[#fp_scratch2],
-        ];
-        sc = loop j {
-            initial .vk: Map(int, int) = Map();
-            initial .vv: Map(int, int) = Map();
-            while j < sc_keys.len;
-            sk = gi(sc_keys, j, -1);
-            if sk >= 0 && !lt.used.contains(sk) {
-                vk*.set(sk, SYM_K[#uninit]);
-                vv*.set(sk, sk);
-            };
-        };
-        {
-            .dst_set = sp.ds;
-            .st = A64SymSt(vk: sc.vk, vv: sc.vv, touched: [], err: lt.err);
-        }
-    }
-}
-
-/// Checks final destination exactness, live-through/Flags preservation, and strict scratch discipline.
-local check_a64_post(
-    dsts: [A64Loc],
-    srcs: [A64Loc],
-    live_through: [A64Loc],
-    dst_set: Map(int, int),
-    st: A64SymSt,
-    allow_mem_tmp: bool,
-) -> #ok | A64VerifyErr {
-    d_err = loop j {
-        initial .e = "";
-        while j < dsts.len && e.byte_len == 0;
-        dk = loc_key(dsts[j]);
-        s = srcs[j];
-        gk = mget(st.vk, dk, SYM_K[#init]);
-        gv = mget(st.vv, dk, dk);
-        ek = if s.kind == A64_LOC[#imm] then SYM_K[#imm] else SYM_K[#init];
-        ev = if s.kind == A64_LOC[#imm] then s.val else loc_key(s);
-        if gk != ek || gv != ev {
-            e' = "arm64 destination does not hold exact initial symbolic source value";
-        };
-    }.e;
-    if d_err.byte_len > 0 { A64VerifyErr(msg: d_err) } else {
-        l_err = loop j {
-            initial .e = "";
-            while j < live_through.len && e.byte_len == 0;
-            lk = loc_key(live_through[j]);
-            if !dst_set.contains(lk) {
-                gk = mget(st.vk, lk, SYM_K[#init]);
-                gv = mget(st.vv, lk, lk);
-                if gk != SYM_K[#init] || gv != lk {
-                    e' = if lk == KEY_K[#flags] {
-                        "arm64 live-through NZCV flags clobbered by edge move"
-                    } else { "arm64 live-through location clobbered by edge move" };
-                };
-            };
-        }.e;
-        if l_err.byte_len > 0 { A64VerifyErr(msg: l_err) } else {
-            t_err = loop j {
-                initial .e = "";
-                while j < st.touched.len && e.byte_len == 0;
-                tk = gi(st.touched, j, -1);
-                if tk >= 0
-                    && !dst_set.contains(tk)
-                    && !is_scratch_key(tk, allow_mem_tmp)
-                    && tk != KEY_K[#flags] {
-                    gk = mget(st.vk, tk, SYM_K[#init]);
-                    gv = mget(st.vv, tk, tk);
-                    if gk != SYM_K[#init] || gv != tk {
-                        e' = "arm64 non-destination non-scratch location clobbered";
-                    };
-                };
-            }.e;
-            if t_err.byte_len > 0 then A64VerifyErr(msg: t_err) else #ok
-        }
-    }
-}
-
 /// Symbolically executes wide-immediate (`MOVZ`/`MOVK`/`MOVN`), flag-clobbering, or `NOP` AArch64 op.
-local step_a64_aux(st: A64SymSt, ins: EdgeOp) -> A64SymSt {
+local step_a64_aux(st: SymState, arch: MoveArch, ins: EdgeOp) -> SymState {
     op = ins.op;
     if op == A64_OP[#movz] {
         if ins.rd > A64_REG[#lr] { st with { err = "arm64 movz targets invalid/zr register" } } else {
-            sym_write(st, ins.rd, SYM_K[#imm], shl(ins.imm, ins.shift))
+            sym_write(st, arch, #gpr(ins.rd), #constVal(shl(ins.imm, ins.shift)))
         }
     } else if op == A64_OP[#movn] {
         if ins.rd > A64_REG[#lr] { st with { err = "arm64 movn targets invalid/zr register" } } else {
-            sym_write(st, ins.rd, SYM_K[#imm], -(shl(ins.imm, ins.shift) + 1))
+            sym_write(st, arch, #gpr(ins.rd), #constVal(-(shl(ins.imm, ins.shift) + 1)))
         }
     } else if op == A64_OP[#movk] {
         if ins.rd > A64_REG[#lr] { st with { err = "arm64 movk targets invalid/zr register" } } else {
-            (kd, vl, ok) = sym_read(st, ins.rd);
-            if !ok || kd != SYM_K[#imm] {
-                st with { err = "arm64 movk updates non-immediate or uninitialized register" }
-            } else {
-                lane = shl(KEY_K[#u16_mask], ins.shift);
-                nv = bitOr(bitAnd(vl, bitNot(lane)), shl(ins.imm, ins.shift));
-                sym_write(st, ins.rd, SYM_K[#imm], nv)
+            (v, ok) = sym_read(st, arch, #gpr(ins.rd));
+            if !ok { st with { err = "arm64 movk reads uninitialized or clobbered register" } } else {
+                match v {
+                    #constVal(vl) -> {
+                        lane = shl(U16_MASK, ins.shift);
+                        nv = bitOr(bitAnd(vl, bitNot(lane)), shl(ins.imm, ins.shift));
+                        sym_write(st, arch, #gpr(ins.rd), #constVal(nv))
+                    },
+                    _ -> st with { err = "arm64 movk updates non-immediate register" },
+                }
             }
         }
     } else if op == A64_OP[#cmp_imm] || op == A64_OP[#cmp_reg] || op == A64_OP[#fcmp_d] {
-        st1 = sym_write(st, KEY_K[#flags], SYM_K[#clobbered], KEY_K[#flags]);
+        st1 = sym_write(st, arch, #flags, #clobbered);
         st1 with { err = "arm64 flag-clobbering instruction inside edge transfer" }
     } else if op == A64_OP[#nop] { st } else {
         st with { err = "arm64 unsupported or clobbering machine instruction in edge transfer" }
@@ -362,85 +208,72 @@ local step_a64_aux(st: A64SymSt, ins: EdgeOp) -> A64SymSt {
 }
 
 /// Symbolically executes one decoded AArch64 edge-transfer instruction against [st].
-local step_a64_inst(st: A64SymSt, ins: EdgeOp) -> A64SymSt {
+local step_a64_inst(st: SymState, arch: MoveArch, ins: EdgeOp) -> SymState {
     op = ins.op;
     if op < 0 { st with { err = "arm64 invalid machine instruction word in edge transfer" } } else if op
         == A64_OP[#orr_reg]
         && ins.rn == A64_REG[#zr]
         && ins.shift == 0 {
         if ins.rd > A64_REG[#lr] { st with { err = "arm64 mov targets sp/zr" } } else if ins.rm
-            == A64_REG[#zr] { sym_write(st, ins.rd, SYM_K[#imm], 0) } else { step_copy(st, ins.rd, ins.rm) }
+            == A64_REG[#zr] { sym_write(st, arch, #gpr(ins.rd), #constVal(0)) } else {
+            sym_copy(st, arch, #gpr(ins.rd), #gpr(ins.rm))
+        }
     } else if op == A64_OP[#add_imm] && ins.imm == 0 && ins.shift == 0 && ins.rn <= A64_REG[#lr] {
         if ins.rd > A64_REG[#lr] { st with { err = "arm64 add #0 targets sp/zr" } } else {
-            step_copy(st, ins.rd, ins.rn)
+            sym_copy(st, arch, #gpr(ins.rd), #gpr(ins.rn))
         }
     } else if (op == A64_OP[#ldr_uoff] || op == A64_OP[#ldur]) && ins.rn == A64_REG[#sp] {
         if ins.rd > A64_REG[#lr] { st with { err = "arm64 ldr targets sp/zr" } } else {
-            step_copy(st, ins.rd, KEY_K[#spill_base] + zigzag(ins.imm))
+            sym_copy(st, arch, #gpr(ins.rd), #slot(ins.imm))
         }
     } else if (op == A64_OP[#str_uoff] || op == A64_OP[#stur]) && ins.rn == A64_REG[#sp] {
-        if ins.rd == A64_REG[#zr] {
-            sym_write(st, KEY_K[#spill_base] + zigzag(ins.imm), SYM_K[#imm], 0)
-        } else { step_copy(st, KEY_K[#spill_base] + zigzag(ins.imm), ins.rd) }
-    } else if op == A64_OP[#fmov_dd] {
-        step_copy(st, KEY_K[#fp_base] + ins.rd, KEY_K[#fp_base] + ins.rn)
-    } else if op == A64_OP[#ldr_d_uoff] && ins.rn == A64_REG[#sp] {
-        step_copy(st, KEY_K[#fp_base] + ins.rd, KEY_K[#spill_base] + zigzag(ins.imm))
-    } else if op == A64_OP[#str_d_uoff] && ins.rn == A64_REG[#sp] {
-        step_copy(st, KEY_K[#spill_base] + zigzag(ins.imm), KEY_K[#fp_base] + ins.rd)
-    } else if op == A64_OP[#fmov_dx] {
-        if ins.rn == A64_REG[#zr] { sym_write(st, KEY_K[#fp_base] + ins.rd, SYM_K[#imm], 0) } else {
-            step_copy(st, KEY_K[#fp_base] + ins.rd, ins.rn)
+        if ins.rd == A64_REG[#zr] { sym_write(st, arch, #slot(ins.imm), #constVal(0)) } else {
+            sym_copy(st, arch, #slot(ins.imm), #gpr(ins.rd))
+        }
+    } else if op == A64_OP[#fmov_dd] { sym_copy(st, arch, #vec(ins.rd), #vec(ins.rn)) } else if op
+        == A64_OP[#ldr_d_uoff]
+        && ins.rn == A64_REG[#sp] { sym_copy(st, arch, #vec(ins.rd), #slot(ins.imm)) } else if op
+        == A64_OP[#str_d_uoff]
+        && ins.rn == A64_REG[#sp] { sym_copy(st, arch, #slot(ins.imm), #vec(ins.rd)) } else if op
+        == A64_OP[#fmov_dx] {
+        if ins.rn == A64_REG[#zr] { sym_write(st, arch, #vec(ins.rd), #constVal(0)) } else {
+            sym_copy(st, arch, #vec(ins.rd), #gpr(ins.rn))
         }
     } else if op == A64_OP[#fmov_xd] {
         if ins.rd > A64_REG[#lr] { st with { err = "arm64 fmov_xd targets sp/zr" } } else {
-            step_copy(st, ins.rd, KEY_K[#fp_base] + ins.rn)
+            sym_copy(st, arch, #gpr(ins.rd), #vec(ins.rn))
         }
-    } else { step_a64_aux(st, ins) }
+    } else { step_a64_aux(st, arch, ins) }
 }
 
 /// Symbolically verifies a `SeqMoves` schedule produced by `phi_moves.resolve_parallel_moves` in `O(k)`.
 verify_arm64_seq_moves(dsts: [int], srcs: [int], is_fp_bank: int, live_through: [int], seq: SeqMoves) -> #ok
     | A64VerifyErr = if dsts.len != srcs.len
     || seq.dsts.len != seq.srcs.len
-    || seq.dsts.len != seq.is_fp.len { A64VerifyErr(msg: "arm64 SeqMoves length mismatch") } else {
-    d_locs = loop j {
-        initial .out: [A64Loc] = [];
-        while j < dsts.len;
-        out*.push(seq_loc_to_a64(gi(dsts, j, -1), is_fp_bank));
-    }.out;
-    s_locs = loop j {
-        initial .out: [A64Loc] = [];
-        while j < srcs.len;
-        out*.push(seq_loc_to_a64(gi(srcs, j, -1), is_fp_bank));
-    }.out;
-    l_locs = loop j {
-        initial .out: [A64Loc] = [];
-        while j < live_through.len;
-        out*.push(seq_loc_to_a64(gi(live_through, j, -1), is_fp_bank));
-    }.out;
-    init = init_a64_spec(d_locs, s_locs, l_locs);
-    if init.st.err.byte_len > 0 { A64VerifyErr(msg: init.st.err) } else {
+    || seq.dsts.len != seq.is_fp.len { #err("arm64 SeqMoves length mismatch") } else {
+    arch = a64_arch(false);
+    d_locs = for j in 0..<dsts.len { seq_loc_to_a64(gi(dsts, j, -1), is_fp_bank) };
+    s_locs = for j in 0..<srcs.len { seq_loc_to_a64(gi(srcs, j, -1), is_fp_bank) };
+    l_locs = for j in 0..<live_through.len { seq_loc_to_a64(gi(live_through, j, -1), is_fp_bank) };
+    spec = init_move_spec(arch, d_locs, s_locs, l_locs);
+    if spec.st.err.byte_len > 0 { #err(spec.st.err) } else {
         fin = loop t {
-            initial .st = init.st;
+            initial .st = spec.st;
             while t < seq.dsts.len && st.err.byte_len == 0;
-            sb = gi(seq.is_fp, t, -1);
-            if sb != is_fp_bank {
+            if gi(seq.is_fp, t, -1) != is_fp_bank {
                 st' = st with { err = "arm64 SeqMoves bank tag mismatch" };
             } else {
                 dl = seq_loc_to_a64(gi(seq.dsts, t, -1), is_fp_bank);
                 sl = seq_loc_to_a64(gi(seq.srcs, t, -1), is_fp_bank);
-                dk = loc_key(dl);
-                sk = loc_key(sl);
-                if !is_valid_dst(dl) || dk < 0 || sk < 0 {
-                    st' = st with { err = "arm64 SeqMoves invalid destination or source location" };
+                if !is_valid_dst(arch, dl) {
+                    st' = st with { err = "arm64 SeqMoves invalid destination location" };
                 } else {
-                    st' = step_copy(st, dk, sk);
+                    st' = sym_copy(st, arch, dl, sl);
                 };
             };
         }.st;
-        if fin.err.byte_len > 0 { A64VerifyErr(msg: fin.err) } else {
-            check_a64_post(d_locs, s_locs, l_locs, init.dst_set, fin, false)
+        if fin.err.byte_len > 0 { #err(fin.err) } else {
+            check_move_post(arch, d_locs, s_locs, l_locs, spec.dst_set, fin)
         }
     }
 };
@@ -449,15 +282,16 @@ verify_arm64_seq_moves(dsts: [int], srcs: [int], is_fp_bank: int, live_through: 
 /// and preserved [live_through] locations (including `NZCV` flags) in `O(k)`.
 verify_arm64_edge_moves(dsts: [A64Loc], srcs: [A64Loc], live_through: [A64Loc], words: [int]) -> #ok
     | A64VerifyErr {
-    init = init_a64_spec(dsts, srcs, live_through);
-    if init.st.err.byte_len > 0 { A64VerifyErr(msg: init.st.err) } else {
+    arch = a64_arch(true);
+    spec = init_move_spec(arch, dsts, srcs, live_through);
+    if spec.st.err.byte_len > 0 { #err(spec.st.err) } else {
         fin = loop i {
-            initial .st = init.st;
+            initial .st = spec.st;
             while i < words.len && st.err.byte_len == 0;
-            st' = step_a64_inst(st, dec_a64_edge_word(gi(words, i, -1)));
+            st' = step_a64_inst(st, arch, dec_a64_edge_word(gi(words, i, -1)));
         }.st;
-        if fin.err.byte_len > 0 { A64VerifyErr(msg: fin.err) } else {
-            check_a64_post(dsts, srcs, live_through, init.dst_set, fin, true)
+        if fin.err.byte_len > 0 { #err(fin.err) } else {
+            check_move_post(arch, dsts, srcs, live_through, spec.dst_set, fin)
         }
     }
 }
@@ -473,7 +307,7 @@ verify_arm64_phi_plan(
     live_through: [A64Loc],
     words: [int],
 ) -> #ok | A64VerifyErr = if gd.len != gs.len || fd.len != fs.len {
-    A64VerifyErr(msg: "arm64 phi-move plan length mismatch")
+    #err("arm64 phi-move plan length mismatch")
 } else {
     g_locs = loop j {
         initial .ds: [A64Loc] = [];
@@ -491,3 +325,107 @@ verify_arm64_phi_plan(
     };
     verify_arm64_edge_moves(all_locs.ds, all_locs.ss, live_through, words)
 };
+
+/// Verifies both GPR `(gd <- gs)` and FP `(fd <- fs)` `SeqMoves` schedules plus the emitted 32-bit word
+/// stream [ew] against [live_through] under [spill_base_off], failing closed with `#err` on any fault.
+verify_a64_phi_seqs_and_words(
+    spill_base_off: int,
+    gd: [int],
+    gs: [int],
+    fd: [int],
+    fs: [int],
+    mg: SeqMoves,
+    mf: SeqMoves,
+    live_through: [A64Loc],
+    ew: [int],
+) -> #ok | A64VerifyErr = match verify_arm64_seq_moves(gd, gs, 0, [], mg) {
+    #err(msg) -> #err(msg),
+    #ok -> match verify_arm64_seq_moves(fd, fs, 1, [], mf) {
+        #err(msg) -> #err(msg),
+        #ok -> verify_arm64_phi_plan(spill_base_off, gd, gs, fd, fs, live_through, ew),
+    },
+};
+
+/// Returns `true` iff ARM64 Low-ZIR opcode [op] with immediate [im] produces an SSA value.
+local a64_op_has_val(op: int, im: int) -> bool = op <= IR_OP[#call_indirect] && op != IR_OP[#store_off]
+    || op == IR_OP[#rc_op] && (im == IR_RC[#alloc] || im == IR_RC[#closure_new]);
+
+/// Builds the `O(N)` per-edge live-through location table for an ARM64 CFG from flat IR and regalloc arrays.
+///
+/// Edge slots are keyed by `term_idx * 2` (`IR_OP[#jmp]` or `IR_OP[#br_if]` then-edge) and `term_idx * 2 + 1`
+/// (`IR_OP[#br_if]` else-edge).
+build_a64_edge_live_table_raw(
+    num_blocks: int,
+    ops: [int],
+    imm: [int],
+    blk: [int],
+    a0: [int],
+    a1: [int],
+    a2: [int],
+    aux: [int],
+    edge_len: [int],
+    vreg_phys: [int],
+    vreg_is_fp: [int],
+    vreg_spill: [int],
+    spill_base_off: int,
+    ends: [int],
+) -> EdgeLiveTable {
+    n = ops.len;
+    bstart = loop i {
+        initial .bs = fill_i(num_blocks, n);
+        while i < n;
+        b = gi(blk, i, 0);
+        if gi(bs, b, n) == n {
+            bs' = set_i(bs, b, i);
+        };
+    }.bs;
+    vlocs = loop v {
+        initial .ls: [MoveLoc] = [];
+        while v < n;
+        (op, im) = (gi(ops, v, 0), gi(imm, v, 0));
+        (phys, sp) = (gi(vreg_phys, v, -1), gi(vreg_spill, v, -1));
+        loc = if !a64_op_has_val(op, im) { #badLoc } else if phys >= 0 {
+            if gi(vreg_is_fp, v, 0) != 0 then #vec(phys) else #gpr(phys)
+        } else if sp >= 0 { #slot(spill_base_off + sp * A64_ENC[#word_bytes]) } else { #badLoc };
+        ls*.push(loc);
+    }.ls;
+    num_e = n * 2;
+    ed = loop i {
+        initial .hd = fill_i(n, -1);
+        initial .nx = fill_i(num_e, -1);
+        initial .ts = fill_i(num_e, 0);
+        while i < n;
+        op = gi(ops, i, 0);
+        if op == IR_OP[#jmp] && gi(imm, i, -1) >= 0 && gi(edge_len, gi(imm, i, -1), 0) > 0 {
+            eid0 = i * 2;
+            hd' = set_i(hd, i, eid0);
+            ts' = set_i(ts, eid0, gi(bstart, gi(a0, i, 0), 0));
+        } else if op == IR_OP[#br_if] {
+            (te, ee) = (gi(imm, i, -1), gi(aux, i, -1));
+            has_t = te >= 0 && gi(edge_len, te, 0) > 0;
+            has_e = ee >= 0 && gi(edge_len, ee, 0) > 0;
+            if has_t && has_e {
+                (e0, e1) = (i * 2, i * 2 + 1);
+                hd' = set_i(hd, i, e0);
+                nx' = set_i(nx, e0, e1);
+                ts' = set_i(set_i(ts, e0, gi(bstart, gi(a1, i, 0), 0)), e1, gi(bstart, gi(a2, i, 0), 0));
+            } else if has_t {
+                e0 = i * 2;
+                hd' = set_i(hd, i, e0);
+                ts' = set_i(ts, e0, gi(bstart, gi(a1, i, 0), 0));
+            } else if has_e {
+                e1 = i * 2 + 1;
+                hd' = set_i(hd, i, e1);
+                ts' = set_i(ts, e1, gi(bstart, gi(a2, i, 0), 0));
+            };
+        };
+    };
+    build_edge_live_table(vlocs, ends, num_e, ed.hd, ed.nx, ed.ts)
+}
+
+/// Returns the precomputed live-through [A64Loc] list at terminator [term_idx] (`is_else = true` for `br_if`
+/// else-edge).
+a64_edge_live_at(tbl: EdgeLiveTable, term_idx: int, is_else: bool) -> [A64Loc] = edge_live_slice(
+    tbl,
+    term_idx * 2 + (if is_else then 1 else 0),
+);
