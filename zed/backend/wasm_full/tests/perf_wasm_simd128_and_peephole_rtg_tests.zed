@@ -1,0 +1,493 @@
+//! Strict Red-Then-Green test suite for `zed/backend/wasm_full/` stack-caching/local-traffic peepholes
+//! (`local.tee`, dead `local.get; drop`, `i64.const 0; i64.add`, `i64.const 3; i64.shl` + constant
+//! `memarg.offset` folding) and verified non-contracting SIMD128 (`f64x2` / `i32x4` / `v128.xor`) encoding
+//! and loop lowering (`PortCaps = []`).
+//!
+//! Verified with `validate_core_module`, exact Wasm bytecode decoding assertions, negative controls for
+//! overflow/wrapping offsets & `@cryptosafe`, strict bytecode-size reduction on dot-product and stencil
+//! loops, and strict zero-leak execution (`ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1`).
+
+PortCaps = [];
+
+import leb128.{
+    WASM_INT_BOUNDS,
+    append_bytes,
+    decode_hex_bytes,
+    get_byte,
+    push_sleb_unchecked,
+    push_uleb_unchecked,
+};
+import lower.{lower_zir_module, lower_zir_module_unopt};
+import lower_helpers.{optimize_wasm_body_instrs_ex};
+import lower_ir.{ZIR_OP, ZirBuilder, ZirFunc, ZirModule, zb_finish, zb_new, zb_op, zb_op1};
+import sections.{
+    ModuleValidation,
+    emit_code_section,
+    emit_export_section,
+    emit_function_section,
+    emit_memory_section,
+    emit_type_section,
+    encode_code_body,
+    encode_export_entry,
+    encode_func_type,
+    validate_core_module,
+    wasm_core_header,
+};
+import wasm_full.consts.{WASM_ALIGN, WASM_EXT, WASM_OP, WASM_VAL};
+import wasm_opt_mem_offset.{WasmMemFoldResult, fold_wasm_mem_offsets};
+import wasm_opt_mem_offset_helpers.{checked_fold_shl3_offset};
+import wasm_perf_peephole.{WasmPerfPeepResult, optimize_wasm_perf_peephole};
+import wasm_perf_simd128.{PerfVecBodyResult, vectorize_perf_simd128_body};
+import wasm_perf_simd128_loops.{
+    PerfSimdLoopSpec,
+    PerfVecLoopKind,
+    emit_perf_f64x2_op,
+    emit_perf_i32x4_op,
+    emit_perf_v128_load,
+    emit_perf_v128_store,
+    lower_perf_simd128_loop,
+    wrap_perf_simd128_module,
+};
+
+local bytes_eq(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        ok' = get_byte(a, i, -1) == get_byte(b, i, -2);
+    }.ok;
+
+local has_subseq(hay: [int], needle: [int]) -> bool = needle.len <= hay.len
+    && loop i {
+        initial .found = needle.len == 0;
+        while i + needle.len <= hay.len && !found;
+        found' = loop j {
+            initial .ok = true;
+            while j < needle.len && ok;
+            ok' = get_byte(hay, i + j, -1) == get_byte(needle, j, -2);
+        }.ok;
+    }.found;
+
+local mod_validates(bs: [int]) -> bool = match validate_core_module(bs) {
+    (mv is ModuleValidation) -> mv.func_count >= 1 && mv.code_count == mv.func_count,
+    _ -> false,
+};
+
+local wrap_body_mod(params: [int], rets: [int], locs: [int], body: [int], with_mem: bool) -> [int] {
+    s_ty = emit_type_section(1, encode_func_type(params, rets));
+    s_fn = emit_function_section([0]);
+    s_me = if with_mem then emit_memory_section(1, 4) else [];
+    s_ex = emit_export_section(1, encode_export_entry("f", WASM_EXT[#func], 0));
+    s_cd = emit_code_section(1, encode_code_body(append_bytes(locs, body)));
+    m0 = append_bytes(append_bytes(wasm_core_header(), s_ty), s_fn);
+    append_bytes(append_bytes(append_bytes(m0, s_me), s_ex), s_cd)
+}
+
+local mk_shl3_i64_load(k: int, ld_op: int, al: int[0..], off: int[0..]) -> [int] {
+    b0 = push_sleb_unchecked(decode_hex_bytes("2000200142"), k);
+    b1 = append_bytes(b0, decode_hex_bytes("7c420386a76a"));
+    push_uleb_unchecked(push_uleb_unchecked(b1.push(ld_op), al), off).push(WASM_OP[#end])
+}
+
+local mk_scalar_lane(
+    dst: int[0..],
+    a: int[0..],
+    b: int[0..],
+    ld: int,
+    ar: int,
+    st: int,
+    al: int[0..],
+    ao: int[0..],
+    bo: int[0..],
+    do_: int[0..],
+) -> [int] = [0x20, dst, 0x20, a, ld, al, ao, 0x20, b, ld, al, bo, ar, st, al, do_];
+
+/// Test 1: Exact bytecode verification of `local.set; local.get -> local.tee`, dead `local.get; drop`,
+/// redundant `i64.const 0; i64.add`, trap-marker preservation, and live `optimize_wasm_body_instrs_ex`.
+local test_stack_peepholes_and_tee() -> int {
+    i64 = WASM_VAL[#i64];
+    // (1) Multi-pass fixpoint: get 0; set 1; nop; get 1; get 2; drop; i64.const 0; i64.add; end -> get 0; tee
+    // 1; end
+    c1 = decode_hex_bytes("2000210101200120021a42007c0b");
+    exp1 = decode_hex_bytes("200022010b");
+    ok1 = match optimize_wasm_perf_peephole(c1, false, false) {
+        (r is WasmPerfPeepResult) -> r.stats.tee_fusions == 1
+            && r.stats.dead_get_drops == 1
+            && r.stats.add_zero_elims == 1
+            && r.stats.nops_stripped == 1
+            && r.stats.bytes_after < r.stats.bytes_before
+            && !r.stats.untouched_cryptosafe
+            && bytes_eq(r.code, exp1)
+            && mod_validates(wrap_body_mod([i64], [i64], [1, 2, i64], r.code, false)),
+        _ -> false,
+    };
+    // (2) Multi-byte ULEB local 130 (0x82 0x01) + fixpoint `tee 1; drop; get 1 -> tee 1` + mismatch negative
+    c2 = decode_hex_bytes("200021820120820122011a20010b");
+    exp2 = decode_hex_bytes("200022820122010b");
+    c2_mis = decode_hex_bytes("200022011a20000b");
+    exp2_mis = decode_hex_bytes("2000210120000b");
+    ok2 = match optimize_wasm_perf_peephole(c2, false, false) {
+        (r is WasmPerfPeepResult) -> r.stats.tee_fusions == 2
+            && r.stats.tee_drop_folds == 1
+            && bytes_eq(r.code, exp2),
+        _ -> false,
+    }
+        && match optimize_wasm_perf_peephole(c2_mis, false, false) {
+            (r is WasmPerfPeepResult) -> r.stats.tee_fusions == 0
+                && r.stats.tee_drop_folds == 1
+                && bytes_eq(r.code, exp2_mis),
+            _ -> false,
+        };
+    // (3) Trap marker `i32.const 101; drop; unreachable` MUST be preserved verbatim
+    c3 = decode_hex_bytes("41e5001a000b");
+    ok3 = match optimize_wasm_perf_peephole(c3, false, false) {
+        (r is WasmPerfPeepResult) -> r.stats.dead_get_drops == 0 && bytes_eq(r.code, c3),
+        _ -> false,
+    };
+    // (4) Live optimizer wiring in `lower_helpers.optimize_wasm_body_instrs_ex`
+    live1 = optimize_wasm_body_instrs_ex(c1, i64, false, false, false);
+    ok4 = bytes_eq(live1, exp1) && mod_validates(wrap_body_mod([i64], [i64], [1, 2, i64], live1, false));
+    if ok1 && ok2 && ok3 && ok4 then 0 else 1
+}
+
+/// Test 2: Exact `i64.const 3; i64.shl` + constant offset folding into `memarg.offset` plus overflow and
+/// negative-offset negative controls.
+local test_shl3_memarg_folding_and_negatives() -> int {
+    (i32, i64, f64) = (WASM_VAL[#i32], WASM_VAL[#i64], WASM_VAL[#f64]);
+    // (1) Pre-shift `(idx + 2) << 3` -> folded `offset = 16` into `f64.load align=3`
+    c1 = mk_shl3_i64_load(2, WASM_OP[#f64Load], WASM_ALIGN[#a8], 0);
+    exp1 = decode_hex_bytes("20002001420386a76a2b03100b");
+    ok1 = match fold_wasm_mem_offsets(c1, false) {
+        (r is WasmMemFoldResult) -> r.folds == 1
+            && r.load_folds == 1
+            && r.bytes_saved > 0
+            && bytes_eq(r.code, exp1)
+            && mod_validates(wrap_body_mod([i32, i64], [f64], [0], r.code, true)),
+        _ -> false,
+    };
+    // (2) Constant shifted index `base + i32.wrap(3 << 3)` -> `i64.load align=3 offset=32` (existing off=8)
+    c2 = decode_hex_bytes("20004203420386a76a2903080b");
+    exp2 = decode_hex_bytes("20002903200b");
+    ok2 = match optimize_wasm_perf_peephole(c2, true, false) {
+        (r is WasmPerfPeepResult) -> r.stats.mem_offset_folds == 1
+            && bytes_eq(r.code, exp2)
+            && mod_validates(wrap_body_mod([i32], [i64], [0], r.code, true)),
+        _ -> false,
+    };
+    // (3) Post-shift `(i << 3) + 16` before `i32.wrap_i64` + live wiring via `optimize_wasm_body_instrs_ex`
+    c3 = decode_hex_bytes("2000200142038642107ca76a2b03080b");
+    exp3 = decode_hex_bytes("20002001420386a76a2b03180b");
+    ok3 = bytes_eq(optimize_wasm_body_instrs_ex(c1, f64, false, true, false), exp1)
+        && bytes_eq(optimize_wasm_body_instrs_ex(c3, f64, false, true, false), exp3)
+        && mod_validates(wrap_body_mod([i32, i64], [f64], [0], exp3, true));
+    // (4) Negative controls: K=-1 (negative), K=0x1000_0000 (s32 wrap), K=0x2000_0000 (u32 wrap), u32 sum ovf
+    neg_k = mk_shl3_i64_load(-1, WASM_OP[#f64Load], WASM_ALIGN[#a8], 16);
+    ovf_s32 = mk_shl3_i64_load(268435456, WASM_OP[#f64Load], WASM_ALIGN[#a8], 0);
+    ovf_u32 = mk_shl3_i64_load(536870912, WASM_OP[#f64Load], WASM_ALIGN[#a8], 0);
+    ovf_sum = mk_shl3_i64_load(2, WASM_OP[#f64Load], WASM_ALIGN[#a8], WASM_INT_BOUNDS[#maxU32] - 8);
+    no_fold = (c: [int]) -> match fold_wasm_mem_offsets(c, false) {
+        (r is WasmMemFoldResult) -> r.folds == 0 && bytes_eq(r.code, c),
+        _ -> false,
+    };
+    ok_neg = no_fold(neg_k)
+        && no_fold(ovf_s32)
+        && no_fold(ovf_u32)
+        && no_fold(ovf_sum)
+        && match checked_fold_shl3_offset(0, 268435455) { (v is int) -> v == 2147483640, _ -> false }
+        && checked_fold_shl3_offset(0, 268435456) is #noFold;
+    if ok1 && ok2 && ok3 && ok_neg then 0 else 2
+}
+
+local all_vec_kinds() -> [PerfVecLoopKind] = [
+    #f64x2Add,
+    #f64x2Sub,
+    #f64x2Mul,
+    #f64x2ScaleAdd,
+    #f64x2Dot,
+    #i32x4Add,
+    #i32x4Sub,
+    #i32x4Mul,
+    #v128Xor,
+];
+
+local dot_loop_unopt_bytes() -> [int] = decode_hex_bytes(
+    "0240034020032002590d012000200342007c420386a76a2b03002001200342017c420386a76a2b0300"
+        ++ "a22004a0210420041a200342017c210320032002530d000b0b20040b",
+);
+
+/// Test 3: Exact `0xFD` SIMD128 LEB128 opcode encodings (`f64x2` non-contracting + `i32x4` + `v128.xor`) and
+/// `validate_core_module` verification across all 9 lowered vector loop kernels.
+local test_simd128_encodings_and_loops() -> int {
+    enc_ok = match emit_perf_v128_load([], 3, 16) {
+        (bs is [int]) -> bytes_eq(bs, decode_hex_bytes("fd000310")),
+        _ -> false,
+    }
+        && match emit_perf_v128_store([], 3, 32) {
+            (bs is [int]) -> bytes_eq(bs, decode_hex_bytes("fd0b0320")),
+            _ -> false,
+        }
+        && bytes_eq(emit_perf_f64x2_op([], #f64x2Add), decode_hex_bytes("fdf001"))
+        && bytes_eq(emit_perf_f64x2_op([], #f64x2Sub), decode_hex_bytes("fdf101"))
+        && bytes_eq(emit_perf_f64x2_op([], #f64x2Mul), decode_hex_bytes("fdf201"))
+        && bytes_eq(emit_perf_f64x2_op([], #f64x2Splat), decode_hex_bytes("fd14"))
+        && bytes_eq(emit_perf_i32x4_op([], #i32x4Add), decode_hex_bytes("fdae01"))
+        && bytes_eq(emit_perf_i32x4_op([], #i32x4Sub), decode_hex_bytes("fdb101"))
+        && bytes_eq(emit_perf_i32x4_op([], #i32x4Mul), decode_hex_bytes("fdb501"))
+        && bytes_eq(emit_perf_i32x4_op([], #v128Xor), decode_hex_bytes("fd51"))
+        && bytes_eq(emit_perf_i32x4_op([], #i32x4Splat), decode_hex_bytes("fd11"))
+        && emit_perf_v128_load([], 5, 0) is #simdBadAlign
+        && emit_perf_v128_store([], 3, -1) is #simdBadOffset;
+    kinds = all_vec_kinds();
+    wants = [
+        decode_hex_bytes("fdf001"),
+        decode_hex_bytes("fdf101"),
+        decode_hex_bytes("fdf201"),
+        decode_hex_bytes("fd14"),
+        decode_hex_bytes("fd2100a0"),
+        decode_hex_bytes("fdae01"),
+        decode_hex_bytes("fdb101"),
+        decode_hex_bytes("fdb501"),
+        decode_hex_bytes("fd51"),
+    ];
+    loops_ok = loop i {
+        initial .ok = true;
+        while i < kinds.len && ok;
+        kd = kinds[i];
+        ok' = match lower_perf_simd128_loop(kd, true, false) {
+            (sp is PerfSimdLoopSpec) -> sp.strict_non_contracting
+                && has_subseq(sp.code, decode_hex_bytes("fd00"))
+                && has_subseq(sp.code, wants[i])
+                && mod_validates(wrap_perf_simd128_module(sp)),
+            _ -> false,
+        }
+            && lower_perf_simd128_loop(kd, false, false) is #simdDisabled
+            && lower_perf_simd128_loop(kd, true, true) is #cryptosafeViolation;
+    }.ok;
+    // Scale-add strictly emits separate `f64x2.mul` AND `f64x2.add` (non-contracting `-ffp-contract=off`)
+    nc_ok = match lower_perf_simd128_loop(#f64x2ScaleAdd, true, false) {
+        (sp is PerfSimdLoopSpec) -> has_subseq(sp.code, decode_hex_bytes("fd14"))
+            && has_subseq(sp.code, decode_hex_bytes("fdf201"))
+            && has_subseq(sp.code, decode_hex_bytes("fdf001"))
+            && has_subseq(sp.code, decode_hex_bytes("fd0b")),
+        _ -> false,
+    };
+    if enc_ok && loops_ok && nc_ok then 0 else 4
+}
+
+/// Builds a 3-point `f64` stencil ZIR function `(out_ptr, a_ptr: i32, n: i64) -> ()` with unoptimized
+/// `local.set/get`, dead `local.get; drop`, `i64.const 0; i64.add`, and `(i + 1) << 3` / `(i + 2) << 3`.
+local mk_stencil_zir_func() -> ZirFunc {
+    (i32, i64, vd) = (WASM_VAL[#i32], WASM_VAL[#i64], WASM_VAL[#blockVoid]);
+    b0 = zb_op1(zb_op1(zb_new(), ZIR_OP[#block], vd), ZIR_OP[#loop], vd);
+    b1 = zb_op1(
+        zb_op(zb_op1(zb_op1(b0, ZIR_OP[#localGet], 3), ZIR_OP[#localGet], 2), ZIR_OP[#i64GeS]),
+        ZIR_OP[#brIf],
+        1,
+    );
+    ea_k = (b: ZirBuilder, base: int, k: int) -> {
+        c0 = zb_op(
+            zb_op1(zb_op1(zb_op1(b, ZIR_OP[#localGet], base), ZIR_OP[#localGet], 3), ZIR_OP[#i64Const], k),
+            ZIR_OP[#i64Add],
+        );
+        c1 = zb_op(zb_op(zb_op1(c0, ZIR_OP[#i64Const], 3), ZIR_OP[#i64Shl]), ZIR_OP[#i32WrapI64]);
+        zb_op(c1, ZIR_OP[#i32Add])
+    };
+    b2 = zb_op(
+        zb_op1(
+            zb_op1(zb_op1(ea_k(b1, 0, 0), ZIR_OP[#localSet], 4), ZIR_OP[#localGet], 4),
+            ZIR_OP[#localGet],
+            5,
+        ),
+        ZIR_OP[#drop],
+    );
+    ld_k = (b: ZirBuilder, k: int) -> zb_op1(ea_k(b, 1, k), ZIR_OP[#f64Load], 0);
+    b3 = zb_op(ld_k(ld_k(b2, 0), 1), ZIR_OP[#f64Add]);
+    b4 = zb_op1(zb_op(ld_k(b3, 2), ZIR_OP[#f64Add]), ZIR_OP[#f64Store], 0);
+    b5 = zb_op1(
+        zb_op(zb_op1(zb_op1(b4, ZIR_OP[#localGet], 3), ZIR_OP[#i64Const], 1), ZIR_OP[#i64Add]),
+        ZIR_OP[#localSet],
+        3,
+    );
+    b6 = zb_op(zb_op(zb_op1(b5, ZIR_OP[#br], 0), ZIR_OP[#end]), ZIR_OP[#end]);
+    zb_finish("stencil3", [i32, i32, i64], vd, [i64, i32, i64], b6)
+}
+
+/// Test 4: Live contiguous SIMD128 vectorization (`f64x2.sub`, `f64x2.splat`, `i32x4.sub/mul`, `v128.xor`),
+/// alias guard, AND strict bytecode-size reduction on stencil & dot-product loops.
+local test_live_simd_and_stencil_dot_shrinkage() -> int {
+    (i32, i64, f64, vd) = (WASM_VAL[#i32], WASM_VAL[#i64], WASM_VAL[#f64], WASM_VAL[#blockVoid]);
+    // (1) Unrolled 2-lane f64.sub where lane 1 uses `i32.const 8; i32.add` (peephole -> SIMD128 synergy!)
+    l0 = mk_scalar_lane(0, 1, 2, WASM_OP[#f64Load], WASM_OP[#f64Sub], WASM_OP[#f64Store], 3, 0, 0, 0);
+    fsub_raw = append_bytes(l0, decode_hex_bytes("200041086a200141086a2b0300200241086a2b0300a13903000b"));
+    fsub_opt = optimize_wasm_body_instrs_ex(fsub_raw, vd, false, true, false);
+    ok_syn = fsub_opt.len < fsub_raw.len
+        && has_subseq(fsub_opt, decode_hex_bytes("fd000300"))
+        && has_subseq(fsub_opt, decode_hex_bytes("fdf101"))
+        && has_subseq(fsub_opt, decode_hex_bytes("fd0b0300"))
+        && mod_validates(wrap_body_mod([i32, i32, i32], [], [0], fsub_opt, true));
+    // (2) Unrolled 4-lane i32.sub, i32.mul, i32.xor -> i32x4.sub, i32x4.mul, v128.xor + strict shrinkage
+    mk4 = (ar: int) -> loop k {
+        initial .o: [int] = [];
+        while k < 4;
+        d = k * 4;
+        o' = append_bytes(o, mk_scalar_lane(0, 1, 2, WASM_OP[#i32Load], ar, WASM_OP[#i32Store], 2, d, d, d));
+    }.o.push(WASM_OP[#end]);
+    chk4 = (ar: int, hex_op: Utf8String, is_xor: bool) -> match vectorize_perf_simd128_body(
+        mk4(ar),
+        true,
+        false,
+    ) {
+        (r is PerfVecBodyResult) -> (if is_xor then r.v128_xor_ops else r.i32x4_ops) == 1
+            && r.bytes_saved > 0
+            && has_subseq(r.code, decode_hex_bytes(hex_op))
+            && mod_validates(wrap_body_mod([i32, i32, i32], [], [0], r.code, true)),
+        _ -> false,
+    };
+    ok_i4 = chk4(WASM_OP[#i32Sub], "fdb101", false)
+        && chk4(WASM_OP[#i32Mul], "fdb501", false)
+        && chk4(WASM_OP[#i32Xor], "fd51", true);
+    // (3) 2-lane scalar-broadcast f64.mul -> f64x2.splat + f64x2.mul; alias overlap MUST NOT vectorize
+    sp_raw = decode_hex_bytes("200020012b03002002a2390300200020012b03082002a23903080b");
+    ov_raw = append_bytes(
+        mk_scalar_lane(0, 0, 1, WASM_OP[#f64Load], WASM_OP[#f64Sub], WASM_OP[#f64Store], 3, 0, 0, 8),
+        mk_scalar_lane(0, 0, 1, WASM_OP[#f64Load], WASM_OP[#f64Sub], WASM_OP[#f64Store], 3, 8, 8, 16),
+    ).push(WASM_OP[#end]);
+    ok_spl = match vectorize_perf_simd128_body(sp_raw, true, false) {
+        (r is PerfVecBodyResult) -> r.splat_ops == 1
+            && r.bytes_saved > 0
+            && has_subseq(r.code, decode_hex_bytes("fd14"))
+            && has_subseq(r.code, decode_hex_bytes("fdf201"))
+            && mod_validates(wrap_body_mod([i32, i32, f64], [], [0], r.code, true)),
+        _ -> false,
+    }
+        && match vectorize_perf_simd128_body(ov_raw, true, false) {
+            (r is PerfVecBodyResult) -> r.f64x2_ops == 0
+                && !has_subseq(r.code, [WASM_OP[#prefixSimd]])
+                && bytes_eq(r.code, ov_raw),
+            _ -> false,
+        };
+    // (4) End-to-end 3-point stencil loop via `lower_zir_module_unopt` vs `lower_zir_module`
+    m_st = ZirModule(
+        funcs: [mk_stencil_zir_func()],
+        use_gc: false,
+        mem_pages: 1,
+        data_bytes: [],
+        br_tables: [],
+        is_cryptosafe: false,
+    );
+    ok_st = match (lower_zir_module_unopt(m_st), lower_zir_module(m_st)) {
+        ((unopt is [int]), (opt is [int])) -> mod_validates(unopt)
+            && mod_validates(opt)
+            && opt.len < unopt.len
+            && has_subseq(opt, decode_hex_bytes("2b0308"))
+            && has_subseq(opt, decode_hex_bytes("2b0310")),
+        _ -> false,
+    };
+    // (5) Dot-product loop with local.set/get -> local.tee, dead drop, i64+0, and shl3 offset
+    dot_unopt = dot_loop_unopt_bytes();
+    dot_opt = optimize_wasm_body_instrs_ex(dot_unopt, f64, false, true, false);
+    ok_dot = dot_opt.len < dot_unopt.len
+        && has_subseq(dot_opt, decode_hex_bytes("2203"))
+        && has_subseq(dot_opt, decode_hex_bytes("2b0308"))
+        && mod_validates(wrap_body_mod([i32, i32, i64], [f64], [2, 1, i64, 1, f64], dot_opt, true));
+    if ok_syn && ok_i4 && ok_spl && ok_st && ok_dot then 0 else 8
+}
+
+/// Test 5: `@cryptosafe` protection — NEVER folds secret-dependent branches, offsets, locals, or SIMD128.
+local test_cryptosafe_protection() -> int {
+    (i64, vd) = (WASM_VAL[#i64], WASM_VAL[#blockVoid]);
+    cs_head = decode_hex_bytes("2000044020012102200220021a42007c1a0b2000200142027c420386a76a2903001a");
+    xor4 = loop k {
+        initial .o = cs_head;
+        while k < 4;
+        d = k * 4;
+        o' = append_bytes(
+            o,
+            mk_scalar_lane(0, 0, 0, WASM_OP[#i32Load], WASM_OP[#i32Xor], WASM_OP[#i32Store], 2, d, d, d),
+        );
+    }.o.push(WASM_OP[#end]);
+    ok_peep = match optimize_wasm_perf_peephole(xor4, true, true) {
+        (r is WasmPerfPeepResult) -> r.stats.untouched_cryptosafe
+            && r.stats.tee_fusions == 0
+            && r.stats.dead_get_drops == 0
+            && r.stats.mem_offset_folds == 0
+            && bytes_eq(r.code, xor4),
+        _ -> false,
+    };
+    ok_vec = match vectorize_perf_simd128_body(xor4, true, true) {
+        (r is PerfVecBodyResult) -> r.untouched_cryptosafe
+            && r.v128_xor_ops == 0
+            && !has_subseq(r.code, [WASM_OP[#prefixSimd]])
+            && bytes_eq(r.code, xor4),
+        _ -> false,
+    };
+    ok_live = bytes_eq(optimize_wasm_body_instrs_ex(xor4, vd, false, true, true), xor4);
+    b_sec = zb_op(
+        zb_op1(
+            zb_op(
+                zb_op1(
+                    zb_op1(zb_op(zb_op1(zb_new(), ZIR_OP[#localGet], 0), ZIR_OP[#i64Eqz]), ZIR_OP[#if], i64),
+                    ZIR_OP[#i64Const],
+                    1,
+                ),
+                ZIR_OP[#else],
+            ),
+            ZIR_OP[#i64Const],
+            2,
+        ),
+        ZIR_OP[#end],
+    );
+    m_sec = ZirModule(
+        funcs: [zb_finish("bad_ct", [i64], i64, [], b_sec)],
+        use_gc: false,
+        mem_pages: 0,
+        data_bytes: [],
+        br_tables: [],
+        is_cryptosafe: true,
+    );
+    ok_ct_rej = lower_zir_module(m_sec) is #cryptosafeViolation;
+    if ok_peep && ok_vec && ok_live && ok_ct_rej then 0 else 16
+}
+
+/// Emits validated core Wasm binary case `0..=11` for external `wasm-validate` cross-oracle verification.
+perf_rtg_emit_case(id: int) -> [int] {
+    (i32, i64, f64, vd) = (WASM_VAL[#i32], WASM_VAL[#i64], WASM_VAL[#f64], WASM_VAL[#blockVoid]);
+    ks = all_vec_kinds();
+    if id >= 0 && id < ks.len {
+        match lower_perf_simd128_loop(ks[id], true, false) {
+            (sp is PerfSimdLoopSpec) -> wrap_perf_simd128_module(sp),
+            _ -> [],
+        }
+    } else if id == 9 {
+        m = ZirModule(
+            funcs: [mk_stencil_zir_func()],
+            use_gc: false,
+            mem_pages: 1,
+            data_bytes: [],
+            br_tables: [],
+            is_cryptosafe: false,
+        );
+        match lower_zir_module(m) { (bs is [int]) -> bs, _ -> [] }
+    } else if id == 10 {
+        opt = optimize_wasm_body_instrs_ex(dot_loop_unopt_bytes(), f64, false, true, false);
+        wrap_body_mod([i32, i32, i64], [f64], [2, 1, i64, 1, f64], opt, true)
+    } else {
+        l0 = mk_scalar_lane(0, 1, 2, WASM_OP[#f64Load], WASM_OP[#f64Sub], WASM_OP[#f64Store], 3, 0, 0, 0);
+        raw = append_bytes(l0, decode_hex_bytes("200041086a200141086a2b0300200241086a2b0300a13903000b"));
+        wrap_body_mod(
+            [i32, i32, i32],
+            [],
+            [0],
+            optimize_wasm_body_instrs_ex(raw, vd, false, true, false),
+            true,
+        )
+    }
+}
+
+main() -> int {
+    r1 = test_stack_peepholes_and_tee();
+    r2 = test_shl3_memarg_folding_and_negatives();
+    r3 = test_simd128_encodings_and_loops();
+    r4 = test_live_simd_and_stencil_dot_shrinkage();
+    r5 = test_cryptosafe_protection();
+    r1 + r2 + r3 + r4 + r5
+}

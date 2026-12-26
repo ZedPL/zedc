@@ -1,26 +1,34 @@
-//! Constant `i32.const K; i32.add` linear-memory address offset folding pass for `zed/backend/wasm_full/`
-//! (`PortCaps = []`).
+//! Constant `i32.const K; i32.add` and `i64.const 3; i64.shl` scaled linear-memory address offset folding
+//! pass for `zed/backend/wasm_full/` (`PortCaps = []`).
 //!
-//! Folds non-negative constant address increments (`i32.const K; i32.add` and commuted
-//! `i32.const K; local.get X; i32.add`) directly into WebAssembly `i64.load`, `f64.load`, `i32.load`,
-//! `i32.load8_u`, `i64.store`, `f64.store`, `i32.store`, `i32.store8`, and SIMD128 `v128.load`/`v128.store`
-//! `offset=M+K` immediates over both Low-ZIR (`ZirFunc` / `ZirModule`) and raw Wasm bytecode (`[int]`).
+//! Folds non-negative constant address increments (`i32.const K; i32.add`, commuted
+//! `i32.const K; local.get X; i32.add`, and `i64.const K; [i64.add;] i64.const 3; i64.shl; i32.wrap_i64`)
+//! directly into WebAssembly `i64.load`, `f64.load`, `i32.load`, `i32.load8_u`, `i64.store`, `f64.store`,
+//! `i32.store`, `i32.store8`, and SIMD128 `v128.load`/`v128.store` `offset=M+K` immediates over both Low-ZIR
+//! (`ZirFunc` / `ZirModule`) and raw Wasm bytecode (`[int]`).
 //!
 //! Safety invariants:
-//! - Strictly rejects negative `K < 0` and unsigned 32-bit overflow (`M + K > 2^32 - 1`).
-//! - Tracks exact straight-line Wasm operand stack height between `i32.add` and `store` so arbitrary
+//! - Strictly rejects negative `K < 0`, 32-bit shift/wrap overflow (`K > 0x0FFF_FFFF` under `shl 3`), and
+//!   unsigned 32-bit offset overflow (`M + delta > 2^32 - 1`).
+//! - Tracks exact straight-line Wasm operand stack height between address ops and `store` so arbitrary
 //!   pure/straight-line store value expressions fold safely without crossing control-flow or call barriers.
 //! - Skips `@cryptosafe` functions and modules verbatim.
+
+PortCaps = [];
 
 import wasm_full.consts.{WASM_OP};
 import leb128.{get_byte, set_byte};
 import lower_ir.{ZIR_OP, ZirFunc, ZirModule};
 import wasm_opt_mem_offset_helpers.{
+    WasmMemCand,
     WasmMemFoldErr,
     WasmMemInst,
+    checked_fold_i64_offset,
     checked_fold_offset,
+    checked_fold_shl3_offset,
     decode_wasm_mem_stream,
     emit_wasm_mem_inst,
+    match_wasm_mem_cand,
     wasm_is_mem_load,
     wasm_is_mem_store,
     wasm_stack_effect,
@@ -282,6 +290,38 @@ local find_wasm_consumer(insts: [WasmMemInst], start: int) -> FoldTarget {
     }.res
 }
 
+/// Locates the consuming `load` or `store` after `i32.wrap_i64` / `i32.shl` (direct or via `i32.add`).
+local find_wrap_consumer(insts: [WasmMemInst], after_wrap: int) -> FoldTarget {
+    n = insts.len;
+    match find_wasm_consumer(insts, after_wrap) {
+        #noTarget -> if after_wrap < n && insts[after_wrap].op == WASM_OP[#i32Add] {
+            find_wasm_consumer(insts, after_wrap + 1)
+        } else if after_wrap + 1 < n
+            && insts[after_wrap].op == WASM_OP[#localGet]
+            && insts[after_wrap + 1].op == WASM_OP[#i32Add] {
+            find_wasm_consumer(insts, after_wrap + 2)
+        } else { #noTarget },
+        t -> t,
+    }
+}
+
+/// Evaluates checked non-wrapping replacement `memarg.offset` for candidate [c] at base offset [cur].
+local eval_cand_offset(cur: int, c: WasmMemCand) -> int | #noFold = if c.is_shl3 {
+    checked_fold_shl3_offset(cur, c.delta)
+} else if c.is_i64 { checked_fold_i64_offset(cur, c.delta) } else { checked_fold_offset(cur, c.delta) };
+
+/// Marks all instruction indices consumed by folded candidate [c] in [skip].
+local mark_cand_skips(skip: [int], c: WasmMemCand) -> [int] {
+    s1 = loop {
+        initial .p = c.skip_lo;
+        initial .sk = skip;
+        while p <= c.skip_hi;
+        sk' = set_byte(sk, p, 1);
+        p' = p + 1;
+    }.sk;
+    if c.extra_skip >= 0 then set_byte(s1, c.extra_skip, 1) else s1
+}
+
 /// Runs one deterministic linear raw-Wasm memory-offset folding pass over [insts].
 local fold_wasm_one_pass(insts: [WasmMemInst]) -> WasmPassOut {
     n = insts.len;
@@ -300,45 +340,43 @@ local fold_wasm_one_pass(insts: [WasmMemInst]) -> WasmPassOut {
         if get_byte(skip, i, 0) != 0 {
             i' = i + 1;
         } else {
-            i0 = insts[i];
-            is_std = i + 2 < n && i0.op == WASM_OP[#i32Const] && insts[i + 1].op == WASM_OP[#i32Add];
-            is_comm = !is_std
-                && i + 3 < n
-                && i0.op == WASM_OP[#i32Const]
-                && insts[i + 1].op == WASM_OP[#localGet]
-                && insts[i + 2].op == WASM_OP[#i32Add];
-            if is_std || is_comm {
-                add_idx = if is_std then i + FOLD_CFG[#stdAddOff] else i + FOLD_CFG[#commAddOff];
-                delta = i0.imm0;
-                match find_wasm_consumer(insts, add_idx + 1) {
-                    #noTarget -> {
-                        i' = i + 1;
-                    },
-                    #loadAt(ti) -> match checked_fold_offset(get_byte(offs, ti, -1), delta) {
-                        #noFold -> {
+            match match_wasm_mem_cand(insts, i) {
+                #noCand -> {
+                    i' = i + 1;
+                },
+                cand -> {
+                    tgt = if cand.use_wrap_scan then find_wrap_consumer(
+                        insts,
+                        cand.scan_from,
+                    ) else find_wasm_consumer(insts, cand.scan_from);
+                    match tgt {
+                        #noTarget -> {
                             i' = i + 1;
                         },
-                        sum -> {
-                            skip' = set_byte(set_byte(skip, i, 1), add_idx, 1);
-                            offs' = set_byte(offs, ti, sum);
-                            lf' = lf + 1;
-                            i' = i + 1;
+                        #loadAt(ti) -> match eval_cand_offset(get_byte(offs, ti, -1), cand) {
+                            #noFold -> {
+                                i' = i + 1;
+                            },
+                            sum -> {
+                                skip' = mark_cand_skips(skip, cand);
+                                offs' = set_byte(offs, ti, sum);
+                                lf' = lf + 1;
+                                i' = i + 1;
+                            },
                         },
-                    },
-                    #storeAt(ti) -> match checked_fold_offset(get_byte(offs, ti, -1), delta) {
-                        #noFold -> {
-                            i' = i + 1;
+                        #storeAt(ti) -> match eval_cand_offset(get_byte(offs, ti, -1), cand) {
+                            #noFold -> {
+                                i' = i + 1;
+                            },
+                            sum -> {
+                                skip' = mark_cand_skips(skip, cand);
+                                offs' = set_byte(offs, ti, sum);
+                                sf' = sf + 1;
+                                i' = i + 1;
+                            },
                         },
-                        sum -> {
-                            skip' = set_byte(set_byte(skip, i, 1), add_idx, 1);
-                            offs' = set_byte(offs, ti, sum);
-                            sf' = sf + 1;
-                            i' = i + 1;
-                        },
-                    },
-                };
-            } else {
-                i' = i + 1;
+                    };
+                },
             };
         };
     };

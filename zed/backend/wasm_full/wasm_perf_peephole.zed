@@ -1,0 +1,172 @@
+//! Verified WebAssembly 2.0 + SIMD128 stack-caching, local-traffic, and scaled-offset peephole optimizer
+//! (`zed/backend/wasm_full/wasm_perf_peephole.zed`, `PortCaps = []`).
+//!
+//! Wired live into `lower_helpers.optimize_wasm_body_instrs_ex`:
+//! 1. Fuses `local.set $x; local.get $x` -> `local.tee $x` (full ULEB32 local index support).
+//! 2. Folds `local.tee $x; drop` -> `local.set $x` and eliminates dead `local.get $x; drop` (while preserving
+//!    `i32.const <code>; drop; unreachable` trap markers untouched).
+//! 3. Eliminates redundant `i64.const 0; i64.add`, `i32.const 0; i32.add`, and `nop`.
+//! 4. Folds non-negative, overflow-safe `i64.const 3; i64.shl` + constant offsets and `i32.const K; i32.add`
+//!    into linear-memory load/store `memarg.offset` via `fold_wasm_mem_offsets`.
+//! 5. Strictly skips `@cryptosafe` functions verbatim (never folds secret-dependent branches or offsets).
+
+PortCaps = [];
+
+import leb128.{get_byte, push_uleb_unchecked};
+import wasm_full.consts.{WASM_OP};
+import wasm_opt_mem_offset.{WasmMemFoldResult, fold_wasm_mem_offsets};
+import wasm_opt_mem_offset_helpers.{WasmMemInst, decode_wasm_mem_stream};
+
+/// Fail-closed decode error atom for `optimize_wasm_perf_peephole`.
+type WasmPerfPeepErr = #wasmDecodeError;
+
+/// Per-rule rewrite audit counters returned by `optimize_wasm_perf_peephole`.
+struct WasmPerfPeepStats {
+    tee_fusions: int,
+    tee_drop_folds: int,
+    dead_get_drops: int,
+    add_zero_elims: int,
+    mem_offset_folds: int,
+    nops_stripped: int,
+    bytes_before: int,
+    bytes_after: int,
+    untouched_cryptosafe: bool,
+}
+
+/// Output of `optimize_wasm_perf_peephole`: rewritten Wasm bytecode plus audit [WasmPerfPeepStats].
+struct WasmPerfPeepResult { code: [int], stats: WasmPerfPeepStats }
+
+local struct SweepOut { code: [int], tees: int, tdrops: int, gdrops: int, add0s: int, nops: int }
+
+local PEEP_CFG = { #maxIters -> 4 };
+
+/// Returns zero-initialized [WasmPerfPeepStats] for an input body of [nbytes] bytes.
+wasm_perf_peep_stats_zero(nbytes: int, untouched_cs: bool) -> WasmPerfPeepStats = WasmPerfPeepStats(
+    tee_fusions: 0,
+    tee_drop_folds: 0,
+    dead_get_drops: 0,
+    add_zero_elims: 0,
+    mem_offset_folds: 0,
+    nops_stripped: 0,
+    bytes_before: nbytes,
+    bytes_after: nbytes,
+    untouched_cryptosafe: untouched_cs,
+);
+
+local copy_slice(dst: [int], src: [int], s: int, e: int) -> [int] = loop {
+    initial .p = s;
+    initial .out = dst;
+    while p < e;
+    out' = out.push(get_byte(src, p, 0));
+    p' = p + 1;
+}.out;
+
+local clamp_u(v: int) -> int[0..] = if v < 0 then 0 else v;
+
+local emit_local_u(buf: [int], op: int, loc: int) -> [int] = push_uleb_unchecked(buf.push(op), clamp_u(loc));
+
+/// Returns `true` iff `(a, b)` is a redundant `i64.const 0; i64.add` or `i32.const 0; i32.add` pair.
+local is_add_zero_pair(a: WasmMemInst, b: WasmMemInst) -> bool = a.op == WASM_OP[#i64Const]
+    && a.imm0 == 0
+    && b.op == WASM_OP[#i64Add]
+    || a.op == WASM_OP[#i32Const] && a.imm0 == 0 && b.op == WASM_OP[#i32Add];
+
+/// Runs one linear `O(N)` stack-caching & local-traffic peephole sweep over decoded [insts].
+local run_stack_sweep(src: [int], insts: [WasmMemInst]) -> SweepOut {
+    n = insts.len;
+    st = loop {
+        initial i = 0;
+        initial .out: [int] = [];
+        initial .tees = 0;
+        initial .tdrops = 0;
+        initial .gdrops = 0;
+        initial .add0s = 0;
+        initial .nops = 0;
+        while i < n;
+        a = insts[i];
+        if a.op == WASM_OP[#nop] {
+            nops' = nops + 1;
+            i' = i + 1;
+        } else if i + 1 < n
+            && a.op == WASM_OP[#localSet]
+            && insts[i + 1].op == WASM_OP[#localGet]
+            && a.imm0 == insts[i + 1].imm0 {
+            out' = emit_local_u(out, WASM_OP[#localTee], a.imm0);
+            tees' = tees + 1;
+            i' = i + 2;
+        } else if i + 1 < n && a.op == WASM_OP[#localTee] && insts[i + 1].op == WASM_OP[#drop] {
+            out' = emit_local_u(out, WASM_OP[#localSet], a.imm0);
+            tdrops' = tdrops + 1;
+            i' = i + 2;
+        } else if i + 1 < n && a.op == WASM_OP[#localGet] && insts[i + 1].op == WASM_OP[#drop] {
+            gdrops' = gdrops + 1;
+            i' = i + 2;
+        } else if i + 1 < n && is_add_zero_pair(a, insts[i + 1]) {
+            add0s' = add0s + 1;
+            i' = i + 2;
+        } else {
+            out' = copy_slice(out, src, a.s, a.e);
+            i' = i + 1;
+        };
+    };
+    SweepOut(
+        code: st.out,
+        tees: st.tees,
+        tdrops: st.tdrops,
+        gdrops: st.gdrops,
+        add0s: st.add0s,
+        nops: st.nops,
+    )
+}
+
+/// Runs bounded-fixpoint stack-caching, local-traffic, and `shl 3` / constant `memarg.offset` peepholes over
+/// raw Wasm bytecode [code], strictly skipping `@cryptosafe` functions verbatim.
+optimize_wasm_perf_peephole(code: [int], has_mem: bool, is_cryptosafe: bool) -> WasmPerfPeepResult
+    | WasmPerfPeepErr = if is_cryptosafe {
+    WasmPerfPeepResult(code:, stats: wasm_perf_peep_stats_zero(code.len, true))
+} else {
+    match decode_wasm_mem_stream(code) {
+        #wasmDecodeError -> #wasmDecodeError,
+        _ -> {
+            fp = loop it {
+                initial .cur = code;
+                initial .st = wasm_perf_peep_stats_zero(code.len, false);
+                initial .ok = true;
+                initial .cont = true;
+                while it < PEEP_CFG[#maxIters] && ok && cont;
+                match decode_wasm_mem_stream(cur) {
+                    #wasmDecodeError -> {
+                        ok' = false;
+                    },
+                    ins -> {
+                        sw = run_stack_sweep(cur, ins);
+                        (nxt, mf) = if !has_mem { (sw.code, 0) } else {
+                            match fold_wasm_mem_offsets(sw.code, false) {
+                                (mr is WasmMemFoldResult) -> (mr.code, mr.folds),
+                                _ -> (sw.code, 0),
+                            }
+                        };
+                        chg = sw.tees + sw.tdrops + sw.gdrops + sw.add0s + sw.nops + mf;
+                        cur' = nxt;
+                        st' = st with {
+                            tee_fusions = st.tee_fusions + sw.tees,
+                            tee_drop_folds = st.tee_drop_folds + sw.tdrops,
+                            dead_get_drops = st.dead_get_drops + sw.gdrops,
+                            add_zero_elims = st.add_zero_elims + sw.add0s,
+                            mem_offset_folds = st.mem_offset_folds + mf,
+                            nops_stripped = st.nops_stripped + sw.nops,
+                            bytes_after = nxt.len,
+                        };
+                        cont' = chg > 0;
+                    },
+                };
+            };
+            if !fp.ok { #wasmDecodeError } else {
+                match decode_wasm_mem_stream(fp.cur) {
+                    #wasmDecodeError -> #wasmDecodeError,
+                    _ -> WasmPerfPeepResult(code: fp.cur, stats: fp.st),
+                }
+            }
+        },
+    }
+};
