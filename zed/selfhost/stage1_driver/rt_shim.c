@@ -8112,34 +8112,356 @@ S1Word s1_fs_file_exists(int64_t path_ptr, int64_t perm_tag, int64_t io_tag) {
 }
 
 /* --- 6. Full-Surface Runtime Helpers (stdin, case, pow, join, bytes, contains, clock) --- */
+/* Full Unicode 17.0 case-mapping tables (C22) with O(log N) binary search and ASCII fast path. */
+typedef struct { uint32_t lo, hi; uint8_t step; int32_t delta; } S1UcCaseRun;
+typedef struct { uint32_t cp; uint16_t out[3]; uint8_t len; } S1UcCaseMulti;
+static const S1UcCaseRun g_s1_uc_lower_runs[184] = {
+    {0xC0u,0xD6u,1u,32},{0xD8u,0xDEu,1u,32},{0x100u,0x12Eu,2u,1},{0x132u,0x136u,2u,1},
+    {0x139u,0x147u,2u,1},{0x14Au,0x176u,2u,1},{0x178u,0x178u,1u,-121},{0x179u,0x17Du,2u,1},
+    {0x181u,0x181u,1u,210},{0x182u,0x184u,2u,1},{0x186u,0x186u,1u,206},{0x187u,0x187u,1u,1},
+    {0x189u,0x18Au,1u,205},{0x18Bu,0x18Bu,1u,1},{0x18Eu,0x18Eu,1u,79},{0x18Fu,0x18Fu,1u,202},
+    {0x190u,0x190u,1u,203},{0x191u,0x191u,1u,1},{0x193u,0x193u,1u,205},{0x194u,0x194u,1u,207},
+    {0x196u,0x196u,1u,211},{0x197u,0x197u,1u,209},{0x198u,0x198u,1u,1},{0x19Cu,0x19Cu,1u,211},
+    {0x19Du,0x19Du,1u,213},{0x19Fu,0x19Fu,1u,214},{0x1A0u,0x1A4u,2u,1},{0x1A6u,0x1A6u,1u,218},
+    {0x1A7u,0x1A7u,1u,1},{0x1A9u,0x1A9u,1u,218},{0x1ACu,0x1ACu,1u,1},{0x1AEu,0x1AEu,1u,218},
+    {0x1AFu,0x1AFu,1u,1},{0x1B1u,0x1B2u,1u,217},{0x1B3u,0x1B5u,2u,1},{0x1B7u,0x1B7u,1u,219},
+    {0x1B8u,0x1B8u,1u,1},{0x1BCu,0x1BCu,1u,1},{0x1C4u,0x1C4u,1u,2},{0x1C5u,0x1C5u,1u,1},
+    {0x1C7u,0x1C7u,1u,2},{0x1C8u,0x1C8u,1u,1},{0x1CAu,0x1CAu,1u,2},{0x1CBu,0x1DBu,2u,1},
+    {0x1DEu,0x1EEu,2u,1},{0x1F1u,0x1F1u,1u,2},{0x1F2u,0x1F4u,2u,1},{0x1F6u,0x1F6u,1u,-97},
+    {0x1F7u,0x1F7u,1u,-56},{0x1F8u,0x21Eu,2u,1},{0x220u,0x220u,1u,-130},{0x222u,0x232u,2u,1},
+    {0x23Au,0x23Au,1u,10795},{0x23Bu,0x23Bu,1u,1},{0x23Du,0x23Du,1u,-163},{0x23Eu,0x23Eu,1u,10792},
+    {0x241u,0x241u,1u,1},{0x243u,0x243u,1u,-195},{0x244u,0x244u,1u,69},{0x245u,0x245u,1u,71},
+    {0x246u,0x24Eu,2u,1},{0x370u,0x372u,2u,1},{0x376u,0x376u,1u,1},{0x37Fu,0x37Fu,1u,116},
+    {0x386u,0x386u,1u,38},{0x388u,0x38Au,1u,37},{0x38Cu,0x38Cu,1u,64},{0x38Eu,0x38Fu,1u,63},
+    {0x391u,0x3A1u,1u,32},{0x3A3u,0x3ABu,1u,32},{0x3CFu,0x3CFu,1u,8},{0x3D8u,0x3EEu,2u,1},
+    {0x3F4u,0x3F4u,1u,-60},{0x3F7u,0x3F7u,1u,1},{0x3F9u,0x3F9u,1u,-7},{0x3FAu,0x3FAu,1u,1},
+    {0x3FDu,0x3FFu,1u,-130},{0x400u,0x40Fu,1u,80},{0x410u,0x42Fu,1u,32},{0x460u,0x480u,2u,1},
+    {0x48Au,0x4BEu,2u,1},{0x4C0u,0x4C0u,1u,15},{0x4C1u,0x4CDu,2u,1},{0x4D0u,0x52Eu,2u,1},
+    {0x531u,0x556u,1u,48},{0x10A0u,0x10C5u,1u,7264},{0x10C7u,0x10C7u,1u,7264},{0x10CDu,0x10CDu,1u,7264},
+    {0x13A0u,0x13EFu,1u,38864},{0x13F0u,0x13F5u,1u,8},{0x1C89u,0x1C89u,1u,1},{0x1C90u,0x1CBAu,1u,-3008},
+    {0x1CBDu,0x1CBFu,1u,-3008},{0x1E00u,0x1E94u,2u,1},{0x1E9Eu,0x1E9Eu,1u,-7615},{0x1EA0u,0x1EFEu,2u,1},
+    {0x1F08u,0x1F0Fu,1u,-8},{0x1F18u,0x1F1Du,1u,-8},{0x1F28u,0x1F2Fu,1u,-8},{0x1F38u,0x1F3Fu,1u,-8},
+    {0x1F48u,0x1F4Du,1u,-8},{0x1F59u,0x1F5Fu,2u,-8},{0x1F68u,0x1F6Fu,1u,-8},{0x1F88u,0x1F8Fu,1u,-8},
+    {0x1F98u,0x1F9Fu,1u,-8},{0x1FA8u,0x1FAFu,1u,-8},{0x1FB8u,0x1FB9u,1u,-8},{0x1FBAu,0x1FBBu,1u,-74},
+    {0x1FBCu,0x1FBCu,1u,-9},{0x1FC8u,0x1FCBu,1u,-86},{0x1FCCu,0x1FCCu,1u,-9},{0x1FD8u,0x1FD9u,1u,-8},
+    {0x1FDAu,0x1FDBu,1u,-100},{0x1FE8u,0x1FE9u,1u,-8},{0x1FEAu,0x1FEBu,1u,-112},{0x1FECu,0x1FECu,1u,-7},
+    {0x1FF8u,0x1FF9u,1u,-128},{0x1FFAu,0x1FFBu,1u,-126},{0x1FFCu,0x1FFCu,1u,-9},{0x2126u,0x2126u,1u,-7517},
+    {0x212Au,0x212Au,1u,-8383},{0x212Bu,0x212Bu,1u,-8262},{0x2132u,0x2132u,1u,28},{0x2160u,0x216Fu,1u,16},
+    {0x2183u,0x2183u,1u,1},{0x24B6u,0x24CFu,1u,26},{0x2C00u,0x2C2Fu,1u,48},{0x2C60u,0x2C60u,1u,1},
+    {0x2C62u,0x2C62u,1u,-10743},{0x2C63u,0x2C63u,1u,-3814},{0x2C64u,0x2C64u,1u,-10727},{0x2C67u,0x2C6Bu,2u,1},
+    {0x2C6Du,0x2C6Du,1u,-10780},{0x2C6Eu,0x2C6Eu,1u,-10749},{0x2C6Fu,0x2C6Fu,1u,-10783},{0x2C70u,0x2C70u,1u,-10782},
+    {0x2C72u,0x2C72u,1u,1},{0x2C75u,0x2C75u,1u,1},{0x2C7Eu,0x2C7Fu,1u,-10815},{0x2C80u,0x2CE2u,2u,1},
+    {0x2CEBu,0x2CEDu,2u,1},{0x2CF2u,0x2CF2u,1u,1},{0xA640u,0xA66Cu,2u,1},{0xA680u,0xA69Au,2u,1},
+    {0xA722u,0xA72Eu,2u,1},{0xA732u,0xA76Eu,2u,1},{0xA779u,0xA77Bu,2u,1},{0xA77Du,0xA77Du,1u,-35332},
+    {0xA77Eu,0xA786u,2u,1},{0xA78Bu,0xA78Bu,1u,1},{0xA78Du,0xA78Du,1u,-42280},{0xA790u,0xA792u,2u,1},
+    {0xA796u,0xA7A8u,2u,1},{0xA7AAu,0xA7AAu,1u,-42308},{0xA7ABu,0xA7ABu,1u,-42319},{0xA7ACu,0xA7ACu,1u,-42315},
+    {0xA7ADu,0xA7ADu,1u,-42305},{0xA7AEu,0xA7AEu,1u,-42308},{0xA7B0u,0xA7B0u,1u,-42258},{0xA7B1u,0xA7B1u,1u,-42282},
+    {0xA7B2u,0xA7B2u,1u,-42261},{0xA7B3u,0xA7B3u,1u,928},{0xA7B4u,0xA7C2u,2u,1},{0xA7C4u,0xA7C4u,1u,-48},
+    {0xA7C5u,0xA7C5u,1u,-42307},{0xA7C6u,0xA7C6u,1u,-35384},{0xA7C7u,0xA7C9u,2u,1},{0xA7CBu,0xA7CBu,1u,-42343},
+    {0xA7CCu,0xA7DAu,2u,1},{0xA7DCu,0xA7DCu,1u,-42561},{0xA7F5u,0xA7F5u,1u,1},{0xFF21u,0xFF3Au,1u,32},
+    {0x10400u,0x10427u,1u,40},{0x104B0u,0x104D3u,1u,40},{0x10570u,0x1057Au,1u,39},{0x1057Cu,0x1058Au,1u,39},
+    {0x1058Cu,0x10592u,1u,39},{0x10594u,0x10595u,1u,39},{0x10C80u,0x10CB2u,1u,64},{0x10D50u,0x10D65u,1u,32},
+    {0x118A0u,0x118BFu,1u,32},{0x16E40u,0x16E5Fu,1u,32},{0x16EA0u,0x16EB8u,1u,27},{0x1E900u,0x1E921u,1u,34},
+};
+static const S1UcCaseRun g_s1_uc_upper_runs[197] = {
+    {0xB5u,0xB5u,1u,743},{0xE0u,0xF6u,1u,-32},{0xF8u,0xFEu,1u,-32},{0xFFu,0xFFu,1u,121},
+    {0x101u,0x12Fu,2u,-1},{0x131u,0x131u,1u,-232},{0x133u,0x137u,2u,-1},{0x13Au,0x148u,2u,-1},
+    {0x14Bu,0x177u,2u,-1},{0x17Au,0x17Eu,2u,-1},{0x17Fu,0x17Fu,1u,-300},{0x180u,0x180u,1u,195},
+    {0x183u,0x185u,2u,-1},{0x188u,0x188u,1u,-1},{0x18Cu,0x18Cu,1u,-1},{0x192u,0x192u,1u,-1},
+    {0x195u,0x195u,1u,97},{0x199u,0x199u,1u,-1},{0x19Au,0x19Au,1u,163},{0x19Bu,0x19Bu,1u,42561},
+    {0x19Eu,0x19Eu,1u,130},{0x1A1u,0x1A5u,2u,-1},{0x1A8u,0x1A8u,1u,-1},{0x1ADu,0x1ADu,1u,-1},
+    {0x1B0u,0x1B0u,1u,-1},{0x1B4u,0x1B6u,2u,-1},{0x1B9u,0x1B9u,1u,-1},{0x1BDu,0x1BDu,1u,-1},
+    {0x1BFu,0x1BFu,1u,56},{0x1C5u,0x1C5u,1u,-1},{0x1C6u,0x1C6u,1u,-2},{0x1C8u,0x1C8u,1u,-1},
+    {0x1C9u,0x1C9u,1u,-2},{0x1CBu,0x1CBu,1u,-1},{0x1CCu,0x1CCu,1u,-2},{0x1CEu,0x1DCu,2u,-1},
+    {0x1DDu,0x1DDu,1u,-79},{0x1DFu,0x1EFu,2u,-1},{0x1F2u,0x1F2u,1u,-1},{0x1F3u,0x1F3u,1u,-2},
+    {0x1F5u,0x1F5u,1u,-1},{0x1F9u,0x21Fu,2u,-1},{0x223u,0x233u,2u,-1},{0x23Cu,0x23Cu,1u,-1},
+    {0x23Fu,0x240u,1u,10815},{0x242u,0x242u,1u,-1},{0x247u,0x24Fu,2u,-1},{0x250u,0x250u,1u,10783},
+    {0x251u,0x251u,1u,10780},{0x252u,0x252u,1u,10782},{0x253u,0x253u,1u,-210},{0x254u,0x254u,1u,-206},
+    {0x256u,0x257u,1u,-205},{0x259u,0x259u,1u,-202},{0x25Bu,0x25Bu,1u,-203},{0x25Cu,0x25Cu,1u,42319},
+    {0x260u,0x260u,1u,-205},{0x261u,0x261u,1u,42315},{0x263u,0x263u,1u,-207},{0x264u,0x264u,1u,42343},
+    {0x265u,0x265u,1u,42280},{0x266u,0x266u,1u,42308},{0x268u,0x268u,1u,-209},{0x269u,0x269u,1u,-211},
+    {0x26Au,0x26Au,1u,42308},{0x26Bu,0x26Bu,1u,10743},{0x26Cu,0x26Cu,1u,42305},{0x26Fu,0x26Fu,1u,-211},
+    {0x271u,0x271u,1u,10749},{0x272u,0x272u,1u,-213},{0x275u,0x275u,1u,-214},{0x27Du,0x27Du,1u,10727},
+    {0x280u,0x280u,1u,-218},{0x282u,0x282u,1u,42307},{0x283u,0x283u,1u,-218},{0x287u,0x287u,1u,42282},
+    {0x288u,0x288u,1u,-218},{0x289u,0x289u,1u,-69},{0x28Au,0x28Bu,1u,-217},{0x28Cu,0x28Cu,1u,-71},
+    {0x292u,0x292u,1u,-219},{0x29Du,0x29Du,1u,42261},{0x29Eu,0x29Eu,1u,42258},{0x345u,0x345u,1u,84},
+    {0x371u,0x373u,2u,-1},{0x377u,0x377u,1u,-1},{0x37Bu,0x37Du,1u,130},{0x3ACu,0x3ACu,1u,-38},
+    {0x3ADu,0x3AFu,1u,-37},{0x3B1u,0x3C1u,1u,-32},{0x3C2u,0x3C2u,1u,-31},{0x3C3u,0x3CBu,1u,-32},
+    {0x3CCu,0x3CCu,1u,-64},{0x3CDu,0x3CEu,1u,-63},{0x3D0u,0x3D0u,1u,-62},{0x3D1u,0x3D1u,1u,-57},
+    {0x3D5u,0x3D5u,1u,-47},{0x3D6u,0x3D6u,1u,-54},{0x3D7u,0x3D7u,1u,-8},{0x3D9u,0x3EFu,2u,-1},
+    {0x3F0u,0x3F0u,1u,-86},{0x3F1u,0x3F1u,1u,-80},{0x3F2u,0x3F2u,1u,7},{0x3F3u,0x3F3u,1u,-116},
+    {0x3F5u,0x3F5u,1u,-96},{0x3F8u,0x3F8u,1u,-1},{0x3FBu,0x3FBu,1u,-1},{0x430u,0x44Fu,1u,-32},
+    {0x450u,0x45Fu,1u,-80},{0x461u,0x481u,2u,-1},{0x48Bu,0x4BFu,2u,-1},{0x4C2u,0x4CEu,2u,-1},
+    {0x4CFu,0x4CFu,1u,-15},{0x4D1u,0x52Fu,2u,-1},{0x561u,0x586u,1u,-48},{0x10D0u,0x10FAu,1u,3008},
+    {0x10FDu,0x10FFu,1u,3008},{0x13F8u,0x13FDu,1u,-8},{0x1C80u,0x1C80u,1u,-6254},{0x1C81u,0x1C81u,1u,-6253},
+    {0x1C82u,0x1C82u,1u,-6244},{0x1C83u,0x1C84u,1u,-6242},{0x1C85u,0x1C85u,1u,-6243},{0x1C86u,0x1C86u,1u,-6236},
+    {0x1C87u,0x1C87u,1u,-6181},{0x1C88u,0x1C88u,1u,35266},{0x1C8Au,0x1C8Au,1u,-1},{0x1D79u,0x1D79u,1u,35332},
+    {0x1D7Du,0x1D7Du,1u,3814},{0x1D8Eu,0x1D8Eu,1u,35384},{0x1E01u,0x1E95u,2u,-1},{0x1E9Bu,0x1E9Bu,1u,-59},
+    {0x1EA1u,0x1EFFu,2u,-1},{0x1F00u,0x1F07u,1u,8},{0x1F10u,0x1F15u,1u,8},{0x1F20u,0x1F27u,1u,8},
+    {0x1F30u,0x1F37u,1u,8},{0x1F40u,0x1F45u,1u,8},{0x1F51u,0x1F57u,2u,8},{0x1F60u,0x1F67u,1u,8},
+    {0x1F70u,0x1F71u,1u,74},{0x1F72u,0x1F75u,1u,86},{0x1F76u,0x1F77u,1u,100},{0x1F78u,0x1F79u,1u,128},
+    {0x1F7Au,0x1F7Bu,1u,112},{0x1F7Cu,0x1F7Du,1u,126},{0x1FB0u,0x1FB1u,1u,8},{0x1FBEu,0x1FBEu,1u,-7205},
+    {0x1FD0u,0x1FD1u,1u,8},{0x1FE0u,0x1FE1u,1u,8},{0x1FE5u,0x1FE5u,1u,7},{0x214Eu,0x214Eu,1u,-28},
+    {0x2170u,0x217Fu,1u,-16},{0x2184u,0x2184u,1u,-1},{0x24D0u,0x24E9u,1u,-26},{0x2C30u,0x2C5Fu,1u,-48},
+    {0x2C61u,0x2C61u,1u,-1},{0x2C65u,0x2C65u,1u,-10795},{0x2C66u,0x2C66u,1u,-10792},{0x2C68u,0x2C6Cu,2u,-1},
+    {0x2C73u,0x2C73u,1u,-1},{0x2C76u,0x2C76u,1u,-1},{0x2C81u,0x2CE3u,2u,-1},{0x2CECu,0x2CEEu,2u,-1},
+    {0x2CF3u,0x2CF3u,1u,-1},{0x2D00u,0x2D25u,1u,-7264},{0x2D27u,0x2D27u,1u,-7264},{0x2D2Du,0x2D2Du,1u,-7264},
+    {0xA641u,0xA66Du,2u,-1},{0xA681u,0xA69Bu,2u,-1},{0xA723u,0xA72Fu,2u,-1},{0xA733u,0xA76Fu,2u,-1},
+    {0xA77Au,0xA77Cu,2u,-1},{0xA77Fu,0xA787u,2u,-1},{0xA78Cu,0xA78Cu,1u,-1},{0xA791u,0xA793u,2u,-1},
+    {0xA794u,0xA794u,1u,48},{0xA797u,0xA7A9u,2u,-1},{0xA7B5u,0xA7C3u,2u,-1},{0xA7C8u,0xA7CAu,2u,-1},
+    {0xA7CDu,0xA7DBu,2u,-1},{0xA7F6u,0xA7F6u,1u,-1},{0xAB53u,0xAB53u,1u,-928},{0xAB70u,0xABBFu,1u,-38864},
+    {0xFF41u,0xFF5Au,1u,-32},{0x10428u,0x1044Fu,1u,-40},{0x104D8u,0x104FBu,1u,-40},{0x10597u,0x105A1u,1u,-39},
+    {0x105A3u,0x105B1u,1u,-39},{0x105B3u,0x105B9u,1u,-39},{0x105BBu,0x105BCu,1u,-39},{0x10CC0u,0x10CF2u,1u,-64},
+    {0x10D70u,0x10D85u,1u,-32},{0x118C0u,0x118DFu,1u,-32},{0x16E60u,0x16E7Fu,1u,-32},{0x16EBBu,0x16ED3u,1u,-27},
+    {0x1E922u,0x1E943u,1u,-34},
+};
+static const S1UcCaseMulti g_s1_uc_upper_multi[102] = {
+    {0xDFu,{83u,83u,0u},2u},{0x149u,{700u,78u,0u},2u},{0x1F0u,{74u,780u,0u},2u},
+    {0x390u,{921u,776u,769u},3u},{0x3B0u,{933u,776u,769u},3u},{0x587u,{1333u,1362u,0u},2u},
+    {0x1E96u,{72u,817u,0u},2u},{0x1E97u,{84u,776u,0u},2u},{0x1E98u,{87u,778u,0u},2u},
+    {0x1E99u,{89u,778u,0u},2u},{0x1E9Au,{65u,702u,0u},2u},{0x1F50u,{933u,787u,0u},2u},
+    {0x1F52u,{933u,787u,768u},3u},{0x1F54u,{933u,787u,769u},3u},{0x1F56u,{933u,787u,834u},3u},
+    {0x1F80u,{7944u,921u,0u},2u},{0x1F81u,{7945u,921u,0u},2u},{0x1F82u,{7946u,921u,0u},2u},
+    {0x1F83u,{7947u,921u,0u},2u},{0x1F84u,{7948u,921u,0u},2u},{0x1F85u,{7949u,921u,0u},2u},
+    {0x1F86u,{7950u,921u,0u},2u},{0x1F87u,{7951u,921u,0u},2u},{0x1F88u,{7944u,921u,0u},2u},
+    {0x1F89u,{7945u,921u,0u},2u},{0x1F8Au,{7946u,921u,0u},2u},{0x1F8Bu,{7947u,921u,0u},2u},
+    {0x1F8Cu,{7948u,921u,0u},2u},{0x1F8Du,{7949u,921u,0u},2u},{0x1F8Eu,{7950u,921u,0u},2u},
+    {0x1F8Fu,{7951u,921u,0u},2u},{0x1F90u,{7976u,921u,0u},2u},{0x1F91u,{7977u,921u,0u},2u},
+    {0x1F92u,{7978u,921u,0u},2u},{0x1F93u,{7979u,921u,0u},2u},{0x1F94u,{7980u,921u,0u},2u},
+    {0x1F95u,{7981u,921u,0u},2u},{0x1F96u,{7982u,921u,0u},2u},{0x1F97u,{7983u,921u,0u},2u},
+    {0x1F98u,{7976u,921u,0u},2u},{0x1F99u,{7977u,921u,0u},2u},{0x1F9Au,{7978u,921u,0u},2u},
+    {0x1F9Bu,{7979u,921u,0u},2u},{0x1F9Cu,{7980u,921u,0u},2u},{0x1F9Du,{7981u,921u,0u},2u},
+    {0x1F9Eu,{7982u,921u,0u},2u},{0x1F9Fu,{7983u,921u,0u},2u},{0x1FA0u,{8040u,921u,0u},2u},
+    {0x1FA1u,{8041u,921u,0u},2u},{0x1FA2u,{8042u,921u,0u},2u},{0x1FA3u,{8043u,921u,0u},2u},
+    {0x1FA4u,{8044u,921u,0u},2u},{0x1FA5u,{8045u,921u,0u},2u},{0x1FA6u,{8046u,921u,0u},2u},
+    {0x1FA7u,{8047u,921u,0u},2u},{0x1FA8u,{8040u,921u,0u},2u},{0x1FA9u,{8041u,921u,0u},2u},
+    {0x1FAAu,{8042u,921u,0u},2u},{0x1FABu,{8043u,921u,0u},2u},{0x1FACu,{8044u,921u,0u},2u},
+    {0x1FADu,{8045u,921u,0u},2u},{0x1FAEu,{8046u,921u,0u},2u},{0x1FAFu,{8047u,921u,0u},2u},
+    {0x1FB2u,{8122u,921u,0u},2u},{0x1FB3u,{913u,921u,0u},2u},{0x1FB4u,{902u,921u,0u},2u},
+    {0x1FB6u,{913u,834u,0u},2u},{0x1FB7u,{913u,834u,921u},3u},{0x1FBCu,{913u,921u,0u},2u},
+    {0x1FC2u,{8138u,921u,0u},2u},{0x1FC3u,{919u,921u,0u},2u},{0x1FC4u,{905u,921u,0u},2u},
+    {0x1FC6u,{919u,834u,0u},2u},{0x1FC7u,{919u,834u,921u},3u},{0x1FCCu,{919u,921u,0u},2u},
+    {0x1FD2u,{921u,776u,768u},3u},{0x1FD3u,{921u,776u,769u},3u},{0x1FD6u,{921u,834u,0u},2u},
+    {0x1FD7u,{921u,776u,834u},3u},{0x1FE2u,{933u,776u,768u},3u},{0x1FE3u,{933u,776u,769u},3u},
+    {0x1FE4u,{929u,787u,0u},2u},{0x1FE6u,{933u,834u,0u},2u},{0x1FE7u,{933u,776u,834u},3u},
+    {0x1FF2u,{8186u,921u,0u},2u},{0x1FF3u,{937u,921u,0u},2u},{0x1FF4u,{911u,921u,0u},2u},
+    {0x1FF6u,{937u,834u,0u},2u},{0x1FF7u,{937u,834u,921u},3u},{0x1FFCu,{937u,921u,0u},2u},
+    {0xFB00u,{70u,70u,0u},2u},{0xFB01u,{70u,73u,0u},2u},{0xFB02u,{70u,76u,0u},2u},
+    {0xFB03u,{70u,70u,73u},3u},{0xFB04u,{70u,70u,76u},3u},{0xFB05u,{83u,84u,0u},2u},
+    {0xFB06u,{83u,84u,0u},2u},{0xFB13u,{1348u,1350u,0u},2u},{0xFB14u,{1348u,1333u,0u},2u},
+    {0xFB15u,{1348u,1339u,0u},2u},{0xFB16u,{1358u,1350u,0u},2u},{0xFB17u,{1348u,1341u,0u},2u},
+};
+
+static uint32_t s1_uc_lookup_run(const S1UcCaseRun *tbl, size_t n, uint32_t cp) {
+    size_t lo = 0u, hi = n;
+    while (lo < hi) {
+        size_t mid = lo + ((hi - lo) >> 1);
+        if (cp < tbl[mid].lo) hi = mid;
+        else if (cp > tbl[mid].hi) lo = mid + 1u;
+        else {
+            if (tbl[mid].step == 1u || ((cp - tbl[mid].lo) & 1u) == 0u) {
+                return (uint32_t)((int32_t)cp + tbl[mid].delta);
+            }
+            return cp;
+        }
+    }
+    return cp;
+}
+
+static const S1UcCaseMulti *s1_uc_lookup_upper_multi(uint32_t cp) {
+    size_t lo = 0u, hi = sizeof(g_s1_uc_upper_multi) / sizeof(g_s1_uc_upper_multi[0]);
+    while (lo < hi) {
+        size_t mid = lo + ((hi - lo) >> 1);
+        uint32_t k = g_s1_uc_upper_multi[mid].cp;
+        if (cp < k) hi = mid;
+        else if (cp > k) lo = mid + 1u;
+        else return &g_s1_uc_upper_multi[mid];
+    }
+    return NULL;
+}
+
+static size_t s1_uc_utf8_decode_one(const uint8_t *p, size_t n, uint32_t *out_cp) {
+    uint8_t b0 = p[0];
+    if (b0 < 0x80u) { *out_cp = b0; return 1u; }
+    if ((b0 & 0xE0u) == 0xC0u && n >= 2u && (p[1] & 0xC0u) == 0x80u) {
+        uint32_t cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(p[1] & 0x3Fu);
+        if (cp >= 0x80u) { *out_cp = cp; return 2u; }
+    } else if ((b0 & 0xF0u) == 0xE0u && n >= 3u && (p[1] & 0xC0u) == 0x80u && (p[2] & 0xC0u) == 0x80u) {
+        uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(p[1] & 0x3Fu) << 6)
+                    | (uint32_t)(p[2] & 0x3Fu);
+        if (cp >= 0x800u && (cp < 0xD800u || cp > 0xDFFFu)) { *out_cp = cp; return 3u; }
+    } else if ((b0 & 0xF8u) == 0xF0u && n >= 4u && (p[1] & 0xC0u) == 0x80u
+               && (p[2] & 0xC0u) == 0x80u && (p[3] & 0xC0u) == 0x80u) {
+        uint32_t cp = ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(p[1] & 0x3Fu) << 12)
+                    | ((uint32_t)(p[2] & 0x3Fu) << 6) | (uint32_t)(p[3] & 0x3Fu);
+        if (cp >= 0x10000u && cp <= 0x10FFFFu) { *out_cp = cp; return 4u; }
+    }
+    *out_cp = 0xFFFFFFFFu;
+    return 1u;
+}
+
+static size_t s1_uc_utf8_encode_cp(uint32_t cp, uint8_t *dst) {
+    if (cp < 0x80u) { dst[0] = (uint8_t)cp; return 1u; }
+    if (cp < 0x800u) {
+        dst[0] = (uint8_t)(0xC0u | (cp >> 6));
+        dst[1] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        return 2u;
+    }
+    if (cp < 0x10000u) {
+        dst[0] = (uint8_t)(0xE0u | (cp >> 12));
+        dst[1] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+        dst[2] = (uint8_t)(0x80u | (cp & 0x3Fu));
+        return 3u;
+    }
+    dst[0] = (uint8_t)(0xF0u | (cp >> 18));
+    dst[1] = (uint8_t)(0x80u | ((cp >> 12) & 0x3Fu));
+    dst[2] = (uint8_t)(0x80u | ((cp >> 6) & 0x3Fu));
+    dst[3] = (uint8_t)(0x80u | (cp & 0x3Fu));
+    return 4u;
+}
+
+static int s1_uc_is_cased(uint32_t cp) {
+    if (cp < 0x80u) return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z');
+    if (cp == 0x0130u) return 1;
+    if (s1_uc_lookup_run(g_s1_uc_lower_runs, sizeof(g_s1_uc_lower_runs) / sizeof(g_s1_uc_lower_runs[0]), cp) != cp) {
+        return 1;
+    }
+    if (s1_uc_lookup_run(g_s1_uc_upper_runs, sizeof(g_s1_uc_upper_runs) / sizeof(g_s1_uc_upper_runs[0]), cp) != cp) {
+        return 1;
+    }
+    return s1_uc_lookup_upper_multi(cp) != NULL;
+}
+
+static int s1_uc_is_case_ignorable(uint32_t cp) {
+    if (cp == '\'' || cp == '.' || cp == ':' || cp == 0x00ADu || cp == 0x2019u || cp == 0x2018u) return 1;
+    return cp >= 0x0300u && cp <= 0x036Fu;
+}
+
+static int s1_uc_is_final_sigma(const uint8_t *s, size_t n, size_t pos, size_t cw, int prev_cased) {
+    if (!prev_cased) return 0;
+    size_t i = pos + cw;
+    while (i < n) {
+        uint32_t cp = 0u;
+        size_t w = s1_uc_utf8_decode_one(s + i, n - i, &cp);
+        if (cp == 0xFFFFFFFFu) return 1;
+        if (s1_uc_is_case_ignorable(cp)) { i += w; continue; }
+        return s1_uc_is_cased(cp) ? 0 : 1;
+    }
+    return 1;
+}
+
+static size_t s1_uc_map_str(const uint8_t *src, size_t len, int to_upper, uint8_t *dst, int *out_all_ascii) {
+    size_t out_len = 0u, i = 0u;
+    int prev_cased = 0;
+    while (i < len) {
+        uint8_t b0 = src[i];
+        if (b0 < 0x80u) {
+            uint8_t d = b0;
+            if (to_upper) {
+                if (b0 >= 'a' && b0 <= 'z') d = (uint8_t)(b0 - 32u);
+            } else {
+                if (b0 >= 'A' && b0 <= 'Z') d = (uint8_t)(b0 + 32u);
+                if ((b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z')) prev_cased = 1;
+                else if (!s1_uc_is_case_ignorable(b0)) prev_cased = 0;
+            }
+            if (dst) dst[out_len] = d;
+            out_len += 1u;
+            i += 1u;
+            continue;
+        }
+        uint32_t cp = 0u;
+        size_t cw = s1_uc_utf8_decode_one(src + i, len - i, &cp);
+        if (cp == 0xFFFFFFFFu) {
+            if (dst) dst[out_len] = b0;
+            if (out_all_ascii) *out_all_ascii = 0;
+            out_len += 1u;
+            prev_cased = 0;
+            i += 1u;
+            continue;
+        }
+        if (to_upper) {
+            const S1UcCaseMulti *mm = s1_uc_lookup_upper_multi(cp);
+            if (mm != NULL) {
+                for (uint8_t k = 0u; k < mm->len; ++k) {
+                    uint8_t tmp[4];
+                    uint32_t mc = (uint32_t)mm->out[k];
+                    if (mc >= 0x80u && out_all_ascii) *out_all_ascii = 0;
+                    size_t ew = s1_uc_utf8_encode_cp(mc, tmp);
+                    if (dst) memcpy(dst + out_len, tmp, ew);
+                    out_len += ew;
+                }
+            } else {
+                uint32_t mapped = s1_uc_lookup_run(
+                    g_s1_uc_upper_runs, sizeof(g_s1_uc_upper_runs) / sizeof(g_s1_uc_upper_runs[0]), cp);
+                uint8_t tmp[4];
+                if (mapped >= 0x80u && out_all_ascii) *out_all_ascii = 0;
+                size_t ew = s1_uc_utf8_encode_cp(mapped, tmp);
+                if (dst) memcpy(dst + out_len, tmp, ew);
+                out_len += ew;
+            }
+        } else {
+            if (cp == 0x0130u) {
+                if (dst) { dst[out_len] = 0x69u; dst[out_len + 1u] = 0xCCu; dst[out_len + 2u] = 0x87u; }
+                if (out_all_ascii) *out_all_ascii = 0;
+                out_len += 3u;
+                prev_cased = 1;
+            } else if (cp == 0x03A3u && s1_uc_is_final_sigma(src, len, i, cw, prev_cased)) {
+                if (dst) { dst[out_len] = 0xCFu; dst[out_len + 1u] = 0x82u; }
+                if (out_all_ascii) *out_all_ascii = 0;
+                out_len += 2u;
+                prev_cased = 1;
+            } else {
+                uint32_t mapped = s1_uc_lookup_run(
+                    g_s1_uc_lower_runs, sizeof(g_s1_uc_lower_runs) / sizeof(g_s1_uc_lower_runs[0]), cp);
+                uint8_t tmp[4];
+                if (mapped >= 0x80u && out_all_ascii) *out_all_ascii = 0;
+                size_t ew = s1_uc_utf8_encode_cp(mapped, tmp);
+                if (dst) memcpy(dst + out_len, tmp, ew);
+                out_len += ew;
+                if (mapped != cp || s1_uc_is_cased(cp)) prev_cased = 1;
+                else if (!s1_uc_is_case_ignorable(cp)) prev_cased = 0;
+            }
+        }
+        i += cw;
+    }
+    return out_len;
+}
+
+static S1_NOINLINE int64_t s1_str_case_slow(const S1Str *a, int to_upper) {
+    int all_ascii = 1;
+    size_t out_len = s1_uc_map_str(a->bytes, (size_t)a->len, to_upper, NULL, &all_ascii);
+    if (out_len == 0u) return (int64_t)(uintptr_t)g_empty_str_ptr;
+    S1Str *out = all_ascii ? s1_str_alloc_ascii((int64_t)out_len) : s1_str_alloc((int64_t)out_len);
+    (void)s1_uc_map_str(a->bytes, (size_t)a->len, to_upper, out->bytes, NULL);
+    return (int64_t)(uintptr_t)out;
+}
+
 int64_t s1_str_lower(int64_t s_ptr) {
     const S1Str *a = s1_as_str(s_ptr);
     if (a->len <= 0) return (int64_t)(uintptr_t)g_empty_str_ptr;
-    S1Str *out = s1_str_alloc(a->len);
-    uint8_t orb = 0u;
-    for (int64_t i = 0; i < a->len; ++i) {
-        uint8_t c = a->bytes[i];
-        uint8_t d = (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32) : c;
-        out->bytes[i] = d;
-        orb |= d;
+    if (__builtin_expect(s1_str_is_ascii(a), 1)) {
+        S1Str *out = s1_str_alloc_ascii(a->len);
+        for (int64_t i = 0; i < a->len; ++i) {
+            uint8_t c = a->bytes[i];
+            out->bytes[i] = (c >= 'A' && c <= 'Z') ? (uint8_t)(c + 32u) : c;
+        }
+        return (int64_t)(uintptr_t)out;
     }
-    if ((orb & 0x80u) == 0u) s1_hdr(out)->meta |= S1_STR_META_ASCII;
-    return (int64_t)(uintptr_t)out;
+    return s1_str_case_slow(a, 0);
 }
 
 int64_t s1_str_upper(int64_t s_ptr) {
     const S1Str *a = s1_as_str(s_ptr);
     if (a->len <= 0) return (int64_t)(uintptr_t)g_empty_str_ptr;
-    S1Str *out = s1_str_alloc(a->len);
-    uint8_t orb = 0u;
-    for (int64_t i = 0; i < a->len; ++i) {
-        uint8_t c = a->bytes[i];
-        uint8_t d = (c >= 'a' && c <= 'z') ? (uint8_t)(c - 32) : c;
-        out->bytes[i] = d;
-        orb |= d;
+    if (__builtin_expect(s1_str_is_ascii(a), 1)) {
+        S1Str *out = s1_str_alloc_ascii(a->len);
+        for (int64_t i = 0; i < a->len; ++i) {
+            uint8_t c = a->bytes[i];
+            out->bytes[i] = (c >= 'a' && c <= 'z') ? (uint8_t)(c - 32u) : c;
+        }
+        return (int64_t)(uintptr_t)out;
     }
-    if ((orb & 0x80u) == 0u) s1_hdr(out)->meta |= S1_STR_META_ASCII;
-    return (int64_t)(uintptr_t)out;
+    return s1_str_case_slow(a, 1);
 }
 
 int64_t s1_bytes_from_words(int64_t buf_ptr, int64_t len) {
@@ -9891,30 +10213,81 @@ double s1_f64_round(double x) {
     double r = (ce - x >= 0.5) ? (ce - 1.0) : ce;
     return (r == 0.0) ? -0.0 : r;
 }
-double s1_f64_exp(double x) {
-    if (__builtin_expect(s1_f64_isnan(x), 0)) return s1_f64_qnan();
-    if (__builtin_expect(x > 0x1.62e42fefa39efp+9, 0)) return s1_f64_pos_inf();
-    if (__builtin_expect(x < -745.2, 0)) return 0.0;
+/* Portable FMA-immune double-double helpers for <= 1 ULP pow/log/exp/expm1/sinh/tanh (C20, zero -lm). */
+typedef struct { double hi, lo; } S1DD;
+static inline S1DD s1_dd_two_sum(double a, double b) {
+    double s = a + b;
+    double v = s - a;
+    double e = (a - (s - v)) + (b - v);
+    S1DD r = {s, e};
+    return r;
+}
+static inline S1DD s1_dd_quick_two_sum(double a, double b) {
+    double s = a + b;
+    double e = b - (s - a);
+    S1DD r = {s, e};
+    return r;
+}
+static inline double s1_dd_hi26(double x) {
+    return s1_u64_to_dbl(s1_dbl_to_u64(x) & 0xFFFFFFFFF8000000ULL);
+}
+static inline S1DD s1_dd_two_prod(double a, double b) {
+    double p = a * b;
+    double ah = s1_dd_hi26(a), al = a - ah;
+    double bh = s1_dd_hi26(b), bl = b - bh;
+    double err = ((ah * bh - p) + ah * bl + al * bh) + al * bl;
+    S1DD r = {p, err};
+    return r;
+}
+static inline S1DD s1_dd_add(S1DD a, S1DD b) {
+    S1DD s = s1_dd_two_sum(a.hi, b.hi);
+    S1DD t = s1_dd_two_sum(a.lo, b.lo);
+    s.lo += t.hi;
+    s = s1_dd_quick_two_sum(s.hi, s.lo);
+    s.lo += t.lo;
+    return s1_dd_quick_two_sum(s.hi, s.lo);
+}
+static inline S1DD s1_dd_mul(S1DD a, S1DD b) {
+    S1DD p = s1_dd_two_prod(a.hi, b.hi);
+    p.lo += a.hi * b.lo + a.lo * b.hi;
+    return s1_dd_quick_two_sum(p.hi, p.lo);
+}
+static inline S1DD s1_dd_div_d(S1DD a, double b) {
+    double q0 = a.hi / b;
+    S1DD p = s1_dd_two_prod(q0, b);
+    double r = ((a.hi - p.hi) - p.lo) + a.lo;
+    return s1_dd_quick_two_sum(q0, r / b);
+}
+static double s1_f64_exp_dd(double z_hi, double z_lo) {
+    if (__builtin_expect(z_hi > 710.0, 0)) return s1_f64_pos_inf();
+    if (__builtin_expect(z_hi < -746.0, 0)) return 0.0;
     const double INV_LN2 = 1.44269504088896340736;
-    const double LN2_HI  = 0x1.62e42fee00000p-1;
-    const double LN2_LO  = 0x1.a39ef35793c76p-33;
-    double kd = x * INV_LN2;
+    const double LN2_HI  = 0x1.62e42fefa39efp-1;
+    const double LN2_LO  = 0x1.abc9e3b39803fp-56;
+    double kd = z_hi * INV_LN2;
     int64_t k = (int64_t)(kd >= 0.0 ? (kd + 0.5) : (kd - 0.5));
     double dk = (double)k;
-    double r = (x - dk * LN2_HI) - dk * LN2_LO;
-    double r2 = r * r;
-    double r4 = r2 * r2;
-    double p01 = 1.0 + r;
-    double p23 = 0.5 + r * 0.16666666666666665741;
-    double p45 = 0.041666666666666664354 + r * 0.0083333333333333332177;
-    double p67 = 0.0013888888888888889419 + r * 0.00019841269841269841253;
-    double p89 = 2.4801587301587301566e-05 + r * 2.7557319223985892511e-06;
-    double p1011 = 2.7557319223985888276e-07 + r * 2.5052108385441720224e-08;
-    double p1213 = 2.0876756987868100187e-09 + r * 1.6059043836821613341e-10;
-    double q0 = p01 + r2 * p23;
-    double q1 = p45 + r2 * p67;
-    double q2 = p89 + r2 * p1011;
-    double sum = (q0 + r4 * q1) + (r4 * r4) * (q2 + r4 * p1213);
+    S1DD kln2 = s1_dd_two_prod(dk, LN2_HI);
+    kln2.lo += dk * LN2_LO;
+    kln2 = s1_dd_quick_two_sum(kln2.hi, kln2.lo);
+    S1DD neg_kln2 = {-kln2.hi, -kln2.lo};
+    S1DD r = s1_dd_add(s1_dd_two_sum(z_hi, z_lo), neg_kln2);
+    double rh = r.hi;
+    double p = 1.6059043836821613341e-10;
+    p = 2.0876756987868100187e-09 + rh * p;
+    p = 2.5052108385441720224e-08 + rh * p;
+    p = 2.7557319223985888276e-07 + rh * p;
+    p = 2.7557319223985892511e-06 + rh * p;
+    p = 2.4801587301587301566e-05 + rh * p;
+    p = 0.00019841269841269841253 + rh * p;
+    p = 0.0013888888888888889419 + rh * p;
+    p = 0.0083333333333333332177 + rh * p;
+    p = 0.041666666666666664354 + rh * p;
+    p = 0.16666666666666665741 + rh * p;
+    p = 0.5 + rh * p;
+    double poly = (rh * rh) * p + r.lo * (1.0 + rh + 0.5 * rh * rh);
+    S1DD t = s1_dd_two_sum(1.0, rh);
+    double sum = t.hi + (t.lo + poly);
     if (__builtin_expect(k < -1022 || k > 1023, 0)) {
         int64_t k1 = k / 2, k2 = k - k1;
         double s1 = s1_u64_to_dbl((uint64_t)(k1 + 1023) << 52);
@@ -9923,12 +10296,9 @@ double s1_f64_exp(double x) {
     }
     return sum * s1_u64_to_dbl((uint64_t)(k + 1023) << 52);
 }
-double s1_f64_log(double x) {
-    if (s1_f64_isnan(x)) return s1_f64_qnan();
-    if (x <= 0.0) return (x == 0.0) ? s1_f64_neg_inf() : s1_f64_qnan();
+static S1DD s1_f64_log_dd(double x) {
     uint64_t bits = s1_dbl_to_u64(x);
     uint64_t exp_raw = (bits >> 52) & 0x7FFu;
-    if (exp_raw == 0x7FFu) return s1_f64_pos_inf();
     int64_t e = 0;
     if (exp_raw == 0u) {
         /* Normalize IEEE-754 subnormals before extracting exponent and mantissa. */
@@ -9945,13 +10315,48 @@ double s1_f64_log(double x) {
         m *= 0.5;
         e += 1;
     }
-    double y = (m - 1.0) / (m + 1.0);
-    double y2 = y * y, term = y, sum = 0.0;
-    for (int i = 1; i <= 19; i += 2) { sum += term / (double)i; term *= y2; }
-    const double LN2_HI = 0x1.62e42fee00000p-1;
-    const double LN2_LO = 0x1.a39ef35793c76p-33;
+    double f = m - 1.0;
+    S1DD u = s1_dd_two_sum(2.0, f);
+    double s0 = f / u.hi;
+    S1DD sp = s1_dd_two_prod(s0, u.hi);
+    double srem = ((f - sp.hi) - sp.lo) - s0 * u.lo;
+    S1DD s = s1_dd_quick_two_sum(s0, srem / u.hi);
+    S1DD s2 = s1_dd_mul(s, s);
+    S1DD term = s, sum = s;
+    for (int k = 3; k <= 9; k += 2) {
+        term = s1_dd_mul(term, s2);
+        sum = s1_dd_add(sum, s1_dd_div_d(term, (double)k));
+    }
+    double ts = term.hi * s2.hi, tail = 0.0;
+    for (int k = 11; k <= 29; k += 2) {
+        tail += ts / (double)k;
+        ts *= s2.hi;
+    }
+    S1DD tail_dd = {tail, 0.0};
+    sum = s1_dd_add(sum, tail_dd);
+    sum.hi *= 2.0;
+    sum.lo *= 2.0;
+    if (e == 0) return sum;
+    const double LN2_HI = 0x1.62e42fefa39efp-1;
+    const double LN2_LO = 0x1.abc9e3b39803fp-56;
     double de = (double)e;
-    return (2.0 * sum + de * LN2_LO) + de * LN2_HI;
+    S1DD eln2 = s1_dd_two_prod(de, LN2_HI);
+    eln2.lo += de * LN2_LO;
+    eln2 = s1_dd_quick_two_sum(eln2.hi, eln2.lo);
+    return s1_dd_add(eln2, sum);
+}
+double s1_f64_exp(double x) {
+    if (__builtin_expect(s1_f64_isnan(x), 0)) return s1_f64_qnan();
+    if (__builtin_expect(x > 0x1.62e42fefa39efp+9, 0)) return s1_f64_pos_inf();
+    if (__builtin_expect(x < -745.2, 0)) return 0.0;
+    return s1_f64_exp_dd(x, 0.0);
+}
+double s1_f64_log(double x) {
+    if (s1_f64_isnan(x)) return s1_f64_qnan();
+    if (x <= 0.0) return (x == 0.0) ? s1_f64_neg_inf() : s1_f64_qnan();
+    if (s1_f64_isinf(x)) return s1_f64_pos_inf();
+    if (x == 1.0) return 0.0;
+    return s1_f64_log_dd(x).hi;
 }
 double s1_f64_expm1(double x) {
     if (s1_f64_isnan(x)) return s1_f64_qnan();
@@ -9960,8 +10365,11 @@ double s1_f64_expm1(double x) {
     if (x < -37.5) return -1.0;
     double ax = s1_f64_fabs_bits(x);
     if (ax < 0x1p-54) return x;
-    if (ax <= 0.5) {
-        double p = 1.0 / 1307674368000.0;
+    if (ax <= 0.75) {
+        double p = 1.0 / 6402373705728000.0;
+        p = (1.0 / 355687428096000.0) + x * p;
+        p = (1.0 / 20922789888000.0) + x * p;
+        p = (1.0 / 1307674368000.0) + x * p;
         p = (1.0 / 87178291200.0) + x * p;
         p = (1.0 / 6227020800.0) + x * p;
         p = (1.0 / 479001600.0) + x * p;
@@ -9974,10 +10382,11 @@ double s1_f64_expm1(double x) {
         p = (1.0 / 120.0) + x * p;
         p = (1.0 / 24.0) + x * p;
         p = (1.0 / 6.0) + x * p;
-        p = 0.5 + x * p;
-        return x + (x * x) * p;
+        S1DD x2 = s1_dd_two_prod(x, x);
+        S1DD s = s1_dd_two_sum(x, 0.5 * x2.hi);
+        return s.hi + (s.lo + 0.5 * x2.lo + (x * x2.hi) * p);
     }
-    return s1_f64_exp(x) - 1.0;
+    return s1_f64_exp_dd(x, 0.0) - 1.0;
 }
 double s1_f64_log1p(double x) {
     if (s1_f64_isnan(x) || x < -1.0) return s1_f64_qnan();
@@ -10036,21 +10445,24 @@ double s1_f64_pow(double base, double exp) {
     }
     if (base < 0.0 && y_par == 0) return s1_f64_qnan();
     if (base == -1.0) return (y_par == 1) ? -1.0 : 1.0;
-    if (y_par != 0 && exp > 0.0 && exp <= 64.0) {
-        uint64_t e = (uint64_t)exp;
-        double acc = 1.0, b = base;
-        while (e > 0u) {
-            if (e & 1u) acc *= b;
-            e >>= 1u;
-            if (e > 0u) b *= b;
-        }
-        return acc;
+    if (exp == 1.0) return base;
+    if (exp == 2.0) return base * base;
+    if (exp == -1.0) return 1.0 / base;
+    int neg_out = (base < 0.0 && y_par == 1);
+    double ab = s1_f64_fabs_bits(base);
+    double ay = s1_f64_fabs_bits(exp);
+    if (ay < 0x1p-65) return neg_out ? -1.0 : 1.0;
+    if (ay > 0x1p65) {
+        int ov = (ab > 1.0 && exp > 0.0) || (ab < 1.0 && exp < 0.0);
+        double mag = ov ? s1_f64_pos_inf() : 0.0;
+        return neg_out ? -mag : mag;
     }
-    if (base < 0.0) {
-        double mag = s1_f64_exp(exp * s1_f64_log(-base));
-        return (y_par == 1) ? -mag : mag;
-    }
-    return s1_f64_exp(exp * s1_f64_log(base));
+    S1DD lx = s1_f64_log_dd(ab);
+    S1DD p = s1_dd_two_prod(lx.hi, exp);
+    S1DD lo_term = {lx.lo * exp, 0.0};
+    S1DD z = s1_dd_add(p, lo_term);
+    double mag = s1_f64_exp_dd(z.hi, z.lo);
+    return neg_out ? -mag : mag;
 }
 static inline double s1_sin_poly(double r, double r2) {
     double p = -7.6471637318198164055e-13 + r2 * 2.8114572543455205981e-15;
@@ -10204,13 +10616,57 @@ double s1_f64_tan(double x) {
     if (x == 0.0) return x;
     return s1_f64_sin(x) / s1_f64_cos(x);
 }
-double s1_f64_sinh(double x) { return 0.5 * (s1_f64_exp(x) - s1_f64_exp(-x)); }
-double s1_f64_cosh(double x) { return 0.5 * (s1_f64_exp(x) + s1_f64_exp(-x)); }
+double s1_f64_sinh(double x) {
+    if (s1_f64_isnan(x)) return s1_f64_qnan();
+    if (x == 0.0) return x;
+    int neg = s1_f64_signbit(x);
+    double ax = s1_f64_fabs_bits(x);
+    double res;
+    if (ax < 0x1p-28) {
+        res = ax;
+    } else if (ax < 22.0) {
+        double t = s1_f64_expm1(ax);
+        res = 0.5 * (t + t / (t + 1.0));
+    } else if (ax <= 0x1.62e42fefa39efp+9) {
+        res = 0.5 * s1_f64_exp_dd(ax, 0.0);
+    } else if (ax < 711.0) {
+        double w = s1_f64_exp_dd(0.5 * ax, 0.0);
+        res = (0.5 * w) * w;
+    } else {
+        res = s1_f64_pos_inf();
+    }
+    return neg ? -res : res;
+}
+double s1_f64_cosh(double x) {
+    if (s1_f64_isnan(x)) return s1_f64_qnan();
+    double ax = s1_f64_fabs_bits(x);
+    if (ax < 0x1p-27) return 1.0;
+    if (ax < 22.0) {
+        double e = s1_f64_exp_dd(ax, 0.0);
+        return 0.5 * (e + 1.0 / e);
+    }
+    if (ax <= 0x1.62e42fefa39efp+9) return 0.5 * s1_f64_exp_dd(ax, 0.0);
+    if (ax < 711.0) {
+        double w = s1_f64_exp_dd(0.5 * ax, 0.0);
+        return (0.5 * w) * w;
+    }
+    return s1_f64_pos_inf();
+}
 double s1_f64_tanh(double x) {
-    if (x > 20.0) return 1.0;
-    if (x < -20.0) return -1.0;
-    double e2 = s1_f64_exp(2.0 * x);
-    return (e2 - 1.0) / (e2 + 1.0);
+    if (s1_f64_isnan(x)) return s1_f64_qnan();
+    if (x == 0.0) return x;
+    int neg = s1_f64_signbit(x);
+    double ax = s1_f64_fabs_bits(x);
+    double res;
+    if (ax < 0x1p-28) {
+        res = ax;
+    } else if (ax < 22.0) {
+        double t = s1_f64_expm1(2.0 * ax);
+        res = t / (t + 2.0);
+    } else {
+        res = 1.0;
+    }
+    return neg ? -res : res;
 }
 static double s1_f64_sqrt_impl(double x);
 static double s1_atan_unit(double z) {
