@@ -1,0 +1,469 @@
+//! Internal pure-Zed (`PortCaps = []`) helpers for `vrooom.evrp_battery_charge`: piecewise-linear concave
+//! charging curve math, multi-station partial-charge optimization, and FRVCP layered DAG dynamic programming
+//! kernels.
+
+PortCaps = [];
+
+local INF_COST = 9000000000000000000;
+
+local MAX_OPT_ITERS = 64;
+
+/// Compact internal representation of a charging curve passed to optimization and DP kernels.
+struct CurveRaw { fixed_overhead: int = 0, soc_pts: [int] = [], time_pts: [int] = [] }
+
+/// Compact internal route-matrix context passed to FRVCP layered DAG DP kernels.
+struct DpNet {
+    n: int = 0,
+    battery_cap: int = 0,
+    min_soc: int = 0,
+    init_soc: int = 0,
+    service_times: [int] = [],
+    charger_ids: [int] = [],
+    curves: [CurveRaw] = [],
+    energy_matrix: [int] = [],
+    time_matrix: [int] = [],
+}
+
+/// Candidate upstream energy shift `(gain, dq)` between two charging stations.
+struct ShiftCand { gain: int = 0, dq: int = 0 }
+
+/// Prefix cumulative energy and travel+service time arrays along a route sequence.
+struct PrefixArrays { pe: [int] = [], pt: [int] = [] }
+
+/// State arrays for a single FRVCP DP layer.
+struct LayerState { arr_t: [int] = [], arr_soc: [int] = [], par: [int] = [] }
+
+/// Best depot-completion transition from a FRVCP DP layer.
+struct EndPick { tot_t: int = 0, st: int = -1 }
+
+/// Returns the larger of [a] and [b].
+evrp_h_max(a: int, b: int) -> int = if a > b { a } else { b };
+
+/// Returns the smaller of [a] and [b].
+evrp_h_min(a: int, b: int) -> int = if a < b { a } else { b };
+
+/// Ceiling integer division for non-negative [num] and positive [den].
+evrp_h_ceil_div(num: int, den: int) -> int = if num <= 0 { 0 } else { (num + den - 1) / den };
+
+/// Builds an array of length [n] filled with [val].
+evrp_h_make_filled(n: int, val: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out*.push(val);
+}.out;
+
+/// Wraps [route] with leading and trailing depot `0`.
+evrp_h_build_seq(route: [int]) -> [int] {
+    mid = loop i {
+        initial .s = [0];
+        while i < route.len;
+        s*.push(route[i]);
+    }.s;
+    mid.push(0)
+}
+
+/// Inserts [nid] at index [pos] in [route].
+evrp_h_insert_at(route: [int], pos: int, nid: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i <= route.len;
+    out*.push(if i < pos { route[i] } else if i == pos { nid } else { route[i - 1] });
+}.out;
+
+/// Checks that every node ID in [route] is in `1 .. n - 1`.
+evrp_h_check_route_ids(n: int, route: [int]) -> bool = loop i {
+    initial .ok = true;
+    while i < route.len && ok;
+    cid = route[i];
+    ok' = cid > 0 && cid < n;
+}.ok;
+
+/// Exact piecewise-linear charging duration (excluding overhead) from [from_soc] to [to_soc].
+evrp_h_charge_time(soc_pts: [int], time_pts: [int], from_soc: int, to_soc: int) -> int = if to_soc
+    <= from_soc { 0 } else {
+    loop i {
+        initial .tot = 0;
+        while i + 1 < soc_pts.len;
+        lo = evrp_h_max(from_soc, soc_pts[i]);
+        hi = evrp_h_min(to_soc, soc_pts[i + 1]);
+        dt = time_pts[i + 1] - time_pts[i];
+        db = soc_pts[i + 1] - soc_pts[i];
+        tot' = if hi > lo { tot + evrp_h_ceil_div((hi - lo) * dt, db) } else { tot };
+    }.tot
+};
+
+/// Exact charging stop duration including [fixed_overhead] when `to_soc > from_soc`, else `0`.
+evrp_h_stop_charge_time(
+    fixed_overhead: int,
+    soc_pts: [int],
+    time_pts: [int],
+    from_soc: int,
+    to_soc: int,
+) -> int = if to_soc <= from_soc { 0 } else {
+    fixed_overhead + evrp_h_charge_time(soc_pts, time_pts, from_soc, to_soc)
+};
+
+/// Exact SoC reached after charging for [charge_dt] time units from [from_soc].
+evrp_h_soc_after_time(soc_pts: [int], time_pts: [int], from_soc: int, charge_dt: int) -> int = if charge_dt
+    <= 0 { from_soc } else {
+    loop i {
+        initial .soc = from_soc;
+        initial .rem = charge_dt;
+        while i + 1 < soc_pts.len && rem > 0;
+        b1 = soc_pts[i + 1];
+        db = b1 - soc_pts[i];
+        dt = time_pts[i + 1] - time_pts[i];
+        rem_soc = b1 - soc;
+        t_full = if rem_soc > 0 { evrp_h_ceil_div(rem_soc * dt, db) } else { 0 };
+        (soc', rem') = if rem_soc <= 0 { (soc, rem) } else if rem >= t_full { (b1, rem - t_full) } else {
+            (evrp_h_min(b1, soc + rem * db / dt), 0)
+        };
+    }.soc
+};
+
+local stop_time_raw(c: CurveRaw, from_soc: int, to_soc: int) -> int = evrp_h_stop_charge_time(
+    c.fixed_overhead,
+    c.soc_pts,
+    c.time_pts,
+    from_soc,
+    to_soc,
+);
+
+local shift_gain(
+    curves: [CurveRaw],
+    st_ch: [int],
+    arr_s: [int],
+    dep_s: [int],
+    a: int,
+    b: int,
+    dq: int,
+) -> int {
+    r = loop step {
+        initial .old_t = 0;
+        initial .new_t = 0;
+        while a + step <= b;
+        k = a + step;
+        ch = curves[st_ch[k]];
+        ak = arr_s[k];
+        dk = dep_s[k];
+        na = if k == a { ak } else { ak + dq };
+        nd = if k == b { dk } else { dk + dq };
+        old_t' = old_t + stop_time_raw(ch, ak, dk);
+        new_t' = new_t + stop_time_raw(ch, na, nd);
+    };
+    r.old_t - r.new_t
+}
+
+local best_shift_for_pair(
+    curves: [CurveRaw],
+    st_ch: [int],
+    arr_s: [int],
+    dep_s: [int],
+    a: int,
+    b: int,
+    max_dq: int,
+) -> ShiftCand {
+    ca = curves[st_ch[a]];
+    cb = curves[st_ch[b]];
+    g0 = shift_gain(curves, st_ch, arr_s, dep_s, a, b, max_dq);
+    r1 = loop i {
+        initial .bg = if g0 > 0 { g0 } else { 0 };
+        initial .bd = if g0 > 0 { max_dq } else { 0 };
+        while i < ca.soc_pts.len;
+        dq = ca.soc_pts[i] - dep_s[a];
+        g = if dq > 0 && dq < max_dq { shift_gain(curves, st_ch, arr_s, dep_s, a, b, dq) } else { 0 };
+        (bg', bd') = if g > bg { (g, dq) } else { (bg, bd) };
+    };
+    r2 = loop i {
+        initial .bg = r1.bg;
+        initial .bd = r1.bd;
+        while i < cb.soc_pts.len;
+        dq = cb.soc_pts[i] - arr_s[b];
+        g = if dq > 0 && dq < max_dq { shift_gain(curves, st_ch, arr_s, dep_s, a, b, dq) } else { 0 };
+        (bg', bd') = if g > bg { (g, dq) } else { (bg, bd) };
+    };
+    ShiftCand(gain: r2.bg, dq: r2.bd)
+}
+
+/// Refines `#justEnough` station departure targets via exact improving upstream energy shifts.
+evrp_h_optimize_partial(
+    battery_cap: int,
+    curves: [CurveRaw],
+    st_ch: [int],
+    arr_init: [int],
+    dep_init: [int],
+) -> [int] {
+    ns = st_ch.len;
+    loop iter {
+        initial .arr_s = arr_init;
+        initial .dep_s = dep_init;
+        initial .improved = true;
+        while iter < MAX_OPT_ITERS && improved;
+        pick = loop a {
+            initial .bg = 0;
+            initial .ba = 0;
+            initial .bb = 0;
+            initial .bd = 0;
+            while a + 1 < ns;
+            inner = loop step {
+                initial .ibg = bg;
+                initial .iba = ba;
+                initial .ibb = bb;
+                initial .ibd = bd;
+                initial .headroom = battery_cap - dep_s[a];
+                while a + 1 + step < ns;
+                b = a + 1 + step;
+                cur_hr = if step == 0 { headroom } else { evrp_h_min(headroom, battery_cap - dep_s[b - 1]) };
+                max_dq = evrp_h_min(cur_hr, dep_s[b] - arr_s[b]);
+                cand = if max_dq > 0 { best_shift_for_pair(curves, st_ch, arr_s, dep_s, a, b, max_dq) } else {
+                    ShiftCand()
+                };
+                (ibg', iba', ibb', ibd') = if cand.gain > ibg { (cand.gain, a, b, cand.dq) } else {
+                    (ibg, iba, ibb, ibd)
+                };
+                headroom' = cur_hr;
+            };
+            (bg', ba', bb', bd') = (inner.ibg, inner.iba, inner.ibb, inner.ibd);
+        };
+        (arr_s', dep_s', improved') = if pick.bg > 0 {
+            upd = loop step {
+                initial .na = arr_s;
+                initial .nd = dep_s;
+                while pick.ba + step <= pick.bb;
+                k = pick.ba + step;
+                na' = if k > pick.ba { na.set(k, na[k] + pick.bd) } else { na };
+                nd' = if k < pick.bb { nd.set(k, nd[k] + pick.bd) } else { nd };
+            };
+            (upd.na, upd.nd, true)
+        } else { (arr_s, dep_s, false) };
+    }.dep_s
+}
+
+local net_e(net: DpNet, u: int, v: int) -> int = net.energy_matrix[u * net.n + v];
+
+local net_t(net: DpNet, u: int, v: int) -> int = net.time_matrix[u * net.n + v];
+
+/// Precomputes prefix energy and travel+service time arrays along `seq = [0, ...route, 0]`.
+evrp_h_build_prefix(net: DpNet, seq: [int]) -> PrefixArrays {
+    r = loop i {
+        initial .pe = [0];
+        initial .pt = [0];
+        while i + 1 < seq.len;
+        u = seq[i];
+        v = seq[i + 1];
+        sv = if i + 1 < seq.len - 1 { net.service_times[v] } else { 0 };
+        pe*.push(pe[i] + net_e(net, u, v));
+        pt*.push(pt[i] + net_t(net, u, v) + sv);
+    };
+    PrefixArrays(pe: r.pe, pt: r.pt)
+}
+
+/// Initializes FRVCP layer-1 arrival times and SoCs for every `(edge, station)` reachable from depot.
+evrp_h_init_layer1(net: DpNet, seq: [int], stations: [int], pref: PrefixArrays) -> LayerState {
+    num_edges = seq.len - 1;
+    ns = stations.len;
+    num_states = num_edges * ns;
+    r = loop e {
+        initial .t1 = evrp_h_make_filled(num_states, INF_COST);
+        initial .a1 = evrp_h_make_filled(num_states, -1);
+        while e < num_edges;
+        in1 = loop si {
+            initial .it = t1;
+            initial .ia = a1;
+            while si < ns;
+            sid = stations[si];
+            arr = net.init_soc - (pref.pe[e] + net_e(net, seq[e], sid));
+            st = e * ns + si;
+            (it', ia') = if arr >= net.min_soc {
+                (it.set(st, pref.pt[e] + net_t(net, seq[e], sid)), ia.set(st, arr))
+            } else { (it, ia) };
+        };
+        (t1', a1') = (in1.it, in1.ia);
+    };
+    LayerState(arr_t: r.t1, arr_soc: r.a1, par: evrp_h_make_filled(num_states, -1))
+}
+
+/// Computes departure times from the current layer assuming full recharge at intermediate stations.
+evrp_h_layer_dep_times(net: DpNet, stations: [int], cur_t: [int], cur_arr: [int]) -> [int] {
+    ns = stations.len;
+    num_states = cur_t.len;
+    loop st {
+        initial .dt = evrp_h_make_filled(num_states, INF_COST);
+        while st < num_states;
+        at = cur_t[st];
+        sid = stations[st - st / ns * ns];
+        ct = if at < INF_COST {
+            stop_time_raw(net.curves[net.charger_ids[sid]], cur_arr[st], net.battery_cap)
+        } else { 0 };
+        dt' = if at < INF_COST { dt.set(st, at + ct) } else { dt };
+    }.dt
+}
+
+/// Advances FRVCP layered DAG DP by one additional charging stop.
+evrp_h_dp_layer_step(
+    net: DpNet,
+    seq: [int],
+    stations: [int],
+    pref: PrefixArrays,
+    prev_dep_t: [int],
+) -> LayerState {
+    num_edges = seq.len - 1;
+    ns = stations.len;
+    num_states = num_edges * ns;
+    r = loop e2 {
+        initial .cur_t = evrp_h_make_filled(num_states, INF_COST);
+        initial .cur_arr = evrp_h_make_filled(num_states, -1);
+        initial .par = evrp_h_make_filled(num_states, -1);
+        while e2 < num_edges;
+        inner = loop s2i {
+            initial .it = cur_t;
+            initial .ia = cur_arr;
+            initial .ip = par;
+            while s2i < ns;
+            s2 = stations[s2i];
+            st2 = e2 * ns + s2i;
+            best = loop e1 {
+                initial .bt = INF_COST;
+                initial .ba = -1;
+                initial .bp = -1;
+                while e1 < e2;
+                in2 = loop s1i {
+                    initial .b2t = bt;
+                    initial .b2a = ba;
+                    initial .b2p = bp;
+                    while s1i < ns;
+                    st1 = e1 * ns + s1i;
+                    pt1 = prev_dep_t[st1];
+                    (b2t', b2a', b2p') = if pt1 >= INF_COST { (b2t, b2a, b2p) } else {
+                        s1 = stations[s1i];
+                        e_leg = net_e(net, s1, seq[e1 + 1])
+                            + (pref.pe[e2] - pref.pe[e1 + 1])
+                            + net_e(net, seq[e2], s2);
+                        arr2 = net.battery_cap - e_leg;
+                        if arr2 < net.min_soc { (b2t, b2a, b2p) } else {
+                            sv_n = if e1 + 1 < seq.len - 1 { net.service_times[seq[e1 + 1]] } else { 0 };
+                            t_leg = net_t(net, s1, seq[e1 + 1])
+                                + sv_n
+                                + (pref.pt[e2] - pref.pt[e1 + 1])
+                                + net_t(net, seq[e2], s2);
+                            cand_t = pt1 + t_leg;
+                            if cand_t < b2t { (cand_t, arr2, st1) } else { (b2t, b2a, b2p) }
+                        }
+                    };
+                };
+                (bt', ba', bp') = (in2.b2t, in2.b2a, in2.b2p);
+            };
+            (it', ia', ip') = if best.bt < INF_COST {
+                (it.set(st2, best.bt), ia.set(st2, best.ba), ip.set(st2, best.bp))
+            } else { (it, ia, ip) };
+        };
+        (cur_t', cur_arr', par') = (inner.it, inner.ia, inner.ip);
+    };
+    LayerState(arr_t: r.cur_t, arr_soc: r.cur_arr, par: r.par)
+}
+
+/// Evaluates the best transition from the current DP layer to the depot end.
+evrp_h_eval_layer_end(
+    net: DpNet,
+    seq: [int],
+    stations: [int],
+    pref: PrefixArrays,
+    cur_t: [int],
+    cur_arr: [int],
+    full_charge: bool,
+) -> EndPick {
+    num_edges = seq.len - 1;
+    ns = stations.len;
+    m = seq.len;
+    r = loop e {
+        initial .best_t = INF_COST;
+        initial .best_st = -1;
+        while e < num_edges;
+        inner = loop si {
+            initial .bt = best_t;
+            initial .bs = best_st;
+            while si < ns;
+            st = e * ns + si;
+            at = cur_t[st];
+            (bt', bs') = if at >= INF_COST { (bt, bs) } else {
+                sid = stations[si];
+                e_tail = net_e(net, sid, seq[e + 1]) + (pref.pe[m - 1] - pref.pe[e + 1]);
+                if net.battery_cap - e_tail < net.min_soc { (bt, bs) } else {
+                    sv_n = if e + 1 < m - 1 { net.service_times[seq[e + 1]] } else { 0 };
+                    t_tail = net_t(net, sid, seq[e + 1]) + sv_n + (pref.pt[m - 1] - pref.pt[e + 1]);
+                    target = if full_charge { net.battery_cap } else {
+                        evrp_h_max(cur_arr[st], net.min_soc + e_tail)
+                    };
+                    ct = stop_time_raw(net.curves[net.charger_ids[sid]], cur_arr[st], target);
+                    tot = at + ct + t_tail;
+                    if tot < bt { (tot, st) } else { (bt, bs) }
+                }
+            };
+        };
+        (best_t', best_st') = (inner.bt, inner.bs);
+    };
+    EndPick(tot_t: r.best_t, st: r.best_st)
+}
+
+/// Reconstructs the repaired route by inserting chosen stations in descending edge order.
+evrp_h_reconstruct_route(
+    route: [int],
+    stations: [int],
+    parents: [int],
+    num_states: int,
+    layer: int,
+    end_state: int,
+) -> [int] {
+    ns = stations.len;
+    picks = loop step {
+        initial .cur = end_state;
+        initial .edges: [int] = [];
+        initial .sids: [int] = [];
+        while step < layer;
+        e = cur / ns;
+        si = cur - e * ns;
+        edges*.push(e);
+        sids*.push(stations[si]);
+        cur' = parents[(layer - 1 - step) * num_states + cur];
+    };
+    loop idx {
+        initial .out = route;
+        while idx < picks.edges.len;
+        out' = evrp_h_insert_at(out, picks.edges[idx], picks.sids[idx]);
+    }.out
+}
+
+/// Appends all elements of [b] onto [a].
+evrp_h_append_ints(a: [int], b: [int]) -> [int] = loop i {
+    initial .out = a;
+    while i < b.len;
+    out*.push(b[i]);
+}.out;
+
+/// Validates a piecewise-linear concave charging curve; returns `0` ok, `1` invalid, `2` non-concave.
+evrp_h_validate_curve_code(fixed_overhead: int, soc_pts: [int], time_pts: [int], cap: int) -> int {
+    k = soc_pts.len;
+    if cap <= 0 || fixed_overhead < 0 || k < 2 || k != time_pts.len { 1 } else if soc_pts[0] != 0
+        || time_pts[0] != 0
+        || soc_pts[k - 1] != cap { 1 } else {
+        loop i {
+            initial .st = 0;
+            while i + 1 < k && st == 0;
+            db = soc_pts[i + 1] - soc_pts[i];
+            dt = time_pts[i + 1] - time_pts[i];
+            st' = if db <= 0 || dt <= 0 { 1 } else if i > 0 {
+                pdb = soc_pts[i] - soc_pts[i - 1];
+                pdt = time_pts[i] - time_pts[i - 1];
+                if pdb * dt < db * pdt { 2 } else { 0 }
+            } else { 0 };
+        }.st
+    }
+}
+
+/// Checks that both flat `nn`-entry matrices contain only non-negative entries.
+evrp_h_nonneg_mats(em: [int], tm: [int], nn: int) -> bool = if em.len != nn || tm.len != nn { false } else {
+    loop i {
+        initial .ok = true;
+        while i < nn && ok;
+        ok' = em[i] >= 0 && tm[i] >= 0;
+    }.ok
+};
