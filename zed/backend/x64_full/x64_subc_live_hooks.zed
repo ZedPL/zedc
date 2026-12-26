@@ -1,0 +1,487 @@
+//! Live sub-C x86-64 codegen hooks (`PortCaps = []`) wiring `x64_tier3_sret_arena_lower`,
+//! `x64_bmi_bitops_lower`, `x64_bitboard_bmi`, and `x64_avx2_int_byte_lower` into `pipeline.zed`.
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, fits_i32, gi, patch_i32, si};
+import decode.{decode_stream};
+import encode.{encode_inst_into};
+import inst.{CC, OP, REG, X64Inst, inst_ri, mk_inst};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2};
+import ir_validate.{ir_validate};
+import isa_tiers.{FEAT, isa_has_features};
+import loop_align.{align_unit_loop_headers};
+import lower.{UnitImage};
+import mop_verify.{VerifyReport, verify_machine_code};
+import mop_verify_types.{inst_isa_ok};
+import simd_avx2.{AVX2_FMA_MASK};
+import simd_avx2_lower.{try_avx2_auto_dispatch};
+import x64_avx2_int_byte_lower.{Avx2KernelKind, Avx2KernelUnit, Avx2ProofPolicy, lower_avx2_int_byte_kernel};
+import x64_bitboard_bmi.{x64_opt_bitboard_bmi_fn};
+import x64_bmi_bitops_lower as bmi;
+import x64_peephole.{PeepDecStream, PeepPinInfo, peep_build_pin_info, peep_decode_with_pcs};
+import x64_tier3_sret_arena_lower as t3;
+
+local BYTE_RET = 195;
+
+local T3_SRET_MAX_WORDS = 16;
+
+// --- 1. Tier-3 Negative Intrinsic Validation, Canonicalization & Zero-Call Post-Lowering ---
+
+/// Returns `true` iff [fn] calls any Tier-3 negative intrinsic (`-20..-23`) or `s1_tier3_*` symbol.
+x64_subc_has_tier3_ir(fn: IrFunc, fc: int, exts: [Utf8String]) -> bool = loop i {
+    initial .hit = false;
+    while i < fn.ops.len && !hit;
+    hit' = gi(fn.ops, i, -1) == IR[#call] && t3.classify_tier3_sym_id(gi(fn.a0, i, 0), fc, exts) != 0;
+}.hit;
+
+local has_t3_rel(u: UnitImage, fc: int, exts: [Utf8String]) -> bool = loop r {
+    initial .hit = false;
+    while r < u.reloc_syms.len && !hit;
+    hit' = t3.classify_tier3_sym_id(gi(u.reloc_syms, r, 0), fc, exts) != 0;
+}.hit;
+
+/// Validates Tier-3 arities, constant size bounds (`sret: 1..=16`, `arena: 0..=max`), and ptr separation.
+x64_subc_validate_tier3_ir(f: IrFunc, fc: int, ex: [Utf8String], cfg: t3.Tier3LowerCfg) -> bool {
+    if f.cryptosafe || !x64_subc_has_tier3_ir(f, fc, ex) { true } else {
+        sep = t3.verify_tier3_ptr_sep_fn(f, fc, ex);
+        sep
+            && loop i {
+                initial .ok = true;
+                while i < f.ops.len && ok;
+                s0 = gi(f.a0, i, 0);
+                kd = if gi(f.ops, i, -1) == IR[#call] then t3.classify_tier3_sym_id(s0, fc, ex) else 0;
+                if kd != 0 {
+                    (st, ln) = (gi(f.a1, i, -1), gi(f.a2, i, -1));
+                    av = if ln == 1 && st >= 0 && st < f.call_args.len then gi(f.call_args, st, -1) else -1;
+                    (ic, cv) = (av >= 0 && gi(f.ops, av, -1) == IR[#const_i64], gi(f.imm, av, 0));
+                    ok' = if kd == t3.T3_KIND_ARENA_MARK { ln == 0 } else if kd == t3.T3_KIND_ARENA_REWIND {
+                        ln == 1 && av >= 0
+                    } else if kd == t3.T3_KIND_SRET_SLOT {
+                        ln == 1 && av >= 0 && (!ic || cv >= 1 && cv <= T3_SRET_MAX_WORDS)
+                    } else { ln == 1 && av >= 0 && (!ic || cv >= 0 && cv <= cfg.max_arena) };
+                };
+            }.ok
+    }
+}
+
+local dec_pin(u: UnitImage) -> (PeepDecStream, PeepPinInfo, bool) {
+    ds = peep_decode_with_pcs(u.code);
+    pi = peep_build_pin_info(ds, [], [], if ds.ok && ds.insts.len >= 3 then u.reloc_offs else [-1]);
+    (ds, pi, ds.ok && pi.ok)
+}
+
+local reencode_patched(u: UnitImage, pi: PeepPinInfo, ins: [X64Inst], pre: [int], add_n: int) -> UnitImage {
+    m = ins.len;
+    em = loop k {
+        initial .b: [int] = [];
+        initial .npc = fill_ints(m + 1, 0);
+        initial .ib: [(int, int, int)] = [];
+        initial .ro: [int] = [];
+        initial .ok = true;
+        while k < m && ok;
+        need = gi(pre, k, 0) != 0 && add_n > 0;
+        b0 = if !need { b } else {
+            match encode_inst_into(b, inst_ri(OP[#add_ri], REG[#rsp], add_n)) { #invalidInst -> [], nb -> nb }
+        };
+        (b1, ok1) = if need && b0.len <= b.len { (b0, false) } else {
+            match encode_inst_into(b0, ins[k]) { #invalidInst -> (b0, false), nb -> (nb, true) }
+        };
+        (ri, tgt) = (gi(pi.rel_inst, k, -1), gi(pi.inline_tgt, k, -1));
+        (b', npc', ok') = (b1, si(npc, k, b.len), ok1);
+        ib' = if tgt >= 0 && ri < 0 then ib.push((b1.len - 4, tgt, k + 1)) else ib;
+        ro' = if ri >= 0 then ro.push(b0.len + gi(pi.rel_delta, ri, 0)) else ro;
+    };
+    npc_f = si(em.npc, m, em.b.len);
+    if !em.ok || em.ro.len != u.reloc_offs.len { u } else {
+        bf = loop j {
+            initial .cur = em.b;
+            while j < em.ib.len;
+            (bo, bt, bn) = em.ib[j];
+            cur' = patch_i32(cur, bo, gi(npc_f, bt, 0) - gi(npc_f, bn, 0));
+        }.cur;
+        if decode_stream(bf) is [X64Inst] then u with { code = bf, reloc_offs = em.ro } else u
+    }
+}
+
+local canon_t3_rdi_imm(u: UnitImage, fc: int, ex: [Utf8String]) -> UnitImage {
+    (ds, pi, ok) = dec_pin(u);
+    if !ok { u } else {
+        st = loop k {
+            initial .ins = ds.insts;
+            initial .chg = false;
+            while k < ins.len;
+            ri = gi(pi.rel_inst, k, -1);
+            sym = gi(u.reloc_syms, ri, 0);
+            kd = if ins[k].op == OP[#call_rel32] && ri >= 0 then t3.classify_tier3_sym_id(sym, fc, ex) else 0;
+            is_sz = kd == t3.T3_KIND_SRET_SLOT || kd == t3.T3_KIND_ARENA_ALLOC;
+            unp = k >= 2 && gi(pi.is_lbl, k - 1, 0) == 0 && gi(pi.rel_inst, k - 1, -1) < 0;
+            if is_sz && unp && gi(pi.rel_inst, k - 2, -1) < 0 {
+                (p1, p2) = (ins[k - 1], ins[k - 2]);
+                mv = p1.op == OP[#mov_rr] && p1.dst == REG[#rdi] && p1.src != REG[#rdi];
+                im = (p2.op == OP[#mov_eax_imm32] || p2.op == OP[#mov_ri32]) && p2.dst == p1.src;
+                if mv && im && fits_i32(p2.imm) {
+                    ins' = ins.set(k - 1, inst_ri(OP[#mov_ri32], REG[#rdi], p2.imm)) else #outOfBounds -> ins;
+                    chg' = true;
+                };
+            };
+        };
+        if !st.chg then u else reencode_patched(u, pi, st.ins, fill_ints(st.ins.len, 0), 0)
+    }
+}
+
+local fix_t3_epilogue_add_rsp(u: UnitImage, old_sub: int) -> UnitImage {
+    if old_sub != 0 || u.sub_rsp <= 0 {
+        return u;
+    };
+    (ds, pi, ok) = dec_pin(u);
+    if !ok {
+        return u;
+    };
+    ins = ds.insts;
+    m = ins.len;
+    mk = loop k {
+        initial .pre = fill_ints(m, 0);
+        initial .cnt = 0;
+        while k < m;
+        (op, pos) = (ins[k].op, k - 1);
+        is_t = op == OP[#ret] || op == OP[#jmp_reg] || op == OP[#jmp_rel32] && gi(pi.rel_inst, k, -1) >= 0;
+        if is_t && pos >= 0 && ins[pos].op == OP[#pop_r] && ins[pos].dst == REG[#rbp] {
+            has_a = pos > 0 && ins[pos - 1].op == OP[#add_ri] && ins[pos - 1].dst == REG[#rsp];
+            (pre', cnt') = if !has_a then (si(pre, pos, 1), cnt + 1) else (pre, cnt);
+        };
+    };
+    if mk.cnt == 0 then u else reencode_patched(u, pi, ins, mk.pre, u.sub_rsp)
+}
+
+/// Lowers Tier-3 `-20..-23` / `s1_tier3_*` calls in [u] natively to zero-call `rsp`/`rbp` machine code.
+x64_subc_lower_tier3_unit_exts(f: IrFunc, u: UnitImage, fc: int, ex: [Utf8String], cfg: t3.Tier3LowerCfg) -> (
+    UnitImage,
+    t3.Tier3LowerStats,
+)
+    | #invalidIr {
+    z = t3.tier3_lower_stats_zero();
+    if f.cryptosafe || u.cryptosafe { (u, z with { skip_cs = 1 }) } else if !has_t3_rel(u, fc, ex)
+        && !x64_subc_has_tier3_ir(f, fc, ex) { (u, z) } else if !x64_subc_validate_tier3_ir(f, fc, ex, cfg) {
+        #invalidIr
+    } else {
+        (u1, st) = t3.x64_lower_tier3_sret_arena_checked(f, canon_t3_rdi_imm(u, fc, ex), fc, ex, cfg);
+        u2 = fix_t3_epilogue_add_rsp(u1, u.sub_rsp);
+        if st.reverted != 0 || has_t3_rel(u1, fc, ex) || !(decode_stream(u2.code) is [X64Inst]) {
+            #invalidIr
+        } else { (u2, st) }
+    }
+}
+
+/// Live `pipeline.zed` post-schedule hook: lowers Tier-3 `-20..-23` calls before loop alignment.
+x64_subc_post_unit(fn: IrFunc, u: UnitImage, align_bytes: int) -> UnitImage
+    | #invalidIr = match x64_subc_lower_tier3_unit_exts(fn, u, 0, [], t3.tier3_lower_default_cfg()) {
+    #invalidIr -> #invalidIr,
+    (u1, _) -> if align_bytes > 0 then align_unit_loop_headers(u1, align_bytes, 0) else u1,
+};
+
+/// Independently verifies a Tier-3 native `rsp`/`rbp` `UnitImage` (decode, ISA, balanced `rsp`, ptr sep).
+x64_subc_verify_tier3_unit(f: IrFunc, u: UnitImage, fc: int, ex: [Utf8String]) -> bool {
+    if f.cryptosafe || u.cryptosafe || has_t3_rel(u, fc, ex) || !t3.verify_tier3_ptr_sep_fn(f, fc, ex) {
+        return false;
+    };
+    (ds, _, ok) = dec_pin(u);
+    if !ok {
+        return false;
+    };
+    sc = loop k {
+        initial .all = true;
+        initial .add_ok = u.sub_rsp == 0;
+        while k < ds.insts.len && all;
+        ci = ds.insts[k];
+        add_ok' = add_ok || ci.op == OP[#add_ri] && ci.dst == REG[#rsp] && ci.imm == u.sub_rsp;
+        lea_ok = ci.op != OP[#lea_mem] || ci.src != REG[#rbp] || ci.disp < 0 && (0 - ci.disp) mod 16 == 0;
+        all' = inst_isa_ok(u.host_features, ci) && lea_ok;
+    };
+    last = ds.insts[ds.insts.len - 1].op;
+    sc.all && sc.add_ok && (last == OP[#ret] || last == OP[#jmp_rel32] || last == OP[#jmp_reg])
+}
+
+// --- 2. Bitboard / BMI1 / BMI2 / POPCNT / TZCNT / LZCNT / ROL / ROR Live Hooks ---
+
+/// Live `pipeline.zed` pre-RA IR optimization hook: lowers non-`@cryptosafe` bitboard/BMI idioms.
+x64_subc_opt_ir(fn: IrFunc) -> IrFunc = if fn.cryptosafe || fn.ops.len == 0 { fn } else {
+    (f1, _) = x64_opt_bitboard_bmi_fn(fn);
+    f1
+};
+
+local bitop_ext_kind(nm: Utf8String) -> int = if nm == "s1_math_popcnt" || nm == "popcnt" {
+    bmi.BITOP_POPCNT
+} else if nm == "s1_math_ctz" || nm == "tzcnt" { bmi.BITOP_TZCNT } else if nm == "s1_math_clz"
+    || nm == "lzcnt" { bmi.BITOP_LZCNT } else if nm == "s1_math_rol64" || nm == "rol" {
+    bmi.BITOP_ROL_IMM
+} else if nm == "s1_math_ror64" || nm == "ror" { bmi.BITOP_ROR_IMM } else { bmi.BITOP_NONE };
+
+local push_ir(a: IrFunc, op: int, ty: int, u0: int, u1: int, u2: int, im: int, sc: int) -> (IrFunc, int) {
+    a1 = a with { ops = a.ops.push(op), types = a.types.push(ty), a0 = a.a0.push(u0), a1 = a.a1.push(u1) };
+    (a1 with { a2 = a.a2.push(u2), imm = a.imm.push(im), secret = a.secret.push(sc) }, a.ops.len)
+}
+
+/// Lowers external bitop calls (`popcnt`/`ctz`/`clz`/`rol64`/`ror64`) to native IR when ISA permits.
+x64_subc_lower_bitop_calls_ir(f: IrFunc, fc: int, ex: [Utf8String]) -> IrFunc {
+    if f.cryptosafe || f.ops.len == 0 {
+        return f;
+    };
+    hf = f.host_features;
+    (hp, hb) = (isa_has_features(hf, FEAT[#popcnt]), isa_has_features(hf, FEAT[#bmi1]));
+    (hl, hb2) = (isa_has_features(hf, FEAT[#lzcnt]), isa_has_features(hf, FEAT[#bmi2]));
+    e0 = f with { block_start = [], block_len = [], ops = [], types = [] };
+    emp = e0 with { a0 = [], a1 = [], a2 = [], imm = [], secret = [] };
+    rb = loop b {
+        initial .ac = emp;
+        initial .o2n = fill_ints(f.ops.len, -1);
+        initial .chg = false;
+        while b < f.num_blocks;
+        (bs, bl, st0) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), ac.ops.len);
+        sub = loop k {
+            initial .a = ac;
+            initial .mp = o2n;
+            initial .dc = chg;
+            while k < bl;
+            i = bs + k;
+            (op, u0, u1, u2) = (gi(f.ops, i, 0), gi(f.a0, i, 0), gi(f.a1, i, 0), gi(f.a2, i, 0));
+            (im, sc) = (gi(f.imm, i, 0), gi(f.secret, i, 0));
+            ei = if op == IR[#call] && im == 0 && sc == 0 then u0 - fc else -1;
+            kd = if ei >= 0 && ei < ex.len then bitop_ext_kind(ex[ei]) else bmi.BITOP_NONE;
+            uop = if u2 != 1 { -1 } else if kd == bmi.BITOP_POPCNT && hp { IR[#popcnt] } else if kd
+                == bmi.BITOP_TZCNT
+                && hb { IR[#tzcnt] } else if kd == bmi.BITOP_LZCNT && hl { IR[#lzcnt] } else { -1 };
+            is_r = u2 == 2 && hb2 && (kd == bmi.BITOP_ROL_IMM || kd == bmi.BITOP_ROR_IMM);
+            (ax, ak) = if is_r then (gi(f.call_args, u1, -1), gi(f.call_args, u1 + 1, -1)) else (-1, -1);
+            kv = if ak >= 0 && gi(f.ops, ak, -1) == IR[#const_i64] then gi(f.imm, ak, 0) else 0;
+            if uop >= 0 {
+                vx = gi(f.call_args, u1, -1);
+                (a1, nid) = push_ir(a, uop, TY[#i64], gi(mp, vx, vx), 0, 0, 0, 0);
+                (a', mp', dc') = (a1, si(mp, i, nid), true);
+            } else if ax >= 0 && kv >= 1 && kv <= 63 {
+                (mx, mk) = (gi(mp, ax, ax), gi(mp, ak, ak));
+                (oa, ob) = if kd == bmi.BITOP_ROL_IMM then (IR[#shl], IR[#shr]) else (IR[#shr], IR[#shl]);
+                (a1, id0) = push_ir(a, IR[#const_i64], TY[#i64], 0, 0, 0, 64 - kv, 0);
+                (a2, id1) = push_ir(a1, oa, TY[#i64], mx, mk, 0, 0, 0);
+                (a3, id2) = push_ir(a2, ob, TY[#i64], mx, id0, 0, 0, 0);
+                (a4, id3) = push_ir(a3, IR[#or], TY[#i64], id1, id2, 0, 0, 0);
+                (a', mp', dc') = (a4, si(mp, i, id3), true);
+            } else {
+                r0 = if ir_uses_a0(op) then gi(mp, u0, u0) else u0;
+                r1 = if ir_uses_a1(op) then gi(mp, u1, u1) else u1;
+                r2 = if ir_uses_a2(op) then gi(mp, u2, u2) else u2;
+                (a1, nid) = push_ir(a, op, gi(f.types, i, 0), r0, r1, r2, im, sc);
+                (a', mp') = (a1, si(mp, i, nid));
+            };
+        };
+        bs1 = sub.a.block_start.push(st0);
+        ac' = sub.a with { block_start = bs1, block_len = sub.a.block_len.push(sub.a.ops.len - st0) };
+        (o2n', chg') = (sub.mp, sub.dc);
+    };
+    f1 = if !rb.chg { f } else {
+        ca = for v in f.call_args { gi(rb.o2n, v, -1) };
+        pd = for v in f.phi_dsts { gi(rb.o2n, v, -1) };
+        ps = for v in f.phi_srcs { gi(rb.o2n, v, -1) };
+        cand = rb.ac with { call_args = ca, phi_dsts = pd, phi_srcs = ps };
+        if ir_validate(cand) is [int] then cand else f
+    };
+    x64_subc_opt_ir(f1)
+}
+
+local mk_leaf_unit(code: [int], hf: int, cs: bool) -> UnitImage = UnitImage(
+    code:,
+    reloc_offs: [],
+    reloc_kinds: [],
+    reloc_syms: [],
+    reloc_addends: [],
+    callee_count: 0,
+    spill_slots: 0,
+    sub_rsp: 0,
+    cryptosafe: cs,
+    host_features: hf,
+);
+
+/// Fast 1-block pure leaf bitop emitter backed by `x64_bmi_bitops_lower` + `verify_machine_code`.
+local try_leaf_bmi_unit(fn: IrFunc) -> UnitImage | #none {
+    n = fn.ops.len;
+    ok0 = !fn.cryptosafe && fn.num_blocks == 1 && n >= 3 && gi(fn.ops, n - 1, -1) == IR[#ret];
+    pure = ok0
+        && loop i {
+            initial .ok = gi(fn.ops, 0, -1) == IR[#param] && gi(fn.imm, 0, -1) == 0;
+            while i < n - 1 && ok;
+            op = gi(fn.ops, i, -1);
+            is_a = op >= IR[#add] && op <= IR[#shr] && op != IR[#div] && op != IR[#mod];
+            is_u = (is_a || op >= IR[#popcnt] && op <= IR[#tzcnt]) && gi(fn.imm, i, 0) == 0;
+            p_ok = (op == IR[#param] && i == 0 || op == IR[#const_i64] || is_u)
+                && gi(fn.types, i, -1) == TY[#i64];
+            ok' = p_ok && gi(fn.secret, i, 0) == 0;
+        }.ok;
+    rv = gi(fn.a0, n - 1, -1);
+    m = bmi.x64_match_bitop_at(fn, if pure && rv >= 0 then rv else -1);
+    (kd, hf) = (m.kind, fn.host_features);
+    is_b = kd == bmi.BITOP_POPCNT || kd == bmi.BITOP_TZCNT || kd == bmi.BITOP_LZCNT || kd == bmi.BITOP_BLSR;
+    is_r = (kd == bmi.BITOP_ROL_IMM || kd == bmi.BITOP_ROR_IMM) && isa_has_features(hf, FEAT[#bmi2]);
+    code: [int] = if kd == bmi.BITOP_NONE || m.src_val != 0 { [] } else if is_b {
+        match bmi.x64_lower_bitop_match([], m, REG[#rax], REG[#rdi], hf, false) {
+            #notLowered -> [],
+            bs -> if bmi.x64_code_is_branchless(bs) then bs.push(BYTE_RET) else [],
+        }
+    } else if is_r && m.imm >= 1 && m.imm <= 63 {
+        rr = if kd == bmi.BITOP_ROR_IMM then m.imm else 64 - m.imm;
+        match encode_inst_into([], mk_inst(EXT_OP[#bmi_rorx], REG[#rax], REG[#rdi], 0, 0, 0, 0, rr)) {
+            #invalidInst -> [],
+            bs -> bs.push(BYTE_RET),
+        }
+    } else { [] };
+    if code.len > 0 && verify_machine_code(code, [], hf, false, 0, 0) is VerifyReport {
+        mk_leaf_unit(code, hf, false)
+    } else { #none }
+}
+
+// --- 3. 256-Bit AVX2 `i64`/`u8` Reduction & Byte-Search Live Dispatch (`x64_avx2_int_byte_lower`) ---
+
+local k64(f: IrFunc, v: int, k: int) -> bool = gi(f.ops, v, -1) == IR[#const_i64] && gi(f.imm, v, k + 1) == k;
+
+local b0(f: IrFunc, v: int, op: int) -> bool = gi(f.ops, v, -1) == op && gi(f.imm, v, 1) == 0;
+
+local ck(f: IrFunc, v: int, op: int, x: int, k: int) -> bool = b0(f, v, op)
+    && (gi(f.a0, v, -1) == x && k64(f, gi(f.a1, v, -1), k)
+        || gi(f.a1, v, -1) == x && k64(f, gi(f.a0, v, -1), k));
+
+local is_ld(f: IrFunc, v: int, iv: int, s8: bool) -> bool {
+    ad = gi(f.a0, v, -1);
+    (x, y) = (gi(f.a0, ad, -1), gi(f.a1, ad, -1));
+    sc = (z: int) -> ck(f, z, IR[#mul], iv, 8)
+        || b0(f, z, IR[#shl]) && gi(f.a0, z, -1) == iv && k64(f, gi(f.a1, z, -1), 3);
+    ok_a = if s8 then x == 0 && sc(y) || y == 0 && sc(x) else x == 0 && y == iv || y == 0 && x == iv;
+    b0(f, v, IR[#load_i64]) && b0(f, ad, IR[#add]) && ok_a
+}
+
+local is_u8_ld(f: IrFunc, v: int, iv: int) -> bool = b0(f, v, IR[#and])
+    && (is_ld(f, gi(f.a0, v, -1), iv, false) && k64(f, gi(f.a1, v, -1), 255)
+        || is_ld(f, gi(f.a1, v, -1), iv, false) && k64(f, gi(f.a0, v, -1), 255));
+
+local phi_src(f: IrFunc, ji: int, epl: int, dst: int) -> int = if gi(f.a2, ji, -1) != epl { -1 } else {
+    ps = gi(f.a1, ji, -1);
+    loop k {
+        initial .h = -1;
+        while k < epl && h < 0;
+        h' = if gi(f.phi_dsts, ps + k, -1) == dst then gi(f.phi_srcs, ps + k, -1) else h;
+    }.h
+};
+
+local pure_i64_ir(f: IrFunc, np: int) -> bool = gi(f.block_len, 0, 0) > np
+    && gi(f.ops, np, -1) != IR[#param]
+    && loop i {
+        initial .ok = true;
+        while i < f.ops.len && ok;
+        (op, im) = (gi(f.ops, i, -1), gi(f.imm, i, 0));
+        al = op == IR[#add] || op == IR[#mul] || op == IR[#and] || op == IR[#xor] || op == IR[#shl];
+        op_ok = op <= IR[#block_param]
+            || op >= IR[#jmp] && op <= IR[#ret]
+            || im == 0 && (al || op == IR[#cmp] || op == IR[#load_i64]);
+        p_ok = (i >= np || op == IR[#param] && im == i) && gi(f.types, i, -1) == TY[#i64];
+        ok' = p_ok && gi(f.secret, i, 0) == 0 && op_ok;
+    }.ok;
+
+local check_lt_hdr(f: IrFunc, hs: int, hl: int, nph: int, iv: int, tbw: int, fbw: int) -> bool {
+    (ci, bi) = (hs + hl - 2, hs + hl - 1);
+    (c0, c1, cc) = (gi(f.a0, ci, -1), gi(f.a1, ci, -1), gi(f.a2, ci, -1));
+    (tb, fb) = (gi(f.a1, bi, -1), gi(f.a2, bi, -1));
+    norm = c0 == iv && c1 == 1 && cc == CC[#l] || c1 == iv && c0 == 1 && cc == CC[#g];
+    inv = c0 == iv && c1 == 1 && cc == CC[#ge] || c1 == iv && c0 == 1 && cc == CC[#le];
+    br_ok = hl >= nph + 2 && gi(f.ops, ci, -1) == IR[#cmp] && gi(f.ops, bi, -1) == IR[#br_if];
+    br_ok && gi(f.a0, bi, -1) == ci && (tb == tbw && fb == fbw && norm || tb == fbw && fb == tbw && inv)
+}
+
+local match_avx2_sum_or_xor(f: IrFunc) -> Avx2KernelKind | #none = if f.num_blocks != 4
+    || f.ops.len < 12
+    || !pure_i64_ir(f, 2) { #none } else {
+    (hs, hl) = (gi(f.block_start, 1, 0), gi(f.block_len, 1, 0));
+    (bs, bl) = (gi(f.block_start, 2, 0), gi(f.block_len, 2, 0));
+    (es, el) = (gi(f.block_start, 3, 0), gi(f.block_len, 3, 0));
+    (j0, j2) = (gi(f.block_len, 0, 0) - 1, bs + bl - 1);
+    (iv, acc) = if gi(f.a0, es, -1) == hs then (hs + 1, hs) else (hs, hs + 1);
+    p1 = gi(f.ops, j0, -1) == IR[#jmp] && gi(f.a0, j0, -1) == 1 && el == 1;
+    p2 = gi(f.ops, es, -1) == IR[#ret] && gi(f.ops, j2, -1) == IR[#jmp] && gi(f.a0, j2, -1) == 1;
+    p3 = gi(f.ops, iv, -1) == IR[#block_param]
+        && gi(f.ops, acc, -1) == IR[#block_param]
+        && gi(f.a0, es, -1) == acc;
+    p4 = k64(f, phi_src(f, j0, 2, iv), 0) && k64(f, phi_src(f, j0, 2, acc), 0);
+    p5 = check_lt_hdr(f, hs, hl, 2, iv, 2, 3) && ck(f, phi_src(f, j2, 2, iv), IR[#add], iv, 1);
+    an = phi_src(f, j2, 2, acc);
+    (u0, u1) = (gi(f.a0, an, -1), gi(f.a1, an, -1));
+    xb = (v: int) -> {
+        sh = gi(f.a1, v, -1);
+        (s0, s1) = (gi(f.a0, sh, -1), gi(f.a1, sh, -1));
+        m8 = ck(f, s0, IR[#and], iv, 7) && k64(f, s1, 8) || ck(f, s1, IR[#and], iv, 7) && k64(f, s0, 8);
+        s_ok = b0(f, sh, IR[#shl]) && ck(f, s0, IR[#and], iv, 7) && k64(f, s1, 3)
+            || b0(f, sh, IR[#mul]) && m8;
+        b0(f, v, IR[#shl]) && is_u8_ld(f, gi(f.a0, v, -1), iv) && s_ok
+    };
+    is_s = b0(f, an, IR[#add])
+        && (u0 == acc && is_ld(f, u1, iv, true) || u1 == acc && is_ld(f, u0, iv, true));
+    is_x = b0(f, an, IR[#xor]) && (u0 == acc && xb(u1) || u1 == acc && xb(u0));
+    if !(p1 && p2 && p3 && p4 && p5) { #none } else if is_s { #sumI64 } else if is_x { #xorFoldU64 } else {
+        #none
+    }
+};
+
+local match_avx2_find_byte(f: IrFunc) -> bool = if f.num_blocks != 6 || f.ops.len < 16 || !pure_i64_ir(f, 3) {
+    false
+} else {
+    (hs, hl) = (gi(f.block_start, 1, 0), gi(f.block_len, 1, 0));
+    (bs, bl) = (gi(f.block_start, 2, 0), gi(f.block_len, 2, 0));
+    (j0, hbi, bci, bbi) = (gi(f.block_len, 0, 0) - 1, hs + hl - 1, bs + bl - 2, bs + bl - 1);
+    nf_b = if gi(f.a1, hbi, -1) == 2 then gi(f.a2, hbi, -1) else gi(f.a1, hbi, -1);
+    (c0, c1, cc) = (gi(f.a0, bci, -1), gi(f.a1, bci, -1), gi(f.a2, bci, -1));
+    is_nd = (v: int) -> v == 2 || ck(f, v, IR[#and], 2, 255);
+    (bt, bf) = (gi(f.a1, bbi, -1), gi(f.a2, bbi, -1));
+    (fd_b, st_b) = if cc == CC[#e] then (bt, bf) else (bf, bt);
+    (fs, fl) = (gi(f.block_start, fd_b, -1), gi(f.block_len, fd_b, 0));
+    (ns, nl) = (gi(f.block_start, nf_b, -1), gi(f.block_len, nf_b, 0));
+    (ss, sl) = (gi(f.block_start, st_b, -1), gi(f.block_len, st_b, 0));
+    sj = ss + sl - 1;
+    p1 = gi(f.ops, j0, -1) == IR[#jmp] && gi(f.a0, j0, -1) == 1 && gi(f.ops, hs, -1) == IR[#block_param];
+    p2 = k64(f, phi_src(f, j0, 1, hs), 0) && bl >= 4 && check_lt_hdr(f, hs, hl, 1, hs, 2, nf_b);
+    p3 = gi(f.ops, bci, -1) == IR[#cmp] && gi(f.ops, bbi, -1) == IR[#br_if] && gi(f.a0, bbi, -1) == bci;
+    p4 = (cc == CC[#e] || cc == CC[#ne])
+        && (is_u8_ld(f, c0, hs) && is_nd(c1) || is_u8_ld(f, c1, hs) && is_nd(c0));
+    p5 = fl == 1 && gi(f.ops, fs, -1) == IR[#ret] && gi(f.a0, fs, -1) == hs;
+    p6 = nl >= 1 && gi(f.ops, ns + nl - 1, -1) == IR[#ret] && k64(f, gi(f.a0, ns + nl - 1, -1), -1);
+    p7 = sl >= 1 && gi(f.ops, sj, -1) == IR[#jmp] && gi(f.a0, sj, -1) == 1;
+    p1 && p2 && p3 && p4 && p5 && p6 && p7 && ck(f, phi_src(f, sj, 1, hs), IR[#add], hs, 1)
+};
+
+/// Dispatches exact unchecked `i64`/`u8` AVX2 kernels (`#sumI64`, `#xorFoldU64`, `#findByte`).
+x64_subc_try_avx2_int_byte_unit(fn: IrFunc) -> UnitImage | #none = if !isa_has_features(
+    fn.host_features,
+    FEAT[#avx2],
+) { #none } else {
+    (hf, cs) = (fn.host_features, fn.cryptosafe);
+    p = Avx2ProofPolicy(host_avx2: true, cryptosafe: cs, overflow_free_proved: false, wrapping_exact: true);
+    k0: Avx2KernelKind | #none = match match_avx2_sum_or_xor(fn) {
+        #none -> if match_avx2_find_byte(fn) then #findByte else #none,
+        k -> k,
+    };
+    match k0 {
+        #none -> #none,
+        k -> match lower_avx2_int_byte_kernel(k, p) {
+            (ku is Avx2KernelUnit) -> mk_leaf_unit(ku.code, hf, cs),
+            _ -> #none,
+        },
+    }
+};
+
+/// Live `pipeline.zed` fast-dispatch hook: AVX2 `i64`/`u8`, leaf BMI bitops, and AVX2+FMA auto-dispatch.
+x64_subc_try_fast_unit(fn: IrFunc) -> UnitImage | #none = if fn.cryptosafe { #none } else {
+    match x64_subc_try_avx2_int_byte_unit(fn) {
+        (u0 is UnitImage) -> u0,
+        #none -> match try_leaf_bmi_unit(fn) {
+            (u1 is UnitImage) -> u1,
+            #none -> if bitAnd(fn.host_features, AVX2_FMA_MASK) == AVX2_FMA_MASK {
+                try_avx2_auto_dispatch(fn)
+            } else { #none },
+        },
+    }
+};

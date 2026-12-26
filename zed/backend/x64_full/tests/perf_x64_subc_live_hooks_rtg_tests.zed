@@ -1,0 +1,482 @@
+//! Red-Then-Green strict zero-leak regression tests for `x64_subc_live_hooks.zed` wired into live
+//! `pipeline.zed` (`zed/backend/x64_full/tests/`, `PortCaps = []`, `main() -> int`).
+//!
+//! Proves: (1) Live `pipeline.zed` invokes Tier-3 stack-local `sret`/bump-arena (`-20..-23`), BMI1/BMI2
+//! /POPCNT/TZCNT/LZCNT/ROL/ROR, and AVX2 `i64`/`u8` kernels with measurable op/call reduction, valid machine
+//! encoding, and ELF64 output; (2) Three Negative Controls: `@cryptosafe` bypasses timing-changing
+//! BMI/AVX2/Tier-3 rewrites verbatim, escaping aggregates do NOT get Tier-3 stack promotion, and
+//! non-vectorizable / alias-unsafe / checked ops stay untouched.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi};
+import decode.{decode_stream};
+import elf64.{Elf64Input, compose_units, elf64_emit_object};
+import inst.{CC, OP, REG};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_build_block_map, ir_validate};
+import isa_tiers.{TIER_BASELINE_MASK, TIER_V3_PLUS_MASK};
+import lower.{UnitImage, lower_plan};
+import lower_bigint.{BI_RELOC};
+import pipeline.{CertifiedUnit, compile_and_verify_fn, compile_ir_func};
+import regalloc.{regalloc_fn};
+import x64_abi_consts.{ABI};
+import x64_avx2_int_byte_lower.{Avx2KernelKind, Avx2StreamStats, verify_avx2_int_byte_stream};
+import x64_subc_live_hooks as hooks;
+import x64_tier3_sret_arena_lower as t3;
+
+local U32_MASK = 4294967295;
+
+local empty_u() -> UnitImage = UnitImage(
+    code: [],
+    reloc_offs: [],
+    reloc_kinds: [],
+    reloc_syms: [],
+    reloc_addends: [],
+    callee_count: 0,
+    spill_slots: 0,
+    sub_rsp: 0,
+    cryptosafe: false,
+    host_features: 0,
+);
+
+local has_bytes(hay: [int], pat: [int]) -> bool = loop i {
+    initial .fd = false;
+    while i + pat.len <= hay.len && !fd;
+    fd' = loop j {
+        initial .eq = true;
+        while j < pat.len && eq;
+        eq' = gi(hay, i + j, -1) == gi(pat, j, -2);
+    }.eq;
+}.fd;
+
+local beq(a: [int], b: [int]) -> bool = a.len == b.len && has_bytes(a, b);
+
+local ends_vz_ret(c: [int]) -> bool = c.len >= 16 && beq(c.slice(c.len - 4, c.len), [197, 248, 119, 195]);
+
+local cnt_x64_op(c: [int], op: int) -> int = match decode_stream(c) {
+    #decodeError -> -1,
+    ins -> loop i {
+        initial .k = 0;
+        while i < ins.len;
+        k' = k + (if ins[i].op == op then 1 else 0);
+    }.k,
+};
+
+local cnt_ir_op(f: IrFunc, op: int) -> int = loop i {
+    initial .k = 0;
+    while i < f.ops.len;
+    k' = k + (if gi(f.ops, i, -1) == op then 1 else 0);
+}.k;
+
+local has_t3_lea_rbp(c: [int]) -> bool = match decode_stream(c) {
+    #decodeError -> false,
+    ins -> loop i {
+        initial .ok = false;
+        while i < ins.len && !ok;
+        x = ins[i];
+        ok' = x.op == OP[#lea_mem] && x.src == REG[#rbp] && x.disp < 0 && (0 - x.disp) mod 16 == 0;
+    }.ok,
+};
+
+local compile_u(f: IrFunc) -> (bool, UnitImage) {
+    (c1, c2, xm) = (ABI[#ra_max_callee_gprs], ABI[#ra_max_caller_gprs], ABI[#ra_max_xmms]);
+    match compile_ir_func(f, c1, c2, xm) { (u is UnitImage) -> (true, u), _ -> (false, empty_u()) }
+}
+
+local compile_cert_u(f: IrFunc) -> (bool, UnitImage) {
+    (c1, c2, xm) = (ABI[#ra_max_callee_gprs], ABI[#ra_max_caller_gprs], ABI[#ra_max_xmms]);
+    match compile_and_verify_fn(f, c1, c2, xm, 0, 0) {
+        (c is CertifiedUnit) -> (true, c.unit),
+        _ -> (false, empty_u()),
+    }
+}
+
+local raw_lower_u(f: IrFunc) -> (bool, UnitImage) {
+    (c1, c2, xm) = (ABI[#ra_max_callee_gprs], ABI[#ra_max_caller_gprs], ABI[#ra_max_xmms]);
+    match ir_build_block_map(f) {
+        #invalidIr -> (false, empty_u()),
+        vb -> match lower_plan(f, vb, regalloc_fn(f, vb, c1, c2, xm)) {
+            #invalidIr -> (false, empty_u()),
+            u -> (true, u),
+        },
+    }
+}
+
+local mk_ir(
+    cs: bool,
+    hf: int,
+    bl: [int],
+    t: ([int], [int], [int], [int], [int]),
+    x: ([int], [int], [int]),
+) -> IrFunc {
+    bs = loop i {
+        initial .o: [int] = [];
+        initial .acc = 0;
+        while i < bl.len;
+        (o', acc') = (o.push(acc), acc + gi(bl, i, 0));
+    }.o;
+    n = t[0].len;
+    IrFunc(
+        cryptosafe: cs,
+        host_features: hf,
+        num_blocks: bl.len,
+        block_start: bs,
+        block_len: bl,
+        ops: t[0],
+        types: fill_ints(n, TY[#i64]),
+        a0: t[1],
+        a1: t[2],
+        a2: t[3],
+        imm: t[4],
+        secret: fill_ints(n, 0),
+        call_args: x[0],
+        phi_dsts: x[1],
+        phi_srcs: x[2],
+    )
+}
+
+local mk_1b(cs: bool, hf: int, t: ([int], [int], [int], [int], [int]), ca: [int]) -> IrFunc = mk_ir(
+    cs,
+    hf,
+    [t[0].len],
+    t,
+    (ca, [], []),
+);
+
+// --- IR Builders: Tier-3, BMI/Bitboard, and AVX2 i64/u8 Kernels ---
+
+local mk_t3_valid_ir(cs: bool) -> IrFunc {
+    (p, k, c, st, ld, r) = (IR[#param], IR[#const_i64], IR[#call], IR[#store_i64], IR[#load_i64], IR[#ret]);
+    (s0, s1) = (t3.T3_SYM_SRET_SLOT, t3.T3_SYM_ARENA_MARK);
+    (s2, s3) = (t3.T3_SYM_ARENA_ALLOC, t3.T3_SYM_ARENA_REWIND);
+    t = (
+        [p, k, c, c, k, c, st, ld, c, r],
+        [0, 0, s0, s1, 0, s2, 2, 2, s3, 7],
+        [0, 0, 0, 0, 0, 1, 0, 0, 2, 0],
+        [0, 0, 1, 0, 0, 1, 0, 0, 1, 0],
+        [0, 5, 0, 0, 48, 0, 0, 0, 0, 0],
+    );
+    mk_1b(cs, TIER_V3_PLUS_MASK, t, [1, 4, 3])
+}
+
+/// Builds 1-block Tier-3 test cases: mode `0`=load+ret, `1`=escape ret, `2`=escape store, `3`=escape rc_dup.
+local mk_t3_case(sym: int, sz: int, mode: int) -> IrFunc {
+    (p, k, c, st, ld, r) = (IR[#param], IR[#const_i64], IR[#call], IR[#store_i64], IR[#load_i64], IR[#ret]);
+    v3 = TIER_V3_PLUS_MASK;
+    if mode == 0 {
+        mk_1b(false, v3, ([k, c, ld, r], [0, sym, 1, 2], [0, 0, 0, 0], [0, 1, 0, 0], [sz, 0, 0, 0]), [0])
+    } else if mode == 1 {
+        mk_1b(false, v3, ([k, c, r], [0, sym, 1], [0, 0, 0], [0, 1, 0], [sz, 0, 0]), [0])
+    } else if mode == 2 {
+        t = ([p, k, c, st, r], [0, 0, sym, 0, 1], [0, 0, 0, 2, 0], [0, 0, 1, 0, 0], [0, sz, 0, 0, 0]);
+        mk_1b(false, v3, t, [1])
+    } else {
+        mk_1b(false, v3, ([k, c, c, r], [0, sym, 1, 0], [0, 0, 1, 0], [0, 1, 1, 0], [sz, 0, 0, 0]), [0, 1])
+    }
+}
+
+local mk_blsr_ir(cs: bool, hf: int) -> IrFunc {
+    (p, k, sb, an, r) = (IR[#param], IR[#const_i64], IR[#sub], IR[#and], IR[#ret]);
+    mk_1b(cs, hf, ([p, k, sb, an, r], [0, 0, 0, 0, 3], [0, 0, 1, 2, 0], [0, 0, 0, 0, 0], [0, 1, 0, 0, 0]), [])
+}
+
+local mk_unary_bmi_ir(op: int, cs: bool, hf: int) -> IrFunc {
+    t = ([IR[#param], op, IR[#ret]], [0, 0, 1], [0, 0, 0], [0, 0, 0], [0, 0, 0]);
+    mk_1b(cs, hf, t, [])
+}
+
+local mk_rot_ir(k1: int, k2: int, ror: bool, sar: bool, cs: bool, hf: int) -> IrFunc {
+    rs = if sar then IR[#sar] else IR[#shr];
+    (oa, ob) = if ror then (rs, IR[#shl]) else (IR[#shl], rs);
+    (p, k, o, r) = (IR[#param], IR[#const_i64], IR[#or], IR[#ret]);
+    t = (
+        [p, k, oa, k, ob, o, r],
+        [0, 0, 0, 0, 0, 2, 5],
+        [0, 0, 1, 0, 3, 4, 0],
+        [0, 0, 0, 0, 0, 0, 0],
+        [0, k1, 0, k2, 0, 0, 0],
+    );
+    mk_1b(cs, hf, t, [])
+}
+
+local mk_bk_popcnt_loop_ir(cs: bool, hf: int) -> IrFunc {
+    (p, k, an, j, bp, cm) = (IR[#param], IR[#const_i64], IR[#and], IR[#jmp], IR[#block_param], IR[#cmp]);
+    (br, sb, ad, r) = (IR[#br_if], IR[#sub], IR[#add], IR[#ret]);
+    t = (
+        [p, k, an, k, j, bp, bp, k, cm, br, k, sb, an, ad, j, r],
+        [0, 0, 0, 0, 1, 0, 0, 0, 5, 8, 0, 5, 5, 6, 1, 6],
+        [0, 0, 1, 0, 0, 0, 0, 0, 7, 2, 0, 10, 11, 10, 2, 0],
+        [0, 0, 0, 0, 2, 0, 0, 0, CC[#ne], 3, 0, 0, 0, 0, 2, 0],
+        [0, U32_MASK, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
+    );
+    mk_ir(cs, hf, [5, 5, 5, 1], t, ([], [5, 6, 5, 6], [2, 3, 12, 13]))
+}
+
+local mk_sum_i64_ir(cs: bool, hf: int, stride: int, chk: bool, alias_st: bool) -> IrFunc {
+    ai = if chk then BI_RELOC[#ir_int_checked] else 0;
+    (p, k, j, bp, cm, br) = (IR[#param], IR[#const_i64], IR[#jmp], IR[#block_param], IR[#cmp], IR[#br_if]);
+    (mu, ad, ld, st, r) = (IR[#mul], IR[#add], IR[#load_i64], IR[#store_i64], IR[#ret]);
+    if alias_st {
+        t = (
+            [p, p, k, j, bp, bp, cm, br, k, mu, ad, ld, st, ad, k, ad, j, r],
+            [0, 0, 0, 1, 0, 0, 4, 6, 0, 4, 0, 10, 10, 5, 0, 4, 1, 5],
+            [0, 0, 0, 0, 0, 0, 1, 2, 0, 8, 9, 0, 11, 11, 0, 14, 2, 0],
+            [0, 0, 0, 2, 0, 0, CC[#l], 3, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0],
+            [0, 1, 0, 0, 0, 0, 0, 0, stride, 0, 0, 0, 0, ai, 1, 0, 0, 0],
+        );
+        mk_ir(cs, hf, [4, 4, 9, 1], t, ([], [4, 5, 4, 5], [2, 2, 15, 13]))
+    } else {
+        t = (
+            [p, p, k, j, bp, bp, cm, br, k, mu, ad, ld, ad, k, ad, j, r],
+            [0, 0, 0, 1, 0, 0, 4, 6, 0, 4, 0, 10, 5, 0, 4, 1, 5],
+            [0, 0, 0, 0, 0, 0, 1, 2, 0, 8, 9, 0, 11, 0, 13, 2, 0],
+            [0, 0, 0, 2, 0, 0, CC[#l], 3, 0, 0, 0, 0, 0, 0, 0, 2, 0],
+            [0, 1, 0, 0, 0, 0, 0, 0, stride, 0, 0, 0, ai, 1, 0, 0, 0],
+        );
+        mk_ir(cs, hf, [4, 4, 8, 1], t, ([], [4, 5, 4, 5], [2, 2, 14, 12]))
+    }
+}
+
+local mk_xor_fold_ir(cs: bool, hf: int) -> IrFunc {
+    (p, k, j, bp, cm, br) = (IR[#param], IR[#const_i64], IR[#jmp], IR[#block_param], IR[#cmp], IR[#br_if]);
+    (ad, ld, an, mu, sh, xr, r) = (IR[#add], IR[#load_i64], IR[#and], IR[#mul], IR[#shl], IR[#xor], IR[#ret]);
+    t = (
+        [p, p, k, j, bp, bp, cm, br, ad, ld, k, an, k, an, k, mu, sh, xr, k, ad, j, r],
+        [0, 0, 0, 1, 0, 0, 4, 6, 0, 8, 0, 9, 0, 4, 0, 13, 11, 5, 0, 4, 1, 5],
+        [0, 0, 0, 0, 0, 0, 1, 2, 4, 0, 0, 10, 0, 12, 0, 14, 15, 16, 0, 18, 2, 0],
+        [0, 0, 0, 2, 0, 0, CC[#l], 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0],
+        [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 7, 0, 8, 0, 0, 0, 1, 0, 0, 0],
+    );
+    mk_ir(cs, hf, [4, 4, 13, 1], t, ([], [4, 5, 4, 5], [2, 2, 19, 17]))
+}
+
+local mk_find_byte_ir(cs: bool, hf: int) -> IrFunc {
+    (p, k, j, bp, cm, br) = (IR[#param], IR[#const_i64], IR[#jmp], IR[#block_param], IR[#cmp], IR[#br_if]);
+    (ad, ld, an, r) = (IR[#add], IR[#load_i64], IR[#and], IR[#ret]);
+    t = (
+        [p, p, p, k, j, bp, cm, br, ad, ld, k, an, cm, br, r, k, ad, j, k, r],
+        [0, 0, 0, 0, 1, 0, 5, 6, 0, 8, 0, 9, 11, 12, 5, 0, 5, 1, 0, 18],
+        [0, 0, 0, 0, 0, 0, 1, 2, 5, 0, 0, 10, 2, 3, 0, 0, 15, 1, 0, 0],
+        [0, 0, 0, 0, 1, 0, CC[#l], 5, 0, 0, 0, 0, CC[#e], 4, 0, 0, 0, 1, 0, 0],
+        [0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 0, 0, 1, 0, 0, -1, 0],
+    );
+    mk_ir(cs, hf, [5, 3, 6, 1, 3, 2], t, ([], [5, 5], [3, 16]))
+}
+
+// --- 1. Live Pipeline Positive Tests: Tier-3, BMI/Bitboard, AVX2 i64/u8 & ELF64 ---
+
+local test_tier3_live_pipeline() -> int {
+    f = mk_t3_valid_ir(false);
+    cfg = t3.tier3_lower_default_cfg();
+    (rok, ru) = raw_lower_u(f);
+    (cok, cu) = compile_u(f);
+    exts = ["s1_tier3_sret_slot", "s1_tier3_arena_mark", "s1_tier3_arena_alloc", "s1_tier3_arena_rewind"];
+    f_ext = mk_t3_case(1, 6, 0);
+    (eok, eu0) = raw_lower_u(f_ext);
+    ok_ext = eok
+        && eu0.reloc_offs.len == 1
+        && match hooks.x64_subc_lower_tier3_unit_exts(f_ext, eu0, 1, exts, cfg) {
+            #invalidIr -> false,
+            (eu1, st) -> st.sret == 1
+                && t3.tier3_total_lowered(st) == 1
+                && eu1.reloc_offs.len == 0
+                && hooks.x64_subc_verify_tier3_unit(f_ext, eu1, 1, exts),
+        };
+    if !hooks.x64_subc_has_tier3_ir(f, 0, []) || !hooks.x64_subc_validate_tier3_ir(f, 0, [], cfg) {
+        10
+    } else if !rok || ru.reloc_offs.len != 4 || cnt_x64_op(ru.code, OP[#call_rel32]) != 4 { 11 } else if !cok
+        || cu.reloc_offs.len != 0
+        || cnt_x64_op(cu.code, OP[#call_rel32]) != 0
+        || !has_t3_lea_rbp(cu.code)
+        || !hooks.x64_subc_verify_tier3_unit(f, cu, 0, []) { 12 } else if !ok_ext { 14 } else { 0 }
+}
+
+local test_bmi_bitops_live_pipeline() -> int {
+    (v3, bs) = (TIER_V3_PLUS_MASK, TIER_BASELINE_MASK);
+    (ok_bv, u_bv) = compile_cert_u(mk_blsr_ir(false, v3));
+    (ok_bb, u_bb) = compile_cert_u(mk_blsr_ir(false, bs));
+    (ok_p, u_p) = compile_cert_u(mk_unary_bmi_ir(IR[#popcnt], false, v3));
+    (ok_t, u_t) = compile_cert_u(mk_unary_bmi_ir(IR[#tzcnt], false, v3));
+    (ok_l, u_l) = compile_cert_u(mk_unary_bmi_ir(IR[#lzcnt], false, v3));
+    (ok_rl, u_rl) = compile_cert_u(mk_rot_ir(7, 57, false, false, false, v3));
+    (ok_rb, u_rb) = compile_cert_u(mk_rot_ir(7, 57, false, false, false, bs));
+    (ok_rr, u_rr) = compile_cert_u(mk_rot_ir(28, 36, true, false, false, v3));
+    f_bk = mk_bk_popcnt_loop_ir(false, v3);
+    f_bk_opt = hooks.x64_subc_opt_ir(f_bk);
+    (ok_lv, u_lv) = compile_cert_u(f_bk);
+    (ok_lb, u_lb) = compile_cert_u(mk_bk_popcnt_loop_ir(false, bs));
+    exts = ["s1_math_popcnt", "s1_math_ctz", "s1_math_clz", "s1_math_rol64", "s1_math_ror64"];
+    (p, k, c, ad, r) = (IR[#param], IR[#const_i64], IR[#call], IR[#add], IR[#ret]);
+    t_ext = (
+        [p, k, c, c, c, c, c, ad, ad, ad, ad, r],
+        [0, 0, 1, 2, 3, 4, 5, 2, 7, 8, 9, 10],
+        [0, 0, 0, 1, 2, 3, 5, 3, 4, 5, 6, 0],
+        [0, 0, 1, 1, 1, 2, 2, 0, 0, 0, 0, 0],
+        [0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    );
+    f_ext = mk_1b(false, v3, t_ext, [0, 0, 0, 0, 1, 0, 1]);
+    f_low = hooks.x64_subc_lower_bitop_calls_ir(f_ext, 1, exts);
+    (ok_ec, u_ec) = compile_cert_u(f_low);
+    if !ok_bv
+        || !ok_bb
+        || !beq(u_bv.code, [196, 226, 248, 243, 207, 195])
+        || !(u_bv.code.len < u_bb.code.len) { 20 } else if !ok_p
+        || !ok_t
+        || !ok_l
+        || !beq(u_p.code, [243, 72, 15, 184, 199, 195])
+        || !beq(u_t.code, [243, 72, 15, 188, 199, 195])
+        || !beq(u_l.code, [243, 72, 15, 189, 199, 195]) { 21 } else if !ok_rl
+        || !ok_rb
+        || !ok_rr
+        || u_rl.code.len != 7
+        || u_rr.code.len != 7
+        || !(u_rl.code.len < u_rb.code.len) { 22 } else if f_bk_opt.num_blocks >= f_bk.num_blocks
+        || cnt_ir_op(f_bk_opt, IR[#popcnt]) < 1
+        || !ok_lv
+        || !ok_lb
+        || !(u_lv.code.len < u_lb.code.len) { 23 } else if cnt_ir_op(f_ext, IR[#call]) != 5
+        || cnt_ir_op(f_low, IR[#call]) != 0
+        || !(ir_validate(f_low) is [int])
+        || !ok_ec
+        || u_ec.reloc_offs.len != 0 { 24 } else { 0 }
+}
+
+local check_avx2_u(f: IrFunc, k: Avx2KernelKind, pat: [int]) -> (bool, UnitImage) {
+    (ok, u) = compile_u(f);
+    v = verify_avx2_int_byte_stream(u.code, k) is Avx2StreamStats;
+    (ok && v && ends_vz_ret(u.code) && has_bytes(u.code, pat), u)
+}
+
+local test_avx2_int_byte_live_pipeline() -> int {
+    (v3, bs) = (TIER_V3_PLUS_MASK, TIER_BASELINE_MASK);
+    (ok_s, u_s) = check_avx2_u(mk_sum_i64_ir(false, v3, 8, false, false), #sumI64, [197, 253, 212, 193]);
+    (ok_x, u_x) = check_avx2_u(mk_xor_fold_ir(false, v3), #xorFoldU64, [197, 253, 239, 193]);
+    (ok_f, u_f) = check_avx2_u(mk_find_byte_ir(false, v3), #findByte, [197, 253, 215, 192]);
+    (ok_sb, u_sb) = compile_cert_u(mk_sum_i64_ir(false, bs, 8, false, false));
+    (ok_fb, u_fb) = compile_cert_u(mk_find_byte_ir(false, bs));
+    (ok_t3, u_t3) = compile_u(mk_t3_valid_ir(false));
+    (ok_bm, u_bm) = compile_cert_u(mk_blsr_ir(false, v3));
+    ct = compose_units([u_t3, u_bm, u_s, u_x, u_f]);
+    elf_ok = match elf64_emit_object(
+        Elf64Input(
+            code: ct.code,
+            rodata: [],
+            fn_offs: ct.fn_offs,
+            fn_lens: ct.fn_lens,
+            fn_names: ["t3_fn", "bmi_fn", "sum_i64_fn", "xor_fold_fn", "find_byte_fn"],
+            ext_names: [],
+            ro_sym_names: [],
+            ro_sym_offs: [],
+            ro_sym_lens: [],
+            reloc_offs: ct.reloc_offs,
+            reloc_kinds: ct.reloc_kinds,
+            reloc_syms: ct.reloc_syms,
+            reloc_addends: ct.reloc_addends,
+        ),
+    ) {
+        #elfError -> false,
+        o -> o.len >= 256 && beq(o.slice(0, 4), [127, 69, 76, 70]),
+    };
+    if !ok_s || !ok_x || !ok_f { 30 } else if !ok_sb
+        || !ok_fb
+        || has_bytes(u_sb.code, [197, 248, 119])
+        || has_bytes(u_fb.code, [197, 248, 119]) { 31 } else if !ok_t3 || !ok_bm { 32 } else if !elf_ok {
+        33
+    } else { 0 }
+}
+
+// --- 2. Three Strict Negative Controls ---
+
+/// Negative Control #1: `@cryptosafe` bypasses timing-changing BMI, AVX2, and Tier-3 rewrites verbatim.
+local test_neg1_cryptosafe_bypass() -> int {
+    v3 = TIER_V3_PLUS_MASK;
+    (f_blsr, f_rot) = (mk_blsr_ir(true, v3), mk_rot_ir(7, 57, false, false, true, v3));
+    (f_sum, f_fb) = (mk_sum_i64_ir(true, v3, 8, false, false), mk_find_byte_ir(true, v3));
+    f_bk = mk_bk_popcnt_loop_ir(true, v3);
+    f_bk2 = hooks.x64_subc_opt_ir(f_bk);
+    tc = ([IR[#param], IR[#call], IR[#ret]], [0, 1, 1], [0, 0, 0], [0, 1, 0], [0, 0, 0]);
+    f_c = mk_1b(true, v3, tc, [0]);
+    f_c2 = hooks.x64_subc_lower_bitop_calls_ir(f_c, 1, ["s1_math_popcnt"]);
+    (ok1, u1) = compile_cert_u(f_blsr);
+    (ok2, u2) = compile_cert_u(f_sum);
+    f_t3 = mk_t3_valid_ir(true);
+    (rok, ru) = raw_lower_u(f_t3);
+    ok_t3 = rok
+        && match hooks.x64_subc_lower_tier3_unit_exts(f_t3, ru, 0, [], t3.tier3_lower_default_cfg()) {
+            #invalidIr -> false,
+            (uo, st) -> st.skip_cs == 1 && t3.tier3_total_lowered(st) == 0 && beq(uo.code, ru.code),
+        };
+    if !(hooks.x64_subc_try_fast_unit(f_blsr) is #none)
+        || !(hooks.x64_subc_try_fast_unit(f_rot) is #none)
+        || !(hooks.x64_subc_try_fast_unit(f_sum) is #none)
+        || !(hooks.x64_subc_try_fast_unit(f_fb) is #none)
+        || !(hooks.x64_subc_try_avx2_int_byte_unit(f_fb) is #none) { 40 } else if f_bk2.num_blocks
+        != f_bk.num_blocks
+        || cnt_ir_op(f_bk2, IR[#popcnt]) != 0
+        || cnt_ir_op(f_c2, IR[#call]) != 1 { 41 } else if !ok1
+        || !ok2
+        || has_bytes(u1.code, [196, 226, 248, 243])
+        || has_bytes(u2.code, [197, 248, 119])
+        || has_bytes(u2.code, [197, 253, 212]) { 42 } else if !ok_t3 { 43 } else { 0 }
+}
+
+/// Negative Control #2: Escaping aggregates and out-of-bounds sizes do NOT get Tier-3 stack promotion.
+local test_neg2_escaping_tier3_rejected() -> int {
+    cfg = t3.tier3_lower_default_cfg();
+    (s0, s2) = (t3.T3_SYM_SRET_SLOT, t3.T3_SYM_ARENA_ALLOC);
+    (f_ret, f_st, f_rc) = (mk_t3_case(s0, 4, 1), mk_t3_case(s2, 32, 2), mk_t3_case(s0, 4, 3));
+    (f_ob1, f_ob2) = (mk_t3_case(s0, 17, 0), mk_t3_case(s2, 70000, 0));
+    (ok_r, _) = compile_u(f_ret);
+    (ok_s, _) = compile_u(f_st);
+    (ok_o, _) = compile_u(f_ob1);
+    (rok, ru_rc) = raw_lower_u(f_rc);
+    if hooks.x64_subc_validate_tier3_ir(f_ret, 0, [], cfg)
+        || hooks.x64_subc_validate_tier3_ir(f_st, 0, [], cfg)
+        || hooks.x64_subc_validate_tier3_ir(f_rc, 1, ["s1_rc_dup"], cfg)
+        || hooks.x64_subc_validate_tier3_ir(f_ob1, 0, [], cfg)
+        || hooks.x64_subc_validate_tier3_ir(f_ob2, 0, [], cfg) { 50 } else if ok_r
+        || ok_s
+        || ok_o
+        || !rok
+        || !(hooks.x64_subc_lower_tier3_unit_exts(f_rc, ru_rc, 1, ["s1_rc_dup"], cfg) is #invalidIr) {
+        51
+    } else { 0 }
+}
+
+/// Negative Control #3: Non-vectorizable, alias-unsafe, checked-overflow, and non-BMI ops stay untouched.
+local test_neg3_non_vec_alias_unsafe() -> int {
+    v3 = TIER_V3_PLUS_MASK;
+    f_al = mk_sum_i64_ir(false, v3, 8, false, true);
+    f_ck = mk_sum_i64_ir(false, v3, 8, true, false);
+    f_st = mk_sum_i64_ir(false, v3, 16, false, false);
+    (f_sar, f_badk) = (mk_rot_ir(7, 57, false, true, false, v3), mk_rot_ir(7, 56, false, false, false, v3));
+    (ok_al, u_al) = compile_cert_u(f_al);
+    (ok_st, u_st) = compile_cert_u(f_st);
+    (ok_sa, u_sa) = compile_cert_u(f_sar);
+    (ok_bk, u_bk) = compile_cert_u(f_badk);
+    if !(hooks.x64_subc_try_avx2_int_byte_unit(f_al) is #none)
+        || !(hooks.x64_subc_try_fast_unit(f_al) is #none)
+        || !(hooks.x64_subc_try_avx2_int_byte_unit(f_ck) is #none)
+        || !(hooks.x64_subc_try_fast_unit(f_ck) is #none)
+        || !(hooks.x64_subc_try_avx2_int_byte_unit(f_st) is #none)
+        || !(hooks.x64_subc_try_fast_unit(f_sar) is #none)
+        || !(hooks.x64_subc_try_fast_unit(f_badk) is #none) { 60 } else if !ok_al
+        || !ok_st
+        || !ok_sa
+        || !ok_bk
+        || has_bytes(u_al.code, [197, 248, 119])
+        || has_bytes(u_al.code, [197, 253, 212])
+        || has_bytes(u_st.code, [197, 248, 119])
+        || !(u_sa.code.len > 7)
+        || !(u_bk.code.len > 7) { 61 } else { 0 }
+}
+
+main() -> int {
+    r1 = test_tier3_live_pipeline();
+    r2 = if r1 != 0 then r1 else test_bmi_bitops_live_pipeline();
+    r3 = if r2 != 0 then r2 else test_avx2_int_byte_live_pipeline();
+    r4 = if r3 != 0 then r3 else test_neg1_cryptosafe_bypass();
+    r5 = if r4 != 0 then r4 else test_neg2_escaping_tier3_rejected();
+    if r5 != 0 then r5 else test_neg3_non_vec_alias_unsafe()
+}
