@@ -1,0 +1,500 @@
+//! 4-Bit K-Quant Group-Scaled Matrix-Vector Decode Kernel + RMSNorm + SwiGLU FFN Benchmark (Pure Zed).
+//!
+//! Authentic GGUF Q4_K-style 256-weight super-blocks (8 sub-blocks of 32 weights, 6-bit per-group
+//! scales/mins, 4-bit packed nibbles), quantization RMSE verification, fused dequant-GEMV with precomputed
+//! group input sums, RMSNorm, SwiGLU FFN, and LM-head greedy decode (`PortCaps = []`, bit-exact IEEE-754
+//! parity with C99).
+
+PortCaps = [];
+
+local QK_K: int = 256;
+
+local N_GROUPS: int = 8;
+
+local GROUP_SZ: int = 32;
+
+local SCM_WORDS: int = 4;
+
+local N_LAYERS: int = 4;
+
+local D_MODEL: int = 256;
+
+local D_FF: int = 768;
+
+local VOCAB: int = 256;
+
+local STEPS_PER_SCALE: int = 24;
+
+local LAYER_BLKS: int = 2304;
+
+local TOTAL_BLKS: int = 9472;
+
+local RMS_EPS: f64 = 1.0e-5;
+
+local INIT_SEED: int = 1357924681;
+
+local SCALE_IN: f64 = 0.0625;
+
+local SCALE_DOWN: f64 = 0.036;
+
+struct Hash64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+struct Model {
+    q_nib: [int] = [],
+    q_scm: [int] = [],
+    q_ddm: [f64] = [],
+    rms_g: [f64] = [],
+    emb: [f64] = [],
+    rmse: f64 = 0.0,
+}
+
+struct QState {
+    q_nib: [int] = [],
+    q_scm: [int] = [],
+    q_ddm: [f64] = [],
+    w: [f64] = [],
+    gs: [f64] = [],
+    gm: [f64] = [],
+    seed: int = 0,
+    err_sq: f64 = 0.0,
+}
+
+struct DecodeState {
+    x: [f64] = [],
+    xn: [f64] = [],
+    xsum: [f64] = [],
+    gate: [f64] = [],
+    up: [f64] = [],
+    hid: [f64] = [],
+    down: [f64] = [],
+    logits: [f64] = [],
+    fnv: Hash64 = Hash64(),
+    tok_sum: int = 0,
+    top_logit_sum: f64 = 0.0,
+    x_norm_sum: f64 = 0.0,
+}
+
+local lcg_next(s: int) -> int = bitAnd(s * 1664525 + 1013904223, 4294967295);
+
+local lcg_unit(s: int) -> f64 = f64(shr(s, 8)) / 8388608.0 - 1.0;
+
+local round_i64(x: f64) -> int = if x >= 0.0 { int(x + 0.5) } else { int(x - 0.5) };
+
+local clamp_i64(v: int, lo: int, hi: int) -> int = if v < lo { lo } else { if v > hi { hi } else { v } };
+
+local fnv64_step(h: Hash64, v: int) -> Hash64 {
+    r = loop k {
+        initial .hi = h.hi;
+        initial .lo = h.lo;
+        while k < 8;
+        x = bitXor(lo, bitAnd(shr(v, k * 8), 255));
+        p = x * 435;
+        nhi = bitAnd(hi * 435 + bitAnd(x, 16777215) * 256 + shr(p, 32), 4294967295);
+        (hi', lo') = (nhi, bitAnd(p, 4294967295));
+    };
+    Hash64(hi: r.hi, lo: r.lo)
+}
+
+local fnv_hex(h: Hash64) -> Utf8String = loop i {
+    initial .out = "";
+    while i < 16;
+    d = bitAnd(shr(if i < 8 { h.hi } else { h.lo }, (7 - bitAnd(i, 7)) * 4), 15);
+    out' = out ++ "0123456789abcdef".slice(d, d + 1);
+}.out;
+
+local pow2_scale(p: f64, k: int) -> f64 {
+    ak = if k >= 0 { k } else { 0 - k };
+    f1 = if k >= 0 { 2.0 } else { 0.5 };
+    f2 = if k >= 0 { 4.0 } else { 0.25 };
+    f4 = if k >= 0 { 16.0 } else { 0.0625 };
+    f8 = if k >= 0 { 256.0 } else { 0.00390625 };
+    f16 = if k >= 0 { 65536.0 } else { 0.0000152587890625 };
+    s0 = if bitAnd(ak, 1) != 0 { f1 } else { 1.0 };
+    s1 = if bitAnd(ak, 2) != 0 { s0 * f2 } else { s0 };
+    s2 = if bitAnd(ak, 4) != 0 { s1 * f4 } else { s1 };
+    s3 = if bitAnd(ak, 8) != 0 { s2 * f8 } else { s2 };
+    s4 = if bitAnd(ak, 16) != 0 { s3 * f16 } else { s3 };
+    p * s4
+}
+
+local fast_exp(x: f64) -> f64 {
+    xc = if x < -20.0 { -20.0 } else { if x > 20.0 { 20.0 } else { x } };
+    k = round_i64(xc * 1.4426950408889634);
+    r = xc - f64(k) * 0.6931471805599453;
+    p0 = 0.008333333333333333 + r * 0.001388888888888889;
+    p1 = 0.041666666666666664 + r * p0;
+    p2 = 0.16666666666666666 + r * p1;
+    p3 = 0.5 + r * p2;
+    p4 = 1.0 + r * p3;
+    pow2_scale(1.0 + r * p4, k)
+}
+
+local silu(x: f64) -> f64 = x / (1.0 + fast_exp(0.0 - x));
+
+local quantize_group(
+    w: [f64],
+    q_nib0: [int],
+    nbase: int,
+    wbase: int,
+    eff_s: f64,
+    eff_m: f64,
+    err_sq0: f64,
+) -> ([int], f64) {
+    inv_s = if eff_s > 0.0 { 1.0 / eff_s } else { 0.0 };
+    res = loop kw {
+        initial .q_nib = q_nib0;
+        initial .err_sq = err_sq0;
+        while kw < 4;
+        wr = loop j {
+            initial .word = 0;
+            initial .es = err_sq;
+            while j < 8;
+            orig = w[wbase + kw * 8 + j];
+            q = if eff_s > 0.0 { clamp_i64(round_i64((orig + eff_m) * inv_s), 0, 15) } else { 0 };
+            diff = orig - (eff_s * f64(q) - eff_m);
+            word' = bitOr(word, shl(q, j * 4));
+            es' = es + diff * diff;
+        };
+        q_nib' = q_nib.set(nbase + kw, wr.word);
+        err_sq' = wr.es;
+    };
+    (res.q_nib, res.err_sq)
+}
+
+local quantize_superblock(st0: QState, blk: int, w_scale: f64) -> QState {
+    gen = loop i {
+        initial .w = st0.w;
+        initial .s = st0.seed;
+        while i < QK_K;
+        ns = lcg_next(s);
+        w' = w.set(i, lcg_unit(ns) * w_scale);
+        s' = ns;
+    };
+    w = gen.w;
+    grp = loop g {
+        initial .gs = st0.gs;
+        initial .gm = st0.gm;
+        initial .max_s = 0.0;
+        initial .max_m = 0.0;
+        while g < N_GROUPS;
+        base = g * GROUP_SZ;
+        v0 = w[base];
+        mm = loop j {
+            initial .gmin = v0;
+            initial .gmax = v0;
+            while j < GROUP_SZ;
+            v = w[base + j];
+            gmin' = if v < gmin { v } else { gmin };
+            gmax' = if v > gmax { v } else { gmax };
+        };
+        neg_m = if mm.gmin < 0.0 { 0.0 - mm.gmin } else { 0.0 };
+        sc = (mm.gmax + neg_m) / 15.0;
+        gs' = gs.set(g, sc);
+        gm' = gm.set(g, neg_m);
+        max_s' = if sc > max_s { sc } else { max_s };
+        max_m' = if neg_m > max_m { neg_m } else { max_m };
+    };
+    d = grp.max_s / 63.0;
+    dmin = grp.max_m / 63.0;
+    q_ddm1 = st0.q_ddm.set(blk * 2, d).set(blk * 2 + 1, dmin);
+    enc = loop gp {
+        initial .q_nib = st0.q_nib;
+        initial .q_scm = st0.q_scm;
+        initial .err_sq = st0.err_sq;
+        while gp < SCM_WORDS;
+        g0 = gp * 2;
+        sc0 = if d > 0.0 { clamp_i64(round_i64(grp.gs[g0] / d), 0, 63) } else { 0 };
+        mn0 = if dmin > 0.0 { clamp_i64(round_i64(grp.gm[g0] / dmin), 0, 63) } else { 0 };
+        (qn1, es1) = quantize_group(
+            w,
+            q_nib,
+            blk * GROUP_SZ + g0 * 4,
+            g0 * GROUP_SZ,
+            d * f64(sc0),
+            dmin * f64(mn0),
+            err_sq,
+        );
+        g1 = g0 + 1;
+        sc1 = if d > 0.0 { clamp_i64(round_i64(grp.gs[g1] / d), 0, 63) } else { 0 };
+        mn1 = if dmin > 0.0 { clamp_i64(round_i64(grp.gm[g1] / dmin), 0, 63) } else { 0 };
+        (qn2, es2) = quantize_group(
+            w,
+            qn1,
+            blk * GROUP_SZ + g1 * 4,
+            g1 * GROUP_SZ,
+            d * f64(sc1),
+            dmin * f64(mn1),
+            es1,
+        );
+        p0 = bitOr(sc0, shl(mn0, 6));
+        p1 = bitOr(sc1, shl(mn1, 6));
+        q_nib' = qn2;
+        q_scm' = q_scm.set(blk * SCM_WORDS + gp, bitOr(p0, shl(p1, 12)));
+        err_sq' = es2;
+    };
+    QState(
+        q_nib: enc.q_nib,
+        q_scm: enc.q_scm,
+        q_ddm: q_ddm1,
+        w:,
+        gs: grp.gs,
+        gm: grp.gm,
+        seed: gen.s,
+        err_sq: enc.err_sq,
+    )
+}
+
+local quantize_range(st0: QState, blk_start: int, count: int, w_scale: f64) -> QState = loop b {
+    initial .st = st0;
+    while b < count;
+    st' = quantize_superblock(st, blk_start + b, w_scale);
+}.st;
+
+local init_model() -> Model {
+    st0 = QState(
+        q_nib: for _i in 0..<TOTAL_BLKS * GROUP_SZ { 0 },
+        q_scm: for _i in 0..<TOTAL_BLKS * SCM_WORDS { 0 },
+        q_ddm: for _i in 0..<TOTAL_BLKS * 2 { 0.0 },
+        w: for _i in 0..<QK_K { 0.0 },
+        gs: for _i in 0..<N_GROUPS { 0.0 },
+        gm: for _i in 0..<N_GROUPS { 0.0 },
+        seed: INIT_SEED,
+        err_sq: 0.0,
+    );
+    st1 = loop l {
+        initial .st = st0;
+        while l < N_LAYERS;
+        lbase = l * LAYER_BLKS;
+        s1 = quantize_range(st, lbase, D_FF, SCALE_IN);
+        s2 = quantize_range(s1, lbase + D_FF, D_FF, SCALE_IN);
+        st' = quantize_range(s2, lbase + D_FF * 2, D_FF, SCALE_DOWN);
+    }.st;
+    st2 = quantize_range(st1, N_LAYERS * LAYER_BLKS, VOCAB, SCALE_IN);
+    rg = loop i {
+        initial .arr = for _k in 0..<(N_LAYERS + 1) * D_MODEL { 0.0 };
+        initial .s = st2.seed;
+        while i < (N_LAYERS + 1) * D_MODEL;
+        ns = lcg_next(s);
+        arr' = arr.set(i, 1.0 + lcg_unit(ns) * 0.15);
+        s' = ns;
+    };
+    eb = loop i {
+        initial .arr = for _k in 0..<VOCAB * D_MODEL { 0.0 };
+        initial .s = rg.s;
+        while i < VOCAB * D_MODEL;
+        ns = lcg_next(s);
+        arr' = arr.set(i, lcg_unit(ns) * 0.5);
+        s' = ns;
+    };
+    Model(
+        q_nib: st2.q_nib,
+        q_scm: st2.q_scm,
+        q_ddm: st2.q_ddm,
+        rms_g: rg.arr,
+        emb: eb.arr,
+        rmse: sqrt(st2.err_sq / f64(TOTAL_BLKS * QK_K)),
+    )
+}
+
+local rms_norm(x: [f64], gamma: [f64], g_off: int, out0: [f64]) -> [f64] {
+    ss = loop i {
+        initial .acc = 0.0;
+        while i < D_MODEL;
+        v = x[i];
+        acc' = acc + v * v;
+    }.acc;
+    inv = 1.0 / sqrt(ss / f64(D_MODEL) + RMS_EPS);
+    loop i {
+        initial .out = out0;
+        while i < D_MODEL;
+        out' = out.set(i, x[i] * inv * gamma[g_off + i]);
+    }.out
+}
+
+local compute_group_sums(x: [f64], n_blks_row: int, xsum0: [f64]) -> [f64] {
+    total_g = n_blks_row * N_GROUPS;
+    loop g {
+        initial .xsum = xsum0;
+        while g < total_g;
+        base = g * GROUP_SZ;
+        acc = loop j {
+            initial .a = 0.0;
+            while j < GROUP_SZ;
+            a' = a + x[base + j];
+        }.a;
+        xsum' = xsum.set(g, acc);
+    }.xsum
+}
+
+local q4k_group_dot(q_nib: [int], nbase: int, x: [f64], xbase: int) -> f64 = loop kw {
+    initial .qdot = 0.0;
+    while kw < 4;
+    w = q_nib[nbase + kw];
+    xb = xbase + kw * 8;
+    q0 = qdot + f64(bitAnd(w, 15)) * x[xb];
+    q1 = q0 + f64(bitAnd(shr(w, 4), 15)) * x[xb + 1];
+    q2 = q1 + f64(bitAnd(shr(w, 8), 15)) * x[xb + 2];
+    q3 = q2 + f64(bitAnd(shr(w, 12), 15)) * x[xb + 3];
+    q4 = q3 + f64(bitAnd(shr(w, 16), 15)) * x[xb + 4];
+    q5 = q4 + f64(bitAnd(shr(w, 20), 15)) * x[xb + 5];
+    q6 = q5 + f64(bitAnd(shr(w, 24), 15)) * x[xb + 6];
+    qdot' = q6 + f64(bitAnd(shr(w, 28), 15)) * x[xb + 7];
+}.qdot;
+
+local q4k_gemv(
+    q_nib: [int],
+    q_scm: [int],
+    q_ddm: [f64],
+    blk_base: int,
+    n_rows: int,
+    n_blks_row: int,
+    x: [f64],
+    xsum: [f64],
+    out0: [f64],
+) -> [f64] = loop row {
+    initial .out = out0;
+    while row < n_rows;
+    rblk = blk_base + row * n_blks_row;
+    acc = loop rb {
+        initial .a = 0.0;
+        while rb < n_blks_row;
+        b = rblk + rb;
+        d = q_ddm[b * 2];
+        dmin = q_ddm[b * 2 + 1];
+        sbase = b * SCM_WORDS;
+        nblk = b * GROUP_SZ;
+        a' = loop gp {
+            initial .ga = a;
+            while gp < SCM_WORDS;
+            packed = q_scm[sbase + gp];
+            g0 = gp * 2;
+            sc0 = bitAnd(packed, 63);
+            mn0 = bitAnd(shr(packed, 6), 63);
+            qd0 = q4k_group_dot(q_nib, nblk + g0 * 4, x, rb * QK_K + g0 * GROUP_SZ);
+            ga1 = ga + d * f64(sc0) * qd0 - dmin * f64(mn0) * xsum[rb * N_GROUPS + g0];
+            g1 = g0 + 1;
+            sc1 = bitAnd(shr(packed, 12), 63);
+            mn1 = bitAnd(shr(packed, 18), 63);
+            qd1 = q4k_group_dot(q_nib, nblk + g1 * 4, x, rb * QK_K + g1 * GROUP_SZ);
+            ga' = ga1 + d * f64(sc1) * qd1 - dmin * f64(mn1) * xsum[rb * N_GROUPS + g1];
+        }.ga;
+    }.a;
+    out' = out.set(row, acc);
+}.out;
+
+local decode_step(m: Model, st0: DecodeState) -> DecodeState {
+    al = loop l {
+        initial .x = st0.x;
+        initial .xn = st0.xn;
+        initial .xsum = st0.xsum;
+        initial .gate = st0.gate;
+        initial .up = st0.up;
+        initial .hid = st0.hid;
+        initial .down = st0.down;
+        while l < N_LAYERS;
+        lbase = l * LAYER_BLKS;
+        xn1 = rms_norm(x, m.rms_g, l * D_MODEL, xn);
+        xs1 = compute_group_sums(xn1, 1, xsum);
+        g1 = q4k_gemv(m.q_nib, m.q_scm, m.q_ddm, lbase, D_FF, 1, xn1, xs1, gate);
+        u1 = q4k_gemv(m.q_nib, m.q_scm, m.q_ddm, lbase + D_FF, D_FF, 1, xn1, xs1, up);
+        h1 = loop i {
+            initial .h = hid;
+            while i < D_FF;
+            h' = h.set(i, silu(g1[i]) * u1[i]);
+        }.h;
+        xs2 = compute_group_sums(h1, 3, xs1);
+        d1 = q4k_gemv(m.q_nib, m.q_scm, m.q_ddm, lbase + D_FF * 2, D_MODEL, 3, h1, xs2, down);
+        x' = loop i {
+            initial .xv = x;
+            while i < D_MODEL;
+            xv' = xv.set(i, xv[i] + d1[i]);
+        }.xv;
+        xn' = xn1;
+        xsum' = xs2;
+        gate' = g1;
+        up' = u1;
+        hid' = h1;
+        down' = d1;
+    };
+    xn_f = rms_norm(al.x, m.rms_g, N_LAYERS * D_MODEL, al.xn);
+    xs_f = compute_group_sums(xn_f, 1, al.xsum);
+    logits1 = q4k_gemv(m.q_nib, m.q_scm, m.q_ddm, N_LAYERS * LAYER_BLKS, VOCAB, 1, xn_f, xs_f, st0.logits);
+    best = loop i {
+        initial .bt = 0;
+        initial .bv = logits1[0];
+        while i < VOCAB;
+        v = logits1[i];
+        (bt', bv') = if v > bv { (i, v) } else { (bt, bv) };
+    };
+    norm_sq = loop i {
+        initial .acc = 0.0;
+        while i < D_MODEL;
+        v = al.x[i];
+        acc' = acc + v * v;
+    }.acc;
+    h1 = fnv64_step(fnv64_step(st0.fnv, best.bt), round_i64(best.bv * 1.0e6));
+    h2 = loop i {
+        initial .h = h1;
+        while i < 16;
+        h' = fnv64_step(h, round_i64(logits1[i * 16] * 1.0e6));
+    }.h;
+    x_next = loop i {
+        initial .xv = al.x;
+        while i < D_MODEL;
+        xv' = xv.set(i, 0.5 * xv[i] + 0.5 * m.emb[best.bt * D_MODEL + i]);
+    }.xv;
+    DecodeState(
+        x: x_next,
+        xn: xn_f,
+        xsum: xs_f,
+        gate: al.gate,
+        up: al.up,
+        hid: al.hid,
+        down: al.down,
+        logits: logits1,
+        fnv: h2,
+        tok_sum: st0.tok_sum + best.bt,
+        top_logit_sum: st0.top_logit_sum + best.bv,
+        x_norm_sum: st0.x_norm_sum + sqrt(norm_sq),
+    )
+}
+
+local parse_scale(args: [Utf8String]) -> int {
+    bs = if args.len > 1 { args[1].bytes() } else { "1".bytes() };
+    ps = loop i {
+        initial .a = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        d = bitAnd(bs[i], 255) - 48;
+        (a', ok') = if d >= 0 && d <= 9 && a <= 1000000 { (a * 10 + d, true) } else { (a, false) };
+    };
+    if ps.ok && ps.a > 0 && ps.a <= 1000000 { ps.a } else { 1 }
+}
+
+/// CLI entrypoint for the 4-bit K-quant group-scaled GEMV decode + RMSNorm + SwiGLU FFN benchmark.
+main(m: MainArgs) -> int {
+    scale = parse_scale(m.args);
+    n_steps = STEPS_PER_SCALE * scale;
+    model = init_model();
+    st0 = DecodeState(
+        x: for i in 0..<D_MODEL { model.emb[7 * D_MODEL + i] },
+        xn: for _i in 0..<D_MODEL { 0.0 },
+        xsum: for _i in 0..<3 * N_GROUPS { 0.0 },
+        gate: for _i in 0..<D_FF { 0.0 },
+        up: for _i in 0..<D_FF { 0.0 },
+        hid: for _i in 0..<D_FF { 0.0 },
+        down: for _i in 0..<D_MODEL { 0.0 },
+        logits: for _i in 0..<VOCAB { 0.0 },
+    );
+    fin = loop step {
+        initial .st = st0;
+        while step < n_steps;
+        st' = decode_step(model, st);
+    }.st;
+    m.stdout <- "ml_q4_k_quant_gemv_decode scale=${scale} steps=${n_steps} layers=${N_LAYERS}"
+        ++ " d=${D_MODEL} ff=${D_FF} vocab=${VOCAB} blks=${TOTAL_BLKS}\n"
+        ++ "result tok_sum=${fin.tok_sum} rmse_e6=${round_i64(model.rmse * 1.0e6)}"
+        ++ " top_logit_e6=${round_i64(fin.top_logit_sum * 1.0e6)}"
+        ++ " x_norm_e6=${round_i64(fin.x_norm_sum * 1.0e6)} fnv64=${fnv_hex(fin.fnv)}\n";
+    0
+}
