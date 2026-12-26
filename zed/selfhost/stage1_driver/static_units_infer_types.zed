@@ -1,0 +1,288 @@
+//! Lexical unit-scope types, pattern/parameter binders, binary unit inference, and `O(1)`-fast-path unit
+//! presence probe (`CLAUDE_AUDIT.md` `S82`, `PortCaps = []`) for `static_units_infer*.zed`.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+import syntax.ast.{AstArena, arena_expr, arena_pat};
+import syntax.ast.expr_ops.{BinOp, Param};
+import syntax.ast.gen.{primed_base_of};
+import syntax.ast.ids.{DeclId, ExprId, PatId};
+import syntax.ast.side.{arena_decl_param_pat, arena_expr_param_pat, arena_type_facets};
+import syntax.ast.ty_pat.{PatField};
+import stage1_driver.static_units_algebra_core.{
+    alg_unit_combine_mul_div,
+    alg_unit_commensurable,
+    alg_unit_equiv_key,
+};
+import stage1_driver.static_units_table.{u_lookup_field};
+import stage1_driver.static_units_table_shape.{
+    UShape,
+    UnitModTbl,
+    u_bkind_of_ty,
+    u_shape_of_ty,
+    us_elem,
+    us_join,
+    us_or,
+    us_scalar,
+    us_tuple_at,
+    us_zero,
+};
+import stage1_driver.types.{CompileErr, err_check};
+
+local type Str = Utf8String;
+
+/// Immutable lexical unit-shape and base-type environment for the current scope.
+struct ScopeEnv { vu: Map(Str, UShape), vb: Map(Str, Str) }
+
+/// Per-function precomputed `O(n)` unit lookup tables built in a single scoped AST pass.
+struct CallerUnitTable {
+    mt: UnitModTbl,
+    expr_u: Map(ExprId, UShape),
+    expr_b: Map(ExprId, Str),
+    pun_u: Map(int, UShape),
+    ufcs_by_arg0: Map(int, UShape),
+    ufcs_0arg: Map(Str, [UShape]),
+    top_vu: Map(Str, UShape),
+}
+
+/// Read-only configuration for scoped physical-unit AST walking.
+struct WalkCfg { a: AstArena, it: StringInterner, mt: UnitModTbl, chk: bool, ret_u: Str }
+
+/// Accumulated per-expression unit/base-kind maps and first static error.
+struct WalkAcc {
+    eu: Map(ExprId, UShape),
+    eb: Map(ExprId, Str),
+    pu: Map(int, UShape),
+    ua0: Map(int, UShape),
+    u0: Map(Str, [UShape]),
+    err: CompileErr | #none,
+}
+
+/// Returns an empty [WalkAcc].
+u_empty_acc() -> WalkAcc = WalkAcc(eu: Map(), eb: Map(), pu: Map(), ua0: Map(), u0: Map(), err: #none);
+
+/// Resolves interned symbol [s] under [c.it].
+u_sym(c: WalkCfg, s: SymId) -> Str = interner_resolve_or_empty(c.it, s);
+
+/// Unwraps optional handle [o] to `-1` when `#none`.
+u_opt_i(o: int | #none) -> int = match o { #none -> -1, v -> v };
+
+/// Returns `true` iff [s] names a physical unit facet (`"unit"` or `"units"`).
+u_is_uf(s: Str) -> bool = s == "unit" || s == "units";
+
+/// Records the first error [e] on [acc], preserving any earlier error.
+u_set_err(acc: WalkAcc, e: CompileErr) -> WalkAcc = if acc.err is #none then acc with { err = e } else acc;
+
+/// Returns `true` iff [eid] is a bare signed/unsigned numeric literal (`1500`, `2.0`, `-3.5`).
+u_is_bare_num_lit(a: AstArena, eid: ExprId) -> bool = if eid < 0 { false } else {
+    match arena_expr(a, eid) {
+        (#int(_) | #float(_) | #rat(_)) -> true,
+        #unary(u) -> u.op is #neg && u_is_bare_num_lit(a, u.operand),
+        #annotated(an) -> u_is_bare_num_lit(a, an.expr),
+        #tuple(es) -> es.len == 1 && u_is_bare_num_lit(a, gi(es, 0, -1)),
+        _ -> false,
+    }
+};
+
+/// Fast probe returning `true` iff compilation unit [a] contains any `unit`/`units` type or expression facet.
+arena_has_unit_facets(a: AstArena, it: StringInterner) -> bool {
+    if !it.table.contains("unit") && !it.table.contains("units") { false } else {
+        in_tf = loop i {
+            initial .hit = false;
+            initial ks = a.type_facets.keys();
+            while i < ks.len && !hit;
+            fs = arena_type_facets(a, gi(ks, i, -1)) else #none -> @sentinel [];
+            hit' = loop j {
+                initial .h = false;
+                while j < fs.len && !h;
+                h' = u_is_uf(interner_resolve_or_empty(it, fs[j].facet));
+            }.h;
+        }.hit;
+        in_tf
+            || loop k {
+                initial .hit = false;
+                while k < a.exprs.len && !hit;
+                hit' = match arena_expr(a, k) {
+                    #withFacet(wf) -> u_is_uf(interner_resolve_or_empty(it, wf.facet)),
+                    _ -> false,
+                };
+            }.hit
+    }
+}
+
+/// Looks up `(UShape, base_kind)` for variable [nm] in [env], falling back from primed `x'` to `x`.
+u_lk_var(env: ScopeEnv, nm: Str) -> (UShape, Str) = match env.vu.get(nm) {
+    #notFound -> match primed_base_of(nm) {
+        #none -> (us_zero(), env.vb.get(nm) else #notFound -> ""),
+        base -> (env.vu.get(base) else #notFound -> us_zero(), env.vb.get(base) else #notFound -> ""),
+    },
+    u -> (u, env.vb.get(nm) else #notFound -> ""),
+};
+
+/// Extracts element base-type kind from an array base-type tag (`"arr:f64"` -> `"f64"`).
+us_elem_bkind(bk: Str) -> Str = if bk.byte_len > 4
+    && bk.byte_at(0) == 97
+    && bk.byte_at(1) == 114
+    && bk.byte_at(2) == 114
+    && bk.byte_at(3) == 58 { bk.slice(4, bk.byte_len) } else { "" };
+
+/// Updates lexical scope [env] with variable [nm] bound to `(u, b)`.
+u_set_var(env: ScopeEnv, nm: Str, u: UShape, b: Str) -> ScopeEnv = ScopeEnv(
+    vu: env.vu.set(nm, u),
+    vb: if b != "" then env.vb.set(nm, b) else env.vb.remove(nm),
+);
+
+local bind_pf(
+    c: WalkCfg,
+    env0: ScopeEnv,
+    fs: [PatField],
+    fm: Map(Str, UShape),
+    uv: UShape,
+    d: int,
+) -> ScopeEnv {
+    loop k {
+        initial .e = env0;
+        while k < fs.len;
+        fnm = u_sym(c, fs[k].name);
+        (fu, fb) = u_lookup_field(c.mt, uv, fnm);
+        fuv = us_or(fm.get(fnm) else #notFound -> us_zero(), fu);
+        e' = match fs[k].pat {
+            #none -> u_set_var(e, fnm, fuv, fb),
+            sp -> u_bind_pat(c, e, sp, fuv, fb, d - 1),
+        };
+    }.e
+}
+
+local bind_pl(c: WalkCfg, env0: ScopeEnv, ps: [PatId], uv: UShape, tup: bool, d: int) -> ScopeEnv = loop k {
+    initial .e = env0;
+    while k < ps.len;
+    e' = u_bind_pat(c, e, gi(ps, k, -1), if tup then us_tuple_at(uv, k) else uv, "", d);
+}.e;
+
+/// Binds pattern [pid] against scrutinee `(uv, bk)` into [env0].
+u_bind_pat(c: WalkCfg, env0: ScopeEnv, pid: PatId, uv: UShape, bk: Str, d: int) -> ScopeEnv = if d <= 0
+    || pid < 0 { env0 } else {
+    d1 = d - 1;
+    match arena_pat(c.a, pid) {
+        #name(s) -> u_set_var(env0, u_sym(c, s), uv, bk),
+        #is(pi) -> match pi.binder {
+            #none -> env0,
+            s -> {
+                tu = u_shape_of_ty(c.a, c.it, c.mt.aliases, c.mt.struct_names, pi.ty, 12);
+                tb = u_bkind_of_ty(c.a, c.it, c.mt.aliases, c.mt.struct_names, pi.ty, 8);
+                u_set_var(env0, u_sym(c, s), us_or(tu, uv), if tb != "" then tb else bk)
+            },
+        },
+        #tuple(ps) -> bind_pl(c, env0, ps, uv, true, d1),
+        #list(pl) -> {
+            e1 = bind_pl(c, env0, pl.items, us_elem(uv), false, d1);
+            match pl.rest { #none -> e1, s -> u_set_var(e1, u_sym(c, s), uv, "[]") }
+        },
+        #ctor(pc) -> {
+            sn = if pc.path.len == 0 then "" else u_sym(c, pc.path[pc.path.len - 1]);
+            fm = c.mt.struct_fields.get(sn) else #notFound -> Map();
+            bind_pf(c, env0, pc.fields, fm, if sn != "" then #struct(sn) else uv, d)
+        },
+        #record(rfs) -> bind_pf(c, env0, rfs, Map(), uv, d),
+        #atom(pa) -> bind_pf(
+            c,
+            bind_pl(c, env0, pa.ordered, us_zero(), false, d1),
+            pa.fields,
+            Map(),
+            us_zero(),
+            d,
+        ),
+        #or(ps) -> if ps.len == 0 then env0 else u_bind_pat(c, env0, gi(ps, 0, -1), uv, bk, d1),
+        _ -> env0,
+    }
+};
+
+/// Binds function/lambda parameters [ps] (and optional destructuring patterns) into [env0].
+u_bind_params(
+    a: AstArena,
+    it: StringInterner,
+    mt: UnitModTbl,
+    env0: ScopeEnv,
+    ps: [Param],
+    oe: ExprId,
+    od: DeclId,
+) -> ScopeEnv {
+    c = WalkCfg(a:, it:, mt:, chk: false, ret_u: "");
+    loop k {
+        initial .e = env0;
+        while k < ps.len;
+        tid = u_opt_i(ps[k].ty);
+        pu = u_shape_of_ty(a, it, mt.aliases, mt.struct_names, tid, 12);
+        pb = u_bkind_of_ty(a, it, mt.aliases, mt.struct_names, tid, 8);
+        e1 = u_set_var(e, u_sym(c, ps[k].name), pu, pb);
+        pp = if oe >= 0 then arena_expr_param_pat(a, oe, k) else if od >= 0 then arena_decl_param_pat(
+            a,
+            od,
+            k,
+        ) else #none;
+        e' = match pp { #none -> e1, pid -> u_bind_pat(c, e1, pid, pu, pb, 16) };
+    }.e
+}
+
+/// Validates physical-unit compatibility for target position [ctx] (`call arg`, `binding`, `initial`,
+/// `return`, `struct field`).
+u_chk_target(acc: WalkAcc, src_u: Str, dst_u: Str, ctx: Str) -> WalkAcc = if dst_u == "" || src_u == "" {
+    acc
+} else if ctx == "return" {
+    if alg_unit_equiv_key(src_u) != alg_unit_equiv_key(dst_u) then u_set_err(
+        acc,
+        err_check("E_UNIT_MISMATCH: " ++ ctx ++ " unit `" ++ src_u ++ "` != `" ++ dst_u ++ "`"),
+    ) else acc
+} else if !alg_unit_commensurable(src_u, dst_u) {
+    u_set_err(acc, err_check("E_UNIT_MISMATCH: " ++ ctx ++ " unit `" ++ src_u ++ "` != `" ++ dst_u ++ "`"))
+} else { acc };
+
+/// Validates and infers `(result_shape, result_bkind, acc)` for binary operator [op] on `(lu, lb)` and
+/// `(ru, rb)`.
+u_infer_binary(chk: bool, op: BinOp, lu: UShape, lb: Str, ru: UShape, rb: Str, acc0: WalkAcc) -> (
+    UShape,
+    Str,
+    WalkAcc,
+) {
+    (ls, rs) = (us_scalar(lu), us_scalar(ru));
+    acc = if !chk { acc0 } else if (op is #add || op is #sub)
+        && ls != ""
+        && rs != ""
+        && alg_unit_equiv_key(ls) != alg_unit_equiv_key(rs)
+        && !((ls == "degC" || ls == "degF") && rs == "K" || ls == "K" && (rs == "degC" || rs == "degF")) {
+        u_set_err(acc0, err_check("E_UNIT_MISMATCH: incompatible units `" ++ ls ++ "` and `" ++ rs ++ "`"))
+    } else if op is #lt || op is #le || op is #gt || op is #ge || op is #eq || op is #ne {
+        le = match lu { #arr(e) -> us_scalar(e), _ -> ls };
+        re = match ru { #arr(e) -> us_scalar(e), _ -> rs };
+        if le != "" && re != "" && !(lu is #ignore || ru is #ignore) && !alg_unit_commensurable(le, re) {
+            u_set_err(
+                acc0,
+                err_check("E_UNIT_COMPARISON_REJECTED: cannot compare `" ++ le ++ "` with `" ++ re ++ "`"),
+            )
+        } else { acc0 }
+    } else { acc0 };
+    num_b = if lb == "f64" || rb == "f64" then "f64" else lb;
+    (ou, ob) = match op {
+        #mul -> (#scalar(alg_unit_combine_mul_div(false, ls, rs)), num_b),
+        (#div | #intDiv) -> (
+            #scalar(alg_unit_combine_mul_div(true, ls, rs)),
+            if op is #intDiv then "int" else "f64",
+        ),
+        (#add | #sub | #mod) -> {
+            su = if op is #sub && ls == "degC" && rs == "degC" { "K" } else if (op is #add || op is #sub)
+                && (ls == "degC" || ls == "degF")
+                && rs == "K" { ls } else if op is #add && ls == "K" && (rs == "degC" || rs == "degF") {
+                rs
+            } else if ls == "" { rs } else if rs == "" || alg_unit_equiv_key(ls) == alg_unit_equiv_key(rs) {
+                ls
+            } else { "" };
+            (#scalar(su), num_b)
+        },
+        #concat -> (us_join(lu, ru), if lb == "Utf8String" || rb == "Utf8String" then "Utf8String" else lb),
+        (#eq | #ne | #lt | #le | #gt | #ge | #and | #or | #in | #notIn) -> (us_zero(), "bool"),
+        _ -> (us_zero(), lb),
+    };
+    (ou, ob, acc)
+}
