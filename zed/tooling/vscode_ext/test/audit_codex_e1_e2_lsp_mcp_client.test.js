@@ -449,36 +449,102 @@ describe("CODEX E2: MCP single-init deduplication, retry on failure, and wire pa
     await mcp.close(120);
   });
 
-  it("deduplicates concurrent callTool + listTools even with a recording request stub (CODEX E2 repro)", async () => {
+  it("deduplicates concurrent callTool + listTools over a fake spawn process (CODEX E2 / CLAUDE D20)", async () => {
     const recorded = [];
     const notifications = [];
-    let spawnCalled = false;
+    let spawnCount = 0;
     const mcp = new ZedMcpClient("zedc", {
-      spawn: () => { spawnCalled = true; return createFakeProc(); },
+      spawn: () => {
+        spawnCount += 1;
+        const proc = createFakeProc({ autoExitOnKill: true });
+        let buf = "";
+        proc.stdin.on("data", (chunk) => {
+          buf += chunk.toString("utf8");
+          let nl;
+          while ((nl = buf.indexOf("\n")) !== -1) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            if (!line) { continue; }
+            const msg = JSON.parse(line);
+            if (msg.id === undefined) {
+              notifications.push({ method: msg.method, params: msg.params });
+              continue;
+            }
+            recorded.push({ method: msg.method, params: msg.params });
+            if (msg.method === "initialize") {
+              setTimeout(() => {
+                proc.stdout.write(JSON.stringify({
+                  jsonrpc: "2.0",
+                  id: msg.id,
+                  result: { protocolVersion: MCP_PROTOCOL_VERSION, capabilities: { tools: {} } },
+                }) + "\n");
+              }, 10);
+            } else {
+              proc.stdout.write(JSON.stringify({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: { ok: msg.method, params: msg.params },
+              }) + "\n");
+            }
+          }
+        });
+        return proc;
+      },
+      requestTimeoutMs: 2000,
+      shutdownTimeoutMs: 120,
     });
-    mcp.request = async (method, params) => {
-      recorded.push({ method, params });
-      await waitMs(10);
-      if (method === "initialize") {
-        return { protocolVersion: MCP_PROTOCOL_VERSION, capabilities: { tools: {} } };
-      }
-      return { ok: method, params };
-    };
-    mcp.notify = (method, params) => {
-      notifications.push({ method, params });
-      return true;
-    };
 
     const [callRes, listRes] = await Promise.all([
       mcp.callTool("dev", { file: "main.zed" }),
       mcp.listTools(),
     ]);
-    assert.equal(spawnCalled, false, "stubbed request must not spawn real child");
+    assert.equal(spawnCount, 1, "expected exactly 1 spawned fake process");
     const initReqs = recorded.filter((r) => r.method === "initialize");
     assert.equal(initReqs.length, 1, `expected exactly 1 initialize, got ${initReqs.length}`);
     assert.equal(initReqs[0].params.protocolVersion, MCP_PROTOCOL_VERSION);
     assert.equal(notifications.filter((n) => n.method === "notifications/initialized").length, 1);
     assert.deepEqual(callRes.params, { name: "dev", arguments: { file: "main.zed" } });
     assert.deepEqual(listRes.params, {});
+    await mcp.close(120);
+  });
+
+  it("does not detect test-replaced request/notify methods to bypass spawn (CLAUDE D20)", async () => {
+    let spawnCount = 0;
+    const notifications = [];
+    const mcp = new ZedMcpClient("zedc", {
+      spawn: () => {
+        spawnCount += 1;
+        const proc = createFakeProc({ autoExitOnKill: true });
+        let buf = "";
+        proc.stdin.on("data", (chunk) => {
+          buf += chunk.toString("utf8");
+          let nl;
+          while ((nl = buf.indexOf("\n")) !== -1) {
+            const line = buf.slice(0, nl).trim();
+            buf = buf.slice(nl + 1);
+            if (!line) { continue; }
+            const msg = JSON.parse(line);
+            if (msg.id === undefined) {
+              notifications.push(msg.method);
+              continue;
+            }
+            proc.stdout.write(JSON.stringify({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { protocolVersion: MCP_PROTOCOL_VERSION, capabilities: { tools: {} } },
+            }) + "\n");
+          }
+        });
+        return proc;
+      },
+      requestTimeoutMs: 2000,
+      shutdownTimeoutMs: 120,
+    });
+    mcp.request = () => { throw new Error("initialize must not branch on replaced request"); };
+    await mcp.initialize();
+    assert.equal(spawnCount, 1, "initialize must spawn child even if request is replaced");
+    assert.equal(mcp.initialized, true);
+    assert.equal(notifications.filter((m) => m === "notifications/initialized").length, 1);
+    await mcp.close(120);
   });
 });

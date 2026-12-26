@@ -1128,9 +1128,8 @@ class ZedMcpClient {
   }
 
   initialize() {
-    const customReq = this.request !== ZedMcpClient.prototype.request;
-    if (this.initialized && (customReq || this.proc)) { return Promise.resolve(null); }
-    if (!customReq) { this.start(); }
+    if (this.initialized && this.proc) { return Promise.resolve(null); }
+    this.start();
     const child = this.proc;
     const session = this._session && this._session.child === child ? this._session : null;
     const activePromise = session ? session.initPromise : this.initPromise;
@@ -1141,10 +1140,7 @@ class ZedMcpClient {
       capabilities: this.clientCapabilities,
       clientInfo: { name: "zed-vscode", version: "0.9.0" },
     };
-    const reqP = customReq
-      ? Promise.resolve().then(() => this.request("initialize", initParams))
-      : this._requestOnTarget(child, session, "initialize", initParams);
-    const p = reqP.then((res) => {
+    const p = this._requestOnTarget(child, session, "initialize", initParams).then((res) => {
       if (session && (session.closed || this._session !== session)) {
         throw new Error("MCP session closed during initialize");
       }
@@ -1157,11 +1153,7 @@ class ZedMcpClient {
       const serverCaps = res && res.capabilities && typeof res.capabilities === "object"
         ? res.capabilities
         : {};
-      const okNotify = customReq
-        ? (this.notify !== ZedMcpClient.prototype.notify
-          ? this.notify("notifications/initialized", {}) !== false
-          : true)
-        : this._notifyOnTarget(child, session, "notifications/initialized", {});
+      const okNotify = this._notifyOnTarget(child, session, "notifications/initialized", {});
       if (!okNotify) {
         throw new Error("Failed to send MCP notifications/initialized");
       }
@@ -1185,16 +1177,14 @@ class ZedMcpClient {
   }
 
   async listTools() {
-    const customReq = this.request !== ZedMcpClient.prototype.request;
     await this.initialize();
-    if (!this.initialized || (!customReq && !this.proc)) { await this.initialize(); }
+    if (!this.initialized || !this.proc) { await this.initialize(); }
     return this.request("tools/list", {});
   }
 
   async callTool(name, args) {
-    const customReq = this.request !== ZedMcpClient.prototype.request;
     await this.initialize();
-    if (!this.initialized || (!customReq && !this.proc)) { await this.initialize(); }
+    if (!this.initialized || !this.proc) { await this.initialize(); }
     const safeArgs = args && typeof args === "object" && !Array.isArray(args) ? args : {};
     return this.request("tools/call", { name, arguments: safeArgs });
   }
