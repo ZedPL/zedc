@@ -1,0 +1,926 @@
+//! microGPT Transformer Forward + Reverse-Mode Backprop + AdamW Training Loop (Pure Zed).
+//!
+//! Deterministic workload (fixed LCG seed, zero external inputs):
+//!   - Decoder-only microGPT: V=32, T=16, D=32, H=4 (head_dim=8), M=64 (SwiGLU), 1 layer
+//!   - Token + positional embeddings, Pre-RMSNorm, Multi-Head Causal Self-Attention, SwiGLU MLP, Final
+//!     RMSNorm, LM Head, Cross-Entropy loss
+//!   - Full reverse-mode backpropagation + AdamW decoupled weight decay
+//!   - Total parameters: 12,896 f64 values; BATCH=8; steps = 20 * scale (1x and 4x scales)
+//!   - Strict IEEE-754 non-contracting f64 arithmetic with bit-exact C99 parity
+//!   - `PortCaps = []`, zero heap leaks under `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1`
+
+PortCaps = [];
+
+local V_SIZE: int[1..] = 32;
+
+local T_LEN: int[1..] = 16;
+
+local D_MODEL: int[1..] = 32;
+
+local N_HEADS: int[1..] = 4;
+
+local HEAD_DIM: int[1..] = 8;
+
+local M_HIDDEN: int[1..] = 64;
+
+local BATCH_SIZE: int[1..] = 8;
+
+local BASE_STEPS: int[1..] = 20;
+
+local OFF_WTE: int = 0;
+
+local OFF_WPE: int = 1024;
+
+local OFF_RMS1: int = 1536;
+
+local OFF_WQ: int = 1568;
+
+local OFF_WK: int = 2592;
+
+local OFF_WV: int = 3616;
+
+local OFF_WO: int = 4640;
+
+local OFF_RMS2: int = 5664;
+
+local OFF_WGATE: int = 5696;
+
+local OFF_WUP: int = 7744;
+
+local OFF_WDOWN: int = 9792;
+
+local OFF_RMSF: int = 11840;
+
+local OFF_LMHEAD: int = 11872;
+
+local N_PARAMS: int[1..] = 12896;
+
+local RMS_EPS: f64 = 1.0e-5;
+
+local INV_D: f64 = 0.03125;
+
+local INV_SQRT_HD: f64 = 0.35355339059327373;
+
+local INV_BT: f64 = 0.0078125;
+
+local LR: f64 = 0.005;
+
+local BETA1: f64 = 0.9;
+
+local BETA2: f64 = 0.999;
+
+local ADAM_EPS: f64 = 1.0e-8;
+
+local WD: f64 = 0.01;
+
+local U32_MASK: int[1..] = 4294967295;
+
+local INIT_SEED: int[1..] = 133742;
+
+local HEX_CH: [Utf8String] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"];
+
+/// Split 64-bit unsigned accumulator for bit-exact FNV-1a hashing.
+struct Hash64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// AdamW parameter, gradient, and first/second moment buffers.
+struct OptState { params: [f64], grads: [f64], m_buf: [f64], v_buf: [f64] }
+
+/// Reusable forward activation buffers for one sequence.
+struct FwdBufs {
+    tok: [int],
+    tgt: [int],
+    x0: [f64],
+    xn1: [f64],
+    rstd1: [f64],
+    q: [f64],
+    k: [f64],
+    v: [f64],
+    probs: [f64],
+    att: [f64],
+    x1: [f64],
+    xn2: [f64],
+    rstd2: [f64],
+    g_pre: [f64],
+    u_pre: [f64],
+    mlp_h: [f64],
+    x2: [f64],
+    xf: [f64],
+    rstdf: [f64],
+    logits: [f64],
+}
+
+/// Reusable reverse-mode gradient scratch buffers.
+struct BwdBufs {
+    dlogits: [f64],
+    d_td0: [f64],
+    d_td1: [f64],
+    dq: [f64],
+    dk: [f64],
+    dv: [f64],
+    d_tm0: [f64],
+    d_tm1: [f64],
+    dp: [f64],
+}
+
+/// Complete training loop state across steps.
+struct TrainState {
+    opt: OptState,
+    fwd: FwdBufs,
+    bwd: BwdBufs,
+    seed: int = 133742,
+    b1_pow: f64 = 1.0,
+    b2_pow: f64 = 1.0,
+    first_loss: f64 = 0.0,
+    final_loss: f64 = 0.0,
+    hh: Hash64 = Hash64(),
+}
+
+local f64_to_int(x: f64) -> int = int(x) else #notFinite -> @sentinel 0;
+
+local round_i64(x: f64) -> int = f64_to_int(if x >= 0.0 { x + 0.5 } else { x - 0.5 });
+
+local fabs_d(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
+
+local lcg_next(s: int) -> int = bitAnd(bitAnd(s, 2147483647) * 1103515245 + 12345, 2147483647);
+
+local gf(a: [f64], i: int) -> f64 = a[i] else #outOfBounds -> @sentinel 0.0;
+
+local gi(a: [int], i: int) -> int = a[i] else #outOfBounds -> @sentinel 0;
+
+local gs(a: [Utf8String], i: int) -> Utf8String = a[i] else #outOfBounds -> @sentinel "0";
+
+local sf(a: [f64], i: int, v: f64) -> [f64] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local si(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local fast_exp(x: f64) -> f64 = if x < -300.0 { 0.0 } else if x > 300.0 { 1.0e130 } else {
+    k = round_i64(x * 1.4426950408889634);
+    r = x - f64(k) * (2977044471.0 / 4294967296.0) - f64(k) * 1.9082149292705877e-10;
+    p1 = 1.0 / 362880.0 + r * (1.0 / 3628800.0 + r * (1.0 / 39916800.0 + r * (1.0 / 479001600.0)));
+    p2 = 1.0 / 120.0 + r * (1.0 / 720.0 + r * (1.0 / 5040.0 + r * (1.0 / 40320.0 + r * p1)));
+    p = 1.0 + r * (1.0 + r * (0.5 + r * (1.0 / 6.0 + r * (1.0 / 24.0 + r * p2))));
+    sc = loop {
+        initial .e = if k >= 0 { k } else { 0 - k };
+        initial .base = if k >= 0 { 2.0 } else { 0.5 };
+        initial .acc = 1.0;
+        while e > 0;
+        acc' = if bitAnd(e, 1) != 0 { acc * base } else { acc };
+        ne = shr(e, 1);
+        e' = ne;
+        base' = if ne > 0 { base * base } else { base };
+    }.acc;
+    p * sc
+};
+
+local fast_log(x: f64) -> f64 = if x <= 0.0 { -100.0 } else {
+    dn = loop {
+        initial .m = x;
+        initial .k = 0;
+        while m >= 1.4142135623730951;
+        m' = m * 0.5;
+        k' = k + 1;
+    };
+    up = loop {
+        initial .m = dn.m;
+        initial .k = dn.k;
+        while m < 0.7071067811865476;
+        m' = m * 2.0;
+        k' = k - 1;
+    };
+    u = (up.m - 1.0) / (up.m + 1.0);
+    u2 = u * u;
+    poly = 1.0
+        + u2 * (1.0 / 3.0 + u2 * (1.0 / 5.0 + u2 * (1.0 / 7.0 + u2 * (1.0 / 9.0 + u2 * (1.0 / 11.0)))));
+    2.0 * u * poly + f64(up.k) * 0.6931471805599453
+};
+
+local fast_sqrt(x: f64) -> f64 = if x <= 0.0 { 0.0 } else {
+    dn = loop {
+        initial .m = x;
+        initial .sc = 1.0;
+        while m >= 2.0;
+        m' = m * 0.25;
+        sc' = sc * 2.0;
+    };
+    up = loop {
+        initial .m = dn.m;
+        initial .sc = dn.sc;
+        while m < 0.5;
+        m' = m * 4.0;
+        sc' = sc * 0.5;
+    };
+    g = loop i {
+        initial .cur = 0.5 * (up.m + 1.0);
+        while i < 6;
+        cur' = 0.5 * (cur + up.m / cur);
+    }.cur;
+    g * up.sc
+};
+
+local f64_bits_hl(x: f64) -> (int, int) = if x == 0.0 { (0, 0) } else {
+    ax = fabs_d(x);
+    small = ax < 0.0009765625 && ax > 0.0;
+    dn = loop {
+        initial .m = if small { ax * 1024.0 } else { ax };
+        initial .e = if small { 1013 } else { 1023 };
+        while m >= 2.0 && e < 2046;
+        m' = m * 0.5;
+        e' = e + 1;
+    };
+    up = loop {
+        initial .m = dn.m;
+        initial .e = dn.e;
+        while m > 0.0 && m < 1.0 && e > 0;
+        m' = m * 2.0;
+        e' = e - 1;
+    };
+    t = if up.e > 0 { up.m - 1.0 } else { up.m * 0.5 } * 1048576.0;
+    mhi = bitAnd(f64_to_int(t), 1048575);
+    whi = if x < 0.0 { 2147483648 } else { 0 } + up.e * 1048576 + mhi;
+    wlo = bitAnd(f64_to_int((t - f64(mhi)) * 4294967296.0), U32_MASK);
+    (whi, wlo)
+};
+
+local fnv64_mix(h: Hash64, whi: int, wlo: int) -> Hash64 {
+    xlo = bitXor(h.lo, wlo);
+    plo = xlo * 435;
+    nhi = bitAnd(bitXor(h.hi, whi) * 435 + bitAnd(xlo, 16777215) * 256 + shr(plo, 32), U32_MASK);
+    Hash64(hi: nhi, lo: bitAnd(plo, U32_MASK))
+}
+
+local fnv64_f64(h: Hash64, x: f64) -> Hash64 {
+    (whi, wlo) = f64_bits_hl(x);
+    fnv64_mix(h, whi, wlo)
+}
+
+local fnv64_slice(h: Hash64, a: [f64], n: int) -> Hash64 = loop i {
+    initial .acc = h;
+    while i < n;
+    acc' = fnv64_f64(acc, gf(a, i));
+}.acc;
+
+local u32_hex(v: int) -> Utf8String = loop k {
+    initial .s = "";
+    while k < 8;
+    s' = s ++ gs(HEX_CH, bitAnd(shr(v, (7 - k) * 4), 15));
+}.s;
+
+local f64_hex(x: f64) -> Utf8String {
+    (hi, lo) = f64_bits_hl(x);
+    u32_hex(hi) ++ u32_hex(lo)
+}
+
+local init_mat(params: [f64], off: int, len: int, seed: int, sc: f64) -> ([f64], int) {
+    res = loop i {
+        initial .a = params;
+        initial .s = seed;
+        while i < len;
+        ns = lcg_next(s);
+        u = f64(bitAnd(ns, 65535)) * (1.0 / 32768.0) - 1.0;
+        a' = sf(a, off + i, u * sc);
+        s' = ns;
+    };
+    (res.a, res.s)
+}
+
+local init_ones(params: [f64], off: int, len: int) -> [f64] = loop i {
+    initial .a = params;
+    while i < len;
+    a' = sf(a, off + i, 1.0);
+}.a;
+
+local zero_buf(a: [f64], n: int) -> [f64] = loop i {
+    initial .b = a;
+    while i < n;
+    b' = sf(b, i, 0.0);
+}.b;
+
+local gen_seq(tok: [int], tgt: [int], seed: int) -> ([int], [int], int) {
+    s0 = lcg_next(seed);
+    pat = bitAnd(shr(s0, 16), 3);
+    c0 = bitAnd(shr(s0, 8), V_SIZE - 1);
+    res = loop t {
+        initial .tk = tok;
+        initial .tg = tgt;
+        initial .cur = c0;
+        initial .s = s0;
+        while t < T_LEN;
+        ns = lcg_next(s);
+        noise = if bitAnd(ns, 15) == 0 { 1 } else { 0 };
+        nxt = (cur + pat + 1 + (t + pat) mod 3 + noise) mod V_SIZE;
+        tk' = si(tk, t, cur);
+        tg' = si(tg, t, nxt);
+        cur' = nxt;
+        s' = ns;
+    };
+    (res.tk, res.tg, res.s)
+}
+
+local rmsnorm_fwd(x: [f64], params: [f64], g_off: int, y: [f64], rstd: [f64]) -> ([f64], [f64]) {
+    res = loop t {
+        initial .ya = y;
+        initial .ra = rstd;
+        while t < T_LEN;
+        base = t * D_MODEL;
+        ss = loop c {
+            initial .acc = 0.0;
+            while c < D_MODEL;
+            xv = gf(x, base + c);
+            acc' = acc + xv * xv;
+        }.acc;
+        rs = 1.0 / fast_sqrt(ss * INV_D + RMS_EPS);
+        ra' = sf(ra, t, rs);
+        ya' = loop c {
+            initial .yb = ya;
+            while c < D_MODEL;
+            yb' = sf(yb, base + c, gf(x, base + c) * rs * gf(params, g_off + c));
+        }.yb;
+    };
+    (res.ya, res.ra)
+}
+
+local rmsnorm_bwd(dy: [f64], x: [f64], rstd: [f64], params: [f64], g_off: int, dx: [f64], grads: [f64]) -> (
+    [f64],
+    [f64],
+) {
+    res = loop t {
+        initial .dxa = dx;
+        initial .ga = grads;
+        while t < T_LEN;
+        base = t * D_MODEL;
+        rs = gf(rstd, t);
+        dot = loop c {
+            initial .acc = 0.0;
+            while c < D_MODEL;
+            acc' = acc + gf(dy, base + c) * gf(params, g_off + c) * gf(x, base + c);
+        }.acc;
+        coeff = rs * rs * rs * INV_D * dot;
+        inner = loop c {
+            initial .dxb = dxa;
+            initial .gb = ga;
+            while c < D_MODEL;
+            dyc = gf(dy, base + c);
+            xc = gf(x, base + c);
+            gb' = sf(gb, g_off + c, gf(gb, g_off + c) + dyc * xc * rs);
+            dxb' = sf(dxb, base + c, gf(dxb, base + c) + dyc * gf(params, g_off + c) * rs - xc * coeff);
+        };
+        dxa' = inner.dxb;
+        ga' = inner.gb;
+    };
+    (res.dxa, res.ga)
+}
+
+local linear_fwd(x: [f64], params: [f64], w_off: int, y: [f64], in_d: int, out_d: int) -> [f64] = loop t {
+    initial .ya = y;
+    while t < T_LEN;
+    xbase = t * in_d;
+    ybase = t * out_d;
+    ya' = loop o {
+        initial .yb = ya;
+        while o < out_d;
+        acc = loop i {
+            initial .sum = 0.0;
+            while i < in_d;
+            sum' = sum + gf(x, xbase + i) * gf(params, w_off + i * out_d + o);
+        }.sum;
+        yb' = sf(yb, ybase + o, acc);
+    }.yb;
+}.ya;
+
+local linear_bwd(
+    dy: [f64],
+    x: [f64],
+    params: [f64],
+    w_off: int,
+    dx: [f64],
+    grads: [f64],
+    in_d: int,
+    out_d: int,
+) -> ([f64], [f64]) {
+    res = loop t {
+        initial .dxa = dx;
+        initial .ga = grads;
+        while t < T_LEN;
+        xbase = t * in_d;
+        ybase = t * out_d;
+        in_r = loop i {
+            initial .dxb = dxa;
+            initial .gb = ga;
+            while i < in_d;
+            xi = gf(x, xbase + i);
+            wrow = w_off + i * out_d;
+            o_r = loop o {
+                initial .acc = gf(dxb, xbase + i);
+                initial .gc = gb;
+                while o < out_d;
+                dyo = gf(dy, ybase + o);
+                acc' = acc + dyo * gf(params, wrow + o);
+                gc' = sf(gc, wrow + o, gf(gc, wrow + o) + xi * dyo);
+            };
+            dxb' = sf(dxb, xbase + i, o_r.acc);
+            gb' = o_r.gc;
+        };
+        dxa' = in_r.dxb;
+        ga' = in_r.gb;
+    };
+    (res.dxa, res.ga)
+}
+
+local attn_fwd(q: [f64], k: [f64], v: [f64], probs: [f64], att: [f64]) -> ([f64], [f64]) {
+    res = loop h {
+        initial .pa = probs;
+        initial .aa = att;
+        while h < N_HEADS;
+        hoff = h * HEAD_DIM;
+        tr = loop t {
+            initial .pb = pa;
+            initial .ab = aa;
+            while t < T_LEN;
+            pbase = (h * T_LEN + t) * T_LEN;
+            sc_r = loop s {
+                initial .pc = pb;
+                initial .mx = -1.0e30;
+                while s <= t;
+                dot = loop j {
+                    initial .sum = 0.0;
+                    while j < HEAD_DIM;
+                    sum' = sum + gf(q, t * D_MODEL + hoff + j) * gf(k, s * D_MODEL + hoff + j);
+                }.sum;
+                sc = dot * INV_SQRT_HD;
+                pc' = sf(pc, pbase + s, sc);
+                mx' = if sc > mx { sc } else { mx };
+            };
+            ex_r = loop s {
+                initial .pc = sc_r.pc;
+                initial .se = 0.0;
+                while s <= t;
+                e = fast_exp(gf(pc, pbase + s) - sc_r.mx);
+                pc' = sf(pc, pbase + s, e);
+                se' = se + e;
+            };
+            inv_s = 1.0 / ex_r.se;
+            pn = loop s {
+                initial .pc = ex_r.pc;
+                while s < T_LEN;
+                pc' = sf(pc, pbase + s, if s <= t { gf(pc, pbase + s) * inv_s } else { 0.0 });
+            }.pc;
+            pb' = pn;
+            ab' = loop j {
+                initial .ac = ab;
+                while j < HEAD_DIM;
+                acc = loop s {
+                    initial .sum = 0.0;
+                    while s <= t;
+                    sum' = sum + gf(pn, pbase + s) * gf(v, s * D_MODEL + hoff + j);
+                }.sum;
+                ac' = sf(ac, t * D_MODEL + hoff + j, acc);
+            }.ac;
+        };
+        pa' = tr.pb;
+        aa' = tr.ab;
+    };
+    (res.pa, res.aa)
+}
+
+local attn_bwd(
+    datt: [f64],
+    q: [f64],
+    k: [f64],
+    v: [f64],
+    probs: [f64],
+    dq: [f64],
+    dk: [f64],
+    dv: [f64],
+    dp: [f64],
+) -> ([f64], [f64], [f64], [f64]) {
+    res = loop h {
+        initial .dqa = zero_buf(dq, T_LEN * D_MODEL);
+        initial .dka = zero_buf(dk, T_LEN * D_MODEL);
+        initial .dva = zero_buf(dv, T_LEN * D_MODEL);
+        initial .dpa = dp;
+        while h < N_HEADS;
+        hoff = h * HEAD_DIM;
+        tr = loop t {
+            initial .dqb = dqa;
+            initial .dkb = dka;
+            initial .dvb = dva;
+            initial .dpb = dpa;
+            while t < T_LEN;
+            pbase = (h * T_LEN + t) * T_LEN;
+            p1 = loop s {
+                initial .dvc = dvb;
+                initial .dpc = dpb;
+                initial .dot_p = 0.0;
+                while s <= t;
+                ps = gf(probs, pbase + s);
+                jr = loop j {
+                    initial .dvd = dvc;
+                    initial .d_acc = 0.0;
+                    while j < HEAD_DIM;
+                    da = gf(datt, t * D_MODEL + hoff + j);
+                    d_acc' = d_acc + da * gf(v, s * D_MODEL + hoff + j);
+                    dvd' = sf(dvd, s * D_MODEL + hoff + j, gf(dvd, s * D_MODEL + hoff + j) + ps * da);
+                };
+                dvc' = jr.dvd;
+                dpc' = sf(dpc, s, jr.d_acc);
+                dot_p' = dot_p + ps * jr.d_acc;
+            };
+            p2 = loop s {
+                initial .dqc = dqb;
+                initial .dkc = dkb;
+                while s <= t;
+                dsc = gf(probs, pbase + s) * (gf(p1.dpc, s) - p1.dot_p) * INV_SQRT_HD;
+                jr = loop j {
+                    initial .dqd = dqc;
+                    initial .dkd = dkc;
+                    while j < HEAD_DIM;
+                    dqd' = sf(
+                        dqd,
+                        t * D_MODEL + hoff + j,
+                        gf(dqd, t * D_MODEL + hoff + j) + dsc * gf(k, s * D_MODEL + hoff + j),
+                    );
+                    dkd' = sf(
+                        dkd,
+                        s * D_MODEL + hoff + j,
+                        gf(dkd, s * D_MODEL + hoff + j) + dsc * gf(q, t * D_MODEL + hoff + j),
+                    );
+                };
+                dqc' = jr.dqd;
+                dkc' = jr.dkd;
+            };
+            dqb' = p2.dqc;
+            dkb' = p2.dkc;
+            dvb' = p1.dvc;
+            dpb' = p1.dpc;
+        };
+        dqa' = tr.dqb;
+        dka' = tr.dkb;
+        dva' = tr.dvb;
+        dpa' = tr.dpb;
+    };
+    (res.dqa, res.dka, res.dva, res.dpa)
+}
+
+local add_res(a: [f64], b: [f64], n: int) -> [f64] = loop i {
+    initial .out = b;
+    while i < n;
+    out' = sf(out, i, gf(a, i) + gf(out, i));
+}.out;
+
+local swiglu_fwd(g_pre: [f64], u_pre: [f64], mlp_h: [f64]) -> [f64] = loop i {
+    initial .h = mlp_h;
+    while i < T_LEN * M_HIDDEN;
+    g = gf(g_pre, i);
+    sig = 1.0 / (1.0 + fast_exp(0.0 - g));
+    h' = sf(h, i, g * sig * gf(u_pre, i));
+}.h;
+
+local swiglu_bwd(g_pre: [f64], u_pre: [f64], dm0: [f64], dm1: [f64]) -> ([f64], [f64]) {
+    res = loop i {
+        initial .dg = dm0;
+        initial .du = dm1;
+        while i < T_LEN * M_HIDDEN;
+        g = gf(g_pre, i);
+        u = gf(u_pre, i);
+        dh = gf(dg, i);
+        sig = 1.0 / (1.0 + fast_exp(0.0 - g));
+        silu = g * sig;
+        dsilu = sig * (1.0 + g * (1.0 - sig));
+        dg' = sf(dg, i, dh * u * dsilu);
+        du' = sf(du, i, dh * silu);
+    };
+    (res.dg, res.du)
+}
+
+local ce_loss_bwd(logits: [f64], tgt: [int], dlogits: [f64]) -> ([f64], f64) {
+    res = loop t {
+        initial .dl = dlogits;
+        initial .loss = 0.0;
+        while t < T_LEN;
+        base = t * V_SIZE;
+        mx = loop v {
+            initial .cur = gf(logits, base);
+            while v < V_SIZE - 1;
+            lv = gf(logits, base + v + 1);
+            cur' = if lv > cur { lv } else { cur };
+        }.cur;
+        er = loop v {
+            initial .da = dl;
+            initial .se = 0.0;
+            while v < V_SIZE;
+            e = fast_exp(gf(logits, base + v) - mx);
+            da' = sf(da, base + v, e);
+            se' = se + e;
+        };
+        inv_s = 1.0 / er.se;
+        tg = gi(tgt, t);
+        loss' = loss + (mx + fast_log(er.se) - gf(logits, base + tg)) * INV_BT;
+        dl' = loop v {
+            initial .da = er.da;
+            while v < V_SIZE;
+            pr = gf(da, base + v) * inv_s;
+            da' = sf(da, base + v, if v == tg { pr - 1.0 } else { pr } * INV_BT);
+        }.da;
+    };
+    (res.dl, res.loss)
+}
+
+local embed_fwd(tok: [int], params: [f64], x0: [f64]) -> [f64] = loop t {
+    initial .xa = x0;
+    while t < T_LEN;
+    tk = gi(tok, t);
+    xa' = loop c {
+        initial .xb = xa;
+        while c < D_MODEL;
+        xb' = sf(
+            xb,
+            t * D_MODEL + c,
+            gf(params, OFF_WTE + tk * D_MODEL + c) + gf(params, OFF_WPE + t * D_MODEL + c),
+        );
+    }.xb;
+}.xa;
+
+local embed_bwd(tok: [int], dx0: [f64], grads: [f64]) -> [f64] = loop t {
+    initial .ga = grads;
+    while t < T_LEN;
+    tk = gi(tok, t);
+    ga' = loop c {
+        initial .gb = ga;
+        while c < D_MODEL;
+        gv = gf(dx0, t * D_MODEL + c);
+        gb1 = sf(gb, OFF_WTE + tk * D_MODEL + c, gf(gb, OFF_WTE + tk * D_MODEL + c) + gv);
+        gb' = sf(gb1, OFF_WPE + t * D_MODEL + c, gf(gb1, OFF_WPE + t * D_MODEL + c) + gv);
+    }.gb;
+}.ga;
+
+local fwd_bwd_seq(params: [f64], grads: [f64], f: FwdBufs, b: BwdBufs) -> ([f64], FwdBufs, BwdBufs, f64) {
+    x0 = embed_fwd(f.tok, params, f.x0);
+    (xn1, rstd1) = rmsnorm_fwd(x0, params, OFF_RMS1, f.xn1, f.rstd1);
+    q = linear_fwd(xn1, params, OFF_WQ, f.q, D_MODEL, D_MODEL);
+    k = linear_fwd(xn1, params, OFF_WK, f.k, D_MODEL, D_MODEL);
+    v = linear_fwd(xn1, params, OFF_WV, f.v, D_MODEL, D_MODEL);
+    (probs, att) = attn_fwd(q, k, v, f.probs, f.att);
+    x1 = add_res(x0, linear_fwd(att, params, OFF_WO, f.x1, D_MODEL, D_MODEL), T_LEN * D_MODEL);
+    (xn2, rstd2) = rmsnorm_fwd(x1, params, OFF_RMS2, f.xn2, f.rstd2);
+    g_pre = linear_fwd(xn2, params, OFF_WGATE, f.g_pre, D_MODEL, M_HIDDEN);
+    u_pre = linear_fwd(xn2, params, OFF_WUP, f.u_pre, D_MODEL, M_HIDDEN);
+    mlp_h = swiglu_fwd(g_pre, u_pre, f.mlp_h);
+    x2 = add_res(x1, linear_fwd(mlp_h, params, OFF_WDOWN, f.x2, M_HIDDEN, D_MODEL), T_LEN * D_MODEL);
+    (xf, rstdf) = rmsnorm_fwd(x2, params, OFF_RMSF, f.xf, f.rstdf);
+    logits = linear_fwd(xf, params, OFF_LMHEAD, f.logits, D_MODEL, V_SIZE);
+    (dl, loss) = ce_loss_bwd(logits, f.tgt, b.dlogits);
+
+    (d1_a, g1) = linear_bwd(
+        dl,
+        xf,
+        params,
+        OFF_LMHEAD,
+        zero_buf(b.d_td1, T_LEN * D_MODEL),
+        grads,
+        D_MODEL,
+        V_SIZE,
+    );
+    (d0_a, g2) = rmsnorm_bwd(d1_a, x2, rstdf, params, OFF_RMSF, zero_buf(b.d_td0, T_LEN * D_MODEL), g1);
+    (dm0_a, g3) = linear_bwd(
+        d0_a,
+        mlp_h,
+        params,
+        OFF_WDOWN,
+        zero_buf(b.d_tm0, T_LEN * M_HIDDEN),
+        g2,
+        M_HIDDEN,
+        D_MODEL,
+    );
+    (dm0_b, dm1_a) = swiglu_bwd(g_pre, u_pre, dm0_a, b.d_tm1);
+    (d1_b, g4) = linear_bwd(
+        dm0_b,
+        xn2,
+        params,
+        OFF_WGATE,
+        zero_buf(d1_a, T_LEN * D_MODEL),
+        g3,
+        D_MODEL,
+        M_HIDDEN,
+    );
+    (d1_c, g5) = linear_bwd(dm1_a, xn2, params, OFF_WUP, d1_b, g4, D_MODEL, M_HIDDEN);
+    (d0_b, g6) = rmsnorm_bwd(d1_c, x1, rstd2, params, OFF_RMS2, d0_a, g5);
+
+    (d1_d, g7) = linear_bwd(d0_b, att, params, OFF_WO, zero_buf(d1_c, T_LEN * D_MODEL), g6, D_MODEL, D_MODEL);
+    (dq, dk, dv, dp) = attn_bwd(d1_d, q, k, v, probs, b.dq, b.dk, b.dv, b.dp);
+    (d1_e, g8) = linear_bwd(dq, xn1, params, OFF_WQ, zero_buf(d1_d, T_LEN * D_MODEL), g7, D_MODEL, D_MODEL);
+    (d1_f, g9) = linear_bwd(dk, xn1, params, OFF_WK, d1_e, g8, D_MODEL, D_MODEL);
+    (d1_g, g10) = linear_bwd(dv, xn1, params, OFF_WV, d1_f, g9, D_MODEL, D_MODEL);
+    (d0_c, g11) = rmsnorm_bwd(d1_g, x0, rstd1, params, OFF_RMS1, d0_b, g10);
+    g12 = embed_bwd(f.tok, d0_c, g11);
+
+    nf = FwdBufs(
+        tok: f.tok,
+        tgt: f.tgt,
+        x0:,
+        xn1:,
+        rstd1:,
+        q:,
+        k:,
+        v:,
+        probs:,
+        att:,
+        x1:,
+        xn2:,
+        rstd2:,
+        g_pre:,
+        u_pre:,
+        mlp_h:,
+        x2:,
+        xf:,
+        rstdf:,
+        logits:,
+    );
+    nb = BwdBufs(dlogits: dl, d_td0: d0_c, d_td1: d1_g, dq:, dk:, dv:, d_tm0: dm0_b, d_tm1: dm1_a, dp:);
+    (g12, nf, nb, loss)
+}
+
+local run_train_step(cur: TrainState, step: int) -> TrainState {
+    br = loop bi {
+        initial .ga = cur.opt.grads;
+        initial .fa = cur.fwd;
+        initial .ba = cur.bwd;
+        initial .sd = cur.seed;
+        initial .ls = 0.0;
+        while bi < BATCH_SIZE;
+        (ntk, ntg, nsd) = gen_seq(fa.tok, fa.tgt, sd);
+        fa1 = FwdBufs(
+            tok: ntk,
+            tgt: ntg,
+            x0: fa.x0,
+            xn1: fa.xn1,
+            rstd1: fa.rstd1,
+            q: fa.q,
+            k: fa.k,
+            v: fa.v,
+            probs: fa.probs,
+            att: fa.att,
+            x1: fa.x1,
+            xn2: fa.xn2,
+            rstd2: fa.rstd2,
+            g_pre: fa.g_pre,
+            u_pre: fa.u_pre,
+            mlp_h: fa.mlp_h,
+            x2: fa.x2,
+            xf: fa.xf,
+            rstdf: fa.rstdf,
+            logits: fa.logits,
+        );
+        (ga1, fa2, ba1, seq_l) = fwd_bwd_seq(cur.opt.params, ga, fa1, ba);
+        ga' = ga1;
+        fa' = fa2;
+        ba' = ba1;
+        sd' = nsd;
+        ls' = ls + seq_l;
+    };
+
+    nb1 = cur.b1_pow * BETA1;
+    nb2 = cur.b2_pow * BETA2;
+    inv_bc1 = 1.0 / (1.0 - nb1);
+    inv_bc2 = 1.0 / (1.0 - nb2);
+    decay = 1.0 - LR * WD;
+
+    opt_r = loop i {
+        initial .pa = cur.opt.params;
+        initial .ga = br.ga;
+        initial .ma = cur.opt.m_buf;
+        initial .va = cur.opt.v_buf;
+        while i < N_PARAMS;
+        g = gf(ga, i);
+        nm = BETA1 * gf(ma, i) + (1.0 - BETA1) * g;
+        nv = BETA2 * gf(va, i) + (1.0 - BETA2) * g * g;
+        mhat = nm * inv_bc1;
+        vhat = nv * inv_bc2;
+        np = gf(pa, i) * decay - LR * mhat / (fast_sqrt(vhat) + ADAM_EPS);
+        pa' = sf(pa, i, np);
+        ma' = sf(ma, i, nm);
+        va' = sf(va, i, nv);
+        ga' = sf(ga, i, 0.0);
+    };
+
+    TrainState(
+        opt: OptState(params: opt_r.pa, grads: opt_r.ga, m_buf: opt_r.ma, v_buf: opt_r.va),
+        fwd: br.fa,
+        bwd: br.ba,
+        seed: br.sd,
+        b1_pow: nb1,
+        b2_pow: nb2,
+        first_loss: if step == 0 { br.ls } else { cur.first_loss },
+        final_loss: br.ls,
+        hh: fnv64_f64(cur.hh, br.ls),
+    )
+}
+
+local parse_scale(m: MainArgs) -> int = if m.args.len > 1 {
+    bs = m.args[1].bytes();
+    pr = loop i {
+        initial .acc = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        d = bs[i] >= 48 && bs[i] <= 57 && acc < 1000000;
+        acc' = if d { acc * 10 + (bs[i] - 48) } else { acc };
+        ok' = d;
+    };
+    if pr.ok && pr.acc > 0 && pr.acc <= 1000000 { pr.acc } else { 1 }
+} else { 1 };
+
+local init_all_params() -> ([f64], int) {
+    p0 = for _i in 0..<N_PARAMS { 0.0 };
+    (p1, s1) = init_mat(p0, OFF_WTE, V_SIZE * D_MODEL, INIT_SEED, 0.125);
+    (p2, s2) = init_mat(p1, OFF_WPE, T_LEN * D_MODEL, s1, 0.0625);
+    p3 = init_ones(p2, OFF_RMS1, D_MODEL);
+    (p4, s4) = init_mat(p3, OFF_WQ, D_MODEL * D_MODEL, s2, 0.125);
+    (p5, s5) = init_mat(p4, OFF_WK, D_MODEL * D_MODEL, s4, 0.125);
+    (p6, s6) = init_mat(p5, OFF_WV, D_MODEL * D_MODEL, s5, 0.125);
+    (p7, s7) = init_mat(p6, OFF_WO, D_MODEL * D_MODEL, s6, 0.125);
+    p8 = init_ones(p7, OFF_RMS2, D_MODEL);
+    (p9, s9) = init_mat(p8, OFF_WGATE, D_MODEL * M_HIDDEN, s7, 0.125);
+    (p10, s10) = init_mat(p9, OFF_WUP, D_MODEL * M_HIDDEN, s9, 0.125);
+    (p11, s11) = init_mat(p10, OFF_WDOWN, M_HIDDEN * D_MODEL, s10, 0.125);
+    p12 = init_ones(p11, OFF_RMSF, D_MODEL);
+    init_mat(p12, OFF_LMHEAD, D_MODEL * V_SIZE, s11, 0.125)
+}
+
+/// CLI entrypoint for the microGPT transformer forward + backprop + AdamW benchmark.
+main(m: MainArgs) -> int {
+    scale = parse_scale(m);
+    steps = BASE_STEPS * scale;
+    (p_init, s_init) = init_all_params();
+
+    st0 = TrainState(
+        opt: OptState(
+            params: p_init,
+            grads: for _i in 0..<N_PARAMS { 0.0 },
+            m_buf: for _i in 0..<N_PARAMS { 0.0 },
+            v_buf: for _i in 0..<N_PARAMS { 0.0 },
+        ),
+        fwd: FwdBufs(
+            tok: for _i in 0..<T_LEN { 0 },
+            tgt: for _i in 0..<T_LEN { 0 },
+            x0: for _i in 0..<T_LEN * D_MODEL { 0.0 },
+            xn1: for _i in 0..<T_LEN * D_MODEL { 0.0 },
+            rstd1: for _i in 0..<T_LEN { 0.0 },
+            q: for _i in 0..<T_LEN * D_MODEL { 0.0 },
+            k: for _i in 0..<T_LEN * D_MODEL { 0.0 },
+            v: for _i in 0..<T_LEN * D_MODEL { 0.0 },
+            probs: for _i in 0..<N_HEADS * T_LEN * T_LEN { 0.0 },
+            att: for _i in 0..<T_LEN * D_MODEL { 0.0 },
+            x1: for _i in 0..<T_LEN * D_MODEL { 0.0 },
+            xn2: for _i in 0..<T_LEN * D_MODEL { 0.0 },
+            rstd2: for _i in 0..<T_LEN { 0.0 },
+            g_pre: for _i in 0..<T_LEN * M_HIDDEN { 0.0 },
+            u_pre: for _i in 0..<T_LEN * M_HIDDEN { 0.0 },
+            mlp_h: for _i in 0..<T_LEN * M_HIDDEN { 0.0 },
+            x2: for _i in 0..<T_LEN * D_MODEL { 0.0 },
+            xf: for _i in 0..<T_LEN * D_MODEL { 0.0 },
+            rstdf: for _i in 0..<T_LEN { 0.0 },
+            logits: for _i in 0..<T_LEN * V_SIZE { 0.0 },
+        ),
+        bwd: BwdBufs(
+            dlogits: for _i in 0..<T_LEN * V_SIZE { 0.0 },
+            d_td0: for _i in 0..<T_LEN * D_MODEL { 0.0 },
+            d_td1: for _i in 0..<T_LEN * D_MODEL { 0.0 },
+            dq: for _i in 0..<T_LEN * D_MODEL { 0.0 },
+            dk: for _i in 0..<T_LEN * D_MODEL { 0.0 },
+            dv: for _i in 0..<T_LEN * D_MODEL { 0.0 },
+            d_tm0: for _i in 0..<T_LEN * M_HIDDEN { 0.0 },
+            d_tm1: for _i in 0..<T_LEN * M_HIDDEN { 0.0 },
+            dp: for _i in 0..<T_LEN { 0.0 },
+        ),
+        seed: s_init,
+    );
+
+    st = loop step {
+        initial .cur = st0;
+        while step < steps;
+        cur' = run_train_step(cur, step);
+    }.cur;
+
+    l2s = loop i {
+        initial .acc = 0.0;
+        while i < N_PARAMS;
+        pv = gf(st.opt.params, i);
+        acc' = acc + pv * pv;
+    }.acc;
+    l2 = fast_sqrt(l2s);
+
+    h1 = fnv64_slice(st.hh, st.opt.params, N_PARAMS);
+    h2 = fnv64_slice(h1, st.opt.m_buf, N_PARAMS);
+    h3 = fnv64_slice(h2, st.opt.v_buf, N_PARAMS);
+
+    fl_e6 = round_i64(st.first_loss * 1.0e6);
+    el_e6 = round_i64(st.final_loss * 1.0e6);
+    l2_e6 = round_i64(l2 * 1.0e6);
+    fl_hex = f64_hex(st.first_loss);
+    el_hex = f64_hex(st.final_loss);
+    chk_hex = u32_hex(h3.hi) ++ u32_hex(h3.lo);
+
+    m.stdout <- "ml_microgpt_adam_train scale=${scale} steps=${steps} batch=${BATCH_SIZE} params=${N_PARAMS} "
+        ++ "first_loss_e6=${fl_e6} final_loss_e6=${el_e6} param_l2_e6=${l2_e6} "
+        ++ "first_loss_bits=${fl_hex} final_loss_bits=${el_hex} checksum=${chk_hex}\n";
+    0
+}
