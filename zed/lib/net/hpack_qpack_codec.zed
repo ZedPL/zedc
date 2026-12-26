@@ -1,0 +1,302 @@
+//! Pure-Zed (`PortCaps = []`) RFC 7541 HPACK + RFC 9204 QPACK header compression codec
+//! (`zed/lib/net/hpack_qpack_codec.zed`).
+//!
+//! Provides complete static table lookup (HPACK `1..=61`, QPACK `0..=98`), O(1) dynamic ring-buffer table
+//! with exact FIFO octet-size eviction, prefix-integer varint encode/decode, RFC 7541 Appendix B canonical
+//! Huffman literal encode/decode, full HPACK header-block encode/decode with dynamic table size updates, and
+//! full QPACK encoder/decoder streams + field-section codec.
+
+PortCaps = [];
+
+import net.hpack_qpack_codec_helpers.{
+    CodecErr,
+    DynRingTable,
+    HeaderField,
+    StaticLookup,
+    StrOut,
+    VarintOut,
+    dyn_table_find_hpack,
+    dyn_table_get_hpack,
+    dyn_table_insert,
+    dyn_table_new,
+    dyn_table_set_max_size,
+    hq_byte_at,
+    hq_headers_eq,
+};
+import net.hpack_qpack_codec_huffman.{
+    HuffTable,
+    huffman_table_new,
+    prefix_int_decode,
+    prefix_int_encode,
+    string_lit_decode,
+    string_lit_encode,
+};
+import net.hpack_qpack_codec_qpack.{
+    QpackEncOut,
+    QpackState,
+    qpack_apply_encoder_stream,
+    qpack_decode_section,
+    qpack_encode_section,
+    qpack_state_new,
+};
+import net.hpack_qpack_codec_tables.{HPACK_STATIC_COUNT, hpack_static_find, hpack_static_get};
+
+/// HPACK encoding mode: incremental indexing (`01xxxxxx`).
+HPACK_MODE_INDEXED = 0;
+
+/// HPACK encoding mode: literal without indexing (`0000xxxx`).
+HPACK_MODE_WITHOUT_INDEXING = 1;
+
+/// HPACK encoding mode: literal never indexed (`0001xxxx`).
+HPACK_MODE_NEVER_INDEXED = 2;
+
+/// RFC 7541 HPACK encoder/decoder state with dynamic ring buffer and pending size updates.
+struct HpackState {
+    dyn: DynRingTable = DynRingTable(),
+    hard_max_size: int = 4096,
+    pending_min_size: int = -1,
+    pending_final_size: int = -1,
+    huff: HuffTable = HuffTable(),
+    use_huffman: bool = true,
+}
+
+/// Result of encoding an RFC 7541 HPACK header block.
+struct HpackEncOut { state: HpackState = HpackState(), bytes: Bytes = Bytes() }
+
+/// Result of decoding an RFC 7541 HPACK header block.
+struct HpackDecOut { state: HpackState = HpackState(), headers: [HeaderField] = [] }
+
+local struct HpackStep {
+    state: HpackState = HpackState(),
+    hdr: HeaderField | #sizeUpdate = #sizeUpdate,
+    next_off: int = 0,
+}
+
+/// Constructs a new RFC 7541 [HpackState] with maximum dynamic table size `max_size`.
+hpack_state_new(max_size: int, use_huffman: bool) -> HpackState {
+    lim = if max_size < 0 { 0 } else { max_size };
+    HpackState(
+        dyn: dyn_table_new(lim),
+        hard_max_size: lim,
+        pending_min_size: -1,
+        pending_final_size: -1,
+        huff: huffman_table_new(),
+        use_huffman:,
+    )
+}
+
+/// Updates the HPACK encoder's active dynamic table size (`<= hard_max_size`), queuing RFC 7541 §4.2 dynamic
+/// table size update(s) for the beginning of the next header block.
+hpack_set_max_size(st: HpackState, new_max: int) -> HpackState | CodecErr {
+    if new_max < 0 || new_max > st.hard_max_size { #invalidTableSizeUpdate(new_max) } else {
+        ndyn = dyn_table_set_max_size(st.dyn, new_max);
+        pmin = if st.pending_min_size < 0 || new_max < st.pending_min_size { new_max } else {
+            st.pending_min_size
+        };
+        st with { dyn = ndyn, pending_min_size = pmin, pending_final_size = new_max }
+    }
+}
+
+/// Looks up an HPACK combined index (`1..=61` static, `62..` dynamic).
+hpack_lookup_index(st: HpackState, idx: int) -> HeaderField | CodecErr {
+    if idx <= 0 { #invalidIndex(idx) } else if idx <= HPACK_STATIC_COUNT { hpack_static_get(idx) } else {
+        dyn_table_get_hpack(st.dyn, idx - HPACK_STATIC_COUNT)
+    }
+}
+
+/// Searches HPACK static (`1..=61`) and dynamic (`62..`) tables for exact or name-only match.
+hpack_find_index(st: HpackState, name: Utf8String, value: Utf8String) -> StaticLookup {
+    sl = hpack_static_find(name, value);
+    if sl.found && sl.exact { sl } else {
+        dl = dyn_table_find_hpack(st.dyn, name, value);
+        if dl.found && dl.exact {
+            StaticLookup(found: true, index: HPACK_STATIC_COUNT + dl.index, exact: true)
+        } else if sl.found { sl } else if dl.found {
+            StaticLookup(found: true, index: HPACK_STATIC_COUNT + dl.index, exact: false)
+        } else { StaticLookup(found: false, index: 0, exact: false) }
+    }
+}
+
+/// Emits any queued RFC 7541 §4.2 dynamic table size update(s) and clears pending markers.
+local emit_pending_size_updates(st: HpackState) -> HpackEncOut | CodecErr {
+    if st.pending_final_size < 0 { HpackEncOut(state: st, bytes: Bytes()) } else if st.pending_min_size >= 0
+        && st.pending_min_size < st.pending_final_size {
+        u1 = prefix_int_encode(5, 0x20, st.pending_min_size);
+        u2 = prefix_int_encode(5, 0x20, st.pending_final_size);
+        if u1 is Bytes && u2 is Bytes {
+            nst = st with { pending_min_size = -1, pending_final_size = -1 };
+            HpackEncOut(state: nst, bytes: u1 ++ u2)
+        } else if u1 is CodecErr { u1 } else if u2 is CodecErr { u2 } else { #malformed(0) }
+    } else {
+        u = prefix_int_encode(5, 0x20, st.pending_final_size);
+        if u is Bytes {
+            nst = st with { pending_min_size = -1, pending_final_size = -1 };
+            HpackEncOut(state: nst, bytes: u)
+        } else { u }
+    }
+}
+
+/// Encodes a single HPACK header field according to `mode` and `h.sensitive`.
+local encode_hpack_field(st: HpackState, h: HeaderField, mode: int) -> HpackEncOut | CodecErr {
+    lk = hpack_find_index(st, h.name, h.value);
+    eff_mode = if h.sensitive { HPACK_MODE_NEVER_INDEXED } else { mode };
+    if lk.found && lk.exact && !h.sensitive {
+        bs = prefix_int_encode(7, 0x80, lk.index);
+        if bs is Bytes { HpackEncOut(state: st, bytes: bs) } else { bs }
+    } else {
+        p_bits = if eff_mode == HPACK_MODE_INDEXED { 6 } else { 4 };
+        p_mask = if eff_mode == HPACK_MODE_INDEXED { 0x40 } else if eff_mode == HPACK_MODE_NEVER_INDEXED {
+            0x10
+        } else { 0x00 };
+        name_idx = if lk.found { lk.index } else { 0 };
+        p1 = prefix_int_encode(p_bits, p_mask, name_idx);
+        if p1 is CodecErr { p1 } else {
+            p_name = if name_idx == 0 { string_lit_encode(st.huff, 7, 0, h.name, st.use_huffman) } else {
+                Bytes()
+            };
+            if p_name is CodecErr { p_name } else {
+                p_val = string_lit_encode(st.huff, 7, 0, h.value, st.use_huffman);
+                if p_val is CodecErr { p_val } else {
+                    nst = if eff_mode == HPACK_MODE_INDEXED {
+                        st with { dyn = dyn_table_insert(st.dyn, h.name, h.value) }
+                    } else { st };
+                    HpackEncOut(state: nst, bytes: p1 ++ p_name ++ p_val)
+                }
+            }
+        }
+    }
+}
+
+/// Encodes `headers` into an RFC 7541 HPACK header block with explicit indexing `mode`.
+hpack_encode_block_mode(st: HpackState, headers: [HeaderField], mode: int) -> HpackEncOut | CodecErr {
+    pre = emit_pending_size_updates(st);
+    if pre is CodecErr { pre } else {
+        lp = loop i {
+            initial .cur = pre.state;
+            initial .out = pre.bytes;
+            initial .err: CodecErr | #none = #none;
+            while i < headers.len && err is #none;
+            step = encode_hpack_field(cur, headers[i], mode);
+            if step is HpackEncOut {
+                cur' = step.state;
+                out' = out ++ step.bytes;
+            } else {
+                err' = step;
+            };
+        };
+        if lp.err is CodecErr { lp.err } else { HpackEncOut(state: lp.cur, bytes: lp.out) }
+    }
+}
+
+/// Encodes `headers` into an RFC 7541 HPACK header block using incremental indexing by default.
+hpack_encode_block(st: HpackState, headers: [HeaderField]) -> HpackEncOut
+    | CodecErr = hpack_encode_block_mode(st, headers, HPACK_MODE_INDEXED);
+
+/// Decodes a literal HPACK representation (`prefix_bits` 6 or 4), optionally indexing and marking
+/// `sensitive`.
+local decode_hpack_literal(
+    st: HpackState,
+    block: Bytes,
+    off: int,
+    prefix_bits: int,
+    add_to_dyn: bool,
+    sensitive: bool,
+) -> HpackStep | CodecErr {
+    idx_r = prefix_int_decode(block, off, prefix_bits);
+    if idx_r is CodecErr { idx_r } else {
+        nm_res = if idx_r.value == 0 { string_lit_decode(st.huff, block, idx_r.next_off, 7) } else {
+            lh = hpack_lookup_index(st, idx_r.value);
+            if lh is HeaderField { StrOut(value: lh.name, huffman: false, next_off: idx_r.next_off) } else {
+                lh
+            }
+        };
+        if nm_res is CodecErr { nm_res } else {
+            vl_res = string_lit_decode(st.huff, block, nm_res.next_off, 7);
+            if vl_res is CodecErr { vl_res } else {
+                nst = if add_to_dyn {
+                    st with { dyn = dyn_table_insert(st.dyn, nm_res.value, vl_res.value) }
+                } else { st };
+                HpackStep(
+                    state: nst,
+                    hdr: HeaderField(name: nm_res.value, value: vl_res.value, sensitive:),
+                    next_off: vl_res.next_off,
+                )
+            }
+        }
+    }
+}
+
+/// Decodes one HPACK representation at `off`, enforcing RFC 7541 §4.2 size-update placement.
+local decode_hpack_item(st: HpackState, block: Bytes, off: int, allow_size_update: bool) -> HpackStep
+    | CodecErr {
+    b = hq_byte_at(block, off);
+    if bitAnd(b, 0x80) != 0 {
+        r = prefix_int_decode(block, off, 7);
+        if r is VarintOut {
+            lh = hpack_lookup_index(st, r.value);
+            if lh is HeaderField { HpackStep(state: st, hdr: lh, next_off: r.next_off) } else { lh }
+        } else { r }
+    } else if bitAnd(b, 0x40) != 0 { decode_hpack_literal(st, block, off, 6, true, false) } else if bitAnd(
+        b,
+        0x20,
+    )
+        != 0 {
+        if !allow_size_update { #invalidTableSizeUpdate(off) } else {
+            r = prefix_int_decode(block, off, 5);
+            if r is VarintOut {
+                if r.value > st.hard_max_size { #invalidTableSizeUpdate(r.value) } else {
+                    ndyn = dyn_table_set_max_size(st.dyn, r.value);
+                    HpackStep(state: st with { dyn = ndyn }, hdr: #sizeUpdate, next_off: r.next_off)
+                }
+            } else { r }
+        }
+    } else if bitAnd(b, 0x10) != 0 { decode_hpack_literal(st, block, off, 4, false, true) } else {
+        decode_hpack_literal(st, block, off, 4, false, false)
+    }
+}
+
+/// Decodes a complete RFC 7541 HPACK header block against `st`.
+hpack_decode_block(st: HpackState, block: Bytes) -> HpackDecOut | CodecErr {
+    lp = loop {
+        initial .cur = st;
+        initial .out: [HeaderField] = [];
+        initial .pos = 0;
+        initial .allow_su = true;
+        initial .err: CodecErr | #none = #none;
+        while pos < block.len && err is #none;
+        step = decode_hpack_item(cur, block, pos, allow_su);
+        if step is HpackStep {
+            cur' = step.state;
+            pos' = step.next_off;
+            sh = step.hdr;
+            if sh is HeaderField {
+                out' = out.push(sh);
+                allow_su' = false;
+            };
+        } else {
+            err' = step;
+        };
+    };
+    if lp.err is CodecErr { lp.err } else { HpackDecOut(state: lp.cur, headers: lp.out) }
+}
+
+/// Verifies that `headers` round-trip losslessly through HPACK encode -> decode.
+hpack_verify_roundtrip(headers: [HeaderField], max_size: int, use_huffman: bool) -> bool {
+    enc = hpack_encode_block(hpack_state_new(max_size, use_huffman), headers);
+    if enc is HpackEncOut {
+        dec = hpack_decode_block(hpack_state_new(max_size, use_huffman), enc.bytes);
+        if dec is HpackDecOut { hq_headers_eq(dec.headers, headers) } else { false }
+    } else { false }
+}
+
+/// Verifies that `headers` round-trip losslessly through QPACK encoder stream + field section.
+qpack_verify_roundtrip(headers: [HeaderField], max_capacity: int, use_huffman: bool) -> bool {
+    enc = qpack_encode_section(qpack_state_new(max_capacity, use_huffman), headers, true);
+    if enc is QpackEncOut {
+        dst = qpack_apply_encoder_stream(qpack_state_new(max_capacity, use_huffman), enc.encoder_stream);
+        if dst is QpackState {
+            dec = qpack_decode_section(dst, enc.header_block);
+            if dec is [HeaderField] { hq_headers_eq(dec, headers) } else { false }
+        } else { false }
+    } else { false }
+}

@@ -1,0 +1,464 @@
+//! RFC 9204 QPACK header compression codec: Required Insert Count wire coding, encoder stream instructions,
+//! decoder stream instructions, and encoded field sections (`zed/lib/net/hpack_qpack_codec_qpack.zed`,
+//! `PortCaps = []`).
+
+PortCaps = [];
+
+import net.hpack_qpack_codec_helpers.{
+    CodecErr,
+    DynRingTable,
+    HQ_ENTRY_OVERHEAD,
+    HeaderField,
+    StaticLookup,
+    StrOut,
+    VarintOut,
+    dyn_table_find_abs,
+    dyn_table_get_abs,
+    dyn_table_get_qpack_rel,
+    dyn_table_insert_strict,
+    dyn_table_new,
+    dyn_table_set_max_size,
+    hq_byte_at,
+    hq_entry_size,
+};
+import net.hpack_qpack_codec_huffman.{
+    HuffTable,
+    huffman_table_new,
+    prefix_int_decode,
+    prefix_int_encode,
+    string_lit_decode,
+    string_lit_encode,
+};
+import net.hpack_qpack_codec_tables.{qpack_static_find, qpack_static_get};
+
+/// QPACK encoder or decoder state wrapping the dynamic ring buffer and Huffman table.
+struct QpackState {
+    dyn: DynRingTable = DynRingTable(),
+    max_capacity: int = 4096,
+    huff: HuffTable = HuffTable(),
+    use_huffman: bool = true,
+}
+
+/// Output of encoding a QPACK field section plus any accompanying encoder-stream instructions.
+struct QpackEncOut {
+    state: QpackState = QpackState(),
+    encoder_stream: Bytes = Bytes(),
+    header_block: Bytes = Bytes(),
+    req_insert_count: int = 0,
+    base: int = 0,
+}
+
+/// RFC 9204 §4.4 QPACK decoder-stream instruction.
+type QpackDecInst = #qpackSectionAck(int) | #qpackStreamCancel(int) | #qpackInsertCountInc(int);
+
+local struct LineDec { hdr: HeaderField = HeaderField(), next_off: int = 0 }
+
+local struct EncInstStep { state: QpackState = QpackState(), next_off: int = 0 }
+
+local struct DecInstStep { inst: QpackDecInst = #qpackSectionAck(0), next_off: int = 0 }
+
+local struct LitEnc { bytes: Bytes = Bytes(), ric: int = 0 }
+
+local struct FieldEnc {
+    state: QpackState = QpackState(),
+    enc_stream: Bytes = Bytes(),
+    line: Bytes = Bytes(),
+    ric: int = 0,
+}
+
+/// Constructs a new [QpackState] with maximum dynamic table capacity `max_capacity`.
+qpack_state_new(max_capacity: int, use_huffman: bool) -> QpackState {
+    cap = if max_capacity < 0 { 0 } else { max_capacity };
+    QpackState(dyn: dyn_table_new(cap), max_capacity: cap, huff: huffman_table_new(), use_huffman:)
+}
+
+/// Encodes Required Insert Count per RFC 9204 §4.5.1.1.
+qpack_encode_ric(ric: int, max_capacity: int) -> int | CodecErr {
+    if ric < 0 { #invalidRic(ric) } else if ric == 0 { 0 } else {
+        max_entries = max_capacity div HQ_ENTRY_OVERHEAD;
+        if max_entries <= 0 { #invalidRic(ric) } else { ric mod (2 * max_entries) + 1 }
+    }
+}
+
+/// Decodes Required Insert Count per RFC 9204 §4.5.1.1, returning `#blockedStream(ric)` when
+/// `ric > total_insert_count`.
+qpack_decode_ric(encoded_ric: int, total_insert_count: int, max_capacity: int) -> int | CodecErr {
+    if encoded_ric < 0 { #invalidRic(encoded_ric) } else if encoded_ric == 0 { 0 } else {
+        max_entries = max_capacity div HQ_ENTRY_OVERHEAD;
+        if max_entries <= 0 { #invalidRic(encoded_ric) } else {
+            full_range = 2 * max_entries;
+            if encoded_ric > full_range { #invalidRic(encoded_ric) } else {
+                max_val = total_insert_count + max_entries;
+                max_wrapped = max_val div full_range * full_range;
+                ric0 = max_wrapped + encoded_ric - 1;
+                ric = if ric0 > max_val { if ric0 <= full_range { -1 } else { ric0 - full_range } } else {
+                    ric0
+                };
+                if ric <= 0 { #invalidRic(encoded_ric) } else if ric > total_insert_count {
+                    #blockedStream(ric)
+                } else { ric }
+            }
+        }
+    }
+}
+
+/// Encodes QPACK encoder-stream Set Dynamic Table Capacity (`001xxxxx`, RFC 9204 §4.3.1).
+qpack_enc_set_capacity(cap: int) -> Bytes | CodecErr = prefix_int_encode(5, 0x20, cap);
+
+/// Concatenates two encoded byte results, propagating the first error.
+local join_bs(a: Bytes | CodecErr, b: Bytes | CodecErr) -> Bytes | CodecErr = if a is Bytes {
+    if b is Bytes { a ++ b } else { b }
+} else { a };
+
+/// Encodes QPACK encoder-stream Insert With Name Reference (`1Txxxxxx`, RFC 9204 §4.3.2).
+qpack_enc_insert_name_ref(
+    is_static: bool,
+    index: int,
+    value: Utf8String,
+    huff: HuffTable,
+    use_huff: bool,
+) -> Bytes | CodecErr = join_bs(
+    prefix_int_encode(6, if is_static { 0xC0 } else { 0x80 }, index),
+    string_lit_encode(huff, 7, 0, value, use_huff),
+);
+
+/// Encodes QPACK encoder-stream Insert With Literal Name (`01Hxxxxx`, RFC 9204 §4.3.3).
+qpack_enc_insert_literal(name: Utf8String, value: Utf8String, huff: HuffTable, use_huff: bool) -> Bytes
+    | CodecErr = join_bs(
+    string_lit_encode(huff, 5, 0x40, name, use_huff),
+    string_lit_encode(huff, 7, 0, value, use_huff),
+);
+
+/// Encodes QPACK encoder-stream Duplicate (`000xxxxx`, RFC 9204 §4.3.4).
+qpack_enc_duplicate(rel_idx: int) -> Bytes | CodecErr = prefix_int_encode(5, 0x00, rel_idx);
+
+/// Decodes and applies one QPACK encoder-stream instruction starting at `off`.
+local apply_enc_inst(st: QpackState, stream: Bytes, off: int) -> EncInstStep | CodecErr {
+    b = hq_byte_at(stream, off);
+    if bitAnd(b, 0x80) != 0 {
+        is_static = bitAnd(b, 0x40) != 0;
+        idx_r = prefix_int_decode(stream, off, 6);
+        if idx_r is VarintOut {
+            val_r = string_lit_decode(st.huff, stream, idx_r.next_off, 7);
+            if val_r is StrOut {
+                ref_h = if is_static { qpack_static_get(idx_r.value) } else {
+                    dyn_table_get_qpack_rel(st.dyn, st.dyn.insert_count, idx_r.value)
+                };
+                if ref_h is HeaderField {
+                    ndyn = dyn_table_insert_strict(st.dyn, ref_h.name, val_r.value);
+                    if ndyn is DynRingTable {
+                        EncInstStep(state: st with { dyn = ndyn }, next_off: val_r.next_off)
+                    } else { ndyn }
+                } else { ref_h }
+            } else { val_r }
+        } else { idx_r }
+    } else if bitAnd(b, 0x40) != 0 {
+        nm_r = string_lit_decode(st.huff, stream, off, 5);
+        if nm_r is StrOut {
+            vl_r = string_lit_decode(st.huff, stream, nm_r.next_off, 7);
+            if vl_r is StrOut {
+                ndyn = dyn_table_insert_strict(st.dyn, nm_r.value, vl_r.value);
+                if ndyn is DynRingTable {
+                    EncInstStep(state: st with { dyn = ndyn }, next_off: vl_r.next_off)
+                } else { ndyn }
+            } else { vl_r }
+        } else { nm_r }
+    } else if bitAnd(b, 0x20) != 0 {
+        cap_r = prefix_int_decode(stream, off, 5);
+        if cap_r is VarintOut {
+            if cap_r.value > st.max_capacity { #invalidTableSizeUpdate(cap_r.value) } else {
+                ndyn = dyn_table_set_max_size(st.dyn, cap_r.value);
+                EncInstStep(state: st with { dyn = ndyn }, next_off: cap_r.next_off)
+            }
+        } else { cap_r }
+    } else {
+        dup_r = prefix_int_decode(stream, off, 5);
+        if dup_r is VarintOut {
+            ref_h = dyn_table_get_qpack_rel(st.dyn, st.dyn.insert_count, dup_r.value);
+            if ref_h is HeaderField {
+                ndyn = dyn_table_insert_strict(st.dyn, ref_h.name, ref_h.value);
+                if ndyn is DynRingTable {
+                    EncInstStep(state: st with { dyn = ndyn }, next_off: dup_r.next_off)
+                } else { ndyn }
+            } else { ref_h }
+        } else { dup_r }
+    }
+}
+
+/// Applies a sequence of RFC 9204 §4.3 QPACK encoder-stream instructions to `st`.
+qpack_apply_encoder_stream(st: QpackState, stream: Bytes) -> QpackState | CodecErr {
+    res = loop {
+        initial .cur = st;
+        initial .pos = 0;
+        initial .err: CodecErr | #none = #none;
+        while pos < stream.len && err is #none;
+        step = apply_enc_inst(cur, stream, pos);
+        if step is EncInstStep {
+            cur' = step.state;
+            pos' = step.next_off;
+        } else {
+            err' = step;
+        };
+    };
+    if res.err is CodecErr { res.err } else { res.cur }
+}
+
+/// Encodes QPACK decoder-stream Section Acknowledgment (`1xxxxxxx`, RFC 9204 §4.4.1).
+qpack_dec_section_ack(stream_id: int) -> Bytes | CodecErr = prefix_int_encode(7, 0x80, stream_id);
+
+/// Encodes QPACK decoder-stream Stream Cancellation (`01xxxxxx`, RFC 9204 §4.4.2).
+qpack_dec_stream_cancel(stream_id: int) -> Bytes | CodecErr = prefix_int_encode(6, 0x40, stream_id);
+
+/// Encodes QPACK decoder-stream Insert Count Increment (`00xxxxxx`, RFC 9204 §4.4.3).
+qpack_dec_insert_count_inc(inc: int) -> Bytes | CodecErr = if inc <= 0 { #malformed(inc) } else {
+    prefix_int_encode(6, 0x00, inc)
+};
+
+/// Decodes a single QPACK decoder-stream instruction starting at `off`.
+local decode_dec_inst(stream: Bytes, off: int) -> DecInstStep | CodecErr {
+    b = hq_byte_at(stream, off);
+    if bitAnd(b, 0x80) != 0 {
+        r = prefix_int_decode(stream, off, 7);
+        if r is VarintOut { DecInstStep(inst: #qpackSectionAck(r.value), next_off: r.next_off) } else { r }
+    } else if bitAnd(b, 0x40) != 0 {
+        r = prefix_int_decode(stream, off, 6);
+        if r is VarintOut { DecInstStep(inst: #qpackStreamCancel(r.value), next_off: r.next_off) } else { r }
+    } else {
+        r = prefix_int_decode(stream, off, 6);
+        if r is VarintOut {
+            if r.value <= 0 { #malformed(off) } else {
+                DecInstStep(inst: #qpackInsertCountInc(r.value), next_off: r.next_off)
+            }
+        } else { r }
+    }
+}
+
+/// Decodes a sequence of RFC 9204 §4.4 QPACK decoder-stream instructions.
+qpack_decode_decoder_stream(stream: Bytes) -> [QpackDecInst] | CodecErr {
+    res = loop {
+        initial .out: [QpackDecInst] = [];
+        initial .pos = 0;
+        initial .err: CodecErr | #none = #none;
+        while pos < stream.len && err is #none;
+        step = decode_dec_inst(stream, pos);
+        if step is DecInstStep {
+            out' = out.push(step.inst);
+            pos' = step.next_off;
+        } else {
+            err' = step;
+        };
+    };
+    if res.err is CodecErr { res.err } else { res.out }
+}
+
+/// Encodes one QPACK literal field line (with static name ref, dynamic name ref, or literal name).
+local encode_qpack_literal(
+    st: QpackState,
+    base: int,
+    h: HeaderField,
+    st_lk: StaticLookup,
+    dy_lk: StaticLookup,
+) -> LitEnc | CodecErr {
+    n_bit = if h.sensitive { 0x20 } else { 0 };
+    v_bs = string_lit_encode(st.huff, 7, 0, h.value, st.use_huffman);
+    p1 = if st_lk.found { prefix_int_encode(4, bitOr(0x50, n_bit), st_lk.index) } else if dy_lk.found
+        && dy_lk.index < base {
+        prefix_int_encode(4, bitOr(0x40, n_bit), base - dy_lk.index - 1)
+    } else if dy_lk.found {
+        prefix_int_encode(3, if h.sensitive { 0x08 } else { 0 }, dy_lk.index - base)
+    } else {
+        string_lit_encode(st.huff, 3, bitOr(0x20, if h.sensitive { 0x10 } else { 0 }), h.name, st.use_huffman)
+    };
+    ric = if !st_lk.found && dy_lk.found { dy_lk.index + 1 } else { 0 };
+    joined = join_bs(p1, v_bs);
+    if joined is Bytes { LitEnc(bytes: joined, ric:) } else { joined }
+}
+
+/// Encodes one header line for `qpack_encode_section`, optionally inserting into the dynamic table.
+local encode_qpack_field(st: QpackState, base: int, h: HeaderField, insert_dynamic: bool) -> FieldEnc
+    | CodecErr {
+    st_lk = qpack_static_find(h.name, h.value);
+    if st_lk.found && st_lk.exact {
+        ln = prefix_int_encode(6, 0xC0, st_lk.index);
+        if ln is Bytes { FieldEnc(state: st, enc_stream: Bytes(), line: ln, ric: 0) } else { ln }
+    } else {
+        dy_lk = dyn_table_find_abs(st.dyn, h.name, h.value);
+        if !h.sensitive && dy_lk.found && dy_lk.exact {
+            ln = if dy_lk.index < base { prefix_int_encode(6, 0x80, base - dy_lk.index - 1) } else {
+                prefix_int_encode(4, 0x10, dy_lk.index - base)
+            };
+            if ln is Bytes { FieldEnc(state: st, enc_stream: Bytes(), line: ln, ric: dy_lk.index + 1) } else {
+                ln
+            }
+        } else if insert_dynamic && !h.sensitive && hq_entry_size(h.name, h.value) <= st.dyn.max_size {
+            ins_bs = if st_lk.found {
+                qpack_enc_insert_name_ref(true, st_lk.index, h.value, st.huff, st.use_huffman)
+            } else if dy_lk.found {
+                rel = st.dyn.insert_count - dy_lk.index - 1;
+                qpack_enc_insert_name_ref(false, rel, h.value, st.huff, st.use_huffman)
+            } else { qpack_enc_insert_literal(h.name, h.value, st.huff, st.use_huffman) };
+            if ins_bs is Bytes {
+                ndyn = dyn_table_insert_strict(st.dyn, h.name, h.value);
+                if ndyn is DynRingTable {
+                    abs_idx = ndyn.insert_count - 1;
+                    ln = prefix_int_encode(4, 0x10, abs_idx - base);
+                    if ln is Bytes {
+                        FieldEnc(
+                            state: st with { dyn = ndyn },
+                            enc_stream: ins_bs,
+                            line: ln,
+                            ric: abs_idx + 1,
+                        )
+                    } else { ln }
+                } else { ndyn }
+            } else { ins_bs }
+        } else {
+            lit = encode_qpack_literal(st, base, h, st_lk, dy_lk);
+            if lit is LitEnc {
+                FieldEnc(state: st, enc_stream: Bytes(), line: lit.bytes, ric: lit.ric)
+            } else { lit }
+        }
+    }
+}
+
+/// Encodes `headers` into an RFC 9204 QPACK field section plus accompanying encoder-stream bytes.
+qpack_encode_section(st: QpackState, headers: [HeaderField], insert_dynamic: bool) -> QpackEncOut | CodecErr {
+    base0 = st.dyn.insert_count;
+    lp = loop i {
+        initial .cur = st;
+        initial .enc_s = Bytes();
+        initial .body = Bytes();
+        initial .ric = 0;
+        initial .err: CodecErr | #none = #none;
+        while i < headers.len && err is #none;
+        step = encode_qpack_field(cur, base0, headers[i], insert_dynamic);
+        if step is FieldEnc {
+            cur' = step.state;
+            enc_s' = enc_s ++ step.enc_stream;
+            body' = body ++ step.line;
+            ric' = if step.ric > ric { step.ric } else { ric };
+        } else {
+            err' = step;
+        };
+    };
+    if lp.err is CodecErr { lp.err } else {
+        enc_ric = qpack_encode_ric(lp.ric, lp.cur.max_capacity);
+        if enc_ric is CodecErr { enc_ric } else {
+            p_ric = prefix_int_encode(8, 0, enc_ric);
+            eff_base = if lp.ric == 0 { 0 } else { base0 };
+            s_mask = if eff_base < lp.ric { 0x80 } else { 0x00 };
+            delta = if eff_base >= lp.ric { eff_base - lp.ric } else { lp.ric - eff_base - 1 };
+            p_db = prefix_int_encode(7, s_mask, delta);
+            if p_ric is Bytes && p_db is Bytes {
+                QpackEncOut(
+                    state: lp.cur,
+                    encoder_stream: lp.enc_s,
+                    header_block: p_ric ++ p_db ++ lp.body,
+                    req_insert_count: lp.ric,
+                    base: eff_base,
+                )
+            } else if p_ric is CodecErr { p_ric } else if p_db is CodecErr { p_db } else { #malformed(0) }
+        }
+    }
+}
+
+/// Decodes a dynamic entry referenced by a QPACK field line, enforcing `abs_idx < ric`.
+local qpack_checked_dyn(tbl: DynRingTable, ric: int, abs_idx: int) -> HeaderField | CodecErr = if abs_idx < 0
+    || abs_idx >= ric { #invalidIndex(abs_idx) } else { dyn_table_get_abs(tbl, abs_idx) };
+
+/// Decodes a single QPACK field line starting at `off`.
+local decode_qpack_line(st: QpackState, block: Bytes, off: int, ric: int, base: int) -> LineDec | CodecErr {
+    b = hq_byte_at(block, off);
+    if bitAnd(b, 0x80) != 0 {
+        is_static = bitAnd(b, 0x40) != 0;
+        r = prefix_int_decode(block, off, 6);
+        if r is VarintOut {
+            h = if is_static { qpack_static_get(r.value) } else {
+                qpack_checked_dyn(st.dyn, ric, base - r.value - 1)
+            };
+            if h is HeaderField { LineDec(hdr: h, next_off: r.next_off) } else { h }
+        } else { r }
+    } else if bitAnd(b, 0x40) != 0 {
+        sens = bitAnd(b, 0x20) != 0;
+        is_static = bitAnd(b, 0x10) != 0;
+        r = prefix_int_decode(block, off, 4);
+        if r is VarintOut {
+            vr = string_lit_decode(st.huff, block, r.next_off, 7);
+            if vr is StrOut {
+                nh = if is_static { qpack_static_get(r.value) } else {
+                    qpack_checked_dyn(st.dyn, ric, base - r.value - 1)
+                };
+                if nh is HeaderField {
+                    LineDec(
+                        hdr: HeaderField(name: nh.name, value: vr.value, sensitive: sens),
+                        next_off: vr.next_off,
+                    )
+                } else { nh }
+            } else { vr }
+        } else { r }
+    } else if bitAnd(b, 0x20) != 0 {
+        sens = bitAnd(b, 0x10) != 0;
+        nr = string_lit_decode(st.huff, block, off, 3);
+        if nr is StrOut {
+            vr = string_lit_decode(st.huff, block, nr.next_off, 7);
+            if vr is StrOut {
+                LineDec(
+                    hdr: HeaderField(name: nr.value, value: vr.value, sensitive: sens),
+                    next_off: vr.next_off,
+                )
+            } else { vr }
+        } else { nr }
+    } else if bitAnd(b, 0x10) != 0 {
+        r = prefix_int_decode(block, off, 4);
+        if r is VarintOut {
+            h = qpack_checked_dyn(st.dyn, ric, base + r.value);
+            if h is HeaderField { LineDec(hdr: h, next_off: r.next_off) } else { h }
+        } else { r }
+    } else {
+        sens = bitAnd(b, 0x08) != 0;
+        r = prefix_int_decode(block, off, 3);
+        if r is VarintOut {
+            vr = string_lit_decode(st.huff, block, r.next_off, 7);
+            if vr is StrOut {
+                nh = qpack_checked_dyn(st.dyn, ric, base + r.value);
+                if nh is HeaderField {
+                    LineDec(
+                        hdr: HeaderField(name: nh.name, value: vr.value, sensitive: sens),
+                        next_off: vr.next_off,
+                    )
+                } else { nh }
+            } else { vr }
+        } else { r }
+    }
+}
+
+/// Decodes an RFC 9204 §4.5 QPACK field section against `st`.
+qpack_decode_section(st: QpackState, block: Bytes) -> [HeaderField] | CodecErr {
+    ric_raw = prefix_int_decode(block, 0, 8);
+    if ric_raw is CodecErr { ric_raw } else {
+        ric = qpack_decode_ric(ric_raw.value, st.dyn.insert_count, st.max_capacity);
+        if ric is CodecErr { ric } else if ric_raw.next_off >= block.len {
+            #truncated(ric_raw.next_off)
+        } else {
+            sign = bitAnd(hq_byte_at(block, ric_raw.next_off), 0x80) != 0;
+            db_r = prefix_int_decode(block, ric_raw.next_off, 7);
+            if db_r is CodecErr { db_r } else if sign && db_r.value >= ric { #invalidRic(db_r.value) } else {
+                base = if sign { ric - db_r.value - 1 } else { ric + db_r.value };
+                lp = loop {
+                    initial .out: [HeaderField] = [];
+                    initial .pos = db_r.next_off;
+                    initial .err: CodecErr | #none = #none;
+                    while pos < block.len && err is #none;
+                    step = decode_qpack_line(st, block, pos, ric, base);
+                    if step is LineDec {
+                        out' = out.push(step.hdr);
+                        pos' = step.next_off;
+                    } else {
+                        err' = step;
+                    };
+                };
+                if lp.err is CodecErr { lp.err } else { lp.out }
+            }
+        }
+    }
+}

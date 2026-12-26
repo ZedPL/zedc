@@ -1,0 +1,473 @@
+//! Comprehensive RFC 7541 HPACK + RFC 9204 QPACK unit, RFC Appendix C wire vector, dynamic ring-buffer
+//! eviction, Huffman boundary, QPACK stream/RIC wrap-around, and fail-closed adversarial test suite
+//! (`zed/lib/net/tests/hpack_qpack_codec_tests.zed`, `PortCaps = []`).
+
+PortCaps = [];
+
+import net.hpack_qpack_codec.{
+    HPACK_MODE_NEVER_INDEXED,
+    HPACK_MODE_WITHOUT_INDEXING,
+    HpackDecOut,
+    HpackEncOut,
+    HpackState,
+    hpack_decode_block,
+    hpack_encode_block,
+    hpack_encode_block_mode,
+    hpack_set_max_size,
+    hpack_state_new,
+    hpack_verify_roundtrip,
+    qpack_verify_roundtrip,
+};
+import net.hpack_qpack_codec_helpers.{
+    CodecErr,
+    HeaderField,
+    StrOut,
+    VarintOut,
+    dyn_table_get_abs,
+    dyn_table_get_hpack,
+    dyn_table_get_qpack_post,
+    dyn_table_get_qpack_rel,
+    dyn_table_insert,
+    dyn_table_insert_strict,
+    dyn_table_new,
+    dyn_table_set_max_size,
+    hq_byte_at,
+    hq_bytes_eq,
+    hq_entry_size,
+    hq_header,
+    hq_header_sensitive,
+    hq_headers_eq,
+    hq_to_u8,
+};
+import net.hpack_qpack_codec_huffman.{
+    HuffTable,
+    huffman_decode,
+    huffman_encode,
+    huffman_table_new,
+    prefix_int_decode,
+    prefix_int_encode,
+    string_lit_decode,
+    string_lit_encode,
+};
+import net.hpack_qpack_codec_qpack.{
+    QpackDecInst,
+    QpackEncOut,
+    QpackState,
+    qpack_apply_encoder_stream,
+    qpack_dec_insert_count_inc,
+    qpack_dec_section_ack,
+    qpack_dec_stream_cancel,
+    qpack_decode_decoder_stream,
+    qpack_decode_ric,
+    qpack_decode_section,
+    qpack_enc_duplicate,
+    qpack_enc_insert_literal,
+    qpack_enc_insert_name_ref,
+    qpack_enc_set_capacity,
+    qpack_encode_ric,
+    qpack_encode_section,
+    qpack_state_new,
+};
+import net.hpack_qpack_codec_tables.{
+    hpack_static_find,
+    hpack_static_get,
+    qpack_static_find,
+    qpack_static_get,
+};
+
+/// Decodes a hex digit byte into `0..15`, or `-1`.
+local hex_nib(b: int) -> int = if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 {
+    b - 97 + 10
+} else if b >= 65 && b <= 70 { b - 65 + 10 } else { -1 };
+
+/// Parses a hex string into [Bytes] for RFC 7541 / RFC 9204 wire vectors.
+local hex(s: Utf8String) -> Bytes {
+    bs = s.bytes;
+    n = bs.len div 2;
+    loop i {
+        initial .out = Bytes();
+        while i < n;
+        hi = hex_nib(hq_byte_at(bs, i * 2));
+        lo = hex_nib(hq_byte_at(bs, i * 2 + 1));
+        out' = out ++ Bytes(hq_to_u8(bitOr(shl(hi, 4), lo)));
+    }.out
+}
+
+/// Checks prefix-integer encoding against expected wire hex and round-trip decode.
+local chk_varint(pbits: int, mask: int, val: int, exp_hex: Utf8String) -> bool {
+    exp = hex(exp_hex);
+    enc = prefix_int_encode(pbits, mask, val);
+    eok = if enc is Bytes { hq_bytes_eq(enc, exp) } else { false };
+    dec = prefix_int_decode(exp, 0, pbits);
+    dok = if dec is VarintOut { dec.value == val && dec.next_off == exp.len } else { false };
+    eok && dok
+}
+
+/// Tests RFC 7541 §C.1 prefix-integer varint vectors and fail-closed boundary/overflow controls.
+test_prefix_varint(_u: int) -> bool {
+    v_ok = chk_varint(5, 0x00, 10, "0a")
+        && chk_varint(5, 0x00, 1337, "1f9a0a")
+        && chk_varint(8, 0x00, 42, "2a")
+        && chk_varint(5, 0x20, 0, "20")
+        && chk_varint(6, 0x40, 62, "7e")
+        && chk_varint(6, 0x40, 63, "7f00")
+        && chk_varint(7, 0x80, 127, "ff00")
+        && chk_varint(7, 0x80, 16384, "ff817f")
+        && chk_varint(1, 0xFE, 0, "fe")
+        && chk_varint(1, 0xFE, 1, "ff00");
+    neg1 = match prefix_int_encode(0, 0, 1) { #invalidPrefix(_) -> true, _ -> false };
+    neg2 = match prefix_int_encode(9, 0, 1) { #invalidPrefix(_) -> true, _ -> false };
+    neg3 = match prefix_int_encode(5, 0, -1) { #intOverflow(_) -> true, _ -> false };
+    neg4 = match prefix_int_decode(Bytes(), 0, 5) { #truncated(_) -> true, _ -> false };
+    neg5 = match prefix_int_decode(hex("1f"), 0, 5) { #truncated(_) -> true, _ -> false };
+    neg6 = match prefix_int_decode(hex("1f80"), 0, 5) { #truncated(_) -> true, _ -> false };
+    neg7 = match prefix_int_decode(hex("1f808080808080808001"), 0, 5) { #intOverflow(_) -> true, _ -> false };
+    v_ok && neg1 && neg2 && neg3 && neg4 && neg5 && neg6 && neg7
+}
+
+/// Checks Huffman encoding against expected wire hex and lossless decoding.
+local chk_huff(tbl: HuffTable, s: Utf8String, exp_hex: Utf8String) -> bool {
+    exp = hex(exp_hex);
+    enc = huffman_encode(tbl, s.bytes);
+    dec = huffman_decode(tbl, enc);
+    hq_bytes_eq(enc, exp) && if dec is Bytes { hq_bytes_eq(dec, s.bytes) } else { false }
+}
+
+/// Tests RFC 7541 Appendix B / §C.4 Huffman wire vectors, full 256-byte alphabet, and EOS/padding.
+test_huffman_codec(_u: int) -> bool {
+    tbl = huffman_table_new();
+    vec_ok = chk_huff(tbl, "www.example.com", "f1e3c2e5f23a6ba0ab90f4ff")
+        && chk_huff(tbl, "no-cache", "a8eb10649cbf")
+        && chk_huff(tbl, "custom-key", "25a849e95ba97d7f")
+        && chk_huff(tbl, "custom-value", "25a849e95bb8e8b4bf")
+        && chk_huff(tbl, "302", "6402")
+        && chk_huff(tbl, "private", "aec3771a4b")
+        && chk_huff(tbl, "", "");
+    all256 = loop i {
+        initial .bs = Bytes();
+        while i < 256;
+        bs' = bs ++ Bytes(hq_to_u8(i));
+    }.bs;
+    dec256 = huffman_decode(tbl, huffman_encode(tbl, all256));
+    alpha_ok = if dec256 is Bytes { hq_bytes_eq(dec256, all256) } else { false };
+    bad_pad0 = match huffman_decode(tbl, hex("f1e3c2e5f23a6ba0ab90f4fe")) {
+        #invalidHuffmanPadding(_) -> true,
+        _ -> false,
+    };
+    bad_pad8 = match huffman_decode(tbl, hex("ff")) { #invalidHuffmanPadding(_) -> true, _ -> false };
+    bad_eos = match huffman_decode(tbl, hex("ffffffff")) { #invalidHuffmanEos(_) -> true, _ -> false };
+    sl_enc = string_lit_encode(tbl, 7, 0, "www.example.com", true);
+    sl_ok = if sl_enc is Bytes {
+        sl_dec = string_lit_decode(tbl, sl_enc, 0, 7);
+        if sl_dec is StrOut {
+            sl_dec.huffman && sl_dec.value == "www.example.com" && sl_dec.next_off == sl_enc.len
+        } else { false }
+    } else { false };
+    vec_ok && alpha_ok && bad_pad0 && bad_pad8 && bad_eos && sl_ok
+}
+
+/// Checks that a table lookup returned the expected `(name, value)` header field.
+local chk_hf(r: HeaderField | CodecErr, n: Utf8String, v: Utf8String) -> bool = if r is HeaderField {
+    r.name == n && r.value == v
+} else { false };
+
+/// Tests RFC 7541 HPACK (`1..=61`) and RFC 9204 QPACK (`0..=98`) static table lookups and bounds.
+test_static_tables(_u: int) -> bool {
+    h_ok = chk_hf(hpack_static_get(1), ":authority", "")
+        && chk_hf(hpack_static_get(2), ":method", "GET")
+        && chk_hf(hpack_static_get(16), "accept-encoding", "gzip, deflate")
+        && chk_hf(hpack_static_get(61), "www-authenticate", "");
+    h_oob = match hpack_static_get(0) { #invalidIndex(_) -> true, _ -> false }
+        && match hpack_static_get(62) { #invalidIndex(_) -> true, _ -> false };
+    hf1 = hpack_static_find(":method", "POST");
+    hf2 = hpack_static_find(":method", "PATCH");
+    hf3 = hpack_static_find("x-nonexistent", "v");
+    hf_ok = hf1.found
+        && hf1.exact
+        && hf1.index == 3
+        && hf2.found
+        && !hf2.exact
+        && hf2.index == 2
+        && !hf3.found;
+    q_ok = chk_hf(qpack_static_get(0), ":authority", "")
+        && chk_hf(qpack_static_get(17), ":method", "GET")
+        && chk_hf(qpack_static_get(46), "content-type", "application/json")
+        && chk_hf(qpack_static_get(98), "x-frame-options", "sameorigin");
+    q_oob = match qpack_static_get(-1) { #invalidIndex(_) -> true, _ -> false }
+        && match qpack_static_get(99) { #invalidIndex(_) -> true, _ -> false };
+    qf1 = qpack_static_find(":status", "200");
+    qf2 = qpack_static_find(":status", "418");
+    qf3 = qpack_static_find("x-none", "1");
+    qf_ok = qf1.found
+        && qf1.exact
+        && qf1.index == 25
+        && qf2.found
+        && !qf2.exact
+        && qf2.index == 24
+        && !qf3.found;
+    h_ok && h_oob && hf_ok && q_ok && q_oob && qf_ok
+}
+
+/// Tests dynamic ring-buffer growth, wrap-around, exact FIFO eviction, shrink, and index modes.
+test_dynamic_ring_buffer(_u: int) -> bool {
+    t0 = dyn_table_new(120);
+    e1_sz = hq_entry_size("a", "1");
+    t1 = dyn_table_insert(t0, "a", "1");
+    t2 = dyn_table_insert(t1, "b", "2");
+    t3 = dyn_table_insert(t2, "c", "3");
+    t4 = dyn_table_insert(t3, "d", "4");
+    ev_ok = e1_sz == 34
+        && t3.count == 3
+        && t3.size == 102
+        && t4.count == 3
+        && t4.size == 102
+        && t4.dropped_count == 1
+        && t4.insert_count == 4;
+    g_newest = dyn_table_get_hpack(t4, 1);
+    g_oldest = dyn_table_get_hpack(t4, 3);
+    g_abs = dyn_table_get_abs(t4, 1);
+    g_evicted = dyn_table_get_abs(t4, 0);
+    g_rel = dyn_table_get_qpack_rel(t4, 4, 0);
+    g_post = dyn_table_get_qpack_post(t4, 2, 1);
+    idx_ok = chk_hf(g_newest, "d", "4")
+        && chk_hf(g_oldest, "b", "2")
+        && chk_hf(g_abs, "b", "2")
+        && match g_evicted { #invalidIndex(_) -> true, _ -> false }
+        && chk_hf(g_rel, "d", "4")
+        && chk_hf(g_post, "d", "4");
+    shrunk = dyn_table_set_max_size(t4, 70);
+    sh_ok = shrunk.count == 2 && shrunk.size == 68 && shrunk.dropped_count == 2;
+    oversized = dyn_table_insert(shrunk, "very-long-header-name-that-exceeds-70-bytes", "val");
+    ov_hpack = oversized.count == 0 && oversized.size == 0;
+    ov_qpack = match dyn_table_insert_strict(shrunk, "very-long-header-name-that-exceeds-70x", "v") {
+        #dynamicTableOverflow(_) -> true,
+        _ -> false,
+    };
+    wrap = loop i {
+        initial .tb = dyn_table_new(400);
+        while i < 20;
+        tb' = dyn_table_insert(tb, "k", "v");
+    }.tb;
+    wrap_ok = wrap.count == 11
+        && wrap.size == 374
+        && wrap.insert_count == 20
+        && wrap.dropped_count == 9
+        && wrap.cap == 16;
+    ev_ok && idx_ok && sh_ok && ov_hpack && ov_qpack && wrap_ok
+}
+
+/// Checks decoding a single HPACK wire vector into expected dynamic size and header.
+local chk_hpack_c2(h: Utf8String, exp_sz: int, exp_hdr: HeaderField) -> bool {
+    d = hpack_decode_block(hpack_state_new(4096, false), hex(h));
+    if d is HpackDecOut { d.state.dyn.size == exp_sz && hq_headers_eq(d.headers, [exp_hdr]) } else { false }
+}
+
+/// Tests RFC 7541 Appendix C.2, C.3, C.4, C.5 wire vectors, size updates, and HPACK negatives.
+test_hpack_rfc7541_and_negatives(_u: int) -> bool {
+    c21 = chk_hpack_c2(
+        "400a637573746f6d2d6b65790d637573746f6d2d686561646572",
+        55,
+        hq_header("custom-key", "custom-header"),
+    );
+    c22 = chk_hpack_c2("040c2f73616d706c652f70617468", 0, hq_header(":path", "/sample/path"));
+    c23 = chk_hpack_c2("100870617373776f726406736563726574", 0, hq_header_sensitive("password", "secret"));
+    c4_r1 = hex("828684418cf1e3c2e5f23a6ba0ab90f4ff");
+    c4_r2 = hex("828684be5886a8eb10649cbf");
+    c4_r3 = hex("828785bf408825a849e95ba97d7f8925a849e95bb8e8b4bf");
+    st0 = hpack_state_new(4096, true);
+    r1 = hpack_decode_block(st0, c4_r1);
+    c4_ok = if r1 is HpackDecOut {
+        r2 = hpack_decode_block(r1.state, c4_r2);
+        if r2 is HpackDecOut {
+            r3 = hpack_decode_block(r2.state, c4_r3);
+            if r3 is HpackDecOut {
+                r3.state.dyn.size == 164
+                    && r3.state.dyn.count == 3
+                    && hq_headers_eq(
+                        r3.headers,
+                        [
+                            hq_header(":method", "GET"),
+                            hq_header(":scheme", "https"),
+                            hq_header(":path", "/index.html"),
+                            hq_header(":authority", "www.example.com"),
+                            hq_header("custom-key", "custom-value"),
+                        ],
+                    )
+            } else { false }
+        } else { false }
+    } else { false };
+    e0 = hpack_state_new(256, true);
+    e1 = hpack_set_max_size(e0, 64);
+    su_ok = if e1 is HpackState {
+        e2 = hpack_set_max_size(e1, 128);
+        if e2 is HpackState {
+            eb = hpack_encode_block(e2, [hq_header("x-a", "1"), hq_header_sensitive("auth", "tok")]);
+            if eb is HpackEncOut {
+                db = hpack_decode_block(hpack_state_new(256, true), eb.bytes);
+                if db is HpackDecOut {
+                    db.state.dyn.max_size == 128
+                        && hq_headers_eq(
+                            db.headers,
+                            [hq_header("x-a", "1"), hq_header_sensitive("auth", "tok")],
+                        )
+                } else { false }
+            } else { false }
+        } else { false }
+    } else { false };
+    m_wo = hpack_encode_block_mode(
+        hpack_state_new(256, false),
+        [hq_header("x-no-idx", "val")],
+        HPACK_MODE_WITHOUT_INDEXING,
+    );
+    m_ni = hpack_encode_block_mode(
+        hpack_state_new(256, false),
+        [hq_header("x-never", "sec")],
+        HPACK_MODE_NEVER_INDEXED,
+    );
+    mode_ok = if m_wo is HpackEncOut { m_wo.state.dyn.count == 0 } else { false }
+        && if m_ni is HpackEncOut {
+            dm = hpack_decode_block(hpack_state_new(256, false), m_ni.bytes);
+            if dm is HpackDecOut { dm.headers[0].sensitive && dm.state.dyn.count == 0 } else { false }
+        } else { false };
+    neg_idx0 = match hpack_decode_block(st0, hex("80")) { #invalidIndex(_) -> true, _ -> false };
+    neg_mid_su = match hpack_decode_block(st0, hex("8220")) {
+        #invalidTableSizeUpdate(_) -> true,
+        _ -> false,
+    };
+    neg_big_su = match hpack_decode_block(hpack_state_new(64, false), hex("3f61")) {
+        #invalidTableSizeUpdate(_) -> true,
+        _ -> false,
+    };
+    neg_trunc = match hpack_decode_block(st0, hex("400a6162")) { #truncated(_) -> true, _ -> false };
+    rt_ok = hpack_verify_roundtrip(
+        [
+            hq_header(":method", "POST"),
+            hq_header(":path", "/v1/items"),
+            hq_header("x-req-id", "abc-123"),
+            hq_header_sensitive("authorization", "Bearer secret"),
+        ],
+        512,
+        true,
+    );
+    c21
+        && c22
+        && c23
+        && c4_ok
+        && su_ok
+        && mode_ok
+        && neg_idx0
+        && neg_mid_su
+        && neg_big_su
+        && neg_trunc
+        && rt_ok
+}
+
+/// Tests RFC 9204 QPACK RIC wrap-around, encoder/decoder streams, field sections, and negatives.
+test_qpack_rfc9204_and_negatives(_u: int) -> bool {
+    ric_ok = loop i {
+        initial .ok = true;
+        while i < 36 && ok;
+        er = qpack_encode_ric(i, 256);
+        ok' = if er is CodecErr { false } else {
+            dr = qpack_decode_ric(er, i + i mod 7, 256);
+            if dr is CodecErr { false } else { dr == i }
+        };
+    }.ok;
+    ric_blk = match qpack_decode_ric(qpack_encode_ric(10, 256) else #invalidRic(_) -> 0, 5, 256) {
+        #blockedStream(10) -> true,
+        _ -> false,
+    };
+    ric_bad = match qpack_decode_ric(17, 20, 256) { #invalidRic(_) -> true, _ -> false };
+    huff = huffman_table_new();
+    e_cap = qpack_enc_set_capacity(256);
+    e_sr = qpack_enc_insert_name_ref(true, 0, "example.org", huff, true);
+    e_lit = qpack_enc_insert_literal("x-custom", "alpha", huff, false);
+    e_dr = qpack_enc_insert_name_ref(false, 0, "beta", huff, true);
+    e_dup = qpack_enc_duplicate(1);
+    enc_stream_ok = if e_cap is Bytes && e_sr is Bytes && e_lit is Bytes && e_dr is Bytes && e_dup is Bytes {
+        applied = qpack_apply_encoder_stream(
+            qpack_state_new(512, true),
+            e_cap ++ e_sr ++ e_lit ++ e_dr ++ e_dup,
+        );
+        if applied is QpackState {
+            applied.dyn.max_size == 256 && applied.dyn.insert_count == 4 && applied.dyn.count == 4
+        } else { false }
+    } else { false };
+    da = qpack_dec_section_ack(4);
+    dc = qpack_dec_stream_cancel(8);
+    di = qpack_dec_insert_count_inc(3);
+    dec_stream_ok = if da is Bytes && dc is Bytes && di is Bytes {
+        insts = qpack_decode_decoder_stream(da ++ dc ++ di);
+        if insts is [QpackDecInst] {
+            insts.len == 3
+                && match insts[0] { #qpackSectionAck(4) -> true, _ -> false }
+                && match insts[1] { #qpackStreamCancel(8) -> true, _ -> false }
+                && match insts[2] { #qpackInsertCountInc(3) -> true, _ -> false }
+        } else { false }
+    } else { false };
+    dec_inc0 = match qpack_decode_decoder_stream(hex("00")) { #malformed(_) -> true, _ -> false };
+    hdrs1 = [
+        hq_header(":method", "GET"),
+        hq_header(":scheme", "https"),
+        hq_header(":authority", "api.example.net"),
+        hq_header("x-trace", "trace-001"),
+        hq_header_sensitive("cookie", "sid=xyz"),
+    ];
+    hdrs2 = [
+        hq_header(":method", "GET"),
+        hq_header(":authority", "api.example.net"),
+        hq_header("x-trace", "trace-002"),
+        hq_header("x-trace", "trace-001"),
+    ];
+    qs_e0 = qpack_state_new(512, true);
+    qs_d0 = qpack_state_new(512, true);
+    s1 = qpack_encode_section(qs_e0, hdrs1, true);
+    stream_rt_ok = if s1 is QpackEncOut {
+        blk_check = match qpack_decode_section(qs_d0, s1.header_block) {
+            #blockedStream(_) -> true,
+            _ -> false,
+        };
+        qs_d1 = qpack_apply_encoder_stream(qs_d0, s1.encoder_stream);
+        if qs_d1 is QpackState {
+            d1 = qpack_decode_section(qs_d1, s1.header_block);
+            s2 = qpack_encode_section(s1.state, hdrs2, true);
+            if d1 is [HeaderField] && s2 is QpackEncOut {
+                qs_d2 = qpack_apply_encoder_stream(qs_d1, s2.encoder_stream);
+                if qs_d2 is QpackState {
+                    d2 = qpack_decode_section(qs_d2, s2.header_block);
+                    blk_check
+                        && hq_headers_eq(d1, hdrs1)
+                        && if d2 is [HeaderField] { hq_headers_eq(d2, hdrs2) } else { false }
+                } else { false }
+            } else { false }
+        } else { false }
+    } else { false };
+    neg_base = match qpack_decode_section(qpack_state_new(256, false), hex("0080")) {
+        #invalidRic(_) -> true,
+        _ -> false,
+    };
+    neg_cap = match qpack_apply_encoder_stream(qpack_state_new(64, false), hex("3f61")) {
+        #invalidTableSizeUpdate(_) -> true,
+        _ -> false,
+    };
+    q_rt = qpack_verify_roundtrip(hdrs1, 512, false) && qpack_verify_roundtrip(hdrs1, 512, true);
+    ric_ok
+        && ric_blk
+        && ric_bad
+        && enc_stream_ok
+        && dec_stream_ok
+        && dec_inc0
+        && stream_rt_ok
+        && neg_base
+        && neg_cap
+        && q_rt
+}
+
+/// Native test runner returning `0` iff all RFC 7541 HPACK and RFC 9204 QPACK tests pass.
+main() -> int = if !test_prefix_varint(0) { 1 } else if !test_huffman_codec(0) {
+    2
+} else if !test_static_tables(0) { 3 } else if !test_dynamic_ring_buffer(0) {
+    4
+} else if !test_hpack_rfc7541_and_negatives(0) { 5 } else if !test_qpack_rfc9204_and_negatives(0) { 6 } else {
+    0
+};
