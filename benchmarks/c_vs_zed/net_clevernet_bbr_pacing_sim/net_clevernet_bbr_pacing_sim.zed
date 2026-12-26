@@ -1,0 +1,918 @@
+//! CleverNet BBRv3 Congestion Control & Windowed Min-RTT / Max-Bandwidth Pacing Simulator over Packet
+//! ACK/Loss Event Streams (Pure Zed).
+//!
+//! Complexity: O(n) in total packet events (n = scale * 8 * 32768), implementing:
+//!   1. O(1) Kathleen Nichols 3-entry windowed max-bandwidth (`minmax`) filter.
+//!   2. O(1)-amortized 128-slot ring monotonic deque for sliding-window min-RTT.
+//!   3. Full BBRv3 state machine (STARTUP, DRAIN, PROBE_BW DOWN/CRUISE/REFILL/UP, PROBE_RTT), loss/ECN
+//!      inflight_hi/bw_lo bounds, and token-bucket pacing scheduler.
+//!
+//! Bit-exact parity with C99 (`net_clevernet_bbr_pacing_sim.c`) and zero leaks under
+//! `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1`.
+
+PortCaps = [];
+
+local EPOCHS_PER_SCALE: int[> 0] = 8;
+
+local EVENTS_PER_EPOCH: int[> 0] = 32768;
+
+local MSS: int[> 0] = 1200;
+
+local INIT_CWND: int[> 0] = 12000;
+
+local MIN_CWND: int[> 0] = 4800;
+
+local MAX_CWND: int[> 0] = 4800000;
+
+local MIN_PACING_RATE: int[> 0] = 64000;
+
+local MAX_PACING_RATE: int[> 0] = 250000000;
+
+local BW_WIN_ROUNDS: int[> 0] = 10;
+
+local MIN_RTT_WIN_US: int[> 0] = 500000;
+
+local PROBE_RTT_DUR_US: int[> 0] = 50000;
+
+local RTT_DEQUE_CAP: int[> 0] = 128;
+
+local RTT_DEQUE_MASK: int = 127;
+
+local MILLION: int[> 0] = 1000000;
+
+local U32_MASK: int = 4294967295;
+
+local LCG_MASK: int = 2147483647;
+
+local ST_STARTUP: int = 0;
+
+local ST_DRAIN: int = 1;
+
+local ST_PROBE_BW_DOWN: int = 2;
+
+local ST_PROBE_BW_CRUISE: int = 3;
+
+local ST_PROBE_BW_REFILL: int = 4;
+
+local ST_PROBE_BW_UP: int = 5;
+
+local ST_PROBE_RTT: int = 6;
+
+local GAIN_STARTUP_PACE: int = 277;
+
+local GAIN_STARTUP_CWND: int = 200;
+
+local GAIN_DRAIN_PACE: int = 35;
+
+local GAIN_DRAIN_CWND: int = 200;
+
+local GAIN_DOWN_PACE: int = 90;
+
+local GAIN_CRUISE_PACE: int = 100;
+
+local GAIN_REFILL_PACE: int = 100;
+
+local GAIN_UP_PACE: int = 125;
+
+local GAIN_PROBE_BW_CWND: int = 200;
+
+local GAIN_PROBE_RTT_PACE: int = 100;
+
+local GAIN_PROBE_RTT_CWND: int = 50;
+
+/// Split-limb 64-bit FNV-1a digest state.
+struct Hash64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// Per-epoch synthetic bottleneck link profile.
+struct LinkProfile {
+    base_bw: int[> 0] = 50000000,
+    base_rtt: int[> 0] = 18000,
+    buf_cap: int = 960000,
+    loss_permil: int = 2,
+    ecn_thresh: int = 480000,
+    shift_bw: int[> 0] = 50000000,
+}
+
+/// Kathleen Nichols 3-entry windowed max-bandwidth filter state.
+struct MinMax3 { v0: int = 0, t0: int = 0, v1: int = 0, t1: int = 0, v2: int = 0, t2: int = 0 }
+
+/// Sliding-window monotonic min-RTT ring deque.
+struct RttDeque { ts: [int], val: [int], head: int = 0, tail: int = 0 }
+
+/// Result of one BBRv3 finite-state-machine transition step.
+struct StateStep {
+    state: int = 0,
+    full_bw: int = 64000,
+    full_bw_cnt: int = 0,
+    probe_rtt_last: int = 0,
+    probe_rtt_done: int = 0,
+    cycle_stamp_round: int = 0,
+    bw_probe_wait: int = 2,
+    bw_lo: int = 250000000,
+    inflight_lo: int = 4800000,
+    inflight_hi: int = 4800000,
+    bw_latest: int = 64000,
+    cyc_add: int = 0,
+    prtt_add: int = 0,
+}
+
+/// BBRv3 congestion control & pacing core state.
+struct BbrCore {
+    state: int = 0,
+    cwnd: int = 12000,
+    pacing_rate: int[> 0] = 64000,
+    pacing_gain: int = 277,
+    cwnd_gain: int = 200,
+    inflight: int = 6000,
+    inflight_hi: int = 4800000,
+    inflight_lo: int = 4800000,
+    bw_lo: int = 250000000,
+    bw_latest: int = 64000,
+    full_bw: int = 64000,
+    full_bw_cnt: int = 0,
+    min_rtt_us: int = 18000,
+    min_rtt_stamp: int = 0,
+    probe_rtt_last: int = 0,
+    probe_rtt_done: int = 0,
+    cycle_stamp_round: int = 0,
+    bw_probe_wait: int = 2,
+    delivered: int = 0,
+    next_round_delivered: int = 12000,
+    round_count: int = 0,
+    round_delivered: int = 0,
+    round_lost: int = 0,
+    round_ecn: int = 0,
+    now_us: int = 0,
+    prev_delivered_us: int = 0,
+    queue_bytes: int = 0,
+    rng: int = 135792468,
+    bw_hi: MinMax3 = MinMax3(),
+}
+
+/// Aggregate telemetry and verification counters across epochs.
+struct SimStats {
+    total_events: int = 0,
+    acked_pkts: int = 0,
+    lost_pkts: int = 0,
+    ecn_pkts: int = 0,
+    total_rounds: int = 0,
+    probe_bw_cycles: int = 0,
+    probe_rtt_entries: int = 0,
+    bw_sum_kbps: int = 0,
+    pacing_sum_kbps: int = 0,
+    cwnd_sum: int = 0,
+    last_min_rtt_us: int = 0,
+    verify_ok: int = 0,
+    err_count: int = 0,
+    h: Hash64 = Hash64(),
+}
+
+local fnv_step(h: Hash64, v: int) -> Hash64 {
+    xlo = bitXor(h.lo, bitAnd(v, U32_MASK));
+    xhi = bitXor(h.hi, bitAnd(shr(v, 32), U32_MASK));
+    plo = xlo * 435;
+    nhi = bitAnd(xhi * 435 + xlo * 256 + shr(plo, 32), U32_MASK);
+    nlo = bitAnd(plo, U32_MASK);
+    Hash64(hi: nhi, lo: nlo)
+}
+
+local hex_nibble(n: int) -> Utf8String = match bitAnd(n, 15) {
+    0 -> "0",
+    1 -> "1",
+    2 -> "2",
+    3 -> "3",
+    4 -> "4",
+    5 -> "5",
+    6 -> "6",
+    7 -> "7",
+    8 -> "8",
+    9 -> "9",
+    10 -> "a",
+    11 -> "b",
+    12 -> "c",
+    13 -> "d",
+    14 -> "e",
+    _ -> "f",
+};
+
+local u32_hex(x: int) -> Utf8String = hex_nibble(shr(x, 28))
+    ++ hex_nibble(shr(x, 24))
+    ++ hex_nibble(shr(x, 20))
+    ++ hex_nibble(shr(x, 16))
+    ++ hex_nibble(shr(x, 12))
+    ++ hex_nibble(shr(x, 8))
+    ++ hex_nibble(shr(x, 4))
+    ++ hex_nibble(x);
+
+local lcg_next(s: int) -> int = bitAnd(bitAnd(s, LCG_MASK) * 1103515245 + 12345, LCG_MASK);
+
+local i64_min(a: int, b: int) -> int = if a < b { a } else { b };
+
+local i64_max(a: int, b: int) -> int = if a > b { a } else { b };
+
+local i64_clamp(v: int, lo: int, hi: int) -> int = i64_min(hi, i64_max(lo, v));
+
+local clamp_pos(v: int, lo: int[> 0], hi: int[> 0]) -> int[> 0] {
+    c = i64_clamp(v, lo, hi);
+    if c > 0 { c } else { lo }
+}
+
+local div_pos(num: int, den: int[> 0]) -> int = num / den;
+
+local parse_pos_int(s: Utf8String, def_val: int[> 0]) -> int[> 0] {
+    bs = s.bytes();
+    if bs.len == 0 { def_val } else {
+        st = loop i {
+            initial .acc = 0;
+            initial .ok = true;
+            while i < bs.len && ok;
+            b = bitAnd(bs[i], 255);
+            nxt = acc * 10 + (b - 48);
+            if b >= 48 && b <= 57 && nxt <= 1000000 {
+                acc' = nxt;
+                ok' = true;
+            } else {
+                acc' = acc;
+                ok' = false;
+            };
+        };
+        if st.ok && st.acc > 0 { st.acc } else { def_val }
+    }
+}
+
+local parse_cli_scale(args: [Utf8String]) -> int[> 0] {
+    loop {
+        initial .i = 1;
+        initial .found = false;
+        initial .val: int[> 0] = 1;
+        while i < args.len && !found;
+        a = args[i];
+        if a == "--scale" && i + 1 < args.len {
+            val' = parse_pos_int(args[i + 1], 1);
+            found' = true;
+            i' = i + 2;
+        } else {
+            bs = a.bytes();
+            first_b = if bs.len > 0 { bitAnd(bs[0], 255) } else { 45 };
+            if first_b != 45 {
+                val' = parse_pos_int(a, 1);
+                found' = true;
+                i' = i + 1;
+            } else {
+                i' = i + 1;
+            };
+        };
+    }.val
+}
+
+local get_profile(ep: int) -> LinkProfile {
+    idx = bitAnd(ep, 7);
+    if idx == 0 {
+        LinkProfile(
+            base_bw: 50000000,
+            base_rtt: 18000,
+            buf_cap: 960000,
+            loss_permil: 2,
+            ecn_thresh: 480000,
+            shift_bw: 50000000,
+        )
+    } else if idx == 1 {
+        LinkProfile(
+            base_bw: 20000000,
+            base_rtt: 25000,
+            buf_cap: 600000,
+            loss_permil: 3,
+            ecn_thresh: 300000,
+            shift_bw: 60000000,
+        )
+    } else if idx == 2 {
+        LinkProfile(
+            base_bw: 80000000,
+            base_rtt: 15000,
+            buf_cap: 800000,
+            loss_permil: 5,
+            ecn_thresh: 400000,
+            shift_bw: 25000000,
+        )
+    } else if idx == 3 {
+        LinkProfile(
+            base_bw: 15000000,
+            base_rtt: 35000,
+            buf_cap: 450000,
+            loss_permil: 18,
+            ecn_thresh: 220000,
+            shift_bw: 22000000,
+        )
+    } else if idx == 4 {
+        LinkProfile(
+            base_bw: 100000000,
+            base_rtt: 65000,
+            buf_cap: 2400000,
+            loss_permil: 4,
+            ecn_thresh: 1200000,
+            shift_bw: 75000000,
+        )
+    } else if idx == 5 {
+        LinkProfile(
+            base_bw: 30000000,
+            base_rtt: 12000,
+            buf_cap: 240000,
+            loss_permil: 6,
+            ecn_thresh: 96000,
+            shift_bw: 45000000,
+        )
+    } else if idx == 6 {
+        LinkProfile(
+            base_bw: 10000000,
+            base_rtt: 120000,
+            buf_cap: 1200000,
+            loss_permil: 8,
+            ecn_thresh: 600000,
+            shift_bw: 14000000,
+        )
+    } else {
+        LinkProfile(
+            base_bw: 8000000,
+            base_rtt: 45000,
+            buf_cap: 360000,
+            loss_permil: 15,
+            ecn_thresh: 160000,
+            shift_bw: 18000000,
+        )
+    }
+}
+
+/// Kathleen Nichols 3-entry windowed max filter (O(1) per sample).
+local minmax_update(m: MinMax3, t: int, meas: int) -> MinMax3 {
+    if meas >= m.v0 || t - m.t2 > BW_WIN_ROUNDS {
+        MinMax3(v0: meas, t0: t, v1: meas, t1: t, v2: meas, t2: t)
+    } else {
+        m1 = if meas >= m.v1 { MinMax3(v0: m.v0, t0: m.t0, v1: meas, t1: t, v2: meas, t2: t) } else if meas
+            >= m.v2 { MinMax3(v0: m.v0, t0: m.t0, v1: m.v1, t1: m.t1, v2: meas, t2: t) } else { m };
+        dt = t - m1.t0;
+        if dt > BW_WIN_ROUNDS {
+            m2 = MinMax3(v0: m1.v1, t0: m1.t1, v1: m1.v2, t1: m1.t2, v2: meas, t2: t);
+            if t - m2.t0 > BW_WIN_ROUNDS {
+                MinMax3(v0: m2.v1, t0: m2.t1, v1: m2.v2, t1: m2.t2, v2: meas, t2: t)
+            } else { m2 }
+        } else if m1.v1 == m1.v0 && dt > BW_WIN_ROUNDS / 4 {
+            MinMax3(v0: m1.v0, t0: m1.t0, v1: meas, t1: t, v2: meas, t2: t)
+        } else if m1.v2 == m1.v1 && dt > BW_WIN_ROUNDS / 2 {
+            MinMax3(v0: m1.v0, t0: m1.t0, v1: m1.v1, t1: m1.t1, v2: meas, t2: t)
+        } else { m1 }
+    }
+}
+
+local rtt_deque_init() -> RttDeque {
+    ts = for _i in 0..<RTT_DEQUE_CAP { 0 };
+    val = for _i in 0..<RTT_DEQUE_CAP { 0 };
+    RttDeque(ts:, val:, head: 0, tail: 0)
+}
+
+/// Push `(ts_now, rtt)` into the sliding-window monotonic min-RTT deque, returning
+/// `(updated_deque, current_window_min_rtt)` or `#err` on any bounds violation.
+local rtt_deque_push(dq: RttDeque, ts_now: int, rtt: int) -> #ok((RttDeque, int)) | #err {
+    if dq.ts.len != RTT_DEQUE_CAP || dq.val.len != RTT_DEQUE_CAP { #err } else {
+        st1 = loop {
+            initial .h = dq.head;
+            initial .done = false;
+            initial .bad = false;
+            while h < dq.tail && !done && !bad;
+            slot = bitAnd(h, RTT_DEQUE_MASK);
+            if slot >= 0 && slot < dq.ts.len {
+                if ts_now - dq.ts[slot] > MIN_RTT_WIN_US {
+                    h' = h + 1;
+                } else {
+                    done' = true;
+                };
+            } else {
+                bad' = true;
+            };
+        };
+        if st1.bad { #err } else {
+            st2 = loop {
+                initial .tl = dq.tail;
+                initial .done = false;
+                initial .bad = false;
+                while st1.h < tl && !done && !bad;
+                slot = bitAnd(tl - 1, RTT_DEQUE_MASK);
+                if slot >= 0 && slot < dq.val.len {
+                    if dq.val[slot] >= rtt {
+                        tl' = tl - 1;
+                    } else {
+                        done' = true;
+                    };
+                } else {
+                    bad' = true;
+                };
+            };
+            if st2.bad { #err } else {
+                h2 = if st2.tl - st1.h >= RTT_DEQUE_CAP { st1.h + 1 } else { st1.h };
+                push_slot = bitAnd(st2.tl, RTT_DEQUE_MASK);
+                head_slot = bitAnd(h2, RTT_DEQUE_MASK);
+                if push_slot >= 0 && push_slot < dq.ts.len && push_slot < dq.val.len {
+                    ts2 = dq.ts.set(push_slot, ts_now);
+                    val2 = dq.val.set(push_slot, rtt);
+                    if head_slot >= 0 && head_slot < val2.len {
+                        win_min = val2[head_slot];
+                        #ok((RttDeque(ts: ts2, val: val2, head: h2, tail: st2.tl + 1), win_min))
+                    } else { #err }
+                } else { #err }
+            }
+        }
+    }
+}
+
+local bbr_init_epoch(ep: int, prof: LinkProfile) -> BbrCore {
+    init_bw = clamp_pos(div_pos(INIT_CWND * MILLION, prof.base_rtt), MIN_PACING_RATE, MAX_PACING_RATE);
+    init_pace = clamp_pos(init_bw * GAIN_STARTUP_PACE * 99 / 10000, MIN_PACING_RATE, MAX_PACING_RATE);
+    BbrCore(
+        state: ST_STARTUP,
+        cwnd: INIT_CWND,
+        pacing_rate: init_pace,
+        pacing_gain: GAIN_STARTUP_PACE,
+        cwnd_gain: GAIN_STARTUP_CWND,
+        inflight: INIT_CWND / 2,
+        inflight_hi: MAX_CWND,
+        inflight_lo: MAX_CWND,
+        bw_lo: MAX_PACING_RATE,
+        bw_latest: init_bw,
+        full_bw: init_bw,
+        full_bw_cnt: 0,
+        min_rtt_us: prof.base_rtt,
+        min_rtt_stamp: 0,
+        probe_rtt_last: 0,
+        probe_rtt_done: 0,
+        cycle_stamp_round: 0,
+        bw_probe_wait: 2 + bitAnd(ep, 3),
+        delivered: 0,
+        next_round_delivered: INIT_CWND,
+        round_count: 0,
+        round_delivered: 0,
+        round_lost: 0,
+        round_ecn: 0,
+        now_us: 0,
+        prev_delivered_us: 0,
+        queue_bytes: 0,
+        rng: bitAnd(135792468 + ep * 104729, LCG_MASK),
+        bw_hi: MinMax3(v0: init_bw, t0: 0, v1: init_bw, t1: 0, v2: init_bw, t2: 0),
+    )
+}
+
+local gains_for_state(st: int) -> (int, int) = if st == ST_STARTUP {
+    (GAIN_STARTUP_PACE, GAIN_STARTUP_CWND)
+} else if st == ST_DRAIN { (GAIN_DRAIN_PACE, GAIN_DRAIN_CWND) } else if st == ST_PROBE_BW_DOWN {
+    (GAIN_DOWN_PACE, GAIN_PROBE_BW_CWND)
+} else if st == ST_PROBE_BW_CRUISE { (GAIN_CRUISE_PACE, GAIN_PROBE_BW_CWND) } else if st
+    == ST_PROBE_BW_REFILL { (GAIN_REFILL_PACE, GAIN_PROBE_BW_CWND) } else if st == ST_PROBE_BW_UP {
+    (GAIN_UP_PACE, GAIN_PROBE_BW_CWND)
+} else { (GAIN_PROBE_RTT_PACE, GAIN_PROBE_RTT_CWND) };
+
+local step_bbr_state(
+    c: BbrCore,
+    now1: int,
+    infl2: int,
+    bdp: int,
+    eff_bw: int,
+    bw_hi_v0: int,
+    bw_lo1: int,
+    infl_lo1: int,
+    infl_hi1: int,
+    bw_lat1: int,
+    round_cnt1: int,
+    round_start: bool,
+    r_deliv1: int,
+    r_lost1: int,
+    is_loss: bool,
+    is_ecn: bool,
+) -> StateStep {
+    base = StateStep(
+        state: c.state,
+        full_bw: c.full_bw,
+        full_bw_cnt: c.full_bw_cnt,
+        probe_rtt_last: c.probe_rtt_last,
+        probe_rtt_done: c.probe_rtt_done,
+        cycle_stamp_round: c.cycle_stamp_round,
+        bw_probe_wait: c.bw_probe_wait,
+        bw_lo: bw_lo1,
+        inflight_lo: infl_lo1,
+        inflight_hi: infl_hi1,
+        bw_latest: bw_lat1,
+        cyc_add: 0,
+        prtt_add: 0,
+    );
+    if c.state != ST_PROBE_RTT && now1 - c.probe_rtt_last >= MIN_RTT_WIN_US {
+        StateStep(
+            state: ST_PROBE_RTT,
+            full_bw: base.full_bw,
+            full_bw_cnt: base.full_bw_cnt,
+            probe_rtt_last: base.probe_rtt_last,
+            probe_rtt_done: now1 + PROBE_RTT_DUR_US,
+            cycle_stamp_round: base.cycle_stamp_round,
+            bw_probe_wait: base.bw_probe_wait,
+            bw_lo: base.bw_lo,
+            inflight_lo: base.inflight_lo,
+            inflight_hi: base.inflight_hi,
+            bw_latest: base.bw_latest,
+            cyc_add: 0,
+            prtt_add: 1,
+        )
+    } else if c.state == ST_STARTUP {
+        (fb1, fc1) = if round_start {
+            if bw_hi_v0 * 4 >= c.full_bw * 5 { (bw_hi_v0, 0) } else { (c.full_bw, c.full_bw_cnt + 1) }
+        } else { (c.full_bw, c.full_bw_cnt) };
+        exit_su = fc1 >= 3 || r_lost1 * 50 > i64_max(r_deliv1, MSS);
+        StateStep(
+            state: if exit_su { ST_DRAIN } else { ST_STARTUP },
+            full_bw: fb1,
+            full_bw_cnt: fc1,
+            probe_rtt_last: base.probe_rtt_last,
+            probe_rtt_done: base.probe_rtt_done,
+            cycle_stamp_round: base.cycle_stamp_round,
+            bw_probe_wait: base.bw_probe_wait,
+            bw_lo: base.bw_lo,
+            inflight_lo: base.inflight_lo,
+            inflight_hi: base.inflight_hi,
+            bw_latest: base.bw_latest,
+            cyc_add: 0,
+            prtt_add: 0,
+        )
+    } else if c.state == ST_DRAIN {
+        if infl2 <= bdp {
+            StateStep(
+                state: ST_PROBE_BW_CRUISE,
+                full_bw: base.full_bw,
+                full_bw_cnt: base.full_bw_cnt,
+                probe_rtt_last: base.probe_rtt_last,
+                probe_rtt_done: base.probe_rtt_done,
+                cycle_stamp_round: round_cnt1,
+                bw_probe_wait: base.bw_probe_wait,
+                bw_lo: base.bw_lo,
+                inflight_lo: base.inflight_lo,
+                inflight_hi: base.inflight_hi,
+                bw_latest: base.bw_latest,
+                cyc_add: 0,
+                prtt_add: 0,
+            )
+        } else { base }
+    } else if c.state == ST_PROBE_BW_DOWN {
+        if infl2 <= bdp || round_cnt1 - c.cycle_stamp_round >= 1 {
+            StateStep(
+                state: ST_PROBE_BW_CRUISE,
+                full_bw: base.full_bw,
+                full_bw_cnt: base.full_bw_cnt,
+                probe_rtt_last: base.probe_rtt_last,
+                probe_rtt_done: base.probe_rtt_done,
+                cycle_stamp_round: round_cnt1,
+                bw_probe_wait: base.bw_probe_wait,
+                bw_lo: base.bw_lo,
+                inflight_lo: base.inflight_lo,
+                inflight_hi: base.inflight_hi,
+                bw_latest: base.bw_latest,
+                cyc_add: 0,
+                prtt_add: 0,
+            )
+        } else { base }
+    } else if c.state == ST_PROBE_BW_CRUISE {
+        if round_cnt1 - c.cycle_stamp_round >= c.bw_probe_wait {
+            StateStep(
+                state: ST_PROBE_BW_REFILL,
+                full_bw: base.full_bw,
+                full_bw_cnt: base.full_bw_cnt,
+                probe_rtt_last: base.probe_rtt_last,
+                probe_rtt_done: base.probe_rtt_done,
+                cycle_stamp_round: round_cnt1,
+                bw_probe_wait: base.bw_probe_wait,
+                bw_lo: MAX_PACING_RATE,
+                inflight_lo: MAX_CWND,
+                inflight_hi: base.inflight_hi,
+                bw_latest: base.bw_latest,
+                cyc_add: 0,
+                prtt_add: 0,
+            )
+        } else { base }
+    } else if c.state == ST_PROBE_BW_REFILL {
+        if round_cnt1 - c.cycle_stamp_round >= 1 {
+            StateStep(
+                state: ST_PROBE_BW_UP,
+                full_bw: base.full_bw,
+                full_bw_cnt: base.full_bw_cnt,
+                probe_rtt_last: base.probe_rtt_last,
+                probe_rtt_done: base.probe_rtt_done,
+                cycle_stamp_round: round_cnt1,
+                bw_probe_wait: base.bw_probe_wait,
+                bw_lo: base.bw_lo,
+                inflight_lo: base.inflight_lo,
+                inflight_hi: base.inflight_hi,
+                bw_latest: eff_bw,
+                cyc_add: 0,
+                prtt_add: 0,
+            )
+        } else { base }
+    } else if c.state == ST_PROBE_BW_UP {
+        up_limit = bdp + 2 * MSS;
+        if is_loss || is_ecn || infl2 > up_limit || round_cnt1 - c.cycle_stamp_round >= 2 {
+            StateStep(
+                state: ST_PROBE_BW_DOWN,
+                full_bw: base.full_bw,
+                full_bw_cnt: base.full_bw_cnt,
+                probe_rtt_last: base.probe_rtt_last,
+                probe_rtt_done: base.probe_rtt_done,
+                cycle_stamp_round: round_cnt1,
+                bw_probe_wait: 2 + bitAnd(round_cnt1, 3),
+                bw_lo: base.bw_lo,
+                inflight_lo: base.inflight_lo,
+                inflight_hi: base.inflight_hi,
+                bw_latest: base.bw_latest,
+                cyc_add: 1,
+                prtt_add: 0,
+            )
+        } else {
+            StateStep(
+                state: ST_PROBE_BW_UP,
+                full_bw: base.full_bw,
+                full_bw_cnt: base.full_bw_cnt,
+                probe_rtt_last: base.probe_rtt_last,
+                probe_rtt_done: base.probe_rtt_done,
+                cycle_stamp_round: base.cycle_stamp_round,
+                bw_probe_wait: base.bw_probe_wait,
+                bw_lo: base.bw_lo,
+                inflight_lo: base.inflight_lo,
+                inflight_hi: i64_min(MAX_CWND, infl_hi1 + MSS),
+                bw_latest: base.bw_latest,
+                cyc_add: 0,
+                prtt_add: 0,
+            )
+        }
+    } else if now1 >= c.probe_rtt_done {
+        StateStep(
+            state: ST_PROBE_BW_CRUISE,
+            full_bw: base.full_bw,
+            full_bw_cnt: base.full_bw_cnt,
+            probe_rtt_last: now1,
+            probe_rtt_done: base.probe_rtt_done,
+            cycle_stamp_round: round_cnt1,
+            bw_probe_wait: base.bw_probe_wait,
+            bw_lo: base.bw_lo,
+            inflight_lo: base.inflight_lo,
+            inflight_hi: MAX_CWND,
+            bw_latest: base.bw_latest,
+            cyc_add: 0,
+            prtt_add: 0,
+        )
+    } else { base }
+}
+
+local stats_inc_err(s: SimStats) -> SimStats = SimStats(
+    total_events: s.total_events,
+    acked_pkts: s.acked_pkts,
+    lost_pkts: s.lost_pkts,
+    ecn_pkts: s.ecn_pkts,
+    total_rounds: s.total_rounds,
+    probe_bw_cycles: s.probe_bw_cycles,
+    probe_rtt_entries: s.probe_rtt_entries,
+    bw_sum_kbps: s.bw_sum_kbps,
+    pacing_sum_kbps: s.pacing_sum_kbps,
+    cwnd_sum: s.cwnd_sum,
+    last_min_rtt_us: s.last_min_rtt_us,
+    verify_ok: s.verify_ok,
+    err_count: s.err_count + 1,
+    h: s.h,
+);
+
+local run_epoch(ep: int, prev: SimStats) -> SimStats {
+    prof = get_profile(ep);
+    res = loop ev {
+        initial .c = bbr_init_epoch(ep, prof);
+        initial .dq = rtt_deque_init();
+        initial .s = prev;
+        initial .aborted = false;
+        while ev < EVENTS_PER_EPOCH && !aborted;
+
+        link_bw = if ev < EVENTS_PER_EPOCH / 2 { prof.base_bw } else { prof.shift_bw };
+        r1 = lcg_next(c.rng);
+        r2 = lcg_next(r1);
+
+        pace_dt = div_pos(MSS * MILLION, c.pacing_rate);
+        step_us = i64_max(pace_dt, 100) + bitAnd(r1, 127);
+        now1 = c.now_us + step_us;
+        dt = now1 - c.prev_delivered_us;
+        if dt <= 0 {
+            s' = stats_inc_err(s);
+            aborted' = true;
+        } else {
+            burst_pkts = 1 + bitAnd(r1, 3);
+            headroom = i64_max(MSS, c.cwnd - c.inflight);
+            sent_bytes = i64_min(MSS * burst_pkts, headroom);
+            infl1 = c.inflight + sent_bytes;
+
+            service_bytes = div_pos(link_bw * dt, MILLION);
+            q_raw = c.queue_bytes + sent_bytes - service_bytes;
+            q_next = if q_raw < 0 { 0 } else if q_raw > prof.buf_cap { prof.buf_cap } else { q_raw };
+            overflow_loss = q_raw > prof.buf_cap;
+            rand_loss = shr(r2, 4) mod 1000 < prof.loss_permil;
+            is_loss = overflow_loss || rand_loss;
+            is_ecn = !is_loss && q_next >= prof.ecn_thresh;
+
+            q_delay_us = div_pos(q_next * MILLION, link_bw);
+            sample_rtt = prof.base_rtt + q_delay_us + bitAnd(r2, 511);
+
+            match rtt_deque_push(dq, now1, sample_rtt) {
+                #err -> {
+                    s' = stats_inc_err(s);
+                    aborted' = true;
+                },
+                #ok((dq1, win_min_rtt)) -> {
+                    upd_min = win_min_rtt < c.min_rtt_us || now1 - c.min_rtt_stamp >= MIN_RTT_WIN_US;
+                    min_rtt1 = if upd_min { win_min_rtt } else { c.min_rtt_us };
+                    min_rtt_st1 = if upd_min { now1 } else { c.min_rtt_stamp };
+
+                    acked_add = if is_loss { 0 } else { 1 };
+                    lost_add = if is_loss { 1 } else { 0 };
+                    ecn_add = if is_ecn { 1 } else { 0 };
+
+                    acked_bytes = if is_loss { 0 } else { i64_min(sent_bytes, infl1) };
+                    infl2 = if is_loss { i64_max(0, infl1 - MSS) } else { i64_max(0, infl1 - acked_bytes) };
+                    deliv1 = c.delivered + acked_bytes;
+                    r_deliv0 = c.round_delivered + acked_bytes;
+                    r_lost0 = c.round_lost + if is_loss { MSS } else { 0 };
+                    r_ecn0 = c.round_ecn + ecn_add;
+
+                    loss_trig = is_loss && r_lost0 * 50 > i64_max(c.round_delivered, MSS);
+                    bw_lo1 = if loss_trig {
+                        i64_max(MIN_PACING_RATE, i64_min(c.bw_lo, c.bw_hi.v0 * 70 / 100))
+                    } else { c.bw_lo };
+                    infl_hi1 = if loss_trig { i64_max(MIN_CWND, c.inflight_hi * 85 / 100) } else {
+                        c.inflight_hi
+                    };
+                    infl_lo1 = if is_ecn { i64_max(MIN_CWND, c.inflight_lo * 92 / 100) } else {
+                        c.inflight_lo
+                    };
+
+                    round_start = !is_loss && deliv1 >= c.next_round_delivered;
+                    round_cnt1 = if round_start { c.round_count + 1 } else { c.round_count };
+                    rounds_add = if round_start { 1 } else { 0 };
+                    next_rd1 = if round_start { deliv1 + i64_max(c.cwnd, MSS) } else {
+                        c.next_round_delivered
+                    };
+                    r_deliv1 = if round_start { 0 } else { r_deliv0 };
+                    r_lost1 = if round_start { 0 } else { r_lost0 };
+                    r_ecn1 = if round_start { 0 } else { r_ecn0 };
+
+                    rs_bw = if is_loss { 0 } else {
+                        i64_clamp(div_pos(acked_bytes * MILLION, dt), MIN_PACING_RATE, MAX_PACING_RATE)
+                    };
+                    bw_hi1 = if is_loss { c.bw_hi } else { minmax_update(c.bw_hi, round_cnt1, rs_bw) };
+                    bw_lat1 = if is_loss { c.bw_latest } else { i64_max(c.bw_latest, rs_bw) };
+
+                    eff_bw = i64_max(MIN_PACING_RATE, i64_min(bw_hi1.v0, bw_lo1));
+                    bdp = div_pos(eff_bw * min_rtt1, MILLION);
+
+                    st = step_bbr_state(
+                        c,
+                        now1,
+                        infl2,
+                        bdp,
+                        eff_bw,
+                        bw_hi1.v0,
+                        bw_lo1,
+                        infl_lo1,
+                        infl_hi1,
+                        bw_lat1,
+                        round_cnt1,
+                        round_start,
+                        r_deliv1,
+                        r_lost1,
+                        is_loss,
+                        is_ecn,
+                    );
+
+                    (pg1, cg1) = gains_for_state(st.state);
+                    pace1 = clamp_pos(eff_bw * pg1 * 99 / 10000, MIN_PACING_RATE, MAX_PACING_RATE);
+                    tc0 = bdp * cg1 / 100 + 3 * MSS;
+                    tc1 = if st.state != ST_STARTUP {
+                        i64_min(tc0, i64_min(st.inflight_hi, st.inflight_lo))
+                    } else { tc0 };
+                    cwnd1 = i64_clamp(tc1, MIN_CWND, MAX_CWND);
+
+                    inv_ok = if cwnd1 >= MIN_CWND
+                        && cwnd1 <= MAX_CWND
+                        && pace1 >= MIN_PACING_RATE
+                        && min_rtt1 > 0
+                        && bw_hi1.v0 >= bw_hi1.v1
+                        && bw_hi1.v1 >= bw_hi1.v2
+                        && bw_hi1.v2 >= 0
+                        && dq1.head < dq1.tail { 1 } else { 0 };
+
+                    h1 = if bitAnd(ev, 63) == 63 {
+                        fnv_step(
+                            fnv_step(fnv_step(fnv_step(fnv_step(s.h, st.state), eff_bw), pace1), cwnd1),
+                            min_rtt1,
+                        )
+                    } else { s.h };
+
+                    c' = BbrCore(
+                        state: st.state,
+                        cwnd: cwnd1,
+                        pacing_rate: pace1,
+                        pacing_gain: pg1,
+                        cwnd_gain: cg1,
+                        inflight: infl2,
+                        inflight_hi: st.inflight_hi,
+                        inflight_lo: st.inflight_lo,
+                        bw_lo: st.bw_lo,
+                        bw_latest: st.bw_latest,
+                        full_bw: st.full_bw,
+                        full_bw_cnt: st.full_bw_cnt,
+                        min_rtt_us: min_rtt1,
+                        min_rtt_stamp: min_rtt_st1,
+                        probe_rtt_last: st.probe_rtt_last,
+                        probe_rtt_done: st.probe_rtt_done,
+                        cycle_stamp_round: st.cycle_stamp_round,
+                        bw_probe_wait: st.bw_probe_wait,
+                        delivered: deliv1,
+                        next_round_delivered: next_rd1,
+                        round_count: round_cnt1,
+                        round_delivered: r_deliv1,
+                        round_lost: r_lost1,
+                        round_ecn: r_ecn1,
+                        now_us: now1,
+                        prev_delivered_us: now1,
+                        queue_bytes: q_next,
+                        rng: r2,
+                        bw_hi: bw_hi1,
+                    );
+                    dq' = dq1;
+                    s' = SimStats(
+                        total_events: s.total_events + 1,
+                        acked_pkts: s.acked_pkts + acked_add,
+                        lost_pkts: s.lost_pkts + lost_add,
+                        ecn_pkts: s.ecn_pkts + ecn_add,
+                        total_rounds: s.total_rounds + rounds_add,
+                        probe_bw_cycles: s.probe_bw_cycles + st.cyc_add,
+                        probe_rtt_entries: s.probe_rtt_entries + st.prtt_add,
+                        bw_sum_kbps: s.bw_sum_kbps + eff_bw / 1000,
+                        pacing_sum_kbps: s.pacing_sum_kbps + pace1 / 1000,
+                        cwnd_sum: s.cwnd_sum + cwnd1,
+                        last_min_rtt_us: min_rtt1,
+                        verify_ok: s.verify_ok + inv_ok,
+                        err_count: s.err_count,
+                        h: h1,
+                    );
+                },
+            };
+        };
+    };
+    hf = fnv_step(
+        fnv_step(fnv_step(fnv_step(res.s.h, res.c.bw_hi.v0), res.c.min_rtt_us), res.c.round_count),
+        res.c.cwnd,
+    );
+    SimStats(
+        total_events: res.s.total_events,
+        acked_pkts: res.s.acked_pkts,
+        lost_pkts: res.s.lost_pkts,
+        ecn_pkts: res.s.ecn_pkts,
+        total_rounds: res.s.total_rounds,
+        probe_bw_cycles: res.s.probe_bw_cycles,
+        probe_rtt_entries: res.s.probe_rtt_entries,
+        bw_sum_kbps: res.s.bw_sum_kbps,
+        pacing_sum_kbps: res.s.pacing_sum_kbps,
+        cwnd_sum: res.s.cwnd_sum,
+        last_min_rtt_us: res.s.last_min_rtt_us,
+        verify_ok: res.s.verify_ok,
+        err_count: res.s.err_count,
+        h: hf,
+    )
+}
+
+local run_bench(scale: int[> 0]) -> (Utf8String, bool) {
+    n_epochs = scale * EPOCHS_PER_SCALE;
+    st = loop ep {
+        initial .acc = SimStats();
+        while ep < n_epochs;
+        acc' = run_epoch(ep, acc);
+    }.acc;
+    h0 = fnv_step(fnv_step(st.h, st.total_events), st.acked_pkts);
+    h1 = fnv_step(fnv_step(fnv_step(h0, st.lost_pkts), st.ecn_pkts), st.total_rounds);
+    h2 = fnv_step(fnv_step(h1, st.probe_bw_cycles), st.probe_rtt_entries);
+    hf = fnv_step(fnv_step(fnv_step(h2, st.bw_sum_kbps), st.pacing_sum_kbps), st.cwnd_sum);
+    expected = n_epochs * EVENTS_PER_EPOCH;
+    ok = st.err_count == 0 && st.total_events == expected && st.verify_ok == expected;
+    out = "net_clevernet_bbr_pacing_sim scale=${scale} epochs=${n_epochs}"
+        ++ " events=${st.total_events} acked=${st.acked_pkts} lost=${st.lost_pkts}"
+        ++ " ecn=${st.ecn_pkts} rounds=${st.total_rounds}"
+        ++ " probe_bw_cycles=${st.probe_bw_cycles} probe_rtt_entries=${st.probe_rtt_entries}"
+        ++ " bw_sum_kbps=${st.bw_sum_kbps} pacing_sum_kbps=${st.pacing_sum_kbps}"
+        ++ " cwnd_sum=${st.cwnd_sum} min_rtt_us=${st.last_min_rtt_us}"
+        ++ " verify_ok=${st.verify_ok}/${expected}"
+        ++ " checksum=${u32_hex(hf.hi) ++ u32_hex(hf.lo)}\n";
+    (out, ok)
+}
+
+/// CLI entrypoint for the CleverNet BBRv3 congestion control & pacing simulator benchmark.
+main(m: MainArgs) -> int {
+    scale = parse_cli_scale(m.args);
+    (out, ok) = run_bench(scale);
+    m.stdout <- out;
+    if ok { 0 } else { 1 }
+}

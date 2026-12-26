@@ -1,0 +1,802 @@
+//! Deterministic Winograd F(2x2, 3x3) Minimal-Filtering 2D Convolution Lowered via Cache-Blocked Tile GEMM
+//! over IEEE-754 f64 (Pure Zed).
+//!
+//! Expected complexity class: O(n) in CLI scale factor (`scale=1` -> 4 batches, `scale=8` -> 32 batches).
+//!
+//! Implements:
+//!   1. Exact Lavin & Gray Winograd F(2x2, 3x3) filter transform `U = G * g * G^T` (16 spectral planes).
+//!   2. Exact Winograd F(2x2, 3x3) input tile transform `V = B^T * d * B` over 4x4 overlapping patches.
+//!   3. 16 batched cache-blocked tile GEMMs `M^(s) = U^(s) * V^(s)` with 8x8x8 tiling and L1-resident
+//!      transposed B-panel packing (2.25x fewer multiply-adds than direct 3x3 convolution).
+//!   4. Exact Winograd output inverse transform `Y = A^T * M * A` scattering 2x2 output tiles.
+//!   5. Direct 3x3 convolution reference verification + split-limb 64-bit FNV-1a checksum matching
+//!      `linalg_winograd_block_gemm.c` bit-for-bit with zero silent fallback helpers and zero leaks under
+//!      `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1`.
+
+PortCaps = [];
+
+local CIN: int[> 0] = 32;
+
+local COUT: int[> 0] = 32;
+
+local HOUT: int[> 0] = 16;
+
+local WOUT: int[> 0] = 16;
+
+local HIN: int[> 0] = 18;
+
+local WIN: int[> 0] = 18;
+
+local TH: int[> 0] = 8;
+
+local TW: int[> 0] = 8;
+
+local PTILES: int[> 0] = 64;
+
+local SPEC_PLANES: int[> 0] = 16;
+
+local TILE_M: int[> 0] = 8;
+
+local TILE_K: int[> 0] = 8;
+
+local TILE_N: int[> 0] = 8;
+
+local BATCHES_PER_SCALE: int[> 0] = 4;
+
+local CHECK_POINTS: int[> 0] = 128;
+
+local LCG_MASK: int = 2147483647;
+
+local U32_MASK: int = 4294967295;
+
+local ERR_TOL: f64 = 1.0e-9;
+
+/// Split-limb 64-bit FNV-1a digest state.
+struct Hash64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// Reusable scratch buffers for the Winograd pipeline.
+struct WinoBufs { x: [f64], w: [f64], u: [f64], v: [f64], m: [f64], y: [f64], bp: [f64] }
+
+/// Accumulated verification summary across batches.
+struct BenchRes {
+    fnv: Hash64 = Hash64(),
+    total_sum: f64 = 0.0,
+    max_abs: f64 = 0.0,
+    max_err: f64 = 0.0,
+    wino_muls: int = 0,
+    direct_muls: int = 0,
+}
+
+local fabs_d(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
+
+local round_i64(x: f64) -> int = if x >= 0.0 { int(x + 0.5) } else { int(x - 0.5) };
+
+local lcg_next(s: int) -> int = bitAnd(bitAnd(s, LCG_MASK) * 1103515245 + 12345, LCG_MASK);
+
+local zeros_f64(n: int[> 0]) -> [f64] = for _i in 0..<n { 0.0 };
+
+local fnv64_i64(h: Hash64, v: int) -> Hash64 {
+    r = loop k {
+        initial .hi = h.hi;
+        initial .lo = h.lo;
+        while k < 8;
+        x = bitXor(lo, bitAnd(shr(v, k * 8), 255));
+        p = x * 435;
+        nhi = bitAnd(hi * 435 + bitAnd(x, 16777215) * 256 + shr(p, 32), U32_MASK);
+        (hi', lo') = (nhi, bitAnd(p, U32_MASK));
+    };
+    Hash64(hi: r.hi, lo: r.lo)
+}
+
+local hex_digit(nib: int) -> Utf8String = match nib {
+    0 -> "0",
+    1 -> "1",
+    2 -> "2",
+    3 -> "3",
+    4 -> "4",
+    5 -> "5",
+    6 -> "6",
+    7 -> "7",
+    8 -> "8",
+    9 -> "9",
+    10 -> "a",
+    11 -> "b",
+    12 -> "c",
+    13 -> "d",
+    14 -> "e",
+    _ -> "f",
+};
+
+local u32_hex(v: int) -> Utf8String = loop i {
+    initial .s = "";
+    while i < 8;
+    nib = bitAnd(shr(v, (7 - i) * 4), 15);
+    s' = s ++ hex_digit(nib);
+}.s;
+
+local parse_scale_arg(s: Utf8String, def_val: int[> 0]) -> int[> 0] {
+    r = loop i {
+        initial .acc = 0;
+        initial .ok = s.byte_len > 0;
+        while i < s.byte_len && ok;
+        b = bitAnd(s.byte_at(i), 255) - 48;
+        (acc', ok') = if b >= 0 && b <= 9 && acc <= 100 { (acc * 10 + b, true) } else { (acc, false) };
+    };
+    if r.ok && r.acc >= 1 && r.acc <= 64 { r.acc } else { def_val }
+}
+
+local parse_scale_args(args: [Utf8String]) -> int[> 0] {
+    found = loop i {
+        initial .val = 0;
+        while i < args.len && val == 0;
+        a = args[i];
+        if i >= 1 && a == "--scale" && i + 1 < args.len {
+            val' = parse_scale_arg(args[i + 1], 1);
+        };
+    }.val;
+    if found >= 1 { found } else if args.len > 1 { parse_scale_arg(args[1], 1) } else { 1 }
+}
+
+local fill_seeded_f64(buf_in: [f64], seed_in: int) -> ([f64], int) {
+    r = loop i {
+        initial .buf = buf_in;
+        initial .s = seed_in;
+        while i < buf.len;
+        ns = lcg_next(s);
+        s' = ns;
+        buf' = buf.set(i, f64(ns mod 31 - 15) * 0.0625);
+    };
+    (r.buf, r.s)
+}
+
+/// Writes one 4-element Winograd spectral row into `u` across 4 consecutive spectral planes.
+local store_u_row(
+    u_in: [f64],
+    plane_base: int,
+    plane_stride: int[> 0],
+    dst: int,
+    t0: f64,
+    t1: f64,
+    t2: f64,
+) -> [f64] | #outOfBounds {
+    u0 = u_in.set(plane_base * plane_stride + dst, t0)
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    u1 = u0.set((plane_base + 1) * plane_stride + dst, 0.5 * (t0 + t1 + t2))
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    u2 = u1.set((plane_base + 2) * plane_stride + dst, 0.5 * (t0 - t1 + t2))
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    u2.set((plane_base + 3) * plane_stride + dst, t2)
+}
+
+/// Stage 1: Winograd F(2x2, 3x3) filter transform `U = G * g * G^T`.
+local winograd_transform_filters(w: [f64], u_in: [f64]) -> [f64] | #outOfBounds {
+    plane_stride: int[> 0] = COUT * CIN;
+    loop co {
+        initial .u = u_in;
+        while co < COUT;
+        u' = loop ci {
+            initial .uc = u;
+            while ci < CIN;
+            gb = (co * CIN + ci) * 9;
+            g00 = w[gb + 0]
+                else #outOfBounds -> {
+                    return #outOfBounds;
+                };
+            g01 = w[gb + 1]
+                else #outOfBounds -> {
+                    return #outOfBounds;
+                };
+            g02 = w[gb + 2]
+                else #outOfBounds -> {
+                    return #outOfBounds;
+                };
+            g10 = w[gb + 3]
+                else #outOfBounds -> {
+                    return #outOfBounds;
+                };
+            g11 = w[gb + 4]
+                else #outOfBounds -> {
+                    return #outOfBounds;
+                };
+            g12 = w[gb + 5]
+                else #outOfBounds -> {
+                    return #outOfBounds;
+                };
+            g20 = w[gb + 6]
+                else #outOfBounds -> {
+                    return #outOfBounds;
+                };
+            g21 = w[gb + 7]
+                else #outOfBounds -> {
+                    return #outOfBounds;
+                };
+            g22 = w[gb + 8]
+                else #outOfBounds -> {
+                    return #outOfBounds;
+                };
+            dst = co * CIN + ci;
+            u1 = store_u_row(uc, 0, plane_stride, dst, g00, g01, g02)
+                else #outOfBounds -> {
+                    return #outOfBounds;
+                };
+            u2 = store_u_row(
+                u1,
+                4,
+                plane_stride,
+                dst,
+                0.5 * (g00 + g10 + g20),
+                0.5 * (g01 + g11 + g21),
+                0.5 * (g02 + g12 + g22),
+            )
+                else #outOfBounds -> {
+                    return #outOfBounds;
+                };
+            u3 = store_u_row(
+                u2,
+                8,
+                plane_stride,
+                dst,
+                0.5 * (g00 - g10 + g20),
+                0.5 * (g01 - g11 + g21),
+                0.5 * (g02 - g12 + g22),
+            )
+                else #outOfBounds -> {
+                    return #outOfBounds;
+                };
+            uc' = store_u_row(u3, 12, plane_stride, dst, g20, g21, g22)
+                else #outOfBounds -> {
+                    return #outOfBounds;
+                };
+        }.uc;
+    }.u
+}
+
+/// Writes one 4-element Winograd transformed input row into `v` across 4 consecutive spectral planes.
+local store_v_row(
+    v_in: [f64],
+    plane_base: int,
+    plane_stride: int[> 0],
+    dst: int,
+    t0: f64,
+    t1: f64,
+    t2: f64,
+    t3: f64,
+) -> [f64] | #outOfBounds {
+    v0 = v_in.set(plane_base * plane_stride + dst, t0 - t2)
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    v1 = v0.set((plane_base + 1) * plane_stride + dst, t1 + t2)
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    v2 = v1.set((plane_base + 2) * plane_stride + dst, t2 - t1)
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    v2.set((plane_base + 3) * plane_stride + dst, t1 - t3)
+}
+
+/// Transforms a single 4x4 input patch `(ci, th, tw)` into 16 spectral slots in `v`.
+local transform_one_input_tile(
+    x: [f64],
+    v_in: [f64],
+    ci: int,
+    th: int,
+    tw: int,
+    plane_stride: int[> 0],
+) -> [f64] | #outOfBounds {
+    ch_base = ci * HIN * WIN;
+    r0 = th * 2;
+    c0 = tw * 2;
+    b0 = ch_base + r0 * WIN + c0;
+    b1 = ch_base + (r0 + 1) * WIN + c0;
+    b2 = ch_base + (r0 + 2) * WIN + c0;
+    b3 = ch_base + (r0 + 3) * WIN + c0;
+    d00 = x[b0 + 0]
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    d01 = x[b0 + 1]
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    d02 = x[b0 + 2]
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    d03 = x[b0 + 3]
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    d10 = x[b1 + 0]
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    d11 = x[b1 + 1]
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    d12 = x[b1 + 2]
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    d13 = x[b1 + 3]
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    d20 = x[b2 + 0]
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    d21 = x[b2 + 1]
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    d22 = x[b2 + 2]
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    d23 = x[b2 + 3]
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    d30 = x[b3 + 0]
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    d31 = x[b3 + 1]
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    d32 = x[b3 + 2]
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    d33 = x[b3 + 3]
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    dst = ci * PTILES + th * TW + tw;
+    v1 = store_v_row(v_in, 0, plane_stride, dst, d00 - d20, d01 - d21, d02 - d22, d03 - d23)
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    v2 = store_v_row(v1, 4, plane_stride, dst, d10 + d20, d11 + d21, d12 + d22, d13 + d23)
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    v3 = store_v_row(v2, 8, plane_stride, dst, d20 - d10, d21 - d11, d22 - d12, d23 - d13)
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    store_v_row(v3, 12, plane_stride, dst, d10 - d30, d11 - d31, d12 - d32, d13 - d33)
+}
+
+/// Stage 2: Winograd F(2x2, 3x3) input tile transform `V = B^T * d * B`.
+local winograd_transform_inputs(x: [f64], v_in: [f64]) -> [f64] | #outOfBounds {
+    plane_stride: int[> 0] = CIN * PTILES;
+    loop ci {
+        initial .v = v_in;
+        while ci < CIN;
+        v' = loop th {
+            initial .vh = v;
+            while th < TH;
+            vh' = loop tw {
+                initial .vw = vh;
+                while tw < TW;
+                vw' = transform_one_input_tile(x, vw, ci, th, tw, plane_stride)
+                    else #outOfBounds -> {
+                        return #outOfBounds;
+                    };
+            }.vw;
+        }.vh;
+    }.v
+}
+
+/// Packs one `TILE_K x TILE_N` transposed B-panel from `v` into L1-resident `bp`.
+local pack_v_panel(v: [f64], bp_in: [f64], v_base: int, n0: int, k0: int) -> [f64] | #outOfBounds {
+    loop dn {
+        initial .bp = bp_in;
+        while dn < TILE_N;
+        bp' = loop dk {
+            initial .bpk = bp;
+            while dk < TILE_K;
+            val = v[v_base + (k0 + dk) * PTILES + (n0 + dn)]
+                else #outOfBounds -> {
+                    return #outOfBounds;
+                };
+            bpk' = bpk.set(dn * TILE_K + dk, val)
+                else #outOfBounds -> {
+                    return #outOfBounds;
+                };
+        }.bpk;
+    }.bp
+}
+
+/// Executes one `TILE_M x TILE_N x TILE_K` micro-tile GEMM accumulation into `m`.
+local gemm_micro_tile(
+    u: [f64],
+    bp: [f64],
+    m_in: [f64],
+    u_base: int,
+    m_base: int,
+    m0: int,
+    n0: int,
+    k0: int,
+) -> [f64] | #outOfBounds {
+    loop dm {
+        initial .m = m_in;
+        while dm < TILE_M;
+        u_row = u_base + (m0 + dm) * CIN + k0;
+        m_row = m_base + (m0 + dm) * PTILES + n0;
+        m' = loop dn {
+            initial .mn = m;
+            while dn < TILE_N;
+            b_row = dn * TILE_K;
+            cur = mn[m_row + dn]
+                else #outOfBounds -> {
+                    return #outOfBounds;
+                };
+            acc = loop dk {
+                initial .s = cur;
+                while dk < TILE_K;
+                uv = u[u_row + dk]
+                    else #outOfBounds -> {
+                        return #outOfBounds;
+                    };
+                bv = bp[b_row + dk]
+                    else #outOfBounds -> {
+                        return #outOfBounds;
+                    };
+                s' = s + uv * bv;
+            }.s;
+            mn' = mn.set(m_row + dn, acc)
+                else #outOfBounds -> {
+                    return #outOfBounds;
+                };
+        }.mn;
+    }.m
+}
+
+/// Stage 3: 16 batched cache-blocked tile GEMMs `M^(s) = U^(s) * V^(s)`.
+local winograd_blocked_gemm(u: [f64], v: [f64], m_in: [f64], bp_in: [f64]) -> ([f64], [f64]) | #outOfBounds {
+    m_zero = loop i {
+        initial .mz = m_in;
+        while i < mz.len;
+        mz' = mz.set(i, 0.0);
+    }.mz;
+    u_plane = COUT * CIN;
+    v_plane = CIN * PTILES;
+    m_plane = COUT * PTILES;
+    res = loop s {
+        initial .m = m_zero;
+        initial .bp = bp_in;
+        while s < SPEC_PLANES;
+        u_base = s * u_plane;
+        v_base = s * v_plane;
+        m_base = s * m_plane;
+        sn = loop nb {
+            initial .mn = m;
+            initial .bpn = bp;
+            while nb * TILE_N < PTILES;
+            n0 = nb * TILE_N;
+            sk = loop kb {
+                initial .mk = mn;
+                initial .bpk = bpn;
+                while kb * TILE_K < CIN;
+                k0 = kb * TILE_K;
+                bp1 = pack_v_panel(v, bpk, v_base, n0, k0)
+                    else #outOfBounds -> {
+                        return #outOfBounds;
+                    };
+                mk' = loop mb {
+                    initial .mm = mk;
+                    while mb * TILE_M < COUT;
+                    m0 = mb * TILE_M;
+                    mm' = gemm_micro_tile(u, bp1, mm, u_base, m_base, m0, n0, k0)
+                        else #outOfBounds -> {
+                            return #outOfBounds;
+                        };
+                }.mm;
+                bpk' = bp1;
+            };
+            (mn', bpn') = (sk.mk, sk.bpk);
+        };
+        (m', bp') = (sn.mn, sn.bpn);
+    };
+    (res.m, res.bp)
+}
+
+/// Inverse-transforms one 4x4 spectral tile `(co, th, tw)` into a 2x2 output block in `y`.
+local inverse_one_output_tile(m: [f64], y_in: [f64], co: int, th: int, tw: int, m_plane: int[> 0]) -> [f64]
+    | #outOfBounds {
+    idx = co * PTILES + th * TW + tw;
+    m00 = m[0 * m_plane + idx]
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    m01 = m[1 * m_plane + idx]
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    m02 = m[2 * m_plane + idx]
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    m03 = m[3 * m_plane + idx]
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    m10 = m[4 * m_plane + idx]
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    m11 = m[5 * m_plane + idx]
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    m12 = m[6 * m_plane + idx]
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    m13 = m[7 * m_plane + idx]
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    m20 = m[8 * m_plane + idx]
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    m21 = m[9 * m_plane + idx]
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    m22 = m[10 * m_plane + idx]
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    m23 = m[11 * m_plane + idx]
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    m30 = m[12 * m_plane + idx]
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    m31 = m[13 * m_plane + idx]
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    m32 = m[14 * m_plane + idx]
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    m33 = m[15 * m_plane + idx]
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    t00 = m00 + m10 + m20;
+    t01 = m01 + m11 + m21;
+    t02 = m02 + m12 + m22;
+    t03 = m03 + m13 + m23;
+    t10 = m10 - m20 - m30;
+    t11 = m11 - m21 - m31;
+    t12 = m12 - m22 - m32;
+    t13 = m13 - m23 - m33;
+    yb = co * HOUT * WOUT;
+    r0 = th * 2;
+    c0 = tw * 2;
+    y1 = y_in.set(yb + r0 * WOUT + c0, t00 + t01 + t02)
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    y2 = y1.set(yb + r0 * WOUT + c0 + 1, t01 - t02 - t03)
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    y3 = y2.set(yb + (r0 + 1) * WOUT + c0, t10 + t11 + t12)
+        else #outOfBounds -> {
+            return #outOfBounds;
+        };
+    y3.set(yb + (r0 + 1) * WOUT + c0 + 1, t11 - t12 - t13)
+}
+
+/// Stage 4: Winograd F(2x2, 3x3) output inverse transform `Y = A^T * M * A`.
+local winograd_transform_outputs(m: [f64], y_in: [f64]) -> [f64] | #outOfBounds {
+    m_plane: int[> 0] = COUT * PTILES;
+    loop co {
+        initial .y = y_in;
+        while co < COUT;
+        y' = loop th {
+            initial .yh = y;
+            while th < TH;
+            yh' = loop tw {
+                initial .yw = yh;
+                while tw < TW;
+                yw' = inverse_one_output_tile(m, yw, co, th, tw, m_plane)
+                    else #outOfBounds -> {
+                        return #outOfBounds;
+                    };
+            }.yw;
+        }.yh;
+    }.y
+}
+
+/// Direct 3x3 convolution reference for a single output coordinate `(co, oh, ow)`.
+local direct_conv3x3_point(x: [f64], w: [f64], co: int, oh: int, ow: int) -> f64 | #outOfBounds {
+    in_ch_stride = HIN * WIN;
+    loop ci {
+        initial .acc = 0.0;
+        while ci < CIN;
+        xb = ci * in_ch_stride;
+        gb = (co * CIN + ci) * 9;
+        acc' = loop kr {
+            initial .a = acc;
+            while kr < 3;
+            xr = xb + (oh + kr) * WIN + ow;
+            gr = gb + kr * 3;
+            x0 = x[xr + 0]
+                else #outOfBounds -> {
+                    return #outOfBounds;
+                };
+            x1 = x[xr + 1]
+                else #outOfBounds -> {
+                    return #outOfBounds;
+                };
+            x2 = x[xr + 2]
+                else #outOfBounds -> {
+                    return #outOfBounds;
+                };
+            g0 = w[gr + 0]
+                else #outOfBounds -> {
+                    return #outOfBounds;
+                };
+            g1 = w[gr + 1]
+                else #outOfBounds -> {
+                    return #outOfBounds;
+                };
+            g2 = w[gr + 2]
+                else #outOfBounds -> {
+                    return #outOfBounds;
+                };
+            a' = a + x0 * g0 + x1 * g1 + x2 * g2;
+        }.a;
+    }.acc
+}
+
+/// Verifies `CHECK_POINTS` deterministic output coordinates against direct 3x3 convolution.
+local verify_batch_points(
+    x: [f64],
+    w: [f64],
+    y: [f64],
+    bi: int,
+    y_len: int[> 0],
+    hw_out: int[> 0],
+    prev_err: f64,
+) -> f64 | #outOfBounds {
+    loop ci_chk {
+        initial .me = prev_err;
+        while ci_chk < CHECK_POINTS;
+        idx = (bi * 97 + ci_chk * 67) mod y_len;
+        co = idx div hw_out;
+        rem = idx mod hw_out;
+        oh = rem div WOUT;
+        ow = rem mod WOUT;
+        ref_v = direct_conv3x3_point(x, w, co, oh, ow)
+            else #outOfBounds -> {
+                return #outOfBounds;
+            };
+        yv = y[idx]
+            else #outOfBounds -> {
+                return #outOfBounds;
+            };
+        err = fabs_d(yv - ref_v);
+        me' = if err > me { err } else { me };
+    }.me
+}
+
+/// Runs `batches` full Winograd F(2x2, 3x3) blocked-GEMM iterations and returns accumulated metrics.
+local run_suite(batches: int[> 0]) -> BenchRes | #outOfBounds {
+    y_len: int[> 0] = COUT * HOUT * WOUT;
+    hw_out: int[> 0] = HOUT * WOUT;
+    wino_per = SPEC_PLANES * COUT * CIN * PTILES;
+    direct_per = 9 * COUT * CIN * HOUT * WOUT;
+    bufs0 = WinoBufs(
+        x: zeros_f64(CIN * HIN * WIN),
+        w: zeros_f64(COUT * CIN * 9),
+        u: zeros_f64(SPEC_PLANES * COUT * CIN),
+        v: zeros_f64(SPEC_PLANES * CIN * PTILES),
+        m: zeros_f64(SPEC_PLANES * COUT * PTILES),
+        y: zeros_f64(y_len),
+        bp: zeros_f64(TILE_N * TILE_K),
+    );
+    st = loop bi {
+        initial .bufs = bufs0;
+        initial .h = Hash64();
+        initial .sum_y = 0.0;
+        initial .max_abs = 0.0;
+        initial .max_err = 0.0;
+        initial .wino_muls = 0;
+        initial .direct_muls = 0;
+        while bi < batches;
+        s0 = lcg_next(bitAnd(135792468 + bi * 104729, LCG_MASK));
+        (x1, s1) = fill_seeded_f64(bufs.x, s0);
+        (w1, _s2) = fill_seeded_f64(bufs.w, s1);
+        u1 = winograd_transform_filters(w1, bufs.u)
+            else #outOfBounds -> {
+                return #outOfBounds;
+            };
+        v1 = winograd_transform_inputs(x1, bufs.v)
+            else #outOfBounds -> {
+                return #outOfBounds;
+            };
+        (m1, bp1) = winograd_blocked_gemm(u1, v1, bufs.m, bufs.bp)
+            else #outOfBounds -> {
+                return #outOfBounds;
+            };
+        y1 = winograd_transform_outputs(m1, bufs.y)
+            else #outOfBounds -> {
+                return #outOfBounds;
+            };
+        me1 = verify_batch_points(x1, w1, y1, bi, y_len, hw_out, max_err)
+            else #outOfBounds -> {
+                return #outOfBounds;
+            };
+        scan = loop i {
+            initial .sy = sum_y;
+            initial .ma = max_abs;
+            initial .hh = h;
+            while i < y1.len;
+            yv = y1[i];
+            sy' = sy + yv;
+            av = fabs_d(yv);
+            ma' = if av > ma { av } else { ma };
+            hh' = fnv64_i64(hh, round_i64(yv * 1024.0));
+        };
+        bufs' = WinoBufs(x: x1, w: w1, u: u1, v: v1, m: m1, y: y1, bp: bp1);
+        h' = scan.hh;
+        sum_y' = scan.sy;
+        max_abs' = scan.ma;
+        max_err' = me1;
+        wino_muls' = wino_muls + wino_per;
+        direct_muls' = direct_muls + direct_per;
+    };
+    BenchRes(
+        fnv: st.h,
+        total_sum: st.sum_y,
+        max_abs: st.max_abs,
+        max_err: st.max_err,
+        wino_muls: st.wino_muls,
+        direct_muls: st.direct_muls,
+    )
+}
+
+/// CLI entrypoint for the Winograd F(2x2, 3x3) blocked tile GEMM benchmark.
+main(m: MainArgs) -> int {
+    scale = parse_scale_args(m.args);
+    batches: int[> 0] = BATCHES_PER_SCALE * scale;
+    res = run_suite(batches)
+        else #outOfBounds -> {
+            return 1;
+        };
+    sum_e6 = round_i64(res.total_sum * 1.0e6);
+    max_abs_e6 = round_i64(res.max_abs * 1.0e6);
+    max_err_e15 = round_i64(res.max_err * 1.0e15);
+    h1 = fnv64_i64(fnv64_i64(fnv64_i64(res.fnv, sum_e6), max_abs_e6), max_err_e15);
+    h2 = fnv64_i64(fnv64_i64(h1, res.wino_muls), res.direct_muls);
+    ok = res.max_err < ERR_TOL && res.wino_muls < res.direct_muls;
+    ok_i = if ok { 1 } else { 0 };
+    m.stdout <- "linalg_winograd_block_gemm scale=${scale} batches=${batches} cin=${CIN} cout=${COUT}"
+        ++ " hout=${HOUT} wout=${WOUT} tile=${TILE_M} wino_muls=${res.wino_muls}"
+        ++ " direct_muls=${res.direct_muls} sum_e6=${sum_e6} max_abs_e6=${max_abs_e6}"
+        ++ " max_err_e15=${max_err_e15} ok=${ok_i}"
+        ++ " checksum=${u32_hex(h2.hi) ++ u32_hex(h2.lo)}\n";
+    if ok { 0 } else { 1 }
+}

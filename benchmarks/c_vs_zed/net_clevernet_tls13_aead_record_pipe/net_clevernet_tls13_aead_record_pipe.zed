@@ -1,0 +1,751 @@
+//! CleverNet TLS 1.3 Record Framing + ChaCha20-Poly1305 AEAD Encrypt/Decrypt
+//! + Sequence-Number Nonce Pipeline Benchmark (Pure Zed).
+//!
+//! Implements RFC 8446 TLS 1.3 record framing (`TLSInnerPlaintext` with content type and zero padding, 5-byte
+//! `TLSCiphertext` outer header AAD, per-record sequence-number XOR nonce construction, periodic `KeyUpdate`
+//! traffic key/IV epoch rotation with sequence-number reset) paired with exact RFC 8439 ChaCha20-Poly1305
+//! AEAD (20-round 32-bit ChaCha20 keystream + portable 5x26-bit Poly1305 MAC with constant-time conditional
+//! reduction mod `2^130 - 5` and constant-time tag verification).
+//!
+//! Bit-exact parity with C99 (`net_clevernet_tls13_aead_record_pipe.c`).
+
+PortCaps = [];
+
+local RECORDS_PER_SCALE: int[1..] = 4096;
+
+local RECORDS_PER_EPOCH: int[1..] = 1024;
+
+local EPOCHS_PER_SCALE: int[1..] = 4;
+
+local DEN_321: int[1..] = 321;
+
+local MAX_INNER: int = 400;
+
+local MAX_WIRE: int = 421;
+
+local HDR_LEN: int = 5;
+
+local TAG_LEN: int = 16;
+
+local TLS_CT_ALERT: int = 21;
+
+local TLS_CT_HANDSHAKE: int = 22;
+
+local TLS_CT_APPDATA: int = 23;
+
+local TLS_LEGACY_MAJOR: int = 3;
+
+local TLS_LEGACY_MINOR: int = 3;
+
+local M32: int = 4294967295;
+
+local M27: int = 134217727;
+
+local M26: int = 67108863;
+
+local POLY_HIBIT: int = 16777216;
+
+local HEX_DIGITS: [Utf8String] = [
+    "0",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "a",
+    "b",
+    "c",
+    "d",
+    "e",
+    "f",
+];
+
+/// Split-32 unsigned 64-bit FNV-1a accumulator.
+struct Hash64 { hi: int = 3421674724, lo: int = 2216829733 }
+
+/// Traffic key and static 12-byte IV pair for one TLS 1.3 epoch.
+struct KeyPair { key: [int] = [], iv: [int] = [] }
+
+/// Reusable scratch buffers for zero-copy record processing.
+struct PipeBufs {
+    plain: [int] = [],
+    inner: [int] = [],
+    wire: [int] = [],
+    dec: [int] = [],
+    nonce: [int] = [],
+    rx_nonce: [int] = [],
+    rx_tag: [int] = [],
+    bad_tag: [int] = [],
+    zeros32: [int] = [],
+    otk: [int] = [],
+    tail16: [int] = [],
+    lens16: [int] = [],
+    ks64: [int] = [],
+}
+
+/// Cumulative telemetry counters and FNV-1a digest for the record pipeline.
+struct PipeStats {
+    plain_bytes: int = 0,
+    wire_bytes: int = 0,
+    app_recs: int = 0,
+    hs_recs: int = 0,
+    alert_recs: int = 0,
+    tag_ok: int = 0,
+    plain_ok: int = 0,
+    tamper_tested: int = 0,
+    tamper_rej: int = 0,
+    h: Hash64 = Hash64(),
+}
+
+/// Complete mutable pipeline state threaded across all records.
+struct PipeState {
+    kp: KeyPair = KeyPair(),
+    bufs: PipeBufs = PipeBufs(),
+    st: PipeStats = PipeStats(),
+    ep: int = 0,
+    seq: int = 0,
+    rng: int = 135792468,
+}
+
+/// 5x26-bit Poly1305 accumulator limbs.
+struct PolyAcc { h0: int = 0, h1: int = 0, h2: int = 0, h3: int = 0, h4: int = 0 }
+
+/// Clamped 5x26-bit Poly1305 key limbs.
+struct PolyKey { r0: int = 0, r1: int = 0, r2: int = 0, r3: int = 0, r4: int = 0 }
+
+local gb(a: [int], i: int) -> int = if i >= 0 && i < a.len { bitAnd(a[i], 255) } else { 0 };
+
+local si(a: [int], i: int, v: int) -> [int] = if i >= 0 && i < a.len { a.set(i, v) } else { a };
+
+local gs(a: [Utf8String], i: int) -> Utf8String = if i >= 0 && i < a.len { a[i] } else { "" };
+
+local zeros(n: int) -> [int] = for _i in 0..<n { 0 };
+
+local m27(x: int) -> int = bitAnd(x, M27);
+
+local m26(x: int) -> int = bitAnd(x, M26);
+
+local ct_sel(m: int, a: int, b: int) -> int = bitXor(a, bitAnd(m, bitXor(a, b)));
+
+local lcg_next(s: int) -> int = bitAnd(bitAnd(s, 2147483647) * 1103515245 + 12345, 2147483647);
+
+local fnv_step(h: Hash64, v: int) -> Hash64 {
+    xlo = bitXor(h.lo, bitAnd(v, M32));
+    xhi = bitXor(h.hi, bitAnd(shr(v, 32), M32));
+    plo = xlo * 435;
+    Hash64(hi: bitAnd(xhi * 435 + xlo * 256 + shr(plo, 32), M32), lo: bitAnd(plo, M32))
+}
+
+local hex_nib(n: int) -> Utf8String = if n >= 0 && n < HEX_DIGITS.len { HEX_DIGITS[n] } else { "0" };
+
+local u32_hex(v: int) -> Utf8String {
+    x = bitAnd(v, M32);
+    parts = for k in 0..<8 { hex_nib(bitAnd(shr(x, (7 - k) * 4), 15)) };
+    parts.concat("")
+}
+
+local le32(b: [int], off: int) -> int = bitOr(
+    bitOr(gb(b, off), shl(gb(b, off + 1), 8)),
+    bitOr(shl(gb(b, off + 2), 16), shl(gb(b, off + 3), 24)),
+);
+
+local store_le32(a: [int], off: int, v: int) -> [int] {
+    u = bitAnd(v, M32);
+    a1 = si(si(a, off, bitAnd(u, 255)), off + 1, bitAnd(shr(u, 8), 255));
+    si(si(a1, off + 2, bitAnd(shr(u, 16), 255)), off + 3, bitAnd(shr(u, 24), 255))
+}
+
+local xor_w(d: [int], src: [int], sp: int, dp: int, w: int) -> [int] {
+    u = bitAnd(w, M32);
+    d1 = si(d, dp, bitXor(gb(src, sp), bitAnd(u, 255)));
+    d2 = si(d1, dp + 1, bitXor(gb(src, sp + 1), bitAnd(shr(u, 8), 255)));
+    d3 = si(d2, dp + 2, bitXor(gb(src, sp + 2), bitAnd(shr(u, 16), 255)));
+    si(d3, dp + 3, bitXor(gb(src, sp + 3), bitAnd(shr(u, 24), 255)))
+}
+
+local xor4(d: [int], src: [int], sp: int, dp: int, w0: int, w1: int, w2: int, w3: int) -> [int] {
+    d2 = xor_w(xor_w(d, src, sp, dp, w0), src, sp + 4, dp + 4, w1);
+    xor_w(xor_w(d2, src, sp + 8, dp + 8, w2), src, sp + 12, dp + 12, w3)
+}
+
+local qr(a0: int, b0: int, c0: int, d0: int) -> (int, int, int, int) {
+    (ai, bi, ci, di) = (bitAnd(a0, M32), bitAnd(b0, M32), bitAnd(c0, M32), bitAnd(d0, M32));
+    a1 = bitAnd(ai + bi, M32);
+    xd1 = bitXor(di, a1);
+    d1 = bitOr(bitAnd(shl(xd1, 16), M32), shr(xd1, 16));
+    c1 = bitAnd(ci + d1, M32);
+    xb1 = bitXor(bi, c1);
+    b1 = bitOr(bitAnd(shl(xb1, 12), M32), shr(xb1, 20));
+    a2 = bitAnd(a1 + b1, M32);
+    xd2 = bitXor(d1, a2);
+    d2 = bitOr(bitAnd(shl(xd2, 8), M32), shr(xd2, 24));
+    c2 = bitAnd(c1 + d2, M32);
+    xb2 = bitXor(b1, c2);
+    (a2, bitOr(bitAnd(shl(xb2, 7), M32), shr(xb2, 25)), c2, d2)
+}
+
+local chacha20_xor_range(
+    key: [int],
+    counter: int,
+    nonce: [int],
+    src: [int],
+    src_off: int,
+    dst0: [int],
+    dst_off: int,
+    nlen: int,
+    ks0: [int],
+) -> ([int], [int]) {
+    (s0, s1, s2, s3) = (1634760805, 857760878, 2036477234, 1797285236);
+    (s4, s5, s6, s7) = (le32(key, 0), le32(key, 4), le32(key, 8), le32(key, 12));
+    (s8, s9, s10, s11) = (le32(key, 16), le32(key, 20), le32(key, 24), le32(key, 28));
+    (s13, s14, s15) = (le32(nonce, 0), le32(nonce, 4), le32(nonce, 8));
+    res = loop {
+        initial .off = 0;
+        initial .blk = bitAnd(counter, M32);
+        initial .dst = dst0;
+        initial .ks = ks0;
+        while off < nlen;
+        s12 = blk;
+        r = loop round {
+            initial .x0 = s0;
+            initial .x1 = s1;
+            initial .x2 = s2;
+            initial .x3 = s3;
+            initial .x4 = s4;
+            initial .x5 = s5;
+            initial .x6 = s6;
+            initial .x7 = s7;
+            initial .x8 = s8;
+            initial .x9 = s9;
+            initial .x10 = s10;
+            initial .x11 = s11;
+            initial .x12 = s12;
+            initial .x13 = s13;
+            initial .x14 = s14;
+            initial .x15 = s15;
+            while round < 10;
+            (a0, a4, a8, a12) = qr(x0, x4, x8, x12);
+            (a1, a5, a9, a13) = qr(x1, x5, x9, x13);
+            (a2, a6, a10, a14) = qr(x2, x6, x10, x14);
+            (a3, a7, a11, a15) = qr(x3, x7, x11, x15);
+            (b0, b5, b10, b15) = qr(a0, a5, a10, a15);
+            (b1, b6, b11, b12) = qr(a1, a6, a11, a12);
+            (b2, b7, b8, b13) = qr(a2, a7, a8, a13);
+            (b3, b4, b9, b14) = qr(a3, a4, a9, a14);
+            (x0', x1', x2', x3') = (b0, b1, b2, b3);
+            (x4', x5', x6', x7') = (b4, b5, b6, b7);
+            (x8', x9', x10', x11') = (b8, b9, b10, b11);
+            (x12', x13', x14', x15') = (b12, b13, b14, b15);
+        };
+        (w0, w1, w2, w3) = (
+            bitAnd(r.x0 + s0, M32),
+            bitAnd(r.x1 + s1, M32),
+            bitAnd(r.x2 + s2, M32),
+            bitAnd(r.x3 + s3, M32),
+        );
+        (w4, w5, w6, w7) = (
+            bitAnd(r.x4 + s4, M32),
+            bitAnd(r.x5 + s5, M32),
+            bitAnd(r.x6 + s6, M32),
+            bitAnd(r.x7 + s7, M32),
+        );
+        (w8, w9, w10, w11) = (
+            bitAnd(r.x8 + s8, M32),
+            bitAnd(r.x9 + s9, M32),
+            bitAnd(r.x10 + s10, M32),
+            bitAnd(r.x11 + s11, M32),
+        );
+        (w12, w13, w14, w15) = (
+            bitAnd(r.x12 + s12, M32),
+            bitAnd(r.x13 + s13, M32),
+            bitAnd(r.x14 + s14, M32),
+            bitAnd(r.x15 + s15, M32),
+        );
+        rem = nlen - off;
+        if rem >= 64 {
+            d1 = xor4(dst, src, src_off + off, dst_off + off, w0, w1, w2, w3);
+            d2 = xor4(d1, src, src_off + off + 16, dst_off + off + 16, w4, w5, w6, w7);
+            d3 = xor4(d2, src, src_off + off + 32, dst_off + off + 32, w8, w9, w10, w11);
+            dst' = xor4(d3, src, src_off + off + 48, dst_off + off + 48, w12, w13, w14, w15);
+            off' = off + 64;
+        } else {
+            k1 = store_le32(store_le32(store_le32(store_le32(ks, 0, w0), 4, w1), 8, w2), 12, w3);
+            k2 = store_le32(store_le32(store_le32(store_le32(k1, 16, w4), 20, w5), 24, w6), 28, w7);
+            k3 = store_le32(store_le32(store_le32(store_le32(k2, 32, w8), 36, w9), 40, w10), 44, w11);
+            k4 = store_le32(store_le32(store_le32(store_le32(k3, 48, w12), 52, w13), 56, w14), 60, w15);
+            dst' = loop i {
+                initial .d = dst;
+                while i < rem;
+                d' = si(d, dst_off + off + i, bitXor(gb(src, src_off + off + i), gb(k4, i)));
+            }.d;
+            ks' = k4;
+            off' = nlen;
+        };
+        blk' = bitAnd(blk + 1, M32);
+    };
+    (res.dst, res.ks)
+}
+
+local poly_key(otk: [int]) -> PolyKey {
+    (t0, t1, t2, t3) = (le32(otk, 0), le32(otk, 4), le32(otk, 8), le32(otk, 12));
+    r1 = bitAnd(bitOr(shr(t0, 26), shl(t1, 6)), 67108611);
+    r2 = bitAnd(bitOr(shr(t1, 20), shl(t2, 12)), 67092735);
+    r3 = bitAnd(bitOr(shr(t2, 14), shl(t3, 18)), 66076671);
+    PolyKey(r0: bitAnd(t0, 67108863), r1:, r2:, r3:, r4: bitAnd(shr(t3, 8), 1048575))
+}
+
+local poly_blocks_range(
+    rk: PolyKey,
+    h: PolyAcc,
+    data: [int],
+    data_off: int,
+    data_len: int,
+    hibit: int,
+) -> PolyAcc {
+    (r0, r1, r2, r3, r4) = (m26(rk.r0), m26(rk.r1), m26(rk.r2), m26(rk.r3), m26(rk.r4));
+    (s1, s2, s3, s4) = (r1 * 5, r2 * 5, r3 * 5, r4 * 5);
+    hb = bitAnd(hibit, POLY_HIBIT);
+    lp = loop {
+        initial .off = 0;
+        initial .h0 = m27(h.h0);
+        initial .h1 = m27(h.h1);
+        initial .h2 = m27(h.h2);
+        initial .h3 = m27(h.h3);
+        initial .h4 = m27(h.h4);
+        while off + 16 <= data_len;
+        p = data_off + off;
+        (b0, b1, b2, b3) = (le32(data, p), le32(data, p + 4), le32(data, p + 8), le32(data, p + 12));
+        a0 = h0 + m26(b0);
+        a1 = h1 + m26(bitOr(shr(b0, 26), shl(b1, 6)));
+        a2 = h2 + m26(bitOr(shr(b1, 20), shl(b2, 12)));
+        a3 = h3 + m26(bitOr(shr(b2, 14), shl(b3, 18)));
+        a4 = h4 + bitOr(shr(b3, 8), hb);
+        d0 = a0 * r0 + a1 * s4 + a2 * s3 + a3 * s2 + a4 * s1;
+        d1 = a0 * r1 + a1 * r0 + a2 * s4 + a3 * s3 + a4 * s2 + shr(d0, 26);
+        d2 = a0 * r2 + a1 * r1 + a2 * r0 + a3 * s4 + a4 * s3 + shr(d1, 26);
+        d3 = a0 * r3 + a1 * r2 + a2 * r1 + a3 * r0 + a4 * s4 + shr(d2, 26);
+        d4 = a0 * r4 + a1 * r3 + a2 * r2 + a3 * r1 + a4 * r0 + shr(d3, 26);
+        o0 = m26(d0) + shr(d4, 26) * 5;
+        (h0', h1', h2', h3', h4') = (m26(o0), m26(d1) + shr(o0, 26), m26(d2), m26(d3), m26(d4));
+        off' = off + 16;
+    };
+    PolyAcc(h0: lp.h0, h1: lp.h1, h2: lp.h2, h3: lp.h3, h4: lp.h4)
+}
+
+local poly_feed_pad16(rk: PolyKey, h: PolyAcc, data: [int], data_off: int, data_len: int, tail0: [int]) -> (
+    PolyAcc,
+    [int],
+) {
+    h1 = poly_blocks_range(rk, h, data, data_off, data_len, POLY_HIBIT);
+    rem = bitAnd(data_len, 15);
+    if rem == 0 { (h1, tail0) } else {
+        base = data_off + data_len - rem;
+        tail1 = loop i {
+            initial .t = tail0;
+            while i < 16;
+            t' = si(t, i, if i < rem { gb(data, base + i) } else { 0 });
+        }.t;
+        (poly_blocks_range(rk, h1, tail1, 0, 16, POLY_HIBIT), tail1)
+    }
+}
+
+local poly_finish(h: PolyAcc, otk: [int], tag0: [int], tag_off: int) -> [int] {
+    (a0, a1, a2, a3, a4) = (m27(h.h0), m27(h.h1), m27(h.h2), m27(h.h3), m27(h.h4));
+    t2 = a2 + shr(a1, 26);
+    t3 = a3 + shr(t2, 26);
+    t4 = a4 + shr(t3, 26);
+    t0 = a0 + shr(t4, 26) * 5;
+    t1 = m26(a1) + shr(t0, 26);
+    u2 = m26(t2) + shr(t1, 26);
+    u3 = m26(t3) + shr(u2, 26);
+    u4 = m26(t4) + shr(u3, 26);
+    (h0, h1, h2, h3, h4) = (m26(t0), m26(t1), m26(u2), m26(u3), u4);
+    g0 = h0 + 5;
+    g1 = h1 + shr(g0, 26);
+    g2 = h2 + shr(g1, 26);
+    g3 = h3 + shr(g2, 26);
+    g4 = h4 + shr(g3, 26);
+    m = shr(g4, 26) * M26;
+    (k0, k1, k2) = (ct_sel(m, h0, m26(g0)), ct_sel(m, h1, m26(g1)), ct_sel(m, h2, m26(g2)));
+    (k3, k4) = (ct_sel(m, h3, m26(g3)), ct_sel(m, h4, m26(g4)));
+    f0 = bitAnd(bitOr(k0, shl(k1, 26)), M32) + le32(otk, 16);
+    f1 = shr(f0, 32) + bitAnd(bitOr(shr(k1, 6), shl(k2, 20)), M32) + le32(otk, 20);
+    f2 = shr(f1, 32) + bitAnd(bitOr(shr(k2, 12), shl(k3, 14)), M32) + le32(otk, 24);
+    f3 = shr(f2, 32) + bitAnd(bitOr(shr(k3, 18), shl(k4, 8)), M32) + le32(otk, 28);
+    t_a = store_le32(store_le32(tag0, tag_off, f0), tag_off + 4, f1);
+    store_le32(store_le32(t_a, tag_off + 8, f2), tag_off + 12, f3)
+}
+
+local poly1305_aead_tag_range(
+    key: [int],
+    nonce: [int],
+    aad: [int],
+    aad_off: int,
+    aad_len: int,
+    ct: [int],
+    ct_off: int,
+    ct_len: int,
+    tag0: [int],
+    tag_off: int,
+    zeros32: [int],
+    otk0: [int],
+    tail0: [int],
+    lens0: [int],
+    ks0: [int],
+) -> ([int], [int], [int], [int], [int]) {
+    (otk1, ks1) = chacha20_xor_range(key, 0, nonce, zeros32, 0, otk0, 0, 32, ks0);
+    rk = poly_key(otk1);
+    (h1, tail1) = poly_feed_pad16(rk, PolyAcc(), aad, aad_off, aad_len, tail0);
+    (h2, tail2) = poly_feed_pad16(rk, h1, ct, ct_off, ct_len, tail1);
+    lens1 = store_le32(store_le32(lens0, 0, aad_len), 8, ct_len);
+    h3 = poly_blocks_range(rk, h2, lens1, 0, 16, POLY_HIBIT);
+    tag1 = poly_finish(h3, otk1, tag0, tag_off);
+    (tag1, otk1, tail2, lens1, ks1)
+}
+
+local ct_range_eq(a: [int], a_off: int, b: [int], b_off: int, nlen: int) -> bool = loop i {
+    initial .diff = 0;
+    while i < nlen;
+    diff' = bitOr(diff, bitXor(gb(a, a_off + i), gb(b, b_off + i)));
+}.diff
+    == 0;
+
+local build_tls13_nonce(iv: [int], seq: int, nonce0: [int]) -> [int] {
+    n1 = si(si(si(si(nonce0, 0, gb(iv, 0)), 1, gb(iv, 1)), 2, gb(iv, 2)), 3, gb(iv, 3));
+    n2 = si(
+        si(n1, 4, bitXor(gb(iv, 4), bitAnd(shr(seq, 56), 255))),
+        5,
+        bitXor(gb(iv, 5), bitAnd(shr(seq, 48), 255)),
+    );
+    n3 = si(
+        si(n2, 6, bitXor(gb(iv, 6), bitAnd(shr(seq, 40), 255))),
+        7,
+        bitXor(gb(iv, 7), bitAnd(shr(seq, 32), 255)),
+    );
+    n4 = si(
+        si(n3, 8, bitXor(gb(iv, 8), bitAnd(shr(seq, 24), 255))),
+        9,
+        bitXor(gb(iv, 9), bitAnd(shr(seq, 16), 255)),
+    );
+    si(si(n4, 10, bitXor(gb(iv, 10), bitAnd(shr(seq, 8), 255))), 11, bitXor(gb(iv, 11), bitAnd(seq, 255)))
+}
+
+local init_traffic_keys() -> KeyPair {
+    seed_key = for i in 0..<32 { bitAnd(16 + i * 7, 255) };
+    seed_nonce = for i in 0..<12 { bitAnd(96 + i * 11, 255) };
+    (out44, _ks) = chacha20_xor_range(seed_key, 1, seed_nonce, zeros(44), 0, zeros(44), 0, 44, zeros(64));
+    key = for i in 0..<32 { gb(out44, i) };
+    iv = for i in 0..<12 { gb(out44, 32 + i) };
+    KeyPair(key:, iv:)
+}
+
+local derive_next_keys(kp: KeyPair, epoch: int, ks0: [int]) -> (KeyPair, [int]) {
+    (out44, ks1) = chacha20_xor_range(
+        kp.key,
+        bitAnd(epoch + 1, M32),
+        kp.iv,
+        zeros(44),
+        0,
+        zeros(44),
+        0,
+        44,
+        ks0,
+    );
+    key = for i in 0..<32 { gb(out44, i) };
+    iv = for i in 0..<12 { gb(out44, 32 + i) };
+    (KeyPair(key:, iv:), ks1)
+}
+
+local run_rfc8439_selftest() -> int {
+    key = for i in 0..<32 { 128 + i };
+    nonce = [7, 0, 0, 0, 64, 65, 66, 67, 68, 69, 70, 71];
+    aad = [80, 81, 82, 83, 192, 193, 194, 195, 196, 197, 198, 199];
+    pt_str = "Ladies and Gentlemen of the class of '99: If I could offer you only one "
+        ++ "tip for the future, sunscreen would be it.";
+    pt_bs = pt_str.bytes();
+    pt_len = pt_bs.len;
+    pt = for i in 0..<pt_len { bitAnd(pt_bs[i], 255) };
+    exp_tag = [26, 225, 11, 89, 79, 9, 226, 106, 126, 144, 46, 203, 208, 96, 6, 145];
+    (ct, ks1) = chacha20_xor_range(key, 1, nonce, pt, 0, zeros(pt_len), 0, pt_len, zeros(64));
+    (tag, _otk, _tail, _lens, ks2) = poly1305_aead_tag_range(
+        key,
+        nonce,
+        aad,
+        0,
+        12,
+        ct,
+        0,
+        pt_len,
+        zeros(16),
+        0,
+        zeros(32),
+        zeros(32),
+        zeros(16),
+        zeros(16),
+        ks1,
+    );
+    (dec, _ks3) = chacha20_xor_range(key, 1, nonce, ct, 0, zeros(pt_len), 0, pt_len, ks2);
+    if ct_range_eq(tag, 0, exp_tag, 0, 16) && ct_range_eq(dec, 0, pt, 0, pt_len) { 1 } else { 0 }
+}
+
+local parse_pos_int(s: Utf8String, def_val: int[1..]) -> int[1..] {
+    bs = s.bytes();
+    r = loop i {
+        initial .acc = 0;
+        initial .ok = bs.len > 0;
+        while i < bs.len && ok;
+        b = bitAnd(bs[i], 255);
+        next = acc * 10 + (b - 48);
+        if b >= 48 && b <= 57 && next <= 1000000 {
+            acc' = next;
+        } else {
+            ok' = false;
+        };
+    };
+    if r.ok && r.acc > 0 { r.acc } else { def_val }
+}
+
+local parse_cli_scale(args: [Utf8String]) -> int[1..] {
+    loop {
+        initial .i = 1;
+        initial .found = false;
+        initial .val: int[1..] = 1;
+        while i < args.len && !found;
+        a = gs(args, i);
+        if a == "--scale" && i + 1 < args.len {
+            val' = parse_pos_int(gs(args, i + 1), 1);
+            found' = true;
+            i' = i + 2;
+        } else {
+            bs = a.bytes();
+            first_b = if bs.len > 0 { bitAnd(bs[0], 255) } else { 45 };
+            if first_b != 45 {
+                val' = parse_pos_int(a, 1);
+                found' = true;
+                i' = i + 1;
+            } else {
+                i' = i + 1;
+            };
+        };
+    }.val
+}
+
+local init_pipe_state() -> PipeState = PipeState(
+    kp: init_traffic_keys(),
+    bufs: PipeBufs(
+        plain: zeros(MAX_INNER),
+        inner: zeros(MAX_INNER),
+        wire: zeros(MAX_WIRE),
+        dec: zeros(MAX_INNER),
+        nonce: zeros(12),
+        rx_nonce: zeros(12),
+        rx_tag: zeros(16),
+        bad_tag: zeros(16),
+        zeros32: zeros(32),
+        otk: zeros(32),
+        tail16: zeros(16),
+        lens16: zeros(16),
+        ks64: zeros(64),
+    ),
+    st: PipeStats(),
+    ep: 0,
+    seq: 0,
+    rng: 135792468,
+);
+
+local step_record(ps: PipeState, rec: int) -> PipeState {
+    rotate = rec > 0 && bitAnd(rec, 1023) == 0;
+    ep1 = if rotate { ps.ep + 1 } else { ps.ep };
+    seq0 = if rotate { 0 } else { ps.seq };
+    (kp1, ks0) = if rotate { derive_next_keys(ps.kp, ep1, ps.bufs.ks64) } else { (ps.kp, ps.bufs.ks64) };
+    r1 = lcg_next(ps.rng);
+    r2 = lcg_next(r1);
+    plain_len = 64 + bitAnd(shr(r1, 8), 65535) mod DEN_321;
+    pad_len = bitAnd(shr(r2, 16), 15);
+    inner_type = if bitAnd(rec, 511) == 511 { TLS_CT_ALERT } else if bitAnd(rec, 127) == 0 {
+        TLS_CT_HANDSHAKE
+    } else { TLS_CT_APPDATA };
+    app_inc = if inner_type == TLS_CT_APPDATA { 1 } else { 0 };
+    hs_inc = if inner_type == TLS_CT_HANDSHAKE { 1 } else { 0 };
+    alert_inc = if inner_type == TLS_CT_ALERT { 1 } else { 0 };
+    seed_byte = bitAnd(r2, 255);
+    rec_mix = rec * 13 + ep1 * 7;
+    filled = loop i {
+        initial .p = ps.bufs.plain;
+        initial .inn = ps.bufs.inner;
+        while i < plain_len;
+        b = bitAnd(bitXor(i * 37 + seed_byte, rec_mix), 255);
+        p' = si(p, i, b);
+        inn' = si(inn, i, b);
+    };
+    inner_len = plain_len + 1 + pad_len;
+    inn1 = si(filled.inn, plain_len, inner_type);
+    inn2 = loop i {
+        initial .inn = inn1;
+        while i < pad_len;
+        inn' = si(inn, plain_len + 1 + i, 0);
+    }.inn;
+    enc_len = inner_len + TAG_LEN;
+    w0 = si(
+        si(
+            si(si(si(ps.bufs.wire, 0, TLS_CT_APPDATA), 1, TLS_LEGACY_MAJOR), 2, TLS_LEGACY_MINOR),
+            3,
+            bitAnd(shr(enc_len, 8), 255),
+        ),
+        4,
+        bitAnd(enc_len, 255),
+    );
+    nonce1 = build_tls13_nonce(kp1.iv, seq0, ps.bufs.nonce);
+    (w1, ks1) = chacha20_xor_range(kp1.key, 1, nonce1, inn2, 0, w0, HDR_LEN, inner_len, ks0);
+    (w2, otk1, tail1, lens1, ks2) = poly1305_aead_tag_range(
+        kp1.key,
+        nonce1,
+        w1,
+        0,
+        HDR_LEN,
+        w1,
+        HDR_LEN,
+        inner_len,
+        w1,
+        HDR_LEN + inner_len,
+        ps.bufs.zeros32,
+        ps.bufs.otk,
+        ps.bufs.tail16,
+        ps.bufs.lens16,
+        ks1,
+    );
+    rx_enc_len = bitOr(shl(gb(w2, 3), 8), gb(w2, 4));
+    hdr_ok = gb(w2, 0) == TLS_CT_APPDATA
+        && gb(w2, 1) == TLS_LEGACY_MAJOR
+        && gb(w2, 2) == TLS_LEGACY_MINOR
+        && rx_enc_len == enc_len
+        && rx_enc_len >= TAG_LEN + 1;
+    rx_nonce1 = build_tls13_nonce(kp1.iv, seq0, ps.bufs.rx_nonce);
+    (rx_tag1, otk2, tail2, lens2, ks3) = poly1305_aead_tag_range(
+        kp1.key,
+        rx_nonce1,
+        w2,
+        0,
+        HDR_LEN,
+        w2,
+        HDR_LEN,
+        inner_len,
+        ps.bufs.rx_tag,
+        0,
+        ps.bufs.zeros32,
+        otk1,
+        tail1,
+        lens1,
+        ks2,
+    );
+    t_ok = hdr_ok && ct_range_eq(rx_tag1, 0, w2, HDR_LEN + inner_len, TAG_LEN);
+    (dec1, ks4) = chacha20_xor_range(kp1.key, 1, rx_nonce1, w2, HDR_LEN, ps.bufs.dec, 0, inner_len, ks3);
+    nz = loop {
+        initial .k = inner_len - 1;
+        while k > 0 && gb(dec1, k) == 0;
+        k' = k - 1;
+    }.k;
+    dec_type = gb(dec1, nz);
+    p_ok = dec_type == inner_type && nz == plain_len && ct_range_eq(dec1, 0, filled.p, 0, plain_len);
+    do_tamper = bitAnd(rec, 63) == 63;
+    (w3, bad_tag1, otk3, tail3, lens3, ks5, tamp_rej_inc) = if do_tamper {
+        flip_pos = HDR_LEN + bitAnd(rec, 31);
+        wf = si(w2, flip_pos, bitXor(gb(w2, flip_pos), 1));
+        (bt1, o3, t3, l3, k5) = poly1305_aead_tag_range(
+            kp1.key,
+            rx_nonce1,
+            wf,
+            0,
+            HDR_LEN,
+            wf,
+            HDR_LEN,
+            inner_len,
+            ps.bufs.bad_tag,
+            0,
+            ps.bufs.zeros32,
+            otk2,
+            tail2,
+            lens2,
+            ks4,
+        );
+        rej = if !ct_range_eq(bt1, 0, wf, HDR_LEN + inner_len, TAG_LEN) { 1 } else { 0 };
+        wr = si(wf, flip_pos, bitXor(gb(wf, flip_pos), 1));
+        (wr, bt1, o3, t3, l3, k5, rej)
+    } else { (w2, ps.bufs.bad_tag, otk2, tail2, lens2, ks4, 0) };
+    h1 = fnv_step(fnv_step(fnv_step(fnv_step(ps.st.h, seq0), inner_type), plain_len), enc_len);
+    h2 = fnv_step(
+        fnv_step(
+            fnv_step(fnv_step(h1, le32(w3, HDR_LEN + inner_len)), le32(w3, HDR_LEN + inner_len + 12)),
+            gb(dec1, 0),
+        ),
+        gb(dec1, plain_len - 1),
+    );
+    st1 = PipeStats(
+        plain_bytes: ps.st.plain_bytes + plain_len,
+        wire_bytes: ps.st.wire_bytes + HDR_LEN + enc_len,
+        app_recs: ps.st.app_recs + app_inc,
+        hs_recs: ps.st.hs_recs + hs_inc,
+        alert_recs: ps.st.alert_recs + alert_inc,
+        tag_ok: ps.st.tag_ok + if t_ok { 1 } else { 0 },
+        plain_ok: ps.st.plain_ok + if p_ok { 1 } else { 0 },
+        tamper_tested: ps.st.tamper_tested + if do_tamper { 1 } else { 0 },
+        tamper_rej: ps.st.tamper_rej + tamp_rej_inc,
+        h: h2,
+    );
+    bufs1 = PipeBufs(
+        plain: filled.p,
+        inner: inn2,
+        wire: w3,
+        dec: dec1,
+        nonce: nonce1,
+        rx_nonce: rx_nonce1,
+        rx_tag: rx_tag1,
+        bad_tag: bad_tag1,
+        zeros32: ps.bufs.zeros32,
+        otk: otk3,
+        tail16: tail3,
+        lens16: lens3,
+        ks64: ks5,
+    );
+    PipeState(kp: kp1, bufs: bufs1, st: st1, ep: ep1, seq: seq0 + 1, rng: r2)
+}
+
+local run_bench(scale: int[1..]) -> (Utf8String, bool) {
+    n_records = scale * RECORDS_PER_SCALE;
+    n_epochs = scale * EPOCHS_PER_SCALE;
+    rfc_ok = run_rfc8439_selftest();
+    pf = loop rec {
+        initial .ps = init_pipe_state();
+        while rec < n_records;
+        ps' = step_record(ps, rec);
+    }.ps;
+    h1 = fnv_step(
+        fnv_step(fnv_step(fnv_step(pf.st.h, pf.st.plain_bytes), pf.st.wire_bytes), pf.st.tag_ok),
+        pf.st.plain_ok,
+    );
+    hf = fnv_step(h1, pf.st.tamper_rej);
+    ok = rfc_ok == 1
+        && pf.st.tag_ok == n_records
+        && pf.st.plain_ok == n_records
+        && pf.st.tamper_rej == pf.st.tamper_tested;
+    out = "net_clevernet_tls13_aead_record_pipe scale=${scale} records=${n_records}"
+        ++ " epochs=${n_epochs} plain_bytes=${pf.st.plain_bytes} wire_bytes=${pf.st.wire_bytes}"
+        ++ " app_recs=${pf.st.app_recs} hs_recs=${pf.st.hs_recs} alert_recs=${pf.st.alert_recs}"
+        ++ " rfc_ok=${rfc_ok}/1 tag_ok=${pf.st.tag_ok}/${n_records}"
+        ++ " plain_ok=${pf.st.plain_ok}/${n_records}"
+        ++ " tamper_rej=${pf.st.tamper_rej}/${pf.st.tamper_tested}"
+        ++ " checksum=${u32_hex(hf.hi) ++ u32_hex(hf.lo)}\n";
+    (out, ok)
+}
+
+/// CLI entrypoint for the CleverNet TLS 1.3 AEAD record pipeline benchmark.
+main(m: MainArgs) -> int {
+    scale = parse_cli_scale(m.args);
+    (out, ok) = run_bench(scale);
+    m.stdout <- out;
+    if ok { 0 } else { 1 }
+}
