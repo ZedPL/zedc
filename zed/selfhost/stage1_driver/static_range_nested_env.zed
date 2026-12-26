@@ -1,22 +1,33 @@
-//! Flow-sensitive `NestedEnv` state, variable binding, narrowing, and pattern binding (`S68`,
-//! `PortCaps = []`) for `static_range_nested*.zed`.
+//! Flow-sensitive `NestedEnv` state, variable binding, narrowing, lookup, loop-invariant helpers, and pattern
+//! binding (`S68`/`S81`, `PortCaps = []`) for `static_range_nested*.zed`.
 
 PortCaps = [];
 
+import bytes_util.{gi};
 import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+import span.types.{span_int_to_dec};
 import syntax.ast.{arena_expr, arena_pat};
-import syntax.ast.expr_ops.{BinOp};
+import syntax.ast.dot_assign_arena.{arena_stmt_exposed_names};
+import syntax.ast.decl.{StmtBind};
+import syntax.ast.expr_ops.{BinOp, CallArg, Param};
 import syntax.ast.ids.{ExprId, PatId, TypeId};
 import syntax.ast.ty_pat.{PatField};
-import stage1_driver.static_facets.{empty_type_meta};
-import stage1_driver.static_range_const.{join_ty_path_ext};
+import stage1_driver.static_facets.{StaticTypeMeta, empty_type_meta};
+import stage1_driver.static_range_const.{eval_const_int_in_unit, join_ty_path_ext};
 import stage1_driver.static_range_eval.{RangeCtx, clear_var_env, eval_expr_iv_meta, narrow_env_for_cond};
-import stage1_driver.static_range_eval_ext.{path_key, unwrap_e};
+import stage1_driver.static_range_eval_ext.{iv_m, path_key, unwrap_e};
+import stage1_driver.static_range_facts.{eval_iter_elem_iv};
 import stage1_driver.static_range_nested_ty.{
+    NTY_MAX_DEPTH,
     NTy,
+    NestedFnSig,
     NestedUnitTables,
     nty_atom_payload,
+    nty_elem,
     nty_field,
+    nty_fits_d,
+    nty_join,
+    nty_pure_atoms,
     nty_strip_atoms,
     nty_tuple_slot,
 };
@@ -28,6 +39,8 @@ local type Str = Utf8String;
 local type Sym = StringInterner;
 
 local type CMap = Map(Utf8String, int);
+
+local PRIME_BYTE = 39;
 
 /// Immutable flow-sensitive environment carried through the S68 nested-range walker.
 struct NestedEnv {
@@ -43,6 +56,154 @@ struct NestedEnv {
 
 local sym(it: Sym, s: SymId) -> Str = interner_resolve_or_empty(it, s);
 
+/// Strips trailing `'` from a primed loop-update name [nm], or returns `""` if not primed.
+prime_base_ne(nm: Str) -> Str = if nm.byte_len > 1
+    && (nm.byte_at(nm.byte_len - 1) else #outOfBounds -> @sentinel 0) == PRIME_BYTE then nm.slice(
+    0,
+    nm.byte_len - 1,
+) else "";
+
+/// Looks up a function signature by canonical name [cn] and arity [argc] in [tbl].
+lookup_fn_sig_ne(tbl: NestedUnitTables, cn: Str, argc: int) -> NestedFnSig | #none = match tbl.fns.get(
+    cn ++ "#" ++ span_int_to_dec(argc),
+) {
+    #notFound -> match tbl.fns.get(cn) { #notFound -> #none, s -> s },
+    s -> s,
+};
+
+/// Refines integer-compatible [NTy] [t] with range metadata [vm] when [vm.has_range] holds.
+refine_int_nty_ne(vm: StaticTypeMeta, t: NTy) -> NTy = if vm.has_range
+    && (t is #intUnb || t is #intRg(_) || t is #any) then #intRg(vm) else t;
+
+/// Infers [NTy] for identifier [nm] from [ne], [tbl] constants/functions, and interval [vm].
+infer_name_nty_ne(
+    tbl: NestedUnitTables,
+    ne: NestedEnv,
+    nm: Str,
+    vm: StaticTypeMeta,
+) -> NTy = match ne.ntys.get(nm) {
+    #notFound -> match tbl.consts.get(nm) {
+        #notFound -> match lookup_fn_sig_ne(tbl, nm, -1) {
+            #none -> if vm.has_range then #intRg(vm) else #any,
+            sig -> #fn(sig.param_tys, sig.ret_ty),
+        },
+        ct -> refine_int_nty_ne(vm, ct),
+    },
+    vt -> refine_int_nty_ne(vm, vt),
+};
+
+/// Resolves struct constructor or function return [NTy] for direct call name [cn] with [argc] args.
+lookup_call_fallback_ne(
+    tbl: NestedUnitTables,
+    ne: NestedEnv,
+    cn: Str,
+    argc: int,
+) -> NTy = match tbl.st_canon.get(cn) {
+    #notFound -> match lookup_fn_sig_ne(tbl, cn, argc) {
+        #none -> match ne.ntys.get(cn) { #fn(_, rt) -> rt, _ -> #any },
+        sig -> sig.ret_ty,
+    },
+    st_cn -> #struct(st_cn, tbl.structs.get(st_cn) else #notFound -> @sentinel Map()),
+};
+
+/// Resolves struct method, module-qualified call, or UFCS return [NTy] for `[recv].[mnm]` with [argc] args.
+lookup_mc_fallback_ne(
+    tbl: NestedUnitTables,
+    ne: NestedEnv,
+    rn: NTy,
+    recv: ExprId,
+    mnm: Str,
+    argc: int,
+) -> NTy = match rn {
+    #struct(cn, _) -> match tbl.methods.get(cn ++ "." ++ mnm) {
+        #notFound -> match lookup_fn_sig_ne(tbl, mnm, argc + 1) { #none -> #any, s -> s.ret_ty },
+        ms -> ms.ret_ty,
+    },
+    _ -> {
+        rk = path_key(ne.rc.arena, ne.rc.it, recv);
+        match if rk != "" then lookup_fn_sig_ne(tbl, rk ++ "." ++ mnm, argc) else #none {
+            #none -> match lookup_fn_sig_ne(tbl, mnm, argc + 1) { #none -> #any, s -> s.ret_ty },
+            s -> s.ret_ty,
+        }
+    },
+};
+
+/// Binds every `(name -> NTy)` entry in [m] into [ne], widening scalar `#intRg` to `#intUnb` if requested.
+bind_map_ne(ne: NestedEnv, m: Map(Str, NTy), widen_scalar: bool) -> NestedEnv {
+    ks = m.keys();
+    loop i {
+        initial .c = ne;
+        while i < ks.len;
+        t = m.get(ks[i]) else #notFound -> @sentinel #any;
+        eff = if widen_scalar && t is #intRg(_) then #intUnb else t;
+        c' = ne_bind_var(c, ks[i], eff, -1, false);
+    }.c
+}
+
+/// Pass-1 loop invariant join: merges untyped initial types [ui] with pass-1 updates [u1], reporting growth.
+loop_step1_ne(ui: Map(Str, NTy), u1: Map(Str, NTy), d: int) -> (Map(Str, NTy), bool) {
+    ks = ui.keys();
+    st = loop i {
+        initial .t1: Map(Str, NTy) = Map();
+        initial .grew = false;
+        while i < ks.len;
+        k = ks[i];
+        t0 = ui.get(k) else #notFound -> @sentinel #any;
+        (nt, gr) = match u1.get(k) {
+            #notFound -> (t0, false),
+            ut -> {
+                jn = nty_join(t0, ut, d);
+                sd = if t0 is #intRg(_) then #intUnb else t0;
+                (jn, !nty_fits_d(jn, sd, d))
+            },
+        };
+        (t1', grew') = (t1.set(k, nt), grew || gr);
+    };
+    (st.t1, st.grew)
+}
+
+/// Pass-2 inductive post-fixpoint check: keeps [t1] iff [u2] fits [t1], else widens to `#any` (fail-closed).
+loop_step2_ne(ui: Map(Str, NTy), t1: Map(Str, NTy), u2: Map(Str, NTy), d: int) -> Map(Str, NTy) {
+    ks = ui.keys();
+    loop i {
+        initial .m: Map(Str, NTy) = Map();
+        while i < ks.len;
+        k = ks[i];
+        t0 = ui.get(k) else #notFound -> @sentinel #any;
+        t1v = t1.get(k) else #notFound -> @sentinel #any;
+        m' = m.set(
+            k,
+            match u2.get(k) { #notFound -> t0, ut2 -> if nty_fits_d(ut2, t1v, d) then t1v else #any },
+        );
+    }.m
+}
+
+/// Collects exposed record fields from [stmts] using invariant overrides [inv] and evaluated env [be].
+collect_exposed_fs_ne(ne: NestedEnv, stmts: [int], inv: Map(Str, NTy), be: NestedEnv) -> (
+    Map(Str, NTy),
+    bool,
+) {
+    st = loop i {
+        initial .fs: Map(Str, NTy) = Map();
+        initial .saw = false;
+        while i < stmts.len;
+        exps = arena_stmt_exposed_names(ne.rc.arena, gi(stmts, i, -1));
+        ist = loop j {
+            initial .m = fs;
+            initial .w = saw;
+            while j < exps.len;
+            fnm = sym(ne.rc.it, exps[j]);
+            ft = match inv.get(fnm) {
+                #notFound -> be.ntys.get(fnm) else #notFound -> @sentinel #any,
+                iv -> iv,
+            };
+            (m', w') = (m.set(fnm, ft), true);
+        };
+        (fs', saw') = (ist.m, ist.w);
+    };
+    (st.fs, st.saw)
+}
+
 /// Converts AST [tid] to [NTy] using unit tables [tbl] and environment [ne].
 ne_ast_nty(tbl: NestedUnitTables, ne: NestedEnv, tid: int) -> NTy = ast_ty_to_nty(
     ne.rc.arena,
@@ -53,7 +214,7 @@ ne_ast_nty(tbl: NestedUnitTables, ne: NestedEnv, tid: int) -> NTy = ast_ty_to_nt
     tbl.structs,
     tbl.st_canon,
     tid,
-    8,
+    NTY_MAX_DEPTH,
 );
 
 /// Updates variable [nm] in [ne] with [nty] and optional AST [tid], syncing `rc.env` range/type metadata.
@@ -128,9 +289,17 @@ ne_narrow(tbl: NestedUnitTables, ne: NestedEnv, cond: ExprId, truth: bool) -> Ne
                 rec_cmp_nz(n2, path_key(ne.rc.arena, ne.rc.it, b.rhs), sw, lm.range_lo)
             } else { n2 }
         },
-        #is(ei) -> if truth != !ei.negated { ne1 } else {
+        #is(ei) -> {
             pk = path_key(ne.rc.arena, ne.rc.it, ei.expr);
-            if pk == "" then ne1 else ne1 with { ntys = ne1.ntys.set(pk, ne_ast_nty(tbl, ne1, ei.ty)) }
+            if pk == "" { ne1 } else if truth == !ei.negated {
+                ne1 with { ntys = ne1.ntys.set(pk, ne_ast_nty(tbl, ne1, ei.ty)) }
+            } else {
+                ex = nty_pure_atoms(ne_ast_nty(tbl, ne1, ei.ty));
+                if ex.len == 0 { ne1 } else {
+                    cur = ne1.ntys.get(pk) else #notFound -> @sentinel #any;
+                    ne1 with { ntys = ne1.ntys.set(pk, nty_strip_atoms(cur, ex, false)) }
+                }
+            }
         },
         _ -> ne1,
     }
@@ -214,3 +383,110 @@ ne_bind_pat(
         _ -> ne,
     }
 };
+
+/// Extracts argument [idx]'s expression id from [args], or `-1` if missing.
+arg_e_ne(args: [CallArg], idx: int) -> ExprId = if idx < args.len then (args[idx].value
+    else #none -> @sentinel -1) else -1;
+
+/// Returns whether method name [mnm] preserves the receiver collection's nested element range type.
+is_preserve_mc_ne(mnm: Str) -> bool = mnm == "remove"
+    || mnm == "slice"
+    || mnm == "take"
+    || mnm == "skip"
+    || mnm == "rev"
+    || mnm == "reverse"
+    || mnm == "sort"
+    || mnm == "sortBy";
+
+/// Returns whether call/method name [nm] is a fold combinator.
+is_fold_nm_ne(nm: Str) -> bool = nm == "foldl" || nm == "fold" || nm == "foldr";
+
+/// Returns whether binary operator [op] produces an integer value.
+is_arith_op_ne(op: BinOp) -> bool = op is #add
+    || op is #sub
+    || op is #mul
+    || op is #intDiv
+    || op is #mod
+    || op is #pow;
+
+/// Joins an array of inferred [NTy] values [xs] up to depth [d].
+join_nty_arr_ne(xs: [NTy], d: int) -> NTy = loop k {
+    initial .acc: NTy = #never;
+    while k < xs.len;
+    acc' = nty_join(acc, xs[k], d);
+}.acc;
+
+/// Returns the tuple element expression ids for a multi-target bind [sb], or `[sb.value]` for single-target.
+tup_elems_ne(ne: NestedEnv, sb: StmtBind) -> [ExprId] = if sb.targets.len > 1 then match arena_expr(
+    ne.rc.arena,
+    unwrap_e(ne.rc.arena, sb.value),
+) {
+    #tuple(es) -> es,
+    _ -> [],
+} else [sb.value];
+
+/// Binds two variables [p0]/[p1] into [ne] (used by fold lambda inference).
+ne_bind_two_ne(ne: NestedEnv, p0: Str, t0: NTy, tid0: TypeId, p1: Str, t1: NTy) -> NestedEnv = ne_bind_var(
+    ne_bind_var(ne, p0, t0, tid0, false),
+    p1,
+    t1,
+    -1,
+    false,
+);
+
+/// Binds lambda parameter list [params] into [ne] and returns `(param_tys, bound_env)`.
+ne_bind_lam_params_ne(tbl: NestedUnitTables, ne: NestedEnv, params: [Param]) -> ([NTy], NestedEnv) {
+    pts = for k in 0..<params.len { match params[k].ty { #none -> #any, pt -> ne_ast_nty(tbl, ne, pt) } };
+    le = loop k {
+        initial .c = ne;
+        while k < params.len;
+        c' = ne_bind_var(
+            c,
+            sym(ne.rc.it, params[k].name),
+            pts[k],
+            params[k].ty else #none -> @sentinel -1,
+            false,
+        );
+    }.c;
+    (pts, le)
+}
+
+/// Resolves a qualified `#field` call target [cu] with [argc] arguments to its return/struct `NTy`.
+lookup_field_call_ne(tbl: NestedUnitTables, ne: NestedEnv, cu: ExprId, argc: int) -> NTy {
+    qk = path_key(ne.rc.arena, ne.rc.it, cu);
+    match tbl.st_canon.get(qk) {
+        #notFound -> match lookup_fn_sig_ne(tbl, qk, argc) { #none -> #any, sig -> sig.ret_ty },
+        cn -> #struct(cn, tbl.structs.get(cn) else #notFound -> @sentinel Map()),
+    }
+}
+
+/// Resolves `#field` expression [u] with receiver type [rty] and field [fld] under [vm].
+infer_field_nty_ne(
+    tbl: NestedUnitTables,
+    ne: NestedEnv,
+    u: ExprId,
+    vm: StaticTypeMeta,
+    rty: NTy,
+    fld: SymId,
+) -> NTy {
+    qk = path_key(ne.rc.arena, ne.rc.it, u);
+    match if qk != "" then lookup_fn_sig_ne(tbl, qk, -1) else #none {
+        #none -> refine_int_nty_ne(vm, nty_field(rty, sym(ne.rc.it, fld))),
+        sig -> #fn(sig.param_tys, sig.ret_ty),
+    }
+}
+
+/// Resolves `#index` expression with receiver type [rty] and index expression [idx_e] under [vm].
+infer_index_nty_ne(ne: NestedEnv, vm: StaticTypeMeta, rty: NTy, idx_e: ExprId) -> NTy {
+    (iok, iv) = eval_const_int_in_unit(ne.rc.arena, ne.rc.it, idx_e, 8);
+    refine_int_nty_ne(
+        vm,
+        match rty { #tuple(_) -> if iok then nty_tuple_slot(rty, iv) else #any, _ -> nty_elem(rty) },
+    )
+}
+
+/// Resolves `#range` expression [u] to `#array(#intRg(...))` or `#array(#intUnb)`.
+infer_range_nty_ne(ne: NestedEnv, u: ExprId) -> NTy {
+    eiv = eval_iter_elem_iv(ne.rc, u);
+    if eiv[0] then #array(#intRg(iv_m(eiv[1], eiv[2]))) else #array(#intUnb)
+}
