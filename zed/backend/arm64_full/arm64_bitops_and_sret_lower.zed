@@ -1,0 +1,470 @@
+//! Additive ARM64 hardware bitops (`ROR`/`EXTR`, `ROL`, `CLZ`, `RBIT`, `CTZ`, NEON `CNT`+`ADDV` popcount),
+//! AAPCS64 `x8` caller-owned indirect `sret` lowering, 16-byte-aligned `sp` bump-arena mark/alloc/rewind
+//! lowering, `@cryptosafe` DIT verification, and 64-bit evaluators (`PortCaps = []`).
+
+PortCaps = [];
+
+import arm64_full.consts.{A64_OP};
+import decode.{decode_word};
+import encode.{encode_inst, mk_inst, words_to_bytes};
+import encode_ext.{ok_r, ok_r30};
+import isa_tiers.{fill_i, gi, op_is_dit_whitelisted, set_i};
+
+/// Scalar architectural constants (zero module-level heap Map literals).
+local REG_X8 = 8;
+
+local REG_SP_ZR = 31;
+
+local STACK_ALIGN = 16;
+
+local WORD_BYTES = 8;
+
+local SRET_MIN_BYTES = 17;
+
+local IMM12_MAX = 4095;
+
+local SHIFT12_UNIT = 4096;
+
+local ARENA_MAX_BYTES = 16773120;
+
+local UOFF_MAX_BYTES = 32760;
+
+local STP_OFF_MAX_BYTES = 504;
+
+/// Fail-closed error reasons for ARM64 bitops, AAPCS64 `sret`, and `sp` bump-arena lowering.
+type Arm64BitopSretErr = #invalidReg
+    | #invalidShift
+    | #invalidSize
+    | #misalignedOffset
+    | #offsetOutOfRange
+    | #sretTooSmall
+    | #sretAliasedX8
+    | #arenaOverflow
+    | #cryptosafeForbidden;
+
+/// Emitted 32-bit AArch64 machine words and byte stream for hardware bitops.
+struct Arm64BitopEmit { words: [int], bytes: [int], dit_safe: bool, uses_neon: bool }
+
+/// Planned AAPCS64 `x8` caller-owned indirect `sret` stack slot.
+struct Arm64SretPlan { slot_bytes: int, aligned_bytes: int, sret_sp_off: int, word_count: int, uses_x8: bool }
+
+/// Emitted AAPCS64 `x8` indirect `sret` caller or callee instruction sequence.
+struct Arm64SretEmit { plan: Arm64SretPlan, words: [int], bytes: [int], dit_safe: bool }
+
+/// Emitted 16-byte-aligned `sp` bump-arena mark, alloc, or rewind sequence.
+struct Arm64ArenaEmit {
+    requested_bytes: int,
+    aligned_bytes: int,
+    mark_reg: int,
+    ptr_reg: int,
+    words: [int],
+    bytes: [int],
+    dit_safe: bool,
+    scrubbed: bool,
+}
+
+// --- 1. Helpers & Validation ---
+
+local u64_wrap(x: int) -> int = bitAnd(x, shl(1, 64) - 1);
+
+/// Rounds [n] up to the nearest 16-byte AAPCS64 stack alignment multiple.
+arm64_align16(n: int) -> int = if n <= 0 then 0 else (n + STACK_ALIGN - 1) div STACK_ALIGN * STACK_ALIGN;
+
+/// Validates a GPR usable for bump-arena mark/pointer state (excludes `x18`, `fp`, `lr`, `sp`).
+local ok_arena_reg(r: int) -> bool = ok_r30(r) && r != 18 && r != 29 && r != 30;
+
+local push_inst(ws: [int], op: int, rd: int, rn: int, rm: int, ra: int, imm: int, sh: int) -> [int] = ws.push(
+    encode_inst(mk_inst(op, rd, rn, rm, ra, imm, 0, sh)),
+);
+
+local emit_sp_delta(ws: [int], op: int, bytes: int) -> [int] {
+    (hi, lo) = (bytes div SHIFT12_UNIT, bytes mod SHIFT12_UNIT);
+    w0 = if hi > 0 then push_inst(ws, op, REG_SP_ZR, REG_SP_ZR, 0, 0, hi, 12) else ws;
+    if lo > 0 then push_inst(w0, op, REG_SP_ZR, REG_SP_ZR, 0, 0, lo, 0) else w0
+}
+
+/// Returns `true` iff every emitted 32-bit word decodes cleanly and is ARMv8.4-DIT whitelisted.
+arm64_words_dit_safe(words: [int]) -> bool = loop i {
+    initial .ok = true;
+    while i < words.len && ok;
+    d = decode_word(gi(words, i, -1));
+    ok' = d.op >= 0 && op_is_dit_whitelisted(d.op);
+}.ok;
+
+// --- 2. Exact 32-Bit AArch64 Hardware Bitop Encoders ---
+
+/// Encodes 64-bit `ROR Xd, Xn, #imm` (`EXTR Xd, Xn, Xn, #imm`, `imm in 0..=63`).
+enc_ror_imm_x(rd: int, rn: int, imm: int) -> int | Arm64BitopSretErr = if !ok_r30(rd) || !ok_r30(rn) {
+    #invalidReg
+} else if imm < 0 || imm > 63 { #invalidShift } else {
+    encode_inst(mk_inst(A64_OP[#extr], rd, rn, rn, 0, 0, 0, imm))
+};
+
+/// Encodes 64-bit `ROL Xd, Xn, #imm` as `EXTR Xd, Xn, Xn, #(64 - imm) mod 64`.
+enc_rol_imm_x(rd: int, rn: int, imm: int) -> int | Arm64BitopSretErr = if !ok_r30(rd) || !ok_r30(rn) {
+    #invalidReg
+} else if imm < 0 || imm > 63 { #invalidShift } else { enc_ror_imm_x(rd, rn, (64 - imm) mod 64) };
+
+/// Encodes 64-bit `CLZ Xd, Xn` (`0xDAC0_1000 | (rn << 5) | rd`).
+enc_clz_x(rd: int, rn: int) -> int | Arm64BitopSretErr = if !ok_r30(rd) || !ok_r30(rn) { #invalidReg } else {
+    encode_inst(mk_inst(A64_OP[#clz_x], rd, rn, 0, 0, 0, 0, 0))
+};
+
+/// Encodes 64-bit `RBIT Xd, Xn` (`0xDAC0_0000 | (rn << 5) | rd`).
+enc_rbit_x(rd: int, rn: int) -> int | Arm64BitopSretErr = if !ok_r30(rd) || !ok_r30(rn) { #invalidReg } else {
+    encode_inst(mk_inst(A64_OP[#rbit_x], rd, rn, 0, 0, 0, 0, 0))
+};
+
+/// Encodes scalar `FMOV Dd, Xn` (`0x9E67_0000 | (rn << 5) | vd`).
+enc_fmov_dx(vd: int, rn: int) -> int | Arm64BitopSretErr = if !ok_r(vd) || !ok_r30(rn) { #invalidReg } else {
+    encode_inst(mk_inst(A64_OP[#fmov_dx], vd, rn, 0, 0, 0, 0, 0))
+};
+
+/// Encodes NEON `CNT Vd.8B, Vn.8B` (`0x0E20_5800 | (vn << 5) | vd`).
+enc_cnt_8b(vd: int, vn: int) -> int | Arm64BitopSretErr = if !ok_r(vd) || !ok_r(vn) { #invalidReg } else {
+    encode_inst(mk_inst(A64_OP[#cnt_8b], vd, vn, 0, 0, 0, 0, 0))
+};
+
+/// Encodes NEON `ADDV Bd, Vn.8B` (`0x0E31_B800 | (vn << 5) | vd`).
+enc_addv_8b(vd: int, vn: int) -> int | Arm64BitopSretErr = if !ok_r(vd) || !ok_r(vn) { #invalidReg } else {
+    encode_inst(mk_inst(A64_OP[#addv_8b], vd, vn, 0, 0, 0, 0, 0))
+};
+
+/// Encodes NEON `UMOV Wd, Vn.B[0]` (`0x0E01_3C00 | (vn << 5) | rd`, zero-extends to 64-bit `Xd`).
+enc_umov_w_b(rd: int, vn: int) -> int | Arm64BitopSretErr = if !ok_r30(rd) || !ok_r(vn) { #invalidReg } else {
+    encode_inst(mk_inst(A64_OP[#umov_w_b], rd, vn, 0, 0, 0, 0, 0))
+};
+
+// --- 3. Hardware Bitop Lowering (`@cryptosafe`-Aware) ---
+
+local mk_bitop_emit(ws: [int], uses_neon: bool) -> Arm64BitopEmit {
+    Arm64BitopEmit(words: ws, bytes: words_to_bytes(ws), dit_safe: arm64_words_dit_safe(ws), uses_neon:)
+}
+
+local wrap1(r: int | Arm64BitopSretErr) -> Arm64BitopEmit | Arm64BitopSretErr = match r {
+    (e is Arm64BitopSretErr) -> e,
+    w -> mk_bitop_emit([w], false),
+};
+
+/// Lowers 64-bit rotate-right to single-instruction `EXTR Xd, Xn, Xn, #imm` (DIT/`@cryptosafe` safe).
+arm64_lower_ror64(rd: int, rn: int, imm: int, cryptosafe: bool) -> Arm64BitopEmit | Arm64BitopSretErr {
+    _ = cryptosafe;
+    wrap1(enc_ror_imm_x(rd, rn, imm))
+}
+
+/// Lowers 64-bit count-leading-zeros to single-instruction `CLZ Xd, Xn` (DIT/`@cryptosafe` safe).
+arm64_lower_clz64(rd: int, rn: int, cryptosafe: bool) -> Arm64BitopEmit | Arm64BitopSretErr {
+    _ = cryptosafe;
+    wrap1(enc_clz_x(rd, rn))
+}
+
+/// Lowers 64-bit bit-reversal to single-instruction `RBIT Xd, Xn` (DIT/`@cryptosafe` safe).
+arm64_lower_rbit64(rd: int, rn: int, cryptosafe: bool) -> Arm64BitopEmit | Arm64BitopSretErr {
+    _ = cryptosafe;
+    wrap1(enc_rbit_x(rd, rn))
+}
+
+/// Lowers 64-bit count-trailing-zeros to 2-instruction `RBIT Xd, Xn` + `CLZ Xd, Xd` (DIT safe).
+arm64_lower_ctz64(rd: int, rn: int, cryptosafe: bool) -> Arm64BitopEmit | Arm64BitopSretErr {
+    _ = cryptosafe;
+    match (enc_rbit_x(rd, rn), enc_clz_x(rd, rd)) {
+        ((e is Arm64BitopSretErr), _) -> e,
+        (_, (e is Arm64BitopSretErr)) -> e,
+        (w0, w1) -> mk_bitop_emit([w0, w1], false),
+    }
+}
+
+/// Lowers 64-bit popcount to NEON `FMOV` + `CNT V.8B` + `ADDV B` + `UMOV W` (fail-closed under
+/// `@cryptosafe`).
+arm64_lower_popcnt64_neon(rd: int, rn: int, vtmp: int, cryptosafe: bool) -> Arm64BitopEmit
+    | Arm64BitopSretErr {
+    if cryptosafe { #cryptosafeForbidden } else if !ok_r30(rd) || !ok_r30(rn) || !ok_r(vtmp) {
+        #invalidReg
+    } else {
+        match (
+            enc_fmov_dx(vtmp, rn),
+            enc_cnt_8b(vtmp, vtmp),
+            enc_addv_8b(vtmp, vtmp),
+            enc_umov_w_b(rd, vtmp),
+        ) {
+            ((e is Arm64BitopSretErr), _, _, _) -> e,
+            (_, (e is Arm64BitopSretErr), _, _) -> e,
+            (_, _, (e is Arm64BitopSretErr), _) -> e,
+            (_, _, _, (e is Arm64BitopSretErr)) -> e,
+            (w0, w1, w2, w3) -> mk_bitop_emit([w0, w1, w2, w3], true),
+        }
+    }
+}
+
+// --- 4. AAPCS64 `x8` Caller-Owned Indirect `sret` Lowering ---
+
+/// Plans an AAPCS64 `x8` caller-owned indirect `sret` stack slot (`size_bytes > 16`, 16B aligned).
+arm64_plan_sret_slot(size_bytes: int, sret_sp_off: int) -> Arm64SretPlan | Arm64BitopSretErr {
+    if size_bytes <= 0 { #invalidSize } else if size_bytes < SRET_MIN_BYTES {
+        #sretTooSmall
+    } else if sret_sp_off < 0 || sret_sp_off mod STACK_ALIGN != 0 { #misalignedOffset } else {
+        aligned = arm64_align16(size_bytes);
+        if sret_sp_off > IMM12_MAX || sret_sp_off + aligned > UOFF_MAX_BYTES { #offsetOutOfRange } else {
+            Arm64SretPlan(
+                slot_bytes: size_bytes,
+                aligned_bytes: aligned,
+                sret_sp_off:,
+                word_count: (size_bytes + WORD_BYTES - 1) div WORD_BYTES,
+                uses_x8: true,
+            )
+        }
+    }
+}
+
+local check_sret_regs(regs: [int], max_words: int) -> int = if regs.len > max_words { 1 } else {
+    loop i {
+        initial .err = 0;
+        while i < regs.len && err == 0;
+        r = gi(regs, i, -1);
+        err' = if !ok_r30(r) then 2 else if r == REG_X8 then 3 else 0;
+    }.err
+};
+
+local emit_sret_xfer(ws: [int], base_reg: int, base_off: int, regs: [int], is_load: bool) -> [int] {
+    op_pair = if is_load then A64_OP[#ldp_off] else A64_OP[#stp_off];
+    op_one = if is_load then A64_OP[#ldr_uoff] else A64_OP[#str_uoff];
+    loop {
+        initial .i = 0;
+        initial .out = ws;
+        while i < regs.len;
+        (off, r0) = (base_off + i * WORD_BYTES, gi(regs, i, 0));
+        can_pair = i + 1 < regs.len && off <= STP_OFF_MAX_BYTES && (!is_load || r0 != gi(regs, i + 1, 0));
+        if can_pair {
+            out' = push_inst(out, op_pair, r0, base_reg, 0, gi(regs, i + 1, 0), off, 0);
+            i' = i + 2;
+        } else {
+            out' = push_inst(out, op_one, r0, base_reg, 0, 0, off, 0);
+            i' = i + 1;
+        }
+    }.out
+}
+
+/// Lowers caller-side AAPCS64 `x8` indirect `sret` call: optional 16B-aligned `SP` reservation,
+/// `ADD X8, SP, #sret_sp_off`, `BLR X<target_reg>`, `LDP`/`LDR` reload, and optional `SP` restore.
+arm64_lower_sret_caller(
+    size_bytes: int,
+    sret_sp_off: int,
+    target_reg: int,
+    dst_regs: [int],
+    allocate_slot: bool,
+) -> Arm64SretEmit | Arm64BitopSretErr {
+    if !ok_r30(target_reg) { #invalidReg } else if target_reg == REG_X8 { #sretAliasedX8 } else {
+        match arm64_plan_sret_slot(size_bytes, sret_sp_off) {
+            (e is Arm64BitopSretErr) -> e,
+            plan -> {
+                rc = check_sret_regs(dst_regs, plan.word_count);
+                if rc == 1 { #invalidSize } else if rc == 2 { #invalidReg } else if rc == 3 {
+                    #sretAliasedX8
+                } else {
+                    w0 = if allocate_slot then emit_sp_delta(
+                        [],
+                        A64_OP[#sub_imm],
+                        plan.aligned_bytes,
+                    ) else [];
+                    w1 = push_inst(w0, A64_OP[#add_imm], REG_X8, REG_SP_ZR, 0, 0, sret_sp_off, 0);
+                    w2 = push_inst(w1, A64_OP[#blr], 0, target_reg, 0, 0, 0, 0);
+                    w3 = emit_sret_xfer(w2, REG_SP_ZR, sret_sp_off, dst_regs, true);
+                    w4 = if allocate_slot then emit_sp_delta(
+                        w3,
+                        A64_OP[#add_imm],
+                        plan.aligned_bytes,
+                    ) else w3;
+                    Arm64SretEmit(
+                        plan:,
+                        words: w4,
+                        bytes: words_to_bytes(w4),
+                        dit_safe: arm64_words_dit_safe(w4),
+                    )
+                }
+            },
+        }
+    }
+}
+
+/// Lowers callee-side AAPCS64 `x8` indirect `sret` writeback (`STP`/`STR` through `[X8, #off]`).
+arm64_lower_sret_callee_store(size_bytes: int, src_regs: [int]) -> Arm64SretEmit | Arm64BitopSretErr {
+    match arm64_plan_sret_slot(size_bytes, 0) {
+        (e is Arm64BitopSretErr) -> e,
+        plan -> {
+            rc = check_sret_regs(src_regs, plan.word_count);
+            if rc == 1 { #invalidSize } else if rc == 2 { #invalidReg } else if rc == 3 {
+                #sretAliasedX8
+            } else {
+                ws = emit_sret_xfer([], REG_X8, 0, src_regs, false);
+                Arm64SretEmit(plan:, words: ws, bytes: words_to_bytes(ws), dit_safe: arm64_words_dit_safe(ws))
+            }
+        },
+    }
+}
+
+// --- 5. 16-Byte-Aligned `sp` Bump-Arena Mark / Alloc / Rewind Lowering ---
+
+/// Lowers bump-arena mark: `ADD X<mark_reg>, SP, #0` (`MOV X<mark_reg>, SP`).
+arm64_lower_arena_mark(mark_reg: int) -> Arm64ArenaEmit | Arm64BitopSretErr = if !ok_arena_reg(mark_reg) {
+    #invalidReg
+} else {
+    ws = push_inst([], A64_OP[#add_imm], mark_reg, REG_SP_ZR, 0, 0, 0, 0);
+    Arm64ArenaEmit(
+        requested_bytes: 0,
+        aligned_bytes: 0,
+        mark_reg:,
+        ptr_reg: mark_reg,
+        words: ws,
+        bytes: words_to_bytes(ws),
+        dit_safe: arm64_words_dit_safe(ws),
+        scrubbed: false,
+    )
+};
+
+/// Lowers 16-byte-aligned `sp` bump-arena allocation (`SUB SP, SP, #aligned` + `MOV X<ptr_reg>, SP`).
+arm64_lower_arena_alloc(ptr_reg: int, size_bytes: int) -> Arm64ArenaEmit | Arm64BitopSretErr {
+    if !ok_arena_reg(ptr_reg) { #invalidReg } else if size_bytes <= 0 { #invalidSize } else {
+        aligned = arm64_align16(size_bytes);
+        if aligned > ARENA_MAX_BYTES { #arenaOverflow } else {
+            w0 = emit_sp_delta([], A64_OP[#sub_imm], aligned);
+            ws = push_inst(w0, A64_OP[#add_imm], ptr_reg, REG_SP_ZR, 0, 0, 0, 0);
+            Arm64ArenaEmit(
+                requested_bytes: size_bytes,
+                aligned_bytes: aligned,
+                mark_reg: -1,
+                ptr_reg:,
+                words: ws,
+                bytes: words_to_bytes(ws),
+                dit_safe: arm64_words_dit_safe(ws),
+                scrubbed: false,
+            )
+        }
+    }
+}
+
+/// Lowers `O(1)` bump-arena rewind (`MOV SP, X<mark_reg>`) with mandatory `STP XZR, XZR` scrubbing under
+/// `@cryptosafe` (fails closed with `#cryptosafeForbidden` if `cryptosafe && scrub_bytes == 0`).
+arm64_lower_arena_rewind(mark_reg: int, scrub_bytes: int, cryptosafe: bool) -> Arm64ArenaEmit
+    | Arm64BitopSretErr {
+    if !ok_arena_reg(mark_reg) { #invalidReg } else if scrub_bytes < 0 { #invalidSize } else if cryptosafe
+        && scrub_bytes == 0 { #cryptosafeForbidden } else if scrub_bytes mod STACK_ALIGN != 0 {
+        #misalignedOffset
+    } else if scrub_bytes > STP_OFF_MAX_BYTES + STACK_ALIGN { #offsetOutOfRange } else {
+        w0 = loop {
+            initial .off = 0;
+            initial .out: [int] = [];
+            while off < scrub_bytes;
+            out' = push_inst(out, A64_OP[#stp_off], REG_SP_ZR, REG_SP_ZR, 0, REG_SP_ZR, off, 0);
+            off' = off + STACK_ALIGN;
+        }.out;
+        ws = push_inst(w0, A64_OP[#add_imm], REG_SP_ZR, mark_reg, 0, 0, 0, 0);
+        Arm64ArenaEmit(
+            requested_bytes: scrub_bytes,
+            aligned_bytes: scrub_bytes,
+            mark_reg:,
+            ptr_reg: REG_SP_ZR,
+            words: ws,
+            bytes: words_to_bytes(ws),
+            dit_safe: arm64_words_dit_safe(ws),
+            scrubbed: scrub_bytes > 0,
+        )
+    }
+}
+
+// --- 6. Architectural 64-Bit Bitop & Bump-Arena Evaluators ---
+
+local clz64(v: int) -> int {
+    u = u64_wrap(v);
+    if u == 0 { 64 } else {
+        loop {
+            initial .n = 0;
+            initial .b = 63;
+            while b >= 0 && bitAnd(shr(u, b), 1) == 0;
+            (n', b') = (n + 1, b - 1);
+        }.n
+    }
+}
+
+local rbit64(v: int) -> int {
+    u = u64_wrap(v);
+    loop i {
+        initial .acc = 0;
+        while i < 64;
+        acc' = bitOr(acc, shl(bitAnd(shr(u, i), 1), 63 - i));
+    }.acc
+}
+
+local cnt_8b_u64(v: int) -> int {
+    u = u64_wrap(v);
+    loop i {
+        initial .acc = 0;
+        while i < 8;
+        b = bitAnd(shr(u, i * 8), 255);
+        bc = loop j {
+            initial .c = 0;
+            while j < 8;
+            c' = c + bitAnd(shr(b, j), 1);
+        }.c;
+        acc' = bitOr(acc, shl(bc, i * 8));
+    }.acc
+}
+
+local addv_8b_u64(v: int) -> int {
+    u = u64_wrap(v);
+    bitAnd(
+        loop i {
+            initial .acc = 0;
+            while i < 8;
+            acc' = acc + bitAnd(shr(u, i * 8), 255);
+        }.acc,
+        255,
+    )
+}
+
+/// Evaluates decoded AArch64 hardware bitop words (`EXTR`/`ROR`, `CLZ`, `RBIT`, `FMOV`, `CNT`, `ADDV`,
+/// `UMOV`) over 64-bit `X` and `V` registers and returns `X[dst_reg]`.
+eval_bitop_words(words: [int], init_x: int, src_reg: int, dst_reg: int) -> int {
+    st = loop i {
+        initial .xs = set_i(fill_i(32, 0), src_reg, u64_wrap(init_x));
+        initial .vs = fill_i(32, 0);
+        while i < words.len;
+        d = decode_word(gi(words, i, -1));
+        if d.op == A64_OP[#extr] {
+            (hi, lo) = (gi(xs, d.rn, 0), gi(xs, d.rm, 0));
+            res = if d.shift == 0 then lo else u64_wrap(bitOr(shr(lo, d.shift), shl(hi, 64 - d.shift)));
+            xs' = set_i(xs, d.rd, res);
+        } else if d.op == A64_OP[#clz_x] {
+            xs' = set_i(xs, d.rd, clz64(gi(xs, d.rn, 0)));
+        } else if d.op == A64_OP[#rbit_x] {
+            xs' = set_i(xs, d.rd, rbit64(gi(xs, d.rn, 0)));
+        } else if d.op == A64_OP[#fmov_dx] {
+            vs' = set_i(vs, d.rd, gi(xs, d.rn, 0));
+        } else if d.op == A64_OP[#cnt_8b] {
+            vs' = set_i(vs, d.rd, cnt_8b_u64(gi(vs, d.rn, 0)));
+        } else if d.op == A64_OP[#addv_8b] {
+            vs' = set_i(vs, d.rd, addv_8b_u64(gi(vs, d.rn, 0)));
+        } else if d.op == A64_OP[#umov_w_b] {
+            xs' = set_i(xs, d.rd, bitAnd(gi(vs, d.rn, 0), 255));
+        }
+    };
+    gi(st.xs, dst_reg, 0)
+}
+
+/// Traces decoded bump-arena `ADD`/`SUB` immediate and `STP XZR, XZR, [SP, #off]` words from [init_sp] and
+/// returns `(final_sp, mark_val, ptr_val, scrubbed_bytes)`.
+eval_arena_sp_trace(words: [int], init_sp: int, mark_reg: int, ptr_reg: int) -> (int, int, int, int) {
+    st = loop i {
+        initial .rs = set_i(fill_i(32, 0), REG_SP_ZR, init_sp);
+        initial .scrub = 0;
+        while i < words.len;
+        d = decode_word(gi(words, i, -1));
+        if d.op == A64_OP[#add_imm] {
+            rs' = set_i(rs, d.rd, gi(rs, d.rn, 0) + shl(d.imm, d.shift));
+        } else if d.op == A64_OP[#sub_imm] {
+            rs' = set_i(rs, d.rd, gi(rs, d.rn, 0) - shl(d.imm, d.shift));
+        } else if d.op == A64_OP[#stp_off] && d.rd == REG_SP_ZR && d.ra == REG_SP_ZR && d.rn == REG_SP_ZR {
+            scrub' = scrub + STACK_ALIGN;
+        }
+    };
+    (gi(st.rs, REG_SP_ZR, 0), gi(st.rs, mark_reg, 0), gi(st.rs, ptr_reg, 0), st.scrub)
+}
