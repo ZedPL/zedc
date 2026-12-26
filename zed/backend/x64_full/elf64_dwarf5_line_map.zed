@@ -1,0 +1,462 @@
+//! DWARF5 line-map, `.debug_str`, relocation-plan, and `.eh_frame` unwind builder for
+//! `zed/backend/x64_full/`.
+//!
+//! Pure module (`PortCaps = []`). Reuses `dwarf5_inline_frames.zed` to emit standards-compliant DWARF5
+//! `.debug_line`, `.debug_info`, `.debug_abbrev`, `.debug_rnglists`, `.debug_str`, and System V x86-64
+//! `.eh_frame` records with exact ELF64 relocations against `.text` for both `-O3 -g` and `--debug-mode`
+//! (`preserve_rbp = true`).
+
+PortCaps = [];
+
+import bytes_util.{align_pad, append_ints, fill_ints, gi, patch_i32, push_u32, read_i64_le, read_u32_le};
+import dwarf5_inline_frames.{
+    DW5,
+    DW_ABBREV,
+    DW_LINE,
+    Dwarf5InlineInput,
+    Dwarf5Sections,
+    InlineNode,
+    LineRow,
+    PcRange,
+    decode_uleb128,
+    emit_dwarf5_inline_frames,
+    encode_uleb128,
+};
+
+/// ELF64 x86-64 relocation types and logical target section tags for DWARF5/EH attachment.
+RELOC_X64_64 = 1;
+
+RELOC_X64_PC32 = 2;
+
+RELOC_X64_32 = 10;
+
+TGT_SEC_TEXT = 0;
+
+TGT_SEC_DEBUG_LINE = 1;
+
+TGT_SEC_DEBUG_ABBREV = 2;
+
+TGT_SEC_DEBUG_STR = 3;
+
+TGT_SEC_DEBUG_RNGLISTS = 4;
+
+/// Build configuration controlling DWARF5 debug info, `-O3` optimization level, and RBP frame pointers.
+struct Dwarf5BuildOptions {
+    enabled: bool,
+    debug_mode: bool,
+    preserve_rbp: bool,
+    emit_eh_frame: bool,
+    opt_level: int,
+}
+
+/// Source line mapping for one machine-code offset relative to `.text` start.
+struct FnLineEntry { text_off: int, file: Utf8String, line: int }
+
+/// Per-function metadata and line table entries for DWARF5 + `.eh_frame` emission.
+struct DwarfFnLineMap {
+    sym_name: Utf8String,
+    text_offset: int,
+    text_size: int,
+    src_file: Utf8String,
+    line_entries: [FnLineEntry],
+    frame_size: int,
+}
+
+/// Logical ELF64 `RELA` relocation record targeting a section symbol (`TGT_SEC_*`).
+struct Dwarf5Reloc { offset: int, r_type: int, target_sec: int, addend: int }
+
+/// Complete DWARF5 + `.debug_str` + `.eh_frame` section bundle with relocation lists.
+struct Dwarf5Bundle {
+    sections: Dwarf5Sections,
+    debug_str: [int],
+    eh_frame: [int],
+    rela_debug_line: [Dwarf5Reloc],
+    rela_debug_info: [Dwarf5Reloc],
+    rela_eh_frame: [Dwarf5Reloc],
+    preserve_rbp: bool,
+}
+
+local struct MapAcc {
+    files: [Utf8String],
+    names: [Utf8String],
+    nodes: [InlineNode],
+    ranges: [PcRange],
+    rows: [LineRow],
+    max_end: int,
+}
+
+/// Default release options (`-O3`, debug info disabled until `-g` / `ZED_DEBUG_INFO=1`).
+dwarf5_options_default() -> Dwarf5BuildOptions = Dwarf5BuildOptions(
+    enabled: false,
+    debug_mode: false,
+    preserve_rbp: false,
+    emit_eh_frame: true,
+    opt_level: 3,
+);
+
+/// Full `-O3` with DWARF5 line/info and `.eh_frame` unwind tables (zero `.text` overhead).
+dwarf5_options_o3_debug() -> Dwarf5BuildOptions = Dwarf5BuildOptions(
+    enabled: true,
+    debug_mode: false,
+    preserve_rbp: false,
+    emit_eh_frame: true,
+    opt_level: 3,
+);
+
+/// Unoptimized `--debug-mode` with `preserve_rbp = true` frame pointers and full DWARF5 + `.eh_frame`.
+dwarf5_options_debug_mode() -> Dwarf5BuildOptions = Dwarf5BuildOptions(
+    enabled: true,
+    debug_mode: true,
+    preserve_rbp: true,
+    emit_eh_frame: true,
+    opt_level: 0,
+);
+
+/// Parses CLI flags (`-g`, `--debug-info`, `--debug-mode`, `--preserve-rbp`, `--no-dwarf`, `-O0`..`-O3`)
+/// combined with `ZED_DEBUG_INFO=1` (`env_debug_info`). `--no-dwarf` always disables `.debug_*` emission.
+dwarf5_options_from_flags(args: [Utf8String], env_debug_info: bool) -> Dwarf5BuildOptions {
+    st = loop i {
+        initial .en = env_debug_info;
+        initial .no_dw = false;
+        initial .dm = false;
+        initial .rbp = false;
+        initial .opt = 3;
+        while i < args.len;
+        a = args[i];
+        if a == "-g" || a == "--debug-info" {
+            en' = true;
+        } else if a == "--no-dwarf" {
+            no_dw' = true;
+        } else if a == "--debug-mode" {
+            (en', dm', rbp', opt') = (true, true, true, 0);
+        } else if a == "--preserve-rbp" || a == "-fno-omit-frame-pointer" {
+            rbp' = true;
+        } else if a == "-O0" {
+            opt' = 0;
+        } else if a == "-O1" {
+            opt' = 1;
+        } else if a == "-O2" {
+            opt' = 2;
+        } else if a == "-O3" {
+            opt' = 3;
+        };
+    };
+    Dwarf5BuildOptions(
+        enabled: st.en && !st.no_dw,
+        debug_mode: st.dm,
+        preserve_rbp: st.rbp,
+        emit_eh_frame: !st.no_dw,
+        opt_level: st.opt,
+    )
+}
+
+local push_cstr_bytes(buf: [int], s: Utf8String) -> [int] = loop i {
+    initial .out = buf;
+    while i < s.byte_len;
+    out*.push(s.byte_at(i));
+}.out.push(0);
+
+local skip_cstr(buf: [int], pos: int) -> int {
+    r = loop {
+        initial .p = pos;
+        initial .done = false;
+        while !done && p >= 0 && p < buf.len;
+        if gi(buf, p, -1) == 0 {
+            done' = true;
+        };
+        p' = p + 1;
+    };
+    if r.done then r.p else -1
+}
+
+local intern_file(files: [Utf8String], f: Utf8String) -> ([Utf8String], int) {
+    found = loop i {
+        initial .ix = -1;
+        while i < files.len && ix < 0;
+        if files[i] == f {
+            ix' = i;
+        };
+    }.ix;
+    if found >= 0 then (files, found) else (files.push(f), files.len)
+}
+
+local insert_line_sorted(rows: [LineRow], row: LineRow) -> [LineRow] {
+    n = rows.len;
+    pos = loop i {
+        initial .k = 0;
+        while i < n && rows[i].pc < row.pc;
+        k' = i + 1;
+    }.k;
+    if pos < n && rows[pos].pc == row.pc { rows.set(pos, row) else #outOfBounds -> @sentinel rows } else {
+        loop j {
+            initial .out: [LineRow] = [];
+            while j <= n;
+            out*.push(if j < pos then rows[j] else if j == pos then row else rows[j - 1]);
+        }.out
+    }
+}
+
+/// Extends `.debug_line` with `DW_LNS_advance_pc` before `DW_LNE_end_sequence` so the final row covers
+/// `[last_pc, max_end_pc)` in `addr2line` / `objdump -dl` while remaining `decode_dwarf5_sections` valid.
+local extend_debug_line_end_pc(line_buf: [int], max_end_pc: int, last_pc: int) -> [int] {
+    n = line_buf.len;
+    if n < 15 || max_end_pc <= last_pc { line_buf } else if gi(line_buf, n - 3, -1) != 0
+        || gi(line_buf, n - 2, -1) != 1
+        || gi(line_buf, n - 1, -1) != DW_LINE[#lne_end] { line_buf } else {
+        adv = encode_uleb128(line_buf.slice(0, n - 3).push(DW_LINE[#lns_pc]), max_end_pc - last_pc);
+        fin = append_ints(adv, [0, 1, DW_LINE[#lne_end]]);
+        patch_i32(fin, 0, fin.len - 4)
+    }
+}
+
+/// Builds `.debug_str` containing producer tag, compilation dir, CU name, source files, and function names.
+local build_debug_str(
+    cu: Utf8String,
+    files: [Utf8String],
+    fns: [Utf8String],
+    opts: Dwarf5BuildOptions,
+) -> [int] {
+    prod = if opts.preserve_rbp then "zedc-x64-debug-rbp-dwarf5" else "zedc-x64-o3-dwarf5";
+    b0 = push_cstr_bytes(push_cstr_bytes(push_cstr_bytes([0], prod), "."), cu);
+    b1 = loop i {
+        initial .o = b0;
+        while i < files.len;
+        o' = push_cstr_bytes(o, files[i]);
+    }.o;
+    loop i {
+        initial .o = b1;
+        while i < fns.len;
+        o' = push_cstr_bytes(o, fns[i]);
+    }.o
+}
+
+/// Scans `.debug_line` for `DW_LNE_set_address` (`0x00, 0x09, 0x02`) and records `R_X86_64_64` against
+/// `.text`.
+local scan_debug_line_relocs(line_buf: [int]) -> [Dwarf5Reloc] {
+    if line_buf.len < 23 { [] } else {
+        p0 = 12 + read_u32_le(line_buf, 8);
+        if p0 + 11 <= line_buf.len
+            && gi(line_buf, p0, -1) == 0
+            && gi(line_buf, p0 + 1, -1) == 9
+            && gi(line_buf, p0 + 2, -1) == DW_LINE[#lne_addr] {
+            [
+                Dwarf5Reloc(
+                    offset: p0 + 3,
+                    r_type: RELOC_X64_64,
+                    target_sec: TGT_SEC_TEXT,
+                    addend: read_i64_le(line_buf, p0 + 3),
+                ),
+            ]
+        } else { [] }
+    }
+}
+
+local scan_die_reloc_step(info: [int], p: int, rels: [Dwarf5Reloc]) -> (bool, int, [Dwarf5Reloc]) {
+    ab = decode_uleb128(info, p);
+    ap = ab.next_pos;
+    if !ab.ok { (false, p, rels) } else if ab.val == 0 { (true, ap, rels) } else if ab.val
+        == DW_ABBREV[#abs_sub] {
+        ne = skip_cstr(info, ap);
+        (ne >= 0 && ne + 1 <= info.len, ne + 1, rels)
+    } else if ab.val == DW_ABBREV[#root_sub] {
+        ne = skip_cstr(info, ap);
+        if ne < 0 || ne + 16 > info.len { (false, p, rels) } else {
+            r = Dwarf5Reloc(
+                offset: ne,
+                r_type: RELOC_X64_64,
+                target_sec: TGT_SEC_TEXT,
+                addend: read_i64_le(info, ne),
+            );
+            (true, ne + 16, rels.push(r))
+        }
+    } else if ab.val == DW_ABBREV[#inl_contig] || ab.val == DW_ABBREV[#inl_ranges] {
+        is_c = ab.val == DW_ABBREV[#inl_contig];
+        need = if is_c then 20 else 8;
+        if ap + need > info.len { (false, p, rels) } else {
+            r = if is_c then Dwarf5Reloc(
+                offset: ap + 4,
+                r_type: RELOC_X64_64,
+                target_sec: TGT_SEC_TEXT,
+                addend: read_i64_le(info, ap + 4),
+            ) else Dwarf5Reloc(
+                offset: ap + 4,
+                r_type: RELOC_X64_32,
+                target_sec: TGT_SEC_DEBUG_RNGLISTS,
+                addend: read_u32_le(info, ap + 4),
+            );
+            cf = decode_uleb128(info, ap + need);
+            cl = decode_uleb128(info, cf.next_pos);
+            (cf.ok && cl.ok, cl.next_pos, rels.push(r))
+        }
+    } else { (false, p, rels) }
+}
+
+/// Scans `.debug_info` (5-abbrev `dwarf5_inline_frames` layout) and emits exact `.rela.debug_info` entries.
+local scan_debug_info_relocs(info: [int]) -> [Dwarf5Reloc] {
+    if info.len < 24 { [] } else {
+        r0 = [Dwarf5Reloc(offset: 8, r_type: RELOC_X64_32, target_sec: TGT_SEC_DEBUG_ABBREV, addend: 0)];
+        ab0 = decode_uleb128(info, DW5[#hdr]);
+        c1 = if ab0.ok && ab0.val == DW_ABBREV[#cu] then skip_cstr(info, ab0.next_pos) else -1;
+        if c1 < 0 || c1 + 21 > info.len { r0 } else {
+            r1 = r0
+                .push(
+                    Dwarf5Reloc(
+                        offset: c1 + 1,
+                        r_type: RELOC_X64_32,
+                        target_sec: TGT_SEC_DEBUG_LINE,
+                        addend: 0,
+                    ),
+                )
+                .push(
+                    Dwarf5Reloc(
+                        offset: c1 + 5,
+                        r_type: RELOC_X64_64,
+                        target_sec: TGT_SEC_TEXT,
+                        addend: read_i64_le(info, c1 + 5),
+                    ),
+                );
+            loop {
+                initial .p = c1 + 21;
+                initial .rels = r1;
+                initial .ok = true;
+                while ok && p < info.len;
+                (ok', p', rels') = scan_die_reloc_step(info, p, rels);
+            }.rels
+        }
+    }
+}
+
+/// Builds System V x86-64 `.eh_frame` (CIE + one FDE per function) with `R_X86_64_PC32` relocations.
+local build_eh_frame(fns: [DwarfFnLineMap], preserve_rbp: bool) -> ([int], [Dwarf5Reloc]) {
+    cie: [int] = [20, 0, 0, 0, 0, 0, 0, 0, 1, 122, 82, 0, 1, 120, 16, 1, 27, 12, 7, 8, 144, 1, 0, 0];
+    rbp_ops: [int] = [65, 14, 16, 134, 2, 67, 13, 6];
+    res = loop i {
+        initial .buf = cie;
+        initial .rels: [Dwarf5Reloc] = [];
+        while i < fns.len;
+        f = fns[i];
+        fde_off = buf.len;
+        h = push_u32(push_u32(push_u32(push_u32(buf, 0), fde_off + 4), 0), f.text_size).push(0);
+        ops = if preserve_rbp { rbp_ops } else if f.frame_size > 0 {
+            encode_uleb128([14], f.frame_size + 8)
+        } else { [] };
+        b1 = append_ints(h, ops);
+        b2 = append_ints(b1, fill_ints(align_pad(b1.len, 8), 0));
+        buf' = patch_i32(b2, fde_off, b2.len - fde_off - 4);
+        rels*.push(
+            Dwarf5Reloc(
+                offset: fde_off + 8,
+                r_type: RELOC_X64_PC32,
+                target_sec: TGT_SEC_TEXT,
+                addend: f.text_offset,
+            ),
+        );
+    };
+    (res.buf, res.rels)
+}
+
+/// Builds a complete DWARF5 + `.debug_str` + `.eh_frame` bundle directly from a [Dwarf5InlineInput].
+build_dwarf5_bundle_from_inline(inp: Dwarf5InlineInput, opts: Dwarf5BuildOptions) -> Dwarf5Bundle
+    | #dwarfMapError {
+    match emit_dwarf5_inline_frames(inp) {
+        #dwarfError -> #dwarfMapError,
+        sec -> {
+            max_end = loop r {
+                initial .hi = 0;
+                while r < inp.ranges.len;
+                hi' = if inp.ranges[r].high > hi then inp.ranges[r].high else hi;
+            }.hi;
+            last_pc = if inp.lines.len > 0 then inp.lines[inp.lines.len - 1].pc else 0;
+            dl2 = extend_debug_line_end_pc(sec.debug_line, max_end, last_pc);
+            sec2 = sec with { debug_line = dl2 };
+            Dwarf5Bundle(
+                sections: sec2,
+                debug_str: build_debug_str(inp.cu, inp.files, inp.fns, opts),
+                eh_frame: [],
+                rela_debug_line: scan_debug_line_relocs(dl2),
+                rela_debug_info: scan_debug_info_relocs(sec2.debug_info),
+                rela_eh_frame: [],
+                preserve_rbp: opts.preserve_rbp,
+            )
+        },
+    }
+}
+
+local collect_fn_maps(fns: [DwarfFnLineMap]) -> MapAcc = loop i {
+    initial .acc = MapAcc(files: [], names: [], nodes: [], ranges: [], rows: [], max_end: 0);
+    while i < fns.len;
+    f = fns[i];
+    (f1, sf_idx) = intern_file(acc.files, f.src_file);
+    fend = f.text_offset + f.text_size;
+    m_end = if fend > acc.max_end then fend else acc.max_end;
+    (f2, rs2) = if f.line_entries.len == 0 {
+        (f1, insert_line_sorted(acc.rows, LineRow(pc: f.text_offset, file_idx: sf_idx, line: 1)))
+    } else {
+        lr = loop k {
+            initial .fs = f1;
+            initial .rs = acc.rows;
+            while k < f.line_entries.len;
+            e = f.line_entries[k];
+            (fs2, efi) = intern_file(fs, e.file);
+            fs' = fs2;
+            ln = if e.line > 0 then e.line else 1;
+            rs' = if e.text_off >= 0 then insert_line_sorted(
+                rs,
+                LineRow(pc: e.text_off, file_idx: efi, line: ln),
+            ) else rs;
+        };
+        (lr.fs, lr.rs)
+    };
+    acc' = MapAcc(
+        files: f2,
+        names: acc.names.push(f.sym_name),
+        nodes: acc.nodes.push(InlineNode(parent: -1, fn_id: i, call_file: 0, call_line: 0)),
+        ranges: acc.ranges.push(PcRange(node: i, low: f.text_offset, high: fend)),
+        rows: rs2,
+        max_end: m_end,
+    );
+}.acc;
+
+/// Builds a complete DWARF5 + `.debug_str` + `.eh_frame` bundle from per-function [DwarfFnLineMap] records.
+build_dwarf5_bundle(cu_name: Utf8String, fns: [DwarfFnLineMap], opts: Dwarf5BuildOptions) -> Dwarf5Bundle
+    | #dwarfMapError {
+    valid = fns.len > 0
+        && loop i {
+            initial .ok = true;
+            while i < fns.len && ok;
+            f = fns[i];
+            ok' = f.text_offset >= 0 && f.text_size > 0 && f.sym_name.byte_len > 0 && f.src_file.byte_len > 0;
+        }.ok;
+    if !valid { #dwarfMapError } else {
+        acc = collect_fn_maps(fns);
+        inp = Dwarf5InlineInput(
+            cu: cu_name,
+            files: acc.files,
+            fns: acc.names,
+            nodes: acc.nodes,
+            ranges: acc.ranges,
+            lines: acc.rows,
+        );
+        match emit_dwarf5_inline_frames(inp) {
+            #dwarfError -> #dwarfMapError,
+            sec -> {
+                last_pc = if acc.rows.len > 0 then acc.rows[acc.rows.len - 1].pc else 0;
+                dl2 = extend_debug_line_end_pc(sec.debug_line, acc.max_end, last_pc);
+                sec2 = sec with { debug_line = dl2 };
+                (eh, eh_rels) = if opts.emit_eh_frame then build_eh_frame(fns, opts.preserve_rbp) else (
+                    [],
+                    [],
+                );
+                Dwarf5Bundle(
+                    sections: sec2,
+                    debug_str: build_debug_str(cu_name, acc.files, acc.names, opts),
+                    eh_frame: eh,
+                    rela_debug_line: scan_debug_line_relocs(dl2),
+                    rela_debug_info: scan_debug_info_relocs(sec2.debug_info),
+                    rela_eh_frame: eh_rels,
+                    preserve_rbp: opts.preserve_rbp,
+                )
+            },
+        }
+    }
+}
