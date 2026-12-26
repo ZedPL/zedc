@@ -1,0 +1,493 @@
+//! Pure-Zed (`PortCaps = []`) HFSort-C3 Call-Graph Clustering & Hot/Cold Function Section Splitting pass
+//! minimizing I-TLB and L1i misses across multi-module self-hosted binaries.
+
+PortCaps = [];
+
+C3_PAGE_BYTES = 4096;
+
+C3_L1I_LINE_BYTES = 64;
+
+/// Target executable text section assigned by hot/cold function classification and splitting.
+type TextSection = #secTextHot | #secTextStartup | #secTextUnlikely | #secTextColdSplit | #secTextCrypto;
+
+/// Fail-closed validation error atom for call-graph construction and C3 layout planning.
+type SplitErr = #errEmptyGraph | #errInvalidFuncId | #errInvalidSize | #errInvalidWeight | #errInvalidConfig;
+
+/// Profiled function node in a multi-module interprocedural call graph.
+struct CgFunc {
+    id: int,
+    module_id: int,
+    size_bytes: int,
+    hot_bytes: int,
+    samples: int,
+    is_entry: bool,
+    is_cryptosafe: bool,
+}
+
+/// Directed weighted call-graph edge `caller -> callee` with callsite byte offset in `caller`.
+struct CgEdge { caller: int, callee: int, weight: int, caller_offset: int }
+
+/// Tuning parameters for HFSort-C3 clustering, hot/cold section splitting, and I-TLB/L1i alignment.
+struct C3Config {
+    max_cluster_bytes: int,
+    max_density_ratio: int,
+    hot_weight_pct: int,
+    min_split_cold_bytes: int,
+    stub_overhead_bytes: int,
+    page_bytes: int,
+    l1i_line_bytes: int,
+    align_bytes: int,
+}
+
+/// Multi-module weighted call graph holding functions and dynamic call edges.
+struct CallGraph { funcs: [CgFunc], edges: [CgEdge] }
+
+/// Emitted code fragment with assigned section, C3 cluster ID, and aligned byte offset.
+struct PlacedFragment {
+    func_id: int,
+    module_id: int,
+    section: TextSection,
+    cluster_id: int,
+    offset_bytes: int,
+    size_bytes: int,
+    is_cold_split: bool,
+}
+
+/// I-TLB page footprint, L1i cache-line footprint, and weighted call-distance locality metrics.
+struct LocalityMetrics {
+    hot_bytes_total: int,
+    cold_split_bytes_saved: int,
+    hot_itlb_pages: int,
+    hot_l1i_lines: int,
+    weighted_call_distance: int,
+    cross_page_call_weight: int,
+    cross_module_merged_edges: int,
+}
+
+/// Complete C3 + hot/cold section splitting plan with baseline vs. optimized locality telemetry.
+struct SplitLayoutPlan {
+    hot_order: [int],
+    startup_order: [int],
+    cold_order: [int],
+    crypto_order: [int],
+    fragments: [PlacedFragment],
+    cluster_of: [int],
+    split_count: int,
+    baseline_metrics: LocalityMetrics,
+    optimized_metrics: LocalityMetrics,
+    bijection_ok: bool,
+}
+
+local struct C3St { h: [int], t: [int], nx: [int], sz: [int], sm: [int], al: [int] }
+
+local struct Part { hf: [int], hd: [int], su: [int], cd: [int], cr: [int] }
+
+local struct LBuild { fr: [PlacedFragment], ad: [int], cof: [int], off: int, hb: int, sb: int, sc: int }
+
+local fill_i(n: int, v: int) -> [int] = loop i {
+    initial .a: [int] = [];
+    while i < n;
+    a' = a.push(v);
+}.a;
+
+local gi(xs: [int], i: int, d: int) -> int = if i >= 0 && i < xs.len { xs[i] } else { d };
+
+local si(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len { xs.set(i, v) } else { xs };
+
+local align_up(v: int, a: int) -> int = if a <= 1 { v } else { (v + a - 1) / a * a };
+
+local ceil_div(v: int, d: int) -> int = if v <= 0 || d <= 0 { 0 } else { (v + d - 1) / d };
+
+/// Returns default HFSort-C3 and hot/cold splitting configuration (`4 KiB` I-TLB, `64 B` L1i, `1 MiB` cap).
+c3_config_default() -> C3Config = C3Config(
+    max_cluster_bytes: 1048576,
+    max_density_ratio: 8,
+    hot_weight_pct: 95,
+    min_split_cold_bytes: 64,
+    stub_overhead_bytes: 8,
+    page_bytes: C3_PAGE_BYTES,
+    l1i_line_bytes: C3_L1I_LINE_BYTES,
+    align_bytes: 16,
+);
+
+/// Validates [cfg] bounds fail-closed before running the pass.
+c3_config_validate(c: C3Config) -> C3Config | SplitErr {
+    ok = c.page_bytes > 0
+        && c.l1i_line_bytes > 0
+        && c.align_bytes > 0
+        && c.max_cluster_bytes >= c.page_bytes
+        && c.max_density_ratio >= 1
+        && c.hot_weight_pct >= 1
+        && c.hot_weight_pct <= 100
+        && c.min_split_cold_bytes >= 1
+        && c.stub_overhead_bytes >= 0;
+    if ok { c } else { #errInvalidConfig }
+}
+
+/// Creates an empty multi-module [CallGraph].
+cg_new() -> CallGraph = CallGraph(funcs: [], edges: []);
+
+/// Registers a profiled function on [cg], returning `(updated_graph, func_id)`.
+cg_add_func(
+    cg: CallGraph,
+    module_id: int,
+    size_bytes: int,
+    hot_bytes: int,
+    samples: int,
+    is_entry: bool,
+    is_cryptosafe: bool,
+) -> (CallGraph, int) | SplitErr {
+    bad = size_bytes <= 0 || hot_bytes < 0 || hot_bytes > size_bytes || samples < 0 || module_id < 0;
+    if bad { #errInvalidSize } else {
+        fid = cg.funcs.len;
+        f = CgFunc(id: fid, module_id:, size_bytes:, hot_bytes:, samples:, is_entry:, is_cryptosafe:);
+        (cg with { funcs = cg.funcs.push(f) }, fid)
+    }
+}
+
+/// Adds a weighted directed call edge `caller -> callee` at byte offset [caller_offset].
+cg_add_edge(cg: CallGraph, caller: int, callee: int, weight: int, caller_offset: int) -> CallGraph
+    | SplitErr = if caller < 0 || caller >= cg.funcs.len || callee < 0 || callee >= cg.funcs.len {
+    #errInvalidFuncId
+} else if weight <= 0 || caller_offset < 0 { #errInvalidWeight } else {
+    cg with { edges = cg.edges.push(CgEdge(caller:, callee:, weight:, caller_offset:)) }
+};
+
+local scale_pair(a: int, b: int) -> (int, int) {
+    r = loop {
+        initial .x = a;
+        initial .y = b;
+        while x > 1000000000 || y > 1000000000;
+        x' = x / 1024;
+        y' = y / 1024;
+    };
+    (r.x, r.y)
+}
+
+/// Exact deterministic density comparison `s1 / sz1 > s2 / sz2` using overflow-safe integer cross-products.
+c3_density_gt(s1: int, sz1: int, s2: int, sz2: int) -> bool = if sz1 <= 0 || sz2 <= 0 { false } else {
+    (a1, a2) = scale_pair(s1, s2);
+    a1 * sz2 > a2 * sz1
+};
+
+/// Returns `true` iff merging callee cluster into caller cluster respects C3 size cap and density guard.
+c3_can_merge_clusters(cs: int, csz: int, es: int, esz: int, cfg: C3Config) -> bool {
+    msz = csz + esz;
+    if csz <= 0 || esz <= 0 || msz > cfg.max_cluster_bytes { false } else {
+        (ms, xs) = scale_pair(cs + es, es);
+        ms * esz * cfg.max_density_ratio >= xs * msz
+    }
+}
+
+local split_ok(f: CgFunc, c: C3Config) -> bool = !f.is_cryptosafe
+    && f.hot_bytes > 0
+    && f.size_bytes - f.hot_bytes >= c.min_split_cold_bytes
+    && f.hot_bytes + c.stub_overhead_bytes < f.size_bytes;
+
+local sort_dens_desc(ids: [int], num: [int], den: [int]) -> [int] = loop i {
+    initial .a = ids;
+    while i < a.len;
+    key = a[i];
+    (kn, kd) = (gi(num, key, 0), gi(den, key, 1));
+    idx = loop {
+        initial .p = i;
+        initial .done = false;
+        while p > 0 && !done;
+        prev = a[p - 1];
+        (pn, pd) = (gi(num, prev, 0), gi(den, prev, 1));
+        mv = c3_density_gt(kn, kd, pn, pd)
+            || !c3_density_gt(pn, pd, kn, kd) && (kn > pn || kn == pn && key < prev);
+        p' = if mv { p - 1 } else { p };
+        done' = !mv;
+    }.p;
+    a' = loop {
+        initial .k = i;
+        initial .arr = a;
+        while k > idx;
+        arr' = arr.set(k, arr[k - 1]);
+        k' = k - 1;
+    }.arr.set(idx, key);
+}.a;
+
+local classify_funcs(cg: CallGraph, cfg: C3Config) -> Part {
+    n = cg.funcs.len;
+    st = loop i {
+        initial .cands: [int] = [];
+        initial .sc = fill_i(n, 0);
+        initial .tot = 0;
+        initial .cr: [int] = [];
+        while i < n;
+        f = cg.funcs[i];
+        cr' = if f.is_cryptosafe { cr.push(i) } else { cr };
+        cands' = if !f.is_cryptosafe { cands.push(i) } else { cands };
+        sc' = si(sc, i, f.samples);
+        tot' = if !f.is_cryptosafe { tot + f.samples } else { tot };
+    };
+    (ord, tgt) = (sort_dens_desc(st.cands, st.sc, fill_i(n, 1)), ceil_div(st.tot * cfg.hot_weight_pct, 100));
+    p = loop i {
+        initial .hf = fill_i(n, 0);
+        initial .hd: [int] = [];
+        initial .su: [int] = [];
+        initial .cd: [int] = [];
+        initial .cum = 0;
+        while i < ord.len;
+        f = cg.funcs[ord[i]];
+        is_h = f.samples > 0 && (hd.len == 0 || cum < tgt);
+        hf' = if is_h { si(hf, f.id, 1) } else { hf };
+        hd' = if is_h { hd.push(f.id) } else { hd };
+        cum' = if is_h { cum + f.samples } else { cum };
+        su' = if !is_h && f.is_entry { su.push(f.id) } else { su };
+        cd' = if !is_h && !f.is_entry { cd.push(f.id) } else { cd };
+    };
+    Part(hf: p.hf, hd: p.hd, su: p.su, cd: p.cd, cr: st.cr)
+}
+
+local best_hot_caller(cg: CallGraph, hf: [int], callee: int) -> int {
+    ws = loop i {
+        initial .w = fill_i(cg.funcs.len, 0);
+        while i < cg.edges.len;
+        e = cg.edges[i];
+        w' = if e.callee == callee && e.caller != callee && gi(hf, e.caller, 0) == 1 {
+            si(w, e.caller, gi(w, e.caller, 0) + e.weight)
+        } else { w };
+    }.w;
+    loop u {
+        initial .best = -1;
+        initial .bw = 0;
+        while u < cg.funcs.len;
+        wu = gi(ws, u, 0);
+        best' = if wu > bw { u } else { best };
+        bw' = if wu > bw { wu } else { bw };
+    }.best
+}
+
+local find_head(h: [int], x: int) -> int = loop {
+    initial .c = x;
+    while gi(h, c, c) != c;
+    c' = gi(h, c, c);
+}.c;
+
+local run_c3(cg: CallGraph, part: Part, cfg: C3Config) -> C3St {
+    n = cg.funcs.len;
+    init = loop i {
+        initial .h = fill_i(n, 0);
+        initial .sz = fill_i(n, 0);
+        initial .sm = fill_i(n, 0);
+        initial .al = fill_i(n, 0);
+        while i < n;
+        (f, ih) = (cg.funcs[i], gi(part.hf, i, 0) == 1);
+        esz = if split_ok(f, cfg) { f.hot_bytes + cfg.stub_overhead_bytes } else { f.size_bytes };
+        h' = si(h, i, i);
+        sz' = if ih { si(sz, i, esz) } else { sz };
+        sm' = if ih { si(sm, i, f.samples) } else { sm };
+        al' = if ih { si(al, i, 1) } else { al };
+    };
+    st0 = C3St(h: init.h, t: init.h, nx: fill_i(n, -1), sz: init.sz, sm: init.sm, al: init.al);
+    loop k {
+        initial .st = st0;
+        while k < part.hd.len;
+        (callee, caller) = (part.hd[k], best_hot_caller(cg, part.hf, part.hd[k]));
+        st' = if caller < 0 { st } else {
+            (hc, he) = (find_head(st.h, caller), find_head(st.h, callee));
+            ok = hc != he
+                && c3_can_merge_clusters(
+                    gi(st.sm, hc, 0),
+                    gi(st.sz, hc, 0),
+                    gi(st.sm, he, 0),
+                    gi(st.sz, he, 0),
+                    cfg,
+                );
+            if !ok { st } else {
+                C3St(
+                    h: si(st.h, he, hc),
+                    t: si(st.t, hc, gi(st.t, he, he)),
+                    nx: si(st.nx, gi(st.t, hc, hc), he),
+                    sz: si(st.sz, hc, gi(st.sz, hc, 0) + gi(st.sz, he, 0)),
+                    sm: si(st.sm, hc, gi(st.sm, hc, 0) + gi(st.sm, he, 0)),
+                    al: si(st.al, he, 0),
+                )
+            }
+        };
+    }.st
+}
+
+local materialize_c3(n: int, st: C3St) -> ([int], [int]) {
+    raw = loop i {
+        initial .hs: [int] = [];
+        while i < n;
+        hs' = if gi(st.al, i, 0) == 1 { hs.push(i) } else { hs };
+    }.hs;
+    heads = sort_dens_desc(raw, st.sm, st.sz);
+    res = loop ci {
+        initial .ord: [int] = [];
+        initial .cof = fill_i(n, -1);
+        while ci < heads.len;
+        w = loop {
+            initial .cur = heads[ci];
+            initial .o = ord;
+            initial .c = cof;
+            while cur >= 0;
+            o' = o.push(cur);
+            c' = si(c, cur, ci);
+            cur' = gi(st.nx, cur, -1);
+        };
+        ord' = w.o;
+        cof' = w.c;
+    };
+    (res.ord, res.cof)
+}
+
+local emit_sec(cg: CallGraph, c: C3Config, lb0: LBuild, ord: [int], sec: TextSection) -> LBuild {
+    (hot, cs) = (sec == #secTextHot, sec == #secTextColdSplit);
+    off0 = if hot { 0 } else { align_up(lb0.off, c.page_bytes) };
+    loop i {
+        initial .lb = lb0 with { off = off0 };
+        initial .pcl = -1;
+        while i < ord.len;
+        f = cg.funcs[ord[i]];
+        (sp, cl) = (split_ok(f, c), if cs { -1 } else { gi(lb.cof, f.id, -1) });
+        ao = if hot && cl != pcl { align_up(lb.off, c.l1i_line_bytes) } else {
+            align_up(lb.off, c.align_bytes)
+        };
+        fsz = if cs { f.size_bytes - f.hot_bytes } else if hot && sp {
+            f.hot_bytes + c.stub_overhead_bytes
+        } else { f.size_bytes };
+        fr = PlacedFragment(
+            func_id: f.id,
+            module_id: f.module_id,
+            section: sec,
+            cluster_id: cl,
+            offset_bytes: ao,
+            size_bytes: fsz,
+            is_cold_split: cs,
+        );
+        lb' = if cs && !sp { lb } else {
+            LBuild(
+                fr: lb.fr.push(fr),
+                ad: if cs { lb.ad } else { si(lb.ad, f.id, ao) },
+                cof: lb.cof,
+                off: ao + fsz,
+                hb: if hot { ao + fsz - off0 } else { lb.hb },
+                sb: if hot && sp { lb.sb + f.size_bytes - fsz } else { lb.sb },
+                sc: if hot && sp { lb.sc + 1 } else { lb.sc },
+            )
+        };
+        pcl' = if cs && !sp { pcl } else { cl };
+    }.lb
+}
+
+local eval_metrics(cg: CallGraph, ad: [int], cof: [int], hb: int, sb: int, cfg: C3Config) -> LocalityMetrics {
+    agg = loop i {
+        initial .wd = 0;
+        initial .xp = 0;
+        initial .xm = 0;
+        while i < cg.edges.len;
+        e = cg.edges[i];
+        (fc, fe) = (cg.funcs[e.caller], cg.funcs[e.callee]);
+        spc = gi(ad, e.caller, 0)
+            + if e.caller_offset < fc.size_bytes { e.caller_offset } else { fc.size_bytes };
+        dst = gi(ad, e.callee, 0);
+        wd' = wd + e.weight * if dst >= spc { dst - spc } else { spc - dst };
+        xp' = if spc / cfg.page_bytes != dst / cfg.page_bytes { xp + e.weight } else { xp };
+        (c1, c2) = (gi(cof, e.caller, -1), gi(cof, e.callee, -1));
+        xm' = if c1 >= 0 && c1 == c2 && fc.module_id != fe.module_id { xm + 1 } else { xm };
+    };
+    LocalityMetrics(
+        hot_bytes_total: hb,
+        cold_split_bytes_saved: sb,
+        hot_itlb_pages: ceil_div(hb, cfg.page_bytes),
+        hot_l1i_lines: ceil_div(hb, cfg.l1i_line_bytes),
+        weighted_call_distance: agg.wd,
+        cross_page_call_weight: agg.xp,
+        cross_module_merged_edges: agg.xm,
+    )
+}
+
+local eval_baseline(cg: CallGraph, hf: [int], cfg: C3Config) -> LocalityMetrics {
+    st = loop i {
+        initial .off = 0;
+        initial .ad = fill_i(cg.funcs.len, 0);
+        initial .lo = -1;
+        initial .hi = 0;
+        while i < cg.funcs.len;
+        (ao, sz, ih) = (align_up(off, cfg.align_bytes), cg.funcs[i].size_bytes, gi(hf, i, 0) == 1);
+        ad' = si(ad, i, ao);
+        lo' = if ih && lo < 0 { ao } else { lo };
+        hi' = if ih { ao + sz } else { hi };
+        off' = ao + sz;
+    };
+    eval_metrics(cg, st.ad, fill_i(cg.funcs.len, -1), if st.lo >= 0 { st.hi - st.lo } else { 0 }, 0, cfg)
+}
+
+local mark_ord(cg: CallGraph, seen: [int], ok0: bool, ord: [int], crypto: bool) -> ([int], bool) {
+    r = loop i {
+        initial .c = seen;
+        initial .ok = ok0;
+        while i < ord.len;
+        id = ord[i];
+        ok' = ok && id >= 0 && id < cg.funcs.len && cg.funcs[id].is_cryptosafe == crypto;
+        c' = si(c, id, gi(c, id, 0) + 1);
+    };
+    (r.c, r.ok)
+}
+
+/// Independent TCB verifier checking bijection, `@cryptosafe` isolation, split conservation, and alignment.
+pgo_verify_split_plan(cg: CallGraph, plan: SplitLayoutPlan, cfg: C3Config) -> bool {
+    n = cg.funcs.len;
+    (s1, o1) = mark_ord(cg, fill_i(n, 0), true, plan.hot_order, false);
+    (s2, o2) = mark_ord(cg, s1, o1, plan.startup_order, false);
+    (s3, o3) = mark_ord(cg, s2, o2, plan.cold_order, false);
+    (s4, o4) = mark_ord(cg, s3, o3, plan.crypto_order, true);
+    fc = loop i {
+        initial .ok = o4;
+        initial .hsz = fill_i(n, 0);
+        initial .csz = fill_i(n, 0);
+        initial .pe = 0;
+        while i < plan.fragments.len;
+        (fr, f) = (plan.fragments[i], cg.funcs[plan.fragments[i].func_id]);
+        al = fr.offset_bytes >= pe
+            && fr.offset_bytes == align_up(fr.offset_bytes, cfg.align_bytes)
+            && fr.size_bytes > 0;
+        ok' = ok && al && (!f.is_cryptosafe || fr.section == #secTextCrypto && !fr.is_cold_split);
+        hsz' = if !fr.is_cold_split { si(hsz, fr.func_id, fr.size_bytes) } else { hsz };
+        csz' = if fr.is_cold_split { si(csz, fr.func_id, fr.size_bytes) } else { csz };
+        pe' = fr.offset_bytes + fr.size_bytes;
+    };
+    loop i {
+        initial .ok = fc.ok;
+        while i < n;
+        (cs, hs) = (gi(fc.csz, i, 0), gi(fc.hsz, i, 0));
+        cons = if cs > 0 { hs - cfg.stub_overhead_bytes + cs } else { hs } == cg.funcs[i].size_bytes;
+        ok' = ok && gi(s4, i, 0) == 1 && cons;
+    }.ok
+}
+
+/// Runs the HFSort-C3 hot-edge clustering and hot/cold section splitting pass over multi-module [cg].
+pgo_plan_hot_cold_split(cg: CallGraph, cfg: C3Config) -> SplitLayoutPlan
+    | SplitErr = match c3_config_validate(cfg) {
+    (e is SplitErr) -> e,
+    _ -> if cg.funcs.len == 0 { #errEmptyGraph } else {
+        n = cg.funcs.len;
+        part = classify_funcs(cg, cfg);
+        (hot_order, cluster_of) = materialize_c3(n, run_c3(cg, part, cfg));
+        lb0 = LBuild(fr: [], ad: fill_i(n, 0), cof: cluster_of, off: 0, hb: 0, sb: 0, sc: 0);
+        lb1 = emit_sec(cg, cfg, lb0, hot_order, #secTextHot);
+        lb2 = emit_sec(cg, cfg, lb1, part.su, #secTextStartup);
+        lb3 = emit_sec(cg, cfg, lb2, part.cr, #secTextCrypto);
+        lb4 = emit_sec(cg, cfg, lb3, part.cd, #secTextUnlikely);
+        lb5 = emit_sec(cg, cfg, lb4, hot_order, #secTextColdSplit);
+        plan0 = SplitLayoutPlan(
+            hot_order:,
+            startup_order: part.su,
+            cold_order: part.cd,
+            crypto_order: part.cr,
+            fragments: lb5.fr,
+            cluster_of:,
+            split_count: lb5.sc,
+            baseline_metrics: eval_baseline(cg, part.hf, cfg),
+            optimized_metrics: eval_metrics(cg, lb5.ad, cluster_of, lb5.hb, lb5.sb, cfg),
+            bijection_ok: false,
+        );
+        plan0 with { bijection_ok = pgo_verify_split_plan(cg, plan0, cfg) }
+    },
+};
