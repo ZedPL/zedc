@@ -1,0 +1,484 @@
+//! Combined strict Red-Then-Green (RTG) audit regression suite covering:
+//! - Codex M9: `lsp_ast_match.where` explicit JSON Schema object/items/operands/examples & live parser
+//! - Codex B10: qualified `riscv64_full.liveness` + `riscv64_full.liveness_helpers` + `x64_full.*` imports
+//! - Codex S3: `clevernet_pipeline.zed` `mw` liveness across chained conditionals, dead-branch pruning,
+//!   `#resError` recovery fallback, out-of-order `defs` binder disambiguation, genuine unused local warning,
+//!   and primary-vs-recovery error-cascade separation (`PortCaps = []`).
+
+PortCaps = [];
+
+import check.block_check.post_slots.{block_effect_summary_empty};
+import check.block_check.types.{block_table_new};
+import check.block_check.unused_val.{check_unit_unused_values};
+import check.block_check.unused_val.bind.{find_binder_def};
+import check.err_cascade_filter.{CheckDiag, classify_diag_role, filter_error_cascades};
+import check.s3_core.env.{CheckInputs, check_env_new, resolved_view_empty};
+import driver.ast_match.types.{PatError};
+import intern.interner.{SymId, interner_intern, interner_new};
+import resolve.model.{DefId, DefInfo, ScopeId, UnitId};
+import riscv64_full.liveness.{
+    RV_BI_MARK,
+    compute_liveness,
+    compute_phi_coalesce_hints_fn,
+    depth_w,
+    extend_if_conv_live,
+    phi_hint_src,
+    rv_call_out_stack_slots,
+    rv_count_val_uses,
+    rv_fn_has_cold_stubs,
+    rv_intervals_interfere,
+};
+import riscv64_full.liveness_helpers.{rv_count_block_preds, rv_ext_one};
+import span.types.{BytePos, FileId, Span, span_new};
+import syntax.ast.{AstArena, arena_alloc_decl, arena_alloc_expr, arena_alloc_stmt, arena_new};
+import syntax.ast.decl.{StmtBind};
+import syntax.ast.decl_item.{DeclFunction};
+import syntax.ast.expr.{ExprBinary, ExprBlock, ExprCall, ExprIf};
+import syntax.ast.expr_ops.{CallArg, RecordField};
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+import x64_full.bytes_util.{fill_ints, gi};
+import x64_full.ir.{IR, IrFunc, TY};
+import x64_full.ir_validate.{ir_build_block_map, ir_validate};
+import zedc.core.json_writer.{jw_begin_obj, jw_end_obj, jw_finish, jw_new};
+import zedc.core.text.{str_contains};
+import zedc.lsp_ast_match_parse.{WHERE_PRED_TABLE, parse_where_val};
+import zedc.lsp_json_lex.{JsonDoc, json_as_arr, json_as_str, json_as_usize, json_get, json_is_obj, json_node};
+import zedc.lsp_json_parse.{parse_json};
+import zedc.mcp_schemas.{write_mcp_tools_list_result};
+
+local mk_sp(lo: int, hi: int) -> Span = span_new(FileId(raw: 0), BytePos(raw: lo), BytePos(raw: hi));
+
+local mk_def(sym: SymId, lo: int, hi: int) -> DefInfo = DefInfo(
+    name: sym,
+    kind: #dkLocal,
+    unit: UnitId(raw: 0),
+    scope: ScopeId(raw: 0),
+    span: mk_sp(lo, hi),
+    visibility: #visLocal,
+    is_top: false,
+);
+
+local mk_bind(a: AstArena, sym: SymId, v: ExprId, lo: int, hi: int) -> (AstArena, StmtId) = arena_alloc_stmt(
+    a,
+    #bind(StmtBind(is_local: false, targets: [#name(sym)], ty: #none, value: v)),
+    mk_sp(lo, hi),
+);
+
+local get_str(doc: JsonDoc, obj_id: int, key: Utf8String) -> Utf8String | #none = match json_get(
+    doc,
+    obj_id,
+    key,
+) {
+    #none -> #none,
+    cid -> json_as_str(doc, cid),
+};
+
+local get_bool(doc: JsonDoc, obj_id: int, key: Utf8String) -> bool | #none = match json_get(
+    doc,
+    obj_id,
+    key,
+) {
+    #none -> #none,
+    cid -> match json_node(doc, cid) { #jBool(b) -> b, _ -> #none },
+};
+
+local get_uint(doc: JsonDoc, obj_id: int, key: Utf8String) -> int | #none = match json_get(doc, obj_id, key) {
+    #none -> #none,
+    cid -> json_as_usize(doc, cid),
+};
+
+local find_where_schema(doc: JsonDoc) -> int | #none = match json_get(doc, doc.root, "result") {
+    #none -> #none,
+    res_id -> match json_get(doc, res_id, "tools") {
+        #none -> #none,
+        tid -> match json_as_arr(doc, tid) {
+            #none -> #none,
+            tools -> {
+                found = loop i {
+                    initial .hit: int | #none = #none;
+                    while i < tools.len && hit is #none;
+                    nm = get_str(doc, tools[i], "name");
+                    if nm is Utf8String && nm == "lsp_ast_match" {
+                        hit' = tools[i];
+                    };
+                }.hit;
+                match found {
+                    #none -> #none,
+                    tool_id -> match json_get(doc, tool_id, "inputSchema") {
+                        #none -> #none,
+                        sid -> match json_get(doc, sid, "properties") {
+                            #none -> #none,
+                            pid -> json_get(doc, pid, "where"),
+                        },
+                    },
+                }
+            },
+        },
+    },
+};
+
+local check_rel_schema(doc: JsonDoc, props_id: int, rel: Utf8String) -> bool = match json_get(
+    doc,
+    props_id,
+    rel,
+) {
+    #none -> false,
+    rid -> if !json_is_obj(doc, rid) { false } else {
+        ty = get_str(doc, rid, "type");
+        d = get_str(doc, rid, "description");
+        mn = get_uint(doc, rid, "minItems");
+        mx = get_uint(doc, rid, "maxItems");
+        op_ok = match json_get(doc, rid, "items") {
+            #none -> false,
+            iid -> {
+                ity = get_str(doc, iid, "type");
+                idsc = get_str(doc, iid, "description");
+                ity is Utf8String && ity == "string" && idsc is Utf8String && idsc.byte_len > 15
+            },
+        };
+        ty is Utf8String
+            && ty == "array"
+            && d is Utf8String
+            && str_contains(d, "2-element")
+            && mn is int
+            && mn == 2
+            && mx is int
+            && mx == 2
+            && op_ok
+    },
+};
+
+local rejects_pat_syntax(raw_json: Utf8String) -> bool = match parse_json(raw_json) {
+    #err(_) -> false,
+    #ok(doc) -> match parse_where_val(doc, doc.root) {
+        (e is PatError) -> e.code == "E_PAT_SYNTAX",
+        _ -> false,
+    },
+};
+
+/// 1. Codex M9: structured `lsp_ast_match.where` object schema, all 12 relations (including wrapped
+///    `in_scope_of`), valid examples round-tripping through `parse_where_val`, and negative controls.
+local test_m9_where_schema_and_parser() -> bool {
+    raw = jw_finish(jw_end_obj(write_mcp_tools_list_result(jw_begin_obj(jw_new()))));
+    match parse_json(raw) {
+        #err(_) -> false,
+        #ok(doc) -> match find_where_schema(doc) {
+            #none -> false,
+            wid -> match json_get(doc, wid, "items") {
+                #none -> false,
+                iid -> match json_get(doc, iid, "properties") {
+                    #none -> false,
+                    rprops -> {
+                        wt = get_str(doc, wid, "type");
+                        it = get_str(doc, iid, "type");
+                        ap = get_bool(doc, iid, "additionalProperties");
+                        mnp = get_uint(doc, iid, "minProperties");
+                        mxp = get_uint(doc, iid, "maxProperties");
+                        hdr_ok = wt is Utf8String
+                            && wt == "array"
+                            && it is Utf8String
+                            && it == "object"
+                            && ap is bool
+                            && !ap
+                            && mnp is int
+                            && mnp == 1
+                            && mxp is int
+                            && mxp == 1;
+                        rels_ok = loop i {
+                            initial .ok = true;
+                            while i < WHERE_PRED_TABLE.len && ok;
+                            (k, _) = WHERE_PRED_TABLE[i];
+                            ok' = check_rel_schema(doc, rprops, k);
+                        }.ok;
+                        in_scope_ok = match json_get(doc, rprops, "in_scope_of") {
+                            #none -> false,
+                            sid -> match get_str(doc, sid, "description") {
+                                #none -> false,
+                                ds -> str_contains(ds, "$inner (index 0)")
+                                    && str_contains(ds, "$outer (index 1)"),
+                            },
+                        };
+                        exs_ok = match json_get(doc, wid, "examples") {
+                            #none -> false,
+                            eid -> match json_as_arr(doc, eid) {
+                                #none -> false,
+                                exs -> exs.len >= 2
+                                    && loop i {
+                                        initial .ok = true;
+                                        initial .has_xy = false;
+                                        while i < exs.len && ok;
+                                        res = parse_where_val(doc, exs[i]);
+                                        if res is PatError {
+                                            ok' = false;
+                                        } else if res.len == 1
+                                            && res[0].kind == #sameAst
+                                            && res[0].lhs == "x"
+                                            && res[0].rhs == "y" {
+                                            has_xy' = true;
+                                        };
+                                    }.has_xy,
+                            },
+                        };
+                        neg_ok = rejects_pat_syntax("[\"same_ast($x,$y)\"]")
+                            && rejects_pat_syntax("[{\"unknown_rel\":[\"$x\",\"$y\"]}]")
+                            && rejects_pat_syntax("[{\"same_ast\":[\"$x\"]}]");
+                        hdr_ok && rels_ok && in_scope_ok && exs_ok && neg_ok
+                    },
+                },
+            },
+        },
+    }
+}
+
+/// 2. Codex B10: qualified `riscv64_full.liveness` + `riscv64_full.liveness_helpers` + `x64_full.*` imports
+///    exercising liveness, PHI coalescing, cold-stub non-clobbering, and if-conv extension.
+local test_b10_qualified_liveness_and_helpers() -> bool {
+    // Simple counted loop: B0[0..5), B1[5..9), B2[9..12), B3[12..13).
+    ops = [
+        IR[#param],
+        IR[#const_i64],
+        IR[#const_i64],
+        IR[#const_i64],
+        IR[#jmp],
+        IR[#block_param],
+        IR[#block_param],
+        IR[#cmp],
+        IR[#br_if],
+        IR[#add],
+        IR[#add],
+        IR[#jmp],
+        IR[#ret],
+    ];
+    fn_lp = IrFunc(
+        cryptosafe: false,
+        host_features: 0,
+        num_blocks: 4,
+        block_start: [0, 5, 9, 12],
+        block_len: [5, 4, 3, 1],
+        ops:,
+        types: fill_ints(13, TY[#i64]),
+        a0: [0, 0, 0, 0, 1, 0, 0, 6, 7, 5, 6, 1, 5],
+        a1: [0, 0, 0, 0, 0, 0, 0, 0, 2, 6, 3, 2, 0],
+        a2: [0, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 2, 0],
+        imm: [0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0],
+        secret: fill_ints(13, 0),
+        call_args: [],
+        phi_dsts: [5, 6, 5, 6],
+        phi_srcs: [1, 2, 9, 10],
+    );
+    v_ok = ir_validate(fn_lp) is [int];
+    vb = match ir_build_block_map(fn_lp) { #invalidIr -> [], bm -> bm };
+    lv = compute_liveness(fn_lp, vb);
+    uses = rv_count_val_uses(fn_lp);
+    preds = rv_count_block_preds(fn_lp);
+    hints = compute_phi_coalesce_hints_fn(fn_lp);
+    ep_test = rv_ext_one([0, 1, 2], 1, 5);
+
+    // Cold stub vs clobbering call: B0[0..5): param hot(0), param b(1), cold_call(2), add(3), ret(4).
+    fn_cold = IrFunc(
+        cryptosafe: false,
+        host_features: 0,
+        num_blocks: 1,
+        block_start: [0],
+        block_len: [5],
+        ops: [IR[#param], IR[#param], IR[#call], IR[#add], IR[#ret]],
+        types: fill_ints(5, TY[#i64]),
+        a0: [0, 1, 9, 0, 3],
+        a1: [0, 0, 0, 2, 0],
+        a2: [0, 0, 1, 0, 0],
+        imm: [0, 0, RV_BI_MARK[#ir_cold_call], 0, 0],
+        secret: fill_ints(5, 0),
+        call_args: [1],
+        phi_dsts: [],
+        phi_srcs: [],
+    );
+    vb_c = match ir_build_block_map(fn_cold) { #invalidIr -> [], bm -> bm };
+    lv_c = compute_liveness(fn_cold, vb_c);
+    _ = extend_if_conv_live(fn_lp, vb, uses, lv.live_end);
+    v_ok
+        && depth_w(4) == depth_w(3) * 10
+        && gi(lv.loop_depth, 1, -1) == 1
+        && gi(lv.loop_depth, 2, -1) == 1
+        && gi(preds, 1, 0) == 2
+        && gi(uses, 5, 0) >= 2
+        && gi(ep_test, 1, 0) == 5
+        && rv_intervals_interfere(lv, 5, 6)
+        && phi_hint_src(hints, 5) == 9
+        && phi_hint_src(hints, 6) == 10
+        && rv_fn_has_cold_stubs(fn_cold)
+        && gi(lv_c.crosses_call, 0, 1) == 0
+        && rv_call_out_stack_slots(fn_cold, 2) == 0
+}
+
+local mk_and_mw(a: AstArena, s_ml: SymId, s_mw: SymId, lo: int) -> (AstArena, ExprId, ExprId) {
+    (a1, e_ml) = arena_alloc_expr(a, #name(s_ml), mk_sp(lo, lo + 2));
+    (a2, e_mw) = arena_alloc_expr(a1, #name(s_mw), mk_sp(lo + 4, lo + 6));
+    (a3, e_and) = arena_alloc_expr(
+        a2,
+        #binary(ExprBinary(op: #and, lhs: e_ml, rhs: e_mw)),
+        mk_sp(lo, lo + 8),
+    );
+    (a3, e_mw, e_and)
+}
+
+local mk_cd(code: Utf8String, lo: int, hi: int, sym: Utf8String, msg: Utf8String, fn_id: int) -> CheckDiag {
+    CheckDiag(code:, span_start: lo, span_end: hi, symbol: sym, message: msg, fn_id:)
+}
+
+local mk_chained_if(a: AstArena, s_ml: SymId, s_mw: SymId, e_lit: ExprId, lo: int) -> (
+    AstArena,
+    ExprId,
+    ExprId,
+    ExprId,
+) {
+    (a1, mw_a, c1) = mk_and_mw(a, s_ml, s_mw, lo);
+    (a2, mw_b, c2) = mk_and_mw(a1, s_ml, s_mw, lo + 12);
+    (a3, i_in) = arena_alloc_expr(
+        a2,
+        #if(ExprIf(cond: c2, then_branch: e_lit, else_branch: e_lit)),
+        mk_sp(lo + 10, lo + 26),
+    );
+    (a4, i_out) = arena_alloc_expr(
+        a3,
+        #if(ExprIf(cond: c1, then_branch: e_lit, else_branch: i_in)),
+        mk_sp(lo - 2, lo + 26),
+    );
+    (a4, mw_a, mw_b, i_out)
+}
+
+/// 3. Codex S3: `clevernet_pipeline.zed` `mw` read across chained `if`/`else if`/`else` (with BOTH
+///    `dead_branches` pruning AND `#resError` recovery resolutions + punned call/record `#resError`) is NOT
+///    flagged unused, while genuinely unused `dead_local` IS flagged with `W_UNUSED_VALUE`, and out-of-order
+///    inner shadowed `defs` pick the outer LHS binder.
+local test_s3_mw_live_vs_genuine_unused() -> bool {
+    (it1, s_fn) = interner_intern(interner_new(), "proc_h1");
+    (it2, s_ml) = interner_intern(it1, "ml");
+    (it3, s_mw) = interner_intern(it2, "mw");
+    (it4, s_dead) = interner_intern(it3, "dead_local");
+    (it5, s_ign) = interner_intern(it4, "_ignored");
+    (it6, s_m0) = interner_intern(it5, "m0");
+    (it7, s_m1) = interner_intern(it6, "m1");
+    (it8, s_rm) = interner_intern(it7, "rm");
+    (it9, s_rad) = interner_intern(it8, "radix_match");
+    (it10, s_pun) = interner_intern(it9, "pun_val");
+    (it11, s_rec) = interner_intern(it10, "rec_val");
+
+    (a1, e_lit) = arena_alloc_expr(arena_new(), #bool(true), mk_sp(1, 5));
+    (a5, mw1, mw2, if_m0) = mk_chained_if(a1, s_ml, s_mw, e_lit, 30);
+    (a9, mw3, mw4, if_m1) = mk_chained_if(a5, s_ml, s_mw, e_lit, 64);
+    (a10, e_m0c) = arena_alloc_expr(a9, #name(s_m0), mk_sp(98, 100));
+    (a11, e_m0t) = arena_alloc_expr(a10, #name(s_m0), mk_sp(102, 104));
+    (a12, e_m1e) = arena_alloc_expr(a11, #name(s_m1), mk_sp(106, 108));
+    (a13, e_sel) = arena_alloc_expr(
+        a12,
+        #if(ExprIf(cond: e_m0c, then_branch: e_m0t, else_branch: e_m1e)),
+        mk_sp(96, 110),
+    );
+    (a14, e_rad) = arena_alloc_expr(a13, #name(s_rad), mk_sp(91, 96));
+    (a15, e_call) = arena_alloc_expr(
+        a14,
+        #call(
+            ExprCall(
+                callee: e_rad,
+                args: [
+                    CallArg(label: #none, value: e_sel, span: mk_sp(96, 110)),
+                    CallArg(label: s_pun, value: #none, span: mk_sp(111, 118)),
+                ],
+            ),
+        ),
+        mk_sp(91, 119),
+    );
+    (a16, e_rm_u) = arena_alloc_expr(a15, #name(s_rm), mk_sp(122, 124));
+    (a17, e_tail) = arena_alloc_expr(
+        a16,
+        #record(
+            [
+                RecordField(name: s_rm, value: e_rm_u, span: mk_sp(122, 125)),
+                RecordField(name: s_rec, value: #none, span: mk_sp(126, 133)),
+            ],
+        ),
+        mk_sp(121, 134),
+    );
+    (a18, st_mw) = mk_bind(a17, s_mw, e_lit, 6, 11);
+    (a19, st_dead) = mk_bind(a18, s_dead, e_lit, 12, 16);
+    (a20, st_ign) = mk_bind(a19, s_ign, e_lit, 17, 20);
+    (a21, st_pun) = mk_bind(a20, s_pun, e_lit, 21, 23);
+    (a22, st_rec) = mk_bind(a21, s_rec, e_lit, 24, 26);
+    (a23, st_m0) = mk_bind(a22, s_m0, if_m0, 27, 57);
+    (a24, st_m1) = mk_bind(a23, s_m1, if_m1, 61, 90);
+    (a25, st_rm) = mk_bind(a24, s_rm, e_call, 91, 120);
+    (a26, blk) = arena_alloc_expr(
+        a25,
+        #block(ExprBlock(stmts: [st_mw, st_dead, st_ign, st_pun, st_rec, st_m0, st_m1, st_rm], tail: e_tail)),
+        mk_sp(0, 140),
+    );
+    (a27, d_fn) = arena_alloc_decl(
+        a26,
+        #function(DeclFunction(is_local: true, name: s_fn, params: [], ret_ty: #none, body: blk, tests: [])),
+        mk_sp(0, 140),
+    );
+
+    // Deliberately put an inner shadowed `mw` def (span 9..11) BEFORE the outer LHS `mw` def (span 6..8) to
+    // verify `find_binder_def` chooses the earliest-start LHS def (DefId 1, NOT inner DefId 0)!
+    rv0 = resolved_view_empty();
+    rv = rv0 with {
+        defs = [
+            mk_def(s_mw, 9, 11),
+            mk_def(s_mw, 6, 8),
+            mk_def(s_dead, 12, 16),
+            mk_def(s_ign, 17, 20),
+            mk_def(s_pun, 21, 23),
+            mk_def(s_rec, 24, 26),
+            mk_def(s_m0, 27, 57),
+            mk_def(s_m1, 61, 90),
+            mk_def(s_rm, 91, 120),
+        ],
+        // Mix `#resError` (recovery) and `#resSingle` on `mw` + `#resError` on punned call/record args!
+        expr_res = rv0.expr_res
+            .set(mw1, #resError)
+            .set(mw2, #resError)
+            .set(mw3, #resSingle(DefId(raw: 1)))
+            .set(mw4, #resError)
+            .set(e_m0c, #resSingle(DefId(raw: 6)))
+            .set(e_m0t, #resError)
+            .set(e_m1e, #resSingle(DefId(raw: 7)))
+            .set(e_rm_u, #resSingle(DefId(raw: 8))),
+        call_arg_pun_res = rv0.call_arg_pun_res.set((e_call, 1), #resError),
+        record_field_pun_res = rv0.record_field_pun_res.set((e_tail, 1), #resError),
+    };
+    eff0 = block_effect_summary_empty();
+    eff = eff0 with {
+        dead_branches = eff0.dead_branches.insert(mw1).insert(mw2).insert(mw3).insert(mw4).insert(e_m0t),
+    };
+    inp = CheckInputs(ast: a27, resolved: rv, interner: it11, source: #none);
+    binder_ok = match find_binder_def(inp, s_mw, mk_sp(6, 11)) { #none -> false, d -> d.raw == 1 };
+    ds = check_unit_unused_values(check_env_new(), block_table_new(), eff, inp, [d_fn]).diags.items;
+    unused_ok = ds.len == 1
+        && ds[0].code.raw == "W_UNUSED_VALUE"
+        && str_contains(ds[0].headline, "`dead_local`")
+        && !str_contains(ds[0].headline, "`mw`");
+
+    // Cascade role separation: primary error in proc_h1 suppresses recovery unused on `mw`, keeps clean
+    // sibling.
+    cds = [
+        mk_cd("E_NON_FINITE_OP", 30, 37, "ml", "operation `==` requires finite collection", 1),
+        mk_cd("W_UNUSED_VALUE", 6, 8, "mw", "unused local binding `mw` has no reachable consumer", 1),
+        mk_cd("W_UNUSED_VALUE", 200, 210, "dead_local", "unused local binding `dead_local`", 2),
+    ];
+    cf = filter_error_cascades(cds);
+    casc_ok = classify_diag_role(cds, 0, cds[0]) is #primaryError
+        && classify_diag_role(cds, 1, cds[1]) is #recoveryCascadeWarning
+        && classify_diag_role(cds, 2, cds[2]) is #standaloneWarning
+        && cf.kept.len == 2
+        && cf.suppressed_count == 1
+        && cf.kept[1].symbol == "dead_local";
+    binder_ok && unused_ok && casc_ok
+}
+
+/// Runs all Codex M9 + B10 + S3 RTG tests; returns `0` iff every check passes.
+main() -> int {
+    r1 = if test_m9_where_schema_and_parser() { 0 } else { 1 };
+    r2 = if test_b10_qualified_liveness_and_helpers() { 0 } else { 2 };
+    r3 = if test_s3_mw_live_vs_genuine_unused() { 0 } else { 4 };
+    r1 + r2 + r3
+}
