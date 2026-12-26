@@ -1,0 +1,492 @@
+//! RISC-V 64 RVV 1.0 (`vsetvli`, `vle64.v`, `vse64.v`, `vfmul.vv`, `vfadd.vv`, `vfmacc.vv`), `Zba`
+//! (`sh1add`/`sh2add`/`sh3add`), and `Zbb` (`min`/`max`/`clz`/`cpop`) auto-vectorizer, peephole folder, and
+//! exact 32-bit little-endian instruction encoder/decoder (`PortCaps = []`).
+
+PortCaps = [];
+
+/// RV64 `Zba` (`bit 6`), `Zbb` (`bit 7`), `RVV 1.0` (`bit 10`), and combined feature masks.
+RV64_FEAT_ZBA = 64;
+
+RV64_FEAT_ZBB = 128;
+
+RV64_FEAT_RVV10 = 1024;
+
+RV64_FEAT_RVV_ZBA_ZBB = 1216;
+
+/// Canonical RVV 1.0 `vtypei` immediate for `e64, m1, ta, ma` (`0x0D8 = 216`).
+RVV_VTYPE_E64_M1_TAMA = 0x0D8;
+
+/// Fail-closed encoding error atoms and result union.
+type RvEncErr = #badReg | #badImm | #badMask | #badVtype | #misalignedImm | #badOp;
+
+type RvEncRes = #enc32(int) | #encErr(RvEncErr);
+
+/// Supported RVV 1.0, Zba, Zbb, and base RV64I loop-control mnemonics.
+type RvOp = #vsetvli
+    | #vle64V
+    | #vse64V
+    | #vfmulVv
+    | #vfaddVv
+    | #vfmaccVv
+    | #sh1add
+    | #sh2add
+    | #sh3add
+    | #min
+    | #max
+    | #clz
+    | #cpop
+    | #add
+    | #sub
+    | #slli
+    | #addi
+    | #bne
+    | #blt
+    | #bge
+    | #ret;
+
+/// Architectural 32-bit RISC-V instruction record.
+struct RvInst { op: RvOp, rd: int, rs1: int, rs2: int, imm: int, vm: int }
+
+/// Supported RVV 1.0 `f64` strip-mined VLA loop kernel classes and fail-closed reject atoms.
+type RvVecKernel = #vaddF64 | #vmulF64 | #vmulAddF64 | #vfmaccF64;
+
+type RvVecReject = #none
+    | #cryptosafeSkipped
+    | #missingRvv
+    | #badElemWidth
+    | #nonUnitStride
+    | #aliasingStore
+    | #sideEffect
+    | #fmaContractForbidden
+    | #badVtype
+    | #encodeFailed;
+
+/// Input specification describing an inner counted `f64` loop candidate.
+struct RvLoopSpec {
+    kind: RvVecKernel,
+    elem_bytes: int,
+    stride_a: int,
+    stride_b: int,
+    stride_c: int,
+    aliases_store: bool,
+    has_side_effect: bool,
+    is_cryptosafe: bool,
+    allow_fma_contract: bool,
+    vlmul: int,
+}
+
+/// Output of `rv64_autovec_loop` including verified 32-bit words and little-endian bytes.
+struct RvVecResult {
+    vectorized: bool,
+    reject: RvVecReject,
+    words: [int],
+    bytes: [int],
+    vtypei: int,
+    uses_zba_stride: bool,
+    uses_fma: bool,
+    skipped_cryptosafe: bool,
+}
+
+/// Supported scalar Zba/Zbb intrinsic lowering targets.
+type RvScalarIntrinsic = #scaledAdd1 | #scaledAdd2 | #scaledAdd3 | #intMin | #intMax | #intClz | #intCpop;
+
+/// Per-rule rewrite counts and output of Zba/Zbb peephole folding over an [RvInst] stream.
+struct RvZbaZbbStats {
+    zba_sh1: int,
+    zba_sh2: int,
+    zba_sh3: int,
+    zbb_min: int,
+    zbb_max: int,
+    saved_words: int,
+    skipped_cryptosafe: bool,
+}
+
+struct RvFoldResult { insts: [RvInst], words: [int], stats: RvZbaZbbStats }
+
+local struct FoldMatch { matched: bool, span: int, inst: RvInst }
+
+local has_feat(feats: int, mask: int) -> bool = feats >= 0 && bitAnd(feats, mask) == mask;
+
+local ok_r(r: int) -> bool = r >= 0 && r <= 31;
+
+local ok_vm(vm: int) -> bool = vm == 0 || vm == 1;
+
+local ub(w: int, sh: int, mask: int) -> int = bitAnd(shr(w, sh), mask);
+
+local sign_ext(u: int, bits: int) -> int = if bitAnd(u, shl(1, bits - 1)) != 0 { u - shl(1, bits) } else {
+    u
+};
+
+local pack_r(opc: int, rd: int, f3: int, rs1: int, rs2: int, f7: int) -> int = bitOr(
+    bitOr(bitOr(opc, shl(rd, 7)), shl(f3, 12)),
+    bitOr(bitOr(shl(rs1, 15), shl(rs2, 20)), shl(f7, 25)),
+);
+
+local pack_rvv_op(f6: int, vm: int, vs2: int, vs1: int, vd: int) -> RvEncRes = if !ok_r(vd)
+    || !ok_r(vs2)
+    || !ok_r(vs1) { #encErr(#badReg) } else if !ok_vm(vm) { #encErr(#badMask) } else {
+    #enc32(pack_r(0x57, vd, 1, vs1, vs2, bitOr(vm, shl(f6, 1))))
+};
+
+local pack_rvv_mem(opc: int, vreg: int, rs1: int, vm: int) -> RvEncRes = if !ok_r(vreg) || !ok_r(rs1) {
+    #encErr(#badReg)
+} else if !ok_vm(vm) { #encErr(#badMask) } else { #enc32(pack_r(opc, vreg, 7, rs1, 0, vm)) };
+
+local enc_r_op(rd: int, f3: int, rs1: int, rs2: int, f7: int) -> RvEncRes = if !ok_r(rd)
+    || !ok_r(rs1)
+    || !ok_r(rs2) { #encErr(#badReg) } else { #enc32(pack_r(0x33, rd, f3, rs1, rs2, f7)) };
+
+local enc_i_op(rd: int, f3: int, rs1: int, imm: int, lo: int, hi: int) -> RvEncRes = if !ok_r(rd)
+    || !ok_r(rs1) { #encErr(#badReg) } else if imm < lo || imm > hi { #encErr(#badImm) } else {
+    #enc32(
+        bitOr(bitOr(bitOr(0x13, shl(rd, 7)), shl(f3, 12)), bitOr(shl(rs1, 15), shl(bitAnd(imm, 0xFFF), 20))),
+    )
+};
+
+/// Constructs an [RvInst] record.
+rv64_mk_inst(op: RvOp, d: int, a: int, b: int, m: int, v: int) -> RvInst = RvInst(
+    op:,
+    rd: d,
+    rs1: a,
+    rs2: b,
+    imm: m,
+    vm: v,
+);
+
+/// Builds an 11-bit RVV 1.0 `vtypei` immediate (`vsew` in `0..=3`, `vlmul` in `0..=7` excl. `4`).
+rv64_make_vtypei(vsew: int, vlmul: int, vta: int, vma: int) -> int | #badVtype = if vsew < 0
+    || vsew > 3
+    || vlmul < 0
+    || vlmul > 7
+    || vlmul == 4
+    || !ok_vm(vta)
+    || !ok_vm(vma) { #badVtype } else { bitOr(bitOr(vlmul, shl(vsew, 3)), bitOr(shl(vta, 6), shl(vma, 7))) };
+
+/// Encodes RVV 1.0 `vsetvli rd, rs1, vtypei`.
+rv64_enc_vsetvli(rd: int, rs1: int, vtypei: int) -> RvEncRes = if !ok_r(rd) || !ok_r(rs1) {
+    #encErr(#badReg)
+} else if vtypei < 0 || vtypei > 0x7FF { #encErr(#badVtype) } else {
+    #enc32(bitOr(bitOr(bitOr(0x57, shl(rd, 7)), shl(7, 12)), bitOr(shl(rs1, 15), shl(vtypei, 20))))
+};
+
+/// Encodes RVV 1.0 `vle64.v`, `vse64.v`, `vfmul.vv`, `vfadd.vv`, and `vfmacc.vv`.
+rv64_enc_vle64_v(vd: int, rs1: int, vm: int) -> RvEncRes = pack_rvv_mem(0x07, vd, rs1, vm);
+
+rv64_enc_vse64_v(vs3: int, rs1: int, vm: int) -> RvEncRes = pack_rvv_mem(0x27, vs3, rs1, vm);
+
+rv64_enc_vfmul_vv(vd: int, vs2: int, vs1: int, vm: int) -> RvEncRes = pack_rvv_op(0x24, vm, vs2, vs1, vd);
+
+rv64_enc_vfadd_vv(vd: int, vs2: int, vs1: int, vm: int) -> RvEncRes = pack_rvv_op(0x00, vm, vs2, vs1, vd);
+
+rv64_enc_vfmacc_vv(vd: int, vs1: int, vs2: int, vm: int) -> RvEncRes = pack_rvv_op(0x2C, vm, vs2, vs1, vd);
+
+/// Encodes Zba `sh1add`/`sh2add`/`sh3add` and Zbb `min`/`max`/`clz`/`cpop`.
+rv64_enc_sh1add(rd: int, rs1: int, rs2: int) -> RvEncRes = enc_r_op(rd, 2, rs1, rs2, 0x10);
+
+rv64_enc_sh2add(rd: int, rs1: int, rs2: int) -> RvEncRes = enc_r_op(rd, 4, rs1, rs2, 0x10);
+
+rv64_enc_sh3add(rd: int, rs1: int, rs2: int) -> RvEncRes = enc_r_op(rd, 6, rs1, rs2, 0x10);
+
+rv64_enc_min(rd: int, rs1: int, rs2: int) -> RvEncRes = enc_r_op(rd, 4, rs1, rs2, 0x05);
+
+rv64_enc_max(rd: int, rs1: int, rs2: int) -> RvEncRes = enc_r_op(rd, 6, rs1, rs2, 0x05);
+
+rv64_enc_clz(rd: int, rs1: int) -> RvEncRes = enc_i_op(rd, 1, rs1, 0x600, 0x600, 0x600);
+
+rv64_enc_cpop(rd: int, rs1: int) -> RvEncRes = enc_i_op(rd, 1, rs1, 0x602, 0x602, 0x602);
+
+/// Encodes RV64I B-type branch (`bne`/`blt`/`bge`) with signed even 13-bit byte offset.
+rv64_enc_branch(f3: int, rs1: int, rs2: int, imm13: int) -> RvEncRes = if !ok_r(rs1) || !ok_r(rs2) {
+    #encErr(#badReg)
+} else if imm13 mod 2 != 0 { #encErr(#misalignedImm) } else if imm13 < -4096 || imm13 > 4094 {
+    #encErr(#badImm)
+} else {
+    u = bitAnd(imm13, 0x1FFF);
+    lo5 = bitOr(shl(ub(u, 1, 0xF), 1), ub(u, 11, 1));
+    hi7 = bitOr(shl(ub(u, 12, 1), 6), ub(u, 5, 0x3F));
+    #enc32(pack_r(0x63, lo5, f3, rs1, rs2, hi7))
+};
+
+/// Encodes any [RvInst] into an exact 32-bit RISC-V word, failing closed on bad fields.
+rv64_enc_inst(i: RvInst) -> RvEncRes = match i.op {
+    #vsetvli -> rv64_enc_vsetvli(i.rd, i.rs1, i.imm),
+    #vle64V -> rv64_enc_vle64_v(i.rd, i.rs1, i.vm),
+    #vse64V -> rv64_enc_vse64_v(i.rd, i.rs1, i.vm),
+    #vfmulVv -> rv64_enc_vfmul_vv(i.rd, i.rs2, i.rs1, i.vm),
+    #vfaddVv -> rv64_enc_vfadd_vv(i.rd, i.rs2, i.rs1, i.vm),
+    #vfmaccVv -> rv64_enc_vfmacc_vv(i.rd, i.rs1, i.rs2, i.vm),
+    #sh1add -> rv64_enc_sh1add(i.rd, i.rs1, i.rs2),
+    #sh2add -> rv64_enc_sh2add(i.rd, i.rs1, i.rs2),
+    #sh3add -> rv64_enc_sh3add(i.rd, i.rs1, i.rs2),
+    #min -> rv64_enc_min(i.rd, i.rs1, i.rs2),
+    #max -> rv64_enc_max(i.rd, i.rs1, i.rs2),
+    #clz -> rv64_enc_clz(i.rd, i.rs1),
+    #cpop -> rv64_enc_cpop(i.rd, i.rs1),
+    #add -> enc_r_op(i.rd, 0, i.rs1, i.rs2, 0x00),
+    #sub -> enc_r_op(i.rd, 0, i.rs1, i.rs2, 0x20),
+    #slli -> enc_i_op(i.rd, 1, i.rs1, i.imm, 0, 63),
+    #addi -> enc_i_op(i.rd, 0, i.rs1, i.imm, -2048, 2047),
+    #bne -> rv64_enc_branch(1, i.rs1, i.rs2, i.imm),
+    #blt -> rv64_enc_branch(4, i.rs1, i.rs2, i.imm),
+    #bge -> rv64_enc_branch(5, i.rs1, i.rs2, i.imm),
+    #ret -> #enc32(0x00008067),
+};
+
+local dec_op_r(rd: int, f3: int, rs1: int, rs2: int, f7: int) -> RvInst | #unknownWord = if f7 == 0x10
+    && f3 == 2 { rv64_mk_inst(#sh1add, rd, rs1, rs2, 0, 0) } else if f7 == 0x10 && f3 == 4 {
+    rv64_mk_inst(#sh2add, rd, rs1, rs2, 0, 0)
+} else if f7 == 0x10 && f3 == 6 { rv64_mk_inst(#sh3add, rd, rs1, rs2, 0, 0) } else if f7 == 0x05 && f3 == 4 {
+    rv64_mk_inst(#min, rd, rs1, rs2, 0, 0)
+} else if f7 == 0x05 && f3 == 6 { rv64_mk_inst(#max, rd, rs1, rs2, 0, 0) } else if f7 == 0x00 && f3 == 0 {
+    rv64_mk_inst(#add, rd, rs1, rs2, 0, 0)
+} else if f7 == 0x20 && f3 == 0 { rv64_mk_inst(#sub, rd, rs1, rs2, 0, 0) } else { #unknownWord };
+
+local dec_op_v(w: int, rd: int, f3: int, rs1: int, rs2: int) -> RvInst | #unknownWord = if f3 == 7
+    && ub(w, 31, 1) == 0 { rv64_mk_inst(#vsetvli, rd, rs1, 0, ub(w, 20, 0x7FF), 0) } else if f3 == 1 {
+    f6 = ub(w, 26, 0x3F);
+    vm = ub(w, 25, 1);
+    if f6 == 0x00 { rv64_mk_inst(#vfaddVv, rd, rs1, rs2, 0, vm) } else if f6 == 0x24 {
+        rv64_mk_inst(#vfmulVv, rd, rs1, rs2, 0, vm)
+    } else if f6 == 0x2C { rv64_mk_inst(#vfmaccVv, rd, rs1, rs2, 0, vm) } else { #unknownWord }
+} else { #unknownWord };
+
+local dec_branch(w: int, f3: int, rs1: int, rs2: int) -> RvInst | #unknownWord {
+    u = bitOr(
+        bitOr(shl(ub(w, 31, 1), 12), shl(ub(w, 7, 1), 11)),
+        bitOr(shl(ub(w, 25, 0x3F), 5), shl(ub(w, 8, 0xF), 1)),
+    );
+    imm = sign_ext(u, 13);
+    if f3 == 1 { rv64_mk_inst(#bne, 0, rs1, rs2, imm, 0) } else if f3 == 4 {
+        rv64_mk_inst(#blt, 0, rs1, rs2, imm, 0)
+    } else if f3 == 5 { rv64_mk_inst(#bge, 0, rs1, rs2, imm, 0) } else { #unknownWord }
+}
+
+/// Decodes a 32-bit RV64 RVV/Zba/Zbb/RV64I word back into an [RvInst], or `#unknownWord`.
+rv64_dec_word(w: int) -> RvInst | #unknownWord {
+    opc = ub(w, 0, 0x7F);
+    rd = ub(w, 7, 0x1F);
+    f3 = ub(w, 12, 0x7);
+    rs1 = ub(w, 15, 0x1F);
+    rs2 = ub(w, 20, 0x1F);
+    if opc == 0x33 { dec_op_r(rd, f3, rs1, rs2, ub(w, 25, 0x7F)) } else if opc == 0x57 {
+        dec_op_v(w, rd, f3, rs1, rs2)
+    } else if opc == 0x07 && f3 == 7 && rs2 == 0 && ub(w, 26, 0x3F) == 0 {
+        rv64_mk_inst(#vle64V, rd, rs1, 0, 0, ub(w, 25, 1))
+    } else if opc == 0x27 && f3 == 7 && rs2 == 0 && ub(w, 26, 0x3F) == 0 {
+        rv64_mk_inst(#vse64V, rd, rs1, 0, 0, ub(w, 25, 1))
+    } else if opc == 0x13 {
+        im = ub(w, 20, 0xFFF);
+        if f3 == 0 { rv64_mk_inst(#addi, rd, rs1, 0, sign_ext(im, 12), 0) } else if f3 == 1 && im == 0x600 {
+            rv64_mk_inst(#clz, rd, rs1, 0, 0, 0)
+        } else if f3 == 1 && im == 0x602 { rv64_mk_inst(#cpop, rd, rs1, 0, 0, 0) } else if f3 == 1
+            && im <= 63 { rv64_mk_inst(#slli, rd, rs1, 0, im, 0) } else { #unknownWord }
+    } else if opc == 0x63 { dec_branch(w, f3, rs1, rs2) } else if w == 0x00008067 {
+        rv64_mk_inst(#ret, 0, 1, 0, 0, 0)
+    } else { #unknownWord }
+}
+
+/// Serializes 32-bit instruction words into little-endian bytes (`4 * ws.len`).
+rv64_words_to_le32(ws: [int]) -> [int] = loop i {
+    initial .bs: [int] = [];
+    while i < ws.len;
+    w = ws[i];
+    bs' = bs.push(bitAnd(w, 0xFF)).push(ub(w, 8, 0xFF)).push(ub(w, 16, 0xFF)).push(ub(w, 24, 0xFF));
+}.bs;
+
+/// Parses little-endian bytes (multiple of 4) into 32-bit instruction words.
+rv64_le32_to_words(bs: [int]) -> [int] = if bs.len mod 4 != 0 { [] } else {
+    loop i {
+        initial .ws: [int] = [];
+        while i < bs.len div 4;
+        k = i * 4;
+        ws*.push(bitOr(bitOr(bs[k], shl(bs[k + 1], 8)), bitOr(shl(bs[k + 2], 16), shl(bs[k + 3], 24))));
+    }.ws
+};
+
+local enc_stream(insts: [RvInst]) -> [int] {
+    st = loop i {
+        initial .ws: [int] = [];
+        initial .ok = true;
+        while i < insts.len && ok;
+        match rv64_enc_inst(insts[i]) {
+            #enc32(w) -> {
+                ws*.push(w);
+            },
+            #encErr(_) -> {
+                ok' = false;
+            },
+        }
+    };
+    if st.ok { st.ws } else { [] }
+}
+
+local mk_vec_rej(reject: RvVecReject, skipped_cryptosafe: bool) -> RvVecResult = RvVecResult(
+    vectorized: false,
+    reject:,
+    words: [],
+    bytes: [],
+    vtypei: 0,
+    uses_zba_stride: false,
+    uses_fma: false,
+    skipped_cryptosafe:,
+);
+
+local build_rvv_kernel(kind: RvVecKernel, vtypei: int, use_zba: bool) -> [RvInst] {
+    ins: [RvInst] = [
+        rv64_mk_inst(#vsetvli, 5, 10, 0, vtypei, 0),
+        rv64_mk_inst(#vle64V, 1, 11, 0, 0, 1),
+        rv64_mk_inst(#vle64V, 2, 12, 0, 0, 1),
+    ];
+    ins2 = match kind {
+        #vaddF64 -> ins.push(rv64_mk_inst(#vfaddVv, 3, 1, 2, 0, 1)),
+        #vmulF64 -> ins.push(rv64_mk_inst(#vfmulVv, 3, 1, 2, 0, 1)),
+        #vmulAddF64 -> ins
+            .push(rv64_mk_inst(#vle64V, 3, 13, 0, 0, 1))
+            .push(rv64_mk_inst(#vfmulVv, 1, 1, 2, 0, 1))
+            .push(rv64_mk_inst(#vfaddVv, 3, 1, 3, 0, 1)),
+        #vfmaccF64 -> ins
+            .push(rv64_mk_inst(#vle64V, 3, 13, 0, 0, 1))
+            .push(rv64_mk_inst(#vfmaccVv, 3, 1, 2, 0, 1)),
+    };
+    ins3 = ins2.push(rv64_mk_inst(#vse64V, 3, 13, 0, 0, 1)).push(rv64_mk_inst(#sub, 10, 10, 5, 0, 0));
+    ins4 = if use_zba {
+        ins3
+            .push(rv64_mk_inst(#sh3add, 11, 5, 11, 0, 0))
+            .push(rv64_mk_inst(#sh3add, 12, 5, 12, 0, 0))
+            .push(rv64_mk_inst(#sh3add, 13, 5, 13, 0, 0))
+    } else {
+        ins3
+            .push(rv64_mk_inst(#slli, 6, 5, 0, 3, 0))
+            .push(rv64_mk_inst(#add, 11, 11, 6, 0, 0))
+            .push(rv64_mk_inst(#add, 12, 12, 6, 0, 0))
+            .push(rv64_mk_inst(#add, 13, 13, 6, 0, 0))
+    };
+    ins4.push(rv64_mk_inst(#bne, 0, 10, 0, 0 - ins4.len * 4, 0)).push(rv64_mk_inst(#ret, 0, 1, 0, 0, 0))
+}
+
+/// Auto-vectorizes an `f64` inner loop into a strip-mined RVV 1.0 VLA kernel (with optional `Zba` `sh3add`).
+rv64_autovec_loop(spec: RvLoopSpec, feats: int) -> RvVecResult {
+    if spec.is_cryptosafe { mk_vec_rej(#cryptosafeSkipped, true) } else if !has_feat(feats, RV64_FEAT_RVV10) {
+        mk_vec_rej(#missingRvv, false)
+    } else if spec.elem_bytes != 8 { mk_vec_rej(#badElemWidth, false) } else if spec.stride_a != 8
+        || spec.stride_b != 8
+        || spec.stride_c != 8 { mk_vec_rej(#nonUnitStride, false) } else if spec.aliases_store {
+        mk_vec_rej(#aliasingStore, false)
+    } else if spec.has_side_effect { mk_vec_rej(#sideEffect, false) } else if spec.kind == #vfmaccF64
+        && !spec.allow_fma_contract { mk_vec_rej(#fmaContractForbidden, false) } else {
+        match rv64_make_vtypei(3, spec.vlmul, 1, 1) {
+            #badVtype -> mk_vec_rej(#badVtype, false),
+            vt -> {
+                use_zba = has_feat(feats, RV64_FEAT_ZBA);
+                insts = build_rvv_kernel(spec.kind, vt, use_zba);
+                ws = enc_stream(insts);
+                if ws.len != insts.len { mk_vec_rej(#encodeFailed, false) } else {
+                    RvVecResult(
+                        vectorized: true,
+                        reject: #none,
+                        words: ws,
+                        bytes: rv64_words_to_le32(ws),
+                        vtypei: vt,
+                        uses_zba_stride: use_zba,
+                        uses_fma: spec.kind == #vfmaccF64,
+                        skipped_cryptosafe: false,
+                    )
+                }
+            },
+        }
+    }
+}
+
+local is_mv(x: RvInst) -> bool = x.op == #addi && x.imm == 0 && x.rd != 0;
+
+local try_fold_at(insts: [RvInst], i: int, en_zba: bool, en_zbb: bool) -> FoldMatch {
+    cur = insts[i];
+    miss = FoldMatch(matched: false, span: 1, inst: cur);
+    zba = if en_zba && i + 1 < insts.len {
+        b = insts[i + 1];
+        if cur.op == #slli && b.op == #add && cur.rd != 0 && cur.imm >= 1 && cur.imm <= 3 && b.rd == cur.rd {
+            base = if b.rs1 == cur.rd && b.rs2 != cur.rd { b.rs2 } else if b.rs2 == cur.rd
+                && b.rs1 != cur.rd { b.rs1 } else { -1 };
+            if base < 0 { miss } else {
+                op: RvOp = if cur.imm == 1 { #sh1add } else if cur.imm == 2 { #sh2add } else { #sh3add };
+                FoldMatch(matched: true, span: 2, inst: rv64_mk_inst(op, b.rd, cur.rs1, base, 0, 0))
+            }
+        } else { miss }
+    } else { miss };
+    if zba.matched { zba } else if en_zbb && i + 2 < insts.len {
+        b = insts[i + 1];
+        c = insts[i + 2];
+        if is_mv(cur) && is_mv(c) && cur.rd == c.rd && (b.op == #blt || b.op == #bge) && b.imm == 8 {
+            if b.rs1 == cur.rs1 && b.rs2 == c.rs1 {
+                op: RvOp = if b.op == #blt { #min } else { #max };
+                FoldMatch(matched: true, span: 3, inst: rv64_mk_inst(op, cur.rd, cur.rs1, c.rs1, 0, 0))
+            } else if b.rs1 == c.rs1 && b.rs2 == cur.rs1 {
+                op: RvOp = if b.op == #blt { #max } else { #min };
+                FoldMatch(matched: true, span: 3, inst: rv64_mk_inst(op, cur.rd, cur.rs1, c.rs1, 0, 0))
+            } else { miss }
+        } else { miss }
+    } else { miss }
+}
+
+local mk_st(s1: int, s2: int, s3: int, mn: int, mx: int, sv: int, cs: bool) -> RvZbaZbbStats = RvZbaZbbStats(
+    zba_sh1: s1,
+    zba_sh2: s2,
+    zba_sh3: s3,
+    zbb_min: mn,
+    zbb_max: mx,
+    saved_words: sv,
+    skipped_cryptosafe: cs,
+);
+
+/// Folds `slli{1,2,3} + add -> sh{1,2,3}add` (Zba) and branch-select `min`/`max` (Zbb).
+rv64_fold_zba_zbb_insts(insts: [RvInst], feats: int, is_cryptosafe: bool) -> RvFoldResult {
+    if is_cryptosafe {
+        RvFoldResult(insts:, words: enc_stream(insts), stats: mk_st(0, 0, 0, 0, 0, 0, true))
+    } else {
+        en_zba = has_feat(feats, RV64_FEAT_ZBA);
+        en_zbb = has_feat(feats, RV64_FEAT_ZBB);
+        st = loop {
+            initial .i = 0;
+            initial .out: [RvInst] = [];
+            initial .s1 = 0;
+            initial .s2 = 0;
+            initial .s3 = 0;
+            initial .mn = 0;
+            initial .mx = 0;
+            while i < insts.len;
+            m = try_fold_at(insts, i, en_zba, en_zbb);
+            out*.push(m.inst);
+            s1' = if m.matched && m.inst.op == #sh1add { s1 + 1 } else { s1 };
+            s2' = if m.matched && m.inst.op == #sh2add { s2 + 1 } else { s2 };
+            s3' = if m.matched && m.inst.op == #sh3add { s3 + 1 } else { s3 };
+            mn' = if m.matched && m.inst.op == #min { mn + 1 } else { mn };
+            mx' = if m.matched && m.inst.op == #max { mx + 1 } else { mx };
+            i' = i + m.span;
+        };
+        st_out = mk_st(st.s1, st.s2, st.s3, st.mn, st.mx, insts.len - st.out.len, false);
+        RvFoldResult(insts: st.out, words: enc_stream(st.out), stats: st_out)
+    }
+}
+
+/// Lowers a scalar `Zba` (`sh1add`/`sh2add`/`sh3add`) or `Zbb` (`min`/`max`/`clz`/`cpop`) intrinsic.
+rv64_lower_zba_zbb_intrinsic(
+    kind: RvScalarIntrinsic,
+    rd: int,
+    rs1: int,
+    rs2: int,
+    feats: int,
+    is_cryptosafe: bool,
+) -> RvEncRes | #skippedCryptosafe | #missingFeature = if is_cryptosafe { #skippedCryptosafe } else {
+    is_zba = kind == #scaledAdd1 || kind == #scaledAdd2 || kind == #scaledAdd3;
+    if !has_feat(feats, if is_zba { RV64_FEAT_ZBA } else { RV64_FEAT_ZBB }) { #missingFeature } else {
+        match kind {
+            #scaledAdd1 -> rv64_enc_sh1add(rd, rs1, rs2),
+            #scaledAdd2 -> rv64_enc_sh2add(rd, rs1, rs2),
+            #scaledAdd3 -> rv64_enc_sh3add(rd, rs1, rs2),
+            #intMin -> rv64_enc_min(rd, rs1, rs2),
+            #intMax -> rv64_enc_max(rd, rs1, rs2),
+            #intClz -> rv64_enc_clz(rd, rs1),
+            #intCpop -> rv64_enc_cpop(rd, rs1),
+        }
+    }
+};
